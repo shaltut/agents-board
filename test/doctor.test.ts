@@ -190,7 +190,9 @@ test('cb doctor runs with the board unreachable and in a bound pane: it never co
   const t0 = Date.now();
   const r = spawnSync(process.execPath, ['cli/cb.ts', 'doctor', '--root', root, '--manifest', mf, '--json'], { encoding: 'utf8', timeout: 30_000,
     env: { ...process.env, CB_DATABASE_URL: 'postgres://cb@192.0.2.1:5434/claude_board', HERDR_PANE_ID: `p-doc-${process.pid}`,
-      CB_MACHINE: 'testbox', CB_ACTOR: '', HOME: home, USERPROFILE: home, CLAUDE_CODE_MESSAGING_SOCKET: '' } });
+      CB_MACHINE: 'testbox', CB_ACTOR: '', HOME: home, USERPROFILE: home, CLAUDE_CODE_MESSAGING_SOCKET: '',
+      // a checkout with a board address in .env must never send this machine's own key from a test (#4928)
+      CB_BOARD_URL: '', CB_KEY_DIR: join(home, 'no-keys') } });
   assert.ok(Date.now() - t0 < 15_000, 'doctor waited on the board');
   assert.equal(r.status, 1, r.stderr); // the hook check fails: this home has no settings.json
   assert.doesNotMatch(r.stderr, /board|ECONN|ETIMEDOUT/);
