@@ -527,6 +527,7 @@ a new volume and a restore, never just a new image tag.
 | `cb runner` exits: "this machine's runner key is ... and this runner is ..." | the installed key was issued for another runner name or kind | issue one for this runner's name and install it ([the runner on the worker API](#the-job-runner-on-the-worker-api-3222)) |
 | The runner's pane says "the board's notice stream has not opened"; jobs start up to 30 s late | the proxy fails or buffers `/w/v1/events` while calls work | let it pass that path unbuffered ([deploy.md](deploy.md)); no restart |
 | A relay's log says "the board's notice stream has not opened"; messages arrive up to 30 s late | the same | the same |
+| A relay's log says "nothing pushed: this pane is bound as ..." | on the worker API, a name that is not `<name>@<this machine>` | bind the pane again: `cb iam <name>@<machine>` |
 | A relay's log says "not started: CB_BOARD_URL is set but this machine has no machine key" | a board address, no key | install the machine key ([the relay on the worker API](#the-seat-relay-on-the-worker-api-3222)), then `cb relay --restart` or start the session again |
 | The runner's pane repeats "the board refused the notice stream" or "claim failed: the board refused this machine's key" | its key was revoked or mistyped | install a live one; no restart |
 | A worker's `cb` errors "function cb.x(...) does not exist" | the worker's code is older or newer than the VPS's schema | update the worker's checkout (Upgrade) |
@@ -652,20 +653,26 @@ else `.env`'s `DATABASE_URL`), with the **machine** key. A relay inherits the en
 it, so a session with `CB_DATABASE_URL` set keeps its relay on the database. On the API it opens no database
 connection and its log's start line ends `on the worker API`.
 
-1. Issue the machine's key (kind `machine`) and pipe it into `cb key install machine`; `cb key check machine` names it.
-2. Only then set `CB_BOARD_URL` (in `.env`, or in what starts the sessions).
+1. Check the names the machine's panes are bound as (`cb sessions`): each must be `<name>@<machine>`, the machine
+   written exactly as the key has it (lower case). Over the API a delivery can be marked for no other name, so such a
+   pane gets nothing pushed, and its relay's log says `nothing pushed: this pane is bound as ...`: bind it again with
+   `cb iam`.
+2. Issue the machine's key (kind `machine`) and pipe it into `cb key install machine`; `cb key check machine` names it.
+3. Only then set `CB_BOARD_URL` (in `.env`, or in what starts the sessions).
 
 A running relay looks every 2 s and restarts itself when the choice changes to another one that works: `.env` gains or
 loses `CB_BOARD_URL`, or the key file appears for an address already set. A choice that does not work (an address with
-no key, the key file removed) leaves a running relay as it is. A relay that **starts** with such a choice, after a code
-update too, exits and its log says `not started:`: that seat then gets nothing pushed, so install the key before the
-address. A replaced key needs no restart. `cb relay --restart` still works.
+no key, the key file removed) leaves a running relay as it is, after a code update too (its log says
+`not restarting:`, and it runs the old code until the choice works). A relay that **starts** with such a choice (a new
+session, `cb relay --restart`) exits and its log says `not started:`: that seat then gets nothing pushed, so install
+the key before the address. A replaced key needs no restart.
 
 **One key per machine, shared by all its seats.** The limits are per key ([README.md](README.md#security-in-one-place)):
 1200 requests a minute and 8 calls at once. Every relay reads its inbox after each board change, so a machine with many
 seats can reach both. A relay sends a refused call again for up to 10 s, then reads again within 30 s, so a refused
-read makes messages late, and a refused delivery mark has them pushed again. Not load-tested. If the board's log shows
-many 429s for a machine key, raise `CB_API_RATE` (it moves the per-minute limit only).
+read makes messages late. It sends a refused delivery mark again for up to 75 s, past the per-minute window; a mark
+still refused then has the same lines pushed again. Not load-tested. If the board's log shows many 429s for a machine
+key, raise `CB_API_RATE` (it moves the per-minute limit only).
 
 ## Supervisor
 

@@ -18,7 +18,7 @@ import { dirname, join, resolve } from 'node:path';
 import { machine } from '../server/db.ts';
 import { seatKey, seatLockHolder, serveBridge } from './bridge.ts';
 import { call } from './board.ts';
-import { followStream, openRelayBoard, transportChanged } from './relay-board.ts';
+import { followStream, openRelayBoard, ownSeatName, pingVouch, restartFor } from './relay-board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
@@ -204,7 +204,9 @@ async function sendCode() {
 const ME = `${M.trim()}:${PANE.trim()}`;
 type Binding = { actor: string; project: string | null };
 let binding: (Binding & { at: number }) | undefined, bindGen = 0, pings = 0;
-const waiting = new Map<string, Binding & { gen: number }>(); // ping → the read it vouches for
+const vouch = pingVouch<Binding & { gen: number }>((r) => {
+  if (r.gen === bindGen) binding = { actor: r.actor, project: r.project, at: Date.now() };
+});
 // #4336: a Next offer is held SETTLE_MS before it is pushed (cli/settle.ts); on a rebind the held offers were for the
 // old binding, so they go (review M1). A relay restart inside the window drops a held offer too (in memory only).
 const SETTLE_MS = 8_000;
@@ -244,11 +246,7 @@ const heldBinding = (who: { machine: string; pane: string }) =>
     ? { actor: binding.actor, project: binding.project } : undefined;
 function bindNotice(p: string) {
   if (p === ME) { forget(); check(); return; }
-  const read = waiting.get(p);
-  if (!read) return; // another relay's ping
-  waiting.delete(p);
-  for (const k of waiting.keys()) if (Number(k.slice(k.lastIndexOf('#') + 1)) < Number(p.slice(p.lastIndexOf('#') + 1))) waiting.delete(k); // older reads: superseded
-  if (read.gen === bindGen) binding = { actor: read.actor, project: read.project, at: Date.now() };
+  if (p.startsWith(`ping:${ME}#`)) vouch.heard(Number(p.slice(`ping:${ME}#`.length))); // else another relay's ping
 }
 
 // Is the agent alive? The adapter's answer (cli/agents/). For Claude, the socket its endpoint names just before each
@@ -366,6 +364,7 @@ function format(raw: any): string {
 }
 
 let deadLogged = false;
+let foreign: string | undefined; // the name already said not to be this machine's
 async function check() {
   if (busy) { again = true; return; }
   busy = true;
@@ -376,11 +375,19 @@ async function check() {
       if (!(await agentAlive())) { if (!deadLogged) log('check: agent not alive; no heartbeat'); deadLogged = true; break; }
       deadLogged = false;
       // the ping cb.inbox_ping sends is built on the board from the same pane and number
-      const gen = bindGen, n = ++pings, ping = `ping:${ME}#${n}`, sid = sessionNow();
+      const gen = bindGen, n = ++pings, sid = sessionNow();
+      vouch.sent(n);
       lastSession = sid;
       const i = await call('inbox_ping', { machine: M, pane: PANE, after_event: after, session: sid, n }, board);
       // 'project' in i: a board older than #3256 doesn't say it, so cb looks itself up
-      if (gen === bindGen && i.actor && 'project' in i) waiting.set(ping, { actor: i.actor, project: i.project, gen });
+      if (gen === bindGen && i.actor && 'project' in i) vouch.read(n, { actor: i.actor, project: i.project, gen });
+      // over the worker API a delivery is marked only for a name of this machine: any other would be pushed again with
+      // every read, so nothing is pushed until the seat has such a name
+      if (own.api && i.actor && !ownSeatName(i.actor, M)) {
+        if (foreign !== i.actor) log(`nothing pushed: this pane is bound as ${i.actor}, and this machine's key marks deliveries only to a name@${M}: bind it with cb iam <name>@${M}`);
+        foreign = i.actor;
+        break;
+      }
       // #3221: a hold on the board that this read did not start from (a relay that restarted mid-hold reads with no
       // history): read again from the hold's cursor, so the held memory changes come back, once, before anything goes out
       if (i.hold && after !== Number(i.hold.from)) { after = Number(i.hold.from); again = true; continue; }
@@ -457,14 +464,14 @@ async function check() {
       holdClock.seen.clear();
       // #3221 review I2: the hold ends first, on its own, right after the push (or with nothing left to push): a relay
       // that dies in the bookkeeping below must not leave a hold that makes the next one rewind and push it all again
-      if (i.hold) await call('relay_hold', { machine: M, pane: PANE, from_event: null }, board);
+      if (i.hold) await call('relay_hold', { machine: M, pane: PANE, from_event: null }, own.marks);
       if (push) {
-        for (const a of i.asks ?? []) await call('ask_delivered', { id: a.id, upto: a.upto, delivered_to: i.actor, reminder: a.reminder }, board);
-        if (read.length) await call('broadcast_seen', { machine: M, pane: PANE, upto: Math.max(...read) }, board);
+        for (const a of i.asks ?? []) await call('ask_delivered', { id: a.id, upto: a.upto, delivered_to: i.actor, reminder: a.reminder }, own.marks);
+        if (read.length) await call('broadcast_seen', { machine: M, pane: PANE, upto: Math.max(...read) }, own.marks);
         // the answer as pushed (#1346): one changed meanwhile stays answered and goes in the next push
-        for (const a of i.answers) await call('answer_delivered', { id: a.id, delivered_to: i.actor ?? `${PANE}@${M}`, actor: 'relay', sent_back_at: null, answered_at: a.answered_at ?? null }, board);
+        for (const a of i.answers) await call('answer_delivered', { id: a.id, delivered_to: i.actor ?? `${PANE}@${M}`, actor: 'relay', sent_back_at: null, answered_at: a.answered_at ?? null }, own.marks);
         // only the send-back pushed: one rewritten (or sent back again) since stays as it is
-        for (const s of i.sent_back ?? []) await call('answer_delivered', { id: s.id, delivered_to: i.actor ?? `${PANE}@${M}`, actor: 'relay', sent_back_at: s.at }, board);
+        for (const s of i.sent_back ?? []) await call('answer_delivered', { id: s.id, delivered_to: i.actor ?? `${PANE}@${M}`, actor: 'relay', sent_back_at: s.at }, own.marks);
         log(`pushed ${i.hold ? `(held ${step.held}) ` : ''}${i.asks?.length ?? 0} asks, ${i.bugs?.length ?? 0} bugs, ${i.huddles?.length ?? 0} huddle lines, ${i.messages.length} messages, ${i.answers.length} answers, ${i.sent_back?.length ?? 0} sent back, ${i.events.length} events, ${i.broadcasts.length} broadcasts, ${i.next_work.length} next, ${i.memory?.length ?? 0} memory`);
       }
       after = Number(i.last_event);
@@ -546,6 +553,7 @@ setInterval(() => {
 // #4610: a non-Claude seat's prestart starts this relay before herdr starts the agent: it waits for it (relay-seat.ts).
 // A Claude relay starts from its session's hook, the agent already up: no grace, as before.
 let leaving = false, ticking = false; // unbridge() is async: one exit, not one per tick
+let stayed: string | undefined; // why waiting code is not started, said once
 let watch: Watch = { dead: 0, seenAlive: false, startedAt: claude ? -Infinity : Date.now() };
 setInterval(async () => {
   if (leaving || ticking) return;
@@ -563,10 +571,11 @@ setInterval(async () => {
     }
     if (step.leave) { leaving = true; await leave(); return; }
     const v = version(), newCode = v.join() !== born && Date.now() - Math.max(...v) > 3000;
-    // .env, or the key file, now names another way to the board that can be used (page 3222 3.8)
-    const newWay = !newCode && transportChanged(via);
-    if (newCode || newWay) {
-      log(newCode ? 'relay code changed; restarting' : 'this machine\'s way to the board changed; restarting');
+    // new code, or .env or the key file now naming another way to the board (page 3222 3.8)
+    const next = restartFor(via, newCode);
+    if (next && 'stay' in next && stayed !== next.stay) log(`relay code changed; not restarting: ${stayed = next.stay}`);
+    if (next && 'restart' in next) {
+      log(`${next.restart}; restarting`);
       keepCopies();
       release(); leaving = true;
       unbridge().finally(() => { relaunch(); process.exit(0); });

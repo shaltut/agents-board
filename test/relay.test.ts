@@ -14,8 +14,9 @@ import { claudeEndpointPath, readClaudeEndpoint, relaunchEnv, writeClaudeEndpoin
 // these tests are about what is delivered, not the settle window: a session's line goes at once (the window has its own
 // test, which sets it)
 process.env.CB_RELAY_SETTLE_MS = '0';
-// #4927: with CB_TEST_RELAY_MODE=api (test/relay-api.test.ts) every relay here is on this machine's key over the worker
-// API, with no database address in its environment. cb commands these tests run stay on the database.
+// #4927: with CB_TEST_RELAY_MODE=api (test/relay-api.test.ts) every relay these tests start themselves is on this
+// machine's key over the worker API, with no database address in its environment. cb commands they run, and relays a
+// hook or cb starts, stay on the database.
 const API = process.env.CB_TEST_RELAY_MODE === 'api';
 const apiOnly = { skip: !API && 'test/relay-api.test.ts runs it', timeout: 90_000 };
 const worker = API ? await (await import('./api-board.ts')).apiBoardFor() : null;
@@ -112,7 +113,8 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
   try {
     await new Promise((r) => setTimeout(r, 1500)); // relay is listening
     // every session runs one: it names its connections, and holds no more than its LISTEN and one for queries
-    const names = (await sql`select application_name as n from pg_stat_activity where datname = current_database() and application_name like 'cb-relay%' and pid <> pg_backend_pid()`).map((r: any) => r.n);
+    // on the worker API: none on any database of this server (the stand-in for another run's relay aside)
+    const names = (await sql`select application_name as n from pg_stat_activity where (${API} or datname = current_database()) and application_name like 'cb-relay%' and application_name <> 'cb-relay/0000000' and pid <> pg_backend_pid()`).map((r: any) => r.n);
     if (API) assert.deepEqual(names, [], 'on the worker API a relay opens no database connection');
     else assert.ok(names.length >= 1 && names.length <= 2, `cb-relay connections: ${names.length}`);
     // named with its code's version: a rollout is checked with one query (2026-11-18: a monitor guessed wrong)
@@ -1738,11 +1740,12 @@ async function apiSeat(name: string) {
   const sql = await db();
   const pane = `p-api-${name}-${process.pid}`, path = sockPath(`api-${name}`);
   rmSeat(pane);
-  const inbox = fakeInbox(path, 'tok');
-  await inbox.ready;
   await sql`select cb.ensure_project('demo')`; // cb.iam binds to a project that exists
   await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'demo')`;
   await sql`select cb.ask(project => 'demo', body => 'Ship it?', reply_to => ${sql.json({ machine: M, pane })}, actor => 'W1@testbox')`;
+  // last: nothing may fail with the inbox open and no one to close it, or the test process never ends
+  const inbox = fakeInbox(path, 'tok');
+  await inbox.ready;
   const start = () => spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env: seatEnv(pane, path) });
   const delivered = async () => (await sql`select status, delivered_to from cb.questions`)[0];
   return { sql, pane, inbox, start, delivered, end: async (relay: ReturnType<typeof spawn>) => { await inbox.close(); await stopSeat(pane, relay); } };
@@ -1795,6 +1798,24 @@ test('API mode: a notice stream that never opens: the relay says so and its 30 s
     assert.ok(await until(() => s.inbox.got.length > 0, 45_000), relayLog(s.pane));
     assert.match(relayLog(s.pane), /notice stream has not opened.*\/w\/v1\/events/);
   } finally { worker!.restoreStreams(); await s.end(relay); }
+});
+
+test('API mode: a pane bound under the name of another machine gets nothing, not the same lines again and again', apiOnly, async () => {
+  const s = await apiSeat('foreign');
+  await s.sql`select cb.iam(${M}, ${s.pane}, 'W1@elsewhere', 'demo')`;
+  await s.sql`select cb.answer('1', 'Ship now')`;
+  const relay = s.start();
+  const said = () => relayLog(s.pane).match(/nothing pushed: this pane is bound as W1@elsewhere/g)?.length ?? 0;
+  try {
+    assert.ok(await until(() => said() > 0, 15_000), relayLog(s.pane));
+    await s.sql`select cb.task_add(project => 'demo', title => 'nudge', actor => 'orch')`;
+    await wait(1500);
+    assert.deepEqual([s.inbox.got.length, said()], [0, 1], relayLog(s.pane));
+    await s.sql`select cb.iam(${M}, ${s.pane}, 'W1@testbox', 'demo')`;
+    assert.ok(await until(() => s.inbox.got.length > 0, 15_000), relayLog(s.pane));
+    for (let i = 0; i < 100 && (await s.delivered()).status !== 'delivered'; i++) await wait(100);
+    assert.equal((await s.delivered()).status, 'delivered', relayLog(s.pane));
+  } finally { await s.end(relay); }
 });
 
 test('API mode: a board address with no machine key: the relay says why and leaves, on no database', apiOnly, async () => {

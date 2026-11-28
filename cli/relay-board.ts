@@ -2,30 +2,58 @@
 // worker API with this machine's key, where it opens no database connection and never falls back to one. A file of its
 // own: relay.ts runs on import.
 import { apiBoard } from './board.ts';
-import { withConnectRetry } from './connect-retry.ts';
+import { withConnectRetry, type RetryOpts } from './connect-retry.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { connect, databaseUrl } from '../server/db.ts';
 
-/** board: what the relay's own calls run on. forward: where the bridge sends cb's calls, with no retry of its own (cb
- *  has one). url: the address cb names to the bridge, so the two are on one board. db or api, never both. */
-export function openRelayBoard(via: Transport, o: { app: string; code: string }) {
+/** board: what the relay's own calls run on. marks: the calls that record a push. forward: where the bridge sends cb's
+ *  calls, with no retry of its own (cb has one). url: the address cb names to the bridge, so the two are on one board.
+ *  db or api, never both. */
+export function openRelayBoard(via: Transport, o: { app: string; code: string } & Pick<RetryOpts, 'sleep' | 'now'>) {
   if (via.mode === 'db') {
     const db = connect(undefined, { app: o.app, max: 1 }); // check() runs one at a time (busy); LISTEN has its own
-    return { board: db as any, forward: db as any, url: databaseUrl(), db, api: null };
+    return { board: db as any, marks: db as any, forward: db as any, url: databaseUrl(), db, api: null };
   }
   const api = apiBoard({ url: via.url, keyFile: via.keyFile, code: o.code });
-  // a call the board did not take (too many at once from this machine's key, a restart) is sent again: a delivery mark
-  // that is lost has the same lines pushed again
-  return { board: withConnectRetry(api), forward: api as any, url: via.url, db: null, api };
+  // a call the board did not take (too many at once from this machine's key, a restart) is sent again. A mark that is
+  // lost has the same lines pushed again, so it is tried past the per-minute limit's window
+  const again = (budgetMs: number) => withConnectRetry(api, { budgetMs, sleep: o.sleep, now: o.now });
+  return { board: again(10_000), marks: again(75_000), forward: api as any, url: via.url, db: null, api };
 }
 
-/** True when this machine's way to the board is now another one that can be used: the relay then restarts. A choice that
- *  cannot be used (a board address with no key) keeps the running relay as it is. */
-export function transportChanged(was: Transport, choose: () => Transport = () => chooseTransport('machine')): boolean {
+/** Why the running relay should restart, why it must not although new code waits, or null. It restarts for new code or
+ *  for another way to the board that can be used (page 3222 3.8). Never into one that cannot (a board address with no
+ *  key): the new relay would exit and leave the seat with none. */
+export function restartFor(was: Transport, newCode: boolean, choose: () => Transport = () => chooseTransport('machine')):
+  { restart: string } | { stay: string } | null {
   let now: Transport;
-  try { now = choose(); } catch { return false; }
-  return JSON.stringify(now) !== JSON.stringify(was);
+  try { now = choose(); } catch (e: any) { return newCode ? { stay: String(e?.message ?? e) } : null; }
+  if (newCode) return { restart: 'relay code changed' };
+  return JSON.stringify(now) === JSON.stringify(was) ? null : { restart: 'the way to the board changed' };
 }
+
+/** #3256: what an inbox read said of the seat's binding is kept only once the ping that read sent comes back. The two
+ *  travel on different connections and either may be first: over the worker API the ping usually is. */
+export function pingVouch<T>(vouched: (read: T) => void) {
+  const waiting = new Map<number, { read?: T; heard?: true }>(); // by the read's number
+  const settle = (n: number) => {
+    const w = waiting.get(n);
+    if (!w?.heard || w.read === undefined) return;
+    for (const k of waiting.keys()) if (k <= n) waiting.delete(k); // older reads: superseded
+    vouched(w.read);
+  };
+  return {
+    sent(n: number) {
+      waiting.set(n, {});
+      for (const k of waiting.keys()) if (k <= n - 20) waiting.delete(k); // a failed read or a lost ping
+    },
+    read(n: number, value: T) { const w = waiting.get(n); if (w) { w.read = value; settle(n); } },
+    heard(n: number) { const w = waiting.get(n); if (w) { w.heard = true; settle(n); } },
+  };
+}
+
+/** cb._actor_ok for a machine key: over the worker API a delivery can be marked only for a name@<this machine>. */
+export const ownSeatName = (name: string, machine: string) => /^[^\s@]+@[^\s@]+$/.test(name) && name.split('@')[1] === machine;
 
 type Streams = Pick<ReturnType<typeof apiBoard>, 'events'>;
 
@@ -46,7 +74,7 @@ export function followStream(api: Streams, channels: string[], on: (channel: str
   };
   open();
   const quiet = setTimeout(() => {
-    if (!opened) say(`the board's notice stream has not opened in ${quietMs / 1000} s: reading every 30 s, and still trying it. If this stays, check that the proxy passes /w/v1/events unbuffered`);
+    if (!opened) say(`the board's notice stream has not opened in ${quietMs / 1000} s: reading every 30 s, and still trying it. If this stays, check CB_BOARD_URL and the key with cb key check, and that the proxy passes /w/v1/events unbuffered`);
   }, quietMs);
   return { close: () => { clearTimeout(quiet); clearTimeout(later); stream.close(); } };
 }
