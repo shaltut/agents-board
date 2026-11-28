@@ -42,7 +42,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
     tell_delivery users_overview
   `),
   // users, sign-ins and the GitHub watch are the owner's: never over the worker API
-  ...list(never, 'github_mute github_watch_add github_watch_remove keys_list user_add user_known user_password user_set_role'),
+  ...list(never, 'github_mute github_watch_add github_watch_remove keys_list user_add user_password user_set_role'),
   ...list({ ...never, ...rows }, 'user_show'),
   // the runner's own. Each that writes names its runner as `runner`, which the API holds to the key's: one without that
   // argument must not be listed here (test/worker-api.test.ts checks). The two reads give counts and cancelled ids.

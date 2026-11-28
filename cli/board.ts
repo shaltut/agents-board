@@ -111,6 +111,10 @@ export function apiBoard(o: ApiOpts) {
 
   return {
     async api(fn: string, args: Record<string, unknown>, rows: boolean): Promise<any> {
+      // no kind of key is served it, so nothing is sent: the server would only say the function does not exist
+      if (OPS[fn] && !OPS[fn]!.kinds.length) {
+        throw error('42883', `a worker key does not open cb.${fn}: it needs the board's database, so do it on the board's pages or its server`);
+      }
       const body = JSON.stringify({ args: Object.fromEntries(Object.entries(args).map(([k, v]) => [k, wire(v)])) });
       const { result } = await exchange('POST', `/w/v1/call/${fn}`, body);
       return rows ? result.map(reviveRow) : revive(result);
