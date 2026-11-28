@@ -51,7 +51,7 @@ Questions handed to someone move from "Waiting on you" to "Waiting on others" an
 - Wrong name or password: one message, after a second. 5 wrong tries for a name from one address lock that name there
   for 2 minutes (same message, even with the right password). Someone else failing elsewhere never locks you out.
 - Everyone can **change their password** and **sign out** (admins: their name at the top; members: the buttons at the top). A member who signed in by link sets a
-  first password there without a current one. An admin who changes their password is signed out of every other
+  first password there without a current one. Changing or resetting a password signs that person out of every other
   browser (a member's link keeps working). A password sign-in lasts 90 days.
 - Forgot the password: an admin resets a member's on the Users page (**Reset password**); only you reset another
   admin's. Yours, if you can't sign in: from the VPS shell ([ops/maintain.md](ops/maintain.md#users)).
