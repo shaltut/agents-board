@@ -97,7 +97,8 @@ test('no key, a bad key or a revoked key: 401, and no cookie or link signs a wor
   const key = await issue(sql);
   const wrongSecret = key.slice(0, -1) + (key.endsWith('A') ? 'B' : 'A');
   const unknownId = `cbk1_0000000000_${key.slice(-43)}`;
-  const [{ token }] = await sql`insert into cb.users (name, display, role, token) values ('ada', 'Ada', 'admin', 'synthetic-cookie') returning token`;
+  const [{ token }] = await sql`select cb.user_add('ada', 'Ada') as token`; // a live web sign-in (#4868: stored hashed)
+  assert.ok(token);
   const refused: Record<string, string>[] = [{}, bearer(''), bearer('cbk1_short'), bearer(wrongSecret), bearer(unknownId), { cookie: `cb_user=${token}` }];
   for (const headers of refused) {
     for (const [method, path] of [['POST', '/w/v1/call/task_add'], ['GET', '/w/v1/hello'], ['GET', '/w/v1/events?ch=cb']] as const) {
