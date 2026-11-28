@@ -557,9 +557,9 @@ supervisor reach the board through its API with a per-machine key. **Every step 
      `CB_DATABASE_URL` in the environment (a shell profile, an already running pane) still wins over `CB_BOARD_URL`.
      Step 1 below is the proof.
   4. Check the name each seat's pane is bound as (`cb sessions`): it must be `<name>@<machine>`, the machine written
-     **exactly as the machine key has it, case included** (`cb key check machine` prints it). Over the API nothing is
-     pushed to a pane bound under any other name, and its relay's log says `nothing pushed: this pane is bound as ...`.
-     Bind it again with `cb iam`, with the same project and role flags, then see that it still shows the work it held
+     **exactly as the machine key has it, case included** (`cb key check machine` prints it). Over the API the key takes
+     nothing written for any other name: once an answer, an ask or a card offer waits for such a pane, nothing more is
+     pushed to it, and its relay's log says `nothing pushed: this pane is bound as ...`. Bind it again with `cb iam`, with the same project and role flags, then see that it still shows the work it held
      (`cb mine`). Check the names once more after step 2.
 - The load test of the worker API (card #4931) has reported: all the seats of a machine share its one key, and so its
   limits.
