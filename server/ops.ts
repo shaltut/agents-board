@@ -41,7 +41,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
     tell_delivery users_overview
   `),
   // users, sign-ins and the GitHub watch are the owner's: never over the worker API
-  ...list(never, 'github_mute github_watch_add github_watch_remove user_add user_known user_password user_set_role'),
+  ...list(never, 'github_mute github_watch_add github_watch_remove keys_list user_add user_known user_password user_set_role'),
   ...list({ ...never, ...rows }, 'user_show'),
   // the runner's: not served yet. The slice that moves the runner (S4) gives them its kind, once each is bound to the
   // key's runner (some name it by another argument, or by a job).
