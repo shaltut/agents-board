@@ -44,15 +44,17 @@ his PC and MacBook and the people he shares it with all use one board.
   - the **GitHub watch** (`server/github.ts`): every 3 minutes, `gh api` for each repo `cb github` lists; one card per
     PR, one short message per poll to orch. GitHub text is always marked untrusted.
 - **The worker API** (`server/worker.ts`, `/w/v1` on the same server, #3222): what workers call instead of Postgres;
-  of them, the job runner can so far ([maintain.md](maintain.md#the-job-runner-on-the-worker-api-3222)). `GET /w/v1/hello`; `POST /w/v1/call/<function>` with `{"args": {...}}`, for the functions
+  of them, the job runner ([maintain.md](maintain.md#the-job-runner-on-the-worker-api-3222)) and the seat relay
+  ([maintain.md](maintain.md#the-seat-relay-on-the-worker-api-3222)) can so far. `GET /w/v1/hello`; `POST /w/v1/call/<function>` with `{"args": {...}}`, for the functions
   `server/ops.ts` lists for the key's kind (anything else is 404, code `42883`); `GET /w/v1/events?ch=<channel>`,
-  server-sent events (a machine key: `cb`, and `cb_bind` for its own panes; a runner key: `cb_jobs`) with a ping every
+  server-sent events (a machine key: `cb`, and `cb_bind` for its own panes, a relay's inbox pings included; a runner
+  key: `cb_jobs`) with a ping every
   25 s. A time or bytes in a result, or in a row's own column, arrives as `{"$date": ...}` or `{"$bytes": ...}`.
   A 503 with `"never_ran": true` means the call never ran and is safe to send again; no other failure says so.
 - **The `cb` CLI** (`cli/cb.ts`, `cb help`): how sessions use the board. It talks to Postgres directly
   (`CB_DATABASE_URL`), so it runs on the worker machines, not on the VPS.
-- **The relay** (`cli/relay.ts`): one per session, started by the SessionStart hook; LISTENs and pushes answers and
-  messages into that Claude Code session as they happen.
+- **The relay** (`cli/relay.ts`): one per session, started by the SessionStart hook; LISTENs (on the worker API: follows
+  `/w/v1/events`) and pushes answers and messages into that Claude Code session as they happen.
 - **Hooks** (`hooks/`): `deny-ask.mjs` turns Claude's AskUserQuestion into `cb ask`; `session-start.mjs` points new
   sessions at `cb start`, and after a compaction or a resume hands a bound pane what `cb resume` and `cb role <role>`
   print (at most 2 s; the hint alone when the board does not answer); `usage-stop.mjs` (off until switched on:
