@@ -538,6 +538,9 @@ supervisor reach the board through its API with a per-machine key. **Every step 
      `CB_DATABASE_URL` in the environment (a shell profile, an already running pane) still wins over `CB_BOARD_URL`.
      Step 1 below is the proof.
 
+  The runner's own steps, the name its key must carry among them:
+  [The job runner on the worker API](#the-job-runner-on-the-worker-api-3222).
+
   **Whoever holds a runner key is that runner:** it can take that runner's jobs and report any result, a false pass
   included. A job runs as the runner's own user, so the code it tests could read the key file. If a runner's machine or
   a job's code is in doubt, revoke the key and run what it reported since again.
