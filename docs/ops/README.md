@@ -43,6 +43,12 @@ his PC and MacBook and the people he shares it with all use one board.
   - the **Telegram bot** (`server/telegram.ts`): pushes Ahmed's open questions, takes his answers;
   - the **GitHub watch** (`server/github.ts`): every 3 minutes, `gh api` for each repo `cb github` lists; one card per
     PR, one short message per poll to orch. GitHub text is always marked untrusted.
+- **The worker API** (`server/worker.ts`, `/w/v1` on the same server, #3222; no worker uses it yet): what workers will
+  call instead of Postgres. `GET /w/v1/hello`; `POST /w/v1/call/<function>` with `{"args": {...}}`, for the functions
+  `server/ops.ts` lists for the key's kind (anything else is 404, code `42883`); `GET /w/v1/events?ch=<channel>`,
+  server-sent events (a machine key: `cb`, and `cb_bind` for its own panes; a runner key: `cb_jobs`) with a ping every
+  25 s. A time or bytes in a result, or in a row's own column, arrives as `{"$date": ...}` or `{"$bytes": ...}`.
+  A 503 with `"never_ran": true` means the call never ran and is safe to send again; no other failure says so.
 - **The `cb` CLI** (`cli/cb.ts`, `cb help`): how sessions use the board. It talks to Postgres directly
   (`CB_DATABASE_URL`), so it runs on the worker machines, not on the VPS.
 - **The relay** (`cli/relay.ts`): one per session, started by the SessionStart hook; LISTENs and pushes answers and
@@ -75,6 +81,19 @@ Postgres listens only on the VPS's Tailscale address.
 **Sessions are named, not authenticated.** A session's actor is `W3@macbook`, `orch@shaltoot` and so on. Only a
 signed-in admin (or the dashboard on Ahmed's PC, before the move) can act as `ahmed`.
 
+**Worker keys** (the worker API only). A key is `cbk1_<id>_<secret>`, made for one machine and one kind (`machine`,
+`runner`, `supervisor`), at most two live per machine and kind. The board stores only the sha256 of the secret
+(`cb.worker_keys`). A machine key:
+
+- calls only the listed functions, never the owner's: no answering, no users or sign-ins, no GitHub watch settings, no
+  typing into a session, no project states, no keys;
+- writes only as `name@<its machine>`, never as `ahmed`, and for its own machine; each of its events carries the key's
+  id (`cb.events.client`);
+- **reads the whole board**: a read may name any session or project. `reply_to` (where an answer is delivered) is the
+  caller's own text, as it is today.
+
+A runner key and a supervisor key can call nothing yet.
+
 ## Security, in one place
 
 - Passwords: bcrypt (pgcrypto, cost 10), at least 8 characters. The cookie `cb_user` is HttpOnly, SameSite=Lax, and
@@ -83,8 +102,26 @@ signed-in admin (or the dashboard on Ahmed's PC, before the move) can act as `ah
   with `CB_BEHIND_CLOUDFLARE=1`, since a client reaching nginx directly could send it). A proxy told to take the
   client address from a header the client sends breaks this: [check it](maintain.md#cut-over-workers-off-the-database-3222-s7).
 - CSRF: a POST whose `Origin` is not the board's own `Host` is refused. The proxy must pass `Host` through unchanged.
-- An admin's token (their cookie) is never shown or sent anywhere; a member's link is their token, shown only on the
-  Users page, to admins.
+- **A board key (a worker key) is never logged, printed, copied or put in an error.** `cb.key_issue` returns it once,
+  to the owner. Under `/w` only that key signs a request in: no cookie, link or local trust does, and no CSRF check
+  applies, since a browser never sends the key by itself. A call runs for 30 s at most. The board logs one line per
+  request: key id, function, status, time, and for a 5xx the error's code; never an argument, a result or an error's
+  text. A revoked key is refused from its next request; a stream it already has open ends at its next check, up to
+  25 s later.
+- **What the worker API lets anyone take** (each refusal is a 429 with `Retry-After`, which `cb` sends again; all of it
+  is counted in the server's memory, so a restart forgets it):
+  - *A stranger:* 20 failed sign-ins a minute from one address (the one the password lock counts), after which keys not
+    seen to work are not even looked up from it. Such keys are looked up four at a time in all, so strangers never hold
+    the database pool. A key that has worked since the server started is unaffected. Behind a shared address (a
+    Cloudflare edge with `CB_BEHIND_CLOUDFLARE=0`), a flood can keep a worker's first sign-in after a restart waiting.
+  - *One key, a leaked one included:* 1200 requests a minute (`CB_API_RATE`), 8 calls in flight, 64 open event streams,
+    and 2 bodies over 1 MB at once. All keys together: 64 calls, 512 streams, 4 large bodies.
+  - *A request:* 1 MB at most (16 MB for a question with pictures, which is about 11 MB of picture files; over the
+    database a question takes 6 of 5 MB), and its body must arrive within 60 s.
+- Sign-ins (`cb.sign_ins`) are stored as SHA-256 hashes: each password sign-in gets its own cookie value (90 days),
+  and a member's link is shown once, to the admin who makes it. An admin's cookie is never shown anywhere. Reading the
+  database or a backup gives nothing that signs in. It does not stop a holder of the database password, who can still
+  add a sign-in or set a password, and can read the password hashes.
 - The server trusts "plainly local" requests only on Ahmed's PC (HOST on loopback, no proxy headers). In the container
   `HOST=0.0.0.0` and `CB_TRUST_LOCAL=0`, so everyone signs in.
 - Secrets live in `deploy/.env` on the VPS (mode 600, git-ignored): the database password, the Telegram bot token, the

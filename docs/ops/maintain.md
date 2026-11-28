@@ -397,8 +397,31 @@ Then tell the sessions: `dc exec board cb broadcast "The board was restored to <
 
 ## Users
 
-Day to day, on the board: Users (key 7). Add a member, copy their link or set a password, put them on projects, make
-an admin, remove someone. Everyone changes their own password at the top of the page (admins: under their name).
+Day to day, on the board: Users (key 7). Add a member, copy their link (shown once) or set a password, put them on
+projects, make an admin, remove someone. Everyone changes their own password at the top of the page (admins: under
+their name).
+
+**Sign-ins are stored as hashes (#4868).** The first setup with that change turns each user's old plain value into a
+hashed sign-in and empties `cb.users.token`: existing links and signed-in browsers keep working. Backups taken before
+it still hold the old values, which work until replaced (**New link**, or **Sign out everywhere** for an admin). Let
+the new container apply this schema (the [upgrade](#upgrade) does): applied ahead of it, the old server cannot sign
+anyone in once the column is empty.
+
+**Rolling the board back past that change** leaves the older code without its sign-in column as it expects it: empty
+and without its default, or (on a board first set up after the change) not there at all. Everyone is signed out and an
+admin cannot sign in. **Copy these statements before you roll back** (the older checkout does not have this page), run
+them after the older code is up, then send members new links:
+
+```bash
+dc exec -T db psql -U cb -d claude_board -v ON_ERROR_STOP=1 -1 <<'SQL'
+alter table cb.users add column if not exists token text;
+update cb.users set token = gen_random_uuid()::text where token is null;
+alter table cb.users alter column token set default gen_random_uuid()::text, alter column token set not null;
+create unique index if not exists users_token_key on cb.users (token);
+SQL
+```
+
+Deploying the change again turns those values into hashes the same way.
 
 From the VPS shell, when the board itself can't be used (no admin can sign in):
 
@@ -410,6 +433,26 @@ dc exec -e PGAPPNAME=cb-web board cb user role cai admin                       #
 
 A locked name (5 wrong passwords from one address) unlocks by itself after 2 minutes; `dc restart board` clears every
 lock at once. Removing someone, or a new link for a member, is on the Users page only.
+
+## Worker keys (#3222)
+
+What a machine will sign in to the worker API with ([README.md](README.md#who-can-do-what)); no worker uses one yet.
+Making and revoking a key is Ahmed's, from the VPS shell. `<machine>` is the name the board knows the machine by (its
+`CB_MACHINE`, else its hostname), in lower case.
+
+```bash
+dc exec -e PGAPPNAME=cb-web db psql -U cb -d claude_board -qAt -c "select cb.key_issue('<machine>', 'machine')"
+dc exec -e PGAPPNAME=cb-web db psql -U cb -d claude_board -qAt -c "select cb.key_issue('<machine>', 'runner', '<runner name>')"
+dc exec db psql -U cb -d claude_board -c "select jsonb_pretty(cb.keys_list())"   # no secrets: ids, machines, last use
+dc exec -e PGAPPNAME=cb-web db psql -U cb -d claude_board -c "select cb.key_revoke('<id>')"
+```
+
+`key_issue` prints the key **once** and the board cannot show it again. Send it straight into where the worker keeps it:
+never into a card, a message, a file in the repo or a chat. To replace a key, issue the new one, install it, then revoke
+the old one (two may be live). A revoked key is refused from its next request, and its open event streams end within
+25 s. Lost or leaked: revoke it. What a key did: `select * from cb.events where client = '<id>' order by id`, and
+`dc logs board | grep 'worker api: key <id>'`. `CB_API_RATE` in `.env` changes the limit of 1200 requests a minute per
+key.
 
 ## GitHub watch: Ahmed's own login (#3221)
 
@@ -621,6 +664,10 @@ a new volume and a restore, never just a new image tag.
 | `healthz` 503, board logs `ECONNREFUSED db` | Postgres is down or still starting | `dc ps`, `dc logs db` |
 | db won't start: "cannot assign requested address" | Tailscale wasn't up when Docker started, so `CB_PG_BIND` doesn't exist yet | `sudo systemctl enable tailscaled`; `dc up -d db` |
 | A worker's `cb` says "board unreachable at 100.x.y.z" | the VPS, Tailscale or Postgres is down, or the URL/password is wrong | `tailscale ping vps2`; `dc ps`; check the worker's URL |
+| The worker API answers 401 "unknown or revoked worker key" | a mistyped or revoked key | `cb.keys_list()` (Worker keys): issue a new one |
+| The worker API answers 429 "too many requests with this key" or "in flight" or "open streams" | one key made over 1200 requests in a minute, or holds too much at once ([README.md](README.md#security-in-one-place)) | the log names the key id; find what loops, or raise `CB_API_RATE` |
+| The worker API answers 429 "too many failed sign-ins from this address" | something there keeps sending a revoked or mistyped key, so a newly installed one is not looked up | stop it (the log's 401 lines name the key id); it clears within a minute |
+| The worker API answers 413 to `cb ask` with pictures | over 16 MB for the request | fewer or smaller pictures |
 | A worker's `cb` errors "function cb.x(...) does not exist" | the worker's code is older or newer than the VPS's schema | update the worker's checkout (Upgrade) |
 | No Telegram pushes | no token, or another server polls with it (409 in the logs) | `TELEGRAM_BOT_TOKEN` in `.env`; stop the other server |
 | Log: "another board server polls Telegram and GitHub" | a second server (the PC's?) holds the poller lock | stop it; this one takes over within a minute |
@@ -799,7 +846,7 @@ new setting and wind-down work the same. The squad `count` per role is the most 
   once in its log (`cannot check <seat> for a quota stop`);
 - switches a stopped seat to its squad's backup, only where the owner turned **Automatic backup** on for the project
   (settings page, off by default: a switch can send the project's code to the backup's provider) and the squad is
-  supervised with its pipeline on (a squad with no pipeline is only told). The words must also stand where the CLI prints its own limit message (at the start of a line, the input
+  supervised, with its pipeline on or off. The words must also stand where the CLI prints its own limit message (at the start of a line, the input
   area right below, nothing the agent printed after it); elsewhere the lead is only told. A seat, never the lead, seen
   stopped like that at two checks in a row, in the same pane, with nothing done on the board in between is
   closed with its cards, which stay its own, and started under its name on the first later entry of its `fallback`
