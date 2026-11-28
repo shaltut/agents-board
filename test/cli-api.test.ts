@@ -116,10 +116,8 @@ test('a board that cannot be reached: exit 3, named by its own address', { timeo
   assert.match(r.err, /board unreachable at board\.invalid/);
   assert.equal(install.fallbacks(), before);
   // the fault log (it is what cb triage files cards from) is about this board, and does not keep its name
-  const lines = readdirSync(faults).flatMap((f) => readFileSync(join(faults, f), 'utf8').trim().split('
-'));
-  assert.equal(lines.length, 1, lines.join('
-'));
+  const lines = readdirSync(faults).flatMap((f) => readFileSync(join(faults, f), 'utf8').trim().split(/\r?\n/));
+  assert.equal(lines.length, 1, lines.join(' | '));
   assert.equal(JSON.parse(lines[0]!).board, 'remote');
   assert.doesNotMatch(lines[0]!, /board\.invalid/);
 });
@@ -132,7 +130,7 @@ test('a board on this machine that refuses: cb says so, and starts no database o
   await new Promise((ok) => closed.close(ok));
   const r = await cb(['mine'], { CB_BOARD_URL: `http://127.0.0.1:${port}` });
   assert.equal(r.status, 1, `${r.out}${r.err}`);
-  assert.match(r.err, new RegExp(`board refused the connection at 127\.0\.0\.1:${port}`));
+  assert.ok(r.err.includes(`board refused the connection at 127.0.0.1:${port}`), r.err);
   assert.match(r.err, /cb key check/);
   assert.equal(install.fallbacks(), before);
 });
