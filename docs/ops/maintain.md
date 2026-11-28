@@ -555,6 +555,13 @@ supervisor reach the board through its API with a per-machine key. **Every step 
   3. `cb key check <kind>` for each. **A pass shows that the key works, not that the machine has left the database:**
      `CB_DATABASE_URL` in the environment (a shell profile, an already running pane) still wins over `CB_BOARD_URL`.
      Step 1 below is the proof.
+  4. Check the name each seat's pane is bound as (`cb sessions`): it must be `<name>@<machine>`, the machine written
+     **exactly as the machine key has it, case included** (`cb key check machine` prints it). Over the API nothing is
+     pushed to a pane bound under any other name, and its relay's log says `nothing pushed: this pane is bound as ...`.
+     Bind it again with `cb iam`, with the same project and role flags, then see that it still shows the work it held
+     (`cb mine`). Check the names once more after step 2.
+- The load test of the worker API (card #4931) has reported: all the seats of a machine share its one key, and so its
+  limits.
 
   The runner's own steps, the name its key must carry among them:
   [The job runner on the worker API](#the-job-runner-on-the-worker-api-3222).
@@ -580,7 +587,8 @@ address is a worker still connected: find it before you go on.
 **2. Take the database address off every worker.** The PC's `.env` `DATABASE_URL`, the Mac's `CB_DATABASE_URL` (its
 shell profile), and any other copy. Move the Telegram bot token off the PC. Delete the PC's old local cluster, the
 `.pgdata` folder **of the main checkout only**, and only after you have looked at what it is: a worktree's own `.pgdata`
-is its test cluster. Restart relays, the runner and the supervisor, then `cb key check` and step 1 again.
+is its test cluster. Restart relays, the runner and the supervisor, then `cb key check` and step 1 again, and check
+each seat's pane name against its machine key once more ("Before the day"): re-bind any that differs.
 
 **3. Close the database's port.** The cut-over commit removes the two `ports:` lines under `db:` in
 `deploy/compose.yml`; then `dc up -d db`. `docker port $(dc ps -q db)` must print nothing. Backups and `dc exec db psql`
