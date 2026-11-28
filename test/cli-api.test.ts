@@ -5,7 +5,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { freshDb } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
 import { hookInstall } from './fixtures/hook-install.ts';
@@ -75,6 +75,19 @@ test('cb ask --to a teammate works over the API, and an unknown name is still re
   assert.equal(install.fallbacks(), before);
 });
 
+test('cb assign hands a card to a teammate over the API, and refuses an unknown name', { timeout: 120_000 }, async () => {
+  const { sql, cb } = await board(), before = install.fallbacks();
+  await sql`select cb.task_add(project => 'demo', title => 'synthetic card')`;
+  const [{ id }] = await sql`select max(id) as id from cb.tasks`;
+  const ok = await cb(['assign', `#${id}`, 'cai']);
+  assert.equal(ok.status, 0, ok.err);
+  const wrong = await cb(['assign', `#${id}`, 'nobody']);
+  assert.equal(wrong.status, 1, wrong.out);
+  assert.match(wrong.err, /unknown user nobody/);
+  assert.equal((await sql`select assignee from cb.tasks where id = ${id}`)[0].assignee, 'cai');
+  assert.equal(install.fallbacks(), before);
+});
+
 test('the owner\'s commands say that a worker key does not open them', { timeout: 120_000 }, async () => {
   const { cb } = await board(), before = install.fallbacks();
   for (const args of [['user', 'add', 'dee', 'Dee'], ['keys']]) {
@@ -100,5 +113,18 @@ test('a board that cannot be reached: exit 3, named by its own address', { timeo
   const r = await cb(['mine'], { CB_BOARD_URL: 'https://board.invalid' }); // a name that never resolves
   assert.equal(r.status, 3, `${r.out}${r.err}`);
   assert.match(r.err, /board unreachable at board\.invalid/);
+  assert.equal(install.fallbacks(), before);
+});
+
+test('a board on this machine that refuses: cb says so, and starts no database of its own', { timeout: 120_000 }, async () => {
+  const { cb } = await board(), before = install.fallbacks();
+  const closed = net.createServer();
+  await new Promise<void>((ok) => closed.listen(0, '127.0.0.1', ok));
+  const { port } = closed.address() as AddressInfo;
+  await new Promise((ok) => closed.close(ok));
+  const r = await cb(['mine'], { CB_BOARD_URL: `http://127.0.0.1:${port}` });
+  assert.equal(r.status, 1, `${r.out}${r.err}`);
+  assert.match(r.err, new RegExp(`board refused the connection at 127\.0\.0\.1:${port}`));
+  assert.match(r.err, /cb key check/);
   assert.equal(install.fallbacks(), before);
 });
