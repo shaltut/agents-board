@@ -304,7 +304,7 @@ function Access({ p }: { p: Person }) {
         </> : (
           // Shown as text, not dots: Ahmed types it to send it on. autoComplete off keeps it out of his own password manager.
           <form className="flex min-w-0 flex-1 items-center gap-1.5"
-            onSubmit={async (e) => { e.preventDefault(); if (await run('user_password', { password: pw }, () => `Password set for ${p.display}. Send it to them privately.`)) setPw(null) }}>
+            onSubmit={async (e) => { e.preventDefault(); if (await run('user_password', { password: pw }, () => `Password set for ${p.display}, and their browsers are signed out. Send it to them privately.`)) setPw(null) }}>
             <Input autoFocus required minLength={8} value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="off" spellCheck={false}
               placeholder="8 characters or more" aria-label={`New password for ${p.display}`} className="h-7 min-w-0 flex-1 font-mono text-xs"
               onKeyDown={(e) => { if (e.key === 'Escape') setPw(null) }} />

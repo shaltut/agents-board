@@ -158,10 +158,10 @@ app.use('/api/*', async (c, next) => {
                                password_expired as expired from cb.users where name = ${u.name} for no key update`;
       if (row?.has && !row.ok) return { wrong: true, value: null };
       await callFn('user_password', { name: u.name, password: b.password, actor: u.name }, tx);
-      // an admin's cookie is their only credential besides the password: a new one ends every other sign-in (a
-      // stolen cookie included). A member's link and browsers keep working (New link ends them), except after an
-      // expired password: whoever else signed in with it must not come through with this change.
-      const value = u.role === 'admin' || row?.expired ? (await tx`select cb.sign_in_new(${u.name}, true) as value`)[0]!.value as string : null;
+      // that ended every browser signed in as them, this one too: it gets a new session. For an admin every other way
+      // in goes with it. A member's link keeps working (New link ends it), except after an expired password.
+      const ends = u.role === 'admin' || !!row?.expired;
+      const value = (await tx`select cb.sign_in_new(${u.name}, ${ends}) as value`)[0]!.value as string;
       return { wrong: false, value };
     }).catch((e: any) => {
       if (e?.code !== 'P0001') throw e; // a rule's own refusal is the answer; anything else is a fault

@@ -431,6 +431,10 @@ read -rs PW && printf %s "$PW" | dc exec -T -e PGAPPNAME=cb-web board cb user pa
 dc exec -e PGAPPNAME=cb-web board cb user role cai admin                       # or member
 ```
 
+**Setting someone's password signs out every browser signed in as them**, here or from the shell, so a reset takes an
+account back from whoever else knew the old one. A member's link keeps working. Then read the board's history for what
+was done under that name.
+
 A locked name (5 wrong passwords from one address) unlocks by itself after 2 minutes; `dc restart board` clears every
 lock at once. Removing someone, or a new link for a member, is on the Users page only.
 
@@ -540,10 +544,13 @@ supervisor reach the board through its API with a per-machine key. **Every step 
 
   Never set `1` while anything but Cloudflare can reach those ports.
 - Every machine has its keys and is switched to the API, **in this order**:
-  1. Install the keys: `cb key install <kind>` for each kind the machine runs (`machine`, `runner`, `supervisor`),
-     **the machine key first**.
-  2. Only then set `CB_BOARD_URL`, the board's https address, and restart its relays, runner and supervisor. In a
-     checkout's `.env` it moves **every** `cb` on that checkout to the API, and each kind then needs its own key: a
+  1. Install the keys, for each kind the machine runs (`machine`, `runner`, `supervisor`), **the machine key first**.
+     A key is stored for one board (#4929), so give its address to that one command, with the key on stdin:
+     `CB_BOARD_URL=https://<board> cb key install <kind>` (in PowerShell, set `$env:CB_BOARD_URL` first and remove it
+     after). **A key installed before that change names no board and is not sent: install it again.** A board that
+     moves needs new keys.
+  2. Only then set `CB_BOARD_URL`, the board's https address, to stay, and restart its relays, runner and supervisor.
+     In a checkout's `.env` it moves **every** `cb` on that checkout to the API, and each kind then needs its own key: a
      board address with no key is an error, never a quiet way back to the database.
   3. `cb key check <kind>` for each. **A pass shows that the key works, not that the machine has left the database:**
      `CB_DATABASE_URL` in the environment (a shell profile, an already running pane) still wins over `CB_BOARD_URL`.
@@ -647,14 +654,23 @@ expiry: make it one never used before.
 
 Then for each member: Users, **New link**, and send it (it is shown once). One who had a password is asked for the old
 one and a new one; if they have forgotten it, set one for them on the Users page. **A restore of a backup from before
-this step brings the old sign-ins and passwords back:** run both commands again after any such restore.
+this step brings the old sign-ins and passwords back:** run both commands again after any such restore. Otherwise run
+it once. **A second run ends every sign-in made since the first, and expires every password set since:** those people
+must choose another one. It counts only the passwords it newly expires.
 
 **7. New keys and a new bot token.** Revoke every worker key and issue new ones (`cb key install <kind>` on each
 machine, then `cb key check`), and rotate the Telegram bot token ([Secrets](#secrets)).
 
 **Rolling back.** Steps 2 and 3 can be undone with the new password. To send a machine, or its runner, back to the
 database before step 3: remove `CB_BOARD_URL`, or start it with `CB_DATABASE_URL` set. **Removing only a key does
-not:** with a board address and no key it refuses to start. Steps 4 to 7 are not meant to be undone.
+not:** with a board address and no key it refuses to start. Steps 4 to 7 are not meant to be undone. **Rolling the
+code back after step 6 opens the expired passwords again:** an older server does not look at the expiry, so the old
+passwords, and any browser signed in with one since, get the whole of their account. If you must, first set a new
+password for everyone whose password is still expired (that also signs their browsers out; the first query names them):
+
+```bash
+dc exec -T db psql -U cb -d claude_board -c "select name from cb.users where password_expired order by name"
+```
 
 ## Disk and housekeeping
 

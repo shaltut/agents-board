@@ -2475,7 +2475,7 @@ begin
     raise exception 'these admins have no password, and could not sign in again: %. Set one for each first (docs/ops/maintain.md, "Users"); nothing was changed', bare;
   end if;
   -- the users first: a sign-in or a password change under way is waited for, so no session appears behind the delete
-  update cb.users u set password_expired = true where u.password is not null;
+  update cb.users u set password_expired = true where u.password is not null and not u.password_expired;
   get diagnostics passwords = row_count;
   select count(*) filter (where s.kind = 'session'), count(*) filter (where s.kind = 'link') into browsers, links from cb.sign_ins s;
   delete from cb.sign_ins s where true;
@@ -2678,7 +2678,8 @@ begin
   return r;
 end $$;
 
--- Set or reset a person's password for the login page. Stored as a bcrypt hash; the link keeps working too.
+-- Set or reset a person's password for the login page. Stored as a bcrypt hash; their link keeps working, their
+-- signed-in browsers do not.
 create function cb.user_password(name text, password text, actor text default null) returns void language plpgsql as $$
 #variable_conflict use_variable
 declare a text; n text := lower(trim(name)); d text;
@@ -2692,6 +2693,10 @@ begin
   end if;
   update cb.users u set password = public.crypt(password, public.gen_salt('bf', 10)), password_expired = false where u.name = n returning u.display into d;
   if d is null then raise exception 'unknown user %: see cb users', name; end if;
+  -- every browser signed in as them ends here (PR 226 review): one made with an expired or leaked password would
+  -- otherwise get in once this one is set. A link stays: no password gives one. Whoever changes their own is signed in
+  -- again by the server (cb.sign_in_new, in this transaction)
+  delete from cb.sign_ins s where s.user_name = n and s.kind = 'session';
   insert into cb.events (actor, kind, summary, data)
   values (a, 'user', 'password set for ' || d || ' (' || n || ')', jsonb_build_object('user', n, 'action', 'password'));
 end $$;
