@@ -455,6 +455,17 @@ the old one (two may be live). A revoked key is refused from its next request, a
 `dc logs board | grep 'worker api: key <id>'`. `CB_API_RATE` in `.env` changes the limit of 1200 requests a minute per
 key.
 
+From a machine with the database, `cb keys` prints the same list, one line a key. No worker key may list keys.
+
+### The key file on a worker
+
+A worker's key to the board's API is one file per kind, `~/.claude-board/keys/<kind>.key` (`CB_KEY_DIR` moves the
+folder). `cb key install <kind>` writes it from stdin, and `cb key check` asks the board who it is.
+
+On Linux and macOS the file is readable by its user only. On Windows that file mode does nothing: the file takes its
+folder's permissions. Under your own profile that is you, the administrators and the system; a `CB_KEY_DIR` outside
+the profile may let other accounts on the machine read it, so leave the folder where it is.
+
 ## GitHub watch: Ahmed's own login (#3221)
 
 The lead's relay holds routine notices up to 10 minutes (and a session's own lines 120 s: `cb help relay`); a PR,
