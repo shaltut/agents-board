@@ -654,9 +654,9 @@ it, so a session with `CB_DATABASE_URL` set keeps its relay on the database. On 
 connection and its log's start line ends `on the worker API`.
 
 1. Check the names the machine's panes are bound as (`cb sessions`): each must be `<name>@<machine>`, the machine
-   written exactly as the key has it (lower case). Over the API a delivery can be marked for no other name, so such a
-   pane gets nothing pushed, and its relay's log says `nothing pushed: this pane is bound as ...`: bind it again with
-   `cb iam`.
+   written exactly as the key has it (lower case). Over the API the key takes nothing written for another name. Such a
+   pane still gets messages and card events, but once an answer, an ask or a card offer waits for it, nothing more is
+   pushed, and its relay's log says `nothing pushed: this pane is bound as ...`: bind it again with `cb iam`.
 2. Issue the machine's key (kind `machine`) and pipe it into `cb key install machine`; `cb key check machine` names it.
 3. Only then set `CB_BOARD_URL` (in `.env`, or in what starts the sessions).
 

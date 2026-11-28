@@ -381,10 +381,11 @@ async function check() {
       const i = await call('inbox_ping', { machine: M, pane: PANE, after_event: after, session: sid, n }, board);
       // 'project' in i: a board older than #3256 doesn't say it, so cb looks itself up
       if (gen === bindGen && i.actor && 'project' in i) vouch.read(n, { actor: i.actor, project: i.project, gen });
-      // over the worker API a delivery is marked only for a name of this machine: any other would be pushed again with
-      // every read, so nothing is pushed until the seat has such a name
-      if (own.api && i.actor && !ownSeatName(i.actor, M)) {
-        if (foreign !== i.actor) log(`nothing pushed: this pane is bound as ${i.actor}, and this machine's key marks deliveries only to a name@${M}: bind it with cb iam <name>@${M}`);
+      // over the worker API an answer or ask is marked delivered, and a card offer checked, only for a name of this
+      // machine. For any other name the call is refused and the same lines would go again with every read, so such a
+      // read pushes nothing. Messages and card events need no such call
+      if (own.api && i.actor && !ownSeatName(i.actor, M) && (i.asks?.length || i.answers.length || i.sent_back?.length || i.next_work.length)) {
+        if (foreign !== i.actor) log(`nothing pushed: this pane is bound as ${i.actor}, and this machine's key takes an answer, ask or card offer only for a name@${M}: bind it with cb iam <name>@${M}`);
         foreign = i.actor;
         break;
       }
