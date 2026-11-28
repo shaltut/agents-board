@@ -122,6 +122,59 @@ test('a new link for a member whose password is expired opens only the change; a
   assert.equal((await who(ana)).role, 'guest');
 });
 
+// PR 226 review: the expired password still signs in (to the change only). Setting a password ends the expiry, so it
+// must end those sign-ins too, or the reset hands whoever made one the whole account
+test('a password set for someone else leaves no browser signed in as them, one made with the expired password included', async () => {
+  const { sql } = await board();
+  await cutover();
+  const stranger = await login('bo');
+  assert.equal((await who(stranger)).role, 'expired');
+  await sql`select cb.user_password('bo', 'bo-pass-9')`; // the shell and the Users page both end up here
+  assert.equal((await who(stranger)).role, 'anonymous');
+  assert.equal((await web('/api/tasks', { cookie: stranger })).status, 401);
+
+  const mine = await login('ahmed');
+  const owner = cookieOf(await change(mine, 'ahmed-pass-1', 'ahmed-pass-2'))!;
+  const other = await login('cai');
+  const r = await web('/api/rpc/user_password', { cookie: owner, body: { name: 'cai', password: 'cai-pass-9' } });
+  assert.equal(r.status, 200, await r.clone().text());
+  assert.equal((await who(other)).role, 'anonymous');
+  assert.equal((await who(owner)).role, 'admin', 'whoever set it stays signed in');
+});
+
+test('a reset takes back an account someone else changed first; a new link outlives it', async () => {
+  const { sql } = await board();
+  await cutover();
+  const first = await login('bo');
+  const taken = cookieOf(await change(first, 'bo-pass-1', 'taken-over-1'))!;
+  assert.equal((await who(taken)).role, 'admin');
+  await sql`select cb.user_password('bo', 'bo-pass-9')`;
+  assert.equal((await who(taken)).role, 'anonymous', 'the runbook tells the owner a reset takes it back');
+
+  const [{ v: link }] = await sql`select cb.user_rotate('cai') as v`;
+  await sql`select cb.user_password('cai', 'cai-pass-9')`;
+  assert.equal((await web(`/?u=${link}`)).status, 302, 'a link just sent to a member who forgot the old one');
+  assert.equal((await who(link)).role, 'guest');
+});
+
+test("your own change keeps this browser, ends your others and keeps a member's link", async () => {
+  const { links } = await board();
+  const mine = await login('cai'), other = await login('cai');
+  const done = await change(mine, 'cai-pass-1', 'cai-pass-2');
+  assert.equal(done.status, 200);
+  const fresh = cookieOf(done);
+  assert.ok(fresh && fresh !== mine, 'this browser gets a new cookie');
+  assert.equal((await who(fresh!)).role, 'guest');
+  for (const old of [mine, other]) assert.equal((await who(old)).role, 'anonymous');
+  assert.equal((await who(links.cai)).role, 'guest');
+});
+
+test('running the step again counts only the passwords it newly expires', async () => {
+  await board();
+  assert.equal((await cutover()).passwords, 3);
+  assert.deepEqual(await cutover(), { browsers: 0, links: 0, passwords: 0 });
+});
+
 test('a password set for someone else must differ too, and ends the expiry; the web cannot run the cut-over', async () => {
   const { sql } = await board();
   await cutover();
