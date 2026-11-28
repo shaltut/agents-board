@@ -4,7 +4,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import assert from 'node:assert/strict';
 import { serve } from '@hono/node-server';
-import { chooseTransport, installKey } from '../cli/transport.ts';
+import { chooseTransport, installKey, type Kind } from '../cli/transport.ts';
 
 const port = (s: any) => new Promise<number>((ok) => {
   const at = () => (s.address() as AddressInfo).port;
@@ -18,7 +18,7 @@ export async function apiBoardFor() {
   const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 });
   const inner = await port(server);
 
-  let lose: ((fn: string, result: unknown) => boolean) | null = null, cut = false, bad = false;
+  let lose: ((fn: string, result: unknown) => boolean) | null = null, cut = false, bad = false, busy = '';
   const streams = new Set<http.ServerResponse>(), live = new Set<http.ServerResponse>();
   const seen: string[] = []; // the function of each call, as it arrived
   const proxy = http.createServer((req, res) => {
@@ -27,6 +27,11 @@ export async function apiBoardFor() {
     if (stream && cut) return void req.socket.destroy();
     if (stream && bad) return void res.writeHead(502).end('bad gateway\n');
     if (fn) seen.push(fn);
+    if (fn && fn === busy) {
+      busy = '';
+      req.resume();
+      return void res.writeHead(429, { 'x-cb-proto': '1' }).end(JSON.stringify({ ok: false, error: 'too many calls in flight' }));
+    }
     const forward = http.request({ host: '127.0.0.1', port: inner, path: req.url, method: req.method, headers: req.headers }, (back) => {
       if (fn && lose) {
         let text = '';
@@ -57,6 +62,9 @@ export async function apiBoardFor() {
 
   return {
     seen,
+    url: `http://127.0.0.1:${outer}`,
+    /** The next call of this function is refused as one too many (429): the board does not run it. */
+    refuseOnce: (fn: string) => { busy = fn; },
     /** How many notice streams the board has open now. */
     liveStreams: () => live.size,
     /** The reply of the next call this says yes to is lost, after the board has run it. */
@@ -67,11 +75,11 @@ export async function apiBoardFor() {
     failStreams: () => { bad = true; for (const s of streams) s.destroy(); },
     restoreStreams: () => { cut = bad = false; },
     /** The environment of a worker process on this board, with `key` installed in dir. It names no database. */
-    env(key: string, dir: string): Record<string, string | undefined> {
-      installKey('runner', key, { CB_KEY_DIR: dir });
+    env(key: string, dir: string, kind: Kind = 'runner'): Record<string, string | undefined> {
+      installKey(kind, key, { CB_KEY_DIR: dir });
       const env = { CB_BOARD_URL: `http://127.0.0.1:${outer}`, CB_KEY_DIR: dir, CB_DATABASE_URL: undefined };
       // before any process starts with it: a worker that fell back to a database could reach one that is not the test's
-      assert.equal(chooseTransport('runner', env, () => undefined).mode, 'api');
+      assert.equal(chooseTransport(kind, env, () => undefined).mode, 'api');
       return env;
     },
     async close() {
