@@ -109,8 +109,12 @@ test('who an answer goes to: the seat now in the pane it replies to or that pane
     await deliver(id, to);
     assert.equal(await status(sql, id), 'delivered', to);
   }
+  // on the database, whoever hands an answer over may also name who asked (the pane may be gone): no key can, above
+  const asked = await answered(sql, pane);
+  await deliver(asked, 'W1@boxa');
+  assert.equal(await status(sql, asked), 'delivered');
   const id = await answered(sql, pane);
-  for (const to of ['W1@boxa', 'W1@boxb', 'p1@boxa']) await assert.rejects(deliver(id, to), /answer goes to/, to);
+  for (const to of ['W1@boxb', 'p1@boxa']) await assert.rejects(deliver(id, to), /answer goes to/, to);
   await sql`select cb.iam('boxa', 'p2', 'W3@boxa', 'demo')`; // the pane has another seat now
   await assert.rejects(deliver(id, 'W2@boxa'), /answer goes to/);
   await deliver(id, 'W3@boxa');
