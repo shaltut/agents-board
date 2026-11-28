@@ -431,6 +431,10 @@ read -rs PW && printf %s "$PW" | dc exec -T -e PGAPPNAME=cb-web board cb user pa
 dc exec -e PGAPPNAME=cb-web board cb user role cai admin                       # or member
 ```
 
+**Setting someone's password signs out every browser signed in as them**, here or from the shell, so a reset takes an
+account back from whoever else knew the old one. A member's link keeps working. Then read the board's history for what
+was done under that name.
+
 A locked name (5 wrong passwords from one address) unlocks by itself after 2 minutes; `dc restart board` clears every
 lock at once. Removing someone, or a new link for a member, is on the Users page only.
 
@@ -496,6 +500,186 @@ All in `deploy/.env` (mode 600). After changing one: `dc up -d` (recreates what 
   read-only `GH_TOKEN` in `.env` (it overrides the login). `dc logs board | grep github` shows HTTP 401 when the
   login stopped working.
 - **Nginx Proxy Manager:** its admin account and Let's Encrypt certificates are NPM's (it renews them itself).
+
+## Cut-over: workers off the database (#3222 S7)
+
+After this, no worker machine holds the database address or password: `cb`, the relays, the hooks, the runner and the
+supervisor reach the board through its API with a per-machine key. **Every step is the owner's.** Design: page 3222.
+
+**Before the day**
+
+- The release with all of #3222 is deployed, the usual [upgrade](#upgrade) way, with two orders that matter:
+  - **Let the new board container apply the schema.** Do not apply it ahead: the sign-in change (#4868, see
+    [Users](#users)) empties the column the old server signs people in by.
+  - **Stop the old `cb supervise` before you start the new one** (#4895). The old one holds a database lock the new one
+    does not look at, so both would run ([Supervisor](#supervisor)).
+- **Check which client address the public proxy hands the board.** *Fixed on the live proxy on 2026-11-28, with the
+  second way below, and proven: a made-up `X-Real-IP` was logged as the caller's real address, and Cloudflare refused
+  a request that set `CF-Connecting-IP` itself. Run the check again at cut-over: a rebuilt proxy host loses the line.*
+  The limits on failed sign-ins, the password login
+  and the workers' keys alike, count per address: the last `X-Forwarded-For` entry the proxy adds. Nginx Proxy Manager's
+  stock `nginx.conf` takes the client address from `X-Real-IP` when a request comes from a range it trusts, Cloudflare's
+  among them. Cloudflare does not set that header, so one a client sends could arrive as its address, a new one on every
+  try, and no limit would hold. Look, then try it through the public name with an address from a range kept for
+  documentation (on the proxy's host; `<proxy>` is its container):
+
+  ```bash
+  docker exec <proxy> nginx -T 2>/dev/null | grep -n "real_ip\|include .*ip_ranges"
+  curl -s -H "X-Real-IP: 192.0.2.123" https://<public url>/healthz
+  docker exec <proxy> sh -c 'grep -h "192.0.2.123" /data/logs/*access.log | tail -3'
+  ```
+
+  A log line naming `192.0.2.123` as the client means the proxy believed it. No line is a pass only if the log does show
+  your `/healthz` request, under another address. If it believed it, fix it before the cut-over, either way:
+  - Let only Cloudflare's ranges reach the proxy's ports 80 and 443, **then** set `CB_BEHIND_CLOUDFLARE=1` in
+    `deploy/.env` and `dc up -d board`: the board then reads `cf-connecting-ip`, which Cloudflare writes itself. Set the
+    rule at the cloud provider's firewall (a `ufw` rule does not cover a port Docker publishes). It holds for every
+    site on that proxy, so each must come through Cloudflare. A tunnel in place of the open ports does the same.
+  - Or, for the board's host only, have Nginx Proxy Manager read the header Cloudflare writes itself: in the proxy
+    host's **Advanced** box, `real_ip_header CF-Connecting-IP;`. Cloudflare overwrites whatever a client sends there,
+    and nginx believes it only from the ranges it trusts. Leave `CB_BEHIND_CLOUDFLARE=0`, then run the check again, with
+    `-H "CF-Connecting-IP: 192.0.2.123"` too: the log must show your own address both times (a request Cloudflare
+    refuses outright is a pass as well: it never reached the proxy). The limits then count per visitor. What is left:
+    the stock list also trusts CloudFront's ranges, so someone who sends crafted requests through CloudFront straight
+    to the server could still make addresses up. The first fix closes that.
+
+  Never set `1` while anything but Cloudflare can reach those ports.
+- Every machine has its keys and is switched to the API, **in this order**:
+  1. Install the keys, for each kind the machine runs (`machine`, `runner`, `supervisor`), **the machine key first**.
+     A key is stored for one board (#4929), so give its address to that one command, with the key on stdin:
+     `CB_BOARD_URL=https://<board> cb key install <kind>` (in PowerShell, set `$env:CB_BOARD_URL` first and remove it
+     after). **A key installed before that change names no board and is not sent: install it again.** A board that
+     moves needs new keys.
+  2. Only then set `CB_BOARD_URL`, the board's https address, to stay, and restart its relays, runner and supervisor.
+     In a checkout's `.env` it moves **every** `cb` on that checkout to the API, and each kind then needs its own key: a
+     board address with no key is an error, never a quiet way back to the database.
+  3. `cb key check <kind>` for each. **A pass shows that the key works, not that the machine has left the database:**
+     `CB_DATABASE_URL` in the environment (a shell profile, an already running pane) still wins over `CB_BOARD_URL`.
+     Step 1 below is the proof.
+  4. Check the name each seat's pane is bound as (`cb sessions`): it must be `<name>@<machine>`, the machine written
+     **exactly as the machine key has it, case included** (`cb key check machine` prints it). Over the API nothing is
+     pushed to a pane bound under any other name, and its relay's log says `nothing pushed: this pane is bound as ...`.
+     Bind it again with `cb iam`, with the same project and role flags, then see that it still shows the work it held
+     (`cb mine`). Check the names once more after step 2.
+- The load test of the worker API (card #4931) has reported: all the seats of a machine share its one key, and so its
+  limits.
+
+  The runner's own steps, the name its key must carry among them:
+  [The job runner on the worker API](#the-job-runner-on-the-worker-api-3222).
+
+  **Whoever holds a runner key is that runner:** it can take that runner's jobs and report any result, a false pass
+  included. A job runs as the runner's own user, so the code it tests could read the key file. If a runner's machine or
+  a job's code is in doubt, revoke the key and run what it reported since again.
+- A fresh backup: `sudo /opt/claude-board/deploy/backup.sh`. Keep that file: it is the board as it was. It holds client
+  work, and until step 6 the sign-in values in older backups still matter.
+- Know that this cannot be undone from step 4 on, and that history from before the cut-over cannot be proven genuine.
+
+**1. Every worker is on the API.** With each machine's sessions running, this shows who is still on the database. Only
+the board's own connections may be left: `cb-web`, `cb-api/seat`, `cb-runner/api`, `cb-supervisor/api` and the server's
+own.
+
+```bash
+dc exec -T db psql -U cb -d claude_board -c "select application_name, client_addr, count(*) from pg_stat_activity where datname = 'claude_board' group by 1, 2 order by 1"
+```
+
+A name like `cb/<version>`, `cb-relay/<version>`, `cb-runner/<version>` or `cb-supervisor/<version>` from another
+address is a worker still connected: find it before you go on.
+
+**2. Take the database address off every worker.** The PC's `.env` `DATABASE_URL`, the Mac's `CB_DATABASE_URL` (its
+shell profile), and any other copy. Move the Telegram bot token off the PC. Delete the PC's old local cluster, the
+`.pgdata` folder **of the main checkout only**, and only after you have looked at what it is: a worktree's own `.pgdata`
+is its test cluster. Restart relays, the runner and the supervisor, then `cb key check` and step 1 again, and check
+each seat's pane name against its machine key once more ("Before the day"): re-bind any that differs.
+
+**3. Close the database's port.** The cut-over commit removes the two `ports:` lines under `db:` in
+`deploy/compose.yml`; then `dc up -d db`. `docker port $(dc ps -q db)` must print nothing. Backups and `dc exec db psql`
+do not use the port.
+
+**4. New database password.** Type it at the prompt, so it lands in no shell history:
+
+```bash
+dc exec db psql -U cb -d claude_board -c '\password cb'
+```
+
+Put the same value in `CB_PG_PASSWORD` in `deploy/.env`, then `dc up -d`. `curl -s localhost:4747/healthz` is ok again.
+Use letters and digits only: the value goes into a database address.
+
+**5. Audit the database (ruling D4).** The password was a superuser's, and workers held it. `db/audit.ts` reads only. It
+compares every database with a clean cluster of the same image and release, lists what no board needs (extra roles,
+event triggers, other extensions, settings that run commands, `ALTER SYSTEM`, access without a password, functions that
+name `COPY ... PROGRAM`), and tells the board's own rows as counts and ids. It prints names of database objects, counts
+and ids, no values, so you may put the output on a card; read names in it as untrusted text.
+
+```bash
+cd /opt/claude-board/deploy
+REFPW=$(openssl rand -hex 24)                      # for the throwaway reference only
+REF="postgres://cb:$REFPW@cb-audit-ref:5432/claude_board"
+docker run -d --name cb-audit-ref --network claude-board_default -e POSTGRES_USER=cb -e POSTGRES_PASSWORD="$REFPW" \
+  -e POSTGRES_DB=claude_board "$(docker inspect --format '{{.Image}}' $(dc ps -q db))"
+until docker exec cb-audit-ref pg_isready -U cb -d claude_board; do sleep 2; done
+dc exec -T -e CB_DATABASE_URL="$REF" board node db/setup.ts      # the release's schema on the clean cluster
+dc exec -T -e CB_AUDIT_REFERENCE_URL="$REF" board node db/audit.ts | tee ~/cutover-audit.txt
+docker rm -f -v cb-audit-ref; unset REFPW REF
+```
+
+It ends `0 things to look at.` (exit 0) or lists lines starting `LOOK:` (exit 1); exit 2 means it did not finish, which
+is not a pass. A board upgraded many times can show leftovers of older releases, such as an extra column or index:
+explain each from the history (`git log -S '<name>' -- db/schema.sql`). Read the other lines too: send each message
+typed into seats as your own words, each rule or ruling under your authority, each squad's protected branches and each
+differing role text past your own memory of it.
+
+SQL cannot show a command that already ran through `COPY ... PROGRAM`, or files changed beside the catalogs, so look at
+the database container as well:
+
+```bash
+docker diff "$(dc ps -q db)"     # files changed outside the data volume: expect only /run, /var/run/postgresql, /tmp
+docker top "$(dc ps -q db)"      # processes: only postgres
+```
+
+**Anything you cannot explain: restore into a clean database.** Not a normal [restore](#restore): that brings back every
+function and trigger in the dump. Carry the **rows only** into a new cluster that this release has set up
+(`pg_dump --data-only --schema=cb`, loaded with `session_replication_role = replica`), then review the rows that grant
+power (users, sign-ins, squads, role texts, settings, memory) before the board starts on it. **This path has not been
+rehearsed:** do it on a scratch cluster first, with someone watching the live one stays untouched.
+
+**6. End every sign-in and expire every password (rulings D5 and Q3244).** Workers could read the database: sign-in
+values were plain text in it before #4868 (backups from then still hold them), and password hashes were readable too.
+Check first that **every admin has a password** (the audit says when one has none; set it as in [Users](#users)): an
+admin signs in by password only, so without one nobody gets back in. One command ends every signed-in browser and every
+member's link, clears any plain value left and marks every password expired. It refuses while an admin has no password,
+and answers how many browsers, links and passwords it ended. The restart closes the pages still open:
+
+```bash
+dc exec -T db psql -U cb -d claude_board -c "select cb._cutover_end_sign_ins()"
+dc restart board
+```
+
+**Sign in and set your new password straight away, and have each admin do the same.** An expired password opens
+nothing but the change to a new one, which must differ and ends every other sign-in of that name. Until the change,
+whoever knows the old password can be the one to make it. So if an admin's old password no longer works and they did
+not change it, treat the account as taken: reset it from the shell ([Users](#users)) and read the board's history for
+what was done under that name. Setting a password from the shell, or for someone on the Users page, also ends the
+expiry: make it one never used before.
+
+Then for each member: Users, **New link**, and send it (it is shown once). One who had a password is asked for the old
+one and a new one; if they have forgotten it, set one for them on the Users page. **A restore of a backup from before
+this step brings the old sign-ins and passwords back:** run both commands again after any such restore. Otherwise run
+it once. **A second run ends every sign-in made since the first, and expires every password set since:** those people
+must choose another one. It counts only the passwords it newly expires.
+
+**7. New keys and a new bot token.** Revoke every worker key and issue new ones (`cb key install <kind>` on each
+machine, then `cb key check`), and rotate the Telegram bot token ([Secrets](#secrets)).
+
+**Rolling back.** Steps 2 and 3 can be undone with the new password. To send a machine, or its runner, back to the
+database before step 3: remove `CB_BOARD_URL`, or start it with `CB_DATABASE_URL` set. **Removing only a key does
+not:** with a board address and no key it refuses to start. Steps 4 to 7 are not meant to be undone. **Rolling the
+code back after step 6 opens the expired passwords again:** an older server does not look at the expiry, so the old
+passwords, and any browser signed in with one since, get the whole of their account. If you must, first set a new
+password for everyone whose password is still expired (that also signs their browsers out; the first query names them):
+
+```bash
+dc exec -T db psql -U cb -d claude_board -c "select name from cb.users where password_expired order by name"
+```
 
 ## Disk and housekeeping
 
