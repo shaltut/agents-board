@@ -108,7 +108,12 @@ A supervisor key can call nothing yet.
 - Passwords: bcrypt (pgcrypto, cost 10), at least 8 characters. The cookie `cb_user` is HttpOnly, SameSite=Lax, and
   Secure when the proxy says `X-Forwarded-Proto: https`. 5 wrong passwords for one name from one address lock that
   pair for 2 minutes (the address is the last X-Forwarded-For hop, the one the proxy adds; `cf-connecting-ip` only
-  with `CB_BEHIND_CLOUDFLARE=1`, since a client reaching nginx directly could send it).
+  with `CB_BEHIND_CLOUDFLARE=1`, since a client reaching nginx directly could send it). A proxy told to take the
+  client address from a header the client sends breaks this: [check it](maintain.md#cut-over-workers-off-the-database-3222-s7).
+- An expired password (set so at the [cut-over](maintain.md#cut-over-workers-off-the-database-3222-s7)) opens only the
+  change to a new one: `cb.sign_in_user` answers nobody for it, so any new path is shut unless it asks otherwise.
+- Setting a password ends every browser signed in as that person (`cb.user_password`); whoever changes their own gets a
+  new session. A sign-in made with an old password never comes through the change.
 - CSRF: a POST whose `Origin` is not the board's own `Host` is refused. The proxy must pass `Host` through unchanged.
 - **A board key (a worker key) is never logged, printed, copied or put in an error.** `cb.key_issue` returns it once,
   to the owner. Under `/w` only that key signs a request in: no cookie, link or local trust does, and no CSRF check
