@@ -70,7 +70,7 @@ async function start() {
     await sql`select cb.iam(${M}, ${pane}, ${actor}, 'demo')`;
     // a card in progress, so no seat is offered new work during the run
     const [{ card }] = await sql`select cb.task_add(project => 'demo', title => ${`held by seat ${i}`}, status => 'in_progress', assignee => ${actor}, actor => ${actor}) as card`;
-    const socket = process.platform === 'win32' ? String.raw`\.pipecb-load-` + `${process.pid}-${i}` : join(tmpdir(), `cb-load-${process.pid}-${i}.sock`);
+    const socket = process.platform === 'win32' ? String.raw`\\.\pipe\cb-load-` + `${process.pid}-${i}` : join(tmpdir(), `cb-load-${process.pid}-${i}.sock`);
     const files = { lock: join(tmpdir(), `cb-relay-${k}.pid`), log: join(tmpdir(), `cb-relay-${k}.log`), held: join(tmpdir(), `cb-relay-${k}.held`), bridge: bridgeFiles(k).info, endpoint: claudeEndpointPath(M, pane) };
     for (const f of Object.values(files)) fs.rmSync(f, { force: true });
     const got: Seat['got'] = [];
