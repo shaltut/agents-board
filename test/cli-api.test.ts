@@ -4,7 +4,7 @@
 // every key here is made by that database and thrown away with it.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import net, { type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { freshDb } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
@@ -110,10 +110,18 @@ test('a board address with no key: cb says how to install one, and does not fall
 
 test('a board that cannot be reached: exit 3, named by its own address', { timeout: 120_000 }, async () => {
   const { cb } = await board(), before = install.fallbacks();
-  const r = await cb(['mine'], { CB_BOARD_URL: 'https://board.invalid' }); // a name that never resolves
+  const faults = join(install.root, 'faults'); // under node:test cb logs a fault only where it is told to
+  const r = await cb(['mine'], { CB_BOARD_URL: 'https://board.invalid', CB_FAULTS_HOME: faults }); // never resolves
   assert.equal(r.status, 3, `${r.out}${r.err}`);
   assert.match(r.err, /board unreachable at board\.invalid/);
   assert.equal(install.fallbacks(), before);
+  // the fault log (it is what cb triage files cards from) is about this board, and does not keep its name
+  const lines = readdirSync(faults).flatMap((f) => readFileSync(join(faults, f), 'utf8').trim().split('
+'));
+  assert.equal(lines.length, 1, lines.join('
+'));
+  assert.equal(JSON.parse(lines[0]!).board, 'remote');
+  assert.doesNotMatch(lines[0]!, /board\.invalid/);
 });
 
 test('a board on this machine that refuses: cb says so, and starts no database of its own', { timeout: 120_000 }, async () => {
