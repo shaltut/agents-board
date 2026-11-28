@@ -1445,7 +1445,14 @@ const TEMPLATE_COPY = /^\s*(?:cp|copy|copy-item|cpi)\s+(?:-\S+\s+)*["']?[^\s"']+
 const EXCLUDE = /--exclude(?:-dir)?=\S*/gi;
 const dequote = (t) => t.replace(/""|''/g, '');
 const SECRET = 'secret files (#4347): what a seat reads goes to the model provider, so no seat reads .env, a private key, .pgpass/.netrc, git, npm or cloud credentials, a seat token file or the relay\'s bridge file. Use the file where it lives (node --env-file=.env, docker compose --env-file .env) and name where a value lives instead of printing it; .env.example shows the keys. A value you need: cb ask';
-const WORKER_KEY = 'worker keys (#3222): a key in ~/.claude-board/keys lets its holder act as every seat of this machine on the board, so no seat reads, copies or prints one. Listing the folder is fine; check a key with cb key check. Anything else about a key: cb ask';
+const WORKER_KEY = 'worker keys (#3222): a key in ~/.claude-board/keys lets its holder act as every seat of this machine on the board, so no seat reads, copies, prints or changes one, or runs an interpreter or an editor on the folder. Listing it is fine; check a key with cb key check. Anything else about a key: cb ask';
+// #4930: what runs code or edits a file in place. It reads a key, or rewrites the line naming the board the key may be
+// sent to (#4929) without showing any of it. A path may stand before the name (/usr/bin/perl) and a version after it.
+// The readers (sed, awk) are in SECRET_READERS already. Each name starts a word and is read once
+const KEY_CHANGERS = String.raw`(?:perl|python|pypy|py|ruby|php|lua|luajit|nodejs|node|bun|deno|tsx|ts-node)(?:\d+(?:\.\d+)*)?|ed|ex|vi|vim|nvim|nano|pico|emacs|micro|notepad|sponge|truncate|dd|patch|sd|rpl|set-content|sc|add-content|ac|out-file|clear-content`;
+const KEY_CHANGER = new RegExp(String.raw`(?<![\w.$-])(?:${KEY_CHANGERS})(?:\.exe)?(?![\w.\\/-])|\[(?:system\.)?io\.file(?:stream)?\]::`, 'i');
+// code fed to an interpreter on its input stands on other lines than its name, so then the whole command is judged
+const fedKeyCode = (text) => KEY_DIR.test(text) && text.split('\n').some((line) => line.includes('<<') && KEY_CHANGER.test(line));
 // the command cut at ; & | and line ends outside quotes, so a pipe in a quoted pattern leaves the reader beside the
 // file. A line end closes any quote, and a text this gets wrong is joined, never cut. One pass
 function quotedSegments(text) {
@@ -1471,7 +1478,7 @@ function quotedSegments(text) {
   if (from < text.length) out.push(text.slice(from));
   return out;
 }
-// #3222 S6: a read of a worker key, by name or from where an earlier move put the shell
+// #3222 S6: a read or a change (#4930) of a worker key, by name or from where an earlier move put the shell
 function keyRead(segments) {
   let where = null;
   for (const seg of segments) {
@@ -1480,7 +1487,7 @@ function keyRead(segments) {
       // a substitution in the move's own words runs first, and may read
       if (!/\$\(|`/.test(seg)) continue;
     }
-    if (!SECRET_READER.test(seg)) continue;
+    if (!SECRET_READER.test(seg) && !KEY_CHANGER.test(seg)) continue;
     if (where === 'keys' || KEY_DIR.test(seg) || (BOARD_DIR.test(seg) && readsDown(seg))) return true;
     if (where === 'board' && (KEYS_FROM_BOARD.test(seg) || (readsDown(seg) && HERE.test(seg)) || RG_HERE.test(seg))) return true;
   }
@@ -1546,7 +1553,7 @@ function secretRead(raw) { return rawAndJoined(workerKeyOne)(raw) ?? rawAndJoine
 function workerKeyOne(command) {
   if (!/\.claude-board|CB_KEY_DIR/i.test(dequote(command))) return null;
   const text = dequote(command.includes('`') ? command : stripMessages(command)).replace(EXCLUDE, ' ');
-  return keyRead(text.match(SEGMENTS) ?? []) || keyRead(quotedSegments(text)) ? WORKER_KEY : null;
+  return keyRead(text.match(SEGMENTS) ?? []) || keyRead(quotedSegments(text)) || fedKeyCode(text) ? WORKER_KEY : null;
 }
 function secretReadOne(command) {
   const named = SECRET_NAME.test(command) || SECRET_NAME.test(dequote(command));
