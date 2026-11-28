@@ -82,6 +82,8 @@ create table if not exists cb.users (
   created_at timestamptz not null default now()
 );
 alter table cb.users add column if not exists password text; -- bcrypt hash; null = sign in by link only
+-- Set at the cut-over (#4915, ruling Q3244): this password signs in to nothing but the change to a new one
+alter table cb.users add column if not exists password_expired boolean not null default false;
 -- #1749 (the board on a VPS: everyone signs in). admin = the whole board, by password only; member = their own
 -- questions and tasks (the guest page). Ahmed, the owner, is the user named ahmed: always an admin.
 alter table cb.users add column if not exists role text not null default 'member';
@@ -1115,7 +1117,10 @@ drop function if exists cb.user_password cascade;
 drop function if exists cb.user_set_role cascade;
 drop function if exists cb._sign_in_hash cascade;
 drop function if exists cb._sign_in_issue cascade;
+drop function if exists cb._sign_in cascade;
 drop function if exists cb.sign_in_user cascade;
+drop function if exists cb.sign_in_expired cascade;
+drop function if exists cb._cutover_end_sign_ins cascade;
 drop function if exists cb.sign_in_new cascade;
 drop function if exists cb.sign_in_password cascade;
 drop function if exists cb.sign_out cascade;
@@ -2417,13 +2422,51 @@ begin
   return t;
 end $$;
 
--- Who a cookie or a ?u= link signs in; no row = nobody. A link is a member's only and lasts until replaced. A browser
--- session lasts 90 days, as its cookie does.
-create function cb.sign_in_user(token text) returns table (name text, display text, role text, kind text) language sql stable as $$
-  select u.name, u.display, u.role, s.kind from cb.sign_ins s join cb.users u on u.name = s.user_name
-   where s.hash = cb._sign_in_hash(sign_in_user.token)
+-- Whose cookie or ?u= link this is. A link is a member's only and lasts until replaced. A browser session lasts 90
+-- days, as its cookie does.
+create function cb._sign_in(token text) returns table (name text, display text, role text, kind text, expired boolean) language sql stable as $$
+  select u.name, u.display, u.role, s.kind, u.password_expired from cb.sign_ins s join cb.users u on u.name = s.user_name
+   where s.hash = cb._sign_in_hash(_sign_in.token)
      and case s.kind when 'link' then u.role = 'member' else s.created_at > now() - interval '90 days' end
 $$;
+
+-- Who it signs in; no row = nobody, and that includes anyone whose password is expired: a caller that knows nothing of
+-- the expiry stays shut.
+create function cb.sign_in_user(token text) returns table (name text, display text, role text, kind text) language sql stable as $$
+  select s.name, s.display, s.role, s.kind from cb._sign_in(sign_in_user.token) s where not s.expired
+$$;
+
+-- Whose password must be changed first (same shape). Only for what leads to the change: who am I, the change itself,
+-- and a member's link on its way to it.
+create function cb.sign_in_expired(token text) returns table (name text, display text, role text, kind text) language sql stable as $$
+  select s.name, s.display, s.role, s.kind from cb._sign_in(sign_in_expired.token) s where s.expired
+$$;
+
+-- Cut-over step 6 (#4915, rulings D5 and Q3244), run by the owner with psql in the database container
+-- (docs/ops/maintain.md, "Cut-over"). Every sign-in ends, links included; a plain value an older release left goes;
+-- every password is expired. Not in server/rpc.ts or the worker API: nothing but the database password runs it.
+create function cb._cutover_end_sign_ins() returns jsonb language plpgsql as $$
+declare bare text; browsers int; links int; passwords int; r jsonb;
+begin
+  -- an admin signs in by password only: without one nobody would get back in as them
+  select string_agg(u.name, ', ' order by u.name) into bare from cb.users u where u.role = 'admin' and u.password is null;
+  if bare is not null then
+    raise exception 'these admins have no password, and could not sign in again: %. Set one for each first (docs/ops/maintain.md, "Users"); nothing was changed', bare;
+  end if;
+  -- the users first: a sign-in or a password change under way is waited for, so no session appears behind the delete
+  update cb.users u set password_expired = true where u.password is not null;
+  get diagnostics passwords = row_count;
+  select count(*) filter (where s.kind = 'session'), count(*) filter (where s.kind = 'link') into browsers, links from cb.sign_ins s;
+  delete from cb.sign_ins s where true;
+  if exists (select 1 from information_schema.columns c where c.table_schema = 'cb' and c.table_name = 'users' and c.column_name = 'token') then
+    execute 'update cb.users set token = null where token is not null';
+  end if;
+  r := jsonb_build_object('browsers', browsers, 'links', links, 'passwords', passwords);
+  insert into cb.events (actor, kind, summary, data)
+  values ('cut-over', 'user', format('cut-over: %s browsers signed out, %s links ended, %s passwords expired', browsers, links, passwords),
+          r || jsonb_build_object('action', 'cutover_sign_ins'));
+  return r;
+end $$;
 
 -- One more browser signed in (called under a lock on the user, after the password: below, and /api/password): its own value. ends_others: every other way
 -- in goes first (an admin who changes their password). The user's expired sessions are cleared on the way.
@@ -2622,7 +2665,11 @@ begin
   perform cb.dashboard_only();
   a := cb.set_actor(actor);
   if length(coalesce(password, '')) < 8 then raise exception 'password: at least 8 characters'; end if;
-  update cb.users u set password = public.crypt(password, public.gen_salt('bf', 10)) where u.name = n returning u.display into d;
+  -- an expired one may have been read (Q3244): set again, it would be as good as never changed
+  if exists (select 1 from cb.users u where u.name = n and u.password_expired and u.password = public.crypt(user_password.password, u.password)) then
+    raise exception 'that is the expired password: choose a new one';
+  end if;
+  update cb.users u set password = public.crypt(password, public.gen_salt('bf', 10)), password_expired = false where u.name = n returning u.display into d;
   if d is null then raise exception 'unknown user %: see cb users', name; end if;
   insert into cb.events (actor, kind, summary, data)
   values (a, 'user', 'password set for ' || d || ' (' || n || ')', jsonb_build_object('user', n, 'action', 'password'));

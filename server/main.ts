@@ -48,6 +48,13 @@ async function userOf(c: Context<any>): Promise<Who | null> {
   const [u] = await sql`select name, display, role from cb.sign_in_user(${t})`;
   return (u as Who | undefined) ?? null;
 }
+/** Signed in with an expired password (Q3244): nobody to userOf. Ask only on the way to the change. */
+async function expiredUserOf(c: Context<any>): Promise<Who | null> {
+  const t = getCookie(c, 'cb_user');
+  if (!t) return null;
+  const [u] = await sql`select name, display, role from cb.sign_in_expired(${t})`;
+  return (u as Who | undefined) ?? null;
+}
 /** One more signed-in browser (#4868), if name and password match: its value, of which the database keeps the hash only.
  *  Checked and issued in one SQL function, under a lock on the user. */
 const signInPassword = (name: string, password: string) => sql.begin(async (tx) => {
@@ -58,7 +65,9 @@ const signInPassword = (name: string, password: string) => sql.begin(async (tx) 
 app.use('*', async (c, next) => {
   const token = c.req.query('u');
   if (!token) return next();
-  const [u] = await sql`select name, role, kind from cb.sign_in_user(${token})`;
+  // a link of a member whose password is expired opens too: onto the change, and nothing else
+  const [u] = await sql`select name, role, kind from cb.sign_in_user(${token})
+    union all select name, role, kind from cb.sign_in_expired(${token})`;
   // an admin's cookie is never a link: a link in a chat or a browser history would be the whole board
   if (u?.role === 'admin') return c.text('This link is for members: admins sign in with their password on the login page.', 401);
   // a member's browser session is not one either: only a link made to be sent opens a browser this way
@@ -138,22 +147,27 @@ app.use('/api/*', async (c, next) => {
   // Anyone signed in sets their own password: the current one is required once there is one (a member who signed
   // in by link sets a first one without).
   if (c.req.path === '/api/password' && c.req.method === 'POST') {
-    const u = await userOf(c);
+    const u = (await userOf(c)) ?? (await expiredUserOf(c));
     if (!u) return c.json({ ok: false, error: 'sign in first' }, 401);
     const b = (await c.req.json().catch(() => null)) ?? {};
     if (typeof b.password !== 'string' || b.password.length < 8) return c.json({ ok: false, error: 'password: at least 8 characters' }, 400);
     const done = await sql.begin(async (tx) => {
       await tx`set local application_name = 'cb-web'`;
       // checked under the lock the change takes: after another change commits, only its new password is the current one
-      const [row] = await tx`select password is not null as has, password = public.crypt(${typeof b.current === 'string' ? b.current : ''}, password) as ok
-                               from cb.users where name = ${u.name} for no key update`;
+      const [row] = await tx`select password is not null as has, password = public.crypt(${typeof b.current === 'string' ? b.current : ''}, password) as ok,
+                               password_expired as expired from cb.users where name = ${u.name} for no key update`;
       if (row?.has && !row.ok) return { wrong: true, value: null };
       await callFn('user_password', { name: u.name, password: b.password, actor: u.name }, tx);
       // an admin's cookie is their only credential besides the password: a new one ends every other sign-in (a
-      // stolen cookie included). A member's link and browsers keep working (New link ends them).
-      const value = u.role === 'admin' ? (await tx`select cb.sign_in_new(${u.name}, true) as value`)[0]!.value as string : null;
+      // stolen cookie included). A member's link and browsers keep working (New link ends them), except after an
+      // expired password: whoever else signed in with it must not come through with this change.
+      const value = u.role === 'admin' || row?.expired ? (await tx`select cb.sign_in_new(${u.name}, true) as value`)[0]!.value as string : null;
       return { wrong: false, value };
+    }).catch((e: any) => {
+      if (e?.code !== 'P0001') throw e; // a rule's own refusal is the answer; anything else is a fault
+      return { refused: String(e.message) };
     });
+    if ('refused' in done) return c.json({ ok: false, error: done.refused }, 400);
     if (done.wrong) return c.json({ ok: false, error: 'the current password is wrong' }, 400);
     if (done.value) signIn(c, done.value);
     return c.json({ ok: true });
@@ -162,12 +176,17 @@ app.use('/api/*', async (c, next) => {
   if (c.req.path === '/api/whoami') {
     if (local) return c.json({ role: 'local' });
     const u = await userOf(c);
-    if (!u) return c.json({ role: 'anonymous' });
-    return c.json({ role: u.role === 'admin' ? 'admin' : 'guest', user: { name: u.name, display: u.display } });
+    if (u) return c.json({ role: u.role === 'admin' ? 'admin' : 'guest', user: { name: u.name, display: u.display } });
+    const old = await expiredUserOf(c);
+    return c.json(old ? { role: 'expired', user: { name: old.name, display: old.display } } : { role: 'anonymous' });
   }
   if (local) return next();
   const u = await userOf(c);
-  if (!u) return c.json({ ok: false, error: 'sign in first: the login page, or the link Ahmed sent you' }, 401);
+  if (!u) {
+    return (await expiredUserOf(c))
+      ? c.json({ ok: false, error: 'your password is expired: set a new password first (reload the page)' }, 403)
+      : c.json({ ok: false, error: 'sign in first: the login page, or the link Ahmed sent you' }, 401);
+  }
   if (u.role === 'admin') { c.set('admin', u); return next(); }
   if (c.req.path === '/api/stream') return next();
   if (c.req.path === '/api/me') return c.json(await q.me(u.name, onTheirProjects(u.name)));
