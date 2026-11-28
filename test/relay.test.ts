@@ -1740,6 +1740,7 @@ async function apiSeat(name: string) {
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
   await inbox.ready;
+  await sql`select cb.ensure_project('demo')`; // cb.iam binds to a project that exists
   await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'demo')`;
   await sql`select cb.ask(project => 'demo', body => 'Ship it?', reply_to => ${sql.json({ machine: M, pane })}, actor => 'W1@testbox')`;
   const start = () => spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env: seatEnv(pane, path) });
