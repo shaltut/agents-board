@@ -1,5 +1,5 @@
-// cb — Agents Board CLI. Talks to Postgres directly (works without the web server), through named functions only
-// (cli/board.ts, #3222).
+// cb — Agents Board CLI. Reaches the board through named functions only (cli/board.ts, #3222): on its database (no web
+// server needed), or over the server's worker API with this machine's key (cli/transport.ts).
 import { parseArgs } from 'node:util';
 import { hostname, tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
