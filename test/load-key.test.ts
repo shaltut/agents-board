@@ -2,7 +2,7 @@
 // API, plus the calls hooks and cb make through them, against the server's own limits (calls a minute and calls in
 // flight, per key). It prints what it measured ("LOAD" lines) and fails only if a line never reaches its seat: the
 // numbers are for deciding the limits, not a speed test. Test database and in-process server only.
-// Not part of the suite (test/*.test.ts), as it takes minutes. Run: cb run test --files test/load/machine-key.test.ts
+// Run alone: cb run test --files test/load-key.test.ts (it takes minutes).
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
@@ -10,13 +10,13 @@ import fs from 'node:fs';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freshDb } from '../helpers.ts';
-import { apiBoardFor } from '../api-board.ts';
-import { bridgeFiles, openBridge, seatKey } from '../../cli/bridge.ts';
-import { call } from '../../cli/board.ts';
-import { withConnectRetry } from '../../cli/connect-retry.ts';
-import { chooseTransport } from '../../cli/transport.ts';
-import { claudeEndpointPath } from '../../cli/agents/claude.ts';
+import { freshDb } from './helpers.ts';
+import { apiBoardFor } from './api-board.ts';
+import { bridgeFiles, openBridge, seatKey } from '../cli/bridge.ts';
+import { call } from '../cli/board.ts';
+import { withConnectRetry } from '../cli/connect-retry.ts';
+import { chooseTransport } from '../cli/transport.ts';
+import { claudeEndpointPath } from '../cli/agents/claude.ts';
 
 const SEATS = 8, M = 'testbox', TOKEN = 'tok';
 const KEYS = fs.mkdtempSync(join(tmpdir(), 'cb-load-keys-'));
@@ -114,7 +114,7 @@ async function quiet() {
 /** Each scenario starts with the limit's counters empty, as in a minute with nothing before it. */
 async function freshWindow() {
   await quiet();
-  const { closeWorker } = await import('../../server/worker.ts');
+  const { closeWorker } = await import('../server/worker.ts');
   await closeWorker();
 }
 
