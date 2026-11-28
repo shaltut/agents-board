@@ -98,8 +98,15 @@ test('no key, a bad key or a revoked key: 401, and no cookie or link signs a wor
   const key = await issue(sql);
   const wrongSecret = key.slice(0, -1) + (key.endsWith('A') ? 'B' : 'A');
   const unknownId = `cbk1_0000000000_${key.slice(-43)}`;
-  const [{ token }] = await sql`insert into cb.users (name, display, role, token) values ('ada', 'Ada', 'admin', 'synthetic-cookie') returning token`;
-  const refused: Record<string, string>[] = [{}, bearer(''), bearer('cbk1_short'), bearer(wrongSecret), bearer(unknownId), { cookie: `cb_user=${token}` }];
+  // real sign-ins, made as the dashboard makes them: an admin's browser session and a member's link
+  await sql`select cb.user_add('ada', 'Ada', 'ahmed', 'admin')`;
+  const [{ session }] = await sql`select cb.sign_in_new('ada') as session`;
+  const [{ token }] = await sql`select cb.user_add('cai', 'Cai', 'ahmed') as token`;
+  for (const value of [session, token]) {
+    assert.equal((await sql`select * from cb.sign_in_user(${value})`).length, 1, 'the sign-in this test refuses is not a real one');
+  }
+  const refused: Record<string, string>[] = [{}, bearer(''), bearer('cbk1_short'), bearer(wrongSecret), bearer(unknownId),
+    { cookie: `cb_user=${session}` }, { cookie: `cb_user=${token}` }];
   for (const headers of refused) {
     for (const [method, path] of [['POST', '/w/v1/call/task_add'], ['GET', '/w/v1/hello'], ['GET', '/w/v1/events?ch=cb']] as const) {
       const res = await app.request(path, { method, headers, ...(method === 'POST' ? { body: JSON.stringify({ args: task }) } : {}) });
