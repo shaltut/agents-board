@@ -16,10 +16,10 @@ let n = 0;
 const dir = () => { const d = join(tmp, String(n++)); mkdirSync(d, { recursive: true }); return d; };
 
 const KEY = `cbk1_0123456789_${'S'.repeat(43)}`;
-/** A key folder; text null leaves it empty. */
-function keys(text: string | null = KEY) {
+/** A key folder for the board at url, as cb key install writes it; text null leaves it empty. */
+function keys(url: string, text: string | null = KEY) {
   const d = dir();
-  if (text !== null) writeFileSync(join(d, 'machine.key'), `${text}\n`);
+  if (text !== null) writeFileSync(join(d, 'machine.key'), `${text}\n${new URL(url).origin}\n`);
   return d;
 }
 
@@ -54,12 +54,12 @@ function failed(r: Awaited<ReturnType<typeof report>>, said: RegExp) {
 }
 
 test('no board address: no check, and the key folder is not looked at', async () => {
-  assert.equal(await report({ CB_KEY_DIR: keys(null) }), null);
+  assert.equal(await report({ CB_KEY_DIR: dir() }), null);
 });
 
 test('an address with a key the board takes passes, though a database address is set too', async () => {
   const board = await stub(hello());
-  const r = await report({ CB_BOARD_URL: board.url, CB_KEY_DIR: keys(), CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board_test_none' });
+  const r = await report({ CB_BOARD_URL: board.url, CB_KEY_DIR: keys(board.url), CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board_test_none' });
   assert.equal(r?.ok, true, r?.lines.join('\n'));
   assert.deepEqual(r!.lines, [`board key: the board at ${board.url} takes key 0123456789: kind machine, machine testbox (board release abc1234)`]);
   assert.deepEqual(board.seen, [{ url: '/w/v1/hello', auth: `Bearer ${KEY}` }]);
@@ -68,32 +68,32 @@ test('an address with a key the board takes passes, though a database address is
 
 test('an address in .env alone is checked too', async () => {
   const board = await stub(hello());
-  const r = await boardReport({ env: { CB_MACHINE: 'testbox', CB_KEY_DIR: keys() }, file: (k) => (k === 'CB_BOARD_URL' ? board.url : undefined) });
+  const r = await boardReport({ env: { CB_MACHINE: 'testbox', CB_KEY_DIR: keys(board.url) }, file: (k) => (k === 'CB_BOARD_URL' ? board.url : undefined) });
   assert.equal(r?.ok, true, r?.lines.join('\n'));
 });
 
 test('no key, a file that is no key, and a key that cannot be read each fail with what to do next; the board hears nothing', async () => {
   const board = await stub(hello());
-  failed(await report({ CB_BOARD_URL: board.url, CB_KEY_DIR: keys(null) }), /no machine key: .*cb key install machine/);
-  failed(await report({ CB_BOARD_URL: board.url, CB_KEY_DIR: keys(`SYNTHETIC-NOT-A-KEY-${'S'.repeat(20)}`) }), /does not hold a board key: install it again with cb key install/);
-  const folder = keys(null);
+  failed(await report({ CB_BOARD_URL: board.url, CB_KEY_DIR: dir() }), /no machine key: .*cb key install machine/);
+  failed(await report({ CB_BOARD_URL: board.url, CB_KEY_DIR: keys(board.url, `SYNTHETIC-NOT-A-KEY-${'S'.repeat(20)}`) }), /does not hold a board key: install it again with cb key install/);
+  const folder = dir();
   mkdirSync(join(folder, 'machine.key'));
   failed(await report({ CB_BOARD_URL: board.url, CB_KEY_DIR: folder }), /cannot be read \([A-Z]+\).*cb key install machine/);
   assert.deepEqual(board.seen, []);
 });
 
 test('an address that is not allowed fails by its rule, without repeating it', async () => {
-  const r = await report({ CB_BOARD_URL: 'http://board.example.invalid/?x=SSSSSSSS', CB_KEY_DIR: keys() });
+  const r = await report({ CB_BOARD_URL: 'http://board.example.invalid/?x=SSSSSSSS', CB_KEY_DIR: keys('https://board.example') });
   failed(r, /CB_BOARD_URL must be the board's https address/);
 });
 
 test('a refused key, another kind of key and another machine\'s key each fail', async () => {
   const refused = await stub({ status: 401, body: { ok: false, error: 'no' } });
-  failed(await report({ CB_BOARD_URL: refused.url, CB_KEY_DIR: keys() }), /refused this machine's key \(401\).*ask the owner/);
+  failed(await report({ CB_BOARD_URL: refused.url, CB_KEY_DIR: keys(refused.url) }), /refused this machine's key \(401\).*ask the owner/);
   const runner = await stub(hello({ kind: 'runner' }));
-  failed(await report({ CB_BOARD_URL: runner.url, CB_KEY_DIR: keys() }), /is a runner key, not a machine key/);
+  failed(await report({ CB_BOARD_URL: runner.url, CB_KEY_DIR: keys(runner.url) }), /is a runner key, not a machine key/);
   const other = await stub(hello({ machine: 'otherbox' }));
-  failed(await report({ CB_BOARD_URL: other.url, CB_KEY_DIR: keys() }), /refuse its writes: set CB_MACHINE=otherbox/);
+  failed(await report({ CB_BOARD_URL: other.url, CB_KEY_DIR: keys(other.url) }), /refuse its writes: set CB_MACHINE=otherbox/);
 });
 
 test('a board that is down or never answers fails in good time, naming the address to check', async () => {
@@ -101,10 +101,10 @@ test('a board that is down or never answers fails in good time, naming the addre
   await new Promise<void>((ok) => closed.listen(0, '127.0.0.1', ok));
   const port = (closed.address() as net.AddressInfo).port;
   await new Promise((ok) => closed.close(ok));
-  failed(await report({ CB_BOARD_URL: `http://127.0.0.1:${port}`, CB_KEY_DIR: keys() }), /check CB_BOARD_URL and that the board is up/);
+  failed(await report({ CB_BOARD_URL: `http://127.0.0.1:${port}`, CB_KEY_DIR: keys(`http://127.0.0.1:${port}`) }), /check CB_BOARD_URL and that the board is up/);
   const silent = await stub(null);
   const t0 = Date.now();
-  failed(await report({ CB_BOARD_URL: silent.url, CB_KEY_DIR: keys() }, { replyTimeoutMs: 300 }), /did not answer in time.*check CB_BOARD_URL and that the board is up/);
+  failed(await report({ CB_BOARD_URL: silent.url, CB_KEY_DIR: keys(silent.url) }, { replyTimeoutMs: 300 }), /did not answer in time.*check CB_BOARD_URL and that the board is up/);
   assert.ok(Date.now() - t0 < 5000, 'doctor waited on a silent board');
 });
 
@@ -135,9 +135,9 @@ function cbDoctor(env: Record<string, string>) {
 
 test('cb doctor asks the board about the key and puts the answer in its report', { timeout: 120_000 }, async () => {
   const board = await stub(hello());
-  const good = await cbDoctor({ CB_BOARD_URL: board.url, CB_KEY_DIR: keys() });
+  const good = await cbDoctor({ CB_BOARD_URL: board.url, CB_KEY_DIR: keys(board.url) });
   assert.equal(JSON.parse(good.out).board?.ok, true, good.out + good.err);
-  const bad = await cbDoctor({ CB_BOARD_URL: board.url, CB_KEY_DIR: keys(null) });
+  const bad = await cbDoctor({ CB_BOARD_URL: board.url, CB_KEY_DIR: dir() });
   assert.equal(bad.code, 1, bad.err);
   assert.equal(JSON.parse(bad.out).board?.ok, false, bad.out);
   noKeyIn([good, bad]);

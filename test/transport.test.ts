@@ -57,23 +57,23 @@ test('the keys folder is ~/.claude-board/keys unless CB_KEY_DIR names another', 
 
 test('cb key install writes the key it is given, user-only, and says nothing about it', () => {
   const d = join(dir(), 'keys'), env = { CB_KEY_DIR: d };
-  assert.equal(installKey('machine', `  ${KEY}\r\n`, env), join(d, 'machine.key'));
-  assert.equal(readFileSync(join(d, 'machine.key'), 'utf8'), `${KEY}\n`);
-  assert.equal(readKey(join(d, 'machine.key')), KEY);
+  assert.equal(installKey('machine', `  ${KEY}\r\n`, `${URL}/`, env), join(d, 'machine.key'));
+  assert.equal(readFileSync(join(d, 'machine.key'), 'utf8'), `${KEY}\n${URL}\n`);
+  assert.equal(readKey(join(d, 'machine.key'), URL), KEY);
   assert.deepEqual(readdirSync(d), ['machine.key']); // no temp file left beside it
   if (process.platform !== 'win32') assert.equal(statSync(join(d, 'machine.key')).mode & 0o777, 0o600);
   const next = `cbk1_abcdef0123_${'b'.repeat(43)}`;
-  installKey('machine', next, env);
-  assert.equal(readKey(join(d, 'machine.key')), next);
+  installKey('machine', next, URL, env);
+  assert.equal(readKey(join(d, 'machine.key'), URL), next);
 });
 
 test('what is not a key is refused, unwritten and unrepeated', () => {
   const d = dir(), env = { CB_KEY_DIR: d };
   for (const text of ['', 'cbk1_short', `${KEY}x`, `${KEY} ${KEY}`, `xx ${SECRET}`]) {
-    assert.throws(() => installKey('machine', text, env), (e: Error) => /not a board key/.test(e.message) && !e.message.includes(SECRET));
+    assert.throws(() => installKey('machine', text, URL, env), (e: Error) => /not a board key/.test(e.message) && !e.message.includes(SECRET));
   }
   assert.deepEqual(readdirSync(d), []);
   writeFileSync(join(d, 'machine.key'), `garbage ${SECRET}`);
-  assert.throws(() => readKey(join(d, 'machine.key')), (e: Error) => /cb key install/.test(e.message) && !e.message.includes(SECRET));
-  assert.throws(() => installKey('seat' as any, KEY, env), /machine, runner or supervisor/);
+  assert.throws(() => readKey(join(d, 'machine.key'), URL), (e: Error) => /cb key install/.test(e.message) && !e.message.includes(SECRET));
+  assert.throws(() => installKey('seat' as any, KEY, URL, env), /machine, runner or supervisor/);
 });

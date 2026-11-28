@@ -31,8 +31,8 @@ async function board() {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
   const [{ key }] = await sql`select cb.key_issue(${MACHINE}, 'machine', null) as key`;
-  install.writeKey(key);
   const env = { CB_MACHINE: MACHINE, CB_BOARD_URL: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}` };
+  install.writeKey(env.CB_BOARD_URL, key);
   return { sql, key: key as string, env };
 }
 
