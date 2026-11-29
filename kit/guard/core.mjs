@@ -2079,10 +2079,64 @@ const TAKER_WORD = /read|mapfile|printf|getopts/i;
 const TAKER_ARG = { read: new Set(['-d', '-i', '-n', '-N', '-p', '-t', '-u']), mapfile: new Set(['-d', '-n', '-O', '-s', '-u', '-C', '-c']) };
 TAKER_ARG.readarray = TAKER_ARG.mapfile;
 const takenName = (t) => /[$`]/.test(t) || SEAT_VAR.test(unquote(t).split(/[<>[]/)[0]);
-function nameTakers(seg) {
-  const w = seg.match(WORD) ?? [];
+// #4949: those names count only where a shell can run them: the word "read" in a sentence, before a markdown backtick
+// or a braced variable, refused builders 26 times in two days. A word is let off only when the guard can SEE it is another command's
+// argument: since the command started (the segment's start, or after ( ) { }) a plain command word stands before it.
+// These stand before a command word without being one: assignments, redirections, shell words, options, and a word
+// the shell fills in (it may be empty or a wrapper). After a wrapper or launcher (builtin, command, eval, sudo,
+// timeout, zsh's noglob) every word counts, as its options and their values are not read here. It also counts when
+// the segment holds a quote with no partner or an odd backtick before it: the split cut a string, so where the command
+// starts is not known. A name followed by ( is no call to the builtin (JavaScript's read(x); in a shell, a function
+// definition or a syntax error). One pass over the words, so it stays linear
+const BEFORE_COMMAND = new Set([...SHELL_KEYWORD, 'coproc', 'fi', 'done', 'esac']);
+const ZSH_BEFORE = new Set(['noglob', 'nocorrect', 'repeat']);
+// $[ 1 + 2 ] and a[1 + 2]= hold spaces the word split does not see: where the command starts is not known after them
+const SUBSCRIPTED = /^[A-Za-z_]\w*\[/;
+const spacedBracket = (t) => t.includes('$[') || (SUBSCRIPTED.test(t) && t.split('[').length > t.split(']').length);
+const SHELL_ASSIGNMENT = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/;
+const REDIRECTION = /^(?:\d*|&)(?:<<<|<<-?|<>|<&|>>|>&|>\||<|>)/;
+const CALL_PAREN = /[ \t]*\(/y;
+// a braced variable, with or without a plain default word: an expansion, not a brace that starts a command. (No dollar
+// and brace in this comment: the fault-words reader takes the backtick in takenName's pattern below as a template's
+// start, and would end it here.)
+const PLAIN_EXPANSION = /\$\{[^{}()\x60\x22\x27\s]*\}/g;
+// #4949: a segment's first word counts as a command's start, so the taker walk must not be handed the tail of a command.
+// An escaped separator ends none, and the clobber and both-streams redirects (NOCLOBBER, BOTH_TO) are read as a plain >
+// first. Not after a backslash: that > is a word, and the | or & after it does end the command
+const ESCAPED_SEPARATOR = /(?<!\\)((?:\\\\)*)\\[;&|]/g;
+const PLAIN_CLOBBER = /(?<!\\)(&?>>?&?)[|!]/g;
+const PLAIN_BOTH_TO = /(?<!\\)>&(?![ \t]*[\d-])/g;
+function nameTakers(segment) {
+  const seg = segment.replace(PLAIN_EXPANSION, '$_');
+  const found = [...seg.matchAll(WORD)];
+  const w = found.map((m) => m[0]);
+  let end = 0, headed = false, wrapped = false, target = false, cut = false, ticks = 0;
+  const argument = (i) => {
+    const gap = seg.slice(end, found[i].index);
+    end = found[i].index + w[i].length;
+    if (/[\x22\x27]/.test(gap)) cut = true;
+    if (/[(){}]/.test(gap)) headed = wrapped = target = false;
+    const inTicks = ticks % 2 === 1; // a word of a backtick substitution heads nothing outside it
+    const placed = headed && !cut && !inTicks;
+    ticks += (w[i].match(/(?<!\\)\x60/g) ?? []).length;
+    if (spacedBracket(w[i])) cut = true;
+    // zsh's short if and while: a command may follow the ]] of the test
+    if (w[i] === ']]') { headed = wrapped = target = false; return placed; }
+    if (target) { target = false; return placed; } // a redirection's file
+    const redirection = REDIRECTION.exec(w[i]);
+    if (redirection) { target = redirection[0] === w[i]; return placed; }
+    if (SHELL_ASSIGNMENT.test(w[i]) || BEFORE_COMMAND.has(w[i])) return placed;
+    const word = unquote(w[i]), name = cmdName(word);
+    if (LAUNCHERS.has(name) || ZSH_BEFORE.has(name)) wrapped = true;
+    else if (!wrapped && !inTicks && word && !word.startsWith('-') && !/[$\x60%]/.test(word)) headed = true;
+    return placed;
+  };
   for (let i = 0; i < w.length; i++) {
+    const placed = argument(i);
     const name = cmdName(w[i]);
+    if (placed) continue;
+    CALL_PAREN.lastIndex = end;
+    if (CALL_PAREN.test(seg)) continue;
     if (TAKER_ARG[name]) {
       for (let j = i + 1; j < w.length && j <= i + 64 && !/^\d*[<>]/.test(w[j]); j++) { // a 64-word window: linear
         if (w[j] === '-a') { if (w[j + 1] && takenName(w[++j])) return true; continue; }
@@ -2110,7 +2164,11 @@ function seatVarChangeOne(command) {
   }
   // the word walks run only where their command names appear (a cheap test first keeps big commands fast)
   for (const seg of raw.match(SEGMENTS) ?? []) {
-    if ((ENV_WORD.test(seg) && envChangesSeat(seg)) || (TAKER_WORD.test(seg) && nameTakers(seg))) return SEAT_VARS_CHANGE;
+    if (ENV_WORD.test(seg) && envChangesSeat(seg)) return SEAT_VARS_CHANGE;
+  }
+  const takers = raw.replace(ESCAPED_SEPARATOR, '$1\\_').replace(PLAIN_CLOBBER, '$1').replace(PLAIN_BOTH_TO, '>');
+  for (const seg of takers.match(SEGMENTS) ?? []) {
+    if (TAKER_WORD.test(seg) && nameTakers(seg)) return SEAT_VARS_CHANGE;
   }
   // the Env: drive and .NET take the name as text: judged unblanked (Remove-Item ("Env:" + $n), Env:CB_*)
   for (const seg of raw.match(SEGMENTS) ?? []) {
@@ -2834,12 +2892,31 @@ const judgeSeatVars = rawAndJoined(seatVarChangeOne);
 // #4861: the same verdict with a truer reason when the command names neither seat variable and passes once its inline
 // scripts' text is taken out. Only text the shell hands over as written is taken out: a heredoc with a quoted delimiter
 // whose header line ends at it, or a -c or -e string with no $( or backtick in double quotes
-const SCRIPT_HEADER = /(?:^|&&|;)[ \t]*(?:python3?|py(?:[ \t]+-3)?|node|deno|bun|ruby|perl)(?:\.exe)?(?:[ \t]+-)?[ \t]*<<-?[ \t]*(["'])\w+\1[ \t]*\r?$/;
+// #4949: options that leave stdin the script (python3 -I -u, node --input-type=module), and after a lone - the script's
+// arguments; or a heredoc that cat writes to a script file. No substitution among the arguments or in the file's name:
+// the shell would run it
+const PLAIN_ARG = String.raw`(?:\x22(?:[^\x22$\x60\x5c]|\$(?!\())*\x22|\x27[^\x27]*\x27|[^\s;&|<>()\x60\x22\x27]+)`;
+const PYTHON_SCRIPT = String.raw`(?:python3?|py(?:[ \t]+-3)?)(?:\.exe)?(?:[ \t]+-[IuBEsSOqbP]+)*`;
+const OTHER_SCRIPT = String.raw`node(?:\.exe)?(?:[ \t]+--input-type=\w+)?|(?:deno|bun|ruby|perl)(?:\.exe)?`;
+const QUOTED_MARK = String.raw`<<-?[ \t]*(?:\x22\w+\x22|\x27\w+\x27)`;
+const FED_SCRIPT = String.raw`(?:${PYTHON_SCRIPT}|${OTHER_SCRIPT})(?:[ \t]+-(?=[ \t<])(?:[ \t]+${PLAIN_ARG})*)?[ \t]*${QUOTED_MARK}`;
+const SCRIPT_NAME = String.raw`\.(?:py|[cm]?js|ts|rb|pl)`;
+const SCRIPT_FILE = String.raw`(?:\x22(?:[^\x22$\x60\x5c]|\$(?!\())*${SCRIPT_NAME}\x22|[^\s;&|<>()\x60\x22\x27]+${SCRIPT_NAME})`;
+const WRITTEN_SCRIPT = String.raw`cat[ \t]*(?:>[ \t]*${SCRIPT_FILE}[ \t]*${QUOTED_MARK}|${QUOTED_MARK}[ \t]*>[ \t]*${SCRIPT_FILE})`;
+const SCRIPT_HEADER = new RegExp(String.raw`(?:^|&&|;)[ \t]*${FED_SCRIPT}[ \t]*\r?$`);
+const SCRIPT_WRITE_HEADER = new RegExp(String.raw`(?:^|&&|;)[ \t]*${WRITTEN_SCRIPT}[ \t]*\r?$`);
+// a bare delimiter on such a line, quoted here so the heredoc reader takes its body. Only in a command with no
+// substitution at all, as the shell then hands every body over as written (a quoted body kept in the text would read as
+// plain text being written, and pass)
+const BARE_WRITE_MARK = new RegExp(String.raw`((?:^|&&|;)[ \t]*cat[ \t]*(?:>[ \t]*${SCRIPT_FILE}[ \t]*<<-?[ \t]*(?=\w+[ \t]*\r?$)|<<-?[ \t]*(?=\w+[ \t]*>[ \t]*${SCRIPT_FILE}[ \t]*\r?$)))([A-Za-z_]\w*)`, 'gm');
 const SCRIPT_ARG = /(?<![\w.\\/-])((?:(?:python3?|py(?:[ \t]+-3)?)(?:\.exe)?[ \t]+-c|(?:node|deno|bun|ruby|perl)(?:\.exe)?[ \t]+-e)[ \t]+)("[^"\\]*(?:\\[\s\S][^"\\]*)*"|'[^']*')/g;
 const SHELL_FILLS = /\$\(|\x60/;
 function onlyFromScript(command) {
   if (SEAT_VARS.test(command)) return false;
-  const rest = replaceHeredocs(command, (all, line, id) => (SCRIPT_HEADER.test(line) ? `${line}\n${id}` : all))
+  const bare = !SHELL_FILLS.test(command);
+  const text = bare ? command.replace(BARE_WRITE_MARK, "$1'$2'") : command;
+  const taken = (line) => SCRIPT_HEADER.test(line) || (bare && SCRIPT_WRITE_HEADER.test(line));
+  const rest = replaceHeredocs(text, (all, line, id) => (taken(line) ? `${line}\n${id}` : all))
     .replace(SCRIPT_ARG, (all, head, text) => (text[0] === '"' && SHELL_FILLS.test(text) ? all : `${head}""`));
   return rest !== command && judgeSeatVars(rest) === null;
 }
