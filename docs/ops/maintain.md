@@ -1052,6 +1052,13 @@ review), and fails closed where it cannot read it:
 
 - A variable, `eval` or a substitution as the command word counts unless a literal assignment earlier in the same
   command says what it runs (`X=python3; $X x.py` passes; `$SHELL`, `$(echo bash)` and `eval $cmd` do not).
+- A simple PowerShell filter typed directly is read as a value (`| Where-Object { $_.role -eq 'x' }`,
+  `ForEach-Object { $PSItem.Name }`, also after `?` and `%`, with `-FilterScript` or `-Process`). The whole block, on one
+  line, is the item with at least one property, comparisons (`-eq -ne -like -notlike -match -notmatch -gt -lt -ge -le
+  -contains -in`) with a literal or another item, and `-and`, `-or`, `-not`. The rest of the command must be plain: no
+  variable (the `$env:` lines below too), bracket, comment, redirect, backtick or curly quote, no two quotes side by side
+  and no string glued to other text. Nothing inside `pwsh -c`, `cmd /c`, `ssh`, `eval` or `$( )` is spared. Every other
+  block is refused as before; `Where-Object Name -eq x` needs no block (#4865).
 - On Windows the line is PowerShell, so the statements a local test run needs pass (#4944):
   `$env:CB_TEST_DB = 'name'`, `$env:PGPORT = 15435` and `$env:NODE_OPTIONS = '--max-old-space-size=4096'`. Each stands on
   its own up to a `;` or the end of its line, with a quoted string that has nothing to fill in, or a number; `NODE_OPTIONS`

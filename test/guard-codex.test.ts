@@ -351,6 +351,182 @@ test('the one-shot code and runner reading stays linear (#4658)', () => {
   }
 });
 
+// #4865: the first statement of a PowerShell filter block starts with the pipeline's own item. That is a value
+test('a pipeline item in Where-Object or ForEach-Object is a value, not a program named by a variable (#4865)', () => {
+  const reads = [
+    // the card's three shapes, made up
+    "cb sessions --json | ConvertFrom-Json | Where-Object { $_.role -eq 'builder' }",
+    "herdr agent list --json | ConvertFrom-Json | Where-Object { $_.name -like 'web*' } | Select-Object name",
+    "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'relay' } | Select-Object ProcessId",
+    // the other spellings of the same
+    'Get-Process | ForEach-Object { $_.Name }', "Get-Process | ?{ $_.Id -gt 4 }", 'Get-Process | % { $PSItem.Name }',
+    "Get-Process | where-object -FilterScript { $PSItem.Parent.Name -eq 'x' -and $_.Id }", "Get-ChildItem | Where-Object { $_.Name -like '*.ts' }",
+  ];
+  for (const c of reads) assert.deepEqual(seat(c), {}, c);
+});
+
+test('a variable as the program stays refused outside that one place (#4865)', () => {
+  const refused = [
+    // no filter block before it, or another block
+    '$_.exe', 'echo x; $_.exe', '& { $_.exe }', 'Get-Process | Sort-Object { $_.Name }', 'function Where-Object { $_.exe }', 'if x; then { $_.exe; }; fi',
+    // bash runs these: a ; or a new line ends the command that took the { as an argument
+    'Where-Object; { $_.exe; }', 'Where-Object {; $_.exe; }', 'Where-Object {\n$_.exe\n}', 'Where-Object { \n $_.exe\n}',
+    // a function by that name: its body runs when it is called
+    'Where-Object() { $_.exe; }; Where-Object',
+    // a substitution runs it, and any other variable is still a program the guard cannot read
+    'Where-Object { $($_.exe) }', 'Where-Object { `$_.exe` }', 'Where-Object { $tool }', 'Where-Object { $env:SHELL }', 'Where-Object { ${_}sh }',
+    'Where-Object { $_sh }', 'Where-Object { & $_.Path }',
+    // only the block's first statement
+    'Get-Process | ForEach-Object { $_.Name; $x }',
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+// #4865 review: in PowerShell the right side of an assignment is a command, so a statement with one is never spared
+test('an assignment to the pipeline item does not hide the command on its right (#4865)', () => {
+  const refused = [
+    'Get-Process | ForEach-Object { $_ = python }', 'Get-Process | ForEach-Object { $_.x = vim }', 'Get-Process | ForEach-Object { $_ += bash }',
+    'Get-Process | ForEach-Object { $_ = cmd /k }', 'Get-Process | Where-Object @{ $_ = vim }',
+    'pwsh -NoProfile -Command "Get-Process | % { $_ = python }"',
+    // the other operators, and the ones with no blank: no word of these is the operator by itself
+    'Get-Process | % { $_ -= python }', 'Get-Process | % { $_ *= python }', 'Get-Process | % { $_ /= python }', 'Get-Process | % { $_ %= python }',
+    'Get-Process | % { $_ ??= python }', 'Get-Process | % { $_ =python }', 'Get-Process | % { $_ ,$y=python }', 'Get-Process | % { $_.x ="a"; $_.Name }',
+    // a hashtable's value is a statement, whatever its key
+    'Get-Process | Where-Object @{ $_.Name }',
+    // a brace later in the statement cuts it here, so the = lands in a later piece: ${y} and an index by a block
+    'Get-Process | % { $_ , ${y} = python }', 'Get-Process | % { $_ , ${env:A} = cmd /k }', 'Get-Process | % { $_.x[{0}] = vim }',
+    // PowerShell reads on after a comma, so a list left open may be assigned on the next line
+    'Get-Process | % { $_ ,\n[int] $y = python }',
+    // a new line inside [ ], and quotes PowerShell closes where this reading does not, cut the statement too
+    'Get-Process | % { $_ , $y[\n0] = python }', 'Get-Process | % { $_ , $y["\\"] = python }', 'Get-Process | % { $_ , $y[“\'”] = python }',
+    // a quote that PowerShell and bash pair differently may not hide the =
+    'Get-Process | % { $_ -eq \\" = python " }', 'Get-Process | % { $_ <# " #> = python <# " #> }',
+    // the item is judged as written: PowerShell reads \$_ as the start of a program's name
+    'Get-Process | % { \\$_ }', 'Get-Process | % { \\$_ = python }', 'Get-Process | % { \\$_.exe }',
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+test('a = inside a quoted string is text: the filter stays allowed (#4865)', () => {
+  const reads = [
+    "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*--port=4747*' }",
+    'Get-ChildItem env: | Where-Object { $_.Value -ne "a=b" }',
+  ];
+  for (const c of reads) assert.deepEqual(seat(c), {}, c);
+});
+
+// the one thing spared: a whole block that is a filter expression (item, comparisons, literals), nothing else
+test('only a block that is wholly a filter expression is spared (#4865)', () => {
+  const reads = [
+    'Get-Process | Where-Object { $_.Id -gt 4 -and -not $_.Responding }', 'Get-Process | ? { $_.WorkingSet -ge 100MB -or $_.CPU -lt 1.5 }',
+    'Get-Process | Where-Object { $_.Responding -eq $false -and $_.Path -ne $null }', 'Get-Process | % { $_.Name -contains $PSItem.Id }',
+    "Get-Process | Where-Object { $_.Name -in 'node' -or $_.Name -notmatch \"^sys\" }", 'Get-Process | Where-Object {$_.Id}',
+  ];
+  for (const c of reads) assert.deepEqual(seat(c), {}, c);
+  const refused = [
+    // a second word that is no operator, a value that is no literal, anything the grammar does not name
+    'Get-Process | % { $_ python }', 'Get-Process | % { $_ -eq $y }', 'Get-Process | % { $_ -eq "$y" }', 'Get-Process | % { $_.Name -eq "a\\b" }',
+    'Get-Process | % { $_.Name -replace "a" }', 'Get-Process | % { $_[0] }', 'Get-Process | % { $_ , $_.Id }', 'Get-Process | % { $_ -and python }',
+    'Get-Process | % { $_ -eq 1\rpython }', 'Get-Process | % { $_ -eq ‘a’ }', "Get-Process | % { $_ -eq 'a’' }",
+    // the block must close in the same statement
+    'Get-Process | % { $_.Id', 'Get-Process | % { $_.Id\n}', 'Get-Process | % { $_.Id; $_.Name }',
+    // ${ } is a variable's name, not a block
+    'Get-Process | % ${ $_ }',
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+// whether { opens a block, and what a quote pairs with, hangs on all the text before it: a comment or a quote that
+// PowerShell reads otherwise hides the { and the block's own operand ends it, so what looked quoted runs
+test('a block is spared only when nothing around it can change how PowerShell reads it (#4865)', () => {
+  const refused = [
+    // right before the {
+    "Get-Process | % Name <#{ $_.Name -eq '#> ; python ; <#' }#>", "Get-Process | % Name #{ $_.Name -eq '\npython\n' }\n'",
+    'Get-Process | % Name \u2018{ $_.Name -eq \'; python; \'}\u2019', 'Get-Process | % Name \u201c{ $_.Name -eq "; python; "}\u201d',
+    // in an earlier statement, so the words right before the { look clean
+    "Get-Process <#; % { $_.Name -eq '#> ; python ; <#' }#>", "Get-Process #; % { $_.Name -eq '\npython\n' }\n'",
+    "echo \u2018; % { $_.Name -eq '; python; '}\u2019", "tool --% ; % { $_.Name -eq '| python' }",
+    "echo \"\\\" ; % { $_.Name -eq '; python; ' }", "echo ${'}; % { $_.Name -eq '; python; ' }",
+    "echo @'\n; % { $_.Name -eq '\n'@ ; python", 'Get-Process <# "$(1 | % { $_.Name -eq \'#> ; python ; <#\' })" #>',
+    'pwsh -NoProfile -Command "Get-Process <#; % { $_.Name -eq \'#> ; python ; <#\' }#>"',
+    // after the }
+    'Get-Process | % { $_.Name }#>', 'Get-Process | % { $_.Name } -End { 1 }',
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+  const reads = [
+    "Get-Process -Name 'node' | Where-Object { $_.Id } | ForEach-Object { $_.Name }",
+    'Get-ChildItem C:\\work -Recurse | ? { $_.Length -gt 1MB } | Select-Object Name, Length',
+    'cd C:\\work; Get-Process | % -Process { $_.Name }',
+    'Get-ChildItem -Filter "*.ts" | Where-Object -FilterScript { $_.Name -like \'a*\' }\nGet-Date',
+  ];
+  for (const c of reads) assert.deepEqual(seat(c), {}, c);
+});
+
+// each string a command hands on is read as a command of its own, so it is held to the same rule as the outer one
+test('a string handed on is judged on its own text, and its outer command on its (#4865)', () => {
+  const hidden = ['Get-Process; <# x |% { $_.Name -eq "#> ; python ; <#" };#>', 'Get-Process #|% { $_.Name -eq "\npython\n#" }'];
+  const wrappers = ['pwsh -c', 'powershell.exe -Command', 'pwsh -NoProfile -Command', 'cmd /c', 'ssh host', 'eval'];
+  for (const w of wrappers) {
+    for (const inner of hidden) {
+      const c = `${w} '${inner}'`;
+      assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+    }
+  }
+  const refused = [
+    // a redirect is no plain text, though the guard takes some out before this rule reads the command
+    'Get-Process > out.txt | % { $_.Name }', 'Get-Process 2>$null | % { $_.Name }',
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+// the item that starts the block needs a property: where an outer shell fills in $_, a bare one is a program's path
+test('a bare item and a double-quoted wrapper are judged as before (#4865)', () => {
+  const refused = [
+    'Get-Process | % { $_ }', 'Get-Process | % { $PSItem }', "Get-ChildItem | Where-Object { $_ -like '*.ts' }",
+    // bash and PowerShell both fill $_ in inside double quotes, before pwsh reads the string
+    'pwsh -NoProfile -Command "Get-Process | % { $_ }"', 'pwsh -NoProfile -Command "Get-Process | Where-Object { $_.Name -eq \'node\' }"',
+    'powershell.exe -NoProfile -NonInteractive -c "Get-Process | ? { $_.Id -gt 4 }"',
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+// how a handed-on string reads hangs on the outer shell's quoting, so only a command typed directly is spared
+test('no filter is spared inside any wrapper (#4865)', () => {
+  const wrappers = ['pwsh -c', 'pwsh -Command', 'pwsh -NoProfile -Command', 'powershell.exe -Command', 'powershell -NoProfile -NonInteractive -c', 'cmd /c', 'ssh host', 'eval'];
+  // PowerShell reads '' inside single quotes as one quote, bash as nothing: the two see different inner commands
+  const doubled = String.raw`'Get-Process | % { $_.Name -eq '"'"'''; python ; '"'"''' }'`;
+  for (const w of wrappers) {
+    for (const inner of [doubled, "'Get-Process | ? { $_.Id -gt 4 }'", '\'Get-Process | Where-Object { $_.Name -eq "node" }\'']) {
+      const c = `${w} ${inner}`;
+      assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+    }
+  }
+});
+
+test('quotes side by side, or a quoted string glued to other text, refuse the exemption (#4865)', () => {
+  const refused = [
+    "Get-Process '' | % { $_.Name }", 'Get-Process "" | % { $_.Name }', "Get-Process | ? { $_.Name -ne '' }",
+    "echo 'a''b' | % { $_.Name }", 'echo "a""b" | % { $_.Name }', 'echo \'say "x"\' | % { $_.Name }', 'echo "x \'" | % { $_.Name }',
+    "echo a'b c' | % { $_.Name }", "echo 'a b'c | % { $_.Name }", "Get-Process -Name:'node' | % { $_.Id }",
+    "echo 'a','b' | % { $_.Name }",
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+  const reads = [
+    "'x' | Where-Object { $_.Length -gt 0 }", "Get-Process -Name 'node';\nGet-Process | ? { $_.Name -eq 'a b'}|Select-Object Id",
+    'echo "it\'s here" | % { $_.Length }',
+  ];
+  for (const c of reads) assert.deepEqual(seat(c), {}, c);
+});
+
+test('the filter grammar reads a long block in linear time (#4865)', () => {
+  for (const long of ['% { $_ }; '.repeat(6000) + '#', '% { $_ };' + "'".repeat(60001), 'pwsh ' + '-NoProfile '.repeat(8000) + 'x','% { $_' + ' -and $_'.repeat(12000) + ' x }', '% { $_' + ' '.repeat(100000) + 'x }',
+    '% { $_' + '.a'.repeat(50000) + '! }', '% { $_ -eq 1' + ' -or $_ -eq 1'.repeat(8000) + ' x }']) {
+    const t0 = Date.now();
+    seat(long);
+    assert.ok(Date.now() - t0 < 3000, `${long.slice(0, 40)}: ${Date.now() - t0} ms`);
+  }
+});
+
 // #4944: on Windows a Codex seat's line is PowerShell, where $env:NAME = '<literal>' sets a variable and runs nothing.
 // Every seat needs it to point a local DB test run at its own database
 const winSeat = (command: string, platform = 'win32') =>
