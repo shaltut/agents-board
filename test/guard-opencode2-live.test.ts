@@ -77,11 +77,11 @@ writeFileSync('probe.json', JSON.stringify({
 `;
 };
 
-test('#4817: a 2.x seat started by the launcher: the guard proves itself and stops a blocked call, a shell sees no server password, and the server ends with the seat', { skip, timeout: 240_000 }, async (t) => {
+// the temp folders with this checkout's guard installed, a config that has the stand-in as its only provider, the env a
+// seat gets, and the launcher's real server process
+async function seatPlace(t: { after: (f: () => Promise<void>) => void }, commands: string[]) {
   const root = mkdtempSync(join(PARENT!, 'cb-oc2-'));
-  const children: ChildProcess[] = [], results: string[] = [], offered = new Set<string>(), said: string[] = [];
-  // the first writes a file the guard keeps seats out of (here only a temp copy of that path)
-  const commands = ['echo x > .claude/settings.json', 'node probe.mjs'];
+  const children: ChildProcess[] = [], results: string[] = [], offered = new Set<string>();
   const model = standIn(commands, results, offered);
   const pane = `p${process.pid}`;
   t.after(async () => {
@@ -111,6 +111,22 @@ test('#4817: a 2.x seat started by the launcher: the guard proves itself and sto
   }));
 
   const port = 45_000 + Math.floor(Math.random() * 2000);
+  const server = (args: string[], childEnv: NodeJS.ProcessEnv): Child => {
+    const c = spawn('opencode2', args, { cwd: work, env: childEnv, windowsHide: true, detached: process.platform !== 'win32' });
+    children.push(c);
+    c.stderr?.resume();
+    // kill does nothing, so a server that ends did so because its stdin closed; the cleanup above stops one that did not
+    return { stdout: c.stdout, endStdin: () => c.stdin?.end(), kill: () => {}, exited: new Promise((r) => c.once('exit', (code) => r(code ?? 1))) };
+  };
+  const ends = () => Promise.race([new Promise<boolean>((r) => (children[0]!.exitCode !== null ? r(true) : children[0]!.once('exit', () => r(true)))), sleep(10_000).then(() => false)]);
+  return { root, work, config, env, pane, port, results, offered, server, ends };
+}
+
+test('#4817: a 2.x seat started by the launcher: the guard proves itself and stops a blocked call, a shell sees no server password, and the server ends with the seat', { skip, timeout: 240_000 }, async (t) => {
+  // the first writes a file the guard keeps seats out of (here only a temp copy of that path)
+  const commands = ['echo x > .claude/settings.json', 'node probe.mjs'];
+  const { work, env, pane, port, results, offered, server, ends } = await seatPlace(t, commands);
+  const said: string[] = [];
   let password = '', bare = 0, plugins: string[] = [];
 
   // what the TUI's place does, with the TUI's own arguments and env
@@ -152,10 +168,7 @@ test('#4817: a 2.x seat started by the launcher: the guard proves itself and sto
         driven = drive(args, childEnv);
         return { stdout: null, endStdin() {}, kill() {}, exited: driven.then((c) => c, () => 1) };
       }
-      const c = spawn('opencode2', args, { cwd: work, env: childEnv, windowsHide: true, detached: process.platform !== 'win32' });
-      children.push(c);
-      c.stderr?.resume();
-      return { stdout: c.stdout, endStdin: () => c.stdin?.end(), kill: () => {}, exited: new Promise((r) => c.once('exit', (code) => r(code ?? 1))) };
+      return server(args, childEnv);
     },
   };
 
@@ -170,7 +183,40 @@ test('#4817: a 2.x seat started by the launcher: the guard proves itself and sto
   console.log(`#4817 probe: the shell has the server's env: ${seen.inherits ? 'yes' : 'no'}; password-named variables holding something: ${seen.named.length ? seen.named.join(', ') : 'none'}; the value under any name: ${seen.value ? 'yes' : 'no'}`);
   assert.equal(bare, 401, 'a request without the password is refused');
   assert.deepEqual(seen, { inherits: true, named: [], value: false });
-  // the launcher only closed the server's stdin here (its kill does nothing in this test)
-  const ended = await Promise.race([new Promise<boolean>((r) => (children[0]!.exitCode !== null ? r(true) : children[0]!.once('exit', () => r(true)))), sleep(10_000).then(() => false)]);
-  assert.ok(ended, 'the server ends when its stdin closes');
+  assert.ok(await ends(), 'the server ends when its stdin closes');
+});
+
+test('#4817: a plugin besides the board\'s, listed by a config in the seat\'s folder or dropped in its plugins folder, stops the seat by name and file', { skip, timeout: 240_000 }, async (t) => {
+  const { root, work, env, pane, port, server, ends } = await seatPlace(t, []);
+  // two harmless local plugins (nothing is downloaded); each leaves a file when its code runs
+  const plugin = (id: string) => `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(join(root, `${id}-ran`))}, 'x');
+export default { id: '${id}', async setup() {} };
+`;
+  const outside = join(root, 'outside');
+  mkdirSync(outside);
+  mkdirSync(join(work, '.opencode', 'plugins'), { recursive: true });
+  writeFileSync(join(outside, 'listed.js'), plugin('listed-one'));
+  writeFileSync(join(work, '.opencode', 'plugins', 'dropped.js'), plugin('dropped-one'));
+  writeFileSync(join(work, 'opencode.json'), JSON.stringify({ plugins: [join(outside, 'listed.js').replace(/\\/g, '/')] }));
+
+  const said: string[] = [], started: string[] = [], asked: string[] = [];
+  const code = await launchOpencode2({ machine: 'live-test', pane, port, model: 'stub/m', cwd: work, env }, {
+    version: () => printed,
+    say: (line) => said.push(line),
+    fetch: (u, i) => { asked.push(`${i?.method ?? 'GET'} ${new URL(u).pathname}`); return fetch(u, i); },
+    spawn(kind, args, childEnv): Child {
+      started.push(kind);
+      assert.equal(kind, 'server', 'no TUI starts');
+      return server(args, childEnv);
+    },
+  });
+  console.log(`#4817 live refusal: ${said.join(' | ')}`);
+  console.log(`#4817 live refusal: had the code run before the seat was refused? listed ${existsSync(join(root, 'listed-one-ran')) ? 'yes' : 'no'}, dropped ${existsSync(join(root, 'dropped-one-ran')) ? 'yes' : 'no'}`);
+  assert.equal(code, 1);
+  assert.deepEqual(started, ['server']);
+  assert.ok(!asked.some((a) => a.startsWith('POST')), 'no session was created');
+  assert.match(said.join('\n'), /listed\.js" listed in ".*work\/opencode\.json"/, 'the plugin a config lists, and that config');
+  assert.match(said.join('\n'), /from ".*\.opencode\/plugins\/dropped\.js"/, 'the dropped file');
+  assert.ok(await ends(), 'the server ends when its stdin closes');
 });

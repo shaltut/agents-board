@@ -5,10 +5,10 @@
 // inside that server, left this launch's proof. Every failure stops the server and starts no TUI.
 import { randomBytes } from 'node:crypto';
 import { rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { seatKey } from '../bridge.ts';
-import { guardProven, opencode2VersionRefusal } from './opencode2.ts';
+import { guardProven, opencode2PluginRefusal, opencode2VersionRefusal } from './opencode2.ts';
 import { clearOpencodeEndpoint, writeOpencodeEndpoint } from './opencode.ts';
 
 export type Child = { stdout: NodeJS.ReadableStream | null; endStdin(): void; kill(): void; exited: Promise<number> };
@@ -80,6 +80,16 @@ export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promi
       if (Date.now() >= until) return refuse('the guard did not prove itself from inside the server (no marker with this launch\'s nonce): run node kit/guard/install.mjs --check --agents opencode');
       await new Promise((r) => setTimeout(r, 100));
     }
+
+    const ask = async (path: string) => {
+      const r = await api(`${path}?location%5Bdirectory%5D=${encodeURIComponent(o.cwd)}`);
+      return r.ok ? await r.json().catch(() => null) as unknown : null;
+    };
+    // the config home the server uses, where the guard's installer put its two files
+    const configHome = o.env.XDG_CONFIG_HOME || join((process.platform === 'win32' ? o.env.USERPROFILE : o.env.HOME) || homedir(), '.config');
+    const others = opencode2PluginRefusal(await ask('/api/config'), await ask('/api/plugin'),
+      ['cb-guard.js', 'cb-guard-v2.js'].map((f) => join(configHome, 'opencode', 'plugins', f)));
+    if (others) return refuse(others);
 
     // a session for the TUI to show and the relay to send to
     const slash = o.model.indexOf('/');
