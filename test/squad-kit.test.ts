@@ -97,11 +97,12 @@ test('cb role in a project: its addition and the ask-first line follow the board
   await sql`select cb.project_role_set('demo', 'Run the twin test too.', 'ahmed', 'ahmed')`;
   const board = (await sql`select cb.role_text('builder') as t`)[0].t;
   const pane = `p-role-${process.pid}`;
-  assert.equal(cb(['iam', 'B9@mac', 'demo', '--role', 'builder'], { HERDR_PANE_ID: pane, CB_ACTOR: '' }).code, 0);
-  const r = cb(['role', 'builder'], { HERDR_PANE_ID: pane, CB_ACTOR: '' });
+  const seat = { HERDR_PANE_ID: pane, CB_ACTOR: '', CB_MACHINE: 'mac' }; // one machine: the pane is looked up on it
+  assert.equal(cb(['iam', 'B9@mac', 'demo', '--role', 'builder'], seat).code, 0);
+  const r = cb(['role', 'builder'], seat);
   assert.equal(r.code, 0, r.err);
   assert.equal(r.out, `${board}\n\n# This project: demo\n\nRun the twin test too.\n\nAsk first when stuck or a decision is needed: Ahmed, on the board (\`cb ask\`).`);
-  assert.equal(JSON.parse(cb(['role', 'builder', '--json'], { HERDR_PANE_ID: pane, CB_ACTOR: '' }).out).project, 'demo');
+  assert.equal(JSON.parse(cb(['role', 'builder', '--json'], seat).out).project, 'demo');
   // another project by name: no addition there, the lead first
   assert.match(cb(['role', 'builder', '--project', 'other']).out, /\n\n# This project: other\n\nAsk first when stuck or a decision is needed: the lead /);
   assert.match(cb(['role', 'builder', '--project', 'nowhere']).err, /unknown project "nowhere"/);

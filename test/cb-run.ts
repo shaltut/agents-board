@@ -11,7 +11,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { freshDb as wipe, TEST_URL } from './helpers.ts';
-import { hookInstall } from './fixtures/hook-install.ts';
+import { hookInstall, SYNTHETIC_KEY } from './fixtures/hook-install.ts';
 
 export const API = process.env.CB_TEST_TRANSPORT === 'api';
 const WAIT_MS = 120_000;
@@ -24,13 +24,20 @@ export const REFUSED: Record<string, string> = API ? { CB_BOARD_URL: 'http://127
   : { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board_test_refused' };
 
 /** A key opens one machine, so API mode holds one for each machine the suites write as. */
-const MACHINES = ['test', 'mac', 'macbook', 'pc', 'vps', 'shaltoot', 'testbox', 'm'];
+const MACHINES = ['test', 'mac', 'macbook', 'pc', 'vps', 'shaltoot', 'testbox', 'm', 'x'];
+
+function writeKeyFile(keys: string, machine: string, key: string) {
+  mkdirSync(join(keys, machine), { recursive: true });
+  writeFileSync(join(keys, machine, 'machine.key'), `${key}\n`);
+}
 
 async function overApi() {
   process.env.CB_API_RATE = '100000'; // a suite is one busy key, not a seat
   const board = new Worker(new URL('./fixtures/board-thread.ts', import.meta.url));
   const port = await new Promise<number>((ok, no) => { board.once('message', ok); board.once('error', no); });
   const install = await hookInstall(after);
+  // a call before the first wipe (a board that refuses, say) still needs a key file to read; this one opens nothing
+  for (const machine of MACHINES) writeKeyFile(install.keys, machine, SYNTHETIC_KEY);
   after(async () => {
     await board.terminate();
     assert.equal(install.fallbacks(), 0, 'a cb in API mode went to a database');
@@ -51,8 +58,7 @@ async function installKeys(sql: any) {
   const [{ last }] = await sql`select coalesce(max(id), 0) as last from cb.events`;
   for (const machine of MACHINES) {
     const [{ key }] = await sql`select cb.key_issue(${machine}, 'machine', null) as key`;
-    mkdirSync(join(api!.install.keys, machine), { recursive: true });
-    writeFileSync(join(api!.install.keys, machine, 'machine.key'), `${key}\n`);
+    writeKeyFile(api!.install.keys, machine, key);
   }
   await sql`delete from cb.events where id > ${last}`;
 }

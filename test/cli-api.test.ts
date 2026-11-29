@@ -134,6 +134,24 @@ test('cb in a bound pane goes through its relay on the worker API, as the pane\'
   }
 });
 
+// #4934, found by test/help.test.ts in API mode: cb start is advice and exits 0, but a call the board refused read as
+// "board unreachable ... (CB_REFUSED)": not what happened, and the reason and what to do about it were gone
+test('cb start says why the board refused it, and does not call that unreachable', { timeout: 120_000 }, async () => {
+  const { sql, cb } = await board(), before = install.fallbacks();
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.iam('testbox', 'p-start', 'W1@elsewhere', 'demo')`; // a name of another machine: this key refuses it
+  const name = await cb(['start'], { HERDR_PANE_ID: 'p-start', CB_ACTOR: '' });
+  assert.equal(name.status, 0, name.err);
+  assert.match(name.out, /names an actor of its machine, like name@testbox/);
+  assert.doesNotMatch(name.out, /board unreachable/);
+  install.writeKey(); // a key this board never issued
+  const key = await cb(['start']);
+  assert.equal(key.status, 0, key.err);
+  assert.match(key.out, /refused this machine's key \(401\): run cb key check/);
+  assert.doesNotMatch(key.out, /board unreachable/);
+  assert.equal(install.fallbacks(), before);
+});
+
 test('cb ask --to a teammate works over the API, and an unknown name is still refused by name', { timeout: 120_000 }, async () => {
   const { sql, cb } = await board(), before = install.fallbacks();
   const ask = (to: string) => cb(['ask', 'demo', 'Which environment?', '-o', 'One (Recommended)=first', '-o', 'Two=second', '--to', to]);
