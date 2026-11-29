@@ -2305,6 +2305,8 @@ begin
      where t.status not in ('done', 'cancelled')
        -- #4665: parked cards are not silence: review waits on Ahmed by definition, an unassigned backlog card on purpose
        and t.status <> 'review' and not (t.status = 'backlog' and nullif(trim(t.assignee), '') is null)
+       -- #4924: nobody holds this blocked card, and its open task dependencies must finish before it can move
+       and not (t.status = 'blocked' and nullif(trim(t.assignee), '') is null and cardinality(cb._waits_on(t.id)) > 0)
        and cb._live(t.project)  -- #4559: a project that gets no work is not asked about; its reminder rows are kept
        and (p.last_ping_at is null or p.last_ping_at < now() - interval '30 minutes')
        and not exists (select 1 from cb.questions q where q.task_id = t.id and q.status = 'open')  -- waiting on a person is not silence (Q2357)
