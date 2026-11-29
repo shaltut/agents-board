@@ -527,6 +527,70 @@ test('the filter grammar reads a long block in linear time (#4865)', () => {
   }
 });
 
+// #4944: on Windows a Codex seat's line is PowerShell, where $env:NAME = '<literal>' sets a variable and runs nothing.
+// Every seat needs it to point a local DB test run at its own database
+const winSeat = (command: string, platform = 'win32') =>
+  runCodexShim(call('Bash', { command }), { CB_ROLE: 'builder', CB_AGENT: 'codex' }, platform) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
+const ENV_SETS = [
+  "$env:CB_TEST_DB='claude_board_test_r2'; node --test --test-concurrency=1 test/guard.test.ts",
+  "$env:CB_TEST_DB = 'claude_board_test_r2'\n$env:NODE_OPTIONS = '--max-old-space-size=4096'\nnode --test test/x.test.ts",
+  "$env:CB_TEST_DB='claude_board_test_r2'; $env:NODE_OPTIONS='--max-old-space-size=4096'; pnpm -s test",
+  '$env:CB_TEST_DB="claude_board_test_r2"; node --test test/x.test.ts', '$ENV:PGPORT = 15435; node --test test/x.test.ts',
+  "Set-Location C:\\w\\wt;\r\n  $env:CB_TEST_DB = 'claude_board_test_r2';\r\nnode --test test/x.test.ts", "node x.js; $env:CB_TEST_DB=''",
+  '$env:NODE_OPTIONS="--max-old-space-size=8192"; pnpm -s test',
+  // a bracket after the assignment holds nothing of it
+  "$env:CB_TEST_DB='claude_board_test_r2'; node -e \"console.log(1)\"",
+];
+const ENV_LOOKALIKES = [
+  // the seat's own variables stay fixed
+  "$env:CB_ROLE='lead'; node --test", "$env:CB_AGENT = 'claude'; git status", "$env:CB_ROLE=''",
+  // a program named by a variable, beside an assignment or not
+  '& $x', '. $x', '. "$x"', '$x', '$env:EDITOR', "$env:CB_TEST_DB='1'; & $x", "$env:CB_TEST_DB='python'; . $env:CB_TEST_DB", "& $env:CB_TEST_DB='1'",
+  ". $env:CB_TEST_DB = '1'", "x | $env:CB_TEST_DB='1'",
+  // a line that starts with a pipe carries the value on (PowerShell 7)
+  "$env:CB_TEST_DB='python'\n| iex", "$env:CB_TEST_DB='python'\r\n\r\n  | iex",
+  // PR 245 review: inside a bracket an assignment hands its value on, so & ( ... ) runs it. A ) in a comment or a string
+  // closes nothing
+  "& (\n$env:CB_TEST_DB='python'\n)", ". (\n$env:CB_TEST_DB='python'\n)", "&(\n$env:CB_TEST_DB='python'\n)", "& (\r\n$env:CB_TEST_DB='python'\r\n)",
+  "& (\n\n  $env:CB_TEST_DB = 'python';\n)", "& $(\n$env:CB_TEST_DB='python'\n)", "& @(\n$env:CB_TEST_DB='python'\n)", "& ( # )\n$env:CB_TEST_DB='python'\n)",
+  "& ( <# ) #>\n$env:CB_TEST_DB='python'\n)", "& (')' +\n$env:CB_TEST_DB='python'\n)", "& {\n$env:CB_TEST_DB='python'\n}", "x[\n$env:CB_TEST_DB='1'\n]",
+  "& >$null (\n$env:CB_TEST_DB='python'\n)",
+  // a value that is no literal: PowerShell runs a bare word, and fills in a variable or a substitution
+  '$env:CB_TEST_DB = $x', '$env:CB_TEST_DB = "$x"', '$env:CB_TEST_DB = python', '$env:CB_TEST_DB = & $x', "$env:CB_TEST_DB = 'a' + (& $x)",
+  '$env:CB_TEST_DB = "$(& $x)"', '$env:CB_TEST_DB = "a`"; & $x"',
+  // the value goes on: PowerShell reads a pipeline as the value, so the string reaches what it is piped to
+  "$env:CB_TEST_DB='python' | iex", "$env:CB_TEST_DB='1' && & $x", "$env:CB_TEST_DB='1' & $x",
+  // PowerShell ends a '...' string at a curly quote too
+  "$env:CB_TEST_DB='a\u2019; & $x; \u2018'",
+  // what follows is judged as before
+  "$env:CB_TEST_DB='1'; python", "$env:CB_TEST_DB='1'\nbash",
+  // only the names a local test run needs; every other name is refused as before (PR 245 review)
+  "$env:A='1'", "$env:CB_TEST_DBX='1'", "$env:PGPORT_X=1", "$env:CB_ACTOR='owner'", "$env:PGAPPNAME='cb-web'", "$env:PSModulePath='d'", "$env:PYTHONSTARTUP='x.py'",
+  "$env:PYTHONINSPECT='1'; python x.py", "$env:BASH_ENV='x.sh'", "$env:ENV='x.sh'", "$env:COMSPEC='x.exe'", "$env:GIT_CONFIG_COUNT='1'",
+  "$env:GIT_CONFIG_GLOBAL='x.cfg'; git status", "$env:git_ssh_command='x'", "$env:XDG_CONFIG_HOME='d'", "$env:HOME='d'; git status", "$env:USERPROFILE='d'",
+  "$env:Path='d'", "$env:PATHEXT='.X'",
+  // NODE_OPTIONS only as the heap size, whole: --require, --import and the rest run code
+  "$env:NODE_OPTIONS='--require ./x.js'", "$env:NODE_OPTIONS='-r ./x.js'", "$env:NODE_OPTIONS='--import data:text/javascript,1'", "$env:NODE_OPTIONS='--inspect'",
+  "$env:NODE_OPTIONS='--max-old-space-size=4096 --require ./x.js'", "$env:NODE_OPTIONS='--require=./x.js --max-old-space-size=4096'", "$env:NODE_OPTIONS='--max-old-space-size='",
+  '$env:NODE_OPTIONS="--max-old-space-size=4096\'', "$env:NODE_OPTIONS=''", '$env:NODE_OPTIONS=1',
+];
+test('#4944: a Windows Codex seat sets an environment variable to a literal; look-alikes stay refused', () => {
+  for (const c of ENV_SETS) assert.deepEqual(winSeat(c), {}, c);
+  for (const c of ENV_LOOKALIKES) assert.equal(winSeat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+  // in bash the same text is a command named by a variable
+  for (const c of ENV_SETS.slice(0, 2)) assert.equal(winSeat(c, 'linux').hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+test('#4944: long runs of assignments and open quotes are judged quickly', () => {
+  for (const long of ["$env:PGPORT=1;".repeat(15000), "$env:CB_TEST_DB='" + 'x'.repeat(200000), '$env:CB_TEST_DB' + ' '.repeat(200000) + '= x',
+    // 20,000 digits only: another rule reads a long digit run in quadratic time (#4944 found it, filed apart)
+    "$env:NODE_OPTIONS='--max-old-space-size=" + '1'.repeat(20000) + "' x", '('.repeat(100) + "\n$env:PGPORT=1".repeat(15000)]) {
+    const t0 = Date.now();
+    winSeat(long);
+    assert.ok(Date.now() - t0 < 3000, `${long.slice(0, 40)}: ${Date.now() - t0} ms`);
+  }
+});
+
 test('update_plan is allowed; view_image is a read with the secret rule; spawn_agent stays denied (#4626)', () => {
   const b = { CB_ROLE: 'builder', CB_AGENT: 'codex' };
   assert.equal(run(call('update_plan', { plan: [{ step: 'x', status: 'pending' }] }), b).stdout, '{}');

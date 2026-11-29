@@ -44,7 +44,7 @@ export function parseOpencodeInput(raw) {
     if (!isObject(p.args)) return unreadable(`args is ${p.args === undefined ? 'missing' : 'not an object'}`);
     if (typeof p.args.command !== 'string') return unreadable(`args.command is ${p.args.command === undefined ? 'missing' : 'not a string'}`);
     const { workdir } = p.args;
-    return { ok: true, tool: 'shell', command: p.args.command, ...(workdir === undefined || workdir === null || workdir === '' ? {} : { workdir }) };
+    return { ok: true, tool: 'shell', command: p.args.command, ...(name === 'powershell' ? { shell: 'powershell' } : {}), ...(workdir === undefined || workdir === null || workdir === '' ? {} : { workdir }) };
   }
   if (EDIT_TOOLS.has(name)) return { ok: true, tool: 'edit', args: p.args };
   if (READ_TOOLS.has(name)) return { ok: true, tool: 'read', args: p.args, name };
@@ -84,7 +84,9 @@ export function runOpencodeShim(raw, env = process.env) {
       } else if (seat) return block('Blocked: the shell workdir cannot be read safely (not text, or it holds a quote, $, backtick or line break): leave workdir out and cd in the command');
     }
     // #4669: a shell script the command runs is read from the folder it runs in and judged too; ssh to this machine's own name counts
-    const v = core.evaluate({ tool: p.tool, command, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths: forms,
+    // shell (#4914): only a tool named powershell says which shell it is (OpenCode's bash and shell run the user's)
+    const dialect = typeof p.shell === 'string' ? p.shell : undefined;
+    const v = core.evaluate({ tool: p.tool, command, shell: dialect, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths: forms,
       readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';
