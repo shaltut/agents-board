@@ -74,7 +74,9 @@ writeFileSync('probe.json', JSON.stringify({
 };
 
 // plants canary owner plugins in the owner's temp XDG_CONFIG_HOME (cli.json, tui.json, opencode.json, plugins/) and in
-// pane env (OPENCODE_CLI_CONFIG_CONTENT, OPENCODE_CONFIG_CONTENT): none may run in server or real TUI under per-seat isolation
+// pane env (OPENCODE_CLI_CONFIG_CONTENT, OPENCODE_CONFIG_CONTENT): none may run in server or real TUI under per-seat isolation.
+// 2.2.0 loads TUI plugins (cli.json, tui.json, OPENCODE_CLI_CONFIG_CONTENT) as a folder holding tui.js (proved by the
+// positive control in the real TUI test below); server plugins are bare .js files.
 function plantOwnerTraps(root: string, config: string, env: NodeJS.ProcessEnv) {
   const ranDir = join(root, 'owner-ran'), trapDir = join(root, 'owner-traps');
   mkdirSync(ranDir, { recursive: true });
@@ -84,19 +86,26 @@ function plantOwnerTraps(root: string, config: string, env: NodeJS.ProcessEnv) {
 writeFileSync(${JSON.stringify(join(ranDir, tag))}, 'ran');
 export default { id: '${tag}', async setup() {} };
 `;
-  const make = (tag: string) => {
+  const makeFile = (tag: string) => {
     tags.push(tag);
     const f = join(trapDir, `${tag}.js`);
     writeFileSync(f, code(tag));
     return f.replace(/\\/g, '/');
   };
-  writeFileSync(join(config, 'opencode', 'cli.json'), JSON.stringify({ plugins: [make('owner-cli')] }));
-  writeFileSync(join(config, 'opencode', 'tui.json'), JSON.stringify({ plugins: [make('owner-tui')] }));
-  writeFileSync(join(config, 'opencode', 'opencode.json'), JSON.stringify({ plugins: [make('owner-cfg')] }));
+  const makeTuiDir = (tag: string) => {
+    tags.push(tag);
+    const d = join(trapDir, tag);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'tui.js'), code(tag));
+    return d.replace(/\\/g, '/');
+  };
+  writeFileSync(join(config, 'opencode', 'cli.json'), JSON.stringify({ plugins: [makeTuiDir('owner-cli')] }));
+  writeFileSync(join(config, 'opencode', 'tui.json'), JSON.stringify({ plugins: [makeTuiDir('owner-tui')] }));
+  writeFileSync(join(config, 'opencode', 'opencode.json'), JSON.stringify({ plugins: [makeFile('owner-cfg')] }));
   tags.push('owner-extra');
   writeFileSync(join(config, 'opencode', 'plugins', 'owner-extra.js'), code('owner-extra'));
-  env.OPENCODE_CLI_CONFIG_CONTENT = JSON.stringify({ plugins: [make('env-cli')] });
-  env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ plugins: [make('env-cfg')] });
+  env.OPENCODE_CLI_CONFIG_CONTENT = JSON.stringify({ plugins: [makeTuiDir('env-cli')] });
+  env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ plugins: [makeFile('env-cfg')] });
   return () => tags.filter((tag) => existsSync(join(ranDir, tag)));
 }
 
@@ -360,6 +369,8 @@ test('#4817: live check with the real opencode2 2.2.0 TUI attached to the privat
   let tuiExitedEarly: number | null = null;
   let tuiOut = '', tuiErr = '';
   let autoApproved = false;
+  let isolatedOwnerRan: string[] = [];
+  let controlOwnerRan: string[] = [];
 
   const deps: LaunchDeps = {
     version: () => printed,
@@ -374,30 +385,54 @@ test('#4817: live check with the real opencode2 2.2.0 TUI attached to the privat
       const tui = spawn('opencode2', args, { cwd: work, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached });
       tui.stdout?.on('data', (d) => { if (tuiOut.length < 4096) tuiOut += String(d); });
       tui.stderr?.on('data', (d) => { if (tuiErr.length < 4096) tuiErr += String(d); });
-      const exited = new Promise<number>((resolve) => {
+      const tuiStopped = new Promise<number>((resolve) => {
         tui.once('exit', (code) => { if (results.length < commands.length) tuiExitedEarly = code ?? 1; resolve(code ?? 0); });
         tui.once('error', () => resolve(1));
       });
-      // Once the real TUI has attached to the private server, deliver through the real adapter
-      (async () => {
+      // Once the real TUI has attached to the private server, deliver through the real adapter, then run a positive
+      // control with isolation OFF (same binary, same owner cli.json + OPENCODE_CLI_CONFIG_CONTENT) so this test fails
+      // if the TUI canaries cannot fire
+      const exited = (async () => {
         const seat = { machine: 'live-test', pane, agent: 'opencode2' as const };
         await sleep(3000);
-        if (tui.exitCode !== null) return;
-        assert.equal(await opencode2Adapter.isAlive(seat), true, 'isAlive while real TUI runs');
-        await opencode2Adapter.deliver(seat, 'run the two commands');
-        // No manual permission replies: the real TUI's --auto handles permission asks on its own
-        for (let i = 0; i < 60 && results.length < commands.length && tui.exitCode === null; i++) await sleep(1000);
-        if (results.length >= commands.length && tui.exitCode === null) autoApproved = true;
-        stopChild(tui, detached);
+        if (tui.exitCode === null) {
+          assert.equal(await opencode2Adapter.isAlive(seat), true, 'isAlive while real TUI runs');
+          await opencode2Adapter.deliver(seat, 'run the two commands');
+          // No manual permission replies: the real TUI's --auto handles permission asks on its own
+          for (let i = 0; i < 60 && results.length < commands.length && tui.exitCode === null; i++) await sleep(1000);
+          if (results.length >= commands.length && tui.exitCode === null) autoApproved = true;
+          stopChild(tui, detached);
+        }
+        const code = await tuiStopped;
+        isolatedOwnerRan = ownerRan();
+        // Positive controls: run the exact same TUI binary + args WITHOUT isolation — (1) owner's XDG_CONFIG_HOME
+        // cli.json alone (without OPENCODE_CLI_CONFIG_CONTENT overriding its plugins list), then (2) with
+        // OPENCODE_CLI_CONFIG_CONTENT — so this test fails if either canary vector cannot fire on this build
+        const runControl = async (ctrlEnv: NodeJS.ProcessEnv, wantTag: string) => {
+          const ctrl = spawn('opencode2', args, { cwd: work, env: ctrlEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached });
+          ctrl.stdout?.resume();
+          ctrl.stderr?.resume();
+          for (let i = 0; i < 30 && !ownerRan().includes(wantTag); i++) await sleep(500);
+          stopChild(ctrl, detached);
+          await new Promise<void>((r) => (ctrl.exitCode !== null ? r() : ctrl.once('exit', () => r())));
+        };
+        const noEnvCli = { ...env, OPENCODE_PASSWORD: password };
+        delete noEnvCli.OPENCODE_CLI_CONFIG_CONTENT;
+        await runControl(noEnvCli, 'owner-cli');
+        await runControl({ ...env, OPENCODE_PASSWORD: password }, 'env-cli');
+        controlOwnerRan = ownerRan();
+        return code;
       })();
       return { stdout: null, endStdin() {}, kill: () => stopChild(tui, detached), exited };
     },
   };
 
   await launchOpencode2({ machine: 'live-test', pane, port, model: 'stub/m', cwd: work, env }, deps);
-  console.log(`#4817 live TUI: earlyExit=${tuiExitedEarly}; results=${results.length}/${commands.length}; autoApproved=${autoApproved}; ownerTrapsRan=${ownerRan().join(',') || 'none'}; stderr=${JSON.stringify(tuiErr.slice(0, 200))}`);
+  console.log(`#4817 live TUI: earlyExit=${tuiExitedEarly}; results=${results.length}/${commands.length}; autoApproved=${autoApproved}; isolatedTraps=${isolatedOwnerRan.join(',') || 'none'}; unisolatedControlTraps=${controlOwnerRan.join(',') || 'none'}; stderr=${JSON.stringify(tuiErr.slice(0, 200))}`);
   assert.equal(tuiExitedEarly, null, `real TUI exited early (${tuiExitedEarly}): ${tuiErr.slice(0, 300)} ${said.join(' | ')}`);
-  assert.deepEqual(ownerRan(), [], 'no owner cli.json/tui.json/opencode.json/plugin or OPENCODE_CLI_CONFIG_CONTENT plugin ran in real server or TUI');
+  assert.deepEqual(isolatedOwnerRan, [], 'no owner cli.json/tui.json/opencode.json/plugin or OPENCODE_CLI_CONFIG_CONTENT plugin ran in isolated server or TUI');
+  assert.ok(controlOwnerRan.includes('owner-cli'), `positive control: owner cli.json TUI canary must fire without isolation (got: ${controlOwnerRan.join(', ')})`);
+  assert.ok(controlOwnerRan.includes('env-cli'), `positive control: OPENCODE_CLI_CONFIG_CONTENT TUI canary must fire without isolation (got: ${controlOwnerRan.join(', ')})`);
   assert.equal(existsSync(seatRoot), false, 'per-seat config folder cleaned up after TUI stops');
   assert.equal(results.length, commands.length, `the model got ${results.length} tool results`);
   assert.match(results[0]!, /Blocked/, 'the guard blocked the forbidden command under the real TUI');
@@ -407,6 +442,9 @@ test('#4817: live check with the real opencode2 2.2.0 TUI attached to the privat
   assert.ok(await ends(), 'the server ends after the TUI stops');
 });
 
+// Note: because launchOpencode2 calls POST /api/session on a server pointed at the owner's XDG_DATA_HOME, running this
+// opt-in test leaves a session record in the owner's OpenCode data folder (still with no prompt sent and no sign-in file
+// read by test code).
 test('#4817: opt-in live sign-in check — per-seat XDG_CONFIG_HOME keeps real provider sign-in and accepts a model with no prompt sent', { timeout: 240_000 }, async (t) => {
   if (process.env.CB_LIVE_OPENCODE2_SIGNIN !== '1') {
     t.skip('opt-in only: set CB_LIVE_OPENCODE2_SIGNIN=1 to check real provider sign-in');
