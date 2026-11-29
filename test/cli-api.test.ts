@@ -62,6 +62,16 @@ test('cb files, reads and lists cards over the worker API, each write on the mac
   assert.equal(install.fallbacks(), before, 'cb in API mode went to a database');
 });
 
+// the key writes only as name@<its machine>, and the board's name for a machine (CB_MACHINE) need not be its hostname
+test('with no name given and no pane bound, cb writes as session@<its board machine name>, on its key', { timeout: 120_000 }, async () => {
+  const { sql, cb, keyId } = await board(), before = install.fallbacks();
+  const r = await cb(['add', 'demo', 'synthetic card'], { CB_ACTOR: '' });
+  assert.equal(r.status, 0, r.err);
+  const [event] = await sql`select actor, client from cb.events order by id desc limit 1`;
+  assert.deepEqual([event.actor, event.client], ['session@testbox', keyId]);
+  assert.equal(install.fallbacks(), before);
+});
+
 test('cb ask --to a teammate works over the API, and an unknown name is still refused by name', { timeout: 120_000 }, async () => {
   const { sql, cb } = await board(), before = install.fallbacks();
   const ask = (to: string) => cb(['ask', 'demo', 'Which environment?', '-o', 'One (Recommended)=first', '-o', 'Two=second', '--to', to]);
