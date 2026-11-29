@@ -398,6 +398,8 @@ test('an assignment to the pipeline item does not hide the command on its right 
     'Get-Process | % { $_ , ${y} = python }', 'Get-Process | % { $_ , ${env:A} = cmd /k }', 'Get-Process | % { $_.x[{0}] = vim }',
     // PowerShell reads on after a comma, so a list left open may be assigned on the next line
     'Get-Process | % { $_ ,\n[int] $y = python }',
+    // a new line inside [ ], and quotes PowerShell closes where this reading does not, cut the statement too
+    'Get-Process | % { $_ , $y[\n0] = python }', 'Get-Process | % { $_ , $y["\\"] = python }', 'Get-Process | % { $_ , $y[“\'”] = python }',
     // a quote that PowerShell and bash pair differently may not hide the =
     'Get-Process | % { $_ -eq \\" = python " }', 'Get-Process | % { $_ <# " #> = python <# " #> }',
     // the item is judged as written: PowerShell reads \$_ as the start of a program's name
@@ -412,6 +414,36 @@ test('a = inside a quoted string is text: the filter stays allowed (#4865)', () 
     'Get-ChildItem env: | Where-Object { $_.Value -ne "a=b" }',
   ];
   for (const c of reads) assert.deepEqual(seat(c), {}, c);
+});
+
+// the one thing spared: a whole block that is a filter expression (item, comparisons, literals), nothing else
+test('only a block that is wholly a filter expression is spared (#4865)', () => {
+  const reads = [
+    'Get-Process | Where-Object { $_.Id -gt 4 -and -not $_.Responding }', 'Get-Process | ? { $_.WorkingSet -ge 100MB -or $_.CPU -lt 1.5 }',
+    'Get-Process | Where-Object { $_.Responding -eq $false -and $_.Path -ne $null }', 'Get-Process | % { $_.Name -contains $PSItem.Id }',
+    "Get-Process | Where-Object { $_.Name -in 'node' -or $_.Name -notmatch \"^sys\" }", 'Get-Process | Where-Object {$_.Id}',
+  ];
+  for (const c of reads) assert.deepEqual(seat(c), {}, c);
+  const refused = [
+    // a second word that is no operator, a value that is no literal, anything the grammar does not name
+    'Get-Process | % { $_ python }', 'Get-Process | % { $_ -eq $y }', 'Get-Process | % { $_ -eq "$y" }', 'Get-Process | % { $_.Name -eq "a\\b" }',
+    'Get-Process | % { $_.Name -replace "a" }', 'Get-Process | % { $_[0] }', 'Get-Process | % { $_ , $_.Id }', 'Get-Process | % { $_ -and python }',
+    'Get-Process | % { $_ -eq 1\rpython }', 'Get-Process | % { $_ -eq ‘a’ }', "Get-Process | % { $_ -eq 'a’' }",
+    // the block must close in the same statement
+    'Get-Process | % { $_.Id', 'Get-Process | % { $_.Id\n}', 'Get-Process | % { $_.Id; $_.Name }',
+    // ${ } is a variable's name, not a block
+    'Get-Process | % ${ $_ }',
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+test('the filter grammar reads a long block in linear time (#4865)', () => {
+  for (const long of ['% { $_' + ' -and $_'.repeat(12000) + ' x }', '% { $_' + ' '.repeat(100000) + 'x }',
+    '% { $_' + '.a'.repeat(50000) + '! }', '% { $_ -eq ' + '1'.repeat(100000) + 'x }']) {
+    const t0 = Date.now();
+    seat(long);
+    assert.ok(Date.now() - t0 < 3000, `${long.slice(0, 40)}: ${Date.now() - t0} ms`);
+  }
 });
 
 test('update_plan is allowed; view_image is a read with the secret rule; spawn_agent stays denied (#4626)', () => {
