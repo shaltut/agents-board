@@ -19,16 +19,15 @@ const WAIT_MS = 120_000;
 /** The options of a test about something only a database connection has. The reason shows beside the skip. */
 export const dbOnly = (why: string) => ({ skip: API ? `database only: ${why}` : false });
 
-/** A board that refuses, in this run's kind: nothing listens on port 1 of this machine. */
-export const REFUSED: Record<string, string> = API ? { CB_BOARD_URL: 'http://127.0.0.1:1' }
-  : { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board_test_refused' };
-
 /** A key opens one machine, so API mode holds one for each machine the suites write as. */
 const MACHINES = ['test', 'mac', 'macbook', 'pc', 'vps', 'shaltoot', 'testbox', 'm', 'x'];
+/** Nothing listens on port 1 of this machine. */
+const NOBODY = 'http://127.0.0.1:1';
 
-function writeKeyFile(keys: string, machine: string, key: string) {
-  mkdirSync(join(keys, machine), { recursive: true });
-  writeFileSync(join(keys, machine, 'machine.key'), `${key}\n`);
+/** A key file as cb key install writes it: the key, then the only board it is sent to (#4929). */
+function writeKeyFile(dir: string, key: string, board: string) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'machine.key'), `${key}\n${new URL(board).origin}\n`);
 }
 
 async function overApi() {
@@ -36,15 +35,21 @@ async function overApi() {
   const board = new Worker(new URL('./fixtures/board-thread.ts', import.meta.url));
   const port = await new Promise<number>((ok, no) => { board.once('message', ok); board.once('error', no); });
   const install = await hookInstall(after);
-  // a call before the first wipe (a board that refuses, say) still needs a key file to read; this one opens nothing
-  for (const machine of MACHINES) writeKeyFile(install.keys, machine, SYNTHETIC_KEY);
+  const url = `http://127.0.0.1:${port}`;
+  // a call before the first wipe still needs a key file to read; these two open nothing
+  for (const machine of MACHINES) writeKeyFile(join(install.keys, machine), SYNTHETIC_KEY, url);
+  writeKeyFile(join(install.keys, 'refused'), SYNTHETIC_KEY, NOBODY);
   after(async () => {
     await board.terminate();
     assert.equal(install.fallbacks(), 0, 'a cb in API mode went to a database');
   });
-  return { install, url: `http://127.0.0.1:${port}` };
+  return { install, url };
 }
 const api = API ? await overApi() : null;
+
+/** A board that refuses, in this run's kind. */
+export const REFUSED: Record<string, string> = api ? { CB_BOARD_URL: NOBODY, CB_KEY_DIR: join(api.install.keys, 'refused') }
+  : { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board_test_refused' };
 
 /** A wiped test database (helpers.ts); in API mode with a new key for each machine, installed in the copy. */
 export async function freshDb() {
@@ -58,7 +63,7 @@ async function installKeys(sql: any) {
   const [{ last }] = await sql`select coalesce(max(id), 0) as last from cb.events`;
   for (const machine of MACHINES) {
     const [{ key }] = await sql`select cb.key_issue(${machine}, 'machine', null) as key`;
-    writeKeyFile(api!.install.keys, machine, key);
+    writeKeyFile(join(api!.install.keys, machine), key, api!.url);
   }
   await sql`delete from cb.events where id > ${last}`;
 }

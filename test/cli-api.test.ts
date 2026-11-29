@@ -88,7 +88,7 @@ test('cb in a bound pane goes through its relay on the worker API, as the pane\'
   const [{ text }] = await sql`select cb.key_issue('testbox', 'machine', null) as text`;
   const relayKeyId = (text as string).split('_')[1], relayKeys = join(install.root, 'relay-keys');
   mkdirSync(relayKeys, { recursive: true });
-  writeFileSync(join(relayKeys, 'machine.key'), `${text}\n`);
+  writeFileSync(join(relayKeys, 'machine.key'), `${text}\n${new URL(url).origin}\n`); // as cb key install writes it
   await sql`select cb.iam('testbox', ${pane}, 'W7@testbox', 'demo')`;
   const paneEnv = { HERDR_PANE_ID: pane, CB_ACTOR: '' };
   const wrote = async (summary: string) => ({ ...(await sql`select actor, project, client from cb.events where kind = 'note' and summary = ${summary}`)[0] });
@@ -144,7 +144,7 @@ test('cb start says why the board refused it, and does not call that unreachable
   assert.equal(name.status, 0, name.err);
   assert.match(name.out, /names an actor of its machine, like name@testbox/);
   assert.doesNotMatch(name.out, /board unreachable/);
-  install.writeKey(); // a key this board never issued
+  install.writeKey(url); // a key this board never issued
   const key = await cb(['start']);
   assert.equal(key.status, 0, key.err);
   assert.match(key.out, /refused this machine's key \(401\): run cb key check/);
