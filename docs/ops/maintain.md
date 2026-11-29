@@ -229,6 +229,10 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   it. `--check` wants both. A shell call's `workdir` is judged as a `cd` to it before the command. The board cannot yet
   start a 2.x seat. 2.x's default background service does not carry a pane's `CB_ROLE`, so only a server started with
   that env applies a seat's rules.
+  No seat writes from a shell, or through these shims' edit tools, what gives the 2.x TUI its code (#5004): `tui.json[c]`
+  anywhere, `cli.json[c]` or `config.json[c]` in an `opencode` or `.opencode` folder, or anything in
+  `~/.config/opencode`, a config folder named through `XDG_CONFIG_HOME`, `%APPDATA%\opencode` or the machine's own
+  OpenCode folders.
 
 **These hooks are machine-wide** (agy's excepted: it is per seat folder), so they also run in the owner's own Codex and
 OpenCode. There, with neither `CB_ROLE` nor `CB_AGENT` set, Codex and OpenCode get exactly what Claude gets outside a

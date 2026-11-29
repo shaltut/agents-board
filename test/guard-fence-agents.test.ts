@@ -187,6 +187,96 @@ test('the fence folds ./ and ../, trailing dots and spaces, 8.3 names and links'
   }
 });
 
+// #5004 (PR 263 review): OpenCode 2.x's TUI loads what cli.json and tui.json[c] list, reloads it while it runs, and holds
+// the server password. A TUI plugin file may have any name, so the home config folder is fenced whole. Only asked of
+// evaluate() and editFence, never run
+test('no seat writes the files that give an OpenCode TUI its plugins', () => {
+  const refused = [
+    'echo {} > ~/.config/opencode/cli.json',
+    'echo {} > $HOME/.config/opencode/tui.json',
+    'cp x.json ~/.config/opencode/tui.jsonc',
+    'cp x.tsx ~/.config/opencode/tui/panel.tsx',
+    'cp x.ts /home/someone/.config/opencode/tool/x.ts',
+    'echo x >> ~/.config/opencode/AGENTS.md',
+    // as a seat's own shell would name its config folder
+    'echo {} > "$XDG_CONFIG_HOME/opencode/cli.json"',
+    'cp x.tsx ${XDG_CONFIG_HOME}/opencode/panel.tsx',
+    String.raw`Set-Content "$env:XDG_CONFIG_HOME\opencode\cli.json" "{}"`,
+    String.raw`copy x.json %XDG_CONFIG_HOME%\opencode\tui.json`,
+    'cd "$XDG_CONFIG_HOME/opencode" && echo {} > panel.tsx',
+    'cd $XDG_CONFIG_HOME && echo {} > opencode/cli.json',
+    'echo {} > opencode/cli.json',
+    // the other places 2.x reads: config.json, the Windows roaming folder and the machine's folders
+    'echo {} > .opencode/config.json',
+    'echo {} > opencode/config.json',
+    String.raw`echo {} > $env:APPDATA\opencode\cli.json`,
+    String.raw`copy x.js %APPDATA%\opencode\plugin.js`,
+    String.raw`Copy-Item x.js C:\Users\u\AppData\Roaming\opencode\x.js`,
+    String.raw`Set-Content $env:ProgramData\opencode\opencode.json "{}"`,
+    String.raw`copy x.js C:\ProgramData\opencode\x.js`,
+    'cp x.js /etc/opencode/x.js',
+    'cp x.js "/Library/Application Support/opencode/x.js"',
+    String.raw`cd $env:APPDATA\opencode; Set-Content panel.tsx "x"`,
+    'cd /etc/opencode && echo x > panel.tsx',
+    // in a workspace
+    'echo {} > .opencode/cli.json',
+    'echo {} > .opencode/tui.json',
+    'echo {} > tui.json',
+    'echo {} > sub/dir/tui.jsonc',
+    'mv a.json ./tui.json',
+    'sed -i s/a/b/ tui.json',
+    'git checkout feat -- tui.json',
+    'echo {} > TUI.JSON',
+    // the board's per-seat config folder
+    'echo {} > ~/.claude-board/opencode2-seats/k1/opencode/cli.json',
+    'cp x.js ~/.claude-board/opencode2-seats/k1/opencode/plugins/x.js',
+    'rm -rf ~/.claude-board/opencode2-seats',
+  ];
+  const allowed = [
+    'cat ~/.config/opencode/cli.json',
+    'ls ~/.config/opencode',
+    'cat tui.json',
+    'git diff -- tui.json',
+    'echo {} > cli.json',
+    'echo {} > src/cli.json',
+    'echo {} > packages/opencode-client/cli.json',
+    'echo x > docs/tui.md',
+    'echo x > src/tui.ts',
+    'echo {} > my-tui.json',
+    'echo {} > tui.json.example',
+    'echo $XDG_CONFIG_HOME',
+    'XDG_CONFIG_HOME=/tmp/x node --test test/a.test.ts',
+    'echo {} > "$XDG_CONFIG_HOME/other/a.json"',
+    'echo x > .opencode/command/note.md',
+    'echo {} > config.json',
+    'echo {} > src/config.json',
+    'cat /etc/opencode/opencode.json',
+    'cp x.js /etc/opencode-notes/x.js',
+    String.raw`copy x.js %APPDATA%\npm\x.js`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const c of refused) {
+      const v = evaluate({ tool: 'shell', command: c, role }) as { allow: boolean; reason?: string };
+      assert.equal(v.allow, false, `${role} must refuse: ${c}`);
+      assert.match(v.reason ?? '', /the fence/, c);
+    }
+    for (const c of allowed) assert.equal(evaluate({ tool: 'shell', command: c, role }).allow, true, `${role} must allow: ${c}`);
+  }
+  for (const p of ['~/.config/opencode/cli.json', '~/.config/opencode/tui/panel.tsx', '.opencode/cli.json', '.opencode/tui.json', 'tui.json', '/w/seat/tui.jsonc',
+    '/cfg/opencode/cli.jsonc', String.raw`C:\Users\u\.config\opencode\cli.json`, '/home/u/.claude-board/opencode2-seats/k1/opencode/cli.json']) {
+    assert.ok(editFence(p), `editFence ${p}`);
+  }
+  for (const p of ['cli.json', 'src/cli.json', 'src/tui.ts', 'docs/tui.md', '.opencode/command/note.md', 'tui.json.example']) assert.equal(editFence(p), null, p);
+});
+
+test('a long command about OpenCode config files is judged in time', () => {
+  for (const c of [`cat ${'opencode/'.repeat(20000)}x`, `echo ${'tui.json '.repeat(20000)}`, `cd ${'$XDG_CONFIG_HOME/'.repeat(10000)}`, `echo x > ~/.config/opencode/${'./'.repeat(60000)}a`]) {
+    const t = process.hrtime.bigint();
+    evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
+  }
+});
+
 // Review 68-M1: an indented patch header is a target too.
 test('editTargets reads indented patch headers', () => {
   const p = '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n  *** Update File: /Users/me/.codex/hooks.json\n@@\n-a\n+b\n*** End Patch';
