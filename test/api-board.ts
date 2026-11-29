@@ -21,18 +21,33 @@ export async function apiBoardFor() {
   let lose: ((fn: string, result: unknown) => boolean) | null = null, cut = false, bad = false, busy = '';
   const streams = new Set<http.ServerResponse>(), live = new Set<http.ServerResponse>();
   const seen: string[] = []; // the function of each call, as it arrived
+  // each call with when it arrived and how it was answered (a 429 keeps the board's words), for the load test (#4931)
+  const calls: { fn: string; at: number; status: number; error?: string }[] = [];
+  let inFlight = 0, peak = 0;
   const proxy = http.createServer((req, res) => {
     const fn = /^\/w\/v1\/call\/(\w+)$/.exec(req.url ?? '')?.[1];
     const stream = req.url!.startsWith('/w/v1/events');
     if (stream && cut) return void req.socket.destroy();
     if (stream && bad) return void res.writeHead(502).end('bad gateway\n');
     if (fn) seen.push(fn);
+    const record = fn ? { fn, at: Date.now(), status: 0 } as (typeof calls)[number] : null;
+    if (record) {
+      calls.push(record);
+      peak = Math.max(peak, ++inFlight);
+      res.on('close', () => inFlight--);
+    }
     if (fn && fn === busy) {
       busy = '';
       req.resume();
       return void res.writeHead(429, { 'x-cb-proto': '1' }).end(JSON.stringify({ ok: false, error: 'too many calls in flight' }));
     }
     const forward = http.request({ host: '127.0.0.1', port: inner, path: req.url, method: req.method, headers: req.headers }, (back) => {
+      if (record) record.status = back.statusCode!;
+      if (record && back.statusCode === 429) {
+        let words = '';
+        back.on('data', (d) => { words += d; });
+        back.on('end', () => { try { record.error = JSON.parse(words).error; } catch {} });
+      }
       if (fn && lose) {
         let text = '';
         back.on('data', (d) => { text += d; });
@@ -62,6 +77,10 @@ export async function apiBoardFor() {
 
   return {
     seen,
+    calls,
+    /** The most calls the workers had out at once, those the board refused too, since resetPeak. */
+    peakInFlight: () => peak,
+    resetPeak: () => { peak = inFlight; },
     url: `http://127.0.0.1:${outer}`,
     /** The next call of this function is refused as one too many (429): the board does not run it. */
     refuseOnce: (fn: string) => { busy = fn; },
