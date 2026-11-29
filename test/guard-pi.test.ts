@@ -10,6 +10,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parsePiInput, piPath, runPiShim } from '../kit/guard/shim-pi.mjs';
 import { evaluate } from '../kit/guard/core.mjs';
 import { checkAgentWiring, installGuard, wireAgents } from '../kit/guard/install.mjs';
+import { piRefusal } from '../cli/agents/seat-prestart.ts';
+import { PI_VERSION } from '../cli/agents/pi.ts';
 
 const SHIM = fileURLToPath(new URL('../kit/guard/shim-pi.mjs', import.meta.url));
 const EXTENSION = fileURLToPath(new URL('../kit/guard/pi-extension.js', import.meta.url));
@@ -551,8 +553,12 @@ test('--agents pi installs the shim and writes the extension beside it, and the 
   assert.ok(ok.ok, ok.problems.join('\n'));
   assert.ok(ok.probes >= 5);
   assert.ok(!existsSync(join(home, '.pi')), 'the installer never writes the Pi folder of the person');
+  // the seat start check (slice 2) accepts exactly what the installer writes
+  const start = () => piRefusal({}, join(root, 'seat'), home, process.platform, { probeVersion: () => ({ ok: true, version: PI_VERSION }) });
+  assert.equal(start(), null);
   writeFileSync(extension, `${text}\n// changed`);
   assert.match(check().problems.join('\n'), /pi-extension\.js/);
+  assert.match(start() ?? '', /pi-extension\.js/);
 });
 
 // a ! or !! line typed in the pane does not pass tool_call: no shell line runs from a seat's editor
