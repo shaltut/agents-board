@@ -1021,7 +1021,8 @@ seat whose relay died while it still works is named the same way: `cb relay` in 
 
 The supervisor never restarts a lead, so when a Claude lead stops on quota, switch the lead to Codex by hand (Q3270 B,
 #4961). On the lead's machine, Codex must already have its guard installed (`node kit/guard/install.mjs --check --agents
-codex`), `CB_MCP_GATE_OK` naming `codex`, and the repo trusted (`cb squad trust <project>`).
+codex`), `CB_MCP_GATE_OK` naming `codex` (including in the shell running `cb squad up`; a terminal opened before a
+Windows user variable changed does not), and the repo trusted (`cb squad trust <project>`).
 
 1. Take the current squad file with its `"version"`: `cb squad show <project> --json > squad.json`.
 2. In `squad.json`, set `roles.lead` to `"agent": "codex"` and its Codex `"model"` (keep `"version"`), then save:
@@ -1034,13 +1035,17 @@ codex`), `CB_MCP_GATE_OK` naming `codex`, and the repo trusted (`cb squad trust 
 
 What the Codex lead needs on start:
 
+- **Handoff first (M178):** a switched lead starts a new conversation; before acting on anything, read the last lead's
+  handoff note on the board and open questions to Ahmed (`cb asks`).
 - **Context and role:** run `cb resume` and `cb role lead`, then `cb tick`, `cb sessions`, `cb brief`, `cb digest`.
 - **Merge rule:** only the lead merges, never on its own work, and never by pushing to `main` or a protected branch by
   hand. Right before each merge, verify all four: the reviewer's board GO (`cb show <id>`) and PR comment name the same
   full head SHA (`gh pr view <pr> --json headRefOid`); the reviewer is not the builder; no later finding or hold sits in
   PR comments or card notes; and the changed files' checks are green.
 - **Review routing (M177):** route Claude builders' PRs to a Codex reviewer by default; route security-heavy PRs (auth,
-  passwords, guard) to a Claude reviewer, and have the verdict say so.
+  passwords, guard) to a Claude reviewer, and have the verdict say so. During a Claude quota stop no Claude reviewer is
+  available, so security-heavy PRs wait until one is back: never send them to a Codex reviewer or merge them on a Codex
+  review.
 - **Job runner (M170):** use `cb run` only from a squad pipeline seat while the runner is live (`cb jobs`, seen within
   ~90 s); otherwise run checks locally (own `CB_TEST_DB`, `--test-concurrency=1`).
 
