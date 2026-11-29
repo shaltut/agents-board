@@ -31,7 +31,7 @@ type Seat = {
   server: net.Server; relay: ChildProcess; files: { lock: string; log: string; held: string; bridge: string; endpoint: string };
 };
 type Sent = { seat: number; mark: string; at: number };
-let squad: Awaited<ReturnType<typeof start>> | undefined;
+let squad: ReturnType<typeof start> | undefined;
 const seats: Seat[] = [];
 let worker: Awaited<ReturnType<typeof apiBoardFor>> | undefined, sql: any;
 
@@ -65,6 +65,7 @@ async function start() {
   const [{ key }] = await sql`select cb.key_issue(${M}, 'machine') as key`;
   const env = worker.env(key, KEYS, 'machine');
   const url = (chooseTransport('machine', env, () => undefined) as { url: string }).url;
+  await sql`select cb.ensure_project('demo')`; // cb.iam refuses a project that is not there
   for (let i = 0; i < SEATS; i++) {
     const pane = `p-load-${process.pid}-${i}`, actor = `S${i}@${M}`, k = seatKey(M, pane);
     await sql`select cb.iam(${M}, ${pane}, ${actor}, 'demo')`;
@@ -86,9 +87,13 @@ async function start() {
   await quiet();
   return { url };
 }
-const setUp = async () => (squad ??= await start());
+// once, whatever it ends in: a second try would start a second board and leave the first one running. Said at once,
+// since the reporter keeps errors for the end of the run
+const setUp = () => (squad ??= start().catch((e) => { say(`set-up failed: ${e?.stack ?? e}`); throw e; }));
 
 after(async () => {
+  // whatever is still open 20 s from now is named, and does not hold the job until its time limit
+  setTimeout(() => { say(`still open after the end: ${process.getActiveResourcesInfo().join(', ')}`); process.exit(1); }, 20_000).unref();
   for (const s of seats) s.relay.kill(); // by its own handle, never by name
   await wait(500);
   for (const s of seats) {
