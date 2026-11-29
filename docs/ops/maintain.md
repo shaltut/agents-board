@@ -1017,6 +1017,36 @@ replace a hand-started seat, close the pane its agent runs in now (`herdr agent 
 the line names), then run `cb squad up <project>` (it skips a name herdr already runs). A
 seat whose relay died while it still works is named the same way: `cb relay` in its pane starts one again.
 
+## Lead failover
+
+The supervisor never restarts a lead, so when a Claude lead stops on quota, switch the lead to Codex by hand (Q3270 B,
+#4961). On the lead's machine, Codex must already have its guard installed (`node kit/guard/install.mjs --check --agents
+codex`), `CB_MCP_GATE_OK` naming `codex`, and the repo trusted (`cb squad trust <project>`).
+
+1. Take the current squad file with its `"version"`: `cb squad show <project> --json > squad.json`.
+2. In `squad.json`, set `roles.lead` to `"agent": "codex"` and its Codex `"model"` (keep `"version"`), then save:
+   `cb squad set <project> -f squad.json` (or make the same change on the project settings page).
+3. Close the stopped Claude lead's pane (`herdr agent list`, then `herdr pane close <pane>`).
+4. Check with `cb squad up <project> --dry-run`, then start the Codex lead with `cb squad up <project>`. It opens the
+   pane with `CB_ROLE=lead`, `CB_AGENT=codex`, `CB_MCP_GATE_OK`, `CB_PROTECTED_BRANCHES`, and the relay. (If the old
+   lead used a custom name instead of `orch@<machine>` or `<project>-orch@<machine>`, `cb squad up` prints a `skip lead:`
+   line with the `herdr tab create` command to use instead.)
+
+What the Codex lead needs on start:
+
+- **Context and role:** run `cb resume` and `cb role lead`, then `cb tick`, `cb sessions`, `cb brief`, `cb digest`.
+- **Merge rule:** only the lead merges, never on its own work, and never by pushing to `main` or a protected branch by
+  hand. Right before each merge, verify all four: the reviewer's board GO (`cb show <id>`) and PR comment name the same
+  full head SHA (`gh pr view <pr> --json headRefOid`); the reviewer is not the builder; no later finding or hold sits in
+  PR comments or card notes; and the changed files' checks are green.
+- **Review routing (M177):** route Claude builders' PRs to a Codex reviewer by default; route security-heavy PRs (auth,
+  passwords, guard) to a Claude reviewer, and have the verdict say so.
+- **Job runner (M170):** use `cb run` only from a squad pipeline seat while the runner is live (`cb jobs`, seen within
+  ~90 s); otherwise run checks locally (own `CB_TEST_DB`, `--test-concurrency=1`).
+
+To switch back once Claude quota returns, edit `roles.lead` back to `"agent": "claude"` and its model with `cb squad
+show --json` + `cb squad set`, close the Codex lead's pane, and run `cb squad up <project>`.
+
 ## Squad file: herdr workspace
 
 A machine may name the herdr workspace its squad sessions open in: `"macbook": {"herdr": "macbook", "board": "...",
