@@ -394,3 +394,22 @@ test('memory: --propose holds a session fact or gotcha for Ahmed instead of maki
   const out = cb(['mem', 'add', 'demo', 'VAL DB session time zone is UTC', '-k', 'fact', '--propose']);
   assert.match(out.out, /proposed/);
 });
+
+test('cb mem add and list accept --project (and list refuses two projects) (#660)', async () => {
+  const web = await db();
+  await web`select cb.ensure_project('demo'), cb.ensure_project('other')`;
+  const added = cb(['mem', 'add', '--project', 'demo', 'Runner uses test DB lock', '-k', 'fact', '--json']);
+  assert.equal(added.code, 0, added.err);
+  const m = JSON.parse(added.out);
+  assert.equal(m.project, 'demo');
+  assert.equal(m.title, 'Runner uses test DB lock');
+  const listed = cb(['mem', 'list', '--project', 'demo', '--json']);
+  assert.equal(listed.code, 0, listed.err);
+  assert.equal(JSON.parse(listed.out).length, 1);
+  const empty = cb(['mem', 'list', '--project', 'other', '--json']);
+  assert.equal(empty.code, 0, empty.err);
+  assert.equal(JSON.parse(empty.out).length, 0);
+  const twice = cb(['mem', 'list', 'demo', '--project', 'other']);
+  assert.equal(twice.code, 1, twice.out);
+  assert.match(twice.err, /give the project once/);
+});

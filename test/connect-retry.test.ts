@@ -112,6 +112,7 @@ test('checkFirst names the command that shows whether this one landed, and every
     ['tell', ['W2@test', 'hi'], 'check with cb session W1@test (the messages you sent are in its RECENT list) before running it again'],
     ['broadcast', ['hi all'], 'check with cb session W1@test (the messages you sent are in its RECENT list) before running it again'],
     ['run', ['test'], 'check with cb jobs (the queued and running jobs) before running it again'],
+    ['models', ['report'], 'check with cb models (what each machine last sent) before running it again'],
     ['next', [], 'check with cb mine (your cards) or cb session W1@test (what the board last recorded from you) before running it again'],
     ['show', ['42'], 'it only reads, so running it again is safe'],
   ] as const) assert.equal(checkFirst(cmd, [...args], me), want, cmd);
