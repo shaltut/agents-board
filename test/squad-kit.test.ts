@@ -1,11 +1,11 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 import { loadRoleTexts } from '../db/roles.ts';
 
 const clients: any[] = [];
@@ -13,11 +13,7 @@ after(() => Promise.all(clients.map((c) => c.end())));
 async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'W1@test', ...env });
 }
 
 test('role texts load from prompts/roles and survive freshDb', async () => {
@@ -284,9 +280,8 @@ test('cb squad set reads stdin', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p2','orch@pc','demo',null)`;
-  const r = spawnSync('node', ['cli/cb.ts', 'squad', 'set', 'demo', '-f', '-'], { encoding: 'utf8', input: JSON.stringify(SQUAD),
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'orch@pc', HERDR_PANE_ID: '' } });
-  assert.equal(r.status, 0, r.stderr);
+  const r = runCb(['squad', 'set', 'demo', '-f', '-'], { CB_ACTOR: 'orch@pc' }, JSON.stringify(SQUAD));
+  assert.equal(r.code, 0, r.err);
   assert.deepEqual((await sql`select cb.squad_get('demo') as s`)[0].s, SQUAD);
 });
 

@@ -4,11 +4,12 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import fs from 'node:fs';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
-import { freshDb, onProject, TEST_URL } from './helpers.ts';
+import { onProject, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 import { bridgeFiles, seatKey } from '../cli/bridge.ts';
 import { claudeEndpointPath } from '../cli/agents/claude.ts';
 
@@ -20,11 +21,7 @@ after(() => Promise.all([...clients.map((c) => c.end()), serverSql.end()]));
 async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '',
-      CLAUDE_CODE_MESSAGING_SOCKET: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'W1@test', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 
 const ask = async (sql: any, o: { body?: string; options?: string[]; blocking?: boolean; task?: string; to?: string; parent?: string; if?: string;

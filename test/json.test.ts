@@ -1,12 +1,12 @@
 // #4513: --json on every command prints one JSON value; writes give an object naming what changed. The text is unchanged.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import postgres from 'postgres';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freshDb, onProject, TEST_URL } from './helpers.ts';
+import { onProject, TEST_URL } from './helpers.ts';
+import { freshDb, machineFor, runCb } from './cb-run.ts';
 import { help, OVERVIEW_TEXT } from '../cli/help.ts';
 
 const clients: any[] = [];
@@ -14,12 +14,7 @@ after(() => Promise.all(clients.map((c) => c.end())));
 async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CB_AGENT: '',
-      CLAUDE_CODE_MESSAGING_SOCKET: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'W1@test', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'W1@test', 'mac'), CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 /** The command with --json: exit 0 and one JSON value on stdout. */
 function j(args: string[], env: Record<string, string> = {}) {

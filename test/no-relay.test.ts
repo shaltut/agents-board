@@ -2,18 +2,15 @@
 // Messages to it waited up to 24 h and nothing named it. cb sessions and cb tick do.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
 
 function cb(args: string[]) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'orch@pc', HERDR_PANE_ID: '' },
-  });
-  assert.equal(r.status, 0, r.stderr);
-  return r.stdout.trim();
+  const r = runCb(args, { CB_ACTOR: 'orch@pc' });
+  assert.equal(r.code, 0, r.err);
+  return r.out;
 }
 
 // a live lead; every other seat is added by the test

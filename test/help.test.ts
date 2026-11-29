@@ -1,12 +1,11 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { API, freshDb, machineFor, REFUSED, runCb } from './cb-run.ts';
 import { COMMANDS, TOPIC_NAMES, OVERVIEW_TEXT, SNIPPET, help } from '../cli/help.ts';
 import { seatKey } from '../cli/bridge.ts';
 import { claudeEndpointPath, writeClaudeEndpoint } from '../cli/agents/claude.ts';
@@ -18,12 +17,7 @@ async function db() { const s = await freshDb(); clients.push(s); return s; }
 const P = `p-help-${process.pid}`;
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CB_AGENT: '',
-      CLAUDE_CODE_MESSAGING_SOCKET: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'W1@test', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'W1@test', 'mac'), CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 
 test('every command in the cb.ts switch has a help entry and appears in cb help', () => {
@@ -70,7 +64,7 @@ test('cb help <topic> and cb help <command> print the detailed page; -h on a com
 
 // #4755: in a herdr pane with no CB_ACTOR, help looked the pane's binding up first, so it failed with the board down
 test('cb help never needs the board: a herdr pane with no CB_ACTOR and a closed port still prints the manual', () => {
-  const down = { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board_test_refused', CB_ACTOR: '', HERDR_PANE_ID: P };
+  const down = { ...REFUSED, CB_ACTOR: '', HERDR_PANE_ID: P };
   for (const args of [['help'], ['help', 'jobs'], []]) {
     const r = cb(args, down);
     assert.equal(r.code, 0, `cb ${args.join(' ')}: ${r.err}`);
@@ -83,8 +77,8 @@ test('cb help never needs the board: a herdr pane with no CB_ACTOR and a closed 
 });
 
 test('a refused board: one punctuation mark before the command to run', () => {
-  const r = cb(['mine'], { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board_test_refused' });
-  assert.match(r.err, /Is Postgres running there\? Run: cb help mine$/);
+  const r = cb(['mine'], REFUSED);
+  assert.match(r.err, API ? /Is the board server running there\? cb key check asks it\. Run: cb help mine$/ : /Is Postgres running there\? Run: cb help mine$/);
 });
 
 test('cb help <unknown> exits 1 and lists the topics and commands', () => {
@@ -282,7 +276,7 @@ test('cb mine and cb start: open cards first, then the ones closed or moved off 
 });
 
 test('cb start exits 0 when the board is down, and does not start Postgres', () => {
-  const r = cb(['start'], { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board', HERDR_PANE_ID: P });
+  const r = cb(['start'], { ...(API ? REFUSED : { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board' }), HERDR_PANE_ID: P });
   assert.equal(r.code, 0, r.err);
   assert.match(r.out + r.err, /board unreachable: keep working and register this later\. Retry: cb start/);
 });

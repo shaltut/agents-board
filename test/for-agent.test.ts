@@ -1,8 +1,7 @@
 // #4593: a for:<agent> label keeps a Next card for seats of that agent; cb next skips it for the others and says so.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -49,8 +48,8 @@ test('a for: label naming no agent is refused where labels are saved; a card alr
 test('cb next with nothing to claim names the cards it skipped for another agent', async () => {
   const sql = await db();
   const id = await add(sql, 'codex only', ['for:codex', 'for:agy']);
-  const r = spawnSync('node', ['cli/cb.ts', 'next', 'demo'], { encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'C1@pc', HERDR_PANE_ID: '' } });
-  assert.equal(r.stdout.trim(), `nothing to claim (skipped #${id}: waiting for an agy or Codex seat)`, r.stderr);
+  const r = runCb(['next', 'demo'], { CB_ACTOR: 'C1@pc' });
+  assert.equal(r.out, `nothing to claim (skipped #${id}: waiting for an agy or Codex seat)`, r.err);
 });
 
 // ---- PR 100 review (C:/w/pr-review-100-night.md) ----
@@ -130,9 +129,9 @@ test('F3: the digest says in plain words which seat a kept card waits for, never
 test('F3: a card line (cb show, cb brief) names the seat in plain words, never the raw label', async () => {
   const sql = await db();
   const id = await add(sql, 'kept', ['for:codex', 'guard']);
-  const r = spawnSync('node', ['cli/cb.ts', 'show', String(id)], { encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'C1@pc', HERDR_PANE_ID: '' } });
-  const first = r.stdout.split('\n')[0]!;
-  assert.match(first, /\{guard\} \[for a Codex seat\]/, r.stderr);
+  const r = runCb(['show', String(id)], { CB_ACTOR: 'C1@pc' });
+  const first = r.out.split('\n')[0]!;
+  assert.match(first, /\{guard\} \[for a Codex seat\]/, r.err);
   assert.doesNotMatch(first, /for:codex/);
 });
 
