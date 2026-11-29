@@ -6,19 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freshDb, onProject, TEST_URL } from './helpers.ts';
 import { iamArgs } from '../cli/iam-args.ts';
+// On the database no server is running: the CLI talks to Postgres directly. #4934: cli-api-mode.test.ts runs this
+// file again with cb on the board's worker API.
+import { API, dbOnly, keysFor, runCb as cb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
-
-// No server is running: the CLI must talk to Postgres directly.
-function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
-}
+async function db() { const s = await freshDb(); clients.push(s); await keysFor(s); return s; }
 
 test('cb add: a second quoted argument is the body; bare words stay one title; a body given twice is refused (#4447)', async () => {
   const sql = await db();
@@ -92,10 +86,9 @@ test('cb ask again while the same question is open returns it; any field that di
   await sql`select cb.task_add(project => 'demo', title => 'a')`;
   await sql`select cb.task_add(project => 'demo', title => 'b')`;
   const ask = (args: string[], input?: string, env: Record<string, string> = {}) => {
-    const r = spawnSync('node', ['cli/cb.ts', 'ask', 'demo', ...args], { encoding: 'utf8', input,
-      env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...env } });
-    assert.equal(r.status, 0, r.stderr);
-    return r.stdout.trim();
+    const r = cb(['ask', 'demo', ...args], env, input);
+    assert.equal(r.code, 0, r.err);
+    return r.out;
   };
   const md = '## Which export?\n\n| Format | Size |\n|---|---|\n| CSV | 1 MB |\n';
   assert.match(ask(['-', '-o', 'CSV', '-o', 'XLSX'], md), /^Q1 posted/);
@@ -152,7 +145,7 @@ test('done records links', async () => {
   assert.deepEqual(e.data.links, { pr: '#412', commit: 'abc123' });
 });
 
-test('unreachable remote board fails within its retry budget with a clear message', () => {
+test('unreachable remote board fails within its retry budget with a clear message', dbOnly('an unreachable Postgres; cli-api.test.ts has an unreachable API board'), () => {
   const t0 = Date.now();
   // 10.255.255.1 is a non-routable address: connections usually hang rather than refuse. A hung try waits 5 s, so two fit
   // the ~10 s budget (#4337); the rest is node starting up on a busy machine.
@@ -165,7 +158,7 @@ test('unreachable remote board fails within its retry budget with a clear messag
 
 // #4413 review: a refused 'localhost' (not the board's own 5434) is an AggregateError with an empty message: it printed
 // "cb: . Run: cb help". Say what was refused.
-test('a refused local board that is not the board cluster says so in words', () => {
+test('a refused local board that is not the board cluster says so in words', dbOnly('a refused Postgres; cli-api.test.ts has a refused API board'), () => {
   const r = cb(['mine'], { CB_DATABASE_URL: 'postgres://cb@localhost:1/claude_board_test_refused' });
   assert.equal(r.code, 1);
   assert.match(r.err, /board refused the connection at localhost:1 \(ECONNREFUSED\): the call that failed never reached it/);
@@ -314,11 +307,7 @@ test('cb ask - and -c - read Markdown from stdin: a table keeps its lines; cb re
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
   const md = '## Export format\n\n| Format | Size |\n|---|---|\n| CSV | 1 MB |\n';
-  const ask = (args: string[], input: string) => {
-    const r = spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8', input,
-      env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '' } });
-    return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
-  };
+  const ask = (args: string[], input: string) => cb(args, {}, input);
   const r = ask(['ask', 'demo', '-', '-o', 'CSV (Recommended)=small', '-o', 'XLSX=formatted'], md);
   assert.equal(r.code, 0, r.err);
   const [q] = await sql`select id, body, context from cb.questions`;
@@ -448,7 +437,7 @@ test('cb mem find: nothing in the bound project searches every project and says 
   assert.match(cb(['mem', 'find', 'pipeline', '--project', 'demo'], env).out, /^nothing about "pipeline" in demo \(/, 'an explicit --project stays put');
 });
 
-test('bin/cb passes quotes, < > | and newlines through untouched (#660)', async (t) => {
+test('bin/cb passes quotes, < > | and newlines through untouched (#660)', dbOnly('the shell wrapper, which no transport changes'), async (t) => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
   const probe = spawnSync('sh', ['-c', 'exit 0']);
@@ -464,7 +453,7 @@ test('bin/cb passes quotes, < > | and newlines through untouched (#660)', async 
   assert.ok(r.stdout.includes('"<words>" a | b\nline2'), r.stdout);
 });
 
-test('bin/cb keeps Node\'s compile cache: converting cb\'s TypeScript was ~190 ms of every call (2026-11-19)', async (t) => {
+test('bin/cb keeps Node\'s compile cache: converting cb\'s TypeScript was ~190 ms of every call (2026-11-19)', dbOnly('the shell wrapper, which no transport changes'), async (t) => {
   if (spawnSync('sh', ['-c', 'exit 0']).error) return t.skip('no sh on this machine');
   const tmp = mkdtempSync(join(tmpdir(), 'cb-ncc-'));
   const env: any = { ...process.env, TMPDIR: tmp, CB_DATABASE_URL: TEST_URL };

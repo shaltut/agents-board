@@ -2,7 +2,7 @@
 // it no CB_DATABASE_URL, and code that then used the database would take .env's address, or the default one: a real
 // board. In the copy that address is a trap on this machine, which only counts who connects.
 import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,11 +31,13 @@ export async function hookInstall(after: (fn: () => unknown) => void) {
   const base: Record<string, string | undefined> = { ...process.env };
   for (const k of Object.keys(base)) if (/^(CB_|PGAPPNAME$|HERDR_|CLAUDE_CODE_MESSAGING)/i.test(k)) delete base[k];
 
+  const envFor = (env: Record<string, string>) =>
+    ({ ...base, CB_KEY_DIR: keys, CB_USAGE_STATE_DIR: root, CLAUDE_CONFIG_DIR: root, CB_ROLE: '', ...env });
+
   /** A script of the copy as its own process, without blocking this one: the board and relay served from here answer. */
   const exec = (argv: string[], stdin: string, env: Record<string, string>) =>
     new Promise<{ status: number | null; out: string; err: string }>((resolve) => {
-      const c = spawn(process.execPath, argv, { cwd: root,
-        env: { ...base, CB_KEY_DIR: keys, CB_USAGE_STATE_DIR: root, CLAUDE_CONFIG_DIR: root, CB_ROLE: '', ...env } });
+      const c = spawn(process.execPath, argv, { cwd: root, env: envFor(env) });
       let out = '', err = '';
       c.stdout.on('data', (d) => { out += d; });
       c.stderr.on('data', (d) => { err += d; });
@@ -52,5 +54,8 @@ export async function hookInstall(after: (fn: () => unknown) => void) {
     run: (hook: string, stdin: unknown, env: Record<string, string>) => exec([join(root, 'hooks', hook)], JSON.stringify(stdin), env),
     /** Runs cb of the copy. */
     cb: (args: string[], env: Record<string, string>) => exec([join(root, 'cli', 'cb.ts'), ...args], '', env),
+    /** Runs cb of the copy and waits for it, this thread stopped: the board it calls must answer from another one. */
+    cbSync: (args: string[], env: Record<string, string>, input?: string) =>
+      spawnSync(process.execPath, [join(root, 'cli', 'cb.ts'), ...args], { cwd: root, env: envFor(env), input, encoding: 'utf8' }),
   };
 }
