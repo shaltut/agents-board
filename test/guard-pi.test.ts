@@ -561,9 +561,10 @@ test('--agents pi installs the shim and writes the extension beside it, and the 
   assert.ok(ok.ok, ok.problems.join('\n'));
   assert.ok(ok.probes >= 5);
   assert.ok(!existsSync(join(home, '.pi')), 'the installer never writes the Pi folder of the person');
-  // the seat start check (slice 2) accepts exactly what the installer writes
+  // the seat start check (slice 2) accepts the guard exactly as the installer writes it. Only its guard part: it also
+  // reads every folder above the seat's (#5001), and the temp folder may sit under a real home that has skills of its own
   const start = () => piRefusal({}, join(root, 'seat'), home, process.platform, { probeVersion: () => ({ ok: true, version: PI_VERSION }) });
-  assert.equal(start(), null);
+  assert.doesNotMatch(start() ?? '', /guard|shim-pi|pi-extension/i);
   writeFileSync(extension, `${text}\n// changed`);
   assert.match(check().problems.join('\n'), /pi-extension\.js/);
   assert.match(start() ?? '', /pi-extension\.js/);
