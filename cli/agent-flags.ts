@@ -16,6 +16,7 @@ export type AgentProbe = (kind: AgentKind) => { path: string | null; version?: s
 const SAMPLE: Record<AgentKind, { model: string; effort?: string; env?: Record<string, string> }> = {
   claude: { model: 'sonnet', effort: 'high' }, codex: { model: 'gpt-5' }, opencode: { model: 'openai/gpt-5', env: { CB_OPENCODE_PORT: '4999' } },
   agy: { model: 'gemini-3-pro', effort: 'high' },
+  pi: { model: 'anthropic/claude-sonnet-4-5', effort: 'high' },
 };
 const ROLES = ['builder', 'reviewer'];
 const FLAG = /^-{1,2}[A-Za-z]/;
@@ -152,7 +153,7 @@ export function makeProbe(o: { timeoutMs?: number; env?: NodeJS.ProcessEnv; spaw
   return (kind) => {
     const path = findOnPath(kind, base);
     if (!path) return { path: null };
-    const updateOff = Object.fromEntries(Object.entries(launchFlags(kind, BOARD, BOARD).env).filter(([k]) => /AUTO_?UPDATE/i.test(k)));
+    const updateOff = Object.fromEntries(Object.entries(launchFlags(kind, BOARD, BOARD).env).filter(([k]) => /AUTO_?UPDATE|PI_OFFLINE/i.test(k)));
     const env = { ...base, ...updateOff };
     const [v, h] = runCli(path, ['--version', '--help'], timeoutMs, env, spawn) as [Ran, Ran];
     const help = `${h.out}\n${h.err}`.trim();

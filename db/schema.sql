@@ -293,7 +293,7 @@ alter table cb.sessions add column if not exists broadcast_seen bigint not null 
 alter table cb.sessions add column if not exists role text;
 -- the agent CLI the session runs (#4002); every session before it was claude
 alter table cb.sessions add column if not exists agent text not null default 'claude';
-select cb._ensure_check('cb.sessions', 'sessions_agent_check', $c$agent in ('claude','codex','opencode','agy')$c$);
+select cb._ensure_check('cb.sessions', 'sessions_agent_check', $c$agent in ('claude','codex','opencode','agy','pi')$c$);
 -- the agent session in this pane (#4379), as its relay last saw it (Claude: the session id its SessionStart hook wrote
 -- with the endpoint). Another id in the same pane is another session: cb.inbox resets the row. Null (a row from before
 -- it, or one a cb iam just bound) takes the next id as it is
@@ -1809,8 +1809,8 @@ declare p text := cb.read_project(project);  -- unknown project raises; null kee
         ag text := nullif(trim(agent), '');  -- the CLI the session runs (#4002); null: claude, or what it said before
         pp text; held record; eff text;
 begin
-  if ag is not null and ag not in ('claude', 'codex', 'opencode', 'agy') then
-    raise exception 'agent must be one of claude, codex, opencode, agy (got %)', ag;
+  if ag is not null and ag not in ('claude', 'codex', 'opencode', 'agy', 'pi') then
+    raise exception 'agent must be one of claude, codex, opencode, agy, pi (got %)', ag;
   end if;
   -- the repo is one of the project's (a one-repo project: main)
   if rp is not null then
@@ -4679,13 +4679,13 @@ $$;
 -- out: cb._agents_main is made further down, and a sql function is checked when it is made.
 create function cb._for_agents(labels text[]) returns text[] language sql immutable as $$
   select coalesce(array(select distinct substr(lower(l), 5) from unnest(labels) l
-                         where lower(l) like 'for:%' and substr(lower(l), 5) = any(array['claude', 'codex', 'opencode', 'agy']) order by 1), '{}')
+                         where lower(l) like 'for:%' and substr(lower(l), 5) = any(array['claude', 'codex', 'opencode', 'agy', 'pi']) order by 1), '{}')
 $$;
 
 -- #4593 review 100 F3: the seat a kept card waits for, in plain words: "a Codex seat", "an agy or Codex seat".
 create function cb._agents_words(ag text[]) returns text language sql immutable as $$
   select case when left(w, 1) in ('a', 'e', 'i', 'o', 'u') then 'an ' else 'a ' end || w || ' seat'
-    from (select string_agg(case x when 'claude' then 'Claude' when 'codex' then 'Codex' when 'opencode' then 'OpenCode' else x end, ' or ' order by n) w
+    from (select string_agg(case x when 'claude' then 'Claude' when 'codex' then 'Codex' when 'opencode' then 'OpenCode' when 'pi' then 'Pi' else x end, ' or ' order by n) w
             from unnest(ag) with ordinality u(x, n)) z
 $$;
 
@@ -5626,20 +5626,25 @@ begin
       if model is null or model !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' or model in ('opus', 'sonnet', 'haiku', 'fable') then
         raise exception '% model for agy must be an Antigravity model name like gemini-4-neon-xhigh: letters, digits, . _ -, at most 64 characters, not opus, sonnet, haiku or fable', label;
       end if;
+    when 'pi' then
+      if model is null or model !~ '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$' then
+        raise exception '% model for pi must be provider/model, like anthropic/claude-sonnet-4-5', label;
+      end if;
     else
-      raise exception '% agent must be one of claude, codex, opencode, agy (got %)', label, to_jsonb(agent);
+      raise exception '% agent must be one of claude, codex, opencode, agy, pi (got %)', label, to_jsonb(agent);
   end case;
 end $$;
 
 -- The agents a seat may run as its main agent (#4332): the save gate's one list (_check_seat), read by the settings page
 -- (cb.squad_options). The launch gate is INSTALLED in cli/agents/index.ts; test/settings.test.ts fails when the two differ.
--- All four in every project since #4585 (Q3024).
-create function cb._agents_main() returns text[] language sql immutable as $$ select array['claude', 'codex', 'opencode', 'agy']::text[] $$;
+-- All five in every project (#4585 Q3024, #4964 Q3272).
+create function cb._agents_main() returns text[] language sql immutable as $$ select array['claude', 'codex', 'opencode', 'agy', 'pi']::text[] $$;
 
 -- #4763: the effort levels each agent takes when a seat starts (cli/agents/effort.ts is the same list); none: no effort.
 create function cb._efforts() returns jsonb language sql immutable as $$
   select '{"claude": ["low", "medium", "high", "xhigh", "max"], "codex": ["low", "medium", "high", "xhigh", "max", "ultra"],
-           "opencode": [], "agy": ["low", "medium", "high", "xhigh", "max"]}'::jsonb
+           "opencode": [], "agy": ["low", "medium", "high", "xhigh", "max"],
+           "pi": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]}'::jsonb
 $$;
 
 -- One effort of a role, seat or backup, for the agent it runs. effort is the value as given: a JSON null is refused too.
@@ -5662,8 +5667,8 @@ create function cb._check_seat(spec jsonb, ag text, mo text, label text) returns
 declare a text := ag; m text := mo; fb jsonb := '[]'; cnt int; x record; k text; pair text; pairs text[] := '{}';
 begin
   if spec ? 'agent' then
-    if jsonb_typeof(spec->'agent') is distinct from 'string' or spec->>'agent' not in ('claude', 'codex', 'opencode', 'agy') then
-      raise exception '% agent must be one of claude, codex, opencode, agy (got %)', label, spec->'agent';
+    if jsonb_typeof(spec->'agent') is distinct from 'string' or spec->>'agent' not in ('claude', 'codex', 'opencode', 'agy', 'pi') then
+      raise exception '% agent must be one of claude, codex, opencode, agy, pi (got %)', label, spec->'agent';
     end if;
     a := spec->>'agent';
     -- only an agent cb can start: a seat saved for another would be refused by squad up and retried by the supervisor
@@ -5690,8 +5695,8 @@ begin
       if exists (select 1 from jsonb_object_keys(x.v) j where j not in ('agent', 'model', 'effort')) then
         raise exception '% has an unknown key: only agent, model and effort', k;
       end if;
-      if jsonb_typeof(x.v->'agent') is distinct from 'string' or x.v->>'agent' not in ('claude', 'codex', 'opencode', 'agy') then
-        raise exception '% agent must be one of claude, codex, opencode, agy (got %)', k, coalesce(x.v->'agent', 'null');
+      if jsonb_typeof(x.v->'agent') is distinct from 'string' or x.v->>'agent' not in ('claude', 'codex', 'opencode', 'agy', 'pi') then
+        raise exception '% agent must be one of claude, codex, opencode, agy, pi (got %)', k, coalesce(x.v->'agent', 'null');
       end if;
       perform cb._check_model(x.v->>'agent', case when jsonb_typeof(x.v->'model') = 'string' then x.v->>'model' end, k);
       if x.v ? 'effort' then perform cb._check_effort(x.v->>'agent', x.v->'effort', k); end if;
@@ -5708,7 +5713,7 @@ begin
                                               'effort', spec->'effort', 'fallback', nullif(fb, '[]')));
 end $$;
 
--- One machine's model lists (#4763): {"codex"|"opencode"|"agy": [{"id", "efforts"?}]}, as its CLIs printed them. That is
+-- One machine's model lists (#4763): {"codex"|"opencode"|"agy"|"pi": [{"id", "efforts"?}]}, as its CLIs printed them. That is
 -- outside text: only a name of the agent's own shape is kept, once, in the CLI's order, with the efforts the agent takes.
 -- A list with no name kept leaves the one saved before. Returns how many were kept per agent.
 create function cb.machine_models_set(machine text, lists jsonb, actor text) returns jsonb language plpgsql as $$
@@ -5724,8 +5729,9 @@ begin
   for r in select * from jsonb_each(lists) loop
     shape := case r.key when 'codex' then '^[a-z0-9][a-z0-9._-]{0,63}$'
                         when 'opencode' then '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$'
-                        when 'agy' then '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' end;
-    if shape is null then raise exception 'a model list is for codex, opencode or agy (got %)', r.key; end if;
+                        when 'agy' then '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+                        when 'pi' then '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$' end;
+    if shape is null then raise exception 'a model list is for codex, opencode, agy or pi (got %)', r.key; end if;
     -- an if, not OR: jsonb_array_length errors on a non-array
     if jsonb_typeof(r.value) is distinct from 'array' then raise exception '% models must be a list of at most 500', r.key; end if;
     if jsonb_array_length(r.value) > 500 then raise exception '% models must be a list of at most 500', r.key; end if;
@@ -6062,7 +6068,7 @@ create function cb.squad_options() returns jsonb language sql stable as $$
     'roles', to_jsonb(array['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator']),
     'repo_bound_roles', to_jsonb(array['builder', 'reviewer']),
     'agents', (select jsonb_agg(jsonb_build_object('agent', g, 'main', g = any(cb._agents_main())) order by n)
-                 from unnest(array['claude', 'codex', 'opencode', 'agy']) with ordinality u(g, n)),
+                 from unnest(array['claude', 'codex', 'opencode', 'agy', 'pi']) with ordinality u(g, n)),
     'claude_models', to_jsonb(array['opus', 'sonnet', 'haiku', 'fable']),
     'efforts', cb._efforts(),
     'machine_models', coalesce((select jsonb_object_agg(z.machine, z.agents) from
@@ -6075,7 +6081,8 @@ create function cb.squad_options() returns jsonb language sql stable as $$
                                    'path', '^(/|[A-Za-z]:[/\\])', 'path_forbidden', '[[:space:];&|$`<>()''"*?~]',
                                    'codex_model', '^[a-z0-9][a-z0-9._-]{0,63}$',
                                    'opencode_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$',
-                                   'agy_model', '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'),
+                                   'agy_model', '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$',
+                                   'pi_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$'),
     'models_used', cb._models_used(),
     'machines_used', coalesce((select jsonb_agg(distinct jsonb_build_object('key', m.key) || m.value)
                                  from sq cross join lateral jsonb_each(case when jsonb_typeof(sq.squad->'machines') = 'object' then sq.squad->'machines' else '{}' end) m), '[]'))
@@ -7241,15 +7248,18 @@ create table if not exists cb.session_usage (
   updated_at         timestamptz not null default now()
 );
 create index if not exists session_usage_updated on cb.session_usage (updated_at desc);
+-- #4965: which CLI ran the session, filled from the reporting pane's session (forward only; older rows stay null)
+alter table cb.session_usage add column if not exists agent text;
 
 drop function if exists cb.usage_report cascade;
 drop function if exists cb.usage_summary cascade;
 
 -- The hook's write. Idempotent and monotonic: each counter keeps the larger of the stored and the sent value (a hook
 -- that lost its state and is still catching up never lowers a row), cost keeps the last one given, and a report that
--- changes nothing leaves the row untouched (updated_at too). The pane's board binding names the actor and project.
--- The first report places the row: its machine and pane stay, and actor and project are only filled in while empty, so
--- a later caller can never move a session's row to another seat; a report from another machine is refused.
+-- changes nothing leaves the row untouched (updated_at too). The pane's board binding names the actor, project and agent.
+-- The first report places the row: its machine and pane stay, and actor, project and agent are only filled in while
+-- empty (agent only from the row's own pane), so a later caller can never move a session's row to another seat; a report
+-- from another machine is refused.
 -- An all-zero report is ignored: a ledger of zero rows reads as "free" (the zero-fill trap the card names).
 -- Returns 'new', 'updated', 'same' or 'ignored'.
 create function cb.usage_report(machine text, pane text, session_id text, model text, input_tokens bigint, output_tokens bigint,
@@ -7258,7 +7268,7 @@ returns text language plpgsql as $$
 #variable_conflict use_variable
 declare
   m text := lower(trim(coalesce(machine, ''))); p text := trim(coalesce(pane, '')); sid text := trim(coalesce(session_id, ''));
-  mo text := nullif(trim(coalesce(model, '')), ''); ba text; bp text; n int; existed boolean;
+  mo text := nullif(trim(coalesce(model, '')), ''); ba text; bp text; bag text; n int; existed boolean;
 begin
   if m = '' or sid !~ '^[A-Za-z0-9_-]{1,100}$' then raise exception 'usage_report needs a machine and a session id (letters, digits, - and _)'; end if;
   if length(m) > 100 or length(p) > 100 then raise exception 'usage_report: machine and pane are names of at most 100 characters'; end if;
@@ -7271,14 +7281,15 @@ begin
      and coalesce(cost_usd, 0) = 0 then
     return 'ignored';
   end if;
-  if p <> '' then select s.actor, s.project into ba, bp from cb.sessions s where s.machine = m and s.pane = p; end if;
+  if p <> '' then select s.actor, s.project, s.agent into ba, bp, bag from cb.sessions s where s.machine = m and s.pane = p; end if;
   existed := exists (select 1 from cb.session_usage u where u.session_id = sid);
-  insert into cb.session_usage as u (session_id, machine, pane, actor, project, model, input_tokens, output_tokens,
+  insert into cb.session_usage as u (session_id, machine, pane, actor, project, agent, model, input_tokens, output_tokens,
                                      cache_read_tokens, cache_write_tokens, cost_usd)
-  values (sid, m, p, ba, bp, mo, coalesce(input_tokens, 0), coalesce(output_tokens, 0),
+  values (sid, m, p, ba, bp, bag, mo, coalesce(input_tokens, 0), coalesce(output_tokens, 0),
           coalesce(cache_read_tokens, 0), coalesce(cache_write_tokens, 0), cost_usd)
   on conflict on constraint session_usage_pkey do update
     set actor = coalesce(u.actor, excluded.actor), project = coalesce(u.project, excluded.project),
+        agent = case when u.pane = excluded.pane and (u.actor is null or u.actor = excluded.actor) then coalesce(u.agent, excluded.agent) else u.agent end,
         model = coalesce(excluded.model, u.model),
         input_tokens = greatest(u.input_tokens, excluded.input_tokens),
         output_tokens = greatest(u.output_tokens, excluded.output_tokens),
@@ -7287,10 +7298,11 @@ begin
         cost_usd = coalesce(excluded.cost_usd, u.cost_usd),
         updated_at = now()
     where u.machine = excluded.machine -- judged on the row it waited for, if another report was still committing it
-      and (u.actor, u.project, u.model, u.input_tokens, u.output_tokens, u.cache_read_tokens,
+      and (u.actor, u.project, u.agent, u.model, u.input_tokens, u.output_tokens, u.cache_read_tokens,
            u.cache_write_tokens, u.cost_usd)
           is distinct from
           (coalesce(u.actor, excluded.actor), coalesce(u.project, excluded.project),
+           case when u.pane = excluded.pane and (u.actor is null or u.actor = excluded.actor) then coalesce(u.agent, excluded.agent) else u.agent end,
            coalesce(excluded.model, u.model), greatest(u.input_tokens, excluded.input_tokens),
            greatest(u.output_tokens, excluded.output_tokens), greatest(u.cache_read_tokens, excluded.cache_read_tokens),
            greatest(u.cache_write_tokens, excluded.cache_write_tokens), coalesce(excluded.cost_usd, u.cost_usd));
@@ -7319,8 +7331,19 @@ begin
                  'output_tokens', coalesce(sum(r.output_tokens), 0), 'cache_read_tokens', coalesce(sum(r.cache_read_tokens), 0),
                  'cache_write_tokens', coalesce(sum(r.cache_write_tokens), 0), 'cost_usd', sum(r.cost_usd),
                  'costed', count(r.cost_usd)) from r),
+    'by_agent', coalesce((select jsonb_agg(jsonb_build_object(
+                 'agent', g.agent, 'sessions', g.sessions, 'input_tokens', g.input_tokens,
+                 'output_tokens', g.output_tokens, 'cache_read_tokens', g.cache_read_tokens,
+                 'cache_write_tokens', g.cache_write_tokens, 'cost_usd', g.cost_usd, 'costed', g.costed)
+                 order by g.cost_usd desc nulls last, g.output_tokens desc, g.agent nulls last)
+                 from (select r.agent, count(*) as sessions, coalesce(sum(r.input_tokens), 0) as input_tokens,
+                         coalesce(sum(r.output_tokens), 0) as output_tokens,
+                         coalesce(sum(r.cache_read_tokens), 0) as cache_read_tokens,
+                         coalesce(sum(r.cache_write_tokens), 0) as cache_write_tokens,
+                         sum(r.cost_usd) as cost_usd, count(r.cost_usd) as costed
+                       from r group by r.agent) g), '[]'::jsonb),
     'sessions', coalesce((select jsonb_agg(jsonb_build_object('session_id', r.session_id, 'machine', r.machine, 'pane', r.pane,
-                 'actor', r.actor, 'project', r.project, 'model', r.model, 'input_tokens', r.input_tokens,
+                 'actor', r.actor, 'project', r.project, 'agent', r.agent, 'model', r.model, 'input_tokens', r.input_tokens,
                  'output_tokens', r.output_tokens, 'cache_read_tokens', r.cache_read_tokens,
                  'cache_write_tokens', r.cache_write_tokens, 'cost_usd', r.cost_usd, 'first_seen', r.first_seen,
                  'updated_at', r.updated_at)

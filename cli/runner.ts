@@ -87,7 +87,7 @@ try { via = chooseTransport('runner'); } catch (e: any) {
   process.exit(1);
 }
 const sql = via.mode === 'db' ? connect(undefined, { app: `cb-runner/${VERSION}`, max: 4 }) : null;
-const api = via.mode === 'api' ? apiBoard({ url: via.url, keyFile: via.keyFile, code: VERSION }) : null;
+const api = via.mode === 'api' ? apiBoard({ url: via.url, keyFile: via.keyFile, code: VERSION, kind: 'runner' }) : null;
 const board: Board = (fn, args) => call(fn, args, api ?? sql); // every read and write
 if (api) {
   // the board holds every call to the key's runner: say so now, not as a refusal of every claim

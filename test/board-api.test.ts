@@ -158,8 +158,19 @@ test('a redirect is not followed: the key goes to the board\'s address only', as
 test('a refused key says what to do, and is neither retried nor taken for the network', async () => {
   const s = await stub(() => ({ status: 401, body: { ok: false, code: 'unauthorized', error: 'no' } }));
   const e = await failure(call('brief', {}, client(s.url)));
-  assert.match(e.message, /cb key check/);
+  assert.equal(e.code, 'CB_KEY_REFUSED');
+  assert.match(e.message, /refused this machine's key \(401\): run cb key check;/);
   assert.ok(!neverSent(e) && !isNetworkError(e));
+  for (const kind of ['supervisor', 'runner'] as const) {
+    const k = await failure(call('brief', {}, client(s.url, { kind })));
+    assert.equal(k.code, 'CB_KEY_REFUSED');
+    assert.match(k.message, new RegExp(`refused this machine's ${kind} key \\(401\\): run cb key check ${kind};`));
+  }
+  // a 401 from something on the way (no x-cb-proto header) is not the board refusing the key
+  const proxy = await stub(() => ({ status: 401, bare: true, raw: '<html>sign in</html>' }));
+  const p = await failure(call('brief', {}, client(proxy.url, { kind: 'supervisor' })));
+  assert.equal(p.code, 'CB_NO_ANSWER');
+  assert.ok(isNetworkError(p));
 });
 
 test('a 403 and a 413 keep the board\'s words', async () => {

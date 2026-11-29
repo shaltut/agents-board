@@ -1,8 +1,8 @@
-// The contract every agent CLI (Claude, Codex, OpenCode, Antigravity) meets. Pure types: no runtime code.
+// The contract every agent CLI (Claude, Codex, OpenCode, Antigravity, Pi) meets. Pure types: no runtime code.
 import type { Runner } from '../squad-up.ts';
 
 export type { Runner };
-export type AgentKind = 'claude' | 'codex' | 'opencode' | 'agy';
+export type AgentKind = 'claude' | 'codex' | 'opencode' | 'agy' | 'pi';
 export type AgentState = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
 export type SeatHandle = { machine: string; pane: string; actor?: string; herdr?: string | null; herdrName?: string; agent: AgentKind };
 /** `args` are what follows `--` in `herdr agent start <name> --kind <kind> --pane <pane> -- <args>`. */
