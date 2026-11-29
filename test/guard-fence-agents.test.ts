@@ -520,3 +520,87 @@ test('the fence judges a partly filled subcommand as git; two variables or a var
     for (const c of reads) assert.equal(shell(c, role), true, `${role}: ${c}`);
   }
 });
+
+// #5014: a redirect needs no space on either side, so a fenced name may stand right against it. Only asked of
+// evaluate(), never run
+const GLUED_TARGETS = ['.claude/settings.json', '.claude/settings.local.json', 'CLAUDE~1/settings.json', '.claude', '.c*/settings.json',
+  '.claude-board/guard/core.mjs', '.codex/hooks.json', '.codex/config.toml', 'codex~1/config.toml', '.agents/hooks.json',
+  'opencode.json', 'opencode.jsonc', '.opencode/plugins/x.js', '.pi/settings.json', '.pi/extensions/x.ts'];
+const GLUED_FORMS: ((p: string) => string)[] = [
+  (p) => `echo x>${p}`,
+  (p) => `echo x>>${p}`,
+  (p) => `echo x 1>${p}`,
+  (p) => `echo x 2>>${p}`,
+  (p) => `echo x&>${p}`,
+  (p) => `echo x&>>${p}`,
+  (p) => `echo x>|${p}`,
+  (p) => `echo x >|${p}`,
+  (p) => `echo x>!${p}`,
+  (p) => `echo x>&${p}`,
+  (p) => `echo x*>${p}`,
+  (p) => `>${p}`,
+  (p) => `(echo x)>${p}`,
+  (p) => `echo x>${p};ls`,
+  (p) => `echo x>${p}&&ls`,
+  (p) => `cat<>${p}`,
+  // an arrow is no arrow to a shell: the word ends in - and the redirect follows
+  (p) => `echo x->${p}`,
+  (p) => `echo x-2>${p}`,
+  // and one glued on behind the name
+  (p) => `echo x>${p}<in.txt`,
+  (p) => `tee ${p}<in.txt`,
+];
+
+test('a redirect glued to a fenced name still writes it', () => {
+  const passed: string[] = [];
+  for (const target of GLUED_TARGETS) {
+    for (const form of GLUED_FORMS) {
+      const c = form(target);
+      if (shell(c, 'builder')) passed.push(c);
+    }
+  }
+  assert.deepEqual(passed.slice(0, 12), [], `${passed.length} of ${GLUED_TARGETS.length * GLUED_FORMS.length} allowed`);
+});
+
+// the git config write rule reads redirects the same way
+test('a redirect glued to a git config file still writes it', () => {
+  const passed: string[] = [];
+  for (const target of ['.git/config', '.gitconfig', '.git/config.worktree']) {
+    for (const form of GLUED_FORMS) {
+      const c = form(target);
+      if (shell(c, 'builder')) passed.push(c);
+    }
+  }
+  assert.deepEqual(passed.slice(0, 12), [], `${passed.length} of ${3 * GLUED_FORMS.length} allowed`);
+});
+
+test('glued redirects elsewhere, input redirects that only read, and arrows in text pass', () => {
+  for (const role of ['builder', 'lead']) {
+    for (const c of [
+      'cat<.claude/settings.json',
+      'cat .claude/settings.json<in.txt',
+      'grep -c hooks<.codex/config.toml',
+      'cat<opencode.json>out.txt',
+      'echo x>notes.txt',
+      'echo x>.gitignore',
+      'echo x>.claude/skills/x/SKILL.md',
+      'echo x>.codexignore',
+      'echo x>.pip.conf',
+      'echo x>my-tool.json',
+      'echo "a->b">notes.txt',
+      'grep -rn "x->y" src',
+      'grep -rn "->claude" docs',
+      'rg "a => b" .claude/settings.json',
+      'cat .claude/settings.json 2>/dev/null',
+      'cat .codex/config.toml>/tmp/out.txt',
+    ]) assert.equal(shell(c, role), true, `${role} must allow: ${c}`);
+  }
+});
+
+test('a long run of redirects is judged in time', () => {
+  for (const c of [`echo x${'>'.repeat(100000)}.codex`, `echo ${'x>.codex '.repeat(20000)}`, `echo x${'->'.repeat(50000)}.claude`, `tee .claude${'<'.repeat(100000)}`]) {
+    const t = process.hrtime.bigint();
+    shell(c, 'builder');
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+  }
+});

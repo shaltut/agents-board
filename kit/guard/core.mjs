@@ -1339,7 +1339,7 @@ function aliasReason(hitText) {
 }
 // a git config file as a path, any separator (one worktree or module folder name, with no separator in it, so a long
 // path is read once from each start)
-const GIT_CONFIG_FILE = /(?:^|[\s"'=:(\\/~<>])(?:\.git[\\/]+(?:(?:worktrees|modules)[\\/]+[^\s"';&|)>\\/]+[\\/]+)?config(?:\.worktree)?|\.gitconfig|\.config[\\/]+git[\\/]+config|gitconfig)(?=[\s"';&|)>`]|$)/i;
+const GIT_CONFIG_FILE = /(?:^|[\s"'=:(\\/~<>])(?:\.git[\\/]+(?:(?:worktrees|modules)[\\/]+[^\s"';&|)>\\/]+[\\/]+)?config(?:\.worktree)?|\.gitconfig|\.config[\\/]+git[\\/]+config|gitconfig)(?=[\s"';&|)<>`]|$)/i;
 const GIT_CONFIG_WRITE = 'a write to a git config file (.git/config, ~/.gitconfig and the like) can add an alias or include that renames a git subcommand past the commit, push and merge rules: change a setting with git config (never alias.* or include.*); one that needs the file itself: cb ask';
 // per segment, like the fence: the segment names a git config file and redirects into it or has a writer (not git: git
 // config's own writes are gitHides'); the joined text is judged as well as the raw lines (rawAndJoined)
@@ -1347,12 +1347,12 @@ function gitConfigFileWrite(raw) { return rawAndJoined(gitConfigFileWriteOne)(ra
 function gitConfigFileWriteOne(command) {
   // (config with quote pairs or backslashes inside, as unhide reads it; one cheap test, not an unhide pass per command)
   if (!/c\W*o\W*n\W*f\W*i\W*g/i.test(command)) return null;
-  const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '> ');
+  const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '> ').replace(BOTH_TO, '> ');
   // the fence's spellings of a path: quote pairs and a backslash inside a word, ./ and seg/../ folded (.git/con""fig)
   const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f));
   for (const seg of text.match(SEGMENTS) ?? []) {
     if (!named(seg)) continue;
-    for (const m of seg.matchAll(REDIRECT_TARGET)) if (named(` ${m[1] ?? ''}`)) return GIT_CONFIG_WRITE;
+    for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (named(` ${m[1] ?? ''}`)) return GIT_CONFIG_WRITE;
     if (FENCE_WRITER.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg))) return GIT_CONFIG_WRITE;
   }
   return null;
@@ -1692,11 +1692,12 @@ function secretReadOne(command, shell) {
 // name (CLAUDE~1), ./ and seg/../ (review 68-I2). A URL names no local file. Fail closed. Linear: a few single-pass
 // tests per segment.
 // PR 77 review I2: a backtick starts and ends a path too (echo `cp x ~/.claude/settings.json` hid it)
+// #5014: and a redirect needs no space, so > starts a path (x>.claude/settings.json) and < ends one (tee <path><in)
 const TICK = '`';
-const FENCE_LEAD = String.raw`(?:^|[\s"'=:(\\/~` + TICK + '])';
-const FENCE_END = String.raw`(?=[\s"';&|)>` + TICK + ']|$)';
+const FENCE_LEAD = String.raw`(?:^|[\s"'=:(\\/~>` + TICK + '])';
+const FENCE_END = String.raw`(?=[\s"';&|)<>` + TICK + ']|$)';
 const FENCE_NAME = String.raw`(?:\.claude\.*|claude~\d)`;
-const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\/\s"';&|)>` + TICK + String.raw`]|$)|${FENCE_NAME}(?:[\\/]+settings[\w.*?-]*\.json|[\\/]*)${FENCE_END}|\.c[\w.-]{0,64}[*?[][^\s/\;&|]{0,64}${FENCE_END}|\.c[\w.-]{0,64}[*?[][^\s/\;&|]{0,64}[\\/]+settings[\w.*?-]*\.json${FENCE_END})`, 'i');
+const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\/\s"';&|)<>` + TICK + String.raw`]|$)|${FENCE_NAME}(?:[\\/]+settings[\w.*?-]*\.json|[\\/]*)${FENCE_END}|\.c[\w.-]{0,64}[*?[][^\s/\;&|]{0,64}${FENCE_END}|\.c[\w.-]{0,64}[*?[][^\s/\;&|]{0,64}[\\/]+settings[\w.*?-]*\.json${FENCE_END})`, 'i');
 // The other agents' own guard and config files (#4002 install gate): the hook file each adapter's guardInstallSpec names
 // (~/.codex/hooks.json, a seat's .agents/hooks.json, OpenCode's plugins folder), Codex's config and profiles (hook trust,
 // [features] hooks), every OpenCode config (opencode.json[c] anywhere: plugins, permissions, MCP) and all of ~/.gemini
@@ -1736,6 +1737,8 @@ const CD = /^\s*(?:cd|pushd|chdir|set-location|push-location|sl)\s+/i;
 // a redirect whose target is a fence path, or (after a cd into one) any redirect but to the null device.
 // #4631: any fd number (Git Bash opens and truncates the target of 10>)
 const REDIRECT_TARGET = /(?<![-\d&])\d*>>?[ \t]*["']?(\S*)/g;
+// #5014: to a shell x->file and x-2>file are a word and a redirect; REDIRECT_TARGET leaves them for the arrows in text
+const ARROW_TARGET = /-\d*>>?[ \t]*["']?(\S*)/g;
 const NULL_DEVICE = /^(?:\/dev\/null|\$null|nul)(?![\w/.\\-])/i;
 const FENCE_WORDS = ['tee', 'cp', 'mv', 'rm', 'rmdir', 'ln', 'install', 'rsync', 'dd', 'truncate', 'touch', 'chmod', 'chown',
   'curl', 'wget', 'sponge', 'patch', 'tar', 'unzip', '7z', 'set-content', 'sc', 'add-content', 'ac', 'out-file',
@@ -3000,6 +3003,8 @@ function redirects(seg, anyTarget) {
     if (!target || target.startsWith('&') || NULL_DEVICE.test(target)) continue;
     if (anyTarget || fencePath(` ${target}`)) return true;
   }
+  // only for a fenced target: after a cd into a fence folder an arrow in text must not count as a write
+  for (const m of seg.matchAll(ARROW_TARGET)) if (fencePath(` ${m[1]}`)) return true;
   return false;
 }
 // Stripping only removes text, so a raw command naming neither a fence path nor the installer cannot name one stripped:
