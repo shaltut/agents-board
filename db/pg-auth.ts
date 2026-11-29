@@ -11,7 +11,9 @@ import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const ROOT = join(import.meta.dirname, '..');
-const LOOPBACK = ['127.0.0.1', 'localhost', '::1', '[::1]'];
+const OWN_HOST = ['127.0.0.1', 'localhost', '::1', '[::1]'];
+// Windows routes all of 127/8 to loopback; URL normalizes numeric IPv4 (0x7f000001 -> 127.0.0.1) and IPv4-mapped IPv6
+const isLoopback = (host: string) => OWN_HOST.includes(host) || /^127\.\d+\.\d+\.\d+$/.test(host) || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host);
 
 export const passwordFile = (dir: string) => join(dir, 'cb-password');
 
@@ -47,11 +49,12 @@ export function clusterPassword(port: number, root = ROOT): string | undefined {
 /** A port says nothing about what listens on it: postmaster.pid says which port a cluster had (a crashed one leaves the
  *  file, a stopped one removes it), and any program may take it. postgres.js sends the password itself to a server that
  *  asks for it in clear text, an md5 of it to one that asks for that, and believes any server that says "signed in". So
- *  on this machine no password, a cluster's or PGPASSWORD, is ever sent either way: only SCRAM, which sends proof and
- *  never the password. Where a private cluster is recorded on the port, the sign-in also counts only once the server has
- *  proved it holds the same password. answering.inClear covers the instant in which postgres.js asks for the password to
- *  send as it is: it is then given none. A password written in the URL is its writer's choice and is not covered. */
-function scramOnlySocket(port: number, root: string, answering: { inClear: boolean }) {
+ *  on this machine's loopback (plain, single-host connections) no password, a cluster's or PGPASSWORD, is ever sent
+ *  either way: only SCRAM, which sends proof and never the password. Where a private cluster is recorded on the port,
+ *  the sign-in also counts only once the server has proved it holds the same password. answering.inClear covers the
+ *  instant in which postgres.js asks for the password to send as it is: it is then given none. A password written in
+ *  the URL is its writer's choice and is not covered. */
+function scramOnlySocket(host: string, port: number, own: boolean, root: string, answering: { inClear: boolean }) {
   const socket = new Socket();
   const emit = socket.emit.bind(socket) as (event: string | symbol, ...args: any[]) => boolean;
   let pending: Buffer = Buffer.alloc(0), signedIn = false, proved = false;
@@ -64,14 +67,14 @@ function scramOnlySocket(port: number, root: string, answering: { inClear: boole
       pending = pending.subarray(message.length);
       const asks = message[0] === 0x52 && message.length >= 9 ? message.readUInt32BE(5) : undefined; // Authentication
       const inClear = asks === 3 || asks === 5;
-      const ours = inClear || (asks === 0 && !proved) ? clusterPassword(port, root) : undefined;
+      const ours = own && (inClear || (asks === 0 && !proved)) ? clusterPassword(port, root) : undefined;
       if (ours) {
-        socket.destroy(new Error(`what answers on 127.0.0.1:${port} is not the Postgres this password belongs to: it asked for no SCRAM sign-in, `
+        socket.destroy(new Error(`what answers on ${host}:${port} is not the Postgres this password belongs to: it asked for no SCRAM sign-in, `
           + 'or did not finish one. Nothing was sent to it. If that cluster crashed, another program may hold its port: run node db/setup.ts --test in its checkout'));
         break;
       }
       if (inClear && process.env.PGPASSWORD) {
-        socket.destroy(new Error(`what answers on 127.0.0.1:${port} asked for the password itself or its md5. On this PC PGPASSWORD is sent only by SCRAM, `
+        socket.destroy(new Error(`what answers on ${host}:${port} asked for the password itself or its md5. On this PC PGPASSWORD is sent only by SCRAM, `
           + 'so nothing was sent. If you started that server and it needs this, put the password in the database URL'));
         break;
       }
@@ -96,14 +99,15 @@ export function localAuth(url: string, root = ROOT): { password?: () => string; 
   try { u = new URL(url); } catch { return {}; } // a list of hosts: not one of the private clusters
   const tls = u.searchParams.get('sslmode') ?? u.searchParams.get('ssl') ?? process.env.PGSSLMODE ?? 'disable';
   // the private clusters speak no TLS, so a URL that asks for it is someone's own server
-  if (u.password || u.searchParams.has('password') || !LOOPBACK.includes(u.hostname) || !['disable', 'false'].includes(tls)) return {};
+  if (u.password || u.searchParams.has('password') || !isLoopback(u.hostname) || !['disable', 'false'].includes(tls)) return {};
   const port = Number(u.port || 5432);
+  const own = OWN_HOST.includes(u.hostname);
   const answering = { inClear: false };
   return {
-    password: () => (answering.inClear ? '' : clusterPassword(port, root) ?? process.env.PGPASSWORD ?? ''),
+    password: () => (answering.inClear ? '' : (own ? clusterPassword(port, root) : undefined) ?? process.env.PGPASSWORD ?? ''),
     // postgres.js expects the socket it is given to be on its way: what it writes meanwhile is sent once it connects
     socket: (options) => {
-      const socket = scramOnlySocket(port, root, answering) as Socket & { host?: string; port?: number };
+      const socket = scramOnlySocket(u.hostname, port, own, root, answering) as Socket & { host?: string; port?: number };
       socket.host = options.host[0]; // for postgres.js's own error messages
       socket.port = options.port[0];
       socket.connect(options.port[0], options.host[0]);

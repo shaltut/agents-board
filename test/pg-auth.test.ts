@@ -188,10 +188,14 @@ test('a password is offered only to the cluster it belongs to, on this machine, 
   if (process.platform !== 'win32') { assert.deepEqual(localAuth('postgres://cb@127.0.0.1:5999/x', root), {}); return; }
   for (const host of ['127.0.0.1', 'localhost', '[::1]'])
     assert.equal((localAuth(`postgres://cb@${host}:5999/x`, root).password as () => string)(), 'a-password-that-must-stay-here-000000', host);
+  // another loopback address (127.0.0.2) is never one of our private clusters, so it never gets the cluster's password
+  assert.equal((localAuth('postgres://cb@127.0.0.2:5999/x', root).password as (() => string) | undefined)?.(), '', '127.0.0.2 never gets a cluster password');
   // no cluster of ours there: PGPASSWORD still works for one started by hand
   process.env.PGPASSWORD = 'by-hand';
-  try { assert.equal((localAuth('postgres://cb@127.0.0.1:5998/x', root).password as () => string)(), 'by-hand'); }
-  finally { delete process.env.PGPASSWORD; }
+  try {
+    assert.equal((localAuth('postgres://cb@127.0.0.1:5998/x', root).password as () => string)(), 'by-hand');
+    assert.equal((localAuth('postgres://cb@127.0.0.2:5999/x', root).password as () => string)(), 'by-hand');
+  } finally { delete process.env.PGPASSWORD; }
 });
 
 // R1 on PR 248 and the lead's ruling: four ways round the first version.
@@ -223,12 +227,12 @@ net.createServer((c) => {
     if (type === 0) return c.write(Buffer.concat([ask(0, none), READY]));
     c.write(ask(type, type === 5 ? Buffer.from('salt') : none));
   });
-}).listen(workerData.port, '127.0.0.1', () => parentPort.postMessage(null));
+}).listen(workerData.port, workerData.host || '127.0.0.1', () => parentPort.postMessage(null));
 `;
 
-async function impostor(port: number, steps: number[]) {
+async function impostor(port: number, steps: number[], host = '127.0.0.1') {
   let heard = '';
-  const w = new Worker(IMPOSTOR, { eval: true, workerData: { port, steps } });
+  const w = new Worker(IMPOSTOR, { eval: true, workerData: { port, steps, host } });
   await new Promise<void>((ok, fail) => { w.once('error', fail); w.on('message', (m: string | null) => { if (m === null) ok(); else heard += m; }); });
   return { heard: () => heard, end: () => w.terminate() };
 }
@@ -355,7 +359,10 @@ test('the line a conversion prints says what an older checkout has to do', { ski
 
 const SHELL_PASSWORD = 'a-password-from-a-shell-0123456789';
 /** a client as the tests and cb build it, on a port where no cluster of ours is recorded */
-const shellClient = (port: number) => postgres(url(port), { max: 1, onnotice: () => {}, connect_timeout: 5, fetch_types: false, ...localAuth(url(port), join(tmp, 'no-checkout')) });
+const shellClient = (port: number, host = '127.0.0.1') => {
+  const target = `postgres://cb@${host}:${port}/postgres`;
+  return postgres(target, { max: 1, onnotice: () => {}, connect_timeout: 5, fetch_types: false, ...localAuth(target, join(tmp, 'no-checkout')) });
+};
 
 for (const [way, steps] of [['in clear text', [3]], ['as its md5', [5]], ['in clear text after offering SCRAM', [10, 3]]] as [string, number[]][])
   test(`PGPASSWORD is not sent ${way} to whatever holds a local port with no cluster of ours recorded`, { skip, timeout: 60_000 }, async () => {
@@ -365,6 +372,20 @@ for (const [way, steps] of [['in clear text', [3]], ['as its md5', [5]], ['in cl
     const sql = shellClient(port);
     try {
       await assert.rejects(async () => { await sql`select 1`; }, /PGPASSWORD is sent only by SCRAM.*database URL/s);
+      await settle();
+      assert.ok(!fake.heard().includes(SHELL_PASSWORD), 'the password itself was sent');
+      assert.doesNotMatch(fake.heard(), /md5[0-9a-f]{32}/, 'an md5 of it was sent');
+    } finally { delete process.env.PGPASSWORD; await sql.end({ timeout: 1 }); await fake.end(); }
+  });
+
+for (const [way, steps] of [['in clear text', [3]], ['as its md5', [5]]] as [string, number[]][])
+  test(`PGPASSWORD is not sent ${way} to another loopback address (127.0.0.2)`, { skip, timeout: 60_000 }, async () => {
+    const port = await freePort();
+    const fake = await impostor(port, steps, '127.0.0.2');
+    process.env.PGPASSWORD = SHELL_PASSWORD;
+    const sql = shellClient(port, '127.0.0.2');
+    try {
+      await assert.rejects(async () => { await sql`select 1`; }, /127\.0\.0\.2:\d+.*PGPASSWORD is sent only by SCRAM.*database URL/s);
       await settle();
       assert.ok(!fake.heard().includes(SHELL_PASSWORD), 'the password itself was sent');
       assert.doesNotMatch(fake.heard(), /md5[0-9a-f]{32}/, 'an md5 of it was sent');
