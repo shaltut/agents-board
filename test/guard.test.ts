@@ -46,8 +46,8 @@ test('omitted tool_name with string command parses as shell; present empty/unkno
   }
   // the parser itself
   assert.deepEqual(parseClaudeInput('{"tool_input":{"command":"ls"}}'), { ok: true, tool: 'shell', command: 'ls' });
-  assert.deepEqual(parseClaudeInput('{"tool_name":"Bash","tool_input":{"command":"ls"}}'), { ok: true, tool: 'shell', command: 'ls' });
-  assert.deepEqual(parseClaudeInput('{"tool_name":"PowerShell","tool_input":{"command":"dir"}}'), { ok: true, tool: 'shell', command: 'dir' });
+  assert.deepEqual(parseClaudeInput('{"tool_name":"Bash","tool_input":{"command":"ls"}}'), { ok: true, tool: 'shell', command: 'ls', shell: 'bash' });
+  assert.deepEqual(parseClaudeInput('{"tool_name":"PowerShell","tool_input":{"command":"dir"}}'), { ok: true, tool: 'shell', command: 'dir', shell: 'powershell' });
   for (const t of ['Edit', 'Write', 'NotebookEdit']) {
     assert.deepEqual(parseClaudeInput(JSON.stringify({ tool_name: t, tool_input: { file_path: 'a.ts' } })), { ok: true, tool: 'edit' });
   }
@@ -911,8 +911,6 @@ const secretReads = [
   `bash -c "grep -E 'KEY|TOKEN' .env"`, "grep -E 'KEY|TOKEN' \\\n .env", 'grep -E "KEY|TOKEN" .e""nv',
   // a PowerShell path ending in \ before its closing quote, where bash reads an escaped quote
   String.raw`Set-Location "C:\work\app\"; Select-String "KEY|TOKEN" .env`,
-  // PR 243 review: PowerShell's escape is the backtick, outside quotes and inside "..."
-  'Select-String -NotMatch zz`|y .env', 'Select-String "a`"|b" .env',
 ];
 const secretUses = [
   // #4914: the same searches aimed elsewhere, and a file named in another command than the search, pass
@@ -952,6 +950,37 @@ test('secret files (#4347): no seat reads one into its context; using one where 
   assert.match(shell('cat .env', { CB_ROLE: 'builder' }).reason!, /#4347.*model provider.*cb ask/s);
   // a hand-started session (no CB_ROLE) is the owner's
   assert.deepEqual(shell('cat .env'), {});
+});
+
+// #4914, PR 243 second review: the backtick is PowerShell's escape only. In bash it closes a code span, and read as an
+// escape it left the quote after it open, which joined the rest of the line
+const bashCodeSpans = [
+  'git commit -m "docs: explain `.env`" && git show --stat HEAD',
+  'git commit -m "chore: ignore `.env`" -- .gitignore && git diff HEAD~1 --stat',
+  'gh pr create --title "guard: `.env`" --body x && gh pr view | head',
+  'head -1 `git ls-files | head -1`; ls -la .env',
+];
+test('#4914: the backtick-escape reading is for PowerShell: bash code spans pass in a bash or an unnamed shell', () => {
+  const judged = (command: string, shellName?: string) => evaluate({ tool: 'shell', command, role: 'builder', shell: shellName }).allow;
+  for (const shellName of [undefined, 'bash']) for (const c of bashCodeSpans) assert.equal(judged(c, shellName), true, `${shellName}: ${c}`);
+  // PowerShell: whatever the line names. An unnamed shell: when it names a PowerShell command (the rows in secretReads)
+  // (PR 243 first review: its escape holds outside quotes and inside "...")
+  const escaped = ['Select-String -NotMatch zz`|y .env', 'Select-String "a`"|b" .env'];
+  for (const c of [...escaped, 'type zz`|y .env', 'cat "a`"|b" .env', 'findstr a`;b .env']) assert.equal(judged(c, 'powershell'), false, c);
+  for (const c of escaped) assert.equal(judged(c), false, c);
+  // each adapter says which shell it is
+  const seat = { CB_ROLE: 'builder', CB_AGENT: 'x' };
+  const claude = (tool_name: string, command: string) => runClaudeShim(JSON.stringify({ tool_name, tool_input: { command } }), seat) as Out;
+  const codex = (platform: string, command: string) => JSON.stringify(runCodexShim(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } }), seat, platform));
+  const opencode = (tool: string, command: string) => runOpencodeShim(JSON.stringify({ tool, args: { command } }), seat) as Out;
+  assert.equal(claude('PowerShell', 'type zz`|y .env').decision, 'block');
+  assert.match(codex('win32', 'type zz`|y .env'), /deny.*#4347/);
+  assert.equal(opencode('powershell', 'type zz`|y .env').decision, 'block');
+  for (const c of bashCodeSpans) {
+    assert.deepEqual(claude('Bash', c), {}, c);
+    assert.equal(codex('linux', c), '{}', c);
+    assert.deepEqual(opencode('bash', c), {}, c);
+  }
 });
 
 // #3222 S6: a worker key lets its holder act as every seat of the machine on the board, so no seat reads one: the
