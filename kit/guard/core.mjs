@@ -3266,7 +3266,8 @@ export function stdinSession(command) {
 const PS_FILTERS = new Set(['where-object', 'foreach-object', '?', '%']);
 const PS_ITEM = /^\$(?:_|PSItem)(?:\.\w+)*$/i;
 // bash and PowerShell pair quotes differently around an escape or a <# comment #>: there, any = counts
-const PS_QUOTE_UNSURE = /[\\`]["']|<#/;
+// (\x60 is a backtick, \x22 and \x27 the quotes: written out they derail the word list's reader, kit/fault-line.mjs)
+const PS_QUOTE_UNSURE = /[\\\x60][\x22\x27]|<#/;
 const assigns = (s) => (PS_QUOTE_UNSURE.test(s) ? s : replaceQuoted(s, () => '')).includes('=');
 
 function sessionIn(cmd, fed, depth, vars = new Map()) {
@@ -3313,7 +3314,7 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
       if (at.i < 0) continue;
       let name = cmdName(p.raw[at.i]), args = dropRedirects(p.w.slice(at.i + 1));
       if (at.i === 0 && p === pieces[k][0] && PS_ITEM.test(p.raw[0]) && k > 0 && text.slice(segs[k - 1].end, segs[k].start) === '{'
-        && segs[k].s.trimStart().startsWith(p.raw[0]) && !/[()`]|@\s*$/.test(segs[k - 1].s) && PS_FILTERS.has(cmdName(lead(k - 1)))
+        && segs[k].s.trimStart().startsWith(p.raw[0]) && !/[()\x60]|@\s*$/.test(segs[k - 1].s) && PS_FILTERS.has(cmdName(lead(k - 1)))
         && !assigns(segs[k].s)) continue;
       if (/[$`]/.test(p.w[at.i])) {
         // B1: $X read through a literal assignment in the command; any other variable or expansion is unreadable
