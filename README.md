@@ -67,8 +67,9 @@ flowchart LR
 - **`cb`** (`cli/cb.ts`, `bin/`) is what agent sessions call: take a card, log, ask the owner a question, pass or fail a
   card, hand off, tell another session. It reaches the board through Postgres, or through the worker API with its
   machine's key, and documents itself (`cb help`, `cb start`).
-- **The relay** (`cli/relay.ts`) is one process per seat. It `LISTEN`s on the board and pushes answers and messages
-  into the running agent session through that agent's adapter.
+- **The relay** (`cli/relay.ts`) is one process per seat. It `LISTEN`s on the board, or follows the worker API's event
+  stream with its machine's key, and pushes answers and messages into the running agent session through that agent's
+  adapter.
 - **The server** (`server/main.ts`) serves the web UI, the HTTP API (including `/api/rpc/<function>`), live updates
   over server-sent events and `/healthz`. It also runs the Telegram poller and a GitHub watch. It serves the **worker
   API** (`/w/v1`, a key per machine; the job runner can work on it: [docs/ops](docs/ops/README.md#who-can-do-what)).
