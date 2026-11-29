@@ -1,7 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 import { wantList } from '../cli/squad-up.ts';
 
 const clients: any[] = [];
@@ -367,17 +366,15 @@ test('cb digest --all shows what the digest caps', async () => {
   assert.ok(unstagedShown.length < 5, 'the total cap cut the not-staged group before its own +3 more line (which is its 5th row, past position 18)');
   const inLines = capped.reduce((t, l) => t + Number(l.match(/ \+(\d+) more \(/)?.[1] ?? 0), 0);
   assert.equal(capped.length - 1 + inLines + n, all.length, 'shown + hidden in lines + hidden in the closing count = everything');
-  const r = spawnSync('node', ['cli/cb.ts', 'digest', 'demo', '--all'], { encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'orch@pc', HERDR_PANE_ID: '', CB_MACHINE: 'pc', CLAUDE_CODE_MESSAGING_SOCKET: '' } });
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /^Stages: /);
+  const r = runCb(['digest', 'demo', '--all'], { CB_ACTOR: 'orch@pc', CB_MACHINE: 'pc', CLAUDE_CODE_MESSAGING_SOCKET: '' });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^Stages: /);
 });
 
 test('cb digest with no project and no bound session says which project', () => {
-  const r = spawnSync('node', ['cli/cb.ts', 'digest'], { encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: '', HERDR_PANE_ID: '', CB_MACHINE: 'pc', CLAUDE_CODE_MESSAGING_SOCKET: '' } });
-  assert.notEqual(r.status, 0);
-  assert.ok((r.stderr + r.stdout).includes("no project: say which (cb digest iris)"));
+  const r = runCb(['digest'], { CB_ACTOR: '', CB_MACHINE: 'pc', CLAUDE_CODE_MESSAGING_SOCKET: '' });
+  assert.notEqual(r.code, 0);
+  assert.ok((r.err + r.out).includes("no project: say which (cb digest iris)"));
 });
 
 // #4002: the model a session should run is its squad seat's, else its role's, else the role default; the seat key is the

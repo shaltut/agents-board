@@ -1,11 +1,11 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 import { loadRoleTexts } from '../db/roles.ts';
 
 const clients: any[] = [];
@@ -13,11 +13,7 @@ after(() => Promise.all(clients.map((c) => c.end())));
 async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'W1@test', ...env });
 }
 
 test('role texts load from prompts/roles and survive freshDb', async () => {
@@ -101,11 +97,12 @@ test('cb role in a project: its addition and the ask-first line follow the board
   await sql`select cb.project_role_set('demo', 'Run the twin test too.', 'ahmed', 'ahmed')`;
   const board = (await sql`select cb.role_text('builder') as t`)[0].t;
   const pane = `p-role-${process.pid}`;
-  assert.equal(cb(['iam', 'B9@mac', 'demo', '--role', 'builder'], { HERDR_PANE_ID: pane, CB_ACTOR: '' }).code, 0);
-  const r = cb(['role', 'builder'], { HERDR_PANE_ID: pane, CB_ACTOR: '' });
+  const seat = { HERDR_PANE_ID: pane, CB_ACTOR: '', CB_MACHINE: 'mac' }; // one machine: the pane is looked up on it
+  assert.equal(cb(['iam', 'B9@mac', 'demo', '--role', 'builder'], seat).code, 0);
+  const r = cb(['role', 'builder'], seat);
   assert.equal(r.code, 0, r.err);
   assert.equal(r.out, `${board}\n\n# This project: demo\n\nRun the twin test too.\n\nAsk first when stuck or a decision is needed: Ahmed, on the board (\`cb ask\`).`);
-  assert.equal(JSON.parse(cb(['role', 'builder', '--json'], { HERDR_PANE_ID: pane, CB_ACTOR: '' }).out).project, 'demo');
+  assert.equal(JSON.parse(cb(['role', 'builder', '--json'], seat).out).project, 'demo');
   // another project by name: no addition there, the lead first
   assert.match(cb(['role', 'builder', '--project', 'other']).out, /\n\n# This project: other\n\nAsk first when stuck or a decision is needed: the lead /);
   assert.match(cb(['role', 'builder', '--project', 'nowhere']).err, /unknown project "nowhere"/);
@@ -284,9 +281,8 @@ test('cb squad set reads stdin', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p2','orch@pc','demo',null)`;
-  const r = spawnSync('node', ['cli/cb.ts', 'squad', 'set', 'demo', '-f', '-'], { encoding: 'utf8', input: JSON.stringify(SQUAD),
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'orch@pc', HERDR_PANE_ID: '' } });
-  assert.equal(r.status, 0, r.stderr);
+  const r = runCb(['squad', 'set', 'demo', '-f', '-'], { CB_ACTOR: 'orch@pc' }, JSON.stringify(SQUAD));
+  assert.equal(r.code, 0, r.err);
   assert.deepEqual((await sql`select cb.squad_get('demo') as s`)[0].s, SQUAD);
 });
 

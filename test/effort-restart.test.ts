@@ -1,8 +1,7 @@
 // #4766: a session says the effort it was started with, and a seat whose squad effort changed is restarted once idle.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 import { launchFor, seatSpec, wantList, type Squad } from '../cli/squad-up.ts';
 import { planTick, type Session, type State } from '../cli/supervise-plan.ts';
 import { seatNote, type Seat } from '../web/src/lib/squad.ts';
@@ -91,20 +90,19 @@ test('supervise_state and the settings page carry the effort, and the page judge
 
 test('cb iam --effort stores it; a board without cb.seat_effort still binds', async () => {
   const sql = await db();
-  const cb = (args: string[]) => spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: '', CB_AGENT: '', CB_MACHINE: M, HERDR_PANE_ID: PANE } });
+  const cb = (args: string[]) => runCb(args, { CB_ACTOR: '', CB_AGENT: '', CB_MACHINE: M, HERDR_PANE_ID: PANE });
   const row = async () => (await sql`select actor, effort from cb.sessions where pane = ${PANE}`)[0];
   const bind = ['iam', WHO, 'demo', '--role', 'builder', '--model', 'sonnet'];
   const r = cb([...bind, '--effort', 'xhigh']);
-  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.code, 0, r.err);
   assert.deepEqual({ ...(await row()) }, { actor: WHO, effort: 'xhigh' });
-  assert.equal(cb(bind).status, 0);
+  assert.equal(cb(bind).code, 0);
   assert.equal((await row()).effort, 'xhigh', 'no --effort: what it said before stays');
   // a board rolled back past #4766 has no such function: the bind itself must still work
   await sql`alter function cb.seat_effort(text, text, text) rename to seat_effort_gone`;
   try {
     const old = cb([...bind, '--effort', 'low']);
-    assert.equal(old.status, 0, old.stderr);
+    assert.equal(old.code, 0, old.err);
   } finally { await sql`alter function cb.seat_effort_gone(text, text, text) rename to seat_effort`; }
 });
 

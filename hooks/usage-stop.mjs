@@ -193,16 +193,15 @@ async function main() {
   saveState(dir, sid, state);
   if (!send) return;
 
-  const { connect, databaseUrl, machine } = await import('../server/db.ts');
-  const { openBridge, seatKey } = await import('../cli/bridge.ts');
-  const m = machine(), url = databaseUrl();
-  let direct;
-  const openDirect = () => (direct ??= connect(url, { app: 'cb-usage', max: 1 }));
+  const { machine } = await import('../server/db.ts');
+  const { openBoard } = await import('../cli/open-board.ts');
+  const { seatKey } = await import('../cli/bridge.ts');
+  const { call } = await import('../cli/board.ts');
+  const m = machine();
   // the seat's relay already holds a board connection: ride on it, and connect only when there is none
-  const db = (await openBridge(seatKey(m, pane), url, openDirect).catch(() => null)) ?? openDirect();
-  await db`select cb.usage_report(machine => ${m}, pane => ${pane}, session_id => ${sid}, model => ${r.model},
-    input_tokens => ${r.input}::bigint, output_tokens => ${r.output}::bigint, cache_read_tokens => ${r.cacheRead}::bigint,
-    cache_write_tokens => ${r.cacheWrite}::bigint, cost_usd => ${r.cost}::numeric) as result`;
+  const db = await openBoard({ app: 'cb-usage', seat: { key: seatKey(m, pane) } });
+  await call('usage_report', { machine: m, pane, session_id: sid, model: r.model, input_tokens: r.input,
+    output_tokens: r.output, cache_read_tokens: r.cacheRead, cache_write_tokens: r.cacheWrite, cost_usd: r.cost }, db);
   state.sent = r;
   delete state.tried_at;
   saveState(dir, sid, state);

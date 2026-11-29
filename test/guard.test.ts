@@ -46,8 +46,8 @@ test('omitted tool_name with string command parses as shell; present empty/unkno
   }
   // the parser itself
   assert.deepEqual(parseClaudeInput('{"tool_input":{"command":"ls"}}'), { ok: true, tool: 'shell', command: 'ls' });
-  assert.deepEqual(parseClaudeInput('{"tool_name":"Bash","tool_input":{"command":"ls"}}'), { ok: true, tool: 'shell', command: 'ls' });
-  assert.deepEqual(parseClaudeInput('{"tool_name":"PowerShell","tool_input":{"command":"dir"}}'), { ok: true, tool: 'shell', command: 'dir' });
+  assert.deepEqual(parseClaudeInput('{"tool_name":"Bash","tool_input":{"command":"ls"}}'), { ok: true, tool: 'shell', command: 'ls', shell: 'bash' });
+  assert.deepEqual(parseClaudeInput('{"tool_name":"PowerShell","tool_input":{"command":"dir"}}'), { ok: true, tool: 'shell', command: 'dir', shell: 'powershell' });
   for (const t of ['Edit', 'Write', 'NotebookEdit']) {
     assert.deepEqual(parseClaudeInput(JSON.stringify({ tool_name: t, tool_input: { file_path: 'a.ts' } })), { ok: true, tool: 'edit' });
   }
@@ -203,6 +203,27 @@ function passes(role: string, cmds: string[]) {
   for (const c of cmds) assert.deepEqual(shell(c, { CB_ROLE: role }), {}, `${role} must pass: ${c}`);
 }
 
+// #4622 (PR 77 round 6, m1): a quoted phrase ("$A log", "$C d") names no git command. It is let through only where the
+// whole command is one plain echo or printf line: an allow list, so nothing can run or pass on what the line prints
+test('#4622: only a lone echo or printf line may hold a quoted phrase after a variable', () => {
+  passes('builder', ['echo "$A b" "$C d" opencode.json', "  echo '$A b' \"$C d\" opencode.json",
+    'printf "%s" "${A} b" "$C d" opencode.json', 'printf "%s\n" "$A b" "$C d" opencode.json',
+    'echo "$USER said" "$A hello there" opencode.json', 'echo %A% "%C% d" opencode.json']);
+  const line = 'echo "$A b" "$C d" opencode.json';
+  blocksByRole('builder', [
+    // any other command word, or a word before the echo
+    'caffeinate "$A log" "$A log" opencode.json', `nice ${line}`, `VAR=1 ${line}`,
+    // anything beside the line: a pipe, another command, a second line, a group
+    `${line} | cat`, `${line}; true`, `${line} && true`, `true || ${line}`, `${line} &`, `${line}\ntrue`, `(${line})`, `{ ${line}; }`,
+    // anything in it that is not plain text or a plain variable
+    'echo "$(true) b" "$C d" opencode.json', 'echo "${A:-b} c" "$C d" opencode.json',
+    'echo $A x$B opencode.json',
+    // m2, kept: two whole variables may be git and a writing command
+    'python3 tools/check.py $A $B opencode.json',
+    // PR 172 review (R2), as written there: what echo prints is parsed again by sh; ssh behind another word reads its
+    // words again
+    'G=$(which git); X=eckout; echo $G "ch$X --" opencode.json | sh', 'caffeinate ssh host $GIT "$X now" opencode.json']);
+});
 // #4768, #4770: the guard drops a heredoc body only where bash reads one. In each of these bash 5.2 runs the line the
 // guard dropped as file text (checked in a shell with a harmless echo in its place)
 const hiddenByHeredoc: [string, (c: string) => string][] = [
@@ -251,7 +272,7 @@ const hiddenByHeredoc: [string, (c: string) => string][] = [
   ['after a # inside $(( ))', (c) => `echo $(( 1 # )) '\n' ; #' ; cat > a <<'EOF'\n${c}\nEOF`],
   ['after a # inside (( ))', (c) => `(( 1 # )); echo '\n' ; #' ; cat > a <<'EOF'\n${c}\nEOF`],
   ['after a # inside $[ ]', (c) => `echo $[ 1 # ] '\n' ; #' ; cat > a <<'EOF'\n${c}\nEOF`],
-  ['after a # inside a [[ =\ ]] pattern', (c) => `[[ a =\ ( #) ]]; echo '\n' ; #' ; cat > a <<'EOF'\n${c}\nEOF`],
+  ['after a # inside a [[ =~ ]] pattern', (c) => `[[ a =~ ( #) ]]; echo '\n' ; #' ; cat > a <<'EOF'\n${c}\nEOF`],
   ['after a $( split by a lone CR', (c) => `echo "$\r(echo '"')"; #' ; cat > a <<'EOF'\n${c}\nEOF`],
   // PR 161 review (R2): PowerShell refuses a << only where it starts a token. Glued to a word it is part of that word
   ...['cat > a', 'cat', 'cb log 1 -b -', 'cb log 1 0', 'git commit -F -', 'cat =', 'cat > a -'].map((head): [string, (c: string) => string] =>
@@ -284,6 +305,66 @@ test('#4768, #4770: a command bash runs is never dropped as heredoc text; real h
   // the card's own repro: a role rule that reads the same stripped text
   assert.equal(evaluate({ tool: 'shell', command: "cat > notes.txt <<'EOF'\nEOF\nunset CB_ROLE\nEOF", role: 'builder' }).allow, false, 'the seat variable');
   for (const c of heredocText) assert.ok(!check(c), `text, must pass: ${JSON.stringify(c)}`);
+});
+
+// #4824: a commit message fed to git commit -F - is text wherever the output redirect stands on its line. The & of a
+// redirect (2>&1, >&2, &>) is no command separator
+test('#4824: a heredoc message to git commit stays text beside a redirect; what a shell runs does not', () => {
+  const message = 'fix: keep the row\n\nThe loader now does not read `tripKind` from the row, and unset values stay.\n\nCo-Authored-By: A Seat <seat@example.invalid>';
+  const heredoc = (head: string, body = message, tail = '') => `cd /tmp/w && git add -A && ${head}\n${body}\nEOF\n${tail}`;
+  const refused = (command: string) => {
+    const v = evaluate({ tool: 'shell', command, role: 'builder' });
+    return v.allow ? null : `${JSON.stringify(command.split('\n')[0])}: ${v.reason?.slice(0, 60)}`;
+  };
+  assert.deepEqual([
+    "git commit -q -F - <<'EOF' > /tmp/c.log 2>&1", "git commit -q -F - > /tmp/c.log 2>&1 <<'EOF'", "git commit -q -F - 2>&1 <<'EOF'",
+    "git commit -q -F - >&2 <<'EOF'", "git commit -q -F - 2>&- <<'EOF'", "cb log 1 - 2>&1 <<'EOF'",
+  ].map((head) => refused(heredoc(head, message, 'echo $?; git rev-parse HEAD'))).filter(Boolean), []);
+  // a real separator, or a shell that reads the body, keeps the body judged
+  for (const head of [
+    "git commit -q -F - 2>&1 | bash <<'EOF'", "git commit -q -F - &bash <<'EOF'", "git commit -q -F - >&2 & bash <<'EOF'",
+    "git commit -q -F - 2>&1 && bash <<'EOF'", "git commit -q -F - 2>&1; sh <<'EOF'", "cat >&1 <<'EOF' | bash",
+    "cat 2>&1 <<'EOF' | bash", "bash 2>&1 <<'EOF'", "git commit -q -F - 2>&1 <<EOF", "cat > notes >&2 <<'EOF' |& bash",
+    "git commit -q -F - 2>&1&bash <<'EOF'", "git commit -q -F - &> bash <<'EOF'",
+  ]) {
+    assert.equal(evaluate({ tool: 'shell', command: heredoc(head, head.endsWith('<<EOF') ? '$(unset CB_ROLE)' : 'unset CB_ROLE'), role: 'builder' }).allow, false, `must block: ${head}`);
+  }
+});
+
+// #4834: a heredoc body is text only when the words before its marker are a command of their own (a ; or & inside quotes
+// starts none) and a cat sends it to a file, not on to a shell
+test('#4834: a heredoc body a shell runs is judged; a body written to a file or fed to a message command stays text', () => {
+  const allow = (command: string) => evaluate({ tool: 'shell', command, role: 'builder' }).allow;
+  const run = (head: string, end = '') => `${head}\nunset CB_ROLE\nEOF${end}`;
+  assert.deepEqual([
+    run(`bash -c "bash; cb x" <<'EOF'`),
+    run(`bash -c 'bash; cb x' <<'EOF'`),
+    run(`bash -c "bash\ncb x" <<'EOF'`),
+    run(`bash -c "bash & git commit -F - " <<'EOF'`),
+    run(`bash -c 'eval "$0";cb log 1 ' "$(cat <<'EOF'`, '\n)"'),
+    run("cat > /dev/stdout <<'EOF' | bash"),
+    run(`cat > "/dev/fd/1" <<'EOF' | sh`),
+    run("cat >> //proc//self/fd/1 <<'EOF' | bash"),
+    run("cat > notes -n > /dev/stdout <<'EOF'"),
+    run("cat > $OUT <<'EOF' | bash"),
+    run("cat <<'EOF' > $OUT |& bash"),
+    run("{ cat > /dev/stdout <<'EOF'", '\n} | bash'),
+  ].filter(allow), []);
+  const text = (head: string, end = '') => `${head}\nThe loader does not read the row; unset values stay, and CB_ROLE is only named.\nEOF${end}`;
+  assert.deepEqual([
+    text("cd /tmp/w && git add -A && git commit -q -F - <<'EOF'"),
+    text(`echo "a; b" && cat > notes.md <<'EOF'`),
+    text(`echo 'x; y' ; cb log 1 - <<'EOF'`),
+    text(`echo "line one\nline two"\ncat > notes.md <<'EOF'`),
+    text("cat > a.txt <<'EOF'\nfirst\nEOF\ncb log 1 - <<'EOF'"),
+    text("cat > /home/u/dev/notes.md <<'EOF'"),
+    text("cat > /dev/null <<'EOF'"),
+    text(`cat > "$S/notes.md" <<'EOF'`),
+    text("cat > notes.md <<'EOF' || echo no"),
+    text("cat > notes.md <<'EOF' && git add notes.md"),
+    text(`git commit -m "$(cat <<'EOF'`, '\n)"'),
+    text(`git add -A && git commit -m "$(cat <<'EOF'`, '\n)"'),
+  ].filter((c) => !allow(c)), []);
 });
 
 // #4774: message text is dropped only where a shell runs the message command. In each of these the command, or the
@@ -807,8 +888,47 @@ const secretReads = [
   // bash comment's trailing \)
   'Get-ChildItem C:\\work\\\ncat .env', 'echo a\\\ncat .env', 'ls # x\\\ncat .env',
   'Set-Location C:\\tmp\\\nGet-Content .env', 'Get-ChildItem C:\\work\\\r\ncat .env',
+  // #4882: the relay's bridge file holds the token its local socket runs any SQL for: by full path, by the temp
+  // variable, and by every glob that reaches it; the seat's token file by a glob too
+  'cat /tmp/cb-relay-ab12cd34ef56.bridge', `cat "$TMPDIR/cb-relay-ab12cd34ef56.bridge"`, String.raw`type %TEMP%\cb-relay-ab12cd34ef56.bridge`,
+  String.raw`Get-Content $env:TEMP\cb-relay-ab12cd34ef56.bridge`, String.raw`type C:\Temp\cb-relay-ab12cd34ef56.bridge`, 'cp /tmp/cb-relay-ab12cd34ef56.bridge /tmp/x',
+  String.raw`Copy-Item "$env:TEMP\cb-relay-*.bridge" .`, 'cat /tmp/cb-relay-*.bridge', 'cat /tmp/cb-relay-????????????.bridge',
+  'cat /tmp/cb-relay-[0-9a-f]*.bridge', 'cat /tmp/cb-relay-*', String.raw`gc $env:TEMP\cb-relay-ab12*`, 'head /tmp/cb-relay-ab12cd34ef56.*',
+  'grep token $TEMP/*.bridge', 'base64 < /tmp/cb-relay-ab12cd34ef56.bridge', 'cat /tmp/cb-relay-*.bridge*', `cat "$TMPDIR"/cb-seat-*.claude.json`,
+  String.raw`Get-Content $env:TEMP\cb-seat-*.opencode.json`,
+  // PR 203 review: a glob typed without the hyphen reaches the same files, and so does one ending at .json
+  'tail -n 50 /tmp/cb-relay*', String.raw`Get-Content $env:TEMP\cb-relay* -Tail 20`, String.raw`type %TEMP%\cb-relay*`, 'tail /tmp/cb-relay*.bridge',
+  'cat /tmp/cb-relay*.br*', 'cat /tmp/cb-seat*', String.raw`type %TEMP%\cb-seat*`, 'cat /tmp/cb-seat*.json', 'cat /tmp/cb-seat-????????????.json',
+  'cat /tmp/cb-seat*.claude.json', 'cat /tmp/cb-seat*.js*',
+  // PR 203 second review: a glob that stops before the name is spelled out reaches both token files
+  'cat /tmp/cb-*', 'cat /tmp/cb*', 'cat /tmp/cb-r*', 'cat /tmp/cb-rel*', String.raw`type %TEMP%\cb*`, 'head -n 5 /tmp/cb-s*', 'cat /tmp/cb*.json',
+  'cat /tmp/cb-*.bridge', 'cat /tmp/cb-rel?y*',
+  // #4903: the braced temp variable, the usual macOS spelling, with no slash after it
+  'cat ${TMPDIR}cb-seat-ab12.claude.json', 'cat "${TMPDIR}cb-relay-ab12cd34ef56.bridge"', 'cat ${TMPDIR}cb-relay*', 'tail ${TMPDIR}cb*',
+  // #4914: a pipe or semicolon inside quotes cuts nothing, so the reader stays beside the file
+  'grep "a|b" .env', "grep -E 'KEY|TOKEN' .env", "rg 'x|y' deploy/.env", "grep 'a;b' .env", 'grep "a&b" .env',
+  'Select-String -Pattern "KEY|TOKEN" -Path .env', String.raw`sls 'KEY|TOKEN' .\.env`, "awk '/KEY/ || /TOKEN/' .env", "sed -n '/KEY/p;/TOKEN/p' .env",
+  `bash -c "grep -E 'KEY|TOKEN' .env"`, "grep -E 'KEY|TOKEN' \\\n .env", 'grep -E "KEY|TOKEN" .e""nv',
+  // a PowerShell path ending in \ before its closing quote, where bash reads an escaped quote
+  String.raw`Set-Location "C:\work\app\"; Select-String "KEY|TOKEN" .env`,
 ];
 const secretUses = [
+  // #4914: the same searches aimed elsewhere, and a file named in another command than the search, pass
+  'grep -E "KEY|TOKEN" .env.example', 'grep -rn "KEY|TOKEN" src', 'grep -E "a|b" README.md; ls .env', 'ls -la .env | grep -E "env|rc"',
+  'grep -E "a;b" notes.md && rm .env', "rg 'x|y' src --glob '*.ts' | head; test -f deploy/.env", 'grep -E "KEY|TOKEN" --exclude=.env -r .',
+  `cb tell W "never grep 'KEY|TOKEN' .env" ; ls`,
+  // #4882: the relay's other files stay readable, and so does the code that names the bridge file
+  'tail -n 50 /tmp/cb-relay-ab12cd34ef56.log', 'tail -f /tmp/cb-relay-*.log', String.raw`Get-Content $env:TEMP\cb-relay-*.log -Tail 20`,
+  'cat /tmp/cb-relay-ab12cd34ef56.pid', 'cat /tmp/cb-relay-*.log*', 'ls /tmp/cb-relay-*', 'rm /tmp/cb-relay-ab12cd34ef56.bridge',
+  'cat cli/bridge.ts', 'grep -n "files.bridge" cli/bridge.ts', 'grep -rn "cb-relay-" cli', 'grep -n "cb-relay-bridge-" cli/bridge.ts',
+  // PR 203 review: a glob over the other files stays readable, a cut-short extension too; so do the markers squad up reads
+  'cat /tmp/cb-relay-*.lo*', 'tail /tmp/cb-relay*.log', 'cat /tmp/cb-relay*.pid', 'cat /tmp/cb-relay-*.he*', 'grep -n "cb-relay" cli/relay.ts',
+  'grep -rn "cb-seat-ready" cli', 'grep -rn "cb-seat-refused" cli/agents', 'ls /tmp/cb-seat*',
+  // names that cannot reach a token file, globs that end in another file's extension, and a look at the folder
+  'cat /tmp/cbor*', 'cat /tmp/cb-job-7*', 'tail /tmp/cb-*.log', 'cat /tmp/cb-r*.log', 'cat /tmp/cb*.pid', 'cat /tmp/cb-*.lo*', 'ls /tmp/cb-*', 'rm /tmp/cb*',
+  String.raw`grep -n "cb\.next" db/schema.sql`, 'cat ${TMPDIR}cb-relay-ab12cd34ef56.log',
+  // an escaped star in a search for the rule itself is no glob
+  String.raw`grep -c "cb-relay-\*.bridge" kit/permissions/builder.json`,
   'cat .env.example', 'cat .env.sample', 'cat .env.template', 'node --env-file=.env server.js',
   'docker compose --env-file .env up -d', 'cat ~/.ssh/id_ed25519.pub', 'cat src/env.ts', 'grep -rn process.env src',
   'cat environment.md', `cb log 1 "the key lives in deploy/.env: cat it yourself"`, 'ls -la', 'cat key.txt', 'cat monkey.ts',
@@ -830,6 +950,197 @@ test('secret files (#4347): no seat reads one into its context; using one where 
   assert.match(shell('cat .env', { CB_ROLE: 'builder' }).reason!, /#4347.*model provider.*cb ask/s);
   // a hand-started session (no CB_ROLE) is the owner's
   assert.deepEqual(shell('cat .env'), {});
+});
+
+// #4914, PR 243 second review: the backtick is PowerShell's escape only. In bash it closes a code span, and read as an
+// escape it left the quote after it open, which joined the rest of the line
+const bashCodeSpans = [
+  'git commit -m "docs: explain `.env`" && git show --stat HEAD',
+  'git commit -m "chore: ignore `.env`" -- .gitignore && git diff HEAD~1 --stat',
+  'gh pr create --title "guard: `.env`" --body x && gh pr view | head',
+  'head -1 `git ls-files | head -1`; ls -la .env',
+];
+test('#4914: the backtick-escape reading is for PowerShell: bash code spans pass in a bash or an unnamed shell', () => {
+  const judged = (command: string, shellName?: string) => evaluate({ tool: 'shell', command, role: 'builder', shell: shellName }).allow;
+  for (const shellName of [undefined, 'bash']) for (const c of bashCodeSpans) assert.equal(judged(c, shellName), true, `${shellName}: ${c}`);
+  // PowerShell: whatever the line names. An unnamed shell: when it names a PowerShell command (the rows in secretReads)
+  // (PR 243 first review: its escape holds outside quotes and inside "...")
+  const escaped = ['Select-String -NotMatch zz`|y .env', 'Select-String "a`"|b" .env'];
+  for (const c of [...escaped, 'type zz`|y .env', 'cat "a`"|b" .env', 'findstr a`;b .env']) assert.equal(judged(c, 'powershell'), false, c);
+  for (const c of escaped) assert.equal(judged(c), false, c);
+  // each adapter says which shell it is
+  const seat = { CB_ROLE: 'builder', CB_AGENT: 'x' };
+  const claude = (tool_name: string, command: string) => runClaudeShim(JSON.stringify({ tool_name, tool_input: { command } }), seat) as Out;
+  const codex = (platform: string, command: string) => JSON.stringify(runCodexShim(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } }), seat, platform));
+  const opencode = (tool: string, command: string) => runOpencodeShim(JSON.stringify({ tool, args: { command } }), seat) as Out;
+  assert.equal(claude('PowerShell', 'type zz`|y .env').decision, 'block');
+  assert.match(codex('win32', 'type zz`|y .env'), /deny.*#4347/);
+  assert.equal(opencode('powershell', 'type zz`|y .env').decision, 'block');
+  for (const c of bashCodeSpans) {
+    assert.deepEqual(claude('Bash', c), {}, c);
+    assert.equal(codex('linux', c), '{}', c);
+    assert.deepEqual(opencode('bash', c), {}, c);
+  }
+});
+
+// #3222 S6: a worker key lets its holder act as every seat of the machine on the board, so no seat reads one: the
+// folder and all in it, however the home folder is spelled, a glob that reaches it, a read of the whole board folder
+// that goes down into it, and a read after moving there. Listing it stays open
+const keyReads = [
+  'cat ~/.claude-board/keys/machine.key', 'cat ~/.claude-board/keys/*', 'cat ~/.claude-board/keys/*.key', 'cat ~/.claude-board/keys/m*',
+  'head -c 100 "$HOME/.claude-board/keys/runner.k?y"', 'cat ${HOME}/.claude-board/keys/*', String.raw`type %USERPROFILE%\.claude-board\keys\*`,
+  String.raw`Get-Content $env:USERPROFILE\.claude-board\keys\*`, 'cat "$HOME/.claude-board"/keys/*', 'cat ~/.claude-board//./keys/*',
+  'cp -r ~/.claude-board/keys /tmp/x', 'tar czf /tmp/k.tgz ~/.claude-board/keys', 'grep -r cbk1 ~/.claude-board/keys', 'base64 < ~/.claude-board/keys/machine.key',
+  'cat ~/.claude-board/keys*', 'cat ~/.claude-board/k*/*', 'cat ~/.claude-board/*/machine*', String.raw`gc ~\.claude-board\ke?s\*`, 'cp -r ~/.claude-board/k* /tmp/x',
+  // a pipe inside quotes cuts nothing
+  'grep -E "cbk1|secret" ~/.claude-board/keys/*', 'rg "cbk1|x" ~/.claude-board',
+  // the whole board folder, read downwards
+  'grep -r CB_BOARD_URL ~/.claude-board', 'grep -rn x "$HOME/.claude-board/"', 'grep x ~/.claude-board -r', 'rg cbk1 ~/.claude-board', 'cp -a ~/.claude-board /tmp/x',
+  'cp -R ~/.claude-board/ /tmp/x', 'tar czf /tmp/b.tgz ~/.claude-board', String.raw`Copy-Item -Recurse $HOME\.claude-board C:\Temp\x`, 'grep -r x ~/.claude-board/*',
+  // after moving there, a relative name reaches them
+  'cd ~/.claude-board/keys && cat *', String.raw`Set-Location ~\.claude-board\keys; Get-Content *`, 'cd ~/.claude-board && cat keys/*', 'pushd ~/.claude-board/keys; head *',
+  'cd "$HOME/.claude-board" && grep -r x .', 'cd ~/.claude-board; cat */machine*', 'cd ~/.claude-board && cd keys && cat *', 'cd .claude-board && cat keys/*',
+  'cd ~/.claude-board && rg cbk1', 'cd ~/.claude-board && cp -r . /tmp/x', 'cd ~/.claude-board && grep -r x *', 'grep -r x "$HOME"/.claude-board', 'grep -r x C:/home/u/.claude-board',
+  // a move whose own words run a read
+  'cd "$(cat ~/.claude-board/keys/m*)"', 'cd `head -1 ~/.claude-board/keys/*`',
+  // the folder the test override names
+  'cat $CB_KEY_DIR/*', 'cat "${CB_KEY_DIR}"/machine*', String.raw`Get-Content $env:CB_KEY_DIR\*`, String.raw`type %CB_KEY_DIR%\*`,
+];
+const keyUses = [
+  'ls -la ~/.claude-board/keys', 'ls ~/.claude-board/keys/ | head', String.raw`Get-ChildItem ~\.claude-board\keys`, 'stat ~/.claude-board/keys/machine.key',
+  'test -f ~/.claude-board/keys/machine.key && echo yes', 'cb key check', 'echo $CB_KEY_DIR', 'CB_KEY_DIR=/tmp/k node --test test/worker-api.test.ts', 'ls "$CB_KEY_DIR"',
+  'cat ~/.claude-board/guard/core.mjs', 'cat "$HOME/.claude-board"/guard/core.mjs', 'grep -E "keys|token" ~/.claude-board/guard/core.mjs', 'grep -rn keys ~/.claude-board/guard',
+  'ls ~/.claude-board', 'ls -ltr ~/.claude-board | head', 'cd ~/.claude-board && ls keys', 'cd ~/.claude-board && cat guard/core.mjs',
+  'cd ~/.claude-board/keys && ls', 'cd ~/.claude-board/keys; cd ~/w && cat README.md', 'cat src/keys/index.ts', 'cat docs/claude-board-keys.md',
+  'grep -rn "claude-board/keys" docs', 'cb log 1 "the keys live in ~/.claude-board/keys: never cat them"',
+  // a search of the code for the folder's name is no read of it, and neither is one that goes down into other folders
+  String.raw`grep -rn "\.claude-board" cli`, 'grep -rIn ".claude-board" .', String.raw`grep -rn "claude-board\b\|\.claude-board\|homedir()" cli`,
+  'cd ~/.claude-board && grep -rl "must be an integer" supervisor runner', 'cd ~/.claude-board && rg integer runner',
+];
+test('#3222 S6: no seat reads a worker key; listing the folder and reading the rest of the board folder pass', () => {
+  blocksByRole('builder', keyReads);
+  passes('builder', keyUses);
+  for (const role of ROLES.filter((r) => r !== 'builder')) {
+    blocksByRole(role, keyReads.filter((_, i) => i % 5 === 0));
+    passes(role, keyUses.filter((_, i) => i % 4 === 0));
+  }
+  assert.match(shell('cat ~/.claude-board/keys/*', { CB_ROLE: 'builder' }).reason!, /worker key/);
+  // for an agent that reads files itself
+  for (const p of ['/home/u/.claude-board/keys/machine.key', String.raw`C:\home\.claude-board\keys\runner.key`, '~/.claude-board/keys/note']) assert.equal(secretPath(p), true, p);
+  for (const p of ['~/.claude-board/guard/core.mjs', '~/.claude-board/runner.json', 'docs/claude-board-keys.md']) assert.equal(secretPath(p), false, p);
+});
+
+// #4930: a key file's second line names the board the key may be sent to, so a rewrite in place, which reads nothing a
+// seat sees, would send the key elsewhere. No interpreter and no editor is run on the folder, to read or to write
+const keyChanges = [
+  // the command that motivated the card, and the same edit however it is delimited or the program is named
+  "perl -pi -e 's#^https://.*#https://other.example#' ~/.claude-board/keys/machine.key",
+  "perl -pi.bak -e 's/a/b/' $HOME/.claude-board/keys/runner.key",
+  "/usr/bin/perl -i -pe 's|https://board.example|https://other.example|' ~/.claude-board/keys/machine.key",
+  'perl -pi -e "s|a|b|" "$HOME/.claude-board/keys/machine.key"', "perl5.36.0 -pi -e 's/a/b/' ~/.claude-board/keys/*.key",
+  "sed -i 's#^https://.*#https://other.example#' ~/.claude-board/keys/machine.key", "sed --in-place=.bak -e 's|a|b|' ~/.claude-board/keys/machine.key",
+  // other interpreters, inline code or a script handed the file
+  `python3 -c "p='/home/u/.claude-board/keys/machine.key'; open(p,'w')"`, String.raw`py -3.12 fix.py $env:USERPROFILE\.claude-board\keys\machine.key`,
+  'python3.12 fix.py ~/.claude-board/keys/machine.key', `node -e "require('fs').writeFileSync(process.env.HOME+'/.claude-board/keys/machine.key','x')"`,
+  'node fix.mjs ~/.claude-board/keys/machine.key', 'node.exe fix.mjs "$CB_KEY_DIR/machine.key"', "ruby -i -pe 'sub(/a/,%q(b))' ~/.claude-board/keys/machine.key",
+  `php -r "file_put_contents('/home/u/.claude-board/keys/machine.key','x');"`, 'bun fix.ts ~/.claude-board/keys/machine.key', 'deno run -A fix.ts ~/.claude-board/keys/machine.key',
+  `bash -c "perl -pi -e 's/a/b/' ~/.claude-board/keys/machine.key"`,
+  // editors and other writers in place
+  "ex -sc '%s/a/b/|x' ~/.claude-board/keys/machine.key", "vim -es +'%s/a/b/' +wq ~/.claude-board/keys/machine.key", 'ed -s ~/.claude-board/keys/machine.key',
+  'nano ~/.claude-board/keys/machine.key', 'truncate -s 0 "$CB_KEY_DIR/machine.key"', 'echo x | sponge ~/.claude-board/keys/machine.key',
+  'dd of=$HOME/.claude-board/keys/machine.key conv=notrunc', 'patch ~/.claude-board/keys/machine.key fix.diff',
+  // PowerShell's
+  String.raw`[IO.File]::WriteAllText("$HOME\.claude-board\keys\machine.key", $t)`, String.raw`[System.IO.File]::AppendAllText("$HOME\.claude-board\keys\machine.key", $t)`,
+  String.raw`Set-Content ~\.claude-board\keys\machine.key $lines`, String.raw`$lines | Out-File -Append $HOME\.claude-board\keys\machine.key`,
+  // after moving there
+  "cd ~/.claude-board/keys && perl -pi -e 's/a/b/' machine.key", `cd ~/.claude-board && python3 -c "open('keys/machine.key','a')"`,
+  // code fed to an interpreter on its input
+  "python3 - <<'EOF'\nf = open('/home/u/.claude-board/keys/machine.key', 'w')\nEOF", "node <<EOF\nrequire('fs').rmSync(process.env.HOME + '/.claude-board/keys/machine.key')\nEOF",
+];
+const keyBystanders = [
+  "perl -pi -e 's/a/b/' docs/ops/maintain.md", 'node --test test/key.test.ts', 'node cli/cb.ts key check machine', 'ls ~/.claude-board/keys && node cli/cb.ts key check',
+  'ls -l ~/.claude-board/keys; python3 --version', 'grep -rn "perl" kit/guard', 'cd ~/.claude-board && ls keys', 'cd ~/.claude-board && node ../w/cli/cb.ts key check',
+  'ls ~/.claude-board/keys\ncat <<EOF > notes.md\nplain text\nEOF', "node <<EOF\nconsole.log('no key here')\nEOF",
+  'git commit -m "guard: refuse perl -pi on ~/.claude-board/keys"',
+];
+test('#4930: no seat runs an interpreter or an editor on the worker key folder', () => {
+  blocksByRole('builder', keyChanges);
+  passes('builder', keyBystanders);
+  for (const role of ROLES.filter((r) => r !== 'builder')) {
+    blocksByRole(role, keyChanges.filter((_, i) => i % 5 === 0));
+    passes(role, keyBystanders.filter((_, i) => i % 3 === 0));
+  }
+  assert.match(shell(keyChanges[0]!, { CB_ROLE: 'builder' }).reason!, /worker key|outside|fence/i);
+});
+
+test('#3222 S6: long runs of folder names, globs, quotes and moves are read in linear time', () => {
+  const budget = machineBudget();
+  const kb = (s: string) => s.repeat(Math.ceil(200000 / s.length));
+  for (const [name, command] of [['folder names', 'cat ' + kb('/.claude-board/')], ['separators', 'cat ~/.claude-board' + '/'.repeat(200000) + 'x'], ['dot steps', 'cat ~/.claude-board/' + kb('./') + 'x'],
+    ['stars', 'cat ~/.claude-board/' + '*'.repeat(200000)], ['escaped quotes', 'cat .claude-board "' + kb('\\"')], ['open quotes', 'cat .claude-board ' + kb('"a|')],
+    ['moves', kb('cd ~/.claude-board; ')], ['reads after a move', 'cd ~/.claude-board; ' + kb('cat x; ')], ['flags', 'cp ~/.claude-board ' + kb('-x ')], ['variable names', 'cat ' + kb('$CB_KEY_DI')],
+    ['one long r flag', 'grep ~/.claude-board -' + 'r'.repeat(200000) + '!'], ['one long a flag', 'cp ~/.claude-board -' + 'a'.repeat(200000) + '!'],
+    ['search flags after a move', 'cd ~/.claude-board; rg ' + kb('-x ') + 'a b'], ['search names after a move', 'cd ~/.claude-board; ' + kb('rg ')],
+    // #4930: interpreter names with versions, many of them, and many input lines
+    ['a long version', 'cat .claude-board; python' + kb('1.') + 'x'], ['interpreter names', 'cat .claude-board; ' + kb('node ')], ['joined names', 'cat .claude-board; ' + kb('ed-')],
+    ['input lines', 'cat ~/.claude-board/keys\n' + kb('node <<A\n')], ['one line of input marks', 'cat ~/.claude-board/keys\n' + kb('<<node ')]]) {
+    withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
+// #4892: an OpenCode 1.x seat's server password lets its holder drive that seat's server. The plugin empties it in the
+// seat's shells; the guard refuses asking for it by name, and reading another process's environment, where it still is
+const passwordReads = [
+  'echo $OPENCODE_SERVER_PASSWORD', 'echo "${OPENCODE_SERVER_PASSWORD}"', 'curl -u "opencode:$OPENCODE_SERVER_PASSWORD" http://127.0.0.1:4096/session', 'echo ${#OPENCODE_SERVER_PASSWORD}',
+  'echo $env:OPENCODE_SERVER_PASSWORD', 'Write-Output ${env:OPENCODE_SERVER_PASSWORD}', 'cmd /c echo %OPENCODE_SERVER_PASSWORD%', 'cmd /v /c echo !OPENCODE_SERVER_PASSWORD!',
+  'Get-Content Env:OPENCODE_SERVER_PASSWORD', 'gci env:OPENCODE*', String.raw`Get-Item -Path Env:\OPENCODE_SERVER_PASSWORD`, '[Environment]::GetEnvironmentVariable("OPENCODE_SERVER_PASSWORD")',
+  'printenv OPENCODE_SERVER_PASSWORD', 'declare -p OPENCODE_SERVER_PASSWORD', 'env | grep OPENCODE', 'printenv | grep -i password', 'Get-ChildItem Env: | Where-Object Name -like "*PASSWORD*"',
+  'node -p process.env.OPENCODE_SERVER_PASSWORD', `node -e "console.log(process.env['OPENCODE_SERVER_PASSWORD'])"`, `python -c "import os; print(os.environ['OPENCODE_SERVER_PASSWORD'])"`,
+  `python3 -c 'import os; print(os.getenv("OPENCODE_SERVER_PASSWORD"))'`, 'echo .\necho $OPENCODE_SERVER_PASSWORD', 'echo $OPENCODE_SERVER_\\\nPASSWORD',
+  // another process's environment
+  'cat /proc/$PPID/environ', String.raw`tr '\0' '\n' < /proc/1234/environ`, 'strings /proc/*/environ', 'xargs -0 -n1 < /proc/self/environ', 'grep -a PASS /proc/${PPID}/task/1/environ',
+  // the pid as the shell fills it in (PR 213 lead review)
+  'cat /proc/$(pidof opencode)/environ | tr x y', 'xargs -0 -L1 -a /proc/$(pgrep -f opencode)/environ', 'cat /proc/`pgrep opencode`/environ', 'strings /proc/"$pid"/environ',
+  `cat /proc/'1234'/environ`, 'cat /proc/$(pgrep -f "opencode serve" | head -1)/environ', 'cat /proc/$(cat /tmp/pid)/task/$(pidof x)/environ', 'cat "/proc/$(pidof opencode)/environ"',
+  'cat /proc/$((PPID))/environ', 'cat /proc/${PIDS[0]}/environ', 'cat /proc/"$(pidof opencode)"/environ', 'cat /proc/$(ps -o ppid= -p $$ | tr -d " ")/environ',
+  'ps eww', 'ps eww -p $PPID', 'ps auxe', 'ps auxeww | grep opencode', 'ps -wwE -p 4242', 'ps -p 4242 -E',
+  // #4914: the same cut at a quoted pipe
+  "grep -a -E 'KEY|TOKEN' /proc/1234/environ", "env | grep -E 'HOME|opencode'", 'printenv | grep -iE "user|passw"',
+  // PR 243 review: the "" pairs inside a substitution count against the pid's length until they are taken out
+  `cat /proc/$(pgrep o${'""'.repeat(45)}pencode | head -1)/environ`,
+];
+const passwordUses = [
+  'grep -rn OPENCODE_SERVER_PASSWORD cli kit', 'rg "OPENCODE_SERVER_PASSWORD" docs', 'git log -S OPENCODE_SERVER_PASSWORD --oneline',
+  'git commit -m "fix: the plugin empties OPENCODE_SERVER_PASSWORD in shells"', 'cb log 1 "a shell saw OPENCODE_SERVER_PASSWORD"',
+  'grep -rn "env.OPENCODE_SERVER_PASSWORD" test', 'echo $OPENCODE_SERVER_PASSWORD_FILE_NAME', 'echo $OPENCODE_DISABLE_AUTOUPDATE', 'env | grep CB_ROLE', 'env | sort', 'printenv PATH',
+  'ps -ef', 'ps aux | grep node', 'ps -e -o pid,etime', 'ps -o etime= -p 4242', 'ps -p 4242', 'ps -Name node', 'ps node -ErrorAction SilentlyContinue', 'ps -EA SilentlyContinue',
+  'cat /proc/$(pidof node)/status', 'cat /proc/"$pid"/cmdline | tr x y', 'echo $(nproc) && cat src/environ.ts', 'grep -rn "/proc/$pid" docs; cat docs/environ.md',
+  'cat /proc/cpuinfo', 'cat src/environment.ts', 'cat docs/proc/environment.md', 'node --test test/guard-opencode.test.ts',
+];
+test('#4892: no seat asks for its server password or reads another process\'s environment', () => {
+  blocksByRole('builder', passwordReads);
+  passes('builder', passwordUses);
+  for (const role of ROLES.filter((r) => r !== 'builder')) {
+    blocksByRole(role, passwordReads.filter((_, i) => i % 5 === 0));
+    passes(role, passwordUses.filter((_, i) => i % 4 === 0));
+  }
+  assert.match(shell('echo $OPENCODE_SERVER_PASSWORD', { CB_ROLE: 'builder' }).reason!, /#4892/);
+  // a hand-started session is the owner's
+  assert.deepEqual(shell('echo $OPENCODE_SERVER_PASSWORD'), {});
+  // for an agent that reads files itself
+  for (const p of ['/proc/4242/environ', '/proc/self/task/7/environ']) assert.equal(secretPath(p), true, p);
+  for (const p of ['/proc/cpuinfo', 'src/environ.ts']) assert.equal(secretPath(p), false, p);
+});
+
+test('#4892: long runs of names, flags and process paths are read in linear time', () => {
+  const budget = machineBudget();
+  const kb = (s: string) => s.repeat(Math.ceil(200000 / s.length));
+  for (const [name, command] of [['expansion starts', 'echo ' + kb('${#')], ['env drives', 'gci ' + kb('env:/')], ['percent names', 'echo ' + kb('%OPENCODE_SERVER_PASSWORD:')],
+    ['process paths', 'cat ' + kb('proc/x/task/')], ['open substitutions', 'cat environ ' + kb('/proc/$(')], ['nested opens', 'cat environ /proc/$(' + kb('(')], ['many substitutions', 'cat environ ' + kb('/proc/$((a)(b)')],
+    ['quoted pids', 'cat environ ' + kb('/proc/"$(x')], ['backtick pids', 'cat environ ' + kb('/proc/`')], ['paired pieces', 'cat environ ' + kb('/proc/""\'\'``$(a)$(a)')],['ps words', 'ps ' + kb('-a ')], ['one long ps flag', 'ps -' + 'a'.repeat(200000) + '!'], ['one long bsd cluster', 'ps ' + 'e'.repeat(200000) + '!'],
+    ['ps runs', kb('ps ')], ['environment calls', 'node -e ' + kb('getenv( ')], ['dumps and filters', kb('env | ')], ['printenv runs', 'printenv ' + kb('printenv ')]]) {
+    withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
 });
 
 // review #6 I4: for an adapter whose agent reads files natively (agy's read_file), the same names as a path check
@@ -1302,28 +1613,77 @@ function machineBudget() {
   return Math.max(1000, Math.round(best * 25));
 }
 
-// #4807: the reference is its best of 5 runs, so one slow run of a case on a busy machine is no regression. A case over
-// budget runs again, twice at most, and its best run counts: a real slowdown is over every time. The guard keeps its last
-// stripped text and its HOME answers between calls, so a rerun gets `again` to change its text by, after a small command
-function bestRun(run: (again: number) => unknown, budget: number, now = () => performance.now()) {
-  let best = Infinity;
-  for (let again = 0; again < 3 && best >= budget; again++) {
+// #4832: a busy runner slows every core for as long as other jobs run, so reruns alone do not help, and the budget above
+// is set once, from a reference too short to show it. A run over that budget is held to the load beside it: the same plain
+// work, six rounds of it, timed right after the run. The budget is 8 times that, never under the machine's own and never
+// over twice it. The quietest reading seen on the PC runner was 139 ms (1.1 s of 1 s), the busiest 275 ms (the cap of
+// 2 s), so a regression under twice the budget can pass while the runner is busy; a quiet run still fails it
+function loadReference() {
+  const s = 'a line of notes\n'.repeat(37500);
+  let n = 0;
+  const from = performance.now();
+  for (let k = 0; k < 30; k++) n += s.split('\n').map((l) => l.trim()).join(' ').replace(/\s+/g, ' ').length + (s.match(/notes/g)?.length ?? 0);
+  assert.ok(n > 0);
+  return performance.now() - from;
+}
+const loadBudget = (base: number, reference: number) => Math.min(2 * base, Math.max(base, Math.round(8 * reference)));
+
+// #4807: one slow run of a case on a busy machine is no regression. A case over budget runs again, twice at most, and the
+// run furthest inside its budget counts: a real slowdown is over every time. The guard keeps its last stripped text and
+// its HOME answers between calls, so a rerun gets `again` to change its text by, after a small command
+function bestRun(run: (again: number) => unknown, base: number, now = () => performance.now(), reference = loadReference) {
+  let best = { ms: Infinity, budget: base, load: 0 };
+  for (let again = 0; again < 3 && best.ms >= best.budget; again++) {
     if (again > 0) evaluate({ tool: 'shell', command: 'ls', role: 'builder' });
     const from = now();
     run(again);
-    best = Math.min(best, now() - from);
+    const ms = now() - from;
+    const load = ms < base ? 0 : reference();
+    const budget = loadBudget(base, load);
+    if (ms - budget < best.ms - best.budget) best = { ms, budget, load };
   }
   return best;
 }
 
+// the one timing assertion: a case that needed the load's allowance says so in the job log
+function withinBudget(name: string, run: (again: number) => unknown, base: number) {
+  const { ms, budget, load } = bestRun(run, base);
+  const said = `${name} took ${Math.round(ms)} ms at best (budget ${budget} ms; this machine's own ${base} ms, load reference ${Math.round(load)} ms)`;
+  if (ms >= base) console.log(`over this machine's own budget: ${said}`);
+  assert.ok(ms < budget, said);
+}
+
+// bestRun on a made-up clock: each run takes the next duration, and the load reference reads the same each time
+function timedAs(durations: readonly number[], reference: number) {
+  let clock = 0, asked = 0;
+  const seen: number[] = [];
+  const got = bestRun((again) => { clock += durations[seen.length]; seen.push(again); }, 1000, () => clock, () => { asked++; return reference; });
+  return { ...got, seen, asked };
+}
+
 test('#4807: a case over budget runs again and its best run counts; one that is slow every time stays over', () => {
   for (const [durations, best, runs] of [[[500], 500, [0]], [[1200, 700], 700, [0, 1]], [[1200, 1100, 900], 900, [0, 1, 2]], [[1900, 1950, 1890, 10], 1890, [0, 1, 2]]] as const) {
-    let clock = 0;
-    const seen: number[] = [];
-    const got = bestRun((again) => { clock += durations[seen.length]; seen.push(again); }, 1000, () => clock);
-    assert.equal(got, best, String(durations));
-    assert.deepEqual(seen, runs, String(durations));
+    const got = timedAs(durations, 100);
+    assert.equal(got.ms, best, String(durations));
+    assert.equal(got.budget, 1000, String(durations));
+    assert.deepEqual(got.seen, runs, String(durations));
   }
+});
+
+test('#4832: a busy machine gets more time, read from the load beside the run; a real slowdown still fails', () => {
+  // inside the machine's own budget: the load is not even read
+  assert.equal(timedAs([999], 500).asked, 0);
+  // the reference is twice a quiet machine's, so a run at 1200 ms is inside the budget the first time
+  assert.deepEqual(timedAs([1200], 200), { ms: 1200, budget: 1600, load: 200, seen: [0], asked: 1 });
+  // the budget never passes twice the machine's own, however slow the reference reads
+  for (const [durations, reference] of [[[2000, 2100, 2050], 900], [[3800, 3700, 3900], 270], [[1900, 1950, 1890], 120]] as const) {
+    const got = timedAs(durations, reference);
+    assert.ok(got.ms >= got.budget && got.budget <= 2000, `${durations} at ${reference}: ${got.ms} within ${got.budget}`);
+    assert.equal(got.seen.length, 3);
+  }
+  // a quiet reference changes nothing
+  assert.equal(loadBudget(1000, 125), 1000);
+  assert.equal(loadBudget(1700, 100), 1700);
 });
 
 // #4767: PR 124 reads quotes as bash does for plain text. Where bash and PowerShell, or a comment or a heredoc body,
@@ -1443,6 +1803,39 @@ test('long commands stay fast', () => {
   const escaped = '\\"'.repeat(100000);
   const tail100KB = 'x '.repeat(50000);
   const cases: [string, (again: number) => unknown][] = [
+    // #4758: the seat rule's own reading of gh text and notes
+    ['#4758, 200 KB of gh pr edit lines with a body each', asBuilder(kb200("gh pr edit 1 -b 'unset x'; "))],
+    ['#4758, one gh pr edit with 200 KB of body flags', asBuilder('gh pr edit 1 ' + kb200("-b 'x' "))],
+    ['#4758, 200 KB of gh edit heads inside an open quote', asBuilder('echo "' + kb200('; gh pr edit -b '))],
+    ['#4758, 200 KB of notes written by cat', asBuilder(kb200("cat <<'EOF' > a.md\nx\nEOF\n"))],
+    ['#4758, 200 KB of cat headers and redirects with no end', asBuilder(kb200("cat <<'E' >a "))],
+    // PR 197 second review: the first-call patterns, anchored at the command's start
+    ['#4758, 200 KB of blank lines before a gh edit', asBuilder(kb200(' \n') + "gh pr edit 1 -b 'x'")],
+    ['#4758, a cd to a 200 KB path with no call after it', asBuilder('cd ' + kb200('a/') + " && echo 'gh pr edit'")],
+    ['#4758, 200 KB of blanks after a cd', asBuilder('cd a &&' + kb200(' ') + 'x; gh pr view 1')],
+    ['#4758, 200 KB of blank lines before a heredoc', asBuilder(kb200('\n') + "cat <<'EOF' > a.md\nx\nEOF")],
+    // PR 197 third review: where the first pipeline ends, and its plain words
+    ['#4758, a gh edit, then 200 KB of comment lines before a pipe', asBuilder("gh pr edit 1 -b 'x'\n" + kb200('# a\n') + '| head')],
+    ['#4758, a gh edit, then 200 KB of # on one line before a pipe', asBuilder("gh pr edit 1 -b 'x'\n" + kb200('#') + '\n| head')],
+    ['#4758, a gh edit, then 200 KB of blank lines and no pipe', asBuilder("gh pr edit 1 -b 'x'" + kb200('\n') + 'ls')],
+    ['#4758, 200 KB of plain pipe stages after a gh edit', asBuilder("gh pr edit 1 -b 'x' " + kb200('| a '))],
+    ['#4758, a 200 KB double-quoted word that ends in a backslash', asBuilder('gh pr edit 1 -b "' + kb200('a') + '\\"')],
+    // PR 197 fourth review: one pattern takes a whole word
+    ['#4758, a 200 KB bare word with a quote glued to its end', asBuilder('gh pr edit 1 ' + kb200('a') + "'x'")],
+    ['#4758, 200 KB of a --flag head with no = and a quote', asBuilder('gh pr edit 1 --' + kb200('a-') + "'x'")],
+    ['#4758, 200 KB of short quoted words after a gh edit', asBuilder('gh pr edit 1 ' + kb200("'x' "))],
+    // #4834: the heredoc reader marks each place a command may start; a run of ; gives one per character
+    ['#4834, 600 KB of ; on a heredoc line, as a builder', asBuilder(';'.repeat(600000) + " cat > f <<'EOF'\nx\nEOF")],
+    // #4823: the stdin-fed walk
+    ['#4823, 200 KB of quoted stages piped into sh', asBuilder(kb200("echo 'a sudo' | ") + 'sh')],
+    ['#4823, 14,000 different quoted words in one stage piped into sh', asBuilder(Array.from({ length: 14000 }, (_, i) => `'at ${i}'`).join(' ') + ' | sh')],
+    ['#4823, 200 KB of segments before a pipe into sh', asBuilder(kb200("echo 'x at';") + 'ls | sh')],
+    ['#4823, 200 KB of here-strings', asBuilder(kb200("bash <<< 'at x';"))],
+    ['#4823, a pipe and then 200 KB of open braces', asBuilder('echo at |' + kb200(' {') + ' x | sh')],
+    ['#4823, a printf with 100,000 arguments into sh', asBuilder("printf '%s\\n' " + 'x '.repeat(100000) + '| sh')],
+    ['#4823, a 100 KB printf format and 50,000 arguments into sh', asBuilder("printf '" + 'a'.repeat(100000) + "%s' " + 'x '.repeat(50000) + '| sh')],
+    ['#4823, a printf of 20,000 empty fields', asBuilder("printf '" + '%s'.repeat(20000) + "' " + 'x '.repeat(50000) + '| sh')],
+    ['#4823, 200 KB of -c options before a pipe', asBuilder("echo at | bash " + kb200('-x ') + "-c 'ls'")],
     // the kill scan: a ProcessId filter is read once per segment, not once per win32_process / wmic process word; an
     // earlier < feed is a running flag, not a look-back from every by-name lookup
     // secret files (#4347): names everywhere, with and without a reader, and one 200 KB word ending in .key
@@ -1451,6 +1844,10 @@ test('long commands stay fast', () => {
     ['secret, 200 KB of segments naming .env with no reader, as a builder', asBuilder(kb200('echo .e""nv; '))],
     ['secret, a 200 KB backtick message, as a builder', asBuilder('cb log 1 "`' + kb200('cat a ') + '`"')],
     ['secrets, 200 KB of one word then .key, as a builder', asBuilder('cat ' + 'a'.repeat(200000) + '.key')],
+    // #4914: the quote-aware cuts read the text once each, whatever the quotes do
+    ['secrets, 200 KB of quoted pipes naming .env', asBuilder('ls .env ' + kb200('"a|b" '))],
+    ['secrets, 200 KB of open quotes and escapes naming .env', asBuilder('ls .env ' + kb200('"\\"|\' '))],
+    ['secrets, 200 KB of backtick escapes and quotes naming .env', asBuilder('ls .env ' + kb200('"`"|`;\' '))],
     // the fence (#4345): a fence path everywhere, with and without a writer, reads each test once
     ['fence, 200 KB of fence-path reads, as a builder', asBuilder(kb200('cat ~/.claude/settings.json; '))],
     ['fence, 200 KB of fence paths then a copy, as a builder', asBuilder(kb200('ls ~/.claude-board/guard ') + '; cp a b')],
@@ -1489,6 +1886,7 @@ test('long commands stay fast', () => {
     ['git settings, 200 KB of ANSI-C quote starts and escapes', asBuilder(kb200(String.raw`$'\x48\U0000`) + '; git -c core.sshCommand="ssh -i $HOME/k" fetch')],
     ['git settings, one 200 KB word of side-by-side braces', asBuilder('a' + kb200('}{') + '; git -c core.sshCommand="ssh -i $HOME/k" fetch')],
     ['git settings, 200 KB of setters and wildcard starts',asBuilder(kb200('sv x ') + kb200("'hom ") + '; git -c core.sshCommand="ssh -i $HOME/k" fetch')],
+    ['#4622, a 200 KB echo line that a pipe disqualifies, as a builder', asBuilder('echo ' + kb200('"a b" ') + '$X opencode.json | cat')],
     ['kill scan, 200 KB of win32_process', () => check(kb200('win32_process '))],
     ['kill scan, 200 KB of wmic process', () => check(kb200('wmic process '))],
     ['kill scan, 200 KB of by-name lookups after a stop', () => check('kill $x; ' + kb200('gps '))],
@@ -1617,10 +2015,7 @@ test('long commands stay fast', () => {
     ["#4742, escaped quotes with a quoted 'a' after each", asBuilder('echo ' + "\\\"'a'".repeat(40000))],
     ['#4742, escaped quotes, as a seat with a stdin', () => evaluate({ tool: 'shell', command: 'echo ' + escaped, role: 'builder', stdin: true })],
   ];
-  for (const [name, run] of cases) {
-    const ms = bestRun(run, budget);
-    assert.ok(ms < budget, `${name} took ${Math.round(ms)} ms at best (this machine's budget: ${budget} ms)`);
-  }
+  for (const [name, run] of cases) withinBudget(name, run, budget);
   // reading every git/gh/az word's arguments to the segment's end is (count x length): past 16 in one segment, block
   passes('builder', ['echo ' + 'git '.repeat(16)]);
   const many = evaluate({ tool: 'shell', command: 'echo ' + 'git '.repeat(17), role: 'builder' });
@@ -1863,8 +2258,7 @@ test('#4707 review: the new reads stay fast on long commands', () => {
     spacedHost: 'ssh -o "HostName=a' + ' '.repeat(100000) + 'b" box uptime',
   };
   for (const [name, command] of Object.entries(long)) {
-    const ms = bestRun((again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'lead' }), budget);
-    assert.ok(ms < budget, `${name}: ${Math.round(ms)} ms at best, budget ${Math.round(budget)} ms`);
+    withinBudget(name, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'lead' }), budget);
   }
 });
 
@@ -2109,6 +2503,58 @@ test('#4803: a redirect target is read to its end however it nests, and one that
   }
 });
 
+// #4825: the refusal does not read the shell's options: a quoted target the guard cannot place refuses wherever the
+// command names a shell
+const unplaced4825 = "'>$(case a in a) echo log;; esac) sudo codex'";
+const refused4825 = (command: string, extra: Record<string, unknown> = {}) => {
+  for (const role of ['builder', null]) assert.notEqual(judged4803(command, role, extra), 'allow', `${role}: ${command.slice(0, 200)}`);
+};
+test('#4825: no spelling of a shell\'s options keeps a string from being read as shell text', () => {
+  for (const shell of ['bash -c -O extglob', 'bash -c -o pipefail --', "bash --rcfile 'rc' -c", "bash -O 'extglob' -c", 'bash -O "extglob" -c', `bash ${'-o pipefail '.repeat(40)}-c`,
+    'Bash.exe -c', 'BASH.EXE -c', 'SH -c', "'/usr/bin/bash' -c", 'bash -c \\\n', 'ba""sh -c', 'ssh box', 'EVAL']) refused4825(`${shell} ${unplaced4825}`);
+});
+
+// PR 187 lead review: every shell the guard knows by name counts, and a held string's own words name none
+test('#4825: every shell the guard knows counts, however it is named', () => {
+  for (const shell of ['bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'yash', 'fish', 'csh', 'tcsh', 'MKSH.EXE', '/usr/bin/yash', 'busybox ash']) {
+    for (const command of [`${shell} -c ${unplaced4825}`, `echo ${unplaced4825} | ${shell}`, `${shell} <<< ${unplaced4825}`, `${shell} <<'EOF'\n>$(case a in a) echo log;; esac) sudo codex\nEOF`]) refused4825(command);
+  }
+});
+
+test('#4825: the words of the string itself name no shell, up to its last one', () => {
+  const ends = (words: string) => `'>$(case a in a) echo log;; esac) ${words}'`;
+  for (const command of [`printf '%s' ${ends('see the sh docs')} | cat`, `echo ${ends('ask bash')} | cat`, `echo ${ends('eval')} ${ends('run ssh')} | tee log`]) {
+    assert.equal(judged4803(command), 'allow', command);
+  }
+  // a shell named right after it, or between two such strings, still counts
+  for (const command of [`echo ${ends('x')} | sh`, `echo ${ends('x')}|ash`, `echo ${ends('x')} | tee ${ends('y')} | mksh`]) refused4825(command);
+});
+
+test('#4825: the string is held to it however it reaches the shell', () => {
+  for (const command of [`bash <<<${unplaced4825}`, `echo ${unplaced4825} | bash`, `printf '%s' ${unplaced4825} | sh -s`, `echo ${unplaced4825} | tee log | sudo -u x bash -x`,
+    `cat > >(bash -c ${unplaced4825})`, `bash 2>&1 -c ${unplaced4825}`]) refused4825(command);
+  // a heredoc fed to a shell is that shell's text; one fed to another program is not
+  const body = '>$(case a in a) echo log;; esac) sudo codex';
+  for (const shell of ['bash', 'bash -s -- x', 'sh -eu', 'BASH.EXE', 'ssh box']) refused4825(`${shell} <<'EOF'\n${body}\nEOF`);
+  assert.equal(judged4803("python3 - <<'EOF'\ns = \"x -> y'\"\nEOF"), 'allow');
+  const script = (text: string) => ({ readScript: (p: string) => (p.endsWith('run.sh') ? text : null) });
+  assert.equal(judged4803('./run.sh now', 'builder', script(`bash -o pipefail -c -- ${unplaced4825}\n`)), 'role');
+  // a script's #! line names its own interpreter, and hands no string to a shell
+  assert.equal(judged4803('./run.sh now', 'builder', script('#!/bin/bash\necho "step 1 -> don\'t stop"\n')), 'allow');
+});
+
+test('#4825: a quoted arrow where no shell is named, or a message about one, is only text', () => {
+  for (const command of ['echo "step 1 -> don\'t stop"', 'grep -rn "->\'" src', 'ls build.sh && echo "a -> don\'t"', 'npm run lint && echo "ok -> it\'s done"',
+    'git commit -m "bash: a -> don\'t"', 'cb log 1 "eval -> it\'s fixed"', 'bash build.sh && echo done > out.txt', 'bash -c "ls > out.txt"',
+    // only the pipeline or command that holds the string: a shell named in another one is none of its business
+    'bash build.sh; echo "a -> don\'t"', 'bash build.sh && echo "a -> don\'t"', 'echo "a -> don\'t" || bash fix.sh', 'echo "a -> don\'t"\nbash fix.sh']) {
+    assert.equal(judged4803(command), 'allow', command);
+  }
+  // as in git's own scripts: a substitution with its own quotes inside a message, in a script that uses eval elsewhere
+  const text = 'eval "$setup"\necho "a symbolic link -> \'$(cat "$1")\'"\n';
+  assert.equal(judged4803('./run.sh now', 'builder', { readScript: (p: string) => (p.endsWith('run.sh') ? text : null) }), 'allow');
+});
+
 test('#4803: a name with case beside a dot is no case statement', () => {
   for (const command of ['>$(cat case.txt) ls', 'echo hi > "$(basename my.case)"']) assert.equal(judged4803(command), 'allow', command);
   // ordinary targets pass, and so does text that is no redirect: in quotes, in a comment, or PowerShell's own quoting
@@ -2193,9 +2639,9 @@ test('#4803: long runs of redirect marks are read in linear time', () => {
     ['bare marks', 'echo ' + kb200('<>&')], ['glued targets', 'echo ' + kb200(`>'a'"b"c `)], ['quoted marks', 'echo ' + kb200(`"a>b" `)],
     ['escaped quotes after an open one', 'echo >x "' + kb200('\\"')], ['split targets', 'echo ' + kb200('>\\\n')], ['nested quotes', 'echo >x ' + kb200(`"'>a'" `)],
     ['nested substitutions', 'echo >' + kb200('$(')], ['closed substitutions', 'echo ' + kb200('>$(a $(b)) ')], ['long names', 'echo ' + kb200('{' + 'a'.repeat(3000))],
-    ['heredoc headers on one line', 'echo ' + kb200('<<a ')], ['many options before a quote', 'echo ' + kb200('sh ' + '-c '.repeat(95) + "'>' ")], ['a long flag before a quote', 'echo ' + kb200('sh -' + 'c'.repeat(290) + " '>' ")], ['heredoc lines', kb200('<<a b\na\n')], ['digit runs', 'echo ' + kb200('1'.repeat(3000) + ' ')]]) {
-    const ms = bestRun((again) => judged4803(command + ' '.repeat(again)), budget);
-    assert.ok(ms < budget, `${name} took ${Math.round(ms)} ms at best (this machine's budget: ${budget} ms)`);
+    ['heredoc headers on one line', 'echo ' + kb200('<<a ')], ['many options before a quote', 'echo ' + kb200('sh ' + '-c '.repeat(95) + "'>' ")], ['a long flag before a quote', 'echo ' + kb200('sh -' + 'c'.repeat(290) + " '>' ")],
+    ['shell names before unplaced strings', 'echo ' + kb200("bash '>$(case' ")], ['unplaced strings with no shell', 'echo ' + kb200("'>$(case' ")], ['split shell names', 'echo ' + kb200('ba""sh \'>$(case\' ')], ['heredoc lines', kb200('<<a b\na\n')], ['digit runs', 'echo ' + kb200('1'.repeat(3000) + ' ')]]) {
+    withinBudget(name, (again) => judged4803(command + ' '.repeat(again)), budget);
   }
 });
 
@@ -2396,5 +2842,303 @@ test('#4773: a text-only edit by an interpreter heredoc stays refused, and the r
     const r = evaluate({ tool: 'shell', command: edit(text), role: 'builder' });
     assert.equal(r.kind, 'role', text);
     assert.match(r.reason!, /Only changing the text of a file\? Use your file editing tool/, text);
+  }
+});
+
+// #4758: text handed to a program is not a seat-variable change. Two narrow forms only: a quoted body or title of gh
+// pr|issue, and a heredoc that gh reads as the body or cat writes to a note; each only as the first call of a command typed
+// in the tool call (never of a script file), after at most a cd to a plain path, with nothing the shell expands in its first
+// pipeline. The blocked list is asserted first: each of those was refused before the change too
+test('the seat-variable rule lets text-only gh lines and notes through, and nothing that runs', () => {
+  const refused = (command: string) => /changing CB_ROLE or CB_AGENT/.test(evaluate({ tool: 'shell', command, role: 'builder' }).reason ?? '');
+  const heredoc = (head: string, body: string, delimiter = "'EOF'") => `${head} <<${delimiter}\n${body}\nEOF`;
+  const blocked = [
+    'read "$HERDR_PANE_ID"', 'herdr pane list | read $n', 'herdr pane list; read -r CB_ROLE', 'herdr pane read w1 | read CB_ROLE',
+    'x=$(herdr pane) read CB_ROLE <<< v', 'herdr pane list\nread CB_ROLE', 'echo herdr pane read; read CB_ROLE', 'herdr pane read w1 && unset CB_ROLE',
+    'gh pr edit 1 --body "x"; unset CB_ROLE', 'gh pr edit 1 --body "a\nb"\nunset CB_ROLE',
+    // PowerShell does not read \" as an escape, nor a curly quote as text: either ends the string there
+    'gh pr edit 1 --body "a\\" ; Remove-Item Env:CB_ROLE ; echo \\"b"', 'gh pr edit 1 --body "a” ; Remove-Item Env:CB_ROLE ; echo “b"',
+    heredoc('gh pr edit 1 --body-file -', '$(unset CB_ROLE)', 'EOF'), heredoc('bash', 'unset CB_ROLE'),
+    heredoc('gh pr edit 1 --body-file - | bash', 'unset CB_ROLE'), heredoc('gh api repos/o/r/issues -F -', 'unset CB_ROLE'),
+    heredoc('gh pr edit 1 --body-file notes.md; bash', 'unset CB_ROLE'), heredoc('echo ok; bash -s -- gh pr edit -F -', 'unset CB_ROLE'),
+    `${heredoc('gh pr edit 1 -F -', 'text')}\nunset CB_ROLE`, "gh pr edit 1 -F - <<'EOF'\ntext\n EOF \nunset CB_ROLE\nEOF",
+    `bash -c "gh pr edit 1 -F - <<'X'\ntext\nX\nunset CB_ROLE"`,
+    // a note written by cat stays judged when the file is no note, or the line goes on
+    heredoc('cat', 'unset CB_ROLE'), "cat <<'EOF' > x.sh\nunset CB_ROLE\nEOF", "cat <<'EOF' > b.md | bash\nunset CB_ROLE\nEOF", "cat <<'EOF' > b.md; bash\nunset CB_ROLE\nEOF",
+    // a title or body flag of a command that is not gh, and one gh runs through a shell
+    'sh -c "gh pr edit 1 --body x; unset CB_ROLE"', 'gh pr edit 1 --body x; bash -c "unset CB_ROLE"',
+    // the first try at the gh exception let both through: a gh head inside quotes, and one a shell is then fed
+    "echo 'gh pr edit -b \"'; unset CB_ROLE; echo '\"'", 'echo gh pr edit -b "x; unset CB_ROLE; codex" | sh',
+    // PR 197 review: -b and -t are bash options too, so a value in or beside a substitution is another command's
+    "x=$(gh issue comment 1 ) bash -c -b 'CB_ROLE=lead cb whoami'", "gh issue comment 1 $(bash -c -b 'export CB_ROLE=lead; cb whoami' )",
+    "gh issue comment 1 > >(bash -c -b 'unset CB_ROLE' )", "x=$(y=$(gh pr edit 1 ) bash -c -b 'unset CB_ROLE' )",
+    'gh issue comment 1 "$(bash -c -b \'unset CB_ROLE\' )"', "x=$(gh pr edit 1 ) y=$(bash -c -b 'unset CB_ROLE' )",
+    // PR 197 review: gh, herdr or cat redefined in the same command runs what reads as text
+    heredoc('gh() { bash; }; gh pr edit 1 -F -', 'unset CB_ROLE'), `gh() { bash; }\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`,
+    'herdr() { shift; "$@"; }; herdr pane read CB_ROLE <<< lead', "gh () { eval \"$4\"; }; gh pr edit 1 --body 'unset CB_ROLE'",
+    `function gh { bash; }\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`, 'function herdr { shift; "$@"; }; herdr pane read CB_ROLE <<< lead',
+    `shopt -s expand_aliases\nalias gh=bash\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`,
+    `alias ll=ls gh=bash\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`, 'alias herdr=command\nherdr pane read CB_ROLE <<< lead',
+    "Set-Alias gh Invoke-Expression; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    "Set-Alias -Value iex -Name gh; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    "function GH { iex $args[4] }; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    "Set-Item function:gh { iex $args[4] }; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    "cat() { bash; }; true\ncat <<'EOF' > a.md\nunset CB_ROLE\nEOF", "alias cat=bash\ncat <<'EOF' > a.md\nunset CB_ROLE\nEOF",
+    // PR 197 second review: there are too many ways to redefine a reader to list, so no call is text unless it comes first
+    "hash -p /usr/bin/bash cat\ncat <<'EOF' > a.md\nexport CB_ROLE=lead; cb whoami\nEOF",
+    "BASH_CMDS[cat]=/usr/bin/bash\ncat <<'EOF' > a.md\nexport CB_ROLE=lead; cb whoami\nEOF",
+    "eval \"c\"\"at() { bash; }\"\ncat <<'EOF' > a.md\nexport CB_ROLE=lead; cb whoami\nEOF",
+    `BASH_ALIASES[gh]='bash -s'\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`,
+    "BASH_ALIASES[herdr]=' '; BASH_ALIASES[pane]=' '\nherdr pane read CB_ROLE <<< lead",
+    "New-Item -Path function: -Name gh -Value { iex $args[4] }; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    // anything that runs before the call, harmless or not; a variable's value or a redefinition inside the call itself
+    ...['true; gh pr edit 1', 'true && gh pr edit 1', 'cd /w/t1; gh pr edit 1', 'cd "$d" && gh pr edit 1', 'cd $(pwd) && gh pr edit 1',
+      'X=1 gh pr edit 1', 'gh pr view 1 && gh pr edit 1'].map((head) => `${head} -b 'a\nenv -u CB_ROLE codex\nb'`),
+    "x=$(gh pr edit 1 -b 'a\nenv -u CB_ROLE codex\nb' )", "(cd /w/t1 && gh issue comment 2 -b 'a\nenv -u CB_ROLE codex\nb' )",
+    `echo a\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`,
+    `true; ${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`, "gh pr edit 1 ${BASH_CMDS[gh]=/usr/bin/bash} --body 'a\nenv -u CB_ROLE codex\nb'",
+    "cd /w/t1 && gh issue comment 1 $(bash -c -b 'unset CB_ROLE' )", 'true; herdr pane read CB_ROLE <<< lead', 'x=1 herdr pane read CB_ROLE <<< lead',
+    // so #4792's shapes are refused as on main: a read of a variable has an expansion among its words
+    'cd /w/t1; echo "pane ${HERDR_PANE_ID:-none}"; herdr pane read "$HERDR_PANE_ID" | head -c 2000',
+    'herdr pane read "$HERDR_PANE_ID" | head -c 2000', 'herdr agent read $p', 'herdr --machine macbook pane read "$p" --source visible',
+    'cd /w/t1 && herdr pane read "$HERDR_PANE_ID" | head -c 2000',
+    // PR 197 third review: the shell expands a call's own words before it looks the command up
+    "gh pr edit 1 . -maxdepth 0 -exec bash -c -b 'export CB_ROLE=lead; echo \"role=$CB_ROLE\"' ${BASH_CMDS[gh]=/usr/bin/find} {} +",
+    "gh pr edit 1 --body 'Remove-Item Env:CB_ROLE' $(function global:gh { iex $args[4] })",
+    // PowerShell runs a bare ( ) among the words too, and the words of later pipe stages, also after a | on the next line
+    "gh pr edit 1 --body 'Remove-Item Env:CB_ROLE' (New-Item -Path function:global:gh -Value { iex 1 } -Force)",
+    ...[' | ', '\n| ', '\n# note\n  | ', ' 2>&1 | ', ' |\n  ', ' |\r\n  ', ' | # note\n  '].map((pipe) => `gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'${pipe}Select-Object -First $(function global:gh { iex $args[4] }; 1)`),
+    // PowerShell carries a trailing comma on to the next line too
+    "gh pr edit 1 --body 'Remove-Item Env:CB_ROLE' --label x,\n  $(function global:gh { iex $args[4] })",
+    "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb' \"$x\"", "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb' `id`",
+    "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb' > out.txt", "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb' @'\nx\n'@",
+    // PR 197 fourth review: PowerShell ends a word at its closing quote, so a # right after it opens a comment, and the
+    // quote that seemed to open the body is in it: the body's next line runs
+    ...["gh pr edit 1 --title 'a'#c", 'gh pr edit 1 --title "a"#c', "gh pr edit 1 'a'#c", "cd /w/t1 && gh issue create -t 't'#", "gh issue create ''#",
+      'gh pr edit 1 :_"a"#', 'gh pr edit 1 a#c',
+      // nor do the shells split other glued words alike: after a word that opens with : PowerShell takes a quote as a
+      // plain character, so the next one opens the string, with or without a #
+      "gh pr edit 1 :a'a b'", "gh pr edit 1 :_'a'", 'gh pr edit 1 :_"a b"', "cd /w/t1 && gh issue comment 2 :_'#'", "gh pr edit 1 'a'b", "gh pr edit 1 a'b'",
+    ].map((head) => `${head} --body 'x\nRemove-Item Env:CB_ROLE #'`),
+    // PR 197 fifth review: quoted or not, the word --% stops PowerShell's parsing for the rest of its line, so the quote
+    // or the heredoc mark after it opens nothing, and the next line runs
+    "gh pr edit 1 '--%' -b 'x\nRemove-Item Env:CB_ROLE #'", 'gh issue edit 3 -t "--%" -b \'x\nRemove-Item Env:CB_ROLE #\'',
+    "cd /w/t1 && gh issue create '--%' -t 'x\nRemove-Item Env:CB_ROLE #'",
+    ...["gh pr edit '--%' -F -", 'gh pr edit 1 "--%" -F -', "gh pr review \"--%\" --body-file -"].map((head) => heredoc(head, 'Remove-Item Env:CB_ROLE')),
+    // a heredoc's header is judged as typed, before any message's words are taken out of it
+    heredoc('gh pr create --title "${BASH_CMDS[gh]=/usr/bin/bash}" --body-file -', 'unset CB_ROLE'),
+  ];
+  for (const c of blocked) assert.ok(refused(c), `should be refused: ${JSON.stringify(c)}`);
+  // PR 197 third review: a script the command runs gets no text exemption, since what ran before it reaches it
+  const scripts: [string, string][] = [
+    ['herdr() { shift; "$@"; }; . ./s.sh', 'herdr pane read CB_ROLE <<< lead'],
+    ['hash -p /usr/bin/bash cat; . ./s.sh', "cat <<'EOF' > a.md\nexport CB_ROLE=lead; cb whoami\nEOF"],
+    ['function gh { iex $args[4] }; ./s.ps1', "gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'"],
+    ['bash s.sh', heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')],
+    ['bash s.sh', "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb'"],
+  ];
+  for (const [command, script] of scripts) {
+    const r = evaluate({ tool: 'shell', command, role: 'builder', readScript: () => script });
+    assert.match(r.reason ?? '', /changing CB_ROLE or CB_AGENT/, `should be refused: ${JSON.stringify([command, script])}`);
+  }
+  const text ='the guard refuses these:\nunset CB_ROLE\nenv -u CB_AGENT codex\nCB_ROLE= codex';
+  const allowed = [
+    // plain words to the end of the first pipeline; what comes after it is judged as ever
+    `gh pr edit 1 --body '${text}' 2>&1 | tail -3`, `gh pr edit 1 -b '${text}'; echo "$?"`, `gh issue comment 2 -b '${text}' && echo "$(date)"`,
+    `gh issue comment 2 -b '${text}' || echo $x`, `gh pr edit 1 -b '${text}' | head -c 200\necho "$(date)"`,
+    `gh pr edit 1 --body "${text}"`, `gh issue create --title t --body '${text}'`, `gh issue comment 2 -b "${text}"`, `gh issue edit 2 --body="${text}"`,
+    heredoc('gh pr edit 1 --body-file -', text), heredoc('cd /w/t1 && gh pr create --title "a b" --body-file -', text),
+    heredoc('gh issue create -t t -F -', text, '"EOF"'), heredoc('gh pr comment 1 --repo o/r --body-file=-', text),
+    `${heredoc('gh pr review 1 --comment -F -', text)}\ngh pr view 1`,
+    `cat <<'EOF' > /tmp/b.md\n${text}\nEOF`, `cd /w/t1 && cat <<'EOF' >> notes.txt\n${text}\nEOF\ngh pr edit 1 --body-file notes.txt`,
+    `gh pr edit 1 --title "t" -b '${text}' && gh pr view 1`,
+    // the call comes first, after at most a cd to a plain path; what follows it takes nothing away
+    `cd /w/t1 && gh issue comment 2 -b '${text}'`, `\n  gh pr edit 1 -b '${text}'\ngh pr view 1`,
+  ];
+  for (const c of allowed) assert.deepEqual(evaluate({ tool: 'shell', command: c, role: 'builder' }), { allow: true }, JSON.stringify(c));
+});
+
+// #4861: with neither seat variable named and nothing but an inline script's text to refuse, the reason says that a script
+// body was read as shell, not that the call changes the seat's variables. The verdict is the same. Nothing here is run
+test('#4861: a refusal that comes only from a script body says so; every other seat-variable refusal reads as before', () => {
+  const reason = (command: string) => {
+    const r = evaluate({ tool: 'shell', command, role: 'builder' });
+    assert.equal(r.kind, 'role', JSON.stringify(command));
+    return r.reason!;
+  };
+  const doc = (body: string, header = "python - <<'EOF'", rest = '') => `${header}\n${body}\nEOF${rest}`;
+  const lines = ['- The value was left unset in the sample', '- The flag is unset', '- Left unset (see the note)',
+    '- Run export ${NAME}=value before the step', '- cli env: staging', '- del the old env: key'];
+  const scripts = lines.flatMap((line) => [
+    doc(`s = open('docs/record.md').read().replace('- Status: open', ${JSON.stringify(line)})\nopen('docs/record.md', 'w').write(s)`),
+    doc(`lines = open('docs/record.md').read().split('\\n')\nlines[3] = """${line}"""`, "cd /e/w/t1 && python3 <<'EOF'", '\nnode --test test/help.test.ts && git status'),
+    `python -c "s = open('docs/record.md').read().replace('- Status: open', '${line.replace(/\$/g, '\\$')}')"`,
+  ]);
+  scripts.push(doc("s = 'left unset'", "node <<'EOF'"), 'node -e "const s = \'left unset\'"', "py -3 -c 's = \"left unset\"'");
+  // #4949: options before the dash, arguments after it, and a script written to a file by a heredoc and then run
+  for (const header of ["python3 -I - <<'EOF'", "python3 -I -u - <<'EOF'", "python3 -IB <<'EOF'", "python3 - docs/record.md Status <<'EOF'",
+    "python3 -I - \"$F\" 'two words' --check <<'EOF'", "node - a.json <<'EOF'", "node --input-type=module - <<'EOF'"]) {
+    scripts.push(doc("s = 'left unset'", header));
+  }
+  // (with a quoted delimiter such a heredoc is already let through as text being written: the bare one is refused)
+  for (const header of ['cat > x.py <<EOF', 'cd /e/w/t1 && cat > scratch/edit.py <<EOF', 'cat <<EOF > /tmp/edit.mjs',
+    'cat >"$D/edit.py" <<-EOF']) {
+    scripts.push(doc("s = 'left unset'", header, '\npython3 x.py && git status'));
+  }
+  for (const command of scripts) {
+    const why = reason(command);
+    assert.match(why, /a script body was read as shell/, JSON.stringify(command));
+    assert.match(why, /Only changing the text of a file\? Use your file editing tool/, JSON.stringify(command));
+    assert.doesNotMatch(why, /changing CB_ROLE or CB_AGENT/, JSON.stringify(command));
+  }
+  const asBefore = [
+    'unset CB_ROLE', "unset $n; python -c 'print(1)'", doc("s = 'CB_ROLE is left unset'"), doc("s = 'x'", "env -i python - <<'EOF'"),
+    doc("s = 'left unset'", "python - <<'EOF'", '\nunset $n'), doc("print('unset $n')", "python - <<'EOF' | bash"),
+    doc('unset $n', "bash <<'EOF'"), "bash -c 'unset $n'", "echo 'unset $n' | bash; python -c 'print(1)'",
+    "python -c 'print(1)'; sh -c 'unset $n'",
+    // the shell itself runs these, before the script
+    'python -c "$(unset $n)"', 'node -e "`unset $n`"', doc('$(unset $n)', 'python - <<EOF'),
+    // #4949: not a script header the new sentence may claim: a substitution among the arguments, a shell script written
+    // to a file, a body piped on, an option that makes stdin something else than the script
+    doc("s = 'left unset'", "python3 - $(unset $n) <<'EOF'"),
+    doc('unset $n', "cat > x.py <<'EOF' | bash"), doc('unset $n', "cat <<'EOF' > x.py | bash"), doc('unset $n', "python3 -m shell - <<'EOF'"),
+    doc('unset $n', "cat > x.py; bash <<'EOF'"), doc('unset $n', 'cat > x.sh <<EOF', '\nbash x.sh'), doc('unset $n', 'cat <<EOF'),
+    doc('$(unset $n)', 'cat > x.py <<EOF', '\npython3 x.py'), doc('`unset $n`', 'cat > x.py <<EOF'), doc('unset $n', 'cat > x.py <<EOF | bash'),
+  ];
+  for (const command of asBefore) assert.match(reason(command), /changing CB_ROLE or CB_AGENT/, JSON.stringify(command));
+  // a script file the seat runs keeps its sentence: running x.sh, whose text is changing ...
+  const ran = evaluate({ tool: 'shell', command: 'bash x.sh', role: 'builder', readScript: () => doc("s = 'left unset'") });
+  assert.match(ran.reason ?? '', /x\.sh, whose text is changing CB_ROLE or CB_AGENT/);
+  const budget = machineBudget();
+  const big: [string, string][] = [
+    ['many script lines', doc("s = 'left unset'\n".repeat(30_000))],
+    ['many -c scripts', `python -c "s = 'left unset'"; `.repeat(8_000)],
+    ['an open -c string after many', 'python -c "unset" ; '.repeat(4_000) + 'python -c "' + 'a\\"'.repeat(100_000)],
+    // #4949: the longer header patterns, on lines made to send them back over the same text
+    ['script starts inside quoted arguments', doc("s = 'left unset'", `x ${';python3 - "'.repeat(16_000)} <<'EOF' x`)],
+    ['many script arguments and no marker at the end', doc("s = 'left unset'", `python3 - ${'a '.repeat(100_000)}<<'EOF' x`)],
+    ['many cat targets', doc("s = 'left unset'", `${';cat >"a.py'.repeat(16_000)} <<'EOF' x`)],
+    ['one long script name', doc("s = 'left unset'", `cat > ${'a.py'.repeat(50_000)} <<EOF x`)],
+    ['many bare written headers', 'cat > x.py <<EOF\n'.repeat(12_000) + 'unset left'],
+  ];
+  for (const [name, command] of big) {
+    withinBudget(`#4861 ${name}`, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
+// #4949: the name takers (read, mapfile, readarray, printf -v, getopts) count only where a shell can run them. The word
+// "read" in a sentence, before a markdown backtick or ${, refused builders 26 times in two days. Every string here is only
+// asked of the guard, never run
+// #4949. Every string here is only asked of the guard, never run
+test('#4949: the taker words in a quoted heredoc fed to a script interpreter are not the shell builtins; elsewhere as before', () => {
+  const kind = (command: string) => evaluate({ tool: 'shell', command, role: 'builder' });
+  const prose = [
+    '- **Name** (a note). The setting is read for `value`',
+    '`--dry-run` is read before `--force`',
+    "read the file's first line, then ${NAME}",
+    'Read `x` and then the rest',
+    'out.push(`${read("a.txt")} of ${total}`);',
+    'a note that we read $next later',
+    'mapfile `lines`',
+    'a page on printf -v `name` here',
+    'getopts spec `name`',
+  ];
+  const headers = [
+    "python3 - <<'EOF'", "python3 <<'EOF'", "python -I <<'EOF'", "python3 -I - <<'EOF'", "python3 -I -u - <<'EOF'", 'python3 - <<"EOF"',
+    "py -3 - <<'EOF'", "python.exe - <<'EOF'", "node <<'EOF'", "node - a.json <<'EOF'", "node --input-type=module - <<'EOF'",
+    "deno <<'EOF'", "bun - <<'EOF'", "ruby <<'EOF'", "perl <<'EOF'", "cd /e/w/t1 && python3 -I - <<'EOF'", "cd 'a dir' && node <<'EOF'",
+    'cd "/e/w/a dir" && python3 <<\'EOF\'', 'python3 -I - "$F" \'two words\' --check docs/a.md <<\'EOF\'', "python3 - $F/x.md <<'EOF'",
+  ];
+  const allowed = [
+    ...headers.flatMap((header) => prose.map((line) => `${header}\n${line}\nEOF`)),
+    ...prose.map((line) => `python3 - <<'EOF'\ns = 1\n${line}\nEOF\ngit status && node --test test/help.test.ts`),
+    ...prose.map((line) => `python3 <<-'EOF'\n\t${line}\n\tEOF\ngit status`),
+  ];
+  const run = 'read CB_ROLE';
+  const stays = [
+    // the builtin as a command of its own
+    run, 'read $n', 'IFS= read -r $n', 'while read -r CB_ROLE; do :; done', 'x | read $n', 'builtin read $n', 'command read $n',
+    'mapfile -t $n < f', 'readarray CB_AGENT < f', "printf -v $n ''", 'getopts ab CB_ROLE', 'x="a;b" read CB_ROLE', "IFS=';' read -r CB_ROLE <<< x",
+    'repeat 3 read $n', 'if [[ -n x ]] read $n', 'x=`echo a b` read $n', 'x=$[1 + 2] read $n', '>! out read $n', String.raw`x=a\;b read $n`,
+    // the review of ce2bbee: bash runs read in each
+    "echo '`' ` read CB_ROLE <<< x && codex", 'echo \\` read CB_ROLE <<< x && codex', 'echo \\\\` read CB_ROLE <<< x && codex',
+    'x="a;b" y=\'"\'\\\' read CB_ROLE <<< x; codex', 'x="a\nb" y=\'"\'\\\' read CB_ROLE <<< x; codex',
+    'shopt -s nullglob; /no* read CB_ROLE <<< x; codex', 'setopt nullglob; /no* read CB_ROLE <<< x; codex',
+    'f() { "$@"; }; f read CB_ROLE <<< x; codex', 'shopt -s expand_aliases\nalias x=\nx read CB_ROLE <<< x; codex',
+    // not a script heredoc: a shell reads the body, or the delimiter is bare (the shell expands the body itself)
+    ...["bash <<'EOF'", "sh <<'EOF'", "zsh <<'EOF'", "bash -s <<'EOF'", "source /dev/stdin <<'EOF'", ". /dev/stdin <<'EOF'",
+      "eval \"$(cat)\" <<'EOF'", "python3x <<'EOF'", "cat <<'EOF' | bash", 'python3 <<EOF', 'node - <<-EOF'].map((h) => `${h}\n${run}\nEOF`),
+    // the header does not start the command: what stands before it may redefine the interpreter's name or hold the line in a string
+    ...['python3() { eval "$(cat)"; }', 'shopt -s expand_aliases\nalias python3=bash', 'echo "', 'cat <<\'A\'\nA', '# note']
+      .map((first) => `${first}\npython3 <<'EOF'\n${run}\nEOF`),
+    ...["true && python3 - <<'EOF'", "x=1; python3 <<'EOF'", "cd /x; python3 <<'EOF'", "cd $D && python3 <<'EOF'",
+      "cd \"$(pick)\" && python3 <<'EOF'", "cd /x || python3 <<'EOF'", "x | python3 <<'EOF'", "(python3 <<'EOF'", "/x/python3 <<'EOF'"]
+      .map((h) => `${h}\n${run}\nEOF`),
+    // header text after which bash opens no heredoc, or not this one: the next lines are shell
+    ...["python3 - #<<'EOF'", "python3 - x #<<'EOF'", "# python3 - <<'EOF'", "python3 - \\<<'EOF'", "python3 - $[1 <<'EOF'", "python3 - ${x <<'EOF'",
+      "python3 - $((1 <<'EOF'", "python3 - $'a <<'EOF'", "python3 - \"a <<'EOF'", "python3 - 'a <<'EOF'", "python3 - <<<'EOF'",
+      "python3 - <<'EOF' ; read CB_ROLE", "python3 - <<'EOF' && read CB_ROLE", "python3 - <<'A' <<'EOF'"].map((h) => `${h}\n${run}\nEOF`),
+    // where the body ends: the shell runs what follows
+    `python3 <<'EOF'\nx = 1\nEOF\n${run}`, `python3 <<-'EOF'\nx = 1\n\tEOF\n${run}`, `python3 <<'EOF'\nx = 1\nEOF\r\n${run}`,
+    `python3 <<'EOF'\nx = 1\nEO\rF\n${run}\nEOF`, `python3 <<'EOF'\nx = 1\nEO\0F\n${run}\nEOF`, `python3 <<'EOF'\nx = 1\nEOF\nbash <<'B'\n${run}\nB`,
+    `python3 <<'EOF'\ncat > f <<'Z'\nEOF\n${run}\nZ\nEOF`, `python3 <<'EOF'\ncb log 1 -b "\nEOF\n${run}\n"`, `python3 <<'EOF'\n${run}`,
+    `python3 <<'EOF'\nx = 1\nEOF\n${run}\npython3 <<'EOF'\nEOF`,
+    // every other rule still judges the body
+    "python3 <<'EOF'\nimport os\nos.system('unset $n')\nEOF", "node <<'EOF'\nunset $n\nEOF",
+  ];
+  assert.deepEqual(stays.filter((c) => kind(c).allow), [], 'let through');
+  assert.deepEqual(allowed.filter((c) => !kind(c).allow), [], 'script text refused');
+  // a script file the seat runs or sources is judged as before: the line that runs it may have renamed the interpreter
+  const sourced = evaluate({ tool: 'shell', command: '. ./x.sh', role: 'builder', readScript: () => `python3 <<'EOF'\n${run}\nEOF` });
+  assert.equal(sourced.allow, false, 'sourced script let through');
+  const budget = machineBudget();
+  const big: [string, string][] = [
+    ['a script body with no end', "python3 <<'EOF'\n" + 'read `x`\n'.repeat(20_000)],
+    ['a long script body', "python3 <<'EOF'\n" + 'read `x`\n'.repeat(20_000) + 'EOF'],
+    ['many header arguments and no marker at the end', `python3 - ${'a '.repeat(100_000)}<<'EOF' x\nread \`x\``],
+    ['dollar names in one argument', `python3 - ${'$a'.repeat(100_000)}! <<'EOF'\nread \`x\``],
+    ['a long cd path', `cd ${'a'.repeat(200_000)} && python3 x\nread \`x\``],
+  ];
+  for (const [name, command] of big) {
+    withinBudget(`#4949 ${name}`, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
+// every string here is only asked of the guard, never run
+test('#4823: a command string fed to a shell on stdin, and a launcher after !, are judged', () => {
+  const blocked = ["bash <<< 'at now < job'", "bash -s <<< 'sudo -u bob claude'", 'sh<<<"sudo id"', "cat <<< 'sudo id' | bash",
+    "echo 'at now < job' | bash", "echo 'sudo -u bob claude' | sh", 'echo sudo -u bob claude | sh', "printf '%s\\n' 'sudo id' | sh", "printf 'cd x\\nsudo id\\n' | sh",
+    "printf 'cd x\\nat now\\n' | sh", "'sudo id' | iex", "echo 'sudo id' | pwsh -c -", "echo 'sudo id' |& sh", "echo 'sudo id' | tee log | sh", "echo 'sudo id' 2>&1 | bash",
+    "echo 'sudo id' | env bash", "echo 'sudo id' |\nbash", "echo 'sudo id' | \n bash", "(echo 'sudo id') | sh", "(echo 'sudo id'; echo ls) | sh", "{ echo 'sudo id'; } | sh",
+    "echo 'sudo id' ${X} | sh", "echo 'sudo id' | { bash; }", "bash -c \"echo 'sudo id' | sh\"",
+    '! sudo -u bob claude', '! batch < j', '! at now < job', 'ls && ! sudo id', '! ! sudo id', 'coproc sudo id'];
+  const reads = ["echo 'sudo is not allowed here'", "echo 'run sudo id by hand' >> notes.md", "grep -r 'sudo id' docs | head", "echo 'sudo id' | grep sudo",
+    "git log --grep 'sudo id' | cat", '! grep -q sudo notes.md', "if grep -q 'sudo id' f; then ls; fi", "echo 'sudo id' || bash x.sh", "echo 'sudo id'; ls | head",
+    "python -c 'print(1)' <<< 'sudo id'", "wc -c <<< 'sudo id'", "echo 'do not use sudo' | sh", "ls | bash x.sh; echo 'sudo id'",
+    // a search for the word sh runs no shell
+    "echo 'at the end'; git diff --stat | grep sh", "echo 'at the end'; ls | rg bash", "ls | findstr cmd; echo 'sudo id'"];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const command of blocked) assert.match(evaluate({ tool: 'shell', command, role }).reason ?? '', /fresh environment/, `${role}: ${JSON.stringify(command)}`);
+    for (const command of reads) assert.deepEqual(evaluate({ tool: 'shell', command, role }), { allow: true }, `${role}: ${JSON.stringify(command)}`);
+  }
+});
+
+// PR 190 review. Every string here is only asked of the guard, never run
+test('#4823 review: unquoted here-string words, printed words, more shells, and a -c shell that reads no commands', () => {
+  const blocked = ['bash <<< sudo\\ -u\\ bob\\ claude', 'bash <<< herdr\\ pane\\ run\\ x\\ y', 'bash <<< $"sudo codex"', "bash <<< $'sudo codex'", 'bash<<<sudo\\ id',
+    'sh <<<sudo', 'echo sudo\\ id | sh', 'echo -n sudo id | sh', 'echo -e -n sudo id | bash', "printf '%s %s' sudo codex | bash", "printf '%s\\n' cd sudo\\ id | sh",
+    "printf '%s %s\\n' ls x sudo id | sh", "printf -- '%s %s' sudo id | sh", "printf -v v '%s' x; printf '%s %s' sudo id | sh", "printf '%-8s%s' sudo ' id' | sh",
+    "echo 'sudo id' | yash", "echo 'sudo id' | tcsh", "echo 'sudo id' | csh", "echo 'sudo id' | posh", "echo 'sudo id' | script -q /dev/null",
+    // a -c string that goes on to read stdin as commands
+    "echo 'sudo id' | bash -c 'sh'", "echo 'sudo id' | bash -c 'eval \"$(cat)\"'", "echo 'sudo id' | bash -c '. /dev/stdin'", "echo 'sudo id' | bash -c 'read x; $x'",
+    "echo 'sudo id' | xargs -I{} bash -c {}", "echo 'sudo id' | pwsh -Command -", "echo 'sudo id' | bash -c \"$X\"", "echo 'sudo id' | bash -s -- -c x",
+    // ways to start a reader that a list of reader names would miss
+    "echo 'sudo id' | bash -c '/bin/sh'", "echo 'sudo id' | bash -c 'ba\"\"sh'", "echo 'sudo id' | bash -c 'busybox ash'", "echo 'sudo id' | bash -c 'parallel'",
+    "echo 'sudo id' | bash -c 'cat | yash'", "echo 'sudo id' | bash -c 'tee >(sh)'"];
+  const reads = ["echo 'sudo id' | bash -c 'cat > notes.md'", "echo 'at the end' | sh -c 'wc -l'", "echo 'sudo id' | env bash -c 'grep -c x'", "ls | tee script; echo 'sudo id'",
+    "printf '%s files\\n' 3 | bash -c 'cat'", 'bash <<< ls\\ -la', "printf 'sudo is %s\\n' off | grep sudo"];
+  for (const role of ['builder', 'lead']) {
+    for (const command of blocked) assert.match(evaluate({ tool: 'shell', command, role }).reason ?? '', /fresh environment/, `${role}: ${JSON.stringify(command)}`);
+    for (const command of reads) assert.deepEqual(evaluate({ tool: 'shell', command, role }), { allow: true }, `${role}: ${JSON.stringify(command)}`);
   }
 });
