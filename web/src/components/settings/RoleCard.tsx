@@ -42,7 +42,7 @@ export function ModelField({ agent, value, onChange, label, options, list, blank
       )}
       {typed && (
         <Input aria-label={list ? `${label}, typed` : label} value={value} onChange={(e) => onChange(e.target.value.trim())} spellCheck={false}
-          placeholder={blank ?? (agent === 'opencode' ? 'provider/model' : 'model name')} className="h-8 w-48 font-mono text-xs" />
+          placeholder={blank ?? (agent === 'opencode' || agent === 'pi' ? 'provider/model' : 'model name')} className="h-8 w-48 font-mono text-xs" />
       )}
       {used.length > 0 && (
         <span className="inline-flex flex-wrap gap-1" aria-label={`Models already used for ${label}`}>
@@ -247,7 +247,7 @@ export function RoleCard({ role, squad, options, seats, supervised, problems, ed
             <ModelField key={`${agent}-${spec.machine}`} agent={agent} list={models} value={spec.model ?? ''} onChange={(m) => edit((s) => patchRole(s, role, { model: m }, defaults))} label={`Model for ${name}`} options={options} />
             <EffortField agent={agent} model={spec.model ?? ''} list={models} value={spec.effort ?? ''} onChange={(v) => edit((s) => patchRole(s, role, { effort: v }, defaults))} label={`Effort for ${name}`} options={options} />
           </div>
-          {agent !== 'claude' && <p className="text-[13px] text-muted-foreground">Starts only on machines where its tool check has been confirmed.</p>}
+          {agent !== 'claude' && agent !== 'pi' && <p className="text-[13px] text-muted-foreground">Starts only on machines where its tool check has been confirmed.</p>}
           {agent !== 'claude' && (
             <p className="text-[13px] text-muted-foreground">
               {models ? `The list is what ${agentLabel(agent)} offered on ${machineName} on ${models.at.slice(0, 10)}. To refresh it, run cb models report there.`

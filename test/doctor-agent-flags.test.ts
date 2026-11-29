@@ -69,7 +69,7 @@ test('the report: help that cannot be read fails the check (PR 95 review F2); no
   assert.ok(r.lines.some((l) => /^agents: agy: launch flags not checked: timed out after 15 s\. Run `agy --help` by hand$/.test(l)), r.lines.join('\n'));
   const none = agentFlagsReport({ root: ROOT, probe: probe({}) });
   assert.equal(none.ok, true);
-  assert.equal(none.lines.length, 4);
+  assert.equal(none.lines.length, 5);
 });
 
 test('cb doctor: the agent check runs only when given a probe, and a missing flag counts as a failed check', () => {

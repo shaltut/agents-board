@@ -92,11 +92,11 @@ test('cb help iam documents --agent; cb help squad documents agent, seats and fa
   const iam = cb(['help', 'iam']);
   assert.equal(iam.code, 0, iam.err);
   assert.match(iam.out, /^cb iam <name> \[project\] .*\[--agent <agent>\]/);
-  assert.match(iam.out, /--agent is .*claude \(the default\), codex, opencode or agy/);
+  assert.match(iam.out, /--agent is .*claude \(the default\), codex, opencode, agy or pi/);
   assert.match(iam.out, /\$CB_AGENT/);
   const squad = cb(['help', 'squad']).out;
   for (const k of ['"agent"', '"fallback"', '"seats"', 'CB_ROLE', 'CB_AGENT']) assert.ok(squad.includes(k), k);
-  assert.match(squad, /"agent" \(claude, the default; codex, opencode or agy start only where CB_MCP_GATE_OK names them\)/);
+  assert.match(squad, /"agent" \(claude, the default; pi starts with MCP off per run; codex, opencode or agy start only where CB_MCP_GATE_OK names them\)/);
   assert.match(squad, /--dry-run only prints the plan, with a would fail line under a seat this machine could not start/);
 });
 
