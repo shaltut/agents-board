@@ -1052,6 +1052,11 @@ review), and fails closed where it cannot read it:
 
 - A variable, `eval` or a substitution as the command word counts unless a literal assignment earlier in the same
   command says what it runs (`X=python3; $X x.py` passes; `$SHELL`, `$(echo bash)` and `eval $cmd` do not).
+- On Windows the line is PowerShell, so a statement that only sets a variable to a literal passes
+  (`$env:CB_TEST_DB = 'name'; node --test ...`): a quoted string with nothing to fill in, or a number, on its own up to a
+  `;` or the end of its line (#4944). `GIT_*`, `XDG_*`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERPROFILE`, `PATH`,
+  `PATHEXT` and `PYTHONINSPECT` are not among them, nor are the seat's own variables. There `. $x` is refused as `& $x`
+  is.
 - `<&0`, `<&3` (any descriptor copy, since `exec 3<&0` makes one of the input) and `< /dev/stdin` read the seat's own
   input, so they are no feed.
 - Editors, pagers and other full-screen programs count even when piped into (`ls | vim -`, `git log | less`, `fzf`), as

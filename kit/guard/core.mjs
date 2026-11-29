@@ -3285,9 +3285,26 @@ const PS_READ = /(?<![\w-])read-host(?![\w-])|\[(?:system\.)?console\]::(?:readl
 const SESSION_TOKEN = /"(?:\\.|[^"\\])*"?|'[^']*'?|\\[\s\S]|[()`]|\s+|[^\s()`"'\\]+/g;
 
 const SESSION = (what) => `${what} opens an interactive session, and what a seat types into it later (Codex write_stdin) is never checked by the guard (#4626). Run it one-shot instead: bash -c "...", python x.py or -c, psql -c, ssh -n host cmd, or give it its input with < file or a heredoc`;
-/** The interactive session a command opens, as a short name, or null (see above). */
-export function stdinSession(command) {
+// #4944: in PowerShell $env:NAME = <literal> sets a variable and runs nothing, though it starts a statement with a $.
+// The whole segment is the assignment and its value a quoted string with nothing to fill in, or a number: PowerShell runs
+// a bare word. No curly quote, which ends a PowerShell string too. It stands alone: nothing but blanks, ; and line ends
+// before it (& there calls what the variable holds), and after it a ; or a line end whose next line does not start with
+// | or && (PowerShell 7 carries the value on into them). The seat variables are seatVarChange's, judged before this.
+// Not spared, so refused as before: a name that changes which git config or program a later command gets (the push rules
+// do not read it from a statement of its own), and PYTHONINSPECT, which keeps python open after its script
+const PS_ENV_SET = /^[ \t\r]*\$env:(?!(?:git_\w*|xdg_\w*|home|homedrive|homepath|userprofile|path|pathext|pythoninspect)(?!\w))[a-z_]\w*[ \t]*=[ \t]*(?:'[^']*'|"[^"$\x60]*"|\d+)[ \t\r]*$/i;
+const PS_APART = /^[ \t\r\n;]*$/;
+const PS_ENDED = /[ \t\r]*(?:$|;|\n(?![ \t\r\n]*(?:\||&&)))/y;
+function psEnvSet(text, segs, k) {
+  if (!PS_ENV_SET.test(segs[k].s) || PS_QUOTE.test(segs[k].s) || !PS_APART.test(text.slice(k ? segs[k - 1].end : 0, segs[k].start))) return false;
+  PS_ENDED.lastIndex = segs[k].end;
+  return PS_ENDED.test(text);
+}
+
+/** The interactive session a command opens, as a short name, or null (see above). shell: 'powershell' when the line is. */
+export function stdinSession(command, shell) {
   const cmd = String(command ?? ''), vars = new Map();
+  vars.powershell = shell === 'powershell'; // read at depth 0 only: an inner string may be another shell's
   for (const m of cmd.matchAll(VAR_SET)) vars.set(m[1], m[2].replace(/^(['"])([^]*)\1$/, '$2'));
   return sessionIn(cmd, false, 0, vars);
 }
@@ -3326,6 +3343,8 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
     const here = fed || piped[k] || redir[k] || feeding > 0;
     if (w0 === 'done' && loops.length) feeding -= loops.pop();
     if (!joined[k]) pass = null;
+    const powershell = depth === 0 && vars.powershell;
+    if (powershell && psEnvSet(text, segs, k)) continue;
     for (const p of pieces[k]) {
       for (const q of p.inner) { const r = sessionIn(q, here, depth + 1, vars); if (r) return r; }
       if (p.w.some((x) => x === '/dev/tty')) return '/dev/tty';
@@ -3335,6 +3354,8 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
       if (at.subst) return 'a command named by a substitution ($(...) or `...` as the command word)';
       if (at.i < 0) continue;
       let name = cmdName(p.raw[at.i]), args = dropRedirects(p.w.slice(at.i + 1));
+      // #4944: PowerShell's . calls what the variable holds, as & does (bash's . reads a script file, a one-shot)
+      if (powershell && p.w[at.i] === '.' && args[0]?.startsWith('$')) return `a command named by a variable (. ${args[0].slice(0, 40)}), which the guard cannot read: name the program`;
       if (/[$`]/.test(p.w[at.i])) {
         // B1: $X read through a literal assignment in the command; any other variable or expansion is unreadable
         const v = VAR_WORD.exec(p.w[at.i]), val = v && vars.get(v[1] ?? v[2]);
@@ -3908,7 +3929,7 @@ export function evaluate(req) {
       if (readings(command).some(unplacedRedirect)) return block('input', UNPLACED);
       // #4626: only where the tool keeps a stdin open (Codex's exec_command) and only in a role seat
       const typed = stdin === true && role ? readings(command).flatMap((r) => unredirected(r, outputOnly)) : [];
-      const session = typed.map((text) => stdinSession(text)).find(Boolean) ?? null;
+      const session = typed.map((text) => stdinSession(text, shell)).find(Boolean) ?? null;
       return session ? block('role', SESSION(session)) : { allow: true };
     }
     // a plan update (Codex update_plan) changes nothing outside the session, like Claude's own plan tool

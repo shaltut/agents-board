@@ -351,6 +351,52 @@ test('the one-shot code and runner reading stays linear (#4658)', () => {
   }
 });
 
+// #4944: on Windows a Codex seat's line is PowerShell, where $env:NAME = '<literal>' sets a variable and runs nothing.
+// Every seat needs it to point a local DB test run at its own database
+const winSeat = (command: string, platform = 'win32') =>
+  runCodexShim(call('Bash', { command }), { CB_ROLE: 'builder', CB_AGENT: 'codex' }, platform) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
+const ENV_SETS = [
+  "$env:CB_TEST_DB='claude_board_test_r2'; node --test --test-concurrency=1 test/guard.test.ts",
+  "$env:CB_TEST_DB = 'claude_board_test_r2'\n$env:NODE_OPTIONS = '--max-old-space-size=4096'\nnode --test test/x.test.ts",
+  "$env:CB_TEST_DB='claude_board_test_r2'; $env:NODE_OPTIONS='--max-old-space-size=4096'; pnpm -s test",
+  '$env:CB_TEST_DB="claude_board_test_r2"; node --test test/x.test.ts', '$ENV:PGPORT = 15435; node --test test/x.test.ts',
+  "Set-Location C:\\w\\wt;\r\n  $env:CB_TEST_DB = 'claude_board_test_r2';\r\nnode --test test/x.test.ts", "node x.js; $env:CB_TEST_DB=''",
+];
+const ENV_LOOKALIKES = [
+  // the seat's own variables stay fixed
+  "$env:CB_ROLE='lead'; node --test", "$env:CB_AGENT = 'claude'; git status", "$env:CB_ROLE=''",
+  // a program named by a variable, beside an assignment or not
+  '& $x', '. $x', '. "$x"', '$x', '$env:EDITOR', "$env:A='1'; & $x", "$env:A='python'; . $env:A", "& $env:A='1'", ". $env:A = '1'", "x | $env:A='1'",
+  // a line that starts with a pipe carries the value on (PowerShell 7)
+  "$env:A='python'\n| iex", "$env:A='python'\r\n\r\n  | iex",
+  // a value that is no literal: PowerShell runs a bare word, and fills in a variable or a substitution
+  '$env:A = $x', '$env:A = "$x"', '$env:A = python', '$env:A = & $x', "$env:A = 'a' + (& $x)", '$env:A = "$(& $x)"', '$env:A = "a`"; & $x"',
+  // the value goes on: PowerShell reads a pipeline as the value, so the string reaches what it is piped to
+  "$env:A='python' | iex", "$env:A='1' && & $x", "$env:A='1' & $x",
+  // PowerShell ends a '...' string at a curly quote too
+  "$env:A='a\u2019; & $x; \u2018'",
+  // what follows is judged as before
+  "$env:A='1'; python", "$env:A='1'\nbash",
+  // settings that change which config or program the next command gets, which the push rules do not read from a statement
+  // of its own, and the one that keeps python open after its script: refused here as before
+  "$env:GIT_CONFIG_COUNT='1'", "$env:GIT_CONFIG_GLOBAL='x.cfg'; git status", "$env:git_ssh_command='x'", "$env:XDG_CONFIG_HOME='d'", "$env:HOME='d'; git status",
+  "$env:USERPROFILE='d'", "$env:HOMEPATH='d'", "$env:Path='d'", "$env:PATHEXT='.X'", "$env:PYTHONINSPECT='1'; python x.py",
+];
+test('#4944: a Windows Codex seat sets an environment variable to a literal; look-alikes stay refused', () => {
+  for (const c of ENV_SETS) assert.deepEqual(winSeat(c), {}, c);
+  for (const c of ENV_LOOKALIKES) assert.equal(winSeat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+  // in bash the same text is a command named by a variable
+  for (const c of ENV_SETS.slice(0, 2)) assert.equal(winSeat(c, 'linux').hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+test('#4944: long runs of assignments and open quotes are judged quickly', () => {
+  for (const long of ["$env:A='1';".repeat(15000), "$env:A='" + 'x'.repeat(200000), '$env:A' + ' '.repeat(200000) + '= x', '$env:' + 'A'.repeat(200000) + "='1' x"]) {
+    const t0 = Date.now();
+    winSeat(long);
+    assert.ok(Date.now() - t0 < 3000, `${long.slice(0, 40)}: ${Date.now() - t0} ms`);
+  }
+});
+
 test('update_plan is allowed; view_image is a read with the secret rule; spawn_agent stays denied (#4626)', () => {
   const b = { CB_ROLE: 'builder', CB_AGENT: 'codex' };
   assert.equal(run(call('update_plan', { plan: [{ step: 'x', status: 'pending' }] }), b).stdout, '{}');
