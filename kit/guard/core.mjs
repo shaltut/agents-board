@@ -1454,8 +1454,9 @@ const KEY_CHANGER = new RegExp(String.raw`(?<![\w.$-])(?:${KEY_CHANGERS})(?:\.ex
 // code fed to an interpreter on its input stands on other lines than its name, so then the whole command is judged
 const fedKeyCode = (text) => KEY_DIR.test(text) && text.split('\n').some((line) => line.includes('<<') && KEY_CHANGER.test(line));
 // the command cut at ; & | and line ends outside quotes, so a pipe in a quoted pattern leaves the reader beside the
-// file. A line end closes any quote, and a text this gets wrong is joined, never cut. One pass
-function quotedSegments(text) {
+// file. A line end closes any quote. One pass. escapes: \ escapes, as bash reads it; false reads it as PowerShell does,
+// where "C:\x\" is a whole string. A misread can cut as well as join, so a caller judges this beside the other cuts
+function quotedSegments(text, escapes = true) {
   const out = [];
   let from = 0, quote = '';
   for (let i = 0; i < text.length; i++) {
@@ -1463,12 +1464,12 @@ function quotedSegments(text) {
     if (c === '\n') quote = '';
     else if (quote) {
       if (c === quote) quote = '';
-      else if (c === '\\' && quote === '"') i++;
+      else if (escapes && c === '\\' && quote === '"') i++;
       continue;
     } else if (c === '"' || c === "'") {
       quote = c;
       continue;
-    } else if (c === '\\') {
+    } else if (escapes && c === '\\' && text[i + 1] !== '\n') { // the raw reading cuts at every line end (joinLines)
       i++;
       continue;
     } else if (c !== ';' && c !== '&' && c !== '|') continue;
@@ -1525,17 +1526,27 @@ function psShowsEnv(seg) {
   return PS_BSD_ENV.test(words[0] ?? '') || words.some((w) => PS_DASH_ENV.test(w));
 }
 const SERVER_PASSWORD = 'server password (#4892): an OpenCode seat\'s server password lets its holder drive that seat\'s server, so no seat prints or reads it, or reads another process\'s environment (/proc/<pid>/environ, ps e, ps -E), where it still is. Searching the code for the name is fine. Anything you need from a process: cb ask';
-function passwordRead(text) {
-  if (PASSWORD_EXPANDED.test(text) || (RUNS_CODE.test(text) && PASSWORD_IN_CODE.test(text))) return true;
+// #4914: a rule that wants two things in one command judges every cut of it: at each ; & | and line end, and only at
+// those outside quotes (quotedSegments, both ways). Any one blocks. The quoted cuts come before dequote, which would
+// take the "" of "x\"" for an empty string and lose the quote's end
+const clean = (t) => dequote(t).replace(EXCLUDE, ' ');
+const cutsOf = (stripped) => [clean(stripped).match(SEGMENTS) ?? [], quotedSegments(stripped).map(clean), quotedSegments(stripped, false).map(clean)];
+function dumpsPassword(segments) {
   let dumped = false;
-  for (const seg of text.match(SEGMENTS) ?? []) {
+  for (const seg of segments) {
     if (dumped && FILTERS_PASSWORD.test(seg)) return true;
     dumped = DUMPS.test(seg);
     if (PRINTS_NAMED.test(seg) && PASSWORD_WORD.test(seg)) return true;
     if (psShowsEnv(seg)) return true;
   }
+  return false;
+}
+function passwordRead(stripped) {
+  const text = clean(stripped);
+  if (PASSWORD_EXPANDED.test(text) || (RUNS_CODE.test(text) && PASSWORD_IN_CODE.test(text))) return true;
+  if (cutsOf(stripped).some(dumpsPassword)) return true;
   // the pid made plain first: a pipe inside its substitution would cut the reader from the path
-  return (text.replace(PROC_ENVIRONS, '/proc/0/environ').match(SEGMENTS) ?? []).some((seg) => PROC_ENVIRON.test(seg) && SECRET_READER.test(seg));
+  return cutsOf(stripped.replace(PROC_ENVIRONS, '/proc/0/environ')).some((cut) => cut.some((seg) => PROC_ENVIRON.test(seg) && SECRET_READER.test(seg)));
 }
 // cheap first: a text with none of these asks for neither
 const PASSWORD_HINT = /opencode|passw|environ|(?<![\w.$\\/-])ps\s/i;
@@ -1559,14 +1570,11 @@ function secretReadOne(command) {
   const named = SECRET_NAME.test(command) || SECRET_NAME.test(dequote(command));
   const asks = PASSWORD_HINT.test(dequote(command));
   if (!named && !asks) return null;
-  const text = dequote(command.includes('`') ? command : stripMessages(command)).replace(EXCLUDE, ' ');
-  if (asks && passwordRead(text)) return SERVER_PASSWORD;
+  const stripped = command.includes('`') ? command : stripMessages(command);
+  if (asks && passwordRead(stripped)) return SERVER_PASSWORD;
   if (!named) return null;
-  for (const seg of text.match(SEGMENTS) ?? []) {
-    if (TEMPLATE_COPY.test(seg)) continue;
-    if (SECRET_NAME.test(seg) && SECRET_READER.test(seg)) return SECRET;
-  }
-  return null;
+  const reads = (seg) => !TEMPLATE_COPY.test(seg) && SECRET_NAME.test(seg) && SECRET_READER.test(seg);
+  return cutsOf(stripped).some((cut) => cut.some(reads)) ? SECRET : null;
 }
 
 // The fence (#4345). A squad seat runs under bypassPermissions, so the guard's hook entry in ~/.claude/settings*.json
