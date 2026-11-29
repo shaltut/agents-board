@@ -860,7 +860,7 @@ test('seatSpec resolves per-seat overrides and non-Claude prompt includes --agen
 // agent's native files (the repo's AGENTS.md, CLAUDE.md...), never board text: the board's text reaches a seat through
 // its first prompt, cb role <role> (prompts/roles/_common.md + the role file), which points at cb help bug.
 test('every agent kind is told how to report an issue: its first prompt runs cb role, whose shared text points at cb help bug', () => {
-  const models: Record<string, string> = { claude: 'sonnet', codex: 'gpt-6.1-sol', opencode: 'anthropic/claude-opus-5-5', agy: 'gemini-4-neon-xhigh' };
+  const models: Record<string, string> = { claude: 'sonnet', codex: 'gpt-6.1-sol', opencode: 'anthropic/claude-opus-5-5', agy: 'gemini-4-neon-xhigh', pi: 'anthropic/claude-sonnet-4-5' };
   for (const agent of AGENT_KINDS) {
     const s: any = { ...squad, roles: { ...squad.roles, builder: { count: 1, model: models[agent], machine: 'macbook', agent } } };
     const l = launchFor('demo', s, wantList('demo', s).find((w) => w.role === 'builder')!);

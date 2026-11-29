@@ -16,7 +16,7 @@ import { NO_ACTOR } from '../web/src/lib/api.ts';
 
 const root = join(import.meta.dirname, '..');
 const schema = readFileSync(join(root, 'db', 'schema.sql'), 'utf8');
-const opts = { agents: [{ agent: 'claude', main: true }, { agent: 'codex', main: false }, { agent: 'opencode', main: false }, { agent: 'agy', main: false }] };
+const opts = { agents: [{ agent: 'claude', main: true }, { agent: 'codex', main: false }, { agent: 'opencode', main: false }, { agent: 'agy', main: false }, { agent: 'pi', main: false }] };
 const defaults = { lead: 'opus', architect: 'opus', owner: 'sonnet', builder: 'sonnet', reviewer: 'opus', qa: 'sonnet', investigator: 'opus' };
 
 // a made-up two-machine, two-repo squad (the repo is public: no real names or paths)
@@ -214,6 +214,9 @@ test('the form catches what squad_set refuses before it is sent', () => {
   assert.match(texts(codexMain), /Codex is not ready to run a seat yet/);
   const claudeName = squad(); claudeName.roles.builder!.fallback = [{ agent: 'codex', model: 'opus' }];
   assert.match(texts(claudeName), /Codex needs its own model name/);
+  assert.equal(agentLabel('pi'), 'Pi');
+  assert.equal(modelProblem('pi', 'anthropic/claude-sonnet-4-5'), null);
+  assert.match(modelProblem('pi', 'sonnet') ?? '', /Pi needs the provider and the model/);
   const mac = setCount(setCount(squad(), 'builder', 5, 'api'), 'reviewer', 3, 'api'); // 6 + 4 on the MacBook
   assert.match(texts(mac), /puts 10 seats on the MacBook; it takes 8/);
   const noReview = setCount(squad(), 'reviewer', 0, 'web');
