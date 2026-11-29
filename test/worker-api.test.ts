@@ -81,7 +81,7 @@ test('what is not listed does not exist: 42883, whatever the key', async () => {
   const key = await issue(sql);
   for (const fn of ['nope', 'type_to', 'user_add', 'user_password', 'user_show', 'user_set_role', 'key_issue', 'key_revoke', 'key_check',
     'keys_list', '_actor_ok', 'set_actor', 'answer', 'send_back', 'seen', 'mem_confirm', 'runner_set', 'project_state', 'github_mute',
-    'github_watch_add', 'github_watch_remove', 'role_text_set', 'lease_take', 'lease_renew', 'lease_release',
+    'github_watch_add', 'github_watch_remove', 'role_text_set',
     'runner_reconcile', 'constructor', '__proto__']) {
     const res = await call(key, fn, { actor: 'W1@boxa' });
     const body = await res.json() as any;
@@ -158,6 +158,52 @@ test('a key calls only what its kind is for', async () => {
   }
   assert.equal((await (await app.request('/w/v1/hello', { headers: bearer(runner) })).json() as any).runner, 'runner-a');
   assert.equal((await sql`select count(*)::int as n from cb.tasks`)[0].n, 0);
+});
+
+// #4958: the supervisor on its own key
+test('a supervisor key runs the supervisor: its lease, reads, writes and tells; a machine key opens none of its own', async () => {
+  const { sql } = await board();
+  const [sup, seat] = [await issue(sql, 'boxa', 'supervisor'), await issue(sql)];
+  await result(await call(seat, 'iam', { pane: 'p1', actor: 'W1@boxa', project: 'demo' }));
+
+  const lease = await result(await call(sup, 'lease_take', { name: 'supervisor', holder: 'boxa pid 1' }));
+  assert.equal(await result(await call(sup, 'lease_renew', { name: 'supervisor', token: lease.token })), true);
+  await result(await call(sup, 'board_now'));
+  assert.deepEqual(await result(await call(sup, 'supervised_projects')), []);
+  assert.deepEqual((await result(await call(sup, 'sessions_live'))).map((r: any) => r.actor), ['W1@boxa']);
+  assert.deepEqual(await result(await call(sup, 'squad_history', { project: 'demo' })), []);
+  await result(await call(sup, 'supervise_state', { project: 'demo' }));
+  await result(await call(sup, 'jobs_list', { project: null }));
+  await result(await call(sup, 'supervise_log', { project: 'demo', what: 'start', session: 'W1@boxa', note: null }));
+  assert.equal((await sql`select client from cb.events where actor = 'supervisor'`)[0]?.client, idOf(sup));
+
+  // its actor is the session it acts on, here and on any other machine
+  const closing = async () => (await sql`select closing_at is not null as on from cb.sessions where actor = 'W1@boxa'`)[0]!.on;
+  assert.equal(await result(await call(sup, 'supervise_mark', { actor: 'W1@boxa', closing: true })), true);
+  assert.equal(await closing(), true);
+  await result(await call(sup, 'supervise_mark', { actor: 'W1@boxa', closing: false }));
+  assert.equal(await closing(), false);
+  // the database's own refusal, so the call reached it
+  const refused = await call(sup, 'seat_switch', { project: 'demo', actor: 'W1@boxa', n: 1, planned: {} });
+  assert.match(((await refused.json()) as any).error, /automatic backup is off for demo/);
+
+  // everything else it writes, it writes as the supervisor
+  await result(await call(sup, 'tell', { to_actor: 'W1@boxa', message: 'synthetic', actor: 'supervisor' }));
+  for (const actor of ['W1@boxa', 'ahmed', undefined]) {
+    const res = await call(sup, 'tell', { to_actor: 'W1@boxa', message: 'synthetic', ...(actor ? { actor } : {}) });
+    assert.equal(res.status, 403, `tell as ${actor}: ${await res.text()}`);
+  }
+  assert.equal((await sql`select count(*)::int as n from cb.events where kind = 'message'`)[0].n, 1);
+
+  const own: [string, object][] = [['lease_take', { name: 'supervisor', holder: 'x' }], ['lease_renew', { name: 'supervisor', token: lease.token }],
+    ['lease_release', { name: 'supervisor', token: lease.token }], ['board_now', {}], ['supervised_projects', {}], ['sessions_live', {}],
+    ['squad_history', { project: 'demo' }], ['supervise_state', { project: 'demo' }], ['supervise_log', { project: 'demo', what: 'start', session: 'W1@boxa' }],
+    ['supervise_mark', { actor: 'W1@boxa', closing: true }], ['seat_switch', { project: 'demo', actor: 'W1@boxa', n: 1, planned: {} }]];
+  for (const [fn, args] of own) assert.equal((await call(seat, fn, args)).status, 403, `a machine key: ${fn}`);
+  assert.equal(await closing(), false);
+  // and the supervisor's key opens nothing of a seat's besides the two it calls
+  assert.equal((await call(sup, 'iam', { pane: 'p2', actor: 'supervisor', project: 'demo' })).status, 403);
+  assert.equal(await result(await call(sup, 'lease_release', { name: 'supervisor', token: lease.token })), true);
 });
 
 // #4918: the runner's own calls, each bound to the runner its key names

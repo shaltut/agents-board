@@ -237,7 +237,7 @@ async function bind(tx: any, who: Who, sig: Signature, args: Record<string, unkn
   if (op.toOwnSeat && !(await mine(args.delivered_to))) {
     throw new Refused(403, `delivered_to must name a seat of this key's machine, like name@${who.machine}`);
   }
-  if (!sig.args.has('actor') || (op.relayActor && args.actor === 'relay')) return;
+  if (!sig.args.has('actor') || op.actorTarget || (op.relayActor && args.actor === 'relay')) return;
   if (!(await mine(args.actor))) {
     throw new Refused(403, who.kind === 'machine' ? `a write with this key names an actor of its machine, like name@${who.machine} (--as), never the owner`
       : `a ${who.kind} key cannot write as this actor`);
