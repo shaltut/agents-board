@@ -66,10 +66,12 @@ export function apiBoard(o: ApiOpts) {
   const agent = new lib.Agent({ keepAlive: true, timeout: 4000 });
 
   function send(method: string, path: string, via: http.Agent | false, body?: string): http.ClientRequest {
+    // read first: for any other board than the key's (#4929) this throws, and nothing is connected
+    const key = readKey(o.keyFile, base + path);
     const req = lib.request(base + path, {
       method, agent: via,
       headers: {
-        authorization: `Bearer ${readKey(o.keyFile)}`, 'x-cb-proto': '1', 'x-cb-code': o.code,
+        authorization: `Bearer ${key}`, 'x-cb-proto': '1', 'x-cb-code': o.code,
         ...(body === undefined ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }),
       },
     });

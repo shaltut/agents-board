@@ -25,7 +25,7 @@ test('on the worker API the relay opens no database, retries a call the board di
   await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
   t.after(() => { server.close(); server.closeAllConnections(); rmSync(dir, { recursive: true, force: true }); });
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const via: Transport = { mode: 'api', url, keyFile: installKey('machine', SYNTHETIC, { CB_KEY_DIR: dir }) };
+  const via: Transport = { mode: 'api', url, keyFile: installKey('machine', SYNTHETIC, url, { CB_KEY_DIR: dir }) };
 
   const own = openRelayBoard(via, { app: 'cb-relay/test', code: 'test' });
   assert.equal(own.db, null);
@@ -126,7 +126,7 @@ test('a delivery mark outlasts a full minute of refusals; a read gives up in tim
   });
   await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const own = openRelayBoard({ mode: 'api', url, keyFile: installKey('machine', SYNTHETIC, { CB_KEY_DIR: dir }) },
+  const own = openRelayBoard({ mode: 'api', url, keyFile: installKey('machine', SYNTHETIC, url, { CB_KEY_DIR: dir }) },
     { app: 'cb-relay/test', code: 'test', now: () => clock, sleep: async (ms) => { clock += ms; } });
   t.after(async () => { await own.api!.end(); server.close(); server.closeAllConnections(); rmSync(dir, { recursive: true, force: true }); });
   await assert.rejects(call('broadcast_seen', { machine: 'boxa', pane: 'p', upto: 1 }, own.board), (e: any) => e.code === 'CB_NOT_RUN');

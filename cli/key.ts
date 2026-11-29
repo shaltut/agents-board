@@ -5,7 +5,7 @@
 import { releaseOf } from '../kit/fault-line.mjs';
 import { dotenv, machine } from '../server/db.ts';
 import { apiBoard } from './board.ts';
-import { chooseTransport, installKey, KINDS, type Kind } from './transport.ts';
+import { chooseTransport, installKey, KINDS, originOf, type Kind } from './transport.ts';
 
 type Opts = { input?: () => Promise<string>; tty?: boolean; env?: Record<string, string | undefined>; file?: (key: string) => string | undefined; replyTimeoutMs?: number };
 
@@ -31,10 +31,13 @@ export async function keyCmd(args: string[], o: Opts = {}): Promise<{ out: strin
       throw new Error('the key goes on stdin, never as an argument. A key typed on a command line stays in its history: ask the owner to revoke it and issue another');
     }
     if (o.tty ?? process.stdin.isTTY) throw new Error(`pipe the key into cb key install ${kind}: typed here it would show on the screen`);
-    const path = installKey(kind, await (o.input ?? stdin)(), env);
-    const address = env.CB_BOARD_URL || file('CB_BOARD_URL') ? ''
-      : '\nSet CB_BOARD_URL, the board\'s https address, in .env: without it this machine does not use the key.';
-    return { out: `stored the ${kind} key in ${path}. Check it: cb key check ${kind}${address}`, json: { kind, path } };
+    // the key is stored for one board and sent to no other (#4929), so the address comes first: nothing is read without it
+    const address = env.CB_BOARD_URL || file('CB_BOARD_URL');
+    if (!address) {
+      throw new Error(`set CB_BOARD_URL, the board's https address, in .env or the environment, then pipe the key into cb key install ${kind} again: a key is stored for one board and sent to no other. Nothing was stored`);
+    }
+    const path = installKey(kind, await (o.input ?? stdin)(), address, env), board = originOf(address);
+    return { out: `stored the ${kind} key in ${path}, for ${board} only. Check it: cb key check ${kind}`, json: { kind, path, board } };
   }
   if (sub === 'check' && !rest.length) {
     const kind = kindOf(word ?? 'machine');

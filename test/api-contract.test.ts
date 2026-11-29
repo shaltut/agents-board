@@ -35,7 +35,7 @@ async function board() {
   await sql`select cb.ensure_project('demo')`;
   const [{ key }] = await sql`select cb.key_issue('boxa', 'machine', null) as key`;
   const env = { CB_KEY_DIR: mkdtempSync(join(tmpdir(), 'cb-contract-')), CB_BOARD_URL: url, CB_MACHINE: 'boxa' };
-  const keyFile = installKey('machine', key, env);
+  const keyFile = installKey('machine', key, url, env);
   const api = apiBoard({ url, keyFile, code: 'contract' }); open.push(api);
   return { sql, direct, api, env, id: key.split('_')[1] as string };
 }

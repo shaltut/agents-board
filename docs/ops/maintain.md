@@ -468,6 +468,13 @@ From a machine with the database, `cb keys` prints the same list, one line a key
 A worker's key to the board's API is one file per kind, `~/.claude-board/keys/<kind>.key` (`CB_KEY_DIR` moves the
 folder). `cb key install <kind>` writes it from stdin, and `cb key check` asks the board who it is.
 
+The file holds the key and the origin (scheme, host, port) of the board it was installed for, taken from
+`CB_BOARD_URL` (environment or `.env`) at install time; without an address nothing is stored. The key is sent to that
+origin only. With the address pointed anywhere else, each call fails before it connects and names the key's board. A
+board that moves needs a new key, installed with the new address. A file with no origin is not sent: install the key
+again. To install before `.env` is switched, give the address to that one command:
+`CB_BOARD_URL=https://<board> cb key install <kind>`, with the key on stdin.
+
 On Linux and macOS the file is readable by its user only. On Windows that file mode does nothing: the file takes its
 folder's permissions. Under your own profile that is you, the administrators and the system; a `CB_KEY_DIR` outside
 the profile may let other accounts on the machine read it, so leave the folder where it is.
@@ -803,7 +810,8 @@ user, so it could read the key file, as it can read `.env`.)
 
 1. Issue its key ([Worker keys](#worker-keys-3222)): kind `runner`, with the name `runner.json` gives the runner
    (`name`, else the machine's). A key for any other name stops the runner at its start, and the message says so.
-2. On the runner's machine, pipe it into `cb key install runner`; `cb key check runner` names the runner.
+2. On the runner's machine, pipe it into `cb key install runner` with `CB_BOARD_URL` set, in `.env` or for that one
+   command (the key is stored for that board); `cb key check runner`, with the same address, names the runner.
 3. Set `CB_BOARD_URL` and restart `cb runner`. **In `.env` it moves every `cb` on that checkout**, not only the runner,
    and each kind then needs its own key: install the machine key first. A variable set only in one pane is lost when the
    supervisor restarts the runner in a new tab.
@@ -842,8 +850,9 @@ connection and its log's start line ends `on the worker API`.
    written exactly as the key has it (lower case). Over the API the key takes nothing written for another name. Such a
    pane still gets messages and card events, but once an answer, an ask or a card offer waits for it, nothing more is
    pushed, and its relay's log says `nothing pushed: this pane is bound as ...`: bind it again with `cb iam`.
-2. Issue the machine's key (kind `machine`) and pipe it into `cb key install machine`; `cb key check machine` names it.
-3. Only then set `CB_BOARD_URL` (in `.env`, or in what starts the sessions).
+2. Issue the machine's key (kind `machine`) and pipe it into `cb key install machine` with `CB_BOARD_URL` set for that
+   one command (the key is stored for that board); `cb key check machine`, with the same address, names it.
+3. Only then set `CB_BOARD_URL` for good (in `.env`, or in what starts the sessions).
 
 A running relay looks every 2 s and restarts itself when the choice changes to another one that works: `.env` gains or
 loses `CB_BOARD_URL`, or the key file appears for an address already set. A choice that does not work (an address with

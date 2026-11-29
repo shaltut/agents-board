@@ -95,7 +95,7 @@ export async function apiBoardFor() {
     restoreStreams: () => { cut = bad = false; },
     /** The environment of a worker process on this board, with `key` installed in dir. It names no database. */
     env(key: string, dir: string, kind: Kind = 'runner'): Record<string, string | undefined> {
-      installKey(kind, key, { CB_KEY_DIR: dir });
+      installKey(kind, key, `http://127.0.0.1:${outer}`, { CB_KEY_DIR: dir });
       const env = { CB_BOARD_URL: `http://127.0.0.1:${outer}`, CB_KEY_DIR: dir, CB_DATABASE_URL: undefined };
       // before any process starts with it: a worker that fell back to a database could reach one that is not the test's
       assert.equal(chooseTransport(kind, env, () => undefined).mode, 'api');

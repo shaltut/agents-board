@@ -40,7 +40,7 @@ export async function boardReport(o: { env?: Record<string, string | undefined>;
     const target = chooseTransport('machine', { ...env, CB_DATABASE_URL: '' }, file);
     if (target.mode !== 'api') return null;
     keyFile = target.keyFile;
-    readKey(keyFile);
+    readKey(keyFile, target.url);
   } catch (e: any) {
     // a system error is the file's own: say which file and what to do
     return fail(e?.code ? `the machine key file ${keyFile} cannot be read (${e.code}): fix it, or install the key again with cb key install machine` : String(e?.message ?? e));
