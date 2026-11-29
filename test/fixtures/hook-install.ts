@@ -55,7 +55,7 @@ export async function hookInstall(after: (fn: () => unknown) => void) {
     /** Runs cb of the copy. */
     cb: (args: string[], env: Record<string, string>) => exec([join(root, 'cli', 'cb.ts'), ...args], '', env),
     /** Runs cb of the copy and waits for it, this thread stopped: the board it calls must answer from another one. */
-    cbSync: (args: string[], env: Record<string, string>, input?: string) =>
-      spawnSync(process.execPath, [join(root, 'cli', 'cb.ts'), ...args], { cwd: root, env: envFor(env), input, encoding: 'utf8' }),
+    cbSync: (args: string[], env: Record<string, string>, input: string | undefined, timeout: number) =>
+      spawnSync(process.execPath, [join(root, 'cli', 'cb.ts'), ...args], { cwd: root, env: envFor(env), input, timeout, encoding: 'utf8' }),
   };
 }

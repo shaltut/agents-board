@@ -1,20 +1,11 @@
 // Task types (feature, bug, change, chore, research; default task) and the bug-report flow (cb bug).
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, runCb as cb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
 async function db() { const s = await freshDb(); clients.push(s); return s; }
-
-function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
-}
 
 test('type: defaults to task, set at add and edit, normalized, unknown refused', async () => {
   const sql = await db();

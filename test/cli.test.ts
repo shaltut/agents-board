@@ -4,15 +4,15 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freshDb, onProject, TEST_URL } from './helpers.ts';
+import { onProject, TEST_URL } from './helpers.ts';
 import { iamArgs } from '../cli/iam-args.ts';
-// On the database no server is running: the CLI talks to Postgres directly. #4934: cli-api-mode.test.ts runs this
+// On the database no server is running: the CLI talks to Postgres directly. #4934: api-mode/cli.test.ts runs this
 // file again with cb on the board's worker API.
-import { API, dbOnly, keysFor, runCb as cb } from './cb-run.ts';
+import { API, dbOnly, freshDb, runCb as cb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); await keysFor(s); return s; }
+async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 test('cb add: a second quoted argument is the body; bare words stay one title; a body given twice is refused (#4447)', async () => {
   const sql = await db();
