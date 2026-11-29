@@ -2178,6 +2178,59 @@ function withoutCallText(command) {
   return out + command.slice(done);
 }
 const seatText = (command) => stripMessages(MAY_HOLD_TEXT.test(command) ? withoutCallText(command) : command);
+// #4923: a search pattern or a file name is data. A command made only of searches and reads runs none of its words, so
+// the rules for seat variables and for a process with a fresh environment skip it; every other rule still reads it. An
+// allow list over the whole command as typed in the tool call (never a script file's text), with no guess at which word
+// is a command: every call is one named here, every word is plain (PLAIN_WORD), and only ; && || | and line ends join
+// them. So no redirect to a file, substitution, comment, escape, lone & or definition gets in. Each pattern is linear
+const CALL_BREAK = /&&|\|\|?|;|\r?\n/y;
+const NO_FILE = /(?:\d>&\d|2>\/dev\/null)(?=[ \t\r\n;&|]|$)/y;
+// bash drops NUL bytes, so '--p\0re' is --pre to the program; PowerShell ends a line at a CR alone
+const NOT_TYPED = /[\x00-\x08\x0b\x0c\x0e-\x1f]|\r(?!\n)/;
+// PowerShell hands a bare a,--pre=sh to a program as two arguments: a bare comma only in a number list (1,40p, -f1,3)
+const NUMBER_LIST = /^(?:-[cf])?\d[\d,]*p?$/;
+// options of grep, rg and what a shell may put in grep's place that run no program: rg --pre and -z, git grep -O and
+// ugrep's --filter, --pager and -Q do, so an option not listed here is refused
+const SEARCH_OPTION = /^(?:--|-[ABCEFHILNPRSUaceghilmnoqrstvwx]+\d*|--(?:include|exclude|exclude-dir|glob|type|color|context|after-context|before-context|max-count|regexp)(?:=[\s\S]*)?|--(?:line-number|ignore-case|fixed-strings|extended-regexp|count|files-with-matches|word-regexp|invert-match|only-matching|no-heading|no-filename|with-filename|hidden))$/;
+const PRINT_LINES = /^(?:(?:\d+|\$)(?:,(?:\d+|\$))?p(?:;|$))+$/; // sed -n: no other sed command, so no e and no w
+const search = (args) => args.every((a) => !a.startsWith('-') || SEARCH_OPTION.test(a));
+const anyArgs = () => true;
+const READ_CALLS = new Map([
+  ['grep', search], ['egrep', search], ['fgrep', search], ['rg', search],
+  ['sed', ([n, script = '', ...files]) => n === '-n' && PRINT_LINES.test(script) && !files.some((f) => f.startsWith('-'))],
+  ['cd', anyArgs], ['head', anyArgs], ['tail', anyArgs], ['wc', anyArgs], ['cut', anyArgs],
+  ['gh', ([group, verb]) => group === 'pr' && (verb === 'view' || verb === 'edit')],
+]);
+function onlyReads(command) {
+  if (NOT_TYPED.test(command)) return false;
+  let i = 0, calls = 0, words = [];
+  for (;;) {
+    ARG_BLANKS.lastIndex = i;
+    if (ARG_BLANKS.test(command)) i = ARG_BLANKS.lastIndex;
+    CALL_BREAK.lastIndex = i;
+    const end = i >= command.length;
+    if (end || CALL_BREAK.test(command)) {
+      if (words.length) {
+        if (!READ_CALLS.get(words[0])?.(words.slice(1))) return false;
+        calls++;
+        words = [];
+      }
+      if (end) return calls > 0;
+      i = CALL_BREAK.lastIndex;
+      continue;
+    }
+    NO_FILE.lastIndex = i;
+    if (NO_FILE.test(command)) { i = NO_FILE.lastIndex; continue; }
+    PLAIN_WORD.lastIndex = i;
+    const word = PLAIN_WORD.exec(command)?.[0];
+    if (word === undefined || QUOTED_STOP.test(word)) return false;
+    // bare, PowerShell splats @name too
+    if (!/[\x22\x27]/.test(word) && (word.startsWith('@') || (word.includes(',') && !NUMBER_LIST.test(word)))) return false;
+    i += word.length;
+    // the program gets a quoted word without its quotes; the command's own name must be written bare
+    words.push(words.length ? word.replace(/^((?:--[\w-]+=)?)([\x22\x27])([\s\S]*)\2$/, '$1$3') : word);
+  }
+}
 // #4949: python, node, deno, bun, ruby or perl reading its script from a quoted heredoc: options that leave stdin the
 // script, and after a lone - the script's arguments. An argument is plain text, a quoted string on that line or a $name:
 // nothing that could comment out, escape or enclose the << after it
@@ -3101,11 +3154,12 @@ function squadTrustRun(command) {
 // session); a role outside ROLES: blocked (evaluate checks that first). A quoted string is a command here only where a
 // shell runs it (runnerArg), except for main/master: like the protected-branch scan, they read every quoted string, so
 // a mention of pushing main (grep -rn "git push origin main" docs) blocks too.
-export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell } = {}) {
+export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, textOnly = false } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
-  const seatVars = seatVarChange(String(command ?? '')) ?? freshEnv(String(command ?? ''), hostList, role, deployHost);
+  // #4923: textOnly, from onlyReads on the command as typed: no word of it is run
+  const seatVars = textOnly ? null : seatVarChange(String(command ?? '')) ?? freshEnv(String(command ?? ''), hostList, role, deployHost);
   if (seatVars) return seatVars;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
@@ -4093,6 +4147,7 @@ export function evaluate(req) {
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
       const spellings = readings(command).flatMap((r) => unredirected(r)); // #4776, #4803
+      const textOnly = onlyReads(command); // #4923: asked of the typed command, never of a reading of it
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
         const shown = revealed(written);
@@ -4102,7 +4157,7 @@ export function evaluate(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
-          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell });
+          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, textOnly });
           if (byRole) return block('role', byRole);
         }
       }

@@ -1803,6 +1803,14 @@ test('long commands stay fast', () => {
   const escaped = '\\"'.repeat(100000);
   const tail100KB = 'x '.repeat(50000);
   const cases: [string, (again: number) => unknown][] = [
+    // #4923: the whole-command reading of searches, and the long ways it can give up at the end
+    ['#4923, 200 KB of searches', asBuilder(kb200("grep -n 'unset x' f; "))],
+    ['#4923, one search with 200 KB of short quoted words, then a plain word that runs', asBuilder('grep ' + kb200("'x' ") + '; ls')],
+    ['#4923, a 200 KB option bundle that ends badly', asBuilder('grep -' + kb200('n') + '1x f')],
+    ['#4923, a 200 KB number list that ends badly', asBuilder('cut -f1' + kb200(',1') + 'x f')],
+    ['#4923, a 200 KB sed range list that ends badly', asBuilder("sed -n '" + kb200('1,2p;') + "e' f")],
+    ['#4923, a 200 KB double-quoted pattern that ends in a backslash', asBuilder('grep "' + kb200('a') + '\\"')],
+    ['#4923, 200 KB of line ends before a search', asBuilder(kb200('\n') + 'grep x f')],
     // #4758: the seat rule's own reading of gh text and notes
     ['#4758, 200 KB of gh pr edit lines with a body each', asBuilder(kb200("gh pr edit 1 -b 'unset x'; "))],
     ['#4758, one gh pr edit with 200 KB of body flags', asBuilder('gh pr edit 1 ' + kb200("-b 'x' "))],
@@ -3167,4 +3175,60 @@ test('#4823 review: unquoted here-string words, printed words, more shells, and 
     for (const command of blocked) assert.match(evaluate({ tool: 'shell', command, role }).reason ?? '', /fresh environment/, `${role}: ${JSON.stringify(command)}`);
     for (const command of reads) assert.deepEqual(evaluate({ tool: 'shell', command, role }), { allow: true }, `${role}: ${JSON.stringify(command)}`);
   }
+});
+
+// #4923: a command made only of searches and reads runs none of its words, so the process and seat-variable words in a
+// search pattern are text. The whole command as typed must be such calls with plain words. The refused list is asserted
+// first and every row of it was refused before the change too. Every string here is only asked of the guard, never run
+test('#4923: a search pattern naming process tools or seat variables is text, and nothing that runs gets through', () => {
+  const WMI = 'wmic process call create calc';
+  const fresh = [
+    // the words as a command, or handed to something that runs them
+    WMI, `grep -n x f; ${WMI}`, `grep -n x f && ${WMI}`, `grep -n x f\n${WMI}`, `grep -n x f & ${WMI}`, `grep -n x f | ${WMI}`,
+    `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='codex exec x'}`,
+    `powershell -c "Invoke-CimMethod -ClassName Win32_Process -MethodName Create"`,
+    `grep -o '${WMI}' f | sh`, `grep -o '${WMI}' f | bash`, `grep -o '${WMI}' f |\nsh`, `grep -o '${WMI}' f | xargs -0 cmd /c`,
+    `grep '${WMI}' f | tee a.sh`, `grep -o '${WMI}' f > a.ps1`, `grep -o '${WMI}' f >> a.sh`, `grep '${WMI}' <(cat f)`,
+    `grep "$(${WMI})" f`, `grep "\`${WMI}\`" f`, `grep x f; iex '${WMI}'`, `grep x f; & '${WMI}'`, `grep x f; . '${WMI}'`,
+    `grep() { eval "$2"; }; grep -e '${WMI}'`, `alias grep=eval; grep '${WMI}'`, `Set-Alias grep iex; grep '${WMI}'`,
+    // options that run a program, in a search tool or a filter
+    `rg --pre '${WMI}' x .`, `rg '--pre=${WMI}' x`, `rg "--pre" '${WMI}' x`, `rg --hostname-bin '${WMI}' x`, `rg -z '${WMI}' .`,
+    `rg -nz '${WMI}' .`, `git grep -O'${WMI}' x`, `grep --filter='*:${WMI}' x f`, `grep --pager='${WMI}' x f`, `grep -Q '${WMI}' f`,
+    `sed -n 'e ${WMI}' f`, `sed -n '1p' -e 'e ${WMI}' f`, `sed 's/x/${WMI}/e' f`, `sed -n '1e ${WMI}' f`, `grep x f | sort --compress-program='${WMI}'`,
+    `gh alias set x '${WMI}'`, `gh pr checkout 1 -- '${WMI}'`,
+    // PowerShell splits a bare a,b into two arguments and splats a bare @name
+    `rg '${WMI}' x,--pre=sh`, `rg a,--pre=sh '${WMI}'`, `sed -n 1p f,-i '${WMI}'`, `rg @a '${WMI}'`,
+    // quoting the two shells read differently, comments, and characters the shells drop
+    `grep x f # y\n${WMI}`, `grep 'a'#b '${WMI}'; ${WMI}`, `grep "a\\" ; ${WMI} ; echo \\"b" f`, `grep “a ; ${WMI} ; echo “b f`,
+    `grep '’; ${WMI}; ‘' f`, `grep --% x ' | cmd /c ${WMI} '`, `grep '--%' x ' | cmd /c ${WMI} '`, `grep 'a''; ${WMI}; ''b' f`,
+    `rg '--p\0re=x' '${WMI}'`, `grep x\r${WMI}`, `grep x f, \n${WMI}`,
+  ];
+  const seat = [
+    'grep -n x f; unset CB_ROLE', 'grep -n x f | read CB_ROLE', 'grep -n x f && export CB_ROLE=lead', 'rg x f\nRemove-Item Env:CB_ROLE',
+    "grep -E 'unset CB_ROLE' f; unset CB_AGENT", 'CB_ROLE=lead grep x f', 'sed -n 1p f; env -u CB_ROLE cb whoami',
+  ];
+  const allowed = [
+    // the card's two rows and its first case
+    "grep -n 'Invoke-CimMethod -ClassName Win32_Process -MethodName Create' cli/update-install.ts",
+    "grep -nE 'wmic process call create|Invoke-WmiMethod' cli/update-install.ts",
+    "gh pr edit 116 --body 'The Win32_Process Create rule' && gh pr view 116 --json state ; grep -nE 'Get-CimInstance|Win32_Process|wmic|create' cli/update-install.ts",
+    `cd /c/w/x && grep -rn --include='*.ts' "wmic process call create" cli | head -20`,
+    `rg -n -i 'win32_process.*create' cli test 2>&1 | tail -5`,
+    `rg -n --glob '!web/**' -e 'wmic process call create' . 2>/dev/null | wc -l`,
+    `egrep -c 'Win32_Process|create' job.log\nfgrep -w 'wmic create' job.log | cut -d: -f1`,
+    // its third case: reads of a saved job log whose patterns hold test titles
+    `grep -nE "^not ok|the lead's rows|unset CB_ROLE|env -i" job.log; sed -n '1,40p' job.log`,
+    `grep -nE "not ok.*bash -c unset CB_ROLE|the seat's env" job.log && sed -n 1,40p job.log`,
+    `grep -nE "^not ok|the lead's rows|unset CB_ROLE|env -i" job.log; sed -n '1,40p;80p' job.log`,
+  ];
+  for (const role of ['builder', 'lead', 'reviewer']) {
+    for (const command of fresh) assert.equal(evaluate({ tool: 'shell', command, role }).allow, false, `${role}: ${JSON.stringify(command)}`);
+    for (const command of seat) assert.equal(evaluate({ tool: 'shell', command, role }).allow, false, `${role}: ${JSON.stringify(command)}`);
+    for (const command of allowed) assert.deepEqual(evaluate({ tool: 'shell', command, role }), { allow: true }, `${role}: ${JSON.stringify(command)}`);
+  }
+  // a script's text gets no such reading: the file may be sourced, or read by another program
+  const script = evaluate({ tool: 'shell', command: 'bash a.sh', role: 'builder', readScript: (p: string) => (p === 'a.sh' ? "grep 'wmic process call create' f" : null) });
+  assert.equal(script.allow, false);
+  // a role rule other than these two still reads a search
+  assert.equal(evaluate({ tool: 'shell', command: "grep -r 'x' .env", role: 'builder' }).allow, false);
 });
