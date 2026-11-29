@@ -2841,6 +2841,16 @@ test('#4861: a refusal that comes only from a script body says so; every other s
     `python -c "s = open('docs/record.md').read().replace('- Status: open', '${line.replace(/\$/g, '\\$')}')"`,
   ]);
   scripts.push(doc("s = 'left unset'", "node <<'EOF'"), 'node -e "const s = \'left unset\'"', "py -3 -c 's = \"left unset\"'");
+  // #4949: options before the dash, arguments after it, and a script written to a file by a heredoc and then run
+  for (const header of ["python3 -I - <<'EOF'", "python3 -I -u - <<'EOF'", "python3 -IB <<'EOF'", "python3 - docs/record.md Status <<'EOF'",
+    "python3 -I - \"$F\" 'two words' --check <<'EOF'", "node - a.json <<'EOF'", "node --input-type=module - <<'EOF'"]) {
+    scripts.push(doc("s = 'left unset'", header));
+  }
+  // (with a quoted delimiter such a heredoc is already let through as text being written: the bare one is refused)
+  for (const header of ['cat > x.py <<EOF', 'cd /e/w/t1 && cat > scratch/edit.py <<EOF', 'cat <<EOF > /tmp/edit.mjs',
+    'cat >"$D/edit.py" <<-EOF']) {
+    scripts.push(doc("s = 'left unset'", header, '\npython3 x.py && git status'));
+  }
   for (const command of scripts) {
     const why = reason(command);
     assert.match(why, /a script body was read as shell/, JSON.stringify(command));
@@ -2854,6 +2864,12 @@ test('#4861: a refusal that comes only from a script body says so; every other s
     "python -c 'print(1)'; sh -c 'unset $n'",
     // the shell itself runs these, before the script
     'python -c "$(unset $n)"', 'node -e "`unset $n`"', doc('$(unset $n)', 'python - <<EOF'),
+    // #4949: not a script header the new sentence may claim: a substitution among the arguments, a shell script written
+    // to a file, a body piped on, an option that makes stdin something else than the script
+    doc("s = 'left unset'", "python3 - $(unset $n) <<'EOF'"),
+    doc('unset $n', "cat > x.py <<'EOF' | bash"), doc('unset $n', "cat <<'EOF' > x.py | bash"), doc('unset $n', "python3 -m shell - <<'EOF'"),
+    doc('unset $n', "cat > x.py; bash <<'EOF'"), doc('unset $n', 'cat > x.sh <<EOF', '\nbash x.sh'), doc('unset $n', 'cat <<EOF'),
+    doc('$(unset $n)', 'cat > x.py <<EOF', '\npython3 x.py'), doc('`unset $n`', 'cat > x.py <<EOF'), doc('unset $n', 'cat > x.py <<EOF | bash'),
   ];
   for (const command of asBefore) assert.match(reason(command), /changing CB_ROLE or CB_AGENT/, JSON.stringify(command));
   // a script file the seat runs keeps its sentence: running x.sh, whose text is changing ...
@@ -2864,9 +2880,93 @@ test('#4861: a refusal that comes only from a script body says so; every other s
     ['many script lines', doc("s = 'left unset'\n".repeat(30_000))],
     ['many -c scripts', `python -c "s = 'left unset'"; `.repeat(8_000)],
     ['an open -c string after many', 'python -c "unset" ; '.repeat(4_000) + 'python -c "' + 'a\\"'.repeat(100_000)],
+    // #4949: the longer header patterns, on lines made to send them back over the same text
+    ['script starts inside quoted arguments', doc("s = 'left unset'", `x ${';python3 - "'.repeat(16_000)} <<'EOF' x`)],
+    ['many script arguments and no marker at the end', doc("s = 'left unset'", `python3 - ${'a '.repeat(100_000)}<<'EOF' x`)],
+    ['many cat targets', doc("s = 'left unset'", `${';cat >"a.py'.repeat(16_000)} <<'EOF' x`)],
+    ['one long script name', doc("s = 'left unset'", `cat > ${'a.py'.repeat(50_000)} <<EOF x`)],
+    ['many bare written headers', 'cat > x.py <<EOF\n'.repeat(12_000) + 'unset left'],
   ];
   for (const [name, command] of big) {
     withinBudget(`#4861 ${name}`, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
+// #4949: the name takers (read, mapfile, readarray, printf -v, getopts) count only where a shell can run them. The word
+// "read" in a sentence, before a markdown backtick or ${, refused builders 26 times in two days. Every string here is only
+// asked of the guard, never run
+// #4949. Every string here is only asked of the guard, never run
+test('#4949: the taker words in a quoted heredoc fed to a script interpreter are not the shell builtins; elsewhere as before', () => {
+  const kind = (command: string) => evaluate({ tool: 'shell', command, role: 'builder' });
+  const prose = [
+    '- **Name** (a note). The setting is read for `value`',
+    '`--dry-run` is read before `--force`',
+    "read the file's first line, then ${NAME}",
+    'Read `x` and then the rest',
+    'out.push(`${read("a.txt")} of ${total}`);',
+    'a note that we read $next later',
+    'mapfile `lines`',
+    'a page on printf -v `name` here',
+    'getopts spec `name`',
+  ];
+  const headers = [
+    "python3 - <<'EOF'", "python3 <<'EOF'", "python -I <<'EOF'", "python3 -I - <<'EOF'", "python3 -I -u - <<'EOF'", 'python3 - <<"EOF"',
+    "py -3 - <<'EOF'", "python.exe - <<'EOF'", "node <<'EOF'", "node - a.json <<'EOF'", "node --input-type=module - <<'EOF'",
+    "deno <<'EOF'", "bun - <<'EOF'", "ruby <<'EOF'", "perl <<'EOF'", "cd /e/w/t1 && python3 -I - <<'EOF'", "cd 'a dir' && node <<'EOF'",
+    'cd "/e/w/a dir" && python3 <<\'EOF\'', 'python3 -I - "$F" \'two words\' --check docs/a.md <<\'EOF\'', "python3 - $F/x.md <<'EOF'",
+  ];
+  const allowed = [
+    ...headers.flatMap((header) => prose.map((line) => `${header}\n${line}\nEOF`)),
+    ...prose.map((line) => `python3 - <<'EOF'\ns = 1\n${line}\nEOF\ngit status && node --test test/help.test.ts`),
+    ...prose.map((line) => `python3 <<-'EOF'\n\t${line}\n\tEOF\ngit status`),
+  ];
+  const run = 'read CB_ROLE';
+  const stays = [
+    // the builtin as a command of its own
+    run, 'read $n', 'IFS= read -r $n', 'while read -r CB_ROLE; do :; done', 'x | read $n', 'builtin read $n', 'command read $n',
+    'mapfile -t $n < f', 'readarray CB_AGENT < f', "printf -v $n ''", 'getopts ab CB_ROLE', 'x="a;b" read CB_ROLE', "IFS=';' read -r CB_ROLE <<< x",
+    'repeat 3 read $n', 'if [[ -n x ]] read $n', 'x=`echo a b` read $n', 'x=$[1 + 2] read $n', '>! out read $n', String.raw`x=a\;b read $n`,
+    // the review of ce2bbee: bash runs read in each
+    "echo '`' ` read CB_ROLE <<< x && codex", 'echo \\` read CB_ROLE <<< x && codex', 'echo \\\\` read CB_ROLE <<< x && codex',
+    'x="a;b" y=\'"\'\\\' read CB_ROLE <<< x; codex', 'x="a\nb" y=\'"\'\\\' read CB_ROLE <<< x; codex',
+    'shopt -s nullglob; /no* read CB_ROLE <<< x; codex', 'setopt nullglob; /no* read CB_ROLE <<< x; codex',
+    'f() { "$@"; }; f read CB_ROLE <<< x; codex', 'shopt -s expand_aliases\nalias x=\nx read CB_ROLE <<< x; codex',
+    // not a script heredoc: a shell reads the body, or the delimiter is bare (the shell expands the body itself)
+    ...["bash <<'EOF'", "sh <<'EOF'", "zsh <<'EOF'", "bash -s <<'EOF'", "source /dev/stdin <<'EOF'", ". /dev/stdin <<'EOF'",
+      "eval \"$(cat)\" <<'EOF'", "python3x <<'EOF'", "cat <<'EOF' | bash", 'python3 <<EOF', 'node - <<-EOF'].map((h) => `${h}\n${run}\nEOF`),
+    // the header does not start the command: what stands before it may redefine the interpreter's name or hold the line in a string
+    ...['python3() { eval "$(cat)"; }', 'shopt -s expand_aliases\nalias python3=bash', 'echo "', 'cat <<\'A\'\nA', '# note']
+      .map((first) => `${first}\npython3 <<'EOF'\n${run}\nEOF`),
+    ...["true && python3 - <<'EOF'", "x=1; python3 <<'EOF'", "cd /x; python3 <<'EOF'", "cd $D && python3 <<'EOF'",
+      "cd \"$(pick)\" && python3 <<'EOF'", "cd /x || python3 <<'EOF'", "x | python3 <<'EOF'", "(python3 <<'EOF'", "/x/python3 <<'EOF'"]
+      .map((h) => `${h}\n${run}\nEOF`),
+    // header text after which bash opens no heredoc, or not this one: the next lines are shell
+    ...["python3 - #<<'EOF'", "python3 - x #<<'EOF'", "# python3 - <<'EOF'", "python3 - \\<<'EOF'", "python3 - $[1 <<'EOF'", "python3 - ${x <<'EOF'",
+      "python3 - $((1 <<'EOF'", "python3 - $'a <<'EOF'", "python3 - \"a <<'EOF'", "python3 - 'a <<'EOF'", "python3 - <<<'EOF'",
+      "python3 - <<'EOF' ; read CB_ROLE", "python3 - <<'EOF' && read CB_ROLE", "python3 - <<'A' <<'EOF'"].map((h) => `${h}\n${run}\nEOF`),
+    // where the body ends: the shell runs what follows
+    `python3 <<'EOF'\nx = 1\nEOF\n${run}`, `python3 <<-'EOF'\nx = 1\n\tEOF\n${run}`, `python3 <<'EOF'\nx = 1\nEOF\r\n${run}`,
+    `python3 <<'EOF'\nx = 1\nEO\rF\n${run}\nEOF`, `python3 <<'EOF'\nx = 1\nEO\0F\n${run}\nEOF`, `python3 <<'EOF'\nx = 1\nEOF\nbash <<'B'\n${run}\nB`,
+    `python3 <<'EOF'\ncat > f <<'Z'\nEOF\n${run}\nZ\nEOF`, `python3 <<'EOF'\ncb log 1 -b "\nEOF\n${run}\n"`, `python3 <<'EOF'\n${run}`,
+    `python3 <<'EOF'\nx = 1\nEOF\n${run}\npython3 <<'EOF'\nEOF`,
+    // every other rule still judges the body
+    "python3 <<'EOF'\nimport os\nos.system('unset $n')\nEOF", "node <<'EOF'\nunset $n\nEOF",
+  ];
+  assert.deepEqual(stays.filter((c) => kind(c).allow), [], 'let through');
+  assert.deepEqual(allowed.filter((c) => !kind(c).allow), [], 'script text refused');
+  // a script file the seat runs or sources is judged as before: the line that runs it may have renamed the interpreter
+  const sourced = evaluate({ tool: 'shell', command: '. ./x.sh', role: 'builder', readScript: () => `python3 <<'EOF'\n${run}\nEOF` });
+  assert.equal(sourced.allow, false, 'sourced script let through');
+  const budget = machineBudget();
+  const big: [string, string][] = [
+    ['a script body with no end', "python3 <<'EOF'\n" + 'read `x`\n'.repeat(20_000)],
+    ['a long script body', "python3 <<'EOF'\n" + 'read `x`\n'.repeat(20_000) + 'EOF'],
+    ['many header arguments and no marker at the end', `python3 - ${'a '.repeat(100_000)}<<'EOF' x\nread \`x\``],
+    ['dollar names in one argument', `python3 - ${'$a'.repeat(100_000)}! <<'EOF'\nread \`x\``],
+    ['a long cd path', `cd ${'a'.repeat(200_000)} && python3 x\nread \`x\``],
+  ];
+  for (const [name, command] of big) {
+    withinBudget(`#4949 ${name}`, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
   }
 });
 
