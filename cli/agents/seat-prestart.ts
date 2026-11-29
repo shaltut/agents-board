@@ -254,41 +254,42 @@ export function piRefusal(
   const localPi = join(cwd, '.pi');
   const piDirProbe = probePath(localPi, lstatFn);
   if (piDirProbe.state === 'error') {
-    return `cannot check project .pi folder (${piDirProbe.code}): refusing to start a Pi seat`;
+    return `cannot check project .pi folder (${piDirProbe.code}): fix the permissions on ${localPi} or start the seat in a clean worktree`;
   }
   if (piDirProbe.state === 'present') {
     if (piDirProbe.isLink) {
       try { statFn(localPi); } catch (e: any) {
-        return `the seat folder holds an unusable .pi link (${e?.code || 'unreadable'}): refusing to start a Pi seat`;
+        return `the seat folder holds an unusable .pi link (${e?.code || 'unreadable'}): remove the broken .pi link from the seat folder or start the seat in a clean worktree`;
       }
     }
     for (const name of PI_PROJECT_FILES) {
       const p = probePath(join(localPi, name), lstatFn);
       if (p.state === 'error') {
-        return `cannot check project-local Pi path .pi/${name} (${p.code}): refusing to start a Pi seat`;
+        return `cannot check project-local Pi path .pi/${name} (${p.code}): fix the permissions on .pi/${name} or start the seat in a clean worktree`;
       }
       if (p.state === 'present') {
-        return `the seat folder holds project-local Pi files (.pi/${name}): refusing to start a Pi seat with untrusted project-local Pi resources`;
+        return `the seat folder holds project-local Pi files (.pi/${name}): remove .pi/${name} from the seat folder or start the seat in a clean worktree`;
       }
     }
     // Catch case variants on case-sensitive filesystems (e.g. System.md, SETTINGS.JSON) too.
     let entries: string[] = [];
     try { entries = readdirFn(localPi); } catch (e: any) {
       if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') {
-        return `cannot read project .pi folder (${e?.code || 'unreadable'}): refusing to start a Pi seat`;
+        return `cannot read project .pi folder (${e?.code || 'unreadable'}): fix the permissions on ${localPi} or start the seat in a clean worktree`;
       }
     }
     for (const entry of entries) {
       if (PI_PROJECT_FILES_LOWER.has(entry.toLowerCase())) {
-        return `the seat folder holds project-local Pi files (.pi/${entry}): refusing to start a Pi seat with untrusted project-local Pi resources`;
+        return `the seat folder holds project-local Pi files (.pi/${entry}): remove .pi/${entry} from the seat folder or start the seat in a clean worktree`;
       }
     }
   }
-  // Ancestor .agents/skills (Pi 1.7.0 trust-manager.js:157-176); user's own ~/.agents/skills is always trusted and ignored.
-  const userSkills = [join(home, '.agents', 'skills')];
+  // Ancestor .agents/skills (Pi 1.7.0 trust-manager.js:157-176); Pi treats (HOME || homedir())/.agents/skills as trusted.
+  const piHome = env.HOME || home;
+  const userSkills = [join(piHome, '.agents', 'skills')];
   try {
-    const realHome = realpathSync(home);
-    if (!samePath(realHome, home, platform)) userSkills.push(join(realHome, '.agents', 'skills'));
+    const realHome = realpathSync(piHome);
+    if (!samePath(realHome, piHome, platform)) userSkills.push(join(realHome, '.agents', 'skills'));
   } catch { /* home may be synthetic in tests */ }
   const starts = [resolve(cwd)];
   try {
@@ -306,10 +307,10 @@ export function piRefusal(
         if (!userSkills.some((u) => samePath(skills, u, platform))) {
           const p = probePath(skills, lstatFn);
           if (p.state === 'error') {
-            return `cannot check ${skills} (${p.code}): refusing to start a Pi seat`;
+            return `cannot check ${skills} (${p.code}): fix the permissions on ${skills} or start the seat elsewhere`;
           }
           if (p.state === 'present') {
-            return `an ancestor or seat folder holds .agents/skills (${skills}): Pi treats it as a project resource requiring trust; refusing to start a Pi seat`;
+            return `an ancestor or seat folder holds .agents/skills (${skills}): move ${skills} or start the seat elsewhere`;
           }
         }
       }

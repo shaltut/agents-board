@@ -270,8 +270,8 @@ test('piRefusal (#5001): case variants, .pi junction, dangling junction, symlink
   const w = piWorld(t);
   const deepWs = join(w.root, 'parent', 'sub', 'ws');
   mkdirSync(deepWs, { recursive: true });
-  const check = (o: Parameters<typeof piRefusal>[4] & { cwd?: string } = {}) =>
-    piRefusal(w.env, o.cwd ?? deepWs, w.home, process.platform, { kit: w.kit, probeVersion: w.okVersion, lstat: w.isolatedLstat, ...o });
+  const check = (o: Parameters<typeof piRefusal>[4] & { cwd?: string; env?: NodeJS.ProcessEnv } = {}) =>
+    piRefusal(o.env ?? w.env, o.cwd ?? deepWs, w.home, process.platform, { kit: w.kit, probeVersion: w.okVersion, lstat: w.isolatedLstat, ...o });
 
   assert.equal(check(), null, 'clean nested seat folder passes');
 
@@ -281,23 +281,39 @@ test('piRefusal (#5001): case variants, .pi junction, dangling junction, symlink
   for (const variant of ['SETTINGS.JSON', 'System.md', 'Append_System.md', 'Skills', 'Extensions']) {
     const p = join(localPi, variant);
     if (variant.includes('.')) writeFileSync(p, '{}'); else mkdirSync(p);
-    assert.match(check() ?? '', /project-local Pi files/i, `case variant ${variant}`);
+    const why = check() ?? '';
+    assert.match(why, /project-local Pi files.*remove \.pi\/.*clean worktree/i, `case variant ${variant}`);
     rmSync(p, { recursive: true, force: true });
   }
   rmSync(localPi, { recursive: true, force: true });
+
+  // case-variant readdir branch (covers case-sensitive Linux/macOS where exact lstat returns ENOENT, plus readdir EACCES)
+  const enoent = () => { const e: any = new Error('ENOENT'); e.code = 'ENOENT'; return e; };
+  const errCode = (code: string) => { const e: any = new Error(code); e.code = code; return e; };
+  const onlyPiDir = (p: string) => { if (p === localPi) return { isSymbolicLink: () => false }; throw enoent(); };
+  assert.match(
+    check({ lstat: onlyPiDir, readdir: () => ['System.md'] }) ?? '',
+    /project-local Pi files \(\.pi\/System\.md\): remove \.pi\/System\.md.*clean worktree/,
+    'readdir catches case variant on case-sensitive FS',
+  );
+  assert.match(
+    check({ lstat: onlyPiDir, readdir: () => { throw errCode('EACCES'); } }) ?? '',
+    /cannot read project \.pi folder \(EACCES\): fix the permissions.*clean worktree/,
+    'readdir EACCES refuses by name with next step',
+  );
 
   // .pi junction to an external folder holding a trust-requiring file
   const targetDir = join(w.root, 'ext-pi-target');
   mkdirSync(targetDir, { recursive: true });
   writeFileSync(join(targetDir, 'SYSTEM.md'), 'override');
   symlinkSync(targetDir, localPi, process.platform === 'win32' ? 'junction' : 'dir');
-  assert.match(check() ?? '', /project-local Pi files.*\.pi\/SYSTEM\.md/i, '.pi junction to folder with SYSTEM.md');
+  assert.match(check() ?? '', /project-local Pi files \(\.pi\/SYSTEM\.md\): remove \.pi\/SYSTEM\.md.*clean worktree/i, '.pi junction to folder with SYSTEM.md');
   rmSync(localPi, { recursive: true, force: true });
 
   // dangling .pi junction (points to a target that does not exist)
   const missingTarget = join(w.root, 'does-not-exist-target');
   symlinkSync(missingTarget, localPi, process.platform === 'win32' ? 'junction' : 'dir');
-  assert.match(check() ?? '', /unusable \.pi link|cannot check|project-local Pi/i, 'dangling .pi junction');
+  assert.match(check() ?? '', /unusable \.pi link.*remove the broken \.pi link.*clean worktree/i, 'dangling .pi junction');
   rmSync(localPi, { recursive: true, force: true });
 
   // symlinked settings.json (real target and dangling target; skip only if OS blocks file symlinks without privilege)
@@ -309,10 +325,10 @@ test('piRefusal (#5001): case variants, .pi junction, dangling junction, symlink
     if (e?.code === 'EPERM' || e?.code === 'EACCES') fileSymlinkOk = false; else throw e;
   }
   if (fileSymlinkOk) {
-    assert.match(check() ?? '', /project-local Pi files \(\.pi\/settings\.json\)/, 'symlinked settings.json');
+    assert.match(check() ?? '', /project-local Pi files \(\.pi\/settings\.json\): remove \.pi\/settings\.json/, 'symlinked settings.json');
     rmSync(join(localPi, 'settings.json'), { force: true });
     symlinkSync(join(w.root, 'missing-settings.json'), join(localPi, 'settings.json'), 'file');
-    assert.match(check() ?? '', /project-local Pi files \(\.pi\/settings\.json\)/, 'dangling symlinked settings.json');
+    assert.match(check() ?? '', /project-local Pi files \(\.pi\/settings\.json\): remove \.pi\/settings\.json/, 'dangling symlinked settings.json');
     rmSync(join(localPi, 'settings.json'), { force: true });
   }
   rmSync(localPi, { recursive: true, force: true });
@@ -322,38 +338,43 @@ test('piRefusal (#5001): case variants, .pi junction, dangling junction, symlink
   writeFileSync(join(deepWs, '.agents', 'hooks.json'), '{}');
   assert.equal(check(), null, 'agy .agents/hooks.json without skills stays allowed');
   mkdirSync(join(deepWs, '.agents', 'skills'));
-  assert.match(check() ?? '', /\.agents\/skills/, 'cwd .agents/skills refused');
+  assert.match(check() ?? '', /\.agents\/skills.*: move .* or start the seat elsewhere/, 'cwd .agents/skills refused with next step');
   rmSync(join(deepWs, '.agents', 'skills'), { recursive: true, force: true });
 
   mkdirSync(join(w.root, 'parent', '.agents', 'skills'), { recursive: true });
-  assert.match(check() ?? '', /\.agents\/skills/, 'ancestor .agents/skills refused');
+  assert.match(check() ?? '', /\.agents\/skills.*: move .* or start the seat elsewhere/, 'ancestor .agents/skills refused with next step');
   rmSync(join(w.root, 'parent', '.agents'), { recursive: true, force: true });
 
-  // user's own ~/.agents/skills is ignored even when cwd is under home
+  // user's own (HOME || home)/.agents/skills is ignored even when cwd is under home (matches Pi trust-manager.js:158)
   const underHome = join(w.home, 'work', 'repo');
   mkdirSync(underHome, { recursive: true });
   mkdirSync(join(w.home, '.agents', 'skills'), { recursive: true });
   assert.equal(check({ cwd: underHome }), null, 'home/.agents/skills is trusted user resource');
   assert.equal(check({ cwd: w.home }), null, 'home/.agents/skills ignored when cwd is home');
+  const altHome = join(w.root, 'alt-home');
+  const underAltHome = join(altHome, 'repo');
+  mkdirSync(join(altHome, '.agents', 'skills'), { recursive: true });
+  mkdirSync(underAltHome, { recursive: true });
+  assert.equal(check({ cwd: underAltHome, env: { ...w.env, HOME: altHome } }), null, 'env.HOME/.agents/skills is trusted when HOME is set');
+  assert.match(check({ cwd: underHome, env: { ...w.env, HOME: altHome } }) ?? '', /\.agents\/skills.*: move /, 'homedir/.agents/skills is refused when HOME points elsewhere');
 
-  // lstat errors other than ENOENT/ENOTDIR (EACCES/EPERM) must refuse by name, never throw
-  const eacces = (code: string) => { const e: any = new Error(code); e.code = code; return e; };
+  // lstat errors other than ENOENT/ENOTDIR (EACCES/EPERM) must refuse by name with next step, never throw
   assert.match(
-    check({ lstat: (p) => { if (p === localPi) throw eacces('EACCES'); throw eacces('ENOENT'); } }) ?? '',
-    /EACCES/,
-    'EACCES on .pi refuses by name',
+    check({ lstat: (p) => { if (p === localPi) throw errCode('EACCES'); throw enoent(); } }) ?? '',
+    /EACCES.*fix the permissions.*clean worktree/,
+    'EACCES on .pi refuses by name with next step',
   );
   mkdirSync(localPi, { recursive: true });
   assert.match(
-    check({ lstat: (p) => { if (p.endsWith('settings.json')) throw eacces('EPERM'); return { isSymbolicLink: () => false }; } }) ?? '',
-    /EPERM/,
-    'EPERM on .pi/settings.json refuses by name',
+    check({ lstat: (p) => { if (p.endsWith('settings.json')) throw errCode('EPERM'); return { isSymbolicLink: () => false }; } }) ?? '',
+    /EPERM.*fix the permissions.*clean worktree/,
+    'EPERM on .pi/settings.json refuses by name with next step',
   );
   rmSync(localPi, { recursive: true, force: true });
   assert.match(
-    check({ lstat: (p) => { if (p.endsWith('skills')) throw eacces('EACCES'); throw eacces('ENOENT'); } }) ?? '',
-    /EACCES/,
-    'EACCES on ancestor .agents/skills refuses by name',
+    check({ lstat: (p) => { if (p.endsWith('skills')) throw errCode('EACCES'); throw enoent(); } }) ?? '',
+    /EACCES.*fix the permissions.*elsewhere/,
+    'EACCES on ancestor .agents/skills refuses by name with next step',
   );
 });
 
