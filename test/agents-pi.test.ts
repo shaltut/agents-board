@@ -1,0 +1,313 @@
+// The Pi adapter (#4964 slice 2): launch argv and env, model and effort checks, herdr-backed deliver/isAlive/close,
+// prestart guard/version/settings checks (fail closed by name), and cb doctor/models compatibility. Pure: no DB.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  PI_DEFAULT_SESSION_DIR, PI_EXTENSION_PATH, PI_MODEL, PI_TOOLS, PI_VERSION,
+  checkPiModel, createPiAdapter, piAdapter,
+} from '../cli/agents/pi.ts';
+import { ADAPTERS, AGENT_KINDS, INSTALLED, defaultModelFor, getAdapter, isAgentKind } from '../cli/agents/index.ts';
+import { EFFORTS } from '../cli/agents/effort.ts';
+import { NO_PROMPT_ENV } from '../cli/agents/env.ts';
+import { piRefusal, seatRefusal } from '../cli/agents/seat-prestart.ts';
+import { launchFor, startOne, type Launch, type Runner } from '../cli/squad-up.ts';
+import { herdrNameForPane, namelessDead } from '../cli/relay-seat.ts';
+import { agentFlagsReport, launchFlags } from '../cli/agent-flags.ts';
+import { LIST_ARGS, parseModels } from '../cli/models.ts';
+import type { LaunchInput, SeatHandle } from '../cli/agents/types.ts';
+
+type Call = [string | null, string[], number | undefined];
+const recorder = (res: { status: number | null; stdout?: string; stderr?: string; error?: Error } = { status: 0 }) => {
+  const calls: Call[] = [];
+  return { calls, run: (m: string | null, a: string[], t?: number) => { calls.push([m, a, t]); return res; } };
+};
+const seat = (extra: Partial<SeatHandle> = {}): SeatHandle => ({ machine: 'testbox', pane: 'p1', herdrName: 'demo-b1-m', agent: 'pi', ...extra });
+const input = (extra: Partial<LaunchInput> = {}): LaunchInput =>
+  ({ name: 'demo-B1@m', role: 'builder', repo: 'main', agent: 'pi', model: 'anthropic/claude-sonnet-4-5', board: 'C:/w/board', cwd: 'C:/w/x', ...extra });
+
+test('registry: pi resolves to piAdapter, is installed, needs no CB_MCP_GATE_OK, and has no default model', () => {
+  assert.ok(AGENT_KINDS.includes('pi'));
+  assert.ok(INSTALLED.has('pi'));
+  assert.equal(isAgentKind('pi'), true);
+  assert.equal(ADAPTERS.pi, piAdapter);
+  assert.equal(getAdapter('pi', { env: {} }), piAdapter);
+  assert.throws(() => getAdapter('pi', { installed: new Set(['claude'] as const), env: {} }), /agent "pi" is not installed yet/);
+  assert.equal(piAdapter.kind, 'pi');
+  assert.equal(piAdapter.relayStart, 'pane-prestart');
+  assert.equal(piAdapter.mcpGate, null);
+  for (const r of ['builder', 'lead', 'reviewer', 'qa']) assert.equal(defaultModelFor('pi', r), null);
+});
+
+test('buildLaunch: exact argv, no-prompt + offline env, Claude-only env stripped, prestart required', () => {
+  const spec = piAdapter.buildLaunch(input({
+    effort: 'high',
+    env: {
+      GITHUB_PERSONAL_ACCESS_TOKEN: 'drop',
+      CLAUDE_CODE_MESSAGING_SOCKET: 'drop',
+      ANTHROPIC_API_KEY: 'drop',
+      anthropic_auth_token: 'drop',
+      CLAUDECODE: '1',
+      CB_ROLE: 'builder',
+      CB_AGENT: 'pi',
+      CB_PROTECTED_BRANCHES: 'main',
+    },
+  }));
+  assert.equal(spec.kind, 'pi');
+  assert.deepEqual(spec.args, [
+    '-ne', '--no-mcp',
+    '-e', PI_EXTENSION_PATH,
+    '--no-approve', '--no-skills', '--no-prompt-templates',
+    '--tools', PI_TOOLS,
+    '--session-dir', PI_DEFAULT_SESSION_DIR,
+    '--model', 'anthropic/claude-sonnet-4-5',
+    '--thinking', 'high',
+  ]);
+  assert.deepEqual(spec.env, {
+    ...NO_PROMPT_ENV,
+    CB_ROLE: 'builder',
+    CB_AGENT: 'pi',
+    CB_PROTECTED_BRANCHES: 'main',
+    PI_OFFLINE: '1',
+  });
+  assert.deepEqual(spec.prestart, { args: [] });
+  assert.ok(!spec.args.includes('powershell') && !PI_TOOLS.split(',').includes('powershell'), 'powershell is never enabled');
+});
+
+test('buildLaunch: empty model omits --model, absent effort omits --thinking, custom session dir env is honoured', () => {
+  const spec = piAdapter.buildLaunch(input({ model: '', effort: undefined, env: { PI_CODING_AGENT_SESSION_DIR: '/tmp/pi-sess' } }));
+  assert.ok(!spec.args.includes('--model'));
+  assert.ok(!spec.args.includes('--thinking'));
+  assert.equal(spec.args[spec.args.indexOf('--session-dir') + 1], '/tmp/pi-sess');
+});
+
+test('model checks: provider/model required; bare Claude aliases and malformed names throw', () => {
+  for (const ok of ['', 'anthropic/claude-sonnet-4-5', 'openai/gpt-5.4', 'openrouter/anthropic/claude-3.5-sonnet:free', 'google-gemini-cli/gemini-2.5-pro']) {
+    assert.doesNotThrow(() => checkPiModel(ok), ok);
+    if (ok) assert.ok(PI_MODEL.test(ok), ok);
+  }
+  for (const bad of ['opus', 'sonnet', 'haiku', 'fable', 'claude-sonnet-4-5', 'bad provider/m', 'Anthropic/m', 'a/', '/m', 'a/b;rm']) {
+    assert.throws(() => piAdapter.buildLaunch(input({ model: bad })), /provider\/model|Claude alias/i, bad);
+  }
+});
+
+test('effort checks: off through max accepted, anything else rejected by name', () => {
+  assert.deepEqual(EFFORTS.pi, ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+  for (const e of EFFORTS.pi!) {
+    const a = piAdapter.buildLaunch(input({ effort: e })).args;
+    assert.equal(a[a.indexOf('--thinking') + 1], e);
+  }
+  for (const bad of ['ultra', 'High', 'high --no-mcp']) {
+    assert.throws(() => piAdapter.buildLaunch(input({ effort: bad })), /pi seat demo-B1@m: effort must be one of/);
+  }
+});
+
+test('mcpOff: -ne and --no-mcp turn MCP off per run, so mcpGate is null', () => {
+  const m = piAdapter.mcpOff('C:/w/board');
+  assert.deepEqual([m.args, m.env, piAdapter.mcpGate], [['-ne', '--no-mcp'], {}, null]);
+  assert.ok(m.note.length > 10);
+});
+
+test('deliver, isAlive, readStatus, close, quota: herdr-backed like codex/agy; close sends /quit; quota stays off', async () => {
+  const { calls, run } = recorder();
+  const a = createPiAdapter(run);
+  await a.deliver(seat({ herdr: 'macbook' }), 'hello pi');
+  assert.deepEqual(calls, [['macbook', ['agent', 'prompt', 'demo-b1-m', 'hello pi'], 15_000]]);
+
+  const fail = recorder({ status: 1, stderr: 'agent_blocked' });
+  await assert.rejects(createPiAdapter(fail.run).deliver(seat(), 'SECRET-BODY'), (e: Error) =>
+    /agent_blocked/.test(e.message) && !/SECRET-BODY/.test(e.message));
+  await assert.rejects(a.deliver(seat({ herdrName: undefined }), 'x'), /no herdr name/);
+
+  assert.equal(await createPiAdapter(recorder({ status: 0 }).run).isAlive(seat()), true);
+  assert.equal(await createPiAdapter(recorder({ status: 1, stderr: 'agent_not_found' }).run).isAlive(seat()), false);
+  assert.equal(await createPiAdapter(recorder({ status: 1, stderr: 'transient' }).run).isAlive(seat()), true);
+  assert.equal(await createPiAdapter(recorder({ status: 0 }).run).isAlive(seat({ herdrName: undefined })), false);
+
+  assert.deepEqual(await a.readStatus(seat(), { agent_status: 'idle' }), { state: 'idle', safeToClose: true });
+  assert.deepEqual(await a.readStatus(seat(), { agent_status: 'done' }), { state: 'done', safeToClose: true });
+  assert.deepEqual(await a.readStatus(seat(), { agent_status: 'working' }), { state: 'working', safeToClose: false });
+  assert.deepEqual(await a.readStatus(seat(), null), { state: 'unknown', safeToClose: false });
+
+  const closeRec = recorder();
+  assert.equal(await createPiAdapter(closeRec.run).close(seat({ herdr: 'macbook' }), closeRec.run), 'sent');
+  assert.deepEqual(closeRec.calls[0]?.slice(0, 2), ['macbook', ['agent', 'prompt', 'demo-b1-m', '/quit']]);
+  assert.equal(await a.close(seat({ herdrName: undefined }), closeRec.run), 'failed');
+  assert.equal(await a.close(seat(), () => ({ status: 1 })), 'failed');
+
+  assert.equal(a.detectQuotaStop(seat(), null, 'out of credits'), null);
+  assert.equal(a.atQuotaBanner('out of credits'), false);
+});
+
+test('relay-seat: pi is HERDR_NAMED so a nameless pi relay reads dead and herdrNameForPane matches kind pi', () => {
+  assert.equal(namelessDead('pi', undefined), true);
+  assert.equal(namelessDead('pi', 'demo-b1-pc'), false);
+  const list = { result: { agents: [{ name: 'demo-b1-pc', pane_id: 'w2:p3', agent: 'pi' }] } };
+  assert.equal(herdrNameForPane(list, 'w2:p3', 'pi'), 'demo-b1-pc');
+  assert.equal(herdrNameForPane(list, 'w2:p3', 'codex'), null);
+});
+
+test('static specs: guardInstallSpec, userRulesFile, instructionMapping, trustSpec, disableAskSpec', () => {
+  const g = piAdapter.guardInstallSpec('C:/w/board/', 'win32');
+  assert.equal(g.targetPath, PI_EXTENSION_PATH);
+  assert.equal(g.shimFile, 'C:/w/board/kit/guard/shim-pi.mjs');
+  assert.equal(g.matchers.win32, '.*');
+  assert.equal(piAdapter.userRulesFile('/h', {}), join('/h', '.pi', 'agent', 'AGENTS.md'));
+  assert.equal(piAdapter.userRulesFile('/h', { PI_CODING_AGENT_DIR: '/custom/pi' }), join('/custom/pi', 'AGENTS.md'));
+  assert.deepEqual(piAdapter.instructionMapping(input()).nativeFiles, ['AGENTS.md', 'CLAUDE.md', '~/.pi/agent/AGENTS.md']);
+  assert.equal(piAdapter.trustSpec(['/r'], 'win32').preseed, undefined);
+  assert.equal(piAdapter.disableAskSpec().mechanism, 'hook');
+});
+
+test('prestart: real checkout without slice 1 kit/guard Pi files refuses a Pi seat by name', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'cb-pi-real-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { CB_ROLE: 'builder', CB_AGENT: 'pi' } as NodeJS.ProcessEnv;
+  const why = seatRefusal('pi', 'pc', 'w1:p1', env, root, root, process.platform);
+  assert.ok(why !== null, 'must refuse while the Pi guard is not installed');
+  assert.match(why, /pi-extension\.js|shim-pi\.mjs|Pi guard/i);
+});
+
+const TEMPLATE = `// synthetic pi guard extension\nconst NODE = "__CB_NODE__";\nconst SHIM = "__CB_SHIM__";\nexport default function (pi) {\n  pi.on('tool_call', () => ({ block: true }));\n  pi.on('user_bash', () => ({ result: { exitCode: 1 } }));\n}\n`;
+const SHIM_BYTES = '// synthetic shim-pi.mjs\n';
+const CORE_BYTES = '// synthetic core.mjs\n';
+
+function piWorld(t: { after: (fn: () => void) => void }) {
+  const root = mkdtempSync(join(tmpdir(), 'cb-pi-prestart-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const kit = join(root, 'kit'), home = join(root, 'home'), guard = join(home, '.claude-board', 'guard'), piAgent = join(home, '.pi', 'agent'), ws = join(root, 'ws');
+  for (const d of [kit, guard, piAgent, ws]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(kit, 'core.mjs'), CORE_BYTES);
+  writeFileSync(join(kit, 'shim-pi.mjs'), SHIM_BYTES);
+  writeFileSync(join(kit, 'pi-extension.js'), TEMPLATE);
+  writeFileSync(join(guard, 'core.mjs'), CORE_BYTES);
+  writeFileSync(join(guard, 'shim-pi.mjs'), SHIM_BYTES);
+  const installedShim = join(guard, 'shim-pi.mjs');
+  const installedExt = join(guard, 'pi-extension.js');
+  writeFileSync(installedExt, TEMPLATE.replace('"__CB_NODE__"', JSON.stringify(process.execPath)).replace('"__CB_SHIM__"', JSON.stringify(installedShim)));
+  const env = { CB_ROLE: 'builder', CB_AGENT: 'pi', PI_CODING_AGENT_DIR: piAgent } as NodeJS.ProcessEnv;
+  const okVersion = () => ({ ok: true as const, version: PI_VERSION });
+  return { root, kit, home, guard, piAgent, ws, installedShim, installedExt, env, okVersion };
+}
+
+test('piRefusal: passes only when guard extension, shim, core, version and settings all check out; fails closed by name otherwise', (t) => {
+  const w = piWorld(t);
+  const check = (o: { env?: NodeJS.ProcessEnv; probeVersion?: () => { ok: true; version: string } | { ok: false; error: string } } = {}) =>
+    piRefusal(o.env ?? w.env, w.home, process.platform, { kit: w.kit, probeVersion: o.probeVersion ?? w.okVersion });
+
+  assert.equal(check(), null, 'valid installed guard + version + clean settings passes');
+
+  // wrong Pi version or missing binary
+  assert.match(check({ probeVersion: () => ({ ok: true, version: '1.8.0' }) }) ?? '', /1\.8\.0.*1\.7\.0/);
+  assert.match(check({ probeVersion: () => ({ ok: false, error: 'not found on PATH' }) }) ?? '', /pi.*not found on PATH|not installed/i);
+
+  // Pi settings.json with shellCommandPrefix, shellPath, invalid JSON, or duplicate keys
+  const settings = join(w.piAgent, 'settings.json');
+  writeFileSync(settings, JSON.stringify({ theme: 'dark' }));
+  assert.equal(check(), null, 'ordinary settings pass');
+  writeFileSync(settings, JSON.stringify({ shellCommandPrefix: 'sh -c' }));
+  assert.match(check() ?? '', /shellCommandPrefix/);
+  writeFileSync(settings, JSON.stringify({ shellPath: '/bin/sh' }));
+  assert.match(check() ?? '', /shellPath/);
+  writeFileSync(settings, '{ bad json');
+  assert.match(check() ?? '', /settings\.json.*invalid JSON|cannot parse/i);
+  writeFileSync(settings, '{"theme":"a","theme":"b"}');
+  assert.match(check() ?? '', /repeats the key "theme"/);
+  rmSync(settings);
+  assert.equal(check(), null);
+
+  // tampered core.mjs
+  writeFileSync(join(w.guard, 'core.mjs'), '// tampered\n');
+  assert.match(check() ?? '', /shim-pi\.mjs|core\.mjs|does not match/i);
+  writeFileSync(join(w.guard, 'core.mjs'), CORE_BYTES);
+  assert.equal(check(), null);
+
+  // tampered shim-pi.mjs
+  writeFileSync(w.installedShim, '// tampered\n');
+  assert.match(check() ?? '', /shim-pi\.mjs|core\.mjs|does not match/i);
+  writeFileSync(w.installedShim, SHIM_BYTES);
+  assert.equal(check(), null);
+
+  // tampered pi-extension.js (even a comment added)
+  writeFileSync(w.installedExt, TEMPLATE.replace('"__CB_NODE__"', JSON.stringify(process.execPath)).replace('"__CB_SHIM__"', JSON.stringify(w.installedShim)) + '// extra\n');
+  assert.match(check() ?? '', /pi-extension\.js.*does not match/i);
+
+  // missing pi-extension.js
+  rmSync(w.installedExt);
+  assert.match(check() ?? '', /no Pi guard extension.*pi-extension\.js/i);
+});
+
+test('squad-up: launchFor and startOne launch a Pi seat with herdr --kind pi, --agent pi, and --effort', () => {
+  const squad: any = {
+    machines: { pc: { herdr: null, repo: 'C:/src/demo', board: 'C:/board' } },
+    roles: { builder: { count: 1, agent: 'pi', model: 'anthropic/claude-sonnet-4-5', effort: 'high', machine: 'pc' } },
+    areas: [],
+  };
+  const l = launchFor('demo', squad, { name: 'demo-B1@pc', role: 'builder', repo: 'main', seatKey: '1' });
+  assert.equal(l.agent, 'pi');
+  assert.equal(l.env.CB_AGENT, 'pi');
+  assert.match(l.prompt, /--model anthropic\/claude-sonnet-4-5 --effort high --agent pi, then cb role builder, then cb next$/);
+
+  const calls: string[][] = [];
+  const run: Runner = (_m, args) => {
+    calls.push(args);
+    const [a, b] = args;
+    if (a === 'tab' && b === 'create') return { status: 0, stdout: JSON.stringify({ result: { pane: { pane_id: 'w1:p1' } } }) };
+    if (a === 'pane' && b === 'process-info') return { status: 0, stdout: JSON.stringify({ result: { process_info: { foreground_processes: [{ argv0: 'pwsh', name: 'pwsh' }] } } }) };
+    if (a === 'pane' && b === 'wait-output') {
+      const re = args[args.indexOf('--regex') + 1]!;
+      const nonce = /:([0-9a-f]+)/.exec(re)![1]!;
+      return { status: 0, stdout: JSON.stringify({ result: { matched_line: `cb-seat-ready:${nonce}` } }) };
+    }
+    return { status: 0, stdout: JSON.stringify({ result: { type: 'ok' } }) };
+  };
+  const r = startOne(l as Launch, run, {}, () => {});
+  assert.equal(r.ok, true, r.line);
+  const start = calls.find((c) => c[0] === 'agent' && c[1] === 'start')!;
+  assert.equal(start[start.indexOf('--kind') + 1], 'pi');
+  const afterDash = start.slice(start.indexOf('--') + 1);
+  assert.ok(afterDash.includes('-ne') && afterDash.includes('--no-mcp') && afterDash.includes('-e') && afterDash.includes('--thinking'));
+});
+
+test('cb models: LIST_ARGS and parseModels parse pi --list-models table and thinking column', () => {
+  assert.deepEqual(LIST_ARGS.pi, ['--list-models']);
+  const table = [
+    'Warning: something',
+    'provider       model                context  max-out  thinking  images',
+    'anthropic      claude-sonnet-4-5    200K     64K      yes       yes   ',
+    'fake-provider  fake-model-a         128K     16.4K    no        no    ',
+    'openrouter     anthropic/claude:1   200K     16K      yes       no    ',
+    'No models available. Use /login to log into a provider',
+  ].join('\n');
+  assert.deepEqual(parseModels('pi', table), [
+    { id: 'anthropic/claude-sonnet-4-5' },
+    { id: 'fake-provider/fake-model-a', efforts: ['off'] },
+    { id: 'openrouter/anthropic/claude:1' },
+  ]);
+  assert.deepEqual(parseModels('pi', 'No models available. Use /login\n'), []);
+});
+
+test('cb doctor: launchFlags for pi match Pi 1.7.0 --help', () => {
+  const lf = launchFlags('pi', 'C:/board', 'C:/w');
+  assert.equal(lf.error, undefined);
+  for (const f of ['-ne', '--no-mcp', '-e', '--no-approve', '--no-skills', '--no-prompt-templates', '--tools', '--session-dir', '--model', '--thinking']) {
+    assert.ok(lf.flags.includes(f), f);
+  }
+  const help = [
+    '  --model <pattern>              Model pattern or ID',
+    '  --session-dir <dir>            Directory for session storage',
+    '  --tools, -t <tools>            Comma-separated allowlist',
+    '  --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max',
+    '  --extension, -e <path>         Load an extension file',
+    '  --no-extensions, -ne           Disable extension discovery',
+    '  --no-mcp                       Disable built-in MCP support',
+    '  --no-skills, -ns               Disable skills discovery',
+    '  --no-prompt-templates, -np     Disable prompt template discovery',
+    '  --no-approve, -na              Ignore project-local files',
+  ].join('\n');
+  const rep = agentFlagsReport({ root: 'C:/board', probe: (k) => (k === 'pi' ? { path: '/bin/pi', version: '1.7.0', help } : { path: null }) });
+  assert.equal(rep.ok, true, rep.lines.join('\n'));
+  assert.ok(rep.lines.some((l) => /agents: pi 1\.7\.0 lists all \d+ launch flags/.test(l)));
+});

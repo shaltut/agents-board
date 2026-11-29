@@ -1,0 +1,143 @@
+// The Pi coding agent CLI (`pi`, @earendil-works/pi-coding-agent) adapter (#4964). Pure: no database, no files.
+// Delivery and liveness go through herdr (`herdr agent prompt` / `herdr agent get`), like Codex and agy; the board's
+// guard extension (~/.claude-board/guard/pi-extension.js, slice 1) is the fence, loaded via `-ne -e`.
+// Per Ahmed Q3272: no provider allowlist and no key handling by the board; Pi signs in its own way.
+import { join } from 'node:path';
+import { classifyAgentGet, realRun, type Runner } from '../squad-up.ts';
+import { checkedEffort } from './effort.ts';
+import { stripClaudeOnly, withNoPrompt } from './env.ts';
+import type { AgentAdapter, AgentState, DisableAskSpec, LaunchInput, QuotaSignal, SeatHandle } from './types.ts';
+
+/** Pinned Pi CLI version: prestart refuses any other until live guard cases are re-verified on an upgrade. */
+export const PI_VERSION = '1.7.0';
+/** provider/model (same shape as OpenCode and cb._check_model for pi). */
+export const PI_MODEL = /^[a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
+/** Built-in tools enabled for a Pi seat; notably excludes powershell (starts with -ExecutionPolicy Bypass). */
+export const PI_TOOLS = 'read,bash,edit,write,grep,find,ls';
+/** Installed guard extension path. Pi expands `~` in `-e` (verified live on 1.7.0 Windows), so one path works on every machine. */
+export const PI_EXTENSION_PATH = '~/.claude-board/guard/pi-extension.js';
+/** Default session storage outside any repo: Pi reads a project's sessionDir before trust. */
+export const PI_DEFAULT_SESSION_DIR = '~/.pi/agent/sessions';
+
+const CLAUDE_ALIASES = new Set(['opus', 'sonnet', 'haiku', 'fable']);
+const STATES = new Set<string>(['idle', 'working', 'blocked', 'done']);
+const trimSlash = (s: string) => s.replace(/[\/\\]+$/, '');
+const ok = (r: { status: number | null; error?: unknown }) => r.status === 0 && !r.error;
+
+/** Throws on a model Pi cannot be given. '' is allowed: no --model, Pi's own default. */
+export function checkPiModel(model: string): void {
+  if (model === '') return;
+  if (CLAUDE_ALIASES.has(model.toLowerCase())) throw new Error(`pi model "${model}" is a Claude alias: give provider/model (pi --list-models)`);
+  if (!PI_MODEL.test(model)) throw new Error(`pi model must be provider/model (got ${JSON.stringify(model)})`);
+}
+
+// realRun is read when a call is made, never at import: squad-up.ts imports the registry that imports this file.
+export function createPiAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): AgentAdapter {
+  const adapter: AgentAdapter = {
+    kind: 'pi',
+    relayStart: 'pane-prestart',
+
+    // `herdr agent start <name> --kind pi --pane <pane> -- <args>`.
+    // `-ne --no-mcp` disables extension discovery and built-in MCP; `-e` loads only the installed cb guard extension;
+    // `--no-approve` ignores project-local .pi settings/extensions/MCP; `--session-dir` keeps transcripts outside the repo.
+    buildLaunch(l: LaunchInput) {
+      checkPiModel(l.model);
+      const effort = checkedEffort('pi', l.name, l.effort);
+      const env = withNoPrompt(stripClaudeOnly(l.env));
+      env.PI_OFFLINE = '1'; // no version or catalog network calls at start
+      const sessionDir = env.PI_CODING_AGENT_SESSION_DIR || PI_DEFAULT_SESSION_DIR;
+      return {
+        kind: 'pi',
+        args: [
+          ...adapter.mcpOff(l.board).args,
+          '-e', PI_EXTENSION_PATH,
+          '--no-approve',
+          '--no-skills',
+          '--no-prompt-templates',
+          '--tools', PI_TOOLS,
+          '--session-dir', sessionDir,
+          ...(l.model ? ['--model', l.model] : []),
+          ...(effort ? ['--thinking', effort] : []),
+        ],
+        env,
+        prestart: { args: [] },
+      };
+    },
+
+    // herdr types the text and submits it; any failure throws so the relay keeps the message and retries.
+    // Message text is never logged or included in the error.
+    async deliver(seat: SeatHandle, text: string) {
+      if (!seat.herdrName) throw new Error('no herdr name for this pi seat');
+      const r = run(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, text], 15_000);
+      if (!ok(r)) throw new Error(`herdr agent prompt failed (exit ${r.status}): ${String(r.error?.message ?? r.stderr ?? '').replace(/\s+/g, ' ').slice(0, 120)}`);
+    },
+
+    // `herdr agent get`: exit 0 running, agent_not_found gone, anything else counts as alive.
+    async isAlive(seat: SeatHandle) {
+      if (!seat.herdrName) return false;
+      return classifyAgentGet(run(seat.herdr ?? null, ['agent', 'get', seat.herdrName], 10_000)) !== 'absent';
+    },
+
+    async readStatus(_seat, herdrAgent) {
+      const s = herdrAgent?.agent_status ?? '';
+      const state: AgentState = STATES.has(s) ? (s as AgentState) : 'unknown';
+      return { state, safeToClose: state === 'idle' || state === 'done' };
+    },
+
+    // `/quit` closes Pi's TUI. The supervisor confirms closure through isAlive.
+    async close(seat: SeatHandle, runner) {
+      if (!seat.herdrName) return 'failed';
+      return ok(runner(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, '/quit'], 30_000)) ? 'sent' : 'failed';
+    },
+
+    // Pi's quota/rate-limit wording is unknown until captured live: never trigger automatic backup switching yet (#4787).
+    atQuotaBanner: () => false,
+    detectQuotaStop: (): QuotaSignal | null => null,
+
+    guardInstallSpec(boardDir) {
+      return {
+        targetPath: PI_EXTENSION_PATH,
+        shimFile: `${trimSlash(boardDir)}/kit/guard/shim-pi.mjs`,
+        matchers: { win32: '.*', darwin: '.*', linux: '.*' },
+        notes: 'Pi extension installed under ~/.claude-board/guard/pi-extension.js (loaded via -ne -e); intercepts every tool_call through shim-pi.mjs (fail closed on unknown tools or errors) and blocks user_bash (! shell lines)',
+      };
+    },
+
+    userRulesFile(home: string, env: NodeJS.ProcessEnv) {
+      return join(env.PI_CODING_AGENT_DIR || join(home, '.pi', 'agent'), 'AGENTS.md');
+    },
+
+    instructionMapping() {
+      return {
+        nativeFiles: ['AGENTS.md', 'CLAUDE.md', '~/.pi/agent/AGENTS.md'],
+        extraArgs: [],
+        env: {},
+        note: 'Pi reads AGENTS.md and CLAUDE.md natively from the working folder, parents, and ~/.pi/agent (PI_CODING_AGENT_DIR)',
+      };
+    },
+
+    trustSpec() {
+      return {
+        dialogHint: 'none expected: Pi runs with --no-approve (ignores project-local .pi files) and --session-dir outside the repo',
+        extraArgs: [],
+      };
+    },
+
+    disableAskSpec(): DisableAskSpec {
+      return { toolName: 'none', mechanism: 'hook', target: 'kit/guard/shim-pi.mjs' };
+    },
+
+    // `-ne` and `--no-mcp` turn off extension discovery and built-in MCP support for this run: no CB_MCP_GATE_OK step.
+    mcpGate: null,
+    mcpOff() {
+      return {
+        args: ['-ne', '--no-mcp'],
+        env: {},
+        note: '-ne (--no-extensions) and --no-mcp disable extension discovery and built-in MCP support for this run; no MCP server connects',
+      };
+    },
+  };
+  return adapter;
+}
+
+export const piAdapter: AgentAdapter = createPiAdapter();

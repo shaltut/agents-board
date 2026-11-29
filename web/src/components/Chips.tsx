@@ -201,7 +201,7 @@ export function WaitsOn({ ids, className }: { ids: number[]; className?: string 
   )
 }
 
-const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', agy: 'agy' }
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', agy: 'agy', pi: 'Pi' }
 /** #4593 review 100 F3: a for:<agent> label (cb._for_agents) in plain words, as the digest says it: "for a Codex seat".
  *  null for any other tag, and for a for: label naming no agent (the board ignores those). */
 export function forSeatWords(tag: string): string | null {
