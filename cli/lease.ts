@@ -13,7 +13,7 @@ import { chooseTransport, type Transport } from './transport.ts';
  *  and the API is told the version. */
 export const supervisorBoard = (via: Transport, app: string) => (): any =>
   via.mode === 'db' ? connect(undefined, { app, max: 1 })
-    : apiBoard({ url: via.url, keyFile: via.keyFile, code: app.slice(app.indexOf('/') + 1) });
+    : apiBoard({ url: via.url, keyFile: via.keyFile, code: app.slice(app.indexOf('/') + 1), kind: 'supervisor' });
 
 export const RENEW_MS = 30_000;
 // how long after the last renewal the lease is still counted on: the board gives 180 s, less room for a late answer
@@ -51,12 +51,18 @@ export function supervisorLease(o: { connect: () => any; holder: string; clock?:
     async keep() {
       if (givenBack) throw new Error('the supervisor lease was given back: this supervisor is stopping');
       const asked = clock(); // from before the question: the board's 180 s starts no earlier
-      if (token) {
-        if (!await ask((s) => call('lease_renew', { name: 'supervisor', token }, s))) return "the supervisor lease is no longer this supervisor's: another took it";
-      } else {
-        const r = await ask((s) => call('lease_take', { name: 'supervisor', holder: o.holder }, s));
-        if (!r.token) return `another supervisor is running: ${r.holder} holds the lease, for ${r.left_s} s more unless it renews it`;
-        token = r.token;
+      try {
+        if (token) {
+          if (!await ask((s) => call('lease_renew', { name: 'supervisor', token }, s))) return "the supervisor lease is no longer this supervisor's: another took it";
+        } else {
+          const r = await ask((s) => call('lease_take', { name: 'supervisor', holder: o.holder }, s));
+          if (!r.token) return `another supervisor is running: ${r.holder} holds the lease, for ${r.left_s} s more unless it renews it`;
+          token = r.token;
+        }
+      } catch (e: any) {
+        // #4969: the board refused the supervisor key (401): end like a lost lease instead of retrying every 30 s
+        if (e?.code === 'CB_KEY_REFUSED') return msg(e);
+        throw e;
       }
       sureFrom = asked;
       return null;

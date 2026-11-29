@@ -44,7 +44,7 @@ export async function keyCmd(args: string[], o: Opts = {}): Promise<{ out: strin
     // the API even where cb still goes to its database: this asks about the key
     const target = chooseTransport(kind, { ...env, CB_DATABASE_URL: '' }, file);
     if (target.mode !== 'api') throw new Error(`set CB_BOARD_URL, the board's https address, in .env or the environment, then cb key check ${kind}`);
-    const board = apiBoard({ url: target.url, keyFile: target.keyFile, code: releaseOf() ?? 'unknown', replyTimeoutMs: o.replyTimeoutMs });
+    const board = apiBoard({ url: target.url, keyFile: target.keyFile, code: releaseOf() ?? 'unknown', kind, replyTimeoutMs: o.replyTimeoutMs });
     let who: any;
     try { who = await board.hello(); } catch (e: any) {
       throw new Error(`could not check the ${kind} key with the board at ${target.url}: ${e?.message || e?.code}`);

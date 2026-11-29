@@ -1,6 +1,8 @@
 import { test, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
+import type net from 'node:net';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1172,11 +1174,11 @@ const apiOnly = { skip: !API && 'test/supervise-api-mode.test.ts runs it' };
 async function supervisorEnv(sql: any, kind = 'supervisor') {
   const [row] = await sql`select cb.key_issue('testbox', ${kind}, null) as key`;
   const dir = mkdtempSync(join(tmpdir(), 'cb-sup-key-'));
-  return { env: worker!.env(row!.key, dir, 'supervisor'), keyFile: join(dir, 'supervisor.key') };
+  return { env: worker!.env(row!.key, dir, 'supervisor'), keyFile: join(dir, 'supervisor.key'), id: String(row!.key).split('_')[1]! };
 }
 /** `cli/supervise.ts` as its own process, against the test's API. No project is supervised here and no runner.json is
  *  found, so its tick asks herdr for nothing. */
-function supervise(env: Record<string, string | undefined>, args = ['--once']): Promise<{ code: number | null; out: string }> {
+function supervise(env: Record<string, string | undefined>, args = ['--once'], timeoutMs = 60_000): Promise<{ code: number | null; out: string }> {
   assert.ok(env.CB_BOARD_URL && !env.CB_DATABASE_URL, 'a supervisor started by a test is given the test API');
   const home = mkdtempSync(join(tmpdir(), 'cb-sup-home-'));
   const child = spawn(process.execPath, ['cli/supervise.ts', ...args], {
@@ -1186,7 +1188,7 @@ function supervise(env: Record<string, string | undefined>, args = ['--once']): 
   let out = '';
   child.stdout!.on('data', (b) => { out += b; });
   child.stderr!.on('data', (b) => { out += b; });
-  const hung = setTimeout(() => child.kill(), 60_000);
+  const hung = setTimeout(() => child.kill(), timeoutMs);
   return new Promise((ok) => child.on('close', (code) => { clearTimeout(hung); ok({ code, out }); }));
 }
 const liveLeases = async (sql: any) => (await sql`select holder from cb.leases where expires_at > now()`).map((r: any) => r.holder);
@@ -1256,4 +1258,101 @@ test('the lease thread renews over the API, and says when the lease is no longer
     await until(() => lost !== '', `the loss; ${said}`);
     assert.match(lost, /no longer this supervisor's/);
   } finally { await renewal.stop(); }
+});
+
+// ---- #4969: a revoked supervisor key exits at start and while running, naming cb key check supervisor ----
+test('#4969: cb supervise with a revoked supervisor key exits at start and names cb key check supervisor', apiOnly, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const { env, id } = await supervisorEnv(sql);
+  await sql`select cb.key_revoke(${id})`;
+  const from = worker!.seen.length;
+  // without --once: before the fix, hello() swallowed 401 and the process kept looping every 60 s
+  const r = await supervise(env, [], 8_000);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /refused this machine's supervisor key \(401\): run cb key check supervisor;/);
+  assert.doesNotMatch(r.out, /supervisor up|board unreachable|tick failed|cbk1_|^\s+at /m);
+  const dry = await supervise(env, ['--dry-run'], 8_000);
+  assert.equal(dry.code, 1, dry.out);
+  assert.match(dry.out, /cb key check supervisor/);
+  assert.deepEqual(worker!.seen.slice(from), []);
+});
+
+test('#4969: a supervisor key revoked while running aborts the tick and ends the lease thread like a lost lease', apiOnly, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const { env, keyFile, id } = await supervisorEnv(sql);
+  const board = apiBoard({ url: env.CB_BOARD_URL!, keyFile, code: 'test', kind: 'supervisor' }); clients.push(board);
+  const { token } = await call('lease_take', { name: 'supervisor', holder: 'testbox pid 1' }, board);
+  const until = async (done: () => boolean, what: string) => {
+    for (let i = 0; i < 200; i++) { if (done()) return; await new Promise((r) => setTimeout(r, 50)); }
+    assert.fail(`timed out: ${what}`);
+  };
+  const from = worker!.seen.length;
+  const did: string[] = [], said: string[] = [];
+  const renewal = keepAliveApart(token, { app: 'cb-supervisor/test', via: { mode: 'api', url: env.CB_BOARD_URL!, keyFile },
+    every: 100, silentMs: 60_000, abort: () => did.push('abort'), lost: (why) => did.push(why), say: (line) => said.push(line) });
+  try {
+    await until(() => worker!.seen.slice(from).filter((fn) => fn === 'lease_renew').length >= 2, `two renewals; ${said}`);
+    assert.deepEqual(did, []);
+    await sql`select cb.key_revoke(${id})`;
+    await until(() => did.length >= 2, `revocation; ${said}`);
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(did.length, 2, did.join(' | '));
+    assert.equal(did[0], 'abort', 'the tick is aborted first');
+    assert.match(did[1]!, /refused this machine's supervisor key \(401\): run cb key check supervisor;/);
+    assert.equal(renewal.sure(), false);
+  } finally { await renewal.stop(); }
+});
+
+test('#4969: a key revoked mid-tick ends cb supervise; a proxy 401 without x-cb-proto does not', apiOnly, async () => {
+  const stubServer = async (answer: (url: string, n: number) => { status?: number; body?: unknown; bare?: boolean }) => {
+    let n = 0;
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        const r = answer(req.url!, ++n);
+        res.writeHead(r.status ?? 200, { 'content-type': 'application/json', ...(r.bare ? {} : { 'x-cb-proto': '1' }) });
+        res.end(r.body === undefined ? '<html>sign in</html>' : JSON.stringify(r.body));
+      });
+    });
+    await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+    const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), 'cb-sup-stub-'));
+    writeFileSync(join(dir, 'supervisor.key'), `cbk1_0123456789_${'S'.repeat(43)}\n${new URL(url).origin}\n`);
+    return {
+      env: { CB_BOARD_URL: url, CB_KEY_DIR: dir, CB_DATABASE_URL: '' },
+      close: () => { server.closeAllConnections(); server.close(); },
+    };
+  };
+  const ok = (result: unknown) => ({ body: { ok: true, result } });
+  const hello = { body: { ok: true, key: '0123456789', kind: 'supervisor', machine: 'testbox', runner: null, release: 'test' } };
+  // revoked during supervise_state (inside tick()'s per-project try/catch)
+  const mid = await stubServer((url) => {
+    if (url === '/w/v1/hello') return hello;
+    if (url.endsWith('/lease_take')) return ok({ token: '00000000-0000-0000-0000-000000000001' });
+    if (url.endsWith('/lease_renew')) return ok(true);
+    if (url.endsWith('/board_now')) return ok({ $date: new Date().toISOString() });
+    if (url.endsWith('/supervised_projects')) return ok([{ slug: 'sv' }]);
+    if (url.endsWith('/supervise_state')) return { status: 401, body: { ok: false, error: 'unknown or revoked worker key' } };
+    return ok([]);
+  });
+  try {
+    const r = await supervise(mid.env, [], 8_000);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /refused this machine's supervisor key \(401\): run cb key check supervisor;/);
+    assert.doesNotMatch(r.out, /tick failed/);
+  } finally { mid.close(); }
+  // bare 401 from a proxy on hello() does not exit: the process goes on when the board answers
+  let sawHello = 0;
+  const proxy = await stubServer((url) => {
+    if (url === '/w/v1/hello' && ++sawHello === 1) return { status: 401, bare: true };
+    if (url.endsWith('/lease_take')) return ok({ token: '00000000-0000-0000-0000-000000000002' });
+    if (url.endsWith('/lease_renew')) return ok(true);
+    if (url.endsWith('/lease_release')) return ok(true);
+    if (url.endsWith('/board_now')) return ok({ $date: new Date().toISOString() });
+    return ok([]);
+  });
+  try {
+    const r = await supervise(proxy.env, ['--once'], 8_000);
+    assert.equal(r.code, 0, r.out);
+  } finally { proxy.close(); }
 });
