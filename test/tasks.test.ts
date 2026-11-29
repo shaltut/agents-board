@@ -108,8 +108,7 @@ test('claim takes top of next', async () => {
 test('claim is exclusive', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'only', status => 'next')`;
-  const { TEST_URL } = await import('./helpers.ts');
-  const postgres = (await import('postgres')).default;
+  const { TEST_URL, postgres } = await import('./helpers.ts');
   const a = postgres(TEST_URL, { max: 1 }), b = postgres(TEST_URL, { max: 1 });
   clients.push(a, b);
   let release!: () => void;

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { TEST_URL } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
 import { freshDb, runCb } from './cb-run.ts';
 import { INSTALLED } from '../cli/agents/index.ts';

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { spawn as spawnChild, spawnSync, type SpawnOptions } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { freshDb, onProject, stranger, TEST_URL } from './helpers.ts';
 import { bridgeFiles, openBridge, seatKey } from '../cli/bridge.ts';
 import { call } from '../cli/board.ts';

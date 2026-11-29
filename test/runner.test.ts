@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { runJob, servesFolder } from '../cli/runner-job.ts';
 import { ensurePg } from '../db/pg.ts';

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { applySchema } from '../db/apply.ts';
 

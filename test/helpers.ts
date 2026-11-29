@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import postgres from 'postgres';
+import pgClient from 'postgres';
 import { testDbUrl } from '../db/pg.ts';
-import { clusterPassword } from '../db/pg-auth.ts';
+import { localAuth } from '../db/pg-auth.ts';
 import { loadRoleTexts } from '../db/roles.ts';
 
 // CB_TEST_DB lets parallel worktrees test without wiping each other's data. On Windows a worktree also gets its own
@@ -20,13 +20,10 @@ delete process.env.HOST;
 delete process.env.CB_TRUST_LOCAL;
 delete process.env.CB_BEHIND_CLOUDFLARE;
 
-/** #4946: this checkout's test cluster takes a password. The tests' own clients (postgres(TEST_URL)) and the children
- *  they start read it from PGPASSWORD; TEST_URL stays without it. Nothing is set where Postgres was started by hand. */
-export function usePassword() {
-  const password = clusterPassword(Number(new URL(TEST_URL).port));
-  if (password) process.env.PGPASSWORD = password;
-}
-usePassword(); // a cluster already up
+/** #4946: how every test builds its own database client. This checkout's test cluster takes a password: it is asked for
+ *  as the client connects, and only the cluster itself gets it. It is never put in TEST_URL or in PGPASSWORD, where any
+ *  client would send it to whatever took the port. The children the tests start find it as cb does (server/db.ts). */
+export const postgres = (url: string, options: Record<string, any> = {}) => pgClient(url, { ...options, ...localAuth(url) });
 let ready = false;
 // #4482: setup (cluster start, database, schema) took ~40 s on a loaded PC; past this it fails, in words, with what to
 // run, instead of leaving the run silent (db/pg.ts gives each step its own deadline).
@@ -61,7 +58,6 @@ export async function stranger(name: string) {
 export async function freshDb() {
   if (!ready) {
     setupTestDb();
-    usePassword();
     ready = true;
   }
   // tests seed as Ahmed too: they connect as his dashboard does (sessions can't act as ahmed)

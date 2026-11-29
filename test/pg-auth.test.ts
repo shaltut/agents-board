@@ -2,15 +2,15 @@
 // PC could sign in and run programs as the server's user). Every cluster here is a scratch one on a free port.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createServer, type AddressInfo } from 'node:net';
 import { Worker } from 'node:worker_threads';
 import postgres from 'postgres';
-import { ensurePg } from '../db/pg.ts';
-import { clusterPassword, localAuth, lockDown, otherTrustees } from '../db/pg-auth.ts';
+import { ensurePg, openRefusal, ownWorktrees, samePath } from '../db/pg.ts';
+import { clusterPassword, localAuth, lockDown, otherTrustees, requireOwn } from '../db/pg-auth.ts';
 
 const skip = process.platform !== 'win32' && 'Windows only';
 const BIN = process.env.CB_PG_BIN ?? 'C:/Program Files/PostgreSQL/16/bin';
@@ -137,22 +137,20 @@ test('the dev cluster is converted when its own checkout adopts it, and another 
   const port = await freePort();
   oldCluster(dir, port, true);
 
-  // another checkout may not use it while it takes sign-ins without a password: refused, with the checkout, the port and
-  // one command; nothing of a folder that is not its own is changed
+  // another checkout may not use it while it takes sign-ins without a password: refused, and nothing of a folder that is
+  // not its own is changed. This folder is no worktree of this repo, so the folder it names is only the server's word:
+  // it is not repeated and no command is built from it, even when it looks like a checkout with this code
   const hba = readFileSync(join(dir, 'pg_hba.conf'), 'utf8');
+  mkdirSync(join(root, 'db'));
+  writeFileSync(join(root, 'db', 'pg-auth.ts'), '');
   const refused = tryEnsure(other.dir, port, true);
   assert.equal(refused.status, 1, refused.said);
   const said = refused.said.replace(/\\/g, '/');
-  assert.match(said, new RegExp(`127\\.0\\.0\\.1:${port} .*takes sign-ins without a password.*not used`, 's'));
-  assert.ok(said.includes(root.replace(/\\/g, '/')), said);
-  // this fixture's folder runs no code of ours and is no worktree, so the command is the one that works on any of them
-  assert.match(said, /Run: "[^"]*pg_ctl\.exe" -D "[^"]*dev\/\.pgdata" stop$/m);
+  assert.match(said, new RegExp(`127\\.0\\.0\\.1:${port} takes sign-ins without a password.*not used.*stop that cluster`, 's'));
+  assert.ok(!said.includes(root.replace(/\\/g, '/')), said);
+  assert.doesNotMatch(said, /node "|pg_ctl|setup\.ts/);
   assert.equal(psql(port, 'select 1').status, 0, 'left as it was');
   assert.equal(readFileSync(join(dir, 'pg_hba.conf'), 'utf8'), hba);
-  // a checkout that has this code converts its own cluster: that is the command then
-  mkdirSync(join(root, 'db'));
-  writeFileSync(join(root, 'db', 'pg-auth.ts'), '');
-  assert.match(tryEnsure(other.dir, port, true).said.replace(/\\/g, '/'), /Run: node "[^"]*dev\/db\/setup\.ts" --test$/m);
   assert.ok(!existsSync(other.dir), 'no cluster of its own was made');
 
   assert.match(ensureInChild(dir, port, true), /now needs a password/);
@@ -351,4 +349,154 @@ test('the line a conversion prints says what an older checkout has to do', { ski
   const port = await freePort();
   oldCluster(dir, port, true);
   assert.match(ensureInChild(dir, port, false), /no password supplied.*merge main into it.*set PGPASSWORD/s);
+});
+
+// The lead's review of b44f4b8: HIGH 1 still open in test runs, and two MEDIUMs.
+
+const SHELL_PASSWORD = 'a-password-from-a-shell-0123456789';
+/** a client as the tests and cb build it, on a port where no cluster of ours is recorded */
+const shellClient = (port: number) => postgres(url(port), { max: 1, onnotice: () => {}, connect_timeout: 5, fetch_types: false, ...localAuth(url(port), join(tmp, 'no-checkout')) });
+
+for (const [way, steps] of [['in clear text', [3]], ['as its md5', [5]], ['in clear text after offering SCRAM', [10, 3]]] as [string, number[]][])
+  test(`PGPASSWORD is not sent ${way} to whatever holds a local port with no cluster of ours recorded`, { skip, timeout: 60_000 }, async () => {
+    const port = await freePort();
+    const fake = await impostor(port, steps);
+    process.env.PGPASSWORD = SHELL_PASSWORD;
+    const sql = shellClient(port);
+    try {
+      await assert.rejects(async () => { await sql`select 1`; }, /PGPASSWORD is sent only by SCRAM.*database URL/s);
+      await settle();
+      assert.ok(!fake.heard().includes(SHELL_PASSWORD), 'the password itself was sent');
+      assert.doesNotMatch(fake.heard(), /md5[0-9a-f]{32}/, 'an md5 of it was sent');
+    } finally { delete process.env.PGPASSWORD; await sql.end({ timeout: 1 }); await fake.end(); }
+  });
+
+test('a server started by hand that takes sign-ins without a password still works with PGPASSWORD set', { skip, timeout: 60_000 }, async () => {
+  const port = await freePort();
+  const fake = await impostor(port, [0]);
+  process.env.PGPASSWORD = SHELL_PASSWORD;
+  const sql = shellClient(port);
+  try {
+    sql`select 'the-query-text'`.catch(() => {});
+    await settle(); await settle();
+    assert.match(fake.heard(), /the-query-text/);
+    assert.ok(!fake.heard().includes(SHELL_PASSWORD));
+  } finally { delete process.env.PGPASSWORD; await sql.end({ timeout: 1 }); await fake.end(); }
+});
+
+test("the test helpers put no password in the environment, and their clients send a shell's PGPASSWORD to nothing in clear text", { skip, timeout: 400_000 }, async () => {
+  const port = await freePort();
+  const fake = await impostor(port, [3]);
+  // a child: the helpers set up this checkout's own test database, as every test file does
+  const js = `import(${JSON.stringify(new URL('./helpers.ts', import.meta.url).href)}).then(async (h) => {
+    const sql = await h.freshDb(); const [r] = await sql\`select current_user as u\`; await sql.end();
+    console.log('signed in as', r.u, 'PGPASSWORD', 'PGPASSWORD' in process.env ? 'set' : 'unset');
+    process.env.PGPASSWORD = ${JSON.stringify(SHELL_PASSWORD)};
+    const other = h.postgres(${JSON.stringify(url(port))}, { max: 1, connect_timeout: 5, fetch_types: false });
+    await other\`select 1\`.catch((e) => console.log('refused:', e.message));
+    await other.end({ timeout: 1 });
+  }).catch((e) => { console.log(e.message); process.exitCode = 1; })`;
+  try {
+    const r = spawnSync(process.execPath, ['-e', js], { cwd: join(import.meta.dirname, '..'), encoding: 'utf8', timeout: 360_000 });
+    assert.match(r.stdout, /signed in as cb PGPASSWORD unset/, r.stdout + r.stderr);
+    assert.match(r.stdout, /refused: .*PGPASSWORD is sent only by SCRAM/, r.stdout + r.stderr);
+    await settle();
+    assert.ok(!fake.heard().includes(SHELL_PASSWORD), 'the password itself was sent');
+  } finally { await fake.end(); }
+});
+
+// a client built straight from the library would skip the listener check
+test('every test file builds its database client with the listener check', () => {
+  const own = ['helpers.ts', 'pg-auth.test.ts', 'pg.test.ts']; // the helper itself, and the two files that pass localAuth
+  const bare = readdirSync(import.meta.dirname).filter((f) => f.endsWith('.ts') && !own.includes(f))
+    .filter((f) => /from 'postgres'|import\('postgres'\)/.test(readFileSync(join(import.meta.dirname, f), 'utf8')));
+  assert.deepEqual(bare, []);
+});
+
+// only the password block is run, never the script: the script copies a board to another machine
+const BASH = process.platform === 'win32' ? join(process.env.ProgramFiles ?? 'C:/Program Files', 'Git', 'bin', 'bash.exe') : 'bash';
+test("the copy script gives the PC cluster's password to the local psql and pg_dump only, and only by SCRAM",
+  { skip: process.platform === 'win32' && !existsSync(BASH) && 'no Git bash', timeout: 60_000 }, () => {
+    const script = readFileSync(join(import.meta.dirname, '..', 'deploy', 'copy-to-vps.sh'), 'utf8');
+    assert.doesNotMatch(script, /export\s+[^\n]*PGPASSWORD/);
+    const code = script.split('\n').filter((l) => !l.trimStart().startsWith('#'));
+    for (const l of code) if (/\$PGBIN\/(psql|pg_dump)\.exe/.test(l)) assert.match(l, /local_pg "\$PGBIN\//, l);
+    assert.ok(code.some((l) => /local_pg "\$PGBIN\/pg_dump\.exe"/.test(l)));
+    const block = /^# --- the PC cluster's password.*?^# --- end of the password block$/ms.exec(script)?.[0];
+    assert.ok(block, 'the password block');
+    const here = mkdtempSync(join(tmp, 'copy-'));
+    mkdirSync(join(here, '.pgdata'));
+    writeFileSync(join(here, '.pgdata', 'cb-password'), 'synthetic-cluster-password\n');
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    delete env.PGPASSWORD; delete env.PGREQUIREAUTH;
+    const show = 'env | grep -E "^PG(PASSWORD|REQUIREAUTH)=" | sort';
+    const run = `set -euo pipefail\n${block}\necho local; local_pg sh -c '${show}'\necho other; sh -c '${show} || true'`;
+    const r = spawnSync(BASH, ['-c', run], { cwd: here, env, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.replace(/\r/g, ''), 'local\nPGPASSWORD=synthetic-cluster-password\nPGREQUIREAUTH=scram-sha-256\nother\n');
+  });
+
+test('a command is printed only for a worktree of this repository, spelled as git spells it', { skip }, () => {
+  const tree = join(tmp, 'a-tree');
+  mkdirSync(join(tree, '.pgdata'), { recursive: true });
+  const claimed = join(tree, '.pgdata');
+  assert.match(openRefusal(5990, claimed, [tree]), /Run: "[^"]*pg_ctl\.exe" -D "[^"]*a-tree[\\/]\.pgdata" stop$/);
+  mkdirSync(join(tree, 'db'));
+  writeFileSync(join(tree, 'db', 'pg-auth.ts'), '');
+  const known = openRefusal(5990, claimed.toUpperCase(), [tree]);
+  assert.match(known, /Run: node "[^"]*a-tree[\\/]db[\\/]setup\.ts" --test$/);
+  assert.ok(known.includes(tree), "git's spelling, not the server's");
+  const unknown = openRefusal(5990, join(tmp, 'someone', '.pgdata'), [tree]);
+  assert.match(unknown, /127\.0\.0\.1:5990 .*stop that cluster/s);
+  assert.doesNotMatch(unknown, /someone|node "|pg_ctl/);
+});
+
+test("this repository's own worktrees are known from git", { skip }, () => {
+  const root = join(import.meta.dirname, '..');
+  assert.ok(ownWorktrees(root).some((t) => samePath(t, root)), ownWorktrees(root).join('\n'));
+  assert.deepEqual(ownWorktrees(tmp), []);
+});
+
+test('a folder another account owns is told apart', { skip, timeout: 60_000 }, () => {
+  const mine = join(tmp, 'mine', 'deeper');
+  mkdirSync(mine, { recursive: true });
+  writeFileSync(join(mine, 'f'), 'x');
+  requireOwn(join(tmp, 'mine'));
+  requireOwn(join(tmp, 'mine', 'not-made-yet', '.pgdata'));
+  // Windows' own folder belongs to TrustedInstaller; the check reads it and stops at the first item that is not ours
+  assert.throws(() => requireOwn(process.env.SystemRoot!), /owned by S-1-5-80-/);
+});
+
+/** a user who may write into Windows' folder would really make a cluster there in the red state: that row is left out */
+function mayWriteSystemRoot() {
+  try { rmSync(mkdtempSync(join(process.env.SystemRoot!, 'cb-4946-')), { recursive: true }); return true; } catch { return false; }
+}
+test('no cluster is made in a folder another account owns', { skip: skip || (mayWriteSystemRoot() && 'this user may write there'), timeout: 120_000 }, async () => {
+  const r = tryEnsure(join(process.env.SystemRoot!, 'cb-4946-no-such-folder', '.pgdata'), await freePort(), false);
+  assert.equal(r.status, 1, r.said);
+  assert.match(r.said, /owned by S-1-5-80-/);
+});
+
+test('closing a folder refuses one that holds a link, before changing it or what the link names', { skip, timeout: 60_000 }, () => {
+  const folder = join(tmp, 'linked'), target = join(tmp, 'link-target');
+  mkdirSync(folder); mkdirSync(target);
+  openToEveryUser(target);
+  symlinkSync(target, join(folder, 'link'), 'junction');
+  const before = [sddl(folder), sddl(target)];
+  assert.throws(() => lockDown(folder), /is a link/);
+  assert.throws(() => lockDown(join(folder, 'link')), /is a link/);
+  assert.deepEqual([sddl(folder), sddl(target)], before);
+});
+
+test('a stopped cluster is not started from a folder the check refuses', { skip, timeout: 300_000 }, async () => {
+  const { dir } = checkout('linked-cluster');
+  const port = await freePort();
+  oldCluster(dir, port, false);
+  const target = join(tmp, 'planted');
+  mkdirSync(target);
+  symlinkSync(target, join(dir, 'planted'), 'junction');
+  const r = tryEnsure(dir, port, false);
+  assert.equal(r.status, 1, r.said);
+  assert.match(r.said, /is a link/);
+  assert.notEqual(spawnSync(join(BIN, 'pg_ctl.exe'), ['-D', dir, 'status'], { stdio: 'ignore' }).status, 0, 'it was started');
 });

@@ -3,7 +3,7 @@
 // Needs the sign-in tables of #4868.
 import { test, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
 
 const { app, loginFails } = await import('../server/main.ts');

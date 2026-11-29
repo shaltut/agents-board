@@ -1,7 +1,7 @@
 // Epics (one level of ordered steps) and task-on-task blockers (#341).
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { TEST_URL } from './helpers.ts';
 import { freshDb, runCb as cb } from './cb-run.ts';
 

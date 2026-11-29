@@ -3,7 +3,7 @@
 // closed to everyone but this user, SYSTEM and the administrators: on Windows every new connection reads pg_hba.conf
 // again, so whoever could write it could switch the password off. The password never goes into a URL, a log or an
 // error: a client asks for it as it connects.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { Socket } from 'node:net';
@@ -44,12 +44,13 @@ export function clusterPassword(port: number, root = ROOT): string | undefined {
   }
 }
 
-/** postmaster.pid says which port a cluster had, not that it is still the one there: a crashed cluster leaves the file,
- *  and any program may then take the port. postgres.js sends the password itself to a server that asks for it in clear
- *  text, an md5 of it to one that asks for that, and believes any server that says "signed in". So where a private
- *  cluster's password would be offered, only a SCRAM sign-in gets through: it sends proof and never the password, and it
- *  counts only once the server has proved it holds the same password. answering.inClear covers the instant in which
- *  postgres.js asks for the password to send as it is: it is then never given a cluster's. */
+/** A port says nothing about what listens on it: postmaster.pid says which port a cluster had (a crashed one leaves the
+ *  file, a stopped one removes it), and any program may take it. postgres.js sends the password itself to a server that
+ *  asks for it in clear text, an md5 of it to one that asks for that, and believes any server that says "signed in". So
+ *  on this machine no password, a cluster's or PGPASSWORD, is ever sent either way: only SCRAM, which sends proof and
+ *  never the password. Where a private cluster is recorded on the port, the sign-in also counts only once the server has
+ *  proved it holds the same password. answering.inClear covers the instant in which postgres.js asks for the password to
+ *  send as it is: it is then given none. A password written in the URL is its writer's choice and is not covered. */
 function scramOnlySocket(port: number, root: string, answering: { inClear: boolean }) {
   const socket = new Socket();
   const emit = socket.emit.bind(socket) as (event: string | symbol, ...args: any[]) => boolean;
@@ -63,9 +64,15 @@ function scramOnlySocket(port: number, root: string, answering: { inClear: boole
       pending = pending.subarray(message.length);
       const asks = message[0] === 0x52 && message.length >= 9 ? message.readUInt32BE(5) : undefined; // Authentication
       const inClear = asks === 3 || asks === 5;
-      if ((inClear || (asks === 0 && !proved)) && clusterPassword(port, root)) {
+      const ours = inClear || (asks === 0 && !proved) ? clusterPassword(port, root) : undefined;
+      if (ours) {
         socket.destroy(new Error(`what answers on 127.0.0.1:${port} is not the Postgres this password belongs to: it asked for no SCRAM sign-in, `
           + 'or did not finish one. Nothing was sent to it. If that cluster crashed, another program may hold its port: run node db/setup.ts --test in its checkout'));
+        break;
+      }
+      if (inClear && process.env.PGPASSWORD) {
+        socket.destroy(new Error(`what answers on 127.0.0.1:${port} asked for the password itself or its md5. On this PC PGPASSWORD is sent only by SCRAM, `
+          + 'so nothing was sent. If you started that server and it needs this, put the password in the database URL'));
         break;
       }
       answering.inClear = inClear;
@@ -93,7 +100,7 @@ export function localAuth(url: string, root = ROOT): { password?: () => string; 
   const port = Number(u.port || 5432);
   const answering = { inClear: false };
   return {
-    password: () => (answering.inClear ? undefined : clusterPassword(port, root)) ?? process.env.PGPASSWORD ?? '',
+    password: () => (answering.inClear ? '' : clusterPassword(port, root) ?? process.env.PGPASSWORD ?? ''),
     // postgres.js expects the socket it is given to be on its way: what it writes meanwhile is sent once it connects
     socket: (options) => {
       const socket = scramOnlySocket(port, root, answering) as Socket & { host?: string; port?: number };
@@ -139,8 +146,51 @@ export function otherTrustees(sddl: string, sid: string): string[] {
   return [...others];
 }
 
+// Windows PowerShell 5.1 with .NET calls only, so no module has to load. One line out: what is wrong, or nothing
+const NOT_OWN = `$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$mine = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')
+function Refuse($why) { [Console]::Out.WriteLine($why); exit 3 }
+function CheckOwner($path, [bool]$folder) {
+  $acl = if ($folder) { [System.IO.Directory]::GetAccessControl($path, 'Owner') } else { [System.IO.File]::GetAccessControl($path, 'Owner') }
+  $who = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+  if ($mine -notcontains $who) { Refuse "$path is owned by $who, not by you" }
+}
+$dir = $env:CB_OWN_DIR
+$above = [System.IO.Path]::GetDirectoryName($dir)
+while ($above -and -not [System.IO.Directory]::Exists($above)) { $above = [System.IO.Path]::GetDirectoryName($above) }
+if ($above) { CheckOwner $above $true }
+$todo = New-Object System.Collections.Stack
+if ([System.IO.Directory]::Exists($dir)) { $todo.Push($dir) }
+while ($todo.Count) {
+  $path = $todo.Pop()
+  try {
+    $is = [System.IO.File]::GetAttributes($path)
+    if ($is -band [System.IO.FileAttributes]::ReparsePoint) { Refuse "$path is a link" }
+    $folder = [bool]($is -band [System.IO.FileAttributes]::Directory)
+    CheckOwner $path $folder
+    if ($folder) { foreach ($inside in [System.IO.Directory]::GetFileSystemEntries($path)) { $todo.Push($inside) } }
+  } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { } # a running server removes its temporary files
+}
+exit 0
+`;
+
+/** #4946: a folder's owner can give itself any right back, whatever the access list says, and on the data drives another
+ *  user can make a .pgdata before we do. So a cluster folder, everything in it and the folder it is in must belong to
+ *  this user, SYSTEM or the administrators, and nothing in it may be a link. A folder not made yet: what it would be
+ *  made in. Fails closed. */
+export function requireOwn(dir: string): void {
+  const r = spawnSync(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(NOT_OWN, 'utf16le').toString('base64')],
+    { encoding: 'utf8', env: { ...process.env, CB_OWN_DIR: resolve(dir), PGPASSWORD: undefined }, windowsHide: true, timeout: 120_000 });
+  if (r.status === 0) return;
+  const why = String(r.stdout).trim() || String(r.stderr || r.error?.message || `PowerShell ended with ${r.status}`).trim();
+  throw new Error(`the cluster folder ${resolve(dir)} is not used, and nothing was changed: ${why}. If you did not put it there, look at it before anything else. `
+    + 'A test cluster can be deleted and made again by node db/setup.ts --test; a cluster whose data you need must first be made yours');
+}
+
 /** Closes a folder, and what is inside it, to everyone but this user, SYSTEM and the administrators. Fails closed. */
 export function lockDown(dir: string): void {
+  requireOwn(dir); // before anything is changed: icacls on a link, or on another's folder, is not ours to run
   const run = (exe: string, args: string[]) =>
     execFileSync(system32(exe), args, { encoding: 'utf8', stdio: 'pipe', windowsHide: true, timeout: 120_000 });
   const out = mkdtempSync(join(tmpdir(), 'cb-acl-'));
@@ -162,4 +212,5 @@ export function lockDown(dir: string): void {
   } catch (e: any) {
     throw new Error(`could not close ${dir} to other users: ${String(e?.stderr || e?.message || e).trim()}`);
   } finally { rmSync(out, { recursive: true, force: true }); }
+  requireOwn(dir); // closed now: what another user made in it while it was open is still theirs, and is refused
 }

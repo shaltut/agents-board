@@ -4,7 +4,7 @@ import { spawnSync, type SpawnSyncOptions } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { clusterPort, lockDown, newPassword, passwordFile, rememberCluster, savedPassword, savePassword, scramVerifier } from './pg-auth.ts';
+import { clusterPort, lockDown, newPassword, passwordFile, rememberCluster, requireOwn, savedPassword, savePassword, scramVerifier } from './pg-auth.ts';
 
 const ROOT = join(import.meta.dirname, '..');
 const PGDATA = join(ROOT, '.pgdata');
@@ -45,7 +45,10 @@ export function ensurePg(dir = PGDATA, port = 5434, adopt = true): void {
     return;
   }
   if (!existsSync(join(dir, 'PG_VERSION'))) create(dir);
-  if (!running(dir)) start(dir, port, adopt);
+  if (!running(dir)) {
+    requireOwn(dir); // the server runs what this folder's settings say, as this user
+    start(dir, port, adopt);
+  }
   const at = clusterPort(dir) ?? port;
   if (!takesNoPassword(dir) && !savedPassword(dir)) return; // given a password some other way: nothing to do here
   // pg_ctl status only says that some process has postmaster.pid's number: after a crash it can be another cluster's
@@ -59,6 +62,7 @@ export function ensurePg(dir = PGDATA, port = 5434, adopt = true): void {
 }
 
 function create(dir: string): void {
+  requireOwn(dir); // before it is made: whoever owns the folder it goes in could swap it
   mkdirSync(dir, { recursive: true });
   lockDown(dir);
   const password = newPassword();
@@ -92,7 +96,7 @@ function psql(port: number, statement: string, how: SignIn) {
       PGSSLMODE: 'disable', PGREQUIREAUTH: how.scram ? 'scram-sha-256' : undefined } }, QUICK, `psql on port ${port}`);
 }
 
-const samePath = (a: string, b: string) => {
+export const samePath = (a: string, b: string) => {
   const real = (p: string) => { try { return realpathSync.native(p).toLowerCase(); } catch { return resolve(p).toLowerCase(); } };
   return real(a) === real(b);
 };
@@ -137,17 +141,34 @@ function requirePassword(dir: string, port: number, how: SignIn): void {
     + 'A checkout or release older than #4946 now fails there with "no password supplied": merge main into it, or until then set PGPASSWORD in its shell to the line in that file.');
 }
 
+/** The folders of this repository's worktrees, as git lists them (the main checkout too); none where there is no git. */
+export function ownWorktrees(root: string): string[] {
+  const env = { ...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_COMMON_DIR: undefined };
+  const r = spawnSync('git', ['-C', root, 'worktree', 'list', '--porcelain'], { encoding: 'utf8', env, windowsHide: true, timeout: QUICK });
+  return r.status === 0 ? [...r.stdout.matchAll(/^worktree (.+?)\r?$/gm)].map((m) => resolve(m[1]!)) : [];
+}
+
+/** Why an open cluster is refused. `folder` is only what whatever answers on the port says, and anyone may answer there:
+ *  it is never repeated and no command is built from it. A command is given only when it names a worktree git knows, and
+ *  is then built from git's spelling of it. */
+export function openRefusal(port: number, folder: string, trees: string[]): string {
+  const refused = `the Postgres on 127.0.0.1:${port} takes sign-ins without a password, from any user of this PC, so it is not used. Its databases stay as they are.`;
+  const tree = trees.find((t) => samePath(join(t, '.pgdata'), folder));
+  if (!tree) {
+    return `${refused} It is not a cluster of any worktree of this repository, so no command is given for it: stop that cluster from where it was started, `
+      + `or have it ask for a password (netstat -ano shows which process listens on the port).`;
+  }
+  // a checkout with this code gives its own cluster a password and keeps it running; any other can only be stopped
+  const fix = existsSync(join(tree, 'db', 'pg-auth.ts')) ? `node "${join(tree, 'db', 'setup.ts')}" --test` : `"${pgCtl}" -D "${join(tree, '.pgdata')}" stop`;
+  return `${refused} It is the cluster of the checkout ${tree}. Run: ${fix}`;
+}
+
 /** #4946: another checkout's cluster that takes sign-ins without a password is not used: using it would keep the hole
- *  open. It is that checkout's to change. Only this repo's clusters (.pgdata): one started by hand is its owner's. */
+ *  open. It is that checkout's to change. Only this repo's kind of cluster (.pgdata): one started by hand is its owner's. */
 function refuseOpen(port: number): void {
   const r = psql(port, 'show data_directory', NO_PASSWORD);
   const folder = String(r.stdout ?? '').trim();
-  if (r.status !== 0 || basename(folder) !== '.pgdata') return;
-  const checkout = dirname(folder);
-  // a checkout with this code gives its own cluster a password and keeps it running; any other can only be stopped
-  const fix = existsSync(join(checkout, 'db', 'pg-auth.ts')) ? `node "${join(checkout, 'db', 'setup.ts')}" --test` : `"${pgCtl}" -D "${folder}" stop`;
-  throw new Error(`the Postgres on 127.0.0.1:${port} belongs to the checkout ${checkout} and takes sign-ins without a password, from any user of this PC, `
-    + `so it is not used. Its databases stay as they are. Run: ${fix}`);
+  if (r.status === 0 && basename(folder) === '.pgdata') throw new Error(openRefusal(port, folder, ownWorktrees(ROOT)));
 }
 
 function start(dir: string, port: number, adopt: boolean): void {

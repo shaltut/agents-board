@@ -1184,17 +1184,26 @@ themselves; no URL or `.env` holds it. Which folder serves each port is noted in
 
 - **A cluster from before this** (trust: no password) is converted the first time the new code runs setup, the tests or
   starts it **from the checkout that holds it**. It keeps its data and prints one line saying where the password is.
-  Another checkout whose setup, server or tests would use it over 5434 changes nothing there and **refuses**: the message
-  names that checkout and port and gives one command. That is `node <checkout>/db/setup.ts --test` where the checkout has
-  this code (it converts, and touches only the test database), else `pg_ctl ... stop` on its folder (its databases stay;
-  update the checkout before starting it again). A `cb` that connects without starting or setting up anything does not
-  make this check.
+  Another checkout whose setup, server or tests would use it over 5434 changes nothing there and **refuses**, naming the
+  port. When the server there says it is the cluster of a worktree of this repository (the main checkout counts), the
+  message names that checkout and gives one command: `node <checkout>/db/setup.ts --test` where it has this code (it
+  converts, and touches only the test database), else `pg_ctl ... stop` on its folder (its databases stay; update the
+  checkout before starting it again). Otherwise it gives no command and repeats no path, because anything on the port can
+  say anything: stop that cluster from where it was started (`netstat -ano` shows which process listens). A `cb` that
+  connects without starting or setting up anything does not make this check.
 - **Only the cluster itself gets its password.** Setup changes a running server only after the server says its data
-  folder is that `.pgdata` (after a crash, `postmaster.pid` can name another cluster's process and port). Clients with
-  no password in their URL answer only a SCRAM sign-in where a cluster's password would be used, and need the server to
-  prove it holds the same password, so a program that took a crashed cluster's port is sent no password. **"is not the
-  cluster in ..."** or **"is not the Postgres this password belongs to"**: if no Postgres runs from that folder, delete
-  its `postmaster.pid`, then run `node db/setup.ts --test` in that checkout.
+  folder is that `.pgdata` (after a crash, `postmaster.pid` can name another cluster's process and port). On this
+  machine, clients with no password in their URL send no password itself and no md5 of it, not even the one in
+  `PGPASSWORD`: only SCRAM. Where a cluster's password would be used, they also need the server to prove it holds the same
+  password. So a program that took a cluster's port, crashed or stopped, is sent no password. **"is not the cluster in
+  ..."** or **"is not the Postgres this password belongs to"**: if no Postgres runs from that folder, delete its
+  `postmaster.pid`, then run `node db/setup.ts --test` in that checkout. **"PGPASSWORD is sent only by SCRAM"**: a server
+  you run yourself that asks for md5 or clear text needs its password in the database URL, or SCRAM.
+- **"the cluster folder ... is not used"**: an owner can always give itself access again, and on the data drives another
+  user can make a `.pgdata` before you do. So before making, closing or starting a cluster, its folder, everything in it
+  and the folder it is in must belong to you, SYSTEM or the administrators, with no link inside. If you did not make what
+  it names, look at it first. A test cluster can then be deleted and made again; a cluster whose data you need must first
+  be made yours.
 - **Checkouts, branches and releases older than this** cannot sign in to a converted or new cluster: their tests and
   `cb` fail with "no password supplied". Merge `main` into them. Until then, in that shell only, set `PGPASSWORD` from
   the file (their own worktree clusters were made without a password and keep working):
@@ -1202,8 +1211,9 @@ themselves; no URL or `.env` holds it. Which folder serves each port is noted in
   cluster only once every `cb`, relay, server and release that uses it runs the new code: on Windows the new rule
   applies to the next connection, with no restart.
 - **psql, pg_dump, a database tool:** give it the same file, never a typed or pasted password. Git Bash, from the
-  checkout: `PGPASSWORD="$(cat .pgdata/cb-password)" psql -h 127.0.0.1 -p 5434 -U cb -d claude_board`. Never print the
-  file into a terminal an agent reads, a log or the board.
+  checkout: `PGPASSWORD="$(cat .pgdata/cb-password)" PGREQUIREAUTH=scram-sha-256 psql -h 127.0.0.1 -p 5434 -U cb -d claude_board`
+  (the second setting makes psql refuse to send the password itself to whatever holds the port). Never print the file
+  into a terminal an agent reads, a log or the board.
 - **"now refuses its own password"** or a `.pgdata` with no `cb-password` that asks for one (a setup cut short while the
   cluster was being made): look at what the folder holds. A test cluster's folder may then be deleted, with the cluster
   stopped; the next run makes a new one.
