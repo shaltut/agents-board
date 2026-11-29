@@ -3254,7 +3254,6 @@ const SESSION = (what) => `${what} opens an interactive session, and what a seat
 export function stdinSession(command) {
   const cmd = String(command ?? ''), vars = new Map();
   for (const m of cmd.matchAll(VAR_SET)) vars.set(m[1], m[2].replace(/^(['"])([^]*)\1$/, '$2'));
-  vars.plain = true; // #4865: each text sessionIn reads narrows it (never widens it) while that text is read
   return sessionIn(cmd, false, 0, vars);
 }
 
@@ -3277,24 +3276,19 @@ const PS_FILTER_EXPR = new RegExp(`^${PS_BODY}$`, 'i');
 // plain characters (no # < > $ @ & ( ) { } or backtick), strings with nothing to fill in or escape, and filter blocks. Each
 // string or block starts with a character that is not plain, so the repeat reads the text one way only: linear
 const PS_PLAIN = String.raw`[\w \t\r\n.:,/\\|;?%*=+\[\]-]*`;
-const PS_PLAIN_COMMAND = new RegExp(String.raw`^${PS_PLAIN}(?:(?:'[^']*'|"[^"$\x60\\]*"|\{${PS_BODY}\})${PS_PLAIN})*$`, 'i');
-// refused anywhere: a curly quote (PowerShell pairs it with a plain one), \ before a quote (an escape to bash only) and
-// --% (PowerShell takes what follows as it stands)
-const plainFilters = (t) => !PS_QUOTE.test(t) && !/\\[\x22\x27]|--%/.test(t) && PS_PLAIN_COMMAND.test(t);
+// a string stands by itself: a blank, a new line, ; or | before it (and } after it too), never glued to other text
+const PS_STRING = String.raw`(?<![^ \t\r\n;|])(?:'[^']*'|"[^"$\x60\\]*")(?![^ \t\r\n;|}])`;
+const PS_PLAIN_COMMAND = new RegExp(String.raw`^${PS_PLAIN}(?:(?:${PS_STRING}|\{${PS_BODY}\})${PS_PLAIN})*$`, 'i');
+// refused anywhere: a curly quote (PowerShell pairs it with a plain one), two quotes side by side ('' is one quote inside a
+// string to PowerShell and nothing to bash), \ before a quote (an escape to bash only) and --% (PowerShell takes what
+// follows as it stands)
+const plainFilters = (t) => !PS_QUOTE.test(t) && !/[\x22\x27]{2}|\\[\x22\x27]|--%/.test(t) && PS_PLAIN_COMMAND.test(t);
 
-// A string handed on (pwsh -c '...', cmd /c, ssh, eval, $( )) is read as a command of its own, so it is held to the rule
-// itself: that the command around it is plain says nothing about what its quotes hold. No wrapper is read through in double
-// quotes: bash and PowerShell both fill $_ in there before the next shell sees it
 function sessionIn(cmd, fed, depth, vars = new Map()) {
-  const around = vars.plain;
-  vars.plain = around && plainFilters(cmd);
-  const found = sessionRead(cmd, fed, depth, vars);
-  vars.plain = around;
-  return found;
-}
-
-function sessionRead(cmd, fed, depth, vars) {
   if (depth > SESSION_DEPTH) return 'a command nested deeper than the guard reads';
+  // #4865: only a command typed directly is spared. How a handed-on string reads (pwsh -c, cmd /c, ssh, eval, $( )) hangs
+  // on the quoting of the shell around it, which the hook does not know, so every such string is judged as before
+  const typed = depth === 0 && plainFilters(cmd);
   // B2: a stdin copy (<&0, exec 3<&0; <&3, < /dev/stdin) goes before the split (its & would cut the segment): removing it
   // only takes a feed away, never adds one
   // #4658: find's {} is a word of its own, not a brace that ends the command (-exec bash {} runs each file as a script)
@@ -3337,7 +3331,7 @@ function sessionRead(cmd, fed, depth, vars) {
       if (at.i < 0) continue;
       let name = cmdName(p.raw[at.i]), args = dropRedirects(p.w.slice(at.i + 1));
       // (once a segment: ${ } is a variable's name and @{ } a hashtable, so neither opens a block)
-      if (at.i === 0 && vars.plain && p === pieces[k][0] && k > 0 && text.slice(segs[k - 1].end, segs[k].start) === '{'
+      if (at.i === 0 && typed && p === pieces[k][0] && k > 0 && text.slice(segs[k - 1].end, segs[k].start) === '{'
         && PS_FILTER_HEAD.test(segs[k - 1].s) && text[segs[k].end] === '}' && PS_FILTER_EXPR.test(segs[k].s)
         && !(k + 1 < n && text.slice(segs[k].end, segs[k + 1].start) === '}' && segs[k + 1].s.trim())) continue;
       if (/[$`]/.test(p.w[at.i])) {
