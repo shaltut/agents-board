@@ -58,7 +58,10 @@ his PC and MacBook and the people he shares it with all use one board.
 - **Hooks** (`hooks/`): `deny-ask.mjs` turns Claude's AskUserQuestion into `cb ask`; `session-start.mjs` points new
   sessions at `cb start`, and after a compaction or a resume hands a bound pane what `cb resume` and `cb role <role>`
   print (at most 2 s; the hint alone when the board does not answer); `usage-stop.mjs` (off until switched on:
-  maintain.md, "Usage ledger") sends each session's token totals to the board.
+  maintain.md, "Usage ledger") sends each session's token totals to the board. The two that reach the board ride the
+  seat's relay when it serves the same board; without it they use the worker API when `CB_BOARD_URL` is set (with this
+  machine's key: an address with no key is an error, never the database), else the database. `CB_DATABASE_URL` in the
+  environment always means the database (`cli/open-board.ts`).
 
 ## Who can do what
 
