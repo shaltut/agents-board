@@ -7,6 +7,7 @@ import postgres from 'postgres';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { runCb } from './cb-run.ts';
 import { help } from '../cli/help.ts';
+import { liveLine } from '../cli/jobs.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -20,7 +21,7 @@ const refusal = (re: RegExp) => (e: any) => { assert.match(String(e.message), re
 async function setup() {
   const sql = await freshDb(); clients.push(sql); // cb-web: Ahmed's dashboard
   await sql`select cb.ensure_project('demo')`;
-  await sql`update cb.projects set squad = '{"roles": {}}'::jsonb where slug = 'demo'`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
   const runner = conn('cb-runner/test');
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json(RECIPES as any)})`;
@@ -83,6 +84,27 @@ test('a role-less orch session bound to the project is its lead, so a seat', asy
   assert.ok((await add('orch@pc')).id);
 });
 
+// lead review of PR 241: the role is what the session's own cb iam said, so it counts only when the squad lists it
+test('a role the squad does not list is no seat; the lead always is', async () => {
+  const { sql, add, jobs } = await setup();
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p5','W9@mac','demo','qa'), ('pc','p6','L1@pc','demo','lead')`;
+  await assert.rejects(add('W9@mac'), refusal(NOT_SEAT));
+  assert.equal(await jobs(), 0);
+  assert.ok((await add('L1@pc')).id, 'the squad lists no lead role here');
+});
+
+test('Run again takes the seat check too: not for a caller who is no seat; Ahmed\'s from the dashboard is allowed', async () => {
+  const { sql, session, add, jobs } = await setup();
+  const { id } = await add();
+  await sql`select cb.job_cancel(${id}, 'ahmed')`;
+  // its requester queued it as a seat, and has since lost the role (or queued it before this rule)
+  await sql`update cb.sessions set role = null where actor = 'B1@mac'`;
+  await assert.rejects(session`select cb.job_retry(${id}, 'B1@mac')`, refusal(NOT_SEAT));
+  assert.equal(await jobs(), 1);
+  await sql`select cb.job_retry(${id}, 'ahmed')`;
+  assert.equal(await jobs(), 2);
+});
+
 test('Run again is a new job: refused too when no runner is live', async () => {
   const { sql, session, add, beatAgo, jobs } = await setup();
   const { id } = await add();
@@ -123,4 +145,13 @@ test('cb jobs says first whether a runner is live', async () => {
   await sql`select cb.ensure_project('zed')`;
   await beatAgo(0);
   assert.equal(first('zed'), 'runner: not live (last seen never)'); // no runner offers zed anything
+  assert.equal(first('Demo'), 'runner: live'); // the board resolves a name's case: so does this line
+  assert.match(runCb(['jobs', 'Demo'], { CB_ACTOR: 'B1@mac', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '' }).out, /^recipes: test$/m);
+  const ghost = runCb(['run', 'ghost', '--sha', 'abcdef1', '--project', 'Demo'], { CB_ACTOR: 'B1@mac', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '' });
+  assert.match(ghost.err, /no recipe ghost for Demo\. Recipes: test\. Run: cb help run$/m); // cb run's recipe list had the same typed-name match
+});
+
+test('a board from before the rule sends no mode: the line says no more than when it was seen', () => {
+  const old = [{ name: 'pc', last_seen: '2026-11-29T14:00:00Z', recipes: [{ project: 'demo' }] }];
+  assert.equal(liveLine(old, 'demo'), 'runner: not live (last seen 2026-11-29T14:00:00Z)');
 });

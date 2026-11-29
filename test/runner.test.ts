@@ -35,7 +35,7 @@ after(async () => {
 // --- setup, once for the file (freshDb truncates the recipes a runner published: never after a runner starts)
 const sql = await freshDb(); clients.push(sql);
 await sql`select cb.ensure_project('demo'), cb.ensure_project('lost')`;
-await sql`update cb.projects set squad = '{"roles": {}}'::jsonb`; // only a squad seat queues jobs (#4943)
+await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb`; // only a squad seat queues jobs (#4943)
 await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
 const session = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'claude-session' } }); clients.push(session);
 

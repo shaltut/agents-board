@@ -6330,6 +6330,7 @@ drop function if exists cb._job_tell cascade;
 drop function if exists cb.job_add cascade;
 drop function if exists cb._runner_live cascade;
 drop function if exists cb._need_runner cascade;
+drop function if exists cb._need_seat cascade;
 drop function if exists cb.job_get cascade;
 drop function if exists cb.jobs_list cascade;
 drop function if exists cb.jobs_ended cascade;
@@ -6423,6 +6424,21 @@ end $$;
 create function cb._runner_live(r cb.runners) returns boolean language sql stable as $$
   select r.mode = 'on' and coalesce(r.last_seen > now() - interval '90 seconds', false)
 $$;
+-- Who may queue a job (#4943): a squad seat of the project. Its latest session there in the last day has a role that the
+-- project's squad lists, as the role is only what the session's own cb iam said. The lead of a project with a squad
+-- always is one (an orch with no role is its lead, as cb._is_lead has it).
+create function cb._need_seat(a text, p text) returns void language plpgsql stable as $$
+#variable_conflict use_variable
+begin
+  if not exists (
+       select 1 from (select coalesce(s.role, case when a = 'orch' or a like 'orch@%' then 'lead' end) as role
+                        from cb.sessions s where s.actor = a and s.project = p and s.last_seen > now() - interval '1 day'
+                       order by s.last_seen desc limit 1) s
+         join cb.projects pr on pr.slug = p and pr.squad is not null
+        where s.role = 'lead' or (pr.squad -> 'roles') ? s.role) then
+    raise exception '% is not a squad seat of % (no bound session in the last day with a role its squad lists): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', a, p;
+  end if;
+end $$;
 create function cb._need_runner(p text, repo text, recipe text) returns void language plpgsql stable as $$
 #variable_conflict use_variable
 begin
@@ -6450,15 +6466,7 @@ begin
   if p is null then raise exception 'project is required'; end if;
   -- #4559: refused with words, so cb run --wait never sits silent on a job no runner will take
   if not cb._live(p) then raise exception '%: its runner jobs wait, and no new one is queued until Ahmed enables it', cb._state_words(p); end if;
-  -- #4943: only a squad seat of the project: its latest session there in the last day has a role (an orch with none is
-  -- the lead, as cb._is_lead has it), in a project with a squad
-  if not cb._is_dashboard() and not exists (
-       select 1 from (select s.role from cb.sessions s where s.actor = a and s.project = p and s.last_seen > now() - interval '1 day'
-                       order by s.last_seen desc limit 1) s
-        where coalesce(s.role, case when a = 'orch' or a like 'orch@%' then 'lead' end) is not null
-          and exists (select 1 from cb.projects pr where pr.slug = p and pr.squad is not null)) then
-    raise exception '% is not a squad seat of % (no bound session with a role in its squad in the last day): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', a, p;
-  end if;
+  if not cb._is_dashboard() then perform cb._need_seat(a, p); end if;
   sha := lower(trim(coalesce(sha, '')));
   if sha !~ '^[0-9a-f]{7,40}$' then raise exception 'sha must be 7 to 40 hex characters'; end if;
   params := coalesce(params, '{}'::jsonb);
@@ -6480,6 +6488,7 @@ create function cb.jobs_list(project text default null) returns jsonb language p
 declare p text := cb.read_project(project);
 begin
   return jsonb_build_object(
+    'project', p, -- the name as the board resolved it (an alias, another case): cb matches recipes and runners by it (#4943)
     'jobs', coalesce((select jsonb_agg(to_jsonb(j) order by coalesce(j.pos, j.id), j.id) from cb.jobs j -- claim order (#4527)
                       where j.state in ('queued','running') and (p is null or j.project = p)), '[]'::jsonb),
     -- live, by the board's clock (#4943): cb jobs says it first
@@ -6754,6 +6763,7 @@ begin
   if j.requester <> a and not cb._queue_manager(a, j.project) then
     raise exception 'only the requester, the lead of % or Ahmed can run job #% again', j.project, id;
   end if;
+  if not cb._is_owner(a) then perform cb._need_seat(a, j.project); end if;  -- #4943: it queues a job, as job_add does
   if j.state in ('queued', 'running') then raise exception 'job #% has not ended: stop it first, or wait for it', id; end if;
   if not cb._live(j.project) then raise exception '%: no new job is queued until Ahmed enables it', cb._state_words(j.project); end if;  -- #4559, as job_add
   perform pg_advisory_xact_lock(hashtext('cb-job-queue'));

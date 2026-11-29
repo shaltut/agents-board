@@ -308,7 +308,7 @@ test('runner: cb run is refused in words, job_claim skips the project\'s jobs an
 });
 
 /** Only a squad seat queues runner jobs (#4943): both projects get a squad and their sessions a role. */
-const seats = (sql: any) => sql`with s as (update cb.projects set squad = '{"roles": {}}'::jsonb returning 1)
+const seats = (sql: any) => sql`with s as (update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb returning 1)
   update cb.sessions set role = 'builder' where role is null`;
 
 // two cedar jobs waiting and one running, one atlas job waiting

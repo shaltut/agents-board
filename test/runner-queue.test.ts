@@ -19,7 +19,7 @@ async function setup() {
   const sql = await freshDb(); clients.push(sql); // cb-web: the dashboard
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.ensure_project('other')`;
-  await sql`update cb.projects set squad = '{"roles": {}}'::jsonb`; // only a squad seat queues jobs (#4943)
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb`; // only a squad seat queues jobs (#4943)
   // L1 leads demo by role (any name); orch@x is bound to demo with no role: the board's lead too (cb._is_lead), as for cancel
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values
     ('mac','p2','B1@mac','demo','builder'), ('pc','p4','L1@pc','demo','lead'), ('pc','p5','L2@pc','other','lead'), ('mac','p6','B2@mac','other','builder')`;

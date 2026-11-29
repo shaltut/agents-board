@@ -19,7 +19,7 @@ const runnerConn = () => { const c = postgres(TEST_URL, { onnotice: () => {}, co
 async function setup(logUrl = 'http://127.0.0.1:1/') {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
-  await sql`update cb.projects set squad = '{"roles": {}}'::jsonb where slug = 'demo'`; // only a squad seat queues jobs (#4943)
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`; // only a squad seat queues jobs (#4943)
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
   const runner = runnerConn();
   await runner`select cb.runner_hello('pc', ${logUrl}, ${runner.json(RECIPES as any)})`;
@@ -46,7 +46,7 @@ test('cb run queues and prints the job', async () => {
 test('cb jobs lists recipes per repo; cb run --repo sends the repo (#3703)', async () => {
   const { sql, runner } = await setup();
   await sql`select cb.ensure_project('zed')`;
-  await sql`update cb.projects set squad = '{"roles": {}}'::jsonb where slug = 'zed'`; // only a squad seat queues jobs (#4943)
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'zed'`; // only a squad seat queues jobs (#4943)
   await sql`insert into cb.sessions (machine, pane, actor, project, role, repo) values ('mac','p3','Q1@mac','zed','builder','api')`;
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json([...RECIPES,
     { project: 'zed', repo: 'api', recipe: 'test', params: {}, db: false },
@@ -82,7 +82,7 @@ test('cb run lists the recipes when the recipe is unknown or missing', async () 
 test('cb run: a runner with no recipes for the project is named, not called missing (#4601)', async () => {
   const { sql } = await setup();
   await sql`select cb.ensure_project('other')`;
-  await sql`update cb.projects set squad = '{"roles": {}}'::jsonb where slug = 'other'`; // only a squad seat queues jobs (#4943)
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'other'`; // only a squad seat queues jobs (#4943)
   await sql`update cb.sessions set project = 'other' where actor = 'B1@mac'`;
   const r = cb(['run', 'check', '--sha', 'abc1234', '--project', 'other']);
   assert.equal(r.code, 1);

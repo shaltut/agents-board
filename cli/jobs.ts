@@ -53,9 +53,10 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
     const l = await call('jobs_list', { project: o.project }, sql);
-    const m = recipeLines(l, o.project!);
+    const name: string = l.project ?? o.project!; // as the board resolved it (#4943)
+    const m = recipeLines(l, name);
     if (o.repo) return m.get(o.repo) || `none for ${o.repo}`;
-    if (!m.size) return recipesNone(l, o.project!);
+    if (!m.size) return recipesNone(l, name);
     return oneRepo(m) ? m.get('main')! : [...m].map(([repo, line]) => `${repo}: ${line}`).join('; ');
   };
   if (!o.recipe) throw new Error(`usage: cb run <recipe> --sha <sha> [--<param> <value>...] [--wait]. Recipes: ${await known()}`);
@@ -102,18 +103,20 @@ export async function endedCmd(sql: any, o: { project: string | null; requester?
 
 /** #4943: cb jobs says this first, so a session knows whether to queue a check or run it itself. For a project, only a
  *  runner that offers it counts; live is the board's word (cb._runner_live, its clock). */
-function liveLine(runners: any[], project: string | null) {
+export function liveLine(runners: any[], project: string | null) {
   const ours = project ? runners.filter((r) => r.recipes.some((x: any) => x.project === project)) : runners;
   if (ours.some((r) => r.live)) return 'runner: live';
   const last = ours.filter((r) => r.last_seen).sort((a, b) => Date.parse(b.last_seen) - Date.parse(a.last_seen))[0];
-  return `runner: not live (last seen ${last ? `${new Date(last.last_seen).toISOString().slice(0, 19)}Z${last.mode !== 'on' ? `, ${last.mode}` : ''}` : 'never'})`;
+  // no mode: a board from before #4943
+  return `runner: not live (last seen ${last ? `${new Date(last.last_seen).toISOString().slice(0, 19)}Z${last.mode && last.mode !== 'on' ? `, ${last.mode}` : ''}` : 'never'})`;
 }
 
 export async function jobsCmd(sql: any, project: string | null): Promise<Result> {
   const l = await call('jobs_list', { project }, sql);
   const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${j.runner}` : ''}`);
-  const lines = [liveLine(l.runners, project), ...(queue.length ? queue : ['no job queued or running'])];
-  const projects = project ? [project] : [...new Set<string>(l.runners.flatMap((r: any) => r.recipes.map((x: any) => x.project)))];
+  const name: string | null = l.project ?? project; // as the board resolved it: Demo and an alias match demo's recipes
+  const lines = [liveLine(l.runners, name), ...(queue.length ? queue : ['no job queued or running'])];
+  const projects = name ? [name] : [...new Set<string>(l.runners.flatMap((r: any) => r.recipes.map((x: any) => x.project)))];
   for (const p of projects) {
     const m = recipeLines(l, p);
     if (oneRepo(m)) lines.push(project ? `recipes: ${m.get('main')}` : `recipes (${p}): ${m.get('main')}`);
