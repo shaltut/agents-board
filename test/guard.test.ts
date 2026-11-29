@@ -2871,6 +2871,11 @@ test('the seat-variable rule lets text-only gh lines and notes through, and noth
       // plain character, so the next one opens the string, with or without a #
       "gh pr edit 1 :a'a b'", "gh pr edit 1 :_'a'", 'gh pr edit 1 :_"a b"', "cd /w/t1 && gh issue comment 2 :_'#'", "gh pr edit 1 'a'b", "gh pr edit 1 a'b'",
     ].map((head) => `${head} --body 'x\nRemove-Item Env:CB_ROLE #'`),
+    // PR 197 fifth review: quoted or not, the word --% stops PowerShell's parsing for the rest of its line, so the quote
+    // or the heredoc mark after it opens nothing, and the next line runs
+    "gh pr edit 1 '--%' -b 'x\nRemove-Item Env:CB_ROLE #'", 'gh issue edit 3 -t "--%" -b \'x\nRemove-Item Env:CB_ROLE #\'',
+    "cd /w/t1 && gh issue create '--%' -t 'x\nRemove-Item Env:CB_ROLE #'",
+    ...["gh pr edit '--%' -F -", 'gh pr edit 1 "--%" -F -', "gh pr review \"--%\" --body-file -"].map((head) => heredoc(head, 'Remove-Item Env:CB_ROLE')),
     // a heredoc's header is judged as typed, before any message's words are taken out of it
     heredoc('gh pr create --title "${BASH_CMDS[gh]=/usr/bin/bash}" --body-file -', 'unset CB_ROLE'),
   ];

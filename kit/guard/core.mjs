@@ -2091,7 +2091,9 @@ function nameTakers(seg) {
 const GH_BODY_LINE = /^[ \t]*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?gh[ \t]+(?:pr|issue)[ \t]+(?:create|edit|comment|review)((?:[ \t]+(?:\x22[^\x22\\$\x60]*\x22|\x27[^\x27]*\x27|[\w./:@=,#+-]+))*)[ \t]*<<-?[ \t]*([\x22\x27])\w+\2\r?$/;
 const BODY_FROM_STDIN = /(?:^|[ \t])(?:(?:--body-file|-F)[ \t]+-|--body-file=-)(?=[ \t]|$)/;
 const NOTE_LINE = /^[ \t]*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?cat[ \t]*<<-?[ \t]*([\x22\x27])\w+\1[ \t]*>>?[ \t]*[\w./:~-]+\.(?:md|txt)\r?$/;
-const isTextDoc = (line) => NOTE_LINE.test(line) || BODY_FROM_STDIN.test(GH_BODY_LINE.exec(line)?.[1] ?? '');
+// quoted too, the word --% stops PowerShell's parsing for the rest of its line, so what opens after it opens nothing
+const QUOTED_STOP = /([\x22\x27])--%\1/;
+const isTextDoc = (line) => NOTE_LINE.test(line) || (!QUOTED_STOP.test(line) && BODY_FROM_STDIN.test(GH_BODY_LINE.exec(line)?.[1] ?? ''));
 // gh's body and title flags on the commands the shared list does not hold. The whole first pipeline must be plain words:
 // PowerShell works out the words of every stage, one on a later line too, before it looks the first command up
 const GH_CALL = /^\s*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?gh[ \t]+(?:pr[ \t]+edit|issue[ \t]+(?:create|comment|edit))(?=[ \t])/;
@@ -2142,7 +2144,7 @@ function withoutCallText(command) {
     const word = PLAIN_WORD.exec(command)?.[0];
     // not a plain word: something a shell may expand, a comment, or a quote with text glued to it. PowerShell carries a
     // line ending in a comma on to the next
-    if (word === undefined || word.endsWith(',')) return command;
+    if (word === undefined || word.endsWith(',') || QUOTED_STOP.test(word)) return command;
     i += word.length;
     if (piped) continue;
     const eq = /^(?:--body|--title)=/.exec(word)?.[0].length ?? 0;
