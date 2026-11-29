@@ -4,11 +4,15 @@
 // every key here is made by that database and thrown away with it.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import net, { type AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import { freshDb } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
 import { hookInstall } from './fixtures/hook-install.ts';
+import { bridgeFiles, openBridge, seatKey } from '../cli/bridge.ts';
+import { claudeEndpointPath } from '../cli/agents/claude.ts';
 
 const { app } = await import('../server/main.ts');
 const { sql: serverSql } = await import('../server/db.ts');
@@ -69,6 +73,82 @@ test('with no name given and no pane bound, cb writes as session@<its board mach
   assert.equal(r.status, 0, r.err);
   const [event] = await sql`select actor, client from cb.events order by id desc limit 1`;
   assert.deepEqual([event.actor, event.client], ['session@testbox', keyId]);
+  assert.equal(install.fallbacks(), before);
+});
+
+// R2 on #4934: every other case runs cb with no relay. Here a relay on the API serves its pane's cb. The two hold
+// different keys, so the key on an event says which way a write went; the second run, with the relay gone, shows it does.
+test('cb in a bound pane goes through its relay on the worker API, as the pane\'s seat', { timeout: 120_000 }, async () => {
+  const { sql, cb, keyId } = await board(), before = install.fallbacks();
+  const pane = `p-cli-relay-${process.pid}`, key = seatKey('testbox', pane);
+  const seatFiles = [...['pid', 'log', 'held'].map((x) => join(tmpdir(), `cb-relay-${key}.${x}`)), bridgeFiles(key).info, claudeEndpointPath('testbox', pane)];
+  const clear = () => { for (const f of seatFiles) rmSync(f, { force: true }); };
+  const relayLog = () => { try { return readFileSync(seatFiles[1]!, 'utf8'); } catch { return 'the relay wrote no log'; } };
+
+  const [{ text }] = await sql`select cb.key_issue('testbox', 'machine', null) as text`;
+  const relayKeyId = (text as string).split('_')[1], relayKeys = join(install.root, 'relay-keys');
+  mkdirSync(relayKeys, { recursive: true });
+  writeFileSync(join(relayKeys, 'machine.key'), `${text}\n${new URL(url).origin}\n`); // as cb key install writes it
+  await sql`select cb.iam('testbox', ${pane}, 'W7@testbox', 'demo')`;
+  const paneEnv = { HERDR_PANE_ID: pane, CB_ACTOR: '' };
+  const wrote = async (summary: string) => ({ ...(await sql`select actor, project, client from cb.events where kind = 'note' and summary = ${summary}`)[0] });
+
+  // the seat's inbox: the relay stays while it listens
+  const inboxPath = process.platform === 'win32' ? String.raw`\\.\pipe\cb-cli-relay-` + process.pid : join(tmpdir(), `cb-cli-relay-${process.pid}.sock`);
+  const inbox = net.createServer((c) => { c.on('data', () => {}); c.on('error', () => {}); });
+  clear();
+  await new Promise<void>((ok) => inbox.listen(inboxPath, ok));
+  const relay = install.start('cli/relay.ts', ['--child'], { CB_BOARD_URL: url, CB_MACHINE: 'testbox', CB_KEY_DIR: relayKeys, HERDR_PANE_ID: pane,
+    CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: inboxPath, CLAUDE_CODE_MESSAGING_TOKEN: 'tok' });
+  const gone = new Promise((ok) => relay.once('exit', ok));
+  const stop = async () => {
+    if (inbox.listening) await new Promise((ok) => inbox.close(ok)); // its agent is gone: the relay leaves
+    await Promise.race([gone, wait(8000)]);
+    if (relay.exitCode === null && relay.signalCode === null) { relay.kill(); await Promise.race([gone, wait(5000)]); }
+  };
+  try {
+    let serving = false;
+    for (let i = 0; i < 200 && !serving; i++) {
+      const bridge = await openBridge(key, url, { machine: 'testbox', pane });
+      serving = !!bridge?.binding;
+      await bridge?.end();
+      if (!serving) await wait(100);
+    }
+    assert.ok(serving, relayLog());
+
+    const through = await cb(['log', 'demo', 'synthetic note through the relay'], paneEnv);
+    assert.equal(through.status, 0, `${through.err}\n${relayLog()}`);
+    assert.deepEqual(await wrote('synthetic note through the relay'), { actor: 'W7@testbox', project: 'demo', client: relayKeyId });
+    const search = await cb(['search', 'nothing-like-this'], paneEnv);
+    assert.match(search.out, /^no card in demo /, search.err); // the project is the pane's binding
+
+    await stop();
+    rmSync(bridgeFiles(key).info, { force: true }); // a killed relay leaves it behind
+    const direct = await cb(['log', 'demo', 'synthetic note with no relay'], paneEnv);
+    assert.equal(direct.status, 0, direct.err);
+    assert.deepEqual(await wrote('synthetic note with no relay'), { actor: 'W7@testbox', project: 'demo', client: keyId });
+    assert.equal(install.fallbacks(), before, 'the relay or cb went to a database');
+  } finally {
+    await stop();
+    clear();
+  }
+});
+
+// #4934, found by test/help.test.ts in API mode: cb start is advice and exits 0, but a call the board refused read as
+// "board unreachable ... (CB_REFUSED)": not what happened, and the reason and what to do about it were gone
+test('cb start says why the board refused it, and does not call that unreachable', { timeout: 120_000 }, async () => {
+  const { sql, cb } = await board(), before = install.fallbacks();
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.iam('testbox', 'p-start', 'W1@elsewhere', 'demo')`; // a name of another machine: this key refuses it
+  const name = await cb(['start'], { HERDR_PANE_ID: 'p-start', CB_ACTOR: '' });
+  assert.equal(name.status, 0, name.err);
+  assert.match(name.out, /names an actor of its machine, like name@testbox/);
+  assert.doesNotMatch(name.out, /board unreachable/);
+  install.writeKey(url); // a key this board never issued
+  const key = await cb(['start']);
+  assert.equal(key.status, 0, key.err);
+  assert.match(key.out, /refused this machine's key \(401\): run cb key check/);
+  assert.doesNotMatch(key.out, /board unreachable/);
   assert.equal(install.fallbacks(), before);
 });
 

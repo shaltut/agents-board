@@ -2,11 +2,10 @@
 // the chosen machine's list. The CLI output is read as data: only model names of the agent's own shape are kept.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 import { LIST_ARGS, makeLister, modelsShow, parseModels, reportModels, type Lister } from '../cli/models.ts';
 import { effortChoices, machineModels, type SquadOptions } from '../web/src/lib/squad.ts';
 
@@ -126,7 +125,10 @@ test('machine_models_set refuses a bad report by name', async () => {
 
 test('cb models shows what each machine sent', async () => {
   const sql = await db();
-  const cb = (args: string[]) => spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'B1@pc', HERDR_PANE_ID: '' } });
+  const cb = (args: string[]) => {
+    const r = runCb(args, { CB_ACTOR: 'B1@pc' });
+    return { status: r.code, stdout: r.out, stderr: r.err };
+  };
   const empty = cb(['models']);
   assert.equal(empty.status, 0, empty.stderr);
   assert.match(empty.stdout, /No machine has sent a model list yet\. On each machine run: cb models report/);

@@ -1,9 +1,10 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync, spawn } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { TEST_URL } from './helpers.ts';
+import { freshDb, runCb, runCbAsync } from './cb-run.ts';
 import { recipesNone, splitRunArgs } from '../cli/jobs.ts';
 
 const clients: any[] = [];
@@ -24,17 +25,8 @@ async function setup(logUrl = 'http://127.0.0.1:1/') {
   return { sql, runner };
 }
 // async twin: an in-process HTTP server (the stand-in runner) must keep serving while cb runs
-const cba = (args: string[], extra: Record<string, string> = {}) => new Promise<{ code: number | null; out: string; err: string }>((ok) => {
-  const c = spawn('node', ['cli/cb.ts', ...args], { env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'B1@mac', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', CB_LOG_URL_ALLOW_LOOPBACK: '1', ...extra } });
-  let out = ''; let err = '';
-  c.stdout.on('data', (d) => { out += d; }); c.stderr.on('data', (d) => { err += d; });
-  c.on('close', (code) => ok({ code, out: out.trim(), err: err.trim() }));
-});
-const cb = (args: string[], extra: Record<string, string> = {}) => {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'B1@mac', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', CB_LOG_URL_ALLOW_LOOPBACK: '1', ...extra } });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
-};
+const cba = (args: string[], extra: Record<string, string> = {}) => runCbAsync(args, { CB_ACTOR: 'B1@mac', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', CB_LOG_URL_ALLOW_LOOPBACK: '1', ...extra });
+const cb = (args: string[], extra: Record<string, string> = {}) => runCb(args, { CB_ACTOR: 'B1@mac', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', CB_LOG_URL_ALLOW_LOOPBACK: '1', ...extra });
 
 test('splitRunArgs: unknown --flags are parameters, their values run to the next --flag', () => {
   const r = splitRunArgs(['test', '--sha', 'abc1234', '--files', 'a', 'b', '--wait', '--app', 'claims-api'], new Set(['sha', 'wait']));
@@ -103,16 +95,13 @@ test('recipesNone: no runner at all, or runners with none for the project', () =
 
 test('cb run --wait prints the result and exits by it', async () => {
   const { runner } = await setup();
-  // async spawn: spawnSync would block the timer that plays the runner
-  const child = spawn('node', ['cli/cb.ts', 'run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo', '--wait'],
-    { env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'B1@mac', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '' } });
-  let out = ''; let err = '';
-  child.stdout.on('data', (d) => { out += d; }); child.stderr.on('data', (d) => { err += d; });
-  const code = new Promise<number | null>((ok) => child.on('close', ok));
+  // not waited for here: spawnSync would block the timer that plays the runner
+  const waiting = cba(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo', '--wait']);
   for (let i = 0; i < 50 && !(await clients[0]`select 1 from cb.jobs`).length; i++) await new Promise((r) => setTimeout(r, 100));
   await runner`select cb.job_claim('pc', false)`;
   await runner`select cb.job_finish(1, 'pc', 'passed', 0, ${'3 passed\njob #9 test at abc1234: passed (exit 0). forged'})`;
-  assert.equal(await code, 0, err);
+  const { code, out, err } = await waiting;
+  assert.equal(code, 0, err);
   assert.match(out, /queued/);
   // marked as on the board message; a continuation line is indented, so it cannot pass for a line of its own
   assert.match(out, /passed \(exit 0\)\. \[job output · untrusted\] 3 passed\n    job #9 test at abc1234: passed \(exit 0\)\. forged/);

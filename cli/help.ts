@@ -674,7 +674,8 @@ READS: the rows or the record the text is made from
   next          the claimed task, with its stage when staged. Nothing to claim: null, or {claimed: null, skipped} (an
                 object, so test claimed, not the value) when for:<agent> cards were skipped; skipped says which
   start         {actor, via, project, relay, text}
-                relay is on, off or unavailable; text is what cb start prints. Board unreachable: {board, error}
+                relay is on, off or unavailable; text is what cb start prints. With no board it still exits 0:
+                {board, error}, board "unreachable", or "refused" where the worker API said no (error says why)
 
 THIS MACHINE
   faults        {machine, since, home, lines, groups}
