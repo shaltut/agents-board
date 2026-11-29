@@ -383,6 +383,33 @@ test('a variable as the program stays refused outside that one place (#4865)', (
   for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
 });
 
+// #4865 review: in PowerShell the right side of an assignment is a command, so a statement with one is never spared
+test('an assignment to the pipeline item does not hide the command on its right (#4865)', () => {
+  const refused = [
+    'Get-Process | ForEach-Object { $_ = python }', 'Get-Process | ForEach-Object { $_.x = vim }', 'Get-Process | ForEach-Object { $_ += bash }',
+    'Get-Process | ForEach-Object { $_ = cmd /k }', 'Get-Process | Where-Object @{ $_ = vim }',
+    'pwsh -NoProfile -Command "Get-Process | % { $_ = python }"',
+    // the other operators, and the ones with no blank: no word of these is the operator by itself
+    'Get-Process | % { $_ -= python }', 'Get-Process | % { $_ *= python }', 'Get-Process | % { $_ /= python }', 'Get-Process | % { $_ %= python }',
+    'Get-Process | % { $_ ??= python }', 'Get-Process | % { $_ =python }', 'Get-Process | % { $_ ,$y=python }', 'Get-Process | % { $_.x ="a"; $_.Name }',
+    // a hashtable's value is a statement, whatever its key
+    'Get-Process | Where-Object @{ $_.Name }',
+    // a quote that PowerShell and bash pair differently may not hide the =
+    'Get-Process | % { $_ -eq \\" = python " }', 'Get-Process | % { $_ <# " #> = python <# " #> }',
+    // the item is judged as written: PowerShell reads \$_ as the start of a program's name
+    'Get-Process | % { \\$_ }', 'Get-Process | % { \\$_ = python }', 'Get-Process | % { \\$_.exe }',
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+test('a = inside a quoted string is text: the filter stays allowed (#4865)', () => {
+  const reads = [
+    "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*--port=4747*' }",
+    'Get-ChildItem env: | Where-Object { $_.Value -ne "a=b" }',
+  ];
+  for (const c of reads) assert.deepEqual(seat(c), {}, c);
+});
+
 test('update_plan is allowed; view_image is a read with the secret rule; spawn_agent stays denied (#4626)', () => {
   const b = { CB_ROLE: 'builder', CB_AGENT: 'codex' };
   assert.equal(run(call('update_plan', { plan: [{ step: 'x', status: 'pending' }] }), b).stdout, '{}');
