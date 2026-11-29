@@ -394,6 +394,10 @@ test('an assignment to the pipeline item does not hide the command on its right 
     'Get-Process | % { $_ ??= python }', 'Get-Process | % { $_ =python }', 'Get-Process | % { $_ ,$y=python }', 'Get-Process | % { $_.x ="a"; $_.Name }',
     // a hashtable's value is a statement, whatever its key
     'Get-Process | Where-Object @{ $_.Name }',
+    // a brace later in the statement cuts it here, so the = lands in a later piece: ${y} and an index by a block
+    'Get-Process | % { $_ , ${y} = python }', 'Get-Process | % { $_ , ${env:A} = cmd /k }', 'Get-Process | % { $_.x[{0}] = vim }',
+    // PowerShell reads on after a comma, so a list left open may be assigned on the next line
+    'Get-Process | % { $_ ,\n[int] $y = python }',
     // a quote that PowerShell and bash pair differently may not hide the =
     'Get-Process | % { $_ -eq \\" = python " }', 'Get-Process | % { $_ <# " #> = python <# " #> }',
     // the item is judged as written: PowerShell reads \$_ as the start of a program's name

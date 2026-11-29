@@ -3262,7 +3262,9 @@ export function stdinSession(command) {
 // reads that { as one more argument of the same command, so nothing there runs in either shell. A ; or a new line after
 // the { ends bash's command, a ( or backtick before the word may run it, and name() is a function: all stay refused.
 // PowerShell runs the right side of an assignment, and a hashtable's value (@{ k = v }), as commands: a statement with
-// a = that is not inside quotes is never spared (-eq is the comparison), and neither is a block opened by @{
+// a = that is not inside quotes is never spared (-eq is the comparison), and neither is a block opened by @{. A { that
+// follows the statement cuts it there (${y}, [{0}]), so its = may stand in a later piece: not spared either, nor is a
+// statement that ends in a comma, which PowerShell reads on from the next line
 const PS_FILTERS = new Set(['where-object', 'foreach-object', '?', '%']);
 const PS_ITEM = /^\$(?:_|PSItem)(?:\.\w+)*$/i;
 // bash and PowerShell pair quotes differently around an escape or a <# comment #>: there, any = counts
@@ -3315,7 +3317,7 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
       let name = cmdName(p.raw[at.i]), args = dropRedirects(p.w.slice(at.i + 1));
       if (at.i === 0 && p === pieces[k][0] && PS_ITEM.test(p.raw[0]) && k > 0 && text.slice(segs[k - 1].end, segs[k].start) === '{'
         && segs[k].s.trimStart().startsWith(p.raw[0]) && !/[()\x60]|@\s*$/.test(segs[k - 1].s) && PS_FILTERS.has(cmdName(lead(k - 1)))
-        && !assigns(segs[k].s)) continue;
+        && !assigns(segs[k].s) && !segs[k].s.trimEnd().endsWith(',') && text[segs[k].end] !== '{') continue;
       if (/[$`]/.test(p.w[at.i])) {
         // B1: $X read through a literal assignment in the command; any other variable or expansion is unreadable
         const v = VAR_WORD.exec(p.w[at.i]), val = v && vars.get(v[1] ?? v[2]);
