@@ -4103,6 +4103,7 @@ drop function if exists cb._squad_lacks cascade;
 drop function if exists cb._for_agents cascade;
 drop function if exists cb._for_skipped cascade;
 drop function if exists cb._review_words cascade;
+drop function if exists cb._no_stage_next_words cascade;
 drop function if exists cb._agents_words cascade;
 drop function if exists cb._kept cascade;
 drop function if exists cb._for_fits cascade;
@@ -4209,9 +4210,19 @@ $$;
 -- for any other role, and for a project with stages or one that gets no work (cb._wait_words says that).
 create function cb._review_words(project text, a text) returns text language sql stable as $$
   select case when cb._role(a) = 'reviewer' and cb._live($1) and not cb._pipeline($1)
-    then format('%s has no pipeline stages, so the board hands out no review there: the lead hands you pull requests (cb tell). '
+    then format('%s has no pipeline stages, so the board hands out no review there: builders take unassigned Next cards, and the lead hands you pull requests (cb tell). '
                 || 'Put your GO or findings in cb log <card> "..." and in a PR comment, and tell the builder. Never cb done a card you reviewed', $1)
   end
+$$;
+
+-- #4972: in a project without stages, reviewer, qa and investigator seats never claim unassigned Next cards (builders
+-- take them). What cb next (when nothing was claimed) and cb start (empty queue) tell them; null for other roles, for
+-- projects with stages, or for projects that get no work (cb._wait_words says that).
+create function cb._no_stage_next_words(project text, a text) returns text language sql stable as $$
+  select coalesce(cb._review_words($1, a),
+    case when cb._role(a) in ('qa', 'investigator') and cb._live($1) and not cb._pipeline($1)
+      then format('%s has no pipeline stages: builders take unassigned Next cards; a %s seat only claims cards assigned to it (the lead hands out work via cb tell)', $1, cb._role(a))
+    end)
 $$;
 
 -- Is the actor the lead of this project (#3746): its latest session (the one cb._role reads) is bound to the project and
@@ -4721,7 +4732,9 @@ create function cb._claimable_any(t cb.tasks, a text) returns boolean language s
     when cb._closing(a) then false
     -- #4559: the one place "no new work" lives: cb next, the cb start preview, the relay's offers and cb tick's "can take"
     when not cb._live(t.project) then false
-    when not cb._pipeline(t.project) then true
+    -- #4972: in a project without stages, reviewer/qa/investigator seats only claim cards assigned to them (builders take unassigned Next cards)
+    when not cb._pipeline(t.project) then
+      coalesce(t.assignee = a, false) or coalesce(cb._role(a) not in ('reviewer', 'qa', 'investigator'), true)
     when t.stage is null then
       case when t.type = 'research' then cb._role(a) = 'investigator' or t.assignee = a
            else cb._role(a) is null or cb._role(a) = 'lead' or t.assignee = a end
@@ -7552,10 +7565,10 @@ language sql stable as $$
    where q.asked_by = my_questions.who and q.status in ('open', 'answered', 'sent_back') order by q.id
 $$;
 
--- what cb start says in a project that gets no work, and to a reviewer where the lead hands out reviews
+-- what cb start says in a project that gets no work, and to a reviewer/qa/investigator seat where the lead hands out work
 create function cb.start_words(project text, actor text) returns jsonb language sql stable as $$
   select jsonb_build_object('wait', cb._wait_words(start_words.project),
-                            'review', cb._review_words(start_words.project, start_words.actor))
+                            'review', cb._no_stage_next_words(start_words.project, start_words.actor))
 $$;
 
 -- how a staged card in a pipeline project is finished; a part holder gets its part's line (#3703)
@@ -7670,11 +7683,11 @@ create function cb.task_goals(task bigint) returns table(id bigint, title text, 
    where gt.task_id = task_goals.task and gt.state = 'in' and g.status <> 'done' order by g.status, g.rank
 $$;
 
--- why cb next had nothing: the project gets no work (#4559), a reviewer waits for the lead (#4744), or the queued cards
+-- why cb next had nothing: the project gets no work (#4559), a reviewer/qa/investigator waits for the lead (#4744, #4972), or the queued cards
 -- are kept for another agent (#4593)
 create function cb.next_empty_words(project text, actor text) returns jsonb language sql stable as $$
   select jsonb_build_object('wait', cb._wait_words(cb.resolve(next_empty_words.project)),
-                            'review', cb._review_words(cb.resolve(next_empty_words.project), next_empty_words.actor),
+                            'review', cb._no_stage_next_words(cb.resolve(next_empty_words.project), next_empty_words.actor),
                             'skipped', cb._for_skipped(cb.resolve(next_empty_words.project), next_empty_words.actor))
 $$;
 
