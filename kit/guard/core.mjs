@@ -358,10 +358,10 @@ function stripMessagesOnce(cmd, inner) {
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
 // its text, must be code to bashReader: not in a comment, not inside a quoted word, and not past something the reader
 // cannot follow (from there the text is judged as commands). docs: the heredocs already read, which it steps over.
-// (at) -> does bash read the character at `at` as code? Asked with a growing `at`, so all asks together are one pass
-function codeReader(text, docs, bash = bashReader(text)) {
+function stripMessageArgs(text, docs, inner) {
+  const bash = bashReader(text);
   let k = 0;
-  return (at) => {
+  const isCode = (at) => {
     for (; k < docs.length && docs[k].at < at && !bash.unsure; k++) {
       const d = docs[k];
       bash.read(d.at);
@@ -375,10 +375,6 @@ function codeReader(text, docs, bash = bashReader(text)) {
     bash.read(at);
     return !bash.unsure && bash.at() === at && !inQuotes(bash.open.at(-1));
   };
-}
-function stripMessageArgs(text, docs, inner) {
-  const bash = bashReader(text);
-  const isCode = codeReader(text, docs, bash);
   let out = '', done = 0;
   MESSAGE_AT.lastIndex = 0;
   for (let m; (m = MESSAGE_AT.exec(text));) {
@@ -2065,12 +2061,6 @@ const TAKER_WORD = /read|mapfile|printf|getopts/i;
 const TAKER_ARG = { read: new Set(['-d', '-i', '-n', '-N', '-p', '-t', '-u']), mapfile: new Set(['-d', '-n', '-O', '-s', '-u', '-C', '-c']) };
 TAKER_ARG.readarray = TAKER_ARG.mapfile;
 const takenName = (t) => /[$`]/.test(t) || SEAT_VAR.test(unquote(t).split(/[<>[]/)[0]);
-// PR 197 second review: gh, herdr and cat can be redefined in too many ways to list. Shell state does not carry from one
-// tool call to the next, so a call with nothing before it in the command, but a cd to a plain path, is the program
-// itself: only that call's text is no command (#4758, #4792)
-const FIRST_CALL = String.raw`^\s*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?`;
-// herdr's own read subcommand takes no variable name
-const HERDR_READ = new RegExp(String.raw`(${FIRST_CALL}herdr(?:[ \t]+--machine[ \t]+[\w.@-]+)?[ \t]+(?:pane|agent)[ \t]+)read(?=[ \t]|$)`);
 function nameTakers(seg) {
   const w = seg.match(WORD) ?? [];
   for (let i = 0; i < w.length; i++) {
@@ -2091,64 +2081,83 @@ function nameTakers(seg) {
 }
 // #4758: text handed to gh, or written to a note, changes no variable. For the seat-variable rule alone: the shared
 // stripping drops every quoted argument of its commands, a quoted file path too, which the rules about secrets must see.
-// A heredoc is such text only when its whole header line is one of two forms (a pipe, another command or anything the
-// shell fills in is neither): gh reading its body from stdin, or cat writing a .md or .txt file. Each pattern repeats
-// only over words split by blanks, so it is linear
+// PR 197 reviews: gh and cat can be redefined, and a shell works words out before it looks a command up, in too many
+// ways to list. So this is an allow list over the command as typed in the tool call (never a script file's text, which
+// what ran before it reaches): only its first call, after at most a cd to a plain path (shell state does not carry from
+// one tool call to the next, so that call is the program itself), with nothing in it that a shell expands.
+// A heredoc is such text only when its header, the command's first line, is one of two whole forms (a pipe, another
+// command or anything the shell fills in is neither): gh reading its body from stdin, or cat writing a .md or .txt
+// file. Each pattern repeats only over words split by blanks, so it is linear
 const GH_BODY_LINE = /^[ \t]*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?gh[ \t]+(?:pr|issue)[ \t]+(?:create|edit|comment|review)((?:[ \t]+(?:\x22[^\x22\\$\x60]*\x22|\x27[^\x27]*\x27|[\w./:@=,#+-]+))*)[ \t]*<<-?[ \t]*([\x22\x27])\w+\2\r?$/;
 const BODY_FROM_STDIN = /(?:^|[ \t])(?:(?:--body-file|-F)[ \t]+-|--body-file=-)(?=[ \t]|$)/;
 const NOTE_LINE = /^[ \t]*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?cat[ \t]*<<-?[ \t]*([\x22\x27])\w+\1[ \t]*>>?[ \t]*[\w./:~-]+\.(?:md|txt)\r?$/;
 const isTextDoc = (line) => NOTE_LINE.test(line) || BODY_FROM_STDIN.test(GH_BODY_LINE.exec(line)?.[1] ?? '');
-// gh's body and title flags on the commands the shared list does not hold, gh as the command itself (after echo or in
-// quotes it is only words). A value is dropped only when it is one quoted string that bash and PowerShell both end in the
-// same place and run nothing of: no backslash before a double quote, no curly quote, and in double quotes no command or
-// brace substitution and no backtick
-const GH_TEXT_AT = new RegExp(String.raw`${FIRST_CALL}gh[ \t]+(?:pr[ \t]+edit|issue[ \t]+(?:create|comment|edit))(?=[ \t])`);
+// gh's body and title flags on the commands the shared list does not hold. The whole first pipeline must be plain words:
+// PowerShell works out the words of every stage, one on a later line too, before it looks the first command up
+const GH_CALL = /^\s*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?gh[ \t]+(?:pr[ \t]+edit|issue[ \t]+(?:create|comment|edit))(?=[ \t])/;
 const GH_TEXT_FLAG = /^(?:--body|--title|-b|-t)$/;
-const plainText = (v) => /^(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27)$/.test(v) && !/\\\x22|[\u2018-\u201f]/.test(v) && !(v[0] === '"' && /\$[({]|\x60/.test(v));
-// only a command that may hold such text pays for the second reading
+// a piece of a plain word: bare characters neither shell expands, or a quoted string both end in the same place (no
+// curly quote) and run nothing of (in double quotes no $ or backtick, and no \ before the closing quote)
+const PLAIN_PIECE = /[\w./:@=,#+~-]+|\x27[^\x27\u2018-\u201f]*\x27|\x22(?:[^\x22\x24\x60\u2018-\u201f]*[^\x22\x24\x60\\\u2018-\u201f])?\x22/y;
+const WHOLE_QUOTED = /^(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27)$/;
+const FD_COPY = /\d>&\d(?![^ \t\r\n;&|])/y;
+// where the first pipeline ends: the end, ; && ||, or a line end with no | opening the next line that is more than blanks
+// and comments. A comment runs to its line's end, so the pieces of the lookahead split one way only
+const PIPELINE_END = /$|;|&&|\|\||\r?\n(?!(?:\s|#[^\n]*(?![^\n]))*\|)/y;
+const OPEN_PIPE = /[ \t]*(?![^\r\n#])/y; // a | with its next command not on its line
+// only a command that may hold such text is read for it
 const MAY_HOLD_TEXT = /\bgh[ \t]+(?:pr|issue)[ \t]|\bcat[ \t]*<</; // cat > file <<W is already read by stripMessages
-const GH_WORD = /(?:\x22(?:\\.|[^\x22\\])*\x22|\x27[^\x27]*\x27|\\.|[^\s;&|\x22\x27\\])+/y;
-function seatText(command) {
-  if (!MAY_HOLD_TEXT.test(command)) return stripMessages(command);
-  const docs = [];
-  // a heredoc is text only when its header is the command's first line, so only the first one read can be. stripMessages
-  // takes arguments and bodies out, never a statement, so what comes first still does
-  const kept = stripMessages(command);
-  const opening = /^\s*([^\n]*)/.exec(kept)[1];
-  let later = false;
-  const text = replaceHeredocs(kept, (all, line, id) => {
-    const first = !later && line.trimStart() === opening;
-    later = true;
-    return first && isTextDoc(line) ? `${line}\n${id}` : all;
-  }, docs);
-  const head = GH_TEXT_AT.exec(text);
-  if (!head) return text;
-  const bash = bashReader(text);
-  const isCode = codeReader(text, docs, bash);
-  let out = '', done = 0, i = head[0].length, flagged = false;
+// the command with the first call's text taken out; as typed when that call holds none, or is not plain
+function withoutCallText(command) {
+  const opening = /^\s*([^\n]*)/.exec(command)[1];
+  if (isTextDoc(opening)) {
+    let later = false;
+    return replaceHeredocs(command, (all, line, id) => {
+      const first = !later && line.trimStart() === opening;
+      later = true;
+      return first ? `${line}\n${id}` : all;
+    });
+  }
+  const head = GH_CALL.exec(command);
+  if (!head) return command;
+  const values = [];
+  let i = head[0].length, flagged = false, piped = false;
   for (;;) {
     ARG_BLANKS.lastIndex = i;
-    if (!ARG_BLANKS.test(text)) break;
-    const from = ARG_BLANKS.lastIndex;
-    GH_WORD.lastIndex = from;
-    const word = GH_WORD.exec(text)?.[0];
-    if (word === undefined) break;
-    i = from + word.length;
+    if (ARG_BLANKS.test(command)) i = ARG_BLANKS.lastIndex;
+    PIPELINE_END.lastIndex = i;
+    if (PIPELINE_END.test(command)) break;
+    if (command[i] === '|') {
+      OPEN_PIPE.lastIndex = ++i;
+      if (OPEN_PIPE.test(command)) return command;
+      piped = true;
+      continue;
+    }
+    FD_COPY.lastIndex = i;
+    if (FD_COPY.test(command)) { i = FD_COPY.lastIndex; continue; }
+    const from = i;
+    while ((PLAIN_PIECE.lastIndex = i, PLAIN_PIECE.test(command))) i = PLAIN_PIECE.lastIndex;
+    const word = command.slice(from, i);
+    // nothing read: something a shell may expand. A # opens a comment, @' a PowerShell here-string, and PowerShell
+    // carries a line ending in a comma on to the next
+    if (!word || word[0] === '#' || word.endsWith(',') || /^[\w./:@=,#+~-]*@[\x22\x27]/.test(word)) return command;
+    if (piped) continue;
     const eq = /^(?:--body|--title)=/.exec(word)?.[0].length ?? 0;
     const value = flagged ? word : eq ? word.slice(eq) : '';
     flagged = !flagged && GH_TEXT_FLAG.test(word);
-    const at = i - value.length;
-    // #4827, as in stripMessageArgs: -b and -t are bash's options too, so a value deeper than this gh, which stands at
-    // no depth, is another command's (a ) with nothing open leaves the reader unsure)
-    if (!value || !plainText(value) || !isCode(at) || bash.open.length) continue;
-    out += text.slice(done, at) + '""';
-    done = i;
-    bash.skip(done);
+    if (WHOLE_QUOTED.test(value)) values.push([i - value.length, i]);
   }
-  return out + text.slice(done);
+  let out = '', done = 0;
+  for (const [from, to] of values) {
+    out += command.slice(done, from) + '""';
+    done = to;
+  }
+  return out + command.slice(done);
 }
-function seatVarChangeOne(command) {
-  const raw = seatText(String(command ?? ''));
+const seatText = (command) => stripMessages(MAY_HOLD_TEXT.test(command) ? withoutCallText(command) : command);
+// typed: the command is the tool call's own, not a script file's text
+function seatVarChangeOne(command, typed = true) {
+  const raw = (typed ? seatText : (text) => stripMessages(text))(String(command ?? ''));
   const t = SEAT_RUNS_CODE.test(raw) ? raw : blankQuoted(raw);
   if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t)) return SEAT_VARS_CHANGE;
   if (NAME_ASSIGNER.test(raw) && (hiddenNameref(raw) || assignsThrough(raw))) return SEAT_VARS_CHANGE;
@@ -2159,7 +2168,7 @@ function seatVarChangeOne(command) {
     if (u && HIDDEN_NAME.test(seg.slice(u.index + u[0].length))) return SEAT_VARS_CHANGE;
   }
   // the word walks run only where their command names appear (a cheap test first keeps big commands fast)
-  for (const seg of raw.replace(HERDR_READ, '$1herdr-read').match(SEGMENTS) ?? []) {
+  for (const seg of raw.match(SEGMENTS) ?? []) {
     if ((ENV_WORD.test(seg) && envChangesSeat(seg)) || (TAKER_WORD.test(seg) && nameTakers(seg))) return SEAT_VARS_CHANGE;
   }
   // the Env: drive and .NET take the name as text: judged unblanked (Remove-Item ("Env:" + $n), Env:CB_*)
@@ -2881,6 +2890,7 @@ const NOCLOBBER = /(&?>>?&?)[|!]/g;
 const BOTH_TO = />&(?![ \t]*[\d-])/g;
 const fenceWrite = rawAndJoined(fenceWriteOne);
 const judgeSeatVars = rawAndJoined(seatVarChangeOne);
+const judgeScriptSeatVars = rawAndJoined((text) => seatVarChangeOne(text, false)); // #4758: no text exemption in a script
 // #4861: the same verdict with a truer reason when the command names neither seat variable and passes once its inline
 // scripts' text is taken out. Only text the shell hands over as written is taken out: a heredoc with a quoted delimiter
 // whose header line ends at it, or a -c or -e string with no $( or backtick in double quotes
@@ -3038,7 +3048,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       const read = readings(text); // #4776: bash drops a script's carriage returns too
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
       for (const t of read.flatMap((r) => unredirected(r)).flatMap(withUncommented)) {
-        const why = judgeSeatVars(t) ?? freshEnv(t, hostList, role, vps);
+        const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps);
         if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
       // other languages quote their own way, so only a shell's script is held to this
