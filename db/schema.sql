@@ -316,6 +316,9 @@ create index if not exists tasks_project_status_rank on cb.tasks (project, statu
 create index if not exists tasks_assignee_status on cb.tasks (assignee, status);
 create index if not exists events_at on cb.events (at desc);
 create index if not exists events_task on cb.events (task_id);
+-- #4940: the messages to one seat since a time (cb._unreachable's waiting count, once per actor in cb.sessions_overview;
+-- the inbox's own list). Without it each count read every event of the last day: the overview went from 0.12 s to 0.9 s.
+create index if not exists events_message_to on cb.events ((data ->> 'to'), at) where kind = 'message';
 create index if not exists questions_status on cb.questions (status);
 
 -- ===========================================================================
