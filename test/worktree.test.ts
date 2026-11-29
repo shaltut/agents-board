@@ -160,6 +160,55 @@ test('on Windows, cb worktree remove catches volume-GUID junctions (\\?\\Volume{
   removeWorktree(wtTop, { cwd: repo, force: true });
 });
 
+test('on Windows in a case-sensitive parent folder, a volume-GUID junction differing only by case is unlinked and its canary survives', { skip: process.platform !== 'win32' && 'Windows case-sensitive NTFS only' }, (t) => {
+  const { root, repo, git, list } = makeRepo();
+  const csParent = join(root, 'cs-parent');
+  mkdirSync(csParent);
+  const enable = spawnSync('fsutil', ['file', 'setCaseSensitiveInfo', csParent, 'enable'], { encoding: 'utf8', windowsHide: true });
+  if (enable.status !== 0) {
+    t.skip(`cannot enable case-sensitive folder on this drive: ${(enable.stderr || enable.stdout).trim()}`);
+    return;
+  }
+  const drive = csParent.slice(0, 2);
+  const mv = spawnSync('mountvol', [drive, '/L'], { encoding: 'utf8', windowsHide: true });
+  assert.equal(mv.status, 0, `mountvol ${drive} /L: ${mv.stderr}`);
+  const volPrefix = mv.stdout.trim();
+  const asVolPath = (p: string) => volPrefix + p.slice(3);
+
+  const wt = join(csParent, 'wt');
+  const sibling = join(csParent, 'WT');
+  git('worktree', 'add', '--detach', wt, 'HEAD');
+  mkdirSync(join(sibling, 'x'), { recursive: true });
+  writeFileSync(join(sibling, 'x', 'canary.txt'), 'case-sensitive canary\n');
+
+  symlinkSync(asVolPath(join(sibling, 'x')), join(wt, 'x'), 'junction');
+  const res = removeWorktree(wt, { cwd: repo, force: true });
+  assert.equal(res.unlinked, 1, 'case-only volume junction must be unlinked');
+  assert.equal(res.fallback, false);
+  assert.equal(existsSync(wt), false);
+  assert.doesNotMatch(list(), /cs-parent\/wt/);
+  assert.equal(existsSync(join(sibling, 'x', 'canary.txt')), true, 'outside canary in WT\\x must survive');
+});
+
+test('on Windows, an 8.3 short-name worktree path is not misreported as a symbolic link or junction', { skip: process.platform !== 'win32' && 'Windows 8.3 short names only' }, (t) => {
+  const { root, repo, addWorktree, list } = makeRepo();
+  const wt = addWorktree('worktree-long-name-5007');
+  const dirOut = spawnSync('cmd.exe', ['/d', '/c', 'dir', '/x', root], { encoding: 'utf8', windowsHide: true }).stdout ?? '';
+  const m = /\b([A-Z0-9_~-]{1,8}~\d+)\s+worktree-long-name-5007\b/i.exec(dirOut);
+  if (!m) {
+    t.skip('8.3 short names are disabled on this volume');
+    return;
+  }
+  const shortPath = join(root, m[1]!);
+  assert.throws(
+    () => removeWorktree(shortPath, { cwd: repo, force: true }),
+    /full worktree path.*git worktree list/i,
+  );
+  assert.equal(existsSync(wt), true);
+  assert.match(list(), /worktree-long-name-5007/);
+  removeWorktree(wt, { cwd: repo, force: true });
+});
+
 test('a failed link walk stops before git worktree remove, says git was not run, and names what to do next', () => {
   const { repo, addWorktree, list } = makeRepo();
   const wt = addWorktree('wt-walk-fail');

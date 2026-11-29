@@ -29,34 +29,46 @@ function lstatOrNull(p: string) {
   }
 }
 
-function samePath(a: string, b: string, platform: NodeJS.Platform): boolean {
+function sameExactPath(a: string, b: string): boolean {
   const clean = (s: string) => s.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '');
-  const ca = clean(a), cb = clean(b);
-  return platform === 'win32' ? ca.toLowerCase() === cb.toLowerCase() : ca === cb;
+  return clean(a) === clean(b);
 }
 
-function isLinkOrMountPoint(p: string, platform: NodeJS.Platform): boolean {
+/** Finds the exact directory entry name for `name` inside `parent`, preferring an exact match and falling back to a
+ *  unique case-insensitive match on Windows. Returns null if not listed (e.g. missing, or an 8.3 short name). */
+function findEntryName(parent: string, name: string, platform: NodeJS.Platform): string | null {
+  try {
+    const names = readdirSync(parent);
+    if (names.includes(name)) return name;
+    if (platform === 'win32') {
+      const lower = name.toLowerCase();
+      const hits = names.filter((n) => n.toLowerCase() === lower);
+      if (hits.length === 1) return hits[0]!;
+    }
+  } catch {}
+  return null;
+}
+
+/** Classifies a top-level path without following links: 'missing', 'plain', 'link' (symlink, junction, or volume-GUID
+ *  mount point, live or dangling), or 'short' (e.g. a Windows 8.3 short name whose basename is not listed in parent). */
+function classifyTopLevelPath(p: string, platform: NodeJS.Platform): 'missing' | 'plain' | 'link' | 'short' {
   const st = lstatOrNull(p);
   const parent = dirname(p), name = basename(p);
   if (!st) {
-    // On Windows, a dangling \\?\Volume{GUID}\ junction fails lstatSync with ENOENT even though it exists in its parent.
-    if (parent !== p) {
-      try {
-        const names = readdirSync(parent);
-        if (names.some((n) => (platform === 'win32' ? n.toLowerCase() === name.toLowerCase() : n === name))) return true;
-      } catch {}
-    }
-    return false;
+    // On Windows, a dangling \\?\Volume{GUID}\ junction fails lstatSync with ENOENT even though it exists in parent.
+    if (parent !== p && findEntryName(parent, name, platform) !== null) return 'link';
+    return 'missing';
   }
-  if (st.isSymbolicLink()) return true;
-  if (!st.isDirectory()) return false;
-  if (parent === p) return false;
+  if (st.isSymbolicLink()) return 'link';
+  if (!st.isDirectory() || parent === p) return 'plain';
+  const entryName = findEntryName(parent, name, platform);
+  if (entryName === null) return 'short';
   try {
     const realParent = realpathSync.native(parent);
     const realSelf = realpathSync.native(p);
-    return !samePath(realSelf, join(realParent, name), platform);
+    return sameExactPath(realSelf, join(realParent, entryName)) ? 'plain' : 'link';
   } catch {
-    return true; // fail closed: unreadable or dangling mount point
+    return 'link'; // fail closed: unreadable or dangling mount point
   }
 }
 
@@ -103,8 +115,9 @@ function listWorktrees(cwd: string): WorktreeEntry[] {
 }
 
 /** Walks `root` using lstat and realpathSync.native (never recursing into any symlink, NTFS junction, or volume-GUID
- *  mount point) and removes every link/mount-point itself. Fails closed if any reparse point cannot be removed. */
-export function unlinkAllLinks(root: string, platform: NodeJS.Platform = process.platform): number {
+ *  mount point) and removes every link/mount-point itself. Compares paths exactly (both sides come from the filesystem,
+ *  so a volume-GUID junction differing only by case in a case-sensitive folder is still caught). Fails closed on error. */
+export function unlinkAllLinks(root: string): number {
   let removed = 0;
   const rootReal = realpathSync.native(root);
   const stack: [string, string][] = [[root, rootReal]];
@@ -133,7 +146,7 @@ export function unlinkAllLinks(root: string, platform: NodeJS.Platform = process
       } else if (st.isDirectory()) {
         let realFull: string | null = null;
         try { realFull = realpathSync.native(full); } catch {}
-        if (!realFull || !samePath(realFull, join(realDir, name), platform)) {
+        if (!realFull || !sameExactPath(realFull, join(realDir, name))) {
           // Reparse point / volume-GUID junction (Node lstat reports \\?\Volume{GUID}\ junctions as plain directories):
           // remove only the junction itself without recursion; fail closed if rmdirSync fails.
           rmdirSync(full);
@@ -179,8 +192,12 @@ export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Remove
   const [main, ...linked] = entries;
 
   const rawAbs = resolve(cwd, targetArg);
-  if (isLinkOrMountPoint(rawAbs, platform)) {
+  const rawKind = classifyTopLevelPath(rawAbs, platform);
+  if (rawKind === 'link') {
     throw new Error(`${targetArg} is a symbolic link or junction: refusing to remove it. Pass the real worktree path from git worktree list`);
+  }
+  if (rawKind === 'short') {
+    throw new Error(`${targetArg} is an 8.3 short name or alias path: pass the full worktree path from git worktree list`);
   }
 
   const targetKey = normPath(rawAbs, platform);
@@ -188,7 +205,11 @@ export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Remove
     throw new Error(`${targetArg} is the main checkout, not a linked worktree: refusing to remove it. Pick a linked worktree from git worktree list`);
   }
 
-  const entry = linked.find((e) => normPath(e.path, platform) === targetKey);
+  const rawReal = (() => { try { return realpathSync.native(rawAbs); } catch { return rawAbs; } })();
+  const entry = linked.find((e) => {
+    const er = (() => { try { return realpathSync.native(e.path); } catch { return resolve(e.path); } })();
+    return sameExactPath(er, rawReal);
+  }) ?? linked.find((e) => normPath(e.path, platform) === targetKey);
   if (!entry) {
     throw new Error(`${targetArg} is not a registered linked worktree of this repository: refusing to touch it. Run cb worktree remove from the repo that owns it (see git worktree list)`);
   }
@@ -203,11 +224,11 @@ export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Remove
     throw new Error(`${entry.path} is a locked worktree${entry.lockReason ? ` (${entry.lockReason})` : ''}: run git worktree unlock ${entry.path} before removing`);
   }
 
-  const entryStat = lstatOrNull(entry.path);
-  if (entryStat && isLinkOrMountPoint(entry.path, platform)) {
+  const entryKind = classifyTopLevelPath(entry.path, platform);
+  if (entryKind === 'link') {
     throw new Error(`${entry.path} is a symbolic link or junction: refusing to remove it. Inspect git worktree list and remove the link by hand`);
   }
-  const onDisk = entryStat !== null;
+  const onDisk = entryKind !== 'missing';
 
   let hasTrackedSymlink = false;
   if (onDisk) {
@@ -286,9 +307,9 @@ export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Remove
     throw new Error(`git worktree remove failed for ${entry.path}: ${why}. Inspect git worktree list and git -C ${entry.path} status, then retry`);
   }
 
-  const leftover = lstatOrNull(entry.path);
-  if (leftover) {
-    if (isLinkOrMountPoint(entry.path, platform)) {
+  const leftoverKind = classifyTopLevelPath(entry.path, platform);
+  if (leftoverKind !== 'missing') {
+    if (leftoverKind === 'link') {
       throw new Error(`${entry.path} became a symbolic link or junction: refusing to remove it. Inspect and remove the link by hand`);
     }
     try {
