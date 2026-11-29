@@ -1,0 +1,230 @@
+// #5007: on Windows, pnpm's node_modules/.pnpm layout puts NTFS directory junctions (e.g. .pnpm/node_modules/@pkg ->
+// .pnpm/@pkg/...) alphabetically after their targets. git worktree remove deletes the target first, turning the junction
+// into a dangling junction, fails with "Directory not empty" (exit 255) leaving node_modules and later entries behind,
+// and still unregisters the worktree. Read-only seats (reviewer/qa/investigator) cannot run Remove-Item.
+// cb worktree remove <path> [--force] removes only a linked worktree git registered for this repo, after stopping any
+// worktree test Postgres cluster and verifying no process holds it, refusing everything else by name.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { ensurePg, pgCtl, testPgPort } from '../db/pg.ts';
+import { evaluate } from '../kit/guard/core.mjs';
+import { removeWorktree } from '../cli/worktree.ts';
+
+const dirs: string[] = [];
+after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
+
+function makeRepo() {
+  const root = mkdtempSync(join(tmpdir(), 'cb-wt-5007-'));
+  dirs.push(root);
+  const repo = join(root, 'repo');
+  mkdirSync(repo);
+  const git = (...args: string[]) => {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout;
+  };
+  git('init');
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  writeFileSync(join(repo, '.gitignore'), 'node_modules/\n.pgdata/\n');
+  writeFileSync(join(repo, 'a.txt'), 'hello\n');
+  git('add', '.');
+  git('commit', '-m', 'init');
+  const addWorktree = (name: string) => {
+    const wt = join(root, name);
+    git('worktree', 'add', '--detach', wt, 'HEAD');
+    return wt;
+  };
+  const list = () => git('worktree', 'list', '--porcelain');
+  return { root, repo, git, addWorktree, list };
+}
+
+/** Creates the exact pnpm Windows NTFS junction layout (target alphabetically before junction) inside `wt`. */
+function addPnpmJunctionLayout(wt: string) {
+  const target = join(wt, 'node_modules', '.pnpm', '@scope+pkg@1.0.0', 'node_modules', '@scope', 'pkg');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(join(target, 'index.js'), 'export const x = 1;\n');
+  const linkParent = join(wt, 'node_modules', '.pnpm', 'node_modules', '@scope');
+  mkdirSync(linkParent, { recursive: true });
+  symlinkSync(target, join(linkParent, 'pkg'), process.platform === 'win32' ? 'junction' : 'dir');
+}
+
+const runCb = (args: string[], cwd: string) =>
+  spawnSync(process.execPath, [join(import.meta.dirname, '..', 'cli', 'cb.ts'), ...args], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: { ...process.env, CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/closed', HERDR_PANE_ID: '' },
+  });
+
+test('reproduction on Windows: git worktree remove fails with Directory not empty on pnpm junction layout, and cb worktree remove cleans it completely', { skip: process.platform !== 'win32' && 'Windows NTFS junctions only' }, () => {
+  const { repo, addWorktree, list } = makeRepo();
+
+  // First reproduce the raw git failure on Windows
+  const rawWt = addWorktree('wt-raw');
+  addPnpmJunctionLayout(rawWt);
+  const raw = spawnSync('git', ['worktree', 'remove', '--force', rawWt], { cwd: repo, encoding: 'utf8' });
+  assert.notEqual(raw.status, 0, 'raw git worktree remove fails on dangling NTFS junction');
+  assert.match(raw.stderr, /Directory not empty/);
+  assert.equal(existsSync(rawWt), true, 'raw git left files behind');
+  assert.doesNotMatch(list(), /wt-raw/, 'raw git still unregistered the worktree');
+
+  // Now verify cb worktree remove handles both clean (no --force) and --force worktrees with the same layout
+  for (const force of [false, true]) {
+    const wt = addWorktree(`wt-fix-${force ? 'force' : 'clean'}`);
+    addPnpmJunctionLayout(wt);
+    const res = removeWorktree(wt, { cwd: repo, force });
+    assert.equal(res.fallback, true);
+    assert.equal(existsSync(wt), false, 'worktree folder removed completely');
+    assert.doesNotMatch(list(), new RegExp(`wt-fix-${force ? 'force' : 'clean'}`), 'worktree unregistered');
+  }
+});
+
+test('cb worktree remove preserves the target of a live junction/symlink pointing outside the worktree', () => {
+  const { root, repo, addWorktree, list } = makeRepo();
+  const outside = join(root, 'outside-precious');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'keep.txt'), 'do not delete\n');
+  const wt = addWorktree('wt-outside-link');
+  mkdirSync(join(wt, 'node_modules'), { recursive: true });
+  symlinkSync(outside, join(wt, 'node_modules', 'ext'), process.platform === 'win32' ? 'junction' : 'dir');
+  if (process.platform === 'win32') addPnpmJunctionLayout(wt); // ensure fallback rmSync path runs too
+
+  removeWorktree(wt, { cwd: repo, force: true });
+  assert.equal(existsSync(wt), false);
+  assert.doesNotMatch(list(), /wt-outside-link/);
+  assert.equal(existsSync(join(outside, 'keep.txt')), true, 'outside target must stay intact');
+});
+
+test('cb worktree remove refuses main checkout, unregistered folders, symlinks, cwd inside target, locked and dirty worktrees by name', () => {
+  const { root, repo, git, addWorktree, list } = makeRepo();
+
+  // Main checkout
+  assert.throws(() => removeWorktree(repo, { cwd: repo, force: true }), /main checkout.*refusing/i);
+  assert.equal(existsSync(join(repo, 'a.txt')), true);
+
+  // Unregistered folder
+  const stranger = join(root, 'not-a-worktree');
+  mkdirSync(stranger);
+  writeFileSync(join(stranger, 'secret.txt'), 'keep\n');
+  assert.throws(() => removeWorktree(stranger, { cwd: repo, force: true }), /not a registered linked worktree/i);
+  assert.equal(existsSync(join(stranger, 'secret.txt')), true);
+
+  // Symlink / junction pointing to a registered worktree (live and dangling)
+  const wt = addWorktree('wt-real');
+  const alias = join(root, 'wt-alias');
+  symlinkSync(wt, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => removeWorktree(alias, { cwd: repo, force: true }), /symbolic link or junction/i);
+  assert.equal(existsSync(wt), true);
+  assert.match(list(), /wt-real/);
+
+  const dangling = join(root, 'wt-dangling');
+  symlinkSync(join(root, 'does-not-exist'), dangling, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => removeWorktree(dangling, { cwd: repo, force: true }), /symbolic link or junction/i);
+
+  // Current working directory inside target worktree
+  assert.throws(() => removeWorktree(wt, { cwd: wt, force: true }), /current directory is inside/i);
+  assert.equal(existsSync(wt), true);
+
+  // Locked worktree
+  git('worktree', 'lock', '--reason', 'active review', wt);
+  assert.throws(() => removeWorktree(wt, { cwd: repo, force: true }), /locked worktree.*active review/i);
+  assert.equal(existsSync(wt), true);
+  git('worktree', 'unlock', wt);
+
+  // Dirty worktree without --force refused; with --force removed
+  writeFileSync(join(wt, 'a.txt'), 'modified\n');
+  assert.throws(() => removeWorktree(wt, { cwd: repo, force: false }), /modified or untracked files.*--force/i);
+  assert.equal(existsSync(wt), true);
+  assert.match(list(), /wt-real/);
+
+  removeWorktree(wt, { cwd: repo, force: true });
+  assert.equal(existsSync(wt), false);
+  assert.doesNotMatch(list(), /wt-real/);
+
+  // Outside any git repository
+  const nonRepo = mkdtempSync(join(tmpdir(), 'cb-wt-nogit-'));
+  dirs.push(nonRepo);
+  assert.throws(() => removeWorktree(stranger, { cwd: nonRepo, force: true }), /not inside a git repository/i);
+});
+
+test('on Windows, cb worktree remove refuses while another process holds the worktree, leaving it registered and intact, then succeeds once free', { skip: process.platform !== 'win32' && 'Windows handle lock only' }, async () => {
+  const { repo, addWorktree, list } = makeRepo();
+  const wt = addWorktree('wt-held');
+  const sub = join(wt, 'deep');
+  mkdirSync(sub);
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: sub, stdio: 'ignore' });
+  try {
+    await new Promise((r) => setTimeout(r, 400));
+    assert.throws(() => removeWorktree(wt, { cwd: repo, force: true }), /process still holds/i);
+    assert.equal(existsSync(join(wt, 'a.txt')), true, 'files stay untouched');
+    assert.match(list(), /wt-held/, 'worktree stays registered');
+  } finally {
+    child.kill();
+    await new Promise((r) => child.once('exit', r));
+  }
+  removeWorktree(wt, { cwd: repo, force: true });
+  assert.equal(existsSync(wt), false);
+  assert.doesNotMatch(list(), /wt-held/);
+});
+
+test('cb worktree remove stops a worktree test Postgres cluster before removing, and refuses if stopping fails', { timeout: 120_000, skip: process.platform !== 'win32' && 'Windows worktree cluster only' }, () => {
+  const { repo, addWorktree, list } = makeRepo();
+
+  // Failure to stop cluster refuses removal and leaves worktree intact
+  const wtFail = addWorktree('wt-pg-fail');
+  mkdirSync(join(wtFail, '.pgdata'), { recursive: true });
+  writeFileSync(join(wtFail, '.pgdata', 'PG_VERSION'), '16\n');
+  assert.throws(
+    () => removeWorktree(wtFail, { cwd: repo, force: true, stopCluster: () => ({ ok: false, message: 'pg_ctl stop timed out' }) }),
+    /could not stop the test Postgres cluster.*pg_ctl stop timed out/i,
+  );
+  assert.equal(existsSync(wtFail), true);
+  assert.match(list(), /wt-pg-fail/);
+  removeWorktree(wtFail, { cwd: repo, force: true });
+
+  // Real running worktree Postgres cluster is stopped cleanly and worktree is removed
+  const wtPg = addWorktree('wt-pg-live');
+  const pgDir = join(wtPg, '.pgdata');
+  const port = testPgPort(wtPg, 'win32');
+  try {
+    ensurePg(pgDir, port, false);
+    assert.equal(spawnSync(pgCtl, ['-D', pgDir, 'status'], { stdio: 'ignore' }).status, 0, 'cluster running before remove');
+    addPnpmJunctionLayout(wtPg);
+    const res = removeWorktree(wtPg, { cwd: repo, force: true });
+    assert.equal(existsSync(wtPg), false, 'worktree with cluster and pnpm junctions removed');
+    assert.doesNotMatch(list(), /wt-pg-live/);
+    assert.ok(res.cluster, 'cluster stop reported');
+    assert.notEqual(spawnSync(pgCtl, ['-D', pgDir, 'status'], { stdio: 'ignore' }).status, 0, 'cluster stopped');
+  } finally {
+    if (existsSync(pgDir)) spawnSync(pgCtl, ['-D', pgDir, 'stop', '-m', 'immediate', '-w'], { stdio: 'ignore' });
+  }
+});
+
+test('CLI cb worktree remove works offline with --json and is allowed by the guard for every seat role including reviewer', () => {
+  const { repo, addWorktree, list } = makeRepo();
+  const wt = addWorktree('wt-cli');
+  if (process.platform === 'win32') addPnpmJunctionLayout(wt);
+
+  const r = runCb(['worktree', 'remove', wt, '--json'], repo);
+  assert.equal(r.status, 0, r.stderr);
+  const parsed = JSON.parse(r.stdout);
+  assert.equal(existsSync(wt), false);
+  assert.doesNotMatch(list(), /wt-cli/);
+  assert.equal(parsed.removed.replace(/\\/g, '/').toLowerCase(), wt.replace(/\\/g, '/').toLowerCase());
+
+  const bad = runCb(['worktree', 'remove', repo], repo);
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /main checkout/i);
+
+  for (const role of ['reviewer', 'qa', 'investigator', 'builder', 'lead']) {
+    for (const cmd of ['cb worktree remove C:/w/review-264-r1-ad657c5', 'cb worktree remove --force C:/w/review-264-r1-ad657c5']) {
+      const verdict = evaluate({ tool: 'shell', command: cmd, role, agent: 'codex' });
+      assert.equal(verdict.allow, true, `${role} should be allowed: ${cmd} (got ${verdict.reason})`);
+    }
+  }
+});
