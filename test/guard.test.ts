@@ -2775,6 +2775,52 @@ test('#4773: a text-only edit by an interpreter heredoc stays refused, and the r
   }
 });
 
+// #4861: with neither seat variable named and nothing but an inline script's text to refuse, the reason says that a script
+// body was read as shell, not that the call changes the seat's variables. The verdict is the same. Nothing here is run
+test('#4861: a refusal that comes only from a script body says so; every other seat-variable refusal reads as before', () => {
+  const reason = (command: string) => {
+    const r = evaluate({ tool: 'shell', command, role: 'builder' });
+    assert.equal(r.kind, 'role', JSON.stringify(command));
+    return r.reason!;
+  };
+  const doc = (body: string, header = "python - <<'EOF'", rest = '') => `${header}\n${body}\nEOF${rest}`;
+  const lines = ['- The value was left unset in the sample', '- The flag is unset', '- Left unset (see the note)',
+    '- Run export ${NAME}=value before the step', '- cli env: staging', '- del the old env: key'];
+  const scripts = lines.flatMap((line) => [
+    doc(`s = open('docs/record.md').read().replace('- Status: open', ${JSON.stringify(line)})\nopen('docs/record.md', 'w').write(s)`),
+    doc(`lines = open('docs/record.md').read().split('\\n')\nlines[3] = """${line}"""`, "cd /e/w/t1 && python3 <<'EOF'", '\nnode --test test/help.test.ts && git status'),
+    `python -c "s = open('docs/record.md').read().replace('- Status: open', '${line.replace(/\$/g, '\\$')}')"`,
+  ]);
+  scripts.push(doc("s = 'left unset'", "node <<'EOF'"), 'node -e "const s = \'left unset\'"', "py -3 -c 's = \"left unset\"'");
+  for (const command of scripts) {
+    const why = reason(command);
+    assert.match(why, /a script body was read as shell/, JSON.stringify(command));
+    assert.match(why, /Only changing the text of a file\? Use your file editing tool/, JSON.stringify(command));
+    assert.doesNotMatch(why, /changing CB_ROLE or CB_AGENT/, JSON.stringify(command));
+  }
+  const asBefore = [
+    'unset CB_ROLE', "unset $n; python -c 'print(1)'", doc("s = 'CB_ROLE is left unset'"), doc("s = 'x'", "env -i python - <<'EOF'"),
+    doc("s = 'left unset'", "python - <<'EOF'", '\nunset $n'), doc("print('unset $n')", "python - <<'EOF' | bash"),
+    doc('unset $n', "bash <<'EOF'"), "bash -c 'unset $n'", "echo 'unset $n' | bash; python -c 'print(1)'",
+    "python -c 'print(1)'; sh -c 'unset $n'",
+    // the shell itself runs these, before the script
+    'python -c "$(unset $n)"', 'node -e "`unset $n`"', doc('$(unset $n)', 'python - <<EOF'),
+  ];
+  for (const command of asBefore) assert.match(reason(command), /changing CB_ROLE or CB_AGENT/, JSON.stringify(command));
+  // a script file the seat runs keeps its sentence: running x.sh, whose text is changing ...
+  const ran = evaluate({ tool: 'shell', command: 'bash x.sh', role: 'builder', readScript: () => doc("s = 'left unset'") });
+  assert.match(ran.reason ?? '', /x\.sh, whose text is changing CB_ROLE or CB_AGENT/);
+  const budget = machineBudget();
+  const big: [string, string][] = [
+    ['many script lines', doc("s = 'left unset'\n".repeat(30_000))],
+    ['many -c scripts', `python -c "s = 'left unset'"; `.repeat(8_000)],
+    ['an open -c string after many', 'python -c "unset" ; '.repeat(4_000) + 'python -c "' + 'a\\"'.repeat(100_000)],
+  ];
+  for (const [name, command] of big) {
+    withinBudget(`#4861 ${name}`, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
 // every string here is only asked of the guard, never run
 test('#4823: a command string fed to a shell on stdin, and a launcher after !, are judged', () => {
   const blocked = ["bash <<< 'at now < job'", "bash -s <<< 'sudo -u bob claude'", 'sh<<<"sudo id"', "cat <<< 'sudo id' | bash",
