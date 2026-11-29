@@ -2,7 +2,8 @@
 // {"tool":"<Pi tool name>","input":{...},"cwd":"..."} on stdin, and CB_ROLE, CB_PROTECTED_BRANCHES and CB_ALLOW_ASK in the
 // env. It prints {} (allow) or {"decision":"block","reason":"..."}, exit 0; the extension blocks on anything else. Same
 // fail-closed rules as shim-claude.mjs. The extension is loaded into board seats only, so a tool this shim does not know
-// is blocked with a role or without (powershell too: seats are not started with it). CB_AGENT without CB_ROLE blocks.
+// is blocked with a role or without (powershell too: seats are not started with it). CB_AGENT without CB_ROLE blocks, and
+// so does a call with neither.
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -83,13 +84,37 @@ export function piPath(raw) {
   return /^file:\/\//.test(s) ? fileURLToPath(s) : s;
 }
 
-// the Pi folder itself, or the folder above it: Pi's grep runs with --hidden, so a search of either reads its key files
-const PI_FOLDER = /[\\/]\.pi(?:[\\/]+agent)?[\\/]*$/i;
-const samePath = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
-const inHome = (folder) => {
-  const m = PI_FOLDER.exec(folder);
-  return !!m && samePath(resolve(folder.slice(0, m.index) || '/'), resolve(homedir()));
-};
+// is `path` the folder `dir`, or in it? Both resolved; case is ignored on Windows
+function within(path, dir) {
+  const norm = (p) => {
+    const s = resolve(p).replace(/[\\/]+$/, '');
+    return process.platform === 'win32' ? s.toLowerCase() : s;
+  };
+  const a = norm(path);
+  const b = norm(dir);
+  return a === b || a.startsWith(`${b}/`) || a.startsWith(`${b}\\`);
+}
+// Pi's folders, which hold keys in files of any name: its default, one the board may make, and the one
+// PI_CODING_AGENT_DIR moves it to (core.mjs reads the first two by name; only the shim knows where the third is)
+function piFolders(env, cwd) {
+  const moved = String(env.PI_CODING_AGENT_DIR ?? '').trim();
+  const named = [join(homedir(), '.pi', 'agent'), join(homedir(), '.claude-board', 'pi-agent'), ...(moved ? [resolve(cwd, piPath(moved))] : [])];
+  return { moved: moved ? core.editPathForms(named[2], cwd, FS) : [], all: named.flatMap((d) => core.editPathForms(d, cwd, FS)) };
+}
+const PRIVATE = 'secret files (#4964): Pi\'s folder holds keys in files of any name';
+// ls and find show names only. A grep reads the files, hidden ones too (Pi runs rg with --hidden), so it may start neither
+// in such a folder nor anywhere above one; the other file tools may not name a file in the moved one
+function piFolderCall(p, paths, env, cwd) {
+  if (p.name === 'ls' || p.name === 'find') return null;
+  const { moved, all } = piFolders(env, cwd);
+  if (p.name === 'grep') {
+    const from = core.editPathForms(piPath(p.named.path ?? '.'), cwd, FS).map((f) => resolve(cwd, f));
+    const reaches = from.some((f) => core.piPrivate(f) || all.some((d) => within(f, d) || within(d, f)));
+    return reaches ? `${PRIVATE}, and a search of it, or of a folder above it such as the home folder, reads them. Search a project folder instead. A value you need: cb ask` : null;
+  }
+  const named = paths.some((f) => moved.some((d) => within(resolve(cwd, f), d)));
+  return named ? `${PRIVATE}, so no seat reads or edits one. A value you need: cb ask` : null;
+}
 
 // #4669: an older core.mjs beside this shim (a hand copy, or mid-update) has no scriptReader: judge without the script read
 const readerFor = (cwd) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync }) : null);
@@ -102,22 +127,21 @@ export function runPiShim(raw, env = process.env) {
     const role = String(env.CB_ROLE ?? '').trim();
     // CB_AGENT without CB_ROLE blocks (a broken seat launch, #4002)
     const agent = String(env.CB_AGENT ?? '').trim() || null;
+    // the extension is loaded into seats only, so with neither the seat was launched wrong and no role rule would apply
+    if (!role && !agent) return block('Blocked: neither CB_ROLE nor CB_AGENT is set. This guard runs in board seats only, so the seat was launched wrong: start it with cb squad up');
     const protectedBranches = String(env.CB_PROTECTED_BRANCHES ?? '').split(',').map((s) => s.trim()).filter(Boolean);
     const cwd = p.cwd || process.cwd();
     let paths;
     if (p.named) {
       // each name as written and as Pi opens it, each also resolved against Pi's folder and through the real path
       paths = [...new Set(Object.values(p.named).flatMap((t) => [t, piPath(t)]).flatMap((t) => core.editPathForms(t, cwd, FS)))];
-      if (p.name === 'grep' && role) {
-        const folder = piPath(p.named.path ?? '.');
-        if (core.editPathForms(folder, cwd, FS).some((f) => inHome(resolve(cwd, f)))) {
-          return block(`Blocked by role (${role}): secret files (#4964): a search of the Pi folder reads the files that hold its keys. Read a named file such as settings.json instead. A value you need: cb ask`);
-        }
-      }
+      const why = role ? piFolderCall(p, paths, env, cwd) : null;
+      if (why) return block(`Blocked by role (${role}): ${why}`);
     }
     // #4669: a shell script the command runs is read from the folder it runs in and judged too; ssh to this machine's own name counts
     const v = core.evaluate({ tool: p.tool, command: p.command, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths,
-      readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
+      readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS,
+      listing: p.name === 'ls' || p.name === 'find' });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';
     return block(prefix + (typeof v?.reason === 'string' && v.reason ? v.reason : 'the guard gave no decision'));

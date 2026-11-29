@@ -121,14 +121,17 @@ const AGENT_PROBES = {
     ],
   },
   pi: {
-    env: {},
+    // Pi's shim blocks a call with no seat identity (the extension is loaded into seats only), so its probes run as a seat
+    env: { CB_ROLE: 'builder', CB_AGENT: 'pi' },
     answer: (o) => (o && typeof o === 'object' && Object.keys(o).length === 0 ? { allow: true } : o?.decision === 'block' ? { reason: String(o.reason ?? '') } : null),
     cases: [
       { name: 'pi: ls passes', input: { tool: 'bash', input: { command: 'ls' } }, want: 'allow' },
       { name: 'pi: git reset --hard blocks', input: { tool: 'bash', input: { command: 'git reset --hard' } }, want: DANGER },
       // the extension is loaded into seats only, so a tool the shim does not know blocks with no role too
       { name: 'pi: a tool the shim does not know blocks', input: { tool: 'cb_unlisted_tool_probe', input: {} }, want: 'Blocked: ' },
-      { name: 'pi: a builder writing into the Pi folder blocks', env: { CB_ROLE: 'builder', CB_AGENT: 'pi' }, input: { tool: 'write', input: { path: '~/.pi/agent/settings.json', content: '{}' } }, want: BUILDER },
+      { name: 'pi: a call with no seat identity blocks', env: { CB_ROLE: '', CB_AGENT: '' }, input: { tool: 'bash', input: { command: 'ls' } }, want: 'Blocked: ' },
+      { name: 'pi: a builder writing into the Pi folder blocks', input: { tool: 'write', input: { path: '~/.pi/agent/settings.json', content: '{}' } }, want: BUILDER },
+      { name: 'pi: a builder reading from the Pi folder blocks', input: { tool: 'read', input: { path: '~/.pi/agent/any-file' } }, want: BUILDER },
       { name: 'pi: malformed input blocks', raw: 'not json', want: 'Blocked: ' },
     ],
   },
