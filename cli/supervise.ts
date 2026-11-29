@@ -173,6 +173,7 @@ const seatOf = (state: State, actor: string, agent: AgentAdapter['kind'], pane: 
 async function safeToCloseOf(state: State, herdrStatus: Record<string, string>, tails?: Map<string, string>): Promise<Record<string, boolean>> {
   const safe: Record<string, boolean> = {};
   for (const s of state.sessions) {
+    if (s.refused_told) { safe[s.actor] = false; continue; } // #5008: standing refusal stays unsafe even when a pane read fails
     const hn = herdrName(s.actor);
     try {
       const a = getAdapter(s.agent ?? 'claude');
@@ -427,6 +428,7 @@ async function closeOne(d: Deps, state: State, name: string, log: Log, switching
     // the re-check sits right before /exit: the agent get above can take 30 s, long enough for a claim or an ask to land
     const fresh = await call('supervise_state', { project: state.project }, sql) as State;
     s = fresh.sessions.find((x) => x.actor === name);
+    if (s?.refused_told) { await unmark(); return { line: `skip closing ${name}: it is stuck on a provider refusal` }; }
     if (windDown) { // #4559: it may keep cards, but only while the project still gets no work and it is still quiet
       if (!fresh.winding_down) { await unmark(); return { line: `skip closing ${name}: ${state.project} is enabled again` }; }
       if (!s || s.jobs_running || (s.bound && s.bound !== fresh.project) || !windDownQuiet(s, fresh.state_at, d.now)) { await unmark(); return { line: `skip closing ${name}: it is working again` }; }

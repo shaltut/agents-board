@@ -153,7 +153,7 @@ export function planTick(i: TickInput): TickPlan {
   const isLive = (n: string) => !!by.get(n)?.live || herdrLive.has(herdrName(n));
   const failed = (n: string) => now - (i.failedAt.get(n) ?? -Infinity) < RETRY_AFTER;
   const ok = (n: string) => !herdrDown.has(machineOf(n)) && !failed(n);
-  const safe = (n: string) => (i.safeToClose ? i.safeToClose[n] === true : READY.has(i.herdrStatus[herdrName(n)] ?? ''));
+  const safe = (n: string) => !by.get(n)?.refused_told && (i.safeToClose ? i.safeToClose[n] === true : READY.has(i.herdrStatus[herdrName(n)] ?? ''));
   let startsLeft = i.startsLeft, macRoom = MAC_CAP - i.macLive;
   const take = (n: string) => { startsLeft--; if (isMac(n)) macRoom--; };
   const room = (n: string) => startsLeft > 0 && (!isMac(n) || macRoom > 0);

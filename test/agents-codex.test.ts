@@ -167,6 +167,11 @@ test('#5008: readStatus recognises Codex provider refusal from captured screen t
     "■ stream disconnected before completion\n› ",
     // refusal text only inside the input prompt after an unrelated error
     "■ stream disconnected before completion\n› check apply for Daybreak\n",
+    // multiline prompt continuation / boxed prompt / footer below the current prompt
+    "• Earlier normal answer.\n› Please check this bug:\n  ■ This content can't be shown.\n  gpt-6.1-sol high · 95% left · ~/w/sq-board",
+    "• Earlier normal answer.\n────────────────────\n› Please check this bug:\n  ■ This content can't be shown.\n────────────────────\n  gpt-6.1-sol high · 95% left",
+    "• Earlier normal answer.\n› Please check this bug:\n  ■ This content can't be shown.\n  > quoted line\n  gpt-6.1-sol high · 95% left",
+    "• Done.\n› \n  ■ This content can't be shown.",
     // refusal buried more than 3 lines above the prompt
     "■ This content can't be shown.\nline 1\nline 2\nline 3\nline 4\n› ",
     '',

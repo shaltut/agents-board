@@ -1424,3 +1424,42 @@ test('#5008: a refused Codex seat holding no cards is not idle-closed and report
     assert.equal((await events(sql, 'refused')).length, 2);
   } finally { delete process.env.CB_MCP_GATE_OK; }
 });
+
+test('#5008: a known refused Codex seat is not closed or restarted when a later pane read fails, while normal idle seats still close', async () => {
+  const { sql, sup } = await setup();
+  // squad wants builder on gpt-6.1-sol; sv-B1 runs an older model and is quiet 30 min (eligible for both idle close and setting restart)
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 2, agent: 'codex', model: 'gpt-6.1-sol', machine: 'macbook' } } })}, 'ahmed')`;
+  await session(sql, 'orch@macbook', 'lead');
+  await session(sql, 'sv-B1@macbook', 'builder', { agent: 'codex', model: 'gpt-5.1-codex', startedMin: 30 });
+  await session(sql, 'sv-B2@macbook', 'builder', { agent: 'codex', model: 'gpt-6.1-sol', startedMin: 30 });
+  const REFUSAL_SCREEN = "■ This content can't be shown.\n› ";
+  let failRead = false;
+  const h = fakeHerdr({
+    read: (pane) => {
+      if (pane === 'w1:p9') return failRead ? { status: 1, stdout: '', stderr: 'pane read failed' } : { status: 0, stdout: REFUSAL_SCREEN, stderr: '' };
+      return { status: 0, stdout: '• All clear.\n› ', stderr: '' };
+    },
+  });
+  h.live.set('orch-macbook', 'w1:p1');
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  h.live.set('sv-b2-macbook', 'w1:p8');
+  process.env.CB_MCP_GATE_OK = 'codex';
+  try {
+    const d = deps(sup, h.run);
+    // tick 1: B1 is refused (not closed/restarted), B2 is a normal 30-min idle seat (closed normally)
+    await tick(d);
+    assert.deepEqual(exits(h.calls), ['sv-b2-macbook'], 'normal idle seat closes while refused B1 stays open');
+    assert.equal((await events(sql, 'refused')).length, 1);
+    // tick 2: B1 pane read now fails -> standing refusal (refused_told=true) still blocks idle close and setting restart
+    failRead = true;
+    const callsBefore = h.calls.length;
+    await tick(d);
+    const later = h.calls.slice(callsBefore);
+    assert.deepEqual(exits(later), [], 'refused seat must not receive /exit when pane read fails');
+    assert.deepEqual(prompts(later), [], 'refused seat must not receive any prompt when pane read fails');
+    assert.equal(starts(later).length, 0, 'refused seat must not be restarted when pane read fails');
+    assert.equal((await events(sql, 'close')).some((e: any) => e.data.session === 'sv-B1@macbook'), false);
+    assert.equal((await events(sql, 'restart')).length, 0);
+    assert.equal((await events(sql, 'switch')).length, 0);
+  } finally { delete process.env.CB_MCP_GATE_OK; }
+});
