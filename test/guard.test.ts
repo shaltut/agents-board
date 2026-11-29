@@ -989,6 +989,49 @@ test('#3222 S6: no seat reads a worker key; listing the folder and reading the r
   for (const p of ['~/.claude-board/guard/core.mjs', '~/.claude-board/runner.json', 'docs/claude-board-keys.md']) assert.equal(secretPath(p), false, p);
 });
 
+// #4930: a key file's second line names the board the key may be sent to, so a rewrite in place, which reads nothing a
+// seat sees, would send the key elsewhere. No interpreter and no editor is run on the folder, to read or to write
+const keyChanges = [
+  // the command that motivated the card, and the same edit however it is delimited or the program is named
+  "perl -pi -e 's#^https://.*#https://other.example#' ~/.claude-board/keys/machine.key",
+  "perl -pi.bak -e 's/a/b/' $HOME/.claude-board/keys/runner.key",
+  "/usr/bin/perl -i -pe 's|https://board.example|https://other.example|' ~/.claude-board/keys/machine.key",
+  'perl -pi -e "s|a|b|" "$HOME/.claude-board/keys/machine.key"', "perl5.36.0 -pi -e 's/a/b/' ~/.claude-board/keys/*.key",
+  "sed -i 's#^https://.*#https://other.example#' ~/.claude-board/keys/machine.key", "sed --in-place=.bak -e 's|a|b|' ~/.claude-board/keys/machine.key",
+  // other interpreters, inline code or a script handed the file
+  `python3 -c "p='/home/u/.claude-board/keys/machine.key'; open(p,'w')"`, String.raw`py -3.12 fix.py $env:USERPROFILE\.claude-board\keys\machine.key`,
+  'python3.12 fix.py ~/.claude-board/keys/machine.key', `node -e "require('fs').writeFileSync(process.env.HOME+'/.claude-board/keys/machine.key','x')"`,
+  'node fix.mjs ~/.claude-board/keys/machine.key', 'node.exe fix.mjs "$CB_KEY_DIR/machine.key"', "ruby -i -pe 'sub(/a/,%q(b))' ~/.claude-board/keys/machine.key",
+  `php -r "file_put_contents('/home/u/.claude-board/keys/machine.key','x');"`, 'bun fix.ts ~/.claude-board/keys/machine.key', 'deno run -A fix.ts ~/.claude-board/keys/machine.key',
+  `bash -c "perl -pi -e 's/a/b/' ~/.claude-board/keys/machine.key"`,
+  // editors and other writers in place
+  "ex -sc '%s/a/b/|x' ~/.claude-board/keys/machine.key", "vim -es +'%s/a/b/' +wq ~/.claude-board/keys/machine.key", 'ed -s ~/.claude-board/keys/machine.key',
+  'nano ~/.claude-board/keys/machine.key', 'truncate -s 0 "$CB_KEY_DIR/machine.key"', 'echo x | sponge ~/.claude-board/keys/machine.key',
+  'dd of=$HOME/.claude-board/keys/machine.key conv=notrunc', 'patch ~/.claude-board/keys/machine.key fix.diff',
+  // PowerShell's
+  String.raw`[IO.File]::WriteAllText("$HOME\.claude-board\keys\machine.key", $t)`, String.raw`[System.IO.File]::AppendAllText("$HOME\.claude-board\keys\machine.key", $t)`,
+  String.raw`Set-Content ~\.claude-board\keys\machine.key $lines`, String.raw`$lines | Out-File -Append $HOME\.claude-board\keys\machine.key`,
+  // after moving there
+  "cd ~/.claude-board/keys && perl -pi -e 's/a/b/' machine.key", `cd ~/.claude-board && python3 -c "open('keys/machine.key','a')"`,
+  // code fed to an interpreter on its input
+  "python3 - <<'EOF'\nf = open('/home/u/.claude-board/keys/machine.key', 'w')\nEOF", "node <<EOF\nrequire('fs').rmSync(process.env.HOME + '/.claude-board/keys/machine.key')\nEOF",
+];
+const keyBystanders = [
+  "perl -pi -e 's/a/b/' docs/ops/maintain.md", 'node --test test/key.test.ts', 'node cli/cb.ts key check machine', 'ls ~/.claude-board/keys && node cli/cb.ts key check',
+  'ls -l ~/.claude-board/keys; python3 --version', 'grep -rn "perl" kit/guard', 'cd ~/.claude-board && ls keys', 'cd ~/.claude-board && node ../w/cli/cb.ts key check',
+  'ls ~/.claude-board/keys\ncat <<EOF > notes.md\nplain text\nEOF', "node <<EOF\nconsole.log('no key here')\nEOF",
+  'git commit -m "guard: refuse perl -pi on ~/.claude-board/keys"',
+];
+test('#4930: no seat runs an interpreter or an editor on the worker key folder', () => {
+  blocksByRole('builder', keyChanges);
+  passes('builder', keyBystanders);
+  for (const role of ROLES.filter((r) => r !== 'builder')) {
+    blocksByRole(role, keyChanges.filter((_, i) => i % 5 === 0));
+    passes(role, keyBystanders.filter((_, i) => i % 3 === 0));
+  }
+  assert.match(shell(keyChanges[0]!, { CB_ROLE: 'builder' }).reason!, /worker key|outside|fence/i);
+});
+
 test('#3222 S6: long runs of folder names, globs, quotes and moves are read in linear time', () => {
   const budget = machineBudget();
   const kb = (s: string) => s.repeat(Math.ceil(200000 / s.length));
@@ -996,7 +1039,10 @@ test('#3222 S6: long runs of folder names, globs, quotes and moves are read in l
     ['stars', 'cat ~/.claude-board/' + '*'.repeat(200000)], ['escaped quotes', 'cat .claude-board "' + kb('\\"')], ['open quotes', 'cat .claude-board ' + kb('"a|')],
     ['moves', kb('cd ~/.claude-board; ')], ['reads after a move', 'cd ~/.claude-board; ' + kb('cat x; ')], ['flags', 'cp ~/.claude-board ' + kb('-x ')], ['variable names', 'cat ' + kb('$CB_KEY_DI')],
     ['one long r flag', 'grep ~/.claude-board -' + 'r'.repeat(200000) + '!'], ['one long a flag', 'cp ~/.claude-board -' + 'a'.repeat(200000) + '!'],
-    ['search flags after a move', 'cd ~/.claude-board; rg ' + kb('-x ') + 'a b'], ['search names after a move', 'cd ~/.claude-board; ' + kb('rg ')]]) {
+    ['search flags after a move', 'cd ~/.claude-board; rg ' + kb('-x ') + 'a b'], ['search names after a move', 'cd ~/.claude-board; ' + kb('rg ')],
+    // #4930: interpreter names with versions, many of them, and many input lines
+    ['a long version', 'cat .claude-board; python' + kb('1.') + 'x'], ['interpreter names', 'cat .claude-board; ' + kb('node ')], ['joined names', 'cat .claude-board; ' + kb('ed-')],
+    ['input lines', 'cat ~/.claude-board/keys\n' + kb('node <<A\n')], ['one line of input marks', 'cat ~/.claude-board/keys\n' + kb('<<node ')]]) {
     withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
   }
 });
