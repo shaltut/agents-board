@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect } from '../server/db.ts';
 import { serveBridge, seatKey } from '../cli/bridge.ts';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { TEST_URL } from './helpers.ts';
+import { API, REFUSED, boardAt, freshDb, inRun, relayBoard } from './cb-run.ts';
 import { BYTES_PER_RUN, cleanStates, loadState, modelId, report, saveState, scanSession, stateDir, statuslineCost, turn } from '../hooks/usage-stop.mjs';
 
 const clients: any[] = [];
@@ -162,9 +163,33 @@ test('cb.usage_report: one cumulative row per session; the same totals again cha
   assert.deepEqual([(await row('sid-6')).actor, (await row('sid-6')).project], ['W3@pc', 'demo']);
 });
 
+// PR 208 review H1: a worker key may call cb.usage_report, bound to its machine. Two machines reporting the same new
+// session id at once: the second must not see "no such row", wait for the first and then write over it.
+test('a report that waits behind another machine\'s first report of the same session is refused and changes nothing', { timeout: 60_000 }, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const first = connect(TEST_URL, { max: 1 }), second = connect(TEST_URL, { max: 1, app: 'cb-test/second-report' });
+  clients.push(first, second);
+  let later!: Promise<string>;
+  await first.begin(async (tx: any) => {
+    await tx`select cb.usage_report('box-a', 'w1:p1', 'sid-race', 'model-a', 5, 5, 5, 5, 1)`;
+    later = second`select cb.usage_report('box-b', 'w1:p1', 'sid-race', 'model-b', 900, 900, 900, 900, 9) as r`
+      .then(([x]: any) => `written: ${x.r}`, (e: any) => `refused: ${e.message}`);
+    let waiting = false;
+    for (const end = Date.now() + 20_000; !waiting && Date.now() < end;) {
+      waiting = !!(await sql`select 1 from pg_stat_activity where datname = current_database()
+        and application_name = 'cb-test/second-report' and wait_event_type = 'Lock'`).length;
+      if (!waiting) await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(waiting, 'the second report is waiting for the first');
+  });
+  assert.match(await later, /^refused: .*another machine/);
+  const rows = await sql`select machine, model, input_tokens, output_tokens, cost_usd from cb.session_usage where session_id = 'sid-race'`;
+  assert.deepEqual(rows.map((r: any) => [r.machine, r.model, r.input_tokens, r.output_tokens, r.cost_usd]), [['box-a', 'model-a', '5', '5', '1.0000']]);
+});
+
 const cb = (args: string[], env: Record<string, string> = {}) => {
-  const r = spawnSync(process.execPath, ['cli/cb.ts', ...args], { encoding: 'utf8', timeout: 60_000,
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'orch', HERDR_PANE_ID: '', CB_MACHINE: 'testbox', ...env } });
+  const run = inRun('cli/cb.ts', { CB_ACTOR: 'orch', HERDR_PANE_ID: '', CB_MACHINE: 'testbox', ...env }, args);
+  const r = spawnSync(process.execPath, [run.script, ...args], { encoding: 'utf8', timeout: 60_000, cwd: run.cwd, env: run.env });
   return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
 };
 
@@ -201,16 +226,22 @@ test('cb.usage_summary and cb usage: one project or all, the sessions active in 
   assert.match(bad.err, /--since takes a number and m, h, d or w/);
 });
 
+const hookRun = (env: Record<string, string>) =>
+  inRun('hooks/usage-stop.mjs', { CB_MACHINE: 'testbox', CLAUDE_CONFIG_DIR: temp('cb-usage-nocfg-'), ...env });
+/** The board at a port of this machine, in this run's kind. */
+const onPort = (port: number): Record<string, string> => API ? boardAt(`http://127.0.0.1:${port}`) : { CB_DATABASE_URL: `postgres://cb@127.0.0.1:${port}/claude_board` };
 const hook = (stdin: unknown, env: Record<string, string>) => {
+  const run = hookRun(env);
   const t = Date.now();
-  const r = spawnSync(process.execPath, ['hooks/usage-stop.mjs'], { input: typeof stdin === 'string' ? stdin : JSON.stringify(stdin),
-    encoding: 'utf8', timeout: 30_000, env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_MACHINE: 'testbox', CLAUDE_CONFIG_DIR: temp('cb-usage-nocfg-'), ...env } });
+  const r = spawnSync(process.execPath, [run.script], { input: typeof stdin === 'string' ? stdin : JSON.stringify(stdin),
+    encoding: 'utf8', timeout: 30_000, cwd: run.cwd, env: run.env });
   return { code: r.status, out: r.stdout, err: r.stderr, ms: Date.now() - t };
 };
 // the same, without blocking this process: a board or relay served from here must keep answering while the hook runs
 const hookAsync = (stdin: unknown, env: Record<string, string>) => new Promise<{ code: number | null; out: string; err: string; ms: number }>((resolve) => {
+  const run = hookRun(env);
   const t = Date.now();
-  const c = spawn(process.execPath, ['hooks/usage-stop.mjs'], { env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_MACHINE: 'testbox', CLAUDE_CONFIG_DIR: temp('cb-usage-nocfg-'), ...env } });
+  const c = spawn(process.execPath, [run.script], { cwd: run.cwd, env: run.env });
   let out = '', err = '';
   c.stdout.on('data', (b) => { out += b; });
   c.stderr.on('data', (b) => { err += b; });
@@ -221,7 +252,7 @@ const hookAsync = (stdin: unknown, env: Record<string, string>) => new Promise<{
 test('the Stop hook: sends numbers only, prints nothing, exits 0; no herdr pane or a dead board costs nothing', async () => {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo'), cb.ensure_project('other')`;
-  await sql`select cb.iam('testbox', ${`p-usage-${process.pid}`}, 'W1@test', 'demo', 'builder')`;
+  await sql`select cb.iam('testbox', ${`p-usage-${process.pid}`}, 'W1@testbox', 'demo', 'builder')`;
   const d = temp('cb-usage-hook-');
   const f = join(d, 'sess.jsonl');
   const { text, want } = transcript(30);
@@ -235,7 +266,7 @@ test('the Stop hook: sends numbers only, prints nothing, exits 0; no herdr pane 
   assert.equal(r.err, '');
   const [row] = await sql`select * from cb.session_usage where session_id = 'syn-session-1'`;
   assert.deepEqual([row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_write_tokens].map(Number), want);
-  assert.deepEqual([row.machine, row.actor, row.project, row.model, row.cost_usd], ['testbox', 'W1@test', 'demo', 'claude-test-1', null]);
+  assert.deepEqual([row.machine, row.actor, row.project, row.model, row.cost_usd], ['testbox', 'W1@testbox', 'demo', 'claude-test-1', null]);
   assert.doesNotMatch(JSON.stringify(row), new RegExp(MARK));
   assert.doesNotMatch(JSON.stringify(row), /sess\.jsonl/);
   const state = JSON.parse(readFileSync(join(d, 'cb-usage', 'syn-session-1.json'), 'utf8'));
@@ -261,14 +292,14 @@ test('the Stop hook: sends numbers only, prints nothing, exits 0; no herdr pane 
     assert.deepEqual([b.code, b.out, b.err], [0, '', '']);
   }
   // a board that refuses: exit 0 at once, silent
-  const dead = hook({ ...stdin, session_id: 'syn-session-3' }, { ...env, CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board' });
+  const dead = hook({ ...stdin, session_id: 'syn-session-3' }, { ...env, ...REFUSED });
   assert.deepEqual([dead.code, dead.out, dead.err], [0, '', '']);
   // a board that takes the connection and never answers: the deadline (DEADLINE_MS 1.9 s) ends the hook, exit 0, silent
   const hung = net.createServer((s) => { s.on('error', () => {}); });
   await new Promise<void>((r) => hung.listen(0, '127.0.0.1', () => r()));
   try {
-    const port = (hung.address() as net.AddressInfo).port;
-    const h = await hookAsync({ ...stdin, session_id: 'syn-session-4' }, { ...env, CB_DATABASE_URL: `postgres://cb@127.0.0.1:${port}/claude_board` });
+    const asleep = onPort((hung.address() as net.AddressInfo).port);
+    const h = await hookAsync({ ...stdin, session_id: 'syn-session-4' }, { ...env, ...asleep });
     assert.deepEqual([h.code, h.out, h.err], [0, '', '']);
     assert.ok(h.ms > 1000 && h.ms < 10_000, `${h.ms} ms: the deadline, not an early exit, ended it (slack for a loaded machine)`);
     // the next Stop, the board still silent: no new attempt for RETRY_MS, so it is fast (and the attempt mark stays)
@@ -276,7 +307,7 @@ test('the Stop hook: sends numbers only, prints nothing, exits 0; no herdr pane 
     const tried = st4().tried_at;
     assert.equal(typeof tried, 'number');
     appendFileSync(f, transcript(1, { from: 500 }).text);
-    const again = await hookAsync({ ...stdin, session_id: 'syn-session-4' }, { ...env, CB_DATABASE_URL: `postgres://cb@127.0.0.1:${port}/claude_board` });
+    const again = await hookAsync({ ...stdin, session_id: 'syn-session-4' }, { ...env, ...asleep });
     assert.deepEqual([again.code, again.out, again.err], [0, '', '']);
     assert.equal(st4().tried_at, tried, 'no new attempt while backing off');
     assert.ok(again.ms < 1000, `${again.ms} ms`);
@@ -288,9 +319,9 @@ test('the Stop hook: sends numbers only, prints nothing, exits 0; no herdr pane 
 test('the Stop hook reports through its seat\'s relay bridge when one is up', { timeout: 60_000 }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const pane = `p-usage-bridge-${process.pid}`;
-  const relaySql = connect(TEST_URL, { app: 'cb-relay', max: 1 }); clients.push(relaySql);
+  const relay = relayBoard('testbox'); clients.push(relay);
   const served: string[] = [];
-  const stop = await serveBridge(relaySql, seatKey('testbox', pane), TEST_URL, undefined, { served: (t: string) => served.push(t) });
+  const stop = await serveBridge(relay.db, seatKey('testbox', pane), relay.url, undefined, { served: (t: string) => served.push(t) });
   try {
     const d = temp('cb-usage-bridge-');
     const f = join(d, 'sess.jsonl');
@@ -298,7 +329,7 @@ test('the Stop hook reports through its seat\'s relay bridge when one is up', { 
     writeFileSync(f, text);
     const h = await hookAsync({ hook_event_name: 'Stop', session_id: 'syn-bridge', transcript_path: f }, { HERDR_PANE_ID: pane, CB_USAGE_STATE_DIR: d });
     assert.deepEqual([h.code, h.out, h.err], [0, '', '']);
-    assert.ok(served.some((t) => /cb\.usage_report\(/.test(t)), `served: ${served.join(' | ')}`);
+    assert.ok(served.includes('usage_report'), `served: ${served.join(' | ')}`);
     const [row] = await sql`select * from cb.session_usage where session_id = 'syn-bridge'`;
     assert.deepEqual([row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_write_tokens].map(Number), want);
   } finally { await stop(); }

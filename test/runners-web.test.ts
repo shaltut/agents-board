@@ -134,6 +134,9 @@ test('a refused action shows the board\'s own refusal or plain words, never a ra
   assert.equal(actionError(new Error('the same check is already waiting or running as job #12')), 'The same check is already waiting or running (job #12).');
   assert.match(actionError(new Error('job #4 is not waiting any more: it started or ended')), /moved on/);
   assert.equal(actionError(new Error('slots must be 1 to 64')), 'Slots must be 1 to 64.');
+  // #4943: Run again while no runner is live. "Try again in a moment" would be wrong, and the board's own words are for a session
+  assert.equal(actionError(new Error('no runner is live for demo: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)')),
+    'No runner can take this check right now, so it was not queued. Resume or start the runner first.');
   for (const raw of ['connection terminated unexpectedly', 'relation "cb.jobs" does not exist', 'Failed to fetch', '']) {
     assert.equal(actionError(new Error(raw)), 'That did not go through. Try again in a moment.', raw);
   }

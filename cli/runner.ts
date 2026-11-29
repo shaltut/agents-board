@@ -8,7 +8,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { connect, machine } from '../server/db.ts';
 import { freeLane, loadConfig, type RunnerConfig } from './recipes.ts';
-import { boardHello, boardStackGap } from './runner-board.ts';
+import { boardHello, boardStackGap, type Board } from './runner-board.ts';
+import { apiBoard, call } from './board.ts';
+import { chooseTransport, type Transport } from './transport.ts';
 import { logTail } from './summary.ts';
 import { finish, reap, runJob, stackGate } from './runner-job.ts';
 import { isNetworkError, survive } from './survive.ts';
@@ -75,18 +77,35 @@ for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => { reap(STATE
 
 // the version covers all of the runner's own code
 const VERSION = createHash('sha1')
-  .update([import.meta.filename, ...['runner-job.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
+  .update([import.meta.filename, ...['runner-job.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
   .digest('hex').slice(0, 7);
-const sql = connect(undefined, { app: `cb-runner/${VERSION}`, max: 4 });
+// #3222 S4: a board address with this machine's runner key (cli/transport.ts) puts the runner on the worker API, and
+// then it opens no database connection; else it connects to the database as before. The job env never gets either.
+let via: Transport;
+try { via = chooseTransport('runner'); } catch (e: any) {
+  console.error(e?.message ?? e);
+  process.exit(1);
+}
+const sql = via.mode === 'db' ? connect(undefined, { app: `cb-runner/${VERSION}`, max: 4 }) : null;
+const api = via.mode === 'api' ? apiBoard({ url: via.url, keyFile: via.keyFile, code: VERSION }) : null;
+const board: Board = (fn, args) => call(fn, args, api ?? sql); // every read and write
+if (api) {
+  // the board holds every call to the key's runner: say so now, not as a refusal of every claim
+  const who = await api.hello();
+  if (who.kind !== 'runner' || who.runner !== NAME) {
+    console.error(`this machine's runner key is ${who.kind === 'runner' ? `runner ${who.runner}'s` : `a ${who.kind} key`}, and this runner is ${NAME}: install the key the owner issued for it (cb key install runner)`);
+    process.exit(1);
+  }
+}
 // #4527: Ahmed's slot setting on the board wins over runner.json's, read once here: a higher one takes this restart (a new
 // slot's first job clones it fresh); a lower one cb.job_claim applies at once. The counts run go back in runner_hello
 // (cli/runner-board.ts: a setting runner.json cannot take, or a board older than this runner, keeps runner.json's).
-const hello = await boardHello(sql, NAME, `http://${cfg.log.host}:${cfg.log.port}`, configText, cfg, say);
+const hello = await boardHello(board, NAME, `http://${cfg.log.host}:${cfg.log.port}`, configText, cfg, say);
 cfg = hello.cfg;
 const fromBoard = hello.fromBoard;
 if (hello.ended) say(`${hello.ended} job(s) left running by the last run ended as runner restarted`);
 // #4710: this runner's DB test stacks start at least this many seconds apart (the board's stack_gap_set, else 30)
-const stackGap = await boardStackGap(sql, NAME, say);
+const stackGap = await boardStackGap(board, NAME, say);
 const stackTurn = stackGate(stackGap * 1000);
 
 const prune = () => {
@@ -109,7 +128,7 @@ function start(slot: number, j: any, lane: number | undefined) {
   runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn })
     .then(async (r) => {
       if (!r) return say(`job #${j.id} cancelled`);
-      const done = await finish(sql, NAME, Number(j.id), r, say);
+      const done = await finish(board, NAME, Number(j.id), r, say);
       if (done === 'gave-up') lostClaim = true; // its end did not reach the board: the next claim loop ends it (I1)
       say(`job #${j.id} ${r.state}${r.exit_code === null ? '' : ` (exit ${r.exit_code})`}${done === 'gone' ? '; the job had already ended on the board' : done === 'gave-up' ? '; the board did not take its end, the next start ends it' : ''}`);
     })
@@ -125,7 +144,7 @@ async function claim() {
   try {
     // a claim that failed on the network may have committed: end what no slot holds (review I1), before claiming more
     if (lostClaim) {
-      const n = (await sql`select cb.runner_reconcile(${NAME}, ${[...slots.values()].map((s) => s.id)}::bigint[]) as n`)[0]!.n;
+      const n = await board('runner_reconcile_held', { runner: NAME, held: [...slots.values()].map((s) => s.id) });
       lostClaim = false;
       if (n) say(`${n} job(s) claimed while the board connection dropped ended: no slot was running them`);
     }
@@ -135,7 +154,7 @@ async function claim() {
         const free = Array.from({ length: cfg.slots }, (_, i) => i + 1).find((s) => !slots.has(s));
         if (free === undefined) break;
         const lane = freeLane([...slots.values()].flatMap((s) => s.lane === undefined ? [] : [s.lane]), cfg.dbLanes);
-        const j = (await sql`select cb.job_claim(${NAME}, ${lane !== undefined}) as j`)[0]!.j;
+        const j = await board('job_claim', { runner: NAME, allow_db: lane !== undefined });
         if (!j) break;
         start(free, j, j.db === true ? lane : undefined);
       }
@@ -152,7 +171,7 @@ async function cancels() {
   const ids = [...slots.values()].map((s) => s.id);
   if (!ids.length) return;
   try {
-    for (const { id } of await sql`select id from cb.jobs where id = any(${ids}::bigint[]) and state = 'cancelled'`) {
+    for (const { id } of await board('jobs_cancelled', { ids })) {
       for (const s of slots.values()) if (s.id === Number(id)) s.stop.abort();
     }
   } catch (e: any) {
@@ -161,10 +180,27 @@ async function cancels() {
 }
 
 const tick = () => { cancels(); claim(); };
-await sql.listen('cb_jobs', tick, tick); // onlisten: also on every reconnect, when notices may have been missed
+// Both tick on every notice, and again each time they (re)connect, when notices may have been missed. A stream the
+// board refuses (the key revoked) is tried again: the key file is read for every request, so a new key needs no restart.
+const follow = (listening: () => void) => {
+  api!.events(['cb_jobs'], () => { listening(); tick(); }, { refused: (e) => {
+    say(`the board refused the notice stream (${e.message}): trying again in 30 s`);
+    setTimeout(() => follow(listening), 30_000);
+  } });
+};
+if (sql) await sql.listen('cb_jobs', tick, tick);
+else {
+  // Never waited for: a proxy may fail or buffer /w/v1/events while every call works, and the runner then still beats
+  // and looks for work every 30 s. The client retries without a word, so say it here.
+  let opened = false;
+  follow(() => { opened = true; });
+  setTimeout(() => {
+    if (!opened) say('the board\'s notice stream has not opened in 10 s: looking for work every 30 s, and still trying it. If this stays, check that the proxy passes /w/v1/events unbuffered');
+  }, 10_000);
+}
 setInterval(() => {
-  sql`select cb.runner_beat(${NAME})`.catch((e: any) => say(`beat failed: ${e?.message ?? e}`));
+  board('runner_beat', { runner: NAME }).catch((e: any) => say(`beat failed: ${e?.message ?? e}`));
   tick();
 }, 30_000);
-say(`runner ${NAME} up (cb-runner/${VERSION}), ${cfg.slots} slots and ${cfg.dbLanes} DB lane(s)${fromBoard ? ' (the board\'s setting)' : ''}, test stacks ${stackGap} s apart, logs on http://${cfg.log.host}:${cfg.log.port}`);
+say(`runner ${NAME} up (cb-runner/${VERSION}${api ? ', on the worker API' : ''}), ${cfg.slots} slots and ${cfg.dbLanes} DB lane(s)${fromBoard ? ' (the board\'s setting)' : ''}, test stacks ${stackGap} s apart, logs on http://${cfg.log.host}:${cfg.log.port}`);
 survival.ready();

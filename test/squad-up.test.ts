@@ -1,11 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planSquad, classifyAgentGet, squadUp, herdrName, wantList, launchFor, launchSpec, opencodePort, seatSpec, startOne, type Runner } from '../cli/squad-up.ts';
+import { planSquad, classifyAgentGet, squadUp, herdrName, wantList, launchFor, launchSpec, opencodePort, seatSpec, startOne, START_MAX_MS, type Runner } from '../cli/squad-up.ts';
+import { SILENT_MS, TICK_MS } from '../cli/supervise.ts';
 import { squadShow } from '../cli/squad-show.ts';
 import { ADAPTERS, AGENT_KINDS } from '../cli/agents/index.ts';
 import { help } from '../cli/help.ts';
 import { readFileSync } from 'node:fs';
 import { opencodeEnv } from '../cli/agents/opencode.ts';
+import { NO_RELAY_FIX } from '../cli/tick.ts';
+
+// #4860 (PR 199 review): the no-relay line names the OLD pane just before this, so it must say which pane to close
+test('#4860: the no-relay fix sends nobody to the pane the line names', () => {
+  assert.match(NO_RELAY_FIX, /close the pane its agent runs in now/);
+  assert.match(NO_RELAY_FIX, /herdr agent list/);
+  assert.match(NO_RELAY_FIX, /not the pane the board last had/);
+});
 
 // launchFor reads CB_MCP_GATE_OK from this process (#4429): unset here, so a machine that lifts the gate runs these tests the same
 delete process.env.CB_MCP_GATE_OK;
@@ -203,6 +212,8 @@ test('squad up: a quiet session that herdr lists is not started a second time', 
   assert.ok(!f.calls.some((c) => c.args[0] === 'agent' && c.args[1] === 'start' && c.args[2] === 'demo-o-claims-macbook'), out);
   assert.ok(has(f.calls, 'agent', 'get', 'demo-b1-macbook') && has(f.calls, 'agent', 'get', 'demo-r1-macbook'));
   assert.match(out, /skip demo-B1@macbook: running in herdr but not on the board \(not bound\?\)\n  herdr --machine macbook agent prompt demo-b1-macbook "cb iam demo-B1@macbook demo --role builder/);
+  // #4860: a seat started by hand has no relay; the way back is squad up
+  assert.match(out, /if it was started by hand[^\n]*close its pane and run cb squad up demo again: seats start only through cb squad up/);
   assert.match(out, /started demo-B2@macbook/);
   assert.match(out, /refused demo-R1@macbook/); // 7 on the Mac + B2 = the cap of 8
   assert.ok(f.calls.filter((c) => c.args[1] === 'list').every((c) => c.timeout === 30_000));
@@ -1007,4 +1018,28 @@ test('startOne: the token after Authorization: Bearer is cut, whatever it is mad
   for (const v of ['qwertyzzz', 'asdfghjkl', 'plmoknijb']) assert.ok(!r.line.includes(v), `"${v}" leaked: ${r.line}`);
   assert.match(r.line, /unauthorized/);
   assert.match(r.line, /rejected/);
+});
+
+// #4895: the supervisor's lease is renewed only while its main thread speaks, and one seat's start is the longest it is
+// rightly held. Every herdr call here takes the whole time it is given: a raised timeout or a new call fails this test
+test('START_MAX_MS covers a start whose herdr calls each take their whole timeout; the lease waits longer still', () => {
+  const codex = { ...wsLaunch('demo-B1@macbook'), agent: 'codex' as const, model: 'gpt-5.1-codex' };
+  let spent = 30_000, nonce = '', starts = 0; // 30 s: the supervisor's check that the seat is not running
+  const f = fake((c) => {
+    const [a, b] = c.args;
+    if (a === 'agent' && b === 'start' && ++starts <= 5) return { status: 1, stdout: '', stderr: 'agent_pane_busy' }; // quick refusals
+    spent += c.timeout ?? 180_000; // realRun's default
+    if (a === 'workspace' && b === 'list') return wsList(['w1', 'Workers']);
+    if (a === 'workspace' && b === 'create') return { status: 0, stdout: JSON.stringify({ result: { workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' } } }), stderr: '' };
+    if (b === 'process-info') return { status: 0, stdout: JSON.stringify({ result: { foreground_processes: [{ name: 'pwsh' }] } }), stderr: '' };
+    if (a === 'pane' && b === 'run') nonce = /-Nonce (\w+)/.exec(c.args.join(' '))![1]!;
+    if (b === 'wait-output') return { status: 0, stdout: JSON.stringify({ result: { matched_line: `cb-seat-ready:${nonce}` } }), stderr: '' };
+    if (a === 'agent' && b === 'start') return { status: 1, stdout: '', stderr: 'agent_start_failed' }; // the longer end: its pane read, then closed
+  });
+  const r = startOne(codex, f.run, {}, (ms) => { spent += ms; }, { installed: new Set(['claude', 'codex'] as const), env: { CB_MCP_GATE_OK: 'codex' } });
+  assert.equal(r.ok, false, r.line);
+  assert.ok(nonce && has(f.calls, 'pane', 'close'), `the whole path ran: ${r.line}`);
+  assert.ok(spent <= START_MAX_MS, `a start can take ${spent} ms, over ${START_MAX_MS}`);
+  assert.ok(SILENT_MS >= START_MAX_MS + 60_000, 'with room to spare');
+  assert.ok(SILENT_MS > TICK_MS, 'a long tick that is given up on does not stop the renewal first');
 });

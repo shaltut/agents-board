@@ -64,8 +64,9 @@ Then the workers, right away, because their `cb` must match the schema:
   (`node cli/release.ts --out /tmp/release.json`; it refuses a tree with uncommitted release files), copy it next to
   the archive, and run `cb doctor --manifest <file>` on the worker (on the PC's own checkout plain `cb doctor` compares
   with git: every release file committed and none untracked). It names every missing or changed file, checks the
-  installed guard and its hook (as `node kit/guard/install.mjs --check`), writes nothing, never connects to the board,
-  and exits 0 only when everything matches.
+  installed guard and its hook (as `node kit/guard/install.mjs --check`), writes nothing, never connects to the database,
+  and exits 0 only when everything matches. On a worker with `CB_BOARD_URL` it also asks the board's API who the machine
+  key is: run it after installing a key, because a hook with a missing or refused key ends without saying why.
   Or, once the board serves the release (the `git archive` line above; its log says `release: serving <sha>`):
   `cb update --check --from <board https address>` (or PUBLIC_URL in the worker's .env). It fetches
   `/release/current.json` and `/release/<sha>.tgz` (no sign-in: the public repo's tracked files only; the board refuses
@@ -117,7 +118,7 @@ Then the workers, right away, because their `cb` must match the schema:
 - Relays restart themselves when their code changes. Their connections are named `cb-relay/<version>` (a hash of
   the relay's code), so one query shows which sessions run what:
   `dc exec db psql -U cb -d claude_board -c "select application_name, count(*) from pg_stat_activity group by 1"`.
-  Each session holds two (its LISTEN and its queries); `cb` calls ride on them (cli/bridge.ts).
+  Each session holds two (its LISTEN and its queries); `cb` calls ride on them (cli/bridge.ts), each a board function's name and its arguments, never SQL.
 - **The guard**, when the release changed `kit/guard/` (this one does): each machine runs its own installed copy in
   `~/.claude-board/guard`, not the checkout's. With Ahmed's yes, on the PC and then on the Mac (from
   `~/Work/claude-board`, after the tar step), run `node kit/guard/install.mjs` and then
@@ -397,8 +398,31 @@ Then tell the sessions: `dc exec board cb broadcast "The board was restored to <
 
 ## Users
 
-Day to day, on the board: Users (key 7). Add a member, copy their link or set a password, put them on projects, make
-an admin, remove someone. Everyone changes their own password at the top of the page (admins: under their name).
+Day to day, on the board: Users (key 7). Add a member, copy their link (shown once) or set a password, put them on
+projects, make an admin, remove someone. Everyone changes their own password at the top of the page (admins: under
+their name).
+
+**Sign-ins are stored as hashes (#4868).** The first setup with that change turns each user's old plain value into a
+hashed sign-in and empties `cb.users.token`: existing links and signed-in browsers keep working. Backups taken before
+it still hold the old values, which work until replaced (**New link**, or **Sign out everywhere** for an admin). Let
+the new container apply this schema (the [upgrade](#upgrade) does): applied ahead of it, the old server cannot sign
+anyone in once the column is empty.
+
+**Rolling the board back past that change** leaves the older code without its sign-in column as it expects it: empty
+and without its default, or (on a board first set up after the change) not there at all. Everyone is signed out and an
+admin cannot sign in. **Copy these statements before you roll back** (the older checkout does not have this page), run
+them after the older code is up, then send members new links:
+
+```bash
+dc exec -T db psql -U cb -d claude_board -v ON_ERROR_STOP=1 -1 <<'SQL'
+alter table cb.users add column if not exists token text;
+update cb.users set token = gen_random_uuid()::text where token is null;
+alter table cb.users alter column token set default gen_random_uuid()::text, alter column token set not null;
+create unique index if not exists users_token_key on cb.users (token);
+SQL
+```
+
+Deploying the change again turns those values into hashes the same way.
 
 From the VPS shell, when the board itself can't be used (no admin can sign in):
 
@@ -408,8 +432,52 @@ read -rs PW && printf %s "$PW" | dc exec -T -e PGAPPNAME=cb-web board cb user pa
 dc exec -e PGAPPNAME=cb-web board cb user role cai admin                       # or member
 ```
 
+**Setting someone's password signs out every browser signed in as them**, here or from the shell, so a reset takes an
+account back from whoever else knew the old one. A member's link keeps working. Then read the board's history for what
+was done under that name.
+
 A locked name (5 wrong passwords from one address) unlocks by itself after 2 minutes; `dc restart board` clears every
 lock at once. Removing someone, or a new link for a member, is on the Users page only.
+
+## Worker keys (#3222)
+
+What a machine signs in to the worker API with ([README.md](README.md#who-can-do-what)); the job runner can use its
+([below](#the-job-runner-on-the-worker-api-3222)), and so can the seat relays
+([below](#the-seat-relay-on-the-worker-api-3222)).
+Making and revoking a key is Ahmed's, from the VPS shell. `<machine>` is the name the board knows the machine by (its
+`CB_MACHINE`, else its hostname), in lower case.
+
+```bash
+dc exec -e PGAPPNAME=cb-web db psql -U cb -d claude_board -qAt -c "select cb.key_issue('<machine>', 'machine')"
+dc exec -e PGAPPNAME=cb-web db psql -U cb -d claude_board -qAt -c "select cb.key_issue('<machine>', 'runner', '<runner name>')"
+dc exec db psql -U cb -d claude_board -c "select jsonb_pretty(cb.keys_list())"   # no secrets: ids, machines, last use
+dc exec -e PGAPPNAME=cb-web db psql -U cb -d claude_board -c "select cb.key_revoke('<id>')"
+```
+
+`key_issue` prints the key **once** and the board cannot show it again. Send it straight into where the worker keeps it:
+never into a card, a message, a file in the repo or a chat. To replace a key, issue the new one, install it, then revoke
+the old one (two may be live). A revoked key is refused from its next request, and its open event streams end within
+25 s. Lost or leaked: revoke it. What a key did: `select * from cb.events where client = '<id>' order by id`, and
+`dc logs board | grep 'worker api: key <id>'`. `CB_API_RATE` in `.env` changes the limit of 1200 requests a minute per
+key.
+
+From a machine with the database, `cb keys` prints the same list, one line a key. No worker key may list keys.
+
+### The key file on a worker
+
+A worker's key to the board's API is one file per kind, `~/.claude-board/keys/<kind>.key` (`CB_KEY_DIR` moves the
+folder). `cb key install <kind>` writes it from stdin, and `cb key check` asks the board who it is.
+
+The file holds the key and the origin (scheme, host, port) of the board it was installed for, taken from
+`CB_BOARD_URL` (environment or `.env`) at install time; without an address nothing is stored. The key is sent to that
+origin only. With the address pointed anywhere else, each call fails before it connects and names the key's board. A
+board that moves needs a new key, installed with the new address. A file with no origin is not sent: install the key
+again. To install before `.env` is switched, give the address to that one command:
+`CB_BOARD_URL=https://<board> cb key install <kind>`, with the key on stdin.
+
+On Linux and macOS the file is readable by its user only. On Windows that file mode does nothing: the file takes its
+folder's permissions. Under your own profile that is you, the administrators and the system; a `CB_KEY_DIR` outside
+the profile may let other accounts on the machine read it, so leave the folder where it is.
 
 ## GitHub watch: Ahmed's own login (#3221)
 
@@ -441,6 +509,201 @@ All in `deploy/.env` (mode 600). After changing one: `dc up -d` (recreates what 
   login stopped working.
 - **Nginx Proxy Manager:** its admin account and Let's Encrypt certificates are NPM's (it renews them itself).
 
+## Cut-over: workers off the database (#3222 S7)
+
+After this, no worker machine holds the database address or password: `cb`, the relays, the hooks, the runner and the
+supervisor reach the board through its API with a per-machine key. **Every step is the owner's.** Design: page 3222.
+
+**Before the day**
+
+- The release with all of #3222 is deployed, the usual [upgrade](#upgrade) way, with two orders that matter:
+  - **Let the new board container apply the schema.** Do not apply it ahead: the sign-in change (#4868, see
+    [Users](#users)) empties the column the old server signs people in by.
+  - **Stop the old `cb supervise` before you start the new one** (#4895). The old one holds a database lock the new one
+    does not look at, so both would run ([Supervisor](#supervisor)).
+- **Check which client address the public proxy hands the board.** *Fixed on the live proxy on 2026-11-28, with the
+  second way below, and proven: a made-up `X-Real-IP` was logged as the caller's real address, and Cloudflare refused
+  a request that set `CF-Connecting-IP` itself. Run the check again at cut-over: a rebuilt proxy host loses the line.*
+  The limits on failed sign-ins, the password login
+  and the workers' keys alike, count per address: the last `X-Forwarded-For` entry the proxy adds. Nginx Proxy Manager's
+  stock `nginx.conf` takes the client address from `X-Real-IP` when a request comes from a range it trusts, Cloudflare's
+  among them. Cloudflare does not set that header, so one a client sends could arrive as its address, a new one on every
+  try, and no limit would hold. Look, then try it through the public name with an address from a range kept for
+  documentation (on the proxy's host; `<proxy>` is its container):
+
+  ```bash
+  docker exec <proxy> nginx -T 2>/dev/null | grep -n "real_ip\|include .*ip_ranges"
+  curl -s -H "X-Real-IP: 192.0.2.123" https://<public url>/healthz
+  docker exec <proxy> sh -c 'grep -h "192.0.2.123" /data/logs/*access.log | tail -3'
+  ```
+
+  A log line naming `192.0.2.123` as the client means the proxy believed it. No line is a pass only if the log does show
+  your `/healthz` request, under another address. If it believed it, fix it before the cut-over, either way:
+  - Let only Cloudflare's ranges reach the proxy's ports 80 and 443, **then** set `CB_BEHIND_CLOUDFLARE=1` in
+    `deploy/.env` and `dc up -d board`: the board then reads `cf-connecting-ip`, which Cloudflare writes itself. Set the
+    rule at the cloud provider's firewall (a `ufw` rule does not cover a port Docker publishes). It holds for every
+    site on that proxy, so each must come through Cloudflare. A tunnel in place of the open ports does the same.
+  - Or, for the board's host only, have Nginx Proxy Manager read the header Cloudflare writes itself: in the proxy
+    host's **Advanced** box, `real_ip_header CF-Connecting-IP;`. Cloudflare overwrites whatever a client sends there,
+    and nginx believes it only from the ranges it trusts. Leave `CB_BEHIND_CLOUDFLARE=0`, then run the check again, with
+    `-H "CF-Connecting-IP: 192.0.2.123"` too: the log must show your own address both times (a request Cloudflare
+    refuses outright is a pass as well: it never reached the proxy). The limits then count per visitor. What is left:
+    the stock list also trusts CloudFront's ranges, so someone who sends crafted requests through CloudFront straight
+    to the server could still make addresses up. The first fix closes that.
+
+  Never set `1` while anything but Cloudflare can reach those ports.
+- Every machine has its keys and is switched to the API, **one machine at a time, the Mac first** (its keys and
+  switch, then the PC's), each **in this order**. The Mac then passes its gate below before the PC starts:
+  1. Install the keys, for each kind the machine runs (`machine`, `runner`, `supervisor`), **the machine key first**.
+     A key is stored for one board (#4929), so give its address to that one command, with the key on stdin:
+     `CB_BOARD_URL=https://<board> cb key install <kind>` (in PowerShell, set `$env:CB_BOARD_URL` first and remove it
+     after). **A key installed before that change names no board and is not sent: install it again.** A board that
+     moves needs new keys.
+  2. Only then set `CB_BOARD_URL`, the board's https address, to stay, and restart its relays, runner and supervisor.
+     In a checkout's `.env` it moves **every** `cb` on that checkout to the API, and each kind then needs its own key: a
+     board address with no key is an error, never a quiet way back to the database.
+  3. `cb key check <kind>` for each. **A pass shows that the key works, not that the machine has left the database:**
+     `CB_DATABASE_URL` in the environment (a shell profile, an already running pane) still wins over `CB_BOARD_URL`.
+     Step 1 below is the proof.
+  4. Check the name each seat's pane is bound as (`cb sessions`): it must be `<name>@<machine>`, the machine written
+     **exactly as the machine key has it, case included** (`cb key check machine` prints it). Over the API the key takes
+     nothing written for any other name: once an answer, an ask or a card offer waits for such a pane, nothing more is
+     pushed to it, and its relay's log says `nothing pushed: this pane is bound as ...`. Bind it again with `cb iam`, with the same project and role flags, then see that it still shows the work it held
+     (`cb mine`). Check the names once more after step 2. More on the relay:
+     [The seat relay on the worker API](#the-seat-relay-on-the-worker-api-3222).
+- **The Mac gate (HARD), on the worker API, before any real squad restarts on the Mac** and before the PC is switched.
+  It could not be run earlier: it needs the Mac's key and the API live. With the Mac switched (the steps above), start
+  one throwaway Claude on haiku in its own herdr tab, in a scratch folder (no client data), and leave it with a relay
+  on the new code for 5 minutes or more. First see that the relay's log start line ends `on the worker API`: a relay
+  still on the database proves nothing here. Then confirm that its screen is unchanged, its cost reads 0.0000 and no
+  turn started. **If any of these fails, stop and roll the Mac back** to the database (see "Rolling back" below), and
+  do not switch the PC.
+- **The worker API under one machine key** (all the seats of a machine share it, and so its limits). The load test
+  (card #4931) has reported: with the relay reading at most about once a second under a steady stream of changes
+  (#4935), eight relays with a steady change every 300 ms peaked at **657 calls a minute with no rate-limit refusal**,
+  so the limits stay at 1200 a minute and 8 at once. That was on one machine's loopback with a nearly empty test
+  database, so real reads will take longer. Reads grow with seats, up to about 60 a minute each: about 20 busy seats
+  could use the whole limit (computed, not measured). **Run its long scenarios once on the release before the
+  cut-over** (`cb run test --sha <release sha> --files test/load-key.test.ts`, and read the `LOAD` lines: the run
+  fails only if a line never arrives), and watch the board's log for 429s afterwards.
+
+  The runner's own steps, the name its key must carry among them:
+  [The job runner on the worker API](#the-job-runner-on-the-worker-api-3222).
+
+  **Whoever holds a runner key is that runner:** it can take that runner's jobs and report any result, a false pass
+  included. A job runs as the runner's own user, so the code it tests could read the key file. If a runner's machine or
+  a job's code is in doubt, revoke the key and run what it reported since again.
+- A fresh backup: `sudo /opt/claude-board/deploy/backup.sh`. Keep that file: it is the board as it was. It holds client
+  work, and until step 6 the sign-in values in older backups still matter.
+- Know that this cannot be undone from step 4 on, and that history from before the cut-over cannot be proven genuine.
+
+**1. Every worker is on the API.** With each machine's sessions running, this shows who is still on the database. Only
+the board's own connections may be left: `cb-web`, `cb-api/seat`, `cb-runner/api`, `cb-supervisor/api` and the server's
+own.
+
+```bash
+dc exec -T db psql -U cb -d claude_board -c "select application_name, client_addr, count(*) from pg_stat_activity where datname = 'claude_board' group by 1, 2 order by 1"
+```
+
+A name like `cb/<version>`, `cb-relay/<version>`, `cb-runner/<version>` or `cb-supervisor/<version>` from another
+address is a worker still connected: find it before you go on.
+
+**2. Take the database address off every worker.** The PC's `.env` `DATABASE_URL`, the Mac's `CB_DATABASE_URL` (its
+shell profile), and any other copy. Move the Telegram bot token off the PC. Delete the PC's old local cluster, the
+`.pgdata` folder **of the main checkout only**, and only after you have looked at what it is: a worktree's own `.pgdata`
+is its test cluster. Restart relays, the runner and the supervisor, then `cb key check` and step 1 again, and check
+each seat's pane name against its machine key once more ("Before the day"): re-bind any that differs.
+
+**3. Close the database's port.** The cut-over commit removes the two `ports:` lines under `db:` in
+`deploy/compose.yml`; then `dc up -d db`. `docker port $(dc ps -q db)` must print nothing. Backups and `dc exec db psql`
+do not use the port.
+
+**4. New database password.** Type it at the prompt, so it lands in no shell history:
+
+```bash
+dc exec db psql -U cb -d claude_board -c '\password cb'
+```
+
+Put the same value in `CB_PG_PASSWORD` in `deploy/.env`, then `dc up -d`. `curl -s localhost:4747/healthz` is ok again.
+Use letters and digits only: the value goes into a database address.
+
+**5. Audit the database (ruling D4).** The password was a superuser's, and workers held it. `db/audit.ts` reads only. It
+compares every database with a clean cluster of the same image and release, lists what no board needs (extra roles,
+event triggers, other extensions, settings that run commands, `ALTER SYSTEM`, access without a password, functions that
+name `COPY ... PROGRAM`), and tells the board's own rows as counts and ids. It prints names of database objects, counts
+and ids, no values, so you may put the output on a card; read names in it as untrusted text.
+
+```bash
+cd /opt/claude-board/deploy
+REFPW=$(openssl rand -hex 24)                      # for the throwaway reference only
+REF="postgres://cb:$REFPW@cb-audit-ref:5432/claude_board"
+docker run -d --name cb-audit-ref --network claude-board_default -e POSTGRES_USER=cb -e POSTGRES_PASSWORD="$REFPW" \
+  -e POSTGRES_DB=claude_board "$(docker inspect --format '{{.Image}}' $(dc ps -q db))"
+until docker exec cb-audit-ref pg_isready -U cb -d claude_board; do sleep 2; done
+dc exec -T -e CB_DATABASE_URL="$REF" board node db/setup.ts      # the release's schema on the clean cluster
+dc exec -T -e CB_AUDIT_REFERENCE_URL="$REF" board node db/audit.ts | tee ~/cutover-audit.txt
+docker rm -f -v cb-audit-ref; unset REFPW REF
+```
+
+It ends `0 things to look at.` (exit 0) or lists lines starting `LOOK:` (exit 1); exit 2 means it did not finish, which
+is not a pass. A board upgraded many times can show leftovers of older releases, such as an extra column or index:
+explain each from the history (`git log -S '<name>' -- db/schema.sql`). Read the other lines too: send each message
+typed into seats as your own words, each rule or ruling under your authority, each squad's protected branches and each
+differing role text past your own memory of it.
+
+SQL cannot show a command that already ran through `COPY ... PROGRAM`, or files changed beside the catalogs, so look at
+the database container as well:
+
+```bash
+docker diff "$(dc ps -q db)"     # files changed outside the data volume: expect only /run, /var/run/postgresql, /tmp
+docker top "$(dc ps -q db)"      # processes: only postgres
+```
+
+**Anything you cannot explain: restore into a clean database.** Not a normal [restore](#restore): that brings back every
+function and trigger in the dump. Carry the **rows only** into a new cluster that this release has set up
+(`pg_dump --data-only --schema=cb`, loaded with `session_replication_role = replica`), then review the rows that grant
+power (users, sign-ins, squads, role texts, settings, memory) before the board starts on it. **This path has not been
+rehearsed:** do it on a scratch cluster first, with someone watching the live one stays untouched.
+
+**6. End every sign-in and expire every password (rulings D5 and Q3244).** Workers could read the database: sign-in
+values were plain text in it before #4868 (backups from then still hold them), and password hashes were readable too.
+Check first that **every admin has a password** (the audit says when one has none; set it as in [Users](#users)): an
+admin signs in by password only, so without one nobody gets back in. One command ends every signed-in browser and every
+member's link, clears any plain value left and marks every password expired. It refuses while an admin has no password,
+and answers how many browsers, links and passwords it ended. The restart closes the pages still open:
+
+```bash
+dc exec -T db psql -U cb -d claude_board -c "select cb._cutover_end_sign_ins()"
+dc restart board
+```
+
+**Sign in and set your new password straight away, and have each admin do the same.** An expired password opens
+nothing but the change to a new one, which must differ and ends every other sign-in of that name. Until the change,
+whoever knows the old password can be the one to make it. So if an admin's old password no longer works and they did
+not change it, treat the account as taken: reset it from the shell ([Users](#users)) and read the board's history for
+what was done under that name. Setting a password from the shell, or for someone on the Users page, also ends the
+expiry: make it one never used before.
+
+Then for each member: Users, **New link**, and send it (it is shown once). One who had a password is asked for the old
+one and a new one; if they have forgotten it, set one for them on the Users page. **A restore of a backup from before
+this step brings the old sign-ins and passwords back:** run both commands again after any such restore. Otherwise run
+it once. **A second run ends every sign-in made since the first, and expires every password set since:** those people
+must choose another one. It counts only the passwords it newly expires.
+
+**7. New keys and a new bot token.** Revoke every worker key and issue new ones (`cb key install <kind>` on each
+machine, then `cb key check`), and rotate the Telegram bot token ([Secrets](#secrets)).
+
+**Rolling back.** Steps 2 and 3 can be undone with the new password. To send a machine, or its runner, back to the
+database before step 3: remove `CB_BOARD_URL`, or start it with `CB_DATABASE_URL` set. **Removing only a key does
+not:** with a board address and no key it refuses to start. Steps 4 to 7 are not meant to be undone. **Rolling the
+code back after step 6 opens the expired passwords again:** an older server does not look at the expiry, so the old
+passwords, and any browser signed in with one since, get the whole of their account. If you must, first set a new
+password for everyone whose password is still expired (that also signs their browsers out; the first query names them):
+
+```bash
+dc exec -T db psql -U cb -d claude_board -c "select name from cb.users where password_expired order by name"
+```
+
 ## Disk and housekeeping
 
 ```bash
@@ -464,6 +727,16 @@ a new volume and a restore, never just a new image tag.
 | `healthz` 503, board logs `ECONNREFUSED db` | Postgres is down or still starting | `dc ps`, `dc logs db` |
 | db won't start: "cannot assign requested address" | Tailscale wasn't up when Docker started, so `CB_PG_BIND` doesn't exist yet | `sudo systemctl enable tailscaled`; `dc up -d db` |
 | A worker's `cb` says "board unreachable at 100.x.y.z" | the VPS, Tailscale or Postgres is down, or the URL/password is wrong | `tailscale ping vps2`; `dc ps`; check the worker's URL |
+| The worker API answers 401 "unknown or revoked worker key" | a mistyped or revoked key | `cb.keys_list()` (Worker keys): issue a new one |
+| The worker API answers 429 "too many requests with this key" or "in flight" or "open streams" | one key made over 1200 requests in a minute, or holds too much at once ([README.md](README.md#security-in-one-place)) | the log names the key id; find what loops, or raise `CB_API_RATE` |
+| The worker API answers 429 "too many failed sign-ins from this address" | something there keeps sending a revoked or mistyped key, so a newly installed one is not looked up | stop it (the log's 401 lines name the key id); it clears within a minute |
+| The worker API answers 413 to `cb ask` with pictures | over 16 MB for the request | fewer or smaller pictures |
+| `cb runner` exits: "this machine's runner key is ... and this runner is ..." | the installed key was issued for another runner name or kind | issue one for this runner's name and install it ([the runner on the worker API](#the-job-runner-on-the-worker-api-3222)) |
+| The runner's pane says "the board's notice stream has not opened"; jobs start up to 30 s late | the proxy fails or buffers `/w/v1/events` while calls work | let it pass that path unbuffered ([deploy.md](deploy.md)); no restart |
+| A relay's log says "the board's notice stream has not opened"; messages arrive up to 30 s late | the same | the same |
+| A relay's log says "nothing pushed: this pane is bound as ..." | on the worker API, a name that is not `<name>@<this machine>` | bind the pane again: `cb iam <name>@<machine>` |
+| A relay's log says "not started: CB_BOARD_URL is set but this machine has no machine key" | a board address, no key | install the machine key ([the relay on the worker API](#the-seat-relay-on-the-worker-api-3222)), then `cb relay --restart` or start the session again |
+| The runner's pane repeats "the board refused the notice stream" or "claim failed: the board refused this machine's key" | its key was revoked or mistyped | install a live one; no restart |
 | A worker's `cb` errors "function cb.x(...) does not exist" | the worker's code is older or newer than the VPS's schema | update the worker's checkout (Upgrade) |
 | No Telegram pushes | no token, or another server polls with it (409 in the logs) | `TELEGRAM_BOT_TOKEN` in `.env`; stop the other server |
 | Log: "another board server polls Telegram and GitHub" | a second server (the PC's?) holds the poller lock | stop it; this one takes over within a minute |
@@ -472,8 +745,12 @@ a new volume and a restore, never just a new image tag.
 
 ## PC job runner
 
-Heavy checks (type checks, test suites, builds, DB tests) run on the PC, not on the Macs: sessions queue them with
-`cb run` and get the result as a message. One runner serves all projects.
+While the runner is live, squad seats run their heavy checks (type checks, test suites, builds, DB tests) on the PC:
+they queue them with `cb run` and get the result as a message. One runner serves all projects. Live: not paused or
+draining, and a beat in the last 90 s (`cb jobs` says it on its first line). The board queues nothing when no live
+runner offers the recipe, or for a session whose role the project's squad does not list (the lead always counts; Ahmed's
+"Run again" needs no seat): that session runs the check itself, in its own worktree (own `CB_TEST_DB`,
+`--test-concurrency=1`).
 
 Set up, once, on the PC:
 
@@ -542,6 +819,26 @@ Set up, once, on the PC:
    - Jobs still queued as `main` at the switch are never claimed by the new runner: cancel them (`cb job cancel <id>`)
      and queue them again.
 
+### The job runner on the worker API (#3222)
+
+The runner picks its way to the board at each start (`cli/transport.ts`): `CB_DATABASE_URL` in its environment, the
+database; else `CB_BOARD_URL` (environment or `.env`), the worker API with this machine's runner key; else `.env`'s
+`DATABASE_URL`. On the API it opens no database connection, follows the `cb_jobs` stream instead of `LISTEN`, and its
+start line ends `on the worker API`. A job's environment gets neither address nor key. (A job runs as the runner's own
+user, so it could read the key file, as it can read `.env`.)
+
+1. Issue its key ([Worker keys](#worker-keys-3222)): kind `runner`, with the name `runner.json` gives the runner
+   (`name`, else the machine's). A key for any other name stops the runner at its start, and the message says so.
+2. On the runner's machine, pipe it into `cb key install runner` with `CB_BOARD_URL` set, in `.env` or for that one
+   command (the key is stored for that board); `cb key check runner`, with the same address, names the runner.
+3. Set `CB_BOARD_URL` and restart `cb runner`. **In `.env` it moves every `cb` on that checkout**, not only the runner,
+   and each kind then needs its own key: install the machine key first. A variable set only in one pane is lost when the
+   supervisor restarts the runner in a new tab.
+
+To go back, remove `CB_BOARD_URL`, or start the runner with `CB_DATABASE_URL` set. Removing only the key does not: a
+runner with a board address and no key refuses to start. To replace a key, install the new one, then revoke the old: no
+restart (the file is read for every request; a refused stream is tried again every 30 s).
+
 What each result means:
 
 | Result | Meaning | Do |
@@ -561,6 +858,36 @@ What each result means:
 | `step <n> of <m> (<program>) exited <code>, but no test failed. Its last lines: ...` | the step's test counts show no failure, yet it exited non-zero (a crash after the run, a hook runner's own failure); the lines are that step's last output (stdout and stderr share the log) | read them, then `cb job log <id>`; queue again if it looks like a flake |
 | `summary withheld: see cb job log <id>` | the output looked sensitive, so none of it went to the board | read the log from the PC or the MacBook |
 
+### The seat relay on the worker API (#3222)
+
+Each relay picks its way to the board as the runner does (`CB_DATABASE_URL` in its environment, else `CB_BOARD_URL`,
+else `.env`'s `DATABASE_URL`), with the **machine** key. A relay inherits the environment of the session that started
+it, so a session with `CB_DATABASE_URL` set keeps its relay on the database. On the API it opens no database
+connection and its log's start line ends `on the worker API`.
+
+1. Check the names the machine's panes are bound as (`cb sessions`): each must be `<name>@<machine>`, the machine
+   written exactly as the key has it (lower case). Over the API the key takes nothing written for another name. Such a
+   pane still gets messages and card events, but once an answer, an ask or a card offer waits for it, nothing more is
+   pushed, and its relay's log says `nothing pushed: this pane is bound as ...`: bind it again with `cb iam`.
+2. Issue the machine's key (kind `machine`) and pipe it into `cb key install machine` with `CB_BOARD_URL` set for that
+   one command (the key is stored for that board); `cb key check machine`, with the same address, names it.
+3. Only then set `CB_BOARD_URL` for good (in `.env`, or in what starts the sessions).
+
+A running relay looks every 2 s and restarts itself when the choice changes to another one that works: `.env` gains or
+loses `CB_BOARD_URL`, or the key file appears for an address already set. A choice that does not work (an address with
+no key, the key file removed) leaves a running relay as it is, after a code update too (its log says
+`not restarting:`, and it runs the old code until the choice works). A relay that **starts** with such a choice (a new
+session, `cb relay --restart`) exits and its log says `not started:`: that seat then gets nothing pushed, so install
+the key before the address. A replaced key needs no restart.
+
+**One key per machine, shared by all its seats.** The limits are per key ([README.md](README.md#security-in-one-place)):
+1200 requests a minute and 8 calls at once. Every relay reads its inbox after each board change, so a machine with many
+seats can reach both. A relay sends a refused call again for up to 10 s, then reads again within 30 s, so a refused
+read makes messages late. It sends a refused delivery mark again for up to 75 s, past the per-minute window; a mark
+still refused then has the same lines pushed again. What the load test measured, and what it did not, is in the
+[cut-over](#cut-over-workers-off-the-database-3222-s7), "Before the day". If the board's log shows many 429s for a
+machine key, raise `CB_API_RATE` (it moves the per-minute limit only).
+
 ## Supervisor
 
 `cb supervise` keeps each supervised project's squad sessions in line with its queues, and restarts the PC runner
@@ -569,9 +896,18 @@ when it stops. Card #3601; design: `docs/superpowers/specs/2026-11-23-supervisor
 Start it by hand on the PC, in a herdr tab named `supervisor`, and leave it: `cb supervise`. After any change to
 `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise` (it validates runner.json with the code
 it loaded at start). Only one runs at a time,
-on any machine (a Postgres advisory lock); a second says `another supervisor is running` and exits. Check the plan
-first with `cb supervise --dry-run` (prints `would start ...`, `would close ...`, acts on nothing); `cb supervise
---once` acts once and exits. Its log is `~/.claude-board/supervisor/<date>.log` (override the folder with
+on any machine: it holds the supervisor lease on the board (`cb.leases`, #3222 S5), taken for 180 s and renewed every
+30 s. A second says `another supervisor is running`, who holds the lease and for how long, and exits. Stopping it
+(Ctrl-C, closing its pane) gives the lease back; one killed outright leaves it to run out, at most 180 s. The board
+saying the lease is another's ends the process. A board that does not answer does not: it keeps trying, and after
+150 s without a renewal the running tick stops. The renewal runs on its own thread, so a long seat start does not
+stop it. A supervisor that is hung (no tick and no `herdr` call for about 25 minutes) is not renewed: its lease runs
+out, at most 180 s later, and another can start. Once the lease is another's, or has not been renewed for 150 s, it
+makes no further `herdr` call, also in the middle of a seat start (a call already running is not cut off); a
+half-started seat's pane can be left open. **At the upgrade that brings the lease, stop the old supervisor before
+you start the new one:** an older one holds a database lock the new one does not look at, so both would run.
+Check the plan first with `cb supervise --dry-run` (prints `would start ...`, `would close ...`, acts on nothing, takes
+no lease); `cb supervise --once` acts once and exits. Its log is `~/.claude-board/supervisor/<date>.log` (override the folder with
 `CB_SUPERVISOR_HOME`), one file a day, kept 7 days. Every start, close, restore and runner start is also a board event by actor
 `supervisor` (session names, roles and counts only).
 
@@ -633,7 +969,7 @@ new setting and wind-down work the same. The squad `count` per role is the most 
   once in its log (`cannot check <seat> for a quota stop`);
 - switches a stopped seat to its squad's backup, only where the owner turned **Automatic backup** on for the project
   (settings page, off by default: a switch can send the project's code to the backup's provider) and the squad is
-  supervised with its pipeline on (a squad with no pipeline is only told). The words must also stand where the CLI prints its own limit message (at the start of a line, the input
+  supervised, with its pipeline on or off. The words must also stand where the CLI prints its own limit message (at the start of a line, the input
   area right below, nothing the agent printed after it); elsewhere the lead is only told. A seat, never the lead, seen
   stopped like that at two checks in a row, in the same pane, with nothing done on the board in between is
   closed with its cards, which stay its own, and started under its name on the first later entry of its `fallback`
@@ -665,6 +1001,21 @@ It never:
   `cb squad trust <project>`, run once by the owner on each machine (#4575), marks the squad's seat folders trusted for
   Claude, Codex and agy so that dialog never shows; `cb squad up` stops an untrusted seat before its pane (`cb help squad`);
 - frees a card held by a down session, or runs anything heavy itself.
+
+## Starting a seat (#4860)
+
+**Seats start only through `cb squad up`** (the supervisor starts them the same way). It sets what a pane typed by hand
+lacks: the seat's environment, the agent's launch arguments and, for Codex, OpenCode and agy, the prestart that starts
+the relay. A Codex, OpenCode or agy session started by hand gets no relay: no message or answer reaches it, and its name
+stays bound to the pane that had it before, so the board still shows the old session. The one start by hand is a lead
+that `cb squad up` tells you to restart itself: use the line it prints.
+
+`cb tick` lists such seats under **SEATS WITH NO RELAY**, and `cb sessions` puts "messages to it wait" under them: no
+relay on the seat's latest binding, and either it wrote to the board in the last 30 minutes past that binding's last
+relay check-in, or messages of the last 24 h wait for it. A name never bound shows while it writes and holds work. To
+replace a hand-started seat, close the pane its agent runs in now (`herdr agent list` shows it; it is not the old pane
+the line names), then run `cb squad up <project>` (it skips a name herdr already runs). A
+seat whose relay died while it still works is named the same way: `cb relay` in its pane starts one again.
 
 ## Squad file: herdr workspace
 
