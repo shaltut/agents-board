@@ -64,8 +64,9 @@ Then the workers, right away, because their `cb` must match the schema:
   (`node cli/release.ts --out /tmp/release.json`; it refuses a tree with uncommitted release files), copy it next to
   the archive, and run `cb doctor --manifest <file>` on the worker (on the PC's own checkout plain `cb doctor` compares
   with git: every release file committed and none untracked). It names every missing or changed file, checks the
-  installed guard and its hook (as `node kit/guard/install.mjs --check`), writes nothing, never connects to the board,
-  and exits 0 only when everything matches.
+  installed guard and its hook (as `node kit/guard/install.mjs --check`), writes nothing, never connects to the database,
+  and exits 0 only when everything matches. On a worker with `CB_BOARD_URL` it also asks the board's API who the machine
+  key is: run it after installing a key, because a hook with a missing or refused key ends without saying why.
   Or, once the board serves the release (the `git archive` line above; its log says `release: serving <sha>`):
   `cb update --check --from <board https address>` (or PUBLIC_URL in the worker's .env). It fetches
   `/release/current.json` and `/release/<sha>.tgz` (no sign-in: the public repo's tracked files only; the board refuses
@@ -441,7 +442,8 @@ lock at once. Removing someone, or a new link for a member, is on the Users page
 ## Worker keys (#3222)
 
 What a machine signs in to the worker API with ([README.md](README.md#who-can-do-what)); the job runner can use its
-([below](#the-job-runner-on-the-worker-api-3222)).
+([below](#the-job-runner-on-the-worker-api-3222)), and so can the seat relays
+([below](#the-seat-relay-on-the-worker-api-3222)).
 Making and revoking a key is Ahmed's, from the VPS shell. `<machine>` is the name the board knows the machine by (its
 `CB_MACHINE`, else its hostname), in lower case.
 
@@ -465,6 +467,13 @@ From a machine with the database, `cb keys` prints the same list, one line a key
 
 A worker's key to the board's API is one file per kind, `~/.claude-board/keys/<kind>.key` (`CB_KEY_DIR` moves the
 folder). `cb key install <kind>` writes it from stdin, and `cb key check` asks the board who it is.
+
+The file holds the key and the origin (scheme, host, port) of the board it was installed for, taken from
+`CB_BOARD_URL` (environment or `.env`) at install time; without an address nothing is stored. The key is sent to that
+origin only. With the address pointed anywhere else, each call fails before it connects and names the key's board. A
+board that moves needs a new key, installed with the new address. A file with no origin is not sent: install the key
+again. To install before `.env` is switched, give the address to that one command:
+`CB_BOARD_URL=https://<board> cb key install <kind>`, with the key on stdin.
 
 On Linux and macOS the file is readable by its user only. On Windows that file mode does nothing: the file takes its
 folder's permissions. Under your own profile that is you, the administrators and the system; a `CB_KEY_DIR` outside
@@ -556,9 +565,9 @@ supervisor reach the board through its API with a per-machine key. **Every step 
      `CB_DATABASE_URL` in the environment (a shell profile, an already running pane) still wins over `CB_BOARD_URL`.
      Step 1 below is the proof.
   4. Check the name each seat's pane is bound as (`cb sessions`): it must be `<name>@<machine>`, the machine written
-     **exactly as the machine key has it, case included** (`cb key check machine` prints it). Over the API nothing is
-     pushed to a pane bound under any other name, and its relay's log says `nothing pushed: this pane is bound as ...`.
-     Bind it again with `cb iam`, with the same project and role flags, then see that it still shows the work it held
+     **exactly as the machine key has it, case included** (`cb key check machine` prints it). Over the API the key takes
+     nothing written for any other name: once an answer, an ask or a card offer waits for such a pane, nothing more is
+     pushed to it, and its relay's log says `nothing pushed: this pane is bound as ...`. Bind it again with `cb iam`, with the same project and role flags, then see that it still shows the work it held
      (`cb mine`). Check the names once more after step 2.
 - The load test of the worker API (card #4931) has reported: all the seats of a machine share its one key, and so its
   limits.
@@ -709,6 +718,9 @@ a new volume and a restore, never just a new image tag.
 | The worker API answers 413 to `cb ask` with pictures | over 16 MB for the request | fewer or smaller pictures |
 | `cb runner` exits: "this machine's runner key is ... and this runner is ..." | the installed key was issued for another runner name or kind | issue one for this runner's name and install it ([the runner on the worker API](#the-job-runner-on-the-worker-api-3222)) |
 | The runner's pane says "the board's notice stream has not opened"; jobs start up to 30 s late | the proxy fails or buffers `/w/v1/events` while calls work | let it pass that path unbuffered ([deploy.md](deploy.md)); no restart |
+| A relay's log says "the board's notice stream has not opened"; messages arrive up to 30 s late | the same | the same |
+| A relay's log says "nothing pushed: this pane is bound as ..." | on the worker API, a name that is not `<name>@<this machine>` | bind the pane again: `cb iam <name>@<machine>` |
+| A relay's log says "not started: CB_BOARD_URL is set but this machine has no machine key" | a board address, no key | install the machine key ([the relay on the worker API](#the-seat-relay-on-the-worker-api-3222)), then `cb relay --restart` or start the session again |
 | The runner's pane repeats "the board refused the notice stream" or "claim failed: the board refused this machine's key" | its key was revoked or mistyped | install a live one; no restart |
 | A worker's `cb` errors "function cb.x(...) does not exist" | the worker's code is older or newer than the VPS's schema | update the worker's checkout (Upgrade) |
 | No Telegram pushes | no token, or another server polls with it (409 in the logs) | `TELEGRAM_BOT_TOKEN` in `.env`; stop the other server |
@@ -798,7 +810,8 @@ user, so it could read the key file, as it can read `.env`.)
 
 1. Issue its key ([Worker keys](#worker-keys-3222)): kind `runner`, with the name `runner.json` gives the runner
    (`name`, else the machine's). A key for any other name stops the runner at its start, and the message says so.
-2. On the runner's machine, pipe it into `cb key install runner`; `cb key check runner` names the runner.
+2. On the runner's machine, pipe it into `cb key install runner` with `CB_BOARD_URL` set, in `.env` or for that one
+   command (the key is stored for that board); `cb key check runner`, with the same address, names the runner.
 3. Set `CB_BOARD_URL` and restart `cb runner`. **In `.env` it moves every `cb` on that checkout**, not only the runner,
    and each kind then needs its own key: install the machine key first. A variable set only in one pane is lost when the
    supervisor restarts the runner in a new tab.
@@ -825,6 +838,35 @@ What each result means:
 | `no tests ran: <summary>` | the command exited 0 but ran nothing | the file list or app is wrong |
 | `step <n> of <m> (<program>) exited <code>, but no test failed. Its last lines: ...` | the step's test counts show no failure, yet it exited non-zero (a crash after the run, a hook runner's own failure); the lines are that step's last output (stdout and stderr share the log) | read them, then `cb job log <id>`; queue again if it looks like a flake |
 | `summary withheld: see cb job log <id>` | the output looked sensitive, so none of it went to the board | read the log from the PC or the MacBook |
+
+### The seat relay on the worker API (#3222)
+
+Each relay picks its way to the board as the runner does (`CB_DATABASE_URL` in its environment, else `CB_BOARD_URL`,
+else `.env`'s `DATABASE_URL`), with the **machine** key. A relay inherits the environment of the session that started
+it, so a session with `CB_DATABASE_URL` set keeps its relay on the database. On the API it opens no database
+connection and its log's start line ends `on the worker API`.
+
+1. Check the names the machine's panes are bound as (`cb sessions`): each must be `<name>@<machine>`, the machine
+   written exactly as the key has it (lower case). Over the API the key takes nothing written for another name. Such a
+   pane still gets messages and card events, but once an answer, an ask or a card offer waits for it, nothing more is
+   pushed, and its relay's log says `nothing pushed: this pane is bound as ...`: bind it again with `cb iam`.
+2. Issue the machine's key (kind `machine`) and pipe it into `cb key install machine` with `CB_BOARD_URL` set for that
+   one command (the key is stored for that board); `cb key check machine`, with the same address, names it.
+3. Only then set `CB_BOARD_URL` for good (in `.env`, or in what starts the sessions).
+
+A running relay looks every 2 s and restarts itself when the choice changes to another one that works: `.env` gains or
+loses `CB_BOARD_URL`, or the key file appears for an address already set. A choice that does not work (an address with
+no key, the key file removed) leaves a running relay as it is, after a code update too (its log says
+`not restarting:`, and it runs the old code until the choice works). A relay that **starts** with such a choice (a new
+session, `cb relay --restart`) exits and its log says `not started:`: that seat then gets nothing pushed, so install
+the key before the address. A replaced key needs no restart.
+
+**One key per machine, shared by all its seats.** The limits are per key ([README.md](README.md#security-in-one-place)):
+1200 requests a minute and 8 calls at once. Every relay reads its inbox after each board change, so a machine with many
+seats can reach both. A relay sends a refused call again for up to 10 s, then reads again within 30 s, so a refused
+read makes messages late. It sends a refused delivery mark again for up to 75 s, past the per-minute window; a mark
+still refused then has the same lines pushed again. Not load-tested. If the board's log shows many 429s for a machine
+key, raise `CB_API_RATE` (it moves the per-minute limit only).
 
 ## Supervisor
 

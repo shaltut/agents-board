@@ -47,7 +47,8 @@ export async function hookInstall(after: (fn: () => unknown) => void) {
     root, keys,
     /** How many times anything connected to the database a hook would fall back to. */
     fallbacks: () => connected,
-    writeKey: (text = SYNTHETIC_KEY) => writeFileSync(join(keys, 'machine.key'), `${text}\n`),
+    /** The key file as cb key install writes it for the board at this address. */
+    writeKey: (board: string, text = SYNTHETIC_KEY) => writeFileSync(join(keys, 'machine.key'), `${text}\n${new URL(board).origin}\n`),
     /** Runs a hook of the copy as Claude does. */
     run: (hook: string, stdin: unknown, env: Record<string, string>) => exec([join(root, 'hooks', hook)], JSON.stringify(stdin), env),
     /** Runs cb of the copy. */

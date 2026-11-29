@@ -43,20 +43,34 @@ export function chooseTransport(kind: Kind, env: Env = process.env, file: (key: 
   return { mode: 'api', url: boardUrl(url), keyFile: path };
 }
 
-export function readKey(path: string): string {
-  const key = readFileSync(path, 'utf8').trim();
-  if (!KEY.test(key)) throw new Error(`the key file ${path} does not hold a board key: install it again with cb key install`);
+/** An address's origin: scheme, host and port. A key is bound to one (#4929). */
+export const originOf = (url: string) => new URL(url).origin;
+
+/** The key in path, for a request to url, and only when url is at the board the key was installed for: its file holds
+ *  the key, then that board's origin. Checked before anything is connected, so an address pointed elsewhere
+ *  (CB_BOARD_URL) gets nothing. The second line is repeated only when it is an origin and nothing more. */
+export function readKey(path: string, url: string): string {
+  const [key = '', board = '', ...more] = readFileSync(path, 'utf8').trim().split(/\r?\n/);
+  if (!KEY.test(key) || more.length) throw new Error(`the key file ${path} does not hold a board key: install it again with cb key install`);
+  if (!URL.canParse(board) || originOf(board) !== board) {
+    throw new Error(`the key file ${path} does not say which board it is for, so it is not sent: install the key again with cb key install, with CB_BOARD_URL set to its board`);
+  }
+  const asked = originOf(url);
+  if (asked !== board) {
+    throw new Error(`the key in ${path} is for ${board}, so it is not sent to ${asked}: set CB_BOARD_URL back to ${board}. If the board has moved, ask the owner for a new key and pipe it into cb key install with CB_BOARD_URL set to the new address`);
+  }
   return key;
 }
 
-/** Stores a key as this kind's, readable by this user only. Returns the file's path. */
-export function installKey(kind: Kind, text: string, env: Env = process.env): string {
-  const path = keyFile(kind, env), key = text.trim();
+/** Stores a key as this kind's, with the origin of the board it is for (board: its address), readable by this user
+ *  only. Returns the file's path. */
+export function installKey(kind: Kind, text: string, board: string, env: Env = process.env): string {
+  const path = keyFile(kind, env), key = text.trim(), origin = originOf(boardUrl(board));
   if (!KEY.test(key)) throw new Error('that is not a board key (cbk1_...): pipe in the one line the board printed when it was issued');
   mkdirSync(keyDir(env), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.tmp`;
   try {
-    writeFileSync(tmp, `${key}\n`, { mode: 0o600, flag: 'wx' });
+    writeFileSync(tmp, `${key}\n${origin}\n`, { mode: 0o600, flag: 'wx' });
     renameSync(tmp, path); // a relay reading it sees the old key or the new one, never half of one
   } finally {
     rmSync(tmp, { force: true });

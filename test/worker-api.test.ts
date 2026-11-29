@@ -359,6 +359,10 @@ test('a stream carries its own machine\'s bindings and its kind\'s channels only
     assert.match(seats.text, /event: cb_bind\ndata: boxa:p1/);
     assert.ok(!/boxb|boxa2|cb_jobs/.test(seats.text), seats.text);
     assert.ok(!/cb_bind|boxa:p1/.test(jobs.text), jobs.text);
+    // #4927: a relay keeps its binding only once it hears its own inbox read's ping (cb.inbox_ping), over the API too
+    await sql`select cb.inbox_ping('boxb', 'p2', 0, null, 8), cb.inbox_ping('boxa2', 'p3', 0, null, 9), cb.inbox_ping('boxa', 'p1', 0, null, 7)`;
+    await seats.until(() => seats.text.includes('ping:boxa:p1#7'));
+    assert.ok(!/boxb|boxa2/.test(seats.text), seats.text);
     await seats.until(() => seats.text.includes(': ping'));
     await sql`select cb.key_revoke(${idOf(key)})`;
     await seats.until(() => seats.ended);

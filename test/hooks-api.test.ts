@@ -52,8 +52,8 @@ const quiet = (r: { status: number | null; out: string; err: string }) => {
 };
 
 test('API mode: both hooks call the board with the machine\'s key, and never the database', { timeout: 120_000 }, async () => {
-  install.writeKey();
   const board = await stub(), pane = paneOf('api');
+  install.writeKey(board.url);
   const children = join(install.root, 'children.log');
   const env = { CB_BOARD_URL: board.url, CB_TEST_CHILD_LOG: children,
     NODE_OPTIONS: `--import ${pathToFileURL(join(import.meta.dirname, 'fixtures', 'note-children.mjs')).href}` };
@@ -88,8 +88,8 @@ test('a board address with no key: each hook ends quietly, with no call and no f
 });
 
 test('a database address in the environment wins: the board\'s API hears nothing', { timeout: 120_000 }, async () => {
-  install.writeKey();
   const board = await stub(), pane = paneOf('db'), before = install.fallbacks();
+  install.writeKey(board.url);
   let asked = 0;
   const database = net.createServer((sock) => { asked++; sock.destroy(); });
   await new Promise<void>((ok) => database.listen(0, '127.0.0.1', ok));
@@ -103,8 +103,8 @@ test('a database address in the environment wins: the board\'s API hears nothing
 });
 
 test('API mode: a hook rides the seat\'s relay when it serves the same board', { timeout: 120_000 }, async () => {
-  install.writeKey();
   const board = await stub(), pane = paneOf('relay');
+  install.writeKey(board.url);
   const served: string[] = [];
   const relayBoard = apiBoard({ url: board.url, keyFile: join(install.keys, 'machine.key'), code: 'test' });
   // the relay and the hooks name the board by the same address: the API's, in API mode
