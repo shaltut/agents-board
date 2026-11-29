@@ -361,7 +361,6 @@ test('a pipeline item in Where-Object or ForEach-Object is a value, not a progra
     // the other spellings of the same
     'Get-Process | ForEach-Object { $_.Name }', "Get-Process | ?{ $_.Id -gt 4 }", 'Get-Process | % { $PSItem.Name }',
     "Get-Process | where-object -FilterScript { $PSItem.Parent.Name -eq 'x' -and $_.Id }", "Get-ChildItem | Where-Object { $_.Name -like '*.ts' }",
-    'pwsh -NoProfile -Command \'Get-Process | Where-Object { $_.Name -eq "node" }\'',
   ];
   for (const c of reads) assert.deepEqual(seat(c), {}, c);
 });
@@ -459,7 +458,6 @@ test('a block is spared only when nothing around it can change how PowerShell re
     'Get-ChildItem C:\\work -Recurse | ? { $_.Length -gt 1MB } | Select-Object Name, Length',
     'cd C:\\work; Get-Process | % -Process { $_.Name }',
     'Get-ChildItem -Filter "*.ts" | Where-Object -FilterScript { $_.Name -like \'a*\' }\nGet-Date',
-    "powershell.exe -NoProfile -NonInteractive -c 'Get-Process | ? { $_.Id -gt 4 }'",
   ];
   for (const c of reads) assert.deepEqual(seat(c), {}, c);
 });
@@ -490,6 +488,34 @@ test('a bare item and a double-quoted wrapper are judged as before (#4865)', () 
     'powershell.exe -NoProfile -NonInteractive -c "Get-Process | ? { $_.Id -gt 4 }"',
   ];
   for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+// how a handed-on string reads hangs on the outer shell's quoting, so only a command typed directly is spared
+test('no filter is spared inside any wrapper (#4865)', () => {
+  const wrappers = ['pwsh -c', 'pwsh -Command', 'pwsh -NoProfile -Command', 'powershell.exe -Command', 'powershell -NoProfile -NonInteractive -c', 'cmd /c', 'ssh host', 'eval'];
+  // PowerShell reads '' inside single quotes as one quote, bash as nothing: the two see different inner commands
+  const doubled = String.raw`'Get-Process | % { $_.Name -eq '"'"'''; python ; '"'"''' }'`;
+  for (const w of wrappers) {
+    for (const inner of [doubled, "'Get-Process | ? { $_.Id -gt 4 }'", '\'Get-Process | Where-Object { $_.Name -eq "node" }\'']) {
+      const c = `${w} ${inner}`;
+      assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+    }
+  }
+});
+
+test('quotes side by side, or a quoted string glued to other text, refuse the exemption (#4865)', () => {
+  const refused = [
+    "Get-Process '' | % { $_.Name }", 'Get-Process "" | % { $_.Name }', "Get-Process | ? { $_.Name -ne '' }",
+    "echo 'a''b' | % { $_.Name }", 'echo "a""b" | % { $_.Name }', 'echo \'say "x"\' | % { $_.Name }', 'echo "x \'" | % { $_.Name }',
+    "echo a'b c' | % { $_.Name }", "echo 'a b'c | % { $_.Name }", "Get-Process -Name:'node' | % { $_.Id }",
+    "echo 'a','b' | % { $_.Name }",
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+  const reads = [
+    "'x' | Where-Object { $_.Length -gt 0 }", "Get-Process -Name 'node';\nGet-Process | ? { $_.Name -eq 'a b'}|Select-Object Id",
+    'echo "it\'s here" | % { $_.Length }',
+  ];
+  for (const c of reads) assert.deepEqual(seat(c), {}, c);
 });
 
 test('the filter grammar reads a long block in linear time (#4865)', () => {
