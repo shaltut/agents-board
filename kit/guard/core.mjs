@@ -1540,12 +1540,12 @@ function pipedOn(text) {
   return false;
 }
 // cheap first: nothing without one of these can name the folder, quotes and backslashes taken out
-const PI_MARK = /\.p|pi~\d|pi-agent|claude-board|PI_CODING_AGENT_DIR/i;
+const PI_MARK = /\.[p?*[]|pi~\d|pi-agent|claude-board|PI_CODING_AGENT_DIR/i;
 const plainPi = (t) => t.replace(/["'\\\x60^]/g, '');
 const mayNamePi = (t) => PI_MARK.test(t) || PI_MARK.test(plainPi(t));
 // the text with its quotes taken out, and each spelling the fence reads (./, seg/../, a stream suffix)
 const piSpellings = (t) => [...forms(t), ...forms(t.replace(/["']/g, ''))];
-const namesPiDir = (t) => mayNamePi(t) && piSpellings(t).some((f) => PI_DIR.test(f));
+const namesPiDir = (t) => mayNamePi(t) && piSpellings(t).some((f) => PI_DIR.test(f) || PI_GLOBBED.test(f));
 const namesPiAbove = (t) => mayNamePi(t) && PI_ABOVE.test(t.replace(/["']/g, ''));
 const PI_PRIVATE = 'secret files (#4964): Pi\'s folder (~/.pi/agent, the folder PI_CODING_AGENT_DIR names, ~/.claude-board/pi-agent) holds keys in files of any name, so no seat reads, copies or prints anything in it, or runs an interpreter or an editor on it. Listing it is fine. A value you need: cb ask';
 // as keyRead, for a folder with folders in it: a read or a change by name, from where an earlier move put the shell, or of
@@ -1711,6 +1711,8 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 const AGENT_FENCE = new RegExp(FENCE_LEAD + String.raw`(?:(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml)\.*|[\\/]*)|\.agents\.*[\\/]+hooks\.json\.*|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+plugins?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
 // #4551 (review 68-m3): bash's $USERPROFILE (Git Bash has it) and PowerShell's ${env:USERPROFILE} too
 const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%|[\\/](?:Users|home)[\\/]+[^\\/\s"';&|)>]+|[\\/]root)[\\/]+`;
+// #4964: a hidden-folder glob under a home folder that hides Pi's name (~/.?i, ~/.[p]i, ~/.*) with agent behind it
+const PI_GLOBBED = new RegExp(HOME + String.raw`\.(?:[?*]|\[[^\]\s\\/]{1,8}\])[\w*?[\]-]{0,16}[\\/]+agent(?![\w-])`, 'i');
 const HOME_AGENT_FENCE = new RegExp(HOME + String.raw`(?:(?:\.gemini\.*|gemini~\d)(?:[\\/]+[^\s"';&|)>]*)?|\.config\.*[\\/]+opencode\.*(?:[\\/]+plugins?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
 // the cd argument is in the fence: anything under .claude-board, or the .claude folder itself
 const IN_BOARD_DIR = /(?:^|[\\/~])\.claude-board\.*(?:[\\/]|$)/i;

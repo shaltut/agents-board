@@ -329,6 +329,11 @@ test('nothing in the Pi folder is read, copied or fed to an interpreter, by any 
     'cd ~ && grep -r sk- .p*',
     'grep -r sk- ~/.p*',
     'cp -r ~/.p?/ /tmp/x',
+    // and one that hides the p, under the home folder
+    'cat ~/.?i/agent/auth.json',
+    'cat ~/.[p]i/agent/auth.json',
+    'cat ~/.*/agent/auth.json',
+    'cp -r $HOME/.*/agent /tmp/x',
     // interpreters and editors
     `python3 -c "print(open('/home/someone/.pi/agent/a.txt').read())"`,
     `node -e "require('fs').readFileSync(process.env.HOME+'/.pi/agent/a.txt')"`,
@@ -352,6 +357,9 @@ test('nothing in the Pi folder is read, copied or fed to an interpreter, by any 
     'cd ~/.pi/agent && cd /tmp && cat a.txt',
     'cd ~/.pi/agent; cd ~/work && cat agent/a.txt',
     'find ~/.pi/agent -name "*.json"',
+    // a search pattern, not a path under the home folder
+    'grep -rE "cli/.*/agent" src',
+    'cat ~/.config/agent.json',
     'ls ~/.pi/agent | sort | head',
     'ls ~/.pi/agent | grep json | wc -l',
     String.raw`Get-ChildItem ~\.pi\agent | Select-Object Name`,
