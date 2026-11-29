@@ -49,7 +49,6 @@ export function createPiAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): Ag
       const effort = checkedEffort('pi', l.name, l.effort);
       const env = withNoPrompt(stripClaudeOnly(l.env));
       env.PI_OFFLINE = '1'; // no version or catalog network calls at start
-      const sessionDir = env.PI_CODING_AGENT_SESSION_DIR || PI_DEFAULT_SESSION_DIR;
       return {
         kind: 'pi',
         args: [
@@ -59,7 +58,7 @@ export function createPiAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): Ag
           '--no-skills',
           '--no-prompt-templates',
           '--tools', PI_TOOLS,
-          '--session-dir', sessionDir,
+          '--session-dir', PI_DEFAULT_SESSION_DIR,
           ...(l.model ? ['--model', l.model] : []),
           ...(effort ? ['--thinking', effort] : []),
         ],

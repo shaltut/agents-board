@@ -18,7 +18,7 @@
 // --dangerously-bypass-hook-trust, so the installed hook always runs. Names only ever appear in a reason, never a value.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -184,18 +184,50 @@ function defaultPiVersion(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): { 
   return version ? { ok: true, version } : { ok: false, error: 'printed no version' };
 }
 
-/** #4964: a Pi seat refuses to start unless this board's Pi guard (pi-extension.js, shim-pi.mjs, core.mjs) is installed
- *  and matches byte for byte, the seat folder holds no project-local Pi extensions, packages or settings (untrusted code
- *  from a branch), Pi's global settings.json sets neither shellCommandPrefix nor shellPath (Pi applies those after the
- *  guard judges a command), and the pinned Pi version is installed. Fail closed by name. */
+/** Exact project-local .pi entries that Pi 1.7.0 treats as requiring trust (dist/core/trust-manager.js:8-17). */
+export const PI_PROJECT_FILES = [
+  'settings.json',
+  'mcp.json',
+  'extensions',
+  'skills',
+  'prompts',
+  'themes',
+  'SYSTEM.md',
+  'APPEND_SYSTEM.md',
+] as const;
+const PI_PROJECT_FILES_LOWER = new Set(PI_PROJECT_FILES.map((n) => n.toLowerCase()));
+
+type LstatFn = (p: string) => { isSymbolicLink(): boolean };
+type StatFn = (p: string) => unknown;
+type ReaddirFn = (p: string) => string[];
+type PathProbe = { state: 'present'; isLink: boolean } | { state: 'missing' } | { state: 'error'; code: string };
+
+function probePath(p: string, lstatFn: LstatFn): PathProbe {
+  try {
+    return { state: 'present', isLink: Boolean(lstatFn(p).isSymbolicLink()) };
+  } catch (e: any) {
+    const code = e?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'missing' };
+    return { state: 'error', code: String(code || e?.message || 'stat failed') };
+  }
+}
+
+/** #4964, #5001: a Pi seat refuses to start unless this board's Pi guard (pi-extension.js, shim-pi.mjs, core.mjs) is
+ *  installed and matches byte for byte, the seat folder (and ancestors for .agents/skills, excluding trusted ~/.agents/skills)
+ *  holds no project-local Pi resource that requires trust (Pi 1.7.0 trust-manager.js:8-17,166), Pi's global settings.json
+ *  sets neither shellCommandPrefix nor shellPath, and the pinned Pi version is installed. Fail closed by name, including on
+ *  stat errors (EACCES/EPERM). */
 export function piRefusal(
   env: NodeJS.ProcessEnv,
   cwd: string,
   home: string,
   platform: NodeJS.Platform,
-  o: { kit?: string; probeVersion?: PiVersionProbe } = {},
+  o: { kit?: string; probeVersion?: PiVersionProbe; lstat?: LstatFn; stat?: StatFn; readdir?: ReaddirFn } = {},
 ): string | null {
   const kit = o.kit ?? KIT_GUARD;
+  const lstatFn: LstatFn = o.lstat ?? ((p) => lstatSync(p));
+  const statFn: StatFn = o.stat ?? ((p) => statSync(p));
+  const readdirFn: ReaddirFn = o.readdir ?? ((p) => readdirSync(p));
   const tpl = read(join(kit, 'pi-extension.js'));
   if (tpl === null || sha256(join(kit, 'shim-pi.mjs')) === null) {
     return 'the Pi guard (kit/guard/pi-extension.js and kit/guard/shim-pi.mjs) is not in this board checkout yet: cannot start a Pi seat unguarded';
@@ -220,9 +252,70 @@ export function piRefusal(
     return 'the installed Pi guard extension does not run this board\'s kit/guard/shim-pi.mjs (the same bytes, with its core.mjs) through an absolute node: reinstall the guard (node kit/guard/install.mjs --agents pi)';
   }
   const localPi = join(cwd, '.pi');
-  for (const name of ['extensions', 'packages', 'settings.json', 'mcp.json']) {
-    if (lstatSync(join(localPi, name), { throwIfNoEntry: false })) {
-      return `the seat folder holds project-local Pi files (.pi/${name}): refusing to start a Pi seat with untrusted project-local Pi extensions, packages or settings`;
+  const piDirProbe = probePath(localPi, lstatFn);
+  if (piDirProbe.state === 'error') {
+    return `cannot check project .pi folder (${piDirProbe.code}): refusing to start a Pi seat`;
+  }
+  if (piDirProbe.state === 'present') {
+    if (piDirProbe.isLink) {
+      try { statFn(localPi); } catch (e: any) {
+        return `the seat folder holds an unusable .pi link (${e?.code || 'unreadable'}): refusing to start a Pi seat`;
+      }
+    }
+    for (const name of PI_PROJECT_FILES) {
+      const p = probePath(join(localPi, name), lstatFn);
+      if (p.state === 'error') {
+        return `cannot check project-local Pi path .pi/${name} (${p.code}): refusing to start a Pi seat`;
+      }
+      if (p.state === 'present') {
+        return `the seat folder holds project-local Pi files (.pi/${name}): refusing to start a Pi seat with untrusted project-local Pi resources`;
+      }
+    }
+    // Catch case variants on case-sensitive filesystems (e.g. System.md, SETTINGS.JSON) too.
+    let entries: string[] = [];
+    try { entries = readdirFn(localPi); } catch (e: any) {
+      if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') {
+        return `cannot read project .pi folder (${e?.code || 'unreadable'}): refusing to start a Pi seat`;
+      }
+    }
+    for (const entry of entries) {
+      if (PI_PROJECT_FILES_LOWER.has(entry.toLowerCase())) {
+        return `the seat folder holds project-local Pi files (.pi/${entry}): refusing to start a Pi seat with untrusted project-local Pi resources`;
+      }
+    }
+  }
+  // Ancestor .agents/skills (Pi 1.7.0 trust-manager.js:157-176); user's own ~/.agents/skills is always trusted and ignored.
+  const userSkills = [join(home, '.agents', 'skills')];
+  try {
+    const realHome = realpathSync(home);
+    if (!samePath(realHome, home, platform)) userSkills.push(join(realHome, '.agents', 'skills'));
+  } catch { /* home may be synthetic in tests */ }
+  const starts = [resolve(cwd)];
+  try {
+    const realCwd = realpathSync(cwd);
+    if (!samePath(realCwd, starts[0]!, platform)) starts.push(realCwd);
+  } catch { /* cwd may be synthetic in tests */ }
+  const seen = new Set<string>();
+  for (const start of starts) {
+    let cur = start;
+    while (true) {
+      const key = platform === 'win32' ? cur.toLowerCase() : cur;
+      if (!seen.has(key)) {
+        seen.add(key);
+        const skills = join(cur, '.agents', 'skills');
+        if (!userSkills.some((u) => samePath(skills, u, platform))) {
+          const p = probePath(skills, lstatFn);
+          if (p.state === 'error') {
+            return `cannot check ${skills} (${p.code}): refusing to start a Pi seat`;
+          }
+          if (p.state === 'present') {
+            return `an ancestor or seat folder holds .agents/skills (${skills}): Pi treats it as a project resource requiring trust; refusing to start a Pi seat`;
+          }
+        }
+      }
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
     }
   }
   const piDir = env.PI_CODING_AGENT_DIR || join(home, '.pi', 'agent');

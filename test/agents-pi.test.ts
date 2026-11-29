@@ -2,7 +2,7 @@
 // prestart guard/version/settings checks (fail closed by name), and cb doctor/models compatibility. Pure: no DB.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -12,7 +12,7 @@ import {
 import { ADAPTERS, AGENT_KINDS, INSTALLED, defaultModelFor, getAdapter, isAgentKind } from '../cli/agents/index.ts';
 import { EFFORTS } from '../cli/agents/effort.ts';
 import { NO_PROMPT_ENV } from '../cli/agents/env.ts';
-import { piRefusal, seatRefusal } from '../cli/agents/seat-prestart.ts';
+import { PI_PROJECT_FILES, piRefusal, seatRefusal } from '../cli/agents/seat-prestart.ts';
 import { launchFor, startOne, type Launch, type Runner } from '../cli/squad-up.ts';
 import { herdrNameForPane, namelessDead } from '../cli/relay-seat.ts';
 import { agentFlagsReport, launchFlags } from '../cli/agent-flags.ts';
@@ -78,11 +78,11 @@ test('buildLaunch: exact argv, no-prompt + offline env, Claude-only env stripped
   assert.ok(!spec.args.includes('powershell') && !PI_TOOLS.split(',').includes('powershell'), 'powershell is never enabled');
 });
 
-test('buildLaunch: empty model omits --model, absent effort omits --thinking, custom session dir env is honoured', () => {
-  const spec = piAdapter.buildLaunch(input({ model: '', effort: undefined, env: { PI_CODING_AGENT_SESSION_DIR: '/tmp/pi-sess' } }));
+test('buildLaunch: empty model omits --model, absent effort omits --thinking, --session-dir is always the default outside the repo', () => {
+  const spec = piAdapter.buildLaunch(input({ model: '', effort: undefined, env: { PI_CODING_AGENT_SESSION_DIR: '/tmp/ignored' } }));
   assert.ok(!spec.args.includes('--model'));
   assert.ok(!spec.args.includes('--thinking'));
-  assert.equal(spec.args[spec.args.indexOf('--session-dir') + 1], '/tmp/pi-sess');
+  assert.equal(spec.args[spec.args.indexOf('--session-dir') + 1], PI_DEFAULT_SESSION_DIR);
 });
 
 test('model checks: provider/model required; bare Claude aliases and malformed names throw', () => {
@@ -191,26 +191,39 @@ function piWorld(t: { after: (fn: () => void) => void }) {
   writeFileSync(installedExt, TEMPLATE.replace('"__CB_NODE__"', JSON.stringify(process.execPath)).replace('"__CB_SHIM__"', JSON.stringify(installedShim)));
   const env = { CB_ROLE: 'builder', CB_AGENT: 'pi', PI_CODING_AGENT_DIR: piAgent } as NodeJS.ProcessEnv;
   const okVersion = () => ({ ok: true as const, version: PI_VERSION });
-  return { root, kit, home, guard, piAgent, ws, installedShim, installedExt, env, okVersion };
+  // Real lstatSync inside the temp root; ignore the host OS's real ~/.agents/skills above tmpdir() on Windows.
+  const rootPrefix = (process.platform === 'win32' ? root.toLowerCase() : root);
+  const isolatedLstat = (p: string) => {
+    const norm = process.platform === 'win32' ? p.toLowerCase() : p;
+    if (norm !== rootPrefix && !norm.startsWith(rootPrefix + '\\') && !norm.startsWith(rootPrefix + '/')) {
+      const e: any = new Error('ENOENT'); e.code = 'ENOENT'; throw e;
+    }
+    return lstatSync(p);
+  };
+  return { root, kit, home, guard, piAgent, ws, installedShim, installedExt, env, okVersion, isolatedLstat };
 }
 
 test('piRefusal: passes only when guard extension, shim, core, version, project folder and settings all check out; fails closed by name otherwise', (t) => {
   const w = piWorld(t);
   const check = (o: { env?: NodeJS.ProcessEnv; cwd?: string; probeVersion?: () => { ok: true; version: string } | { ok: false; error: string } } = {}) =>
-    piRefusal(o.env ?? w.env, o.cwd ?? w.ws, w.home, process.platform, { kit: w.kit, probeVersion: o.probeVersion ?? w.okVersion });
+    piRefusal(o.env ?? w.env, o.cwd ?? w.ws, w.home, process.platform, { kit: w.kit, probeVersion: o.probeVersion ?? w.okVersion, lstat: w.isolatedLstat });
 
   assert.equal(check(), null, 'valid installed guard + version + clean settings passes');
 
-  // project-local .pi files in the seat folder are refused (untrusted code from a branch)
+  // project-local .pi files in the seat folder are refused (full Pi 1.7.0 trust-manager.js list; .pi/packages is not read by Pi)
+  assert.deepEqual([...PI_PROJECT_FILES], ['settings.json', 'mcp.json', 'extensions', 'skills', 'prompts', 'themes', 'SYSTEM.md', 'APPEND_SYSTEM.md']);
   const localPi = join(w.ws, '.pi');
   mkdirSync(localPi, { recursive: true });
-  for (const name of ['extensions', 'packages', 'settings.json', 'mcp.json']) {
+  for (const name of PI_PROJECT_FILES) {
     const p = join(localPi, name);
-    if (name.endsWith('.json')) writeFileSync(p, '{}'); else mkdirSync(p);
+    if (name.includes('.')) writeFileSync(p, name.endsWith('.json') ? '{}' : 'prompt'); else mkdirSync(p);
     assert.match(check() ?? '', new RegExp(`project-local Pi files \\(\\.pi/${name.replace('.', '\\.')}\\)`), name);
     rmSync(p, { recursive: true, force: true });
   }
-  assert.equal(check(), null, 'empty .pi dir without extensions/packages/settings/mcp passes');
+  mkdirSync(join(localPi, 'packages'));
+  assert.equal(check(), null, '.pi/packages alone is never read by Pi 1.7.0');
+  rmSync(join(localPi, 'packages'), { recursive: true, force: true });
+  assert.equal(check(), null, 'empty .pi dir without trust-requiring entries passes');
   rmSync(localPi, { recursive: true, force: true });
 
   // wrong Pi version or missing binary
@@ -251,6 +264,97 @@ test('piRefusal: passes only when guard extension, shim, core, version, project 
   // missing pi-extension.js
   rmSync(w.installedExt);
   assert.match(check() ?? '', /no Pi guard extension.*pi-extension\.js/i);
+});
+
+test('piRefusal (#5001): case variants, .pi junction, dangling junction, symlinked settings.json, ancestor .agents/skills, and named EACCES/EPERM refusals', (t) => {
+  const w = piWorld(t);
+  const deepWs = join(w.root, 'parent', 'sub', 'ws');
+  mkdirSync(deepWs, { recursive: true });
+  const check = (o: Parameters<typeof piRefusal>[4] & { cwd?: string } = {}) =>
+    piRefusal(w.env, o.cwd ?? deepWs, w.home, process.platform, { kit: w.kit, probeVersion: w.okVersion, lstat: w.isolatedLstat, ...o });
+
+  assert.equal(check(), null, 'clean nested seat folder passes');
+
+  // case variants of .pi project files
+  const localPi = join(deepWs, '.pi');
+  mkdirSync(localPi, { recursive: true });
+  for (const variant of ['SETTINGS.JSON', 'System.md', 'Append_System.md', 'Skills', 'Extensions']) {
+    const p = join(localPi, variant);
+    if (variant.includes('.')) writeFileSync(p, '{}'); else mkdirSync(p);
+    assert.match(check() ?? '', /project-local Pi files/i, `case variant ${variant}`);
+    rmSync(p, { recursive: true, force: true });
+  }
+  rmSync(localPi, { recursive: true, force: true });
+
+  // .pi junction to an external folder holding a trust-requiring file
+  const targetDir = join(w.root, 'ext-pi-target');
+  mkdirSync(targetDir, { recursive: true });
+  writeFileSync(join(targetDir, 'SYSTEM.md'), 'override');
+  symlinkSync(targetDir, localPi, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.match(check() ?? '', /project-local Pi files.*\.pi\/SYSTEM\.md/i, '.pi junction to folder with SYSTEM.md');
+  rmSync(localPi, { recursive: true, force: true });
+
+  // dangling .pi junction (points to a target that does not exist)
+  const missingTarget = join(w.root, 'does-not-exist-target');
+  symlinkSync(missingTarget, localPi, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.match(check() ?? '', /unusable \.pi link|cannot check|project-local Pi/i, 'dangling .pi junction');
+  rmSync(localPi, { recursive: true, force: true });
+
+  // symlinked settings.json (real target and dangling target; skip only if OS blocks file symlinks without privilege)
+  mkdirSync(localPi, { recursive: true });
+  const externalSettings = join(w.root, 'outside-settings.json');
+  writeFileSync(externalSettings, '{}');
+  let fileSymlinkOk = true;
+  try { symlinkSync(externalSettings, join(localPi, 'settings.json'), 'file'); } catch (e: any) {
+    if (e?.code === 'EPERM' || e?.code === 'EACCES') fileSymlinkOk = false; else throw e;
+  }
+  if (fileSymlinkOk) {
+    assert.match(check() ?? '', /project-local Pi files \(\.pi\/settings\.json\)/, 'symlinked settings.json');
+    rmSync(join(localPi, 'settings.json'), { force: true });
+    symlinkSync(join(w.root, 'missing-settings.json'), join(localPi, 'settings.json'), 'file');
+    assert.match(check() ?? '', /project-local Pi files \(\.pi\/settings\.json\)/, 'dangling symlinked settings.json');
+    rmSync(join(localPi, 'settings.json'), { force: true });
+  }
+  rmSync(localPi, { recursive: true, force: true });
+
+  // ancestor .agents/skills (refused in cwd or parent; .agents/hooks.json alone is allowed; ~/.agents/skills is trusted and ignored)
+  mkdirSync(join(deepWs, '.agents'), { recursive: true });
+  writeFileSync(join(deepWs, '.agents', 'hooks.json'), '{}');
+  assert.equal(check(), null, 'agy .agents/hooks.json without skills stays allowed');
+  mkdirSync(join(deepWs, '.agents', 'skills'));
+  assert.match(check() ?? '', /\.agents\/skills/, 'cwd .agents/skills refused');
+  rmSync(join(deepWs, '.agents', 'skills'), { recursive: true, force: true });
+
+  mkdirSync(join(w.root, 'parent', '.agents', 'skills'), { recursive: true });
+  assert.match(check() ?? '', /\.agents\/skills/, 'ancestor .agents/skills refused');
+  rmSync(join(w.root, 'parent', '.agents'), { recursive: true, force: true });
+
+  // user's own ~/.agents/skills is ignored even when cwd is under home
+  const underHome = join(w.home, 'work', 'repo');
+  mkdirSync(underHome, { recursive: true });
+  mkdirSync(join(w.home, '.agents', 'skills'), { recursive: true });
+  assert.equal(check({ cwd: underHome }), null, 'home/.agents/skills is trusted user resource');
+  assert.equal(check({ cwd: w.home }), null, 'home/.agents/skills ignored when cwd is home');
+
+  // lstat errors other than ENOENT/ENOTDIR (EACCES/EPERM) must refuse by name, never throw
+  const eacces = (code: string) => { const e: any = new Error(code); e.code = code; return e; };
+  assert.match(
+    check({ lstat: (p) => { if (p === localPi) throw eacces('EACCES'); throw eacces('ENOENT'); } }) ?? '',
+    /EACCES/,
+    'EACCES on .pi refuses by name',
+  );
+  mkdirSync(localPi, { recursive: true });
+  assert.match(
+    check({ lstat: (p) => { if (p.endsWith('settings.json')) throw eacces('EPERM'); return { isSymbolicLink: () => false }; } }) ?? '',
+    /EPERM/,
+    'EPERM on .pi/settings.json refuses by name',
+  );
+  rmSync(localPi, { recursive: true, force: true });
+  assert.match(
+    check({ lstat: (p) => { if (p.endsWith('skills')) throw eacces('EACCES'); throw eacces('ENOENT'); } }) ?? '',
+    /EACCES/,
+    'EACCES on ancestor .agents/skills refuses by name',
+  );
 });
 
 test('squad-up: launchFor and startOne launch a Pi seat with herdr --kind pi, --agent pi, and --effort', () => {
