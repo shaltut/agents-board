@@ -1494,12 +1494,14 @@ function keyRead(segments) {
   }
   return false;
 }
-// #4892: an OpenCode 1.x seat's server password lets its holder drive that seat's server. The board's plugin empties it
-// in the seat's shells; this refuses asking for it by name, and another process's environment, where it still is. A
-// mention that expands nothing (a search of the code, a message) passes. Each pattern starts at a literal
-const PASSWORD = String.raw`OPENCODE_SERVER_PASSWORD(?!\w)`;
+// #4892: an OpenCode seat's server password lets its holder drive that seat's server. The board's 1.x plugin empties it
+// in the seat's shells (2.x takes it as OPENCODE_PASSWORD, #4817); this refuses asking for it by either name, and
+// another process's environment, where it still is. A mention that expands nothing (a search of the code, a message)
+// passes. Each pattern starts at a literal
+const PASSWORD_NAME = String.raw`OPENCODE_(?:SERVER_)?PASSWORD`;
+const PASSWORD = String.raw`${PASSWORD_NAME}(?!\w)`;
 // $NAME, ${NAME}, $env:NAME, %NAME%, !NAME!, the Env: drive, and [Environment]::GetEnvironmentVariable
-const PASSWORD_EXPANDED = new RegExp(String.raw`\$(?:\{[#!]?)?(?:env:)?${PASSWORD}|[%!]OPENCODE_SERVER_PASSWORD(?::[^%!\s]{0,20})?[%!]|(?<![\w$])env:[\\/]?(?:${PASSWORD}|OPENCODE\w{0,40}\*)|\]::\s{0,5}GetEnvironmentVariable\s{0,5}\(\s{0,5}["']${PASSWORD}`, 'i');
+const PASSWORD_EXPANDED = new RegExp(String.raw`\$(?:\{[#!]?)?(?:env:)?${PASSWORD}|[%!]${PASSWORD_NAME}(?::[^%!\s]{0,20})?[%!]|(?<![\w$])env:[\\/]?(?:${PASSWORD}|OPENCODE\w{0,40}\*)|\]::\s{0,5}GetEnvironmentVariable\s{0,5}\(\s{0,5}["']${PASSWORD}`, 'i');
 // code an interpreter runs
 const RUNS_CODE = /(?<![\w.$\\/-])(?:node|bun|deno|python3?|py|ruby|perl)(?:\.exe)?(?![\w.-])/i;
 const PASSWORD_IN_CODE = new RegExp(String.raw`(?:process\.env(?:\.|\[\s{0,5}\\?["'\x60])|(?:getenv|environ(?:\.get)?|ENV(?:\.fetch)?)\s{0,5}[([{]\s{0,5}\\?["'])${PASSWORD}`, 'i');
