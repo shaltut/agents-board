@@ -327,9 +327,13 @@ create index if not exists events_message_to on cb.events ((data ->> 'to'), at) 
 -- fastupdate off: with a pending list (GIN's default) the planner prices these indexes by the pages that wait in it, and
 -- parsed every card instead (seen on 5,000 cards: 466 ms). The price: a card's update writes its index entries at once
 -- (a dev PC, 1,100-character bodies: 1.4 ms with the pending list, 7.9 ms without).
-create index if not exists tasks_find_words on cb.tasks using gin (to_tsvector('english', title || ' ' || body)) with (fastupdate = off);
+-- left(..., 100000): a text is parsed when it is written, Postgres refuses a search vector over 1 MB, and nothing caps a
+-- body or a note. Unbounded, a pasted log failed the write, and one already on the board failed the index build and so
+-- the start. The full-text match reads the first 100,000 characters (about 600 kB of vector at the most seen); the
+-- substring match still reads all of a text.
+create index if not exists tasks_find_words on cb.tasks using gin (to_tsvector('english', left(title || ' ' || body, 100000))) with (fastupdate = off);
 create index if not exists tasks_find_text on cb.tasks using gin (title public.gin_trgm_ops, body public.gin_trgm_ops) with (fastupdate = off);
-create index if not exists events_find_words on cb.events using gin (to_tsvector('english', summary)) with (fastupdate = off) where kind in ('note', 'done');
+create index if not exists events_find_words on cb.events using gin (to_tsvector('english', left(summary, 100000))) with (fastupdate = off) where kind in ('note', 'done');
 create index if not exists events_find_text on cb.events using gin (summary public.gin_trgm_ops) with (fastupdate = off) where kind in ('note', 'done');
 create index if not exists questions_status on cb.questions (status);
 
@@ -7162,11 +7166,11 @@ begin
   return (with found as (
     select t.id from cb.tasks t
      where (p is null or t.project = p)
-       and (t.title ilike pat or t.body ilike pat or to_tsvector('english', t.title || ' ' || t.body) @@ tq)
+       and (t.title ilike pat or t.body ilike pat or to_tsvector('english', left(t.title || ' ' || t.body, 100000)) @@ tq)
     union
     select e.task_id from cb.events e join cb.tasks t on t.id = e.task_id
      where coalesce(notes, false) and (p is null or t.project = p)
-       and e.kind in ('note', 'done') and (e.summary ilike pat or to_tsvector('english', e.summary) @@ tq)
+       and e.kind in ('note', 'done') and (e.summary ilike pat or to_tsvector('english', left(e.summary, 100000)) @@ tq)
   ), hit as (
     select t.id, t.project, t.status, t.stage, t.priority, t.type, t.assignee, t.title,
            row_number() over (order by t.status in ('done', 'cancelled'), t.id desc) as n

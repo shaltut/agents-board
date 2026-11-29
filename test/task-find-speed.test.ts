@@ -71,6 +71,35 @@ test('#4873: task_find finds the same cards, in the same order, as the search it
   assert.equal(f.cards.length, 2, 'notes null is notes off');
 });
 
+// Review of PR 242: a full-text index parses a text when it is WRITTEN, and Postgres refuses a search vector over 1 MB.
+// Nothing caps a card's body or a note, so an unbounded index expression turns a long log pasted into one into a failed
+// write, and one such row already on the board into a failed index build, which stops the deploy's start.
+test('#4873: a very long card and note are still written, indexed on a full table, and found', async () => {
+  await sql`select cb.ensure_project('long')`;
+  // many different words, in the shape that makes the most vector for its length of those seen: under the API's 1 MB
+  const filler = (tag: string) => Array.from({ length: 45_000 }, (_, i) => `h${tag}${i}.ex.io/a/b`).join(' ').slice(0, 900_000);
+  const body = `the walruses were swimming ${filler('b')} narwhaltail`;
+  const [{ id }] = await sql`select cb.task_add(project => 'long', title => 'a pasted log', body => ${body}) as id`;
+  const [{ id: other }] = await sql`select cb.task_add(project => 'long', title => 'a card with a long note') as id`;
+  await sql`select cb.log('long', ${`the penguins were diving ${filler('n')} puffinbeak`}, ${String(other)}, '{}', 'W1@pc')`;
+  await sql`update cb.tasks set status = 'next' where id = ${id}`;
+  const found = async (q: string) =>
+    (await sql`select cb.task_find(${q}, 'long', true, 20) as f`)[0].f.cards.map((c: any) => Number(c.id));
+  const check = async () => {
+    // by the words' stems near the start (full text), and by the very last word (the substring match reads all of it)
+    assert.deepEqual(await found('walrus swim'), [Number(id)]);
+    assert.deepEqual(await found('penguin dive'), [Number(other)]);
+    assert.deepEqual(await found('narwhaltail'), [Number(id)]);
+    assert.deepEqual(await found('puffinbeak'), [Number(other)]);
+    assert.deepEqual(await found('no such words here'), []);
+  };
+  await check();
+  // the deploy: the rows are there first, the indexes are built over them
+  for (const name of INDEXES) await sql.unsafe(`drop index if exists cb.${name}`);
+  for (const create of indexSql()) await sql.unsafe(create);
+  await check();
+});
+
 /** The search indexes as db/schema.sql creates them. */
 function indexSql() {
   const schema = readFileSync('db/schema.sql', 'utf8');
