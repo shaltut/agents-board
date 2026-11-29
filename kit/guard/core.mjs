@@ -3254,6 +3254,7 @@ const SESSION = (what) => `${what} opens an interactive session, and what a seat
 export function stdinSession(command) {
   const cmd = String(command ?? ''), vars = new Map();
   for (const m of cmd.matchAll(VAR_SET)) vars.set(m[1], m[2].replace(/^(['"])([^]*)\1$/, '$2'));
+  vars.plain = plainFilters(cmd); // #4865: judged on the whole command, and carried to every string read inside it
   return sessionIn(cmd, false, 0, vars);
 }
 
@@ -3263,12 +3264,27 @@ export function stdinSession(command) {
 // its properties, comparisons with a literal or another property, and -and, -or, -not. A literal is a number, $true,
 // $false, $null, a single-quoted string, or a double-quoted one with nothing to fill in or escape. No such text can
 // assign or start a program in PowerShell, and bash reads it as arguments of the filter. Any other block is judged as
-// before. A curly quote refuses it too: PowerShell pairs it with the plain quotes and this reading does not
-const PS_FILTERS = new Set(['where-object', 'foreach-object', '?', '%']);
+// before. And the block alone is not enough: whether its { opens a block, and what its quotes pair with, hangs on all the
+// text before it. So the whole command must be text both shells read alike (PS_PLAIN_COMMAND), the words right before the
+// { only the filter and its -FilterScript or -Process, and nothing may stand between the } and the next separator
+const PS_FILTER_HEAD = /^\s*(?:where-object|foreach-object|\?|%)(?:\s+-(?:filterscript|process))?\s*$/i;
 const PS_MEMBER = String.raw`\$(?:_|PSItem)(?:\.[a-z_]\w*)*`;
 const PS_VALUE = String.raw`(?:${PS_MEMBER}|'[^']*'|"[^"$\x60\\]*"|-?\d+(?:\.\d+)?(?:[kmgtp]b)?|\$(?:true|false|null))`;
 const PS_COMPARED = String.raw`(?:[ \t]+-(?:eq|ne|like|notlike|match|notmatch|gt|lt|ge|le|contains|in)[ \t]+${PS_VALUE})?`;
-const PS_FILTER_EXPR = new RegExp(String.raw`^[ \t]*${PS_MEMBER}${PS_COMPARED}(?:[ \t]+-(?:and|or)(?:[ \t]+-not)?[ \t]+${PS_VALUE}${PS_COMPARED})*[ \t]*$`, 'i');
+const PS_BODY = String.raw`[ \t]*${PS_MEMBER}${PS_COMPARED}(?:[ \t]+-(?:and|or)(?:[ \t]+-not)?[ \t]+${PS_VALUE}${PS_COMPARED})*[ \t]*`;
+const PS_FILTER_EXPR = new RegExp(`^${PS_BODY}$`, 'i');
+// plain characters (no # < > $ @ & ( ) { } or backtick), strings with nothing to fill in or escape, and filter blocks. Each
+// string or block starts with a character that is not plain, so the repeat reads the text one way only: linear
+const PS_PLAIN = String.raw`[\w \t\r\n.:,/\\|;?%*=+\[\]-]*`;
+const PS_PLAIN_COMMAND = new RegExp(String.raw`^${PS_PLAIN}(?:(?:'[^']*'|"[^"$\x60\\]*"|\{${PS_BODY}\})${PS_PLAIN})*$`, 'i');
+// the one wrapper: pwsh -Command "...", whose string is then held to the same
+const PS_WRAPPED = /^\s*(?:pwsh|powershell)(?:\.exe)?(?:[ \t]+-(?:noprofile|noninteractive|nologo))*[ \t]+-(?:command|c)[ \t]+\x22([^\x22\x60]*)\x22\s*$/i;
+// refused anywhere: a curly quote (PowerShell pairs it with a plain one), \ before a quote (an escape to bash only) and
+// --% (PowerShell takes what follows as it stands)
+const plainFilters = (command) => {
+  const t = PS_WRAPPED.exec(command)?.[1] ?? command;
+  return !PS_QUOTE.test(t) && !/\\[\x22\x27]|--%/.test(t) && PS_PLAIN_COMMAND.test(t);
+};
 
 function sessionIn(cmd, fed, depth, vars = new Map()) {
   if (depth > SESSION_DEPTH) return 'a command nested deeper than the guard reads';
@@ -3314,9 +3330,9 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
       if (at.i < 0) continue;
       let name = cmdName(p.raw[at.i]), args = dropRedirects(p.w.slice(at.i + 1));
       // (once a segment: ${ } is a variable's name and @{ } a hashtable, so neither opens a block)
-      if (at.i === 0 && p === pieces[k][0] && k > 0 && text.slice(segs[k - 1].end, segs[k].start) === '{' && text[segs[k].end] === '}'
-        && PS_FILTER_EXPR.test(segs[k].s) && !PS_QUOTE.test(segs[k].s) && !/[()\x60]|[@$]\s*$/.test(segs[k - 1].s)
-        && PS_FILTERS.has(cmdName(lead(k - 1)))) continue;
+      if (at.i === 0 && vars.plain && p === pieces[k][0] && k > 0 && text.slice(segs[k - 1].end, segs[k].start) === '{'
+        && PS_FILTER_HEAD.test(segs[k - 1].s) && text[segs[k].end] === '}' && PS_FILTER_EXPR.test(segs[k].s)
+        && !(k + 1 < n && text.slice(segs[k].end, segs[k + 1].start) === '}' && segs[k + 1].s.trim())) continue;
       if (/[$`]/.test(p.w[at.i])) {
         // B1: $X read through a literal assignment in the command; any other variable or expansion is unreadable
         const v = VAR_WORD.exec(p.w[at.i]), val = v && vars.get(v[1] ?? v[2]);
