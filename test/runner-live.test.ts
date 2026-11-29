@@ -124,7 +124,7 @@ test('help and the role texts carry the rule', () => {
   assert.match(help('job')!, /retry[^.]*refused[^.]*no runner is live/);
   const role = (name: string) => readFileSync(`prompts/roles/${name}.md`, 'utf8');
   assert.match(role('_common'), /`cb run` only if you are a squad seat of the project and `cb jobs` says `runner: live`/);
-  assert.match(role('_common'), /run them yourself in your own worktree \(own `CB_TEST_DB`, `--test-concurrency=1`\)/);
+  assert.match(role('_common'), /else your worktree \(own `CB_TEST_DB`, `--test-concurrency=1`\)/);
   assert.doesNotMatch(role('_common'), /never in your seat/);
   for (const name of ['builder', 'reviewer']) assert.match(role(name), /runner is live/, name);
 });
