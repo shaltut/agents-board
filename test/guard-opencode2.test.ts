@@ -48,6 +48,8 @@ test('#4817: the 2.x plugin throws the guard\'s reason on a blocked call and let
   await call('shell', { command: 'ls -la' });
   await assert.rejects(call('shell', { command: 'git reset --hard' }), /^Error: Blocked dangerous command: git reset --hard/);
   await assert.rejects(call('subagent', { prompt: 'x' }), /unrecognized tool/);
+  // also offered by 2.2.0 (seen live): a tool that runs code of its own is refused until the guard can read it
+  await assert.rejects(call('execute', { code: 'x' }), /unrecognized tool/);
   await call('edit', { path: 'src/a.ts', oldString: 'a', newString: 'b' });
   await call('patch', { patchText: '*** Begin Patch\n*** Update File: src/a.ts\n*** End Patch' });
   await assert.rejects(call('patch', { patchText: '*** Begin Patch\n*** Update File: .claude/settings.json\n*** End Patch' }), /^Error: Blocked/);

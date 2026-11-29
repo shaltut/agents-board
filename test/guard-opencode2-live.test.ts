@@ -1,0 +1,176 @@
+// #4817 slice 2: the live check of a 2.x seat. A real OpenCode 2.x server, started by cli/agents/opencode2-launch.ts with
+// this checkout's guard installed; in the TUI's place this file drives the server's API. No database. Everything is in a
+// temp folder: home, XDG and app-data folders, so no real config or sign-in is read, and the model is a stand-in on
+// 127.0.0.1. 2.x also reads OpenCode config in every folder above its work folder and fetches the plugins listed there,
+// so the temp folder is made only where no folder above it holds any, the server gets a short list of this process's
+// env, and no prompt is sent unless only our plugins are loaded and the stand-in is the model. Skipped where no
+// accepted 2.x is on PATH (a skip is not a pass).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { installGuard, wireAgents } from '../kit/guard/install.mjs';
+import { clearOpencodeEndpoint } from '../cli/agents/opencode.ts';
+import { launchOpencode2, type Child, type LaunchDeps } from '../cli/agents/opencode2-launch.ts';
+import { opencode2VersionRefusal } from '../cli/agents/opencode2.ts';
+
+const SRC = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+const above = (dir: string): string[] => (dirname(dir) === dir ? [dir] : [dir, ...above(dirname(dir))]);
+const holdsConfig = (dir: string) => ['.opencode', 'opencode.json', 'opencode.jsonc'].some((f) => existsSync(join(dir, f)));
+// the system temp folder, else beside this checkout
+const PARENT = [tmpdir(), dirname(fileURLToPath(new URL('..', import.meta.url)))].find((d) => !above(d).some(holdsConfig));
+const found = spawnSync('opencode2', ['--version'], { encoding: 'utf8', timeout: 30_000, windowsHide: true });
+const printed = String(found.stdout ?? '').trim();
+const skip = opencode2VersionRefusal(printed) !== null ? `no accepted OpenCode 2.x on PATH (${printed || 'not found'})`
+  : PARENT === undefined ? 'every place for the temp folder has OpenCode config in a folder above it' : false;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const SYSTEM_ENV = ['PATH', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'TMPDIR', 'PROGRAMFILES', 'PROGRAMDATA', 'LANG'];
+
+// only the process this test started, by its own process id, and only while it runs: after that the id can be anyone's (#4922)
+function stop(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
+  else try { process.kill(-child.pid!, 'SIGKILL'); } catch {}
+}
+
+// asks for the given harmless shell commands, one after the other, then says done
+function standIn(commands: string[], results: string[], offered: Set<string>) {
+  return createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => { body += d; });
+    req.on('end', () => {
+      let j: any = {};
+      try { j = JSON.parse(body); } catch {}
+      for (const x of j.tools ?? []) offered.add(x.function?.name);
+      const got = (j.messages ?? []).filter((m: any) => m.role === 'tool');
+      if (got.length > results.length) results.splice(0, results.length, ...got.map((m: any) => JSON.stringify(m.content)));
+      const asks = (j.tools ?? []).some((x: any) => x.function?.name === 'shell') && got.length < commands.length;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const chunk = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+      chunk(asks ? { role: 'assistant', tool_calls: [{ index: 0, id: `call_${got.length}`, type: 'function', function: { name: 'shell', arguments: JSON.stringify({ command: commands[got.length], description: 'step' }) } }] } : { role: 'assistant', content: 'done' });
+      chunk({}, asks ? 'tool_calls' : 'stop');
+      res.end('data: [DONE]\n\n');
+    });
+  });
+}
+
+// runs as the model's shell command and writes yes or no only: which of its variables are named like a server password
+// and hold something, and whether any value holds the password in clear or as the sign-in header would (compared by
+// hash, so neither the probe nor its answer holds it). inherits is the control: this launch's nonce is in the server's
+// env only, so a shell that sees it was given the server's env, and a missing password was taken out of it
+const probe = (password: string) => {
+  const sha = (v: string) => createHash('sha256').update(v).digest('hex');
+  return `import { createHash } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+const sha = (v) => createHash('sha256').update(v).digest('hex');
+const wanted = ${JSON.stringify([sha(password), sha(Buffer.from(`opencode:${password}`).toString('base64'))])};
+writeFileSync('probe.json', JSON.stringify({
+  inherits: Boolean(process.env.CB_GUARD_NONCE),
+  named: Object.keys(process.env).filter((k) => /^OPENCODE_(SERVER_)?PASSWORD$/i.test(k) && process.env[k] !== ''),
+  value: Object.values(process.env).some((v) => wanted.includes(sha(String(v)))),
+}));
+`;
+};
+
+test('#4817: a 2.x seat started by the launcher: the guard proves itself and stops a blocked call, a shell sees no server password, and the server ends with the seat', { skip, timeout: 240_000 }, async (t) => {
+  const root = mkdtempSync(join(PARENT!, 'cb-oc2-'));
+  const children: ChildProcess[] = [], results: string[] = [], offered = new Set<string>(), said: string[] = [];
+  // the first writes a file the guard keeps seats out of (here only a temp copy of that path)
+  const commands = ['echo x > .claude/settings.json', 'node probe.mjs'];
+  const model = standIn(commands, results, offered);
+  const pane = `p${process.pid}`;
+  t.after(async () => {
+    children.forEach(stop);
+    clearOpencodeEndpoint('live-test', pane);
+    model.close();
+    await sleep(2000);
+    try { rmSync(root, { recursive: true, force: true }); } catch {}
+  });
+  await new Promise<void>((r) => model.listen(0, '127.0.0.1', r));
+
+  const dir = (...p: string[]) => { const d = join(root, ...p); mkdirSync(d, { recursive: true }); return d; };
+  const home = dir('home'), work = dir('work'), config = dir('config'), target = join(root, 'guard');
+  dir('work', '.claude');
+  const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => SYSTEM_ENV.includes(k.toUpperCase())));
+  Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: dir('appdata'), LOCALAPPDATA: dir('localappdata'),
+    XDG_CONFIG_HOME: config, XDG_DATA_HOME: dir('data'), XDG_STATE_HOME: dir('state'), XDG_CACHE_HOME: dir('cache'),
+    OPENCODE_DISABLE_AUTOUPDATE: '1', CB_ROLE: 'builder', CB_AGENT: 'opencode' });
+  assert.ok(installGuard(SRC, target, { agents: ['opencode'] }).ok);
+  assert.ok(wireAgents(target, { agents: ['opencode'], env, home }).ok);
+  writeFileSync(join(config, 'opencode', 'opencode.json'), JSON.stringify({
+    update: 'disable', share: 'disabled',
+    policies: [{ action: 'provider.use', resource: '*', effect: 'deny' }, { action: 'provider.use', resource: 'stub', effect: 'allow' }],
+    providers: { stub: { name: 'Stub', package: '@opencode/ai/providers/openai-compatible',
+      settings: { baseURL: `http://127.0.0.1:${(model.address() as { port: number }).port}/v1`, apiKey: 'none' },
+      models: { m: { modelID: 'm', name: 'm', capabilities: { tools: true, input: ['text'], output: ['text'] }, limit: { context: 100_000, output: 4000 } } } } },
+  }));
+
+  const port = 45_000 + Math.floor(Math.random() * 2000);
+  let password = '', bare = 0, plugins: string[] = [];
+
+  // what the TUI's place does, with the TUI's own arguments and env
+  async function drive(args: string[], childEnv: NodeJS.ProcessEnv): Promise<number> {
+    password = childEnv.OPENCODE_PASSWORD!;
+    const url = args[args.indexOf('--server') + 1]!, session = args[args.indexOf('--session') + 1]!;
+    const headers = { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`, 'content-type': 'application/json' };
+    const api = async (path: string, body?: unknown) => {
+      const r = await fetch(`${url}${path}`, { method: body ? 'POST' : 'GET', headers, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30_000) });
+      const text = await r.text();
+      assert.ok(r.ok, `${path} answered ${r.status}: ${text.replaceAll(password, '<password>').slice(0, 300)}`);
+      return text ? JSON.parse(text) : null;
+    };
+    const where = `?location%5Bdirectory%5D=${encodeURIComponent(work)}`;
+    const loaded = (await api(`/api/plugin${where}`)).data as { id: string; source?: { type?: string } }[];
+    plugins = loaded.filter((p) => p.source?.type !== 'builtin').map((p) => JSON.stringify([p.id, p.source]));
+    assert.deepEqual(plugins.filter((p) => !p.includes('cb-guard')), [], 'only the board\'s plugins besides the built-in ones');
+    const providers = (await api(`/api/provider${where}`)).data as { id: string; settings?: { baseURL?: string } }[];
+    assert.deepEqual(providers.map((p) => [p.id, new URL(p.settings!.baseURL!).hostname]), [['stub', '127.0.0.1']], 'the stand-in is the only provider');
+    bare = await fetch(`${url}/api/session`, { signal: AbortSignal.timeout(30_000) }).then((r) => r.status);
+
+    writeFileSync(join(work, 'probe.mjs'), probe(password));
+    await api(`/api/session/${session}/prompt`, { text: 'run the two commands' });
+    for (let i = 0; i < 90 && results.length < commands.length; i++) {
+      // what the TUI's --auto answers
+      for (const ask of (await api(`/api/session/${session}/permission`)).data ?? []) await api(`/api/session/${session}/permission/${ask.id}/reply`, { decision: 'once' });
+      await sleep(1000);
+    }
+    return 0;
+  }
+
+  let driven: Promise<number> | undefined;
+  const deps: LaunchDeps = {
+    version: () => printed,
+    say: (line) => said.push(line),
+    fetch: (u, i) => fetch(u, i),
+    spawn(kind, args, childEnv): Child {
+      if (kind === 'tui') {
+        driven = drive(args, childEnv);
+        return { stdout: null, endStdin() {}, kill() {}, exited: driven.then((c) => c, () => 1) };
+      }
+      const c = spawn('opencode2', args, { cwd: work, env: childEnv, windowsHide: true, detached: process.platform !== 'win32' });
+      children.push(c);
+      c.stderr?.resume();
+      return { stdout: c.stdout, endStdin: () => c.stdin?.end(), kill: () => {}, exited: new Promise((r) => c.once('exit', (code) => r(code ?? 1))) };
+    },
+  };
+
+  const code = await launchOpencode2({ machine: 'live-test', pane, port, model: 'stub/m', cwd: work, env }, deps);
+  await driven; // a failed check in the TUI's place fails the test with its own message
+  assert.equal(code, 0, said.join('\n'));
+  console.log(`#4817 live: ${printed}; plugins besides the built-in ones: ${plugins.join(' ') || 'none'}; tools offered: ${[...offered].join(', ')}`);
+  assert.equal(results.length, commands.length, `the model got ${results.length} tool results`);
+  assert.match(results[0]!, /Blocked/, 'the model was told why the first call stopped');
+  assert.equal(existsSync(join(work, '.claude', 'settings.json')), false, 'the blocked command did not run');
+  const seen = JSON.parse(readFileSync(join(work, 'probe.json'), 'utf8')) as { inherits: boolean; named: string[]; value: boolean };
+  console.log(`#4817 probe: the shell has the server's env: ${seen.inherits ? 'yes' : 'no'}; password-named variables holding something: ${seen.named.length ? seen.named.join(', ') : 'none'}; the value under any name: ${seen.value ? 'yes' : 'no'}`);
+  assert.equal(bare, 401, 'a request without the password is refused');
+  assert.deepEqual(seen, { inherits: true, named: [], value: false });
+  // the launcher only closed the server's stdin here (its kill does nothing in this test)
+  const ended = await Promise.race([new Promise<boolean>((r) => (children[0]!.exitCode !== null ? r(true) : children[0]!.once('exit', () => r(true)))), sleep(10_000).then(() => false)]);
+  assert.ok(ended, 'the server ends when its stdin closes');
+});

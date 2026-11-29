@@ -68,22 +68,27 @@ export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promi
     // the line itself is never shown: the server's other mode prints a password
     if (listens !== url && listens !== `${url}/`) return refuse(`the server did not say it listens on ${url}`);
 
-    // a session for the TUI to show and the relay to send to; asking for one also makes the server load its plugins
-    const slash = o.model.indexOf('/');
-    const answer = await deps.fetch(`${url}/api/session`, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(waitMs),
+    const api = (path: string, init: RequestInit = {}) => deps.fetch(`${url}${path}`, {
+      ...init, redirect: 'error', signal: AbortSignal.timeout(waitMs),
       headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ location: { directory: o.cwd }, model: { providerID: o.model.slice(0, slash), id: o.model.slice(slash + 1) } }),
     });
-    if (!answer.ok) return refuse(`creating the session answered ${answer.status}`);
-    const body = await answer.json() as { id?: unknown; data?: { id?: unknown } } | null;
-    const session = body?.data?.id ?? body?.id;
-    if (typeof session !== 'string' || !SESSION_ID.test(session)) return refuse('creating the session returned no session id');
-
+    // asking about the seat's folder is what makes the server load its plugins (2.2.0, seen live); creating a session
+    // does not. So the guard proves itself first, and no session exists before that
+    const folder = await api(`/api/location?location%5Bdirectory%5D=${encodeURIComponent(o.cwd)}`);
+    if (!folder.ok) return refuse(`asking about the seat's folder answered ${folder.status}`);
     for (const until = Date.now() + waitMs; !guardProven(marker, nonce);) {
       if (Date.now() >= until) return refuse('the guard did not prove itself from inside the server (no marker with this launch\'s nonce): run node kit/guard/install.mjs --check --agents opencode');
       await new Promise((r) => setTimeout(r, 100));
     }
+
+    // a session for the TUI to show and the relay to send to
+    const slash = o.model.indexOf('/');
+    const answer = await api('/api/session', { method: 'POST',
+      body: JSON.stringify({ location: { directory: o.cwd }, model: { providerID: o.model.slice(0, slash), id: o.model.slice(slash + 1) } }) });
+    if (!answer.ok) return refuse(`creating the session answered ${answer.status}`);
+    const body = await answer.json() as { id?: unknown; data?: { id?: unknown } } | null;
+    const session = body?.data?.id ?? body?.id;
+    if (typeof session !== 'string' || !SESSION_ID.test(session)) return refuse('creating the session returned no session id');
     writeOpencodeEndpoint(o.machine, o.pane, { port: o.port, password, session });
     return await deps.spawn('tui', ['--server', url, '--session', session, '--auto'], { ...env, OPENCODE_PASSWORD: password }).exited;
   } catch (e) {

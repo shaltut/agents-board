@@ -14,12 +14,13 @@ type World = {
   version?: string;
   line?: string | null; // what the server prints first; null: it exits without printing
   status?: number; // of POST /api/session
+  locationStatus?: number; // of GET /api/location
   proves?: boolean; // the plugin writes its marker
 };
 
 function world(w: World = {}) {
   const spawned: { args: string[]; env: NodeJS.ProcessEnv; kind: string }[] = [];
-  const requests: { url: string; auth: string; body: unknown }[] = [];
+  const requests: { method: string; url: string; auth: string; body: unknown }[] = [];
   const said: string[] = [];
   const server = { stdinEnded: false, killed: false };
   let atTui: ReturnType<typeof readOpencodeEndpoint> = null;
@@ -41,9 +42,14 @@ function world(w: World = {}) {
       return { stdout, exited, endStdin() { server.stdinEnded = true; end(0); }, kill() { server.killed = true; end(1); } };
     },
     async fetch(url: string, init?: RequestInit) {
-      requests.push({ url, auth: new Headers(init?.headers).get('authorization') ?? '', body: JSON.parse(String(init?.body ?? 'null')) });
+      const method = init?.method ?? 'GET';
+      requests.push({ method, url, auth: new Headers(init?.headers).get('authorization') ?? '', body: JSON.parse(String(init?.body ?? 'null')) });
       const env = spawned[0]!.env;
-      if (w.proves !== false) writeFileSync(env.CB_GUARD_MARKER!, JSON.stringify({ nonce: env.CB_GUARD_NONCE, at: Date.now() }));
+      // as 2.2.0 does (seen live): asking about the folder loads its plugins; creating a session does not
+      if (method === 'GET') {
+        if (w.proves !== false && (w.locationStatus ?? 200) === 200) writeFileSync(env.CB_GUARD_MARKER!, JSON.stringify({ nonce: env.CB_GUARD_NONCE, at: Date.now() }));
+        return new Response('{}', { status: w.locationStatus ?? 200 });
+      }
       return new Response(JSON.stringify({ data: { id: 'ses_synthetic1' } }), { status: w.status ?? 200 });
     },
   };
@@ -64,8 +70,11 @@ test('the password reaches the server and the TUI only, and the endpoint file la
   assert.ok(server.env.CB_GUARD_MARKER && server.env.CB_GUARD_NONCE);
   assert.equal(server.env.CB_ROLE, 'reviewer', 'the guard\'s seat rules reach the server');
 
-  assert.deepEqual(w.requests, [{ url: `${URL_OK}/api/session`, auth: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
-    body: { location: { directory: '/work/seat' }, model: { providerID: 'anthropic', id: 'some-model' } } }]);
+  const auth = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+  assert.deepEqual(w.requests, [
+    { method: 'GET', url: `${URL_OK}/api/location?location%5Bdirectory%5D=%2Fwork%2Fseat`, auth, body: null },
+    { method: 'POST', url: `${URL_OK}/api/session`, auth, body: { location: { directory: '/work/seat' }, model: { providerID: 'anthropic', id: 'some-model' } } },
+  ]);
 
   assert.deepEqual(tui.args, ['--server', URL_OK, '--session', 'ses_synthetic1', '--auto']);
   assert.equal(tui.env.OPENCODE_PASSWORD, password);
@@ -86,6 +95,7 @@ for (const [name, setup, why, serverStarts] of [
   ['a first line that is not the address', { line: 'server listening' }, /did not say it listens on/, true],
   ['a server that ends at once', { line: null }, /ended before/, true],
   ['a refused session', { status: 401 }, /session.*401/, true],
+  ['a refused folder call', { locationStatus: 500 }, /folder.*500/, true],
   ['no proof from the guard', { proves: false }, /guard did not prove/, true],
 ] as const) {
   test(`no TUI and no endpoint file after ${name}`, async (t) => {
@@ -95,6 +105,8 @@ for (const [name, setup, why, serverStarts] of [
     assert.match(w.said.join('\n'), why);
     assert.deepEqual(w.spawned.map((s) => s.kind), serverStarts ? ['server'] : []);
     assert.equal(readOpencodeEndpoint(MACHINE, PANE), null);
+    // with no proof that the guard is in, there is never a session a prompt could be sent to
+    if ('proves' in setup || 'locationStatus' in setup) assert.ok(!w.requests.some((r) => r.method === 'POST'), 'no session was created');
     if (serverStarts) assert.ok(w.server.stdinEnded, 'the server is stopped');
     const password = w.spawned[0]?.env.OPENCODE_PASSWORD;
     if (password) assert.ok(!w.said.join('\n').includes(password));
