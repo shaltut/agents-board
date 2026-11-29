@@ -5,8 +5,8 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
-import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { TEST_URL } from './helpers.ts';
+import { API, BOARD, REFUSED, boardAt, freshDb, inRun, relayBoard } from './cb-run.ts';
 import { serveBridge, seatKey } from '../cli/bridge.ts';
 
 const clients: any[] = [];
@@ -16,15 +16,18 @@ async function db() { const s = await freshDb(); clients.push(s); return s; }
 const M = 'testbox';
 const paneOf = (n: string) => `p-ss-${n}-${process.pid}`;
 // never this run's own seat: no inbox, no PGAPPNAME (cb would skip its bridge and name its connection by it)
-const { PGAPPNAME: _app, ...base } = process.env;
-const envFor = (pane: string, o: Record<string, string> = {}) => ({ ...base, CB_DATABASE_URL: TEST_URL, CB_MACHINE: M, HERDR_PANE_ID: pane,
-  CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', CB_ROLE: '', ...o });
+const seatRun = (script: string, pane: string, o: Record<string, string> = {}) => inRun(script, { CB_MACHINE: M, HERDR_PANE_ID: pane,
+  PGAPPNAME: '', CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', CB_ROLE: '', ...o });
+/** Boards that do not answer, in this run's kind: one that refuses, and one on a port of this machine. */
+const down: Record<string, string> = API ? REFUSED : { CB_DATABASE_URL: 'postgres://nobody@127.0.0.1:1/none' };
+const onPort = (port: number): Record<string, string> => API ? boardAt(`http://127.0.0.1:${port}`) : { CB_DATABASE_URL: `postgres://nobody@127.0.0.1:${port}/none` };
 
 /** The hook as Claude runs it (async, so a silent server in this process can still accept), with its wall time. */
 function hook(pane: string, source: string | null, o: Record<string, string> = {}) {
   return new Promise<{ status: number | null; stdout: string; stderr: string; ms: number }>((resolve) => {
+    const run = seatRun('hooks/session-start.mjs', pane, o);
     const t0 = Date.now();
-    const c = spawn('node', ['hooks/session-start.mjs'], { env: envFor(pane, o) });
+    const c = spawn('node', [run.script], { cwd: run.cwd, env: run.env });
     let stdout = '', stderr = '';
     c.stdout.on('data', (d) => { stdout += d; });
     c.stderr.on('data', (d) => { stderr += d; });
@@ -34,7 +37,8 @@ function hook(pane: string, source: string | null, o: Record<string, string> = {
 }
 const contextOf = (r: { stdout: string }) => JSON.parse(r.stdout).hookSpecificOutput.additionalContext as string;
 const cb = (pane: string, args: string[]) => {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8', timeout: 30_000, env: envFor(pane) });
+  const run = seatRun('cli/cb.ts', pane);
+  const r = spawnSync('node', [run.script, ...args], { encoding: 'utf8', timeout: 30_000, cwd: run.cwd, env: run.env });
   assert.equal(r.status, 0, r.stderr);
   return r.stdout.replace(/\n$/, '');
 };
@@ -86,9 +90,9 @@ test('with the seat\'s relay running, the hook asks the board through it, not on
   const pane = paneOf('relay');
   await sql`select cb.task_add(project => 'demo', title => 'Through the relay', status => 'in_progress', assignee => 'W7@testbox')`;
   await sql`select cb.iam(${M}, ${pane}, 'W7@testbox', 'demo', 'reviewer')`;
-  const relaySql = postgres(TEST_URL, { onnotice: () => {}, max: 1 });
+  const relay = relayBoard(M);
   const served: string[] = [];
-  const stop = await serveBridge(relaySql, seatKey(M, pane), TEST_URL, undefined, { served: (t) => served.push(t) });
+  const stop = await serveBridge(relay.db, seatKey(M, pane), relay.url, undefined, { served: (t) => served.push(t) });
   try {
     const hint = contextOf(await hook(pane, 'startup'));
     assert.deepEqual(served, []); // a plain start never asks the board
@@ -100,7 +104,7 @@ test('with the seat\'s relay running, the hook asks the board through it, not on
     assert.equal(served[1], 'role_text');
   } finally {
     await stop();
-    await relaySql.end();
+    await relay.end();
   }
 });
 
@@ -144,10 +148,10 @@ test('the project-aware read failing, the hook falls back to the board-wide role
 });
 
 test('a stdin left open after its JSON does not hold a plain start (#4351)', { timeout: 30_000 }, async () => {
-  const down = { CB_DATABASE_URL: 'postgres://nobody@127.0.0.1:1/none' };
   const ended = (await hook(paneOf('open'), 'startup', down)).ms;
+  const run = seatRun('hooks/session-start.mjs', paneOf('open'), down);
   const t0 = Date.now();
-  const c = spawn('node', ['hooks/session-start.mjs'], { env: envFor(paneOf('open'), down) });
+  const c = spawn('node', [run.script], { cwd: run.cwd, env: run.env });
   let stdout = '';
   c.stdout.on('data', (d) => { stdout += d; });
   c.stdin.write(JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup' })); // never ended
@@ -161,7 +165,7 @@ test('a stdin left open after its JSON does not hold a plain start (#4351)', { t
 
 test('the board unreachable (refused, silent, or an error): the hint alone, exit 0, nothing on stderr, under 3 s (#4351)', { timeout: 60_000 }, async () => {
   const pane = paneOf('down');
-  const hint = contextOf(await hook(pane, 'startup', { CB_DATABASE_URL: 'postgres://nobody@127.0.0.1:1/none' }));
+  const hint = contextOf(await hook(pane, 'startup', down));
   // a sleeping board: the connection opens and nothing ever answers
   const held: net.Socket[] = [];
   const silent = net.createServer((s) => { s.on('error', () => {}); held.push(s); }); // the hook's exit resets it
@@ -169,22 +173,24 @@ test('the board unreachable (refused, silent, or an error): the hint alone, exit
   const port = (silent.address() as net.AddressInfo).port;
   try {
     const wrongDb = new URL(TEST_URL); wrongDb.pathname = '/claude_board_test_no_such_db';
-    for (const url of ['postgres://nobody@127.0.0.1:1/none', `postgres://nobody@127.0.0.1:${port}/none`, wrongDb.href]) {
-      const r = await hook(pane, 'compact', { CB_DATABASE_URL: url });
+    // an error answer: Postgres has no such database; the API's board does not know the key
+    const erring: Record<string, string> = API ? boardAt(BOARD) : { CB_DATABASE_URL: wrongDb.href };
+    const asleep = onPort(port);
+    for (const [what, board] of [['refused', down], ['silent', asleep], ['answers with an error', erring]] as const) {
+      const r = await hook(pane, 'compact', board);
       assert.equal(r.status, 0, r.stderr);
       assert.equal(r.stderr, '');
       // review I1: the hint names the commands to run by hand, never why the board failed
-      assert.equal(contextOf(r), `${hint}\nAfter this compact the board did not answer in time: if you hold a seat, run \`cb resume\` and \`cb role <your role>\` yourself.`, url);
-      assert.ok(r.ms < 3000, `${url}: took ${r.ms} ms`);
-      console.log(`# hook wall time, board ${url.includes(`:${port}/`) ? 'silent' : url.includes(':1/') ? 'refused' : 'answers with an error'}: ${r.ms} ms`);
+      assert.equal(contextOf(r), `${hint}\nAfter this compact the board did not answer in time: if you hold a seat, run \`cb resume\` and \`cb role <your role>\` yourself.`, what);
+      assert.ok(r.ms < 3000, `${what}: took ${r.ms} ms`);
+      console.log(`# hook wall time, board ${what}: ${r.ms} ms`);
     }
     // the pane's CB_ROLE (squad up sets it) names the role when it is one; anything else stays a placeholder
-    const silentUrl = `postgres://nobody@127.0.0.1:${port}/none`;
-    assert.match(contextOf(await hook(pane, 'resume', { CB_DATABASE_URL: silentUrl, CB_ROLE: 'reviewer' })),
+    assert.match(contextOf(await hook(pane, 'resume', { ...asleep, CB_ROLE: 'reviewer' })),
       /\nAfter this resume the board did not answer in time: if you hold a seat, run `cb resume` and `cb role reviewer` yourself\.$/);
-    assert.match(contextOf(await hook(pane, 'fork', { CB_DATABASE_URL: silentUrl, CB_ROLE: 'x; rm -rf' })), /`cb role <your role>` yourself\.$/);
+    assert.match(contextOf(await hook(pane, 'fork', { ...asleep, CB_ROLE: 'x; rm -rf' })), /`cb role <your role>` yourself\.$/);
     // a plain start says nothing of it
-    assert.doesNotMatch(contextOf(await hook(pane, 'startup', { CB_DATABASE_URL: silentUrl, CB_ROLE: 'reviewer' })), /did not answer/);
+    assert.doesNotMatch(contextOf(await hook(pane, 'startup', { ...asleep, CB_ROLE: 'reviewer' })), /did not answer/);
   } finally {
     for (const s of held) s.destroy();
     silent.close();
