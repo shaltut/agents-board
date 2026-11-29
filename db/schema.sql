@@ -177,6 +177,10 @@ create index if not exists events_actor_at on cb.events (actor, at desc);
 -- backwards and, for an actor with no events (a fresh squad session), reads the whole table: 25 s per call, 504s on every page (2026-11-26).
 create index if not exists events_actor_id on cb.events (actor, id desc);
 select cb._ensure_check('cb.events', 'events_kind_check', $c$kind in ('task_created','moved','updated','done','note','asked','answered','delivered','withdrawn','broadcast','message','huddle','user','epic','memory','sent_back','rewritten','goal','ask','supervisor')$c$);
+-- #4962: the agent and model that wrote a card event (cb.events_ran fills them)
+alter table cb.events add column if not exists agent text;
+alter table cb.events add column if not exists model text;
+alter table cb.events add column if not exists running_model text;
 
 alter table cb.questions add column if not exists multi boolean not null default false;
 
@@ -404,6 +408,7 @@ drop function if exists cb.seat_model cascade;
 drop function if exists cb.seat_effort cascade;
 drop function if exists cb._running_model cascade;
 drop function if exists cb._model_differs cascade;
+drop function if exists cb.events_ran cascade;
 drop function if exists cb.inbox cascade;
 drop function if exists cb._person cascade;
 drop function if exists cb.broadcast cascade;
@@ -2124,6 +2129,20 @@ end $$;
 create function cb._model_differs(launched text, running text) returns boolean language sql immutable as $$
   select coalesce(position(lower(regexp_replace(launched, '\[[^]]*\]$', '')) in lower(running)) = 0, false)
 $$;
+
+-- #4962: a card event keeps what wrote it (claim, pass, done, review and the rest), so results, time and cost can be
+-- compared by agent and model later: a session row says only what its pane runs now. The writer's pane is the one seen
+-- last, as cb._role reads it. model is what the seat was bound with, running_model what it was seen to run, if anything
+-- said. A writer with no pane (Ahmed, the board) leaves all three empty. Whatever an insert names is replaced. Events
+-- from before this stay empty: nothing says what wrote them
+create function cb.events_ran() returns trigger language plpgsql as $$
+begin
+  -- no row: all three become null
+  select s.agent, s.model, cb._running_model(s.machine, s.pane) into new.agent, new.model, new.running_model
+    from cb.sessions s where s.actor = new.actor order by s.last_seen desc limit 1;
+  return new;
+end $$;
+create or replace trigger events_ran before insert on cb.events for each row when (new.task_id is not null) execute function cb.events_ran();
 
 -- #4860: a seat nothing can be pushed to, though something should be. No relay on its latest binding (no check-in for
 -- 90 s, as live below), and either it wrote to the board in the last 30 minutes and more than 90 s past that check-in
