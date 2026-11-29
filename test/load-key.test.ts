@@ -92,8 +92,9 @@ async function start() {
 const setUp = () => (squad ??= start().catch((e) => { say(`set-up failed: ${e?.stack ?? e}`); throw e; }));
 
 after(async () => {
-  // whatever is still open 20 s from now is named, and does not hold the job until its time limit
-  setTimeout(() => { say(`still open after the end: ${process.getActiveResourcesInfo().join(', ')}`); process.exit(1); }, 20_000).unref();
+  // whatever is still open 60 s from now is named, and does not hold the job until its time limit. More than the 25 s
+  // the board sleeps between pings: a stream whose relay has gone keeps that timer until it ends
+  setTimeout(() => { say(`still open after the end: ${process.getActiveResourcesInfo().join(', ')}`); process.exit(1); }, 60_000).unref();
   for (const s of seats) s.relay.kill(); // by its own handle, never by name
   await wait(500);
   for (const s of seats) {
