@@ -1,12 +1,14 @@
-// cb — Agents Board CLI. Talks to Postgres directly (works without the web server), through named functions only
-// (cli/board.ts, #3222).
+// cb — Agents Board CLI. Reaches the board through named functions only (cli/board.ts, #3222): on its database (no web
+// server needed), or over the server's worker API with this machine's key (cli/transport.ts).
 import { parseArgs } from 'node:util';
-import { hostname, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { call, useBoard } from './board.ts';
+import { apiBoard, call, useBoard } from './board.ts';
+import { chooseTransport, type Transport } from './transport.ts';
+import { releaseOf } from '../kit/fault-line.mjs';
 import { tick, dur, noRelayWhy, NO_RELAY_FIX } from './tick.ts';
 import { sql as direct, databaseUrl, machine, dotenv } from '../server/db.ts';
 import { openBridge, seatKey } from './bridge.ts';
@@ -79,8 +81,9 @@ const o: any = Object.fromEntries(Object.entries(parsed.values).map(([k, v]) => 
 const pos: string[] = parsed.positionals.map(unmark);
 
 const pane = process.env.HERDR_PANE_ID || '';
-// --as, then $CB_ACTOR, then the name this pane gave itself with `cb iam`, then <pane>@<host>.
-let actor = o.as || process.env.CB_ACTOR || `${pane || 'session'}@${hostname()}`;
+// --as, then $CB_ACTOR, then the name this pane gave itself with `cb iam`, then <pane>@<machine>: the board's name for
+// this machine (page 3222 3.3). A worker key writes only as a name of its own machine, so the hostname will not do.
+let actor = o.as || process.env.CB_ACTOR || `${pane || 'session'}@${machine()}`;
 const explicitActor = !!(o.as || process.env.CB_ACTOR);
 const [cmd, ...args] = pos;
 // Ahmed's lines carry his authority in every session; only his dashboard speaks as him (cb.not_ahmed guards the DB too).
@@ -102,12 +105,23 @@ let sql: any = direct;
 // The manual (cb, cb help) too: it is compiled in, so it never asks who this pane is (#4755)
 const manual = cmd === undefined || cmd === 'help';
 const offline = manual || cmd === 'doctor' || cmd === 'update' || cmd === 'faults' || cmd === 'key';
-if (pane && !process.env.PGAPPNAME && !offline && !o.help)
+// #3222 S3 (page 3222 3.8): the database, or the board's worker API with this machine's key. A board address with no key
+// stops a command where it first asks the board, so cb key install, the manual and cb doctor still run.
+let target: Transport = { mode: 'db' }, noTransport: Error | null = null;
+if (!manual && !o.help && cmd !== 'faults' && cmd !== 'key') {
+  try { target = chooseTransport('machine'); } catch (e: any) { noTransport = e; }
+}
+// the board's address in this mode: a relay must serve the same one, and errors name it
+const boardAt = target.mode === 'api' ? target.url : databaseUrl();
+if (pane && !(target.mode === 'db' && process.env.PGAPPNAME) && !noTransport && !offline && !o.help)
   for (const k of relayKeys()) {
-    const bridged = await openBridge(k, databaseUrl(), { machine: machine(), pane }).catch(fault.bridgeError);
+    const bridged = await openBridge(k, boardAt, { machine: machine(), pane }).catch(fault.bridgeError);
     if (bridged) { sql = bridged; break; }
   }
-const boardHost = new URL(databaseUrl()).hostname;
+// never the database in its place
+if (noTransport) sql = { api: () => Promise.reject(noTransport), end: async () => {} };
+else if (target.mode === 'api' && sql === direct) sql = apiBoard({ url: target.url, keyFile: target.keyFile, code: releaseOf() ?? 'unknown' });
+const boardHost = new URL(boardAt).hostname;
 const localBoard = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(boardHost);
 // #4337: a remote board that is briefly unreachable is retried for ~10 s, one statement at a time and only when it never
 // left this machine (connect-retry.ts). A local board that refuses is started instead (main()), with no wait first.
@@ -551,7 +565,7 @@ async function run(): Promise<unknown> {
         return { out: `Q${target.slice(1)} → ${to ?? 'ahmed'}`, json: { id: Number(target.slice(1)), kind: 'question', assigned_to: to } };
       }
       await guard(target);
-      if (to && !(await call('user_known', { who: to }))) throw new Error(`unknown user ${to}: see cb users, or add them with cb user add ${to} "<Display Name>"`);
+      if (to && !(await call('users_overview')).some((u: any) => u.name === to)) throw new Error(`unknown user ${to}: see cb users, or add them with cb user add ${to} "<Display Name>"`);
       await call('task_update', { id: target, fields: { assignee: to }, actor });
       return { out: `#${target.replace(/^#/, '')} → ${to ?? 'nobody'}`, json: { id: Number(target.replace(/^#/, '')), kind: 'task', assignee: to } };
     }
@@ -1205,6 +1219,8 @@ async function main() {
     if (!localBoard) throw Object.assign(new Error(`board unreachable at ${boardHost} (${e.code}${tried}): ${ran}. The board machine may be asleep: keep working and register this later.`),
       sql.answered === 0 ? { exit: 3 } : again);
     if (e.code !== 'ECONNREFUSED') throw e;
+    // over the worker API there is no database of cb's own to start
+    if (target.mode === 'api') throw new Error(`board refused the connection at ${new URL(boardAt).host} (ECONNREFUSED): ${ran}. Is the board server running there? cb key check asks it`);
     // only the board's own cluster (5434): a worktree test cluster's port must not start .pgdata on 5434 (#4413)
     const pg = await import('../db/pg.ts');
     // say so in words: a refused 'localhost' (both ::1 and 127.0.0.1) is an AggregateError with an empty message
