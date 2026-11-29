@@ -1,7 +1,7 @@
 // cb — Agents Board CLI. Reaches the board through named functions only (cli/board.ts, #3222): on its database (no web
 // server needed), or over the server's worker API with this machine's key (cli/transport.ts).
 import { parseArgs } from 'node:util';
-import { hostname, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { existsSync, readFileSync, statSync } from 'node:fs';
@@ -81,8 +81,9 @@ const o: any = Object.fromEntries(Object.entries(parsed.values).map(([k, v]) => 
 const pos: string[] = parsed.positionals.map(unmark);
 
 const pane = process.env.HERDR_PANE_ID || '';
-// --as, then $CB_ACTOR, then the name this pane gave itself with `cb iam`, then <pane>@<host>.
-let actor = o.as || process.env.CB_ACTOR || `${pane || 'session'}@${hostname()}`;
+// --as, then $CB_ACTOR, then the name this pane gave itself with `cb iam`, then <pane>@<machine>: the board's name for
+// this machine (page 3222 3.3). A worker key writes only as a name of its own machine, so the hostname will not do.
+let actor = o.as || process.env.CB_ACTOR || `${pane || 'session'}@${machine()}`;
 const explicitActor = !!(o.as || process.env.CB_ACTOR);
 const [cmd, ...args] = pos;
 // Ahmed's lines carry his authority in every session; only his dashboard speaks as him (cb.not_ahmed guards the DB too).
