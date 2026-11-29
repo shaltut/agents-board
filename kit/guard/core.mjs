@@ -3258,19 +3258,17 @@ export function stdinSession(command) {
 }
 
 // #4865: a PowerShell filter block starts with the pipeline's own item ($_.role -eq 'x', $PSItem.Name): a value, not a
-// program. Spared only as the first word right after Where-Object { or ForEach-Object { (? and % too), on one line: bash
-// reads that { as one more argument of the same command, so nothing there runs in either shell. A ; or a new line after
-// the { ends bash's command, a ( or backtick before the word may run it, and name() is a function: all stay refused.
-// PowerShell runs the right side of an assignment, and a hashtable's value (@{ k = v }), as commands: a statement with
-// a = that is not inside quotes is never spared (-eq is the comparison), and neither is a block opened by @{. A { that
-// follows the statement cuts it there (${y}, [{0}]), so its = may stand in a later piece: not spared either, nor is a
-// statement that ends in a comma, which PowerShell reads on from the next line
+// program. Only what is a filter is spared, never what merely shows no sign of being something else: the whole block,
+// from the { right after Where-Object or ForEach-Object (? and % too) to its }, in one segment, is the item or one of
+// its properties, comparisons with a literal or another property, and -and, -or, -not. A literal is a number, $true,
+// $false, $null, a single-quoted string, or a double-quoted one with nothing to fill in or escape. No such text can
+// assign or start a program in PowerShell, and bash reads it as arguments of the filter. Any other block is judged as
+// before. A curly quote refuses it too: PowerShell pairs it with the plain quotes and this reading does not
 const PS_FILTERS = new Set(['where-object', 'foreach-object', '?', '%']);
-const PS_ITEM = /^\$(?:_|PSItem)(?:\.\w+)*$/i;
-// bash and PowerShell pair quotes differently around an escape or a <# comment #>: there, any = counts
-// (\x60 is a backtick, \x22 and \x27 the quotes: written out they derail the word list's reader, kit/fault-line.mjs)
-const PS_QUOTE_UNSURE = /[\\\x60][\x22\x27]|<#/;
-const assigns = (s) => (PS_QUOTE_UNSURE.test(s) ? s : replaceQuoted(s, () => '')).includes('=');
+const PS_MEMBER = String.raw`\$(?:_|PSItem)(?:\.[a-z_]\w*)*`;
+const PS_VALUE = String.raw`(?:${PS_MEMBER}|'[^']*'|"[^"$\x60\\]*"|-?\d+(?:\.\d+)?(?:[kmgtp]b)?|\$(?:true|false|null))`;
+const PS_COMPARED = String.raw`(?:[ \t]+-(?:eq|ne|like|notlike|match|notmatch|gt|lt|ge|le|contains|in)[ \t]+${PS_VALUE})?`;
+const PS_FILTER_EXPR = new RegExp(String.raw`^[ \t]*${PS_MEMBER}${PS_COMPARED}(?:[ \t]+-(?:and|or)(?:[ \t]+-not)?[ \t]+${PS_VALUE}${PS_COMPARED})*[ \t]*$`, 'i');
 
 function sessionIn(cmd, fed, depth, vars = new Map()) {
   if (depth > SESSION_DEPTH) return 'a command nested deeper than the guard reads';
@@ -3315,9 +3313,10 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
       if (at.subst) return 'a command named by a substitution ($(...) or `...` as the command word)';
       if (at.i < 0) continue;
       let name = cmdName(p.raw[at.i]), args = dropRedirects(p.w.slice(at.i + 1));
-      if (at.i === 0 && p === pieces[k][0] && PS_ITEM.test(p.raw[0]) && k > 0 && text.slice(segs[k - 1].end, segs[k].start) === '{'
-        && segs[k].s.trimStart().startsWith(p.raw[0]) && !/[()\x60]|@\s*$/.test(segs[k - 1].s) && PS_FILTERS.has(cmdName(lead(k - 1)))
-        && !assigns(segs[k].s) && !segs[k].s.trimEnd().endsWith(',') && text[segs[k].end] !== '{') continue;
+      // (once a segment: ${ } is a variable's name and @{ } a hashtable, so neither opens a block)
+      if (at.i === 0 && p === pieces[k][0] && k > 0 && text.slice(segs[k - 1].end, segs[k].start) === '{' && text[segs[k].end] === '}'
+        && PS_FILTER_EXPR.test(segs[k].s) && !PS_QUOTE.test(segs[k].s) && !/[()\x60]|[@$]\s*$/.test(segs[k - 1].s)
+        && PS_FILTERS.has(cmdName(lead(k - 1)))) continue;
       if (/[$`]/.test(p.w[at.i])) {
         // B1: $X read through a literal assignment in the command; any other variable or expansion is unreadable
         const v = VAR_WORD.exec(p.w[at.i]), val = v && vars.get(v[1] ?? v[2]);

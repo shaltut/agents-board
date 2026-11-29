@@ -439,7 +439,7 @@ test('only a block that is wholly a filter expression is spared (#4865)', () => 
 
 test('the filter grammar reads a long block in linear time (#4865)', () => {
   for (const long of ['% { $_' + ' -and $_'.repeat(12000) + ' x }', '% { $_' + ' '.repeat(100000) + 'x }',
-    '% { $_' + '.a'.repeat(50000) + '! }', '% { $_ -eq ' + '1'.repeat(100000) + 'x }']) {
+    '% { $_' + '.a'.repeat(50000) + '! }', '% { $_ -eq 1' + ' -or $_ -eq 1'.repeat(8000) + ' x }']) {
     const t0 = Date.now();
     seat(long);
     assert.ok(Date.now() - t0 < 3000, `${long.slice(0, 40)}: ${Date.now() - t0} ms`);
