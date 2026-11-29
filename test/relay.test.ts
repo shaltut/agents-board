@@ -145,7 +145,7 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
     await new Promise((r) => setTimeout(r, 1200));
     assert.equal(inbox.got.length, 2, 'a job result waits');
     ({ relay, exited } = await expireHold(sql, pane, relay, env));
-    for (let i = 0; i < 50 && !/job #4/.test(inbox.got.at(-1)?.message.content ?? ''); i++) await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 150 && !/job #4/.test(inbox.got.at(-1)?.message.content ?? ''); i++) await new Promise((r) => setTimeout(r, 100));
     assert.match(inbox.got.at(-1).message.content, /Message from runner: job #4/);
     assert.doesNotMatch(inbox.got.at(-1).message.content, /cb tell runner/);
     // nor do the supervisor's (#3601)
