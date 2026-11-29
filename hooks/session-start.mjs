@@ -40,14 +40,14 @@ const cut = (s, n, cmd) => s.length <= n ? s : `${s.slice(0, Math.max(0, n - 40)
 async function reinject(pane, source, ms) {
   let sql;
   const work = (async () => {
-    const { connect, machine, databaseUrl } = await import('../server/db.ts');
-    const { openBridge, seatKey } = await import('../cli/bridge.ts');
+    const { machine } = await import('../server/db.ts');
+    const { openBoard } = await import('../cli/open-board.ts');
+    const { seatKey } = await import('../cli/bridge.ts');
     const { resumeText } = await import('../cli/resume-text.ts');
     const { call } = await import('../cli/board.ts');
     // through the seat's relay when it runs (after a compaction it does): its connection is open, which saves the
     // ~800 ms a new connection to a board on another machine costs; else a connection of its own
-    sql = await openBridge(seatKey(machine(), pane), databaseUrl(), { machine: machine(), pane }).catch(() => null)
-      ?? connect(undefined, { max: 1, app: 'cb-hook' });
+    sql = await openBoard({ app: 'cb-hook', seat: { key: seatKey(machine(), pane), who: { machine: machine(), pane } } });
     // bound = the pane's row names a project (cb iam); the relay's own row before cb iam has none (cb start)
     const r = await call('resume_for_pane', { machine: machine(), pane }, sql);
     if (!r) return '';

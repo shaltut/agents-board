@@ -49,14 +49,19 @@ his PC and MacBook and the people he shares it with all use one board.
   server-sent events (a machine key: `cb`, and `cb_bind` for its own panes; a runner key: `cb_jobs`) with a ping every
   25 s. A time or bytes in a result, or in a row's own column, arrives as `{"$date": ...}` or `{"$bytes": ...}`.
   A 503 with `"never_ran": true` means the call never ran and is safe to send again; no other failure says so.
-- **The `cb` CLI** (`cli/cb.ts`, `cb help`): how sessions use the board. It talks to Postgres directly
-  (`CB_DATABASE_URL`), so it runs on the worker machines, not on the VPS.
+- **The `cb` CLI** (`cli/cb.ts`, `cb help`): how sessions use the board, from the worker machines. With
+  `CB_BOARD_URL` set (and no `CB_DATABASE_URL` in the environment) it uses the worker API with this machine's key: an
+  address with no key is an error where it first asks the board, never the database. There it cannot list keys or
+  change users, sign-ins or the GitHub watch: it says a worker key does not open them. Otherwise it talks to Postgres.
 - **The relay** (`cli/relay.ts`): one per session, started by the SessionStart hook; LISTENs and pushes answers and
   messages into that Claude Code session as they happen.
 - **Hooks** (`hooks/`): `deny-ask.mjs` turns Claude's AskUserQuestion into `cb ask`; `session-start.mjs` points new
   sessions at `cb start`, and after a compaction or a resume hands a bound pane what `cb resume` and `cb role <role>`
   print (at most 2 s; the hint alone when the board does not answer); `usage-stop.mjs` (off until switched on:
-  maintain.md, "Usage ledger") sends each session's token totals to the board.
+  maintain.md, "Usage ledger") sends each session's token totals to the board. The two that reach the board ride the
+  seat's relay when it serves the same board; without it they use the worker API when `CB_BOARD_URL` is set (with this
+  machine's key: an address with no key is an error, never the database), else the database. `CB_DATABASE_URL` in the
+  environment always means the database (`cli/open-board.ts`).
 
 ## Who can do what
 
@@ -72,8 +77,8 @@ Ahmed is the owner: the user `ahmed`, always an admin, never removable. What he 
 Ahmed) answered"). The Users page (key 7) manages accounts. The first admin on a new server is made from the VPS
 shell ([deploy.md](deploy.md#4-the-first-admin)).
 
-**Machines are trusted by their database password.** A session's `cb` connects to Postgres as `cb` with the password,
-over Tailscale. That is full access: whoever has the password can read and change anything, and can act as the
+**Machines on the database are trusted by its password.** A `cb` that uses the database connects to Postgres as `cb`
+with the password, over Tailscale. That is full access: whoever has the password can read and change anything, and can act as the
 dashboard (`PGAPPNAME=cb-web`). That last name is a guard against sessions acting as Ahmed by mistake, not a
 security boundary. So the database password goes only to Ahmed's own machines (the PC, the MacBook, the VPS), and
 Postgres listens only on the VPS's Tailscale address.
@@ -108,7 +113,12 @@ A supervisor key can call nothing yet.
 - Passwords: bcrypt (pgcrypto, cost 10), at least 8 characters. The cookie `cb_user` is HttpOnly, SameSite=Lax, and
   Secure when the proxy says `X-Forwarded-Proto: https`. 5 wrong passwords for one name from one address lock that
   pair for 2 minutes (the address is the last X-Forwarded-For hop, the one the proxy adds; `cf-connecting-ip` only
-  with `CB_BEHIND_CLOUDFLARE=1`, since a client reaching nginx directly could send it).
+  with `CB_BEHIND_CLOUDFLARE=1`, since a client reaching nginx directly could send it). A proxy told to take the
+  client address from a header the client sends breaks this: [check it](maintain.md#cut-over-workers-off-the-database-3222-s7).
+- An expired password (set so at the [cut-over](maintain.md#cut-over-workers-off-the-database-3222-s7)) opens only the
+  change to a new one: `cb.sign_in_user` answers nobody for it, so any new path is shut unless it asks otherwise.
+- Setting a password ends every browser signed in as that person (`cb.user_password`); whoever changes their own gets a
+  new session. A sign-in made with an old password never comes through the change.
 - CSRF: a POST whose `Origin` is not the board's own `Host` is refused. The proxy must pass `Host` through unchanged.
 - **A board key (a worker key) is never logged, printed, copied or put in an error.** `cb.key_issue` returns it once,
   to the owner. Under `/w` only that key signs a request in: no cookie, link or local trust does, and no CSRF check
