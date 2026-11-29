@@ -4,6 +4,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { freshDb } from './helpers.ts';
 import { applySchema } from '../db/apply.ts';
 
@@ -153,6 +154,16 @@ test('#4873: applying the schema again keeps the search indexes as they are', as
   assert.equal(was.length, INDEXES.length + 1);
   await applySchema(sql, 'db/schema.sql');
   assert.deepEqual([...await built()], [...was]);
+});
+
+// The two full-text indexes hold what cb._find_words returned when each row was written, and "if not exists" never
+// builds them again. So its body is pinned: changing what it returns means new names for tasks_find_words and
+// events_find_words (and dropping the old ones), in db/schema.sql and here, before the hash below is updated.
+test('#4873: cb._find_words is immutable and its body is the one its indexes were built from', async () => {
+  const [f] = await sql`select provolatile as volatility, prosrc as body from pg_proc where oid = 'cb._find_words(text)'::regprocedure`;
+  assert.equal(f.volatility, 'i', 'an index takes an immutable function only');
+  assert.equal(createHash('sha256').update(f.body.replaceAll(String.fromCharCode(13), '')).digest('hex'), '7192081b9b20f1918267d768bfb7eb3c901956ee3601e97185ebb7b78999d7be',
+    'cb._find_words changed: give tasks_find_words and events_find_words new names (see the comment above this test)');
 });
 
 /** The search indexes as db/schema.sql creates them. */
