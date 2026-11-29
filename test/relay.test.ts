@@ -357,6 +357,43 @@ test('routine notices wait up to 10 min, then one push; anything important takes
   }
 });
 
+// each change on the board restarted the relay's 250 ms wait, so under a steady stream only the 30 s poll read
+test('a steady stream of changes does not hold back a push (#4935)', { timeout: 30_000 }, async () => {
+  const sql = await db();
+  const pane = `p-relay-stream-${process.pid}`;
+  const path = process.platform === 'win32' ? String.raw`\\.\pipe\cb-relay-stream-` + process.pid : join(tmpdir(), `cb-relay-stream-${process.pid}.sock`);
+  const inbox = fakeInbox(path, 'tok');
+  rmSeat(pane);
+  await inbox.ready;
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.iam('testbox', ${pane}, 'W-stream', 'demo')`;
+  const env = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_MACHINE: 'testbox', HERDR_PANE_ID: pane, CB_AGENT: '',
+                CLAUDE_CODE_MESSAGING_SOCKET: path, CLAUDE_CODE_MESSAGING_TOKEN: 'tok' };
+  const relay = spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env });
+  const exited = new Promise((r) => relay.on('exit', r));
+  let changing = true, stream: Promise<void> | undefined;
+  try {
+    // the bridge is served after the first read, so from here only notices and the 30 s poll read
+    for (let i = 0; i < 100 && !fs.existsSync(seatFiles(pane).bridge); i++) await wait(100);
+    assert.ok(fs.existsSync(seatFiles(pane).bridge), 'the relay is up');
+    // another session's notes, one every 100 ms: each is a board notice, none is for this seat
+    stream = (async () => { while (changing) { await sql`select cb.log('demo', 'busy', null, '{}', 'W-other')`; await wait(100); } })();
+    await wait(500);
+    const sent = Date.now();
+    await sql`select cb.tell('W-stream', 'through the stream', 'orch')`;
+    while (!inbox.got.length && Date.now() - sent < 6000) await wait(50);
+    assert.ok(inbox.got.length, 'pushed while the changes keep coming, not by the 30 s poll');
+    assert.match(inbox.got[0].message.content, /through the stream/);
+  } finally {
+    changing = false;
+    await stream?.catch(() => {});
+    relay.kill();
+    await exited;
+    await inbox.close();
+    rmSeat(pane);
+  }
+});
+
 test('inbox: a digest with a new P0 or a supervisor problem is not marked as a notice; routine digests and nudges are (#3221)', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;

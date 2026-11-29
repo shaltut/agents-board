@@ -25,6 +25,7 @@ import { clearClaudeEndpoint, probeSocket, readClaudeEndpoint, relaunchEnv, sock
 import type { SeatHandle } from './agents/types.ts';
 import { offerSettled, type Work } from './settle.ts';
 import { HOLD_MS, SETTLE_WINDOW_MS, holdStep, keepLines, type HoldClock } from './notice-hold.ts';
+import { noticeWake } from './notice-wake.ts';
 import { copyCount, readCopies, sortOrphans, sweepHeld, writeCopies, type HeldCopy } from './held-copy.ts';
 import { startedAs } from './started-as.ts';
 import { codeSha } from './release.ts';
@@ -133,7 +134,7 @@ const keepFresh = setInterval(touch, 2000); // from the start: setting up can ou
 // rollout is one query: select application_name, count(*) from pg_stat_activity group by 1
 const CODE = [SELF, join(HERE, 'bridge.ts'), join(HERE, '..', 'server', 'db.ts'),
   join(HERE, 'agents', 'index.ts'), join(HERE, 'agents', 'claude.ts'), join(HERE, 'relay-seat.ts'),
-  join(HERE, 'notice-hold.ts'), join(HERE, 'held-copy.ts')]; // review 98 L4; #3221: HOLD_MS lives there; #4630
+  join(HERE, 'notice-hold.ts'), join(HERE, 'held-copy.ts'), join(HERE, 'notice-wake.ts')]; // review 98 L4; #3221: HOLD_MS lives there; #4630
 const VERSION = createHash('sha1').update(CODE.map((f) => { try { return readFileSync(f); } catch { return ''; } }).join('\0')).digest('hex').slice(0, 7);
 const sql = connect(undefined, { app: `cb-relay/${VERSION}`, max: 1 }); // check() runs one at a time (busy); LISTEN has its own
 let after = Number.MAX_SAFE_INTEGER; // first check: pending answers only, no history replay
@@ -464,8 +465,7 @@ async function check() {
   }
 }
 
-let timer: NodeJS.Timeout | undefined;
-const soon = () => { clearTimeout(timer); timer = setTimeout(check, 250); };
+const soon = noticeWake(check); // #4935: a quarter second after a burst, and about once a second under a steady stream
 
 await sql.listen('cb', soon, soon).catch((e) => log(`listen failed: ${e?.message}`));
 await sql.listen('cb_bind', bindNotice, () => { forget(); check(); })
