@@ -117,6 +117,61 @@ test('cb worktree remove preserves the target of a live junction/symlink pointin
   assert.equal(existsSync(join(outside2, 'canary.txt')), true, 'outside canary behind -ext must survive');
 });
 
+test('on Windows, cb worktree remove catches volume-GUID junctions (\\?\\Volume{GUID}\\) at root and deep in node_modules without touching targets', { skip: process.platform !== 'win32' && 'Windows volume-GUID junctions only' }, () => {
+  const { root, repo, addWorktree, list } = makeRepo();
+  const drive = root.slice(0, 2); // e.g. "C:"
+  const mv = spawnSync('mountvol', [drive, '/L'], { encoding: 'utf8', windowsHide: true });
+  assert.equal(mv.status, 0, `mountvol ${drive} /L: ${mv.stderr}`);
+  const volPrefix = mv.stdout.trim();
+  assert.match(volPrefix, /^\\\\\?\\Volume\{[0-9a-f-]+\}\\$/i, `unexpected mountvol output: ${volPrefix}`);
+  const asVolPath = (p: string) => volPrefix + p.slice(3);
+
+  for (const force of [false, true]) {
+    const outRoot = join(root, `outside-vol-root-${force ? 'f' : 'c'}`);
+    const outDeep = join(root, `outside-vol-deep-${force ? 'f' : 'c'}`);
+    mkdirSync(outRoot); writeFileSync(join(outRoot, 'canary.txt'), 'root canary\n');
+    mkdirSync(outDeep); writeFileSync(join(outDeep, 'canary.txt'), 'deep canary\n');
+
+    const wt = addWorktree(`wt-vol-${force ? 'f' : 'c'}`);
+    // Root-level volume-GUID junction (git-ignored name under node_modules and untracked at root when force=true)
+    if (force) symlinkSync(asVolPath(outRoot), join(wt, '-vol'), 'junction');
+    else { mkdirSync(join(wt, 'node_modules'), { recursive: true }); symlinkSync(asVolPath(outRoot), join(wt, 'node_modules', '-vol'), 'junction'); }
+    // Deep volume-GUID junction inside node_modules/pkg/lib + a dangling volume-GUID junction
+    mkdirSync(join(wt, 'node_modules', 'pkg'), { recursive: true });
+    symlinkSync(asVolPath(outDeep), join(wt, 'node_modules', 'pkg', 'lib'), 'junction');
+    symlinkSync(asVolPath(join(root, 'no-such-vol-target')), join(wt, 'node_modules', '-vol-dangling'), 'junction');
+
+    const res = removeWorktree(wt, { cwd: repo, force });
+    assert.equal(existsSync(wt), false, `worktree removed (force=${force})`);
+    assert.doesNotMatch(list(), new RegExp(`wt-vol-${force ? 'f' : 'c'}`));
+    assert.equal(res.fallback, false, `git itself succeeds once all volume junctions are unlinked (force=${force})`);
+    assert.ok(res.unlinked >= 3, `expected >= 3 unlinked volume junctions, got ${res.unlinked}`);
+    assert.equal(existsSync(join(outRoot, 'canary.txt')), true, `root volume junction canary must survive (force=${force})`);
+    assert.equal(existsSync(join(outDeep, 'canary.txt')), true, `deep volume junction canary must survive (force=${force})`);
+  }
+
+  // Top-level volume-GUID junction pointing to a registered worktree is also refused
+  const wtTop = addWorktree('wt-vol-top-target');
+  const volAlias = join(root, 'wt-vol-alias');
+  symlinkSync(asVolPath(wtTop), volAlias, 'junction');
+  assert.throws(() => removeWorktree(volAlias, { cwd: repo, force: true }), /symbolic link or junction.*git worktree list/i);
+  assert.equal(existsSync(wtTop), true);
+  assert.match(list(), /wt-vol-top-target/);
+  removeWorktree(wtTop, { cwd: repo, force: true });
+});
+
+test('a failed link walk stops before git worktree remove, says git was not run, and names what to do next', () => {
+  const { repo, addWorktree, list } = makeRepo();
+  const wt = addWorktree('wt-walk-fail');
+  assert.throws(
+    () => removeWorktree(wt, { cwd: repo, force: true, unlinkLinks: () => { throw new Error('EACCES: permission denied, scandir'); } }),
+    /EACCES: permission denied.*git worktree remove was not run.*Fix permissions or remove the link by hand/i,
+  );
+  assert.equal(existsSync(join(wt, 'a.txt')), true, 'worktree files untouched');
+  assert.match(list(), /wt-walk-fail/, 'worktree still registered');
+  removeWorktree(wt, { cwd: repo, force: true });
+});
+
 test('cb worktree remove refuses main checkout, unregistered folders, symlinks, cwd inside target, locked and dirty worktrees by name', () => {
   const { root, repo, git, addWorktree, list } = makeRepo();
 

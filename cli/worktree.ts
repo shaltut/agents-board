@@ -19,12 +19,44 @@ export type RemoveOpts = {
   force?: boolean;
   platform?: NodeJS.Platform;
   stopCluster?: (root: string) => { ok: boolean; message: string };
+  unlinkLinks?: (root: string, platform: NodeJS.Platform) => number;
 };
 
 function lstatOrNull(p: string) {
   try { return lstatSync(p); } catch (e: any) {
     if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') return null;
     throw e;
+  }
+}
+
+function samePath(a: string, b: string, platform: NodeJS.Platform): boolean {
+  const clean = (s: string) => s.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const ca = clean(a), cb = clean(b);
+  return platform === 'win32' ? ca.toLowerCase() === cb.toLowerCase() : ca === cb;
+}
+
+function isLinkOrMountPoint(p: string, platform: NodeJS.Platform): boolean {
+  const st = lstatOrNull(p);
+  const parent = dirname(p), name = basename(p);
+  if (!st) {
+    // On Windows, a dangling \\?\Volume{GUID}\ junction fails lstatSync with ENOENT even though it exists in its parent.
+    if (parent !== p) {
+      try {
+        const names = readdirSync(parent);
+        if (names.some((n) => (platform === 'win32' ? n.toLowerCase() === name.toLowerCase() : n === name))) return true;
+      } catch {}
+    }
+    return false;
+  }
+  if (st.isSymbolicLink()) return true;
+  if (!st.isDirectory()) return false;
+  if (parent === p) return false;
+  try {
+    const realParent = realpathSync.native(parent);
+    const realSelf = realpathSync.native(p);
+    return !samePath(realSelf, join(realParent, name), platform);
+  } catch {
+    return true; // fail closed: unreadable or dangling mount point
   }
 }
 
@@ -70,16 +102,28 @@ function listWorktrees(cwd: string): WorktreeEntry[] {
   return parseWorktrees(r.stdout ?? '');
 }
 
-/** Walks `root` using lstat only (never recursing into any symlink or NTFS junction) and removes every link itself. */
-export function unlinkAllLinks(root: string): number {
+/** Walks `root` using lstat and realpathSync.native (never recursing into any symlink, NTFS junction, or volume-GUID
+ *  mount point) and removes every link/mount-point itself. Fails closed if any reparse point cannot be removed. */
+export function unlinkAllLinks(root: string, platform: NodeJS.Platform = process.platform): number {
   let removed = 0;
-  const stack = [root];
+  const rootReal = realpathSync.native(root);
+  const stack: [string, string][] = [[root, rootReal]];
   while (stack.length) {
-    const dir = stack.pop()!;
+    const [dir, realDir] = stack.pop()!;
     for (const name of readdirSync(dir)) {
       const full = join(dir, name);
       const st = lstatOrNull(full);
-      if (!st) continue;
+      if (!st) {
+        // readdirSync just listed this entry, yet lstatSync got ENOENT: on Windows, a dangling \\?\Volume{GUID}\
+        // junction fails lstatSync with ENOENT. Remove it non-recursively; ignore ENOENT only if it really vanished.
+        try {
+          rmdirSync(full);
+          removed++;
+        } catch (e: any) {
+          if (e?.code !== 'ENOENT') throw e;
+        }
+        continue;
+      }
       if (st.isSymbolicLink()) {
         try { unlinkSync(full); } catch (e: any) {
           if (e?.code === 'EPERM' || e?.code === 'EISDIR') rmdirSync(full);
@@ -87,7 +131,16 @@ export function unlinkAllLinks(root: string): number {
         }
         removed++;
       } else if (st.isDirectory()) {
-        stack.push(full);
+        let realFull: string | null = null;
+        try { realFull = realpathSync.native(full); } catch {}
+        if (!realFull || !samePath(realFull, join(realDir, name), platform)) {
+          // Reparse point / volume-GUID junction (Node lstat reports \\?\Volume{GUID}\ junctions as plain directories):
+          // remove only the junction itself without recursion; fail closed if rmdirSync fails.
+          rmdirSync(full);
+          removed++;
+        } else {
+          stack.push([full, realFull]);
+        }
       }
     }
   }
@@ -119,13 +172,14 @@ export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Remove
   const force = !!opts.force;
   const platform = opts.platform ?? process.platform;
   const stopCluster = opts.stopCluster ?? stopTestPg;
+  const unlinkLinks = opts.unlinkLinks ?? unlinkAllLinks;
 
   const entries = listWorktrees(cwd);
   if (!entries.length) throw new Error('no git worktrees found for this repository. Run git worktree list to inspect');
   const [main, ...linked] = entries;
 
   const rawAbs = resolve(cwd, targetArg);
-  if (lstatOrNull(rawAbs)?.isSymbolicLink()) {
+  if (isLinkOrMountPoint(rawAbs, platform)) {
     throw new Error(`${targetArg} is a symbolic link or junction: refusing to remove it. Pass the real worktree path from git worktree list`);
   }
 
@@ -150,7 +204,7 @@ export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Remove
   }
 
   const entryStat = lstatOrNull(entry.path);
-  if (entryStat?.isSymbolicLink()) {
+  if (entryStat && isLinkOrMountPoint(entry.path, platform)) {
     throw new Error(`${entry.path} is a symbolic link or junction: refusing to remove it. Inspect git worktree list and remove the link by hand`);
   }
   const onDisk = entryStat !== null;
@@ -204,10 +258,17 @@ export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Remove
     }
   }
 
-  // Remove every symlink and Windows NTFS junction inside the worktree BEFORE calling git worktree remove:
-  // Git for Windows follows live junctions and deletes their outside targets, and fails on dangling pnpm junctions
-  // with "Directory not empty". Walking with lstat removes only the links themselves and never touches link targets.
-  const unlinked = onDisk ? unlinkAllLinks(entry.path) : 0;
+  // Remove every symlink, NTFS junction, and volume-GUID mount point inside the worktree BEFORE calling git worktree
+  // remove: Git for Windows follows live junctions and deletes their outside targets, and fails on dangling pnpm
+  // junctions with "Directory not empty". Never recurse into link targets; fail closed before git if the walk fails.
+  let unlinked = 0;
+  if (onDisk) {
+    try {
+      unlinked = unlinkLinks(entry.path, platform);
+    } catch (e: any) {
+      throw new Error(`could not scan or unlink links inside ${entry.path} (${e?.message ?? e}): git worktree remove was not run. Fix permissions or remove the link by hand, then run cb worktree remove again`);
+    }
+  }
 
   // If clean worktree had a git-tracked symlink that we just unlinked above, pass --force to git so it doesn't
   // refuse on the link we intentionally removed (cleanliness was already verified before unlinkAllLinks).
@@ -227,7 +288,7 @@ export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Remove
 
   const leftover = lstatOrNull(entry.path);
   if (leftover) {
-    if (leftover.isSymbolicLink()) {
+    if (isLinkOrMountPoint(entry.path, platform)) {
       throw new Error(`${entry.path} became a symbolic link or junction: refusing to remove it. Inspect and remove the link by hand`);
     }
     try {
