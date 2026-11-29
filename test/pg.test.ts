@@ -234,8 +234,8 @@ test('a start with no PowerShell to run says so, with the reason', { skip: proce
     // set inside the child: Node itself cannot start without the real SystemRoot
     const js = `process.env.SystemRoot = '${noWindows}'; import('./db/pg.ts').then((m) => m.ensurePg('${dir}', ${testPortStart(tmp)}, false)).catch((e) => console.log(e.message))`;
     const r = spawnSync(process.execPath, ['-e', js], { encoding: 'utf8', timeout: 60_000 });
-    assert.match(r.stdout, /could not start Postgres in .*: .*no-windows.*powershell\.exe did not run \(.*ENOENT/s, r.stdout + r.stderr);
-    assert.doesNotMatch(r.stdout, /see .*server\.log/);
+    assert.match(r.stdout, /could not (?:start Postgres in|check the owner of) .*: .*no-windows.*powershell\.exe did not run \(.*ENOENT/s, r.stdout + r.stderr);
+    assert.doesNotMatch(r.stdout, /see .*server\.log|undefined/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

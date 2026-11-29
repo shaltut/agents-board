@@ -184,10 +184,12 @@ exit 0
  *  this user, SYSTEM or the administrators, and nothing in it may be a link. A folder not made yet: what it would be
  *  made in. Fails closed. */
 export function requireOwn(dir: string): void {
-  const r = spawnSync(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(NOT_OWN, 'utf16le').toString('base64')],
+  const ps = system32('WindowsPowerShell\\v1.0\\powershell.exe');
+  const r = spawnSync(ps, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(NOT_OWN, 'utf16le').toString('base64')],
     { encoding: 'utf8', env: { ...process.env, CB_OWN_DIR: resolve(dir), PGPASSWORD: undefined }, windowsHide: true, timeout: 120_000 });
   if (r.status === 0) return;
-  const why = String(r.stdout).trim() || String(r.stderr || r.error?.message || `PowerShell ended with ${r.status}`).trim();
+  if (r.error) throw new Error(`could not check the owner of ${resolve(dir)}: ${ps} did not run (${r.error.message})`);
+  const why = String(r.stdout ?? '').trim() || String(r.stderr ?? '').trim() || `PowerShell ended with ${r.status}`;
   throw new Error(`the cluster folder ${resolve(dir)} is not used, and nothing was changed: ${why}. If you did not put it there, look at it before anything else. `
     + 'A test cluster can be deleted and made again by node db/setup.ts --test; a cluster whose data you need must first be made yours');
 }
