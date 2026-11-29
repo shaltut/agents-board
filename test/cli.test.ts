@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { onProject, TEST_URL } from './helpers.ts';
 import { iamArgs } from '../cli/iam-args.ts';
-// On the database no server is running: the CLI talks to Postgres directly. #4934: api-mode/cli.test.ts runs this
+// On the database no server is running: the CLI talks to Postgres directly. #4934: cli-api-mode.test.ts runs this
 // file again with cb on the board's worker API.
 import { API, dbOnly, freshDb, runCb as cb } from './cb-run.ts';
 

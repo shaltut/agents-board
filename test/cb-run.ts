@@ -2,7 +2,7 @@
 // CB_TEST_TRANSPORT=api it is a copy of the code (fixtures/hook-install.ts) that has a board address and a machine key,
 // against the board's server on a thread of this process (fixtures/board-thread.ts). The copy's own database address
 // leads nowhere and the run's CB_DATABASE_URL is not handed to it, so a cb that went to a database instead fails: a
-// command that passes in API mode went over the API. A runner job takes no environment, so test/api-mode/<suite>.test.ts
+// command that passes in API mode went over the API. A runner job takes no environment, so test/<suite>-api-mode.test.ts
 // sets the switch and imports the suite. A suite takes freshDb and runCb from here.
 import { after } from 'node:test';
 import assert from 'node:assert/strict';
