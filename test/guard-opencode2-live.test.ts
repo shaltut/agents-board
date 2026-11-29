@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { installGuard, wireAgents } from '../kit/guard/install.mjs';
 import { clearOpencodeEndpoint } from '../cli/agents/opencode.ts';
 import { launchOpencode2, type Child, type LaunchDeps } from '../cli/agents/opencode2-launch.ts';
-import { opencode2VersionRefusal } from '../cli/agents/opencode2.ts';
+import { opencode2FilesFound, opencode2VersionRefusal } from '../cli/agents/opencode2.ts';
 
 const SRC = fileURLToPath(new URL('../kit/guard/', import.meta.url));
 const above = (dir: string): string[] => (dirname(dir) === dir ? [dir] : [dir, ...above(dirname(dir))]);
@@ -186,7 +186,72 @@ test('#4817: a 2.x seat started by the launcher: the guard proves itself and sto
   assert.ok(await ends(), 'the server ends when its stdin closes');
 });
 
-test('#4817: a plugin besides the board\'s, listed by a config in the seat\'s folder or dropped in its plugins folder, stops the seat by name and file', { skip, timeout: 240_000 }, async (t) => {
+test('#4817: the files check names every plugin a real 2.x takes from a seat\'s files, in each place it was seen to look', { skip, timeout: 240_000 }, async (t) => {
+  const { root, work, config, env, port, server } = await seatPlace(t, []);
+  const home = env.HOME!, ran = join(root, 'ran'), outside = join(root, 'outside');
+  mkdirSync(ran); mkdirSync(outside);
+  const put = (file: string, text: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text); };
+  const code = (tag: string) => `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(ran)} + '/${tag}', 'x');\nexport default { id: '${tag}', async setup() {} };\n`;
+  const slash = (p: string) => p.replace(/\\/g, '/');
+  const files = new Map<string, string>(); // each planted plugin's file
+  const dropped = (tag: string, ...at: string[]) => { files.set(tag, join(...at)); put(join(...at), code(tag)); };
+  const spec = (tag: string) => { const f = join(outside, `${tag}.js`); files.set(tag, f); put(f, code(tag)); return slash(f); };
+  const listed = (tag: string, key: string, ...at: string[]) => put(join(...at), `// a comment\n${JSON.stringify({ [key]: [spec(tag)] })}`);
+  listed('seat-json', 'plugins', work, 'opencode.json');
+  listed('seat-jsonc', 'plugins', work, 'opencode.jsonc');
+  listed('seat-dot-json', 'plugins', work, '.opencode', 'opencode.json');
+  listed('seat-dot-jsonc', 'plugins', work, '.opencode', 'opencode.jsonc');
+  listed('seat-dot-config', 'plugins', work, '.opencode', 'config.json');
+  listed('parent-json', 'plugins', root, 'opencode.json');
+  listed('parent-legacy-key', 'plugin', root, 'opencode.jsonc');
+  listed('home-dot-json', 'plugins', home, '.opencode', 'opencode.json');
+  listed('home-json', 'plugins', home, 'opencode.json');
+  listed('global-config-json', 'plugins', config, 'opencode', 'config.json');
+  listed('global-jsonc', 'plugins', config, 'opencode', 'opencode.jsonc');
+  dropped('seat-plugins', work, '.opencode', 'plugins', 'a.js');
+  dropped('seat-plugins-ts', work, '.opencode', 'plugins', 'b.ts');
+  dropped('seat-plugins-mjs', work, '.opencode', 'plugins', 'c.mjs');
+  dropped('seat-plugins-folder', work, '.opencode', 'plugins', 'named', 'index.js');
+  dropped('seat-plugin-singular', work, '.opencode', 'plugin', 'd.js');
+  dropped('seat-bare-plugins', work, 'plugins', 'e.js');
+  dropped('parent-dot-plugins', root, '.opencode', 'plugins', 'f.js');
+  dropped('home-dot-plugins', home, '.opencode', 'plugins', 'g.js');
+  dropped('global-plugin-singular', config, 'opencode', 'plugin', 'h.js');
+  dropped('home-dot-config', home, '.config', 'opencode', 'plugins', 'i.js');
+  dropped('appdata', env.APPDATA!, 'opencode', 'plugins', 'j.js');
+  const password = 'synthetic-password-for-a-live-test';
+  const child = server(['serve', '--stdio', '--hostname', '127.0.0.1', '--port', String(port)], { ...env, OPENCODE_PASSWORD: password });
+  let out = '';
+  child.stdout?.on('data', (d) => { out += d; });
+  for (let i = 0; i < 40 && !out.includes('\n'); i++) await sleep(500);
+  const ask = async (path: string) => (await fetch(`http://127.0.0.1:${port}${path}?location%5Bdirectory%5D=${encodeURIComponent(work)}`,
+    { headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}` }, signal: AbortSignal.timeout(30_000) })).json() as Promise<any>;
+  await ask('/api/location');
+  await sleep(12_000);
+  const configs = await ask('/api/config') as { path?: string; info?: { plugins?: unknown; plugin?: unknown } }[];
+  const took = [...files.keys()].filter((tag) => existsSync(join(ran, tag)));
+  const listing = configs.filter((c) => c.info?.plugins !== undefined || c.info?.plugin !== undefined).map((c) => slash(c.path ?? ''));
+  console.log(`#4817 live places: ran ${took.join(', ')}; configs the server read that list a plugin: ${listing.length}`);
+  // so that the check below is not passed by a server that took nothing
+  for (const tag of ['seat-plugins', 'seat-plugins-ts', 'seat-plugins-folder', 'seat-plugin-singular', 'parent-dot-plugins', 'global-plugin-singular']) assert.ok(took.includes(tag), `${tag} ran`);
+  assert.ok(listing.length >= 6, `configs with a plugin entry: ${listing.join(', ')}`);
+
+  const found = opencode2FilesFound(work, env);
+  // the entry of the plugin folder: the file itself, or the folder that holds it
+  const entry = (file: string) => { const parts = slash(file).split('/'); return parts.slice(0, parts.findLastIndex((p) => p === 'plugin' || p === 'plugins') + 2).join('/'); };
+  for (const tag of took) assert.ok(found.includes(`"${entry(files.get(tag)!)}" is in a plugin folder`), `the files check names what ran: ${tag}`);
+  for (const doc of listing) assert.ok(found.some((line) => line.endsWith(` listed in "${doc}"`)), `the files check names ${doc}`);
+
+  // after the boot: what a later checkout in the seat's folder would do. Not seen by either check (#4817's known limit)
+  dropped('late-file', work, '.opencode', 'plugins', 'late.js');
+  await sleep(12_000);
+  console.log(`#4817 live places: after the boot, a new file in the seat's plugins folder ran: ${existsSync(join(ran, 'late-file')) ? 'yes' : 'no'}`);
+  child.endStdin();
+});
+
+// first as a seat is launched: its files stop it. Then with the files check shown an empty disk, so that what the server
+// reports is what stops it: the second check, for whatever the first does not know to read
+for (const blind of [false, true]) test(`#4817: a plugin listed by a config in the seat's folder, or dropped in its plugins folder, stops the seat by name and file: ${blind ? 'by what the server reports' : 'before any server, so no plugin code runs'}`, { skip, timeout: 240_000 }, async (t) => {
   const { root, work, env, pane, port, server, ends } = await seatPlace(t, []);
   // two harmless local plugins (nothing is downloaded); each leaves a file when its code runs
   const plugin = (id: string) => `import { writeFileSync } from 'node:fs';
@@ -204,6 +269,7 @@ export default { id: '${id}', async setup() {} };
   const code = await launchOpencode2({ machine: 'live-test', pane, port, model: 'stub/m', cwd: work, env }, {
     version: () => printed,
     say: (line) => said.push(line),
+    ...(blind ? { files: { text: () => null, names: () => null } } : {}),
     fetch: (u, i) => { asked.push(`${i?.method ?? 'GET'} ${new URL(u).pathname}`); return fetch(u, i); },
     spawn(kind, args, childEnv): Child {
       started.push(kind);
@@ -211,12 +277,14 @@ export default { id: '${id}', async setup() {} };
       return server(args, childEnv);
     },
   });
-  console.log(`#4817 live refusal: ${said.join(' | ')}`);
-  console.log(`#4817 live refusal: had the code run before the seat was refused? listed ${existsSync(join(root, 'listed-one-ran')) ? 'yes' : 'no'}, dropped ${existsSync(join(root, 'dropped-one-ran')) ? 'yes' : 'no'}`);
+  const hasRun = (id: string) => existsSync(join(root, `${id}-ran`));
+  console.log(`#4817 live refusal (${blind ? 'server report' : 'files'}): ${said.join(' | ')}`);
+  console.log(`#4817 live refusal (${blind ? 'server report' : 'files'}): code had run: listed ${hasRun('listed-one') ? 'yes' : 'no'}, dropped ${hasRun('dropped-one') ? 'yes' : 'no'}`);
   assert.equal(code, 1);
-  assert.deepEqual(started, ['server']);
   assert.ok(!asked.some((a) => a.startsWith('POST')), 'no session was created');
   assert.match(said.join('\n'), /listed\.js" listed in ".*work\/opencode\.json"/, 'the plugin a config lists, and that config');
-  assert.match(said.join('\n'), /from ".*\.opencode\/plugins\/dropped\.js"/, 'the dropped file');
-  assert.ok(await ends(), 'the server ends when its stdin closes');
+  assert.match(said.join('\n'), /\.opencode\/plugins\/dropped\.js"/, 'the dropped file');
+  assert.deepEqual(started, blind ? ['server'] : []);
+  if (blind) assert.ok(await ends(), 'the server ends when its stdin closes');
+  else assert.deepEqual([hasRun('listed-one'), hasRun('dropped-one')], [false, false], 'no plugin code ran');
 });

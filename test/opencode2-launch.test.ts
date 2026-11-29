@@ -2,6 +2,7 @@
 // the guard proved itself from inside the server. Pure: no database, no OpenCode (the processes and the HTTP are fakes).
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { clearOpencodeEndpoint, readOpencodeEndpoint } from '../cli/agents/opencode.ts';
@@ -24,6 +25,7 @@ type World = {
   proves?: boolean; // the plugin writes its marker
   plugins?: unknown; // `data` of GET /api/plugin
   config?: unknown; // the answer of GET /api/config
+  onDisk?: Record<string, string>; // OpenCode files on the seat's disk
 };
 
 function world(w: World = {}) {
@@ -32,10 +34,16 @@ function world(w: World = {}) {
   const said: string[] = [];
   const server = { stdinEnded: false, killed: false };
   let atTui: ReturnType<typeof readOpencodeEndpoint> = null;
-  const baseEnv: NodeJS.ProcessEnv = { CB_ROLE: 'reviewer', CB_AGENT: 'opencode2', XDG_CONFIG_HOME: '/cfg', OPENCODE_SERVER_PASSWORD: 'left-over-in-the-pane', OPENCODE_PASSWORD: 'another-left-over' };
+  const baseEnv: NodeJS.ProcessEnv = { CB_ROLE: 'reviewer', CB_AGENT: 'opencode2', XDG_CONFIG_HOME: '/cfg',
+    OPENCODE_CONFIG: '/pane/other.json', OPENCODE_CONFIG_DIR: '/pane/other', opencode_config_content: '{}',OPENCODE_SERVER_PASSWORD: 'left-over-in-the-pane', OPENCODE_PASSWORD: 'another-left-over' };
   const deps = {
     waitMs: 300,
-    version: () => w.version ?? 'opencode v2.2.0\n',
+    // nothing on this machine's disk counts
+    files: {
+      text: (path: string) => Object.entries(w.onDisk ?? {}).find(([p]) => resolve(p) === resolve(path))?.[1] ?? null,
+      names: () => null,
+    },
+    version:() => w.version ?? 'opencode v2.2.0\n',
     say: (s: string) => { said.push(s); },
     spawn(kind: 'server' | 'tui', args: string[], env: NodeJS.ProcessEnv) {
       spawned.push({ kind, args, env });
@@ -79,6 +87,8 @@ test('the password reaches the server and the TUI only, and the endpoint file la
   assert.equal(server.env.OPENCODE_SERVER_PASSWORD, undefined, 'a name left in the pane is dropped');
   assert.ok(server.env.CB_GUARD_MARKER && server.env.CB_GUARD_NONCE);
   assert.equal(server.env.CB_ROLE, 'reviewer', 'the guard\'s seat rules reach the server');
+  // 2.2.0 takes plugins through each of these (seen live), so neither process gets the pane's
+  for (const s of w.spawned) assert.deepEqual(Object.keys(s.env).filter((k) => /^OPENCODE_CONFIG/i.test(k)), [], s.kind);
 
   const auth = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
   assert.deepEqual(w.requests, [
@@ -123,6 +133,8 @@ for (const [name, setup, why, serverStarts] of [
   ['a plugin list that cannot be read', { plugins: { not: 'a list' } }, /could not read/, true],
   ['a config answer that cannot be read', { config: { not: 'a list' } }, /could not read/, true],
   ['a plugin with no source', { plugins: [BUILTIN, { id: 'mystery' }] }, /mystery/, true],
+  // a plugin's code runs when the server loads it, so what the files show stops the seat before there is a server
+  ['a plugin entry on disk, before any server starts', { onDisk: { '/work/seat/opencode.json': '{"plugins":["some-package"]}' } }, /some-package.*opencode\.json/s, false],
 ] as const) {
   test(`no TUI and no endpoint file after ${name}`, async (t) => {
     t.after(() => clearOpencodeEndpoint(MACHINE, PANE));

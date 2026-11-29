@@ -5,10 +5,10 @@
 // inside that server, left this launch's proof. Every failure stops the server and starts no TUI.
 import { randomBytes } from 'node:crypto';
 import { rmSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { seatKey } from '../bridge.ts';
-import { guardProven, opencode2PluginRefusal, opencode2VersionRefusal } from './opencode2.ts';
+import { guardProven, opencode2FilesRefusal, opencode2Home, opencode2PluginRefusal, opencode2VersionRefusal, type ConfigDisk } from './opencode2.ts';
 import { clearOpencodeEndpoint, writeOpencodeEndpoint } from './opencode.ts';
 
 export type Child = { stdout: NodeJS.ReadableStream | null; endStdin(): void; kill(): void; exited: Promise<number> };
@@ -20,10 +20,13 @@ export type LaunchDeps = {
   fetch(url: string, init?: RequestInit): Promise<Response>;
   say(line: string): void;
   waitMs?: number;
+  /** How the seat's OpenCode files are read; the real disk unless a test gives its own. */
+  files?: ConfigDisk;
 };
 export type LaunchOptions = { machine: string; pane: string; port: number; model: string; cwd: string; env: NodeJS.ProcessEnv };
 
-// never taken from the pane: this launch's own values only (Windows reads env names in any case)
+// never taken from the pane: this launch's own values only (Windows reads env names in any case). Nor any
+// OPENCODE_CONFIG*: 2.2.0 takes plugins through a file, a folder or text named there (seen live)
 const OWN_NAMES = new Set(['OPENCODE_PASSWORD', 'OPENCODE_SERVER_PASSWORD', 'CB_GUARD_MARKER', 'CB_GUARD_NONCE']);
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -52,7 +55,10 @@ export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promi
   const version = opencode2VersionRefusal(deps.version());
   if (version) return refuse(version);
 
-  const env = Object.fromEntries(Object.entries(o.env).filter(([k]) => !OWN_NAMES.has(k.toUpperCase())));
+  const env = Object.fromEntries(Object.entries(o.env).filter(([k]) => !OWN_NAMES.has(k.toUpperCase()) && !/^OPENCODE_CONFIG/i.test(k)));
+  // before there is a server: a plugin's code runs as soon as one loads it
+  const files = opencode2FilesRefusal(o.cwd, env, deps.files);
+  if (files) return refuse(files);
   const password = randomBytes(24).toString('base64url'), nonce = randomBytes(16).toString('base64url');
   const marker = join(tmpdir(), `cb-seat-${seatKey(o.machine, o.pane)}.opencode2-proof.json`);
   const url = `http://127.0.0.1:${o.port}`;
@@ -85,10 +91,7 @@ export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promi
       const r = await api(`${path}?location%5Bdirectory%5D=${encodeURIComponent(o.cwd)}`);
       return r.ok ? await r.json().catch(() => null) as unknown : null;
     };
-    // the config home the server uses, where the guard's installer put its two files
-    const configHome = o.env.XDG_CONFIG_HOME || join((process.platform === 'win32' ? o.env.USERPROFILE : o.env.HOME) || homedir(), '.config');
-    const others = opencode2PluginRefusal(await ask('/api/config'), await ask('/api/plugin'),
-      ['cb-guard.js', 'cb-guard-v2.js'].map((f) => join(configHome, 'opencode', 'plugins', f)));
+    const others = opencode2PluginRefusal(await ask('/api/config'), await ask('/api/plugin'), opencode2Home(o.env).board);
     if (others) return refuse(others);
 
     // a session for the TUI to show and the relay to send to
