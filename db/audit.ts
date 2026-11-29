@@ -133,7 +133,7 @@ async function cluster(sql: any): Promise<{ rows: Rows; look: string[]; notes: s
 async function inDatabase(sql: any, db: string): Promise<string[]> {
   const look: string[] = [];
   for (const r of await sql`select evtname from pg_event_trigger order by 1`) look.push(`event trigger ${r.evtname} in ${db}`);
-  for (const r of await sql`select extname from pg_extension where extname not in ('plpgsql', 'pgcrypto') order by 1`) look.push(`extension ${r.extname} in ${db}`);
+  for (const r of await sql`select extname from pg_extension where extname not in ('plpgsql', 'pgcrypto', 'pg_trgm') order by 1`) look.push(`extension ${r.extname} in ${db}`);
   for (const r of await sql`select distinct n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' as f
       from pg_proc p join pg_namespace n on n.oid = p.pronamespace
       where n.nspname not in ('pg_catalog', 'information_schema') and p.prosrc ~* '\\mcopy\\M[\\s\\S]*\\m(to|from)\\s+program\\M' order by 1`)
