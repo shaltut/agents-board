@@ -2096,9 +2096,12 @@ const isTextDoc = (line) => NOTE_LINE.test(line) || BODY_FROM_STDIN.test(GH_BODY
 // PowerShell works out the words of every stage, one on a later line too, before it looks the first command up
 const GH_CALL = /^\s*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?gh[ \t]+(?:pr[ \t]+edit|issue[ \t]+(?:create|comment|edit))(?=[ \t])/;
 const GH_TEXT_FLAG = /^(?:--body|--title|-b|-t)$/;
-// a piece of a plain word: bare characters neither shell expands, or a quoted string both end in the same place (no
-// curly quote) and run nothing of (in double quotes no $ or backtick, and no \ before the closing quote)
-const PLAIN_PIECE = /[\w./:@=,#+~-]+|\x27[^\x27\u2018-\u201f]*\x27|\x22(?:[^\x22\x24\x60\u2018-\u201f]*[^\x22\x24\x60\\\u2018-\u201f])?\x22/y;
+// a plain word: bare characters neither shell expands (no #, which may open a comment), or one whole quoted string, alone
+// or after --flag=, that both end in the same place (no curly quote) and run nothing of (in double quotes no $ or
+// backtick, and no \ before the closing quote). Nothing else is glued to a quote: the shells do not split such words
+// alike (PowerShell ends 'a'b after the a, and in :a'b c' the quote opens nothing, so the next one does), and what then
+// seems quoted runs
+const PLAIN_WORD = /(?:[\w./:@=,+~-]+|(?:--[A-Za-z][\w-]*=)?(?:\x27[^\x27\u2018-\u201f]*\x27|\x22(?:[^\x22\x24\x60\u2018-\u201f]*[^\x22\x24\x60\\\u2018-\u201f])?\x22))(?=[ \t\r\n;&|]|$)/y;
 const WHOLE_QUOTED = /^(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27)$/;
 const FD_COPY = /\d>&\d(?![^ \t\r\n;&|])/y;
 // where the first pipeline ends: the end, ; && ||, or a line end with no | opening the next line that is more than blanks
@@ -2135,12 +2138,12 @@ function withoutCallText(command) {
     }
     FD_COPY.lastIndex = i;
     if (FD_COPY.test(command)) { i = FD_COPY.lastIndex; continue; }
-    const from = i;
-    while ((PLAIN_PIECE.lastIndex = i, PLAIN_PIECE.test(command))) i = PLAIN_PIECE.lastIndex;
-    const word = command.slice(from, i);
-    // nothing read: something a shell may expand. A # opens a comment, @' a PowerShell here-string, and PowerShell
-    // carries a line ending in a comma on to the next
-    if (!word || word[0] === '#' || word.endsWith(',') || /^[\w./:@=,#+~-]*@[\x22\x27]/.test(word)) return command;
+    PLAIN_WORD.lastIndex = i;
+    const word = PLAIN_WORD.exec(command)?.[0];
+    // not a plain word: something a shell may expand, a comment, or a quote with text glued to it. PowerShell carries a
+    // line ending in a comma on to the next
+    if (word === undefined || word.endsWith(',')) return command;
+    i += word.length;
     if (piped) continue;
     const eq = /^(?:--body|--title)=/.exec(word)?.[0].length ?? 0;
     const value = flagged ? word : eq ? word.slice(eq) : '';

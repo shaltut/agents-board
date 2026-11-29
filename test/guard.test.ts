@@ -1775,6 +1775,10 @@ test('long commands stay fast', () => {
     ['#4758, a gh edit, then 200 KB of blank lines and no pipe', asBuilder("gh pr edit 1 -b 'x'" + kb200('\n') + 'ls')],
     ['#4758, 200 KB of plain pipe stages after a gh edit', asBuilder("gh pr edit 1 -b 'x' " + kb200('| a '))],
     ['#4758, a 200 KB double-quoted word that ends in a backslash', asBuilder('gh pr edit 1 -b "' + kb200('a') + '\\"')],
+    // PR 197 fourth review: one pattern takes a whole word
+    ['#4758, a 200 KB bare word with a quote glued to its end', asBuilder('gh pr edit 1 ' + kb200('a') + "'x'")],
+    ['#4758, 200 KB of a --flag head with no = and a quote', asBuilder('gh pr edit 1 --' + kb200('a-') + "'x'")],
+    ['#4758, 200 KB of short quoted words after a gh edit', asBuilder('gh pr edit 1 ' + kb200("'x' "))],
     // #4834: the heredoc reader marks each place a command may start; a run of ; gives one per character
     ['#4834, 600 KB of ; on a heredoc line, as a builder', asBuilder(';'.repeat(600000) + " cat > f <<'EOF'\nx\nEOF")],
     // #4823: the stdin-fed walk
@@ -2859,6 +2863,14 @@ test('the seat-variable rule lets text-only gh lines and notes through, and noth
     "gh pr edit 1 --body 'Remove-Item Env:CB_ROLE' --label x,\n  $(function global:gh { iex $args[4] })",
     "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb' \"$x\"", "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb' `id`",
     "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb' > out.txt", "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb' @'\nx\n'@",
+    // PR 197 fourth review: PowerShell ends a word at its closing quote, so a # right after it opens a comment, and the
+    // quote that seemed to open the body is in it: the body's next line runs
+    ...["gh pr edit 1 --title 'a'#c", 'gh pr edit 1 --title "a"#c', "gh pr edit 1 'a'#c", "cd /w/t1 && gh issue create -t 't'#", "gh issue create ''#",
+      'gh pr edit 1 :_"a"#', 'gh pr edit 1 a#c',
+      // nor do the shells split other glued words alike: after a word that opens with : PowerShell takes a quote as a
+      // plain character, so the next one opens the string, with or without a #
+      "gh pr edit 1 :a'a b'", "gh pr edit 1 :_'a'", 'gh pr edit 1 :_"a b"', "cd /w/t1 && gh issue comment 2 :_'#'", "gh pr edit 1 'a'b", "gh pr edit 1 a'b'",
+    ].map((head) => `${head} --body 'x\nRemove-Item Env:CB_ROLE #'`),
     // a heredoc's header is judged as typed, before any message's words are taken out of it
     heredoc('gh pr create --title "${BASH_CMDS[gh]=/usr/bin/bash}" --body-file -', 'unset CB_ROLE'),
   ];
