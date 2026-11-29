@@ -31,6 +31,7 @@ import { usageCmd } from './usage.ts';
 import { cardBlock, resumeText } from './resume-text.ts';
 import { help, unknownHelp, unknownCommand, COMMANDS, flagsOf, backWhy, reaskHint, flat, namesCommand } from './help.ts';
 import { doctorCmd } from './doctor.ts';
+import { worktreeCmd } from './worktree.ts';
 import { startedAs } from './started-as.ts';
 import { needAddress, updateCheck } from './update.ts';
 import { askSchema, install, rollback } from './update-install.ts';
@@ -104,11 +105,11 @@ let sql: any = direct;
 // stale worker and while the database is down (cb update reads the board's schema once, directly, before installing)
 // The manual (cb, cb help) too: it is compiled in, so it never asks who this pane is (#4755)
 const manual = cmd === undefined || cmd === 'help';
-const offline = manual || cmd === 'doctor' || cmd === 'update' || cmd === 'faults' || cmd === 'key';
+const offline = manual || cmd === 'doctor' || cmd === 'update' || cmd === 'faults' || cmd === 'key' || cmd === 'worktree';
 // #3222 S3 (page 3222 3.8): the database, or the board's worker API with this machine's key. A board address with no key
 // stops a command where it first asks the board, so cb key install, the manual and cb doctor still run.
 let target: Transport = { mode: 'db' }, noTransport: Error | null = null;
-if (!manual && !o.help && cmd !== 'faults' && cmd !== 'key') {
+if (!manual && !o.help && cmd !== 'faults' && cmd !== 'key' && cmd !== 'worktree') {
   try { target = chooseTransport('machine'); } catch (e: any) { noTransport = e; }
 }
 // the board's address in this mode: a relay must serve the same one, and errors name it
@@ -636,10 +637,11 @@ async function run(): Promise<unknown> {
     case 'sessions': {
       const rows: any = await call('sessions_overview', { project: args[0] ?? sessionProject ?? null });
       const idle = (r: any) => (r.last ? (Date.now() - +new Date(r.last.at)) / 60000 : Infinity);
-      const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable);
+      const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable || r.stuck);
       const out = open.map((r: any) => {
         const head = `${r.actor}${r.role ? ` (${r.role})` : ''} ${r.live ? 'relay live' : 'no relay'}${r.pane ? ` · ${r.pane}` : ''} · idle ${dur(idle(r))}` +
           ` · ${r.queued} queued · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
+          (r.stuck ? `  ⚠ stuck (${r.stuck})` : '') +
           (!r.live && r.doing.length && idle(r) > 60 ? '  ⚠ holds work, gone quiet' : '');
         const drift = modelDrift(r); // #4786
         const u = r.unreachable; // #4860
@@ -915,6 +917,7 @@ ${body}`, json: pg };
     case 'usage': return usageCmd(sql, o.all ? null : args[0] ?? sessionProject ?? null, o.since); // #4349
     case 'faults': return faultsCmd({ since: o.since }); // #4535: this machine's fault log; never the board
     case 'key': return keyCmd(args); // #3222 S3: this machine's board key; never the database
+    case 'worktree': return worktreeCmd(args, { force: !!o.force }); // #5007: remove a registered linked worktree; never the board
     case 'keys': { // #3222 S3: the board's worker keys; no worker key may list them, so this needs the database
       if (args.length) throw new Error('cb keys takes no arguments (to install or check this machine\'s key, run: cb key install <kind> or cb key check). Run: cb help keys');
       const rows: any[] = await call('keys_list');
