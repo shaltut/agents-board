@@ -133,6 +133,50 @@ test('readStatus: idle and done are safe to close; working, blocked (a dialog), 
   assert.deepEqual(await codexAdapter.readStatus(seat(), null), { state: 'unknown', safeToClose: false });
 });
 
+test('#5008: readStatus recognises Codex provider refusal from captured screen text and ignores prose or later normal output', async () => {
+  const refusedScreens = [
+    // exact Codex TUI refusal banner (straight and typographic apostrophe)
+    "• Reviewing PR 248\n■ This content can't be shown.\n› Write tests for @filename\n  gpt-6.1-sol high · 82% left · ~/w/sq-board",
+    "■ This content can’t be shown because it may violate our usage policies.\n› ",
+    // repeated refusal on a plain follow-up ask in the poisoned conversation
+    "› Please check PR 251\n■ This content can't be shown.\n› \n  gpt-6.1-sol high · 95% left · ~/w/sq-board",
+    // bare column-0 or bullet-only refusal right above the prompt
+    "This content can't be shown\n› ",
+    "• This content can't be shown.\n› ",
+    // cybersecurity Daybreak refusal wrapped across lines under ■
+    "■ We've limited access to this content for safety reasons.\n  To work on cybersecurity tasks, apply for Daybreak.\n› ",
+    // usage policy prompt refusal
+    "■ Invalid prompt: your prompt was flagged as potentially violating our usage policy.\n› ",
+  ];
+  for (const screen of refusedScreens) {
+    for (const s of ['idle', 'done', 'blocked'] as const) {
+      assert.deepEqual(await codexAdapter.readStatus(seat(), { agent_status: s }, screen),
+        { state: 'refused', safeToClose: false, detail: 'provider refusal' }, `${s}: ${screen}`);
+    }
+    // while actively working a turn, stale screen text is not read as refused
+    assert.deepEqual(await codexAdapter.readStatus(seat(), { agent_status: 'working' }, screen),
+      { state: 'working', safeToClose: false }, `working: ${screen}`);
+  }
+  const normalScreens = [
+    // agent prose quoting the refusal words
+    "• Added detection for \"This content can't be shown\" and apply for Daybreak refusals.\n› ",
+    // earlier refusal followed by normal agent output
+    "■ This content can't be shown.\n• Actually the next turn worked fine.\n› ",
+    // quota stop or network error under ■ is not a provider refusal
+    "■ You’ve hit your usage limit. Try again in 2 hours.\n› ",
+    "■ stream disconnected before completion\n› ",
+    // refusal text only inside the input prompt after an unrelated error
+    "■ stream disconnected before completion\n› check apply for Daybreak\n",
+    // refusal buried more than 3 lines above the prompt
+    "■ This content can't be shown.\nline 1\nline 2\nline 3\nline 4\n› ",
+    '',
+  ];
+  for (const screen of normalScreens) {
+    assert.deepEqual(await codexAdapter.readStatus(seat(), { agent_status: 'idle' }, screen),
+      { state: 'idle', safeToClose: true }, `normal: ${JSON.stringify(screen)}`);
+  }
+});
+
 test('close: /exit through herdr agent prompt; failed without a name or on a non-zero exit', async () => {
   const { calls, run } = recorder();
   assert.equal(await codexAdapter.close(seat({ herdr: 'macbook' }), run), 'sent');

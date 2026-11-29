@@ -6,7 +6,7 @@ import { classifyAgentGet, realRun } from '../squad-up.ts';
 import type { Runner } from '../squad-up.ts';
 import { HANDLED_TOOLS } from '../../kit/guard/shim-codex.mjs';
 import type { AgentAdapter, AgentState, LaunchInput, QuotaSignal } from './types.ts';
-import { atBannerSpot } from './screen.ts';
+import { atBannerBlock, atBannerSpot } from './screen.ts';
 import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import { codexPreseed } from './trust.ts';
 import { join } from 'node:path';
@@ -35,6 +35,14 @@ const RATE = /exceeded retry limit, last status: 429|Automatically switched to [
 // #4787: the limit message as the CLI prints it: behind its error mark, or at the first column (indented with no mark
 // is a wrapped line of the agent's own answer)
 const BANNER = /^(?:[ \t]*■[ \t]*)?(?:You[’']ve hit your usage limit|Your workspace is out of credits|You hit your spend cap)/i;
+// #5008: OpenAI/Codex provider refusal: once one turn is refused, every later turn in that conversation is refused too
+// ("This content can't be shown", usage-policy flag, or the cybersecurity "apply for Daybreak" notice). Checked only at
+// the banner spot right above the input area so agent prose or an earlier turn's text is never mistaken for a refusal.
+const REFUSAL_LINE = /^(?:[ \t]*[■•●][ \t]*)?This content can[’']t be shown\b|^(?:[ \t]*■[ \t]*)?(?:Invalid prompt:[^\n]*(?:usage polic|limited access to this content)|We[’']ve limited access to this content)/i;
+const REFUSAL_ERROR = /^[ \t]*■[ \t]*/;
+const REFUSAL_BODY = /This content can[’']t be shown|violat(?:e|ing) our usage polic|limited access to this content|apply for Daybreak/i;
+const isCodexRefusal = (paneTail: string) =>
+  atBannerBlock(paneTail, (block) => REFUSAL_LINE.test(block) || (REFUSAL_ERROR.test(block) && REFUSAL_BODY.test(block)));
 const RETRY_IN = /try again in\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m)\b\s*,?\s*(?:and\s+)?)+)/i;
 const UNIT_SEC: Record<string, number> = { d: 86400, h: 3600, m: 60 };
 /** #4002: Codex opens its skill ($) or mention (@) popup while the last word starts with one, and the Enter that submits
@@ -112,9 +120,14 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
     },
 
     // herdr 0.9.5 reads Codex's terminal title for the state. A startup dialog (update, hooks review, trust) reads as blocked.
-    async readStatus(_seat, herdrAgent) {
+    // #5008: when paneTail is given and the turn is not running, a provider refusal at the bottom of the screen puts the
+    // conversation into a stuck 'refused' state (every later turn is refused too), never safe to close behind the lead's back.
+    async readStatus(_seat, herdrAgent, paneTail) {
       const s = herdrAgent?.agent_status ?? '';
       const state: AgentState = STATES.has(s) ? (s as AgentState) : 'unknown';
+      if (state !== 'working' && paneTail && isCodexRefusal(paneTail)) {
+        return { state: 'refused', safeToClose: false, detail: 'provider refusal' };
+      }
       return { state, safeToClose: state === 'idle' || state === 'done' };
     },
 

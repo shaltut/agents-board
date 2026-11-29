@@ -122,11 +122,13 @@ export async function tick(d: Deps): Promise<string[]> {
   for (const state of states) {
     d.signal?.throwIfAborted();
     try {
-      // before act: a start can take minutes. The switches it returns are carried out by act
-      const switches = await quotaStops(d, state, { status: herdrStatus, pane: herdrPane, down: herdrDown }, sightedBefore, startsLeft, out);
+      // before act: a start can take minutes. The switches it returns are carried out by act; tails carries the screens
+      // read so safeToCloseOf passes them to adapter.readStatus (#5008: a refused seat is not safe to close)
+      const tails = new Map<string, string>();
+      const switches = await quotaStops(d, state, { status: herdrStatus, pane: herdrPane, down: herdrDown }, sightedBefore, startsLeft, out, tails);
       if (!state.supervised && !state.winding_down) continue; // nothing below is for a squad the supervisor does not run
       const asRun = onBackups(state); // #4787: a seat on a backup is started, restored and restarted on it
-      const safeToClose = await safeToCloseOf(state, herdrStatus);
+      const safeToClose = await safeToCloseOf(state, herdrStatus, tails);
       // #3770: the names earlier saved versions of the squad generated (cb.squad_set's 'squad updated' events, the last
       // 20), read only when a live or holding session is one the squad does not want now (events has no project index)
       const pastSeats = mayBeLeaving(state, herdrLive)
@@ -168,13 +170,13 @@ const seatOf = (state: State, actor: string, agent: AgentAdapter['kind'], pane: 
   herdr: state.squad.machines[actor.split('@')[1] ?? '']?.herdr ?? null });
 
 // Whether each session may be closed now, by its own agent's adapter (#4002). An agent with no adapter yet: never.
-async function safeToCloseOf(state: State, herdrStatus: Record<string, string>): Promise<Record<string, boolean>> {
+async function safeToCloseOf(state: State, herdrStatus: Record<string, string>, tails?: Map<string, string>): Promise<Record<string, boolean>> {
   const safe: Record<string, boolean> = {};
   for (const s of state.sessions) {
     const hn = herdrName(s.actor);
     try {
       const a = getAdapter(s.agent ?? 'claude');
-      safe[s.actor] = (await a.readStatus(seatOf(state, s.actor, a.kind, s.pane, s.machine), Object.hasOwn(herdrStatus, hn) ? { agent_status: herdrStatus[hn] } : null)).safeToClose;
+      safe[s.actor] = (await a.readStatus(seatOf(state, s.actor, a.kind, s.pane, s.machine), Object.hasOwn(herdrStatus, hn) ? { agent_status: herdrStatus[hn] } : null, tails?.get(s.actor))).safeToClose;
     } catch { safe[s.actor] = false; }
   }
   return safe;
@@ -184,14 +186,16 @@ async function safeToCloseOf(state: State, herdrStatus: Record<string, string>):
 const READ_LINES = 40, TAIL_LINES = 15;
 export const paneTail = (text: string) => text.split(/\r?\n/).filter((l) => l.trim()).slice(-TAIL_LINES).join('\n');
 
-/** #4787: reads the screen of each seat that is not working and asks its agent's adapter whether a quota stopped it (a
- *  rate limit the CLI retries is no stop). A stop is put on the board once, until the seat acts there again, binds anew
- *  or is switched, and the lead is told; the digest carries it too. Where automatic backup is on (a supervised squad,
- *  never the lead), two checks in a row that see the banner in the same pane, with the stop standing on the board
- *  (nothing done there in between), make a switch, at most SWITCHES and no more than the tick has starts for; with no backup left that is said once
- *  instead. No pane text reaches the board. */
+/** #4787, #5008: reads the screen of each seat that is not working and asks its agent's adapter whether it is stuck on
+ *  a provider refusal (readStatus -> 'refused') or stopped by its quota (detectQuotaStop -> 'quota'; a rate limit the
+ *  CLI retries is no stop). Each stop is put on the board once, until the seat acts there again, binds anew or is
+ *  switched, and the lead is told; the digest and cb sessions carry it too. A provider refusal is never resent,
+ *  rephrased, switched or closed by the board: the lead moves any held card and restarts the seat fresh. Where
+ *  automatic backup is on (a supervised squad, never the lead), two checks in a row that see the quota banner in the
+ *  same pane, with the stop standing on the board (nothing done there in between), make a switch, at most SWITCHES and
+ *  no more than the tick has starts for; with no backup left that is said once instead. No pane text reaches the board. */
 async function quotaStops(d: Deps, state: State, herdr: { status: Record<string, string>; pane: Record<string, string>; down: Set<string> },
-  sightedBefore: Memory['sighted'], room: number, out: string[]) {
+  sightedBefore: Memory['sighted'], room: number, out: string[], tails?: Map<string, string>) {
   const switches: Switch[] = [];
   for (const s of quotaChecks(state, herdr.status, herdr.down)) {
     d.signal?.throwIfAborted();
@@ -202,10 +206,27 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
       const r = d.run(m, ['pane', 'read', pane, '--source', 'recent-unwrapped', '--lines', String(READ_LINES), '--format', 'text'], 15_000);
       if (r.status !== 0) throw new Error((r.error?.message || r.stderr || 'herdr failed').trim().slice(0, 200));
       const tail = paneTail(r.stdout ?? '');
-      const stop: QuotaSignal | null = a.detectQuotaStop(seatOf(state, s.actor, a.kind, pane, s.machine), { agent_status: herdr.status[hn] }, tail);
+      tails?.set(s.actor, tail);
+      const seatHandle = seatOf(state, s.actor, a.kind, pane, s.machine);
+      const herdrAgent = { agent_status: herdr.status[hn] };
+      const status = await a.readStatus(seatHandle, herdrAgent, tail);
+      const stop: QuotaSignal | null = a.detectQuotaStop(seatHandle, herdrAgent, tail);
       d.memory.unreadTold.delete(s.actor);
-      if (stop?.kind !== 'quota') continue;
       const lead = leadOf(state), isLead = s.role === 'lead' || s.actor === lead, toTell = isLead ? undefined : lead;
+      if (status.state === 'refused') {
+        if (s.refused_told) continue;
+        if (d.dryRun) { out.push(`would say ${s.actor} is stuck on a provider refusal`); continue; }
+        await call('supervise_log', { project: state.project, what: 'refused', session: s.actor, note: `herdr pane ${pane}` }, d.sql);
+        const where = `herdr pane ${pane}${m ? ` on ${m}` : ''}`;
+        out.push(`${s.actor} is stuck on a provider refusal (${where})${toTell ? '' : ': no other live lead to tell; it is on the board'}`);
+        if (!toTell) continue;
+        const cards = s.held_ids?.length
+          ? `It holds ${s.held_ids.map((id) => `#${id}`).join(', ')}.`
+          : s.holds ? `It holds ${s.holds} card(s).` : 'It holds no open cards.';
+        await tell(d, toTell, `supervisor: ${s.actor} is stuck on a provider refusal: ${where} shows that the provider refused a turn in this conversation (later turns are refused too). ${cards} Nothing was resent, rephrased, switched or closed: move any held card and restart the seat fresh.`, out);
+        continue;
+      }
+      if (stop?.kind !== 'quota') continue;
       const want = wantList(state.project, state.squad).find((w) => w.name === s.actor);
       // the seat that may be switched: the switch applies, and the words stand where the CLI prints its own limit message
       // (a seat whose own output quotes them is only told of)

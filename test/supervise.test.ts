@@ -1356,3 +1356,71 @@ test('#4969: a key revoked mid-tick ends cb supervise; a proxy 401 without x-cb-
     assert.equal(r.code, 0, r.out);
   } finally { proxy.close(); }
 });
+
+// ---- #5008: Codex provider refusal detection and lead notification (never resent, rephrased, switched or closed) ----
+test('#5008: a Codex seat stuck on a provider refusal is logged once, tells the lead with its held card, and never resends, switches or closes', async () => {
+  const { sql, sup } = await setup();
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, fallback: [HAIKU] } } })}, 'ahmed')`;
+  await sql`select cb.project_auto_backup('sv', true, 'ahmed')`;
+  await session(sql, 'orch@macbook', 'lead');
+  await session(sql, 'sv-B1@macbook', 'builder', { agent: 'codex', model: 'gpt-6.1-sol' });
+  const held = await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' });
+  const REFUSAL_SCREEN = "› Please review this PR\n■ This content can't be shown.\n› \n  gpt-6.1-sol high · 95% left · ~/w/sq-board";
+  const h = fakeHerdr({ read: onPane('w1:p9', REFUSAL_SCREEN) });
+  h.live.set('orch-macbook', 'w1:p1');
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  process.env.CB_MCP_GATE_OK = 'codex';
+  try {
+    // dry run says what it would say and writes nothing
+    const dry = await tick(deps(sup, h.run, { dryRun: true }));
+    assert.ok(dry.includes('would say sv-B1@macbook is stuck on a provider refusal'), dry.join('\n'));
+    assert.equal((await tells(sql)).length, 0);
+    assert.equal((await events(sql, 'refused')).length, 0);
+
+    // real ticks (twice, even with auto_backup on): logged once, told once with card id, never switched/closed/prompted
+    const d = deps(sup, h.run);
+    await tick(d);
+    await tick(d);
+    const ev = await events(sql, 'refused');
+    assert.equal(ev.length, 1);
+    assert.deepEqual([ev[0].data.session, ev[0].data.note], ['sv-B1@macbook', 'herdr pane w1:p9']);
+    const told = await tells(sql);
+    assert.equal(told.length, 1, JSON.stringify(told));
+    assert.match(told[0].summary, /sv-B1@macbook is stuck on a provider refusal/);
+    assert.ok(told[0].summary.includes(`#${held}`), told[0].summary);
+    assert.match(told[0].summary, /Nothing was resent, rephrased, switched or closed/);
+    assert.ok(!told[0].summary.includes("This content can't be shown"), 'pane text never reaches the board');
+    // no prompt, no /exit, no switch, no start
+    assert.deepEqual(prompts(h.calls), []);
+    assert.deepEqual(exits(h.calls), []);
+    assert.equal(starts(h.calls).length, 0);
+    assert.equal((await events(sql, 'switch')).length, 0);
+    assert.equal((await events(sql, 'quota')).length, 0);
+    // sessions_overview shows the seat as stuck
+    const row = (await sql`select cb.sessions_overview('sv') as r`)[0].r.find((x: any) => x.actor === 'sv-B1@macbook');
+    assert.equal(row.stuck, 'provider refusal');
+  } finally { delete process.env.CB_MCP_GATE_OK; }
+});
+
+test('#5008: a refused Codex seat holding no cards is not idle-closed and reports no open cards; fresh restart allows a later report', async () => {
+  const { sql, sup } = await setup();
+  await session(sql, 'orch@macbook', 'lead');
+  await session(sql, 'sv-B1@macbook', 'builder', { agent: 'codex', model: 'gpt-6.1-sol', startedMin: 30 });
+  const REFUSAL_SCREEN = "■ This content can’t be shown.\n› ";
+  const h = fakeHerdr({ read: onPane('w1:p9', REFUSAL_SCREEN) });
+  h.live.set('orch-macbook', 'w1:p1');
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  process.env.CB_MCP_GATE_OK = 'codex';
+  try {
+    await tick(deps(sup, h.run));
+    assert.deepEqual(exits(h.calls), [], 'refused seat has safeToClose: false, so idle close does not close it');
+    const told1 = await tells(sql);
+    assert.equal(told1.length, 1);
+    assert.match(told1[0].summary, /holds no open cards/);
+    // restart fresh: started_at moves forward, so a new refusal is reported again
+    await sql`update cb.sessions set started_at = clock_timestamp() where actor = 'sv-B1@macbook'`;
+    await tick(deps(sup, h.run));
+    assert.equal((await tells(sql)).length, 2);
+    assert.equal((await events(sql, 'refused')).length, 2);
+  } finally { delete process.env.CB_MCP_GATE_OK; }
+});
