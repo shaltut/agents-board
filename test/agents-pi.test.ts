@@ -57,7 +57,7 @@ test('buildLaunch: exact argv, no-prompt + offline env, Claude-only env stripped
   }));
   assert.equal(spec.kind, 'pi');
   assert.deepEqual(spec.args, [
-    '-ne', '--no-mcp',
+    '--no-mcp',
     '-e', PI_EXTENSION_PATH,
     '--no-approve', '--no-skills', '--no-prompt-templates',
     '--tools', PI_TOOLS,
@@ -65,6 +65,8 @@ test('buildLaunch: exact argv, no-prompt + offline env, Claude-only env stripped
     '--model', 'anthropic/claude-sonnet-4-5',
     '--thinking', 'high',
   ]);
+  assert.ok(!spec.args.includes('-ne') && !spec.args.includes('--no-extensions'), 'no -ne so global extensions (key rotation, Q3277) load');
+  assert.equal('PI_CODING_AGENT_DIR' in spec.env, false, 'production launch uses the owner\'s default ~/.pi/agent (Q3277)');
   assert.deepEqual(spec.env, {
     ...NO_PROMPT_ENV,
     CB_ROLE: 'builder',
@@ -104,9 +106,9 @@ test('effort checks: off through max accepted, anything else rejected by name', 
   }
 });
 
-test('mcpOff: -ne and --no-mcp turn MCP off per run, so mcpGate is null', () => {
+test('mcpOff: --no-mcp turns built-in MCP off per run, so mcpGate is null (global extensions stay on per Q3277)', () => {
   const m = piAdapter.mcpOff('C:/w/board');
-  assert.deepEqual([m.args, m.env, piAdapter.mcpGate], [['-ne', '--no-mcp'], {}, null]);
+  assert.deepEqual([m.args, m.env, piAdapter.mcpGate], [['--no-mcp'], {}, null]);
   assert.ok(m.note.length > 10);
 });
 
@@ -192,12 +194,24 @@ function piWorld(t: { after: (fn: () => void) => void }) {
   return { root, kit, home, guard, piAgent, ws, installedShim, installedExt, env, okVersion };
 }
 
-test('piRefusal: passes only when guard extension, shim, core, version and settings all check out; fails closed by name otherwise', (t) => {
+test('piRefusal: passes only when guard extension, shim, core, version, project folder and settings all check out; fails closed by name otherwise', (t) => {
   const w = piWorld(t);
-  const check = (o: { env?: NodeJS.ProcessEnv; probeVersion?: () => { ok: true; version: string } | { ok: false; error: string } } = {}) =>
-    piRefusal(o.env ?? w.env, w.home, process.platform, { kit: w.kit, probeVersion: o.probeVersion ?? w.okVersion });
+  const check = (o: { env?: NodeJS.ProcessEnv; cwd?: string; probeVersion?: () => { ok: true; version: string } | { ok: false; error: string } } = {}) =>
+    piRefusal(o.env ?? w.env, o.cwd ?? w.ws, w.home, process.platform, { kit: w.kit, probeVersion: o.probeVersion ?? w.okVersion });
 
   assert.equal(check(), null, 'valid installed guard + version + clean settings passes');
+
+  // project-local .pi files in the seat folder are refused (untrusted code from a branch)
+  const localPi = join(w.ws, '.pi');
+  mkdirSync(localPi, { recursive: true });
+  for (const name of ['extensions', 'packages', 'settings.json', 'mcp.json']) {
+    const p = join(localPi, name);
+    if (name.endsWith('.json')) writeFileSync(p, '{}'); else mkdirSync(p);
+    assert.match(check() ?? '', new RegExp(`project-local Pi files \\(\\.pi/${name.replace('.', '\\.')}\\)`), name);
+    rmSync(p, { recursive: true, force: true });
+  }
+  assert.equal(check(), null, 'empty .pi dir without extensions/packages/settings/mcp passes');
+  rmSync(localPi, { recursive: true, force: true });
 
   // wrong Pi version or missing binary
   assert.match(check({ probeVersion: () => ({ ok: true, version: '1.8.0' }) }) ?? '', /1\.8\.0.*1\.7\.0/);
@@ -268,7 +282,7 @@ test('squad-up: launchFor and startOne launch a Pi seat with herdr --kind pi, --
   const start = calls.find((c) => c[0] === 'agent' && c[1] === 'start')!;
   assert.equal(start[start.indexOf('--kind') + 1], 'pi');
   const afterDash = start.slice(start.indexOf('--') + 1);
-  assert.ok(afterDash.includes('-ne') && afterDash.includes('--no-mcp') && afterDash.includes('-e') && afterDash.includes('--thinking'));
+  assert.ok(!afterDash.includes('-ne') && afterDash.includes('--no-mcp') && afterDash.includes('-e') && afterDash.includes('--thinking'));
 });
 
 test('cb models: LIST_ARGS and parseModels parse pi --list-models table and thinking column', () => {
@@ -292,9 +306,10 @@ test('cb models: LIST_ARGS and parseModels parse pi --list-models table and thin
 test('cb doctor: launchFlags for pi match Pi 1.7.0 --help', () => {
   const lf = launchFlags('pi', 'C:/board', 'C:/w');
   assert.equal(lf.error, undefined);
-  for (const f of ['-ne', '--no-mcp', '-e', '--no-approve', '--no-skills', '--no-prompt-templates', '--tools', '--session-dir', '--model', '--thinking']) {
+  for (const f of ['--no-mcp', '-e', '--no-approve', '--no-skills', '--no-prompt-templates', '--tools', '--session-dir', '--model', '--thinking']) {
     assert.ok(lf.flags.includes(f), f);
   }
+  assert.ok(!lf.flags.includes('-ne'));
   const help = [
     '  --model <pattern>              Model pattern or ID',
     '  --session-dir <dir>            Directory for session storage',

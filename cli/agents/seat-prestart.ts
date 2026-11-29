@@ -18,7 +18,7 @@
 // --dangerously-bypass-hook-trust, so the installed hook always runs. Names only ever appear in a reason, never a value.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -185,10 +185,12 @@ function defaultPiVersion(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): { 
 }
 
 /** #4964: a Pi seat refuses to start unless this board's Pi guard (pi-extension.js, shim-pi.mjs, core.mjs) is installed
- *  and matches byte for byte, the pinned Pi version is installed, and Pi's settings.json sets neither shellCommandPrefix
- *  nor shellPath (Pi applies those after the guard judges a command). Fail closed by name. */
+ *  and matches byte for byte, the seat folder holds no project-local Pi extensions, packages or settings (untrusted code
+ *  from a branch), Pi's global settings.json sets neither shellCommandPrefix nor shellPath (Pi applies those after the
+ *  guard judges a command), and the pinned Pi version is installed. Fail closed by name. */
 export function piRefusal(
   env: NodeJS.ProcessEnv,
+  cwd: string,
   home: string,
   platform: NodeJS.Platform,
   o: { kit?: string; probeVersion?: PiVersionProbe } = {},
@@ -216,6 +218,12 @@ export function piRefusal(
   });
   if (!nodesOk || !shimsOk) {
     return 'the installed Pi guard extension does not run this board\'s kit/guard/shim-pi.mjs (the same bytes, with its core.mjs) through an absolute node: reinstall the guard (node kit/guard/install.mjs --agents pi)';
+  }
+  const localPi = join(cwd, '.pi');
+  for (const name of ['extensions', 'packages', 'settings.json', 'mcp.json']) {
+    if (lstatSync(join(localPi, name), { throwIfNoEntry: false })) {
+      return `the seat folder holds project-local Pi files (.pi/${name}): refusing to start a Pi seat with untrusted project-local Pi extensions, packages or settings`;
+    }
   }
   const piDir = env.PI_CODING_AGENT_DIR || join(home, '.pi', 'agent');
   const settingsText = read(join(piDir, 'settings.json'));
@@ -271,7 +279,7 @@ export function seatRefusal(agent: string, machine: string, pane: string, env: N
     if (readOpencodeEndpoint(machine, pane)?.password !== env.OPENCODE_SERVER_PASSWORD) return 'the OpenCode endpoint file does not hold the pane\'s password';
     return opencodePluginRefusal(env, home, platform);
   }
-  if (agent === 'pi') return piRefusal(env, home, platform);
+  if (agent === 'pi') return piRefusal(env, cwd, home, platform);
   return `no prestart rule for agent "${agent}"`;
 }
 

@@ -1,7 +1,10 @@
 // The Pi coding agent CLI (`pi`, @earendil-works/pi-coding-agent) adapter (#4964). Pure: no database, no files.
 // Delivery and liveness go through herdr (`herdr agent prompt` / `herdr agent get`), like Codex and agy; the board's
-// guard extension (~/.claude-board/guard/pi-extension.js, slice 1) is the fence, loaded via `-ne -e`.
-// Per Ahmed Q3272: no provider allowlist and no key handling by the board; Pi signs in its own way.
+// guard extension (~/.claude-board/guard/pi-extension.js, slice 1) is the fence, loaded via `-e`.
+// Per Ahmed Q3272 + Q3277: production Pi seats use the owner's Pi setup (default ~/.pi/agent — no PI_CODING_AGENT_DIR set
+// by buildLaunch, and no -ne so the owner's global extensions like key rotation load); project-local .pi files are refused
+// both by --no-approve and by seat-prestart.ts. Verified in Pi 1.7.0 dist/core/extensions/runner.js (emitToolCall) and live:
+// -e extensions load first, any tool_call { block: true } short-circuits and wins, and a later extension cannot undo it.
 import { join } from 'node:path';
 import { classifyAgentGet, realRun, type Runner } from '../squad-up.ts';
 import { checkedEffort } from './effort.ts';
@@ -38,8 +41,9 @@ export function createPiAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): Ag
     relayStart: 'pane-prestart',
 
     // `herdr agent start <name> --kind pi --pane <pane> -- <args>`.
-    // `-ne --no-mcp` disables extension discovery and built-in MCP; `-e` loads only the installed cb guard extension;
-    // `--no-approve` ignores project-local .pi settings/extensions/MCP; `--session-dir` keeps transcripts outside the repo.
+    // `--no-mcp` disables Pi's built-in MCP extension; `-e` loads the installed cb guard extension first (no `-ne`, so
+    // the owner's global extensions such as key rotation still load per Q3277); `--no-approve` ignores project-local .pi
+    // files (and seat-prestart refuses a seat folder holding them); `--session-dir` keeps transcripts outside the repo.
     buildLaunch(l: LaunchInput) {
       checkPiModel(l.model);
       const effort = checkedEffort('pi', l.name, l.effort);
@@ -99,7 +103,7 @@ export function createPiAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): Ag
         targetPath: PI_EXTENSION_PATH,
         shimFile: `${trimSlash(boardDir)}/kit/guard/shim-pi.mjs`,
         matchers: { win32: '.*', darwin: '.*', linux: '.*' },
-        notes: 'Pi extension installed under ~/.claude-board/guard/pi-extension.js (loaded via -ne -e); intercepts every tool_call through shim-pi.mjs (fail closed on unknown tools or errors) and blocks user_bash (! shell lines)',
+        notes: 'Pi extension installed under ~/.claude-board/guard/pi-extension.js (loaded first via -e); intercepts every tool_call through shim-pi.mjs (fail closed on unknown tools or errors; any block short-circuits) and blocks user_bash (! shell lines)',
       };
     },
 
@@ -127,13 +131,13 @@ export function createPiAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): Ag
       return { toolName: 'none', mechanism: 'hook', target: 'kit/guard/shim-pi.mjs' };
     },
 
-    // `-ne` and `--no-mcp` turn off extension discovery and built-in MCP support for this run: no CB_MCP_GATE_OK step.
+    // `--no-mcp` disables Pi's built-in MCP extension (disabledBuiltinExtensions: ["mcp"]) for this run: no CB_MCP_GATE_OK step.
     mcpGate: null,
     mcpOff() {
       return {
-        args: ['-ne', '--no-mcp'],
+        args: ['--no-mcp'],
         env: {},
-        note: '-ne (--no-extensions) and --no-mcp disable extension discovery and built-in MCP support for this run; no MCP server connects',
+        note: '--no-mcp disables Pi\'s built-in MCP extension for this run; global user extensions stay loaded per Q3277 (shim-pi still blocks any unrecognized/MCP tool)',
       };
     },
   };
