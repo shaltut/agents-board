@@ -18,6 +18,8 @@ begin
 end $$;
 -- Guest passwords (bcrypt). Qualified as public.crypt / public.gen_salt wherever used.
 create extension if not exists pgcrypto with schema public;
+-- #4873: trigram indexes for card search's substring match. In the same contrib package as pgcrypto, and trusted too.
+create extension if not exists pg_trgm with schema public;
 
 create table if not exists cb.projects (
   slug       text primary key,
@@ -319,6 +321,16 @@ create index if not exists events_task on cb.events (task_id);
 -- #4940: the messages to one seat since a time (cb._unreachable's waiting count, once per actor in cb.sessions_overview;
 -- the inbox's own list). Without it each count read every event of the last day: the overview went from 0.12 s to 0.9 s.
 create index if not exists events_message_to on cb.events ((data ->> 'to'), at) where kind = 'message';
+-- #4873: card search (cb.task_find). Without these each search parsed every card, and with notes every note: 0.6-2.2 s on
+-- the live board. One index for the full-text match and one for the substring match, on each table. The expressions and
+-- the kinds must stay written as task_find writes them, or the planner reads the whole table again.
+-- fastupdate off: with a pending list (GIN's default) the planner prices these indexes by the pages that wait in it, and
+-- parsed every card instead (seen on 5,000 cards: 466 ms). The price: a card's update writes its index entries at once
+-- (a dev PC, 1,100-character bodies: 1.4 ms with the pending list, 7.9 ms without).
+create index if not exists tasks_find_words on cb.tasks using gin (to_tsvector('english', title || ' ' || body)) with (fastupdate = off);
+create index if not exists tasks_find_text on cb.tasks using gin (title public.gin_trgm_ops, body public.gin_trgm_ops) with (fastupdate = off);
+create index if not exists events_find_words on cb.events using gin (to_tsvector('english', summary)) with (fastupdate = off) where kind in ('note', 'done');
+create index if not exists events_find_text on cb.events using gin (summary public.gin_trgm_ops) with (fastupdate = off) where kind in ('note', 'done');
 create index if not exists questions_status on cb.questions (status);
 
 -- ===========================================================================
@@ -7133,21 +7145,32 @@ drop function if exists cb.task_find cascade;
 -- substring match for words full text drops, as cb.mem_find), and with notes the card's notes (cb log, cb done) too.
 -- Open cards first, then cancelled and done; newest first within each. No project = every project. Every status counts:
 -- a cancelled card is often the duplicate. total counts past the cap (lim; null = no cap).
-create function cb.task_find(q text, project text default null, notes boolean default false, lim int default 20) returns jsonb language plpgsql stable as $$
+create function cb.task_find(q text, project text default null, notes boolean default false, lim int default 20) returns jsonb language plpgsql stable
+-- #4873: planned for the words asked each time. After five calls on one connection Postgres may keep a plan made for
+-- any words, which parses every card again (seen: 2 rows found in 468 ms). Planning one costs about a millisecond.
+set plan_cache_mode = force_custom_plan as $$
 #variable_conflict use_variable
 declare s text := trim(coalesce(q, '')); p text := cb.read_project(project); tq tsquery; pat text;
 begin
   if s = '' then raise exception 'what to look for is required: cb search <project> "<words>"'; end if;
   tq := websearch_to_tsquery('english', s);
   pat := '%' || replace(replace(replace(s, '\', '\\'), '%', '\%'), '_', '\_') || '%';
-  return (with hit as (
+  -- #4873: each table is searched on its own, so its indexes answer the whole OR. One OR over both (a card's words, or an
+  -- exists over its notes) is served by no index. The substring matches come first: a row they match is not parsed again.
+  -- The project is asked in both branches: for words no index can narrow (two letters), a small project is then read
+  -- through its own cards and their notes, as before. The card's project counts, not the note's (cards can move).
+  return (with found as (
+    select t.id from cb.tasks t
+     where (p is null or t.project = p)
+       and (t.title ilike pat or t.body ilike pat or to_tsvector('english', t.title || ' ' || t.body) @@ tq)
+    union
+    select e.task_id from cb.events e join cb.tasks t on t.id = e.task_id
+     where coalesce(notes, false) and (p is null or t.project = p)
+       and e.kind in ('note', 'done') and (e.summary ilike pat or to_tsvector('english', e.summary) @@ tq)
+  ), hit as (
     select t.id, t.project, t.status, t.stage, t.priority, t.type, t.assignee, t.title,
            row_number() over (order by t.status in ('done', 'cancelled'), t.id desc) as n
-      from cb.tasks t
-     where (p is null or t.project = p)
-       and (to_tsvector('english', t.title || ' ' || t.body) @@ tq or t.title ilike pat or t.body ilike pat
-            or (coalesce(notes, false) and exists (select 1 from cb.events e where e.task_id = t.id and e.kind in ('note', 'done')
-                                                     and (e.summary ilike pat or to_tsvector('english', e.summary) @@ tq)))))
+      from found f join cb.tasks t on t.id = f.id)
   select jsonb_build_object('total', (select count(*) from hit),
     'cards', coalesce((select jsonb_agg(to_jsonb(h) - 'n' order by h.n) from hit h where lim is null or h.n <= lim), '[]')));
 end $$;
