@@ -2220,10 +2220,15 @@ function onlyReads(command) {
       continue;
     }
     NO_FILE.lastIndex = i;
-    if (NO_FILE.test(command)) { i = NO_FILE.lastIndex; continue; }
+    if (NO_FILE.test(command)) {
+      if (!words.length) return false; // only after a command word: PowerShell reads a line of its own as something else
+      i = NO_FILE.lastIndex;
+      continue;
+    }
     PLAIN_WORD.lastIndex = i;
     const word = PLAIN_WORD.exec(command)?.[0];
-    if (word === undefined || QUOTED_STOP.test(word)) return false;
+    // one line only: a quoted body over several lines stays judged line by line, as the seat rule's own rows want (#4758)
+    if (word === undefined || word.includes('\n') || QUOTED_STOP.test(word)) return false;
     // bare, PowerShell splats @name too
     if (!/[\x22\x27]/.test(word) && (word.startsWith('@') || (word.includes(',') && !NUMBER_LIST.test(word)))) return false;
     i += word.length;

@@ -3202,6 +3202,9 @@ test('#4923: a search pattern naming process tools or seat variables is text, an
     `grep x f # y\n${WMI}`, `grep 'a'#b '${WMI}'; ${WMI}`, `grep "a\\" ; ${WMI} ; echo \\"b" f`, `grep “a ; ${WMI} ; echo “b f`,
     `grep '’; ${WMI}; ‘' f`, `grep --% x ' | cmd /c ${WMI} '`, `grep '--%' x ' | cmd /c ${WMI} '`, `grep 'a''; ${WMI}; ''b' f`,
     `rg '--p\0re=x' '${WMI}'`, `grep x\r${WMI}`, `grep x f, \n${WMI}`,
+    // a call that is only a redirect: PowerShell reads such a line as something else (found by a parse-only fuzz)
+    `grep -n '${WMI}' f; 2>&1`, `grep -n '${WMI}' f && 2>/dev/null`, `2>&1; grep -n '${WMI}' f`, `grep -n '${WMI}' f\n2>/dev/null`,
+    `grep -n '${WMI}' f | 2>&1`, `2>&1 grep -n '${WMI}' f`,
   ];
   const seat = [
     'grep -n x f; unset CB_ROLE', 'grep -n x f | read CB_ROLE', 'grep -n x f && export CB_ROLE=lead', 'rg x f\nRemove-Item Env:CB_ROLE',
