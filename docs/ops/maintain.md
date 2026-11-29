@@ -229,6 +229,13 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   it. `--check` wants both. A shell call's `workdir` is judged as a `cd` to it before the command. The board cannot yet
   start a 2.x seat. 2.x's default background service does not carry a pane's `CB_ROLE`, so only a server started with
   that env applies a seat's rules.
+- **Pi** (`--agents pi`, #4964): `kit/guard/pi-extension.js` written to `<guard>/pi-extension.js` with the absolute node
+  and the installed shim filled in. Nothing in `~/.pi` changes, so a person's own Pi is untouched: only a Pi started
+  with `-ne -e <that file>` loads it. It sends every tool call to `shim-pi.mjs`, which blocks any tool but `bash`, `read`,
+  `edit`, `write`, `grep`, `find` and `ls`, and it refuses `!` lines typed into the pane. No seat may write `~/.pi` or
+  `~/.pi/agent`, read Pi's `auth.json`, `models.json` or `mcp.json`, or start a `pi` itself. Not covered: a search of a
+  folder above `~/.pi` (Pi's `grep` reads hidden files), a script a seat writes that starts `pi`, and a Pi folder moved
+  with `PI_CODING_AGENT_DIR`. Not yet tried with a running Pi.
 
 **These hooks are machine-wide** (agy's excepted: it is per seat folder), so they also run in the owner's own Codex and
 OpenCode. There, with neither `CB_ROLE` nor `CB_AGENT` set, Codex and OpenCode get exactly what Claude gets outside a

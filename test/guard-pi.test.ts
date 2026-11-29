@@ -3,11 +3,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parsePiInput, piPath, runPiShim } from '../kit/guard/shim-pi.mjs';
+import { evaluate } from '../kit/guard/core.mjs';
+import { checkAgentWiring, installGuard, wireAgents } from '../kit/guard/install.mjs';
 
 const SHIM = fileURLToPath(new URL('../kit/guard/shim-pi.mjs', import.meta.url));
 const EXTENSION = fileURLToPath(new URL('../kit/guard/pi-extension.js', import.meta.url));
@@ -169,6 +171,196 @@ test('the extension sends every tool call to the shim, and anything but {} or a 
     for (const [k, v] of saved) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- the core rules Pi brings: its own folder in the home folder, and a Pi started by a seat ----
+// Every command below is only asked of evaluate(), never run.
+const judge = (command: string, role: string | null = 'builder') => evaluate({ tool: 'shell', command, role }) as { allow: boolean; reason?: string };
+const refused = (rows: string[], why: RegExp, role = 'builder') => {
+  for (const c of rows) {
+    const v = judge(c, role);
+    assert.equal(v.allow, false, `must refuse: ${c}`);
+    assert.match(v.reason ?? '', why, c);
+  }
+};
+const passes = (rows: string[], role: string | null = 'builder') => {
+  for (const c of rows) assert.deepEqual(judge(c, role), { allow: true }, `must allow: ${c}`);
+};
+
+test('the Pi folder in the home folder is fenced: no seat writes, moves or removes it', () => {
+  refused([
+    'echo {} > ~/.pi/agent/settings.json',
+    'echo x >> $HOME/.pi/agent/AGENTS.md',
+    'cp x.ts ~/.pi/agent/extensions/x.ts',
+    'rm -rf ~/.pi',
+    'rm -rf ~/.pi/',
+    'mv ~/.pi/agent /tmp/a',
+    'mv ~/PI~1/agent /tmp/a',
+    'cd ~/.pi/agent && rm settings.json',
+    'cd ~/.pi && rm -r agent',
+    'echo {} > ~/.p""i/agent/settings.json',
+    'echo {} > ~/.pi/./agent/settings.json',
+    String.raw`Set-Content $env:USERPROFILE\.pi\agent\settings.json "{}"`,
+    'echo x > /c/Users/someone/.pi/agent/settings.json',
+    'echo x > /home/someone/.pi/agent/settings.json',
+  ], /the fence/);
+  passes([
+    'cat ~/.pi/agent/settings.json',
+    'ls ~/.pi/agent',
+    'echo x > ~/.pi/notes.txt',
+    'echo x > ~/.pi/agentx/a',
+    'echo x > .pi/settings.json',
+    'cp a.txt ~/.pip/a.txt',
+    'rm -rf build/api.pi',
+  ]);
+  for (const tool of ['write', 'edit']) {
+    for (const path of ['~/.pi/agent/settings.json', '@~/.pi/agent/extensions/x.ts', '~/.pi', '~/.pi/./agent/AGENTS.md']) {
+      blocked(call(tool, { path, content: 'x', edits: [] }), /the fence/, `${tool} ${path}`);
+    }
+    blocked(call(tool, { path: '.pi/agent/settings.json', content: 'x', edits: [] }, 'builder', homedir()), /the fence/, `${tool} from home`);
+  }
+  allowed(call('write', { path: '.pi/settings.json', content: '{}' }), 'a repo folder of that name');
+});
+
+test('the Pi files that hold keys are secret files', () => {
+  refused([
+    'cat ~/.pi/agent/auth.json',
+    'cat "$HOME/.pi/agent/models.json"',
+    String.raw`type C:\Users\someone\.pi\agent\mcp.json`,
+    'cp ~/.pi/agent/auth.json /tmp/a',
+    'jq . < ~/.pi/agent/auth.json',
+    'cat ~/.pi/agent/*',
+    'cat ~/.pi/agent/auth*',
+    'head ~/.pi/agent/*.json',
+    'cat ~/.pi/agent/au""th.json',
+  ], /secret files/);
+  passes(['cat ~/.pi/agent/settings.json', 'cat src/models.json', 'cat auth.json.md', 'cat ~/.pi/agent/sessions/a.jsonl', 'rg -n models.json docs']);
+  for (const path of ['~/.pi/agent/auth.json', '@~/.pi/agent/models.json', '~/.pi/agent/mcp.json', pathToFileURL(join(homedir(), '.pi', 'agent', 'auth.json')).href]) {
+    blocked(call('read', { path }), /secret files/, path);
+  }
+  blocked(call('read', { path: '.pi/agent/auth.json' }, 'builder', homedir()), /secret files/, 'relative from home');
+  blocked(call('read', { path: 'auth.json' }, 'builder', join(homedir(), '.pi', 'agent')), /secret files/, 'relative from the folder');
+  // Pi's grep reads hidden files under the folder it searches
+  for (const path of ['~/.pi', '~/.pi/', '~/.pi/agent', '@~/.pi/agent/']) blocked(call('grep', { pattern: 'sk', path }), /secret files/, `grep ${path}`);
+  blocked(call('grep', { pattern: 'sk' }, 'builder', join(homedir(), '.pi', 'agent')), /secret files/, 'grep of the cwd');
+  blocked(call('grep', { pattern: 'sk', path: '.' }, 'reviewer', join(homedir(), '.pi')), /secret files/, 'grep of .');
+  allowed(call('ls', { path: '~/.pi/agent' }), 'names only');
+  allowed(call('read', { path: '~/.pi/agent/settings.json' }), 'settings');
+  allowed(call('read', { path: 'models.json' }), 'a repo file of that name');
+  allowed(call('grep', { pattern: 'x', path: 'src/.pi' }), 'a repo folder of that name');
+});
+
+// a Pi a seat starts has no guard extension, whatever it is asked to do; this covers the auth commands that print a key
+test('no seat starts a Pi', () => {
+  const rows = [
+    'pi',
+    'pi -p "say hi"',
+    'pi auth print-api-key --provider anthropic',
+    'pi auth print-bearer-token --provider openai-codex',
+    'pi auth check --provider anthropic --credentials',
+    'cd /tmp && pi --continue',
+    'ls; pi',
+    'ls\npi -p x',
+    'FOO=1 pi -p x',
+    'env pi -p x',
+    'timeout 30 pi -p x',
+    'nice -n 5 pi',
+    'ls | xargs pi -p',
+    'if true; then pi; fi',
+    'bash -c "pi -p x"',
+    'bash -c pi',
+    'pwsh -NoProfile -Command "pi -p x"',
+    'cmd /c pi',
+    '& pi.cmd -p x',
+    'iex "pi -p x"',
+    'Start-Process pi',
+    'Start-Process -FilePath pi.cmd',
+    '/usr/local/bin/pi -p x',
+    String.raw`C:\Users\someone\AppData\Roaming\npm\pi.cmd -p x`,
+    String.raw`& "C:\Program Files\nodejs\pi.ps1"`,
+    'PI.EXE -p x',
+    'p""i -p x',
+    'echo $(pi -p x)',
+    'x=$(pi -p x)',
+    'npx pi',
+    'bunx pi -p x',
+    'pnpm exec pi',
+    'npx @earendil-works/pi-coding-agent',
+    'npx -y @earendil-works/pi-coding-agent@1.7.0 -p x',
+    'pnpm dlx @earendil-works/pi-coding-agent',
+    'npm exec @earendil-works/pi-coding-agent -- -p x',
+    'node node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js -p x',
+    String.raw`node "C:\tools\node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js"`,
+    'bun /opt/x/pi-coding-agent/dist/bundle/rpc-entry.js',
+    "bash <<'EOF'\npi -p x\nEOF",
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) refused(rows, /starts? a Pi/, role);
+  // with no role there are the dangerous-command rules only: a person's own session
+  passes(['pi -p hi', 'pi auth check --provider x --credentials'], null);
+});
+
+test('the word pi in text, a path or another command is not a Pi start', () => {
+  passes([
+    'echo pi',
+    'grep -rn pi docs',
+    'rg -n "pi -p" test',
+    'git log --grep pi --oneline',
+    'git commit -m "pi: add the guard"',
+    'cb log 4964 "pi seats: a seat never runs pi -p"',
+    'cb tell someone "pi is done"',
+    'which pi',
+    'command -v pi',
+    'where pi',
+    'Get-Command pi',
+    'ls ~/work/pi',
+    'cd pi && ls',
+    'cat docs/pi.md',
+    'node --test test/guard-pi.test.ts',
+    'node cli/agents/pi.ts --help',
+    'for pi in 1 2; do echo $pi; done',
+    'npm view @earendil-works/pi-coding-agent version',
+    'npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.7.0',
+    'cat node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js',
+    'npm run pi',
+    "python3 - <<'EOF'\nimport math\npi = math.pi\nprint(pi)\nEOF",
+    '# pi seats\nls',
+  ]);
+});
+
+test('a long command of words that name Pi is judged in time', () => {
+  for (const c of [`env ${'-x pi '.repeat(20000)}`, `echo ${'pi '.repeat(40000)}`, `${'A=1 '.repeat(40000)}ls pi`, `ls ${'~/.pi/agent/au'.repeat(5000)}`]) {
+    const t = process.hrtime.bigint();
+    judge(c);
+    const ms = Number(process.hrtime.bigint() - t) / 1e6;
+    assert.ok(ms < 5000, `${ms.toFixed(0)} ms for ${c.slice(0, 30)}`);
+  }
+});
+
+// ---- the installer ----
+test('--agents pi installs the shim and writes the extension beside it, and the check sees a changed one', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'cb-pi-install-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home'), target = join(home, '.claude-board', 'guard'), extension = join(target, 'pi-extension.js');
+  const src = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+  const g = installGuard(src, target, { agents: ['pi'] }) as { ok: boolean; failures: string[] };
+  assert.ok(g.ok, g.failures.join('\n'));
+  assert.ok(existsSync(join(target, 'shim-pi.mjs')));
+  const wire = () => wireAgents(target, { agents: ['pi'], env: {}, home }) as { ok: boolean; changed: string[]; problems: string[] };
+  const check = () => checkAgentWiring(target, { agents: ['pi'], env: {}, home }) as { ok: boolean; problems: string[]; probes: number };
+  assert.equal(check().ok, false, 'no extension yet');
+  const first = wire();
+  assert.ok(first.ok, first.problems.join('\n'));
+  assert.deepEqual(first.changed, [extension]);
+  const text = readFileSync(extension, 'utf8');
+  assert.ok(text.includes(JSON.stringify(join(target, 'shim-pi.mjs').replace(/\\/g, '/'))), 'runs the installed shim');
+  assert.ok(!text.includes('__CB_'), 'every placeholder is filled in');
+  assert.deepEqual(wire().changed, [], 'a second run changes nothing');
+  const ok = check();
+  assert.ok(ok.ok, ok.problems.join('\n'));
+  assert.ok(ok.probes >= 5);
+  assert.ok(!existsSync(join(home, '.pi')), 'the installer never writes the Pi folder of the person');
+  writeFileSync(extension, `${text}\n// changed`);
+  assert.match(check().problems.join('\n'), /pi-extension\.js/);
 });
 
 // a ! or !! line typed in the pane does not pass tool_call: no shell line runs from a seat's editor

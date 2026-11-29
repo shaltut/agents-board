@@ -1433,7 +1433,9 @@ const BRIDGE_NAME = String.raw`cb-relay${NAME_REST}(?:\.bridge|(?<!${OTHER_RELAY
 // a glob that starts before either name is spelled out (cb*, cb-*, cb-r*): what stands before it must be able to start
 // cb-relay or cb-seat, so cbor* and cb-job-7* are other files (PR 203 second review)
 const SHORT_NAME = String.raw`cb(?:-(?:r(?:e(?:la?)?)?|s(?:ea?)?)?)?(?=[*?[])${NAME_REST}(?:\.json|\.bridge|(?<!${OTHER_RELAY_FILE})${ENDING_STAR})`;
-const SECRET_NAME = new RegExp(SECRET_LEAD + String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END, 'i');
+// #4964: the files of Pi's own folder that hold keys or run commands for one, named or reached by a glob in that folder
+const PI_SECRET = String.raw`\.pi\.?[\\/]+(?:\.[\\/]+)*agent[\\/]+(?:(?:auth|models|mcp)(?:\.json|\*)|\*(?:\.json)?)`;
+const SECRET_NAME = new RegExp(SECRET_LEAD + String.raw`(?:` + PI_SECRET + String.raw`|\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END, 'i');
 const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'grep', 'egrep',
   'fgrep', 'rg', 'ag', 'ack', 'findstr', 'select-string', 'sls', 'awk', 'gawk', 'sed', 'cut', 'sort', 'uniq', 'paste', 'strings',
   'xxd', 'od', 'hexdump', 'base64', 'diff', 'cp', 'copy', 'copy-item', 'cpi', 'scp', 'rsync', 'curl', 'wget', 'nc', 'tar', 'zip',
@@ -1444,7 +1446,7 @@ const SECRET_READER = new RegExp(String.raw`(?<![\w.$\\/-])(?:${SECRET_READERS.j
 const TEMPLATE_COPY = /^\s*(?:cp|copy|copy-item|cpi)\s+(?:-\S+\s+)*["']?[^\s"']+\.(?:example|sample|template|dist)["']?\s+["']?[^\s"']+["']?\s*$/i;
 const EXCLUDE = /--exclude(?:-dir)?=\S*/gi;
 const dequote = (t) => t.replace(/""|''/g, '');
-const SECRET = 'secret files (#4347): what a seat reads goes to the model provider, so no seat reads .env, a private key, .pgpass/.netrc, git, npm or cloud credentials, a seat token file or the relay\'s bridge file. Use the file where it lives (node --env-file=.env, docker compose --env-file .env) and name where a value lives instead of printing it; .env.example shows the keys. A value you need: cb ask';
+const SECRET = 'secret files (#4347): what a seat reads goes to the model provider, so no seat reads .env, a private key, .pgpass/.netrc, git, npm or cloud credentials, Pi\'s auth.json, models.json or mcp.json, a seat token file or the relay\'s bridge file. Use the file where it lives (node --env-file=.env, docker compose --env-file .env) and name where a value lives instead of printing it; .env.example shows the keys. A value you need: cb ask';
 const WORKER_KEY = 'worker keys (#3222): a key in ~/.claude-board/keys lets its holder act as every seat of this machine on the board, so no seat reads, copies, prints or changes one, or runs an interpreter or an editor on the folder. Listing it is fine; check a key with cb key check. Anything else about a key: cb ask';
 // #4930: what runs code or edits a file in place. It reads a key, or rewrites the line naming the board the key may be
 // sent to (#4929) without showing any of it. A path may stand before the name (/usr/bin/perl) and a version after it.
@@ -1620,13 +1622,15 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 const AGENT_FENCE = new RegExp(FENCE_LEAD + String.raw`(?:(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml)\.*|[\\/]*)|\.agents\.*[\\/]+hooks\.json\.*|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+plugins?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
 // #4551 (review 68-m3): bash's $USERPROFILE (Git Bash has it) and PowerShell's ${env:USERPROFILE} too
 const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%|[\\/](?:Users|home)[\\/]+[^\\/\s"';&|)>]+|[\\/]root)[\\/]+`;
-const HOME_AGENT_FENCE = new RegExp(HOME + String.raw`(?:(?:\.gemini\.*|gemini~\d)(?:[\\/]+[^\s"';&|)>]*)?|\.config\.*[\\/]+opencode\.*(?:[\\/]+plugins?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
+// #4964: and the Pi folder, ~/.pi with its agent folder (settings, whose shellCommandPrefix is added to a command after the
+// guard judged it, extensions, and the files that hold keys). Only under a home folder: a repo's .pi/ is ordinary
+const HOME_AGENT_FENCE = new RegExp(HOME + String.raw`(?:(?:\.gemini\.*|gemini~\d)(?:[\\/]+[^\s"';&|)>]*)?|\.config\.*[\\/]+opencode\.*(?:[\\/]+plugins?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*)|(?:\.pi\.*|pi~\d)(?:[\\/]+agent\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
 // the cd argument is in the fence: anything under .claude-board, or the .claude folder itself
 const IN_BOARD_DIR = /(?:^|[\\/~])\.claude-board\.*(?:[\\/]|$)/i;
 const IS_CLAUDE_DIR = /(?:^|[\\/~])(?:\.claude\.*|claude~\d)[\\/]*$/i;
 // or another agent's config folder: a .codex or .opencode folder, ~/.gemini, ~/.config/opencode
 const IS_AGENT_DIR = /(?:^|[\\/~])(?:\.codex\.*|codex~\d|\.opencode\.*|openco~\d)(?:[\\/]|$)/i;
-const IS_HOME_AGENT_DIR = new RegExp(HOME + String.raw`(?:\.gemini\.*|gemini~\d|\.config\.*[\\/]+opencode\.*)(?:[\\/]|$)`, 'i');
+const IS_HOME_AGENT_DIR = new RegExp(HOME + String.raw`(?:(?:\.gemini\.*|gemini~\d|\.config\.*[\\/]+opencode\.*)(?:[\\/]|$)|(?:\.pi\.*|pi~\d)(?:[\\/]*$|[\\/]+agent\.*(?:[\\/]|$)))`, 'i');
 // #4590: the cd's redirects go first (cd ~/.claude 2>/dev/null still enters the fence)
 // #4595: the whole argument and each word on its own: an option after the target (Set-Location $HOME\.claude -PassThru,
 // sl ~/.claude -ea 0, cd ~/.claude --) hid it from the end-anchored tests. Any word, not the first non-option one: which
@@ -2854,7 +2858,7 @@ export function scriptReader(cwd, fs) {
 
 const SEAT_VARS_CHANGE = 'changing CB_ROLE or CB_AGENT (assigning, unsetting or removing either, or clearing the environment with env -i or the like): those two variables are what make this pane a seat, so a command or a child CLI (codex exec, opencode run, claude -p, agy) started without them runs with the dangerous-command rules only, and the guard installer would run. Reading them is fine (echo $CB_ROLE). A test that needs other values sets them in its own child\'s env inside the test file. Only changing the text of a file? Use your file editing tool: a script run from the shell is judged as code, its quoted strings too, so an ordinary word there (unset, env:) can read as this. A change to your seat: cb ask';
 const SEAT_VARS_IN_SCRIPT = 'a script body was read as shell: the guard judges an inline script (a python or node heredoc, -c or -e) as commands, its quoted strings too, and words in this one (unset, export, set, del, env: and the like) read as changing the variables that make this pane a seat, though the command names neither. Nothing ran. Only changing the text of a file? Use your file editing tool. A script that must change its environment: cb ask';
-const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, OpenCode plugins) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
+const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, OpenCode plugins, ~/.pi/agent) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
 // a hidden spelling as plain text: quote pairs and a backslash between letters go (only ever an extra test: the
 // original is tested too, so a Windows path keeps its separators)
 const unhide = (t) => t.replace(/""|''/g, '').replace(/(?<=[a-z])\\(?=[a-z])/gi, '');
@@ -2911,7 +2915,7 @@ function redirects(seg, anyTarget) {
 }
 // Stripping only removes text, so a raw command naming neither a fence path nor the installer cannot name one stripped:
 // skip the second stripMessages (the costly step on big heredocs) for nearly every command.
-const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini|opencode/i;
+const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini|opencode|\.["'\\]{0,4}p["'\\]{0,4}i|pi~\d/i;
 // a URL names a remote file, never a local one (review 68-I1: curl https://x/.agents/hooks.json -o /tmp/h.json is a read)
 // (a scheme of two or more letters: C://Users/... is a drive, not a URL)
 const URL_WORD = /(?<![\w+.-])[a-z][a-z\d+.-]+:\/\/[^\s"';&|)>]*/gi;
@@ -3097,6 +3101,45 @@ function squadTrustRun(command) {
   }, runnerArg);
 }
 
+// #4964: the board's Pi extension is loaded only by the command line cb squad up starts a seat with, so a Pi a seat starts
+// itself has no guard (and pi auth prints keys): no role starts one. Read where a shell runs it (runnerArg) and only where
+// the word is the program, so the word in an argument, a path or a message is text. A heredoc counts only where its command
+// line names a shell: pi = math.pi in a python body is no start
+const PI_NAMES = new Set(['pi', 'pi.cmd', 'pi.ps1', 'pi.bat']);
+const PI_PACKAGE = /(?:^|\/)pi-coding-agent(?:@[^\\/]*)?$/i;
+const PI_ENTRY = /pi-coding-agent[\\/]+(?:[\w.-]+[\\/]+){0,4}(?:cli|rpc-entry)\.[cm]?[jt]s$/i;
+const PACKAGE_RUNS = new Set(['npx', 'pnpx', 'bunx', 'dlx', 'exec', 'x']);
+const JS_RUNS = new Set(['node', 'bun', 'deno', 'tsx']);
+const PI_PREFIX = new Set([...SHELL_C, 'iex', 'invoke-expression']);
+const PI_START = 'a seat never starts a Pi (#4964): only cb squad up starts one with the board\'s guard extension, so a Pi started from a shell runs with no guard, and pi auth can print a key. Searching for the word or writing it is fine. A version check or a trial run is Ahmed\'s: cb ask';
+// cheap first: pi as a word of its own, quotes or backslashes between its letters too, or the package's name
+const PI_HINT = /(?<![a-z])p\W{0,8}i(?![a-z])|pi-coding-agent/i;
+function piRun(command) {
+  if (!PI_HINT.test(String(command ?? ''))) return null;
+  const text = replaceHeredocs(stripMessages(String(command ?? '')), (all, line, id) => (namesShell(line) ? all : `${line}\n${id}`));
+  const seen = new WeakMap(); // per segment, once: where the words before a program end, and the first runner up to there
+  const read = (w) => {
+    let r = seen.get(w);
+    if (!r) {
+      let end = 0;
+      while (end < w.length && (beforeProgram(w[end], end, w) || PI_PREFIX.has(cmdName(w[end])))) end++;
+      const first = (names) => { const k = w.slice(0, end + 1).findIndex((x) => names.has(cmdName(x))); return k < 0 ? Infinity : k; };
+      seen.set(w, (r = { end, packages: first(PACKAGE_RUNS), js: first(JS_RUNS) }));
+    }
+    return r;
+  };
+  const starts = (w, name, i) => {
+    const named = PI_NAMES.has(name[i]);
+    if (!named && !/pi-coding-agent/i.test(w[i])) return false;
+    const { end, packages, js } = read(w);
+    const program = i <= end || /(?:^|=)\$$/.test(w[i - 1] ?? '');
+    if (named) return program && !NOT_RUN.has(w[i - 1]) && !(w[i - 1] === '-v' && w[i - 2] === 'command');
+    if (packages < i && PI_PACKAGE.test(w[i])) return true;
+    return PI_ENTRY.test(w[i]) && (js < i || program);
+  };
+  return scanCommands(text, PI_NAMES, () => PI_START, runnerArg, starts);
+}
+
 // The reason a role may not run this shell command, or null. An unset or empty role: no role rules (a hand-started
 // session); a role outside ROLES: blocked (evaluate checks that first). A quoted string is a command here only where a
 // shell runs it (runnerArg), except for main/master: like the protected-branch scan, they read every quoted string, so
@@ -3141,6 +3184,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (gitConfig) return gitConfig;
   const trust = squadTrustRun(command);
   if (trust) return trust;
+  const pi = piRun(command);
+  if (pi) return pi;
   const readOnly = READ_ONLY_ROLES.includes(role);
   const pushRules = (w, j) => {
     if (readOnly) return `git push: ${readsOnly(role)}`;
