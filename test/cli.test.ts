@@ -562,7 +562,7 @@ test('cb iam --agent and $CB_AGENT store agent; default claude omits agent param
   assert.equal(await agent('p2'), 'claude', '--agent claude resets it');
   const bad = cb(['iam', 'W4@mac', 'demo', '--agent', 'grok'], { HERDR_PANE_ID: 'p4', CB_ACTOR: '', CB_AGENT: '' });
   assert.equal(bad.code, 1);
-  assert.match(bad.err, /agent must be one of claude, codex, opencode, agy/);
+  assert.match(bad.err, /agent must be one of claude, codex, opencode, opencode2, agy/);
 });
 
 // #4738: cb edit -s printed "updated" and changed nothing

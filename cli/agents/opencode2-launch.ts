@@ -1,15 +1,18 @@
 // How a 2.x seat starts (#4817 slice 2): the board's own server on the seat's port, then the TUI attached to it. This
 // process makes the server password and hands it to those two only, each in its own env: nothing is exported in the pane.
-// `serve --stdio` drops the password names from the server's env once it has read them (its other mode keeps them), so
-// the agent's tool shells should not see them; only a live check shows that. The TUI starts only after the guard plugin,
-// inside that server, left this launch's proof. Every failure stops the server and starts no TUI.
+// `serve --stdio` drops the password names from the server's env once it has read them (its other mode keeps them), and
+// live testing on 2.2.0 Windows confirmed a tool shell sees no password under either name. The TUI starts only after the
+// guard plugin, inside that server, left this launch's proof. Every failure stops the server and starts no TUI.
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { realpathSync, rmSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { seatKey } from '../bridge.ts';
+import { findOnPath } from '../agent-flags.ts';
 import { guardProven, opencode2FilesRefusal, opencode2Home, opencode2PluginRefusal, opencode2VersionRefusal, type ConfigDisk } from './opencode2.ts';
-import { clearOpencodeEndpoint, writeOpencodeEndpoint } from './opencode.ts';
+import { clearOpencodeEndpoint, normalizeAbs, OPENCODE_MODEL, validPort, writeOpencodeEndpoint } from './opencode.ts';
 
 export type Child = { stdout: NodeJS.ReadableStream | null; endStdin(): void; kill(): void; exited: Promise<number> };
 export type LaunchDeps = {
@@ -27,7 +30,7 @@ export type LaunchOptions = { machine: string; pane: string; port: number; model
 
 // never taken from the pane: this launch's own values only (Windows reads env names in any case). Nor any
 // OPENCODE_CONFIG*: 2.2.0 takes plugins through a file, a folder or text named there (seen live)
-const OWN_NAMES = new Set(['OPENCODE_PASSWORD', 'OPENCODE_SERVER_PASSWORD', 'CB_GUARD_MARKER', 'CB_GUARD_NONCE']);
+const OWN_NAMES = new Set(['OPENCODE_PASSWORD', 'OPENCODE_SERVER_PASSWORD', 'CB_GUARD_MARKER', 'CB_GUARD_NONCE', 'CB_OPENCODE_MACHINE', 'CB_OPENCODE_PANE']);
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 /** The first line the server prints, or null when it ends or says nothing in time. Reading goes on after it: a full pipe
@@ -96,6 +99,7 @@ export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promi
 
     // a session for the TUI to show and the relay to send to
     const slash = o.model.indexOf('/');
+    if (slash <= 0 || slash === o.model.length - 1) return refuse(`model must be provider/model (got ${JSON.stringify(o.model)})`);
     const answer = await api('/api/session', { method: 'POST',
       body: JSON.stringify({ location: { directory: o.cwd }, model: { providerID: o.model.slice(0, slash), id: o.model.slice(slash + 1) } }) });
     if (!answer.ok) return refuse(`creating the session answered ${answer.status}`);
@@ -112,4 +116,102 @@ export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promi
     server.endStdin();
     server.kill();
   }
+}
+
+/** Parses what the PATH shim (`kit/seat/opencode2-bin/opencode`) passes: `<cwd> --port <p> --model <provider/model>`
+ *  (optional `--machine` / `--pane`, else the prestart's env / HERDR_PANE_ID / hostname). Pure. */
+export function parseLaunchArgs(argv: readonly string[], env: NodeJS.ProcessEnv): { ok: true; options: LaunchOptions } | { ok: false; error: string } {
+  let cwd = '', portRaw = env.CB_OPENCODE_PORT ?? '', model = '';
+  let machine = env.CB_OPENCODE_MACHINE || env.CB_MACHINE || hostname().toLowerCase();
+  let pane = env.CB_OPENCODE_PANE || env.HERDR_PANE_ID || '';
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    const next = () => { if (i + 1 >= argv.length) throw new Error(`${a} needs a value`); return argv[++i]!; };
+    try {
+      if (a === '--port') portRaw = next();
+      else if (a === '--model' || a === '-m') model = next();
+      else if (a === '--machine') machine = next();
+      else if (a === '--pane') pane = next();
+      else if (a.startsWith('-')) return { ok: false, error: `unknown argument ${JSON.stringify(a)}` };
+      else if (!cwd) cwd = a;
+      else return { ok: false, error: `unexpected argument ${JSON.stringify(a)}` };
+    } catch (e) { return { ok: false, error: (e as Error).message }; }
+  }
+  const abs = normalizeAbs(cwd);
+  if (!abs) return { ok: false, error: `needs an absolute seat folder (got ${JSON.stringify(cwd)})` };
+  const port = Number(portRaw);
+  if (!validPort(port)) return { ok: false, error: `needs a port 1024-65535 (got ${JSON.stringify(portRaw)})` };
+  if (!model || !OPENCODE_MODEL.test(model)) return { ok: false, error: `model must be provider/model (got ${JSON.stringify(model)})` };
+  if (!machine.trim() || !pane.trim()) return { ok: false, error: 'needs machine and pane (set by the seat prestart or --machine / --pane)' };
+  return { ok: true, options: { machine: machine.trim(), pane: pane.trim(), port, model, cwd: abs, env } };
+}
+
+/** Stops only the process we started, by its own process id, and only while it is still running: after exit a PID can
+ *  belong to another process (#4922). On POSIX a detached child has its own process group (`-pid`). */
+export function stopChild(
+  child: Pick<ChildProcess, 'pid' | 'exitCode' | 'signalCode'>,
+  detached: boolean,
+  platform: NodeJS.Platform = process.platform,
+  kill: (pid: number, signal?: NodeJS.Signals | number) => boolean = process.kill,
+  run: (cmd: string, args: string[], opts: { windowsHide: boolean }) => unknown = spawnSync,
+): void {
+  if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
+  if (platform === 'win32') run('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
+  else try { kill(detached ? -child.pid : child.pid, 'SIGKILL'); } catch {}
+}
+
+/** Real process wiring for launchOpencode2: server with piped stdin/stdout and drained stderr; TUI on the pane terminal;
+ *  every child stopped only by its own process id. */
+export function realLaunchDeps(o: { cwd: string; exe?: string; waitMs?: number; env?: NodeJS.ProcessEnv }): LaunchDeps {
+  const exe = o.exe ?? 'opencode2';
+  const resolved = findOnPath(exe, o.env ?? process.env) ?? exe;
+  // On Windows, CreateProcess does not execute .cmd/.bat shims directly: route those through cmd.exe /d /c
+  // (every argument launchOpencode2 passes to opencode2 is a fixed flag, port, loopback URL or session id).
+  const cmdFor = (args: string[]): [string, string[]] =>
+    process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(resolved)
+      ? [process.env.ComSpec || 'cmd.exe', ['/d', '/c', resolved, ...args]]
+      : [resolved, args];
+  return {
+    waitMs: o.waitMs,
+    version() {
+      const [cmd, args] = cmdFor(['--version']);
+      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 30_000, windowsHide: true });
+      return r.error || r.status !== 0 ? '' : String(r.stdout ?? '');
+    },
+    spawn(kind, args, env): Child {
+      const [cmd, full] = cmdFor(args);
+      if (kind === 'server') {
+        const detached = process.platform !== 'win32';
+        const child = spawn(cmd, full, { cwd: o.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached });
+        child.stderr?.resume();
+        child.stdin?.on('error', () => {});
+        const stop = () => stopChild(child, detached);
+        process.once('exit', stop);
+        const exited = new Promise<number>((resolve) => {
+          let done = false;
+          const finish = (c: number) => { if (done) return; done = true; process.off('exit', stop); resolve(c); };
+          child.once('error', () => finish(1));
+          child.once('exit', (code) => finish(code ?? 1));
+        });
+        return { stdout: child.stdout, endStdin: () => { try { child.stdin?.end(); } catch {} }, kill: stop, exited };
+      }
+      const child = spawn(cmd, full, { cwd: o.cwd, env, stdio: 'inherit' });
+      const exited = new Promise<number>((resolve) => {
+        let done = false;
+        const finish = (c: number) => { if (done) return; done = true; resolve(c); };
+        child.once('error', () => finish(1));
+        child.once('exit', (code) => finish(code ?? 1));
+      });
+      return { stdout: null, endStdin() {}, kill: () => stopChild(child, false), exited };
+    },
+    fetch: (url, init) => fetch(url, init),
+    say: (line) => { process.stderr.write(`${line}\n`); },
+  };
+}
+
+const isMain = () => { const a = process.argv[1]; if (!a) return false; try { return import.meta.url === pathToFileURL(realpathSync(a)).href; } catch { return import.meta.url === pathToFileURL(resolve(a)).href; } };
+if (isMain()) {
+  const parsed = parseLaunchArgs(process.argv.slice(2), process.env);
+  if (!parsed.ok) { process.stderr.write(`cb: this OpenCode 2.x seat did not start: ${parsed.error}\n`); process.exitCode = 1; }
+  else process.exitCode = await launchOpencode2(parsed.options, realLaunchDeps({ cwd: parsed.options.cwd }));
 }

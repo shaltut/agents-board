@@ -34,7 +34,7 @@ test('several for: labels mean any of them; an actor with no session counts as c
 
 test('a for: label naming no agent is refused where labels are saved; a card already holding one still saves', async () => {
   const sql = await db();
-  await assert.rejects(add(sql, 'typo', ['for:codx']), /for:codx.*claude, codex, opencode, agy/);
+  await assert.rejects(add(sql, 'typo', ['for:codx']), /for:codx.*claude, codex, opencode, opencode2, agy/);
   const id = await add(sql, 'ok', ['for:codex']);
   await assert.rejects(sql`select cb.task_tag(${String(id)}, ${sql.json(['For:Gemini'])})`, /for:gemini/);
   await assert.rejects(sql`select cb.task_update(${String(id)}, ${sql.json({ labels: ['for:'] })})`, /for:/);

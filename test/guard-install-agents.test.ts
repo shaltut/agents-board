@@ -60,6 +60,7 @@ test('a fresh install for all three agents passes each seat prestart check (temp
   assert.equal(seatRefusal('codex', 'm', 'w9:p1', { ...w.env, CB_ROLE: 'builder', CB_AGENT: 'codex' } as NodeJS.ProcessEnv, w.seat, w.home), null);
   assert.equal(seatRefusal('agy', 'm', 'w9:p1', { ...w.env, CB_ROLE: 'builder', CB_AGENT: 'agy' } as NodeJS.ProcessEnv, w.seat, w.home), null);
   assert.equal(opencodeRefusal(w), null);
+  assert.equal(seatRefusal('opencode2', 'm', 'w9:p1', { ...w.env, CB_ROLE: 'builder', CB_AGENT: 'opencode2' } as NodeJS.ProcessEnv, w.seat, w.home), null);
   // every hook runs the installed copy, never the checkout's kit/guard
   for (const f of [codexFile(w), agyFile(w), pluginFile(w)]) {
     const text = readFileSync(f, 'utf8');

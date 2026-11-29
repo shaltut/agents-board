@@ -526,9 +526,9 @@ These arrive at once and bring the waiting ones with them: Ahmed and other peopl
 supervisor, anything about a P0 card, a tell that asks a direct question (a ? ending a sentence), and your card
 cancelled, blocked or taken off you. Need a teammate now? Ask it as a question, or open a huddle.
 
-Start   Claude Code: the SessionStart hook starts it. codex, opencode and agy: the seat prestart (cb squad up) starts it
+Start   Claude Code: the SessionStart hook starts it. codex, opencode, opencode2 and agy: the seat prestart (cb squad up) starts it
         once the seat checks ready; it waits up to 3 minutes for the agent to come up, and leaves if it never does.
-        By hand (harmless if running): cb relay [--agent claude|codex|opencode|agy]; --restart replaces it. --agent
+        By hand (harmless if running): cb relay [--agent claude|codex|opencode|opencode2|agy]; --restart replaces it. --agent
         defaults to $CB_AGENT, else the agent the pane is bound with, else claude. An agent started again by hand in the
         pane its last one left has no relay: run it with --agent there.
 Needs   a herdr pane ($HERDR_PANE_ID). An agent other than claude also needs CB_MCP_GATE_OK to name it.
@@ -536,7 +536,7 @@ Needs   a herdr pane ($HERDR_PANE_ID). An agent other than claude also needs CB_
                   cb-seat-<id>.claude.json in the OS temp folder. A new session in the same pane is served by the same
                   relay, and its pane's binding starts again (the session id changed).
         codex, agy   herdr: the relay finds the pane's agent there and types each message with herdr agent prompt.
-        opencode  the seat's endpoint file (written by the seat prestart): messages go to OpenCode's local server.
+        opencode, opencode2  the seat's endpoint file (written by prestart or the 2.x launcher): messages go to OpenCode's local server.
 Stops   by itself when the agent is gone: no more "live" for that pane.
 Check   cb start says whether it is running. Log: cb-relay-<id>.log in the OS temp folder.
 

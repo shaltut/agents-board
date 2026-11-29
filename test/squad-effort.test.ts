@@ -81,6 +81,7 @@ test('each adapter refuses an effort it does not take, by name, before anything 
   assert.throws(() => ADAPTERS.codex.buildLaunch(input('codex', 'gpt-6.1-sol', 'high -s read-only')), /codex seat .*effort must be one of/);
   assert.throws(() => ADAPTERS.agy.buildLaunch(input('agy', 'gemini-4-neon', 'ultra')), /agy seat .*effort must be one of/);
   assert.throws(() => ADAPTERS.opencode.buildLaunch(input('opencode', 'anthropic/claude-opus-5-5', 'high')), /opencode seat demo-B1@pc: opencode takes no effort when a seat starts/);
+  assert.throws(() => ADAPTERS.opencode2.buildLaunch(input('opencode2', 'anthropic/claude-opus-5-5', 'high')), /opencode2 seat demo-B1@pc: opencode2 takes no effort when a seat starts/);
 });
 
 const MIXED: any = mod((s) => {

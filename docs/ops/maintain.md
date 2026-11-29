@@ -226,9 +226,23 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   call to the shim and stops the call on a block, a non-zero exit, a timeout or any other output.
   **OpenCode 2.x (`opencode2`) never runs that file**, so the same step also writes `opencode-plugin-v2.js` beside it as
   `cb-guard-v2.js` (#4817), which does the same through 2.x's `execute.before`; 1.x loads it too and gets no hook from
-  it. `--check` wants both. A shell call's `workdir` is judged as a `cd` to it before the command. The board cannot yet
-  start a 2.x seat. 2.x's default background service does not carry a pane's `CB_ROLE`, so only a server started with
-  that env applies a seat's rules.
+  it. `--check` wants both. A shell call's `workdir` is judged as a `cd` to it before the command. A 2.x seat starts
+  through `cli/agents/opencode2-launch.ts` (reached via the `kit/seat/opencode2-bin/` PATH shim under `herdr --kind
+  opencode`) with a private `opencode2 serve --stdio` server carrying the pane's `CB_ROLE` and `CB_AGENT`, never 2.x's
+  shared background service. Before starting the server it checks that the `opencode2` version is in `OPENCODE2_ACCEPTED`
+  (`2.2.0`), drops `OPENCODE_CONFIG*`, and refuses any config or plugin folder that names a plugin besides built-ins and
+  the board's two guard files; after starting the server it waits for the guard's in-server proof marker and re-checks
+  the server's loaded plugin and config lists before creating a session or starting the TUI. Only the server and TUI
+  receive the server password (live testing on 2.2.0 Windows confirmed tool shells receive neither password variable).
+  Known limits:
+  - **Same-user `/proc` visibility (accepted limit):** on Linux, another process running as the same OS user could read
+    the server or TUI environment through `/proc/<pid>/environ` (same trust class as the `0600` endpoint file and
+    Claude's token file; tool shells themselves do not inherit the password).
+  - **Hot-loaded plugins after start (#4971):** OpenCode 2.x watches its plugin folders after boot, so a plugin file
+    added later (for example by a checkout inside the seat folder) runs without being caught by the pre-start or
+    post-boot checks.
+  - **Unlisted 2.x tools:** `shim-opencode.mjs` refuses tools it does not judge (`subagent`, `execute`, `webfetch`,
+    `websearch`, `skill`) in a seat, so 2.x seats cannot use them.
 
 **These hooks are machine-wide** (agy's excepted: it is per seat folder), so they also run in the owner's own Codex and
 OpenCode. There, with neither `CB_ROLE` nor `CB_AGENT` set, Codex and OpenCode get exactly what Claude gets outside a
@@ -1069,17 +1083,17 @@ Card #3719.
 
 ## Squad file: Codex, OpenCode and agy seats (#4585)
 
-A role or a seat in any project may give `"agent": "codex"` (or `opencode`, `agy`) with that agent's model (Q3024).
+A role or a seat in any project may give `"agent": "codex"` (or `opencode`, `opencode2`, `agy`) with that agent's model (Q3024, #4817).
 The save gate's list is `cb._agents_main()` in `db/schema.sql`, the launch gate's `INSTALLED` in `cli/agents/index.ts`
-(`test/settings.test.ts` compares them). Each of the three needs, on every machine that runs its seats and where
+(`test/settings.test.ts` compares them). Each needs, on every machine that runs its seats and where
 `cb squad up`, the supervisor and the seat's relay run:
 
-- its MCP check done by Ahmed (no MCP server in that CLI's own config), then `CB_MCP_GATE_OK=codex,opencode,agy`
+- its MCP check done by Ahmed (no MCP server in that CLI's own config), then `CB_MCP_GATE_OK=codex,opencode,opencode2,agy`
   (the ones checked) in that environment; without it the launch fails before any pane (`cb squad up --dry-run` prints a
   `would fail` line under the seat);
 - the guard installed for that CLI (`kit/guard/install.mjs`), which the seat prestart checks before the agent starts.
 
-An OpenCode seat's server port comes from its name (41000-48999, `CB_OPENCODE_PORT`).
+An OpenCode (`opencode` or `opencode2`) seat's server port comes from its name (41000-48999, `CB_OPENCODE_PORT`).
 
 **No interactive sessions in a Codex seat (#4626).** Codex's `exec_command` can leave a process running, and
 `write_stdin` then types into it without any hook, so the guard never sees what a shell, REPL, database client, editor,

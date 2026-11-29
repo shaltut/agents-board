@@ -1,12 +1,15 @@
 // How a 2.x seat is started (#4817 slice 2): only the server and the TUI get the password, and the TUI starts only after
 // the guard proved itself from inside the server. Pure: no database, no OpenCode (the processes and the HTTP are fakes).
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { clearOpencodeEndpoint, readOpencodeEndpoint } from '../cli/agents/opencode.ts';
-import { launchOpencode2 } from '../cli/agents/opencode2-launch.ts';
+import { launchOpencode2, parseLaunchArgs, realLaunchDeps, stopChild } from '../cli/agents/opencode2-launch.ts';
 
 const MACHINE = 'testbox', PANE = `w${process.pid}:p1`, PORT = 41234;
 const URL_OK = `http://127.0.0.1:${PORT}`;
@@ -150,3 +153,123 @@ for (const [name, setup, why, serverStarts] of [
     if (password) assert.ok(!w.said.join('\n').includes(password));
   });
 }
+
+test('parseLaunchArgs reads the PATH shim args and prestart env, and refuses malformed calls', () => {
+  const ok = parseLaunchArgs(['C:/w/seat', '--port', '41235', '--model', 'anthropic/claude-opus-5-5'],
+    { CB_OPENCODE_MACHINE: 'pc', CB_OPENCODE_PANE: 'w1:p2' });
+  assert.equal(ok.ok, true);
+  if (ok.ok) assert.deepEqual([ok.options.cwd, ok.options.port, ok.options.model, ok.options.machine, ok.options.pane],
+    ['C:/w/seat', 41235, 'anthropic/claude-opus-5-5', 'pc', 'w1:p2']);
+
+  const alt = parseLaunchArgs(['/work/seat', '-m', 'anthropic/claude-opus-5-5', '--machine', 'mac', '--pane', 'p9'], { CB_OPENCODE_PORT: '41236' });
+  assert.equal(alt.ok, true);
+  if (alt.ok) assert.deepEqual([alt.options.port, alt.options.machine, alt.options.pane], [41236, 'mac', 'p9']);
+
+  for (const [args, env, re] of [
+    [['rel/dir', '--port', '41235', '--model', 'anthropic/x'], { CB_OPENCODE_PANE: 'p1' }, /absolute seat folder/],
+    [['C:/w/seat', '--port', '80', '--model', 'anthropic/x'], { CB_OPENCODE_PANE: 'p1' }, /port 1024-65535/],
+    [['C:/w/seat', '--port', '41235', '--model', 'opus'], { CB_OPENCODE_PANE: 'p1' }, /provider\/model/],
+    [['C:/w/seat', '--port', '41235', '--model', 'anthropic/x'], {}, /machine and pane/],
+    [['C:/w/seat', '--bogus', '1', '--port', '41235', '--model', 'anthropic/x'], { CB_OPENCODE_PANE: 'p1' }, /unknown argument/],
+  ] as const) {
+    const r = parseLaunchArgs([...args], env);
+    assert.equal(r.ok, false, args.join(' '));
+    if (!r.ok) assert.match(r.error, re);
+  }
+});
+
+test('stopChild stops only a running child, by its own PID (#4922)', () => {
+  const calls: unknown[][] = [];
+  const kill = (pid: number, sig?: any) => { calls.push(['kill', pid, sig]); return true; };
+  const run = (cmd: string, args: string[]) => { calls.push([cmd, ...args]); };
+  stopChild({ pid: 42, exitCode: 0, signalCode: null }, true, 'linux', kill, run);
+  stopChild({ pid: 42, exitCode: null, signalCode: 'SIGTERM' }, true, 'linux', kill, run);
+  stopChild({ pid: undefined, exitCode: null, signalCode: null }, true, 'linux', kill, run);
+  assert.deepEqual(calls, [], 'exited or pid-less child is never killed');
+  stopChild({ pid: 42, exitCode: null, signalCode: null }, true, 'linux', kill, run);
+  stopChild({ pid: 42, exitCode: null, signalCode: null }, false, 'linux', kill, run);
+  stopChild({ pid: 42, exitCode: null, signalCode: null }, false, 'win32', kill, run);
+  assert.deepEqual(calls, [['kill', -42, 'SIGKILL'], ['kill', 42, 'SIGKILL'], ['taskkill', '/PID', '42', '/T', '/F']]);
+});
+
+test('realLaunchDeps and the PATH shim run server (drained stderr), prove guard, launch TUI on stdio, and stop server by PID', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'cb-oc2-shim-'));
+  const seatDir = join(root, 'seat'), cfgDir = join(root, 'cfg'), fakeBin = join(root, 'bin');
+  const pane = `w${process.pid}:shim`;
+  for (const d of [seatDir, join(cfgDir, 'opencode', 'plugins'), fakeBin]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(cfgDir, 'opencode', 'plugins', 'cb-guard.js'), 'x');
+  writeFileSync(join(cfgDir, 'opencode', 'plugins', 'cb-guard-v2.js'), 'x');
+  t.after(() => { clearOpencodeEndpoint('shimbox', pane); rmSync(root, { recursive: true, force: true }); });
+
+  const port = 47_000 + (process.pid % 1000);
+  const tuiSeen = join(root, 'tui-seen.json');
+  const fakeScript = join(fakeBin, 'fake-opencode2.mjs');
+  const board = fileURLToPath(new URL('..', import.meta.url));
+  writeFileSync(fakeScript, `
+import { createServer } from 'node:http';
+import { writeFileSync } from 'node:fs';
+const a = process.argv.slice(2);
+if (a[0] === '--version') { console.log('opencode v2.2.0'); process.exit(0); }
+if (a[0] === 'serve') {
+  const port = Number(a[a.indexOf('--port') + 1]);
+  const url = 'http://127.0.0.1:' + port;
+  // write plenty to stderr to verify the launcher drains it and never stalls
+  process.stderr.write('s'.repeat(131072) + '\\n');
+  const srv = createServer((req, res) => {
+    const p = new URL(req.url, url).pathname;
+    if (p === '/api/location') {
+      writeFileSync(process.env.CB_GUARD_MARKER, JSON.stringify({ nonce: process.env.CB_GUARD_NONCE, at: Date.now() }));
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); return;
+    }
+    if (p === '/api/config') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('[]'); return; }
+    if (p === '/api/plugin') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'cb-guard', source: { type: 'local', path: ${JSON.stringify(join(cfgDir, 'opencode', 'plugins', 'cb-guard-v2.js'))} } }] }));
+      return;
+    }
+    if (p === '/api/session' && req.method === 'POST') {
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: { id: 'ses_shim1' } })); return;
+    }
+    res.writeHead(404); res.end();
+  });
+  srv.listen(port, '127.0.0.1', () => console.log(JSON.stringify({ url })));
+  process.stdin.resume();
+  process.stdin.on('end', () => { srv.close(() => process.exit(0)); });
+} else {
+  writeFileSync(${JSON.stringify(tuiSeen)}, JSON.stringify({
+    args: a, hasPw: Boolean(process.env.OPENCODE_PASSWORD), hasLegacyPw: Boolean(process.env.OPENCODE_SERVER_PASSWORD),
+    hasNonce: Boolean(process.env.CB_GUARD_NONCE), hasCfg: Object.keys(process.env).some((k) => /^OPENCODE_CONFIG/i.test(k)),
+  }));
+  process.exit(0);
+}
+`);
+  if (process.platform === 'win32') {
+    writeFileSync(join(fakeBin, 'opencode2.cmd'), `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`);
+  } else {
+    writeFileSync(join(fakeBin, 'opencode2'), `#!/bin/sh\nexec "${process.execPath}" "${fakeScript}" "$@"\n`);
+    chmodSync(join(fakeBin, 'opencode2'), 0o755);
+  }
+  const shimDir = join(board, 'kit', 'seat', 'opencode2-bin');
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: cfgDir,
+    PATH: [shimDir, fakeBin, process.env.PATH ?? process.env.Path ?? ''].join(delimiter),
+    CB_ROLE: 'reviewer', CB_AGENT: 'opencode2', CB_OPENCODE_MACHINE: 'shimbox', CB_OPENCODE_PANE: pane,
+    OPENCODE_CONFIG: '/pane/ignored.json',
+  };
+  delete env.OPENCODE_PASSWORD;
+  delete env.OPENCODE_SERVER_PASSWORD;
+  const r = process.platform === 'win32'
+    ? spawnSync('cmd.exe', ['/c', 'opencode', seatDir, '--port', String(port), '--model', 'anthropic/claude-opus-5-5'], { env, encoding: 'utf8', timeout: 30_000, windowsHide: true })
+    : spawnSync('opencode', [seatDir, '--port', String(port), '--model', 'anthropic/claude-opus-5-5'], { env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(existsSync(tuiSeen), 'the TUI ran');
+  const seen = JSON.parse(readFileSync(tuiSeen, 'utf8'));
+  assert.deepEqual(seen.args, ['--server', `http://127.0.0.1:${port}`, '--session', 'ses_shim1', '--auto']);
+  assert.equal(seen.hasPw, true);
+  assert.equal(seen.hasLegacyPw, false);
+  assert.equal(seen.hasNonce, false);
+  assert.equal(seen.hasCfg, false);
+  assert.equal(readOpencodeEndpoint('shimbox', pane), null, 'endpoint cleared when TUI exited');
+  assert.equal(typeof realLaunchDeps({ cwd: seatDir }).spawn, 'function');
+});

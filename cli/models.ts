@@ -4,18 +4,19 @@
 import { findOnPath, launchFlags, runCli, BOARD, type SpawnSyncFn } from './agent-flags.ts';
 import { spawnSync } from 'node:child_process';
 
-export type ListedAgent = 'codex' | 'opencode' | 'agy';
+export type ListedAgent = 'codex' | 'opencode' | 'opencode2' | 'agy';
 export type ModelEntry = { id: string; efforts?: string[] };
 export type MachineModels = Record<string, Record<string, { models: ModelEntry[]; at: string }>>;
 /** Each CLI's own list command. Claude Code has none: the page offers its four names. */
-export const LIST_ARGS: Record<ListedAgent, string[]> = { codex: ['debug', 'models'], opencode: ['models'], agy: ['models'] };
+export const LIST_ARGS: Record<ListedAgent, string[]> = { codex: ['debug', 'models'], opencode: ['models'], opencode2: ['models'], agy: ['models'] };
 const AGENTS = Object.keys(LIST_ARGS) as ListedAgent[];
 const command = (agent: ListedAgent) => `${agent} ${LIST_ARGS[agent].join(' ')}`;
 
-// a line that is a model: agy prints "<id><tab><name>", opencode "<provider>/<model>" alone
-const LINE: Record<'agy' | 'opencode', RegExp> = {
+// a line that is a model: agy prints "<id><tab><name>", opencode and opencode2 "<provider>/<model>" alone
+const LINE: Record<'agy' | 'opencode' | 'opencode2', RegExp> = {
   agy: /^([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\t|\s{2,})\S/,
   opencode: /^([a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95})\s*$/,
+  opencode2: /^([a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95})\s*$/,
 };
 
 export function parseModels(agent: ListedAgent, out: string): ModelEntry[] {

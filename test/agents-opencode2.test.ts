@@ -4,7 +4,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { guardProven, opencode2FilesRefusal, opencode2VersionRefusal } from '../cli/agents/opencode2.ts';
+import { ADAPTERS, AGENT_KINDS, defaultModelFor, getAdapter } from '../cli/agents/index.ts';
+import { clearOpencodeEndpoint, writeOpencodeEndpoint, type FreellmRule } from '../cli/agents/opencode.ts';
+import { guardProven, makeOpencode2Adapter, opencode2Adapter, opencode2FilesRefusal, opencode2VersionRefusal } from '../cli/agents/opencode2.ts';
+import type { LaunchInput, SeatHandle } from '../cli/agents/types.ts';
 
 // A made-up disk, so that nothing on this machine counts: files by path, and the folders that hold them. null: cannot be read
 function disk(files: Record<string, string | null>) {
@@ -100,4 +103,93 @@ test('the guard counts as proven only by a marker holding this launch\'s nonce',
   assert.equal(guardProven(marker, ''), false, 'an empty nonce proves nothing');
   writeFileSync(marker, JSON.stringify({ nonce: '', at: 1 }));
   assert.equal(guardProven(marker, ''), false);
+});
+
+const NO_REPO: FreellmRule = { root: 'X:\\Work', allowed: ['X:\\Work\\alpha'], git: () => ({ ok: true, notRepo: true }) };
+const A2 = makeOpencode2Adapter(undefined, undefined, NO_REPO);
+const input2 = (extra: Partial<LaunchInput> = {}): LaunchInput => ({
+  name: 'demo-R1@m', role: 'reviewer', repo: 'main', agent: 'opencode2', model: 'anthropic/claude-opus-5-5',
+  board: 'C:/w/board', cwd: 'C:/w/x', env: { CB_ROLE: 'reviewer', CB_AGENT: 'opencode2', CB_OPENCODE_PORT: '41235' }, ...extra,
+});
+const seat2 = (p: string): SeatHandle => ({ machine: 'testbox', pane: p, agent: 'opencode2' });
+
+test('opencode2 adapter: registry, MCP gate, defaultModelFor', () => {
+  assert.equal(ADAPTERS.opencode2, opencode2Adapter);
+  assert.ok(AGENT_KINDS.includes('opencode2'));
+  assert.equal(opencode2Adapter.kind, 'opencode2');
+  assert.equal(opencode2Adapter.relayStart, 'pane-prestart');
+  assert.equal(defaultModelFor('opencode2', 'reviewer'), null);
+  assert.throws(() => getAdapter('opencode2', { env: {} }), /agent "opencode2" cannot start a seat with MCP off/);
+  assert.equal(getAdapter('opencode2', { env: { CB_MCP_GATE_OK: 'opencode2' } }), opencode2Adapter);
+});
+
+test('opencode2 buildLaunch: herdr kind opencode, PATH-shim args, no password, no OPENCODE_CONFIG*, no effort', () => {
+  const s = A2.buildLaunch(input2({ env: { ...input2().env, OPENCODE_CONFIG: '/bad.json', OPENCODE_CONFIG_DIR: '/bad', ANTHROPIC_API_KEY: 'k', CLAUDECODE: '1' } }));
+  assert.equal(s.kind, 'opencode');
+  assert.deepEqual(s.args, ['C:/w/x', '--port', '41235', '--model', 'anthropic/claude-opus-5-5']);
+  assert.deepEqual(s.prestart, { args: [] });
+  assert.equal(s.env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT, '1');
+  assert.equal(s.env.OPENCODE_DISABLE_AUTOUPDATE, '1');
+  assert.deepEqual(Object.keys(s.env).filter((k) => /^(OPENCODE_CONFIG|ANTHROPIC_|CLAUDECODE)/i.test(k)), []);
+  assert.throws(() => A2.buildLaunch(input2({ model: '' })), /provider\/model/);
+  assert.throws(() => A2.buildLaunch(input2({ model: 'opus' })), /provider\/model/);
+  assert.throws(() => A2.buildLaunch(input2({ effort: 'high' })), /takes no effort/);
+  assert.throws(() => A2.buildLaunch(input2({ cwd: 'rel/path' })), /absolute cwd/);
+  assert.throws(() => A2.buildLaunch(input2({ env: { CB_ROLE: 'reviewer' } })), /CB_OPENCODE_PORT/);
+  for (const k of ['OPENCODE_PASSWORD', 'OPENCODE_SERVER_PASSWORD', 'opencode_password']) {
+    assert.throws(() => A2.buildLaunch(input2({ env: { ...input2().env, [k]: 'pw' } })), /refuses OPENCODE_PASSWORD/, k);
+  }
+  assert.throws(() => A2.buildLaunch(input2({ model: 'freellmapi/auto', cwd: 'X:\\Work\\secret' })), /freellmapi refused/);
+  assert.doesNotThrow(() => A2.buildLaunch(input2({ model: 'freellmapi/auto', cwd: 'X:\\Work\\alpha\\ok' })));
+});
+
+test('opencode2 deliver, isAlive and sessionId use /api/session/<id> and refuse HTML web pages', async (t) => {
+  const p = `oc2-${process.pid}-1`;
+  t.after(() => clearOpencodeEndpoint('testbox', p));
+  const calls: { url: string; init: any }[] = [];
+  const fake = (answers: (Response | Error)[]) => async (url: string, init?: any) => {
+    calls.push({ url, init });
+    const a = answers.shift()!;
+    if (a instanceof Error) throw a;
+    return a;
+  };
+  const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
+
+  assert.equal(opencode2Adapter.sessionId?.(seat2(p)), null);
+  assert.equal(await makeOpencode2Adapter(fake([])).isAlive(seat2(p)), false);
+  await assert.rejects(makeOpencode2Adapter(fake([])).deliver(seat2(p), 'hi'), /no opencode2 endpoint/);
+
+  // endpoint without session id is refused
+  writeOpencodeEndpoint('testbox', p, { port: 41235, password: 'pw' });
+  assert.equal(await makeOpencode2Adapter(fake([])).isAlive(seat2(p)), false);
+  await assert.rejects(makeOpencode2Adapter(fake([])).deliver(seat2(p), 'hi'), /no session id/);
+
+  writeOpencodeEndpoint('testbox', p, { port: 41235, password: 'pw', session: 'ses_abc' });
+  assert.equal(opencode2Adapter.sessionId?.(seat2(p)), 'ses_abc');
+
+  await makeOpencode2Adapter(fake([json({ ok: true })])).deliver(seat2(p), 'hello 2x');
+  assert.equal(calls[0]!.url, 'http://127.0.0.1:41235/api/session/ses_abc/prompt');
+  assert.equal(calls[0]!.init.method, 'POST');
+  assert.equal(calls[0]!.init.redirect, 'error');
+  assert.deepEqual(JSON.parse(calls[0]!.init.body), { text: 'hello 2x' });
+  assert.equal(calls[0]!.init.headers.authorization, 'Basic ' + Buffer.from('opencode:pw').toString('base64'));
+  await assert.rejects(makeOpencode2Adapter(fake([json({}, 500)])).deliver(seat2(p), 'x'), (e: Error) => /answered 500/.test(e.message) && !e.message.includes('pw'));
+
+  assert.equal(await makeOpencode2Adapter(fake([json({ id: 'ses_abc' })])).isAlive(seat2(p)), true);
+  assert.equal(calls.at(-1)!.url, 'http://127.0.0.1:41235/api/session/ses_abc');
+  // 2.x returns 200 HTML for unknown routes (like /global/health): never counts as alive
+  assert.equal(await makeOpencode2Adapter(fake([new Response('<!doctype html>', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } })])).isAlive(seat2(p)), false);
+  for (const st of [401, 403, 404]) assert.equal(await makeOpencode2Adapter(fake([json({}, st)])).isAlive(seat2(p)), false, String(st));
+  assert.equal(await makeOpencode2Adapter(fake([json({}, 500)])).isAlive(seat2(p)), true);
+  assert.equal(await makeOpencode2Adapter(fake([new DOMException('timed out', 'TimeoutError')])).isAlive(seat2(p)), true);
+  assert.equal(await makeOpencode2Adapter(fake([Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } })])).isAlive(seat2(p)), false);
+});
+
+test('opencode2 spec methods', () => {
+  assert.equal(opencode2Adapter.guardInstallSpec('/board', 'win32').targetPath, '~/.config/opencode/plugins/cb-guard-v2.js');
+  assert.equal(opencode2Adapter.guardInstallSpec('/board', 'win32').shimFile, '/board/kit/guard/shim-opencode.mjs');
+  assert.match(opencode2Adapter.mcpGate ?? '', /opencode2 mcp list/);
+  assert.deepEqual(opencode2Adapter.mcpOff('/board').args, []);
+  assert.match(opencode2Adapter.trustSpec([], 'win32').dialogHint, /OpenCode 2\.x/);
+  assert.equal(opencode2Adapter.userRulesFile('/h', {}), join('/h', '.config', 'opencode', 'AGENTS.md'));
 });

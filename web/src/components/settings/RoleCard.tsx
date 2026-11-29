@@ -42,7 +42,7 @@ export function ModelField({ agent, value, onChange, label, options, list, blank
       )}
       {typed && (
         <Input aria-label={list ? `${label}, typed` : label} value={value} onChange={(e) => onChange(e.target.value.trim())} spellCheck={false}
-          placeholder={blank ?? (agent === 'opencode' ? 'provider/model' : 'model name')} className="h-8 w-48 font-mono text-xs" />
+          placeholder={blank ?? (agent === 'opencode' || agent === 'opencode2' ? 'provider/model' : 'model name')} className="h-8 w-48 font-mono text-xs" />
       )}
       {used.length > 0 && (
         <span className="inline-flex flex-wrap gap-1" aria-label={`Models already used for ${label}`}>

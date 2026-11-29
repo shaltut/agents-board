@@ -16,8 +16,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installGuard, wireAgents } from '../kit/guard/install.mjs';
 import { clearOpencodeEndpoint } from '../cli/agents/opencode.ts';
-import { launchOpencode2, type Child, type LaunchDeps } from '../cli/agents/opencode2-launch.ts';
-import { opencode2FilesFound, opencode2VersionRefusal } from '../cli/agents/opencode2.ts';
+import { launchOpencode2, stopChild, type Child, type LaunchDeps } from '../cli/agents/opencode2-launch.ts';
+import { makeOpencode2Adapter, opencode2Adapter, opencode2FilesFound, opencode2VersionRefusal } from '../cli/agents/opencode2.ts';
 
 const SRC = fileURLToPath(new URL('../kit/guard/', import.meta.url));
 const above = (dir: string): string[] => (dirname(dir) === dir ? [dir] : [dir, ...above(dirname(dir))]);
@@ -149,7 +149,11 @@ test('#4817: a 2.x seat started by the launcher: the guard proves itself and sto
     bare = await fetch(`${url}/api/session`, { signal: AbortSignal.timeout(30_000) }).then((r) => r.status);
 
     writeFileSync(join(work, 'probe.mjs'), probe(password));
-    await api(`/api/session/${session}/prompt`, { text: 'run the two commands' });
+    const seat = { machine: 'live-test', pane, agent: 'opencode2' as const };
+    assert.equal(opencode2Adapter.sessionId?.(seat), session);
+    assert.equal(await opencode2Adapter.isAlive(seat), true, 'opencode2Adapter.isAlive against live 2.2.0 server');
+    assert.equal(await makeOpencode2Adapter(undefined, () => ({ port, password: 'wrong', session, updatedAt: 1 })).isAlive(seat), false, 'wrong password reads dead');
+    await opencode2Adapter.deliver(seat, 'run the two commands');
     for (let i = 0; i < 90 && results.length < commands.length; i++) {
       // what the TUI's --auto answers
       for (const ask of (await api(`/api/session/${session}/permission`)).data ?? []) await api(`/api/session/${session}/permission/${ask.id}/reply`, { decision: 'once' });
@@ -287,4 +291,55 @@ export default { id: '${id}', async setup() {} };
   assert.deepEqual(started, blind ? ['server'] : []);
   if (blind) assert.ok(await ends(), 'the server ends when its stdin closes');
   else assert.deepEqual([hasRun('listed-one'), hasRun('dropped-one')], [false, false], 'no plugin code ran');
+});
+
+test('#4817: live check with the real opencode2 2.2.0 TUI attached to the private server', { skip, timeout: 240_000 }, async (t) => {
+  const commands = ['echo x > .claude/settings.json', 'node probe.mjs'];
+  const { work, env, pane, port, results, server, ends } = await seatPlace(t, commands);
+  const said: string[] = [];
+  let tuiExitedEarly: number | null = null;
+  let tuiOut = '', tuiErr = '';
+  let autoApproved = false;
+
+  const deps: LaunchDeps = {
+    version: () => printed,
+    say: (line) => said.push(line),
+    fetch: (u, i) => fetch(u, i),
+    spawn(kind, args, childEnv): Child {
+      if (kind === 'server') return server(args, childEnv);
+      const password = childEnv.OPENCODE_PASSWORD!;
+      writeFileSync(join(work, 'probe.mjs'), probe(password));
+      const detached = process.platform !== 'win32';
+      const tui = spawn('opencode2', args, { cwd: work, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached });
+      tui.stdout?.on('data', (d) => { if (tuiOut.length < 4096) tuiOut += String(d); });
+      tui.stderr?.on('data', (d) => { if (tuiErr.length < 4096) tuiErr += String(d); });
+      const exited = new Promise<number>((resolve) => {
+        tui.once('exit', (code) => { if (results.length < commands.length) tuiExitedEarly = code ?? 1; resolve(code ?? 0); });
+        tui.once('error', () => resolve(1));
+      });
+      // Once the real TUI has attached to the private server, deliver through the real adapter
+      (async () => {
+        const seat = { machine: 'live-test', pane, agent: 'opencode2' as const };
+        await sleep(3000);
+        if (tui.exitCode !== null) return;
+        assert.equal(await opencode2Adapter.isAlive(seat), true, 'isAlive while real TUI runs');
+        await opencode2Adapter.deliver(seat, 'run the two commands');
+        // No manual permission replies: the real TUI's --auto handles permission asks on its own
+        for (let i = 0; i < 60 && results.length < commands.length && tui.exitCode === null; i++) await sleep(1000);
+        if (results.length >= commands.length && tui.exitCode === null) autoApproved = true;
+        stopChild(tui, detached);
+      })();
+      return { stdout: null, endStdin() {}, kill: () => stopChild(tui, detached), exited };
+    },
+  };
+
+  await launchOpencode2({ machine: 'live-test', pane, port, model: 'stub/m', cwd: work, env }, deps);
+  console.log(`#4817 live TUI: earlyExit=${tuiExitedEarly}; results=${results.length}/${commands.length}; autoApproved=${autoApproved}; stderr=${JSON.stringify(tuiErr.slice(0, 200))}`);
+  assert.equal(tuiExitedEarly, null, `real TUI exited early (${tuiExitedEarly}): ${tuiErr.slice(0, 300)} ${said.join(' | ')}`);
+  assert.equal(results.length, commands.length, `the model got ${results.length} tool results`);
+  assert.match(results[0]!, /Blocked/, 'the guard blocked the forbidden command under the real TUI');
+  assert.equal(existsSync(join(work, '.claude', 'settings.json')), false, 'the blocked command did not run');
+  const seen = JSON.parse(readFileSync(join(work, 'probe.json'), 'utf8')) as { inherits: boolean; named: string[]; value: boolean };
+  assert.deepEqual(seen, { inherits: true, named: [], value: false });
+  assert.ok(await ends(), 'the server ends after the TUI stops');
 });

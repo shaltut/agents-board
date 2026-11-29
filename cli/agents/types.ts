@@ -2,7 +2,7 @@
 import type { Runner } from '../squad-up.ts';
 
 export type { Runner };
-export type AgentKind = 'claude' | 'codex' | 'opencode' | 'agy';
+export type AgentKind = 'claude' | 'codex' | 'opencode' | 'opencode2' | 'agy';
 export type AgentState = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
 export type SeatHandle = { machine: string; pane: string; actor?: string; herdr?: string | null; herdrName?: string; agent: AgentKind };
 /** `args` are what follows `--` in `herdr agent start <name> --kind <kind> --pane <pane> -- <args>`. */

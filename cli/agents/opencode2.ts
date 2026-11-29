@@ -1,7 +1,14 @@
-// What a 2.x seat needs before anything is delivered to it (#4817 slice 2). Pure: no database.
+// What a 2.x seat needs before anything is delivered to it, and the opencode2 adapter (#4817 slice 2). Pure: no database.
 import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { checkedEffort } from './effort.ts';
+import { withNoPrompt } from './env.ts';
+import {
+  freellmRefusal, loadFreellmRule, normalizeAbs, OPENCODE_MODEL, opencodeAdapter, opencodeEnv, readOpencodeEndpoint, validPort,
+  type FreellmRule, type OpencodeEndpoint,
+} from './opencode.ts';
+import type { AgentAdapter, LaunchInput, SeatHandle } from './types.ts';
 
 // what a server or a file says goes to the pane quoted and cut, with one kind of slash
 const shown = (v: unknown) => JSON.stringify(typeof v === 'string' ? v.replace(/\\/g, '/') : v ?? null).slice(0, 200);
@@ -99,6 +106,8 @@ export function opencode2FilesRefusal(cwd: string, env: NodeJS.ProcessEnv, disk:
 /** The 2.x builds someone has watched call the guard's hook for a tool call (a blocked write, then a call that ran). The
  *  marker below shows the hook is in, not that OpenCode calls it, so a new build is added only after the same check. */
 export const OPENCODE2_ACCEPTED: readonly string[] = ['2.2.0'];
+/** The flags `cli/agents/opencode2-launch.ts` passes to the real `opencode2` TUI (checked by `cb doctor` against `--help`). */
+export const OPENCODE2_TUI_FLAGS: readonly string[] = ['--server', '--session', '--auto'];
 
 /** `opencode2 --version` prints one line, `opencode v<version>`. Anything else is refused. */
 export function opencode2VersionRefusal(printed: string): string | null {
@@ -137,3 +146,110 @@ export function guardProven(marker: string, nonce: string): boolean {
   if (!nonce) return false;
   try { return JSON.parse(readFileSync(marker, 'utf8'))?.nonce === nonce; } catch { return false; }
 }
+
+type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
+const auth = (ep: OpencodeEndpoint) => 'Basic ' + Buffer.from(`${ep.username || 'opencode'}:${ep.password}`).toString('base64');
+const base = (ep: OpencodeEndpoint) => `http://127.0.0.1:${ep.port}`;
+const TIMEOUT = 5000;
+
+/** The OpenCode 2.x adapter (#4817 slice 2). Launched through herdr `--kind opencode` via the PATH shim
+ *  (`kit/seat/opencode2-bin/opencode` -> `cli/agents/opencode2-launch.ts`), which starts a private `opencode2 serve --stdio`,
+ *  checks the files and the guard's in-server proof before creating a session, writes the 0600 endpoint file (with the
+ *  session id), and runs the TUI attached to it. Only the server and TUI get the password. */
+export function makeOpencode2Adapter(f: Fetch = (u, i) => fetch(u, i), readEp: typeof readOpencodeEndpoint = readOpencodeEndpoint, rule?: FreellmRule | null): AgentAdapter {
+  const call = (ep: OpencodeEndpoint, path: string, init: RequestInit = {}) =>
+    f(base(ep) + path, { ...init, redirect: 'error', headers: { authorization: auth(ep), 'content-type': 'application/json', ...(init.headers as object) }, signal: AbortSignal.timeout(TIMEOUT) });
+
+  return {
+    kind: 'opencode2',
+    relayStart: 'pane-prestart',
+
+    buildLaunch(l: LaunchInput) {
+      checkedEffort('opencode2', l.name, l.effort);
+      const model = l.model ?? '';
+      if (!model || !OPENCODE_MODEL.test(model)) throw new Error(`opencode2 model must be provider/model (got ${JSON.stringify(l.model)})`);
+      const cwd = normalizeAbs(l.cwd);
+      if (!cwd) throw new Error(`opencode2 launch needs an absolute cwd (got ${JSON.stringify(l.cwd)})`);
+      if (model.startsWith('freellmapi/')) { const r = freellmRefusal(cwd, rule === undefined ? loadFreellmRule() : rule); if (r) throw new Error(r); }
+      const raw = withNoPrompt(opencodeEnv(l.env));
+      const port = Number(raw.CB_OPENCODE_PORT);
+      if (!validPort(port)) throw new Error('opencode2 launch needs env CB_OPENCODE_PORT (1024-65535)');
+      if (Object.keys(raw).some((k) => /^OPENCODE_(?:SERVER_)?PASSWORD$/i.test(k))) {
+        throw new Error('opencode2 launch refuses OPENCODE_PASSWORD / OPENCODE_SERVER_PASSWORD in its env: the launch env goes on herdr\'s argv; the launcher makes the password for the server and TUI only');
+      }
+      const env = Object.fromEntries(Object.entries(raw).filter(([k]) => !/^OPENCODE_CONFIG/i.test(k)));
+      return {
+        kind: 'opencode',
+        args: [cwd, '--port', String(port), '--model', model],
+        env: { ...env, OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: '1', OPENCODE_DISABLE_AUTOUPDATE: '1' },
+        prestart: { args: [] },
+      };
+    },
+
+    // 2.x API (seen live on 2.2.0): POST /api/session/<id>/prompt with { text }; session id comes from the endpoint file.
+    async deliver(seat: SeatHandle, text: string) {
+      const ep = readEp(seat.machine, seat.pane);
+      if (!ep) throw new Error('no opencode2 endpoint for this seat');
+      if (!ep.session) throw new Error('opencode2 endpoint has no session id');
+      const r = await call(ep, `/api/session/${encodeURIComponent(ep.session)}/prompt`, { method: 'POST', body: JSON.stringify({ text }) });
+      if (!r.ok) throw new Error(`opencode2 prompt answered ${r.status}`);
+    },
+
+    // Never /global/health (2.x answers 200 with its web app HTML on unknown paths). Check the seat's session on /api:
+    // 401/403/404 or an HTML page is dead; an API JSON answer (or 5xx from our server) or a timeout is alive.
+    async isAlive(seat) {
+      const ep = readEp(seat.machine, seat.pane);
+      if (!ep || !ep.session) return false;
+      try {
+        const r = await call(ep, `/api/session/${encodeURIComponent(ep.session)}`);
+        if (r.status === 401 || r.status === 403 || r.status === 404) return false;
+        if (r.ok && /text\/html/i.test(r.headers.get('content-type') ?? '')) return false;
+        return true;
+      } catch (e) {
+        const n = (e as any)?.name;
+        return n === 'TimeoutError' || n === 'AbortError';
+      }
+    },
+
+    sessionId(seat) {
+      return readEp(seat.machine, seat.pane)?.session ?? null;
+    },
+
+    readStatus: (seat, herdrAgent) => opencodeAdapter.readStatus(seat, herdrAgent),
+    close: (seat, run) => opencodeAdapter.close(seat, run),
+    atQuotaBanner: (paneTail) => opencodeAdapter.atQuotaBanner(paneTail),
+    detectQuotaStop: (seat, herdrAgent, paneTail) => opencodeAdapter.detectQuotaStop(seat, herdrAgent, paneTail),
+
+    guardInstallSpec(boardDir) {
+      const t = 'shell|edit|write|patch|apply_patch|multiedit|read|grep|glob|list|question';
+      return {
+        targetPath: '~/.config/opencode/plugins/cb-guard-v2.js',
+        shimFile: `${boardDir.replace(/[\/\\]+$/, '')}/kit/guard/shim-opencode.mjs`,
+        matchers: { win32: t, darwin: t, linux: t },
+        notes: 'A 2.x {id, setup} plugin whose ctx.tool.hook("execute.before") runs the shim, throws Error(reason) on {"decision":"block"} or any shim failure, and writes its launch proof marker once hooked and self-tested',
+      };
+    },
+
+    userRulesFile: (home, env) => opencodeAdapter.userRulesFile(home, env),
+    instructionMapping: (launch) => opencodeAdapter.instructionMapping(launch),
+
+    trustSpec() {
+      return { dialogHint: 'none expected: OpenCode 2.x has no folder-trust dialog (--auto answers permission prompts)', extraArgs: [] };
+    },
+
+    disableAskSpec: () => opencodeAdapter.disableAskSpec(),
+
+    mcpGate: 'no enabled "mcp" entry in the OpenCode config the seat loads on its machine (~/.config/opencode/opencode.json[c], ' +
+      "the repo's opencode.json[c]; check: opencode2 mcp list from the seat's folder lists none): " +
+      'OpenCode 2.x has no per-run MCP off flag (the launcher drops OPENCODE_CONFIG*)',
+    mcpOff() {
+      return {
+        args: [],
+        env: {},
+        note: 'nothing is added to the launch; the launcher drops OPENCODE_CONFIG*, and the guard shim refuses unknown tools (including MCP tools) in a seat',
+      };
+    },
+  };
+}
+
+export const opencode2Adapter: AgentAdapter = makeOpencode2Adapter();

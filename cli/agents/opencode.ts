@@ -21,7 +21,7 @@ export const OPENCODE_MODEL = /^[a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9
 export const opencodeEndpointPath = (machine: string, pane: string) => join(tmpdir(), `cb-seat-${seatKey(machine, pane)}.opencode.json`);
 
 const USERNAME = /^[A-Za-z0-9._-]+$/; // a ":" would break Basic auth
-const validPort =(p: unknown): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1024 && p <= 65535;
+export const validPort = (p: unknown): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1024 && p <= 65535;
 
 /** Atomic and 0600: a reader sees the old file or the new one. The caller (squad-up, before `herdr agent start`) picks the port and password. */
 export function writeOpencodeEndpoint(machine: string, pane: string, ep: { port: number; password: string; username?: string; session?: string }): void {
