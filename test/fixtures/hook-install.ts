@@ -52,6 +52,9 @@ export async function hookInstall(after: (fn: () => unknown) => void) {
     writeKey: (text = SYNTHETIC_KEY) => writeFileSync(join(keys, 'machine.key'), `${text}\n`),
     /** Runs a hook of the copy as Claude does. */
     run: (hook: string, stdin: unknown, env: Record<string, string>) => exec([join(root, 'hooks', hook)], JSON.stringify(stdin), env),
+    /** Starts a long-running script of the copy, such as a relay. Stop it by the handle returned. */
+    start: (script: string, argv: string[], env: Record<string, string>) =>
+      spawn(process.execPath, [join(root, script), ...argv], { cwd: root, env: envFor(env), stdio: 'ignore' }),
     /** Runs cb of the copy. */
     cb: (args: string[], env: Record<string, string>) => exec([join(root, 'cli', 'cb.ts'), ...args], '', env),
     /** Runs cb of the copy and waits for it, this thread stopped: the board it calls must answer from another one. */
