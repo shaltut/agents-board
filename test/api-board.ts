@@ -29,9 +29,21 @@ export async function apiBoardFor() {
   const seen: string[] = []; // the function of each call, as it arrived
   // each call with when it arrived and how it was answered (a 429 keeps the board's words), for the load test (#4931)
   const calls: { fn: string; at: number; status: number; error?: string }[] = [];
-  const holds: { fn: string; claimed: boolean; released: boolean; reply?: () => void }[] = [];
+  type Hold = { fn: string; claimed: boolean; released: boolean; resume?: () => void };
+  const holds: Hold[] = [], requests: Hold[] = [];
+  const holdOnce = (list: Hold[], fn: string) => {
+    const h: Hold = { fn, claimed: false, released: false };
+    list.push(h);
+    return { waiting: () => !!h.resume, release: () => {
+      if (h.released) return;
+      h.released = true;
+      const at = list.indexOf(h);
+      if (at >= 0) list.splice(at, 1);
+      h.resume?.();
+    } };
+  };
   let inFlight = 0, peak = 0;
-  const proxy = http.createServer((req, res) => {
+  const proxy = http.createServer(async (req, res) => {
     const fn = /^\/w\/v1\/call\/(\w+)$/.exec(req.url ?? '')?.[1];
     const stream = req.url!.startsWith('/w/v1/events');
     // the proxy's own 502, with none of the board's headers: what it answers while the board's container is recreated
@@ -50,6 +62,13 @@ export async function apiBoardFor() {
       req.resume();
       return void res.writeHead(429, { 'x-cb-proto': '1' }).end(JSON.stringify({ ok: false, error: 'too many calls in flight' }));
     }
+    const pending = requests.find((h) => h.fn === fn && !h.claimed);
+    if (pending) {
+      pending.claimed = true;
+      // No backend request exists yet: even SQL that changes a session has not run.
+      await new Promise<void>((resume) => { pending.resume = resume; });
+      if (req.destroyed || res.destroyed) return;
+    }
     const forward = http.request({ host: '127.0.0.1', port: inner, path: req.url, method: req.method, headers: req.headers }, (back) => {
       if (record) record.status = back.statusCode!;
       if (record && back.statusCode === 429) {
@@ -66,7 +85,7 @@ export async function apiBoardFor() {
           // the board has done the call; the worker never hears it
           if (lose?.(fn, JSON.parse(text).result)) { lose = null; return void req.socket.destroy(); }
           const reply = () => { res.writeHead(back.statusCode!, back.headers).end(text); };
-          if (hold && !hold.released) hold.reply = reply;
+          if (hold && !hold.released) hold.resume = reply;
           else reply();
         });
         return;
@@ -102,17 +121,9 @@ export async function apiBoardFor() {
     /** The reply of the next call this says yes to is lost, after the board has run it. */
     loseReply: (which: (fn: string, result: unknown) => boolean) => { lose = which; },
     /** The next reply of this function waits after the board ran it, until release. Other calls still work. */
-    holdReply(fn: string) {
-      const h = { fn, claimed: false, released: false, reply: undefined as (() => void) | undefined };
-      holds.push(h);
-      return { waiting: () => !!h.reply, release: () => {
-        if (h.released) return;
-        h.released = true;
-        const at = holds.indexOf(h);
-        if (at >= 0) holds.splice(at, 1);
-        h.reply?.();
-      } };
-    },
+    holdReply: (fn: string) => holdOnce(holds, fn),
+    /** The next request of this function waits before reaching the board or executing any SQL, until release. */
+    holdRequest: (fn: string) => holdOnce(requests, fn),
     /** Ends every open stream and refuses new ones, until restoreStreams. */
     cutStreams: () => { cut = true; for (const s of streams) s.destroy(); },
     /** Answers every notice stream 502, as a proxy that cannot pass it does, until restoreStreams. Calls still work. */

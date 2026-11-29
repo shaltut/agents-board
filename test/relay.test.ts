@@ -1818,12 +1818,12 @@ test('API mode: the board answers 502 while it restarts: the relay stays, tries 
 });
 
 /** A seat whose relay raises an uncaught error when the test says (test/relay-throw.mjs). */
-async function throwingSeat(name: string) {
+async function throwingSeat(name: string, sessionId?: string) {
   const s = await apiSeat(name);
   const flag = join(KEYS, `throw-${name}-${process.pid}.json`);
   fs.rmSync(flag, { force: true });
   const preload = pathToFileURL(resolve('test/relay-throw.mjs')).href;
-  const env = { ...seatEnv(s.pane, sockPath(`api-${name}`)), ...onKey, CB_TEST_THROW_FLAG: flag, NODE_OPTIONS: `--import ${preload}` };
+  const env = { ...seatEnv(s.pane, sockPath(`api-${name}`)), ...onKey, CLAUDE_CODE_SESSION_ID: sessionId, CB_TEST_THROW_FLAG: flag, NODE_OPTIONS: `--import ${preload}` };
   return { ...s, start: () => spawnChild('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env }),
     raise: (want: { how: 'throw' | 'reject'; code?: string }) => fs.writeFileSync(flag, JSON.stringify(want)) };
 }
@@ -1847,24 +1847,42 @@ for (const how of ['throw', 'reject'] as const) {
   });
 }
 
-test('API mode: crash while a read waits: only the replacement delivers and marks after seat release (#4942)', apiOnly, async () => {
-  const s = await throwingSeat('crash-read');
+for (const stage of ['request', 'reply'] as const) {
+test(`API mode: crash while an inbox ${stage} waits: drain its session write before replacement (#4942)`, apiOnly, async () => {
+  const s = await throwingSeat(`crash-read-${stage}`, 'old-session');
+  await s.sql`select cb.inbox(${M}, ${s.pane}, 0, 'old-session')`;
   await s.sql`select cb.answer('1', 'Ship now')`;
-  const read = worker!.holdReply('inbox_ping'), report = worker!.holdReply('relay_exit');
+  const read = stage === 'request' ? worker!.holdRequest('inbox_ping') : worker!.holdReply('inbox_ping');
+  const report = worker!.holdReply('relay_exit');
   const relay = s.start();
   let next: ReturnType<typeof spawn> | undefined, nextRead: ReturnType<NonNullable<typeof worker>['holdReply']> | undefined;
   const marks = () => worker!.seen.filter((fn) => /^(answer_delivered|ask_delivered|broadcast_seen)$/.test(fn)).length;
   const before = marks();
   try {
-    assert.ok(await until(read.waiting, 15_000), 'old relay is waiting for its inbox reply');
+    assert.ok(await until(read.waiting, 15_000), `old relay is waiting for its inbox ${stage}`);
+    if (stage === 'request') assert.equal(worker!.calls.filter((c) => c.fn === 'inbox_ping').at(-1)!.status, 0, 'the old request has not reached SQL');
     s.raise({ how: 'reject' });
+    assert.ok(await until(() => /crashed:/.test(relayLog(s.pane)), 10_000), relayLog(s.pane));
+    await wait(2500);
+    assert.equal(lockHolder(s.pane), relay.pid, 'a pending inbox call can still reset the binding: retain ownership until it settles');
+    next = s.start();
+    assert.equal(await Promise.race([exitOf(next), wait(10_000).then(() => 'still running')]), 0, 'a replacement cannot overlap the session write');
+    read.release();
     assert.ok(await until(() => report.waiting() && lockHolder(s.pane) === 0, 10_000), relayLog(s.pane));
+    assert.match(relayLog(s.pane), /check stopped:/);
+    assert.equal(s.inbox.got.length, 0, 'the old reply must not deliver during crash cleanup');
+    assert.equal(marks(), before, 'the old reply must not acknowledge anything');
+    // The new agent's session is established and bound before its relay starts. The old session's request must
+    // already be finished: it would otherwise reset this actor/project/role when it eventually reached cb.inbox.
+    fs.rmSync(seatFiles(s.pane).endpoint, { force: true });
+    writeClaudeEndpoint(M, s.pane, { socket: sockPath(`api-crash-read-${stage}`), token: 'tok', sessionId: 'new-session' });
+    await s.sql`select cb.inbox(${M}, ${s.pane}, 0, 'new-session')`;
+    await s.sql`select cb.iam(${M}, ${s.pane}, 'W2@testbox', 'demo', 'builder')`;
+    await s.sql`select cb.inbox(${M}, ${s.pane}, 0, 'new-session')`;
     nextRead = worker!.holdReply('inbox_ping');
     next = s.start();
     assert.ok(await until(() => nextRead!.waiting() && lockHolder(s.pane) === next!.pid, 15_000), relayLog(s.pane));
     assert.equal(relay.exitCode, null, 'the crashed relay is still waiting to report its exit');
-    read.release();
-    assert.ok(await until(() => /check stopped:/.test(relayLog(s.pane)) || s.inbox.got.length > 0 || marks() > before, 10_000), relayLog(s.pane));
     assert.equal(s.inbox.got.length, 0, 'the old reply must not deliver after releasing its seat');
     assert.equal(marks(), before, 'the old reply must not acknowledge anything');
     assert.equal((await s.delivered()).status, 'answered');
@@ -1872,6 +1890,8 @@ test('API mode: crash while a read waits: only the replacement delivers and mark
     assert.ok(await until(() => s.inbox.got.length > 0, 15_000), relayLog(s.pane));
     for (let i = 0; i < 100 && (await s.delivered()).status !== 'delivered'; i++) await wait(100);
     assert.equal((await s.delivered()).status, 'delivered', 'the replacement marks its own push');
+    const [binding] = await s.sql`select actor, project, role, session_id from cb.sessions where machine = ${M} and pane = ${s.pane}`;
+    assert.deepEqual({ ...binding }, { actor: 'W2@testbox', project: 'demo', role: 'builder', session_id: 'new-session' }, 'the replacement binding survives the old relay');
     assert.equal(s.inbox.got.length, 1, 'only the replacement pushes the answer');
     const bridgeOwner = () => { try { return JSON.parse(fs.readFileSync(seatFiles(s.pane).bridge, 'utf8')).pid; } catch { return 0; } };
     assert.ok(await until(() => bridgeOwner() === next!.pid, 10_000), 'the resumed old read must not start a bridge over its replacement');
@@ -1883,6 +1903,7 @@ test('API mode: crash while a read waits: only the replacement delivers and mark
     await s.end(next ?? relay);
   }
 });
+}
 
 test('API mode: crash while a mark waits: the seat stays owned until the in-flight mark settles (#4942)', apiOnly, async () => {
   const s = await throwingSeat('crash-mark');

@@ -239,8 +239,8 @@ const release = () => { try { if (lockPid() === process.pid) writeFileSync(LOCK,
 let leaving = false; // set once, by whatever ends this relay
 const STOPPED = new Error('relay leaving or seat lock taken');
 const requireSeat = () => { if (leaving || lockPid() !== process.pid) throw STOPPED; };
-// Reads may resume after a crash freed the seat. Every push/write checks ownership when it starts; ones already
-// started must settle before crash cleanup releases the lock, so a replacement cannot overlap those side effects.
+// Every push/write checks ownership when it starts; ones already started must settle before crash cleanup releases
+// the lock. This includes inbox_ping: a late session id there can reset the binding, even if its reply is discarded.
 const effects = new Set<Promise<unknown>>();
 async function effect<T>(run: () => Promise<T>): Promise<T> {
   requireSeat();
@@ -414,7 +414,7 @@ async function check() {
       const gen = bindGen, n = ++pings, sid = sessionNow();
       vouch.sent(n);
       lastSession = sid;
-      const i = await call('inbox_ping', { machine: M, pane: PANE, after_event: after, session: sid, n }, board);
+      const i = await mark('inbox_ping', { machine: M, pane: PANE, after_event: after, session: sid, n });
       requireSeat();
       heard = true;
       // 'project' in i: a board older than #3256 doesn't say it, so cb looks itself up
