@@ -2,7 +2,8 @@
 // API, plus the calls hooks and cb make through them, against the server's own limits (calls a minute and calls in
 // flight, per key). It prints what it measured ("LOAD" lines) and fails only if a line never reaches its seat: the
 // numbers are for deciding the limits, not a speed test. Test database and in-process server only.
-// Run alone: cb run test --files test/load-key.test.ts (it takes minutes).
+// The scenarios named long-load take minutes: the suite (pnpm test) leaves them out by that name. Naming this file
+// runs all five: cb run test --files test/load-key.test.ts. Run it on demand, and once before the cut-over (S7).
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
@@ -236,17 +237,17 @@ test('2: the same burst while every seat runs hooks and cb through its relay', {
   });
 });
 
-test('3: a change every 150 ms for 40 s (closer than the relay waits for the board to settle)', { timeout: 300_000 }, async () => {
+test('long-load 3: a change every 150 ms for 40 s (closer than the relay waits for the board to settle)', { timeout: 300_000 }, async () => {
   await setUp();
   await measure('3: a message every 150 ms for 40 s', (send) => churn('d', 150, 40_000, send));
 });
 
-test('4: a change every 300 ms for 75 s, at the real limit', { timeout: 300_000 }, async () => {
+test('long-load 4: a change every 300 ms for 75 s, at the real limit', { timeout: 300_000 }, async () => {
   await setUp();
   await measure('4: a message every 300 ms for 75 s, 1200 calls a minute', (send) => churn('e', 300, 75_000, send));
 });
 
-test('5: the same with no limit a minute, to see what the limit costs', { timeout: 300_000 }, async () => {
+test('long-load 5: the same with no limit a minute, to see what the limit costs', { timeout: 300_000 }, async () => {
   await setUp();
   process.env.CB_API_RATE = '1000000'; // the server reads it on every call, in this process
   try {
