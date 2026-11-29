@@ -308,21 +308,21 @@ function claudeInbox(): boolean {
 }
 
 /** Is this seat's relay running? Same lock file as cli/relay.ts LOCK (or a pre-Stage B relay's). null = it cannot run here. */
-function relayOn(): boolean | null {
+function relayOn(agent?: string | null): boolean | null {
   if (!pane) return null;
   for (const k of relayKeys())
     try {
       const pid = Number(readFileSync(join(tmpdir(), `cb-relay-${k}.pid`), 'utf8'));
       if (pid > 0) { process.kill(pid, 0); return true; }
     } catch {}
-  if ((process.env.CB_AGENT || 'claude') === 'claude' && !claudeInbox()) return null;
+  if ((process.env.CB_AGENT || agent || 'claude') === 'claude' && !claudeInbox()) return null;
   return false;
 }
 
 /** cb start: where this session stands and the one thing to run next. Read-only. --json (#4513): who, project, relay, and the text. */
 async function start(): Promise<{ out: string; json: unknown }> {
   const [row] = pane ? await call('session_binding', { machine: machine(), pane }) : [];
-  const relay = relayOn();
+  const relay = relayOn(row?.agent);
   const projects = async () => (await call('start_projects')) // #4559: only projects that get work
     .map((p: any) => `    ${p.slug.padEnd(16)} ${p.next} next, ${p.doing} in progress, ${p.live} sessions live`).join('\n') || '    (none yet: cb help project)';
   const via = o.as ? '--as' : process.env.CB_ACTOR ? '$CB_ACTOR' : row?.project ? 'bound to this pane' : 'not bound'; // the relay's own row (before cb iam) has no project
@@ -420,9 +420,10 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
     if (sub === 'add') {
       if (!a.length) throw new Error('usage: cb mem add [project|global] "<title>" -k fact|gotcha|rule|runbook [-b "<body>"]. Details: cb help mem');
       if (!o.kind) throw new Error('say what it is: -k fact (system state), gotcha (a trap), rule (standing practice: Ahmed confirms), runbook (a procedure). Details: cb help mem');
-      const project = a.length > 1 ? a[0] : sessionProject;
+      const project = o.project ?? (a.length > 1 ? a[0] : sessionProject);
       if (!project) throw new Error('name the project (or global): cb mem add <project> "<title>" -k <kind>, or bind this pane first with cb iam <name> <project>');
-      const m: any = await call('mem_add', { project, title: a.length > 1 ? a.slice(1).join(' ') : a[0], kind: o.kind, body: o.body ?? '',
+      const title = (o.project || a.length < 2 ? a : a.slice(1)).join(' ');
+      const m: any = await call('mem_add', { project, title, kind: o.kind, body: o.body ?? '',
         task_id: o.task ?? null, review: o.review ?? null, links: links(), machine: o.machine ?? null,
         tags: o.labels ? o.labels.split(',') : [], actor, propose: o.propose ?? false });
       return { out: after(m, 'added'), json: m };
@@ -446,7 +447,8 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
         : { out: `nothing about "${q}" in ${scope} or any other project${oldHint}`, json: [] };
     }
     if (sub === 'list') {
-      const rows: any = await call('mem_list', { project: a[0] ?? sessionProject ?? null, kind: o.kind ?? null, include_old: !!o.all });
+      if (o.project && a[0]) throw new Error('give the project once: cb mem list <project>, or cb mem list --project <project>');
+      const rows: any = await call('mem_list', { project: o.project ?? a[0] ?? sessionProject ?? null, kind: o.kind ?? null, include_old: !!o.all });
       return { out: rows.map(memLine).join('\n') || 'no memory here yet: cb mem add <project> "<title>" -k fact', json: rows };
     }
     if (sub === 'show') {
@@ -634,10 +636,11 @@ async function run(): Promise<unknown> {
     case 'sessions': {
       const rows: any = await call('sessions_overview', { project: args[0] ?? sessionProject ?? null });
       const idle = (r: any) => (r.last ? (Date.now() - +new Date(r.last.at)) / 60000 : Infinity);
-      const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable);
+      const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable || r.stuck);
       const out = open.map((r: any) => {
         const head = `${r.actor}${r.role ? ` (${r.role})` : ''} ${r.live ? 'relay live' : 'no relay'}${r.pane ? ` · ${r.pane}` : ''} · idle ${dur(idle(r))}` +
           ` · ${r.queued} queued · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
+          (r.stuck ? `  ⚠ stuck (${r.stuck})` : '') +
           (!r.live && r.doing.length && idle(r) > 60 ? '  ⚠ holds work, gone quiet' : '');
         const drift = modelDrift(r); // #4786
         const u = r.unreachable; // #4860
@@ -914,6 +917,7 @@ ${body}`, json: pg };
     case 'faults': return faultsCmd({ since: o.since }); // #4535: this machine's fault log; never the board
     case 'key': return keyCmd(args); // #3222 S3: this machine's board key; never the database
     case 'keys': { // #3222 S3: the board's worker keys; no worker key may list them, so this needs the database
+      if (args.length) throw new Error('cb keys takes no arguments (to install or check this machine\'s key, run: cb key install <kind> or cb key check). Run: cb help keys');
       const rows: any[] = await call('keys_list');
       const ago = (t: string) => `${dur((Date.now() - +new Date(t)) / 60000)} ago`;
       const out = rows.map((k) => [
@@ -943,6 +947,7 @@ ${body}`, json: pg };
     case 'doctor':
       return doctorCmd({ root: o.root, manifest: o.manifest });
     case 'update': {
+      if (o.check && o.rollback) throw new Error('give one of --check or --rollback, not both: nothing was changed. Run: cb update --check, or cb update --rollback');
       // the copy's path as cb was started (a link after the first install), not the real folder of the version in use
       const root = o.root ?? resolve(dirname(startedAs(process.argv[1], import.meta.filename)), '..');
       if (o.rollback) { const r = rollback({ root, force: !!o.force }); return { out: r.lines.join('\n'), json: r.json }; }

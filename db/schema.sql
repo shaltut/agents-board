@@ -304,6 +304,9 @@ alter table cb.sessions add column if not exists running_model text;
 -- #4766: the effort the session was started with, as it says (cb.seat_effort): a level, 'default' for none given to it,
 -- null when it said nothing (a session from before, or bound by hand): then the supervisor does not judge it
 alter table cb.sessions add column if not exists effort text;
+-- #4942: what the seat's relay said as it left, and when (cb.relay_exit)
+alter table cb.sessions add column if not exists relay_exit text;
+alter table cb.sessions add column if not exists relay_exit_at timestamptz;
 -- #3221: a relay holding low-priority notices (runner results, GitHub, digests, nudges, card edits, broadcasts, memory)
 -- marks it here: hold_from is the card-event cursor (`after`) the held read used, hold_at when the hold began. A relay
 -- that restarts mid-hold reads from hold_from again and keeps the window's clock, so nothing held is lost or doubled.
@@ -325,6 +328,9 @@ create index if not exists events_task on cb.events (task_id);
 -- #4940: the messages to one seat since a time (cb._unreachable's waiting count, once per actor in cb.sessions_overview;
 -- the inbox's own list). Without it each count read every event of the last day: the overview went from 0.12 s to 0.9 s.
 create index if not exists events_message_to on cb.events ((data ->> 'to'), at) where kind = 'message';
+-- #5008: cb._quota_noted looks up the latest supervisor stop event for one session (called per actor in sessions_overview
+-- and supervise_state); partial index keeps that lookup O(log N) over supervisor events only.
+create index if not exists events_supervisor_session on cb.events ((data ->> 'session'), at desc) where actor = 'supervisor';
 -- #4873: card search (cb.task_find). Without these each search parsed every card, and with notes every note: 0.6-2.2 s on
 -- the live board. One index for the full-text match and one for the substring match, on each table. The expressions and
 -- the kinds must stay written as task_find writes them, or the planner reads the whole table again.
@@ -405,6 +411,7 @@ drop function if exists cb.mine cascade;
 drop function if exists cb._seat_name cascade;
 drop function if exists cb.iam cascade;
 drop function if exists cb.seat_model cascade;
+drop function if exists cb.relay_exit cascade;
 drop function if exists cb.seat_effort cascade;
 drop function if exists cb._running_model cascade;
 drop function if exists cb._model_differs cascade;
@@ -413,6 +420,7 @@ drop function if exists cb.inbox cascade;
 drop function if exists cb._person cascade;
 drop function if exists cb.broadcast cascade;
 drop function if exists cb._unreachable cascade;
+drop function if exists cb._quota_noted cascade;
 drop function if exists cb.sessions_overview cascade;
 drop function if exists cb.tell cascade;
 drop function if exists cb.type_to cascade;
@@ -2099,6 +2107,17 @@ begin
    where s.machine = lower(trim(machine)) and s.pane = trim(pane) and s.running_model is distinct from mo;
 end $$;
 
+-- #4942: why the seat's relay left, in its own words (an error's name and code, cli/relay-crash.ts), cut to one short
+-- line. It counts only while no relay has checked in since (cb._unreachable). true: the pane has a row
+create function cb.relay_exit(machine text, pane text, why text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+begin
+  update cb.sessions s set relay_exit_at = now(),
+         relay_exit = nullif(left(trim(regexp_replace(why, '[[:space:][:cntrl:]]+', ' ', 'g')), 120), '')
+   where s.machine = lower(trim(machine)) and s.pane = trim(pane);
+  return found;
+end $$;
+
 -- #4766: what the session says it was started with (cb iam --effort, from its first prompt). A function of its own, not
 -- an argument of cb.iam, so a board rolled back past it still binds (the CLI skips a missing function)
 create function cb.seat_effort(machine text, pane text, effort text) returns void language plpgsql as $$
@@ -2148,14 +2167,16 @@ create or replace trigger events_ran before insert on cb.events for each row whe
 -- 90 s, as live below), and either it wrote to the board in the last 30 minutes and more than 90 s past that check-in
 -- (so it runs: a seat started by hand has no relay, and its name stays on the pane that had it before), or messages of
 -- the last 24 h wait for it. A name never bound counts when it writes and holds work. Null: nothing to say, which
--- includes a seat that stopped with nothing after its last check-in, and one the supervisor is closing
+-- includes a seat that stopped with nothing after its last check-in, and one the supervisor is closing. #4942: a relay
+-- that said why it left (cb.relay_exit) is listed at once, whatever the seat wrote or waits for, until one checks in
 create function cb._unreachable(who text) returns jsonb language plpgsql stable as $$
-declare s cb.sessions; wrote timestamptz; waits int; held text;
+declare s cb.sessions; wrote timestamptz; waits int; held text; gone boolean;
 begin
   if who is null or who in ('ahmed', 'relay', 'unknown', 'board', 'supervisor', 'runner', 'github')
      or exists (select 1 from cb.users u where u.name = who) then return null; end if;
   select * into s from cb.sessions x where x.actor = who order by x.last_seen desc limit 1;
-  if s.last_seen > now() - interval '90 seconds' or s.closing_at > now() - interval '5 minutes' then return null; end if;
+  gone := coalesce(s.relay_exit is not null and s.relay_exit_at >= s.last_seen and s.relay_exit_at > now() - interval '24 hours', false);
+  if (not gone and s.last_seen > now() - interval '90 seconds') or s.closing_at > now() - interval '5 minutes' then return null; end if;
   -- as cb._board_active: a follow-up question opening is written as its asker by whoever answered the parent
   select max(e.at) into wrote from cb.events e
    where e.actor = who and e.at > now() - interval '30 minutes' and not (e.kind = 'asked' and e.data ? 'opened_by');
@@ -2170,12 +2191,25 @@ begin
       select t.project from cb._held_parts() h join cb.tasks t on t.id = h.task_id where h.assignee = who and h.status = 'in_progress') w
      limit 1;
     if wrote is null or held is null then return null; end if;
-  elsif wrote is null and waits = 0 then return null;
+  elsif not gone and wrote is null and waits = 0 then return null;
   end if;
   return jsonb_build_object('actor', who, 'project', coalesce(s.project, held), 'machine', s.machine, 'pane', s.pane,
     'relay_mins', floor(extract(epoch from now() - s.last_seen) / 60)::int,
-    'wrote_mins', floor(extract(epoch from now() - wrote) / 60)::int, 'waiting', waits);
+    'wrote_mins', floor(extract(epoch from now() - wrote) / 60)::int, 'waiting', waits)
+    || case when gone then jsonb_build_object('exit', s.relay_exit,
+         'exit_mins', floor(extract(epoch from now() - s.relay_exit_at) / 60)::int) else '{}'::jsonb end;
 end $$;
+
+-- #4787, #5008: whether the supervisor's quota, no_backup or refused note on a session still stands: it has neither
+-- bound anew (bound), acted on the board nor been switched since. A standing note is not said again and marks the seat
+-- stuck in sessions_overview.
+create function cb._quota_noted(who text, what text, bound timestamptz) returns boolean language sql stable as $$
+  select exists (select 1 from cb.events e where e.actor = 'supervisor' and e.data ->> 'what' = what and e.data ->> 'session' = who
+     and e.at > greatest(coalesce(bound, '-infinity'),
+                         coalesce((select max(x.at) from cb.events x where x.actor = who), '-infinity'),
+                         coalesce((select max(x.at) from cb.events x where x.actor = 'supervisor' and x.data ->> 'what' = 'switch'
+                                     and x.data ->> 'session' = who), '-infinity')))
+$$;
 
 -- One row per session/worker: bound sessions (cb iam), plus anyone who acted or holds open work in
 -- the last week. live = its relay checked in within 90s (relays poll every 30s).
@@ -2190,6 +2224,10 @@ begin
       'actor', a.actor, 'project', s.project, 'machine', s.machine, 'pane', s.pane, 'last_seen', s.last_seen,
       'live', coalesce(s.last_seen > now() - interval '90 seconds', false),
       'unreachable', cb._unreachable(a.actor),  -- #4860
+      'stuck', case
+        when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal'
+        when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota'
+      end,  -- #5008
       'role', case when cb._pipeline(s.project) then cb._role(a.actor) else s.role end, 'area', s.area, 'model', s.model,
       'running_model', cb._running_model(s.machine, s.pane),  -- #4786
       'model_differs', cb._model_differs(s.model, cb._running_model(s.machine, s.pane)),
@@ -2913,7 +2951,9 @@ begin
     'no_relay', case when off then '[]'::jsonb else coalesce((select jsonb_agg(u.j order by u.j ->> 'actor')
       from (select e.actor as name from cb.events e where e.at > now() - interval '30 minutes'
             union
-            select e.data ->> 'to' from cb.events e where e.kind = 'message' and e.at > now() - interval '24 hours') c
+            select e.data ->> 'to' from cb.events e where e.kind = 'message' and e.at > now() - interval '24 hours'
+            union
+            select s.actor from cb.sessions s where s.relay_exit_at > now() - interval '24 hours') c
      cross join lateral (select cb._unreachable(c.name) as j offset 0) u
      where u.j is not null and (p is null or u.j ->> 'project' = p) and cb._live(u.j ->> 'project')), '[]') end,
     -- in progress, and the holder has written nothing anywhere for 30 minutes (relay heartbeats don't count)
@@ -5085,9 +5125,10 @@ begin
     union all
     select 12, false, e.id, (e.data ->> 'session') || case e.data ->> 'what' when 'down_again' then ' down again' when 'failed' then ' failed to start'
                                                         when 'quota' then ' stopped by its quota' when 'switch' then ' switched to a backup'
-                                                        when 'no_backup' then ' has no backup that can start' else ' blocked' end
+                                                        when 'no_backup' then ' has no backup that can start'
+                                                        when 'refused' then ' stuck on a provider refusal' else ' blocked' end
                             || coalesce(': ' || (e.data ->> 'note'), '')
-      from cb.events e where e.project = p and e.kind = 'supervisor' and e.at > since and e.data ->> 'what' in ('down_again', 'blocked', 'failed', 'quota', 'switch', 'no_backup')
+      from cb.events e where e.project = p and e.kind = 'supervisor' and e.at > since and e.data ->> 'what' in ('down_again', 'blocked', 'failed', 'quota', 'switch', 'no_backup', 'refused')
     union all
     -- 13: a staged card no builder or reviewer takes because it names no repo, in a project of several (#3703)
     -- (several repos open parts only at build: at review the lead names one)
@@ -5142,7 +5183,7 @@ begin
     -- #3221: a digest with a new P0 or a session the supervisor could not keep up is never held by the lead's relay
     urgent := newp0 or exists (select 1 from cb.events e where e.project = r.slug and e.kind = 'supervisor'
                                   and e.at > coalesce(last_at, now() - interval '15 minutes')
-                                  and e.data ->> 'what' in ('down_again', 'blocked', 'failed', 'quota', 'switch', 'no_backup'));
+                                  and e.data ->> 'what' in ('down_again', 'blocked', 'failed', 'quota', 'switch', 'no_backup', 'refused'));
     -- the body without its stage line: a byte-identical one is not sent again (a new P0 always is)
     select string_agg(x.v, E'\n' order by x.n) into txt from jsonb_array_elements_text(lines) with ordinality x(v, n) where x.n > 1;
     h := md5(coalesce(txt, ''));
@@ -6965,22 +7006,12 @@ drop function if exists cb._supervisor_only cascade;
 drop function if exists cb.supervise_state cascade;
 drop function if exists cb.supervise_mark cascade;
 drop function if exists cb.supervise_log cascade;
-drop function if exists cb._quota_noted cascade;
 drop function if exists cb._switching cascade;
 drop function if exists cb._may_switch cascade;
 drop function if exists cb.project_auto_backup cascade;
 drop function if exists cb.seat_switch cascade;
 drop function if exists cb.seat_backup_clear cascade;
 
--- #4787: whether the supervisor's quota or no_backup note on a session still stands: it has neither bound anew (bound),
--- acted on the board nor been switched since. A standing note is not said again.
-create function cb._quota_noted(who text, what text, bound timestamptz) returns boolean language sql stable as $$
-  select exists (select 1 from cb.events e where e.actor = 'supervisor' and e.data ->> 'what' = what and e.data ->> 'session' = who
-     and e.at > greatest(coalesce(bound, '-infinity'),
-                         coalesce((select max(x.at) from cb.events x where x.actor = who), '-infinity'),
-                         coalesce((select max(x.at) from cb.events x where x.actor = 'supervisor' and x.data ->> 'what' = 'switch'
-                                     and x.data ->> 'session' = who), '-infinity')))
-$$;
 -- #4787: whether a project's stopped seats are moved to their backups: Ahmed's switch on, in a squad the supervisor
 -- runs, with stages or without (#4877, Q3232)
 create function cb._switching(p text) returns boolean language sql stable as $$
@@ -7078,6 +7109,12 @@ begin
         'live', coalesce(s.last_seen > now() - interval '90 seconds', false),
         'holds', (select count(*) from cb.tasks t where t.assignee = a.actor and t.status not in ('done', 'cancelled'))
                  + (select count(*) from cb._held_parts() h where h.assignee = a.actor),
+        -- #5008: the open card ids this seat holds (whole cards and parts), so a refusal report names them to the lead
+        'held_ids', coalesce((select jsonb_agg(distinct id order by id) from (
+                      select t.id from cb.tasks t where t.assignee = a.actor and t.status not in ('done', 'cancelled')
+                      union
+                      select h.task_id as id from cb._held_parts() h where h.assignee = a.actor
+                    ) x), '[]'),
         'questions', (select count(*) from cb.questions q where q.asked_by = a.actor and q.status = 'open'),
         'jobs', (select count(*) from cb.jobs j where j.requester = a.actor and j.state in ('queued', 'running')),
         'jobs_running', (select count(*) from cb.jobs j where j.requester = a.actor and j.state = 'running'),
@@ -7090,9 +7127,10 @@ begin
         'last_restore_failed', coalesce(r.failed, false),
         'down_again_logged', exists (select 1 from cb.events e where e.actor = 'supervisor' and e.data ->> 'what' = 'down_again'
                                         and e.data ->> 'session' = a.actor and e.at > coalesce(r.at, '-infinity')),
-        -- #4787: its quota stop, or that it has no backup left, is on the board and still stands: said once
+        -- #4787, #5008: its quota stop, missing backup, or provider refusal is on the board and still stands: said once
         'quota_told', cb._quota_noted(a.actor, 'quota', s.started_at),
         'no_backup_told', cb._quota_noted(a.actor, 'no_backup', s.started_at),
+        'refused_told', cb._quota_noted(a.actor, 'refused', s.started_at),
         'backup', (select jsonb_strip_nulls(jsonb_build_object('n', b.n, 'agent', b.agent, 'model', b.model, 'effort', b.effort))
                      from cb.seat_backups b where b.project = p and b.actor = a.actor),
         -- a down_again since the name last bound: no automatic restore until it binds again (no crash loop)
@@ -7145,8 +7183,8 @@ begin
   note := nullif(left(trim(note), 200), '');
   hit := cb._sensitive(note);
   if hit is not null then raise exception 'the note looks like %; the board keeps no such text', hit; end if;
-  if what is null or what not in ('start', 'close', 'restore', 'blocked', 'failed', 'runner', 'down_again', 'restart', 'quota', 'switch', 'no_backup') then
-    raise exception 'what must be one of start, close, restore, blocked, failed, runner, down_again, restart, quota, switch, no_backup';
+  if what is null or what not in ('start', 'close', 'restore', 'blocked', 'failed', 'runner', 'down_again', 'restart', 'quota', 'switch', 'no_backup', 'refused') then
+    raise exception 'what must be one of start, close, restore, blocked, failed, runner, down_again, restart, quota, switch, no_backup, refused';
   end if;
   insert into cb.events (actor, project, kind, summary, data)
   values ('supervisor', case when project is null then null else cb.read_project(project) end, 'supervisor',

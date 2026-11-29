@@ -10,6 +10,8 @@ export type Session = { actor: string; role: string; area: string | null; repo: 
   agent?: string | null; // the agent the session runs (#4002); null or absent (a holder with no session row): claude
   quota_told?: boolean; // #4787: its quota stop is already on the board, and it has done nothing there since
   no_backup_told?: boolean; // #4787: that it has no backup left is on the board, the same way
+  refused_told?: boolean; // #5008: its provider refusal is on the board, the same way
+  held_ids?: number[]; // #5008: open card ids held by this session (whole cards and parts)
   backup?: Backup | null; // #4787: the squad backup it was moved to; null or absent: it runs its own setting
   model?: string | null; // the model it bound with (cb iam --model, #4332); null or absent: unknown, never judged
   effort?: string | null }; // the effort it said it was started with (#4766: a level or 'default'); null or absent: unknown, never judged
@@ -151,7 +153,7 @@ export function planTick(i: TickInput): TickPlan {
   const isLive = (n: string) => !!by.get(n)?.live || herdrLive.has(herdrName(n));
   const failed = (n: string) => now - (i.failedAt.get(n) ?? -Infinity) < RETRY_AFTER;
   const ok = (n: string) => !herdrDown.has(machineOf(n)) && !failed(n);
-  const safe = (n: string) => (i.safeToClose ? i.safeToClose[n] === true : READY.has(i.herdrStatus[herdrName(n)] ?? ''));
+  const safe = (n: string) => !by.get(n)?.refused_told && (i.safeToClose ? i.safeToClose[n] === true : READY.has(i.herdrStatus[herdrName(n)] ?? ''));
   let startsLeft = i.startsLeft, macRoom = MAC_CAP - i.macLive;
   const take = (n: string) => { startsLeft--; if (isMac(n)) macRoom--; };
   const room = (n: string) => startsLeft > 0 && (!isMac(n) || macRoom > 0);

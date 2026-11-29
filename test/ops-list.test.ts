@@ -19,6 +19,8 @@ const CALL_FILES = ['cli/cb.ts', 'cli/relay.ts', 'cli/relay-refusal.ts', 'cli/jo
   'cli/stage-words.ts', 'cli/tick.ts', 'hooks/session-start.mjs', 'hooks/usage-stop.mjs'];
 const CALLED = [...new Set([
   ...CALL_FILES.flatMap((f) => named(read(f), /(?<![\w.])call\(/g)),
+  // #4942: the relay's mark() is call() behind its ownership fence for pushes and their bookkeeping
+  ...named(read('cli/relay.ts'), /(?<![\w.])mark\(/g),
   ...named(read('cli/squad-up.ts'), /\bcallFn\(/g),
   ...named(read('cli/squad-trust.ts'), /\bcallFn\(/g),
   // the runner's three files name theirs through board(), which is call() on the runner's own connection
