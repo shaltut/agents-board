@@ -5,9 +5,9 @@
 import { releaseOf } from '../kit/fault-line.mjs';
 import { dotenv, machine } from '../server/db.ts';
 import { apiBoard } from './board.ts';
-import { chooseTransport, installKey, KINDS, type Kind } from './transport.ts';
+import { chooseTransport, installKey, KINDS, originOf, type Kind } from './transport.ts';
 
-type Opts = { input?: () => Promise<string>; tty?: boolean; env?: Record<string, string | undefined>; file?: (key: string) => string | undefined };
+type Opts = { input?: () => Promise<string>; tty?: boolean; env?: Record<string, string | undefined>; file?: (key: string) => string | undefined; replyTimeoutMs?: number };
 
 const USE = 'use cb key install <machine|runner|supervisor> (the key on stdin) or cb key check [machine|runner|supervisor]';
 
@@ -31,17 +31,20 @@ export async function keyCmd(args: string[], o: Opts = {}): Promise<{ out: strin
       throw new Error('the key goes on stdin, never as an argument. A key typed on a command line stays in its history: ask the owner to revoke it and issue another');
     }
     if (o.tty ?? process.stdin.isTTY) throw new Error(`pipe the key into cb key install ${kind}: typed here it would show on the screen`);
-    const path = installKey(kind, await (o.input ?? stdin)(), env);
-    const address = env.CB_BOARD_URL || file('CB_BOARD_URL') ? ''
-      : '\nSet CB_BOARD_URL, the board\'s https address, in .env: without it this machine does not use the key.';
-    return { out: `stored the ${kind} key in ${path}. Check it: cb key check ${kind}${address}`, json: { kind, path } };
+    // the key is stored for one board and sent to no other (#4929), so the address comes first: nothing is read without it
+    const address = env.CB_BOARD_URL || file('CB_BOARD_URL');
+    if (!address) {
+      throw new Error(`set CB_BOARD_URL, the board's https address, in .env or the environment, then pipe the key into cb key install ${kind} again: a key is stored for one board and sent to no other. Nothing was stored`);
+    }
+    const path = installKey(kind, await (o.input ?? stdin)(), address, env), board = originOf(address);
+    return { out: `stored the ${kind} key in ${path}, for ${board} only. Check it: cb key check ${kind}`, json: { kind, path, board } };
   }
   if (sub === 'check' && !rest.length) {
     const kind = kindOf(word ?? 'machine');
     // the API even where cb still goes to its database: this asks about the key
     const target = chooseTransport(kind, { ...env, CB_DATABASE_URL: '' }, file);
     if (target.mode !== 'api') throw new Error(`set CB_BOARD_URL, the board's https address, in .env or the environment, then cb key check ${kind}`);
-    const board = apiBoard({ url: target.url, keyFile: target.keyFile, code: releaseOf() ?? 'unknown' });
+    const board = apiBoard({ url: target.url, keyFile: target.keyFile, code: releaseOf() ?? 'unknown', replyTimeoutMs: o.replyTimeoutMs });
     let who: any;
     try { who = await board.hello(); } catch (e: any) {
       throw new Error(`could not check the ${kind} key with the board at ${target.url}: ${e?.message || e?.code}`);

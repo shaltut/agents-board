@@ -12,8 +12,11 @@ import { neverSent, withConnectRetry } from '../cli/connect-retry.ts';
 import { isNetworkError } from '../cli/survive.ts';
 
 const KEY = `cbk1_0123456789_${'S'.repeat(43)}`;
-const keyFile = join(mkdtempSync(join(tmpdir(), 'cb-api-')), 'machine.key');
-writeFileSync(keyFile, `${KEY}\n`);
+/** A key file as cb key install writes it: the key, then the board it is for (#4929). */
+function keyFor(url: string, key = KEY, file = join(mkdtempSync(join(tmpdir(), 'cb-api-')), 'machine.key')) {
+  writeFileSync(file, `${key}\n${new URL(url).origin}\n`);
+  return file;
+}
 
 const servers: { close: () => void }[] = [];
 after(() => servers.forEach((s) => s.close()));
@@ -45,7 +48,7 @@ async function stub(answer: (seen: Seen, res: http.ServerResponse) => Reply | nu
   const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
   return { url, seen, connections: () => connections, close };
 }
-const client = (url: string, o: Record<string, unknown> = {}) => apiBoard({ url, keyFile, code: 'abc1234', ...o });
+const client = (url: string, o: Record<string, unknown> = {}) => apiBoard({ url, keyFile: keyFor(url), code: 'abc1234', ...o });
 const ok = (result: unknown): Reply => ({ body: { ok: true, result } });
 const failure = async (p: Promise<unknown>) => {
   try { await p; } catch (e: any) {
@@ -69,12 +72,11 @@ test('a call is a POST with the key from its file, the protocol and the code, an
 
 test('the key is read for every call, so a new one takes effect at once; calls share one connection', async () => {
   const s = await stub(() => ok(null));
-  const own = join(mkdtempSync(join(tmpdir(), 'cb-api-')), 'machine.key');
-  writeFileSync(own, KEY);
+  const own = keyFor(s.url);
   const board = apiBoard({ url: s.url, keyFile: own, code: 'x' });
   await call('brief', { project: 'demo' }, board);
   const next = `cbk1_abcdef0123_${'n'.repeat(43)}`;
-  writeFileSync(own, next);
+  keyFor(s.url, next, own);
   await call('brief', { project: 'demo' }, board);
   assert.deepEqual(s.seen.map((r) => r.headers.authorization), [`Bearer ${KEY}`, `Bearer ${next}`]);
   assert.equal(s.connections(), 1);
@@ -141,7 +143,7 @@ test('any other lost or odd answer may have run: a network error, never sent aga
 
 test('apiBoard itself takes only an address the key may travel to, whoever calls it', () => {
   for (const url of ['http://board.example', 'https://user:pw@board.example', 'board.example']) {
-    assert.throws(() => apiBoard({ url, keyFile, code: 'x' }), /CB_BOARD_URL/, url);
+    assert.throws(() => apiBoard({ url, keyFile: 'never-read.key', code: 'x' }), /CB_BOARD_URL/, url);
   }
 });
 

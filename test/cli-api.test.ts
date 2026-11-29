@@ -39,7 +39,7 @@ async function board() {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.user_add('cai', 'Cai'), cb.ensure_project('demo'), cb.user_project_add('cai', 'demo', 'ahmed')`;
   const [{ key }] = await sql`select cb.key_issue('testbox', 'machine', null) as key`;
-  install.writeKey(key);
+  install.writeKey(url, key);
   const secret = (key as string).slice(-43);
   async function cb(args: string[], env: Record<string, string> = {}) {
     const r = await install.cb(args, { CB_BOARD_URL: url, CB_MACHINE: 'testbox', CB_ACTOR: ME, ...env });
@@ -201,6 +201,7 @@ test('a board address with no key: cb says how to install one, and does not fall
 test('a board that cannot be reached: exit 3, named by its own address', { timeout: 120_000 }, async () => {
   const { cb } = await board(), before = install.fallbacks();
   const faults = join(install.root, 'faults'); // under node:test cb logs a fault only where it is told to
+  install.writeKey('https://board.invalid'); // a key is sent only to the board it was installed for (#4929)
   const r = await cb(['mine'], { CB_BOARD_URL: 'https://board.invalid', CB_FAULTS_HOME: faults }); // never resolves
   assert.equal(r.status, 3, `${r.out}${r.err}`);
   assert.match(r.err, /board unreachable at board\.invalid/);
@@ -218,6 +219,7 @@ test('a board on this machine that refuses: cb says so, and starts no database o
   await new Promise<void>((ok) => closed.listen(0, '127.0.0.1', ok));
   const { port } = closed.address() as AddressInfo;
   await new Promise((ok) => closed.close(ok));
+  install.writeKey(`http://127.0.0.1:${port}`);
   const r = await cb(['mine'], { CB_BOARD_URL: `http://127.0.0.1:${port}` });
   assert.equal(r.status, 1, `${r.out}${r.err}`);
   assert.ok(r.err.includes(`board refused the connection at 127.0.0.1:${port}`), r.err);
