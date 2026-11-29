@@ -2645,6 +2645,32 @@ test('#4803: long runs of redirect marks are read in linear time', () => {
   }
 });
 
+// #4947: the stdin session rule (a Codex seat's) read a digit run again from each of its digits: 200,000 digits took 43 s,
+// past the hook's timeout. Every string here is only asked of the guard, never run
+test('#4947: a long run of digits is read once by the stdin session rule, and nothing behind it gets past', () => {
+  const digits = '1'.repeat(200_000);
+  const budget = machineBudget();
+  const big: [string, string][] = [
+    ['a digit run', `echo ${digits}`], ['a digit run and a lone mark', `echo ${digits}<`], ['a digit run and an unfinished copy', `echo ${digits}<& x`],
+    ['a digit run and another file', `echo ${digits}< /dev/null`], ['many digit runs', 'echo ' + `${'1'.repeat(5_000)} `.repeat(40)],
+    ['a digit run in quotes', `echo "${digits}"`], ['a digit run after a copy', `echo <&${digits}`],
+  ];
+  for (const [name, command] of big) {
+    withinBudget(`#4947 ${name}`, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', stdin: true }), budget);
+  }
+  for (const command of [`echo ${digits}; unset CB_ROLE`, `echo ${digits}; bash`, `bash ${digits}<&3`, `python ${digits}< /dev/stdin`]) {
+    assert.equal(judged4803(command, 'builder', { stdin: true }), 'role', command.replace(digits, '<digits>'));
+  }
+  // the copy and its digits are still no feed, whatever stands before them
+  for (const command of ['bash 12<&3', 'bash 10< /dev/stdin', 'bash 12<&0 34<&0',
+    // one copy glued to the digit that ends the one before
+    'bash <&0<&0', 'bash 0<&3<&0', 'bash <&0< /dev/stdin', 'bash 2<&1<&0', 'exec 3<&0; bash <&3', 'bash 1</dev/fd/0']) {
+    assert.equal(judged4803(command, 'builder', { stdin: true }), 'role', command);
+  }
+  // (bash x12<&0 runs the script x12, with a copy of the input on it)
+  for (const command of ['echo 12<&3', 'bash 12< x.sh', 'cat 2</dev/stdin.txt', 'bash x12<&0'])assert.equal(judged4803(command, 'builder', { stdin: true }), 'allow', command);
+});
+
 // #4776: Git Bash drops every carriage return, quoted ones too, in -c text, a script file and stdin, so a word split by
 // one runs. Each command here was allowed although what bash runs is refused
 const kindOf = (command: string, role: string | null = 'builder', readScript?: (p: string) => string | null) => {
