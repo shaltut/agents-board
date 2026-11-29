@@ -327,13 +327,33 @@ create index if not exists events_message_to on cb.events ((data ->> 'to'), at) 
 -- fastupdate off: with a pending list (GIN's default) the planner prices these indexes by the pages that wait in it, and
 -- parsed every card instead (seen on 5,000 cards: 466 ms). The price: a card's update writes its index entries at once
 -- (a dev PC, 1,100-character bodies: 1.4 ms with the pending list, 7.9 ms without).
--- left(..., 100000): a text is parsed when it is written, Postgres refuses a search vector over 1 MB, and nothing caps a
--- body or a note. Unbounded, a pasted log failed the write, and one already on the board failed the index build and so
--- the start. The full-text match reads the first 100,000 characters (about 600 kB of vector at the most seen); the
--- substring match still reads all of a text.
-create index if not exists tasks_find_words on cb.tasks using gin (to_tsvector('english', left(title || ' ' || body, 100000))) with (fastupdate = off);
+-- cb._find_words, not to_tsvector: an index parses a text when it is WRITTEN, Postgres refuses a search vector over
+-- 1 MB, and nothing caps a body or a note. With to_tsvector a pasted log failed the write, and one already on the board
+-- failed the index build and so the start. A text that fits one vector is parsed whole, as before. One that does not
+-- (the old search raised on it) keeps each word once without its place, so a quoted phrase is not found in it by full
+-- text; past what even that holds (about 1 MB of different words) only the substring match reads on.
+-- The indexes hang on this function: never drop it (the cascade drops them, and every start would build them again). A
+-- change to what it returns needs new index names, or the indexes keep the old words.
+create or replace function cb._find_words(t text) returns tsvector language plpgsql immutable as $$
+declare words tsvector := ''; piece text; pos int := 1;
+begin
+  -- this short, a text cannot fill a vector (the most seen: 600 kB), and no subtransaction is spent on it
+  if length(t) <= 100000 then return to_tsvector('english', t); end if;
+  begin return to_tsvector('english', t); exception when program_limit_exceeded then null; end;
+  while pos <= length(t) loop
+    piece := substr(t, pos, 100000);
+    -- more follows: end the piece at its last space, so no word is cut in two (reverse: a pattern tied to the end is slow)
+    if pos + 100000 <= length(t) then
+      piece := left(piece, coalesce(nullif(length(piece) - length(substring(reverse(piece) from '^\S*')), 0), 100000));
+    end if;
+    pos := pos + length(piece);
+    begin words := words || strip(to_tsvector('english', piece)); exception when program_limit_exceeded then exit; end;
+  end loop;
+  return words;
+end $$;
+create index if not exists tasks_find_words on cb.tasks using gin (cb._find_words(title || ' ' || body)) with (fastupdate = off);
 create index if not exists tasks_find_text on cb.tasks using gin (title public.gin_trgm_ops, body public.gin_trgm_ops) with (fastupdate = off);
-create index if not exists events_find_words on cb.events using gin (to_tsvector('english', left(summary, 100000))) with (fastupdate = off) where kind in ('note', 'done');
+create index if not exists events_find_words on cb.events using gin (cb._find_words(summary)) with (fastupdate = off) where kind in ('note', 'done');
 create index if not exists events_find_text on cb.events using gin (summary public.gin_trgm_ops) with (fastupdate = off) where kind in ('note', 'done');
 create index if not exists questions_status on cb.questions (status);
 
@@ -7166,11 +7186,11 @@ begin
   return (with found as (
     select t.id from cb.tasks t
      where (p is null or t.project = p)
-       and (t.title ilike pat or t.body ilike pat or to_tsvector('english', left(t.title || ' ' || t.body, 100000)) @@ tq)
+       and (t.title ilike pat or t.body ilike pat or cb._find_words(t.title || ' ' || t.body) @@ tq)
     union
     select e.task_id from cb.events e join cb.tasks t on t.id = e.task_id
      where coalesce(notes, false) and (p is null or t.project = p)
-       and e.kind in ('note', 'done') and (e.summary ilike pat or to_tsvector('english', left(e.summary, 100000)) @@ tq)
+       and e.kind in ('note', 'done') and (e.summary ilike pat or cb._find_words(e.summary) @@ tq)
   ), hit as (
     select t.id, t.project, t.status, t.stage, t.priority, t.type, t.assignee, t.title,
            row_number() over (order by t.status in ('done', 'cancelled'), t.id desc) as n

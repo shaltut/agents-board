@@ -5,6 +5,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { freshDb } from './helpers.ts';
+import { applySchema } from '../db/apply.ts';
 
 const INDEXES = ['tasks_find_words', 'tasks_find_text', 'events_find_words', 'events_find_text'];
 // the live board's size when the card was filed: 4,850 cards, 142k events
@@ -72,32 +73,86 @@ test('#4873: task_find finds the same cards, in the same order, as the search it
 });
 
 // Review of PR 242: a full-text index parses a text when it is WRITTEN, and Postgres refuses a search vector over 1 MB.
-// Nothing caps a card's body or a note, so an unbounded index expression turns a long log pasted into one into a failed
-// write, and one such row already on the board into a failed index build, which stops the deploy's start.
-test('#4873: a very long card and note are still written, indexed on a full table, and found', async () => {
+// Nothing caps a card's body or a note, so a plain to_tsvector in the index fails the write of a long one, and one
+// already on the board fails the index build, which stops the deploy's start. Two kinds of long text, below.
+const longBoard = async () => {
   await sql`select cb.ensure_project('long')`;
-  // many different words, in the shape that makes the most vector for its length of those seen: under the API's 1 MB
-  const filler = (tag: string) => Array.from({ length: 45_000 }, (_, i) => `h${tag}${i}.ex.io/a/b`).join(' ').slice(0, 900_000);
-  const body = `the walruses were swimming ${filler('b')} narwhaltail`;
-  const [{ id }] = await sql`select cb.task_add(project => 'long', title => 'a pasted log', body => ${body}) as id`;
-  const [{ id: other }] = await sql`select cb.task_add(project => 'long', title => 'a card with a long note') as id`;
-  await sql`select cb.log('long', ${`the penguins were diving ${filler('n')} puffinbeak`}, ${String(other)}, '{}', 'W1@pc')`;
-  await sql`update cb.tasks set status = 'next' where id = ${id}`;
+  const add = async (title: string, body = '') =>
+    Number((await sql`select cb.task_add(project => 'long', title => ${title}, body => ${body}) as id`)[0].id);
+  const note = (id: number, text: string) => sql`select cb.log('long', ${text}, ${String(id)}, '{}', 'W1@pc')`;
   const found = async (q: string) =>
-    (await sql`select cb.task_find(${q}, 'long', true, 20) as f`)[0].f.cards.map((c: any) => Number(c.id));
+    (await sql`select cb.task_find(${q}, 'long', true, null) as f`)[0].f.cards.map((c: any) => Number(c.id)).sort((a: number, b: number) => a - b);
+  // the deploy: the rows are there first, the indexes are built over them
+  const rebuild = async () => {
+    for (const name of INDEXES) await sql.unsafe(`drop index if exists cb.${name}`);
+    for (const create of indexSql()) await sql.unsafe(create);
+  };
+  return { add, note, found, rebuild };
+};
+
+test('#4873: a long text that fits one search vector is searched whole, to its last word, as before', async () => {
+  await sql`truncate cb.tasks, cb.events restart identity cascade`;
+  const { add, note, found, rebuild } = await longBoard();
+  // far past 100,000 characters, few different words: the old search parsed all of it
+  const filler = 'the relay waits for a pane '.repeat(20_000);
+  const card = await add('a long report', `${filler} then the walruses were swimming home`);
+  const noted = await add('a card with a long note');
+  await note(noted, `${filler} then the penguins were diving deep`);
   const check = async () => {
-    // by the words' stems near the start (full text), and by the very last word (the substring match reads all of it)
-    assert.deepEqual(await found('walrus swim'), [Number(id)]);
-    assert.deepEqual(await found('penguin dive'), [Number(other)]);
-    assert.deepEqual(await found('narwhaltail'), [Number(id)]);
-    assert.deepEqual(await found('puffinbeak'), [Number(other)]);
-    assert.deepEqual(await found('no such words here'), []);
+    for (const [q, want] of [['walrus swim', [card]], ['penguin dive', [noted]], ['walrus penguin', []]] as const) {
+      assert.deepEqual(await found(q), want, q);
+    }
+    // and whatever the old search says, phrases too: Postgres keeps no word's place past 16,383, then as now
+    for (const q of ['walrus swim', 'penguin dive', '"relay waits"', '"walrus were swimming"', '"penguins were diving"', 'relay -walrus']) {
+      assert.deepEqual(await found(q), (await asBefore(q, 'long', true)).sort((a: number, b: number) => a - b), `as before: ${q}`);
+    }
   };
   await check();
-  // the deploy: the rows are there first, the indexes are built over them
-  for (const name of INDEXES) await sql.unsafe(`drop index if exists cb.${name}`);
-  for (const create of indexSql()) await sql.unsafe(create);
+  await rebuild();
   await check();
+});
+
+test('#4873: a text with more words than one search vector holds is still written, updated, indexed and found', async () => {
+  await sql`truncate cb.tasks, cb.events restart identity cascade`;
+  const { add, note, found, rebuild } = await longBoard();
+  // the reviewer's text: 90,000 different words in 719,999 bytes, under the API's 1 MB; then words to find at its end
+  const many = (tag: string) => Array.from({ length: 90_000 }, (_, i) => tag + i.toString(16).padStart(6, '0')).join(' ');
+  assert.equal(many('w').length, 719_999);
+  await assert.rejects(sql`select to_tsvector('english', ${many('w')})`, /too long for tsvector/, 'the text this is about');
+  const inserted = await add('inserted long', `${many('w')} the walruses were swimming narwhaltail`);
+  const updated = await add('updated long');
+  await sql`select cb.task_update(${String(updated)}, ${sql.json({ body: `${many('u')} the otters were floating ottertail` })}, 'W1@pc')`;
+  await sql`update cb.tasks set status = 'next' where id = ${updated}`;
+  const noted = await add('a card with a note of many words');
+  await note(noted, `${many('n')} the penguins were diving puffinbeak`);
+  const check = async () => {
+    // by stems of words at the very end, and by the substring match
+    for (const [q, want] of [['walrus swim', [inserted]], ['otter float', [updated]], ['penguin dive', [noted]],
+      ['narwhaltail', [inserted]], ['ottertail', [updated]], ['puffinbeak', [noted]], ['zzqqx', []]] as const) {
+      assert.deepEqual(await found(q), want, q);
+    }
+  };
+  await check();
+  await rebuild();
+  await check();
+  // more different words than a vector holds even without their places: only psql could send it. Written all the same
+  const huge = Array.from({ length: 200_000 }, (_, i) => 'h' + i.toString(16).padStart(7, '0')).join(' ');
+  const most = await add('more words than any vector holds', `the badgers were digging ${huge}`);
+  await note(noted, `the ferrets were hiding ${huge}`);
+  await rebuild();
+  assert.deepEqual(await found('badger dig'), [most], 'the words that fit are still searched');
+  assert.deepEqual(await found('ferret hide'), [noted]);
+});
+
+// A function in an index must outlive the next start: "drop function ... cascade", the rule for every other function of
+// the schema, would take the indexes with it and build them again each time, while the apply holds every table.
+test('#4873: applying the schema again keeps the search indexes as they are', async () => {
+  const built = () => sql`select relname as name, oid::int as oid from pg_class where relname = any(${INDEXES})
+    union all select proname, oid::int from pg_proc where proname = '_find_words' order by name`;
+  const was = await built();
+  assert.equal(was.length, INDEXES.length + 1);
+  await applySchema(sql, 'db/schema.sql');
+  assert.deepEqual([...await built()], [...was]);
 });
 
 /** The search indexes as db/schema.sql creates them. */
