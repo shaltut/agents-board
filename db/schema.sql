@@ -82,6 +82,8 @@ create table if not exists cb.users (
   created_at timestamptz not null default now()
 );
 alter table cb.users add column if not exists password text; -- bcrypt hash; null = sign in by link only
+-- Set at the cut-over (#4915, ruling Q3244): this password signs in to nothing but the change to a new one
+alter table cb.users add column if not exists password_expired boolean not null default false;
 -- #1749 (the board on a VPS: everyone signs in). admin = the whole board, by password only; member = their own
 -- questions and tasks (the guest page). Ahmed, the owner, is the user named ahmed: always an admin.
 alter table cb.users add column if not exists role text not null default 'member';
@@ -1115,7 +1117,10 @@ drop function if exists cb.user_password cascade;
 drop function if exists cb.user_set_role cascade;
 drop function if exists cb._sign_in_hash cascade;
 drop function if exists cb._sign_in_issue cascade;
+drop function if exists cb._sign_in cascade;
 drop function if exists cb.sign_in_user cascade;
+drop function if exists cb.sign_in_expired cascade;
+drop function if exists cb._cutover_end_sign_ins cascade;
 drop function if exists cb.sign_in_new cascade;
 drop function if exists cb.sign_in_password cascade;
 drop function if exists cb.sign_out cascade;
@@ -1133,6 +1138,7 @@ drop function if exists cb._skipped cascade;
 drop function if exists cb._picked cascade;
 drop function if exists cb.answers_pending cascade;
 drop function if exists cb.answer_delivered cascade;
+drop function if exists cb._answer_is_for cascade;
 drop function if exists cb.brief cascade;
 drop function if exists cb.seen cascade;
 drop function if exists cb.last_seen cascade;
@@ -1613,6 +1619,20 @@ begin
    order by coalesce(q.answered_at, (q.sent_back ->> 'at')::timestamptz), q.id;
 end $$;
 
+-- Who may be named when an answer, or a send-back, is marked delivered. To a key (the worker API sets cb.client): only
+-- who cb.inbox hands it to. It replies to a pane: the seat now in that pane, by its name or by the pane's own (what a
+-- relay calls a pane with none). It names no pane: the asker. A key may not name the asker of an answer routed to a
+-- pane: that mark would keep the answer from ever being pushed there. On the database the asker may be named too:
+-- whoever passed an answer on by hand does that (cb delivered Q12 W2@pc), and the pane may be gone.
+create function cb._answer_is_for(q cb.questions, who text) returns boolean language sql stable as $$
+  select coalesce(who = q.asked_by, false)
+      and (coalesce(q.reply_to ->> 'pane', '') = '' or nullif(current_setting('cb.client', true), '') is null)
+    or coalesce(q.reply_to ->> 'pane', '') <> '' and (
+      coalesce(lower(who) = lower((q.reply_to ->> 'pane') || '@' || (q.reply_to ->> 'machine')), false)
+      or exists (select 1 from cb.sessions s
+                  where s.machine = lower(q.reply_to ->> 'machine') and s.pane = q.reply_to ->> 'pane' and s.actor = who))
+$$;
+
 -- Orchestrator: answer handed to the session. Idempotent. Unblocks the task.
 -- sent_back_at (#616): the relay delivers that send-back only (its sent_back.at); a question rewritten (or sent back
 -- again) since is left as it is, quietly. answered_at (#1346), likewise: the answer it pushed; one changed since is
@@ -1627,6 +1647,12 @@ begin
   select q.status, q.answer, q.answered_at into cur, ans, at_ from cb.questions q where q.id = qid for update;
   if cur is null then raise exception 'question Q% not found', qid; end if;
   if cur = 'delivered' then return; end if;
+  -- a mark that names the wrong seat would lose the answer: whoever names one names who it goes to (#4913; the worker
+  -- API requires a name). Naming nobody is a mark by hand, on the database
+  if delivered_to is not null and not (select cb._answer_is_for(q, delivered_to) from cb.questions q where q.id = qid) then
+    raise exception 'Q%''s answer goes to %, not %: leave the session out to mark it delivered by hand', qid,
+      (select coalesce(nullif(q.reply_to ->> 'pane', ''), q.asked_by) from cb.questions q where q.id = qid), delivered_to;
+  end if;
   if cur = 'sent_back' then  -- the asker was told (#616); the question waits for its rewrite and keeps holding its task
     update cb.questions q set sent_back = q.sent_back || jsonb_build_object('delivered_at', now(), 'delivered_to', delivered_to)
      where q.id = qid and q.sent_back ->> 'delivered_at' is null and (sent_back_at is null or q.sent_back ->> 'at' = sent_back_at);
@@ -2417,13 +2443,51 @@ begin
   return t;
 end $$;
 
--- Who a cookie or a ?u= link signs in; no row = nobody. A link is a member's only and lasts until replaced. A browser
--- session lasts 90 days, as its cookie does.
-create function cb.sign_in_user(token text) returns table (name text, display text, role text, kind text) language sql stable as $$
-  select u.name, u.display, u.role, s.kind from cb.sign_ins s join cb.users u on u.name = s.user_name
-   where s.hash = cb._sign_in_hash(sign_in_user.token)
+-- Whose cookie or ?u= link this is. A link is a member's only and lasts until replaced. A browser session lasts 90
+-- days, as its cookie does.
+create function cb._sign_in(token text) returns table (name text, display text, role text, kind text, expired boolean) language sql stable as $$
+  select u.name, u.display, u.role, s.kind, u.password_expired from cb.sign_ins s join cb.users u on u.name = s.user_name
+   where s.hash = cb._sign_in_hash(_sign_in.token)
      and case s.kind when 'link' then u.role = 'member' else s.created_at > now() - interval '90 days' end
 $$;
+
+-- Who it signs in; no row = nobody, and that includes anyone whose password is expired: a caller that knows nothing of
+-- the expiry stays shut.
+create function cb.sign_in_user(token text) returns table (name text, display text, role text, kind text) language sql stable as $$
+  select s.name, s.display, s.role, s.kind from cb._sign_in(sign_in_user.token) s where not s.expired
+$$;
+
+-- Whose password must be changed first (same shape). Only for what leads to the change: who am I, the change itself,
+-- and a member's link on its way to it.
+create function cb.sign_in_expired(token text) returns table (name text, display text, role text, kind text) language sql stable as $$
+  select s.name, s.display, s.role, s.kind from cb._sign_in(sign_in_expired.token) s where s.expired
+$$;
+
+-- Cut-over step 6 (#4915, rulings D5 and Q3244), run by the owner with psql in the database container
+-- (docs/ops/maintain.md, "Cut-over"). Every sign-in ends, links included; a plain value an older release left goes;
+-- every password is expired. Not in server/rpc.ts or the worker API: nothing but the database password runs it.
+create function cb._cutover_end_sign_ins() returns jsonb language plpgsql as $$
+declare bare text; browsers int; links int; passwords int; r jsonb;
+begin
+  -- an admin signs in by password only: without one nobody would get back in as them
+  select string_agg(u.name, ', ' order by u.name) into bare from cb.users u where u.role = 'admin' and u.password is null;
+  if bare is not null then
+    raise exception 'these admins have no password, and could not sign in again: %. Set one for each first (docs/ops/maintain.md, "Users"); nothing was changed', bare;
+  end if;
+  -- the users first: a sign-in or a password change under way is waited for, so no session appears behind the delete
+  update cb.users u set password_expired = true where u.password is not null and not u.password_expired;
+  get diagnostics passwords = row_count;
+  select count(*) filter (where s.kind = 'session'), count(*) filter (where s.kind = 'link') into browsers, links from cb.sign_ins s;
+  delete from cb.sign_ins s where true;
+  if exists (select 1 from information_schema.columns c where c.table_schema = 'cb' and c.table_name = 'users' and c.column_name = 'token') then
+    execute 'update cb.users set token = null where token is not null';
+  end if;
+  r := jsonb_build_object('browsers', browsers, 'links', links, 'passwords', passwords);
+  insert into cb.events (actor, kind, summary, data)
+  values ('cut-over', 'user', format('cut-over: %s browsers signed out, %s links ended, %s passwords expired', browsers, links, passwords),
+          r || jsonb_build_object('action', 'cutover_sign_ins'));
+  return r;
+end $$;
 
 -- One more browser signed in (called under a lock on the user, after the password: below, and /api/password): its own value. ends_others: every other way
 -- in goes first (an admin who changes their password). The user's expired sessions are cleared on the way.
@@ -2614,7 +2678,8 @@ begin
   return r;
 end $$;
 
--- Set or reset a person's password for the login page. Stored as a bcrypt hash; the link keeps working too.
+-- Set or reset a person's password for the login page. Stored as a bcrypt hash; their link keeps working, their
+-- signed-in browsers do not.
 create function cb.user_password(name text, password text, actor text default null) returns void language plpgsql as $$
 #variable_conflict use_variable
 declare a text; n text := lower(trim(name)); d text;
@@ -2622,8 +2687,16 @@ begin
   perform cb.dashboard_only();
   a := cb.set_actor(actor);
   if length(coalesce(password, '')) < 8 then raise exception 'password: at least 8 characters'; end if;
-  update cb.users u set password = public.crypt(password, public.gen_salt('bf', 10)) where u.name = n returning u.display into d;
+  -- an expired one may have been read (Q3244): set again, it would be as good as never changed
+  if exists (select 1 from cb.users u where u.name = n and u.password_expired and u.password = public.crypt(user_password.password, u.password)) then
+    raise exception 'that is the expired password: choose a new one';
+  end if;
+  update cb.users u set password = public.crypt(password, public.gen_salt('bf', 10)), password_expired = false where u.name = n returning u.display into d;
   if d is null then raise exception 'unknown user %: see cb users', name; end if;
+  -- every browser signed in as them ends here (PR 226 review): one made with an expired or leaked password would
+  -- otherwise get in once this one is set. A link stays: no password gives one. Whoever changes their own is signed in
+  -- again by the server (cb.sign_in_new, in this transaction)
+  delete from cb.sign_ins s where s.user_name = n and s.kind = 'session';
   insert into cb.events (actor, kind, summary, data)
   values (a, 'user', 'password set for ' || d || ' (' || n || ')', jsonb_build_object('user', n, 'action', 'password'));
 end $$;
