@@ -1,5 +1,6 @@
 // The board's worker API for a test of a worker process: the real server in the test's own process, behind a proxy the
 // test can make lose a reply or cut the notice streams. The key is made by the test database and thrown away with it.
+import { TEST_URL } from './helpers.ts'; // first: it names the test database, which cli/transport.ts's import below reads
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import assert from 'node:assert/strict';
@@ -15,10 +16,15 @@ export async function apiBoardFor() {
   const { app } = await import('../server/main.ts');
   const { sql: serverSql } = await import('../server/db.ts');
   const { closeWorker } = await import('../server/worker.ts');
+  // #4942: server/db.ts fixes its pool's address when it is first imported. A test that imports server code above
+  // ./helpers.ts gets the default board database, so say so here, before anything is served from it
+  const at = serverSql.options, want = new URL(TEST_URL);
+  assert.deepEqual([String(at.port[0]), at.database], [want.port, want.pathname.slice(1)],
+    'the in-process server\'s pool is not the test database: import ./helpers.ts before anything that imports server code');
   const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 });
   const inner = await port(server);
 
-  let lose: ((fn: string, result: unknown) => boolean) | null = null, cut = false, bad = false, busy = '';
+  let lose: ((fn: string, result: unknown) => boolean) | null = null, cut = false, bad = false, busy = '', gone = false;
   const streams = new Set<http.ServerResponse>(), live = new Set<http.ServerResponse>();
   const seen: string[] = []; // the function of each call, as it arrived
   // each call with when it arrived and how it was answered (a 429 keeps the board's words), for the load test (#4931)
@@ -27,6 +33,8 @@ export async function apiBoardFor() {
   const proxy = http.createServer((req, res) => {
     const fn = /^\/w\/v1\/call\/(\w+)$/.exec(req.url ?? '')?.[1];
     const stream = req.url!.startsWith('/w/v1/events');
+    // the proxy's own 502, with none of the board's headers: what it answers while the board's container is recreated
+    if (gone) { req.resume(); return void res.writeHead(502).end('bad gateway\n'); }
     if (stream && cut) return void req.socket.destroy();
     if (stream && bad) return void res.writeHead(502).end('bad gateway\n');
     if (fn) seen.push(fn);
@@ -93,6 +101,9 @@ export async function apiBoardFor() {
     /** Answers every notice stream 502, as a proxy that cannot pass it does, until restoreStreams. Calls still work. */
     failStreams: () => { bad = true; for (const s of streams) s.destroy(); },
     restoreStreams: () => { cut = bad = false; },
+    /** Every call and stream is answered 502, as while the board restarts behind its proxy, until up. */
+    down: () => { gone = true; for (const s of streams) s.destroy(); },
+    up: () => { gone = false; },
     /** The environment of a worker process on this board, with `key` installed in dir. It names no database. */
     env(key: string, dir: string, kind: Kind = 'runner'): Record<string, string | undefined> {
       installKey(kind, key, `http://127.0.0.1:${outer}`, { CB_KEY_DIR: dir });

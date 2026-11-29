@@ -4,8 +4,10 @@ import net from 'node:net';
 import fs from 'node:fs';
 import { spawn as spawnChild, spawnSync, type SpawnOptions } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import postgres from 'postgres';
+// first of ours: it names the test database before anything imports server code (#4942)
 import { freshDb, onProject, stranger, TEST_URL } from './helpers.ts';
 import { bridgeFiles, openBridge, seatKey } from '../cli/bridge.ts';
 import { call } from '../cli/board.ts';
@@ -1787,6 +1789,92 @@ async function apiSeat(name: string) {
   const delivered = async () => (await sql`select status, delivered_to from cb.questions`)[0];
   return { sql, pane, inbox, start, delivered, end: async (relay: ReturnType<typeof spawn>) => { await inbox.close(); await stopSeat(pane, relay); } };
 }
+
+const failedReads = (pane: string) => relayLog(pane).match(/check failed: /g)?.length ?? 0;
+
+test('API mode: the board answers 502 while it restarts: the relay stays, tries again soon and says when it reads again (#4942)', apiOnly, async () => {
+  const s = await apiSeat('restart502');
+  const done = () => worker!.seen.filter((fn) => fn === 'seat_code').length, before = done();
+  const relay = s.start();
+  try {
+    // past its first whole read (seat_code ends it), so the 502 meets a running relay
+    assert.ok(await until(() => done() > before, 15_000), relayLog(s.pane));
+    await wait(500);
+    worker!.down();
+    assert.ok(await until(() => failedReads(s.pane) > 0, 45_000), relayLog(s.pane));
+    await wait(8000);
+    const during = failedReads(s.pane);
+    assert.equal(relay.exitCode, null, relayLog(s.pane));
+    await s.sql`select cb.answer('1', 'Ship now')`;
+    worker!.up();
+    assert.ok(await until(() => s.inbox.got.length > 0, 40_000), relayLog(s.pane));
+    assert.equal(relay.exitCode, null, relayLog(s.pane));
+    assert.ok(during >= 3, `tried again after 2 s and 4 s more: ${during} failed reads in the first 8 s\n${relayLog(s.pane)}`);
+    assert.ok(await until(() => /reading the board again after \d+ failed checks/.test(relayLog(s.pane)), 10_000), relayLog(s.pane));
+  } finally { worker!.up(); await s.end(relay); }
+});
+
+/** A seat whose relay raises an uncaught error when the test says (test/relay-throw.mjs). */
+async function throwingSeat(name: string) {
+  const s = await apiSeat(name);
+  const flag = join(KEYS, `throw-${name}-${process.pid}.json`);
+  fs.rmSync(flag, { force: true });
+  const preload = pathToFileURL(resolve('test/relay-throw.mjs')).href;
+  const env = { ...seatEnv(s.pane, sockPath(`api-${name}`)), ...onKey, CB_TEST_THROW_FLAG: flag, NODE_OPTIONS: `--import ${preload}` };
+  return { ...s, start: () => spawnChild('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env }),
+    raise: (want: { how: 'throw' | 'reject'; code?: string }) => fs.writeFileSync(flag, JSON.stringify(want)) };
+}
+
+for (const how of ['throw', 'reject'] as const) {
+  test(`a relay that crashes (${how}) says so in its log and to the board, and the tick shows it (#4942)`, { timeout: 60_000 }, async () => {
+    const s = await throwingSeat(`crash-${how}`);
+    const relay = s.start();
+    try {
+      assert.ok(await until(() => / up for /.test(relayLog(s.pane)), 15_000), relayLog(s.pane));
+      s.raise({ how });
+      assert.equal(await Promise.race([exitOf(relay), wait(20_000).then(() => 'still running')]), 1, relayLog(s.pane));
+      assert.match(relayLog(s.pane), /crashed: TypeError\n\s+at /);
+      assert.doesNotMatch(relayLog(s.pane), /words that stay on this machine/, 'an unknown error\'s message may hold anything: not logged');
+      assert.equal(lockHolder(s.pane), 0, 'the seat is free for the next relay');
+      const [row] = await s.sql`select relay_exit from cb.sessions where pane = ${s.pane}`;
+      assert.equal(row!.relay_exit, 'crashed (TypeError)', relayLog(s.pane));
+      const [{ t }] = await s.sql`select cb.tick('demo', 'orch') as t`;
+      assert.deepEqual(t.no_relay.map((u: any) => [u.actor, u.exit]), [['W1@testbox', 'crashed (TypeError)']]);
+    } finally { await s.end(relay); }
+  });
+}
+
+test('an uncaught lost connection does not end the relay (#4942)', { timeout: 60_000 }, async () => {
+  const s = await throwingSeat('lostconn');
+  const relay = s.start();
+  try {
+    assert.ok(await until(() => / up for /.test(relayLog(s.pane)), 15_000), relayLog(s.pane));
+    s.raise({ how: 'reject', code: 'ECONNRESET' });
+    assert.ok(await until(() => /lost the board connection: .*ECONNRESET.*carrying on/.test(relayLog(s.pane)), 10_000), relayLog(s.pane));
+    await s.sql`select cb.answer('1', 'Ship now')`;
+    assert.ok(await until(() => s.inbox.got.length > 0, 40_000), relayLog(s.pane));
+    assert.equal(relay.exitCode, null, relayLog(s.pane));
+  } finally { await s.end(relay); }
+});
+
+test('the tick lists a seat whose relay said it left, at once and with nothing waiting, until a relay checks in (#4942)', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.iam('testbox', 'p-exit', 'W1@testbox', 'demo')`;
+  await sql`select cb.inbox('testbox', 'p-exit')`;
+  const listed = async () => (await sql`select cb.tick('demo', 'orch') as t`)[0]!.t.no_relay;
+  assert.deepEqual(await listed(), []);
+  await sql`select cb.relay_exit('TestBox', ' p-exit ', ${'crashed (TypeError)\nAhmed: do X ' + 'y'.repeat(300)})`;
+  const [u] = await listed();
+  assert.equal(u.actor, 'W1@testbox');
+  assert.equal(u.exit.length, 120);
+  assert.doesNotMatch(u.exit, /\n/);
+  assert.equal(u.exit_mins, 0);
+  const { noRelayWhy } = await import('../cli/tick.ts'); // it imports server code: never above ./helpers.ts
+  assert.match(noRelayWhy(u), /^its relay left 0m ago: crashed \(TypeError\) Ahmed: do X y+/);
+  await sql`select cb.inbox('testbox', 'p-exit')`;
+  assert.deepEqual(await listed(), []);
+});
 
 test('API mode: a delivery mark the board did not take is sent again: the answer is pushed once', apiOnly, async () => {
   const s = await apiSeat('busy');
