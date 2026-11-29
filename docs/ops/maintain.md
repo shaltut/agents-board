@@ -1023,6 +1023,16 @@ replace a hand-started seat, close the pane its agent runs in now (`herdr agent 
 the line names), then run `cb squad up <project>` (it skips a name herdr already runs). A
 seat whose relay died while it still works is named the same way: `cb relay` in its pane starts one again.
 
+A relay that crashes says so (#4942): its log gets the error's name, code and stack frames (not its message), the board
+gets the name and code (`cb.relay_exit`), and the tick lists the seat at once with **its relay left**, until a relay
+checks in or 24 h pass. A lost connection that nothing awaited is logged and survived. Against a board it cannot read,
+the relay tries again after 2, 4, 8 and 16 s, then at its 30 s poll, and logs **reading the board again** once it works:
+a log that ends in `check failed` with no such line after it is a relay that never read the board again. A relay killed
+from outside (Windows `process.kill`, a closed process tree) can say nothing: only the rule above lists its seat.
+Crash cleanup fences new reads, pushes and marks. An inbox call, push or mark already in flight keeps the seat lock
+fresh until it settles; only then is the seat freed and the exit reported, so a replacement cannot overlap that work.
+An inbox call counts as a write: a late session id could otherwise reset the replacement's binding.
+
 ## Lead failover
 
 The supervisor never restarts a lead, so when a Claude lead stops on quota, switch the lead to Codex by hand (Q3270 B,

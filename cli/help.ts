@@ -538,6 +538,10 @@ Needs   a herdr pane ($HERDR_PANE_ID). codex, opencode and agy also need CB_MCP_
         codex, agy, pi   herdr: the relay finds the pane's agent there and types each message with herdr agent prompt.
         opencode  the seat's endpoint file (written by the seat prestart): messages go to OpenCode's local server.
 Stops   by itself when the agent is gone: no more "live" for that pane.
+Errors  A board it cannot read is tried again after 2, 4, 8 and 16 s, then every 30 s; the log says when reads work
+        again. A relay that crashes logs where, and tells the board: cb tick lists the seat with no relay at once, until
+        one checks in. A relay killed from outside says nothing; cb tick lists its seat once it writes or has a message
+        waiting.
 Check   cb start says whether it is running. Log: cb-relay-<id>.log in the OS temp folder.
 
 Without a relay: run cb mine and cb pending between steps; after acting on an answer, cb delivered <qid> <you>.

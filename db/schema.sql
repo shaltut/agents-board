@@ -304,6 +304,9 @@ alter table cb.sessions add column if not exists running_model text;
 -- #4766: the effort the session was started with, as it says (cb.seat_effort): a level, 'default' for none given to it,
 -- null when it said nothing (a session from before, or bound by hand): then the supervisor does not judge it
 alter table cb.sessions add column if not exists effort text;
+-- #4942: what the seat's relay said as it left, and when (cb.relay_exit)
+alter table cb.sessions add column if not exists relay_exit text;
+alter table cb.sessions add column if not exists relay_exit_at timestamptz;
 -- #3221: a relay holding low-priority notices (runner results, GitHub, digests, nudges, card edits, broadcasts, memory)
 -- marks it here: hold_from is the card-event cursor (`after`) the held read used, hold_at when the hold began. A relay
 -- that restarts mid-hold reads from hold_from again and keeps the window's clock, so nothing held is lost or doubled.
@@ -405,6 +408,7 @@ drop function if exists cb.mine cascade;
 drop function if exists cb._seat_name cascade;
 drop function if exists cb.iam cascade;
 drop function if exists cb.seat_model cascade;
+drop function if exists cb.relay_exit cascade;
 drop function if exists cb.seat_effort cascade;
 drop function if exists cb._running_model cascade;
 drop function if exists cb._model_differs cascade;
@@ -2099,6 +2103,17 @@ begin
    where s.machine = lower(trim(machine)) and s.pane = trim(pane) and s.running_model is distinct from mo;
 end $$;
 
+-- #4942: why the seat's relay left, in its own words (an error's name and code, cli/relay-crash.ts), cut to one short
+-- line. It counts only while no relay has checked in since (cb._unreachable). true: the pane has a row
+create function cb.relay_exit(machine text, pane text, why text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+begin
+  update cb.sessions s set relay_exit_at = now(),
+         relay_exit = nullif(left(trim(regexp_replace(why, '[[:space:][:cntrl:]]+', ' ', 'g')), 120), '')
+   where s.machine = lower(trim(machine)) and s.pane = trim(pane);
+  return found;
+end $$;
+
 -- #4766: what the session says it was started with (cb iam --effort, from its first prompt). A function of its own, not
 -- an argument of cb.iam, so a board rolled back past it still binds (the CLI skips a missing function)
 create function cb.seat_effort(machine text, pane text, effort text) returns void language plpgsql as $$
@@ -2148,14 +2163,16 @@ create or replace trigger events_ran before insert on cb.events for each row whe
 -- 90 s, as live below), and either it wrote to the board in the last 30 minutes and more than 90 s past that check-in
 -- (so it runs: a seat started by hand has no relay, and its name stays on the pane that had it before), or messages of
 -- the last 24 h wait for it. A name never bound counts when it writes and holds work. Null: nothing to say, which
--- includes a seat that stopped with nothing after its last check-in, and one the supervisor is closing
+-- includes a seat that stopped with nothing after its last check-in, and one the supervisor is closing. #4942: a relay
+-- that said why it left (cb.relay_exit) is listed at once, whatever the seat wrote or waits for, until one checks in
 create function cb._unreachable(who text) returns jsonb language plpgsql stable as $$
-declare s cb.sessions; wrote timestamptz; waits int; held text;
+declare s cb.sessions; wrote timestamptz; waits int; held text; gone boolean;
 begin
   if who is null or who in ('ahmed', 'relay', 'unknown', 'board', 'supervisor', 'runner', 'github')
      or exists (select 1 from cb.users u where u.name = who) then return null; end if;
   select * into s from cb.sessions x where x.actor = who order by x.last_seen desc limit 1;
-  if s.last_seen > now() - interval '90 seconds' or s.closing_at > now() - interval '5 minutes' then return null; end if;
+  gone := coalesce(s.relay_exit is not null and s.relay_exit_at >= s.last_seen and s.relay_exit_at > now() - interval '24 hours', false);
+  if (not gone and s.last_seen > now() - interval '90 seconds') or s.closing_at > now() - interval '5 minutes' then return null; end if;
   -- as cb._board_active: a follow-up question opening is written as its asker by whoever answered the parent
   select max(e.at) into wrote from cb.events e
    where e.actor = who and e.at > now() - interval '30 minutes' and not (e.kind = 'asked' and e.data ? 'opened_by');
@@ -2170,11 +2187,13 @@ begin
       select t.project from cb._held_parts() h join cb.tasks t on t.id = h.task_id where h.assignee = who and h.status = 'in_progress') w
      limit 1;
     if wrote is null or held is null then return null; end if;
-  elsif wrote is null and waits = 0 then return null;
+  elsif not gone and wrote is null and waits = 0 then return null;
   end if;
   return jsonb_build_object('actor', who, 'project', coalesce(s.project, held), 'machine', s.machine, 'pane', s.pane,
     'relay_mins', floor(extract(epoch from now() - s.last_seen) / 60)::int,
-    'wrote_mins', floor(extract(epoch from now() - wrote) / 60)::int, 'waiting', waits);
+    'wrote_mins', floor(extract(epoch from now() - wrote) / 60)::int, 'waiting', waits)
+    || case when gone then jsonb_build_object('exit', s.relay_exit,
+         'exit_mins', floor(extract(epoch from now() - s.relay_exit_at) / 60)::int) else '{}'::jsonb end;
 end $$;
 
 -- One row per session/worker: bound sessions (cb iam), plus anyone who acted or holds open work in
@@ -2913,7 +2932,9 @@ begin
     'no_relay', case when off then '[]'::jsonb else coalesce((select jsonb_agg(u.j order by u.j ->> 'actor')
       from (select e.actor as name from cb.events e where e.at > now() - interval '30 minutes'
             union
-            select e.data ->> 'to' from cb.events e where e.kind = 'message' and e.at > now() - interval '24 hours') c
+            select e.data ->> 'to' from cb.events e where e.kind = 'message' and e.at > now() - interval '24 hours'
+            union
+            select s.actor from cb.sessions s where s.relay_exit_at > now() - interval '24 hours') c
      cross join lateral (select cb._unreachable(c.name) as j offset 0) u
      where u.j is not null and (p is null or u.j ->> 'project' = p) and cb._live(u.j ->> 'project')), '[]') end,
     -- in progress, and the holder has written nothing anywhere for 30 minutes (relay heartbeats don't count)
