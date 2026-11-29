@@ -1,11 +1,14 @@
-import { test, afterEach } from 'node:test';
+import { test, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { tick } from '../cli/supervise.ts';
+import { apiBoard, call } from '../cli/board.ts';
+import { keepAliveApart } from '../cli/lease.ts';
 import type { Runner } from '../cli/squad-up.ts';
 
 // #4585: codex, opencode and agy are installed; their MCP gate is read from this process, unset here
@@ -28,7 +31,23 @@ async function setup(projects = ['sv']) {
     await sql`select cb.project_pipeline(${p}, true, 'ahmed')`;
     await sql`select cb.squad_set(${p}, ${sql.json(SQUAD)}, 'ahmed')`;
   }
-  return { sql, sup: conn('cb-supervisor/test') };
+  return { sql, sup: await supervisorBoardFor(sql) };
+}
+
+// #4958: with CB_TEST_SUPERVISE_MODE=api (test/supervise-api-mode.test.ts) every tick here runs on a supervisor key over
+// the worker API, and the tests of the supervisor process itself run too
+const API = process.env.CB_TEST_SUPERVISE_MODE === 'api';
+const worker = API ? await (await import('./api-board.ts')).apiBoardFor() : null;
+if (worker) after(() => worker.close());
+/** The connection the tick runs on: the database's, or the API's with a key the test database made. */
+async function supervisorBoardFor(sql: any): Promise<any> {
+  if (!worker) return conn('cb-supervisor/test');
+  const [row] = await sql`select cb.key_issue('testbox', 'supervisor', null) as key`;
+  const dir = mkdtempSync(join(tmpdir(), 'cb-sup-key-'));
+  const env = worker.env(row!.key, dir, 'supervisor');
+  const board = apiBoard({ url: env.CB_BOARD_URL!, keyFile: join(dir, 'supervisor.key'), code: 'test' });
+  clients.push(board);
+  return board;
 }
 async function card(sql: any, o: { stage?: string; assignee?: string | null; status?: string; project?: string } = {}) {
   const [{ id }] = await sql`select cb.task_add(project => ${o.project ?? 'sv'}, title => 'c', type => 'bug', status => 'next', actor => 'orch@pc') as id`;
@@ -75,8 +94,9 @@ const deps = (sup: any, run: Runner, o: Partial<Parameters<typeof tick>[0]> = {}
     sleep: async (ms: number) => { t += ms; }, clock: () => t, ...o };
 };
 /** The supervisor's connection with each of its board calls going through f (text: select cb.<name>(...)). */
-const gate = (sup: any, f: (text: string, send: () => Promise<any>, values: any[]) => PromiseLike<any>) =>
-  ({ unsafe: (text: string, values: any[]) => f(text, () => sup.unsafe(text, values), values) });
+const gate = (sup: any, f: (text: string, send: () => Promise<any>, values: any[]) => PromiseLike<any>): any => sup.api
+  ? { api: (fn: string, args: Record<string, unknown>, rows: boolean) => f(`select cb.${fn}(`, () => sup.api(fn, args, rows), Object.values(args)) }
+  : { unsafe: (text: string, values: any[]) => f(text, () => sup.unsafe(text, values), values) };
 /** the call that marks a seat closing (its second argument true), not the one that clears the mark */
 const marking = (text: string, values: any[]) => text.includes('supervise_mark') && values[1] === true;
 const tells = (sql: any, to = 'orch@macbook') => sql`select summary from cb.events where kind = 'message' and data ->> 'to' = ${to}` as Promise<any[]>;
@@ -664,9 +684,9 @@ test('a disabled project: its idle holder is closed and keeps its card; enable r
   const id = await card(sql, { assignee: B1, status: 'in_progress' });
   await sql`update cb.events set at = now() - interval '30 minutes' where actor = ${B1}`;
   // restored 5 minutes ago: without the enable, a seat down again now would be left for a person
-  await sup`select cb.supervise_log('sv', 'restore', ${B1}, 'builder')`;
+  await call('supervise_log', { project: 'sv', what: 'restore', session: B1, note: 'builder' }, sup);
   await sql`update cb.events set at = now() - interval '5 minutes' where actor = 'supervisor' and data ->> 'what' = 'restore'`;
-  const held = async () => (await sup`select cb.supervise_mark(${B1}, true) as ok`)[0].ok;
+  const held = () => call('supervise_mark', { actor: B1, closing: true }, sup);
   assert.equal(await held(), false, 'an enabled project: a holder is never closed');
 
   await sql`select cb.project_state('sv', 'disabled', 'ahmed')`;
@@ -1135,7 +1155,7 @@ test('#4816: with no pipeline the lead is told once of a seat down again after a
     await session(sql, 'orch@macbook', 'lead');
     await session(sql, 'sv-B2@macbook', 'builder', { live: false });
     await card(sql, { assignee: 'sv-B2@macbook', status: 'in_progress' });
-    await sup`select cb.supervise_log('sv', 'restore', 'sv-B2@macbook', null)`;
+    await call('supervise_log', { project: 'sv', what: 'restore', session: 'sv-B2@macbook', note: null }, sup);
     const d = deps(sup, fakeHerdr().run);
     await tick(d);
     await tick(d);
@@ -1144,4 +1164,96 @@ test('#4816: with no pipeline the lead is told once of a seat down again after a
     assert.equal(told.length, pipeline ? 0 : 1, JSON.stringify(told));
     if (!pipeline) assert.match(told[0].summary, /sv-B2@macbook is down again after a restore.*restore it by hand/s);
   }
+});
+
+// ---- #4958: the supervisor process and its lease thread, on the worker API with no database address ----
+const apiOnly = { skip: !API && 'test/supervise-api-mode.test.ts runs it' };
+/** A key of `kind` from the test database, installed as the supervisor's, and the environment that goes with it. */
+async function supervisorEnv(sql: any, kind = 'supervisor') {
+  const [row] = await sql`select cb.key_issue('testbox', ${kind}, null) as key`;
+  const dir = mkdtempSync(join(tmpdir(), 'cb-sup-key-'));
+  return { env: worker!.env(row!.key, dir, 'supervisor'), keyFile: join(dir, 'supervisor.key') };
+}
+/** `cli/supervise.ts` as its own process, against the test's API. No project is supervised here and no runner.json is
+ *  found, so its tick asks herdr for nothing. */
+function supervise(env: Record<string, string | undefined>, args = ['--once']): Promise<{ code: number | null; out: string }> {
+  assert.ok(env.CB_BOARD_URL && !env.CB_DATABASE_URL, 'a supervisor started by a test is given the test API');
+  const home = mkdtempSync(join(tmpdir(), 'cb-sup-home-'));
+  const child = spawn(process.execPath, ['cli/supervise.ts', ...args], {
+    env: { ...process.env, CB_SUPERVISOR_HOME: home, CB_RUNNER_CONFIG: join(home, 'no-runner.json'), CB_MACHINE: 'testbox', ...env },
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  let out = '';
+  child.stdout!.on('data', (b) => { out += b; });
+  child.stderr!.on('data', (b) => { out += b; });
+  const hung = setTimeout(() => child.kill(), 60_000);
+  return new Promise((ok) => child.on('close', (code) => { clearTimeout(hung); ok({ code, out }); }));
+}
+const liveLeases = async (sql: any) => (await sql`select holder from cb.leases where expires_at > now()`).map((r: any) => r.holder);
+
+test('cb supervise runs a tick over the API: takes the lease, and gives it back', apiOnly, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const { env } = await supervisorEnv(sql);
+  const from = worker!.seen.length;
+  const r = await supervise(env);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /supervisor up \(cb-supervisor\/[0-9a-f]{7}\)/);
+  assert.doesNotMatch(r.out, /tick failed|ECONNREFUSED/);
+  const asked = worker!.seen.slice(from);
+  for (const fn of ['lease_take', 'board_now', 'supervised_projects', 'sessions_live', 'lease_release']) assert.ok(asked.includes(fn), `${fn}: ${asked}`);
+  assert.deepEqual(await liveLeases(sql), []);
+});
+
+test('cb supervise over the API exits when another holds the lease; a dry run takes none', apiOnly, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const { env } = await supervisorEnv(sql);
+  const other = conn('cb-supervisor/test');
+  await call('lease_take', { name: 'supervisor', holder: 'another-pc pid 1' }, other);
+  const second = await supervise(env);
+  assert.equal(second.code, 1, second.out);
+  assert.match(second.out, /another supervisor is running: another-pc pid 1 holds the lease/);
+  const from = worker!.seen.length;
+  const dry = await supervise(env, ['--dry-run']);
+  assert.equal(dry.code, 0, dry.out);
+  assert.ok(worker!.seen.slice(from).includes('supervised_projects'), dry.out);
+  assert.ok(!worker!.seen.slice(from).some((fn) => fn.startsWith('lease_')), `${worker!.seen.slice(from)}`);
+  assert.deepEqual(await liveLeases(sql), ['another-pc pid 1']);
+});
+
+test('cb supervise with no supervisor key, or another kind of key in its place, stops and names it', apiOnly, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const { env } = await supervisorEnv(sql);
+  const from = worker!.seen.length;
+  const none = await supervise({ ...env, CB_KEY_DIR: mkdtempSync(join(tmpdir(), 'cb-sup-nokey-')) });
+  assert.equal(none.code, 1, none.out);
+  assert.match(none.out, /no supervisor key.*cb key install supervisor/);
+  assert.doesNotMatch(none.out, /^\s+at /m);
+  const wrong = await supervise((await supervisorEnv(sql, 'machine')).env);
+  assert.equal(wrong.code, 1, wrong.out);
+  assert.match(wrong.out, /holds a machine key.*cb key install supervisor/);
+  assert.doesNotMatch(none.out + wrong.out, /cbk1_/);
+  assert.deepEqual(worker!.seen.slice(from), []);
+});
+
+test('the lease thread renews over the API, and says when the lease is no longer its own', apiOnly, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const { env, keyFile } = await supervisorEnv(sql);
+  const board = apiBoard({ url: env.CB_BOARD_URL!, keyFile, code: 'test' }); clients.push(board);
+  const { token } = await call('lease_take', { name: 'supervisor', holder: 'testbox pid 1' }, board);
+  const until = async (done: () => boolean | Promise<boolean>, what: string) => {
+    for (let i = 0; i < 200; i++) { if (await done()) return; await new Promise((r) => setTimeout(r, 50)); }
+    assert.fail(`timed out: ${what}`);
+  };
+  const from = worker!.seen.length;
+  let lost = '';
+  const said: string[] = [];
+  const renewal = keepAliveApart(token, { app: 'cb-supervisor/test', via: { mode: 'api', url: env.CB_BOARD_URL!, keyFile },
+    every: 100, silentMs: 60_000, abort: () => {}, lost: (why) => { lost = why; }, say: (line) => said.push(line) });
+  try {
+    await until(() => worker!.seen.slice(from).filter((fn) => fn === 'lease_renew').length >= 2, `two renewals; ${said}`);
+    assert.equal(lost, '');
+    await sql`delete from cb.leases`;
+    await until(() => lost !== '', `the loss; ${said}`);
+    assert.match(lost, /no longer this supervisor's/);
+  } finally { await renewal.stop(); }
 });

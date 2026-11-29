@@ -893,6 +893,12 @@ machine key, raise `CB_API_RATE` (it moves the per-minute limit only).
 `cb supervise` keeps each supervised project's squad sessions in line with its queues, and restarts the PC runner
 when it stops. Card #3601; design: `docs/superpowers/specs/2026-11-23-supervisor-design.md`.
 
+It reaches the board as every worker does: with `CB_BOARD_URL` set, through the worker API with this machine's
+**supervisor key** (`cb key install supervisor`, then `cb key check supervisor`; see
+[the cut-over](#cut-over-workers-off-the-database-3222-s7) for the command). With that address and no supervisor key, or
+another kind of key in its place, it says so and exits. The board serves a supervisor key from the release that carries
+this paragraph (#4958): **upgrade the board before you start the supervisor on a key.**
+
 Start it by hand on the PC, in a herdr tab named `supervisor`, and leave it: `cb supervise`. After any change to
 `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise` (it validates runner.json with the code
 it loaded at start). Only one runs at a time,
@@ -1023,6 +1029,41 @@ checks in or 24 h pass. A lost connection that nothing awaited is logged and sur
 the relay tries again after 2, 4, 8 and 16 s, then at its 30 s poll, and logs **reading the board again** once it works:
 a log that ends in `check failed` with no such line after it is a relay that never read the board again. A relay killed
 from outside (Windows `process.kill`, a closed process tree) can say nothing: only the rule above lists its seat.
+
+## Lead failover
+
+The supervisor never restarts a lead, so when a Claude lead stops on quota, switch the lead to Codex by hand (Q3270 B,
+#4961). On the lead's machine, Codex must already have its guard installed (`node kit/guard/install.mjs --check --agents
+codex`), `CB_MCP_GATE_OK` naming `codex` (including in the shell running `cb squad up`; a terminal opened before a
+Windows user variable changed does not), and the repo trusted (`cb squad trust <project>`).
+
+1. Take the current squad file with its `"version"`: `cb squad show <project> --json > squad.json`.
+2. In `squad.json`, set `roles.lead` to `"agent": "codex"` and its Codex `"model"` (keep `"version"`), then save:
+   `cb squad set <project> -f squad.json` (or make the same change on the project settings page).
+3. Close the stopped Claude lead's pane (`herdr agent list`, then `herdr pane close <pane>`).
+4. Check with `cb squad up <project> --dry-run`, then start the Codex lead with `cb squad up <project>`. It opens the
+   pane with `CB_ROLE=lead`, `CB_AGENT=codex`, `CB_MCP_GATE_OK`, `CB_PROTECTED_BRANCHES`, and the relay. (If the old
+   lead used a custom name instead of `orch@<machine>` or `<project>-orch@<machine>`, `cb squad up` prints a `skip lead:`
+   line with the `herdr tab create` command to use instead.)
+
+What the Codex lead needs on start:
+
+- **Handoff first (M178):** a switched lead starts a new conversation; before acting on anything, read the last lead's
+  handoff note on the board and open questions to Ahmed (`cb asks`).
+- **Context and role:** run `cb resume` and `cb role lead`, then `cb tick`, `cb sessions`, `cb brief`, `cb digest`.
+- **Merge rule:** only the lead merges, never on its own work, and never by pushing to `main` or a protected branch by
+  hand. Right before each merge, verify all four: the reviewer's board GO (`cb show <id>`) and PR comment name the same
+  full head SHA (`gh pr view <pr> --json headRefOid`); the reviewer is not the builder; no later finding or hold sits in
+  PR comments or card notes; and the changed files' checks are green.
+- **Review routing (M177):** route Claude builders' PRs to a Codex reviewer by default; route security-heavy PRs (auth,
+  passwords, guard) to a Claude reviewer, and have the verdict say so. During a Claude quota stop no Claude reviewer is
+  available, so security-heavy PRs wait until one is back: never send them to a Codex reviewer or merge them on a Codex
+  review.
+- **Job runner (M170):** use `cb run` only from a squad pipeline seat while the runner is live (`cb jobs`, seen within
+  ~90 s); otherwise run checks locally (own `CB_TEST_DB`, `--test-concurrency=1`).
+
+To switch back once Claude quota returns, edit `roles.lead` back to `"agent": "claude"` and its model with `cb squad
+show --json` + `cb squad set`, close the Codex lead's pane, and run `cb squad up <project>`.
 
 ## Squad file: herdr workspace
 
