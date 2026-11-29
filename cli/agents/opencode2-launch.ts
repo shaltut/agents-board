@@ -152,7 +152,21 @@ export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promi
         const r = await api(`${path}?location%5Bdirectory%5D=${encodeURIComponent(o.cwd)}`);
         return r.ok ? await r.json().catch(() => null) as unknown : null;
       };
-      const others = opencode2PluginRefusal(await ask('/api/config'), await ask('/api/plugin'), [seatCfg.guardPath]);
+      // 2.2.0 writes the guard proof inside setup() before adding loaded local plugins to /api/plugin, so wait until
+      // /api/plugin reports at least one non-builtin entry (or is unreadable) before running opencode2PluginRefusal
+      const pluginsSettled = (plugins: unknown) => {
+        const list = (plugins as { data?: unknown } | null)?.data;
+        if (!Array.isArray(list)) return true;
+        return (list as { source?: { type?: unknown } }[]).some((p) => p?.source?.type !== 'builtin');
+      };
+      const cfg = await ask('/api/config');
+      let plugs = await ask('/api/plugin');
+      for (const until = Date.now() + waitMs; !pluginsSettled(plugs);) {
+        if (Date.now() >= until) return refuse('the guard plugin did not appear in the server\'s loaded plugin list');
+        await new Promise((r) => setTimeout(r, 100));
+        plugs = await ask('/api/plugin');
+      }
+      const others = opencode2PluginRefusal(cfg, plugs, [seatCfg.guardPath]);
       if (others) return refuse(others);
 
       // a session for the TUI to show and the relay to send to

@@ -337,3 +337,47 @@ test('realPrepareSeatConfig copies only cb-guard-v2.js and user AGENTS.md into t
   prepared.cleanup();
   assert.equal(existsSync(prepared.root), false);
 });
+
+test('waits for /api/plugin to settle past built-ins before refusing or starting TUI', async (t) => {
+  t.after(() => clearOpencodeEndpoint(MACHINE, PANE));
+  let pluginCalls = 0;
+  const w = world();
+  const spawned: string[] = [], said: string[] = [];
+  const code = await launchOpencode2(
+    { machine: MACHINE, pane: PANE, port: PORT, model: 'anthropic/some-model', cwd: '/work/seat', env: w.baseEnv },
+    {
+      waitMs: 500,
+      prepareSeatConfig: () => ({ root: SEAT_CFG, guardPath: `${SEAT_CFG}/opencode/plugins/cb-guard-v2.js`, cleanup() {} }),
+      files: { text: () => null, names: () => null },
+      version: () => 'opencode v2.2.0\n',
+      say: (s) => { said.push(s); },
+      spawn(kind, _args, env) {
+        spawned.push(kind);
+        if (kind === 'tui') return { stdout: null, endStdin() {}, kill() {}, exited: Promise.resolve(0) };
+        const stdout = new PassThrough();
+        let end = (_c: number) => {};
+        const exited = new Promise<number>((r) => { end = r; });
+        setImmediate(() => {
+          writeFileSync(env.CB_GUARD_MARKER!, JSON.stringify({ nonce: env.CB_GUARD_NONCE, at: Date.now() }));
+          stdout.write(`${JSON.stringify({ url: URL_OK })}\n`);
+        });
+        return { stdout, exited, endStdin() { end(0); }, kill() { end(1); } };
+      },
+      async fetch(url, init) {
+        if (url.includes('/api/plugin?')) {
+          pluginCalls++;
+          // first poll: only built-ins while local plugins finish registering; second poll: guard + extra plugin
+          const data = pluginCalls === 1 ? [BUILTIN] : [BUILTIN, ...OURS, { id: 'late', source: { type: 'local', path: '/work/seat/.opencode/plugins/late.js' } }];
+          return new Response(JSON.stringify({ data }));
+        }
+        if (url.includes('/api/config?')) return new Response(JSON.stringify(CONFIG));
+        if ((init?.method ?? 'GET') === 'GET') return new Response('{}');
+        return new Response(JSON.stringify({ data: { id: 'ses_x' } }));
+      },
+    },
+  );
+  assert.equal(code, 1);
+  assert.equal(pluginCalls, 2);
+  assert.deepEqual(spawned, ['server']);
+  assert.match(said.join('\n'), /"late".*\/work\/seat\/\.opencode\/plugins\/late\.js/s);
+});
