@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { ADAPTERS, AGENT_KINDS, defaultModelFor, getAdapter } from '../cli/agents/index.ts';
 import { clearOpencodeEndpoint, writeOpencodeEndpoint, type FreellmRule } from '../cli/agents/opencode.ts';
-import { guardProven, makeOpencode2Adapter, opencode2Adapter, opencode2FilesRefusal, opencode2VersionRefusal } from '../cli/agents/opencode2.ts';
+import { guardProven, makeOpencode2Adapter, opencode2Adapter, opencode2FilesRefusal, opencode2GlobalFilesRefusal, opencode2VersionRefusal } from '../cli/agents/opencode2.ts';
 import type { LaunchInput, SeatHandle } from '../cli/agents/types.ts';
 
 // A made-up disk, so that nothing on this machine counts: files by path, and the folders that hold them. null: cannot be read
@@ -192,4 +192,12 @@ test('opencode2 spec methods', () => {
   assert.deepEqual(opencode2Adapter.mcpOff('/board').args, []);
   assert.match(opencode2Adapter.trustSpec([], 'win32').dialogHint, /OpenCode 2\.x/);
   assert.equal(opencode2Adapter.userRulesFile('/h', {}), join('/h', '.config', 'opencode', 'AGENTS.md'));
+});
+
+test('#4971: opencode2GlobalFilesRefusal checks only global and machine config folders, ignoring project/parent/home files', () => {
+  const g = (files: Record<string, string | null>) => opencode2GlobalFilesRefusal(ENV, disk(files), 'win32');
+  assert.equal(g({ ...BOARD, '/work/repo/seat/opencode.json': '{"plugins":["some-package"]}', '/work/repo/seat/.opencode/plugins/x.js': 'x', '/users/seat/.opencode/plugins/y.js': 'x' }), null);
+  assert.match(g({ ...BOARD, '/cfg/opencode/plugins/extra.js': 'x' }) ?? '', /extra\.js/);
+  assert.match(g({ ...BOARD, '/cfg/opencode/opencode.json': '{"plugins":["pkg"]}' }) ?? '', /pkg/);
+  assert.match(g({ ...BOARD, '/managed/opencode/plugins/m.js': 'x' }) ?? '', /m\.js/);
 });

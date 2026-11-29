@@ -11,7 +11,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { seatKey } from '../bridge.ts';
 import { findOnPath } from '../agent-flags.ts';
-import { guardProven, opencode2FilesRefusal, opencode2Home, opencode2PluginRefusal, opencode2VersionRefusal, type ConfigDisk } from './opencode2.ts';
+import { guardProven, opencode2FilesRefusal, opencode2GlobalFilesRefusal, opencode2Home, opencode2PluginRefusal, opencode2VersionRefusal, realDisk, type ConfigDisk } from './opencode2.ts';
 import { clearOpencodeEndpoint, normalizeAbs, OPENCODE_MODEL, validPort, writeOpencodeEndpoint } from './opencode.ts';
 
 export type Child = { stdout: NodeJS.ReadableStream | null; endStdin(): void; kill(): void; exited: Promise<number> };
@@ -23,6 +23,8 @@ export type LaunchDeps = {
   fetch(url: string, init?: RequestInit): Promise<Response>;
   say(line: string): void;
   waitMs?: number;
+  /** How often the launcher re-checks global config folders while the TUI runs (#4971). 0 turns it off; default 2000 ms. */
+  watchMs?: number;
   /** How the seat's OpenCode files are read; the real disk unless a test gives its own. */
   files?: ConfigDisk;
 };
@@ -30,8 +32,18 @@ export type LaunchOptions = { machine: string; pane: string; port: number; model
 
 // never taken from the pane: this launch's own values only (Windows reads env names in any case). Nor any
 // OPENCODE_CONFIG*: 2.2.0 takes plugins through a file, a folder or text named there (seen live)
-const OWN_NAMES = new Set(['OPENCODE_PASSWORD', 'OPENCODE_SERVER_PASSWORD', 'CB_GUARD_MARKER', 'CB_GUARD_NONCE', 'CB_OPENCODE_MACHINE', 'CB_OPENCODE_PANE']);
+const OWN_NAMES = new Set(['OPENCODE_PASSWORD', 'OPENCODE_SERVER_PASSWORD', 'OPENCODE_DISABLE_PROJECT_CONFIG', 'CB_GUARD_MARKER', 'CB_GUARD_NONCE', 'CB_OPENCODE_MACHINE', 'CB_OPENCODE_PANE']);
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** The seat repo's own rules file (AGENTS.md, fallback CLAUDE.md), passed explicitly via launcher-owned
+ *  OPENCODE_CONFIG_CONTENT when OPENCODE_DISABLE_PROJECT_CONFIG=1 disables project config discovery (#4971). */
+function repoInstructionsPath(cwd: string, disk: ConfigDisk): string | null {
+  for (const name of ['AGENTS.md', 'CLAUDE.md']) {
+    const file = join(cwd, name);
+    try { if (disk.text(file) !== null) return resolve(file).replace(/\\/g, '/'); } catch {}
+  }
+  return null;
+}
 
 /** The first line the server prints, or null when it ends or says nothing in time. Reading goes on after it: a full pipe
  *  would stall the server. */
@@ -58,17 +70,27 @@ export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promi
   const version = opencode2VersionRefusal(deps.version());
   if (version) return refuse(version);
 
+  const disk = deps.files ?? realDisk;
   const env = Object.fromEntries(Object.entries(o.env).filter(([k]) => !OWN_NAMES.has(k.toUpperCase()) && !/^OPENCODE_CONFIG/i.test(k)));
   // before there is a server: a plugin's code runs as soon as one loads it
-  const files = opencode2FilesRefusal(o.cwd, env, deps.files);
+  const files = opencode2FilesRefusal(o.cwd, env, disk);
   if (files) return refuse(files);
   const password = randomBytes(24).toString('base64url'), nonce = randomBytes(16).toString('base64url');
   const marker = join(tmpdir(), `cb-seat-${seatKey(o.machine, o.pane)}.opencode2-proof.json`);
   const url = `http://127.0.0.1:${o.port}`;
+  // #4971: OPENCODE_DISABLE_PROJECT_CONFIG=1 stops 2.2.0 from watching or loading project, parent, or ~/.opencode
+  // plugins (zero race window on an untrusted git checkout). Repo AGENTS.md / CLAUDE.md is restored explicitly via
+  // launcher-owned OPENCODE_CONFIG_CONTENT (instructions only, never from the pane).
+  const repoRules = repoInstructionsPath(o.cwd, disk);
+  const seatEnv = { ...env, OPENCODE_DISABLE_PROJECT_CONFIG: '1' };
+  const serverEnv: NodeJS.ProcessEnv = {
+    ...seatEnv,
+    ...(repoRules ? { OPENCODE_CONFIG_CONTENT: JSON.stringify({ instructions: [repoRules] }) } : {}),
+    OPENCODE_PASSWORD: password, CB_GUARD_MARKER: marker, CB_GUARD_NONCE: nonce,
+  };
   rmSync(marker, { force: true });
   clearOpencodeEndpoint(o.machine, o.pane);
-  const server = deps.spawn('server', ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', String(o.port)],
-    { ...env, OPENCODE_PASSWORD: password, CB_GUARD_MARKER: marker, CB_GUARD_NONCE: nonce });
+  const server = deps.spawn('server', ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', String(o.port)], serverEnv);
   try {
     const line = await firstLine(server, waitMs);
     if (line === null) return refuse(`the server ended before saying where it listens, or said nothing within ${Math.ceil(waitMs / 1000)} s`);
@@ -107,7 +129,29 @@ export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promi
     const session = body?.data?.id ?? body?.id;
     if (typeof session !== 'string' || !SESSION_ID.test(session)) return refuse('creating the session returned no session id');
     writeOpencodeEndpoint(o.machine, o.pane, { port: o.port, password, session });
-    return await deps.spawn('tui', ['--server', url, '--session', session, '--auto'], { ...env, OPENCODE_PASSWORD: password }).exited;
+    const tui = deps.spawn('tui', ['--server', url, '--session', session, '--auto'], { ...seatEnv, OPENCODE_PASSWORD: password });
+    // #4971: defense-in-depth for the global/machine config folders (the only ones 2.2.0 still watches): if an external
+    // process adds a plugin there mid-session, stop the server and TUI and clear the endpoint immediately.
+    let closedWhy: string | null = null;
+    const watchMs = deps.watchMs ?? 2000;
+    const watch = watchMs > 0 ? setInterval(() => {
+      const why = opencode2GlobalFilesRefusal(env, disk);
+      if (!why) return;
+      closedWhy = why;
+      clearInterval(watch);
+      clearOpencodeEndpoint(o.machine, o.pane);
+      server.endStdin();
+      server.kill();
+      tui.kill();
+    }, watchMs) : null;
+    watch?.unref?.();
+    try {
+      const code = await tui.exited;
+      if (closedWhy) { deps.say(`cb: this OpenCode 2.x seat closed: ${closedWhy}`); return 1; }
+      return code;
+    } finally {
+      if (watch) clearInterval(watch);
+    }
   } catch (e) {
     return refuse((e as Error).message);
   } finally {

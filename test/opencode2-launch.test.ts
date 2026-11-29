@@ -38,7 +38,9 @@ function world(w: World = {}) {
   const server = { stdinEnded: false, killed: false };
   let atTui: ReturnType<typeof readOpencodeEndpoint> = null;
   const baseEnv: NodeJS.ProcessEnv = { CB_ROLE: 'reviewer', CB_AGENT: 'opencode2', XDG_CONFIG_HOME: '/cfg',
-    OPENCODE_CONFIG: '/pane/other.json', OPENCODE_CONFIG_DIR: '/pane/other', opencode_config_content: '{}',OPENCODE_SERVER_PASSWORD: 'left-over-in-the-pane', OPENCODE_PASSWORD: 'another-left-over' };
+    OPENCODE_CONFIG: '/pane/other.json', OPENCODE_CONFIG_DIR: '/pane/other', opencode_config_content: '{}',
+    OPENCODE_DISABLE_PROJECT_CONFIG: '0',
+    OPENCODE_SERVER_PASSWORD: 'left-over-in-the-pane', OPENCODE_PASSWORD: 'another-left-over' };
   const deps = {
     waitMs: 300,
     // nothing on this machine's disk counts
@@ -272,4 +274,82 @@ if (a[0] === 'serve') {
   assert.equal(seen.hasCfg, false);
   assert.equal(readOpencodeEndpoint('shimbox', pane), null, 'endpoint cleared when TUI exited');
   assert.equal(typeof realLaunchDeps({ cwd: seatDir }).spawn, 'function');
+});
+
+test('#4971: launcher sets OPENCODE_DISABLE_PROJECT_CONFIG=1 and passes repo AGENTS.md (or CLAUDE.md) via server OPENCODE_CONFIG_CONTENT only', async (t) => {
+  t.after(() => clearOpencodeEndpoint(MACHINE, PANE));
+  // With neither AGENTS.md nor CLAUDE.md: OPENCODE_DISABLE_PROJECT_CONFIG=1 on both, no OPENCODE_CONFIG_CONTENT
+  const none = world();
+  assert.equal(await none.run(), 0, none.said.join('\n'));
+  for (const s of none.spawned) assert.equal(s.env.OPENCODE_DISABLE_PROJECT_CONFIG, '1', `${s.kind} disables project config`);
+  assert.equal(none.spawned[0]!.env.OPENCODE_CONFIG_CONTENT, undefined);
+
+  // With AGENTS.md (and CLAUDE.md): AGENTS.md wins on server only; TUI gets no OPENCODE_CONFIG*
+  const both = world({ onDisk: { '/work/seat/AGENTS.md': '# rules', '/work/seat/CLAUDE.md': '# fallback' } });
+  assert.equal(await both.run(), 0, both.said.join('\n'));
+  const wantAgents = resolve('/work/seat/AGENTS.md').replace(/\\/g, '/');
+  assert.deepEqual(JSON.parse(both.spawned[0]!.env.OPENCODE_CONFIG_CONTENT ?? 'null'), { instructions: [wantAgents] });
+  assert.equal(both.spawned[1]!.env.OPENCODE_CONFIG_CONTENT, undefined, 'TUI gets no OPENCODE_CONFIG_CONTENT');
+
+  // With CLAUDE.md only: falls back to CLAUDE.md
+  const fallback = world({ onDisk: { '/work/seat/CLAUDE.md': '# fallback' } });
+  assert.equal(await fallback.run(), 0, fallback.said.join('\n'));
+  const wantClaude = resolve('/work/seat/CLAUDE.md').replace(/\\/g, '/');
+  assert.deepEqual(JSON.parse(fallback.spawned[0]!.env.OPENCODE_CONFIG_CONTENT ?? 'null'), { instructions: [wantClaude] });
+});
+
+test('#4971: a plugin added to the global config folder while the seat runs stops the TUI and server and clears the endpoint', async (t) => {
+  t.after(() => clearOpencodeEndpoint(MACHINE, PANE));
+  let tuiKilled = false, serverEnded = false, extraAppeared = false;
+  let serverEnv: NodeJS.ProcessEnv = {};
+  let endTui = (_code: number) => {};
+  const said: string[] = [];
+  const baseEnv: NodeJS.ProcessEnv = { CB_ROLE: 'reviewer', CB_AGENT: 'opencode2', XDG_CONFIG_HOME: '/cfg', HOME: '/home/u', USERPROFILE: '/home/u' };
+  const code = await launchOpencode2({ machine: MACHINE, pane: PANE, port: PORT, model: 'anthropic/some-model', cwd: '/work/seat', env: baseEnv }, {
+    waitMs: 500,
+    watchMs: 40,
+    version: () => 'opencode v2.2.0\n',
+    say: (s) => { said.push(s); },
+    files: {
+      text: () => null,
+      names: (folder) => {
+        if (resolve(folder).replace(/\\/g, '/').toLowerCase().endsWith('/cfg/opencode/plugins')) {
+          return extraAppeared ? ['cb-guard.js', 'cb-guard-v2.js', 'late-external.js'] : ['cb-guard.js', 'cb-guard-v2.js'];
+        }
+        return null;
+      },
+    },
+    spawn(kind, _args, env) {
+      if (kind === 'tui') {
+        const exited = new Promise<number>((r) => { endTui = r; });
+        setTimeout(() => { extraAppeared = true; }, 60);
+        return { stdout: null, endStdin() {}, kill() { tuiKilled = true; endTui(1); }, exited };
+      }
+      serverEnv = env;
+      const stdout = new PassThrough();
+      let endS = (_c: number) => {};
+      const exited = new Promise<number>((r) => { endS = r; });
+      setImmediate(() => stdout.write(`${JSON.stringify({ url: URL_OK })}\n`));
+      return {
+        stdout, exited,
+        endStdin() { serverEnded = true; endS(0); },
+        kill() { serverEnded = true; endS(1); },
+      };
+    },
+    async fetch(url, init) {
+      const method = init?.method ?? 'GET';
+      if (url.includes('/api/plugin?')) return new Response(JSON.stringify({ data: [BUILTIN, ...OURS] }));
+      if (url.includes('/api/config?')) return new Response(JSON.stringify(CONFIG));
+      if (method === 'GET') {
+        writeFileSync(serverEnv.CB_GUARD_MARKER!, JSON.stringify({ nonce: serverEnv.CB_GUARD_NONCE, at: Date.now() }));
+        return new Response('{}', { status: 200 });
+      }
+      return new Response(JSON.stringify({ data: { id: 'ses_watch1' } }), { status: 200 });
+    },
+  });
+  assert.equal(code, 1);
+  assert.equal(tuiKilled, true, 'TUI stopped when unexpected plugin appeared');
+  assert.equal(serverEnded, true, 'server stopped when unexpected plugin appeared');
+  assert.equal(readOpencodeEndpoint(MACHINE, PANE), null, 'endpoint cleared');
+  assert.match(said.join('\n'), /late-external\.js/);
 });

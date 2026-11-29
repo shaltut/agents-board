@@ -238,9 +238,13 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   - **Same-user `/proc` visibility (accepted limit):** on Linux, another process running as the same OS user could read
     the server or TUI environment through `/proc/<pid>/environ` (same trust class as the `0600` endpoint file and
     Claude's token file; tool shells themselves do not inherit the password).
-  - **Hot-loaded plugins after start (#4971):** OpenCode 2.x watches its plugin folders after boot, so a plugin file
-    added later (for example by a checkout inside the seat folder) runs without being caught by the pre-start or
-    post-boot checks.
+  - **Project/parent/home plugin hot-load disabled (#4971):** `opencode2-launch.ts` passes
+    `OPENCODE_DISABLE_PROJECT_CONFIG=1` so OpenCode 2.x never watches or loads plugins from the seat folder, parent
+    folders, or `~/.opencode` (an untrusted `git checkout` cannot trigger plugin execution); the repo's `AGENTS.md`
+    (fallback `CLAUDE.md`) is restored explicitly via launcher-owned `OPENCODE_CONFIG_CONTENT` (`instructions` only).
+    The global and machine config folders remain fenced by `editFence` against seat writes, and the launcher checks them
+    periodically while the seat runs and closes the seat if an external process adds a plugin there (an external write to
+    the global config folder could still race 2.x's watcher before close).
   - **Unlisted 2.x tools:** `shim-opencode.mjs` refuses tools it does not judge (`subagent`, `execute`, `webfetch`,
     `websearch`, `skill`) in a seat, so 2.x seats cannot use them.
 

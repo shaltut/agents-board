@@ -48,18 +48,21 @@ const NOT_PLUGINS = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
  *  opencode.json[c] in the seat's folder and every folder above it, and in each .opencode there, in the home's, the config
  *  folder and the machine's; and every file in a plugin or plugins folder of those OpenCode folders (2.2.0, seen live;
  *  the home's and the machine's are read here whether or not a build reads them). A file or folder that cannot be read or
- *  checked is a line too. The server watches these folders: what arrives after the start is not seen here */
-export function opencode2FilesFound(cwd: string, env: NodeJS.ProcessEnv, disk: ConfigDisk = realDisk, platform: NodeJS.Platform = process.platform): string[] {
+ *  checked is a line too. When `scope` is `'global'`, only the global config folder and the machine folder are read (the
+ *  only folders 2.2.0 still watches when OPENCODE_DISABLE_PROJECT_CONFIG=1, #4971). */
+export function opencode2FilesFound(cwd: string, env: NodeJS.ProcessEnv, disk: ConfigDisk = realDisk, platform: NodeJS.Platform = process.platform, scope: 'all' | 'global' = 'all'): string[] {
   const win32 = platform === 'win32';
   const { home, folder: own, board } = opencode2Home(env, win32);
   const machine = win32 ? join(env.ProgramData || env.PROGRAMDATA || 'C:\\ProgramData', 'opencode')
     : platform === 'darwin' ? '/Library/Application Support/opencode' : '/etc/opencode';
   const allowed = new Set(board.map((f) => comparable(f, win32)));
   const above = (dir: string): string[] => (dirname(dir) === dir ? [dir] : [dir, ...above(dirname(dir))]);
-  const folders = above(resolve(cwd));
+  const folders = scope === 'global' ? [] : above(resolve(cwd));
   // plugins: an OpenCode folder, whose plugin folders load too
-  const places = [...folders.map((f) => ({ folder: f, plugins: false })),
-    ...[...folders.map((f) => join(f, '.opencode')), join(home, '.opencode'), own, machine].map((f) => ({ folder: f, plugins: true }))];
+  const places = scope === 'global'
+    ? [own, machine].map((f) => ({ folder: f, plugins: true }))
+    : [...folders.map((f) => ({ folder: f, plugins: false })),
+      ...[...folders.map((f) => join(f, '.opencode')), join(home, '.opencode'), own, machine].map((f) => ({ folder: f, plugins: true }))];
   const found: string[] = [], seen = new Set<string>();
   const unreadable = (path: string, e: unknown) => found.push(`${shown(path)} cannot be read (${(e as Error).message.slice(0, 80)})`);
   for (const { folder, plugins } of places) {
@@ -98,9 +101,17 @@ export function opencode2FilesFound(cwd: string, env: NodeJS.ProcessEnv, disk: C
 /** A plugin's code runs as soon as the server loads it, so a 2.x seat's files are read before there is a server. Null
  *  when they give it nothing but the board's two files, else what to remove. */
 export function opencode2FilesRefusal(cwd: string, env: NodeJS.ProcessEnv, disk: ConfigDisk = realDisk, platform: NodeJS.Platform = process.platform): string | null {
-  const found = opencode2FilesFound(cwd, env, disk, platform);
+  const found = opencode2FilesFound(cwd, env, disk, platform, 'all');
   if (!found.length) return null;
   return `OpenCode 2.x would load more than the board's guard from this seat's files, and a plugin's code runs inside the server as soon as it loads: ${listing(found)}. Remove each entry or file named (or repair the one that cannot be read), then start the seat again`;
+}
+
+/** #4971: checks only the global and machine config folders (the only folders 2.2.0 still watches with
+ *  OPENCODE_DISABLE_PROJECT_CONFIG=1). Used by the launcher while the seat runs. */
+export function opencode2GlobalFilesRefusal(env: NodeJS.ProcessEnv, disk: ConfigDisk = realDisk, platform: NodeJS.Platform = process.platform): string | null {
+  const found = opencode2FilesFound('', env, disk, platform, 'global');
+  if (!found.length) return null;
+  return `a plugin or config entry appeared in an OpenCode config folder while the seat was running: ${listing(found)}. Remove each entry or file named, then start the seat again`;
 }
 
 /** The 2.x builds someone has watched call the guard's hook for a tool call (a blocked write, then a call that ran). The

@@ -254,9 +254,10 @@ test('#4817: the files check names every plugin a real 2.x takes from a seat\'s 
 });
 
 // first as a seat is launched: its files stop it. Then with the files check shown an empty disk, so that what the server
-// reports is what stops it: the second check, for whatever the first does not know to read
-for (const blind of [false, true]) test(`#4817: a plugin listed by a config in the seat's folder, or dropped in its plugins folder, stops the seat by name and file: ${blind ? 'by what the server reports' : 'before any server, so no plugin code runs'}`, { skip, timeout: 240_000 }, async (t) => {
-  const { root, work, env, pane, port, server, ends } = await seatPlace(t, []);
+// reports is what stops it: the second check, for whatever the first does not know to read (in the global config folder,
+// since #4971 sets OPENCODE_DISABLE_PROJECT_CONFIG=1 so the server no longer reads project folders at all)
+for (const blind of [false, true]) test(`#4817: a plugin listed by a config or dropped in a plugins folder stops the seat by name and file: ${blind ? 'by what the server reports' : 'before any server, so no plugin code runs'}`, { skip, timeout: 240_000 }, async (t) => {
+  const { root, work, config, env, pane, port, server, ends } = await seatPlace(t, []);
   // two harmless local plugins (nothing is downloaded); each leaves a file when its code runs
   const plugin = (id: string) => `import { writeFileSync } from 'node:fs';
 writeFileSync(${JSON.stringify(join(root, `${id}-ran`))}, 'x');
@@ -264,10 +265,18 @@ export default { id: '${id}', async setup() {} };
 `;
   const outside = join(root, 'outside');
   mkdirSync(outside);
-  mkdirSync(join(work, '.opencode', 'plugins'), { recursive: true });
   writeFileSync(join(outside, 'listed.js'), plugin('listed-one'));
-  writeFileSync(join(work, '.opencode', 'plugins', 'dropped.js'), plugin('dropped-one'));
-  writeFileSync(join(work, 'opencode.json'), JSON.stringify({ plugins: [join(outside, 'listed.js').replace(/\\/g, '/')] }));
+  if (blind) {
+    const cfgFile = join(config, 'opencode', 'opencode.json');
+    const cur = JSON.parse(readFileSync(cfgFile, 'utf8'));
+    writeFileSync(cfgFile, JSON.stringify({ ...cur, plugins: [join(outside, 'listed.js').replace(/\\/g, '/')] }));
+    // a-dropped.js sorts before cb-guard-v2.js so 2.2.0 has already registered it when cb-guard-v2 writes its proof marker
+    writeFileSync(join(config, 'opencode', 'plugins', 'a-dropped.js'), plugin('dropped-one'));
+  } else {
+    mkdirSync(join(work, '.opencode', 'plugins'), { recursive: true });
+    writeFileSync(join(work, '.opencode', 'plugins', 'dropped.js'), plugin('dropped-one'));
+    writeFileSync(join(work, 'opencode.json'), JSON.stringify({ plugins: [join(outside, 'listed.js').replace(/\\/g, '/')] }));
+  }
 
   const said: string[] = [], started: string[] = [], asked: string[] = [];
   const code = await launchOpencode2({ machine: 'live-test', pane, port, model: 'stub/m', cwd: work, env }, {
@@ -286,8 +295,8 @@ export default { id: '${id}', async setup() {} };
   console.log(`#4817 live refusal (${blind ? 'server report' : 'files'}): code had run: listed ${hasRun('listed-one') ? 'yes' : 'no'}, dropped ${hasRun('dropped-one') ? 'yes' : 'no'}`);
   assert.equal(code, 1);
   assert.ok(!asked.some((a) => a.startsWith('POST')), 'no session was created');
-  assert.match(said.join('\n'), /listed\.js" listed in ".*work\/opencode\.json"/, 'the plugin a config lists, and that config');
-  assert.match(said.join('\n'), /\.opencode\/plugins\/dropped\.js"/, 'the dropped file');
+  assert.match(said.join('\n'), blind ? /listed\.js" listed in ".*opencode\/opencode\.json"/ : /listed\.js" listed in ".*work\/opencode\.json"/, 'the plugin a config lists, and that config');
+  assert.match(said.join('\n'), /plugins\/(?:a-)?dropped\.js"/, 'the dropped file');
   assert.deepEqual(started, blind ? ['server'] : []);
   if (blind) assert.ok(await ends(), 'the server ends when its stdin closes');
   else assert.deepEqual([hasRun('listed-one'), hasRun('dropped-one')], [false, false], 'no plugin code ran');
