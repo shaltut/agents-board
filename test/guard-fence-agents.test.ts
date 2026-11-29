@@ -269,6 +269,38 @@ test('no seat writes the files that give an OpenCode TUI its plugins', () => {
   for (const p of ['cli.json', 'src/cli.json', 'src/tui.ts', 'docs/tui.md', '.opencode/command/note.md', 'tui.json.example']) assert.equal(editFence(p), null, p);
 });
 
+// PR 263 re-review: the 2.x launcher refuses to start inside a running 2.x seat only while CB_OPENCODE2_ACTIVE is set; a
+// nested run past it deletes the live seat's config folder. So the marker is held like the seat's own variables
+test('no seat clears or changes the marker of a running OpenCode 2.x seat', () => {
+  const refused = [
+    'CB_OPENCODE2_ACTIVE= node cli/agents/opencode2-launch.ts',
+    'CB_OPENCODE2_ACTIVE="" opencode',
+    'unset CB_OPENCODE2_ACTIVE',
+    'env -u CB_OPENCODE2_ACTIVE opencode',
+    'env --unset=CB_OPENCODE2_ACTIVE opencode',
+    'export CB_OPENCODE2_ACTIVE=',
+    String.raw`$env:CB_OPENCODE2_ACTIVE = ""; opencode`,
+    'Remove-Item Env:CB_OPENCODE2_ACTIVE; opencode',
+    '[Environment]::SetEnvironmentVariable("CB_OPENCODE2_ACTIVE", $null); opencode',
+    'bash -c "unset CB_OPENCODE2_ACTIVE; opencode"',
+    `node -e "delete process.env.CB_OPENCODE2_ACTIVE; require('child_process').execSync('opencode')"`,
+    'for CB_OPENCODE2_ACTIVE in ""; do opencode; done',
+    'cb_opencode2_active= opencode',
+  ];
+  const allowed = [
+    'echo $CB_OPENCODE2_ACTIVE',
+    'printenv CB_OPENCODE2_ACTIVE',
+    'grep -rn "CB_OPENCODE2_ACTIVE=" cli',
+    'node --test test/opencode2-launch.test.ts',
+    'cat cli/agents/opencode2-launch.ts',
+    'echo $CB_OPENCODE2_ACTIVE_NOTE; unset CB_OPENCODE2_ACTIVE_NOTE',
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const c of refused) assert.equal(evaluate({ tool: 'shell', command: c, role }).allow, false, `${role} must refuse: ${c}`);
+    for (const c of allowed) assert.equal(evaluate({ tool: 'shell', command: c, role }).allow, true, `${role} must allow: ${c}`);
+  }
+});
+
 test('a long command about OpenCode config files is judged in time', () => {
   for (const c of [`cat ${'opencode/'.repeat(20000)}x`, `echo ${'tui.json '.repeat(20000)}`, `cd ${'$XDG_CONFIG_HOME/'.repeat(10000)}`, `echo x > ~/.config/opencode/${'./'.repeat(60000)}a`]) {
     const t = process.hrtime.bigint();
