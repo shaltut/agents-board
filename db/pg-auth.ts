@@ -5,8 +5,9 @@
 // error: a client asks for it as it connects.
 import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { Socket } from 'node:net';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const ROOT = join(import.meta.dirname, '..');
@@ -31,8 +32,10 @@ export function rememberCluster(port: number, dir: string): void {
   writeFileSync(join(registry(), String(port)), `${resolve(dir)}\n`);
 }
 
-/** The password of the private cluster running on this port: this checkout's own, else the one remembered for the port.
- *  Only a cluster whose postmaster.pid names the port: whatever else listens there is never sent a password. */
+export const savedPassword = (dir: string) => line(passwordFile(dir));
+
+/** The password of the private cluster whose postmaster.pid names this port: this checkout's own, else the one
+ *  remembered for the port. The file does not prove that cluster is what listens there: see scramOnlySocket. */
 export function clusterPassword(port: number, root = ROOT): string | undefined {
   if (process.platform !== 'win32') return;
   for (const dir of [join(root, '.pgdata'), line(join(registry(), String(port)))]) {
@@ -41,15 +44,65 @@ export function clusterPassword(port: number, root = ROOT): string | undefined {
   }
 }
 
+/** postmaster.pid says which port a cluster had, not that it is still the one there: a crashed cluster leaves the file,
+ *  and any program may then take the port. postgres.js sends the password itself to a server that asks for it in clear
+ *  text, an md5 of it to one that asks for that, and believes any server that says "signed in". So where a private
+ *  cluster's password would be offered, only a SCRAM sign-in gets through: it sends proof and never the password, and it
+ *  counts only once the server has proved it holds the same password. answering.inClear covers the instant in which
+ *  postgres.js asks for the password to send as it is: it is then never given a cluster's. */
+function scramOnlySocket(port: number, root: string, answering: { inClear: boolean }) {
+  const socket = new Socket();
+  const emit = socket.emit.bind(socket) as (event: string | symbol, ...args: any[]) => boolean;
+  let pending: Buffer = Buffer.alloc(0), signedIn = false, proved = false;
+  socket.emit = ((event: string | symbol, ...args: any[]) => {
+    if (event !== 'data' || signedIn) return emit(event, ...args);
+    pending = Buffer.concat([pending, args[0]]);
+    // one whole message at a time (type byte, then a length that counts itself), so each is judged before it is answered
+    while (!signedIn && !socket.destroyed && pending.length >= 5 && pending.length > pending.readUInt32BE(1)) {
+      const message = pending.subarray(0, 1 + pending.readUInt32BE(1));
+      pending = pending.subarray(message.length);
+      const asks = message[0] === 0x52 && message.length >= 9 ? message.readUInt32BE(5) : undefined; // Authentication
+      const inClear = asks === 3 || asks === 5;
+      if ((inClear || (asks === 0 && !proved)) && clusterPassword(port, root)) {
+        socket.destroy(new Error(`what answers on 127.0.0.1:${port} is not the Postgres this password belongs to: it asked for no SCRAM sign-in, `
+          + 'or did not finish one. Nothing was sent to it. If that cluster crashed, another program may hold its port: run node db/setup.ts --test in its checkout'));
+        break;
+      }
+      answering.inClear = inClear;
+      try { emit('data', message); } finally { answering.inClear = false; }
+      if (asks === 12) proved = !socket.destroyed; // postgres.js destroys the socket on a wrong server signature
+      if (asks === 0) {
+        signedIn = true;
+        if (pending.length && !socket.destroyed) emit('data', pending);
+      }
+    }
+    return true;
+  }) as typeof socket.emit;
+  return socket;
+}
+
 /** postgres.js options for a URL: on Windows, a password-free URL on this machine asks for the cluster's password as it
  *  connects (cb builds its client before it starts a stopped cluster). A cluster started by hand keeps PGPASSWORD. */
-export function localAuth(url: string, root = ROOT): { password?: () => string } {
+export function localAuth(url: string, root = ROOT): { password?: () => string; socket?: (options: any) => Socket } {
   if (process.platform !== 'win32') return {};
   let u: URL;
   try { u = new URL(url); } catch { return {}; } // a list of hosts: not one of the private clusters
-  if (u.password || u.searchParams.has('password') || !LOOPBACK.includes(u.hostname)) return {};
+  const tls = u.searchParams.get('sslmode') ?? u.searchParams.get('ssl') ?? process.env.PGSSLMODE ?? 'disable';
+  // the private clusters speak no TLS, so a URL that asks for it is someone's own server
+  if (u.password || u.searchParams.has('password') || !LOOPBACK.includes(u.hostname) || !['disable', 'false'].includes(tls)) return {};
   const port = Number(u.port || 5432);
-  return { password: () => clusterPassword(port, root) ?? process.env.PGPASSWORD ?? '' };
+  const answering = { inClear: false };
+  return {
+    password: () => (answering.inClear ? undefined : clusterPassword(port, root)) ?? process.env.PGPASSWORD ?? '',
+    // postgres.js expects the socket it is given to be on its way: what it writes meanwhile is sent once it connects
+    socket: (options) => {
+      const socket = scramOnlySocket(port, root, answering) as Socket & { host?: string; port?: number };
+      socket.host = options.host[0]; // for postgres.js's own error messages
+      socket.port = options.port[0];
+      socket.connect(options.port[0], options.host[0]);
+      return socket as Socket;
+    },
+  };
 }
 
 /** This cluster's password: the one already in its folder (a conversion cut short), else a new one. */
@@ -71,14 +124,42 @@ export function scramVerifier(password: string, salt = randomBytes(16), rounds =
 
 const system32 = (exe: string) => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', exe);
 
+/** Who access lists (what `icacls /save` writes) allow, other than this user, SYSTEM and the administrators. */
+export function otherTrustees(sddl: string, sid: string): string[] {
+  const allowed = new Set(['SY', 'BA', 'S-1-5-18', 'S-1-5-32-544', sid, ...(sid.endsWith('-500') ? ['LA'] : [])]);
+  const others = new Set<string>();
+  for (const list of sddl.split(/\r?\n/).filter((l) => l.startsWith('D:'))) {
+    if (list.includes('NO_ACCESS_CONTROL')) others.add('everyone (no access list)');
+    // an entry is (type;flags;rights;object;inherited object;who); a type starting with D takes access away
+    for (const [, entry] of list.matchAll(/\(([^()]*)\)/g)) {
+      const [type, , , , , who] = entry!.split(';');
+      if (!type!.startsWith('D') && !allowed.has(who!)) others.add(who!);
+    }
+  }
+  return [...others];
+}
+
 /** Closes a folder, and what is inside it, to everyone but this user, SYSTEM and the administrators. Fails closed. */
 export function lockDown(dir: string): void {
+  const run = (exe: string, args: string[]) =>
+    execFileSync(system32(exe), args, { encoding: 'utf8', stdio: 'pipe', windowsHide: true, timeout: 120_000 });
+  const out = mkdtempSync(join(tmpdir(), 'cb-acl-'));
   try {
-    const sid = /S-1-[\d-]+/.exec(execFileSync(system32('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true, timeout: 30_000 }))?.[0];
+    const sid = /S-1-[\d-]+/.exec(run('whoami.exe', ['/user', '/fo', 'csv', '/nh']))?.[0];
     if (!sid) throw new Error('whoami gave no user SID');
-    execFileSync(system32('icacls.exe'), [dir, '/inheritance:r', '/grant:r', ...[sid, 'S-1-5-18', 'S-1-5-32-544'].map((s) => `*${s}:(OI)(CI)F`)],
-      { stdio: 'pipe', windowsHide: true, timeout: 120_000 });
+    // /inheritance:r takes away only what was inherited and /grant:r replaces only the three it names: a grant made on
+    // the folder or on a file stays. So reset the folder's list first, close it, then reset everything inside to inherit
+    // from it. /L: a link is changed itself, never what it points to
+    run('icacls.exe', [dir, '/reset', '/q']);
+    run('icacls.exe', [dir, '/inheritance:r', '/grant:r', ...[sid, 'S-1-5-18', 'S-1-5-32-544'].map((s) => `*${s}:(OI)(CI)F`), '/q']);
+    if (readdirSync(dir).length) run('icacls.exe', [join(dir, '*'), '/reset', '/t', '/l', '/q']);
+    // and read back what is there now: nothing is trusted to the commands' exit codes alone
+    run('icacls.exe', [dir, '/save', join(out, 'acl'), '/t', '/l', '/q']);
+    const lists = readFileSync(join(out, 'acl'), 'utf16le');
+    if (!/^D:/m.test(lists)) throw new Error('its access list could not be read back');
+    const others = otherTrustees(lists, sid);
+    if (others.length) throw new Error(`it still lets in ${others.join(', ')}`);
   } catch (e: any) {
     throw new Error(`could not close ${dir} to other users: ${String(e?.stderr || e?.message || e).trim()}`);
-  }
+  } finally { rmSync(out, { recursive: true, force: true }); }
 }

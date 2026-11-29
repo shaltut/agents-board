@@ -1184,11 +1184,20 @@ themselves; no URL or `.env` holds it. Which folder serves each port is noted in
 
 - **A cluster from before this** (trust: no password) is converted the first time the new code runs setup, the tests or
   starts it **from the checkout that holds it**. It keeps its data and prints one line saying where the password is.
-  Another checkout that uses it over 5434 changes nothing there and prints a warning: run
-  `node db/setup.ts --test` in the checkout the warning names (that touches only the test database).
-- **Checkouts, branches and releases older than this** cannot sign in to a converted or new cluster ("no password
-  supplied"). Update them. Until then, in that shell only, set `PGPASSWORD` from the file (their own worktree clusters
-  were made without a password and keep working):
+  Another checkout whose setup, server or tests would use it over 5434 changes nothing there and **refuses**: the message
+  names that checkout and port and gives one command. That is `node <checkout>/db/setup.ts --test` where the checkout has
+  this code (it converts, and touches only the test database), else `pg_ctl ... stop` on its folder (its databases stay;
+  update the checkout before starting it again). A `cb` that connects without starting or setting up anything does not
+  make this check.
+- **Only the cluster itself gets its password.** Setup changes a running server only after the server says its data
+  folder is that `.pgdata` (after a crash, `postmaster.pid` can name another cluster's process and port). Clients with
+  no password in their URL answer only a SCRAM sign-in where a cluster's password would be used, and need the server to
+  prove it holds the same password, so a program that took a crashed cluster's port is sent no password. **"is not the
+  cluster in ..."** or **"is not the Postgres this password belongs to"**: if no Postgres runs from that folder, delete
+  its `postmaster.pid`, then run `node db/setup.ts --test` in that checkout.
+- **Checkouts, branches and releases older than this** cannot sign in to a converted or new cluster: their tests and
+  `cb` fail with "no password supplied". Merge `main` into them. Until then, in that shell only, set `PGPASSWORD` from
+  the file (their own worktree clusters were made without a password and keep working):
   `export PGPASSWORD="$(cat <checkout with the cluster>/.pgdata/cb-password)"`. After the merge, convert the PC's 5434
   cluster only once every `cb`, relay, server and release that uses it runs the new code: on Windows the new rule
   applies to the next connection, with no restart.
