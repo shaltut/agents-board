@@ -1,5 +1,5 @@
-// #4925: a copy of the code a hook runs, in a temp folder with a .env of its own. A test of a hook in API mode must give
-// it no CB_DATABASE_URL, and a hook that then used the database would take .env's address, or the default one: a real
+// #4925: a copy of the code a hook (or cb) runs, in a temp folder with a .env of its own. A test of API mode must give
+// it no CB_DATABASE_URL, and code that then used the database would take .env's address, or the default one: a real
 // board. In the copy that address is a trap on this machine, which only counts who connects.
 import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -31,23 +31,27 @@ export async function hookInstall(after: (fn: () => unknown) => void) {
   const base: Record<string, string | undefined> = { ...process.env };
   for (const k of Object.keys(base)) if (/^(CB_|PGAPPNAME$|HERDR_|CLAUDE_CODE_MESSAGING)/i.test(k)) delete base[k];
 
+  /** A script of the copy as its own process, without blocking this one: the board and relay served from here answer. */
+  const exec = (argv: string[], stdin: string, env: Record<string, string>) =>
+    new Promise<{ status: number | null; out: string; err: string }>((resolve) => {
+      const c = spawn(process.execPath, argv, { cwd: root,
+        env: { ...base, CB_KEY_DIR: keys, CB_USAGE_STATE_DIR: root, CLAUDE_CONFIG_DIR: root, CB_ROLE: '', ...env } });
+      let out = '', err = '';
+      c.stdout.on('data', (d) => { out += d; });
+      c.stderr.on('data', (d) => { err += d; });
+      c.on('close', (status) => resolve({ status, out, err }));
+      c.stdin.end(stdin);
+    });
+
   return {
     root, keys,
     /** How many times anything connected to the database a hook would fall back to. */
     fallbacks: () => connected,
     /** The key file as cb key install writes it for the board at this address. */
     writeKey: (board: string, text = SYNTHETIC_KEY) => writeFileSync(join(keys, 'machine.key'), `${text}\n${new URL(board).origin}\n`),
-    /** Runs a hook of the copy as Claude does, without blocking this process: the board and relay served from here answer. */
-    run(hook: string, stdin: unknown, env: Record<string, string>) {
-      return new Promise<{ status: number | null; out: string; err: string }>((resolve) => {
-        const c = spawn(process.execPath, [join(root, 'hooks', hook)], { cwd: root,
-          env: { ...base, CB_KEY_DIR: keys, CB_USAGE_STATE_DIR: root, CLAUDE_CONFIG_DIR: root, CB_ROLE: '', ...env } });
-        let out = '', err = '';
-        c.stdout.on('data', (d) => { out += d; });
-        c.stderr.on('data', (d) => { err += d; });
-        c.on('close', (status) => resolve({ status, out, err }));
-        c.stdin.end(JSON.stringify(stdin));
-      });
-    },
+    /** Runs a hook of the copy as Claude does. */
+    run: (hook: string, stdin: unknown, env: Record<string, string>) => exec([join(root, 'hooks', hook)], JSON.stringify(stdin), env),
+    /** Runs cb of the copy. */
+    cb: (args: string[], env: Record<string, string>) => exec([join(root, 'cli', 'cb.ts'), ...args], '', env),
   };
 }

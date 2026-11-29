@@ -73,7 +73,7 @@ test('a database error, and each refusal, comes back usable', async () => {
   const bad = { project: 'demo', title: 'x', priority: 'P9', actor: ME };
   const there = await failure(call('task_add', bad, direct)), over = await failure(call('task_add', bad, api));
   assert.deepEqual([over.name, over.code, over.message], [there.name, there.code, there.message]);
-  assert.equal((await failure(call('user_known', { who: 'cai' }, api))).code, '42883');
+  assert.equal((await failure(call('keys_list', {}, api))).code, '42883');
   const other = await failure(call('task_add', { project: 'demo', title: 'x', actor: 'W1@boxb' }, api));
   assert.match(other.message, /name@boxa/);
   const big = await failure(call('task_add', { project: 'demo', title: 'x', body: 'x'.repeat(1_100_000), actor: ME }, api));

@@ -65,9 +65,11 @@ flowchart LR
 - **Postgres** holds the whole model in schema `cb` (`db/schema.sql`, applied by `db/setup.ts`). Every behaviour is a
   `cb.*` SQL function; every write records an actor and lands in the event history. Changes `NOTIFY`.
 - **`cb`** (`cli/cb.ts`, `bin/`) is what agent sessions call: take a card, log, ask the owner a question, pass or fail a
-  card, hand off, tell another session. It talks to Postgres directly and documents itself (`cb help`, `cb start`).
-- **The relay** (`cli/relay.ts`) is one process per seat. It `LISTEN`s on the board and pushes answers and messages
-  into the running agent session through that agent's adapter.
+  card, hand off, tell another session. It reaches the board through Postgres, or through the worker API with its
+  machine's key, and documents itself (`cb help`, `cb start`).
+- **The relay** (`cli/relay.ts`) is one process per seat. It `LISTEN`s on the board, or follows the worker API's event
+  stream with its machine's key, and pushes answers and messages into the running agent session through that agent's
+  adapter.
 - **The server** (`server/main.ts`) serves the web UI, the HTTP API (including `/api/rpc/<function>`), live updates
   over server-sent events and `/healthz`. It also runs the Telegram poller and a GitHub watch. It serves the **worker
   API** (`/w/v1`, a key per machine; the job runner can work on it: [docs/ops](docs/ops/README.md#who-can-do-what)).
@@ -106,9 +108,9 @@ flowchart LR
 - **Squads need herdr.** `cb squad up` and the supervisor start panes through the `herdr` CLI.
 - **The guard is a fence for agent mistakes, not a security boundary.** It matches command text and fails closed on
   what it cannot read, but a determined agent or person can get around it.
-- **Machines trust each other by the database password.** A session's `cb` connects to Postgres directly; whoever has
-  the password can read and change everything. Do not expose Postgres publicly. Session names are labels, not
-  authentication.
+- **A machine with the database password is trusted with everything.** Whoever has it can read and change the whole
+  board, so do not expose Postgres publicly. A `cb` on the worker API holds its machine's key instead
+  ([docs/ops](docs/ops/README.md#who-can-do-what)). Session names are labels, not authentication.
 - **The supervisor, the runner and the herdr wiring were built for the author's setup** (a Windows PC and a Mac).
   Treat them as a working reference, not a polished product.
 - The private Postgres cluster that `pnpm run setup` creates is Windows-only (see Quick start). Elsewhere, bring your

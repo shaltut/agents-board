@@ -295,7 +295,8 @@ RULES (all of them: cb help rules)
 
 TOPICS     cb help <topic>: TOPIC_LIST
 COMMANDS   cb help <command>: syntax, example, pitfalls (e.g. cb help done)
-ACTOR      who you act as: --as <name>, else $CB_ACTOR, else this pane's cb iam name, else <pane>@<host>
+ACTOR      who you act as: --as <name>, else $CB_ACTOR, else this pane's cb iam name, else <pane>@<machine>
+           (CB_MACHINE, else the hostname, in lower case)
 OUTPUT     plain text; --json prints one JSON value instead (all but help, runner, supervise: cb help json lists each).
            Exit 0 = ok. Exit 1 = error on stderr, text even with --json: "cb: <what went wrong>. <what to run>"
            Also exit 1, but the result on stdout as usual (JSON with --json) and no error: cb doctor or cb update --check
