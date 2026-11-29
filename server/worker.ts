@@ -330,7 +330,8 @@ export function workerApp(listen: () => Promise<unknown>) {
     return streamSSE(c, async (stream) => {
       const send: Subscriber = (channel, payload) => {
         if (channel !== 'listen' && !wanted.includes(channel)) return;
-        if (channel === 'cb_bind' && !payload.startsWith(`${who.machine}:`)) return; // "machine:pane"
+        // "machine:pane", or a relay's "ping:machine:pane#n" (cb.inbox_ping, whose machine is the key's)
+        if (channel === 'cb_bind' && !payload.startsWith(`${who.machine}:`) && !payload.startsWith(`ping:${who.machine}:`)) return;
         stream.writeSSE({ event: channel, data: payload }).catch(() => {});
       };
       subscribers.add(send);
