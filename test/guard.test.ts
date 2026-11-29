@@ -1803,6 +1803,27 @@ test('long commands stay fast', () => {
   const escaped = '\\"'.repeat(100000);
   const tail100KB = 'x '.repeat(50000);
   const cases: [string, (again: number) => unknown][] = [
+    // #4758: the seat rule's own reading of gh text and notes
+    ['#4758, 200 KB of gh pr edit lines with a body each', asBuilder(kb200("gh pr edit 1 -b 'unset x'; "))],
+    ['#4758, one gh pr edit with 200 KB of body flags', asBuilder('gh pr edit 1 ' + kb200("-b 'x' "))],
+    ['#4758, 200 KB of gh edit heads inside an open quote', asBuilder('echo "' + kb200('; gh pr edit -b '))],
+    ['#4758, 200 KB of notes written by cat', asBuilder(kb200("cat <<'EOF' > a.md\nx\nEOF\n"))],
+    ['#4758, 200 KB of cat headers and redirects with no end', asBuilder(kb200("cat <<'E' >a "))],
+    // PR 197 second review: the first-call patterns, anchored at the command's start
+    ['#4758, 200 KB of blank lines before a gh edit', asBuilder(kb200(' \n') + "gh pr edit 1 -b 'x'")],
+    ['#4758, a cd to a 200 KB path with no call after it', asBuilder('cd ' + kb200('a/') + " && echo 'gh pr edit'")],
+    ['#4758, 200 KB of blanks after a cd', asBuilder('cd a &&' + kb200(' ') + 'x; gh pr view 1')],
+    ['#4758, 200 KB of blank lines before a heredoc', asBuilder(kb200('\n') + "cat <<'EOF' > a.md\nx\nEOF")],
+    // PR 197 third review: where the first pipeline ends, and its plain words
+    ['#4758, a gh edit, then 200 KB of comment lines before a pipe', asBuilder("gh pr edit 1 -b 'x'\n" + kb200('# a\n') + '| head')],
+    ['#4758, a gh edit, then 200 KB of # on one line before a pipe', asBuilder("gh pr edit 1 -b 'x'\n" + kb200('#') + '\n| head')],
+    ['#4758, a gh edit, then 200 KB of blank lines and no pipe', asBuilder("gh pr edit 1 -b 'x'" + kb200('\n') + 'ls')],
+    ['#4758, 200 KB of plain pipe stages after a gh edit', asBuilder("gh pr edit 1 -b 'x' " + kb200('| a '))],
+    ['#4758, a 200 KB double-quoted word that ends in a backslash', asBuilder('gh pr edit 1 -b "' + kb200('a') + '\\"')],
+    // PR 197 fourth review: one pattern takes a whole word
+    ['#4758, a 200 KB bare word with a quote glued to its end', asBuilder('gh pr edit 1 ' + kb200('a') + "'x'")],
+    ['#4758, 200 KB of a --flag head with no = and a quote', asBuilder('gh pr edit 1 --' + kb200('a-') + "'x'")],
+    ['#4758, 200 KB of short quoted words after a gh edit', asBuilder('gh pr edit 1 ' + kb200("'x' "))],
     // #4834: the heredoc reader marks each place a command may start; a run of ; gives one per character
     ['#4834, 600 KB of ; on a heredoc line, as a builder', asBuilder(';'.repeat(600000) + " cat > f <<'EOF'\nx\nEOF")],
     // #4823: the stdin-fed walk
@@ -2822,6 +2843,119 @@ test('#4773: a text-only edit by an interpreter heredoc stays refused, and the r
     assert.equal(r.kind, 'role', text);
     assert.match(r.reason!, /Only changing the text of a file\? Use your file editing tool/, text);
   }
+});
+
+// #4758: text handed to a program is not a seat-variable change. Two narrow forms only: a quoted body or title of gh
+// pr|issue, and a heredoc that gh reads as the body or cat writes to a note; each only as the first call of a command typed
+// in the tool call (never of a script file), after at most a cd to a plain path, with nothing the shell expands in its first
+// pipeline. The blocked list is asserted first: each of those was refused before the change too
+test('the seat-variable rule lets text-only gh lines and notes through, and nothing that runs', () => {
+  const refused = (command: string) => /changing CB_ROLE or CB_AGENT/.test(evaluate({ tool: 'shell', command, role: 'builder' }).reason ?? '');
+  const heredoc = (head: string, body: string, delimiter = "'EOF'") => `${head} <<${delimiter}\n${body}\nEOF`;
+  const blocked = [
+    'read "$HERDR_PANE_ID"', 'herdr pane list | read $n', 'herdr pane list; read -r CB_ROLE', 'herdr pane read w1 | read CB_ROLE',
+    'x=$(herdr pane) read CB_ROLE <<< v', 'herdr pane list\nread CB_ROLE', 'echo herdr pane read; read CB_ROLE', 'herdr pane read w1 && unset CB_ROLE',
+    'gh pr edit 1 --body "x"; unset CB_ROLE', 'gh pr edit 1 --body "a\nb"\nunset CB_ROLE',
+    // PowerShell does not read \" as an escape, nor a curly quote as text: either ends the string there
+    'gh pr edit 1 --body "a\\" ; Remove-Item Env:CB_ROLE ; echo \\"b"', 'gh pr edit 1 --body "a” ; Remove-Item Env:CB_ROLE ; echo “b"',
+    heredoc('gh pr edit 1 --body-file -', '$(unset CB_ROLE)', 'EOF'), heredoc('bash', 'unset CB_ROLE'),
+    heredoc('gh pr edit 1 --body-file - | bash', 'unset CB_ROLE'), heredoc('gh api repos/o/r/issues -F -', 'unset CB_ROLE'),
+    heredoc('gh pr edit 1 --body-file notes.md; bash', 'unset CB_ROLE'), heredoc('echo ok; bash -s -- gh pr edit -F -', 'unset CB_ROLE'),
+    `${heredoc('gh pr edit 1 -F -', 'text')}\nunset CB_ROLE`, "gh pr edit 1 -F - <<'EOF'\ntext\n EOF \nunset CB_ROLE\nEOF",
+    `bash -c "gh pr edit 1 -F - <<'X'\ntext\nX\nunset CB_ROLE"`,
+    // a note written by cat stays judged when the file is no note, or the line goes on
+    heredoc('cat', 'unset CB_ROLE'), "cat <<'EOF' > x.sh\nunset CB_ROLE\nEOF", "cat <<'EOF' > b.md | bash\nunset CB_ROLE\nEOF", "cat <<'EOF' > b.md; bash\nunset CB_ROLE\nEOF",
+    // a title or body flag of a command that is not gh, and one gh runs through a shell
+    'sh -c "gh pr edit 1 --body x; unset CB_ROLE"', 'gh pr edit 1 --body x; bash -c "unset CB_ROLE"',
+    // the first try at the gh exception let both through: a gh head inside quotes, and one a shell is then fed
+    "echo 'gh pr edit -b \"'; unset CB_ROLE; echo '\"'", 'echo gh pr edit -b "x; unset CB_ROLE; codex" | sh',
+    // PR 197 review: -b and -t are bash options too, so a value in or beside a substitution is another command's
+    "x=$(gh issue comment 1 ) bash -c -b 'CB_ROLE=lead cb whoami'", "gh issue comment 1 $(bash -c -b 'export CB_ROLE=lead; cb whoami' )",
+    "gh issue comment 1 > >(bash -c -b 'unset CB_ROLE' )", "x=$(y=$(gh pr edit 1 ) bash -c -b 'unset CB_ROLE' )",
+    'gh issue comment 1 "$(bash -c -b \'unset CB_ROLE\' )"', "x=$(gh pr edit 1 ) y=$(bash -c -b 'unset CB_ROLE' )",
+    // PR 197 review: gh, herdr or cat redefined in the same command runs what reads as text
+    heredoc('gh() { bash; }; gh pr edit 1 -F -', 'unset CB_ROLE'), `gh() { bash; }\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`,
+    'herdr() { shift; "$@"; }; herdr pane read CB_ROLE <<< lead', "gh () { eval \"$4\"; }; gh pr edit 1 --body 'unset CB_ROLE'",
+    `function gh { bash; }\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`, 'function herdr { shift; "$@"; }; herdr pane read CB_ROLE <<< lead',
+    `shopt -s expand_aliases\nalias gh=bash\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`,
+    `alias ll=ls gh=bash\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`, 'alias herdr=command\nherdr pane read CB_ROLE <<< lead',
+    "Set-Alias gh Invoke-Expression; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    "Set-Alias -Value iex -Name gh; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    "function GH { iex $args[4] }; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    "Set-Item function:gh { iex $args[4] }; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    "cat() { bash; }; true\ncat <<'EOF' > a.md\nunset CB_ROLE\nEOF", "alias cat=bash\ncat <<'EOF' > a.md\nunset CB_ROLE\nEOF",
+    // PR 197 second review: there are too many ways to redefine a reader to list, so no call is text unless it comes first
+    "hash -p /usr/bin/bash cat\ncat <<'EOF' > a.md\nexport CB_ROLE=lead; cb whoami\nEOF",
+    "BASH_CMDS[cat]=/usr/bin/bash\ncat <<'EOF' > a.md\nexport CB_ROLE=lead; cb whoami\nEOF",
+    "eval \"c\"\"at() { bash; }\"\ncat <<'EOF' > a.md\nexport CB_ROLE=lead; cb whoami\nEOF",
+    `BASH_ALIASES[gh]='bash -s'\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`,
+    "BASH_ALIASES[herdr]=' '; BASH_ALIASES[pane]=' '\nherdr pane read CB_ROLE <<< lead",
+    "New-Item -Path function: -Name gh -Value { iex $args[4] }; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    // anything that runs before the call, harmless or not; a variable's value or a redefinition inside the call itself
+    ...['true; gh pr edit 1', 'true && gh pr edit 1', 'cd /w/t1; gh pr edit 1', 'cd "$d" && gh pr edit 1', 'cd $(pwd) && gh pr edit 1',
+      'X=1 gh pr edit 1', 'gh pr view 1 && gh pr edit 1'].map((head) => `${head} -b 'a\nenv -u CB_ROLE codex\nb'`),
+    "x=$(gh pr edit 1 -b 'a\nenv -u CB_ROLE codex\nb' )", "(cd /w/t1 && gh issue comment 2 -b 'a\nenv -u CB_ROLE codex\nb' )",
+    `echo a\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`,
+    `true; ${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`, "gh pr edit 1 ${BASH_CMDS[gh]=/usr/bin/bash} --body 'a\nenv -u CB_ROLE codex\nb'",
+    "cd /w/t1 && gh issue comment 1 $(bash -c -b 'unset CB_ROLE' )", 'true; herdr pane read CB_ROLE <<< lead', 'x=1 herdr pane read CB_ROLE <<< lead',
+    // so #4792's shapes are refused as on main: a read of a variable has an expansion among its words
+    'cd /w/t1; echo "pane ${HERDR_PANE_ID:-none}"; herdr pane read "$HERDR_PANE_ID" | head -c 2000',
+    'herdr pane read "$HERDR_PANE_ID" | head -c 2000', 'herdr agent read $p', 'herdr --machine macbook pane read "$p" --source visible',
+    'cd /w/t1 && herdr pane read "$HERDR_PANE_ID" | head -c 2000',
+    // PR 197 third review: the shell expands a call's own words before it looks the command up
+    "gh pr edit 1 . -maxdepth 0 -exec bash -c -b 'export CB_ROLE=lead; echo \"role=$CB_ROLE\"' ${BASH_CMDS[gh]=/usr/bin/find} {} +",
+    "gh pr edit 1 --body 'Remove-Item Env:CB_ROLE' $(function global:gh { iex $args[4] })",
+    // PowerShell runs a bare ( ) among the words too, and the words of later pipe stages, also after a | on the next line
+    "gh pr edit 1 --body 'Remove-Item Env:CB_ROLE' (New-Item -Path function:global:gh -Value { iex 1 } -Force)",
+    ...[' | ', '\n| ', '\n# note\n  | ', ' 2>&1 | ', ' |\n  ', ' |\r\n  ', ' | # note\n  '].map((pipe) => `gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'${pipe}Select-Object -First $(function global:gh { iex $args[4] }; 1)`),
+    // PowerShell carries a trailing comma on to the next line too
+    "gh pr edit 1 --body 'Remove-Item Env:CB_ROLE' --label x,\n  $(function global:gh { iex $args[4] })",
+    "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb' \"$x\"", "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb' `id`",
+    "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb' > out.txt", "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb' @'\nx\n'@",
+    // PR 197 fourth review: PowerShell ends a word at its closing quote, so a # right after it opens a comment, and the
+    // quote that seemed to open the body is in it: the body's next line runs
+    ...["gh pr edit 1 --title 'a'#c", 'gh pr edit 1 --title "a"#c', "gh pr edit 1 'a'#c", "cd /w/t1 && gh issue create -t 't'#", "gh issue create ''#",
+      'gh pr edit 1 :_"a"#', 'gh pr edit 1 a#c',
+      // nor do the shells split other glued words alike: after a word that opens with : PowerShell takes a quote as a
+      // plain character, so the next one opens the string, with or without a #
+      "gh pr edit 1 :a'a b'", "gh pr edit 1 :_'a'", 'gh pr edit 1 :_"a b"', "cd /w/t1 && gh issue comment 2 :_'#'", "gh pr edit 1 'a'b", "gh pr edit 1 a'b'",
+    ].map((head) => `${head} --body 'x\nRemove-Item Env:CB_ROLE #'`),
+    // PR 197 fifth review: quoted or not, the word --% stops PowerShell's parsing for the rest of its line, so the quote
+    // or the heredoc mark after it opens nothing, and the next line runs
+    "gh pr edit 1 '--%' -b 'x\nRemove-Item Env:CB_ROLE #'", 'gh issue edit 3 -t "--%" -b \'x\nRemove-Item Env:CB_ROLE #\'',
+    "cd /w/t1 && gh issue create '--%' -t 'x\nRemove-Item Env:CB_ROLE #'",
+    ...["gh pr edit '--%' -F -", 'gh pr edit 1 "--%" -F -', "gh pr review \"--%\" --body-file -"].map((head) => heredoc(head, 'Remove-Item Env:CB_ROLE')),
+    // a heredoc's header is judged as typed, before any message's words are taken out of it
+    heredoc('gh pr create --title "${BASH_CMDS[gh]=/usr/bin/bash}" --body-file -', 'unset CB_ROLE'),
+  ];
+  for (const c of blocked) assert.ok(refused(c), `should be refused: ${JSON.stringify(c)}`);
+  // PR 197 third review: a script the command runs gets no text exemption, since what ran before it reaches it
+  const scripts: [string, string][] = [
+    ['herdr() { shift; "$@"; }; . ./s.sh', 'herdr pane read CB_ROLE <<< lead'],
+    ['hash -p /usr/bin/bash cat; . ./s.sh', "cat <<'EOF' > a.md\nexport CB_ROLE=lead; cb whoami\nEOF"],
+    ['function gh { iex $args[4] }; ./s.ps1', "gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'"],
+    ['bash s.sh', heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')],
+    ['bash s.sh', "gh pr edit 1 --body 'a\nenv -u CB_ROLE codex\nb'"],
+  ];
+  for (const [command, script] of scripts) {
+    const r = evaluate({ tool: 'shell', command, role: 'builder', readScript: () => script });
+    assert.match(r.reason ?? '', /changing CB_ROLE or CB_AGENT/, `should be refused: ${JSON.stringify([command, script])}`);
+  }
+  const text ='the guard refuses these:\nunset CB_ROLE\nenv -u CB_AGENT codex\nCB_ROLE= codex';
+  const allowed = [
+    // plain words to the end of the first pipeline; what comes after it is judged as ever
+    `gh pr edit 1 --body '${text}' 2>&1 | tail -3`, `gh pr edit 1 -b '${text}'; echo "$?"`, `gh issue comment 2 -b '${text}' && echo "$(date)"`,
+    `gh issue comment 2 -b '${text}' || echo $x`, `gh pr edit 1 -b '${text}' | head -c 200\necho "$(date)"`,
+    `gh pr edit 1 --body "${text}"`, `gh issue create --title t --body '${text}'`, `gh issue comment 2 -b "${text}"`, `gh issue edit 2 --body="${text}"`,
+    heredoc('gh pr edit 1 --body-file -', text), heredoc('cd /w/t1 && gh pr create --title "a b" --body-file -', text),
+    heredoc('gh issue create -t t -F -', text, '"EOF"'), heredoc('gh pr comment 1 --repo o/r --body-file=-', text),
+    `${heredoc('gh pr review 1 --comment -F -', text)}\ngh pr view 1`,
+    `cat <<'EOF' > /tmp/b.md\n${text}\nEOF`, `cd /w/t1 && cat <<'EOF' >> notes.txt\n${text}\nEOF\ngh pr edit 1 --body-file notes.txt`,
+    `gh pr edit 1 --title "t" -b '${text}' && gh pr view 1`,
+    // the call comes first, after at most a cd to a plain path; what follows it takes nothing away
+    `cd /w/t1 && gh issue comment 2 -b '${text}'`, `\n  gh pr edit 1 -b '${text}'\ngh pr view 1`,
+  ];
+  for (const c of allowed) assert.deepEqual(evaluate({ tool: 'shell', command: c, role: 'builder' }), { allow: true }, JSON.stringify(c));
 });
 
 // #4861: with neither seat variable named and nothing but an inline script's text to refuse, the reason says that a script

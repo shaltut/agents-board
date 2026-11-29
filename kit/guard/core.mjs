@@ -2097,6 +2097,87 @@ function nameTakers(seg) {
   }
   return false;
 }
+// #4758: text handed to gh, or written to a note, changes no variable. For the seat-variable rule alone: the shared
+// stripping drops every quoted argument of its commands, a quoted file path too, which the rules about secrets must see.
+// PR 197 reviews: gh and cat can be redefined, and a shell works words out before it looks a command up, in too many
+// ways to list. So this is an allow list over the command as typed in the tool call (never a script file's text, which
+// what ran before it reaches): only its first call, after at most a cd to a plain path (shell state does not carry from
+// one tool call to the next, so that call is the program itself), with nothing in it that a shell expands.
+// A heredoc is such text only when its header, the command's first line, is one of two whole forms (a pipe, another
+// command or anything the shell fills in is neither): gh reading its body from stdin, or cat writing a .md or .txt
+// file. Each pattern repeats only over words split by blanks, so it is linear
+const GH_BODY_LINE = /^[ \t]*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?gh[ \t]+(?:pr|issue)[ \t]+(?:create|edit|comment|review)((?:[ \t]+(?:\x22[^\x22\\$\x60]*\x22|\x27[^\x27]*\x27|[\w./:@=,#+-]+))*)[ \t]*<<-?[ \t]*([\x22\x27])\w+\2\r?$/;
+const BODY_FROM_STDIN = /(?:^|[ \t])(?:(?:--body-file|-F)[ \t]+-|--body-file=-)(?=[ \t]|$)/;
+const NOTE_LINE = /^[ \t]*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?cat[ \t]*<<-?[ \t]*([\x22\x27])\w+\1[ \t]*>>?[ \t]*[\w./:~-]+\.(?:md|txt)\r?$/;
+// quoted too, the word --% stops PowerShell's parsing for the rest of its line, so what opens after it opens nothing
+const QUOTED_STOP = /([\x22\x27])--%\1/;
+const isTextDoc = (line) => NOTE_LINE.test(line) || (!QUOTED_STOP.test(line) && BODY_FROM_STDIN.test(GH_BODY_LINE.exec(line)?.[1] ?? ''));
+// gh's body and title flags on the commands the shared list does not hold. The whole first pipeline must be plain words:
+// PowerShell works out the words of every stage, one on a later line too, before it looks the first command up
+const GH_CALL = /^\s*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?gh[ \t]+(?:pr[ \t]+edit|issue[ \t]+(?:create|comment|edit))(?=[ \t])/;
+const GH_TEXT_FLAG = /^(?:--body|--title|-b|-t)$/;
+// a plain word: bare characters neither shell expands (no #, which may open a comment), or one whole quoted string, alone
+// or after --flag=, that both end in the same place (no curly quote) and run nothing of (in double quotes no $ or
+// backtick, and no \ before the closing quote). Nothing else is glued to a quote: the shells do not split such words
+// alike (PowerShell ends 'a'b after the a, and in :a'b c' the quote opens nothing, so the next one does), and what then
+// seems quoted runs
+const PLAIN_WORD = /(?:[\w./:@=,+~-]+|(?:--[A-Za-z][\w-]*=)?(?:\x27[^\x27\u2018-\u201f]*\x27|\x22(?:[^\x22\x24\x60\u2018-\u201f]*[^\x22\x24\x60\\\u2018-\u201f])?\x22))(?=[ \t\r\n;&|]|$)/y;
+const WHOLE_QUOTED = /^(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27)$/;
+const FD_COPY = /\d>&\d(?![^ \t\r\n;&|])/y;
+// where the first pipeline ends: the end, ; && ||, or a line end with no | opening the next line that is more than blanks
+// and comments. A comment runs to its line's end, so the pieces of the lookahead split one way only
+const PIPELINE_END = /$|;|&&|\|\||\r?\n(?!(?:\s|#[^\n]*(?![^\n]))*\|)/y;
+const OPEN_PIPE = /[ \t]*(?![^\r\n#])/y; // a | with its next command not on its line
+// only a command that may hold such text is read for it
+const MAY_HOLD_TEXT = /\bgh[ \t]+(?:pr|issue)[ \t]|\bcat[ \t]*<</; // cat > file <<W is already read by stripMessages
+// the command with the first call's text taken out; as typed when that call holds none, or is not plain
+function withoutCallText(command) {
+  const opening = /^\s*([^\n]*)/.exec(command)[1];
+  if (isTextDoc(opening)) {
+    let later = false;
+    return replaceHeredocs(command, (all, line, id) => {
+      const first = !later && line.trimStart() === opening;
+      later = true;
+      return first ? `${line}\n${id}` : all;
+    });
+  }
+  const head = GH_CALL.exec(command);
+  if (!head) return command;
+  const values = [];
+  let i = head[0].length, flagged = false, piped = false;
+  for (;;) {
+    ARG_BLANKS.lastIndex = i;
+    if (ARG_BLANKS.test(command)) i = ARG_BLANKS.lastIndex;
+    PIPELINE_END.lastIndex = i;
+    if (PIPELINE_END.test(command)) break;
+    if (command[i] === '|') {
+      OPEN_PIPE.lastIndex = ++i;
+      if (OPEN_PIPE.test(command)) return command;
+      piped = true;
+      continue;
+    }
+    FD_COPY.lastIndex = i;
+    if (FD_COPY.test(command)) { i = FD_COPY.lastIndex; continue; }
+    PLAIN_WORD.lastIndex = i;
+    const word = PLAIN_WORD.exec(command)?.[0];
+    // not a plain word: something a shell may expand, a comment, or a quote with text glued to it. PowerShell carries a
+    // line ending in a comma on to the next
+    if (word === undefined || word.endsWith(',') || QUOTED_STOP.test(word)) return command;
+    i += word.length;
+    if (piped) continue;
+    const eq = /^(?:--body|--title)=/.exec(word)?.[0].length ?? 0;
+    const value = flagged ? word : eq ? word.slice(eq) : '';
+    flagged = !flagged && GH_TEXT_FLAG.test(word);
+    if (WHOLE_QUOTED.test(value)) values.push([i - value.length, i]);
+  }
+  let out = '', done = 0;
+  for (const [from, to] of values) {
+    out += command.slice(done, from) + '""';
+    done = to;
+  }
+  return out + command.slice(done);
+}
+const seatText = (command) => stripMessages(MAY_HOLD_TEXT.test(command) ? withoutCallText(command) : command);
 // #4949: python, node, deno, bun, ruby or perl reading its script from a quoted heredoc: options that leave stdin the
 // script, and after a lone - the script's arguments. An argument is plain text, a quoted string on that line or a $name:
 // nothing that could comment out, escape or enclose the << after it
@@ -2122,8 +2203,9 @@ function withoutScriptBody(command) {
   }
   return command; // no closing line: nothing is skipped
 }
-function seatVarChangeOne(command, takerText) {
-  const raw = stripMessages(String(command ?? ''));
+// takerText: what the taker walk reads (#4949). typed: the command is the tool call's own, not a script file's text (#4758)
+function seatVarChangeOne(command, takerText, typed = true) {
+  const raw = (typed ? seatText : (text) => stripMessages(text))(String(command ?? ''));
   const t = SEAT_RUNS_CODE.test(raw) ? raw : blankQuoted(raw);
   if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t)) return SEAT_VARS_CHANGE;
   if (NAME_ASSIGNER.test(raw) && (hiddenNameref(raw) || assignsThrough(raw))) return SEAT_VARS_CHANGE;
@@ -2863,10 +2945,12 @@ const fenceWrite = rawAndJoined(fenceWriteOne);
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)
 const WHOLE = (text) => text;
-function judgeSeatVars(command, cut = withoutScriptBody) {
+function judgeSeatVars(command, cut = withoutScriptBody, typed = true) {
   const outside = cut(command), joined = joinLines(command);
-  return seatVarChangeOne(command, outside) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside)));
+  return seatVarChangeOne(command, outside, typed) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed));
 }
+// a script file's text: no body is left out of the taker walk (#4949), and no text is exempt (#4758)
+const judgeScriptSeatVars = (text) => judgeSeatVars(text, WHOLE, false);
 // #4861: the same verdict with a truer reason when the command names neither seat variable and passes once its inline
 // scripts' text is taken out. Only text the shell hands over as written is taken out: a heredoc with a quoted delimiter
 // whose header line ends at it, or a -c or -e string with no $( or backtick in double quotes
@@ -3038,7 +3122,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       const read = readings(text); // #4776: bash drops a script's carriage returns too
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
       for (const t of read.flatMap((r) => unredirected(r)).flatMap(withUncommented)) {
-        const why = judgeSeatVars(t, WHOLE) ?? freshEnv(t, hostList, role, vps);
+        const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps);
         if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
       // other languages quote their own way, so only a shell's script is held to this
@@ -3954,9 +4038,14 @@ function unplacedRedirect(text) {
 const shellScript = (path, text) => (text.startsWith('#!') ? /^#![^\n]*[/ \t](?:ba|da|z|k)?sh(?=\s|$)/.test(text) : /(?:\.(?:sh|bash|zsh|ksh)|(?:^|[\\/])[^\\/.]+)$/i.test(path));
 const UNPLACED = 'the guard cannot find where a redirect\'s target ends, so it cannot see the command behind it: split the command, or give the target a plain name';
 // cat >file <<WORD at a line's start, with nothing after the header, hides nothing: left as written, so the usual huge
-// command, a file written from a heredoc, is judged once. Each test reads a bounded piece
-const catToFile = (redirect, at, text) => /^>>?[ \t]*[A-Za-z0-9_./-]+$/.test(redirect) && /(?:^|\n)[ \t]*cat[ \t]+$/.test(text.slice(Math.max(0, at - 40), at))
-  && /^[ \t]*<<-?[ \t]*(["']?)\w{1,40}\1[ \t]*(?:\n|$)/.test(text.slice(at + redirect.length, at + redirect.length + 80));
+// command, a file written from a heredoc, is judged once. cat <<WORD >file is the same command (#4758). Each test reads
+// a bounded piece
+const catToFile = (redirect, at, text) => {
+  if (!/^>>?[ \t]*[A-Za-z0-9_./-]+$/.test(redirect)) return false;
+  const before = text.slice(Math.max(0, at - 80), at), after = text.slice(at + redirect.length, at + redirect.length + 80);
+  return (/(?:^|\n)[ \t]*cat[ \t]+$/.test(before) && /^[ \t]*<<-?[ \t]*([\x22\x27]?)\w{1,40}\1[ \t]*(?:\n|$)/.test(after))
+    || (/(?:^|\n|&&)[ \t]*cat[ \t]*<<-?[ \t]*([\x22\x27]?)\w{1,40}\1[ \t]+$/.test(before) && /^[ \t]*(?:\r?\n|$)/.test(after));
+};
 function unredirected(text, left = (redirect, at, all) => (catToFile(redirect, at, all) ? redirect : ' ')) {
   if (!/[<>]/.test(text)) return [text];
   const kept = stripMessages(text), forms = new Set([text]);
