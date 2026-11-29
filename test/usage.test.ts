@@ -133,7 +133,7 @@ test('cb.usage_report: one cumulative row per session; the same totals again cha
   const row = async (sid: string) => (await sql`select * from cb.session_usage where session_id = ${sid}`)[0];
   assert.equal(await rep('sid-1', [1, 2, 3, 4]), 'new');
   const r1 = await row('sid-1');
-  assert.deepEqual([r1.machine, r1.pane, r1.actor, r1.project, r1.model], ['pc', 'w1:p1', 'W1@pc', 'demo', 'claude-test-1']);
+  assert.deepEqual([r1.machine, r1.pane, r1.actor, r1.project, r1.agent, r1.model], ['pc', 'w1:p1', 'W1@pc', 'demo', 'claude', 'claude-test-1']);
   assert.equal(await rep('sid-1', [1, 2, 3, 4]), 'same');
   assert.equal(+(await row('sid-1')).updated_at, +r1.updated_at);
   assert.equal(await rep('sid-1', [5, 6, 7, 8], 0.5), 'updated');
@@ -150,17 +150,17 @@ test('cb.usage_report: one cumulative row per session; the same totals again cha
   await assert.rejects(rep('sid-4', [-1, 1, 1, 1]), /negative/);
   await assert.rejects(rep('sid-5', [1, 1, 1, 1], null, 'm', 'p'.repeat(101)), /at most 100 characters/);
   // the first report places the row: a later report from another pane cannot move it; another machine is refused
-  await sql`select cb.iam('pc', 'w2:p1', 'W2@pc', 'other', 'builder')`;
+  await sql`select cb.iam('pc', 'w2:p1', 'W2@pc', 'other', 'builder', null, 'gpt-6', null, 'codex')`;
   assert.equal(await rep('sid-1', [9, 9, 9, 9], null, 'claude-test-1', 'w2:p1'), 'updated');
   const r3 = await row('sid-1');
-  assert.deepEqual([r3.machine, r3.pane, r3.actor, r3.project, r3.output_tokens], ['pc', 'w1:p1', 'W1@pc', 'demo', '9']);
+  assert.deepEqual([r3.machine, r3.pane, r3.actor, r3.project, r3.agent, r3.output_tokens], ['pc', 'w1:p1', 'W1@pc', 'demo', 'claude', '9']);
   await assert.rejects(sql`select cb.usage_report('other-box', 'w1:p1', 'sid-1', 'm', 10, 10, 10, 10)`, /another machine/);
-  // a pane not bound yet: actor and project are filled in once it is
-  assert.equal(await rep('sid-6', [1, 1, 1, 1], null, 'claude-test-1', 'w3:p1'), 'new');
-  assert.equal((await row('sid-6')).actor, null);
-  await sql`select cb.iam('pc', 'w3:p1', 'W3@pc', 'demo', 'builder')`;
-  assert.equal(await rep('sid-6', [1, 1, 1, 1], null, 'claude-test-1', 'w3:p1'), 'updated');
-  assert.deepEqual([(await row('sid-6')).actor, (await row('sid-6')).project], ['W3@pc', 'demo']);
+  // a pane not bound yet: actor, project and agent are filled in once it is
+  assert.equal(await rep('sid-6', [1, 1, 1, 1], null, 'gpt-6', 'w3:p1'), 'new');
+  assert.deepEqual([(await row('sid-6')).actor, (await row('sid-6')).agent], [null, null]);
+  await sql`select cb.iam('pc', 'w3:p1', 'W3@pc', 'demo', 'builder', null, 'gpt-6', null, 'codex')`;
+  assert.equal(await rep('sid-6', [1, 1, 1, 1], null, 'gpt-6', 'w3:p1'), 'updated');
+  assert.deepEqual([(await row('sid-6')).actor, (await row('sid-6')).project, (await row('sid-6')).agent], ['W3@pc', 'demo', 'codex']);
 });
 
 // PR 208 review H1: a worker key may call cb.usage_report, bound to its machine. Two machines reporting the same new
@@ -217,13 +217,63 @@ test('cb.usage_summary and cb usage: one project or all, the sessions active in 
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /^2 sessions in demo active in the last 24h/);
   assert.match(r.out, /\n  in 1010 · out 20k · cache read 3\.0M · cache write 40k · \$1\.50 \(1 of 2 reported a cost\)\n/);
-  assert.match(r.out, /\n  W1@pc sid-a claude-test-1: in 1000 · out 20k[^\n]*\$1\.50\n  W1@pc sid-b claude-test-1: in 10 · out 20 · cache read 30 · cache write 40$/);
+  assert.doesNotMatch(r.out, /by agent:/, 'single agent needs no breakdown');
+  assert.match(r.out, /\n  W1@pc sid-a claude\/claude-test-1: in 1000 · out 20k[^\n]*\$1\.50\n  W1@pc sid-b claude\/claude-test-1: in 10 · out 20 · cache read 30 · cache write 40$/);
   const j = cb(['usage', '--all', '--since', '7d', '--json']);
   assert.equal(j.code, 0, j.err);
-  assert.equal(JSON.parse(j.out).totals.sessions, 4);
+  const parsed = JSON.parse(j.out);
+  assert.equal(parsed.totals.sessions, 4);
+  assert.deepEqual(parsed.by_agent.map((g: any) => [g.agent, g.sessions]), [['claude', 4]]);
   const bad = cb(['usage', 'demo', '--since', 'yesterday']);
   assert.equal(bad.code, 1);
   assert.match(bad.err, /--since takes a number and m, h, d or w/);
+});
+
+test('#4965: usage_report keeps each session\'s agent; usage_summary and cb usage show and compare by agent', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.iam('pc', 'w1:p1', 'B1@pc', 'demo', 'builder', null, 'sonnet', null, 'claude')`;
+  await sql`select cb.iam('pc', 'w1:p2', 'B2@pc', 'demo', 'builder', null, 'gpt-6', null, 'codex')`;
+  await sql`select cb.iam('pc', 'w1:p3', 'B3@pc', 'demo', 'builder', null, 'gemini-4', null, 'agy')`;
+
+  await sql`select cb.usage_report('pc', 'w1:p1', 'sid-cl', 'claude-sonnet-4', 100, 500, 1000, 50, 1.25)`;
+  await sql`select cb.usage_report('pc', 'w1:p2', 'sid-cx', 'gpt-6', 200, 800, 400, 0, 0.5)`;
+  await sql`select cb.usage_report('pc', 'w1:p3', 'sid-ag', null, 50, 300, 0, 0, null)`;
+  // a pre-#4965 row has no agent: another pane (or a pane reused by another actor) cannot stamp its agent onto it; its own seat fills it
+  await sql`insert into cb.session_usage (session_id, machine, pane, actor, project, model, input_tokens, output_tokens)
+    values ('sid-pre', 'pc', 'w1:p1', 'B1@pc', 'demo', 'claude-old', 10, 20),
+           ('sid-pre-stay', 'pc', 'w9:p9', 'Old@pc', 'demo', 'claude-old', 5, 10)`;
+  await sql`select cb.iam('pc', 'w9:p9', 'Other@pc', 'demo', 'builder', null, 'gpt-6', null, 'codex')`;
+  assert.equal((await sql`select cb.usage_report('pc', 'w9:p9', 'sid-pre-stay', 'claude-old', 5, 10, 0, 0) as r`)[0].r, 'same');
+  assert.equal((await sql`select agent from cb.session_usage where session_id = 'sid-pre-stay'`)[0].agent, null);
+  assert.equal((await sql`select cb.usage_report('pc', 'w1:p2', 'sid-pre', 'claude-old', 10, 20, 0, 0) as r`)[0].r, 'same');
+  assert.equal((await sql`select agent from cb.session_usage where session_id = 'sid-pre'`)[0].agent, null);
+  assert.equal((await sql`select cb.usage_report('pc', 'w1:p1', 'sid-pre', 'claude-old', 10, 20, 0, 0) as r`)[0].r, 'updated');
+  assert.equal((await sql`select agent from cb.session_usage where session_id = 'sid-pre'`)[0].agent, 'claude');
+  // rebinding the pane to another agent never rewrites a session already recorded
+  await sql`select cb.iam('pc', 'w1:p2', 'B2@pc', 'demo', 'builder', null, 'gemini-4', null, 'agy')`;
+  assert.equal((await sql`select cb.usage_report('pc', 'w1:p2', 'sid-cx', 'gpt-6', 210, 800, 400, 0, 0.5) as r`)[0].r, 'updated');
+  assert.equal((await sql`select agent from cb.session_usage where session_id = 'sid-cx'`)[0].agent, 'codex');
+
+  await sql`select cb.ensure_project('quiet')`;
+  const [{ empty }] = await sql`select cb.usage_summary('quiet', '24 hours') as empty`;
+  assert.deepEqual([empty.totals.sessions, empty.by_agent, empty.sessions], [0, [], []]);
+
+  const [{ s }] = await sql`select cb.usage_summary('demo', '24 hours') as s`;
+  assert.deepEqual(
+    s.by_agent.map((g: any) => [g.agent, g.sessions, g.output_tokens, g.cost_usd == null ? null : Number(g.cost_usd), g.costed]),
+    [['claude', 2, 520, 1.25, 1], ['codex', 1, 800, 0.5, 1], ['agy', 1, 300, null, 0], [null, 1, 10, null, 0]],
+  );
+  const bySid = Object.fromEntries(s.sessions.map((x: any) => [x.session_id, x.agent]));
+  assert.deepEqual(bySid, { 'sid-cl': 'claude', 'sid-cx': 'codex', 'sid-ag': 'agy', 'sid-pre': 'claude', 'sid-pre-stay': null });
+
+  const out = cb(['usage', 'demo']);
+  assert.equal(out.code, 0, out.err);
+  assert.match(out.out, /\n  by agent:\n    claude \(2\): in 110 · out 520 · cache read 1000 · cache write 50 · \$1\.25 \(1 of 2 reported a cost\)\n    codex \(1\): in 210 · out 800 · cache read 400 · cache write 0 · \$0\.50 \(1 of 1 reported a cost\)\n    agy \(1\): in 50 · out 300 · cache read 0 · cache write 0 · no cost reported\n    unknown \(1\): in 5 · out 10 · cache read 0 · cache write 0 · no cost reported\n/);
+  assert.match(out.out, /\n  B1@pc sid-cl claude\/claude-sonnet-4: /);
+  assert.match(out.out, /\n  B2@pc sid-cx codex\/gpt-6: /);
+  assert.match(out.out, /\n  B3@pc sid-ag agy: /);
+  assert.match(out.out, /\n  Old@pc sid-pre- claude-old: /);
 });
 
 const hookRun = (env: Record<string, string>) =>

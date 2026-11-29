@@ -177,6 +177,10 @@ create index if not exists events_actor_at on cb.events (actor, at desc);
 -- backwards and, for an actor with no events (a fresh squad session), reads the whole table: 25 s per call, 504s on every page (2026-11-26).
 create index if not exists events_actor_id on cb.events (actor, id desc);
 select cb._ensure_check('cb.events', 'events_kind_check', $c$kind in ('task_created','moved','updated','done','note','asked','answered','delivered','withdrawn','broadcast','message','huddle','user','epic','memory','sent_back','rewritten','goal','ask','supervisor')$c$);
+-- #4962: the agent and model that wrote a card event (cb.events_ran fills them)
+alter table cb.events add column if not exists agent text;
+alter table cb.events add column if not exists model text;
+alter table cb.events add column if not exists running_model text;
 
 alter table cb.questions add column if not exists multi boolean not null default false;
 
@@ -404,6 +408,7 @@ drop function if exists cb.seat_model cascade;
 drop function if exists cb.seat_effort cascade;
 drop function if exists cb._running_model cascade;
 drop function if exists cb._model_differs cascade;
+drop function if exists cb.events_ran cascade;
 drop function if exists cb.inbox cascade;
 drop function if exists cb._person cascade;
 drop function if exists cb.broadcast cascade;
@@ -2125,6 +2130,20 @@ create function cb._model_differs(launched text, running text) returns boolean l
   select coalesce(position(lower(regexp_replace(launched, '\[[^]]*\]$', '')) in lower(running)) = 0, false)
 $$;
 
+-- #4962: a card event keeps what wrote it (claim, pass, done, review and the rest), so results, time and cost can be
+-- compared by agent and model later: a session row says only what its pane runs now. The writer's pane is the one seen
+-- last, as cb._role reads it. model is what the seat was bound with, running_model what it was seen to run, if anything
+-- said. A writer with no pane (Ahmed, the board) leaves all three empty. Whatever an insert names is replaced. Events
+-- from before this stay empty: nothing says what wrote them
+create function cb.events_ran() returns trigger language plpgsql as $$
+begin
+  -- no row: all three become null
+  select s.agent, s.model, cb._running_model(s.machine, s.pane) into new.agent, new.model, new.running_model
+    from cb.sessions s where s.actor = new.actor order by s.last_seen desc limit 1;
+  return new;
+end $$;
+create or replace trigger events_ran before insert on cb.events for each row when (new.task_id is not null) execute function cb.events_ran();
+
 -- #4860: a seat nothing can be pushed to, though something should be. No relay on its latest binding (no check-in for
 -- 90 s, as live below), and either it wrote to the board in the last 30 minutes and more than 90 s past that check-in
 -- (so it runs: a seat started by hand has no relay, and its name stays on the pane that had it before), or messages of
@@ -2305,6 +2324,8 @@ begin
      where t.status not in ('done', 'cancelled')
        -- #4665: parked cards are not silence: review waits on Ahmed by definition, an unassigned backlog card on purpose
        and t.status <> 'review' and not (t.status = 'backlog' and nullif(trim(t.assignee), '') is null)
+       -- #4924: nobody holds this blocked card, and its open task dependencies must finish before it can move
+       and not (t.status = 'blocked' and nullif(trim(t.assignee), '') is null and cardinality(cb._waits_on(t.id)) > 0)
        and cb._live(t.project)  -- #4559: a project that gets no work is not asked about; its reminder rows are kept
        and (p.last_ping_at is null or p.last_ping_at < now() - interval '30 minutes')
        and not exists (select 1 from cb.questions q where q.task_id = t.id and q.status = 'open')  -- waiting on a person is not silence (Q2357)
@@ -7220,15 +7241,18 @@ create table if not exists cb.session_usage (
   updated_at         timestamptz not null default now()
 );
 create index if not exists session_usage_updated on cb.session_usage (updated_at desc);
+-- #4965: which CLI ran the session, filled from the reporting pane's session (forward only; older rows stay null)
+alter table cb.session_usage add column if not exists agent text;
 
 drop function if exists cb.usage_report cascade;
 drop function if exists cb.usage_summary cascade;
 
 -- The hook's write. Idempotent and monotonic: each counter keeps the larger of the stored and the sent value (a hook
 -- that lost its state and is still catching up never lowers a row), cost keeps the last one given, and a report that
--- changes nothing leaves the row untouched (updated_at too). The pane's board binding names the actor and project.
--- The first report places the row: its machine and pane stay, and actor and project are only filled in while empty, so
--- a later caller can never move a session's row to another seat; a report from another machine is refused.
+-- changes nothing leaves the row untouched (updated_at too). The pane's board binding names the actor, project and agent.
+-- The first report places the row: its machine and pane stay, and actor, project and agent are only filled in while
+-- empty (agent only from the row's own pane), so a later caller can never move a session's row to another seat; a report
+-- from another machine is refused.
 -- An all-zero report is ignored: a ledger of zero rows reads as "free" (the zero-fill trap the card names).
 -- Returns 'new', 'updated', 'same' or 'ignored'.
 create function cb.usage_report(machine text, pane text, session_id text, model text, input_tokens bigint, output_tokens bigint,
@@ -7237,7 +7261,7 @@ returns text language plpgsql as $$
 #variable_conflict use_variable
 declare
   m text := lower(trim(coalesce(machine, ''))); p text := trim(coalesce(pane, '')); sid text := trim(coalesce(session_id, ''));
-  mo text := nullif(trim(coalesce(model, '')), ''); ba text; bp text; n int; existed boolean;
+  mo text := nullif(trim(coalesce(model, '')), ''); ba text; bp text; bag text; n int; existed boolean;
 begin
   if m = '' or sid !~ '^[A-Za-z0-9_-]{1,100}$' then raise exception 'usage_report needs a machine and a session id (letters, digits, - and _)'; end if;
   if length(m) > 100 or length(p) > 100 then raise exception 'usage_report: machine and pane are names of at most 100 characters'; end if;
@@ -7250,14 +7274,15 @@ begin
      and coalesce(cost_usd, 0) = 0 then
     return 'ignored';
   end if;
-  if p <> '' then select s.actor, s.project into ba, bp from cb.sessions s where s.machine = m and s.pane = p; end if;
+  if p <> '' then select s.actor, s.project, s.agent into ba, bp, bag from cb.sessions s where s.machine = m and s.pane = p; end if;
   existed := exists (select 1 from cb.session_usage u where u.session_id = sid);
-  insert into cb.session_usage as u (session_id, machine, pane, actor, project, model, input_tokens, output_tokens,
+  insert into cb.session_usage as u (session_id, machine, pane, actor, project, agent, model, input_tokens, output_tokens,
                                      cache_read_tokens, cache_write_tokens, cost_usd)
-  values (sid, m, p, ba, bp, mo, coalesce(input_tokens, 0), coalesce(output_tokens, 0),
+  values (sid, m, p, ba, bp, bag, mo, coalesce(input_tokens, 0), coalesce(output_tokens, 0),
           coalesce(cache_read_tokens, 0), coalesce(cache_write_tokens, 0), cost_usd)
   on conflict on constraint session_usage_pkey do update
     set actor = coalesce(u.actor, excluded.actor), project = coalesce(u.project, excluded.project),
+        agent = case when u.pane = excluded.pane and (u.actor is null or u.actor = excluded.actor) then coalesce(u.agent, excluded.agent) else u.agent end,
         model = coalesce(excluded.model, u.model),
         input_tokens = greatest(u.input_tokens, excluded.input_tokens),
         output_tokens = greatest(u.output_tokens, excluded.output_tokens),
@@ -7266,10 +7291,11 @@ begin
         cost_usd = coalesce(excluded.cost_usd, u.cost_usd),
         updated_at = now()
     where u.machine = excluded.machine -- judged on the row it waited for, if another report was still committing it
-      and (u.actor, u.project, u.model, u.input_tokens, u.output_tokens, u.cache_read_tokens,
+      and (u.actor, u.project, u.agent, u.model, u.input_tokens, u.output_tokens, u.cache_read_tokens,
            u.cache_write_tokens, u.cost_usd)
           is distinct from
           (coalesce(u.actor, excluded.actor), coalesce(u.project, excluded.project),
+           case when u.pane = excluded.pane and (u.actor is null or u.actor = excluded.actor) then coalesce(u.agent, excluded.agent) else u.agent end,
            coalesce(excluded.model, u.model), greatest(u.input_tokens, excluded.input_tokens),
            greatest(u.output_tokens, excluded.output_tokens), greatest(u.cache_read_tokens, excluded.cache_read_tokens),
            greatest(u.cache_write_tokens, excluded.cache_write_tokens), coalesce(excluded.cost_usd, u.cost_usd));
@@ -7298,8 +7324,19 @@ begin
                  'output_tokens', coalesce(sum(r.output_tokens), 0), 'cache_read_tokens', coalesce(sum(r.cache_read_tokens), 0),
                  'cache_write_tokens', coalesce(sum(r.cache_write_tokens), 0), 'cost_usd', sum(r.cost_usd),
                  'costed', count(r.cost_usd)) from r),
+    'by_agent', coalesce((select jsonb_agg(jsonb_build_object(
+                 'agent', g.agent, 'sessions', g.sessions, 'input_tokens', g.input_tokens,
+                 'output_tokens', g.output_tokens, 'cache_read_tokens', g.cache_read_tokens,
+                 'cache_write_tokens', g.cache_write_tokens, 'cost_usd', g.cost_usd, 'costed', g.costed)
+                 order by g.cost_usd desc nulls last, g.output_tokens desc, g.agent nulls last)
+                 from (select r.agent, count(*) as sessions, coalesce(sum(r.input_tokens), 0) as input_tokens,
+                         coalesce(sum(r.output_tokens), 0) as output_tokens,
+                         coalesce(sum(r.cache_read_tokens), 0) as cache_read_tokens,
+                         coalesce(sum(r.cache_write_tokens), 0) as cache_write_tokens,
+                         sum(r.cost_usd) as cost_usd, count(r.cost_usd) as costed
+                       from r group by r.agent) g), '[]'::jsonb),
     'sessions', coalesce((select jsonb_agg(jsonb_build_object('session_id', r.session_id, 'machine', r.machine, 'pane', r.pane,
-                 'actor', r.actor, 'project', r.project, 'model', r.model, 'input_tokens', r.input_tokens,
+                 'actor', r.actor, 'project', r.project, 'agent', r.agent, 'model', r.model, 'input_tokens', r.input_tokens,
                  'output_tokens', r.output_tokens, 'cache_read_tokens', r.cache_read_tokens,
                  'cache_write_tokens', r.cache_write_tokens, 'cost_usd', r.cost_usd, 'first_seen', r.first_seen,
                  'updated_at', r.updated_at)

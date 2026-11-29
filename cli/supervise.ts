@@ -9,14 +9,15 @@ import net from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { connect, machine } from '../server/db.ts';
+import { machine } from '../server/db.ts';
 import { call } from './board.ts';
+import { chooseTransport, type Transport } from './transport.ts';
 import { loadConfig } from './recipes.ts';
 import { classifyAgentGet, find, herdrJson, herdrName, launchSpec, promptCommand, realRun, runsOn, seatSpec, startOne, wantList, START_MAX_MS, type Launch, type Runner } from './squad-up.ts';
 import { mayBeLeaving, nextBackup, onBackups, pastSeatNames, planTick, quotaChecks, quotaWatched, windDownQuiet, type Leaving, type Session, type State, type TickPlan } from './supervise-plan.ts';
 import { getAdapter } from './agents/index.ts';
 import { DeadlineError, withDeadline } from './deadline.ts';
-import { fenced, keepAliveApart, supervisorLease } from './lease.ts';
+import { fenced, keepAliveApart, supervisorBoard, supervisorLease } from './lease.ts';
 import type { AgentAdapter, QuotaSignal, SeatHandle } from './agents/types.ts';
 
 export const TICK_MS = 20 * 60_000;
@@ -498,13 +499,24 @@ const probe = (host: string, port: number) => new Promise<boolean>((ok) => {
 
 if (import.meta.main) {
   const dryRun = process.argv.includes('--dry-run'), once = process.argv.includes('--once');
-  const version = createHash('sha256').update(['supervise.ts', 'supervise-plan.ts', 'lease.ts', 'lease-worker.ts', 'board.ts', 'squad-up.ts', 'agents/index.ts', 'agents/screen.ts', 'agents/claude.ts', 'agents/codex.ts', 'agents/agy.ts', 'agents/opencode.ts']
+  const version = createHash('sha256').update(['supervise.ts', 'supervise-plan.ts', 'lease.ts', 'lease-worker.ts', 'board.ts', 'transport.ts', 'squad-up.ts', 'agents/index.ts', 'agents/screen.ts', 'agents/claude.ts', 'agents/codex.ts', 'agents/agy.ts', 'agents/opencode.ts']
     .map((f) => readFileSync(join(import.meta.dirname, f), 'utf8')).join('\0')).digest('hex').slice(0, 7);
   const app = `cb-supervisor/${version}`;
-  let sql = connect(undefined, { app, max: 1 });
+  // #4958: to the board as every worker goes (transport.ts): the worker API with this machine's supervisor key
+  let via: Transport;
+  try { via = chooseTransport('supervisor'); } catch (e) { console.error(msg(e)); process.exit(1); }
+  const board = supervisorBoard(via, app);
+  let sql = board();
+  // a key of another kind in the supervisor's place would be refused call by call: said once, by name. A board that does
+  // not answer is left to the ticks
+  const who = via.mode === 'api' ? await sql.hello().catch(() => null) : null;
+  if (who && who.kind !== 'supervisor') {
+    console.error(`the supervisor key file holds a ${who.kind} key: pipe the supervisor key the owner issued into cb key install supervisor`);
+    process.exit(1);
+  }
   // A dry run writes nothing, so it takes no lease (it may preview while a supervisor runs). Taken at start, then renewed
   // before every tick and every 30 s on a thread of its own; board unreachable: the tick fails and the next one tries again
-  const lease = dryRun ? null : supervisorLease({ connect: () => connect(undefined, { app, max: 1 }), holder: `${machine()} pid ${process.pid}` });
+  const lease = dryRun ? null : supervisorLease({ connect: board, holder: `${machine()} pid ${process.pid}` });
   const takeOrExit = async (tell: (line: string) => void) => {
     const why = await lease?.keep();
     if (why) { tell(why); process.exit(1); }
@@ -538,7 +550,7 @@ if (import.meta.main) {
     try {
       renewal?.beat();
       await takeOrExit(say);
-      if (lease) renewal ??= keepAliveApart(lease.token()!, { app, silentMs: SILENT_MS, say, lost: (why) => { say(why); process.exit(1); },
+      if (lease) renewal ??= keepAliveApart(lease.token()!, { app, via, silentMs: SILENT_MS, say, lost: (why) => { say(why); process.exit(1); },
         abort: () => current?.abort(new Error('the supervisor lease cannot be counted on: the tick stops here')) });
       const now = (await withDeadline(call('board_now', {}, sql), 30_000, 'the board clock') as Date).getTime(); // the board's clock: planTick compares DB times
       const runnerConfig = existsSync(configPath) ? configPath : null;
@@ -558,7 +570,7 @@ if (import.meta.main) {
       if (e instanceof DeadlineError) {
         say('reconnecting to the board: fresh client');
         const old = sql;
-        sql = connect(undefined, { app, max: 1 });
+        sql = board();
         old.end({ timeout: 0 }).catch(() => {});
       }
     }
