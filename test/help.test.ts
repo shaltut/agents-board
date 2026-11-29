@@ -78,7 +78,8 @@ test('cb help never needs the board: a herdr pane with no CB_ACTOR and a closed 
 
 test('a refused board: one punctuation mark before the command to run', () => {
   const r = cb(['mine'], REFUSED);
-  assert.match(r.err, API ? /Is the board server running there\? cb key check asks it\. Run: cb help mine$/ : /Is Postgres running there\? Run: cb help mine$/);
+  // over the API the message already names a command to run (cb key check), so none is added
+  assert.match(r.err, API ? /Is the board server running there\? cb key check asks it$/ : /Is Postgres running there\? Run: cb help mine$/);
 });
 
 test('cb help <unknown> exits 1 and lists the topics and commands', () => {

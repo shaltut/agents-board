@@ -1199,8 +1199,12 @@ async function main() {
     fault.error(e);
     // cb start is advice: it always exits 0 and never starts Postgres (e.g. the Mac while this PC sleeps)
     if (cmd === 'start') {
-      const why = String(e?.code ?? e?.message ?? e);
-      console.log(o.json ? JSON.stringify({ board: 'unreachable', error: why }, null, 2) : `board unreachable: keep working and register this later. Retry: cb start (${why})`);
+      // #4934: a board that answered and said no (the worker API) is not unreachable, and its words say what to fix
+      const refused = e?.code === 'CB_REFUSED' || e?.code === 'CB_KEY_REFUSED';
+      const why = String(refused ? e.message : e?.code ?? e?.message ?? e);
+      console.log(o.json ? JSON.stringify({ board: refused ? 'refused' : 'unreachable', error: why }, null, 2)
+        : refused ? `the board refused cb start: ${why}. Keep working and register this later. Retry: cb start`
+        : `board unreachable: keep working and register this later. Retry: cb start (${why})`);
       return;
     }
     // Whether the command ran is said plainly (#4337): a resend of one that may have run does it twice (#3331).
