@@ -437,8 +437,35 @@ test('only a block that is wholly a filter expression is spared (#4865)', () => 
   for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
 });
 
+// whether { opens a block, and what a quote pairs with, hangs on all the text before it: a comment or a quote that
+// PowerShell reads otherwise hides the { and the block's own operand ends it, so what looked quoted runs
+test('a block is spared only when nothing around it can change how PowerShell reads it (#4865)', () => {
+  const refused = [
+    // right before the {
+    "Get-Process | % Name <#{ $_.Name -eq '#> ; python ; <#' }#>", "Get-Process | % Name #{ $_.Name -eq '\npython\n' }\n'",
+    'Get-Process | % Name \u2018{ $_.Name -eq \'; python; \'}\u2019', 'Get-Process | % Name \u201c{ $_.Name -eq "; python; "}\u201d',
+    // in an earlier statement, so the words right before the { look clean
+    "Get-Process <#; % { $_.Name -eq '#> ; python ; <#' }#>", "Get-Process #; % { $_.Name -eq '\npython\n' }\n'",
+    "echo \u2018; % { $_.Name -eq '; python; '}\u2019", "tool --% ; % { $_.Name -eq '| python' }",
+    "echo \"\\\" ; % { $_.Name -eq '; python; ' }", "echo ${'}; % { $_.Name -eq '; python; ' }",
+    "echo @'\n; % { $_.Name -eq '\n'@ ; python", 'Get-Process <# "$(1 | % { $_.Name -eq \'#> ; python ; <#\' })" #>',
+    'pwsh -NoProfile -Command "Get-Process <#; % { $_.Name -eq \'#> ; python ; <#\' }#>"',
+    // after the }
+    'Get-Process | % { $_.Name }#>', 'Get-Process | % { $_.Name } -End { 1 }',
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+  const reads = [
+    "Get-Process -Name 'node' | Where-Object { $_.Id } | ForEach-Object { $_.Name }",
+    'Get-ChildItem C:\\work -Recurse | ? { $_.Length -gt 1MB } | Select-Object Name, Length',
+    'cd C:\\work; Get-Process | % -Process { $_.Name }',
+    'Get-ChildItem -Filter "*.ts" | Where-Object -FilterScript { $_.Name -like \'a*\' }\nGet-Date',
+    'powershell.exe -NoProfile -NonInteractive -c "Get-Process | ? { $_.Id -gt 4 }"',
+  ];
+  for (const c of reads) assert.deepEqual(seat(c), {}, c);
+});
+
 test('the filter grammar reads a long block in linear time (#4865)', () => {
-  for (const long of ['% { $_' + ' -and $_'.repeat(12000) + ' x }', '% { $_' + ' '.repeat(100000) + 'x }',
+  for (const long of ['% { $_ }; '.repeat(6000) + '#', '% { $_ };' + "'".repeat(60001), 'pwsh ' + '-NoProfile '.repeat(8000) + 'x','% { $_' + ' -and $_'.repeat(12000) + ' x }', '% { $_' + ' '.repeat(100000) + 'x }',
     '% { $_' + '.a'.repeat(50000) + '! }', '% { $_ -eq 1' + ' -or $_ -eq 1'.repeat(8000) + ' x }']) {
     const t0 = Date.now();
     seat(long);
