@@ -850,8 +850,9 @@ connection and its log's start line ends `on the worker API`.
    written exactly as the key has it (lower case). Over the API the key takes nothing written for another name. Such a
    pane still gets messages and card events, but once an answer, an ask or a card offer waits for it, nothing more is
    pushed, and its relay's log says `nothing pushed: this pane is bound as ...`: bind it again with `cb iam`.
-2. Issue the machine's key (kind `machine`) and pipe it into `cb key install machine`; `cb key check machine` names it.
-3. Only then set `CB_BOARD_URL` (in `.env`, or in what starts the sessions).
+2. Issue the machine's key (kind `machine`) and pipe it into `cb key install machine` with `CB_BOARD_URL` set for that
+   one command (the key is stored for that board); `cb key check machine`, with the same address, names it.
+3. Only then set `CB_BOARD_URL` for good (in `.env`, or in what starts the sessions).
 
 A running relay looks every 2 s and restarts itself when the choice changes to another one that works: `.env` gains or
 loses `CB_BOARD_URL`, or the key file appears for an address already set. A choice that does not work (an address with
