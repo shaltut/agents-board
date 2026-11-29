@@ -2105,8 +2105,15 @@ const plainText = (v) => /^(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27)$/.test(v) && !/
 // only a command that may hold such text pays for the second reading
 const MAY_HOLD_TEXT = /\bgh[ \t]+(?:pr|issue)[ \t]|\bcat[ \t]*<</; // cat > file <<W is already read by stripMessages
 const GH_WORD = /(?:\x22(?:\\.|[^\x22\\])*\x22|\x27[^\x27]*\x27|\\.|[^\s;&|\x22\x27\\])+/y;
+// PR 197 review: gh, herdr or cat given another meaning in the same command may run what reads as text, so then nothing
+// is: a function in either shell, bash's alias, PowerShell's alias commands and its function: and alias: drives. Each
+// pattern repeats only over blanks, and the alias pair is two tests of one segment, so it is linear
+const OWN_FUNCTION = /(?<![\w.-])(?:gh|herdr|cat)[ \t]*\([ \t]*\)|\b(?:(?:function|filter)[ \t]+(?:(?:global|script|local|private):)?|(?:function|alias):[\\/]?)(?:gh|herdr|cat)(?![\w.-])/i;
+const ALIAS_MAKER = /(?<![\w.-])(?:alias|set-alias|new-alias|sal|nal)(?![\w.-])/i;
+const ALIASED = /(?<![\w./-])(?:gh|herdr|cat)(?![\w./-])/i;
+const redefinesReader = (command) => OWN_FUNCTION.test(command) || (command.match(SEGMENTS) ?? []).some((s) => ALIAS_MAKER.test(s) && ALIASED.test(s));
 function seatText(command) {
-  if (!MAY_HOLD_TEXT.test(command)) return stripMessages(command);
+  if (!MAY_HOLD_TEXT.test(command) || redefinesReader(command)) return stripMessages(command);
   const docs = [];
   const text = replaceHeredocs(stripMessages(command), (all, line, id) => (isTextDoc(line) ? `${line}\n${id}` : all), docs);
   const bash = bashReader(text);
@@ -2115,6 +2122,10 @@ function seatText(command) {
   GH_TEXT_AT.lastIndex = 0;
   for (let m; (m = GH_TEXT_AT.exec(text));) {
     if (!isCode(m.index)) continue;
+    // #4827, as in stripMessageArgs: -b and -t are bash's options too, so a value deeper than gh, or past a point where
+    // gh's own level closed, is another command's
+    const depth = bash.open.length;
+    bash.low = depth;
     let i = GH_TEXT_AT.lastIndex, flagged = false;
     for (;;) {
       ARG_BLANKS.lastIndex = i;
@@ -2128,7 +2139,7 @@ function seatText(command) {
       const value = flagged ? word : eq ? word.slice(eq) : '';
       flagged = !flagged && GH_TEXT_FLAG.test(word);
       const at = i - value.length;
-      if (!value || !plainText(value) || !isCode(at)) continue;
+      if (!value || !plainText(value) || !isCode(at) || bash.open.length !== depth || bash.low < depth) continue;
       out += text.slice(done, at) + '""';
       done = i;
       bash.skip(done);
@@ -2149,8 +2160,9 @@ function seatVarChangeOne(command) {
     if (u && HIDDEN_NAME.test(seg.slice(u.index + u[0].length))) return SEAT_VARS_CHANGE;
   }
   // the word walks run only where their command names appear (a cheap test first keeps big commands fast)
+  const ownReader = redefinesReader(String(command ?? ''));
   for (const seg of raw.match(SEGMENTS) ?? []) {
-    if ((ENV_WORD.test(seg) && envChangesSeat(seg)) || (TAKER_WORD.test(seg) && nameTakers(seg.replace(HERDR_READ, '$1herdr-read')))) return SEAT_VARS_CHANGE;
+    if ((ENV_WORD.test(seg) && envChangesSeat(seg)) || (TAKER_WORD.test(seg) && nameTakers(ownReader ? seg : seg.replace(HERDR_READ, '$1herdr-read')))) return SEAT_VARS_CHANGE;
   }
   // the Env: drive and .NET take the name as text: judged unblanked (Remove-Item ("Env:" + $n), Env:CB_*)
   for (const seg of raw.match(SEGMENTS) ?? []) {

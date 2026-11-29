@@ -1764,6 +1764,11 @@ test('long commands stay fast', () => {
     ['#4758, 200 KB of gh edit heads inside an open quote', asBuilder('echo "' + kb200('; gh pr edit -b '))],
     ['#4758, 200 KB of notes written by cat', asBuilder(kb200("cat <<'EOF' > a.md\nx\nEOF\n"))],
     ['#4758, 200 KB of cat headers and redirects with no end', asBuilder(kb200("cat <<'E' >a "))],
+    // PR 197 review: the redefinition check
+    ['#4758, 200 KB of alias words beside gh edits', asBuilder(kb200('alias ') + "; gh pr edit 1 -b 'x'")],
+    ['#4758, 200 KB of gh heads of a function that never closes', asBuilder(kb200('gh ( ') + "; gh pr edit 1 -b 'x'")],
+    ['#4758, 200 KB of blanks in a function head', asBuilder('gh' + kb200(' ') + "x; gh pr edit 1 -b 'x'")],
+    ['#4758, 200 KB of alias lines that name no reader', asBuilder(kb200('alias a=b\n') + "gh pr edit 1 -b 'x'")],
     // #4834: the heredoc reader marks each place a command may start; a run of ; gives one per character
     ['#4834, 600 KB of ; on a heredoc line, as a builder', asBuilder(';'.repeat(600000) + " cat > f <<'EOF'\nx\nEOF")],
     // #4823: the stdin-fed walk
@@ -2804,6 +2809,21 @@ test('the seat-variable rule lets text-only gh and herdr lines through, and noth
     'sh -c "gh pr edit 1 --body x; unset CB_ROLE"', 'gh pr edit 1 --body x; bash -c "unset CB_ROLE"',
     // the first try at the gh exception let both through: a gh head inside quotes, and one a shell is then fed
     "echo 'gh pr edit -b \"'; unset CB_ROLE; echo '\"'", 'echo gh pr edit -b "x; unset CB_ROLE; codex" | sh',
+    // PR 197 review: -b and -t are bash options too, so a value in or beside a substitution is another command's
+    "x=$(gh issue comment 1 ) bash -c -b 'CB_ROLE=lead cb whoami'", "gh issue comment 1 $(bash -c -b 'export CB_ROLE=lead; cb whoami' )",
+    "gh issue comment 1 > >(bash -c -b 'unset CB_ROLE' )", "x=$(y=$(gh pr edit 1 ) bash -c -b 'unset CB_ROLE' )",
+    'gh issue comment 1 "$(bash -c -b \'unset CB_ROLE\' )"', "x=$(gh pr edit 1 ) y=$(bash -c -b 'unset CB_ROLE' )",
+    // PR 197 review: gh, herdr or cat redefined in the same command runs what reads as text
+    heredoc('gh() { bash; }; gh pr edit 1 -F -', 'unset CB_ROLE'), `gh() { bash; }\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`,
+    'herdr() { shift; "$@"; }; herdr pane read CB_ROLE <<< lead', "gh () { eval \"$4\"; }; gh pr edit 1 --body 'unset CB_ROLE'",
+    `function gh { bash; }\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`, 'function herdr { shift; "$@"; }; herdr pane read CB_ROLE <<< lead',
+    `shopt -s expand_aliases\nalias gh=bash\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`,
+    `alias ll=ls gh=bash\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`, 'alias herdr=command\nherdr pane read CB_ROLE <<< lead',
+    "Set-Alias gh Invoke-Expression; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    "Set-Alias -Value iex -Name gh; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    "function GH { iex $args[4] }; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    "Set-Item function:gh { iex $args[4] }; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    "cat() { bash; }; true\ncat <<'EOF' > a.md\nunset CB_ROLE\nEOF", "alias cat=bash\ncat <<'EOF' > a.md\nunset CB_ROLE\nEOF",
   ];
   for (const c of blocked) assert.ok(refused(c), `should be refused: ${JSON.stringify(c)}`);
   const text = 'the guard refuses these:\nunset CB_ROLE\nenv -u CB_AGENT codex\nCB_ROLE= codex';
@@ -2816,6 +2836,9 @@ test('the seat-variable rule lets text-only gh and herdr lines through, and noth
     `${heredoc('gh pr review 1 --comment -F -', text)}\ngh pr view 1`,
     `cat <<'EOF' > /tmp/b.md\n${text}\nEOF`, `cd /w/t1 && cat <<'EOF' >> notes.txt\n${text}\nEOF\ngh pr edit 1 --body-file notes.txt`,
     `gh pr edit 1 --title "t" -b '${text}' && gh pr view 1`,
+    // gh at the same depth as its value, inside a substitution or a subshell; another command's function or alias
+    `x=$(gh pr edit 1 -b '${text}' )`, `(cd /w/t1 && gh issue comment 2 -b '${text}' )`, `alias ll=ls; gh pr edit 1 -b '${text}'`,
+    `ghx() { ls; }; gh pr edit 1 -b '${text}'`,
   ];
   for (const c of allowed) assert.deepEqual(evaluate({ tool: 'shell', command: c, role: 'builder' }), { allow: true }, JSON.stringify(c));
 });
