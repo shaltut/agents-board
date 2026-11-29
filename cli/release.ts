@@ -35,13 +35,18 @@ export function headSha(root: string): string | null {
   return top && sha && same(top, root) ? sha : null;
 }
 
-/** The commit the code at root is (#4352): an installed release's (cb update writes each to <home>/versions/<sha>),
- *  else a checkout's HEAD, else null (a copy that is neither, such as a copy's original folder). Reads only. */
-export function codeSha(root: string): string | null {
+/** An installed release's commit, read from its folder name (cb update writes each to <home>/versions/<sha>), else
+ *  null. It starts no child process, so a hook may ask. */
+export function releaseSha(root: string): string | null {
   let r: string;
   try { r = realpathSync(root); } catch { return null; }
-  if (basename(dirname(r)) === 'versions' && /^[0-9a-f]{40}$/.test(basename(r))) return basename(r);
-  return headSha(root);
+  return basename(dirname(r)) === 'versions' && /^[0-9a-f]{40}$/.test(basename(r)) ? basename(r) : null;
+}
+
+/** The commit the code at root is (#4352): an installed release's, else a checkout's HEAD, else null (a copy that is
+ *  neither, such as a copy's original folder). Reads only. */
+export function codeSha(root: string): string | null {
+  return releaseSha(root) ?? headSha(root);
 }
 
 /** The manifest of the commit checked out at root. Refuses a tree whose release files differ from that commit: the

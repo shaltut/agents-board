@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const FILES = ['cli/cb.ts', 'cli/relay.ts', 'cli/relay-refusal.ts', 'cli/jobs.ts', 'cli/usage.ts', 'cli/update-install.ts',
-  'cli/stage-words.ts', 'cli/tick.ts', 'hooks/session-start.mjs', 'hooks/usage-stop.mjs',
+  'cli/stage-words.ts', 'cli/tick.ts', 'cli/open-board.ts', 'hooks/session-start.mjs', 'hooks/usage-stop.mjs',
   'cli/runner.ts', 'cli/runner-board.ts', 'cli/runner-job.ts', 'cli/triage.ts',
   'cli/supervise.ts', 'cli/supervise-plan.ts', 'cli/lease.ts', 'cli/lease-worker.ts'];
 // what a file may still do, until the slice that takes it away: the relay and the runner listen for notices until the
