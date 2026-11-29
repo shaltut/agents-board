@@ -72,7 +72,7 @@ export function relayBoard(machine = 'testbox') {
     return { db: db as any, url: TEST_URL, end: () => db.end() };
   }
   const own = openRelayBoard({ mode: 'api', url: api.url, keyFile: join(api.install.keys, machine, 'machine.key') }, { app: 'cb-relay', code: 'test' });
-  return { db: own.forward as any, url: own.url, end: async () => {} };
+  return { db: own.forward as any, url: own.url, end: () => own.api!.end() };
 }
 
 /** For a test that starts a script of cb itself (cb with node flags, a hook, a relay): where it is, the folder to run
