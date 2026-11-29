@@ -3254,7 +3254,7 @@ const SESSION = (what) => `${what} opens an interactive session, and what a seat
 export function stdinSession(command) {
   const cmd = String(command ?? ''), vars = new Map();
   for (const m of cmd.matchAll(VAR_SET)) vars.set(m[1], m[2].replace(/^(['"])([^]*)\1$/, '$2'));
-  vars.plain = plainFilters(cmd); // #4865: judged on the whole command, and carried to every string read inside it
+  vars.plain = true; // #4865: each text sessionIn reads narrows it (never widens it) while that text is read
   return sessionIn(cmd, false, 0, vars);
 }
 
@@ -3271,22 +3271,29 @@ const PS_FILTER_HEAD = /^\s*(?:where-object|foreach-object|\?|%)(?:\s+-(?:filter
 const PS_MEMBER = String.raw`\$(?:_|PSItem)(?:\.[a-z_]\w*)*`;
 const PS_VALUE = String.raw`(?:${PS_MEMBER}|'[^']*'|"[^"$\x60\\]*"|-?\d+(?:\.\d+)?(?:[kmgtp]b)?|\$(?:true|false|null))`;
 const PS_COMPARED = String.raw`(?:[ \t]+-(?:eq|ne|like|notlike|match|notmatch|gt|lt|ge|le|contains|in)[ \t]+${PS_VALUE})?`;
-const PS_BODY = String.raw`[ \t]*${PS_MEMBER}${PS_COMPARED}(?:[ \t]+-(?:and|or)(?:[ \t]+-not)?[ \t]+${PS_VALUE}${PS_COMPARED})*[ \t]*`;
+// the item that leads needs a property: where a shell fills in $_ before PowerShell reads it, a bare one is a program
+const PS_BODY = String.raw`[ \t]*(?=\$(?:_|PSItem)\.)${PS_MEMBER}${PS_COMPARED}(?:[ \t]+-(?:and|or)(?:[ \t]+-not)?[ \t]+${PS_VALUE}${PS_COMPARED})*[ \t]*`;
 const PS_FILTER_EXPR = new RegExp(`^${PS_BODY}$`, 'i');
 // plain characters (no # < > $ @ & ( ) { } or backtick), strings with nothing to fill in or escape, and filter blocks. Each
 // string or block starts with a character that is not plain, so the repeat reads the text one way only: linear
 const PS_PLAIN = String.raw`[\w \t\r\n.:,/\\|;?%*=+\[\]-]*`;
 const PS_PLAIN_COMMAND = new RegExp(String.raw`^${PS_PLAIN}(?:(?:'[^']*'|"[^"$\x60\\]*"|\{${PS_BODY}\})${PS_PLAIN})*$`, 'i');
-// the one wrapper: pwsh -Command "...", whose string is then held to the same
-const PS_WRAPPED = /^\s*(?:pwsh|powershell)(?:\.exe)?(?:[ \t]+-(?:noprofile|noninteractive|nologo))*[ \t]+-(?:command|c)[ \t]+\x22([^\x22\x60]*)\x22\s*$/i;
 // refused anywhere: a curly quote (PowerShell pairs it with a plain one), \ before a quote (an escape to bash only) and
 // --% (PowerShell takes what follows as it stands)
-const plainFilters = (command) => {
-  const t = PS_WRAPPED.exec(command)?.[1] ?? command;
-  return !PS_QUOTE.test(t) && !/\\[\x22\x27]|--%/.test(t) && PS_PLAIN_COMMAND.test(t);
-};
+const plainFilters = (t) => !PS_QUOTE.test(t) && !/\\[\x22\x27]|--%/.test(t) && PS_PLAIN_COMMAND.test(t);
 
+// A string handed on (pwsh -c '...', cmd /c, ssh, eval, $( )) is read as a command of its own, so it is held to the rule
+// itself: that the command around it is plain says nothing about what its quotes hold. No wrapper is read through in double
+// quotes: bash and PowerShell both fill $_ in there before the next shell sees it
 function sessionIn(cmd, fed, depth, vars = new Map()) {
+  const around = vars.plain;
+  vars.plain = around && plainFilters(cmd);
+  const found = sessionRead(cmd, fed, depth, vars);
+  vars.plain = around;
+  return found;
+}
+
+function sessionRead(cmd, fed, depth, vars) {
   if (depth > SESSION_DEPTH) return 'a command nested deeper than the guard reads';
   // B2: a stdin copy (<&0, exec 3<&0; <&3, < /dev/stdin) goes before the split (its & would cut the segment): removing it
   // only takes a feed away, never adds one
