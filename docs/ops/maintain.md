@@ -1029,6 +1029,8 @@ checks in or 24 h pass. A lost connection that nothing awaited is logged and sur
 the relay tries again after 2, 4, 8 and 16 s, then at its 30 s poll, and logs **reading the board again** once it works:
 a log that ends in `check failed` with no such line after it is a relay that never read the board again. A relay killed
 from outside (Windows `process.kill`, a closed process tree) can say nothing: only the rule above lists its seat.
+Crash cleanup fences pending reads and new pushes or marks. A push or mark already in flight keeps the seat lock fresh
+until it settles; only then is the seat freed and the exit reported, so a replacement cannot overlap that work.
 
 ## Lead failover
 

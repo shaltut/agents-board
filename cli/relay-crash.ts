@@ -25,8 +25,9 @@ async function tellBoard(tell: () => Promise<unknown>, taken: () => boolean): Pr
 
 /** A lost connection that nothing awaited is logged and survived (cli/survive.ts's rule; a relay has nobody to restart
  *  it, so before it is up too). Any other uncaught error ends the relay, as Node would, but says so: the log gets where
- *  it broke, leaving() frees the seat, and the board is told why, so cb tick lists the seat. */
-export function watchCrashes(o: { log: (m: string) => void; leaving: () => void; tell: (why: string) => Promise<unknown>; taken: () => boolean }) {
+ *  it broke, leaving() stops work and frees the seat once pending side effects settle, and the board is told why, so
+ *  cb tick lists the seat. */
+export function watchCrashes(o: { log: (m: string) => void; leaving: () => void | Promise<void>; tell: (why: string) => Promise<unknown>; taken: () => boolean }) {
   let dying = false;
   const handle = (e: any) => {
     if (isNetworkError(e)) return o.log(`lost the board connection: ${e?.message} (${e?.code ?? 'network'}); carrying on`);
@@ -36,8 +37,11 @@ export function watchCrashes(o: { log: (m: string) => void; leaving: () => void;
     if (dying) return;
     dying = true;
     const done = (said: string) => { o.log(said); process.exit(1); };
-    try { o.leaving(); } catch {}
-    tellBoard(() => o.tell(`crashed (${named(e)})`), o.taken).then(done, () => done('the board was not told'));
+    try {
+      const left = o.leaving(); // starts synchronously: no new work may begin after this handler
+      Promise.resolve(left).then(() => tellBoard(() => o.tell(`crashed (${named(e)})`), o.taken))
+        .then(done, () => done('the board was not told'));
+    } catch { done('the board was not told'); }
   };
   process.on('uncaughtException', handle);
   process.on('unhandledRejection', handle);

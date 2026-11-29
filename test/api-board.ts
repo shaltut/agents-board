@@ -29,6 +29,7 @@ export async function apiBoardFor() {
   const seen: string[] = []; // the function of each call, as it arrived
   // each call with when it arrived and how it was answered (a 429 keeps the board's words), for the load test (#4931)
   const calls: { fn: string; at: number; status: number; error?: string }[] = [];
+  const holds: { fn: string; claimed: boolean; released: boolean; reply?: () => void }[] = [];
   let inFlight = 0, peak = 0;
   const proxy = http.createServer((req, res) => {
     const fn = /^\/w\/v1\/call\/(\w+)$/.exec(req.url ?? '')?.[1];
@@ -56,13 +57,17 @@ export async function apiBoardFor() {
         back.on('data', (d) => { words += d; });
         back.on('end', () => { try { record.error = JSON.parse(words).error; } catch {} });
       }
-      if (fn && lose) {
+      const hold = holds.find((h) => h.fn === fn && !h.claimed);
+      if (hold) hold.claimed = true;
+      if (fn && (lose || hold)) {
         let text = '';
         back.on('data', (d) => { text += d; });
         back.on('end', () => {
           // the board has done the call; the worker never hears it
           if (lose?.(fn, JSON.parse(text).result)) { lose = null; return void req.socket.destroy(); }
-          res.writeHead(back.statusCode!, back.headers).end(text);
+          const reply = () => { res.writeHead(back.statusCode!, back.headers).end(text); };
+          if (hold && !hold.released) hold.reply = reply;
+          else reply();
         });
         return;
       }
@@ -96,6 +101,18 @@ export async function apiBoardFor() {
     liveStreams: () => live.size,
     /** The reply of the next call this says yes to is lost, after the board has run it. */
     loseReply: (which: (fn: string, result: unknown) => boolean) => { lose = which; },
+    /** The next reply of this function waits after the board ran it, until release. Other calls still work. */
+    holdReply(fn: string) {
+      const h = { fn, claimed: false, released: false, reply: undefined as (() => void) | undefined };
+      holds.push(h);
+      return { waiting: () => !!h.reply, release: () => {
+        if (h.released) return;
+        h.released = true;
+        const at = holds.indexOf(h);
+        if (at >= 0) holds.splice(at, 1);
+        h.reply?.();
+      } };
+    },
     /** Ends every open stream and refuses new ones, until restoreStreams. */
     cutStreams: () => { cut = true; for (const s of streams) s.destroy(); },
     /** Answers every notice stream 502, as a proxy that cannot pass it does, until restoreStreams. Calls still work. */

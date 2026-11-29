@@ -1847,6 +1847,74 @@ for (const how of ['throw', 'reject'] as const) {
   });
 }
 
+test('API mode: crash while a read waits: only the replacement delivers and marks after seat release (#4942)', apiOnly, async () => {
+  const s = await throwingSeat('crash-read');
+  await s.sql`select cb.answer('1', 'Ship now')`;
+  const read = worker!.holdReply('inbox_ping'), report = worker!.holdReply('relay_exit');
+  const relay = s.start();
+  let next: ReturnType<typeof spawn> | undefined, nextRead: ReturnType<NonNullable<typeof worker>['holdReply']> | undefined;
+  const marks = () => worker!.seen.filter((fn) => /^(answer_delivered|ask_delivered|broadcast_seen)$/.test(fn)).length;
+  const before = marks();
+  try {
+    assert.ok(await until(read.waiting, 15_000), 'old relay is waiting for its inbox reply');
+    s.raise({ how: 'reject' });
+    assert.ok(await until(() => report.waiting() && lockHolder(s.pane) === 0, 10_000), relayLog(s.pane));
+    nextRead = worker!.holdReply('inbox_ping');
+    next = s.start();
+    assert.ok(await until(() => nextRead!.waiting() && lockHolder(s.pane) === next!.pid, 15_000), relayLog(s.pane));
+    assert.equal(relay.exitCode, null, 'the crashed relay is still waiting to report its exit');
+    read.release();
+    assert.ok(await until(() => /check stopped:/.test(relayLog(s.pane)) || s.inbox.got.length > 0 || marks() > before, 10_000), relayLog(s.pane));
+    assert.equal(s.inbox.got.length, 0, 'the old reply must not deliver after releasing its seat');
+    assert.equal(marks(), before, 'the old reply must not acknowledge anything');
+    assert.equal((await s.delivered()).status, 'answered');
+    nextRead.release();
+    assert.ok(await until(() => s.inbox.got.length > 0, 15_000), relayLog(s.pane));
+    for (let i = 0; i < 100 && (await s.delivered()).status !== 'delivered'; i++) await wait(100);
+    assert.equal((await s.delivered()).status, 'delivered', 'the replacement marks its own push');
+    assert.equal(s.inbox.got.length, 1, 'only the replacement pushes the answer');
+    const bridgeOwner = () => { try { return JSON.parse(fs.readFileSync(seatFiles(s.pane).bridge, 'utf8')).pid; } catch { return 0; } };
+    assert.ok(await until(() => bridgeOwner() === next!.pid, 10_000), 'the resumed old read must not start a bridge over its replacement');
+    report.release();
+    assert.equal(await Promise.race([exitOf(relay), wait(10_000).then(() => 'still running')]), 1);
+  } finally {
+    read.release(); nextRead?.release(); report.release();
+    relay.kill(); await exitOf(relay);
+    await s.end(next ?? relay);
+  }
+});
+
+test('API mode: crash while a mark waits: the seat stays owned until the in-flight mark settles (#4942)', apiOnly, async () => {
+  const s = await throwingSeat('crash-mark');
+  const mark = worker!.holdReply('answer_delivered'), report = worker!.holdReply('relay_exit');
+  const relay = s.start();
+  let next: ReturnType<typeof spawn> | undefined;
+  try {
+    await s.sql`select cb.answer('1', 'Ship now')`;
+    assert.ok(await until(mark.waiting, 15_000), 'the answer was pushed and its mark is in flight');
+    s.raise({ how: 'throw' });
+    assert.ok(await until(() => /crashed:/.test(relayLog(s.pane)), 10_000), relayLog(s.pane));
+    await wait(2500);
+    assert.equal(lockHolder(s.pane), relay.pid, 'do not release ownership with a mark still in flight');
+    assert.equal(report.waiting(), false, 'report the exit only after pending side effects settle');
+    next = s.start();
+    assert.equal(await Promise.race([exitOf(next), wait(10_000).then(() => 'still running')]), 0, 'a replacement cannot take the busy seat');
+    report.release();
+    mark.release();
+    assert.equal(await Promise.race([exitOf(relay), wait(10_000).then(() => 'still running')]), 1, relayLog(s.pane));
+    assert.equal(lockHolder(s.pane), 0);
+    next = s.start();
+    assert.ok(await until(() => lockHolder(s.pane) === next!.pid, 15_000), relayLog(s.pane));
+    await wait(1000);
+    assert.equal((await s.delivered()).status, 'delivered');
+    assert.equal(s.inbox.got.length, 1, 'the completed push is not repeated by the replacement');
+  } finally {
+    mark.release(); report.release();
+    relay.kill(); await exitOf(relay);
+    await s.end(next ?? relay);
+  }
+});
+
 test('an uncaught lost connection does not end the relay (#4942)', { timeout: 60_000 }, async () => {
   const s = await throwingSeat('lostconn');
   const relay = s.start();
