@@ -6,7 +6,6 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import { ADAPTERS, AGENT_KINDS, type AgentKind } from './agents/index.ts';
-import { OPENCODE2_TUI_FLAGS } from './agents/opencode2.ts';
 
 /** What a probe found: path null = not installed here; error = installed, but its help could not be read. */
 export type AgentProbe = (kind: AgentKind) => { path: string | null; version?: string; help?: string; error?: string };
@@ -35,8 +34,7 @@ export function launchFlags(kind: AgentKind, board: string, cwd: string): { flag
       const spec = ADAPTERS[kind].buildLaunch({ name: `doctor-${role}`, role, repo: 'main', agent: kind, model: SAMPLE[kind].model, effort: SAMPLE[kind].effort,
         board, cwd, env: { ...(SAMPLE[kind].env ?? {}) } });
       env = { ...env, ...(spec.env ?? {}) };
-      // opencode2's spec.args go to our PATH shim; the real opencode2 TUI gets OPENCODE2_TUI_FLAGS
-      if (kind === 'opencode2') { for (const f of OPENCODE2_TUI_FLAGS) flags.add(f); continue; }
+      if (ADAPTERS[kind].cliFlags) { for (const f of ADAPTERS[kind].cliFlags!) flags.add(f); continue; }
       spec.args.forEach((a, i) => {
         if (!FLAG.test(a)) return;
         flags.add(a.replace(/=.*$/s, ''));

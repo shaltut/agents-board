@@ -27,7 +27,7 @@ import { HANDLED_TOOLS } from '../../kit/guard/shim-codex.mjs';
 import { ASK_TOOLS, EDIT_TOOLS, READ_TOOLS, SHELL_TOOLS } from '../../kit/guard/shim-agy.mjs';
 import { isClaudeOnly } from './env.ts';
 import { readOpencodeEndpoint, writeOpencodeEndpoint } from './opencode.ts';
-import { opencode2FilesRefusal } from './opencode2.ts';
+import { opencode2FilesRefusal, opencode2SeatConfigRoot } from './opencode2.ts';
 
 const read = (f: string) => { try { return readFileSync(f, 'utf8'); } catch { return null; } };
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -138,7 +138,7 @@ function opencodePluginRefusal(env: NodeJS.ProcessEnv, home: string, platform: N
 /** The OpenCode 2.x plugin is the board's cb-guard-v2.js: it registers execute.before on tool.hook, writes its launch
  *  proof marker (CB_GUARD_MARKER / CB_GUARD_NONCE), and runs this board's shim-opencode.mjs (same bytes as kit/guard's,
  *  with its core.mjs). Also checks the seat's OpenCode config and plugin folders before any 2.x server starts (#4817). */
-function opencode2PluginRefusal(env: NodeJS.ProcessEnv, cwd: string, home: string, platform: NodeJS.Platform): string | null {
+function opencode2PluginRefusal(env: NodeJS.ProcessEnv, cwd: string, home: string, machine: string, pane: string, platform: NodeJS.Platform): string | null {
   const src = read(join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'plugins', 'cb-guard-v2.js'));
   if (src === null) return 'no cb-guard-v2 plugin in the OpenCode plugins folder: install the guard first';
   const win = platform === 'win32';
@@ -146,7 +146,10 @@ function opencode2PluginRefusal(env: NodeJS.ProcessEnv, cwd: string, home: strin
   const hooked = /tool\.hook\s*\(\s*["']execute\.before["']/.test(src) && /CB_GUARD_MARKER/.test(src) && /CB_GUARD_NONCE/.test(src);
   const ok = hooked && shims.some((f) => isAbs(f) && isFile(f) && sameAsKitGuard(f, 'shim-opencode.mjs'));
   if (!ok) return 'the OpenCode 2.x cb-guard-v2 plugin does not register execute.before with proof and this board\'s kit/guard/shim-opencode.mjs (the same bytes, with its core.mjs): reinstall the guard';
-  return opencode2FilesRefusal(cwd, { ...env, HOME: home, USERPROFILE: home }, undefined, platform);
+  // The seat runs on a board-made per-seat XDG_CONFIG_HOME (PR 263), so owner global cli.json/plugins never load in it
+  const seatHomeEnv = { ...env, HOME: home, USERPROFILE: home };
+  const seatCfgRoot = opencode2SeatConfigRoot(seatHomeEnv, machine, pane, win);
+  return opencode2FilesRefusal(cwd, { ...seatHomeEnv, XDG_CONFIG_HOME: seatCfgRoot }, undefined, platform);
 }
 
 /** The same folder (case-insensitive on Windows, where agy stores native paths). Exact, never a parent: whether agy's trust
@@ -185,7 +188,7 @@ export function seatRefusal(agent: string, machine: string, pane: string, env: N
     if (Object.keys(env).some((k) => /^OPENCODE_(?:SERVER_)?PASSWORD$/i.test(k) && env[k])) {
       return 'an OpenCode server password is already in the pane: only the 2.x server and TUI may hold it';
     }
-    return opencode2PluginRefusal(env, cwd, home, platform);
+    return opencode2PluginRefusal(env, cwd, home, machine, pane, platform);
   }
   return `no prestart rule for agent "${agent}"`;
 }

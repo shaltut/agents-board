@@ -229,10 +229,16 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   it. `--check` wants both. A shell call's `workdir` is judged as a `cd` to it before the command. A 2.x seat starts
   through `cli/agents/opencode2-launch.ts` (reached via the `kit/seat/opencode2-bin/` PATH shim under `herdr --kind
   opencode`) with a private `opencode2 serve --stdio` server carrying the pane's `CB_ROLE` and `CB_AGENT`, never 2.x's
-  shared background service. Before starting the server it checks that the `opencode2` version is in `OPENCODE2_ACCEPTED`
-  (`2.2.0`), drops `OPENCODE_CONFIG*`, and refuses any config or plugin folder that names a plugin besides built-ins and
-  the board's two guard files; after starting the server it waits for the guard's in-server proof marker and re-checks
-  the server's loaded plugin and config lists before creating a session or starting the TUI. Only the server and TUI
+  shared background service. Both server and TUI run on a board-made per-seat `XDG_CONFIG_HOME` outside any repo
+  (`~/.claude-board/opencode2-seats/<seatKey>`, cleaned up on exit) holding only a minimal `opencode.json`, a copy of
+  `cb-guard-v2.js`, and (if present) the owner's `AGENTS.md`, so the owner's global plugins, TUI plugins and `cli.json`
+  never load in a seat. Before starting the server it refuses nested launches (`CB_OPENCODE2_ACTIVE`), checks that the
+  `opencode2` version is in `OPENCODE2_ACCEPTED` (`2.2.0`), allow-lists `OPENCODE_*` env (`OPENCODE2_ENV_ALLOW`,
+  dropping `OPENCODE_CLI_CONFIG_CONTENT`, `OPENCODE_CONFIG*` and passwords), and refuses any seat, parent, home,
+  per-seat or machine config (`opencode.json[c]`, `cli.json[c]`, `tui.json[c]`) or plugin folder that names a plugin
+  besides built-ins and `cb-guard-v2.js`; after starting the server it waits for the guard's in-server proof marker and
+  re-checks the server's loaded plugin and config lists (`info.plugins` and legacy `info.plugin`) before creating a
+  session or starting the TUI. Only the server and TUI
   receive the server password (live testing on 2.2.0 Windows confirmed tool shells receive neither password variable).
   Known limits:
   - **Same-user `/proc` visibility (accepted limit):** on Linux, another process running as the same OS user could read

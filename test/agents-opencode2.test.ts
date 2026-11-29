@@ -6,7 +6,9 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { ADAPTERS, AGENT_KINDS, defaultModelFor, getAdapter } from '../cli/agents/index.ts';
 import { clearOpencodeEndpoint, writeOpencodeEndpoint, type FreellmRule } from '../cli/agents/opencode.ts';
-import { guardProven, makeOpencode2Adapter, opencode2Adapter, opencode2FilesRefusal, opencode2VersionRefusal } from '../cli/agents/opencode2.ts';
+import {
+  guardProven, makeOpencode2Adapter, opencode2Adapter, opencode2FilesRefusal, opencode2PluginRefusal, opencode2SeatConfigRoot, opencode2VersionRefusal,
+} from '../cli/agents/opencode2.ts';
 import type { LaunchInput, SeatHandle } from '../cli/agents/types.ts';
 
 // A made-up disk, so that nothing on this machine counts: files by path, and the folders that hold them. null: cannot be read
@@ -32,17 +34,24 @@ function disk(files: Record<string, string | null>) {
 }
 const ENV = { HOME: '/users/seat', USERPROFILE: '/users/seat', XDG_CONFIG_HOME: '/cfg', ProgramData: '/managed' };
 const check = (files: Record<string, string | null>) => opencode2FilesRefusal('/work/repo/seat', ENV, disk(files), 'win32');
-const BOARD = { '/cfg/opencode/plugins/cb-guard.js': 'x', '/cfg/opencode/plugins/cb-guard-v2.js': 'x' };
+const BOARD = { '/cfg/opencode/plugins/cb-guard-v2.js': 'x' };
 
-test('a seat with only the board\'s two plugin files and configs that list no plugin may start', () => {
+test('a seat with only the board\'s v2 plugin file and configs that list no plugin may start', () => {
   assert.equal(check({}), null);
   assert.equal(check({ ...BOARD, '/cfg/opencode/opencode.json': '{"providers":{}}', '/work/repo/opencode.jsonc': '// "plugins": ["in a comment"]\n{ "username": "http://x /* not a comment */", "plugins": [], }',
-    '/work/repo/seat/.opencode/opencode.json': '﻿{}', '/cfg/opencode/plugins/.DS_Store': 'x', '/cfg/opencode/AGENTS.md': 'x', '/work/repo/seat/plugins/a.js': 'not a place 2.x reads' }), null);
+    '/work/repo/seat/.opencode/opencode.json': '﻿{}', '/work/repo/seat/cli.json': '{}', '/work/repo/seat/tui.jsonc': '{}',
+    '/cfg/opencode/plugins/.DS_Store': 'x', '/cfg/opencode/AGENTS.md': 'x', '/work/repo/seat/plugins/a.js': 'not a place 2.x reads' }), null);
 });
 
-// every place 2.2.0 was seen to read (test/guard-opencode2-live.test.ts), plus the home and the machine's own folder
+// every place 2.2.0 was seen to read (test/guard-opencode2-live.test.ts), plus cli.json[c], tui.json[c], home and machine folders
 for (const [where, file, text] of [
   ['the seat folder\'s config', '/work/repo/seat/opencode.json', '{"plugins":["some-package"]}'],
+  ['the seat folder\'s cli.json', '/work/repo/seat/cli.json', '{"plugins":["some-package"]}'],
+  ['the seat folder\'s tui.jsonc', '/work/repo/seat/tui.jsonc', '{"plugin":["some-package"]}'],
+  ['the seat .opencode cli.jsonc', '/work/repo/seat/.opencode/cli.jsonc', '{"plugins":["some-package"]}'],
+  ['the seat config folder\'s cli.json', '/cfg/opencode/cli.json', '{"plugins":["some-package"]}'],
+  ['the seat config folder\'s tui.json', '/cfg/opencode/tui.json', '{"plugins":["some-package"]}'],
+  ['a 1.x cb-guard.js beside cb-guard-v2.js in the seat config folder', '/cfg/opencode/plugins/cb-guard.js', 'x'],
   ['a comment and trailing commas', '/work/repo/seat/.opencode/opencode.jsonc', '/* c */ {\n // c\n "plugins": [ "some-package", ],\n }'],
   ['a parent folder\'s config, under the older key', '/work/opencode.jsonc', '{"plugin":["some-package"]}'],
   ['a parent\'s .opencode config', '/work/repo/.opencode/opencode.json', '{"plugins":[{"package":"some-package"}]}'],
@@ -123,14 +132,23 @@ test('opencode2 adapter: registry, MCP gate, defaultModelFor', () => {
   assert.equal(getAdapter('opencode2', { env: { CB_MCP_GATE_OK: 'opencode2' } }), opencode2Adapter);
 });
 
-test('opencode2 buildLaunch: herdr kind opencode, PATH-shim args, no password, no OPENCODE_CONFIG*, no effort', () => {
-  const s = A2.buildLaunch(input2({ env: { ...input2().env, OPENCODE_CONFIG: '/bad.json', OPENCODE_CONFIG_DIR: '/bad', ANTHROPIC_API_KEY: 'k', CLAUDECODE: '1' } }));
+test('opencode2 buildLaunch: herdr kind opencode, PATH-shim args, no password, OPENCODE_* allow-list, no effort', () => {
+  const s = A2.buildLaunch(input2({ env: {
+    ...input2().env,
+    OPENCODE_CONFIG: '/bad.json', OPENCODE_CONFIG_DIR: '/bad', OPENCODE_CLI_CONFIG_CONTENT: '{"plugins":["x"]}',
+    OPENCODE_TUI_CUSTOM: '1', ANTHROPIC_API_KEY: 'k', CLAUDECODE: '1',
+  } }));
   assert.equal(s.kind, 'opencode');
   assert.deepEqual(s.args, ['C:/w/x', '--port', '41235', '--model', 'anthropic/claude-opus-5-5']);
   assert.deepEqual(s.prestart, { args: [] });
   assert.equal(s.env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT, '1');
   assert.equal(s.env.OPENCODE_DISABLE_AUTOUPDATE, '1');
-  assert.deepEqual(Object.keys(s.env).filter((k) => /^(OPENCODE_CONFIG|ANTHROPIC_|CLAUDECODE)/i.test(k)), []);
+  assert.deepEqual(
+    Object.keys(s.env).filter((k) => /^OPENCODE_/i.test(k)).sort(),
+    ['OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_DISABLE_CLAUDE_CODE_PROMPT'],
+    'only allow-listed OPENCODE_* names survive',
+  );
+  assert.deepEqual(Object.keys(s.env).filter((k) => /^(ANTHROPIC_|CLAUDECODE)/i.test(k)), []);
   assert.throws(() => A2.buildLaunch(input2({ model: '' })), /provider\/model/);
   assert.throws(() => A2.buildLaunch(input2({ model: 'opus' })), /provider\/model/);
   assert.throws(() => A2.buildLaunch(input2({ effort: 'high' })), /takes no effort/);
@@ -185,11 +203,17 @@ test('opencode2 deliver, isAlive and sessionId use /api/session/<id> and refuse 
   assert.equal(await makeOpencode2Adapter(fake([Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } })])).isAlive(seat2(p)), false);
 });
 
-test('opencode2 spec methods', () => {
+test('opencode2 spec methods, cliFlags (L4), legacy info.plugin (L2), and per-seat config root', () => {
   assert.equal(opencode2Adapter.guardInstallSpec('/board', 'win32').targetPath, '~/.config/opencode/plugins/cb-guard-v2.js');
   assert.equal(opencode2Adapter.guardInstallSpec('/board', 'win32').shimFile, '/board/kit/guard/shim-opencode.mjs');
+  assert.deepEqual(opencode2Adapter.cliFlags, ['--server', '--session', '--auto']);
   assert.match(opencode2Adapter.mcpGate ?? '', /opencode2 mcp list/);
   assert.deepEqual(opencode2Adapter.mcpOff('/board').args, []);
   assert.match(opencode2Adapter.trustSpec([], 'win32').dialogHint, /OpenCode 2\.x/);
   assert.equal(opencode2Adapter.userRulesFile('/h', {}), join('/h', '.config', 'opencode', 'AGENTS.md'));
+  // L2: post-boot backstop refuses legacy info.plugin too
+  const legacy = opencode2PluginRefusal([{ path: '/seat/opencode.json', info: { plugin: ['old-pkg'] } }], { data: [] }, ['/seat/plugins/cb-guard-v2.js'], false);
+  assert.match(legacy ?? '', /old-pkg.*\/seat\/opencode\.json/s);
+  const root = opencode2SeatConfigRoot({ HOME: '/users/seat', USERPROFILE: '/users/seat' }, 'box', 'w1:p2', false);
+  assert.match(root.replace(/\\/g, '/'), /^\/users\/seat\/\.claude-board\/opencode2-seats\/[0-9a-f]{12}$/);
 });

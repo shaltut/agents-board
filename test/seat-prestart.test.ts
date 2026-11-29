@@ -272,6 +272,13 @@ test('seatRefusal reads the guard files, never a substring: crafted Codex, agy a
   writeFileSync(join(w.ws, 'opencode.json'), '{"plugins":["some-package"]}');
   assert.match(oc2Refusal() ?? 'READY', /some-package.*opencode\.json/s);
   rmSync(join(w.ws, 'opencode.json'));
+  writeFileSync(join(w.ws, 'cli.json'), '{"plugins":["tui-pkg"]}');
+  assert.match(oc2Refusal() ?? 'READY', /tui-pkg.*cli\.json/s);
+  rmSync(join(w.ws, 'cli.json'));
+  // owner's global cli.json does not block a 2.x seat because the seat runs on its own per-seat XDG_CONFIG_HOME
+  writeFileSync(join(w.home, '.config', 'opencode', 'cli.json'), '{"plugins":["owner-tui"]}');
+  assert.equal(oc2Refusal(), null, 'owner global cli.json is ignored by per-seat XDG_CONFIG_HOME');
+  rmSync(join(w.home, '.config', 'opencode', 'cli.json'));
 });
 
 test('prestart for opencode2 (bash and pwsh): strips pane password, prepends PATH shim, sets machine/pane only on ready', (t) => {

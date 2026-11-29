@@ -2,6 +2,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { seatKey } from '../bridge.ts';
 import { checkedEffort } from './effort.ts';
 import { withNoPrompt } from './env.ts';
 import {
@@ -14,13 +15,21 @@ import type { AgentAdapter, LaunchInput, SeatHandle } from './types.ts';
 const shown = (v: unknown) => JSON.stringify(typeof v === 'string' ? v.replace(/\\/g, '/') : v ?? null).slice(0, 200);
 const listing = (found: string[]) => `${found.slice(0, 5).join('; ')}${found.length > 5 ? `; and ${found.length - 5} more` : ''}`;
 const comparable = (path: string, win32: boolean) => { const full = resolve(path).replace(/\\/g, '/'); return win32 ? full.toLowerCase() : full; };
-/** The files the board's guard installer puts in the config folder's plugins folder: the only plugins a seat may have. */
-const BOARD_PLUGINS = ['cb-guard.js', 'cb-guard-v2.js'];
-/** Where the guard's installer put them, for a server with this env. */
+/** The only plugin file a 2.x seat's own config folder holds: the board's v2 guard plugin (PR 263). */
+const BOARD_PLUGINS = ['cb-guard-v2.js'];
+/** The only OPENCODE_* env names a 2.x seat may inherit from its pane (PR 263): anything else
+ *  (OPENCODE_CLI_CONFIG_CONTENT, OPENCODE_CONFIG*, OPENCODE_PASSWORD, OPENCODE_SERVER_PASSWORD, future names) is dropped. */
+export const OPENCODE2_ENV_ALLOW: ReadonlySet<string> = new Set(['OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_DISABLE_CLAUDE_CODE_PROMPT']);
+/** Where the guard's installer put them, or where the seat's own config folder lives, for a server with this env. */
 export function opencode2Home(env: NodeJS.ProcessEnv, win32 = process.platform === 'win32') {
   const home = (win32 ? env.USERPROFILE : env.HOME) || homedir();
   const folder = join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode');
   return { home, folder, board: BOARD_PLUGINS.map((f) => join(folder, 'plugins', f)) };
+}
+/** Where the board makes each 2.x seat's isolated XDG_CONFIG_HOME (outside any repo, private to the user; fenced by #5004). */
+export function opencode2SeatConfigRoot(env: NodeJS.ProcessEnv, machine: string, pane: string, win32 = process.platform === 'win32'): string {
+  const home = (win32 ? env.USERPROFILE : env.HOME) || homedir();
+  return join(home, '.claude-board', 'opencode2-seats', seatKey(machine, pane));
 }
 
 /** How the check below reads the disk. null: not there. A throw: there, and it cannot be read. */
@@ -66,7 +75,7 @@ export function opencode2FilesFound(cwd: string, env: NodeJS.ProcessEnv, disk: C
     const key = `${plugins} ${comparable(folder, win32)}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    for (const file of ['opencode.json', 'opencode.jsonc'].map((f) => join(folder, f))) {
+    for (const file of ['opencode.json', 'opencode.jsonc', 'cli.json', 'cli.jsonc', 'tui.json', 'tui.jsonc'].map((f) => join(folder, f))) {
       let text: string | null;
       try { text = disk.text(file); } catch (e) { unreadable(file, e); continue; }
       if (text === null) continue;
@@ -126,10 +135,12 @@ export function opencode2PluginRefusal(config: unknown, plugins: unknown, ours: 
   if (!Array.isArray(config) || !Array.isArray(list)) return 'could not read which plugins and config files the server loaded';
   const allowed = new Set(ours.map((f) => comparable(f, win32)));
   const extra: string[] = [];
-  for (const file of config as { path?: unknown; info?: { plugins?: unknown } }[]) {
-    const listed = file?.info?.plugins;
-    if (listed === undefined) continue;
-    for (const entry of Array.isArray(listed) ? listed : [listed]) extra.push(`${shown(entry)} listed in ${shown(file.path)}`);
+  for (const file of config as { path?: unknown; info?: { plugins?: unknown; plugin?: unknown } }[]) {
+    for (const key of ['plugins', 'plugin'] as const) {
+      const listed = file?.info?.[key];
+      if (listed === undefined) continue;
+      for (const entry of Array.isArray(listed) ? listed : [listed]) extra.push(`${shown(entry)} listed in ${shown(file.path)}`);
+    }
   }
   for (const p of list as { id?: unknown; source?: { type?: unknown; path?: unknown; package?: unknown } }[]) {
     const source = p?.source;
@@ -177,7 +188,10 @@ export function makeOpencode2Adapter(f: Fetch = (u, i) => fetch(u, i), readEp: t
       if (Object.keys(raw).some((k) => /^OPENCODE_(?:SERVER_)?PASSWORD$/i.test(k))) {
         throw new Error('opencode2 launch refuses OPENCODE_PASSWORD / OPENCODE_SERVER_PASSWORD in its env: the launch env goes on herdr\'s argv; the launcher makes the password for the server and TUI only');
       }
-      const env = Object.fromEntries(Object.entries(raw).filter(([k]) => !/^OPENCODE_CONFIG/i.test(k)));
+      const env = Object.fromEntries(Object.entries(raw).filter(([k]) => {
+        const u = k.toUpperCase();
+        return !u.startsWith('OPENCODE_') || OPENCODE2_ENV_ALLOW.has(u);
+      }));
       return {
         kind: 'opencode',
         args: [cwd, '--port', String(port), '--model', model],
@@ -239,9 +253,10 @@ export function makeOpencode2Adapter(f: Fetch = (u, i) => fetch(u, i), readEp: t
 
     disableAskSpec: () => opencodeAdapter.disableAskSpec(),
 
-    mcpGate: 'no enabled "mcp" entry in the OpenCode config the seat loads on its machine (~/.config/opencode/opencode.json[c], ' +
-      "the repo's opencode.json[c]; check: opencode2 mcp list from the seat's folder lists none): " +
-      'OpenCode 2.x has no per-run MCP off flag (the launcher drops OPENCODE_CONFIG*)',
+    cliFlags: OPENCODE2_TUI_FLAGS,
+    mcpGate: 'no enabled "mcp" entry in the OpenCode config the seat loads on its machine (the seat runs on an isolated per-seat config folder, plus ' +
+      "any repo opencode.json[c]; check: opencode2 mcp list from the seat's folder lists none): " +
+      'OpenCode 2.x has no per-run MCP off flag (the launcher allow-lists OPENCODE_* env)',
     mcpOff() {
       return {
         args: [],

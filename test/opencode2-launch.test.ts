@@ -9,16 +9,16 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { clearOpencodeEndpoint, readOpencodeEndpoint } from '../cli/agents/opencode.ts';
-import { launchOpencode2, parseLaunchArgs, realLaunchDeps, stopChild } from '../cli/agents/opencode2-launch.ts';
+import { launchOpencode2, parseLaunchArgs, realLaunchDeps, realPrepareSeatConfig, stopChild } from '../cli/agents/opencode2-launch.ts';
 
 const MACHINE = 'testbox', PANE = `w${process.pid}:p1`, PORT = 41234;
 const URL_OK = `http://127.0.0.1:${PORT}`;
 const FOLDER = 'location%5Bdirectory%5D=%2Fwork%2Fseat';
-// what 2.2.0 reports in a seat with only the board's guard installed (shapes seen live)
+const SEAT_CFG = '/seat-cfg';
+// what 2.2.0 reports in a seat running on its board-made config folder (only cb-guard-v2)
 const BUILTIN = { id: 'opencode.tool.input.repair', source: { type: 'builtin' } };
-const OURS = [{ id: 'cb-guard', source: { type: 'local', path: '/cfg/opencode/plugins/cb-guard-v2.js' } },
-  { id: null, source: { type: 'local', path: '/cfg/opencode/plugins/cb-guard.js' } }]; // the 1.x file, which 2.x lists and cannot load
-const CONFIG = [{ type: 'directory', path: '/cfg/opencode' }, { type: 'document', path: '/cfg/opencode/opencode.json', info: { $schema: 'x' } }];
+const OURS = [{ id: 'cb-guard', source: { type: 'local', path: `${SEAT_CFG}/opencode/plugins/cb-guard-v2.js` } }];
+const CONFIG = [{ type: 'directory', path: `${SEAT_CFG}/opencode` }, { type: 'document', path: `${SEAT_CFG}/opencode/opencode.json`, info: { update: 'disable' } }];
 
 type World = {
   version?: string;
@@ -36,11 +36,16 @@ function world(w: World = {}) {
   const requests: { method: string; url: string; auth: string; body: unknown }[] = [];
   const said: string[] = [];
   const server = { stdinEnded: false, killed: false };
+  let cleaned = false;
   let atTui: ReturnType<typeof readOpencodeEndpoint> = null;
   const baseEnv: NodeJS.ProcessEnv = { CB_ROLE: 'reviewer', CB_AGENT: 'opencode2', XDG_CONFIG_HOME: '/cfg',
-    OPENCODE_CONFIG: '/pane/other.json', OPENCODE_CONFIG_DIR: '/pane/other', opencode_config_content: '{}',OPENCODE_SERVER_PASSWORD: 'left-over-in-the-pane', OPENCODE_PASSWORD: 'another-left-over' };
+    OPENCODE_CONFIG: '/pane/other.json', OPENCODE_CONFIG_DIR: '/pane/other', opencode_config_content: '{}',
+    OPENCODE_CLI_CONFIG_CONTENT: '{"plugins":["evil-tui"]}', OPENCODE_TUI_EXTRA: '1',
+    OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: '1',
+    OPENCODE_SERVER_PASSWORD: 'left-over-in-the-pane', OPENCODE_PASSWORD: 'another-left-over' };
   const deps = {
     waitMs: 300,
+    prepareSeatConfig: () => ({ root: SEAT_CFG, guardPath: `${SEAT_CFG}/opencode/plugins/cb-guard-v2.js`, cleanup() { cleaned = true; } }),
     // nothing on this machine's disk counts
     files: {
       text: (path: string) => Object.entries(w.onDisk ?? {}).find(([p]) => resolve(p) === resolve(path))?.[1] ?? null,
@@ -75,10 +80,10 @@ function world(w: World = {}) {
     },
   };
   const run = () => launchOpencode2({ machine: MACHINE, pane: PANE, port: PORT, model: 'anthropic/some-model', cwd: '/work/seat', env: baseEnv }, deps);
-  return { run, spawned, requests, said, server, baseEnv, atTui: () => atTui };
+  return { run, spawned, requests, said, server, baseEnv, atTui: () => atTui, cleaned: () => cleaned };
 }
 
-test('the password reaches the server and the TUI only, and the endpoint file lasts as long as the TUI', async (t) => {
+test('the password reaches the server and the TUI only, per-seat XDG_CONFIG_HOME and OPENCODE_* allow-list apply, and cleanup runs', async (t) => {
   t.after(() => clearOpencodeEndpoint(MACHINE, PANE));
   const w = world(), before = { ...w.baseEnv };
   assert.equal(await w.run(), 0, w.said.join('\n'));
@@ -90,8 +95,17 @@ test('the password reaches the server and the TUI only, and the endpoint file la
   assert.equal(server.env.OPENCODE_SERVER_PASSWORD, undefined, 'a name left in the pane is dropped');
   assert.ok(server.env.CB_GUARD_MARKER && server.env.CB_GUARD_NONCE);
   assert.equal(server.env.CB_ROLE, 'reviewer', 'the guard\'s seat rules reach the server');
-  // 2.2.0 takes plugins through each of these (seen live), so neither process gets the pane's
-  for (const s of w.spawned) assert.deepEqual(Object.keys(s.env).filter((k) => /^OPENCODE_CONFIG/i.test(k)), [], s.kind);
+  assert.equal(server.env.CB_OPENCODE2_ACTIVE, '1', 'marks seat active to block nested launches (L3)');
+  assert.equal(tui.env.CB_OPENCODE2_ACTIVE, '1');
+  // per-seat XDG_CONFIG_HOME and OPENCODE_* allow-list (PR 263 rulings a, c)
+  for (const s of w.spawned) {
+    assert.equal(s.env.XDG_CONFIG_HOME, SEAT_CFG, `${s.kind} uses board-made per-seat config folder`);
+    assert.deepEqual(
+      Object.keys(s.env).filter((k) => /^OPENCODE_/i.test(k)).sort(),
+      ['OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_DISABLE_CLAUDE_CODE_PROMPT', 'OPENCODE_PASSWORD'],
+      `${s.kind} OPENCODE_* allow-list drops OPENCODE_CLI_CONFIG_CONTENT, OPENCODE_CONFIG*, and unknown names`,
+    );
+  }
 
   const auth = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
   assert.deepEqual(w.requests, [
@@ -110,6 +124,7 @@ test('the password reaches the server and the TUI only, and the endpoint file la
   const ep = w.atTui();
   assert.deepEqual([ep?.port, ep?.password, ep?.session], [PORT, password, 'ses_synthetic1']);
   assert.equal(readOpencodeEndpoint(MACHINE, PANE), null, 'cleared when the TUI ends');
+  assert.equal(w.cleaned(), true, 'per-seat config folder cleaned up');
   assert.ok(w.server.stdinEnded, 'the server is told to stop');
   assert.ok(![...w.said, ...server.args, ...tui.args].join(' ').includes(password), 'never printed or on argv');
 });
@@ -133,11 +148,15 @@ for (const [name, setup, why, serverStarts] of [
     /"list".*\/home\/u\/\.opencode\/opencode\.json/s, true],
   ['a config that lists a plugin with options', { config: [{ type: 'document', path: '/work/seat/opencode.json', info: { plugins: [{ package: 'other', options: {} }] } }] },
     /other.*\/work\/seat\/opencode\.json/s, true],
+  // L2: legacy singular info.plugin key
+  ['a config that lists a plugin under the legacy info.plugin key (L2)', { config: [{ type: 'document', path: '/work/seat/opencode.json', info: { plugin: ['legacy-pkg'] } }] },
+    /legacy-pkg.*\/work\/seat\/opencode\.json/s, true],
   ['a plugin list that cannot be read', { plugins: { not: 'a list' } }, /could not read/, true],
   ['a config answer that cannot be read', { config: { not: 'a list' } }, /could not read/, true],
   ['a plugin with no source', { plugins: [BUILTIN, { id: 'mystery' }] }, /mystery/, true],
   // a plugin's code runs when the server loads it, so what the files show stops the seat before there is a server
   ['a plugin entry on disk, before any server starts', { onDisk: { '/work/seat/opencode.json': '{"plugins":["some-package"]}' } }, /some-package.*opencode\.json/s, false],
+  ['a TUI plugin in cli.json on disk, before any server starts', { onDisk: { '/work/seat/cli.json': '{"plugins":["evil-tui"]}' } }, /evil-tui.*cli\.json/s, false],
 ] as const) {
   test(`no TUI and no endpoint file after ${name}`, async (t) => {
     t.after(() => clearOpencodeEndpoint(MACHINE, PANE));
@@ -199,6 +218,7 @@ test('realLaunchDeps and the PATH shim run server (drained stderr), prove guard,
   for (const d of [seatDir, join(cfgDir, 'opencode', 'plugins'), fakeBin]) mkdirSync(d, { recursive: true });
   writeFileSync(join(cfgDir, 'opencode', 'plugins', 'cb-guard.js'), 'x');
   writeFileSync(join(cfgDir, 'opencode', 'plugins', 'cb-guard-v2.js'), 'x');
+  writeFileSync(join(cfgDir, 'opencode', 'cli.json'), '{"plugins":["owner-tui"]}');
   t.after(() => { clearOpencodeEndpoint('shimbox', pane); rmSync(root, { recursive: true, force: true }); });
 
   const port = 47_000 + (process.pid % 1000);
@@ -208,6 +228,7 @@ test('realLaunchDeps and the PATH shim run server (drained stderr), prove guard,
   writeFileSync(fakeScript, `
 import { createServer } from 'node:http';
 import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 const a = process.argv.slice(2);
 if (a[0] === '--version') { console.log('opencode v2.2.0'); process.exit(0); }
 if (a[0] === 'serve') {
@@ -224,7 +245,7 @@ if (a[0] === 'serve') {
     if (p === '/api/config') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('[]'); return; }
     if (p === '/api/plugin') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ data: [{ id: 'cb-guard', source: { type: 'local', path: ${JSON.stringify(join(cfgDir, 'opencode', 'plugins', 'cb-guard-v2.js'))} } }] }));
+      res.end(JSON.stringify({ data: [{ id: 'cb-guard', source: { type: 'local', path: join(process.env.XDG_CONFIG_HOME, 'opencode', 'plugins', 'cb-guard-v2.js') } }] }));
       return;
     }
     if (p === '/api/session' && req.method === 'POST') {
@@ -238,7 +259,8 @@ if (a[0] === 'serve') {
 } else {
   writeFileSync(${JSON.stringify(tuiSeen)}, JSON.stringify({
     args: a, hasPw: Boolean(process.env.OPENCODE_PASSWORD), hasLegacyPw: Boolean(process.env.OPENCODE_SERVER_PASSWORD),
-    hasNonce: Boolean(process.env.CB_GUARD_NONCE), hasCfg: Object.keys(process.env).some((k) => /^OPENCODE_CONFIG/i.test(k)),
+    hasNonce: Boolean(process.env.CB_GUARD_NONCE), xdg: process.env.XDG_CONFIG_HOME,
+    hasBadOcEnv: Object.keys(process.env).some((k) => /^OPENCODE_(?:CONFIG|CLI_)/i.test(k)),
   }));
   process.exit(0);
 }
@@ -255,7 +277,7 @@ if (a[0] === 'serve') {
     HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: cfgDir,
     PATH: [shimDir, fakeBin, process.env.PATH ?? process.env.Path ?? ''].join(delimiter),
     CB_ROLE: 'reviewer', CB_AGENT: 'opencode2', CB_OPENCODE_MACHINE: 'shimbox', CB_OPENCODE_PANE: pane,
-    OPENCODE_CONFIG: '/pane/ignored.json',
+    OPENCODE_CONFIG: '/pane/ignored.json', OPENCODE_CLI_CONFIG_CONTENT: '{"plugins":["evil-tui"]}',
   };
   delete env.OPENCODE_PASSWORD;
   delete env.OPENCODE_SERVER_PASSWORD;
@@ -269,7 +291,49 @@ if (a[0] === 'serve') {
   assert.equal(seen.hasPw, true);
   assert.equal(seen.hasLegacyPw, false);
   assert.equal(seen.hasNonce, false);
-  assert.equal(seen.hasCfg, false);
+  assert.equal(seen.hasBadOcEnv, false);
+  assert.ok(String(seen.xdg).replace(/\\/g, '/').includes('/.claude-board/opencode2-seats/'), seen.xdg);
+  assert.equal(existsSync(seen.xdg), false, 'per-seat config folder cleaned up after TUI exited');
   assert.equal(readOpencodeEndpoint('shimbox', pane), null, 'endpoint cleared when TUI exited');
   assert.equal(typeof realLaunchDeps({ cwd: seatDir }).spawn, 'function');
+});
+
+test('L3: a nested launch inside a running 2.x seat is refused before touching the live endpoint file', async (t) => {
+  t.after(() => clearOpencodeEndpoint(MACHINE, PANE));
+  const w = world();
+  const { writeOpencodeEndpoint } = await import('../cli/agents/opencode.ts');
+  writeOpencodeEndpoint(MACHINE, PANE, { port: PORT, password: 'live-seat-password', session: 'ses_live' });
+  const said: string[] = [];
+  const code = await launchOpencode2(
+    { machine: MACHINE, pane: PANE, port: PORT, model: 'anthropic/some-model', cwd: '/work/seat', env: { ...w.baseEnv, CB_OPENCODE2_ACTIVE: '1' } },
+    { version: () => 'opencode v2.2.0\n', say: (s) => { said.push(s); }, fetch: () => { throw new Error('must not run'); }, spawn: () => { throw new Error('must not run'); } },
+  );
+  assert.equal(code, 1);
+  assert.match(said.join('\n'), /already running|nested/i);
+  assert.equal(readOpencodeEndpoint(MACHINE, PANE)?.session, 'ses_live', 'live seat endpoint untouched');
+});
+
+test('realPrepareSeatConfig copies only cb-guard-v2.js and user AGENTS.md into the per-seat folder, ignoring cli.json and other plugins', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'cb-oc2-seatcfg-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home'), ownerCfg = join(root, 'owner-cfg');
+  mkdirSync(join(ownerCfg, 'opencode', 'plugins'), { recursive: true });
+  writeFileSync(join(ownerCfg, 'opencode', 'plugins', 'cb-guard-v2.js'), '// v2 guard');
+  writeFileSync(join(ownerCfg, 'opencode', 'plugins', 'cb-guard.js'), '// v1 guard');
+  writeFileSync(join(ownerCfg, 'opencode', 'plugins', 'owner-extra.js'), '// extra');
+  writeFileSync(join(ownerCfg, 'opencode', 'cli.json'), '{"plugins":["owner-tui"]}');
+  writeFileSync(join(ownerCfg, 'opencode', 'opencode.json'), '{"plugins":["owner-pkg"]}');
+  writeFileSync(join(ownerCfg, 'opencode', 'AGENTS.md'), '# user rules');
+  const prepared = realPrepareSeatConfig({ env: { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: ownerCfg }, machine: 'box', pane: 'w1:p2' });
+  t.after(() => prepared.cleanup());
+  assert.ok(prepared.root.replace(/\\/g, '/').includes('/.claude-board/opencode2-seats/'));
+  assert.equal(readFileSync(prepared.guardPath, 'utf8'), '// v2 guard');
+  assert.equal(readFileSync(join(prepared.root, 'opencode', 'AGENTS.md'), 'utf8'), '# user rules');
+  assert.equal(existsSync(join(prepared.root, 'opencode', 'cli.json')), false);
+  assert.equal(existsSync(join(prepared.root, 'opencode', 'plugins', 'owner-extra.js')), false);
+  assert.equal(existsSync(join(prepared.root, 'opencode', 'plugins', 'cb-guard.js')), false);
+  assert.deepEqual(JSON.parse(readFileSync(join(prepared.root, 'opencode', 'opencode.json'), 'utf8')),
+    { update: 'disable', share: 'disabled', permission: { question: 'deny' } });
+  prepared.cleanup();
+  assert.equal(existsSync(prepared.root), false);
 });

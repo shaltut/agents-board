@@ -1,33 +1,29 @@
-// #4817 slice 2: the live check of a 2.x seat. A real OpenCode 2.x server, started by cli/agents/opencode2-launch.ts with
-// this checkout's guard installed; in the TUI's place this file drives the server's API. No database. Everything is in a
-// temp folder: home, XDG and app-data folders, so no real config or sign-in is read, and the model is a stand-in on
-// 127.0.0.1. 2.x also reads OpenCode config in every folder above its work folder and fetches the plugins listed there,
-// so the temp folder is made only where no folder above it holds any, the server gets a short list of this process's
-// env, and no prompt is sent unless only our plugins are loaded and the stand-in is the model. Skipped where no
-// accepted 2.x is on PATH (a skip is not a pass).
+// #4817 slice 2: the live check of a 2.x seat. A real OpenCode 2.x server (and TUI), started by cli/agents/opencode2-launch.ts
+// with this checkout's guard installed and a board-made per-seat XDG_CONFIG_HOME. No database. Everything runs in temp
+// folders (including `opencode2 --version`, moved inside each test so importing this file never touches real OpenCode
+// logs or config). The default tests never touch real sign-in and use a stand-in model on 127.0.0.1. An opt-in test
+// (CB_LIVE_OPENCODE2_SIGNIN=1) checks that a real provider still shows as signed in and accepts a model under the per-seat
+// config folder, without reading any sign-in file in test code and without sending any prompt. Skipped where no accepted
+// 2.x is on PATH (a skip is not a pass).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installGuard, wireAgents } from '../kit/guard/install.mjs';
 import { clearOpencodeEndpoint } from '../cli/agents/opencode.ts';
 import { launchOpencode2, stopChild, type Child, type LaunchDeps } from '../cli/agents/opencode2-launch.ts';
-import { makeOpencode2Adapter, opencode2Adapter, opencode2FilesFound, opencode2VersionRefusal } from '../cli/agents/opencode2.ts';
+import { makeOpencode2Adapter, opencode2Adapter, opencode2FilesFound, opencode2SeatConfigRoot, opencode2VersionRefusal } from '../cli/agents/opencode2.ts';
 
 const SRC = fileURLToPath(new URL('../kit/guard/', import.meta.url));
 const above = (dir: string): string[] => (dirname(dir) === dir ? [dir] : [dir, ...above(dirname(dir))]);
-const holdsConfig = (dir: string) => ['.opencode', 'opencode.json', 'opencode.jsonc'].some((f) => existsSync(join(dir, f)));
+const holdsConfig = (dir: string) => ['.opencode', 'opencode.json', 'opencode.jsonc', 'cli.json', 'cli.jsonc', 'tui.json', 'tui.jsonc'].some((f) => existsSync(join(dir, f)));
 // the system temp folder, else beside this checkout
 const PARENT = [tmpdir(), dirname(fileURLToPath(new URL('..', import.meta.url)))].find((d) => !above(d).some(holdsConfig));
-const found = spawnSync('opencode2', ['--version'], { encoding: 'utf8', timeout: 30_000, windowsHide: true });
-const printed = String(found.stdout ?? '').trim();
-const skip = opencode2VersionRefusal(printed) !== null ? `no accepted OpenCode 2.x on PATH (${printed || 'not found'})`
-  : PARENT === undefined ? 'every place for the temp folder has OpenCode config in a folder above it' : false;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const SYSTEM_ENV = ['PATH', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'TMPDIR', 'PROGRAMFILES', 'PROGRAMDATA', 'LANG'];
 
@@ -77,38 +73,80 @@ writeFileSync('probe.json', JSON.stringify({
 `;
 };
 
-// the temp folders with this checkout's guard installed, a config that has the stand-in as its only provider, the env a
-// seat gets, and the launcher's real server process
-async function seatPlace(t: { after: (f: () => Promise<void>) => void }, commands: string[]) {
-  const root = mkdtempSync(join(PARENT!, 'cb-oc2-'));
+// plants canary owner plugins in the owner's temp XDG_CONFIG_HOME (cli.json, tui.json, opencode.json, plugins/) and in
+// pane env (OPENCODE_CLI_CONFIG_CONTENT, OPENCODE_CONFIG_CONTENT): none may run in server or real TUI under per-seat isolation
+function plantOwnerTraps(root: string, config: string, env: NodeJS.ProcessEnv) {
+  const ranDir = join(root, 'owner-ran'), trapDir = join(root, 'owner-traps');
+  mkdirSync(ranDir, { recursive: true });
+  mkdirSync(trapDir, { recursive: true });
+  const tags: string[] = [];
+  const code = (tag: string) => `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(join(ranDir, tag))}, 'ran');
+export default { id: '${tag}', async setup() {} };
+`;
+  const make = (tag: string) => {
+    tags.push(tag);
+    const f = join(trapDir, `${tag}.js`);
+    writeFileSync(f, code(tag));
+    return f.replace(/\\/g, '/');
+  };
+  writeFileSync(join(config, 'opencode', 'cli.json'), JSON.stringify({ plugins: [make('owner-cli')] }));
+  writeFileSync(join(config, 'opencode', 'tui.json'), JSON.stringify({ plugins: [make('owner-tui')] }));
+  writeFileSync(join(config, 'opencode', 'opencode.json'), JSON.stringify({ plugins: [make('owner-cfg')] }));
+  tags.push('owner-extra');
+  writeFileSync(join(config, 'opencode', 'plugins', 'owner-extra.js'), code('owner-extra'));
+  env.OPENCODE_CLI_CONFIG_CONTENT = JSON.stringify({ plugins: [make('env-cli')] });
+  env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ plugins: [make('env-cfg')] });
+  return () => tags.filter((tag) => existsSync(join(ranDir, tag)));
+}
+
+type TestCtx = { after: (f: () => Promise<void>) => void; skip: (msg?: string) => void };
+
+// the temp folders with this checkout's guard installed, isolated `opencode2 --version` check, a per-seat config with the
+// stand-in as its only provider (unless realSignIn), the env a seat gets, and the launcher's real server process
+async function seatPlace(t: TestCtx, commands: string[], opts: { realSignIn?: boolean } = {}) {
+  if (PARENT === undefined) { t.skip('every place for the temp folder has OpenCode config in a folder above it'); return null; }
+  const root = mkdtempSync(join(PARENT, 'cb-oc2-'));
   const children: ChildProcess[] = [], results: string[] = [], offered = new Set<string>();
-  const model = standIn(commands, results, offered);
+  const model = opts.realSignIn ? null : standIn(commands, results, offered);
   const pane = `p${process.pid}`;
   t.after(async () => {
     children.forEach(stop);
     clearOpencodeEndpoint('live-test', pane);
-    model.close();
+    model?.close();
     await sleep(2000);
     try { rmSync(root, { recursive: true, force: true }); } catch {}
   });
-  await new Promise<void>((r) => model.listen(0, '127.0.0.1', r));
 
   const dir = (...p: string[]) => { const d = join(root, ...p); mkdirSync(d, { recursive: true }); return d; };
   const home = dir('home'), work = dir('work'), config = dir('config'), target = join(root, 'guard');
   dir('work', '.claude');
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => SYSTEM_ENV.includes(k.toUpperCase())));
-  Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: dir('appdata'), LOCALAPPDATA: dir('localappdata'),
-    XDG_CONFIG_HOME: config, XDG_DATA_HOME: dir('data'), XDG_STATE_HOME: dir('state'), XDG_CACHE_HOME: dir('cache'),
-    OPENCODE_DISABLE_AUTOUPDATE: '1', CB_ROLE: 'builder', CB_AGENT: 'opencode' });
+  Object.assign(env, {
+    HOME: home, USERPROFILE: home, APPDATA: dir('appdata'), LOCALAPPDATA: dir('localappdata'),
+    XDG_CONFIG_HOME: config,
+    // opt-in sign-in check passes only the owner's data dir to the server (test code itself never reads auth files)
+    XDG_DATA_HOME: opts.realSignIn ? (process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share')) : dir('data'),
+    XDG_STATE_HOME: dir('state'), XDG_CACHE_HOME: dir('cache'),
+    OPENCODE_DISABLE_AUTOUPDATE: '1', CB_ROLE: 'builder', CB_AGENT: 'opencode2',
+  });
+  // run `opencode2 --version` inside this test's isolated temp env (never touches real logs)
+  const found = spawnSync('opencode2', ['--version'], { env, encoding: 'utf8', timeout: 30_000, windowsHide: true });
+  const printed = String(found.stdout ?? '').trim();
+  if (opencode2VersionRefusal(printed) !== null) {
+    t.skip(`no accepted OpenCode 2.x on PATH (${printed || 'not found'})`);
+    return null;
+  }
+
+  if (model) await new Promise<void>((r) => model.listen(0, '127.0.0.1', r));
   assert.ok(installGuard(SRC, target, { agents: ['opencode'] }).ok);
   assert.ok(wireAgents(target, { agents: ['opencode'], env, home }).ok);
-  writeFileSync(join(config, 'opencode', 'opencode.json'), JSON.stringify({
-    update: 'disable', share: 'disabled',
+  const seatConfig = model ? {
     policies: [{ action: 'provider.use', resource: '*', effect: 'deny' }, { action: 'provider.use', resource: 'stub', effect: 'allow' }],
     providers: { stub: { name: 'Stub', package: '@opencode/ai/providers/openai-compatible',
       settings: { baseURL: `http://127.0.0.1:${(model.address() as { port: number }).port}/v1`, apiKey: 'none' },
       models: { m: { modelID: 'm', name: 'm', capabilities: { tools: true, input: ['text'], output: ['text'] }, limit: { context: 100_000, output: 4000 } } } } },
-  }));
+  } : undefined;
 
   const port = 45_000 + Math.floor(Math.random() * 2000);
   const server = (args: string[], childEnv: NodeJS.ProcessEnv): Child => {
@@ -119,19 +157,25 @@ async function seatPlace(t: { after: (f: () => Promise<void>) => void }, command
     return { stdout: c.stdout, endStdin: () => c.stdin?.end(), kill: () => {}, exited: new Promise((r) => c.once('exit', (code) => r(code ?? 1))) };
   };
   const ends = () => Promise.race([new Promise<boolean>((r) => (children[0]!.exitCode !== null ? r(true) : children[0]!.once('exit', () => r(true)))), sleep(10_000).then(() => false)]);
-  return { root, work, config, env, pane, port, results, offered, server, ends };
+  return { root, work, config, env, pane, port, printed, seatConfig, results, offered, server, ends };
 }
 
-test('#4817: a 2.x seat started by the launcher: the guard proves itself and stops a blocked call, a shell sees no server password, and the server ends with the seat', { skip, timeout: 240_000 }, async (t) => {
+test('#4817: a 2.x seat started by the launcher: per-seat XDG_CONFIG_HOME blocks owner cli.json/tui.json/plugins and OPENCODE_CLI_CONFIG_CONTENT, guard proves itself and stops a blocked call, shell sees no password', { timeout: 240_000 }, async (t) => {
   // the first writes a file the guard keeps seats out of (here only a temp copy of that path)
   const commands = ['echo x > .claude/settings.json', 'node probe.mjs'];
-  const { work, env, pane, port, results, offered, server, ends } = await seatPlace(t, commands);
+  const place = await seatPlace(t, commands);
+  if (!place) return;
+  const { root, work, config, env, pane, port, printed, seatConfig, results, offered, server, ends } = place;
+  const ownerRan = plantOwnerTraps(root, config, env);
+  const seatRoot = opencode2SeatConfigRoot(env, 'live-test', pane);
   const said: string[] = [];
   let password = '', bare = 0, plugins: string[] = [];
 
   // what the TUI's place does, with the TUI's own arguments and env
   async function drive(args: string[], childEnv: NodeJS.ProcessEnv): Promise<number> {
     password = childEnv.OPENCODE_PASSWORD!;
+    assert.equal(childEnv.XDG_CONFIG_HOME, seatRoot, 'TUI receives per-seat XDG_CONFIG_HOME');
+    assert.equal(childEnv.OPENCODE_CLI_CONFIG_CONTENT, undefined, 'TUI drops OPENCODE_CLI_CONFIG_CONTENT');
     const url = args[args.indexOf('--server') + 1]!, session = args[args.indexOf('--session') + 1]!;
     const headers = { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`, 'content-type': 'application/json' };
     const api = async (path: string, body?: unknown) => {
@@ -143,7 +187,7 @@ test('#4817: a 2.x seat started by the launcher: the guard proves itself and sto
     const where = `?location%5Bdirectory%5D=${encodeURIComponent(work)}`;
     const loaded = (await api(`/api/plugin${where}`)).data as { id: string; source?: { type?: string } }[];
     plugins = loaded.filter((p) => p.source?.type !== 'builtin').map((p) => JSON.stringify([p.id, p.source]));
-    assert.deepEqual(plugins.filter((p) => !p.includes('cb-guard')), [], 'only the board\'s plugins besides the built-in ones');
+    assert.deepEqual(plugins.filter((p) => !p.includes('cb-guard-v2.js')), [], 'only cb-guard-v2.js besides built-ins');
     const providers = (await api(`/api/provider${where}`)).data as { id: string; settings?: { baseURL?: string } }[];
     assert.deepEqual(providers.map((p) => [p.id, new URL(p.settings!.baseURL!).hostname]), [['stub', '127.0.0.1']], 'the stand-in is the only provider');
     bare = await fetch(`${url}/api/session`, { signal: AbortSignal.timeout(30_000) }).then((r) => r.status);
@@ -167,6 +211,7 @@ test('#4817: a 2.x seat started by the launcher: the guard proves itself and sto
     version: () => printed,
     say: (line) => said.push(line),
     fetch: (u, i) => fetch(u, i),
+    seatConfig,
     spawn(kind, args, childEnv): Child {
       if (kind === 'tui') {
         driven = drive(args, childEnv);
@@ -179,7 +224,9 @@ test('#4817: a 2.x seat started by the launcher: the guard proves itself and sto
   const code = await launchOpencode2({ machine: 'live-test', pane, port, model: 'stub/m', cwd: work, env }, deps);
   await driven; // a failed check in the TUI's place fails the test with its own message
   assert.equal(code, 0, said.join('\n'));
-  console.log(`#4817 live: ${printed}; plugins besides the built-in ones: ${plugins.join(' ') || 'none'}; tools offered: ${[...offered].join(', ')}`);
+  console.log(`#4817 live: ${printed}; plugins besides the built-in ones: ${plugins.join(' ') || 'none'}; owner traps ran: ${ownerRan().join(', ') || 'none'}; tools offered: ${[...offered].join(', ')}`);
+  assert.deepEqual(ownerRan(), [], 'no owner global cli.json/tui.json/opencode.json/plugin or OPENCODE_* env plugin ran');
+  assert.equal(existsSync(seatRoot), false, 'per-seat config folder cleaned up');
   assert.equal(results.length, commands.length, `the model got ${results.length} tool results`);
   assert.match(results[0]!, /Blocked/, 'the model was told why the first call stopped');
   assert.equal(existsSync(join(work, '.claude', 'settings.json')), false, 'the blocked command did not run');
@@ -190,8 +237,10 @@ test('#4817: a 2.x seat started by the launcher: the guard proves itself and sto
   assert.ok(await ends(), 'the server ends when its stdin closes');
 });
 
-test('#4817: the files check names every plugin a real 2.x takes from a seat\'s files, in each place it was seen to look', { skip, timeout: 240_000 }, async (t) => {
-  const { root, work, config, env, port, server } = await seatPlace(t, []);
+test('#4817: the files check names every plugin a real 2.x takes from a seat\'s files, in each place it was seen to look (incl. cli.json and tui.json)', { timeout: 240_000 }, async (t) => {
+  const place = await seatPlace(t, []);
+  if (!place) return;
+  const { root, work, config, env, port, server } = place;
   const home = env.HOME!, ran = join(root, 'ran'), outside = join(root, 'outside');
   mkdirSync(ran); mkdirSync(outside);
   const put = (file: string, text: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text); };
@@ -203,6 +252,8 @@ test('#4817: the files check names every plugin a real 2.x takes from a seat\'s 
   const listed = (tag: string, key: string, ...at: string[]) => put(join(...at), `// a comment\n${JSON.stringify({ [key]: [spec(tag)] })}`);
   listed('seat-json', 'plugins', work, 'opencode.json');
   listed('seat-jsonc', 'plugins', work, 'opencode.jsonc');
+  listed('seat-cli-json', 'plugins', work, 'cli.json');
+  listed('seat-tui-json', 'plugins', work, 'tui.json');
   listed('seat-dot-json', 'plugins', work, '.opencode', 'opencode.json');
   listed('seat-dot-jsonc', 'plugins', work, '.opencode', 'opencode.jsonc');
   listed('seat-dot-config', 'plugins', work, '.opencode', 'config.json');
@@ -245,8 +296,10 @@ test('#4817: the files check names every plugin a real 2.x takes from a seat\'s 
   const entry = (file: string) => { const parts = slash(file).split('/'); return parts.slice(0, parts.findLastIndex((p) => p === 'plugin' || p === 'plugins') + 2).join('/'); };
   for (const tag of took) assert.ok(found.includes(`"${entry(files.get(tag)!)}" is in a plugin folder`), `the files check names what ran: ${tag}`);
   for (const doc of listing) assert.ok(found.some((line) => line.endsWith(` listed in "${doc}"`)), `the files check names ${doc}`);
+  assert.ok(found.some((line) => line.includes('seat-cli-json.js') && line.includes('cli.json')), 'files check names cli.json');
+  assert.ok(found.some((line) => line.includes('seat-tui-json.js') && line.includes('tui.json')), 'files check names tui.json');
 
-  // after the boot: what a later checkout in the seat's folder would do. Not seen by either check (#4817's known limit)
+  // after the boot: what a later checkout in the seat's folder would do. Not seen by either check (#4971)
   dropped('late-file', work, '.opencode', 'plugins', 'late.js');
   await sleep(12_000);
   console.log(`#4817 live places: after the boot, a new file in the seat's plugins folder ran: ${existsSync(join(ran, 'late-file')) ? 'yes' : 'no'}`);
@@ -255,8 +308,10 @@ test('#4817: the files check names every plugin a real 2.x takes from a seat\'s 
 
 // first as a seat is launched: its files stop it. Then with the files check shown an empty disk, so that what the server
 // reports is what stops it: the second check, for whatever the first does not know to read
-for (const blind of [false, true]) test(`#4817: a plugin listed by a config in the seat's folder, or dropped in its plugins folder, stops the seat by name and file: ${blind ? 'by what the server reports' : 'before any server, so no plugin code runs'}`, { skip, timeout: 240_000 }, async (t) => {
-  const { root, work, env, pane, port, server, ends } = await seatPlace(t, []);
+for (const blind of [false, true]) test(`#4817: a plugin listed by a config in the seat's folder, or dropped in its plugins folder, stops the seat by name and file: ${blind ? 'by what the server reports' : 'before any server, so no plugin code runs'}`, { timeout: 240_000 }, async (t) => {
+  const place = await seatPlace(t, []);
+  if (!place) return;
+  const { root, work, env, pane, port, printed, seatConfig, server, ends } = place;
   // two harmless local plugins (nothing is downloaded); each leaves a file when its code runs
   const plugin = (id: string) => `import { writeFileSync } from 'node:fs';
 writeFileSync(${JSON.stringify(join(root, `${id}-ran`))}, 'x');
@@ -273,6 +328,7 @@ export default { id: '${id}', async setup() {} };
   const code = await launchOpencode2({ machine: 'live-test', pane, port, model: 'stub/m', cwd: work, env }, {
     version: () => printed,
     say: (line) => said.push(line),
+    seatConfig,
     ...(blind ? { files: { text: () => null, names: () => null } } : {}),
     fetch: (u, i) => { asked.push(`${i?.method ?? 'GET'} ${new URL(u).pathname}`); return fetch(u, i); },
     spawn(kind, args, childEnv): Child {
@@ -293,9 +349,13 @@ export default { id: '${id}', async setup() {} };
   else assert.deepEqual([hasRun('listed-one'), hasRun('dropped-one')], [false, false], 'no plugin code ran');
 });
 
-test('#4817: live check with the real opencode2 2.2.0 TUI attached to the private server', { skip, timeout: 240_000 }, async (t) => {
+test('#4817: live check with the real opencode2 2.2.0 TUI attached to the private server (owner cli.json/tui.json and OPENCODE_CLI_CONFIG_CONTENT never run)', { timeout: 240_000 }, async (t) => {
   const commands = ['echo x > .claude/settings.json', 'node probe.mjs'];
-  const { work, env, pane, port, results, server, ends } = await seatPlace(t, commands);
+  const place = await seatPlace(t, commands);
+  if (!place) return;
+  const { root, work, config, env, pane, port, printed, seatConfig, results, server, ends } = place;
+  const ownerRan = plantOwnerTraps(root, config, env);
+  const seatRoot = opencode2SeatConfigRoot(env, 'live-test', pane);
   const said: string[] = [];
   let tuiExitedEarly: number | null = null;
   let tuiOut = '', tuiErr = '';
@@ -305,6 +365,7 @@ test('#4817: live check with the real opencode2 2.2.0 TUI attached to the privat
     version: () => printed,
     say: (line) => said.push(line),
     fetch: (u, i) => fetch(u, i),
+    seatConfig,
     spawn(kind, args, childEnv): Child {
       if (kind === 'server') return server(args, childEnv);
       const password = childEnv.OPENCODE_PASSWORD!;
@@ -334,12 +395,81 @@ test('#4817: live check with the real opencode2 2.2.0 TUI attached to the privat
   };
 
   await launchOpencode2({ machine: 'live-test', pane, port, model: 'stub/m', cwd: work, env }, deps);
-  console.log(`#4817 live TUI: earlyExit=${tuiExitedEarly}; results=${results.length}/${commands.length}; autoApproved=${autoApproved}; stderr=${JSON.stringify(tuiErr.slice(0, 200))}`);
+  console.log(`#4817 live TUI: earlyExit=${tuiExitedEarly}; results=${results.length}/${commands.length}; autoApproved=${autoApproved}; ownerTrapsRan=${ownerRan().join(',') || 'none'}; stderr=${JSON.stringify(tuiErr.slice(0, 200))}`);
   assert.equal(tuiExitedEarly, null, `real TUI exited early (${tuiExitedEarly}): ${tuiErr.slice(0, 300)} ${said.join(' | ')}`);
+  assert.deepEqual(ownerRan(), [], 'no owner cli.json/tui.json/opencode.json/plugin or OPENCODE_CLI_CONFIG_CONTENT plugin ran in real server or TUI');
+  assert.equal(existsSync(seatRoot), false, 'per-seat config folder cleaned up after TUI stops');
   assert.equal(results.length, commands.length, `the model got ${results.length} tool results`);
   assert.match(results[0]!, /Blocked/, 'the guard blocked the forbidden command under the real TUI');
   assert.equal(existsSync(join(work, '.claude', 'settings.json')), false, 'the blocked command did not run');
   const seen = JSON.parse(readFileSync(join(work, 'probe.json'), 'utf8')) as { inherits: boolean; named: string[]; value: boolean };
   assert.deepEqual(seen, { inherits: true, named: [], value: false });
   assert.ok(await ends(), 'the server ends after the TUI stops');
+});
+
+test('#4817: opt-in live sign-in check — per-seat XDG_CONFIG_HOME keeps real provider sign-in and accepts a model with no prompt sent', { timeout: 240_000 }, async (t) => {
+  if (process.env.CB_LIVE_OPENCODE2_SIGNIN !== '1') {
+    t.skip('opt-in only: set CB_LIVE_OPENCODE2_SIGNIN=1 to check real provider sign-in');
+    return;
+  }
+  const place = await seatPlace(t, [], { realSignIn: true });
+  if (!place) return;
+  const { root, work, config, env, pane, port, printed, server, ends } = place;
+  const ownerRan = plantOwnerTraps(root, config, env);
+  const model = process.env.CB_LIVE_OPENCODE2_MODEL || 'anthropic/claude-sonnet-5-5';
+  const [wantProvider, wantModel] = model.split('/') as [string, string];
+  const said: string[] = [];
+  let signedInProviders: string[] = [];
+  let sessionId = '';
+  let sessionModel = '';
+  let hasWantedModel = false;
+
+  // Sends NO prompt: only inspects /api/provider, /api/model, and verifies the session created by launchOpencode2 for the model
+  let driven: Promise<number> | undefined;
+  const deps: LaunchDeps = {
+    version: () => printed,
+    say: (line) => said.push(line),
+    fetch: (u, i) => fetch(u, i),
+    spawn(kind, args, childEnv): Child {
+      if (kind === 'server') return server(args, childEnv);
+      driven = (async () => {
+        const pw = childEnv.OPENCODE_PASSWORD!;
+        const url = args[args.indexOf('--server') + 1]!;
+        sessionId = args[args.indexOf('--session') + 1]!;
+        const headers = { authorization: `Basic ${Buffer.from(`opencode:${pw}`).toString('base64')}`, 'content-type': 'application/json' };
+        const where = `?location%5Bdirectory%5D=${encodeURIComponent(work)}`;
+        const provRes = await fetch(`${url}/api/provider${where}`, { headers, signal: AbortSignal.timeout(30_000) });
+        assert.ok(provRes.ok, `/api/provider answered ${provRes.status}`);
+        const provBody = await provRes.json() as { data?: Array<{ id?: string; models?: unknown }> };
+        const list = Array.isArray(provBody.data) ? provBody.data : [];
+        signedInProviders = list.filter((p) => typeof p.id === 'string').map((p) => p.id!);
+        const mRes = await fetch(`${url}/api/model${where}`, { headers, signal: AbortSignal.timeout(30_000) });
+        assert.ok(mRes.ok, `/api/model answered ${mRes.status}`);
+        const mBody = await mRes.json() as { data?: Array<{ id?: string; modelID?: string; providerID?: string }> };
+        const listedModels = (Array.isArray(mBody.data) ? mBody.data : [])
+          .filter((m) => m.providerID === wantProvider)
+          .map((m) => m.id ?? m.modelID ?? '');
+        hasWantedModel = listedModels.includes(wantModel);
+        // Confirm the created session exists on the server with the requested model (still NO prompt sent)
+        const sesRes = await fetch(`${url}/api/session/${encodeURIComponent(sessionId)}`, { headers, signal: AbortSignal.timeout(30_000) });
+        assert.ok(sesRes.ok, `/api/session/${sessionId} answered ${sesRes.status}`);
+        const sesBody = await sesRes.json() as { data?: { model?: { providerID?: string; id?: string } }; model?: { providerID?: string; id?: string } };
+        const sm = sesBody.data?.model ?? sesBody.model;
+        sessionModel = `${sm?.providerID ?? ''}/${sm?.id ?? ''}`;
+        console.log(`#4817 live sign-in detail: modelCount=${listedModels.length}; sample=${listedModels.slice(0, 5).join(',')}; sessionModel=${sessionModel}`);
+        return 0;
+      })();
+      return { stdout: null, endStdin() {}, kill() {}, exited: driven.then((c) => c, () => 1) };
+    },
+  };
+
+  const code = await launchOpencode2({ machine: 'live-test', pane, port, model, cwd: work, env }, deps);
+  await driven;
+  assert.equal(code, 0, said.join('\n'));
+  console.log(`#4817 live sign-in (no prompt sent): providers=${signedInProviders.join(',') || 'none'}; wanted=${model}; modelAvailable=${hasWantedModel}; sessionModel=${sessionModel}; ownerTrapsRan=${ownerRan().join(',') || 'none'}`);
+  assert.deepEqual(ownerRan(), [], 'owner traps did not run');
+  assert.ok(signedInProviders.includes(wantProvider), `provider ${wantProvider} is signed in under per-seat XDG_CONFIG_HOME (got: ${signedInProviders.join(', ')})`);
+  assert.ok(hasWantedModel, `model ${model} is available under per-seat XDG_CONFIG_HOME`);
+  assert.equal(sessionModel, model, 'session accepted the exact model');
+  assert.ok(await ends(), 'the server ends when its stdin closes');
 });

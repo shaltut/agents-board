@@ -5,16 +5,21 @@
 // guard plugin, inside that server, left this launch's proof. Every failure stops the server and starts no TUI.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { seatKey } from '../bridge.ts';
 import { findOnPath } from '../agent-flags.ts';
-import { guardProven, opencode2FilesRefusal, opencode2Home, opencode2PluginRefusal, opencode2VersionRefusal, type ConfigDisk } from './opencode2.ts';
+import {
+  guardProven, OPENCODE2_ENV_ALLOW, opencode2FilesRefusal, opencode2Home, opencode2PluginRefusal,
+  opencode2SeatConfigRoot, opencode2VersionRefusal, type ConfigDisk,
+} from './opencode2.ts';
 import { clearOpencodeEndpoint, normalizeAbs, OPENCODE_MODEL, validPort, writeOpencodeEndpoint } from './opencode.ts';
 
 export type Child = { stdout: NodeJS.ReadableStream | null; endStdin(): void; kill(): void; exited: Promise<number> };
+export type PreparedSeatConfig = { root: string; guardPath: string; cleanup(): void };
+export type SeatConfigInput = { env: NodeJS.ProcessEnv; machine: string; pane: string; seatConfig?: Record<string, unknown> };
 export type LaunchDeps = {
   /** What `opencode2 --version` prints. */
   version(): string;
@@ -25,13 +30,49 @@ export type LaunchDeps = {
   waitMs?: number;
   /** How the seat's OpenCode files are read; the real disk unless a test gives its own. */
   files?: ConfigDisk;
+  /** Prepares the per-seat XDG_CONFIG_HOME folder; realPrepareSeatConfig unless a test gives its own. */
+  prepareSeatConfig?: (input: SeatConfigInput) => PreparedSeatConfig;
+  /** Extra fields merged into the per-seat opencode.json (e.g. a local stand-in provider in tests). */
+  seatConfig?: Record<string, unknown>;
 };
 export type LaunchOptions = { machine: string; pane: string; port: number; model: string; cwd: string; env: NodeJS.ProcessEnv };
 
-// never taken from the pane: this launch's own values only (Windows reads env names in any case). Nor any
-// OPENCODE_CONFIG*: 2.2.0 takes plugins through a file, a folder or text named there (seen live)
-const OWN_NAMES = new Set(['OPENCODE_PASSWORD', 'OPENCODE_SERVER_PASSWORD', 'CB_GUARD_MARKER', 'CB_GUARD_NONCE', 'CB_OPENCODE_MACHINE', 'CB_OPENCODE_PANE']);
+// never taken from the pane: this launch's own values only (Windows reads env names in any case). Any OPENCODE_* not in
+// OPENCODE2_ENV_ALLOW is dropped too (PR 263: stops OPENCODE_CLI_CONFIG_CONTENT, OPENCODE_CONFIG*, and future names)
+const OWN_NAMES = new Set([
+  'OPENCODE_PASSWORD', 'OPENCODE_SERVER_PASSWORD', 'CB_GUARD_MARKER', 'CB_GUARD_NONCE',
+  'CB_OPENCODE_MACHINE', 'CB_OPENCODE_PANE', 'CB_OPENCODE2_ACTIVE', 'XDG_CONFIG_HOME',
+]);
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** Creates an isolated per-seat XDG_CONFIG_HOME outside any repo (~/.claude-board/opencode2-seats/<seatKey>) holding only
+ *  the board's minimal opencode.json, a copy of cb-guard-v2.js, and (if present) the user's AGENTS.md. The owner's global
+ *  plugins, cli.json and tui.json never enter the seat's config folder (PR 263 ruling a). */
+export function realPrepareSeatConfig(input: SeatConfigInput, win32 = process.platform === 'win32'): PreparedSeatConfig {
+  const ownerFolder = opencode2Home(input.env, win32).folder;
+  let guardSrc: string;
+  try { guardSrc = readFileSync(join(ownerFolder, 'plugins', 'cb-guard-v2.js'), 'utf8'); }
+  catch { throw new Error('no cb-guard-v2 plugin in the OpenCode plugins folder: install the guard first'); }
+  const root = opencode2SeatConfigRoot(input.env, input.machine, input.pane, win32);
+  mkdirSync(dirname(root), { recursive: true, mode: 0o700 });
+  rmSync(root, { recursive: true, force: true });
+  const ocDir = join(root, 'opencode');
+  const pluginsDir = join(ocDir, 'plugins');
+  mkdirSync(root, { mode: 0o700 });
+  mkdirSync(ocDir, { mode: 0o700 });
+  mkdirSync(pluginsDir, { mode: 0o700 });
+  const guardPath = join(pluginsDir, 'cb-guard-v2.js');
+  writeFileSync(guardPath, guardSrc, { mode: 0o600 });
+  const baseCfg = { update: 'disable', share: 'disabled', permission: { question: 'deny' }, ...(input.seatConfig ?? {}) };
+  writeFileSync(join(ocDir, 'opencode.json'), JSON.stringify(baseCfg, null, 2) + '\n', { mode: 0o600 });
+  try {
+    const userRules = readFileSync(join(ownerFolder, 'AGENTS.md'), 'utf8');
+    writeFileSync(join(ocDir, 'AGENTS.md'), userRules, { mode: 0o600 });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+  }
+  return { root, guardPath, cleanup: () => { try { rmSync(root, { recursive: true, force: true }); } catch {} } };
+}
 
 /** The first line the server prints, or null when it ends or says nothing in time. Reading goes on after it: a full pipe
  *  would stall the server. */
@@ -55,66 +96,86 @@ function firstLine(child: Child, ms: number): Promise<string | null> {
 export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promise<number> {
   const waitMs = deps.waitMs ?? 30_000;
   const refuse = (why: string) => { deps.say(`cb: this OpenCode 2.x seat did not start: ${why}`); return 1; };
+  // L3: refuse a nested launch inside a running 2.x seat before touching its live endpoint file or marker
+  if (Object.entries(o.env).some(([k, v]) => k.toUpperCase() === 'CB_OPENCODE2_ACTIVE' && v)) {
+    return refuse('a 2.x seat is already running in this pane (nested launch refused)');
+  }
   const version = opencode2VersionRefusal(deps.version());
   if (version) return refuse(version);
 
-  const env = Object.fromEntries(Object.entries(o.env).filter(([k]) => !OWN_NAMES.has(k.toUpperCase()) && !/^OPENCODE_CONFIG/i.test(k)));
-  // before there is a server: a plugin's code runs as soon as one loads it
-  const files = opencode2FilesRefusal(o.cwd, env, deps.files);
-  if (files) return refuse(files);
-  const password = randomBytes(24).toString('base64url'), nonce = randomBytes(16).toString('base64url');
-  const marker = join(tmpdir(), `cb-seat-${seatKey(o.machine, o.pane)}.opencode2-proof.json`);
-  const url = `http://127.0.0.1:${o.port}`;
-  rmSync(marker, { force: true });
-  clearOpencodeEndpoint(o.machine, o.pane);
-  const server = deps.spawn('server', ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', String(o.port)],
-    { ...env, OPENCODE_PASSWORD: password, CB_GUARD_MARKER: marker, CB_GUARD_NONCE: nonce });
+  const env = Object.fromEntries(Object.entries(o.env).filter(([k]) => {
+    const u = k.toUpperCase();
+    return !OWN_NAMES.has(u) && (!u.startsWith('OPENCODE_') || OPENCODE2_ENV_ALLOW.has(u));
+  }));
+  let seatCfg: PreparedSeatConfig;
   try {
-    const line = await firstLine(server, waitMs);
-    if (line === null) return refuse(`the server ended before saying where it listens, or said nothing within ${Math.ceil(waitMs / 1000)} s`);
-    let listens: unknown;
-    try { listens = JSON.parse(line)?.url; } catch {}
-    // the line itself is never shown: the server's other mode prints a password
-    if (listens !== url && listens !== `${url}/`) return refuse(`the server did not say it listens on ${url}`);
-
-    const api = (path: string, init: RequestInit = {}) => deps.fetch(`${url}${path}`, {
-      ...init, redirect: 'error', signal: AbortSignal.timeout(waitMs),
-      headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`, 'content-type': 'application/json' },
+    seatCfg = (deps.prepareSeatConfig ?? realPrepareSeatConfig)({
+      env: o.env, machine: o.machine, pane: o.pane, seatConfig: deps.seatConfig,
     });
-    // asking about the seat's folder is what makes the server load its plugins (2.2.0, seen live); creating a session
-    // does not. So the guard proves itself first, and no session exists before that
-    const folder = await api(`/api/location?location%5Bdirectory%5D=${encodeURIComponent(o.cwd)}`);
-    if (!folder.ok) return refuse(`asking about the seat's folder answered ${folder.status}`);
-    for (const until = Date.now() + waitMs; !guardProven(marker, nonce);) {
-      if (Date.now() >= until) return refuse('the guard did not prove itself from inside the server (no marker with this launch\'s nonce): run node kit/guard/install.mjs --check --agents opencode');
-      await new Promise((r) => setTimeout(r, 100));
-    }
-
-    const ask = async (path: string) => {
-      const r = await api(`${path}?location%5Bdirectory%5D=${encodeURIComponent(o.cwd)}`);
-      return r.ok ? await r.json().catch(() => null) as unknown : null;
-    };
-    const others = opencode2PluginRefusal(await ask('/api/config'), await ask('/api/plugin'), opencode2Home(o.env).board);
-    if (others) return refuse(others);
-
-    // a session for the TUI to show and the relay to send to
-    const slash = o.model.indexOf('/');
-    if (slash <= 0 || slash === o.model.length - 1) return refuse(`model must be provider/model (got ${JSON.stringify(o.model)})`);
-    const answer = await api('/api/session', { method: 'POST',
-      body: JSON.stringify({ location: { directory: o.cwd }, model: { providerID: o.model.slice(0, slash), id: o.model.slice(slash + 1) } }) });
-    if (!answer.ok) return refuse(`creating the session answered ${answer.status}`);
-    const body = await answer.json() as { id?: unknown; data?: { id?: unknown } } | null;
-    const session = body?.data?.id ?? body?.id;
-    if (typeof session !== 'string' || !SESSION_ID.test(session)) return refuse('creating the session returned no session id');
-    writeOpencodeEndpoint(o.machine, o.pane, { port: o.port, password, session });
-    return await deps.spawn('tui', ['--server', url, '--session', session, '--auto'], { ...env, OPENCODE_PASSWORD: password }).exited;
   } catch (e) {
     return refuse((e as Error).message);
-  } finally {
-    clearOpencodeEndpoint(o.machine, o.pane);
+  }
+  try {
+    const seatEnv: NodeJS.ProcessEnv = { ...env, XDG_CONFIG_HOME: seatCfg.root, CB_OPENCODE2_ACTIVE: '1' };
+    // before there is a server: a plugin's code runs as soon as one loads it
+    const files = opencode2FilesRefusal(o.cwd, seatEnv, deps.files);
+    if (files) return refuse(files);
+    const password = randomBytes(24).toString('base64url'), nonce = randomBytes(16).toString('base64url');
+    const marker = join(tmpdir(), `cb-seat-${seatKey(o.machine, o.pane)}.opencode2-proof.json`);
+    const url = `http://127.0.0.1:${o.port}`;
     rmSync(marker, { force: true });
-    server.endStdin();
-    server.kill();
+    clearOpencodeEndpoint(o.machine, o.pane);
+    const server = deps.spawn('server', ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', String(o.port)],
+      { ...seatEnv, OPENCODE_PASSWORD: password, CB_GUARD_MARKER: marker, CB_GUARD_NONCE: nonce });
+    try {
+      const line = await firstLine(server, waitMs);
+      if (line === null) return refuse(`the server ended before saying where it listens, or said nothing within ${Math.ceil(waitMs / 1000)} s`);
+      let listens: unknown;
+      try { listens = JSON.parse(line)?.url; } catch {}
+      // the line itself is never shown: the server's other mode prints a password
+      if (listens !== url && listens !== `${url}/`) return refuse(`the server did not say it listens on ${url}`);
+
+      const api = (path: string, init: RequestInit = {}) => deps.fetch(`${url}${path}`, {
+        ...init, redirect: 'error', signal: AbortSignal.timeout(waitMs),
+        headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`, 'content-type': 'application/json' },
+      });
+      // asking about the seat's folder is what makes the server load its plugins (2.2.0, seen live); creating a session
+      // does not. So the guard proves itself first, and no session exists before that
+      const folder = await api(`/api/location?location%5Bdirectory%5D=${encodeURIComponent(o.cwd)}`);
+      if (!folder.ok) return refuse(`asking about the seat's folder answered ${folder.status}`);
+      for (const until = Date.now() + waitMs; !guardProven(marker, nonce);) {
+        if (Date.now() >= until) return refuse('the guard did not prove itself from inside the server (no marker with this launch\'s nonce): run node kit/guard/install.mjs --check --agents opencode');
+        await new Promise((r) => setTimeout(r, 100));
+      }
+
+      const ask = async (path: string) => {
+        const r = await api(`${path}?location%5Bdirectory%5D=${encodeURIComponent(o.cwd)}`);
+        return r.ok ? await r.json().catch(() => null) as unknown : null;
+      };
+      const others = opencode2PluginRefusal(await ask('/api/config'), await ask('/api/plugin'), [seatCfg.guardPath]);
+      if (others) return refuse(others);
+
+      // a session for the TUI to show and the relay to send to
+      const slash = o.model.indexOf('/');
+      if (slash <= 0 || slash === o.model.length - 1) return refuse(`model must be provider/model (got ${JSON.stringify(o.model)})`);
+      const answer = await api('/api/session', { method: 'POST',
+        body: JSON.stringify({ location: { directory: o.cwd }, model: { providerID: o.model.slice(0, slash), id: o.model.slice(slash + 1) } }) });
+      if (!answer.ok) return refuse(`creating the session answered ${answer.status}`);
+      const body = await answer.json() as { id?: unknown; data?: { id?: unknown } } | null;
+      const session = body?.data?.id ?? body?.id;
+      if (typeof session !== 'string' || !SESSION_ID.test(session)) return refuse('creating the session returned no session id');
+      writeOpencodeEndpoint(o.machine, o.pane, { port: o.port, password, session });
+      return await deps.spawn('tui', ['--server', url, '--session', session, '--auto'], { ...seatEnv, OPENCODE_PASSWORD: password }).exited;
+    } catch (e) {
+      return refuse((e as Error).message);
+    } finally {
+      clearOpencodeEndpoint(o.machine, o.pane);
+      rmSync(marker, { force: true });
+      server.endStdin();
+      server.kill();
+    }
+  } finally {
+    seatCfg.cleanup();
   }
 }
 
@@ -175,7 +236,7 @@ export function realLaunchDeps(o: { cwd: string; exe?: string; waitMs?: number; 
     waitMs: o.waitMs,
     version() {
       const [cmd, args] = cmdFor(['--version']);
-      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 30_000, windowsHide: true });
+      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 30_000, windowsHide: true, ...(o.env ? { env: o.env } : {}) });
       return r.error || r.status !== 0 ? '' : String(r.stdout ?? '');
     },
     spawn(kind, args, env): Child {
