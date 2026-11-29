@@ -34,7 +34,7 @@ function recipeLines(list: any, project: string) {
 /** Why a project has no recipes (#4601): no runner has said hello, or the runners there offer none for it (their config
  *  names other projects). The second is not fixed by waiting for a runner, so it says who adds them. */
 export function recipesNone(list: { runners: { name: string; last_seen?: string | null }[] }, project: string): string {
-  if (!list.runners.length) return 'none: no runner is connected';
+  if (!list.runners.length) return 'none: no runner is connected (run the check yourself in your own worktree: own CB_TEST_DB, --test-concurrency=1)';
   const seen = list.runners.map((r) => `${r.name}, seen ${r.last_seen ? new Date(r.last_seen).toISOString().slice(0, 16).replace('T', ' ') + 'Z' : 'never'}`).join('; ');
   return `none: no runner offers recipes for ${project} (runners: ${seen}); a project's recipes come from the runner's config on its machine (~/.claude-board/runner.json), which Ahmed edits: cb ask`;
 }
@@ -53,9 +53,10 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
     const l = await call('jobs_list', { project: o.project }, sql);
-    const m = recipeLines(l, o.project!);
+    const name: string = l.project ?? o.project!; // as the board resolved it (#4943)
+    const m = recipeLines(l, name);
     if (o.repo) return m.get(o.repo) || `none for ${o.repo}`;
-    if (!m.size) return recipesNone(l, o.project!);
+    if (!m.size) return recipesNone(l, name);
     return oneRepo(m) ? m.get('main')! : [...m].map(([repo, line]) => `${repo}: ${line}`).join('; ');
   };
   if (!o.recipe) throw new Error(`usage: cb run <recipe> --sha <sha> [--<param> <value>...] [--wait]. Recipes: ${await known()}`);
@@ -69,9 +70,9 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;
   }
-  // #4527: nothing starts it for now: say so, or cb run --wait sits silent for its 30 minutes
-  const queued = `job #${added.id} queued (${added.ahead} ahead)${added.runner_paused ? '; the runner is paused: it starts when Ahmed resumes it'
-    : added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
+  // #4527: nothing starts it for now: say so, or cb run --wait sits silent for its 30 minutes. A paused runner queues
+  // nothing at all (#4943)
+  const queued = `job #${added.id} queued (${added.ahead} ahead)${added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
   if (!o.wait) return { out: queued, json: added, code: 0 };
   if (!o.json) console.log(queued);
   // cb.job_finish sends no notice, so poll: LISTEN alone would miss the end
@@ -100,11 +101,22 @@ export async function endedCmd(sql: any, o: { project: string | null; requester?
   return { out: lines.join('\n'), json: { ...l, jobs: l.jobs.map(markedJson) }, code: 0 };
 }
 
+/** #4943: cb jobs says this first, so a session knows whether to queue a check or run it itself. For a project, only a
+ *  runner that offers it counts; live is the board's word (cb._runner_live, its clock). */
+export function liveLine(runners: any[], project: string | null) {
+  const ours = project ? runners.filter((r) => r.recipes.some((x: any) => x.project === project)) : runners;
+  if (ours.some((r) => r.live)) return 'runner: live';
+  const last = ours.filter((r) => r.last_seen).sort((a, b) => Date.parse(b.last_seen) - Date.parse(a.last_seen))[0];
+  // no mode: a board from before #4943
+  return `runner: not live (last seen ${last ? `${new Date(last.last_seen).toISOString().slice(0, 19)}Z${last.mode && last.mode !== 'on' ? `, ${last.mode}` : ''}` : 'never'})`;
+}
+
 export async function jobsCmd(sql: any, project: string | null): Promise<Result> {
   const l = await call('jobs_list', { project }, sql);
-  const lines = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${j.runner}` : ''}`);
-  if (!lines.length) lines.push('no job queued or running');
-  const projects = project ? [project] : [...new Set<string>(l.runners.flatMap((r: any) => r.recipes.map((x: any) => x.project)))];
+  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${j.runner}` : ''}`);
+  const name: string | null = l.project ?? project; // as the board resolved it: Demo and an alias match demo's recipes
+  const lines = [liveLine(l.runners, name), ...(queue.length ? queue : ['no job queued or running'])];
+  const projects = name ? [name] : [...new Set<string>(l.runners.flatMap((r: any) => r.recipes.map((x: any) => x.project)))];
   for (const p of projects) {
     const m = recipeLines(l, p);
     if (oneRepo(m)) lines.push(project ? `recipes: ${m.get('main')}` : `recipes (${p}): ${m.get('main')}`);

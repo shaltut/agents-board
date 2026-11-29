@@ -274,6 +274,7 @@ test('a read whose connection dropped after it was sent says running it again is
 test('cb exits 1, never 3, when an earlier step of the command reached the board before it went away', { skip: noAlias, timeout: 60_000 }, async () => {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`; // only a squad seat queues jobs (#4943)
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('test', 'p1', 'W1@test', 'demo', 'builder')`;
   const runner = connect(TEST_URL, { app: 'cb-runner/test', max: 1 }); clients.push(runner);
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json([{ project: 'demo', recipe: 'test', params: { files: { min: 1, max: 20 } }, db: false }] as any)})`;

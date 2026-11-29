@@ -284,6 +284,7 @@ test('notices: one message per seat bound to the project or holding its cards, o
 
 test('runner: cb run is refused in words, job_claim skips the project\'s jobs and takes the next project\'s, enable wakes the runner', async () => {
   const { sql, session, set } = await setup();
+  await seats(sql);
   const runner = conn('cb-runner/test');
   const recipe = (p: string) => ({ project: p, recipe: 'test', params: { files: { min: 1, max: 20 } }, db: false });
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([recipe('cedar'), recipe('atlas')] as any)}, 4, 2)`;
@@ -306,9 +307,14 @@ test('runner: cb run is refused in words, job_claim skips the project\'s jobs an
   assert.equal(Number((await claim()).id), Number(waiting.id));
 });
 
+/** Only a squad seat queues runner jobs (#4943): both projects get a squad and their sessions a role. */
+const seats = (sql: any) => sql`with s as (update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb returning 1)
+  update cb.sessions set role = 'builder' where role is null`;
+
 // two cedar jobs waiting and one running, one atlas job waiting
 async function jobs() {
   const s = await setup();
+  await seats(s.sql);
   const runner = conn('cb-runner/test');
   const recipe = (p: string) => ({ project: p, recipe: 'test', params: { files: { min: 1, max: 20 } }, db: false });
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([recipe('cedar'), recipe('atlas')] as any)}, 4, 2)`;
