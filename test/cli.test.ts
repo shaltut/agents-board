@@ -326,10 +326,16 @@ test('cb ask - and -c - read Markdown from stdin: a table keeps its lines; cb re
 test('cb user add adds a person (Ahmed copies the link); cb ask --to and cb assign hand questions and tasks to a user', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'PO sign-off')`;
-  const u = cb(['user', 'add', 'cai', 'Cai'], { CB_PUBLIC_URL: 'https://board.example.app' });
-  assert.equal(u.code, 0, u.err);
-  assert.equal(u.out, 'added cai (Cai): Ahmed makes their link on the Users page (New link)');
-  assert.equal((await sql`select count(*)::int as n from cb.sign_ins`)[0].n, 0, 'a session makes no link, so it sees none');
+  const add = () => cb(['user', 'add', 'cai', 'Cai'], { CB_PUBLIC_URL: 'https://board.example.app' });
+  if (API) { // cb user is the owner's: no worker key opens it. The rest of the test is about what a key may do.
+    assert.match(add().err, /a worker key does not open cb\.user_add/);
+    await sql`select cb.user_add('cai', 'Cai')`;
+  } else {
+    const u = add();
+    assert.equal(u.code, 0, u.err);
+    assert.equal(u.out, 'added cai (Cai): Ahmed makes their link on the Users page (New link)');
+    assert.equal((await sql`select count(*)::int as n from cb.sign_ins`)[0].n, 0, 'a session makes no link, so it sees none');
+  }
   assert.match(cb(['users']).out, /cai\s+Cai/);
   await onProject(sql, 'cai', 'demo');
   assert.equal(cb(['ask', 'demo', 'E1 scope?', '-o', 'A=x', '-o', 'B=y', '--to', 'cai']).code, 0);
@@ -378,18 +384,21 @@ test('a task number is never a project: cb log 130 logs on task #130; numeric pr
 test('cb ask warns when no relay listens on the asking name (#550)', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
-  await sql`select cb.iam('pc', 'w1:p2', 'board-dev@shaltoot', 'demo')`; // this pane's relay: live (last_seen = now)
+  await sql`select cb.iam('pc', 'w1:p2', 'board-dev@pc', 'demo')`; // this pane's relay: live (last_seen = now)
   const env = { HERDR_PANE_ID: 'w1:p2', CB_MACHINE: 'pc', CB_ACTOR: '' };
   const ask = (...extra: string[]) => cb(['ask', 'demo', 'ship it?', '-o', 'Yes', '-o', 'No', ...extra], env);
 
-  const w = ask('--as', 'claude-board');
+  // a worker key writes only as a name of its own machine (page 3222 3.3); the database takes any name
+  if (API) assert.match(ask('--as', 'claude-board').err, /a write with this key names an actor of its machine, like name@pc/);
+  const other = API ? 'claude-board@pc' : 'claude-board';
+  const w = ask('--as', other);
   assert.equal(w.code, 0, w.err); // never refuses: asking on someone's behalf is legitimate
   assert.match(w.out, /^Q\d+ posted/);
-  assert.equal(w.err, 'warning: no relay listens on claude-board, so the answer will wait in cb pending --as claude-board. ' +
-    "This pane's relay is board-dev@shaltoot: ask without --as, or add --reply-to");
+  assert.equal(w.err, `warning: no relay listens on ${other}, so the answer will wait in cb pending --as ${other}. ` +
+    "This pane's relay is board-dev@pc: ask without --as, or add --reply-to");
 
-  assert.equal(ask('--as', 'claude-board', '--reply-to', 'pc:w1:p2').err, ''); // the answer has a pane to land in
-  assert.equal(ask('--as', 'board-dev@shaltoot').err, ''); // that name's relay is live
+  assert.equal(ask('--as', other, '--reply-to', 'pc:w1:p2').err, ''); // the answer has a pane to land in
+  assert.equal(ask('--as', 'board-dev@pc').err, ''); // that name's relay is live
   assert.equal(ask().err, ''); // the pane's own binding
 
   // no pane of its own: the warning names the identity, with nothing to suggest
@@ -397,7 +406,7 @@ test('cb ask warns when no relay listens on the asking name (#550)', async () =>
   assert.equal(n.err, 'warning: no relay listens on W9@test, so the answer will wait in cb pending --as W9@test');
 
   await sql`update cb.sessions set last_seen = now() - interval '5 minutes'`; // relay gone quiet
-  assert.match(ask('--as', 'board-dev@shaltoot').err, /^warning: no relay listens on board-dev@shaltoot, so the answer will wait in cb pending --as board-dev@shaltoot$/);
+  assert.match(ask('--as', 'board-dev@pc').err, /^warning: no relay listens on board-dev@pc, so the answer will wait in cb pending --as board-dev@pc$/);
 });
 
 test('cb search (#4339): finds a card by its words, with stage and holder; a project as the first word, else every project', async () => {

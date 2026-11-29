@@ -37,11 +37,14 @@ const api = API ? await overApi() : null;
 /** After a wipe of the test database: a new key for each machine, installed in the copy. Nothing in database mode. */
 export async function keysFor(sql: any) {
   if (!api) return;
+  // issuing a key writes an event: take those out again, so a suite reads the events of its own test only
+  const [{ last }] = await sql`select coalesce(max(id), 0) as last from cb.events`;
   for (const machine of MACHINES) {
     const [{ key }] = await sql`select cb.key_issue(${machine}, 'machine', null) as key`;
     mkdirSync(join(api.install.keys, machine), { recursive: true });
     writeFileSync(join(api.install.keys, machine, 'machine.key'), `${key}\n`);
   }
+  await sql`delete from cb.events where id > ${last}`;
 }
 
 /** The machine whose key a call needs: CB_MACHINE, else the machine in the name it writes as. */
