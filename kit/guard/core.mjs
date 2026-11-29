@@ -3289,13 +3289,17 @@ const SESSION = (what) => `${what} opens an interactive session, and what a seat
 // The whole segment is the assignment and its value a quoted string with nothing to fill in, or a number: PowerShell runs
 // a bare word. No curly quote, which ends a PowerShell string too. It stands alone: nothing but blanks, ; and line ends
 // before it (& there calls what the variable holds), and after it a ; or a line end whose next line does not start with
-// | or && (PowerShell 7 carries the value on into them). The seat variables are seatVarChange's, judged before this.
-// Not spared, so refused as before: a name that changes which git config or program a later command gets (the push rules
-// do not read it from a statement of its own), and PYTHONINSPECT, which keeps python open after its script
-const PS_ENV_SET = /^[ \t\r]*\$env:(?!(?:git_\w*|xdg_\w*|home|homedrive|homepath|userprofile|path|pathext|pythoninspect)(?!\w))[a-z_]\w*[ \t]*=[ \t]*(?:'[^']*'|"[^"$\x60]*"|\d+)[ \t\r]*$/i;
+// | or && (PowerShell 7 carries the value on into them). And no ( { or [ stands anywhere before it: inside a bracket
+// the assignment hands its value on, so & ( ... ) runs it. Not a depth count, which a ) in a comment or a string would
+// fool (PR 245 review). Only the names a local test run needs (PR 245 review: any other can change what runs next):
+// CB_TEST_DB, PGPORT, and NODE_OPTIONS as the heap size alone, since --require and --import run code
+const PS_ENV_SET = /^[ \t\r]*\$env:(?:(?:cb_test_db|pgport)[ \t]*=[ \t]*(?:'[^']*'|"[^"$\x60]*"|\d+)|node_options[ \t]*=[ \t]*(["'])--max-old-space-size=\d+\1)[ \t\r]*$/i;
+const OPENER = /[({[]/;
 const PS_APART = /^[ \t\r\n;]*$/;
 const PS_ENDED = /[ \t\r]*(?:$|;|\n(?![ \t\r\n]*(?:\||&&)))/y;
-function psEnvSet(text, segs, k) {
+// opened: where text's first ( { or [ stands, or -1, found once for all segments
+function psEnvSet(text, segs, k, opened) {
+  if (opened >= 0 && opened < segs[k].start) return false;
   if (!PS_ENV_SET.test(segs[k].s) || PS_QUOTE.test(segs[k].s) || !PS_APART.test(text.slice(k ? segs[k - 1].end : 0, segs[k].start))) return false;
   PS_ENDED.lastIndex = segs[k].end;
   return PS_ENDED.test(text);
@@ -3334,6 +3338,7 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
     if (LOOP_START.has(w0)) stack.push(k);
     else if (w0 === 'done' && stack.length) { const j = stack.pop(); loopFed[j] = redir[k] || piped[j]; }
   }
+  const powershell = depth === 0 && vars.powershell, opened = powershell ? text.search(OPENER) : -1;
   const loops = [];
   let feeding = 0, pass = null;
   for (let k = 0; k < n; k++) {
@@ -3343,8 +3348,7 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
     const here = fed || piped[k] || redir[k] || feeding > 0;
     if (w0 === 'done' && loops.length) feeding -= loops.pop();
     if (!joined[k]) pass = null;
-    const powershell = depth === 0 && vars.powershell;
-    if (powershell && psEnvSet(text, segs, k)) continue;
+    if (powershell && psEnvSet(text, segs, k, opened)) continue;
     for (const p of pieces[k]) {
       for (const q of p.inner) { const r = sessionIn(q, here, depth + 1, vars); if (r) return r; }
       if (p.w.some((x) => x === '/dev/tty')) return '/dev/tty';
