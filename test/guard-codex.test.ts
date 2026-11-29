@@ -360,8 +360,8 @@ test('a pipeline item in Where-Object or ForEach-Object is a value, not a progra
     "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'relay' } | Select-Object ProcessId",
     // the other spellings of the same
     'Get-Process | ForEach-Object { $_.Name }', "Get-Process | ?{ $_.Id -gt 4 }", 'Get-Process | % { $PSItem.Name }',
-    "Get-Process | where-object -FilterScript { $PSItem.Parent.Name -eq 'x' -and $_.Id }", "Get-ChildItem | Where-Object { $_ -like '*.ts' }",
-    'pwsh -NoProfile -Command "Get-Process | Where-Object { $_.Name -eq \'node\' }"',
+    "Get-Process | where-object -FilterScript { $PSItem.Parent.Name -eq 'x' -and $_.Id }", "Get-ChildItem | Where-Object { $_.Name -like '*.ts' }",
+    'pwsh -NoProfile -Command \'Get-Process | Where-Object { $_.Name -eq "node" }\'',
   ];
   for (const c of reads) assert.deepEqual(seat(c), {}, c);
 });
@@ -459,9 +459,37 @@ test('a block is spared only when nothing around it can change how PowerShell re
     'Get-ChildItem C:\\work -Recurse | ? { $_.Length -gt 1MB } | Select-Object Name, Length',
     'cd C:\\work; Get-Process | % -Process { $_.Name }',
     'Get-ChildItem -Filter "*.ts" | Where-Object -FilterScript { $_.Name -like \'a*\' }\nGet-Date',
-    'powershell.exe -NoProfile -NonInteractive -c "Get-Process | ? { $_.Id -gt 4 }"',
+    "powershell.exe -NoProfile -NonInteractive -c 'Get-Process | ? { $_.Id -gt 4 }'",
   ];
   for (const c of reads) assert.deepEqual(seat(c), {}, c);
+});
+
+// each string a command hands on is read as a command of its own, so it is held to the same rule as the outer one
+test('a string handed on is judged on its own text, and its outer command on its (#4865)', () => {
+  const hidden = ['Get-Process; <# x |% { $_.Name -eq "#> ; python ; <#" };#>', 'Get-Process #|% { $_.Name -eq "\npython\n#" }'];
+  const wrappers = ['pwsh -c', 'powershell.exe -Command', 'pwsh -NoProfile -Command', 'cmd /c', 'ssh host', 'eval'];
+  for (const w of wrappers) {
+    for (const inner of hidden) {
+      const c = `${w} '${inner}'`;
+      assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+    }
+  }
+  const refused = [
+    // a redirect is no plain text, though the guard takes some out before this rule reads the command
+    'Get-Process > out.txt | % { $_.Name }', 'Get-Process 2>$null | % { $_.Name }',
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+// the item that starts the block needs a property: where an outer shell fills in $_, a bare one is a program's path
+test('a bare item and a double-quoted wrapper are judged as before (#4865)', () => {
+  const refused = [
+    'Get-Process | % { $_ }', 'Get-Process | % { $PSItem }', "Get-ChildItem | Where-Object { $_ -like '*.ts' }",
+    // bash and PowerShell both fill $_ in inside double quotes, before pwsh reads the string
+    'pwsh -NoProfile -Command "Get-Process | % { $_ }"', 'pwsh -NoProfile -Command "Get-Process | Where-Object { $_.Name -eq \'node\' }"',
+    'powershell.exe -NoProfile -NonInteractive -c "Get-Process | ? { $_.Id -gt 4 }"',
+  ];
+  for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
 });
 
 test('the filter grammar reads a long block in linear time (#4865)', () => {
