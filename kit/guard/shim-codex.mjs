@@ -78,7 +78,7 @@ export function editPaths(input, cwd) {
 
 // One hook run: raw stdin and an env (CB_ROLE, CB_AGENT, CB_PROTECTED_BRANCHES, CB_ALLOW_ASK) in, the hook's JSON object out.
 // CB_AGENT without CB_ROLE blocks (a broken seat launch, #4002); neither set: a hand-started Codex, base rules only.
-export function runCodexShim(raw, env = process.env) {
+export function runCodexShim(raw, env = process.env, platform = process.platform) {
   try {
     if (!core) return deny(`Blocked: guard failed to load core (${detail(loadErr)})`);
     const p = parseCodexInput(raw);
@@ -94,7 +94,8 @@ export function runCodexShim(raw, env = process.env) {
     const paths = p.tool === 'edit' ? editPaths(p.input, p.cwd) : p.tool === 'read' ? [...new Set(core.editPathForms(p.path, p.cwd, FS))] : undefined;
     // #4669: a shell script the command runs is read from the hook's cwd and judged too; ssh to this machine's own name counts
     // stdin: Codex's exec_command keeps a process's input open for write_stdin, which no hook sees (#4626)
-    const v = core.evaluate({ tool: p.tool, command: p.command, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths,
+    // shell (#4914): Codex names its one shell tool Bash everywhere; on Windows what runs the line is PowerShell
+    const v = core.evaluate({ tool: p.tool, command: p.command, shell: platform === 'win32' ? 'powershell' : 'bash', role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths,
       readScript: readerFor(p.cwd ?? process.cwd()), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS, stdin: p.tool === 'shell' });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';

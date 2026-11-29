@@ -1454,8 +1454,9 @@ const KEY_CHANGER = new RegExp(String.raw`(?<![\w.$-])(?:${KEY_CHANGERS})(?:\.ex
 // code fed to an interpreter on its input stands on other lines than its name, so then the whole command is judged
 const fedKeyCode = (text) => KEY_DIR.test(text) && text.split('\n').some((line) => line.includes('<<') && KEY_CHANGER.test(line));
 // the command cut at ; & | and line ends outside quotes, so a pipe in a quoted pattern leaves the reader beside the
-// file. A line end closes any quote, and a text this gets wrong is joined, never cut. One pass
-function quotedSegments(text) {
+// file. A line end closes any quote. One pass. escape: bash's \ or PowerShell's backtick (\x60), where "C:\x\" is a
+// whole string. A misread can cut as well as join, so a caller judges this beside the other cuts
+function quotedSegments(text, escape = '\\') {
   const out = [];
   let from = 0, quote = '';
   for (let i = 0; i < text.length; i++) {
@@ -1463,12 +1464,12 @@ function quotedSegments(text) {
     if (c === '\n') quote = '';
     else if (quote) {
       if (c === quote) quote = '';
-      else if (c === '\\' && quote === '"') i++;
+      else if (c === escape && quote === '"') i++;
       continue;
     } else if (c === '"' || c === "'") {
       quote = c;
       continue;
-    } else if (c === '\\') {
+    } else if (c === escape && text[i + 1] !== '\n') { // the raw reading cuts at every line end (joinLines)
       i++;
       continue;
     } else if (c !== ';' && c !== '&' && c !== '|') continue;
@@ -1525,17 +1526,37 @@ function psShowsEnv(seg) {
   return PS_BSD_ENV.test(words[0] ?? '') || words.some((w) => PS_DASH_ENV.test(w));
 }
 const SERVER_PASSWORD = 'server password (#4892): an OpenCode seat\'s server password lets its holder drive that seat\'s server, so no seat prints or reads it, or reads another process\'s environment (/proc/<pid>/environ, ps e, ps -E), where it still is. Searching the code for the name is fine. Anything you need from a process: cb ask';
-function passwordRead(text) {
-  if (PASSWORD_EXPANDED.test(text) || (RUNS_CODE.test(text) && PASSWORD_IN_CODE.test(text))) return true;
+// #4914: a rule that wants two things in one command judges every cut of it: at each ; & | and line end, and only at
+// those outside quotes (quotedSegments, both ways). Any one blocks. The quoted cuts come before dequote, which would
+// take the "" of "x\"" for an empty string and lose the quote's end.
+// The second way is PowerShell's, where \ is literal. The backtick is its escape only for a PowerShell command: in bash
+// it closes a code span, and as an escape it left "see `x`" open, joining the rest of the line (PR 243 review). shell is
+// what the adapter's hook says ('bash', 'powershell'); where it says neither, a PowerShell command's name decides
+const POWERSHELL_NAME = /(?<![\w.$\\/-])(?:select-string|sls|get-content|get-childitem|gci|set-location|where-object|foreach-object|select-object|copy-item|import-csv)(?![\w.-])/i;
+const clean = (t) => dequote(t).replace(EXCLUDE, ' ');
+const cutsOf = (stripped, shell) => {
+  const backtick = shell === 'powershell' || (shell !== 'bash' && POWERSHELL_NAME.test(stripped));
+  return [clean(stripped).match(SEGMENTS) ?? [], quotedSegments(stripped).map(clean), quotedSegments(stripped, backtick ? '\x60' : '').map(clean)];
+};
+function dumpsPassword(segments) {
   let dumped = false;
-  for (const seg of text.match(SEGMENTS) ?? []) {
+  for (const seg of segments) {
     if (dumped && FILTERS_PASSWORD.test(seg)) return true;
     dumped = DUMPS.test(seg);
     if (PRINTS_NAMED.test(seg) && PASSWORD_WORD.test(seg)) return true;
     if (psShowsEnv(seg)) return true;
   }
-  // the pid made plain first: a pipe inside its substitution would cut the reader from the path
-  return (text.replace(PROC_ENVIRONS, '/proc/0/environ').match(SEGMENTS) ?? []).some((seg) => PROC_ENVIRON.test(seg) && SECRET_READER.test(seg));
+  return false;
+}
+function passwordRead(stripped, shell) {
+  const text = clean(stripped);
+  if (PASSWORD_EXPANDED.test(text) || (RUNS_CODE.test(text) && PASSWORD_IN_CODE.test(text))) return true;
+  if (cutsOf(stripped, shell).some(dumpsPassword)) return true;
+  // the pid made plain first: a pipe inside its substitution would cut the reader from the path. Made plain both before
+  // and after clean: the quoted cuts need it before, and the "" pairs clean takes out count against the pid's length
+  const plain = (t) => t.replace(PROC_ENVIRONS, '/proc/0/environ');
+  const readsEnviron = (seg) => PROC_ENVIRON.test(seg) && SECRET_READER.test(seg);
+  return [plain(text).match(SEGMENTS) ?? [], ...cutsOf(plain(stripped), shell)].some((cut) => cut.some(readsEnviron));
 }
 // cheap first: a text with none of these asks for neither
 const PASSWORD_HINT = /opencode|passw|environ|(?<![\w.$\\/-])ps\s/i;
@@ -1548,25 +1569,22 @@ export function secretPath(path) {
 // text is judged too. #4589: the joined text is judged as well as the raw lines (rawAndJoined, as for the fence, #4587):
 // cat \<newline>.env split the reader from the name, and .e\<newline>nv hid the name from the cheap test.
 // (called through, not built here: rawAndJoined is defined further down)
-function secretRead(raw) { return rawAndJoined(workerKeyOne)(raw) ?? rawAndJoined(secretReadOne)(raw); }
+function secretRead(raw, shell) { return rawAndJoined(workerKeyOne)(raw) ?? rawAndJoined((c) => secretReadOne(c, shell))(raw); }
 // #3222 S6, with the same message stripping; both cuts, never one instead of the other
 function workerKeyOne(command) {
   if (!/\.claude-board|CB_KEY_DIR/i.test(dequote(command))) return null;
   const text = dequote(command.includes('`') ? command : stripMessages(command)).replace(EXCLUDE, ' ');
   return keyRead(text.match(SEGMENTS) ?? []) || keyRead(quotedSegments(text)) || fedKeyCode(text) ? WORKER_KEY : null;
 }
-function secretReadOne(command) {
+function secretReadOne(command, shell) {
   const named = SECRET_NAME.test(command) || SECRET_NAME.test(dequote(command));
   const asks = PASSWORD_HINT.test(dequote(command));
   if (!named && !asks) return null;
-  const text = dequote(command.includes('`') ? command : stripMessages(command)).replace(EXCLUDE, ' ');
-  if (asks && passwordRead(text)) return SERVER_PASSWORD;
+  const stripped = command.includes('`') ? command : stripMessages(command);
+  if (asks && passwordRead(stripped, shell)) return SERVER_PASSWORD;
   if (!named) return null;
-  for (const seg of text.match(SEGMENTS) ?? []) {
-    if (TEMPLATE_COPY.test(seg)) continue;
-    if (SECRET_NAME.test(seg) && SECRET_READER.test(seg)) return SECRET;
-  }
-  return null;
+  const reads = (seg) => !TEMPLATE_COPY.test(seg) && SECRET_NAME.test(seg) && SECRET_READER.test(seg);
+  return cutsOf(stripped, shell).some((cut) => cut.some(reads)) ? SECRET : null;
 }
 
 // The fence (#4345). A squad seat runs under bypassPermissions, so the guard's hook entry in ~/.claude/settings*.json
@@ -2949,7 +2967,7 @@ function squadTrustRun(command) {
 // session); a role outside ROLES: blocked (evaluate checks that first). A quoted string is a command here only where a
 // shell runs it (runnerArg), except for main/master: like the protected-branch scan, they read every quoted string, so
 // a mention of pushing main (grep -rn "git push origin main" docs) blocks too.
-export function checkRole(command, role, { readScript = null, hosts = [], deployHost } = {}) {
+export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -2981,7 +2999,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       for (const t of named) pending.push(...calledIn(t, cwd, vps));
     }
   }
-  const secret = secretRead(String(command ?? ''));
+  const secret = secretRead(String(command ?? ''), shell);
   if (secret) return secret;
   const fence = fenceWrite(String(command ?? ''));
   if (fence) return fence;
@@ -3862,7 +3880,7 @@ function calledIn(text, cwd, deployHost) {
 export function evaluate(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
   try {
-    const { tool, command, role = null, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false } = req ?? {};
+    const { tool, command, role = null, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false, shell } = req ?? {};
     if (role !== null && role !== undefined && role !== '' && !ROLES.includes(role)) {
       return block('input', `unknown CB_ROLE ${JSON.stringify(role)}: a squad seat's role is one of ${ROLES.join(', ')}`);
     }
@@ -3883,7 +3901,7 @@ export function evaluate(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
-          const byRole = checkRole(text, role, { readScript, hosts, deployHost });
+          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell });
           if (byRole) return block('role', byRole);
         }
       }
