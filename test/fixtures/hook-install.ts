@@ -19,7 +19,8 @@ export async function hookInstall(after: (fn: () => unknown) => void) {
   for (const d of ['hooks', 'cli', 'server', 'kit', 'db']) cpSync(join(REPO, d), join(root, d), { recursive: true });
   cpSync(join(REPO, 'package.json'), join(root, 'package.json'));
   symlinkSync(join(REPO, 'node_modules'), join(root, 'node_modules'), 'junction');
-  writeFileSync(join(root, '.env'), `DATABASE_URL=postgres://cb@127.0.0.1:${(trap.address() as net.AddressInfo).port}/claude_board_test_trap\n`);
+  const trapLine = `DATABASE_URL=postgres://cb@127.0.0.1:${(trap.address() as net.AddressInfo).port}/claude_board_test_trap\n`;
+  writeFileSync(join(root, '.env'), trapLine);
   mkdirSync(keys);
   after(() => {
     trap.close();
@@ -46,7 +47,9 @@ export async function hookInstall(after: (fn: () => unknown) => void) {
     });
 
   return {
-    root, keys,
+    root, keys, envFor,
+    /** The settings line that leads this copy to the trap, for another copy a test makes itself. */
+    trapLine,
     /** How many times anything connected to the database a hook would fall back to. */
     fallbacks: () => connected,
     /** The key file as cb key install writes it for the board at this address. */
