@@ -893,6 +893,12 @@ machine key, raise `CB_API_RATE` (it moves the per-minute limit only).
 `cb supervise` keeps each supervised project's squad sessions in line with its queues, and restarts the PC runner
 when it stops. Card #3601; design: `docs/superpowers/specs/2026-11-23-supervisor-design.md`.
 
+It reaches the board as every worker does: with `CB_BOARD_URL` set, through the worker API with this machine's
+**supervisor key** (`cb key install supervisor`, then `cb key check supervisor`; see
+[the cut-over](#cut-over-workers-off-the-database-3222-s7) for the command). With that address and no supervisor key, or
+another kind of key in its place, it says so and exits. The board serves a supervisor key from the release that carries
+this paragraph (#4958): **upgrade the board before you start the supervisor on a key.**
+
 Start it by hand on the PC, in a herdr tab named `supervisor`, and leave it: `cb supervise`. After any change to
 `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise` (it validates runner.json with the code
 it loaded at start). Only one runs at a time,

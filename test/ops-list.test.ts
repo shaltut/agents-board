@@ -60,6 +60,20 @@ test('only the relay\'s two delivery writes are bound by the seat they name, and
   assert.deepEqual(flagged('relayActor'), ['answer_delivered']);
 });
 
+// #4958: the supervisor's key opens exactly what the supervisor calls, no more
+test('a supervisor key is served exactly what the supervisor calls', () => {
+  const called = [...new Set(['cli/supervise.ts', 'cli/lease.ts'].flatMap((f) => named(read(f), /(?<![\w.])call\(/g)))].sort();
+  assert.ok(called.length >= 13, `found only ${called.length} names`);
+  assert.deepEqual(Object.keys(OPS).filter((fn) => OPS[fn]!.kinds.includes('supervisor')).sort(), called);
+});
+
+// a write's actor is who is writing, except in these two, where it names the session acted on: a new one is a decision
+test('only the supervisor\'s two writes about another session take any actor, and only its key calls them', () => {
+  const flagged = Object.keys(OPS).filter((fn) => OPS[fn]!.actorTarget).sort();
+  assert.deepEqual(flagged, ['seat_switch', 'supervise_mark']);
+  for (const fn of flagged) assert.deepEqual(OPS[fn]!.kinds, ['supervisor'], fn);
+});
+
 test('OPS holds nothing cb does not call', () => {
   assert.deepEqual(Object.keys(OPS).filter((fn) => !CALLED.includes(fn)), []);
 });

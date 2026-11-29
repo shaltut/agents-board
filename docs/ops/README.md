@@ -108,7 +108,13 @@ jobs were cancelled). Each of its writes is held to the key's runner; its two re
 them and report any result, a false pass included, with a summary that reaches the requester marked as job output.
 `cb job log` fetches a runner's log address only when it is a Tailscale one.
 
-A supervisor key can call nothing yet.
+A supervisor key calls only what `cb supervise` calls: its lease, the board's clock, the squads, sessions and state of
+projects, the job list, its log, marking a seat closing, moving a seat to its squad's backup, and messaging a session.
+It writes only as `supervisor`; in marking and moving, the name it gives is the seat acted on, on any machine.
+**Whoever has it can interrupt any project's squad:** mark seats closing, move one to its backup where the owner turned
+that on (the SQL's own checks still apply), hold the lease so no other supervisor starts, write supervisor log events and
+message any session as `supervisor`. Seats never need it: issue it only for the machine the supervisor runs on. Any
+process of the same user on that machine can read the key file, a seat there included.
 
 ## Security, in one place
 
