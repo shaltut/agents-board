@@ -574,6 +574,18 @@ test('a redirect glued to a git config file still writes it', () => {
   assert.deepEqual(passed.slice(0, 12), [], `${passed.length} of ${3 * GLUED_FORMS.length} allowed`);
 });
 
+// PR 270 review: after a move into a fenced folder any redirect writes there, the arrow form too, whatever its target
+test('after a cd into a fenced folder an arrow redirect is a write like any other', () => {
+  for (const c of ['cd ~/.claude-board/guard && echo x->core.mjs', 'cd ~/.claude && echo x->settings.json', 'cd ~/.claude && echo x-2>settings.json',
+    'cd .pi && echo x->settings.json', 'cd ~/.codex; echo x->>hooks.json']) {
+    assert.equal(shell(c, 'builder'), false, `must refuse: ${c}`);
+  }
+  // a duplication and the null device write nothing there
+  for (const c of ['cd ~/.claude && cat settings.json x->&2', 'cd ~/.claude && cat settings.json x->/dev/null', 'cd ~/.claude && cd ~/w && echo x->notes.txt']) {
+    assert.equal(shell(c, 'builder'), true, `must allow: ${c}`);
+  }
+});
+
 test('glued redirects elsewhere, input redirects that only read, and arrows in text pass', () => {
   for (const role of ['builder', 'lead']) {
     for (const c of [

@@ -2998,13 +2998,13 @@ const noStream = (t) => t.replace(/:(?:\$I30)?:(?:\$(?:DATA|INDEX_ALLOCATION))?(
 const forms = (t) => { const u = unhide(t), n = noStream(t); return [t, u, fold(t), fold(u), n, fold(n), noStream(fold(u))]; };
 const fencePath = (t) => forms(t).some((f) => FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f));
 function redirects(seg, anyTarget) {
-  for (const m of seg.matchAll(REDIRECT_TARGET)) {
-    const target = m[1] ?? '';
-    if (!target || target.startsWith('&') || NULL_DEVICE.test(target)) continue;
-    if (anyTarget || fencePath(` ${target}`)) return true;
+  for (const re of [REDIRECT_TARGET, ARROW_TARGET]) {
+    for (const m of seg.matchAll(re)) {
+      const target = m[1] ?? '';
+      if (!target || target.startsWith('&') || NULL_DEVICE.test(target)) continue;
+      if (anyTarget || fencePath(` ${target}`)) return true;
+    }
   }
-  // only for a fenced target: after a cd into a fence folder an arrow in text must not count as a write
-  for (const m of seg.matchAll(ARROW_TARGET)) if (fencePath(` ${m[1]}`)) return true;
   return false;
 }
 // Stripping only removes text, so a raw command naming neither a fence path nor the installer cannot name one stripped:
