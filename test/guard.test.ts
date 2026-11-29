@@ -2895,77 +2895,75 @@ test('#4861: a refusal that comes only from a script body says so; every other s
 // #4949: the name takers (read, mapfile, readarray, printf -v, getopts) count only where a shell can run them. The word
 // "read" in a sentence, before a markdown backtick or ${, refused builders 26 times in two days. Every string here is only
 // asked of the guard, never run
-test('#4949: the word read in prose or code text is not the read builtin; the builtin at command position stays refused', () => {
+// #4949. Every string here is only asked of the guard, never run
+test('#4949: the taker words in a quoted heredoc fed to a script interpreter are not the shell builtins; elsewhere as before', () => {
   const kind = (command: string) => evaluate({ tool: 'shell', command, role: 'builder' });
   const prose = [
-    '* the value is read in the sample with `--flag-name`',
     '- **Name** (a note). The setting is read for `value`',
-    '- The setting is read for ${NAME} on start',
-    'The file is read once, then ${NAME} is used',
-    'the key is read from `config` or ${NAME} first',
-    '1. Open the page and read the `Settings` box',
     '`--dry-run` is read before `--force`',
-    '(see the note). Rows are read as `x`',
-    '# the loop will read $next later',
-    '    out.push(`${read("a.txt")} of ${total}`);',
-    '    read("<x>")} and then ${total}',
-    '    const text = read(file) + `${suffix}`',
-    'Docs for mapfile cover `lines`',
-    'A page on printf -v `name` here',
-    'A page on getopts spec `name`',
+    "read the file's first line, then ${NAME}",
+    'Read `x` and then the rest',
+    'out.push(`${read("a.txt")} of ${total}`);',
+    'a note that we read $next later',
+    'mapfile `lines`',
+    'a page on printf -v `name` here',
+    'getopts spec `name`',
   ];
-  const wrapped = prose.flatMap((line) => [
-    `python3 - <<'EOF'\ns = """\n${line}\n"""\nEOF`,
-    `node <<'EOF'\n// notes\n${line}\nEOF`,
-  ]);
-  const builtin = [
-    'read CB_ROLE', 'read $n', 'read -r "$n"', 'IFS= read -r $n', 'A=1 B+=2 read $n', 'while read -r CB_ROLE; do :; done',
-    'x | read $n', 'a || read $n', 'a && read $n', 'ls\nread $n', 'builtin read $n', 'command read $n', 'command -p read $n',
-    'builtin -- read $n', 'eval read CB_ROLE', 'time read CB_ROLE', 'time -p read CB_ROLE', '! read CB_ROLE', '!read CB_ROLE',
-    'if read $n; then :; fi', 'until read CB_ROLE; do :; done', 'if x; then read $n; fi', 'if x; then :; else read $n; fi',
-    'if x; then :; elif read $n; then :; fi', 'for f in 1; do read $n; done', 'coproc read $n', '{ read $n; }', '(read $n)',
-    '( read $n )', 'echo $(read $n)', 'case x in a) read $n;; esac', 'case x in a)read $n;; esac', 'f() { read $n; }',
-    'function f { read $n; }', 'x=$(date) read CB_ROLE', 'x=${y} read CB_ROLE', 'x=$((1 + 2)) read CB_ROLE', 'a+=(b c) read CB_ROLE',
-    'FOO="$(date)" read CB_ROLE', 'x="a b" read CB_ROLE', String.raw`x=a\ b read CB_ROLE`,
-    // a separator inside quotes or backticks: the guard's split starts a piece mid-string, so it cannot place the word
-    'x="a;b" read CB_ROLE', 'x="a;b c" read $n', "x='a|b c' read CB_ROLE", 'x=`a;b c` read CB_ROLE', 'x="a\nb c" read CB_ROLE',
-    'IFS=\';\' read -r CB_ROLE <<< "x"', 'bash -c "true; read $n"', "bash -c 'x=1 && read -r CB_ROLE'",
-    // redirections may stand before the command word
-    '>/dev/null read CB_ROLE', '> out read CB_ROLE', '2>err.txt read CB_ROLE', '2> err.txt read $n', '< f read CB_ROLE',
-    '<<< x read CB_ROLE', '>>log read $n',
-    // spellings of the name, and a command word the shell fills in: it may be empty or a wrapper
-    String.raw`\read $n`, "'read' $n", '"read" $n', String.raw`b\uiltin read $n`, '$B read CB_ROLE', '${PRE} read $n',
-    '"$B" read $n', '`pick` read $n', '$B -r read CB_ROLE',
-    // wrappers and launchers, and zsh's precommand words
-    'sudo -u bob read CB_ROLE', 'timeout 5 read $n', 'nohup read $n', 'env -i read $n', 'exec read $n', 'noglob read $n',
-    'nocorrect read $n', '- read CB_ROLE',
-    'mapfile -t $n < f', 'readarray CB_AGENT < f', 'x | mapfile $n', "printf -v $n ''", 'if x; then printf -vCB_ROLE y; fi',
-    'getopts ab CB_ROLE', 'while getopts ab $n; do :; done',
-    // a redirection or an escaped character that holds a separator: the split must not make its tail look like a command
-    '2>&1 read CB_ROLE', '>&2 read $n', '>& log read $n', '<&0 read $n', '1>&- read $n', 'x=1 2>&1 read $n', '>&"my log" read $n',
-    '>| out read CB_ROLE', '>>| out read $n', '>! out read $n', String.raw`x=a\;b read $n`, String.raw`x=a\|b read CB_ROLE`,
-    String.raw`x=a\&b read $n`, String.raw`x=a\(b\) read $n`,
-    // a backtick opened before the name: inside the substitution it starts a command
-    'echo ` read $n`', 'echo `true; x=1 read $n`',
-    'x=a\\\nb read $n', 'x=1 y=a\\;b\\;c read CB_ROLE', '>>! out read $n', '>&! out read $n', '&>! out read $n',
-    // one value or file name holding a space: quoted, escaped, in backticks, in old arithmetic or a subscript
-    'x="a b" read $n', "x='a b' read CB_ROLE", 'x=a"b c"d read $n', '>"a b" read $n', '>a"b c" read $n', "x=$'a b' read $n",
-    String.raw`x=a\ b read CB_ROLE`, String.raw`>my\ file read $n`, 'x=`echo a b` read $n',
-    '>`echo a b` read $n', 'x=$[1 + 2] read $n', 'a[1 + 2]=3 read CB_ROLE', 'a[b[0] + 1]+=3 read $n',
-    "IFS=';' read -r CB_ROLE <<< x", "IFS='|' read -r CB_ROLE", 'x=$(echo "a;b") read $n',
-    // zsh (the Mac's panes): repeat's count and a short if or while stand before the command
-    'repeat 3 read $n', 'if [[ -n x ]] read $n', 'while [[ -n x ]] read CB_ROLE',
-    // an escaped > is a word, so the | or & after it still ends the command
-    String.raw`echo \>| read CB_ROLE`, String.raw`echo \>& read $n`, String.raw`echo \>>| out; read $n`,
+  const headers = [
+    "python3 - <<'EOF'", "python3 <<'EOF'", "python -I <<'EOF'", "python3 -I - <<'EOF'", "python3 -I -u - <<'EOF'", 'python3 - <<"EOF"',
+    "py -3 - <<'EOF'", "python.exe - <<'EOF'", "node <<'EOF'", "node - a.json <<'EOF'", "node --input-type=module - <<'EOF'",
+    "deno <<'EOF'", "bun - <<'EOF'", "ruby <<'EOF'", "perl <<'EOF'", "cd /e/w/t1 && python3 -I - <<'EOF'", "cd 'a dir' && node <<'EOF'",
+    'cd "/e/w/a dir" && python3 <<\'EOF\'', 'python3 -I - "$F" \'two words\' --check docs/a.md <<\'EOF\'', "python3 - $F/x.md <<'EOF'",
   ];
-  assert.deepEqual(builtin.filter((c) => !/changing CB_ROLE or CB_AGENT|fresh environment/.test((kind(c) as { reason?: string }).reason ?? '')), [], 'builtin let through');
-  assert.deepEqual(wrapped.filter((c) => !kind(c).allow), [], 'prose refused');
+  const allowed = [
+    ...headers.flatMap((header) => prose.map((line) => `${header}\n${line}\nEOF`)),
+    ...prose.map((line) => `python3 - <<'EOF'\ns = 1\n${line}\nEOF\ngit status && node --test test/help.test.ts`),
+    ...prose.map((line) => `python3 <<-'EOF'\n\t${line}\n\tEOF\ngit status`),
+  ];
+  const run = 'read CB_ROLE';
+  const stays = [
+    // the builtin as a command of its own
+    run, 'read $n', 'IFS= read -r $n', 'while read -r CB_ROLE; do :; done', 'x | read $n', 'builtin read $n', 'command read $n',
+    'mapfile -t $n < f', 'readarray CB_AGENT < f', "printf -v $n ''", 'getopts ab CB_ROLE', 'x="a;b" read CB_ROLE', "IFS=';' read -r CB_ROLE <<< x",
+    'repeat 3 read $n', 'if [[ -n x ]] read $n', 'x=`echo a b` read $n', 'x=$[1 + 2] read $n', '>! out read $n', String.raw`x=a\;b read $n`,
+    // the review of ce2bbee: bash runs read in each
+    "echo '`' ` read CB_ROLE <<< x && codex", 'echo \\` read CB_ROLE <<< x && codex', 'echo \\\\` read CB_ROLE <<< x && codex',
+    'x="a;b" y=\'"\'\\\' read CB_ROLE <<< x; codex', 'x="a\nb" y=\'"\'\\\' read CB_ROLE <<< x; codex',
+    'shopt -s nullglob; /no* read CB_ROLE <<< x; codex', 'setopt nullglob; /no* read CB_ROLE <<< x; codex',
+    'f() { "$@"; }; f read CB_ROLE <<< x; codex', 'shopt -s expand_aliases\nalias x=\nx read CB_ROLE <<< x; codex',
+    // not a script heredoc: a shell reads the body, or the delimiter is bare (the shell expands the body itself)
+    ...["bash <<'EOF'", "sh <<'EOF'", "zsh <<'EOF'", "bash -s <<'EOF'", "source /dev/stdin <<'EOF'", ". /dev/stdin <<'EOF'",
+      "eval \"$(cat)\" <<'EOF'", "python3x <<'EOF'", "cat <<'EOF' | bash", 'python3 <<EOF', 'node - <<-EOF'].map((h) => `${h}\n${run}\nEOF`),
+    // the header does not start the command: what stands before it may redefine the interpreter's name or hold the line in a string
+    ...['python3() { eval "$(cat)"; }', 'shopt -s expand_aliases\nalias python3=bash', 'echo "', 'cat <<\'A\'\nA', '# note']
+      .map((first) => `${first}\npython3 <<'EOF'\n${run}\nEOF`),
+    ...["true && python3 - <<'EOF'", "x=1; python3 <<'EOF'", "cd /x; python3 <<'EOF'", "cd $D && python3 <<'EOF'",
+      "cd \"$(pick)\" && python3 <<'EOF'", "cd /x || python3 <<'EOF'", "x | python3 <<'EOF'", "(python3 <<'EOF'", "/x/python3 <<'EOF'"]
+      .map((h) => `${h}\n${run}\nEOF`),
+    // header text after which bash opens no heredoc, or not this one: the next lines are shell
+    ...["python3 - #<<'EOF'", "python3 - x #<<'EOF'", "# python3 - <<'EOF'", "python3 - \\<<'EOF'", "python3 - $[1 <<'EOF'", "python3 - ${x <<'EOF'",
+      "python3 - $((1 <<'EOF'", "python3 - $'a <<'EOF'", "python3 - \"a <<'EOF'", "python3 - 'a <<'EOF'", "python3 - <<<'EOF'",
+      "python3 - <<'EOF' ; read CB_ROLE", "python3 - <<'EOF' && read CB_ROLE", "python3 - <<'A' <<'EOF'"].map((h) => `${h}\n${run}\nEOF`),
+    // where the body ends: the shell runs what follows
+    `python3 <<'EOF'\nx = 1\nEOF\n${run}`, `python3 <<-'EOF'\nx = 1\n\tEOF\n${run}`, `python3 <<'EOF'\nx = 1\nEOF\r\n${run}`,
+    `python3 <<'EOF'\nx = 1\nEO\rF\n${run}\nEOF`, `python3 <<'EOF'\nx = 1\nEO\0F\n${run}\nEOF`, `python3 <<'EOF'\nx = 1\nEOF\nbash <<'B'\n${run}\nB`,
+    `python3 <<'EOF'\ncat > f <<'Z'\nEOF\n${run}\nZ\nEOF`, `python3 <<'EOF'\ncb log 1 -b "\nEOF\n${run}\n"`, `python3 <<'EOF'\n${run}`,
+    `python3 <<'EOF'\nx = 1\nEOF\n${run}\npython3 <<'EOF'\nEOF`,
+    // every other rule still judges the body
+    "python3 <<'EOF'\nimport os\nos.system('unset $n')\nEOF", "node <<'EOF'\nunset $n\nEOF",
+  ];
+  assert.deepEqual(stays.filter((c) => kind(c).allow), [], 'let through');
+  assert.deepEqual(allowed.filter((c) => !kind(c).allow), [], 'script text refused');
+  // a script file the seat runs or sources is judged as before: the line that runs it may have renamed the interpreter
+  const sourced = evaluate({ tool: 'shell', command: '. ./x.sh', role: 'builder', readScript: () => `python3 <<'EOF'\n${run}\nEOF` });
+  assert.equal(sourced.allow, false, 'sourced script let through');
   const budget = machineBudget();
   const big: [string, string][] = [
-    ['many prose reads', 'the file is read for `x` '.repeat(10_000)],
-    ['reads after many assignments', 'a=1 '.repeat(50_000) + 'echo read x'],
-    ['many redirects', '> f '.repeat(50_000) + 'echo read x'],
-    ['many openers', '( echo read ) '.repeat(15_000)],
+    ['a script body with no end', "python3 <<'EOF'\n" + 'read `x`\n'.repeat(20_000)],
+    ['a long script body', "python3 <<'EOF'\n" + 'read `x`\n'.repeat(20_000) + 'EOF'],
+    ['many header arguments and no marker at the end', `python3 - ${'a '.repeat(100_000)}<<'EOF' x\nread \`x\``],
+    ['dollar names in one argument', `python3 - ${'$a'.repeat(100_000)}! <<'EOF'\nread \`x\``],
+    ['a long cd path', `cd ${'a'.repeat(200_000)} && python3 x\nread \`x\``],
   ];
   for (const [name, command] of big) {
     withinBudget(`#4949 ${name}`, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
