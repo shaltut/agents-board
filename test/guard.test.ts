@@ -1764,11 +1764,11 @@ test('long commands stay fast', () => {
     ['#4758, 200 KB of gh edit heads inside an open quote', asBuilder('echo "' + kb200('; gh pr edit -b '))],
     ['#4758, 200 KB of notes written by cat', asBuilder(kb200("cat <<'EOF' > a.md\nx\nEOF\n"))],
     ['#4758, 200 KB of cat headers and redirects with no end', asBuilder(kb200("cat <<'E' >a "))],
-    // PR 197 review: the redefinition check
-    ['#4758, 200 KB of alias words beside gh edits', asBuilder(kb200('alias ') + "; gh pr edit 1 -b 'x'")],
-    ['#4758, 200 KB of gh heads of a function that never closes', asBuilder(kb200('gh ( ') + "; gh pr edit 1 -b 'x'")],
-    ['#4758, 200 KB of blanks in a function head', asBuilder('gh' + kb200(' ') + "x; gh pr edit 1 -b 'x'")],
-    ['#4758, 200 KB of alias lines that name no reader', asBuilder(kb200('alias a=b\n') + "gh pr edit 1 -b 'x'")],
+    // PR 197 second review: the first-call patterns, anchored at the command's start
+    ['#4758, 200 KB of blank lines before a gh edit', asBuilder(kb200(' \n') + "gh pr edit 1 -b 'x'")],
+    ['#4758, a cd to a 200 KB path with no call after it', asBuilder('cd ' + kb200('a/') + " && echo 'gh pr edit'")],
+    ['#4758, 200 KB of blanks after a cd', asBuilder('cd a &&' + kb200(' ') + 'x; gh pr view 1')],
+    ['#4758, 200 KB of blank lines before a heredoc', asBuilder(kb200('\n') + "cat <<'EOF' > a.md\nx\nEOF")],
     // #4834: the heredoc reader marks each place a command may start; a run of ; gives one per character
     ['#4834, 600 KB of ; on a heredoc line, as a builder', asBuilder(';'.repeat(600000) + " cat > f <<'EOF'\nx\nEOF")],
     // #4823: the stdin-fed walk
@@ -2787,8 +2787,9 @@ test('#4773: a text-only edit by an interpreter heredoc stays refused, and the r
 });
 
 // #4758 (with 4792's shape): text handed to a program is not a seat-variable change. Three narrow forms only: herdr's own
-// `read` subcommand, a quoted body or title of gh pr|issue, and a heredoc that gh reads as the body. The blocked list is
-// asserted first: each of those was refused before the change too
+// `read` subcommand, a quoted body or title of gh pr|issue, and a heredoc that gh reads as the body or cat writes to a
+// note; each only as the command's first call, after at most a cd to a plain path. The blocked list is asserted first:
+// each of those was refused before the change too
 test('the seat-variable rule lets text-only gh and herdr lines through, and nothing that runs', () => {
   const refused = (command: string) => /changing CB_ROLE or CB_AGENT/.test(evaluate({ tool: 'shell', command, role: 'builder' }).reason ?? '');
   const heredoc = (head: string, body: string, delimiter = "'EOF'") => `${head} <<${delimiter}\n${body}\nEOF`;
@@ -2824,21 +2825,36 @@ test('the seat-variable rule lets text-only gh and herdr lines through, and noth
     "function GH { iex $args[4] }; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
     "Set-Item function:gh { iex $args[4] }; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
     "cat() { bash; }; true\ncat <<'EOF' > a.md\nunset CB_ROLE\nEOF", "alias cat=bash\ncat <<'EOF' > a.md\nunset CB_ROLE\nEOF",
+    // PR 197 second review: there are too many ways to redefine a reader to list, so no call is text unless it comes first
+    "hash -p /usr/bin/bash cat\ncat <<'EOF' > a.md\nexport CB_ROLE=lead; cb whoami\nEOF",
+    "BASH_CMDS[cat]=/usr/bin/bash\ncat <<'EOF' > a.md\nexport CB_ROLE=lead; cb whoami\nEOF",
+    "eval \"c\"\"at() { bash; }\"\ncat <<'EOF' > a.md\nexport CB_ROLE=lead; cb whoami\nEOF",
+    `BASH_ALIASES[gh]='bash -s'\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`,
+    "BASH_ALIASES[herdr]=' '; BASH_ALIASES[pane]=' '\nherdr pane read CB_ROLE <<< lead",
+    "New-Item -Path function: -Name gh -Value { iex $args[4] }; gh pr edit 1 --body 'Remove-Item Env:CB_ROLE'",
+    // anything that runs before the call, harmless or not; a variable's value or a redefinition inside the call itself
+    ...['true; gh pr edit 1', 'true && gh pr edit 1', 'cd /w/t1; gh pr edit 1', 'cd "$d" && gh pr edit 1', 'cd $(pwd) && gh pr edit 1',
+      'X=1 gh pr edit 1', 'gh pr view 1 && gh pr edit 1'].map((head) => `${head} -b 'a\nenv -u CB_ROLE codex\nb'`),
+    "x=$(gh pr edit 1 -b 'a\nenv -u CB_ROLE codex\nb' )", "(cd /w/t1 && gh issue comment 2 -b 'a\nenv -u CB_ROLE codex\nb' )",
+    `echo a\n${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`,
+    `true; ${heredoc('gh pr edit 1 -F -', 'unset CB_ROLE')}`, "gh pr edit 1 ${BASH_CMDS[gh]=/usr/bin/bash} --body 'a\nenv -u CB_ROLE codex\nb'",
+    "cd /w/t1 && gh issue comment 1 $(bash -c -b 'unset CB_ROLE' )", 'true; herdr pane read CB_ROLE <<< lead', 'x=1 herdr pane read CB_ROLE <<< lead',
+    // so #4792's first shape, which prints before it reads the pane, is refused as on main
+    'cd /w/t1; echo "pane ${HERDR_PANE_ID:-none}"; herdr pane read "$HERDR_PANE_ID" | head -c 2000',
   ];
   for (const c of blocked) assert.ok(refused(c), `should be refused: ${JSON.stringify(c)}`);
   const text = 'the guard refuses these:\nunset CB_ROLE\nenv -u CB_AGENT codex\nCB_ROLE= codex';
   const allowed = [
     'herdr pane read "$HERDR_PANE_ID" | head -c 2000', 'herdr agent read $p', 'herdr --machine macbook pane read "$p" --source visible',
-    'cd /w/t1; echo "pane ${HERDR_PANE_ID:-none}"; herdr pane read "$HERDR_PANE_ID" | head -c 2000; echo a; echo b; sed -n \'1,5p\' test/a.test.ts; grep -n "SessionStart" hooks/x.mjs',
+    'cd /w/t1 && herdr pane read "$HERDR_PANE_ID" | head -c 2000; echo "pane ${HERDR_PANE_ID:-none}"; sed -n \'1,5p\' test/a.test.ts; grep -n "SessionStart" hooks/x.mjs',
     `gh pr edit 1 --body "${text}"`, `gh issue create --title t --body '${text}'`, `gh issue comment 2 -b "${text}"`, `gh issue edit 2 --body="${text}"`,
     heredoc('gh pr edit 1 --body-file -', text), heredoc('cd /w/t1 && gh pr create --title "a b" --body-file -', text),
     heredoc('gh issue create -t t -F -', text, '"EOF"'), heredoc('gh pr comment 1 --repo o/r --body-file=-', text),
     `${heredoc('gh pr review 1 --comment -F -', text)}\ngh pr view 1`,
     `cat <<'EOF' > /tmp/b.md\n${text}\nEOF`, `cd /w/t1 && cat <<'EOF' >> notes.txt\n${text}\nEOF\ngh pr edit 1 --body-file notes.txt`,
     `gh pr edit 1 --title "t" -b '${text}' && gh pr view 1`,
-    // gh at the same depth as its value, inside a substitution or a subshell; another command's function or alias
-    `x=$(gh pr edit 1 -b '${text}' )`, `(cd /w/t1 && gh issue comment 2 -b '${text}' )`, `alias ll=ls; gh pr edit 1 -b '${text}'`,
-    `ghx() { ls; }; gh pr edit 1 -b '${text}'`,
+    // the call comes first, after at most a cd to a plain path; what follows it takes nothing away
+    `cd /w/t1 && gh issue comment 2 -b '${text}'`, `\n  gh pr edit 1 -b '${text}'\ngh pr view 1`,
   ];
   for (const c of allowed) assert.deepEqual(evaluate({ tool: 'shell', command: c, role: 'builder' }), { allow: true }, JSON.stringify(c));
 });

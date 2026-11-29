@@ -2065,9 +2065,12 @@ const TAKER_WORD = /read|mapfile|printf|getopts/i;
 const TAKER_ARG = { read: new Set(['-d', '-i', '-n', '-N', '-p', '-t', '-u']), mapfile: new Set(['-d', '-n', '-O', '-s', '-u', '-C', '-c']) };
 TAKER_ARG.readarray = TAKER_ARG.mapfile;
 const takenName = (t) => /[$`]/.test(t) || SEAT_VAR.test(unquote(t).split(/[<>[]/)[0]);
-// #4792: herdr's own read subcommand takes no variable name. Only the words in a row, with blanks alone between them:
-// x=$(herdr pane) read V runs the builtin
-const HERDR_READ = /((?:^|[\s(])herdr(?:[ \t]+--machine[ \t]+[\w.@-]+)?[ \t]+(?:pane|agent)[ \t]+)read(?=[ \t]|$)/g;
+// PR 197 second review: gh, herdr and cat can be redefined in too many ways to list. Shell state does not carry from one
+// tool call to the next, so a call with nothing before it in the command, but a cd to a plain path, is the program
+// itself: only that call's text is no command (#4758, #4792)
+const FIRST_CALL = String.raw`^\s*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?`;
+// herdr's own read subcommand takes no variable name
+const HERDR_READ = new RegExp(String.raw`(${FIRST_CALL}herdr(?:[ \t]+--machine[ \t]+[\w.@-]+)?[ \t]+(?:pane|agent)[ \t]+)read(?=[ \t]|$)`);
 function nameTakers(seg) {
   const w = seg.match(WORD) ?? [];
   for (let i = 0; i < w.length; i++) {
@@ -2099,52 +2102,48 @@ const isTextDoc = (line) => NOTE_LINE.test(line) || BODY_FROM_STDIN.test(GH_BODY
 // quotes it is only words). A value is dropped only when it is one quoted string that bash and PowerShell both end in the
 // same place and run nothing of: no backslash before a double quote, no curly quote, and in double quotes no command or
 // brace substitution and no backtick
-const GH_TEXT_AT = /(?<=(?:^|[;&|(\n])[ \t]*)gh[ \t]+(?:pr[ \t]+edit|issue[ \t]+(?:create|comment|edit))(?=[ \t])/g;
+const GH_TEXT_AT = new RegExp(String.raw`${FIRST_CALL}gh[ \t]+(?:pr[ \t]+edit|issue[ \t]+(?:create|comment|edit))(?=[ \t])`);
 const GH_TEXT_FLAG = /^(?:--body|--title|-b|-t)$/;
 const plainText = (v) => /^(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27)$/.test(v) && !/\\\x22|[\u2018-\u201f]/.test(v) && !(v[0] === '"' && /\$[({]|\x60/.test(v));
 // only a command that may hold such text pays for the second reading
 const MAY_HOLD_TEXT = /\bgh[ \t]+(?:pr|issue)[ \t]|\bcat[ \t]*<</; // cat > file <<W is already read by stripMessages
 const GH_WORD = /(?:\x22(?:\\.|[^\x22\\])*\x22|\x27[^\x27]*\x27|\\.|[^\s;&|\x22\x27\\])+/y;
-// PR 197 review: gh, herdr or cat given another meaning in the same command may run what reads as text, so then nothing
-// is: a function in either shell, bash's alias, PowerShell's alias commands and its function: and alias: drives. Each
-// pattern repeats only over blanks, and the alias pair is two tests of one segment, so it is linear
-const OWN_FUNCTION = /(?<![\w.-])(?:gh|herdr|cat)[ \t]*\([ \t]*\)|\b(?:(?:function|filter)[ \t]+(?:(?:global|script|local|private):)?|(?:function|alias):[\\/]?)(?:gh|herdr|cat)(?![\w.-])/i;
-const ALIAS_MAKER = /(?<![\w.-])(?:alias|set-alias|new-alias|sal|nal)(?![\w.-])/i;
-const ALIASED = /(?<![\w./-])(?:gh|herdr|cat)(?![\w./-])/i;
-const redefinesReader = (command) => OWN_FUNCTION.test(command) || (command.match(SEGMENTS) ?? []).some((s) => ALIAS_MAKER.test(s) && ALIASED.test(s));
 function seatText(command) {
-  if (!MAY_HOLD_TEXT.test(command) || redefinesReader(command)) return stripMessages(command);
+  if (!MAY_HOLD_TEXT.test(command)) return stripMessages(command);
   const docs = [];
-  const text = replaceHeredocs(stripMessages(command), (all, line, id) => (isTextDoc(line) ? `${line}\n${id}` : all), docs);
+  // a heredoc is text only when its header is the command's first line, so only the first one read can be. stripMessages
+  // takes arguments and bodies out, never a statement, so what comes first still does
+  const kept = stripMessages(command);
+  const opening = /^\s*([^\n]*)/.exec(kept)[1];
+  let later = false;
+  const text = replaceHeredocs(kept, (all, line, id) => {
+    const first = !later && line.trimStart() === opening;
+    later = true;
+    return first && isTextDoc(line) ? `${line}\n${id}` : all;
+  }, docs);
+  const head = GH_TEXT_AT.exec(text);
+  if (!head) return text;
   const bash = bashReader(text);
   const isCode = codeReader(text, docs, bash);
-  let out = '', done = 0;
-  GH_TEXT_AT.lastIndex = 0;
-  for (let m; (m = GH_TEXT_AT.exec(text));) {
-    if (!isCode(m.index)) continue;
-    // #4827, as in stripMessageArgs: -b and -t are bash's options too, so a value deeper than gh, or past a point where
-    // gh's own level closed, is another command's
-    const depth = bash.open.length;
-    bash.low = depth;
-    let i = GH_TEXT_AT.lastIndex, flagged = false;
-    for (;;) {
-      ARG_BLANKS.lastIndex = i;
-      if (!ARG_BLANKS.test(text)) break;
-      const from = ARG_BLANKS.lastIndex;
-      GH_WORD.lastIndex = from;
-      const word = GH_WORD.exec(text)?.[0];
-      if (word === undefined) break;
-      i = from + word.length;
-      const eq = /^(?:--body|--title)=/.exec(word)?.[0].length ?? 0;
-      const value = flagged ? word : eq ? word.slice(eq) : '';
-      flagged = !flagged && GH_TEXT_FLAG.test(word);
-      const at = i - value.length;
-      if (!value || !plainText(value) || !isCode(at) || bash.open.length !== depth || bash.low < depth) continue;
-      out += text.slice(done, at) + '""';
-      done = i;
-      bash.skip(done);
-    }
-    GH_TEXT_AT.lastIndex = i;
+  let out = '', done = 0, i = head[0].length, flagged = false;
+  for (;;) {
+    ARG_BLANKS.lastIndex = i;
+    if (!ARG_BLANKS.test(text)) break;
+    const from = ARG_BLANKS.lastIndex;
+    GH_WORD.lastIndex = from;
+    const word = GH_WORD.exec(text)?.[0];
+    if (word === undefined) break;
+    i = from + word.length;
+    const eq = /^(?:--body|--title)=/.exec(word)?.[0].length ?? 0;
+    const value = flagged ? word : eq ? word.slice(eq) : '';
+    flagged = !flagged && GH_TEXT_FLAG.test(word);
+    const at = i - value.length;
+    // #4827, as in stripMessageArgs: -b and -t are bash's options too, so a value deeper than this gh, which stands at
+    // no depth, is another command's (a ) with nothing open leaves the reader unsure)
+    if (!value || !plainText(value) || !isCode(at) || bash.open.length) continue;
+    out += text.slice(done, at) + '""';
+    done = i;
+    bash.skip(done);
   }
   return out + text.slice(done);
 }
@@ -2160,9 +2159,8 @@ function seatVarChangeOne(command) {
     if (u && HIDDEN_NAME.test(seg.slice(u.index + u[0].length))) return SEAT_VARS_CHANGE;
   }
   // the word walks run only where their command names appear (a cheap test first keeps big commands fast)
-  const ownReader = redefinesReader(String(command ?? ''));
-  for (const seg of raw.match(SEGMENTS) ?? []) {
-    if ((ENV_WORD.test(seg) && envChangesSeat(seg)) || (TAKER_WORD.test(seg) && nameTakers(ownReader ? seg : seg.replace(HERDR_READ, '$1herdr-read')))) return SEAT_VARS_CHANGE;
+  for (const seg of raw.replace(HERDR_READ, '$1herdr-read').match(SEGMENTS) ?? []) {
+    if ((ENV_WORD.test(seg) && envChangesSeat(seg)) || (TAKER_WORD.test(seg) && nameTakers(seg))) return SEAT_VARS_CHANGE;
   }
   // the Env: drive and .NET take the name as text: judged unblanked (Remove-Item ("Env:" + $n), Env:CB_*)
   for (const seg of raw.match(SEGMENTS) ?? []) {
