@@ -202,6 +202,30 @@ test('Codex 0.160\'s other tools reach the catch-all hook under their own names:
   }
 });
 
+// #4916: Codex's own clock tools (namespace clock; the hook joins namespace and name with nothing between them,
+// flat_tool_name at rust-v0.172.0, and a seat's refusals named them so) read the time or wait. Nothing else is let in
+// with them: webrun reaches the network, and a name close to theirs is another tool
+test('#4916: a seat may read the time and sleep; webrun and every name beside the two clock tools stay refused', () => {
+  const seats = [{ CB_ROLE: 'builder' }, { CB_ROLE: 'reviewer', CB_AGENT: 'codex' }];
+  for (const env of seats) {
+    for (const [name, input] of [['clockcurr_time', {}], ['clocksleep', { duration_ms: 1000 }]] as [string, unknown][]) {
+      assert.equal(run(real(name, input), env).stdout, '{}', name);
+    }
+  }
+  for (const name of ['webrun', 'clock', 'clockset_alarm', 'clocksleeps', 'xclocksleep', 'clocksleep ', 'ClockSleep', 'clockcurr_time2', 'curr_time', 'sleep',
+    'clock__sleep', 'clock__curr_time', 'clock.sleep', 'mcp__clock__sleep', 'mcp__x__clocksleep', 'webclocksleep']) {
+    for (const env of seats) {
+      const out = run(real(name, { duration_ms: 1 }), env).out;
+      assert.equal(out.hookSpecificOutput?.permissionDecision, 'deny', name);
+      assert.match(out.hookSpecificOutput.permissionDecisionReason, /^Blocked: unrecognized tool/, name);
+    }
+  }
+  // a broken seat blocks them as it blocks everything: an unknown role, or a seat with no role
+  for (const env of [{ CB_ROLE: 'clockmaker' }, { CB_AGENT: 'codex' }] as Record<string, string>[]) {
+    assert.equal(run(real('clocksleep', { duration_ms: 1 }), env).out.hookSpecificOutput?.permissionDecision, 'deny', JSON.stringify(env));
+  }
+});
+
 // #4626: Codex's write_stdin fires no hook (rust-v0.160.0 write_stdin.rs), so an allowed exec_command that opens an
 // interactive session (a shell, REPL, database client or remote login) would run, unjudged, whatever write_stdin sends
 // it next. Claude's Bash has no stdin, so a board seat gets the same: the session itself is refused. Codex passes the hook
