@@ -73,31 +73,48 @@ test('reproduction on Windows: git worktree remove fails with Directory not empt
   assert.equal(existsSync(rawWt), true, 'raw git left files behind');
   assert.doesNotMatch(list(), /wt-raw/, 'raw git still unregistered the worktree');
 
-  // Now verify cb worktree remove handles both clean (no --force) and --force worktrees with the same layout
+  // Now verify cb worktree remove unlinks junctions first so git worktree remove itself succeeds cleanly (fallback: false)
   for (const force of [false, true]) {
     const wt = addWorktree(`wt-fix-${force ? 'force' : 'clean'}`);
     addPnpmJunctionLayout(wt);
     const res = removeWorktree(wt, { cwd: repo, force });
-    assert.equal(res.fallback, true);
+    assert.equal(res.unlinked, 1);
+    assert.equal(res.fallback, false);
     assert.equal(existsSync(wt), false, 'worktree folder removed completely');
     assert.doesNotMatch(list(), new RegExp(`wt-fix-${force ? 'force' : 'clean'}`), 'worktree unregistered');
   }
 });
 
-test('cb worktree remove preserves the target of a live junction/symlink pointing outside the worktree', () => {
+test('cb worktree remove preserves the target of a live junction/symlink pointing outside the worktree (no pnpm layout, and reached before .pnpm)', () => {
   const { root, repo, addWorktree, list } = makeRepo();
-  const outside = join(root, 'outside-precious');
-  mkdirSync(outside);
-  writeFileSync(join(outside, 'keep.txt'), 'do not delete\n');
-  const wt = addWorktree('wt-outside-link');
-  mkdirSync(join(wt, 'node_modules'), { recursive: true });
-  symlinkSync(outside, join(wt, 'node_modules', 'ext'), process.platform === 'win32' ? 'junction' : 'dir');
-  if (process.platform === 'win32') addPnpmJunctionLayout(wt); // ensure fallback rmSync path runs too
 
-  removeWorktree(wt, { cwd: repo, force: true });
-  assert.equal(existsSync(wt), false);
-  assert.doesNotMatch(list(), /wt-outside-link/);
-  assert.equal(existsSync(join(outside, 'keep.txt')), true, 'outside target must stay intact');
+  // Case 1: top-level node_modules is itself a junction to another checkout's node_modules (no pnpm layout), with and without --force
+  for (const force of [false, true]) {
+    const outside = join(root, `outside-nm-${force ? 'force' : 'clean'}`);
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'canary.txt'), 'do not delete\n');
+    const wt = addWorktree(`wt-top-junc-${force ? 'force' : 'clean'}`);
+    symlinkSync(outside, join(wt, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+
+    removeWorktree(wt, { cwd: repo, force });
+    assert.equal(existsSync(wt), false, 'worktree removed');
+    assert.doesNotMatch(list(), new RegExp(`wt-top-junc-${force ? 'force' : 'clean'}`));
+    assert.equal(existsSync(join(outside, 'canary.txt')), true, `outside canary must survive (force=${force})`);
+  }
+
+  // Case 2: nested outside junction named '-ext' (alphabetically before '.pnpm') beside a pnpm layout
+  const outside2 = join(root, 'outside-before-pnpm');
+  mkdirSync(outside2);
+  writeFileSync(join(outside2, 'canary.txt'), 'do not delete\n');
+  const wt2 = addWorktree('wt-before-pnpm');
+  mkdirSync(join(wt2, 'node_modules'), { recursive: true });
+  symlinkSync(outside2, join(wt2, 'node_modules', '-ext'), process.platform === 'win32' ? 'junction' : 'dir');
+  if (process.platform === 'win32') addPnpmJunctionLayout(wt2);
+
+  removeWorktree(wt2, { cwd: repo, force: true });
+  assert.equal(existsSync(wt2), false);
+  assert.doesNotMatch(list(), /wt-before-pnpm/);
+  assert.equal(existsSync(join(outside2, 'canary.txt')), true, 'outside canary behind -ext must survive');
 });
 
 test('cb worktree remove refuses main checkout, unregistered folders, symlinks, cwd inside target, locked and dirty worktrees by name', () => {
@@ -107,24 +124,24 @@ test('cb worktree remove refuses main checkout, unregistered folders, symlinks, 
   assert.throws(() => removeWorktree(repo, { cwd: repo, force: true }), /main checkout.*refusing/i);
   assert.equal(existsSync(join(repo, 'a.txt')), true);
 
-  // Unregistered folder
+  // Unregistered folder (refusal names next step)
   const stranger = join(root, 'not-a-worktree');
   mkdirSync(stranger);
   writeFileSync(join(stranger, 'secret.txt'), 'keep\n');
-  assert.throws(() => removeWorktree(stranger, { cwd: repo, force: true }), /not a registered linked worktree/i);
+  assert.throws(() => removeWorktree(stranger, { cwd: repo, force: true }), /not a registered linked worktree.*git worktree list/i);
   assert.equal(existsSync(join(stranger, 'secret.txt')), true);
 
-  // Symlink / junction pointing to a registered worktree (live and dangling)
+  // Symlink / junction pointing to a registered worktree (live and dangling; refusal names next step)
   const wt = addWorktree('wt-real');
   const alias = join(root, 'wt-alias');
   symlinkSync(wt, alias, process.platform === 'win32' ? 'junction' : 'dir');
-  assert.throws(() => removeWorktree(alias, { cwd: repo, force: true }), /symbolic link or junction/i);
+  assert.throws(() => removeWorktree(alias, { cwd: repo, force: true }), /symbolic link or junction.*git worktree list/i);
   assert.equal(existsSync(wt), true);
   assert.match(list(), /wt-real/);
 
   const dangling = join(root, 'wt-dangling');
   symlinkSync(join(root, 'does-not-exist'), dangling, process.platform === 'win32' ? 'junction' : 'dir');
-  assert.throws(() => removeWorktree(dangling, { cwd: repo, force: true }), /symbolic link or junction/i);
+  assert.throws(() => removeWorktree(dangling, { cwd: repo, force: true }), /symbolic link or junction.*git worktree list/i);
 
   // Current working directory inside target worktree
   assert.throws(() => removeWorktree(wt, { cwd: wt, force: true }), /current directory is inside/i);
@@ -205,7 +222,7 @@ test('cb worktree remove stops a worktree test Postgres cluster before removing,
   }
 });
 
-test('CLI cb worktree remove works offline with --json and is allowed by the guard for every seat role including reviewer', () => {
+test('CLI cb worktree remove works offline with --json and is allowed by the board guard (kit/guard/core.mjs) for every seat role', () => {
   const { repo, addWorktree, list } = makeRepo();
   const wt = addWorktree('wt-cli');
   if (process.platform === 'win32') addPnpmJunctionLayout(wt);

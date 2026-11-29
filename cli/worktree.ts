@@ -1,18 +1,19 @@
 // #5007: safe removal of a git linked worktree on Windows (and elsewhere), usable by read-only seats (reviewer, qa,
-// investigator) whose guard blocks Remove-Item / rm. On Windows, pnpm's node_modules/.pnpm layout places NTFS directory
-// junctions alphabetically after their targets; git worktree remove deletes the target first, fails on the now-dangling
-// junction with "Directory not empty" (exit 255), leaves node_modules and later entries behind, and still unregisters
-// the worktree. This command removes ONLY a linked worktree currently registered by git for this repo (never the main
-// checkout, an unregistered folder, a symlink, a locked worktree, or one holding cwd), stops any worktree test Postgres
-// cluster first, checks no process holds it on Windows before modifying anything, and cleans up leftover files only
-// after git itself has unregistered that worktree.
+// investigator). On Windows, Git for Windows treats live NTFS junctions as real directories (following them and deleting
+// outside targets!) and fails on dangling NTFS junctions (such as pnpm's node_modules/.pnpm/node_modules/* once git
+// deletes .pnpm/@* first) with "Directory not empty" (exit 255) after unregistering the worktree.
+// This command removes ONLY a linked worktree currently registered by git for this repo (never the main checkout, an
+// unregistered folder, a symlink, a locked worktree, one holding cwd, or a dirty worktree without --force), stops any
+// worktree test Postgres cluster first, checks no process holds it on Windows before modifying anything, walks the
+// worktree with lstat to unlink every symlink/junction itself without recursing into link targets, and then runs
+// git worktree remove.
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { ownTestPg, stopTestPg } from '../db/pg.ts';
 
 export type WorktreeEntry = { path: string; locked: boolean; lockReason?: string; prunable: boolean; bare: boolean };
-export type RemoveResult = { removed: string; fallback: boolean; cluster: string | null };
+export type RemoveResult = { removed: string; unlinked: number; fallback: boolean; cluster: string | null };
 export type RemoveOpts = {
   cwd?: string;
   force?: boolean;
@@ -64,62 +65,113 @@ function listWorktrees(cwd: string): WorktreeEntry[] {
   const r = spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd, encoding: 'utf8', windowsHide: true });
   if (r.status !== 0) {
     const why = (r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).trim();
-    throw new Error(`not inside a git repository (${why})`);
+    throw new Error(`not inside a git repository (${why}). Run cb worktree remove from the repository that owns the worktree`);
   }
   return parseWorktrees(r.stdout ?? '');
 }
 
+/** Walks `root` using lstat only (never recursing into any symlink or NTFS junction) and removes every link itself. */
+export function unlinkAllLinks(root: string): number {
+  let removed = 0;
+  const stack = [root];
+  while (stack.length) {
+    const dir = stack.pop()!;
+    for (const name of readdirSync(dir)) {
+      const full = join(dir, name);
+      const st = lstatOrNull(full);
+      if (!st) continue;
+      if (st.isSymbolicLink()) {
+        try { unlinkSync(full); } catch (e: any) {
+          if (e?.code === 'EPERM' || e?.code === 'EISDIR') rmdirSync(full);
+          else throw e;
+        }
+        removed++;
+      } else if (st.isDirectory()) {
+        stack.push(full);
+      }
+    }
+  }
+  return removed;
+}
+
+/** Inspects git index entries of `worktreePath` for initialized submodules (mode 160000) and tracked symlinks (120000). */
+function inspectIndex(worktreePath: string, cwd: string): { hasInitializedSubmodule: boolean; hasTrackedSymlink: boolean } {
+  const r = spawnSync('git', ['-C', worktreePath, 'ls-files', '-z', '--stage'], { cwd, encoding: 'utf8', windowsHide: true });
+  if (r.status !== 0) return { hasInitializedSubmodule: false, hasTrackedSymlink: false };
+  let hasInitializedSubmodule = false;
+  let hasTrackedSymlink = false;
+  for (const entry of (r.stdout ?? '').split('\0')) {
+    if (!entry) continue;
+    const tab = entry.indexOf('\t');
+    if (tab < 0) continue;
+    const mode = entry.slice(0, 6);
+    const rel = entry.slice(tab + 1);
+    if (mode === '120000') hasTrackedSymlink = true;
+    if (mode === '160000' && lstatOrNull(join(worktreePath, rel, '.git'))) hasInitializedSubmodule = true;
+  }
+  return { hasInitializedSubmodule, hasTrackedSymlink };
+}
+
 /** Removes a registered linked worktree of the repository at `opts.cwd`, refusing anything else by name. */
 export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): RemoveResult {
-  if (!targetArg || !targetArg.trim()) throw new Error('usage: cb worktree remove <path> [--force]');
+  if (!targetArg || !targetArg.trim()) throw new Error('usage: cb worktree remove <path> [--force]. Details: cb help worktree');
   const cwd = opts.cwd ?? process.cwd();
   const force = !!opts.force;
   const platform = opts.platform ?? process.platform;
   const stopCluster = opts.stopCluster ?? stopTestPg;
 
   const entries = listWorktrees(cwd);
-  if (!entries.length) throw new Error('no git worktrees found for this repository');
+  if (!entries.length) throw new Error('no git worktrees found for this repository. Run git worktree list to inspect');
   const [main, ...linked] = entries;
 
   const rawAbs = resolve(cwd, targetArg);
   if (lstatOrNull(rawAbs)?.isSymbolicLink()) {
-    throw new Error(`${targetArg} is a symbolic link or junction: refusing to remove it`);
+    throw new Error(`${targetArg} is a symbolic link or junction: refusing to remove it. Pass the real worktree path from git worktree list`);
   }
 
   const targetKey = normPath(rawAbs, platform);
   if (targetKey === normPath(main!.path, platform)) {
-    throw new Error(`${targetArg} is the main checkout, not a linked worktree: refusing to remove it`);
+    throw new Error(`${targetArg} is the main checkout, not a linked worktree: refusing to remove it. Pick a linked worktree from git worktree list`);
   }
 
   const entry = linked.find((e) => normPath(e.path, platform) === targetKey);
   if (!entry) {
-    throw new Error(`${targetArg} is not a registered linked worktree of this repository: refusing to touch it`);
+    throw new Error(`${targetArg} is not a registered linked worktree of this repository: refusing to touch it. Run cb worktree remove from the repo that owns it (see git worktree list)`);
   }
 
   const cwdKey = normPath(cwd, platform);
   const entryKey = normPath(entry.path, platform);
   if (cwdKey === entryKey || cwdKey.startsWith(`${entryKey}/`)) {
-    throw new Error(`your current directory is inside ${entry.path}: move to the main checkout first`);
+    throw new Error(`your current directory is inside ${entry.path}: move to the main checkout first and run cb worktree remove again`);
   }
 
   if (entry.locked) {
-    throw new Error(`${entry.path} is a locked worktree${entry.lockReason ? ` (${entry.lockReason})` : ''}: unlock it with git worktree unlock before removing`);
+    throw new Error(`${entry.path} is a locked worktree${entry.lockReason ? ` (${entry.lockReason})` : ''}: run git worktree unlock ${entry.path} before removing`);
   }
 
   const entryStat = lstatOrNull(entry.path);
   if (entryStat?.isSymbolicLink()) {
-    throw new Error(`${entry.path} is a symbolic link or junction: refusing to remove it`);
+    throw new Error(`${entry.path} is a symbolic link or junction: refusing to remove it. Inspect git worktree list and remove the link by hand`);
   }
   const onDisk = entryStat !== null;
+
+  let hasTrackedSymlink = false;
+  if (onDisk) {
+    const idx = inspectIndex(entry.path, cwd);
+    if (idx.hasInitializedSubmodule) {
+      throw new Error(`${entry.path} contains an initialized submodule: deinit or remove the submodule first, or run git worktree remove --force --force`);
+    }
+    hasTrackedSymlink = idx.hasTrackedSymlink;
+  }
 
   if (!force && onDisk) {
     const st = spawnSync('git', ['-C', entry.path, 'status', '--porcelain', '--untracked-files=normal'],
       { cwd, encoding: 'utf8', windowsHide: true });
     if (st.status !== 0) {
-      throw new Error(`could not check worktree status for ${entry.path}: ${(st.stderr || st.stdout || `exit ${st.status}`).trim()}`);
+      throw new Error(`could not check worktree status for ${entry.path}: ${(st.stderr || st.stdout || `exit ${st.status}`).trim()}. Inspect git -C ${entry.path} status`);
     }
     if ((st.stdout ?? '').trim()) {
-      throw new Error(`${entry.path} has modified or untracked files: commit or discard them, or pass --force`);
+      throw new Error(`${entry.path} has modified or untracked files: commit or discard them, or pass --force (permanently discards them)`);
     }
   }
 
@@ -128,7 +180,7 @@ export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Remove
   if (onDisk && existsSync(join(entry.path, '.pgdata', 'PG_VERSION')) && ownTestPg(entry.path, platform)) {
     const stopped = stopCluster(entry.path);
     if (!stopped.ok) {
-      throw new Error(`could not stop the test Postgres cluster in ${join(entry.path, '.pgdata')}: ${stopped.message}`);
+      throw new Error(`could not stop the test Postgres cluster in ${join(entry.path, '.pgdata')}: ${stopped.message}. Stop it with node db/setup.ts --test --stop and retry`);
     }
     cluster = stopped.message;
   }
@@ -148,39 +200,47 @@ export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Remove
     try {
       renameSync(probe, entry.path);
     } catch (e: any) {
-      throw new Error(`could not restore ${probe} to ${entry.path} (${e?.code ?? e?.message})`);
+      throw new Error(`could not restore ${probe} to ${entry.path} (${e?.code ?? e?.message}): rename it back and retry`);
     }
   }
 
-  const rmArgs = ['worktree', 'remove', ...(force ? ['--force'] : []), '--', entry.path];
+  // Remove every symlink and Windows NTFS junction inside the worktree BEFORE calling git worktree remove:
+  // Git for Windows follows live junctions and deletes their outside targets, and fails on dangling pnpm junctions
+  // with "Directory not empty". Walking with lstat removes only the links themselves and never touches link targets.
+  const unlinked = onDisk ? unlinkAllLinks(entry.path) : 0;
+
+  // If clean worktree had a git-tracked symlink that we just unlinked above, pass --force to git so it doesn't
+  // refuse on the link we intentionally removed (cleanliness was already verified before unlinkAllLinks).
+  const gitForce = force || (hasTrackedSymlink && unlinked > 0);
+  const rmArgs = ['worktree', 'remove', ...(gitForce ? ['--force'] : []), '--', entry.path];
   const r = spawnSync('git', rmArgs, { cwd, encoding: 'utf8', windowsHide: true });
-  if (r.status === 0 && !existsSync(entry.path)) {
-    return { removed: entry.path, fallback: false, cluster };
+  if (r.status === 0 && !lstatOrNull(entry.path)) {
+    return { removed: entry.path, unlinked, fallback: false, cluster };
   }
 
   // Only remove leftover files if git itself accepted the removal and unregistered this exact worktree.
   const stillRegistered = listWorktrees(cwd).slice(1).some((e) => normPath(e.path, platform) === entryKey);
   if (stillRegistered) {
     const why = (r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).trim();
-    throw new Error(`git worktree remove failed for ${entry.path}: ${why}`);
+    throw new Error(`git worktree remove failed for ${entry.path}: ${why}. Inspect git worktree list and git -C ${entry.path} status, then retry`);
   }
 
   const leftover = lstatOrNull(entry.path);
   if (leftover) {
     if (leftover.isSymbolicLink()) {
-      throw new Error(`${entry.path} became a symbolic link or junction: refusing to remove it`);
+      throw new Error(`${entry.path} became a symbolic link or junction: refusing to remove it. Inspect and remove the link by hand`);
     }
     try {
       rmSync(entry.path, { recursive: true, force: true });
     } catch (e: any) {
-      throw new Error(`git unregistered ${entry.path}, but removing leftover files failed (${e?.code ?? e?.message}): a process may still hold a file inside it`);
+      throw new Error(`git unregistered ${entry.path}, but removing leftover files failed (${e?.code ?? e?.message}): stop any process holding a file inside it and remove the leftover folder`);
     }
     if (lstatOrNull(entry.path)) {
-      throw new Error(`git unregistered ${entry.path}, but the folder still exists`);
+      throw new Error(`git unregistered ${entry.path}, but the folder still exists: inspect and remove the leftover folder`);
     }
   }
 
-  return { removed: entry.path, fallback: true, cluster };
+  return { removed: entry.path, unlinked, fallback: true, cluster };
 }
 
 export function worktreeCmd(args: string[], opts: { force?: boolean; cwd?: string } = {}): { out: string; json: RemoveResult } {
