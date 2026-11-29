@@ -19,6 +19,7 @@ const runnerConn = () => { const c = postgres(TEST_URL, { onnotice: () => {}, co
 async function setup(logUrl = 'http://127.0.0.1:1/') {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {}}'::jsonb where slug = 'demo'`; // only a squad seat queues jobs (#4943)
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
   const runner = runnerConn();
   await runner`select cb.runner_hello('pc', ${logUrl}, ${runner.json(RECIPES as any)})`;
@@ -45,6 +46,7 @@ test('cb run queues and prints the job', async () => {
 test('cb jobs lists recipes per repo; cb run --repo sends the repo (#3703)', async () => {
   const { sql, runner } = await setup();
   await sql`select cb.ensure_project('zed')`;
+  await sql`update cb.projects set squad = '{"roles": {}}'::jsonb where slug = 'zed'`; // only a squad seat queues jobs (#4943)
   await sql`insert into cb.sessions (machine, pane, actor, project, role, repo) values ('mac','p3','Q1@mac','zed','builder','api')`;
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json([...RECIPES,
     { project: 'zed', repo: 'api', recipe: 'test', params: {}, db: false },
@@ -80,6 +82,7 @@ test('cb run lists the recipes when the recipe is unknown or missing', async () 
 test('cb run: a runner with no recipes for the project is named, not called missing (#4601)', async () => {
   const { sql } = await setup();
   await sql`select cb.ensure_project('other')`;
+  await sql`update cb.projects set squad = '{"roles": {}}'::jsonb where slug = 'other'`; // only a squad seat queues jobs (#4943)
   await sql`update cb.sessions set project = 'other' where actor = 'B1@mac'`;
   const r = cb(['run', 'check', '--sha', 'abc1234', '--project', 'other']);
   assert.equal(r.code, 1);
@@ -88,7 +91,7 @@ test('cb run: a runner with no recipes for the project is named, not called miss
 });
 
 test('recipesNone: no runner at all, or runners with none for the project', () => {
-  assert.equal(recipesNone({ runners: [] }, 'demo'), 'none: no runner is connected');
+  assert.equal(recipesNone({ runners: [] }, 'demo'), 'none: no runner is connected (run the check yourself in your own worktree: own CB_TEST_DB, --test-concurrency=1)');
   assert.match(recipesNone({ runners: [{ name: 'pc', last_seen: '2026-11-27T15:08:54Z', recipes: [{ project: 'x' }] }] }, 'demo'),
     /^none: no runner offers recipes for demo \(runners: pc, seen 2026-11-27 15:08Z\)/);
 });
@@ -167,7 +170,7 @@ test('cb job cancel and cb jobs', async () => {
   assert.doesNotMatch(show, /untrusted/); // the board wrote this summary, not the job
 });
 
-test('a lead\'s cb job retry, move, hold and release (#4527); cb run says when the runner is paused', async () => {
+test('a lead\'s cb job retry, move, hold and release (#4527); a paused runner queues nothing (#4943)', async () => {
   const { sql } = await setup();
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p4','L1@pc','demo','lead')`;
   const lead = { CB_ACTOR: 'L1@pc', CB_MACHINE: 'pc' };
@@ -188,7 +191,7 @@ test('a lead\'s cb job retry, move, hold and release (#4527); cb run says when t
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /queued \(\d+ ahead\), again for job #1/);
   await sql`select cb.runner_set('pc', 'paused', 'ahmed')`;
-  assert.match(cb(['run', 'test', '--sha', 'abc1234', '--files', 'd.test.ts', '--project', 'demo']).out, /the runner is paused/);
+  assert.match(cb(['run', 'test', '--sha', 'abc1234', '--files', 'd.test.ts', '--project', 'demo']).err, /no runner is live for demo: run the check yourself/);
 });
 
 test('cb job log reads from the runner, 403 and a dead runner say why', async () => {

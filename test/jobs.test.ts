@@ -15,6 +15,7 @@ const runnerConn = () => { const c = postgres(TEST_URL, { onnotice: () => {}, co
 async function setup() {
   const sql = await freshDb(); clients.push(sql); // cb-web: Ahmed's dashboard
   await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {}}'::jsonb where slug = 'demo'`; // only a squad seat queues jobs (#4943)
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder'), ('pc','p4','orch@pc','demo','lead')`;
   const runner = runnerConn();
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json(RECIPES as any)})`;
@@ -259,6 +260,7 @@ const ZED = [
 async function setupRepos() {
   const s = await setup();
   await s.sql`select cb.ensure_project('zed')`;
+  await s.sql`update cb.projects set squad = '{"roles": {}}'::jsonb where slug = 'zed'`;
   await s.sql`insert into cb.sessions (machine, pane, actor, project, role, repo) values ('mac','p9','zed-dashboard-B1@mac','zed','builder','dashboard')`;
   await s.runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${s.runner.json([...RECIPES, ...ZED] as any)})`;
   const addRepo = (repo: string | null, actor = 'zed-dashboard-B1@mac') =>

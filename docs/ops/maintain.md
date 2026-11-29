@@ -745,8 +745,11 @@ a new volume and a restore, never just a new image tag.
 
 ## PC job runner
 
-Heavy checks (type checks, test suites, builds, DB tests) run on the PC, not on the Macs: sessions queue them with
-`cb run` and get the result as a message. One runner serves all projects.
+While the runner is live, squad seats run their heavy checks (type checks, test suites, builds, DB tests) on the PC:
+they queue them with `cb run` and get the result as a message. One runner serves all projects. Live: not paused or
+draining, and a beat in the last 90 s (`cb jobs` says it on its first line). The board queues nothing when no live
+runner offers the recipe, or for a caller with no role in the project's squad: that session runs the check itself, in
+its own worktree (own `CB_TEST_DB`, `--test-concurrency=1`).
 
 Set up, once, on the PC:
 
