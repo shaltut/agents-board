@@ -1454,9 +1454,9 @@ const KEY_CHANGER = new RegExp(String.raw`(?<![\w.$-])(?:${KEY_CHANGERS})(?:\.ex
 // code fed to an interpreter on its input stands on other lines than its name, so then the whole command is judged
 const fedKeyCode = (text) => KEY_DIR.test(text) && text.split('\n').some((line) => line.includes('<<') && KEY_CHANGER.test(line));
 // the command cut at ; & | and line ends outside quotes, so a pipe in a quoted pattern leaves the reader beside the
-// file. A line end closes any quote. One pass. escapes: \ escapes, as bash reads it; false reads it as PowerShell does,
-// where "C:\x\" is a whole string. A misread can cut as well as join, so a caller judges this beside the other cuts
-function quotedSegments(text, escapes = true) {
+// file. A line end closes any quote. One pass. escape: bash's \ or PowerShell's backtick (\x60), where "C:\x\" is a
+// whole string. A misread can cut as well as join, so a caller judges this beside the other cuts
+function quotedSegments(text, escape = '\\') {
   const out = [];
   let from = 0, quote = '';
   for (let i = 0; i < text.length; i++) {
@@ -1464,12 +1464,12 @@ function quotedSegments(text, escapes = true) {
     if (c === '\n') quote = '';
     else if (quote) {
       if (c === quote) quote = '';
-      else if (escapes && c === '\\' && quote === '"') i++;
+      else if (c === escape && quote === '"') i++;
       continue;
     } else if (c === '"' || c === "'") {
       quote = c;
       continue;
-    } else if (escapes && c === '\\' && text[i + 1] !== '\n') { // the raw reading cuts at every line end (joinLines)
+    } else if (c === escape && text[i + 1] !== '\n') { // the raw reading cuts at every line end (joinLines)
       i++;
       continue;
     } else if (c !== ';' && c !== '&' && c !== '|') continue;
@@ -1530,7 +1530,7 @@ const SERVER_PASSWORD = 'server password (#4892): an OpenCode seat\'s server pas
 // those outside quotes (quotedSegments, both ways). Any one blocks. The quoted cuts come before dequote, which would
 // take the "" of "x\"" for an empty string and lose the quote's end
 const clean = (t) => dequote(t).replace(EXCLUDE, ' ');
-const cutsOf = (stripped) => [clean(stripped).match(SEGMENTS) ?? [], quotedSegments(stripped).map(clean), quotedSegments(stripped, false).map(clean)];
+const cutsOf = (stripped) => [clean(stripped).match(SEGMENTS) ?? [], quotedSegments(stripped).map(clean), quotedSegments(stripped, '\x60').map(clean)];
 function dumpsPassword(segments) {
   let dumped = false;
   for (const seg of segments) {
@@ -1545,8 +1545,11 @@ function passwordRead(stripped) {
   const text = clean(stripped);
   if (PASSWORD_EXPANDED.test(text) || (RUNS_CODE.test(text) && PASSWORD_IN_CODE.test(text))) return true;
   if (cutsOf(stripped).some(dumpsPassword)) return true;
-  // the pid made plain first: a pipe inside its substitution would cut the reader from the path
-  return cutsOf(stripped.replace(PROC_ENVIRONS, '/proc/0/environ')).some((cut) => cut.some((seg) => PROC_ENVIRON.test(seg) && SECRET_READER.test(seg)));
+  // the pid made plain first: a pipe inside its substitution would cut the reader from the path. Made plain both before
+  // and after clean: the quoted cuts need it before, and the "" pairs clean takes out count against the pid's length
+  const plain = (t) => t.replace(PROC_ENVIRONS, '/proc/0/environ');
+  const readsEnviron = (seg) => PROC_ENVIRON.test(seg) && SECRET_READER.test(seg);
+  return [plain(text).match(SEGMENTS) ?? [], ...cutsOf(plain(stripped))].some((cut) => cut.some(readsEnviron));
 }
 // cheap first: a text with none of these asks for neither
 const PASSWORD_HINT = /opencode|passw|environ|(?<![\w.$\\/-])ps\s/i;

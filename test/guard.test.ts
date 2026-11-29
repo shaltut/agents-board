@@ -911,6 +911,8 @@ const secretReads = [
   `bash -c "grep -E 'KEY|TOKEN' .env"`, "grep -E 'KEY|TOKEN' \\\n .env", 'grep -E "KEY|TOKEN" .e""nv',
   // a PowerShell path ending in \ before its closing quote, where bash reads an escaped quote
   String.raw`Set-Location "C:\work\app\"; Select-String "KEY|TOKEN" .env`,
+  // PR 243 review: PowerShell's escape is the backtick, outside quotes and inside "..."
+  'Select-String -NotMatch zz`|y .env', 'Select-String "a`"|b" .env',
 ];
 const secretUses = [
   // #4914: the same searches aimed elsewhere, and a file named in another command than the search, pass
@@ -1075,6 +1077,8 @@ const passwordReads = [
   'ps eww', 'ps eww -p $PPID', 'ps auxe', 'ps auxeww | grep opencode', 'ps -wwE -p 4242', 'ps -p 4242 -E',
   // #4914: the same cut at a quoted pipe
   "grep -a -E 'KEY|TOKEN' /proc/1234/environ", "env | grep -E 'HOME|opencode'", 'printenv | grep -iE "user|passw"',
+  // PR 243 review: the "" pairs inside a substitution count against the pid's length until they are taken out
+  `cat /proc/$(pgrep o${'""'.repeat(45)}pencode | head -1)/environ`,
 ];
 const passwordUses = [
   'grep -rn OPENCODE_SERVER_PASSWORD cli kit', 'rg "OPENCODE_SERVER_PASSWORD" docs', 'git log -S OPENCODE_SERVER_PASSWORD --oneline',
@@ -1793,6 +1797,7 @@ test('long commands stay fast', () => {
     // #4914: the quote-aware cuts read the text once each, whatever the quotes do
     ['secrets, 200 KB of quoted pipes naming .env', asBuilder('ls .env ' + kb200('"a|b" '))],
     ['secrets, 200 KB of open quotes and escapes naming .env', asBuilder('ls .env ' + kb200('"\\"|\' '))],
+    ['secrets, 200 KB of backtick escapes and quotes naming .env', asBuilder('ls .env ' + kb200('"`"|`;\' '))],
     // the fence (#4345): a fence path everywhere, with and without a writer, reads each test once
     ['fence, 200 KB of fence-path reads, as a builder', asBuilder(kb200('cat ~/.claude/settings.json; '))],
     ['fence, 200 KB of fence paths then a copy, as a builder', asBuilder(kb200('ls ~/.claude-board/guard ') + '; cp a b')],
