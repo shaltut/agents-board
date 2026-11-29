@@ -552,7 +552,8 @@ supervisor reach the board through its API with a per-machine key. **Every step 
     to the server could still make addresses up. The first fix closes that.
 
   Never set `1` while anything but Cloudflare can reach those ports.
-- Every machine has its keys and is switched to the API, **in this order**:
+- Every machine has its keys and is switched to the API, **one machine at a time, the Mac first** (its keys and
+  switch, then the PC's), each **in this order**. The Mac then passes its gate below before the PC starts:
   1. Install the keys, for each kind the machine runs (`machine`, `runner`, `supervisor`), **the machine key first**.
      A key is stored for one board (#4929), so give its address to that one command, with the key on stdin:
      `CB_BOARD_URL=https://<board> cb key install <kind>` (in PowerShell, set `$env:CB_BOARD_URL` first and remove it
@@ -568,9 +569,23 @@ supervisor reach the board through its API with a per-machine key. **Every step 
      **exactly as the machine key has it, case included** (`cb key check machine` prints it). Over the API the key takes
      nothing written for any other name: once an answer, an ask or a card offer waits for such a pane, nothing more is
      pushed to it, and its relay's log says `nothing pushed: this pane is bound as ...`. Bind it again with `cb iam`, with the same project and role flags, then see that it still shows the work it held
-     (`cb mine`). Check the names once more after step 2.
-- The load test of the worker API (card #4931) has reported: all the seats of a machine share its one key, and so its
-  limits.
+     (`cb mine`). Check the names once more after step 2. More on the relay:
+     [The seat relay on the worker API](#the-seat-relay-on-the-worker-api-3222).
+- **The Mac gate (HARD), on the worker API, before any real squad restarts on the Mac** and before the PC is switched.
+  It could not be run earlier: it needs the Mac's key and the API live. With the Mac switched (the steps above), start
+  one throwaway Claude on haiku in its own herdr tab, in a scratch folder (no client data), and leave it with a relay
+  on the new code for 5 minutes or more. First see that the relay's log start line ends `on the worker API`: a relay
+  still on the database proves nothing here. Then confirm that its screen is unchanged, its cost reads 0.0000 and no
+  turn started. **If any of these fails, stop and roll the Mac back** to the database (see "Rolling back" below), and
+  do not switch the PC.
+- **The worker API under one machine key** (all the seats of a machine share it, and so its limits). The load test
+  (card #4931) has reported: with the relay reading at most about once a second under a steady stream of changes
+  (#4935), eight relays with a steady change every 300 ms peaked at **657 calls a minute with no rate-limit refusal**,
+  so the limits stay at 1200 a minute and 8 at once. That was on one machine's loopback with a nearly empty test
+  database, so real reads will take longer. Reads grow with seats, up to about 60 a minute each: about 20 busy seats
+  could use the whole limit (computed, not measured). **Run its long scenarios once on the release before the
+  cut-over** (`cb run test --sha <release sha> --files test/load-key.test.ts`, and read the `LOAD` lines: the run
+  fails only if a line never arrives), and watch the board's log for 429s afterwards.
 
   The runner's own steps, the name its key must carry among them:
   [The job runner on the worker API](#the-job-runner-on-the-worker-api-3222).
@@ -865,8 +880,9 @@ the key before the address. A replaced key needs no restart.
 1200 requests a minute and 8 calls at once. Every relay reads its inbox after each board change, so a machine with many
 seats can reach both. A relay sends a refused call again for up to 10 s, then reads again within 30 s, so a refused
 read makes messages late. It sends a refused delivery mark again for up to 75 s, past the per-minute window; a mark
-still refused then has the same lines pushed again. Not load-tested. If the board's log shows many 429s for a machine
-key, raise `CB_API_RATE` (it moves the per-minute limit only).
+still refused then has the same lines pushed again. What the load test measured, and what it did not, is in the
+[cut-over](#cut-over-workers-off-the-database-3222-s7), "Before the day". If the board's log shows many 429s for a
+machine key, raise `CB_API_RATE` (it moves the per-minute limit only).
 
 ## Supervisor
 
