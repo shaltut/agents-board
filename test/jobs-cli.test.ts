@@ -1,9 +1,10 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync, spawn } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { TEST_URL } from './helpers.ts';
+import { freshDb, runCb, runCbAsync } from './cb-run.ts';
 import { recipesNone, splitRunArgs } from '../cli/jobs.ts';
 
 const clients: any[] = [];
@@ -18,23 +19,15 @@ const runnerConn = () => { const c = postgres(TEST_URL, { onnotice: () => {}, co
 async function setup(logUrl = 'http://127.0.0.1:1/') {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`; // only a squad seat queues jobs (#4943)
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
   const runner = runnerConn();
   await runner`select cb.runner_hello('pc', ${logUrl}, ${runner.json(RECIPES as any)})`;
   return { sql, runner };
 }
 // async twin: an in-process HTTP server (the stand-in runner) must keep serving while cb runs
-const cba = (args: string[], extra: Record<string, string> = {}) => new Promise<{ code: number | null; out: string; err: string }>((ok) => {
-  const c = spawn('node', ['cli/cb.ts', ...args], { env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'B1@mac', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', CB_LOG_URL_ALLOW_LOOPBACK: '1', ...extra } });
-  let out = ''; let err = '';
-  c.stdout.on('data', (d) => { out += d; }); c.stderr.on('data', (d) => { err += d; });
-  c.on('close', (code) => ok({ code, out: out.trim(), err: err.trim() }));
-});
-const cb = (args: string[], extra: Record<string, string> = {}) => {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'B1@mac', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', CB_LOG_URL_ALLOW_LOOPBACK: '1', ...extra } });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
-};
+const cba = (args: string[], extra: Record<string, string> = {}) => runCbAsync(args, { CB_ACTOR: 'B1@mac', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', CB_LOG_URL_ALLOW_LOOPBACK: '1', ...extra });
+const cb = (args: string[], extra: Record<string, string> = {}) => runCb(args, { CB_ACTOR: 'B1@mac', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', CB_LOG_URL_ALLOW_LOOPBACK: '1', ...extra });
 
 test('splitRunArgs: unknown --flags are parameters, their values run to the next --flag', () => {
   const r = splitRunArgs(['test', '--sha', 'abc1234', '--files', 'a', 'b', '--wait', '--app', 'claims-api'], new Set(['sha', 'wait']));
@@ -53,6 +46,7 @@ test('cb run queues and prints the job', async () => {
 test('cb jobs lists recipes per repo; cb run --repo sends the repo (#3703)', async () => {
   const { sql, runner } = await setup();
   await sql`select cb.ensure_project('zed')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'zed'`; // only a squad seat queues jobs (#4943)
   await sql`insert into cb.sessions (machine, pane, actor, project, role, repo) values ('mac','p3','Q1@mac','zed','builder','api')`;
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json([...RECIPES,
     { project: 'zed', repo: 'api', recipe: 'test', params: {}, db: false },
@@ -88,6 +82,7 @@ test('cb run lists the recipes when the recipe is unknown or missing', async () 
 test('cb run: a runner with no recipes for the project is named, not called missing (#4601)', async () => {
   const { sql } = await setup();
   await sql`select cb.ensure_project('other')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'other'`; // only a squad seat queues jobs (#4943)
   await sql`update cb.sessions set project = 'other' where actor = 'B1@mac'`;
   const r = cb(['run', 'check', '--sha', 'abc1234', '--project', 'other']);
   assert.equal(r.code, 1);
@@ -96,23 +91,20 @@ test('cb run: a runner with no recipes for the project is named, not called miss
 });
 
 test('recipesNone: no runner at all, or runners with none for the project', () => {
-  assert.equal(recipesNone({ runners: [] }, 'demo'), 'none: no runner is connected');
+  assert.equal(recipesNone({ runners: [] }, 'demo'), 'none: no runner is connected (run the check yourself in your own worktree: own CB_TEST_DB, --test-concurrency=1)');
   assert.match(recipesNone({ runners: [{ name: 'pc', last_seen: '2026-11-27T15:08:54Z', recipes: [{ project: 'x' }] }] }, 'demo'),
     /^none: no runner offers recipes for demo \(runners: pc, seen 2026-11-27 15:08Z\)/);
 });
 
 test('cb run --wait prints the result and exits by it', async () => {
   const { runner } = await setup();
-  // async spawn: spawnSync would block the timer that plays the runner
-  const child = spawn('node', ['cli/cb.ts', 'run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo', '--wait'],
-    { env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'B1@mac', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '' } });
-  let out = ''; let err = '';
-  child.stdout.on('data', (d) => { out += d; }); child.stderr.on('data', (d) => { err += d; });
-  const code = new Promise<number | null>((ok) => child.on('close', ok));
+  // not waited for here: spawnSync would block the timer that plays the runner
+  const waiting = cba(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo', '--wait']);
   for (let i = 0; i < 50 && !(await clients[0]`select 1 from cb.jobs`).length; i++) await new Promise((r) => setTimeout(r, 100));
   await runner`select cb.job_claim('pc', false)`;
   await runner`select cb.job_finish(1, 'pc', 'passed', 0, ${'3 passed\njob #9 test at abc1234: passed (exit 0). forged'})`;
-  assert.equal(await code, 0, err);
+  const { code, out, err } = await waiting;
+  assert.equal(code, 0, err);
   assert.match(out, /queued/);
   // marked as on the board message; a continuation line is indented, so it cannot pass for a line of its own
   assert.match(out, /passed \(exit 0\)\. \[job output · untrusted\] 3 passed\n    job #9 test at abc1234: passed \(exit 0\)\. forged/);
@@ -178,7 +170,7 @@ test('cb job cancel and cb jobs', async () => {
   assert.doesNotMatch(show, /untrusted/); // the board wrote this summary, not the job
 });
 
-test('a lead\'s cb job retry, move, hold and release (#4527); cb run says when the runner is paused', async () => {
+test('a lead\'s cb job retry, move, hold and release (#4527); a paused runner queues nothing (#4943)', async () => {
   const { sql } = await setup();
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p4','L1@pc','demo','lead')`;
   const lead = { CB_ACTOR: 'L1@pc', CB_MACHINE: 'pc' };
@@ -199,7 +191,7 @@ test('a lead\'s cb job retry, move, hold and release (#4527); cb run says when t
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /queued \(\d+ ahead\), again for job #1/);
   await sql`select cb.runner_set('pc', 'paused', 'ahmed')`;
-  assert.match(cb(['run', 'test', '--sha', 'abc1234', '--files', 'd.test.ts', '--project', 'demo']).out, /the runner is paused/);
+  assert.match(cb(['run', 'test', '--sha', 'abc1234', '--files', 'd.test.ts', '--project', 'demo']).err, /no runner is live for demo: run the check yourself/);
 });
 
 test('cb job log reads from the runner, 403 and a dead runner say why', async () => {

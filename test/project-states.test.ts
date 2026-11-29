@@ -4,9 +4,9 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
+import { TEST_URL } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
+import { freshDb, machineFor, runCb } from './cb-run.ts';
 
 const { app } = await import('../server/main.ts');
 const { sql: serverSql } = await import('../server/db.ts');
@@ -284,6 +284,7 @@ test('notices: one message per seat bound to the project or holding its cards, o
 
 test('runner: cb run is refused in words, job_claim skips the project\'s jobs and takes the next project\'s, enable wakes the runner', async () => {
   const { sql, session, set } = await setup();
+  await seats(sql);
   const runner = conn('cb-runner/test');
   const recipe = (p: string) => ({ project: p, recipe: 'test', params: { files: { min: 1, max: 20 } }, db: false });
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([recipe('cedar'), recipe('atlas')] as any)}, 4, 2)`;
@@ -306,9 +307,14 @@ test('runner: cb run is refused in words, job_claim skips the project\'s jobs an
   assert.equal(Number((await claim()).id), Number(waiting.id));
 });
 
+/** Only a squad seat queues runner jobs (#4943): both projects get a squad and their sessions a role. */
+const seats = (sql: any) => sql`with s as (update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb returning 1)
+  update cb.sessions set role = 'builder' where role is null`;
+
 // two cedar jobs waiting and one running, one atlas job waiting
 async function jobs() {
   const s = await setup();
+  await seats(s.sql);
   const runner = conn('cb-runner/test');
   const recipe = (p: string) => ({ project: p, recipe: 'test', params: { files: { min: 1, max: 20 } }, db: false });
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([recipe('cedar'), recipe('atlas')] as any)}, 4, 2)`;
@@ -420,9 +426,7 @@ test('server: project_state is Ahmed\'s (another admin 403), the preview counts,
 
 // ---------------------------------------------------------------- the CLI words
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W2@pc', HERDR_PANE_ID: '', CB_MACHINE: 'pc', CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env } });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'W2@pc', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'W2@pc', 'pc'), CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 
 test('cb next, cb start, cb add, cb bug, cb brief and cb tick say a project is disabled, in words', async () => {

@@ -16,30 +16,31 @@ const WIN = process.platform === 'win32';
 const NAME = 'pc-test';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code !== 'ESRCH'; } };
-const killTree = (pid: number | undefined) => {
-  if (!pid) return;
-  if (WIN) { try { execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' }); } catch {} }
-  else { try { process.kill(pid, 'SIGKILL'); } catch {} }
-};
 const freePort = () => new Promise<number>((ok) => { const s = createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as any).port; s.close(() => ok(p)); }); });
 
 const kids: ChildProcess[] = [];
-const pids: number[] = []; // slow.mjs processes: on POSIX they outlive a killed runner
 const clients: any[] = [];
 after(async () => {
-  for (const k of kids) killTree(k.pid);
-  for (const p of pids) try { process.kill(p, 'SIGKILL'); } catch {}
+  // #4922: nothing here is ended by a process number, which can be anyone's once its process has ended. A slow job step
+  // still running (on POSIX it outlives a killed runner) leaves when it sees the stop file; this file's own children are
+  // ended through their handles, which does nothing for one that has ended.
+  writeFileSync(STOP, '');
+  for (const k of kids) k.kill('SIGKILL');
+  await sleep(1000); // a slow step looks every 200 ms, and holds its slot's folder until it has left
   await Promise.all(clients.map((c) => c.end()));
+  await worker?.close();
   rmSync(TMP, { recursive: true, force: true, maxRetries: 5 }); // the repos, slot clones, homes
 });
 
 // --- setup, once for the file (freshDb truncates the recipes a runner published: never after a runner starts)
 const sql = await freshDb(); clients.push(sql);
 await sql`select cb.ensure_project('demo'), cb.ensure_project('lost')`;
+await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb`; // only a squad seat queues jobs (#4943)
 await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
 const session = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'claude-session' } }); clients.push(session);
 
 const TMP = mkdtempSync(join(tmpdir(), 'cbr-'));
+const STOP = join(TMP, 'stop'); // test/fixtures/slow.mjs ends when this file is there
 const ORIGIN = join(TMP, 'origin.git'), WORK = join(TMP, 'work'), HOME = join(TMP, 'home');
 writeFileSync(join(TMP, 'gitconfig'), '');
 const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: join(TMP, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
@@ -55,8 +56,8 @@ git('remote', 'add', 'origin', ORIGIN);
 const MAIN = commit('main', {
   'ok.mjs': "console.log('ok');\n",
   'fail.mjs': "console.log('failing'); process.exitCode = 3;\n",
-  'slow.mjs': "console.log('pid ' + process.pid); setTimeout(() => {}, 60000);\n",
-  'env.mjs': "const n = ['CB_DATABASE_URL', 'DATABASE_URL', 'RUNNER_MARKER'].filter((k) => process.env[k]); console.log('CB=' + (n.join(',') || 'none'));\n",
+  'slow.mjs': readFileSync('test/fixtures/slow.mjs', 'utf8').replace("'__STOP__'", () => JSON.stringify(STOP)),
+  'env.mjs': "const n = ['CB_DATABASE_URL', 'DATABASE_URL', 'CB_BOARD_URL', 'CB_KEY_DIR', 'RUNNER_MARKER'].filter((k) => process.env[k]); console.log('CB=' + (n.join(',') || 'none'));\n",
   // 3 MB, no newline; masking lengthens each address, so only a cut applied last keeps the summary short
   'big.mjs': "process.stdout.write('a@b.co '.repeat(450000)); process.exitCode = 1;\n",
   'lock.txt': 'v1\n',
@@ -92,6 +93,8 @@ const recipes = {
   // through an intermediary that is not libuv (as the pnpm shim, git.exe, docker.exe are): its child outlives it
   wrapped: { steps: [WIN ? ['cmd.exe', '/c', 'node', 'slow.mjs'] : ['sh', '-c', 'node slow.mjs']], timeout: 60 },
   zero: { steps: [node('-e', "console.log('ℹ pass 0'); console.log('ℹ fail 0')")], timeout: 60 },
+  // #4922: the teardown says the test database was lost; printing it is all a recipe has to do
+  lost: { steps: [node('fail.mjs')], timeout: 60, finally: [node('-e', "console.log('database lost: the test Postgres crashed (made up)')")] },
   // #4417: counts with nothing failing, then a non-zero exit (lefthook's program-script-tests: 542 passed, 0 failed, exit 1)
   quiet: { steps: [node('ok.mjs'), node('-e', "console.log('ℹ pass 3'); console.log('ℹ fail 0'); console.error('worker crashed after the run'); process.exit(1)")], timeout: 60 },
   plant: { steps: [node('plant.mjs')], timeout: 60 },
@@ -109,11 +112,27 @@ writeFileSync(CFG, JSON.stringify({
   projects: { demo: project(ORIGIN, recipes), lost: project(join(TMP, 'missing.git'), { ok: recipes.ok }) },
 }));
 
+// #4918: with CB_TEST_RUNNER_MODE=api (test/runner-api.test.ts) every test here runs with the runner on its key over
+// the worker API, and no database address in its environment
+const API = process.env.CB_TEST_RUNNER_MODE === 'api';
+const apiOnly = { skip: !API && 'test/runner-api.test.ts runs it' };
+const worker = API ? await (await import('./api-board.ts')).apiBoardFor() : null;
+const onKey: Record<string, Record<string, string | undefined>> = {}, issued: Record<string, string> = {};
+/** A runner key for the runner called `runner`, and the environment of a process that holds it, as `as`. */
+async function giveKey(as: string, runner = as) {
+  const [row] = await sql`select cb.key_issue(${`box-${as}`}, 'runner', ${runner}) as key`;
+  onKey[as] = worker!.env(row!.key, join(TMP, `keys-${as}`));
+  issued[as] = String(row!.key).split('_')[1]!; // its id, which is not secret
+  return String(row!.key);
+}
+if (worker) for (const name of [NAME, 'pc-nopeers']) await giveKey(name);
+
 type Runner = { child: ChildProcess; out: string; exited: Promise<number | null> };
-function startRunner(config = CFG, home = HOME): Runner {
+function startRunner(config = CFG, home = HOME, as = NAME): Runner {
+  assert.ok(!worker || onKey[as], `no runner key for ${as}`);
   const child = spawn(process.execPath, ['cli/runner.ts'], {
     // without NoDefaultCurrentDirectoryInExePath, as in a plain terminal (an agent's shell may set it): the runner sets it
-    env: { ...process.env, NoDefaultCurrentDirectoryInExePath: undefined, CB_RUNNER_CONFIG: config, CB_RUNNER_HOME: home, CB_DATABASE_URL: TEST_URL, RUNNER_MARKER: '1' },
+    env: { ...process.env, NoDefaultCurrentDirectoryInExePath: undefined, CB_RUNNER_CONFIG: config, CB_RUNNER_HOME: home, CB_DATABASE_URL: TEST_URL, RUNNER_MARKER: '1', ...onKey[as] },
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
   kids.push(child);
@@ -149,7 +168,7 @@ const ended = (id: number, ms = 60_000) => until(`job #${id} to end`, async () =
 const logOf = (id: number) => { try { return readFileSync(join(HOME, 'logs', `${id}.log`), 'utf8'); } catch { return ''; } };
 const pidOf = (id: number) => until(`job #${id} to print its pid`, () => {
   const m = /pid (\d+)/.exec(logOf(id));
-  if (m) { pids.push(Number(m[1])); return Number(m[1]); }
+  if (m) return Number(m[1]);
 }, 20_000, 50);
 const raw = async (project: string, recipe: string, sha: string, params: object = {}) => {
   const [row] = await sql`insert into cb.jobs (project, recipe, params, sha, requester) values (${project}, ${recipe}, ${sql.json(params as any)}, ${sha}, 'B1@mac') returning id`;
@@ -179,6 +198,13 @@ test('a step that exits non-zero while no test failed names the step and its own
   assert.equal(j.state, 'failed');
   assert.equal(j.exit_code, 1);
   assert.equal(j.summary, 'step 2 of 2 (node) exited 1, but no test failed. Its last lines:\nworker crashed after the run\n3 passed, 0 failed, 0 skipped.');
+});
+
+test('a "database lost" line from the teardown leads the summary (#4922)', async () => {
+  const j = await ended(await add('lost'));
+  assert.equal(j.state, 'failed');
+  assert.match(j.summary, /^database lost: the test Postgres crashed \(made up\)\n/);
+  assert.match(j.summary, /failing/); // what the job itself printed is still there
 });
 
 test('the job env is clean', async () => {
@@ -356,13 +382,66 @@ test('the log server answers peers only', async () => {
   const port2 = await freePort();
   const cfg2 = join(TMP, 'runner-nopeers.json');
   writeFileSync(cfg2, JSON.stringify({ name: 'pc-nopeers', slots: 1, log: { host: '127.0.0.1', port: port2, peers: [] }, projects: { demo: project(ORIGIN, { idle: recipes.ok }) } }));
-  const other = startRunner(cfg2, join(TMP, 'home2'));
+  const other = startRunner(cfg2, join(TMP, 'home2'), 'pc-nopeers');
   await up(other);
   const denied = await fetch(`http://127.0.0.1:${port2}/jobs/${id}/log`);
   assert.equal(denied.status, 403);
   assert.match(await denied.text(), /this machine may not read job logs/);
-  killTree(other.child.pid);
+  other.child.kill('SIGKILL');
   await other.exited;
+});
+
+test('API mode: the runner is on its key, with no database connection of its own', apiOnly, async () => {
+  assert.match(runner.out, /on the worker API/);
+  assert.equal((await sql`select count(*)::int as n from pg_stat_activity where application_name like 'cb-runner/%'`)[0]!.n, 0);
+});
+
+test('API mode: a claim whose reply is lost is ended, and the queue goes on', apiOnly, async () => {
+  worker!.loseReply((fn, job) => fn === 'job_claim' && job !== null);
+  const id = await add('ok');
+  await until('the claim to fail', () => (/claim failed/.test(runner.out) ? true : undefined), 40_000);
+  await poke(); // the next claim loop reconciles first (a beat would too, within 30 s)
+  const j = await ended(id, 45_000);
+  assert.deepEqual([j.state, j.summary], ['error', 'error: the runner lost the board connection while claiming it']);
+  assert.equal((await ended(await add('ok'))).state, 'passed');
+});
+
+test('API mode: a notice missed while the stream was down is claimed as soon as it reconnects', apiOnly, async () => {
+  // the 30 s beat looks for work too: start just after one, so only the reconnect can claim the job in time
+  const beats = () => worker!.seen.filter((fn) => fn === 'runner_beat').length;
+  const had = beats();
+  await until('a beat', () => (beats() > had ? true : undefined), 40_000);
+  await sleep(1000);
+  worker!.cutStreams();
+  await sleep(500);
+  const id = await add('ok'); // its notice reaches no stream
+  await sleep(1000);
+  assert.equal((await get(id)).state, 'queued', 'nothing told the runner');
+  worker!.restoreStreams();
+  assert.equal((await ended(id, 15_000)).state, 'passed');
+});
+
+test('API mode: a revoked key replaced in place needs no restart: calls and the stream come back', apiOnly, async () => {
+  worker!.cutStreams();
+  await sql`select cb.key_revoke(${issued[NAME]!})`;
+  worker!.restoreStreams();
+  await until('the stream to be refused', () => (/refused the notice stream/.test(runner.out) ? true : undefined), 40_000);
+  assert.equal(worker!.liveStreams(), 0);
+  await giveKey(NAME); // the same key file: the runner reads it for every request
+  await until('the stream to be open again', () => (worker!.liveStreams() === 1 ? true : undefined), 45_000);
+  assert.equal((await ended(await add('ok'), 15_000)).state, 'passed');
+  assert.equal(runner.child.exitCode, null);
+});
+
+test('API mode: another runner\'s key stops the runner and says what to do, without the key', apiOnly, async () => {
+  const secret = (await giveKey('wrong', 'pc-other')).split('_').slice(2).join('_'); // base64url: it may hold a _
+  assert.equal(secret.length, 43);
+  const cfg3 = join(TMP, 'runner-wrong-key.json');
+  writeFileSync(cfg3, JSON.stringify({ name: NAME, slots: 1, log: { host: '127.0.0.1', port: await freePort(), peers: [] }, projects: { demo: project(ORIGIN, { idle: recipes.ok }) } }));
+  const wrong = startRunner(cfg3, join(TMP, 'home3'), 'wrong');
+  assert.equal(await wrong.exited, 1, wrong.out);
+  assert.match(wrong.out, /runner key is runner pc-other's, and this runner is pc-test: install .*cb key install runner/);
+  assert.ok(!wrong.out.includes(secret), 'the key is never printed');
 });
 
 test('a second runner refuses to start', async () => {
@@ -375,19 +454,18 @@ test('a restarted runner ends its running job, kills what it left running and ru
   const id = await add('wrapped');
   const pid = await pidOf(id);
   // the runner alone dies (no tree kill), as in a crash: slow.mjs, under cmd.exe / sh, lives on in the slot
-  if (WIN) execFileSync('taskkill', ['/pid', String(runner.child.pid), '/F'], { stdio: 'ignore' });
-  else runner.child.kill('SIGKILL');
+  runner.child.kill('SIGKILL'); // this process alone, by its handle: never a reused number
   await runner.exited;
   await sleep(500);
   assert.ok(alive(pid), 'the orphan is still running before the restart');
   // a decoy record whose pid was reused by another node.exe (an agent session, a relay): on Windows every recorded root
   // is node.exe (the launcher), so only the launcher's own mark (its slot's .nostart path) in the command line counts
   const decoy = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { detached: true, stdio: 'ignore', windowsHide: true });
-  pids.push(decoy.pid!);
+  kids.push(decoy);
   writeFileSync(join(HOME, 'state', 'slot-2.pids'), `${decoy.pid} ${WIN ? 'node.exe' : 'node'}\n`);
   // a record from before the last boot is never acted on, even when its pid carries the mark
   const stale = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', '--', join(HOME, 'state', 'slot-3.nostart')], { detached: true, stdio: 'ignore', windowsHide: true });
-  pids.push(stale.pid!);
+  kids.push(stale);
   writeFileSync(join(HOME, 'state', 'slot-3.pids'), `${stale.pid} ${WIN ? 'node.exe' : 'node'}\n`);
   utimesSync(join(HOME, 'state', 'slot-3.pids'), new Date('2000-01-01'), new Date('2000-01-01'));
   const ok = await add('ok');
@@ -407,8 +485,7 @@ test('a restarted runner ends its running job, kills what it left running and ru
 test('an over-long pid line does not switch reaping off', async () => {
   const id = await add('wrapped');
   const pid = await pidOf(id);
-  if (WIN) execFileSync('taskkill', ['/pid', String(runner.child.pid), '/F'], { stdio: 'ignore' });
-  else runner.child.kill('SIGKILL');
+  runner.child.kill('SIGKILL'); // this process alone, by its handle: never a reused number
   await runner.exited;
   await sleep(500);
   const rec = readFileSync(join(HOME, 'state', 'slot-1.pids'), 'utf8');
@@ -617,8 +694,7 @@ test('the runner reports its slots, and at start runs Ahmed\'s board setting ove
   const row = async () => ({ ...(await sql`select slots, db_lanes from cb.runners where name = ${NAME}`)[0] });
   assert.deepEqual(await row(), { slots: 2, db_lanes: 1 }, 'runner.json\'s counts, reported');
   await sql`select cb.runner_limits_set(${NAME}, 12, null, 'ahmed')`;
-  if (WIN) execFileSync('taskkill', ['/pid', String(runner.child.pid), '/F'], { stdio: 'ignore' });
-  else runner.child.kill('SIGKILL');
+  runner.child.kill('SIGKILL'); // this process alone, by its handle: never a reused number
   await runner.exited;
   runner = startRunner();
   await up(runner);
@@ -629,8 +705,7 @@ test('the runner reports its slots, and at start runs Ahmed\'s board setting ove
   // review M3: a setting runner.json cannot take (3 lanes on a file with no laneEnv) keeps the file's counts, and the
   // board learns why, so the page can say so
   await sql`select cb.runner_limits_set(${NAME}, null, 3, 'ahmed')`;
-  if (WIN) execFileSync('taskkill', ['/pid', String(runner.child.pid), '/F'], { stdio: 'ignore' });
-  else runner.child.kill('SIGKILL');
+  runner.child.kill('SIGKILL'); // this process alone, by its handle: never a reused number
   await runner.exited;
   runner = startRunner();
   await up(runner);

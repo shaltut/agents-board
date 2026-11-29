@@ -5,7 +5,7 @@
 import { homedir, hostname } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { writeFault, releaseOf } from '../kit/fault-line.mjs';
-import { databaseUrl, machine } from '../server/db.ts';
+import { databaseUrl, dotenv, machine } from '../server/db.ts';
 import { neverSent } from './connect-retry.ts';
 import { isNetworkError } from './survive.ts';
 import { isAgentKind } from './agents/index.ts';
@@ -119,10 +119,15 @@ export function faultHook(argv: string[], options: () => Record<string, Opt>, ge
     else if (retries > 0) kind = 'retried';
     else if (slow) kind = 'slow';
     if (!kind) return;
-    let url: URL | null = null;
-    try { url = new URL(databaseUrl()); } catch {}
+    const parsed = (text: string | undefined) => { try { return text ? new URL(text) : null; } catch { return null; } };
+    // #3222 S3: this machine may know its board two ways, and neither name is kept. Local or remote is about the one
+    // this run goes to, chosen as transport.ts chooses (a missing key changes nothing: that run is still the API's)
+    let database: URL | null = null;
+    try { database = parsed(databaseUrl()); } catch {}
+    const board = parsed(process.env.CB_BOARD_URL || dotenv('CB_BOARD_URL'));
+    const url = !process.env.CB_DATABASE_URL && board ? board : database;
     const pane = process.env.HERDR_PANE_ID || null;
-    const values = [...shape.values, url?.hostname, url?.username, url?.password, decodeURIComponent(url?.pathname.slice(1) ?? ''),
+    const values = [...shape.values, ...[database, board].flatMap((u) => [u?.hostname, u?.username, u?.password, decodeURIComponent(u?.pathname.slice(1) ?? '')]),
       machine(), hostname(), homedir(), pane, process.env.CB_ACTOR].filter((v): v is string => !!v);
     const e = rec.first ?? rec.last;
     const code = typeof e?.code === 'string' ? e.code : null;

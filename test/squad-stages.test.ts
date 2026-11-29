@@ -1,7 +1,8 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 import { stageWordsFor } from '../cli/stage-words.ts';
 
 const clients: any[] = [];
@@ -404,13 +405,11 @@ test('outside a pipeline project an area never reorders claims, and staged bugs 
 });
 
 // ---- Task 10: agent-native output
-import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
+// a worker key writes only as a name of its machine, so the machine follows the name a call acts as
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'B1@mac', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env } });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'B1@mac', CB_MACHINE: env.CB_ACTOR?.split('@')[1] || 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 const PR = 'https://github.com/o/r/pull/9';
 
@@ -799,7 +798,7 @@ test('cb mine and cb start read the stage words of a whole list in one query, no
   const rows = [{ project: 'demo', stage: 'review' }, { project: 'demo', stage: 'build' }, { project: 'demo', stage: 'qa' },
     { project: 'demo', stage: 'review' }, { project: 'demo', stage: null }, { project: 'old', stage: 'build' }, { project: 'demo', stage: 'design' }];
   let n = 0;
-  const counted = (s: any, ...v: any[]) => { n++; return sql(s, ...v); };
+  const counted = { unsafe: (...a: [string, any[]]) => { n++; return sql.unsafe(...a); } };
   assert.deepEqual(await stageWordsFor(counted, rows),
     ['In review', 'Building', 'Checking on dev against the design', 'In review', null, null, 'Design']);
   assert.equal(n, 1);

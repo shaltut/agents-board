@@ -79,16 +79,41 @@ create table if not exists cb.project_aliases (
 create table if not exists cb.users (
   name       text primary key,
   display    text not null,
-  token      text not null unique default gen_random_uuid()::text,
   created_at timestamptz not null default now()
 );
 alter table cb.users add column if not exists password text; -- bcrypt hash; null = sign in by link only
+-- Set at the cut-over (#4915, ruling Q3244): this password signs in to nothing but the change to a new one
+alter table cb.users add column if not exists password_expired boolean not null default false;
 -- #1749 (the board on a VPS: everyone signs in). admin = the whole board, by password only; member = their own
 -- questions and tasks (the guest page). Ahmed, the owner, is the user named ahmed: always an admin.
 alter table cb.users add column if not exists role text not null default 'member';
 do $$ begin
   alter table cb.users add constraint users_role check (role in ('admin', 'member'));
 exception when duplicate_object then null; end $$;
+
+-- What signs a person in (#4868), kept as a hash only: a member's private link, or one signed-in browser's cookie. The
+-- value itself is handed out once, when it is made, so reading the database gives nothing that signs anyone in.
+create table if not exists cb.sign_ins (
+  hash       bytea primary key,
+  user_name  text not null references cb.users(name) on update cascade on delete cascade,
+  kind       text not null check (kind in ('link', 'session')),
+  created_at timestamptz not null default now()
+);
+create index if not exists sign_ins_user on cb.sign_ins (user_name);
+-- A board from before has one plain value per user in cb.users.token (the cookie, and a member's link): each becomes a
+-- hashed sign-in and the column is emptied (it stays, so older code can run again after a rollback). Only older code
+-- writes it, so a value there is newer than the user's rows: they go first, or a link replaced during a rollback would
+-- come back.
+do $$ begin
+  if exists (select 1 from information_schema.columns where table_schema = 'cb' and table_name = 'users' and column_name = 'token') then
+    alter table cb.users alter column token drop not null, alter column token drop default;
+    delete from cb.sign_ins s using cb.users u where s.user_name = u.name and u.token is not null;
+    insert into cb.sign_ins (hash, user_name, kind)
+      select sha256(convert_to(u.token, 'UTF8')), u.name, case when u.role = 'admin' then 'session' else 'link' end
+        from cb.users u where u.token is not null;
+    update cb.users set token = null where token is not null;
+  end if;
+end $$;
 
 -- The projects a person works on (#315). Questions and tasks reach them only on these; a new person has none.
 create table if not exists cb.user_projects (
@@ -291,6 +316,9 @@ create index if not exists tasks_project_status_rank on cb.tasks (project, statu
 create index if not exists tasks_assignee_status on cb.tasks (assignee, status);
 create index if not exists events_at on cb.events (at desc);
 create index if not exists events_task on cb.events (task_id);
+-- #4940: the messages to one seat since a time (cb._unreachable's waiting count, once per actor in cb.sessions_overview;
+-- the inbox's own list). Without it each count read every event of the last day: the overview went from 0.12 s to 0.9 s.
+create index if not exists events_message_to on cb.events ((data ->> 'to'), at) where kind = 'message';
 create index if not exists questions_status on cb.questions (status);
 
 -- ===========================================================================
@@ -343,6 +371,7 @@ drop function if exists cb._model_differs cascade;
 drop function if exists cb.inbox cascade;
 drop function if exists cb._person cascade;
 drop function if exists cb.broadcast cascade;
+drop function if exists cb._unreachable cascade;
 drop function if exists cb.sessions_overview cascade;
 drop function if exists cb.tell cascade;
 drop function if exists cb.type_to cascade;
@@ -1089,6 +1118,15 @@ drop function if exists cb.user_project_add cascade;
 drop function if exists cb.user_project_remove cascade;
 drop function if exists cb.user_password cascade;
 drop function if exists cb.user_set_role cascade;
+drop function if exists cb._sign_in_hash cascade;
+drop function if exists cb._sign_in_issue cascade;
+drop function if exists cb._sign_in cascade;
+drop function if exists cb.sign_in_user cascade;
+drop function if exists cb.sign_in_expired cascade;
+drop function if exists cb._cutover_end_sign_ins cascade;
+drop function if exists cb.sign_in_new cascade;
+drop function if exists cb.sign_in_password cascade;
+drop function if exists cb.sign_out cascade;
 drop function if exists cb.assignee_on_project cascade;
 drop function if exists cb.question_assign cascade;
 drop function if exists cb.answer cascade;
@@ -1103,6 +1141,7 @@ drop function if exists cb._skipped cascade;
 drop function if exists cb._picked cascade;
 drop function if exists cb.answers_pending cascade;
 drop function if exists cb.answer_delivered cascade;
+drop function if exists cb._answer_is_for cascade;
 drop function if exists cb.brief cascade;
 drop function if exists cb.seen cascade;
 drop function if exists cb.last_seen cascade;
@@ -1583,6 +1622,20 @@ begin
    order by coalesce(q.answered_at, (q.sent_back ->> 'at')::timestamptz), q.id;
 end $$;
 
+-- Who may be named when an answer, or a send-back, is marked delivered. To a key (the worker API sets cb.client): only
+-- who cb.inbox hands it to. It replies to a pane: the seat now in that pane, by its name or by the pane's own (what a
+-- relay calls a pane with none). It names no pane: the asker. A key may not name the asker of an answer routed to a
+-- pane: that mark would keep the answer from ever being pushed there. On the database the asker may be named too:
+-- whoever passed an answer on by hand does that (cb delivered Q12 W2@pc), and the pane may be gone.
+create function cb._answer_is_for(q cb.questions, who text) returns boolean language sql stable as $$
+  select coalesce(who = q.asked_by, false)
+      and (coalesce(q.reply_to ->> 'pane', '') = '' or nullif(current_setting('cb.client', true), '') is null)
+    or coalesce(q.reply_to ->> 'pane', '') <> '' and (
+      coalesce(lower(who) = lower((q.reply_to ->> 'pane') || '@' || (q.reply_to ->> 'machine')), false)
+      or exists (select 1 from cb.sessions s
+                  where s.machine = lower(q.reply_to ->> 'machine') and s.pane = q.reply_to ->> 'pane' and s.actor = who))
+$$;
+
 -- Orchestrator: answer handed to the session. Idempotent. Unblocks the task.
 -- sent_back_at (#616): the relay delivers that send-back only (its sent_back.at); a question rewritten (or sent back
 -- again) since is left as it is, quietly. answered_at (#1346), likewise: the answer it pushed; one changed since is
@@ -1597,6 +1650,12 @@ begin
   select q.status, q.answer, q.answered_at into cur, ans, at_ from cb.questions q where q.id = qid for update;
   if cur is null then raise exception 'question Q% not found', qid; end if;
   if cur = 'delivered' then return; end if;
+  -- a mark that names the wrong seat would lose the answer: whoever names one names who it goes to (#4913; the worker
+  -- API requires a name). Naming nobody is a mark by hand, on the database
+  if delivered_to is not null and not (select cb._answer_is_for(q, delivered_to) from cb.questions q where q.id = qid) then
+    raise exception 'Q%''s answer goes to %, not %: leave the session out to mark it delivered by hand', qid,
+      (select coalesce(nullif(q.reply_to ->> 'pane', ''), q.asked_by) from cb.questions q where q.id = qid), delivered_to;
+  end if;
   if cur = 'sent_back' then  -- the asker was told (#616); the question waits for its rewrite and keeps holding its task
     update cb.questions q set sent_back = q.sent_back || jsonb_build_object('delivered_at', now(), 'delivered_to', delivered_to)
      where q.id = qid and q.sent_back ->> 'delivered_at' is null and (sent_back_at is null or q.sent_back ->> 'at' = sent_back_at);
@@ -2030,6 +2089,39 @@ create function cb._model_differs(launched text, running text) returns boolean l
   select coalesce(position(lower(regexp_replace(launched, '\[[^]]*\]$', '')) in lower(running)) = 0, false)
 $$;
 
+-- #4860: a seat nothing can be pushed to, though something should be. No relay on its latest binding (no check-in for
+-- 90 s, as live below), and either it wrote to the board in the last 30 minutes and more than 90 s past that check-in
+-- (so it runs: a seat started by hand has no relay, and its name stays on the pane that had it before), or messages of
+-- the last 24 h wait for it. A name never bound counts when it writes and holds work. Null: nothing to say, which
+-- includes a seat that stopped with nothing after its last check-in, and one the supervisor is closing
+create function cb._unreachable(who text) returns jsonb language plpgsql stable as $$
+declare s cb.sessions; wrote timestamptz; waits int; held text;
+begin
+  if who is null or who in ('ahmed', 'relay', 'unknown', 'board', 'supervisor', 'runner', 'github')
+     or exists (select 1 from cb.users u where u.name = who) then return null; end if;
+  select * into s from cb.sessions x where x.actor = who order by x.last_seen desc limit 1;
+  if s.last_seen > now() - interval '90 seconds' or s.closing_at > now() - interval '5 minutes' then return null; end if;
+  -- as cb._board_active: a follow-up question opening is written as its asker by whoever answered the parent
+  select max(e.at) into wrote from cb.events e
+   where e.actor = who and e.at > now() - interval '30 minutes' and not (e.kind = 'asked' and e.data ? 'opened_by');
+  if wrote <= s.last_seen + interval '90 seconds' then wrote := null; end if;
+  select count(*) into waits from cb.events e
+   where e.kind = 'message' and e.data ->> 'to' = who and e.at > now() - interval '24 hours'
+     and e.id > coalesce(s.broadcast_seen, 0);
+  if s.actor is null then
+    select w.project into held from (
+      select t.project from cb.tasks t where t.assignee = who and t.status in ('in_progress', 'blocked', 'review')
+      union all
+      select t.project from cb._held_parts() h join cb.tasks t on t.id = h.task_id where h.assignee = who and h.status = 'in_progress') w
+     limit 1;
+    if wrote is null or held is null then return null; end if;
+  elsif wrote is null and waits = 0 then return null;
+  end if;
+  return jsonb_build_object('actor', who, 'project', coalesce(s.project, held), 'machine', s.machine, 'pane', s.pane,
+    'relay_mins', floor(extract(epoch from now() - s.last_seen) / 60)::int,
+    'wrote_mins', floor(extract(epoch from now() - wrote) / 60)::int, 'waiting', waits);
+end $$;
+
 -- One row per session/worker: bound sessions (cb iam), plus anyone who acted or holds open work in
 -- the last week. live = its relay checked in within 90s (relays poll every 30s).
 -- jit off: the many per-actor subplans push the estimate past jit_above_cost, and LLVM compiling the plan took 2.2 of
@@ -2042,6 +2134,7 @@ begin
     select jsonb_build_object(
       'actor', a.actor, 'project', s.project, 'machine', s.machine, 'pane', s.pane, 'last_seen', s.last_seen,
       'live', coalesce(s.last_seen > now() - interval '90 seconds', false),
+      'unreachable', cb._unreachable(a.actor),  -- #4860
       'role', case when cb._pipeline(s.project) then cb._role(a.actor) else s.role end, 'area', s.area, 'model', s.model,
       'running_model', cb._running_model(s.machine, s.pane),  -- #4786
       'model_differs', cb._model_differs(s.model, cb._running_model(s.machine, s.pane)),
@@ -2342,10 +2435,98 @@ begin
    where (p is null or h.project = p) and (h.status = 'open' or h.closed_at > now() - interval '7 days')), '[]');
 end $$;
 
--- People who answer through a guest link (Cai, Ana). The link carries the token.
+-- Sign-ins (#4868). Only the server calls these: none is in server/rpc.ts.
+create function cb._sign_in_hash(token text) returns bytea language sql immutable as $$ select sha256(convert_to(token, 'UTF8')) $$;
+
+-- a new random value for this user: its hash is stored, the value is returned this once
+create function cb._sign_in_issue(who text, how text) returns text language plpgsql as $$
+declare t text := gen_random_uuid()::text;
+begin
+  insert into cb.sign_ins (hash, user_name, kind) values (cb._sign_in_hash(t), who, how);
+  return t;
+end $$;
+
+-- Whose cookie or ?u= link this is. A link is a member's only and lasts until replaced. A browser session lasts 90
+-- days, as its cookie does.
+create function cb._sign_in(token text) returns table (name text, display text, role text, kind text, expired boolean) language sql stable as $$
+  select u.name, u.display, u.role, s.kind, u.password_expired from cb.sign_ins s join cb.users u on u.name = s.user_name
+   where s.hash = cb._sign_in_hash(_sign_in.token)
+     and case s.kind when 'link' then u.role = 'member' else s.created_at > now() - interval '90 days' end
+$$;
+
+-- Who it signs in; no row = nobody, and that includes anyone whose password is expired: a caller that knows nothing of
+-- the expiry stays shut.
+create function cb.sign_in_user(token text) returns table (name text, display text, role text, kind text) language sql stable as $$
+  select s.name, s.display, s.role, s.kind from cb._sign_in(sign_in_user.token) s where not s.expired
+$$;
+
+-- Whose password must be changed first (same shape). Only for what leads to the change: who am I, the change itself,
+-- and a member's link on its way to it.
+create function cb.sign_in_expired(token text) returns table (name text, display text, role text, kind text) language sql stable as $$
+  select s.name, s.display, s.role, s.kind from cb._sign_in(sign_in_expired.token) s where s.expired
+$$;
+
+-- Cut-over step 6 (#4915, rulings D5 and Q3244), run by the owner with psql in the database container
+-- (docs/ops/maintain.md, "Cut-over"). Every sign-in ends, links included; a plain value an older release left goes;
+-- every password is expired. Not in server/rpc.ts or the worker API: nothing but the database password runs it.
+create function cb._cutover_end_sign_ins() returns jsonb language plpgsql as $$
+declare bare text; browsers int; links int; passwords int; r jsonb;
+begin
+  -- an admin signs in by password only: without one nobody would get back in as them
+  select string_agg(u.name, ', ' order by u.name) into bare from cb.users u where u.role = 'admin' and u.password is null;
+  if bare is not null then
+    raise exception 'these admins have no password, and could not sign in again: %. Set one for each first (docs/ops/maintain.md, "Users"); nothing was changed', bare;
+  end if;
+  -- the users first: a sign-in or a password change under way is waited for, so no session appears behind the delete
+  update cb.users u set password_expired = true where u.password is not null and not u.password_expired;
+  get diagnostics passwords = row_count;
+  select count(*) filter (where s.kind = 'session'), count(*) filter (where s.kind = 'link') into browsers, links from cb.sign_ins s;
+  delete from cb.sign_ins s where true;
+  if exists (select 1 from information_schema.columns c where c.table_schema = 'cb' and c.table_name = 'users' and c.column_name = 'token') then
+    execute 'update cb.users set token = null where token is not null';
+  end if;
+  r := jsonb_build_object('browsers', browsers, 'links', links, 'passwords', passwords);
+  insert into cb.events (actor, kind, summary, data)
+  values ('cut-over', 'user', format('cut-over: %s browsers signed out, %s links ended, %s passwords expired', browsers, links, passwords),
+          r || jsonb_build_object('action', 'cutover_sign_ins'));
+  return r;
+end $$;
+
+-- One more browser signed in (called under a lock on the user, after the password: below, and /api/password): its own value. ends_others: every other way
+-- in goes first (an admin who changes their password). The user's expired sessions are cleared on the way.
+create function cb.sign_in_new(name text, ends_others boolean default false) returns text language plpgsql as $$
+#variable_conflict use_variable
+declare n text := name;
+begin
+  perform cb.dashboard_only('Users');
+  delete from cb.sign_ins s where s.user_name = n and (ends_others or (s.kind = 'session' and s.created_at <= now() - interval '90 days'));
+  return cb._sign_in_issue(n, 'session');
+end $$;
+
+-- Sign in with name and password: checked and given its session under one lock on the user. A password change that is
+-- under way is waited for and then judged: the old password gets nothing, so no session appears after a change that
+-- should have ended it. Null = not this name and password.
+create function cb.sign_in_password(name text, password text) returns text language plpgsql as $$
+#variable_conflict use_variable
+declare n text;
+begin
+  perform cb.dashboard_only('Users');
+  select u.name into n from cb.users u
+   where u.name = sign_in_password.name and u.password is not null and u.password = public.crypt(sign_in_password.password, u.password)
+     for no key update;
+  if n is null then return null; end if;
+  return cb.sign_in_new(n);
+end $$;
+
+-- Sign out: this browser's session ends. A link is not ended by it (New link does that).
+create function cb.sign_out(token text) returns void language sql as $$
+  delete from cb.sign_ins s where s.hash = cb._sign_in_hash(sign_out.token) and s.kind = 'session'
+$$;
+
+-- People who answer through a guest link (Cai, Ana). A new member added on the dashboard gets their link back, once.
 create function cb.user_add(name text, display text default null, actor text default null, role text default 'member') returns text language plpgsql as $$
 #variable_conflict use_variable
-declare a text := cb.set_actor(actor); n text := lower(trim(name)); r text := lower(trim(coalesce(role, 'member'))); t text; was text; now_d text; now_r text;
+declare a text := cb.set_actor(actor); n text := lower(trim(name)); r text := lower(trim(coalesce(role, 'member'))); t text; was text; was_r text; now_d text; now_r text;
 begin
   if n !~ '^[a-z][a-z0-9_-]*$' then raise exception 'user name: lowercase letters, digits, - or _ (e.g. cai)'; end if;
   if r not in ('admin', 'member') then raise exception 'role: admin or member'; end if;
@@ -2353,12 +2534,13 @@ begin
   -- an "ahmed-m" would read as Ahmed in every answer and history line
   if n <> 'ahmed' and n ~ 'ahmed' then raise exception 'names with ahmed in them are reserved for the owner: pick another name'; end if;
   if r = 'admin' then perform cb.dashboard_only('Users'); end if;
-  select u.display into was from cb.users u where u.name = n;
+  select u.display, u.role into was, was_r from cb.users u where u.name = n;
   insert into cb.users (name, display, role) values (n, coalesce(nullif(trim(display), ''), initcap(n)), r)
   on conflict on constraint users_pkey do update set display = coalesce(nullif(trim(user_add.display), ''), cb.users.display),
-    role = case when r = 'admin' then 'admin' else cb.users.role end, -- adding again never demotes
-    token = case when r = 'admin' and cb.users.role <> 'admin' then gen_random_uuid()::text else cb.users.token end
-  returning cb.users.token, cb.users.display, cb.users.role into t, now_d, now_r;
+    role = case when r = 'admin' then 'admin' else cb.users.role end -- adding again never demotes
+  returning cb.users.display, cb.users.role into now_d, now_r;
+  -- promoted by adding again: a member's link or browser must not become an admin's
+  if was_r = 'member' and now_r = 'admin' then delete from cb.sign_ins s where s.user_name = n; end if;
   if was is null or was <> now_d then
     insert into cb.events (actor, kind, summary, data)
     values (a, 'user', case when was is null then 'added ' || now_d || ' (' || n || ')' || case when r = 'admin' then ' as admin' else '' end
@@ -2366,9 +2548,10 @@ begin
             jsonb_build_object('user', n, 'action', case when was is null then 'add' else 'rename' end)
               || case when now_r = 'admin' then '{"role": "admin"}'::jsonb else '{}' end);
   end if;
-  -- The token is a member's whole login: only Ahmed's dashboard gets it back. A session adds people, Ahmed sends the link.
-  -- An admin's token is never handed out: admins sign in by password, and the token is their cookie.
-  return case when current_setting('application_name') = 'cb-web' and now_r = 'member' then t end;
+  -- The link is a member's whole login: only Ahmed's dashboard gets one, when the member is new (it cannot be read
+  -- again: New link makes another). A session adds people, Ahmed makes the link. Admins have none: they sign in by password.
+  if was is null and now_r = 'member' and current_setting('application_name') = 'cb-web' then t := cb._sign_in_issue(n, 'link'); end if;
+  return t;
 end $$;
 
 -- Make a user an admin (the whole board, signing in by password) or a member (their own questions and tasks).
@@ -2386,27 +2569,30 @@ begin
   if was = 'admin' and not exists (select 1 from cb.users u where u.role = 'admin' and u.name <> n) then
     raise exception '% is the last admin: make someone else admin first', n;
   end if;
-  -- a new token: a member's old link (sent over chat) must not become an admin's credential, nor an admin's cookie a member's
-  update cb.users u set role = r, token = gen_random_uuid()::text where u.name = n;
+  -- every sign-in ends: a member's old link (sent over chat) must not become an admin's, nor an admin's browser a member's
+  update cb.users u set role = r where u.name = n;
+  delete from cb.sign_ins s where s.user_name = n;
   insert into cb.events (actor, kind, summary, data)
   values (a, 'user', d || ' (' || n || ') is now ' || r, jsonb_build_object('user', n, 'action', 'role', 'role', r));
 end $$;
 
--- A new link for a user. The old one stops working at once, in signed-in browsers too (the cookie holds the token).
+-- A new link for a user, returned this once. The old one stops working at once, and every browser signed in is signed out.
 create function cb.user_rotate(name text, actor text default null) returns text language plpgsql as $$
 #variable_conflict use_variable
 declare a text; n text := lower(trim(name)); t text; d text; r text;
 begin
   perform cb.dashboard_only();
   a := cb.set_actor(actor);
-  update cb.users u set token = gen_random_uuid()::text where u.name = n returning u.token, u.display, u.role into t, d, r;
-  if t is null then raise exception 'unknown user %: see cb users', name; end if;
+  select u.display, u.role into d, r from cb.users u where u.name = n for update;
+  if d is null then raise exception 'unknown user %: see cb users', name; end if;
+  delete from cb.sign_ins s where s.user_name = n;
+  if r = 'member' then t := cb._sign_in_issue(n, 'link'); end if;
   insert into cb.events (actor, kind, summary, data)
   values (a, 'user', case when r = 'admin' then d || ' (' || n || ') signed out everywhere'
                           else 'new link for ' || d || ' (' || n || '): the old one no longer works' end,
           jsonb_build_object('user', n, 'action', 'rotate'));
-  -- an admin's token is their cookie, never handed out: for them this is "sign out everywhere"
-  return case when r = 'member' then t end;
+  -- an admin has no link: for them this is "sign out everywhere"
+  return t;
 end $$;
 
 -- Hand a person's open work back: open questions to Ahmed, open tasks unassigned (status kept, so a task held
@@ -2495,7 +2681,8 @@ begin
   return r;
 end $$;
 
--- Set or reset a person's password for the login page. Stored as a bcrypt hash; the link keeps working too.
+-- Set or reset a person's password for the login page. Stored as a bcrypt hash; their link keeps working, their
+-- signed-in browsers do not.
 create function cb.user_password(name text, password text, actor text default null) returns void language plpgsql as $$
 #variable_conflict use_variable
 declare a text; n text := lower(trim(name)); d text;
@@ -2503,8 +2690,16 @@ begin
   perform cb.dashboard_only();
   a := cb.set_actor(actor);
   if length(coalesce(password, '')) < 8 then raise exception 'password: at least 8 characters'; end if;
-  update cb.users u set password = public.crypt(password, public.gen_salt('bf', 10)) where u.name = n returning u.display into d;
+  -- an expired one may have been read (Q3244): set again, it would be as good as never changed
+  if exists (select 1 from cb.users u where u.name = n and u.password_expired and u.password = public.crypt(user_password.password, u.password)) then
+    raise exception 'that is the expired password: choose a new one';
+  end if;
+  update cb.users u set password = public.crypt(password, public.gen_salt('bf', 10)), password_expired = false where u.name = n returning u.display into d;
   if d is null then raise exception 'unknown user %: see cb users', name; end if;
+  -- every browser signed in as them ends here (PR 226 review): one made with an expired or leaked password would
+  -- otherwise get in once this one is set. A link stays: no password gives one. Whoever changes their own is signed in
+  -- again by the server (cb.sign_in_new, in this transaction)
+  delete from cb.sign_ins s where s.user_name = n and s.kind = 'session';
   insert into cb.events (actor, kind, summary, data)
   values (a, 'user', 'password set for ' || d || ' (' || n || ')', jsonb_build_object('user', n, 'action', 'password'));
 end $$;
@@ -2657,6 +2852,13 @@ begin
         'for', coalesce(q.assigned_to, 'ahmed'), 'no_options', coalesce(jsonb_array_length(q.options), 0) = 0,
         'status', q.status, 'sent_back', q.sent_back) order by q.id)
       from cb.questions q where q.status in ('open', 'sent_back') and q.asked_by = me and (p is null or q.project = p)), '[]'),
+    -- #4860: seats nothing can be pushed to; only those that wrote lately or have a message waiting can be one
+    'no_relay', case when off then '[]'::jsonb else coalesce((select jsonb_agg(u.j order by u.j ->> 'actor')
+      from (select e.actor as name from cb.events e where e.at > now() - interval '30 minutes'
+            union
+            select e.data ->> 'to' from cb.events e where e.kind = 'message' and e.at > now() - interval '24 hours') c
+     cross join lateral (select cb._unreachable(c.name) as j offset 0) u
+     where u.j is not null and (p is null or u.j ->> 'project' = p) and cb._live(u.j ->> 'project')), '[]') end,
     -- in progress, and the holder has written nothing anywhere for 30 minutes (relay heartbeats don't count)
     'silent', coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'title', t.title, 'assignee', t.assignee, 'last_at', l.at) order by l.at nulls first, t.id)
       from cb.tasks t cross join lateral (select max(e.at) as at from cb.events e where e.actor = t.assignee) l
@@ -6126,6 +6328,9 @@ drop function if exists cb._is_runner cascade;
 drop function if exists cb._runner_only cascade;
 drop function if exists cb._job_tell cascade;
 drop function if exists cb.job_add cascade;
+drop function if exists cb._runner_live cascade;
+drop function if exists cb._need_runner cascade;
+drop function if exists cb._need_seat cascade;
 drop function if exists cb.job_get cascade;
 drop function if exists cb.jobs_list cascade;
 drop function if exists cb.jobs_ended cascade;
@@ -6141,6 +6346,10 @@ drop function if exists cb._lead_by_role cascade;
 drop function if exists cb._is_owner cascade;
 drop function if exists cb._queue_manager cascade;
 drop function if exists cb._supervisor_up cascade;
+drop function if exists cb.lease_take cascade;
+drop function if exists cb.lease_renew cascade;
+drop function if exists cb.lease_release cascade;
+drop function if exists cb.board_now cascade;
 drop function if exists cb.runner_queue cascade;
 drop function if exists cb.job_retry cascade;
 drop function if exists cb.job_move cascade;
@@ -6209,15 +6418,41 @@ begin
   end loop;
 end $$;
 
+-- #4943 (Ahmed, M170): a runner is live while it takes work (not paused or draining) and has beaten in the last 90 s
+-- (cb.runner_beat every 30 s). A new job needs a live one that offers its recipe: queued for none, it sat or failed
+-- while its session waited.
+create function cb._runner_live(r cb.runners) returns boolean language sql stable as $$
+  select r.mode = 'on' and coalesce(r.last_seen > now() - interval '90 seconds', false)
+$$;
+-- Who may queue a job (#4943): a squad seat of the project. Its latest session there in the last day has a role that the
+-- project's squad lists, as the role is only what the session's own cb iam said. The lead of a project with a squad
+-- always is one (an orch with no role is its lead, as cb._is_lead has it).
+create function cb._need_seat(a text, p text) returns void language plpgsql stable as $$
+#variable_conflict use_variable
+begin
+  if not exists (
+       select 1 from (select coalesce(s.role, case when a = 'orch' or a like 'orch@%' then 'lead' end) as role
+                        from cb.sessions s where s.actor = a and s.project = p and s.last_seen > now() - interval '1 day'
+                       order by s.last_seen desc limit 1) s
+         join cb.projects pr on pr.slug = p and pr.squad is not null
+        where s.role = 'lead' or (pr.squad -> 'roles') ? s.role) then
+    raise exception '% is not a squad seat of % (no bound session in the last day with a role its squad lists): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', a, p;
+  end if;
+end $$;
+create function cb._need_runner(p text, repo text, recipe text) returns void language plpgsql stable as $$
+#variable_conflict use_variable
+begin
+  if not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
+                  where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)) then
+    raise exception 'no runner is live for %: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', p;
+  end if;
+end $$;
+
 -- What a new job is told about the queue (#4527): how many wait ahead of it in claim order (cb.job_claim: the lowest
--- coalesce(pos, id), then id), and whether nothing will start it for now: every runner that offers it is paused or
--- draining, or its project's jobs are held.
+-- coalesce(pos, id), then id), and whether its project's jobs are held.
 create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
   select jsonb_build_object('id', j.id,
     'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued' and (coalesce(x.pos, x.id), x.id) < (coalesce(j.pos, j.id), j.id)),
-    'runner_paused', exists (select 1 from cb.runner_recipes rr where rr.project = j.project and rr.repo = j.repo and rr.recipe = j.recipe)
-                     and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
-                                     where rr.project = j.project and rr.repo = j.repo and rr.recipe = j.recipe and r.mode = 'on'),
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
 
@@ -6231,14 +6466,13 @@ begin
   if p is null then raise exception 'project is required'; end if;
   -- #4559: refused with words, so cb run --wait never sits silent on a job no runner will take
   if not cb._live(p) then raise exception '%: its runner jobs wait, and no new one is queued until Ahmed enables it', cb._state_words(p); end if;
-  if not cb._is_dashboard() and not exists (select 1 from cb.sessions s where s.actor = a and s.project = p and s.last_seen > now() - interval '1 day') then
-    raise exception '% has no bound session on % in the last day: only a session of the project, or Ahmed, can queue a job', a, p;
-  end if;
+  if not cb._is_dashboard() then perform cb._need_seat(a, p); end if;
   sha := lower(trim(coalesce(sha, '')));
   if sha !~ '^[0-9a-f]{7,40}$' then raise exception 'sha must be 7 to 40 hex characters'; end if;
   params := coalesce(params, '{}'::jsonb);
   r := coalesce(nullif(trim(repo), ''), cb._repo(a, p));
   perform cb._job_check(p, r, recipe, params);
+  perform cb._need_runner(p, r, recipe);
   insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id) values (p, r, recipe, params, sha, a, task_id)
   returning * into j;
   perform pg_notify('cb_jobs', j.id::text);
@@ -6254,9 +6488,11 @@ create function cb.jobs_list(project text default null) returns jsonb language p
 declare p text := cb.read_project(project);
 begin
   return jsonb_build_object(
+    'project', p, -- the name as the board resolved it (an alias, another case): cb matches recipes and runners by it (#4943)
     'jobs', coalesce((select jsonb_agg(to_jsonb(j) order by coalesce(j.pos, j.id), j.id) from cb.jobs j -- claim order (#4527)
                       where j.state in ('queued','running') and (p is null or j.project = p)), '[]'::jsonb),
-    'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen, 'recipes',
+    -- live, by the board's clock (#4943): cb jobs says it first
+    'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen, 'mode', r.mode, 'live', cb._runner_live(r), 'recipes',
                   coalesce((select jsonb_agg(jsonb_build_object('project', rr.project, 'repo', rr.repo, 'recipe', rr.recipe, 'params', rr.params, 'db', rr.db)
                             order by rr.project, rr.repo, rr.recipe) from cb.runner_recipes rr where rr.runner = r.name), '[]'::jsonb))
                   order by r.name) from cb.runners r), '[]'::jsonb));
@@ -6402,14 +6638,55 @@ create function cb._is_owner(a text) returns boolean language sql stable as $$ s
 create function cb._queue_manager(a text, proj text) returns boolean language sql stable as $$
   select cb._is_owner(a) or cb._is_lead(a, proj)
 $$;
--- The supervisor holds the session advisory lock hashtext('cb-supervisor') while it runs (cli/supervise.ts); pg_locks
--- shows it to every role. A bigint key is split into classid (high 32 bits) and objid (low 32 bits), objsubid 1.
+-- #3222 S5: named leases, so far the supervisor's: one supervisor anywhere. A row, not a session's advisory lock, so the
+-- rule holds the same over an API, where a call has no session of its own. Taken for 180 s and renewed by its token
+-- (cli/lease.ts, every 30 s); another may take it once it has run out. One that ran out and nobody took is still its
+-- holder's to renew (a PC that slept). The same holder (a machine and process) may take it again: the answer to its
+-- take can be lost on the way
+create table if not exists cb.leases (
+  name       text primary key,
+  holder     text not null,
+  token      uuid not null,
+  expires_at timestamptz not null
+);
+
+-- {"token"} when taken; else {"holder", "left_s"}: who has it and for how long unless renewed
+create function cb.lease_take(name text, holder text) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare t uuid := gen_random_uuid(); l cb.leases;
+begin
+  perform cb._supervisor_only();
+  insert into cb.leases as x (name, holder, token, expires_at) values (name, holder, t, now() + interval '180 seconds')
+  on conflict on constraint leases_pkey do update set holder = excluded.holder, token = excluded.token, expires_at = excluded.expires_at
+   where x.expires_at <= now() or x.holder = excluded.holder;
+  if found then return jsonb_build_object('token', t); end if;
+  select * into l from cb.leases x where x.name = name;
+  return jsonb_build_object('holder', l.holder, 'left_s', ceil(extract(epoch from l.expires_at - now()))::int);
+end $$;
+
+-- false: the lease is no longer this token's
+create function cb.lease_renew(name text, token uuid) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+begin
+  perform cb._supervisor_only();
+  update cb.leases x set expires_at = now() + interval '180 seconds' where x.name = name and x.token = token;
+  return found;
+end $$;
+
+create function cb.lease_release(name text, token uuid) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+begin
+  perform cb._supervisor_only();
+  delete from cb.leases x where x.name = name and x.token = token;
+  return found;
+end $$;
+
 create function cb._supervisor_up() returns boolean language sql stable as $$
-  select exists (select 1 from pg_locks l where l.locktype = 'advisory' and l.granted and l.objsubid = 1
-    and l.database = (select d.oid from pg_database d where d.datname = current_database())
-    and l.classid::bigint = ((hashtext('cb-supervisor')::bigint >> 32) & 4294967295)
-    and l.objid::bigint = (hashtext('cb-supervisor')::bigint & 4294967295))
+  select exists (select 1 from cb.leases l where l.name = 'supervisor' and l.expires_at > now())
 $$;
+
+-- the board's clock: the supervisor compares its times with the board's
+create function cb.board_now() returns timestamptz language sql stable as $$ select now() $$;
 
 -- Everything the Runners page shows, in one read. project narrows the job lists only: the runners, the counts of the
 -- whole queue and every place number stay the machine's, so a wait still makes sense. why: the first reason that stops
@@ -6486,6 +6763,7 @@ begin
   if j.requester <> a and not cb._queue_manager(a, j.project) then
     raise exception 'only the requester, the lead of % or Ahmed can run job #% again', j.project, id;
   end if;
+  if not cb._is_owner(a) then perform cb._need_seat(a, j.project); end if;  -- #4943: it queues a job, as job_add does
   if j.state in ('queued', 'running') then raise exception 'job #% has not ended: stop it first, or wait for it', id; end if;
   if not cb._live(j.project) then raise exception '%: no new job is queued until Ahmed enables it', cb._state_words(j.project); end if;  -- #4559, as job_add
   perform pg_advisory_xact_lock(hashtext('cb-job-queue'));
@@ -6493,6 +6771,7 @@ begin
     and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params order by x.id limit 1;
   if found then raise exception 'the same check is already waiting or running as job #%', dup; end if;
   perform cb._job_check(j.project, j.repo, j.recipe, j.params);
+  perform cb._need_runner(j.project, j.repo, j.recipe);  -- #4943: a new job, so it needs a live runner as job_add's does
   insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of)
   values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id) returning * into n;
   perform pg_notify('cb_jobs', n.id::text);
@@ -6625,10 +6904,11 @@ create function cb._quota_noted(who text, what text, bound timestamptz) returns 
                          coalesce((select max(x.at) from cb.events x where x.actor = 'supervisor' and x.data ->> 'what' = 'switch'
                                      and x.data ->> 'session' = who), '-infinity')))
 $$;
--- #4787: whether a project's stopped seats are moved to their backups: Ahmed's switch on, in a squad the supervisor runs
+-- #4787: whether a project's stopped seats are moved to their backups: Ahmed's switch on, in a squad the supervisor
+-- runs, with stages or without (#4877, Q3232)
 create function cb._switching(p text) returns boolean language sql stable as $$
   select coalesce((select pr.auto_backup and pr.squad ->> 'supervise' = 'true' from cb.projects pr where pr.slug = p), false)
-     and coalesce(cb._pipeline(p) and cb._live(p), false)
+     and coalesce(cb._live(p), false)
 $$;
 -- #4787: whether a seat may be closed with the cards it holds, to start again on its backup: its quota stop stands
 create function cb._may_switch(who text) returns boolean language sql stable as $$
@@ -6925,9 +7205,6 @@ begin
   end if;
   if p <> '' then select s.actor, s.project into ba, bp from cb.sessions s where s.machine = m and s.pane = p; end if;
   existed := exists (select 1 from cb.session_usage u where u.session_id = sid);
-  if exists (select 1 from cb.session_usage u where u.session_id = sid and u.machine <> m) then
-    raise exception 'usage_report: session % is recorded from another machine', sid;
-  end if;
   insert into cb.session_usage as u (session_id, machine, pane, actor, project, model, input_tokens, output_tokens,
                                      cache_read_tokens, cache_write_tokens, cost_usd)
   values (sid, m, p, ba, bp, mo, coalesce(input_tokens, 0), coalesce(output_tokens, 0),
@@ -6941,7 +7218,8 @@ begin
         cache_write_tokens = greatest(u.cache_write_tokens, excluded.cache_write_tokens),
         cost_usd = coalesce(excluded.cost_usd, u.cost_usd),
         updated_at = now()
-    where (u.actor, u.project, u.model, u.input_tokens, u.output_tokens, u.cache_read_tokens,
+    where u.machine = excluded.machine -- judged on the row it waited for, if another report was still committing it
+      and (u.actor, u.project, u.model, u.input_tokens, u.output_tokens, u.cache_read_tokens,
            u.cache_write_tokens, u.cost_usd)
           is distinct from
           (coalesce(u.actor, excluded.actor), coalesce(u.project, excluded.project),
@@ -6949,6 +7227,10 @@ begin
            greatest(u.output_tokens, excluded.output_tokens), greatest(u.cache_read_tokens, excluded.cache_read_tokens),
            greatest(u.cache_write_tokens, excluded.cache_write_tokens), coalesce(excluded.cost_usd, u.cost_usd));
   get diagnostics n = row_count;
+  -- asked after the write, which saw every row it could collide with: a row left alone because it is another machine's
+  if n = 0 and exists (select 1 from cb.session_usage u where u.session_id = sid and u.machine <> m) then
+    raise exception 'usage_report: session % is recorded from another machine', sid;
+  end if;
   return case when not existed then 'new' when n = 0 then 'same' else 'updated' end;
 end $$;
 
@@ -7110,3 +7392,505 @@ begin
                  and s.code_sha is distinct from board
                group by s.machine) x), '[]'::jsonb));
 end $$;
+
+-- ---------------------------------------------------------------- cb's reads and its two transactions (#3222 S1a)
+-- What cli/cb.ts used to say in its own SQL: cb now names a function (cli/board.ts), so the worker API can carry the
+-- same call. The reads keep their column names and types, so cb prints what it printed. None returns a sign-in token or
+-- a password hash. None is in the web's list (server/rpc.ts); server/ops.ts lists what cb calls.
+drop function if exists cb.session_binding cascade;
+drop function if exists cb.held_parts_of cascade;
+drop function if exists cb.task_project cascade;
+drop function if exists cb.start_projects cascade;
+drop function if exists cb.my_questions cascade;
+drop function if exists cb.start_words cascade;
+drop function if exists cb.task_finish_line cascade;
+drop function if exists cb.task_status cascade;
+drop function if exists cb.released_by cascade;
+drop function if exists cb.user_show cascade;
+drop function if exists cb.users_overview cascade;
+drop function if exists cb.user_known cascade;
+drop function if exists cb.huddle_row cascade;
+drop function if exists cb.huddle_lines cascade;
+drop function if exists cb.huddle_member_names cascade;
+drop function if exists cb.session_project_of cascade;
+drop function if exists cb.tell_delivery cascade;
+drop function if exists cb.session_tasks cascade;
+drop function if exists cb.session_questions cascade;
+drop function if exists cb.session_events cascade;
+drop function if exists cb.task_filed cascade;
+drop function if exists cb.bug_filed cascade;
+drop function if exists cb.task_row cascade;
+drop function if exists cb.task_words cascade;
+drop function if exists cb.task_notes cascade;
+drop function if exists cb.task_notes_total cascade;
+drop function if exists cb.task_goals cascade;
+drop function if exists cb.next_empty_words cascade;
+drop function if exists cb._question_pictures cascade;
+drop function if exists cb.ask_post cascade;
+drop function if exists cb.reask_post cascade;
+drop function if exists cb.ask_parent cascade;
+drop function if exists cb.ask_relay cascade;
+drop function if exists cb.questions_brief cascade;
+drop function if exists cb.question_state cascade;
+
+create function cb.session_binding(machine text, pane text)
+returns table(actor text, project text, role text, area text, agent text) language sql stable as $$
+  select s.actor, s.project, s.role, s.area, s.agent from cb.sessions s
+   where s.machine = session_binding.machine and s.pane = session_binding.pane
+$$;
+
+-- repo desc: cb keeps the last of each card, so the first part by repo wins, as in mine, resume and stage_pass
+create function cb.held_parts_of(who text) returns table(task_id bigint, repo text) language sql stable as $$
+  select h.task_id, h.repo from cb._held_parts() h where h.assignee = held_parts_of.who order by h.repo desc
+$$;
+
+create function cb.task_project(id bigint) returns text language sql stable as $$
+  select t.project from cb.tasks t where t.id = task_project.id
+$$;
+
+-- cb start's project list: only projects that get work (#4559)
+create function cb.start_projects() returns table(slug text, next int, doing int, live int) language sql stable as $$
+  select p.slug, count(t.id) filter (where t.status = 'next')::int, count(t.id) filter (where t.status = 'in_progress')::int,
+         (select count(*)::int from cb.sessions s where s.project = p.slug and s.last_seen > now() - interval '90 seconds')
+    from cb.projects p left join cb.tasks t on t.project = p.slug where p.state = 'enabled' group by p.slug order by p.slug
+$$;
+
+create function cb.my_questions(who text) returns table(id bigint, status text, body text, sent_back jsonb)
+language sql stable as $$
+  select q.id, q.status, q.body, q.sent_back from cb.questions q
+   where q.asked_by = my_questions.who and q.status in ('open', 'answered', 'sent_back') order by q.id
+$$;
+
+-- what cb start says in a project that gets no work, and to a reviewer where the lead hands out reviews
+create function cb.start_words(project text, actor text) returns jsonb language sql stable as $$
+  select jsonb_build_object('wait', cb._wait_words(start_words.project),
+                            'review', cb._review_words(start_words.project, start_words.actor))
+$$;
+
+-- how a staged card in a pipeline project is finished; a part holder gets its part's line (#3703)
+create function cb.task_finish_line(id bigint, actor text) returns text language sql stable as $$
+  select cb._finish_line(t, task_finish_line.actor) from cb.tasks t
+   where t.id = task_finish_line.id and t.stage is not null and cb._pipeline(t.project)
+$$;
+
+create function cb.task_status(id bigint) returns text language sql stable as $$
+  select t.status from cb.tasks t where t.id = task_status.id
+$$;
+
+-- the open cards a finished card held, and where each stands now
+create function cb.released_by(blocker bigint) returns table(id bigint, status text, blocked_on bigint, waits bigint[])
+language sql stable as $$
+  select t.id, t.status, t.blocked_on, cb._waits_on(t.id) from cb.task_blockers b join cb.tasks t on t.id = b.task
+   where b.blocker = released_by.blocker and t.status not in ('done', 'cancelled') order by t.id
+$$;
+
+create function cb.user_show(who text) returns table(name text, display text, role text) language sql stable as $$
+  select u.name, u.display, u.role from cb.users u where u.name = user_show.who
+$$;
+
+create function cb.users_overview()
+returns table(name text, display text, role text, open_questions int, open_tasks int) language sql stable as $$
+  select u.name, u.display, u.role,
+         (select count(*)::int from cb.questions q where q.assigned_to = u.name and q.status = 'open'),
+         (select count(*)::int from cb.tasks t where t.assignee = u.name and t.status not in ('done', 'cancelled'))
+    from cb.users u order by u.name
+$$;
+
+create function cb.user_known(who text) returns boolean language sql stable as $$
+  select exists (select 1 from cb.users u where u.name = user_known.who)
+$$;
+
+create function cb.huddle_row(id bigint) returns setof cb.huddles language sql stable as $$
+  select h.* from cb.huddles h where h.id = huddle_row.id
+$$;
+
+create function cb.huddle_lines(id bigint) returns table(at timestamptz, actor text, summary text) language sql stable as $$
+  select e.at, e.actor, e.summary from cb.events e
+   where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = huddle_lines.id order by e.id
+$$;
+
+create function cb.huddle_member_names(id bigint) returns table(actor text) language sql stable as $$
+  select m.actor from cb.huddle_members m where m.huddle_id = huddle_member_names.id order by m.added_at
+$$;
+
+create function cb.session_project_of(who text) returns text language sql stable as $$
+  select s.project from cb.sessions s where s.actor = session_project_of.who order by s.last_seen desc limit 1
+$$;
+
+create function cb.tell_delivery(who text) returns table(live boolean, has_row boolean, mins int) language sql stable as $$
+  select coalesce((select max(s.last_seen) > now() - interval '90 seconds' from cb.sessions s where s.actor = tell_delivery.who), false),
+         exists (select 1 from cb.sessions s where s.actor = tell_delivery.who), cb._board_active(tell_delivery.who)
+$$;
+
+create function cb.session_tasks(who text)
+returns table(id bigint, status text, priority text, type text, title text, project text) language sql stable as $$
+  select t.id, t.status, t.priority, t.type, t.title, t.project from cb.tasks t
+   where t.assignee = session_tasks.who and t.status not in ('done', 'cancelled') order by t.status, t.priority, t.rank
+$$;
+
+create function cb.session_questions(who text) returns table(id bigint, status text, body text) language sql stable as $$
+  select q.id, q.status, q.body from cb.questions q
+   where q.asked_by = session_questions.who and q.status in ('open', 'answered') order by q.id
+$$;
+
+create function cb.session_events(who text) returns table(at timestamptz, kind text, task_id bigint, summary text)
+language sql stable as $$
+  select e.at, e.kind, e.task_id, e.summary from cb.events e where e.actor = session_events.who order by e.id desc limit 10
+$$;
+
+-- what cb add stored: the project an alias resolved to, the default status, and whether that project gets work (#4559)
+create function cb.task_filed(id bigint) returns table(project text, status text, stage text, words text) language sql stable as $$
+  select t.project, t.status, t.stage, cb._state_words(t.project) from cb.tasks t where t.id = task_filed.id
+$$;
+
+-- who cb bug told; orch: one of them is the project's lead (#3746)
+create function cb.bug_filed(id bigint, actor text)
+returns table(project text, triagers text[], stage text, multi boolean, orch boolean, words text) language sql stable as $$
+  select t.project, cb.triagers(t.project), t.stage, t.repos is null and cb._multi_repo(t.project),
+         exists (select 1 from unnest(cb.triagers(t.project)) x where x <> bug_filed.actor and cb._is_lead(x, t.project)),
+         cb._state_words(t.project)
+    from cb.tasks t where t.id = bug_filed.id
+$$;
+
+create function cb.task_row(id bigint) returns setof cb.tasks language sql stable as $$
+  select t.* from cb.tasks t where t.id = task_row.id
+$$;
+
+-- cb show: the stage in words (#4512, with the project's pipeline on) and a parts card's parts (#3703)
+create function cb.task_words(id bigint) returns table(stage_words text, parts text) language sql stable as $$
+  select (select case when cb._pipeline(t.project) and t.stage is not null then cb._stage_words(t.stage) end
+            from cb.tasks t where t.id = task_words.id),
+         cb._parts_words(task_words.id)
+$$;
+
+-- newest first; lim null: every one
+create function cb.task_notes(id bigint, lim int default null) returns table(at timestamptz, actor text, summary text)
+language sql stable as $$
+  select e.at, e.actor, e.summary from cb.events e
+   where e.task_id = task_notes.id and e.kind in ('note', 'done') order by e.id desc limit task_notes.lim
+$$;
+
+create function cb.task_notes_total(id bigint) returns int language sql stable as $$
+  select count(*)::int from cb.events e where e.task_id = task_notes_total.id and e.kind in ('note', 'done')
+$$;
+
+create function cb.task_goals(task bigint) returns table(id bigint, title text, status text) language sql stable as $$
+  select g.id, g.title, g.status from cb.goal_tasks gt join cb.goals g on g.id = gt.goal_id
+   where gt.task_id = task_goals.task and gt.state = 'in' and g.status <> 'done' order by g.status, g.rank
+$$;
+
+-- why cb next had nothing: the project gets no work (#4559), a reviewer waits for the lead (#4744), or the queued cards
+-- are kept for another agent (#4593)
+create function cb.next_empty_words(project text, actor text) returns jsonb language sql stable as $$
+  select jsonb_build_object('wait', cb._wait_words(cb.resolve(next_empty_words.project)),
+                            'review', cb._review_words(cb.resolve(next_empty_words.project), next_empty_words.actor),
+                            'skipped', cb._for_skipped(cb.resolve(next_empty_words.project), next_empty_words.actor))
+$$;
+
+-- pictures: [{caption, data: base64}], added in the order given (cb.question_image_add checks each)
+create function cb._question_pictures(id text, pictures jsonb, replace_all boolean, actor text) returns void language plpgsql as $$
+#variable_conflict use_variable
+declare p record;
+begin
+  for p in select e.value, e.n from jsonb_array_elements(coalesce(pictures, '[]'::jsonb)) with ordinality as e(value, n) order by e.n loop
+    perform cb.question_image_add(id => id, data => decode(p.value ->> 'data', 'base64'), caption => p.value ->> 'caption',
+                                  replace_all => replace_all and p.n = 1, actor => actor);
+  end loop;
+end $$;
+
+-- cb ask: one transaction, so a question never shows without the pictures it was asked with.
+-- #3331: a resend of a question that is still open (the first run stored it, then failed or seemed to) returns that
+-- question instead of a second copy. Every field the asker gives must match, with a follow-up's task, reply pane and
+-- recipient taken from its parent and the ids read as cb.ask reads them: a wrong match would drop a question, a miss
+-- only repeats one. With pictures it always posts: new pictures must never be dropped silently. The lock: a resend while
+-- the first run's commit is still in flight waits for it, then sees it.
+create function cb.ask_post(project text, body text, options jsonb default null, blocking boolean default false,
+                            task_id text default null, context text default null, reply_to jsonb default null,
+                            multi boolean default false, actor text default null, to_user text default null,
+                            parent text default null, if_answer text default null, images jsonb default '[]')
+returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare pics jsonb := coalesce(images, '[]'::jsonb); qid bigint;
+begin
+  if jsonb_array_length(pics) = 0 then
+    perform pg_advisory_xact_lock(hashtext(trim(actor) || '|' || trim(body)));
+    with a as (
+      select case when nullif(trim(parent), '') is null then null
+                  else cb.norm_id(regexp_replace(trim(parent), '^[qQ]', '')) end as par,
+             case when nullif(trim(task_id), '') is null then null else cb.norm_id(task_id) end as tid)
+    select q.id into qid from a left join cb.questions p on p.id = a.par cross join cb.questions q
+     where q.asked_by = trim(actor) and q.project = cb.resolve(project) and q.body = trim(body)
+       and q.options is not distinct from cb._options(options)
+       and q.parent_id is not distinct from a.par
+       and (if_answer is null and q.if_answer is null or lower(q.if_answer) = lower(trim(if_answer)))
+       and q.context is not distinct from context and q.multi = coalesce(multi, false) and q.blocking = coalesce(blocking, false)
+       and q.task_id is not distinct from coalesce(a.tid, p.task_id)
+       and q.reply_to is not distinct from coalesce(reply_to, p.reply_to)
+       and q.assigned_to is not distinct from coalesce(to_user, p.assigned_to)
+       and q.status in ('open', 'dormant') order by q.id limit 1;
+    if qid is not null then return jsonb_build_object('id', qid, 'again', true); end if;
+  end if;
+  qid := cb.ask(project => project, body => body, options => options, blocking => blocking, task_id => task_id,
+                context => context, reply_to => reply_to, multi => multi, actor => actor, to_user => to_user,
+                parent => parent, if_answer => if_answer);
+  perform cb._question_pictures(qid::text, pics, false, actor);
+  return jsonb_build_object('id', qid, 'again', false);
+end $$;
+
+-- cb reask: new pictures replace the old ones, and go in first, in the same transaction: cb.reask sees them, which is
+-- what a "Show me" send-back needs. Without pictures the question keeps what it has.
+create function cb.reask_post(id text, body text default null, options jsonb default null, free boolean default false,
+                              multi boolean default null, context text default null, actor text default null,
+                              images jsonb default '[]')
+returns void language plpgsql as $$
+#variable_conflict use_variable
+begin
+  perform cb._question_pictures(id, images, true, actor);
+  perform cb.reask(id => id, body => body, options => options, free => free, multi => multi, context => context, actor => actor);
+end $$;
+
+create function cb.ask_parent(id bigint) returns table(parent_id bigint, if_answer text) language sql stable as $$
+  select q.parent_id, q.if_answer from cb.questions q where q.id = ask_parent.id
+$$;
+
+-- will the answer reach the asking name? live: a relay listens on it (the 90 s of cb.sessions_overview); mine: the name
+-- this pane's own live relay serves
+create function cb.ask_relay(actor text, machine text, pane text) returns table(live boolean, mine text) language sql stable as $$
+  select exists (select 1 from cb.sessions s where s.actor = ask_relay.actor and s.last_seen > now() - interval '90 seconds'),
+         (select s.actor from cb.sessions s where s.machine = ask_relay.machine and s.pane = ask_relay.pane
+             and s.last_seen > now() - interval '90 seconds')
+$$;
+
+create function cb.questions_brief(ids jsonb) returns table(id bigint, body text, answer text) language sql stable as $$
+  select q.id, q.body, q.answer from cb.questions q
+   where q.id in (select x::bigint from jsonb_array_elements_text(questions_brief.ids) x)
+$$;
+
+create function cb.question_state(id bigint) returns table(status text, assigned_to text, display text) language sql stable as $$
+  select q.status, q.assigned_to, u.display from cb.questions q left join cb.users u on u.name = q.assigned_to
+   where q.id = question_state.id
+$$;
+
+-- ---------------------------------------------------------------- the relay, the hooks, jobs, update, stage words (#3222 S1b)
+-- What the relay, the SessionStart hook, cb job log, cb update and cb mine used to say in their own SQL (cli/board.ts).
+drop function if exists cb.inbox_ping cascade;
+drop function if exists cb.refusal_targets cascade;
+drop function if exists cb.resume_for_pane cascade;
+drop function if exists cb.job_log_url cascade;
+drop function if exists cb.stage_words_for cascade;
+drop function if exists cb.schema_check cascade;
+
+-- The relay's read: the inbox and, in the same transaction, its ping on cb_bind, built here from the pane it reads. The
+-- notice goes out after any cb_bind notice the read itself sent, and arrives after every change committed before the
+-- read: the relay keeps the binding it read once it hears its ping (cli/relay.ts bindNotice).
+create function cb.inbox_ping(machine text, pane text, after_event bigint default 0, session text default null, n bigint default 0)
+returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare i jsonb := cb.inbox(machine, pane, after_event, session);
+begin
+  perform pg_notify('cb_bind', 'ping:' || trim(machine) || ':' || trim(pane) || '#' || n);
+  return i;
+end $$;
+
+-- A relay that cannot start (#4429): the name and project bound in its pane, and who hears it. Null: the pane has no row.
+create function cb.refusal_targets(machine text, pane text) returns jsonb language sql stable as $$
+  select jsonb_build_object('actor', s.actor, 'project', s.project,
+                            'to', case when s.project is not null then to_jsonb(cb.triagers(s.project)) end)
+    from cb.sessions s where s.machine = lower(trim($1)) and s.pane = trim($2)
+$$;
+
+-- cb resume for whoever the pane is bound as, for the SessionStart hook. Null: not bound to a project.
+create function cb.resume_for_pane(machine text, pane text) returns jsonb language sql stable as $$
+  select cb.resume(s.actor) from cb.sessions s where s.machine = $1 and s.pane = $2 and s.project is not null
+$$;
+
+create function cb.job_log_url(runner text) returns text language sql stable as $$
+  select r.log_url from cb.runners r where r.name = $1
+$$;
+
+-- The stage words of a list of cards in one read (#4512): for each [project, stage] pair, in order, cb._stage_words while
+-- that project's pipeline is on, else null.
+create function cb.stage_words_for(pairs jsonb) returns jsonb language sql stable as $$
+  select coalesce(jsonb_agg(case when cb._pipeline(x.pair ->> 0) then cb._stage_words(x.pair ->> 1) end order by x.i), '[]'::jsonb)
+    from jsonb_array_elements($1) with ordinality as x(pair, i)
+$$;
+
+-- cb update's question before it installs: does the board's database have the schema `need`, and which one does it run.
+-- plpgsql: cb.schema_applied is created by db/setup.ts after this file (as in cb.schema_covers).
+create function cb.schema_check(need text) returns jsonb language plpgsql stable as $$
+begin
+  return jsonb_build_object('covers', cb.schema_covers(need), 'current', cb.schema_applied() ->> 'current');
+end $$;
+
+-- ===========================================================================
+-- Worker keys (#3222 S2): what a machine signs in to the worker API with (server/worker.ts). One kind each, and at
+-- most two live ones per machine and kind, so a new one is installed before the old one is revoked. Only the sha256 of
+-- the secret is stored. key_issue returns the key once; the board's history gets its id alone.
+-- ===========================================================================
+drop function if exists cb.key_issue cascade;
+drop function if exists cb.key_check cascade;
+drop function if exists cb.key_revoke cascade;
+drop function if exists cb.keys_list cascade;
+drop function if exists cb._actor_ok cascade;
+
+create table if not exists cb.worker_keys (
+  id             text primary key,
+  kind           text not null check (kind in ('machine', 'runner', 'supervisor')),
+  machine        text not null,
+  runner         text,
+  hash           bytea not null,
+  created_at     timestamptz not null default now(),
+  created_by     text not null,
+  last_used_at   timestamptz,
+  last_used_from text,
+  revoked_at     timestamptz,
+  revoked_by     text,
+  note           text
+);
+-- every write through the API names the key it came with (the API sets cb.client for its transaction)
+alter table cb.events add column if not exists client text default nullif(current_setting('cb.client', true), '');
+
+create function cb.key_issue(machine text, kind text, runner text default null, note text default null, actor text default 'ahmed')
+returns text language plpgsql as $$
+#variable_conflict use_variable
+declare m text := lower(trim(coalesce(machine, ''))); r text := nullif(trim(runner), ''); kid text; secret text;
+begin
+  perform cb.dashboard_only('Workers');
+  if m !~ '^[a-z0-9][a-z0-9._-]{0,62}$' then
+    raise exception 'machine: the name the board knows the machine by (its CB_MACHINE, else its hostname)';
+  end if;
+  if kind is null or kind not in ('machine', 'runner', 'supervisor') then raise exception 'kind: machine, runner or supervisor'; end if;
+  if (kind = 'runner') <> (r is not null) then raise exception 'a runner key names its runner, and no other key does'; end if;
+  perform pg_advisory_xact_lock(hashtextextended('cb.worker_keys ' || m || ' ' || kind, 0));
+  if (select count(*) from cb.worker_keys k where k.machine = m and k.kind = kind and k.revoked_at is null) >= 2 then
+    raise exception '% already has 2 live % keys: revoke one first (cb.keys_list, cb.key_revoke)', m, kind;
+  end if;
+  kid := encode(public.gen_random_bytes(5), 'hex');
+  secret := rtrim(translate(encode(public.gen_random_bytes(32), 'base64'), '+/', '-_'), '=');
+  insert into cb.worker_keys (id, kind, machine, runner, hash, created_by, note)
+  values (kid, kind, m, r, sha256(convert_to(secret, 'UTF8')), cb.set_actor(actor), note);
+  insert into cb.events (actor, kind, summary, data)
+  values (cb.set_actor(actor), 'note', format('worker key %s issued: %s key for %s', kid, kind, m), jsonb_build_object('key', kid));
+  return 'cbk1_' || kid || '_' || secret;
+end $$;
+
+-- Who a key is: its kind, machine and runner. 28000 for an unknown or revoked one. When and from where it was used is
+-- kept to the minute, and never waited for: a long call must not hold up the key's other calls.
+create function cb.key_check(id text, hash bytea, from_addr text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare k cb.worker_keys;
+begin
+  select * into k from cb.worker_keys w where w.id = id and w.revoked_at is null;
+  if not found or k.hash is distinct from hash then
+    raise exception 'unknown or revoked worker key' using errcode = '28000';
+  end if;
+  if k.last_used_at is null or k.last_used_at < now() - interval '1 minute' then
+    update cb.worker_keys w set last_used_at = now(), last_used_from = from_addr
+     where w.id = (select s.id from cb.worker_keys s where s.id = k.id for update skip locked);
+  end if;
+  return jsonb_build_object('kind', k.kind, 'machine', k.machine, 'runner', k.runner);
+end $$;
+
+create function cb.key_revoke(id text, actor text default 'ahmed') returns void language plpgsql as $$
+#variable_conflict use_variable
+declare k cb.worker_keys;
+begin
+  perform cb.dashboard_only('Workers');
+  update cb.worker_keys w set revoked_at = now(), revoked_by = cb.set_actor(actor)
+   where w.id = id and w.revoked_at is null returning * into k;
+  if not found then raise exception 'no live worker key % (cb.keys_list)', id; end if;
+  insert into cb.events (actor, kind, summary, data)
+  values (cb.set_actor(actor), 'note', format('worker key %s revoked: %s key for %s', k.id, k.kind, k.machine), jsonb_build_object('key', k.id));
+end $$;
+
+create function cb.keys_list() returns jsonb language sql stable as $$
+  select coalesce(jsonb_agg(to_jsonb(k) - 'hash' order by k.created_at, k.id), '[]') from cb.worker_keys k
+$$;
+
+-- The names a key may write as: a machine's key its own seats (name@machine, never the owner), the supervisor's key the
+-- supervisor. A runner's key writes under no name yet (S4 says which).
+create function cb._actor_ok(kind text, machine text, actor text) returns boolean language sql immutable as $$
+  select coalesce(case kind
+    when 'machine' then actor ~ '^[^\s@]+@[^\s@]+$' and split_part(actor, '@', 2) = machine and not cb.ahmed_like(actor)
+    when 'supervisor' then actor = 'supervisor'
+  end, false)
+$$;
+
+-- ---------------------------------------------------------------- The runner's and cb triage's own SQL (#3222 S1c)
+drop function if exists cb.runner_settings cascade;
+drop function if exists cb.jobs_cancelled cascade;
+drop function if exists cb.runner_reconcile_held cascade;
+drop function if exists cb.fault_file cascade;
+
+-- Ahmed's settings for a runner (#4527, #4710); null: no row yet. A board without this function is older than the
+-- runner, which then starts on runner.json's counts (cli/runner-board.ts).
+create function cb.runner_settings(name text) returns jsonb language sql stable as $$
+  select jsonb_build_object('slots_set', r.slots_set, 'lanes_set', r.lanes_set, 'stack_gap_set', r.stack_gap_set)
+    from cb.runners r where r.name = runner_settings.name
+$$;
+
+-- of the jobs a runner's slots hold (ids: [1, 2]), those cancelled on the board
+create function cb.jobs_cancelled(ids jsonb) returns table(id bigint) language sql stable as $$
+  select j.id from cb.jobs j
+   where j.state = 'cancelled' and j.id in (select x::bigint from jsonb_array_elements_text(jobs_cancelled.ids) x)
+$$;
+
+-- cb.runner_reconcile with the held ids as jsonb, as a named call sends a list. Its own name: a runner from before
+-- still calls runner_reconcile with a bigint[].
+create function cb.runner_reconcile_held(runner text, held jsonb) returns int language sql as $$
+  select cb.runner_reconcile(runner_reconcile_held.runner,
+                             array(select x::bigint from jsonb_array_elements_text(coalesce(runner_reconcile_held.held, '[]'::jsonb)) x))
+$$;
+
+-- cb triage files one fault (#4535), under the template's advisory lock, so two machines never file it twice (Q2999).
+-- It writes on claude-board only, and only on a card that carries this fault's marker (Q3001): a note on the open one,
+-- or a new bug. The caller has checked the texts for what a card may not hold, and sends null for one it held back:
+-- seen (the note), or title and body (the new card). facts closes the new card's body and carries the marker.
+-- Returns {action: filed | noted | held | cancelled | fixed | none, id}.
+create function cb.fault_file(tmpl text, seen text, last timestamptz, title text, body text, facts text, actor text)
+returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare marker text := 'fault:' || tmpl; hit cb.tasks; made bigint;
+begin
+  if tmpl is null or tmpl !~ '^ft-[0-9a-f]{12}$' then
+    raise exception 'not a fault template: "%". cb triage files ft- and 12 hex digits', tmpl;
+  end if;
+  if facts is null or strpos(facts, marker) = 0 then raise exception 'a fault card''s facts must carry its marker %', marker; end if;
+  perform pg_advisory_xact_lock(hashtext('cb-fault:' || tmpl));
+  select * into hit from cb.tasks t where t.project = 'claude-board' and strpos(t.body, marker) > 0
+   order by t.status in ('done', 'cancelled'), t.id desc limit 1;
+  if hit.id is not null and hit.status not in ('done', 'cancelled') then
+    if seen is null then return jsonb_build_object('action', 'held', 'id', hit.id); end if;
+    perform cb.log(project => 'claude-board', summary => seen, task_id => hit.id::text, actor => actor);
+    return jsonb_build_object('action', 'noted', 'id', hit.id);
+  end if;
+  if hit.status = 'cancelled' then return jsonb_build_object('action', 'cancelled', 'id', hit.id); end if;
+  if hit.status = 'done' and last <= hit.done_at then return jsonb_build_object('action', 'fixed', 'id', hit.id); end if;
+  if coalesce(title, '') = '' or coalesce(body, '') = '' then return jsonb_build_object('action', 'none', 'id', hit.id); end if;
+  made := cb.task_add(project => 'claude-board', title => title,
+    body => body || E'\n\n' || coalesce('Seen again after #' || hit.id || E' was done.\n\n', '') || facts,
+    status => 'next', priority => 'P2', actor => actor, type => 'bug');
+  return jsonb_build_object('action', 'filed', 'id', made);
+end $$;
+
+-- ---------------------------------------------------------------- The supervisor's own reads (#3222 S1c part 2)
+drop function if exists cb.supervised_projects cascade;
+drop function if exists cb.sessions_live cascade;
+drop function if exists cb.squad_history cascade;
+
+-- every project with a squad; which of them the supervisor acts on, cb.supervise_state says
+create function cb.supervised_projects() returns table(slug text) language sql stable as $$
+  select p.slug from cb.projects p where p.squad is not null order by p.slug
+$$;
+
+-- the sessions the board saw in the last 90 s, any project: the cap on live sessions of one machine counts them
+create function cb.sessions_live() returns table(actor text, machine text) language sql stable as $$
+  select s.actor, s.machine from cb.sessions s where s.last_seen > now() - interval '90 seconds'
+$$;
+
+-- a project's last 20 saved squads, newest first (#3770: the seat names its earlier versions generated)
+create function cb.squad_history(project text) returns table(squad jsonb) language sql stable as $$
+  select e.data -> 'squad' from cb.events e
+   where e.project = squad_history.project and e.kind = 'updated' and e.summary = 'squad updated'
+   order by e.id desc limit 20
+$$;

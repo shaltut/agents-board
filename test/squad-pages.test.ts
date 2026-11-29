@@ -1,10 +1,9 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -48,13 +47,11 @@ test('cb page set -f reads a long multi-line file', async () => {
   const f = join(tmpdir(), `cb-page-${process.pid}.md`);
   writeFileSync(f, text);
   try {
-    const r = spawnSync('node', ['cli/cb.ts', 'page', 'set', '1', '-f', f], { encoding: 'utf8',
-      env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '' } });
-    assert.equal(r.status, 0, r.stderr);
+    const r = runCb(['page', 'set', '1', '-f', f], { CLAUDE_CODE_MESSAGING_SOCKET: '' });
+    assert.equal(r.code, 0, r.err);
     assert.equal((await sql`select cb.page_get(task => '1') as g`)[0].g.body, text);
-    const s = spawnSync('node', ['cli/cb.ts', 'page', 'show', '1'], { encoding: 'utf8',
-      env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '' } });
-    assert.match(s.stdout, /^design page for #1, v1 · W1@test · /);
+    const s = runCb(['page', 'show', '1'], { CLAUDE_CODE_MESSAGING_SOCKET: '' });
+    assert.match(s.out, /^design page for #1, v1 · W1@test · /);
   } finally { rmSync(f, { force: true }); }
 });
 
