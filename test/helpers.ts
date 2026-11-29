@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import postgres from 'postgres';
 import { testDbUrl } from '../db/pg.ts';
+import { clusterPassword } from '../db/pg-auth.ts';
 import { loadRoleTexts } from '../db/roles.ts';
 
 // CB_TEST_DB lets parallel worktrees test without wiping each other's data. On Windows a worktree also gets its own
@@ -19,6 +20,13 @@ delete process.env.HOST;
 delete process.env.CB_TRUST_LOCAL;
 delete process.env.CB_BEHIND_CLOUDFLARE;
 
+/** #4946: this checkout's test cluster takes a password. The tests' own clients (postgres(TEST_URL)) and the children
+ *  they start read it from PGPASSWORD; TEST_URL stays without it. Nothing is set where Postgres was started by hand. */
+export function usePassword() {
+  const password = clusterPassword(Number(new URL(TEST_URL).port));
+  if (password) process.env.PGPASSWORD = password;
+}
+usePassword(); // a cluster already up
 let ready = false;
 // #4482: setup (cluster start, database, schema) took ~40 s on a loaded PC; past this it fails, in words, with what to
 // run, instead of leaving the run silent (db/pg.ts gives each step its own deadline).
@@ -26,7 +34,10 @@ const SETUP_MS = 300_000;
 
 function setupTestDb() {
   try {
-    execFileSync('node', ['db/setup.ts', '--test'], { stdio: 'pipe', timeout: SETUP_MS });
+    const r = spawnSync('node', ['db/setup.ts', '--test'], { stdio: 'pipe', timeout: SETUP_MS });
+    if (r.error || r.status !== 0) throw r.error ?? Object.assign(new Error(`node db/setup.ts --test failed:\n${r.stderr}`), { stderr: r.stderr });
+    // #4946: a cluster converted by this run says so here too, where the person running the tests sees it
+    for (const line of String(r.stderr).split(/\r?\n/)) if (/needs a password|without a password/.test(line)) console.error(line);
   } catch (e: any) {
     const stalled = e?.code === 'ETIMEDOUT' ? `node db/setup.ts --test did not finish within ${SETUP_MS / 1000} s`
       : /(?:^|\n)Error: ([^\n]* did not finish within [^\n]*)/.exec(String(e?.stderr ?? ''))?.[1];
@@ -50,6 +61,7 @@ export async function stranger(name: string) {
 export async function freshDb() {
   if (!ready) {
     setupTestDb();
+    usePassword();
     ready = true;
   }
   // tests seed as Ahmed too: they connect as his dashboard does (sessions can't act as ahmed)

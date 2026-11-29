@@ -2,6 +2,7 @@ import postgres from 'postgres';
 import { readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { hostname } from 'node:os';
+import { localAuth } from '../db/pg-auth.ts';
 
 // The repo's .env (never cwd). A release installed by cb update runs from <home>/versions/<sha>/ and reads its home's
 // .env (#4352): one file of settings and secrets for every version, never a copy per version.
@@ -28,6 +29,7 @@ export function databaseUrl(): string {
 export function connect(url: string = databaseUrl(), o: { app?: string; max?: number; lifetime?: null } = {}) {
   // int8 → Number: ids and counts stay well below 2^53 and must be JSON-friendly.
   return postgres(url, {
+    ...localAuth(url), // the private cluster's password, never in the URL (#4946)
     onnotice: () => {}, max: o.max ?? 10, connect_timeout: 5, ...(o.lifetime === null ? { max_lifetime: null } : {}),
     connection: { application_name: o.app ?? process.env.PGAPPNAME ?? 'cb' },
     types: { int8: { to: 20, from: [20], serialize: (x: number) => String(x), parse: (x: string) => Number(x) } } as any,

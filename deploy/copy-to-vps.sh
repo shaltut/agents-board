@@ -17,6 +17,9 @@ VPS=${VPS:-vps2}
 DIR=/opt/claude-board/deploy
 PGBIN=${PGBIN:-"/c/Program Files/PostgreSQL/16/bin"}
 DB=${DB:-claude_board}   # the PC database to copy (tests: DB=claude_board_test_upgrade)
+# #4946: the PC cluster's password, for the psql and pg_dump below (never printed). Run it from the checkout that holds
+# the cluster, or set PGPASSWORD from that checkout's .pgdata/cb-password yourself.
+if [ -z "${PGPASSWORD:-}" ] && [ -f .pgdata/cb-password ]; then PGPASSWORD="$(cat .pgdata/cb-password)"; export PGPASSWORD; fi
 FINAL=0; [ "${1:-}" = --final ] && FINAL=1
 DUMP="$(mktemp -d)/cb-copy.dump"
 say() { printf '\n== %s\n' "$*"; }

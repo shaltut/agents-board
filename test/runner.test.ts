@@ -645,7 +645,7 @@ console.log('left one running');
 ${logOf(second)}`);
     assert.ok(!pgUp(pgdata), 'the leftover cluster is stopped');
     // a stale pid file whose pid now belongs to another cluster (reused after a crash) never stops that one
-    ensurePg(other, otherPort);
+    ensurePg(other, otherPort, false);
     mkdirSync(pgdata, { recursive: true });
     writeFileSync(join(pgdata, 'postmaster.pid'), readFileSync(join(other, 'postmaster.pid')));
     const j3 = await ended(await add('ok'));

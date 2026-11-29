@@ -7,6 +7,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import postgres from 'postgres';
 import { databaseLost, ensurePg, ensureTestPg, spawnWithin, stopTestPg, testPgPort, testPortStart } from '../db/pg.ts';
+import { localAuth } from '../db/pg-auth.ts';
+
+// where "which folder serves this port" is kept (the dev-cluster cases below): never the real one in the user's profile
+process.env.CB_PG_REGISTRY = mkdtempSync(join(tmpdir(), 'cb-pg-registry-'));
 
 // #4922: a test cluster that crashes and recovers mid-run fails dozens of unrelated tests ("the database system is in
 // recovery mode"). The log lines below have the shape of real ones, with made-up times and process numbers.
@@ -71,7 +75,8 @@ test('ensurePg creates the cluster when .pgdata is missing', { timeout: 120_000,
   const pgCtl = join(process.env.CB_PG_BIN ?? 'C:/Program Files/PostgreSQL/16/bin', 'pg_ctl.exe');
   try {
     ensurePg(dir, 5439);
-    const sql = postgres('postgres://cb@127.0.0.1:5439/postgres', { onnotice: () => {} });
+    const url = 'postgres://cb@127.0.0.1:5439/postgres';
+    const sql = postgres(url, { ...localAuth(url, join(dir, '..')), onnotice: () => {} });
     const [r] = await sql`select current_user as u`;
     await sql.end();
     assert.equal(r.u, 'cb');
@@ -154,7 +159,7 @@ test('a worktree never adopts another Postgres on its port', { timeout: 180_000,
   const port = testPortStart(tree);
   const pgCtl = join(process.env.CB_PG_BIN ?? 'C:/Program Files/PostgreSQL/16/bin', 'pg_ctl.exe');
   try {
-    ensurePg(otherDir, port); // another worktree's cluster, on this worktree's first port
+    ensurePg(otherDir, port, false); // another worktree's cluster, on this worktree's first port
     assert.notEqual(testPgPort(tree, 'win32'), port, 'the port search skips it');
     assert.throws(() => ensureTestPg(`postgres://cb@127.0.0.1:${port}/claude_board_test`, tree), /could not start Postgres/);
   } finally {

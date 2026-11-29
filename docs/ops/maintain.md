@@ -1172,3 +1172,31 @@ tests on its own cluster and port (#4413); stop it (`node db/setup.ts --test --s
 the worktree, or its Postgres keeps running and holds the folder (a forced delete under it crashes that cluster). Put
 that step in any worktree clean-up a squad or brief runs. Changing the code is
 in [CLAUDE.md](../../CLAUDE.md).
+
+### The password of the PC's clusters (#4946)
+
+Every cluster `db/pg.ts` makes (the 5434 dev cluster, each worktree's and each runner slot's) takes a sign-in only with
+a password, SCRAM on this machine's loopback. Each cluster has its own, made at random and kept in
+`<its .pgdata>/cb-password`; the folder is open only to your Windows user, SYSTEM and the administrators, so other
+users of the PC can neither read the password nor edit `pg_hba.conf`. `cb`, the server, setup and the tests find it by
+themselves; no URL or `.env` holds it. Which folder serves each port is noted in `%LOCALAPPDATA%\agents-board\pg-ports\`
+(the folder's path, never the password), so a release or another checkout finds the one on 5434 too.
+
+- **A cluster from before this** (trust: no password) is converted the first time the new code runs setup, the tests or
+  starts it **from the checkout that holds it**. It keeps its data and prints one line saying where the password is.
+  Another checkout that uses it over 5434 changes nothing there and prints a warning: run
+  `node db/setup.ts --test` in the checkout the warning names (that touches only the test database).
+- **Checkouts, branches and releases older than this** cannot sign in to a converted or new cluster ("no password
+  supplied"). Update them. Until then, in that shell only, set `PGPASSWORD` from the file (their own worktree clusters
+  were made without a password and keep working):
+  `export PGPASSWORD="$(cat <checkout with the cluster>/.pgdata/cb-password)"`. After the merge, convert the PC's 5434
+  cluster only once every `cb`, relay, server and release that uses it runs the new code: on Windows the new rule
+  applies to the next connection, with no restart.
+- **psql, pg_dump, a database tool:** give it the same file, never a typed or pasted password. Git Bash, from the
+  checkout: `PGPASSWORD="$(cat .pgdata/cb-password)" psql -h 127.0.0.1 -p 5434 -U cb -d claude_board`. Never print the
+  file into a terminal an agent reads, a log or the board.
+- **"now refuses its own password"** or a `.pgdata` with no `cb-password` that asks for one (a setup cut short while the
+  cluster was being made): look at what the folder holds. A test cluster's folder may then be deleted, with the cluster
+  stopped; the next run makes a new one.
+- **Postgres you run yourself** (macOS, Linux, a Docker container on 5434, the compose deployment, a CI job) is left as
+  it is: with trust access nothing changes, and with a password put it in the URL or set `PGPASSWORD`.
