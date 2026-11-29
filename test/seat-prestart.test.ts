@@ -20,7 +20,7 @@ import { BASH } from './bash.ts';
 const BOARD = fileURLToPath(new URL('..', import.meta.url)).replace(/\\/g, '/').replace(/\/+$/, '');
 // Plainly fake values: the names are what count, and no value is ever printed by a child.
 const CANARY = { GITHUB_PERSONAL_ACCESS_TOKEN: 'not-a-token', CLAUDE_CODE_FAKE_SOCKET: 'fake', ANTHROPIC_FAKE_KEY: 'fake', anthropic_fake_lower: 'fake', CLAUDECODE: '1', CB_KEEP_ME: 'kept' };
-const ALL: ReadonlySet<AgentKind> = new Set(['claude', 'codex', 'opencode', 'opencode2', 'agy']);
+const ALL: ReadonlySet<AgentKind> = new Set(['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']);
 const GATE = { installed: ALL, env: { CB_MCP_GATE_OK: 'codex,opencode,opencode2,agy' } };
 const noPause = () => {};
 const exe = (sh: string) => (sh === 'bash' ? BASH : sh);
@@ -104,7 +104,7 @@ function pane(env0: Record<string, string | undefined>, cwd: string, shell = 'ba
   return { run, calls, get agent() { return agent; } };
 }
 const launch = (agent: AgentKind, ws: string, extra: Partial<Launch> = {}): Launch => ({
-  name: 'demo-B1@m', role: 'builder', repo: 'main', seatKey: '1', agent, model: { claude: 'sonnet', codex: 'gpt-5.1-codex', opencode: 'openai/gpt-x', opencode2: 'anthropic/claude-opus-5-5', agy: '' }[agent],
+  name: 'demo-B1@m', role: 'builder', repo: 'main', seatKey: '1', agent, model: { claude: 'sonnet', codex: 'gpt-5.1-codex', opencode: 'openai/gpt-x', opencode2: 'anthropic/claude-opus-5-5', agy: '', pi: 'anthropic/claude-sonnet-4-5' }[agent],
   machine: 'm', herdr: null, board: BOARD, cwd: ws, settings: `${BOARD}/kit/permissions/builder.json`, prompt: 'cb iam demo-B1@m demo --role builder, then cb next',
   env: { CB_ROLE: 'builder', CB_AGENT: agent, ...(agent === 'opencode' || agent === 'opencode2' ? { CB_OPENCODE_PORT: '41234' } : {}) }, ...extra,
 });
@@ -112,7 +112,7 @@ const herdrArgv = (calls: string[][]) => calls.map((c) => c.join('\u0000')).join
 
 test('one Claude-only list: every adapter strips it from its launch env, and both prestart scripts carry the same pattern', () => {
   for (const k of Object.keys(CANARY)) assert.equal(isClaudeOnly(k), k !== 'CB_KEEP_ME', k);
-  for (const kind of ['codex', 'opencode', 'opencode2', 'agy'] as const) {
+  for (const kind of ['codex', 'opencode', 'opencode2', 'agy', 'pi'] as const) {
     const l = { name: 'x@m', role: 'builder', repo: 'main', agent: kind, model: launch(kind, '/w').model, board: '/b', cwd: '/w/x', env: { ...CANARY, CB_OPENCODE_PORT: '41234' } };
     const env = ADAPTERS[kind].buildLaunch(l).env;
     assert.deepEqual(Object.keys(env).filter(isClaudeOnly), [], kind);

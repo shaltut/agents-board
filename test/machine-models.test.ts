@@ -32,7 +32,7 @@ test('parseModels reads each CLI\'s list and nothing else', () => {
 });
 
 test('the list commands are fixed words: each one only lists', () => {
-  assert.deepEqual(LIST_ARGS, { codex: ['debug', 'models'], opencode: ['models'], opencode2: ['models'], agy: ['models'] });
+  assert.deepEqual(LIST_ARGS, { codex: ['debug', 'models'], opencode: ['models'], opencode2: ['models'], agy: ['models'], pi: ['--list-models'] });
 });
 
 // a fake CLI on PATH (a .cmd on Windows) that runs a node script: it prints its arguments and more than the probe's 256 KB
@@ -75,6 +75,7 @@ test('reportModels sends the lists it could read, and says what it left out', as
     'opencode: not installed here',
     'opencode2: not installed here',
     'agy: list not read (exit 3): the board keeps the last one. Run `agy models` here to see why',
+    'pi: not installed here',
   ]);
 });
 
@@ -91,13 +92,15 @@ test('machine_models_set keeps only names of the agent\'s own shape and efforts 
     codex: [{ id: 'gpt-6.1-sol', efforts: ['ultra', 'low', 'banana'] }, { id: 'gpt-6.1-sol' }, { id: 'Not A Model' }, { id: 'opus' }, 'x', { efforts: ['low'] }, { id: 'gpt-6-luna', efforts: 'low' }],
     opencode: [{ id: 'anthropic/claude-opus-5-5', efforts: ['high'] }, { id: 'no-provider' }],
     agy: [{ id: '$(x)' }],
+    pi: [{ id: 'anthropic/claude-sonnet-4-5', efforts: ['high', 'ultra'] }, { id: 'fake/m1', efforts: ['off'] }, { id: 'no-provider' }],
   };
   const [{ r }] = await sql`select cb.machine_models_set('PC', ${sql.json(lists)}, 'B1@pc') as r`;
-  assert.deepEqual(r, { codex: 2, opencode: 1, agy: 0 });
+  assert.deepEqual(r, { codex: 2, opencode: 1, agy: 0, pi: 2 });
   const [{ o }] = await sql`select cb.squad_options() as o`;
   assert.deepEqual(Object.keys(o.machine_models), ['pc']);
   assert.deepEqual(o.machine_models.pc.codex.models, [{ id: 'gpt-6.1-sol', efforts: ['low', 'ultra'] }, { id: 'gpt-6-luna' }], 'the CLI\'s order, each once, efforts in the board\'s order');
   assert.deepEqual(o.machine_models.pc.opencode.models, [{ id: 'anthropic/claude-opus-5-5' }]);
+  assert.deepEqual(o.machine_models.pc.pi.models, [{ id: 'anthropic/claude-sonnet-4-5', efforts: ['high'] }, { id: 'fake/m1', efforts: ['off'] }]);
   assert.ok(o.machine_models.pc.codex.at);
   assert.ok(!('agy' in o.machine_models.pc), 'a list with no usable name is not saved');
   // a later report replaces that agent's list and leaves the others; one with nothing usable keeps the last
@@ -114,7 +117,7 @@ test('machine_models_set refuses a bad report by name', async () => {
   await assert.rejects(set('my pc', one), /machine must be a machine name .*--machine/);
   await assert.rejects(set('pc', {}), /no model list given/);
   await assert.rejects(set('pc', [1]), /no model list given/);
-  await assert.rejects(set('pc', { claude: [] }), /a model list is for codex, opencode, opencode2 or agy \(got claude\)/);
+  await assert.rejects(set('pc', { claude: [] }), /a model list is for codex, opencode, opencode2, agy or pi \(got claude\)/);
   await assert.rejects(set('pc', { codex: 'gpt-7' }), /codex models must be a list of at most 500/);
   await assert.rejects(set('pc', { codex: Array.from({ length: 501 }, (_, i) => ({ id: `m-${i}` })) }), /at most 500/);
   await assert.rejects(set('pc', one, ' '), /actor is required/);

@@ -66,7 +66,7 @@ const ROLE_MANY: Record<Role, string> = {
 const ROLE_ONE: Record<Role, string> = {
   lead: 'Lead', architect: 'Architect', owner: 'Area owner', builder: 'Builder', reviewer: 'Reviewer', qa: 'QA tester', investigator: 'Investigator',
 }
-const AGENT: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'Antigravity' }
+const AGENT: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'Antigravity', pi: 'Pi' }
 
 export const isRole = (r: unknown): r is Role => typeof r === 'string' && (ROLES as readonly string[]).includes(r)
 export const roleLabel = (r: string) => (isRole(r) ? ROLE_MANY[r] : 'Another role')
@@ -257,6 +257,7 @@ export const RX = {
   codex: /^[a-z0-9][a-z0-9._-]{0,63}$/,
   opencode: /^[a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/,
   agy: /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/,
+  pi: /^[a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/,
   repo: /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\/[A-Za-z0-9_-][A-Za-z0-9_.-]*$/,
   login: /^[a-z0-9][a-z0-9-]{0,38}$/,
 }
@@ -290,6 +291,7 @@ export function modelProblem(agent: string | undefined, model: string | undefine
     case 'opencode':
     case 'opencode2': return RX.opencode.test(m) ? null : 'OpenCode needs the provider and the model, like anthropic/claude-opus-5-5.'
     case 'agy': return RX.agy.test(m) && !claudeName ? null : 'Antigravity needs its own model name, like gemini-4-neon-xhigh.'
+    case 'pi': return RX.pi.test(m) ? null : 'Pi needs the provider and the model, like anthropic/claude-sonnet-4-5.'
     default: return 'Pick an agent from the list.'
   }
 }

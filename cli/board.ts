@@ -5,7 +5,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { OPS } from '../server/ops.ts';
 import { RpcError, selectFn } from '../server/rpc.ts';
-import { boardUrl, readKey } from './transport.ts';
+import { boardUrl, readKey, type Kind } from './transport.ts';
 
 let board: any;
 /** The connection calls run on: cb's own, or its session relay's bridge. */
@@ -17,20 +17,22 @@ export async function call(fn: string, args: Record<string, unknown> = {}, db: a
   return db.api ? db.api(fn, args, rows) : selectFn(db, fn, args, rows);
 }
 
-export type ApiOpts = { url: string; keyFile: string; code: string; connectTimeoutMs?: number; replyTimeoutMs?: number };
+export type ApiOpts = { url: string; keyFile: string; code: string; kind?: Kind; connectTimeoutMs?: number; replyTimeoutMs?: number };
 export type StreamOpts = { retryMs?: number; silenceMs?: number; refused?: (e: Error) => void };
 
 const error = (code: string, message: string) => Object.assign(new Error(message), { code });
+const keyCheck = (kind?: Kind) => (kind && kind !== 'machine' ? `cb key check ${kind}` : 'cb key check');
 
 /** The error a reply that is not a success stands for. mine: the board wrote it (it carries x-cb-proto), not a proxy
  *  on the way. CB_NOT_RUN is safe to send again (connect-retry.ts); CB_NO_ANSWER may have run. */
-function refusal(status: number, mine: boolean, body: any): Error {
+function refusal(status: number, mine: boolean, body: any, kind?: Kind): Error {
   const said = mine && typeof body?.error === 'string' ? body.error : '';
   if (status === 429 || (status === 503 && mine && body?.never_ran === true)) {
     return error('CB_NOT_RUN', `the board did not take the call (${status}${said ? `: ${said}` : ''})`);
   }
-  if (status === 401) {
-    return error('CB_KEY_REFUSED', 'the board refused this machine\'s key (401): run cb key check; if it was revoked, ask the owner for a new one');
+  if (status === 401 && mine) {
+    const what = kind && kind !== 'machine' ? `${kind} key` : 'key';
+    return error('CB_KEY_REFUSED', `the board refused this machine's ${what} (401): run ${keyCheck(kind)}; if it was revoked, ask the owner for a new one`);
   }
   if (status >= 400 && status < 500 && said) {
     // a SQLSTATE: the error the database would have thrown, which the 42883 fallbacks and the runner read. The server's
@@ -78,7 +80,7 @@ export function apiBoard(o: ApiOpts) {
     // a connection that never finished carried nothing, so this one error is safe to send again
     req.once('socket', (socket) => {
       if (req.reusedSocket) return;
-      const t = setTimeout(() => req.destroy(error('CONNECT_TIMEOUT', 'the connection to the board timed out: check CB_BOARD_URL and that the board is up (cb key check)')), o.connectTimeoutMs ?? 5000);
+      const t = setTimeout(() => req.destroy(error('CONNECT_TIMEOUT', `the connection to the board timed out: check CB_BOARD_URL and that the board is up (${keyCheck(o.kind)})`)), o.connectTimeoutMs ?? 5000);
       const done = () => clearTimeout(t);
       socket.once(secure ? 'secureConnect' : 'connect', done);
       req.once('close', done);
@@ -96,7 +98,7 @@ export function apiBoard(o: ApiOpts) {
 
   async function exchange(method: string, path: string, body?: string): Promise<any> {
     const req = send(method, path, agent, body);
-    const timer = setTimeout(() => req.destroy(error('CB_NO_ANSWER', 'the board did not answer in time: if this repeats, check CB_BOARD_URL and ask it with cb key check')), o.replyTimeoutMs ?? 60_000);
+    const timer = setTimeout(() => req.destroy(error('CB_NO_ANSWER', `the board did not answer in time: if this repeats, check CB_BOARD_URL and ask it with ${keyCheck(o.kind)}`)), o.replyTimeoutMs ?? 60_000);
     try {
       const res = await new Promise<http.IncomingMessage>((ok, fail) => {
         req.on('response', ok);
@@ -105,7 +107,7 @@ export function apiBoard(o: ApiOpts) {
       });
       const reply = parsed(await read(res)), mine = !!res.headers['x-cb-proto'];
       if (res.statusCode === 200 && mine && reply?.ok === true) return reply;
-      throw refusal(res.statusCode!, mine, reply);
+      throw refusal(res.statusCode!, mine, reply, o.kind);
     } finally {
       clearTimeout(timer);
     }
@@ -153,7 +155,7 @@ export function apiBoard(o: ApiOpts) {
               if (over || !mine || (res.statusCode !== 401 && res.statusCode !== 403)) return again();
               over = closed = true;
               clearTimeout(quiet);
-              so.refused?.(refusal(res.statusCode!, mine, parsed(text)));
+              so.refused?.(refusal(res.statusCode!, mine, parsed(text), o.kind));
             }, again);
             return;
           }

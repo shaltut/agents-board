@@ -21,5 +21,5 @@ export async function openBoard(o: { app: string; kind?: Kind; seat?: Seat; code
   const relay = o.seat ? await openBridge(o.seat.key, url, o.seat.who).catch(() => null) : null;
   if (relay) return relay;
   if (t.mode === 'db') return connect(url, { app: o.app, max: 1 });
-  return apiBoard({ url, keyFile: t.keyFile, code: o.code ?? releaseSha(join(import.meta.dirname, '..')) ?? 'unknown' });
+  return apiBoard({ url, keyFile: t.keyFile, code: o.code ?? releaseSha(join(import.meta.dirname, '..')) ?? 'unknown', kind: o.kind });
 }

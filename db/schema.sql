@@ -293,7 +293,7 @@ alter table cb.sessions add column if not exists broadcast_seen bigint not null 
 alter table cb.sessions add column if not exists role text;
 -- the agent CLI the session runs (#4002); every session before it was claude
 alter table cb.sessions add column if not exists agent text not null default 'claude';
-select cb._ensure_check('cb.sessions', 'sessions_agent_check', $c$agent in ('claude','codex','opencode','opencode2','agy')$c$);
+select cb._ensure_check('cb.sessions', 'sessions_agent_check', $c$agent in ('claude','codex','opencode','opencode2','agy','pi')$c$);
 -- the agent session in this pane (#4379), as its relay last saw it (Claude: the session id its SessionStart hook wrote
 -- with the endpoint). Another id in the same pane is another session: cb.inbox resets the row. Null (a row from before
 -- it, or one a cb iam just bound) takes the next id as it is
@@ -304,6 +304,9 @@ alter table cb.sessions add column if not exists running_model text;
 -- #4766: the effort the session was started with, as it says (cb.seat_effort): a level, 'default' for none given to it,
 -- null when it said nothing (a session from before, or bound by hand): then the supervisor does not judge it
 alter table cb.sessions add column if not exists effort text;
+-- #4942: what the seat's relay said as it left, and when (cb.relay_exit)
+alter table cb.sessions add column if not exists relay_exit text;
+alter table cb.sessions add column if not exists relay_exit_at timestamptz;
 -- #3221: a relay holding low-priority notices (runner results, GitHub, digests, nudges, card edits, broadcasts, memory)
 -- marks it here: hold_from is the card-event cursor (`after`) the held read used, hold_at when the hold began. A relay
 -- that restarts mid-hold reads from hold_from again and keeps the window's clock, so nothing held is lost or doubled.
@@ -405,6 +408,7 @@ drop function if exists cb.mine cascade;
 drop function if exists cb._seat_name cascade;
 drop function if exists cb.iam cascade;
 drop function if exists cb.seat_model cascade;
+drop function if exists cb.relay_exit cascade;
 drop function if exists cb.seat_effort cascade;
 drop function if exists cb._running_model cascade;
 drop function if exists cb._model_differs cascade;
@@ -1809,8 +1813,8 @@ declare p text := cb.read_project(project);  -- unknown project raises; null kee
         ag text := nullif(trim(agent), '');  -- the CLI the session runs (#4002); null: claude, or what it said before
         pp text; held record; eff text;
 begin
-  if ag is not null and ag not in ('claude', 'codex', 'opencode', 'opencode2', 'agy') then
-    raise exception 'agent must be one of claude, codex, opencode, opencode2, agy (got %)', ag;
+  if ag is not null and ag not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
+    raise exception 'agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', ag;
   end if;
   -- the repo is one of the project's (a one-repo project: main)
   if rp is not null then
@@ -2099,6 +2103,17 @@ begin
    where s.machine = lower(trim(machine)) and s.pane = trim(pane) and s.running_model is distinct from mo;
 end $$;
 
+-- #4942: why the seat's relay left, in its own words (an error's name and code, cli/relay-crash.ts), cut to one short
+-- line. It counts only while no relay has checked in since (cb._unreachable). true: the pane has a row
+create function cb.relay_exit(machine text, pane text, why text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+begin
+  update cb.sessions s set relay_exit_at = now(),
+         relay_exit = nullif(left(trim(regexp_replace(why, '[[:space:][:cntrl:]]+', ' ', 'g')), 120), '')
+   where s.machine = lower(trim(machine)) and s.pane = trim(pane);
+  return found;
+end $$;
+
 -- #4766: what the session says it was started with (cb iam --effort, from its first prompt). A function of its own, not
 -- an argument of cb.iam, so a board rolled back past it still binds (the CLI skips a missing function)
 create function cb.seat_effort(machine text, pane text, effort text) returns void language plpgsql as $$
@@ -2148,14 +2163,16 @@ create or replace trigger events_ran before insert on cb.events for each row whe
 -- 90 s, as live below), and either it wrote to the board in the last 30 minutes and more than 90 s past that check-in
 -- (so it runs: a seat started by hand has no relay, and its name stays on the pane that had it before), or messages of
 -- the last 24 h wait for it. A name never bound counts when it writes and holds work. Null: nothing to say, which
--- includes a seat that stopped with nothing after its last check-in, and one the supervisor is closing
+-- includes a seat that stopped with nothing after its last check-in, and one the supervisor is closing. #4942: a relay
+-- that said why it left (cb.relay_exit) is listed at once, whatever the seat wrote or waits for, until one checks in
 create function cb._unreachable(who text) returns jsonb language plpgsql stable as $$
-declare s cb.sessions; wrote timestamptz; waits int; held text;
+declare s cb.sessions; wrote timestamptz; waits int; held text; gone boolean;
 begin
   if who is null or who in ('ahmed', 'relay', 'unknown', 'board', 'supervisor', 'runner', 'github')
      or exists (select 1 from cb.users u where u.name = who) then return null; end if;
   select * into s from cb.sessions x where x.actor = who order by x.last_seen desc limit 1;
-  if s.last_seen > now() - interval '90 seconds' or s.closing_at > now() - interval '5 minutes' then return null; end if;
+  gone := coalesce(s.relay_exit is not null and s.relay_exit_at >= s.last_seen and s.relay_exit_at > now() - interval '24 hours', false);
+  if (not gone and s.last_seen > now() - interval '90 seconds') or s.closing_at > now() - interval '5 minutes' then return null; end if;
   -- as cb._board_active: a follow-up question opening is written as its asker by whoever answered the parent
   select max(e.at) into wrote from cb.events e
    where e.actor = who and e.at > now() - interval '30 minutes' and not (e.kind = 'asked' and e.data ? 'opened_by');
@@ -2170,11 +2187,13 @@ begin
       select t.project from cb._held_parts() h join cb.tasks t on t.id = h.task_id where h.assignee = who and h.status = 'in_progress') w
      limit 1;
     if wrote is null or held is null then return null; end if;
-  elsif wrote is null and waits = 0 then return null;
+  elsif not gone and wrote is null and waits = 0 then return null;
   end if;
   return jsonb_build_object('actor', who, 'project', coalesce(s.project, held), 'machine', s.machine, 'pane', s.pane,
     'relay_mins', floor(extract(epoch from now() - s.last_seen) / 60)::int,
-    'wrote_mins', floor(extract(epoch from now() - wrote) / 60)::int, 'waiting', waits);
+    'wrote_mins', floor(extract(epoch from now() - wrote) / 60)::int, 'waiting', waits)
+    || case when gone then jsonb_build_object('exit', s.relay_exit,
+         'exit_mins', floor(extract(epoch from now() - s.relay_exit_at) / 60)::int) else '{}'::jsonb end;
 end $$;
 
 -- One row per session/worker: bound sessions (cb iam), plus anyone who acted or holds open work in
@@ -2913,7 +2932,9 @@ begin
     'no_relay', case when off then '[]'::jsonb else coalesce((select jsonb_agg(u.j order by u.j ->> 'actor')
       from (select e.actor as name from cb.events e where e.at > now() - interval '30 minutes'
             union
-            select e.data ->> 'to' from cb.events e where e.kind = 'message' and e.at > now() - interval '24 hours') c
+            select e.data ->> 'to' from cb.events e where e.kind = 'message' and e.at > now() - interval '24 hours'
+            union
+            select s.actor from cb.sessions s where s.relay_exit_at > now() - interval '24 hours') c
      cross join lateral (select cb._unreachable(c.name) as j offset 0) u
      where u.j is not null and (p is null or u.j ->> 'project' = p) and cb._live(u.j ->> 'project')), '[]') end,
     -- in progress, and the holder has written nothing anywhere for 30 minutes (relay heartbeats don't count)
@@ -4103,6 +4124,7 @@ drop function if exists cb._squad_lacks cascade;
 drop function if exists cb._for_agents cascade;
 drop function if exists cb._for_skipped cascade;
 drop function if exists cb._review_words cascade;
+drop function if exists cb._no_stage_next_words cascade;
 drop function if exists cb._agents_words cascade;
 drop function if exists cb._kept cascade;
 drop function if exists cb._for_fits cascade;
@@ -4209,9 +4231,19 @@ $$;
 -- for any other role, and for a project with stages or one that gets no work (cb._wait_words says that).
 create function cb._review_words(project text, a text) returns text language sql stable as $$
   select case when cb._role(a) = 'reviewer' and cb._live($1) and not cb._pipeline($1)
-    then format('%s has no pipeline stages, so the board hands out no review there: the lead hands you pull requests (cb tell). '
+    then format('%s has no pipeline stages, so the board hands out no review there: builders take unassigned Next cards, and the lead hands you pull requests (cb tell). '
                 || 'Put your GO or findings in cb log <card> "..." and in a PR comment, and tell the builder. Never cb done a card you reviewed', $1)
   end
+$$;
+
+-- #4972: in a project without stages, reviewer, qa and investigator seats never claim unassigned Next cards (builders
+-- take them). What cb next (when nothing was claimed) and cb start (empty queue) tell them; null for other roles, for
+-- projects with stages, or for projects that get no work (cb._wait_words says that).
+create function cb._no_stage_next_words(project text, a text) returns text language sql stable as $$
+  select coalesce(cb._review_words($1, a),
+    case when cb._role(a) in ('qa', 'investigator') and cb._live($1) and not cb._pipeline($1)
+      then format('%s has no pipeline stages: builders take unassigned Next cards; a %s seat only claims cards assigned to it (the lead hands out work via cb tell)', $1, cb._role(a))
+    end)
 $$;
 
 -- Is the actor the lead of this project (#3746): its latest session (the one cb._role reads) is bound to the project and
@@ -4679,13 +4711,13 @@ $$;
 -- out: cb._agents_main is made further down, and a sql function is checked when it is made.
 create function cb._for_agents(labels text[]) returns text[] language sql immutable as $$
   select coalesce(array(select distinct substr(lower(l), 5) from unnest(labels) l
-                         where lower(l) like 'for:%' and substr(lower(l), 5) = any(array['claude', 'codex', 'opencode', 'opencode2', 'agy']) order by 1), '{}')
+                         where lower(l) like 'for:%' and substr(lower(l), 5) = any(array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']) order by 1), '{}')
 $$;
 
 -- #4593 review 100 F3: the seat a kept card waits for, in plain words: "a Codex seat", "an agy or Codex seat".
 create function cb._agents_words(ag text[]) returns text language sql immutable as $$
   select case when left(w, 1) in ('a', 'e', 'i', 'o', 'u') then 'an ' else 'a ' end || w || ' seat'
-    from (select string_agg(case x when 'claude' then 'Claude' when 'codex' then 'Codex' when 'opencode' then 'OpenCode' when 'opencode2' then 'OpenCode 2' else x end, ' or ' order by n) w
+    from (select string_agg(case x when 'claude' then 'Claude' when 'codex' then 'Codex' when 'opencode' then 'OpenCode' when 'opencode2' then 'OpenCode 2' when 'pi' then 'Pi' else x end, ' or ' order by n) w
             from unnest(ag) with ordinality u(x, n)) z
 $$;
 
@@ -4721,7 +4753,9 @@ create function cb._claimable_any(t cb.tasks, a text) returns boolean language s
     when cb._closing(a) then false
     -- #4559: the one place "no new work" lives: cb next, the cb start preview, the relay's offers and cb tick's "can take"
     when not cb._live(t.project) then false
-    when not cb._pipeline(t.project) then true
+    -- #4972: in a project without stages, reviewer/qa/investigator seats only claim cards assigned to them (builders take unassigned Next cards)
+    when not cb._pipeline(t.project) then
+      coalesce(t.assignee = a, false) or coalesce(cb._role(a) not in ('reviewer', 'qa', 'investigator'), true)
     when t.stage is null then
       case when t.type = 'research' then cb._role(a) = 'investigator' or t.assignee = a
            else cb._role(a) is null or cb._role(a) = 'lead' or t.assignee = a end
@@ -5626,20 +5660,25 @@ begin
       if model is null or model !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' or model in ('opus', 'sonnet', 'haiku', 'fable') then
         raise exception '% model for agy must be an Antigravity model name like gemini-4-neon-xhigh: letters, digits, . _ -, at most 64 characters, not opus, sonnet, haiku or fable', label;
       end if;
+    when 'pi' then
+      if model is null or model !~ '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$' then
+        raise exception '% model for pi must be provider/model, like anthropic/claude-sonnet-4-5', label;
+      end if;
     else
-      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy (got %)', label, to_jsonb(agent);
+      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', label, to_jsonb(agent);
   end case;
 end $$;
 
 -- The agents a seat may run as its main agent (#4332): the save gate's one list (_check_seat), read by the settings page
 -- (cb.squad_options). The launch gate is INSTALLED in cli/agents/index.ts; test/settings.test.ts fails when the two differ.
--- All in every project since #4585 (Q3024); opencode2 added in #4817.
-create function cb._agents_main() returns text[] language sql immutable as $$ select array['claude', 'codex', 'opencode', 'opencode2', 'agy']::text[] $$;
+-- All six in every project (#4585 Q3024, #4817, #4964 Q3272).
+create function cb._agents_main() returns text[] language sql immutable as $$ select array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']::text[] $$;
 
 -- #4763: the effort levels each agent takes when a seat starts (cli/agents/effort.ts is the same list); none: no effort.
 create function cb._efforts() returns jsonb language sql immutable as $$
   select '{"claude": ["low", "medium", "high", "xhigh", "max"], "codex": ["low", "medium", "high", "xhigh", "max", "ultra"],
-           "opencode": [], "opencode2": [], "agy": ["low", "medium", "high", "xhigh", "max"]}'::jsonb
+           "opencode": [], "opencode2": [], "agy": ["low", "medium", "high", "xhigh", "max"],
+           "pi": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]}'::jsonb
 $$;
 
 -- One effort of a role, seat or backup, for the agent it runs. effort is the value as given: a JSON null is refused too.
@@ -5662,8 +5701,8 @@ create function cb._check_seat(spec jsonb, ag text, mo text, label text) returns
 declare a text := ag; m text := mo; fb jsonb := '[]'; cnt int; x record; k text; pair text; pairs text[] := '{}';
 begin
   if spec ? 'agent' then
-    if jsonb_typeof(spec->'agent') is distinct from 'string' or spec->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy') then
-      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy (got %)', label, spec->'agent';
+    if jsonb_typeof(spec->'agent') is distinct from 'string' or spec->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
+      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', label, spec->'agent';
     end if;
     a := spec->>'agent';
     -- only an agent cb can start: a seat saved for another would be refused by squad up and retried by the supervisor
@@ -5690,8 +5729,8 @@ begin
       if exists (select 1 from jsonb_object_keys(x.v) j where j not in ('agent', 'model', 'effort')) then
         raise exception '% has an unknown key: only agent, model and effort', k;
       end if;
-      if jsonb_typeof(x.v->'agent') is distinct from 'string' or x.v->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy') then
-        raise exception '% agent must be one of claude, codex, opencode, opencode2, agy (got %)', k, coalesce(x.v->'agent', 'null');
+      if jsonb_typeof(x.v->'agent') is distinct from 'string' or x.v->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
+        raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', k, coalesce(x.v->'agent', 'null');
       end if;
       perform cb._check_model(x.v->>'agent', case when jsonb_typeof(x.v->'model') = 'string' then x.v->>'model' end, k);
       if x.v ? 'effort' then perform cb._check_effort(x.v->>'agent', x.v->'effort', k); end if;
@@ -5708,7 +5747,7 @@ begin
                                               'effort', spec->'effort', 'fallback', nullif(fb, '[]')));
 end $$;
 
--- One machine's model lists (#4763): {"codex"|"opencode"|"agy": [{"id", "efforts"?}]}, as its CLIs printed them. That is
+-- One machine's model lists (#4763): {"codex"|"opencode"|"agy"|"pi": [{"id", "efforts"?}]}, as its CLIs printed them. That is
 -- outside text: only a name of the agent's own shape is kept, once, in the CLI's order, with the efforts the agent takes.
 -- A list with no name kept leaves the one saved before. Returns how many were kept per agent.
 create function cb.machine_models_set(machine text, lists jsonb, actor text) returns jsonb language plpgsql as $$
@@ -5725,8 +5764,9 @@ begin
     shape := case r.key when 'codex' then '^[a-z0-9][a-z0-9._-]{0,63}$'
                         when 'opencode' then '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$'
                         when 'opencode2' then '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$'
-                        when 'agy' then '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' end;
-    if shape is null then raise exception 'a model list is for codex, opencode, opencode2 or agy (got %)', r.key; end if;
+                        when 'agy' then '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+                        when 'pi' then '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$' end;
+    if shape is null then raise exception 'a model list is for codex, opencode, opencode2, agy or pi (got %)', r.key; end if;
     -- an if, not OR: jsonb_array_length errors on a non-array
     if jsonb_typeof(r.value) is distinct from 'array' then raise exception '% models must be a list of at most 500', r.key; end if;
     if jsonb_array_length(r.value) > 500 then raise exception '% models must be a list of at most 500', r.key; end if;
@@ -6063,7 +6103,7 @@ create function cb.squad_options() returns jsonb language sql stable as $$
     'roles', to_jsonb(array['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator']),
     'repo_bound_roles', to_jsonb(array['builder', 'reviewer']),
     'agents', (select jsonb_agg(jsonb_build_object('agent', g, 'main', g = any(cb._agents_main())) order by n)
-                 from unnest(array['claude', 'codex', 'opencode', 'opencode2', 'agy']) with ordinality u(g, n)),
+                 from unnest(array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']) with ordinality u(g, n)),
     'claude_models', to_jsonb(array['opus', 'sonnet', 'haiku', 'fable']),
     'efforts', cb._efforts(),
     'machine_models', coalesce((select jsonb_object_agg(z.machine, z.agents) from
@@ -6077,7 +6117,8 @@ create function cb.squad_options() returns jsonb language sql stable as $$
                                    'codex_model', '^[a-z0-9][a-z0-9._-]{0,63}$',
                                    'opencode_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$',
                                    'opencode2_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$',
-                                   'agy_model', '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'),
+                                   'agy_model', '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$',
+                                   'pi_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$'),
     'models_used', cb._models_used(),
     'machines_used', coalesce((select jsonb_agg(distinct jsonb_build_object('key', m.key) || m.value)
                                  from sq cross join lateral jsonb_each(case when jsonb_typeof(sq.squad->'machines') = 'object' then sq.squad->'machines' else '{}' end) m), '[]'))
@@ -7547,10 +7588,10 @@ language sql stable as $$
    where q.asked_by = my_questions.who and q.status in ('open', 'answered', 'sent_back') order by q.id
 $$;
 
--- what cb start says in a project that gets no work, and to a reviewer where the lead hands out reviews
+-- what cb start says in a project that gets no work, and to a reviewer/qa/investigator seat where the lead hands out work
 create function cb.start_words(project text, actor text) returns jsonb language sql stable as $$
   select jsonb_build_object('wait', cb._wait_words(start_words.project),
-                            'review', cb._review_words(start_words.project, start_words.actor))
+                            'review', cb._no_stage_next_words(start_words.project, start_words.actor))
 $$;
 
 -- how a staged card in a pipeline project is finished; a part holder gets its part's line (#3703)
@@ -7665,11 +7706,11 @@ create function cb.task_goals(task bigint) returns table(id bigint, title text, 
    where gt.task_id = task_goals.task and gt.state = 'in' and g.status <> 'done' order by g.status, g.rank
 $$;
 
--- why cb next had nothing: the project gets no work (#4559), a reviewer waits for the lead (#4744), or the queued cards
+-- why cb next had nothing: the project gets no work (#4559), a reviewer/qa/investigator waits for the lead (#4744, #4972), or the queued cards
 -- are kept for another agent (#4593)
 create function cb.next_empty_words(project text, actor text) returns jsonb language sql stable as $$
   select jsonb_build_object('wait', cb._wait_words(cb.resolve(next_empty_words.project)),
-                            'review', cb._review_words(cb.resolve(next_empty_words.project), next_empty_words.actor),
+                            'review', cb._no_stage_next_words(cb.resolve(next_empty_words.project), next_empty_words.actor),
                             'skipped', cb._for_skipped(cb.resolve(next_empty_words.project), next_empty_words.actor))
 $$;
 

@@ -54,6 +54,7 @@ const SWITCHES = 2;
 // squad: the saved squad the switch was planned on; a squad saved since then stops it
 type Switch = { n: number; from: string; launch: Launch; squad: State['squad']; lead?: string };
 const msg = (e: unknown) => ((e as Error)?.message ?? String(e)).trim();
+const keyRefused = (e: unknown) => (e as any)?.code === 'CB_KEY_REFUSED';
 
 /** One tick. Returns the lines to print. Dry run: herdr is only read (the agent list, and the screens a quota check
  *  reads), the board is never written. */
@@ -61,7 +62,7 @@ export async function tick(d: Deps): Promise<string[]> {
   const { sql, run, dryRun, now, memory } = d;
   const out: string[] = [];
   const log = async (project: string | null, what: string, session: string, note?: string) => {
-    try { await call('supervise_log', { project, what, session, note: note ?? null }, sql); } catch (e) { out.push(`could not log ${what} ${session}: ${msg(e)}`); }
+    try { await call('supervise_log', { project, what, session, note: note ?? null }, sql); } catch (e) { if (keyRefused(e)) throw e; out.push(`could not log ${what} ${session}: ${msg(e)}`); }
   };
   const states: State[] = [];
   const sightedBefore = memory.sighted;
@@ -79,7 +80,7 @@ export async function tick(d: Deps): Promise<string[]> {
         memory.elsewhereToldAt.set(slug, now);
         out.push(`${slug}: skipped: its squad's own machine (herdr null) is ${pc}, this is ${machine()}`);
       }
-    } catch (e) { out.push(`${slug}: could not read its state: ${msg(e)}`); }
+    } catch (e) { if (keyRefused(e)) throw e; out.push(`${slug}: could not read its state: ${msg(e)}`); }
   }
 
   // herdr: one agent list per herdr label (null = this PC) used by any of those squads
@@ -145,6 +146,7 @@ export async function tick(d: Deps): Promise<string[]> {
       macLive += launches.filter((l) => l.herdr === MAC || l.machine === MAC).length;
       await act(d, asRun, plan, switches, out, log);
     } catch (e) {
+      if (keyRefused(e)) throw e;
       out.push(`${state.project}: tick failed: ${msg(e)}`);
     }
   }
@@ -154,7 +156,7 @@ export async function tick(d: Deps): Promise<string[]> {
   if (memory.actsOnTold !== actsOn) { memory.actsOnTold = actsOn; out.push(actsOn); }
   const leads = [...new Set(states.filter((s) => s.supervised).map(leadOf).filter((x) => x !== undefined))]; // a project that gets no work is not told
   d.signal?.throwIfAborted();
-  try { await runnerCheck(d, out, log, leads); } catch (e) { out.push(`runner check failed: ${msg(e)}`); }
+  try { await runnerCheck(d, out, log, leads); } catch (e) { if (keyRefused(e)) throw e; out.push(`runner check failed: ${msg(e)}`); }
   return out;
 }
 
@@ -239,6 +241,7 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
         + (next ? ` If the next check still sees it, with nothing done on the board in between, the supervisor switches it to ${runsOn(next.launch)}: it is closed and started there, and keeps its cards.`
           : ' Nothing was switched or closed: check the pane, then restart it on another model or hand its cards over.'), out);
     } catch (e) {
+      if (keyRefused(e)) throw e;
       if (d.memory.unreadTold.has(s.actor)) continue;
       d.memory.unreadTold.add(s.actor);
       out.push(`cannot check ${s.actor} for a quota stop: ${msg(e)}`);
@@ -288,7 +291,7 @@ async function act(d: Deps, state: State, plan: TickPlan, switches: Switch[], ou
     if (!c.gone) continue;
     // on the board before the start: from here on the seat runs its backup, and a start that fails is restored on it
     try { await call('seat_switch', { project, actor: l.name, n, planned: squad }, d.sql); }
-    catch (e) { out.push(`closed ${l.name} but could not record its backup, so it was not started on it: ${msg(e)}`); continue; }
+    catch (e) { if (keyRefused(e)) throw e; out.push(`closed ${l.name} but could not record its backup, so it was not started on it: ${msg(e)}`); continue; }
     await log(project, 'switch', l.name, `${from} to ${to}`);
     d.signal?.throwIfAborted();
     const up = await launch('start', l);
@@ -350,7 +353,7 @@ async function act(d: Deps, state: State, plan: TickPlan, switches: Switch[], ou
       if (lead && lead !== n.session) {
         const message = `${n.session} is down again after a restore and holds work. The supervisor will not restore it again: restore it by hand, or hand its cards over.`;
         try { await call('tell', { to_actor: lead, message, actor: 'supervisor' }, d.sql); }
-        catch (e) { out.push(`could not tell ${lead}: ${msg(e)}`); }
+        catch (e) { if (keyRefused(e)) throw e; out.push(`could not tell ${lead}: ${msg(e)}`); }
       }
     }
   }
@@ -382,7 +385,7 @@ async function tellLead(d: Deps, state: State, l: Launch, pane: string, why: 'di
 }
 
 async function tell(d: Deps, to: string, text: string, out: string[]) {
-  try { await call('tell', { to_actor: to, message: text, actor: 'supervisor' }, d.sql); return true; } catch (e) { out.push(`could not tell ${to}: ${msg(e)}`); return false; }
+  try { await call('tell', { to_actor: to, message: text, actor: 'supervisor' }, d.sql); return true; } catch (e) { if (keyRefused(e)) throw e; out.push(`could not tell ${to}: ${msg(e)}`); return false; }
 }
 
 // Mark closing, find its pane, re-check on a fresh statement, /exit (its agent adapter's close), wait for herdr to drop
@@ -499,7 +502,7 @@ const probe = (host: string, port: number) => new Promise<boolean>((ok) => {
 
 if (import.meta.main) {
   const dryRun = process.argv.includes('--dry-run'), once = process.argv.includes('--once');
-  const version = createHash('sha256').update(['supervise.ts', 'supervise-plan.ts', 'lease.ts', 'lease-worker.ts', 'board.ts', 'transport.ts', 'squad-up.ts', 'agents/index.ts', 'agents/screen.ts', 'agents/claude.ts', 'agents/codex.ts', 'agents/agy.ts', 'agents/opencode.ts', 'agents/opencode2.ts', 'agents/opencode2-launch.ts']
+  const version = createHash('sha256').update(['supervise.ts', 'supervise-plan.ts', 'lease.ts', 'lease-worker.ts', 'board.ts', 'transport.ts', 'squad-up.ts', 'agents/index.ts', 'agents/screen.ts', 'agents/claude.ts', 'agents/codex.ts', 'agents/agy.ts', 'agents/opencode.ts', 'agents/opencode2.ts', 'agents/opencode2-launch.ts', 'agents/pi.ts']
     .map((f) => readFileSync(join(import.meta.dirname, f), 'utf8')).join('\0')).digest('hex').slice(0, 7);
   const app = `cb-supervisor/${version}`;
   // #4958: to the board as every worker goes (transport.ts): the worker API with this machine's supervisor key
@@ -507,9 +510,14 @@ if (import.meta.main) {
   try { via = chooseTransport('supervisor'); } catch (e) { console.error(msg(e)); process.exit(1); }
   const board = supervisorBoard(via, app);
   let sql = board();
-  // a key of another kind in the supervisor's place would be refused call by call: said once, by name. A board that does
-  // not answer is left to the ticks
-  const who = via.mode === 'api' ? await sql.hello().catch(() => null) : null;
+  // a key of another kind in the supervisor's place, or one the board refuses (revoked, #4969), would fail every call:
+  // said once, by name, and exit. A board that does not answer is left to the ticks
+  let who: any = null;
+  if (via.mode === 'api') {
+    try { who = await sql.hello(); } catch (e) {
+      if (keyRefused(e)) { console.error(msg(e)); process.exit(1); }
+    }
+  }
   if (who && who.kind !== 'supervisor') {
     console.error(`the supervisor key file holds a ${who.kind} key: pipe the supervisor key the owner issued into cb key install supervisor`);
     process.exit(1);
@@ -564,6 +572,7 @@ if (import.meta.main) {
       } finally { stop.abort(); }
       code = 0;
     } catch (e) {
+      if (keyRefused(e)) { say(msg(e)); process.exit(1); }
       say(`tick failed: ${msg(e)}`); code = 1;
       // #4261: a hung query means a dead connection that may never error: drop the client and start fresh (the lease is
       // a row, not the connection's, and its own client does the same)

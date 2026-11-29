@@ -32,23 +32,24 @@ const MORE = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 4, model: 's
 const events = async (sql: any) => (await sql`select data from cb.events where summary = 'squad updated' order by id`).map((e: any) => e.data);
 const version = async (sql: any) => (await sql`select squad_version as v from cb.projects where slug = 'demo'`)[0].v;
 
-test('the save gate and the launch gate name the same main agents: cb._agents_main() = INSTALLED, all five (#4585, #4817)', async () => {
+test('the save gate and the launch gate name the same main agents: cb._agents_main() = INSTALLED, all six (#4585, #4817, #4964)', async () => {
   const sql = await db();
   const [{ a }] = await sql`select cb._agents_main() as a`;
   assert.deepEqual([...a].sort(), [...INSTALLED].sort());
-  assert.deepEqual([...a].sort(), ['agy', 'claude', 'codex', 'opencode', 'opencode2']);
+  assert.deepEqual([...a].sort(), ['agy', 'claude', 'codex', 'opencode', 'opencode2', 'pi']);
   // any project saves a role and seats of each agent
-  const five = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 5, machine: 'macbook', model: 'sonnet', seats: {
+  const six = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 6, machine: 'macbook', model: 'sonnet', seats: {
     '2': { agent: 'codex', model: 'gpt-6.1-sol' }, '3': { agent: 'agy', model: 'gemini-4-neon-xhigh' },
-    '4': { agent: 'opencode', model: 'anthropic/claude-opus-5-5' }, '5': { agent: 'opencode2', model: 'anthropic/claude-opus-5-5' } } },
+    '4': { agent: 'opencode', model: 'anthropic/claude-opus-5-5' }, '5': { agent: 'opencode2', model: 'anthropic/claude-opus-5-5' },
+    '6': { agent: 'pi', model: 'anthropic/claude-sonnet-4-5', effort: 'high' } } },
     reviewer: { count: 1, machine: 'macbook', agent: 'opencode2', model: 'anthropic/claude-opus-5-5' } } };
   await sql`select cb.ensure_project('demo')`;
-  const [{ s }] = await sql`select cb.squad_set('demo', ${sql.json(five)}, 'ahmed') as s`;
-  assert.deepEqual(Object.values(s.roles.builder.seats).map((x: any) => x.agent), ['codex', 'agy', 'opencode', 'opencode2']);
+  const [{ s }] = await sql`select cb.squad_set('demo', ${sql.json(six)}, 'ahmed') as s`;
+  assert.deepEqual(Object.values(s.roles.builder.seats).map((x: any) => x.agent), ['codex', 'agy', 'opencode', 'opencode2', 'pi']);
   assert.equal(s.roles.reviewer.agent, 'opencode2');
   // the page offers each as a main agent
   const [{ o }] = await sql`select cb.squad_options() as o`;
-  assert.deepEqual(o.agents.filter((x: any) => x.main).map((x: any) => x.agent), ['claude', 'codex', 'opencode', 'opencode2', 'agy']);
+  assert.deepEqual(o.agents.filter((x: any) => x.main).map((x: any) => x.agent), ['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']);
 });
 
 test('squad_set: each real change raises the version once, a no-op writes nothing, a stale base is refused in plain words', async () => {
@@ -160,7 +161,7 @@ test('squad_options: the agents (main or backup only), the limits and the names 
   await sql`select cb.squad_set('demo', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles,
     builder: { count: 2, machine: 'macbook', fallback: [{ agent: 'codex', model: 'gpt-6.1-sol' }], seats: { '2': { model: 'opus' } } } } })}, 'ahmed')`;
   const [{ o }] = await sql`select cb.squad_options() as o`;
-  assert.deepEqual(o.agents, [{ agent: 'claude', main: true }, { agent: 'codex', main: true }, { agent: 'opencode', main: true }, { agent: 'opencode2', main: true }, { agent: 'agy', main: true }]);
+  assert.deepEqual(o.agents, [{ agent: 'claude', main: true }, { agent: 'codex', main: true }, { agent: 'opencode', main: true }, { agent: 'opencode2', main: true }, { agent: 'agy', main: true }, { agent: 'pi', main: true }]);
   assert.deepEqual(o.claude_models, ['opus', 'sonnet', 'haiku', 'fable']);
   assert.deepEqual(o.roles, ['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator']);
   assert.equal(o.default_models.builder, 'sonnet');

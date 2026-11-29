@@ -71,8 +71,10 @@ test('each adapter starts a seat with its effort, and adds nothing without one',
   assert.ok(pair(codex, '-c', 'model_reasoning_effort=ultra'), codex.join(' '));
   const agy = ADAPTERS.agy.buildLaunch(input('agy', 'gemini-4-neon', 'low')).args;
   assert.ok(pair(agy, '--effort', 'low'), agy.join(' '));
-  for (const [agent, model] of [['claude', 'sonnet'], ['codex', 'gpt-6.1-sol'], ['agy', 'gemini-4-neon']] as const) {
-    assert.doesNotMatch(ADAPTERS[agent].buildLaunch(input(agent, model)).args.join(' '), /effort/, agent);
+  const pi = ADAPTERS.pi.buildLaunch(input('pi', 'anthropic/claude-sonnet-4-5', 'minimal')).args;
+  assert.ok(pair(pi, '--thinking', 'minimal'), pi.join(' '));
+  for (const [agent, model] of [['claude', 'sonnet'], ['codex', 'gpt-6.1-sol'], ['agy', 'gemini-4-neon'], ['pi', 'anthropic/claude-sonnet-4-5']] as const) {
+    assert.doesNotMatch(ADAPTERS[agent].buildLaunch(input(agent, model)).args.join(' '), /effort|thinking/, agent);
   }
 });
 
@@ -80,6 +82,7 @@ test('each adapter refuses an effort it does not take, by name, before anything 
   assert.throws(() => ADAPTERS.claude.buildLaunch(input('claude', 'sonnet', 'ultra')), /claude seat demo-B1@pc: effort must be one of low, medium, high, xhigh, max \(got "ultra"\)/);
   assert.throws(() => ADAPTERS.codex.buildLaunch(input('codex', 'gpt-6.1-sol', 'high -s read-only')), /codex seat .*effort must be one of/);
   assert.throws(() => ADAPTERS.agy.buildLaunch(input('agy', 'gemini-4-neon', 'ultra')), /agy seat .*effort must be one of/);
+  assert.throws(() => ADAPTERS.pi.buildLaunch(input('pi', 'anthropic/claude-sonnet-4-5', 'ultra')), /pi seat .*effort must be one of off, minimal, low, medium, high, xhigh, max/);
   assert.throws(() => ADAPTERS.opencode.buildLaunch(input('opencode', 'anthropic/claude-opus-5-5', 'high')), /opencode seat demo-B1@pc: opencode takes no effort when a seat starts/);
   assert.throws(() => ADAPTERS.opencode2.buildLaunch(input('opencode2', 'anthropic/claude-opus-5-5', 'high')), /opencode2 seat demo-B1@pc: opencode2 takes no effort when a seat starts/);
 });

@@ -39,10 +39,11 @@ test('seatKey: sha1 of lowercased machine and trimmed pane, 12 hex', () => {
 });
 
 test('registry (#4585): every agent kind has an adapter and is installed, behind its MCP gate; anything else is unknown', () => {
-  assert.deepEqual([...AGENT_KINDS], ['claude', 'codex', 'opencode', 'opencode2', 'agy']);
+  assert.deepEqual([...AGENT_KINDS], ['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']);
   assert.deepEqual([...INSTALLED], [...AGENT_KINDS]);
   for (const k of AGENT_KINDS) assert.equal(ADAPTERS[k].kind, k);
   assert.equal(getAdapter('claude', { env: {} }), claudeAdapter);
+  assert.equal(getAdapter('pi', { env: {} }), ADAPTERS.pi);
   for (const k of ['codex', 'opencode', 'opencode2', 'agy'] as const) {
     assert.throws(() => getAdapter(k, { env: {} }), new RegExp(`: agent "${k}" cannot start a seat with MCP off for one run`), k);
     assert.equal(getAdapter(k, { env: { CB_MCP_GATE_OK: k } }), ADAPTERS[k], k);
@@ -52,6 +53,7 @@ test('registry (#4585): every agent kind has an adapter and is installed, behind
   assert.throws(() => getAdapter('grok' as any), /unknown agent "grok"/);
   assert.equal(isAgentKind('agy'), true);
   assert.equal(isAgentKind('opencode2'), true);
+  assert.equal(isAgentKind('pi'), true);
   assert.equal(isAgentKind('grok'), false);
   assert.equal(isAgentKind(undefined), false);
 });
@@ -59,7 +61,7 @@ test('registry (#4585): every agent kind has an adapter and is installed, behind
 test('defaultModelFor agrees with cb._role_model', () => {
   for (const r of ['builder', 'qa']) assert.equal(defaultModelFor('claude', r), 'sonnet');
   for (const r of ['lead', 'architect', 'owner', 'reviewer', 'investigator']) assert.equal(defaultModelFor('claude', r), 'opus');
-  for (const a of ['codex', 'opencode', 'opencode2', 'agy'] as const) assert.equal(defaultModelFor(a, 'builder'), null);
+  for (const a of ['codex', 'opencode', 'opencode2', 'agy', 'pi'] as const) assert.equal(defaultModelFor(a, 'builder'), null);
 });
 
 test("buildLaunch: today's claude args, trailing slashes stripped", () => {
@@ -407,11 +409,11 @@ test('static specs: guard, instructions, trust, disable-ask', () => {
 
 test('import order: the registry and every adapter load whichever module comes first (squad-up.ts imports the registry, the adapters import squad-up.ts)', () => {
   const url = (f: string) => JSON.stringify(new URL(`../${f}`, import.meta.url).href);
-  for (const first of ['cli/squad-up.ts', 'cli/supervise.ts', 'cli/agents/index.ts', 'cli/agents/claude.ts', 'cli/agents/codex.ts', 'cli/agents/opencode.ts', 'cli/agents/opencode2.ts', 'cli/agents/agy.ts']) {
+  for (const first of ['cli/squad-up.ts', 'cli/supervise.ts', 'cli/agents/index.ts', 'cli/agents/claude.ts', 'cli/agents/codex.ts', 'cli/agents/opencode.ts', 'cli/agents/opencode2.ts', 'cli/agents/agy.ts', 'cli/agents/pi.ts']) {
     const code = `await import(${url(first)}); const { ADAPTERS, getAdapter } = await import(${url('cli/agents/index.ts')});` +
       ` console.log(Object.values(ADAPTERS).map((a) => a.kind).join(','), getAdapter('claude').kind);`;
     const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
     assert.equal(r.status, 0, `${first} first: ${r.stderr}`);
-    assert.equal(r.stdout.trim(), 'claude,codex,opencode,opencode2,agy claude', `${first} first`);
+    assert.equal(r.stdout.trim(), 'claude,codex,opencode,opencode2,agy,pi claude', `${first} first`);
   }
 });

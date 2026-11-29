@@ -4,10 +4,11 @@ import { claudeAdapter } from './claude.ts';
 import { codexAdapter } from './codex.ts';
 import { opencodeAdapter } from './opencode.ts';
 import { opencode2Adapter } from './opencode2.ts';
+import { piAdapter } from './pi.ts';
 import type { AgentAdapter, AgentKind } from './types.ts';
 
 export type { AgentAdapter, AgentKind } from './types.ts';
-export const AGENT_KINDS: readonly AgentKind[] = ['claude', 'codex', 'opencode', 'opencode2', 'agy'];
+export const AGENT_KINDS: readonly AgentKind[] = ['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi'];
 export const isAgentKind = (v: unknown): v is AgentKind => typeof v === 'string' && (AGENT_KINDS as readonly string[]).includes(v);
 
 /** Every adapter that is written. Tests and the wiring work use this; the board itself goes through getAdapter.
@@ -16,12 +17,12 @@ export const isAgentKind = (v: unknown): v is AgentKind => typeof v === 'string'
 export const ADAPTERS: Readonly<Record<AgentKind, AgentAdapter>> = {
   get claude() { return claudeAdapter; }, get codex() { return codexAdapter; },
   get opencode() { return opencodeAdapter; }, get opencode2() { return opencode2Adapter; },
-  get agy() { return agyAdapter; },
+  get agy() { return agyAdapter; }, get pi() { return piAdapter; },
 };
 /** The agents the board may run (the launch gate): cb relay, squad up and the supervisor refuse any other (#4002). All
  *  in every project since #4585 (Q3024); an agent with an mcpGate still needs CB_MCP_GATE_OK where it starts. The
  *  save gate's list is cb._agents_main() (db/schema.sql): change both (test/settings.test.ts compares them). */
-export const INSTALLED: ReadonlySet<AgentKind> = new Set<AgentKind>(['claude', 'codex', 'opencode', 'opencode2', 'agy']);
+export const INSTALLED: ReadonlySet<AgentKind> = new Set<AgentKind>(['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']);
 
 /** The kinds whose MCP gate the owner has checked: CB_MCP_GATE_OK=codex,agy (comma separated, any case). It is a claim about
  *  every machine that runs those seats, so it is read where getAdapter runs: squad up, the supervisor and the seat's relay. */
