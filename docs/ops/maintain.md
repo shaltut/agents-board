@@ -64,8 +64,9 @@ Then the workers, right away, because their `cb` must match the schema:
   (`node cli/release.ts --out /tmp/release.json`; it refuses a tree with uncommitted release files), copy it next to
   the archive, and run `cb doctor --manifest <file>` on the worker (on the PC's own checkout plain `cb doctor` compares
   with git: every release file committed and none untracked). It names every missing or changed file, checks the
-  installed guard and its hook (as `node kit/guard/install.mjs --check`), writes nothing, never connects to the board,
-  and exits 0 only when everything matches.
+  installed guard and its hook (as `node kit/guard/install.mjs --check`), writes nothing, never connects to the database,
+  and exits 0 only when everything matches. On a worker with `CB_BOARD_URL` it also asks the board's API who the machine
+  key is: run it after installing a key, because a hook with a missing or refused key ends without saying why.
   Or, once the board serves the release (the `git archive` line above; its log says `release: serving <sha>`):
   `cb update --check --from <board https address>` (or PUBLIC_URL in the worker's .env). It fetches
   `/release/current.json` and `/release/<sha>.tgz` (no sign-in: the public repo's tracked files only; the board refuses

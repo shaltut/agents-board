@@ -7,7 +7,7 @@ import { dotenv, machine } from '../server/db.ts';
 import { apiBoard } from './board.ts';
 import { chooseTransport, installKey, KINDS, type Kind } from './transport.ts';
 
-type Opts = { input?: () => Promise<string>; tty?: boolean; env?: Record<string, string | undefined>; file?: (key: string) => string | undefined };
+type Opts = { input?: () => Promise<string>; tty?: boolean; env?: Record<string, string | undefined>; file?: (key: string) => string | undefined; replyTimeoutMs?: number };
 
 const USE = 'use cb key install <machine|runner|supervisor> (the key on stdin) or cb key check [machine|runner|supervisor]';
 
@@ -41,7 +41,7 @@ export async function keyCmd(args: string[], o: Opts = {}): Promise<{ out: strin
     // the API even where cb still goes to its database: this asks about the key
     const target = chooseTransport(kind, { ...env, CB_DATABASE_URL: '' }, file);
     if (target.mode !== 'api') throw new Error(`set CB_BOARD_URL, the board's https address, in .env or the environment, then cb key check ${kind}`);
-    const board = apiBoard({ url: target.url, keyFile: target.keyFile, code: releaseOf() ?? 'unknown' });
+    const board = apiBoard({ url: target.url, keyFile: target.keyFile, code: releaseOf() ?? 'unknown', replyTimeoutMs: o.replyTimeoutMs });
     let who: any;
     try { who = await board.hello(); } catch (e: any) {
       throw new Error(`could not check the ${kind} key with the board at ${target.url}: ${e?.message || e?.code}`);
