@@ -1052,6 +1052,12 @@ review), and fails closed where it cannot read it:
 
 - A variable, `eval` or a substitution as the command word counts unless a literal assignment earlier in the same
   command says what it runs (`X=python3; $X x.py` passes; `$SHELL`, `$(echo bash)` and `eval $cmd` do not).
+- On Windows the line is PowerShell, so the statements a local test run needs pass (#4944):
+  `$env:CB_TEST_DB = 'name'`, `$env:PGPORT = 15435` and `$env:NODE_OPTIONS = '--max-old-space-size=4096'`. Each stands on
+  its own up to a `;` or the end of its line, with a quoted string that has nothing to fill in, or a number; `NODE_OPTIONS`
+  takes the heap size alone. No `(`, `{` or `[` may stand anywhere before it on the whole command (inside a bracket the
+  value is handed on, and `& ( ... )` runs it), so set them first. Every other name is refused. There `. $x` is refused
+  as `& $x` is.
 - `<&0`, `<&3` (any descriptor copy, since `exec 3<&0` makes one of the input) and `< /dev/stdin` read the seat's own
   input, so they are no feed.
 - Editors, pagers and other full-screen programs count even when piped into (`ls | vim -`, `git log | less`, `fzf`), as
