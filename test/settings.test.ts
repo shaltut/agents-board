@@ -2,12 +2,12 @@
 // GitHub watch functions and the owner-only rule on the server.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
+import { TEST_URL } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
+import { freshDb, runCb } from './cb-run.ts';
 import { INSTALLED } from '../cli/agents/index.ts';
 
 const { app } = await import('../server/main.ts');
@@ -20,10 +20,7 @@ async function db() { const s = await freshDb(); clients.push(s); return s; }
 function session() { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'orch@pc', HERDR_PANE_ID: '', PGAPPNAME: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'orch@pc', PGAPPNAME: '', ...env });
 }
 
 const SQUAD = {

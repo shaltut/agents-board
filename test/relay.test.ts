@@ -2,20 +2,41 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import fs from 'node:fs';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn as spawnChild, spawnSync, type SpawnOptions } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
 import { freshDb, onProject, stranger, TEST_URL } from './helpers.ts';
-import { bridgeFiles, seatKey } from '../cli/bridge.ts';
+import { bridgeFiles, openBridge, seatKey } from '../cli/bridge.ts';
+import { call } from '../cli/board.ts';
 import { claudeEndpointPath, readClaudeEndpoint, relaunchEnv, writeClaudeEndpoint } from '../cli/agents/claude.ts';
 
 // these tests are about what is delivered, not the settle window: a session's line goes at once (the window has its own
 // test, which sets it)
 process.env.CB_RELAY_SETTLE_MS = '0';
+// #4927: with CB_TEST_RELAY_MODE=api (test/relay-api.test.ts) every relay these tests start themselves is on this
+// machine's key over the worker API, with no database address in its environment. cb commands they run, and relays a
+// hook or cb starts, stay on the database.
+const API = process.env.CB_TEST_RELAY_MODE === 'api';
+const apiOnly = { skip: !API && 'test/relay-api.test.ts runs it', timeout: 90_000 };
+const worker = API ? await (await import('./api-board.ts')).apiBoardFor() : null;
+const KEYS = fs.mkdtempSync(join(tmpdir(), 'cb-relay-keys-'));
+let onKey: Record<string, string | undefined> | null = null;
+const spawn = (cmd: string, args: string[], o: SpawnOptions) =>
+  spawnChild(cmd, args, onKey && args[0] === 'cli/relay.ts' ? { ...o, env: { ...(o.env ?? process.env), ...onKey } } : o);
+
 const clients: any[] = [];
-after(() => Promise.all(clients.map((c) => c.end())));
-async function db() { const s = await freshDb(); clients.push(s); return s; }
+after(async () => {
+  await Promise.all(clients.map((c) => c.end()));
+  await worker?.close();
+  fs.rmSync(KEYS, { recursive: true, force: true });
+});
+async function db() {
+  const s = await freshDb(); clients.push(s);
+  // freshDb wipes the keys too: each test's relays get a new one
+  if (worker) onKey = worker.env((await s`select cb.key_issue('testbox', 'machine') as key`)[0]!.key, KEYS, 'machine');
+  return s;
+}
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // Relay files are keyed per seat (machine + pane): every relay test has its own pane, with this process's pid in it,
@@ -92,8 +113,10 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
   try {
     await new Promise((r) => setTimeout(r, 1500)); // relay is listening
     // every session runs one: it names its connections, and holds no more than its LISTEN and one for queries
-    const names = (await sql`select application_name as n from pg_stat_activity where datname = current_database() and application_name like 'cb-relay%' and pid <> pg_backend_pid()`).map((r: any) => r.n);
-    assert.ok(names.length >= 1 && names.length <= 2, `cb-relay connections: ${names.length}`);
+    // on the worker API: none on any database of this server (the stand-in for another run's relay aside)
+    const names = (await sql`select application_name as n from pg_stat_activity where (${API} or datname = current_database()) and application_name like 'cb-relay%' and application_name <> 'cb-relay/0000000' and pid <> pg_backend_pid()`).map((r: any) => r.n);
+    if (API) assert.deepEqual(names, [], 'on the worker API a relay opens no database connection');
+    else assert.ok(names.length >= 1 && names.length <= 2, `cb-relay connections: ${names.length}`);
     // named with its code's version: a rollout is checked with one query (2026-11-18: a monitor guessed wrong)
     for (const n of names) assert.match(n, /^cb-relay\/[0-9a-f]{7}$/);
     await sql`select cb.answer('1', 'Rotate now')`;
@@ -1431,31 +1454,30 @@ test('a new agent session mid-hold gets the held notices once it binds under the
   }
 });
 
-// #4379 review M1: a relay with a session id against a board older than #4379 (only the 3-argument cb.inbox) is
-// refused with undefined_function once, then asks the old way and still delivers.
-test('a relay with a session id on a board with only the 3-argument cb.inbox falls back to it and delivers', { timeout: 30_000 }, async () => {
+// #3222 S1b: the relay reads through cb.inbox_ping, which a board older than this code does not have. It says what to
+// do in its log, and delivers once the board has it, with no restart.
+test('a relay on a board without cb.inbox_ping says to deploy the board first, and delivers once it has it', { timeout: 60_000 }, async () => {
   const sql = await db();
   const pane = `p-old-${process.pid}`, path = sockPath('old-board'), f = seatFiles(pane);
   rmSeat(pane);
   const inbox = fakeInbox(path, 'tok');
   await inbox.ready;
-  // the board as it was: cb.inbox(machine, pane, after_event), nothing that takes a 4th argument
-  await sql`alter function cb.inbox(text, text, bigint, text) rename to inbox_4379`;
-  await sql.unsafe(`create function cb.inbox(machine text, pane text, after_event bigint default 0) returns jsonb language sql
-                    as $$ select cb.inbox_4379($1, $2, $3, null) $$`);
   let relay: ReturnType<typeof spawn> | undefined;
   try {
+    await sql`alter function cb.inbox_ping(text, text, bigint, text, bigint) rename to inbox_ping_later`; // inside: a failure here must not leave the fake inbox open, which keeps the run alive
     await sql`select cb.ask(project => 'demo', body => 'Old board?', reply_to => ${sql.json({ machine: M, pane })}, actor => 'W9')`;
     writeClaudeEndpoint(M, pane, { socket: path, token: 'tok', sessionId: 'S1' });
     relay = spawn('node', ['cli/relay.ts', '--child', '--pane', pane, '--agent', 'claude'], { stdio: 'ignore', env: seatEnv(null) });
     assert.ok(await until(() => fs.existsSync(f.bridge), 10_000), 'relay up');
     await sql`select cb.answer('1', 'still served')`;
-    assert.ok(await until(() => inbox.got.length > 0, 8000), 'the answer reached the session');
+    assert.ok(await until(() => fs.existsSync(f.log) && /check failed: .*inbox_ping.*deploy the board first/.test(fs.readFileSync(f.log, 'utf8')), 8000), 'the log says what to do');
+    assert.equal(inbox.got.length, 0);
+    await sql`alter function cb.inbox_ping_later(text, text, bigint, text, bigint) rename to inbox_ping`;
+    assert.ok(await until(() => inbox.got.length > 0, 40_000), 'the answer reached the session'); // the next notice or the 30 s poll
     assert.match(inbox.got[0].message.content, /Q1.*still served/s);
-    assert.match(fs.readFileSync(f.log, 'utf8'), /check failed: .*cb\.inbox/, 'the 4-argument call was refused first');
   } finally {
-    await sql`drop function if exists cb.inbox(text, text, bigint)`;
-    await sql`alter function cb.inbox_4379(text, text, bigint, text) rename to inbox`;
+    const [{ left }] = await sql`select to_regprocedure('cb.inbox_ping_later(text,text,bigint,text,bigint)') is not null as left`;
+    if (left) await sql`alter function cb.inbox_ping_later(text, text, bigint, text, bigint) rename to inbox_ping`;
     await inbox.close();
     await stopSeat(pane, relay);
   }
@@ -1746,4 +1768,101 @@ test('triagers: a lead that moved to another project in another pane is not p\'s
   assert.equal(lead, false);
   assert.deepEqual(t, ['W1@m'], 'the old p row no longer makes QO@m a triager of p');
   assert.deepEqual((await sql`select cb.triagers('q') as t`)[0].t, ['QO@m']);
+});
+
+// #4927: what only the relay on the worker API can get wrong
+const relayLog = (pane: string) => { try { return fs.readFileSync(seatFiles(pane).log, 'utf8'); } catch { return ''; } };
+/** A seat with a question waiting for its answer, its stand-in inbox, and the relay serving it. */
+async function apiSeat(name: string) {
+  const sql = await db();
+  const pane = `p-api-${name}-${process.pid}`, path = sockPath(`api-${name}`);
+  rmSeat(pane);
+  await sql`select cb.ensure_project('demo')`; // cb.iam binds to a project that exists
+  await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'demo')`;
+  await sql`select cb.ask(project => 'demo', body => 'Ship it?', reply_to => ${sql.json({ machine: M, pane })}, actor => 'W1@testbox')`;
+  // last: nothing may fail with the inbox open and no one to close it, or the test process never ends
+  const inbox = fakeInbox(path, 'tok');
+  await inbox.ready;
+  const start = () => spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env: seatEnv(pane, path) });
+  const delivered = async () => (await sql`select status, delivered_to from cb.questions`)[0];
+  return { sql, pane, inbox, start, delivered, end: async (relay: ReturnType<typeof spawn>) => { await inbox.close(); await stopSeat(pane, relay); } };
+}
+
+test('API mode: a delivery mark the board did not take is sent again: the answer is pushed once', apiOnly, async () => {
+  const s = await apiSeat('busy');
+  worker!.refuseOnce('answer_delivered');
+  const relay = s.start();
+  try {
+    await s.sql`select cb.answer('1', 'Ship now')`;
+    assert.ok(await until(() => s.inbox.got.length > 0, 15_000), relayLog(s.pane));
+    for (let i = 0; i < 100 && (await s.delivered()).status !== 'delivered'; i++) await wait(100);
+    assert.deepEqual({ ...await s.delivered() }, { status: 'delivered', delivered_to: 'W1@testbox' }, relayLog(s.pane));
+    await s.sql`select cb.task_add(project => 'demo', title => 'nudge', actor => 'orch')`; // any change wakes the relay
+    await wait(1500);
+    assert.equal(s.inbox.got.length, 1, 'never pushed twice');
+  } finally { await s.end(relay); }
+});
+
+test('API mode: cb goes through the relay\'s bridge to the worker API, with the binding the relay\'s pings vouch for', apiOnly, async () => {
+  const s = await apiSeat('bridge');
+  const relay = s.start();
+  try {
+    let bridge: any;
+    for (let i = 0; i < 150 && !bridge?.binding; i++) {
+      await bridge?.end();
+      await wait(100);
+      bridge = await openBridge(seatKey(M, s.pane), worker!.url, { machine: M, pane: s.pane });
+    }
+    assert.deepEqual(bridge?.binding, { actor: 'W1@testbox', project: 'demo' }, relayLog(s.pane));
+    const before = worker!.seen.filter((fn) => fn === 'session_binding').length;
+    const rows = await call('session_binding', { machine: M, pane: s.pane }, bridge);
+    assert.equal(rows[0].actor, 'W1@testbox');
+    assert.equal(worker!.seen.filter((fn) => fn === 'session_binding').length, before + 1, 'it went over the API');
+    await bridge.end();
+    assert.equal(await openBridge(seatKey(M, s.pane), 'http://127.0.0.1:1', { machine: M, pane: s.pane }), null, 'a cb of another board is not served');
+    assert.match(relayLog(s.pane), / up for .*, on the worker API/);
+  } finally { await s.end(relay); }
+});
+
+test('API mode: a notice stream that never opens: the relay says so and its 30 s read still delivers', apiOnly, async () => {
+  const s = await apiSeat('nostream');
+  worker!.failStreams();
+  const relay = s.start();
+  try {
+    assert.ok(await until(() => / up for /.test(relayLog(s.pane)), 15_000), relayLog(s.pane));
+    await wait(1000); // past its first read
+    await s.sql`select cb.answer('1', 'Ship now')`;
+    assert.ok(await until(() => s.inbox.got.length > 0, 45_000), relayLog(s.pane));
+    assert.match(relayLog(s.pane), /notice stream has not opened.*\/w\/v1\/events/);
+  } finally { worker!.restoreStreams(); await s.end(relay); }
+});
+
+test('API mode: a pane bound under the name of another machine gets nothing, not the same lines again and again', apiOnly, async () => {
+  const s = await apiSeat('foreign');
+  await s.sql`select cb.iam(${M}, ${s.pane}, 'W1@elsewhere', 'demo')`;
+  await s.sql`select cb.answer('1', 'Ship now')`;
+  const relay = s.start();
+  const said = () => relayLog(s.pane).match(/nothing pushed: this pane is bound as W1@elsewhere/g)?.length ?? 0;
+  try {
+    assert.ok(await until(() => said() > 0, 15_000), relayLog(s.pane));
+    await s.sql`select cb.task_add(project => 'demo', title => 'nudge', actor => 'orch')`;
+    await wait(1500);
+    assert.deepEqual([s.inbox.got.length, said()], [0, 1], relayLog(s.pane));
+    await s.sql`select cb.iam(${M}, ${s.pane}, 'W1@testbox', 'demo')`;
+    assert.ok(await until(() => s.inbox.got.length > 0, 15_000), relayLog(s.pane));
+    for (let i = 0; i < 100 && (await s.delivered()).status !== 'delivered'; i++) await wait(100);
+    assert.equal((await s.delivered()).status, 'delivered', relayLog(s.pane));
+  } finally { await s.end(relay); }
+});
+
+test('API mode: a board address with no machine key: the relay says why and leaves, on no database', apiOnly, async () => {
+  await db();
+  const pane = `p-api-nokey-${process.pid}`, empty = join(KEYS, 'empty');
+  rmSeat(pane);
+  const relay = spawnChild('node', ['cli/relay.ts', '--child', '--pane', pane, '--agent', 'claude'],
+    { stdio: 'ignore', env: { ...seatEnv(null), CB_DATABASE_URL: undefined, CB_BOARD_URL: worker!.url, CB_KEY_DIR: empty } });
+  try {
+    assert.equal(await Promise.race([exitOf(relay), wait(15_000).then(() => 'still running')]), 1, relayLog(pane));
+    assert.match(relayLog(pane), /not started: CB_BOARD_URL is set but this machine has no machine key/);
+  } finally { relay.kill(); rmSeat(pane); }
 });

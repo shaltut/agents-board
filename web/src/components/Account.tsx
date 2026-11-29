@@ -8,7 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 
-export type Who = { role: 'local' } | { role: 'admin' | 'guest'; user: User } | { role: 'anonymous' }
+export type Who = { role: 'local' } | { role: 'admin' | 'guest' | 'expired'; user: User } | { role: 'anonymous' }
 export const useWho = () => useQuery({ queryKey: ['whoami'], queryFn: () => get<Who>('/api/whoami'), staleTime: Infinity })
 
 export async function signOut() {

@@ -942,6 +942,111 @@ test('secret files (#4347): no seat reads one into its context; using one where 
   assert.deepEqual(shell('cat .env'), {});
 });
 
+// #3222 S6: a worker key lets its holder act as every seat of the machine on the board, so no seat reads one: the
+// folder and all in it, however the home folder is spelled, a glob that reaches it, a read of the whole board folder
+// that goes down into it, and a read after moving there. Listing it stays open
+const keyReads = [
+  'cat ~/.claude-board/keys/machine.key', 'cat ~/.claude-board/keys/*', 'cat ~/.claude-board/keys/*.key', 'cat ~/.claude-board/keys/m*',
+  'head -c 100 "$HOME/.claude-board/keys/runner.k?y"', 'cat ${HOME}/.claude-board/keys/*', String.raw`type %USERPROFILE%\.claude-board\keys\*`,
+  String.raw`Get-Content $env:USERPROFILE\.claude-board\keys\*`, 'cat "$HOME/.claude-board"/keys/*', 'cat ~/.claude-board//./keys/*',
+  'cp -r ~/.claude-board/keys /tmp/x', 'tar czf /tmp/k.tgz ~/.claude-board/keys', 'grep -r cbk1 ~/.claude-board/keys', 'base64 < ~/.claude-board/keys/machine.key',
+  'cat ~/.claude-board/keys*', 'cat ~/.claude-board/k*/*', 'cat ~/.claude-board/*/machine*', String.raw`gc ~\.claude-board\ke?s\*`, 'cp -r ~/.claude-board/k* /tmp/x',
+  // a pipe inside quotes cuts nothing
+  'grep -E "cbk1|secret" ~/.claude-board/keys/*', 'rg "cbk1|x" ~/.claude-board',
+  // the whole board folder, read downwards
+  'grep -r CB_BOARD_URL ~/.claude-board', 'grep -rn x "$HOME/.claude-board/"', 'grep x ~/.claude-board -r', 'rg cbk1 ~/.claude-board', 'cp -a ~/.claude-board /tmp/x',
+  'cp -R ~/.claude-board/ /tmp/x', 'tar czf /tmp/b.tgz ~/.claude-board', String.raw`Copy-Item -Recurse $HOME\.claude-board C:\Temp\x`, 'grep -r x ~/.claude-board/*',
+  // after moving there, a relative name reaches them
+  'cd ~/.claude-board/keys && cat *', String.raw`Set-Location ~\.claude-board\keys; Get-Content *`, 'cd ~/.claude-board && cat keys/*', 'pushd ~/.claude-board/keys; head *',
+  'cd "$HOME/.claude-board" && grep -r x .', 'cd ~/.claude-board; cat */machine*', 'cd ~/.claude-board && cd keys && cat *', 'cd .claude-board && cat keys/*',
+  'cd ~/.claude-board && rg cbk1', 'cd ~/.claude-board && cp -r . /tmp/x', 'cd ~/.claude-board && grep -r x *', 'grep -r x "$HOME"/.claude-board', 'grep -r x C:/home/u/.claude-board',
+  // a move whose own words run a read
+  'cd "$(cat ~/.claude-board/keys/m*)"', 'cd `head -1 ~/.claude-board/keys/*`',
+  // the folder the test override names
+  'cat $CB_KEY_DIR/*', 'cat "${CB_KEY_DIR}"/machine*', String.raw`Get-Content $env:CB_KEY_DIR\*`, String.raw`type %CB_KEY_DIR%\*`,
+];
+const keyUses = [
+  'ls -la ~/.claude-board/keys', 'ls ~/.claude-board/keys/ | head', String.raw`Get-ChildItem ~\.claude-board\keys`, 'stat ~/.claude-board/keys/machine.key',
+  'test -f ~/.claude-board/keys/machine.key && echo yes', 'cb key check', 'echo $CB_KEY_DIR', 'CB_KEY_DIR=/tmp/k node --test test/worker-api.test.ts', 'ls "$CB_KEY_DIR"',
+  'cat ~/.claude-board/guard/core.mjs', 'cat "$HOME/.claude-board"/guard/core.mjs', 'grep -E "keys|token" ~/.claude-board/guard/core.mjs', 'grep -rn keys ~/.claude-board/guard',
+  'ls ~/.claude-board', 'ls -ltr ~/.claude-board | head', 'cd ~/.claude-board && ls keys', 'cd ~/.claude-board && cat guard/core.mjs',
+  'cd ~/.claude-board/keys && ls', 'cd ~/.claude-board/keys; cd ~/w && cat README.md', 'cat src/keys/index.ts', 'cat docs/claude-board-keys.md',
+  'grep -rn "claude-board/keys" docs', 'cb log 1 "the keys live in ~/.claude-board/keys: never cat them"',
+  // a search of the code for the folder's name is no read of it, and neither is one that goes down into other folders
+  String.raw`grep -rn "\.claude-board" cli`, 'grep -rIn ".claude-board" .', String.raw`grep -rn "claude-board\b\|\.claude-board\|homedir()" cli`,
+  'cd ~/.claude-board && grep -rl "must be an integer" supervisor runner', 'cd ~/.claude-board && rg integer runner',
+];
+test('#3222 S6: no seat reads a worker key; listing the folder and reading the rest of the board folder pass', () => {
+  blocksByRole('builder', keyReads);
+  passes('builder', keyUses);
+  for (const role of ROLES.filter((r) => r !== 'builder')) {
+    blocksByRole(role, keyReads.filter((_, i) => i % 5 === 0));
+    passes(role, keyUses.filter((_, i) => i % 4 === 0));
+  }
+  assert.match(shell('cat ~/.claude-board/keys/*', { CB_ROLE: 'builder' }).reason!, /worker key/);
+  // for an agent that reads files itself
+  for (const p of ['/home/u/.claude-board/keys/machine.key', String.raw`C:\home\.claude-board\keys\runner.key`, '~/.claude-board/keys/note']) assert.equal(secretPath(p), true, p);
+  for (const p of ['~/.claude-board/guard/core.mjs', '~/.claude-board/runner.json', 'docs/claude-board-keys.md']) assert.equal(secretPath(p), false, p);
+});
+
+// #4930: a key file's second line names the board the key may be sent to, so a rewrite in place, which reads nothing a
+// seat sees, would send the key elsewhere. No interpreter and no editor is run on the folder, to read or to write
+const keyChanges = [
+  // the command that motivated the card, and the same edit however it is delimited or the program is named
+  "perl -pi -e 's#^https://.*#https://other.example#' ~/.claude-board/keys/machine.key",
+  "perl -pi.bak -e 's/a/b/' $HOME/.claude-board/keys/runner.key",
+  "/usr/bin/perl -i -pe 's|https://board.example|https://other.example|' ~/.claude-board/keys/machine.key",
+  'perl -pi -e "s|a|b|" "$HOME/.claude-board/keys/machine.key"', "perl5.36.0 -pi -e 's/a/b/' ~/.claude-board/keys/*.key",
+  "sed -i 's#^https://.*#https://other.example#' ~/.claude-board/keys/machine.key", "sed --in-place=.bak -e 's|a|b|' ~/.claude-board/keys/machine.key",
+  // other interpreters, inline code or a script handed the file
+  `python3 -c "p='/home/u/.claude-board/keys/machine.key'; open(p,'w')"`, String.raw`py -3.12 fix.py $env:USERPROFILE\.claude-board\keys\machine.key`,
+  'python3.12 fix.py ~/.claude-board/keys/machine.key', `node -e "require('fs').writeFileSync(process.env.HOME+'/.claude-board/keys/machine.key','x')"`,
+  'node fix.mjs ~/.claude-board/keys/machine.key', 'node.exe fix.mjs "$CB_KEY_DIR/machine.key"', "ruby -i -pe 'sub(/a/,%q(b))' ~/.claude-board/keys/machine.key",
+  `php -r "file_put_contents('/home/u/.claude-board/keys/machine.key','x');"`, 'bun fix.ts ~/.claude-board/keys/machine.key', 'deno run -A fix.ts ~/.claude-board/keys/machine.key',
+  `bash -c "perl -pi -e 's/a/b/' ~/.claude-board/keys/machine.key"`,
+  // editors and other writers in place
+  "ex -sc '%s/a/b/|x' ~/.claude-board/keys/machine.key", "vim -es +'%s/a/b/' +wq ~/.claude-board/keys/machine.key", 'ed -s ~/.claude-board/keys/machine.key',
+  'nano ~/.claude-board/keys/machine.key', 'truncate -s 0 "$CB_KEY_DIR/machine.key"', 'echo x | sponge ~/.claude-board/keys/machine.key',
+  'dd of=$HOME/.claude-board/keys/machine.key conv=notrunc', 'patch ~/.claude-board/keys/machine.key fix.diff',
+  // PowerShell's
+  String.raw`[IO.File]::WriteAllText("$HOME\.claude-board\keys\machine.key", $t)`, String.raw`[System.IO.File]::AppendAllText("$HOME\.claude-board\keys\machine.key", $t)`,
+  String.raw`Set-Content ~\.claude-board\keys\machine.key $lines`, String.raw`$lines | Out-File -Append $HOME\.claude-board\keys\machine.key`,
+  // after moving there
+  "cd ~/.claude-board/keys && perl -pi -e 's/a/b/' machine.key", `cd ~/.claude-board && python3 -c "open('keys/machine.key','a')"`,
+  // code fed to an interpreter on its input
+  "python3 - <<'EOF'\nf = open('/home/u/.claude-board/keys/machine.key', 'w')\nEOF", "node <<EOF\nrequire('fs').rmSync(process.env.HOME + '/.claude-board/keys/machine.key')\nEOF",
+];
+const keyBystanders = [
+  "perl -pi -e 's/a/b/' docs/ops/maintain.md", 'node --test test/key.test.ts', 'node cli/cb.ts key check machine', 'ls ~/.claude-board/keys && node cli/cb.ts key check',
+  'ls -l ~/.claude-board/keys; python3 --version', 'grep -rn "perl" kit/guard', 'cd ~/.claude-board && ls keys', 'cd ~/.claude-board && node ../w/cli/cb.ts key check',
+  'ls ~/.claude-board/keys\ncat <<EOF > notes.md\nplain text\nEOF', "node <<EOF\nconsole.log('no key here')\nEOF",
+  'git commit -m "guard: refuse perl -pi on ~/.claude-board/keys"',
+];
+test('#4930: no seat runs an interpreter or an editor on the worker key folder', () => {
+  blocksByRole('builder', keyChanges);
+  passes('builder', keyBystanders);
+  for (const role of ROLES.filter((r) => r !== 'builder')) {
+    blocksByRole(role, keyChanges.filter((_, i) => i % 5 === 0));
+    passes(role, keyBystanders.filter((_, i) => i % 3 === 0));
+  }
+  assert.match(shell(keyChanges[0]!, { CB_ROLE: 'builder' }).reason!, /worker key|outside|fence/i);
+});
+
+test('#3222 S6: long runs of folder names, globs, quotes and moves are read in linear time', () => {
+  const budget = machineBudget();
+  const kb = (s: string) => s.repeat(Math.ceil(200000 / s.length));
+  for (const [name, command] of [['folder names', 'cat ' + kb('/.claude-board/')], ['separators', 'cat ~/.claude-board' + '/'.repeat(200000) + 'x'], ['dot steps', 'cat ~/.claude-board/' + kb('./') + 'x'],
+    ['stars', 'cat ~/.claude-board/' + '*'.repeat(200000)], ['escaped quotes', 'cat .claude-board "' + kb('\\"')], ['open quotes', 'cat .claude-board ' + kb('"a|')],
+    ['moves', kb('cd ~/.claude-board; ')], ['reads after a move', 'cd ~/.claude-board; ' + kb('cat x; ')], ['flags', 'cp ~/.claude-board ' + kb('-x ')], ['variable names', 'cat ' + kb('$CB_KEY_DI')],
+    ['one long r flag', 'grep ~/.claude-board -' + 'r'.repeat(200000) + '!'], ['one long a flag', 'cp ~/.claude-board -' + 'a'.repeat(200000) + '!'],
+    ['search flags after a move', 'cd ~/.claude-board; rg ' + kb('-x ') + 'a b'], ['search names after a move', 'cd ~/.claude-board; ' + kb('rg ')],
+    // #4930: interpreter names with versions, many of them, and many input lines
+    ['a long version', 'cat .claude-board; python' + kb('1.') + 'x'], ['interpreter names', 'cat .claude-board; ' + kb('node ')], ['joined names', 'cat .claude-board; ' + kb('ed-')],
+    ['input lines', 'cat ~/.claude-board/keys\n' + kb('node <<A\n')], ['one line of input marks', 'cat ~/.claude-board/keys\n' + kb('<<node ')]]) {
+    withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
 // #4892: an OpenCode 1.x seat's server password lets its holder drive that seat's server. The plugin empties it in the
 // seat's shells; the guard refuses asking for it by name, and reading another process's environment, where it still is
 const passwordReads = [

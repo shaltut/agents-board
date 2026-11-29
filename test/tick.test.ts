@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { writeFileSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 import { BASH } from './bash.ts';
 
 const clients: any[] = [];
@@ -28,11 +28,7 @@ function fakeGh(prs: Record<string, any> | null, fail?: string) {
 }
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'orch@test', HERDR_PANE_ID: '', ...fakeGh({}), ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'orch@test', ...fakeGh({}), ...env });
 }
 
 const ago = (sql: any, where: any, interval: string) => sql`update cb.events set at = now() - ${interval}::interval where ${where}`;

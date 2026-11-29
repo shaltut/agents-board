@@ -3,6 +3,7 @@ import { type Task, type User } from '@/lib/api'
 import { useWho } from '@/components/Account'
 import { Guest } from '@/views/Guest'
 import { Login } from '@/views/Login'
+import { NewPassword } from '@/views/NewPassword'
 import { useLive } from '@/lib/live'
 import { digitView, go, isOwner, openPage, pageOf, useRoute, visiblePages, type Route, type View } from '@/lib/route'
 import { chord, CHORD_MS, keyName, shortcutsOff } from '@/lib/keys'
@@ -39,6 +40,10 @@ export function Gate() {
   if (data.role === 'guest') {
     if (location.pathname === '/login') history.replaceState(null, '', '/')
     return <GuestLive user={data.user} />
+  }
+  if (data.role === 'expired') {
+    if (location.pathname === '/login') history.replaceState(null, '', '/')
+    return <NewPassword user={data.user} />
   }
   return <Login />
 }

@@ -6,7 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { REFUSED, freshDb, inRun } from './cb-run.ts';
 import { buildLine } from '../kit/fault-line.mjs';
 import { redactionProblem, ruleFor, PROJECT } from '../cli/triage.ts';
 import { childEnv, exportTree } from '../cli/triage-agent.ts';
@@ -58,14 +58,17 @@ function seed(home: string, extra: any[] = []) {
   return ls;
 }
 
-function cbArgs(dir: string, home: string, env: Record<string, string> = {}) {
-  return { encoding: 'utf8' as const, timeout: 60_000,
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'T1@testbox', HERDR_PANE_ID: 'p-triage-secret', CB_MACHINE: 'testbox', CB_AGENT: '',
-      CLAUDE_CODE_MESSAGING_SOCKET: '', CB_FAULTS_HOME: home, HOME: dir, USERPROFILE: dir, CB_TRIAGE_AGENT_CMD: join(dir, 'fake.mjs'), CB_SECRET_X: 'x', ...env } };
+/** cb in this run's kind as T1 of its machine: the program, and the options to start it with. */
+function cbRun(args: string[], dir: string, home: string, env: Record<string, string> = {}) {
+  const machine = env.CB_MACHINE ?? 'testbox';
+  const run = inRun('cli/cb.ts', { CB_ACTOR: `T1@${machine}`, HERDR_PANE_ID: 'p-triage-secret', CB_MACHINE: machine, CB_AGENT: '',
+    CLAUDE_CODE_MESSAGING_SOCKET: '', CB_FAULTS_HOME: home, HOME: dir, USERPROFILE: dir, CB_TRIAGE_AGENT_CMD: join(dir, 'fake.mjs'), CB_SECRET_X: 'x', ...env }, args);
+  return { argv: [run.script, ...args], opts: { encoding: 'utf8' as const, timeout: 60_000, cwd: run.cwd, env: run.env } };
 }
 function cb(args: string[], dir: string, home: string, env: Record<string, string> = {}) {
   // HERDR_PANE_ID is set for the child-env check, so cb would try this pane's relay: there is none for this pane
-  const r = spawnSync(process.execPath, ['cli/cb.ts', ...args], cbArgs(dir, home, env));
+  const { argv, opts } = cbRun(args, dir, home, env);
+  const r = spawnSync(process.execPath, argv, opts);
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 const bugs = (sql: any) => sql`select id, title, body, type, status, project from cb.tasks where project = ${PROJECT} order by id`;
@@ -230,7 +233,8 @@ test('two machines triaging the same new fault at once make one card', async () 
   const runs = [setup(), setup()];
   for (const m of runs) { seed(m.home); plan(m.dir, BUG); }
   const go = (m: any, name: string) => new Promise<number>((res) => {
-    const c = spawn(process.execPath, ['cli/cb.ts', 'triage'], { ...cbArgs(m.dir, m.home, { CB_MACHINE: name }), stdio: 'ignore' });
+    const { argv, opts } = cbRun(['triage'], m.dir, m.home, { CB_MACHINE: name });
+    const c = spawn(process.execPath, argv, { ...opts, stdio: 'ignore' });
     c.on('exit', (code) => res(code ?? 1));
   });
   assert.deepEqual(await Promise.all([go(runs[0], 'boxa'), go(runs[1], 'boxb')]), [0, 0]);
@@ -297,7 +301,7 @@ test('a triage run that cannot reach the board exits 3 and leaves a not_run line
   const { dir, home } = setup();
   seed(home);
   plan(dir, BUG);
-  const r = cb(['triage', '--dry-run'], dir, home, { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board_test_none', HERDR_PANE_ID: '' });
+  const r = cb(['triage', '--dry-run'], dir, home, { ...REFUSED, HERDR_PANE_ID: '' });
   assert.equal(r.code, 3, r.err);
   const lines = readFileSync(join(home, `${new Date().toISOString().slice(0, 10)}.jsonl`), 'utf8').trim().split('\n').map((x) => JSON.parse(x));
   assert.ok(lines.some((l) => l.cmd === 'triage' && l.kind === 'not_run' && l.exit === 3));

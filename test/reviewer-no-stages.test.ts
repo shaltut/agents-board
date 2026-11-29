@@ -2,8 +2,7 @@
 // cb fail and the reviewer's role text all say how a review reaches it there: the lead hands out the pull request.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -19,8 +18,10 @@ const inReview = async (sql: any) => {
   await sql`select cb.task_move(${String(id)}, 'review', 'PR up', 'B1@pc')`;
   return id;
 };
-const cb = (args: string[], actor: string, env: Record<string, string> = {}) =>
-  spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: actor, HERDR_PANE_ID: '', ...env } });
+const cb = (args: string[], actor: string, env: Record<string, string> = {}) => {
+  const r = runCb(args, { CB_ACTOR: actor, ...env });
+  return { status: r.code, stdout: r.out, stderr: r.err };
+};
 const WORDS = /demo has no pipeline stages.*the lead hands you pull requests \(cb tell\).*cb log <card>.*PR comment.*tell the builder.*Never cb done/;
 
 test('cb next tells a reviewer in a project without stages how review reaches it, and claims nothing', async () => {
