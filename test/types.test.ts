@@ -52,7 +52,7 @@ test('cb bug files an unassigned P2 bug in Next and says who is told', async () 
   await sql`select cb.iam('pc', 'w3:pA', 'board-dev@shaltoot', 'claude-board')`;
   await sql`select cb.iam('pc', 'w9:pZ', 'old-dev@shaltoot', 'claude-board')`;
   await sql`update cb.sessions set last_seen = now() - interval '2 days' where actor = 'old-dev@shaltoot'`; // dead session row
-  const env = { CB_ACTOR: '', HERDR_PANE_ID: 'w1:p7', CB_MACHINE: 'mac' };
+  const env = { CB_ACTOR: '', HERDR_PANE_ID: 'w1:p7', CB_MACHINE: 'macbook' }; // the pane's machine, as in its name below
   assert.equal(cb(['iam', 'W7@macbook', 'iris'], env).code, 0);
 
   const noBody = cb(['bug', 'iris', 'claims page blank'], env);
@@ -77,7 +77,7 @@ test('cb bug files an unassigned P2 bug in Next and says who is told', async () 
   assert.deepEqual(await box('pc', 'w2:p2'), [3]);
   assert.deepEqual(await box('mac', 'w1:p3'), []);
   assert.deepEqual(await box('pc', 'w3:pA'), [4]);
-  assert.deepEqual(await box('mac', 'w1:p7'), [], 'the filer is not told about its own bug');
+  assert.deepEqual(await box('macbook', 'w1:p7'), [], 'the filer is not told about its own bug');
 
   // an alias works like everywhere else (release step: cb.project_alias('board', 'claude-board'))
   await sql`select cb.project_alias('board', 'claude-board')`;

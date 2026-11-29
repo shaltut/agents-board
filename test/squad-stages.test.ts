@@ -407,8 +407,9 @@ test('outside a pipeline project an area never reorders claims, and staged bugs 
 // ---- Task 10: agent-native output
 import { readFileSync } from 'node:fs';
 
+// a worker key writes only as a name of its machine, so the machine follows the name a call acts as
 function cb(args: string[], env: Record<string, string> = {}) {
-  return runCb(args, { CB_ACTOR: 'B1@mac', CB_MACHINE: 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
+  return runCb(args, { CB_ACTOR: 'B1@mac', CB_MACHINE: env.CB_ACTOR?.split('@')[1] || 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 const PR = 'https://github.com/o/r/pull/9';
 
