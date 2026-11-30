@@ -98,7 +98,7 @@ test('squad_set refuses each invalid repos squad with the field named', async ()
     [mod((s) => { s.areas[0] = 'api'; }), /with repos, each area is \{"name", "repo"\}/],
     [mod((s) => { s.roles.builder.count = 3; }), /builder count must be a count per repo/],
     [mod((s) => { s.repos.bot = { paths: { macbook: '/Users/me/Work/ZED/bot' } }; s.roles.builder.count.bot = 1; }), /repo bot has builders but no reviewers/],
-    [mod((s) => { s.roles.builder.count.api = 5; }), /macbook would run 9 sessions; the cap is 8/],
+    [mod((s) => { s.roles.builder.count.api = 8; s.roles.reviewer.count.api = 2; }), /macbook would run 13 sessions; the cap is 12/],
     [mod((s) => { s.repos.Web = { paths: { macbook: '/Users/me/Work/ZED/web' } }; }), /repo Web must be a slug/],
     [mod((s) => { s.repos = null; s.machines.macbook.repo = '/Users/me/Work/ZED/api'; }), /repos must be an object/],
     [mod((s) => { s.repos.api.paths.nowhere = '/x'; }), /repo api path on nowhere: nowhere is not in machines/],
