@@ -2,7 +2,7 @@
 // the guard proved itself from inside the server. Pure: no database, no OpenCode (the processes and the HTTP are fakes).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -400,6 +400,77 @@ test('#4971: opencode2RepoRules vets repo rules (in-repo realpath, 256 KB cap) a
   const linkRules = opencode2RepoRules(linkedSub);
   assert.equal(linkRules.length, 1, `dir link escaping repo root is dropped (fileLinkTested=${testedFileLink})`);
   assert.ok(!linkRules.some((r) => r.content.toString('utf8').includes('OUTSIDE_DIR_SECRET')));
+});
+
+test('#5066: opencode2RepoRules refuses hard links and post-open swaps, lets CLAUDE.md win over an AGENTS.md dir, and reports skipped files', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'cb-oc2-5066-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home'), ownerCfg = join(root, 'owner-cfg');
+  const repo = join(root, 'repo'), outside = join(root, 'outside');
+  for (const d of [join(ownerCfg, 'opencode', 'plugins'), join(repo, '.git'), outside]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(ownerCfg, 'opencode', 'plugins', 'cb-guard-v2.js'), '// v2 guard');
+  const outsideSecret = join(outside, 'secret.txt');
+  writeFileSync(outsideSecret, 'HARDLINK_OUTSIDE_SECRET');
+
+  // 1) Hard link to an outside file (nlink > 1) is refused and reported
+  const hlDir = join(repo, 'hardlink');
+  mkdirSync(hlDir, { recursive: true });
+  linkSync(outsideSecret, join(hlDir, 'AGENTS.md'));
+  const hlSkips: { path: string; reason: string }[] = [];
+  const hlRules = opencode2RepoRules(hlDir, { onSkip: (s) => hlSkips.push(s) });
+  assert.equal(hlRules.length, 0, 'hard link to outside file is refused');
+  assert.equal(hlSkips.length, 1);
+  assert.match(hlSkips[0]!.path.replace(/\\/g, '/'), /hardlink\/AGENTS\.md$/);
+  assert.match(hlSkips[0]!.reason, /hard link|nlink/i);
+
+  // 2) Post-open swap (TOCTOU): file replaced right after openSync fails the device/inode + realpath re-check
+  const swapDir = join(repo, 'swap');
+  mkdirSync(swapDir, { recursive: true });
+  const swapFile = join(swapDir, 'AGENTS.md');
+  const replacement = join(swapDir, 'replacement.md');
+  writeFileSync(swapFile, 'ORIGINAL_BEFORE_SWAP');
+  writeFileSync(replacement, 'SWAPPED_DIFFERENT_INODE');
+  const swapSkips: { path: string; reason: string }[] = [];
+  let swapped = false;
+  const swapRules = opencode2RepoRules(swapDir, {
+    onSkip: (s) => swapSkips.push(s),
+    afterOpen: (candidate) => {
+      if (swapped) return;
+      swapped = true;
+      // On Windows an open handle blocks unlink/rename of the open file itself, but moving/replacing works if renamed
+      // away or if candidate is a symlink swapped to another target; test both rename-away+replace and fallback
+      try {
+        renameSync(candidate, join(swapDir, 'moved-aside.md'));
+        renameSync(replacement, candidate);
+      } catch {
+        // fallback if OS denies rename of open handle: swap a different file via unlink+rename
+        unlinkSync(candidate);
+        renameSync(replacement, candidate);
+      }
+    },
+  });
+  assert.equal(swapRules.length, 0, 'file swapped after open is refused by dev/ino re-check');
+  assert.equal(swapSkips.length, 1);
+  assert.match(swapSkips[0]!.reason, /changed|inode|device|swapped/i);
+
+  // 3) An AGENTS.md directory does NOT hide a valid CLAUDE.md in the same folder
+  const dirShadow = join(repo, 'dir-shadow');
+  mkdirSync(join(dirShadow, 'AGENTS.md'), { recursive: true });
+  writeFileSync(join(dirShadow, 'CLAUDE.md'), '# valid claude rules');
+  const dirRules = opencode2RepoRules(dirShadow);
+  assert.equal(dirRules.length, 1);
+  assert.equal(dirRules[0]!.name, 'CLAUDE.md');
+  assert.equal(dirRules[0]!.content.toString('utf8'), '# valid claude rules');
+
+  // 4) realPrepareSeatConfig prints one line per skipped rules file via say()
+  const said: string[] = [];
+  const prepared = realPrepareSeatConfig({
+    env: { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: ownerCfg },
+    machine: 'box', pane: 'w1:p4', cwd: hlDir, say: (line) => said.push(line),
+  });
+  t.after(() => prepared.cleanup());
+  assert.equal(said.length, 1, `expected 1 skip line, got: ${said.join('\n')}`);
+  assert.match(said[0]!, /skipped.*hardlink\/AGENTS\.md.*hard link/i);
 });
 
 test('waits for /api/plugin to settle past built-ins before refusing or starting TUI', async (t) => {
