@@ -113,6 +113,29 @@ test('#5132: a glued substitution or parameter is unknown whatever its body; car
   assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
 });
 
+// the PR 325 fourth check: what the scanner does not model exactly is not hunted for: a name formed from the letters before the
+// opener and the letters after any closer is refused
+test('#5132: a glued body the guard does not model exactly is refused when a command or seat name can be formed', () => {
+  const refused = [
+    'r`true \\`true\\``m -rf ' + T, String.raw`r$(true "\\")m -rf ${T}`, String.raw`r$(true '\')m -rf ${T}`, `r$(case x in x) true;; esac)m -rf ${T}`, String.raw`r$(true \))m -rf ${T}`,
+    `r$(true # x\n)m -rf ${T}`, `r$` + '{x:-"}"}' + `m -rf ${T}`, `r$(true '$(' )m -rf ${T}`, 'export C$(true \\)B_ROLE=lead', 'export C`true \\`true\\``B_ROLE=lead',
+    `bash -c 'r$(case x in x) true;; esac)m -rf ${T}'`, `c$(true '\\')p x ~/.claude/settings.json`,
+    String.raw`bash -c 'a=x$(true; echo "$1"); eval "r\"\"m -rf \$a"' x ${T}`, String.raw`bash -c 'a=-$(true; echo "$1"); eval "r\"\"m -rf \$a"' x ${T}`,
+    String.raw`bash -c 'a="x $(true; echo \"$1\")"; eval "r\"\"m -rf \$a"' x ${T}`,
+  ];
+  const allowed = [
+    'echo foo$(printf \'%s\\n\' x)bar', 'ls dir$(echo \\\\)x', 'echo a$(date "+%Y")b', 'echo $(case x in x) echo y;; esac)', 'git log --format=x$(echo "%h")y', 'echo ${x:-"a"}b',
+    `bash -c 'a=$(date); echo "$1"' x ok`, 'echo foo$(true # c\n)bar',
+  ];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 120)}`),
+      ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+  const started = Date.now();
+  for (const c of ['r$(true \\' + ')'.repeat(1) + ' '.repeat(2) + '$(true \\'.repeat(40000) + 'm', 'r`\\'.repeat(40000), 'r${"'.repeat(40000) + 'm', ('r$(x # \n)').repeat(20000), 'export C' + '$(\\'.repeat(40000)]) ask(c);
+  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+});
+
 // the PR 317 last check: cmdName and the remover word read .exe only; .com is a program suffix too
 test('#5132: a .com suffix on rm, taskkill and git is the bare name', () => {
   const refused = [`rm.com -rf ${T}`, 'taskkill.com /IM node.exe', `find . -exec rm.com -rf ${T} {} +`, 'git.com push origin main', `bash -c 'rm.com -rf ${T}'`];
