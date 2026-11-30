@@ -28,7 +28,7 @@ import { triageCmd } from './triage.ts';
 import { stageWordsFor } from './stage-words.ts';
 import { splitRunArgs, runCmd, jobsCmd, endedCmd, jobCmd } from './jobs.ts';
 import { usageCmd } from './usage.ts';
-import { cardBlock, resumeText } from './resume-text.ts';
+import { cardBlock, formatPassReport, resumeText } from './resume-text.ts';
 import { help, unknownHelp, unknownCommand, COMMANDS, flagsOf, backWhy, reaskHint, flat, namesCommand } from './help.ts';
 import { doctorCmd } from './doctor.ts';
 import { worktreeCmd } from './worktree.ts';
@@ -54,6 +54,7 @@ const OPTIONS = {
   ended: { type: 'boolean' }, mine: { type: 'boolean' },
   unused: { type: 'boolean' },
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
+  report: { type: 'string' },
 } as const;
 
 // Text like "-5% latency" is text, not a flag: only --name, --name=x and -x look like options.
@@ -756,9 +757,33 @@ async function run(): Promise<unknown> {
       return stepOut(await call('next_step', { id: args[0] }));
     }
     case 'pass': {
-      need(2, 'pass <id> "<summary>" [--pr <url>] [--commit <sha>] [--repo <repo>]   e.g. cb pass 42 "built, tests green" --pr https://github.com/o/r/pull/9 (or https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/9)');
+      need(2, 'pass <id> "<summary>" [--pr <url>] [--commit <sha>] [--repo <repo>] [--report <file|->]   e.g. cb pass 42 "built, tests green" --pr https://github.com/o/r/pull/9 (or https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/9)');
       await guard(args[0]);
-      await call('stage_pass', { id: args[0], summary: args.slice(1).join(' '), links: links(), actor, ...(o.repo ? { repo: o.repo.trim() } : {}) });
+      let report: unknown;
+      if (o.report !== undefined) {
+        const MAX_REPORT = 32 * 1024;
+        let raw: string;
+        if (o.report === '-') {
+          raw = String(await fromStdin('-', 'pass report', MAX_REPORT));
+        } else {
+          let st: ReturnType<typeof statSync>;
+          try { st = statSync(o.report); } catch (e: any) {
+            throw new Error(`cannot read pass report file "${o.report}": ${e?.code === 'ENOENT' ? 'file not found' : e?.message ?? e}`);
+          }
+          if (!st.isFile()) throw new Error(`pass report "${o.report}" is not a file`);
+          if (st.size > MAX_REPORT) throw new Error('pass report is too large (max 32 KB)');
+          raw = readFileSync(o.report, 'utf8').replace(/^\uFEFF/, '');
+          if (Buffer.byteLength(raw, 'utf8') > MAX_REPORT) throw new Error('pass report is too large (max 32 KB)');
+        }
+        try { report = JSON.parse(raw); } catch {
+          throw new Error('pass report is not valid JSON: pass a JSON object with files, tests, risks, or followups');
+        }
+      }
+      await call('stage_pass', {
+        id: args[0], summary: args.slice(1).join(' '), links: links(), actor,
+        ...(o.repo ? { repo: o.repo.trim() } : {}),
+        ...(report !== undefined ? { report } : {}),
+      });
       return stepOut(await call('next_step', { id: args[0] }));
     }
     case 'fail': {
@@ -1001,8 +1026,8 @@ ${body}`, json: pg };
       const n = Number(args[0].replace('#', ''));
       const [row] = await call('task_row', { id: n });
       if (!row) throw new Error(`no task #${n}: check the id (cb mine, cb brief)`);
-      // #4512: the stage in words, as cb brief prints it; a parts card's (#3703) parts in plain words
-      const [{ stage_words, parts }] = await call('task_words', { id: n });
+      // #4512: the stage in words, as cb brief prints it; a parts card's (#3703) parts in plain words; #4355: latest pass report
+      const [{ stage_words, parts, pass_report }] = await call('task_words', { id: n });
       const t = { ...row, stage_words };
       // #4448: the last 10 notes by default; --all prints every one, and the NOTES line says how many are hidden
       const notes: any[] = await call('task_notes', { id: n, lim: o.all ? null : 10 });
@@ -1010,9 +1035,10 @@ ${body}`, json: pg };
       const hidden = notes_total > notes.length ? `, ${notes.length} of ${notes_total} shown: cb show ${n} --all for every note` : '';
       const goals: any[] = await call('task_goals', { task: n });
       return { out: [withStage(t), parts && `parts: ${parts}`, ...goals.map((g: any) => `in goal G${g.id} ${flat(g.title)}${g.status === 'paused' ? ' [paused]' : ': comes right after P0'}`),
-        t.body && `\n${flat(t.body)}`, notes.length && `\nNOTES (newest first${hidden})`,
+        t.body && `\n${flat(t.body)}`, pass_report && `\n${formatPassReport(pass_report, { heading: 'PASS REPORT' })}`,
+        notes.length && `\nNOTES (newest first${hidden})`,
         ...notes.map((e: any) => `  ${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')} ${e.actor}: ${flat(e.summary)}`)]
-        .filter(Boolean).join('\n'), json: { ...t, notes, notes_total } };
+        .filter(Boolean).join('\n'), json: { ...t, pass_report: pass_report ?? null, notes, notes_total } };
     }
     case 'search': { // #4339: is it filed already? Run before a cb bug or cb add.
       need(1, 'search [project] "<words>" [--notes] [--all]   e.g. cb search claude-board "relay drops"');

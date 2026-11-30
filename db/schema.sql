@@ -4172,6 +4172,8 @@ drop function if exists cb.page_set cascade;
 drop function if exists cb.page_get cascade;
 drop function if exists cb.stage_set cascade;
 drop function if exists cb._stage_move cascade;
+drop function if exists cb._check_pass_report cascade;
+drop function if exists cb._pass_report_for cascade;
 drop function if exists cb.stage_pass cascade;
 drop function if exists cb.stage_fail cascade;
 drop function if exists cb._approval_answered cascade;
@@ -4478,14 +4480,121 @@ begin
   delete from cb.stage_nudges n where n.task_id = tid;
 end $$;
 
+-- Validate and normalize an optional structured cb pass report (#4355):
+-- {files?: string[], tests?: [{cmd, result}], risks?: string[], followups?: string[]}, capped at 32 KB, guest-sanitized.
+create function cb._check_pass_report(actor text, report jsonb) returns jsonb language plpgsql stable as $$
+#variable_conflict use_variable
+declare
+  bad text[];
+  spec record;
+  el jsonb;
+  arr jsonb;
+  out jsonb := '{}'::jsonb;
+  s text;
+  c text;
+  r text;
+begin
+  if report is null or jsonb_typeof(report) = 'null' then return null; end if;
+  if octet_length(report::text) > 32768 then
+    raise exception 'pass report is too large (max 32 KB)';
+  end if;
+  if jsonb_typeof(report) <> 'object' then
+    raise exception 'pass report must be a JSON object with files, tests, risks, or followups';
+  end if;
+  select array_agg(k order by k) into bad from jsonb_object_keys(report) k
+   where k not in ('files', 'tests', 'risks', 'followups');
+  if cardinality(bad) > 0 then
+    raise exception 'unknown key in pass report: % (allowed: files, tests, risks, followups)', array_to_string(bad, ', ');
+  end if;
+  for spec in select * from (values ('files', 100, 500), ('risks', 50, 1000), ('followups', 50, 1000)) as v(k, lim, mlen) loop
+    if not (report ? spec.k) then continue; end if;
+    if jsonb_typeof(report -> spec.k) <> 'array' then
+      raise exception 'pass report.% must be an array of strings', spec.k;
+    end if;
+    if jsonb_array_length(report -> spec.k) > spec.lim then
+      raise exception 'pass report.% has too many items (max %)', spec.k, spec.lim;
+    end if;
+    arr := '[]'::jsonb;
+    for el in select e from jsonb_array_elements(report -> spec.k) e loop
+      if jsonb_typeof(el) is distinct from 'string' then
+        raise exception 'pass report.% entries must be non-empty strings', spec.k;
+      end if;
+      s := trim(coalesce(cb.guest_text(actor, el #>> '{}'), ''));
+      if s = '' then
+        raise exception 'pass report.% entries must be non-empty strings', spec.k;
+      end if;
+      if char_length(s) > spec.mlen then
+        raise exception 'pass report.% entry is too long (max % chars)', spec.k, spec.mlen;
+      end if;
+      arr := arr || to_jsonb(s);
+    end loop;
+    if jsonb_array_length(arr) > 0 then
+      out := out || jsonb_build_object(spec.k, arr);
+    end if;
+  end loop;
+  if report ? 'tests' then
+    if jsonb_typeof(report -> 'tests') <> 'array' then
+      raise exception 'pass report.tests must be an array of {cmd, result} objects';
+    end if;
+    if jsonb_array_length(report -> 'tests') > 50 then
+      raise exception 'pass report.tests has too many items (max 50)';
+    end if;
+    arr := '[]'::jsonb;
+    for el in select e from jsonb_array_elements(report -> 'tests') e loop
+      if jsonb_typeof(el) is distinct from 'object'
+         or exists (select 1 from jsonb_object_keys(el) tk where tk not in ('cmd', 'result'))
+         or jsonb_typeof(el -> 'cmd') is distinct from 'string'
+         or jsonb_typeof(el -> 'result') is distinct from 'string' then
+        raise exception 'pass report.tests entries take only non-empty string cmd and result';
+      end if;
+      c := trim(coalesce(cb.guest_text(actor, el ->> 'cmd'), ''));
+      r := trim(coalesce(cb.guest_text(actor, el ->> 'result'), ''));
+      if c = '' or r = '' then
+        raise exception 'pass report.tests entries take only non-empty string cmd and result';
+      end if;
+      if char_length(c) > 500 or char_length(r) > 1000 then
+        raise exception 'pass report.tests entry is too long (max 500 chars for cmd, 1000 for result)';
+      end if;
+      arr := arr || jsonb_build_object('cmd', c, 'result', r);
+    end loop;
+    if jsonb_array_length(arr) > 0 then
+      out := out || jsonb_build_object('tests', arr);
+    end if;
+  end if;
+  if out = '{}'::jsonb then
+    raise exception 'pass report needs at least one entry in files, tests, risks, or followups';
+  end if;
+  if octet_length(out::text) > 32768 then
+    raise exception 'pass report is too large (max 32 KB)';
+  end if;
+  return out;
+end $$;
+
+-- Latest structured pass report for a card (or one repo part when rp is named). A newer pass without a report for the
+-- same card/part clears the stale report so a reviewer never sees an older round's test claims (#4355).
+create function cb._pass_report_for(tid bigint, rp text default null) returns jsonb language sql stable as $$
+  with latest as (
+    select distinct on (coalesce(e.data ->> 'repo', '')) e.id, e.at, e.actor, e.data
+      from cb.events e
+     where e.task_id = tid and e.data ? 'pass'
+       and (rp is null or e.data ->> 'repo' = rp)
+     order by coalesce(e.data ->> 'repo', ''), e.id desc
+  )
+  select jsonb_strip_nulls(jsonb_build_object(
+    'at', l.at, 'actor', l.actor, 'stage', l.data ->> 'pass_stage', 'repo', l.data ->> 'repo', 'report', l.data -> 'report'))
+    from latest l
+   where l.data ? 'report'
+   order by l.id desc limit 1
+$$;
+
 -- The holder hands a card to the next stage. approval is never passed by a session: Ahmed's answer moves it.
 -- A card with parts (#3703) passes one part: build and review the part the actor holds, merge the part repo names.
-create function cb.stage_pass(id text, summary text, links jsonb default '{}', actor text default null, repo text default null)
+create function cb.stage_pass(id text, summary text, links jsonb default '{}', actor text default null, repo text default null, report jsonb default null)
 returns text language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); t cb.tasks%rowtype; tid bigint := cb.norm_id(id); r text := cb._role(a);
         lk jsonb := coalesce(links, '{}'); nxt text; hold text; extra jsonb := '{}'; v int; qid bigint; pgbody text; rs text[];
-        pt cb.task_parts%rowtype; rp text := nullif(trim(repo), '');
+        pt cb.task_parts%rowtype; rp text := nullif(trim(repo), ''); rep jsonb;
 begin
   select * into t from cb.tasks x where x.id = tid for update;
   if not found then raise exception 'task #% not found', tid; end if;
@@ -4532,6 +4641,7 @@ begin
     elsif nullif(lk ->> 'commit', '') is null and pt.commit is null then
       raise exception 'give the merge commit: --commit <sha>';
     end if;
+    rep := cb._check_pass_report(a, report);
     update cb.task_parts p set stage = case pt.stage when 'build' then 'review' when 'review' then 'merge' else 'merged' end,
            status = 'next', assignee = null, since = now(), nudged_at = null,
            pr = coalesce(nullif(lk ->> 'pr', ''), p.pr), commit = coalesce(nullif(lk ->> 'commit', ''), p.commit),
@@ -4543,7 +4653,9 @@ begin
             'pr:' || pt.repo, nullif(lk ->> 'pr', ''), 'commit:' || pt.repo, nullif(lk ->> 'commit', ''),
             'pr', case when pt.repo = t.repos[1] then nullif(lk ->> 'pr', '') end,
             'commit', case when pt.repo = t.repos[1] then nullif(lk ->> 'commit', '') end));
-    perform cb._parts_sync(tid, pt.repo || ': ' || trim(summary), jsonb_build_object('links', lk, 'repo', pt.repo));
+    perform cb._parts_sync(tid, pt.repo || ': ' || trim(summary),
+      jsonb_build_object('links', lk, 'repo', pt.repo, 'pass', true, 'pass_stage', pt.stage)
+      || case when rep is not null then jsonb_build_object('report', rep) else '{}'::jsonb end);
     select x.stage into nxt from cb.tasks x where x.id = tid;
     return nxt;
   end if;
@@ -4583,9 +4695,12 @@ begin
       raise exception 'you built it: another qa session checks it';
     end if;
   end if;
+  rep := cb._check_pass_report(a, report);
   nxt := case t.stage when 'design' then 'approval' when 'build' then 'review' when 'review' then 'merge' when 'merge' then 'qa' else 'done' end;
   hold := case when nxt = 'done' then a end;
-  perform cb._stage_move(tid, nxt, hold, trim(summary), extra || jsonb_build_object('links', lk));
+  perform cb._stage_move(tid, nxt, hold, trim(summary),
+    extra || jsonb_build_object('links', lk, 'pass', true, 'pass_stage', t.stage)
+    || case when rep is not null then jsonb_build_object('report', rep) else '{}'::jsonb end);
   if nxt = 'approval' then
     -- #4559: exempt from the disabled-project ask rule, and only this call (the setting is cleared right after)
     perform set_config('cb.ask_internal', 'on', true);
@@ -5182,7 +5297,16 @@ begin
     select 14, t.priority = 'P0', t.id, format('#%s %s', t.id, cb._parts_words(t.id))
       from cb.tasks t
      where t.project = p and t.stage in ('build', 'review') and t.status not in ('done', 'cancelled')
-       and exists (select 1 from cb.task_parts tp where tp.task_id = t.id))
+       and exists (select 1 from cb.task_parts tp where tp.task_id = t.id)
+    union all
+    -- 15: structured pass report counts since the last digest (#4355)
+    select 15, false, 0::bigint,
+           format('passes: %s with report, %s without',
+                  count(*) filter (where e.data ? 'report'),
+                  count(*) filter (where not (e.data ? 'report')))
+      from cb.events e
+     where e.project = p and e.at > since and e.data ? 'pass'
+    having count(*) > 0)
   -- at most 5 lines per group (the last says +N more), then 19 lines in all with a closing "+N more" line: no group buries another
   , capped as (
     select x.grp, x.p0, x.id,
@@ -5370,6 +5494,7 @@ begin
         -- a parts card (#3703): the part this actor holds, and every part in words
         'part', case when hp.repo is not null then jsonb_build_object('repo', hp.repo, 'stage', hp.stage, 'pr', hp.pr) end,
         'parts', cb._parts_words(t.id),
+        'pass_report', cb._pass_report_for(t.id, hp.repo),
         'notes', coalesce((select jsonb_agg(jsonb_build_object('at', n.at, 'actor', n.actor, 'summary', n.summary) order by n.id desc)
                              from (select e.id, e.at, e.actor, e.summary from cb.events e
                                     where e.task_id = t.id and (e.kind in ('note', 'done') or e.data ? 'stage') and e.summary <> ''
@@ -7780,11 +7905,12 @@ create function cb.task_row(id bigint) returns setof cb.tasks language sql stabl
   select t.* from cb.tasks t where t.id = task_row.id
 $$;
 
--- cb show: the stage in words (#4512, with the project's pipeline on) and a parts card's parts (#3703)
-create function cb.task_words(id bigint) returns table(stage_words text, parts text) language sql stable as $$
+-- cb show: the stage in words (#4512, with the project's pipeline on), a parts card's parts (#3703), and the latest pass report (#4355)
+create function cb.task_words(id bigint) returns table(stage_words text, parts text, pass_report jsonb) language sql stable as $$
   select (select case when cb._pipeline(t.project) and t.stage is not null then cb._stage_words(t.stage) end
             from cb.tasks t where t.id = task_words.id),
-         cb._parts_words(task_words.id)
+         cb._parts_words(task_words.id),
+         cb._pass_report_for(task_words.id)
 $$;
 
 -- newest first; lim null: every one
