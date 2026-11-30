@@ -3103,6 +3103,9 @@ begin
     -- tasks with a PR, open or touched this week: the CLI asks GitHub about these
     'prs', coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'title', t.title, 'status', t.status, 'assignee', t.assignee, 'labels', t.labels,
         'pr', t.links ->> 'pr', 'commit', t.links ->> 'commit', 'done_at', t.done_at,
+        -- #5127: a disposition belongs to this exact PR, never to the next PR linked to the card.
+        'pr_closed', coalesce(t.links ->> 'pr_closed' = t.links ->> 'pr', false),
+        'pr_part', coalesce(t.links ->> 'pr_part' = t.links ->> 'pr', false),
         'stage', case when cb._pipeline(t.project) then t.stage end, 'finish', case when cb._pipeline(t.project) and t.stage is not null then cb._finish_line(t) end,
         'review', cb._is_review(t.labels, t.title), 'reviewed', cb._has_reviewer(t),
         'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO', 'verdict', v.summary)
