@@ -2223,6 +2223,11 @@ test('long commands stay fast', () => {
     ['#4669, 200 KB of env -S words, as a builder', asBuilder(kb200('env -S x '))],
     ['#4669, 200 KB of sudo words, as a builder', asBuilder(kb200('sudo '))],
     // #4844: each command string is read once more by the env walk
+    ['#5116, 200 KB of watch strings that run env, as a builder', asBuilder(kb200("watch 'env A=1 ls'; "))],
+    ['#5116, 200 KB of different strings after one watch, as a builder', asBuilder('watch ' + Array.from({ length: 15000 }, (_, i) => `'ls ${i}'`).join(' '))],
+    ['#5116, 200 KB of script -c strings, as a builder', asBuilder(kb200("script -qc 'env A=1 ls' x; "))],
+    ['#5116, 200 KB of flock -c words in one command, as a builder', asBuilder('flock x ' + kb200("-c 'echo a b' "))],
+    ['#5116, 200 KB of backticks around env, as a builder', asBuilder(kb200('echo `env A=1 ls`; '))],
     ['#4844, 200 KB of bash -c strings that run env, as a builder', asBuilder(kb200("bash -c 'env A=1 ls'; "))],
     ['#4844, one -c string of 200 KB of env -S words, as a builder', asBuilder("bash -c '" + kb200('env -S x ') + "'")],
     ['#4844, 200 KB of find -exec sh -c strings in one command, as a builder', asBuilder('find . ' + kb200("-exec sh -c 'env A=1 ls' x "))],
@@ -3500,6 +3505,8 @@ test('#5116: a seat-variable change inside backticks, or in what script -c, watc
     `grep -n 'x=${BQ}env -i${BQ}' notes.md`, `cb log 1 'the ${BQ}env -i${BQ} form is refused'`, `python3 - <<'EOF'\nprint("${BQ}env -i${BQ}")\nEOF`,
     "watch -n 5 'git status'", 'watch -n 5 cb jobs', "watch 'env | grep CB_'", "watch 'grep -c env notes.md'", "watch 'echo $CB_ROLE'",
     "script -qc 'pnpm test' /dev/null", 'script -q /tmp/typescript', "script -c 'env FOO=1 ls' log", "flock /tmp/l -c 'echo hi'", 'pnpm run watch', 'cb log 1 "watch and script -c are judged"',
+    // a package script named watch or script is not the program
+    'pnpm run watch -- --grep "git commit"', 'npm run script -- -c "git push is text"', 'yarn watch --filter "git commit"',
   ];
   for (const role of ['builder', 'reviewer', 'lead']) {
     const ask = (command: string) => evaluate({ tool: 'shell', command, role }) as { allow: boolean; reason?: string };
