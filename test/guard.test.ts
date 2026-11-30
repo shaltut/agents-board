@@ -3681,3 +3681,18 @@ test('#4844: env clearing the environment inside a command string is judged as t
       ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`)], [], role);
   }
 });
+
+// #4921 review: past the reader's own limits (300 characters of a call, 16 held names) a secret read is refused, not allowed
+test('#4921: an inline script that passes the reader\'s limits and names a secret file is refused', () => {
+  const pad = 'a'.repeat(310);
+  const rows = [
+    `node -e "require('fs').readFileSync(('${pad}', '.env'))"`, `python3 -c "open(('${pad}', '.env')[1])"`,
+    `python3 -c "from pathlib import Path; Path('${pad}', '.env').read_text()"`, `python3 -c "import shutil; shutil.copy(('${pad}', '.env'), 'x')"`,
+    `node -e "${Array.from({ length: 17 }, (_, i) => `const k${i}='x.pem';`).join('')} require('fs').readFileSync(k16)"`,
+    `python3 -c "${Array.from({ length: 17 }, (_, i) => `k${i}='x.pem'`).join('; ')}; open(k16)"`,
+  ];
+  for (const command of rows) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, false, command.slice(0, 80));
+  // a long call that names no secret file stays allowed
+  const plain = [`node -e "require('fs').readFileSync(('${pad}', 'notes.md'))"`, `python3 -c "${Array.from({ length: 17 }, (_, i) => `k${i}='x.txt'`).join('; ')}; open(k16)"`];
+  for (const command of plain) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, command.slice(0, 80));
+});

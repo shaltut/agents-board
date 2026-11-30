@@ -1895,7 +1895,8 @@ const ENV_FILE = /--env-file(?:-if-exists)?(?:=|[ \t]+)[^\s;&|]*/g;
 // the call's arguments from its (, to its ) or the cap; first: to the first comma of its own
 function argumentsAt(code, at, first) {
   let depth = 0, quote = '', i = at;
-  for (const end = Math.min(code.length, at + SCRIPT_ARGS); i < end; i++) {
+  const end = Math.min(code.length, at + SCRIPT_ARGS);
+  for (; i < end; i++) {
     const c = code[i];
     if (quote) { if (c === quote) quote = ''; }
     else if (c === '"' || c === "'" || c === '\x60') quote = c;
@@ -1903,18 +1904,20 @@ function argumentsAt(code, at, first) {
     else if ((c === ')' || c === ']' || c === '}') && --depth <= 0) break;
     else if (first && c === ',' && depth === 1) break;
   }
-  return code.slice(at, i + 1);
+  // #4921 review: the cap ended it, so the rest of the call was not read
+  return { text: code.slice(at, i + 1), cut: i >= end && end < code.length };
 }
 // what a method is called on: names, dots and whole bracket pairs back from its dot
 function receiverAt(code, dot) {
   let depth = 0, i = dot - 1;
-  for (const stop = Math.max(0, dot - SCRIPT_ARGS); i >= stop; i--) {
+  const stop = Math.max(0, dot - SCRIPT_ARGS);
+  for (; i >= stop; i--) {
     const c = code[i];
     if (c === ')' || c === ']') depth++;
     else if (c === '(' || c === '[') { if (!depth) break; depth--; }
     else if (!depth && !/[\w.$]/.test(c)) break;
   }
-  return code.slice(i + 1, dot);
+  return { text: code.slice(i + 1, dot), cut: i < stop && stop > 0 };
 }
 // the rule a text's quoted names fall under, each alone and put together as a path join does
 function quotedSecret(text) {
@@ -1938,10 +1941,11 @@ function* readsIn(statement) {
     const name = m[0], after = m.index + name.length;
     const method = statement[m.index - 1] === '.';
     const paren = /^[ \t]*\(/.exec(statement.slice(after, after + 8));
-    const args = paren ? argumentsAt(statement, after + paren[0].length - 1, COPIES.test(name))
-      : /^(?:open|File\.|IO\.)/.test(name) && NO_PARENS.test(statement.slice(after, after + 80)) ? statement.slice(after, after + SCRIPT_ARGS) : null;
-    if (args === null || (name.startsWith('open') && WRITE_ONLY.test(args))) continue;
-    yield [method && /^(?:open$|read_)/.test(name) ? receiverAt(statement, m.index - 1) : null, args];
+    const found = paren ? argumentsAt(statement, after + paren[0].length - 1, COPIES.test(name))
+      : /^(?:open|File\.|IO\.)/.test(name) && NO_PARENS.test(statement.slice(after, after + 80)) ? { text: statement.slice(after, after + SCRIPT_ARGS), cut: statement.length > after + SCRIPT_ARGS } : null;
+    if (found === null || (name.startsWith('open') && WRITE_ONLY.test(found.text))) continue;
+    const receiver = method && /^(?:open$|read_)/.test(name) ? receiverAt(statement, m.index - 1) : null;
+    yield [receiver?.text ?? null, found.text, found.cut || !!receiver?.cut];
   }
 }
 function codeSecretOne(command) {
@@ -1953,16 +1957,19 @@ function codeSecretOne(command) {
   const names = new Set();
   for (const statement of marked.split('\n')) {
     if (!statement.startsWith(CODE_MARK)) continue;
-    for (const [receiver, args] of readsIn(statement)) {
+    for (const [receiver, args, cut] of readsIn(statement)) {
       const why = quotedSecret(args) ?? (receiver && quotedSecret(receiver));
       if (why) return why;
+      // past the stretch read, a secret name may lie unread: the command already names one, so refuse
+      if (cut) return SECRET;
       const bare = `${receiver ?? ''} ${args}`;
       argv ||= ARGV.test(bare);
       const kept = held?.pattern.exec(bare.replace(LITERAL, ' '));
       if (kept) return held.why.get(kept[0]);
     }
-    const set = names.size < SCRIPT_NAMES && KEPT_PATH.exec(statement);
+    const set = KEPT_PATH.exec(statement);
     const why = set && quotedSecret(statement);
+    if (why && names.size >= SCRIPT_NAMES && !names.has(set[1])) return SECRET; // one more name than are held
     if (why && !names.has(set[1])) {
       names.add(set[1]);
       held = { pattern: new RegExp(String.raw`(?<![\w.])(?:${[...names].join('|')})(?!\w)`), why: new Map([...(held?.why ?? []), [set[1], why]]) };
