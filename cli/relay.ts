@@ -662,14 +662,7 @@ log(`relay ${VERSION} up for ${PANE}@${M}${own.api ? ', on the worker API' : ''}
 orphans = readCopies(HELD, Date.now());
 sweepHeld(tmpdir(), Date.now()); // review 106 L2: other panes' files too old to push
 if (orphans.length) log(`found ${copyCount(orphans)} held notices from the last relay in this pane`);
-await check();
-// this session's cb calls run on this connection (bridge.ts): no connect of their own
-const unbridge = leaving || lockPid() !== process.pid ? async () => {} : await serveBridge(own.forward, key, own.url, log, {
-  binding: heldBinding,
-  served: (fn) => { if (fn === 'iam') { forget(); check(); } },
-}).catch((e) => { log(`bridge failed: ${e?.message}`); return async () => {}; });
-for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => { log(`stopped by ${s}; exiting`); unbridge().finally(() => process.exit(0)); setTimeout(() => process.exit(0), 500); });
-setInterval(check, 30_000); // safety net if a notify is missed while reconnecting
+let unbridge = async () => {};
 // Board updates reach running sessions: when this code changes (and has settled), hand over to a fresh relay.
 const version = () => CODE.map((f) => { try { return statSync(f).mtimeMs; } catch { return 0; } });
 const born = version().join();
@@ -755,3 +748,12 @@ async function watchdog() {
   } finally { ticking = false; }
 }
 setInterval(watchdog, 2000);
+// #5190: register safety polling before the initial receipt recovery, which may itself need a full retry budget.
+await check();
+// this session's cb calls run on this connection (bridge.ts): no connect of their own
+unbridge = leaving || lockPid() !== process.pid ? async () => {} : await serveBridge(own.forward, key, own.url, log, {
+  binding: heldBinding,
+  served: (fn) => { if (fn === 'iam') { forget(); check(); } },
+}).catch((e) => { log(`bridge failed: ${e?.message}`); return async () => {}; });
+for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => { log(`stopped by ${s}; exiting`); unbridge().finally(() => process.exit(0)); setTimeout(() => process.exit(0), 500); });
+setInterval(check, 30_000); // safety net if a notify is missed while reconnecting
