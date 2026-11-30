@@ -5604,8 +5604,46 @@ const PS_BAD_MEMBER = /\.(?:invoke|invokereturnasis|invokewithcontext|getnewclos
 // variables PowerShell itself reads (default parameter values, the profile, preferences, ...)
 const PS_TARGET = /^\$(?:(?:script|local|private|global):)?(?!(?:psdefaultparametervalues|executioncontext|profile|home|host|pshome|pwd|pid|input|args|null|true|false|error|psscriptroot|pscommandpath|myinvocation|shellid|psmodulepath|psversiontable|psboundparameters|psitem|this|foreach|switch|matches|lastexitcode|stacktrace|event|sender|eventargs|eventsubscriber|consolefilename|maximumhistorycount|ofs|nestedpromptlevel|pssessionoption|psemailserver|psculture|psuiculture|pscmdletbinding)$|\w*preference$)[A-Za-z_]\w*$/i;
 // what a PowerShell statement runs by name or through a string: a variable among its words keeps it refused (iex ($x) too)
-const PS_RUNNERS = new Set(['iex', 'invoke-expression', 'start-process', 'saps', 'start', 'invoke-command', 'icm']);
-const PS_VAR_ARG = /^\(*\$(?:\w+:)?[\w{]/;
+const PS_RUNNERS = new Set(['iex', 'invoke-expression', 'start-process', 'saps', 'start', 'invoke-command', 'icm', 'invoke-item', 'ii']);
+// the parameters that name what a runner runs (-FilePath:$x too), and the options that take a word that is not the program
+const PS_PROGRAM_PARAM = /^-(?:filepath|command|scriptblock|path|literalpath|file)(?::([^]*))?$/i;
+const PS_OTHER_VALUE = /^-(?:argumentlist|workingdirectory|redirectstandard(?:output|error|input)|verb|windowstyle|credential|environment|computername|session|args|inputobject)$/i;
+const PS_COMPARE = /^-(?:[ci]?(?:eq|ne|like|notlike|match|notmatch|gt|lt|ge|le|contains|notcontains|in|notin|replace|split)|is|isnot|as|and|or|xor|not)$/i;
+// a word the shell fills in or splats: $x, ($x), "$x/y", @x. A single-quoted word is literal
+const filledProgram = (raw) => !!raw && raw[0] !== "'" && (raw[0] === '@' || raw.includes('$'));
+// what a runner is given to run: -FilePath/-Command/... (also with a colon), else its first positional word. The words of
+// another option (-ArgumentList x) and a switch are not it: Start-Process explorer.exe "$HOME/x" runs explorer.exe
+function runnerProgram(raw) {
+  for (let i = 0; i < raw.length; i++) {
+    const a = raw[i], m = PS_PROGRAM_PARAM.exec(a);
+    if (m) return m[1] ? m[1] : raw[i + 1];
+    if (a[0] === '-' && a.length > 1 && !/^-\d/.test(a)) { if (PS_OTHER_VALUE.test(a)) i++; continue; }
+    return a;
+  }
+  return undefined;
+}
+// a call operator that takes a bracket or a splat (& (gcm $x), . ($x), & @x): what runs is worked out from a value
+const PS_CALL_BRACKET = /(?:^|[;|{(=])[ \t]*[&.][ \t]*[(@]/;
+// the commands a bracket may hold a variable for without making it code: readers and joiners of paths, string methods and
+// the .NET types that only handle files, paths, strings and numbers. Any other command ahead of a variable in a bracket
+// (ForEach-Object ([scriptblock]::Create($x)), Set-Alias g ($x), .AddScript($x), .Invoke) is refused
+const PS_SAFE_CMDS = new Set(['get-content', 'gc', 'cat', 'type', 'test-path', 'join-path', 'split-path', 'resolve-path', 'select-string', 'sls',
+  'get-item', 'gi', 'get-childitem', 'gci', 'ls', 'dir', 'get-filehash', 'write-output', 'echo', 'write-host', 'out-file', 'set-content', 'add-content',
+  'measure-object', 'get-date', 'convert-path', 'select-object', 'sort-object', 'write-error', 'write-warning', 'copy-item', 'cp', 'copy', 'move-item',
+  'mv', 'move', 'remove-item', 'rm', 'del', 'get-location', 'set-location', 'cd']);
+const PS_ALIAS_RUNS = new Set(['sal', 'nal', 'si', 'set', 'sv', 'nv', 'sp', 'ni', 'ipmo', 'ndr', 'sajb', 'spps', 'oh', 'cvpa', 'gcm', 'foreach', 'where', 'sc']);
+const PS_SAFE_TYPE = /^\[(?:system\.)?(?:io\.(?:file|path|directory)|string|math|regex|convert|datetime|guid|environment)\]::\w+$/i;
+const PS_SAFE_METHOD = /^(?:\$[\w:]+)?\.(?:replace|trim|trimstart|trimend|split|substring|contains|startswith|endswith|indexof|lastindexof|tolower|toupper|tostring|padleft|padright|insert|remove|equals|join|format|add|containskey|gettype|getfullpath|normalize)$/i;
+function psSafeHead(raw) {
+  const w = raw.replace(/,$/, '');
+  if (w[0] === '[') return PS_SAFE_TYPE.test(w);
+  if (w[0] === '$' || w[0] === '.') return PS_VARWORD.test(w) ? !PS_BAD_MEMBER.test(w) : PS_SAFE_METHOD.test(w);
+  if (w[0] === '"' || w[0] === "'" || /^[\d-]/.test(w)) return true;
+  const name = cmdName(w);
+  if (PS_RUNNERS.has(name) || RUNS_INPUT.has(name) || PYTHON.test(name) || PS_ALIAS_RUNS.has(name)) return false;
+  if (name.includes('-')) return PS_SAFE_CMDS.has(name);
+  return !name.includes('::') && !name.includes('.');
+}
 // the words of an assignment ($x = ..., $x=..., $x += ...) split into what runs after the target, or null
 function psAssignment(w, i) { // w: the raw words, quotes kept
   const first = w[i];
@@ -5678,13 +5716,21 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
         const as = psAssignment(p.raw, at.i);
         if (as) {
           const raw0 = as.rest[0];
-          // nothing after it, another variable, a quoted string, a number: a value ($p = "$HOME/x"); a $( ) inside a
-          // string is judged as its own command (p.inner)
-          if (raw0 === undefined || (PS_VARWORD.test(raw0) && !PS_BAD_MEMBER.test(raw0)) || /^["']|^\d+(?:\.\d+)?$/.test(raw0)) continue;
+          // nothing after it, or one value (a variable, a quoted string, a number) with only operators and more values
+          // after it ($p = "$HOME/x", $n = $a + 1): a value. $x = $y = python is not: the second = runs python. A $( )
+          // inside a string is judged as its own command (p.inner)
+          const isValue = (x) => (PS_VARWORD.test(x) && !PS_BAD_MEMBER.test(x)) || /^["']|^\d+(?:\.\d+)?$/.test(x);
+          const isOp = (x) => /^(?:[-+*/%]|-(?:f|join|split|replace|creplace|and|or|xor|band|bor|shl|shr|as|is))$/i.test(x);
+          if (raw0 === undefined || (isValue(raw0) && as.rest.slice(1).every((x) => isValue(x) || isOp(x)))) continue;
           word = unquote(raw0); name = cmdName(raw0); args = dropRedirects(as.rest.slice(1).map(unquote));
         } else if (PS_VARWORD.test(word) && psValueUse(p, at.i, pieces, k, segs, text, joined, n)) continue;
-        // iex $x, Start-Process $x: the program is the variable's value, which the guard cannot read
-        if (PS_RUNNERS.has(name)) { const a = args.find((x) => PS_VAR_ARG.test(x)); if (a) return `a command named by a variable (${a.slice(0, 40)}), which the guard cannot read: name the program`; }
+        else if (/^\$(?:_|psitem)(?:\.\w+)*$/i.test(word) && !PS_BAD_MEMBER.test(word)
+          && (word.includes('.') || PS_COMPARE.test(p.w[at.i + 1] ?? '') || /^[ \t]*\}/.test(text.slice(segs[k].end, segs[k].end + 40)))) continue;
+        // iex $x, Start-Process $x, ii $x, & (gcm $x), iex @x: what runs is the variable's value, which the guard cannot read.
+        // Only the program is judged: Start-Process explorer.exe "$HOME/x" runs explorer.exe
+        const program = PS_RUNNERS.has(name) ? runnerProgram(dropRedirects(p.raw.slice(at.i + 1))) : undefined;
+        if (filledProgram(program)) return `a command named by a variable (${program.slice(0, 40)}), which the guard cannot read: name the program`;
+        if (PS_CALL_BRACKET.test(segs[k].s) && segs[k].s.includes('$')) return 'a command named by a variable (a call operator on a bracket that holds one), which the guard cannot read: name the program';
       }
       if (/[$`]/.test(word)) {
         // B1: $X read through a literal assignment in the command; any other variable or expansion is unreadable
@@ -5711,14 +5757,24 @@ function psValueUse(p, i, pieces, k, segs, text, joined, n) {
   const before = text.slice(0, segs[k].start);
   if (/&[ \t\r\n]*$/.test(before)) return false;
   if (p === pieces[k][0]) {
-    return pieces[k].length === 1 && p.w.length === i + 1 && !p.w[i].endsWith(',') && !joined[k] && k + 1 < n && PS_APART.test(k ? text.slice(segs[k - 1].end, segs[k].start) : '')
-      && text.slice(segs[k].end, segs[k + 1].start) === '|';
+    if (!(pieces[k].length === 1 && p.w.length === i + 1 && !p.w[i].endsWith(',') && !joined[k] && k + 1 < n && PS_APART.test(k ? text.slice(segs[k - 1].end, segs[k].start) : '')
+      && text.slice(segs[k].end, segs[k + 1].start) === '|')) return false;
+    // a value, unless a later stage of the pipeline runs what it is given ($x | iex, $x | pwsh, $x | python)
+    for (let j = k + 1; j < n && (j === k + 1 || joined[j]); j++) {
+      if (pieces[j].some((pc) => pc.w.some((x) => { const c = cmdName(x); return PS_RUNNERS.has(c) || RUNS_INPUT.has(c) || PYTHON.test(c) || x === '&' || x === '.'; }))) return false;
+    }
+    return true;
   }
   if (p.after !== '(' || !p.w.slice(i).every((x, j) => PS_VARWORD.test(x) || /^["']/.test(p.raw[i + j]) || /^\d+(?:\.\d+)?,?$/.test(x))) return false;
-  const head = pieces[k][0], h = commandAt(head);
-  if (h.i < 0 || h.shell) return false;
-  const hn = cmdName(head.raw[h.i]);
-  return head.w[h.i] !== '.' && !PS_RUNNERS.has(hn) && !RUNS_INPUT.has(hn) && !PYTHON.test(hn);
+  // every command of the segment ahead of it must only read, join or handle it: ([scriptblock]::Create($x)) and
+  // Set-Alias g ($x) turn a string into code
+  for (const pc of pieces[k]) {
+    if (pc === p) break;
+    const h = commandAt(pc);
+    if (h.shell) return false;
+    if (h.i >= 0 && !psSafeHead(pc.raw[h.i])) return false;
+  }
+  return true;
 }
 
 // pieces of one segment: { raw, w, inner }; inner holds the text of a double-quoted "$(...)" or "`...`" (a command too)

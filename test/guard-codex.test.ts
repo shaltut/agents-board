@@ -675,6 +675,29 @@ const PS_PROGRAMS = [
   '& ($x)', '. ($x)', '&($x)', '$a = & $x', '$a = & ($x)', '& $x | foo', "$x = 'a'; $x | & $y",
   '$a = $(& $x)',
 ];
+// PR 346 review: the bracket, pipeline and assignment forms that turn a variable into code, and the false blocks
+PS_VALUES.push(
+  // a Where-Object / ForEach-Object block over $_ (R1, PR 350), a comparison, a property
+  "$a = @('x'); $a | Where-Object { $_ -match 'x' }", "git diff --word-diff | Where-Object { $_.Length -gt 3 }", "1..3 | ForEach-Object { $_ }",
+  "Get-ChildItem | ForEach-Object { $_.Name }", "$a | % { $PSItem.Name }", "$x -eq 1", "$n = 1; $n -gt 0",
+  // only the program of Start-Process is judged
+  'Start-Process explorer.exe "$HOME\Downloads\x"', "Start-Process -FilePath explorer.exe -ArgumentList $x", 'Start-Process notepad $f', 'saps code "$HOME\x"',
+  "$n = $a + 1", "$p = 'a' + $b", '$s = "x" -f $y', "$x = $y.Trim()", "$f = 'a'; Get-Content ($f) | Select-Object -First 2",
+  "[IO.File]::WriteAllText($f, $t)", "$t = [IO.File]::ReadAllText($f).Replace($a, $b)", "git commit -F ($f)", "gh pr create --body-file ($b)",
+);
+PS_PROGRAMS.push(
+  // a value only when nothing later runs it
+  "$x = 'python'; $x | iex", "$x | Invoke-Expression", "$x | iex | Out-Null", "$x | pwsh -c -", "$x | python", "$x | node", "$x | & $y", "$x | foo | iex",
+  // the = of a chain runs the rest
+  '$x = $y = python', '$x = $y = bash', '$x = $y = & $z', '$x = $y = iex $z',
+  // a bracketed variable that becomes code
+  '1 | ForEach-Object ([scriptblock]::Create($x))', '[scriptblock]::Create($x).Invoke()', '[powershell]::Create().AddScript($x).Invoke()',
+  "Set-Alias g ($x); g", "Set-Item function:g ([scriptblock]::Create($x)); g", 'sal g ($x)', '$ExecutionContext.InvokeCommand.InvokeScript($x)',
+  '[Diagnostics.Process]::Start($x)', 'Invoke-Command ($x)', 'foreach ($x)', '$sb.Invoke($x)',
+  // call operators and runners on a bracket, a splat or the colon form
+  '& (gcm $x)', '. (gcm $x)', '$a = & (gcm $x)', 'Start-Process -FilePath:$x', 'Invoke-Expression -Command:$x', 'iex @x', '& @x', 'ii $x', 'Invoke-Item $x',
+  'Start-Process "$x"', 'Start-Process "$HOME\x.exe"', 'Start-Process -FilePath "$x" -ArgumentList y', 'Start-Process -Wait $x', 'iex "$x"',
+);
 const PS_RUNNERS = [
   'iex $x', 'iex ($x)', 'Invoke-Expression $x', 'Invoke-Expression ($x)', 'Start-Process $x', 'Start-Process ($x)', 'Start-Process -FilePath $x',
   'saps $x', "$a = 'ls'; iex $a", 'pwsh -c ($x)', 'powershell -Command ($x)', 'node ($x)', 'bash -c ($x)', '$a = iex $x',
