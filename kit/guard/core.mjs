@@ -19,7 +19,8 @@ const QUOTED = String.raw`"(?:\\.|[^"\\])*"|'[^']*'`;
 // place and closes nowhere either. `at` is the pattern, sticky; `body` reads what its double quotes may hold.
 const QUOTED_AT = new RegExp(QUOTED, 'y');
 const DQ_BODY = /(?:\\.|[^"\\])*/y;
-function replaceQuoted(text, fn, at = QUOTED_AT, body = DQ_BODY) {
+// withIndex: fn also gets where the quoted text starts and the whole text (fn(hit, index, text))
+function replaceQuoted(text, fn, at = QUOTED_AT, body = DQ_BODY, withIndex = false) {
   const starts = /["'{]/g;
   let out = '', done = 0, dead = 0;
   for (let m; (m = starts.exec(text));) {
@@ -28,7 +29,7 @@ function replaceQuoted(text, fn, at = QUOTED_AT, body = DQ_BODY) {
     at.lastIndex = i;
     const hit = at.exec(text);
     if (hit) {
-      out += text.slice(done, i) + fn(...hit);
+      out += text.slice(done, i) + (withIndex ? fn(hit[0], i, text) : fn(...hit));
       starts.lastIndex = done = i + hit[0].length;
     } else if (text[i] === '"') {
       body.lastIndex = i + 1;
@@ -1088,9 +1089,7 @@ const ALIAS_KEY = /^(?:alias|include|includeif)\./i;
 const CONFIG_NULL = /^(?:\/dev\/null|nul|\$null)$/i;
 const RO_GIT_WRITES = new Set(['commit', 'commit-tree', 'update-ref', 'mktree', 'mktag', 'write-tree', 'fast-import']);
 const ALIASES = 'an alias renames a git subcommand past the commit, push and merge rules: run git with the subcommand\'s own name';
-const HOOKS_KEY = /^core\.hookspath$/i;
 const CONFIG_READ = /^(?:--get(?:-all|-regexp|-urlmatch)?|--unset(?:-all)?|--list|-l)$/;
-const HOOKS_PATH = 'git config writing core.hooksPath has every later git call in the repository run hooks from that folder: leave it as it is; a repository that needs it: cb ask';
 // an assignment before git that sets an alias or include for the call: GIT_CONFIG_KEY_<n> or GIT_CONFIG_PARAMETERS naming
 // one, or GIT_CONFIG / _GLOBAL / _SYSTEM pointing at a config file (other than the null device), which can hold one
 function configEnvAlias(x) {
@@ -1120,7 +1119,6 @@ function gitHides(w, i, j, role, text) {
     if (pos.some((x, k) => ALIAS_KEY.test(x) && pos[k + 1] !== undefined)) return `git config writing an alias or include: ${ALIASES}`;
     // #5111: core.hooksPath has every later git call run its hooks from the folder named (a read or a removal may name it)
     const reading = args.some((x) => CONFIG_READ.test(x)) || /^(?:get|list|unset)$/.test(pos[0] ?? '');
-    if (!reading && pos.some((x, k) => HOOKS_KEY.test(x) && pos[k + 1] !== undefined)) return HOOKS_PATH;
   }
   if (sub === 'send-pack' || sub === 'http-push') return `git ${sub} pushes past the branch rules: push with git push, ${NAME_IT}`;
   // #4661 S1: a subcommand the shell fills in can be push (S=push; git $S origin $B), for every role
@@ -1440,7 +1438,7 @@ const PATH_LEAD = String.raw`(?:^|[\s\x22\x27=:(\\/~<>])`;
 const PATH_END = String.raw`(?=[\s\x22\x27;&|)<>\x60]|(?<!\\)\\+[\x22\x27]|$)`;
 const GIT_PIECE = String.raw`(?:(?:worktrees|modules)[\\/]+[^\s\x22\x27;&|)>\\/]+[\\/]+)?(?:(?:config(?:\.worktree)?|hooks)` + PATH_END + String.raw`|hooks(?=[\\/]))`;
 const GIT_DIR_VALUE = String.raw`(?:\$\{?(?:env:)?|[%!])GIT_(?:COMMON_)?DIR(?!\w)(?:[:+?=#%-][^}\s\x22\x27]{0,100})?[}%!]?[\x22\x27]?[\\/]+`;
-const GIT_DIR_ASKED = String.raw`rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+){0,4}(?:--git-path[ \t]+(?:config|hooks)(?![\w.-])|--(?:absolute-git-dir|git-common-dir|git-dir)[ \t]*[)\x60][\x22\x27]?[\\/]+` + GIT_PIECE + ')';
+const GIT_DIR_ASKED = String.raw`rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+){0,4}(?:--git-path[ \t]+(?:config|hooks)(?![\w.-])|--(?:absolute-git-dir|git-common-dir|git-dir)[ \t]*[)\x60](?:[\x22\x27]?[\\/]+|[ \t]+(?:-ChildPath[ \t]+)?[\x22\x27]?|[ \t]*\+[ \t]*[\x22\x27]?[\\/]*)` + GIT_PIECE + ')';
 const GIT_CONFIG_FILE = new RegExp(PATH_LEAD + String.raw`(?:(?:\.git\.*|git~\d)[\\/]+` + GIT_PIECE + String.raw`|(?:\.gitconfig|\.config[\\/]+git[\\/]+config|gitconfig)` + PATH_END + ')|' + GIT_DIR_VALUE + GIT_PIECE + '|' + GIT_DIR_ASKED, 'i');
 const GIT_CONFIG_WRITE = 'a write to a git config file (.git/config, ~/.gitconfig and the like), a hooks folder (.git/hooks) or a .git file can add an alias or include that renames a git subcommand past the commit, push and merge rules, or run code in a later git call: change a setting with git config (never alias.*, include.* or core.hooksPath); one that needs the file itself: cb ask';
 // (config, hooks or .git with quote pairs or backslashes inside, as unhide reads it; one cheap test, not an unhide pass
@@ -1482,7 +1480,7 @@ function gitConfigFileWrite(raw) {
 }
 function gitConfigFileWriteOne(command, statements = false) {
   if (!GIT_FILE_HINT.test(command)) return null;
-  const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '> ').replace(BOTH_TO, '> ');
+  const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '> ').replace(BOTH_TO, '> ').replace(GIT_DIR_PIPED, '$1');
   // the fence's spellings of a path: quote pairs and a backslash inside a word, ./ and seg/../ folded (.git/con""fig)
   const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f));
   const target = (t) => named(t) || namesDotGit(t);
@@ -4112,11 +4110,19 @@ const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw);
 // word together: a quoted word with no blank in it, and, in any quoted string, a piece of a path that /.. takes out
 // again. Linear: each run is read from its one start
 const BARE_QUOTED = /(?<=[\x22\x27])[^\x22\x27\s]+(?=[\x22\x27])/g;
-const GONE_PIECE = /(?<=[\\/\x22\x27])[^\\/\x22\x27\r\n]+(?=[\\/]+\.\.[\\/])/g;
+// (PR 324 review: a blank or a newline in the word too, a quoted word that a /.. walk follows as its own, and the pipeline
+// inside the $( ) or backticks that ask git for its folder, which would cut the segment there)
+const HELD_PIECE_SEP = /[;&|<>\r\n]/g;
+const HELD_SEP = /[;&|<>\s]/g;
+const GONE_PIECE = /(?<=[\\/\x22\x27])[^\\/\x22\x27]+(?=[\\/]+\.\.[\\/])/g;
+const WALKS_ON = /^[\\/]+\.\.[\\/]/;
+const GIT_DIR_PIPED = /(rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+){0,4}--(?:absolute-git-dir|git-common-dir|git-dir))[ \t]*\|[^)\x60]{0,100}(?=[)\x60])/g;
 const heldPiece = (s) => s.replace(/[;&|]/g, '_');
+const heldWord = (s, i, all) => (WALKS_ON.test(all.slice(i + s.length, i + s.length + 4)) ? s.replace(HELD_SEP, '_') : s.includes('..') ? s.replace(GONE_PIECE, (x) => x.replace(HELD_PIECE_SEP, '_')) : s);
 const heldViews = (text) => {
-  const held = replaceQuoted(text.replace(BARE_QUOTED, heldPiece), (s) => (s.includes('..') ? s.replace(GONE_PIECE, heldPiece) : s));
-  return held === text ? [text] : [text, held];
+  const piped = text.replace(GIT_DIR_PIPED, '$1'); // (the held reading keeps no blank in a word; this one keeps them)
+  const held = replaceQuoted(piped.replace(BARE_QUOTED, heldPiece), heldWord, QUOTED_AT, DQ_BODY, true);
+  return [...new Set([text, piped, held])];
 };
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
