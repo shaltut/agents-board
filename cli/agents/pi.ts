@@ -42,7 +42,8 @@ const runHerdr: PiRunner = (machine, args, timeout = 15_000) => new Promise<Retu
   execFile('herdr', [...(machine ? ['--machine', machine] : []), ...args], { encoding: 'utf8', timeout, windowsHide: true },
     (error, stdout, stderr) => {
       if (!error) return resolve({ status: 0, stdout, stderr });
-      if (typeof error.code === 'number') return resolve({ status: error.code, stdout, stderr });
+      // A killed child can also report a numeric exit code. It is still an uncertain submission, not a refusal.
+      if (!error.killed && typeof error.code === 'number') return resolve({ status: error.code, stdout, stderr });
       resolve({ status: null, stdout, stderr,
         // execFile's error.message may include the whole argv (the prompt). Keep only the system code or signal.
         error: error.killed ? Object.assign(new Error('herdr timed out'), { code: 'ETIMEDOUT' })
