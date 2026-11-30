@@ -67,11 +67,21 @@ export function createPiAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): Ag
       };
     },
 
-    // herdr types the text and submits it; any failure throws so the relay keeps the message and retries.
+    // #5158: a plain prompt confirms only the write. Wait briefly for working/blocked, not the end of a turn (a busy
+    // seat takes a steer). A stall/timeout may have left text in the editor: report it without a second paste.
     // Message text is never logged or included in the error.
     async deliver(seat: SeatHandle, text: string) {
       if (!seat.herdrName) throw new Error('no herdr name for this pi seat');
-      const r = run(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, text], 15_000);
+      const r = run(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, text,
+        '--wait', '--until', 'working', '--until', 'blocked', '--timeout', '10000'], 15_000);
+      if (!ok(r)) {
+        const codes = [r.stderr, r.stdout].map((text) => {
+          try { return JSON.parse(text ?? '').error?.code; } catch { return text?.trim(); }
+        });
+        if (codes.includes('agent_prompt_stalled')) return { unconfirmed: 'stalled' } as const;
+        if ((r.error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT' || codes.includes('timeout'))
+          return { unconfirmed: 'timeout' } as const;
+      }
       if (!ok(r)) throw new Error(`herdr agent prompt failed (exit ${r.status}): ${String(r.error?.message ?? r.stderr ?? '').replace(/\s+/g, ' ').slice(0, 120)}`);
     },
 

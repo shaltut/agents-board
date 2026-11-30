@@ -62,6 +62,13 @@ test('cb help <topic> and cb help <command> print the detailed page; -h on a com
   assert.match(cb(['help', 'project']).out, /cb iam orch@<machine> <slug>/);
 });
 
+test('#5158: tell help explains that live is relay status and a teammate line can wait two minutes', () => {
+  const page = cb(['help', 'tell']).out;
+  assert.match(page, /live .*relay is up.*teammate.*up to 2 minutes/);
+  assert.match(page, /not.*(?:confirm|acknowledg).*agent.*(?:turn|read)/i);
+  assert.doesNotMatch(page, /delivered within seconds/);
+});
+
 test('#5127: tick help shows PR-specific markers for intentional closes and partial merges', () => {
   const r = cb(['help', 'tick']);
   assert.equal(r.code, 0, r.err);
@@ -466,6 +473,12 @@ test('#660 batch 2: memory help explains terse retirement notices and the on-dem
   assert.match(page, /Retirement notices omit the obsolete title and reason/);
   assert.match(page, /Read them on demand with cb mem show M<id>/);
   assert.match(page, /replacement id when one exists/);
+});
+
+test('#660: the relay introduction names all six installed agent adapters', () => {
+  const intro = cb(['help', 'relay']).out.split('It listens to the board')[0];
+  for (const agent of ['Claude Code', 'codex', 'opencode', 'opencode2', 'agy', 'pi'])
+    assert.match(intro, new RegExp(`\\b${agent}\\b`), `relay introduction omits ${agent}`);
 });
 
 test('#660 batch 2: iam help tells a seat to refresh its recorded folder after changing worktrees', () => {
