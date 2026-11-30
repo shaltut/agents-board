@@ -278,7 +278,8 @@ export function uncommented(text) {
       const h = ANY_HEADER.exec(text);
       if (h) { pending.push(h[2]); i = ANY_HEADER.lastIndex; continue; }
     }
-    if (c === '#' && (i === 0 || WORD_START.test(text[i - 1]))) {
+    // #4846: after a ) too: it ends a word in bash, and after a $( ) PowerShell starts a comment there
+    if (c === '#' && (i === 0 || WORD_START.test(text[i - 1]) || text[i - 1] === ')')) {
       const nl = text.indexOf('\n', i);
       comment(nl < 0 ? text.length : nl);
       continue;
@@ -291,6 +292,38 @@ export function uncommented(text) {
 }
 // the command, and where it differs the reading without its comment quotes
 const withUncommented = (text) => { const bare = uncommented(text); return bare === text ? [text] : [text, bare]; };
+// #4846: what a shell runs inside double quotes: each $( ) and backtick there, whatever stands around it (a ' is plain
+// text between double quotes, so it hides none). One pass; the bodies come back as lines of one command
+function quotedSubstitutions(text) {
+  const found = [];
+  for (let i = 0, quoted = false; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') i++;
+    else if (c === '\x22') quoted = !quoted;
+    else if (!quoted) {
+      const end = c === '\x27' ? text.indexOf('\x27', i + 1) : -1;
+      if (end >= 0) i = end;
+    } else if (c === '$' && text[i + 1] === '(') {
+      const end = pastSubstitution(text, i, '\\');
+      found.push(text.slice(i + 2, end - 1));
+      i = end - 1;
+    } else if (c === '\x60') {
+      const end = text.indexOf('\x60', i + 1);
+      if (end < 0) continue;
+      found.push(text.slice(i + 1, end));
+      i = end;
+    }
+  }
+  return found.join('\n');
+}
+// the command, and as further commands those substitutions (message text left out), and the ones quoted inside them
+const SUBSTITUTION_LEVELS = 4;
+function withSubstitutions(text) {
+  const all = [text];
+  if (!text.includes('\x22') || (!text.includes('$(') && !text.includes('\x60'))) return all;
+  for (let inner = quotedSubstitutions(stripMessages(text)); inner && all.length <= SUBSTITUTION_LEVELS; inner = quotedSubstitutions(inner)) all.push(inner);
+  return all;
+}
 
 const TEXT_WRITER = /^[ \t]*(?:cb[ \t]|cat[ \t]*>>?[ \t]*\S|git[ \t]+commit\b.*-F[ \t]+-)/;
 const SUBST_CAT = /\$\([ \t]*cat[ \t]*$/;
@@ -4890,7 +4923,8 @@ export function evaluate(req) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
         const shown = revealed(written);
         // #4777: and each again without the comments that hold a quote
-        for (const text of (shown === written ? [written] : [written, shown]).flatMap(withUncommented)) {
+        // #4846: and each substitution between double quotes as a command
+        for (const text of (shown === written ? [written] : [written, shown]).flatMap(withUncommented).flatMap(withSubstitutions)) {
           const danger = check(text);
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);

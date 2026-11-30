@@ -420,21 +420,44 @@ test('#4774: a message in a substitution in quotes is still text to every rule',
 test('#4774: a command a shell runs is never dropped as message text; real message text still is', () => {
   const missed: string[] = []; // every miss, so one failing run names them all
   const allows = (command: string) => evaluate({ tool: 'shell', command, role: 'builder' }).allow;
-  // the same text with no message command or text writer in it
-  const noMessage = (s: string) => s.replace(/\bcb log\b|\bgit commit\b|\bherdr agent prompt\b|\bcat > a\b/g, 'echo');
   for (const [name, make] of [...hiddenByMessage, ...hiddenByGluedQuote]) {
     // the line reaches the rules as written (what a rule makes of a quote in a comment is that rule's own: #4777)
     if (!stripMessages(make('unset CB_ROLE')).includes('unset CB_ROLE')) missed.push(`${name}: the line does not reach the rules`);
     if (!check(make('git reset --hard'))) missed.push(`${name}: a reset passes`);
-    if (allows(make('git push origin main'))) missed.push(`${name}: a builder may push to main`);
-    // the other rules read less inside quotes, with or without a message there: what they block without the message
-    // words, they must block with them
-    for (const c of ['git push -f origin feat/x', 'taskkill /IM node.exe', 'env -i git push origin feat/x']) {
-      if (allows(make(c)) && !allows(noMessage(make(c)))) missed.push(`${name}: the message words let "${c}" pass`);
+    // #4846: the shell runs the line, so every rule refuses it there, message words around it or not
+    for (const c of ['git push origin main', 'git push -f origin feat/x', 'taskkill /IM node.exe', 'env -i git push origin feat/x']) {
+      // in the smart quotes row PowerShell's parser sees no command on that line, and bash reads it as quoted text:
+      // only the rules that read every quoted string refuse it
+      if (allows(make(c)) && !(name === 'cb log in PowerShell smart quotes' && c === 'git push -f origin feat/x')) missed.push(`${name}: a builder may run "${c}"`);
     }
   }
   assert.deepEqual(missed, []);
   for (const c of messageText) assert.equal(check(c), null, `text, must pass: ${JSON.stringify(c)}`);
+});
+
+// #4846 (and #4829): a substitution between double quotes runs, whatever stands around it, so every rule reads it
+test('#4846: a command in a substitution between double quotes is judged by every rule', () => {
+  const inside: ((c: string) => string)[] = [
+    (c) => `echo "$(${c})"`, (c) => `x="$(${c})"`, (c) => `echo "\`${c}\`"`, (c) => `echo "a $(true; ${c}) b"`, (c) => `echo "$(echo "$(${c})")"`,
+    (c) => `echo "it's $(${c}) isn't"`, (c) => `printf '%s' x; echo "'$(echo ok)' '$(${c})'"`, (c) => `# it's a note\necho "'$(${c})'"`,
+  ];
+  const missed: string[] = [];
+  for (const c of ['git push -f origin feat/x', 'env -i git push origin feat/x', 'env -i claude']) {
+    for (const make of inside) if (evaluate({ tool: 'shell', command: make(c), role: 'builder' }).allow) missed.push(make(c));
+  }
+  assert.deepEqual(missed, []);
+  // message text is still text, and an ordinary substitution still passes
+  for (const command of [`echo "built '$(date)' on '$(git rev-parse HEAD)'"`,`x="$(git log -1 --format='%h %s')"`,
+    `cd "$(git rev-parse --show-toplevel)" && git push origin feat/x`, `git commit -m "$(cat <<'EOF'\nfix: never git push -f or env -i here\nEOF\n)"`,
+    `cb log 1 "env -i and git push -f are blocked"`, `grep -rn "env -i" docs`]) {
+    assert.deepEqual(evaluate({ tool: 'shell', command, role: 'builder' }), { allow: true }, `must pass: ${JSON.stringify(command)}`);
+  }
+  // linear: nesting and many substitutions are judged in time
+  for (const command of ['echo "' + '$(echo "'.repeat(20000), 'echo "' + '$(x)'.repeat(40000) + '"', 'echo "' + "'$(".repeat(30000), 'echo ' + '"`'.repeat(40000)]) {
+    const start = Date.now();
+    evaluate({ tool: 'shell', command, role: 'builder' });
+    assert.ok(Date.now() - start < 5000, `${command.slice(0, 40)}: ${Date.now() - start} ms`);
+  }
 });
 
 // #4827: a quoted word deeper than the message command is not its text: it belongs to a command in a substitution
