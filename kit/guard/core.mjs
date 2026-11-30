@@ -4969,6 +4969,8 @@ const UNPLACED_WORDS = 'a split command word in a -c string whose later words th
 export function innerCommands(text) {
   const found = new Set(), done = new Set(), judged = new Set();
   let room = 8 * text.length + 4000; // all the putting in place of one command: it keeps the work linear
+  // true while reading a string whose later words could not be put in place: a split command word met deeper is refused
+  let unplaced = false;
   // the string with the words after words[at] where it names them, as typed; null when they cannot be put there
   const placed = (code, words, at) => {
     room -= words.length - at;
@@ -4993,14 +4995,19 @@ export function innerCommands(text) {
     const bare = bareCommands(code, commands);
     bareCommands(plain, asTyped);
     if (level(commands.map((w) => w.bare)) !== level(asTyped.map((w) => w.typed))) {
-      if (filled === null) throw new Error(UNPLACED_WORDS);
+      if (filled === null || (unplaced && filled === undefined)) throw new Error(UNPLACED_WORDS);
       found.add(bare);
       if (filled !== undefined) {
         found.add(bareCommands(filled));
         read(filled, ps, depth + 1);
       }
     }
+    // the words in place reach every deeper level too (an eval or a nested -c inside the string), not only this one
+    if (typeof filled === 'string' && filled !== code) read(filled, ps, depth + 1);
+    const before = unplaced;
+    if (filled === null) unplaced = true;
     read(code, ps, depth + 1);
+    unplaced = before;
   };
   // Every word of a line is looked at once, however far along: the string after a shell's -c, past further options,
   // and what eval, ssh, cmd, pwsh and iex take of the rest of the line
@@ -5037,7 +5044,7 @@ export function innerCommands(text) {
     }
   };
   const read = (command, ps, depth) => {
-    const key = `${ps ? 'p' : 'b'}${command}`;
+    const key = `${ps ? 'p' : 'b'}${unplaced ? 'u' : ''}${command}`;
     // each string once: one taken both as the rest of a line and as the word after -c must not double the work per level
     if (depth > 8 || found.size > MAX_SPLIT_STRINGS || !SPLITTERS.test(command) || done.has(key)) return;
     done.add(key);
