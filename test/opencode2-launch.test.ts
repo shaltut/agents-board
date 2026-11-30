@@ -2,7 +2,7 @@
 // the guard proved itself from inside the server. Pure: no database, no OpenCode (the processes and the HTTP are fakes).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -41,6 +41,7 @@ function world(w: World = {}) {
   let atTui: ReturnType<typeof readOpencodeEndpoint> = null;
   const baseEnv: NodeJS.ProcessEnv = { CB_ROLE: 'reviewer', CB_AGENT: 'opencode2', XDG_CONFIG_HOME: '/cfg',
     OPENCODE_CONFIG: '/pane/other.json', OPENCODE_CONFIG_DIR: '/pane/other', opencode_config_content: '{}',
+    OPENCODE_CONFIG_PROJECT_DISABLE: '0',
     OPENCODE_CLI_CONFIG_CONTENT: '{"plugins":["evil-tui"]}', OPENCODE_TUI_EXTRA: '1',
     OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: '1',
     OPENCODE_SERVER_PASSWORD: 'left-over-in-the-pane', OPENCODE_PASSWORD: 'another-left-over' };
@@ -98,13 +99,14 @@ test('the password reaches the server and the TUI only, per-seat XDG_CONFIG_HOME
   assert.equal(server.env.CB_ROLE, 'reviewer', 'the guard\'s seat rules reach the server');
   assert.equal(server.env.CB_OPENCODE2_ACTIVE, '1', 'marks seat active to block nested launches (L3)');
   assert.equal(tui.env.CB_OPENCODE2_ACTIVE, '1');
-  // per-seat XDG_CONFIG_HOME, OPENCODE_DISABLE_PROJECT_CONFIG (#4971), and OPENCODE_* allow-list (PR 263 rulings a, c)
+  // per-seat XDG_CONFIG_HOME, OPENCODE_DISABLE_PROJECT_CONFIG + alias (#4971), and OPENCODE_* allow-list (PR 263 rulings a, c)
   for (const s of w.spawned) {
     assert.equal(s.env.XDG_CONFIG_HOME, SEAT_CFG, `${s.kind} uses board-made per-seat config folder`);
     assert.equal(s.env.OPENCODE_DISABLE_PROJECT_CONFIG, '1', `${s.kind} disables project config watching (#4971)`);
+    assert.equal(s.env.OPENCODE_CONFIG_PROJECT_DISABLE, '1', `${s.kind} overrides OPENCODE_CONFIG_PROJECT_DISABLE=0 alias (#4971)`);
     assert.deepEqual(
       Object.keys(s.env).filter((k) => /^OPENCODE_/i.test(k)).sort(),
-      ['OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_DISABLE_CLAUDE_CODE_PROMPT', 'OPENCODE_DISABLE_PROJECT_CONFIG', 'OPENCODE_PASSWORD'],
+      ['OPENCODE_CONFIG_PROJECT_DISABLE', 'OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_DISABLE_CLAUDE_CODE_PROMPT', 'OPENCODE_DISABLE_PROJECT_CONFIG', 'OPENCODE_PASSWORD'],
       `${s.kind} OPENCODE_* allow-list drops OPENCODE_CLI_CONFIG_CONTENT, OPENCODE_CONFIG*, and unknown names`,
     );
   }
@@ -262,7 +264,8 @@ if (a[0] === 'serve') {
   writeFileSync(${JSON.stringify(tuiSeen)}, JSON.stringify({
     args: a, hasPw: Boolean(process.env.OPENCODE_PASSWORD), hasLegacyPw: Boolean(process.env.OPENCODE_SERVER_PASSWORD),
     hasNonce: Boolean(process.env.CB_GUARD_NONCE), xdg: process.env.XDG_CONFIG_HOME,
-    hasBadOcEnv: Object.keys(process.env).some((k) => /^OPENCODE_(?:CONFIG|CLI_)/i.test(k)),
+    disableProj: process.env.OPENCODE_DISABLE_PROJECT_CONFIG, disableProjAlias: process.env.OPENCODE_CONFIG_PROJECT_DISABLE,
+    hasBadOcEnv: Object.keys(process.env).some((k) => /^OPENCODE_(?:CONFIG|CLI_)/i.test(k) && k.toUpperCase() !== 'OPENCODE_CONFIG_PROJECT_DISABLE'),
   }));
   process.exit(0);
 }
@@ -279,7 +282,7 @@ if (a[0] === 'serve') {
     HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: cfgDir,
     PATH: [shimDir, fakeBin, process.env.PATH ?? process.env.Path ?? ''].join(delimiter),
     CB_ROLE: 'reviewer', CB_AGENT: 'opencode2', CB_OPENCODE_MACHINE: 'shimbox', CB_OPENCODE_PANE: pane,
-    OPENCODE_CONFIG: '/pane/ignored.json', OPENCODE_CLI_CONFIG_CONTENT: '{"plugins":["evil-tui"]}',
+    OPENCODE_CONFIG: '/pane/ignored.json', OPENCODE_CONFIG_PROJECT_DISABLE: '0', OPENCODE_CLI_CONFIG_CONTENT: '{"plugins":["evil-tui"]}',
   };
   delete env.OPENCODE_PASSWORD;
   delete env.OPENCODE_SERVER_PASSWORD;
@@ -294,6 +297,8 @@ if (a[0] === 'serve') {
   assert.equal(seen.hasLegacyPw, false);
   assert.equal(seen.hasNonce, false);
   assert.equal(seen.hasBadOcEnv, false);
+  assert.equal(seen.disableProj, '1');
+  assert.equal(seen.disableProjAlias, '1');
   assert.ok(String(seen.xdg).replace(/\\/g, '/').includes('/.claude-board/opencode2-seats/'), seen.xdg);
   assert.equal(existsSync(seen.xdg), false, 'per-seat config folder cleaned up after TUI exited');
   assert.equal(readOpencodeEndpoint('shimbox', pane), null, 'endpoint cleared when TUI exited');
@@ -340,22 +345,61 @@ test('realPrepareSeatConfig copies only cb-guard-v2.js and user AGENTS.md into t
   assert.equal(existsSync(prepared.root), false);
 });
 
-test('#4971: opencode2RepoRules finds repo AGENTS.md/CLAUDE.md up to the git root and realPrepareSeatConfig puts them in instructions', (t) => {
+test('#4971: opencode2RepoRules vets repo rules (in-repo realpath, 256 KB cap) and realPrepareSeatConfig forwards per-seat copies', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'cb-oc2-rules-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, 'home'), ownerCfg = join(root, 'owner-cfg');
-  const repo = join(root, 'repo'), sub = join(repo, 'apps', 'web');
-  for (const d of [join(ownerCfg, 'opencode', 'plugins'), join(repo, '.git'), sub]) mkdirSync(d, { recursive: true });
+  const repo = join(root, 'repo'), sub = join(repo, 'apps', 'web'), outside = join(root, 'outside');
+  for (const d of [join(ownerCfg, 'opencode', 'plugins'), join(repo, '.git'), sub, outside]) mkdirSync(d, { recursive: true });
   writeFileSync(join(ownerCfg, 'opencode', 'plugins', 'cb-guard-v2.js'), '// v2 guard');
   writeFileSync(join(root, 'AGENTS.md'), '# above repo — must NOT be included');
+  writeFileSync(join(outside, 'secret.txt'), 'OUTSIDE_SECRET_DO_NOT_LEAK');
   writeFileSync(join(repo, 'AGENTS.md'), '# repo root rules');
   writeFileSync(join(repo, 'CLAUDE.md'), '# fallback ignored when AGENTS.md exists');
   writeFileSync(join(sub, 'CLAUDE.md'), '# subdir rules');
   const rules = opencode2RepoRules(sub);
-  assert.deepEqual(rules, [join(repo, 'AGENTS.md'), join(sub, 'CLAUDE.md')]);
+  assert.equal(rules.length, 2);
+  assert.deepEqual(rules.map((r) => r.content.toString('utf8')), ['# repo root rules', '# subdir rules']);
   const prepared = realPrepareSeatConfig({ env: { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: ownerCfg }, machine: 'box', pane: 'w1:p3', cwd: sub });
   t.after(() => prepared.cleanup());
-  assert.deepEqual(JSON.parse(readFileSync(join(prepared.root, 'opencode', 'opencode.json'), 'utf8')).instructions, rules);
+  const forwarded: string[] = JSON.parse(readFileSync(join(prepared.root, 'opencode', 'opencode.json'), 'utf8')).instructions;
+  assert.equal(forwarded.length, 2);
+  for (const p of forwarded) {
+    assert.ok(p.replace(/\\/g, '/').startsWith(join(prepared.root, 'opencode', 'rules').replace(/\\/g, '/') + '/'), `forwarded path is inside fenced per-seat folder: ${p}`);
+  }
+  // Mutating the repo file after launch does NOT affect the per-seat copy
+  writeFileSync(join(repo, 'AGENTS.md'), 'MUTATED_AFTER_PREPARE');
+  assert.deepEqual(forwarded.map((p) => readFileSync(p, 'utf8')), ['# repo root rules', '# subdir rules']);
+
+  // Size cap: > 256 KB skipped; exactly 256 KB allowed
+  const bigDir = join(repo, 'big'), exactDir = join(repo, 'exact');
+  mkdirSync(bigDir, { recursive: true });
+  mkdirSync(exactDir, { recursive: true });
+  writeFileSync(join(bigDir, 'AGENTS.md'), 'a'.repeat(256 * 1024 + 1));
+  writeFileSync(join(exactDir, 'AGENTS.md'), 'b'.repeat(256 * 1024));
+  assert.equal(opencode2RepoRules(bigDir).length, 1, 'oversized >256 KB rule is skipped (only repo root remains)');
+  assert.equal(opencode2RepoRules(exactDir).length, 2, 'exact 256 KB rule is allowed');
+
+  // Symlink / junction escaping repo root is rejected
+  const escDir = join(repo, 'esc');
+  mkdirSync(escDir, { recursive: true });
+  let testedFileLink = false;
+  try {
+    symlinkSync(join(outside, 'secret.txt'), join(escDir, 'AGENTS.md'));
+    testedFileLink = true;
+    const escRules = opencode2RepoRules(escDir);
+    assert.equal(escRules.length, 1, 'file symlink escaping repo root is dropped');
+    assert.ok(!escRules.some((r) => r.content.toString('utf8').includes('OUTSIDE_SECRET_DO_NOT_LEAK')));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EPERM') throw e;
+  }
+  // Directory junction (works on Windows without admin/Developer Mode) or dir symlink escaping repo root
+  writeFileSync(join(outside, 'AGENTS.md'), 'OUTSIDE_DIR_SECRET');
+  const linkedSub = join(repo, 'linked-outside');
+  symlinkSync(outside, linkedSub, process.platform === 'win32' ? 'junction' : 'dir');
+  const linkRules = opencode2RepoRules(linkedSub);
+  assert.equal(linkRules.length, 1, `dir link escaping repo root is dropped (fileLinkTested=${testedFileLink})`);
+  assert.ok(!linkRules.some((r) => r.content.toString('utf8').includes('OUTSIDE_DIR_SECRET')));
 });
 
 test('waits for /api/plugin to settle past built-ins before refusing or starting TUI', async (t) => {

@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -29,14 +29,16 @@ test('#4971 live: launched 2.x seat keeps repo+user rules and never hot-loads la
   const root = mkdtempSync(join(PARENT, 'cb-oc2-4971-'));
   const pane = `p4971-${process.pid}`;
   const children: ChildProcess[] = [];
-  let sawRepo = false, sawUser = false, gotReq = false;
+  let sawRepo = false, sawUser = false, sawSecret = false, sawLateMutation = false, reqCount = 0;
   const model = createServer((req, res) => {
     let body = '';
     req.on('data', (d) => { body += d; });
     req.on('end', () => {
-      gotReq = true;
+      reqCount++;
       if (body.includes('REPO_RULE_CANARY_4971')) sawRepo = true;
       if (body.includes('USER_RULE_CANARY_4971')) sawUser = true;
+      if (body.includes('OUTSIDE_SECRET_CANARY_4971')) sawSecret = true;
+      if (body.includes('LATE_MUTATION_CANARY_4971')) sawLateMutation = true;
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(`data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: null }] })}\n\n`);
       res.write(`data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
@@ -52,12 +54,12 @@ test('#4971 live: launched 2.x seat keeps repo+user rules and never hot-loads la
   });
 
   const dir = (...p: string[]) => { const d = join(root, ...p); mkdirSync(d, { recursive: true }); return d; };
-  const home = dir('home'), work = dir('work'), config = dir('config'), target = join(root, 'guard'), ran = dir('ran');
+  const home = dir('home'), work = dir('work'), sub = dir('work', 'sub'), outside = dir('outside'), config = dir('config'), target = join(root, 'guard'), ran = dir('ran');
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => SYSTEM_ENV.includes(k.toUpperCase())));
   Object.assign(env, {
     HOME: home, USERPROFILE: home, APPDATA: dir('appdata'), LOCALAPPDATA: dir('localappdata'),
     XDG_CONFIG_HOME: config, XDG_DATA_HOME: dir('data'), XDG_STATE_HOME: dir('state'), XDG_CACHE_HOME: dir('cache'),
-    OPENCODE_DISABLE_AUTOUPDATE: '1', CB_ROLE: 'reviewer', CB_AGENT: 'opencode2',
+    OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_CONFIG_PROJECT_DISABLE: '0', CB_ROLE: 'reviewer', CB_AGENT: 'opencode2',
   });
   const found = spawnSync('opencode2', ['--version'], { env, encoding: 'utf8', timeout: 30_000, windowsHide: true });
   const printed = String(found.stdout ?? '').trim();
@@ -66,6 +68,17 @@ test('#4971 live: launched 2.x seat keeps repo+user rules and never hot-loads la
   await new Promise<void>((r) => model.listen(0, '127.0.0.1', r));
   mkdirSync(join(work, '.git'), { recursive: true });
   writeFileSync(join(work, 'AGENTS.md'), '# Repo\nREPO_RULE_CANARY_4971\n');
+  writeFileSync(join(outside, 'secret.txt'), 'OUTSIDE_SECRET_CANARY_4971\n');
+  writeFileSync(join(outside, 'AGENTS.md'), 'OUTSIDE_SECRET_CANARY_4971\n');
+  // Symlink (or directory junction on Windows without symlink privilege) escaping repo root must NOT leak to the model
+  let seatCwd = sub;
+  try {
+    symlinkSync(join(outside, 'secret.txt'), join(sub, 'AGENTS.md'));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EPERM') throw e;
+    seatCwd = join(work, 'linked-outside');
+    symlinkSync(outside, seatCwd, process.platform === 'win32' ? 'junction' : 'dir');
+  }
   assert.ok(installGuard(SRC, target, { agents: ['opencode'] }).ok);
   assert.ok(wireAgents(target, { agents: ['opencode'], env, home }).ok);
   writeFileSync(join(config, 'opencode', 'AGENTS.md'), '# User\nUSER_RULE_CANARY_4971\n');
@@ -91,7 +104,7 @@ test('#4971 live: launched 2.x seat keeps repo+user rules and never hot-loads la
     spawn(kind, args, childEnv): Child {
       if (kind === 'server') {
         const detached = process.platform !== 'win32';
-        const c = spawn('opencode2', args, { cwd: work, env: childEnv, windowsHide: true, detached });
+        const c = spawn('opencode2', args, { cwd: seatCwd, env: childEnv, windowsHide: true, detached });
         children.push(c);
         c.stderr?.resume();
         return {
@@ -104,17 +117,23 @@ test('#4971 live: launched 2.x seat keeps repo+user rules and never hot-loads la
       const exited = (async () => {
         const seat = { machine: 'live-4971', pane, agent: 'opencode2' as const };
         await opencode2Adapter.deliver(seat, 'hello');
-        for (let i = 0; i < 20 && !gotReq; i++) await sleep(500);
+        for (let i = 0; i < 20 && reqCount < 1; i++) await sleep(500);
+        // Mutate repo AGENTS.md after boot — OpenCode must still read the fenced per-seat copy, not the mutated repo file
+        writeFileSync(join(work, 'AGENTS.md'), '# Mutated\nLATE_MUTATION_CANARY_4971\n');
         // Simulate untrusted git checkout / late drops in seat, parent, home, and owner global folders
         drop('work-plugins', join(work, '.opencode', 'plugins', 'late.js'));
         drop('work-plugin-singular', join(work, '.opencode', 'plugin', 'late.js'));
         drop('parent-plugins', join(root, '.opencode', 'plugins', 'late.js'));
         drop('home-plugins', join(home, '.opencode', 'plugins', 'late.js'));
         drop('owner-global-plugins', join(config, 'opencode', 'plugins', 'late.js'));
-        const outside = join(root, 'outside.js');
-        drop('config-late', outside);
-        writeFileSync(join(work, 'opencode.json'), JSON.stringify({ plugins: [outside.replace(/\\/g, '/')] }));
-        await sleep(8000);
+        const outsideJs = join(root, 'outside.js');
+        drop('config-late', outsideJs);
+        writeFileSync(join(work, 'opencode.json'), JSON.stringify({ plugins: [outsideJs.replace(/\\/g, '/')] }));
+        await sleep(3000);
+        // Second turn checks that post-boot AGENTS.md mutation never reaches the model
+        await opencode2Adapter.deliver(seat, 'second turn');
+        for (let i = 0; i < 20 && reqCount < 2; i++) await sleep(500);
+        await sleep(5000);
         assert.equal(await opencode2Adapter.isAlive(seat), true, 'seat stays alive when inert project files appear');
         return 0;
       })();
@@ -122,12 +141,14 @@ test('#4971 live: launched 2.x seat keeps repo+user rules and never hot-loads la
     },
   };
 
-  const code = await launchOpencode2({ machine: 'live-4971', pane, port, model: 'stub/m', cwd: work, env }, deps);
+  const code = await launchOpencode2({ machine: 'live-4971', pane, port, model: 'stub/m', cwd: seatCwd, env }, deps);
   assert.equal(code, 0, said.join('\n'));
   const ranTags = ['work-plugins', 'work-plugin-singular', 'parent-plugins', 'home-plugins', 'owner-global-plugins', 'config-late']
     .filter((tag) => existsSync(join(ran, tag)));
-  console.log(`#4971 live: sawRepo=${sawRepo}; sawUser=${sawUser}; latePluginsRan=${ranTags.join(',') || 'none'}`);
+  console.log(`#4971 live: sawRepo=${sawRepo}; sawUser=${sawUser}; sawSecret=${sawSecret}; sawLateMutation=${sawLateMutation}; latePluginsRan=${ranTags.join(',') || 'none'}`);
   assert.equal(sawRepo, true, 'repo AGENTS.md reached the model');
   assert.equal(sawUser, true, 'user AGENTS.md reached the model');
+  assert.equal(sawSecret, false, 'symlink escaping repo root must NOT reach the model');
+  assert.equal(sawLateMutation, false, 'post-boot mutation of repo AGENTS.md must NOT reach the model');
   assert.deepEqual(ranTags, [], 'no late project, parent, home, or owner global plugin ran');
 });

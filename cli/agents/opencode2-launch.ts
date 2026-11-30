@@ -64,8 +64,20 @@ export function realPrepareSeatConfig(input: SeatConfigInput, win32 = process.pl
   const guardPath = join(pluginsDir, 'cb-guard-v2.js');
   writeFileSync(guardPath, guardSrc, { mode: 0o600 });
   // #4971: OPENCODE_DISABLE_PROJECT_CONFIG=1 stops project plugin hot-loading and also skips repo AGENTS.md/CLAUDE.md,
-  // so forward only the repo's instruction files via `instructions` in the board-made per-seat opencode.json.
-  const instructions = input.cwd ? opencode2RepoRules(input.cwd) : [];
+  // so copy vetted repo instruction files (in-repo realpath, 256 KB cap) into the fenced per-seat folder and forward
+  // only those copies via `instructions` in per-seat opencode.json (OpenCode re-reads instruction paths on change).
+  const vettedRules = input.cwd ? opencode2RepoRules(input.cwd) : [];
+  const instructions: string[] = [];
+  if (vettedRules.length) {
+    const rulesDir = join(ocDir, 'rules');
+    mkdirSync(rulesDir, { mode: 0o700 });
+    for (let i = 0; i < vettedRules.length; i++) {
+      const rule = vettedRules[i]!;
+      const copyPath = join(rulesDir, `${String(i).padStart(2, '0')}-${rule.name}`);
+      writeFileSync(copyPath, rule.content, { mode: 0o600 });
+      instructions.push(copyPath);
+    }
+  }
   const baseCfg = {
     update: 'disable', share: 'disabled', permission: { question: 'deny' },
     ...(instructions.length ? { instructions } : {}),
@@ -123,10 +135,12 @@ export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promi
     return refuse((e as Error).message);
   }
   try {
-    // #4971: OPENCODE_DISABLE_PROJECT_CONFIG=1 prevents 2.2.0 from watching or hot-loading plugins added after start
-    // in the seat folder, parent folders, or ~/.opencode (repo AGENTS.md/CLAUDE.md are forwarded in per-seat opencode.json).
+    // #4971: OPENCODE_DISABLE_PROJECT_CONFIG=1 (and its 2.2.0 alias OPENCODE_CONFIG_PROJECT_DISABLE=1, which wins when
+    // set to 0) prevents 2.2.0 from watching or hot-loading plugins added after start in the seat folder, parent
+    // folders, or ~/.opencode (vetted repo AGENTS.md/CLAUDE.md copies are forwarded in per-seat opencode.json).
     const seatEnv: NodeJS.ProcessEnv = {
-      ...env, XDG_CONFIG_HOME: seatCfg.root, OPENCODE_DISABLE_PROJECT_CONFIG: '1', CB_OPENCODE2_ACTIVE: '1',
+      ...env, XDG_CONFIG_HOME: seatCfg.root,
+      OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_CONFIG_PROJECT_DISABLE: '1', CB_OPENCODE2_ACTIVE: '1',
     };
     // before there is a server: a plugin's code runs as soon as one loads it
     const files = opencode2FilesRefusal(o.cwd, seatEnv, deps.files);

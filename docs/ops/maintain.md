@@ -231,9 +231,11 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   opencode`) with a private `opencode2 serve --stdio` server carrying the pane's `CB_ROLE` and `CB_AGENT`, never 2.x's
   shared background service. Both server and TUI run on a board-made per-seat `XDG_CONFIG_HOME` outside any repo
   (`~/.claude-board/opencode2-seats/<seatKey>`, cleaned up on exit) holding only a minimal `opencode.json` (with
-  `instructions` forwarding the repo's `AGENTS.md`/`CLAUDE.md`), a copy of `cb-guard-v2.js`, and (if present) the
-  owner's `AGENTS.md`, with `OPENCODE_DISABLE_PROJECT_CONFIG=1` (#4971) so neither the owner's global config/plugins nor
-  plugins added after start in the seat, parent, or home folders ever load in a seat. Before starting the server it
+  `instructions` forwarding vetted copies of the repo's `AGENTS.md`/`CLAUDE.md`, realpath-contained inside the repo
+  root and capped at 256 KB, copied into the per-seat `rules/` folder), a copy of `cb-guard-v2.js`, and (if present)
+  the owner's `AGENTS.md`, with `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_CONFIG_PROJECT_DISABLE=1` (#4971) so
+  neither the owner's global config/plugins nor plugins added after start in the seat, parent, or home folders ever
+  load in a seat. Before starting the server it
   refuses nested launches (`CB_OPENCODE2_ACTIVE`), checks that the
   `opencode2` version is in `OPENCODE2_ACCEPTED` (`2.2.0`), allow-lists `OPENCODE_*` env (`OPENCODE2_ENV_ALLOW`,
   dropping `OPENCODE_CLI_CONFIG_CONTENT`, `OPENCODE_CONFIG*` and passwords), and refuses any seat, parent, home,
@@ -246,6 +248,11 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   - **Same-user `/proc` visibility (accepted limit):** on Linux, another process running as the same OS user could read
     the server or TUI environment through `/proc/<pid>/environ` (same trust class as the `0600` endpoint file and
     Claude's token file; tool shells themselves do not inherit the password).
+  - **Hot-loaded plugins in the machine folder (#4971, #5058):** `OPENCODE_DISABLE_PROJECT_CONFIG=1` stops post-boot
+    plugin hot-loading in the seat, parent, and home folders, and the per-seat `XDG_CONFIG_HOME` isolates the owner's
+    global folder, but OpenCode 2.x still watches the machine-wide folder (`%ProgramData%\opencode` on Windows,
+    `/Library/Application Support/opencode` on macOS, `/etc/opencode` on Linux); fencing that folder is tracked in
+    #5058 (keep this #4971 limit until #5058 lands).
   - **Unlisted 2.x tools:** `shim-opencode.mjs` refuses tools it does not judge (`subagent`, `execute`, `webfetch`,
     `websearch`, `skill`) in a seat, so 2.x seats cannot use them.
 - **Pi** (`--agents pi`, #4964): `kit/guard/pi-extension.js` written to `<guard>/pi-extension.js` with the absolute node
