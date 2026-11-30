@@ -517,7 +517,7 @@ is a bug": cb bug <project> "<title>" -b "..."; then post the id back: cb huddle
   relay: `cb help relay: how the board reaches you
 
 The relay is one small background process per seat (this machine and herdr pane), for a Claude Code, codex, opencode,
-agy or pi session. It listens to the board and puts "[Agents Board] ..." messages into that session:
+opencode2, agy or pi session. It listens to the board and puts "[Agents Board] ..." messages into that session:
   - Ahmed's asks: "[Ahmed asks] A<id>: ..." is Ahmed himself; answer with cb reply A<id> "..." (cb help reply)
     When Ahmed asks you something in your terminal that wants a result back, record it first:
     cb asks add "<his ask>", then answer it with cb reply A<id> so the answer is on his Today page
