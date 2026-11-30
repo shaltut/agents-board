@@ -1,6 +1,7 @@
 // The project settings page's pure parts (#4332): plain-word names, the form's checks (the same limits as cb.squad_set,
 // so a refusal is caught before the save), the edits the form makes to a squad document, history sentences, seat lines,
-// the role text counter and which server messages a person may see. No imports: test/settings-web.test.ts runs it in node.
+// the role text counter and which server messages a person may see. Only pure imports: these checks also run in node.
+import { MAC_CAP } from '../../../shared/squad-limits.ts'
 
 export const ROLES = ['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator'] as const
 export type Role = (typeof ROLES)[number]
@@ -383,7 +384,7 @@ export function checkSquad(sq: Squad, project: string, opts: Pick<SquadOptions, 
       if (!(typeof r === 'object' && k in r)) add('role:reviewer', `Repo ${k} has builders but no reviewers: add a reviewer there.`)
     }
   }
-  if (mac > 8) add('squad', `That puts ${mac} seats on the MacBook; it takes 8.`)
+  if (mac > MAC_CAP) add('squad', `That puts ${mac} seats on the MacBook; it takes ${MAC_CAP}.`)
   const long = longSessionName(sq, project)
   if (long) add('squad', 'A seat name would be longer than herdr allows (32 characters): use a shorter repo, area or machine name.')
   return out
