@@ -4261,9 +4261,14 @@ export function revealed(command) {
 // else stays as written. One pass: each token once, and a quoted assignment value is read to its first quote or \
 const COMMAND_TOKEN = /[;&|\n(){}]|[A-Za-z_]\w*\+?=(?:"[^"\\\n]*"|'[^'\\\n]*')[^\s;&|(){}]*|[^\s;&|(){}]+/g;
 const SPLITTERS = /["'\\^\x60]/;
-const QUOTED_PIECE = /\x22([\w.-]*)\x22|\x27([\w.-]*)\x27/g;
+const QUOTED_PIECE = /\$?\x22([\w.-]*)\x22|\$?\x27([\w.-]*)\x27/g; // $"..." quotes too, as bash reads it
 // a backtick or caret only inside a word: a leading backtick opens a substitution in bash
-const ESCAPE_MARK = /(?:\\|(?<=[\w\x22\x27])[\x60^])(?=[A-Za-z])/g;
+const ESCAPE_MARK = /(?:\\|(?<=[\w.\x22\x27-])[\x60^])(?=[\w-])/g;
+// PR 308 review: a level further down a quote comes escaped (\"), and the shell there takes it out; where the levels'
+// quotes do not pair inside the word ('\''e'\''nv), every quote and escape goes but the word's own first and last quote
+const BEFORE_QUOTE = /(?<!\\)\\+(?=[\x22\x27])/g;
+const QUOTES_AND_ESCAPES = /\$(?=[\x22\x27])|[\x22\x27\\]/g; // a backtick left here may close a substitution
+const END_QUOTE = /^[\x22\x27]$/;
 // a name, or a path to one, perhaps with the quote that opens or closes a command string
 const BARE_NAME = /^[\x22\x27]?(?:[\w.:~\\/-]*[\\/])?[A-Za-z_][\w.-]*[\x22\x27]?$/;
 const WHOLLY_QUOTED = /^(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27)$/;
@@ -4273,9 +4278,15 @@ const TAKES_COMMAND = /^(?:eval|iex|invoke-expression|-(?:exec|execdir|ok|okdir)
 const SUBSTITUTION_OPEN = /^(?:[A-Za-z_]\w*\+?=)?\x22?\x60/;
 function bareWord(word) {
   if (!SPLITTERS.test(word)) return word;
-  let bare = word.replace(QUOTED_PIECE, '$1$2');
-  if (!/[/:]|^\./.test(bare)) bare = bare.replace(ESCAPE_MARK, ''); // a path keeps its backslashes
-  return BARE_NAME.test(bare) ? bare : word;
+  const level = word.replace(BEFORE_QUOTE, '');
+  let bare = level.replace(QUOTED_PIECE, '$1$2');
+  const path = /[/:]|^\./.test(bare); // a path keeps its backslashes
+  if (!path) bare = bare.replace(ESCAPE_MARK, '');
+  if (BARE_NAME.test(bare)) return bare;
+  if (path) return word;
+  const first = END_QUOTE.test(level[0]) ? level[0] : '', last = level.length > 1 && END_QUOTE.test(level.at(-1)) ? level.at(-1) : '';
+  const inner = level.slice(first.length, level.length - last.length).replace(QUOTES_AND_ESCAPES, '');
+  return BARE_NAME.test(inner) ? first + inner + last : word;
 }
 export function bareCommands(text) {
   if (!SPLITTERS.test(text)) return text;
@@ -4297,7 +4308,7 @@ export function bareCommands(text) {
       start = launches || ASSIGNMENT.test(token) || (launched && token.startsWith('-'));
     }
     shell ||= POSIX_SHELLS.has(name) || RUNS_REST_SHELL.has(name) || name === 'su';
-    runs = TAKES_COMMAND.test(name) || TAKES_COMMAND.test(bare) || (shell && SHELL_STRING_FLAG.test(bare));
+    runs = TAKES_COMMAND.test(name) || TAKES_COMMAND.test(bare) || (shell && SHELL_STRING_FLAG.test(bare.replace(QUOTES_AND_ESCAPES, '')));
     return bare;
   });
 }
