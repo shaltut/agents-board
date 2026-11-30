@@ -52,6 +52,7 @@ const OPTIONS = {
   sha: { type: 'string' }, card: { type: 'string' }, wait: { type: 'boolean' }, tail: { type: 'string' }, once: { type: 'boolean' },
   repo: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
   ended: { type: 'boolean' }, mine: { type: 'boolean' },
+  unused: { type: 'boolean' },
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
 } as const;
 
@@ -186,14 +187,24 @@ function images() {
     return { caption, data: readFileSync(path) };
   });
 }
-/** A question (or -c context) given as "-" comes from stdin: Markdown with a table or several paragraphs is easier
- *  as a heredoc than as one quoted argument. Only one of them can. */
-async function fromStdin(text: string | null | undefined, what: string): Promise<string | null | undefined> {
+/** Text given as "-" comes from stdin (UTF-8, capped at maxBytes): Markdown with a table, a multi-line note on Windows
+ *  (#5026), or several paragraphs is easier piped in than as one quoted argument. Only one of question / -c can use stdin. */
+async function fromStdin(text: string | null | undefined, what: string, maxBytes = 1024 * 1024): Promise<string | null | undefined> {
   if (text !== '-') return text;
   if (o.context === '-' && what === 'question') throw new Error('stdin holds one text: give either the question or -c as "-", not both. Put the other in quotes');
   if (process.stdin.isTTY) throw new Error(`${what} "-" reads stdin: pipe it in, e.g. cb ${cmd} ... - <<'EOF' ... EOF`);
-  let s = '';
-  for await (const chunk of process.stdin) s += chunk;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of process.stdin) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      process.stdin.destroy();
+      throw new Error(`${what} from stdin is over ${Math.round(maxBytes / 1024)} KB: shorten it or attach a link`);
+    }
+    chunks.push(buf);
+  }
+  const s = Buffer.concat(chunks, total).toString('utf8').replace(/^\uFEFF/, '');
   if (!s.trim()) throw new Error(`stdin was empty: the ${what} goes there when you give "-"`);
   return s.replace(/\s+$/, '');
 }
@@ -410,6 +421,7 @@ async function released(id: string) {
 /** cb mem <add|rule|find|list|show|supersede|retire>: shared memory. Confirming is Ahmed's, on the Memory page. */
 async function mem(): Promise<{ out?: string; json?: unknown }> {
   const [sub, ...a] = args;
+  if (o.unused && sub !== 'list') throw new Error('--unused goes with cb mem list [project] --unused');
   const after = (m: any, verb: string) => {
     const head = m.status === 'active'
       ? `M${m.id} ${m.kind} ${verb}${m.authority === 'ahmed' ? '' : ` (team, not Ahmed${m.review_after ? `; review ${String(m.review_after).slice(0, 10)}` : ''})`}: ${m.title}`
@@ -449,8 +461,11 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
     }
     if (sub === 'list') {
       if (o.project && a[0]) throw new Error('give the project once: cb mem list <project>, or cb mem list --project <project>');
-      const rows: any = await call('mem_list', { project: o.project ?? a[0] ?? sessionProject ?? null, kind: o.kind ?? null, include_old: !!o.all });
-      return { out: rows.map(memLine).join('\n') || 'no memory here yet: cb mem add <project> "<title>" -k fact', json: rows };
+      const rows: any = await call('mem_list', { project: o.project ?? a[0] ?? sessionProject ?? null, kind: o.kind ?? null, include_old: !!o.all,
+        ...(o.unused ? { unused_first: true } : {}) });
+      const lines = rows.map((m: any) => memLine(m) + (!o.unused ? '' : m.last_used_at
+        ? ` · used ${m.used_count} time(s), last ${String(m.last_used_at).slice(0, 10)}` : ' · never used'));
+      return { out: lines.join('\n') || 'no memory here yet: cb mem add <project> "<title>" -k fact', json: rows };
     }
     if (sub === 'show') {
       if (!a.length) throw new Error('usage: cb mem show M<id>');
@@ -817,7 +832,7 @@ async function run(): Promise<unknown> {
 
 ${body}`, json: pg };
     }
-    case 'log':
+    case 'log': {
       need(2, 'log <task id> "<what happened>"   e.g. cb log 130 "B64 graded 27/32"');
       // `cb log 130 "..."` means task #130 (sessions kept typing it), not a project named "130"
       if (/^#?\d+$/.test(args[0]) && !o.task) {
@@ -827,8 +842,10 @@ ${body}`, json: pg };
         args[0] = project;
       }
       await guard(o.task);
-      return call('log', { project: args[0], summary: args.slice(1).join(' '), task_id: o.task ?? null, actor })
+      const summary = await fromStdin(args.slice(1).join(' '), 'note', 64 * 1024);
+      return call('log', { project: args[0], summary, task_id: o.task ?? null, actor })
         .then((ev) => ({ out: 'logged', json: { id: Number(ev), task: o.task == null ? null : Number(String(o.task).replace('#', '')) } }));
+    }
     case 'next': {
       const project = args[0] ?? sessionProject;
       if (!project) throw new Error('no project: say which (cb next iris) or bind this session once (cb iam <name> <project>)');

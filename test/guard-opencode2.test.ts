@@ -1,6 +1,7 @@
 // The board guard in OpenCode 2.x (#4817): its plugin shape and tool names differ from 1.x, whose plugin it never runs. Pure.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -68,10 +69,44 @@ function proof(t: { after: (fn: () => void) => void }) {
   const dir = mkdtempSync(join(tmpdir(), 'oc2-proof-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const marker = join(dir, 'marker.json');
-  Object.assign(process.env, { CB_GUARD_MARKER: marker, CB_GUARD_NONCE: 'nonce-1' });
+  // what the launcher puts in the server's env; the plugin takes it out again, so each fresh load needs it set anew
+  const give = () => { Object.assign(process.env, { CB_GUARD_MARKER: marker, CB_GUARD_NONCE: 'nonce-1' }); };
+  give();
   const standIn = (body: string) => { const f = join(dir, 'stand-in-shim.mjs'); writeFileSync(f, body); return f; };
-  return { dir, marker, standIn };
+  return { dir, marker, give, standIn };
 }
+const proofVars = () => ['CB_GUARD_MARKER', 'CB_GUARD_NONCE'].filter((k) => k in process.env);
+
+test('#5004: the 2.x plugin takes its proof variables out of the server\'s env, so no tool shell inherits them', async (t) => {
+  seat(t, 'builder');
+  const { marker } = proof(t);
+  const plugin = (await load(t)).default;
+  await hooked(plugin);
+  assert.equal(JSON.parse(readFileSync(marker, 'utf8')).nonce, 'nonce-1');
+  assert.deepEqual(proofVars(), []);
+  const child = spawnSync(process.execPath, ['-p', 'Boolean(process.env.CB_GUARD_NONCE || process.env.CB_GUARD_MARKER)'], { encoding: 'utf8', windowsHide: true });
+  assert.equal(child.stdout.trim(), 'false');
+  // a later setup() in the same server still proves, with what the first one read
+  rmSync(marker);
+  await hooked(plugin);
+  assert.equal(JSON.parse(readFileSync(marker, 'utf8')).nonce, 'nonce-1');
+});
+
+test('#5004: the proof variables are taken out also when nothing is proven', async (t) => {
+  seat(t, 'builder');
+  const { marker, give } = proof(t);
+  for (const [what, prepare, shim] of [
+    ['a guard that did not run', () => {}, null],
+    ['no nonce', () => { delete process.env.CB_GUARD_NONCE; }, kit('shim-opencode.mjs')],
+    ['no marker path', () => { delete process.env.CB_GUARD_MARKER; }, kit('shim-opencode.mjs')],
+  ] as const) {
+    give();
+    prepare();
+    await hooked((await load(t, shim)).default);
+    assert.deepEqual(proofVars(), [], what);
+    assert.equal(existsSync(marker), false, what);
+  }
+});
 
 test('#4817: the loaded 2.x plugin leaves its marker once its hook is in and the shim allowed one call and refused one', async (t) => {
   seat(t, 'builder');
@@ -82,19 +117,22 @@ test('#4817: the loaded 2.x plugin leaves its marker once its hook is in and the
 
 test('#4817: no marker from a guard that did not run, allows everything or refuses everything, or outside a seat', async (t) => {
   seat(t, 'builder');
-  const { marker, standIn } = proof(t);
+  const { marker, give, standIn } = proof(t);
   for (const [what, shim] of [
     ['not filled in', null],
     ['missing shim', join(tmpdir(), 'cb-no-such-folder', 'shim-opencode.mjs')],
     ['allows everything', standIn('process.stdout.write("{}")')],
   ] as const) {
+    give();
     await hooked((await load(t, shim)).default);
     assert.equal(existsSync(marker), false, what);
   }
+  give();
   await hooked((await load(t, standIn('process.stdout.write(JSON.stringify({ decision: "block", reason: "Blocked by role (builder): all" }))'))).default);
   assert.equal(existsSync(marker), false, 'refuses everything');
   delete process.env.CB_ROLE;
   delete process.env.CB_AGENT;
+  give();
   await hooked((await load(t)).default);
   assert.equal(existsSync(marker), false, 'not a seat');
 });

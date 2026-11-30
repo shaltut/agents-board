@@ -240,6 +240,8 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   re-checks the server's loaded plugin and config lists (`info.plugins` and legacy `info.plugin`) before creating a
   session or starting the TUI. Only the server and TUI
   receive the server password (live testing on 2.2.0 Windows confirmed tool shells receive neither password variable).
+  The plugin takes the two proof variables out of the server's env as it loads, so tool shells are not given them either
+  (#5004).
   Known limits:
   - **Same-user `/proc` visibility (accepted limit):** on Linux, another process running as the same OS user could read
     the server or TUI environment through `/proc/<pid>/environ` (same trust class as the `0600` endpoint file and
@@ -1260,6 +1262,66 @@ squad file (`cb squad set <project> -f <file>`):
   a named session; the lead until set), in `cb.project_role_settings`, set on the same page. `cb role` and the start hook
   print them after the board-wide text. The start hook's re-injection limits are `CAP` and `RESUME_KEEP` in `hooks/session-start.mjs`;
   `test/role-text-size.test.ts` checks every text, with the longest addition, fits them uncut.
+
+## Local reviewer renders (#4584)
+
+The Codex reviewer already runs without a CLI sandbox; its role guard stays in place. With no live squad pipeline,
+M170 requires local checks. For a UI review, build and render the **exact PR head** in a dedicated review worktree:
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm -C web install --frozen-lockfile
+pnpm -s build
+pnpm render -- --db claude_board_test_r1_render --fixture board
+```
+
+`playwright-core` is pinned in the root dev dependencies. This command never downloads a browser: it uses installed
+Microsoft Edge (`msedge`), falling back to Chrome (`chrome`), with the browser sandbox retained. If neither launches,
+it asks for an owner install/repair; do not install a global tool, change home config or weaken the guard to proceed.
+Missing DB/build/browser is a failed check, not a skipped render. Inspect untrusted hook, script and dependency changes
+before executing PR code: these host processes have the user's permissions, not an OS sandbox supplied by the guard.
+
+Pass a unique `--db claude_board_test_<seat>_render`, separate from other checks: the fixture helper truncates that named
+test database. It refuses a missing/default/non-test name, uses the Windows worktree's own test cluster (other hosts
+need local test Postgres provisioned first), asserts the actual
+pool address, seeds synthetic data, and serves the real built Board through the exported app on loopback port 0.
+It never calls `start()` or starts production pollers. The live-update stream is a fixed fixture; page data uses the
+real local test API/DB. Browser requests to other origins and WebSockets are blocked. No live board URL, real browser
+profile, owner credentials or private data is used. Renders never change product source.
+
+The final stdout JSON names `artifacts/render/<run>/receipt.json`. Paths in the receipt are relative to the worktree.
+It records the full SHA, whether sources are dirty, fixture, installed browser/version, test DB address, actual theme,
+route, errors, geometry findings and three PNGs at 375/768/1440 by 900 CSS pixels. Open the PNGs with `view_image`;
+source/geometry checks alone are not a visual review. For a GO require a clean source tree, matching PR head, a fresh
+build and a receipt with no page errors. A dirty exploratory render is labelled as such; a checkout changing during a
+render fails. Artifacts are ignored and are never uploaded or committed automatically.
+
+To practise spotting a **deliberate fixture defect**, use:
+
+```powershell
+pnpm render -- --db claude_board_test_r1_render --fixture overlap
+```
+
+Only that case injects a mobile gear collision; it does not describe a product regression. Inspect the 375 px PNG and
+report the visible overlap and receipt finding. The default fixture is `board`. Flags take precedence; `CB_TEST_DB`
+and `CB_RENDER_FIXTURE` are fallbacks only. `pnpm render -- --help` describes the entry point. Use the flag form in seats,
+without environment assignments in front of it, so the guard can read one explicit command.
+
+The real-browser regression check is opt-in too, and **never included in `pnpm test`**:
+
+```powershell
+node --test --test-concurrency=1 test/render-board.check.ts
+node db/setup.ts --test --stop
+```
+
+The opt-in check supplies its own per-process test DB name unless `CB_TEST_DB` already names one, and passes settings
+to the renderer as flags. Other project tests still use their documented test-DB environment.
+
+Stop only the test cluster owned by this worktree before removing it. The renderer closes its owned browser/server
+and DB connections and removes its temporary browser profile, including failure paths; it retains PNGs/receipt for
+review. Ordinary `test/render-browser.test.ts` tests browser selection and startup refusal without launching a browser.
+The live acceptance is a real Codex reviewer seat running changed tests, rendering/opening the page and reporting the
+known fixture overlap; neither this helper nor green tests give a GO automatically.
 
 ## Tests
 
