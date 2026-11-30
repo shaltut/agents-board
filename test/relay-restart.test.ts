@@ -70,6 +70,7 @@ for (const api of [false, true]) test(api
       assert.equal(existsSync(relaunched), false, 'no replacement while its mark is unfinished');
       await wait(23_000); // another bounded drain overruns on the same check: its reason is logged only once
       assert.equal((log().match(/restart deferred/g) ?? []).length, 1, 'one reason-only deferral line per pending restart');
+      assert.equal((log().match(/relay code changed; restarting/g) ?? []).length, 1, 'one restart announcement per pending restart (#5190)');
       assert.doesNotMatch(log(), /Synthetic restart line|can you act/);
       assert.equal(seatLockHolder(lock), first.pid, 'the deferred restart still owns a fresh lock');
       pendingMark.release();

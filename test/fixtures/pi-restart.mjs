@@ -5,7 +5,16 @@ import fs from 'node:fs';
 import { resolve } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 
-const stat = fs.statSync, spawn = cp.spawn;
+const stat = fs.statSync, spawn = cp.spawn, execFile = cp.execFile;
+cp.execFile = (command, args, options, callback) => {
+  if (command === 'herdr' && args[0] === 'agent' && args[1] === 'get' && process.env.CB_TEST_PI_GETS)
+    fs.appendFileSync(process.env.CB_TEST_PI_GETS, `${Date.now()}\n`);
+  return execFile(command, args, options, callback);
+};
+const interval = globalThis.setInterval;
+globalThis.setInterval = (callback, ms, ...args) => interval(callback.name === 'watchdog' ? () => {
+  if (!process.env.CB_TEST_WATCHDOG_PAUSE || !fs.existsSync(process.env.CB_TEST_WATCHDOG_PAUSE)) callback(...args);
+} : callback, ms, ...args);
 fs.statSync = (file, ...args) => {
   const result = stat(file, ...args);
   if (process.env.CB_TEST_RELAY_CHANGE && fs.existsSync(process.env.CB_TEST_RELAY_CHANGE)
