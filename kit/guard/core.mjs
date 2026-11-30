@@ -4115,7 +4115,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       if (bytes > 1024 * 1024) return 'shell scripts exceed the guard read limit (1 MB): split the command';
       const read = readings(text); // #4776: bash drops a script's carriage returns too
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
-      for (const t of read.flatMap((r) => unredirected(r)).flatMap(withUncommented)) {
+      for (const t of read.flatMap((r) => unredirected(r)).flatMap((r) => [...new Set([r, bareCommands(r)])]).flatMap(withUncommented)) {
         const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps);
         if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
@@ -4251,6 +4251,51 @@ export function revealed(command) {
     return /[ \t]$/.test(head) ? all : `${head} ${tool}`;
   });
   return set.size ? spaced.replace(VAR_USE, (all, a, b) => set.get(a ?? b) ?? all) : spaced;
+}
+
+// #5114: a shell takes quotes, backslashes (bash), backticks (PowerShell) and carets (cmd) out of a command word, so
+// r""m, \rm and "r"m run rm. This reading writes the words that stand where a command may as bare names, judged beside
+// the command as written (never instead of it), so it can only add a block. A command may stand first in a segment,
+// after assignments, a keyword or a launcher (then any later word too, unless wholly quoted, which is how an argument's
+// text is written), as a shell's -c or /c string, after eval or iex, and after find's -exec. A quoted argument anywhere
+// else stays as written. One pass: each token once, and a quoted assignment value is read to its first quote or \
+const COMMAND_TOKEN = /[;&|\n(){}]|[A-Za-z_]\w*\+?=(?:"[^"\\\n]*"|'[^'\\\n]*')[^\s;&|(){}]*|[^\s;&|(){}]+/g;
+const SPLITTERS = /["'\\^\x60]/;
+const QUOTED_PIECE = /\x22([\w.-]*)\x22|\x27([\w.-]*)\x27/g;
+// a backtick or caret only inside a word: a leading backtick opens a substitution in bash
+const ESCAPE_MARK = /(?:\\|(?<=[\w\x22\x27])[\x60^])(?=[A-Za-z])/g;
+// a name, or a path to one, perhaps with the quote that opens or closes a command string
+const BARE_NAME = /^[\x22\x27]?(?:[\w.:~\\/-]*[\\/])?[A-Za-z_][\w.-]*[\x22\x27]?$/;
+const WHOLLY_QUOTED = /^(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27)$/;
+const SHELL_STRING_FLAG = /^(?:-[a-z]*c|-co(?:m(?:m(?:a(?:nd?)?)?)?)?|\/\/?[ck])$/i;
+const TAKES_COMMAND = /^(?:eval|iex|invoke-expression|-(?:exec|execdir|ok|okdir))$/i;
+function bareWord(word) {
+  if (!SPLITTERS.test(word)) return word;
+  let bare = word.replace(QUOTED_PIECE, '$1$2');
+  if (!/[/:]|^\./.test(bare)) bare = bare.replace(ESCAPE_MARK, ''); // a path keeps its backslashes
+  return BARE_NAME.test(bare) ? bare : word;
+}
+export function bareCommands(text) {
+  if (!SPLITTERS.test(text)) return text;
+  let start = true, launched = false, shell = false, runs = false;
+  return text.replace(COMMAND_TOKEN, (token) => {
+    if (token.length === 1 && ';&|\n(){}'.includes(token)) {
+      start = true;
+      launched = shell = runs = false;
+      return token;
+    }
+    const here = start || runs;
+    const bare = here || (launched && !WHOLLY_QUOTED.test(token)) ? bareWord(token) : token;
+    const name = cmdName(bare);
+    if (here) {
+      const launches = LAUNCHERS.has(name) || SHELL_KEYWORD.has(name);
+      launched ||= launches;
+      start = launches || ASSIGNMENT.test(token) || (launched && token.startsWith('-'));
+    }
+    shell ||= POSIX_SHELLS.has(name) || RUNS_REST_SHELL.has(name) || name === 'su';
+    runs = TAKES_COMMAND.test(name) || TAKES_COMMAND.test(bare) || (shell && SHELL_STRING_FLAG.test(bare));
+    return bare;
+  });
 }
 
 // One decision for one tool call. req: { tool: 'shell' | 'edit' | 'ask' | 'unknown'; command?; role?; protectedBranches?;
@@ -5094,8 +5139,8 @@ export function evaluate(req) {
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
         const shown = revealed(written);
-        // #4777: and each again without the comments that hold a quote
-        for (const text of (shown === written ? [written] : [written, shown]).flatMap(withUncommented)) {
+        // #4777: and each again without the comments that hold a quote. #5114: and with split command words read bare
+        for (const text of [...new Set([written, shown, bareCommands(shown)])].flatMap(withUncommented)) {
           const danger = check(text);
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
