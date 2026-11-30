@@ -1074,6 +1074,111 @@ test('#4930: no seat runs an interpreter or an editor on the worker key folder',
   assert.match(shell(keyChanges[0]!, { CB_ROLE: 'builder' }).reason!, /worker key|outside|fence/i);
 });
 
+// #4921: reads no reader word names: a call inside an inline script, a listing piped into a reader, an archive cmdlet,
+// and a process's environment read after moving into its folder
+const scriptReads = [
+  // the card's own: node and python one-liners
+  `node -e "console.log(require('fs').readFileSync('.env','utf8'))"`, `node -p "require('fs').readFileSync('.env', 'utf8')"`, `node -e 'console.log(fs.readFileSync(".env.local").toString())'`,
+  `python -c "print(open('.env').read())"`, `python3 -c 'print(open(".env.production").read())'`, `py -3 -c "import pathlib; print(pathlib.Path('.env').read_text())"`,
+  // the script's own separators
+  `node -e "const fs = require('fs'); process.stdout.write(fs.readFileSync('.env'))"`, `python3 -c "import os; f = open(os.path.expanduser('~/.ssh/id_rsa')); print(f.read())"`,
+  `node -e "const s = require('fs').createReadStream('server.pem'); s.pipe(process.stdout)"`, `node -e "require('fs/promises').readFile('.npmrc','utf8').then(console.log)"`,
+  `deno eval "console.log(Deno.readTextFileSync('.env'))"`, `bun -e "console.log(await Bun.file('.env').text())"`, `ruby -e "puts File.read('.env')"`, `ruby -e 'puts File.readlines ".netrc"'`,
+  `perl -e 'open(F, "<", ".pgpass"); print <F>'`, `perl -e 'open my $f, "<", ".env"; print <$f>'`, "perl -ne 'print' .env", "ruby -pe '' .git-credentials", 'perl -pe1 ~/.aws/credentials',
+  `/usr/bin/python3 -c "print(open('/srv/app/.env').read())"`, `python.exe -c "print(open(r'C:\\app\\.env').read())"`, `python -c "print(open(\\".env\\").read())"`,
+  `bash -c "python3 -c 'print(open(\\".env\\").read())'"`,
+  // the other secret files
+  `python -c "import json; print(json.load(open('/home/u/.claude/.credentials.json')))"`, `node -p "require('/home/u/.claude/.credentials.json')"`, `node -p "require('./service-account.json').private_key"`,
+  `python -c "from pathlib import Path; print((Path.home() / '.aws' / 'credentials').read_text() if 0 else Path.home().joinpath('.netrc').read_text())"`,
+  `python -c "from pathlib import Path; print((Path.home() / '.ssh' / 'id_ed25519').read_bytes())"`, `node -e "console.log(require('fs').readFileSync(process.env.TMPDIR + '/cb-seat-x.claude.json','utf8'))"`,
+  "node -e \"console.log(require('fs').readFileSync(`${process.env.HOME}/.ssh/id_rsa`, 'utf8'))\"",
+  // copied where a later read is free
+  `python -c "import shutil; shutil.copy('.env', '/tmp/x')"`, `node -e "require('fs').copyFileSync('.env', '/tmp/x')"`,
+  // a name that keeps the path, and a path handed in
+  `python3 -c "p = '.env'; print(open(p).read())"`, `node -e "const p = '.env'; console.log(require('fs').readFileSync(p, 'utf8'))"`,
+  `python3 -c "from pathlib import Path; p = Path('.env'); print(p.read_text())"`, `python3 -c "import sys; print(open(sys.argv[1]).read())" .env`,
+  `node -e "console.log(require('fs').readFileSync(process.argv[1], 'utf8'))" .env`,
+  "python3 - .env <<'EOF'\nimport sys\nprint(open(sys.argv[1]).read())\nEOF", `cd w && python3 -c "import sys; print(open(sys.argv[1]).read())" "deploy/.env" | tail -3`,
+  // after strings that hold the other quote
+  `python3 -c "print(\\"don't\\", open('.env').read())"`, "python3 - <<'EOF'\n# it's the settings file\nprint(\"a 'b\", open('.env').read())\nEOF",
+  // heredocs
+  "python3 - <<'EOF'\nprint(open('.env').read())\nEOF", "node <<EOF\nconst fs = require('fs')\nconsole.log(fs.readFileSync('.env', 'utf8'))\nEOF",
+  "cat <<'EOF' | python3\nwith open('.env') as f:\n    print(f.read())\nEOF",
+  // process environments
+  `python3 -c "print(open('/proc/1234/environ').read())"`, `python3 -c "import sys; p = sys.argv[1]; print(open(f'/proc/{p}/environ').read())"`,
+  `python3 -c "print(open('/proc/%s/environ' % 7).read())"`, `node -e "console.log(require('fs').readFileSync('/proc/' + pid + '/environ', 'utf8'))"`,
+  'cd /proc/1234 && cat environ', 'cd /proc/$(pgrep opencode); strings ./environ', 'pushd /proc/self && xargs -0 -n1 < environ', 'cd /proc && cat 1234/environ', String.raw`cd /proc/"$pid" && tr '\0' '\n' < environ`,
+];
+const pipedReads = [
+  // the worker keys
+  'ls ~/.claude-board/keys | xargs cat', 'find ~/.claude-board/keys -type f | xargs cat', 'ls -d ~/.claude-board/keys/* | xargs -n1 head', 'find "$HOME/.claude-board/keys" -print0 | xargs -0 cat',
+  'ls ~/.claude-board/keys/* | while read f; do cat "$f"; done', 'find $CB_KEY_DIR -type f | while read f; do echo "$f"; cat "$f"; done', 'for f in ~/.claude-board/keys/*; do cat "$f"; done',
+  String.raw`gci ~\.claude-board\keys | Get-Content`, String.raw`Get-ChildItem $HOME\.claude-board\keys -File | % { Get-Content $_.FullName }`, String.raw`ls $env:USERPROFILE\.claude-board\keys | Select-String .`,
+  'find ~/.claude-board/keys -type f | xargs -I{} cp {} /tmp/x',
+  // Claude's credentials, which a listing of its folder with hidden files hands on
+  String.raw`gci ~\.claude -Force -File | Get-Content`, 'find ~/.claude -maxdepth 1 -type f | xargs cat', 'ls -a ~/.claude | xargs -I{} cat ~/.claude/{}', String.raw`Get-ChildItem -Force $HOME\.claude | % { gc $_.FullName }`,
+  // packed
+  String.raw`Compress-Archive -Path ~\.claude-board\keys -DestinationPath x.zip`, String.raw`Compress-Archive $HOME\.claude-board\keys\* C:\temp\k.zip`, 'Compress-Archive -Path .env -DestinationPath x.zip',
+];
+const scriptUses = [
+  'node --env-file=.env server/main.ts', 'node --env-file=.env -e "console.log(1)"', `node -e "require('dotenv').config({ path: '.env' }); console.log(process.env.PORT)"`,
+  `python3 -c "from dotenv import load_dotenv; load_dotenv('.env')"`, `python -c "import os; print(os.path.exists('.env'))"`, `node -e "console.log(require('fs').existsSync('.env'))"`,
+  `python -c "import os; print(os.path.getsize('.env'))"`, `node -e "process.loadEnvFile('.env')"`,
+  // templates, other files, and the name as data
+  `python -c "print(open('.env.example').read())"`, `node -e "console.log(require('fs').readFileSync('.env.sample', 'utf8'))"`, `python -c "open('.env','w').write(open('.env.example').read())"`,
+  `python -c "open('.env', 'w').write('PORT=1')"`, `node -e "require('fs').writeFileSync('.env', 'PORT=1')"`, `python -c "import shutil; shutil.copy('.env.example', '.env')"`,
+  `python -c "print('.env' in open('.gitignore').read())"`, `node -e "console.log(require('fs').readFileSync('.gitignore','utf8').includes('.env'))"`,
+  `python -c "from pathlib import Path; print('.env' in Path('.gitignore').read_text())"`, `python -c "s = open('README.md').read(); print(s.replace('.env', 'x'))"`,
+  // a property, not a file
+  `node -e "const e = { key: 1 }; console.log(require('fs').readFileSync('a.json', 'utf8'), e.key)"`, `node -e "rows.forEach(row => fs.readFileSync(row.pem))"`,
+  `node -e "console.log(require('fs').readFileSync('a.txt','utf8'), process.env.HOME, import.meta.env)"`, `python -c "import os; print(open('a').read(), os.environ.get('HOME'))"`,
+  `node -e "console.log(JSON.parse(require('fs').readFileSync('package.json')).name)"`, `python3 -c "p = 'notes.md'; print(open(p).read())"`,
+  "perl -ne 'print if /x/' notes.md", "perl -ne 'print if /\\.env/' notes.md", 'ruby -rjson tools/check.rb docs/env.md', `node -e "console.log(require('fs').readFileSync(process.argv[1], 'utf8'), [{}].map(e => e.key))" notes.md`,
+  `python3 -c "import sys; print(open(sys.argv[1]).read())" notes.md`, 'node --env-file=.env -e "console.log(require(\'fs\').readFileSync(process.argv[1], \'utf8\'))" notes.md',
+`perl -e 'print "see .env\\n"'`, "python3 - <<'EOF'\nprint(open('db/schema.sql').read())\nEOF",
+  // text
+  'grep -rn "readFileSync(" kit', `git commit -m "guard: refuse node -e reading .env"`, `cb log 1 "python -c open('.env') ran"`,
+  "cat > notes.md <<'EOF'\nUse open('.env') never.\nEOF",
+  // a script handed one file, with a secret file's name in another command of the line
+  `python3 -c "import sys; print(open(sys.argv[1]).read())" notes.md; echo "settings are in .env"`,
+  "python3 - <<'EOF'\nimport sys\nprint(open(sys.argv[1]).read() if sys.argv[1:] else '')\nEOF\nls -l server.key",
+  `node -e "console.log(require('fs').readFileSync(process.argv[1], 'utf8'))" notes.json && echo "rows.map(r => r.key)"`,
+  // a call written inside a string is text the script handles, as an edit of a test file is
+  "python3 - <<'EOF'\np = 'test/guard.test.ts'\ns = open(p).read()\ns = s.replace(\"readFileSync('.env')\", 'x')\nopen(p, 'w').write(s)\nEOF",
+  `node -e "const s = 'open(\\".env\\")'; console.log(s)"`,
+  // listings that read nothing, and other folders
+  'ls ~/.claude-board/keys | wc -l', 'ls ~/.claude-board/keys | xargs ls -l', 'find ~/.claude-board/keys -type f | xargs stat', String.raw`gci ~\.claude-board\keys | Select-Object Name`,
+  'ls ~/.claude-board/keys | grep claude', 'for f in ~/.claude-board/keys/*; do echo "$f"; done; cat notes.md', 'ls ~/.claude-board/keys && ls docs | xargs cat',
+  'ls ~/.claude/projects | xargs ls', 'find ~/.claude/projects -name "*.jsonl" | xargs grep -l x', 'find ~/.claude/skills -name SKILL.md | xargs cat',
+  'ls ~/.claude | grep json', 'find ~/.claude/agents -name "*.md" | xargs cat', 'ls ~/.claude | wc -l', 'ls -a ~/.claude/agents | xargs cat', 'ls -a ~/w | xargs cat', 'Compress-Archive -Path src -DestinationPath x.zip',
+  'cd /proc && cat cpuinfo', 'cd /proc/1234 && cat status', 'cd /proc/1 && ls; cd /c/w && cat docs/environ', 'cd /tmp && cat environ',
+];
+test('#4921: no seat reads a secret file from an inline script, a piped listing, an archive or after moving into /proc', () => {
+  const judged = (c: string) => evaluate({ tool: 'shell', command: c, role: 'builder' }).allow;
+  assert.deepEqual([...scriptReads, ...pipedReads].filter(judged), []);
+  assert.deepEqual(scriptUses.filter((c) => !judged(c)), []);
+  for (const role of ROLES.filter((r) => r !== 'builder')) {
+    blocksByRole(role, [...scriptReads, ...pipedReads].filter((_, i) => i % 7 === 0));
+    passes(role, scriptUses.filter((c, i) => i % 7 === 0 && !c.startsWith('git ')));
+  }
+  assert.match(evaluate({ tool: 'shell', command: scriptReads[0]!, role: 'builder' }).reason!, /secret files/);
+});
+
+test('#4921: long runs of calls, quotes, listings and moves in scripts are read in linear time', () => {
+  const budget = machineBudget();
+  const kb = (s: string) => s.repeat(Math.ceil(200000 / s.length));
+  const code = (body: string) => `python3 -c "${body}" .env`;
+  for (const [name, command] of [['open calls', code(kb('open( '))], ['open parens', code('open' + kb('('))], ['open quotes', code(kb("open(' "))], ['method calls', code(kb('.read_text() '))],
+    ['closers before a method', code(kb(')') + '.read_text()')], ['pairs before a method', code(kb('a()') + '.read_text()')], ['methods after pairs', code(kb('().read_text'))],
+    ['kept names', code(kb("a = '.env'; "))], ['uses of names', code("a = '.env'; " + kb('open(a) '))], ['copies', code(kb('copy( '))], ['argv', code(kb('open(argv) '))],
+    ['environ pieces', code(kb("open('/proc/' "))], ['perl opens', `perl -e "${kb('open my $f, ')}" .env`], ['perl flags', 'perl ' + kb('-n ') + '.env'], ['one long flag', 'perl -' + 'n'.repeat(200000) + '! .env'],
+    ['keys pipes', 'ls ~/.claude-board/keys ' + kb('| xargs ')], ['claude pipes', 'find ~/.claude ' + kb('| xargs ')], ['claude names', 'find ' + kb('~/.claude ') + '| xargs cat'],
+    ['listing flags', 'ls ~/.claude ' + kb('-x ') + '| xargs cat'], ['filter names', kb('perl ') + '.env'], ['filter flags', 'ruby ' + kb('-ne "') + '.env'], ['unclosed literals', code("open('" + kb('"x ') )], ['long literal', code("open('" + 'a'.repeat(200000) + "')")],
+['proc moves', kb('cd /proc/1; ')], ['proc pieces', 'cat environ; cd ' + kb('/proc/$(')], ['environ words', 'cd /proc; cat ' + kb('1/environ ')]]) {
+    withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
 test('#3222 S6: long runs of folder names, globs, quotes and moves are read in linear time', () => {
   const budget = machineBudget();
   const kb = (s: string) => s.repeat(Math.ceil(200000 / s.length));
@@ -3715,5 +3820,32 @@ test('#4844: env clearing the environment inside a command string is judged as t
   for (const role of ['builder', 'reviewer', 'lead']) {
     assert.deepEqual([...refused.filter((c) => !/CB_ROLE or CB_AGENT/.test(evaluate({ tool: 'shell', command: c, role }).reason ?? '')).map((c) => `must refuse: ${c}`),
       ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+// #4921 review: past the reader's own limits (300 characters of a call, 16 held names) a secret read is refused, not allowed
+test('#4921: an inline script that passes the reader\'s limits and names a secret file is refused', () => {
+  const pad = 'a'.repeat(310);
+  const rows = [
+    `node -e "require('fs').readFileSync(('${pad}', '.env'))"`, `python3 -c "open(('${pad}', '.env')[1])"`,
+    `python3 -c "from pathlib import Path; Path('${pad}', '.env').read_text()"`, `python3 -c "import shutil; shutil.copy(('${pad}', '.env'), 'x')"`,
+    `node -e "const k='.env'; console.log(require('fs').readFileSync(('${pad}', k), 'utf8'))"`, `python3 -c "k='.env'; open(('${pad}', k)[1])"`,
+    `python3 -c "import os; k=os.path.join('a', '.env'); open(('${pad}', k)[1])"`, `node -e "const k=\`.env\`; require('fs').readFileSync(('${pad}', k))"`,
+    `node -e "${Array.from({ length: 17 }, (_, i) => `const k${i}='x.pem';`).join('')} require('fs').readFileSync(k16)"`,
+    `python3 -c "${Array.from({ length: 17 }, (_, i) => `k${i}='x.pem'`).join('; ')}; open(k16)"`,
+  ];
+  for (const command of rows) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, false, command.slice(0, 80));
+  // a long call that names no secret file stays allowed
+  const plain = [`node -e "require('fs').readFileSync(('${pad}', 'notes.md'))"`, `python3 -c "${Array.from({ length: 17 }, (_, i) => `k${i}='x.txt'`).join('; ')}; open(k16)"`];
+  for (const command of plain) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, command.slice(0, 80));
+});
+
+// #4921 review: a held name checked against the whole statement once per cut read took 5 s at 800 KB
+test('#4921: many reads cut at the cap, with a held name, are read in linear time', () => {
+  const budget = machineBudget();
+  const call = `open(("${'a'.repeat(310)}", "n")[1]), `;
+  const calls = call.repeat(Math.ceil(800000 / call.length));
+  for (const [name, command] of [['python list', `python3 -c 'k=".env"; x=[${calls}]'`], ['python 200 KB', `python3 -c 'k=".env"; x=[${calls.slice(0, 200000)}]'`]]) {
+    withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
   }
 });

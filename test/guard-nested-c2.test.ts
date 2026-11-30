@@ -125,3 +125,24 @@ test('an option with a value before -c does not hide the string; cmd expansions 
   ]);
   assert.equal(run('builder', String.raw`cmd /c "echo %X:~0,3%"`).allow, true);
 });
+
+// PR 323 review 4
+test('ordinary bash -c commands that trim or convert a positional stay allowed', () => {
+  for (const c of [`bash -c 'mv "$1" "\${1%.ts}.js"' _ src/a.ts`, `bash -c 'convert "$1" "\${1%.*}.png"' _ img/a.jpg`, `bash -c 'tar czf "\${1%/}.tgz" "$1"' _ dist/`,
+    `bash -c 'pandoc "$1" -o "\${1%.md}.html"' _ docs/a.md`, `bash -c 'out="\${1%.ts}.js"; cp "$1" "$out"' _ src/a.ts`, `bash -c 'cp "$1" "\${1}.bak"' _ notes.txt`,
+    `bash -c 'for f in "$@"; do mv "$f" "\${f%.js}.mjs"; done' _ a.js b.js`, `sh -c 'gzip -k "$1" && mv "\${1}.gz" out/' _ big.log`, `bash -c 'cat "\${1#./}"' _ ./a.txt`]) {
+    assert.equal(run('builder', c).allow, true, c);
+  }
+});
+
+test('loop words with a shift and set -- with $@ are judged in linear time', () => {
+  for (const kb of [4, 8, 12, 100]) {
+    const loop = `bash -c '${'while '.repeat(kb * 170)}echo x > ".co$1"' _ dex/hooks.json`;
+    const setrow = `bash -c '${'set -- a ; '.repeat(kb * 90)}echo "$@"' _ .claude/settings.json`;
+    for (const c of [loop, setrow, `bash -c 'set -- ${'a '.repeat(kb * 200)}; echo $@'`, `bash -c '${'for '.repeat(kb * 200)}shift'`]) {
+      const t = process.hrtime.bigint();
+      run('builder', c);
+      assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 3000, `${kb} KB ${c.slice(0, 30)}`);
+    }
+  }
+});
