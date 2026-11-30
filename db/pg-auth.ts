@@ -12,7 +12,8 @@ import { join, resolve } from 'node:path';
 
 const ROOT = join(import.meta.dirname, '..');
 const OWN_HOST = ['127.0.0.1', 'localhost', '::1', '[::1]'];
-// Windows routes all of 127/8 to loopback; URL normalizes numeric IPv4 (0x7f000001 -> 127.0.0.1) and IPv4-mapped IPv6
+// Windows routes all of 127/8 to loopback; postgres: is a non-special URL scheme, so new URL normalizes IPv6 literals
+// (including IPv4-mapped [::ffff:127.0.0.1] -> [::ffff:7f00:1]) but leaves hostnames raw (case and a trailing dot).
 const isLoopback = (host: string) => OWN_HOST.includes(host) || /^127\.\d+\.\d+\.\d+$/.test(host) || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host);
 
 export const passwordFile = (dir: string) => join(dir, 'cb-password');
@@ -98,16 +99,17 @@ export function localAuth(url: string, root = ROOT): { password?: () => string; 
   let u: URL;
   try { u = new URL(url); } catch { return {}; } // a list of hosts: not one of the private clusters
   const tls = u.searchParams.get('sslmode') ?? u.searchParams.get('ssl') ?? process.env.PGSSLMODE ?? 'disable';
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
   // the private clusters speak no TLS, so a URL that asks for it is someone's own server
-  if (u.password || u.searchParams.has('password') || !isLoopback(u.hostname) || !['disable', 'false'].includes(tls)) return {};
+  if (u.password || u.searchParams.has('password') || !isLoopback(host) || !['disable', 'false'].includes(tls)) return {};
   const port = Number(u.port || 5432);
-  const own = OWN_HOST.includes(u.hostname);
+  const own = OWN_HOST.includes(host);
   const answering = { inClear: false };
   return {
     password: () => (answering.inClear ? '' : (own ? clusterPassword(port, root) : undefined) ?? process.env.PGPASSWORD ?? ''),
     // postgres.js expects the socket it is given to be on its way: what it writes meanwhile is sent once it connects
     socket: (options) => {
-      const socket = scramOnlySocket(u.hostname, port, own, root, answering) as Socket & { host?: string; port?: number };
+      const socket = scramOnlySocket(host, port, own, root, answering) as Socket & { host?: string; port?: number };
       socket.host = options.host[0]; // for postgres.js's own error messages
       socket.port = options.port[0];
       socket.connect(options.port[0], options.host[0]);

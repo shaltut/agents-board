@@ -186,8 +186,8 @@ test('a password is offered only to the cluster it belongs to, on this machine, 
   // postgres.js reads a list of hosts; new URL does not: connect() must not start failing on one
   assert.deepEqual(localAuth('postgres://cb@127.0.0.1:5999,127.0.0.1:5998/x', root), {}, 'a list of hosts');
   if (process.platform !== 'win32') { assert.deepEqual(localAuth('postgres://cb@127.0.0.1:5999/x', root), {}); return; }
-  for (const host of ['127.0.0.1', 'localhost', '[::1]'])
-    assert.equal((localAuth(`postgres://cb@${host}:5999/x`, root).password as () => string)(), 'a-password-that-must-stay-here-000000', host);
+  for (const host of ['127.0.0.1', 'localhost', 'LOCALHOST', 'localhost.', '[::1]'])
+    assert.equal((localAuth(`postgres://cb@${host}:5999/x`, root).password as (() => string) | undefined)?.(), 'a-password-that-must-stay-here-000000', host);
   // another loopback address (127.0.0.2) is never one of our private clusters, so it never gets the cluster's password
   assert.equal((localAuth('postgres://cb@127.0.0.2:5999/x', root).password as (() => string) | undefined)?.(), '', '127.0.0.2 never gets a cluster password');
   // no cluster of ours there: PGPASSWORD still works for one started by hand
@@ -389,6 +389,19 @@ for (const [way, steps] of [['in clear text', [3]], ['as its md5', [5]]] as [str
       await settle();
       assert.ok(!fake.heard().includes(SHELL_PASSWORD), 'the password itself was sent');
       assert.doesNotMatch(fake.heard(), /md5[0-9a-f]{32}/, 'an md5 of it was sent');
+    } finally { delete process.env.PGPASSWORD; await sql.end({ timeout: 1 }); await fake.end(); }
+  });
+
+for (const host of ['LOCALHOST', 'localhost.'])
+  test(`PGPASSWORD is not sent in clear text when localhost is spelled ${host}`, { skip, timeout: 60_000 }, async () => {
+    const port = await freePort();
+    const fake = await impostor(port, [3]);
+    process.env.PGPASSWORD = SHELL_PASSWORD;
+    const sql = shellClient(port, host);
+    try {
+      await assert.rejects(async () => { await sql`select 1`; }, /PGPASSWORD is sent only by SCRAM.*database URL/s);
+      await settle();
+      assert.ok(!fake.heard().includes(SHELL_PASSWORD), 'the password itself was sent');
     } finally { delete process.env.PGPASSWORD; await sql.end({ timeout: 1 }); await fake.end(); }
   });
 

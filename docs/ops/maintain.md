@@ -1192,14 +1192,14 @@ themselves; no URL or `.env` holds it. Which folder serves each port is noted in
   say anything: stop that cluster from where it was started (`netstat -ano` shows which process listens). A `cb` that
   connects without starting or setting up anything does not make this check.
 - **Only the cluster itself gets its password.** Setup changes a running server only after the server says its data
-  folder is that `.pgdata` (after a crash, `postmaster.pid` can name another cluster's process and port). On this
-  machine's loopback (plain, single-host connections with no password in the URL), clients send no password itself and no
-  md5 of it, not even the one in `PGPASSWORD`: only SCRAM. Where a cluster's password would be used, they also need the
-  server to prove it holds the same password. So a program that took a cluster's port, crashed or stopped, is sent no
-  password. **"is not the cluster in ..."** or **"is not the Postgres this password belongs to"**: if no Postgres runs
-  from that folder, delete its `postmaster.pid`, then run `node db/setup.ts --test` in that checkout. **"PGPASSWORD is
-  sent only by SCRAM"**: a server you run yourself that asks for md5 or clear text needs its password in the database
-  URL, or SCRAM.
+  folder is that `.pgdata` (after a crash, `postmaster.pid` can name another cluster's process and port). On plain,
+  single-host connections to `localhost`, `127/8` or `::1` (with no password in the URL), clients send no password
+  itself and no md5 of it, not even the one in `PGPASSWORD`: only SCRAM. Where a cluster's password would be used, they
+  also need the server to prove it holds the same password. So a program that took a cluster's port, crashed or stopped,
+  is sent no password. **"is not the cluster in ..."** or **"is not the Postgres this password belongs to"**: if no
+  Postgres runs from that folder, delete its `postmaster.pid`, then run `node db/setup.ts --test` in that checkout.
+  **"PGPASSWORD is sent only by SCRAM"**: a server you run yourself that asks for md5 or clear text needs its password
+  in the database URL, or SCRAM.
 - **"the cluster folder ... is not used"**: an owner can always give itself access again, and on the data drives another
   user can make a `.pgdata` before you do. So before making, closing or starting a cluster, its folder, everything in it
   and the folder it is in must belong to you, SYSTEM or the administrators, with no link inside. If you did not make what
