@@ -1403,15 +1403,18 @@ function aliasReason(hitText) {
 // path is read once from each start)
 const GIT_CONFIG_FILE = /(?:^|[\s"'=:(\\/~<>])(?:\.git[\\/]+(?:(?:worktrees|modules)[\\/]+[^\s"';&|)>\\/]+[\\/]+)?config(?:\.worktree)?|\.gitconfig|\.config[\\/]+git[\\/]+config|gitconfig)(?=[\s"';&|)<>`]|$)/i;
 const GIT_CONFIG_WRITE = 'a write to a git config file (.git/config, ~/.gitconfig and the like) can add an alias or include that renames a git subcommand past the commit, push and merge rules: change a setting with git config (never alias.* or include.*); one that needs the file itself: cb ask';
+// (config with quote pairs or backslashes inside, as unhide reads it; one cheap test, not an unhide pass per command)
+const CONFIG_HINT = /c\W*o\W*n\W*f\W*i\W*g/i;
 // per segment, like the fence: the segment names a git config file and redirects into it or has a writer (not git: git
 // config's own writes are gitHides'); the joined text is judged as well as the raw lines (rawAndJoined)
 function gitConfigFileWrite(raw) { return rawAndJoined(gitConfigFileWriteOne)(raw); }
 function gitConfigFileWriteOne(command) {
-  // (config with quote pairs or backslashes inside, as unhide reads it; one cheap test, not an unhide pass per command)
-  if (!/c\W*o\W*n\W*f\W*i\W*g/i.test(command)) return null;
+  if (!CONFIG_HINT.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '> ').replace(BOTH_TO, '> ');
   // the fence's spellings of a path: quote pairs and a backslash inside a word, ./ and seg/../ folded (.git/con""fig)
   const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f));
+  // #5097: a quoted or escaped target as the whole word, which a segment's cut at a quoted separator would hide
+  if (spelledRedirect(text, spelledAs(CONFIG_HINT, named))) return GIT_CONFIG_WRITE;
   for (const seg of text.match(SEGMENTS) ?? []) {
     if (!named(seg)) continue;
     for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (named(` ${m[1] ?? ''}`)) return GIT_CONFIG_WRITE;
@@ -3202,14 +3205,16 @@ function targetWord(text, from, esc, outer) {
 }
 // what ends a word for fencePath, held together when quotes made it part of one
 const WORD_BREAKS = /[\s"';&|()<>]+/g;
+// is such a word, as written or with its blanks and separators held together, a path the rule guards?
+const spelledAs = (hint, guarded) => (word) => hint.test(word) && (guarded(` ${word}`) || guarded(` ${word.replace(WORD_BREAKS, '_')}`));
 // the command as written, and again with the quote idioms and escaped quotes read as marks
-function spelledRedirect(text) {
+function spelledRedirect(text, hit) {
   const plain = text.replaceAll(MARK, '_').replaceAll(MARK2, '_'), idioms = plain.replace(QUOTE_IDIOM, MARK);
   const views = [plain, idioms, idioms.replace(ESCAPED_QUOTE, MARK), plain.replace(SINGLE_RUN, MARK), idioms.replace(DOUBLE_RUN, MARK2)];
-  return [...new Set(views)].some(redirectWords);
+  return [...new Set(views)].some((view) => redirectWords(view, hit));
 }
 // every > is read, one inside quotes too. bashReader says which quote holds it; where it cannot follow, none is assumed
-function redirectWords(text) {
+function redirectWords(text, hit) {
   const bash = bashReader(text), limit = 8 * text.length + 4096;
   let spent = 0;
   for (let at = text.indexOf('>'); at >= 0; at = text.indexOf('>', at + 1)) {
@@ -3223,7 +3228,7 @@ function redirectWords(text) {
       // targets that read each other over and over are no real command: fail closed, and stay linear
       spent += read;
       if (spent > limit) return true;
-      if (word !== null && RAW_HINT.test(word) && (fencePath(` ${word}`) || fencePath(` ${word.replace(WORD_BREAKS, '_')}`))) return true;
+      if (word !== null && hit(word)) return true;
     }
   }
   return false;
@@ -3310,7 +3315,7 @@ function fenceWriteOne(command) {
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
   if (GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
   // #5094: before the whole text is asked for a fence path, as a quoted blank can hide one from it
-  if (spelledRedirect(text)) return FENCE;
+  if (spelledRedirect(text, spelledAs(RAW_HINT, fencePath))) return FENCE;
   if (!fencePath(text)) return null;
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
