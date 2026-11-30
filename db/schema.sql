@@ -3593,14 +3593,17 @@ end $$;
 -- What a session is told when it binds (cb iam) and in cb brief: Ahmed's rules and rulings (global first), then live
 -- facts and gotchas not past review (Ahmed's first, then newest), then runbook titles. Never a proposal. Hard cap of
 -- 20 entries and 2000 characters of titles, because ~20 sessions pay for it; total says how many exist (cb mem find).
-create function cb.mem_pack(project text default null, machine text default null) returns jsonb language plpgsql stable as $$
+-- #5023: within each kind group, scope and authority, tags matching the session's area or role come before recency.
+create function cb.mem_pack(project text default null, machine text default null, area text default null, role text default null)
+returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
 declare p text := cb._mem_scope(project); mc text := nullif(lower(trim(machine)), '');
+        context_tags text[] := array_remove(array[nullif(cb.norm_tag(area), ''), nullif(cb.norm_tag(role), '')], null);
 begin
   return (with c as (
     select m.id, m.project, m.kind, m.title, m.authority, m.created_by, m.review_after,
            row_number() over (order by case when m.kind in ('rule', 'ruling') then 0 when m.kind in ('fact', 'gotcha') then 1 else 2 end,
-                                       m.project is not null, m.authority <> 'ahmed', m.id desc) as n
+                                       m.project is not null, m.authority <> 'ahmed', m.tags && context_tags desc, m.id desc) as n
       from cb.memories m
      where m.status = 'active' and (m.project is null or m.project = p) and (m.machine is null or m.machine = mc)
        and not (m.kind in ('fact', 'gotcha') and coalesce(m.review_after < current_date, false))
