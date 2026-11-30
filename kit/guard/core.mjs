@@ -1860,7 +1860,7 @@ function canonical(word, here = null) {
   return lead + parts.join('/');
 }
 // the words that mean the folder the shell stands in read as ., and $( ) around a ProgramData variable comes off
-const CWD_WORD = /\$?\([ \t]{0,8}(?:pwd(?:[ \t]{1,8}-[lp])?|get-location|gl)[ \t]{0,8}\)(?:\.(?:provider)?path(?!\w))?|\x60pwd\x60|(?:\$\{pwd\}|\$pwd(?!\w))(?:\.(?:provider)?path(?!\w))?|%cd%|!cd!|(?<![^\s\x22\x27=])~\+(?!\w)/gi;
+const CWD_WORD = /\$?\([ \t]{0,8}(?:pwd(?:[ \t]{1,8}-[lp])?|get-location|gl)[ \t]{0,8}\)(?:\.(?:provider)?path(?!\w))?|\x60pwd\x60|(?:\$\{pwd\}|\$pwd(?!\w))(?:\.(?:provider)?path(?!\w))?|%cd%|!cd!|(?<![^\s\x22\x27=>])~\+(?!\w)/gi;
 const WRAPPED_DATA = new RegExp(String.raw`\$\([ \t]{0,8}(${DATA_VAR})[ \t]{0,8}\)`, 'gi');
 // a cd behind a bracket, a { , a shell keyword or the opening of a shell's command string, and cd.. or cd\ written
 // together
@@ -1868,7 +1868,12 @@ const BEHIND = /^(?:[^{]*\{)?(?:[\s({\x22\x27]|(?:then|do|else|builtin|command|c
 const GLUED_CD = /^(\s*(?:cd|chdir))(?=\.\.|[\\/])/i;
 const spellOut = (seg) => seg.replace(BEHIND, '').replace(GLUED_CD, '$1 ').replace(WRAPPED_DATA, '$1').replace(CWD_WORD, '.');
 // the folder the last cd left, as the shell writes it
-const OLD_WORD = /\$\{?OLDPWD(?!\w)\}?|(?<![^\s\x22\x27=])~-(?!\w)/g;
+const OLD_WORD = /\$\{?OLDPWD(?!\w)\}?|(?<![^\s\x22\x27=>])~-(?!\w)/g;
+// a folder of the shell's stack: ~1, ~+1, ~-1, $DIRSTACK, $(dirs +1). Which one is not followed: it is taken for a
+// protected folder a cd on this line went to
+const STACK_WORD = /(?<![^\s\x22\x27=>])~[+-]?\d{1,3}(?![\w.~-])|\$\{?DIRSTACK(?:\[[^\]\n]{0,8}\])?(?!\w)\}?|(?:\$\(|\x60)[ \t]{0,8}dirs(?:[ \t]{1,8}-l)?[ \t]{1,8}[+-]\d{1,3}(?:[ \t]{1,8}-l)?[ \t]{0,8}[)\x60]/g;
+// a folder put back into a segment as a word: ProgramData itself by one name, as some of its spellings hold blanks
+const asWord = (path) => () => (DATA_ITSELF.test(path) ? '$ProgramData' : path);
 // where a cd leaves the shell, as far as its words say: the word under ProgramData if one is, else the last. No real
 // folder's name is longer than the cap, which keeps a long chain of cds linear
 function movedTo(seg, here) {
@@ -1876,10 +1881,12 @@ function movedTo(seg, here) {
   const at = to.find((p) => SYSTEM_ABOVE.test(p)) ?? to.at(-1);
   return at && at.length <= 300 ? at : null;
 }
-// the way back: cd - to the folder the last cd left, popd to the one the last pushd left. pushd +N goes to one pushed
-// before: a ProgramData among them is taken for it. popd +N only drops an entry
+// the way back: cd - to the folder the last cd left, popd to the one the last pushd left. pushd +N (zsh: cd +N too), and
+// a bare pushd, which swaps, go to one the stack holds: a protected folder a cd went to is taken for it. popd +N only
+// drops an entry
 const PUSHES = /^\s*(?:pushd|push-location)\s/i;
-const ROTATES = /^\s*(?:pushd|push-location)\s+[+-]\d/i;
+const ROTATES = /^\s*(?:pushd|push-location|cd|chdir)\s+[+-]\d/i;
+const SWAPS = /^\s*pushd(?![\w-])[\s\d)}\x22\x27]*$/i; // judged with the redirects off
 const POPS = /^\s*(?:popd|pop-location)(?![\w-])(?!\s+[+-]\d)/i;
 const CD_BACK = /^\s*(?:cd|chdir|set-location|sl|pushd|push-location)\s+(?:(?:-[LPe]|--)\s+)*["']?-(?![\w-])/i;
 const composed = (seg) => {
@@ -3459,22 +3466,23 @@ function fenceWriteOne(command) {
   if (named && DEFINES_FN.test(blankQuoted(text))) return FENCE;
   if (named && (text.match(SEGMENTS) ?? []).some(cutsGitCall)) return FENCE;
   // here: the folder the shell stands in, followed only when the command names a parent of the machine-wide folder
-  let inFence = false, above = false, here = null, left = null, dataPushed = null;
+  let inFence = false, above = false, here = null, left = null, held = null;
   const pushed = [];
   const printed = lonePrint(command);
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   for (const line of text.match(SEGMENTS) ?? []) {
     const spelled = parent ? spellOut(line) : line;
-    const seg = left ? spelled.replace(OLD_WORD, () => left) : spelled;
+    const back = left ? spelled.replace(OLD_WORD, asWord(left)) : spelled;
+    const seg = held ? back.replace(STACK_WORD, asWord(held)) : back;
+    const swaps = !!held && SWAPS.test(seg.replace(REDIRECT_TARGET, ' '));
     // #4590: a cd's own redirect is opened by the shell before cd runs, so it is judged by its own target, never skipped
-    if (CD.test(seg)) {
+    if (swaps || CD.test(seg)) {
       if (redirects(seg, false)) return FENCE;
-      const rotates = ROTATES.test(seg);
-      const to = !parent ? null : rotates ? dataPushed ?? pushed.at(-1) ?? here : CD_BACK.test(seg) ? left : movedTo(seg, here);
-      if (!rotates && PUSHES.test(seg)) {
-        pushed.push(here);
-        if (here && DATA_ITSELF.test(here)) dataPushed = here;
-      }
+      const rotates = swaps || ROTATES.test(seg);
+      const to = !parent ? null : rotates ? held ?? pushed.at(-1) ?? here : CD_BACK.test(seg) ? left : movedTo(seg, here);
+      if (!rotates && PUSHES.test(seg)) pushed.push(here);
+      // ProgramData or another parent itself is kept before a folder under one
+      if (to && (DATA_ITSELF.test(to) || PARENT_ITSELF.test(to) || (!held && SYSTEM_ABOVE.test(` ${to}`)))) held = to;
       [left, here] = [here, to];
       inFence = fenceDir(seg) || (above && SYSTEM_RELATIVE.test(` ${cdArgument(seg)}`)) || (!!here && SYSTEM_FENCE.test(` ${here}`));
       above = !inFence && endsAboveSystem(seg);

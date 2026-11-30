@@ -211,6 +211,16 @@ const SYSTEM_WRITES = [
   'cd /c/ProgramData; cd /tmp; cd "-"; cp -r /tmp/x/opencode .', 'cd /c/ProgramData; cd /tmp; cd ~-; cp -r /tmp/x/opencode .', 'cd /c/ProgramData; cd /tmp; cd "$OLDPWD"; cp -r /tmp/x/opencode .', 'cd /c/ProgramData; cd /tmp; cd -P -; cp -r /tmp/x/opencode .',
   'cd /c/ProgramData; cd /tmp; cp -r /tmp/x/opencode "$OLDPWD"', 'cd /c/ProgramData; cd /tmp; cp -r /tmp/x/opencode ${OLDPWD}/', 'cd /c/ProgramData; cd /tmp; cp -r x/opencode ~-', 'cd /c/ProgramData; pushd /tmp; pushd +1; cp -r /tmp/x/opencode .',
   'cd /c/ProgramData && cp -r /tmp/x/opencode ~+',
+  // fifth PR 299 review: a folder of the shell's stack by number or from $DIRSTACK, and a bare pushd that swaps
+  'cd /c/ProgramData; pushd /tmp; cd ~1; cp -r /tmp/x/opencode .', 'pushd /c/ProgramData; pushd /tmp; cd ~+1; cp -r /tmp/x/opencode .', 'pushd /c/ProgramData; pushd /tmp; cd ~-1; cp -r /tmp/x/opencode .',
+  String.raw`pushd C:\ProgramData; pushd C:\tmp; cd ~1; Copy-Item -Recurse C:\tmp\x\opencode .`, 'pushd /c/ProgramData; pushd /tmp; cp -r x/opencode ~1', 'pushd /c/ProgramData; pushd /tmp; cp -r x/opencode ~2/', 'pushd /c/ProgramData; pushd /tmp; pushd ~-0; cp -r /tmp/x/opencode .',
+  'pushd /c/ProgramData; pushd /tmp; cp -r x/opencode "${DIRSTACK[1]}"', 'pushd /c/ProgramData; pushd /tmp; cd "$(dirs +1)"; cp -r /tmp/x/opencode .', 'pushd /c/ProgramData; pushd /tmp; cp -r x/opencode "$(dirs -l +1)"',
+  'pushd /etc; pushd /tmp; cp -r x/opencode ~1', 'pushd /c/ProgramData/chocolatey; pushd /tmp; cp -r /tmp/x/opencode ~1/..', String.raw`cd "C:\Documents and Settings\All Users"; cd /tmp; cp -r x/opencode "$OLDPWD"`,
+  String.raw`pushd "C:\Documents and Settings\All Users"; pushd /tmp; cp -r x/opencode ~1`,
+  'pushd /c/ProgramData; pushd /tmp; pushd; cp -r /tmp/x/opencode .', 'pushd /c/ProgramData; pushd /tmp; pushd >/dev/null; cp -r /tmp/x/opencode .', 'cd /c/ProgramData; pushd /tmp; pushd > /dev/null 2>&1; cp -r /tmp/x/opencode .',
+  // zsh's cd to a stack entry, and a redirect written against the word
+  'cd /c/ProgramData; cd /tmp; cd -1; cp -r /tmp/x/opencode .', 'pushd /c/ProgramData; pushd /tmp; cd +1; cp -r /tmp/x/opencode .', 'pushd /c/ProgramData; pushd /tmp; echo x >~1/opencode/a.js',
+  'cd /c/ProgramData; cd /tmp; echo x >~-/opencode/a.js', 'cd /c/ProgramData && echo x >~+/opencode/a.js',
   // with #5094: a quoted redirect target that holds a blank
   'echo x > "C:/ProgramData/opencode/plugins/a b.js"', String.raw`echo x > "$env:ProgramData\opencode\a b.js"`,
   String.raw`cmd /c "cd /d C:\ProgramData && copy C:\tmp\a ."`, 'bash -c "cd /c/ProgramData && cp -r /tmp/x/opencode ."', String.raw`pwsh -Command "cd C:\ProgramData; Expand-Archive C:\tmp\x.zip"`,
@@ -257,6 +267,7 @@ String.raw`Copy-Item C:\ProgramData\chocolatey\logs\choco.log C:\w\logs`, 'cp /c
   String.raw`Copy-Item a.log $env:SystemRoot\..\temp\a.log`,'cp a "$HOME/../shared/a"', 'cp -r x ~/../ProgramDataBackup', String.raw`cd C:\w; Copy-Item a.log C:a.bak`, 'cd /c/ProgramData; cd /tmp; popd +1; cp -r x .',
   'cd /c/ProgramData; cd /tmp; cp -r "$OLDPWD/chocolatey/logs" .', '(cd /c/ProgramData && cat chocolatey/log.txt)', '(cd /c/w && cp -r x .)', String.raw`cd C:\ProgramData; cd..; Copy-Item -Recurse C:\tmp\x\app`,
   'cd /c/ProgramData; cd /tmp; cd -; cd /tmp; cp -r x .',
+  'pushd /c/w; pushd /tmp; cp -r x ~1', 'cd /c/ProgramData; cd /tmp; cat ~1/chocolatey/log.txt', 'cd /c/ProgramData; git -C /c/w log HEAD~1 > /tmp/h.txt', 'cd /c/w; pushd /tmp; pushd >/dev/null; cp -r x .', 'cd /c/ProgramData; cd /tmp; pushd /c/w; cp -r x .',
   'cd /c/ProgramData; cd /tmp; cp -r x .','cd /tmp; cd /c/ProgramData; cd -; cp -r x .', String.raw`pushd C:\tmp; pushd C:\ProgramData; popd; Copy-Item -Recurse C:\tmp\x\app`, 'cd /c/ProgramData; cd /tmp; popd; cp -r x .',
   String.raw`Copy-Item a.log C:\..\tmp\a.log`,
   'cd /c/ProgramData && ln -s /c/ProgramData/chocolatey/a /tmp/a','cd /c/ProgramData && ls -ln chocolatey',
@@ -306,7 +317,8 @@ test('#5058: long runs of the machine folder\'s words are judged in time', () =>
     'cd /c/ProgramData; ' + kb('pushd a; ') + kb('popd; ') + 'cp a b', 'cd /c/ProgramData; ' + kb('cd -; ') + 'cp a b', 'cp x C:' + '/..'.repeat(50000) + '/ProgramData',
     'cp x $a' + '/..'.repeat(50000) + '/ProgramData', 'cd /c/ProgramData/' + 'a/'.repeat(140) + '; cd /tmp; cp ' + kb('$OLDPWD '), 'cd /c/ProgramData; ' + kb('pushd a; ') + kb('pushd +1; ') + 'cp a b',
     'cd /c/ProgramData; ' + kb('( ') + 'cd', 'cd /c/ProgramData; ' + kb('then ') + 'x', 'cd /c/ProgramData; ' + kb('(') + 'cp x', 'cd /c/ProgramData; ' + kb('a/') + 'cp x', 'cd /c/ProgramData; ' + kb('& ') + 'x/cp',
-    'cd /c/ProgramData; cd ' + kb('-L ') + 'x', 'cd /c/ProgramData; ' + kb('$a = ') + 'x', 'cd /c/ProgramData; ' + kb('env ') + 'x', 'cd /c/ProgramData; {' + kb('/c ') + 'x', 'cd /c/ProgramData; ' + kb('-c ') + 'x', 'cd /c/ProgramData; ' + kb('bash ') + 'x', 'cd /c/ProgramData; cp ' + kb('( '), 'cd /c/ProgramData; cp ' + kb('(a) ')]) {
+    'cd /c/ProgramData; cd ' + kb('-L ') + 'x', 'cd /c/ProgramData; ' + kb('$a = ') + 'x', 'cd /c/ProgramData; ' + kb('env ') + 'x', 'cd /c/ProgramData; {' + kb('/c ') + 'x', 'cd /c/ProgramData; ' + kb('-c ') + 'x', 'cd /c/ProgramData; ' + kb('bash ') + 'x', 'cd /c/ProgramData; cp ' + kb('( '), 'cd /c/ProgramData; cp ' + kb('~1 '), 'cd /c/ProgramData; cp ' + kb('~1/'), 'cd /c/ProgramData/' + 'a/'.repeat(140) + '; cd /tmp; cp ' + kb('~1 '), 'cd /c/ProgramData; ' + kb('pushd; '), 'cd /c/ProgramData; pushd ' + kb('> ') + 'x', 'cd /c/ProgramData; pushd' + kb(' ') + 'x',
+    'cd /c/ProgramData; cp ' + kb('$(dirs +1) '), 'cd /c/ProgramData; cp ' + kb('$(dirs  '), 'cd /c/ProgramData; cp ' + kb('${DIRSTACK[ '),'cd /c/ProgramData; cp ' + kb('(a) ')]) {
     const t = process.hrtime.bigint();
     shell(c, 'builder');
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
