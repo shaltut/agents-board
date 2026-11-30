@@ -639,6 +639,20 @@ test('memory: --propose holds a session fact or gotcha for Ahmed instead of maki
   assert.match(out.out, /proposed/);
 });
 
+test('#5068: cb mem list refuses extra positional projects, including with list flags and JSON', async () => {
+  const web = await db();
+  await web`select cb.ensure_project('demo'), cb.ensure_project('other')`;
+  await add(web, { title: 'Receipt scans use 300 dpi', kind: 'fact' });
+  for (const extra of [['other'], ['other', 'third']]) {
+    for (const flags of [[], ['--json'], ['--all', '--unused', '-k', 'fact', '--json']]) {
+      const r = cb(['mem', 'list', 'demo', ...extra, ...flags]);
+      assert.equal(r.code, 1, `extra projects must fail: ${r.out}`);
+      assert.equal(r.out, '', 'no misleading list or JSON result');
+      assert.match(r.err, /give the project once: cb mem list <project>, or cb mem list --project <project>/);
+    }
+  }
+});
+
 test('cb mem add and list accept --project (and list refuses two projects) (#660)', async () => {
   const web = await db();
   await web`select cb.ensure_project('demo'), cb.ensure_project('other')`;
