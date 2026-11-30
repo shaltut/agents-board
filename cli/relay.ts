@@ -654,14 +654,14 @@ async function check(repairReceipt = false) {
       // that dies in the bookkeeping below must not leave a hold that makes the next one rewind and push it all again
       const marks: ReceiptMark[] = [];
       if (i.hold) marks.push({ fn: 'relay_hold', args: { machine: M, pane: PANE, from_event: null } });
-      if (push) {
+      if (push || receipt) {
         for (const a of i.asks ?? []) marks.push({ fn: 'ask_delivered', args: { id: a.id, upto: a.upto, delivered_to: i.actor, reminder: a.reminder } });
         if (read.length) marks.push({ fn: 'broadcast_seen', args: { machine: M, pane: PANE, upto: Math.max(...read) } });
         // the answer as pushed (#1346): one changed meanwhile stays answered and goes in the next push
         for (const a of i.answers) marks.push({ fn: 'answer_delivered', args: { id: a.id, delivered_to: i.actor ?? `${PANE}@${M}`, actor: 'relay', sent_back_at: null, answered_at: a.answered_at ?? null } });
         // only the send-back pushed: one rewritten (or sent back again) since stays as it is
         for (const s of i.sent_back ?? []) marks.push({ fn: 'answer_delivered', args: { id: s.id, delivered_to: i.actor ?? `${PANE}@${M}`, actor: 'relay', sent_back_at: s.at } });
-        if (marks.length) {
+        if (marks.length || receipt) {
           const actor = i.actor ?? SEAT, project = i.project ?? null;
           if (!receipt || receipt.scope.actor !== actor || receipt.scope.project !== project)
             receipt = { key, at: Date.now(), scope: { machine: M, pane: PANE, actor, project }, marks: [] };
@@ -676,7 +676,7 @@ async function check(repairReceipt = false) {
           saveReceipt(receipt);
           if (!await flushReceipt()) { retryTimer = setTimeout(check, 2000); return; }
         }
-        log(`pushed ${i.hold ? `(held ${step.held}) ` : ''}${i.asks?.length ?? 0} asks, ${i.bugs?.length ?? 0} bugs, ${i.huddles?.length ?? 0} huddle lines, ${i.messages.length} messages, ${i.answers.length} answers, ${i.sent_back?.length ?? 0} sent back, ${i.events.length} events, ${i.broadcasts.length} broadcasts, ${i.next_work.length} next, ${i.memory?.length ?? 0} memory`);
+        if (push) log(`pushed ${i.hold ? `(held ${step.held}) ` : ''}${i.asks?.length ?? 0} asks, ${i.bugs?.length ?? 0} bugs, ${i.huddles?.length ?? 0} huddle lines, ${i.messages.length} messages, ${i.answers.length} answers, ${i.sent_back?.length ?? 0} sent back, ${i.events.length} events, ${i.broadcasts.length} broadcasts, ${i.next_work.length} next, ${i.memory?.length ?? 0} memory`);
       }
       else for (const m of marks) await mark(m.fn, m.args, own.marks);
       requireSeat();
