@@ -500,7 +500,7 @@ export async function squadUp(project: string, dryRun: boolean, callFn: (fn: str
   }
   for (const l of plan.herdrOnly) lines.push(`skip ${l.name}: running in herdr but not on the board (not bound?)`, `  ${promptCommand(l)}`,
     `  if it was started by hand (no relay: cb sessions says "messages to it wait"), close its pane and run cb squad up ${project} again: seats start only through cb squad up`);
-  for (const n of plan.refused) lines.push(`refused ${n}: the Mac already has ${MAC_CAP} live sessions`);
+  for (const n of plan.refused) lines.push(`refused ${n}: Mac session cap is ${MAC_CAP} across all projects (live sessions plus planned starts); inspect with herdr --machine macbook agent list, then retry cb squad up ${project}${dryRun ? ' --dry-run' : ''} when a slot is free`);
   const untrusted = new Map(toStart.map((l) => [l.name, trust?.(l, project) ?? null]));
   for (const l of toStart) {
     if (untrusted.get(l.name)) { lines.push(`failed ${l.name}: ${untrusted.get(l.name)}`); continue; }
