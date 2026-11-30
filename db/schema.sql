@@ -3068,11 +3068,13 @@ begin
        and coalesce(t.assignee, '') <> 'ahmed' and cb._role(t.assignee) is distinct from 'lead'
        and coalesce(t.assignee, '') not in (select u.name from cb.users u)), '[]'),
     -- in progress, but the last one to move it or write on it is another worker (not Ahmed, the relay or a lead: any
-    -- session whose role is lead, whichever project it leads, #3746)
+    -- session whose role is lead, whichever project it leads, #3746). A later assignee change ends that claim (#5149).
     'misheld', coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'title', t.title, 'assignee', t.assignee, 'by', l.actor) order by t.id)
-      from cb.tasks t cross join lateral (select e.actor from cb.events e where e.task_id = t.id and e.kind in ('moved', 'note', 'done')
+      from cb.tasks t cross join lateral (select e.actor, e.kind from cb.events e where e.task_id = t.id
+                                           and (e.kind in ('moved', 'note', 'done') or (e.kind = 'updated' and e.data ? 'assignee'))
                                            order by e.id desc limit 1) l
-     where t.status = 'in_progress' and (p is null or t.project = p) and not off and cb._live(t.project) and t.assignee is not null and l.actor <> t.assignee
+     where t.status = 'in_progress' and (p is null or t.project = p) and not off and cb._live(t.project) and t.assignee is not null
+       and l.kind <> 'updated' and l.actor <> t.assignee
        and l.actor not in ('ahmed', 'relay', 'unknown') and cb._role(l.actor) is distinct from 'lead'
        and l.actor not in (select u.name from cb.users u)), '[]'),
     -- live sessions (relay within 90s) holding nothing in progress; tags = what they worked on this week
