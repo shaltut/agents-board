@@ -1874,10 +1874,26 @@ const WRAPPED_DATA = new RegExp(String.raw`\$\([ \t]{0,8}(${DATA_VAR})[ \t]{0,8}
 const BEHIND = /^(?:[^{]*\{)?(?:[\s({\x22\x27]|(?:then|do|else|builtin|command|cmd(?:\.exe)?|bash|sh|zsh|pwsh|powershell)(?=\s)|(?:\/[ck]|-(?:c|lc|command))(?=\s))*(?=(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?![\w-]))/i;
 const GLUED_CD = /^(\s*(?:cd|chdir))(?=\.\.|[\\/])/i;
 // a value written with an operator in its braces (${X%/}, ${X:-y}, ${X[1]#}) reads as the value itself; one that cuts
-// the last name off (%/*) as the folder above it
-const BRACED = /\$\{((?:env:)?(?:ProgramData|ALLUSERSPROFILE|SystemDrive|HomeDrive)|PWD|OLDPWD|DIRSTACK)(?!\w)((?:\$\{[^{}\n]{0,32}\}|[^{}\n]){0,32})\}/gi;
-const unbraced = (_all, name, op) => `$${name}${op.includes('%/*') ? '/..' : ''}`;
-const spellOut = (seg) => seg.replace(BEHIND, '').replace(GLUED_CD, '$1 ').replace(BRACED, unbraced).replace(WRAPPED_DATA, '$1').replace(CWD_WORD, '.');
+// the last name off (%/*) as the folder above it. Braces that do not close in the segment take its rest with them
+const BRACED = /\$\{((?:env:)?(?:ProgramData|ALLUSERSPROFILE|SystemDrive|HomeDrive)|PWD|OLDPWD|DIRSTACK)(?!\w)/gi;
+// what opens and closes braces; an escaped character and a quoted run are text
+const BRACE_MARKS = /\\.|\x27[^\x27]*\x27|\x22[^\x22]*\x22|\$\{|\}/g;
+function unbraced(seg) {
+  const start = new RegExp(BRACED), marks = new RegExp(BRACE_MARKS);
+  let out = '', done = 0;
+  for (let m; (m = start.exec(seg));) {
+    let depth = 1, end = seg.length;
+    marks.lastIndex = start.lastIndex;
+    for (let b; depth && (b = marks.exec(seg));) {
+      if (b[0] === '${') depth++;
+      else if (b[0] === '}' && !--depth) end = marks.lastIndex;
+    }
+    out += `${seg.slice(done, m.index)}$${m[1]}${seg.slice(start.lastIndex, end).includes('%/*') ? '/..' : ''}`;
+    done = start.lastIndex = end;
+  }
+  return out + seg.slice(done);
+}
+const spellOut = (seg) => unbraced(seg.replace(BEHIND, '').replace(GLUED_CD, '$1 ')).replace(WRAPPED_DATA, '$1').replace(CWD_WORD, '.');
 // the folder the last cd left, as the shell writes it
 const OLD_WORD = /\$\{?OLDPWD(?!\w)\}?|(?<![^\s\x22\x27=>])~-(?!\w)/g;
 // a folder of the shell's stack: ~1, ~+1, ~-1, $DIRSTACK (zsh: $dirstack), $(dirs +1). Which one is not followed: it is

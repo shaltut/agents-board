@@ -228,6 +228,11 @@ const SYSTEM_WRITES = [
   'cd /c/ProgramData; cd /tmp; cp -r x/opencode "${OLDPWD%/}"', 'cd /c/ProgramData; cd /tmp; cp -r x/opencode ${OLDPWD:-x}', 'cd /c/ProgramData; cd /tmp; cd "${OLDPWD#}"; cp -r /tmp/x/opencode .',
   'cd /c/ProgramData && cp -r /tmp/x/opencode "${PWD%/}"', 'cd /c/ProgramData && cp -r /tmp/x/opencode ${PWD:-.}', 'cd /c/ProgramData/chocolatey && cp -r /tmp/x/opencode "${PWD%/*}"',
   'cp -r /tmp/x/opencode "${PROGRAMDATA%/}"', 'cp -r /tmp/x/opencode "${ProgramData:-/c/ProgramData}"', 'cp -r /tmp/x/opencode "${SystemDrive:-C:}/ProgramData"',
+  // seventh PR 299 review: operator text of any length and depth, over a line end or a separator, and braces that never
+  // close in the segment, count as the value
+  'cp -r /tmp/x/opencode "${PROGRAMDATA:-C:/Program Files/Some Long Fallback}"', 'cd /c/ProgramData; cp -r /tmp/x/opencode "${PWD:-/some/long/fallback/path/name/x}"', 'pushd /c/ProgramData; pushd /tmp; cp -r x/opencode "${DIRSTACK[1]:-${a:-${b}}}"',
+  'cp -r /tmp/x/opencode "${PROGRAMDATA:-${a:-${b:-${c:-a fallback that is far longer than thirty two characters}}}}"', 'cd /c/ProgramData; cp -r /tmp/x/opencode "${PWD:-a\nb}"', 'cp -r /tmp/x/opencode "${PROGRAMDATA:-a;b}"', 'cd /c/ProgramData; cp -r /tmp/x/opencode "${PWD:-a|b}"',
+  'cp -r /tmp/x/opencode "${PROGRAMDATA:-\'}\'}"', 'cp -r /tmp/x/opencode "${PROGRAMDATA:-\\}}"', 'cp -r /tmp/x/opencode "${ProgramData:-{}"', 'cd /c/ProgramData; cp -r /tmp/x/opencode ${PWD:-it\'s}', 'echo x > "${PROGRAMDATA:-/a/long/fallback/that/goes/on/and/on}/opencode/plugin/x.js"',
   // with #5094: a quoted redirect target that holds a blank
   'echo x > "C:/ProgramData/opencode/plugins/a b.js"', String.raw`echo x > "$env:ProgramData\opencode\a b.js"`,
   String.raw`cmd /c "cd /d C:\ProgramData && copy C:\tmp\a ."`, 'bash -c "cd /c/ProgramData && cp -r /tmp/x/opencode ."', String.raw`pwsh -Command "cd C:\ProgramData; Expand-Archive C:\tmp\x.zip"`,
@@ -274,7 +279,8 @@ String.raw`Copy-Item C:\ProgramData\chocolatey\logs\choco.log C:\w\logs`, 'cp /c
   String.raw`Copy-Item a.log $env:SystemRoot\..\temp\a.log`,'cp a "$HOME/../shared/a"', 'cp -r x ~/../ProgramDataBackup', String.raw`cd C:\w; Copy-Item a.log C:a.bak`, 'cd /c/ProgramData; cd /tmp; popd +1; cp -r x .',
   'cd /c/ProgramData; cd /tmp; cp -r "$OLDPWD/chocolatey/logs" .', '(cd /c/ProgramData && cat chocolatey/log.txt)', '(cd /c/w && cp -r x .)', String.raw`cd C:\ProgramData; cd..; Copy-Item -Recurse C:\tmp\x\app`,
   'cd /c/ProgramData; cd /tmp; cd -; cd /tmp; cp -r x .',
-  'cd /c/ProgramData; cat "${PWD%/}/chocolatey/log.txt"', 'cd /c/w; cp -r x "${PWD%/}"', 'cp "${PROGRAMDATA%/}/chocolatey/logs/a.log" /tmp/a.log', 'cd /c/ProgramData; echo "${#DIRSTACK[@]}" > /tmp/n.txt',
+  'cd /c/ProgramData; cat "${PWD:-/some/very/long/fallback/path/value/here}/chocolatey/a.log"', 'cp "${PROGRAMDATA:-C:/Program Files/Some Long Fallback}/chocolatey/logs/a.log" /tmp/a.log', 'echo "${PROGRAMDATA:-not set, and a fallback of quite some length}"',
+  'cd /c/ProgramData; cat "${PWD%/}/chocolatey/log.txt"','cd /c/w; cp -r x "${PWD%/}"', 'cp "${PROGRAMDATA%/}/chocolatey/logs/a.log" /tmp/a.log', 'cd /c/ProgramData; echo "${#DIRSTACK[@]}" > /tmp/n.txt',
   'pushd /c/w; pushd /tmp; cp -r x ~1','cd /c/ProgramData; cd /tmp; cat ~1/chocolatey/log.txt', 'cd /c/ProgramData; git -C /c/w log HEAD~1 > /tmp/h.txt', 'cd /c/w; pushd /tmp; pushd >/dev/null; cp -r x .', 'cd /c/ProgramData; cd /tmp; pushd /c/w; cp -r x .',
   'cd /c/ProgramData; cd /tmp; cp -r x .','cd /tmp; cd /c/ProgramData; cd -; cp -r x .', String.raw`pushd C:\tmp; pushd C:\ProgramData; popd; Copy-Item -Recurse C:\tmp\x\app`, 'cd /c/ProgramData; cd /tmp; popd; cp -r x .',
   String.raw`Copy-Item a.log C:\..\tmp\a.log`,
@@ -327,7 +333,7 @@ test('#5058: long runs of the machine folder\'s words are judged in time', () =>
     'cd /c/ProgramData; ' + kb('( ') + 'cd', 'cd /c/ProgramData; ' + kb('then ') + 'x', 'cd /c/ProgramData; ' + kb('(') + 'cp x', 'cd /c/ProgramData; ' + kb('a/') + 'cp x', 'cd /c/ProgramData; ' + kb('& ') + 'x/cp',
     'cd /c/ProgramData; cd ' + kb('-L ') + 'x', 'cd /c/ProgramData; ' + kb('$a = ') + 'x', 'cd /c/ProgramData; ' + kb('env ') + 'x', 'cd /c/ProgramData; {' + kb('/c ') + 'x', 'cd /c/ProgramData; ' + kb('-c ') + 'x', 'cd /c/ProgramData; ' + kb('bash ') + 'x', 'cd /c/ProgramData; cp ' + kb('( '), 'cd /c/ProgramData; cp ' + kb('~1 '), 'cd /c/ProgramData; cp ' + kb('~1/'), 'cd /c/ProgramData/' + 'a/'.repeat(140) + '; cd /tmp; cp ' + kb('~1 '), 'cd /c/ProgramData; ' + kb('pushd; '), 'cd /c/ProgramData; pushd ' + kb('> ') + 'x', 'cd /c/ProgramData; pushd' + kb(' ') + 'x',
     'cd /c/ProgramData; cp ' + kb('$(dirs +1) '), 'cd /c/ProgramData; cp ' + kb('$(dirs  '), 'cd /c/ProgramData; cp ' + kb('${DIRSTACK[ '), 'cd /c/ProgramData; cp ' + kb('(a) '),
-    ...['${PWD', '${PWD${', '${OLDPWD:-', '${DIRSTACK[1]%/} ', '${ProgramData${x}', '$(dirs -l ', '$(dirs -l -l -l -l '].map((s) => 'cd /c/ProgramData; cp ' + kb(s))]) {
+    ...['${PWD', '${PWD${', '${OLDPWD:-', '${DIRSTACK[1]%/} ', '${ProgramData${x}', '$(dirs -l ', '$(dirs -l -l -l -l ', '${PWD} ', '${PWD:-\'', '${PWD:-"', '${PWD:-\\', '${PWD:-${', '} ${PWD:-'].map((s) => 'cd /c/ProgramData; cp ' + kb(s))]) {
     const t = process.hrtime.bigint();
     shell(c, 'builder');
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
