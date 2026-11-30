@@ -270,19 +270,28 @@ const deliver = (...args: Parameters<typeof adapter.deliver>) => effect(async ()
     machine: M, pane: PANE, actor: seat.actor ?? null, agent: adapter.kind,
     release: codeNow()?.slice(0, 10), ms: Date.now() - started, exit: 0 });
 });
-function receiptFault(r?: DeliveryReceipt) {
+function receiptFault(r?: DeliveryReceipt, why: 'marks' | 'save' | 'cleanup' = 'marks') {
   if (r?.fault_at) return;
-  if (r) {
-    r.fault_at = Date.now();
-    try { writeReceipt(RECEIPT, r); receiptSaved = true; }
-    catch { receiptSaved = false; log('delivery receipt could not be saved; retaining seat'); }
-  }
+  if (r) r.fault_at = Date.now();
+  if (r && why === 'marks') saveReceipt(r); // persist the fault timestamp when handing off
+  if (why === 'save') log('delivery receipt could not be saved; retrying marks; retaining seat until confirmed');
+  if (why === 'cleanup') log('delivery receipt could not be removed; marks confirmed; relay continues');
   writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'DELIVERY_UNCONFIRMED',
-    msg: r ? 'delivery marks unconfirmed; receipt kept for replacement; retry marks before reading inbox'
+    msg: why === 'save' ? 'delivery receipt could not be saved; retry marks without another paste'
+      : why === 'cleanup' ? 'delivery receipt could not be removed; marks confirmed; relay continues'
+      : r ? (receiptSaved ? 'delivery marks unconfirmed; receipt kept for replacement; retry marks before reading inbox'
+        : 'delivery marks unconfirmed; receipt unavailable; retaining seat and retrying marks')
       : 'delivery receipt discarded (corrupt); inspect the pane for a possible repeated line',
     machine: M, pane: PANE, actor: r?.scope.actor ?? seat.actor ?? null, agent: adapter.kind,
     release: codeNow()?.slice(0, 10), exit: 0 });
 }
+function saveReceipt(r: DeliveryReceipt) {
+  try { writeReceipt(RECEIPT, r); receiptSaved = true; }
+  catch { receiptSaved = false; receiptFault(r, 'save'); }
+}
+const cursorMark = (m: ReceiptMark) => m.fn === 'broadcast_seen' || m.fn === 'relay_hold';
+let markRetryAt = 0, markRetryDelay = 1000;
+const sqlPending = new WeakSet<ReceiptMark>();
 async function flushReceipt(): Promise<boolean> {
   if (!receipt) return true;
   const r = receipt, started = Date.now();
@@ -291,17 +300,46 @@ async function flushReceipt(): Promise<boolean> {
   while (Date.now() - started < RECEIPT_RETRY_MS) {
     try {
       requireSeat();
-      if (!receiptSaved) { writeReceipt(RECEIPT, r); receiptSaved = true; }
+      if (!receiptSaved) saveReceipt(r); // failed persistence must never prevent a mark attempt
       const [scope] = await mark('session_binding', { machine: M, pane: PANE }, own.forward);
       const same = scope?.actor === r.scope.actor && scope?.project === r.scope.project;
-      for (const m of r.marks) {
+      if (same && r.after !== undefined) after = Math.max(after === Number.MAX_SAFE_INTEGER ? 0 : after, r.after);
+      let sawSqlFailure = false;
+      for (let n = 0; n < r.marks.length;) {
+        const m = r.marks[n]!;
         if (Date.now() - started >= RECEIPT_RETRY_MS) { receiptFault(r); return false; }
         // An addressed question mark still belongs to its recipient. A cursor/hold of a different binding does not.
-        if (!same && (m.fn === 'broadcast_seen' || m.fn === 'relay_hold')) continue;
-        await mark(m.fn, m.args, own.forward);
+        if (!same && cursorMark(m)) { r.marks.splice(n, 1); continue; }
+        if (sqlPending.has(m) && Date.now() < markRetryAt) { n++; continue; }
+        try { await mark(m.fn, m.args, own.forward); }
+        catch (e: any) {
+          if (isNetworkError(e) || e?.code === '57014' || e?.name !== 'PostgresError' || !/^[0-9A-Z]{5}$/.test(e.code)) throw e;
+          // P0001 is the question/ask rule's rejection (removed, no longer answered, or another recipient).
+          // Other SQL failures retain a protected mark: a cursor, timeout or schema problem must not cause a re-paste.
+          const drop = !cursorMark(m) && e.code === 'P0001';
+          if (drop || !r.sql_at) {
+            if (!drop) r.sql_at = Date.now();
+            log(`delivery mark ${m.fn} rejected (SQL ${e.code}); ${drop ? 'obsolete question mark skipped; relay continues' : 'retrying mark; relay continues'}`);
+            writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: e.code,
+              msg: 'delivery mark rejected; relay continues without another paste',
+              machine: M, pane: PANE, actor: r.scope.actor, agent: adapter.kind,
+              release: codeNow()?.slice(0, 10), exit: 0 });
+          }
+          if (!drop) { sqlPending.add(m); sawSqlFailure = true; n++; continue; }
+        }
+        r.marks.splice(n, 1);
+        if (r.marks.length) saveReceipt(r);
+      }
+      if (r.marks.length) {
+        saveReceipt(r);
+        if (sawSqlFailure) { markRetryDelay = Math.min(30_000, markRetryDelay * 2); markRetryAt = Date.now() + markRetryDelay; }
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(check, Math.max(100, markRetryAt - Date.now()));
+        return true; // SQL-rejected marks are protected by the receipt; newer inbox lines can still be delivered
       }
       requireSeat();
-      rmSync(RECEIPT, { force: true }); receipt = undefined; receiptSaved = true;
+      try { rmSync(RECEIPT, { force: true }); } catch { receiptFault(r, 'cleanup'); }
+      receipt = undefined; receiptSaved = true; markRetryAt = 0; markRetryDelay = 1000;
       return true;
     } catch (e: any) {
       if (e === STOPPED || leaving || lockPid() !== process.pid) throw STOPPED;
@@ -480,6 +518,7 @@ async function check(repairReceipt = false) {
       receiptLoaded = true;
       const saved = readReceipt(RECEIPT, key);
       receipt = saved.receipt;
+      if (receipt?.sql_at) for (const m of receipt.marks) sqlPending.add(m);
       if (saved.discarded) {
         log(`delivery receipt discarded (${saved.discarded})`);
         if (saved.discarded === 'corrupt') receiptFault();
@@ -514,7 +553,28 @@ async function check(repairReceipt = false) {
       }
       // #3221: a hold on the board that this read did not start from (a relay that restarted mid-hold reads with no
       // history): read again from the hold's cursor, so the held memory changes come back, once, before anything goes out
-      if (i.hold && after !== Number(i.hold.from)) { after = Number(i.hold.from); again = true; continue; }
+      // A rejected mark is still evidence of a completed paste. Its durable IDs protect this read, including after
+      // replacement; its scope must never hide a different actor's or project's lines.
+      const pasted = receipt && receipt.scope.actor === i.actor && receipt.scope.project === (i.project ?? null) ? receipt : undefined;
+      if (pasted) {
+        const upto = Math.max(0, ...pasted.marks.filter((m) => m.fn === 'broadcast_seen').map((m) => Number(m.args.upto)));
+        for (const field of ['messages', 'broadcasts', 'huddles'])
+          if (i[field]) i[field] = i[field].filter((x: any) => Number(x.id) > upto);
+        for (const field of ['answer_copies', 'bugs'])
+          if (i[field]) i[field] = i[field].filter((x: any) => Number(x.event_id) > upto);
+        for (const field of ['events', 'memory'])
+          if (i[field] && pasted.after !== undefined) i[field] = i[field].filter((x: any) => Number(x.id) > pasted.after!);
+        i.answers = i.answers.filter((a: any) => !pasted.marks.some((m) => m.fn === 'answer_delivered'
+          && !m.args.sent_back_at && String(m.args.id) === String(a.id)
+          && String(m.args.answered_at ?? '') === String(a.answered_at ?? '')));
+        if (i.sent_back) i.sent_back = i.sent_back.filter((a: any) => !pasted.marks.some((m) => m.fn === 'answer_delivered'
+          && String(m.args.id) === String(a.id) && String(m.args.sent_back_at ?? '') === String(a.at)));
+        if (i.asks) i.asks = i.asks.filter((a: any) => !pasted.marks.some((m) => m.fn === 'ask_delivered'
+          && String(m.args.id) === String(a.id) && Number(m.args.upto) >= Number(a.upto)));
+      }
+      if (i.hold && after !== Number(i.hold.from) && !(pasted?.after !== undefined && pasted.after >= Number(i.hold.from))) {
+        after = Number(i.hold.from); again = true; continue;
+      }
       // #3221 review I1: the pane was bound to another name or project (cb.iam) while this relay held notices. The board
       // returns messages only to that name, broadcasts and memory only for that project, and messages and broadcasts
       // only from its mark, which a takeover by another name resets (and the hold with it); so they go now from this
@@ -602,9 +662,18 @@ async function check(repairReceipt = false) {
         // only the send-back pushed: one rewritten (or sent back again) since stays as it is
         for (const s of i.sent_back ?? []) marks.push({ fn: 'answer_delivered', args: { id: s.id, delivered_to: i.actor ?? `${PANE}@${M}`, actor: 'relay', sent_back_at: s.at } });
         if (marks.length) {
-          receipt = { key, at: Date.now(), scope: { machine: M, pane: PANE, actor: i.actor ?? SEAT, project: i.project ?? null }, marks };
+          const actor = i.actor ?? SEAT, project = i.project ?? null;
+          if (!receipt || receipt.scope.actor !== actor || receipt.scope.project !== project)
+            receipt = { key, at: Date.now(), scope: { machine: M, pane: PANE, actor, project }, marks: [] };
+          receipt.at = Date.now();
+          receipt.after = Math.max(receipt.after ?? 0, Number(i.last_event));
+          for (const m of marks) {
+            const old = receipt.marks.find((x) => cursorMark(x) && x.fn === m.fn);
+            if (old?.fn === 'broadcast_seen') old.args.upto = Math.max(Number(old.args.upto), Number(m.args.upto));
+            else if (!old) receipt.marks.push(m);
+          }
           receiptSaved = false;
-          writeReceipt(RECEIPT, receipt); receiptSaved = true;
+          saveReceipt(receipt);
           if (!await flushReceipt()) { retryTimer = setTimeout(check, 2000); return; }
         }
         log(`pushed ${i.hold ? `(held ${step.held}) ` : ''}${i.asks?.length ?? 0} asks, ${i.bugs?.length ?? 0} bugs, ${i.huddles?.length ?? 0} huddle lines, ${i.messages.length} messages, ${i.answers.length} answers, ${i.sent_back?.length ?? 0} sent back, ${i.events.length} events, ${i.broadcasts.length} broadcasts, ${i.next_work.length} next, ${i.memory?.length ?? 0} memory`);
