@@ -3732,6 +3732,9 @@ const spelledAs = (hint, guarded) => (word) => hint.test(word) && (guarded(` ${w
 function spelledRedirect(text, hit) {
   const plain = text.replaceAll(MARK, '_').replaceAll(MARK2, '_'), idioms = plain.replace(QUOTE_IDIOM, MARK);
   const views = [plain, idioms, idioms.replace(ESCAPED_QUOTE, MARK), plain.replace(SINGLE_RUN, MARK), idioms.replace(DOUBLE_RUN, MARK2)];
+  // #5104: both run readings together. Here a run of backslashes alone is left: read as a mark, it joined a message's
+  // escaped blank to a later quote and refused the message
+  views.push(idioms.replace(SINGLE_RUN, (run) => run.includes("'") ? MARK : run).replace(DOUBLE_RUN, MARK2));
   return [...new Set(views)].some((view) => redirectWords(view, hit));
 }
 // every > is read, one inside quotes too. bashReader says which quote holds it; where it cannot follow, none is assumed
