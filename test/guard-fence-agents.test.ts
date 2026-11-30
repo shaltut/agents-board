@@ -484,7 +484,7 @@ test('no seat writes Codex’s instruction files or a repo’s OpenCode tool, ag
 
 // #5112: the skill folders OpenCode and Codex load (a repo's .opencode/skill and skills, the home's .agents/skills), and
 // a quote pair or a backslash inside .opencode or .agents
-test('no seat writes a skill folder an agent loads, however the folder’s name is split', () => {
+test('no seat writes a skill folder an agent loads, also with a quote pair or a backslash in its name', () => {
   const held = [
     '.opencode/skill/x/SKILL.md', '.opencode/skills/x/SKILL.md', 'sub/dir/.opencode/skills/x.md', '.opencode./skills./x.md',
     '~/.agents/skills/x/SKILL.md', '$HOME/.agents/skills/x/SKILL.md', '/home/someone/.agents/skills/x/SKILL.md', 'C:/Users/someone/.agents/skills/x/SKILL.md',

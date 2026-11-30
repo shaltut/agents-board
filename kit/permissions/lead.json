@@ -145,6 +145,8 @@
       "Edit(//**/.opencode/commands/**)",
       "Edit(//**/.opencode/mode/**)",
       "Edit(//**/.opencode/modes/**)",
+      "Edit(//**/.opencode/skill/**)",
+      "Edit(//**/.opencode/skills/**)",
       "Edit(//**/.opencode/cli.json)",
       "Edit(//**/opencode/cli.json)",
       "Edit(//**/.opencode/cli.jsonc)",
@@ -165,7 +167,15 @@
       "Edit(~/.config/opencode/**)",
       "Edit(//**/Users/*/.config/opencode/**)",
       "Edit(//**/home/*/.config/opencode/**)",
-      "Edit(//root/.config/opencode/**)"
+      "Edit(//root/.config/opencode/**)",
+      "Edit(~/.agents/skill/**)",
+      "Edit(//**/Users/*/.agents/skill/**)",
+      "Edit(//**/home/*/.agents/skill/**)",
+      "Edit(//root/.agents/skill/**)",
+      "Edit(~/.agents/skills/**)",
+      "Edit(//**/Users/*/.agents/skills/**)",
+      "Edit(//**/home/*/.agents/skills/**)",
+      "Edit(//root/.agents/skills/**)"
     ],
     "allow": [
       "Bash(cb *)",
