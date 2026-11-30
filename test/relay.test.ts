@@ -286,7 +286,7 @@ test('routine notices wait up to 10 min, then one push; anything important takes
   let exited = new Promise((r) => relay.on('exit', r));
   const held = async () => (await sql`select hold_from from cb.sessions where pane = ${pane}`)[0]?.hold_from ?? null;
   const pushes = () => inbox.got.map((g) => g.message.content as string);
-  const upTo = async (ok: () => boolean, ms: number) => { for (const t = Date.now(); !ok() && Date.now() - t < ms;) await wait(50); return ok(); };
+  const upTo = async (ok: () => boolean | Promise<boolean>, ms: number) => { for (const t = Date.now(); !(await ok()) && Date.now() - t < ms;) await wait(50); return await ok(); };
   // the hold is cleared after the push has been taken (a pipe's close can lag on a loaded PC): poll, do not sample once
   const cleared = async () => { for (const t = Date.now(); Date.now() - t < 8000; await wait(100)) if (await held() === null) return true; return false; };
   try {
@@ -644,7 +644,7 @@ test('the hold ends right after the push, before the bookkeeping; a bind to anot
   const exited = new Promise((r) => relay.on('exit', r));
   const held = async () => (await sql`select hold_from from cb.sessions where pane = ${pane}`)[0]?.hold_from ?? null;
   const pushes = () => inbox.got.map((g) => g.message.content as string);
-  const upTo = async (ok: () => boolean, ms: number) => { for (const t = Date.now(); !ok() && Date.now() - t < ms;) await wait(50); return ok(); };
+  const upTo = async (ok: () => boolean | Promise<boolean>, ms: number) => { for (const t = Date.now(); !(await ok()) && Date.now() - t < ms;) await wait(50); return await ok(); };
   try {
     await wait(1500);
     // I2: the answer's bookkeeping (cb.answer_delivered) is made slow; the hold must already be gone while it runs, so a
@@ -1178,7 +1178,7 @@ function seatEnv(pane: string | null, inbox?: string, token = 'tok'): Record<str
   if (inbox) { env.CLAUDE_CODE_MESSAGING_SOCKET = inbox; env.CLAUDE_CODE_MESSAGING_TOKEN = token; }
   return env;
 }
-const until = async (ok: () => boolean, ms: number) => { for (const t = Date.now(); !ok() && Date.now() - t < ms;) await wait(50); return ok(); };
+const until = async (ok: () => boolean | Promise<boolean>, ms: number) => { for (const t = Date.now(); !(await ok()) && Date.now() - t < ms;) await wait(50); return await ok(); };
 const exitOf = (p: ReturnType<typeof spawn>) =>
   new Promise<number | null>((r) => (p.exitCode !== null || p.signalCode !== null ? r(p.exitCode) : p.on('exit', (c) => r(c))));
 const lockHolder = (pane: string) => { try { return Number(fs.readFileSync(seatFiles(pane).lock, 'utf8')) || 0; } catch { return 0; } };
