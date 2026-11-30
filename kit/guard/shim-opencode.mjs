@@ -86,7 +86,9 @@ export function runOpencodeShim(raw, env = process.env) {
     // #4669: a shell script the command runs is read from the folder it runs in and judged too; ssh to this machine's own name counts
     // shell (#4914): only a tool named powershell says which shell it is (OpenCode's bash and shell run the user's)
     const dialect = typeof p.shell === 'string' ? p.shell : undefined;
-    const v = core.evaluate({ tool: p.tool, command, shell: dialect, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths: forms,
+    // #5012: OpenCode's grep reads the files under its path (the cwd without one); read, glob and list name one or show names
+    const searched = p.name === 'grep' ? core.editPathForms(String((isObject(p.args) && p.args.path) || '.'), cwd, FS) : undefined;
+    const v = core.evaluate({ tool: p.tool, command, shell: dialect, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths: forms, cwd, searched,
       readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';
