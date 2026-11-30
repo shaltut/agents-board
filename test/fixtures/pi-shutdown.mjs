@@ -22,6 +22,11 @@ cp.spawn = (command, args, options) => {
   return spawn(command, args, options);
 };
 syncBuiltinESMExports();
+const interval = globalThis.setInterval;
+globalThis.setInterval = (callback, ms, ...args) => interval(callback.name === 'watchdog' ? async () => {
+  await callback(...args);
+  if (process.env.CB_TEST_WATCH_TICK) fs.writeFileSync(process.env.CB_TEST_WATCH_TICK, 'observed');
+} : callback, ms, ...args);
 setInterval(() => {
   const file = process.env.CB_TEST_STOP_ACTION;
   if (!file || !fs.existsSync(file)) return;

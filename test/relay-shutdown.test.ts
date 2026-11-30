@@ -25,6 +25,7 @@ for (const how of ['SIGTERM', 'SIGINT', 'crash', 'restart', 'gone']) test(`#5190
     CB_AGENT: 'pi', CB_ACTOR: '', CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', CB_RELAY_SETTLE_MS: '0',
     CB_FAULTS_HOME: join(dir, 'faults'), CB_TEST_PI_MODE: mode, CB_TEST_PI_CALLS: callsFile,
     CB_TEST_STOP_ACTION: action, CB_TEST_PI_GONE: gone, CB_TEST_RELAY_RELAUNCH: join(dir, 'relaunch'),
+    CB_TEST_WATCH_TICK: join(dir, 'tick'),
     NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/pi-shutdown.mjs')).href}` };
   const children: ReturnType<typeof spawn>[] = [];
   const start = (args: string[], delay: string) => {
@@ -41,6 +42,7 @@ for (const how of ['SIGTERM', 'SIGINT', 'crash', 'restart', 'gone']) test(`#5190
     writeFileSync(mode, 'ok');
     const first = start(['--child'], '6000');
     assert.ok(await until(() => ready(first.pid!)), log());
+    if (how === 'gone') assert.ok(await until(() => existsSync(join(dir, 'tick'))), 'watchdog saw the agent alive before it disappears');
     const [{ id }] = await sql`select cb.tell('W1@testbox', 'Synthetic shutdown line: can you act?', 'W2@testbox') as id`;
     assert.ok(await until(() => calls().length === 1), log());
     let launcher: ReturnType<typeof spawn> | undefined;
