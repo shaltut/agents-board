@@ -4328,38 +4328,65 @@ const outerOff = (w) => w.replace(/^\$?([\x22\x27])([\s\S]*)\1$/, '$2');
 const QUOTE_ESCAPED_ABOVE = /(?<!\\)\\+([\x22\x27])/g;
 const TAKES_REST = new Set(['eval', 'iex', 'invoke-expression', 'cmd', 'pwsh', 'powershell']);
 const POWERSHELL_STRING = new Set(['iex', 'invoke-expression', 'pwsh', 'powershell']);
+const SHELL_STRING_WORD = /^(?:-[A-Za-z]*c[A-Za-z]*|--command)$/;
+const SHELL_VALUE_OPTION = /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/;
+const MAX_REST_TAKERS = 4;
 const MAX_SPLIT_STRINGS = 256; // more than any real command: each one is judged by every rule
 const TOO_MANY_STRINGS = `more than ${MAX_SPLIT_STRINGS} command strings with their own quoting: split the command`;
 export function innerCommands(text) {
-  const found = new Set();
+  const found = new Set(), done = new Set(), judged = new Set();
+  // a quote that is only escaped for the level above is no difference: a plain nest gets no further reading
+  const level = (words) => words.join('\n').replace(QUOTE_ESCAPED_ABOVE, '$1');
+  const judge = (code, plain, ps, depth) => {
+    // the rest of a line and the word after -c are often the same string
+    const key = `${ps ? 'p' : 'b'}${plain}\0${code}`;
+    if (judged.has(key)) return;
+    judged.add(key);
+    const commands = [], asTyped = [];
+    const bare = bareCommands(code, commands);
+    bareCommands(plain, asTyped);
+    if (level(commands.map((w) => w.bare)) !== level(asTyped.map((w) => w.typed))) found.add(bare);
+    read(code, ps, depth + 1);
+  };
+  // Every word of a line is looked at once, however far along: the string after a shell's -c, past further options,
+  // and what eval, ssh, cmd, pwsh and iex take of the rest of the line
   const line = (words, value, depth) => {
+    let shell = false, pending = false, skip = false, takers = 0;
     for (let i = 0; i < words.length; i++) {
-      const name = cmdName(bareWord(value(words[i])));
-      const shell = name === 'su' ? 'sh' : name, rest = TAKES_REST.has(name);
-      let codes, plain;
-      if (name === 'ssh') {
-        const spaced = words.slice(i + 1).filter((w) => /\s/.test(value(w)));
-        codes = spaced.map(value);
-        plain = spaced.map(outerOff);
-      } else if (rest || SCRIPT_SHELLS.has(shell)) {
-        const args = words.slice(i + 1, rest ? words.length : i + 65);
-        codes = codeStrings(shell, args, false, value);
-        plain = codeStrings(shell, args, false, outerOff);
-      } else continue;
-      for (const [k, code] of codes.entries()) {
-        const commands = [], asTyped = [];
-        const bare = bareCommands(code, commands);
-        bareCommands(plain[k] ?? '', asTyped);
-        // a quote that is only escaped for the level above is no difference: a plain nest gets no further reading
-        const level = (words) => words.join('\n').replace(QUOTE_ESCAPED_ABOVE, '$1');
-        if (level(commands.map((w) => w.bare)) !== level(asTyped.map((w) => w.typed))) found.add(bare);
-        read(code, POWERSHELL_STRING.has(name), depth + 1);
+      const x = value(words[i]);
+      if (pending) {
+        if (skip) skip = false;
+        else if (/^(?:-$|[-+].)/.test(x)) skip = SHELL_VALUE_OPTION.test(x);
+        else {
+          pending = false;
+          judge(x, outerOff(words[i]), false, depth);
+        }
       }
-      if (rest || name === 'ssh') return; // the rest of the line is read
+      if (shell) {
+        const joined = /^--command=/.exec(x)?.[0];
+        if (joined) judge(x.slice(joined.length), outerOff(words[i].slice(joined.length)), false, depth);
+        else if (SHELL_STRING_WORD.test(x) || SHELL_STRING_FLAG.test(x)) {
+          pending = true;
+          skip = SHELL_VALUE_OPTION.test(x);
+        }
+      }
+      const name = cmdName(bareWord(x));
+      shell ||= POSIX_SHELLS.has(name) || name === 'su';
+      // only a few, each reading all that is left: a line of nothing but these names stays linear
+      if (takers < MAX_REST_TAKERS && (TAKES_REST.has(name) || name === 'ssh')) {
+        const args = words.slice(i + 1), spaced = name === 'ssh' ? args.filter((w) => /\s/.test(value(w))) : null;
+        const codes = spaced ? spaced.map(value) : codeStrings(name, args, false, value);
+        const plain = spaced ? spaced.map(outerOff) : codeStrings(name, args, false, outerOff);
+        takers = codes.length ? MAX_REST_TAKERS : takers + 1;
+        codes.forEach((code, k) => judge(code, plain[k] ?? '', POWERSHELL_STRING.has(name), depth));
+      }
     }
   };
   const read = (command, ps, depth) => {
-    if (depth > 8 || found.size > MAX_SPLIT_STRINGS || !SPLITTERS.test(command)) return;
+    const key = `${ps ? 'p' : 'b'}${command}`;
+    // each string once: one taken both as the rest of a line and as the word after -c must not double the work per level
+    if (depth > 8 || found.size > MAX_SPLIT_STRINGS || !SPLITTERS.test(command) || done.has(key)) return;
+    done.add(key);
     const value = ps ? psValue : bashValue;
     let words = [];
     for (const [token] of command.matchAll(ps ? PS_WORDS : BASH_WORDS)) {
