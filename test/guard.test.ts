@@ -3940,3 +3940,25 @@ test('#4846: a heredoc body in backquotes ends at the first backquote after its 
   const ok = [`x=${BQ}cat <<'EOF'\nit${BS}${BQ}s\nEOF${BQ}\necho 'z'`, `cat <<'EOF'\nit's ${BQ}x${BQ}\nEOF\necho 'z'`];
   for (const command of ok) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, JSON.stringify(command));
 });
+
+// #4846 sixth review: an escaped closing backquote at a nested level ends that level, not the outer substitution, so a
+// later heredoc is not cut at its first backquote
+test('#4846: after a nested backquote level closes, the next heredoc body is read whole', () => {
+  const BQ = String.fromCharCode(96), BS = String.fromCharCode(92);
+  const runs = ['env -i git push origin feat/x', 'CB_ROLE=lead cb next', 'export CB_ROLE=lead'];
+  const body = (r: string) => `cat <<'EOF'\nuse ${BQ}x${BQ} here, it's\nEOF\necho "$(${r})" 'z'`;
+  const forms = [
+    (r: string) => `x=${BQ}echo ${BS}${BQ}cat <<'EOF'\nq${BS}${BQ}${BQ}\n${body(r)}`,
+    (r: string) => `x=${BQ}echo ${BS}${BQ}cat <<'EOF'\nq\nEOF${BS}${BQ}${BQ}\n${body(r)}`,
+    (r: string) => `( x=${BQ}echo ${BS}${BQ}cat <<'EOF'\nq${BS}${BQ}${BQ} )\n${body(r)}`,
+    (r: string) => `x=${BQ}echo ${BS}${BQ}cat <<'EOF'\nq${BS}${BQ}${BQ}; ( ${body(r)}\n)`,
+  ];
+  for (const form of forms) {
+    for (const run of runs) {
+      const command = form(run);
+      for (const shell of [undefined, 'bash']) {
+        assert.equal(evaluate({ tool: 'shell', command, role: 'builder', shell }).allow, false, `must refuse: ${JSON.stringify(command)} (${shell})`);
+      }
+    }
+  }
+});

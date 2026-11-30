@@ -318,13 +318,14 @@ const BODY_DEPTH = 3; // heredocs inside heredocs: deeper, quotes hide nothing
 // and @" "@ run every substitution, @' '@ runs none, and a quoted heredoc is read alone, as the script a shell may be
 // fed. A header whose end line is not found is read as code, and a substitution left open runs to the end. One pass per
 // depth. esc is the shell's escape: PowerShell's is the backtick, so it runs none there, and its \ is literal
-// where the backquotes of a text are: those a backslash does not escape, and every one
+// where the backquotes of a text end a body: those a backslash does not escape, and every one (an escaped one at its backslash)
 function backquotes(text) {
   const plain = [], all = [];
   for (let i = text.indexOf('\x60'); i >= 0; i = text.indexOf('\x60', i + 1)) {
     let k = i;
     while (k > 0 && text[k - 1] === '\\') k--;
-    all.push(i);
+    // an escaped one ends a nested level, and the scan goes on from its backslash, which is what reads it as one
+    all.push((i - k) % 2 === 0 ? i : i - 1);
     if ((i - k) % 2 === 0) plain.push(i);
   }
   return { plain, all, at: [0, 0] };
