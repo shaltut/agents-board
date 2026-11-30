@@ -5266,6 +5266,68 @@ const POWERSHELL_STRING = new Set(['iex', 'invoke-expression', 'pwsh', 'powershe
 const SHELL_STRING_WORD = /^(?:-[A-Za-z]*c[A-Za-z]*|--command)$/;
 const SHELL_VALUE_OPTION = /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/;
 const MAX_REST_TAKERS = 4;
+// #5015: bash expands {a,b} before any rule reads a path (cat ~/.pi/{agent,x}/auth.json is cat ~/.pi/agent/auth.json), so
+// a word holding one is also read as each of its spellings. Only the pipeline segments that hold a group are re-read, one
+// spelling at a time (the k-th alternative of every word in it), at most BRACE_SPELLINGS of them; a sequence ({a..z}), an
+// unclosed group or a group past the limit reads as a glob (*), which the folder rules already treat as reaching the folder.
+// Linear: each word is cut once per alternative, and fewer spellings are read as the text grows
+const BRACE_SPELLINGS = 8, BRACE_WORD_LIMIT = 32, BRACE_BUDGET = 300000;
+const BRACE_OPEN = /(?<!\$)\{/;
+function braceGroupEnd(word, from) {
+  let depth = 0;
+  const commas = [];
+  for (let i = from; i < word.length; i++) {
+    const c = word[i];
+    if (c === '\\') i++;
+    else if (c === '{') depth++;
+    else if (c === '}') { if (--depth === 0) return { end: i, commas }; }
+    else if (c === ',' && depth === 1) commas.push(i);
+  }
+  return null;
+}
+function spellBraces(word, budget = { n: BRACE_WORD_LIMIT }) {
+  for (let at = word.search(BRACE_OPEN); at >= 0; at = word.indexOf('{', at + 1)) {
+    if (at > 0 && word[at - 1] === '$') continue;
+    const group = braceGroupEnd(word, at);
+    if (!group) return [word.slice(0, at) + '*'];
+    const { end, commas } = group;
+    const prefix = word.slice(0, at), suffix = word.slice(end + 1);
+    if (!commas.length) {
+      if (!/^-?\w+\.\.-?\w+(?:\.\.-?\d+)?$/.test(word.slice(at + 1, end))) continue; // {} and {x}: as written
+      return spellBraces(prefix + '*' + suffix, budget);
+    }
+    const out = [];
+    let from = at + 1;
+    for (const to of [...commas, end]) {
+      if (budget.n <= 0) { out.push(prefix + '*' + suffix); break; }
+      budget.n--;
+      out.push(...spellBraces(prefix + word.slice(from, to) + suffix, budget));
+      from = to + 1;
+    }
+    return out;
+  }
+  return [word];
+}
+export function bracedForms(text) {
+  if (!text.includes('{') || (!text.includes(',') && !text.includes('..'))) return [];
+  const parts = text.match(/[^;&|\n]+|[;&|\n]+/g) ?? [], held = [];
+  let size = 0;
+  for (const part of parts) {
+    if (!BRACE_OPEN.test(part)) continue;
+    const pieces = part.split(/(\s+)/);
+    const words = pieces.map((w) => (/\s/.test(w) || !BRACE_OPEN.test(w) ? [w] : spellBraces(w)));
+    if (words.every((w, i) => w.length === 1 && w[0] === pieces[i])) continue;
+    held.push(words);
+    size += part.length;
+  }
+  const spellings = Math.max(1, Math.min(BRACE_SPELLINGS, Math.floor(BRACE_BUDGET / Math.max(size, 1))));
+  const out = new Set();
+  for (const words of held) {
+    const most = Math.min(spellings, words.reduce((m, w) => Math.max(m, w.length), 1));
+    for (let k = 0; k < most; k++) out.add(words.map((w) => w[k % w.length]).join(''));
+  }
+  return [...out];
+}
 const MAX_SPLIT_STRINGS = 256; // more than any real command: each one is judged by every rule
 const TOO_MANY_STRINGS = `more than ${MAX_SPLIT_STRINGS} command strings with their own quoting: split the command`;
 // PR 308 final check: the words after a shell's -c string are its $0, $1 ..., and run where the string names them. A
@@ -6217,7 +6279,7 @@ export function evaluate(req) {
         const inner = [...new Set((shown === written ? [written] : [written, shown]).flatMap((r) => innerCommands(stripMessages(r))))];
         if (inner.length > MAX_SPLIT_STRINGS) return block('input', TOO_MANY_STRINGS);
         // #4777: and each again without the comments that hold a quote. #5114: and with split command words read bare
-        for (const text of [...new Set([written, shown, bareCommands(shown), ...inner])].flatMap(withUncommented)) {
+        for (const text of [...new Set([written, shown, bareCommands(shown), ...inner, ...bracedForms(shown)])].flatMap(withUncommented)) {
           const danger = check(text);
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
