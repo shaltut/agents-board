@@ -64,6 +64,16 @@ test('#5132: a command word with an empty substitution inside is the bare word',
   }
 });
 
+// the PR 317 last check: cmdName and the remover word read .exe only; .com is a program suffix too
+test('#5132: a .com suffix on rm, taskkill and git is the bare name', () => {
+  const refused = [`rm.com -rf ${T}`, 'taskkill.com /IM node.exe', `find . -exec rm.com -rf ${T} {} +`, 'git.com push origin main', `bash -c 'rm.com -rf ${T}'`];
+  const allowed = ['curl https://example.com', 'ls x.com', 'git.com status', 'taskkill.com /PID 123', 'rm.com -rf dist'];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
 test('#5132: long runs of positional words, quotes and substitutions are judged in linear time', () => {
   const started = Date.now();
   for (const command of [
