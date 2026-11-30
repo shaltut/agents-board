@@ -12,9 +12,16 @@ cp.execFile = (command, args, options, callback) => {
   return execFile(command, args, options, callback);
 };
 const interval = globalThis.setInterval;
+let check;
 globalThis.setInterval = (callback, ms, ...args) => interval(callback.name === 'watchdog' ? () => {
   if (!process.env.CB_TEST_WATCHDOG_PAUSE || !fs.existsSync(process.env.CB_TEST_WATCHDOG_PAUSE)) callback(...args);
-} : callback, ms, ...args);
+} : (callback.name === 'check' ? (check = callback) : callback), ms, ...args);
+interval(() => {
+  if (!check || !process.env.CB_TEST_CHECK_NOW || !fs.existsSync(process.env.CB_TEST_CHECK_NOW)) return;
+  fs.rmSync(process.env.CB_TEST_CHECK_NOW);
+  check();
+  fs.writeFileSync(process.env.CB_TEST_CHECK_ACK, 'called');
+}, 100).unref();
 fs.statSync = (file, ...args) => {
   const result = stat(file, ...args);
   if (process.env.CB_TEST_RELAY_CHANGE && fs.existsSync(process.env.CB_TEST_RELAY_CHANGE)

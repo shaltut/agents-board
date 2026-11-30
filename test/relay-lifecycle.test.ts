@@ -28,12 +28,13 @@ for (const what of ['watchdog', 'quiesce', 'mark-retry']) test(`#5190: ${what ==
   const pane = `pi-${what}-${process.pid}`, key = seatKey('testbox', pane);
   const lock = join(tmpdir(), `cb-relay-${key}.pid`), logFile = join(tmpdir(), `cb-relay-${key}.log`);
   const callsFile = join(dir, 'calls'), gets = join(dir, 'gets'), change = join(dir, 'change'), relaunched = join(dir, 'relaunch');
-  const mode = join(dir, 'mode'), pause = join(dir, 'pause');
+  const mode = join(dir, 'mode'), pause = join(dir, 'pause'), checkNow = join(dir, 'check'), checked = join(dir, 'checked');
   const [{ key: token }] = await sql`select cb.key_issue('testbox', 'machine') as key`;
   const env = { ...process.env, ...worker.env(token, dir, 'machine'), CB_MACHINE: 'testbox', HERDR_PANE_ID: pane,
     CB_AGENT: 'pi', CB_ACTOR: '', CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', CB_RELAY_SETTLE_MS: '0',
     CB_FAULTS_HOME: join(dir, 'faults'), CB_TEST_PI_MODE: mode, CB_TEST_PI_CALLS: callsFile,
     CB_TEST_PI_GETS: gets, CB_TEST_RELAY_CHANGE: change, CB_TEST_RELAY_RELAUNCH: relaunched, CB_TEST_WATCHDOG_PAUSE: pause,
+    CB_TEST_CHECK_NOW: checkNow, CB_TEST_CHECK_ACK: checked,
     NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/pi-restart.mjs')).href}` };
   const relays: ReturnType<typeof spawn>[] = [];
   const start = (delay: string) => {
@@ -68,7 +69,8 @@ for (const what of ['watchdog', 'quiesce', 'mark-retry']) test(`#5190: ${what ==
       // Isolate the between-ticks window. The completion-triggered watchdog remains callable.
       writeFileSync(pause, 'paused');
       await sql`select cb.tell('W1@testbox', 'Synthetic later lifecycle line?', 'W2@testbox')`;
-      await wait(1600); // the ordinary notice wake fires while the old check is still busy
+      writeFileSync(checkNow, 'check'); // drive the actual periodic check callback while the old check is busy
+      assert.ok(await until(() => existsSync(checked)), 'between-tick check invoked before releasing its mark');
     }
     held?.release();
     assert.ok(await until(() => existsSync(relaunched), 20_000), log());
