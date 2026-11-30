@@ -4104,7 +4104,7 @@ function decodeWord(text, i, ps) {
   return [value, i];
 }
 // the commands that -c arguments hold, at every layer: { found: [string], over: a layer or the cap was passed }
-function innerCommands(raw) {
+function layeredCommands(raw) {
   const found = new Set(), limit = 8 * raw.length + 4096;
   let spent = 0, over = false;
   const queue = [[raw, 1]];
@@ -4133,9 +4133,11 @@ function innerCommands(raw) {
   }
   return { found: [...found], over };
 }
+// (a -c style flag or an eval word somewhere: no such word, no layer to read)
+const HAS_C_FLAG = /(?<![\w.\\/-])(?:[-/](?:[a-z]{0,6}c|k|co|com|comm|comma|comman|command)(?![\w-])|(?:eval|iex|invoke-expression)(?![\w-]))/i;
 function peeledFence(raw) {
-  if (!RAW_HINT.test(raw)) return null;
-  const { found, over } = innerCommands(raw);
+  if (!HAS_C_FLAG.test(raw) || !RAW_HINT.test(raw)) return null;
+  const { found, over } = layeredCommands(raw);
   if (over) return FENCE;
   for (const inner of found) {
     const why = fenceRead(inner);
