@@ -1,6 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 
 const clients: any[] = [];

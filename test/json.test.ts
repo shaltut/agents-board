@@ -1,7 +1,7 @@
 // #4513: --json on every command prints one JSON value; writes give an object naming what changed. The text is unchanged.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

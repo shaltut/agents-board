@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import postgres from 'postgres';
+import pgClient from 'postgres';
 import { testDbUrl } from '../db/pg.ts';
+import { localAuth } from '../db/pg-auth.ts';
 import { loadRoleTexts } from '../db/roles.ts';
 
 // CB_TEST_DB lets parallel worktrees test without wiping each other's data. On Windows a worktree also gets its own
@@ -19,6 +20,10 @@ delete process.env.HOST;
 delete process.env.CB_TRUST_LOCAL;
 delete process.env.CB_BEHIND_CLOUDFLARE;
 
+/** #4946: how every test builds its own database client. This checkout's test cluster takes a password: it is asked for
+ *  as the client connects, and only the cluster itself gets it. It is never put in TEST_URL or in PGPASSWORD, where any
+ *  client would send it to whatever took the port. The children the tests start find it as cb does (server/db.ts). */
+export const postgres = (url: string, options: Record<string, any> = {}) => pgClient(url, { ...options, ...localAuth(url) });
 let ready = false;
 // #4482: setup (cluster start, database, schema) took ~40 s on a loaded PC; past this it fails, in words, with what to
 // run, instead of leaving the run silent (db/pg.ts gives each step its own deadline).
@@ -26,7 +31,10 @@ const SETUP_MS = 300_000;
 
 function setupTestDb() {
   try {
-    execFileSync('node', ['db/setup.ts', '--test'], { stdio: 'pipe', timeout: SETUP_MS });
+    const r = spawnSync('node', ['db/setup.ts', '--test'], { stdio: 'pipe', timeout: SETUP_MS });
+    if (r.error || r.status !== 0) throw r.error ?? Object.assign(new Error(`node db/setup.ts --test failed:\n${r.stderr}`), { stderr: r.stderr });
+    // #4946: a cluster converted by this run says so here too, where the person running the tests sees it
+    for (const line of String(r.stderr).split(/\r?\n/)) if (/needs a password|without a password/.test(line)) console.error(line);
   } catch (e: any) {
     const stalled = e?.code === 'ETIMEDOUT' ? `node db/setup.ts --test did not finish within ${SETUP_MS / 1000} s`
       : /(?:^|\n)Error: ([^\n]* did not finish within [^\n]*)/.exec(String(e?.stderr ?? ''))?.[1];

@@ -7,8 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts'; // first: pins server/db.ts to TEST_URL
+import { freshDb, postgres, TEST_URL } from './helpers.ts'; // first: pins server/db.ts to TEST_URL
 import { removeWorktree } from '../cli/worktree.ts';
 import { bridgeFiles, seatKey } from '../cli/bridge.ts';
 import { claudeEndpointPath } from '../cli/agents/claude.ts';

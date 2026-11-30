@@ -2,7 +2,7 @@
 // is delivered again as "CHANGED", and the follow-ups follow the new answer without undoing the old one's.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { onProject, TEST_URL } from './helpers.ts';
 import { freshDb, runCb } from './cb-run.ts';
 
