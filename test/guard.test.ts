@@ -2244,6 +2244,10 @@ test('long commands stay fast', () => {
     ['#5114, 200 KB of shells each taking the next as an option value, as a builder', asBuilder(kb200('bash -o ') + '-c "ls"')],
     ['#5114, 200 KB of pwsh, cmd and ssh words, as a builder', asBuilder(kb200('pwsh cmd ssh "a" '))],
     ['#5114, eval of a shell -c string nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'eval bash -c ' + JSON.stringify(c), 'ls ' + 'z '.repeat(50000)))],
+    // PR 308 final check: the words after a -c string put where it names them
+    ['#5114, 200 KB of arguments named 30,000 times by one -c string, as a builder', asBuilder('bash -c \\"e""cho\\"\' ' + '$@ '.repeat(30000) + "' x " + 'a '.repeat(50000))],
+    ['#5114, 200 KB of -c strings after one shell, each naming the words after it, as a builder', asBuilder('bash ' + kb200('-c \'e""cho "$@"\' '))],
+    ['#5114, 200 KB of different -c segments with an argument each, as a builder', asBuilder(Array.from({ length: 6000 }, (_, i) => `bash -c 'echo "$1"' x ${i}`).join('; '))],
     // #5112: the fence's first look reads folder names with quotes between their letters
     ['#5112, 200 KB of half-spelled split folder names, as a builder', asBuilder(kb200('.a""g""e"" open""co\\\'\'d '))],
     ['#5112, 200 KB of long quote runs after name starts, as a builder', asBuilder(kb200('.a' + '"'.repeat(2000) + ' o' + "'".repeat(2000) + ' agents' + '\\'.repeat(2000) + ' '))],
@@ -3564,6 +3568,38 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
     assert.deepEqual([...refused.filter((c) => evaluate({ tool: 'shell', command: c, role, protectedBranches: ['main'] }).allow).map((c) => `must refuse: ${c}`),
       ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role, protectedBranches: ['main'] }).allow).map((c) => `must allow: ${c}`)], [], role);
   }
+});
+
+// PR 308 final check: the words after a shell's -c string are its $0, $1 ..., and they run where the string names them
+test('#5114: a split command word in a -c string is read with the words after it in place', () => {
+  const refused = [
+    String.raw`bash -c \"r""m\"' "$@"' x -rf ~/.claude-board`, String.raw`sh -c \"r""m\"' "$@"' x -rf ~/.claude-board`, String.raw`bash -c \"r""m\"' $*' x -rf ~/.claude-board`,
+    String.raw`bash -c \"r""m\"' $@' x -rf ~/.claude-board`, String.raw`bash -x -c \"r""m\"' "$@"' x -rf ~/.claude-board`, String.raw`bash -c \"rm\"' "$@"' x -rf ~/.claude-board`,
+    String.raw`bash -c \"r""m\"' -rf "$1"' x ~/.claude-board`, String.raw`bash -c \"r""m\"' -rf "$0"' ~/.claude-board`,
+    'bash -c \\"r""m\\"\' "${1}" "${2}"\' x -rf ~/.claude-board', String.raw`bash -c \"c""p\"' x "$1"' x ~/.claude/settings.json`,
+    String.raw`ls; bash -c \"r""m\"' "$@"' x -rf ~/.claude-board`, `bash -c 'r""m "$@"' x -rf ~/.claude-board`,
+    // the same string twice with different words after it
+    String.raw`bash -c \"r""m\"' "$@"' x ok; bash -c \"r""m\"' "$@"' x -rf ~/.claude-board`,
+  ];
+  // where the string moves its words or takes part of one, they cannot be put in place
+  const unplaced = [
+    'bash -c \\"r""m\\"\' "${@:2}"\' x y -rf ~/.claude-board', String.raw`bash -c \"r""m\"' x; shift; ls "$@"' x a b`,
+    'bash -c \\"r""m\\"\' "${!1}"\' x HOME', 'bash -c \\"r""m\\"\' "${1:-x}"\' x y',
+  ];
+  const allowed = [
+    `bash -c 'echo "$1"' x hello`, `bash -c 'echo "$@"' x a b c`, `sh -c 'for f in "$@"; do wc -l "$f"; done' x a.ts b.ts`, "bash -c 'echo ${1:-default}' x",
+    `find . -name '*.ts' -exec sh -c 'wc -l "$@"' x {} +`, `bash -c 'shift; echo "$@"' x a b`, `bash -c '"$@"' x pnpm test`, `xargs -I{} bash -c 'grep -c env "$0"' {}`,
+    String.raw`bash -c \"e""cho\"' "$@"' x MARK-OK`, String.raw`bash -c \"l""s\"' -la "$1"' x dist`,
+  ];
+  for (const role of ['builder', 'lead']) {
+    const ask = (command: string) => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+    assert.deepEqual([...refused.filter((c) => ask(c).allow).map((c) => `must refuse: ${c}`),
+      ...unplaced.filter((c) => !/write the command in the string/.test(ask(c).reason ?? '')).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !ask(c).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+  // the words are put in place within a limit, however often the string names them
+  const many = String.raw`bash -c \"e""cho\"' ` + '"$@" '.repeat(2000) + "' x " + 'a '.repeat(2000);
+  assert.match((evaluate({ tool: 'shell', command: many, role: 'builder' }) as { reason?: string }).reason ?? '', /write the command in the string/);
 });
 
 test('#5114: command strings with their own quoting are limited to what the guard reads', () => {
