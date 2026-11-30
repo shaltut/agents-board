@@ -2189,10 +2189,14 @@ const OBJECT_MEMBER = new RegExp([
 ].join('|'), 'gi');
 // what is plainly a string: the members of an object that return text
 const TEXT_NAME = '(?:name|fullname|basename|extension|directoryname)';
-const TEXT_CALL = String.raw`(?:tostring|readtoend)\s*\(\s*\)`;
+// (ToString may take one quoted format)
+const TEXT_CALL = String.raw`(?:tostring\s*\(\s*(?:\x27[^\x27()\r\n]{0,60}\x27|\x22[^\x22$\x60()\r\n]{0,60}\x22)?\s*\)|readtoend\s*\(\s*\))`;
 const TEXT_BEFORE = new RegExp(String.raw`\.\s*(?:` + TEXT_NAME + '|' + TEXT_CALL + ')$', 'i');
-// a quoted literal, not a quoted member name (.'Directory')
-const LITERAL_BEFORE = /(?:^|[^.\w\x22\x27\s])\s*(?:\x27[^\x27\r\n]*\x27|\x22[^\x22$\x60\r\n]*\x22)$/;
+// a quoted string, not a quoted member name (.'Directory'). A double-quoted one that fills in a value holds whole
+// brackets only, so a quote inside its $( ) is not taken for its start
+const LITERAL_BEFORE = /(?:^|[^.\w\x22\x27\s])\s*(?:\x27[^\x27\r\n]*\x27|\x22(?:[^\x22$\x60\r\n]*|(?:[^\x22()\r\n]|\((?:[^\x22()\r\n]|\([^\x22()\r\n]*\))*\))*)\x22)$/;
+// [string]'s own calls that give a string
+const STRING_CALL = /\[\s*(?:system\.)?string\s*\]\s*::\s*(?:join|format|concat)\s*$/i;
 const TEXT_GROUP = new RegExp([
   // a literal, or Get-Content's output
   String.raw`^(?:\x27[^\x27]*\x27|\x22[^\x22$\x60]*\x22)$`,
@@ -2220,8 +2224,9 @@ function plainStrings(text) {
   const group = (pairs, close) => {
     const from = pairs.get(close);
     if (from === undefined || close - from > 600) return false;
-    // (not the brackets of a call, .Item('x'), or of a member's name, .('Directory'))
-    return !/[\w\])}]$|\.\s*\$?$/.test(text.slice(Math.max(0, from - 80), from)) && TEXT_GROUP.test(text.slice(from + 1, close).trim());
+    const lead = text.slice(Math.max(0, from - 80), from);
+    // (not the brackets of another call, .Item('x'), or of a member's name, .('Directory'))
+    return STRING_CALL.test(lead) || (!/[\w\])}]$|\.\s*\$?$/.test(lead) && TEXT_GROUP.test(text.slice(from + 1, close).trim()));
   };
   return (dot) => {
     const from = Math.max(0, dot - 600);
