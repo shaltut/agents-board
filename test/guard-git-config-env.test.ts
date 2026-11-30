@@ -1,0 +1,60 @@
+// #5141: git settings that run code, or point git at another git folder, set by an earlier export in the same command, by
+// PowerShell's $env:, by a computed key, include.path, core.fsmonitor, GIT_DIR, --git-dir or HOME. evaluate() only.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const run = (role: string, command: string) => evaluate({ tool: 'shell', role, command } as never);
+const ROLES = ['builder', 'lead', 'architect', 'reviewer'];
+const refused = (rows: string[]) => {
+  for (const role of ROLES) for (const c of rows) assert.equal(run(role, c).allow, false, `${role}: ${c}`);
+};
+
+test('GIT_CONFIG_* set by an earlier export or assignment in the same command, and by PowerShell $env:', () => {
+  refused([
+    'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/h; git commit -m x',
+    'export GIT_CONFIG_COUNT=1; export GIT_CONFIG_KEY_0=core.hooksPath; export GIT_CONFIG_VALUE_0=/tmp/h; git commit -m x',
+    'GIT_CONFIG_COUNT=1; GIT_CONFIG_KEY_0=core.hooksPath; GIT_CONFIG_VALUE_0=/tmp/h; export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; git commit -m x',
+    "export GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/tmp/h'\"; git commit -m x",
+    '$env:GIT_CONFIG_COUNT = 1; $env:GIT_CONFIG_KEY_0 = "core.hooksPath"; $env:GIT_CONFIG_VALUE_0 = "C:/tmp/h"; git commit -m x',
+    '[Environment]::SetEnvironmentVariable("GIT_CONFIG_PARAMETERS", "\'core.hooksPath=/tmp/h\'"); git commit -m x',
+    'env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/h git commit -m x', 'set GIT_CONFIG_COUNT=1 && set GIT_CONFIG_KEY_0=core.hooksPath && set GIT_CONFIG_VALUE_0=C:\\h && git commit -m x',
+  ]);
+});
+
+test('a computed -c key, include.path, core.fsmonitor and other code-running settings', () => {
+  refused([
+    'K=core.hooksPath; git -c "$K=/tmp/h" commit -m x', 'git -c "core.$X=/tmp/h" commit -m x', 'git -c include.path=/tmp/evil.cfg status', 'git -c includeIf.gitdir:/.path=/tmp/evil.cfg status',
+    'git config include.path /tmp/evil.cfg', 'git config --add include.path ../evil', 
+    'git -c "core.hooks""Path=/tmp/h" commit -m x',
+    'git -c $K=x status', 'git -c ${K}=x status', 'git -c "$(echo core.hooksPath)=/tmp/h" commit -m x',
+  ]);
+});
+
+test('GIT_DIR, GIT_WORK_TREE, --git-dir and HOME point git at another folder of settings and hooks', () => {
+  refused([
+    'GIT_DIR=/tmp/other.git git commit -m x', 'export GIT_DIR=/tmp/other.git; git commit -m x', 'git --git-dir=/tmp/other.git commit -m x', 'git --git-dir /tmp/other.git status', 'git --work-tree=/tmp/w --git-dir=/tmp/o commit -m x',
+    '$env:GIT_DIR = "C:/tmp/o.git"; git commit -m x', 'HOME=/tmp/h git commit -m x', 'export HOME=/tmp/h; git commit -m x', 'GIT_COMMON_DIR=/tmp/c git status', 'export XDG_CONFIG_HOME=/tmp/x; git commit -m x',
+    '$env:HOME = "C:/tmp/h"; git commit -m x', '$env:USERPROFILE = "C:/tmp/h"; git commit -m x', 'GIT_CONFIG_GLOBAL=/tmp/g git commit -m x', 'GIT_CONFIG_SYSTEM=/tmp/s git commit -m x', 'export GIT_CONFIG_GLOBAL=/tmp/g; git commit -m x',
+  ]);
+});
+
+test('ordinary settings and variables, reads and messages stay allowed', () => {
+  const rows = ['git -c user.name=a -c user.email=b commit -m x', 'git -c core.autocrlf=false status', 'git -c color.ui=always log', 'export GIT_PAGER=cat; git log', 'export GIT_AUTHOR_NAME=a; git commit -m x', 'GIT_TERMINAL_PROMPT=0 git fetch',
+    'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=a; git commit -m x', '$env:GIT_CONFIG_COUNT = 1; $env:GIT_CONFIG_KEY_0 = "user.name"; $env:GIT_CONFIG_VALUE_0 = "a"; git commit -m x',
+    'git config user.name a', 'git config --get include.path', 'git config --list', 'git config core.autocrlf false', 'git commit -m "export GIT_DIR=/tmp/x is refused"', 'cb log 5 "GIT_CONFIG_KEY_0=core.hooksPath is refused"',
+    'echo GIT_DIR=x', 'export PATH=$PATH:/x; git status', 'HOME_DIR=/x git status', 'git -C . status', 'git log --git-dir-name', 'export GIT_DIR_NAME=x; git status'];
+  for (const c of rows) assert.equal(run('builder', c).allow, true, c);
+});
+
+test('the edit fence is judged in time on long runs of dots', () => {
+  for (const p of ['.'.repeat(40000), '.git' + '.'.repeat(40000) + '/config', 'a/' + '..'.repeat(40000) + '/x', '.'.repeat(200000) + '/x']) {
+    const t = process.hrtime.bigint();
+    evaluate({ tool: 'edit', role: 'builder', paths: [p] } as never);
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 1000, p.slice(0, 20) + p.length);
+  }
+});
+
+test('a home folder set for a build that is no git call stays allowed', () => {
+  for (const c of ['HOME=/tmp/h npm test; git status', 'HOME=/tmp/h pnpm build && git add -A', 'echo HOME=x; git status']) assert.equal(run('builder', c).allow, true, c);
+});

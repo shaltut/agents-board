@@ -1101,6 +1101,60 @@ function configEnvAlias(x) {
   return (k === 'GIT_CONFIG' || k === 'GIT_CONFIG_GLOBAL' || k === 'GIT_CONFIG_SYSTEM') && !CONFIG_NULL.test(m[2]);
 }
 // git's words w, git at i, its subcommand at j: the reason this call gets past the rules, or null
+// #5141: what makes git read another folder of settings and hooks, or run code, from a place the call itself does not show: an
+// earlier export, assignment or PowerShell $env: in the same command, a computed -c key, include.path, core.fsmonitor and the like.
+// A tripwire on the text, for every role seat: only commands that hold a git word are read, once each, and a setting the guard
+// cannot read is refused (fail closed). An ordinary setting (user.name, a switch, an empty value) is left alone.
+const GIT_WORD_ANY = /(?<![\w.-])git(?:\.exe)?(?![\w-])/i;
+const GIT_ENV_MOVES = 'GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG|GIT_TEMPLATE_DIR|GIT_EXEC_PATH';
+// the home folders git reads settings from: refused where the assignment is for a git call or a lasting one (export, $env:, set)
+const HOME_ASSIGN = /(?<![\w.-])(?:\$env:|\$\{env:)?(?:HOME|USERPROFILE|XDG_CONFIG_HOME)\}?[ \t]*=|SetEnvironmentVariable\(\s*[\x22\x27](?:HOME|USERPROFILE|XDG_CONFIG_HOME)/i;
+const LASTING = /\b(?:export|declare|typeset|readonly|set|setx)\b|\$env:|\$\{env:|SetEnvironmentVariable/i;
+const GIT_ENV_ASSIGN = new RegExp(String.raw`(?<![\w.-])(?:\$env:|\$\{env:)?(?:${GIT_ENV_MOVES})\}?[ \t]*=|SetEnvironmentVariable\(\s*[\x22\x27](?:${GIT_ENV_MOVES}|GIT_CONFIG_PARAMETERS)[\x22\x27]|\bset(?:x)?[ \t]+(?:${GIT_ENV_MOVES})=|New-Item[ \t]+-Path[ \t]+Env:\\?(?:${GIT_ENV_MOVES})`, 'i');
+const GIT_ENV_HARMLESS = /(?<![\w.-])GIT_CONFIG_(?:GLOBAL|SYSTEM)=[\x22\x27]?(?:\/dev\/null|nul|NUL)[\x22\x27]?(?![\w./-])|(?<![\w.-])GIT_DIR=[\x22\x27]?(?:\$\(pwd\)|\$PWD|\.)?\/?\.git\/?[\x22\x27]?(?![\w./-])/g;
+const GIT_ENV_KEYS = /GIT_CONFIG_KEY_\d+\W{1,8}([A-Za-z][\w.-]*)/gi;
+const GIT_ENV_PARAMS = /GIT_CONFIG_PARAMETERS/i;
+const PARAM_KEY = /[\x27]([A-Za-z][\w.-]*)(?:=|[\x27])/g;
+// a key whose setting runs code, points git at other settings or hooks, or includes another file
+const RUNS_ANY = /^(?:core\.(?:hookspath|fsmonitor|sshcommand|askpass|gitproxy|editor|pager)|include\.path|includeif\..*\.path|sequence\.editor|credential(?:\..*)?\.helper|diff\.external|gpg\..*program|[\w.-]+\.(?:textconv|clean|smudge|process|command|cmd|helper|driver|program))$/i;
+const settingRuns = (key) => HOOKS_SETTING.test(key) || /^(?:include\.path|includeif\..*\.path)$/i.test(key);
+const COMPUTED_KEY = /(?<![\w-])-c[ \t]+[\x22\x27]?[^\s=]*[$\x60]/;
+const GIT_CONFIG_OPTION_VALUE = /^(?:-c|-C|--namespace|--config-env|--git-dir|--work-tree|--exec-path|--super-prefix|--attr-source)$/;
+function gitEnvOne(command) {
+  if (!GIT_WORD_ANY.test(command)) return null;
+  const text = unhide(stripMessages(command).replace(URL_WORD, ' '));
+  if (!/GIT_|HOME|USERPROFILE|XDG_|SetEnvironmentVariable|\bgit\b[^;&|\n]*(?:-c|--git-dir|--work-tree|config)\b/i.test(text)) return null;
+  const refuse = (what) => `${what}: a squad seat never points git at another folder of settings or hooks, or sets a setting that runs code, from a place the call does not show (#5141). A change there is Ahmed's: cb ask`;
+  for (const seg of text.split(/[;&|\n]+/)) if (HOME_ASSIGN.test(seg) && (GIT_WORD_ANY.test(seg) || LASTING.test(seg))) return refuse('a home folder git reads settings from');
+  if (GIT_ENV_ASSIGN.test(text.replace(GIT_ENV_HARMLESS, ' '))) return refuse('an environment variable that moves git\'s folder, its settings or the home folder it reads');
+  for (const m of text.matchAll(GIT_ENV_KEYS)) if (settingRuns(m[1])) return refuse(`GIT_CONFIG_KEY (${m[1]})`);
+  if (GIT_ENV_PARAMS.test(text)) for (const m of text.matchAll(PARAM_KEY)) if (settingRuns(m[1])) return refuse(`GIT_CONFIG_PARAMETERS (${m[1]})`);
+  if (COMPUTED_KEY.test(text)) return refuse('a git -c key the shell fills in, which the guard cannot read');
+  for (const m of text.matchAll(/(?<![\w.-])git(?:\.exe)?(?=[ \t])([^;&|\n]*)/gi)) {
+    const words = m[1].trim().split(/\s+/).map((w) => w.replace(/^[\x22\x27]|[\x22\x27]$/g, ''));
+    let k = 0;
+    for (; k < words.length && words[k].startsWith('-'); k++) {
+      const w = words[k], flag = w.replace(/=.*/, '');
+      if (/^--(?:git-dir|work-tree|exec-path|super-prefix)$/.test(flag) && !(flag === '--git-dir' && /^(?:\$\(pwd\)|\$PWD|\.)?\/?\.git\/?$/.test(w.includes('=') ? w.slice(w.indexOf('=') + 1) : words[k + 1] ?? ''))) return refuse(`git ${flag}`);
+      if (w === '-c' || /^-c.+/.test(w)) {
+        const cfg = w === '-c' ? words[k + 1] ?? '' : w.slice(2);
+        const eq = cfg.indexOf('='), key = eq < 0 ? cfg : cfg.slice(0, eq), value = eq < 0 ? '' : cfg.slice(eq + 1);
+        if (/^(?:include\.path|includeif\..*\.path)$/i.test(key) && !SWITCH.test(value)) return refuse(`git -c ${key}`);
+      }
+      if (GIT_CONFIG_OPTION_VALUE.test(w) && !w.includes('=')) k++;
+    }
+    if (words[k] === 'config') {
+      const rest = words.slice(k + 1);
+      if (rest.some((x) => /^--(?:get|get-all|get-regexp|get-urlmatch|unset|unset-all|list|show-origin)$|^-l$/.test(x))) continue;
+      const pos = rest.filter((x) => !x.startsWith('-'));
+      for (let n = 0; n + 1 < pos.length; n++) {
+        if (/^(?:include\.path|includeif\..*\.path)$/i.test(pos[n]) && !SWITCH.test(pos[n + 1])) return refuse(`git config ${pos[n]}`);
+      }
+    }
+  }
+  return null;
+}
+const gitEnv = (raw) => rawAndJoined(gitEnvOne)(raw);
 function gitHides(w, i, j, role, text) {
   for (let k = 0; k < i; k++) if (configEnvAlias(w[k])) return `${w[k].split('=')[0]} before git: ${ALIASES}`;
   for (let k = i + 1; k < j; k++) {
@@ -5064,6 +5118,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (fence) return fence;
   const gitConfig = gitConfigFileWrite(String(command ?? '')); // #4661 S1
   if (gitConfig) return gitConfig;
+  const gitSettings = gitEnv(String(command ?? '')); // #5141
+  if (gitSettings) return gitSettings;
   const trust = squadTrustRun(command);
   if (trust) return trust;
   const pi = piRun(command);
