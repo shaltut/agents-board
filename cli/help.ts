@@ -543,7 +543,10 @@ cancelled, blocked or taken off you. Need a teammate now? Ask it as a question, 
 
 Start   Claude Code: the SessionStart hook starts it. codex, opencode, opencode2, agy and pi: the seat prestart (cb squad up) starts it
         once the seat checks ready; it waits up to 3 minutes for the agent to come up, and leaves if it never does.
-        By hand (harmless if running): cb relay [--agent claude|codex|opencode|opencode2|agy|pi]; --restart replaces it. --agent
+        By hand (harmless if running): cb relay [--agent claude|codex|opencode|opencode2|agy|pi]; --restart requests a cooperative
+        handoff and waits up to 60 seconds for delivery marks. Its bounded fallback kills only a fresh lock holder by PID;
+        a stale PID is never signalled. Hard termination can interrupt a paste before its receipt: inspect the pane before resending.
+        --agent
         defaults to $CB_AGENT, else the agent the pane is bound with, else claude. An agent started again by hand in the
         pane its last one left has no relay: run it with --agent there.
 Needs   a herdr pane ($HERDR_PANE_ID). codex, opencode, opencode2 and agy also need CB_MCP_GATE_OK to name them.

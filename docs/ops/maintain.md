@@ -1214,6 +1214,11 @@ shows a sub-agent's own tools reach the hook.
 Pi seats (`@earendil-works/pi-coding-agent`, pinned to `1.7.0`, `PI_VERSION` in `cli/agents/pi.ts`) run live as squad
 worker seats since 30 Nov 2026 (e.g. `claude-board` builders B5, B6 and B8 on `anthropic/claude-sonnet-5-5`).
 
+On Windows, `TerminateProcess` (including a forced kill by PID) bypasses the relay's signal handlers. A kill between
+terminal submission and the post-paste receipt can therefore leave an unmarked line that a replacement pastes again.
+Use the cooperative `cb relay --restart` path; its 60-second fallback remains available for a hung relay. After any
+forced termination, inspect the pane before resending: terminal input and a local receipt cannot commit atomically.
+
 - **Squad file and model rule:** set `"agent": "pi"` on a role or a seat entry (both `cb._agents_main()` in
   `db/schema.sql` and `INSTALLED` in `cli/agents/index.ts` include `pi`). The model must be in `provider/model` form
   (`PI_MODEL` in `cli/agents/pi.ts` and `cb._check_model` in `db/schema.sql`); bare Claude aliases (`opus`, `sonnet`,
