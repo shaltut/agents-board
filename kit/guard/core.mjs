@@ -425,7 +425,10 @@ const ROOT = String.raw`(?:[/\\]\*?|[a-z]:(?:[/\\]\*?)?|(?:~|\$home|\$env:userpr
 const ROOT_ARG = String.raw`[ \t,]["']?${ROOT}["']?(?=[\s,)]|$)`;
 const DRIVE_ARG = String.raw`[ \t]["']?(?:[a-z]:(?:[/\\]\*?)?|\\\*)["']?(?=[\s)]|$)`;
 const RECURSE = String.raw`[ \t](?:-[fvi]*r[fvi]*|-re(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?|--recursive|/{1,2}s)(?::\$true)?(?=[\s)]|$)`;
-const SLASH_S = String.raw`[ \t]/{1,2}s(?=[\s)"']|$)`;
+// cmd's /s, which it also takes written against the command or another switch (#5050: rd/s/q, del/q/s). The lookahead
+// finds the /s among the switches, then the run is read once
+const CMD_SWITCH = String.raw`/{1,2}[a-z](?::[a-z-]*)?`;
+const SLASH_S = String.raw`(?:[ \t]|(?<=(?<![\w.-])(?:del|erase|rd|rmdir)))(?=(?:${CMD_SWITCH})*?/{1,2}s(?![a-z:]))(?:${CMD_SWITCH})+(?=[\s)"']|$)`;
 
 // Linear forms of the base rules shaped /first[^;&|\n]*then/ (or /first.*then/, one line): the first match of first in
 // each piece, then one search for then after it. Same answer (a later match of first only sees less of its piece), but
@@ -471,37 +474,55 @@ const RM_ROOT = { test: (text) => {
   return false;
 } };
 
-// #5075: find deletes by itself (-delete, or rm, rmdir, unlink or shred through -exec), from the starting points that come
-// before its first expression. A root, a drive or the home folder among them is destructive. One pass over a segment's
-// words: find opens the starting points, its global options stay in them, and any other option, ( or ! ends them (so the
-// \) of an expression is not read as a \ root)
+// #5075: find deletes by itself (-delete, or a remover that -exec runs), from the starting points that come before its
+// first expression. A root, a drive or the home folder among them is destructive. One pass over a segment's words: find
+// opens the starting points, its leading options stay in them (GNU's -H -L -P -D -O, and BSD's -E -X -d -s -x and -f,
+// whose path follows as a starting point), and any other option, ( or ! ends them (so the \) of an expression is not
+// read as a \ root)
 const FIND_CALL = /(?<![\w.-])g?find(?:\.exe)?["']?$/i;
-const FIND_GLOBAL = /^(?:--|-[HLPD]|-O\d*)$/;
+const FIND_GLOBAL = /^(?:--|-[HLPEXdsxf]+|-D|-O\d*)$/;
 const FIND_EXPRESSION = /^(?:-|\\?[()!,])/;
-// / and /*, a drive (c:, Git Bash's /c), the home folder by its names; each further part is one slash, so nothing backtracks
-const FIND_ROOT = /^(?=.)(?:~|\$(?:home(?!\w)|\{home\}|env:(?:userprofile|home)(?!\w)|\{env:(?:userprofile|home)\})|%userprofile%|[a-z]:|\/[a-z](?![^\\/]))?(?:[\\/]\.?\*?)*$/i;
-const FIND_REMOVES = /(?<![\w-])-delete(?![\w-])|(?<![\w-])-(?:exec|execdir|ok|okdir)[ \t]+["']?(?:\S*[\\/])?(?:rm|rmdir|unlink|shred)(?:\.exe)?(?![\w.-])/i;
+// / and /*, a drive (c:, /mnt/c, Git Bash's /c; another one-letter root folder is a drive only with a slash after it, d to
+// h: /d/ is, /d and /w are folders), the home folder by its names; each further part is one slash, so nothing backtracks
+const FIND_ROOT = /^(?=.)(?:~|\$(?:home(?!\w)|\{home\}|env:(?:userprofile|home)(?!\w)|\{env:(?:userprofile|home)\})|%userprofile%|[a-z]:|\/(?:mnt|cygdrive)\/[a-z](?![^\\/])|\/c(?![^\\/])|\/[d-h](?=[\\/]))?(?:[\\/]\.?\*?)*$/i;
+const FIND_DELETE_WORD = /(?<![\w-])-delete(?![\w-])/i;
+// what -exec runs, up to its end: a remover anywhere in it, behind any launcher (sudo, env, busybox, xargs) or inside a
+// shell string, unless it starts with a program that only reads or prints its words
+const FIND_ROOT_EXEC = /^-(?:exec|execdir|ok|okdir)$/i;
+const FIND_READER = /^(?:grep|egrep|fgrep|rg|echo|printf|ls|cat|head|tail|wc|file|stat)$/i;
+const REMOVER_WORD = /(?<![\w.-])(?:rm|rmdir|unlink|shred|srm|rimraf)(?:\.exe)?(?![\w.-])/i;
+const FIND_END = '\x01';
 function findRemovesRoot(segment) {
-  let starts = false, root = false;
+  let starts = false, root = false, running = false, removes = false;
   const words = segment.split(/\s+/);
   for (let k = 0; k < words.length; k++) {
+    if (running) {
+      if (words[k] === FIND_END || (words[k] === '+' && words[k - 1] === '{}')) running = false;
+      else removes ||= REMOVER_WORD.test(words[k]);
+    }
     if (FIND_CALL.test(words[k])) { starts = true; continue; }
-    if (!starts) continue;
     const word = words[k].replace(/["')]/g, '');
+    if (FIND_ROOT_EXEC.test(word)) running =!FIND_READER.test((words[k + 1] ?? '').replace(/["']/g, '').split(/[\\/]/).pop());
+    if (!starts) continue;
     if (FIND_GLOBAL.test(word)) { if (word === '-D') k++; continue; }
     if (FIND_EXPRESSION.test(words[k].replace(/["']/g, ''))) { starts = false; continue; }
     root ||= FIND_ROOT.test(word);
   }
-  return root && FIND_REMOVES.test(segment);
+  return root && (removes || FIND_DELETE_WORD.test(segment));
 }
-// a quoted ; ends an -exec, not the command
-const FIND_ROOT_DELETE = { test: (text) => SHELL_ESCAPES(text.replace(/';'|";"/g, '_')).split(/[;&|\n]/).some(findRemovesRoot) };
+// \; or a quoted ; ends an -exec, not the command. The text is read a second time with the separators inside quotes
+// blanked, so a shell string with a ; in it stays with its find
+const FIND_ROOT_DELETE = { test: (text) => {
+  const marked = text.replace(/\\;|';'|";"/g, ` ${FIND_END} `);
+  const joined = marked.replace(/"[^"]*"|'[^']*'/g, (quoted) => quoted.replace(/[;&|\n]/g, ' '));
+  return (joined === marked ? [marked] : [marked, joined]).some((t) => SHELL_ESCAPES(t).split(/[;&|\n]/).some(findRemovesRoot));
+} };
 
 const PATTERNS = [
   // recursive rm (any flag order, -r/-R/--recursive, with or without -f; a non-TTY rm -r never prompts);
   // the target is a bare / /* ~ ~/ ~/* ~/.* (also quoted), not ~/tmp/x
   ['rm -rf /', RM_ROOT],
-  ['find that deletes under a root, drive or home folder', FIND_ROOT_DELETE],
+  ['find that deletes under a root, drive or home folder (name a folder under it instead: find ~/w ... works)', FIND_ROOT_DELETE],
   ['mkfs.', String.raw`\bmkfs\.`],
   ['dd of=/dev/', thenLater(LINES, String.raw`\bdd[ \t]+if=`, String.raw`\bof=/dev/`)], // was \bdd[ \t]+if=.*\bof=/dev/
   ['fork bomb', String.raw`:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:`],
@@ -526,9 +547,9 @@ const PATTERNS = [
   ['drop database', String.raw`\bdrop[ \t\n]+database\b`],
   ['drop table', String.raw`\bdrop[ \t\n]+table\b`],
   // PowerShell and cmd (#4002)
-  ['cmd del/rd /s on a drive root', inOneSegment(String.raw`(?<![\w.-])(?:del|rd|rmdir)(?![\w.-])`, SLASH_S, DRIVE_ARG)],
+  ['cmd del/rd /s on a drive root', inOneSegment(String.raw`(?<![\w.-])(?:del|erase|rd|rmdir)(?![\w.-])`, SLASH_S, DRIVE_ARG)],
   ['recursive Remove-Item on a root, drive or home folder',
-    inOneSegment(String.raw`(?<![\w.-])(?:remove-item|ri|rd|rmdir|del|erase|rm)(?![\w.-])`, RECURSE, ROOT_ARG)],
+    inOneSegment(String.raw`(?<![\w.-])(?:remove-item|ri|rd|rmdir|del|erase|rm)(?![\w.-])`, `(?:${RECURSE}|${SLASH_S})`, ROOT_ARG)],
   ['Stop-Computer', String.raw`(?<![\w-])stop-computer(?![\w-])`],
   ['Restart-Computer', String.raw`(?<![\w-])restart-computer(?![\w-])`],
   ['disk wipe (Format-Volume, Clear-Disk, Initialize-Disk, Remove-Partition)', String.raw`(?<![\w-])(?:format-volume|clear-disk|initialize-disk|remove-partition)(?![\w-])`],
@@ -1782,7 +1803,7 @@ const REDIRECT_TARGET = /(?<![-\d&])\d*>>?[ \t]*["']?(\S*)/g;
 // #5014: to a shell x->file and x-2>file are a word and a redirect; REDIRECT_TARGET leaves them for the arrows in text
 const ARROW_TARGET = /-\d*>>?[ \t]*["']?(\S*)/g;
 const NULL_DEVICE = /^(?:\/dev\/null|\$null|nul)(?![\w/.\\-])/i;
-const FENCE_WORDS = ['tee', 'cp', 'mv', 'rm', 'rmdir', 'rd', 'ln', 'install', 'rsync', 'dd', 'truncate', 'touch', 'chmod', 'chown',
+const FENCE_WORDS = ['tee', 'cp', 'mv', 'rm', 'rmdir', 'ln','install', 'rsync', 'dd', 'truncate', 'touch', 'chmod', 'chown',
   'curl', 'wget', 'sponge', 'patch', 'tar', 'unzip', '7z', 'set-content', 'sc', 'add-content', 'ac', 'out-file',
   'new-item', 'ni', 'remove-item', 'ri', 'del', 'erase', 'copy-item', 'cpi', 'copy', 'move-item', 'mi', 'move',
   'rename-item', 'rni', 'ren', 'clear-content', 'clc', 'mklink', 'robocopy', 'xcopy', 'icacls', 'takeown', 'attrib',
@@ -2058,10 +2079,14 @@ function cutsGitCall(seg) {
   return hit;
 }
 const FORMAT_WRITE =/(?<![\w.\\/-])(?:prettier|eslint|biome|dprint|oxlint)(?![\w.\\/-])[^;&|]*[ \t](?:--write|-w|--fix|--apply)(?![\w-])/i;
-const writes = (seg, printed) => FENCE_WRITER.test(seg) || FIND_ACTION.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg));
+const writes = (seg, printed) => FENCE_WRITER.test(seg) || RD_COMMAND.test(seg) || FIND_ACTION.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg));
 // #5056, #5074: find's own actions that delete or write a file, after find in the same segment (gfind is GNU find's name
 // on a Mac)
 const FIND_ACTION = thenLater(SEGMENTS, String.raw`(?<![\w.-])g?find(?:\.exe)?(?![\w.-])`, String.raw`(?<![\w-])-(?:delete|fprint0?|fprintf|fls)(?![\w-])`);
+// #5050: rd where it is the command (a segment's start, past ( { $( sudo or xargs, a cmd /c or a shell's -c string), or
+// with cmd's delete switches anywhere. As a bare word anywhere it is also a search term or a name (grep -n rd
+// .codex/config.toml: PR 294 review)
+const RD_COMMAND = new RegExp(String.raw`(?:(?:^|[({\x60])\s*|(?<![\w-])(?:sudo|xargs)[ \t]+|(?<![\w-])cmd(?:\.exe)?[ \t]+(?:\/{1,2}[a-z][ \t]+)*?\/{1,2}[ck][ \t]+["']?[ \t]*|(?<![\w-])(?:bash|sh|zsh|pwsh|powershell)(?:\.exe)?[ \t]+(?:-[a-z]+[ \t]+)*?-(?:c|command)[ \t]+["']?[ \t]*)rd(?![\w.\\/-])|(?<![\w.\\/-])rd(?:\.exe)?[ \t]*\/{1,2}[sq](?!\w)`, 'i');
 // #5050: cmd takes its switches written against the command (rd/s/q), which the writer words' end does not allow
 const CMD_SWITCHED = /(?<![\w.\\/-])(?:rd|rmdir|del|erase)(?:\/[a-z](?::[\w-]*)?)+(?![\w.\\/-])/i;
 // an interpreter writes only when its code says so (review I3: node x.mjs ~/.claude/settings.json is a read)

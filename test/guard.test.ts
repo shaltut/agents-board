@@ -3195,17 +3195,36 @@ test('a find that deletes under a root, drive or home folder is a dangerous comm
     String.raw`find / -exec true \; -delete`, `find / -exec true ';' -delete`, String.raw`find / \( -name a -o -name b \) -delete`, 'find / \\\n  -delete',
     // the same deletes through find's exec
     'find ~ -exec rm -rf {} +', String.raw`find / -execdir /bin/rm {} \;`, 'find $HOME -ok unlink {} +', 'find / -name x -exec shred -u {} +', 'find ~ -exec rmdir {} +',
+    // PR 294 review: BSD's leading options (the Mac), the path after -f included
+    'find -x / -delete', 'find -d ~ -delete', 'find -f ~ -delete', 'find -s ~ -delete', 'find -E -X -P / -delete', 'find -Ex -f $HOME/ -delete', 'find -f / -- -delete',
+    // PR 294 review: what -exec runs, behind a launcher or inside a shell string
+    'find / -exec sudo rm {} +', `find ~ -exec sh -c 'rm "$@"' _ {} +`, 'find / -exec env rm {} +', 'find / -exec busybox rm {} +', String.raw`find / -exec \rm {} +`,
+    String.raw`find ~ -exec sh -c 'echo "$1"; rm "$1"' _ {} \;`, `find ~ -exec bash -c "x && /bin/rm -f \\"$1\\"" _ {} ';'`, 'find / -exec nice -n 5 /bin/rm {} +', 'find / -exec sudo -u root unlink {} +',
+    String.raw`find ~ -exec grep -l x {} \; -exec rm {} +`, String.raw`find ~ -name x -execdir timeout 5 rm {} \;`, 'find / -exec xargs rimraf {} +',
+    // drives in a Linux shell on Windows
+    'find /mnt/c -delete', 'find /cygdrive/d -delete', 'find /d/ -delete',
   ];
   const passed = [
     'find . -delete', 'find build -name "*.o" -delete', 'find ~/tmp -delete', 'find "$HOME/work/dist" -delete', 'find $HOMEDIR -delete', 'find /tmp/x -delete', 'find /c/work/dist -delete',
     'find / -name x', 'find ~ -type f -name "*.log"', 'find / -name x 2>/dev/null', 'find / -exec grep -l x {} +', String.raw`find . \( -name a -o -name b \) -delete`,
     'find . -name x -newer / -delete', 'find build -delete; ls /', 'find ~ -name x; rm -f a', String.raw`find . -name x -exec rm {} \;`, 'grep -rn find / ; echo -delete',
     'cb tell orch "never run find / -delete"',
+    // PR 294 review: a one-letter folder is not a drive, and a reader that names a remover in its search deletes nothing
+    'find /d -delete', 'find /w -delete', 'find /x/repo -delete', 'find -x . -delete', 'find -f build -delete', 'find ~ -exec grep -l rm {} +', 'find ~ -exec echo rm {} +',
+    String.raw`find ~ -exec ls -l {} \;`, String.raw`find ~ -exec cat {} \; -name rm`, 'find . -exec sudo rm {} +', `find build -exec sh -c 'rm "$@"' _ {} +`,
   ];
   for (const c of blocked) assert.ok(check(c), `must block: ${JSON.stringify(c)}`);
   for (const c of passed) assert.equal(check(c), null, `must pass: ${JSON.stringify(c)}`);
+  // the refusal says what works instead
+  assert.match(check('find ~ -name x -delete') ?? '', /find ~\/w/);
+  // PR 294 review: cmd's switches written against the command or each other, in the dangerous rules too
+  for (const c of [String.raw`rd/s/q C:\ `, String.raw`rd /s/q C:\ `, String.raw`del/s/q C:\ `, String.raw`cmd /c rd/s/q C:\ `, 'rmdir/q/s D:', 'rd /q/s D:', String.raw`cmd /c "rd/s/q C:\"`, String.raw`erase/f/s/q C:\ `,
+    'RD/S/Q c:', String.raw`del /a:h/s C:\ `]) assert.ok(check(c.trimEnd()), `must block: ${JSON.stringify(c)}`);
+  for (const c of ['rd/s/q build', String.raw`rd /s/q C:\work\dist`, 'rd/q C:', 'del/q dist', String.raw`rd/s/q C:\work`]) assert.equal(check(c), null, `must pass: ${JSON.stringify(c)}`);
   for (const c of [`find ${'/ '.repeat(60000)}-delet`, `find ${'-D '.repeat(30000)}`, 'find / '.repeat(20000), `find ${'/'.repeat(200000)}x -delete`, `find ${'/.'.repeat(60000)}x -delete`,
-    `find x ${'-exec '.repeat(30000)}`, `find / -exec ${'a/'.repeat(100000)}`, `${'find '.repeat(40000)}-delete`]) {
+    `find x ${'-exec '.repeat(30000)}`, `find / -exec ${'a/'.repeat(100000)}`, `${'find '.repeat(40000)}-delete`,
+    `find / -exec sh ${'a '.repeat(60000)}`, `find / ${'-exec x '.repeat(30000)}`, `find ${'-x '.repeat(40000)}`, `find / '${';'.repeat(100000)}`, `find / ${'"'.repeat(100000)}`,
+    `rd ${'/s'.repeat(60000)}!`, `rd${'/s'.repeat(60000)}! C:`, `${'rd/s '.repeat(30000)}`, `del ${'/a:h'.repeat(40000)} C:`, `find ${'/mnt/'.repeat(30000)} -delete`]) {
     const t = process.hrtime.bigint();
     check(c);
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
