@@ -23,7 +23,7 @@ export type SessionRow = {
   cwd?: string | null;
   live?: boolean | null;
 };
-export type RemoveResult = { removed: string; unlinked: number; fallback: boolean; cluster: string | null };
+export type RemoveResult = { removed: string; unlinked: number; fallback: boolean; cluster: string | null; unchecked: number };
 export type RemoveOpts = {
   cwd?: string;
   force?: boolean;
@@ -74,7 +74,7 @@ function isSameOrInside(candidate: string, target: string, platform: NodeJS.Plat
  *    folder (cwd is null/empty) are not checked.
  *  - Caller identity comes from the environment (HERDR_PANE_ID / CB_MACHINE, matching --as across cb; raw
  *    `git worktree remove --force` is allowed for every seat anyway). Making seat identity unforgeable is separate work. */
-async function checkWorktreeOwner(entryPath: string, opts: RemoveOpts, platform: NodeJS.Platform): Promise<void> {
+async function checkWorktreeOwner(entryPath: string, opts: RemoveOpts, platform: NodeJS.Platform): Promise<number> {
   if (!opts.readSessions) {
     throw new Error(`could not read live sessions from the board (no board reader configured): refusing to remove ${entryPath} without checking seat ownership. Run cb worktree remove with a reachable board, or check cb sessions and remove it by hand with git worktree remove`);
   }
@@ -99,14 +99,19 @@ async function checkWorktreeOwner(entryPath: string, opts: RemoveOpts, platform:
   const callerProject = me?.project ?? null;
   const callerIsLead = Boolean(me && (me.lead === true || me.role === 'lead'));
 
+  let unchecked = 0;
   for (const s of sessions) {
     if (!s.live) continue;
     if (!sameMachine(s)) continue;
-    // Documented scope: only live seats with a recorded folder (cb iam from inside the worktree) are checked.
-    if (typeof s.cwd !== 'string' || !s.cwd.trim()) continue;
     const isSelf = Boolean(callerPane && ((s.pane ?? '').trim() === callerPane || (callerActor !== null && s.actor === callerActor)));
     const isProjectLead = callerIsLead && (!callerProject || !s.project || callerProject === s.project);
     if (isSelf || isProjectLead) continue;
+    // Documented scope: only live seats with a recorded folder (cb iam from inside the worktree) are checked;
+    // count those without one so cb worktree remove can report how many were not checked.
+    if (typeof s.cwd !== 'string' || !s.cwd.trim()) {
+      unchecked++;
+      continue;
+    }
     if (isSameOrInside(s.cwd, entryPath, platform)) {
       const paneNote = s.pane ? ` (${s.pane})` : '';
       const nextStep = callerPane
@@ -115,6 +120,7 @@ async function checkWorktreeOwner(entryPath: string, opts: RemoveOpts, platform:
       throw new Error(`${entryPath} is the working folder of live seat ${s.actor}${paneNote}: refusing to remove another seat's worktree. ${nextStep}`);
     }
   }
+  return unchecked;
 }
 
 /** Finds the exact directory entry name for `name` inside `parent`, preferring an exact match and falling back to a
@@ -314,7 +320,7 @@ export async function removeWorktree(targetArg: string, opts: RemoveOpts = {}): 
   const onDisk = entryKind !== 'missing';
 
   // Check live seat ownership on the board BEFORE touching .pgdata, probing handles, unlinking links, or calling git.
-  await checkWorktreeOwner(entry.path, opts, platform);
+  const unchecked = await checkWorktreeOwner(entry.path, opts, platform);
 
   let hasTrackedSymlink = false;
   if (onDisk) {
@@ -383,7 +389,7 @@ export async function removeWorktree(targetArg: string, opts: RemoveOpts = {}): 
   const rmArgs = ['worktree', 'remove', ...(gitForce ? ['--force'] : []), '--', entry.path];
   const r = spawnSync('git', rmArgs, { cwd, encoding: 'utf8', windowsHide: true });
   if (r.status === 0 && !lstatOrNull(entry.path)) {
-    return { removed: entry.path, unlinked, fallback: false, cluster };
+    return { removed: entry.path, unlinked, fallback: false, cluster, unchecked };
   }
 
   // Only remove leftover files if git itself accepted the removal and unregistered this exact worktree.
@@ -408,7 +414,7 @@ export async function removeWorktree(targetArg: string, opts: RemoveOpts = {}): 
     }
   }
 
-  return { removed: entry.path, unlinked, fallback: true, cluster };
+  return { removed: entry.path, unlinked, fallback: true, cluster, unchecked };
 }
 
 export async function worktreeCmd(args: string[], opts: RemoveOpts = {}): Promise<{ out: string; json: RemoveResult }> {
@@ -418,6 +424,9 @@ export async function worktreeCmd(args: string[], opts: RemoveOpts = {}): Promis
   const r = await removeWorktree(args[1]!, opts);
   const lines: string[] = [];
   if (r.cluster && /^database lost:/m.test(r.cluster)) lines.push(r.cluster);
+  if (r.unchecked > 0) {
+    lines.push(`note: ${r.unchecked} live seat${r.unchecked === 1 ? '' : 's'} on this machine had no recorded working folder and ${r.unchecked === 1 ? 'was' : 'were'} not checked (run cb iam inside a worktree to record it)`);
+  }
   lines.push(`removed worktree ${r.removed}${r.fallback ? ' (cleaned leftover files after git unregister)' : ''}`);
   return { out: lines.join('\n'), json: r };
 }

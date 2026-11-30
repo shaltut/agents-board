@@ -7538,13 +7538,14 @@ declare
 begin
   if a = '' then raise exception 'seat_cwd: actor is required'; end if;
   if d is not null and length(d) > 4096 then raise exception 'seat_cwd: path is too long'; end if;
-  select s.actor into owner from cb.sessions s where s.machine = m and s.pane = p;
+  -- Lock the session row before checking ownership so a concurrent pane rebind cannot race between check and write.
+  select s.actor into owner from cb.sessions s where s.machine = m and s.pane = p for update;
   if not found then return false; end if;
   if owner is distinct from a then
     raise exception 'seat_cwd: pane %@% belongs to %, not %', p, m, owner, a;
   end if;
   update cb.sessions s set cwd = d
-   where s.machine = m and s.pane = p and s.cwd is distinct from d;
+   where s.machine = m and s.pane = p and s.actor = a and s.cwd is distinct from d;
   return true;
 end $$;
 

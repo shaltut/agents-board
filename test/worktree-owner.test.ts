@@ -3,10 +3,11 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import postgres from 'postgres';
 import { freshDb, TEST_URL } from './helpers.ts'; // first: pins server/db.ts to TEST_URL
 import { removeWorktree } from '../cli/worktree.ts';
 import { bridgeFiles, seatKey } from '../cli/bridge.ts';
@@ -123,14 +124,17 @@ test('#5017 unit: removeWorktree fails closed on unreadable board, refuses anoth
   assert.equal(existsSync(wt), false);
   assert.equal(existsSync(wtOther), true);
 
-  // Documented scope: a live seat with no recorded cwd (null/empty) is not checked (help says so explicitly)
+  // Documented scope: a live seat with no recorded cwd (null/empty) is not checked (help says so explicitly),
+  // and removeWorktree reports how many live seats had no recorded folder so cb worktree remove prints one line.
   const wtNoCwd = addWorktree('wt-nocwd');
   const noCwdSessions = [
     { actor: 'B1@pc', machine: 'pc', pane: 'p1', project: 'demo', role: 'builder', lead: false, cwd: null, live: true },
-    { actor: 'B2@pc', machine: 'pc', pane: 'p2', project: 'demo', role: 'builder', lead: false, cwd: '', live: true },
+    { actor: 'B3@pc', machine: 'pc', pane: 'p3', project: 'demo', role: 'builder', lead: false, cwd: '', live: true },
+    { actor: 'B2@pc', machine: 'pc', pane: 'p2', project: 'demo', role: 'builder', lead: false, cwd: repo, live: true },
   ];
-  await removeWorktree(wtNoCwd, { cwd: repo, force: true, machine: 'pc', callerPane: 'p2', readSessions: async () => noCwdSessions });
+  const noCwdRes = await removeWorktree(wtNoCwd, { cwd: repo, force: true, machine: 'pc', callerPane: 'p2', readSessions: async () => noCwdSessions });
   assert.equal(existsSync(wtNoCwd), false);
+  assert.equal(noCwdRes.unchecked, 2, 'must count other live seats with no recorded folder');
 
   // Stale (live: false) or another machine does NOT block
   const wtStale = addWorktree('wt-stale');
@@ -250,18 +254,67 @@ test('#5017 e2e (Postgres + Worker API): cb.seat_cwd enforces calling seat actor
   assert.equal(leadOk.status, 0, leadOk.stderr);
   assert.equal(existsSync(wt2), false);
   assert.doesNotMatch(list(), /wt-e2e-2/);
+
+  // CLI text output prints one line when other live seats on this machine have no recorded working folder,
+  // and omits it when all other live seats have a recorded folder.
+  const wtCleanNotice = addWorktree('wt-e2e-clean-notice');
+  const cleanOut = runCb(['worktree', 'remove', '--force', wtCleanNotice], repo, { HERDR_PANE_ID: 'p2' });
+  assert.equal(cleanOut.status, 0, cleanOut.stderr);
+  assert.doesNotMatch(cleanOut.stdout, /not checked/i);
+
+  const wtNotice = addWorktree('wt-e2e-notice');
+  await sql`select cb.iam('pc', 'p-null-1', 'B3@pc', 'demo', 'builder')`;
+  await sql`select cb.iam('pc', 'p-null-2', 'B4@pc', 'demo', 'builder')`;
+  const textOut = runCb(['worktree', 'remove', '--force', wtNotice], repo, { HERDR_PANE_ID: 'p2' });
+  assert.equal(textOut.status, 0, textOut.stderr);
+  assert.equal(existsSync(wtNotice), false);
+  assert.match(textOut.stdout, /2 live seats.*no recorded working folder.*not checked/i);
 });
 
-test('#5017 relay regression: starting and restarting the relay from the main repo never overwrites a worktree cwd recorded by cb iam', { timeout: 60_000 }, async () => {
+test('#5017 concurrency: cb.seat_cwd refuses an old actor waiting behind a concurrent pane rebind without overwriting the new actor\'s cwd', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const conn2 = postgres(TEST_URL, { onnotice: () => {}, max: 1 }); clients.push(conn2);
+  await sql`select cb.ensure_project('demo')`;
+  const { repo, addWorktree } = makeRepo();
+  const wtOld = addWorktree('wt-race-old');
+  const wtNew = addWorktree('wt-race-new');
+
+  await sql`select cb.iam('pc', 'p-race', 'B1@pc', 'demo', 'builder')`;
+  await sql`select cb.seat_cwd('pc', 'p-race', ${wtOld}, 'B1@pc')`;
+
+  // Hold an uncommitted pane rebind open on conn2 (row locked for B2@pc with wtNew)
+  await conn2.unsafe('begin');
+  await conn2`update cb.sessions set actor = 'B2@pc', cwd = ${wtNew} where machine = 'pc' and pane = 'p-race'`;
+
+  // Concurrently, the old actor calls seat_cwd; it must block on the row lock, then refuse after commit
+  const oldCall = sql`select cb.seat_cwd('pc', 'p-race', ${repo}, 'B1@pc')`.then(
+    () => ({ ok: true as const }),
+    (err: Error) => ({ ok: false as const, err }),
+  );
+  await new Promise((r) => setTimeout(r, 250));
+  await conn2.unsafe('commit');
+
+  const outcome = await oldCall;
+  assert.equal(outcome.ok, false, 'stale actor seat_cwd must be refused after concurrent rebind');
+  assert.match(outcome.err.message, /belongs to B2@pc, not B1@pc/i);
+  const [row] = await sql`select actor, cwd from cb.sessions where machine = 'pc' and pane = 'p-race'`;
+  assert.equal(row!.actor, 'B2@pc');
+  assert.equal(row!.cwd, wtNew, 'new actor cwd must remain intact after concurrent stale seat_cwd');
+});
+
+test('#5017 relay regression: starting and restarting the relay with a controlled herdr launch-cwd fixture never overwrites a worktree cwd recorded by cb iam', { timeout: 60_000 }, async () => {
+  // Cross-OS contract check: cli/relay.ts must never invoke seat_cwd at all (herdr reports launch cwd, not worktree cwd).
+  assert.doesNotMatch(readFileSync(join(import.meta.dirname, '..', 'cli', 'relay.ts'), 'utf8'), /\bseat_cwd\b/, 'cli/relay.ts must never write seat_cwd');
+
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
   const { root, repo, addWorktree } = makeRepo();
   const wt = addWorktree('wt-relay-keep');
 
-  // Use an isolated machine name ('testbox5017') so seat files never touch any real seat's relay, while reusing our
-  // live HERDR_PANE_ID (if running inside herdr) so herdr agent list actually returns this pane's launch folder!
-  const M = 'testbox5017';
-  const pane = (process.env.HERDR_PANE_ID || '').trim() || `p-relay-${process.pid}`;
+  // Always use a per-pid isolated pane name and isolated machine name (never touch the host's live HERDR_PANE_ID).
+  const M = `testbox-${process.pid}`;
+  const pane = `p-relay-${process.pid}`;
+  const otherPane = `p-other-${process.pid}`;
   const k = seatKey(M, pane);
   const files = [
     join(tmpdir(), `cb-relay-${k}.pid`),
@@ -272,6 +325,22 @@ test('#5017 relay regression: starting and restarting the relay from the main re
   ];
   const rmFiles = () => { for (const f of files) rmSync(f, { force: true }); };
   rmFiles();
+
+  // Controlled herdr fixture on PATH: reports `repo` as this test pane's launch folder, so any relay code that reads
+  // `herdr agent list` and writes seat_cwd would overwrite `wt` even on machines with no live host herdr pane.
+  const binDir = join(root, 'fake-bin');
+  mkdirSync(binDir);
+  const agentListJson = JSON.stringify({ id: 'cli:agent:list', result: { agents: [{ pane_id: pane, cwd: repo }] } });
+  const jsonFile = join(binDir, 'agent-list.json');
+  writeFileSync(jsonFile, agentListJson);
+  if (process.platform === 'win32') {
+    writeFileSync(join(binDir, 'herdr.cmd'), `@echo off\r\ntype "${jsonFile}"\r\n`);
+  } else {
+    const sh = join(binDir, 'herdr');
+    writeFileSync(sh, `#!/bin/sh\ncat "${jsonFile}"\n`);
+    chmodSync(sh, 0o755);
+  }
+  const fixturePath = `${binDir}${delimiter}${process.env.PATH ?? ''}`;
 
   const sockPath = process.platform === 'win32'
     ? `\\\\.\\pipe\\cb-test-5017-${process.pid}-${Date.now()}`
@@ -294,11 +363,12 @@ test('#5017 relay regression: starting and restarting the relay from the main re
     // Bind B1 inside the worktree via cb iam -> records wt as B1's cwd
     const iam1 = runCb(['iam', `B1@${M}`, 'demo', '--role', 'builder'], wt, { CB_MACHINE: M, HERDR_PANE_ID: pane });
     assert.equal(iam1.status, 0, iam1.stderr);
-    const iam2 = runCb(['iam', `B2@${M}`, 'demo', '--role', 'builder'], repo, { CB_MACHINE: M, HERDR_PANE_ID: 'p2-other' });
+    const iam2 = runCb(['iam', `B2@${M}`, 'demo', '--role', 'builder'], repo, { CB_MACHINE: M, HERDR_PANE_ID: otherPane });
     assert.equal(iam2.status, 0, iam2.stderr);
 
     const relayEnv = {
       ...process.env,
+      PATH: fixturePath,
       CB_DATABASE_URL: TEST_URL,
       CB_BOARD_URL: '',
       CB_MACHINE: M,
@@ -309,8 +379,8 @@ test('#5017 relay regression: starting and restarting the relay from the main re
       CLAUDE_CODE_MESSAGING_TOKEN: 'tok',
     };
 
-    const runRelayCycle = async () => {
-      // Backdate last_seen so we can observe the relay completing a real inbox_ping + post-ping hooks
+    const runRelayCycle = async (label: string) => {
+      // Backdate last_seen so we can prove the relay actually completed inbox_ping + post-ping hooks
       await sql`update cb.sessions set last_seen = now() - interval '10 seconds' where machine = ${M} and pane = ${pane}`;
       const before = (await sql`select last_seen from cb.sessions where machine = ${M} and pane = ${pane}`)[0]!.last_seen as Date;
       const child = spawn(process.execPath, [join(import.meta.dirname, '..', 'cli', 'relay.ts'), '--child', '--pane', pane], {
@@ -319,26 +389,28 @@ test('#5017 relay regression: starting and restarting the relay from the main re
         env: relayEnv,
       });
       children.push(child);
+      let advanced = false;
       const deadline = Date.now() + 15_000;
       while (Date.now() < deadline) {
         const [{ last_seen }] = await sql`select last_seen from cb.sessions where machine = ${M} and pane = ${pane}`;
-        if (new Date(last_seen).getTime() > before.getTime() + 1000) break;
+        if (new Date(last_seen).getTime() > before.getTime() + 1000) { advanced = true; break; }
         await new Promise((r) => setTimeout(r, 150));
       }
+      assert.equal(advanced, true, `${label}: relay must complete an inbox_ping heartbeat within 15 s`);
       // Give post-inbox hooks a brief moment to run if any existed
       await new Promise((r) => setTimeout(r, 500));
       await stopAll();
     };
 
     // Start relay once, then restart relay a second time from the main repo launch folder
-    await runRelayCycle();
-    await runRelayCycle();
+    await runRelayCycle('initial start');
+    await runRelayCycle('restart');
 
     const [afterRelay] = await sql`select cwd from cb.sessions where machine = ${M} and pane = ${pane}`;
     assert.equal(afterRelay!.cwd, wt, 'relay start/restart must never overwrite worktree cwd recorded by cb iam');
 
     // Another seat is STILL refused from removing B1's worktree
-    const deny = runCb(['worktree', 'remove', '--force', wt], repo, { CB_MACHINE: M, HERDR_PANE_ID: 'p2-other' });
+    const deny = runCb(['worktree', 'remove', '--force', wt], repo, { CB_MACHINE: M, HERDR_PANE_ID: otherPane });
     assert.notEqual(deny.status, 0, 'B2 must still be refused after B1 relay start/restart');
     assert.match(deny.stderr, new RegExp(`working folder of live seat B1@${M}`, 'i'));
     assert.equal(existsSync(wt), true);
