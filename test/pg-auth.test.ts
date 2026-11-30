@@ -4,7 +4,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { hostname, networkInterfaces, tmpdir } from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createServer, type AddressInfo } from 'node:net';
 import { Worker } from 'node:worker_threads';
@@ -506,6 +506,106 @@ for (const c of LEAK_CASES)
       for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     }
   });
+
+// #5065: unbracketed IPv6 PGHOST (which postgres.js splits on ':' into a single-label name) and this machine's own
+// FQDN or interface addresses must never count as remote. Synthetic values only.
+test('#5065: unbracketed IPv6 PGHOST fails closed instead of returning unguarded {}', { skip }, () => {
+  const noCheckout = join(tmp, 'no-checkout');
+  const savedHost = process.env.PGHOST, savedPw = process.env.PGPASSWORD;
+  process.env.PGPASSWORD = SHELL_PASSWORD;
+  try {
+    for (const raw of ['fe80::1', '2001:db8::1', '::1']) {
+      process.env.PGHOST = raw;
+      const auth = localAuth('postgres:///postgres', noCheckout);
+      assert.equal(typeof auth.password, 'function', `unbracketed PGHOST=${raw} must fail closed`);
+      assert.equal(auth.password!(), '', `unbracketed PGHOST=${raw} must offer no password`);
+    }
+    // bracketed remote IPv6 (not on a local interface) still counts as remote; bracketed [::1] stays guarded by SCRAM
+    process.env.PGHOST = '[2001:db8::99]';
+    assert.deepEqual(localAuth('postgres:///postgres', noCheckout, { hostname: 'box-test', addresses: ['192.0.2.10'] }), {}, 'bracketed remote IPv6');
+    process.env.PGHOST = '[::1]';
+    const lo = localAuth('postgres:///postgres', noCheckout);
+    assert.equal(typeof lo.socket, 'function', 'bracketed [::1] keeps scramOnlySocket');
+  } finally {
+    if (savedHost === undefined) delete process.env.PGHOST; else process.env.PGHOST = savedHost;
+    if (savedPw === undefined) delete process.env.PGPASSWORD; else process.env.PGPASSWORD = savedPw;
+  }
+});
+
+test('#5065: this machine\'s own FQDN and interface addresses fail closed (synthetic machine)', { skip }, () => {
+  const noCheckout = join(tmp, 'no-checkout');
+  const synth = { hostname: 'box-test', addresses: ['192.0.2.10', '2001:db8::10', 'fe80::10%5'] };
+  const synthFqdn = { hostname: 'box-test.corp.example', addresses: ['192.0.2.10'] };
+  const savedHost = process.env.PGHOST, savedPw = process.env.PGPASSWORD;
+  process.env.PGPASSWORD = SHELL_PASSWORD;
+  try {
+    for (const target of [
+      'postgres://cb@box-test.corp.example:5432/x',
+      'postgres://cb@BOX-TEST.HOME.ARPA.:5432/x',
+      'postgres://cb@box-test.tailnet.ts.net:5432/x',
+      'postgres://cb@192.0.2.10:5432/x',
+      'postgres://cb@0xc000020a:5432/x',
+      'postgres://cb@[::ffff:192.0.2.10]:5432/x',
+      'postgres://cb@[2001:db8::10]:5432/x',
+      'postgres://cb@[2001:0DB8:0:0:0:0:0:0010]:5432/x',
+      'postgres://cb@[fe80::10]:5432/x',
+      'postgres://cb@192.0.2.10:5432,db.example.invalid:5432/x',
+    ]) {
+      const auth = localAuth(target, noCheckout, synth);
+      assert.equal(typeof auth.password, 'function', `must fail closed for ${target}`);
+      assert.equal(auth.password!(), '', `must offer no password for ${target}`);
+    }
+    // when os.hostname() itself is an FQDN, other FQDNs with the same host label also fail closed
+    for (const target of ['postgres://cb@box-test.corp.example:5432/x', 'postgres://cb@box-test.other.example:5432/x']) {
+      const auth = localAuth(target, noCheckout, synthFqdn);
+      assert.equal(typeof auth.password, 'function', `must fail closed for ${target}`);
+      assert.equal(auth.password!(), '', `must offer no password for ${target}`);
+    }
+    // PGHOST naming a local interface address also fails closed
+    process.env.PGHOST = '192.0.2.10';
+    const viaEnv = localAuth('postgres:///x', noCheckout, synth);
+    assert.equal(typeof viaEnv.password, 'function', 'PGHOST own LAN IP must fail closed');
+    assert.equal(viaEnv.password!(), '', 'PGHOST own LAN IP offers no password');
+    delete process.env.PGHOST;
+    // genuinely remote hosts (including a prefix-similar name) still return {}
+    for (const remote of [
+      'postgres://cb@box-test-db.example.invalid:5432/x',
+      'postgres://cb@192.0.2.99:5432/x',
+      'postgres://cb@[2001:db8::99]:5432/x',
+      'postgres://cb@db.example.invalid:5432/x',
+    ]) {
+      assert.deepEqual(localAuth(remote, noCheckout, synth), {}, `remote host ${remote} stays unguarded`);
+    }
+    // URL with explicit password still wins even on an own LAN address
+    assert.deepEqual(localAuth('postgres://cb:own@192.0.2.10:5432/x', noCheckout, synth), {}, 'explicit URL password wins');
+  } finally {
+    if (savedHost === undefined) delete process.env.PGHOST; else process.env.PGHOST = savedHost;
+    if (savedPw === undefined) delete process.env.PGPASSWORD; else process.env.PGPASSWORD = savedPw;
+  }
+});
+
+test('#5065: default localAuth reads os.hostname() FQDN and os.networkInterfaces() addresses', { skip }, () => {
+  const noCheckout = join(tmp, 'no-checkout');
+  const savedPw = process.env.PGPASSWORD;
+  process.env.PGPASSWORD = SHELL_PASSWORD;
+  try {
+    const ownFqdn = `postgres://cb@${hostname()}.example.invalid:5432/x`;
+    const byFqdn = localAuth(ownFqdn, noCheckout);
+    assert.equal(typeof byFqdn.password, 'function', 'own FQDN fails closed');
+    assert.equal(byFqdn.password!(), '', 'own FQDN offers no password');
+
+    const ownAddr = Object.values(networkInterfaces()).flat().find((i) => i && !i.internal && i.address)?.address;
+    if (ownAddr) {
+      const bare = ownAddr.split('%')[0]!;
+      const host = bare.includes(':') ? `[${bare}]` : bare;
+      const byAddr = localAuth(`postgres://cb@${host}:5432/x`, noCheckout);
+      assert.equal(typeof byAddr.password, 'function', 'own interface address fails closed');
+      assert.equal(byAddr.password!(), '', 'own interface address offers no password');
+    }
+  } finally {
+    if (savedPw === undefined) delete process.env.PGPASSWORD; else process.env.PGPASSWORD = savedPw;
+  }
+});
 
 test('a server started by hand that takes sign-ins without a password still works with PGPASSWORD set', { skip, timeout: 60_000 }, async () => {
   const port = await freePort();

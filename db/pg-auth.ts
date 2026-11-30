@@ -7,12 +7,14 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { Socket } from 'node:net';
-import { homedir, hostname, tmpdir } from 'node:os';
+import { homedir, hostname, networkInterfaces, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const ROOT = join(import.meta.dirname, '..');
 const OWN_HOST = ['127.0.0.1', 'localhost', '::1', '[::1]'];
 const FAIL_CLOSED = { password: () => '' };
+
+export type LocalMachine = { hostname?: string; addresses?: string[] };
 
 /** Canonicalizes one host as a special URL (http:) does, so numeric IPv4 (127.1, 0x7f000001, 2130706433) and IPv6
  *  literals ([0:0:...:1], [::ffff:127.0.0.1]) reduce to one spelling. Undefined if not a valid host. */
@@ -26,14 +28,39 @@ function canonicalHost(raw: string): string | undefined {
 
 const isLoopback = (host: string) => OWN_HOST.includes(host) || /^127\.\d+\.\d+\.\d+$/.test(host) || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host);
 
+/** This machine's own canonical interface addresses (IPv4, IPv4-mapped IPv6, and IPv6). Undefined if unreadable (fail closed). */
+function ownAddresses(addresses?: string[]): Set<string> | undefined {
+  let raw = addresses;
+  if (!raw) {
+    try {
+      raw = [];
+      for (const list of Object.values(networkInterfaces())) {
+        for (const entry of list ?? []) if (entry?.address) raw.push(entry.address);
+      }
+    } catch { return; }
+  }
+  const set = new Set<string>();
+  for (const addr of raw) {
+    const canon = canonicalHost(addr.split('%')[0]!);
+    if (!canon) continue;
+    set.add(canon);
+    // an IPv4 interface address is also reachable via IPv4-mapped IPv6 on dual-stack sockets (#5065)
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(canon)) {
+      const mapped = canonicalHost(`[::ffff:${canon}]`);
+      if (mapped) set.add(mapped);
+    }
+  }
+  return set;
+}
+
 /** True ONLY when `raw` is proven to be a non-loopback TCP host (never loopback, unspecified, single-label/local alias,
- *  or this machine's own hostname). Fails closed on anything unrecognized. */
-function isProvenRemoteTcpHost(raw: string): boolean {
+ *  this machine's own hostname/FQDN, or any address on its interfaces). Fails closed on anything unrecognized. */
+function isProvenRemoteTcpHost(raw: string, selfLabel: string, ownAddrs: Set<string>): boolean {
   const c = canonicalHost(raw);
   if (!c) return false;
   if (isLoopback(c) || c.endsWith('.localhost') || c === '0.0.0.0' || c === '[::]' || c === '[::ffff:0:0]') return false;
-  const self = hostname().toLowerCase().replace(/\.$/, '');
-  if (c === self || (self && c === `${self}.local`)) return false;
+  if (selfLabel && (c === selfLabel || c.startsWith(`${selfLabel}.`))) return false;
+  if (ownAddrs.has(c)) return false;
   // IPv6 literal ([...]) or dotted IPv4/FQDN (single-label names on Windows can resolve locally via hosts/NetBIOS)
   return c.startsWith('[') || c.includes('.');
 }
@@ -49,7 +76,9 @@ function parseTarget(entry: string, defaultPort: string | number): { host: strin
     rawPort = m[2] ?? '';
   } else {
     const first = entry.indexOf(':');
-    if (first >= 0 && first === entry.lastIndexOf(':')) {
+    if (first >= 0) {
+      // postgres.js splits every entry on ':', so an unbracketed IPv6 (e.g. fe80::1) becomes a single-label host: fail closed (#5065)
+      if (first !== entry.lastIndexOf(':')) return;
       rawHost = entry.slice(0, first);
       rawPort = entry.slice(first + 1);
     }
@@ -164,7 +193,7 @@ function scramOnlySocket(host: string, port: number, own: boolean, root: string,
  *  carries its own password or every target postgres.js would use is proven to be a non-loopback TCP host. Plain,
  *  single-host loopback TCP gets scramOnlySocket (cluster password for 127.0.0.1/localhost/::1, or PGPASSWORD via SCRAM
  *  only); any other local or unproven target (host lists, pipes, TLS on loopback, unparseable URLs) gets no password. */
-export function localAuth(url: string, root = ROOT): { password?: () => string; socket?: (options: any) => Socket } {
+export function localAuth(url: string, root = ROOT, machine?: LocalMachine): { password?: () => string; socket?: (options: any) => Socket } {
   if (process.platform !== 'win32') return {};
   const parsed = parsePgTarget(url);
   if (!parsed) return FAIL_CLOSED;
@@ -172,7 +201,10 @@ export function localAuth(url: string, root = ROOT): { password?: () => string; 
   if (parsed.u.password) return {};
   const { targets, ssl } = parsed;
   if (!targets) return FAIL_CLOSED; // pipe/socket path or unparseable host entry
-  if (targets.every((t) => isProvenRemoteTcpHost(t.host))) return {};
+  let selfLabel = '';
+  try { selfLabel = (machine?.hostname ?? hostname()).toLowerCase().replace(/\.$/, '').split('.')[0] ?? ''; } catch {}
+  const ownAddrs = ownAddresses(machine?.addresses);
+  if (selfLabel && ownAddrs && targets.every((t) => isProvenRemoteTcpHost(t.host, selfLabel, ownAddrs))) return {};
   if (ssl || targets.length !== 1) return FAIL_CLOSED;
   const { host, port } = targets[0]!;
   const canonical = canonicalHost(host) ?? host;
