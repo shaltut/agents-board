@@ -1961,11 +1961,12 @@ function codeSecretOne(command) {
   const names = new Set();
   for (const statement of marked.split('\n')) {
     if (!statement.startsWith(CODE_MARK)) continue;
+    let cutName = null; // the secret rule the whole statement names, looked for once and only past a cap
     for (const [receiver, args, cut] of readsIn(statement)) {
       const why = quotedSecret(args) ?? (receiver && quotedSecret(receiver));
       if (why) return why;
-      // past the stretch read, a secret name may lie unread: the command already names one, so refuse
-      if (cut) return SECRET;
+      // past the stretch read, a secret name may lie unread: one anywhere in the statement refuses
+      if (cut && (cutName ??= quotedSecret(statement) ?? false)) return cutName;
       const bare = `${receiver ?? ''} ${args}`;
       argv ||= ARGV.test(bare);
       const kept = held?.pattern.exec(bare.replace(LITERAL, ' '));
