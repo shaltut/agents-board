@@ -311,8 +311,62 @@ test('no seat clears or changes the marker of a running OpenCode 2.x seat', () =
   assert.match(why.reason ?? '', /CB_OPENCODE2_ACTIVE/);
 });
 
+// PR 275 review: in a 2.x seat XDG_CONFIG_HOME is the board-made folder itself, so the bare variable is that folder; and
+// a fallback written into it (${XDG_CONFIG_HOME:-...}) names the same folder
+test('no seat deletes, replaces or enters to write the folder XDG_CONFIG_HOME names', () => {
+  const posix = ['"$XDG_CONFIG_HOME"', '$XDG_CONFIG_HOME', '"${XDG_CONFIG_HOME}"', '"$XDG_CONFIG_HOME/"', '"$XDG_CONFIG_HOME"/*', '"$XDG_CONFIG_HOME/."', '"${XDG_CONFIG_HOME:-$HOME/.config}"'];
+  const posixWriters: ((f: string) => string)[] = [
+    (f) => `rm -rf ${f}`, (f) => `cp -r /tmp/oc/opencode ${f}`, (f) => `mv /tmp/oc ${f}`, (f) => `ln -sfn /tmp/other ${f}`,
+    // (find <folder> -delete passes for every fenced folder: #5056)
+    (f) => `rsync -a /tmp/oc/ ${f}`, (f) => `cd ${f} && cp x.js opencode/plugins/x.js`, (f) => `pushd ${f}; echo x > notes.txt`,
+  ];
+  const ps = ['$env:XDG_CONFIG_HOME', '"$env:XDG_CONFIG_HOME"', '${env:XDG_CONFIG_HOME}', String.raw`"$env:XDG_CONFIG_HOME\"`];
+  const psWriters: ((f: string) => string)[] = [
+    (f) => `Remove-Item -Recurse -Force ${f}`, (f) => String.raw`New-Item -ItemType Junction -Path ${f} -Target C:\other`,
+    (f) => String.raw`Copy-Item -Recurse C:\tmp\oc\opencode ${f}`, (f) => String.raw`Move-Item C:\tmp\oc ${f}`, (f) => `Set-Location ${f}; Set-Content a.txt x`,
+  ];
+  const cmd = ['rmdir /s /q %XDG_CONFIG_HOME%', 'rmdir /s /q "%XDG_CONFIG_HOME%"', 'rmdir /s /q !XDG_CONFIG_HOME!', String.raw`mklink /J "%XDG_CONFIG_HOME%" C:\other`,
+    String.raw`robocopy C:\tmp\oc %XDG_CONFIG_HOME% /E`, String.raw`xcopy /E C:\tmp\oc "%XDG_CONFIG_HOME%\"`];
+  const fallbacks = ['${XDG_CONFIG_HOME:-$HOME/.config}', '"${XDG_CONFIG_HOME:-$HOME/.config}"', '${XDG_CONFIG_HOME-~/.config}', '${XDG_CONFIG_HOME:-${HOME}/.config}', '${XDG_CONFIG_HOME%/}'];
+  const fileWriters: ((f: string) => string)[] = [
+    (f) => `echo x > ${f}`, (f) => `echo x >> ${f}`, (f) => `tee ${f}`, (f) => `cp x.js ${f}`, (f) => `mv x.js ${f}`, (f) => `rm ${f}`, (f) => `ln -s x.js ${f}`,
+    (f) => `touch ${f}`, (f) => `sed -i s/a/b/ ${f}`, (f) => `curl -o ${f} https://example.com/x`, (f) => `dd if=x.js of=${f}`, (f) => `truncate -s 0 ${f}`,
+    (f) => `install -m 644 x.js ${f}`, (f) => `chmod 600 ${f}`,
+  ];
+  const refused = [
+    ...posix.flatMap((f) => posixWriters.map((w) => w(f))),
+    ...ps.flatMap((f) => psWriters.map((w) => w(f))),
+    ...cmd,
+    ...fallbacks.flatMap((f) => fileWriters.map((w) => w(`${f}/opencode/p/tui.js`))),
+  ];
+  const allowed = [
+    'echo $XDG_CONFIG_HOME',
+    'ls "$XDG_CONFIG_HOME"',
+    'cd "$XDG_CONFIG_HOME" && ls',
+    'echo "$XDG_CONFIG_HOME" > /tmp/where.txt',
+    'test -d "$XDG_CONFIG_HOME" && echo yes',
+    'Get-ChildItem $env:XDG_CONFIG_HOME',
+    'cat "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/cli.json"',
+    'echo {} > "$XDG_CONFIG_HOME/other/a.json"',
+    'cp x.json "${XDG_CONFIG_HOME:-$HOME/.config}/other/a.json"',
+    'cd "$XDG_CONFIG_HOME/other" && echo x > a.txt',
+    'echo {} > "$XDG_CONFIG_HOME_DIR/a.json"',
+    'rm -rf $XDG_CONFIG_HOMEX',
+    // only this variable: the machine's own folders are shared, and only their opencode folder is held
+    'rm -rf "$APPDATA"/cache',
+    'cp x.json "$APPDATA"',
+    'XDG_CONFIG_HOME=/tmp/x node --test test/a.test.ts',
+  ];
+  const wrong = (role: string) => [
+    ...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c}`),
+    ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`),
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) assert.deepEqual(wrong(role), [], role);
+});
+
 test('a long command about OpenCode config files is judged in time', () => {
-  for (const c of [`cat ${'opencode/'.repeat(20000)}x`, `echo ${'tui.json '.repeat(20000)}`, `cd ${'$XDG_CONFIG_HOME/'.repeat(10000)}`, `echo x > ~/.config/opencode/${'./'.repeat(60000)}a`]) {
+  const xdg = [`rm ${'${XDG_CONFIG_HOME:-'.repeat(20000)}x`, `rm $XDG_CONFIG_HOME${'/'.repeat(100000)}x`, `rm $XDG_CONFIG_HOME${'/.'.repeat(60000)}x`, `cd \${XDG_CONFIG_HOME:-${'${'.repeat(60000)}`];
+  for (const c of [...xdg, `cat ${'opencode/'.repeat(20000)}x`, `echo ${'tui.json '.repeat(20000)}`, `cd ${'$XDG_CONFIG_HOME/'.repeat(10000)}`, `echo x > ~/.config/opencode/${'./'.repeat(60000)}a`]) {
     const t = process.hrtime.bigint();
     evaluate({ tool: 'shell', command: c, role: 'builder' });
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
