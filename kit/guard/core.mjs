@@ -3657,13 +3657,19 @@ function walkAbove(text, state, depth = 0) {
 // cheap first: nothing without one of these words searches, lists or copies (git only with --no-index)
 const ABOVE_HINT = new RegExp(String.raw`(?<![\w$-])(?:${[...ABOVE_COMMANDS.keys()].filter((k) => k !== 'git').join('|')})(?![\w-])|--no-index(?![\w-])`, 'i');
 // a PowerShell or cmd path that ends in \ (C:\Users\me\ , $HOME\ , ..\..\): there the \ is a separator, never an escaped
-// space or quote. In PowerShell every such word is a path; elsewhere one that reads as a Windows path, or a lone \ with a
-// space after it. Never before (: \( is bash's. One pass over the words
+// space or quote. In PowerShell every such word is a path. Elsewhere it is one that reads as a Windows path, or a lone \;
+// before a quote \ is bash's escape, so there only "..\" or "\" standing whole counts, and never for bash. Never before
+// (: \( is bash's. One pass over the words
 const WINDOWS_PATH = /^(?:~|\$|%|[A-Za-z]:|\.{1,2}\\|\\\\)/;
-const endSlashes = (text, powershell) => text.replace(/[^\s"';&|()]+/g, (word, at) => {
+const endSlashes = (text, shell) => text.replace(/[^\s"';&|()]+/g, (word, at) => {
   const next = text.charAt(at + word.length);
   if (!word.endsWith('\\') || next === '(') return word;
-  if (!powershell && !WINDOWS_PATH.test(word) && !(word === '\\' && /^[\s"']?$/.test(next))) return word;
+  if (shell !== 'powershell') {
+    if (word !== '\\' && !WINDOWS_PATH.test(word)) return word;
+    if (next === '"' || next === "'") {
+      if (shell === 'bash' || text.charAt(at - 1) !== next || !/^\s?$/.test(text.charAt(at + word.length + 1))) return word;
+    } else if (word === '\\' && !/^\s?$/.test(next)) return word;
+  }
   let k = word.length;
   while (word[k - 1] === '\\') k--;
   return word.slice(0, k) + '/'.repeat(word.length - k);
@@ -3673,7 +3679,7 @@ function aboveRead(command, cwd, shell) {
   if (!ABOVE_HINT.test(command.replace(/["'\\\x60^]/g, '')) && !ABOVE_HINT.test(command)) return null;
   const text = stripMessages(command).replace(/\$\{((?:env:)?(?:HOME|USERPROFILE|HOMEPATH))\}/gi, '$$$1').replace(/\\\r?\n/g, ' ').replace(/\x60\r?\n/g, ' ').replace(/\x60/g, ' $ ');
   const base = typeof cwd === 'string' && cwd ? folderOf(cwd) : null;
-  const slashed = endSlashes(text, shell === 'powershell').replace(/\\+(?=[\w.*~$%?-])/g, (run) => '/'.repeat(run.length));
+  const slashed = endSlashes(text, shell).replace(/\\+(?=[\w.*~$%?-])/g, (run) => '/'.repeat(run.length));
   return [...new Set([text, slashed])].some((t) => walkAbove(t, { base, handed: false, powershell: shell === 'powershell' })) ? ABOVE_REASON : null;
 }
 /** A folder a native search tool reads downwards (OpenCode grep, Pi grep): one above a protected folder. */

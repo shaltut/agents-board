@@ -1308,8 +1308,12 @@ test('#5012 review: trailing backslashes, the users folder, packers, git grep an
   }
   // PowerShell: any word ending in \ is a path
   mustBlock([String.raw`gci someone\ -r | gc`], 'builder', { cwd: String.raw`C:\Users`, shell: 'powershell' });
-  // bash's own backslashes stay what they are
-  mustAllow([String.raw`find . \( -name '*.ts' -o -name '*.js' \) -exec cat {} \;`, String.raw`find src -exec grep -l x {} \;`, String.raw`grep -r "\\(" src`], 'builder', { cwd: '/w/app', shell: 'bash' });
+  // bash's own backslashes stay what they are, an escaped quote above all
+  for (const shell of ['bash', undefined]) {
+    mustAllow([String.raw`find . \( -name '*.ts' -o -name '*.js' \) -exec cat {} \;`, String.raw`find src -exec grep -l x {} \;`, String.raw`grep -r "\\(" src`,
+      String.raw`grep -rn "\"name\"" src`, String.raw`grep -rn "\"name\": \"x\"" src`, String.raw`cd app && grep -rhoE "a|\"b\"" . | sort -u`, String.raw`grep -rn "say \"" src`, String.raw`grep -rn "\"a\": \"\"" src`, String.raw`grep -rhoE "\"name\": \"[^\"]*\"" src | sort -u`, String.raw`grep -rn "x\": \"\" y" src`, String.raw`grep -rn "\"$name\"" src`],
+    'builder', { cwd: '/w/app', shell });
+  }
   mustBlock(['ugrep sk-', 'ug sk-'], 'builder', { cwd: '/home/someone' });
   mustAllow(['ugrep sk-', 'ug sk-', 'ugrep --version'], 'builder', { cwd: '/w/app' });
 });
