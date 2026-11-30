@@ -1,9 +1,9 @@
 // Synthetic demo data in demo-* projects. `node db/seed.ts --remove` deletes it again.
-import { sql } from '../server/db.ts';
+import { databaseUrl, sql } from '../server/db.ts';
 import { callFn } from '../server/rpc.ts';
-import { ensurePg } from './pg.ts';
+import { ensurePg, ownsPg } from './pg.ts';
 
-ensurePg();
+if (ownsPg(databaseUrl())) ensurePg(); // a worktree's test run must never start or touch the 5434 cluster
 await sql`delete from cb.events where project like 'demo-%'`;
 await sql`update cb.tasks set blocked_on = null where project like 'demo-%'`;
 await sql`delete from cb.questions where project like 'demo-%'`;

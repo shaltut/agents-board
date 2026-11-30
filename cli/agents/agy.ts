@@ -4,8 +4,11 @@
 // Design note: docs/superpowers/specs/2026-11-26-agy-adapter-design.md (what is verified on agy 1.5.17 and what is not).
 import { classifyAgentGet, realRun, type Runner } from '../squad-up.ts';
 import type { AgentAdapter, AgentState, DisableAskSpec, LaunchInput, QuotaSignal, SeatHandle } from './types.ts';
+import { atBannerSpot } from './screen.ts';
 import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import { agyPreseed } from './trust.ts';
+import { join } from 'node:path';
+import { checkedEffort } from './effort.ts';
 
 const STATES = new Set<string>(['idle', 'working', 'blocked', 'done']);
 const CLAUDE_ALIASES = new Set(['opus', 'sonnet', 'haiku', 'fable']);
@@ -24,9 +27,16 @@ export function checkAgyModel(model: string): void {
 // Only the last lines are read (the agent's own output sits above them), and only banner wording: a bare "429" or
 // "rate limit" in code or prose is not a stop. Line-start anchors for the status-code forms.
 const TAIL_LINES = 6;
-const QUOTA = /exhausted your quota on this model|^\W*(?:AI:\s*)?out of credits\b|prepaid balance is insufficient|spend(?:ing)? cap (?:reached|exceeded|hit)/im;
+const QUOTA = /exhausted your quota on this model|third-party\s+quota\s+reached\.\s+please\s+switch\s+to\s+gemini\s+models|^\W*(?:AI:\s*)?out of credits\b|prepaid balance is insufficient|spend(?:ing)? cap (?:reached|exceeded|hit)/im;
 const RATE = /rate limit active for [^\s;.,]+|^\W*(?:error:?\s*)?(?:429\b|RESOURCE_EXHAUSTED\b)/im;
+// #4787: the limit message as agy prints it, at the start of its line; the third-party one may follow its transport
+// error and wrap over lines
+const BANNER = /^[ \t]*(?:AI:[ \t]*)?(?:(?:you have |you['’]ve )?exhausted your quota on this model|(?:(?:generating and executing:[ \t]*)?(?:transport error[ \t]*)?\(ResourceExhausted[^)\n]*\):\s*)?third-party\s+quota\s+reached\.\s+please\s+switch\s+to\s+gemini\s+models|out of credits\b|(?:your organization['’]s )?prepaid balance is insufficient|spend(?:ing)? cap (?:reached|exceeded|hit))/i;
 const RETRY = /retry in (\d+)\s*s/i;
+
+// The footer: "<mode> · <model's display name> · <effort>", the whole line (reported from a seat on agy 1.5.19)
+const FOOTER_LINES = 3;
+const FOOTER = /^[a-z][a-z-]{0,15} · ([A-Za-z](?:[A-Za-z0-9. -]{0,58}[A-Za-z0-9])?) · (minimal|low|medium|high|xhigh|max)$/;
 
 const trimSlash = (s: string) => s.replace(/[\/\\]+$/, '');
 const ok = (r: { status: number | null; error?: unknown }) => r.status === 0 && !r.error;
@@ -44,11 +54,12 @@ export function createAgyAdapter(run: Runner): AgentAdapter {
     // the board connection, #4583) and the earlier denial of this flag. --settings is this session only.
     buildLaunch(l: LaunchInput) {
       checkAgyModel(l.model);
+      const effort = checkedEffort('agy', l.name, l.effort);
       const env = withNoPrompt(stripClaudeOnly(l.env)); // PR 104 review B3: no editor or pager waits for input
       env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true'; // a pinned version: herdr's screen rules are tuned per version
       return {
         kind: 'agy',
-        args: ['--dangerously-skip-permissions', '--settings', `${trimSlash(l.board)}/kit/agy/settings.json`, ...(l.model ? ['--model', l.model] : [])],
+        args: ['--dangerously-skip-permissions', '--settings', `${trimSlash(l.board)}/kit/agy/settings.json`, ...(l.model ? ['--model', l.model] : []), ...(effort ? ['--effort', effort] : [])],
         env,
         // #4002: drops the Claude-only env from the pane's shell (agy has no exclude list: its shell saw them in the live
         // check) and refuses the seat unless the workspace hook is in place and agy trusts the folder (no trust, no hooks)
@@ -87,6 +98,8 @@ export function createAgyAdapter(run: Runner): AgentAdapter {
       return ok(r(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, '/exit'], 30_000)) ? 'sent' : 'failed';
     },
 
+    atQuotaBanner: (paneTail) => atBannerSpot(paneTail, BANNER),
+
     detectQuotaStop(_seat, _herdrAgent, paneTail?: string): QuotaSignal | null {
       if (!paneTail) return null;
       paneTail = paneTail.split(/\r?\n/).filter((l) => l.trim()).slice(-TAIL_LINES).join('\n');
@@ -96,6 +109,17 @@ export function createAgyAdapter(run: Runner): AgentAdapter {
       if (!m) return null;
       const retry = RETRY.exec(paneTail);
       return { kind: 'rate_limit', raw: m[0], ...(retry ? { retryAfterSec: Number(retry[1]) } : {}) };
+    },
+
+    // #4786: agy can change model inside its pane (a spent quota offers another), so the footer is what is true now.
+    // The screen is the agent's own output too: only the last lines are read, and the result is only ever shown
+    runningModel(screen: string): string | null {
+      for (const line of screen.split(/\r?\n/).filter((l) => l.trim()).slice(-FOOTER_LINES)) {
+        const m = FOOTER.exec(line.trim());
+        // the id 'agy models' prints for this name and effort: "Claude Opus 5.5" at medium is claude-opus-5-5-medium
+        if (m) return `${m[1]!.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${m[2]}`;
+      }
+      return null;
     },
 
     // Per seat, never the global ~/.gemini/config/hooks.json (that applies to every agy session on the machine, the owner's
@@ -112,6 +136,10 @@ export function createAgyAdapter(run: Runner): AgentAdapter {
       };
     },
 
+    userRulesFile(home: string, env: NodeJS.ProcessEnv) {
+      return join(home, '.gemini', 'AGENTS.md');
+    },
+
     // agy never reads CLAUDE.md. AGENTS.md and GEMINI.md load from the launch folder up to the repo root; a repo's AGENTS.md
     // can be a bootstrap that points at CLAUDE.md.
     instructionMapping() {
@@ -119,7 +147,7 @@ export function createAgyAdapter(run: Runner): AgentAdapter {
         nativeFiles: ['AGENTS.md', 'GEMINI.md', '.agents/rules/*.md', '~/.gemini/AGENTS.md', '~/.gemini/config/rules/*.md'],
         extraArgs: [],
         env: {},
-        note: 'agy does not read CLAUDE.md: a repo needs an AGENTS.md (or an always_on rule) that points at it',
+        note: 'agy does not read CLAUDE.md: a repo needs an AGENTS.md (cli/agent-context.ts repo makes this one from CLAUDE.md) or an always_on rule',
       };
     },
 

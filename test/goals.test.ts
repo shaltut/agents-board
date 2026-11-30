@@ -1,22 +1,15 @@
 // Goals (#663): a description plus match rules that keeps pulling matching cards in, worked right after P0.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { postgres } from './helpers.ts';
+import { TEST_URL } from './helpers.ts';
+import { freshDb, runCb as cb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
 async function db() { const s = await freshDb(); clients.push(s); return s; }
 /** A session's connection: anything but the dashboard's application_name. */
 function session() { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; }
-
-function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
-}
 
 const add = async (sql: any, title: string, o: { project?: string; priority?: string; labels?: string[]; body?: string; status?: string } = {}) =>
   Number((await sql`select cb.task_add(project => ${o.project ?? 'demo'}, title => ${title}, body => ${o.body ?? ''},

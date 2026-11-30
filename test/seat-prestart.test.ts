@@ -15,14 +15,16 @@ import { CLAUDE_ONLY_ENV, isClaudeOnly } from '../cli/agents/env.ts';
 import { codexPromptText, createCodexAdapter } from '../cli/agents/codex.ts';
 import { opencodeEndpointPath, writeOpencodeEndpoint } from '../cli/agents/opencode.ts';
 import { seatRefusal } from '../cli/agents/seat-prestart.ts';
+import { BASH } from './bash.ts';
 
 const BOARD = fileURLToPath(new URL('..', import.meta.url)).replace(/\\/g, '/').replace(/\/+$/, '');
 // Plainly fake values: the names are what count, and no value is ever printed by a child.
 const CANARY = { GITHUB_PERSONAL_ACCESS_TOKEN: 'not-a-token', CLAUDE_CODE_FAKE_SOCKET: 'fake', ANTHROPIC_FAKE_KEY: 'fake', anthropic_fake_lower: 'fake', CLAUDECODE: '1', CB_KEEP_ME: 'kept' };
-const ALL: ReadonlySet<AgentKind> = new Set(['claude', 'codex', 'opencode', 'agy']);
-const GATE = { installed: ALL, env: { CB_MCP_GATE_OK: 'codex,opencode,agy' } };
+const ALL: ReadonlySet<AgentKind> = new Set(['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']);
+const GATE = { installed: ALL, env: { CB_MCP_GATE_OK: 'codex,opencode,opencode2,agy' } };
 const noPause = () => {};
-const shellOk = (sh: string) => { const r = spawnSync(sh, ['-c', 'env >/dev/null && echo ok'], { encoding: 'utf8' }); return r.status === 0 && r.stdout.trim() === 'ok'; };
+const exe = (sh: string) => (sh === 'bash' ? BASH : sh);
+const shellOk = (sh: string) => { const r = spawnSync(exe(sh), ['-c', 'env >/dev/null && echo ok'], { encoding: 'utf8' }); return r.status === 0 && r.stdout.trim() === 'ok'; };
 const bashOk = shellOk('bash'), zshOk = shellOk('zsh');
 const pwshOk = spawnSync('pwsh', ['-NoProfile', '-Command', 'exit 0']).status === 0;
 
@@ -32,10 +34,11 @@ const codexHooks = (pre: unknown) => JSON.stringify({ hooks: { SessionStart: [{ 
 const CODEX_MATCHER = ADAPTERS.codex.guardInstallSpec!(BOARD).matchers[process.platform as 'win32' | 'darwin' | 'linux'];
 const CODEX_GOOD = [{ matcher: CODEX_MATCHER, hooks: [{ type: 'command', command: `${NODE} ${BOARD}/kit/guard/shim-codex.mjs`, timeout: 30 }] }];
 const AGY_GOOD = { 'cb-guard': { PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: `node ${BOARD}/kit/guard/shim-agy.mjs`, timeout: 10 }] }] } };
-const PLUGIN_GOOD = `export const CbGuard = async () => ({ "tool.execute.before": async (input, output) => run(${JSON.stringify(`${BOARD}/kit/guard/shim-opencode.mjs`)}, input, output) });\n`;
+const PLUGIN_GOOD = `export const CbGuard = async () => ({ "tool.execute.before": async (input, output) => run(${JSON.stringify(`${BOARD}/kit/guard/shim-opencode.mjs`)}, input, output), "shell.env": async () => {} });\n`;
+const PLUGIN_V2_GOOD = `export default { id: 'cb-guard', async setup(ctx) { await ctx.tool.hook('execute.before', () => run(${JSON.stringify(`${BOARD}/kit/guard/shim-opencode.mjs`)})); if (process.env.CB_GUARD_MARKER && process.env.CB_GUARD_NONCE) {} } };\n`;
 
 /** A home folder with the guard installed for every agent, and a seat folder agy trusts (unless told otherwise). */
-function world(t: { after: (fn: () => void) => void }, o: { codexHook?: boolean; agyTrusted?: boolean; plugin?: boolean } = {}) {
+function world(t: { after: (fn: () => void) => void }, o: { codexHook?: boolean; agyTrusted?: boolean; plugin?: boolean; pluginV2?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'cb-prestart-')), home = join(root, 'home'), ws = join(root, 'ws'), tmp = join(root, 'tmp');
   for (const d of [home, ws, tmp, join(home, '.codex'), join(home, '.gemini', 'antigravity-cli'), join(home, '.config', 'opencode', 'plugins'), join(ws, '.agents')]) mkdirSync(d, { recursive: true });
   writeFileSync(join(home, '.codex', 'config.toml'), '[features]\nhooks = true\n');
@@ -43,6 +46,7 @@ function world(t: { after: (fn: () => void) => void }, o: { codexHook?: boolean;
   writeFileSync(join(ws, '.agents', 'hooks.json'), JSON.stringify(AGY_GOOD));
   writeFileSync(join(home, '.gemini', 'antigravity-cli', 'settings.json'), JSON.stringify({ trustedWorkspaces: o.agyTrusted === false ? [root] : [join(root, 'elsewhere'), ws] }));
   if (o.plugin !== false) writeFileSync(join(home, '.config', 'opencode', 'plugins', 'cb-guard.js'), PLUGIN_GOOD);
+  if (o.pluginV2 !== false) writeFileSync(join(home, '.config', 'opencode', 'plugins', 'cb-guard-v2.js'), PLUGIN_V2_GOOD);
   t.after(() => rmSync(root, { recursive: true, force: true }));
   // a pane cb squad up started holds CB_ROLE (and CB_AGENT, set per agent where a check runs: seatEnv)
   const env: Record<string, string | undefined> = { ...process.env, ...CANARY, HOME: home, USERPROFILE: home, TMPDIR: tmp, TEMP: tmp, TMP: tmp, CB_ROLE: 'builder', CB_SEAT_RELAY: 'off' }; // #4610: a ready seat starts no relay here
@@ -73,7 +77,7 @@ function pane(env0: Record<string, string | undefined>, cwd: string, shell = 'ba
   const calls: string[][] = [], typed: string[] = [];
   const env = { ...env0 };
   let out = '', agent: { names: string[]; password: string | null; tmp: string } | null = null;
-  const sh = (script: string) => spawnSync('bash', ['-c', script], { env: env as NodeJS.ProcessEnv, cwd, encoding: 'utf8' });
+  const sh = (script: string) => spawnSync(BASH, ['-c', script],{ env: env as NodeJS.ProcessEnv, cwd, encoding: 'utf8' });
   const run: Runner = (_m, args) => {
     calls.push(args);
     const [a, b] = args;
@@ -100,15 +104,15 @@ function pane(env0: Record<string, string | undefined>, cwd: string, shell = 'ba
   return { run, calls, get agent() { return agent; } };
 }
 const launch = (agent: AgentKind, ws: string, extra: Partial<Launch> = {}): Launch => ({
-  name: 'demo-B1@m', role: 'builder', repo: 'main', seatKey: '1', agent, model: { claude: 'sonnet', codex: 'gpt-5.1-codex', opencode: 'openai/gpt-x', agy: '' }[agent],
+  name: 'demo-B1@m', role: 'builder', repo: 'main', seatKey: '1', agent, model: { claude: 'sonnet', codex: 'gpt-5.1-codex', opencode: 'openai/gpt-x', opencode2: 'anthropic/claude-opus-5-5', agy: '', pi: 'anthropic/claude-sonnet-4-5' }[agent],
   machine: 'm', herdr: null, board: BOARD, cwd: ws, settings: `${BOARD}/kit/permissions/builder.json`, prompt: 'cb iam demo-B1@m demo --role builder, then cb next',
-  env: { CB_ROLE: 'builder', CB_AGENT: agent, ...(agent === 'opencode' ? { CB_OPENCODE_PORT: '41234' } : {}) }, ...extra,
+  env: { CB_ROLE: 'builder', CB_AGENT: agent, ...(agent === 'opencode' || agent === 'opencode2' ? { CB_OPENCODE_PORT: '41234' } : {}) }, ...extra,
 });
 const herdrArgv = (calls: string[][]) => calls.map((c) => c.join('\u0000')).join('\n');
 
 test('one Claude-only list: every adapter strips it from its launch env, and both prestart scripts carry the same pattern', () => {
   for (const k of Object.keys(CANARY)) assert.equal(isClaudeOnly(k), k !== 'CB_KEEP_ME', k);
-  for (const kind of ['codex', 'opencode', 'agy'] as const) {
+  for (const kind of ['codex', 'opencode', 'opencode2', 'agy', 'pi'] as const) {
     const l = { name: 'x@m', role: 'builder', repo: 'main', agent: kind, model: launch(kind, '/w').model, board: '/b', cwd: '/w/x', env: { ...CANARY, CB_OPENCODE_PORT: '41234' } };
     const env = ADAPTERS[kind].buildLaunch(l).env;
     assert.deepEqual(Object.keys(env).filter(isClaudeOnly), [], kind);
@@ -123,7 +127,7 @@ test('one Claude-only list: every adapter strips it from its launch env, and bot
 for (const [sh, has] of [['bash', bashOk], ['zsh', zshOk]] as const) {
   test(`prestart.sh in a real ${sh}: the Claude-only names leave the shell itself, a child sees none, the rest stays`, { skip: !has && `no ${sh}` }, (t) => {
     const w = world(t);
-    const r = spawnSync(sh, ['-c', `${prestartLine('posix', BOARD, ['codex', 'm', 'w9:p1', 'n0nce1'])}\nnode -e "process.stdout.write('NAMES ' + Object.keys(process.env).join(','))"`], { env: seatEnv(w.env, 'codex'), cwd: w.ws, encoding: 'utf8' });
+    const r = spawnSync(exe(sh), ['-c', `${prestartLine('posix', BOARD, ['codex', 'm', 'w9:p1', 'n0nce1'])}\nnode -e "process.stdout.write('NAMES ' + Object.keys(process.env).join(','))"`], { env: seatEnv(w.env, 'codex'), cwd: w.ws, encoding: 'utf8' });
     assert.match(r.stdout, /^cb-seat-ready:n0nce1$/m, r.stdout + r.stderr);
     const names = r.stdout.slice(r.stdout.indexOf('NAMES ') + 6).split(',');
     assert.deepEqual(names.filter(isClaudeOnly), []);
@@ -148,7 +152,7 @@ for (const [sh, has, on] of [['bash', bashOk, 'shopt -s expand_aliases'], ['zsh'
   test(`prestart.sh in a ${sh} whose aliases and functions shadow grep, env, sed and node: still strips, still ready`, { skip: !has && `no ${sh}` }, (t) => {
     const w = world(t);
     const script = `${on}\n${SHADOWS}${prestartLine('posix', BOARD, ['opencode', 'm', 'w9:p1', 'n0nce3', '41234'])}\ncommand node -e "process.stdout.write('NAMES ' + Object.keys(process.env).join(',') + ' PW ' + (process.env.OPENCODE_SERVER_PASSWORD || '').length)"`;
-    const r = spawnSync(sh, ['-c', script], { env: seatEnv(w.env, 'opencode'), cwd: w.ws, encoding: 'utf8' });
+    const r = spawnSync(exe(sh), ['-c', script], { env: seatEnv(w.env, 'opencode'),cwd: w.ws, encoding: 'utf8' });
     assert.match(r.stdout, /^cb-seat-ready:n0nce3$/m, r.stdout + r.stderr);
     const names = r.stdout.slice(r.stdout.indexOf('NAMES ') + 6, r.stdout.indexOf(' PW ')).split(',');
     assert.deepEqual(names.filter(isClaudeOnly), []);
@@ -240,9 +244,61 @@ test('seatRefusal reads the guard files, never a substring: crafted Codex, agy a
     ['the shim named in a comment, no hook', `// runs ${BOARD}/kit/guard/shim-opencode.mjs\n`],
     ['a hook running a missing shim', `export default { "tool.execute.before": () => run("${BOARD}/nowhere/shim-opencode.mjs") }\n`],
     ['a relative shim path', 'export default { "tool.execute.before": () => run("./shim-opencode.mjs") }\n'],
+    // #4892: a plugin from before it emptied the server password in tool shells
+    ['a plugin with no shell.env hook', PLUGIN_GOOD.replace(', "shell.env": async () => {}', '')],
   ] as const) {
     writeFileSync(plugin, src);
     assert.match(ocRefusal() ?? 'READY', /does not register tool\.execute\.before/, what);
+  }
+  writeFileSync(plugin, PLUGIN_GOOD);
+
+  // #4817: opencode2 checks cb-guard-v2.js (execute.before + proof + board shim), refuses pane passwords and extra plugins
+  const plugin2 = join(w.home, '.config', 'opencode', 'plugins', 'cb-guard-v2.js');
+  const oc2Refusal = (extra: Record<string, string | undefined> = {}) =>
+    seatRefusal('opencode2', 'm', 'w9:p1', seatEnv({ ...env, ...extra }, 'opencode2'), w.ws, w.home);
+  assert.equal(oc2Refusal(), null, 'the real v2 plugin passes');
+  assert.match(oc2Refusal({ OPENCODE_PASSWORD: 'pw' }) ?? 'READY', /password is already in the pane/);
+  assert.match(oc2Refusal({ OPENCODE_SERVER_PASSWORD: 'pw' }) ?? 'READY', /password is already in the pane/);
+  for (const [what, src] of [
+    ['empty v2 plugin', ''],
+    ['missing proof marker', PLUGIN_V2_GOOD.replace('CB_GUARD_MARKER', 'OTHER')],
+    ['missing hook', PLUGIN_V2_GOOD.replace('execute.before', 'other.hook')],
+    ['missing shim', PLUGIN_V2_GOOD.replace(`${BOARD}/kit/guard/shim-opencode.mjs`, `${BOARD}/nowhere/shim-opencode.mjs`)],
+  ] as const) {
+    writeFileSync(plugin2, src);
+    assert.match(oc2Refusal() ?? 'READY', /does not register execute\.before/, what);
+  }
+  writeFileSync(plugin2, PLUGIN_V2_GOOD);
+  writeFileSync(join(w.ws, 'opencode.json'), '{"plugins":["some-package"]}');
+  assert.match(oc2Refusal() ?? 'READY', /some-package.*opencode\.json/s);
+  rmSync(join(w.ws, 'opencode.json'));
+  writeFileSync(join(w.ws, 'cli.json'), '{"plugins":["tui-pkg"]}');
+  assert.match(oc2Refusal() ?? 'READY', /tui-pkg.*cli\.json/s);
+  rmSync(join(w.ws, 'cli.json'));
+  // owner's global cli.json does not block a 2.x seat because the seat runs on its own per-seat XDG_CONFIG_HOME
+  writeFileSync(join(w.home, '.config', 'opencode', 'cli.json'), '{"plugins":["owner-tui"]}');
+  assert.equal(oc2Refusal(), null, 'owner global cli.json is ignored by per-seat XDG_CONFIG_HOME');
+  rmSync(join(w.home, '.config', 'opencode', 'cli.json'));
+});
+
+test('prestart for opencode2 (bash and pwsh): strips pane password, prepends PATH shim, sets machine/pane only on ready', (t) => {
+  const w = world(t);
+  const env0 = seatEnv({ ...w.env, OPENCODE_PASSWORD: 'leaked', OPENCODE_SERVER_PASSWORD: 'leaked2' }, 'opencode2');
+  if (bashOk) {
+    const r = spawnSync(BASH, ['-c', `${prestartLine('posix', BOARD, ['opencode2', 'm', 'w9:p1', 'n0nce2x'])}\ncommand node -e "process.stdout.write('RES ' + JSON.stringify({ p0: process.env.PATH.split(require('path').delimiter)[0], m: process.env.CB_OPENCODE_MACHINE, p: process.env.CB_OPENCODE_PANE, pw: Boolean(process.env.OPENCODE_PASSWORD || process.env.OPENCODE_SERVER_PASSWORD) }))"`],
+      { env: env0, cwd: w.ws, encoding: 'utf8' });
+    assert.match(r.stdout, /^cb-seat-ready:n0nce2x$/m, r.stdout + r.stderr);
+    const res = JSON.parse(r.stdout.slice(r.stdout.indexOf('RES ') + 4));
+    assert.ok(res.p0.replace(/\\/g, '/').endsWith('/kit/seat/opencode2-bin'), res.p0);
+    assert.deepEqual([res.m, res.p, res.pw], ['m', 'w9:p1', false]);
+  }
+  if (pwshOk) {
+    const r = spawnSync('pwsh', ['-NoProfile', '-Command', `${prestartLine('pwsh', BOARD, ['opencode2', 'm', 'w9:p1', 'n0nce2xp'])}; node -e "process.stdout.write('RES ' + JSON.stringify({ p0: process.env.PATH.split(require('path').delimiter)[0], m: process.env.CB_OPENCODE_MACHINE, p: process.env.CB_OPENCODE_PANE, pw: Boolean(process.env.OPENCODE_PASSWORD || process.env.OPENCODE_SERVER_PASSWORD) }))"`],
+      { env: env0, cwd: w.ws, encoding: 'utf8' });
+    assert.match(r.stdout, /^cb-seat-ready:n0nce2xp$/m, r.stdout + r.stderr);
+    const res = JSON.parse(r.stdout.slice(r.stdout.indexOf('RES ') + 4));
+    assert.ok(res.p0.replace(/\\/g, '/').endsWith('/kit/seat/opencode2-bin'), res.p0);
+    assert.deepEqual([res.m, res.p, res.pw], ['m', 'w9:p1', false]);
   }
 });
 
@@ -465,6 +521,7 @@ function promptWorld(prompts: ('ok' | 'stall' | 'timeout')[], screen: (string | 
     calls.push(args);
     if (args[0] === 'tab') return ok({ result: { pane: { pane_id: 'w9:p2' } } });
     if (args[0] === 'agent' && args[1] === 'prompt') { const k = prompts[n++]; return k === 'stall' ? STALLED : k === 'timeout' ? TIMED_OUT : ok({}); }
+    if (args[0] === 'agent' && args[1] === 'get') return ok({ result: { agent: { agent_status: 'idle' } } });
     // null: the read fails (herdr exits non-zero)
     if (args[0] === 'pane' && args[1] === 'read') { const s = screen[reads++]; return s === null ? { status: 1, stdout: '', stderr: 'pane_not_found' } : { status: 0, stdout: s ?? '', stderr: '' }; }
     return ok({});
@@ -520,4 +577,83 @@ test('startOne (PR 117 B1, S1): a failed pane read or a herdr timeout never rese
   startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE);
   const read = w.calls.find((c) => c[0] === 'pane' && c[1] === 'read')!;
   assert.deepEqual(read.slice(3), ['--source', 'visible', '--format', 'text']);
+});
+
+// #4716: the first paste sat in a Codex input box, Enter not taken; the resend was appended to it and both went as one
+// message. A prompt that is on the screen gets Enter alone. The fake keeps an input box: a prompt is typed into it, its
+// first Enter is swallowed, send-keys enter submits whatever it holds.
+const TEXT_B1 = 'cb iam demo-B1@m demo --role builder, then cb next';
+function inputBoxWorld(o: { draw?: (box: string) => string; status?: string | null; sendKeys?: boolean; takes?: boolean } = {}) {
+  const calls: string[][] = [], submitted: string[] = [];
+  let box = '', prompted = 0;
+  const failed = { status: 1, stdout: '', stderr: '{"error":{"code":"herdr_failed"}}' };
+  const submit = () => { if (box) submitted.push(box); box = ''; };
+  const run: Runner = (_m, args) => {
+    calls.push(args);
+    const [a, b] = args;
+    if (a === 'tab') return ok({ result: { pane: { pane_id: 'w9:p2' } } });
+    if (a === 'agent' && b === 'prompt') { box += args[3]; if (prompted++ === 0) return STALLED; submit(); return ok({}); }
+    // null: herdr cannot say
+    if (a === 'agent' && b === 'get') return o.status === null ? failed : ok({ result: { agent: { agent_status: o.status ?? (submitted.length ? 'working' : 'idle') } } });
+    if (a === 'pane' && b === 'read') return { status: 0, stdout: (o.draw ?? ((s) => `› ${s}`))(box), stderr: '' };
+    if (a === 'agent' && b === 'send-keys') { if (o.sendKeys === false) return failed; if (o.takes !== false) submit(); return ok({}); }
+    if (a === 'agent' && b === 'wait') return submitted.length ? ok({}) : TIMED_OUT;
+    return ok({});
+  };
+  const of = (verb: string) => calls.filter((c) => c[0] === 'agent' && c[1] === verb);
+  return { calls, run, submitted, of };
+}
+
+test('startOne (#4716): a prompt left in the input box gets Enter alone: it is sent once, never twice joined', () => {
+  const w = inputBoxWorld();
+  assert.equal(startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE).line, 'started demo-B1@m');
+  assert.deepEqual(w.submitted, [TEXT_B1]);
+  assert.equal(w.of('prompt').length, 1);
+  assert.deepEqual(w.of('send-keys'), [['agent', 'send-keys', 'demo-b1-m', 'enter']]);
+  assert.deepEqual(w.of('wait'), [['agent', 'wait', 'demo-b1-m', '--until', 'working', '--until', 'blocked', '--timeout', '20000']]);
+});
+
+test('startOne (#4716): the input box is found through borders, narrow wrapping, and when only its end shows', () => {
+  const draws: [string, (s: string) => string][] = [
+    ['a bordered box wrapped inside the first words', (s) => `╭──────────────╮\n${(s.match(/.{1,12}/g) ?? []).map((l, i) => `│ ${i ? ' ' : '>'} ${l.padEnd(12)} │`).join('\n')}\n╰──────────────╯`],
+    ['a bar gutter', (s) => (s.match(/.{1,16}/g) ?? []).map((l) => `  ┃  ${l}`).join('\n')],
+    ['only the end of the line', (s) => `› …${s.slice(-30)}`],
+  ];
+  for (const [what, draw] of draws) {
+    const w = inputBoxWorld({ draw });
+    assert.equal(startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE).line, 'started demo-B1@m', what);
+    assert.deepEqual(w.submitted, [TEXT_B1], what);
+    assert.equal(w.of('prompt').length, 1, what);
+  }
+});
+
+test('startOne (#4716): an agent already working gets nothing more, whatever the screen shows', () => {
+  const w = inputBoxWorld({ status: 'working', draw: () => 'thinking...' });
+  assert.equal(startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE).line, 'started demo-B1@m');
+  assert.equal(w.of('prompt').length, 1);
+  assert.equal(w.of('send-keys').length, 0);
+});
+
+// Enter answers a dialog (folder trust, permissions): it goes only to an agent herdr shows waiting at its prompt
+test('startOne (#4716): no Enter unless herdr says idle or done; blocked gets nothing at all', () => {
+  for (const status of ['blocked', 'unknown', null]) {
+    const w = inputBoxWorld({ status });
+    assert.equal(startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE).line, UNCONFIRMED, String(status));
+    assert.equal(w.of('send-keys').length, 0, String(status));
+    assert.equal(w.of('prompt').length, 1, String(status));
+  }
+  const blocked = inputBoxWorld({ status: 'blocked', draw: () => 'Do you trust this folder?' });
+  assert.equal(startOne(launch('claude', '/w/x'), blocked.run, {}, noPause, GATE).line, UNCONFIRMED);
+  assert.equal(blocked.of('prompt').length, 1);
+  const done = inputBoxWorld({ status: 'done' });
+  assert.equal(startOne(launch('claude', '/w/x'), done.run, {}, noPause, GATE).line, 'started demo-B1@m');
+  assert.equal(done.of('send-keys').length, 1);
+});
+
+test('startOne (#4716): Enter that fails or starts nothing is unconfirmed, and the text is not sent again', () => {
+  for (const o of [{ sendKeys: false }, { takes: false }]) {
+    const w = inputBoxWorld(o);
+    assert.equal(startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE).line, UNCONFIRMED, JSON.stringify(o));
+    assert.equal(w.of('prompt').length, 1);
+  }
 });

@@ -1,11 +1,11 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { postgres } from './helpers.ts';
+import { TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 import { loadRoleTexts } from '../db/roles.ts';
 
 const clients: any[] = [];
@@ -13,11 +13,7 @@ after(() => Promise.all(clients.map((c) => c.end())));
 async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'W1@test', ...env });
 }
 
 test('role texts load from prompts/roles and survive freshDb', async () => {
@@ -101,11 +97,12 @@ test('cb role in a project: its addition and the ask-first line follow the board
   await sql`select cb.project_role_set('demo', 'Run the twin test too.', 'ahmed', 'ahmed')`;
   const board = (await sql`select cb.role_text('builder') as t`)[0].t;
   const pane = `p-role-${process.pid}`;
-  assert.equal(cb(['iam', 'B9@mac', 'demo', '--role', 'builder'], { HERDR_PANE_ID: pane, CB_ACTOR: '' }).code, 0);
-  const r = cb(['role', 'builder'], { HERDR_PANE_ID: pane, CB_ACTOR: '' });
+  const seat = { HERDR_PANE_ID: pane, CB_ACTOR: '', CB_MACHINE: 'mac' }; // one machine: the pane is looked up on it
+  assert.equal(cb(['iam', 'B9@mac', 'demo', '--role', 'builder'], seat).code, 0);
+  const r = cb(['role', 'builder'], seat);
   assert.equal(r.code, 0, r.err);
   assert.equal(r.out, `${board}\n\n# This project: demo\n\nRun the twin test too.\n\nAsk first when stuck or a decision is needed: Ahmed, on the board (\`cb ask\`).`);
-  assert.equal(JSON.parse(cb(['role', 'builder', '--json'], { HERDR_PANE_ID: pane, CB_ACTOR: '' }).out).project, 'demo');
+  assert.equal(JSON.parse(cb(['role', 'builder', '--json'], seat).out).project, 'demo');
   // another project by name: no addition there, the lead first
   assert.match(cb(['role', 'builder', '--project', 'other']).out, /\n\n# This project: other\n\nAsk first when stuck or a decision is needed: the lead /);
   assert.match(cb(['role', 'builder', '--project', 'nowhere']).err, /unknown project "nowhere"/);
@@ -284,9 +281,8 @@ test('cb squad set reads stdin', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p2','orch@pc','demo',null)`;
-  const r = spawnSync('node', ['cli/cb.ts', 'squad', 'set', 'demo', '-f', '-'], { encoding: 'utf8', input: JSON.stringify(SQUAD),
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'orch@pc', HERDR_PANE_ID: '' } });
-  assert.equal(r.status, 0, r.stderr);
+  const r = runCb(['squad', 'set', 'demo', '-f', '-'], { CB_ACTOR: 'orch@pc' }, JSON.stringify(SQUAD));
+  assert.equal(r.code, 0, r.err);
   assert.deepEqual((await sql`select cb.squad_get('demo') as s`)[0].s, SQUAD);
 });
 
@@ -337,9 +333,11 @@ test('cb.iam stores agent, defaults to claude, preserves on rebind, refuses unkn
   assert.equal(await agent('p2'), 'codex', 'the same name re-binding keeps its agent');
   await sql`select cb.iam('mac', 'p2', 'W2@mac', agent => 'opencode')`;
   assert.equal(await agent('p2'), 'opencode');
+  await sql`select cb.iam('mac', 'p2', 'W2@mac', agent => 'opencode2')`;
+  assert.equal(await agent('p2'), 'opencode2');
   await sql`select cb.iam('mac', 'p2', 'W3@mac')`;
   assert.equal(await agent('p2'), 'claude', 'a pane taken over by another actor starts clean');
-  await assert.rejects(() => sql`select cb.iam('mac', 'p3', 'W4@mac', agent => 'grok')`, /agent must be one of claude, codex, opencode, agy/);
+  await assert.rejects(() => sql`select cb.iam('mac', 'p3', 'W4@mac', agent => 'grok')`, /agent must be one of claude, codex, opencode, opencode2, agy, pi/);
   await assert.rejects(() => sql`update cb.sessions set agent = 'grok' where pane = 'p1'`, /sessions_agent_check/);
   // the relay hears a change of agent (cb_bind), and still nothing for a re-bind that changes nothing
   const got: string[] = [];
@@ -398,17 +396,18 @@ test('squad_set validates agent gate, per-agent models in fallback, and seats (#
 
   const fb = (f: any) => mod((s) => { s.roles.builder.fallback = f; });
   const bad: [any, RegExp][] = [
-    [mod((s) => { s.roles.builder.agent = 'grok'; }), /: builder agent must be one of claude, codex, opencode, agy \(got "grok"\)$/],
-    [mod((s) => { s.roles.builder.agent = 5; }), /: builder agent must be one of claude, codex, opencode, agy/],
+    [mod((s) => { s.roles.builder.agent = 'grok'; }), /: builder agent must be one of claude, codex, opencode, opencode2, agy, pi \(got "grok"\)$/],
+    [mod((s) => { s.roles.builder.agent = 5; }), /: builder agent must be one of claude, codex, opencode, opencode2, agy, pi/],
     [mod((s) => { s.roles.owner.agent = 'opencode'; }), /: owner model for opencode must be provider\/model/],
+    [mod((s) => { s.roles.owner.agent = 'opencode2'; }), /: owner model for opencode2 must be provider\/model/],
     [mod((s) => { s.roles.lead.agent = 'agy'; }), /: lead model for agy must be/],
     [mod((s) => { s.roles.builder.model = null; }), /: builder model must be opus, sonnet, haiku or fable$/],
     [fb({ agent: 'codex', model: 'gpt-6.1-sol' }), /: builder fallback must be a list of at most 5/],
     [fb(Array.from({ length: 6 }, (_, i) => ({ agent: 'codex', model: `gpt-${i}` }))), /: builder fallback must be a list of at most 5/],
     [fb(['codex']), /: builder fallback 1 must be \{"agent": "<agent>", "model": "<model>"\}/],
-    [fb([{ agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' }]), /: builder fallback 1 has an unknown key: only agent and model$/],
-    [fb([{ agent: 'grok', model: 'x' }]), /: builder fallback 1 agent must be one of claude, codex, opencode, agy/],
-    [fb([{ model: 'gpt-6.1-sol' }]), /: builder fallback 1 agent must be one of claude, codex, opencode, agy/],
+    [fb([{ agent: 'codex', model: 'gpt-6.1-sol', speed: 'high' }]), /: builder fallback 1 has an unknown key: only agent, model and effort$/],
+    [fb([{ agent: 'grok', model: 'x' }]), /: builder fallback 1 agent must be one of claude, codex, opencode, opencode2, agy, pi/],
+    [fb([{ model: 'gpt-6.1-sol' }]), /: builder fallback 1 agent must be one of claude, codex, opencode, opencode2, agy, pi/],
     [fb([{ agent: 'codex', model: 'sonnet' }]), /: builder fallback 1 model for codex must be/],
     [fb([{ agent: 'codex', model: 'GPT-6' }]), /: builder fallback 1 model for codex must be/],
     [fb([{ agent: 'codex' }]), /: builder fallback 1 model for codex must be/],
@@ -419,16 +418,16 @@ test('squad_set validates agent gate, per-agent models in fallback, and seats (#
     [fb([{ agent: 'codex', model: 'gpt-6.1-sol' }, { agent: 'codex', model: 'gpt-6.1-sol' }]), /: builder fallback 2 \(codex gpt-6.1-sol\) is listed twice$/],
     [fb([{ agent: 'claude', model: 'sonnet' }]), /: builder fallback 1 \(claude sonnet\) is the same as its own agent and model: a fallback must be another$/],
     [mod((s) => { s.roles.builder.seats = { '2': { model: 'opus', fallback: [{ agent: 'claude', model: 'opus' }] } }; }), /: builder seat 2 fallback 1 \(claude opus\) is the same as its own agent and model/],
-    [mod((s) => { s.roles.builder.seats = ['opus']; }), /: builder seats must be an object of seats: \{"<seat>": \{"agent", "model", "fallback"\}\}/],
+    [mod((s) => { s.roles.builder.seats = ['opus']; }), /: builder seats must be an object of seats: \{"<seat>": \{"agent", "model", "effort", "fallback"\}\}/],
     [mod((s) => { s.roles.builder.seats = { '4': { model: 'opus' } }; }), /: builder seat 4 is not one of its seats: 1, 2, 3$/],
     [mod((s) => { s.roles.builder.seats = { '01': { model: 'opus' } }; }), /: builder seat 01 is not one of its seats: 1, 2, 3$/],
-    [mod((s) => { s.roles.builder.seats = { '1': {} }; }), /: builder seat 1 is empty: give agent, model or fallback$/],
-    [mod((s) => { s.roles.builder.seats = { '1': 'opus' }; }), /: builder seat 1 must be an object: \{"agent", "model", "fallback"\}$/],
-    [mod((s) => { s.roles.builder.seats = { '1': { machine: 'shaltoot' } }; }), /: builder seat 1 has an unknown key: only agent, model and fallback$/],
+    [mod((s) => { s.roles.builder.seats = { '1': {} }; }), /: builder seat 1 is empty: give agent, model, effort or fallback$/],
+    [mod((s) => { s.roles.builder.seats = { '1': 'opus' }; }), /: builder seat 1 must be an object: \{"agent", "model", "effort", "fallback"\}$/],
+    [mod((s) => { s.roles.builder.seats = { '1': { machine: 'shaltoot' } }; }), /: builder seat 1 has an unknown key: only agent, model, effort and fallback$/],
     [mod((s) => { s.roles.builder.seats = { '1': { model: 'gpt' } }; }), /: builder seat 1 model must be opus, sonnet, haiku or fable$/],
     [mod((s) => { s.roles.owner.seats = { other: { model: 'sonnet' } }; }), /: owner seat other is not one of its seats: claims, preauth$/],
     [mod((s) => { s.roles.lead.seats = { '2': { model: 'sonnet' } }; }), /: lead seat 2 is not one of its seats: 1$/],
-    [mod((s) => { s.roles.builder.extra = 1; }), /: role builder has an unknown key: only count, model, machine, agent, fallback and seats$/],
+    [mod((s) => { s.roles.builder.extra = 1; }), /: role builder has an unknown key: only count, model, machine, agent, effort, fallback and seats$/],
   ];
   for (const [s, re] of bad) await assert.rejects(() => sql`select cb.squad_set('demo', ${sql.json(s)}, 'ahmed')`, re, JSON.stringify(s.roles));
   assert.deepEqual((await sql`select cb.squad_get('demo') as s`)[0].s, saved, 'a refused squad changes nothing');

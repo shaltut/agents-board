@@ -1,8 +1,7 @@
 // Several repos inside one project (#3703, task 1): the squad lists its repos, sessions and cards name theirs.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, machineFor, runCb } from './cb-run.ts';
 import { callFn } from '../server/rpc.ts';
 import { squadUp } from '../cli/squad-up.ts';
 
@@ -10,9 +9,7 @@ const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'orch@pc', HERDR_PANE_ID: '', CB_MACHINE: 'pc', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env } });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'orch@pc', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'orch@pc', 'pc'), CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 
 const ZED: any = {

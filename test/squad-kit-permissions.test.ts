@@ -174,11 +174,15 @@ test('every role denies every MCP tool and loads no claude.ai connectors', () =>
 // and .env.example/sample/template stay readable.
 const SECRETS = ['.env', '.env.local', '.env.*.local', '.env.production', '.env.prod', '.env.development', '.env.dev',
   '.env.staging', '.env.test', '*.pem', '*.key', '*.p12', '*.pfx', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', '.pgpass',
-  '.netrc', '.git-credentials', '.npmrc', '.pypirc', 'cb-seat-*.claude.json',
+  '.netrc', '.git-credentials', '.npmrc', '.pypirc', 'cb-seat-*.claude.json', 'cb-relay-*.bridge',
   // review #6 I2: the closed list, widened (the guard's shell rule is a pattern; this list can only name files)
   '.env.ci', '.env.uat', '.env.sit', '.env.qa', '.env.bak', '.env.old', '.env.backup', '.env.save', '.env.prod.local',
   '.aws/credentials', '.kube/config', '.docker/config.json', '*.jks', '*.keystore', '*.tfvars', '.htpasswd',
-  'service-account*.json', '.claude/.credentials.json'];
+  'service-account*.json', '.claude/.credentials.json',
+  // #3222 S6: the worker keys
+  '.claude-board/keys/**',
+  // #4964: Pi's folder, whole: its key files have any name
+  '.pi/agent/**', '.claude-board/pi-agent/**'];
 test('every role denies reading secret files anywhere, and keeps .env.example readable', () => {
   for (const r of ROLES) {
     const { deny } = load(r).permissions;
@@ -187,15 +191,72 @@ test('every role denies reading secret files anywhere, and keeps .env.example re
   }
 });
 
-// #4345: the seat's own fence. Edit rules cover every built-in file-editing tool; Write is listed too in case a
-// release narrows that. ~ is the home folder; //**/ is any absolute path, so a repo's .claude/settings*.json in a
-// worktree beside the session's folder is covered too (review #5 I4: **/ alone is relative to the session's folder).
-// The real proof is the live check at release (a seat's Edit of ~/.claude/settings.json is refused).
+// #4345: the seat's own fence. Claude Code checks every built-in file-editing tool, Write included, against Edit rules.
+// #4731: a Write(path) rule never matches and only warns at each seat start ("use Edit(...)"), so no role file holds one.
+// A read-only role's bare "Write" deny is a tool name, not a path rule, and stays. ~ is the home folder; //**/ is any
+// absolute path, so a repo's .claude/settings*.json in a worktree beside the session's folder is covered too (review #5
+// I4: **/ alone is relative to the session's folder). The real proof is the live check at release (a seat's Edit or
+// Write of ~/.claude/settings.json is refused).
 const FENCE = ['~/.claude/settings*.json', '//**/.claude/settings*.json', '~/.claude-board/**'];
-test('every role denies editing the hook settings and ~/.claude-board (the guard, the runner config)', () => {
+// #5034: the guard sees only a seat's shell, so the other agents' config files the shell fence holds are Edit rules here
+// too: Pi, Codex, agy and OpenCode (a repo's own, a home folder's and the machine-wide folders)
+const BARE = ['cli.json', 'cli.jsonc', 'config.json', 'config.jsonc'];
+const AGENT_FENCE = [
+  '//**/.pi/**', '//**/.codex/hooks.json', '//**/.codex/*.toml', '//**/.agents/hooks.json',
+  // #5108
+  '//**/.codex/AGENTS.md', '//**/.codex/AGENTS.override.md',
+  ...['tool', 'agent', 'command', 'mode', 'skill'].flatMap((d) => [`//**/.opencode/${d}/**`, `//**/.opencode/${d}s/**`]),
+  // #5112: the skill folders Codex and OpenCode load, in a repo or the home
+  '//**/.agents/skill/**', '//**/.agents/skills/**',
+  '//**/opencode.json', '//**/opencode.jsonc', '//**/tui.json', '//**/tui.jsonc', '//**/.opencode/plugin/**', '//**/.opencode/plugins/**',
+  ...BARE.flatMap((f) => [`//**/.opencode/${f}`, `//**/opencode/${f}`]),
+  '//**/AppData/Roaming/opencode/**', '//**/ProgramData/opencode/**', '//**/All Users/opencode/**', '//**/Application Support/opencode/**', '//etc/opencode/**',
+  ...['.gemini', '.config/opencode'].flatMap((d) => [`~/${d}/**`, `//**/Users/*/${d}/**`, `//**/home/*/${d}/**`, `//root/${d}/**`]),
+];
+test('every role fences the hook settings and ~/.claude-board (the guard, the runner config) with Edit rules', () => {
   for (const r of ROLES) {
     const { deny } = load(r).permissions;
-    for (const p of FENCE) for (const t of ['Edit', 'Write']) assert.ok(deny.includes(`${t}(${p})`), `${r}: ${t}(${p})`);
+    for (const p of FENCE) assert.ok(deny.includes(`Edit(${p})`), `${r}: Edit(${p})`);
+  }
+});
+
+// Approximates Claude Code's gitignore-style path matching (//x is the filesystem's /x, ~ the home folder); the real
+// proof is the live check at release
+function covers(rule: string, path: string): boolean {
+  const m = /^Edit\((.*)\)$/.exec(rule);
+  if (!m) return false;
+  const pat = m[1]!.replace(/^\/\//, '/').replace(/^~/, '/home/seat');
+  const re = pat.split(/(\*\*\/|\*\*|\*)/).map((s) => (s === '**/' ? '(?:.*/)?' : s === '**' ? '.*' : s === '*' ? '[^/]*' : s.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))).join('');
+  return new RegExp(`^${re}$`).test(path);
+}
+test('every role denies editing the other agents’ config files, and leaves their neighbours editable', () => {
+  const held = [
+    '/w/repo/.pi/settings.json', '/home/seat/.pi/agent/extensions/x.ts', '/home/seat/.codex/hooks.json', '/c/Users/u/.codex/config.toml', '/w/repo/.codex/review.config.toml',
+    '/w/repo/.agents/hooks.json', '/w/repo/opencode.json', '/w/repo/sub/opencode.jsonc', '/w/repo/tui.json', '/w/repo/.opencode/plugins/x.ts', '/w/repo/.opencode/plugin/a/x.ts',
+    '/w/repo/.opencode/cli.json', '/w/x/opencode/config.jsonc', '/c/Users/u/AppData/Roaming/opencode/x.js', '/c/ProgramData/opencode/plugins/x.js', '/c/Users/All Users/opencode/opencode.json',
+    '/Library/Application Support/opencode/plugins/x.js', '/etc/opencode/x.js', '/home/seat/.gemini/settings.json', '/c/Users/u/.gemini/antigravity/mcp.json', '/root/.gemini/x',
+    '/home/seat/.config/opencode/tool/x.ts', '/c/Users/u/.config/opencode/AGENTS.md', '/home/other/.config/opencode/plugins/x.js',
+    '/home/seat/.codex/AGENTS.md', '/c/Users/u/.codex/AGENTS.override.md', '/w/repo/.opencode/tool/x.ts', '/w/repo/.opencode/tools/x.js', '/w/repo/.opencode/agent/a.md',
+    '/w/repo/.opencode/agents/a/b.md', '/w/repo/sub/.opencode/command/c.md', '/w/repo/.opencode/commands/c.md', '/w/repo/.opencode/mode/m.md', '/w/repo/.opencode/modes/m.md',
+    '/w/repo/.opencode/skill/x.md', '/w/repo/.opencode/skills/x/SKILL.md', '/home/seat/.agents/skills/x/SKILL.md', '/c/Users/u/.agents/skills/x/SKILL.md', '/home/other/.agents/skill/x.md', '/root/.agents/skills/x.md', '/w/repo/.agents/skills/x.md', '/w/repo/sub/.agents/skill/x.md',
+  ];
+  const free = [
+    '/w/repo/.gemini/styleguide.md', '/w/repo/src/config.json', '/w/repo/.codex/notes.md', '/w/repo/.opencode/skills.md', '/w/repo/kit/guard/shim-opencode.mjs', '/home/seat/.agents/rules/x.md',
+    '/w/repo/.agents/skills-notes/x.md', '/w/repo/docs/pi.md', '/w/repo/.config/other/x.json', '/w/repo/opencode.md',
+    '/w/repo/AGENTS.md', '/w/repo/docs/AGENTS.md', '/w/repo/.opencode/tool.md', '/w/repo/opencode/tool/x.ts',
+  ];
+  for (const r of ROLES) {
+    const { deny } = load(r).permissions;
+    for (const p of AGENT_FENCE) assert.ok(deny.includes(`Edit(${p})`), `${r}: Edit(${p})`);
+    assert.deepEqual(held.filter((f) => !deny.some((d: string) => covers(d, f))), [], `${r} leaves editable`);
+    assert.deepEqual(free.filter((f) => deny.some((d: string) => covers(d, f))), [], `${r} denies`);
+  }
+});
+
+test('no role file holds a Write( path rule, which Claude Code never matches', () => {
+  for (const r of ROLES) {
+    const { deny, allow } = load(r).permissions;
+    assert.deepEqual([...deny, ...allow].filter((d: string) => d.startsWith('Write(')), [], r);
   }
 });
 

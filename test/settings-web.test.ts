@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import {
   ADDITION_CAP, SESSION_NAME, additionState, askFirstLabel, askFirstOf, askFirstOk, askFirstUnknown, askFirstValue, handEdited, seedChanges,
   CLAUDE_MODELS, OWNER_ONLY_MESSAGE, ROLES, ROLE_TEXT_CAP, RX, STALE_PREFIX, agentLabel, checkSquad, diffSquads, historyLines,
-  modelLabel, pathOk, roleLabel, roleTextLabel, roleTextState, saveError, seatNote, setCount, setRoleOn, summarizeSquad, toDocument,
+  joinedModels, modelLabel, modelProblem, pathOk, roleLabel, roleTextLabel, roleTextState, saveError, seatNote, setCount, setRoleOn, summarizeSquad, toDocument,
   actorLabel, charCount, restoredHerdr, seatName, setSupervise,
   type Seat, type Squad, type SquadPage,
 } from '../web/src/lib/squad.ts';
@@ -16,7 +16,7 @@ import { NO_ACTOR } from '../web/src/lib/api.ts';
 
 const root = join(import.meta.dirname, '..');
 const schema = readFileSync(join(root, 'db', 'schema.sql'), 'utf8');
-const opts = { agents: [{ agent: 'claude', main: true }, { agent: 'codex', main: false }, { agent: 'opencode', main: false }, { agent: 'agy', main: false }] };
+const opts = { agents: [{ agent: 'claude', main: true }, { agent: 'codex', main: false }, { agent: 'opencode', main: false }, { agent: 'opencode2', main: false }, { agent: 'agy', main: false }, { agent: 'pi', main: false }] };
 const defaults = { lead: 'opus', architect: 'opus', owner: 'sonnet', builder: 'sonnet', reviewer: 'opus', qa: 'sonnet', investigator: 'opus' };
 
 // a made-up two-machine, two-repo squad (the repo is public: no real names or paths)
@@ -175,7 +175,7 @@ test('the role text counter counts what role_text_set stores, against its 8000 c
 
 test('no stored codes on screen: role, agent and model names, the squad summary, history and seat notes', () => {
   // stored values that are not English words (lead, owner and the rest are, in lower case: "the lead", "Area owner")
-  const codes = /\b(qa|claude|codex|opencode|agy|opus|sonnet|haiku|fable|_common|null|undefined|true|false|NaN)\b|[{}"]|\b[a-z]+:\d/;
+  const codes = /\b(qa|claude|codex|opencode|opencode2|agy|opus|sonnet|haiku|fable|_common|null|undefined|true|false|NaN)\b|[{}"]|\b[a-z]+:\d/;
   for (const r of ROLES) { assert.doesNotMatch(roleLabel(r), codes, r); assert.match(roleLabel(r), /^[A-Z]/, r); assert.notEqual(roleLabel(r), r); }
   for (const r of ['_common', ...ROLES]) assert.doesNotMatch(roleTextLabel(r), codes, r);
   for (const a of opts.agents) assert.doesNotMatch(agentLabel(a.agent), codes, a.agent);
@@ -195,6 +195,10 @@ test('no stored codes on screen: role, agent and model names, the squad summary,
   assert.match(seatNote({ ...seat, actor: 'orch@pc', role: 'lead' }, a, true)!, /The lead on This PC .* next start/, 'the lead is never restarted');
   assert.match(seatNote({ ...seat, in_squad: false }, a, true)!, /no longer in this squad: it closes once it is idle/);
   assert.equal(seatNote({ ...seat, same: null }, a, true), null, 'a seat bound without a model is not judged');
+  // #4786: what the seat really runs comes first: the squad's setting says nothing about a model switched inside the agent
+  const drifted = seatNote({ ...seat, agent: 'agy', model: 'claude-opus-5-5-high', running_model: 'gemini-4-neon-high', model_differs: true, same: true }, a, true)!;
+  assert.match(drifted, /^Builder 3 on MacBook was started on .*claude-opus-5-5-high.* and now runs gemini-4-neon-high\.$/);
+  assert.equal(seatNote({ ...seat, same: true, running_model: 'claude-opus-5-5', model_differs: false }, a, true), null);
   const history: SquadPage['history'] = [
     { id: 3, at: '', actor: 'ahmed', version: 3, via: 'page', squad: b },
     { id: 2, at: '', actor: 'ahmed', version: 2, via: 'cli', squad: a },
@@ -210,6 +214,9 @@ test('the form catches what squad_set refuses before it is sent', () => {
   assert.match(texts(codexMain), /Codex is not ready to run a seat yet/);
   const claudeName = squad(); claudeName.roles.builder!.fallback = [{ agent: 'codex', model: 'opus' }];
   assert.match(texts(claudeName), /Codex needs its own model name/);
+  assert.equal(agentLabel('pi'), 'Pi');
+  assert.equal(modelProblem('pi', 'anthropic/claude-sonnet-4-5'), null);
+  assert.match(modelProblem('pi', 'sonnet') ?? '', /Pi needs the provider and the model/);
   const mac = setCount(setCount(squad(), 'builder', 5, 'api'), 'reviewer', 3, 'api'); // 6 + 4 on the MacBook
   assert.match(texts(mac), /puts 10 seats on the MacBook; it takes 8/);
   const noReview = setCount(squad(), 'reviewer', 0, 'web');
@@ -229,8 +236,37 @@ test('the JS patterns match squad_set\'s POSIX ones on paths, slugs and model na
   for (const p of ['relative/path', '~/board', '/srv/my board', '/srv/a;b', '/srv/$HOME', '/srv/a|b', "/srv/it's", '/srv/(x)', '/srv/a*']) assert.equal(pathOk(p), false, p);
   assert.ok(RX.slug.test('mac-2') && !RX.slug.test('Mac') && !RX.slug.test('2mac') && !RX.slug.test('a'.repeat(33)));
   assert.ok(RX.opencode.test('anthropic/claude-opus-5-5') && !RX.opencode.test('claude-opus'));
+  assert.equal(modelProblem('opencode2', 'anthropic/claude-opus-5-5'), null);
+  assert.match(modelProblem('opencode2', 'opus') ?? '', /provider and the model/);
+  assert.equal(agentLabel('opencode2'), 'OpenCode 2');
   assert.ok(RX.codex.test('gpt-6.1-sol') && !RX.codex.test('GPT'));
   assert.ok(RX.repo.test('acme/widgets') && !RX.repo.test('acme'));
+});
+
+test('a model field that appended a second pick is caught and refused, never saved as two names (#4717)', () => {
+  const known = ['gemini-4-neon-high', 'gemini-4-neon-xhigh'];
+  const joined = 'gemini-4-neon-highgemini-4-neon-xhigh';
+  // the picker slip: the second choice was appended to the first, with no separator
+  assert.deepEqual(joinedModels(joined, known), ['gemini-4-neon-high', 'gemini-4-neon-xhigh']);
+  // the same name picked twice is a join too, as the server judges it (PR 123 review)
+  assert.deepEqual(joinedModels('gemini-4-neon-highgemini-4-neon-high', known), ['gemini-4-neon-high', 'gemini-4-neon-high']);
+  assert.match(modelProblem('agy', 'gemini-4-neon-highgemini-4-neon-high', known) ?? '', /two model names joined/);
+  // not a join: a known name itself, a new name, or nothing
+  assert.equal(joinedModels('gemini-4-neon-xhigh', known), null);
+  assert.equal(joinedModels('gemini-4-neon-low', known), null);
+  assert.equal(joinedModels('', known), null);
+  // the agy shape (letters, digits, . _ -) lets a doubled name through; the known names catch it and name both halves
+  assert.equal(modelProblem('agy', joined), null, 'the shape alone passes a doubled name');
+  assert.match(modelProblem('agy', joined, known) ?? '', /two model names joined/);
+  assert.equal(modelProblem('agy', 'gemini-4-neon-xhigh', known), null, 'a real name is still fine');
+  // the form blocks the save (the Save button is disabled while checkSquad reports a problem)
+  const bad = squad(); bad.roles.qa = { ...bad.roles.qa!, agent: 'agy', model: joined };
+  const withUsed = { ...opts, models_used: { agy: known } };
+  assert.match(checkSquad(bad, 'demo', withUsed).map((p) => p.text).join(' | '), /two model names joined/);
+  // the field no longer offers a native datalist, which is where the second pick was appended
+  const card = readFileSync(join(root, 'web', 'src', 'components', 'settings', 'RoleCard.tsx'), 'utf8');
+  assert.doesNotMatch(card, /<datalist/, 'the model field must not use a native datalist (#4717)');
+  assert.doesNotMatch(card, /list=\{`models-/, 'nothing links a model input to a datalist (#4717)');
 });
 
 // the PR 71 review's minors

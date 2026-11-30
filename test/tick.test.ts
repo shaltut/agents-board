@@ -4,7 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { writeFileSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
+import { BASH } from './bash.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -27,11 +28,7 @@ function fakeGh(prs: Record<string, any> | null, fail?: string) {
 }
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'orch@test', HERDR_PANE_ID: '', ...fakeGh({}), ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'orch@test', ...fakeGh({}), ...env });
 }
 
 const ago = (sql: any, where: any, interval: string) => sql`update cb.events set at = now() - ${interval}::interval where ${where}`;
@@ -326,6 +323,86 @@ test('tick: board vs GitHub uses only the task\'s current links.pr, never PR num
   assert.doesNotMatch(r.out, /BOARD VS GITHUB/);
 });
 
+test('#5127: an intentional closed PR is quiet only on a done card with the matching pr_closed link', async () => {
+  const sql = await db();
+  const prs: Record<string, any> = {};
+  for (const [i, marker] of [URL + '20', URL + '21', 'true', null].entries()) {
+    const id = String(i + 1), pr = URL + (20 + i);
+    prs[20 + i] = { state: 'CLOSED', headRefOid: '1'.repeat(40), mergeable: 'UNKNOWN' };
+    await sql`select cb.task_add(project => 'demo', title => 'completed change', status => 'in_progress', actor => 'orch@test')`;
+    // Exercise the existing CLI: a lead can record the decision while closing the card, or with cb edit later.
+    const args = ['done', id, 'closed on purpose', '--pr', pr, ...(marker && i !== 1 ? ['--link', 'pr_closed=' + marker] : [])];
+    const r = cb(args);
+    assert.equal(r.code, 0, r.err);
+    if (i === 1) assert.equal(cb(['edit', id, '--link', 'pr_closed=' + marker]).code, 0);
+  }
+  // The first two are deliberate closures (a supersede and an owner decision use the same marker).
+  // Text alone and a boolean-shaped marker do not dismiss a real mismatch.
+  const r = cb(['tick', 'demo', '--json'], fakeGh(prs));
+  assert.equal(r.code, 0, r.err);
+  const drift = JSON.parse(r.out).items.filter((x: any) => x.section === 'github');
+  assert.deepEqual(drift.map((x: any) => x.text), [
+    '#3 done but PR #22 closed unmerged', '#4 done but PR #23 closed unmerged',
+  ]);
+
+  // The old disposition never follows a card to another PR, even one with the same number in another repo.
+  assert.equal(cb(['edit', '1', '--pr', 'https://github.com/acme/other/pull/20']).code, 0);
+  const next = cb(['tick', 'demo'], fakeGh(prs));
+  assert.equal(next.code, 0, next.err);
+  assert.match(next.out, /#1 done but PR #20 closed unmerged/);
+});
+
+test('#5127: a matching pr_part marks a partial merge without hiding other PR drift', async () => {
+  const sql = await db();
+  const rows = [
+    { status: 'backlog', state: 'MERGED', marker: 'pr_part', value: URL + '30' },
+    { status: 'in_progress', state: 'MERGED', marker: 'pr_part', value: URL + '31' },
+    { status: 'backlog', state: 'MERGED', marker: 'pr_part', value: URL + '99' },
+    { status: 'in_progress', state: 'MERGED', marker: 'pr_closed', value: URL + '33' },
+    { status: 'in_progress', state: 'CLOSED', marker: 'pr_part', value: URL + '34' },
+    { status: 'done', state: 'CLOSED', marker: 'pr_part', value: URL + '35' },
+    { status: 'cancelled', state: 'OPEN', marker: 'pr_closed', value: URL + '36' },
+    { status: 'in_progress', state: 'MERGED', marker: 'pr_part', value: 'true' },
+  ];
+  const prs: Record<string, any> = {};
+  for (const [i, row] of rows.entries()) {
+    const pr = URL + (30 + i);
+    prs[30 + i] = { state: row.state, headRefOid: '2'.repeat(40), mergeable: 'MERGEABLE' };
+    await sql`select cb.task_add(project => 'demo', title => 'change with several parts', status => ${row.status},
+      links => ${sql.json({ pr, [row.marker]: row.value })}, actor => 'orch@test')`;
+  }
+  const r = cb(['tick', 'demo', '--json'], fakeGh(prs));
+  assert.equal(r.code, 0, r.err);
+  const drift = JSON.parse(r.out).items.filter((x: any) => x.section === 'github');
+  assert.deepEqual(drift.map((x: any) => x.text), [
+    '#3 backlog but PR #32 merged', '#4 in_progress but PR #33 merged',
+    '#5 in_progress but PR #34 closed unmerged', '#6 done but PR #35 closed unmerged',
+    '#7 cancelled but PR #36 open', '#8 in_progress but PR #37 merged',
+  ]);
+  assert.deepEqual(drift.map((x: any) => x.cmd), [
+    "cb done 3 'PR #32 merged'", "cb done 4 'PR #33 merged'",
+    "cb move 5 cancelled 'PR #34 closed unmerged'", "cb move 6 next 'PR #35 closed unmerged'",
+    'gh pr close 36 -R acme/app', "cb done 8 'PR #37 merged'",
+  ]);
+});
+
+test('#5127: real mismatches show the PR-specific command to record an intentional close or partial merge', async () => {
+  const sql = await db();
+  await sql`select cb.task_add(project => 'demo', title => 'completed change', status => 'done',
+    links => ${sql.json({ pr: URL + '40' })}, actor => 'orch@test')`;
+  await sql`select cb.task_add(project => 'demo', title => 'unfinished change', status => 'backlog',
+    links => ${sql.json({ pr: URL + '41' })}, actor => 'orch@test')`;
+  const r = cb(['tick', 'demo'], fakeGh({
+    40: { state: 'CLOSED', headRefOid: '3'.repeat(40), mergeable: 'UNKNOWN' },
+    41: { state: 'MERGED', headRefOid: '4'.repeat(40), mergeable: 'UNKNOWN' },
+  }));
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /#1 done but PR #40 closed unmerged → cb move 1 next/);
+  assert.match(r.out, /closed on purpose\? cb edit 1 --link pr_closed=https:\/\/github\.com\/acme\/app\/pull\/40/);
+  assert.match(r.out, /#2 backlog but PR #41 merged → cb done 2/);
+  assert.match(r.out, /only one part merged\? cb edit 2 --link pr_part=https:\/\/github\.com\/acme\/app\/pull\/41/);
+});
+
 test('tick: GitHub results are cached for 5 minutes', async () => {
   const sql = await db();
   await seedReviews(sql);
@@ -423,6 +500,16 @@ test('prRef: an Azure DevOps link is never looked up on GitHub, even with GITHUB
     assert.deepEqual(prRef('https://github.com/acme/app/pull/9', 'zed'), { repo: 'acme/app', n: '9' });
     assert.deepEqual(prRef('#15', 'zed'), { repo: 'o/r', n: '15' });
     assert.deepEqual(prRef('15/', 'zed'), { repo: 'o/r', n: '15' });
+    // #3778: Azure DevOps links as a browser shows them: a trailing slash, a %20 project name, a tab's query
+    for (const link of ['https://dev.azure.com/o/p/_git/r/pullrequest/7/', 'https://dev.azure.com/o/my%20project/_git/r/pullrequest/7',
+      'https://dev.azure.com/o/p/_git/r/pullrequest/7?_a=files']) assert.equal(prRef(link, 'zed'), null, link);
+    // only a link that is GitHub's from its start: not another site's path, a longer host name or a number with a tail
+    for (const link of ['https://evil.example/github.com/o/r/pull/9', 'https://notgithub.com/o/r/pull/9', 'https://evil.example/?u=https://github.com/o/r/pull/9',
+      'https://github.com.evil.example/o/r/pull/9', 'https://github.com/o/r/pull/9abc']) assert.equal(prRef(link, 'zed'), null, link);
+    for (const link of ['https://github.com/acme/app/pull/9/files', 'https://github.com/acme/app/pull/9#issuecomment-1', 'https://github.com/acme/app/pull/9?w=1',
+      'http://www.github.com/acme/app/pull/9', 'github.com/acme/app/pull/9', ' https://github.com/acme/app/pull/9 ']) assert.deepEqual(prRef(link, 'zed'), { repo: 'acme/app', n: '9' }, link);
+    // spaces round a bare number are not part of it
+    for (const link of ['  15 ', ' #15\n']) assert.deepEqual(prRef(link, 'zed'), { repo: 'o/r', n: '15' }, JSON.stringify(link));
   } finally {
     if (had === undefined) delete process.env.GITHUB_REPO_ZED; else process.env.GITHUB_REPO_ZED = had;
   }
@@ -450,7 +537,7 @@ test('tick: hostile titles, actors and PR links print as inert commands in bash 
   ];
   for (const [sh, flags, script] of shells) {
     const cwd = mkdtempSync(join(dir, `${sh}-`));
-    const run = spawnSync(sh, [...flags, script], { cwd, encoding: 'utf8' });
+    const run = spawnSync(sh === 'bash' ? BASH : sh, [...flags, script], { cwd, encoding: 'utf8' });
     if (run.error) continue; // shell not installed here
     assert.equal(run.status, 0, `${sh}: ${run.stderr}`);
     assert.deepEqual(readdirSync(cwd), [], `${sh} ran something:\n${cmds.join('\n')}`);

@@ -5,15 +5,17 @@ import { createHash, randomBytes } from 'node:crypto';
 import { getAdapter, isAgentKind, mcpGateOk, type AgentKind } from './agents/index.ts';
 import type { AgentAdapter, LaunchSpec } from './agents/types.ts';
 import { homeTrust, type TrustCheck } from './squad-trust.ts';
+import { EFFORTS } from './agents/effort.ts';
 
 // machine.repo: the one repo's folder of a squad without repos; with repos each repo lists its own paths (#3703)
 // machine.workspace: the herdr workspace (its label) new sessions open in; none: herdr's focused one (#3719)
 type Machine = { herdr: string | null; repo?: string; board: string; workspace?: string };
-// #4002: a role's agent (absent: claude, never stored), its ranked fallback, and per-seat overrides of either. A seat's
-// key is Want.seatKey. Nothing switches to a fallback yet: it rides on the launch for the agent switch to come.
-type Fallback = { agent: AgentKind; model: string }[];
-export type SeatOverride = { agent?: AgentKind; model?: string; fallback?: Fallback };
-type Role = { count?: number | Record<string, number>; model: string; machine: string; agent?: AgentKind; fallback?: Fallback; seats?: Record<string, SeatOverride> };
+// #4002: a role's agent (absent: claude, never stored), its ranked fallback, and per-seat overrides of either; #4763: an
+// effort on each (absent: the agent's own default). A seat's
+// key is Want.seatKey. The supervisor moves a quota-stopped seat down its fallback where automatic backup is on (#4787).
+type Fallback = { agent: AgentKind; model: string; effort?: string }[];
+export type SeatOverride = { agent?: AgentKind; model?: string; effort?: string; fallback?: Fallback };
+type Role = { count?: number | Record<string, number>; model: string; machine: string; agent?: AgentKind; effort?: string; fallback?: Fallback; seats?: Record<string, SeatOverride> };
 type Repo = { home: boolean; paths: Record<string, string> };
 // protected (#3746): branch names or * globs; each session's pane gets CB_PROTECTED_BRANCHES, read by the push hook
 export type Squad = { machines: Record<string, Machine>; roles: Record<string, Role>; repos?: Record<string, Repo>;
@@ -24,7 +26,7 @@ export type Want = { name: string; role: string; area?: string; repo: string; se
 // env: set in the session's pane (herdr --env), so the agent and its hooks inherit it: always CB_ROLE and CB_AGENT,
 // CB_MCP_GATE_OK for another agent than claude when it is set where the launch is planned (gateEnv), and
 // CB_PROTECTED_BRANCHES when the squad has a list. board: the board checkout on the machine (the adapter's kit path)
-export type Launch = { name: string; role: string; area?: string; repo: string; seatKey: string; agent: AgentKind; model: string; fallback?: Fallback;
+export type Launch = { name: string; role: string; area?: string; repo: string; seatKey: string; agent: AgentKind; model: string; effort?: string; fallback?: Fallback;
   machine: string; herdr: string | null; board: string; cwd: string; settings: string; prompt: string; workspace?: string; env: Record<string, string> };
 
 const LETTER: Record<string, string> = { architect: 'A', builder: 'B', reviewer: 'R', qa: 'Q', investigator: 'I' };
@@ -96,11 +98,14 @@ export function wantList(project: string, squad: Squad): Want[] {
   return want;
 }
 
-/** A seat's agent, model and fallback: the seat's own override the role's; a seat's fallback, when it has one, replaces
- *  the role's (as cb._expected_model reads them). No agent anywhere: claude. */
-export function seatSpec(squad: Squad, w: Want): { agent: AgentKind; model: string; fallback?: Fallback } {
+/** A seat's agent, model, effort and fallback: the seat's own override the role's; a seat's fallback, when it has one,
+ *  replaces the role's (as cb._expected_model reads them). No agent anywhere: claude. The role's effort goes only to a
+ *  seat on the role's agent: the levels differ by agent. */
+export function seatSpec(squad: Squad, w: Want): { agent: AgentKind; model: string; effort?: string; fallback?: Fallback } {
   const role = squad.roles[w.role]!, seat = role.seats?.[w.seatKey], fallback = seat?.fallback ?? role.fallback;
-  return { agent: seat?.agent ?? role.agent ?? 'claude', model: seat?.model ?? role.model, ...(fallback ? { fallback } : {}) };
+  const agent = seat?.agent ?? role.agent ?? 'claude';
+  const effort = seat?.effort ?? (agent === (role.agent ?? 'claude') ? role.effort : undefined);
+  return { agent, model: seat?.model ?? role.model, ...(effort ? { effort } : {}), ...(fallback ? { fallback } : {}) };
 }
 /** How a launch names what it runs: a Claude seat its model, as always; another agent agent/model. */
 export const runsOn = (l: { agent: string; model: string }) => (l.agent === 'claude' ? l.model : `${l.agent}/${l.model}`);
@@ -128,19 +133,20 @@ export const opencodePort = (name: string) => 41000 + (parseInt(createHash('sha2
 
 // env: where CB_MCP_GATE_OK is read (gateEnv); squad up and the supervisor pass none, so it is this machine's
 export function launchFor(project: string, squad: Squad, w: Want, first: 'next' | 'resume' = 'next', env: NodeJS.ProcessEnv = process.env): Launch {
-  const machine = w.name.split('@')[1], mc = squad.machines[machine], repos = reposOf(squad), { agent, model, fallback } = seatSpec(squad, w);
+  const machine = w.name.split('@')[1], mc = squad.machines[machine], repos = reposOf(squad), { agent, model, effort, fallback } = seatSpec(squad, w);
   // with repos: the session names its repo, and the architect and qa (who read across repos) get every repo's folder
   const across = squad.repos && (w.role === 'architect' || w.role === 'qa')
     ? `. Repos: ${Object.entries(repos).filter(([, r]) => r.paths[machine]).map(([k, r]) => `${k} ${r.paths[machine]}`).join(', ')}` : '';
   return {
-    ...w, agent, model, ...(fallback ? { fallback } : {}), machine, herdr: mc.herdr, board: mc.board, cwd: repos[w.repo]?.paths[machine] ?? '',
+    ...w, agent, model, ...(effort ? { effort } : {}), ...(fallback ? { fallback } : {}), machine, herdr: mc.herdr, board: mc.board, cwd: repos[w.repo]?.paths[machine] ?? '',
     ...(mc.workspace ? { workspace: mc.workspace } : {}),
     // CB_PROTECTED_BRANCHES last: the pane-making call ends with it, as before #4002
-    env: { CB_ROLE: w.role, CB_AGENT: agent, ...gateEnv(agent, env), ...(agent === 'opencode' ? { CB_OPENCODE_PORT: String(opencodePort(w.name)) } : {}),
+    env: { CB_ROLE: w.role, CB_AGENT: agent, ...gateEnv(agent, env), ...(agent === 'opencode' || agent === 'opencode2' ? { CB_OPENCODE_PORT: String(opencodePort(w.name)) } : {}),
       ...(squad.protected?.length ? { CB_PROTECTED_BRANCHES: squad.protected.join(',') } : {}) },
     settings: `${mc.board.replace(/[\/]+$/, '')}/kit/permissions/${w.role}.json`,
-    // --agent only for another agent than claude: a Claude seat's cb iam stays the 8-argument call (cli/iam-args.ts)
-    prompt: `cb iam ${w.name} ${project} --role ${w.role}${w.area ? ` --area ${w.area}` : ''} --model ${model}${squad.repos ? ` --repo ${w.repo}` : ''}${agent !== 'claude' ? ` --agent ${agent}` : ''}, then cb role ${w.role}, then cb ${first}${across}`,
+    // --agent only for another agent than claude: a Claude seat's cb iam stays the 8-argument call (cli/iam-args.ts).
+    // --effort (#4766) always for an agent that takes one, 'default' included: a seat that says nothing is never judged
+    prompt: `cb iam ${w.name} ${project} --role ${w.role}${w.area ? ` --area ${w.area}` : ''} --model ${model}${EFFORTS[agent]?.length ? ` --effort ${effort ?? 'default'}` : ''}${squad.repos ? ` --repo ${w.repo}` : ''}${agent !== 'claude' ? ` --agent ${agent}` : ''}, then cb role ${w.role}, then cb ${first}${across}`,
   };
 }
 
@@ -244,8 +250,10 @@ function cleanLine(line: string): string {
     if (!/[A-Za-z0-9]/.test(core)) { push('…'); continue; }
     if (open) {
       if (LINKING.has(core.toLowerCase())) { push(cleanToken(lead, core, trail)); continue; }
-      open = false;
-      push(OUTCOME.test(core) ? cleanToken(lead, core, trail) : '…');
+      const outcome = OUTCOME.test(core);
+      // #4679: a scheme or another secret word cut here (Authorization: Bearer x) is not the value: the next one is
+      open = !outcome && (secretWord(core) || /^basic$/i.test(core));
+      push(outcome ? cleanToken(lead, core, trail) : '…');
       continue;
     }
     push(cleanToken(lead, core, trail));
@@ -270,16 +278,32 @@ const BUSY_TRIES = 6, BUSY_WAIT_MS = 2000;
 
 // #4687: a TUI can drop a paste that comes the moment herdr agent start returns (OpenCode 1.19.4 did: its input box
 // stayed empty, the seat never ran cb iam). So the first prompt waits until the agent starts working; herdr says
-// agent_prompt_stalled when it does not within 5 s. A stall is not proof the text was lost (the status can lag), so the
-// visible screen is read first: the prompt is sent once more only when that read worked and the prompt's start is not on
-// it. A second prompt that lands would have cb next take a second card (PR 117 B1), so anything less certain (a read that
-// fails or comes back empty, herdr's own timeout, which counts the submit time over a slow --machine relay) sends nothing
-// more: the line asks a person to check the pane. Every agent kind.
-const PROMPT_WAIT = ['--wait', '--until', 'working', '--until', 'blocked', '--timeout', '20000'];
+// agent_prompt_stalled when it does not within 5 s. A stall is not proof the text was lost (the status can lag, or the
+// text sits in the input box with its Enter not taken), so herdr's status and the visible screen are read first: the
+// text is sent once more only when that read worked and the prompt is not on it. A second prompt that lands would have
+// cb next take a second card (PR 117 B1), and one typed after a first still in the box goes as one joined message
+// (#4716), so a prompt on the screen gets Enter alone. Enter also answers a dialog: it goes only to an agent herdr shows
+// idle or done. Anything less certain (a read that fails or comes back empty, herdr's own timeout, which counts the
+// submit time over a slow --machine relay) sends nothing more: the line asks a person to check the pane. Every agent kind.
+const UNTIL_STARTED = ['--until', 'working', '--until', 'blocked', '--timeout', '20000'];
+const PROMPT_WAIT = ['--wait', ...UNTIL_STARTED];
 const PROMPT_RETRY_MS = 3000;
 const STALLED = /agent_prompt_stalled/i;
 const TIMED_OUT = /\btimeout\b|timed out/i;
-const squash = (t: string) => t.replace(/\s+/g, '');
+// without spaces, line ends and the box borders and bars a TUI draws (U+2500-U+259F)
+const flat = (t: string) => t.replace(/[\s\u2500-\u259f]+/g, '');
+/** The prompt's start or end is on the screen (an input box shows only the end of a long line when it scrolls). Each
+ *  row loses its prompt mark and ASCII border first, so a wrapped line reads as one. */
+function promptOnScreen(screen: string, text: string): boolean {
+  const shown = screen.split('\n').map((row) => flat(row).replace(/^[|>›❯]+/, '').replace(/\|$/, '')).join('');
+  const want = flat(text);
+  return shown.includes(want.slice(0, 24)) || shown.includes(want.slice(-24));
+}
+// #4895: the longest one seat's start takes by the timeouts in this file and its caller's, every herdr call at its own:
+// the supervisor's check that the seat is not running (30 s); workspace list, create, prestart's process-info and run
+// (180 s each, realRun's) and its wait (40 s); the agent start (180 s) after busy refusals' pauses (2 x 5 x 2 s); then
+// the longer end, a failed start's pane read and close (10 + 180 s), over a stalled first prompt (93 s). A test pins it
+export const START_MAX_MS = (30 + 4 * 180 + 40 + 180 + 20 + 190) * 1000;
 /** 'ok' once the agent took the prompt; 'unconfirmed' when that is not known (a person checks the pane). Other herdr
  *  errors throw (the prompt was not sent). */
 function sendFirstPrompt(l: Launch, text: string, pane: string, run: Runner, pause: (ms: number) => void): 'ok' | 'unconfirmed' {
@@ -294,16 +318,22 @@ function sendFirstPrompt(l: Launch, text: string, pane: string, run: Runner, pau
   const first = send();
   if (first !== 'stalled') return first;
   pause(PROMPT_RETRY_MS);
-  // S1: the visible screen (a TUI's own rows), not the last lines of scrollback; a long line wraps, so the start of the
-  // prompt is compared without any spaces or line ends
+  let status = '';
+  try { status = String(find(herdrJson(run, l.herdr, ['agent', 'get', herdrName(l.name)], 10_000), 'agent_status') ?? ''); } catch { /* unknown */ }
+  if (status === 'working') return 'ok';
+  if (status === 'blocked') return 'unconfirmed'; // a dialog, or a question about the prompt: a person looks
+  // S1: the visible screen (a TUI's own rows), not the last lines of scrollback
   let screen = '';
   try {
     const r = run(l.herdr, ['pane', 'read', pane, '--source', 'visible', '--format', 'text'], 10_000);
     if (r.status === 0) screen = String(r.stdout ?? '').replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
   } catch { /* unread: unknown */ }
   if (!screen.trim()) return 'unconfirmed';
-  if (squash(screen).includes(squash(text).slice(0, 24))) return 'ok';
-  return send() === 'ok' ? 'ok' : 'unconfirmed';
+  if (!promptOnScreen(screen, text)) return send() === 'ok' ? 'ok' : 'unconfirmed';
+  if (status !== 'idle' && status !== 'done') return 'unconfirmed';
+  // on an empty box (the prompt had landed) Enter does nothing
+  if (run(l.herdr, ['agent', 'send-keys', herdrName(l.name), 'enter'], 10_000).status !== 0) return 'unconfirmed';
+  return run(l.herdr, ['agent', 'wait', herdrName(l.name), ...UNTIL_STARTED], 30_000).status === 0 ? 'ok' : 'unconfirmed';
 }
 const sleep = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
 
@@ -313,7 +343,7 @@ const sleep = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffe
 export type AdapterGate = { installed?: ReadonlySet<AgentKind>; env?: NodeJS.ProcessEnv };
 export function launchSpec(l: Launch, gate: AdapterGate = {}): { adapter: AgentAdapter; spec: LaunchSpec } {
   const adapter = getAdapter(l.agent, gate);
-  return { adapter, spec: adapter.buildLaunch({ name: l.name, role: l.role, area: l.area, repo: l.repo, agent: l.agent, model: l.model, board: l.board, cwd: l.cwd, env: l.env }) };
+  return { adapter, spec: adapter.buildLaunch({ name: l.name, role: l.role, area: l.area, repo: l.repo, agent: l.agent, model: l.model, effort: l.effort, board: l.board, cwd: l.cwd, env: l.env }) };
 }
 
 const PRESTART_WORD = /^[A-Za-z0-9._:][A-Za-z0-9._:-]{0,63}$/; // never a leading -: pwsh would read it as a parameter name
@@ -467,7 +497,8 @@ export async function squadUp(project: string, dryRun: boolean, callFn: (fn: str
     if (plan.heldBy[n]) lines.push(`skip ${n}: lead name held by project ${plan.heldBy[n]}`);
     else if (!herdrOnly.has(n)) lines.push(`skip ${n}: live`);
   }
-  for (const l of plan.herdrOnly) lines.push(`skip ${l.name}: running in herdr but not on the board (not bound?)`, `  ${promptCommand(l)}`);
+  for (const l of plan.herdrOnly) lines.push(`skip ${l.name}: running in herdr but not on the board (not bound?)`, `  ${promptCommand(l)}`,
+    `  if it was started by hand (no relay: cb sessions says "messages to it wait"), close its pane and run cb squad up ${project} again: seats start only through cb squad up`);
   for (const n of plan.refused) lines.push(`refused ${n}: the Mac already has ${MAC_CAP} live sessions`);
   const untrusted = new Map(toStart.map((l) => [l.name, trust?.(l, project) ?? null]));
   for (const l of toStart) {

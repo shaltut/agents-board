@@ -73,10 +73,13 @@ today `board.example.com` points at the PC's Cloudflare tunnel, and one hostname
 
 1. **DNS:** in Cloudflare (the `example.com` zone), replace the `board` record (today a CNAME to the tunnel) with an
    A record to vps2's public IP, set up like the other vps2 sites (`blog`, `uptime`: proxied, orange cloud; checked
-   2026-11-12). Leave `CB_BEHIND_CLOUDFLARE=0`: the board then counts failed sign-ins per Cloudflare edge address,
-   which is stricter (rarely, someone failing on your name through the same edge can lock it for 2 minutes) but
-   can't be bypassed. `1` is only safe if vps2's 80/443 accept Cloudflare's addresses alone; otherwise anyone reaching
-   vps2's IP directly could send a made-up `cf-connecting-ip` and get a fresh count on every try.
+   2026-11-12). With `CB_BEHIND_CLOUDFLARE=0` the board counts failed sign-ins per address the proxy hands it, meant to
+   be the Cloudflare edge's. **That holds only if the proxy does not take the client address from a header the client
+   sends:** NPM's stock config reads `X-Real-IP` on requests from Cloudflare, and then the limit can be dodged. Check it
+   with the steps in [maintain.md](maintain.md#cut-over-workers-off-the-database-3222-s7), "Before the day". When it
+   does hold, `0` is strict (rarely, someone failing on your name through the same edge can lock it for 2 minutes). `1`
+   is only safe if vps2's 80/443 accept Cloudflare's addresses alone; otherwise anyone reaching vps2's IP directly
+   could send a made-up `cf-connecting-ip` and get a fresh count on every try.
 2. **NPM's admin page** listens on the VPS's loopback: from the PC, `ssh -L 8181:127.0.0.1:81 vps2`, then open
    http://localhost:8181 and sign in (Ahmed's NPM account).
 3. **Hosts → Proxy Hosts → Add Proxy Host:**
@@ -84,6 +87,9 @@ today `board.example.com` points at the PC's Cloudflare tunnel, and one hostname
      Block Common Exploits. Websockets Support can stay off (live updates are server-sent events; the board tells
      nginx not to buffer them). No Access List, and don't put Authelia in front: the board has its own sign-in, and
      members' links must open without another login.
+   - Advanced, when the DNS record is proxied by Cloudflare: `real_ip_header CF-Connecting-IP;`. Without it, NPM's
+     stock config lets a client choose the address the board counts failed sign-ins under
+     ([why, and how to check](maintain.md#cut-over-workers-off-the-database-3222-s7), "Before the day").
    - SSL: Request a new Let's Encrypt certificate; Force SSL; HTTP/2.
 4. **Check** (from anywhere): `curl -s https://board.example.com/healthz` says `{"ok":true}`; the address shows the
    login page.
@@ -94,6 +100,11 @@ What NPM must do, and does by default (its `proxy.conf`): pass `Host`, set `X-Fo
 `X-Forwarded-For`. NPM sends `Host` without a port, so serve the board on 443 only: on any other port every sign-in
 and POST is refused as cross-site. NPM on vps2 also adds a strict Content-Security-Policy to every site; the board
 loads nothing from other origins, so it is unaffected (tested).
+
+The worker API is under `/w/` on the same address and needs two more things of a proxy: pass a request body of 16 MB
+(plain nginx stops at 1 MB: `client_max_body_size 16m;`), and don't buffer `/w/v1/events` (the board asks for that with
+`X-Accel-Buffering: no`). No sign-in of the proxy's own may sit in front of `/w/`: a worker has only its key. Neither
+was checked against NPM on vps2.
 
 **Without NPM** (another VPS): any reverse proxy that does the same (Caddy: `reverse_proxy 127.0.0.1:4747`), or the
 Cloudflare tunnel moved from the PC (copy `config.yml` and `<tunnel-id>.json` to `/etc/cloudflared/`, ingress
@@ -110,6 +121,10 @@ sudo crontab -e
 A dump a night in `/var/backups/claude-board`, 14 kept. Restoring: [maintain.md](maintain.md#restore).
 
 ## 7. Workers: point the sessions' cb at the VPS
+
+(The worker API and its keys, [maintain.md](maintain.md#worker-keys-3222), will replace this. The job runner and the
+seat relays can already work on it: [maintain.md](maintain.md#the-job-runner-on-the-worker-api-3222),
+[and](maintain.md#the-seat-relay-on-the-worker-api-3222).)
 
 Each machine whose Claude sessions use the board needs the database URL (Tailscale address, port 5434):
 
@@ -132,7 +147,7 @@ About 20 minutes of downtime for the sessions; they keep working and log "board 
 3 first (an empty board on the VPS is fine; it is replaced here). The dump carries client work to the VPS: Ahmed's
 call, made when he asked for the move.
 
-1. **Warn the sessions** (PC): `cb broadcast "The board moves to the VPS now: cb is unreachable for about 20 minutes. Keep working; register what you did after."`
+1. **Warn the sessions** (PC): `cb broadcast "The board moves to the VPS now: cb is unreachable for about 20 minutes. Keep working; register what you did after." --all`
 2. **Stop the PC's board server** (Ahmed's terminal, Ctrl+C). Nothing polls Telegram or GitHub now.
 3. **Copy the board, frozen** (PC, Git Bash, in the repo): `bash deploy/copy-to-vps.sh --final`. It refuses while the
    PC board still answers on :4747; makes the PC's database read-only and closes its connections (no session can write after the dump; Postgres keeps running),
@@ -163,7 +178,7 @@ call, made when he asked for the move.
 9. **Workers:** step 7. On the PC, don't start the old board again; if someone does, it serves pages but does not poll
    (the poller lock), and it shows the old, frozen database unless its `.env` points at the VPS.
 10. **Check:** sign in at the public URL as ahmed; Today shows the open questions; answer one and see the session get
-    it; `cb start` on the Mac; a member's link signs them in; `cb broadcast "The board is on the VPS. Restart your relay: cb relay --restart"`.
+    it; `cb start` on the Mac; a member's link signs them in; `cb broadcast "The board is on the VPS. Restart your relay: cb relay --restart" --all`.
 
 **Going back** (if the VPS fails during the move): stop the VPS board (`docker compose stop board`), start the PC's
 Postgres and board again (`pnpm start` in `C:\work\claude-board`), restore `.env`, point the `board` DNS record back at

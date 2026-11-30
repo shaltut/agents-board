@@ -2,7 +2,7 @@
 // event a job change sends. In the style of test/server.test.ts and test/settings.test.ts.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
 
 const { app, fanQueue } = await import('../server/main.ts');
@@ -73,6 +73,10 @@ test('managing the queue from the web is Ahmed\'s: another admin gets 403 before
   };
   assert.deepEqual(await save({ slots: 5, db_lanes: null, clear_slots: false, clear_lanes: true }), { slots_set: 5, lanes_set: null });
   assert.deepEqual(await save({ slots: null, db_lanes: null, clear_slots: true, clear_lanes: true }), { slots_set: null, lanes_set: null });
+  // #4943: the runner is still paused from the writes above, so "Run again" is refused in words; resumed, it queues
+  const paused = await web('/api/rpc/job_retry', { cookie: ahmed, body: { id: job.id } });
+  assert.match(await paused.text(), /no runner is live for demo/);
+  await web('/api/rpc/runner_set', { cookie: ahmed, body: { runner: 'pc', mode: 'on' } });
   const retry = await web('/api/rpc/job_retry', { cookie: ahmed, body: { id: job.id } });
   assert.equal(retry.status, 200, await retry.clone().text());
 });

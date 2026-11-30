@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { callFn } from '../server/rpc.ts';
+import { call } from './board.ts';
 import { dotenv } from '../server/db.ts';
 import { backWhy, reaskHint, flat } from './help.ts';
 
@@ -16,11 +16,19 @@ const cut = (s: any, n = 100) => { const v = String(s ?? '').replace(/\s+/g, ' '
 // PowerShell also reads ‘ ’ ‚ ‛ as single quotes; in bash '' just closes and reopens the quote.
 export const q = (s: any) => { const v = String(s); return /^\w[\w@.:/=-]*$/.test(v) ? v : `'${v.replace(/['‘’‚‛]/g, "''")}'`; };
 
+/** #4860: why messages to a seat wait (cb._unreachable's answer): what shows it, and the pane its name is still on. */
+export const noRelayWhy = (u: any) => [
+  u.exit ? `its relay left ${dur(u.exit_mins)} ago: ${flat(u.exit)}` : '', // #4942: what the relay said as it went
+  u.waiting ? `${u.waiting} message${u.waiting === 1 ? '' : 's'} waiting` : '',
+  u.wrote_mins === null ? '' : `wrote to the board ${dur(u.wrote_mins)} ago`,
+].filter(Boolean).join(', ') + (u.pane ? `; last bound to ${u.pane}@${u.machine} (relay last seen ${dur(u.relay_mins)} ago)` : '; never bound to a pane');
+export const NO_RELAY_FIX = 'if its agent was started by hand, first close the pane its agent runs in now (find it with herdr agent list; it is not the pane the board last had)';
+
 type Item = { section: string; who: string; text: string; cmd: string | null; detail?: string };
 type Pr = { state: string; head: string; mergeable: string; merge?: string };
 
 const SECTIONS: [string, string][] = [
-  ['asks', "AHMED'S ASKS, LATE"], ['answers', 'ANSWERS NOT ACTED ON'], ['questions', 'YOUR OPEN QUESTIONS'], ['ready', 'READY TO MERGE'],
+  ['asks', "AHMED'S ASKS, LATE"], ['answers', 'ANSWERS NOT ACTED ON'], ['questions', 'YOUR OPEN QUESTIONS'], ['no_relay', 'SEATS WITH NO RELAY'], ['ready', 'READY TO MERGE'],
   ['conditional', 'GO WITH CONDITIONS (check first)'], ['stuck', 'STUCK'],
   ['idle', 'IDLE'], ['github', 'BOARD VS GITHUB'], ['locks', 'LOCKS'], ['huddles', 'HUDDLES'],
 ];
@@ -34,8 +42,10 @@ const SHA = /^[0-9a-f]{40}$/;
  *  env or .env. Any other link is null: an Azure DevOps PR in any spelling, or another site's, is not a PR of that repo,
  *  and gh can't read it (#3746). */
 export function prRef(link: string, project: string) {
-  const u = /github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/.exec(link);
-  const bare = u ? undefined : /^#?(\d+)\/?$/.exec(link)?.[1];
+  const v = link.trim();
+  // GitHub's from the start: another site's path may spell github.com/ too
+  const u = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?=$|[/?#])/.exec(v);
+  const bare = u ? undefined : /^#?(\d+)\/?$/.exec(v)?.[1];
   if (!u && !bare) return null;
   const key = `GITHUB_REPO_${project.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
   const repo = u ? u[1] : process.env[key] || dotenv(key), n = u ? u[2] : bare;
@@ -89,7 +99,7 @@ function github(refs: { repo: string; n: string }[], ttl: (key: string) => numbe
 }
 
 export async function tick(project: string, actor: string) {
-  const b: any = await callFn('tick', { project, actor });
+  const b: any = await call('tick', { project, actor });
   const items: Item[] = [];
   const add = (section: string, who: string, text: string, cmd: string | null, detail?: string) => items.push({ section, who, text, cmd, ...(detail ? { detail } : {}) });
   const P = q(project);
@@ -109,6 +119,10 @@ export async function tick(project: string, actor: string) {
       add('questions', actor, `Q${x.id} sent back ${ago(s.at)}, ${s.by}: ${cut(backWhy(s.reason, s.note), 300)}`, reaskHint(x.id, s.reason), `asked: ${cut(x.body)}`);
     } else add('questions', x.for, `Q${x.id} open ${ago(x.created_at)}, ${x.for}: ${cut(x.body)}${x.no_options ? ' ⚠ no options' : ''}`,
       x.no_options ? `cb withdraw ${x.id}` : null, x.no_options ? 'then ask again with -o "Label (Recommended)=why" -o ...' : undefined);
+
+  // #4860. ?? []: a board older than this has no list
+  for (const u of b.no_relay ?? [])
+    add('no_relay', u.actor, `${u.actor} has no relay: ${noRelayWhy(u)}; ${NO_RELAY_FIX}`, `cb squad up ${q(u.project ?? project)}`);
 
   const prs = b.prs.map((t: any) => ({ ...t, ref: prRef(t.pr, project) }));
   const prKey = (t: any) => (t.ref ? `${t.ref.repo}#${t.ref.n}` : `?${t.pr}`);
@@ -195,14 +209,19 @@ export async function tick(project: string, actor: string) {
     const pr = stateOf(t);
     if (!pr) continue;
     const n = t.ref.n, open = !['done', 'cancelled'].includes(t.status);
+    // #5127: cb.tick binds these dispositions to the current links.pr. A partial merge leaves work on the card.
+    if (open && pr.state === 'MERGED' && t.pr_part) continue;
+    const partHint = `only one part merged? cb edit ${t.id} --link ${q(`pr_part=${t.pr}`)}`;
     // a staged card is never closed with cb done: at merge the lead passes it, at any other stage its holder's stage command moves it
     if (open && pr.state === 'MERGED' && t.stage) {
       if (t.stage === 'merge')
-        add('github', actor, `#${t.id} ${t.status} but PR #${n} merged`, SHA.test(pr.merge ?? '') ? `cb pass ${t.id} ${q(`PR #${n} merged`)} --commit ${pr.merge}` : t.finish);
-    } else if (open && pr.state === 'MERGED') add('github', actor, `#${t.id} ${t.status} but PR #${n} merged`, `cb done ${t.id} ${q(`PR #${n} merged`)}`);
+        add('github', actor, `#${t.id} ${t.status} but PR #${n} merged`, SHA.test(pr.merge ?? '') ? `cb pass ${t.id} ${q(`PR #${n} merged`)} --commit ${pr.merge}` : t.finish, partHint);
+    } else if (open && pr.state === 'MERGED') add('github', actor, `#${t.id} ${t.status} but PR #${n} merged`, `cb done ${t.id} ${q(`PR #${n} merged`)}`, partHint);
     else if (open && pr.state === 'CLOSED') add('github', actor, `#${t.id} ${t.status} but PR #${n} closed unmerged`, `cb move ${t.id} cancelled ${q(`PR #${n} closed unmerged`)}`);
     else if (t.status === 'cancelled' && pr.state === 'OPEN') add('github', actor, `#${t.id} cancelled but PR #${n} open`, `gh pr close ${n} ${R(t)}`);
-    else if (t.status === 'done' && !t.review && pr.state === 'CLOSED') add('github', actor, `#${t.id} done but PR #${n} closed unmerged`, `cb move ${t.id} next ${q(`PR #${n} closed unmerged`)}`);
+    else if (t.status === 'done' && !t.review && pr.state === 'CLOSED' && !t.pr_closed)
+      add('github', actor, `#${t.id} done but PR #${n} closed unmerged`, `cb move ${t.id} next ${q(`PR #${n} closed unmerged`)}`,
+        `closed on purpose? cb edit ${t.id} --link ${q(`pr_closed=${t.pr}`)}`);
   }
 
   // Locks: someone waiting, held over an hour, or a holder silent 30 minutes (no relay, no event: likely dead → --force)

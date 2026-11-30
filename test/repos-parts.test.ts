@@ -2,18 +2,16 @@
 // part per repo; the card's stage is its least advanced part's.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
-import { spawnSync } from 'node:child_process';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { postgres } from './helpers.ts';
+import { TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
 const session = () => { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; };
 
 function cb(args: string[], actor: string) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: actor, HERDR_PANE_ID: '', CB_MACHINE: 'pc', CLAUDE_CODE_MESSAGING_SOCKET: '' } });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: actor, CB_MACHINE: actor.split('@')[1] ?? 'pc', CLAUDE_CODE_MESSAGING_SOCKET: '' });
 }
 
 const ZED: any = {
@@ -327,6 +325,16 @@ test('a part passes build with an Azure DevOps pull request link; a link without
   assert.equal((await card(sql, id)).links['pr:api'], ADO);
 });
 
+test("a part's Azure DevOps link may end in a slash and name a project with %20; the browser's tab link is refused (#3778)", async () => {
+  const sql = await setup();
+  const id = await approved(sql);
+  await claim(sql, 'zed-B1@mac');
+  const ADO = 'https://dev.azure.com/org/my%20project/_git/api/pullrequest/12/';
+  await assert.rejects(() => pass(sql, id, 'zed-B1@mac', 'built', { pr: 'https://dev.azure.com/org/proj/_git/api/pullrequest/12?_a=files' }), /give the full pull request URL/);
+  assert.equal((await pass(sql, id, 'zed-B1@mac', 'built', { pr: ADO }))[0].r, 'build');
+  assert.equal((await card(sql, id)).links['pr:api'], ADO);
+});
+
 test('review is per part', async () => {
   const sql = await setup();
   const id = await atReview(sql);
@@ -593,7 +601,8 @@ test('one-repo card: its events and inbox are unchanged (pin)', async () => {
   const e1 = await top(sql);
   await fail(sql, id, 'R1@mac', 'no tests');
   r = await inbox(sql, 'p2', e1);
-  assert.deepEqual(strip(r.events), [{ task_id: id, kind: 'moved', summary: 'no tests', actor: 'R1@mac', title: 'c', status: 'next' }]);
+  // urgent (#3221): false, so the relay may hold it for its settle window
+  assert.deepEqual(strip(r.events), [{ task_id: id, kind: 'moved', summary: 'no tests', actor: 'R1@mac', title: 'c', status: 'next', urgent: false }]);
   assert.deepEqual(r.next_work, [{ id, title: 'c', priority: 'P2' }]);
   assert.deepEqual(r.messages, []);
   assert.equal((await sql`select count(*)::int n from cb.events where task_id = ${id} and kind = 'message'`)[0].n, 0);
@@ -643,4 +652,15 @@ test('a parts card at done keeps who built and reviewed each part', async () => 
   assert.deepEqual((await sql`select crew from cb.tasks where id = ${id}`)[0].crew, {
     design: 'zed-O1@pc', 'build:api': 'zed-B1@mac', 'review:api': 'zed-R1@mac',
     'build:dashboard': 'zed-dashboard-B1@mac', 'review:dashboard': 'zed-dashboard-R1@mac' });
+});
+
+// #4679: a part sent back moves the card too, and that move keeps a for: label
+test('a part sent back by its reviewer keeps the card\'s for: label', async () => {
+  const sql = await setup();
+  const id = await atReview(sql);
+  await claim(sql, 'zed-R1@mac');
+  await sql`update cb.tasks set labels = '{for:claude}' where id = ${id}`;
+  await fail(sql, id, 'zed-R1@mac', 'no test');
+  assert.equal((await card(sql, id)).stage, 'build');
+  assert.deepEqual((await sql`select labels from cb.tasks where id = ${id}`)[0].labels, ['for:claude']);
 });

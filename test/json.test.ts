@@ -1,11 +1,12 @@
 // #4513: --json on every command prints one JSON value; writes give an object naming what changed. The text is unchanged.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { postgres } from './helpers.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freshDb, onProject, TEST_URL } from './helpers.ts';
+import { onProject, TEST_URL } from './helpers.ts';
+import { freshDb, machineFor, runCb } from './cb-run.ts';
 import { help, OVERVIEW_TEXT } from '../cli/help.ts';
 
 const clients: any[] = [];
@@ -13,12 +14,7 @@ after(() => Promise.all(clients.map((c) => c.end())));
 async function db() { const s = await freshDb(); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CB_AGENT: '',
-      CLAUDE_CODE_MESSAGING_SOCKET: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'W1@test', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'W1@test', 'mac'), CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 /** The command with --json: exit 0 and one JSON value on stdout. */
 function j(args: string[], env: Record<string, string> = {}) {
@@ -67,8 +63,8 @@ test('--json: broadcast, huddle open, asks add and page set give objects, not a 
   const bc = j(['broadcast', 'deploy at noon', '--project', 'demo'], as);
   const [cast] = await sql`select id from cb.events where kind = 'broadcast'`;
   assert.deepEqual(bc, { id: Number(cast.id), project: 'demo' });
-  assert.deepEqual({ ...j(['broadcast', 'hello'], as), id: 0 }, { id: 0, project: null });
-  assert.match(cb(['broadcast', 'text'], as).out, /^broadcast #\d+ sent to every session$/);
+  assert.deepEqual({ ...j(['broadcast', 'hello', '--all'], as), id: 0 }, { id: 0, project: null });
+  assert.match(cb(['broadcast', 'text', '--all'], as).out, /^broadcast #\d+ sent to every session$/);
   // huddle open / say / close
   assert.deepEqual(j(['huddle', 'open', 'Date parsing', 'W3@macbook', '-t', '1'], as), { id: 1, members: ['W3@macbook'], task: 1 });
   const say = j(['huddle', 'say', '1', 'partial dates?'], as);
@@ -132,4 +128,38 @@ test('cb help says exactly what --json gives: OUTPUT, the flag, cb help json, cb
   assert.match(page, /^  add +\{id, project, status, stage\}/m);
   assert.match(page, /^  mine +task rows, each with stage_words \(null when not staged\) and open: true .* or false\n +\(closed or moved off you in the last 24h\)$/m);
   assert.match(help('mine')!, /--json gives the task rows, each with stage_words \(.*\) and open: true \(yours to work on\) or false/);
+});
+
+// #4740: Ahmed: a broadcast must say on purpose whether it goes to one project or to every session
+test('cb broadcast needs one scope, --project <p> or --all, in the CLI and in SQL (#4740)', async () => {
+  const sql = await db();
+  await sql`select cb.task_add(project => 'demo', title => 'Dates')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'W2@macbook', 'demo')`;
+  const as = { CB_ACTOR: 'W2@macbook' };
+  const count = async () => Number((await sql`select count(*) as n from cb.events where kind = 'broadcast'`)[0].n);
+  for (const scope of [[], ['--project', 'demo', '--all'], ['--project', '']]) {
+    const r = cb(['broadcast', 'freeze', ...scope], as);
+    assert.equal(r.code, 1, `${scope.join(' ')}: ${r.out}`);
+    assert.match(r.err, /one scope: cb broadcast "<message>" --project <p> .* or --all/, scope.join(' '));
+  }
+  await assert.rejects(sql`select cb.broadcast('freeze', null, 'orch')`, /one scope/);
+  await assert.rejects(sql`select cb.broadcast('freeze', 'demo', 'orch', true)`, /one scope/);
+  assert.equal(await count(), 0, 'a refused broadcast is not recorded');
+  assert.match(cb(['broadcast', 'to all', '--all'], as).out, /^broadcast #\d+ sent to every session$/);
+  assert.match(cb(['broadcast', 'to demo', '--project', 'demo'], as).out, /^broadcast #\d+ sent to every demo session$/);
+  // the line a session reads names the scope
+  const brief = cb(['brief', 'demo'], as).out;
+  assert.match(brief, /W2@macbook to everyone: to all/);
+  assert.match(brief, /W2@macbook to demo: to demo/);
+});
+
+// the goal notices are broadcasts made in SQL: a goal over every project still reaches every session
+test('a goal with no project is still announced to every session (#4740)', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('demo')`;
+  const web = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-web' } }); clients.push(web);
+  await web`select cb.goal_create(title => 'Everywhere', actor => 'ahmed')`;
+  const [cast] = await sql`select project, summary from cb.events where kind = 'broadcast'`;
+  assert.equal(cast.project, null);
+  assert.match(cast.summary, /Everywhere/);
 });

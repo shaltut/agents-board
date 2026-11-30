@@ -1,20 +1,29 @@
 // The supervisor (#3601): `node cli/supervise.ts`, started with `cb supervise` in herdr tab `supervisor` on the PC.
 // Every 60 s one tick: per supervised project it starts, restores and closes squad sessions through herdr as planTick
-// says, then restarts the PC runner if it stopped beating. One supervisor anywhere: a Postgres advisory lock.
+// says; for every project with a squad that gets work it tells the lead of a seat stopped by its model's quota, and where
+// Ahmed turned automatic backup on it moves a seat still stopped at the next check to its squad's backup (#4787);
+// then it restarts the PC runner if it stopped beating. One supervisor anywhere: a lease on the board (lease.ts).
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, existsSync } from 'node:fs';
 import net from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { connect, machine } from '../server/db.ts';
+import { machine } from '../server/db.ts';
+import { call } from './board.ts';
+import { chooseTransport, type Transport } from './transport.ts';
 import { loadConfig } from './recipes.ts';
-import { classifyAgentGet, find, herdrJson, herdrName, launchSpec, promptCommand, realRun, runsOn, startOne, type Launch, type Runner } from './squad-up.ts';
-import { mayBeLeaving, pastSeatNames, planTick, type Leaving, type Session, type State, type TickPlan } from './supervise-plan.ts';
+import { classifyAgentGet, find, herdrJson, herdrName, launchSpec, promptCommand, realRun, runsOn, seatSpec, startOne, wantList, START_MAX_MS, type Launch, type Runner } from './squad-up.ts';
+import { mayBeLeaving, nextBackup, onBackups, pastSeatNames, planTick, quotaChecks, quotaWatched, windDownQuiet, type Leaving, type Session, type State, type TickPlan } from './supervise-plan.ts';
 import { getAdapter } from './agents/index.ts';
 import { DeadlineError, withDeadline } from './deadline.ts';
-import type { AgentAdapter, SeatHandle } from './agents/types.ts';
+import { fenced, keepAliveApart, supervisorBoard, supervisorLease } from './lease.ts';
+import type { AgentAdapter, QuotaSignal, SeatHandle } from './agents/types.ts';
 
-const TICK_MS = 20 * 60_000;
+export const TICK_MS = 20 * 60_000;
+// #4895: the lease is renewed only while the main thread speaks (each tick, each herdr call, so each step of a seat
+// start). Silent longer than the longest start, it is hung: the renewal stops and another supervisor can take over
+export const SILENT_MS = START_MAX_MS + 5 * 60_000;
 const MAC = 'macbook', STARTS_PER_TICK = 3, RUNNER_STALE = 3 * 60_000, RUNNER_RETRY = 10 * 60_000, HOUR = 3_600_000, CLOSE_WAIT = 60_000, POLL = 5_000,
   CLOSE_RETRY = 10 * 60_000;
 const BOARD = join(import.meta.dirname, '..'); // the board checkout on this PC: the runner tab's folder
@@ -24,29 +33,46 @@ const BOARD = join(import.meta.dirname, '..'); // the board checkout on this PC:
 // elsewhereToldAt: per project, when "its PC is another machine" was last said; runnerPane: the runner tab this run opened
 // leavingTold (#3770): per leaving seat, the reason last said in the log: said again only when it changes
 // restartTried (#4332): per seat, the setting this run closed it to restart on, or refused: planTick's restartTried
+// unreadTold (#4787): seats whose screen could not be checked for a quota stop: said again only after it could be
+// sighted (#4787): per seat, the pane where this check saw its CLI's limit message at the banner spot. Every tick starts
+// it empty, so only the check just before counts: a seat working, unreadable, showing anything else or not checked at all
+// (and a new supervisor) starts over. The board's quota note is said once and is no sighting
 export type Memory = { failedAt: Map<string, number>; blockedTold: Set<string>; launched: Set<string>; runnerToldAt: number; runnerStartedAt: number;
   closeSkipAt: Map<string, number>; elsewhereToldAt: Map<string, number>; leavingTold: Map<string, string>; restartTried: Map<string, string>;
-  runnerPane?: { pane: string; terminal?: string } };
+  unreadTold: Set<string>; sighted: Map<string, string>; actsOnTold?: string; runnerPane?: { pane: string; terminal?: string } };
 export type Deps = {
   sql: any; run: Runner; dryRun: boolean; now: number; memory: Memory; runnerConfig: string | null;
   probe: (host: string, port: number) => Promise<boolean>; sleep?: (ms: number) => Promise<void>; clock?: () => number;
   // #4261: aborted when the loop gives up on this tick (its deadline): checked before every step that acts
   signal?: AbortSignal;
 };
+// #4559: a project winding down closes at most this many seats a tick: each close waits up to a minute for herdr, and
+// the tick has a deadline
+const WIND_DOWN_CLOSES = 2;
+// #4787: at most this many seats move to a backup per project a tick; each also takes one of the tick's starts
+const SWITCHES = 2;
+// squad: the saved squad the switch was planned on; a squad saved since then stops it
+type Switch = { n: number; from: string; launch: Launch; squad: State['squad']; lead?: string };
 const msg = (e: unknown) => ((e as Error)?.message ?? String(e)).trim();
+const keyRefused = (e: unknown) => (e as any)?.code === 'CB_KEY_REFUSED';
 
-/** One tick. Returns the lines to print. Dry run: herdr is only read (agent list), the board is never written. */
+/** One tick. Returns the lines to print. Dry run: herdr is only read (the agent list, and the screens a quota check
+ *  reads), the board is never written. */
 export async function tick(d: Deps): Promise<string[]> {
   const { sql, run, dryRun, now, memory } = d;
   const out: string[] = [];
   const log = async (project: string | null, what: string, session: string, note?: string) => {
-    try { await sql`select cb.supervise_log(${project}, ${what}, ${session}, ${note ?? null})`; } catch (e) { out.push(`could not log ${what} ${session}: ${msg(e)}`); }
+    try { await call('supervise_log', { project, what, session, note: note ?? null }, sql); } catch (e) { if (keyRefused(e)) throw e; out.push(`could not log ${what} ${session}: ${msg(e)}`); }
   };
   const states: State[] = [];
-  for (const { slug } of await sql`select slug from cb.projects where squad ->> 'supervise' = 'true' order by slug`) {
+  const sightedBefore = memory.sighted;
+  memory.sighted = new Map();
+  for (const { slug } of await call('supervised_projects', {}, sql)) {
     try {
-      const s = (await sql`select cb.supervise_state(${slug}) as s`)[0].s as State;
-      if (!s.supervised) continue;
+      const s = await call('supervise_state', { project: slug }, sql) as State;
+      if (s.supervised_unstaged) s.supervised = true; // #4806
+      // #4787: every project that gets work is checked for quota stops; only a supervised or winding-down one is acted on
+      if (!s.supervised && !s.winding_down && !quotaWatched(s)) continue;
       // herdr null = the machine the supervisor runs on: a squad that puts it elsewhere is not this supervisor's
       const pc = Object.entries(s.squad.machines).find(([k, m]) => m.herdr === null && k.toLowerCase() !== machine())?.[0];
       if (pc === undefined) { states.push(s); continue; }
@@ -54,13 +80,14 @@ export async function tick(d: Deps): Promise<string[]> {
         memory.elsewhereToldAt.set(slug, now);
         out.push(`${slug}: skipped: its squad's own machine (herdr null) is ${pc}, this is ${machine()}`);
       }
-    } catch (e) { out.push(`${slug}: could not read its state: ${msg(e)}`); }
+    } catch (e) { if (keyRefused(e)) throw e; out.push(`${slug}: could not read its state: ${msg(e)}`); }
   }
 
-  // herdr: one agent list per herdr label (null = this PC) used by any supervised squad
+  // herdr: one agent list per herdr label (null = this PC) used by any of those squads
   const keysOf = new Map<string | null, Set<string>>();
   for (const s of states) for (const [k, m] of Object.entries(s.squad.machines)) (keysOf.get(m.herdr) ?? keysOf.set(m.herdr, new Set()).get(m.herdr)!).add(k);
   const herdrLive = new Set<string>(), herdrDown = new Set<string>(), mac = new Set<string>(), herdrStatus: Record<string, string> = {};
+  const herdrPane: Record<string, string> = {};
   let macAgents = 0;
   for (const [label, keys] of keysOf) {
     let agents: any;
@@ -72,13 +99,14 @@ export async function tick(d: Deps): Promise<string[]> {
     }
     for (const a of agents) if (typeof a?.name === 'string') {
       herdrLive.add(a.name); herdrStatus[a.name] = String(a.agent_status);
+      if (typeof a.pane_id === 'string') herdrPane[a.name] = a.pane_id;
       if (label === MAC) mac.add(a.name);
     }
     if (label === MAC) macAgents = agents.length;
   }
   // the Mac cap counts every live session there, any project (as cb squad up)
   const macKeys = new Set([MAC, ...(keysOf.get(MAC) ?? [])]);
-  for (const l of await sql`select actor, machine from cb.sessions where last_seen > now() - interval '90 seconds'`) {
+  for (const l of await call('sessions_live', {}, sql)) {
     if (macKeys.has(l.machine) || macKeys.has(String(l.actor).split('@')[1])) mac.add(herdrName(l.actor));
   }
   let macLive = Math.max(mac.size, macAgents), startsLeft = STARTS_PER_TICK;
@@ -94,24 +122,43 @@ export async function tick(d: Deps): Promise<string[]> {
   for (const state of states) {
     d.signal?.throwIfAborted();
     try {
-      const safeToClose = await safeToCloseOf(state, herdrStatus);
+      // before act: a start can take minutes. The switches it returns are carried out by act; tails carries the screens
+      // read so safeToCloseOf passes them to adapter.readStatus (#5008: a refused seat is not safe to close)
+      const tails = new Map<string, string>();
+      const switches = await quotaStops(d, state, { status: herdrStatus, pane: herdrPane, down: herdrDown }, sightedBefore, startsLeft, out, tails);
+      if (!state.supervised && !state.winding_down) continue; // nothing below is for a squad the supervisor does not run
+      const asRun = onBackups(state); // #4787: a seat on a backup is started, restored and restarted on it
+      const safeToClose = await safeToCloseOf(state, herdrStatus, tails);
       // #3770: the names earlier saved versions of the squad generated (cb.squad_set's 'squad updated' events, the last
       // 20), read only when a live or holding session is one the squad does not want now (events has no project index)
-      const pastSeats = mayBeLeaving(state, herdrLive) ? pastSeatNames(state.project, (await sql`select e.data -> 'squad' as squad from cb.events e
-        where e.project = ${state.project} and e.kind = 'updated' and e.summary = 'squad updated' order by e.id desc limit 20`).map((r: any) => r.squad)) : new Set<string>();
-      const plan = planTick({ state, herdrLive, herdrStatus, herdrDown, launched: memory.launched, macLive, startsLeft, failedAt: memory.failedAt, now, safeToClose, pastSeats,
+      const pastSeats = mayBeLeaving(state, herdrLive)
+        ? pastSeatNames(state.project, (await call('squad_history', { project: state.project }, sql)).map((r: any) => r.squad))
+        : new Set<string>();
+      startsLeft -= switches.length;
+      const plan = planTick({ state: asRun, herdrLive, herdrStatus, herdrDown, launched: memory.launched, macLive, startsLeft, failedAt: memory.failedAt, now, safeToClose, pastSeats,
         restartTried: memory.restartTried, startProblem });
+      // a seat being switched is closed and started by the switch alone
+      const moving = new Set(switches.map((x) => x.launch.name));
+      plan.close = plan.close.filter((n) => !moving.has(n));
+      plan.restart = plan.restart.filter((x) => !moving.has(x.launch.name));
+      plan.restore = plan.restore.filter((l) => !moving.has(l.name));
+      plan.start = plan.start.filter((l) => !moving.has(l.name));
       const launches = [...plan.restore, ...plan.start];
       startsLeft -= launches.length + plan.restart.length; // a restart's close frees its own Mac slot: macLive stays
       macLive += launches.filter((l) => l.herdr === MAC || l.machine === MAC).length;
-      await act(d, state, plan, out, log);
+      await act(d, asRun, plan, switches, out, log);
     } catch (e) {
+      if (keyRefused(e)) throw e;
       out.push(`${state.project}: tick failed: ${msg(e)}`);
     }
   }
-  const leads = [...new Set(states.map(leadOf).filter((x) => x !== undefined))];
+  // #4806: one supervisor serves every squad with supervise on: it names them at its first tick and when they change
+  const names = states.filter((s) => s.supervised || s.winding_down).map((s) => s.winding_down ? `${s.project} (winding down)` : s.project);
+  const actsOn = `acts on: ${names.join(', ') || 'no project (no squad has supervise on)'}`;
+  if (memory.actsOnTold !== actsOn) { memory.actsOnTold = actsOn; out.push(actsOn); }
+  const leads = [...new Set(states.filter((s) => s.supervised).map(leadOf).filter((x) => x !== undefined))]; // a project that gets no work is not told
   d.signal?.throwIfAborted();
-  try { await runnerCheck(d, out, log, leads); } catch (e) { out.push(`runner check failed: ${msg(e)}`); }
+  try { await runnerCheck(d, out, log, leads); } catch (e) { if (keyRefused(e)) throw e; out.push(`runner check failed: ${msg(e)}`); }
   return out;
 }
 
@@ -123,16 +170,106 @@ const seatOf = (state: State, actor: string, agent: AgentAdapter['kind'], pane: 
   herdr: state.squad.machines[actor.split('@')[1] ?? '']?.herdr ?? null });
 
 // Whether each session may be closed now, by its own agent's adapter (#4002). An agent with no adapter yet: never.
-async function safeToCloseOf(state: State, herdrStatus: Record<string, string>): Promise<Record<string, boolean>> {
+async function safeToCloseOf(state: State, herdrStatus: Record<string, string>, tails?: Map<string, string>): Promise<Record<string, boolean>> {
   const safe: Record<string, boolean> = {};
   for (const s of state.sessions) {
+    if (s.refused_told) { safe[s.actor] = false; continue; } // #5008: standing refusal stays unsafe even when a pane read fails
     const hn = herdrName(s.actor);
     try {
       const a = getAdapter(s.agent ?? 'claude');
-      safe[s.actor] = (await a.readStatus(seatOf(state, s.actor, a.kind, s.pane, s.machine), Object.hasOwn(herdrStatus, hn) ? { agent_status: herdrStatus[hn] } : null)).safeToClose;
+      safe[s.actor] = (await a.readStatus(seatOf(state, s.actor, a.kind, s.pane, s.machine), Object.hasOwn(herdrStatus, hn) ? { agent_status: herdrStatus[hn] } : null, tails?.get(s.actor))).safeToClose;
     } catch { safe[s.actor] = false; }
   }
   return safe;
+}
+// #4787: how much of a seat's screen is read (soft wraps joined), and how many of its last non-empty lines are judged:
+// a stopped CLI's message sits just above its input box and status lines; anything higher is the seat's own output
+const READ_LINES = 40, TAIL_LINES = 15;
+export const paneTail = (text: string) => text.split(/\r?\n/).filter((l) => l.trim()).slice(-TAIL_LINES).join('\n');
+
+/** #4787, #5008: reads the screen of each seat that is not working and asks its agent's adapter whether it is stuck on
+ *  a provider refusal (readStatus -> 'refused') or stopped by its quota (detectQuotaStop -> 'quota'; a rate limit the
+ *  CLI retries is no stop). Each stop is put on the board once, until the seat acts there again, binds anew or is
+ *  switched, and the lead is told; the digest and cb sessions carry it too. A provider refusal is never resent,
+ *  rephrased, switched or closed by the board: the lead moves any held card and restarts the seat fresh. Where
+ *  automatic backup is on (a supervised squad, never the lead), two checks in a row that see the quota banner in the
+ *  same pane, with the stop standing on the board (nothing done there in between), make a switch, at most SWITCHES and
+ *  no more than the tick has starts for; with no backup left that is said once instead. No pane text reaches the board. */
+async function quotaStops(d: Deps, state: State, herdr: { status: Record<string, string>; pane: Record<string, string>; down: Set<string> },
+  sightedBefore: Memory['sighted'], room: number, out: string[], tails?: Map<string, string>) {
+  const switches: Switch[] = [];
+  for (const s of quotaChecks(state, herdr.status, herdr.down)) {
+    d.signal?.throwIfAborted();
+    const m = state.squad.machines[s.actor.split('@')[1]!]?.herdr ?? null, hn = herdrName(s.actor), pane = herdr.pane[hn];
+    try {
+      const a = getAdapter(s.agent ?? 'claude');
+      if (!pane) throw new Error('herdr lists it with no pane');
+      const r = d.run(m, ['pane', 'read', pane, '--source', 'recent-unwrapped', '--lines', String(READ_LINES), '--format', 'text'], 15_000);
+      if (r.status !== 0) throw new Error((r.error?.message || r.stderr || 'herdr failed').trim().slice(0, 200));
+      const tail = paneTail(r.stdout ?? '');
+      tails?.set(s.actor, tail);
+      const seatHandle = seatOf(state, s.actor, a.kind, pane, s.machine);
+      const herdrAgent = { agent_status: herdr.status[hn] };
+      const status = await a.readStatus(seatHandle, herdrAgent, tail);
+      const stop: QuotaSignal | null = a.detectQuotaStop(seatHandle, herdrAgent, tail);
+      d.memory.unreadTold.delete(s.actor);
+      const lead = leadOf(state), isLead = s.role === 'lead' || s.actor === lead, toTell = isLead ? undefined : lead;
+      if (status.state === 'refused') {
+        if (s.refused_told) continue;
+        if (d.dryRun) { out.push(`would say ${s.actor} is stuck on a provider refusal`); continue; }
+        await call('supervise_log', { project: state.project, what: 'refused', session: s.actor, note: `herdr pane ${pane}` }, d.sql);
+        const where = `herdr pane ${pane}${m ? ` on ${m}` : ''}`;
+        out.push(`${s.actor} is stuck on a provider refusal (${where})${toTell ? '' : ': no other live lead to tell; it is on the board'}`);
+        if (!toTell) continue;
+        const cards = s.held_ids?.length
+          ? `It holds ${s.held_ids.map((id) => `#${id}`).join(', ')}.`
+          : s.holds ? `It holds ${s.holds} card(s).` : 'It holds no open cards.';
+        await tell(d, toTell, `supervisor: ${s.actor} is stuck on a provider refusal: ${where} shows that the provider refused a turn in this conversation (later turns are refused too). ${cards} Nothing was resent, rephrased, switched or closed: move any held card and restart the seat fresh.`, out);
+        continue;
+      }
+      if (stop?.kind !== 'quota') continue;
+      const want = wantList(state.project, state.squad).find((w) => w.name === s.actor);
+      // the seat that may be switched: the switch applies, and the words stand where the CLI prints its own limit message
+      // (a seat whose own output quotes them is only told of)
+      const applies = state.supervised && !!state.auto_backup && !isLead, banner = a.atQuotaBanner(tail);
+      const seat = applies && banner ? want : undefined;
+      if (banner) d.memory.sighted.set(s.actor, pane);
+      const next = seat ? nextBackup(state.project, state.squad, seat, s, startProblem) : null;
+      if (s.quota_told) {
+        if (!seat || sightedBefore.get(s.actor) !== pane) continue;
+        if (next) {
+          if (switches.length < Math.min(SWITCHES, room)) switches.push({ ...next, from: runsOn(s.backup ?? seatSpec(state.squad, seat)), lead: toTell, squad: state.squad });
+          continue;
+        }
+        if (s.no_backup_told) continue;
+      }
+      const what = s.quota_told ? 'no_backup' : 'quota';
+      const found = what === 'quota' ? 'looks stopped by its quota' : 'has no backup that can start';
+      if (d.dryRun) { out.push(`would say ${s.actor} ${found}`); continue; }
+      // on the board first: if that fails nothing is said, and the next tick tries again; if the tell fails, the board has it
+      await call('supervise_log', { project: state.project, what, session: s.actor, note: `herdr pane ${pane}` }, d.sql);
+      const where = `herdr pane ${pane}${m ? ` on ${m}` : ''}`;
+      out.push(`${s.actor} ${found} (${where})${toTell ? '' : ': no other live lead to tell; it is on the board'}`);
+      if (!toTell) continue;
+      if (what === 'no_backup') {
+        await tell(d, toTell, `supervisor: ${s.actor} is still stopped by its model's quota and has no backup that can start, so it is left as it is (${where}). It holds ${s.holds} card(s): restart it on another model or hand them over.`, out);
+        continue;
+      }
+      const backups = (want ? seatSpec(state.squad, want).fallback : undefined)?.map(runsOn).join(', ');
+      await tell(d, toTell, `supervisor: ${s.actor} looks stopped by its model's quota: ${where} shows the CLI's limit message. It holds ${s.holds} card(s).`
+        + (stop.retryAfterSec ? ` The CLI says to retry in about ${Math.ceil(stop.retryAfterSec / 60)} min.` : '')
+        + (backups ? ` Backups named for the seat: ${backups}.` : '')
+        + (applies && !banner ? " Automatic backup will not switch it: the words are not where the CLI prints its own limit message." : '')
+        + (next ? ` If the next check still sees it, with nothing done on the board in between, the supervisor switches it to ${runsOn(next.launch)}: it is closed and started there, and keeps its cards.`
+          : ' Nothing was switched or closed: check the pane, then restart it on another model or hand its cards over.'), out);
+    } catch (e) {
+      if (keyRefused(e)) throw e;
+      if (d.memory.unreadTold.has(s.actor)) continue;
+      d.memory.unreadTold.add(s.actor);
+      out.push(`cannot check ${s.actor} for a quota stop: ${msg(e)}`);
+    }
+  }
+  return switches;
 }
 // #4332: why this machine cannot start a launch, as startOne would refuse it before any pane; null when it can
 const startProblem = (l: Launch) => { try { launchSpec(l); return null; } catch (e) { return msg(e); } };
@@ -141,12 +278,13 @@ const shortWhy = (why: string) => why.split(/[:(]/)[0]!.trim().slice(0, 100);
 // the live session bound to the project in the lead role, whatever its name
 const leadOf = (s: State) => s.sessions.find((x) => x.role === 'lead' && x.live)?.actor;
 
-async function act(d: Deps, state: State, plan: TickPlan, out: string[], log: Log) {
+async function act(d: Deps, state: State, plan: TickPlan, switches: Switch[], out: string[], log: Log) {
   const { run, dryRun, now, memory } = d, project = state.project;
   const tabs: Record<string, { pane: string; panes: number }> = {};
+  // true: the agent started and has its first prompt
   const launch = async (what: 'restore' | 'start', l: Launch) => {
     const seen = classifyAgentGet(run(l.herdr, ['agent', 'get', herdrName(l.name)], 30_000));
-    if (seen !== 'absent') { out.push(`skip ${l.name}: ${seen === 'live' ? 'running in herdr' : `could not check herdr on ${l.machine}`}`); return; }
+    if (seen !== 'absent') { out.push(`skip ${l.name}: ${seen === 'live' ? 'running in herdr' : `could not check herdr on ${l.machine}`}`); return false; }
     const r = startOne(l, run, tabs);
     out.push(what === 'restore' ? r.line.replace(/^started /, 'restored ') : r.line);
     if (r.ok || r.pane) memory.launched.add(l.name); // the agent exists (up, on a dialog, or its prompt not sent)
@@ -162,7 +300,25 @@ async function act(d: Deps, state: State, plan: TickPlan, out: string[], log: Lo
     }
     // a restore is logged however it ended, so its 30-minute limit holds across failures and supervisor restarts
     if (!kind || what === 'restore') await log(project, what, l.name, kind ?? l.role);
+    return r.ok;
   };
+  // #4787 (Q3157): a seat still stopped by its quota moves to its backup: closed with its cards, which stay its own,
+  // then started under its name on the backup
+  for (const { n, from, launch: l, squad, lead } of switches) {
+    d.signal?.throwIfAborted();
+    const to = runsOn(l);
+    if (dryRun) { out.push(`would switch ${l.name} (${from} to ${to})`); continue; }
+    const c = await closeOne(d, state, l.name, log, squad);
+    out.push(c.line);
+    if (!c.gone) continue;
+    // on the board before the start: from here on the seat runs its backup, and a start that fails is restored on it
+    try { await call('seat_switch', { project, actor: l.name, n, planned: squad }, d.sql); }
+    catch (e) { if (keyRefused(e)) throw e; out.push(`closed ${l.name} but could not record its backup, so it was not started on it: ${msg(e)}`); continue; }
+    await log(project, 'switch', l.name, `${from} to ${to}`);
+    d.signal?.throwIfAborted();
+    const up = await launch('start', l);
+    if (lead) await tell(d, lead, `supervisor: switched ${l.name} from ${from} to ${to} after its quota stop. ${up ? 'It was started there and keeps its cards.' : 'It was closed, and its start there did not finish: see the supervisor log.'} It stays on the backup until the squad is saved or you run cb squad primary ${project} ${l.name}.`, out);
+  }
   for (const [what, list] of [['restore', plan.restore], ['start', plan.start]] as const) {
     for (const l of list) {
       d.signal?.throwIfAborted();
@@ -170,11 +326,15 @@ async function act(d: Deps, state: State, plan: TickPlan, out: string[], log: Lo
       else await launch(what, l);
     }
   }
+  let exits = 0;
   for (const name of plan.close) {
     d.signal?.throwIfAborted();
+    if (state.winding_down && exits >= WIND_DOWN_CLOSES) break;
     if (now - (memory.closeSkipAt.get(name) ?? -Infinity) < CLOSE_RETRY) continue;
-    if (dryRun) out.push(`would close ${name}`);
-    else out.push((await closeOne(d, state, name, log)).line);
+    if (dryRun) { out.push(`would close ${name}`); continue; }
+    const c = await closeOne(d, state, name, log);
+    out.push(c.line);
+    if (c.sent) exits++;
   }
   // #4332 (Q2970): a seat seen on its seat's setting again is forgotten; one on an old agent or model whose new one this
   // machine cannot start is kept, said once (restartTried)
@@ -207,7 +367,17 @@ async function act(d: Deps, state: State, plan: TickPlan, out: string[], log: Lo
   if (!dryRun) for (const s of state.sessions) if (!plan.leaving.some((l) => l.session === s.actor)) memory.leavingTold.delete(s.actor);
   for (const n of plan.notes) {
     if (dryRun) out.push(`would note ${n.session} down again`);
-    else { out.push(`${n.session} is down again after a restore: restore it by hand`); await log(project, 'down_again', n.session, 'restore it by hand'); }
+    else {
+      out.push(`${n.session} is down again after a restore: restore it by hand`);
+      await log(project, 'down_again', n.session, 'restore it by hand');
+      // #4816: a pipeline lead reads it in cb.digest; with no pipeline there is none. The board event makes it once
+      const lead = state.pipeline === false ? leadOf(state) : undefined;
+      if (lead && lead !== n.session) {
+        const message = `${n.session} is down again after a restore and holds work. The supervisor will not restore it again: restore it by hand, or hand its cards over.`;
+        try { await call('tell', { to_actor: lead, message, actor: 'supervisor' }, d.sql); }
+        catch (e) { if (keyRefused(e)) throw e; out.push(`could not tell ${lead}: ${msg(e)}`); }
+      }
+    }
   }
 }
 
@@ -237,23 +407,36 @@ async function tellLead(d: Deps, state: State, l: Launch, pane: string, why: 'di
 }
 
 async function tell(d: Deps, to: string, text: string, out: string[]) {
-  try { await d.sql`select cb.tell(${to}, ${text}, 'supervisor')`; return true; } catch (e) { out.push(`could not tell ${to}: ${msg(e)}`); return false; }
+  try { await call('tell', { to_actor: to, message: text, actor: 'supervisor' }, d.sql); return true; } catch (e) { if (keyRefused(e)) throw e; out.push(`could not tell ${to}: ${msg(e)}`); return false; }
 }
 
 // Mark closing, find its pane, re-check on a fresh statement, /exit (its agent adapter's close), wait for herdr to drop
 // the agent, close its pane. gone: the agent left herdr (#4332: only then does a restart start it again)
-async function closeOne(d: Deps, state: State, name: string, log: Log): Promise<{ line: string; gone?: true }> {
+async function closeOne(d: Deps, state: State, name: string, log: Log, switching?: Switch['squad']): Promise<{ line: string; gone?: true; sent?: true }> {
   const { sql, run } = d, sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))), clock = d.clock ?? Date.now;
-  const unmark = () => sql`select cb.supervise_mark(${name}, false)`.catch(() => {});
-  if (!(await sql`select cb.supervise_mark(${name}, true) as ok`)[0].ok) return { line: `skip closing ${name}: it holds work or has no session` };
+  const unmark = () => call('supervise_mark', { actor: name, closing: false }, sql).catch(() => {});
+  const windDown = !!state.winding_down;
+  if (!await call('supervise_mark', { actor: name, closing: true }, sql)) {
+    if (windDown) d.memory.closeSkipAt.set(name, d.now); // it holds a live project's card: not asked again every tick
+    return { line: `skip closing ${name}: it holds work or has no session` };
+  }
   const m = state.squad.machines[name.split('@')[1]!]?.herdr ?? null, hn = herdrName(name);
   let pane: string | undefined, status: string | undefined, s: Session | undefined;
   try { // a throw before /exit is sent (the re-check, herdr) clears the mark too
     try { const got = herdrJson(run, m, ['agent', 'get', hn], 30_000); pane = find(got, 'pane_id'); status = find(got, 'agent_status'); } catch {}
     if (!pane) { await unmark(); d.memory.closeSkipAt.set(name, d.now); return { line: `could not close ${name}: herdr does not show it` }; }
     // the re-check sits right before /exit: the agent get above can take 30 s, long enough for a claim or an ask to land
-    s = ((await sql`select cb.supervise_state(${state.project}) as s`)[0].s as State).sessions.find((x) => x.actor === name);
-    if (!s || s.holds || s.questions || s.jobs || s.asks) { await unmark(); return { line: `skip closing ${name}: it took work` }; }
+    const fresh = await call('supervise_state', { project: state.project }, sql) as State;
+    s = fresh.sessions.find((x) => x.actor === name);
+    if (s?.refused_told) { await unmark(); return { line: `skip closing ${name}: it is stuck on a provider refusal` }; }
+    if (windDown) { // #4559: it may keep cards, but only while the project still gets no work and it is still quiet
+      if (!fresh.winding_down) { await unmark(); return { line: `skip closing ${name}: ${state.project} is enabled again` }; }
+      if (!s || s.jobs_running || (s.bound && s.bound !== fresh.project) || !windDownQuiet(s, fresh.state_at, d.now)) { await unmark(); return { line: `skip closing ${name}: it is working again` }; }
+    } else if (switching) { // #4787: it keeps its cards, but only while the switch is on and the same stop still stands
+      // fresh is as the board sends it: a squad with no stages says so under its own key (#4806)
+      if (!s || !(fresh.supervised || fresh.supervised_unstaged) || !fresh.auto_backup || !s.quota_told) { await unmark(); return { line: `skip closing ${name}: it acted since its quota stop, or automatic backup is off` }; }
+      if (!isDeepStrictEqual(fresh.squad, switching)) { await unmark(); return { line: `skip closing ${name}: the squad was saved since the switch was planned` }; }
+    } else if (!s || s.holds || s.questions || s.jobs || s.asks) { await unmark(); return { line: `skip closing ${name}: it took work` }; }
     // the agent running there now judges and closes it (#4002); one with no adapter yet is never closed
     let adapter: AgentAdapter;
     try { adapter = getAdapter(s.agent ?? 'claude'); } catch (e) { await unmark(); return { line: `skip closing ${name}: ${msg(e)}` }; }
@@ -267,11 +450,11 @@ async function closeOne(d: Deps, state: State, name: string, log: Log): Promise<
     d.signal?.throwIfAborted();
     if (classifyAgentGet(run(m, ['agent', 'get', hn], 30_000)) !== 'absent') continue;
     const closed = run(m, ['pane', 'close', pane], 30_000).status === 0;
-    await log(state.project, 'close', name, s.role); // the mark stays until it lapses; cb.iam clears it if the name binds again
-    return { line: closed ? `closed ${name}` : `closed ${name}; its pane ${pane} did not close`, gone: true };
+    await log(state.project, 'close', name, windDown ? 'project disabled' : switching ? 'quota switch' : s!.role); // the mark stays until it lapses; cb.iam clears it if the name binds again
+    return { line: closed ? `closed ${name}` : `closed ${name}; its pane ${pane} did not close`, gone: true, sent: true };
   }
   // /exit was sent and it may still be exiting: the mark stays and lapses in 5 minutes, so no card lands on it meanwhile
-  return { line: `could not close ${name}` };
+  return { line: `could not close ${name}`, sent: true };
 }
 
 // The PC runner: no beat for 3 minutes → start it in a herdr tab, at most once per 10 minutes, unless its log port is
@@ -290,7 +473,7 @@ async function runnerCheck(d: Deps, out: string[], log: Log, leads: string[]) {
     cfg = { name: typeof raw.name === 'string' ? raw.name : undefined, log: { host: raw.log.host, port: raw.log.port } };
   }
   const name = cfg.name ?? machine();
-  const { runners } = (await d.sql`select cb.jobs_list(null) as j`)[0].j;
+  const { runners } = await call('jobs_list', { project: null }, d.sql);
   const beat = runners.find((r: any) => r.name === name)?.last_seen;
   if (beat && d.now - Date.parse(beat) < RUNNER_STALE) return;
   const tellLeads = async (text: string) => {
@@ -340,25 +523,37 @@ const probe = (host: string, port: number) => new Promise<boolean>((ok) => {
   s.once('error', () => ok(false));
 });
 
-// One supervisor anywhere: a session advisory lock on its own one-connection client that is never recycled. A dropped
-// connection (board restart, killed backend) takes the lock with it; postgres.js reconnects a pool connection on its
-// next query, so the next check takes the lock again there (a reserved connection it never reconnects: a query on it
-// throws from a timer and never settles). True: held; false: another supervisor took it; throws: board unreachable.
-export const lockClient = (app: string) => connect(undefined, { app, max: 1, lifetime: null });
-export const locked = async (lock: any) => (await lock`select pg_try_advisory_lock(hashtext('cb-supervisor')) as ok`)[0]!.ok === true;
-
 if (import.meta.main) {
   const dryRun = process.argv.includes('--dry-run'), once = process.argv.includes('--once');
-  const version = createHash('sha256').update(['supervise.ts', 'supervise-plan.ts', 'squad-up.ts', 'agents/index.ts', 'agents/claude.ts']
+  const version = createHash('sha256').update(['supervise.ts', 'supervise-plan.ts', 'lease.ts', 'lease-worker.ts', 'board.ts', 'transport.ts', 'squad-up.ts', 'agents/index.ts', 'agents/screen.ts', 'agents/claude.ts', 'agents/codex.ts', 'agents/agy.ts', 'agents/opencode.ts', 'agents/opencode2.ts', 'agents/opencode2-launch.ts', 'agents/pi.ts']
     .map((f) => readFileSync(join(import.meta.dirname, f), 'utf8')).join('\0')).digest('hex').slice(0, 7);
   const app = `cb-supervisor/${version}`;
-  let sql = connect(undefined, { app, max: 1 });
-  // A dry run writes nothing, so it takes no lock (it may preview while a supervisor runs). Checked every tick, before
-  // anything acts: re-entrant (true); board unreachable: the tick fails and the next one tries again
-  let lock = dryRun ? null : lockClient(app);
-  const isLocked = async () => !lock || await withDeadline(locked(lock), 30_000, 'the supervisor lock check');
+  // #4958: to the board as every worker goes (transport.ts): the worker API with this machine's supervisor key
+  let via: Transport;
+  try { via = chooseTransport('supervisor'); } catch (e) { console.error(msg(e)); process.exit(1); }
+  const board = supervisorBoard(via, app);
+  let sql = board();
+  // a key of another kind in the supervisor's place, or one the board refuses (revoked, #4969), would fail every call:
+  // said once, by name, and exit. A board that does not answer is left to the ticks
+  let who: any = null;
+  if (via.mode === 'api') {
+    try { who = await sql.hello(); } catch (e) {
+      if (keyRefused(e)) { console.error(msg(e)); process.exit(1); }
+    }
+  }
+  if (who && who.kind !== 'supervisor') {
+    console.error(`the supervisor key file holds a ${who.kind} key: pipe the supervisor key the owner issued into cb key install supervisor`);
+    process.exit(1);
+  }
+  // A dry run writes nothing, so it takes no lease (it may preview while a supervisor runs). Taken at start, then renewed
+  // before every tick and every 30 s on a thread of its own; board unreachable: the tick fails and the next one tries again
+  const lease = dryRun ? null : supervisorLease({ connect: board, holder: `${machine()} pid ${process.pid}` });
+  const takeOrExit = async (tell: (line: string) => void) => {
+    const why = await lease?.keep();
+    if (why) { tell(why); process.exit(1); }
+  };
   // review I3: a board down at start is a failed first tick (retried every 60 s), not a crash with a stack trace
-  try { if (!(await isLocked())) { console.log('another supervisor is running'); process.exit(1); } }
+  try { await takeOrExit(console.log); }
   catch (e) { console.log(`${new Date().toISOString()} board unreachable at start (${msg(e)}): trying again every 60 s`); }
   const home = process.env.CB_SUPERVISOR_HOME || join(homedir(), '.claude-board', 'supervisor');
   const say = (line: string) => {
@@ -373,35 +568,47 @@ if (import.meta.main) {
   }
   const configPath = process.env.CB_RUNNER_CONFIG || join(homedir(), '.claude-board', 'runner.json');
   const memory: Memory = { failedAt: new Map(), blockedTold: new Set(), launched: new Set(), runnerToldAt: 0, runnerStartedAt: 0,
-    closeSkipAt: new Map(), elsewhereToldAt: new Map(), leavingTold: new Map(), restartTried: new Map() };
+    closeSkipAt: new Map(), elsewhereToldAt: new Map(), leavingTold: new Map(), restartTried: new Map(), unreadTold: new Set(), sighted: new Map() };
+  // stopped by hand (Ctrl-C, its pane closed): the lease is given back, so the next start need not wait it out
+  let current: AbortController | undefined; // the running tick's
+  let renewal: ReturnType<typeof keepAliveApart> | undefined;
+  const giveBack = async () => { await renewal?.stop(); await lease?.release(); }; // the thread first: it must not renew a lease being deleted
+  if (lease) for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'] as const) {
+    process.once(sig, () => { current?.abort(new Error('the supervisor is stopping')); giveBack().finally(() => process.exit(0)); });
+  }
   let code = 0;
   for (;;) {
     try {
-      if (!(await isLocked())) { say('another supervisor is running'); process.exit(1); }
-      const now = ((await withDeadline(sql`select now() as t`, 30_000, 'the board clock'))[0]!.t as Date).getTime(); // the board's clock: planTick compares DB times
+      renewal?.beat();
+      await takeOrExit(say);
+      if (lease) renewal ??= keepAliveApart(lease.token()!, { app, via, silentMs: SILENT_MS, say, lost: (why) => { say(why); process.exit(1); },
+        abort: () => current?.abort(new Error('the supervisor lease cannot be counted on: the tick stops here')) });
+      const now = (await withDeadline(call('board_now', {}, sql), 30_000, 'the board clock') as Date).getTime(); // the board's clock: planTick compares DB times
       const runnerConfig = existsSync(configPath) ? configPath : null;
       // the whole tick's cap is far above its worst case (3 starts at up to 180 s of herdr each, closes at 60 s each):
       // it catches a hang, not a slow tick; the DB waits above have their own 30 s. A tick given up on is aborted, so
       // it stops at its next step instead of acting on with its log writes failing (review I1, I2)
-      const stop = new AbortController();
+      const stop = current = new AbortController();
+      const run = fenced(realRun, () => renewal); // this tick's herdr calls: a word to the renewal thread, refused once the lease is not sure
       try {
-        for (const line of await withDeadline(tick({ sql, run: realRun, dryRun, now, memory, runnerConfig, probe, signal: stop.signal }), TICK_MS, 'the tick')) say(line);
+        for (const line of await withDeadline(tick({ sql, run, dryRun, now, memory, runnerConfig, probe, signal: stop.signal }), TICK_MS, 'the tick')) say(line);
       } finally { stop.abort(); }
       code = 0;
     } catch (e) {
+      if (keyRefused(e)) { say(msg(e)); process.exit(1); }
       say(`tick failed: ${msg(e)}`); code = 1;
-      // #4261: a hung query means a dead connection that may never error: drop both clients and start fresh (the lock
-      // goes with its connection; the next check takes it again, or finds another supervisor and exits)
+      // #4261: a hung query means a dead connection that may never error: drop the client and start fresh (the lease is
+      // a row, not the connection's, and its own client does the same)
       if (e instanceof DeadlineError) {
-        say('reconnecting to the board: fresh clients');
-        const old = [sql, lock];
-        sql = connect(undefined, { app, max: 1 });
-        if (lock) lock = lockClient(app);
-        for (const c of old) c?.end({ timeout: 0 }).catch(() => {});
+        say('reconnecting to the board: fresh client');
+        const old = sql;
+        sql = board();
+        old.end({ timeout: 0 }).catch(() => {});
       }
     }
     if (dryRun || once) break;
     await new Promise((r) => setTimeout(r, 60_000));
   }
+  await giveBack();
   process.exit(code);
 }

@@ -1,12 +1,13 @@
-// OpenCode guard shim (#4002 phase 3). A plugin in ~/.config/opencode/plugins/ (tool.execute.before) runs this with
+// OpenCode guard shim (#4002 phase 3). A plugin in ~/.config/opencode/plugins/ (1.x: tool.execute.before; 2.x:
+// execute.before, #4817) runs this with
 // {"tool":"<opencode tool id>","args":{...},"sessionID":"..."} on stdin, and CB_ROLE, CB_PROTECTED_BRANCHES and CB_ALLOW_ASK
 // in the env. It prints {} (allow) or {"decision":"block","reason":"..."}, exit 0; the plugin throws Error(reason) on a block
 // and must itself throw when this process fails or prints anything else. Same fail-closed rules as shim-claude.mjs: empty or
 // unreadable input, an unknown tool or CB_ROLE, a missing or broken core.mjs, or any error blocks. The plugin must forward
 // only bash, powershell, the edit family, the read family (read, grep, glob, list) and question: every other tool name is
 // blocked here, never allowed by default. CB_AGENT without CB_ROLE blocks too (#4002): cb squad up always sets both.
-import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { hostname } from 'node:os';
+import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { hostname, networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -19,7 +20,7 @@ try {
 }
 
 const FS = { resolve, dirname, basename, join, realpathSync };
-const SHELL_TOOLS = new Set(['bash', 'powershell']);
+const SHELL_TOOLS = new Set(['bash', 'powershell', 'shell']); // shell: OpenCode 2.x's name (#4817)
 const EDIT_TOOLS = new Set(['edit', 'write', 'patch', 'apply_patch', 'multiedit']);
 // native reads (#4002 install gate): a path naming a secret file blocks for a role seat, as a shell read does
 const READ_TOOLS = new Set(['read', 'grep', 'glob', 'list']);
@@ -42,7 +43,8 @@ export function parseOpencodeInput(raw) {
   if (SHELL_TOOLS.has(name)) {
     if (!isObject(p.args)) return unreadable(`args is ${p.args === undefined ? 'missing' : 'not an object'}`);
     if (typeof p.args.command !== 'string') return unreadable(`args.command is ${p.args.command === undefined ? 'missing' : 'not a string'}`);
-    return { ok: true, tool: 'shell', command: p.args.command };
+    const { workdir } = p.args;
+    return { ok: true, tool: 'shell', command: p.args.command, ...(name === 'powershell' ? { shell: 'powershell' } : {}), ...(workdir === undefined || workdir === null || workdir === '' ? {} : { workdir }) };
   }
   if (EDIT_TOOLS.has(name)) return { ok: true, tool: 'edit', args: p.args };
   if (READ_TOOLS.has(name)) return { ok: true, tool: 'read', args: p.args, name };
@@ -51,7 +53,7 @@ export function parseOpencodeInput(raw) {
 }
 
 // #4669: an older core.mjs beside this shim (a hand copy, or mid-update) has no scriptReader: judge without the script read
-const readerFor = (cwd) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve }) : null);
+const readerFor = (cwd) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync }) : null);
 
 export function runOpencodeShim(raw, env = process.env) {
   try {
@@ -72,9 +74,22 @@ export function runOpencodeShim(raw, env = process.env) {
     if (typeof glob === 'string' && glob.trim()) paths.push(glob.trim());
     // review 68-I2: each target also resolved against the cwd and through the real path of its nearest existing folder
     const forms = paths && [...new Set(paths.flatMap((t) => core.editPathForms(t, process.cwd(), FS)))];
-    // #4669: a shell script the command runs is read from OpenCode's cwd and judged too; ssh to this machine's own name counts
-    const v = core.evaluate({ tool: p.tool, command: p.command, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths: forms,
-      readScript: readerFor(process.cwd()), hosts: [hostname()] });
+    // #4817: a shell call's workdir is where OpenCode runs the command: judged as a cd to it first, so a relative write
+    // there is not missed. A name that cannot go in quotes stops a seat's call
+    let command = p.command, cwd = process.cwd();
+    if (p.workdir !== undefined) {
+      if (typeof p.workdir === 'string' && !/["$`\r\n]/.test(p.workdir)) {
+        command = `cd "${p.workdir.replace(/\\/g, '/')}"\n${command}`;
+        cwd = resolve(cwd, p.workdir);
+      } else if (seat) return block('Blocked: the shell workdir cannot be read safely (not text, or it holds a quote, $, backtick or line break): leave workdir out and cd in the command');
+    }
+    // #4669: a shell script the command runs is read from the folder it runs in and judged too; ssh to this machine's own name counts
+    // shell (#4914): only a tool named powershell says which shell it is (OpenCode's bash and shell run the user's)
+    const dialect = typeof p.shell === 'string' ? p.shell : undefined;
+    // #5012: OpenCode's grep reads the files under its path (the cwd without one); read, glob and list name one or show names
+    const searched = p.name === 'grep' ? core.editPathForms(String((isObject(p.args) && p.args.path) || '.'), cwd, FS) : undefined;
+    const v = core.evaluate({ tool: p.tool, command, shell: dialect, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths: forms, cwd, searched,
+      readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';
     return block(prefix + (typeof v?.reason === 'string' && v.reason ? v.reason : 'the guard gave no decision'));

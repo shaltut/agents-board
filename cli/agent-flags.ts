@@ -10,15 +10,19 @@ import { ADAPTERS, AGENT_KINDS, type AgentKind } from './agents/index.ts';
 /** What a probe found: path null = not installed here; error = installed, but its help could not be read. */
 export type AgentProbe = (kind: AgentKind) => { path: string | null; version?: string; help?: string; error?: string };
 
-// A sample launch per adapter: values only an adapter's own checks need (a model it accepts, OpenCode's port); the
+// A sample launch per adapter: values only an adapter's own checks need (a model it accepts, OpenCode's port), and an
+// effort so that a CLI that drops its effort flag shows here; the
 // flags, not the values, are what is checked. Builder and a read-only role: a read-only seat gets other flags (codex -s).
-const SAMPLE: Record<AgentKind, { model: string; env?: Record<string, string> }> = {
-  claude: { model: 'sonnet' }, codex: { model: 'gpt-5' }, opencode: { model: 'openai/gpt-5', env: { CB_OPENCODE_PORT: '4999' } },
-  agy: { model: 'gemini-3-pro' },
+const SAMPLE: Record<AgentKind, { model: string; effort?: string; env?: Record<string, string> }> = {
+  claude: { model: 'sonnet', effort: 'high' }, codex: { model: 'gpt-5' },
+  opencode: { model: 'openai/gpt-5', env: { CB_OPENCODE_PORT: '4999' } },
+  opencode2: { model: 'anthropic/claude-opus-5-5', env: { CB_OPENCODE_PORT: '4999' } },
+  agy: { model: 'gemini-3-pro', effort: 'high' },
+  pi: { model: 'anthropic/claude-sonnet-4-5', effort: 'high' },
 };
 const ROLES = ['builder', 'reviewer'];
 const FLAG = /^-{1,2}[A-Za-z]/;
-const BOARD = resolve(import.meta.dirname, '..');
+export const BOARD = resolve(import.meta.dirname, '..');
 
 /** The flags (never their values) an adapter's launches pass, in order, once each; `pairs`, each flag with the plain
  *  word after it (a value, checked only where the help lists the flag's possible values); `env`, the launch env (the
@@ -28,9 +32,10 @@ export function launchFlags(kind: AgentKind, board: string, cwd: string): { flag
   let env: Record<string, string> = {};
   try {
     for (const role of ROLES) {
-      const spec = ADAPTERS[kind].buildLaunch({ name: `doctor-${role}`, role, repo: 'main', agent: kind, model: SAMPLE[kind].model,
+      const spec = ADAPTERS[kind].buildLaunch({ name: `doctor-${role}`, role, repo: 'main', agent: kind, model: SAMPLE[kind].model, effort: SAMPLE[kind].effort,
         board, cwd, env: { ...(SAMPLE[kind].env ?? {}) } });
       env = { ...env, ...(spec.env ?? {}) };
+      if (ADAPTERS[kind].cliFlags) { for (const f of ADAPTERS[kind].cliFlags!) flags.add(f); continue; }
       spec.args.forEach((a, i) => {
         if (!FLAG.test(a)) return;
         flags.add(a.replace(/=.*$/s, ''));
@@ -99,13 +104,16 @@ export function findOnPath(exe: string, env: NodeJS.ProcessEnv = process.env, pl
 // each with its own timeout and tree kill.
 const RUNNER = `
 const { spawn, spawnSync } = require('node:child_process');
-const { file, args, shell, ms } = JSON.parse(process.argv[1]);
+const { file, args, shell, ms, cap = 262144 } = JSON.parse(process.argv[1]);
 const win = process.platform === 'win32';
 const run = (arg) => new Promise((resolve) => {
-  const child = shell ? spawn('"' + file + '" ' + arg, { shell: true, windowsHide: true, detached: !win })
-    : spawn(file, [arg], { windowsHide: true, detached: !win });
+  const words = [].concat(arg); // one word, or the words of a command
+  const child = shell ? spawn('"' + file + '" ' + words.join(' '), { shell: true, windowsHide: true, detached: !win })
+    : spawn(file, words, { windowsHide: true, detached: !win });
+  child.stdin.on('error', () => {});
+  child.stdin.end(); // nothing to type: a CLI that asks gets end of input, not a wait
   let out = '', err = '', done = false, timedOut = false, timer;
-  const add = (s, d) => (s.length > 262144 ? s : s + d);
+  const add = (s, d) => (s.length > cap ? s : s + d);
   child.stdout.on('data', (d) => { out = add(out, d); });
   child.stderr.on('data', (d) => { err = add(err, d); });
   const finish = (status, error) => {
@@ -127,10 +135,12 @@ Promise.all(args.map(run)).then((r) => { process.stdout.write(JSON.stringify(r))
 type Ran = { status: number | null; out: string; err: string; error: string | null };
 /** spawnSync's shape as the probe uses it; a test passes its own to see what the runner is started with. */
 export type SpawnSyncFn = (cmd: string, args: string[], opts: { encoding: 'utf8'; timeout: number; windowsHide: boolean; maxBuffer: number; env: NodeJS.ProcessEnv }) => { stdout: string; status: number | null; error?: Error };
-function runCli(file: string, args: string[], timeoutMs: number, env: NodeJS.ProcessEnv, spawn: SpawnSyncFn): Ran[] {
+/** Each entry of args is one run: a word, or a list of words. The words are fixed, never input (a .cmd runs under a
+ *  shell). cap: how many characters of each stream are kept. */
+export function runCli(file: string, args: (string | string[])[], timeoutMs: number, env: NodeJS.ProcessEnv, spawn: SpawnSyncFn, cap?: number): Ran[] {
   const shell = /\.(?:cmd|bat)$/i.test(file);
-  const r = spawn(process.execPath, ['-e', RUNNER, JSON.stringify({ file, args, shell, ms: timeoutMs })],
-    { encoding: 'utf8', timeout: timeoutMs + 10_000, windowsHide: true, maxBuffer: 8 * 1024 * 1024, env });
+  const r = spawn(process.execPath, ['-e', RUNNER, JSON.stringify({ file, args, shell, ms: timeoutMs, cap })],
+    { encoding: 'utf8', timeout: timeoutMs + 10_000, windowsHide: true, maxBuffer: 24 * 1024 * 1024, env });
   try {
     const ran = JSON.parse(r.stdout) as Ran[];
     if (Array.isArray(ran) && ran.length === args.length) return ran;
@@ -146,7 +156,7 @@ export function makeProbe(o: { timeoutMs?: number; env?: NodeJS.ProcessEnv; spaw
   return (kind) => {
     const path = findOnPath(kind, base);
     if (!path) return { path: null };
-    const updateOff = Object.fromEntries(Object.entries(launchFlags(kind, BOARD, BOARD).env).filter(([k]) => /AUTO_?UPDATE/i.test(k)));
+    const updateOff = Object.fromEntries(Object.entries(launchFlags(kind, BOARD, BOARD).env).filter(([k]) => /AUTO_?UPDATE|PI_OFFLINE/i.test(k)));
     const env = { ...base, ...updateOff };
     const [v, h] = runCli(path, ['--version', '--help'], timeoutMs, env, spawn) as [Ran, Ran];
     const help = `${h.out}\n${h.err}`.trim();

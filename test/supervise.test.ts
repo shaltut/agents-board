@@ -1,19 +1,24 @@
-import { test, after } from 'node:test';
+import { test, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import http from 'node:http';
+import type net from 'node:net';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
-import { lockClient, locked, tick } from '../cli/supervise.ts';
+import { tick } from '../cli/supervise.ts';
+import { apiBoard, call } from '../cli/board.ts';
+import { keepAliveApart } from '../cli/lease.ts';
 import type { Runner } from '../cli/squad-up.ts';
 
 // #4585: codex, opencode and agy are installed; their MCP gate is read from this process, unset here
 delete process.env.CB_MCP_GATE_OK;
 
 const clients: any[] = [];
-after(() => Promise.all(clients.map((c) => c.end())));
+// closed after each test: this many tests, each with its own clients, pass the server's connection limit otherwise
+afterEach(() => Promise.all(clients.splice(0).map((c) => c.end())));
 const conn = (name: string, max = 10) => { const c = postgres(TEST_URL, { onnotice: () => {}, max, connection: { application_name: name } }); clients.push(c); return c; };
 
 const SQUAD = {
@@ -28,7 +33,23 @@ async function setup(projects = ['sv']) {
     await sql`select cb.project_pipeline(${p}, true, 'ahmed')`;
     await sql`select cb.squad_set(${p}, ${sql.json(SQUAD)}, 'ahmed')`;
   }
-  return { sql, sup: conn('cb-supervisor/test') };
+  return { sql, sup: await supervisorBoardFor(sql) };
+}
+
+// #4958: with CB_TEST_SUPERVISE_MODE=api (test/supervise-api-mode.test.ts) every tick here runs on a supervisor key over
+// the worker API, and the tests of the supervisor process itself run too
+const API = process.env.CB_TEST_SUPERVISE_MODE === 'api';
+const worker = API ? await (await import('./api-board.ts')).apiBoardFor() : null;
+if (worker) after(() => worker.close());
+/** The connection the tick runs on: the database's, or the API's with a key the test database made. */
+async function supervisorBoardFor(sql: any): Promise<any> {
+  if (!worker) return conn('cb-supervisor/test');
+  const [row] = await sql`select cb.key_issue('testbox', 'supervisor', null) as key`;
+  const dir = mkdtempSync(join(tmpdir(), 'cb-sup-key-'));
+  const env = worker.env(row!.key, dir, 'supervisor');
+  const board = apiBoard({ url: env.CB_BOARD_URL!, keyFile: join(dir, 'supervisor.key'), code: 'test' });
+  clients.push(board);
+  return board;
 }
 async function card(sql: any, o: { stage?: string; assignee?: string | null; status?: string; project?: string } = {}) {
   const [{ id }] = await sql`select cb.task_add(project => ${o.project ?? 'sv'}, title => 'c', type => 'bug', status => 'next', actor => 'orch@pc') as id`;
@@ -39,14 +60,14 @@ const session = (sql: any, actor: string, role: string, o: { live?: boolean; sta
   sql`insert into cb.sessions (machine, pane, actor, project, role, started_at, last_seen, agent, model)
       values ('macbook', ${actor}, ${actor}, 'sv', ${role}, now() - make_interval(mins => ${o.startedMin ?? 0}), now() - make_interval(mins => ${o.live === false ? 10 : 0}),
               ${o.agent ?? 'claude'}, ${o.model ?? null})`;
-const events = async (sql: any, what: string) => (await sql`select * from cb.events where actor = 'supervisor' and data ->> 'what' = ${what}`) as any[];
+const events = async (sql: any, what: string) => (await sql`select * from cb.events where actor = 'supervisor' and data ->> 'what' = ${what} order by id`) as any[];
 
 // ---- a fake herdr: nothing real is started; `live` holds the herdr names it reports ----
 type Call = { m: string | null; args: string[] };
 const OK = { status: 0, stdout: '{}', stderr: '' };
 const GONE = { status: 1, stdout: '', stderr: '{"error":{"code":"agent_not_found"}}' };
 const json = (o: unknown) => ({ status: 0, stdout: JSON.stringify(o), stderr: '' });
-function fakeHerdr(o: { down?: string[]; status?: string; start?: (c: Call) => any; prompt?: (c: Call) => any } = {}) {
+function fakeHerdr(o: { down?: string[]; status?: string; start?: (c: Call) => any; prompt?: (c: Call) => any; read?: (pane: string) => any } = {}) {
   const calls: Call[] = [], live = new Map<string, string>(); // herdr name → pane
   let panes = 0;
   const run: Runner = (m, args) => {
@@ -59,19 +80,27 @@ function fakeHerdr(o: { down?: string[]; status?: string; start?: (c: Call) => a
     if (a === 'agent' && b === 'start') { const r = o.start?.(c); live.set(x!, args[args.indexOf('--pane') + 1]!); return r ?? OK; }
     if (a === 'agent' && b === 'prompt' && args[3] === '/exit') live.delete(x!);
     if (a === 'agent' && b === 'prompt') return o.prompt?.(c) ?? OK;
+    if (a === 'pane' && b === 'read') return o.read?.(x!) ?? { status: 0, stdout: '', stderr: '' }; // plain text lines, no JSON
     return OK;
   };
   return { calls, run, live };
 }
 const has = (calls: Call[], ...a: string[]) => calls.some((c) => a.every((x, i) => c.args[i] === x));
 const memory = () => ({ failedAt: new Map<string, number>(), blockedTold: new Set<string>(), launched: new Set<string>(), runnerToldAt: 0, runnerStartedAt: 0,
-  closeSkipAt: new Map<string, number>(), elsewhereToldAt: new Map<string, number>(), leavingTold: new Map<string, string>(), restartTried: new Map<string, string>() });
+  closeSkipAt: new Map<string, number>(), elsewhereToldAt: new Map<string, number>(), leavingTold: new Map<string, string>(), restartTried: new Map<string, string>(),
+  unreadTold: new Set<string>(), sighted: new Map<string, string>() });
 // a fake clock: sleep moves it, so the close wait's 60 s pass at once
 const deps = (sup: any, run: Runner, o: Partial<Parameters<typeof tick>[0]> = {}) => {
   let t = Date.now();
   return { sql: sup, run, dryRun: false, now: Date.now(), memory: memory(), runnerConfig: null, probe: async () => false,
     sleep: async (ms: number) => { t += ms; }, clock: () => t, ...o };
 };
+/** The supervisor's connection with each of its board calls going through f (text: select cb.<name>(...)). */
+const gate = (sup: any, f: (text: string, send: () => Promise<any>, values: any[]) => PromiseLike<any>): any => sup.api
+  ? { api: (fn: string, args: Record<string, unknown>, rows: boolean) => f(`select cb.${fn}(`, () => sup.api(fn, args, rows), Object.values(args)) }
+  : { unsafe: (text: string, values: any[]) => f(text, () => sup.unsafe(text, values), values) };
+/** the call that marks a seat closing (its second argument true), not the one that clears the mark */
+const marking = (text: string, values: any[]) => text.includes('supervise_mark') && values[1] === true;
 const tells = (sql: any, to = 'orch@macbook') => sql`select summary from cb.events where kind = 'message' and data ->> 'to' = ${to}` as Promise<any[]>;
 
 test('a waiting build card starts a builder', async () => {
@@ -142,6 +171,25 @@ test('close sequence: an idle 21-minute squad session is sent /exit and its pane
   assert.notEqual((await sql`select closing_at from cb.sessions where actor = 'sv-B1@macbook'`)[0].closing_at, null); // fenced until it lapses or the name binds again
 });
 
+test('#4806: with no stages the supervisor restores a down holder and closes a dropped seat, and starts nothing for a card', async () => {
+  const { sql, sup } = await setup();
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 4, model: 'sonnet', machine: 'macbook' } } })}, 'ahmed')`;
+  await sql`select cb.squad_set('sv', ${sql.json(SQUAD)}, 'ahmed')`;
+  await sql`select cb.project_pipeline('sv', false, 'ahmed')`;
+  await card(sql); // nobody holds it
+  await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 21 }); // a seat the squad names: stays open
+  await session(sql, 'sv-B2@macbook', 'builder', { live: false });
+  await card(sql, { assignee: 'sv-B2@macbook', status: 'in_progress' });
+  await session(sql, 'sv-B3@macbook', 'builder', { startedMin: 21 }); // dropped from the squad: closed
+  const h = fakeHerdr();
+  h.live.set('sv-b1-macbook', 'w1:p7'); h.live.set('sv-b3-macbook', 'w1:p8');
+  const out = await tick(deps(sup, h.run));
+  assert.ok(out.some((l) => l.endsWith('restored sv-B2@macbook')), out.join(String.fromCharCode(10)));
+  assert.ok(out.includes('closed sv-B3@macbook'), out.join(String.fromCharCode(10)));
+  assert.ok(!has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join(String.fromCharCode(10)));
+  assert.equal((await events(sql, 'start')).length, 0);
+});
+
 // #3770: the squad file's builder count was 4 and is 2 now, so B3 and B4 are seats it no longer generates
 test('seats the squad file dropped: the idle one closes while work waits, the busy one is said once and kept', async () => {
   const { sql, sup } = await setup();
@@ -197,13 +245,8 @@ test('closeOne delegates through Claude adapter and safely skips unregistered ag
     await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 21, agent: 'claude' });
     const h = fakeHerdr();
     h.live.set('sv-b1-macbook', 'w1:p9');
-    const hooked = new Proxy(sup, {
-      apply(t, self, args: any[]) {
-        const q = Reflect.apply(t, self, args);
-        if (!/supervise_mark\(.*, true\)/.test(String(args[0]?.join?.('?')))) return q;
-        return q.then(async (r: any) => { await sql`update cb.sessions set agent = 'codex' where actor = 'sv-B1@macbook'`; return r; });
-      },
-    });
+    const hooked = gate(sup, (text, send, values) => !marking(text, values) ? send()
+      : send().then(async (r: any) => { await sql`update cb.sessions set agent = 'codex' where actor = 'sv-B1@macbook'`; return r; }));
     const out = await tick(deps(hooked, h.run));
     assert.ok(!has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
     assert.ok(!has(h.calls, 'pane', 'close'), out.join('\n'));
@@ -262,12 +305,11 @@ test('a working seat is never marked closing: the tick reads its herdr status', 
   await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 21, agent: 'claude' }); // idle on the board long enough to be a close candidate
   const h = fakeHerdr({ status: 'working' });
   h.live.set('sv-b1-macbook', 'w1:p9');
-  const marks: string[] = [];
-  const spy = new Proxy(sup, {
-    apply(t, self, args: any[]) { marks.push(String(args[0]?.join?.('?'))); return Reflect.apply(t, self, args); },
-  });
+  const asked: { text: string; values: any[] }[] = [];
+  const spy = gate(sup, (text, send, values) => { asked.push({ text, values }); return send(); });
   const out = await tick(deps(spy, h.run));
-  assert.ok(!marks.some((q) => /supervise_mark\(.*, true\)/.test(q)), 'never marked closing');
+  assert.ok(asked.some((q) => q.text.includes('supervise_state')), 'the spy sees the calls of the tick');
+  assert.ok(!asked.some((q) => marking(q.text, q.values)), 'never marked closing');
   assert.ok(!has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
   assert.equal((await sql`select closing_at from cb.sessions where actor = 'sv-B1@macbook'`)[0].closing_at, null);
 });
@@ -278,13 +320,8 @@ test('a claim between mark and re-check stops the close', async () => {
   const h = fakeHerdr();
   h.live.set('sv-b1-macbook', 'w1:p9');
   // a held card lands right after the mark committed, before the re-check
-  const hooked = new Proxy(sup, {
-    apply(t, self, args: any[]) {
-      const q = Reflect.apply(t, self, args);
-      if (!/supervise_mark\(.*, true\)/.test(String(args[0]?.join?.('?')))) return q;
-      return q.then(async (r: any) => { await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' }); return r; });
-    },
-  });
+  const hooked = gate(sup, (text, send, values) => !marking(text, values) ? send()
+    : send().then(async (r: any) => { await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' }); return r; }));
   const out = await tick(deps(hooked, h.run));
   assert.ok(!has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
   assert.equal((await sql`select closing_at from cb.sessions where actor = 'sv-B1@macbook'`)[0].closing_at, null);
@@ -505,12 +542,10 @@ test('the hold re-check runs after herdr finds the pane, right before /exit', as
   let found = false;
   const run: Runner = (m, args) => { if (args[1] === 'get') found = true; return h.run(m, args); };
   // a card lands while herdr is asked for the pane: the next state read must see it
-  const hooked = new Proxy(sup, {
-    apply(t, self, args: any[]) {
-      if (!found || !/supervise_state/.test(String(args[0]?.join?.('?')))) return Reflect.apply(t, self, args);
-      found = false;
-      return card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' }).then(() => Reflect.apply(t, self, args));
-    },
+  const hooked = gate(sup, (text, send) => {
+    if (!found || !text.includes('supervise_state')) return send();
+    found = false;
+    return card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' }).then(() => send());
   });
   const out = await tick(deps(hooked, run));
   assert.ok(!has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
@@ -590,49 +625,6 @@ test('a project whose own machine (herdr null) is not this machine is skipped, s
   assert.equal((await sql`select count(*)::int as n from cb.events where actor = 'supervisor'`)[0].n, 0);
 });
 
-test('a second supervisor exits', async () => {
-  await freshDb().then((s) => clients.push(s)); // empty board: nothing a stray tick could act on
-  const holder = await conn('cb-supervisor/test', 1).reserve();
-  try {
-    assert.equal((await holder`select pg_try_advisory_lock(hashtext('cb-supervisor')) as ok`)[0].ok, true);
-    const home = mkdtempSync(join(tmpdir(), 'cb-sup-'));
-    const r = spawnSync('node', ['cli/supervise.ts', '--once'], {
-      encoding: 'utf8', timeout: 60_000,
-      env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_RUNNER_CONFIG: join(home, 'none.json'), CB_SUPERVISOR_HOME: home },
-    });
-    assert.equal(r.status, 1, r.stderr);
-    assert.match(r.stdout + r.stderr, /another supervisor is running/);
-    const dry = spawnSync('node', ['cli/supervise.ts', '--dry-run'], {
-      encoding: 'utf8', timeout: 60_000,
-      env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_RUNNER_CONFIG: join(home, 'none.json'), CB_SUPERVISOR_HOME: home },
-    });
-    assert.equal(dry.status, 0, dry.stdout + dry.stderr); // a dry run writes nothing: it previews while a supervisor runs
-  } finally {
-    await holder`select pg_advisory_unlock_all()`;
-    holder.release();
-  }
-});
-
-test('the lock survives a dropped board connection: the next check takes it again, nothing throws', { timeout: 30_000 }, async () => {
-  const sql = await freshDb(); clients.push(sql);
-  const lock = lockClient('cb-supervisor/test');
-  try {
-    assert.equal(await locked(lock), true);
-    const [{ pid }] = await lock`select pg_backend_pid() as pid`;
-    await sql`select pg_terminate_backend(${pid})`; // this client's own backend only: other test runs share the server
-    for (let i = 0; i < 50 && (await sql`select 1 from pg_stat_activity where pid = ${pid}`).length; i++) await new Promise((r) => setTimeout(r, 100));
-    await new Promise((r) => setTimeout(r, 300)); // the client sees its socket close: the next check runs on a dead connection
-    assert.equal(await locked(lock), true);
-    const [{ pid: again }] = await lock`select pg_backend_pid() as pid`;
-    assert.notEqual(again, pid);
-    const other = await conn('cb-supervisor/test', 1).reserve();
-    try { assert.equal((await other`select pg_try_advisory_lock(hashtext('cb-supervisor')) as ok`)[0].ok, false); } finally { other.release(); }
-  } finally {
-    await lock`select pg_advisory_unlock_all()`.catch(() => {});
-    await lock.end();
-  }
-});
-
 test('a throw between the mark and /exit clears the mark', async () => {
   const { sql, sup } = await setup();
   await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 21 });
@@ -641,12 +633,7 @@ test('a throw between the mark and /exit clears the mark', async () => {
   let found = false;
   const run: Runner = (m, args) => { if (args[1] === 'get') found = true; return h.run(m, args); };
   // the re-check after herdr found the pane fails (the board dropped the connection)
-  const hooked = new Proxy(sup, {
-    apply(t, self, args: any[]) {
-      if (found && /supervise_state/.test(String(args[0]?.join?.('?')))) return Promise.reject(new Error('connection lost'));
-      return Reflect.apply(t, self, args);
-    },
-  });
+  const hooked = gate(sup, (text, send) => (found && text.includes('supervise_state') ? Promise.reject(new Error('connection lost')) : send()));
   const out = await tick(deps(hooked, run));
   assert.ok(out.some((l) => /sv: tick failed: connection lost/.test(l)), out.join('\n'));
   assert.ok(!has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
@@ -689,4 +676,790 @@ test('a launch whose prompt lists repo folders: the lead is told the command is 
   assert.ok(!/\/Users\//.test(t[0].summary));
   // the full command, repo folders included, is in the PC log
   assert.ok(out.some((l) => l.includes('herdr --machine macbook agent prompt rq-q1-macbook "cb iam rq-Q1@macbook rq --role qa') && l.includes('Repos: api /Users/me/Work/rq/api, web /Users/me/Work/rq/web')), out.join('\n'));
+});
+
+// ---------------- #4559 slice 3 (Q3018): disable winds the seats down, enable restores the holders
+test('a disabled project: its idle holder is closed and keeps its card; enable restores it, even after a recent restore', async () => {
+  const { sql, sup } = await setup();
+  const B1 = 'sv-B1@macbook';
+  await session(sql, B1, 'builder', { startedMin: 30 });
+  const id = await card(sql, { assignee: B1, status: 'in_progress' });
+  await sql`update cb.events set at = now() - interval '30 minutes' where actor = ${B1}`;
+  // restored 5 minutes ago: without the enable, a seat down again now would be left for a person
+  await call('supervise_log', { project: 'sv', what: 'restore', session: B1, note: 'builder' }, sup);
+  await sql`update cb.events set at = now() - interval '5 minutes' where actor = 'supervisor' and data ->> 'what' = 'restore'`;
+  const held = () => call('supervise_mark', { actor: B1, closing: true }, sup);
+  assert.equal(await held(), false, 'an enabled project: a holder is never closed');
+
+  await sql`select cb.project_state('sv', 'disabled', 'ahmed')`;
+  const h = fakeHerdr();
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  assert.deepEqual((await tick(deps(sup, h.run))).filter((l) => /clos/.test(l)), [], 'just disabled: it has 10 minutes');
+  await sql`update cb.projects set state_at = now() - interval '11 minutes' where slug = 'sv'`;
+  await sql`update cb.events set at = now() - interval '30 minutes' where actor = ${B1}`;
+  const out = await tick(deps(sup, h.run));
+  assert.ok(has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
+  assert.ok(out.includes(`closed ${B1}`), out.join('\n'));
+  assert.equal((await sql`select assignee from cb.tasks where id = ${id}`)[0].assignee, B1, 'the card stays its');
+  assert.deepEqual((await events(sql, 'close')).map((e: any) => e.data.note), ['project disabled']);
+  assert.ok(!h.calls.some((c) => c.args[0] === 'agent' && c.args[1] === 'start'), 'nothing starts in a disabled project');
+
+  await sql`select cb.project_state('sv', 'enabled', 'ahmed')`;
+  await sql`update cb.sessions set last_seen = now() - interval '10 minutes' where actor = ${B1}`;
+  const back = fakeHerdr();
+  const again = await tick(deps(sup, back.run));
+  assert.ok(again.some((l) => l.endsWith(`restored ${B1}`)), again.join('\n'));
+});
+
+test('a project enabled again between the plan and the close keeps its holder', async () => {
+  const { sql, sup } = await setup();
+  const B1 = 'sv-B1@macbook';
+  await session(sql, B1, 'builder', { startedMin: 30 });
+  await card(sql, { assignee: B1, status: 'in_progress' });
+  await sql`select cb.project_state('sv', 'disabled', 'ahmed')`;
+  await sql`update cb.projects set state_at = now() - interval '11 minutes' where slug = 'sv'`;
+  await sql`update cb.events set at = now() - interval '30 minutes' where actor = ${B1}`;
+  const h = fakeHerdr();
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  // Ahmed enables it right after the supervisor has marked the seat closing, before it sends /exit
+  let marked = false;
+  const gated = gate(sup, (text, send) => {
+    if (marked || !text.includes('supervise_mark')) return send();
+    marked = true;
+    return send().then(async (rows: any) => { await sql`select cb.project_state('sv', 'enabled', 'ahmed')`; return rows; });
+  });
+  const out = await tick(deps(gated, h.run));
+  assert.ok(marked, out.join('\n'));
+  assert.ok(!has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
+  assert.ok(out.includes(`skip closing ${B1}: sv is enabled again`), out.join('\n'));
+  assert.equal((await sql`select closing_at from cb.sessions where actor = ${B1}`)[0].closing_at, null, 'the mark is cleared');
+});
+
+test('a disabled project: two closes a tick, and a seat the board will not close takes no place from the others', async () => {
+  const { sql, sup } = await setup();
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, count: 4 } } })}, 'ahmed')`;
+  const seats = [1, 2, 3, 4].map((n) => `sv-B${n}@macbook`);
+  const h = fakeHerdr();
+  for (const [i, s] of seats.entries()) { await session(sql, s, 'builder', { startedMin: 30 }); h.live.set(`sv-b${i + 1}-macbook`, `w1:p${i + 1}`); }
+  await sql`select cb.ensure_project('other')`;
+  await card(sql, { project: 'other', assignee: seats[0], status: 'in_progress' }); // a card of an enabled project
+  await sql`update cb.events set at = now() - interval '30 minutes' where actor = any(${seats})`;
+  await sql`select cb.project_state('sv', 'disabled', 'ahmed')`;
+  await sql`update cb.projects set state_at = now() - interval '11 minutes' where slug = 'sv'`;
+  const d = deps(sup, h.run);
+  const closed = (out: string[]) => out.filter((l) => l.startsWith('closed '));
+  const first = await tick(d);
+  assert.deepEqual(closed(first), [`closed ${seats[1]}`, `closed ${seats[2]}`], first.join('\n'));
+  assert.ok(first.includes(`skip closing ${seats[0]}: it holds work or has no session`), first.join('\n'));
+  const second = await tick(d);
+  assert.deepEqual(closed(second), [`closed ${seats[3]}`], second.join('\n'));
+  assert.ok(!second.some((l) => l.includes(seats[0]!)), 'the refusal is not repeated every tick');
+});
+
+// ---------------- #4787: a seat stopped by its model's quota
+const BANNER = 'Claude usage limit reached. Your limit will reset at 5pm.\n> \n? for shortcuts';
+const paneReads = (calls: Call[]) => calls.filter((c) => c.args[0] === 'pane' && c.args[1] === 'read');
+const screen = (text: string) => () => ({ status: 0, stdout: text, stderr: '' });
+// the pane with this id shows the banner, every other one an empty prompt
+const onPane = (id: string, text = BANNER) => (pane: string) => ({ status: 0, stdout: pane === id ? text : '> ', stderr: '' });
+// a lead and one builder holding a card (so the planner closes nothing), both running in herdr
+async function stopSetup() {
+  const { sql, sup } = await setup();
+  await session(sql, 'orch@macbook', 'lead');
+  await session(sql, 'sv-B1@macbook', 'builder');
+  await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' });
+  return { sql, sup };
+}
+const running = (h: ReturnType<typeof fakeHerdr>) => { h.live.set('orch-macbook', 'w1:p1'); h.live.set('sv-b1-macbook', 'w1:p9'); };
+
+test("#4787: an idle seat showing its CLI's limit message tells the lead once per stop", async () => {
+  const { sql, sup } = await stopSetup();
+  const h = fakeHerdr({ read: onPane('w1:p9') });
+  running(h);
+  const d = deps(sup, h.run);
+  const out = await tick(d);
+  const read = paneReads(h.calls).find((c) => c.args[2] === 'w1:p9');
+  assert.ok(read, out.join('\n'));
+  assert.deepEqual([read.m, read.args.slice(3)], ['macbook', ['--source', 'recent-unwrapped', '--lines', '40', '--format', 'text']]);
+  const told = await tells(sql);
+  assert.equal(told.length, 1, out.join('\n'));
+  assert.match(told[0].summary, /sv-B1@macbook looks stopped by its model's quota/);
+  assert.match(told[0].summary, /herdr pane w1:p9 on macbook/);
+  assert.match(told[0].summary, /holds 1 card/);
+  assert.ok(!told[0].summary.includes('reset at 5pm'), 'no pane text on the board');
+  assert.deepEqual((await events(sql, 'quota')).map((e: any) => [e.data.session, e.data.note, e.project]), [['sv-B1@macbook', 'herdr pane w1:p9', 'sv']]);
+  assert.ok(out.some((l) => l.startsWith('sv-B1@macbook looks stopped by its quota')), out.join('\n'));
+  assert.ok(!h.calls.some((c) => c.args[0] === 'pane' && c.args[1] === 'close') && !has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), 'nothing is closed');
+
+  await tick(d);
+  await tick(deps(sup, h.run)); // a restarted supervisor: the board remembers it
+  assert.equal((await tells(sql)).length, 1, 'said once');
+  assert.equal((await events(sql, 'quota')).length, 1);
+
+  // the seat did something on the board, then stopped again: a new stop
+  await sql`insert into cb.events (actor, project, kind, summary) values ('sv-B1@macbook', 'sv', 'note', 'working again')`;
+  await tick(d);
+  assert.equal((await tells(sql)).length, 2);
+  assert.equal((await events(sql, 'quota')).length, 2);
+});
+
+test('#4787: a working seat is not read; a rate limit, ordinary output and text far above the last lines are no stop', async () => {
+  const { sql, sup } = await stopSetup();
+  const working = fakeHerdr({ status: 'working', read: screen(BANNER) });
+  running(working);
+  await tick(deps(sup, working.run));
+  assert.deepEqual(paneReads(working.calls), []);
+  const far = `${BANNER.split('\n')[0]}\n\n${Array.from({ length: 30 }, (_, i) => `later line ${i}`).join('\n')}`;
+  for (const text of ['API Error: 429 rate limit exceeded\n> ', 'all fine here\n> ', far, '']) {
+    const h = fakeHerdr({ read: screen(text) });
+    running(h);
+    await tick(deps(sup, h.run));
+    assert.ok(paneReads(h.calls).length > 0, 'an idle seat is read');
+  }
+  assert.equal((await tells(sql)).length, 0);
+  assert.equal((await events(sql, 'quota')).length, 0);
+});
+
+test('#4787: a stopped lead is logged for the digest, not told', async () => {
+  const { sql, sup } = await stopSetup();
+  const h = fakeHerdr({ read: onPane('w1:p1') });
+  running(h);
+  await tick(deps(sup, h.run));
+  assert.deepEqual((await events(sql, 'quota')).map((e: any) => e.data.session), ['orch@macbook']);
+  assert.equal((await tells(sql)).length, 0);
+});
+
+test("#4787: another agent's seat is judged by its own adapter; the retry time and the seat's backups are named", async () => {
+  const { sql, sup } = await stopSetup();
+  const fallback = [{ agent: 'claude', model: 'haiku' }];
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, fallback } } })}, 'ahmed')`;
+  await sql`update cb.sessions set agent = 'codex' where actor = 'sv-B1@macbook'`;
+  process.env.CB_MCP_GATE_OK = 'codex';
+  try {
+    const h = fakeHerdr({ read: onPane('w1:p9', 'You’ve hit your usage limit. Try again in 2 hours 5 minutes.\n> ') });
+    running(h);
+    await tick(deps(sup, h.run));
+  } finally { delete process.env.CB_MCP_GATE_OK; }
+  const [told] = await tells(sql);
+  assert.match(told!.summary, /retry in about 125 min/);
+  assert.match(told!.summary, /Backups named for the seat: haiku/);
+});
+
+test('#4787: a dry run reads panes, says what it would say and writes nothing', async () => {
+  const { sql, sup } = await stopSetup();
+  const h = fakeHerdr({ read: onPane('w1:p9') });
+  running(h);
+  const out = await tick(deps(sup, h.run, { dryRun: true }));
+  assert.ok(out.includes('would say sv-B1@macbook looks stopped by its quota'), out.join('\n'));
+  assert.equal((await tells(sql)).length, 0);
+  assert.equal((await events(sql, 'quota')).length, 0);
+});
+
+// ---------------- #4787 (Q3157): the switch to a backup, where Ahmed turned it on
+const HAIKU = { agent: 'claude', model: 'haiku' }, OPUS = { agent: 'claude', model: 'opus' };
+async function switchSetup(fallback: object[] = [HAIKU], on = true) {
+  const { sql, sup } = await stopSetup();
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, ...(fallback.length ? { fallback } : {}) } } })}, 'ahmed')`;
+  if (on) await sql`select cb.project_auto_backup('sv', true, 'ahmed')`;
+  // every pane but the lead's (w1:p1) shows the banner: the builder's first pane and each one a switch opens
+  const h = fakeHerdr({ read: (pane) => ({ status: 0, stdout: pane === 'w1:p1' ? '> ' : BANNER, stderr: '' }) });
+  running(h);
+  return { sql, sup, h, d: deps(sup, h.run) };
+}
+const exits = (calls: Call[]) => calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'prompt' && c.args[3] === '/exit').map((c) => c.args[2]);
+const starts = (calls: Call[]) => calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'start');
+const prompts = (calls: Call[]) => calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'prompt' && c.args[3] !== '/exit').map((c) => c.args[3]!);
+// the seat the supervisor started binds, as its first prompt tells it to
+const binds = (sql: any, h: ReturnType<typeof fakeHerdr>, model: string) =>
+  sql`select cb.iam('macbook', ${h.live.get('sv-b1-macbook')!}, 'sv-B1@macbook', 'sv', 'builder', model => ${model})`;
+const holder = async (sql: any) => (await sql`select assignee from cb.tasks where status = 'in_progress'`)[0].assignee;
+const said = async (sql: any, re: RegExp) => (await tells(sql)).filter((t) => re.test(t.summary)).length;
+
+test('#4787: the second check that sees the stop switches the seat to its backup, which resumes its card', async () => {
+  const { sql, h, d } = await switchSetup();
+  await tick(d);
+  assert.deepEqual([exits(h.calls), starts(h.calls).length], [[], 0], 'one sighting closes nothing');
+  assert.equal(await said(sql, /next check.*switches it to haiku/), 1);
+  const out = await tick(d);
+  assert.deepEqual(exits(h.calls), ['sv-b1-macbook'], out.join('\n'));
+  assert.ok(has(h.calls, 'pane', 'close', 'w1:p9'), out.join('\n'));
+  const [start] = starts(h.calls);
+  assert.ok(start && start.args.join(' ').includes('--model haiku'), out.join('\n'));
+  assert.ok(prompts(h.calls).some((p) => p.startsWith('cb iam sv-B1@macbook sv --role builder --model haiku') && p.endsWith('then cb resume')), out.join('\n'));
+  assert.equal(await holder(sql), 'sv-B1@macbook', 'the card stays its');
+  assert.deepEqual((await events(sql, 'switch')).map((e: any) => [e.data.session, e.data.note]), [['sv-B1@macbook', 'sonnet to haiku']]);
+  assert.equal((await sql`select model from cb.seat_backups where actor = 'sv-B1@macbook'`)[0].model, 'haiku');
+  assert.equal(await said(sql, /switched sv-B1@macbook from sonnet to haiku/), 1);
+
+  // bound on the backup, holding nothing and quiet 6 minutes: not restarted back onto the seat's own model
+  await binds(sql, h, 'haiku');
+  await sql`update cb.tasks set assignee = null, status = 'done'`;
+  await sql`update cb.events set at = now() - interval '6 minutes' where actor = 'sv-B1@macbook'`;
+  await sql`update cb.sessions set started_at = now() - interval '6 minutes' where actor = 'sv-B1@macbook'`;
+  const quiet = fakeHerdr();
+  quiet.live.set('orch-macbook', 'w1:p1'); quiet.live.set('sv-b1-macbook', 'p1');
+  const later = await tick(deps(d.sql, quiet.run));
+  assert.deepEqual([exits(quiet.calls), starts(quiet.calls).length], [[], 0], later.join('\n'));
+});
+
+test('#4787: the switch off, or anything the seat does on the board between two checks, closes nothing', async () => {
+  const off = await switchSetup([HAIKU], false);
+  await tick(off.d); await tick(off.d); await tick(off.d);
+  assert.deepEqual([exits(off.h.calls), starts(off.h.calls).length], [[], 0]);
+  assert.equal(await said(off.sql, /Nothing was switched or closed/), 1);
+
+  const busy = await switchSetup();
+  await tick(busy.d);
+  await busy.sql`insert into cb.events (actor, project, kind, summary) values ('sv-B1@macbook', 'sv', 'note', 'working again')`;
+  await tick(busy.d); // a first sighting again
+  assert.deepEqual(exits(busy.h.calls), []);
+});
+
+test('#4787: the switch on in a squad the supervisor does not run: told, never switched', async () => {
+  const { sql, sup, h } = await switchSetup();
+  const { version: _v, ...squad } = (await sql`select cb.squad_get('sv', true) as s`)[0].s;
+  await sql`select cb.squad_set('sv', ${sql.json({ ...squad, supervise: false })}, 'ahmed')`;
+  const d = deps(sup, h.run);
+  await tick(d); await tick(d);
+  assert.deepEqual([exits(h.calls), starts(h.calls).length], [[], 0]);
+  assert.equal(await said(sql, /Nothing was switched or closed/), 1);
+});
+
+// #4877 (Q3232): a squad #4806 supervises with no stages switches too
+test('#4877: a supervised squad with no stages: its quota-stopped seat moves to the backup and the lead is told', async () => {
+  const { sql, h, d } = await switchSetup();
+  await sql`select cb.project_pipeline('sv', false, 'ahmed')`;
+  await tick(d);
+  assert.deepEqual([exits(h.calls), starts(h.calls).length], [[], 0], 'one sighting closes nothing');
+  assert.deepEqual([await said(sql, /next check.*switches it to haiku/), await said(sql, /Nothing was switched or closed/)], [1, 0]);
+  const out = await tick(d);
+  assert.deepEqual(exits(h.calls), ['sv-b1-macbook'], out.join('\n'));
+  const [start] = starts(h.calls);
+  assert.ok(start && start.args.join(' ').includes('--model haiku'), out.join('\n'));
+  assert.equal(await holder(sql), 'sv-B1@macbook', 'the card stays its');
+  assert.deepEqual((await events(sql, 'switch')).map((e: any) => [e.data.session, e.data.note]), [['sv-B1@macbook', 'sonnet to haiku']]);
+  assert.equal((await sql`select model from cb.seat_backups where actor = 'sv-B1@macbook'`)[0].model, 'haiku');
+  assert.equal(await said(sql, /switched sv-B1@macbook from sonnet to haiku/), 1);
+});
+
+test("#4787: quota words that are not in the CLI's banner spot are told, never switched", async () => {
+  const { sql, sup } = await switchSetup();
+  // the seat's own last answer quotes the banner: a quota match, but not the CLI's limit message
+  const quoted = '● The adapter looks for this line:\n  ⎿ grep\n● Claude usage limit reached is what it matches.\n> ';
+  const h = fakeHerdr({ read: (pane) => ({ status: 0, stdout: pane === 'w1:p1' ? '> ' : quoted, stderr: '' }) });
+  running(h);
+  const d = deps(sup, h.run);
+  await tick(d); await tick(d); await tick(d);
+  assert.deepEqual([exits(h.calls), starts(h.calls).length], [[], 0]);
+  assert.equal(await said(sql, /will not switch it.*Nothing was switched or closed/s), 1);
+  assert.deepEqual([(await events(sql, 'quota')).length, (await events(sql, 'switch')).length, (await events(sql, 'no_backup')).length], [1, 0, 0]);
+});
+
+// R1 on 1d020fc: the board's once-only note was also the second sighting, so any later banner switched at once
+// a builder whose screen the test changes between checks
+async function screenSetup() {
+  const { sql, sup } = await switchSetup();
+  const shown = { stdout: BANNER, status: 0 };
+  const h = fakeHerdr({ read: (pane) => (pane === 'w1:p1' ? { status: 0, stdout: '> ', stderr: '' } : { ...shown, stderr: '' }) });
+  running(h);
+  return { sql, sup, h, shown, d: deps(sup, h.run) };
+}
+const QUOTED = '● The adapter looks for this line:\n● Claude usage limit reached is what it matches.\n> ';
+
+for (const [name, between] of [['an ordinary screen', { stdout: 'all fine\n> ', status: 0 }], ['the words in its own output', { stdout: QUOTED, status: 0 }],
+  ['a screen herdr cannot read', { stdout: '', status: 1 }]] as const) {
+  test(`#4787: only two checks in a row at the banner spot switch; ${name} between them starts over`, async () => {
+    const { h, shown, d } = await screenSetup();
+    await tick(d);
+    Object.assign(shown, between);
+    await tick(d);
+    Object.assign(shown, { stdout: BANNER, status: 0 });
+    await tick(d);
+    assert.deepEqual(exits(h.calls), [], 'one banner after the break');
+    await tick(d);
+    assert.deepEqual(exits(h.calls), ['sv-b1-macbook'], 'two in a row');
+  });
+}
+
+test('#4787: a working check between two banners starts over; so does a new supervisor', async () => {
+  const { sup, h, d } = await screenSetup();
+  await tick(d);
+  const busy = fakeHerdr({ status: 'working' });
+  running(busy);
+  await tick(deps(sup, busy.run, { memory: d.memory }));
+  await tick(d);
+  assert.deepEqual(exits(h.calls), [], 'one banner after it worked');
+  await tick(deps(sup, h.run)); // restarted: it has seen nothing
+  assert.deepEqual(exits(h.calls), []);
+});
+
+test('#4787: an alert for quoted words counts for no sighting: the real banner must then be seen twice', async () => {
+  const { sql, h, shown, d } = await screenSetup();
+  shown.stdout = QUOTED;
+  await tick(d); await tick(d);
+  shown.stdout = BANNER;
+  await tick(d);
+  assert.deepEqual([exits(h.calls), (await events(sql, 'quota')).length], [[], 1], 'told once, and not switched on the first banner');
+  await tick(d);
+  assert.deepEqual(exits(h.calls), ['sv-b1-macbook']);
+});
+
+// R1 on 1d020fc: the backup was recorded from the squad as saved then, and the one planned before was started
+const OTHER = { ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, fallback: [OPUS] } } };
+for (const [name, at, closed] of [['before /exit', 'supervise_mark', 0], ['after /exit, before the record', 'cb.seat_switch', 1]] as const) {
+  test(`#4787: a squad saved during the close, ${name}: no backup is recorded and the removed one is not started`, async () => {
+    const { sql, sup, h, d } = await switchSetup();
+    await tick(d);
+    let saved = false;
+    const gated = gate(sup, (text, send) => {
+      if (saved || !text.includes(at)) return send();
+      saved = true;
+      const save = () => sql`select cb.squad_set('sv', ${sql.json(OTHER)}, 'ahmed')`;
+      // the mark: saved right after it, before the re-check. The record: saved right before it
+      return at === 'supervise_mark' ? send().then(async (rows: any) => { await save(); return rows; }) : save().then(() => send());
+    });
+    const out = await tick(deps(gated, h.run, { memory: d.memory }));
+    assert.ok(saved, out.join('\n'));
+    assert.equal(exits(h.calls).length, closed, out.join('\n'));
+    assert.equal((await sql`select count(*)::int as n from cb.seat_backups`)[0].n, 0, out.join('\n'));
+    assert.ok(!starts(h.calls).some((c) => c.args.join(' ').includes('--model haiku')), out.join('\n'));
+  });
+}
+
+test('#4787: a seat that acts after the mark, right before /exit, is not closed', async () => {
+  const { sql, sup, h, d } = await switchSetup();
+  await tick(d);
+  let marked = false;
+  const gated = gate(sup, (text, send) => {
+    if (marked || !text.includes('supervise_mark')) return send();
+    marked = true;
+    return send().then(async (rows: any) => { await sql`insert into cb.events (actor, project, kind, summary) values ('sv-B1@macbook', 'sv', 'note', 'working again')`; return rows; });
+  });
+  const out = await tick(deps(gated, h.run, { memory: d.memory }));
+  assert.ok(marked, out.join('\n'));
+  assert.deepEqual(exits(h.calls), [], out.join('\n'));
+  assert.equal((await sql`select count(*)::int as n from cb.seat_backups`)[0].n, 0);
+  assert.equal((await sql`select closing_at from cb.sessions where actor = 'sv-B1@macbook'`)[0].closing_at, null);
+});
+
+test('#4787: a stop on the backup goes to the next one; past the last the seat stays and the lead is told once', async () => {
+  const { sql, h, d } = await switchSetup([HAIKU, OPUS]);
+  await tick(d); await tick(d);
+  assert.equal(starts(h.calls).length, 1);
+  await binds(sql, h, 'haiku');
+  await tick(d); await tick(d);
+  assert.equal(starts(h.calls).length, 2);
+  assert.ok(starts(h.calls)[1]!.args.join(' ').includes('--model opus'));
+  await binds(sql, h, 'opus');
+  await tick(d); await tick(d); await tick(d);
+  assert.deepEqual([starts(h.calls).length, exits(h.calls).length], [2, 2]);
+  assert.equal((await events(sql, 'no_backup')).length, 1);
+  assert.equal(await said(sql, /no backup that can start/), 1);
+  assert.deepEqual((await events(sql, 'switch')).map((e: any) => e.data.note), ['sonnet to haiku', 'haiku to opus']);
+});
+
+test('#4787: no backups: the seat stays; a backup this machine cannot start is passed over; the lead is never switched', async () => {
+  const none = await switchSetup([]);
+  await tick(none.d); await tick(none.d); await tick(none.d);
+  assert.deepEqual(exits(none.h.calls), []);
+  assert.equal(await said(none.sql, /no backup that can start/), 1);
+
+  const skip = await switchSetup([{ agent: 'codex', model: 'gpt-5' }, HAIKU]); // codex: its MCP gate is unset here
+  await tick(skip.d); await tick(skip.d);
+  assert.ok(starts(skip.h.calls)[0]!.args.join(' ').includes('--model haiku'));
+  assert.equal((await skip.sql`select n from cb.seat_backups`)[0].n, 2);
+
+  const lead = await switchSetup();
+  const h = fakeHerdr({ read: (pane) => ({ status: 0, stdout: pane === 'w1:p1' ? BANNER : '> ', stderr: '' }) });
+  running(h);
+  const ld = deps(lead.sup, h.run);
+  await tick(ld); await tick(ld);
+  assert.deepEqual([exits(h.calls), starts(h.calls).length], [[], 0]);
+});
+
+test('#4787: a dry run of the second check says the switch and does none of it', async () => {
+  const { sql, h, sup, d } = await switchSetup();
+  await tick(d);
+  const out = await tick(deps(sup, h.run, { dryRun: true, memory: d.memory }));
+  assert.ok(out.includes('would switch sv-B1@macbook (sonnet to haiku)'), out.join('\n'));
+  assert.deepEqual([exits(h.calls), starts(h.calls).length], [[], 0]);
+  assert.equal((await sql`select count(*)::int as n from cb.seat_backups`)[0].n, 0);
+});
+
+// every project with a squad is checked: claude-board itself has no stages, and its stopped reviewers are why #4787 exists
+for (const [name, off] of [
+  ['a squad with no stages and supervise off', async (sql: any) => { await sql`select cb.project_pipeline('sv', false, 'ahmed')`;
+    await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, supervise: false })}, 'ahmed')`; }],
+  ['a squad with supervise off', (sql: any) => sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, supervise: false })}, 'ahmed')`],
+] as const) {
+  test(`#4787: ${name} has its stopped seat told; nothing is started, restored or closed`, async () => {
+    const { sql, sup } = await stopSetup();
+    await off(sql);
+    await card(sql); // waiting work: a supervised squad would start a builder for it
+    await session(sql, 'sv-B2@macbook', 'builder', { live: false });
+    await card(sql, { assignee: 'sv-B2@macbook', status: 'in_progress' }); // down and holding: it would restore it
+    const h = fakeHerdr({ read: onPane('w1:p9') });
+    running(h);
+    const d = deps(sup, h.run);
+    await tick(d);
+    const out = await tick(d);
+    assert.deepEqual((await events(sql, 'quota')).map((e: any) => e.data.session), ['sv-B1@macbook'], out.join('\n'));
+    assert.equal((await tells(sql)).length, 1);
+    assert.ok(h.calls.every((c) => (c.args[0] === 'agent' && c.args[1] === 'list') || (c.args[0] === 'pane' && c.args[1] === 'read')), JSON.stringify(h.calls));
+    assert.equal((await sql`select count(*)::int as n from cb.events where actor = 'supervisor' and data ->> 'what' <> 'quota'`)[0].n, 0);
+  });
+}
+
+test('#4787: a disabled project that the supervisor does not run is left alone', async () => {
+  const { sql, sup } = await stopSetup();
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, supervise: false })}, 'ahmed')`;
+  await sql`select cb.project_state('sv', 'disabled', 'ahmed')`;
+  const h = fakeHerdr({ read: onPane('w1:p9') });
+  running(h);
+  await tick(deps(sup, h.run));
+  assert.deepEqual(h.calls, []);
+  assert.equal((await events(sql, 'quota')).length, 0);
+});
+
+test('#4787: a pane that cannot be read is said once, until it reads again', async () => {
+  const { sql, sup } = await stopSetup();
+  let broken = true;
+  const h = fakeHerdr({ read: () => (broken ? { status: 1, stdout: '', stderr: 'no such pane' } : { status: 0, stdout: '> ', stderr: '' }) });
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  const d = deps(sup, h.run);
+  const said = (out: string[]) => out.filter((l) => l.startsWith('cannot check sv-B1@macbook for a quota stop')).length;
+  assert.equal(said(await tick(d)), 1);
+  assert.equal(said(await tick(d)), 0);
+  broken = false;
+  await tick(d);
+  broken = true;
+  assert.equal(said(await tick(d)), 1);
+});
+
+test('#4806: the supervisor says which projects it acts on, at its first tick and when the list changes', async () => {
+  const { sql, sup } = await setup(['sv', 'two']);
+  await sql`select cb.project_pipeline('two', false, 'ahmed')`;
+  const d = deps(sup, fakeHerdr().run);
+  const named = async () => (await tick(d)).filter((l) => l.startsWith('acts on'));
+  assert.deepEqual(await named(), ['acts on: sv, two']);
+  assert.deepEqual(await named(), [], 'said once');
+  await sql`select cb.project_state('two', 'disabled', 'ahmed')`;
+  assert.deepEqual(await named(), ['acts on: sv, two (winding down)']);
+  for (const p of ['sv', 'two']) await sql`select cb.squad_set(${p}, ${sql.json({ ...SQUAD, supervise: false })}, 'ahmed')`;
+  assert.deepEqual(await named(), ['acts on: no project (no squad has supervise on)']);
+});
+
+// a pipeline lead reads it in the digest, which only pipeline projects get
+test('#4816: with no pipeline the lead is told once of a seat down again after a restore; in a pipeline only the digest says it', async () => {
+  for (const pipeline of [false, true]) {
+    const { sql, sup } = await setup();
+    await sql`select cb.project_pipeline('sv', ${pipeline}, 'ahmed')`;
+    await session(sql, 'orch@macbook', 'lead');
+    await session(sql, 'sv-B2@macbook', 'builder', { live: false });
+    await card(sql, { assignee: 'sv-B2@macbook', status: 'in_progress' });
+    await call('supervise_log', { project: 'sv', what: 'restore', session: 'sv-B2@macbook', note: null }, sup);
+    const d = deps(sup, fakeHerdr().run);
+    await tick(d);
+    await tick(d);
+    assert.equal((await events(sql, 'down_again')).length, 1);
+    const told = await tells(sql);
+    assert.equal(told.length, pipeline ? 0 : 1, JSON.stringify(told));
+    if (!pipeline) assert.match(told[0].summary, /sv-B2@macbook is down again after a restore.*restore it by hand/s);
+  }
+});
+
+// ---- #4958: the supervisor process and its lease thread, on the worker API with no database address ----
+const apiOnly = { skip: !API && 'test/supervise-api-mode.test.ts runs it' };
+/** A key of `kind` from the test database, installed as the supervisor's, and the environment that goes with it. */
+async function supervisorEnv(sql: any, kind = 'supervisor') {
+  const [row] = await sql`select cb.key_issue('testbox', ${kind}, null) as key`;
+  const dir = mkdtempSync(join(tmpdir(), 'cb-sup-key-'));
+  return { env: worker!.env(row!.key, dir, 'supervisor'), keyFile: join(dir, 'supervisor.key'), id: String(row!.key).split('_')[1]! };
+}
+/** `cli/supervise.ts` as its own process, against the test's API. No project is supervised here and no runner.json is
+ *  found, so its tick asks herdr for nothing. */
+function supervise(env: Record<string, string | undefined>, args = ['--once'], timeoutMs = 60_000): Promise<{ code: number | null; out: string }> {
+  assert.ok(env.CB_BOARD_URL && !env.CB_DATABASE_URL, 'a supervisor started by a test is given the test API');
+  const home = mkdtempSync(join(tmpdir(), 'cb-sup-home-'));
+  const child = spawn(process.execPath, ['cli/supervise.ts', ...args], {
+    env: { ...process.env, CB_SUPERVISOR_HOME: home, CB_RUNNER_CONFIG: join(home, 'no-runner.json'), CB_MACHINE: 'testbox', ...env },
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  let out = '';
+  child.stdout!.on('data', (b) => { out += b; });
+  child.stderr!.on('data', (b) => { out += b; });
+  const hung = setTimeout(() => child.kill(), timeoutMs);
+  return new Promise((ok) => child.on('close', (code) => { clearTimeout(hung); ok({ code, out }); }));
+}
+const liveLeases = async (sql: any) => (await sql`select holder from cb.leases where expires_at > now()`).map((r: any) => r.holder);
+
+test('cb supervise runs a tick over the API: takes the lease, and gives it back', apiOnly, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const { env } = await supervisorEnv(sql);
+  const from = worker!.seen.length;
+  const r = await supervise(env);
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /supervisor up \(cb-supervisor\/[0-9a-f]{7}\)/);
+  assert.doesNotMatch(r.out, /tick failed|ECONNREFUSED/);
+  const asked = worker!.seen.slice(from);
+  for (const fn of ['lease_take', 'board_now', 'supervised_projects', 'sessions_live', 'lease_release']) assert.ok(asked.includes(fn), `${fn}: ${asked}`);
+  assert.deepEqual(await liveLeases(sql), []);
+});
+
+test('cb supervise over the API exits when another holds the lease; a dry run takes none', apiOnly, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const { env } = await supervisorEnv(sql);
+  const other = conn('cb-supervisor/test');
+  await call('lease_take', { name: 'supervisor', holder: 'another-pc pid 1' }, other);
+  const second = await supervise(env);
+  assert.equal(second.code, 1, second.out);
+  assert.match(second.out, /another supervisor is running: another-pc pid 1 holds the lease/);
+  const from = worker!.seen.length;
+  const dry = await supervise(env, ['--dry-run']);
+  assert.equal(dry.code, 0, dry.out);
+  assert.ok(worker!.seen.slice(from).includes('supervised_projects'), dry.out);
+  assert.ok(!worker!.seen.slice(from).some((fn) => fn.startsWith('lease_')), `${worker!.seen.slice(from)}`);
+  assert.deepEqual(await liveLeases(sql), ['another-pc pid 1']);
+});
+
+test('cb supervise with no supervisor key, or another kind of key in its place, stops and names it', apiOnly, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const { env } = await supervisorEnv(sql);
+  const from = worker!.seen.length;
+  const none = await supervise({ ...env, CB_KEY_DIR: mkdtempSync(join(tmpdir(), 'cb-sup-nokey-')) });
+  assert.equal(none.code, 1, none.out);
+  assert.match(none.out, /no supervisor key.*cb key install supervisor/);
+  assert.doesNotMatch(none.out, /^\s+at /m);
+  const wrong = await supervise((await supervisorEnv(sql, 'machine')).env);
+  assert.equal(wrong.code, 1, wrong.out);
+  assert.match(wrong.out, /holds a machine key.*cb key install supervisor/);
+  assert.doesNotMatch(none.out + wrong.out, /cbk1_/);
+  assert.deepEqual(worker!.seen.slice(from), []);
+});
+
+test('the lease thread renews over the API, and says when the lease is no longer its own', apiOnly, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const { env, keyFile } = await supervisorEnv(sql);
+  const board = apiBoard({ url: env.CB_BOARD_URL!, keyFile, code: 'test' }); clients.push(board);
+  const { token } = await call('lease_take', { name: 'supervisor', holder: 'testbox pid 1' }, board);
+  const until = async (done: () => boolean | Promise<boolean>, what: string) => {
+    for (let i = 0; i < 200; i++) { if (await done()) return; await new Promise((r) => setTimeout(r, 50)); }
+    assert.fail(`timed out: ${what}`);
+  };
+  const from = worker!.seen.length;
+  let lost = '';
+  const said: string[] = [];
+  const renewal = keepAliveApart(token, { app: 'cb-supervisor/test', via: { mode: 'api', url: env.CB_BOARD_URL!, keyFile },
+    every: 100, silentMs: 60_000, abort: () => {}, lost: (why) => { lost = why; }, say: (line) => said.push(line) });
+  try {
+    await until(() => worker!.seen.slice(from).filter((fn) => fn === 'lease_renew').length >= 2, `two renewals; ${said}`);
+    assert.equal(lost, '');
+    await sql`delete from cb.leases`;
+    await until(() => lost !== '', `the loss; ${said}`);
+    assert.match(lost, /no longer this supervisor's/);
+  } finally { await renewal.stop(); }
+});
+
+// ---- #4969: a revoked supervisor key exits at start and while running, naming cb key check supervisor ----
+test('#4969: cb supervise with a revoked supervisor key exits at start and names cb key check supervisor', apiOnly, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const { env, id } = await supervisorEnv(sql);
+  await sql`select cb.key_revoke(${id})`;
+  const from = worker!.seen.length;
+  // without --once: before the fix, hello() swallowed 401 and the process kept looping every 60 s
+  const r = await supervise(env, [], 8_000);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /refused this machine's supervisor key \(401\): run cb key check supervisor;/);
+  assert.doesNotMatch(r.out, /supervisor up|board unreachable|tick failed|cbk1_|^\s+at /m);
+  const dry = await supervise(env, ['--dry-run'], 8_000);
+  assert.equal(dry.code, 1, dry.out);
+  assert.match(dry.out, /cb key check supervisor/);
+  assert.deepEqual(worker!.seen.slice(from), []);
+});
+
+test('#4969: a supervisor key revoked while running aborts the tick and ends the lease thread like a lost lease', apiOnly, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const { env, keyFile, id } = await supervisorEnv(sql);
+  const board = apiBoard({ url: env.CB_BOARD_URL!, keyFile, code: 'test', kind: 'supervisor' }); clients.push(board);
+  const { token } = await call('lease_take', { name: 'supervisor', holder: 'testbox pid 1' }, board);
+  const until = async (done: () => boolean, what: string) => {
+    for (let i = 0; i < 200; i++) { if (done()) return; await new Promise((r) => setTimeout(r, 50)); }
+    assert.fail(`timed out: ${what}`);
+  };
+  const from = worker!.seen.length;
+  const did: string[] = [], said: string[] = [];
+  const renewal = keepAliveApart(token, { app: 'cb-supervisor/test', via: { mode: 'api', url: env.CB_BOARD_URL!, keyFile },
+    every: 100, silentMs: 60_000, abort: () => did.push('abort'), lost: (why) => did.push(why), say: (line) => said.push(line) });
+  try {
+    await until(() => worker!.seen.slice(from).filter((fn) => fn === 'lease_renew').length >= 2, `two renewals; ${said}`);
+    assert.deepEqual(did, []);
+    await sql`select cb.key_revoke(${id})`;
+    await until(() => did.length >= 2, `revocation; ${said}`);
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(did.length, 2, did.join(' | '));
+    assert.equal(did[0], 'abort', 'the tick is aborted first');
+    assert.match(did[1]!, /refused this machine's supervisor key \(401\): run cb key check supervisor;/);
+    assert.equal(renewal.sure(), false);
+  } finally { await renewal.stop(); }
+});
+
+test('#4969: a key revoked mid-tick ends cb supervise; a proxy 401 without x-cb-proto does not', apiOnly, async () => {
+  const stubServer = async (answer: (url: string, n: number) => { status?: number; body?: unknown; bare?: boolean }) => {
+    let n = 0;
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        const r = answer(req.url!, ++n);
+        res.writeHead(r.status ?? 200, { 'content-type': 'application/json', ...(r.bare ? {} : { 'x-cb-proto': '1' }) });
+        res.end(r.body === undefined ? '<html>sign in</html>' : JSON.stringify(r.body));
+      });
+    });
+    await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+    const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), 'cb-sup-stub-'));
+    writeFileSync(join(dir, 'supervisor.key'), `cbk1_0123456789_${'S'.repeat(43)}\n${new URL(url).origin}\n`);
+    return {
+      env: { CB_BOARD_URL: url, CB_KEY_DIR: dir, CB_DATABASE_URL: '' },
+      close: () => { server.closeAllConnections(); server.close(); },
+    };
+  };
+  const ok = (result: unknown) => ({ body: { ok: true, result } });
+  const hello = { body: { ok: true, key: '0123456789', kind: 'supervisor', machine: 'testbox', runner: null, release: 'test' } };
+  // revoked during supervise_state (inside tick()'s per-project try/catch)
+  const mid = await stubServer((url) => {
+    if (url === '/w/v1/hello') return hello;
+    if (url.endsWith('/lease_take')) return ok({ token: '00000000-0000-0000-0000-000000000001' });
+    if (url.endsWith('/lease_renew')) return ok(true);
+    if (url.endsWith('/board_now')) return ok({ $date: new Date().toISOString() });
+    if (url.endsWith('/supervised_projects')) return ok([{ slug: 'sv' }]);
+    if (url.endsWith('/supervise_state')) return { status: 401, body: { ok: false, error: 'unknown or revoked worker key' } };
+    return ok([]);
+  });
+  try {
+    const r = await supervise(mid.env, [], 8_000);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /refused this machine's supervisor key \(401\): run cb key check supervisor;/);
+    assert.doesNotMatch(r.out, /tick failed/);
+  } finally { mid.close(); }
+  // bare 401 from a proxy on hello() does not exit: the process goes on when the board answers
+  let sawHello = 0;
+  const proxy = await stubServer((url) => {
+    if (url === '/w/v1/hello' && ++sawHello === 1) return { status: 401, bare: true };
+    if (url.endsWith('/lease_take')) return ok({ token: '00000000-0000-0000-0000-000000000002' });
+    if (url.endsWith('/lease_renew')) return ok(true);
+    if (url.endsWith('/lease_release')) return ok(true);
+    if (url.endsWith('/board_now')) return ok({ $date: new Date().toISOString() });
+    return ok([]);
+  });
+  try {
+    const r = await supervise(proxy.env, ['--once'], 8_000);
+    assert.equal(r.code, 0, r.out);
+  } finally { proxy.close(); }
+});
+
+// ---- #5008: Codex provider refusal detection and lead notification (never resent, rephrased, switched or closed) ----
+test('#5008: a Codex seat stuck on a provider refusal is logged once, tells the lead with its held card, and never resends, switches or closes', async () => {
+  const { sql, sup } = await setup();
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, fallback: [HAIKU] } } })}, 'ahmed')`;
+  await sql`select cb.project_auto_backup('sv', true, 'ahmed')`;
+  await session(sql, 'orch@macbook', 'lead');
+  await session(sql, 'sv-B1@macbook', 'builder', { agent: 'codex', model: 'gpt-6.1-sol' });
+  const held = await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' });
+  const REFUSAL_SCREEN = "› Please review this PR\n■ This content can't be shown.\n› \n  gpt-6.1-sol high · 95% left · ~/w/sq-board";
+  const h = fakeHerdr({ read: onPane('w1:p9', REFUSAL_SCREEN) });
+  h.live.set('orch-macbook', 'w1:p1');
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  process.env.CB_MCP_GATE_OK = 'codex';
+  try {
+    // dry run says what it would say and writes nothing
+    const dry = await tick(deps(sup, h.run, { dryRun: true }));
+    assert.ok(dry.includes('would say sv-B1@macbook is stuck on a provider refusal'), dry.join('\n'));
+    assert.equal((await tells(sql)).length, 0);
+    assert.equal((await events(sql, 'refused')).length, 0);
+
+    // real ticks (twice, even with auto_backup on): logged once, told once with card id, never switched/closed/prompted
+    const d = deps(sup, h.run);
+    await tick(d);
+    await tick(d);
+    const ev = await events(sql, 'refused');
+    assert.equal(ev.length, 1);
+    assert.deepEqual([ev[0].data.session, ev[0].data.note], ['sv-B1@macbook', 'herdr pane w1:p9']);
+    const told = await tells(sql);
+    assert.equal(told.length, 1, JSON.stringify(told));
+    assert.match(told[0].summary, /sv-B1@macbook is stuck on a provider refusal/);
+    assert.ok(told[0].summary.includes(`#${held}`), told[0].summary);
+    assert.match(told[0].summary, /Nothing was resent, rephrased, switched or closed/);
+    assert.ok(!told[0].summary.includes("This content can't be shown"), 'pane text never reaches the board');
+    // no prompt, no /exit, no switch, no start
+    assert.deepEqual(prompts(h.calls), []);
+    assert.deepEqual(exits(h.calls), []);
+    assert.equal(starts(h.calls).length, 0);
+    assert.equal((await events(sql, 'switch')).length, 0);
+    assert.equal((await events(sql, 'quota')).length, 0);
+    // sessions_overview shows the seat as stuck
+    const row = (await sql`select cb.sessions_overview('sv') as r`)[0].r.find((x: any) => x.actor === 'sv-B1@macbook');
+    assert.equal(row.stuck, 'provider refusal');
+  } finally { delete process.env.CB_MCP_GATE_OK; }
+});
+
+test('#5008: a refused Codex seat holding no cards is not idle-closed and reports no open cards; fresh restart allows a later report', async () => {
+  const { sql, sup } = await setup();
+  await session(sql, 'orch@macbook', 'lead');
+  await session(sql, 'sv-B1@macbook', 'builder', { agent: 'codex', model: 'gpt-6.1-sol', startedMin: 30 });
+  const REFUSAL_SCREEN = "■ This content can’t be shown.\n› ";
+  const h = fakeHerdr({ read: onPane('w1:p9', REFUSAL_SCREEN) });
+  h.live.set('orch-macbook', 'w1:p1');
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  process.env.CB_MCP_GATE_OK = 'codex';
+  try {
+    await tick(deps(sup, h.run));
+    assert.deepEqual(exits(h.calls), [], 'refused seat has safeToClose: false, so idle close does not close it');
+    const told1 = await tells(sql);
+    assert.equal(told1.length, 1);
+    assert.match(told1[0].summary, /holds no open cards/);
+    // restart fresh: started_at moves forward, so a new refusal is reported again
+    await sql`update cb.sessions set started_at = clock_timestamp() where actor = 'sv-B1@macbook'`;
+    await tick(deps(sup, h.run));
+    assert.equal((await tells(sql)).length, 2);
+    assert.equal((await events(sql, 'refused')).length, 2);
+  } finally { delete process.env.CB_MCP_GATE_OK; }
+});
+
+test('#5008: a known refused Codex seat is not closed or restarted when a later pane read fails, while normal idle seats still close', async () => {
+  const { sql, sup } = await setup();
+  // squad wants builder on gpt-6.1-sol; sv-B1 runs an older model and is quiet 30 min (eligible for both idle close and setting restart)
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 2, agent: 'codex', model: 'gpt-6.1-sol', machine: 'macbook' } } })}, 'ahmed')`;
+  await session(sql, 'orch@macbook', 'lead');
+  await session(sql, 'sv-B1@macbook', 'builder', { agent: 'codex', model: 'gpt-5.1-codex', startedMin: 30 });
+  await session(sql, 'sv-B2@macbook', 'builder', { agent: 'codex', model: 'gpt-6.1-sol', startedMin: 30 });
+  const REFUSAL_SCREEN = "■ This content can't be shown.\n› ";
+  let failRead = false;
+  const h = fakeHerdr({
+    read: (pane) => {
+      if (pane === 'w1:p9') return failRead ? { status: 1, stdout: '', stderr: 'pane read failed' } : { status: 0, stdout: REFUSAL_SCREEN, stderr: '' };
+      return { status: 0, stdout: '• All clear.\n› ', stderr: '' };
+    },
+  });
+  h.live.set('orch-macbook', 'w1:p1');
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  h.live.set('sv-b2-macbook', 'w1:p8');
+  process.env.CB_MCP_GATE_OK = 'codex';
+  try {
+    const d = deps(sup, h.run);
+    // tick 1: B1 is refused (not closed/restarted), B2 is a normal 30-min idle seat (closed normally)
+    await tick(d);
+    assert.deepEqual(exits(h.calls), ['sv-b2-macbook'], 'normal idle seat closes while refused B1 stays open');
+    assert.equal((await events(sql, 'refused')).length, 1);
+    // tick 2: B1 pane read now fails -> standing refusal (refused_told=true) still blocks idle close and setting restart
+    failRead = true;
+    const callsBefore = h.calls.length;
+    await tick(d);
+    const later = h.calls.slice(callsBefore);
+    assert.deepEqual(exits(later), [], 'refused seat must not receive /exit when pane read fails');
+    assert.deepEqual(prompts(later), [], 'refused seat must not receive any prompt when pane read fails');
+    assert.equal(starts(later).length, 0, 'refused seat must not be restarted when pane read fails');
+    assert.equal((await events(sql, 'close')).some((e: any) => e.data.session === 'sv-B1@macbook'), false);
+    assert.equal((await events(sql, 'restart')).length, 0);
+    assert.equal((await events(sql, 'switch')).length, 0);
+  } finally { delete process.env.CB_MCP_GATE_OK; }
 });

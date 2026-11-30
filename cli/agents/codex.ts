@@ -6,8 +6,11 @@ import { classifyAgentGet, realRun } from '../squad-up.ts';
 import type { Runner } from '../squad-up.ts';
 import { HANDLED_TOOLS } from '../../kit/guard/shim-codex.mjs';
 import type { AgentAdapter, AgentState, LaunchInput, QuotaSignal } from './types.ts';
+import { atBannerBlock, atBannerSpot } from './screen.ts';
 import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import { codexPreseed } from './trust.ts';
+import { join } from 'node:path';
+import { checkedEffort } from './effort.ts';
 
 /** Never a Claude model name: spec section 3 (catches a copy-paste when `agent` changes but `model` does not). */
 export const CLAUDE_MODEL_NAMES = ['opus', 'sonnet', 'haiku', 'fable'] as const;
@@ -29,6 +32,17 @@ const STATES = new Set<string>(['idle', 'working', 'blocked', 'done']);
 // "Your workspace is out of credits.", and the model switch notice "Automatically switched to <model> due to usage limits."
 const QUOTA = /You[’']ve hit your usage limit[^\n]*|Your workspace is out of credits[^\n]*|You hit your spend cap[^\n]*/i;
 const RATE = /exceeded retry limit, last status: 429|Automatically switched to [^\n]* due to usage limits/i;
+// #4787: the limit message as the CLI prints it: behind its error mark, or at the first column (indented with no mark
+// is a wrapped line of the agent's own answer)
+const BANNER = /^(?:[ \t]*■[ \t]*)?(?:You[’']ve hit your usage limit|Your workspace is out of credits|You hit your spend cap)/i;
+// #5008: OpenAI/Codex provider refusal: once one turn is refused, every later turn in that conversation is refused too
+// ("This content can't be shown", usage-policy flag, or the cybersecurity "apply for Daybreak" notice). Checked only at
+// the banner spot right above the input area so agent prose or an earlier turn's text is never mistaken for a refusal.
+const REFUSAL_LINE = /^(?:[ \t]*[■•●][ \t]*)?This content can[’']t be shown\b|^(?:[ \t]*■[ \t]*)?(?:Invalid prompt:[^\n]*(?:usage polic|limited access to this content)|We[’']ve limited access to this content)/i;
+const REFUSAL_ERROR = /^[ \t]*■[ \t]*/;
+const REFUSAL_BODY = /This content can[’']t be shown|violat(?:e|ing) our usage polic|limited access to this content|apply for Daybreak/i;
+const isCodexRefusal = (paneTail: string) =>
+  atBannerBlock(paneTail, (block) => REFUSAL_LINE.test(block) || (REFUSAL_ERROR.test(block) && REFUSAL_BODY.test(block)));
 const RETRY_IN = /try again in\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m)\b\s*,?\s*(?:and\s+)?)+)/i;
 const UNIT_SEC: Record<string, number> = { d: 86400, h: 3600, m: 60 };
 /** #4002: Codex opens its skill ($) or mention (@) popup while the last word starts with one, and the Enter that submits
@@ -56,12 +70,14 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
     buildLaunch(l: LaunchInput) {
       const bad = codexModelProblem(l.model);
       if (bad) throw new Error(`codex seat ${l.name}: ${bad}`);
+      const effort = checkedEffort('codex', l.name, l.effort);
       const env = withNoPrompt(stripClaudeOnly(l.env));
       return {
         kind: 'codex',
         args: [
           '--no-daemon', // without it Codex joins the shared daemon, and the daemon's env (not the pane's) would reach the seat
           ...(l.model ? ['-m', l.model] : []),
+          ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : []),
           '-a', 'never', // never ask a person: a failed command goes back to the model; the guard hook is the fence
           // #4002 install gate (Ahmed, Q3004): Codex runs hooks only once a person trusts them, and Esc on "Hooks need
           // review" goes on without them (the guard fails open). With this flag the installed hooks always run; the
@@ -104,9 +120,14 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
     },
 
     // herdr 0.9.5 reads Codex's terminal title for the state. A startup dialog (update, hooks review, trust) reads as blocked.
-    async readStatus(_seat, herdrAgent) {
+    // #5008: when paneTail is given and the turn is not running, a provider refusal at the bottom of the screen puts the
+    // conversation into a stuck 'refused' state (every later turn is refused too), never safe to close behind the lead's back.
+    async readStatus(_seat, herdrAgent, paneTail) {
       const s = herdrAgent?.agent_status ?? '';
       const state: AgentState = STATES.has(s) ? (s as AgentState) : 'unknown';
+      if (state !== 'working' && paneTail && isCodexRefusal(paneTail)) {
+        return { state: 'refused', safeToClose: false, detail: 'provider refusal' };
+      }
       return { state, safeToClose: state === 'idle' || state === 'done' };
     },
 
@@ -117,6 +138,8 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
       const r = runner(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, '/exit'], 30_000);
       return r.status === 0 && !r.error ? 'sent' : 'failed';
     },
+
+    atQuotaBanner: (paneTail) => atBannerSpot(paneTail, BANNER),
 
     detectQuotaStop(_seat, _herdrAgent, paneTail): QuotaSignal | null {
       if (!paneTail) return null;
@@ -138,6 +161,10 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
         matchers: { win32: '.*', darwin: '.*', linux: '.*' },
         notes: "PreToolUse entry in ~/.codex/hooks.json beside herdr's SessionStart entry (never edit that one); the installer sets [features] hooks = true in config.toml. A tool the matcher does not name is never guarded. A changed hooks.json would make Codex show \"Hooks need review\"; board seats launch with --dangerously-bypass-hook-trust (Q3004), so the installed hooks run without it, and the seat prestart refuses a seat whose hooks.json lacks this entry.",
       };
+    },
+
+    userRulesFile(home: string, env: NodeJS.ProcessEnv) {
+      return join(env.CODEX_HOME || join(home, '.codex'), 'AGENTS.md');
     },
 
     // Codex reads AGENTS.md natively (the closest one to the cwd wins); CLAUDE.md is the fallback where a folder has no AGENTS.md.

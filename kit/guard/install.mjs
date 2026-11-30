@@ -1,4 +1,4 @@
-// Installs the guard (#4002): node kit/guard/install.mjs [--target <dir>] [--agents codex,agy,opencode [--seat <dir>]...] [--check]
+// Installs the guard (#4002): node kit/guard/install.mjs [--target <dir>] [--agents codex,agy,opencode,pi [--seat <dir>]...] [--check]
 // Copies core.mjs and shim-claude.mjs to <target>.new, runs 6 hook probes against the staged shim with CB_ROLE, CB_AGENT,
 // CB_PROTECTED_BRANCHES and CB_ALLOW_ASK cleared, and moves them into <target> only when all 6 pass. --check compares
 // SHA-256 hashes with this checkout and writes nothing (exit 1 on drift); with the default target (or --settings) it also
@@ -7,7 +7,8 @@
 // with Ahmed's yes.
 // --agents (#4609) also copies each named agent's shim beside core.mjs, probes it there before the swap, and wires it:
 // Codex's hooks.json + [features] hooks = true (CODEX_HOME or ~/.codex), agy's .agents/hooks.json in each --seat folder
-// (kept out of git), OpenCode's plugins/cb-guard.js (XDG_CONFIG_HOME or ~/.config). Every hook runs the installed copy,
+// (kept out of git), OpenCode's plugins/cb-guard.js for 1.x and cb-guard-v2.js for 2.x (XDG_CONFIG_HOME or ~/.config),
+// Pi's pi-extension.js in <target> itself (nothing in ~/.pi: only a Pi started with -e <that file> loads it). Every hook runs the installed copy,
 // never the checkout, so a git pull cannot change a live guard unprobed. Other hook entries are never touched, and a
 // second run changes nothing. Seats never write these files (the fence keeps them out); a person runs this.
 import { spawnSync } from 'node:child_process';
@@ -20,7 +21,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 // core first: on an update the shim loads core.mjs on every run, and an old shim with a new core still blocks on error
 export const GUARD_FILES = ['core.mjs', 'shim-claude.mjs'];
 /** Each agent's shim, installed beside core.mjs only when --agents names it (a Claude-only install and check are unchanged). */
-export const AGENT_SHIMS = Object.freeze({ codex: 'shim-codex.mjs', agy: 'shim-agy.mjs', opencode: 'shim-opencode.mjs' });
+export const AGENT_SHIMS = Object.freeze({ codex: 'shim-codex.mjs', agy: 'shim-agy.mjs', opencode: 'shim-opencode.mjs', pi: 'shim-pi.mjs' });
+/** #4964: Pi's wiring is a file in the installed guard folder itself, which a Pi seat is started with (-ne -e <it>). */
+export const PI_EXTENSION = 'pi-extension.js';
 /** The hook matchers the installer writes; the adapters' guardInstallSpec says the same (test/guard-install-agents.test.ts).
  *  Both catch-alls: a tool the matcher does not name is never guarded, while the shim denies a tool it does not know. */
 export const AGENT_MATCHERS = Object.freeze({ codex: '.*', agy: '.*' });
@@ -113,7 +116,23 @@ const AGENT_PROBES = {
       { name: 'opencode: git reset --hard blocks', input: { tool: 'bash', args: { command: 'git reset --hard' }, sessionID: 'probe' }, want: DANGER },
       { name: 'opencode: in a seat, a tool the shim does not know blocks', input: { tool: 'cb_unlisted_tool_probe', args: {}, sessionID: 'probe' }, env: { CB_ROLE: 'builder', CB_AGENT: 'opencode' }, want: 'Blocked: ' },
       { name: 'opencode: outside a seat, a tool the shim does not know passes', input: { tool: 'cb_unlisted_tool_probe', args: {}, sessionID: 'probe' }, want: 'allow' },
+      { name: 'opencode 2.x: git reset --hard in its shell tool blocks', input: { tool: 'shell', args: { command: 'git reset --hard' }, sessionID: 'probe' }, want: DANGER },
       { name: 'opencode: malformed input blocks', raw: 'not json', want: 'Blocked: ' },
+    ],
+  },
+  pi: {
+    // Pi's shim blocks a call with no seat identity (the extension is loaded into seats only), so its probes run as a seat
+    env: { CB_ROLE: 'builder', CB_AGENT: 'pi' },
+    answer: (o) => (o && typeof o === 'object' && Object.keys(o).length === 0 ? { allow: true } : o?.decision === 'block' ? { reason: String(o.reason ?? '') } : null),
+    cases: [
+      { name: 'pi: ls passes', input: { tool: 'bash', input: { command: 'ls' } }, want: 'allow' },
+      { name: 'pi: git reset --hard blocks', input: { tool: 'bash', input: { command: 'git reset --hard' } }, want: DANGER },
+      // the extension is loaded into seats only, so a tool the shim does not know blocks with no role too
+      { name: 'pi: a tool the shim does not know blocks', input: { tool: 'cb_unlisted_tool_probe', input: {} }, want: 'Blocked: ' },
+      { name: 'pi: a call with no seat identity blocks', env: { CB_ROLE: '', CB_AGENT: '' }, input: { tool: 'bash', input: { command: 'ls' } }, want: 'Blocked: ' },
+      { name: 'pi: a builder writing into the Pi folder blocks', input: { tool: 'write', input: { path: '~/.pi/agent/settings.json', content: '{}' } }, want: BUILDER },
+      { name: 'pi: a builder reading from the Pi folder blocks', input: { tool: 'read', input: { path: '~/.pi/agent/any-file' } }, want: BUILDER },
+      { name: 'pi: malformed input blocks', raw: 'not json', want: 'Blocked: ' },
     ],
   },
 };
@@ -371,12 +390,15 @@ function writeIfChanged(file, text, changed) {
 const runsFile = (command, file, win, home) => typeof command === 'string' && words(command).some((w) => hookPath(w, win, home) === hookPath(fwd(file), win, home));
 const namesShim = (command, shim) => typeof command === 'string' && words(command).some((w) => basename(fwd(w)).toLowerCase() === shim);
 const codexDir = (env, home) => env.CODEX_HOME || join(home, '.codex');
-const opencodePlugin = (env, home) => join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'plugins', 'cb-guard.js');
+// OpenCode loads every file in its plugins folder. 1.x runs cb-guard.js; 2.x never does, and runs cb-guard-v2.js (#4817)
+const OPENCODE_PLUGINS = { 'cb-guard.js': 'opencode-plugin.js', 'cb-guard-v2.js': 'opencode-plugin-v2.js' };
+const opencodePlugins = (env, home) => Object.entries(OPENCODE_PLUGINS)
+  .map(([name, template]) => ({ file: join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'plugins', name), template }));
 const codexCommand = (node, shim) => `${quoteIfSpaced(fwd(node))} ${quoteIfSpaced(fwd(shim))}`;
 // agy runs hooks through cmd /c on Windows: forward slashes, no quotes, and node from PATH (a missing node is a deny there)
 const agyCommand = (shim) => `node ${fwd(shim)}`;
-const renderPlugin = (node, shim) => {
-  const tpl = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'opencode-plugin.js'), 'utf8');
+const renderPlugin = (template, node, shim) => {
+  const tpl = readFileSync(join(dirname(fileURLToPath(import.meta.url)), template), 'utf8');
   return tpl.replace('"__CB_NODE__"', JSON.stringify(fwd(node))).replace('"__CB_SHIM__"', JSON.stringify(fwd(shim)));
 };
 
@@ -462,7 +484,8 @@ export function wireAgents(targetDir, { agents = [], seats = [], env = process.e
     }
   })();
 
-  if (agents.includes('opencode')) writeIfChanged(opencodePlugin(env, home), renderPlugin(node, join(target, AGENT_SHIMS.opencode)), changed);
+  if (agents.includes('opencode')) for (const p of opencodePlugins(env, home)) writeIfChanged(p.file, renderPlugin(p.template, node, join(target, AGENT_SHIMS.opencode)), changed);
+  if (agents.includes('pi')) writeIfChanged(join(target, PI_EXTENSION), renderPlugin(PI_EXTENSION, node, join(target, AGENT_SHIMS.pi)), changed);
   return { ok: problems.length === 0, changed, problems };
 }
 
@@ -499,11 +522,18 @@ export function checkAgentWiring(targetDir, { agents = [], seats = [], env = pro
     }
   }
   if (agents.includes('opencode')) {
-    const file = opencodePlugin(env, home), shim = join(target, AGENT_SHIMS.opencode);
-    const text = readText(file);
-    if (text === null) problems.push(`opencode: no ${file}: ${fix('opencode')}`);
-    else if (text !== renderPlugin(node, shim)) problems.push(`opencode: ${file} is not the plugin this checkout writes for ${shim}: ${fix('opencode')}`);
-    else probeThrough('opencode', shim);
+    const shim = join(target, AGENT_SHIMS.opencode), before = problems.length;
+    for (const { file, template } of opencodePlugins(env, home)) {
+      const text = readText(file);
+      if (text === null) problems.push(`opencode: no ${file}: ${fix('opencode')}`);
+      else if (text !== renderPlugin(template, node, shim)) problems.push(`opencode: ${file} is not the plugin this checkout writes for ${shim}: ${fix('opencode')}`);
+    }
+    if (problems.length === before) probeThrough('opencode', shim);
+  }
+  if (agents.includes('pi')) {
+    const shim = join(target, AGENT_SHIMS.pi), file = join(target, PI_EXTENSION);
+    if (readText(file) !== renderPlugin(PI_EXTENSION, node, shim)) problems.push(`pi: ${file} is not the extension this checkout writes for ${shim}: ${fix('pi')}`);
+    else probeThrough('pi', shim);
   }
   return { ok: problems.length === 0, problems, probes };
 }
@@ -517,7 +547,7 @@ if (process.argv[1]) {
   }
 }
 if (main) {
-  const usage = 'usage: node kit/guard/install.mjs [--target <dir>] [--agents codex,agy,opencode [--seat <folder>]...] [--check [--settings <file> | --no-wiring]]';
+  const usage = 'usage: node kit/guard/install.mjs [--target <dir>] [--agents codex,agy,opencode,pi [--seat <folder>]...] [--check [--settings <file> | --no-wiring]]';
   const args = process.argv.slice(2);
   const defaultTarget = join(homedir(), '.claude-board', 'guard');
   let target = defaultTarget;

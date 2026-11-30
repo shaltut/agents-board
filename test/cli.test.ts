@@ -3,22 +3,17 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { freshDb, onProject, TEST_URL } from './helpers.ts';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { BASH } from './bash.ts';
+import { onProject, TEST_URL } from './helpers.ts';
 import { iamArgs } from '../cli/iam-args.ts';
+// On the database no server is running: the CLI talks to Postgres directly. #4934: cli-api-mode.test.ts runs this
+// file again with cb on the board's worker API.
+import { API, dbOnly, freshDb, runCb as cb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
 async function db() { const s = await freshDb(); clients.push(s); return s; }
-
-// No server is running: the CLI must talk to Postgres directly.
-function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
-}
 
 test('cb add: a second quoted argument is the body; bare words stay one title; a body given twice is refused (#4447)', async () => {
   const sql = await db();
@@ -92,10 +87,9 @@ test('cb ask again while the same question is open returns it; any field that di
   await sql`select cb.task_add(project => 'demo', title => 'a')`;
   await sql`select cb.task_add(project => 'demo', title => 'b')`;
   const ask = (args: string[], input?: string, env: Record<string, string> = {}) => {
-    const r = spawnSync('node', ['cli/cb.ts', 'ask', 'demo', ...args], { encoding: 'utf8', input,
-      env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...env } });
-    assert.equal(r.status, 0, r.stderr);
-    return r.stdout.trim();
+    const r = cb(['ask', 'demo', ...args], env, input);
+    assert.equal(r.code, 0, r.err);
+    return r.out;
   };
   const md = '## Which export?\n\n| Format | Size |\n|---|---|\n| CSV | 1 MB |\n';
   assert.match(ask(['-', '-o', 'CSV', '-o', 'XLSX'], md), /^Q1 posted/);
@@ -152,7 +146,7 @@ test('done records links', async () => {
   assert.deepEqual(e.data.links, { pr: '#412', commit: 'abc123' });
 });
 
-test('unreachable remote board fails within its retry budget with a clear message', () => {
+test('unreachable remote board fails within its retry budget with a clear message', dbOnly('an unreachable Postgres; cli-api.test.ts has an unreachable API board'), () => {
   const t0 = Date.now();
   // 10.255.255.1 is a non-routable address: connections usually hang rather than refuse. A hung try waits 5 s, so two fit
   // the ~10 s budget (#4337); the rest is node starting up on a busy machine.
@@ -165,7 +159,7 @@ test('unreachable remote board fails within its retry budget with a clear messag
 
 // #4413 review: a refused 'localhost' (not the board's own 5434) is an AggregateError with an empty message: it printed
 // "cb: . Run: cb help". Say what was refused.
-test('a refused local board that is not the board cluster says so in words', () => {
+test('a refused local board that is not the board cluster says so in words', dbOnly('a refused Postgres; cli-api.test.ts has a refused API board'), () => {
   const r = cb(['mine'], { CB_DATABASE_URL: 'postgres://cb@localhost:1/claude_board_test_refused' });
   assert.equal(r.code, 1);
   assert.match(r.err, /board refused the connection at localhost:1 \(ECONNREFUSED\): the call that failed never reached it/);
@@ -314,11 +308,7 @@ test('cb ask - and -c - read Markdown from stdin: a table keeps its lines; cb re
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
   const md = '## Export format\n\n| Format | Size |\n|---|---|\n| CSV | 1 MB |\n';
-  const ask = (args: string[], input: string) => {
-    const r = spawnSync('node', ['cli/cb.ts', ...args], { encoding: 'utf8', input,
-      env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '' } });
-    return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
-  };
+  const ask = (args: string[], input: string) => cb(args, {}, input);
   const r = ask(['ask', 'demo', '-', '-o', 'CSV (Recommended)=small', '-o', 'XLSX=formatted'], md);
   assert.equal(r.code, 0, r.err);
   const [q] = await sql`select id, body, context from cb.questions`;
@@ -337,11 +327,16 @@ test('cb ask - and -c - read Markdown from stdin: a table keeps its lines; cb re
 test('cb user add adds a person (Ahmed copies the link); cb ask --to and cb assign hand questions and tasks to a user', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'PO sign-off')`;
-  const u = cb(['user', 'add', 'cai', 'Cai'], { CB_PUBLIC_URL: 'https://board.example.app' });
-  assert.equal(u.code, 0, u.err);
-  const [{ token }] = await sql`select token from cb.users where name = 'cai'`;
-  assert.equal(u.out, 'added cai (Cai): Ahmed copies their link from the Users page');
-  assert.ok(!u.out.includes(token), 'a session never sees the link');
+  const add = () => cb(['user', 'add', 'cai', 'Cai'], { CB_PUBLIC_URL: 'https://board.example.app' });
+  if (API) { // cb user is the owner's: no worker key opens it. The rest of the test is about what a key may do.
+    assert.match(add().err, /a worker key does not open cb\.user_add/);
+    await sql`select cb.user_add('cai', 'Cai')`;
+  } else {
+    const u = add();
+    assert.equal(u.code, 0, u.err);
+    assert.equal(u.out, 'added cai (Cai): Ahmed makes their link on the Users page (New link)');
+    assert.equal((await sql`select count(*)::int as n from cb.sign_ins`)[0].n, 0, 'a session makes no link, so it sees none');
+  }
   assert.match(cb(['users']).out, /cai\s+Cai/);
   await onProject(sql, 'cai', 'demo');
   assert.equal(cb(['ask', 'demo', 'E1 scope?', '-o', 'A=x', '-o', 'B=y', '--to', 'cai']).code, 0);
@@ -361,15 +356,16 @@ test('cb user add adds a person (Ahmed copies the link); cb ask --to and cb assi
 
 test("cb user rotate and remove are Ahmed's, on the Users page", async () => {
   const sql = await db();
-  cb(['user', 'add', 'cai', 'Cai']);
-  const [{ token }] = await sql`select token from cb.users where name = 'cai'`;
+  await sql`select cb.user_add('cai', 'Cai')`; // as the dashboard adds one: with a link
+  const links = () => sql`select user_name, encode(hash, 'hex') as hash from cb.sign_ins`;
+  const before = await links();
+  assert.equal(before.length, 1);
   for (const sub of ['rotate', 'remove']) {
     const r = cb(['user', sub, 'cai']);
     assert.equal(r.code, 1, sub);
     assert.match(r.err, /Ahmed does this on the Users page/);
   }
-  const [u] = await sql`select token from cb.users where name = 'cai'`;
-  assert.equal(u.token, token, 'nothing changed');
+  assert.deepEqual(await links(), before, 'nothing changed');
   assert.match(cb(['user', 'drop', 'cai']).err, /unknown user command "drop"/);
 });
 
@@ -389,18 +385,21 @@ test('a task number is never a project: cb log 130 logs on task #130; numeric pr
 test('cb ask warns when no relay listens on the asking name (#550)', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
-  await sql`select cb.iam('pc', 'w1:p2', 'board-dev@shaltoot', 'demo')`; // this pane's relay: live (last_seen = now)
+  await sql`select cb.iam('pc', 'w1:p2', 'board-dev@pc', 'demo')`; // this pane's relay: live (last_seen = now)
   const env = { HERDR_PANE_ID: 'w1:p2', CB_MACHINE: 'pc', CB_ACTOR: '' };
   const ask = (...extra: string[]) => cb(['ask', 'demo', 'ship it?', '-o', 'Yes', '-o', 'No', ...extra], env);
 
-  const w = ask('--as', 'claude-board');
+  // a worker key writes only as a name of its own machine (page 3222 3.3); the database takes any name
+  if (API) assert.match(ask('--as', 'claude-board').err, /a write with this key names an actor of its machine, like name@pc/);
+  const other = API ? 'claude-board@pc' : 'claude-board';
+  const w = ask('--as', other);
   assert.equal(w.code, 0, w.err); // never refuses: asking on someone's behalf is legitimate
   assert.match(w.out, /^Q\d+ posted/);
-  assert.equal(w.err, 'warning: no relay listens on claude-board, so the answer will wait in cb pending --as claude-board. ' +
-    "This pane's relay is board-dev@shaltoot: ask without --as, or add --reply-to");
+  assert.equal(w.err, `warning: no relay listens on ${other}, so the answer will wait in cb pending --as ${other}. ` +
+    "This pane's relay is board-dev@pc: ask without --as, or add --reply-to");
 
-  assert.equal(ask('--as', 'claude-board', '--reply-to', 'pc:w1:p2').err, ''); // the answer has a pane to land in
-  assert.equal(ask('--as', 'board-dev@shaltoot').err, ''); // that name's relay is live
+  assert.equal(ask('--as', other, '--reply-to', 'pc:w1:p2').err, ''); // the answer has a pane to land in
+  assert.equal(ask('--as', 'board-dev@pc').err, ''); // that name's relay is live
   assert.equal(ask().err, ''); // the pane's own binding
 
   // no pane of its own: the warning names the identity, with nothing to suggest
@@ -408,7 +407,7 @@ test('cb ask warns when no relay listens on the asking name (#550)', async () =>
   assert.equal(n.err, 'warning: no relay listens on W9@test, so the answer will wait in cb pending --as W9@test');
 
   await sql`update cb.sessions set last_seen = now() - interval '5 minutes'`; // relay gone quiet
-  assert.match(ask('--as', 'board-dev@shaltoot').err, /^warning: no relay listens on board-dev@shaltoot, so the answer will wait in cb pending --as board-dev@shaltoot$/);
+  assert.match(ask('--as', 'board-dev@pc').err, /^warning: no relay listens on board-dev@pc, so the answer will wait in cb pending --as board-dev@pc$/);
 });
 
 test('cb search (#4339): finds a card by its words, with stage and holder; a project as the first word, else every project', async () => {
@@ -448,7 +447,7 @@ test('cb mem find: nothing in the bound project searches every project and says 
   assert.match(cb(['mem', 'find', 'pipeline', '--project', 'demo'], env).out, /^nothing about "pipeline" in demo \(/, 'an explicit --project stays put');
 });
 
-test('bin/cb passes quotes, < > | and newlines through untouched (#660)', async (t) => {
+test('bin/cb passes quotes, < > | and newlines through untouched (#660)', dbOnly('the shell wrapper, which no transport changes'), async (t) => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;
   const probe = spawnSync('sh', ['-c', 'exit 0']);
@@ -464,7 +463,7 @@ test('bin/cb passes quotes, < > | and newlines through untouched (#660)', async 
   assert.ok(r.stdout.includes('"<words>" a | b\nline2'), r.stdout);
 });
 
-test('bin/cb keeps Node\'s compile cache: converting cb\'s TypeScript was ~190 ms of every call (2026-11-19)', async (t) => {
+test('bin/cb keeps Node\'s compile cache: converting cb\'s TypeScript was ~190 ms of every call (2026-11-19)', dbOnly('the shell wrapper, which no transport changes'), async (t) => {
   if (spawnSync('sh', ['-c', 'exit 0']).error) return t.skip('no sh on this machine');
   const tmp = mkdtempSync(join(tmpdir(), 'cb-ncc-'));
   const env: any = { ...process.env, TMPDIR: tmp, CB_DATABASE_URL: TEST_URL };
@@ -477,6 +476,61 @@ test('bin/cb keeps Node\'s compile cache: converting cb\'s TypeScript was ~190 m
   spawnSync('sh', ['bin/cb', 'help'], { env: { ...env, NODE_COMPILE_CACHE: mine } });
   assert.ok(existsSync(mine));
   rmSync(tmp, { recursive: true, force: true });
+});
+
+test('#5026: cb log <id> - reads a multi-line UTF-8 note from stdin (capped at 64 KB) through cb, bin/cb, and bin/cb.cmd', dbOnly('launcher and stdin checks'), async () => {
+  const sql = await db();
+  await sql`select cb.task_add(project => 'demo', title => 'multiline seed')`;
+  const lastNote = async () => (await sql`select summary from cb.events where task_id = 1 and kind = 'note' order by id desc limit 1`)[0]?.summary as string;
+  const binDir = resolve('bin');
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    [pathKey]: [dirname(process.execPath), binDir, process.env[pathKey] ?? ''].join(delimiter),
+    CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '',
+  };
+
+  // Multi-line UTF-8 (including Arabic, quotes, < > |, and leading UTF-8 BOM) arrives whole via `cb log 1 -`
+  const want = 'line 1 "<words>" a | b\nالسطر الثاني — line 2';
+  const direct = spawnSync(process.execPath, ['cli/cb.ts', 'log', '1', '-'], {
+    encoding: 'utf8', env, input: Buffer.from(`\uFEFF${want}\n`, 'utf8'), windowsHide: true,
+  });
+  assert.equal(direct.status, 0, direct.stderr);
+  assert.equal(await lastNote(), want, 'direct node cli/cb.ts log 1 - keeps UTF-8 multi-line note whole');
+
+  // Empty stdin and oversized (> 64 KB) stdin are refused
+  const empty = spawnSync(process.execPath, ['cli/cb.ts', 'log', '1', '-'], {
+    encoding: 'utf8', env, input: '   \n', windowsHide: true,
+  });
+  assert.equal(empty.status, 1);
+  assert.match(empty.stderr, /stdin was empty/);
+
+  const huge = spawnSync(process.execPath, ['cli/cb.ts', 'log', '1', '-'], {
+    encoding: 'utf8', env, input: Buffer.alloc(64 * 1024 + 1, 0x61), windowsHide: true,
+  });
+  assert.equal(huge.status, 1, 'oversized stdin note is refused');
+  assert.match(huge.stderr, /over 64 KB/);
+
+  // Through POSIX launcher (bin/cb via Git Bash on Windows / bash on POSIX)
+  const shNote = 'bash line 1\nbash line 2';
+  const shRes = spawnSync(BASH, ['bin/cb', 'log', '1', '-'], { encoding: 'utf8', env, input: Buffer.from(shNote, 'utf8') });
+  assert.equal(shRes.status, 0, shRes.stderr);
+  assert.equal(await lastNote(), shNote, 'bin/cb log 1 - keeps two-line note whole');
+
+  // Through Windows launcher (bin/cb.cmd via cmd.exe)
+  if (process.platform === 'win32') {
+    const cmdNote = 'cmd line 1 "<words>" | ok\nالسطر الثاني — cmd line 2';
+    const cmdRes = spawnSync('cmd.exe', ['/d', '/c', join(binDir, 'cb.cmd'), 'log', '1', '-'], {
+      encoding: 'utf8', env, input: Buffer.from(cmdNote, 'utf8'), windowsHide: true,
+    });
+    assert.equal(cmdRes.status, 0, cmdRes.stdout + cmdRes.stderr);
+    assert.equal(await lastNote(), cmdNote, 'bin/cb.cmd log 1 - keeps UTF-8 multi-line note whole');
+  }
+
+  // A note containing '-' as part of text still logs as a normal argument (not stdin)
+  const dash = cb(['log', '1', 'step 1 - done']);
+  assert.equal(dash.code, 0, dash.err);
+  assert.equal(await lastNote(), 'step 1 - done');
 });
 
 test('cb show prints one task with its body and its notes; a wrong id says how to find one (#660)', async () => {
@@ -564,5 +618,24 @@ test('cb iam --agent and $CB_AGENT store agent; default claude omits agent param
   assert.equal(await agent('p2'), 'claude', '--agent claude resets it');
   const bad = cb(['iam', 'W4@mac', 'demo', '--agent', 'grok'], { HERDR_PANE_ID: 'p4', CB_ACTOR: '', CB_AGENT: '' });
   assert.equal(bad.code, 1);
-  assert.match(bad.err, /agent must be one of claude, codex, opencode, agy/);
+  assert.match(bad.err, /agent must be one of claude, codex, opencode, opencode2, agy, pi/);
+});
+
+// #4738: cb edit -s printed "updated" and changed nothing
+test('cb edit refuses a flag it does not use, by name, and changes nothing', async () => {
+  const sql = await db();
+  await sql`select cb.task_add(project => 'demo', title => 'before')`;
+  const [{ id, status }] = await sql`select id, status from cb.tasks`;
+  const edit = (...flags: string[]) => {
+    const r = cb(['edit', String(id), '--title', 'after', ...flags]);
+    assert.equal(r.code, 1, `${flags.join(' ')}: ${r.out}`);
+    return r.err;
+  };
+  for (const flag of [['-s', 'review'], ['--status=review']])
+    assert.ok(edit(...flag).includes(`cb edit does not take --status: nothing was changed. For a status run: cb move ${id} review`), flag.join(' '));
+  assert.match(edit('--tag', 'x', '--why', 'y'), /cb edit does not take --tag, --why: nothing was changed\. Run: cb help edit/);
+  assert.deepEqual({ ...(await sql`select title, status from cb.tasks`)[0] }, { title: 'before', status });
+  // every flag it does use still passes
+  const ok = cb(['edit', String(id), '--title', 'after', '-b', 'b', '-p', 'P1', '--assignee', 'W2@mac', '-l', 'a', '--link', 'k=v', '--pr', 'u', '--commit', 'c', '--branch', 'd', '--type', 'bug', '--as', 'W1@mac', '--json']);
+  assert.equal(ok.code, 0, ok.err);
 });

@@ -8,9 +8,12 @@ import { homedir, tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { seatKey } from '../bridge.ts';
 import { stripClaudeOnly, withNoPrompt } from './env.ts';
+import { checkedEffort } from './effort.ts';
 import type { AgentAdapter, AgentState, LaunchInput, QuotaSignal, SeatHandle } from './types.ts';
+import { atBannerSpot } from './screen.ts';
 
-export type OpencodeEndpoint = { port: number; password: string; username?: string; updatedAt: number };
+/** `session`: the one session to send to, set by a 2.x launch (cli/agents/opencode2-launch.ts). */
+export type OpencodeEndpoint = { port: number; password: string; username?: string; session?: string; updatedAt: number };
 type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
 
 /** provider/model, the spec's section 3 regex for opencode (cb._check_model). */
@@ -18,16 +21,16 @@ export const OPENCODE_MODEL = /^[a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9
 export const opencodeEndpointPath = (machine: string, pane: string) => join(tmpdir(), `cb-seat-${seatKey(machine, pane)}.opencode.json`);
 
 const USERNAME = /^[A-Za-z0-9._-]+$/; // a ":" would break Basic auth
-const validPort =(p: unknown): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1024 && p <= 65535;
+export const validPort = (p: unknown): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1024 && p <= 65535;
 
 /** Atomic and 0600: a reader sees the old file or the new one. The caller (squad-up, before `herdr agent start`) picks the port and password. */
-export function writeOpencodeEndpoint(machine: string, pane: string, ep: { port: number; password: string; username?: string }): void {
+export function writeOpencodeEndpoint(machine: string, pane: string, ep: { port: number; password: string; username?: string; session?: string }): void {
   if (!validPort(ep.port) || !ep.password) throw new Error('opencode endpoint needs a port 1024-65535 and a password');
   if (ep.username !== undefined && !USERNAME.test(ep.username)) throw new Error('opencode endpoint username must match [A-Za-z0-9._-]+');
   const file = opencodeEndpointPath(machine, pane), tmp = `${file}.tmp.${process.pid}`;
   try {
     rmSync(tmp, { force: true });
-    writeFileSync(tmp, JSON.stringify({ port: ep.port, password: ep.password, username: ep.username, updatedAt: Date.now() }), { mode: 0o600, flag: 'wx' });
+    writeFileSync(tmp, JSON.stringify({ port: ep.port, password: ep.password, username: ep.username, session: ep.session, updatedAt: Date.now() }), { mode: 0o600, flag: 'wx' });
     renameSync(tmp, file);
   } catch (e) {
     try { rmSync(tmp, { force: true }); } catch {}
@@ -40,7 +43,8 @@ export function readOpencodeEndpoint(machine: string, pane: string): OpencodeEnd
     const o = JSON.parse(readFileSync(opencodeEndpointPath(machine, pane), 'utf8'));
     if (!o || !validPort(o.port) || typeof o.password !== 'string' || !o.password) return null;
     if (o.username !== undefined && o.username !== null && !(typeof o.username === 'string' && USERNAME.test(o.username))) return null;
-    return { port: o.port, password: o.password, username: typeof o.username === 'string' ? o.username : undefined, updatedAt: Number(o.updatedAt) || 0 };
+    return { port: o.port, password: o.password, username: typeof o.username === 'string' ? o.username : undefined,
+      ...(typeof o.session === 'string' ? { session: o.session } : {}), updatedAt: Number(o.updatedAt) || 0 };
   } catch { return null; }
 }
 
@@ -125,6 +129,8 @@ const TAIL_LINES = 8;
 const QUOTA = /FreeUsageLimitError|insufficient[_ ]quota|(?:usage|free) limit (?:reached|exceeded)|quota (?:exceeded|exhausted)|out of credits|credit balance is too low/i;
 const RATE = /rate[ _-]?limit(?:ed| reached| exceeded| error)|(?:http|status|error|code)[ :=]{0,3}429\b|\b429[ :]{1,3}too many requests|too many requests|retrying in \d+/i;
 const RETRY = /(?:retry(?:ing)?|try again) (?:in|after) (\d+)\s*(s|sec|seconds|m|min|minutes)\b/i;
+// #4787: the limit message at the start of its line, alone or behind the error's name
+const BANNER = /^[ \t]*(?:(?:Error|AI_APICallError):[ \t]*)?(?:FreeUsageLimitError|you exceeded your current quota|insufficient[_ ]quota|(?:usage|free) limit (?:reached|exceeded)|quota (?:exceeded|exhausted)|out of credits|(?:your )?credit balance is too low)/i;
 
 const auth = (ep: OpencodeEndpoint) => 'Basic ' + Buffer.from(`${ep.username || 'opencode'}:${ep.password}`).toString('base64');
 const base = (ep: OpencodeEndpoint) => `http://127.0.0.1:${ep.port}`;
@@ -162,6 +168,7 @@ export function makeOpencodeAdapter(f: Fetch = (u, i) => fetch(u, i), readEp: ty
     // FREELLMAPI_URL and FREELLMAPI_API_KEY come from the pane's own env and are never copied into a LaunchSpec. The folder rule
     // applies to a freellmapi/* model and to no model at all (OpenCode then takes its config default, freellmapi/auto).
     buildLaunch(l: LaunchInput) {
+      checkedEffort('opencode', l.name, l.effort); // throws on any effort: the TUI takes none
       const model = l.model ?? '';
       if (model && !OPENCODE_MODEL.test(model)) throw new Error(`opencode model must be provider/model (got ${JSON.stringify(l.model)})`);
       const cwd = normalizeAbs(l.cwd);
@@ -219,6 +226,8 @@ export function makeOpencodeAdapter(f: Fetch = (u, i) => fetch(u, i), readEp: ty
       return r.status === 0 && !r.error ? 'sent' : 'failed';
     },
 
+    atQuotaBanner: (paneTail) => atBannerSpot(paneTail, BANNER),
+
     detectQuotaStop(_seat, _herdrAgent, paneTail): QuotaSignal | null {
       if (!paneTail) return null;
       paneTail = paneTail.split(/\r?\n/).filter((l) => l.trim()).slice(-TAIL_LINES).join('\n');
@@ -240,12 +249,16 @@ export function makeOpencodeAdapter(f: Fetch = (u, i) => fetch(u, i), readEp: ty
       };
     },
 
+    userRulesFile(home: string, env: NodeJS.ProcessEnv) {
+      return join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'AGENTS.md');
+    },
+
     instructionMapping() {
       return {
         nativeFiles: ['AGENTS.md', 'CLAUDE.md (project, fallback only)', '~/.config/opencode/AGENTS.md'],
         extraArgs: [],
         env: { OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: '1' },
-        note: '~/.config/opencode/AGENTS.md exists on purpose so OpenCode never falls back to ~/.claude/CLAUDE.md; the env flag is what the freellm wrapper sets',
+        note: '~/.config/opencode/AGENTS.md exists on purpose so OpenCode never falls back to ~/.claude/CLAUDE.md (cli/agent-context.ts user copies the owner rules into it); the env flag is what the freellm wrapper sets',
       };
     },
 

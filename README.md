@@ -53,7 +53,7 @@ flowchart LR
   SUP -- "starts, restores, closes seats" --> S
   SUP --> PG
   SUP -- "restarts if it stops" --> RUN
-  RUN -- "claims queued jobs, finishes them" --> PG
+  RUN -- "claims and finishes jobs (SQL, or the worker API)" --> PG
   PG --> SRV
   SRV --> WEB
   SRV <--> TG
@@ -65,11 +65,14 @@ flowchart LR
 - **Postgres** holds the whole model in schema `cb` (`db/schema.sql`, applied by `db/setup.ts`). Every behaviour is a
   `cb.*` SQL function; every write records an actor and lands in the event history. Changes `NOTIFY`.
 - **`cb`** (`cli/cb.ts`, `bin/`) is what agent sessions call: take a card, log, ask the owner a question, pass or fail a
-  card, hand off, tell another session. It talks to Postgres directly and documents itself (`cb help`, `cb start`).
-- **The relay** (`cli/relay.ts`) is one process per seat. It `LISTEN`s on the board and pushes answers and messages
-  into the running agent session through that agent's adapter.
+  card, hand off, tell another session. It reaches the board through Postgres, or through the worker API with its
+  machine's key, and documents itself (`cb help`, `cb start`).
+- **The relay** (`cli/relay.ts`) is one process per seat. It `LISTEN`s on the board, or follows the worker API's event
+  stream with its machine's key, and pushes answers and messages into the running agent session through that agent's
+  adapter.
 - **The server** (`server/main.ts`) serves the web UI, the HTTP API (including `/api/rpc/<function>`), live updates
-  over server-sent events and `/healthz`. It also runs the Telegram poller and a GitHub watch.
+  over server-sent events and `/healthz`. It also runs the Telegram poller and a GitHub watch. It serves the **worker
+  API** (`/w/v1`, a key per machine; the job runner can work on it: [docs/ops](docs/ops/README.md#who-can-do-what)).
 - **The web dashboard** (`web/`, React + Vite) and **Telegram** are how the owner reads questions and answers them.
   Teammates can sign in with a member role and see only what is handed to them.
 - **Squads** are a lead plus role seats (architect, owner, builder, reviewer, qa, investigator) described by a squad
@@ -78,7 +81,8 @@ flowchart LR
   seats for waiting cards, restores a seat that went down holding cards, closes seats idle for 20 minutes that hold
   nothing, and restarts the runner when it stops beating.
 - **The job runner** (`cb runner`, `cli/runner.ts`) runs test and build recipes for queued jobs in slot clones on one
-  machine, so heavy checks do not run inside the agent sessions. Sessions queue them with `cb run`.
+  machine, so heavy checks do not run inside the agent sessions. Sessions queue them with `cb run`. It reaches the board
+  through Postgres, or through the worker API with a key of its own.
 - **The command guard** (`kit/guard/`) is a fail-closed check on an agent's shell commands, with per-role rules.
 
 ## Features
@@ -97,16 +101,16 @@ flowchart LR
 
 ## Current state and limits
 
-- **Four adapters.** `cli/agents/` has adapters for `claude`, `codex`, `opencode` and `agy`, all installed: any
-  project's seat may run any of them. Codex, OpenCode and agy seats also need `CB_MCP_GATE_OK` naming them where they
+- **Five adapters.** `cli/agents/` has adapters for `claude`, `codex`, `opencode`, `opencode2` and `agy`, all installed: any
+  project's seat may run any of them. Codex, OpenCode, OpenCode 2 and agy seats also need `CB_MCP_GATE_OK` naming them where they
   start, and their guard installed (`docs/ops/maintain.md`). An unknown agent
   throws rather than silently starting Claude.
 - **Squads need herdr.** `cb squad up` and the supervisor start panes through the `herdr` CLI.
 - **The guard is a fence for agent mistakes, not a security boundary.** It matches command text and fails closed on
   what it cannot read, but a determined agent or person can get around it.
-- **Machines trust each other by the database password.** A session's `cb` connects to Postgres directly; whoever has
-  the password can read and change everything. Do not expose Postgres publicly. Session names are labels, not
-  authentication.
+- **A machine with the database password is trusted with everything.** Whoever has it can read and change the whole
+  board, so do not expose Postgres publicly. A `cb` on the worker API holds its machine's key instead
+  ([docs/ops](docs/ops/README.md#who-can-do-what)). Session names are labels, not authentication.
 - **The supervisor, the runner and the herdr wiring were built for the author's setup** (a Windows PC and a Mac).
   Treat them as a working reference, not a polished product.
 - The private Postgres cluster that `pnpm run setup` creates is Windows-only (see Quick start). Elsewhere, bring your
@@ -120,9 +124,11 @@ flowchart LR
   only the web UI is compiled.
 - pnpm 10 (the Dockerfile builds with `pnpm@10.33.0`).
 - PostgreSQL 16 (`deploy/compose.yml` runs `postgres:16`). On Windows, `pnpm run setup` creates a private cluster in
-  `.pgdata/` with the binaries from `C:/Program Files/PostgreSQL/16/bin` (override with `CB_PG_BIN`). On macOS or
+  `.pgdata/` with the binaries from `C:/Program Files/PostgreSQL/16/bin` (override with `CB_PG_BIN`); it takes a
+  sign-in only with the password it keeps in `.pgdata/cb-password`, which `cb`, the server and the tests read by
+  themselves ([maintain.md](docs/ops/maintain.md#the-password-of-the-pcs-clusters-4946)). On macOS or
   Linux, run your own Postgres 16 (for example the Docker image) on `127.0.0.1:5434`, with a `cb` user that has trust
-  access and may create databases, or point `CB_DATABASE_URL` at one.
+  access and may create databases (or put a password in the URL or `PGPASSWORD`), or point `CB_DATABASE_URL` at one.
 - Optional: `herdr` for squads, Docker for the server deployment, `gh` for the GitHub watch.
 
 ### Install and set up
@@ -173,9 +179,9 @@ CB_TEST_DB=claude_board_test pnpm -s test                                       
 Tests expect Postgres on `127.0.0.1:5434` as user `cb` and **only ever touch databases named `claude_board_test*`**:
 `test/helpers.ts` refuses any other `CB_TEST_DB`, because each test run truncates every table. Use a distinct
 `CB_TEST_DB=claude_board_test_<name>` per parallel worktree. On Windows the test setup starts the private cluster for
-you; elsewhere have Postgres running first. A Windows git worktree gets its own cluster on its own port instead of
-5434 (stop it with `node db/setup.ts --test --stop` before removing the worktree). Never point the tests at a board you
-care about. A few files
+you; elsewhere have Postgres running first. A Windows git worktree, and a PC runner job's checkout, gets its own cluster
+on its own port instead of 5434 (stop it with `node db/setup.ts --test --stop` before removing the worktree). Never
+point the tests at a board you care about. A few files
 (`test/agents.test.ts`, `test/guard.test.ts`) are pure and need no database.
 
 ### Deploy with Docker Compose

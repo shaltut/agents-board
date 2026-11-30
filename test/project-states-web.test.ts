@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { freshDb } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
-import { STATE_LABEL, actions, bannerText, confirmText, countsLine, groups, liveSeats, stateLine, type Preview } from '../web/src/lib/projects.ts';
+import { STATE_LABEL, actions, bannerText, confirmText, countsLine, groups, liveRows, stateLine, type Preview } from '../web/src/lib/projects.ts';
 import { liveOnly, NO_ACTOR } from '../web/src/lib/api.ts';
 import { PAGES } from '../web/src/lib/route.ts';
 
@@ -50,27 +50,36 @@ test('the confirm dialog says what disabling touches, from the preview, and prom
   assert.equal(d.lead, 'No new work starts there. Nothing is deleted, and Enable brings it all back.');
   assert.deepEqual(d.lines, [
     '4 seats live: each gets a notice, stops at a safe point and writes where it stands.',
+    'Where the supervisor runs the squad, it closes each seat once idle 10 minutes; after Enable it restores the seats that hold cards.',
     '2 cards in progress keep their holders.',
     '3 test runs waiting stay waiting. 1 running finishes.',
     '1 question for you leaves Today and Telegram until you enable it.',
     '1 GitHub repo watch stops until you enable it.',
   ]);
   const one = confirmText('disabled', pv({ seats_live: 1, in_progress: 1, jobs_waiting: 1, jobs_running: 0, questions: 2, github_watches: 2 }));
-  assert.deepEqual(one.lines, ['1 seat live: each gets a notice, stops at a safe point and writes where it stands.', '1 card in progress keeps its holder.',
+  assert.deepEqual(one.lines, ['1 seat live: each gets a notice, stops at a safe point and writes where it stands.',
+    'Where the supervisor runs the squad, it closes each seat once idle 10 minutes; after Enable it restores the seats that hold cards.', '1 card in progress keeps its holder.',
     '1 test run waiting stays waiting.', '2 questions for you leave Today and Telegram until you enable it.', '2 GitHub repo watches stop until you enable it.']);
   const none = confirmText('disabled', pv({ seats_live: 0, in_progress: 0, jobs_waiting: 0, jobs_running: 0, questions: 0, github_watches: 0 }));
   assert.deepEqual(none.lines, ['Nothing is running there now.']);
-  const a = confirmText('archived', pv({ open: 41 }));
+  const a = confirmText('archived', pv({ open: 41, jobs_waiting: 0, jobs_running: 0 }));
   assert.equal(a.title, 'Archive Cedar?');
   assert.equal(a.button, 'Archive Cedar');
   assert.match(a.lines.join(' '), /Every card stays readable/);
   assert.doesNotMatch(a.lines.join(' '), /\d/, 'no count: the row and the preview count open cards differently (review N1)');
   assert.match(a.lines.join(' '), /Unarchive brings it back as disabled/);
   for (const t of [d, one, none, a].flatMap((x) => [x.title, x.lead, x.button, ...x.lines])) {
-    assert.doesNotMatch(t, /supervisor|closes? (them|it)/i, 'slice 3 (the supervisor closing idle seats) is not shipped yet');
-    assert.doesNotMatch(t, /cancel/i, 'slice 4 (archive cancels waiting jobs) is not shipped yet');
     assert.doesNotMatch(t, RAW, `no stored value in "${t}"`);
   }
+});
+
+test('the archive dialog says its waiting test runs are cancelled and running ones finish (slice 4); disabling cancels none', () => {
+  const lines = (o: Partial<Preview>) => confirmText('archived', pv(o)).lines.filter((l) => /test run|running/.test(l));
+  assert.deepEqual(lines({}), ['3 test runs waiting will be cancelled. 1 running finishes.']);
+  assert.deepEqual(lines({ jobs_waiting: 1, jobs_running: 0 }), ['1 test run waiting will be cancelled.']);
+  assert.deepEqual(lines({ jobs_waiting: 0, jobs_running: 2 }), ['2 running finish.']);
+  assert.deepEqual(lines({ jobs_waiting: 0, jobs_running: 0 }), []);
+  assert.doesNotMatch(confirmText('disabled', pv()).lines.join(' '), /cancel/i);
 });
 
 test('the banner on a chosen project that gets no work; nothing while it is enabled', () => {
@@ -90,9 +99,9 @@ test('the list: enabled first, then disabled, by name; archived ones apart, fold
   assert.deepEqual(liveOnly(ps).map((p) => p.name), ['Beacon', 'Atlas']);
   const seats = [{ actor: 'W1', project: 'cedar' }, { actor: 'A1', project: 'atlas' }, { actor: 'X1', project: null }, { actor: 'N1', project: 'new' }];
   const states = [{ slug: 'cedar', state: 'disabled' as const }, { slug: 'atlas', state: 'enabled' as const }];
-  assert.deepEqual(liveSeats(seats, states).map((s) => s.actor), ['A1', 'X1', 'N1'], 'no project, or one not listed yet, stays');
+  assert.deepEqual(liveRows(seats, states).map((s) => s.actor), ['A1', 'X1', 'N1'], 'no project, or one not listed yet, stays');
   const sessions = src('views', 'Sessions.tsx');
-  assert.match(sessions, /const data = route\.project \? rows : liveSeats\(rows, projects \?\? \[\]\)/, 'only the All projects list');
+  assert.match(sessions, /const data = route\.project \? rows : liveRows\(rows, projects \?\? \[\]\)/, 'only the All projects list');
   assert.match(sessions, /row=\{rows\.find\(/, 'a seat\'s own page still opens');
 });
 
@@ -126,8 +135,14 @@ test('the header and every picker list enabled projects only; the Settings menu 
   assert.match(page, /<a href=\{boardHref\(p\.slug\)\}[^>]*>\{p\.name\}<\/a>/);
   assert.match(page, /const boardHref = \(slug: string\) => href\(\{ view: 'board', project: slug \}\)/);
   assert.match(page, /archived\.map\(\(p\) => <Row /);
-  // review S1, S2: only Board and Backlog ask for the leave-out; a seat's page reads every card
-  assert.match(src('views', 'Board.tsx'), /useTasks\(route\.project, undefined, true\)/);
+  // review S1, S2: Board and Backlog leave a disabled or archived project out; a seat's page reads every card.
+  // #4720: with no project chosen the Board reads the list the command menu (always mounted) already holds: the same
+  // useTasks call, so one cache entry and one request. It leaves the projects out itself
+  const board = src('views', 'Board.tsx');
+  assert.deepEqual(board.match(/useTasks\([^)]*\)/g), ['useTasks(route.project)'], 'one card list, with no status and no live flag');
+  assert.match(board, /route\.project \? all : liveRows\(all, projects \?\? \[\]\)/, 'only the All projects board filters');
+  assert.match(board, /if \(isLoading \|\| loadingProjects\) return/, 'no flash of a disabled project\'s cards before the states arrive');
+  assert.match(src('..', 'src', 'App.tsx'), /^\s*<CommandMenu /m, 'mounted on every page, so its list is the shared one');
   assert.match(src('views', 'Backlog.tsx'), /useTasks\(route\.project, 'next', true\)[\s\S]*useTasks\(route\.project, 'backlog', true\)/);
   assert.match(src('views', 'Sessions.tsx'), /const \{ data: tasks = \[\] \} = useTasks\(route\.project\)/);
 });
@@ -146,6 +161,8 @@ test('All projects reads (Board, Backlog, Today, Sessions) leave a disabled or a
 
   await sql`select cb.project_state('cedar', 'disabled', 'ahmed'), cb.project_state('oldpilot', 'disabled', 'ahmed'), cb.project_state('oldpilot', 'archived', 'ahmed')`;
   assert.deepEqual((await get('/api/tasks?live=1')).map((t: any) => t.project), ['atlas'], 'Board and Backlog, all projects');
+  assert.deepEqual(liveRows(await get('/api/tasks'), await get('/api/projects')), await get('/api/tasks?live=1'),
+    'the Board\'s own filter gives exactly the server\'s live list (#4720)');
   assert.deepEqual((await get('/api/tasks')).map((t: any) => t.project).sort(), ['atlas', 'cedar', 'oldpilot'],
     'card search and a seat\'s page read every card: a held card keeps its holder in sight (review S1, S2)');
   assert.deepEqual((await get('/api/tasks?live=1&project=oldpilot')).map((t: any) => t.title), ['old card'], 'chosen, an archived one shows');
@@ -155,10 +172,10 @@ test('All projects reads (Board, Backlog, Today, Sessions) leave a disabled or a
   assert.ok(today.events.length > 0 && today.events.every((e: any) => e.project === null || e.project === 'atlas'), 'Today\'s events: atlas only');
   assert.equal((await get('/api/today?project=cedar')).counts.active, 1);
   // the endpoint keeps every seat (the ask box and the lead names read it; asks still reach a disabled project's seats);
-  // the Sessions page's All projects list leaves them out (liveSeats)
+  // the Sessions page's All projects list leaves them out (liveRows)
   const seats = await get('/api/sessions');
   assert.deepEqual(seats.map((s: any) => s.actor).sort(), ['A1@pc', 'O1@pc', 'W1@pc']);
-  assert.deepEqual(liveSeats(seats, await get('/api/projects')).map((s: any) => s.actor), ['A1@pc'], 'Sessions, all projects');
+  assert.deepEqual(liveRows(seats, await get('/api/projects')).map((s: any) => s.actor), ['A1@pc'], 'Sessions, all projects');
   assert.deepEqual((await get('/api/sessions?project=cedar')).map((s: any) => s.actor), ['W1@pc']);
   assert.deepEqual((await get('/api/projects')).map((p: any) => [p.slug, p.state]),
     [['atlas', 'enabled'], ['cedar', 'disabled'], ['oldpilot', 'archived']], 'the Projects page still gets every project');

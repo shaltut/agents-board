@@ -2,7 +2,7 @@
 // Ahmed's slot setting, and who may do each (Q2982-Q2984). Real database, in the style of test/jobs.test.ts.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 
 const clients: any[] = [];
@@ -19,6 +19,7 @@ async function setup() {
   const sql = await freshDb(); clients.push(sql); // cb-web: the dashboard
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.ensure_project('other')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb`; // only a squad seat queues jobs (#4943)
   // L1 leads demo by role (any name); orch@x is bound to demo with no role: the board's lead too (cb._is_lead), as for cancel
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values
     ('mac','p2','B1@mac','demo','builder'), ('pc','p4','L1@pc','demo','lead'), ('pc','p5','L2@pc','other','lead'), ('mac','p6','B2@mac','other','builder')`;
@@ -151,14 +152,12 @@ test('the page read: runner card facts, counts of the whole queue, a project fil
   await assert.rejects(sql`select cb.runner_queue('nope')`);
 });
 
-test('the supervisor flag is true while a connection holds the cb-supervisor advisory lock', async () => {
+test('the supervisor flag is true while the supervisor lease has not run out', async () => {
   const { queue } = await setup();
-  const lock = conn('cb-supervisor/test');
-  const c = await lock.reserve();
-  await c`select pg_advisory_lock(hashtext('cb-supervisor'))`;
+  const sup = conn('cb-supervisor/test');
+  const [{ r }] = await sup`select cb.lease_take('supervisor', 'pc pid 1') as r`;
   assert.equal((await queue()).supervisor, true);
-  await c`select pg_advisory_unlock(hashtext('cb-supervisor'))`;
-  c.release();
+  await sup`select cb.lease_release('supervisor', ${r.token})`;
   assert.equal((await queue()).supervisor, false);
 });
 
@@ -258,11 +257,12 @@ test('cancel from the dashboard is Ahmed\'s: another admin\'s name is refused (t
   await sql`select cb.job_cancel(${a.id}, 'ahmed')`;
 });
 
-test('job_add tells a new job when the runner is paused; the old 3-argument hello and 2-argument claim still work', async () => {
+test('job_add refuses while the runner is paused; the old 3-argument hello and 2-argument claim still work', async () => {
   const { sql, runner, add } = await setup();
-  await sql`select cb.runner_set('pc', 'paused', 'ahmed')`;
   const r = await add('B1@mac');
-  assert.deepEqual([r.runner_paused, r.held, r.ahead], [true, false, 0]);
+  assert.deepEqual([r.held, r.ahead], [false, 0]);
+  await sql`select cb.runner_set('pc', 'paused', 'ahmed')`;
+  await assert.rejects(add('B1@mac'), /no runner is live for demo/); // #4943
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json(RECIPES as any)})`;
   assert.deepEqual({ ...(await sql`select slots, db_lanes, mode from cb.runners`)[0] }, { slots: null, db_lanes: null, mode: 'paused' });
   await sql`select cb.runner_set('pc', 'on', 'ahmed')`;

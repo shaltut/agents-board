@@ -1,12 +1,29 @@
 // The supervisor's pure planner: from the board's facts and herdr's, decide this tick's restores, starts, closes and notes.
-import { herdrName, launchFor, runsOn, seatSpec, wantList, type Launch, type Squad } from './squad-up.ts';
+import { herdrName, launchFor, runsOn, seatSpec, wantList, type Launch, type Squad, type Want } from './squad-up.ts';
+import type { AgentKind } from './agents/index.ts';
 
 export type Session = { actor: string; role: string; area: string | null; repo: string; machine: string | null; pane: string | null; live: boolean;
   holds: number; questions: number; jobs: number; asks: number; last_event: string | null; closing: boolean; last_restore: string | null;
+  jobs_running?: number; // of jobs, those running now (#4559); absent (an older board): none
+  bound?: string | null; // the project its latest session is bound to (#4559); null or absent: not known
   last_restore_failed: boolean; down_again_logged: boolean; down_again_since_bind: boolean;
   agent?: string | null; // the agent the session runs (#4002); null or absent (a holder with no session row): claude
-  model?: string | null }; // the model it bound with (cb iam --model, #4332); null or absent: unknown, never judged
+  quota_told?: boolean; // #4787: its quota stop is already on the board, and it has done nothing there since
+  no_backup_told?: boolean; // #4787: that it has no backup left is on the board, the same way
+  refused_told?: boolean; // #5008: its provider refusal is on the board, the same way
+  held_ids?: number[]; // #5008: open card ids held by this session (whole cards and parts)
+  backup?: Backup | null; // #4787: the squad backup it was moved to; null or absent: it runs its own setting
+  model?: string | null; // the model it bound with (cb iam --model, #4332); null or absent: unknown, never judged
+  effort?: string | null }; // the effort it said it was started with (#4766: a level or 'default'); null or absent: unknown, never judged
+export type Backup = { n: number; agent: AgentKind; model: string; effort?: string };
 export type State = { project: string; squad: Squad; supervised: boolean;
+  auto_backup?: boolean; // #4787: Ahmed's per-project switch
+  // #4806: false: no stages, so no waiting work is counted; absent (an older board): stages. supervised_unstaged: a
+  // squad the supervisor runs there (the tick reads it into supervised)
+  pipeline?: boolean; supervised_unstaged?: boolean;
+  // #4559 slice 3: a supervised squad's project that gets no work (disabled, archived), and since when
+  winding_down?: boolean; state_at?: string | null;
+  state?: string; // the project's own: enabled, disabled or archived; absent (an older board): enabled
   // builder and reviewer: per repo (#3703); owner: per area
   waiting: { builder: Record<string, number>; reviewer: Record<string, number>; qa: number; investigator: number; architect: number; owner: Record<string, number> };
   // #4593 review 100 F1: of the waiting cards, those kept for an agent (for: labels), by the agents named ("codex",
@@ -29,14 +46,21 @@ export type TickInput = { state: State; herdrLive: Set<string>; herdrStatus: Rec
 // work, on a machine that is not one of the squad's, or every seat while the squad names none besides the lead (empty).
 // The supervisor never closes or frees these: a person hands over.
 export type Leaving = { session: string; why: 'busy' | 'down' | 'machine' | 'empty' };
-// restart (#4332, Q2970): an idle seat on an old agent or model, closed then started on its seat's setting (launch).
-// from/to: what it runs and what the squad names, in runsOn words. refused: a seat on an old setting whose new one this
+// restart (#4332, Q2970): an idle seat on an old agent, model or effort, closed then started on its seat's setting (launch).
+// from/to: what it runs and what the squad names, in runsOn words, with the effort where one is named or differs. refused: a seat on an old setting whose new one this
 // machine cannot start (why): kept as it is, said once. settled: seats restartTried names that now run their seat's
 // setting (bound again on it, by the restart or by hand): forgotten, so a later change back to that setting is acted on
 export type Restart = { launch: Launch; from: string; to: string };
 export type Refused = { session: string; to: string; why: string };
 export type TickPlan = { restore: Launch[]; start: Launch[]; close: string[]; notes: { what: 'down_again'; session: string }[]; leaving: Leaving[];
   restart: Restart[]; refused: Refused[]; settled: string[] };
+
+/** #4559 (Q3018): how long a seat of a project that gets no work is quiet before it is closed. */
+export const WIND_DOWN_AFTER = 10 * 60_000;
+/** Whether a seat has been quiet that long, counted from the project's state change at the earliest: every seat has
+ *  that long after a disable to reach a safe point. */
+export const windDownQuiet = (s: Pick<Session, 'last_event'>, stateAt: string | null | undefined, now: number) =>
+  !!s.last_event && now - Math.max(Date.parse(s.last_event), stateAt ? Date.parse(stateAt) : 0) >= WIND_DOWN_AFTER;
 
 /** herdr agent_status values that mean ready for input; an unfocused pane stays `done` after its turn, never `idle`. */
 export const READY = new Set(['idle', 'done']);
@@ -48,10 +72,15 @@ const LEAVING_CLOSES = 2; // a bad squad save cannot drain a squad in one tick
 // recycle a whole squad at once, and each restart takes a start from the tick's shared budget
 const RESTART_AFTER = 5 * MIN, RESTARTS = 2;
 
-/** Whether a session runs another setting than its seat's (#4332): another agent, or a model it named that does not
- *  contain the seat's (case-insensitive, as the digest's wrong-model line reads it: claude-opus-4-5 runs opus). */
-export function onOldSetting(s: Pick<Session, 'agent' | 'model'>, want: { agent: string; model: string }): boolean {
-  if ((s.agent ?? 'claude') !== want.agent) return true;
+/** Whether the effort a session was started with is not its seat's (#4766); a seat with none runs the 'default'. */
+const effortDiffers = (s: Pick<Session, 'effort'>, want: { effort?: string }) => !!s.effort && s.effort !== (want.effort ?? 'default');
+
+/** Whether a session runs another setting than its seat's (#4332): another agent, a model it named that does not
+ *  contain the seat's (case-insensitive, as the digest's wrong-model line reads it: claude-opus-4-5 runs opus), or
+ *  another effort. The effort is the one it was started with, never one read from it later: an agent may run a lower
+ *  level than asked, which would restart it for nothing. */
+export function onOldSetting(s: Pick<Session, 'agent' | 'model' | 'effort'>, want: { agent: string; model: string; effort?: string }): boolean {
+  if ((s.agent ?? 'claude') !== want.agent || effortDiffers(s, want)) return true;
   return !!s.model && !s.model.toLowerCase().includes(want.model.toLowerCase());
 }
 
@@ -69,10 +98,54 @@ export function mayBeLeaving(state: State, herdrLive: Set<string>): boolean {
   return state.sessions.some((s) => s.role !== 'lead' && !now.has(s.actor) && (s.live || s.holds > 0 || herdrLive.has(herdrName(s.actor))));
 }
 
+/** #4787: whether a project's seats are checked for a quota stop: it gets work. Its pipeline and supervise switches do
+ *  not matter, since the check only reads screens and tells. */
+export const quotaWatched = (state: Pick<State, 'state'>) => (state.state ?? 'enabled') === 'enabled';
+
+/** #4787: the seats whose screen is read for a quota stop: this squad's seats and the lead, bound to this project, that
+ *  herdr runs and does not show working (a quota stop ends the turn; a working seat's screen holds its own output). */
+export function quotaChecks(state: State, herdrStatus: Record<string, string>, herdrDown: Set<string>): Session[] {
+  if (!quotaWatched(state)) return [];
+  const mine = new Set(wantList(state.project, state.squad).map((w) => w.name));
+  return state.sessions.filter((s) => {
+    const status = herdrStatus[herdrName(s.actor)] ?? '';
+    return (mine.has(s.actor) || s.role === 'lead') && (!s.bound || s.bound === state.project) && !s.closing
+      && !herdrDown.has(s.actor.split('@')[1]!) && (READY.has(status) || status === 'blocked');
+  });
+}
+
+type Runs = { agent: AgentKind; model: string; effort?: string };
+// a squad with one seat set to run a pick; the seat's own fallback list, if it has one, stays
+function withSeat(squad: Squad, w: Want, { agent, model, effort }: Runs): Squad {
+  const role = squad.roles[w.role]!;
+  return { ...squad, roles: { ...squad.roles, [w.role]: { ...role, seats: { ...role.seats, [w.seatKey]: { ...role.seats?.[w.seatKey], agent, model, effort } } } } };
+}
+
+/** #4787: the state as the supervisor acts on it: each seat moved to a backup is set to that in the squad, so a start, a
+ *  restore or an idle restart runs the backup and never moves the seat back. */
+export function onBackups(state: State): State {
+  const moved = new Map(state.sessions.filter((s) => s.backup).map((s) => [s.actor, s.backup!]));
+  if (!moved.size) return state;
+  let squad = state.squad;
+  for (const w of wantList(state.project, state.squad)) if (moved.has(w.name)) squad = withSeat(squad, w, moved.get(w.name)!);
+  return { ...state, squad };
+}
+
+/** #4787: where a stopped seat goes next: the first backup its saved squad names after the one it is on that differs
+ *  from what it runs and that this machine can start. Null when none is left. */
+export function nextBackup(project: string, squad: Squad, w: Want, s: Pick<Session, 'backup'>, startProblem: (l: Launch) => string | null): { n: number; launch: Launch } | null {
+  const own = seatSpec(squad, w), list = own.fallback ?? [], runs = runsOn(s.backup ?? own);
+  for (let n = (s.backup?.n ?? 0) + 1; n <= list.length; n++) {
+    const launch = launchFor(project, withSeat(squad, w, list[n - 1]!), w, 'resume');
+    if (runsOn(launch) !== runs && !startProblem(launch)) return { n, launch };
+  }
+  return null;
+}
+
 export function planTick(i: TickInput): TickPlan {
   const { state, herdrLive, herdrDown, now } = i;
   const plan: TickPlan = { restore: [], start: [], close: [], notes: [], leaving: [], restart: [], refused: [], settled: [] };
-  if (!state.supervised) return plan;
+  if (!state.supervised && !state.winding_down) return plan;
   const { squad, project } = state;
   const by = new Map(state.sessions.map((s) => [s.actor, s]));
   const machineOf = (n: string) => n.split('@')[1];
@@ -80,11 +153,26 @@ export function planTick(i: TickInput): TickPlan {
   const isLive = (n: string) => !!by.get(n)?.live || herdrLive.has(herdrName(n));
   const failed = (n: string) => now - (i.failedAt.get(n) ?? -Infinity) < RETRY_AFTER;
   const ok = (n: string) => !herdrDown.has(machineOf(n)) && !failed(n);
-  const safe = (n: string) => (i.safeToClose ? i.safeToClose[n] === true : READY.has(i.herdrStatus[herdrName(n)] ?? ''));
+  const safe = (n: string) => !by.get(n)?.refused_told && (i.safeToClose ? i.safeToClose[n] === true : READY.has(i.herdrStatus[herdrName(n)] ?? ''));
   let startsLeft = i.startsLeft, macRoom = MAC_CAP - i.macLive;
   const take = (n: string) => { startsLeft--; if (isMac(n)) macRoom--; };
   const room = (n: string) => startsLeft > 0 && (!isMac(n) || macRoom > 0);
   const wanted = wantList(project, squad).filter((w) => w.role !== 'lead');
+  // #4559 slice 3 (Q3018): a project that gets no work only closes. Its squad's seats (this version's and earlier
+  // ones'), never the lead, whom nothing would start again, or a hand-started session. A seat is closed once herdr shows
+  // it ready and it has been quiet 10 minutes, with the cards it holds (Q3017); its own running job waits for its end,
+  // while a queued one cannot start until the project is enabled. All that qualify are planned: the supervisor stops
+  // after WIND_DOWN_CLOSES that reached /exit, so one the board refuses takes no place from the others
+  if (state.winding_down) {
+    const mine = new Set(wanted.map((w) => w.name));
+    for (const s of state.sessions) {
+      if (s.role === 'lead' || !(mine.has(s.actor) || i.pastSeats?.has(s.actor))) continue;
+      if (s.bound && s.bound !== project) continue; // it moved to another project and only holds a card here
+      if (isLive(s.actor) && !s.closing && !s.jobs_running && !herdrDown.has(machineOf(s.actor)) && safe(s.actor)
+        && windDownQuiet(s, state.state_at, now)) plan.close.push(s.actor);
+    }
+    return plan;
+  }
   const restored = new Set<string>();
   const idle = (s: Session) => s.live && !s.holds && !s.questions && !s.jobs && !s.asks && !s.closing;
   // #3770: a name an earlier version of this squad generated but this one does not (its role moved machine, its count
@@ -157,6 +245,8 @@ export function planTick(i: TickInput): TickPlan {
       if (n <= 0 || anyLeft <= 0) break;
       if (startable(w)) { start(w); anyLeft--; }
     }
+    // #4806: with no stages the board cannot say what waits for a seat, and nothing would start it again: it stays open
+    if (state.pipeline === false) continue;
     // a seat stays open while work it could take waits; kept work for another agent does not keep it
     const wanted4 = (agent: string) => anyWait || Object.keys(keptWait).some((k) => fits(agent, k));
     for (const w of g.names) {
@@ -185,7 +275,9 @@ export function planTick(i: TickInput): TickPlan {
   for (const w of wanted) {
     const s = by.get(w.name);
     if (!s?.live) continue;
-    const spec = seatSpec(squad, w), to = runsOn(spec);
+    const spec = seatSpec(squad, w), moved = effortDiffers(s, spec);
+    // the setting's words, also what restartTried keys on: a later effort is another setting
+    const to = runsOn(spec) + (spec.effort || moved ? ` effort ${spec.effort ?? 'default'}` : '');
     if (!onOldSetting(s, spec)) { if (i.restartTried?.has(w.name)) plan.settled.push(w.name); continue; }
     if (closing.has(w.name) || i.restartTried?.get(w.name) === to) continue;
     const l = launchFor(project, squad, w), why = i.startProblem?.(l) ?? null;
@@ -193,7 +285,8 @@ export function planTick(i: TickInput): TickPlan {
     if (restartsLeft <= 0 || startsLeft <= 0 || !idle(s) || !safe(w.name) || !ok(w.name) || i.launched.has(w.name)
       || !s.last_event || now - Date.parse(s.last_event) < RESTART_AFTER) continue;
     const agent = s.agent ?? 'claude';
-    plan.restart.push({ launch: l, from: s.model ? runsOn({ agent, model: s.model }) : agent, to });
+    const from = (s.model ? runsOn({ agent, model: s.model }) : agent) + (moved ? ` effort ${s.effort}` : '');
+    plan.restart.push({ launch: l, from, to });
     restartsLeft--; startsLeft--; // its close frees its own machine slot: no Mac room taken
   }
   return plan;

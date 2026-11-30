@@ -1,9 +1,9 @@
-// The contract every agent CLI (Claude, Codex, OpenCode, Antigravity) meets. Pure types: no runtime code.
+// The contract every agent CLI (Claude, Codex, OpenCode, Antigravity, Pi) meets. Pure types: no runtime code.
 import type { Runner } from '../squad-up.ts';
 
 export type { Runner };
-export type AgentKind = 'claude' | 'codex' | 'opencode' | 'agy';
-export type AgentState = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
+export type AgentKind = 'claude' | 'codex' | 'opencode' | 'opencode2' | 'agy' | 'pi';
+export type AgentState = 'idle' | 'working' | 'blocked' | 'done' | 'refused' | 'unknown';
 export type SeatHandle = { machine: string; pane: string; actor?: string; herdr?: string | null; herdrName?: string; agent: AgentKind };
 /** `args` are what follows `--` in `herdr agent start <name> --kind <kind> --pane <pane> -- <args>`. */
 /** `prestart` (#4002): run kit/seat/prestart.{sh,ps1} in the pane before the agent starts; squad up adds board, agent,
@@ -24,7 +24,7 @@ export type DisableAskSpec = { toolName: string; mechanism: 'hook' | 'permission
 /** How a seat starts with no MCP server (#4392): `args` and `env` for this run only (buildLaunch adds them; never the
  *  user's own config). What they cannot turn off is the adapter's `mcpGate`. */
 export type McpOffSpec = { args: string[]; env: Record<string, string>; note: string };
-export type LaunchInput = { name: string; role: string; area?: string; repo: string; agent: AgentKind; model: string; board: string; cwd: string; env?: Record<string, string> };
+export type LaunchInput = { name: string; role: string; area?: string; repo: string; agent: AgentKind; model: string; effort?: string; board: string; cwd: string; env?: Record<string, string> };
 
 export interface AgentAdapter {
   readonly kind: AgentKind;
@@ -38,15 +38,27 @@ export interface AgentAdapter {
   /** The agent session serving the seat now (#4379), handed to cb.inbox: another id than the pane's row has means a new
    *  session in a reused pane, and the row starts again. Optional: an agent without one keeps the row as it is. */
   sessionId?(seat: SeatHandle): string | null;
-  readStatus(seat: SeatHandle, herdrAgent: { agent_status?: string } | null): Promise<AgentStatus>;
+  readStatus(seat: SeatHandle, herdrAgent: { agent_status?: string } | null, paneTail?: string): Promise<AgentStatus>;
   close(seat: SeatHandle, run: Runner): Promise<'sent' | 'failed'>;
   detectQuotaStop(seat: SeatHandle, herdrAgent: { agent_status?: string } | null, paneTail?: string): QuotaSignal | null;
+  /** #4787: whether the quota words stand where this CLI prints its own limit message (cli/agents/screen.ts). Only then
+   *  may the supervisor switch the seat to a backup. */
+  atQuotaBanner(paneTail: string): boolean;
+  /** #4786: the model the agent's own screen says it runs now, as a model id; null: the screen does not say. Absent: not
+   *  read from the screen (Claude's comes from its usage hook; the others report none yet). */
+  runningModel?(screen: string): string | null;
   guardInstallSpec(boardDir: string, platform: NodeJS.Platform): GuardInstallSpec;
   instructionMapping(launch: LaunchInput): InstructionMapping;
+  /** #4765: the user-level rules file this agent reads on this machine, for cli/agent-context.ts to copy the owner's
+   *  rules into. Null: it reads the source (Claude Code's user file) itself. */
+  userRulesFile(home: string, env: NodeJS.ProcessEnv): string | null;
   trustSpec(repoPaths: string[], platform: NodeJS.Platform): TrustSpec;
   disableAskSpec(): DisableAskSpec;
   mcpOff(board: string): McpOffSpec;
   /** Null when mcpOff turns every MCP source off. Otherwise what the CLI cannot turn off per run, which must hold on every
    *  machine that runs this agent's seats: getAdapter refuses the agent until CB_MCP_GATE_OK names it (#4392). */
   readonly mcpGate: string | null;
+  /** Optional override for `cb doctor` (`cli/agent-flags.ts`): the real CLI flags to check against `<agent> --help`
+   *  when `buildLaunch().args` targets a wrapper/PATH shim instead of the agent binary directly. */
+  readonly cliFlags?: readonly string[];
 }

@@ -7,7 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { seatKey } from '../bridge.ts';
 import type { AgentAdapter, AgentState, QuotaSignal, SeatHandle } from './types.ts';
+import { atBannerSpot } from './screen.ts';
 import { claudePreseed } from './trust.ts';
+import { checkedEffort } from './effort.ts';
 
 export type ClaudeEndpoint = { socket: string; token: string; pid?: number; sessionId?: string; updatedAt: number };
 
@@ -111,6 +113,9 @@ export function probeSocket(path: string): Promise<boolean> {
 const STATES = new Set<string>(['idle', 'working', 'blocked', 'done']);
 const QUOTA = /usage limit reached|you['’]ve hit your (?:usage )?limit|(?:5-hour|weekly|session) limit reached|out of extra usage/i;
 const RATE = /rate[ _-]?limit|\b429\b|overloaded_error/i;
+// #4787: the limit message as the CLI prints it: under ⎿, or at the first column (indented with no mark is a wrapped
+// line of the agent's own answer)
+const BANNER = /^(?:[ \t]*⎿[ \t]*)?(?:Claude (?:AI )?usage limit reached|you['’]ve hit your (?:usage )?limit|(?:5-hour|weekly|session) limit reached|(?:you['’]re )?out of extra usage)/i;
 
 // #4346 review I1: a seat runs with bypassPermissions, so its --settings file is the whole fence. A missing role file,
 // truncated JSON or a deny list without the fence would start a seat with no fence, so the launch is refused instead.
@@ -137,11 +142,12 @@ export const claudeAdapter: AgentAdapter = {
   // The args after `--` of `herdr agent start <name> --kind claude --pane <pane>`, as cli/squad-up.ts has always sent them.
   buildLaunch(l) {
     checkRoleSettings(l.role);
+    const effort = checkedEffort('claude', l.name, l.effort);
     const board = l.board.replace(/[\/]+$/, '');
     const mcp = claudeAdapter.mcpOff(board);
     return {
       kind: 'claude',
-      args: ['--model', l.model, '--permission-mode', 'bypassPermissions', '--settings', `${board}/kit/permissions/${l.role}.json`, ...mcp.args],
+      args: ['--model', l.model, ...(effort ? ['--effort', effort] : []), '--permission-mode', 'bypassPermissions', '--settings', `${board}/kit/permissions/${l.role}.json`, ...mcp.args],
       env: { ...(l.env ?? {}), ...mcp.env },
     };
   },
@@ -186,6 +192,8 @@ export const claudeAdapter: AgentAdapter = {
     return r.status === 0 && !r.error ? 'sent' : 'failed';
   },
 
+  atQuotaBanner: (paneTail) => atBannerSpot(paneTail, BANNER),
+
   detectQuotaStop(_seat, _herdrAgent, paneTail): QuotaSignal | null {
     if (!paneTail) return null;
     const q = QUOTA.exec(paneTail);
@@ -201,6 +209,10 @@ export const claudeAdapter: AgentAdapter = {
       matchers: { win32: 'Bash|PowerShell', darwin: 'Bash', linux: 'Bash' },
       notes: 'PreToolUse hook in the user settings; per-role permissions come from kit/permissions/<role>.json',
     };
+  },
+
+  userRulesFile() {
+    return null; // ~/.claude/CLAUDE.md is the source the others get a copy of
   },
 
   instructionMapping() {
