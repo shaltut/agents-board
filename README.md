@@ -101,8 +101,8 @@ flowchart LR
 
 ## Current state and limits
 
-- **Four adapters.** `cli/agents/` has adapters for `claude`, `codex`, `opencode` and `agy`, all installed: any
-  project's seat may run any of them. Codex, OpenCode and agy seats also need `CB_MCP_GATE_OK` naming them where they
+- **Five adapters.** `cli/agents/` has adapters for `claude`, `codex`, `opencode`, `opencode2` and `agy`, all installed: any
+  project's seat may run any of them. Codex, OpenCode, OpenCode 2 and agy seats also need `CB_MCP_GATE_OK` naming them where they
   start, and their guard installed (`docs/ops/maintain.md`). An unknown agent
   throws rather than silently starting Claude.
 - **Squads need herdr.** `cb squad up` and the supervisor start panes through the `herdr` CLI.

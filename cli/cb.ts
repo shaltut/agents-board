@@ -220,7 +220,7 @@ async function mineLines(rows: any[], who: string, indent: string) {
 }
 
 // #4593 review 100 F3: a card's tags, a for:<agent> label in plain words ("for a Codex seat"), never the raw tag
-const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', agy: 'agy', pi: 'Pi' };
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'agy', pi: 'Pi' };
 function tagWords(labels: string[] | undefined): string {
   if (!labels?.length) return '';
   const agents = labels.map((l) => /^for:(.+)$/i.exec(l.trim())?.[1]?.toLowerCase()).filter((a): a is string => !!a && a in AGENT_NAMES).sort();
@@ -691,7 +691,7 @@ async function run(): Promise<unknown> {
         await call('seat_effort', { machine: machine(), pane, effort: o.effort }).catch((e: any) => { if (e.code !== '42883') throw e; });
       }
       const [b] = await call('session_binding', { machine: machine(), pane });
-      const pack = b?.project ? packText(await call('mem_pack', { project: b.project, machine: machine() })) : '';
+      const pack = b?.project ? packText(await call('mem_pack', { project: b.project, machine: machine(), area: b.area, role: b.role })) : '';
       const goals = b?.project ? goalsText(await call('goals_list', { project: b.project }) as any[]) : '';
       return { json: { actor: p, machine: machine(), pane, project: b?.project ?? null, role: b?.role ?? null, area: b?.area ?? null },
         out: `this pane (${pane}@${machine()}) is ${p}${b?.role ? ` as ${b.role}${b.area ? ` (area ${b.area})` : ''}` : ''}${b?.project ? `, working on ${b.project}` : ' (no project: add one, cb iam <name> <project>)'}${pack ? `\n\n${pack}` : ''}${goals ? `\n\n${goals}` : ''}${b?.role ? `\n\nYour role: cb role ${b.role}` : ''}` };
@@ -1148,7 +1148,11 @@ ${body}`, json: pg };
     case 'brief': {
       const b: any = await call('brief', { project: args[0] ?? sessionProject, tag: o.tag ?? null, ...(o.type ? { type: o.type } : {}) });
       // the same pack cb iam prints, with this machine's own entries (cb.brief can't know the machine)
-      if (b.memory && (args[0] ?? sessionProject)) b.memory = await call('mem_pack', { project: args[0] ?? sessionProject, machine: machine() });
+      if (b.memory && (args[0] ?? sessionProject)) {
+        // The bridge hello carries only actor/project, so read the full binding for area/role.
+        const [binding] = pane ? await call('session_binding', { machine: machine(), pane }) : [];
+        b.memory = await call('mem_pack', { project: args[0] ?? sessionProject, machine: machine(), area: binding?.area ?? null, role: binding?.role ?? null });
+      }
       if (o.json) return { json: b };
       printBrief(b);
       return {};

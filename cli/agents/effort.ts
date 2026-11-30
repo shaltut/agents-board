@@ -4,6 +4,7 @@ export const EFFORTS: Record<string, string[]> = {
   claude: ['low', 'medium', 'high', 'xhigh', 'max'],
   codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], // not every Codex model takes ultra
   opencode: [], // `--variant` is on `opencode run` only: the TUI a seat runs takes none (1.19.4)
+  opencode2: [], // 2.x TUI takes no effort flag either (2.2.0)
   agy: ['low', 'medium', 'high', 'xhigh', 'max'],
   pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
 };
