@@ -15,6 +15,12 @@ test('#5124: a writing cmdlet fed a fenced path through the pipe is refused; rea
     `gi ${F} | % { $n = 1; rm $_ }`, `gi ${F} | ForEach-Object { $n = 1; Remove-Item $_.FullName; $m = 2 }`, `gi ${F} | Microsoft.PowerShell.Management\\Remove-Item`,
     `gi ${F} | & (gcm rm)`, `gi ${F} | & (Get-Command Remove-Item)`, `gi ${F} | sp -Name IsReadOnly -Value $true`, `gi ${F} | Set-ItemProperty -Name Attributes -Value 0`,
     `gi ${F} | Move-Item -Destination x`, `gi ${F} | Rename-Item -NewName x`, `'${F}' | Set-Content -Value x -Encoding utf8`, `gi ${F} | Remove-Item -Force`,
+    // PR 320 second check: the piped object is never a path of its own; an option the guard does not know makes the stage unknown
+    `gi ${F} | % { Remove-Item -Path $_ }`, `gi ${F} | % { Remove-Item -LiteralPath $_.FullName }`, `gi ${F} | Remove-Item -Path { $_.FullName }`,
+    `gi ${F} -PipelineVariable p | % { rm $p }`, `gi ${F} | Remove-Item -ProgressAction SilentlyContinue`, `gi ${F} | Remove-Item -InformationAction Ignore`,
+    `gi ${F} | Remove-Item -OutBuffer 1`, `gi ${F} | Remove-Item -wv x`, `gi ${F} | Remove-Item -ErrorA Stop`, `gi ${F} | Set-Content -Va x`,
+    `gi ${F} | Remove-Item -Path $PSItem`, `gi ${F} | Remove-Item -Path:$_`, `gi ${F} | Set-Content -Path $input`, `gi ${F} | Remove-Item -Path $dir`,
+    `gi ${F} | % { Set-Content -LiteralPath ($_.FullName) x }`, `gi ${F} | Remove-Item -Bogus dist`,
     `gci .claude | Rename-Item -NewName x`, `gi ${F} | & Remove-Item`, `dir ${F} | Add-Content -Value x`, `gi ${F} | Remove-Item.exe`,
   ];
   const allowed = [
@@ -23,6 +29,8 @@ test('#5124: a writing cmdlet fed a fenced path through the pipe is refused; rea
     `Get-Content ${F} | Set-Content out.txt`, `gi ${F} | Out-File list.txt`, `gi ${F} | Copy-Item -Destination backup.json`, `gi ${F} | Out-File -FilePath list.txt`,
     `gi ${F} | Set-Content -Path out.txt`, `gi ${F} | Add-Content -LiteralPath log.txt`, `gi ${F} | Remove-Item -Path dist -Recurse`, `gi ${F} | Remove-Item dist`,
     `gi ${F} | % { $n = 1; Set-Content out.txt $_ }`, `gi ${F} | Copy-Item dest.json`,
+    `gi ${F} | Remove-Item -Path dist -Force`, `gi ${F} | Set-Content -Path out.txt -Value x`, `gi ${F} | Out-File -FilePath list.txt -Encoding utf8 -Width 80`,
+    `gi ${F} | Set-Content -Value x out.txt`, `gi ${F} | Remove-Item -Path:dist`, `gi ${F} | Remove-Item -Confirm:$false dist`, `gi ${F} | Add-Content -Path 'log.txt' -NoNewline`,
     'gi README.md | Remove-Item', "'a' | Set-Content x.txt", 'ls dist | rm', 'gi src/x.ts | Move-Item -Destination y',
   ];
   for (const role of ['builder', 'lead']) {
