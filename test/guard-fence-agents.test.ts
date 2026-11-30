@@ -590,6 +590,8 @@ const HOME_WRITES = [
   'cd ~ && echo x > .gemini/settings.json', 'cd "$HOME" && cp a .gemini/settings.json', 'cd; echo x > .gemini/settings.json', 'cd ~/ && rm -rf ./.gemini',
   String.raw`Set-Location $env:USERPROFILE; Set-Content .gemini\settings.json x`, String.raw`cd %USERPROFILE% && copy a .gemini\settings.json`, 'pushd "$HOME" >/dev/null; cp a .gemini/x',
   'cd ~ && ls && cp a ".gemini"/settings.json',
+  // with #5112's skill folders
+  'cp a ~/".agents"/skills/a/SKILL.md', 'echo x > ~/".agents"/skills/a/SKILL.md', 'cd ~ && echo x > .agents/skills/a/SKILL.md', 'cd "$HOME" && cp -r a .agents/skills', 'cd && rm -rf .agents',
 ];
 const HOME_FINE = [
   'cd /c/w/app && echo x > .gemini/styleguide.md', 'cd ~ && cd w/app && echo x > .gemini/styleguide.md', 'cd ~ && cat .gemini/settings.json', 'cd ~ && ls',
