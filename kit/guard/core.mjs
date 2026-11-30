@@ -1441,6 +1441,11 @@ const GIT_PIECE = String.raw`(?:(?:worktrees|modules)[\\/]+[^\s\x22\x27;&|)>\\/]
 const GIT_DIR_VALUE = String.raw`(?:\$\{?(?:env:)?|[%!])GIT_(?:COMMON_)?DIR(?!\w)(?:[:+?=#%-][^}\s\x22\x27]{0,100})?[}%!]?[\x22\x27]?[\\/]+`;
 const GIT_DIR_ASKED = String.raw`rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+){0,4}(?:--git-path[ \t]+(?:config|hooks)(?![\w.-])|--(?:absolute-git-dir|git-common-dir|git-dir)[ \t]*[)\x60](?:[\x22\x27]?[\\/]+|[ \t]+(?:-ChildPath[ \t]+)?[\x22\x27]?|[ \t]*\+[ \t]*[\x22\x27]?[\\/]*)` + GIT_PIECE + ')';
 const GIT_CONFIG_FILE = new RegExp(PATH_LEAD + String.raw`(?:(?:\.git\.*|git~\d)[\\/]+` + GIT_PIECE + String.raw`|(?:\.gitconfig|\.config[\\/]+git[\\/]+config|gitconfig)` + PATH_END + ')|' + GIT_DIR_VALUE + GIT_PIECE + '|' + GIT_DIR_ASKED, 'i');
+// PR 324 review 2: a path built from what git rev-parse names as the git folder, however it is joined (Join-Path, Combine, +,
+// -ChildPath before -Path): the segment asks for the folder and has config or hooks as a path piece
+const GIT_DIR_ANY = /rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+){0,4}--(?:absolute-git-dir|git-common-dir|git-dir)(?![\w-])/i;
+const GIT_PIECE_WORD = new RegExp(String.raw`(?:^|[\s\x22\x27\\/+,(=:])` + GIT_PIECE, 'i');
+const gitDirJoined = (t) => GIT_DIR_ANY.test(t) && GIT_PIECE_WORD.test(t);
 const GIT_CONFIG_WRITE = 'a write to a git config file (.git/config, ~/.gitconfig and the like), a hooks folder (.git/hooks) or a .git file can add an alias or include that renames a git subcommand past the commit, push and merge rules, or run code in a later git call: change a setting with git config (never alias.*, include.* or core.hooksPath); one that needs the file itself: cb ask';
 // (config, hooks or .git with quote pairs or backslashes inside, as unhide reads it; one cheap test, not an unhide pass
 // per command)
@@ -1483,13 +1488,13 @@ function gitConfigFileWriteOne(command, statements = false) {
   if (!GIT_FILE_HINT.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '> ').replace(BOTH_TO, '> ').replace(GIT_DIR_PIPED, '$1');
   // the fence's spellings of a path: quote pairs and a backslash inside a word, ./ and seg/../ folded (.git/con""fig)
-  const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f));
+  const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f)) || gitDirJoined(t);
   const target = (t) => named(t) || namesDotGit(t);
   const judge = statements ? statementJudge(named) : null;
   // #5097: a quoted or escaped target as the whole word, which a segment's cut at a quoted separator would hide
   if (!statements && spelledRedirect(text, spelledAs(GIT_FILE_HINT, target))) return GIT_CONFIG_WRITE;
   // #5111: and with a quoted word that holds a separator held together
-  return (statements ? [text] : heldViews(text)).some((view) => segmentsWriteGit(view, named, target, judge)) ? GIT_CONFIG_WRITE : null;
+  return (statements ? [text] : heldViews(text, true)).some((view) => segmentsWriteGit(view, named, target, judge)) ? GIT_CONFIG_WRITE : null;
 }
 // does a segment of this reading write what named() or target() names? judge: the statements of an inline script
 function segmentsWriteGit(text, named, target, judge) {
@@ -4121,10 +4126,62 @@ const WALKS_ON = /^[\\/]+\.\.[\\/]/;
 const GIT_DIR_PIPED = /(rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+){0,4}--(?:absolute-git-dir|git-common-dir|git-dir))[ \t]*\|[^)\x60]{0,100}(?=[)\x60])/g;
 const heldPiece = (s) => s.replace(/[;&|]/g, '_');
 const heldWord = (s, i, all) => (WALKS_ON.test(all.slice(i + s.length, i + s.length + 4)) ? s.replace(HELD_SEP, '_') : s.includes('..') ? s.replace(GONE_PIECE, (x) => x.replace(HELD_PIECE_SEP, '_')) : s);
-const heldViews = (text) => {
+// PR 324 review 2: the shell's words, each quoted string and each run between blanks and separators one piece of a word. A
+// word with a quote in it and a /.. walk anywhere in it is one path: every blank, newline and separator inside its quotes
+// is held together, however many levels the walk has and whatever stands between them (/, ./, //, further quoted pieces).
+// One pass; an unclosed quote ends the reading of that word
+const WALK = /[\\/]\.\.(?:[\\/]|$)/;
+const WORD_BREAK = new Set([' ', '\t', '\r', '\n', ';', '&', '|', '<', '>', '(', ')']);
+function heldWords(text) {
+  const n = text.length;
+  let out = '', done = 0, i = 0;
+  while (i < n) {
+    if (WORD_BREAK.has(text[i])) { i++; continue; }
+    const start = i;
+    let quoted = false, closed = true;
+    while (i < n && !WORD_BREAK.has(text[i])) {
+      const d = text[i];
+      if (d === '"' || d === "'") {
+        quoted = true;
+        let j = i + 1;
+        for (; j < n && text[j] !== d; j++) if (d === '"' && text[j] === '\\') j++;
+        if (j >= n) { closed = false; i = n; break; }
+        i = j + 1;
+      } else i += d === '\\' ? 2 : 1;
+    }
+    if (!quoted || !closed) continue;
+    const word = text.slice(start, Math.min(i, n));
+    if (!WALK.test(word)) continue;
+    out += text.slice(done, start) + replaceQuoted(word, (s) => s.replace(HELD_SEP, '_'));
+    done = Math.min(i, n);
+  }
+  return done ? out + text.slice(done) : text;
+}
+// the separators inside a $( ) or a pair of backticks are no end of a command for what the substitution fills in: a path
+// built from git rev-parse --git-dir after a cd && stays one segment with the writer that uses it
+const SUBST_SEP = /[;&|\n]/g;
+function joinSubst(text) {
+  if (!/\$\(|\x60/.test(text)) return text;
+  let out = '', done = 0;
+  const starts = /\$\(|\x60/g;
+  for (let m; (m = starts.exec(text));) {
+    const i = m.index, tick = m[0] === '\x60';
+    const j = tick ? text.indexOf('\x60', i + 1) + 1 : pastSubstitution(text, i, '\\');
+    if (tick && j === 0) break;
+    out += text.slice(done, i) + text.slice(i, j).replace(SUBST_SEP, '_');
+    done = j;
+    starts.lastIndex = j;
+  }
+  return out + text.slice(done);
+}
+// (substitutions: only the git file rule joins what is inside a $( ), which the fence reads whole as it is)
+const heldViews = (text, substitutions = false) => {
   const piped = text.replace(GIT_DIR_PIPED, '$1'); // (the held reading keeps no blank in a word; this one keeps them)
-  const held = replaceQuoted(piped.replace(BARE_QUOTED, heldPiece), heldWord, QUOTED_AT, DQ_BODY, true);
-  return [...new Set([text, piped, held])];
+  const joined = substitutions ? joinSubst(piped) : piped;
+  const held = replaceQuoted(joined.replace(BARE_QUOTED, heldPiece), heldWord, QUOTED_AT, DQ_BODY, true);
+  // (a reading of its own: it holds a whole quoted command string that has a walk in it into one word, which only the word's
+  // own path could be read from, so it never stands in for the one above)
+  return [...new Set([text, piped, joined, held, heldWords(joined)])];
 };
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,

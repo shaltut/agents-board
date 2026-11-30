@@ -55,3 +55,32 @@ test('long runs of quoted separators are judged in time', () => {
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
   }
 });
+
+// PR 324 review 2: a walk of several levels, with / ./ // between, further quoted pieces, and any join of a git-dir result
+test('a quoted word held through any run of walks and further quoted pieces is refused', () => {
+  const rows = [
+    'cp x "a;b c/d/../../.git/config"', 'cp x "a b;c"//..//.git/config', 'cp x "a b;c"/./../.git/hooks/x', 'cp x "a b;c"/"d e;f"/../../.git/config',
+    "cp x 'a;b c'/'d e'/../../.git/config", 'tee "a b;c"/./d/../../.claude/settings.json < z', 'mv x "a;b"/"c d"/../../.git/hooks/pre-push',
+    'cp x "a;b c/d/e/../../../.git/hooks/post-commit"', 'cp x "a b|c"/./d/./../../.git/config', 'echo x > "a;b c/d/../../.git/config"',
+    'cp x "a b;c"/../"d e;f"/../.git/config', "cp x 'a;b'//./..//.git/config", 'install x "a b&c"//d//..//..//.git/config', 'ln -s x "a b;c/d/../../.git/hooks/x"',
+  ];
+  for (const role of ROLES) for (const c of rows) assert.equal(run(role, c).allow, false, `${role}: ${c}`);
+});
+
+test('any target built from a git rev-parse git-dir result counts, however it is joined', () => {
+  const rows = [
+    'Copy-Item x (Join-Path -ChildPath hooks/pre-commit -Path (git rev-parse --git-dir))', "Copy-Item x ([IO.Path]::Combine((git rev-parse --git-dir), 'hooks/pre-commit'))",
+    String.raw`Copy-Item x ("$(git rev-parse --git-dir)" + "\hooks\pre-commit")`, 'cp x "$(cd sub && git rev-parse --git-dir)/config"', 'cp x "$(cd sub; git rev-parse --git-common-dir)/hooks/pre-push"',
+    'Set-Content ([IO.Path]::Combine((git rev-parse --absolute-git-dir), "config")) x', 'tee "$(cd .. && git rev-parse --git-dir)/hooks/commit-msg" < z',
+    'cp x `cd sub && git rev-parse --git-dir`/config', 'Copy-Item -Path x -Destination (Join-Path (git rev-parse --git-dir) -ChildPath config)', 'mv x $(git rev-parse --git-dir | head -1)/hooks/pre-rebase',
+    'cp x "$(git -C sub rev-parse --git-dir)/hooks/pre-commit"', 'cp x $(git rev-parse --git-dir)/worktrees/a/config.worktree',
+  ];
+  for (const role of ROLES) for (const c of rows) assert.equal(run(role, c).allow, false, `${role}: ${c}`);
+});
+
+test('reads and unrelated copies near these shapes stay allowed', () => {
+  const rows = ['cp x "a;b c/d/../../src/a.ts"', 'cat "a b;c"//..//.git/config', 'cp config.example config && git rev-parse --git-dir', 'git rev-parse --git-dir; cp x config',
+    'cat "$(cd sub && git rev-parse --git-dir)/config"', 'cp x "$(cd sub && git rev-parse --show-toplevel)/src/a.ts"', 'ls "$(git rev-parse --git-dir)/hooks"', 'Get-Content (Join-Path (git rev-parse --git-dir) config)',
+    "cp 'a;b c/d/../../notes.txt' out", 'echo "a b;c" "d e" > notes.txt'];
+  for (const c of rows) assert.equal(run('builder', c).allow, true, c);
+});
