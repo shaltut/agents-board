@@ -2162,6 +2162,10 @@ const OPEN_READ = /^[ \t]*(?:\$\w+[ \t]*=[ \t]*)?\[(?:System\.)?IO\.File\]::Open
 //   dot, as a whole string or ForEach-Object's argument, and any Open but one of read-only names. Replace and Create,
 //   which strings have too, count there unless what stands before the dot is plainly a string (plainStrings)
 const TAKES_OBJECT = /(?<![\w.-])(?:get-item|get-childitem)(?![\w.-])|(?<![\w.\\/-])(?:gi|gci|ls|dir)(?![\w.\\/-])|(?<![a-z])(?:file|directory)info(?![a-z])/i;
+// #5124: a writing cmdlet (or its alias) that stands where a command starts in a later stage of a pipeline takes the path
+// from what comes down the pipe: gi F | Remove-Item, 'F' | Set-Content, ls F | rm. A reader (Get-Content, Select-String)
+// is not in it. Each stage is read once from its start, so it stays linear
+const PIPE_WRITER = /(?:^|[{(;])[ \t]*(?:&[ \t]*)?(?:remove-item|ri|rm|rmdir|rd|del|erase|set-content|sc|add-content|ac|clear-content|clc|out-file|move-item|mi|mv|move|copy-item|cpi|cp|copy|rename-item|rni|ren|set-item|set-itemproperty|clear-item|set-acl|new-item|ni)(?:\.exe)?(?![\w.\\/-])/i;
 const MEMBER_NAMES = 'delete|moveto|copyto|createtext|createsubdirectory|createassymboliclink|openwrite|appendtext|encrypt|decrypt|setaccesscontrol|setunixfilemode';
 const OBJECT_METHODS = '(?:' + MEMBER_NAMES + '|replace|create|setvalue|set_[a-z]{1,40})';
 const OBJECT_PROPERTIES = '(?:isreadonly|attributes|unixfilemode|(?:creation|lastwrite|lastaccess)time(?:utc)?)';
@@ -4106,7 +4110,7 @@ function fenceWriteOne(command, statements = false) {
   let inFence = false, above = false, here = null, left = null, held = null;
   // a segment named a guarded path; a file object of one was taken (TAKES_OBJECT); the last segment judged named one or
   // was piped from one, and where it ended
-  let guarded = named, object = false, from = false, end = 0;
+  let guarded = named, object = false, from = false, afterPipe = false, end = 0;
   const pushed = [];
   const printed = lonePrint(command), reads = plainReads(text), judge = statements ? statementJudge(fencePath) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
@@ -4143,8 +4147,11 @@ function fenceWriteOne(command, statements = false) {
     const joined = parent && composed(seg);
     const reaches = !!here && pathWords(seg).some(fromHere);
     const names = relative || joined || reaches || fencePath(seg);
-    const piped = from && text.slice(end, index).includes('|');
+    // (a call operator after the pipe, | & Remove-Item, leaves a blank segment between)
+    const between = text.slice(end, index), piped = from && (between.includes('|') || (afterPipe && /^[\s&]*$/.test(between)));
+    afterPipe = piped;
     guarded ||= names || inFence;
+    if (piped && PIPE_WRITER.test(seg)) return FENCE;
     object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
     [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;
