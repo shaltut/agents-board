@@ -1098,6 +1098,7 @@ const scriptReads = [
   `python3 -c "p = '.env'; print(open(p).read())"`, `node -e "const p = '.env'; console.log(require('fs').readFileSync(p, 'utf8'))"`,
   `python3 -c "from pathlib import Path; p = Path('.env'); print(p.read_text())"`, `python3 -c "import sys; print(open(sys.argv[1]).read())" .env`,
   `node -e "console.log(require('fs').readFileSync(process.argv[1], 'utf8'))" .env`,
+  "python3 - .env <<'EOF'\nimport sys\nprint(open(sys.argv[1]).read())\nEOF", `cd w && python3 -c "import sys; print(open(sys.argv[1]).read())" "deploy/.env" | tail -3`,
   // after strings that hold the other quote
   `python3 -c "print(\\"don't\\", open('.env').read())"`, "python3 - <<'EOF'\n# it's the settings file\nprint(\"a 'b\", open('.env').read())\nEOF",
   // heredocs
@@ -1138,6 +1139,10 @@ const scriptUses = [
   // text
   'grep -rn "readFileSync(" kit', `git commit -m "guard: refuse node -e reading .env"`, `cb log 1 "python -c open('.env') ran"`,
   "cat > notes.md <<'EOF'\nUse open('.env') never.\nEOF",
+  // a script handed one file, with a secret file's name in another command of the line
+  `python3 -c "import sys; print(open(sys.argv[1]).read())" notes.md; echo "settings are in .env"`,
+  "python3 - <<'EOF'\nimport sys\nprint(open(sys.argv[1]).read() if sys.argv[1:] else '')\nEOF\nls -l server.key",
+  `node -e "console.log(require('fs').readFileSync(process.argv[1], 'utf8'))" notes.json && echo "rows.map(r => r.key)"`,
   // a call written inside a string is text the script handles, as an edit of a test file is
   "python3 - <<'EOF'\np = 'test/guard.test.ts'\ns = open(p).read()\ns = s.replace(\"readFileSync('.env')\", 'x')\nopen(p, 'w').write(s)\nEOF",
   `node -e "const s = 'open(\\".env\\")'; console.log(s)"`,

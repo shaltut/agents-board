@@ -1940,8 +1940,9 @@ function codeSecretOne(command) {
       held = { pattern: new RegExp(String.raw`(?<![\w.])(?:${[...names].join('|')})(?!\w)`), why: new Map([...(held?.why ?? []), [set[1], why]]) };
     }
   }
-  // a path the script is handed stands outside its code
-  return argv && SECRET_NAME.test(command.replace(ENV_FILE, ' ').replace(INLINE_CODE, '$1')) ? SECRET : null;
+  // a path the script is handed stands outside its code, in the command that starts the interpreter
+  const handed = (seg) => CODE_RUNNER.test(seg) && SECRET_NAME.test(seg);
+  return argv && (command.replace(ENV_FILE, ' ').replace(INLINE_CODE, '$1').match(SEGMENTS) ?? []).some(handed) ? SECRET : null;
 }
 // #4921: Claude's credentials go along when its folder under a home is listed with the hidden files and the list is piped
 // to a reader (a find of that folder is refused already, as a read of a folder above a protected one)
