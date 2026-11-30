@@ -2244,6 +2244,10 @@ test('long commands stay fast', () => {
     ['#5114, 200 KB of shells each taking the next as an option value, as a builder', asBuilder(kb200('bash -o ') + '-c "ls"')],
     ['#5114, 200 KB of pwsh, cmd and ssh words, as a builder', asBuilder(kb200('pwsh cmd ssh "a" '))],
     ['#5114, eval of a shell -c string nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'eval bash -c ' + JSON.stringify(c), 'ls ' + 'z '.repeat(50000)))],
+    // #5112: the fence's first look reads folder names with quotes between their letters
+    ['#5112, 200 KB of half-spelled split folder names, as a builder', asBuilder(kb200('.a""g""e"" open""co\\\'\'d '))],
+    ['#5112, 200 KB of long quote runs after name starts, as a builder', asBuilder(kb200('.a' + '"'.repeat(2000) + ' o' + "'".repeat(2000) + ' agents' + '\\'.repeat(2000) + ' '))],
+    ['#5112, one dot and 200 KB of quotes, as a builder', asBuilder('echo .' + '"'.repeat(200000))],
     ['#4669, 200 KB of nohup then tmux, as a builder', asBuilder(kb200('nohup ') + 'tmux ls')],
     ['#4669, 200 KB of ssh -p words, as a builder', asBuilder(kb200('ssh -p '))],
     ['#4669, 200 KB of exec words in node -e, as a builder', asBuilder('node -e "' + kb200('exec ') + '"')],

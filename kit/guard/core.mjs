@@ -1408,18 +1408,29 @@ const GIT_CONFIG_WRITE = 'a write to a git config file (.git/config, ~/.gitconfi
 const CONFIG_HINT = /c\W*o\W*n\W*f\W*i\W*g/i;
 // per segment, like the fence: the segment names a git config file and redirects into it or has a writer (not git: git
 // config's own writes are gitHides'); the joined text is judged as well as the raw lines (rawAndJoined)
-function gitConfigFileWrite(raw) { return rawAndJoined(gitConfigFileWriteOne)(raw); }
-function gitConfigFileWriteOne(command) {
+// #5086: and an inline script's statements, as the fence reads them
+function gitConfigFileWrite(raw) {
+  const why = rawAndJoined(gitConfigFileWriteOne)(raw);
+  if (why || !CONFIG_HINT.test(raw)) return why;
+  const marked = codeMarked(raw);
+  return marked ? gitConfigFileWriteOne(marked, true) : null;
+}
+function gitConfigFileWriteOne(command, statements = false) {
   if (!CONFIG_HINT.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '> ').replace(BOTH_TO, '> ');
   // the fence's spellings of a path: quote pairs and a backslash inside a word, ./ and seg/../ folded (.git/con""fig)
   const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f));
+  const judge = statements ? statementJudge(named) : null;
   // #5097: a quoted or escaped target as the whole word, which a segment's cut at a quoted separator would hide
-  if (spelledRedirect(text, spelledAs(CONFIG_HINT, named))) return GIT_CONFIG_WRITE;
+  if (!statements && spelledRedirect(text, spelledAs(CONFIG_HINT, named))) return GIT_CONFIG_WRITE;
   for (const seg of text.match(SEGMENTS) ?? []) {
+    if (judge) {
+      if (seg.startsWith(CODE_MARK) && judge(seg)) return GIT_CONFIG_WRITE;
+      continue;
+    }
     if (!named(seg)) continue;
     for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (named(` ${m[1] ?? ''}`)) return GIT_CONFIG_WRITE;
-    if (FENCE_WRITER.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg))) return GIT_CONFIG_WRITE;
+    if (FENCE_WRITER.test(seg) || IN_PLACE.test(seg) || (WRITE_CALL.test(seg) && (INTERPRETER.test(seg) || runsInterpreter(seg)))) return GIT_CONFIG_WRITE;
   }
   return null;
 }
@@ -1789,6 +1800,8 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 // #5108: AGENTS.md and AGENTS.override.md in a .codex folder (~/.codex's are instructions every Codex seat on the
 // machine loads), and a repo's .opencode tool, agent, command and mode folders, singular or plural, as OpenCode scans
 // them: custom tools run code, the others are instructions and permissions
+// #5112: and every .agents/skills (Codex loads it from the working folder up to the repository root and from the home,
+// OpenCode too) with the .agents folder itself; its other folders, such as a repo's rules, are free
 // In a 2.x seat XDG_CONFIG_HOME is the board-made folder itself, which a seat never has to write, and a link planted in
 // it under any name reaches the installed guard two levels up (PR 275 reviews). So, as ~/.claude-board is, it is held
 // whole, whatever follows: any use of the value, read by its opening alone ($X, ${X...}, $env:X, ${env:X}, %X...% and
@@ -1797,7 +1810,7 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])(?:XDG_CONFIG_HOME|PI_CODING_AGENT_DIR)(?!\w)/i;
 const OPENCODE_FOLDER_AT = String.raw`(?:\$\{?(?:env:)?(?:APPDATA|PROGRAMDATA)\}?|%(?:APPDATA|PROGRAMDATA)%|AppData[\\/]+Roaming|ProgramData|Application Support|[\\/]etc)[\\/]+opencode\.*`;
 const OPENCODE_UI = String.raw`tui\.jsonc?\.*|(?:\.?opencode\.*|openco~\d)[\\/]+(?:cli|config)\.jsonc?\.*|` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]+[^\s"';&|)>]*)?`;
-const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|\.agents\.*[\\/]+hooks\.json\.*|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
+const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|(?:\.agents\.*|agents~\d)(?:[\\/]+(?:hooks\.json\.*|skills?\.*(?:[\\/]+[^\s"';&|)>]*)?)|[\\/]*)|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode|skill)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
 // #4551 (review 68-m3): bash's $USERPROFILE (Git Bash has it) and PowerShell's ${env:USERPROFILE} too
 const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%|[\\/](?:Users|home)[\\/]+[^\\/\s"';&|)>]+|[\\/]root)[\\/]+`;
 // #4964: a hidden-folder glob under a home folder that hides Pi's name (~/.?i, ~/.[p]i, ~/.*) with agent behind it
@@ -1970,7 +1983,7 @@ const renamesToOpencode = (seg, here) => {
 const IN_BOARD_DIR = /(?:^|[\\/~])\.claude-board\.*(?:[\\/]|$)/i;
 const IS_CLAUDE_DIR = /(?:^|[\\/~])(?:\.claude\.*|claude~\d)[\\/]*$/i;
 // or another agent's config folder: a .codex or .opencode folder, ~/.gemini, ~/.config/opencode
-const IS_AGENT_DIR = /(?:^|[\\/~])(?:\.codex\.*|codex~\d|\.opencode\.*|openco~\d|\.pi\.*|pi~\d)(?:[\\/]|$)/i;
+const IS_AGENT_DIR = /(?:^|[\\/~])(?:(?:\.codex\.*|codex~\d|\.opencode\.*|openco~\d|\.pi\.*|pi~\d)(?:[\\/]|$)|(?:\.agents\.*|agents~\d)(?:[\\/]*$|[\\/]+skills?\.*(?:[\\/]|$)))/i;
 const IS_HOME_AGENT_DIR = new RegExp(HOME + String.raw`(?:\.gemini\.*|gemini~\d|\.config\.*[\\/]+opencode\.*)(?:[\\/]|$)`, 'i');
 const IS_OPENCODE_DIR = new RegExp(String.raw`(?:^|[\\/\s=:(])` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]|$)|^[\\/]etc[\\/]+opencode\.*(?:[\\/]|$)`, 'i');
 // #4590: the cd's redirects go first (cd ~/.claude 2>/dev/null still enters the fence)
@@ -2270,7 +2283,7 @@ function cutsGitCall(seg) {
   return hit;
 }
 const FORMAT_WRITE =/(?<![\w.\\/-])(?:prettier|eslint|biome|dprint|oxlint)(?![\w.\\/-])[^;&|]*[ \t](?:--write|-w|--fix|--apply)(?![\w-])/i;
-const writes = (seg, printed) => FENCE_WRITER.test(seg) || RD_COMMAND.test(seg) || FIND_ACTION.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg));
+const writes = (seg, printed) => FENCE_WRITER.test(seg) || RD_COMMAND.test(seg) || FIND_ACTION.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (WRITE_CALL.test(seg) && (INTERPRETER.test(seg) || runsInterpreter(seg)));
 // #5056, #5074: find's own actions that delete or write a file, after find in the same segment (gfind is GNU find's name
 // on a Mac)
 const FIND_ACTION = thenLater(SEGMENTS, String.raw`(?<![\w.-])g?find(?:\.exe)?(?![\w.-])`, String.raw`(?<![\w-])-(?:delete|fprint0?|fprintf|fls)(?![\w-])`);
@@ -2291,7 +2304,10 @@ const RD_COMMAND = new RegExp([
 const CMD_SWITCHED = /(?<![\w.\\/:-])(?:rd|rmdir|del|erase)(?:\/[a-z](?::[\w-]*)?)+(?![\w.\\/-])/i;
 // an interpreter writes only when its code says so (review I3: node x.mjs ~/.claude/settings.json is a read)
 const INTERPRETER = /(?<![\w.\\/-])(?:python3?|py|node|deno|bun|ruby|perl|awk|gawk|sh|bash|zsh|pwsh|powershell)(?![\w.\\/-])/i;
-const WRITE_CALL = /write|append|unlink|rename|copy|move|remove|delete|rmdir|rmsync|truncate|chmod|replace|dump|mkdir|\bopen\s*\([^),]{0,300},\s*["'][wax+]|-i\b|--in-place/i;
+// #5093: also spelled with its folder, .exe or a version, quoted when the folder has a space
+const INTERPRETER_NAME = /^(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl|awk|gawk|sh|bash|zsh|pwsh|powershell)$/;
+const runsInterpreter = (seg) => (seg.match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? []).some((w) => INTERPRETER_NAME.test(cmdName(w)));
+const WRITE_CALL = /write|append|unlink|rename|copy|move|remove|delete|rmdir|rmsync|rmtree|\.rm\s*\(|truncate|chmod|replace|dump|mkdir|\bopen\s*\([^),]{0,300},\s*["'][wax+]|-i\b|--in-place/i;
 const IN_PLACE = thenLater(SEGMENTS, String.raw`(?<![\w.-])(?:sed|perl)(?![\w.-])`, String.raw`[ \t](?:-[a-z]*i|--in-place)`);
 // the guard's installer, not any project's install.mjs: the file named under a guard folder, or run from inside one
 const INSTALLER = /(?:^|[\s"'\\/])install\.mjs(?![\w.-])/i;
@@ -3289,7 +3305,10 @@ function redirects(seg, anyTarget, also = null) {
 }
 // Stripping only removes text, so a raw command naming neither a fence path nor the installer cannot name one stripped:
 // skip the second stripMessages (the costly step on big heredocs) for nearly every command.
-const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini|opencode|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|tui\.json|programdata|progra~\d|allusersprofile|all\\? users|\.["'\\]{0,4}p["'\\]{0,4}i|pi~\d/i;
+// #5112: .agents and opencode also with quotes or a backslash between their letters, which unhide takes out
+const HINT_GAP = String.raw`[\x22\x27\\]*`; // any number: linear, since a letter or a ~ follows every gap
+const splitName = (name) => [...name].join(HINT_GAP);
+const RAW_HINT = new RegExp(String.raw`\.c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|gemini|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|tui\.json|programdata|progra~\d|allusersprofile|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d`, 'i');
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
 // A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening
@@ -3445,7 +3464,244 @@ const fenceReadings = (t) => {
   const whole = FIND_EXEC.test(t) ? t.replace(FIND_ENDS, ' ') : t;
   return fenceWriteOne(t) ?? (whole === t ? null : fenceWriteOne(whole));
 };
-const fenceWrite = rawAndJoined(fenceReadings);
+// #5086: an inline script's own separators cut it into segments that name no interpreter, so no one segment both ran
+// code and wrote. A further reading marks each of the script's statements as an interpreter's: a quoted string after one
+// (one a shell is handed too), and the body of a heredoc fed to one. Like the joined lines, only ever an extra reading.
+// Statement by statement: one that reads a fenced file and another that writes elsewhere stay apart
+const CODE_RUNNER = /(?<![\w.-])(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl)(?:\.exe)?(?![\w.\\/-])/i;
+const CODE_HEREDOC = /(?<!<)<<(?!<)-?[ \t]*["']?(\w+)/;
+// a quoted word that is the interpreter itself, with or without its folder (& 'node', "C:/Program Files/.../python.exe")
+const QUOTED_RUNNER = /^(?:[^\n;&|]*[\\/])?(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl)(?:\.exe)?$/i;
+// statements end at ; and at line ends outside ( ) and [ ]; & and | are the code's operators, not the shell's. What a
+// string or a / / literal holds is text: nothing there counts or ends a statement. A comment is taken out
+const CODE_MARK = '\x01'; // no command line holds it: what starts with it in the further reading is one statement of code
+const CODE_MARKS = /\\[\x22\x27]|[\x22\x27\x60#\/()[\];&|\n]/g;
+// each kind of text from its opening to its close; \" and \' are the quotes of code held in a shell's double quotes
+const TEXT_AT = {
+  '\x22': /\x22(?:\\[\s\S]|[^\x22\\\n])*\x22/y,
+  '\x27': /\x27(?:\\[\s\S]|[^\x27\\\n])*\x27/y,
+  '\\\x22': /\\\x22(?:(?!\\\x22)[^\n])*\\\x22/y,
+  '\\\x27': /\\\x27(?:(?!\\\x27)[^\n])*\\\x27/y,
+  '\x60': /\x60(?:\\[\s\S]|[^\x60\\])*\x60/y,
+  '/': /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^\/\\\n[])+\//y,
+};
+// the interpreter's comments: // and /* */ for JavaScript, # for the others (JavaScript's # names a private field,
+// and Python's // divides)
+const COMMENTS_AS_JS = /^(?:node|deno|bun)/i;
+const COMMENTS_AS_PYTHON = /^py/i;
+// Python's # is one wherever it stands outside a string; elsewhere one right after a name or a $ is not (Perl's $#list)
+const HASH_AFTER = /^[\s;,:(){}\]]?$/;
+function pastComment(code, i, c, runner, unclosed) {
+  const js = COMMENTS_AS_JS.test(runner);
+  if (js && c === '/' && code[i + 1] === '*') {
+    if (i < unclosed['/*']) return i;
+    const at = code.indexOf('*/', i + 2);
+    if (at >= 0) return at + 2;
+    unclosed['/*'] = Infinity;
+    return i;
+  }
+  if (js ? c !== '/' || code[i + 1] !== '/' : c !== '#' || !(COMMENTS_AS_PYTHON.test(runner) || HASH_AFTER.test(code.charAt(i - 1)))) return i;
+  // $# and ${#x} are the shell's, filled in before the interpreter reads the code
+  if (!js && (code[i - 1] === '$' || (code[i - 1] === '{' && code[i - 2] === '$'))) return i;
+  const nl = code.indexOf('\n', i);
+  return nl < 0 ? code.length : nl;
+}
+// a / after an operator or one of these words opens a literal; after a value it divides
+const REGEX_AFTER = /(?:^|[^\w$.])(?:typeof|return|case|delete|void|throw|in|of|new|instanceof|yield|await|else|do)$/;
+// the end of the string or / / literal that opens at i, else i. unclosed: how far each kind need not be tried again,
+// which keeps the pass linear
+function pastText(code, i, c, runner, unclosed) {
+  if (c === '#') return i;
+  const slash = c === '/';
+  if (slash) {
+    if (COMMENTS_AS_PYTHON.test(runner) || code[i + 1] === '/' || code[i + 1] === '*') return i;
+    let j = i - 1;
+    while (j >= 0 && (code[j] === ' ' || code[j] === '\t')) j--;
+    if (j >= 0 && !'(,=:[!&|?{};\n+-*%<>~^'.includes(code[j]) && !REGEX_AFTER.test(code.slice(Math.max(0, j - 11), j + 1))) return i;
+  }
+  const kind = !slash && code.startsWith(c + c + c, i) ? c + c + c : c;
+  if (i < unclosed[kind]) return i;
+  const triple = kind !== c; // """ or ''', plain or with the shell's escapes
+  let end = -1;
+  if (triple) {
+    const at = code.indexOf(kind, i + kind.length);
+    if (at >= 0) end = at + kind.length;
+  } else {
+    const re = TEXT_AT[kind];
+    re.lastIndex = i;
+    if (re.test(code)) end = re.lastIndex;
+  }
+  if (end >= 0) return end;
+  const nl = triple || kind === '\x60' ? -1 : code.indexOf('\n', i);
+  unclosed[kind] = nl < 0 ? Infinity : nl;
+  return i;
+}
+// a comment that holds a quote may be a string or a / / literal read wrong, so it stays in the statement: a # or a //
+// that starts a statement as text to its ; or the line's end, any other as the code it may be. One that holds a ; is
+// read a second time as well, kept to the line's end: no ; in it ends a statement or frees a bracket after it
+const QUOTE_HELD = /[\x22\x27\x60]/;
+const STATEMENT_END = /[;\n]/g;
+function startsStatement(code, i) {
+  let j = i - 1;
+  while (j >= 0 && (code[j] === ' ' || code[j] === '\t')) j--;
+  return j < 0 || '\n;{}'.includes(code[j]);
+}
+function codeStatements(code, runner) {
+  const read = readStatements(code, runner, false);
+  return read.cut ? read.out + readStatements(code, runner, true).out : read.out;
+}
+// whole: such a comment's ; splits nothing; cut says one did in this reading
+function readStatements(code, runner, whole) {
+  const marks = new RegExp(CODE_MARKS), unclosed = {};
+  let cut = false;
+  // kept: how far such a comment read as code reaches, and floor the depth it began at: it closes nothing opened before it
+  let depth = 0, floor = 0, kept = 0, out = `\n${CODE_MARK} `, done = 0;
+  const put = (from, to, text) => { out += code.slice(done, from) + text; done = to; };
+  for (let m; (m = marks.exec(code));) {
+    const c = m[0], i = m.index;
+    if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') { if (depth > (i < kept ? floor : 0)) depth--; }
+    else if (c === ';' || c === '\n') put(i, i + 1, depth || (whole && c === ';' && i < kept) ? ' ' : `\n${CODE_MARK} `);
+    else if (c === '&' || c === '|') put(i, i + 1, ' ');
+    else {
+      const note = i < kept ? i : pastComment(code, i, c, runner, unclosed);
+      if (note > i) {
+        if (!QUOTE_HELD.test(code.slice(i, note))) { put(i, note, ' '); marks.lastIndex = note; continue; }
+        cut ||= code.slice(i, note).includes(';');
+        if (c === '#' || (code[i + 1] === '/' && startsStatement(code, i))) {
+          STATEMENT_END.lastIndex = i;
+          const end = whole ? note : STATEMENT_END.exec(code)?.index ?? code.length;
+          put(i, end, code.slice(i, end).replace(/[;&|]/g, ' '));
+          marks.lastIndex = end;
+          continue;
+        }
+        kept = note;
+        floor = depth;
+      }
+      // a string that opens inside a kept comment and ends past it is no string
+      const end = pastText(code, i, c, runner, unclosed);
+      if (end > i && (i >= kept || end <= kept)) { put(i, end, code.slice(i, end).replace(/[;&|\n]/g, ' ')); marks.lastIndex = end; }
+    }
+  }
+  return { out: out + code.slice(done), cut };
+}
+// a statement writes when it holds a call name that writes files, whatever the receiver (os, a name for it, fs, none
+// for a name imported alone) and however its arguments nest. Narrower than WRITE_CALL, as a statement that only prints
+// or reshapes text (dumps, a text's replace, append) is on its own here
+const FS_CALL = String.raw`(?:writeFile|appendFile|writeTextFile|unlink|rm|rename|copyFile|cp|mkdir|rmdir|truncate|chmod|chown|symlink|link)`;
+const OS_WRITERS = String.raw`(?:remove|removedirs|unlink|rmdir|rename|renames|truncate|chmod|chown|mkdir|makedirs|symlink|link)`;
+const CODE_WRITE = new RegExp([
+  String.raw`(?<!\w)os\.(?:${OS_WRITERS}|replace)(?!\w)`,
+  String.raw`(?<!\w)shutil\.(?:rmtree|move|copy\w{0,8})(?!\w)`,
+  String.raw`(?<!\w)(?:${OS_WRITERS}|rmtree|move|copy2|copyfile|copytree|touch|symlink_to|hardlink_to|hardlink|write_text|write_bytes|createWriteStream)\s*\(`,
+  // a copy of an object takes no argument
+  String.raw`(?<!\w)copy\s*\(\s*[^)\s]`,
+  String.raw`(?<!\w)${FS_CALL}(?:Sync)?\s*\(`,
+  // a text has a replace too: only the one imported alone, off __import__ or off a Path written there
+  String.raw`(?<![\w.])replace\s*\(`,
+  String.raw`(?<!\w)(?:__import__|Path)\s*\([^()]{0,200}\)\s*\.\s*replace\s*\(`,
+  String.raw`(?<!\w)Deno\s*\.\s*(?:create|remove)(?:Sync)?\s*\(`,
+  String.raw`(?<!\w)Bun\.write\s*\(`,
+  String.raw`(?<!\w)IO\.(?:write|binwrite)(?!\w)`,
+  String.raw`(?<!\w)(?:File\.(?:delete|write|rename|unlink)|FileUtils\.\w+)`,
+  String.raw`(?<![.\w])unlink(?!\w)`,
+  String.raw`(?<!\w)O_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)(?!\w)`,
+].join('|'), 'i');
+// or opens a file, with a mode that writes anywhere in it: 'w', 'a+', 'r+', or Perl's >
+const OPEN_CALL = /(?<!\w)open(?:Sync)?(?!\w)/;
+const OPEN_MODE = /(?:,\s*(?:mode\s*=\s*)?|\.open\s*\(\s*(?:mode\s*=\s*)?|(?<!\w)flags?\s*:\s*)\\?[\x22\x27](?:[rbtU]{0,2}[wax+][rwaxbt+]{0,3}\\?[\x22\x27]|\+?>)/;
+const codeWrites = (seg) => CODE_WRITE.test(seg) || (OPEN_CALL.test(seg) && OPEN_MODE.test(seg));
+// os under another name, whose replace is a writer
+const OS_ALIAS = /(?<![\w.])os[ \t]+as[ \t]+([A-Za-z_]\w{0,31})/;
+const OS_ALIASES = 4;
+// a statement that keeps a fence path in a name (a string, or a path put together), and a later write through that
+// name: its first argument, the destination of a copy, move or link, or a method on it. Written as data, it is a read.
+// The names are capped, which keeps the pass linear
+const HELD_NAMES = 16;
+const KEPT_PATH = new RegExp(String.raw`^\x01[ \t]*(?:(?:const|let|var|my|local|our)[ \t]+)?\$?([A-Za-z_]\w{0,63})[ \t]*=[ \t]*(?=[rbfu]{0,2}[\x22\x27\x60]|(?:os\.path\.\w+|path\.\w+|(?:pathlib\.)?Path)(?!\w))`);
+const writtenThrough = (names) => {
+  const name = String.raw`\$?(?:${[...names].join('|')})(?!\w)`;
+  return new RegExp([
+    String.raw`(?<!\w)open(?:Sync)?[ \t]*\([ \t]*${name}[ \t]*,[ \t]*(?:mode[ \t]*=[ \t]*)?[\x22\x27][rbt]{0,2}[wax+]`,
+    String.raw`(?<!\w)(?:${OS_WRITERS}|${FS_CALL}(?:Sync)?|rmtree|createWriteStream|Bun\.write|IO\.(?:write|binwrite)|Deno\.(?:create|remove)(?:Sync)?|os\.replace|File\.(?:delete|write|unlink|rename)|FileUtils\.\w+)[ \t]*[( ][ \t]*${name}`,
+    String.raw`(?<![\w.])${name}[ \t]*\.[ \t]*open[ \t]*\([ \t]*(?:mode[ \t]*=[ \t]*)?[\x22\x27][rbt]{0,2}[wax+]`,
+    String.raw`(?<!\w)(?:os\.(?:replace|renames?|symlink|link)|shutil\.(?:copy\w{0,8}|move)|(?:fs(?:\.promises)?\.)?(?:rename|copyFile|cp|symlink|link)Sync|fs(?:\.promises)?\.(?:rename|copyFile|cp|symlink|link)|File\.rename)[ \t]*\([^()]{0,200},[ \t]*${name}`,
+    String.raw`(?<![\w.])(?:(?:pathlib\.)?Path\([ \t]*)?${name}[ \t]*\)?[ \t]*\.[ \t]*(?:write_text|write_bytes|unlink|rmdir|rmtree|touch|symlink_to|hardlink_to|rename)[ \t]*\(`,
+  ].join('|'));
+};
+// judges code statements in turn: one that names such a path (or follows a cd into its folder) and writes, or writes
+// through a name an earlier one set to it
+function statementJudge(namesPath) {
+  let through = null, replaces = null;
+  const held = new Set(), aliases = new Set();
+  return (seg, inside = false) => {
+    const named = inside || namesPath(seg);
+    const alias = aliases.size < OS_ALIASES && OS_ALIAS.exec(seg);
+    if (alias) replaces = new RegExp(String.raw`(?<![\w.])(?:${[...aliases.add(alias[1])].join('|')})\.replace[ \t]*\(`);
+    if ((named && (codeWrites(seg) || replaces?.test(seg))) || through?.test(seg)) return true;
+    const kept = named && held.size < HELD_NAMES && KEPT_PATH.exec(seg);
+    if (kept && !held.has(kept[1])) through = writtenThrough(held.add(kept[1]));
+    return false;
+  };
+}
+function codeHeredocs(text) {
+  if (!text.includes('<<')) return text;
+  const lines = text.split('\n'), out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], m = CODE_HEREDOC.exec(line);
+    // fed to it: the interpreter in the command before the marker, or down the line's pipe
+    const fed = m && [line.slice(0, m.index).split(/[;&|]/).pop(), ...line.slice(m.index).split('|').slice(1)].map((s) => CODE_RUNNER.exec(s)?.[0]).find(Boolean);
+    if (!fed) { out.push(line); continue; }
+    let end = i + 1;
+    while (end < lines.length && lines[end].trim() !== m[1]) end++;
+    out.push(line, codeStatements(lines.slice(i + 1, end).join('\n'), fed));
+    if (end < lines.length) out.push(lines[end]);
+    i = end;
+  }
+  return out.join('\n');
+}
+// one pass: each stretch between quotes and separators is looked at once. A " with no close is not tried again (#4742)
+function joinCode(text, depth = 0) {
+  const marks = /["';&|\n\\]/g;
+  // runner: the interpreter's name, whose comments the code's reader follows
+  let out = '', done = 0, from = 0, runner = '', dead = 0;
+  for (let m; (m = marks.exec(text));) {
+    const c = m[0], i = m.index;
+    if (c === '\\') { marks.lastIndex = i + 2; continue; }
+    if (c === '"' && i < dead) continue;
+    runner ||= CODE_RUNNER.exec(text.slice(from, i))?.[0] ?? '';
+    from = i + 1;
+    if (c !== '"' && c !== "'") { runner = ''; continue; }
+    let end = -1;
+    if (c === "'") end = text.indexOf("'", i + 1);
+    else {
+      DQ_BODY.lastIndex = i + 1;
+      DQ_BODY.exec(text);
+      if (text[DQ_BODY.lastIndex] === '"') end = DQ_BODY.lastIndex; else dead = DQ_BODY.lastIndex;
+    }
+    if (end < 0) continue;
+    const body = text.slice(i + 1, end);
+    let read = body;
+    if (runner) read = codeStatements(body, runner);
+    else if (QUOTED_RUNNER.test(body)) runner = body.split(/[\\/]/).pop();
+    else if (depth < 2 && CODE_RUNNER.test(body)) read = joinCode(body, depth + 1);
+    if (read !== body) { out += text.slice(done, i + 1) + read; done = end; }
+    from = marks.lastIndex = end + 1;
+  }
+  return done ? out + text.slice(done) : text;
+}
+// the command with its inline scripts' statements marked, or null where it holds none
+function codeMarked(raw) {
+  if (!CODE_RUNNER.test(raw)) return null;
+  const joined = joinCode(codeHeredocs(raw));
+  return joined === raw ? null : joined;
+}
+function codeRead(raw) {
+  const marked = RAW_HINT.test(raw) ? codeMarked(raw) : null;
+  return marked ? fenceWriteOne(marked, true) : null;
+}
+const fenceRead = rawAndJoined(fenceReadings);
+const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw);
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)
@@ -3486,26 +3742,31 @@ function seatVarChange(command) {
   const why = judgeSeatVars(command);
   return why && onlyFromScript(command) ? SEAT_VARS_IN_SCRIPT : why;
 }
-function fenceWriteOne(command) {
+// statements: the further reading of #5086, where a line may be one statement of an inline script
+function fenceWriteOne(command, statements = false) {
   if (!RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
-  if (GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
+  if (!statements && GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
   // #5094: before the whole text is asked for a fence path, as a quoted blank can hide one from it
-  if (spelledRedirect(text, spelledAs(RAW_HINT, fencePath))) return FENCE;
+  if (!statements && spelledRedirect(text, spelledAs(RAW_HINT, fencePath))) return FENCE;
   const named = fencePath(text);
   // #5058: a parent of the machine-wide OpenCode folder, which the command may cd into, join a name to, or write to
   const parent = SYSTEM_ABOVE.test(text);
   if (!named && !parent) return null;
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
-  if (named && DEFINES_FN.test(blankQuoted(text))) return FENCE;
-  if (named && (text.match(SEGMENTS) ?? []).some(cutsGitCall)) return FENCE;
+  if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   // here: the folder the shell stands in, followed only when the command names a parent of the machine-wide folder
   let inFence = false, above = false, here = null, left = null, held = null;
   const pushed = [];
-  const printed = lonePrint(command);
+  const printed = lonePrint(command), judge = statements ? statementJudge(fencePath) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   for (const line of text.match(SEGMENTS) ?? []) {
+    if (judge && line.startsWith(CODE_MARK)) {
+      // #5058: after a cd to a parent of the machine-wide folder, a relative name in the code is one from there
+      if (judge(line, inFence || (above && SYSTEM_RELATIVE.test(line)) || (!!here && pathWords(line).some(fromHere)))) return FENCE;
+      continue;
+    }
     const spelled = parent ? spellOut(line) : line;
     const back = left ? spelled.replace(OLD_WORD, asWord(left)) : spelled;
     const seg = held ? back.replace(STACK_WORD, asWord(held)) : back;
@@ -3524,6 +3785,9 @@ function fenceWriteOne(command) {
       continue;
     }
     if (pushed.length && POPS.test(seg)) [left, here] = [here, pushed.pop()];
+    // in the further reading only the code's statements are judged, and the cds before them followed: the shell's own
+    // segments and constructs were judged in the raw reading, and cut code only looks like them
+    if (statements) continue;
     const makes = MAKES_FOLDER.test(seg) || MAKES_BY_CALL.test(seg);
     if (parent && ((makes || writes(seg, printed)) && targetsData(seg, here) || renamesToOpencode(seg, here))) return FENCE;
     const relative = above && (SYSTEM_RELATIVE.test(seg) || (OPENCODE_STEP.test(seg) && pathWords(seg).includes('.')));
