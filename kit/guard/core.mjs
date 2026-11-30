@@ -3205,7 +3205,7 @@ const WORD_BREAKS = /[\s"';&|()<>]+/g;
 // the command as written, and again with the quote idioms and escaped quotes read as marks
 function spelledRedirect(text) {
   const plain = text.replaceAll(MARK, '_').replaceAll(MARK2, '_'), idioms = plain.replace(QUOTE_IDIOM, MARK);
-  const views = [plain, idioms, idioms.replace(ESCAPED_QUOTE, MARK), plain.replace(SINGLE_RUN, MARK), idioms.replace(DOUBLE_RUN, MARK2)];
+  const views = [plain, idioms, idioms.replace(ESCAPED_QUOTE, MARK), plain.replace(SINGLE_RUN, MARK), idioms.replace(DOUBLE_RUN, MARK2), idioms.replace(SINGLE_RUN, MARK).replace(DOUBLE_RUN, MARK2)];
   return [...new Set(views)].some(redirectWords);
 }
 // every > is read, one inside quotes too. bashReader says which quote holds it; where it cannot follow, none is assumed
