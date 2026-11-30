@@ -4849,6 +4849,16 @@ const SHELL_STRING_FLAG = /^(?:-[a-z]*c|-co(?:m(?:m(?:a(?:nd?)?)?)?)?|\/\/?[ck])
 const TAKES_COMMAND = /^(?:eval|iex|invoke-expression|-(?:exec|execdir|ok|okdir))$/i;
 // a backtick that opens a substitution, bare, after an assignment or inside double quotes: a command stands after it
 const SUBSTITUTION_OPEN = /^(?:[A-Za-z_]\w*\+?=)?\x22?\x60/;
+// PowerShell calls a method on a quoted string, 'a'.Replace( or ('a').Replace(: an expression, which bash cannot parse
+const QUOTED_MEMBER = /^(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27)(\.\w+)?$/;
+const MEMBER_AFTER = /[ \t]{0,4}\)\.\w+\(/y;
+function memberCall(token, text, end) {
+  const quoted = QUOTED_MEMBER.exec(token);
+  if (!quoted) return false;
+  if (quoted[1]) return text.charAt(end) === '(';
+  MEMBER_AFTER.lastIndex = end;
+  return MEMBER_AFTER.test(text);
+}
 function bareWord(word) {
   if (!SPLITTERS.test(word)) return word;
   let bare = word.replace(QUOTED_PIECE, '$1$2');
@@ -4868,7 +4878,7 @@ export function bareCommands(text, words = null) {
     }
     const open = SUBSTITUTION_OPEN.exec(token)?.[0] ?? '';
     const here = start || runs || open !== '';
-    const reads = here || (launched && !WHOLLY_QUOTED.test(token));
+    const reads = (here || (launched && !WHOLLY_QUOTED.test(token))) && !memberCall(token, text, at + token.length);
     const bare = reads ? open + bareWord(token.slice(open.length)) : token;
     if (reads) words?.push({ typed: token, bare });
     const name = cmdName(bare.slice(open.length));
