@@ -1417,18 +1417,19 @@ function gitConfigFileWriteOne(command) {
   // #5097: a quoted or escaped target as the whole word, which a segment's cut at a quoted separator would hide
   if (spelledRedirect(text, spelledAs(CONFIG_HINT, named))) return GIT_CONFIG_WRITE;
   const reads = plainReads(text);
-  let object = false, from = false, end = 0; // a file object of such a file (TAKES_OBJECT)
+  let guarded = false, object = false, from = false, end = 0; // object: a file object of such a file (TAKES_OBJECT)
   for (const { 0: seg, index } of text.matchAll(SEGMENTS)) {
-    const file = named(seg);
-    object ||= (file || (from && text.slice(end, index).includes('|'))) && TAKES_OBJECT.test(seg);
-    [from, end] = [file, index + seg.length];
+    const file = named(seg), piped = from && text.slice(end, index).includes('|');
+    guarded ||= file;
+    object ||= (file || piped) && TAKES_OBJECT.test(seg);
+    [from, end] = [file || piped, index + seg.length];
     if (!file) continue;
     for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (named(` ${m[1] ?? ''}`)) return GIT_CONFIG_WRITE;
     if (FENCE_WRITER.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg))) return GIT_CONFIG_WRITE;
     // #5081's names and calls, all the fence has (writing this file can run code), except in a plain read
     if (writesByName(seg) && !reads(index)) return GIT_CONFIG_WRITE;
   }
-  return object && writesMember(text) ? GIT_CONFIG_WRITE : null;
+  return guarded && writesMember(text, object) ? GIT_CONFIG_WRITE : null;
 }
 // gh's own commands (gh help), its extension command's names and the built-in alias co
 const GH_COMMANDS = new Set(['auth', 'browse', 'codespace', 'discussion', 'gist', 'issue', 'org', 'pr', 'project', 'release', 'repo',
@@ -2116,38 +2117,135 @@ const DOTNET_WRITE = new RegExp([
 ].join('|'), 'i');
 // .NET's own read, written out as a whole segment: File.Open with Open and Read
 const OPEN_READ = /^[ \t]*(?:\$\w+[ \t]*=[ \t]*)?\[(?:System\.)?IO\.File\]::Open\([ \t]*(?:\x22[^\x22$\x60‘-‟]*\x22|\x27[^\x27‘-‛]*\x27|\$\w+)[ \t]*,[ \t]*([\x22\x27])Open\1[ \t]*,[ \t]*([\x22\x27])Read\2(?:[ \t]*,[ \t]*([\x22\x27])(?:Read|ReadWrite|None)\3)?[ \t]*\)[ \t\r]*$/i;
-// PR 300 second delta review: a file object writes through any of its members, however the member is named
-// (.Delete.Invoke(), .ForEach('Delete'), .psobject.Methods['Delete'], $m='Delete'), so no list of call forms holds. In a
-// command that takes one for a guarded path (in a segment that names it, or piped from one), a writing member's name
-// counts as a write wherever it stands as a member or a string, except in a plain read. A string's own .Replace( on
-// what the object tells (its Name, its text) is no write. Open( is judged by its mode above, a property only when set
+// PR 300 delta reviews: a file object writes through any of its members, however the member is named
+// (.Delete.Invoke(), .ForEach('Delete'), .psobject.Methods['Delete'], $m='Delete'), so no list of call forms or of what
+// gives the object holds. The member rule reads the whole command, a line end or comment after a member's dot too, and
+// passes over a plain read:
+// - ANY_MEMBER, on any command that names a guarded path, whatever carries the member: a writing member's name after a
+//   PowerShell expression or before .Invoke, given to ForEach-Object after a pipe or to ForEach( and Methods[, a
+//   property set, and Open taken as the method or given a number or a writing mode
+// - on one that takes a file object for the path (TAKES_OBJECT, through any number of pipes) also: the name after any
+//   dot, as a whole string or ForEach-Object's argument, and any Open but one of read-only names
+// - Replace and Create, which strings have too, there only as a file object's member (ownedBy)
 const TAKES_OBJECT = /(?<![\w.-])(?:get-item|get-childitem)(?![\w.-])|(?<![\w.\\/-])(?:gi|gci|ls|dir)(?![\w.\\/-])|(?<![a-z])(?:file|directory)info(?![a-z])/i;
-const OBJECT_METHODS = '(?:delete|moveto|copyto|replace|create|createtext|createsubdirectory|createassymboliclink|openwrite|appendtext|encrypt|decrypt|setaccesscontrol|setunixfilemode|setvalue|set_[a-z]{1,40})';
+const MEMBER_NAMES = 'delete|moveto|copyto|createtext|createsubdirectory|createassymboliclink|openwrite|appendtext|encrypt|decrypt|setaccesscontrol|setunixfilemode';
+const OBJECT_METHODS = '(?:' + MEMBER_NAMES + '|setvalue|set_[a-z]{1,40})';
 const OBJECT_PROPERTIES = '(?:isreadonly|attributes|unixfilemode|(?:creation|lastwrite|lastaccess)time(?:utc)?)';
+const CALLABLE = '(?:' + MEMBER_NAMES + '|set_' + OBJECT_PROPERTIES + ')';
 const QUOTE_MARK = String.raw`[\x22\x27‘-‟]`;
+const MEMBER_DOT = String.raw`\.\s*(?:\(\s*)?` + QUOTE_MARK + '?';
+// what stands before a PowerShell member's dot: a bracket's end, a variable or a static member (a bare word does not,
+// so another language's m.delete(k) is not one)
+const EXPRESSION = String.raw`(?<=(?:[)\]}]|\$[\w:.]{0,64}|::\w{1,64})\??)`;
+const OPEN_MEMBER = MEMBER_DOT + 'open' + QUOTE_MARK + String.raw`?(?:\s*\))?\s*`;
+const NAMED_MEMBER = String.raw`(?:foreach(?:-object)?\s*\(|(?:methods|members)\s*(?:\[|\.\s*(?:item|match)\s*\())\s*` + QUOTE_MARK;
+// one argument of an Open that only reads, and a whole list of them: the mode alone gives write access too, so two or
+// more, or none
+const READ_NAME = String.raw`(?:\[[\w.]{1,40}\]\s*::\s*)?` + QUOTE_MARK + '?(?:openread|opentext|open|read)(?![a-z])' + QUOTE_MARK + '?';
+const READ_LIST = String.raw`(?:` + READ_NAME + String.raw`(?:\s*,\s*` + READ_NAME + String.raw`)+\s*)?\)`;
+const FOREACH_WORD = String.raw`(?:(?<![\w$])%|(?<![\w-])foreach(?:-object)?(?![\w-]))[^{\r\n;|&]{0,200}?(?<![\w.\\/$-])`;
+const ANY_MEMBER = new RegExp([
+  // (after a bracket the name alone; after a variable only its call, as $f.delete is also a file's name in a shell)
+  String.raw`(?<=[)\]]\??)` + MEMBER_DOT + CALLABLE + String.raw`(?![\w-])`,
+  EXPRESSION + MEMBER_DOT + CALLABLE + QUOTE_MARK + String.raw`?\s*(?:\)\s*)?\(`,
+  MEMBER_DOT + CALLABLE + QUOTE_MARK + String.raw`?\s*(?:\)\s*)?\.\s*invoke`,
+  NAMED_MEMBER + '(?:' + CALLABLE + '|open)' + QUOTE_MARK,
+  String.raw`\|\s*` + FOREACH_WORD + '(?:' + MEMBER_NAMES + String.raw`|open)(?![\w.\\/-])`,
+  // a property set: .('IsReadOnly') = , .ForEach('IsReadOnly', $true), .psobject.Properties['IsReadOnly'].Value =
+  EXPRESSION + MEMBER_DOT + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`?(?:\s*\))?\s*[-+]?=(?!=)`,
+  String.raw`\.\s*foreach\s*\(\s*` + QUOTE_MARK + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`\s*,`,
+  String.raw`(?:properties|members)\s*(?:\[|\.\s*item\s*\()\s*` + QUOTE_MARK + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`[^\r\n]{0,80}?\.\s*value\s*[-+]?=(?!=)`,
+  // (a first argument that is a number, a variable, a type or a mode's name, unless all of them only read)
+  EXPRESSION + OPEN_MEMBER + String.raw`(?:\.\s*invoke|\(\s*(?:(?!` + READ_LIST + ')(?=' + QUOTE_MARK
+    + String.raw`?(?:[-+]?\s*\d|(?:createnew|create|truncate|append|openorcreate|open|read|write)(?![a-z]))|[$\[])|[^)]{0,200}?(?<![a-z])(?:createnew|create|truncate|append|openorcreate|write|readwrite)(?![a-z])))`,
+].join('|'), 'gi');
 const OBJECT_MEMBER = new RegExp([
   // after a dot, in brackets or quotes too (Open alone, without its call, is the method itself)
-  String.raw`\.[ \t]*(?:\([ \t]*)?` + QUOTE_MARK + '?(?:' + OBJECT_METHODS + String.raw`(?![\w-])|open(?![\w-])(?!` + QUOTE_MARK + String.raw`?[ \t]*\())`,
+  MEMBER_DOT + '(?:' + OBJECT_METHODS + String.raw`(?![\w-])|open(?![\w-])(?!` + QUOTE_MARK + String.raw`?\s*\())`,
   // a string that is the name
   QUOTE_MARK + OBJECT_METHODS + QUOTE_MARK,
-  String.raw`(?:foreach(?:-object)?[ \t]*\(|(?:methods|members)[ \t]*(?:\[|\.[ \t]*item[ \t]*\())[ \t]*` + QUOTE_MARK + 'open' + QUOTE_MARK,
+  NAMED_MEMBER + 'open' + QUOTE_MARK,
   // the bare name ForEach-Object takes: after -MemberName, shortened or joined by a colon too, or anywhere before a
   // block after % or foreach (-a 'y' MoveTo)
-  String.raw`(?<![\w-])-m(?:e[a-z]{0,8})?[ \t:][ \t]*(?:` + OBJECT_METHODS + String.raw`|open)(?![\w-])`,
-  String.raw`(?:(?<![\w$])%|(?<![\w-])foreach(?:-object)?(?![\w-]))[^{\r\n]{0,200}?(?<![\w.\\/$-])(?:` + OBJECT_METHODS + String.raw`|open)(?![\w.\\/-])`,
-  // a property set: .('IsReadOnly') = , .ForEach('IsReadOnly', $true), .psobject.Properties['IsReadOnly'].Value =
-  String.raw`\.[ \t]*(?:\([ \t]*)?` + QUOTE_MARK + '?' + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`?(?:[ \t]*\))?[ \t]*[-+]?=(?!=)`,
-  String.raw`foreach(?:-object)?[ \t]*\([ \t]*` + QUOTE_MARK + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`[ \t]*,`,
-  QUOTE_MARK + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`[^\r\n]{0,80}?\.[ \t]*value[ \t]*[-+]?=(?!=)`,
-].join('|'), 'i');
-const STRINGS_OWN_REPLACE = /\.[ \t]*(?:name|fullname|basename|extension|directoryname|filename|tostring\(\)|readtoend\(\))[ \t]*\.[ \t]*replace(?!\w)/gi;
-// is there a segment, no plain read, that names a writing member of a file object?
-function writesMember(text) {
-  const reads = plainReads(text);
-  for (const { 0: seg, index } of text.matchAll(SEGMENTS)) {
-    if (OBJECT_MEMBER.test(seg.replace(STRINGS_OWN_REPLACE, '.')) && !reads(index)) return true;
+  String.raw`(?<![\w-])-m(?:e[a-z]{0,8})?[ \t:]\s*(?:` + OBJECT_METHODS + String.raw`|open)(?![\w-])`,
+  FOREACH_WORD + '(?:' + OBJECT_METHODS + String.raw`|open)(?![\w.\\/-])`,
+  MEMBER_DOT + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`?(?:\s*\))?\s*[-+]?=(?!=)`,
+  String.raw`foreach(?:-object)?\s*\(\s*` + QUOTE_MARK + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`\s*,`,
+  QUOTE_MARK + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`[^\r\n]{0,80}?\.\s*value\s*[-+]?=(?!=)`,
+  OPEN_MEMBER + String.raw`\((?!\s*` + READ_LIST + ')',
+].join('|'), 'gi');
+// Replace and Create by ForEach-Object, or the name held in a variable or compared with
+const PIPED_OWN = new RegExp([
+  String.raw`(?<![\w-])-m(?:e[a-z]{0,8})?[ \t:]\s*` + QUOTE_MARK + String.raw`?(?:replace|create)(?![\w-])`,
+  FOREACH_WORD + String.raw`(?:replace|create)(?![\w.\\/-])`,
+  String.raw`(?:\$\w{1,64}\s*=|(?<![\w-])-[ci]?(?:eq|like|match))\s*` + QUOTE_MARK + '(?:replace|create)' + QUOTE_MARK,
+].join('|'), 'gi');
+// Replace or Create as a member: of a (group), a $variable or $_, with an object's own members and an index between
+const OWN_MEMBER = new RegExp(String.raw`(?:\)|\$\{?(\w{1,64})\}?)(?:\s*\??\.\s*(?:psobject|methods|members|directory|parent|root)(?![\w-])){0,6}(?:\s*\??\[[^\[\]\r\n]{0,40}\]){0,4}\s*\??`
+  + String.raw`(?:\.\s*(?:(?:\(\s*)?` + QUOTE_MARK + String.raw`?|(?:foreach|item|match)\s*\(\s*` + QUOTE_MARK + String.raw`)|\[\s*` + QUOTE_MARK + String.raw`)(?:replace|create)(?![\w-])`, 'gi');
+// what gives a file object, where an expression starts or after a pipe
+const SOURCE = String.raw`(?:(?:[\w.]{0,80}\\)?(?:get-item|get-childitem|gi|gci|ls|dir)(?![\w.\\/-])|\[(?:(?:system\.)?io\.)?(?:file|directory)info|new-object\s+[^)|;\r\n]{0,60}?(?:file|directory)info)`;
+const SOURCE_HEAD = new RegExp(String.raw`^[\s@({&.\x22\x27]{0,40}(?:\$\w{1,64}\s*=\s*[\s@(&]{0,10})?` + SOURCE, 'i');
+const SOURCE_PIPED = new RegExp(String.raw`\|\s*(?:[({&.\x22\x27]{1,8}\s*)?` + SOURCE, 'gi');
+// what stands before a bracket that hands on a file object: [IO.FileInfo]::new( and a collection's .Where( or .Item(
+const HANDS_ON = /(?:(?:file|directory)info\]\s*::\s*new|\.\s*(?:where|item|get|getvalue))\s*$/i;
+// a variable given its object another way (-OutVariable, Set-Variable, $a, $b =): any variable may then hold it
+const NAMES_VARIABLE = /(?<![\w-])(?:-ov|-outv[a-z]{0,10}|set-variable|new-variable|sv|nv)(?![\w-])|\$\w{1,64}[ \t]*,[ \t]*\$\w{1,64}[ \t]*=/i;
+// an expression that ends by telling a text of the object
+const TELLS_TEXT = /(?:(?<=(?:[)\]]|\$)[\w.]{0,64})\.\s*(?:name|fullname|basename|extension|directoryname|length)(?:\s*\})?|(?:%|(?<![\w-])foreach(?:-object)?|(?<![\w-])-exp[a-z]{0,12})\s+(?:-membername\s+)?[\x22\x27]?(?:name|fullname|basename|extension|directoryname|length)[\x22\x27]?)\s*$/i;
+const ASSIGNS = /\[(?:(?:system\.)?io\.)?(?:file|directory)info(?:\[\])?\]\s*\$(\w{1,64})|(?:\$\{?(\w{1,64})\}?\s*=(?!=)|\$(\w{1,64})\s+in(?![\w-]))/gi;
+const SAME_AS = /^\s*\$\{?(\w{1,64})\}?\s*(?:\[[^\]]{0,40}\]\s*)?$/;
+const openings = (text) => {
+  const open = [], at = new Map();
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '(') open.push(i);
+    else if (text[i] === ')' && open.length) at.set(i, open.pop());
   }
-  return false;
+  return at;
+};
+// does this OWN_MEMBER match belong to a file object: $_, a variable assigned from one, or a (group) that gives one? A
+// bracket with no partner counts (fail closed)
+function ownedBy(text) {
+  const piped = [...text.matchAll(SOURCE_PIPED)].map((m) => m.index);
+  const pipedIn = (from, to) => {
+    let low = 0, high = piped.length;
+    while (low < high) { const mid = (low + high) >> 1; if (piped[mid] < from) low = mid + 1; else high = mid; }
+    return low < piped.length && piped[low] < to;
+  };
+  const vars = new Set(['_', 'psitem']);
+  for (const m of text.matchAll(ASSIGNS)) {
+    if (m[1]) { vars.add(m[1].toLowerCase()); continue; }
+    const value = text.slice(m.index + m[0].length, m.index + m[0].length + 300).split(/[;\r\n]/)[0];
+    const same = SAME_AS.exec(value);
+    const gives = (SOURCE_HEAD.test(value) || value.search(SOURCE_PIPED) >= 0) && !TELLS_TEXT.test(value);
+    if (gives || (same && vars.has(same[1].toLowerCase()))) vars.add((m[2] ?? m[3]).toLowerCase());
+  }
+  const group = (pairs, close) => {
+    const from = pairs.get(close);
+    if (from === undefined || HANDS_ON.test(text.slice(Math.max(0, from - 80), from))) return true;
+    return (SOURCE_HEAD.test(text.slice(from + 1, Math.min(from + 201, close))) || pipedIn(from, close))
+      && !TELLS_TEXT.test(text.slice(Math.max(from + 1, close - 80), close));
+  };
+  // (brackets are paired as written, and again with whole strings blanked, as one may stand inside a string)
+  const masked = text.replace(WHOLE_STRING, (s) => '_'.repeat(s.length));
+  const written = openings(text), blanked = openings(masked), anyVariable = NAMES_VARIABLE.test(text);
+  return (m) => (m[1] !== undefined ? anyVariable || vars.has(m[1].toLowerCase())
+    : group(written, m.index) || (masked[m.index] === ')' && group(blanked, m.index)));
+}
+// PowerShell reads blanks, line ends and comments between a member's dot and its name
+const DOT_GAP = /\.(?:\s+|#(?:(?!\.\s*#)[^\r\n])*[\r\n])+/g;
+// does the command name a writing member, outside a plain read? object: it takes a file object for a guarded path. Read
+// as written and with the gaps closed, as a .# inside a string is no comment
+function writesMember(text, object) {
+  const gapless = text.replace(DOT_GAP, '.');
+  return (gapless === text ? [text] : [text, gapless]).some((view) => {
+    const hits = (re, counts = () => true) => {
+      const reads = plainReads(view);
+      for (const m of view.matchAll(re)) if (!(reads(m.index) && reads(m.index + m[0].length - 1)) && counts(m)) return true;
+      return false;
+    };
+    return hits(ANY_MEMBER) || (object && (hits(OBJECT_MEMBER) || hits(PIPED_OWN) || hits(OWN_MEMBER, ownedBy(view))));
+  });
 }
 // git is a reader only through a known read subcommand (review 68-I1: git diff, log, show, blame, grep and status naming a
 // fence path were blocked), found after its global options (-C dir, -c k=v, --git-dir dir, quoted or not); anything else,
@@ -3704,8 +3802,9 @@ function fenceWriteOne(command) {
   if (named && (text.match(SEGMENTS) ?? []).some(cutsGitCall)) return FENCE;
   // here: the folder the shell stands in, followed only when the command names a parent of the machine-wide folder
   let inFence = false, above = false, here = null, left = null, held = null;
-  // a file object of a guarded path was taken (TAKES_OBJECT); the last segment judged named one, and where it ended
-  let object = false, from = false, end = 0;
+  // a segment named a guarded path; a file object of one was taken (TAKES_OBJECT); the last segment judged named one or
+  // was piped from one, and where it ended
+  let guarded = named, object = false, from = false, end = 0;
   const pushed = [];
   const printed = lonePrint(command), reads = plainReads(text);
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
@@ -3734,15 +3833,17 @@ function fenceWriteOne(command) {
     const joined = parent && composed(seg);
     const reaches = !!here && pathWords(seg).some(fromHere);
     const names = relative || joined || reaches || fencePath(seg);
-    object ||= (names || inFence || (from && text.slice(end, index).includes('|'))) && TAKES_OBJECT.test(seg); // writesMember
-    [from, end] = [names || inFence, index + line.length];
+    const piped = from && text.slice(end, index).includes('|');
+    guarded ||= names || inFence;
+    object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
+    [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;
     const also = (target) => (relative && SYSTEM_RELATIVE.test(` ${target}`)) || fromHere(pathWords(target)[0]);
     if (redirects(seg, inFence && !names, also)) return FENCE;
     if (writes(seg, printed, () => reads(index))) return FENCE;
     if (makes && (relative || joined || reaches || systemPath(seg))) return FENCE;
   }
-  return object && writesMember(text) ? FENCE : null;
+  return guarded && writesMember(text, object) ? FENCE : null;
 }
 
 // An edit tool's target paths (#4002 install gate): for an adapter whose agent edits files natively (Codex apply_patch,

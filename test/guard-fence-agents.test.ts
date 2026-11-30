@@ -1582,12 +1582,63 @@ test('a file object of a protected file writes through a member however the memb
   for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), targets.flatMap((f) => reads.map((w) => w(f))))(role), [], role);
 });
 
-test('a writer member’s name beside no file object of a protected file is only a word', () => {
+test('a writer member’s name that is only a word beside a protected file passes', () => {
   const allowed = [
-    `(gi notes.txt).Delete.Invoke(); cat .codex/config.toml`, `gi src | % Name; node -e "'a'.replace('a','b')" && cat opencode.json`, `cat .claude/settings.json; $s.Replace('a','b')`,
+    `gi src | % Name; node -e "'a'.replace('a','b')" && cat opencode.json`, `cat .claude/settings.json; $s.Replace('a','b')`,
     `grep -n "'delete'" .codex/config.toml`, `ls src && echo 'delete' && cat .claude/settings.json`,
   ];
   for (const role of ALL_ROLES) assert.deepEqual(wrongRows([], allowed)(role), [], role);
+});
+
+// PR 300 third delta review: the member rule is judged over the whole command, whatever object or pipe carries the member
+test('a writer member counts over the whole command that names a protected file', () => {
+  const targets = [GUARD_FILE, '.claude/settings.json', '.codex/hooks.json', '.codex/config.toml', 'opencode.json', '~/.gemini/settings.json', '.agents/hooks.json', '.git/config'];
+  const provider = (f: string) => `$ExecutionContext.InvokeProvider.Item.Get('${f}')[0]`;
+  const forms: ((f: string) => string)[] = [
+    // a line end or a comment after the member's dot
+    (f) => `$f = gi ${f}; $f.\nDelete()`, (f) => `$f = gi ${f}; $f.\r\nDelete()`, (f) => `gi ${f} | % { $_.\nDelete() }`, (f) => `gi ${f} | % { $_. # c\nDelete() }`,
+    (f) => `gi ${f} | % { $_. # c\r\nDelete.Invoke() }`, (f) => `$f = gi ${f}; $f. # a.b\n # c\n MoveTo('y')`, (f) => `$f = gi ${f}; $f.\n  IsReadOnly = $true`,
+    // a comment that is only text inside a string hides nothing
+    (f) => `echo '.# '; (gi ${f}).Delete.Invoke()`,
+    // any number of pipes, and no listed source at all
+    (f) => `'${f}' | Resolve-Path | Get-Item | % Delete`, (f) => `'${f}' | Convert-Path | Get-Item | ForEach-Object MoveTo y`,
+    (f) => `${provider(f)}.Delete.Invoke()`, (f) => `$x = ${provider(f)}; $x.Delete()`, (f) => `${provider(f)}.IsReadOnly = $true`, (f) => `${provider(f)}.('MoveTo').Invoke('y')`,
+    (f) => `${provider(f)}.ForEach('Delete')`, (f) => `${provider(f)}.psobject.Methods['Delete'].Invoke()`, (f) => `${provider(f)}.set_Attributes('Hidden')`, (f) => `cat ${f}; (gi notes.txt).Delete.Invoke()`,
+    (f) => `cat ${f}; [x.y]::Item.Delete()`, (f) => `${provider(f)}.CopyTo('y')`, (f) => `$x = ${provider(f)}.Delete; $x.Invoke()`, (f) => `cat ${f}; $x.MoveTo('y')`,
+    (f) => `$x = ${provider(f)}; $x.Open($m)`, (f) => `$x = ${provider(f)}; $x.Open('Open')`, (f) => `$x = ${provider(f)}; $x.Open([IO.FileMode]::Open, 'ReadWrite')`, (f) => `${provider(f)} | % Open`,
+    // a path that ends like a property is no text of the object
+    (f) => `(gi ${f} .codex/x.name).Replace('y',$null)`,
+    // Open with a number, and any Open that is not all read-only names
+    (f) => `(gi ${f}).Open('3','3')`, (f) => `(gi ${f}).Open(+2)`, (f) => `(gi ${f}).Open('2')`, (f) => `(gi ${f}).Open( 3, 3 )`, (f) => `$f = gi ${f}; $f.Open('3', '3')`,
+    (f) => `$f = gi ${f}; $f.Open(+2)`, (f) => `$f = gi ${f}; $f.Open('Open')`, (f) => `$f = gi ${f}; $f.Open('OpenOrCreate')`, (f) => `$f = gi ${f}; $f.Open('Open','3')`,
+    (f) => `$f = gi ${f}; $f.\nOpen(\n'2')`, (f) => `${provider(f)}.Open(3)`, (f) => `${provider(f)}.Open('Open','Write')`, (f) => `${provider(f)}.Open.Invoke(2)`,
+    // Replace and Create as members of a file object
+    (f) => `$f = gi ${f}; $f.Replace('y',$null)`, (f) => `$f = (gi ${f}); $f.Replace('y',$null)`, (f) => `$f = gi ${f}; $g = $f; $g.Replace('y',$null)`, (f) => `gi ${f} | % { $_.Replace('y',$null) }`,
+    (f) => `(gci ${f})[0].Replace('y',$null)`, (f) => `([IO.FileInfo]'${f}').Replace('y',$null)`, (f) => `[IO.FileInfo]::new('${f}').Replace('y',$null)`, (f) => `(Get-Item -LiteralPath '${f}').Replace('y',$null)`,
+    (f) => `foreach ($x in gci ${f}) { $x.Replace.Invoke('y',$null) }`, (f) => `(gi ${f}).psobject.Methods['Replace'].Invoke('y',$null)`, (f) => `(gi ${f}).ForEach('Replace','y',$null)`, (f) => `gi ${f} | % Replace y $null`,
+    (f) => `$m='Replace'; (gi ${f}).$m('y',$null)`, (f) => `[IO.FileInfo]$f = '${f}'; $f.Replace.Invoke('y',$null)`, (f) => `$f = gi ${f}; $f.Directory.Create.Invoke()`, (f) => `$f = Resolve-Path ${f} | Get-Item; $f.Replace('y',$null)`,
+    (f) => `(Resolve-Path ${f} | Get-Item).Replace('y',$null)`, (f) => `'${f}' | Resolve-Path | Get-Item | % Replace y $null`, (f) => `(gi ${f} | Select-Object -First 1).Replace('y',$null)`, (f) => `pwsh -c "(gi ${f}).Replace('y',$null)"`,
+    (f) => `(gi 'a)b', ${f}).Replace('y',$null)`, (f) => `(gi 'a(', ${f}).Replace('y',$null)`,
+    // other ways the object reaches a variable or a bracket, and pwsh's ?.
+    (f) => `gi ${f} -OutVariable f; $f.Replace('y',$null)`, (f) => `gi ${f} -ov f; $f.Replace('y',$null)`, (f) => `Set-Variable f (gi ${f}); $f.Replace('y',$null)`, (f) => `$a, $b = (gi ${f}), 1; $a.Replace('y',$null)`,
+    (f) => `(gci ${f}).Where({$_})[0].Replace('y',$null)`, (f) => `(gci ${f}).Item(0).Replace('y',$null)`, (f) => `(gi ${f})?.Replace('y',$null)`, (f) => `$f = gi ${f}; $` + `{f}?.IsReadOnly = $true`,
+  ];
+  const reads: ((f: string) => string)[] = [
+    // the review's false blocks: a string's Replace or Create is no file object's
+    (f) => `ls -la ${f} && node -e "console.log('a'.replace('a','b'))"`, (f) => `gi ${f}; 'a-b'.Replace('-','_')`, (f) => `(gi ${f} | % FullName).Replace('\\','/')`,
+    (f) => `$c = (gi ${f}).Name; $c.Replace('a','b')`, (f) => `gi ${f}; $s = 'x'; $s.Replace('a','b')`, (f) => `ls ${f}; node -e "const m = Object.create(null)"`,
+    (f) => `(gci ${f} | Select-Object -ExpandProperty FullName).Replace('a','b')`, (f) => `((gi ${f}).Name).Replace('a','b')`, (f) => `$t = Get-Content (gi ${f}); $t.Replace('a','b')`,
+    (f) => `cat ${f} && node -e "const s = 'a'; s.replace('a','b'); Object.create(null)"`,
+    // read-only Open, and other languages' open
+    (f) => `(gi ${f}).Open('Open','Read')`, (f) => `$f = gi ${f}; $f.Open('Open', 'Read')`, (f) => `$f = gi ${f}; $f.Open([IO.FileMode]::Open, [IO.FileAccess]::Read)`,
+    (f) => `python3 -c "print(Path('${f}').open('r').read())"`,
+    // ordinary commands that hold the words
+    (f) => `pnpm test src/api.delete.test.ts && cat ${f}`, (f) => `cat ${f}; echo 'delete'`, (f) => `cat ${f}; echo "100% delete-safe"`, (f) => `git commit -m "remove the .Delete() call" && cat ${f}`,
+    (f) => `jq '.permissions' ${f}`, (f) => `cat ${f}; cat docs/x.attributes`, (f) => `cat ${f} && node -e "const m = new Map(); m.delete('a'); db.open('x')"`,
+    (f) => `cat ${f} > /dev/null; echo $name.delete $` + `{name}.encrypt`, (f) => `(gi ${f}).Directory.Name.Replace('a','b')`, (f) => `$x = cat ${f}; $y.Open('Open','Read')`,
+  ];
+  for (const role of ['builder', 'lead']) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), targets.flatMap((f) => reads.map((w) => w(f))))(role), [], role);
+  for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), [])(role), [], role);
 });
 
 test('long runs of takers and member names are judged in time', () => {
@@ -1595,7 +1646,12 @@ test('long runs of takers and member names are judged in time', () => {
   for (const c of [`gi .codex ${'.delete'.repeat(n)}`, `gi .codex .${' '.repeat(n * 6)}delete`, `gi .codex ${'% '.repeat(n * 2)}`, `gi .codex %${' '.repeat(n * 6)}x`, `gi .codex foreach${' '.repeat(n * 6)}x`,
     `gi .codex ${'foreach('.repeat(n)}`, `gi .codex ${'methods['.repeat(n)}`, `gi .codex ${"'isreadonly'".repeat(n)}`, `gi .codex 'isreadonly'${' '.repeat(n * 6)}x`, `gi .codex ${".value ".repeat(n)}`,
     `gi .codex ${"'attributes' .value ".repeat(n / 2)}`, `gi .codex .(${' '.repeat(n * 6)}x`, `gi .codex ${'.name.'.repeat(n)}replace`, `gi .codex .name${' '.repeat(n * 6)}x`, `${'gi '.repeat(n * 2)}.codex`,
-    `gi .codex ${'-membername '.repeat(n / 2)}`, `gi .codex ${'| '.repeat(n * 2)}`, `gi .codex -m${' '.repeat(n * 6)}x`, `gi .codex -m:${' '.repeat(n * 6)}x`, `gi .codex ${'% a '.repeat(n)}`, `gi .codex ${'foreach a '.repeat(n / 2)}`]) {
+    `gi .codex ${'-membername '.repeat(n / 2)}`, `gi .codex ${'| '.repeat(n * 2)}`, `gi .codex -m${' '.repeat(n * 6)}x`, `gi .codex -m:${' '.repeat(n * 6)}x`, `gi .codex ${'% a '.repeat(n)}`, `gi .codex ${'foreach a '.repeat(n / 2)}`,
+    // the member rule over the whole command: gaps after a dot, receivers, groups, assignments and Open's arguments
+    `gi .codex ${'.#'.repeat(n * 3)}`, `gi .codex .${'\n'.repeat(n * 6)}x`, `gi .codex ${'.#\n'.repeat(n * 2)}`, `gi .codex ${'. # '.repeat(n)}`, `gi .codex ${').parent'.repeat(n)}`, `gi .codex ${')[0]'.repeat(n)}`, `gi .codex ${'[)]'.repeat(n)}`,
+    `gi .codex ${'('.repeat(n)}${').replace'.repeat(n)}`, `gi .codex ${'(gi '.repeat(n)}${').replace'.repeat(n)}`, `gi .codex ${').replace '.repeat(n)}`, `gi .codex ${'$a = gi '.repeat(n)}`, `gi .codex ${'$a = $a\n'.repeat(n)}`, `gi .codex ${'$a in '.repeat(n)}`,
+    `gi .codex ${'| gi '.repeat(n)}`, `gi .codex ${'$a.'.repeat(n * 2)}`, `gi .codex ${'.open(1'.repeat(n)}`, `gi .codex ${".open('read',".repeat(n / 2)}`, `gi .codex .open(${"'read',".repeat(n)}`, `gi .codex .open(${' '.repeat(n * 6)}x`,
+    `gi .codex ).open${' '.repeat(n * 6)}x`, `gi .codex )${' '.repeat(n * 6)}.x`, `gi .codex ${'| % '.repeat(n)}`, `gi .codex .replace ${'$a = '.repeat(n)}`, `gi .codex $a = ${' '.repeat(n * 6)}x`]) {
     const t = process.hrtime.bigint();
     shell(c, 'builder');
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
