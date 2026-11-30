@@ -161,7 +161,9 @@ let after = Number.MAX_SAFE_INTEGER; // first check: pending answers only, no hi
 // handed to cb.inbox, which resets the pane's row when it is not the row's session. null: the board keeps the row.
 const sessionNow = () => { try { return adapter.sessionId?.(seat) || null; } catch { return null; } };
 let lastSession: string | null | undefined; // the id the last inbox read was made with
-let busy = false, again = false;
+let busy = false, again = false, restarting = false;
+let checkDone: Promise<void> | undefined;
+let restartDeferred = false;
 
 // #4352: the commit this relay's code is (the real folder of its path: an installed version's, or a checkout's HEAD),
 // on the seat's row for the Today page's "seats on other code" line. Sent after an inbox read (the row exists then) and
@@ -419,9 +421,11 @@ let foreign: string | undefined; // the name already said not to be this machine
 let failed = 0, failedSince = 0;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 async function check() {
-  if (leaving || lockPid() !== process.pid) return;
+  if (leaving || restarting || lockPid() !== process.pid) return;
   if (busy) { again = true; return; }
   busy = true;
+  let finish!: () => void;
+  checkDone = new Promise<void>((resolve) => { finish = resolve; });
   let heard = false, sending = false; // did this check read the board, and did it begin to push
   try {
     do {
@@ -543,7 +547,7 @@ async function check() {
       requireSeat();
       after = Number(i.last_event);
       await sendCode();
-    } while (again);
+    } while (again && !restarting);
     // said once: without this line a log whose last words are a failure reads as a relay that died there (#4942)
     if (failed && heard) {
       log(`reading the board again after ${failed} failed checks over ${Math.round((Date.now() - failedSince) / 1000)} s`);
@@ -560,6 +564,10 @@ async function check() {
     if (!sending && failed <= 4) retryTimer = setTimeout(() => { check(); }, 1000 * 2 ** failed);
   } finally {
     busy = false;
+    checkDone = undefined;
+    finish();
+    // A bounded drain can overrun on a slow mark. Retry as soon as that check ends, even between watchdog ticks.
+    if (restartDeferred) queueMicrotask(watchdog);
   }
 }
 
@@ -599,6 +607,7 @@ setInterval(check, 30_000); // safety net if a notify is missed while reconnecti
 // Board updates reach running sessions: when this code changes (and has settled), hand over to a fresh relay.
 const version = () => CODE.map((f) => { try { return statSync(f).mtimeMs; } catch { return 0; } });
 const born = version().join();
+const RESTART_DRAIN_MS = 20_000;
 
 // #3221 round 3 R1, #4630: a relay that exits leaves its copies in the seat's held file, so the next relay in this pane
 // (a new agent's, started after this one left) still has them. The log says how many, never what.
@@ -627,7 +636,7 @@ async function leave(seatTaken = false) {
 clearInterval(keepFresh); // the watchdog touches the lock from here on
 // #4786: the model the seat really runs, once a minute, once the agent has been seen up
 setInterval(() => {
-  if (leaving || !watch.seenAlive) return;
+  if (leaving || restarting || !watch.seenAlive) return;
   readRunningModel({ adapter, pane: PANE, read: (args) => realRun(null, args, 10_000), save: (model) => mark('seat_model', { machine: M, pane: PANE, model }) })
     .catch((e: any) => log(`running model not saved: ${e?.message ?? e}`));
 }, 60_000);
@@ -637,7 +646,7 @@ setInterval(() => {
 let ticking = false; // unbridge() is async: one exit, not one per tick (leaving, above)
 let stayed: string | undefined; // why waiting code is not started, said once
 let watch: Watch = { dead: 0, seenAlive: false, startedAt: claude ? -Infinity : Date.now() };
-setInterval(async () => {
+async function watchdog() {
   if (leaving || ticking) return;
   ticking = true;
   try {
@@ -658,13 +667,31 @@ setInterval(async () => {
     const v = version(), newCode = v.join() !== born && Date.now() - Math.max(...v) > 3000;
     // new code, or .env or the key file now naming another way to the board (page 3222 3.8)
     const next = restartFor(via, newCode);
+    if (!next || 'stay' in next) restartDeferred = false;
     if (next && 'stay' in next && stayed !== next.stay) log(`relay code changed; not restarting: ${stayed = next.stay}`);
     if (next && 'restart' in next) {
       log(`${next.restart}; restarting`);
-      keepCopies();
-      release(); leaving = true;
-      unbridge().finally(() => { relaunch(); process.exit(0); });
+      // #5174: a submitted prompt may still be waiting for activity. Drain the whole check, including the marks
+      // after deliver(), not just its current effect. Quiesce new reads without making requireSeat reject those marks.
+      restarting = true;
+      const fresh = setInterval(touch, 2000);
+      let limit: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const drained = await Promise.race([checkDone?.then(() => true) ?? Promise.resolve(true),
+          new Promise<boolean>((resolve) => { limit = setTimeout(resolve, RESTART_DRAIN_MS, false); })]);
+        if (!drained) {
+          // A deadline must not turn an uncertain paste into a duplicate. Keep the current relay; retry next tick.
+          if (!restartDeferred) log('restart deferred: in-flight check has not finished; keeping relay');
+          restartDeferred = true;
+          return;
+        }
+        if (leaving || lockPid() !== process.pid) return;
+        keepCopies();
+        release(); leaving = true;
+        unbridge().finally(() => { relaunch(); process.exit(0); });
+      } finally { clearTimeout(limit); clearInterval(fresh); restarting = false; }
       return;
     }
   } finally { ticking = false; }
-}, 2000);
+}
+setInterval(watchdog, 2000);
