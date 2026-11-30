@@ -1434,8 +1434,9 @@ function aliasReason(hitText) {
 // #5111: and what else makes git read other settings or run code: a hooks folder, and the two in the folder GIT_DIR,
 // GIT_COMMON_DIR or git rev-parse names. The quote after a name may be escaped (inside a quoted command line); its
 // backslashes are read from the first of their run, so a long run stays linear
-const PATH_LEAD = String.raw`(?:^|[\s\x22\x27=:(\\/~<>])`;
-const PATH_END = String.raw`(?=[\s\x22\x27;&|)<>\x60]|(?<!\\)\\+[\x22\x27]|$)`;
+// (#5125: a comma starts and ends a name too)
+const PATH_LEAD = String.raw`(?:^|[\s\x22\x27=:(\\/~<>,])`;
+const PATH_END = String.raw`(?=[\s\x22\x27;&|)<>,\x60]|(?<!\\)\\+[\x22\x27]|$)`;
 const GIT_PIECE = String.raw`(?:(?:worktrees|modules)[\\/]+[^\s\x22\x27;&|)>\\/]+[\\/]+)?(?:(?:config(?:\.worktree)?|hooks)` + PATH_END + String.raw`|hooks(?=[\\/]))`;
 const GIT_DIR_VALUE = String.raw`(?:\$\{?(?:env:)?|[%!])GIT_(?:COMMON_)?DIR(?!\w)(?:[:+?=#%-][^}\s\x22\x27]{0,100})?[}%!]?[\x22\x27]?[\\/]+`;
 const GIT_DIR_ASKED = String.raw`rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+){0,4}(?:--git-path[ \t]+(?:config|hooks)(?![\w.-])|--(?:absolute-git-dir|git-common-dir|git-dir)[ \t]*[)\x60](?:[\x22\x27]?[\\/]+|[ \t]+(?:-ChildPath[ \t]+)?[\x22\x27]?|[ \t]*\+[ \t]*[\x22\x27]?[\\/]*)` + GIT_PIECE + ')';
@@ -1861,12 +1862,13 @@ function secretReadOne(command, shell) {
 // PR 77 review I2: a backtick starts and ends a path too (echo `cp x ~/.claude/settings.json` hid it)
 // #5014: and a redirect needs no space, so > starts a path (x>.claude/settings.json) and < ends one (tee <path><in)
 const TICK = '`';
-const FENCE_LEAD = String.raw`(?:^|[\s"'=:(\\/~>` + TICK + '])';
+// #5125: a comma is a list separator in PowerShell (Remove-Item a, .claude/settings.json, b), so it ends and starts a name
+const FENCE_LEAD = String.raw`(?:^|[\s"'=:(\\/~>,` + TICK + '])';
 // #5111: and the quote after a name may be escaped (bash -c "cp x \".codex/hooks.json\""); its backslashes are read from
 // the first of their run, so a long run stays linear
-const FENCE_END = String.raw`(?=[\s"';&|)<>` + TICK + String.raw`]|(?<!\\)\\+["']|$)`;
+const FENCE_END = String.raw`(?=[\s"';&|)<>,` + TICK + String.raw`]|(?<!\\)\\+["']|$)`;
 const FENCE_NAME = String.raw`(?:\.claude\.*|claude~\d)`;
-const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\/\s"';&|)<>` + TICK + String.raw`]|$)|${FENCE_NAME}(?:[\\/]+settings[\w.*?-]*\.json|[\\/]*)${FENCE_END}|\.c[\w.-]{0,64}[*?[][^\s/\;&|]{0,64}${FENCE_END}|\.c[\w.-]{0,64}[*?[][^\s/\;&|]{0,64}[\\/]+settings[\w.*?-]*\.json${FENCE_END})`, 'i');
+const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\/\s"';&|)<>,` + TICK + String.raw`]|$)|${FENCE_NAME}(?:[\\/]+settings[\w.*?-]*\.json|[\\/]*)${FENCE_END}|\.c[\w.-]{0,64}[*?[][^\s/\;&|]{0,64}${FENCE_END}|\.c[\w.-]{0,64}[*?[][^\s/\;&|]{0,64}[\\/]+settings[\w.*?-]*\.json${FENCE_END})`, 'i');
 // The other agents' own guard and config files (#4002 install gate): the hook file each adapter's guardInstallSpec names
 // (~/.codex/hooks.json, a seat's .agents/hooks.json, OpenCode's plugins folder), Codex's config and profiles (hook trust,
 // [features] hooks), every OpenCode config (opencode.json[c] anywhere: plugins, permissions, MCP) and all of ~/.gemini
