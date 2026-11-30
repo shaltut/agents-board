@@ -482,9 +482,9 @@ const RM_ROOT = { test: (text) => {
 const FIND_CALL = /(?<![\w.-])g?find(?:\.exe)?["']?$/i;
 const FIND_GLOBAL = /^(?:--|-[HLPEXdsxf]+|-D|-O\d*)$/;
 const FIND_EXPRESSION = /^(?:-|\\?[()!,])/;
-// / and /*, a drive (c:, /mnt/c, Git Bash's /c; another one-letter root folder is a drive only with a slash after it, d to
-// h: /d/ is, /d and /w are folders), the home folder by its names; each further part is one slash, so nothing backtracks
-const FIND_ROOT = /^(?=.)(?:~|\$(?:home(?!\w)|\{home\}|env:(?:userprofile|home)(?!\w)|\{env:(?:userprofile|home)\})|%userprofile%|[a-z]:|\/(?:mnt|cygdrive)\/[a-z](?![^\\/])|\/c(?![^\\/])|\/[d-h](?=[\\/]))?(?:[\\/]\.?\*?)*$/i;
+// / and /*, a drive (c:, /mnt/c, Git Bash's /c to /h as in PR 289; other one-letter root folders are folders), the home
+// folder by its names; each further part is one slash, so nothing backtracks
+const FIND_ROOT = /^(?=.)(?:~|\$(?:home(?!\w)|\{home\}|env:(?:userprofile|home)(?!\w)|\{env:(?:userprofile|home)\})|%userprofile%|[a-z]:|\/(?:mnt|cygdrive)\/[a-z](?![^\\/])|\/[c-h](?![^\\/]))?(?:[\\/]\.?\*?)*$/i;
 const FIND_DELETE_WORD = /(?<![\w-])-delete(?![\w-])/i;
 // what -exec runs, up to its end: a remover anywhere in it, behind any launcher (sudo, env, busybox, xargs) or inside a
 // shell string, unless it starts with a program that only reads or prints its words

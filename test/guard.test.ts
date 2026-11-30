@@ -3203,6 +3203,8 @@ test('a find that deletes under a root, drive or home folder is a dangerous comm
     String.raw`find ~ -exec grep -l x {} \; -exec rm {} +`, String.raw`find ~ -name x -execdir timeout 5 rm {} \;`, 'find / -exec xargs rimraf {} +',
     // drives in a Linux shell on Windows
     'find /mnt/c -delete', 'find /cygdrive/d -delete', 'find /d/ -delete',
+    // Git Bash's /c to /h are drives with or without the slash, as in PR 289 (a Linux folder so named is refused too)
+    'find /c -delete', 'find /d -delete', 'find /e -delete', 'find /h -delete', 'find /D -delete', 'find /h/ -delete', 'find /d/* -delete', 'find -x /e -delete',
   ];
   const passed = [
     'find . -delete', 'find build -name "*.o" -delete', 'find ~/tmp -delete', 'find "$HOME/work/dist" -delete', 'find $HOMEDIR -delete', 'find /tmp/x -delete', 'find /c/work/dist -delete',
@@ -3210,7 +3212,7 @@ test('a find that deletes under a root, drive or home folder is a dangerous comm
     'find . -name x -newer / -delete', 'find build -delete; ls /', 'find ~ -name x; rm -f a', String.raw`find . -name x -exec rm {} \;`, 'grep -rn find / ; echo -delete',
     'cb tell orch "never run find / -delete"',
     // PR 294 review: a one-letter folder is not a drive, and a reader that names a remover in its search deletes nothing
-    'find /d -delete', 'find /w -delete', 'find /x/repo -delete', 'find -x . -delete', 'find -f build -delete', 'find ~ -exec grep -l rm {} +', 'find ~ -exec echo rm {} +',
+    'find /w -delete', 'find /x/repo -delete', 'find /b -delete', 'find /i/ -delete', 'find /d/work -delete', 'find /dist -delete', 'find -x . -delete', 'find -f build -delete', 'find ~ -exec grep -l rm {} +', 'find ~ -exec echo rm {} +',
     String.raw`find ~ -exec ls -l {} \;`, String.raw`find ~ -exec cat {} \; -name rm`, 'find . -exec sudo rm {} +', `find build -exec sh -c 'rm "$@"' _ {} +`,
   ];
   for (const c of blocked) assert.ok(check(c), `must block: ${JSON.stringify(c)}`);
