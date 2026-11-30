@@ -10,7 +10,7 @@ test('#5015: a brace group that can spell a protected path is refused as that pa
     'cat ~/.pi/{agent,x}/auth.json', 'cat ~/.{pi,x}/agent/auth.json', 'cat ~/.pi/agent/{auth,x}.json', 'cat ~/.pi/{x,agent}/{auth,y}.json',
     'cat ~/.claude-board/{keys,x}/a.key', 'cat ~/.claude/{.credentials,x}.json', 'cat {.env,b}', 'cat .{env,x}',
     'echo > ~/.claude/{settings,x}.json', 'cp x ~/.{claude,y}/settings.json', 'tee ~/.{codex,z}/hooks.json', 'echo hi > .{agents,q}/hooks.json',
-    'rm ~/.claude-board/{hooks,y}', 'cat ~/.pi/{a*,b}/auth.json', 'cat ~/.pi/{a..c}/auth.json', 'cat ~/.pi/{agent,x/auth.json',
+    'rm ~/.claude-board/{hooks,y}', 'cat ~/.pi/{a*,b}/auth.json', 'cat ~/.pi/{a..c}/auth.json',
     'true && cat ~/.pi/{agent,x}/auth.json', 'echo ok; cat ~/.pi/{agent,x}/auth.json | head',
   ]) assert.equal(blocked(command), true, `must be refused: ${command}`);
 });
@@ -18,7 +18,7 @@ test('#5015: a brace group that can spell a protected path is refused as that pa
 test('#5015: ordinary brace words, variables and find placeholders still pass', () => {
   for (const command of [
     'cat ~/{a,b}/c.txt', 'git log --format={x,y}', 'find . -exec echo {} \\;', 'echo ${HOME}/x', 'cat docs/{a,b}.md', 'cat src/{a,b}.ts',
-    'mkdir -p out/{a,b,c}', 'echo {1..5}', 'ls ~/.pi/{agent,x}',
+    'mkdir -p out/{a,b,c}', "node -e \"spawnSync('git', ['status'], { env: { ...process.env, GIT_PAGER: 'cat' } })\"", 'echo { a, b }', 'echo {1..5}', 'ls ~/.pi/{agent,x}',
   ]) assert.equal(blocked(command), false, `must pass: ${command}`);
 });
 

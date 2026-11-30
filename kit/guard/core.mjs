@@ -5268,8 +5268,7 @@ const SHELL_VALUE_OPTION = /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/;
 const MAX_REST_TAKERS = 4;
 // #5015: bash expands {a,b} before any rule reads a path (cat ~/.pi/{agent,x}/auth.json is cat ~/.pi/agent/auth.json), so
 // a word holding one is also read as each of its spellings. Only the pipeline segments that hold a group are re-read, one
-// spelling at a time (the k-th alternative of every word in it), at most BRACE_SPELLINGS of them; a sequence ({a..z}), an
-// unclosed group or a group past the limit reads as a glob (*), which the folder rules already treat as reaching the folder.
+// spelling at a time (the k-th alternative of every word in it), at most BRACE_SPELLINGS of them; a sequence ({a..z}) or a group past the limit reads as a glob (*), which the folder rules already treat as reaching the folder.
 // Linear: each word is cut once per alternative, and fewer spellings are read as the text grows
 const BRACE_SPELLINGS = 8, BRACE_WORD_LIMIT = 32, BRACE_BUDGET = 300000;
 const BRACE_OPEN = /(?<!\$)\{/;
@@ -5289,7 +5288,7 @@ function spellBraces(word, budget = { n: BRACE_WORD_LIMIT }) {
   for (let at = word.search(BRACE_OPEN); at >= 0; at = word.indexOf('{', at + 1)) {
     if (at > 0 && word[at - 1] === '$') continue;
     const group = braceGroupEnd(word, at);
-    if (!group) return [word.slice(0, at) + '*'];
+    if (!group) { if ((budget.scan = (budget.scan ?? 0) + word.length - at) > 100000) return [word.slice(0, at) + '*']; continue; } // never closed: as written (a long run of them reads as a glob: each scan runs to the end)
     const { end, commas } = group;
     const prefix = word.slice(0, at), suffix = word.slice(end + 1);
     if (!commas.length) {
