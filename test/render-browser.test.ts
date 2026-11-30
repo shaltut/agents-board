@@ -46,7 +46,7 @@ test('if neither installed browser launches, the failure names the owner action 
 
 test('the entry point refuses a default or non-test database before browser or SQL startup', async () => {
   for (const db of [undefined, 'claude_board_test', 'not_a_test_database']) {
-    await assert.rejects(promisify(execFile)(process.execPath, ['test/render-board.ts'], {
+    await assert.rejects(promisify(execFile)(process.execPath, [join(import.meta.dirname, 'render-board.ts')], {
       env: { ...process.env, CB_TEST_DB: db }, timeout: 10_000,
     }), /Use --db claude_board_test_<seat>_render/);
   }
