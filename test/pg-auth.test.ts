@@ -188,6 +188,19 @@ test('a password is offered only to the cluster it belongs to, on this machine, 
   if (process.platform !== 'win32') { assert.deepEqual(localAuth('postgres://cb@127.0.0.1:5999/x', root), {}); return; }
   for (const host of ['127.0.0.1', 'localhost', 'LOCALHOST', 'localhost.', '[::1]'])
     assert.equal((localAuth(`postgres://cb@${host}:5999/x`, root).password as (() => string) | undefined)?.(), 'a-password-that-must-stay-here-000000', host);
+  // host-less URLs (postgres:///x) follow postgres.js: PGHOST || 'localhost' and PGPORT || 5432
+  const prevHost = process.env.PGHOST, prevPort = process.env.PGPORT;
+  try {
+    delete process.env.PGHOST; process.env.PGPORT = '5999';
+    assert.equal((localAuth('postgres:///x', root).password as (() => string) | undefined)?.(), 'a-password-that-must-stay-here-000000', 'postgres:///x with PGPORT');
+    process.env.PGHOST = '127.0.0.1';
+    assert.equal((localAuth('postgres:///x', root).password as (() => string) | undefined)?.(), 'a-password-that-must-stay-here-000000', 'postgres:///x with PGHOST=127.0.0.1');
+    process.env.PGHOST = 'db.example.invalid';
+    assert.deepEqual(localAuth('postgres:///x', root), {}, 'postgres:///x with remote PGHOST');
+  } finally {
+    if (prevHost === undefined) delete process.env.PGHOST; else process.env.PGHOST = prevHost;
+    if (prevPort === undefined) delete process.env.PGPORT; else process.env.PGPORT = prevPort;
+  }
   // another loopback address (127.0.0.2) is never one of our private clusters, so it never gets the cluster's password
   assert.equal((localAuth('postgres://cb@127.0.0.2:5999/x', root).password as (() => string) | undefined)?.(), '', '127.0.0.2 never gets a cluster password');
   // no cluster of ours there: PGPASSWORD still works for one started by hand
@@ -403,6 +416,28 @@ for (const host of ['LOCALHOST', 'localhost.'])
       await settle();
       assert.ok(!fake.heard().includes(SHELL_PASSWORD), 'the password itself was sent');
     } finally { delete process.env.PGPASSWORD; await sql.end({ timeout: 1 }); await fake.end(); }
+  });
+
+for (const pgHost of [undefined, '127.0.0.1'])
+  test(`PGPASSWORD is not sent in clear text for host-less postgres:///x with PGHOST ${pgHost ?? 'unset'} and PGPORT set`, { skip, timeout: 60_000 }, async (t) => {
+    const port = await freePort();
+    const fake = await impostor(port, [3]);
+    t.after(() => fake.end());
+    const prevHost = process.env.PGHOST, prevPort = process.env.PGPORT;
+    if (pgHost === undefined) delete process.env.PGHOST; else process.env.PGHOST = pgHost;
+    process.env.PGPORT = String(port);
+    process.env.PGPASSWORD = SHELL_PASSWORD;
+    const sql = postgres('postgres:///postgres', { max: 1, onnotice: () => {}, connect_timeout: 5, fetch_types: false, ...localAuth('postgres:///postgres', join(tmp, 'no-checkout')) });
+    t.after(() => sql.end({ timeout: 1 }));
+    try {
+      await assert.rejects(async () => { await sql`select 1`; }, /PGPASSWORD is sent only by SCRAM.*database URL/s);
+      await settle();
+      assert.ok(!fake.heard().includes(SHELL_PASSWORD), 'the password itself was sent');
+    } finally {
+      delete process.env.PGPASSWORD;
+      if (prevHost === undefined) delete process.env.PGHOST; else process.env.PGHOST = prevHost;
+      if (prevPort === undefined) delete process.env.PGPORT; else process.env.PGPORT = prevPort;
+    }
   });
 
 test('a server started by hand that takes sign-ins without a password still works with PGPASSWORD set', { skip, timeout: 60_000 }, async () => {

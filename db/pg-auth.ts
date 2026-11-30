@@ -99,10 +99,10 @@ export function localAuth(url: string, root = ROOT): { password?: () => string; 
   let u: URL;
   try { u = new URL(url); } catch { return {}; } // a list of hosts: not one of the private clusters
   const tls = u.searchParams.get('sslmode') ?? u.searchParams.get('ssl') ?? process.env.PGSSLMODE ?? 'disable';
-  const host = u.hostname.toLowerCase().replace(/\.$/, '');
+  const host = (u.hostname || process.env.PGHOST || 'localhost').toLowerCase().replace(/\.$/, '');
   // the private clusters speak no TLS, so a URL that asks for it is someone's own server
   if (u.password || u.searchParams.has('password') || !isLoopback(host) || !['disable', 'false'].includes(tls)) return {};
-  const port = Number(u.port || 5432);
+  const port = Number(u.port || process.env.PGPORT || 5432);
   const own = OWN_HOST.includes(host);
   const answering = { inClear: false };
   return {
