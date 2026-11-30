@@ -7,14 +7,82 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { Socket } from 'node:net';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const ROOT = join(import.meta.dirname, '..');
 const OWN_HOST = ['127.0.0.1', 'localhost', '::1', '[::1]'];
-// Windows routes all of 127/8 to loopback; postgres: is a non-special URL scheme, so new URL normalizes IPv6 literals
-// (including IPv4-mapped [::ffff:127.0.0.1] -> [::ffff:7f00:1]) but leaves hostnames raw (case and a trailing dot).
+const FAIL_CLOSED = { password: () => '' };
+
+/** Canonicalizes one host as a special URL (http:) does, so numeric IPv4 (127.1, 0x7f000001, 2130706433) and IPv6
+ *  literals ([0:0:...:1], [::ffff:127.0.0.1]) reduce to one spelling. Undefined if not a valid host. */
+function canonicalHost(raw: string): string | undefined {
+  if (!raw || /[\s/\\@,%]/.test(raw)) return;
+  const trimmed = raw.toLowerCase().replace(/\.$/, '');
+  if (!trimmed) return;
+  const bracketed = trimmed.includes(':') && !trimmed.startsWith('[') ? `[${trimmed}]` : trimmed;
+  try { return new URL(`http://${bracketed}`).hostname.replace(/\.$/, ''); } catch { return; }
+}
+
 const isLoopback = (host: string) => OWN_HOST.includes(host) || /^127\.\d+\.\d+\.\d+$/.test(host) || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host);
+
+/** True ONLY when `raw` is proven to be a non-loopback TCP host (never loopback, unspecified, single-label/local alias,
+ *  or this machine's own hostname). Fails closed on anything unrecognized. */
+function isProvenRemoteTcpHost(raw: string): boolean {
+  const c = canonicalHost(raw);
+  if (!c) return false;
+  if (isLoopback(c) || c.endsWith('.localhost') || c === '0.0.0.0' || c === '[::]' || c === '[::ffff:0:0]') return false;
+  const self = hostname().toLowerCase().replace(/\.$/, '');
+  if (c === self || (self && c === `${self}.local`)) return false;
+  // IPv6 literal ([...]) or dotted IPv4/FQDN (single-label names on Windows can resolve locally via hosts/NetBIOS)
+  return c.startsWith('[') || c.includes('.');
+}
+
+/** Splits one target entry the way postgres.js does (`x.split(':')[0]` / `[1]`), while keeping bracketed IPv6 intact. */
+function parseTarget(entry: string, defaultPort: string | number): { host: string; port: number } | undefined {
+  if (!entry || /[\s/\\]/.test(entry)) return;
+  let rawHost = entry, rawPort = '';
+  if (entry.startsWith('[')) {
+    const m = /^\[([^\]]+)\](?::(\d+))?$/.exec(entry);
+    if (!m) return;
+    rawHost = `[${m[1]}]`;
+    rawPort = m[2] ?? '';
+  } else {
+    const first = entry.indexOf(':');
+    if (first >= 0 && first === entry.lastIndexOf(':')) {
+      rawHost = entry.slice(0, first);
+      rawPort = entry.slice(first + 1);
+    }
+  }
+  const host = rawHost.toLowerCase().replace(/\.$/, '');
+  const port = Number(rawPort || defaultPort);
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return;
+  return { host, port };
+}
+
+/** Replicates postgres.js's parseUrl + parseOptions target and SSL extraction (node_modules/postgres/src/index.js).
+ *  Returns undefined on anything unparseable so localAuth fails closed. */
+function parsePgTarget(url: string) {
+  if (!url || typeof url !== 'string' || !url.includes('://')) return;
+  let rawHost = url.slice(url.indexOf('://') + 3).split(/[?/]/)[0]!;
+  try { rawHost = decodeURIComponent(rawHost.slice(rawHost.indexOf('@') + 1)); } catch { return; }
+  const multihost = rawHost.includes(',') ? rawHost : '';
+  let u: URL;
+  try { u = new URL(multihost ? url.replace(rawHost, rawHost.split(',')[0]!) : url); } catch { return; }
+  const hostSpec = multihost || u.hostname || process.env.PGHOST || 'localhost';
+  const basePort = u.port || process.env.PGPORT || 5432;
+  const query: Record<string, string> = {};
+  for (const [k, v] of u.searchParams) query[k] = v;
+  if (query.sslmode) { query.ssl = query.sslmode; delete query.sslmode; }
+  if (query.sslrootcert === 'system') query.ssl = 'verify-full';
+  // postgres.js reads PGSSL, never PGSSLMODE (index.js:476)
+  const ssl = 'ssl' in query ? (query.ssl === 'disable' || query.ssl === 'false' ? false : Boolean(query.ssl)) : Boolean(process.env.PGSSL);
+  const isPath = hostSpec.includes('/') || hostSpec.includes('\\');
+  const entries = isPath ? [] : hostSpec.split(',');
+  const targets = entries.length ? entries.map((e) => parseTarget(e, basePort)) : [];
+  if (isPath || !targets.length || targets.some((t) => !t)) return { u, ssl, targets: undefined };
+  return { u, ssl, targets: targets as { host: string; port: number }[] };
+}
 
 export const passwordFile = (dir: string) => join(dir, 'cb-password');
 
@@ -92,24 +160,30 @@ function scramOnlySocket(host: string, port: number, own: boolean, root: string,
   return socket;
 }
 
-/** postgres.js options for a URL: on Windows, a password-free URL on this machine asks for the cluster's password as it
- *  connects (cb builds its client before it starts a stopped cluster). A cluster started by hand keeps PGPASSWORD. */
+/** postgres.js options for a URL: on Windows, fails closed by construction. Returns unguarded `{}` only when the URL
+ *  carries its own password or every target postgres.js would use is proven to be a non-loopback TCP host. Plain,
+ *  single-host loopback TCP gets scramOnlySocket (cluster password for 127.0.0.1/localhost/::1, or PGPASSWORD via SCRAM
+ *  only); any other local or unproven target (host lists, pipes, TLS on loopback, unparseable URLs) gets no password. */
 export function localAuth(url: string, root = ROOT): { password?: () => string; socket?: (options: any) => Socket } {
   if (process.platform !== 'win32') return {};
-  let u: URL;
-  try { u = new URL(url); } catch { return {}; } // a list of hosts: not one of the private clusters
-  const tls = u.searchParams.get('sslmode') ?? u.searchParams.get('ssl') ?? process.env.PGSSLMODE ?? 'disable';
-  const host = (u.hostname || process.env.PGHOST || 'localhost').toLowerCase().replace(/\.$/, '');
-  // the private clusters speak no TLS, so a URL that asks for it is someone's own server
-  if (u.password || u.searchParams.has('password') || !isLoopback(host) || !['disable', 'false'].includes(tls)) return {};
-  const port = Number(u.port || process.env.PGPORT || 5432);
-  const own = OWN_HOST.includes(host);
+  const parsed = parsePgTarget(url);
+  if (!parsed) return FAIL_CLOSED;
+  // a password written in the URL is its writer's choice (postgres.js uses it over PGPASSWORD)
+  if (parsed.u.password) return {};
+  const { targets, ssl } = parsed;
+  if (!targets) return FAIL_CLOSED; // pipe/socket path or unparseable host entry
+  if (targets.every((t) => isProvenRemoteTcpHost(t.host))) return {};
+  if (ssl || targets.length !== 1) return FAIL_CLOSED;
+  const { host, port } = targets[0]!;
+  const canonical = canonicalHost(host) ?? host;
+  if (!isLoopback(canonical)) return FAIL_CLOSED;
+  const own = OWN_HOST.includes(canonical);
   const answering = { inClear: false };
   return {
     password: () => (answering.inClear ? '' : (own ? clusterPassword(port, root) : undefined) ?? process.env.PGPASSWORD ?? ''),
     // postgres.js expects the socket it is given to be on its way: what it writes meanwhile is sent once it connects
     socket: (options) => {
-      const socket = scramOnlySocket(host, port, own, root, answering) as Socket & { host?: string; port?: number };
+      const socket = scramOnlySocket(canonical, port, own, root, answering) as Socket & { host?: string; port?: number };
       socket.host = options.host[0]; // for postgres.js's own error messages
       socket.port = options.port[0];
       socket.connect(options.port[0], options.host[0]);

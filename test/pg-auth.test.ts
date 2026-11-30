@@ -183,9 +183,36 @@ test('a password is offered only to the cluster it belongs to, on this machine, 
   assert.equal(clusterPassword(5998, root), undefined, 'another port');
   assert.deepEqual(localAuth('postgres://cb@db.example.invalid:5999/x', root), {}, 'another machine');
   assert.deepEqual(localAuth('postgres://cb:own@127.0.0.1:5999/x', root), {}, "the URL's own password wins");
-  // postgres.js reads a list of hosts; new URL does not: connect() must not start failing on one
-  assert.deepEqual(localAuth('postgres://cb@127.0.0.1:5999,127.0.0.1:5998/x', root), {}, 'a list of hosts');
+  assert.deepEqual(localAuth('postgres://cb@db1.example.invalid:5999,db2.example.invalid:5998/x', root), {}, 'a list of remote hosts');
   if (process.platform !== 'win32') { assert.deepEqual(localAuth('postgres://cb@127.0.0.1:5999/x', root), {}); return; }
+  // anything not proven to be remote-only TCP fails closed (never unguarded {}): host lists touching loopback, TLS on loopback, pipes, bad URLs
+  process.env.PGPASSWORD = 'by-hand';
+  try {
+    for (const u of [
+      'postgres://cb@127.0.0.1:5999,127.0.0.1:5998/x',
+      'postgres://cb@127.0.0.1:5999,db.example.invalid:5998/x',
+      'postgres://cb@db.example.invalid:5998,127.0.0.1:5999/x',
+      'postgres://cb@127.0.0.1:5999/x?sslmode=prefer',
+      'postgres://cb@127.0.0.1:5999/x?ssl=require',
+      'postgres://cb@127.0.0.1:5999/x?ssl=allow',
+      'postgres://cb@127.0.0.1:5999/x?sslmode=require',
+      'postgres://cb@127.0.0.1:5999/x?ssl=disable&ssl=require',
+      'not a url',
+    ]) {
+      const auth = localAuth(u, root);
+      assert.equal(typeof auth.password, 'function', `must fail closed for ${u}`);
+      assert.equal(auth.password!(), '', `must offer no password for ${u}`);
+    }
+    // postgres.js ignores ?password= query params and still reads PGPASSWORD, so ?password= must not disable the guard
+    assert.equal(typeof localAuth('postgres://cb@127.0.0.1:5999/x?password=ignored', root).socket, 'function');
+    const prevSsl = process.env.PGSSL;
+    try {
+      process.env.PGSSL = 'require';
+      const auth = localAuth('postgres://cb@127.0.0.1:5999/x', root);
+      assert.equal(typeof auth.password, 'function', 'PGSSL=require on loopback must fail closed');
+      assert.equal(auth.password!(), '', 'PGSSL=require on loopback offers no password');
+    } finally { if (prevSsl === undefined) delete process.env.PGSSL; else process.env.PGSSL = prevSsl; }
+  } finally { delete process.env.PGPASSWORD; }
   for (const host of ['127.0.0.1', 'localhost', 'LOCALHOST', 'localhost.', '[::1]'])
     assert.equal((localAuth(`postgres://cb@${host}:5999/x`, root).password as (() => string) | undefined)?.(), 'a-password-that-must-stay-here-000000', host);
   // host-less URLs (postgres:///x) follow postgres.js: PGHOST || 'localhost' and PGPORT || 5432
@@ -225,7 +252,12 @@ function ask(type, rest) {
 }
 const none = Buffer.alloc(0);
 const READY = Buffer.from([0x5a, 0, 0, 0, 5, 0x49]);
-net.createServer((c) => {
+const AUTH_FAIL = (() => {
+  const body = Buffer.from('SFATAL\\0C28P01\\0Mauth failed\\0\\0'.replace(/\\0/g, String.fromCharCode(0)));
+  const head = Buffer.alloc(5); head[0] = 0x45; head.writeUInt32BE(4 + body.length, 1);
+  return Buffer.concat([head, body]);
+})();
+const srv = net.createServer((c) => {
   let n = 0, nonce = '';
   c.on('error', () => {});
   c.on('data', (d) => {
@@ -235,17 +267,20 @@ net.createServer((c) => {
     nonce = (/r=([A-Za-z0-9+/=]+)/.exec(text) || [])[1] || nonce;
     const type = workerData.steps[n++];
     if (type === undefined) return c.destroy();
+    if (type === -1) return c.end(AUTH_FAIL);
     if (type === 10) return c.write(ask(10, Buffer.from('SCRAM-SHA-256' + String.fromCharCode(0, 0))));
     if (type === 11) return c.write(ask(11, Buffer.from('r=' + nonce + 'x,s=c2FsdA==,i=1')));
     if (type === 0) return c.write(Buffer.concat([ask(0, none), READY]));
     c.write(ask(type, type === 5 ? Buffer.from('salt') : none));
   });
-}).listen(workerData.port, workerData.host || '127.0.0.1', () => parentPort.postMessage(null));
+});
+if (workerData.path) srv.listen(workerData.path, () => parentPort.postMessage(null));
+else srv.listen(workerData.port, workerData.host || '127.0.0.1', () => parentPort.postMessage(null));
 `;
 
-async function impostor(port: number, steps: number[], host = '127.0.0.1') {
+async function impostor(port: number, steps: number[], host = '127.0.0.1', path?: string) {
   let heard = '';
-  const w = new Worker(IMPOSTOR, { eval: true, workerData: { port, steps, host } });
+  const w = new Worker(IMPOSTOR, { eval: true, workerData: { port, steps, host, path } });
   await new Promise<void>((ok, fail) => { w.once('error', fail); w.on('message', (m: string | null) => { if (m === null) ok(); else heard += m; }); });
   return { heard: () => heard, end: () => w.terminate() };
 }
@@ -437,6 +472,38 @@ for (const pgHost of [undefined, '127.0.0.1'])
       delete process.env.PGPASSWORD;
       if (prevHost === undefined) delete process.env.PGHOST; else process.env.PGHOST = prevHost;
       if (prevPort === undefined) delete process.env.PGPORT; else process.env.PGPORT = prevPort;
+    }
+  });
+
+// Inverted fail-closed guard: every target postgres.js can reach (PGHOST lists, host:port, named pipes, URL host lists,
+// sslmode=prefer plain fallback, PGSSLMODE ignored by postgres.js) never leaks PGPASSWORD to a local listener.
+const LEAK_CASES: { name: string; setup: (port: number) => { target: string; env: Record<string, string | undefined>; pipe?: string; expectScramErr?: boolean } }[] = [
+  { name: 'PGHOST list starting with loopback (127.0.0.1,db.example.invalid)', setup: (p) => ({ target: 'postgres:///postgres', env: { PGHOST: '127.0.0.1,db.example.invalid', PGPORT: String(p) } }) },
+  { name: 'PGHOST list ending with loopback (db.example.invalid,127.0.0.1)', setup: (p) => ({ target: 'postgres:///postgres', env: { PGHOST: 'db.example.invalid,127.0.0.1', PGPORT: String(p) } }) },
+  { name: 'PGHOST with host:port (127.0.0.1:<port>)', setup: (p) => ({ target: 'postgres:///postgres', env: { PGHOST: `127.0.0.1:${p}`, PGPORT: undefined }, expectScramErr: true }) },
+  { name: 'PGHOST named pipe (//./pipe/...)', setup: (p) => { const base = `//./pipe/cb-pg-auth-${process.pid}-${p}`; return { target: 'postgres:///postgres', env: { PGHOST: base, PGPORT: String(p) }, pipe: `${base}/.s.PGSQL.${p}` }; } },
+  { name: 'URL host list (127.0.0.1:<p>,127.0.0.1:<p>)', setup: (p) => ({ target: `postgres://cb@127.0.0.1:${p},127.0.0.1:${p}/postgres`, env: {} }) },
+  { name: 'URL ?sslmode=prefer falling back to plain text', setup: (p) => ({ target: `postgres://cb@127.0.0.1:${p}/postgres?sslmode=prefer`, env: {} }) },
+  { name: 'PGSSLMODE=require (ignored by postgres.js, stays plain text)', setup: (p) => ({ target: url(p), env: { PGSSLMODE: 'require' }, expectScramErr: true }) },
+];
+for (const c of LEAK_CASES)
+  test(`PGPASSWORD is not leaked via ${c.name}`, { skip, timeout: 60_000 }, async (t) => {
+    const port = await freePort();
+    const { target, env, pipe, expectScramErr } = c.setup(port);
+    const fake = await impostor(port, [3, -1], '127.0.0.1', pipe);
+    t.after(() => fake.end());
+    const saved: Record<string, string | undefined> = { PGPASSWORD: process.env.PGPASSWORD };
+    for (const k of Object.keys(env)) { saved[k] = process.env[k]; if (env[k] === undefined) delete process.env[k]; else process.env[k] = env[k]; }
+    process.env.PGPASSWORD = SHELL_PASSWORD;
+    const sql = postgres(target, { max: 1, onnotice: () => {}, connect_timeout: 5, fetch_types: false, ...localAuth(target, join(tmp, 'no-checkout')) });
+    t.after(() => sql.end({ timeout: 1 }));
+    try {
+      await assert.rejects(async () => { await sql`select 1`; }, expectScramErr ? /PGPASSWORD is sent only by SCRAM/ : /auth failed|PGPASSWORD is sent only by SCRAM/);
+      await settle();
+      assert.ok(fake.heard().length > 0, 'the fake listener was reached');
+      assert.ok(!fake.heard().includes(SHELL_PASSWORD), 'the password itself was leaked');
+    } finally {
+      for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     }
   });
 

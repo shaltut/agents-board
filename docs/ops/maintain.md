@@ -1194,7 +1194,8 @@ themselves; no URL or `.env` holds it. Which folder serves each port is noted in
 - **Only the cluster itself gets its password.** Setup changes a running server only after the server says its data
   folder is that `.pgdata` (after a crash, `postmaster.pid` can name another cluster's process and port). On plain,
   single-host connections to `localhost`, `127/8` or `::1` (with no password in the URL), clients send no password
-  itself and no md5 of it, not even the one in `PGPASSWORD`: only SCRAM. Where a cluster's password would be used, they
+  itself and no md5 of it, not even the one in `PGPASSWORD`: only SCRAM. Other local or ambiguous targets (host lists,
+  pipes, TLS on loopback) are given no password unless it is in the URL. Where a cluster's password would be used, they
   also need the server to prove it holds the same password. So a program that took a cluster's port, crashed or stopped,
   is sent no password. **"is not the cluster in ..."** or **"is not the Postgres this password belongs to"**: if no
   Postgres runs from that folder, delete its `postmaster.pid`, then run `node db/setup.ts --test` in that checkout.
