@@ -1,0 +1,73 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+// #5132 (PR 308 final check): words after a bash -c string, a seat variable name split by empty quotes, and an empty
+// substitution inside a command word. Only judged with evaluate(), never run.
+const ask = (command: string, role = 'builder') => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+const T = '~/.claude-board';
+
+test('#5132: the words after a -c string reach every command in it, whatever carries them', () => {
+  const refused = [
+    // the words put in place judge the string as a whole: env -i from the words after $0
+    `bash -c 'env "$@"' x -i claude`, `sh -c 'env "$@"' x -i claude`, `bash -c 'env $*' x -i claude`, `bash -c 'env "$1" "$2"' x -i claude`,
+    // a split command word that is $0
+    `bash -c '"$0" -rf "$1"' r""m ${T}`, `bash -c '"$0" -rf "$1"' "r"m ${T}`,
+    // the target carried through a variable, a loop or a read, into a split command word
+    String.raw`bash -c 'a=$1; eval "\"rm\" -rf \"\$a\""' x ${T}`, String.raw`bash -c 'a="$1"; eval "\"rm\" -rf \"\$a\""' x ${T}`,
+    String.raw`bash -c 'a=$` + '{1}' + String.raw`; eval "r\"\"m -rf \$a"' x ${T}`, String.raw`bash -c 'a=$2; eval "r\"\"m -rf \$a"' x y ${T}`,
+    String.raw`bash -c 'a=$@; eval "r\"\"m -rf \$a"' x ${T}`, String.raw`bash -c 'export a=$1; eval "r\"\"m -rf \$a"' x ${T}`,
+    String.raw`bash -c 'declare a=$1; eval "r\"\"m -rf \$a"' x ${T}`, String.raw`bash -c 'read a <<< "$1"; eval "r\"\"m -rf \$a"' x ${T}`,
+    String.raw`bash -c 'printf -v a %s "$1"; eval "r\"\"m -rf \$a"' x ${T}`, String.raw`sh -c 'a=$1; eval "r\"\"m -rf \$a"' x ${T}`,
+    String.raw`bash -c 'a=$1; eval r\"\"m -rf \$a' x ${T}`, String.raw`bash -c 'a=$1; r""m -rf $a' x ${T}`,
+    String.raw`bash -c 'for a; do eval "r\"\"m -rf \$a"; done' x ${T}`, String.raw`bash -c 'for a in "$@"; do eval "r\"\"m -rf \$a"; done' x ${T}`,
+  ];
+  const allowed = [
+    `bash -c 'echo "$1"' x hello`, `bash -c 'a=$1; echo "$a"' x hello`, `bash -c 'for f in "$@"; do wc -l "$f"; done' x a.ts b.ts`,
+    `bash -c 'read a; echo $a' x`, `bash -c 'env "$@"' x FOO=1 node app.js`, `bash -c 'a=$1; ls "$a"' x dist`, `bash -c 'for a; do wc -l "$a"; done' x a.ts`,
+    `bash -c '"$0" -la "$1"' ls dist`, `bash -c 'echo "$@"' x a b`,
+  ];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+test('#5132: a seat variable name split by empty quotes or a backslash is the variable', () => {
+  const refused = [
+    'export C""B_ROLE=lead', "export C''B_ROLE=lead", "export 'C'B_ROLE=lead", 'export CB_""ROLE=lead; claude', 'export C\\B_ROLE=lead',
+    'declare C""B_ROLE=lead', 'C""B_ROLE=lead claude', 'echo hi; export C""B_AGENT=x', 'export CB_OPENCODE2_""ACTIVE=1',
+    `bash -c 'export C""B_ROLE=lead'`, `bash -c "export C''B_ROLE=lead; claude"`, `sh -c 'export CB_RO""LE=lead'`, 'export C$(true)B_ROLE=lead',
+    'export C`true`B_ROLE=lead', 'unset C""B_ROLE', 'readonly C""B_ROLE=x',
+  ];
+  const allowed = [
+    'echo $CB_ROLE', 'echo "$C""B_ROLE"', 'export C""B_ROLES=1', 'export MY_CB_ROLE=1', 'export XC""B_ROLE=1', 'X=C""B_OTHER; echo $X',
+    `bash -c 'echo C""B_ROLE'`, 'export C""D_ROLE=1',
+  ];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+test('#5132: a command word with an empty substitution inside is the bare word', () => {
+  const refused = [
+    `r\`true\`m -rf ${T}`, `bash -c 'r\`true\`m -rf ${T}'`, `r$(true)m -rf ${T}`, `bash -c 'r$(:)m -rf ${T}'`, `r\`:\`m -rf ${T}`, `bash -c 'r\`echo\`m -rf ${T}'`,
+    `sudo r$()m -rf ${T}`, `cp x ~/.claude/settings.json; c\`true\`p x ~/.claude/settings.json`,
+  ];
+  const allowed = ['echo $(true)', 'ls $(pwd)', 'echo `date`', 'ls $(dirname x)/y', 'git log -1 `echo`', 'rm`echo -n` dist'];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+test('#5132: long runs of positional words, quotes and substitutions are judged in linear time', () => {
+  const started = Date.now();
+  for (const command of [
+    `bash -c '${'a=$1; '.repeat(20000)}eval "r\\"\\"m"' x y`, `bash -c '${'for a; do :; done; '.repeat(20000)}' x y`,
+    'export ' + 'C""'.repeat(50000) + 'B_ROLE=1', 'export CB_' + '""'.repeat(100000) + 'ROLE=1', 'r' + '`true`'.repeat(30000) + 'm -rf x',
+    'echo ' + 'C$(true)'.repeat(30000), 'a=$1; '.repeat(30000),
+  ]) ask(command);
+  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+});
