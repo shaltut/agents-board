@@ -338,7 +338,7 @@ function stopWork(): Promise<void> {
 // #4942: an error nothing caught used to end the relay with no line anywhere (cli/relay-crash.ts). The held file needs
 // no write here: it follows what is held (saveCopies)
 watchCrashes({ log, leaving: async () => {
-  try { await stopWork(); } finally { release(); }
+  try { await stopWork(); await unbridge(); } finally { release(); }
 }, taken: () => !!seatLockHolder(LOCK),
   tell: (why) => call('relay_exit', { machine: M, pane: PANE, why }, board) });
 /** Pushes what a copy has that the board no longer returns in this read (that rest the read itself delivers). */
@@ -786,7 +786,7 @@ for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => {
 // #5190: register safety polling before the initial receipt recovery, which may itself need a full retry budget.
 await check();
 // this session's cb calls run on this connection (bridge.ts): no connect of their own
-unbridge = leaving || lockPid() !== process.pid ? async () => {} : await serveBridge(own.forward, key, own.url, log, {
+unbridge = leaving || stopping || lockPid() !== process.pid ? async () => {} : await serveBridge(own.forward, key, own.url, log, {
   binding: heldBinding,
   served: (fn) => { if (fn === 'iam') { forget(); check(); } },
 }).catch((e) => { log(`bridge failed: ${e?.message}`); return async () => {}; });
