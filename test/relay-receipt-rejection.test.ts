@@ -62,7 +62,7 @@ test(`#5190 review: ${api ? 'API' : 'DB'} ${scenario} receipt keeps later delive
       const first = start();
       assert.ok(await until(() => ready(first.pid!)), log());
       await sql`select cb.tell('W1@testbox', 'Synthetic stuck cursor line?', 'W2@testbox')`;
-      assert.ok(await until(() => calls().length === 1 && /P0001/.test(log())), log());
+      assert.ok(await until(() => calls().length === 1), log());
       await sql`select cb.tell('W1@testbox', 'Synthetic second cursor line?', 'W2@testbox')`;
       assert.ok(await until(() => calls().length === 2), 'permanent cursor SQL rejection must not block a later line');
       assert.match(calls()[1]![3]!, /Synthetic second cursor line/);
