@@ -820,11 +820,12 @@ function runnerArg(raw, w, name, piped) {
   }
   return (i) => {
     if (piped) return true;
-    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return true; // " $ " is a backtick substitution (scanCommands)
     const flag = (w[i - 1] ?? '').toLowerCase();
     const before = seen[Math.max(0, i - 1)]; // the words before the flag
-    if (/^-(?:[a-z]*c|co|com|comm|comma|comman|command)$/.test(flag) && before.shellC) return true;
-    if (/^\/\/?[ck]$/.test(flag) && before.cmd) return true;
+    // 'code' (#4844): a shell's own command string, which runs for certain
+    if (/^-(?:[a-z]*c|co|com|comm|comma|comman|command)$/.test(flag) && before.shellC) return 'code';
+    if (/^\/\/?[ck]$/.test(flag) && before.cmd) return 'code';
+    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return true; // " $ " is a backtick substitution (scanCommands)
     if (/^["']!/.test(raw[i]) && seen[i].herdr) return true;
     return seen[i].rest;
   };
@@ -2276,6 +2277,8 @@ function envChangesSeat(seg) {
   }
   return false;
 }
+// env clearing or changing a seat variable in any segment of a command line
+const envCleared = (text) => (text.match(SEGMENTS) ?? []).some((seg) => ENV_WORD.test(seg) && envChangesSeat(seg));
 // #4669 [2][3][4]: builtins that write a variable named in their arguments: read's, mapfile's and readarray's names (and
 // -a's), printf -v's, getopts's. A seat variable there, or a name the guard cannot read, counts
 const ENV_WORD = /env/i;
@@ -2420,9 +2423,7 @@ function seatVarChangeOne(command, takerText, typed = true) {
     if (u && HIDDEN_NAME.test(seg.slice(u.index + u[0].length))) return SEAT_VARS_CHANGE;
   }
   // the word walks run only where their command names appear (a cheap test first keeps big commands fast)
-  for (const seg of raw.match(SEGMENTS) ?? []) {
-    if (ENV_WORD.test(seg) && envChangesSeat(seg)) return SEAT_VARS_CHANGE;
-  }
+  if (envCleared(raw)) return SEAT_VARS_CHANGE;
   const takers = takerText === command ? raw : stripMessages(takerText);
   for (const seg of takers.match(SEGMENTS) ?? []) {
     if (TAKER_WORD.test(seg) && nameTakers(seg)) return SEAT_VARS_CHANGE;
@@ -2852,7 +2853,10 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   let written = 0;
   const segments = [...raw.matchAll(flat ? SEGMENTS : SEGMENT)];
   const fed = raw.includes('|') || raw.includes('<<<') ? stdinFed(raw, segments) : () => false;
-  const followWith = (text) => {
+  // asCode: a shell runs this string, not just may (a word after ssh or xargs may be data, as in xargs grep "env -i")
+  const followWith = (text, asCode = true) => {
+    // #4844: the seat-variable walk of env reads the words as typed, where a command string is one word
+    if (asCode && envCleared(stripMessages(text, true))) return SEAT_VARS_CHANGE;
     const key = `${flat}\0${vars.get('VPS')}\0${text}`; // the reading and the deploy host change the verdict
     if (walked.has(key)) return null;
     walked.add(key);
@@ -2882,8 +2886,9 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
     let cmd = true;
     for (let i = 0; i < w.length; i++) {
       while (written < writes.length && writes[written].at <= segment.index + tokens[i].index) applyWrite(vars, writes[written++]);
-      if (/["']/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i)) {
-        const why = follow(u[i]);
+      const runs = /["']/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i);
+      if (runs) {
+        const why = follow(u[i], runs === 'code');
         if (why) return why;
       }
       if (/^[({`]$/.test(w[i])) { cmd = true; continue; }
