@@ -4871,14 +4871,15 @@ const GAPS = new RegExp(GAP, 'g');
 // into many ways. A match starts at its first letter only: linear
 // Any substitution glued in is a gap, whatever it holds (it may print nothing, or a letter): the name is read without it, judged
 // beside the command as written. Bounded, each alternative opens with a different character: no way to backtrack into many
-const SEAT_GAP = String.raw`(?:\x60[^\x60\n]{0,200}\x60|\$\([^()\n]{0,200}\)|\$\{[^}\n]{0,100}\}|\$[@*!1-9]|\^|\\|\$(?=[\x22\x27])|[\x22\x27])`;
+const SEAT_GAP = String.raw`(?:\x60[^\x60\n/\\]{0,200}\x60|\$\([^()\n]{0,200}\)|\$\{[^}\n]{0,100}\}|\$[@*!1-9]|\^|\\|\$(?=[\x22\x27])|[\x22\x27])`;
 const SEAT_NAMES = ['CB_ROLE', 'CB_AGENT', 'CB_OPENCODE2_ACTIVE'];
 // Only where the shell takes the word as an argument (export, declare, env, unset ...): C""B_ROLE=x at the start of a command is not
 // an assignment in bash (the name must be unquoted), so it stays as it is
 const SEAT_SPLIT = new RegExp(String.raw`(?<=(?<![\w.-])(?:export|declare|typeset|local|readonly|unset|env|set|setx|printenv)(?![\w.-])[^;&|\n]{0,200})(?<![\w{$])(?:${SEAT_NAMES.map((n) => [...n].join(SEAT_GAP + '*')).join('|')})(?!\w)`, 'gi');
 const SEAT_GAPS = new RegExp(SEAT_GAP, 'g');
 // an empty substitution glued inside a word (r`true`m, r$(true)m, r$()m) is nothing: the word is rm
-const EMPTY_GLUED = new RegExp(String.raw`(?<=[\w.-])(?:\x60[^\x60\n]{0,200}\x60|\$\([^()\n]{0,200}\)|\$\{[^}\n]{0,100}\})+(?=[\w.-])`, 'g');
+// (a backtick pair holds no / or \: `pwd`/`date` is two substitutions, not one with / between)
+const EMPTY_GLUED = new RegExp(String.raw`(?<=[\w.-])(?:\x60[^\x60\n/\\]{0,200}\x60|\$\([^()\n]{0,200}\)|\$\{[^}\n]{0,100}\})+(?=[\w.-])`, 'g');
 const NAME_SET = /(?<![\w$-])\$?([a-z_]\w*)[ \t]*=[ \t]*(["']?)(git|gh|az)\2(?![\w=./\\-])/gi;
 const VAR_USE = /\$(?:\{(\w+)\}|(\w+))/g;
 // #4828: $x = git rev-parse main (PowerShell; no shell reads it as a string) runs git and $x takes the output, so it
@@ -4890,8 +4891,8 @@ export function revealed(command) {
   const text = command.replace(ANSI_C, (_all, body) => requote(ansiText(body)))
     .replace(ECHOED, (_all, _q, a, _p, b) => a ?? b)
     .replace(EMPTY_BRACE, '$1')
-    .replace(EMPTY_GLUED, '')
     .replace(SPLIT_NAME, (m) => m.replace(GAPS, ''))
+    .replace(EMPTY_GLUED, '')
     .replace(SEAT_SPLIT, (m) => m.replace(SEAT_GAPS, ''))
     .replace(/\$(?=(["'])(?:git|gh|az)\1)/gi, ''); // $"git" is git: the dollar goes with the locale quote
   const set = new Map();
