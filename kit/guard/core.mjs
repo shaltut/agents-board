@@ -1004,6 +1004,7 @@ const unquote = (w) => (/["'\\]/.test(w)
 // closed: echo "git push origin development" blocks). runnerArg, for the other role rules (#4002): only what a shell
 // runs, so grep -rn "git push" docs and git log --grep "git commit" are text to a reviewer or a builder:
 // - the argument of bash, sh, zsh or su -c; cmd /c or /k;
+// - what script or flock -c (--command) takes, and any quoted text after watch, each in command position (#5116);
 // - anything after pwsh or powershell (-c, -Command or a positional script), ssh, eval, xargs, iex or Invoke-Expression;
 // - a herdr prompt starting with ! (it runs there);
 // - any quoted text in a pipeline stage whose output goes on to a shell or iex (| sh, | sudo bash, | pwsh -, | cmd, | iex);
@@ -1013,13 +1014,30 @@ const unquote = (w) => (/["'\\]/.test(w)
 const EVERY_QUOTED = () => () => true;
 const SHELL_C = new Set(['bash', 'sh', 'zsh', 'su']);
 const RUNS_REST = new Set(['ssh', 'eval', 'xargs', 'iex', 'invoke-expression', 'pwsh', 'powershell']);
+const STRING_RUNNERS = new Set(['script', 'flock']); // -c and --command hand their string to a shell
+const SCRIPT_NAMERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'npx', 'pnpx', 'bunx']); // pnpm run watch is not watch
+// script takes any prefix of --command (getopt), so each one is the option
+const STRING_FLAG = /^(?:-[a-z]*c|--c(?:o|om|omm|omma|omman|ommand)?)$/;
+const ATTACHED_STRING = /^(?:--c(?:o|om|omm|omma|omman|ommand)?=|-[a-z]*c(?=["']))/; // the option's string written on to it
+// the same option as a word the shell has unquoted, with what is written on to it; and watch's options that take a value
+const STRING_OPTION = /^(?:-[A-Za-bd-z]*c|--c(?:o|om|omm|omma|omman|ommand)?(?:=|$))([\s\S]*)$/;
+const WATCH_OPT_ARG = /^(?:-[A-Za-z]*[nqs]|--interval|--equexit|--shotsdir)$/;
 const PIPE_RUNNERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'cmd', 'iex', 'invoke-expression']);
 function runnerArg(raw, w, name, piped) {
   const seen = []; // seen[k]: which runners are among the names of words 0 .. k-1
-  let s = { shellC: false, cmd: false, herdr: false, rest: false };
-  for (const n of name) {
+  let s = { shellC: false, cmd: false, herdr: false, rest: false, string: false, watch: false };
+  let lead = true, launched = false; // where a command may stand, as isCommandWord reads it, in one pass
+  for (const [k, n] of name.entries()) {
     seen.push(s);
-    s = { shellC: s.shellC || SHELL_C.has(n), cmd: s.cmd || n === 'cmd', herdr: s.herdr || n === 'herdr', rest: s.rest || RUNS_REST.has(n) };
+    const placed = lead || launched;
+    const bare = raw[k].includes('\\') ? cmdName(w[k]) : n; // bash drops the backslash of w\atch (a Windows path keeps n)
+    const runner = STRING_RUNNERS.has(n) || STRING_RUNNERS.has(bare), watch = n === 'watch' || bare === 'watch';
+    s = { shellC: s.shellC || SHELL_C.has(n), cmd: s.cmd || n === 'cmd', herdr: s.herdr || n === 'herdr', rest: s.rest || RUNS_REST.has(n),
+      string: s.string || (placed && runner), watch: s.watch || (placed && watch) };
+    const launches = runner || watch || RUNS_REST_SHELL.has(n) || (LAUNCHERS.has(n) && !SCRIPT_NAMERS.has(n));
+    launched ||= launches;
+    // raw: cmdName takes the ! off, so SHELL_KEYWORD never sees a lone one (#4823)
+    lead = /^[({`]$/.test(raw[k]) || (lead && (launches || raw[k] === '!' || SHELL_KEYWORD.has(n) || ASSIGNMENT.test(raw[k])));
   }
   return (i) => {
     if (piped) return true;
@@ -1028,6 +1046,8 @@ function runnerArg(raw, w, name, piped) {
     // 'code' (#4844): a shell's own command string, which runs for certain
     if (/^-(?:[a-z]*c|co|com|comm|comma|comman|command)$/.test(flag) && before.shellC) return 'code';
     if (/^\/\/?[ck]$/.test(flag) && before.cmd) return 'code';
+    // 'shell' (#5116): a string handed to a shell that no walk of the whole command reads
+    if ((STRING_FLAG.test(flag) && before.string) || (seen[i].string && ATTACHED_STRING.test(raw[i])) || seen[i].watch) return 'shell';
     if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return true; // " $ " is a backtick substitution (scanCommands)
     if (/^["']!/.test(raw[i]) && seen[i].herdr) return true;
     return seen[i].rest;
@@ -2907,7 +2927,8 @@ function envChangesSeat(seg) {
   const w = (seg.match(WORD) ?? []).map(unquote);
   let added = 0;
   for (let i = 0; i < w.length; i++) {
-    if (!/^(?:\S*[\\/])?env(?:\.exe)?$/i.test(w[i])) continue;
+    // #5116: a backtick glued before it opens a substitution (x=`env -i claude`)
+    if (!/^(?:\S*[\\/\x60])?env(?:\.exe)?$/i.test(w[i])) continue;
     let splits = 0;
     for (let j = i + 1; j < w.length; j++) {
       const x = w[j];
@@ -2929,6 +2950,7 @@ function envChangesSeat(seg) {
       if (/^--unset(?:=|$)/.test(x)) name = x.length > 7 ? x.slice(8) : w[++j] ?? '';
       else if (/^-[a-zA-Z0-9]*u/.test(x)) name = x.slice(x.indexOf('u') + 1) || (w[++j] ?? '');
       if (name !== null) {
+        if (name.endsWith('\x60')) name = name.slice(0, -1); // the backtick that closes the substitution
         if (!/^[A-Za-z_]\w*$/.test(name) || SEAT_VAR.test(name)) return true;
         continue;
       }
@@ -3319,7 +3341,7 @@ function applyWrite(vars, { key, value }) {
 // #4741: what the walk below does not follow by itself, because the command string is one word, unquoted, behind
 // another option, or glued from pieces: a shell's -c string, eval's and iex's arguments, what follows cmd /c or pwsh -c
 // (any prefix of -Command or -CommandWithArgs, and -cwa), and rg's --pre program. Each is judged like a command line
-const CODE_CARRIER = /sh|eval|iex|invoke-expression|cmd|\brg\b/i;
+const CODE_CARRIER = /sh|eval|iex|invoke-expression|cmd|\brg\b|\b(?:watch|script|flock)\b/i;
 const SHELL_PIECE = /\$?'([^']*)'|\$?"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])|([^'"\\$]+|[\s\S])/g;
 // a word as the shell hands it on: quotes gone, 's'"udo x" joined
 const shellValue = (w) => w.replace(SHELL_PIECE, (_m, single, double, escaped, plain) => single ?? double?.replace(/\\(["\\$`])/g, '$1') ?? escaped ?? plain);
@@ -3356,6 +3378,23 @@ function codeStrings(name, args, cut) {
   if (name === 'pwsh' || name === 'powershell') {
     const k = args.findIndex((x) => PS_COMMAND(shellValue(x)));
     return k < 0 ? [] : rest(k + 1);
+  }
+  // #5116: what watch runs through sh -c, and what script or flock -c hands a shell, quoted, escaped or neither
+  if (name === 'watch') {
+    let k = 0;
+    while (k < args.length) {
+      const x = shellValue(args[k]);
+      if (x === '--') return rest(k + 1);
+      if (!/^-./.test(x)) break;
+      k += WATCH_OPT_ARG.test(x) ? 2 : 1;
+    }
+    return rest(k);
+  }
+  if (STRING_RUNNERS.has(name)) {
+    return args.flatMap((x, k) => {
+      const m = STRING_OPTION.exec(shellValue(x));
+      return m ? [m[1] || shellValue(args[k + 1] ?? '')] : [];
+    });
   }
   if (name === 'rg') {
     return args.flatMap((x, k) => {
@@ -3515,13 +3554,17 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   let written = 0;
   const segments = [...raw.matchAll(flat ? SEGMENTS : SEGMENT)];
   const fed = raw.includes('|') || raw.includes('<<<') ? stdinFed(raw, segments) : () => false;
-  // asCode: a shell runs this string, not just may (a word after ssh or xargs may be data, as in xargs grep "env -i")
-  const followWith = (text, asCode = true) => {
+  // kind: as runnerArg answers. 'code' and 'shell' are strings a shell runs for certain; true is one it may run (a word
+  // after ssh or xargs may be data, as in xargs grep "env -i")
+  const followWith = (text, kind = 'code') => {
     // #4844: the seat-variable walk of env reads the words as typed, where a command string is one word
-    if (asCode && envCleared(stripMessages(text, true))) return SEAT_VARS_CHANGE;
-    const key = `${flat}\0${vars.get('VPS')}\0${text}`; // the reading and the deploy host change the verdict
+    if (kind === 'code' && envCleared(stripMessages(text, true))) return SEAT_VARS_CHANGE;
+    const key = `${flat}\0${kind === 'shell'}\0${vars.get('VPS')}\0${text}`; // the reading and the deploy host change the verdict
     if (walked.has(key)) return null;
     walked.add(key);
+    // #5116: nothing else reads what script, flock or watch hand a shell, so it gets the whole seat-variable rule
+    const changes = kind === 'shell' ? seatVarChangeOne(text, text, false) : null;
+    if (changes) return changes;
     return flat ? freshEnvOne(text, hosts, role, vars.get('VPS'), depth + 1, true, walked) : freshRead(text, hosts, role, vars.get('VPS'), depth + 1, walked);
   };
   for (const [k, segment] of segments.entries()) {
@@ -3550,7 +3593,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       while (written < writes.length && writes[written].at <= segment.index + tokens[i].index) applyWrite(vars, writes[written++]);
       const runs = /["']/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i);
       if (runs) {
-        const why = follow(u[i], runs === 'code');
+        const why = follow(u[i].slice(ATTACHED_STRING.exec(w[i])?.[0].length ?? 0), runs);
         if (why) return why;
       }
       if (/^[({`]$/.test(w[i])) { cmd = true; continue; }
@@ -3589,8 +3632,9 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       // its arguments end at the next ( ) { } or backtick, where another command word may start: each word is read once
       let end = i + 1;
       while (end < w.length && !/^[(){}`]$/.test(w[end])) end++;
+      const kind = name === 'watch' || STRING_RUNNERS.has(name) ? 'shell' : 'code';
       for (const code of codeStrings(name, w.slice(i + 1, end), cut)) {
-        const inner = follow(code);
+        const inner = follow(code, kind);
         if (inner) return inner;
       }
       cmd = false;
