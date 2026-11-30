@@ -1506,6 +1506,33 @@ test('a quoted or escaped redirect target is judged as the whole word', () => {
   assert.deepEqual(passed.slice(0, 40), [], `${passed.length} of ${WORD_TARGETS.length * WORD_FORMS.length + 3} allowed`);
 });
 
+// #5104: four levels deep, where the quoting needs the single-quote and the double-quote runs read together
+const WRAPS = {
+  idiom: (c: string) => `'${c.replaceAll("'", "'\\''")}'`, mixed: (c: string) => `'${c.replaceAll("'", `'"'"'`)}'`,
+  double: (c: string) => `"${c.replace(/[\\"$\x60]/g, '\\$&')}"`, ansi: (c: string) => `$'${c.replace(/[\\']/g, '\\$&')}'`,
+};
+const DEEP: (keyof typeof WRAPS)[][] = [['double', 'mixed', 'idiom'], ['double', 'mixed', 'mixed'], ['double', 'mixed', 'ansi']];
+test('a redirect target quoted four levels deep, single and double runs together, is judged as the whole word', () => {
+  const passed: string[] = [];
+  for (const p of ['.claude/settings.json', '.codex/hooks.json', 'opencode.json', '.agents/hooks.json']) {
+    for (const [a, b, c] of DEEP) {
+      const command = `bash -c ${WRAPS[a](`bash -lc ${WRAPS[b](`sh -c ${WRAPS[c](`echo x > "a b/../${p}"`)}`)}`)}`;
+      if (shell(command, 'builder')) passed.push(command);
+    }
+  }
+  assert.deepEqual(passed.slice(0, 10), [], `${passed.length} of ${4 * DEEP.length} allowed`);
+});
+
+test('a message or note that quotes such a redirect, allowed before, still passes', () => {
+  const note = 'echo x > "a b/../.claude/settings.json" and \'a b/../.claude/settings.json\' are refused';
+  const rows = ['git commit -m', 'cb log 1', 'cb done 1', 'gh pr comment 1 --body'].flatMap((head) => [WRAPS.double, WRAPS.mixed].map((wrap) => `${head} ${wrap(note)}`));
+  rows.push(...['cb log 1', 'cb done 1', 'gh pr comment 1 --body'].map((head) => `${head} ${WRAPS.idiom(note)}`));
+  // an escaped blank in the quoted text, the whole message inside bash -c
+  const escaped = 'echo x > a\\ b/../.claude/settings.json and \'a b/../.claude/settings.json\' are refused';
+  rows.push(...['cb log 1', 'cb done 1', 'gh pr comment 1 --body'].map((head) => `bash -c ${WRAPS.mixed(`${head} ${WRAPS.double(escaped)}`)}`));
+  assert.deepEqual(rows.filter((c) => !shell(c, 'builder')), []);
+});
+
 test('a read with an arrow in quoted text, and a redirect to an ordinary quoted file, pass', () => {
   const blocked: string[] = [];
   for (const role of ['builder', 'lead']) {

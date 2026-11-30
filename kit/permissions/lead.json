@@ -125,6 +125,8 @@
       "Edit(~/.claude/settings*.json)",
       "Edit(//**/.claude/settings*.json)",
       "Edit(~/.claude-board/**)",
+      "Edit(//**/.git)",
+      "Edit(//**/.git/**)",
       "Edit(//**/.pi/**)",
       "Edit(//**/.codex/hooks.json)",
       "Edit(//**/.codex/*.toml)",
