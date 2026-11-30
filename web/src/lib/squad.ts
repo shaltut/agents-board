@@ -1,7 +1,9 @@
 // The project settings page's pure parts (#4332): plain-word names, the form's checks (the same limits as cb.squad_set,
 // so a refusal is caught before the save), the edits the form makes to a squad document, history sentences, seat lines,
-// the role text counter and which server messages a person may see. Only pure imports: these checks also run in node.
-import { MAC_CAP } from '../../../cli/squad-limits.ts'
+// the role text counter and which server messages a person may see. No imports: these checks also run in node.
+
+// Docker builds only web/. test/settings-web.test.ts pins this value to cli/squad-limits.ts.
+export const MAC_CAP = 12
 
 export const ROLES = ['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator'] as const
 export type Role = (typeof ROLES)[number]
