@@ -11,6 +11,7 @@ import { serveBridge, openBridge } from '../cli/bridge.ts';
 import { call } from '../cli/board.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { connect } from '../server/db.ts';
+import { clusterPassword } from '../db/pg-auth.ts';
 
 // Windows and Linux route all of 127/8 to loopback; macOS binds only 127.0.0.1 unless an alias is added
 const noAlias = await new Promise<string | false>((r) => { const s = net.createServer(); s.once('error', () => r('127.0.0.2 is not bound here (macOS: sudo ifconfig lo0 alias 127.0.0.2)')); s.listen(0, '127.0.0.2', () => s.close(() => r(false))); });
@@ -192,8 +193,16 @@ function proxy(port: number, onData?: (chunk: Buffer, client: net.Socket) => boo
   return new Promise<net.Server>((r, j) => { server.once('error', j); server.listen(port, '127.0.0.2', () => r(server)); });
 }
 const freePort = () => new Promise<number>((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as net.AddressInfo).port; s.close(() => r(p)); }); });
-function cbAsync(args: string[], port: number) {
-  const p = spawn(process.execPath, ['cli/cb.ts', ...args], { env: { ...process.env, CB_DATABASE_URL: remote(port), CB_ACTOR: 'W1@test', HERDR_PANE_ID: '' } });
+// #4946: 127.0.0.2 stands in for a remote board, so localAuth never offers a private cluster's password to it by
+// itself. Only the children that connect through this test's proxy get the password in their own env (never in
+// test/helpers.ts or this process's env, never in the URL, never printed); localAuth still limits PGPASSWORD on 127/8
+// to SCRAM only.
+function proxyEnv(port: number, withPassword = true, extra: Record<string, string> = {}) {
+  const pw = withPassword ? clusterPassword(Number(target.port)) : undefined;
+  return { ...process.env, CB_DATABASE_URL: remote(port), CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...(pw ? { PGPASSWORD: pw } : {}), ...extra };
+}
+function cbAsync(args: string[], port: number, withPassword = true) {
+  const p = spawn(process.execPath, ['cli/cb.ts', ...args], { env: proxyEnv(port, withPassword) });
   let out = '', errs = '';
   p.stdout.on('data', (d) => out += d); p.stderr.on('data', (d) => errs += d);
   return new Promise<{ code: number | null; out: string; err: string }>((r) => p.on('close', (code) => r({ code, out: out.trim(), err: errs.trim() })));
@@ -204,14 +213,30 @@ const remote = (port: number) => { const u = new URL(TEST_URL); u.hostname = '12
 test('a statement asked while nothing listens waits until the board is back, on a real connection', { skip: noAlias }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const port = await freePort();
-  const db = connect(remote(port), { max: 1 }); clients.push(db);
+  const js = `Promise.all([import(${JSON.stringify(new URL('../server/db.ts', import.meta.url).href)}), import(${JSON.stringify(new URL('../cli/connect-retry.ts', import.meta.url).href)})])
+    .then(async ([db, r]) => {
+      const c = db.connect(process.env.CB_DATABASE_URL, { max: 1 });
+      console.log('ready');
+      try {
+        const [row] = await r.withConnectRetry(c)\`select cb.task_add(project => 'demo', title => 'Back soon', actor => 'W1@test') as id\`;
+        console.log('id:' + row.id);
+      } finally { await c.end(); }
+    })`;
+  const p = spawn(process.execPath, ['-e', js], { env: proxyEnv(port) });
+  let out = '', errs = '';
+  p.stderr.on('data', (d) => errs += d);
+  const done = new Promise<number | null>((r) => p.on('close', r));
+  const ready = new Promise<void>((r, j) => {
+    p.stdout.on('data', (d) => { out += d; if (/^ready$/m.test(out)) r(); });
+    p.on('close', (code) => { if (!/^ready$/m.test(out)) j(new Error(`child exited ${code} before ready: ${errs}`)); });
+  });
+  await ready;
   const t0 = Date.now();
-  const asked = withConnectRetry(db)`select cb.task_add(project => 'demo', title => 'Back soon', actor => 'W1@test') as id`;
   await new Promise((r) => setTimeout(r, 1200)); // refused until now
   const server = await proxy(port);
   try {
-    const [row] = await asked;
-    assert.equal(row.id, 1);
+    assert.equal(await done, 0, errs);
+    assert.match(out, /^id:1$/m, errs);
     assert.ok(Date.now() - t0 >= 1200);
     assert.equal((await sql`select count(*)::int as n from cb.tasks`)[0].n, 1);
   } finally { server.close(); }
@@ -219,7 +244,7 @@ test('a statement asked while nothing listens waits until the board is back, on 
 
 test('cb says it tried and that the call never reached a board that stays away', { skip: noAlias }, async () => {
   const port = await freePort(); // nothing ever listens
-  const r = await cbAsync(['add', 'demo', 'Never sent'], port);
+  const r = await cbAsync(['add', 'demo', 'Never sent'], port, false);
   assert.equal(r.code, 3, r.out); // #4450: did not run has its own exit code, so a script need not parse the words
   assert.match(r.err, /board unreachable at 127\.0\.0\.2 \(ECONNREFUSED, tried \d+ times over \d+ s\): the call that failed never reached it, so this command did not run/);
   assert.match(r.err, /keep working/);
@@ -282,16 +307,21 @@ test('cb exits 1, never 3, when an earlier step of the command reached the board
   const port = await freePort();
   const socks = new Set<net.Socket>();
   const server = await proxy(port, (_d, c) => { socks.add(c); return false; });
-  const p = spawn(process.execPath, ['cli/cb.ts', 'run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo', '--wait'],
-    { env: { ...process.env, CB_DATABASE_URL: remote(port), CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', CLAUDE_CODE_MESSAGING_SOCKET: '' } });
-  let out = '', errs = '';
-  p.stderr.on('data', (d) => errs += d);
-  const queued = new Promise<void>((r) => p.stdout.on('data', (d) => { out += d; if (/queued/.test(out)) r(); }));
-  const code = new Promise<number | null>((r) => p.on('close', r));
-  await queued; // job_add answered; the first poll follows at once, then cb sleeps 3 s before the next
-  await new Promise((r) => setTimeout(r, 1000));
-  server.close(); for (const s of socks) s.destroy(); // the board goes away: the next poll's connect is refused
-  assert.equal(await code, 1, errs);
-  assert.match(errs, /board unreachable at 127\.0\.0\.2 \(ECONNREFUSED, tried \d+ times over \d+ s\): the call that failed never reached it, but an earlier step of this command did and may have saved your change: check with cb jobs/);
-  assert.equal((await sql`select count(*)::int as n from cb.jobs`)[0].n, 1);
+  try {
+    const p = spawn(process.execPath, ['cli/cb.ts', 'run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo', '--wait'],
+      { env: proxyEnv(port, true, { CLAUDE_CODE_MESSAGING_SOCKET: '' }) });
+    let out = '', errs = '';
+    p.stderr.on('data', (d) => errs += d);
+    const code = new Promise<number | null>((r) => p.on('close', r));
+    const queued = new Promise<void>((r, j) => {
+      p.stdout.on('data', (d) => { out += d; if (/queued/.test(out)) r(); });
+      p.on('close', (c) => { if (!/queued/.test(out)) j(new Error(`cb run exited ${c} before queued: ${errs}`)); });
+    });
+    await queued; // job_add answered; the first poll follows at once, then cb sleeps 3 s before the next
+    await new Promise((r) => setTimeout(r, 1000));
+    server.close(); for (const s of socks) s.destroy(); // the board goes away: the next poll's connect is refused
+    assert.equal(await code, 1, errs);
+    assert.match(errs, /board unreachable at 127\.0\.0\.2 \(ECONNREFUSED, tried \d+ times over \d+ s\): the call that failed never reached it, but an earlier step of this command did and may have saved your change: check with cb jobs/);
+    assert.equal((await sql`select count(*)::int as n from cb.jobs`)[0].n, 1);
+  } finally { server.close(); for (const s of socks) s.destroy(); }
 });

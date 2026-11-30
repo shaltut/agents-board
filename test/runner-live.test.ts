@@ -3,7 +3,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { runCb } from './cb-run.ts';
 import { help } from '../cli/help.ts';
