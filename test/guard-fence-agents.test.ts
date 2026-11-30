@@ -199,8 +199,42 @@ const CODE_WRITES = [
   // judged as python3 -c is today, whose write words reach further than a statement's
   `python.exe -c "json.dump({}, open(sys.argv[1], mode))" .codex/hooks.json`,
   `"/opt/py 3/bin/python3.13" -c "json.dump({}, handle)" opencode.json`,
+  // PR 302 review: a quoted interpreter with no folder
+  `& 'node' -e "1; require('fs').writeFileSync('.claude/settings.json','x')"`,
+  `& "python" -c "x=1; open('opencode.json','w')"`,
+  `'python3' -c 'a = 1; import os; os.remove(".codex/hooks.json")'`,
+  // a bracket inside a string or a comment ends no statement and opens none
+  "python3 - <<'EOF'\nwith open(')'[:0] +\n  '.claude/settings.json', 'w') as f:\n    f.write('x')\nEOF",
+  `python -c "x = ']'; open('.codex/hooks.json' if x else '', 'w')"`,
+  "python3 - <<'EOF'\nimport os\nos.remove(  # why )\n  '.codex/hooks.json')\nEOF",
+  "node <<'JS'\nrequire('fs').writeFileSync(/\\)/.source +\n  '.claude/settings.json', '{}')\nJS",
+  "python3 - <<'EOF'\nopen('''a )''' and\n  'opencode.json', 'w')\nEOF",
+  `python -c "print(\\")\\"); open('opencode.json','w')"`,
+  // more writers
+  `python3 -c "from shutil import rmtree; rmtree('.codex')"`,
+  `python -c "from os import remove; remove('.codex/hooks.json')"`,
+  `python -c "from shutil import copyfile; copyfile('x', '.codex/hooks.json')"`,
+  `python -c "__import__('os').remove('.codex/hooks.json')"`,
+  `python -c "from pathlib import Path; Path('.codex/hooks.json').open('w').write('{}')"`,
+  `python -c "import pathlib; p = pathlib.Path('opencode.json'); p.open(mode='a')"`,
+  `deno eval "const a = 1; Deno.writeTextFileSync('opencode.json','{}')"`,
+  `deno eval "const a = 1; await Deno.remove('.codex/hooks.json')"`,
+  `bun -e "const a = 1; await Bun.write('opencode.json','{}')"`,
+  `ruby -e "a = 1; IO.write('.codex/hooks.json','{}')"`,
+  `node -e "const fs = require('fs'); fs.createWriteStream('.claude/settings.json')"`,
+  `node -e "const f = 'opencode.json'; require('fs').createWriteStream(f)"`,
+  `deno eval "const f = 'opencode.json'; await Deno.writeTextFile(f, '{}')"`,
+  `python -c "from os import remove; f = '.codex/hooks.json'; remove(f)"`,
 ];
 const CODE_FINE = [
+  // PR 302 review: a bracket inside a string or a comment keeps later statements apart
+  "python3 - <<'EOF'\ns = 'x'\ns = s.replace('a (', 'b')\nprint('.claude/settings.json stays')\nopen('notes.md', 'w').write(s)\nEOF",
+  "python3 - <<'EOF'\n# see (the docs\nprint('.claude/settings.json')\nopen('notes.md', 'w').write('x')\nEOF",
+  "node <<'JS'\n// a [ left open\nconst a = 'x'.replace(/'/g, '(')\nconsole.log('.claude/settings.json')\nrequire('fs').writeFileSync('/tmp/o', a)\nJS",
+  "python3 - <<'EOF'\n\"\"\"\ndocs ( here\n\"\"\"\nprint('opencode.json')\nopen('/tmp/o', 'w').write('x')\nEOF",
+  `python -c "print(\\"(\\"); print('opencode.json'); open('/tmp/o','w')"`,
+  `python -c "from pathlib import Path; print(Path('.codex/hooks.json').open().read())"`,
+  `deno eval "const a = 1; console.log(await Deno.readTextFile('opencode.json'))"`,
   // a name that holds a fence path and is read, or written elsewhere as data; another name written
   `python -c "p = '.codex/hooks.json'; d = open(p).read(); open('/tmp/o', 'w').write(d)"`,
   `python -c "p = 'opencode.json'; open('/tmp/o', 'w').write(p)"`,
@@ -246,13 +280,31 @@ test('#5086: an inline script that writes a fenced path is refused however its c
   }
 });
 
+// PR 302 review: a git config file too
+test('#5086: an inline script that writes a git config file is refused; reads stay open', () => {
+  for (const c of [`python.exe -c "open('.git/config','w')"`, `python -c "import os; open('.git/config','w')"`,
+    `& 'node' -e "const fs = require('fs'); fs.appendFileSync('.git/config', 'x')"`, `/usr/bin/python3.12 -c "open('/home/u/.gitconfig','a')"`,
+    `python -c "p = '.git/config'; open(p, 'w')"`, "python3 - <<'EOF'\nimport os\nos.remove('.git/config')\nEOF"]) {
+    assert.match(String(evaluate({ tool: 'shell', command: c, role: 'builder' }).reason), /git config file/, `must block: ${c}`);
+  }
+  for (const c of [`python -c "import os; print(open('.git/config').read())"`, `git config --get user.name; python -c "a = 1; print(a)"`,
+    `python -c "d = open('.git/config').read(); open('/tmp/o','w').write(d)"`, 'cat .git/config']) {
+    const v = evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.equal(v.allow, true, `must allow: ${c} (${v.reason})`);
+  }
+});
+
 test('#5086: long inline scripts are judged in time', () => {
   const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
   for (const c of ['python -c "' + kb('a; ') + '" .codex/x', 'python -c "' + kb('\\"') + ' .codex/x', 'python "' + kb('\\" ') + '.codex/x', kb('python <<A\n') + '.codex/x', kb("node 'a;' ") + '.codex/x',
     'bash -c "' + kb("python -c 'a;' ") + '" .codex/x', kb('python ') + '.codex/x', 'python -c \'' + kb(';') + ' .codex/x', kb('python <<A ') + '\n' + kb('x\n') + '.codex/x', kb('\\') + 'python .codex/x',
     '"' + kb('/python') + 'x" -c "a" .codex/x', '"/python' + '1'.repeat(100000) + 'x" -c "a" .codex/x', kb('"/usr/bin/python" ') + 'json.dump( .codex/x', 'json.dump( ' + kb('"a b" ') + '.codex/x',
     kb('/usr/bin/python3.1 -c "a(;)" ; ') + '.codex/x', 'python -c "' + Array.from({ length: 4000 }, (_, i) => `n${i} = '.codex/x'; `).join('') + kb('open(n1,1); ') + '"',
-    'python -c "n = \'.codex/x\'; open(' + ' '.repeat(100000) + 'x"', 'python -c "n = \'.codex/x\'; ' + kb('os.replace(a, ') + '"', 'python -c "' + 'a'.repeat(100000) + ' = \'.codex/x\'"']) {
+    'python -c "n = \'.codex/x\'; open(' + ' '.repeat(100000) + 'x"', 'python -c "n = \'.codex/x\'; ' + kb('os.replace(a, ') + '"', 'python -c "' + 'a'.repeat(100000) + ' = \'.codex/x\'"',
+    ...["'", "\\'", "'''", '# (', '//', ' /', '(/', '(/[', '\x60', '\\', "'\\", '\n#', '\n"""'].map((s) => 'python -c "' + kb(s) + ' .codex/x"'),
+    ...["'", "'''x\n", '"\\\n', '/[\n', '(/'].map((s) => "python3 - <<'EOF'\n" + kb(s) + '\nopen(".git/config")\nEOF'),
+    'python -c "' + ' '.repeat(100000) + kb('/ ') + ' .codex/x"', 'python -c "n = \'.codex/x\'; ' + kb('remove(') + '"',
+    ...["open('open(' ", "open(''", "open('" + 'a'.repeat(78) + "' ", 'open(a(), ', '.open(', "open('open(" ].map((s) => 'python -c "p = 1\n' + kb(s) + ' .codex/x"')]) {
     const t = process.hrtime.bigint();
     evaluate({ tool: 'shell', command: c, role: 'builder' });
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));

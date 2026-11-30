@@ -1405,17 +1405,29 @@ const GIT_CONFIG_FILE = /(?:^|[\s"'=:(\\/~<>])(?:\.git[\\/]+(?:(?:worktrees|modu
 const GIT_CONFIG_WRITE = 'a write to a git config file (.git/config, ~/.gitconfig and the like) can add an alias or include that renames a git subcommand past the commit, push and merge rules: change a setting with git config (never alias.* or include.*); one that needs the file itself: cb ask';
 // per segment, like the fence: the segment names a git config file and redirects into it or has a writer (not git: git
 // config's own writes are gitHides'); the joined text is judged as well as the raw lines (rawAndJoined)
-function gitConfigFileWrite(raw) { return rawAndJoined(gitConfigFileWriteOne)(raw); }
-function gitConfigFileWriteOne(command) {
-  // (config with quote pairs or backslashes inside, as unhide reads it; one cheap test, not an unhide pass per command)
-  if (!/c\W*o\W*n\W*f\W*i\W*g/i.test(command)) return null;
+// #5086: and an inline script's statements, as the fence reads them
+function gitConfigFileWrite(raw) {
+  const why = rawAndJoined(gitConfigFileWriteOne)(raw);
+  if (why || !GIT_CONFIG_HINT.test(raw)) return why;
+  const marked = codeMarked(raw);
+  return marked ? gitConfigFileWriteOne(marked, true) : null;
+}
+// (config with quote pairs or backslashes inside, as unhide reads it; one cheap test, not an unhide pass per command)
+const GIT_CONFIG_HINT = /c\W*o\W*n\W*f\W*i\W*g/i;
+function gitConfigFileWriteOne(command, statements = false) {
+  if (!GIT_CONFIG_HINT.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '> ').replace(BOTH_TO, '> ');
   // the fence's spellings of a path: quote pairs and a backslash inside a word, ./ and seg/../ folded (.git/con""fig)
   const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f));
+  const judge = statements ? statementJudge(named) : null;
   for (const seg of text.match(SEGMENTS) ?? []) {
+    if (judge) {
+      if (seg.startsWith(CODE_MARK) && judge(seg)) return GIT_CONFIG_WRITE;
+      continue;
+    }
     if (!named(seg)) continue;
     for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (named(` ${m[1] ?? ''}`)) return GIT_CONFIG_WRITE;
-    if (FENCE_WRITER.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg))) return GIT_CONFIG_WRITE;
+    if (FENCE_WRITER.test(seg) || IN_PLACE.test(seg) || (WRITE_CALL.test(seg) && (INTERPRETER.test(seg) || runsInterpreter(seg)))) return GIT_CONFIG_WRITE;
   }
   return null;
 }
@@ -3273,17 +3285,69 @@ const fenceReadings = (t) => {
 // Statement by statement: one that reads a fenced file and another that writes elsewhere stay apart
 const CODE_RUNNER = /(?<![\w.-])(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl)(?:\.exe)?(?![\w.\\/-])/i;
 const CODE_HEREDOC = /(?<!<)<<(?!<)-?[ \t]*["']?(\w+)/;
-// a quoted word that is the interpreter itself, with its folder ("C:/Program Files/.../python.exe" -c)
-const QUOTED_RUNNER = /^[^\n;&|]*[\\/](?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl)(?:\.exe)?$/i;
-// statements end at ; and at line ends outside ( ) and [ ]; & and | are the code's operators, not the shell's
+// a quoted word that is the interpreter itself, with or without its folder (& 'node', "C:/Program Files/.../python.exe")
+const QUOTED_RUNNER = /^(?:[^\n;&|]*[\\/])?(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl)(?:\.exe)?$/i;
+// statements end at ; and at line ends outside ( ) and [ ]; & and | are the code's operators, not the shell's. What a
+// string, a comment or a / / literal holds is text: nothing there counts or ends a statement
 const CODE_MARK = '\x01'; // no command line holds it: what starts with it in the further reading is one statement of code
+const CODE_MARKS = /\\[\x22\x27]|[\x22\x27\x60#\/()[\];&|\n]/g;
+// each kind of text from its opening to its close; \" and \' are the quotes of code held in a shell's double quotes
+const TEXT_AT = {
+  '\x22': /\x22(?:\\[\s\S]|[^\x22\\\n])*\x22/y,
+  '\x27': /\x27(?:\\[\s\S]|[^\x27\\\n])*\x27/y,
+  '\\\x22': /\\\x22(?:(?!\\\x22)[^\n])*\\\x22/y,
+  '\\\x27': /\\\x27(?:(?!\\\x27)[^\n])*\\\x27/y,
+  '\x60': /\x60(?:\\[\s\S]|[^\x60\\])*\x60/y,
+  '/': /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^\/\\\n[])+\//y,
+};
+const STATEMENT_END = /[;\n]/g;
+// the end of the string, comment or / / literal that opens at i, else i. unclosed: how far each kind need not be tried
+// again, which keeps the pass linear
+function pastText(code, i, c, unclosed) {
+  const slash = c === '/';
+  if (slash || c === '#') {
+    let j = i - 1;
+    while (j >= 0 && (code[j] === ' ' || code[j] === '\t')) j--;
+    const before = j < 0 ? '\n' : code[j];
+    if (!slash || (code[i + 1] === '/' && '\n;{}'.includes(before))) {
+      STATEMENT_END.lastIndex = i;
+      return STATEMENT_END.exec(code)?.index ?? code.length;
+    }
+    // after a value, / divides
+    if (!'(,=:[!&|?{};\n'.includes(before) || code[i + 1] === '/' || code[i + 1] === '*') return i;
+  }
+  const kind = !slash && code.startsWith(c + c + c, i) ? c + c + c : c;
+  if (i < unclosed[kind]) return i;
+  let end = -1;
+  if (kind.length === 3) {
+    const at = code.indexOf(kind, i + 3);
+    if (at >= 0) end = at + 3;
+  } else {
+    const re = TEXT_AT[kind];
+    re.lastIndex = i;
+    if (re.test(code)) end = re.lastIndex;
+  }
+  if (end >= 0) return end;
+  const nl = kind.length === 3 || kind === '\x60' ? -1 : code.indexOf('\n', i);
+  unclosed[kind] = nl < 0 ? Infinity : nl;
+  return i;
+}
 function codeStatements(code) {
-  let depth = 0;
-  return `\n${CODE_MARK} ` + code.replace(/[()[\];&|\n]/g, (c) => {
-    if (c === '(' || c === '[') { depth++; return c; }
-    if (c === ')' || c === ']') { if (depth) depth--; return c; }
-    return depth || c === '&' || c === '|' ? ' ' : `\n${CODE_MARK} `;
-  });
+  const marks = new RegExp(CODE_MARKS), unclosed = {};
+  let depth = 0, out = `\n${CODE_MARK} `, done = 0;
+  const put = (from, to, text) => { out += code.slice(done, from) + text; done = to; };
+  for (let m; (m = marks.exec(code));) {
+    const c = m[0], i = m.index;
+    if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') { if (depth) depth--; }
+    else if (c === ';' || c === '\n') put(i, i + 1, depth ? ' ' : `\n${CODE_MARK} `);
+    else if (c === '&' || c === '|') put(i, i + 1, ' ');
+    else {
+      const end = pastText(code, i, c, unclosed);
+      if (end > i) { put(i, end, code.slice(i, end).replace(/[;&|\n]/g, ' ')); marks.lastIndex = end; }
+    }
+  }
+  return out + code.slice(done);
 }
 // a statement writes when it calls something that writes files: narrower than WRITE_CALL, as a statement that only
 // prints or reshapes text (dumps, replace, append) is on its own here
@@ -3291,7 +3355,16 @@ const FS_CALL = String.raw`(?:writeFile|appendFile|unlink|rm|rename|copyFile|cp|
 const CODE_WRITE = new RegExp([
   String.raw`(?<!\w)os\.(?:remove|unlink|rmdir|removedirs|rename|renames|replace|truncate|chmod|chown|mkdir|makedirs|symlink|link)(?!\w)`,
   String.raw`(?<!\w)shutil\.(?:rmtree|move|copy\w{0,8})(?!\w)`,
-  String.raw`(?<!\w)open\s*\([^)]{0,300}?,\s*(?:mode\s*=\s*)?[\x22\x27][rbt]{0,2}[wax+]`,
+  String.raw`(?<!\w)open\s*\([^)]{0,300}?,\s*(?:mode\s*=\s*)?\\?[\x22\x27][rbt]{0,2}[wax+]`,
+  // the same past a ) that a string or one call inside the first argument holds
+  String.raw`(?<!\w)open\s*\((?:[^()\x22\x27]|\x22[^\x22\n]{0,80}\x22|\x27[^\x27\n]{0,80}\x27|\([^()]{0,100}\)){0,300}?,\s*(?:mode\s*=\s*)?\\?[\x22\x27][rbt]{0,2}[wax+]`,
+  String.raw`\.open\s*\(\s*(?:mode\s*=\s*)?\\?[\x22\x27][rbt]{0,2}[wax+]`,
+  // imported by name, or off __import__
+  String.raw`(?<![\w.])(?:rmtree|rmdir|removedirs|remove|rename|renames|move|copy|copy2|copyfile|copytree)\s*\(`,
+  String.raw`(?<!\w)__import__\s*\([^()]{0,40}\)\s*\.\s*(?:remove|unlink|rmdir|rename|renames|replace|rmtree|move|copy\w{0,8}|truncate|chmod|mkdir|makedirs|symlink|link)\s*\(`,
+  String.raw`(?<!\w)Deno\s*\.\s*(?:writeTextFile|writeFile|remove|rename|truncate|mkdir|chmod|chown|copyFile|symlink|link|create)(?:Sync)?\s*\(`,
+  String.raw`(?<!\w)(?:Bun\.write|createWriteStream)\s*\(`,
+  String.raw`(?<!\w)IO\.(?:write|binwrite)(?!\w)`,
   String.raw`\.(?:write_text|write_bytes|unlink|rmdir|rmtree|touch|symlink_to|hardlink_to|rename)\s*\(`,
   String.raw`(?<!\w)${FS_CALL}Sync\s*\(`,
   String.raw`(?:(?<!\w)fs|fs(?:\/promises)?[\x22\x27]\))(?:\.promises)?\.${FS_CALL}\s*\(`,
@@ -3307,11 +3380,25 @@ const writtenThrough = (names) => {
   const name = String.raw`\$?(?:${[...names].join('|')})(?!\w)`;
   return new RegExp([
     String.raw`(?<!\w)open[ \t]*\([ \t]*${name}[ \t]*,[ \t]*(?:mode[ \t]*=[ \t]*)?[\x22\x27][rbt]{0,2}[wax+]`,
-    String.raw`(?<!\w)(?:unlink|os\.(?:remove|unlink|rmdir|removedirs|truncate|chmod|chown|mkdir|makedirs|rename|renames|replace)|shutil\.rmtree|${FS_CALL}Sync|fs(?:\.promises)?\.${FS_CALL}|File\.(?:delete|write|unlink|rename)|FileUtils\.\w+)[ \t]*[( ][ \t]*${name}`,
+    String.raw`(?<!\w)(?:unlink|rmtree|remove|createWriteStream|Bun\.write|IO\.(?:write|binwrite)|Deno\.(?:writeTextFile|writeFile|remove|rename|truncate|mkdir|chmod|chown|create)(?:Sync)?|os\.(?:remove|unlink|rmdir|removedirs|truncate|chmod|chown|mkdir|makedirs|rename|renames|replace)|shutil\.rmtree|${FS_CALL}Sync|fs(?:\.promises)?\.${FS_CALL}|File\.(?:delete|write|unlink|rename)|FileUtils\.\w+)[ \t]*[( ][ \t]*${name}`,
+    String.raw`(?<![\w.])${name}[ \t]*\.[ \t]*open[ \t]*\([ \t]*(?:mode[ \t]*=[ \t]*)?[\x22\x27][rbt]{0,2}[wax+]`,
     String.raw`(?<!\w)(?:os\.(?:replace|renames?|symlink|link)|shutil\.(?:copy\w{0,8}|move)|(?:fs(?:\.promises)?\.)?(?:rename|copyFile|cp|symlink|link)Sync|fs(?:\.promises)?\.(?:rename|copyFile|cp|symlink|link)|File\.rename)[ \t]*\([^()]{0,200},[ \t]*${name}`,
     String.raw`(?<![\w.])(?:(?:pathlib\.)?Path\([ \t]*)?${name}[ \t]*\)?[ \t]*\.[ \t]*(?:write_text|write_bytes|unlink|rmdir|rmtree|touch|symlink_to|hardlink_to|rename)[ \t]*\(`,
   ].join('|'));
 };
+// judges code statements in turn: one that names such a path (or follows a cd into its folder) and writes, or writes
+// through a name an earlier one set to it
+function statementJudge(namesPath) {
+  let through = null;
+  const held = new Set();
+  return (seg, inside = false) => {
+    const named = inside || namesPath(seg);
+    if ((named && CODE_WRITE.test(seg)) || through?.test(seg)) return true;
+    const kept = named && held.size < HELD_NAMES && KEPT_PATH.exec(seg);
+    if (kept && !held.has(kept[1])) through = writtenThrough(held.add(kept[1]));
+    return false;
+  };
+}
 function codeHeredocs(text) {
   if (!text.includes('<<')) return text;
   const lines = text.split('\n'), out = [];
@@ -3357,10 +3444,15 @@ function joinCode(text, depth = 0) {
   }
   return done ? out + text.slice(done) : text;
 }
-function codeRead(raw) {
-  if (!RAW_HINT.test(raw) || !CODE_RUNNER.test(raw)) return null;
+// the command with its inline scripts' statements marked, or null where it holds none
+function codeMarked(raw) {
+  if (!CODE_RUNNER.test(raw)) return null;
   const joined = joinCode(codeHeredocs(raw));
-  return joined === raw ? null : fenceWriteOne(joined, true);
+  return joined === raw ? null : joined;
+}
+function codeRead(raw) {
+  const marked = RAW_HINT.test(raw) ? codeMarked(raw) : null;
+  return marked ? fenceWriteOne(marked, true) : null;
 }
 const fenceRead = rawAndJoined(fenceReadings);
 const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw);
@@ -3415,14 +3507,11 @@ function fenceWriteOne(command, statements = false) {
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
-  let inFence = false, through = null;
-  const printed = lonePrint(command), held = new Set();
+  let inFence = false;
+  const printed = lonePrint(command), judge = statements ? statementJudge(fencePath) : null;
   for (const seg of text.match(SEGMENTS) ?? []) {
-    if (statements && seg.startsWith(CODE_MARK)) {
-      const fenced = inFence || fencePath(seg);
-      if ((fenced && CODE_WRITE.test(seg)) || through?.test(seg)) return FENCE;
-      const kept = fenced && held.size < HELD_NAMES && KEPT_PATH.exec(seg);
-      if (kept && !held.has(kept[1])) through = writtenThrough(held.add(kept[1]));
+    if (judge && seg.startsWith(CODE_MARK)) {
+      if (judge(seg, inFence)) return FENCE;
       continue;
     }
     // #4590: a cd's own redirect is opened by the shell before cd runs, so it is judged by its own target, never skipped
