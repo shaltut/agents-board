@@ -9,12 +9,20 @@ test('#5124: a writing cmdlet fed a fenced path through the pipe is refused; rea
   const F = '.claude/settings.json';
   const refused = [
     `gi ${F} | Remove-Item`, `Get-Item ${F} | Remove-Item -Force`, `'${F}' | Set-Content -Value x`, `ls ${F} | rm`,
-    `gi ${F} | Move-Item -Destination x`, `gi ${F} | Clear-Content`, `gi ${F} | Out-File x`, `gi ${F} | Copy-Item -Destination x`,
+    `gi ${F} | Move-Item -Destination x`, `gi ${F} | Clear-Content`,
     `gi ${F} | Select-Object | Remove-Item`, `gi ${F} | % { rm $_ }`, `gi ${F} | ForEach-Object { Remove-Item $_.FullName }`,
+    // PR 320 check: after a ; in the block, a module-qualified name, a call through gcm, and the sp and rp aliases
+    `gi ${F} | % { $n = 1; rm $_ }`, `gi ${F} | ForEach-Object { $n = 1; Remove-Item $_.FullName; $m = 2 }`, `gi ${F} | Microsoft.PowerShell.Management\\Remove-Item`,
+    `gi ${F} | & (gcm rm)`, `gi ${F} | & (Get-Command Remove-Item)`, `gi ${F} | sp -Name IsReadOnly -Value $true`, `gi ${F} | Set-ItemProperty -Name Attributes -Value 0`,
+    `gi ${F} | Move-Item -Destination x`, `gi ${F} | Rename-Item -NewName x`, `'${F}' | Set-Content -Value x -Encoding utf8`, `gi ${F} | Remove-Item -Force`,
     `gci .claude | Rename-Item -NewName x`, `gi ${F} | & Remove-Item`, `dir ${F} | Add-Content -Value x`, `gi ${F} | Remove-Item.exe`,
   ];
   const allowed = [
     `gi ${F} | Get-Content`, `ls ${F} | Select Name`, `ls .claude | Select-String rm`, `ls .claude | grep rm`, `gi ${F} | Format-List`,
+    // the writer names its own path: what comes down the pipe is read, or becomes its value
+    `Get-Content ${F} | Set-Content out.txt`, `gi ${F} | Out-File list.txt`, `gi ${F} | Copy-Item -Destination backup.json`, `gi ${F} | Out-File -FilePath list.txt`,
+    `gi ${F} | Set-Content -Path out.txt`, `gi ${F} | Add-Content -LiteralPath log.txt`, `gi ${F} | Remove-Item -Path dist -Recurse`, `gi ${F} | Remove-Item dist`,
+    `gi ${F} | % { $n = 1; Set-Content out.txt $_ }`, `gi ${F} | Copy-Item dest.json`,
     'gi README.md | Remove-Item', "'a' | Set-Content x.txt", 'ls dist | rm', 'gi src/x.ts | Move-Item -Destination y',
   ];
   for (const role of ['builder', 'lead']) {
