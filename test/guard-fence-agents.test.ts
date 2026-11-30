@@ -253,7 +253,7 @@ test('no seat writes the files that give an OpenCode TUI its plugins', () => {
     'echo {} > tui.json.example',
     'echo $XDG_CONFIG_HOME',
     'XDG_CONFIG_HOME=/tmp/x node --test test/a.test.ts',
-    'echo x > .opencode/command/note.md',
+    'echo x > .opencode/skill/note.md',
     'echo {} > config.json',
     'echo {} > src/config.json',
     'cat /etc/opencode/opencode.json',
@@ -272,7 +272,33 @@ test('no seat writes the files that give an OpenCode TUI its plugins', () => {
     '/cfg/opencode/cli.jsonc', String.raw`C:\Users\u\.config\opencode\cli.json`, '/home/u/.claude-board/opencode2-seats/k1/opencode/cli.json']) {
     assert.ok(editFence(p), `editFence ${p}`);
   }
-  for (const p of ['cli.json', 'src/cli.json', 'src/tui.ts', 'docs/tui.md', '.opencode/command/note.md', 'tui.json.example']) assert.equal(editFence(p), null, p);
+  for (const p of ['cli.json', 'src/cli.json', 'src/tui.ts', 'docs/tui.md', '.opencode/skill/note.md', 'tui.json.example']) assert.equal(editFence(p), null, p);
+});
+
+// #5108: Codex's user-level instruction files (every Codex seat on the machine loads them) and the folders a repo's
+// OpenCode runs tools from and loads agents, commands and modes from
+test('no seat writes Codex’s instruction files or a repo’s OpenCode tool, agent, command or mode folders', () => {
+  const held = [
+    '~/.codex/AGENTS.md', '$HOME/.codex/AGENTS.override.md', '/home/someone/.codex/agents.md', 'C:/Users/someone/.codex/AGENTS.md',
+    '.opencode/tool/x.ts', '.opencode/tools/x.js', '.opencode/agent/review.md', '.opencode/agents/a/b.md', '.opencode/command/note.md', '.opencode/commands/note.md',
+    '.opencode/mode/plan.md', '.opencode/modes/plan.md', 'sub/dir/.opencode/tool/x.ts', '.opencode./tool./x.ts',
+  ];
+  const free = ['AGENTS.md', 'docs/AGENTS.md', '.codex/notes.md', '.codex/AGENTS.md.example', '.opencode/skill/x.md', '.opencode/tool.md', '.opencode/toolbox/x.ts', '.opencode/agents.md', 'opencode/tool/x.ts', 'src/command/note.md'];
+  const writes = [(p: string) => `echo x > ${p}`, (p: string) => `cp x.ts "${p}"`, (p: string) => `rm ${p}`, (p: string) => `Set-Content ${p} x`, (p: string) => `echo x>${p}`];
+  const more = ['cd ~/.codex && echo x > AGENTS.md', 'cd .opencode/tool && echo x > x.ts', 'rm -rf .opencode/agent', 'mv .opencode/commands /tmp/c', String.raw`copy x.md %USERPROFILE%\.codex\AGENTS.md`,
+    String.raw`Set-Content C:\w\repo\.opencode\tool\x.ts x`];
+  const reads = ['cat ~/.codex/AGENTS.md', 'ls .opencode/tool', 'git log -- .opencode/agent', 'grep -rn x .opencode/command'];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    const allows = (command: string) => evaluate({ tool: 'shell', command, role }).allow;
+    assert.deepEqual([...held.flatMap((p) => writes.map((w) => w(p))), ...more].filter(allows), [], `${role} must refuse`);
+    assert.deepEqual([...free.flatMap((p) => writes.map((w) => w(p))), ...reads].filter((c) => !allows(c)), [], `${role} must allow`);
+  }
+  assert.deepEqual(held.filter((p) => !editFence(p)), [], 'editFence must hold');
+  assert.deepEqual(free.filter((p) => editFence(p)), [], 'editFence must leave');
+  for (const p of ['~/.codex/AGENTS.md', '.opencode/tool/x.ts']) {
+    assert.match(String(codex('apply_patch', { command: patch(p) }, CODEX)), /fence/, `codex ${p}`);
+    assert.match(String(opencode('write', { filePath: p }, OPENCODE)), /fence/, `opencode ${p}`);
+  }
 });
 
 // PR 263 re-review: the 2.x launcher refuses to start inside a running 2.x seat only while CB_OPENCODE2_ACTIVE is set; a
