@@ -465,7 +465,7 @@ const DOWNLOAD_TO_IEX = { test: (text) => text.split(/[;&\n]/).some((seg) => {
 // \brm[ \t]+(?:--?[a-z-]+[ \t]+)*(?:-[a-z]*r[a-z]*|--recursive)(?:[ \t]+--?[a-z-]+)*[ \t]+ then the target, read --a two
 // ways (rm --a --a ...: 2^n) and retried every rm inside an option run (-rm -rm ...: count x length). Here each run is
 // read once: an rm start inside it (-rm) ends at the same word with a subset of its flags, so it cannot match either.
-const RM_RUN = /\brm[ \t]+((?:-[a-z-]+[ \t]+)*)/gi;
+const RM_RUN = /\brm(?:\.(?:exe|com))?[ \t]+((?:-[a-z-]+[ \t]+)*)/gi; // #5120: rm.exe is rm
 const RECURSIVE_WORD = /^(?:-[a-z]*r[a-z]*|--recursive)$/i;
 const ROOT_TARGET = /["']?(?:\/\*?|~(?:\/\.?\*)?\/?)(?=["'\s;&|)]|$)/iy;
 const RM_ROOT = { test: (text) => {
@@ -563,7 +563,7 @@ const PATTERNS = [
   // PowerShell and cmd (#4002)
   ['cmd del/rd /s on a drive root', inOneSegment(String.raw`(?<![\w.-])(?:del|erase|rd|rmdir)(?![\w.-])`, SLASH_S, DRIVE_ARG)],
   ['recursive Remove-Item on a root, drive or home folder',
-    inOneSegment(String.raw`(?<![\w.-])(?:remove-item|ri|rd|rmdir|del|erase|rm)(?![\w.-])`, `(?:${RECURSE}|${SLASH_S})`, ROOT_ARG)],
+    inOneSegment(String.raw`(?<![\w.-])(?:remove-item|ri|rd|rmdir|del|erase|rm)(?:\.(?:exe|com))?(?![\w.-])`, `(?:${RECURSE}|${SLASH_S})`, ROOT_ARG)],
   ['Stop-Computer', String.raw`(?<![\w-])stop-computer(?![\w-])`],
   ['Restart-Computer', String.raw`(?<![\w-])restart-computer(?![\w-])`],
   ['disk wipe (Format-Volume, Clear-Disk, Initialize-Disk, Remove-Partition)', String.raw`(?<![\w-])(?:format-volume|clear-disk|initialize-disk|remove-partition)(?![\w-])`],
@@ -1426,7 +1426,7 @@ function aliasReason(hitText) {
 }
 // a git config file as a path, any separator (one worktree or module folder name, with no separator in it, so a long
 // path is read once from each start)
-const GIT_CONFIG_FILE = /(?:^|[\s"'=:(\\/~<>])(?:\.git[\\/]+(?:(?:worktrees|modules)[\\/]+[^\s"';&|)>\\/]+[\\/]+)?config(?:\.worktree)?|\.gitconfig|\.config[\\/]+git[\\/]+config|gitconfig)(?=[\s"';&|)<>`]|$)/i;
+const GIT_CONFIG_FILE = /(?:^|[\s"'=:(\\/~<>,])(?:\.git[\\/]+(?:(?:worktrees|modules)[\\/]+[^\s"';&|)>\\/]+[\\/]+)?config(?:\.worktree)?|\.gitconfig|\.config[\\/]+git[\\/]+config|gitconfig)(?=[\s"';&|)<>,`]|$)/i;
 const GIT_CONFIG_WRITE = 'a write to a git config file (.git/config, ~/.gitconfig and the like) can add an alias or include that renames a git subcommand past the commit, push and merge rules: change a setting with git config (never alias.* or include.*); one that needs the file itself: cb ask';
 // (config with quote pairs or backslashes inside, as unhide reads it; one cheap test, not an unhide pass per command)
 const CONFIG_HINT = /c\W*o\W*n\W*f\W*i\W*g/i;
@@ -1549,7 +1549,9 @@ const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail
   '7z', 'jq', 'yq', 'source', 'readallbytes', 'readalltext', 'readalllines', 'show', 'xargs', 'openssl', 'ssh-add', 'import-csv',
   'ipcsv', 'tee', 'compress-archive'];
 // a reader word (not $type, not part of a path), a dot-source (. ./.env), or an input redirect (< .env, $(<.env))
-const SECRET_READER = new RegExp(String.raw`(?<![\w.$\\/-])(?:${SECRET_READERS.join('|')})(?![\w.\\/-])|(?:^|[\s;&|(])\.(?=[ \t])|(?<![<\d])<(?![<(])`, 'i');
+// #5120: .exe is part of the name, and a program path (/usr/bin/cat, C:\Git\usr\bin\cat.exe) may stand before it; the path
+// is taken only from the start of a word, in one pass, so a long word of slashes stays linear
+const SECRET_READER = new RegExp(String.raw`(?:(?<![\w.$\\/-])|(?<=^|[\s;&|("'\x60])[^\s;&|"'()\x60]*[\\/])(?:${SECRET_READERS.join('|')})(?:\.(?:exe|com))?(?![\w.\\/-])|(?:^|[\s;&|(])\.(?=[ \t])|(?<![<\d])<(?![<(])`, 'i');
 const TEMPLATE_COPY = /^\s*(?:cp|copy|copy-item|cpi)\s+(?:-\S+\s+)*["']?[^\s"']+\.(?:example|sample|template|dist)["']?\s+["']?[^\s"']+["']?\s*$/i;
 const EXCLUDE = /--exclude(?:-dir)?=\S*/gi;
 const dequote = (t) => t.replace(/""|''/g, '');
@@ -1844,10 +1846,11 @@ function filtersSecret(seg) {
 // PR 77 review I2: a backtick starts and ends a path too (echo `cp x ~/.claude/settings.json` hid it)
 // #5014: and a redirect needs no space, so > starts a path (x>.claude/settings.json) and < ends one (tee <path><in)
 const TICK = '`';
-const FENCE_LEAD = String.raw`(?:^|[\s"'=:(\\/~>` + TICK + '])';
-const FENCE_END = String.raw`(?=[\s"';&|)<>` + TICK + ']|$)';
+// #5125: a comma is a list separator in PowerShell (Remove-Item a, .claude/settings.json, b), so it ends and starts a name
+const FENCE_LEAD = String.raw`(?:^|[\s"'=:(\\/~>,` + TICK + '])';
+const FENCE_END = String.raw`(?=[\s"';&|)<>,` + TICK + ']|$)';
 const FENCE_NAME = String.raw`(?:\.claude\.*|claude~\d)`;
-const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\/\s"';&|)<>` + TICK + String.raw`]|$)|${FENCE_NAME}(?:[\\/]+settings[\w.*?-]*\.json|[\\/]*)${FENCE_END}|\.c[\w.-]{0,64}[*?[][^\s/\;&|]{0,64}${FENCE_END}|\.c[\w.-]{0,64}[*?[][^\s/\;&|]{0,64}[\\/]+settings[\w.*?-]*\.json${FENCE_END})`, 'i');
+const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\/\s"';&|)<>,` + TICK + String.raw`]|$)|${FENCE_NAME}(?:[\\/]+settings[\w.*?-]*\.json|[\\/]*)${FENCE_END}|\.c[\w.-]{0,64}[*?[][^\s/\;&|]{0,64}${FENCE_END}|\.c[\w.-]{0,64}[*?[][^\s/\;&|]{0,64}[\\/]+settings[\w.*?-]*\.json${FENCE_END})`, 'i');
 // The other agents' own guard and config files (#4002 install gate): the hook file each adapter's guardInstallSpec names
 // (~/.codex/hooks.json, a seat's .agents/hooks.json, OpenCode's plugins folder), Codex's config and profiles (hook trust,
 // [features] hooks), every OpenCode config (opencode.json[c] anywhere: plugins, permissions, MCP) and all of ~/.gemini
@@ -2757,7 +2760,7 @@ const FENCE_INTERPRETER = new RegExp(program(INTERPRETER_NAMES), 'i');
 const WRITE_CALL = /write|append|unlink|rename|copy|move|remove|delete|rmdir|rmsync|rmtree|\.rm\s*\(|truncate|chmod|replace|dump|mkdir|\bopen\s*\([^),]{0,300},\s*["'][wax+]|-i\b|--in-place/i;
 // #5081: linking and removing calls. (?<!is_) and (?!\?): is_symlink() and File.symlink? only ask
 const MORE_WRITE_CALL = /(?<!is_)symlink(?!\?)|hardlink_to|\blink(?:sync)?\s*\(|rmtree|\brm(?:sync)?\s*\(|\bcp(?:sync)?\s*\(/i;
-const IN_PLACE = thenLater(SEGMENTS, String.raw`(?<![\w.-])(?:sed|perl)(?![\w.-])`, String.raw`[ \t](?:-[a-z]*i|--in-place)`);
+const IN_PLACE = thenLater(SEGMENTS, String.raw`(?<![\w.-])(?:sed|perl)(?:\.(?:exe|com))?(?![\w.-])`, String.raw`[ \t](?:-[a-z]*i|--in-place)`);
 // the guard's installer, not any project's install.mjs: the file named under a guard folder, or run from inside one
 const INSTALLER = /(?:^|[\s"'\\/])install\.mjs(?![\w.-])/i;
 const GUARD_DIR = /(?:^|[\s"'\\/])guard(?=[\\/\s"';&|)]|$)/i;

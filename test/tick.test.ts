@@ -579,6 +579,43 @@ for (const [who, role, bound, leads] of [['QO@m', 'lead', 'p', true], ['QO@m', '
   });
 }
 
+test('#5149: a later assignee change ends the previous worker\'s claim, whoever records the handoff', async () => {
+  const sql = await db();
+  for (const [i, actor] of ['W3@m', 'W5@m', 'orch@test'].entries()) {
+    const id = String(i + 1);
+    await sql`select cb.task_add(project => 'demo', title => 'recurring pass', status => 'in_progress', assignee => 'W3@m', actor => 'W3@m')`;
+    await sql`select cb.log('demo', 'pass complete; handing back', ${id}, '{}', 'W3@m')`;
+    await sql`select cb.task_update(${id}, ${sql.json({ assignee: 'W4@m' })}, ${actor})`;
+  }
+  // The exact production symptom: tick must not suggest undoing the handoff to the assigned holder.
+  const r = cb(['tick', 'demo']);
+  assert.equal(r.code, 0, r.err);
+  assert.doesNotMatch(r.out, /assigned W4@m, .* works it/);
+  for (const project of ['demo', null]) {
+    const [{ t }] = await sql`select cb.tick(${project}) as t`;
+    assert.deepEqual(t.misheld, [], `tick(${project}): assignment changes by the worker, another worker and lead`);
+  }
+});
+
+test('#5149: unrelated edits do not hide a worker on another holder\'s card, including work after a handoff', async () => {
+  const sql = await db();
+  await sql`select cb.task_add(project => 'demo', title => 'shared work', status => 'in_progress', assignee => 'W4@m', actor => 'W4@m')`;
+  const misheld = async () => {
+    const [{ t }] = await sql`select cb.tick('demo') as t`;
+    return t.misheld.map((x: any) => ({ id: x.id, assignee: x.assignee, by: x.by }));
+  };
+  await sql`select cb.log('demo', 'working on it', '1', '{}', 'W3@m')`;
+  await sql`select cb.task_update('1', ${sql.json({ priority: 'P1' })}, 'W5@m')`;
+  assert.deepEqual(await misheld(), [{ id: 1, assignee: 'W4@m', by: 'W3@m' }], 'an unrelated update is not a handoff');
+  await sql`select cb.task_update('1', ${sql.json({ assignee: 'W5@m' })}, 'W4@m')`;
+  await sql`select cb.log('demo', 'still working on it', '1', '{}', 'W3@m')`;
+  await sql`select cb.task_update('1', ${sql.json({ title: 'renamed work' })}, 'W4@m')`;
+  assert.deepEqual(await misheld(), [{ id: 1, assignee: 'W5@m', by: 'W3@m' }], 'work newer than the assignment still shows');
+  const r = cb(['tick', 'demo']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /#1 assigned W5@m, W3@m works it → cb edit 1 --assignee W3@m/);
+});
+
 test('tick: idle leaves out the project\'s lead by role, whatever its name (#3746)', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('p')`;
