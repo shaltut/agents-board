@@ -5,6 +5,8 @@ export type { Runner };
 export type AgentKind = 'claude' | 'codex' | 'opencode' | 'opencode2' | 'agy' | 'pi';
 export type AgentState = 'idle' | 'working' | 'blocked' | 'done' | 'refused' | 'unknown';
 export type SeatHandle = { machine: string; pane: string; actor?: string; herdr?: string | null; herdrName?: string; agent: AgentKind };
+/** Input was submitted, but activity was not confirmed. The relay records a fault and acknowledges it without retrying. */
+export type DeliveryResult = void | { unconfirmed: 'stalled' | 'timeout' };
 /** `args` are what follows `--` in `herdr agent start <name> --kind <kind> --pane <pane> -- <args>`. */
 /** `prestart` (#4002): run kit/seat/prestart.{sh,ps1} in the pane before the agent starts; squad up adds board, agent,
  *  machine and pane, then these plain words. It strips the Claude-only env from the pane's real shell and checks the guard
@@ -30,7 +32,7 @@ export interface AgentAdapter {
   readonly kind: AgentKind;
   readonly relayStart: 'session-hook' | 'pane-prestart';
   buildLaunch(launch: LaunchInput): LaunchSpec;
-  deliver(seat: SeatHandle, text: string, opts?: { raw?: boolean }): Promise<void>;
+  deliver(seat: SeatHandle, text: string, opts?: { raw?: boolean }): Promise<DeliveryResult>;
   /** The text as this agent's input box must receive it to submit (#4002: Codex opens a popup on a trailing $word or
    *  @word and Enter picks from it). deliver and squad up's first prompt both use it. Absent: the text as given. */
   promptText?(text: string): string;

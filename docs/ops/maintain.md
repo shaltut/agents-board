@@ -278,8 +278,9 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   listing is allowed, and Pi's `grep` is refused on it and on any folder above it, the home folder included. Not
   covered: a shell search or copy of the whole home folder (`grep -r x ~`, `cp -r ~`), a script a seat writes that
   reads the folder or starts `pi`, and a moved folder named by its literal path in a shell command. Refused although
-  harmless: a shell search for the words `.pi/agent`, and a recursive shell search of a repo's `.pi/`. Not yet tried
-  with a running Pi.
+  harmless: a shell search for the words `.pi/agent`, and a recursive shell search of a repo's `.pi/`. Live Pi seats
+  have run on Pi `1.7.0` since 30 Nov 2026 (e.g. `claude-board` builders B5, B6 and B8 on `anthropic/claude-sonnet-5-5`);
+  see [Pi seats in use](#pi-seats-in-use-4964) for squad config, keys, launch flags, moving a busy seat, and quirks.
 
 **These hooks are machine-wide** (agy's excepted: it is per seat folder), so they also run in the owner's own Codex and
 OpenCode. There, with neither `CB_ROLE` nor `CB_AGENT` set, Codex and OpenCode get exactly what Claude gets outside a
@@ -313,13 +314,15 @@ itself refuses anything but `--check` when `CB_ROLE` or `CB_AGENT` is set.
 
 ## Rules files for the other agents
 
-Claude Code reads `CLAUDE.md`. Codex, agy and OpenCode read `AGENTS.md`. There is one source for each level (#4765).
+Claude Code reads `CLAUDE.md`. Codex, agy, OpenCode and Pi read `AGENTS.md` (Pi reads both `AGENTS.md` and `CLAUDE.md`
+in the working folder and parents, and `~/.pi/agent/AGENTS.md` at user level). There is one source for each level (#4765).
 
 - **The repo.** `CLAUDE.md` is the file to edit. `node cli/agent-context.ts repo` makes `AGENTS.md` from it;
   commit both. `test/agent-context.test.ts` fails when they differ.
 - **The user level, per machine.** From a checkout with `pnpm install` done, in the owner's own terminal:
   `node cli/agent-context.ts user` copies `~/.claude/CLAUDE.md` into `~/.codex/AGENTS.md`,
-  `~/.config/opencode/AGENTS.md` and `~/.gemini/AGENTS.md` (`CODEX_HOME` and `XDG_CONFIG_HOME` are followed).
+  `~/.config/opencode/AGENTS.md`, `~/.gemini/AGENTS.md` and `~/.pi/agent/AGENTS.md` (`CODEX_HOME`, `XDG_CONFIG_HOME`
+  and `PI_CODING_AGENT_DIR` are followed).
   - **It sends that file to each agent's model provider** from the next session on: read it first.
     `--agents codex,agy` limits which agents get it.
   - The copy sits between two `cb:user-rules` marker lines. What the file already said stays, outside the block: read
@@ -408,8 +411,15 @@ or an environment value.
   ever written (Q3001). Bounds: `--max 4` groups per run (one Opus run with 2 groups measured USD 0.28), `--budget 1.00` USD (`CB_TRIAGE_BUDGET_USD`), a 10-minute
   timeout (`CB_TRIAGE_TIMEOUT_MS`), one filing run per machine per 6 hours (`--force`). `triage.json` in the fault
   folder remembers every verdict, so a group is judged again only when its count triples or a new release shows it.
-- **Not covered yet:** the hooks (session-start, usage-stop), the relay and the supervisor still log only to their own
-  files, and the guard's fail-closed reasons are not recorded (it needs the guard reinstalled, which is Ahmed's).
+- **`DELIVERY_UNCONFIRMED` (relay, #5158):** when an agent adapter submits a message and does not see the seat enter
+  `working` or `blocked` within its wait window (`stalled` or `timeout`, e.g. Pi's 10 s wait in `cli/agents/pi.ts`),
+  `cli/relay.ts` writes one fault line (`src: "relay"`, `kind: "daemon"`, `code: "DELIVERY_UNCONFIRMED"`, with the
+  seat's `actor`, `pane`, `machine` and `agent` — never the message text or `herdr` output), does not resend, and
+  keeps running. **What the lead does:** read the seat's pane first (`herdr agent read`) before taking any action; the
+  submitted text may already be sitting in the input box waiting to submit, so never paste the message again blind.
+- **Not covered yet:** the hooks (session-start, usage-stop), other relay errors and the supervisor still log only to
+  their own files, and the guard's fail-closed reasons are not recorded (it needs the guard reinstalled, which is
+  Ahmed's).
 
 ## Backups
 
@@ -1062,8 +1072,8 @@ It never:
 ## Starting a seat (#4860)
 
 **Seats start only through `cb squad up`** (the supervisor starts them the same way). It sets what a pane typed by hand
-lacks: the seat's environment, the agent's launch arguments and, for Codex, OpenCode and agy, the prestart that starts
-the relay. A Codex, OpenCode or agy session started by hand gets no relay: no message or answer reaches it, and its name
+lacks: the seat's environment, the agent's launch arguments and, for Codex, OpenCode, agy and Pi, the prestart that starts
+the relay. A Codex, OpenCode, agy or Pi session started by hand gets no relay: no message or answer reaches it, and its name
 stays bound to the pane that had it before, so the board still shows the old session. The one start by hand is a lead
 that `cb squad up` tells you to restart itself: use the line it prints.
 
@@ -1198,6 +1208,86 @@ and a pager only prints.
 Claude's Bash has no stdin, so it does not get this rule. Codex's `update_plan` is
 allowed and `view_image` is a read with the secret-file rule; `spawn_agent` stays blocked until the live check (#4612)
 shows a sub-agent's own tools reach the hook.
+
+## Pi seats in use (#4964)
+
+Pi seats (`@earendil-works/pi-coding-agent`, pinned to `1.7.0`, `PI_VERSION` in `cli/agents/pi.ts`) run live as squad
+worker seats since 30 Nov 2026 (e.g. `claude-board` builders B5, B6 and B8 on `anthropic/claude-sonnet-5-5`).
+
+- **Squad file and model rule:** set `"agent": "pi"` on a role or a seat entry (both `cb._agents_main()` in
+  `db/schema.sql` and `INSTALLED` in `cli/agents/index.ts` include `pi`). The model must be in `provider/model` form
+  (`PI_MODEL` in `cli/agents/pi.ts` and `cb._check_model` in `db/schema.sql`); bare Claude aliases (`opus`, `sonnet`,
+  `haiku`, `fable`) are refused by `checkPiModel` (`cli/agents/pi.ts`) and `cb._check_model`. Always pin the
+  `anthropic/` provider prefix (for example `"anthropic/claude-sonnet-5-5"`) because another provider listed by
+  `pi --list-models` can expose the same Claude model names. Optional `"effort"` levels for `pi` (`EFFORTS.pi` in
+  `cli/agents/effort.ts` and `cb._efforts()` in `db/schema.sql`) are `off`, `minimal`, `low`, `medium`, `high`,
+  `xhigh` and `max` (passed via `--thinking`). Pi needs no `CB_MCP_GATE_OK` entry (`mcpGate: null`, since `--no-mcp`
+  disables Pi's built-in MCP extension per run) and no `cb squad trust` step (`trustSpec()` notes `--no-approve` and
+  `--session-dir` outside the repo).
+- **Keys (shape only):** Pi reads its Anthropic API keys from its own credential and key-pool files inside
+  `~/.pi/agent` (or `$PI_CODING_AGENT_DIR` when relocated) — JSON files such as `auth.json` and the owner's key-pool
+  file used by their global key-rotation extension — **never** from an environment variable. Pi passes its process
+  environment to every shell command a seat runs, and `stripClaudeOnly` (`cli/agents/env.ts`) strips `ANTHROPIC_*` (plus
+  `CLAUDE_CODE_*`, `CLAUDECODE` and `GITHUB_PERSONAL_ACCESS_TOKEN`) from non-Claude seats before start. On another
+  machine (such as the Mac), the owner copies those files into `~/.pi/agent` directly — never through git or a seat. The
+  guard fences `~/.pi/agent`, `$PI_CODING_AGENT_DIR` and `~/.claude-board/pi-agent` from seat reads, copies and `grep`
+  ([Installing the guard on a machine](#installing-the-guard-on-a-machine)).
+- **Guard install, prestart and launch flags (`cli/agents/pi.ts`, `cli/agents/seat-prestart.ts`):**
+  - Install the Pi guard extension once per machine (and after guard changes) in the owner's terminal:
+    `node kit/guard/install.mjs --agents pi` (verify with `--check --agents pi`). That writes
+    `~/.claude-board/guard/pi-extension.js` wired to the installed `shim-pi.mjs` and absolute `node`.
+  - Prestart (`piRefusal` in `cli/agents/seat-prestart.ts`) refuses to start a Pi seat unless:
+    - `pi` reports the exact pinned version `1.7.0` (install `@earendil-works/pi-coding-agent@1.7.0` with
+      `--ignore-scripts`);
+    - `~/.claude-board/guard/pi-extension.js`, `shim-pi.mjs` and `core.mjs` match this checkout's `kit/guard/` bytes;
+    - the seat folder holds no project-local Pi files under `.pi/` (or broken `.pi` link), and neither the seat folder
+      nor any ancestor holds `.agents/skills` (excluding trusted `~/.agents/skills`);
+    - `~/.pi/agent/settings.json` (or `$PI_CODING_AGENT_DIR/settings.json`), when present, is valid JSON with no
+      duplicate keys and sets neither `shellCommandPrefix` nor `shellPath` (either would run after the guard judges a
+      command).
+  - `buildLaunch` in `cli/agents/pi.ts` starts `herdr agent start <name> --kind pi --pane <pane> --` with:
+    - `--no-mcp` (disables Pi's built-in MCP extension for this run; `-ne` is intentionally omitted so the owner's
+      global extensions in `~/.pi/agent`, such as key rotation, still load)
+    - `-e ~/.claude-board/guard/pi-extension.js` (loaded first so a `{ block: true }` from `shim-pi.mjs` short-circuits
+      before later extensions)
+    - `--no-approve` (ignores project-local `.pi` files)
+    - `--no-skills`
+    - `--no-prompt-templates`
+    - `--tools read,bash,edit,write,grep,find,ls` (`PI_TOOLS`; omits `powershell`)
+    - `--session-dir ~/.pi/agent/sessions` (keeps session transcripts outside any repo)
+    - `--model <provider/model>` (when configured) and `--thinking <effort>` (when `effort` is configured)
+  - The launch environment strips `CLAUDE_ONLY_ENV`, adds `NO_PROMPT_ENV` (`GIT_EDITOR=true`, `PAGER=cat`,
+    `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, etc.), sets `PI_OFFLINE=1` (no startup version or catalog network
+    calls), and leaves `PI_CODING_AGENT_DIR` unset so production seats use the owner's `~/.pi/agent`. Delivery and
+    liveness go through `herdr` (`herdr agent prompt`, `herdr agent get`), `readStatus` treats `idle`/`done` as safe to
+    close, and `close` sends `/quit`. Automatic quota-stop backup switching is not wired for Pi yet (`atQuotaBanner`
+    returns `false`, `detectQuotaStop` returns `null`).
+- **Message delivery (#5158):** a teammate's non-urgent line (`cb tell`, card notice, bug to triage, Next offer) can
+  wait up to the relay's settle window (`SETTLE_WINDOW_MS`, 2 minutes, Q3128; `cli/notice-hold.ts`) before the relay
+  pushes it so related lines arrive together (urgent lines — answers, Ahmed's asks, direct questions, huddles, P0,
+  cancel/block/reassignment — go immediately with anything held). When the relay pushes to a Pi seat, `deliver` in
+  `cli/agents/pi.ts` runs `herdr agent prompt <name> <text> --wait --until working --until blocked --timeout 10000`,
+  waiting up to 10 s for the seat to start a turn (or reach `blocked`; a busy seat takes a steer). If `herdr` reports
+  `agent_prompt_stalled` or times out (`stalled` or `timeout`), the adapter returns `{ unconfirmed }` rather than
+  throwing: `cli/relay.ts` logs one line and writes one `DELIVERY_UNCONFIRMED` fault with the seat (`actor`), `pane`,
+  `machine` and `agent` (never the message body), does **not** resend, and keeps running for later lines. Other `herdr`
+  failures still throw so the relay retries. See [Fault log and triage](#fault-log-and-triage-4535) for what the lead
+  does on `DELIVERY_UNCONFIRMED`.
+- **Moving a busy seat onto Pi:** the supervisor (`planTick` in `cli/supervise-plan.ts`) only restarts a squad seat on a
+  changed agent, model or effort once it is idle (no held cards, questions, jobs or asks), ready in `herdr`, and quiet
+  for 5 minutes (`RESTART_AFTER`, at most 2 per tick); a busy seat stays on its current agent. To move a busy seat onto
+  Pi right away:
+  1. Update the seat's `"agent": "pi"` and `"model": "anthropic/..."` in the squad file (`cb squad show <project> --json`,
+     edit keeping `"version"`, `cb squad set <project> -f <file>`, or on the Project settings page).
+  2. Have the busy seat log a handoff note on its held card (`cb log <id> "..."`) and reach a clean stopping point.
+  3. Close its current pane (`herdr agent list`, then `herdr pane close <pane>`).
+  4. Wait until `cb sessions` no longer shows its relay live (up to ~90 s; `cb squad up` skips any seat still live on
+     the board or still running in `herdr`).
+  5. Verify with `cb squad up <project> --dry-run`, then run `cb squad up <project>` so the seat starts on Pi and
+     resumes its held card from the handoff (`cb resume`).
+- **Known quirk — heredoc backslash halving:** Pi's shell (`bash`) tool halves backslashes inside a heredoc (`<<'EOF'`),
+  which corrupts files containing escape sequences (`\n`, `\\`, regexes, Windows paths). Write or edit such files with
+  Pi's `edit` or `write` tool instead of a shell heredoc.
 
 ## Squad file: protected branches
 
