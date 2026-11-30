@@ -40,6 +40,7 @@ for (const api of [false, true]) for (const reason of ['stalled', 'timeout']) {
         const [{ key: token }] = await sql`select cb.key_issue('testbox', 'machine') as key`;
         Object.assign(env, worker.env(token, dir, 'machine'));
       }
+      await sql`select cb.ensure_project('demo')`;
       await sql`select cb.iam('testbox', ${pane}, 'W1@testbox', 'demo', 'reviewer', null, null, null, 'pi')`;
       writeFileSync(mode, reason);
       relay = spawn(process.execPath, ['cli/relay.ts', '--child', '--agent', 'pi'], { env, stdio: 'ignore' });
