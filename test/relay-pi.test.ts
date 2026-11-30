@@ -57,7 +57,7 @@ test('#5168: a single read with three slow Pi submissions keeps the relay lock f
   }
 });
 
-for (const api of [false, true]) for (const reason of ['stalled', 'timeout', 'process-timeout']) {
+for (const api of [false, true]) for (const reason of ['stalled', 'timeout', 'process-timeout', 'process-timeout-exit']) {
   test(`#5158: ${api ? 'API' : 'DB'} Pi ${reason} delivery is logged once, acknowledged without a resend, and later lines still arrive`, { timeout: 45_000 }, async () => {
     const sql = await freshDb();
     const dir = mkdtempSync(join(tmpdir(), 'cb-relay-pi-'));

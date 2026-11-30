@@ -13,8 +13,9 @@ function answer(args) {
   if (args[0] === 'agent' && args[1] === 'prompt' && args[2] === name) {
     appendFileSync(process.env.CB_TEST_PI_CALLS, JSON.stringify(args) + '\n');
     const mode = readFileSync(process.env.CB_TEST_PI_MODE, 'utf8').trim();
-    if (mode === 'process-timeout') return { status: null, stdout: '', stderr: '',
-      error: Object.assign(new Error('Command failed: herdr agent prompt ' + args[3]), { killed: true, code: null, signal: 'SIGTERM' }) };
+    if (mode === 'process-timeout' || mode === 'process-timeout-exit') return { status: null, stdout: '', stderr: '',
+      error: Object.assign(new Error('Command failed: herdr agent prompt ' + args[3]),
+        { killed: true, code: mode === 'process-timeout-exit' ? 1 : null, signal: 'SIGTERM' }) };
     if (args.includes('--wait') && mode !== 'ok')
       return { status: 1, stdout: '', stderr: JSON.stringify({ error: { code: mode === 'stalled' ? 'agent_prompt_stalled' : 'timeout' } }) };
     return success({});
