@@ -193,10 +193,30 @@ const SYSTEM_WRITES = [
   'cd /c/ProgramData && unzip /tmp/x.zip', String.raw`Set-Location C:\ProgramData; Expand-Archive C:\tmp\x.zip`, 'cd /c/ProgramData && tar -xzf /tmp/x.tgz', 'cd /c/ProgramData && git clone https://example.invalid/x/opencode',
   String.raw`Expand-Archive x.zip \\?\C:\ProgramData`, String.raw`xcopy /e /i C:\tmp\x %SystemDrive%\ProgramData`, String.raw`Copy-Item -Recurse C:\tmp\x\opencode $env:SystemDrive\ProgramData`,
   'cd /d C:\\ProgramData && xcopy /e /i C:\\tmp\\x .',String.raw`icacls C:\ProgramData /grant Users:(OI)(CI)F`, 'icacls C:/ProgramData //setowner someone', 'cp -r /tmp/x/opencode /etc', 'cd /etc && cp -r /tmp/x/opencode .', 'mv /tmp/x/opencode "/Library/Application Support"',
+  // second PR 299 review: ProgramData reached by ..
+  String.raw`Copy-Item -Recurse C:\tmp\x\opencode C:\ProgramData\chocolatey\..`, 'cp -r /tmp/x/opencode /c/ProgramData/chocolatey/..', 'cd /c/ProgramData/chocolatey && cp -r /tmp/x/opencode ..',
+  String.raw`Expand-Archive x.zip -DestinationPath $env:ProgramData\x\..` + '\\', String.raw`robocopy C:\tmp\x C:\ProgramData\a\b\..\.. /E`, 'cd /c/ProgramData && cd chocolatey && cp -r /tmp/x/opencode ../',
+  'cd /c/ProgramData/chocolatey && cp a.js ../opencode/plugins/', 'cd /c/ProgramData/chocolatey && echo x > ../opencode/plugins/a.js', 'cd /c/ProgramData/chocolatey; cd ../opencode; cp a.js plugins/',
+  'cd /c && cp -r /tmp/x/opencode ProgramData',
+  // a rename gives it the name
+  String.raw`Rename-Item -Path $env:ProgramData\x -NewName opencode`, String.raw`ren C:\ProgramData\x opencode`, String.raw`rni -Path:$env:ProgramData\x -NewName:opencode`, String.raw`cd C:\ProgramData; Rename-Item x opencode`,
+  String.raw`Get-Item C:\ProgramData\x | Rename-Item -NewName opencode`, String.raw`cmd /c ren C:\ProgramData\x opencode`, 'cd /c/ProgramData && cp -r /tmp/x/opencode "$(pwd -P)"',
+  // the folder the shell stands in: no destination, or one that names it
+  'cd /c/ProgramData && ln -s /tmp/x/opencode', String.raw`cd C:\ProgramData; New-Item -ItemType Junction -Name opencode -Target C:\w\x`,
+  String.raw`cd C:\ProgramData; Copy-Item -Recurse C:\tmp\x\opencode`, String.raw`cd C:\ProgramData; Copy-Item -Path C:\tmp\x\opencode -Recurse -Exclude *.log`, String.raw`cd C:\ProgramData && xcopy /E /I C:\tmp\x\opencode`,
+  String.raw`cd C:\ProgramData; Move-Item C:\tmp\x\opencode`, 'cd /c/ProgramData && cp -r /tmp/x/opencode "$PWD"', 'cd /c/ProgramData && cp -r /tmp/x/opencode $(pwd)', 'cd /c/ProgramData && cp -r /tmp/x/opencode ${PWD}/',
+  'cd /c/ProgramData && cp a.js "$PWD/opencode/plugins/"', 'cd /c/ProgramData && cp -r /tmp/x/opencode `pwd`', String.raw`cd $env:ProgramData; Copy-Item -Recurse C:\tmp\x\opencode (Get-Location)`,
+  String.raw`cd $env:ProgramData; Copy-Item -Recurse C:\tmp\x\opencode $pwd.Path`, String.raw`cd /d C:\ProgramData && xcopy /e /i C:\tmp\x %CD%`,
+  // other spellings of the parent
+  String.raw`Copy-Item -Recurse C:\tmp\x\opencode "$($env:ProgramData)"`, String.raw`Copy-Item -Recurse C:\tmp\x\opencode "C:\Documents and Settings\All Users"`, '7z x x.zip -o!ProgramData!',
+  String.raw`Copy-Item a.js (Join-Path (Join-Path C:\ ProgramData) opencode)`,
 ];
 const SYSTEM_FINE = [
   // PR 299 review: other tools' folders under ProgramData, and reads of it, stay open
-  'icacls C:/ProgramData', String.raw`icacls C:\ProgramData /findsid someone /t`, 'icacls C:/ProgramData | head -5',
+  String.raw`cd C:\ProgramData\chocolatey; Copy-Item a.log C:\tmp\ `, 'cd /c/ProgramData && cp chocolatey/a.log /tmp/', String.raw`Copy-Item C:\ProgramData\chocolatey\a.log -Destination C:\tmp`,
+  'cd /c/ProgramData/chocolatey && cp -r x ../chocolatey/y', 'cp -r /c/ProgramData/chocolatey/../chocolatey/logs /tmp/', String.raw`Rename-Item $env:ProgramData\myapp\a.log b.log`, String.raw`ren C:\ProgramData\myapp\logs old`,
+  'cd C:/ProgramData; Get-ChildItem', 'cd /c/w && cp -r /tmp/x "$PWD"', 'cd /c/ProgramData && cd .. && cp -r /tmp/x .', 'cp -r /tmp/x /c/ProgramData/..', String.raw`cd C:\w; Copy-Item -Recurse C:\tmp\x\app`,
+  'icacls C:/ProgramData',String.raw`icacls C:\ProgramData /findsid someone /t`, 'icacls C:/ProgramData | head -5',
 String.raw`Copy-Item C:\ProgramData\chocolatey\logs\choco.log C:\w\logs`, 'cp /c/ProgramData/Docker/config/daemon.json /tmp/', 'choco install jq', 'ls C:/ProgramData', 'Get-ChildItem $env:ProgramData',
   String.raw`Set-Content $env:ProgramData\other\a.txt x`, String.raw`mkdir C:\ProgramData\other`, 'cd /c/ProgramData && ls', 'cd /c/ProgramData/chocolatey && cp a.log /tmp/', 'cd /c/ProgramData && cat chocolatey/log.txt > /tmp/x',
   String.raw`New-Item -Path C:\ProgramData\myapp -ItemType Directory`, "Copy-Item a.js (Join-Path $env:ProgramData 'myapp')", String.raw`rg opencode C:\ProgramData`, 'Get-ChildItem C:\\ProgramData > list.txt',
@@ -206,6 +226,12 @@ String.raw`Copy-Item C:\ProgramData\chocolatey\logs\choco.log C:\w\logs`, 'cp /c
   'cd /etc && cat hosts', 'cd /etc && opencode --version', 'cd /c/ProgramData && ls opencode', 'cp x C:/ProgramData/other/x', 'cp a.js ~/w/app/opencode/x.js', 'cp a.js src/etc/opencode/x.js',
   'cp /etc/hosts /tmp/h', 'echo opencode > notes.txt', 'cd /c/ProgramData/chocolatey && cp a b', 'mkdir -p src/programdata', 'rg -n "ProgramData" cli',
   'grep -rn "/etc/opencode" cli kit', String.raw`echo %ProgramData%`, 'mkdir -p packages/opencode', 'cd ~/w/etc && cp a.js opencode/x.js', 'cd /etc && cd /tmp && cp a.js opencode/x.js',
+  // standing in ProgramData, a copy with a destination elsewhere; renames that give no folder there the name
+  String.raw`cd C:\ProgramData; Copy-Item chocolatey\a.log C:\tmp\a.log`, String.raw`cd C:\ProgramData; Copy-Item -Path chocolatey\a.log -Destination C:\tmp`, String.raw`cd C:\ProgramData; Copy-Item -Exclude *.tmp chocolatey\logs C:\tmp`,
+  String.raw`cd /d C:\ProgramData && copy /y chocolatey\a.log C:\tmp\a.log`, 'cd /c/ProgramData/chocolatey && cp a.log ../chocolatey/b.log', 'cd /c/ProgramData && cp chocolatey/a.log "$OUT"',
+  'cd /c/ProgramData && ln -s /c/ProgramData/chocolatey/a /tmp/a', 'cd /c/ProgramData && ls -ln chocolatey',
+  'cd /c/ProgramData && grep -rn copy chocolatey','cd /c/ProgramData && grep -c rename opencode/x.log', String.raw`rg -n move C:\ProgramData\chocolatey`,
+  String.raw`Rename-Item C:\ProgramData\myapp\opencode.log old.log`,String.raw`ren C:\w\x opencode`, 'cd /c/ProgramData/chocolatey && cat ../opencode/opencode.json > /tmp/o', 'cd /c/w && cp -r x ProgramData',
 ];
 test('#5058: no seat writes, deletes, links or steps into OpenCode\'s machine-wide folder; reads stay open', () => {
   for (const role of ['builder', 'reviewer', 'lead']) {
@@ -223,12 +249,30 @@ test('#5058: no seat writes, deletes, links or steps into OpenCode\'s machine-wi
   assert.match(String(opencode('write', { filePath: '/etc/opencode/plugins/a.js', content: 'x' }, OPENCODE)), /fence/);
 });
 
+test('#5058: every spelling of ProgramData itself is held as the target of every copy, move and unpack', () => {
+  const spellings = [
+    String.raw`C:\ProgramData`, 'C:/ProgramData/', 'c:/programdata/.', '/c/ProgramData', '/mnt/c/ProgramData', '/cygdrive/c/ProgramData', String.raw`\\localhost\C$\ProgramData`, String.raw`\\?\C:\ProgramData`,
+    '%ProgramData%', '!ProgramData!', '$env:ProgramData', '${env:ProgramData}', '$PROGRAMDATA', '$($env:ProgramData)', '%ALLUSERSPROFILE%', '$env:ALLUSERSPROFILE', String.raw`%SystemDrive%\ProgramData`,
+    String.raw`C:\PROGRA~3`, String.raw`C:\Users\All Users`, String.raw`C:\Documents and Settings\All Users`, String.raw`C:\ProgramData\chocolatey\..`, 'C:/ProgramData/a/b/../..', 'C:/x/../ProgramData', '$env:ProgramData/./x/..',
+  ];
+  const forms: [string, (p: string) => string][] = [
+    ['bash', (p) => `cp -r /tmp/x/opencode "${p}"`], ['ps', (p) => `Copy-Item -Recurse C:\\tmp\\x\\opencode "${p}"`], ['dest', (p) => `Move-Item C:\\tmp\\x -Destination "${p}"`],
+    ['robocopy', (p) => `robocopy C:\\tmp\\x "${p}" /E`], ['expand', (p) => `Expand-Archive x.zip -DestinationPath "${p}"`], ['unzip', (p) => `unzip x.zip -d "${p}"`], ['tar', (p) => `tar -xf x.tgz -C "${p}"`],
+  ];
+  const passed = spellings.flatMap((p) => forms.filter(([, form]) => shell(form(p), 'builder')).map(([name, form]) => `${name}: ${form(p)}`));
+  assert.deepEqual(passed, []);
+});
+
 test('#5058: long runs of the machine folder\'s words are judged in time', () => {
   const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
   for (const c of ['cp x ' + kb('/etc/'), 'cp x ' + kb('$env:ProgramData\\'), 'cp x ' + kb('$PROGRAMDATA '), 'cp x ' + kb('Library/Application\\ '), kb('cd /etc; ') + 'cp a opencode/x',
     'cp x ' + kb('programdata/') + 'opencode', 'cp x %ProgramData%' + ' '.repeat(100000) + 'x', 'cp x "$PROGRAMDATA' + '"'.repeat(100000), 'cp x C:' + '\\'.repeat(100000) + 'etc',
     'cp ' + '-'.repeat(100000) + ' $env:ProgramData', 'cp -' + 'a'.repeat(100000) + '! $env:ProgramData', 'cp x C:/ProgramData' + '/.'.repeat(50000) + 'x', 'cp x ' + kb('$env:ProgramData '),
-    kb('cd /c/ProgramData; cp a .; '), kb('cp opencode /etc; '), 'cp x ' + kb('"ProgramData ') + 'opencode', 'cp ' + kb('opencode ') + '/etc']) {
+    kb('cd /c/ProgramData; cp a .; '), kb('cp opencode /etc; '), 'cp x ' + kb('"ProgramData ') + 'opencode', 'cp ' + kb('opencode ') + '/etc',
+    'cd /c/ProgramData; ' + kb('cd a; ') + 'cp a b', 'cd /c/ProgramData/' + kb('a/') + '; cp ' + kb('b '), 'cd /c/ProgramData; cp ' + kb('../'), 'cd /c/ProgramData; cp a ' + '.'.repeat(100000) + 'x',
+    'cd /c/ProgramData/' + 'a/'.repeat(140) + '; cp ' + kb('b '), kb('cd /c/ProgramData; cp a; '), 'ren /c/ProgramData/x ' + kb('opencode '), 'cd /c/ProgramData; cp $(' + ' '.repeat(100000) + 'x',
+    'cd /c/ProgramData; cp a' + ','.repeat(100000), 'cd /c/ProgramData; cp ' + kb('$(pwd) '), 'ren /c/ProgramData/x opencode ' + '{'.repeat(100000), '{'.repeat(100000) + ' ren $env:ProgramData opencode',
+    kb('cmd /c ') + 'x $env:ProgramData opencode', 'cd /c/ProgramData; cp a ' + '$('.repeat(50000), 'cd /c/ProgramData; ' + kb('sudo ') + 'x', 'cd /c/ProgramData; ' + kb('( ') + 'cp']) {
     const t = process.hrtime.bigint();
     shell(c, 'builder');
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
