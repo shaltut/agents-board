@@ -411,8 +411,15 @@ or an environment value.
   ever written (Q3001). Bounds: `--max 4` groups per run (one Opus run with 2 groups measured USD 0.28), `--budget 1.00` USD (`CB_TRIAGE_BUDGET_USD`), a 10-minute
   timeout (`CB_TRIAGE_TIMEOUT_MS`), one filing run per machine per 6 hours (`--force`). `triage.json` in the fault
   folder remembers every verdict, so a group is judged again only when its count triples or a new release shows it.
-- **Not covered yet:** the hooks (session-start, usage-stop), the relay and the supervisor still log only to their own
-  files, and the guard's fail-closed reasons are not recorded (it needs the guard reinstalled, which is Ahmed's).
+- **`DELIVERY_UNCONFIRMED` (relay, #5158):** when an agent adapter submits a message and does not see the seat enter
+  `working` or `blocked` within its wait window (`stalled` or `timeout`, e.g. Pi's 10 s wait in `cli/agents/pi.ts`),
+  `cli/relay.ts` writes one fault line (`src: "relay"`, `kind: "daemon"`, `code: "DELIVERY_UNCONFIRMED"`, with the
+  seat's `actor`, `pane`, `machine` and `agent` — never the message text or `herdr` output), does not resend, and
+  keeps running. **What the lead does:** read the seat's pane first (`herdr agent read`) before taking any action; the
+  submitted text may already be sitting in the input box waiting to submit, so never paste the message again blind.
+- **Not covered yet:** the hooks (session-start, usage-stop), other relay errors and the supervisor still log only to
+  their own files, and the guard's fail-closed reasons are not recorded (it needs the guard reinstalled, which is
+  Ahmed's).
 
 ## Backups
 
@@ -1255,6 +1262,17 @@ worker seats since 30 Nov 2026 (e.g. `claude-board` builders B5, B6 and B8 on `a
     liveness go through `herdr` (`herdr agent prompt`, `herdr agent get`), `readStatus` treats `idle`/`done` as safe to
     close, and `close` sends `/quit`. Automatic quota-stop backup switching is not wired for Pi yet (`atQuotaBanner`
     returns `false`, `detectQuotaStop` returns `null`).
+- **Message delivery (#5158):** a teammate's non-urgent line (`cb tell`, card notice, bug to triage, Next offer) can
+  wait up to the relay's settle window (`SETTLE_WINDOW_MS`, 2 minutes, Q3128; `cli/notice-hold.ts`) before the relay
+  pushes it so related lines arrive together (urgent lines — answers, Ahmed's asks, direct questions, huddles, P0,
+  cancel/block/reassignment — go immediately with anything held). When the relay pushes to a Pi seat, `deliver` in
+  `cli/agents/pi.ts` runs `herdr agent prompt <name> <text> --wait --until working --until blocked --timeout 10000`,
+  waiting up to 10 s for the seat to start a turn (or reach `blocked`; a busy seat takes a steer). If `herdr` reports
+  `agent_prompt_stalled` or times out (`stalled` or `timeout`), the adapter returns `{ unconfirmed }` rather than
+  throwing: `cli/relay.ts` logs one line and writes one `DELIVERY_UNCONFIRMED` fault with the seat (`actor`), `pane`,
+  `machine` and `agent` (never the message body), does **not** resend, and keeps running for later lines. Other `herdr`
+  failures still throw so the relay retries. See [Fault log and triage](#fault-log-and-triage-4535) for what the lead
+  does on `DELIVERY_UNCONFIRMED`.
 - **Moving a busy seat onto Pi:** the supervisor (`planTick` in `cli/supervise-plan.ts`) only restarts a squad seat on a
   changed agent, model or effort once it is idle (no held cards, questions, jobs or asks), ready in `herdr`, and quiet
   for 5 minutes (`RESTART_AFTER`, at most 2 per tick); a busy seat stays on its current agent. To move a busy seat onto
