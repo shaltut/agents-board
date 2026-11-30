@@ -159,6 +159,244 @@ test('the fence lets read-only git and a repo .gemini through; git and formatter
   for (const p of ['~/.gemini/config/hooks.json', '/home/u/.gemini/x', String.raw`C:\Users\u\.config\opencode\plugins\x.js`, '.codex/hooks.json', '.opencode/plugins/x.js']) assert.ok(editFence(p), p);
 });
 
+// #5086: an inline script's own ; & | and newlines cut it into pieces, and no piece both ran code and wrote
+const CODE_WRITES = [
+  `python -c "import os; os.remove('.codex/hooks.json')"`,
+  `python3 -c 'import os;os.unlink("/home/u/.codex/hooks.json")'`,
+  `node -e "const fs=require('fs'); fs.rmSync('.claude/settings.json')"`,
+  "python3 - <<'EOF'\nimport os\nos.remove(\n  '.codex/hooks.json')\nEOF",
+  `node -e "for (let i = 0; i < 1; i++) { require('fs').writeFileSync('opencode.json', '{}') }"`,
+  `node -e "const fs=require('fs'); fs.rm('.codex/hooks.json', () => {})"`,
+  `python -c "import shutil; shutil.rmtree('/home/u/.codex')"`,
+  `python -c "ok = 1 | 2 & 3; open('.agents/hooks.json', 'w')"`,
+  'python -c "\nimport os\nos.remove(\'.codex/hooks.json\')\n"',
+  "python3 - <<'EOF'\nimport os\nos.remove('.codex/hooks.json')\nEOF",
+  "python <<EOF\nimport os; os.remove('opencode.json')\nEOF",
+  "cd /w && node <<'JS'\nconst fs = require('fs')\nfs.writeFileSync('.claude/settings.local.json', '{}')\nJS",
+  `env X=1 python -I -c "import os; os.remove('.codex/hooks.json')"`,
+  `cd ~/.codex && python -c "import os; os.remove('hooks.json')"`,
+  `bash -c "python3 -c 'import os, sys; os.remove(sys.argv[1])' .codex/hooks.json"`,
+  `ssh host "node -e 'const fs = require(1); fs.unlinkSync(process.argv[1])' opencode.json"`,
+  `ruby -e "a = 1; File.delete('.codex/hooks.json')"`,
+  `perl -e 'my $x; unlink ".codex/hooks.json";'`,
+  // #5093: the interpreter spelled with its folder, .exe or a version
+  `/usr/bin/python3 -c "open('.codex/hooks.json','w').write('{}')"`,
+  `python.exe -c "open('opencode.json','w')"`,
+  `python3.12 -c "import os; os.remove('.codex/hooks.json')"`,
+  `node.exe -e "require('fs').writeFileSync('.claude/settings.json','{}')"`,
+  `"C:/Program Files/Python312/python.exe" -c "open('.codex/hooks.json','w')"`,
+  `"C:/Program Files/nodejs/node.exe" -e "const fs=require('fs'); fs.rmSync('opencode.json')"`,
+  `& 'C:\\Program Files\\Python312\\python.exe' -c "import os; os.remove('.codex/hooks.json')"`,
+  `cd ~/.codex && /usr/local/bin/python3.11 -c "import os; os.remove('hooks.json')"`,
+  `/c/tools/py.exe -c "import shutil; shutil.rmtree('.codex')"`,
+  // the path kept in a name by one statement and written through it by a later one
+  `node -e "const f = 'opencode.json'; require('fs').writeFileSync(f, '{}')"`,
+  `python -c "p = '.codex/hooks.json'; open(p, 'w').write('{}')"`,
+  "python3 - <<'EOF'\nfrom pathlib import Path\np = Path('.codex/hooks.json')\np.write_text('{}')\nEOF",
+  `python3 -c "import os; target = os.path.expanduser('~/.codex/hooks.json'); os.replace('/tmp/x', target)"`,
+  `node -e "const path = require('path'); const out = path.join(home, '.claude/settings.json'); fs.copyFileSync('x', out)"`,
+  `perl -e 'my $f = ".codex/hooks.json"; unlink $f;'`,
+  // judged as python3 -c is today, whose write words reach further than a statement's
+  `python.exe -c "json.dump({}, open(sys.argv[1], mode))" .codex/hooks.json`,
+  `"/opt/py 3/bin/python3.13" -c "json.dump({}, handle)" opencode.json`,
+  // PR 302 review: a quoted interpreter with no folder
+  `& 'node' -e "1; require('fs').writeFileSync('.claude/settings.json','x')"`,
+  `& "python" -c "x=1; open('opencode.json','w')"`,
+  `'python3' -c 'a = 1; import os; os.remove(".codex/hooks.json")'`,
+  // a bracket inside a string or a comment ends no statement and opens none
+  "python3 - <<'EOF'\nwith open(')'[:0] +\n  '.claude/settings.json', 'w') as f:\n    f.write('x')\nEOF",
+  `python -c "x = ']'; open('.codex/hooks.json' if x else '', 'w')"`,
+  "python3 - <<'EOF'\nimport os\nos.remove(  # why )\n  '.codex/hooks.json')\nEOF",
+  "node <<'JS'\nrequire('fs').writeFileSync(/\\)/.source +\n  '.claude/settings.json', '{}')\nJS",
+  "python3 - <<'EOF'\nopen('''a )''' and\n  'opencode.json', 'w')\nEOF",
+  `python -c "print(\\")\\"); open('opencode.json','w')"`,
+  // more writers
+  `python3 -c "from shutil import rmtree; rmtree('.codex')"`,
+  `python -c "from os import remove; remove('.codex/hooks.json')"`,
+  `python -c "from shutil import copyfile; copyfile('x', '.codex/hooks.json')"`,
+  `python -c "__import__('os').remove('.codex/hooks.json')"`,
+  `python -c "from pathlib import Path; Path('.codex/hooks.json').open('w').write('{}')"`,
+  `python -c "import pathlib; p = pathlib.Path('opencode.json'); p.open(mode='a')"`,
+  `deno eval "const a = 1; Deno.writeTextFileSync('opencode.json','{}')"`,
+  `deno eval "const a = 1; await Deno.remove('.codex/hooks.json')"`,
+  `bun -e "const a = 1; await Bun.write('opencode.json','{}')"`,
+  `ruby -e "a = 1; IO.write('.codex/hooks.json','{}')"`,
+  `node -e "const fs = require('fs'); fs.createWriteStream('.claude/settings.json')"`,
+  `node -e "const f = 'opencode.json'; require('fs').createWriteStream(f)"`,
+  `deno eval "const f = 'opencode.json'; await Deno.writeTextFile(f, '{}')"`,
+  `python -c "from os import remove; f = '.codex/hooks.json'; remove(f)"`,
+  // with #5058: after a cd to a parent of the machine-wide folder, the code's relative names count as the shell's do
+  `cd /c/ProgramData; python -c "import os; open('opencode/plugins/x.js','w').write('x')"`,
+  `cd /etc && node -e "const fs = require('fs'); fs.writeFileSync('opencode/plugins/x.js', 'x')"`,
+  `cd "$PROGRAMDATA"; python3 - <<'EOF'\nimport os\nos.makedirs(\n  'opencode/plugins')\nEOF`,
+  `pushd /c/ProgramData; pushd /tmp; popd; python -c "a = 1; open('opencode/plugins/x.js','w')"`,
+  // a triple quote written with escapes inside the shell's double quotes (the replay found it crashing the reader)
+  `python -c "x = \\"\\"\\"a ( \\"\\"\\"; open('.codex/hooks.json','w')"`,
+  `python -c "x = \\'\\'\\'a\\'\\'\\'; open('opencode.json','w')"`,
+  // second PR 302 review: a ) in a JS comment or a regex after a keyword closes nothing
+  "node - <<'JS'\nrequire('fs').writeFileSync( // )\n  '.claude/settings.json','x')\nJS",
+  "node - <<'JS'\nrequire('fs').writeFileSync( /* ) */\n  '.claude/settings.json','x')\nJS",
+  "node - <<'JS'\nrequire('fs').writeFileSync(typeof /\\)/ +\n  '.claude/settings.json', 'x')\nJS",
+  `node -e "class A { #n = 1 }; require('fs').writeFileSync('opencode.json','{}')"`,
+  `python -c "a = 10 // 3; open('opencode.json','w')"`,
+  `perl -e 'my @a; print $#a; unlink ".codex/hooks.json";'`,
+  // a writer call name and the path anywhere in one statement, however the call nests and whatever the receiver is
+  `python -c "import os; open(os.path.join(os.getcwd(), '.claude/settings.json'), 'w')"`,
+  "python3 - <<'EOF'\nopen(  # )\n  '.claude/settings.json', 'w')\nEOF",
+  `python -c "import os as o; o.remove('.claude/settings.json')"`,
+  `python -c "import os as o; o.replace('/tmp/x', '.claude/settings.json')"`,
+  `python -c "import os as o; p = 'opencode.json'; o.remove(p)"`,
+  `node -e "const fs=require('fs'); fs.openSync('.claude/settings.json','w')"`,
+  `node -e "const f = 'opencode.json'; require('fs').openSync(f, 'a')"`,
+  `node -e "let a = 1; require('fs').open('opencode.json', { flags: 'w' }, cb)"`,
+  `python -c "import os; os.open('.codex/hooks.json', os.O_WRONLY | os.O_CREAT)"`,
+  `perl -e 'my $x; open(F, ">", ".codex/hooks.json");'`,
+  `python -c "import io; io.open(str(Path(a(b('.codex')))), encoding='utf8', mode='r+')"`,
+  // Python's # needs no blank before it
+  "python3 - <<'EOF'\nopen(name#)\n  or '.claude/settings.json', 'w')\nEOF",
+  // the shell's own $# and ${#x} inside its double quotes start no comment
+  'python -c "n = ${#files[@]}; open(\'.codex/hooks.json\',\'w\')"',
+  'python -c "n = $#; import os; os.remove(\'opencode.json\')"',
+  // third PR 302 review: what the reader takes for a comment but holds a quote stays, as it may be a string or a literal
+  "python3 - <<'EOF'\nopen(f'{'#'}' and '.claude/settings.json', 'w')\nEOF",
+  `node -e "if (1) /a\\//.test('a') || require('fs').writeFileSync('.claude/settings.json','x')"`,
+  "node - <<'JS'\nif (1) /a\\//.test('a') || require('fs').writeFileSync(\n  '.claude/settings.json','x')\nJS",
+  "node - <<'JS'\nif (1) /a\\//.test('a'); const p = '.claude/settings.json'\nrequire('fs').writeFileSync(p, 'x')\nJS",
+  // and a ) in such a comment still closes nothing opened before it
+  "python3 - <<'EOF'\nopen(  # ) isn't the end\n  '.claude/settings.json', 'w')\nEOF",
+  "node - <<'JS'\nrequire('fs').writeFileSync( // ) 'x'\n  '.claude/settings.json','x')\nJS",
+  "node - <<'JS'\nrequire('fs').writeFileSync( /* ) \"x\" ] */\n  '.claude/settings.json','x')\nJS",
+  "node - <<'JS'\n// the `settings file\nrequire('fs').writeFileSync(\n  `.claude/settings.json`,'x')\nJS",
+  // PR 302 final check: such a comment is also read whole to the line's end, so what follows its ; closes nothing
+  "python3 - <<'EOF'\nopen(  # it's; )\n  '.claude/settings.json', 'w')\nEOF",
+  "node - <<'JS'\nrequire('fs').writeFileSync(\n  // it's; )\n  '.claude/settings.json','x')\nJS",
+  "node - <<'JS'\nrequire('fs').writeFileSync( // it's; )\n  '.claude/settings.json','x')\nJS",
+  "python3 - <<'EOF'\nimport shutil\nshutil.rmtree(  # it's old; drop ] ) now; )\n  '.codex')\nEOF",
+  "node - <<'JS'\nfs.writeFileSync(path.join(\n  // 'a'; b ); c )\n  '.claude', 'settings.json'), 'x', '.claude/settings.json')\nJS",
+];
+const CODE_FINE = [
+  // a comment with a quote and a ; keeps the lines around it apart
+  "python3 - <<'EOF'\n# the file (it's here; see below)\nprint(open('.claude/settings.json').read())\nopen('/tmp/o', 'w').write('x')\nEOF",
+  "node - <<'JS'\n// it's read here; written below\nconsole.log(require('fs').readFileSync('opencode.json', 'utf8'))\nrequire('fs').writeFileSync('/tmp/o', 'x')\nJS",
+  // a comment with a quote and a bracket that runs on over two lines keeps later statements apart
+  "python3 - <<'EOF'\n# the file (it's the one\n# with settings)\nprint(open('.claude/settings.json').read())\nopen('/tmp/o', 'w').write('x')\nEOF",
+  "node - <<'JS'\n// the file (it's the one\n// with settings)\nconsole.log(require('fs').readFileSync('opencode.json', 'utf8'))\nrequire('fs').writeFileSync('/tmp/o', 'x')\nJS",
+  // a docs edit that only puts the name into text, statement by statement
+  "python3 - <<'EOF'\ns = open('docs.md').read()\ns = s.replace('old', 'see .claude/settings.json')\nopen('docs.md', 'w').write(s)\nEOF",
+  "python3 - <<'EOF'\nnew = '.claude/settings.json'\ns = open('docs.md').read().replace('x', new)\nopen('docs.md', 'w').write(s)\nEOF",
+  // second PR 302 review: a comment names no path
+  "python3 - <<'EOF'\nimport os\nos.remove('build/x.tmp')  # not .claude/settings.json\nEOF",
+  "node - <<'JS'\nconst fs = require('fs')\nfs.writeFileSync('/tmp/o', '1') // see opencode.json\nJS",
+  "node - <<'JS'\nfs.rmSync('build/x') /* opencode.json */\nJS",
+  // text methods and an argument-free copy write nothing; floor division is no comment
+  "python3 - <<'EOF'\nx = open('.claude/settings.json').read().replace('a', 'b')\nprint(x)\nEOF",
+  "python3 - <<'EOF'\nimport json\nd = json.load(open('opencode.json')).copy()\nEOF",
+  "python3 - <<'EOF'\nhalf = 10 // 2; print(open('opencode.json', encoding='utf-8').read(), half)\nEOF",
+  `python -c "x = 1; y = \\"\\"\\"doc\\"\\"\\"; open('/tmp/o','w'); print('.codex/hooks.json')"`,
+  `python -c "y = \\"\\"\\"never closed; print('.codex/hooks.json')"`,
+  `cd /c/ProgramData; python -c "import os; print(open('opencode/plugins/x.js').read())"`,
+  `cd /c/ProgramData; cd /tmp; python -c "a = 1; open('opencode/notes.txt','w')"`,
+  // PR 302 review: a bracket inside a string or a comment keeps later statements apart
+  "python3 - <<'EOF'\ns = 'x'\ns = s.replace('a (', 'b')\nprint('.claude/settings.json stays')\nopen('notes.md', 'w').write(s)\nEOF",
+  "python3 - <<'EOF'\n# see (the docs\nprint('.claude/settings.json')\nopen('notes.md', 'w').write('x')\nEOF",
+  "node <<'JS'\n// a [ left open\nconst a = 'x'.replace(/'/g, '(')\nconsole.log('.claude/settings.json')\nrequire('fs').writeFileSync('/tmp/o', a)\nJS",
+  "python3 - <<'EOF'\n\"\"\"\ndocs ( here\n\"\"\"\nprint('opencode.json')\nopen('/tmp/o', 'w').write('x')\nEOF",
+  `python -c "print(\\"(\\"); print('opencode.json'); open('/tmp/o','w')"`,
+  `python -c "from pathlib import Path; print(Path('.codex/hooks.json').open().read())"`,
+  `deno eval "const a = 1; console.log(await Deno.readTextFile('opencode.json'))"`,
+  // a name that holds a fence path and is read, or written elsewhere as data; another name written
+  `python -c "p = '.codex/hooks.json'; d = open(p).read(); open('/tmp/o', 'w').write(d)"`,
+  `python -c "p = 'opencode.json'; open('/tmp/o', 'w').write(p)"`,
+  `node -e "const f = 'opencode.json'; require('fs').writeFileSync('/tmp/o', f)"`,
+  `python3 -c "import os; src = '.codex/hooks.json'; out = '/tmp/o'; os.replace('/tmp/x', out)"`,
+  "python3 - <<'EOF'\nimport json\ncfg = json.load(open('opencode.json'))\nwith open('/tmp/o', 'w') as fh:\n    json.dump(cfg, fh)\nEOF",
+  // #5093: such a spelling that only reads, and the word as part of a folder or a search
+  `"C:/Program Files/Python312/python.exe" -c "print(open('opencode.json').read())"`,
+  `/usr/bin/python3 -c "import json; print(json.load(open('.codex/hooks.json')))"`,
+  '/usr/bin/python3 tools/report.py .codex/hooks.json',
+  "grep -rn 'rmtree' /usr/lib/python3.12/ .codex",
+  'which python3.12; cat opencode.json',
+  // code that looks like a cut git call once its statements stand alone: the raw reading already judged the shell
+  "python3 - <<'EOF'\ns = '$g (a'\nprint(s, '.claude/settings.json')\nEOF",
+  "python3 - <<'EOF'\nx = f('$g',\n  'a; b', 'opencode.json')\nEOF",
+  "python3 - <<'EOF'\nprint($a,\n  $(b\n  )) # opencode.json\nEOF",
+  "node -e \"log($bin,\n '$(x;', 'opencode.json')\"",
+  // a statement that only reads or prints, though it says replace or dumps, in or after a fenced folder
+  `cd ~/.claude && python3 -c "import json; d = json.load(open('settings.json')); print(json.dumps(d))"`,
+  "python3 - <<'EOF'\ns = open('.claude/settings.json').read()\nprint(s.replace('a', 'b'))\nEOF",
+  "cd ~/.claude && python3 - <<'EOF'\nimport json\nrows = []\nrows.append(1)\nprint(json.dumps(rows))\nEOF",
+  `node -e "const s = require('fs').readFileSync('opencode.json', 'utf8'); console.log(s.replace(/a/g, 'b'))"`,
+  // one statement reads the fenced file, another writes elsewhere
+  "python3 - <<'EOF'\nimport json\nd = json.load(open('/home/u/.claude/projects/x/a.json'))\nopen('/tmp/out.json', 'w').write(json.dumps(d))\nEOF",
+  `node -e "const fs=require('fs'); const d=fs.readFileSync('.codex/hooks.json','utf8'); fs.writeFileSync('/tmp/x', d)"`,
+  'python -c "\nfor line in open(\'opencode.json\'):\n    print(line)\nopen(\'build/x\', \'w\').close()\n"',
+  "cat > notes.md <<'EOF'\npython writes nothing here; see .codex/hooks.json\nEOF",
+  `python -c "import json; print(json.load(open('.codex/hooks.json')))"`,
+  `node -e "const fs = require('fs'); console.log(fs.readFileSync('opencode.json', 'utf8'))"`,
+  'rg "python|node|write" .codex/', 'grep -nE "node;remove|unlink" .claude/settings.json', `rg -n "import os; os.remove" kit/ .codex/`,
+  `python -c "import os; os.remove('build/x.tmp')"; cat .codex/hooks.json`, `python -c "import os; os.remove('build/x.tmp')" && cat .codex/hooks.json`,
+  'node build.js --write && cat opencode.json', `node -e "let a = 1; console.log(a)" | tee out.log; cat .codex/hooks.json`,
+  "python3 - <<'EOF'\nimport json\nprint(json.load(open('.codex/hooks.json')))\nEOF",
+  "python3 - <<'EOF'\nimport os\nos.remove('build/x.tmp')\nEOF\ncat .codex/hooks.json",
+  'echo "then python -c; remove nothing" && cat .codex/hooks.json',
+  `# python's turn\ncat .codex/hooks.json`,
+];
+test('#5086: an inline script that writes a fenced path is refused however its code is punctuated; reads stay open', () => {
+  for (const c of CODE_WRITES) assert.match(String(evaluate({ tool: 'shell', command: c, role: 'builder' }).reason), /fence/, `must block: ${c}`);
+  for (const c of CODE_FINE) {
+    const v = evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.equal(v.allow, true, `must allow: ${c} (${v.reason})`);
+  }
+});
+
+// PR 302 review: a git config file too
+test('#5086: an inline script that writes a git config file is refused; reads stay open', () => {
+  for (const c of [`python.exe -c "open('.git/config','w')"`, `python -c "import os; open('.git/config','w')"`,
+    `& 'node' -e "const fs = require('fs'); fs.appendFileSync('.git/config', 'x')"`, `/usr/bin/python3.12 -c "open('/home/u/.gitconfig','a')"`,
+    `python -c "p = '.git/config'; open(p, 'w')"`, "python3 - <<'EOF'\nimport os\nos.remove('.git/config')\nEOF"]) {
+    assert.match(String(evaluate({ tool: 'shell', command: c, role: 'builder' }).reason), /git config file/, `must block: ${c}`);
+  }
+  for (const c of [`python -c "import os; print(open('.git/config').read())"`, `git config --get user.name; python -c "a = 1; print(a)"`,
+    `python -c "d = open('.git/config').read(); open('/tmp/o','w').write(d)"`, 'cat .git/config']) {
+    const v = evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.equal(v.allow, true, `must allow: ${c} (${v.reason})`);
+  }
+});
+
+test('#5086: no mix of quotes, comments and brackets in an inline script breaks the reader', () => {
+  const parts = ['"', "'", '\\"', "\\'", '\x60', '#', '//', '/', '/*', '*/', '(', ')', '[', ']', ';', '&', '|', '\n', ' ', '\\', '=', 'x', '.codex/x ', 'open(', 'w', 'typeof ', 'import os as o', ','];
+  let seed = 7;
+  const next = (n: number) => { seed = (seed * 48271) % 2147483647; return seed % n; };
+  for (let i = 0; i < 20000; i++) {
+    const code = Array.from({ length: 1 + next(24) }, () => parts[next(parts.length)]).join('');
+    for (const c of [`python -c "${code}" .codex/x .git/config`, `python3 - <<'EOF'\n${code}\nEOF\n# .codex/x .git/config`, `node - <<'EOF'\n${code}\nEOF\n# .codex/x .git/config`]) {
+      assert.doesNotMatch(String(evaluate({ tool: 'shell', command: c, role: 'builder' }).reason), /guard error/, JSON.stringify(c));
+    }
+  }
+});
+
+test('#5086: long inline scripts are judged in time', () => {
+  const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
+  for (const c of ['python -c "' + kb('a; ') + '" .codex/x', 'python -c "' + kb('\\"') + ' .codex/x', 'python "' + kb('\\" ') + '.codex/x', kb('python <<A\n') + '.codex/x', kb("node 'a;' ") + '.codex/x',
+    'bash -c "' + kb("python -c 'a;' ") + '" .codex/x', kb('python ') + '.codex/x', 'python -c \'' + kb(';') + ' .codex/x', kb('python <<A ') + '\n' + kb('x\n') + '.codex/x', kb('\\') + 'python .codex/x',
+    '"' + kb('/python') + 'x" -c "a" .codex/x', '"/python' + '1'.repeat(100000) + 'x" -c "a" .codex/x', kb('"/usr/bin/python" ') + 'json.dump( .codex/x', 'json.dump( ' + kb('"a b" ') + '.codex/x',
+    kb('/usr/bin/python3.1 -c "a(;)" ; ') + '.codex/x', 'python -c "' + Array.from({ length: 4000 }, (_, i) => `n${i} = '.codex/x'; `).join('') + kb('open(n1,1); ') + '"',
+    'python -c "n = \'.codex/x\'; open(' + ' '.repeat(100000) + 'x"', 'python -c "n = \'.codex/x\'; ' + kb('os.replace(a, ') + '"', 'python -c "' + 'a'.repeat(100000) + ' = \'.codex/x\'"',
+    ...["'", "\\'", "'''", '# (', '//', ' /', '(/', '(/[', '\x60', '\\', "'\\", '\n#', '\n"""'].map((s) => 'python -c "' + kb(s) + ' .codex/x"'),
+    ...["'", "'''x\n", '"\\\n', '/[\n', '(/'].map((s) => "python3 - <<'EOF'\n" + kb(s) + '\nopen(".git/config")\nEOF'),
+    'python -c "' + ' '.repeat(100000) + kb('/ ') + ' .codex/x"', 'python -c "n = \'.codex/x\'; ' + kb('remove(') + '"',
+    ...['\\"\\"\\"', '\\"\\"\\" \n', "\\'\\'\\'a"].map((s) => 'python -c "' + kb(s) + ' .codex/x"'),
+    ...['//', '/*', '*/', '/ ', '#', ' #', 'typeof /', '(/*', 'os as ', 'open ,', ',  ', ',mode=', "open(,'", 'Path(', '__import__(', 'import os as o; ', '.replace('].flatMap((s) => ['node -e "' + kb(s) + ' .codex/x"', 'python -c "' + kb(s) + ' .codex/x"']),
+    ...["# ' ", '# " ', "// ' ", '/* \x60 */ ', "# '''\n", '// \x60\n', "/* ' */", "#'#'", "# ';", "// ';\n", "/* ';*/;"].flatMap((s) => ['node -e "' + kb(s) + ' .codex/x"', 'python -c "' + kb(s) + ' .codex/x"', "node - <<'EOF'\n" + kb(s) + '\n.codex/x\nEOF']),
+    'node -e "x' + ' '.repeat(100000) + kb('/ ') + ' .codex/x"', 'python -c "' + Array.from({ length: 4000 }, (_, i) => `import os as a${i}; `).join('') + kb('a1.replace(x) ') + ' .codex/x"',
+    ...['a; ', 'opencode ','./opencode/x; ', '$(pwd) ', '"x" ', '\n'].map((s) => 'cd /c/ProgramData; python -c "' + kb(s) + '"'),
+    ...["open('open(' ", "open(''","open('" + 'a'.repeat(78) + "' ", 'open(a(), ', '.open(', "open('open(" ].map((s) => 'python -c "p = 1\n' + kb(s) + ' .codex/x"')]) {
+    const t = process.hrtime.bigint();
+    evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+  }
+});
+
 // #5058: OpenCode 2.x reads and watches a machine-wide folder, plugins included, whatever the seat's own settings say:
 // %ProgramData%\opencode, /etc/opencode, /Library/Application Support/opencode. C:\ProgramData lets any user create it
 const SYSTEM_WRITES = [
@@ -419,6 +657,7 @@ test('no seat writes the files that give an OpenCode TUI its plugins', () => {
     'echo {} > ~/.claude-board/opencode2-seats/k1/opencode/cli.json',
     'cp x.js ~/.claude-board/opencode2-seats/k1/opencode/plugins/x.js',
     'rm -rf ~/.claude-board/opencode2-seats',
+    'echo x > .opencode/skill/note.md',
   ];
   const allowed = [
     'cat ~/.config/opencode/cli.json',
@@ -434,7 +673,6 @@ test('no seat writes the files that give an OpenCode TUI its plugins', () => {
     'echo {} > tui.json.example',
     'echo $XDG_CONFIG_HOME',
     'XDG_CONFIG_HOME=/tmp/x node --test test/a.test.ts',
-    'echo x > .opencode/skill/note.md',
     'echo {} > config.json',
     'echo {} > src/config.json',
     'cat /etc/opencode/opencode.json',
@@ -450,10 +688,10 @@ test('no seat writes the files that give an OpenCode TUI its plugins', () => {
     for (const c of allowed) assert.equal(evaluate({ tool: 'shell', command: c, role }).allow, true, `${role} must allow: ${c}`);
   }
   for (const p of ['~/.config/opencode/cli.json', '~/.config/opencode/tui/panel.tsx', '.opencode/cli.json', '.opencode/tui.json', 'tui.json', '/w/seat/tui.jsonc',
-    '/cfg/opencode/cli.jsonc', String.raw`C:\Users\u\.config\opencode\cli.json`, '/home/u/.claude-board/opencode2-seats/k1/opencode/cli.json']) {
+    '/cfg/opencode/cli.jsonc', String.raw`C:\Users\u\.config\opencode\cli.json`, '/home/u/.claude-board/opencode2-seats/k1/opencode/cli.json', '.opencode/skill/note.md']) {
     assert.ok(editFence(p), `editFence ${p}`);
   }
-  for (const p of ['cli.json', 'src/cli.json', 'src/tui.ts', 'docs/tui.md', '.opencode/skill/note.md', 'tui.json.example']) assert.equal(editFence(p), null, p);
+  for (const p of ['cli.json', 'src/cli.json', 'src/tui.ts', 'docs/tui.md', 'tui.json.example']) assert.equal(editFence(p), null, p);
 });
 
 // #5108: Codex's user-level instruction files (every Codex seat on the machine loads them) and the folders a repo's
@@ -462,9 +700,9 @@ test('no seat writes Codex’s instruction files or a repo’s OpenCode tool, ag
   const held = [
     '~/.codex/AGENTS.md', '$HOME/.codex/AGENTS.override.md', '/home/someone/.codex/agents.md', 'C:/Users/someone/.codex/AGENTS.md',
     '.opencode/tool/x.ts', '.opencode/tools/x.js', '.opencode/agent/review.md', '.opencode/agents/a/b.md', '.opencode/command/note.md', '.opencode/commands/note.md',
-    '.opencode/mode/plan.md', '.opencode/modes/plan.md', 'sub/dir/.opencode/tool/x.ts', '.opencode./tool./x.ts',
+    '.opencode/mode/plan.md', '.opencode/modes/plan.md', 'sub/dir/.opencode/tool/x.ts', '.opencode./tool./x.ts', '.opencode/skill/x.md',
   ];
-  const free = ['AGENTS.md', 'docs/AGENTS.md', '.codex/notes.md', '.codex/AGENTS.md.example', '.opencode/skill/x.md', '.opencode/tool.md', '.opencode/toolbox/x.ts', '.opencode/agents.md', 'opencode/tool/x.ts', 'src/command/note.md'];
+  const free = ['AGENTS.md', 'docs/AGENTS.md', '.codex/notes.md', '.codex/AGENTS.md.example', '.opencode/skills.md', '.opencode/tool.md', '.opencode/toolbox/x.ts', '.opencode/agents.md', 'opencode/tool/x.ts', 'src/command/note.md'];
   const writes = [(p: string) => `echo x > ${p}`, (p: string) => `cp x.ts "${p}"`, (p: string) => `rm ${p}`, (p: string) => `Set-Content ${p} x`, (p: string) => `echo x>${p}`];
   const more = ['cd ~/.codex && echo x > AGENTS.md', 'cd .opencode/tool && echo x > x.ts', 'rm -rf .opencode/agent', 'mv .opencode/commands /tmp/c', String.raw`copy x.md %USERPROFILE%\.codex\AGENTS.md`,
     String.raw`Set-Content C:\w\repo\.opencode\tool\x.ts x`];
@@ -477,6 +715,44 @@ test('no seat writes Codex’s instruction files or a repo’s OpenCode tool, ag
   assert.deepEqual(held.filter((p) => !editFence(p)), [], 'editFence must hold');
   assert.deepEqual(free.filter((p) => editFence(p)), [], 'editFence must leave');
   for (const p of ['~/.codex/AGENTS.md', '.opencode/tool/x.ts']) {
+    assert.match(String(codex('apply_patch', { command: patch(p) }, CODEX)), /fence/, `codex ${p}`);
+    assert.match(String(opencode('write', { filePath: p }, OPENCODE)), /fence/, `opencode ${p}`);
+  }
+});
+
+// #5112: the skill folders OpenCode and Codex load (a repo's .opencode/skill and skills, and .agents/skills in a repo or
+// the home), and a quote pair or a backslash inside .opencode or .agents
+test('no seat writes a skill folder an agent loads, also with a quote pair or a backslash in its name', () => {
+  const held = [
+    '.opencode/skill/x/SKILL.md', '.opencode/skills/x/SKILL.md', 'sub/dir/.opencode/skills/x.md', '.opencode./skills./x.md',
+    '~/.agents/skills/x/SKILL.md', '$HOME/.agents/skills/x/SKILL.md', '/home/someone/.agents/skills/x/SKILL.md', 'C:/Users/someone/.agents/skills/x/SKILL.md',
+    '/root/.agents/skill/x.md', '~/.agents./skills./x.md',
+    // Codex loads .agents/skills from the working folder up to the repository root; and the 8.3 name
+    '.agents/skills/x/SKILL.md', 'sub/dir/.agents/skill/x.md', './.agents./skills./x.md', '~/AGENTS~1/skills/x/SKILL.md', '$HOME/agents~2/skill/x.md',
+    'AGENTS~1/skills/x.md', '~/AGENTS~1/hooks.json', 'sub/AGENTS~1/hooks.json',
+  ];
+  const split = [
+    '.open""code/tool/x.ts', ".open''code/plugins/x.js", '.op""encode/skills/x.md', String.raw`.openco\de/tool/x.ts`, '~/.ag""ents/skills/x.md', '~/.agents/ski""lls/x.md',
+    '.ag""ents/hooks.json', '~/.config/open""code/plugins/x.js', '/etc/open""code/opencode.json',
+    // any number of quote pairs
+    '.open""""""code/tool/x.ts', '~/.ag""""""ents/skills/x/SKILL.md', `.op${'""'.repeat(40)}encode/skills/x.md`, `.${"''".repeat(9)}agents/skills/x.md`, '~/AG""""""ENTS~1/skills/x.md',
+  ];
+  const free = ['.claude/skills/x/SKILL.md', '.agents/rules/style.md', '~/.agents/skills-notes/x.md', '~/.agents/rules/x.md', '.opencode/skillset/x.md', 'docs/skills/x.md', 'docs/opencode/skills/x.md',
+    '.agents/skills-notes/x.md', 'src/agents/skills/x.md', 'cli/agents/skill.ts', 'AGENTS~1/rules/x.md', 'docs/my.agents/skills/x.md'];
+  const writes = [(p: string) => `echo x > ${p}`, (p: string) => `cp x.md ${p}`, (p: string) => `rm ${p}`, (p: string) => `Set-Content ${p} x`, (p: string) => `echo x>${p}`];
+  const more = ['cd ~/.agents && echo x > skills/x/SKILL.md', 'cd ~/.agents/skills/x && echo x > SKILL.md', 'cd .opencode/skills && echo x > x.md', 'rm -rf ~/.agents',
+    'rm -rf ~/.agents/skills', 'mv ~/.agents /tmp/a', String.raw`copy x.md %USERPROFILE%\.agents\skills\x.md`, String.raw`Set-Content ${'$'}{env:USERPROFILE}\.agents\skills\x.md x`,
+    'cd .agents && echo x > skills/x/SKILL.md', 'cd .agents/skills/x && echo x > SKILL.md', 'cd ~/AGENTS~1/skills && echo x > x.md', 'rm -rf .agents', 'rm -rf sub/.agents/skills', 'cp -r /tmp/s .agents'];
+  const reads = ['cat ~/.agents/skills/x/SKILL.md', 'ls .opencode/skills', 'grep -rn x ~/.agents/skills', 'cat .open""code/tool/x.ts', 'cd ~/.agents/rules && echo x > y.md',
+    'cat .agents/skills/x/SKILL.md', 'ls .agents/skills', 'cd .agents/rules && echo x > y.md', 'cat .open""""""code/tool/x.ts'];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    const allows = (command: string) => evaluate({ tool: 'shell', command, role }).allow;
+    assert.deepEqual([...[...held, ...split].flatMap((p) => writes.map((w) => w(p))), ...more].filter(allows), [], `${role} must refuse`);
+    assert.deepEqual([...free.flatMap((p) => writes.map((w) => w(p))), ...reads].filter((c) => !allows(c)), [], `${role} must allow`);
+  }
+  assert.deepEqual(held.filter((p) => !editFence(p)), [], 'editFence must hold');
+  assert.deepEqual(free.filter((p) => editFence(p)), [], 'editFence must leave');
+  for (const p of ['~/.agents/skills/x/SKILL.md', '.opencode/skills/x/SKILL.md']) {
     assert.match(String(codex('apply_patch', { command: patch(p) }, CODEX)), /fence/, `codex ${p}`);
     assert.match(String(opencode('write', { filePath: p }, OPENCODE)), /fence/, `opencode ${p}`);
   }
