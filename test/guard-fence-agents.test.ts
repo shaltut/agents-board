@@ -405,7 +405,7 @@ test('no seat writes the files that give an OpenCode TUI its plugins', () => {
     'echo {} > tui.json.example',
     'echo $XDG_CONFIG_HOME',
     'XDG_CONFIG_HOME=/tmp/x node --test test/a.test.ts',
-    'echo x > .opencode/command/note.md',
+    'echo x > .opencode/skill/note.md',
     'echo {} > config.json',
     'echo {} > src/config.json',
     'cat /etc/opencode/opencode.json',
@@ -424,7 +424,33 @@ test('no seat writes the files that give an OpenCode TUI its plugins', () => {
     '/cfg/opencode/cli.jsonc', String.raw`C:\Users\u\.config\opencode\cli.json`, '/home/u/.claude-board/opencode2-seats/k1/opencode/cli.json']) {
     assert.ok(editFence(p), `editFence ${p}`);
   }
-  for (const p of ['cli.json', 'src/cli.json', 'src/tui.ts', 'docs/tui.md', '.opencode/command/note.md', 'tui.json.example']) assert.equal(editFence(p), null, p);
+  for (const p of ['cli.json', 'src/cli.json', 'src/tui.ts', 'docs/tui.md', '.opencode/skill/note.md', 'tui.json.example']) assert.equal(editFence(p), null, p);
+});
+
+// #5108: Codex's user-level instruction files (every Codex seat on the machine loads them) and the folders a repo's
+// OpenCode runs tools from and loads agents, commands and modes from
+test('no seat writes Codex’s instruction files or a repo’s OpenCode tool, agent, command or mode folders', () => {
+  const held = [
+    '~/.codex/AGENTS.md', '$HOME/.codex/AGENTS.override.md', '/home/someone/.codex/agents.md', 'C:/Users/someone/.codex/AGENTS.md',
+    '.opencode/tool/x.ts', '.opencode/tools/x.js', '.opencode/agent/review.md', '.opencode/agents/a/b.md', '.opencode/command/note.md', '.opencode/commands/note.md',
+    '.opencode/mode/plan.md', '.opencode/modes/plan.md', 'sub/dir/.opencode/tool/x.ts', '.opencode./tool./x.ts',
+  ];
+  const free = ['AGENTS.md', 'docs/AGENTS.md', '.codex/notes.md', '.codex/AGENTS.md.example', '.opencode/skill/x.md', '.opencode/tool.md', '.opencode/toolbox/x.ts', '.opencode/agents.md', 'opencode/tool/x.ts', 'src/command/note.md'];
+  const writes = [(p: string) => `echo x > ${p}`, (p: string) => `cp x.ts "${p}"`, (p: string) => `rm ${p}`, (p: string) => `Set-Content ${p} x`, (p: string) => `echo x>${p}`];
+  const more = ['cd ~/.codex && echo x > AGENTS.md', 'cd .opencode/tool && echo x > x.ts', 'rm -rf .opencode/agent', 'mv .opencode/commands /tmp/c', String.raw`copy x.md %USERPROFILE%\.codex\AGENTS.md`,
+    String.raw`Set-Content C:\w\repo\.opencode\tool\x.ts x`];
+  const reads = ['cat ~/.codex/AGENTS.md', 'ls .opencode/tool', 'git log -- .opencode/agent', 'grep -rn x .opencode/command'];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    const allows = (command: string) => evaluate({ tool: 'shell', command, role }).allow;
+    assert.deepEqual([...held.flatMap((p) => writes.map((w) => w(p))), ...more].filter(allows), [], `${role} must refuse`);
+    assert.deepEqual([...free.flatMap((p) => writes.map((w) => w(p))), ...reads].filter((c) => !allows(c)), [], `${role} must allow`);
+  }
+  assert.deepEqual(held.filter((p) => !editFence(p)), [], 'editFence must hold');
+  assert.deepEqual(free.filter((p) => editFence(p)), [], 'editFence must leave');
+  for (const p of ['~/.codex/AGENTS.md', '.opencode/tool/x.ts']) {
+    assert.match(String(codex('apply_patch', { command: patch(p) }, CODEX)), /fence/, `codex ${p}`);
+    assert.match(String(opencode('write', { filePath: p }, OPENCODE)), /fence/, `opencode ${p}`);
+  }
 });
 
 // PR 263 re-review: the 2.x launcher refuses to start inside a running 2.x seat only while CB_OPENCODE2_ACTIVE is set; a
@@ -1170,9 +1196,33 @@ test('a read with an arrow in quoted text, and a redirect to an ordinary quoted 
   assert.deepEqual(blocked, []);
 });
 
+// #5097: the git config write rule reads a quoted or escaped target as the whole word too
+test('a quoted or escaped redirect target that names a git config file is judged as the whole word', () => {
+  const targets = ['.git/config', '.gitconfig', '.git/config.worktree', '.git/worktrees/w/config', '.config/git/config'];
+  const passed: string[] = [];
+  for (const target of targets) {
+    for (const form of WORD_FORMS) {
+      const c = form(target);
+      if (shell(c, 'builder')) passed.push(c);
+    }
+  }
+  const more = ['echo x > "a;b/../.git/config"', 'echo x > ".git/x y/../config"', 'echo x > ".git/con""fig"', 'echo x > "a b/../.git/c\\onfig"', 'echo x >> "C:\\Users\\some one\\.gitconfig"',
+    'printf x > "$HOME/a b/../.gitconfig"'];
+  for (const role of ['builder', 'lead']) for (const c of more) if (shell(c, role)) passed.push(`${role}: ${c}`);
+  assert.deepEqual(passed.slice(0, 40), [], `${passed.length} of ${targets.length * WORD_FORMS.length + 2 * more.length} allowed`);
+});
+
+test('a read of a git config file with an arrow in quoted text, and a redirect elsewhere, pass', () => {
+  const blocked: string[] = [];
+  for (const c of ['cat .git/config > "my notes/out.txt"', 'grep -n "a > b" ".git/config"', 'grep -rn "x -> y" .gitconfig', 'echo x > "a b/../.git/info/exclude"', 'echo x > "a b/config"',
+    'echo x > "notes/git config.md"', 'echo "see > the .git folder, then config"', 'git config --get user.name > "a b/n.txt"', 'cat ".git/config" 2>"/tmp/x y.log"',
+    'git commit -m "x > \'a b/../.git/config\' is refused"', 'cb log 1 "echo x > \'a b/../.git/config\'"']) if (!shell(c, 'builder')) blocked.push(c);
+  assert.deepEqual(blocked, []);
+});
+
 test('long runs of redirects and quotes are judged in time', () => {
   const n = 40000;
-  for (const c of [`echo ${'>"'.repeat(n)} .codex`, `echo ${'> "a'.repeat(n)} .codex`, `echo ${'>">'.repeat(n)} .codex`,
+  for (const c of [`echo ${'>"config '.repeat(n)} x`, `echo ${'> "a'.repeat(n)} config`, `echo > "${'config '.repeat(n)}"`, `bash -c '${'>\\"config'.repeat(n)}`,`echo ${'>"'.repeat(n)} .codex`, `echo ${'> "a'.repeat(n)} .codex`, `echo ${'>">'.repeat(n)} .codex`,
     `echo ${'>$('.repeat(n)} .codex`, `echo > "${'a '.repeat(n)}" .codex`, `echo ${'>\'a>"'.repeat(n)} .codex`, `echo ${'> a\\ '.repeat(n)} .codex`,
     `echo ${'x > "a b" '.repeat(n)}.codex`, `echo < ${'>"x>\\"'.repeat(n)} .codex`, `echo ${'>\x60'.repeat(n)} .codex`, `echo ${'>"$('.repeat(n)} .codex`, `echo ${'>$("'.repeat(n)} .codex`,
     `echo > "$(${'"'.repeat(n * 4)} .codex`, `pwsh -c "${'> ""'.repeat(n)} .codex`, `bash -c '${">'\\''".repeat(n)} .codex`, `${"\\'".repeat(n * 4)} > x .codex`, `bash -c '${'>\'"\'"\''.repeat(n)} .codex`,

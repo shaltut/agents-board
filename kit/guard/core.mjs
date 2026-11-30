@@ -1403,23 +1403,25 @@ function aliasReason(hitText) {
 // path is read once from each start)
 const GIT_CONFIG_FILE = /(?:^|[\s"'=:(\\/~<>])(?:\.git[\\/]+(?:(?:worktrees|modules)[\\/]+[^\s"';&|)>\\/]+[\\/]+)?config(?:\.worktree)?|\.gitconfig|\.config[\\/]+git[\\/]+config|gitconfig)(?=[\s"';&|)<>`]|$)/i;
 const GIT_CONFIG_WRITE = 'a write to a git config file (.git/config, ~/.gitconfig and the like) can add an alias or include that renames a git subcommand past the commit, push and merge rules: change a setting with git config (never alias.* or include.*); one that needs the file itself: cb ask';
+// (config with quote pairs or backslashes inside, as unhide reads it; one cheap test, not an unhide pass per command)
+const CONFIG_HINT = /c\W*o\W*n\W*f\W*i\W*g/i;
 // per segment, like the fence: the segment names a git config file and redirects into it or has a writer (not git: git
 // config's own writes are gitHides'); the joined text is judged as well as the raw lines (rawAndJoined)
 // #5086: and an inline script's statements, as the fence reads them
 function gitConfigFileWrite(raw) {
   const why = rawAndJoined(gitConfigFileWriteOne)(raw);
-  if (why || !GIT_CONFIG_HINT.test(raw)) return why;
+  if (why || !CONFIG_HINT.test(raw)) return why;
   const marked = codeMarked(raw);
   return marked ? gitConfigFileWriteOne(marked, true) : null;
 }
-// (config with quote pairs or backslashes inside, as unhide reads it; one cheap test, not an unhide pass per command)
-const GIT_CONFIG_HINT = /c\W*o\W*n\W*f\W*i\W*g/i;
 function gitConfigFileWriteOne(command, statements = false) {
-  if (!GIT_CONFIG_HINT.test(command)) return null;
+  if (!CONFIG_HINT.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '> ').replace(BOTH_TO, '> ');
   // the fence's spellings of a path: quote pairs and a backslash inside a word, ./ and seg/../ folded (.git/con""fig)
   const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f));
   const judge = statements ? statementJudge(named) : null;
+  // #5097: a quoted or escaped target as the whole word, which a segment's cut at a quoted separator would hide
+  if (!statements && spelledRedirect(text, spelledAs(CONFIG_HINT, named))) return GIT_CONFIG_WRITE;
   for (const seg of text.match(SEGMENTS) ?? []) {
     if (judge) {
       if (seg.startsWith(CODE_MARK) && judge(seg)) return GIT_CONFIG_WRITE;
@@ -1793,6 +1795,9 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 // password. So tui.json[c] anywhere, cli.json[c] and config.json[c] in an opencode or .opencode folder (the bare names
 // are too common), and, since a plugin file may have any name, all of the config folders 2.x reads outside the home's
 // .config: one named by XDG_CONFIG_HOME (a seat's own is one), the Windows roaming folder and the machine's folders
+// #5108: AGENTS.md and AGENTS.override.md in a .codex folder (~/.codex's are instructions every Codex seat on the
+// machine loads), and a repo's .opencode tool, agent, command and mode folders, singular or plural, as OpenCode scans
+// them: custom tools run code, the others are instructions and permissions
 // In a 2.x seat XDG_CONFIG_HOME is the board-made folder itself, which a seat never has to write, and a link planted in
 // it under any name reaches the installed guard two levels up (PR 275 reviews). So, as ~/.claude-board is, it is held
 // whole, whatever follows: any use of the value, read by its opening alone ($X, ${X...}, $env:X, ${env:X}, %X...% and
@@ -1800,7 +1805,7 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])XDG_CONFIG_HOME(?!\w)/i;
 const OPENCODE_FOLDER_AT = String.raw`(?:\$\{?(?:env:)?(?:APPDATA|PROGRAMDATA)\}?|%(?:APPDATA|PROGRAMDATA)%|AppData[\\/]+Roaming|ProgramData|Application Support|[\\/]etc)[\\/]+opencode\.*`;
 const OPENCODE_UI = String.raw`tui\.jsonc?\.*|(?:\.?opencode\.*|openco~\d)[\\/]+(?:cli|config)\.jsonc?\.*|` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]+[^\s"';&|)>]*)?`;
-const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml)\.*|[\\/]*)|\.agents\.*[\\/]+hooks\.json\.*|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+plugins?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
+const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|\.agents\.*[\\/]+hooks\.json\.*|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
 // #4551 (review 68-m3): bash's $USERPROFILE (Git Bash has it) and PowerShell's ${env:USERPROFILE} too
 const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%|[\\/](?:Users|home)[\\/]+[^\\/\s"';&|)>]+|[\\/]root)[\\/]+`;
 // #4964: a hidden-folder glob under a home folder that hides Pi's name (~/.?i, ~/.[p]i, ~/.*) with agent behind it
@@ -3217,14 +3222,16 @@ function targetWord(text, from, esc, outer) {
 }
 // what ends a word for fencePath, held together when quotes made it part of one
 const WORD_BREAKS = /[\s"';&|()<>]+/g;
+// is such a word, as written or with its blanks and separators held together, a path the rule guards?
+const spelledAs = (hint, guarded) => (word) => hint.test(word) && (guarded(` ${word}`) || guarded(` ${word.replace(WORD_BREAKS, '_')}`));
 // the command as written, and again with the quote idioms and escaped quotes read as marks
-function spelledRedirect(text) {
+function spelledRedirect(text, hit) {
   const plain = text.replaceAll(MARK, '_').replaceAll(MARK2, '_'), idioms = plain.replace(QUOTE_IDIOM, MARK);
   const views = [plain, idioms, idioms.replace(ESCAPED_QUOTE, MARK), plain.replace(SINGLE_RUN, MARK), idioms.replace(DOUBLE_RUN, MARK2)];
-  return [...new Set(views)].some(redirectWords);
+  return [...new Set(views)].some((view) => redirectWords(view, hit));
 }
 // every > is read, one inside quotes too. bashReader says which quote holds it; where it cannot follow, none is assumed
-function redirectWords(text) {
+function redirectWords(text, hit) {
   const bash = bashReader(text), limit = 8 * text.length + 4096;
   let spent = 0;
   for (let at = text.indexOf('>'); at >= 0; at = text.indexOf('>', at + 1)) {
@@ -3238,7 +3245,7 @@ function redirectWords(text) {
       // targets that read each other over and over are no real command: fail closed, and stay linear
       spent += read;
       if (spent > limit) return true;
-      if (word !== null && RAW_HINT.test(word) && (fencePath(` ${word}`) || fencePath(` ${word.replace(WORD_BREAKS, '_')}`))) return true;
+      if (word !== null && hit(word)) return true;
     }
   }
   return false;
@@ -3502,7 +3509,7 @@ function fenceWriteOne(command, statements = false) {
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
   if (!statements && GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
   // #5094: before the whole text is asked for a fence path, as a quoted blank can hide one from it
-  if (!statements && spelledRedirect(text)) return FENCE;
+  if (!statements && spelledRedirect(text, spelledAs(RAW_HINT, fencePath))) return FENCE;
   if (!fencePath(text)) return null;
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
