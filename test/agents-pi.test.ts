@@ -187,6 +187,20 @@ test('#5158: only herdr stall/timeout codes are unconfirmed; other refusals stil
   assert.equal(other.calls.length, 1);
 });
 
+test('#5168: herdr log lines around stall/timeout JSON never turn an uncertain submission into a retry', async () => {
+  for (const code of ['agent_prompt_stalled', 'timeout']) for (const stream of ['stderr', 'stdout']) {
+    for (const output of [
+      `herdr: waiting for connection\n${JSON.stringify({ error: { code } })}\n`,
+      `${JSON.stringify({ error: { code } }, null, 2)}\r\nherdr: connection closed\r\n`,
+    ]) {
+      const rec = recorder({ status: 1, [stream]: output });
+      assert.deepEqual(await createPiAdapter(rec.run).deliver(seat(), 'synthetic body'),
+        { unconfirmed: code === 'timeout' ? 'timeout' : 'stalled' }, `${stream}: ${output}`);
+      assert.equal(rec.calls.length, 1, 'only one submission');
+    }
+  }
+});
+
 test('relay-seat: pi is HERDR_NAMED so a nameless pi relay reads dead and herdrNameForPane matches kind pi', () => {
   assert.equal(namelessDead('pi', undefined), true);
   assert.equal(namelessDead('pi', 'demo-b1-pc'), false);

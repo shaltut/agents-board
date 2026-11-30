@@ -61,3 +61,35 @@ test('many small -c commands, long argument lists and long caret runs are judged
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
   }
 });
+
+// PR 323 review 2
+test('positional parameters in a bash -c string: $@, $*, defaults, shift, set --, $0 and an option before the string', () => {
+  refused([
+    `bash -c 'tee "$@"' _ .claude/settings.json`, `bash -c 'tee $*' _ .codex/hooks.json`, `bash -c 'tee "\${1:-y}"' _ .claude/settings.json`, `bash -c 'shift; tee "$1"' _ a .claude/settings.json`,
+    `sh -c 'echo x > "$0"' .claude/settings.json`, `bash -c -- 'tee "$1"' _ .codex/hooks.json`, `bash -c -e 'tee "$@"' _ .claude/settings.json`, `bash -c 'set -- .claude/settings.json; tee "$1"'`,
+    `bash -ec 'echo x > "$1"' _ .claude/settings.json`, `bash -c 'echo x > "\${1}"' _ .codex/hooks.json`, `bash -c 'shift 2; tee "$1"' _ a b .claude/settings.json`, `bash -c 'tee "\${@}"' _ .codex/hooks.json`,
+    `bash -c -o pipefail 'echo x > "$0"' .claude/settings.json`, `bash -c 'tee "\${2:-.codex/hooks.json}"' _ a`, `sh -c 'shift; shift; echo x >> "$1"' _ a b .claude/settings.json`,
+  ]);
+});
+
+test('ANSI-C quotes read the unicode and control escapes as bash does', () => {
+  refused([
+    String.raw`bash -c $'echo x > \u002eclaude/settings.json'`, String.raw`bash -c $'echo x > \U0000002ecodex/hooks.json'`, String.raw`bash -c $'echo x > .claude/settings.json \cA'`,
+    String.raw`bash -c $'echo x > \u002ecodex/hooks.json'`, String.raw`bash -c "bash -c $'tee \u002eclaude/settings.json'"`,
+  ]);
+});
+
+test('cmd: //c from Git Bash, "" quotes and a %VAR:~0,0% that expands to nothing', () => {
+  refused([
+    String.raw`cmd //c "echo x > .claude\settings.json"`, String.raw`cmd /c "echo x > .cl""aude\settings.json"`, String.raw`cmd /c "echo x > .cl%X:~0,0%aude\settings.json"`,
+    String.raw`cmd //c "echo x > .cl%X:~0,0%aude\settings.json"`, String.raw`cmd.exe //k "echo x > .co^dex\hooks.json"`, String.raw`pwsh -c 'cmd //c "echo x > .cl%X:~0,0%aude\settings.json"'`,
+    String.raw`cmd /c "echo x > .c""l""aude\settings.json"`,
+  ]);
+});
+
+test('positional and cmd shapes that touch no fenced file stay allowed', () => {
+  for (const c of [`bash -c 'cat "$@"' _ .claude/settings.json`, `bash -c 'tee "$1"' _ notes.txt`, `bash -c 'shift; cat "$1"' _ a .claude/settings.json`, `bash -c 'echo "$#"' _ .claude/settings.json`,
+    String.raw`cmd //c "type .claude\settings.json"`, String.raw`cmd /c "echo x > notes.txt"`, `bash -c -- 'echo "$0"' .codex/hooks.json`, `bash -c 'echo \${1:-y}' _ .claude/settings.json`]) {
+    assert.equal(run('builder', c).allow, true, c);
+  }
+});

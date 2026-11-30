@@ -4086,6 +4086,10 @@ function decodeWord(text, i, ps) {
           const e = text[++i], hex = e === 'x' ? /^[\da-f]{1,2}/i.exec(text.slice(i + 1, i + 3)) : null, oct = /^[0-7]{1,3}/.exec(text.slice(i, i + 3));
           if (hex) { value += String.fromCharCode(parseInt(hex[0], 16)); i += hex[0].length; }
           else if (oct) { value += String.fromCharCode(parseInt(oct[0], 8)); i += oct[0].length - 1; }
+          else if (e === 'u' || e === 'U') {
+            const code = /^[\da-f]{1,8}/i.exec(text.slice(i + 1, i + (e === 'u' ? 5 : 9)));
+            if (code && parseInt(code[0], 16) <= 0x10ffff) { value += String.fromCodePoint(parseInt(code[0], 16)); i += code[0].length; } else value += `\\${e}`;
+          } else if (e === 'c' && i + 1 < n) value += String.fromCharCode(text.charCodeAt(++i) & 31);
           else value += ANSI_CHAR[e] ?? `\\${e}`;
         } else value += d;
       }
@@ -4111,12 +4115,41 @@ function decodeWord(text, i, ps) {
 // PowerShell, the others: bash). Every word after a -c style flag counts, not only the next (bash -ce, -c --, -c -e), and
 // the arguments of one such command are also joined as eval and PowerShell's -Command join them (eval 'echo x >' file)
 const CMD_CARET = /\^(.)/g;
-const POSITIONAL = /\$(?:\d|\{\d\})/;
-const POSITIONAL_G = /\$(?:(\d)|\{(\d)\})/g;
+// cmd keeps its quotes out of what it runs, and %X:~0,0% is nothing
+const CMD_EMPTY = /%[^%\s:]{1,40}:~-?\d+,0%/g;
+// bash -c 'string' name word ...: the string is the first word that is no option (an option -o / -O takes a word), then $0 and
+// $1... A $N, ${N}, ${N:-w} ${N:+w} $@ $* $# in it is replaced by what it stands for, once for each shift the string does and
+// again for the words a set -- gives it. Each reading is judged as if typed
+const POSITIONAL_G = /\$(?:\{([^}]{1,80})\}|([0-9@*#]))/g;
+const POSITIONAL_PART = /^(\d+|[@*#])(?::?([-=+?])(.*))?$/s;
+function withPositionals(str, zero, pos) {
+  return str.replace(POSITIONAL_G, (m, braced, plain) => {
+    const part = POSITIONAL_PART.exec(braced ?? plain);
+    if (!part) return m;
+    const [, name, op, word = ''] = part;
+    const v = name === '@' || name === '*' ? pos.join(' ') : name === '#' ? String(pos.length) : name === '0' ? zero : (pos[+name - 1] ?? '');
+    if (!op || op === '?') return v;
+    if (op === '+') return v !== '' ? word : '';
+    return v !== '' ? v : word;
+  });
+}
+function positionalReadings(args) {
+  let k = 0;
+  while (k < args.length && /^[-+]/.test(args[k])) k += /^[-+][oO]$/.test(args[k]) ? 2 : 1;
+  const str = args[k];
+  if (str === undefined || !/\$|\bshift\b|\bset\b/.test(str)) return [];
+  const zero = args[k + 1] ?? '', pos = args.slice(k + 2), out = [];
+  let shifts = 0;
+  for (const m of str.matchAll(/\bshift(?:[ \t]+(\d{1,2}))?\b/g)) shifts += +(m[1] ?? 1);
+  for (let s = 0; s <= Math.min(shifts, 9); s++) out.push(withPositionals(str, zero, pos.slice(s)));
+  const set = /\bset[ \t]+--[ \t]+([^;&|\n]*)/.exec(str);
+  if (set) out.push(withPositionals(str, zero, set[1].trim().split(/\s+/).map((w) => w.replace(/^["']|["']$/g, ''))));
+  return out.filter((r) => r !== str);
+}
 // a $'...' word read as bash reads it, in a command that is judged as written (its . is a dot)
 const ANSI_WORD = /\$\x27(?:\\.|[^\x27\\])*\x27/g;
 const ansiRead = (text) => (text.includes("$'") ? text.replace(ANSI_WORD, (w) => decodeWord(w, 0, false)[0]) : text);
-const C_FLAG = /^[-+/][a-z]{1,10}$/i;
+const C_FLAG = /^[-+/]{1,2}[a-z]{1,10}$/i; // (cmd //c: Git Bash keeps a double slash for a switch)
 const isCFlag = (w) => C_FLAG.test(w) && /[ck]/i.test(w);
 function layeredCommands(raw) {
   const found = new Set(), out = [], limit = 8 * raw.length + 4096;
@@ -4126,7 +4159,7 @@ function layeredCommands(raw) {
     const [text, depth, ps] = queue.pop();
     let shell = null, takes = false, childPs = false, childCmd = false, args = [], i = 0;
     const add = (given) => {
-      const value = childCmd ? given.replace(CMD_CARET, '$1') : given; // cmd drops its escape ^ before it runs the string
+      const value = childCmd ? given.replace(/"/g, '').replace(CMD_EMPTY, '').replace(CMD_CARET, '$1') : given; // cmd drops its escape ^ before it runs the string
       const key = `${childPs ? 'p' : 'b'}${value}`;
       if (!value || found.has(key)) return;
       found.add(key);
@@ -4136,8 +4169,7 @@ function layeredCommands(raw) {
     };
     const flush = () => {
       if (args.length > 1) add(args.join(' '));
-      // bash -c 'cmd "$1"' name file: the words after the string are $0, $1 ...
-      if (args.length > 2 && !childPs && POSITIONAL.test(args[0])) add(args[0].replace(POSITIONAL_G, (m, a, b) => args[+(a ?? b) + 1] ?? m));
+      if (args.length > 0 && !childPs && !childCmd) for (const read of positionalReadings(args)) add(read);
       shell = null; takes = false; childCmd = false; args = [];
     };
     while (i < text.length) {
@@ -4164,7 +4196,7 @@ function layeredCommands(raw) {
   return { found: out, over };
 }
 // (a -c style flag or an eval word somewhere: no such word, no layer to read)
-const HAS_C_FLAG = /(?<![\w.\\/-])(?:[-+/][a-z]{0,9}[ck][a-z]{0,9}(?![\w-])|(?:eval|iex|invoke-expression)(?![\w-]))/i;
+const HAS_C_FLAG = /(?<![\w.\\/-])(?:[-+/]{1,2}[a-z]{0,9}[ck][a-z]{0,9}(?![\w-])|(?:eval|iex|invoke-expression)(?![\w-]))/i;
 function peeledFence(raw) {
   const flagged = HAS_C_FLAG.test(raw);
   if (!flagged && !raw.includes("$'")) return null;
