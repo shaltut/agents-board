@@ -230,8 +230,13 @@ const CODE_WRITES = [
   `cd /etc && node -e "const fs = require('fs'); fs.writeFileSync('opencode/plugins/x.js', 'x')"`,
   `cd "$PROGRAMDATA"; python3 - <<'EOF'\nimport os\nos.makedirs(\n  'opencode/plugins')\nEOF`,
   `pushd /c/ProgramData; pushd /tmp; popd; python -c "a = 1; open('opencode/plugins/x.js','w')"`,
+  // a triple quote written with escapes inside the shell's double quotes (the replay found it crashing the reader)
+  `python -c "x = \\"\\"\\"a ( \\"\\"\\"; open('.codex/hooks.json','w')"`,
+  `python -c "x = \\'\\'\\'a\\'\\'\\'; open('opencode.json','w')"`,
 ];
 const CODE_FINE = [
+  `python -c "x = 1; y = \\"\\"\\"doc\\"\\"\\"; open('/tmp/o','w'); print('.codex/hooks.json')"`,
+  `python -c "y = \\"\\"\\"never closed; print('.codex/hooks.json')"`,
   `cd /c/ProgramData; python -c "import os; print(open('opencode/plugins/x.js').read())"`,
   `cd /c/ProgramData; cd /tmp; python -c "a = 1; open('opencode/notes.txt','w')"`,
   // PR 302 review: a bracket inside a string or a comment keeps later statements apart
@@ -301,6 +306,18 @@ test('#5086: an inline script that writes a git config file is refused; reads st
   }
 });
 
+test('#5086: no mix of quotes, comments and brackets in an inline script breaks the reader', () => {
+  const parts = ['"', "'", '\\"', "\\'", '\x60', '#', '//', '/', '(', ')', '[', ']', ';', '&', '|', '\n', ' ', '\\', '=', 'x', '.codex/x ', 'open(', 'w'];
+  let seed = 7;
+  const next = (n: number) => { seed = (seed * 48271) % 2147483647; return seed % n; };
+  for (let i = 0; i < 20000; i++) {
+    const code = Array.from({ length: 1 + next(24) }, () => parts[next(parts.length)]).join('');
+    for (const c of [`python -c "${code}" .codex/x .git/config`, `python3 - <<'EOF'\n${code}\nEOF\n# .codex/x .git/config`]) {
+      assert.doesNotMatch(String(evaluate({ tool: 'shell', command: c, role: 'builder' }).reason), /guard error/, JSON.stringify(c));
+    }
+  }
+});
+
 test('#5086: long inline scripts are judged in time', () => {
   const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
   for (const c of ['python -c "' + kb('a; ') + '" .codex/x', 'python -c "' + kb('\\"') + ' .codex/x', 'python "' + kb('\\" ') + '.codex/x', kb('python <<A\n') + '.codex/x', kb("node 'a;' ") + '.codex/x',
@@ -311,7 +328,8 @@ test('#5086: long inline scripts are judged in time', () => {
     ...["'", "\\'", "'''", '# (', '//', ' /', '(/', '(/[', '\x60', '\\', "'\\", '\n#', '\n"""'].map((s) => 'python -c "' + kb(s) + ' .codex/x"'),
     ...["'", "'''x\n", '"\\\n', '/[\n', '(/'].map((s) => "python3 - <<'EOF'\n" + kb(s) + '\nopen(".git/config")\nEOF'),
     'python -c "' + ' '.repeat(100000) + kb('/ ') + ' .codex/x"', 'python -c "n = \'.codex/x\'; ' + kb('remove(') + '"',
-    ...['a; ', 'opencode ', './opencode/x; ', '$(pwd) ', '"x" ', '\n'].map((s) => 'cd /c/ProgramData; python -c "' + kb(s) + '"'),
+    ...['\\"\\"\\"', '\\"\\"\\" \n', "\\'\\'\\'a"].map((s) => 'python -c "' + kb(s) + ' .codex/x"'),
+    ...['a; ', 'opencode ','./opencode/x; ', '$(pwd) ', '"x" ', '\n'].map((s) => 'cd /c/ProgramData; python -c "' + kb(s) + '"'),
     ...["open('open(' ", "open(''","open('" + 'a'.repeat(78) + "' ", 'open(a(), ', '.open(', "open('open(" ].map((s) => 'python -c "p = 1\n' + kb(s) + ' .codex/x"')]) {
     const t = process.hrtime.bigint();
     evaluate({ tool: 'shell', command: c, role: 'builder' });

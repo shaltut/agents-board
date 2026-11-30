@@ -3497,17 +3497,18 @@ function pastText(code, i, c, unclosed) {
   }
   const kind = !slash && code.startsWith(c + c + c, i) ? c + c + c : c;
   if (i < unclosed[kind]) return i;
+  const triple = kind !== c; // """ or ''', plain or with the shell's escapes
   let end = -1;
-  if (kind.length === 3) {
-    const at = code.indexOf(kind, i + 3);
-    if (at >= 0) end = at + 3;
+  if (triple) {
+    const at = code.indexOf(kind, i + kind.length);
+    if (at >= 0) end = at + kind.length;
   } else {
     const re = TEXT_AT[kind];
     re.lastIndex = i;
     if (re.test(code)) end = re.lastIndex;
   }
   if (end >= 0) return end;
-  const nl = kind.length === 3 || kind === '\x60' ? -1 : code.indexOf('\n', i);
+  const nl = triple || kind === '\x60' ? -1 : code.indexOf('\n', i);
   unclosed[kind] = nl < 0 ? Infinity : nl;
   return i;
 }
