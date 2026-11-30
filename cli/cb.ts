@@ -106,11 +106,11 @@ let sql: any = direct;
 // stale worker and while the database is down (cb update reads the board's schema once, directly, before installing)
 // The manual (cb, cb help) too: it is compiled in, so it never asks who this pane is (#4755)
 const manual = cmd === undefined || cmd === 'help';
-const offline = manual || cmd === 'doctor' || cmd === 'update' || cmd === 'faults' || cmd === 'key' || cmd === 'worktree';
+const offline = manual || cmd === 'doctor' || cmd === 'update' || cmd === 'faults' || cmd === 'key';
 // #3222 S3 (page 3222 3.8): the database, or the board's worker API with this machine's key. A board address with no key
 // stops a command where it first asks the board, so cb key install, the manual and cb doctor still run.
 let target: Transport = { mode: 'db' }, noTransport: Error | null = null;
-if (!manual && !o.help && cmd !== 'faults' && cmd !== 'key' && cmd !== 'worktree') {
+if (!manual && !o.help && cmd !== 'faults' && cmd !== 'key') {
   try { target = chooseTransport('machine'); } catch (e: any) { noTransport = e; }
 }
 // the board's address in this mode: a relay must serve the same one, and errors name it
@@ -495,7 +495,7 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
 }
 
 async function run(): Promise<unknown> {
-  if (!offline) await resolveActor();
+  if (!offline && cmd !== 'worktree') await resolveActor();
   if ('answered' in sql) sql.answered = 0; // who this pane is was only read: the command's own steps count (ranWords)
   switch (cmd) {
     case 'start':
@@ -705,6 +705,8 @@ async function run(): Promise<unknown> {
       if (o.effort !== undefined) {
         await call('seat_effort', { machine: machine(), pane, effort: o.effort }).catch((e: any) => { if (e.code !== '42883') throw e; });
       }
+      // #5017: record the seat's working folder from inside it (a board rolled back past cb.seat_cwd has 42883 and still binds)
+      await call('seat_cwd', { machine: machine(), pane, cwd: process.cwd(), actor: p }).catch((e: any) => { if (e.code !== '42883') throw e; });
       const [b] = await call('session_binding', { machine: machine(), pane });
       const pack = b?.project ? packText(await call('mem_pack', { project: b.project, machine: machine(), area: b.area, role: b.role })) : '';
       const goals = b?.project ? goalsText(await call('goals_list', { project: b.project }) as any[]) : '';
@@ -934,7 +936,12 @@ ${body}`, json: pg };
     case 'usage': return usageCmd(sql, o.all ? null : args[0] ?? sessionProject ?? null, o.since); // #4349
     case 'faults': return faultsCmd({ since: o.since }); // #4535: this machine's fault log; never the board
     case 'key': return keyCmd(args); // #3222 S3: this machine's board key; never the database
-    case 'worktree': return worktreeCmd(args, { force: !!o.force }); // #5007: remove a registered linked worktree; never the board
+    case 'worktree': return worktreeCmd(args, {
+      force: !!o.force,
+      machine: machine(),
+      callerPane: pane,
+      readSessions: () => call('machine_sessions', { machine: machine() }) as Promise<any[]>,
+    }); // #5007, #5017: remove a registered linked worktree after live-seat owner check
     case 'keys': { // #3222 S3: the board's worker keys; no worker key may list them, so this needs the database
       if (args.length) throw new Error('cb keys takes no arguments (to install or check this machine\'s key, run: cb key install <kind> or cb key check). Run: cb help keys');
       const rows: any[] = await call('keys_list');

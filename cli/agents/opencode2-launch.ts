@@ -13,13 +13,13 @@ import { seatKey } from '../bridge.ts';
 import { findOnPath } from '../agent-flags.ts';
 import {
   guardProven, OPENCODE2_ENV_ALLOW, opencode2FilesRefusal, opencode2Home, opencode2PluginRefusal,
-  opencode2SeatConfigRoot, opencode2VersionRefusal, type ConfigDisk,
+  opencode2RepoRules, opencode2SeatConfigRoot, opencode2VersionRefusal, type ConfigDisk,
 } from './opencode2.ts';
 import { clearOpencodeEndpoint, normalizeAbs, OPENCODE_MODEL, validPort, writeOpencodeEndpoint } from './opencode.ts';
 
 export type Child = { stdout: NodeJS.ReadableStream | null; endStdin(): void; kill(): void; exited: Promise<number> };
 export type PreparedSeatConfig = { root: string; guardPath: string; cleanup(): void };
-export type SeatConfigInput = { env: NodeJS.ProcessEnv; machine: string; pane: string; seatConfig?: Record<string, unknown> };
+export type SeatConfigInput = { env: NodeJS.ProcessEnv; machine: string; pane: string; cwd?: string; seatConfig?: Record<string, unknown> };
 export type LaunchDeps = {
   /** What `opencode2 --version` prints. */
   version(): string;
@@ -63,7 +63,26 @@ export function realPrepareSeatConfig(input: SeatConfigInput, win32 = process.pl
   mkdirSync(pluginsDir, { mode: 0o700 });
   const guardPath = join(pluginsDir, 'cb-guard-v2.js');
   writeFileSync(guardPath, guardSrc, { mode: 0o600 });
-  const baseCfg = { update: 'disable', share: 'disabled', permission: { question: 'deny' }, ...(input.seatConfig ?? {}) };
+  // #4971: OPENCODE_DISABLE_PROJECT_CONFIG=1 stops project plugin hot-loading and also skips repo AGENTS.md/CLAUDE.md,
+  // so copy vetted repo instruction files (in-repo realpath, 256 KB cap) into the fenced per-seat folder and forward
+  // only those copies via `instructions` in per-seat opencode.json (OpenCode re-reads instruction paths on change).
+  const vettedRules = input.cwd ? opencode2RepoRules(input.cwd) : [];
+  const instructions: string[] = [];
+  if (vettedRules.length) {
+    const rulesDir = join(ocDir, 'rules');
+    mkdirSync(rulesDir, { mode: 0o700 });
+    for (let i = 0; i < vettedRules.length; i++) {
+      const rule = vettedRules[i]!;
+      const copyPath = join(rulesDir, `${String(i).padStart(2, '0')}-${rule.name}`);
+      writeFileSync(copyPath, rule.content, { mode: 0o600 });
+      instructions.push(copyPath);
+    }
+  }
+  const baseCfg = {
+    update: 'disable', share: 'disabled', permission: { question: 'deny' },
+    ...(instructions.length ? { instructions } : {}),
+    ...(input.seatConfig ?? {}),
+  };
   writeFileSync(join(ocDir, 'opencode.json'), JSON.stringify(baseCfg, null, 2) + '\n', { mode: 0o600 });
   try {
     const userRules = readFileSync(join(ownerFolder, 'AGENTS.md'), 'utf8');
@@ -110,13 +129,19 @@ export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promi
   let seatCfg: PreparedSeatConfig;
   try {
     seatCfg = (deps.prepareSeatConfig ?? realPrepareSeatConfig)({
-      env: o.env, machine: o.machine, pane: o.pane, seatConfig: deps.seatConfig,
+      env: o.env, machine: o.machine, pane: o.pane, cwd: o.cwd, seatConfig: deps.seatConfig,
     });
   } catch (e) {
     return refuse((e as Error).message);
   }
   try {
-    const seatEnv: NodeJS.ProcessEnv = { ...env, XDG_CONFIG_HOME: seatCfg.root, CB_OPENCODE2_ACTIVE: '1' };
+    // #4971: OPENCODE_DISABLE_PROJECT_CONFIG=1 (and its 2.2.0 alias OPENCODE_CONFIG_PROJECT_DISABLE=1, which wins when
+    // set to 0) prevents 2.2.0 from watching or hot-loading plugins added after start in the seat folder, parent
+    // folders, or ~/.opencode (vetted repo AGENTS.md/CLAUDE.md copies are forwarded in per-seat opencode.json).
+    const seatEnv: NodeJS.ProcessEnv = {
+      ...env, XDG_CONFIG_HOME: seatCfg.root,
+      OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_CONFIG_PROJECT_DISABLE: '1', CB_OPENCODE2_ACTIVE: '1',
+    };
     // before there is a server: a plugin's code runs as soon as one loads it
     const files = opencode2FilesRefusal(o.cwd, seatEnv, deps.files);
     if (files) return refuse(files);
