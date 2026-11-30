@@ -263,3 +263,15 @@ test('no role file holds a Write( path rule, which Claude Code never matches', (
 test('no role may use the PowerShell tool: squad sessions work through Bash', () => {
   for (const r of ROLES) assert.ok(load(r).permissions.deny.includes('PowerShell'), r);
 });
+
+// #5137: a Claude seat's edit tool never reaches the shim's edit paths, so the git folder and a .git file are denied here
+test('every role denies editing the git folder and a .git file, and leaves similar names editable', () => {
+  const held = ['/w/repo/.git/config', '/w/repo/.git/hooks/pre-commit', '/w/repo/.git', '/w/repo/.git/worktrees/x/config.worktree', '/c/w/t1/.git', '/w/repo/sub/.git/modules/m/hooks/x'];
+  const free = ['/w/repo/.gitignore', '/w/repo/.github/workflows/a.yml', '/w/repo/src/git/a.ts', '/w/repo/my.git/x', '/w/repo/docs/.gitkeep', '/w/repo/.gitattributes'];
+  for (const r of ROLES) {
+    const { deny } = load(r).permissions;
+    assert.ok(deny.includes('Edit(//**/.git)') && deny.includes('Edit(//**/.git/**)'), `${r}: .git rules`);
+    assert.deepEqual(held.filter((f) => !deny.some((d: string) => covers(d, f))), [], `${r} leaves editable`);
+    assert.deepEqual(free.filter((f) => deny.some((d: string) => covers(d, f))), [], `${r} denies`);
+  }
+});
