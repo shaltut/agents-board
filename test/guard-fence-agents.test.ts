@@ -941,6 +941,20 @@ const WORD_FORMS: ((p: string) => string)[] = [
   (p) => `echo x > "$(echo "a b")/../${p}"`,
   (p) => `echo x > "$(echo ")")/a b/../${p}"`,
   (p) => `echo x > $(echo ")" 'a b')/../${p}`,
+  // PR 301 review: a quote put into a single-quoted command by closing it and opening it again
+  (p) => `bash -c 'echo x > '\\''a b/../${p}'\\'''`,
+  (p) => `sh -c 'echo x >'\\''a b/../${p}'\\'''`,
+  (p) => `bash -lc 'echo x >> '"'"'a b/../${p}'"'"''`,
+  (p) => `eval 'echo x > '\\''a b/../${p}'\\'''`,
+  (p) => `bash -c 'cat '\\''in file'\\'' > '\\''a b/../${p}'\\'''`,
+  (p) => `bash -c 'echo x > "it'\\''s b/../${p}"'`,
+  (p) => `bash -c 'echo x > '$'\\'''a b/../${p}'$'\\''''`,
+  (p) => `bash -c $'echo x > \\'a b/../${p}\\''`,
+  // PR 301 review: a curly quote is a plain character to bash
+  (p) => `echo x > 'a ’ b/../${p}'`,
+  (p) => `echo x > "a ” b/../${p}"`,
+  (p) => `echo x > 'a ‘ b/../${p}'`,
+  (p) => `echo x > "a “ b/../${p}"`,
   // after text the quote reader cannot follow
   (p) => `cat < in.txt; echo x > "a b/../${p}"`,
   (p) => `ls # don't\necho x > "a b/../${p}"`,
@@ -977,6 +991,8 @@ test('a read with an arrow in quoted text, and a redirect to an ordinary quoted 
       'echo "<b>" "x" .claude/settings.json',
       'Get-Content .claude/settings.json | Where-Object { $_ -match \'>\' }',
       'grep -rn "f = () => \\"x\\"" .claude/settings.json',
+      'echo \'it\'\\\'\'s > here\' > "notes/a b.txt"',
+      'grep -n \'a ’ > b\' .claude/settings.json',
       'git commit -m "fix: x > \'a b/../.claude/settings.json\' is refused"',
     ]) if (!shell(c, role)) blocked.push(`${role}: ${c}`);
   }
@@ -988,7 +1004,7 @@ test('long runs of redirects and quotes are judged in time', () => {
   for (const c of [`echo ${'>"'.repeat(n)} .codex`, `echo ${'> "a'.repeat(n)} .codex`, `echo ${'>">'.repeat(n)} .codex`,
     `echo ${'>$('.repeat(n)} .codex`, `echo > "${'a '.repeat(n)}" .codex`, `echo ${'>\'a>"'.repeat(n)} .codex`, `echo ${'> a\\ '.repeat(n)} .codex`,
     `echo ${'x > "a b" '.repeat(n)}.codex`, `echo < ${'>"x>\\"'.repeat(n)} .codex`, `echo ${'>\x60'.repeat(n)} .codex`, `echo ${'>"$('.repeat(n)} .codex`, `echo ${'>$("'.repeat(n)} .codex`,
-    `echo > "$(${'"'.repeat(n * 4)} .codex`, `pwsh -c "${'> ""'.repeat(n)} .codex`]) {
+    `echo > "$(${'"'.repeat(n * 4)} .codex`, `pwsh -c "${'> ""'.repeat(n)} .codex`, `bash -c '${">'\\''".repeat(n)} .codex`, `${"\\'".repeat(n * 4)} > x .codex`, `bash -c '${'>\'"\'"\''.repeat(n)} .codex`]) {
     const t = process.hrtime.bigint();
     shell(c, 'builder');
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));

@@ -3033,8 +3033,15 @@ function redirects(seg, anyTarget) {
 const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini|opencode|XDG_CONFIG_HOME|tui\.json|\.["'\\]{0,4}p["'\\]{0,4}i|pi~\d/i;
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
-// 1: PowerShell's single quotes (the curly ones too), 2: its double quotes, 0: no quote
-const quoteKind = (c) => (c === '\x27' || (c >= '\u2018' && c <= '\u201b') ? 1 : c === '\x22' || (c >= '\u201c' && c <= '\u201e') ? 2 : 0);
+// A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening
+// it again ('\'', '"'"', '$'\''', or \' inside $'..'). Each of those is read as MARK too, a quote only it closes
+const MARK = '\x01';
+const QUOTE_IDIOM = /\x27(?:\\\x27|\x22\x27\x22|\$\x27\\\x27\x27)\x27/g;
+const ESCAPED_QUOTE = /\\\x27/g;
+// 1: a single quote, 2: a double quote, 3: MARK, 0: no quote. The curly ones quote in PowerShell only: to bash they are
+// plain characters
+const quoteKind = (c, bash) => (c === '\x27' || (!bash && c >= '\u2018' && c <= '\u201b') ? 1
+  : c === '\x22' || (!bash && c >= '\u201c' && c <= '\u201e') ? 2 : c === MARK ? 3 : 0);
 const WORD_STOP = /[ \t\r\n;&|<>()]/;
 const BASH_ESCAPED = /^[\x22\x24\x5c\x60]/; // what a \ escapes inside "...": before anything else it stays (C:\Users)
 // past the ) that closes the $( at i; a ) inside quotes closes nothing
@@ -3082,12 +3089,12 @@ function targetWord(text, from, esc, outer) {
     } else {
       const ansi = bash && c === '$' && text[i + 1] === '\x27'; // $'...', where \ escapes
       if (ansi) c = text[++i];
-      const kind = quoteKind(c);
+      const kind = quoteKind(c, bash);
       if (!kind) { word += c; i++; continue; }
       let j = i + 1, piece = '', closed = false;
       for (; j < n; j++) {
         const d = text[j];
-        if (lead ? d === lead && text[j + 1] === outer : quoteKind(d) === kind) { closed = true; break; }
+        if (lead ? d === lead && text[j + 1] === outer : quoteKind(d, bash) === kind) { closed = true; break; }
         if (d === outer) break;
         if (kind === 2 && d === '$' && text[j + 1] === '(') { // its quotes are the substitution's
           const k = pastSubstitution(text, j, esc);
@@ -3110,8 +3117,13 @@ function targetWord(text, from, esc, outer) {
 }
 // what ends a word for fencePath, held together when quotes made it part of one
 const WORD_BREAKS = /[\s"';&|()<>]+/g;
-// every > is read, one inside quotes too. bashReader says which quote holds it; where it cannot follow, none is assumed
+// the command as written, and again with the quote idioms read as MARK
 function spelledRedirect(text) {
+  const plain = text.replaceAll(MARK, '_'), idioms = plain.replace(QUOTE_IDIOM, MARK);
+  return [...new Set([plain, idioms, idioms.replace(ESCAPED_QUOTE, MARK)])].some(redirectWords);
+}
+// every > is read, one inside quotes too. bashReader says which quote holds it; where it cannot follow, none is assumed
+function redirectWords(text) {
   const bash = bashReader(text), limit = 8 * text.length + 4096;
   let spent = 0;
   for (let at = text.indexOf('>'); at >= 0; at = text.indexOf('>', at + 1)) {
