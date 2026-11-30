@@ -364,7 +364,69 @@ test('no seat deletes, replaces or enters to write the folder XDG_CONFIG_HOME na
   for (const role of ['builder', 'reviewer', 'lead']) assert.deepEqual(wrong(role), [], role);
 });
 
+// PR 275 re-review: from the 2.x seat folder, .. and a trimmed value climb to the board folder: the guard itself and the
+// other seats' folders
+test('no seat climbs out of the folder XDG_CONFIG_HOME names', () => {
+  const refused = [
+    'echo x > $XDG_CONFIG_HOME/../../guard/core.mjs',
+    'rm -rf $XDG_CONFIG_HOME/../k2',
+    'rm -rf ${XDG_CONFIG_HOME%/*}/k2',
+    String.raw`Remove-Item -Recurse $env:XDG_CONFIG_HOME\..\k2`,
+    // quoted, deeper, and as each kind of writer names it
+    'rm -rf "$XDG_CONFIG_HOME"/../k2',
+    'rm -rf "$XDG_CONFIG_HOME/../k2"',
+    'rm -rf "$XDG_CONFIG_HOME"/".."/k2',
+    'rm -rf ${XDG_CONFIG_HOME}/opencode/../../k2',
+    'rm -rf $XDG_CONFIG_HOME/a/b/../../../k2',
+    'rm -rf $XDG_CONFIG_HOME//..//k2',
+    'rm -rf "$XDG_CONFIG_HOME/my dir/../../k2"',
+    'bash -c "rm -rf $XDG_CONFIG_HOME/../k2"',
+    String.raw`rm -rf $XDG_CONFIG_HOME/\.\./k2`,
+    'tee $XDG_CONFIG_HOME/../../guard/core.mjs<in.txt',
+    'cp x.mjs ${XDG_CONFIG_HOME:-$HOME/.config}/../../guard/core.mjs',
+    'cd $XDG_CONFIG_HOME/.. && rm -rf k2',
+    'cd "$XDG_CONFIG_HOME/../.." && echo x > guard/core.mjs',
+    String.raw`rmdir /s /q %XDG_CONFIG_HOME%\..\k2`,
+    // trim, replace and substring forms, then a path
+    'rm -rf "${XDG_CONFIG_HOME%/*}/k2"',
+    'echo x > ${XDG_CONFIG_HOME%%/opencode2-seats*}/guard/core.mjs',
+    'rm -rf ${XDG_CONFIG_HOME#x}/k2',
+    'rm -rf ${XDG_CONFIG_HOME/k1/k2}/a',
+    'rm -rf ${XDG_CONFIG_HOME:0:20}/k2',
+    'cd ${XDG_CONFIG_HOME%/*}/k2 && rm -rf opencode',
+    String.raw`rmdir /s /q %XDG_CONFIG_HOME:~0,-3%\k2`,
+    'rmdir /s /q %XDG_CONFIG_HOME:~0,-3%',
+    String.raw`rmdir /s /q !XDG_CONFIG_HOME:k1=k2!`,
+    // a long fallback is still the folder
+    `rm -rf \${XDG_CONFIG_HOME:-${'/p'.repeat(300)}}`,
+    `rm -rf \${XDG_CONFIG_HOME:-${'/p'.repeat(300)}}/opencode`,
+  ];
+  const allowed = [
+    'cat $XDG_CONFIG_HOME/../k2/opencode/opencode.json',
+    'ls ${XDG_CONFIG_HOME%/*}/k2',
+    'cd $XDG_CONFIG_HOME/.. && ls',
+    'echo {} > "$XDG_CONFIG_HOME/other/a..b.json"',
+    'cp x.json $XDG_CONFIG_HOME/other/...hidden',
+    'cp x.json "${XDG_CONFIG_HOME:-$HOME/.config}/other/a.json"',
+    'rm -rf ../build',
+    'echo $XDG_CONFIG_HOME ../x',
+    'rm -rf "$XDG_CONFIG_HOME/other/my dir/a.json"',
+    'rm -rf $HOME/work/../tmp-build',
+  ];
+  const wrong = (role: string) => [
+    ...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c.slice(0, 90)}`),
+    ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`),
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) assert.deepEqual(wrong(role), [], role);
+});
+
 test('a long command about OpenCode config files is judged in time', () => {
+  const climbs = [`rm ${'$XDG_CONFIG_HOME/a/'.repeat(10000)}x`, `rm $XDG_CONFIG_HOME${'/a'.repeat(100000)}`, `rm ${'${XDG_CONFIG_HOME%'.repeat(12000)}`, `rm ${'%XDG_CONFIG_HOME:'.repeat(12000)}`, `rm \${XDG_CONFIG_HOME:-${'x'.repeat(200000)}`, `rm \${XDG_CONFIG_HOME:-${'${a}'.repeat(50000)}`];
+  for (const c of climbs) {
+    const t = process.hrtime.bigint();
+    evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
+  }
   const xdg = [`rm ${'${XDG_CONFIG_HOME:-'.repeat(20000)}x`, `rm $XDG_CONFIG_HOME${'/'.repeat(100000)}x`, `rm $XDG_CONFIG_HOME${'/.'.repeat(60000)}x`, `cd \${XDG_CONFIG_HOME:-${'${'.repeat(60000)}`];
   for (const c of [...xdg, `cat ${'opencode/'.repeat(20000)}x`, `echo ${'tui.json '.repeat(20000)}`, `cd ${'$XDG_CONFIG_HOME/'.repeat(10000)}`, `echo x > ~/.config/opencode/${'./'.repeat(60000)}a`]) {
     const t = process.hrtime.bigint();

@@ -1717,11 +1717,14 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 // .config: one named by XDG_CONFIG_HOME (a seat's own is one), the Windows roaming folder and the machine's folders
 // Every way a command names XDG_CONFIG_HOME's value: $X, ${X} with any fallback or trim (one ${} deep, bounded), $env:X,
 // ${env:X}, %X% and !X!. In a 2.x seat it is the board-made folder itself, so the bare variable is held too (PR 275
-// review): alone, or with only slashes, dots and wildcards after it. A path of another name under it stays open
-const XDG_HOME = String.raw`(?:\$(?:env:)?XDG_CONFIG_HOME(?!\w)|\$\{(?:env:)?XDG_CONFIG_HOME(?!\w)(?:[^{}\n]|\$\{[^{}\n]{0,80}\}){0,200}\}|[%!]XDG_CONFIG_HOME[%!])`;
+// review): alone, or with only slashes, dots and wildcards after it. A path of another name under it stays open, unless
+// it leaves the folder again: through a .. (xdgClimbs below), or from a value cut or rewritten inside the braces or the
+// %%, which no longer says which folder it is (the board folder, with the guard in it, is two levels up)
+const XDG_HOME = String.raw`(?:\$(?:env:)?XDG_CONFIG_HOME(?!\w)|\$\{(?:env:)?XDG_CONFIG_HOME(?!\w)(?:[^{}\n]|\$\{[^{}\n]{0,80}\})*\}|[%!]XDG_CONFIG_HOME(?::[^%!\n]{0,80})?[%!])`;
 const XDG_REST = String.raw`(?:[\\/][\\/.*?]*)?`;
+const XDG_CUT = String.raw`(?:\$\{(?:env:)?XDG_CONFIG_HOME(?:[%#/]|:(?![-=?+]))(?:[^{}\n]|\$\{[^{}\n]{0,80}\})*\}|[%!]XDG_CONFIG_HOME:[^%!\n]{0,80}[%!])["']?[\\/]`;
 const OPENCODE_FOLDER_AT = '(?:' + XDG_HOME + String.raw`|\$\{?(?:env:)?(?:APPDATA|PROGRAMDATA)\}?|%(?:APPDATA|PROGRAMDATA)%|AppData[\\/]+Roaming|ProgramData|Application Support|[\\/]etc)[\\/]+opencode\.*`;
-const OPENCODE_UI = String.raw`tui\.jsonc?\.*|(?:\.?opencode\.*|openco~\d)[\\/]+(?:cli|config)\.jsonc?\.*|` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]+[^\s"';&|)>]*)?|` + XDG_HOME + XDG_REST;
+const OPENCODE_UI = String.raw`tui\.jsonc?\.*|(?:\.?opencode\.*|openco~\d)[\\/]+(?:cli|config)\.jsonc?\.*|` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]+[^\s"';&|)>]*)?|` + XDG_HOME + XDG_REST + '|' + XDG_CUT + String.raw`[^\s"';&|)>]*`;
 const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml)\.*|[\\/]*)|\.agents\.*[\\/]+hooks\.json\.*|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+plugins?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
 // #4551 (review 68-m3): bash's $USERPROFILE (Git Bash has it) and PowerShell's ${env:USERPROFILE} too
 const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%|[\\/](?:Users|home)[\\/]+[^\\/\s"';&|)>]+|[\\/]root)[\\/]+`;
@@ -1743,7 +1746,21 @@ const IS_OPENCODE_DIR = new RegExp(String.raw`(?:^|[\\/\s=:(])` + OPENCODE_FOLDE
 const CD_WORD = /"[^"]*"|'[^']*'|\S+/g;
 // the folder XDG_CONFIG_HOME names, itself (quotes that closed around the variable alone included)
 const IS_XDG_DIR = new RegExp(String.raw`^["']?` + XDG_HOME + String.raw`["']?` + XDG_REST + String.raw`["']?$`, 'i');
-const isFenceDir = (a) => IS_XDG_DIR.test(a) || forms(a).some((f) => IN_BOARD_DIR.test(f) || IS_CLAUDE_DIR.test(f) || IS_AGENT_DIR.test(f) || IS_HOME_AGENT_DIR.test(f) || IS_OPENCODE_DIR.test(f));
+const IS_XDG_CUT = new RegExp(XDG_CUT, 'i');
+// PR 275 re-review: a word that names the folder and then goes up with .. leaves it. The variable is read first, as one
+// mark, so a fallback holding spaces stays in its word; a quoted span stays in its word too, and the quotes (".." closed
+// on its own) and a backslash before a dot (\.\.) are taken off. Each word is read once
+const XDG_EVERY = new RegExp(XDG_HOME, 'gi');
+const XDG_MARK = String.fromCharCode(1);
+const PATH_WORD = /(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|<>()"'])+/g;
+const DOTDOT = /[\\/]\.\.(?![^\\/])/;
+const xdgClimbs = (t) => (t.replace(XDG_EVERY, XDG_MARK).match(PATH_WORD) ?? []).some((w) => {
+  const at = w.indexOf(XDG_MARK);
+  if (at < 0) return false;
+  const rest = w.slice(at + 1).replace(/["']/g, '');
+  return DOTDOT.test(rest) || DOTDOT.test(rest.replace(/\\(?=\.)/g, ''));
+});
+const isFenceDir = (a) => IS_XDG_DIR.test(a) || IS_XDG_CUT.test(a) || xdgClimbs(a) || forms(a).some((f) => IN_BOARD_DIR.test(f) || IS_CLAUDE_DIR.test(f) || IS_AGENT_DIR.test(f) || IS_HOME_AGENT_DIR.test(f) || IS_OPENCODE_DIR.test(f));
 const fenceDir = (seg) => {
   const arg = seg.replace(CD, '').replace(REDIRECT_TARGET, ' ').trim();
   if (isFenceDir(arg.replace(/^["']|["']$/g, ''))) return true;
@@ -3015,7 +3032,7 @@ const fold = (t) => {
 // nothing leaves hooks.json:: behind
 const noStream = (t) => t.replace(/:(?:\$I30)?:(?:\$(?:DATA|INDEX_ALLOCATION))?(?=[\\/\s"';&|)>]|$)/gi, '');
 const forms = (t) => { const u = unhide(t), n = noStream(t); return [t, u, fold(t), fold(u), n, fold(n), noStream(fold(u))]; };
-const fencePath = (t) => forms(t).some((f) => FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f));
+const fencePath = (t) => xdgClimbs(t) || forms(t).some((f) => FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f));
 function redirects(seg, anyTarget) {
   for (const re of [REDIRECT_TARGET, ARROW_TARGET]) {
     for (const m of seg.matchAll(re)) {
