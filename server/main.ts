@@ -16,6 +16,7 @@ import { notify, workerApp } from './worker.ts';
 import { clientIp } from './client-ip.ts';
 import { releaseApp, loadRelease, servedSha } from './release.ts';
 import { readRoleSeeds } from '../db/roles.ts';
+import { tableOf } from '../cli/notice-wake.ts';
 
 const ROOT = join(import.meta.dirname, '..');
 const DIST = join(ROOT, 'web', 'dist');
@@ -400,7 +401,7 @@ export const fanQueue = (every = 1000) => {
  *  server stays up without live updates until it connects. 'listen' fans out on every (re)connect: what changed
  *  while the connection was down is caught up. listen is injectable for the test. */
 export function ensureListen(listen = () => Promise.all([
-  sql.listen('cb', (table) => { fan(table); notify('cb', table); }, () => { fan('listen'); notify('listen'); }),
+  sql.listen('cb', (payload) => { fan(tableOf(payload)); notify('cb', payload); }, () => { fan('listen'); notify('listen'); }),
   sql.listen('cb_queue', () => fanQueue()),
   // the workers' own channels (server/worker.ts): a seat's binding changed ("machine:pane"), a job moved
   sql.listen('cb_bind', (seat) => notify('cb_bind', seat)),

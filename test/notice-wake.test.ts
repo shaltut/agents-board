@@ -1,13 +1,13 @@
-// #4935: when the relay reads after board notices. Pure: node's mock clock, no database.
+// #4935 & #3219: when the relay reads after board notices (debounce, floor, jitter, project filter). Pure: node's mock clock, no database.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { noticeWake } from '../cli/notice-wake.ts';
+import { JITTER_MS, noticeForProject, noticeWake, tableOf } from '../cli/notice-wake.ts';
 
 /** A notice at each of `at` (ms from the start), run to `until`: when the reads started. */
-function reads(t: TestContext, at: number[], until: number) {
+function reads(t: TestContext, at: number[], until: number, opts: { jitterMs?: number; random?: () => number } = { jitterMs: 0 }) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const started: number[] = [];
-  const wake = noticeWake(() => started.push(Date.now() - 1_000_000));
+  const wake = noticeWake(() => started.push(Date.now() - 1_000_000), opts);
   for (let ms = 0; ms <= until; ms++) {
     for (const a of at) if (a === ms) wake();
     t.mock.timers.tick(1);
@@ -54,4 +54,63 @@ test('the last notice is always read, at most a second later', (t) => {
 
 test('after a quiet second a notice is read at once again; one right after a read waits out the second', (t) => {
   near(reads(t, [0, 300, 5000], 8000), [250, 1250, 5250]);
+});
+
+test('default jitter spreads wakes across 0-500 ms and preserves the 1 s floor (#3219)', (t) => {
+  assert.equal(JITTER_MS, 500);
+  near(reads(t, [0], 3000, { random: () => 0 }), [250]);
+  t.mock.timers.reset();
+  near(reads(t, [0], 3000, { random: () => 0.5 }), [500]);
+  t.mock.timers.reset();
+  near(reads(t, [0], 3000, { random: () => 0.9999 }), [750]);
+  t.mock.timers.reset();
+  // burst uses one jitter value for the whole cycle (monotonic, collapses to 1 read)
+  near(reads(t, [0, 100, 200], 3000, { random: () => 0.6 }), [750]);
+  t.mock.timers.reset();
+  // floor >= 1000 ms even when cycle 1 rolls max jitter (500) and cycle 2 rolls 0
+  const seq = [0.9999, 0];
+  let idx = 0;
+  const got = reads(t, [0, 800], 4000, { random: () => seq[idx++] ?? 0 });
+  near(got, [750, 1750]);
+  assert.ok(got[1]! - got[0]! >= 1000);
+  t.mock.timers.reset();
+  // steady stream with max jitter still delivers every <= 1500 ms and reads the last notice
+  const at = every(100, 4000);
+  const steady = reads(t, at, 8000, { random: () => 0.9999 });
+  assert.ok(Math.min(...gaps(steady)) >= 998);
+  assert.ok(steady.some((r) => r >= at.at(-1)! && r <= at.at(-1)! + 1502));
+  t.mock.timers.reset();
+  // 11 relays waking on the same notice spread out across the window instead of firing on one ms
+  const spreads = Array.from({ length: 11 }, (_, i) => {
+    const r = reads(t, [0], 2000, { random: () => i / 11 })[0]!;
+    t.mock.timers.reset();
+    return r;
+  });
+  assert.equal(new Set(spreads).size, 11);
+  assert.ok(Math.min(...spreads) >= 250 && Math.max(...spreads) <= 750);
+});
+
+test('noticeForProject skips only mismatched project payloads and always fails open (#3219)', () => {
+  // exact match wakes; other project skips
+  assert.equal(noticeForProject('events:claude-board', 'claude-board'), true);
+  assert.equal(noticeForProject('tasks:claude-board', 'claude-board'), true);
+  assert.equal(noticeForProject('memories:claude-board', 'claude-board'), true);
+  assert.equal(noticeForProject('events:ihop-squad', 'claude-board'), false);
+  assert.equal(noticeForProject('tasks:ihop-squad', 'claude-board'), false);
+  // unbound / unknown / invalidated binding: NEVER skips
+  for (const proj of [null, undefined, '']) {
+    assert.equal(noticeForProject('events:ihop-squad', proj), true, `myProject=${String(proj)}`);
+  }
+  // untargeted bare table, wildcard, empty or malformed payload: NEVER skips
+  for (const payload of ['events', 'tasks', 'questions', 'asks', 'projects', 'memories', 'settings', 'test', 'listen', 'events:*', 'events:', '', null, undefined, 42]) {
+    assert.equal(noticeForProject(payload, 'claude-board'), true, `payload=${String(payload)}`);
+  }
+});
+
+test('tableOf strips :project so web SSE and Telegram keep receiving bare table names (#3219)', () => {
+  assert.equal(tableOf('events:claude-board'), 'events');
+  assert.equal(tableOf('tasks:ihop-squad'), 'tasks');
+  assert.equal(tableOf('questions'), 'questions');
+  assert.equal(tableOf('listen'), 'listen');
+  assert.equal(tableOf(''), '');
 });

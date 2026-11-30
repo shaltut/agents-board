@@ -30,7 +30,7 @@ import { clearClaudeEndpoint, probeSocket, readClaudeEndpoint, relaunchEnv, sock
 import type { SeatHandle } from './agents/types.ts';
 import { offerSettled, type Work } from './settle.ts';
 import { HOLD_MS, SETTLE_WINDOW_MS, holdStep, keepLines, type HoldClock } from './notice-hold.ts';
-import { noticeWake } from './notice-wake.ts';
+import { noticeForProject, noticeWake } from './notice-wake.ts';
 import { copyCount, readCopies, sortOrphans, sweepHeld, writeCopies, type HeldCopy } from './held-copy.ts';
 import { startedAs } from './started-as.ts';
 import { codeSha } from './release.ts';
@@ -540,10 +540,16 @@ async function check() {
   }
 }
 
-const soon = noticeWake(check); // #4935: a quarter second after a burst, and about once a second under a steady stream
+const soon = noticeWake(check); // #4935 & #3219: debounce + 1 s floor + 0-500 ms jitter
+// #3219: skip notices targeted to another project only while this pane's binding is freshly vouched (fail-open when
+// unbound, stale, or invalidated by cb_bind / iam / reconnect)
+const vouchedProject = () => (binding && Date.now() - binding.at < 35_000 ? binding.project : null);
+const onNotice = (payload: unknown) => {
+  if (noticeForProject(payload, vouchedProject())) soon();
+};
 
 if (own.db) {
-  await own.db.listen('cb', soon, soon).catch((e) => log(`listen failed: ${e?.message}`));
+  await own.db.listen('cb', onNotice, soon).catch((e) => log(`listen failed: ${e?.message}`));
   await own.db.listen('cb_bind', bindNotice, () => { forget(); check(); })
     .catch((e) => log(`listen cb_bind failed: ${e?.message}`));
 } else {
@@ -551,7 +557,7 @@ if (own.db) {
   followStream(own.api!, ['cb', 'cb_bind'], (channel, data) => {
     if (channel === 'listen') { forget(); check(); }
     else if (channel === 'cb_bind') bindNotice(data);
-    else soon();
+    else onNotice(data);
   }, log);
 }
 log(`relay ${VERSION} up for ${PANE}@${M}${own.api ? ', on the worker API' : ''}`);

@@ -831,9 +831,34 @@ begin
   return null;
 end $$;
 
+-- #3219: board notifications on channel 'cb'. Tables without a project column (or whose notices can cross projects,
+-- such as questions and asks) emit bare "<table>" so every relay wakes. Project-scoped tables (tasks, events, epics,
+-- huddles, memories) emit "<table>:<project>", failing open to bare "<table>" when project is null (global broadcasts,
+-- global memory, lock messages) or on event kinds that can cross projects (ask, answered, sent_back). Moving a row
+-- across projects notifies both old and new projects. Row-level triggers on projects/goal_tasks/task_blockers avoid
+-- waking every relay on 0-row ON CONFLICT DO NOTHING / DELETE statements during task_add and task_update. Postgres
+-- deduplicates identical (channel, payload) notifications within one transaction.
 create function cb.notify() returns trigger language plpgsql as $$
+declare p_new text; p_old text;
 begin
-  perform pg_notify('cb', tg_table_name);
+  if tg_level = 'STATEMENT' or tg_table_name not in ('tasks', 'events', 'epics', 'huddles', 'memories') then
+    perform pg_notify('cb', tg_table_name);
+    return null;
+  end if;
+  if tg_table_name = 'events' and tg_op = 'INSERT' and (to_jsonb(new) ->> 'kind') in ('ask', 'answered', 'sent_back') then
+    perform pg_notify('cb', tg_table_name);
+    return null;
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then p_new := new.project; end if;
+  if tg_op in ('UPDATE', 'DELETE') then p_old := old.project; end if;
+  if (tg_op = 'INSERT' and p_new is null)
+     or (tg_op = 'DELETE' and p_old is null)
+     or (tg_op = 'UPDATE' and (p_new is null or p_old is null)) then
+    perform pg_notify('cb', tg_table_name);
+  else
+    if p_old is not null then perform pg_notify('cb', tg_table_name || ':' || p_old); end if;
+    if p_new is not null and p_new is distinct from p_old then perform pg_notify('cb', tg_table_name || ':' || p_new); end if;
+  end if;
   return null;
 end $$;
 
@@ -842,17 +867,17 @@ create or replace trigger tasks_before before insert or update on cb.tasks
 create or replace trigger tasks_history after insert or update on cb.tasks
   for each row execute function cb.tasks_history();
 create or replace trigger tasks_notify after insert or update or delete on cb.tasks
-  for each statement execute function cb.notify();
+  for each row execute function cb.notify();
 create or replace trigger questions_notify after insert or update or delete on cb.questions
   for each statement execute function cb.notify();
 create or replace trigger events_notify after insert on cb.events
-  for each statement execute function cb.notify();
+  for each row execute function cb.notify();
 create or replace trigger projects_notify after insert or update or delete on cb.projects
-  for each statement execute function cb.notify();
+  for each row execute function cb.notify();
 create or replace trigger epics_notify after insert or update or delete on cb.epics
-  for each statement execute function cb.notify();
+  for each row execute function cb.notify();
 create or replace trigger task_blockers_notify after insert or update or delete on cb.task_blockers
-  for each statement execute function cb.notify();
+  for each row execute function cb.notify();
 
 -- A session's binding (cb iam: its actor and project) is kept by its relay, which hands it to every cb call so the
 -- call is one round trip, not two (#3256). The relay must hear every change, whatever made it: cb iam through the
@@ -2426,7 +2451,7 @@ create table if not exists cb.huddle_members (
   primary key (huddle_id, actor)
 );
 create or replace trigger huddles_notify after insert or update or delete on cb.huddles
-  for each statement execute function cb.notify();
+  for each row execute function cb.notify();
 
 -- admin = Ahmed or the huddle project's lead (cb._is_lead: the lead role, whatever the name; #3746).
 create function cb._huddle_post(h cb.huddles, action text, message text, a text) returns bigint language plpgsql as $$
@@ -3274,7 +3299,7 @@ create table if not exists cb.memories (
 create index if not exists memories_tsv on cb.memories using gin (tsv);
 create index if not exists memories_scope on cb.memories (project, status, kind);
 create or replace trigger memories_notify after insert or update or delete on cb.memories
-  for each statement execute function cb.notify();
+  for each row execute function cb.notify();
 -- "Already ruled" (#553): the memory entry Ahmed answered a question with (cb.answer ruled_by). Here, not with the
 -- other questions columns: cb.memories must exist first.
 alter table cb.questions add column if not exists ruled_by bigint references cb.memories(id);
@@ -3732,7 +3757,7 @@ create or replace trigger tasks_goals_close after update of status on cb.tasks
 create or replace trigger goals_notify after insert or update or delete on cb.goals
   for each statement execute function cb.notify();
 create or replace trigger goal_tasks_notify after insert or update or delete on cb.goal_tasks
-  for each statement execute function cb.notify();
+  for each row execute function cb.notify();
 
 -- Ahmed sets a goal. Its first list is every card it matches now, less the ones he unticked in the preview (skip: they
 -- stay out). It goes last in the order and is broadcast to its project (every session when it has none).

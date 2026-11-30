@@ -10,7 +10,7 @@ const tables = (...t: string[]) => new Set(t);
 
 test('every table that notifies is mapped: a new one fails here, not silently on the page', () => {
   const schema = readFileSync(join(import.meta.dirname, '..', 'db', 'schema.sql'), 'utf8');
-  const notifying = [...schema.matchAll(/trigger \w+ after [a-z ]+ on cb\.(\w+)\s+for each statement execute function cb\.notify\(\)/g)].map((m) => m[1]);
+  const notifying = [...schema.matchAll(/trigger \w+ after [a-z ]+ on cb\.(\w+)\s+for each (?:statement|row) execute function cb\.notify\(\)/g)].map((m) => m[1]);
   assert.ok(notifying.length >= 10, `found ${notifying.length} notifying tables`);
   for (const t of notifying) assert.ok(t in TABLE_KEYS, `cb.${t} notifies but invalidate.ts does not map it`);
   assert.ok(notifying.includes('role_texts'), 'a role text change notifies on its own');
