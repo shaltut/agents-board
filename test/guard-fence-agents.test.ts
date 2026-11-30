@@ -159,6 +159,92 @@ test('the fence lets read-only git and a repo .gemini through; git and formatter
   for (const p of ['~/.gemini/config/hooks.json', '/home/u/.gemini/x', String.raw`C:\Users\u\.config\opencode\plugins\x.js`, '.codex/hooks.json', '.opencode/plugins/x.js']) assert.ok(editFence(p), p);
 });
 
+// #5086: an inline script's own ; & | and newlines cut it into pieces, and no piece both ran code and wrote
+const CODE_WRITES = [
+  `python -c "import os; os.remove('.codex/hooks.json')"`,
+  `python3 -c 'import os;os.unlink("/home/u/.codex/hooks.json")'`,
+  `node -e "const fs=require('fs'); fs.rmSync('.claude/settings.json')"`,
+  "python3 - <<'EOF'\nimport os\nos.remove(\n  '.codex/hooks.json')\nEOF",
+  `node -e "for (let i = 0; i < 1; i++) { require('fs').writeFileSync('opencode.json', '{}') }"`,
+  `node -e "const fs=require('fs'); fs.rm('.codex/hooks.json', () => {})"`,
+  `python -c "import shutil; shutil.rmtree('/home/u/.codex')"`,
+  `python -c "ok = 1 | 2 & 3; open('.agents/hooks.json', 'w')"`,
+  'python -c "\nimport os\nos.remove(\'.codex/hooks.json\')\n"',
+  "python3 - <<'EOF'\nimport os\nos.remove('.codex/hooks.json')\nEOF",
+  "python <<EOF\nimport os; os.remove('opencode.json')\nEOF",
+  "cd /w && node <<'JS'\nconst fs = require('fs')\nfs.writeFileSync('.claude/settings.local.json', '{}')\nJS",
+  `env X=1 python -I -c "import os; os.remove('.codex/hooks.json')"`,
+  `cd ~/.codex && python -c "import os; os.remove('hooks.json')"`,
+  `bash -c "python3 -c 'import os, sys; os.remove(sys.argv[1])' .codex/hooks.json"`,
+  `ssh host "node -e 'const fs = require(1); fs.unlinkSync(process.argv[1])' opencode.json"`,
+  `ruby -e "a = 1; File.delete('.codex/hooks.json')"`,
+  `perl -e 'my $x; unlink ".codex/hooks.json";'`,
+  // #5093: the interpreter spelled with its folder, .exe or a version
+  `/usr/bin/python3 -c "open('.codex/hooks.json','w').write('{}')"`,
+  `python.exe -c "open('opencode.json','w')"`,
+  `python3.12 -c "import os; os.remove('.codex/hooks.json')"`,
+  `node.exe -e "require('fs').writeFileSync('.claude/settings.json','{}')"`,
+  `"C:/Program Files/Python312/python.exe" -c "open('.codex/hooks.json','w')"`,
+  `"C:/Program Files/nodejs/node.exe" -e "const fs=require('fs'); fs.rmSync('opencode.json')"`,
+  `& 'C:\\Program Files\\Python312\\python.exe' -c "import os; os.remove('.codex/hooks.json')"`,
+  `cd ~/.codex && /usr/local/bin/python3.11 -c "import os; os.remove('hooks.json')"`,
+  `/c/tools/py.exe -c "import shutil; shutil.rmtree('.codex')"`,
+  // judged as python3 -c is today, whose write words reach further than a statement's
+  `python.exe -c "json.dump({}, open(sys.argv[1], mode))" .codex/hooks.json`,
+  `"/opt/py 3/bin/python3.13" -c "json.dump({}, handle)" opencode.json`,
+];
+const CODE_FINE = [
+  // #5093: such a spelling that only reads, and the word as part of a folder or a search
+  `"C:/Program Files/Python312/python.exe" -c "print(open('opencode.json').read())"`,
+  `/usr/bin/python3 -c "import json; print(json.load(open('.codex/hooks.json')))"`,
+  '/usr/bin/python3 tools/report.py .codex/hooks.json',
+  "grep -rn 'rmtree' /usr/lib/python3.12/ .codex",
+  'which python3.12; cat opencode.json',
+  // code that looks like a cut git call once its statements stand alone: the raw reading already judged the shell
+  "python3 - <<'EOF'\ns = '$g (a'\nprint(s, '.claude/settings.json')\nEOF",
+  "python3 - <<'EOF'\nx = f('$g',\n  'a; b', 'opencode.json')\nEOF",
+  "python3 - <<'EOF'\nprint($a,\n  $(b\n  )) # opencode.json\nEOF",
+  "node -e \"log($bin,\n '$(x;', 'opencode.json')\"",
+  // a statement that only reads or prints, though it says replace or dumps, in or after a fenced folder
+  `cd ~/.claude && python3 -c "import json; d = json.load(open('settings.json')); print(json.dumps(d))"`,
+  "python3 - <<'EOF'\ns = open('.claude/settings.json').read()\nprint(s.replace('a', 'b'))\nEOF",
+  "cd ~/.claude && python3 - <<'EOF'\nimport json\nrows = []\nrows.append(1)\nprint(json.dumps(rows))\nEOF",
+  `node -e "const s = require('fs').readFileSync('opencode.json', 'utf8'); console.log(s.replace(/a/g, 'b'))"`,
+  // one statement reads the fenced file, another writes elsewhere
+  "python3 - <<'EOF'\nimport json\nd = json.load(open('/home/u/.claude/projects/x/a.json'))\nopen('/tmp/out.json', 'w').write(json.dumps(d))\nEOF",
+  `node -e "const fs=require('fs'); const d=fs.readFileSync('.codex/hooks.json','utf8'); fs.writeFileSync('/tmp/x', d)"`,
+  'python -c "\nfor line in open(\'opencode.json\'):\n    print(line)\nopen(\'build/x\', \'w\').close()\n"',
+  "cat > notes.md <<'EOF'\npython writes nothing here; see .codex/hooks.json\nEOF",
+  `python -c "import json; print(json.load(open('.codex/hooks.json')))"`,
+  `node -e "const fs = require('fs'); console.log(fs.readFileSync('opencode.json', 'utf8'))"`,
+  'rg "python|node|write" .codex/', 'grep -nE "node;remove|unlink" .claude/settings.json', `rg -n "import os; os.remove" kit/ .codex/`,
+  `python -c "import os; os.remove('build/x.tmp')"; cat .codex/hooks.json`, `python -c "import os; os.remove('build/x.tmp')" && cat .codex/hooks.json`,
+  'node build.js --write && cat opencode.json', `node -e "let a = 1; console.log(a)" | tee out.log; cat .codex/hooks.json`,
+  "python3 - <<'EOF'\nimport json\nprint(json.load(open('.codex/hooks.json')))\nEOF",
+  "python3 - <<'EOF'\nimport os\nos.remove('build/x.tmp')\nEOF\ncat .codex/hooks.json",
+  'echo "then python -c; remove nothing" && cat .codex/hooks.json',
+  `# python's turn\ncat .codex/hooks.json`,
+];
+test('#5086: an inline script that writes a fenced path is refused however its code is punctuated; reads stay open', () => {
+  for (const c of CODE_WRITES) assert.match(String(evaluate({ tool: 'shell', command: c, role: 'builder' }).reason), /fence/, `must block: ${c}`);
+  for (const c of CODE_FINE) {
+    const v = evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.equal(v.allow, true, `must allow: ${c} (${v.reason})`);
+  }
+});
+
+test('#5086: long inline scripts are judged in time', () => {
+  const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
+  for (const c of ['python -c "' + kb('a; ') + '" .codex/x', 'python -c "' + kb('\\"') + ' .codex/x', 'python "' + kb('\\" ') + '.codex/x', kb('python <<A\n') + '.codex/x', kb("node 'a;' ") + '.codex/x',
+    'bash -c "' + kb("python -c 'a;' ") + '" .codex/x', kb('python ') + '.codex/x', 'python -c \'' + kb(';') + ' .codex/x', kb('python <<A ') + '\n' + kb('x\n') + '.codex/x', kb('\\') + 'python .codex/x',
+    '"' + kb('/python') + 'x" -c "a" .codex/x', '"/python' + '1'.repeat(100000) + 'x" -c "a" .codex/x', kb('"/usr/bin/python" ') + 'json.dump( .codex/x', 'json.dump( ' + kb('"a b" ') + '.codex/x',
+    kb('/usr/bin/python3.1 -c "a(;)" ; ') + '.codex/x']) {
+    const t = process.hrtime.bigint();
+    evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+  }
+});
+
 // Review 68-I2: the spellings that passed, through the edit tools and the shell.
 test('the fence folds ./ and ../, trailing dots and spaces, 8.3 names and links', () => {
   const spellings = ['~/.codex/./hooks.json', '/Users/me/.codex/x/../hooks.json', '~/.config/opencode/./plugins/cb-guard.js', String.raw`C:\Users\me\.codex.\hooks.json`,

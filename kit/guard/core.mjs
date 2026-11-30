@@ -2097,7 +2097,7 @@ function cutsGitCall(seg) {
   return hit;
 }
 const FORMAT_WRITE =/(?<![\w.\\/-])(?:prettier|eslint|biome|dprint|oxlint)(?![\w.\\/-])[^;&|]*[ \t](?:--write|-w|--fix|--apply)(?![\w-])/i;
-const writes = (seg, printed) => FENCE_WRITER.test(seg) || RD_COMMAND.test(seg) || FIND_ACTION.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg));
+const writes = (seg, printed) => FENCE_WRITER.test(seg) || RD_COMMAND.test(seg) || FIND_ACTION.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (WRITE_CALL.test(seg) && (INTERPRETER.test(seg) || runsInterpreter(seg)));
 // #5056, #5074: find's own actions that delete or write a file, after find in the same segment (gfind is GNU find's name
 // on a Mac)
 const FIND_ACTION = thenLater(SEGMENTS, String.raw`(?<![\w.-])g?find(?:\.exe)?(?![\w.-])`, String.raw`(?<![\w-])-(?:delete|fprint0?|fprintf|fls)(?![\w-])`);
@@ -2118,7 +2118,10 @@ const RD_COMMAND = new RegExp([
 const CMD_SWITCHED = /(?<![\w.\\/:-])(?:rd|rmdir|del|erase)(?:\/[a-z](?::[\w-]*)?)+(?![\w.\\/-])/i;
 // an interpreter writes only when its code says so (review I3: node x.mjs ~/.claude/settings.json is a read)
 const INTERPRETER = /(?<![\w.\\/-])(?:python3?|py|node|deno|bun|ruby|perl|awk|gawk|sh|bash|zsh|pwsh|powershell)(?![\w.\\/-])/i;
-const WRITE_CALL = /write|append|unlink|rename|copy|move|remove|delete|rmdir|rmsync|truncate|chmod|replace|dump|mkdir|\bopen\s*\([^),]{0,300},\s*["'][wax+]|-i\b|--in-place/i;
+// #5093: also spelled with its folder, .exe or a version, quoted when the folder has a space
+const INTERPRETER_NAME = /^(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl|awk|gawk|sh|bash|zsh|pwsh|powershell)$/;
+const runsInterpreter = (seg) => (seg.match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? []).some((w) => INTERPRETER_NAME.test(cmdName(w)));
+const WRITE_CALL = /write|append|unlink|rename|copy|move|remove|delete|rmdir|rmsync|rmtree|\.rm\s*\(|truncate|chmod|replace|dump|mkdir|\bopen\s*\([^),]{0,300},\s*["'][wax+]|-i\b|--in-place/i;
 const IN_PLACE = thenLater(SEGMENTS, String.raw`(?<![\w.-])(?:sed|perl)(?![\w.-])`, String.raw`[ \t](?:-[a-z]*i|--in-place)`);
 // the guard's installer, not any project's install.mjs: the file named under a guard folder, or run from inside one
 const INSTALLER = /(?:^|[\s"'\\/])install\.mjs(?![\w.-])/i;
@@ -3147,7 +3150,89 @@ const fenceReadings = (t) => {
   const whole = FIND_EXEC.test(t) ? t.replace(FIND_ENDS, ' ') : t;
   return fenceWriteOne(t) ?? (whole === t ? null : fenceWriteOne(whole));
 };
-const fenceWrite = rawAndJoined(fenceReadings);
+// #5086: an inline script's own separators cut it into segments that name no interpreter, so no one segment both ran
+// code and wrote. A further reading marks each of the script's statements as an interpreter's: a quoted string after one
+// (one a shell is handed too), and the body of a heredoc fed to one. Like the joined lines, only ever an extra reading.
+// Statement by statement: one that reads a fenced file and another that writes elsewhere stay apart
+const CODE_RUNNER = /(?<![\w.-])(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl)(?:\.exe)?(?![\w.\\/-])/i;
+const CODE_HEREDOC = /(?<!<)<<(?!<)-?[ \t]*["']?(\w+)/;
+// a quoted word that is the interpreter itself, with its folder ("C:/Program Files/.../python.exe" -c)
+const QUOTED_RUNNER = /^[^\n;&|]*[\\/](?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl)(?:\.exe)?$/i;
+// statements end at ; and at line ends outside ( ) and [ ]; & and | are the code's operators, not the shell's
+const CODE_MARK = '\x01'; // no command line holds it: what starts with it in the further reading is one statement of code
+function codeStatements(code) {
+  let depth = 0;
+  return `\n${CODE_MARK} ` + code.replace(/[()[\];&|\n]/g, (c) => {
+    if (c === '(' || c === '[') { depth++; return c; }
+    if (c === ')' || c === ']') { if (depth) depth--; return c; }
+    return depth || c === '&' || c === '|' ? ' ' : `\n${CODE_MARK} `;
+  });
+}
+// a statement writes when it calls something that writes files: narrower than WRITE_CALL, as a statement that only
+// prints or reshapes text (dumps, replace, append) is on its own here
+const FS_CALL = String.raw`(?:writeFile|appendFile|unlink|rm|rename|copyFile|cp|mkdir|rmdir|truncate|chmod|chown|symlink|link)`;
+const CODE_WRITE = new RegExp([
+  String.raw`(?<!\w)os\.(?:remove|unlink|rmdir|removedirs|rename|renames|replace|truncate|chmod|chown|mkdir|makedirs|symlink|link)(?!\w)`,
+  String.raw`(?<!\w)shutil\.(?:rmtree|move|copy\w{0,8})(?!\w)`,
+  String.raw`(?<!\w)open\s*\([^)]{0,300}?,\s*(?:mode\s*=\s*)?["'][rbt]{0,2}[wax+]`,
+  String.raw`\.(?:write_text|write_bytes|unlink|rmdir|rmtree|touch|symlink_to|hardlink_to|rename)\s*\(`,
+  String.raw`(?<!\w)${FS_CALL}Sync\s*\(`,
+  String.raw`(?:(?<!\w)fs|fs(?:\/promises)?["']\))(?:\.promises)?\.${FS_CALL}\s*\(`,
+  String.raw`(?<!\w)(?:File\.(?:delete|write|rename|unlink)|FileUtils\.\w+)`,
+  String.raw`(?<![.\w])unlink(?!\w)`,
+].join('|'), 'i');
+function codeHeredocs(text) {
+  if (!text.includes('<<')) return text;
+  const lines = text.split('\n'), out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], m = CODE_HEREDOC.exec(line);
+    // fed to it: the interpreter in the command before the marker, or down the line's pipe
+    const fed = m && (CODE_RUNNER.test(line.slice(0, m.index).split(/[;&|]/).pop()) || line.slice(m.index).split('|').slice(1).some((s) => CODE_RUNNER.test(s)));
+    if (!fed) { out.push(line); continue; }
+    let end = i + 1;
+    while (end < lines.length && lines[end].trim() !== m[1]) end++;
+    out.push(line, codeStatements(lines.slice(i + 1, end).join('\n')));
+    if (end < lines.length) out.push(lines[end]);
+    i = end;
+  }
+  return out.join('\n');
+}
+// one pass: each stretch between quotes and separators is looked at once. A " with no close is not tried again (#4742)
+function joinCode(text, depth = 0) {
+  const marks = /["';&|\n\\]/g;
+  let out = '', done = 0, from = 0, runner = false, dead = 0;
+  for (let m; (m = marks.exec(text));) {
+    const c = m[0], i = m.index;
+    if (c === '\\') { marks.lastIndex = i + 2; continue; }
+    if (c === '"' && i < dead) continue;
+    runner ||= CODE_RUNNER.test(text.slice(from, i));
+    from = i + 1;
+    if (c !== '"' && c !== "'") { runner = false; continue; }
+    let end = -1;
+    if (c === "'") end = text.indexOf("'", i + 1);
+    else {
+      DQ_BODY.lastIndex = i + 1;
+      DQ_BODY.exec(text);
+      if (text[DQ_BODY.lastIndex] === '"') end = DQ_BODY.lastIndex; else dead = DQ_BODY.lastIndex;
+    }
+    if (end < 0) continue;
+    const body = text.slice(i + 1, end);
+    let read = body;
+    if (runner) read = codeStatements(body);
+    else if (QUOTED_RUNNER.test(body)) runner = true;
+    else if (depth < 2 && CODE_RUNNER.test(body)) read = joinCode(body, depth + 1);
+    if (read !== body) { out += text.slice(done, i + 1) + read; done = end; }
+    from = marks.lastIndex = end + 1;
+  }
+  return done ? out + text.slice(done) : text;
+}
+function codeRead(raw) {
+  if (!RAW_HINT.test(raw) || !CODE_RUNNER.test(raw)) return null;
+  const joined = joinCode(codeHeredocs(raw));
+  return joined === raw ? null : fenceWriteOne(joined, true);
+}
+const fenceRead = rawAndJoined(fenceReadings);
+const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw);
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)
@@ -3188,24 +3273,31 @@ function seatVarChange(command) {
   const why = judgeSeatVars(command);
   return why && onlyFromScript(command) ? SEAT_VARS_IN_SCRIPT : why;
 }
-function fenceWriteOne(command) {
+// statements: the further reading of #5086, where a line may be one statement of an inline script
+function fenceWriteOne(command, statements = false) {
   if (!RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
-  if (GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
+  if (!statements && GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
   if (!fencePath(text)) return null;
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
-  if (DEFINES_FN.test(blankQuoted(text))) return FENCE;
-  if ((text.match(SEGMENTS) ?? []).some(cutsGitCall)) return FENCE;
+  if (!statements && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   let inFence = false;
   const printed = lonePrint(command);
   for (const seg of text.match(SEGMENTS) ?? []) {
+    if (statements && seg.startsWith(CODE_MARK)) {
+      if ((inFence || fencePath(seg)) && CODE_WRITE.test(seg)) return FENCE;
+      continue;
+    }
     // #4590: a cd's own redirect is opened by the shell before cd runs, so it is judged by its own target, never skipped
     if (CD.test(seg)) {
       if (redirects(seg, false)) return FENCE;
       inFence = fenceDir(seg);
       continue;
     }
+    // in the further reading only the code's statements are judged, and the cds before them followed: the shell's own
+    // segments and constructs were judged in the raw reading, and cut code only looks like them
+    if (statements) continue;
     const names = fencePath(seg);
     if (!names && !inFence) continue;
     if (redirects(seg, inFence && !names)) return FENCE;
