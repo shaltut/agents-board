@@ -14,7 +14,7 @@
 // agy reads and edits files natively, so core.evaluate never sees those paths: secretPath (core, #4347) is checked here on
 // every path arg, as given and as resolved (a link named notes.txt can lead to .env).
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { hostname, networkInterfaces } from 'node:os';
+import { homedir, hostname, networkInterfaces } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -34,6 +34,11 @@ export const SHELL_TOOLS = Object.freeze(['run_command']);
 export const EDIT_TOOLS = Object.freeze(['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content']);
 export const READ_TOOLS = Object.freeze(['read_file', 'view_file']);
 export const ASK_TOOLS = Object.freeze(['ask_question']);
+// #5011: agy's own background-task manager (reactive completion wakeups). It starts and runs nothing a run_command would not
+// (that is judged on its own), and changes no file, so the name is allowed, exactly (a Set match, like Codex's clock tools).
+export const TASK_TOOLS = Object.freeze(['manage_task']);
+// agy keeps each task's log under <home>/.gemini/antigravity-cli/brain/: reads there (and only reads) are allowed.
+export const TASK_LOG_DIR = Object.freeze(['.gemini', 'antigravity-cli', 'brain']);
 // Known and denied for every role: send_command_input writes stdin into a running command (an interpreter or ssh started
 // by an allowed run_command would take git push or a kill from it, past core.check). It can be evaluated as shell once a
 // hook log confirms its text field.
@@ -70,8 +75,9 @@ export function parseAgyInput(raw) {
   if (EDIT_TOOLS.includes(name)) return { ok: true, tool: 'edit', call, input: p };
   if (READ_TOOLS.includes(name)) return { ok: true, tool: 'read', call, input: p };
   if (ASK_TOOLS.includes(name)) return { ok: true, tool: 'ask', call, input: p };
+  if (TASK_TOOLS.includes(name)) return call.args === undefined || isObject(call.args) ? { ok: true, tool: 'plan', call, input: p } : unreadable('toolCall.args is not an object');
   if (DENIED_TOOLS.includes(name)) return { ok: false, reason: `tool ${name} is denied for every role until a hook log confirms its text field` };
-  return { ok: false, reason: `unrecognized tool ${String(JSON.stringify(name)).slice(0, 80)}: this guard judges ${[...SHELL_TOOLS, ...EDIT_TOOLS, ...READ_TOOLS, ...ASK_TOOLS].join(', ')} only` };
+  return { ok: false, reason: `unrecognized tool ${String(JSON.stringify(name)).slice(0, 80)}: this guard judges ${[...SHELL_TOOLS, ...EDIT_TOOLS, ...READ_TOOLS, ...ASK_TOOLS, ...TASK_TOOLS].join(', ')} only` };
 }
 
 // realpath of the nearest existing ancestor plus the rest: a symlink inside the workspace cannot lead a write out of it.
@@ -144,7 +150,7 @@ function below(root, abs) {
 
 // null when the access may go ahead, else the reason. Resolved against the seat's cwd; only PATH_ARGS names are read.
 // mode 'edit': denied inside .git, .agents, .gemini and kit/guard. mode 'read': .git stays readable, the rest follows the edit rule.
-export function checkPath(call, input, mode = 'edit', platform = process.platform) {
+export function checkPath(call, input, mode = 'edit', platform = process.platform, home = homedir()) {
   const verb = mode === 'read' ? 'reading' : 'editing';
   const denySegs = mode === 'read' ? WRITE_DENY_SEGMENTS.filter((s) => s !== '.git') : WRITE_DENY_SEGMENTS;
   const args = isObject(call.args) ? call.args : {};
@@ -167,6 +173,11 @@ export function checkPath(call, input, mode = 'edit', platform = process.platfor
     if (typeof v !== 'string' || !v.trim()) return `the ${mode}'s target path (${k}) is not a non-empty string`;
     const abs = real(isAbsolute(v) ? resolve(v) : resolve(base, v));
     if (abs === null) return `${SHORT} (${k})`;
+    // #5011: a file inside agy's own task-log folder, read only (the folder itself, and any write there, stay judged below)
+    if (mode === 'read' && home) {
+      const logs = real(resolve(home, ...TASK_LOG_DIR));
+      if (logs !== null && below(logs, abs) !== null) continue;
+    }
     if (!grants.some((r) => below(r, abs) !== null)) return `${verb} outside the workspace and its git worktrees (${k})`;
     const rels = roots.map((r) => below(r, abs)).filter((r) => r !== null);
     // every root that holds the path judges it: a worktree nested in the workspace keeps its own kit/guard denied
@@ -228,7 +239,7 @@ export function runAgyShim(raw, env = process.env) {
     }
     if (!role) return deny('Blocked: CB_ROLE is not set in this board seat (CB_AGENT is), so no role rule could apply: start the session with cb squad up, which sets both');
     if (p.tool === 'read') { // a listed read tool: core has no rule for it, so path confinement and secretPath are the check
-      const why = checkPath(p.call, p.input, 'read') ?? secretTarget(p.call, p.input, 'read');
+      const why = checkPath(p.call, p.input, 'read', process.platform, String(env.USERPROFILE || env.HOME || '') || homedir()) ?? secretTarget(p.call, p.input, 'read');
       return why ? deny(`Blocked: ${why}`) : { decision: 'allow' };
     }
     const protectedBranches = String(env.CB_PROTECTED_BRANCHES ?? '').split(',').map((s) => s.trim()).filter(Boolean);
