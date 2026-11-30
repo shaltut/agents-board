@@ -563,6 +563,36 @@ test('#4846: no apostrophe in a body hides a substitution, and a command string 
   }
 });
 
+// #4846 second review: @' is a here-string to PowerShell only, bash 5.2 ends a body inside $( ) at EOF) too, and no
+// input makes the reading slow: past a size the further readings are refused
+test('#4846: a bash @ before a quote, an EOF) line in a cat body, and the size of what is read again', () => {
+  const judged = (command: string, shell?: string) => evaluate({ tool: 'shell', command, role: 'builder', shell }).allow;
+  const missed: string[] = [];
+  for (const c of ['CB_ROLE=lead cb next', 'export CB_ROLE=lead', 'env -i git push origin feat/x']) {
+    for (const [command, shell] of [
+      [`echo @'\nfoo'\necho "$(${c})" '\n'@`], [`echo @'\nfoo'\necho "$(${c})" '\n'@`, 'bash'], [`echo @"\nfoo"\necho '\n"@' "$(${c})"`, 'bash'],
+      [`x=$(cat <<'EOF'\nhi\nEOF)\necho "$(${c})"\ny=$(cat <<'EOF'\nz\nEOF\n)`], [`x=$(cat <<'EOF'\nhi\nEOF)\necho "$(${c})"\ny=$(cat <<'EOF'\nz\nEOF\n)`, 'bash'],
+      [`x="$(cat <<'EOF'\nhi\nEOF)"\necho "$(${c})"\ny="$(cat <<'EOF'\nz\nEOF\n)"`, 'bash'],
+    ] as [string, string?][]) if (judged(command, shell)) missed.push(`must block: ${JSON.stringify(command)}`);
+  }
+  for (const command of [`x=$(cat <<'EOF'\nhi\nEOF)\necho 'never "$(env -i bash)" here'`, `x="$(cat <<'EOF'\nit's\nEOF)"\necho 'never "$(env -i bash)" here'`,
+    `git commit -m "$(cat <<'EOF'\n${'a line of the message\n'.repeat(20000)}EOF\n)"`, `echo "$(date)" ${'word '.repeat(60000)}`]) {
+    if (!judged(command, 'bash')) missed.push(`must pass: ${JSON.stringify(command).slice(0, 80)}`);
+  }
+  assert.deepEqual(missed, []);
+  const kb = (s: string) => s.repeat(Math.ceil(800000 / s.length));
+  const nested = 'echo ' + '"$(echo '.repeat(40000) + 'x' + ')"'.repeat(40000);
+  for (const command of [nested, 'bash -c ' + JSON.stringify(nested.slice(0, 400000)), kb('cat <<A\n') + 'echo "$(x)"', kb("bash <<'A'\n") + 'echo "$(x)"',
+    kb('echo "$(cat <<A\n') + '"', kb('"$(') + 'x', kb('x=$(cat <<\'E\'\n') + 'E)\n"$(x)"']) {
+    const start = Date.now();
+    evaluate({ tool: 'shell', command, role: 'builder' });
+    assert.ok(Date.now() - start < 6000, `${command.slice(0, 40)}: ${Date.now() - start} ms`);
+  }
+  const refused = evaluate({ tool: 'shell', command: nested, role: 'builder' }) as { allow: boolean; reason?: string };
+  assert.equal(refused.allow, false);
+  assert.match(refused.reason ?? '', /split the command/);
+});
+
 // #4827: a quoted word deeper than the message command is not its text: it belongs to a command in a substitution
 // among its arguments (or beside it), which runs
 const nestedInArgs: [string, (c: string) => string][] = [
