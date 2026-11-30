@@ -655,3 +655,43 @@ test('update_plan is allowed; view_image is a read with the secret rule; spawn_a
   }
   assert.equal(run(call('spawn_agent', { message: 'x' }), b).out.hookSpecificOutput?.permissionDecision, 'deny');
 });
+
+// #5010: in PowerShell a variable used as a value (the target of an assignment, a pipeline's input, an argument in a
+// method call or a bracket) is no program. A variable in command position still is, and so is every interactive session.
+const PS_VALUES = [
+  // B1, 30 Nov (#5212): refused as "a command named by a variable ($taskFile)"
+  "$f = Join-Path (Get-Location) 'cli/help.ts'; $t = [IO.File]::ReadAllText($f); $t = $t.Replace('a', 'b'); [IO.File]::WriteAllText($f, $t); cb job log 18076 --tail 10",
+  // the card's two real cases: a log's text piped on, a temp body path for gh --body-file
+  "$log = Get-Content x.log; $log | Select-String 'pass' | Measure-Object",
+  "$b = Join-Path $env:TEMP 'body.md'; gh pr create --body-file $b",
+  "$b = 'C:\w\body.md'\ngh pr create --title x --body-file $b",
+  "$n = 1; $n += 2", "$x = 'a'", '$x="a"', '$x=1', '$x = $y', "$script:x = 'a'", '$x = $y.Trim()', '$x = (Get-Date)',
+  "$f = 'a'; Get-Content ($f)", "$f = 'a'; Get-Content $f | Select-Object -First 3", "$t = 'a'; $t | Out-File x.txt",
+  '$f = Get-ChildItem; $f.Count', "$f = 'a'; Test-Path ($f)",
+];
+const PS_PROGRAMS = [
+  // a variable in command position
+  '& $x', '. $x', '$x', '$x args', '&$x', '& "$x"', "$x = 'a'; & $x", "$x = 'a'\n$x", "$x = 'a'; $x args", '$x | & $y', 'foo | $x',
+  '& ($x)', '. ($x)', '&($x)', '$a = & $x', '$a = & ($x)', '& $x | foo', "$x = 'a'; $x | & $y",
+  '$a = $(& $x)',
+];
+const PS_RUNNERS = [
+  'iex $x', 'iex ($x)', 'Invoke-Expression $x', 'Invoke-Expression ($x)', 'Start-Process $x', 'Start-Process ($x)', 'Start-Process -FilePath $x',
+  'saps $x', "$a = 'ls'; iex $a", 'pwsh -c ($x)', 'powershell -Command ($x)', 'node ($x)', 'bash -c ($x)', '$a = iex $x',
+];
+const PS_SESSIONS = ['$x = python', '$x = node', '$x = Read-Host', '$x = psql', '$env:EDITOR = "x"', '$x = bash', '$x = [Console]::ReadLine()'];
+test('#5010: a PowerShell variable used as a value is no program; one in command position still is', () => {
+  for (const c of PS_VALUES) assert.deepEqual(winSeat(c), {}, c);
+  for (const c of [...PS_PROGRAMS, ...PS_RUNNERS, ...PS_SESSIONS]) assert.equal(winSeat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+  // in bash the same text is a command named by a variable
+  for (const c of PS_VALUES.slice(0, 3)) assert.equal(winSeat(c, 'linux').hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+test('#5010: long runs of assignments and variables are judged quickly', () => {
+  for (const long of ["$f = 'a'; ".repeat(60000), '$x = ' + '$y.Trim(); '.repeat(60000), "$f = 'a'; Get-Content (" + '$f, '.repeat(150000) + ')',
+    '$x | '.repeat(100000) + 'foo']) {
+    const t0 = Date.now();
+    winSeat(long);
+    assert.ok(Date.now() - t0 < 5000, `${long.slice(0, 40)}: ${Date.now() - t0} ms`);
+  }
+});
