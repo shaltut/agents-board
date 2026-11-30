@@ -3031,6 +3031,105 @@ function redirects(seg, anyTarget) {
 // Stripping only removes text, so a raw command naming neither a fence path nor the installer cannot name one stripped:
 // skip the second stripMessages (the costly step on big heredocs) for nearly every command.
 const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini|opencode|XDG_CONFIG_HOME|tui\.json|\.["'\\]{0,4}p["'\\]{0,4}i|pi~\d/i;
+// #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
+// nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
+// 1: PowerShell's single quotes (the curly ones too), 2: its double quotes, 0: no quote
+const quoteKind = (c) => (c === '\x27' || (c >= '\u2018' && c <= '\u201b') ? 1 : c === '\x22' || (c >= '\u201c' && c <= '\u201e') ? 2 : 0);
+const WORD_STOP = /[ \t\r\n;&|<>()]/;
+const BASH_ESCAPED = /^[\x22\x24\x5c\x60]/; // what a \ escapes inside "...": before anything else it stays (C:\Users)
+// past the ) that closes the $( at i; a ) inside quotes closes nothing
+function pastSubstitution(text, i, esc) {
+  let j = i + 2;
+  for (let depth = 1, quote = ''; j < text.length && depth; j++) {
+    const c = text[j];
+    if (c === esc && quote !== '\x27') j++;
+    else if (quote) { if (c === quote) quote = ''; }
+    else if (c === '\x22' || c === '\x27') quote = c;
+    else if (c === '(') depth++;
+    else if (c === ')') depth--;
+  }
+  return Math.min(j, text.length);
+}
+// the word from `from`: esc is the shell's escape (bash's \ or PowerShell's backtick), outer the quote that holds the
+// redirect itself (bash -c "echo > x"), which ends the word; inside that quote an escaped " (PowerShell: a doubled quote
+// too) opens a quote of the inner command. word is null when it was spelled plainly (redirects() has read it); read is
+// how far it looked
+function targetWord(text, from, esc, outer) {
+  const n = text.length, bash = esc === '\\';
+  let i = from, far = from, word = '', spelled = false;
+  while (text[i] === ' ' || text[i] === '\t') i++;
+  while (i < n) {
+    let c = text[i];
+    // the first character of the pair that opens, and closes, a quote inside the outer one
+    const lead = outer && text[i + 1] === outer && ((c === esc && outer === '\x22') || (!bash && c === outer)) ? c : '';
+    if (lead) c = text[++i];
+    else if (c === outer || WORD_STOP.test(c)) break;
+    if (!lead && c === esc) {
+      if (i + 1 >= n) break;
+      word += text[i + 1];
+      i += 2;
+    } else if (c === '$' && text[i + 1] === '(') {
+      const j = pastSubstitution(text, i, esc);
+      far = Math.max(far, j);
+      word += text.slice(i, j);
+      i = j;
+    } else if (bash && c === '\x60') {
+      const j = text.indexOf('\x60', i + 1);
+      far = Math.max(far, j < 0 ? n : j);
+      if (j < 0) break;
+      word += text.slice(i, j + 1);
+      i = j + 1;
+    } else {
+      const ansi = bash && c === '$' && text[i + 1] === '\x27'; // $'...', where \ escapes
+      if (ansi) c = text[++i];
+      const kind = quoteKind(c);
+      if (!kind) { word += c; i++; continue; }
+      let j = i + 1, piece = '', closed = false;
+      for (; j < n; j++) {
+        const d = text[j];
+        if (lead ? d === lead && text[j + 1] === outer : quoteKind(d) === kind) { closed = true; break; }
+        if (d === outer) break;
+        if (kind === 2 && d === '$' && text[j + 1] === '(') { // its quotes are the substitution's
+          const k = pastSubstitution(text, j, esc);
+          piece += text.slice(j, k);
+          j = k - 1;
+          continue;
+        }
+        const escaped = d === esc && (ansi || (kind === 2 && (!bash || BASH_ESCAPED.test(text[j + 1] ?? ''))));
+        if (escaped && j + 1 < n) piece += text[++j];
+        else piece += d;
+      }
+      far = Math.max(far, j);
+      if (!closed) break; // it closed the text before it, or nothing: no part of this word
+      word += piece;
+      i = j + (lead ? 2 : 1);
+    }
+    spelled = true;
+  }
+  return { word: spelled ? word : null, read: Math.max(far, i) - from };
+}
+// what ends a word for fencePath, held together when quotes made it part of one
+const WORD_BREAKS = /[\s"';&|()<>]+/g;
+// every > is read, one inside quotes too. bashReader says which quote holds it; where it cannot follow, none is assumed
+function spelledRedirect(text) {
+  const bash = bashReader(text), limit = 8 * text.length + 4096;
+  let spent = 0;
+  for (let at = text.indexOf('>'); at >= 0; at = text.indexOf('>', at + 1)) {
+    let outer = '';
+    if (!bash.unsure) {
+      bash.read(at);
+      if (!bash.unsure) outer = bash.at() !== at ? '\x27' : inQuotes(bash.open.at(-1)) ? '\x22' : '';
+    }
+    for (const esc of ['\\', '\x60']) {
+      const { word, read } = targetWord(text, at + 1, esc, outer);
+      // targets that read each other over and over are no real command: fail closed, and stay linear
+      spent += read;
+      if (spent > limit) return true;
+      if (word !== null && RAW_HINT.test(word) && (fencePath(` ${word}`) || fencePath(` ${word.replace(WORD_BREAKS, '_')}`))) return true;
+    }
+  }
+  return false;
+}
 // a URL names a remote file, never a local one (review 68-I1: curl https://x/.agents/hooks.json -o /tmp/h.json is a read)
 // (a scheme of two or more letters: C://Users/... is a drive, not a URL)
 const URL_WORD = /(?<![\w+.-])[a-z][a-z\d+.-]+:\/\/[^\s"';&|)>]*/gi;
@@ -3104,6 +3203,8 @@ function fenceWriteOne(command) {
   if (!RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
   if (GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
+  // #5094: before the whole text is asked for a fence path, as a quoted blank can hide one from it
+  if (spelledRedirect(text)) return FENCE;
   if (!fencePath(text)) return null;
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
