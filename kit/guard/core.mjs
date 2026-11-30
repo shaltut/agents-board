@@ -2829,19 +2829,19 @@ const PS_COMMAND = (x) => /^(?:--?|\/)c/i.test(x) && ((f) => f === 'cwa' || '-co
 // -Verbose and -Debug, however far abbreviated
 const PS_SWITCH = (f) => /^-(?:vb|db)$/i.test(f) || ['-verbose', '-debug'].some((s) => f.length > 1 && s.startsWith(f.toLowerCase()));
 // cut: the second reading split this command inside a quote, so a shell's command string may be every word that is left
-function codeStrings(name, args, cut) {
-  const rest = (k) => (k < args.length ? [args.slice(k).map(shellValue).join(' ')] : []);
-  if (name === 'eval') return rest(shellValue(args[0] ?? '') === '--' ? 1 : 0);
+function codeStrings(name, args, cut, value = shellValue) {
+  const rest = (k) => (k < args.length ? [args.slice(k).map(value).join(' ')] : []);
+  if (name === 'eval') return rest(value(args[0] ?? '') === '--' ? 1 : 0);
   if (name === 'iex' || name === 'invoke-expression') {
     // it takes -Command and PowerShell's common parameters: two are switches, the rest take a value, any may bind it with a colon
     let k = 0;
     while (k < args.length) {
-      const x = shellValue(args[k]);
+      const x = value(args[k]);
       if (x === '--') return rest(k + 1);
       if (!x.startsWith('-') && !PS_COMMAND(x)) break;
       const colon = x.indexOf(':'), flag = colon < 0 ? x : x.slice(0, colon);
       if (PS_COMMAND(flag)) {
-        return colon < 0 ? rest(k + 1) : [[x.slice(colon + 1), ...args.slice(k + 1).map(shellValue)].join(' ').trim()];
+        return colon < 0 ? rest(k + 1) : [[x.slice(colon + 1), ...args.slice(k + 1).map(value)].join(' ').trim()];
       }
       k += colon >= 0 || PS_SWITCH(flag) ? 1 : 2;
     }
@@ -2850,26 +2850,26 @@ function codeStrings(name, args, cut) {
   if (name === 'cmd') {
     for (let k = 0; k < args.length; k++) {
       // a second slash is Git Bash's way to write one
-      const m = /^\/\/?(?:[a-z](?::[^\s/]*)?\/\/?)*[ck](.*)$/i.exec(shellValue(args[k]));
-      if (m) return m[1] ? [[m[1], ...args.slice(k + 1)].map(shellValue).join(' ')] : rest(k + 1);
+      const m = /^\/\/?(?:[a-z](?::[^\s/]*)?\/\/?)*[ck](.*)$/i.exec(value(args[k]));
+      if (m) return m[1] ? [[m[1], ...args.slice(k + 1)].map(value).join(' ')] : rest(k + 1);
     }
     return [];
   }
   if (name === 'pwsh' || name === 'powershell') {
-    const k = args.findIndex((x) => PS_COMMAND(shellValue(x)));
+    const k = args.findIndex((x) => PS_COMMAND(value(x)));
     return k < 0 ? [] : rest(k + 1);
   }
   if (name === 'rg') {
     return args.flatMap((x, k) => {
-      const m = /^--pre(?:=(.*))?$/.exec(shellValue(x));
-      return m ? [m[1] ?? shellValue(args[k + 1] ?? '')] : [];
+      const m = /^--pre(?:=(.*))?$/.exec(value(x));
+      return m ? [m[1] ?? value(args[k + 1] ?? '')] : [];
     });
   }
   if (!SCRIPT_SHELLS.has(name)) return [];
-  const word = (k) => (cut ? rest(k) : k < args.length ? [shellValue(args[k])] : []);
+  const word = (k) => (cut ? rest(k) : k < args.length ? [value(args[k])] : []);
   let runs = false;
   for (let k = 0; k < args.length; k++) {
-    const x = shellValue(args[k]);
+    const x = value(args[k]);
     if (x === '--' || x === '-') return runs ? word(k + 1) : [];
     const fish = name === 'fish' ? /^--command(?:=([\s\S]*))?$/.exec(x) : null;
     if (fish?.[1] !== undefined) return [fish[1]];
@@ -4115,9 +4115,13 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       if (bytes > 1024 * 1024) return 'shell scripts exceed the guard read limit (1 MB): split the command';
       const read = readings(text); // #4776: bash drops a script's carriage returns too
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
-      for (const t of read.flatMap((r) => unredirected(r)).flatMap((r) => [...new Set([r, bareCommands(r)])]).flatMap(withUncommented)) {
-        const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps);
-        if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
+      for (const r of read.flatMap((x) => unredirected(x))) {
+        const inner = innerCommands(stripMessages(r));
+        if (inner.length > MAX_SPLIT_STRINGS) return `running ${p.slice(0, 120)}: ${TOO_MANY_STRINGS}`;
+        for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
+          const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps);
+          if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
+        }
       }
       // other languages quote their own way, so only a shell's script is held to this
       if (shellScript(p, text) && read.some(unplacedRedirect)) return `running ${p.slice(0, 120)}: ${UNPLACED}`;
@@ -4264,11 +4268,7 @@ const SPLITTERS = /["'\\^\x60]/;
 const QUOTED_PIECE = /\$?\x22([\w.-]*)\x22|\$?\x27([\w.-]*)\x27/g; // $"..." quotes too, as bash reads it
 // a backtick or caret only inside a word: a leading backtick opens a substitution in bash
 const ESCAPE_MARK = /(?:\\|(?<=[\w.\x22\x27-])[\x60^])(?=[\w-])/g;
-// PR 308 review: a level further down a quote comes escaped (\"), and the shell there takes it out; where the levels'
-// quotes do not pair inside the word ('\''e'\''nv), every quote and escape goes but the word's own first and last quote
-const BEFORE_QUOTE = /(?<!\\)\\+(?=[\x22\x27])/g;
-const QUOTES_AND_ESCAPES = /\$(?=[\x22\x27])|[\x22\x27\\]/g; // a backtick left here may close a substitution
-const END_QUOTE = /^[\x22\x27]$/;
+const FLAG_MARKS = /[\x22\x27\\$]/g; // a shell's -c flag may be split too
 // a name, or a path to one, perhaps with the quote that opens or closes a command string
 const BARE_NAME = /^[\x22\x27]?(?:[\w.:~\\/-]*[\\/])?[A-Za-z_][\w.-]*[\x22\x27]?$/;
 const WHOLLY_QUOTED = /^(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27)$/;
@@ -4278,18 +4278,13 @@ const TAKES_COMMAND = /^(?:eval|iex|invoke-expression|-(?:exec|execdir|ok|okdir)
 const SUBSTITUTION_OPEN = /^(?:[A-Za-z_]\w*\+?=)?\x22?\x60/;
 function bareWord(word) {
   if (!SPLITTERS.test(word)) return word;
-  const level = word.replace(BEFORE_QUOTE, '');
-  let bare = level.replace(QUOTED_PIECE, '$1$2');
-  const path = /[/:]|^\./.test(bare); // a path keeps its backslashes
-  if (!path) bare = bare.replace(ESCAPE_MARK, '');
-  if (BARE_NAME.test(bare)) return bare;
-  if (path) return word;
-  const first = END_QUOTE.test(level[0]) ? level[0] : '', last = level.length > 1 && END_QUOTE.test(level.at(-1)) ? level.at(-1) : '';
-  const inner = level.slice(first.length, level.length - last.length).replace(QUOTES_AND_ESCAPES, '');
-  return BARE_NAME.test(inner) ? first + inner + last : word;
+  let bare = word.replace(QUOTED_PIECE, '$1$2');
+  if (!/[/:]|^\./.test(bare)) bare = bare.replace(ESCAPE_MARK, ''); // a path keeps its backslashes
+  return BARE_NAME.test(bare) ? bare : word;
 }
-export function bareCommands(text) {
-  if (!SPLITTERS.test(text)) return text;
+// words, when given, takes each word where a command may stand, as typed and as read
+export function bareCommands(text, words = null) {
+  if (!words && !SPLITTERS.test(text)) return text;
   let start = true, launched = false, shell = false, runs = false;
   return text.replace(COMMAND_TOKEN, (token, at) => {
     if (token.length === 1 && ';&|\n(){}'.includes(token)) {
@@ -4300,7 +4295,9 @@ export function bareCommands(text) {
     }
     const open = SUBSTITUTION_OPEN.exec(token)?.[0] ?? '';
     const here = start || runs || open !== '';
-    const bare = here || (launched && !WHOLLY_QUOTED.test(token)) ? open + bareWord(token.slice(open.length)) : token;
+    const reads = here || (launched && !WHOLLY_QUOTED.test(token));
+    const bare = reads ? open + bareWord(token.slice(open.length)) : token;
+    if (reads) words?.push({ typed: token, bare });
     const name = cmdName(bare.slice(open.length));
     if (here) {
       const launches = token === '!' || LAUNCHERS.has(name) || SHELL_KEYWORD.has(name);
@@ -4308,9 +4305,75 @@ export function bareCommands(text) {
       start = launches || ASSIGNMENT.test(token) || (launched && token.startsWith('-'));
     }
     shell ||= POSIX_SHELLS.has(name) || RUNS_REST_SHELL.has(name) || name === 'su';
-    runs = TAKES_COMMAND.test(name) || TAKES_COMMAND.test(bare) || (shell && SHELL_STRING_FLAG.test(bare.replace(QUOTES_AND_ESCAPES, '')));
+    runs = TAKES_COMMAND.test(name) || TAKES_COMMAND.test(bare) || (shell && SHELL_STRING_FLAG.test(bare.replace(FLAG_MARKS, '')));
     return bare;
   });
+}
+
+// PR 308 second review: a command string is unquoted as the shell that gets it does, a level at a time, and read as
+// bare commands there. Which shell runs the tool's own line is not known, so that line is read as bash's and as
+// PowerShell's. A string is judged on its own only where a command word in it, read bare, is not the word typed in the
+// string with just its outer quotes off, so a command with plain quoting gets no further reading. Each level reads
+// disjoint pieces of the one above, at most 8 deep: linear
+const BASH_WORDS = /[;&|\n(){}<>\x60]|(?:\$\x27(?:\\[\s\S]|[^\x27\\])*\x27?|\x22(?:\\[\s\S]|[^\x22\\])*\x22?|\x27[^\x27]*\x27?|\\[\s\S]|[^\s;&|(){}<>\x22\x27\\\x60])+/g;
+const PS_WORDS = /[;&|\n(){}<>]|(?:\x22(?:\x60[\s\S]|\x22\x22|[^\x22\x60])*\x22?|\x27(?:\x27\x27|[^\x27])*\x27?|\x60[\s\S]|[^\s;&|(){}<>\x22\x27\x60])+/g;
+const SEPARATOR_TOKEN = /^[;&|\n(){}<>\x60]$/;
+const BASH_PIECE = /\$\x27((?:\\[\s\S]|[^\x27\\])*)\x27?|\$?\x22((?:\\[\s\S]|[^\x22\\])*)\x22?|\x27([^\x27]*)\x27?|\\([\s\S])/g;
+const PS_PIECE = /\x22((?:\x60[\s\S]|\x22\x22|[^\x22\x60])*)\x22?|\x27((?:\x27\x27|[^\x27])*)\x27?|\x60([\s\S])/g;
+const bashValue = (w) => w.replace(BASH_PIECE, (_m, ansi, double, single, escaped) => ansi?.replace(/\\([\\\x27])/g, '$1')
+  ?? double?.replace(/\\([\\\x22$\x60])|\\\n/g, '$1') ?? single ?? (escaped === '\n' ? '' : escaped));
+const psValue = (w) => w.replace(PS_PIECE, (_m, double, single, escaped) => double?.replace(/\x60([\s\S])|\x22(\x22)/g, '$1$2')
+  ?? single?.replaceAll('\x27\x27', '\x27') ?? escaped);
+const outerOff = (w) => w.replace(/^\$?([\x22\x27])([\s\S]*)\1$/, '$2');
+const QUOTE_ESCAPED_ABOVE = /(?<!\\)\\+([\x22\x27])/g;
+const TAKES_REST = new Set(['eval', 'iex', 'invoke-expression', 'cmd', 'pwsh', 'powershell']);
+const POWERSHELL_STRING = new Set(['iex', 'invoke-expression', 'pwsh', 'powershell']);
+const MAX_SPLIT_STRINGS = 256; // more than any real command: each one is judged by every rule
+const TOO_MANY_STRINGS = `more than ${MAX_SPLIT_STRINGS} command strings with their own quoting: split the command`;
+export function innerCommands(text) {
+  const found = new Set();
+  const line = (words, value, depth) => {
+    for (let i = 0; i < words.length; i++) {
+      const name = cmdName(bareWord(value(words[i])));
+      const shell = name === 'su' ? 'sh' : name, rest = TAKES_REST.has(name);
+      let codes, plain;
+      if (name === 'ssh') {
+        const spaced = words.slice(i + 1).filter((w) => /\s/.test(value(w)));
+        codes = spaced.map(value);
+        plain = spaced.map(outerOff);
+      } else if (rest || SCRIPT_SHELLS.has(shell)) {
+        const args = words.slice(i + 1, rest ? words.length : i + 65);
+        codes = codeStrings(shell, args, false, value);
+        plain = codeStrings(shell, args, false, outerOff);
+      } else continue;
+      for (const [k, code] of codes.entries()) {
+        const commands = [], asTyped = [];
+        const bare = bareCommands(code, commands);
+        bareCommands(plain[k] ?? '', asTyped);
+        // a quote that is only escaped for the level above is no difference: a plain nest gets no further reading
+        const level = (words) => words.join('\n').replace(QUOTE_ESCAPED_ABOVE, '$1');
+        if (level(commands.map((w) => w.bare)) !== level(asTyped.map((w) => w.typed))) found.add(bare);
+        read(code, POWERSHELL_STRING.has(name), depth + 1);
+      }
+      if (rest || name === 'ssh') return; // the rest of the line is read
+    }
+  };
+  const read = (command, ps, depth) => {
+    if (depth > 8 || found.size > MAX_SPLIT_STRINGS || !SPLITTERS.test(command)) return;
+    const value = ps ? psValue : bashValue;
+    let words = [];
+    for (const [token] of command.matchAll(ps ? PS_WORDS : BASH_WORDS)) {
+      if (!SEPARATOR_TOKEN.test(token)) words.push(token);
+      else if (words.length) {
+        line(words, value, depth);
+        words = [];
+      }
+    }
+    line(words, value, depth);
+  };
+  read(text, false, 0);
+  read(text, true, 0);
+  return [...found];
 }
 
 // One decision for one tool call. req: { tool: 'shell' | 'edit' | 'ask' | 'unknown'; command?; role?; protectedBranches?;
@@ -5154,8 +5217,11 @@ export function evaluate(req) {
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
         const shown = revealed(written);
+        // the strings of the line as written too: reading names out can change how its quotes pair
+        const inner = [...new Set((shown === written ? [written] : [written, shown]).flatMap((r) => innerCommands(stripMessages(r))))];
+        if (inner.length > MAX_SPLIT_STRINGS) return block('input', TOO_MANY_STRINGS);
         // #4777: and each again without the comments that hold a quote. #5114: and with split command words read bare
-        for (const text of [...new Set([written, shown, bareCommands(shown)])].flatMap(withUncommented)) {
+        for (const text of [...new Set([written, shown, bareCommands(shown), ...inner])].flatMap(withUncommented)) {
           const danger = check(text);
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
