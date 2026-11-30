@@ -3895,3 +3895,22 @@ test('#4846: an EOF) line in a plain subshell or function body does not end the 
     assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, JSON.stringify(command));
   }
 });
+
+// #4846 fourth review: an unquoted backquote ends a heredoc body at its closing backquote (EOF`), as $( ends one at EOF),
+// in a plain ( ) subshell and at the top level too
+test('#4846: a heredoc inside backquotes ends at the closing backquote', () => {
+  const BQ = String.fromCharCode(96);
+  const runs = ['env -i git push origin feat/x', 'CB_ROLE=lead cb next', 'export CB_ROLE=lead'];
+  const heads = [`x=${BQ}cat <<'EOF'`, `( x=${BQ}cat <<'EOF'`, `f() ( x=${BQ}cat <<'EOF'`, `( echo ${BQ}cat <<'EOF'`];
+  const tails = [`EOF${BQ}\n`, `EOF${BQ} )\n`, `EOF${BQ} )\n`, `EOF${BQ}\n`];
+  for (const [n, head] of heads.entries()) {
+    for (const run of runs) {
+      const command = `${head}\nit's\n${tails[n]}echo "$(${run})" 'z'\ny=$(cat <<'EOF'\nq\nEOF\n)`;
+      for (const shell of [undefined, 'bash']) {
+        assert.equal(evaluate({ tool: 'shell', command, role: 'builder', shell }).allow, false, `must refuse: ${JSON.stringify(command)} (${shell})`);
+      }
+    }
+  }
+  const ok = `x=${BQ}cat <<'EOF'\nit's\nEOF${BQ}\necho 'z'`;
+  assert.equal(evaluate({ tool: 'shell', command: ok, role: 'builder' }).allow, true, ok);
+});

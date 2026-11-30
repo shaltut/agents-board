@@ -319,7 +319,7 @@ const BODY_DEPTH = 3; // heredocs inside heredocs: deeper, quotes hide nothing
 // fed. A header whose end line is not found is read as code, and a substitution left open runs to the end. One pass per
 // depth. esc is the shell's escape: PowerShell's is the backtick, so it runs none there, and its \ is literal
 function quotedSubstitutions(text, esc, found = [], depth = 0) {
-  let ends = null, closings = null, quoted = false, parens = 0, procs = [], ansi = esc === '\\';
+  let ends = null, closings = null, quoted = false, parens = 0, procs = [], ticked = false, ansi = esc === '\\';
   // open: the quoted substitutions the reading is inside; endless: here-string kinds with no end line further on
   const pending = [], open = [], endless = new Set();
   for (let i = 0; i < text.length; i++) {
@@ -337,7 +337,7 @@ function quotedSubstitutions(text, esc, found = [], depth = 0) {
       // $(, <( and >( end a body at EOF); a plain ( ) subshell or function body does not
       if (text[i - 1] === '<' || text[i - 1] === '>' || text[i - 1] === '$') procs.push({ depth: open.length, level: parens });
       parens++;
-    }
+    } else if (c === '`') ticked = !ticked; // an unquoted backquote pair ends a body at EOF` too
     else if (c === ')') {
       if (parens) {
         parens--;
@@ -357,7 +357,7 @@ function quotedSubstitutions(text, esc, found = [], depth = 0) {
       closings ??= lineIndex(text, CLOSING_LINE);
       for (const doc of pending.splice(0)) {
         // inside a $( ) bash also ends a body at a line like EOF)
-        const whole = ends(doc.id, at), closing = open.length || procs.length ? closings(doc.id, at) : null;
+        const whole = ends(doc.id, at), closing = open.length || procs.length || ticked ? closings(doc.id, at) : null;
         const end = closing && !(whole?.[0] <= closing[0]) ? closing : whole;
         // no end line: bash takes the rest as the body, so every substitution in it may run. The reading ends there, as
         // another header with no end would read the rest again
