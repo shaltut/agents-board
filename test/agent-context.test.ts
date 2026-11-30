@@ -52,6 +52,8 @@ test('every agent names its user-level rules file; Claude Code reads the source 
   assert.equal(at('codex', { CODEX_HOME: join('y', 'codex') }), join('y', 'codex', 'AGENTS.md'));
   assert.equal(at('opencode'), join(h, '.config', 'opencode', 'AGENTS.md'));
   assert.equal(at('opencode', { XDG_CONFIG_HOME: join('y', 'cfg') }), join('y', 'cfg', 'opencode', 'AGENTS.md'));
+  assert.equal(at('opencode2'), join(h, '.config', 'opencode', 'AGENTS.md'));
+  assert.equal(at('opencode2', { XDG_CONFIG_HOME: join('y', 'cfg') }), join('y', 'cfg', 'opencode', 'AGENTS.md'));
   assert.equal(at('agy'), join(h, '.gemini', 'AGENTS.md'));
   assert.equal(at('pi'), join(h, '.pi', 'agent', 'AGENTS.md'));
   assert.equal(at('pi', { PI_CODING_AGENT_DIR: join('y', 'pi') }), join('y', 'pi', 'AGENTS.md'));
@@ -61,11 +63,11 @@ test('user rules: written for each installed agent, hand-written lines kept, a s
   const w = home(t);
   writeFileSync(w.at.opencode, HAND);
   const first = syncUserRules({ home: w.dir, env: {} });
-  assert.deepEqual(states(first), { codex: 'written', opencode: 'written', agy: 'written', pi: 'written' });
+  assert.deepEqual(states(first), { codex: 'written', opencode: 'written', opencode2: 'written', agy: 'written', pi: 'written' });
   for (const f of [w.at.codex, w.at.opencode, w.at.agy, w.at.pi]) assert.ok(read(f).includes(RULES), f);
   assert.ok(read(w.at.opencode).startsWith(HAND), 'the hand-written lines stay first');
   const before = [w.at.codex, w.at.opencode, w.at.agy, w.at.pi].map(read);
-  assert.deepEqual(states(syncUserRules({ home: w.dir, env: {} })), { codex: 'same', opencode: 'same', agy: 'same', pi: 'same' });
+  assert.deepEqual(states(syncUserRules({ home: w.dir, env: {} })), { codex: 'same', opencode: 'same', opencode2: 'same', agy: 'same', pi: 'same' });
   assert.deepEqual([w.at.codex, w.at.opencode, w.at.agy, w.at.pi].map(read), before);
 });
 
@@ -93,7 +95,7 @@ test('user rules: a file saved with Windows line ends keeps them and still reads
 
 test('user rules: check writes nothing and says what differs; an agent with no config folder is skipped', (t) => {
   const w = home(t, ['.codex']);
-  assert.deepEqual(states(syncUserRules({ home: w.dir, env: {}, check: true })), { codex: 'differs', opencode: 'skipped', agy: 'skipped', pi: 'skipped' });
+  assert.deepEqual(states(syncUserRules({ home: w.dir, env: {}, check: true })), { codex: 'differs', opencode: 'skipped', opencode2: 'skipped', agy: 'skipped', pi: 'skipped' });
   assert.ok(!existsSync(w.at.codex));
   syncUserRules({ home: w.dir, env: {} });
   assert.ok(!existsSync(join(w.dir, '.gemini')) && !existsSync(join(w.dir, '.config')), 'no folder is made for an agent that is not there');

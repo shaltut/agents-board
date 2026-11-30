@@ -1,0 +1,3 @@
+#!/bin/sh
+dir=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd) || exit 1
+exec node "$dir/cli/agents/opencode2-launch.ts" "$@"
