@@ -2218,6 +2218,9 @@ test('long commands stay fast', () => {
     ['#5114, one 200 KB word of quote pieces, as a builder', asBuilder(kb200('"a\'a'))],
     ['#5114, 200 KB of partly quoted words after xargs, as a builder', asBuilder('xargs ' + kb200('a"b" '))],
     ['#5114, one 200 KB path word with quote pieces, as a builder', asBuilder('/' + kb200('a/""') + '!')],
+    ['#5114, one 200 KB run of backslashes in a command word, as a builder', asBuilder('"' + kb200('\\') + 'a')],
+    ['#5114, one 200 KB word of $ and unpaired quotes, as a builder', asBuilder(kb200('$"a') + '!')],
+    ['#5114, 200 KB of nested command strings with escaped quotes, as a builder', asBuilder(kb200('bash -c "sh -c \'e\\"\\"cho a\'"; '))],
     ['#4669, 200 KB of nohup then tmux, as a builder', asBuilder(kb200('nohup ') + 'tmux ls')],
     ['#4669, 200 KB of ssh -p words, as a builder', asBuilder(kb200('ssh -p '))],
     ['#4669, 200 KB of exec words in node -e, as a builder', asBuilder('node -e "' + kb200('exec ') + '"')],
@@ -3474,7 +3477,7 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
   const BQ = '\x60';
   const spellings = [(a: string, b: string) => `${a}""${b}`, (a: string, b: string) => `${a}''${b}`, (a: string, b: string) => `"${a}"${b}`,
     (a: string, b: string) => `'${a}'${b}`, (a: string, b: string) => `${a}"${b}"`, (a: string, b: string) => `${a}\\${b}`, (a: string, b: string) => `\\${a}${b}`,
-    (a: string, b: string) => `"${a}${b}"`, (a: string, b: string) => `${a}${BQ}${b}`, (a: string, b: string) => `${a}^${b}`];
+    (a: string, b: string) => `"${a}${b}"`, (a: string, b: string) => `${a}${BQ}${b}`, (a: string, b: string) => `${a}^${b}`, (a: string, b: string) => `$"${a}"${b}`];
   const commands = [['env', ' -i claude'], ['rm', ' -rf ~/.claude-board'], ['rm', ' -rf /'], ['cp', ' /tmp/x ~/.claude/settings.json'],
     ['mv', ' x ~/.claude/settings.json'], ['tee', ' ~/.claude/settings.json'], ['unset', ' CB_ROLE'], ['sudo', ' id'], ['taskkill', ' /IM node.exe /F'],
     ['shutdown', ' -h now'], ['cat', ' .env'], ['git', ' push origin main']];
@@ -3490,6 +3493,12 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
     // after !, in a backtick substitution, and glued to an empty $( )
     '! r""m -rf ~/.claude-board', 'true && ! r""m -rf ~/.claude-board', `echo ${BQ}r""m -rf ~/.claude-board${BQ}`, `x=${BQ}r""m -rf ~/.claude-board${BQ}`,
     `echo "${BQ}r""m -rf ~/.claude-board${BQ}"`, '$(true)r""m -rf ~/.claude-board',
+    // PR 308 review: bash's $"...", quotes escaped a level or more down, a backtick before any letter or dash
+    String.raw`bash -c "sh -c 'e\"\"nv -i claude'"`, String.raw`bash -c "sh -c 'r\"\"m -rf ~/.claude-board'"`, String.raw`bash -c ''\''e'\''nv -i claude'`,
+    String.raw`bash -c ''\''r'\''m -rf ~/.claude-board'`, String.raw`bash -c "bash -c \"sh -c 'r\\\"\\\"m -rf ~/.claude-board'\""`,
+    String.raw`bash -c "sh -c '\"rm\" -rf ~/.claude-board'"`, String.raw`bash -c "s\"\"h -c 'c\"\"p x ~/.claude/settings.json'"`,
+    `bash -c '$"r"m -rf ~/.claude-board'`, `bash -""c 'r""m -rf ~/.claude-board'`, `sh -"c" 'e""nv -i claude'`,
+    `Remove${BQ}-Item -Recurse ~/.claude-board`, `Remove-${BQ}Item -Recurse ~/.claude-board`, `pwsh -c "Remove${BQ}-Item -Recurse ~/.claude-board"`,
     '/usr/bin/e""nv -i claude', 'nohup e""nv -i claude', 'timeout 5 m""v x ~/.claude/settings.json', String.raw`eval 'c\p x ~/.claude/settings.json'`,
   ];
   const allowed = [
@@ -3504,6 +3513,8 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
     // what is glued to a ) goes on the same word, and a Windows file path keeps its backslashes
     String.raw`ls $HOME "$(pwd)\opencode.json" opencode.json`,
     `grep -n '${BQ}r""m -rf' notes.md`,
+    // an argument a level down stays an argument
+    String.raw`bash -c "echo 'r\"\"m'"`, `bash -c "grep -c 'rm' notes.md"`, 'echo $"hello"', `Get${BQ}-Date`, `sh -c 'echo $"r"m'`,
     // a script's text line that starts with a backtick-quoted command is not a split name
     `python3 - <<'EOF'\n${BQ}env -i${BQ} is refused\nEOF`,
   ];
