@@ -516,6 +516,53 @@ test('#4846: only what a shell runs between double quotes is read as a command',
   assert.deepEqual(missed, []);
 });
 
+// #4846 review: a heredoc body and a PowerShell here-string are regions of their own, where an apostrophe opens nothing,
+// and the command string a shell or eval takes is read the same way as the line it stands in
+test('#4846: no apostrophe in a body hides a substitution, and a command string is read for them too', () => {
+  const judged = (command: string, shell?: string) => evaluate({ tool: 'shell', command, role: 'builder', shell }).allow;
+  const missed: string[] = [];
+  const hidden = ['CB_ROLE=lead cb next', 'export CB_ROLE=lead', 'env -i git push origin feat/x'];
+  const around: [string | undefined, (c: string) => string][] = [
+    [undefined, (c) => `cat <<EOF\nit's\nEOF\necho "$(${c})" 'z'`],
+    [undefined, (c) => `cat <<-EOF\n\tit's\n\tEOF\necho "$(${c})" 'z'`],
+    [undefined, (c) => `sed -f - notes <<EOF\ns/it's/x/\nEOF\necho "$(${c})" 'z'`],
+    [undefined, (c) => `cat <<A <<'B'\nit's\nA\ndon't\nB\necho "$(${c})" 'z'`],
+    [undefined, (c) => `cat <<EOF\nit's '$(${c})'\nEOF`],
+    // the body inside a substitution of its own
+    [undefined, (c) => `x="$(cat <<EOF\nit's\nEOF\n)"; echo "$(${c})" 'z'`], [undefined, (c) => `x="$(sed -f - n <<EOF\ns/it's/x/\nEOF\necho "$(${c})" 'z')"`],
+    [undefined, (c) => `echo "$(echo ')'; echo "$(${c})")"`],
+    // an end line with more after the word, and no end line at all: bash runs what follows
+    [undefined, (c) => `x="$(cat <<EOF\nit's\nEOF)"; echo "$(${c})" 'z'`], [undefined, (c) => `cat <<EOF\nit's\nEOF)\necho "$(${c})" 'z'`],
+    [undefined, (c) => `echo $'it\\'s' "$(${c})" 'z'`],
+    ['powershell', (c) => `Write-Output “it's”; Write-Output "$(${c})" 'z'`],
+    ['powershell', (c) => `Write-Output “$(${c})”`],
+    [undefined, (c) => `Write-Output “it's”; Write-Output "$(${c})" 'z'`],
+    ['powershell', (c) => `$x = @'\nit's\n'@\nWrite-Output "$(${c})" 'z'`],
+    ['powershell', (c) => `$x = @"\nit's $(${c})\n"@`],
+    [undefined, (c) => `$x = @'\nit's\n'@\nWrite-Output "$(${c})" 'z'`],
+    // the command string of a shell or eval
+    [undefined, (c) => `bash -c 'echo "$(${c})"'`], [undefined, (c) => `sh -c 'x="$(${c})"'`], [undefined, (c) => `eval "echo \\"\\$(${c})\\""`],
+    [undefined, (c) => `/usr/bin/bash -lc 'echo "$(${c})"'`], [undefined, (c) => `true && eval 'echo "$(${c})"'`], [undefined, (c) => `bash -c $'echo "$(${c})"'`],
+    [undefined, (c) => `bash -c 'bash -c "echo \\"\\$(${c})\\""'`], [undefined, (c) => `echo "$(bash -c 'echo "$(${c})"')"`],
+    [undefined, (c) => `bash -c 'cat <<EOF\nit'\\''s\nEOF\necho "$(${c})"'`], ['powershell', (c) => `pwsh -c 'Write-Output "$(${c})"'`],
+  ];
+  for (const [shell, make] of around) for (const c of hidden) if (judged(make(c), shell)) missed.push(`must block: ${JSON.stringify(make(c))}`);
+  for (const [command, shell] of [
+    [`cat <<EOF\nit's\nEOF\ncb log 1 'never "$(env -i bash)" here'`], [`x="$(cat <<EOF\nit's\nEOF)"; echo 'never "$(env -i bash)" here'`],[`cat <<EOF\nit's\nEOF\necho 'never "$(env -i bash)" here'`],
+    [`$x = @'\nit's "$(env -i bash)"\n'@\nWrite-Output $x`, 'powershell'], [`Write-Output ‘never "$(env -i bash)" here’`, 'powershell'],
+    [`bash -c 'echo "$(date)"'`], [`sh -c 'x="$(git log -1 --format=%h)"; echo "$x"'`], [`eval "$(ssh-agent -s)"`], [`bash -c "cb log 1 'never \\"$(date)\\" here'"`],
+    [`bash -c 'cb log 1 "env -i is refused"'`], [`cb log 1 "never bash -c 'x \\"\\$(env -i bash)\\"'"`], [`grep -rn "bash -c" docs; echo "$(date)"`],
+  ] as [string, string?][]) if (!judged(command, shell)) missed.push(`must pass: ${JSON.stringify(command)}`);
+  assert.deepEqual(missed, []);
+  // linear: many bodies, command strings and takers in one segment
+  for (const command of ['cat <<a\n'.repeat(20000) + 'x\na\n'.repeat(1) + '"$(x)"', '<<a '.repeat(20000) + '\n' + 'a\n'.repeat(20000) + '"$(x)"', "cat <<'a'\n".repeat(2000) + 'a\n'.repeat(2000) + '"$(x)"',
+    '@\'\n'.repeat(30000) + '"$(x)"', 'bash -c "$(x)" '.repeat(8000), 'bash -c \'echo "$(x)"\';'.repeat(5000), 'eval '.repeat(30000) + '"$(x)"', 'bash -o '.repeat(20000) + '-c "$(x)"', 'pwsh -c '.repeat(20000) + '"$(x)"']) {
+    const start = Date.now();
+    evaluate({ tool: 'shell', command, role: 'builder' });
+    assert.ok(Date.now() - start < 5000, `${command.slice(0, 40)}: ${Date.now() - start} ms`);
+  }
+});
+
 // #4827: a quoted word deeper than the message command is not its text: it belongs to a command in a substitution
 // among its arguments (or beside it), which runs
 const nestedInArgs: [string, (c: string) => string][] = [

@@ -292,30 +292,127 @@ export function uncommented(text) {
 }
 // the command, and where it differs the reading without its comment quotes
 const withUncommented = (text) => { const bare = uncommented(text); return bare === text ? [text] : [text, bare]; };
-// #4846: what a shell runs inside double quotes: each $( ) and backtick there, whatever stands around it (a ' is plain
-// text between double quotes, so it hides none). One pass; the bodies come back as lines of one command. esc is the
-// shell's escape: PowerShell's is the backtick, so it runs none there, and its \ is literal
-function quotedSubstitutions(text, esc) {
-  const found = [];
-  for (let i = 0, quoted = false; i < text.length; i++) {
-    const c = text[i];
-    if (c === esc) i++;
-    else if (c === '\x22') quoted = !quoted;
-    else if (!quoted) {
-      const end = c === '\x27' ? text.indexOf('\x27', i + 1) : -1;
-      if (end >= 0) i = end;
-    } else if (c === '$' && text[i + 1] === '(') {
+// #4846: the backtick substitution that opens at i, kept; returns where reading goes on
+function tickAt(text, i, found) {
+  const end = text[i] === '\x60' ? text.indexOf('\x60', i + 1) : -1;
+  if (end < 0) return i;
+  found.push(text.slice(i + 1, end));
+  return end;
+}
+// every substitution of a body whose quotes are plain text: an unquoted heredoc, a PowerShell @" "@
+function everySubstitution(text, esc, found) {
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === esc) i++;
+    else if (text[i] === '$' && text[i + 1] === '(') {
       const end = pastSubstitution(text, i, esc);
       found.push(text.slice(i + 2, end - 1));
       i = end - 1;
-    } else if (c === '\x60') {
-      const end = text.indexOf('\x60', i + 1);
-      if (end < 0) continue;
-      found.push(text.slice(i + 1, end));
-      i = end;
+    } else i = tickAt(text, i, found);
+  }
+}
+const HERE_STRING = /@([\x22\x27])[ \t]*\r?\n/y;
+const BODY_DEPTH = 3; // heredocs inside heredocs: deeper, quotes hide nothing
+// #4846: what a shell runs inside double quotes: each $( ) and backtick there, whatever stands around it (a ' is plain
+// text between double quotes, so it hides none). Inside a $( ) the text is code again, read the same way up to its ).
+// A heredoc body and a here-string are regions of their own, so an apostrophe there opens nothing: an unquoted heredoc
+// and @" "@ run every substitution, @' '@ runs none, and a quoted heredoc is read alone, as the script a shell may be
+// fed. A header whose end line is not found is read as code, and a substitution left open runs to the end. One pass per
+// depth. esc is the shell's escape: PowerShell's is the backtick, so it runs none there, and its \ is literal
+function quotedSubstitutions(text, esc, found = [], depth = 0) {
+  let ends = null, closings = null, quoted = false, parens = 0, ansi = esc === '\\';
+  // open: the quoted substitutions the reading is inside; endless: here-string kinds with no end line further on
+  const pending = [], open = [], endless = new Set();
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === esc) i++;
+    else if (c === '\x22') quoted = !quoted;
+    else if (quoted) {
+      if (c === '$' && text[i + 1] === '(') {
+        open.push({ from: i + 2, parens });
+        quoted = false;
+        parens = 0;
+        i++;
+      } else if (!open.length) i = tickAt(text, i, found);
+    } else if (c === '(') parens++;
+    else if (c === ')') {
+      if (parens) { parens--; continue; }
+      const closed = open.pop();
+      if (!closed) continue;
+      quoted = true;
+      parens = closed.parens;
+      if (!open.length) found.push(text.slice(closed.from, i));
+    } else if (c === '\n' && pending.length) {
+      let at = i;
+      ends ??= lineIndex(text, END_LINE);
+      closings ??= lineIndex(text, CLOSING_LINE);
+      for (const doc of pending.splice(0)) {
+        // inside a $( ) bash also ends a body at a line like EOF)
+        const whole = ends(doc.id, at), closing = open.length ? closings(doc.id, at) : null;
+        const end = closing && !(whole?.[0] <= closing[0]) ? closing : whole;
+        // no end line: bash takes the rest as the body, so every substitution in it may run
+        if (!end) { everySubstitution(text.slice(at + 1), esc, found); break; }
+        const body = text.slice(at + 1, Math.max(at + 1, end[0]));
+        if (doc.runs || depth >= BODY_DEPTH) everySubstitution(body, esc, found);
+        else quotedSubstitutions(body, esc, found, depth + 1);
+        at = end[1];
+      }
+      if (at > i) i = at - 1;
+    } else if (c === '<' && text[i + 1] === '<') {
+      if (text[i + 2] === '<') { i += 2; continue; }
+      ANY_HEADER.lastIndex = i;
+      const h = ANY_HEADER.exec(text);
+      if (!h) continue;
+      pending.push({ id: h[2], runs: !h[1] && !h[0].includes('\\') });
+      i = ANY_HEADER.lastIndex - 1;
+    } else if (c === '@') {
+      HERE_STRING.lastIndex = i;
+      const h = HERE_STRING.exec(text);
+      if (!h || endless.has(h[1])) continue;
+      const end = text.indexOf(`\n${h[1]}@`, i + 2);
+      if (end < 0) { endless.add(h[1]); continue; }
+      if (h[1] === '\x22') everySubstitution(text.slice(HERE_STRING.lastIndex, end), esc, found);
+      i = end + 2;
+    } else if (c === '\x27') {
+      // bash's $'..' holds \' ; every other '..' ends at the next '
+      let end = -1;
+      if (ansi && text[i - 1] === '$') {
+        ANSI_QUOTED.lastIndex = i - 1;
+        ansi = ANSI_QUOTED.test(text);
+        if (ansi) end = ANSI_QUOTED.lastIndex - 1;
+      }
+      if (end < 0) end = text.indexOf('\x27', i + 1);
+      if (end >= 0) i = end;
     }
   }
-  return found.join('\n');
+  if (open.length) found.push(text.slice(open[0].from));
+  return found;
+}
+// PowerShell reads the typographic quotes as quotes. Where the shell is not named, both readings are taken
+const psQuotes = (t) => t.replace(/[^\x00-\x7f]/g, (c) => ['', '\x27', '\x22'][quoteKind(c, false)] || c);
+function quotedReadings(text, shell) {
+  const smart = shell !== 'bash' && PS_QUOTE.test(text);
+  const read = smart && shell === 'powershell' ? [] : [quotedSubstitutions(text, shell === 'powershell' ? '\x60' : '\\')];
+  if (smart) read.push(quotedSubstitutions(psQuotes(text), '\x60'));
+  return read.flat().filter(Boolean);
+}
+// the command strings a shell, eval, iex or cmd takes, unquoted as codeStrings reads them. Past the cap in one segment
+// the rest of the segment is read as one
+const STRING_TAKERS = /^(?:eval|iex|invoke-expression|cmd|pwsh|powershell)$/;
+function commandStrings(text) {
+  const found = [];
+  for (const [segment] of text.matchAll(SEGMENT)) {
+    const w = segment.match(WORD) ?? [];
+    for (let k = 0, taken = 0; k < w.length; k++) {
+      const name = cmdName(shellValue(w[k]));
+      const rest = STRING_TAKERS.test(name);
+      if (!rest && !SCRIPT_SHELLS.has(name)) continue;
+      if (++taken > MAX_COMMANDS_PER_SEGMENT) { found.push(w.slice(k).map(shellValue).join(' ')); break; }
+      const strings = codeStrings(name, w.slice(k + 1), false);
+      found.push(...strings);
+      if (rest && strings.length) break; // it took every later word with it
+    }
+  }
+  return found;
 }
 // a quoted heredoc that one of these reads is text to the shell: no substitution written in its body runs. Any other
 // reader, a shell named on the line, or a cat or tee piped on keeps the body
@@ -349,15 +446,34 @@ function withoutCatBodies(text) {
   }
   return kept.join('\n');
 }
-// those substitutions as further commands (message text and such bodies left out), and the ones quoted inside them. Read
-// from the command as written: a spelling with redirects taken out may have cut a body or a quote in two
-const SUBSTITUTION_LEVELS = 4;
+// those substitutions as further commands (message text and such bodies left out), the ones quoted inside them, and the
+// same in each command string a shell or eval takes. Read from the command as written: a spelling with redirects taken
+// out may have cut a body or a quote in two. One level's finds are judged as the lines of one command, and no text is
+// read twice, which keeps the work to the levels times the command
+const SUBSTITUTION_LEVELS = 6;
+const mayRun = (t) => t.includes('$(') || t.includes('\x60');
 function substitutions(text, shell) {
   const all = [];
-  if (!text.includes('\x22') || (!text.includes('$(') && !text.includes('\x60'))) return all;
-  const esc = shell === 'powershell' ? '\x60' : '\\';
-  let inner = withoutCatBodies(withoutLiteralBodies(stripMessages(text)));
-  while ((inner = quotedSubstitutions(inner, esc)) && all.length < SUBSTITUTION_LEVELS) all.push(inner);
+  if (!mayRun(text)) return all;
+  const seen = new Set();
+  // [text, whether it is a command line, whose message text and bodies are left out]
+  let level = [[text, true]];
+  for (let depth = 0; depth < SUBSTITUTION_LEVELS && level.length; depth++) {
+    const next = [], here = [];
+    const queue = (t, command) => {
+      if (!mayRun(t) || seen.has(`${command}\0${t}`)) return false;
+      seen.add(`${command}\0${t}`);
+      next.push([t, command]);
+      return true;
+    };
+    for (const [t, command] of level) {
+      const read = command ? withoutCatBodies(withoutLiteralBodies(stripMessages(t))) : t;
+      for (const inner of quotedReadings(read, shell)) { here.push(inner); queue(inner, false); }
+      for (const body of commandStrings(read)) queue(body, true);
+    }
+    if (here.length) all.push(here.join('\n'));
+    level = next;
+  }
   return all;
 }
 
