@@ -475,6 +475,12 @@ test('#660 batch 2: memory help explains terse retirement notices and the on-dem
   assert.match(page, /replacement id when one exists/);
 });
 
+test('#660: the relay introduction names all six installed agent adapters', () => {
+  const intro = cb(['help', 'relay']).out.split('It listens to the board')[0];
+  for (const agent of ['Claude Code', 'codex', 'opencode', 'opencode2', 'agy', 'pi'])
+    assert.match(intro, new RegExp(`\\b${agent}\\b`), `relay introduction omits ${agent}`);
+});
+
 test('#660 batch 2: iam help tells a seat to refresh its recorded folder after changing worktrees', () => {
   const page = cb(['help', 'iam']).out;
   assert.match(page, /records the current working folder/);
