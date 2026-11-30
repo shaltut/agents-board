@@ -87,6 +87,32 @@ test('#5132: out of room, more ways to carry a word, and any glued substitution'
   }
 });
 
+// the PR 325 third check: a lone backtick in a seat name, backticks paired left to right as bash does, any substitution glued in
+test('#5132: a glued substitution or parameter is unknown whatever its body; carried words in a substitution', () => {
+  const refused = [
+    'setx C`B_ROLE lead', 'setx CB_`ROLE lead', 'export C`B_ROLE=lead',
+    `r\`/bin/true\`m -rf ${T}`, `r\`./x\`m -rf ${T}`, 'export C`/bin/true`B_ROLE=lead', `r$(true $(true))m -rf ${T}`, `r$(true ${' '.repeat(300)})m -rf ${T}`,
+    `r"$(true)"m -rf ${T}`, `r$1m -rf ${T}`, 'export C$1B_ROLE=x', `r$(echo ")")m -rf ${T}`, `r$(true)$(true)m -rf ${T}`, `r$` + '{x:-}' + `m -rf ${T}`,
+    'export C$(true $(true))B_ROLE=lead', 'export C"$(true)"B_ROLE=lead', 'export C$(' + 'x '.repeat(200) + ')B_ROLE=lead', `bash -c 'r\`/bin/true\`m -rf ${T}'`,
+    `r\`a\`\`b\`m -rf ${T}`,
+    String.raw`bash -c 'a=$(true; echo "$1"); eval "r\"\"m -rf \$a"' x ${T}`, String.raw`bash -c 'a=\`true; echo "$1"\`; eval "r\"\"m -rf \$a"' x ${T}`,
+    String.raw`bash -c 'a=$(true | cat; echo "$1"); eval "r\"\"m -rf \$a"' x ${T}`, String.raw`bash -c 'a=( $(true; echo "$@") ); eval "r\"\"m -rf \${a[0]}"' x ${T}`,
+    String.raw`bash -c 'a="$(true && echo $1)"; eval "r\"\"m -rf \$a"' x ${T}`,
+  ];
+  const allowed = [
+    'echo "$(date)"', 'ls $(pwd)/dist', 'echo "`pwd`/`date`"', 'git log -1 $(git rev-parse HEAD)', 'echo $' + '{HOME}/x', 'cat $(ls)', 'rm "$(pwd)/dist"',
+    `bash -c 'a=$(date); echo "$a" "$1"' x ok`,
+  ];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 120)}`),
+      ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+  // a long run of unclosed or nested openers is read in linear time
+  const started = Date.now();
+  for (const c of ['r' + '$('.repeat(60000) + 'm', 'r' + '`a'.repeat(60000), 'export C' + '$(x '.repeat(40000), 'a=$(' + 'x;'.repeat(50000) + ')', 'r' + '${'.repeat(60000), 'bash -c \'' + 'a=$(x "$1"); '.repeat(5000) + '\' x y']) ask(c);
+  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+});
+
 // the PR 317 last check: cmdName and the remover word read .exe only; .com is a program suffix too
 test('#5132: a .com suffix on rm, taskkill and git is the bare name', () => {
   const refused = [`rm.com -rf ${T}`, 'taskkill.com /IM node.exe', `find . -exec rm.com -rf ${T} {} +`, 'git.com push origin main', `bash -c 'rm.com -rf ${T}'`];
