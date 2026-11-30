@@ -5047,6 +5047,7 @@ function substitutionEnds(text) {
 // double quotes and backticks). The same text with those characters replaced, one for one, so every position still lines up. Quotes
 // nest as bash nests them: in a double-quoted string and in a $( ) or backtick body a quote opens its own. One pass over a stack
 // A single-quoted string that a shell runs (after -c, -Command, /c, eval, -exec ...) is code, not text: it is left as it is.
+class Refusal extends Error {}
 const GLUE_MASK = '\x01';
 const GLUE_CODE_FLAG = /(?:^|\s)(?:-[A-Za-z]*c|-command|--command|eval|-exec|-execdir|-ok|-okdir|\/[ck])\s*$/i;
 function maskLiteral(text) {
@@ -5137,7 +5138,7 @@ function dropGlued(text) {
     }
     if (!exact) {
       const word = glueWordBefore(text, i, ranges);
-      if (word !== '' && word.length <= GLUE_MAX && GLUE_PREFIXES.has(word.toLowerCase())) throw new Error(GLUE_NAME_BUILT);
+      if (word !== '' && word.length <= GLUE_MAX && GLUE_PREFIXES.has(word.toLowerCase())) throw new Refusal(GLUE_NAME_BUILT);
     }
     if (end < 0 || !exact) {
       i++;
@@ -5310,7 +5311,7 @@ export function innerCommands(text) {
     }
     for (const [open, end] of spans) {
       room -= end - open;
-      if (room < 0) throw new Error(UNPLACED_WORDS);
+      if (room < 0) throw new Refusal(UNPLACED_WORDS);
       if (NAMES_WORDS.test(code.slice(open, end))) return true;
     }
     return false;
@@ -5318,11 +5319,11 @@ export function innerCommands(text) {
   const placed = (code, words, at) => {
     // out of room refuses: a command that spends it (many names of many words) must not get its later strings unjudged
     room -= words.length - at;
-    if (room < 0) throw new Error(UNPLACED_WORDS);
+    if (room < 0) throw new Refusal(UNPLACED_WORDS);
     if (MOVES_WORDS.test(code) || carriedInSubstitution(code)) return null;
     const after = words.slice(at + 1), rest = after.slice(1).join(' ');
     room -= code.length + (code.match(NAMED_WORD)?.length ?? 0) * (rest.length + 1);
-    if (room < 0) throw new Error(UNPLACED_WORDS);
+    if (room < 0) throw new Refusal(UNPLACED_WORDS);
     return code.replace(NAMED_WORD, (_m, quoted, braced, inBraces, bare) => {
       const name = quoted ?? braced ?? inBraces ?? bare;
       return name === '@' || name === '*' ? rest : after[name] ?? '';
@@ -5340,7 +5341,7 @@ export function innerCommands(text) {
     const bare = bareCommands(code, commands);
     bareCommands(plain, asTyped);
     if (level(commands.map((w) => w.bare)) !== level(asTyped.map((w) => w.typed))) {
-      if (filled === null || (unplaced && filled === undefined)) throw new Error(UNPLACED_WORDS);
+      if (filled === null || (unplaced && filled === undefined)) throw new Refusal(UNPLACED_WORDS);
       found.add(bare);
       if (filled !== undefined) {
         found.add(bareCommands(filled));
@@ -6301,6 +6302,8 @@ export function evaluate(req) {
     if (tool === 'ask') return allowAsk === true ? { allow: true } : block('ask', ASK);
     return block('input', `unrecognized tool (${JSON.stringify(tool) ?? 'none'})`);
   } catch (e) {
+    // a refusal a reading raised on purpose (a name built from a substitution it cannot read): the block, not a guard error
+    if (e instanceof Refusal) return block('input', e.message);
     return block('input', `guard error (${String(e?.message ?? e).slice(0, 200)})`);
   }
 }
