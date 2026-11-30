@@ -1635,6 +1635,8 @@ test('a fenced file in escaped quotes inside a command line is still that file',
   const refused = files.flatMap((f) => [
     `bash -c "echo x | tee -a \\"${f}\\""`, `bash -c "cp x \\"${f}\\""`, `bash -c "sed -i s/a/b/ \\"${f}\\""`, `sh -c "rm \\"${f}\\""`,
     `bash -c "bash -c \\"cp x \\\\\\"${f}\\\\\\"\\""`,
+    // the PR 308 review's shapes: a move, and a redirect
+    `bash -c "mv x \\"${f}\\""`, `bash -c "echo x > \\"${f}\\""`, `bash -c "echo x >> \\"${f}\\""`, `sh -c "cat x >\\"${f}\\""`, `bash -c "bash -c \\"echo x > \\\\\\"${f}\\\\\\"\\""`,
   ]);
   const allowed = files.flatMap((f) => [`bash -c "cat \\"${f}\\""`, `bash -c "grep -n x \\"${f}\\""`, `bash -c "cp a b; cat \\"${f}\\""`]);
   for (const role of ALL_ROLES) assert.deepEqual(wrongRows(refused, allowed)(role), [], role);
