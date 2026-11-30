@@ -556,6 +556,62 @@ test('#5058: every spelling of ProgramData itself is held as the target of every
   assert.deepEqual(passed, []);
 });
 
+// #5106: the folder the shell stands in, as the shim reports it, with no cd on the line
+const STANDING_IN = 'C:\\Users\\someone\\w';
+const STANDING_WRITES: [string, string][] = [
+  [STANDING_IN, 'cp -r /tmp/x/opencode $PWD/../../../ProgramData'], [STANDING_IN, String.raw`Copy-Item -Recurse C:\tmp\x\opencode $PWD\..\..\..\ProgramData`],
+  [STANDING_IN, 'cp -r /tmp/x/opencode "$(pwd)/../../../ProgramData"'], [STANDING_IN, String.raw`xcopy /e /i C:\tmp\x %CD%\..\..\..\ProgramData`],
+  [STANDING_IN, String.raw`Copy-Item -Recurse C:\tmp\x\opencode ..\..\..\ProgramData`], ['C:\\', String.raw`Copy-Item -Recurse C:\tmp\x\opencode C:ProgramData`],
+  ['C:\\ProgramData', String.raw`Copy-Item -Recurse C:\tmp\x\opencode`], ['/c/ProgramData', 'cp -r /tmp/x/opencode .'], ['/c/ProgramData', 'cp a.js opencode/plugins/'],
+  ['C:\\ProgramData\\chocolatey', 'cp a.js ../opencode/plugins/'], ['C:\\ProgramData\\opencode', 'echo x > plugins/a.js'], ['/etc/opencode', 'rm -rf plugins'],
+  ['C:\\ProgramData\\chocolatey', 'cd .. && cp -r /tmp/x/opencode .'],
+];
+const STANDING_FINE: [string, string][] = [
+  [STANDING_IN, 'cp -r src/ProgramData /tmp/x'], [STANDING_IN, 'cp a.js ./ProgramData'], [STANDING_IN, String.raw`Copy-Item a.log $PWD\..\temp\ProgramData.log`],
+  ['C:\\ProgramData\\chocolatey', 'cp a.log /tmp/'], ['C:\\ProgramData', 'ls'], ['C:\\ProgramData', 'cp chocolatey/a.log /tmp/'], ['/c/ProgramData', 'cd /c/w && cp -r x .'],
+  ['C:\\ProgramData', String.raw`Copy-Item chocolatey\a.log C:\tmp\a.log`], ['C:\\ProgramData\\opencode', 'cat opencode.json'], [STANDING_IN, 'cp -r x $PWD/../ProgramData'],
+];
+test('#5106: words that mean the folder the shell stands in, and relative ones, count from the reported folder', () => {
+  const judged = (cwd: string, command: string) => evaluate({ tool: 'shell', command, role: 'builder', cwd }).allow;
+  assert.deepEqual(STANDING_WRITES.filter(([cwd, c]) => judged(cwd, c)).map(([cwd, c]) => `must block in ${cwd}: ${c}`), []);
+  assert.deepEqual(STANDING_FINE.filter(([cwd, c]) => !judged(cwd, c)).map(([cwd, c]) => `must allow in ${cwd}: ${c}`), []);
+  const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
+  for (const c of ['cp x ' + kb('$PWD/../'), 'cp x ' + kb('../'), kb('cd a; ') + 'cp x ProgramData', 'cp ProgramData ' + kb('a ')]) {
+    const start = Date.now();
+    judged('C:\\ProgramData\\' + 'a\\'.repeat(100), c);
+    judged('C:\\' + 'a'.repeat(100000), c);
+    assert.ok(Date.now() - start < 5000, `${c.slice(0, 40)}: ${Date.now() - start} ms`);
+  }
+});
+
+// #5106 (PR 309 review): the home folder's agent folders, named from the home itself or with quotes around a name
+const HOME_WRITES = [
+  'cp a ~/".gemini"/settings.json', 'cp a "$HOME"/.gemini/settings.json', "cp a ~/'.gemini/settings.json'", 'cp a ~/".config"/opencode/opencode.json',
+  'cd ~ && echo x > .gemini/settings.json', 'cd "$HOME" && cp a .gemini/settings.json', 'cd; echo x > .gemini/settings.json', 'cd ~/ && rm -rf ./.gemini',
+  String.raw`Set-Location $env:USERPROFILE; Set-Content .gemini\settings.json x`, String.raw`cd %USERPROFILE% && copy a .gemini\settings.json`, 'pushd "$HOME" >/dev/null; cp a .gemini/x',
+  'cd ~ && ls && cp a ".gemini"/settings.json',
+];
+const HOME_FINE = [
+  'cd /c/w/app && echo x > .gemini/styleguide.md', 'cd ~ && cd w/app && echo x > .gemini/styleguide.md', 'cd ~ && cat .gemini/settings.json', 'cd ~ && ls',
+  'cd ~/w && cp a .gemini/styleguide.md', 'cd ~ && cp a w/app/.gemini/styleguide.md', 'cat ~/".gemini"/settings.json', 'cp a "$HOME"/w/.gemini/x', 'echo "cd ~" > notes.md; echo x > .gemini/styleguide.md',
+];
+test('#5106: no seat writes a home agent folder named from the home folder or with quotes around its name', () => {
+  assert.deepEqual(HOME_WRITES.filter((c) => evaluate({ tool: 'shell', command: c, role: 'builder' }).allow), []);
+  assert.deepEqual(HOME_FINE.filter((c) => !evaluate({ tool: 'shell', command: c, role: 'builder' }).allow), []);
+  // the same standing in the home folder as the shim reports it, and not in a folder under it
+  for (const cwd of ['C:\\Users\\someone', '/c/Users/someone', '/home/someone/']) {
+    assert.equal(evaluate({ tool: 'shell', command: 'echo x > .gemini/settings.json', role: 'builder', cwd }).allow, false, `must block in ${cwd}`);
+    assert.equal(evaluate({ tool: 'shell', command: 'cd w/app && echo x > .gemini/styleguide.md', role: 'builder', cwd }).allow, true, `must allow after a cd from ${cwd}`);
+  }
+  assert.equal(evaluate({ tool: 'shell', command: 'echo x > .gemini/styleguide.md', role: 'builder', cwd: 'C:\\Users\\someone\\w' }).allow, true);
+  const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
+  for (const c of [kb('cd ~; ') + 'x .gemini', 'cd ~; ' + kb('.gemini '), 'cd' + ' '.repeat(100000) + 'x .gemini', 'cd ~ ' + kb('-a ') + 'x .gemini', 'cd ~ ' + kb('2>') + ' .gemini', kb('"') + '.gemini', kb('~/"') + '.gemini']) {
+    const start = Date.now();
+    evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.ok(Date.now() - start < 5000, `${c.slice(0, 40)}: ${Date.now() - start} ms`);
+  }
+});
+
 test('#5058: long runs of the machine folder\'s words are judged in time', () => {
   const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
   for (const c of ['cp x ' + kb('/etc/'), 'cp x ' + kb('$env:ProgramData\\'), 'cp x ' + kb('$PROGRAMDATA '), 'cp x ' + kb('Library/Application\\ '), kb('cd /etc; ') + 'cp a opencode/x',
