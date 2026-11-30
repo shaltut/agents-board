@@ -186,14 +186,24 @@ function images() {
     return { caption, data: readFileSync(path) };
   });
 }
-/** A question (or -c context) given as "-" comes from stdin: Markdown with a table or several paragraphs is easier
- *  as a heredoc than as one quoted argument. Only one of them can. */
-async function fromStdin(text: string | null | undefined, what: string): Promise<string | null | undefined> {
+/** Text given as "-" comes from stdin (UTF-8, capped at maxBytes): Markdown with a table, a multi-line note on Windows
+ *  (#5026), or several paragraphs is easier piped in than as one quoted argument. Only one of question / -c can use stdin. */
+async function fromStdin(text: string | null | undefined, what: string, maxBytes = 1024 * 1024): Promise<string | null | undefined> {
   if (text !== '-') return text;
   if (o.context === '-' && what === 'question') throw new Error('stdin holds one text: give either the question or -c as "-", not both. Put the other in quotes');
   if (process.stdin.isTTY) throw new Error(`${what} "-" reads stdin: pipe it in, e.g. cb ${cmd} ... - <<'EOF' ... EOF`);
-  let s = '';
-  for await (const chunk of process.stdin) s += chunk;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of process.stdin) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      process.stdin.destroy();
+      throw new Error(`${what} from stdin is over ${Math.round(maxBytes / 1024)} KB: shorten it or attach a link`);
+    }
+    chunks.push(buf);
+  }
+  const s = Buffer.concat(chunks, total).toString('utf8').replace(/^\uFEFF/, '');
   if (!s.trim()) throw new Error(`stdin was empty: the ${what} goes there when you give "-"`);
   return s.replace(/\s+$/, '');
 }
@@ -827,7 +837,7 @@ ${body}`, json: pg };
         args[0] = project;
       }
       await guard(o.task);
-      const summary = await fromStdin(args.slice(1).join(' '), 'note');
+      const summary = await fromStdin(args.slice(1).join(' '), 'note', 64 * 1024);
       return call('log', { project: args[0], summary, task_id: o.task ?? null, actor })
         .then((ev) => ({ out: 'logged', json: { id: Number(ev), task: o.task == null ? null : Number(String(o.task).replace('#', '')) } }));
     }
