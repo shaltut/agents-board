@@ -482,23 +482,31 @@ test('no seat writes Codex’s instruction files or a repo’s OpenCode tool, ag
   }
 });
 
-// #5112: the skill folders OpenCode and Codex load (a repo's .opencode/skill and skills, the home's .agents/skills), and
-// a quote pair or a backslash inside .opencode or .agents
+// #5112: the skill folders OpenCode and Codex load (a repo's .opencode/skill and skills, and .agents/skills in a repo or
+// the home), and a quote pair or a backslash inside .opencode or .agents
 test('no seat writes a skill folder an agent loads, also with a quote pair or a backslash in its name', () => {
   const held = [
     '.opencode/skill/x/SKILL.md', '.opencode/skills/x/SKILL.md', 'sub/dir/.opencode/skills/x.md', '.opencode./skills./x.md',
     '~/.agents/skills/x/SKILL.md', '$HOME/.agents/skills/x/SKILL.md', '/home/someone/.agents/skills/x/SKILL.md', 'C:/Users/someone/.agents/skills/x/SKILL.md',
     '/root/.agents/skill/x.md', '~/.agents./skills./x.md',
+    // Codex loads .agents/skills from the working folder up to the repository root; and the 8.3 name
+    '.agents/skills/x/SKILL.md', 'sub/dir/.agents/skill/x.md', './.agents./skills./x.md', '~/AGENTS~1/skills/x/SKILL.md', '$HOME/agents~2/skill/x.md',
+    'AGENTS~1/skills/x.md', '~/AGENTS~1/hooks.json', 'sub/AGENTS~1/hooks.json',
   ];
   const split = [
     '.open""code/tool/x.ts', ".open''code/plugins/x.js", '.op""encode/skills/x.md', String.raw`.openco\de/tool/x.ts`, '~/.ag""ents/skills/x.md', '~/.agents/ski""lls/x.md',
     '.ag""ents/hooks.json', '~/.config/open""code/plugins/x.js', '/etc/open""code/opencode.json',
+    // any number of quote pairs
+    '.open""""""code/tool/x.ts', '~/.ag""""""ents/skills/x/SKILL.md', `.op${'""'.repeat(40)}encode/skills/x.md`, `.${"''".repeat(9)}agents/skills/x.md`, '~/AG""""""ENTS~1/skills/x.md',
   ];
-  const free = ['.claude/skills/x/SKILL.md', '.agents/rules/style.md', '~/.agents/skills-notes/x.md', '~/.agents/rules/x.md', '.opencode/skillset/x.md', 'docs/skills/x.md', 'docs/opencode/skills/x.md'];
+  const free = ['.claude/skills/x/SKILL.md', '.agents/rules/style.md', '~/.agents/skills-notes/x.md', '~/.agents/rules/x.md', '.opencode/skillset/x.md', 'docs/skills/x.md', 'docs/opencode/skills/x.md',
+    '.agents/skills-notes/x.md', 'src/agents/skills/x.md', 'cli/agents/skill.ts', 'AGENTS~1/rules/x.md', 'docs/my.agents/skills/x.md'];
   const writes = [(p: string) => `echo x > ${p}`, (p: string) => `cp x.md ${p}`, (p: string) => `rm ${p}`, (p: string) => `Set-Content ${p} x`, (p: string) => `echo x>${p}`];
   const more = ['cd ~/.agents && echo x > skills/x/SKILL.md', 'cd ~/.agents/skills/x && echo x > SKILL.md', 'cd .opencode/skills && echo x > x.md', 'rm -rf ~/.agents',
-    'rm -rf ~/.agents/skills', 'mv ~/.agents /tmp/a', String.raw`copy x.md %USERPROFILE%\.agents\skills\x.md`, String.raw`Set-Content ${'$'}{env:USERPROFILE}\.agents\skills\x.md x`];
-  const reads = ['cat ~/.agents/skills/x/SKILL.md', 'ls .opencode/skills', 'grep -rn x ~/.agents/skills', 'cat .open""code/tool/x.ts', 'cd ~/.agents/rules && echo x > y.md'];
+    'rm -rf ~/.agents/skills', 'mv ~/.agents /tmp/a', String.raw`copy x.md %USERPROFILE%\.agents\skills\x.md`, String.raw`Set-Content ${'$'}{env:USERPROFILE}\.agents\skills\x.md x`,
+    'cd .agents && echo x > skills/x/SKILL.md', 'cd .agents/skills/x && echo x > SKILL.md', 'cd ~/AGENTS~1/skills && echo x > x.md', 'rm -rf .agents', 'rm -rf sub/.agents/skills', 'cp -r /tmp/s .agents'];
+  const reads = ['cat ~/.agents/skills/x/SKILL.md', 'ls .opencode/skills', 'grep -rn x ~/.agents/skills', 'cat .open""code/tool/x.ts', 'cd ~/.agents/rules && echo x > y.md',
+    'cat .agents/skills/x/SKILL.md', 'ls .agents/skills', 'cd .agents/rules && echo x > y.md', 'cat .open""""""code/tool/x.ts'];
   for (const role of ['builder', 'reviewer', 'lead']) {
     const allows = (command: string) => evaluate({ tool: 'shell', command, role }).allow;
     assert.deepEqual([...[...held, ...split].flatMap((p) => writes.map((w) => w(p))), ...more].filter(allows), [], `${role} must refuse`);
