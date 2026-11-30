@@ -240,6 +240,8 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   re-checks the server's loaded plugin and config lists (`info.plugins` and legacy `info.plugin`) before creating a
   session or starting the TUI. Only the server and TUI
   receive the server password (live testing on 2.2.0 Windows confirmed tool shells receive neither password variable).
+  The plugin takes the two proof variables out of the server's env as it loads, so tool shells are not given them either
+  (#5004).
   Known limits:
   - **Same-user `/proc` visibility (accepted limit):** on Linux, another process running as the same OS user could read
     the server or TUI environment through `/proc/<pid>/environ` (same trust class as the `0600` endpoint file and

@@ -23,13 +23,22 @@ function judge(tool, args, sessionID) {
   return 'Blocked: the board guard gave no decision';
 }
 
+// The launcher hands this server where to write its proof and what to write. Read once and taken out of the server's
+// env before any tool call, so no shell the model runs is given them (#5004); kept for a later setup() of this server
+let handed = null;
+function takeHanded() {
+  handed ??= { marker: process.env.CB_GUARD_MARKER, nonce: process.env.CB_GUARD_NONCE };
+  delete process.env.CB_GUARD_MARKER;
+  delete process.env.CB_GUARD_NONCE;
+  return handed;
+}
+
 // The proof from inside the agent (#4817 slice 2): the board refuses a 2.x seat with no file holding this launch's nonce.
 // Written only once the hook is in place, and only when the shim, run with this process's env, allowed one call and
 // refused another by a role rule (a guard that did not run answers "Blocked: ..." with no role). Neither command runs:
 // they are only judged. It does not show that OpenCode calls the hook for each tool call: only a version with a live
 // proof of that is started. Any failure leaves no marker
-function prove() {
-  const marker = process.env.CB_GUARD_MARKER, nonce = process.env.CB_GUARD_NONCE;
+function prove({ marker, nonce }) {
   if (!marker || !nonce) return;
   try {
     if (judge('shell', { command: 'ls' }, 'cb-guard-proof') !== null) return;
@@ -45,10 +54,11 @@ export default {
   // OpenCode 1.x loads this folder too and reads server() from a default export: no hooks there, cb-guard.js guards it
   server: async () => ({}),
   async setup(ctx) {
+    const proof = takeHanded();
     await ctx.tool.hook('execute.before', (event) => {
       const why = judge(event?.tool, event?.input, event?.sessionID);
       if (why !== null) throw new Error(why);
     });
-    prove();
+    prove(proof);
   },
 };
