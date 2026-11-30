@@ -203,6 +203,9 @@ const FENCE = ['~/.claude/settings*.json', '//**/.claude/settings*.json', '~/.cl
 const BARE = ['cli.json', 'cli.jsonc', 'config.json', 'config.jsonc'];
 const AGENT_FENCE = [
   '//**/.pi/**', '//**/.codex/hooks.json', '//**/.codex/*.toml', '//**/.agents/hooks.json',
+  // #5108
+  '//**/.codex/AGENTS.md', '//**/.codex/AGENTS.override.md',
+  ...['tool', 'agent', 'command', 'mode'].flatMap((d) => [`//**/.opencode/${d}/**`, `//**/.opencode/${d}s/**`]),
   '//**/opencode.json', '//**/opencode.jsonc', '//**/tui.json', '//**/tui.jsonc', '//**/.opencode/plugin/**', '//**/.opencode/plugins/**',
   ...BARE.flatMap((f) => [`//**/.opencode/${f}`, `//**/opencode/${f}`]),
   '//**/AppData/Roaming/opencode/**', '//**/ProgramData/opencode/**', '//**/All Users/opencode/**', '//**/Application Support/opencode/**', '//etc/opencode/**',
@@ -231,10 +234,13 @@ test('every role denies editing the other agents’ config files, and leaves the
     '/w/repo/.opencode/cli.json', '/w/x/opencode/config.jsonc', '/c/Users/u/AppData/Roaming/opencode/x.js', '/c/ProgramData/opencode/plugins/x.js', '/c/Users/All Users/opencode/opencode.json',
     '/Library/Application Support/opencode/plugins/x.js', '/etc/opencode/x.js', '/home/seat/.gemini/settings.json', '/c/Users/u/.gemini/antigravity/mcp.json', '/root/.gemini/x',
     '/home/seat/.config/opencode/tool/x.ts', '/c/Users/u/.config/opencode/AGENTS.md', '/home/other/.config/opencode/plugins/x.js',
+    '/home/seat/.codex/AGENTS.md', '/c/Users/u/.codex/AGENTS.override.md', '/w/repo/.opencode/tool/x.ts', '/w/repo/.opencode/tools/x.js', '/w/repo/.opencode/agent/a.md',
+    '/w/repo/.opencode/agents/a/b.md', '/w/repo/sub/.opencode/command/c.md', '/w/repo/.opencode/commands/c.md', '/w/repo/.opencode/mode/m.md', '/w/repo/.opencode/modes/m.md',
   ];
   const free = [
     '/w/repo/.gemini/styleguide.md', '/w/repo/src/config.json', '/w/repo/.codex/notes.md', '/w/repo/.opencode/skill/x.md', '/w/repo/kit/guard/shim-opencode.mjs',
     '/w/repo/.agents/skills/x.md', '/w/repo/docs/pi.md', '/w/repo/.config/other/x.json', '/w/repo/opencode.md',
+    '/w/repo/AGENTS.md', '/w/repo/docs/AGENTS.md', '/w/repo/.opencode/tool.md', '/w/repo/opencode/tool/x.ts',
   ];
   for (const r of ROLES) {
     const { deny } = load(r).permissions;
