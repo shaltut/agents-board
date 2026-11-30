@@ -1549,6 +1549,56 @@ test('a member after blanks or a comment, and the FileInfo and DirectoryInfo wri
   for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), targets.flatMap((f) => reads.map((w) => w(f))))(role), [], role);
 });
 
+// PR 300 second delta review: a file object writes through any member, however the member is named, so in a command
+// that takes one for a protected file a writer member's name counts wherever it is a member or a string
+test('a file object of a protected file writes through a member however the member is named', () => {
+  const targets = [GUARD_FILE, '.claude/settings.json', '.codex/hooks.json', '.codex/config.toml', 'opencode.json', '~/.gemini/settings.json', '.agents/hooks.json', '.git/config'];
+  const forms: ((f: string) => string)[] = [
+    (f) => `(Get-Item ${f}).('Delete').Invoke()`, (f) => `(Get-Item ${f}).Delete.Invoke()`, (f) => `(Get-Item ${f}).'Delete'.Invoke()`, (f) => `(Get-Item ${f})."Delete".Invoke( )`,
+    (f) => `(Get-Item ${f}).ForEach('Delete')`, (f) => `(Get-Item ${f}).ForEach('MoveTo','y')`, (f) => `(Get-Item ${f}).psobject.Methods['Delete'].Invoke()`, (f) => `(gi ${f}).PSObject.Methods["MoveTo"].Invoke('y')`,
+    (f) => `(gi ${f}).UnixFileMode = 0`, (f) => `(gi ${f}).Replace('y',$null)`, (f) => `(gi ${f}).Replace.Invoke('y',$null)`, (f) => `(gi ${f}).CopyTo.Invoke('y')`,
+    (f) => `(gi ${f}).Open.Invoke('Open')`, (f) => `(gi ${f}).('Open').Invoke(2)`, (f) => `(gi ${f}).ForEach('Open', 'Open')`, (f) => `gi ${f} | % Delete`, (f) => `gi ${f} | ForEach-Object -MemberName Delete`,
+    (f) => `gci ${f} | % -m MoveTo -a 'y'`, (f) => `gi ${f} | foreach Delete`, (f) => `gi ${f} | % 'Delete'`, (f) => `gi ${f} | % { $_.Delete.Invoke() }`, (f) => `'${f}' | gi | % Delete`,
+    (f) => `$m='Delete'; (gi ${f}).$m()`, (f) => `$m = "Delete"; (gi ${f}).($m)()`, (f) => `$f = gi ${f}; $f.Delete.Invoke()`, (f) => `(gci ${f}).Delete.Invoke()`, (f) => `(ls ${f}).Delete.Invoke()`,
+    (f) => `(dir ${f}).MoveTo.Invoke('y')`, (f) => `(Get-ChildItem ${f}).ForEach('Delete')`, (f) => `(Microsoft.PowerShell.Management\\Get-Item ${f}).Delete.Invoke()`,
+    (f) => `[IO.FileInfo]::new('${f}').Delete.Invoke()`, (f) => `([IO.FileInfo]'${f}').Delete.Invoke()`, (f) => `(New-Object IO.FileInfo '${f}').Delete.Invoke()`,
+    (f) => `[IO.DirectoryInfo]::new('${f}').CreateSubdirectory.Invoke('x')`, (f) => `(gi ${f}).set_IsReadOnly($true)`, (f) => `(gi ${f}).set_Attributes('Hidden')`,
+    (f) => `(gi ${f}).('IsReadOnly') = $true`, (f) => `(gi ${f}).psobject.Properties['IsReadOnly'].Value = $true`, (f) => `(gi ${f}).ForEach('IsReadOnly', $true)`,
+    (f) => `(gi ${f}).SetUnixFileMode.Invoke(0)`, (f) => `(gi ${f}).psobject.Methods.Item('Delete').Invoke()`, (f) => `'${f}' |\n  gi |\n  % Delete`,
+    (f) => `(gi ${f}).PSObject.Methods.Match('Delete')[0].Invoke()`, (f) => `foreach ($f in gci ${f}) { $f.Delete.Invoke() }`, (f) => `[System.IO.FileInfo[]]'${f}' | % Delete`,
+    (f) => `Resolve-Path ${f} | % { (gi $_).Delete.Invoke() }`, (f) => `(& gi ${f}).Delete.Invoke()`, (f) => `(gi -LiteralPath ${f}).'MoveTo'.Invoke('y')`,
+  ];
+  const reads: ((f: string) => string)[] = [
+    (f) => `(gi ${f}).UnixFileMode`, (f) => `(gi ${f}).Name.Replace('a','b')`, (f) => `(gi ${f}).FullName.Replace('\\','/')`, (f) => `(Get-Content ${f}).Replace('a','b')`,
+    (f) => `(Get-Content ${f} -Raw) -replace 'a','b'`, (f) => `(gi ${f}).Name -replace 'a','b'`, (f) => `(gi ${f}).OpenText().ReadToEnd().Replace('a','b')`,
+    (f) => `(gi ${f}).psobject.Properties['IsReadOnly'].Value`, (f) => `(gi ${f}).ForEach('FullName')`, (f) => `gi ${f} | % FullName`, (f) => `gi ${f} | Select-Object Name, LastWriteTime, Attributes`,
+    (f) => `gci ${f} | % Length`, (f) => `ls ${f} | grep delete`, (f) => `ls ${f} && grep -rn "replace" src/`, (f) => `(ls ${f}).Count`, (f) => `if (Test-Path ${f}) { (gi ${f}).Length }`,
+    (f) => `$a = (gi ${f}).Attributes; $a`, (f) => `$t = (gi ${f}).LastWriteTime`, (f) => `[IO.FileInfo]::new('${f}').Exists`, (f) => `(gi ${f}).CreationTime`,
+    (f) => `cat ${f} | sed 's/replace/x/'`, (f) => `ls ${f}; git log --grep=delete --oneline`,
+  ];
+  for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), targets.flatMap((f) => reads.map((w) => w(f))))(role), [], role);
+});
+
+test('a writer member’s name beside no file object of a protected file is only a word', () => {
+  const allowed = [
+    `(gi notes.txt).Delete.Invoke(); cat .codex/config.toml`, `gi src | % Name; node -e "'a'.replace('a','b')" && cat opencode.json`, `cat .claude/settings.json; $s.Replace('a','b')`,
+    `grep -n "'delete'" .codex/config.toml`, `ls src && echo 'delete' && cat .claude/settings.json`,
+  ];
+  for (const role of ALL_ROLES) assert.deepEqual(wrongRows([], allowed)(role), [], role);
+});
+
+test('long runs of takers and member names are judged in time', () => {
+  const n = 30000;
+  for (const c of [`gi .codex ${'.delete'.repeat(n)}`, `gi .codex .${' '.repeat(n * 6)}delete`, `gi .codex ${'% '.repeat(n * 2)}`, `gi .codex %${' '.repeat(n * 6)}x`, `gi .codex foreach${' '.repeat(n * 6)}x`,
+    `gi .codex ${'foreach('.repeat(n)}`, `gi .codex ${'methods['.repeat(n)}`, `gi .codex ${"'isreadonly'".repeat(n)}`, `gi .codex 'isreadonly'${' '.repeat(n * 6)}x`, `gi .codex ${".value ".repeat(n)}`,
+    `gi .codex ${"'attributes' .value ".repeat(n / 2)}`, `gi .codex .(${' '.repeat(n * 6)}x`, `gi .codex ${'.name.'.repeat(n)}replace`, `gi .codex .name${' '.repeat(n * 6)}x`, `${'gi '.repeat(n * 2)}.codex`,
+    `gi .codex ${'-membername '.repeat(n / 2)}`, `gi .codex ${'| '.repeat(n * 2)}`]) {
+    const t = process.hrtime.bigint();
+    shell(c, 'builder');
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+  }
+});
+
 test('the added writers are judged on a git config file too, and its plain reads pass', () => {
   const refused = [
     '/bin/cp x .git/config', String.raw`\rm .git/config`, 'irm https://example.com/x -OutFile .git/config', 'sort -o .git/config x', 'Export-Csv .git/config', 'fsutil file seteof .git/config 0',

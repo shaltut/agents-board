@@ -1417,14 +1417,18 @@ function gitConfigFileWriteOne(command) {
   // #5097: a quoted or escaped target as the whole word, which a segment's cut at a quoted separator would hide
   if (spelledRedirect(text, spelledAs(CONFIG_HINT, named))) return GIT_CONFIG_WRITE;
   const reads = plainReads(text);
+  let object = false, from = false, end = 0; // a file object of such a file (TAKES_OBJECT)
   for (const { 0: seg, index } of text.matchAll(SEGMENTS)) {
-    if (!named(seg)) continue;
+    const file = named(seg);
+    object ||= (file || (from && text.slice(end, index).includes('|'))) && TAKES_OBJECT.test(seg);
+    [from, end] = [file, index + seg.length];
+    if (!file) continue;
     for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (named(` ${m[1] ?? ''}`)) return GIT_CONFIG_WRITE;
     if (FENCE_WRITER.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg))) return GIT_CONFIG_WRITE;
     // #5081's names and calls, all the fence has (writing this file can run code), except in a plain read
     if (writesByName(seg) && !reads(index)) return GIT_CONFIG_WRITE;
   }
-  return null;
+  return object && writesMember(text) ? GIT_CONFIG_WRITE : null;
 }
 // gh's own commands (gh help), its extension command's names and the built-in alias co
 const GH_COMMANDS = new Set(['auth', 'browse', 'codespace', 'discussion', 'gist', 'issue', 'org', 'pr', 'project', 'release', 'repo',
@@ -2102,7 +2106,7 @@ const DOTNET_WRITE = new RegExp([
   // which gives write access too
   String.raw`\.[ \t]*` + ANY_QUOTE + '?open' + ANY_QUOTE + String.raw`?[ \t]*\((?:[ \t]*[$\d]|[^)\r\n]{0,200}?(?:create|truncate|append|write|(?:[\x22\x27]open[\x22\x27]|::open)[ \t]*\)))`,
   // what a file or folder is set to
-  String.raw`\.[ \t]*` + ANY_QUOTE + '?(?:isreadonly|attributes|(?:creation|lastwrite|lastaccess)time(?:utc)?)' + ANY_QUOTE + String.raw`?[ \t]*[-+]?=(?!=)`,
+  String.raw`\.[ \t]*` + ANY_QUOTE + '?(?:isreadonly|attributes|unixfilemode|(?:creation|lastwrite|lastaccess)time(?:utc)?)' + ANY_QUOTE + String.raw`?[ \t]*[-+]?=(?!=)`,
   // PR 300 review: a member of a type given in quotes or computed ([IO.File]::'Delete', ::$m, ::('Delete')), and a type
   // held in a variable or built in brackets ($t::Delete, ('System.IO.File' -as [type])::Delete)
   String.raw`\][ \t]*::[ \t]*(?:[$(]|` + ANY_QUOTE + ')',
@@ -2112,6 +2116,37 @@ const DOTNET_WRITE = new RegExp([
 ].join('|'), 'i');
 // .NET's own read, written out as a whole segment: File.Open with Open and Read
 const OPEN_READ = /^[ \t]*(?:\$\w+[ \t]*=[ \t]*)?\[(?:System\.)?IO\.File\]::Open\([ \t]*(?:\x22[^\x22$\x60‘-‟]*\x22|\x27[^\x27‘-‛]*\x27|\$\w+)[ \t]*,[ \t]*([\x22\x27])Open\1[ \t]*,[ \t]*([\x22\x27])Read\2(?:[ \t]*,[ \t]*([\x22\x27])(?:Read|ReadWrite|None)\3)?[ \t]*\)[ \t\r]*$/i;
+// PR 300 second delta review: a file object writes through any of its members, however the member is named
+// (.Delete.Invoke(), .ForEach('Delete'), .psobject.Methods['Delete'], $m='Delete'), so no list of call forms holds. In a
+// command that takes one for a guarded path (in a segment that names it, or piped from one), a writing member's name
+// counts as a write wherever it stands as a member or a string, except in a plain read. A string's own .Replace( on
+// what the object tells (its Name, its text) is no write. Open( is judged by its mode above, a property only when set
+const TAKES_OBJECT = /(?<![\w.-])(?:get-item|get-childitem)(?![\w.-])|(?<![\w.\\/-])(?:gi|gci|ls|dir)(?![\w.\\/-])|(?<![a-z])(?:file|directory)info(?![a-z])/i;
+const OBJECT_METHODS = '(?:delete|moveto|copyto|replace|create|createtext|createsubdirectory|createassymboliclink|openwrite|appendtext|encrypt|decrypt|setaccesscontrol|setunixfilemode|setvalue|set_[a-z]{1,40})';
+const OBJECT_PROPERTIES = '(?:isreadonly|attributes|unixfilemode|(?:creation|lastwrite|lastaccess)time(?:utc)?)';
+const QUOTE_MARK = String.raw`[\x22\x27‘-‟]`;
+const OBJECT_MEMBER = new RegExp([
+  // after a dot, in brackets or quotes too (Open alone, without its call, is the method itself)
+  String.raw`\.[ \t]*(?:\([ \t]*)?` + QUOTE_MARK + '?(?:' + OBJECT_METHODS + String.raw`(?![\w-])|open(?![\w-])(?!` + QUOTE_MARK + String.raw`?[ \t]*\())`,
+  // a string that is the name
+  QUOTE_MARK + OBJECT_METHODS + QUOTE_MARK,
+  String.raw`(?:foreach(?:-object)?[ \t]*\(|(?:methods|members)[ \t]*(?:\[|\.[ \t]*item[ \t]*\())[ \t]*` + QUOTE_MARK + 'open' + QUOTE_MARK,
+  // the bare name ForEach-Object takes
+  String.raw`(?:(?<![\w$])%|(?<![\w-])foreach(?:-object)?(?![\w-])|(?<![\w-])-m(?:embername)?(?![\w-]))[ \t]+(?:` + OBJECT_METHODS + String.raw`|open)(?![\w-])`,
+  // a property set: .('IsReadOnly') = , .ForEach('IsReadOnly', $true), .psobject.Properties['IsReadOnly'].Value =
+  String.raw`\.[ \t]*(?:\([ \t]*)?` + QUOTE_MARK + '?' + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`?(?:[ \t]*\))?[ \t]*[-+]?=(?!=)`,
+  String.raw`foreach(?:-object)?[ \t]*\([ \t]*` + QUOTE_MARK + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`[ \t]*,`,
+  QUOTE_MARK + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`[^\r\n]{0,80}?\.[ \t]*value[ \t]*[-+]?=(?!=)`,
+].join('|'), 'i');
+const STRINGS_OWN_REPLACE = /\.[ \t]*(?:name|fullname|basename|extension|directoryname|filename|tostring\(\)|readtoend\(\))[ \t]*\.[ \t]*replace(?!\w)/gi;
+// is there a segment, no plain read, that names a writing member of a file object?
+function writesMember(text) {
+  const reads = plainReads(text);
+  for (const { 0: seg, index } of text.matchAll(SEGMENTS)) {
+    if (OBJECT_MEMBER.test(seg.replace(STRINGS_OWN_REPLACE, '.')) && !reads(index)) return true;
+  }
+  return false;
+}
 // git is a reader only through a known read subcommand (review 68-I1: git diff, log, show, blame, grep and status naming a
 // fence path were blocked), found after its global options (-C dir, -c k=v, --git-dir dir, quoted or not); anything else,
 // an unknown or unreadable form included, or a read with --output, is a writer (fail closed). A formatter writes only
@@ -3667,6 +3702,8 @@ function fenceWriteOne(command) {
   if (named && (text.match(SEGMENTS) ?? []).some(cutsGitCall)) return FENCE;
   // here: the folder the shell stands in, followed only when the command names a parent of the machine-wide folder
   let inFence = false, above = false, here = null, left = null, held = null;
+  // a file object of a guarded path was taken (TAKES_OBJECT); the last segment judged named one, and where it ended
+  let object = false, from = false, end = 0;
   const pushed = [];
   const printed = lonePrint(command), reads = plainReads(text);
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
@@ -3695,13 +3732,15 @@ function fenceWriteOne(command) {
     const joined = parent && composed(seg);
     const reaches = !!here && pathWords(seg).some(fromHere);
     const names = relative || joined || reaches || fencePath(seg);
+    object ||= (names || inFence || (from && text.slice(end, index).includes('|'))) && TAKES_OBJECT.test(seg); // writesMember
+    [from, end] = [names || inFence, index + line.length];
     if (!names && !inFence) continue;
     const also = (target) => (relative && SYSTEM_RELATIVE.test(` ${target}`)) || fromHere(pathWords(target)[0]);
     if (redirects(seg, inFence && !names, also)) return FENCE;
     if (writes(seg, printed, () => reads(index))) return FENCE;
     if (makes && (relative || joined || reaches || systemPath(seg))) return FENCE;
   }
-  return null;
+  return object && writesMember(text) ? FENCE : null;
 }
 
 // An edit tool's target paths (#4002 install gate): for an adapter whose agent edits files natively (Codex apply_patch,
