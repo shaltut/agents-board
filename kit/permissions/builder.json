@@ -173,14 +173,8 @@
       "Edit(//**/Users/*/.config/opencode/**)",
       "Edit(//**/home/*/.config/opencode/**)",
       "Edit(//root/.config/opencode/**)",
-      "Edit(~/.agents/skill/**)",
-      "Edit(//**/Users/*/.agents/skill/**)",
-      "Edit(//**/home/*/.agents/skill/**)",
-      "Edit(//root/.agents/skill/**)",
-      "Edit(~/.agents/skills/**)",
-      "Edit(//**/Users/*/.agents/skills/**)",
-      "Edit(//**/home/*/.agents/skills/**)",
-      "Edit(//root/.agents/skills/**)"
+      "Edit(//**/.agents/skill/**)",
+      "Edit(//**/.agents/skills/**)"
     ],
     "allow": [
       "Bash(cb *)"
