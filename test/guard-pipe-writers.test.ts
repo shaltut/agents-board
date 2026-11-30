@@ -26,6 +26,11 @@ test('#5124: a writing cmdlet fed a fenced path through the pipe is refused; rea
     `gci .claude | % { Copy-Item x $_.FullName }`, `gi ${F} | % { Copy-Item x (Join-Path $_ settings.json) }`, `gi ${F} | Copy-Item x -Destination $_`,
     `gi ${F} | % { Copy-Item -LiteralPath x -Destination $PSItem.FullName }`, `gi ${F} | % { copy x $_.PSPath }`, `gi ${F} | % { Move-Item $_ x }`, `gi ${F} | % { mv x $_ }`,
     `gi ${F} | % { Move-Item -Path x -Destination $_ }`, `gi ${F} | Copy-Item`, `gi ${F} | % { Copy-Item (Join-Path $_ a) $_ }`,
+    // PR 320 fourth check: words are split as PowerShell splits them: a quoted run, a block and an expression are one word
+    `gi ${F} | % { Set-Content -Value 'a b' $_ }`, `gi ${F} | % { Add-Content -Value 'a b' $_ }`, `gi ${F} | % { Copy-Item 'a b' $_ }`, `gi ${F} | % { cp 'a b' $_.FullName }`,
+    `gi ${F} | % { Move-Item 'a b' $_ }`, `gi ${F} | % { New-Item -ItemType File -Value 'a b' $_ }`, `gi ${F} | Set-Content -Value 'a b'`, `gi ${F} | Set-Content -Value "a b"`,
+    'gi ' + F + ' | Set-Content -Value a` b', `gi ${F} | Set-Content -Value (1 + 2)`, `gi ${F} | Set-Content -Value { 1 + 2 }`, `gi ${F} | % { Set-Content -Value 'it''s here' $_ }`,
+    `gi ${F} | Set-Content -Value 'a b out.txt`, `gi ${F} | Set-Content -Value "a b out.txt`, `gi ${F} | Set-Content -Value (a b out.txt`, `gi ${F} | % { Set-Content -Value @{ a = 'b c' } $_ }`,
     `gci .claude | Rename-Item -NewName x`, `gi ${F} | & Remove-Item`, `dir ${F} | Add-Content -Value x`, `gi ${F} | Remove-Item.exe`,
   ];
   const allowed = [
@@ -37,6 +42,8 @@ test('#5124: a writing cmdlet fed a fenced path through the pipe is refused; rea
     `gi ${F} | Remove-Item -Path dist -Force`, `gi ${F} | Set-Content -Path out.txt -Value x`, `gi ${F} | Out-File -FilePath list.txt -Encoding utf8 -Width 80`,
     `gi ${F} | Set-Content -Value x out.txt`, `gi ${F} | Remove-Item -Path:dist`, `gi ${F} | Remove-Item -Confirm:$false dist`, `gi ${F} | Add-Content -Path 'log.txt' -NoNewline`,
     `gi ${F} | % { Copy-Item $_ backup.json }`, `gi ${F} | Move-Item x y`, `gi ${F} | Copy-Item -Path src.json -Destination dst.json`, `gi ${F} | Rename-Item a b`,
+    `gi ${F} | Set-Content -Value 'a b' out.txt`, `gi ${F} | Set-Content "my out.txt" -Value x`, `gi ${F} | Remove-Item 'my dir'`, `gi ${F} | % { Copy-Item $_ 'my backup.json' }`,
+    `gi ${F} | Set-Content -Value (1 + 2) out.txt`, `gi ${F} | Set-Content -Path 'my out.txt' -Value 'a b'`, `gi ${F} | % { Set-Content out.txt -Value 'it''s here' }`,
     'gi README.md | Remove-Item', "'a' | Set-Content x.txt", 'ls dist | rm', 'gi src/x.ts | Move-Item -Destination y',
   ];
   for (const role of ['builder', 'lead']) {
