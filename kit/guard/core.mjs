@@ -2174,7 +2174,8 @@ const TAKES_OBJECT = /(?<![\w.-])(?:get-item|get-childitem)(?![\w.-])|(?<![\w.\\
 // The name may carry its module (Microsoft.PowerShell.Management\Remove-Item), be called through gcm (& (gcm rm)), and sp and rp
 // are Set-ItemProperty's and Remove-ItemProperty's aliases. A writer that names its own path (a word of its own that is not
 // the piped object, -Path, -LiteralPath, -FilePath) does not take the path from the pipe: PIPE_OWN_PATH
-const PIPE_WRITER = /(?:^|[{(;])[ \t]*(?:&[ \t]*)?\(?[ \t]*(?:(?:gcm|get-command)[ \t]+)?(?:[\w.]{1,64}\\)?(remove-item|ri|rm|rmdir|rd|del|erase|set-content|sc|add-content|ac|clear-content|clc|out-file|move-item|mi|mv|move|copy-item|cpi|cp|copy|rename-item|rni|ren|set-item|set-itemproperty|sp|remove-itemproperty|rp|clear-itemproperty|clp|clear-item|set-acl|new-item|ni)(?:\.exe)?(?![\w.\\/-])/i;
+// (one run of blanks at each place: two side by side, [ \t]*\(?[ \t]*, were quadratic on 200 KB of blanks)
+const PIPE_WRITER = /(?:^|[{(;])[ \t]*(?:&[ \t]*)?(?:\([ \t]*)?(?:(?:gcm|get-command)[ \t]+)?(?:[\w.]{1,64}\\)?(remove-item|ri|rm|rmdir|rd|del|erase|set-content|sc|add-content|ac|clear-content|clc|out-file|move-item|mi|mv|move|copy-item|cpi|cp|copy|rename-item|rni|ren|set-item|set-itemproperty|sp|remove-itemproperty|rp|clear-itemproperty|clp|clear-item|set-acl|new-item|ni)(?:\.exe)?(?![\w.\\/-])/i;
 const PIPE_VALUE_OPTION = /^-(?:value|v|encoding|filter|include|exclude|stream|credential|destination|newname|name|itemtype|width|inputobject|erroraction|ea|errorvariable|ev|warningaction|wa|outvariable|ov|delimiter|totalcount|tail|first|last|type|propertytype)$/i;
 const PIPE_PATH_OPTION = /^-(?:pa?t?h?|lp|literalpath|literalp[a-z]*|filepath|pspath)(?::|$)/i;
 const PIPE_PIPED_WORD = /\$(?:_|psitem|input)(?![\w])/i;
