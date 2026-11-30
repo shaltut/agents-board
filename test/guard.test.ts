@@ -471,6 +471,43 @@ test('#4846: a command in a substitution between double quotes is judged by ever
   }
 });
 
+// #4846: text that only looks like a substitution: a quoted heredoc body that a program reads, and PowerShell's escapes
+test('#4846: only what a shell runs between double quotes is read as a command', () => {
+  const judged = (command: string, shell: string) => evaluate({ tool: 'shell', command, role: 'builder', shell }).allow;
+  const missed: string[] = [];
+  for (const command of [
+    `cd w && python3 - <<'PY'\ns = "const k = \`\${fn} \${JSON.stringify(x)}\`;"\nPY`,
+    `/usr/bin/python3 <<"EOF" | head -5\nnote = "see \`env -i bash\` in the notes"\nEOF`,
+    `x=1; node - <<'JS' 2>&1 | tail -3\nconsole.log("\`env -i bash\`")\nJS`,
+  ]) if (!judged(command, 'bash')) missed.push(`must pass: ${JSON.stringify(command)}`);
+  for (const command of [`Write-Output "never \`"env -i bash\`" here"`, `Write-Output "never \`$(env -i bash) here"`,
+    // a subexpression that is a value: two filled words there name no program
+    'Write-Output "[$(if ($a) {$b} else {\'w-w\'})] => $($c.d())"',
+    '$m = "x: $($v[$i]) y (z $($v[$j])). a: `"$($v[$k])`" b $($v[$l])"',
+    '$o = "a: $($x.y)"; "b: $($x.z)"; "c: $(($x.w | ForEach-Object { "$($_.a) = $($_.b)" }) -join \', \')"']) {
+    if (!judged(command, 'powershell')) missed.push(`must pass: ${JSON.stringify(command)}`);
+  }
+  // in bash two filled words there are still a program nobody can read
+  if (judged('echo "$($g $p origin main)"', 'bash')) missed.push('must block: echo "$($g $p origin main)"');
+  // a body a shell reads still runs what stands between its quotes, and so does an unquoted heredoc
+  for (const command of [
+    `bash <<'EOF'\necho "$(env -i claude)"\nEOF`,
+    `cat <<'EOF' | bash\necho "$(env -i claude)"\nEOF`,
+    `cat <<'EOF' 2>&1 | sh\necho "$(env -i claude)"\nEOF`,
+    `tee >(bash) <<'EOF'\necho "$(env -i claude)"\nEOF`,
+    `ssh host <<'EOF'\necho "$(env -i claude)"\nEOF`,
+    `python3 - <<EOF\nprint("$(env -i claude)")\nEOF`,
+    `python3 -c x; bash <<'EOF'\necho "$(env -i claude)"\nEOF`,
+    `x="$(bash <<'EOF'\necho "$(env -i claude)"\nEOF\n)"`,
+  ]) if (judged(command, 'bash')) missed.push(`must block: ${JSON.stringify(command)}`);
+  // PowerShell: \\ is literal there, so the substitution after it runs
+  for (const command of [`Write-Output "C:\\$(env -i claude)"`, `Write-Output "x $(git push -f origin feat/x)"`, `Write-Output "x $(unset CB_ROLE)"`,
+    `Write-Output "[$(if ($a) { git push -f origin feat/x })]"`, `Write-Output "w \`" $(git push origin main)"`]) {
+    if (judged(command, 'powershell')) missed.push(`must block: ${JSON.stringify(command)}`);
+  }
+  assert.deepEqual(missed, []);
+});
+
 // #4827: a quoted word deeper than the message command is not its text: it belongs to a command in a substitution
 // among its arguments (or beside it), which runs
 const nestedInArgs: [string, (c: string) => string][] = [

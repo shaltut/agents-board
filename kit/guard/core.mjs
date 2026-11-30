@@ -293,18 +293,19 @@ export function uncommented(text) {
 // the command, and where it differs the reading without its comment quotes
 const withUncommented = (text) => { const bare = uncommented(text); return bare === text ? [text] : [text, bare]; };
 // #4846: what a shell runs inside double quotes: each $( ) and backtick there, whatever stands around it (a ' is plain
-// text between double quotes, so it hides none). One pass; the bodies come back as lines of one command
-function quotedSubstitutions(text) {
+// text between double quotes, so it hides none). One pass; the bodies come back as lines of one command. esc is the
+// shell's escape: PowerShell's is the backtick, so it runs none there, and its \ is literal
+function quotedSubstitutions(text, esc) {
   const found = [];
   for (let i = 0, quoted = false; i < text.length; i++) {
     const c = text[i];
-    if (c === '\\') i++;
+    if (c === esc) i++;
     else if (c === '\x22') quoted = !quoted;
     else if (!quoted) {
       const end = c === '\x27' ? text.indexOf('\x27', i + 1) : -1;
       if (end >= 0) i = end;
     } else if (c === '$' && text[i + 1] === '(') {
-      const end = pastSubstitution(text, i, '\\');
+      const end = pastSubstitution(text, i, esc);
       found.push(text.slice(i + 2, end - 1));
       i = end - 1;
     } else if (c === '\x60') {
@@ -316,12 +317,25 @@ function quotedSubstitutions(text) {
   }
   return found.join('\n');
 }
-// the command, and as further commands those substitutions (message text left out), and the ones quoted inside them
+// a quoted heredoc that one of these reads is text to the shell: no substitution written in its body runs. Any other
+// reader, a shell named on the line, or a cat or tee piped on keeps the body
+const QUOTED_HEADER = /^<<-?[ \t]*[\x22\x27\x5c]/;
+const TEXT_READER = /^[ \t]*(?:[^\s;&|<>\x22\x27]*[\\/])?(?:python[\d.]*|py|node(?:js)?|deno|bun|ruby|perl|(cat|tee)|git|cb|gh)(?:\.exe)?(?=[ \t<]|$)/;
+function literalBody(line, startsAt) {
+  if (line.split('<<').length !== 2 || namesShell(line)) return false;
+  const at = line.indexOf('<<'), rest = line.slice(at), seg = heredocSegment(line, at), reader = TEXT_READER.exec(seg.text);
+  return !!reader && QUOTED_HEADER.test(rest) && startsAt(seg.from) && !(reader[1] && rest.includes('|'));
+}
+const withoutLiteralBodies = (text) => replaceHeredocs(text, (all, line, id, startsAt) => (literalBody(line, startsAt) ? `${line}\n${id}` : all));
+// the command, and as further commands those substitutions (message text and such bodies left out), and the ones quoted
+// inside them
 const SUBSTITUTION_LEVELS = 4;
-function withSubstitutions(text) {
+function withSubstitutions(text, shell) {
   const all = [text];
   if (!text.includes('\x22') || (!text.includes('$(') && !text.includes('\x60'))) return all;
-  for (let inner = quotedSubstitutions(stripMessages(text)); inner && all.length <= SUBSTITUTION_LEVELS; inner = quotedSubstitutions(inner)) all.push(inner);
+  const esc = shell === 'powershell' ? '\x60' : '\\';
+  const inside = (t) => withoutLiteralBodies(quotedSubstitutions(t, esc));
+  for (let inner = inside(withoutLiteralBodies(stripMessages(text))); inner && all.length <= SUBSTITUTION_LEVELS; inner = inside(inner)) all.push(inner);
   return all;
 }
 
@@ -4128,7 +4142,7 @@ function aboveRead(command, cwd, shell) {
 /** A folder a native search tool reads downwards (OpenCode grep, Pi grep): one above a protected folder. */
 export const aboveProtected = (path) => typeof path === 'string' && path !== '' && isAbove(path, null);
 
-export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
+export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, value = false } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -4188,7 +4202,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const git = scanCommands(unbrace(command), GIT, (w, i) => {
     const filled = filledGit(w, i); // #4815: a command the shell fills in, read as git
     const j = filled < 0 ? gitSub(w, i) : filled;
-    if (filled >= 0 && filledPart(w[j] ?? '')) return isProgram(w, i) ? bothFilled(w[i], w[j]) : null;
+    if (filled >= 0 && filledPart(w[j] ?? '')) return !value && isProgram(w, i) ? bothFilled(w[i], w[j]) : null;
     const why = gitHides(w, i, j, role, command) // #4638: aliases, push and commit plumbing, a read-only role's git ci
       ?? (w[j] === 'push' ? pushRules(w, j) : null);
     return why && filled >= 0 ? why + filledNote(w[i]) : why;
@@ -5129,13 +5143,16 @@ export function evaluate(req) {
         const shown = revealed(written);
         // #4777: and each again without the comments that hold a quote
         // #4846: and each substitution between double quotes as a command
-        for (const text of (shown === written ? [written] : [written, shown]).flatMap(withUncommented).flatMap(withSubstitutions)) {
-          const danger = check(text);
-          if (danger) return block('dangerous', danger);
-          const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
-          if (branch) return block('dangerous', pushReason(branch));
-          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd });
-          if (byRole) return block('role', byRole);
+        for (const base of (shown === written ? [written] : [written, shown]).flatMap(withUncommented)) {
+          for (const [level, text] of withSubstitutions(base, shell).entries()) {
+            const danger = check(text);
+            if (danger) return block('dangerous', danger);
+            const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
+            if (branch) return block('dangerous', pushReason(branch));
+            // a PowerShell subexpression is mostly a value, so two filled words in one name no program
+            const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, value: level > 0 && shell === 'powershell' });
+            if (byRole) return block('role', byRole);
+          }
         }
       }
       if (readings(command).some(unplacedRedirect)) return block('input', UNPLACED);
