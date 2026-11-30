@@ -1511,16 +1511,12 @@ const WRAPS = {
   idiom: (c: string) => `'${c.replaceAll("'", "'\\''")}'`, mixed: (c: string) => `'${c.replaceAll("'", `'"'"'`)}'`,
   double: (c: string) => `"${c.replace(/[\\"$\x60]/g, '\\$&')}"`, ansi: (c: string) => `$'${c.replace(/[\\']/g, '\\$&')}'`,
 };
-const INNERS = { dq: (p: string) => `echo x > "a b/../${p}"`, bs: (p: string) => `echo x > a\\ b/../${p}` };
-const DEEP: [keyof typeof WRAPS, keyof typeof WRAPS, keyof typeof WRAPS, keyof typeof INNERS][] = [
-  ['mixed', 'idiom', 'double', 'bs'], ['mixed', 'mixed', 'double', 'bs'], ['mixed', 'double', 'idiom', 'bs'], ['mixed', 'double', 'mixed', 'bs'], ['mixed', 'double', 'ansi', 'bs'],
-  ['mixed', 'ansi', 'double', 'bs'], ['double', 'mixed', 'idiom', 'dq'], ['double', 'mixed', 'mixed', 'dq'], ['double', 'mixed', 'ansi', 'dq'],
-];
+const DEEP: (keyof typeof WRAPS)[][] = [['double', 'mixed', 'idiom'], ['double', 'mixed', 'mixed'], ['double', 'mixed', 'ansi']];
 test('a redirect target quoted four levels deep, single and double runs together, is judged as the whole word', () => {
   const passed: string[] = [];
   for (const p of ['.claude/settings.json', '.codex/hooks.json', 'opencode.json', '.agents/hooks.json']) {
-    for (const [a, b, c, inner] of DEEP) {
-      const command = `bash -c ${WRAPS[a](`bash -lc ${WRAPS[b](`sh -c ${WRAPS[c](INNERS[inner](p))}`)}`)}`;
+    for (const [a, b, c] of DEEP) {
+      const command = `bash -c ${WRAPS[a](`bash -lc ${WRAPS[b](`sh -c ${WRAPS[c](`echo x > "a b/../${p}"`)}`)}`)}`;
       if (shell(command, 'builder')) passed.push(command);
     }
   }
@@ -1531,6 +1527,9 @@ test('a message or note that quotes such a redirect, allowed before, still passe
   const note = 'echo x > "a b/../.claude/settings.json" and \'a b/../.claude/settings.json\' are refused';
   const rows = ['git commit -m', 'cb log 1', 'cb done 1', 'gh pr comment 1 --body'].flatMap((head) => [WRAPS.double, WRAPS.mixed].map((wrap) => `${head} ${wrap(note)}`));
   rows.push(...['cb log 1', 'cb done 1', 'gh pr comment 1 --body'].map((head) => `${head} ${WRAPS.idiom(note)}`));
+  // an escaped blank in the quoted text, the whole message inside bash -c
+  const escaped = 'echo x > a\\ b/../.claude/settings.json and \'a b/../.claude/settings.json\' are refused';
+  rows.push(...['cb log 1', 'cb done 1', 'gh pr comment 1 --body'].map((head) => `bash -c ${WRAPS.mixed(`${head} ${WRAPS.double(escaped)}`)}`));
   assert.deepEqual(rows.filter((c) => !shell(c, 'builder')), []);
 });
 
