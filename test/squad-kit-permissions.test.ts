@@ -180,7 +180,9 @@ const SECRETS = ['.env', '.env.local', '.env.*.local', '.env.production', '.env.
   '.aws/credentials', '.kube/config', '.docker/config.json', '*.jks', '*.keystore', '*.tfvars', '.htpasswd',
   'service-account*.json', '.claude/.credentials.json',
   // #3222 S6: the worker keys
-  '.claude-board/keys/**'];
+  '.claude-board/keys/**',
+  // #4964: Pi's folder, whole: its key files have any name
+  '.pi/agent/**', '.claude-board/pi-agent/**'];
 test('every role denies reading secret files anywhere, and keeps .env.example readable', () => {
   for (const r of ROLES) {
     const { deny } = load(r).permissions;

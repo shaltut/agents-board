@@ -31,6 +31,7 @@ import { usageCmd } from './usage.ts';
 import { cardBlock, resumeText } from './resume-text.ts';
 import { help, unknownHelp, unknownCommand, COMMANDS, flagsOf, backWhy, reaskHint, flat, namesCommand } from './help.ts';
 import { doctorCmd } from './doctor.ts';
+import { worktreeCmd } from './worktree.ts';
 import { startedAs } from './started-as.ts';
 import { needAddress, updateCheck } from './update.ts';
 import { askSchema, install, rollback } from './update-install.ts';
@@ -51,6 +52,7 @@ const OPTIONS = {
   sha: { type: 'string' }, card: { type: 'string' }, wait: { type: 'boolean' }, tail: { type: 'string' }, once: { type: 'boolean' },
   repo: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
   ended: { type: 'boolean' }, mine: { type: 'boolean' },
+  unused: { type: 'boolean' },
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
 } as const;
 
@@ -104,11 +106,11 @@ let sql: any = direct;
 // stale worker and while the database is down (cb update reads the board's schema once, directly, before installing)
 // The manual (cb, cb help) too: it is compiled in, so it never asks who this pane is (#4755)
 const manual = cmd === undefined || cmd === 'help';
-const offline = manual || cmd === 'doctor' || cmd === 'update' || cmd === 'faults' || cmd === 'key';
+const offline = manual || cmd === 'doctor' || cmd === 'update' || cmd === 'faults' || cmd === 'key' || cmd === 'worktree';
 // #3222 S3 (page 3222 3.8): the database, or the board's worker API with this machine's key. A board address with no key
 // stops a command where it first asks the board, so cb key install, the manual and cb doctor still run.
 let target: Transport = { mode: 'db' }, noTransport: Error | null = null;
-if (!manual && !o.help && cmd !== 'faults' && cmd !== 'key') {
+if (!manual && !o.help && cmd !== 'faults' && cmd !== 'key' && cmd !== 'worktree') {
   try { target = chooseTransport('machine'); } catch (e: any) { noTransport = e; }
 }
 // the board's address in this mode: a relay must serve the same one, and errors name it
@@ -185,14 +187,24 @@ function images() {
     return { caption, data: readFileSync(path) };
   });
 }
-/** A question (or -c context) given as "-" comes from stdin: Markdown with a table or several paragraphs is easier
- *  as a heredoc than as one quoted argument. Only one of them can. */
-async function fromStdin(text: string | null | undefined, what: string): Promise<string | null | undefined> {
+/** Text given as "-" comes from stdin (UTF-8, capped at maxBytes): Markdown with a table, a multi-line note on Windows
+ *  (#5026), or several paragraphs is easier piped in than as one quoted argument. Only one of question / -c can use stdin. */
+async function fromStdin(text: string | null | undefined, what: string, maxBytes = 1024 * 1024): Promise<string | null | undefined> {
   if (text !== '-') return text;
   if (o.context === '-' && what === 'question') throw new Error('stdin holds one text: give either the question or -c as "-", not both. Put the other in quotes');
   if (process.stdin.isTTY) throw new Error(`${what} "-" reads stdin: pipe it in, e.g. cb ${cmd} ... - <<'EOF' ... EOF`);
-  let s = '';
-  for await (const chunk of process.stdin) s += chunk;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of process.stdin) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      process.stdin.destroy();
+      throw new Error(`${what} from stdin is over ${Math.round(maxBytes / 1024)} KB: shorten it or attach a link`);
+    }
+    chunks.push(buf);
+  }
+  const s = Buffer.concat(chunks, total).toString('utf8').replace(/^\uFEFF/, '');
   if (!s.trim()) throw new Error(`stdin was empty: the ${what} goes there when you give "-"`);
   return s.replace(/\s+$/, '');
 }
@@ -219,7 +231,7 @@ async function mineLines(rows: any[], who: string, indent: string) {
 }
 
 // #4593 review 100 F3: a card's tags, a for:<agent> label in plain words ("for a Codex seat"), never the raw tag
-const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', agy: 'agy' };
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'agy', pi: 'Pi' };
 function tagWords(labels: string[] | undefined): string {
   if (!labels?.length) return '';
   const agents = labels.map((l) => /^for:(.+)$/i.exec(l.trim())?.[1]?.toLowerCase()).filter((a): a is string => !!a && a in AGENT_NAMES).sort();
@@ -308,21 +320,21 @@ function claudeInbox(): boolean {
 }
 
 /** Is this seat's relay running? Same lock file as cli/relay.ts LOCK (or a pre-Stage B relay's). null = it cannot run here. */
-function relayOn(): boolean | null {
+function relayOn(agent?: string | null): boolean | null {
   if (!pane) return null;
   for (const k of relayKeys())
     try {
       const pid = Number(readFileSync(join(tmpdir(), `cb-relay-${k}.pid`), 'utf8'));
       if (pid > 0) { process.kill(pid, 0); return true; }
     } catch {}
-  if ((process.env.CB_AGENT || 'claude') === 'claude' && !claudeInbox()) return null;
+  if ((process.env.CB_AGENT || agent || 'claude') === 'claude' && !claudeInbox()) return null;
   return false;
 }
 
 /** cb start: where this session stands and the one thing to run next. Read-only. --json (#4513): who, project, relay, and the text. */
 async function start(): Promise<{ out: string; json: unknown }> {
   const [row] = pane ? await call('session_binding', { machine: machine(), pane }) : [];
-  const relay = relayOn();
+  const relay = relayOn(row?.agent);
   const projects = async () => (await call('start_projects')) // #4559: only projects that get work
     .map((p: any) => `    ${p.slug.padEnd(16)} ${p.next} next, ${p.doing} in progress, ${p.live} sessions live`).join('\n') || '    (none yet: cb help project)';
   const via = o.as ? '--as' : process.env.CB_ACTOR ? '$CB_ACTOR' : row?.project ? 'bound to this pane' : 'not bound'; // the relay's own row (before cb iam) has no project
@@ -409,6 +421,7 @@ async function released(id: string) {
 /** cb mem <add|rule|find|list|show|supersede|retire>: shared memory. Confirming is Ahmed's, on the Memory page. */
 async function mem(): Promise<{ out?: string; json?: unknown }> {
   const [sub, ...a] = args;
+  if (o.unused && sub !== 'list') throw new Error('--unused goes with cb mem list [project] --unused');
   const after = (m: any, verb: string) => {
     const head = m.status === 'active'
       ? `M${m.id} ${m.kind} ${verb}${m.authority === 'ahmed' ? '' : ` (team, not Ahmed${m.review_after ? `; review ${String(m.review_after).slice(0, 10)}` : ''})`}: ${m.title}`
@@ -420,9 +433,10 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
     if (sub === 'add') {
       if (!a.length) throw new Error('usage: cb mem add [project|global] "<title>" -k fact|gotcha|rule|runbook [-b "<body>"]. Details: cb help mem');
       if (!o.kind) throw new Error('say what it is: -k fact (system state), gotcha (a trap), rule (standing practice: Ahmed confirms), runbook (a procedure). Details: cb help mem');
-      const project = a.length > 1 ? a[0] : sessionProject;
+      const project = o.project ?? (a.length > 1 ? a[0] : sessionProject);
       if (!project) throw new Error('name the project (or global): cb mem add <project> "<title>" -k <kind>, or bind this pane first with cb iam <name> <project>');
-      const m: any = await call('mem_add', { project, title: a.length > 1 ? a.slice(1).join(' ') : a[0], kind: o.kind, body: o.body ?? '',
+      const title = (o.project || a.length < 2 ? a : a.slice(1)).join(' ');
+      const m: any = await call('mem_add', { project, title, kind: o.kind, body: o.body ?? '',
         task_id: o.task ?? null, review: o.review ?? null, links: links(), machine: o.machine ?? null,
         tags: o.labels ? o.labels.split(',') : [], actor, propose: o.propose ?? false });
       return { out: after(m, 'added'), json: m };
@@ -446,8 +460,12 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
         : { out: `nothing about "${q}" in ${scope} or any other project${oldHint}`, json: [] };
     }
     if (sub === 'list') {
-      const rows: any = await call('mem_list', { project: a[0] ?? sessionProject ?? null, kind: o.kind ?? null, include_old: !!o.all });
-      return { out: rows.map(memLine).join('\n') || 'no memory here yet: cb mem add <project> "<title>" -k fact', json: rows };
+      if (o.project && a[0]) throw new Error('give the project once: cb mem list <project>, or cb mem list --project <project>');
+      const rows: any = await call('mem_list', { project: o.project ?? a[0] ?? sessionProject ?? null, kind: o.kind ?? null, include_old: !!o.all,
+        ...(o.unused ? { unused_first: true } : {}) });
+      const lines = rows.map((m: any) => memLine(m) + (!o.unused ? '' : m.last_used_at
+        ? ` · used ${m.used_count} time(s), last ${String(m.last_used_at).slice(0, 10)}` : ' · never used'));
+      return { out: lines.join('\n') || 'no memory here yet: cb mem add <project> "<title>" -k fact', json: rows };
     }
     if (sub === 'show') {
       if (!a.length) throw new Error('usage: cb mem show M<id>');
@@ -634,10 +652,11 @@ async function run(): Promise<unknown> {
     case 'sessions': {
       const rows: any = await call('sessions_overview', { project: args[0] ?? sessionProject ?? null });
       const idle = (r: any) => (r.last ? (Date.now() - +new Date(r.last.at)) / 60000 : Infinity);
-      const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable);
+      const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable || r.stuck);
       const out = open.map((r: any) => {
         const head = `${r.actor}${r.role ? ` (${r.role})` : ''} ${r.live ? 'relay live' : 'no relay'}${r.pane ? ` · ${r.pane}` : ''} · idle ${dur(idle(r))}` +
           ` · ${r.queued} queued · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
+          (r.stuck ? `  ⚠ stuck (${r.stuck})` : '') +
           (!r.live && r.doing.length && idle(r) > 60 ? '  ⚠ holds work, gone quiet' : '');
         const drift = modelDrift(r); // #4786
         const u = r.unreachable; // #4860
@@ -687,7 +706,7 @@ async function run(): Promise<unknown> {
         await call('seat_effort', { machine: machine(), pane, effort: o.effort }).catch((e: any) => { if (e.code !== '42883') throw e; });
       }
       const [b] = await call('session_binding', { machine: machine(), pane });
-      const pack = b?.project ? packText(await call('mem_pack', { project: b.project, machine: machine() })) : '';
+      const pack = b?.project ? packText(await call('mem_pack', { project: b.project, machine: machine(), area: b.area, role: b.role })) : '';
       const goals = b?.project ? goalsText(await call('goals_list', { project: b.project }) as any[]) : '';
       return { json: { actor: p, machine: machine(), pane, project: b?.project ?? null, role: b?.role ?? null, area: b?.area ?? null },
         out: `this pane (${pane}@${machine()}) is ${p}${b?.role ? ` as ${b.role}${b.area ? ` (area ${b.area})` : ''}` : ''}${b?.project ? `, working on ${b.project}` : ' (no project: add one, cb iam <name> <project>)'}${pack ? `\n\n${pack}` : ''}${goals ? `\n\n${goals}` : ''}${b?.role ? `\n\nYour role: cb role ${b.role}` : ''}` };
@@ -813,7 +832,7 @@ async function run(): Promise<unknown> {
 
 ${body}`, json: pg };
     }
-    case 'log':
+    case 'log': {
       need(2, 'log <task id> "<what happened>"   e.g. cb log 130 "B64 graded 27/32"');
       // `cb log 130 "..."` means task #130 (sessions kept typing it), not a project named "130"
       if (/^#?\d+$/.test(args[0]) && !o.task) {
@@ -823,8 +842,10 @@ ${body}`, json: pg };
         args[0] = project;
       }
       await guard(o.task);
-      return call('log', { project: args[0], summary: args.slice(1).join(' '), task_id: o.task ?? null, actor })
+      const summary = await fromStdin(args.slice(1).join(' '), 'note', 64 * 1024);
+      return call('log', { project: args[0], summary, task_id: o.task ?? null, actor })
         .then((ev) => ({ out: 'logged', json: { id: Number(ev), task: o.task == null ? null : Number(String(o.task).replace('#', '')) } }));
+    }
     case 'next': {
       const project = args[0] ?? sessionProject;
       if (!project) throw new Error('no project: say which (cb next iris) or bind this session once (cb iam <name> <project>)');
@@ -913,7 +934,9 @@ ${body}`, json: pg };
     case 'usage': return usageCmd(sql, o.all ? null : args[0] ?? sessionProject ?? null, o.since); // #4349
     case 'faults': return faultsCmd({ since: o.since }); // #4535: this machine's fault log; never the board
     case 'key': return keyCmd(args); // #3222 S3: this machine's board key; never the database
+    case 'worktree': return worktreeCmd(args, { force: !!o.force }); // #5007: remove a registered linked worktree; never the board
     case 'keys': { // #3222 S3: the board's worker keys; no worker key may list them, so this needs the database
+      if (args.length) throw new Error('cb keys takes no arguments (to install or check this machine\'s key, run: cb key install <kind> or cb key check). Run: cb help keys');
       const rows: any[] = await call('keys_list');
       const ago = (t: string) => `${dur((Date.now() - +new Date(t)) / 60000)} ago`;
       const out = rows.map((k) => [
@@ -943,6 +966,7 @@ ${body}`, json: pg };
     case 'doctor':
       return doctorCmd({ root: o.root, manifest: o.manifest });
     case 'update': {
+      if (o.check && o.rollback) throw new Error('give one of --check or --rollback, not both: nothing was changed. Run: cb update --check, or cb update --rollback');
       // the copy's path as cb was started (a link after the first install), not the real folder of the version in use
       const root = o.root ?? resolve(dirname(startedAs(process.argv[1], import.meta.filename)), '..');
       if (o.rollback) { const r = rollback({ root, force: !!o.force }); return { out: r.lines.join('\n'), json: r.json }; }
@@ -1141,7 +1165,11 @@ ${body}`, json: pg };
     case 'brief': {
       const b: any = await call('brief', { project: args[0] ?? sessionProject, tag: o.tag ?? null, ...(o.type ? { type: o.type } : {}) });
       // the same pack cb iam prints, with this machine's own entries (cb.brief can't know the machine)
-      if (b.memory && (args[0] ?? sessionProject)) b.memory = await call('mem_pack', { project: args[0] ?? sessionProject, machine: machine() });
+      if (b.memory && (args[0] ?? sessionProject)) {
+        // The bridge hello carries only actor/project, so read the full binding for area/role.
+        const [binding] = pane ? await call('session_binding', { machine: machine(), pane }) : [];
+        b.memory = await call('mem_pack', { project: args[0] ?? sessionProject, machine: machine(), area: binding?.area ?? null, role: binding?.role ?? null });
+      }
       if (o.json) return { json: b };
       printBrief(b);
       return {};

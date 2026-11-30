@@ -26,12 +26,13 @@ test('parseModels reads each CLI\'s list and nothing else', () => {
   assert.deepEqual(parseModels('codex', CODEX), [{ id: 'gpt-6.1-sol', efforts: ['low', 'ultra'] }, { id: 'gpt-6-luna' }], 'a hidden model is not offered');
   assert.deepEqual(parseModels('agy', AGY), [{ id: 'gemini-4-neon-high' }, { id: 'claude-opus-5-5-high' }]);
   assert.deepEqual(parseModels('opencode', OPENCODE), [{ id: 'opencode/big-pickle' }, { id: 'anthropic/claude-opus-5-5' }]);
+  assert.deepEqual(parseModels('opencode2', OPENCODE), [{ id: 'opencode/big-pickle' }, { id: 'anthropic/claude-opus-5-5' }]);
   assert.throws(() => parseModels('codex', 'error: unrecognized subcommand'), /codex debug models did not print its JSON list/);
   assert.deepEqual(parseModels('agy', 'Error: please sign in\n'), [], 'a message is not a model');
 });
 
 test('the list commands are fixed words: each one only lists', () => {
-  assert.deepEqual(LIST_ARGS, { codex: ['debug', 'models'], opencode: ['models'], agy: ['models'] });
+  assert.deepEqual(LIST_ARGS, { codex: ['debug', 'models'], opencode: ['models'], opencode2: ['models'], agy: ['models'], pi: ['--list-models'] });
 });
 
 // a fake CLI on PATH (a .cmd on Windows) that runs a node script: it prints its arguments and more than the probe's 256 KB
@@ -58,11 +59,26 @@ test('the lister says why a list could not be read', (t) => {
   const dir = fakeCli(t, 'agy', `console.error('please sign in'); process.exit(3);`);
   const list = makeLister({ timeoutMs: 20_000, env: { ...process.env, PATH: dir } });
   assert.match(list('agy').error ?? '', /exit 3/);
+  assert.match(list('agy').err ?? '', /please sign in/, '#4856: what it printed is kept, to name a sign-out');
   assert.deepEqual(list('opencode'), { path: null });
 });
 
-const fake = (table: Partial<Record<string, { out?: string; error?: string }>>): Lister =>
+const fake = (table: Partial<Record<string, { out?: string; err?: string; error?: string }>>): Lister =>
   (agent) => (table[agent] ? { path: `/bin/${agent}`, ...table[agent] } : { path: null });
+
+test('#4856: agy asking to sign in is named as that, however it exits and whichever stream says it', async () => {
+  const words = 'Please sign in to view available models\n';
+  for (const agy of [{ out: words }, { out: '', err: words }, { error: 'exit 1', out: words }, { error: 'exit 1', err: words }]) {
+    const r = await reportModels({ machine: 'pc', save: async () => ({}), list: fake({ agy }) });
+    assert.match(r.join('\n'), /agy: list not read \(agy is not signed in in this session\): the board keeps the last one\. [^\n]*ssh[^\n]*herdr pane/, JSON.stringify(agy));
+    assert.doesNotMatch(r.join('\n'), /view available models/, 'what the CLI printed is not repeated');
+  }
+  // a list that was read is sent, whatever else it said; the words from another agent are not read as agy's
+  const read = await reportModels({ machine: 'pc', save: async () => ({ agy: 2 }), list: fake({ agy: { out: AGY, err: words } }) });
+  assert.match(read.join('\n'), /agy: 2 models sent for pc/);
+  const other = await reportModels({ machine: 'pc', save: async () => ({}), list: fake({ opencode: { out: words } }) });
+  assert.match(other.join('\n'), /opencode: list not read \(no model names in what `opencode models` printed\)/);
+});
 
 test('reportModels sends the lists it could read, and says what it left out', async () => {
   const calls: any[] = [];
@@ -72,7 +88,9 @@ test('reportModels sends the lists it could read, and says what it left out', as
   assert.deepEqual(r, [
     'codex: 2 models sent for pc',
     'opencode: not installed here',
+    'opencode2: not installed here',
     'agy: list not read (exit 3): the board keeps the last one. Run `agy models` here to see why',
+    'pi: not installed here',
   ]);
 });
 
@@ -89,13 +107,15 @@ test('machine_models_set keeps only names of the agent\'s own shape and efforts 
     codex: [{ id: 'gpt-6.1-sol', efforts: ['ultra', 'low', 'banana'] }, { id: 'gpt-6.1-sol' }, { id: 'Not A Model' }, { id: 'opus' }, 'x', { efforts: ['low'] }, { id: 'gpt-6-luna', efforts: 'low' }],
     opencode: [{ id: 'anthropic/claude-opus-5-5', efforts: ['high'] }, { id: 'no-provider' }],
     agy: [{ id: '$(x)' }],
+    pi: [{ id: 'anthropic/claude-sonnet-4-5', efforts: ['high', 'ultra'] }, { id: 'fake/m1', efforts: ['off'] }, { id: 'no-provider' }],
   };
   const [{ r }] = await sql`select cb.machine_models_set('PC', ${sql.json(lists)}, 'B1@pc') as r`;
-  assert.deepEqual(r, { codex: 2, opencode: 1, agy: 0 });
+  assert.deepEqual(r, { codex: 2, opencode: 1, agy: 0, pi: 2 });
   const [{ o }] = await sql`select cb.squad_options() as o`;
   assert.deepEqual(Object.keys(o.machine_models), ['pc']);
   assert.deepEqual(o.machine_models.pc.codex.models, [{ id: 'gpt-6.1-sol', efforts: ['low', 'ultra'] }, { id: 'gpt-6-luna' }], 'the CLI\'s order, each once, efforts in the board\'s order');
   assert.deepEqual(o.machine_models.pc.opencode.models, [{ id: 'anthropic/claude-opus-5-5' }]);
+  assert.deepEqual(o.machine_models.pc.pi.models, [{ id: 'anthropic/claude-sonnet-4-5', efforts: ['high'] }, { id: 'fake/m1', efforts: ['off'] }]);
   assert.ok(o.machine_models.pc.codex.at);
   assert.ok(!('agy' in o.machine_models.pc), 'a list with no usable name is not saved');
   // a later report replaces that agent's list and leaves the others; one with nothing usable keeps the last
@@ -112,7 +132,7 @@ test('machine_models_set refuses a bad report by name', async () => {
   await assert.rejects(set('my pc', one), /machine must be a machine name .*--machine/);
   await assert.rejects(set('pc', {}), /no model list given/);
   await assert.rejects(set('pc', [1]), /no model list given/);
-  await assert.rejects(set('pc', { claude: [] }), /a model list is for codex, opencode or agy \(got claude\)/);
+  await assert.rejects(set('pc', { claude: [] }), /a model list is for codex, opencode, opencode2, agy or pi \(got claude\)/);
   await assert.rejects(set('pc', { codex: 'gpt-7' }), /codex models must be a list of at most 500/);
   await assert.rejects(set('pc', { codex: Array.from({ length: 501 }, (_, i) => ({ id: `m-${i}` })) }), /at most 500/);
   await assert.rejects(set('pc', one, ' '), /actor is required/);

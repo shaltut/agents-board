@@ -34,7 +34,7 @@ test('several for: labels mean any of them; an actor with no session counts as c
 
 test('a for: label naming no agent is refused where labels are saved; a card already holding one still saves', async () => {
   const sql = await db();
-  await assert.rejects(add(sql, 'typo', ['for:codx']), /for:codx.*claude, codex, opencode, agy/);
+  await assert.rejects(add(sql, 'typo', ['for:codx']), /for:codx.*claude, codex, opencode, opencode2, agy, pi/);
   const id = await add(sql, 'ok', ['for:codex']);
   await assert.rejects(sql`select cb.task_tag(${String(id)}, ${sql.json(['For:Gemini'])})`, /for:gemini/);
   await assert.rejects(sql`select cb.task_update(${String(id)}, ${sql.json({ labels: ['for:'] })})`, /for:/);
@@ -50,6 +50,9 @@ test('cb next with nothing to claim names the cards it skipped for another agent
   const id = await add(sql, 'codex only', ['for:codex', 'for:agy']);
   const r = runCb(['next', 'demo'], { CB_ACTOR: 'C1@pc' });
   assert.equal(r.out, `nothing to claim (skipped #${id}: waiting for an agy or Codex seat)`, r.err);
+  const id2 = await add(sql, 'pi only', ['for:pi']);
+  const r2 = runCb(['next', 'demo'], { CB_ACTOR: 'C1@pc' });
+  assert.match(r2.out, new RegExp(`#${id2}: waiting for a Pi seat`), r2.err);
 });
 
 // ---- PR 100 review (C:/w/pr-review-100-night.md) ----

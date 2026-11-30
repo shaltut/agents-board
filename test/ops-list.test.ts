@@ -19,6 +19,8 @@ const CALL_FILES = ['cli/cb.ts', 'cli/relay.ts', 'cli/relay-refusal.ts', 'cli/jo
   'cli/stage-words.ts', 'cli/tick.ts', 'hooks/session-start.mjs', 'hooks/usage-stop.mjs'];
 const CALLED = [...new Set([
   ...CALL_FILES.flatMap((f) => named(read(f), /(?<![\w.])call\(/g)),
+  // #4942: the relay's mark() is call() behind its ownership fence for pushes and their bookkeeping
+  ...named(read('cli/relay.ts'), /(?<![\w.])mark\(/g),
   ...named(read('cli/squad-up.ts'), /\bcallFn\(/g),
   ...named(read('cli/squad-trust.ts'), /\bcallFn\(/g),
   // the runner's three files name theirs through board(), which is call() on the runner's own connection
@@ -58,6 +60,20 @@ test('only the relay\'s two delivery writes are bound by the seat they name, and
   const flagged = (flag: 'toOwnSeat' | 'relayActor') => Object.keys(OPS).filter((fn) => OPS[fn]![flag]).sort();
   assert.deepEqual(flagged('toOwnSeat'), ['answer_delivered', 'ask_delivered']);
   assert.deepEqual(flagged('relayActor'), ['answer_delivered']);
+});
+
+// #4958: the supervisor's key opens exactly what the supervisor calls, no more
+test('a supervisor key is served exactly what the supervisor calls', () => {
+  const called = [...new Set(['cli/supervise.ts', 'cli/lease.ts'].flatMap((f) => named(read(f), /(?<![\w.])call\(/g)))].sort();
+  assert.ok(called.length >= 13, `found only ${called.length} names`);
+  assert.deepEqual(Object.keys(OPS).filter((fn) => OPS[fn]!.kinds.includes('supervisor')).sort(), called);
+});
+
+// a write's actor is who is writing, except in these two, where it names the session acted on: a new one is a decision
+test('only the supervisor\'s two writes about another session take any actor, and only its key calls them', () => {
+  const flagged = Object.keys(OPS).filter((fn) => OPS[fn]!.actorTarget).sort();
+  assert.deepEqual(flagged, ['seat_switch', 'supervise_mark']);
+  for (const fn of flagged) assert.deepEqual(OPS[fn]!.kinds, ['supervisor'], fn);
 });
 
 test('OPS holds nothing cb does not call', () => {

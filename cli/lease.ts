@@ -2,9 +2,18 @@
 // (cb.leases), taken for 180 s and renewed by its token, so it needs no database session of its own and works the same
 // over an API. Renewed on its own timer, on a thread of its own, apart from the tick.
 import { Worker } from 'node:worker_threads';
-import { call } from './board.ts';
+import { connect } from '../server/db.ts';
+import { apiBoard, call } from './board.ts';
 import { DeadlineError, withDeadline } from './deadline.ts';
 import type { Runner } from './squad-up.ts';
+import { chooseTransport, type Transport } from './transport.ts';
+
+/** A maker of the supervisor's board connections, as every worker reaches the board (cli/transport.ts): the worker API
+ *  with this machine's supervisor key, or the database. app is cb-supervisor/<version>: it names a database connection,
+ *  and the API is told the version. */
+export const supervisorBoard = (via: Transport, app: string) => (): any =>
+  via.mode === 'db' ? connect(undefined, { app, max: 1 })
+    : apiBoard({ url: via.url, keyFile: via.keyFile, code: app.slice(app.indexOf('/') + 1), kind: 'supervisor' });
 
 export const RENEW_MS = 30_000;
 // how long after the last renewal the lease is still counted on: the board gives 180 s, less room for a late answer
@@ -42,12 +51,18 @@ export function supervisorLease(o: { connect: () => any; holder: string; clock?:
     async keep() {
       if (givenBack) throw new Error('the supervisor lease was given back: this supervisor is stopping');
       const asked = clock(); // from before the question: the board's 180 s starts no earlier
-      if (token) {
-        if (!await ask((s) => call('lease_renew', { name: 'supervisor', token }, s))) return "the supervisor lease is no longer this supervisor's: another took it";
-      } else {
-        const r = await ask((s) => call('lease_take', { name: 'supervisor', holder: o.holder }, s));
-        if (!r.token) return `another supervisor is running: ${r.holder} holds the lease, for ${r.left_s} s more unless it renews it`;
-        token = r.token;
+      try {
+        if (token) {
+          if (!await ask((s) => call('lease_renew', { name: 'supervisor', token }, s))) return "the supervisor lease is no longer this supervisor's: another took it";
+        } else {
+          const r = await ask((s) => call('lease_take', { name: 'supervisor', holder: o.holder }, s));
+          if (!r.token) return `another supervisor is running: ${r.holder} holds the lease, for ${r.left_s} s more unless it renews it`;
+          token = r.token;
+        }
+      } catch (e: any) {
+        // #4969: the board refused the supervisor key (401): end like a lost lease instead of retrying every 30 s
+        if (e?.code === 'CB_KEY_REFUSED') return msg(e);
+        throw e;
       }
       sureFrom = asked;
       return null;
@@ -96,11 +111,12 @@ export function keepAlive(lease: Lease, o: { every?: number; silent?: () => bool
  *  thread speaks (beat(), which gets through even from a thread about to be held): after silentMs with no word it stops,
  *  until the next one. What the thread reports is acted on when the main thread is free again. A thread that fails or
  *  ends is a lease nobody renews: abort, then lost. After stop() nothing is reported. */
-export function keepAliveApart(token: string, o: { app: string; every?: number; silentMs: number; sureMs?: number; abort: () => void; lost: (why: string) => void; say: (line: string) => void }) {
+export function keepAliveApart(token: string, o: { app: string; via?: Transport; every?: number; silentMs: number; sureMs?: number; abort: () => void; lost: (why: string) => void; say: (line: string) => void }) {
+  const via = o.via ?? chooseTransport('supervisor'); // here, so that no key fails the caller, not the thread
   const shared = new BigInt64Array(new SharedArrayBuffer(2 * BigInt64Array.BYTES_PER_ELEMENT));
   Atomics.store(shared, UNTIL, BigInt(Date.now() + (o.sureMs ?? SURE_MS))); // the lease was taken just now
   const thread = new Worker(new URL('./lease-worker.ts', import.meta.url),
-    { workerData: { token, app: o.app, every: o.every, silentMs: o.silentMs, sureMs: o.sureMs, shared } });
+    { workerData: { token, app: o.app, via, every: o.every, silentMs: o.silentMs, sureMs: o.sureMs, shared } }); // via names the key's file, never the key
   let over = false;
   const gone = (why: string) => { if (over) return; over = true; o.abort(); o.lost(why); };
   thread.on('message', ([what, line]: [string, string]) => {

@@ -860,7 +860,7 @@ test('seatSpec resolves per-seat overrides and non-Claude prompt includes --agen
 // agent's native files (the repo's AGENTS.md, CLAUDE.md...), never board text: the board's text reaches a seat through
 // its first prompt, cb role <role> (prompts/roles/_common.md + the role file), which points at cb help bug.
 test('every agent kind is told how to report an issue: its first prompt runs cb role, whose shared text points at cb help bug', () => {
-  const models: Record<string, string> = { claude: 'sonnet', codex: 'gpt-6.1-sol', opencode: 'anthropic/claude-opus-5-5', agy: 'gemini-4-neon-xhigh' };
+  const models: Record<string, string> = { claude: 'sonnet', codex: 'gpt-6.1-sol', opencode: 'anthropic/claude-opus-5-5', opencode2: 'anthropic/claude-opus-5-5', agy: 'gemini-4-neon-xhigh', pi: 'anthropic/claude-sonnet-4-5' };
   for (const agent of AGENT_KINDS) {
     const s: any = { ...squad, roles: { ...squad.roles, builder: { count: 1, model: models[agent], machine: 'macbook', agent } } };
     const l = launchFor('demo', s, wantList('demo', s).find((w) => w.role === 'builder')!);
@@ -951,6 +951,27 @@ test('squad up --dry-run (#4585): four builders, one per agent, plan four launch
       ['GIT_EDITOR', 'GIT_SEQUENCE_EDITOR', 'EDITOR', 'VISUAL', 'PAGER', 'GIT_PAGER', 'GH_PAGER', 'MANPAGER', 'GH_PROMPT_DISABLED', 'GIT_TERMINAL_PROMPT', 'CB_ROLE', 'CB_AGENT', 'CB_MCP_GATE_OK', 'CB_OPENCODE_PORT', 'OPENCODE_DISABLE_CLAUDE_CODE_PROMPT', 'OPENCODE_DISABLE_AUTOUPDATE'], { args: [port] }]);
     // the port is the seat's own, stable across restarts, in range
     assert.ok(Number(port) >= 41000 && Number(port) <= 48999, port);
+  } finally { delete process.env.CB_MCP_GATE_OK; }
+});
+
+test('squad up --dry-run (#4817): an opencode2 seat gets CB_OPENCODE_PORT, herdr kind opencode, and MCP gate', async () => {
+  const sq: any = {
+    machines: { pc: { herdr: null, repo: 'C:/work/demo', board: 'C:/work/board' } },
+    roles: { lead: { count: 1, model: 'opus', machine: 'pc' }, reviewer: { count: 1, agent: 'opencode2', model: 'anthropic/claude-opus-5-5', machine: 'pc' } },
+    areas: [],
+  };
+  const up = () => squadUp('demo', true, async (fn: string) => (fn === 'squad_get' ? sq : []), fake((c) => (c.args[1] === 'get' ? GONE : undefined)).run);
+  const shut = (await up()).split('\n');
+  assert.ok(shut.includes('start demo-R1@pc (reviewer, opencode2/anthropic/claude-opus-5-5) on pc'));
+  assert.ok(shut.some((l) => l.startsWith('  would fail: agent "opencode2" cannot start a seat with MCP off for one run')));
+  process.env.CB_MCP_GATE_OK = 'opencode2';
+  try {
+    const l = launchFor('demo', sq, wantList('demo', sq).find((w) => w.name === 'demo-R1@pc')!);
+    const port = String(opencodePort('demo-R1@pc'));
+    assert.equal(l.env.CB_OPENCODE_PORT, port);
+    assert.match(l.prompt, /--agent opencode2, then cb role reviewer, then cb next$/);
+    const s = launchSpec(l).spec;
+    assert.deepEqual([s.kind, s.args, s.prestart], ['opencode', ['C:/work/demo', '--port', port, '--model', 'anthropic/claude-opus-5-5'], { args: [] }]);
   } finally { delete process.env.CB_MCP_GATE_OK; }
 });
 

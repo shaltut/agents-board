@@ -13,6 +13,7 @@
     "build": "pnpm -C web build",
     "seed": "node db/seed.ts",
     "test": "node --test --test-concurrency=1 --test-skip-pattern=long-load test/*.test.ts",
+    "render": "node test/render-board.ts",
     "release-manifest": "node cli/release.ts"
   },
   "dependencies": {
@@ -22,6 +23,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "playwright-core": "1.65.1",
     "typescript": "^7.0.2"
   },
   "volta": {

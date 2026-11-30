@@ -92,11 +92,11 @@ test('cb help iam documents --agent; cb help squad documents agent, seats and fa
   const iam = cb(['help', 'iam']);
   assert.equal(iam.code, 0, iam.err);
   assert.match(iam.out, /^cb iam <name> \[project\] .*\[--agent <agent>\]/);
-  assert.match(iam.out, /--agent is .*claude \(the default\), codex, opencode or agy/);
+  assert.match(iam.out, /--agent is .*claude \(the default\), codex, opencode, agy or pi/);
   assert.match(iam.out, /\$CB_AGENT/);
   const squad = cb(['help', 'squad']).out;
   for (const k of ['"agent"', '"fallback"', '"seats"', 'CB_ROLE', 'CB_AGENT']) assert.ok(squad.includes(k), k);
-  assert.match(squad, /"agent" \(claude, the default; codex, opencode or agy start only where CB_MCP_GATE_OK names them\)/);
+  assert.match(squad, /"agent" \(claude, the default; pi starts with MCP off per run; codex, opencode or agy start only where CB_MCP_GATE_OK names them\)/);
   assert.match(squad, /--dry-run only prints the plan, with a would fail line under a seat this machine could not start/);
 });
 
@@ -214,7 +214,10 @@ test('a guessed command gets a did-you-mean hint before the command list', async
   await db();
   const guesses: Record<string, RegExp> = {
     inbox: /cb pending/, whoami: /cb start.*cb iam/, list: /cb brief.*cb mine/, status: /cb brief.*cb mine/, find: /cb search/,
-    q: /cb ask.*cb pending/, question: /cb ask.*cb pending/, claim: /cb next/, projects: /cb start/, card: /cb show/,
+    q: /cb ask.*cb pending/, question: /cb ask.*cb pending/, questions: /cb ask.*cb pending/, claim: /cb next/, take: /cb next/,
+    projects: /cb start/, card: /cb show/, tasks: /cb brief.*cb mine/, cards: /cb brief.*cb mine/,
+    cancel: /cb move .*cancelled.*cb job cancel.*cb withdraw/, who: /cb sessions.*cb start/,
+    history: /cb show .*--all.*cb session/, runners: /cb jobs/,
   };
   for (const [guess, want] of Object.entries(guesses)) {
     const r = cb([guess]);
@@ -305,6 +308,38 @@ test('cb help and cb help json say which results exit 1 or 3 on stdout', () => {
 
 test('cb help relay covers every agent, how its relay starts, and the held routine notices', () => {
   const page = help('relay')!;
-  for (const w of ['Claude Code', 'codex', 'opencode', 'agy', '--agent', 'prestart', 'CB_MCP_GATE_OK', '10 minutes'])
+  for (const w of ['Claude Code', 'codex', 'opencode', 'agy', 'pi', '--agent', 'prestart', 'CB_MCP_GATE_OK', '10 minutes'])
     assert.ok(page.includes(w), w);
+});
+
+// #660 pass (c16f65b..main): json docs, agent-neutral wording, start relay check for non-Claude seats, update/keys refusals
+test('cb help json documents key install board and squad primary; help text is agent-neutral (#660)', () => {
+  const json = help('json')!;
+  assert.match(json, /key install\s+\{kind, path, board\}/);
+  assert.match(json, /squad primary\s+\{project, seat, ended\}/);
+  assert.match(OVERVIEW_TEXT, /Never use an interactive ask-user tool \(AskUserQuestion, etc\.\)/);
+  assert.match(help('rules')!, /Never use an interactive ask-user tool \(AskUserQuestion, etc\.\)/);
+  assert.match(help('project')!, /Orchestrator: a coding-agent session/);
+  assert.match(help('ask')!, /interactive ask-user tool/);
+});
+
+test('cb start treats a bound non-Claude seat without CB_AGENT as relay OFF, not Claude-inbox unavailable (#660)', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('iris')`;
+  await sql`select cb.iam('test', ${P}, 'W1@test', 'iris', 'builder', null, 'sonnet', null, 'pi')`;
+  const r = cb(['start'], { CB_ACTOR: '', HERDR_PANE_ID: P, CB_AGENT: '' });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Relay +OFF/);
+  assert.match(r.out, /cb relay/);
+});
+
+test('cb update refuses --check with --rollback; cb keys refuses extra arguments and points to cb key (#660)', () => {
+  const u = cb(['update', '--check', '--rollback']);
+  assert.equal(u.code, 1, u.out);
+  assert.match(u.err, /--check.*--rollback.*nothing was changed.*cb update --check/);
+  for (const args of [['keys', 'check'], ['keys', 'install', 'machine']]) {
+    const k = cb(args);
+    assert.equal(k.code, 1, k.out);
+    assert.match(k.err, /cb keys takes no arguments.*cb key install.*cb key check/);
+  }
 });

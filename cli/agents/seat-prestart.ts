@@ -16,17 +16,20 @@
 // off (70-M4); agy needs the seat folder trusted,
 // since agy loads workspace hooks only after trust. Codex's hook trust is not checked: its launch passes
 // --dangerously-bypass-hook-trust, so the installed hook always runs. Names only ever appear in a reason, never a value.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { codexHooksFeature, duplicateJsonKey, hookPath, readCodexToml, words } from '../../kit/guard/install.mjs';
 import { HANDLED_TOOLS } from '../../kit/guard/shim-codex.mjs';
 import { ASK_TOOLS, EDIT_TOOLS, READ_TOOLS, SHELL_TOOLS } from '../../kit/guard/shim-agy.mjs';
+import { findOnPath, runCli, type SpawnSyncFn } from '../agent-flags.ts';
 import { isClaudeOnly } from './env.ts';
 import { readOpencodeEndpoint, writeOpencodeEndpoint } from './opencode.ts';
+import { opencode2FilesRefusal, opencode2SeatConfigRoot } from './opencode2.ts';
+import { PI_VERSION } from './pi.ts';
 
 const read = (f: string) => { try { return readFileSync(f, 'utf8'); } catch { return null; } };
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -119,6 +122,8 @@ function agyHookRefusal(cwd: string, home: string, platform: NodeJS.Platform): s
   return ok ? null : 'no enabled PreToolUse hook in the seat folder\'s .agents/hooks.json with a catch-all matcher whose command is node running this board\'s kit/guard/shim-agy.mjs (the same bytes, with its core.mjs): install or reinstall the guard';
 }
 
+const OPENCODE_SHIM_RE = /["'\x60]([^"'\x60\r\n]*shim-opencode\.mjs)["'\x60]/g;
+
 /** The OpenCode plugin is the board's cb-guard.js: it registers tool.execute.before and shell.env (#4892: it empties the
  *  server password in the seat's shells, so an older plugin is refused), and runs this board's shim-opencode.mjs
  *  (a quoted absolute path in its source; the same bytes as kit/guard's, with its core.mjs, review 70-M2). Files in the plugins folder load without a config entry. */
@@ -126,10 +131,234 @@ function opencodePluginRefusal(env: NodeJS.ProcessEnv, home: string, platform: N
   const src = read(join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'plugins', 'cb-guard.js'));
   if (src === null) return 'no cb-guard plugin in the OpenCode plugins folder: install the guard first';
   const win = platform === 'win32';
-  const shims = [...src.matchAll(/["'`]([^"'`\r\n]*shim-opencode\.mjs)["'`]/g)].map((m) => hookPath(m[1]!, win, home) as string);
+  const shims = [...src.matchAll(OPENCODE_SHIM_RE)].map((m) => hookPath(m[1]!, win, home) as string);
   const hooked = /tool\.execute\.before/.test(src) && /["']shell\.env["']\s*:/.test(src);
   const ok = hooked && shims.some((f) => isAbs(f) && isFile(f) && sameAsKitGuard(f, 'shim-opencode.mjs'));
   return ok ? null : 'the OpenCode cb-guard plugin does not register tool.execute.before and shell.env with this board\'s kit/guard/shim-opencode.mjs (the same bytes, with its core.mjs): reinstall the guard';
+}
+
+/** The OpenCode 2.x plugin is the board's cb-guard-v2.js: it registers execute.before on tool.hook, writes its launch
+ *  proof marker (CB_GUARD_MARKER / CB_GUARD_NONCE), and runs this board's shim-opencode.mjs (same bytes as kit/guard's,
+ *  with its core.mjs). Also checks the seat's OpenCode config and plugin folders before any 2.x server starts (#4817). */
+function opencode2PluginRefusal(env: NodeJS.ProcessEnv, cwd: string, home: string, machine: string, pane: string, platform: NodeJS.Platform): string | null {
+  const src = read(join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'plugins', 'cb-guard-v2.js'));
+  if (src === null) return 'no cb-guard-v2 plugin in the OpenCode plugins folder: install the guard first';
+  const win = platform === 'win32';
+  const shims = [...src.matchAll(OPENCODE_SHIM_RE)].map((m) => hookPath(m[1]!, win, home) as string);
+  const hooked = /tool\.hook\s*\(\s*["']execute\.before["']/.test(src) && /CB_GUARD_MARKER/.test(src) && /CB_GUARD_NONCE/.test(src);
+  const ok = hooked && shims.some((f) => isAbs(f) && isFile(f) && sameAsKitGuard(f, 'shim-opencode.mjs'));
+  if (!ok) return 'the OpenCode 2.x cb-guard-v2 plugin does not register execute.before with proof and this board\'s kit/guard/shim-opencode.mjs (the same bytes, with its core.mjs): reinstall the guard';
+  // The seat runs on a board-made per-seat XDG_CONFIG_HOME (PR 263), so owner global cli.json/plugins never load in it
+  const seatHomeEnv = { ...env, HOME: home, USERPROFILE: home };
+  const seatCfgRoot = opencode2SeatConfigRoot(seatHomeEnv, machine, pane, win);
+  return opencode2FilesRefusal(cwd, { ...seatHomeEnv, XDG_CONFIG_HOME: seatCfgRoot }, undefined, platform);
+}
+
+function readJsonStringAt(src: string, pos: number): { value: string; end: number } | null {
+  if (src[pos] !== '"') return null;
+  for (let i = pos + 1; i < src.length; i++) {
+    const ch = src[i]!;
+    if (ch === '\\') { i++; continue; }
+    if (ch === '"') {
+      try {
+        const v = JSON.parse(src.slice(pos, i + 1));
+        return typeof v === 'string' ? { value: v, end: i + 1 } : null;
+      } catch { return null; }
+    }
+  }
+  return null;
+}
+
+/** Verifies that `src` is byte for byte `tpl` with `"__CB_NODE__"` and `"__CB_SHIM__"` replaced by JSON string literals. */
+function matchPiExtension(tpl: string, src: string): { nodes: string[]; shims: string[] } | null {
+  const marks: { pos: number; len: number; kind: 'node' | 'shim' }[] = [];
+  for (const [m, kind] of [['"__CB_NODE__"', 'node'], ['"__CB_SHIM__"', 'shim']] as const) {
+    let at = tpl.indexOf(m);
+    while (at >= 0) { marks.push({ pos: at, len: m.length, kind }); at = tpl.indexOf(m, at + m.length); }
+  }
+  marks.sort((a, b) => a.pos - b.pos);
+  const nodes: string[] = [], shims: string[] = [];
+  let tPos = 0, sPos = 0;
+  for (const m of marks) {
+    const staticPart = tpl.slice(tPos, m.pos);
+    if (!src.startsWith(staticPart, sPos)) return null;
+    sPos += staticPart.length;
+    const lit = readJsonStringAt(src, sPos);
+    if (!lit) return null;
+    if (m.kind === 'node') nodes.push(lit.value); else shims.push(lit.value);
+    sPos = lit.end;
+    tPos = m.pos + m.len;
+  }
+  if (src.slice(sPos) !== tpl.slice(tPos)) return null;
+  return nodes.length > 0 && shims.length > 0 ? { nodes, shims } : null;
+}
+
+type PiVersionProbe = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => { ok: true; version: string } | { ok: false; error: string };
+function defaultPiVersion(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): { ok: true; version: string } | { ok: false; error: string } {
+  const file = findOnPath('pi', env, platform);
+  if (!file) return { ok: false, error: 'not found on PATH' };
+  const [r] = runCli(file, ['--version'], 10_000, { ...env, PI_OFFLINE: '1' }, spawnSync as unknown as SpawnSyncFn);
+  if (r!.error) return { ok: false, error: r!.error };
+  if (r!.status !== 0) return { ok: false, error: `exit ${r!.status}` };
+  const version = `${r!.out}\n${r!.err}`.split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? '';
+  return version ? { ok: true, version } : { ok: false, error: 'printed no version' };
+}
+
+/** Exact project-local .pi entries that Pi 1.7.0 treats as requiring trust (dist/core/trust-manager.js:8-17). */
+export const PI_PROJECT_FILES = [
+  'settings.json',
+  'mcp.json',
+  'extensions',
+  'skills',
+  'prompts',
+  'themes',
+  'SYSTEM.md',
+  'APPEND_SYSTEM.md',
+] as const;
+const PI_PROJECT_FILES_LOWER = new Set(PI_PROJECT_FILES.map((n) => n.toLowerCase()));
+
+type LstatFn = (p: string) => { isSymbolicLink(): boolean };
+type StatFn = (p: string) => unknown;
+type ReaddirFn = (p: string) => string[];
+type PathProbe = { state: 'present'; isLink: boolean } | { state: 'missing' } | { state: 'error'; code: string };
+
+function probePath(p: string, lstatFn: LstatFn): PathProbe {
+  try {
+    return { state: 'present', isLink: Boolean(lstatFn(p).isSymbolicLink()) };
+  } catch (e: any) {
+    const code = e?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'missing' };
+    return { state: 'error', code: String(code || e?.message || 'stat failed') };
+  }
+}
+
+/** #4964, #5001: a Pi seat refuses to start unless this board's Pi guard (pi-extension.js, shim-pi.mjs, core.mjs) is
+ *  installed and matches byte for byte, the seat folder (and ancestors for .agents/skills, excluding trusted ~/.agents/skills)
+ *  holds no project-local Pi resource that requires trust (Pi 1.7.0 trust-manager.js:8-17,166), Pi's global settings.json
+ *  sets neither shellCommandPrefix nor shellPath, and the pinned Pi version is installed. Fail closed by name, including on
+ *  stat errors (EACCES/EPERM). */
+export function piRefusal(
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+  home: string,
+  platform: NodeJS.Platform,
+  o: { kit?: string; probeVersion?: PiVersionProbe; lstat?: LstatFn; stat?: StatFn; readdir?: ReaddirFn } = {},
+): string | null {
+  const kit = o.kit ?? KIT_GUARD;
+  const lstatFn: LstatFn = o.lstat ?? ((p) => lstatSync(p));
+  const statFn: StatFn = o.stat ?? ((p) => statSync(p));
+  const readdirFn: ReaddirFn = o.readdir ?? ((p) => readdirSync(p));
+  const tpl = read(join(kit, 'pi-extension.js'));
+  if (tpl === null || sha256(join(kit, 'shim-pi.mjs')) === null) {
+    return 'the Pi guard (kit/guard/pi-extension.js and kit/guard/shim-pi.mjs) is not in this board checkout yet: cannot start a Pi seat unguarded';
+  }
+  const installed = join(home, '.claude-board', 'guard', 'pi-extension.js');
+  const src = read(installed);
+  if (src === null) return 'no Pi guard extension at ~/.claude-board/guard/pi-extension.js: install the guard first (node kit/guard/install.mjs --agents pi)';
+  const win = platform === 'win32';
+  const matched = matchPiExtension(tpl, src);
+  if (!matched || !/tool_call/.test(src) || !/user_bash/.test(src)) {
+    return 'the installed Pi guard extension (~/.claude-board/guard/pi-extension.js) does not match this board\'s kit/guard/pi-extension.js: reinstall the guard (node kit/guard/install.mjs --agents pi)';
+  }
+  const nodesOk = matched.nodes.every((n) => {
+    const exe = hookPath(n, win, home) as string;
+    return isAbs(exe) && /^node(?:\.exe)?$/i.test(basename(exe)) && isFile(exe);
+  });
+  const shimsOk = matched.shims.every((s) => {
+    const file = hookPath(s, win, home) as string;
+    return isAbs(file) && basename(file).toLowerCase() === 'shim-pi.mjs' && isFile(file) && sameAsKitGuard(file, 'shim-pi.mjs', kit);
+  });
+  if (!nodesOk || !shimsOk) {
+    return 'the installed Pi guard extension does not run this board\'s kit/guard/shim-pi.mjs (the same bytes, with its core.mjs) through an absolute node: reinstall the guard (node kit/guard/install.mjs --agents pi)';
+  }
+  const localPi = join(cwd, '.pi');
+  const piDirProbe = probePath(localPi, lstatFn);
+  if (piDirProbe.state === 'error') {
+    return `cannot check project .pi folder (${piDirProbe.code}): fix the permissions on ${localPi} or start the seat in a clean worktree`;
+  }
+  if (piDirProbe.state === 'present') {
+    if (piDirProbe.isLink) {
+      try { statFn(localPi); } catch (e: any) {
+        return `the seat folder holds an unusable .pi link (${e?.code || 'unreadable'}): remove the broken .pi link from the seat folder or start the seat in a clean worktree`;
+      }
+    }
+    for (const name of PI_PROJECT_FILES) {
+      const p = probePath(join(localPi, name), lstatFn);
+      if (p.state === 'error') {
+        return `cannot check project-local Pi path .pi/${name} (${p.code}): fix the permissions on .pi/${name} or start the seat in a clean worktree`;
+      }
+      if (p.state === 'present') {
+        return `the seat folder holds project-local Pi files (.pi/${name}): remove .pi/${name} from the seat folder or start the seat in a clean worktree`;
+      }
+    }
+    // Catch case variants on case-sensitive filesystems (e.g. System.md, SETTINGS.JSON) too.
+    let entries: string[] = [];
+    try { entries = readdirFn(localPi); } catch (e: any) {
+      if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') {
+        return `cannot read project .pi folder (${e?.code || 'unreadable'}): fix the permissions on ${localPi} or start the seat in a clean worktree`;
+      }
+    }
+    for (const entry of entries) {
+      if (PI_PROJECT_FILES_LOWER.has(entry.toLowerCase())) {
+        return `the seat folder holds project-local Pi files (.pi/${entry}): remove .pi/${entry} from the seat folder or start the seat in a clean worktree`;
+      }
+    }
+  }
+  // Ancestor .agents/skills (Pi 1.7.0 trust-manager.js:157-176); Pi treats (HOME || homedir())/.agents/skills as trusted.
+  const piHome = env.HOME || home;
+  const userSkills = [join(piHome, '.agents', 'skills')];
+  try {
+    const realHome = realpathSync(piHome);
+    if (!samePath(realHome, piHome, platform)) userSkills.push(join(realHome, '.agents', 'skills'));
+  } catch { /* home may be synthetic in tests */ }
+  const starts = [resolve(cwd)];
+  try {
+    const realCwd = realpathSync(cwd);
+    if (!samePath(realCwd, starts[0]!, platform)) starts.push(realCwd);
+  } catch { /* cwd may be synthetic in tests */ }
+  const seen = new Set<string>();
+  for (const start of starts) {
+    let cur = start;
+    while (true) {
+      const key = platform === 'win32' ? cur.toLowerCase() : cur;
+      if (!seen.has(key)) {
+        seen.add(key);
+        const skills = join(cur, '.agents', 'skills');
+        if (!userSkills.some((u) => samePath(skills, u, platform))) {
+          const p = probePath(skills, lstatFn);
+          if (p.state === 'error') {
+            return `cannot check ${skills} (${p.code}): fix the permissions on ${skills} or start the seat elsewhere`;
+          }
+          if (p.state === 'present') {
+            return `an ancestor or seat folder holds .agents/skills (${skills}): move ${skills} or start the seat elsewhere`;
+          }
+        }
+      }
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  const piDir = env.PI_CODING_AGENT_DIR || join(home, '.pi', 'agent');
+  const settingsText = read(join(piDir, 'settings.json'));
+  if (settingsText !== null) {
+    let doc: unknown;
+    try { doc = JSON.parse(settingsText); } catch { return 'Pi settings.json is invalid JSON: fix it before starting a Pi seat'; }
+    const dup = duplicateJsonKey(settingsText);
+    if (dup !== null) return `Pi settings.json repeats the key "${dup.slice(0, 40)}" in one object: keep one`;
+    if (isObject(doc)) {
+      if (doc.shellCommandPrefix !== undefined && doc.shellCommandPrefix !== null && doc.shellCommandPrefix !== '' && doc.shellCommandPrefix !== false) {
+        return 'Pi settings.json sets shellCommandPrefix, which Pi applies after the guard judges a command: remove it before starting a Pi seat';
+      }
+      if (doc.shellPath !== undefined && doc.shellPath !== null && doc.shellPath !== '' && doc.shellPath !== false) {
+        return 'Pi settings.json sets shellPath, which changes the shell after the guard judges a command: remove it before starting a Pi seat';
+      }
+    }
+  }
+  const v = (o.probeVersion ?? defaultPiVersion)(env, platform);
+  if (!v.ok) return `pi CLI could not be checked (${v.error}): install @earendil-works/pi-coding-agent@${PI_VERSION} with --ignore-scripts`;
+  if (v.version !== PI_VERSION) return `pi CLI version is ${v.version}, expected ${PI_VERSION}: pin @earendil-works/pi-coding-agent@${PI_VERSION} before starting a Pi seat`;
+  return null;
 }
 
 /** The same folder (case-insensitive on Windows, where agy stores native paths). Exact, never a parent: whether agy's trust
@@ -164,6 +393,13 @@ export function seatRefusal(agent: string, machine: string, pane: string, env: N
     if (readOpencodeEndpoint(machine, pane)?.password !== env.OPENCODE_SERVER_PASSWORD) return 'the OpenCode endpoint file does not hold the pane\'s password';
     return opencodePluginRefusal(env, home, platform);
   }
+  if (agent === 'opencode2') {
+    if (Object.keys(env).some((k) => /^OPENCODE_(?:SERVER_)?PASSWORD$/i.test(k) && env[k])) {
+      return 'an OpenCode server password is already in the pane: only the 2.x server and TUI may hold it';
+    }
+    return opencode2PluginRefusal(env, cwd, home, machine, pane, platform);
+  }
+  if (agent === 'pi') return piRefusal(env, cwd, home, platform);
   return `no prestart rule for agent "${agent}"`;
 }
 

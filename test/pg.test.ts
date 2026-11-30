@@ -133,19 +133,63 @@ test("a PC runner job's checkout, a clone, tests on its own port", () => {
   }
 });
 
+// #4953: another parallel worktree's cluster can already hold a temp tree's hashed start port, so retry with a new path
+// on EADDRINUSE (or EACCES for a Windows excluded port range) until we bind a free start port of our own.
+async function listenOnWorktreeStart(tmp: string, candidate = (i: number) => join(tmp, `tree-${i}`), tries = 20) {
+  let last: unknown;
+  for (let i = 0; i < tries; i++) {
+    const tree = candidate(i);
+    mkdirSync(tree, { recursive: true });
+    writeFileSync(join(tree, '.git'), 'gitdir: elsewhere\n');
+    const start = testPortStart(tree);
+    try {
+      const server = await new Promise<ReturnType<typeof createServer>>((ok, fail) => {
+        const s = createServer(() => {});
+        s.once('error', fail);
+        s.listen(start, '127.0.0.1', () => { s.off('error', fail); ok(s); });
+      });
+      return { tree, start, server };
+    } catch (e: any) {
+      if (e?.code !== 'EADDRINUSE' && e?.code !== 'EACCES') throw e;
+      last = e;
+    }
+  }
+  throw last;
+}
+
+const closeServer = (s?: ReturnType<typeof createServer>) =>
+  new Promise<void>((r) => (s ? s.close(() => r()) : r()));
+
 // #4413 review: pg_isready says "no response" for a non-Postgres listener as for an empty port, so a port another
 // program held was chosen and the tests reached that program. Any accepted connection means taken.
 test('a worktree skips a port another program listens on', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'cb-pg-'));
-  const tree = join(tmp, 'tree');
-  mkdirSync(tree); writeFileSync(join(tree, '.git'), 'gitdir: elsewhere\n');
-  const start = testPortStart(tree);
-  const other = createServer(() => {});
+  let other: ReturnType<typeof createServer> | undefined;
   try {
-    await new Promise<void>((ok, fail) => { other.once('error', fail); other.listen(start, '127.0.0.1', ok); });
-    assert.notEqual(testPgPort(tree, 'win32'), start);
+    const picked = await listenOnWorktreeStart(tmp);
+    other = picked.server;
+    assert.notEqual(testPgPort(picked.tree, 'win32'), picked.start);
   } finally {
-    other.close();
+    await closeServer(other);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('listenOnWorktreeStart retries with a new worktree path when the first start port is taken', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cb-pg-'));
+  let blocker: ReturnType<typeof createServer> | undefined;
+  let picked: ReturnType<typeof createServer> | undefined;
+  try {
+    const first = await listenOnWorktreeStart(tmp);
+    blocker = first.server;
+    const second = await listenOnWorktreeStart(tmp, (i) => (i === 0 ? first.tree : join(tmp, `retry-${i}`)));
+    picked = second.server;
+    assert.notEqual(second.start, first.start);
+    assert.notEqual(testPgPort(second.tree, 'win32'), second.start);
+    await assert.rejects(listenOnWorktreeStart(tmp, () => first.tree, 2), { code: 'EADDRINUSE' });
+  } finally {
+    await closeServer(picked);
+    await closeServer(blocker);
     rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { postgres } from './helpers.ts';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { spawnSync } from 'node:child_process';
+import { freshDb, postgres, TEST_URL } from './helpers.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -385,4 +385,41 @@ test('#4806: the board names the projects the supervisor will act on', async () 
   await sql`select cb.project_state('gone', 'disabled', 'ahmed')`;
   assert.deepEqual((await sql`select cb.squad_page('off') as r`)[0].r.acts_on,
     [{ project: 'gone', winding_down: true }, { project: 'plain', winding_down: false }, { project: 'sv', winding_down: false }]);
+});
+
+test('#5008: refused log marks a seat stuck in supervise_state, sessions_overview, cb sessions and digest, never switches, and clears on restart', async () => {
+  const { sql, sup } = await setup();
+  const c1 = await card(sql, { stage: 'review', assignee: 'sv-B1@macbook' });
+  await sql`update cb.tasks set status = 'in_progress' where id = ${c1}`;
+  await sql`select cb.project_auto_backup('sv', true, 'ahmed')`;
+  const b1State = async () => (await state(sup)).sessions.find((x: any) => x.actor === 'sv-B1@macbook');
+  const b1Overview = async () => (await sql`select cb.sessions_overview('sv') as r`)[0].r.find((x: any) => x.actor === 'sv-B1@macbook');
+  const cbSessions = () => {
+    const r = spawnSync(process.execPath, ['cli/cb.ts', 'sessions', 'sv'], {
+      encoding: 'utf8', timeout: 30_000, env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '' },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+
+  assert.equal((await b1State()).refused_told, false);
+  assert.deepEqual((await b1State()).held_ids, [c1]);
+  assert.equal((await b1Overview()).stuck, null);
+  assert.doesNotMatch(cbSessions(), /stuck \(provider refusal\)/);
+
+  await sup`select cb.supervise_log('sv', 'refused', 'sv-B1@macbook', 'herdr pane w1:p9')`;
+  assert.equal((await b1State()).refused_told, true);
+  assert.equal((await b1Overview()).stuck, 'provider refusal');
+  assert.match(cbSessions(), /sv-B1@macbook[^\n]*⚠ stuck \(provider refusal\)/);
+  // a refused seat is never auto-switched (unlike a quota stop)
+  assert.equal((await sql`select cb._may_switch('sv-B1@macbook') as ok`)[0].ok, false);
+  // digest carries it
+  const d = (await sql`select cb.digest('sv', now() - interval '1 hour') as r`)[0].r;
+  assert.ok(d.includes('sv-B1@macbook stuck on a provider refusal: herdr pane w1:p9'), JSON.stringify(d));
+
+  // fresh restart clears stuck and refused_told
+  await sql`update cb.sessions set started_at = clock_timestamp() where actor = 'sv-B1@macbook'`;
+  assert.equal((await b1State()).refused_told, false);
+  assert.equal((await b1Overview()).stuck, null);
+  assert.doesNotMatch(cbSessions(), /stuck \(provider refusal\)/);
 });

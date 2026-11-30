@@ -8,14 +8,16 @@ export type Kind = 'machine' | 'runner' | 'supervisor';
 /** kinds: whose keys may call it over the worker API; none: only a caller with its own database connection.
  *  bytes: pictures travel in it, so its request may be 16 MB, not 1. machineLabel: its machine argument says what a row
  *  is about, not who is calling. toOwnSeat: it records a delivery, so its delivered_to must be a seat of the key's own
- *  machine. relayActor: its actor may also be exactly "relay", which is how a relay's own marks are signed. */
-export type Op = { setof?: true; kinds: readonly Kind[]; bytes?: true; machineLabel?: true; toOwnSeat?: true; relayActor?: true };
+ *  machine. relayActor: its actor may also be exactly "relay", which is how a relay's own marks are signed. actorTarget:
+ *  its actor argument names the session acted on, not who is writing, so the key is not held to it. */
+export type Op = { setof?: true; kinds: readonly Kind[]; bytes?: true; machineLabel?: true; toOwnSeat?: true; relayActor?: true; actorTarget?: true };
 
 const seat: readonly Kind[] = ['machine'];
 const list = (more: Omit<Op, 'kinds'> & { kinds?: readonly Kind[] }, names: string) =>
   names.trim().split(/\s+/).map((n) => [n, { kinds: seat, ...more }] as const);
 const one = {}, rows = { setof: true } as const, never = { kinds: [] };
 const runner: { kinds: readonly Kind[] } = { kinds: ['runner'] };
+const supervisor: { kinds: readonly Kind[] } = { kinds: ['supervisor'] };
 
 export const OPS: Record<string, Op> = Object.fromEntries([
   ...list(one, `
@@ -25,11 +27,13 @@ export const OPS: Record<string, Op> = Object.fromEntries([
     page_get page_set project_state_preview question_assign read_project resolve resume role_text seat_backup_clear
     seat_effort session_project_of sessions_overview squad_get squad_options squad_set stage_fail stage_pass stage_set
     start_words task_add task_block task_done task_find task_finish_line task_move task_notes_total task_project
-    task_status task_tag task_unblock task_update tell tick withdraw
-    broadcast_seen inbox_ping job_add job_cancel job_get job_hold job_log_url job_move job_retry jobs_ended jobs_list
-    refusal_targets relay_hold resume_for_pane schema_check seat_code seat_model stage_words_for usage_report
+    task_status task_tag task_unblock task_update tick withdraw
+    broadcast_seen inbox_ping job_add job_cancel job_get job_hold job_log_url job_move job_retry jobs_ended
+    refusal_targets relay_exit relay_hold resume_for_pane schema_check seat_code seat_model stage_words_for usage_report
     usage_summary work_still_open
   `),
+  // a seat's, which the supervisor calls too
+  ...list({ kinds: ['machine', 'supervisor'] }, 'jobs_list tell'),
   ...list({ bytes: true }, 'ask_post reask_post'),
   ...list({ machineLabel: true }, 'mem_add'),
   // the relay's two delivery writes (server/worker.ts bind; the SQL checks who an answer or an ask is for)
@@ -48,8 +52,8 @@ export const OPS: Record<string, Op> = Object.fromEntries([
   // argument must not be listed here (test/worker-api.test.ts checks). The two reads give counts and cancelled ids.
   ...list(runner, 'job_claim job_finish runner_beat runner_hello runner_reconcile_held runner_settings'),
   ...list({ ...runner, ...rows }, 'jobs_cancelled'),
-  // the supervisor's: not served yet either. The slice that puts the supervisor on its own key gives them its kind;
-  // tell and jobs_list, which it also calls, are a seat's today and need the supervisor's kind then too.
-  ...list(never, 'board_now lease_release lease_renew lease_take seat_switch supervise_log supervise_mark supervise_state'),
-  ...list({ ...never, ...rows }, 'sessions_live squad_history supervised_projects'),
+  // the supervisor's own (#4958); in two of its writes the actor is the session acted on
+  ...list(supervisor, 'board_now lease_release lease_renew lease_take supervise_log supervise_state'),
+  ...list({ ...supervisor, actorTarget: true }, 'seat_switch supervise_mark'),
+  ...list({ ...supervisor, ...rows }, 'sessions_live squad_history supervised_projects'),
 ]);

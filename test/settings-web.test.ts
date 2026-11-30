@@ -16,7 +16,7 @@ import { NO_ACTOR } from '../web/src/lib/api.ts';
 
 const root = join(import.meta.dirname, '..');
 const schema = readFileSync(join(root, 'db', 'schema.sql'), 'utf8');
-const opts = { agents: [{ agent: 'claude', main: true }, { agent: 'codex', main: false }, { agent: 'opencode', main: false }, { agent: 'agy', main: false }] };
+const opts = { agents: [{ agent: 'claude', main: true }, { agent: 'codex', main: false }, { agent: 'opencode', main: false }, { agent: 'opencode2', main: false }, { agent: 'agy', main: false }, { agent: 'pi', main: false }] };
 const defaults = { lead: 'opus', architect: 'opus', owner: 'sonnet', builder: 'sonnet', reviewer: 'opus', qa: 'sonnet', investigator: 'opus' };
 
 // a made-up two-machine, two-repo squad (the repo is public: no real names or paths)
@@ -175,7 +175,7 @@ test('the role text counter counts what role_text_set stores, against its 8000 c
 
 test('no stored codes on screen: role, agent and model names, the squad summary, history and seat notes', () => {
   // stored values that are not English words (lead, owner and the rest are, in lower case: "the lead", "Area owner")
-  const codes = /\b(qa|claude|codex|opencode|agy|opus|sonnet|haiku|fable|_common|null|undefined|true|false|NaN)\b|[{}"]|\b[a-z]+:\d/;
+  const codes = /\b(qa|claude|codex|opencode|opencode2|agy|opus|sonnet|haiku|fable|_common|null|undefined|true|false|NaN)\b|[{}"]|\b[a-z]+:\d/;
   for (const r of ROLES) { assert.doesNotMatch(roleLabel(r), codes, r); assert.match(roleLabel(r), /^[A-Z]/, r); assert.notEqual(roleLabel(r), r); }
   for (const r of ['_common', ...ROLES]) assert.doesNotMatch(roleTextLabel(r), codes, r);
   for (const a of opts.agents) assert.doesNotMatch(agentLabel(a.agent), codes, a.agent);
@@ -214,6 +214,9 @@ test('the form catches what squad_set refuses before it is sent', () => {
   assert.match(texts(codexMain), /Codex is not ready to run a seat yet/);
   const claudeName = squad(); claudeName.roles.builder!.fallback = [{ agent: 'codex', model: 'opus' }];
   assert.match(texts(claudeName), /Codex needs its own model name/);
+  assert.equal(agentLabel('pi'), 'Pi');
+  assert.equal(modelProblem('pi', 'anthropic/claude-sonnet-4-5'), null);
+  assert.match(modelProblem('pi', 'sonnet') ?? '', /Pi needs the provider and the model/);
   const mac = setCount(setCount(squad(), 'builder', 5, 'api'), 'reviewer', 3, 'api'); // 6 + 4 on the MacBook
   assert.match(texts(mac), /puts 10 seats on the MacBook; it takes 8/);
   const noReview = setCount(squad(), 'reviewer', 0, 'web');
@@ -233,6 +236,9 @@ test('the JS patterns match squad_set\'s POSIX ones on paths, slugs and model na
   for (const p of ['relative/path', '~/board', '/srv/my board', '/srv/a;b', '/srv/$HOME', '/srv/a|b', "/srv/it's", '/srv/(x)', '/srv/a*']) assert.equal(pathOk(p), false, p);
   assert.ok(RX.slug.test('mac-2') && !RX.slug.test('Mac') && !RX.slug.test('2mac') && !RX.slug.test('a'.repeat(33)));
   assert.ok(RX.opencode.test('anthropic/claude-opus-5-5') && !RX.opencode.test('claude-opus'));
+  assert.equal(modelProblem('opencode2', 'anthropic/claude-opus-5-5'), null);
+  assert.match(modelProblem('opencode2', 'opus') ?? '', /provider and the model/);
+  assert.equal(agentLabel('opencode2'), 'OpenCode 2');
   assert.ok(RX.codex.test('gpt-6.1-sol') && !RX.codex.test('GPT'));
   assert.ok(RX.repo.test('acme/widgets') && !RX.repo.test('acme'));
 });

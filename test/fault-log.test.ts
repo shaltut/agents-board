@@ -202,6 +202,10 @@ test('templates: the same fault with other values is one group; an outage is one
   assert.equal(tmplOf(a), a.tmpl);
   // argv: the subcommand of a fixed list only; a first value is never kept
   assert.deepEqual(argvShape(['lock', 'take', 'db'], {}).sub, 'take');
+  assert.equal(argvShape(['squad', 'primary', 'demo', 'B1@pc'], {}).sub, 'primary');
+  assert.equal(argvShape(['models', 'report'], {}).sub, 'report');
+  assert.equal(argvShape(['key', 'install', 'machine'], {}).sub, 'install');
+  assert.equal(argvShape(['key', 'check', 'runner'], {}).sub, 'check');
   assert.equal(argvShape(['show', '42'], {}).sub, null);
 });
 

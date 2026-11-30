@@ -107,6 +107,8 @@
       "Read(//**/cb-seat-*.claude.json)",
       "Read(//**/cb-relay-*.bridge)",
       "Read(//**/.claude-board/keys/**)",
+      "Read(//**/.pi/agent/**)",
+      "Read(//**/.claude-board/pi-agent/**)",
       "Read(//**/.env.ci)",
       "Read(//**/.env.uat)",
       "Read(//**/.env.sit)",
