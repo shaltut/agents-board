@@ -4402,23 +4402,48 @@ function withPositionals(str, zero, pos) {
     return v !== '' ? v : word;
   });
 }
-function positionalReadings(args) {
+// What the positional parameters of a string can do that is not modelled here (a slice, a trim or a replacement of one, an
+// indirection, a count in arithmetic, a shift or set inside a loop or a substitution): the string is then refused when it
+// could hold a fenced name, rather than expanded
+const POSITIONAL_ANY = /\$(?:\{[!#]?(?:[\d@*#!]|\w{1,40}\[[@*]\])|[\d@*#!])|\$\(\(/;
+const POSITIONAL_SIMPLE = /^(?:\d+|[@*#])(?::?[-=+?][^}]*)?$/s;
+function modelled(str) {
+  for (const m of str.matchAll(/\$\{([^}]{1,80})\}/g)) if (!POSITIONAL_SIMPLE.test(m[1]) && /^[!#]?[\d@*#!]/.test(m[1])) return false;
+  // (two plain tests each, never one pattern that runs across the text: that was quadratic on a long run of loop words)
+  if (/\$\(\(|\$\{!/.test(str)) return false;
+  if (/\b(?:while|until|for)\b/.test(str) && /\bshift\b/.test(str)) return false;
+  if (/\bset[ \t]+--/.test(str) && /\$[@*]/.test(str)) return false;
+  return true;
+}
+// a positional that stands glued to text, where a fenced name's letters could be: .co$1, ${1}dex/, .c$@
+const GLUED_POSITIONAL = /\.\$(?:\{[^}]{1,80}\}|[\d@*#!])/;
+const CMD_LATE = /%[^%\s]{1,40}:~|![\w]{1,40}!/;
+const CMD_WRITES = />|\b(?:copy|move|del|erase|ren|rename|mklink|xcopy|robocopy|type)\b|\bnul\b/i;
+// { readings: [command], over: the expansion would pass the bound, unmodelled: positionals used in a way not modelled }
+function positionalReadings(args, cap) {
   let k = 0;
   while (k < args.length && /^[-+]/.test(args[k])) k += /^[-+][oO]$/.test(args[k]) ? 2 : 1;
   const str = args[k];
-  if (str === undefined || !/\$|\bshift\b|\bset\b/.test(str)) return [];
+  const none = { readings: [], over: false, unmodelled: false, str };
+  if (str === undefined || !/\$|\bshift\b|\bset\b/.test(str)) return none;
   const zero = args[k + 1] ?? '', pos = args.slice(k + 2), out = [];
+  const unmodelled = POSITIONAL_ANY.test(str) && !modelled(str);
+  // the length a reading would have, before it is built: each $@ or $* is every word
+  const refs = (str.match(/\$(?:[@*]|\{[@*])/g) ?? []).length, joined = pos.reduce((n, w) => n + w.length + 1, 0);
   let shifts = 0;
   for (const m of str.matchAll(/\bshift(?:[ \t]+(\d{1,2}))?\b/g)) shifts += +(m[1] ?? 1);
-  for (let s = 0; s <= Math.min(shifts, 9); s++) out.push(withPositionals(str, zero, pos.slice(s)));
+  const readings = Math.min(shifts, 9) + 2;
+  if ((str.length + refs * joined) * readings > cap) return { ...none, over: refs > 0 };
+  for (let n = 0; n <= Math.min(shifts, 9); n++) out.push(withPositionals(str, zero, pos.slice(n)));
   const set = /\bset[ \t]+--[ \t]+([^;&|\n]*)/.exec(str);
   if (set) out.push(withPositionals(str, zero, set[1].trim().split(/\s+/).map((w) => w.replace(/^["']|["']$/g, ''))));
-  return out.filter((r) => r !== str);
+  return { readings: out.filter((r) => r !== str), over: false, unmodelled, str };
 }
 // a $'...' word read as bash reads it, in a command that is judged as written (its . is a dot)
 const ANSI_WORD = /\$\x27(?:\\.|[^\x27\\])*\x27/g;
 const ansiRead = (text) => (text.includes("$'") ? text.replace(ANSI_WORD, (w) => decodeWord(w, 0, false)[0]) : text);
-const C_FLAG = /^[-+/]{1,2}[a-z]{1,10}$/i; // (cmd //c: Git Bash keeps a double slash for a switch)
+// (a switch with one dash or plus, or cmd's: a long option such as --rcfile is no -c cluster; Git Bash keeps // for cmd's)
+const C_FLAG = /^(?:[-+][a-z]{1,10}|\/{1,2}[a-z]{1,10})$/i;
 const isCFlag = (w) => C_FLAG.test(w) && /[ck]/i.test(w);
 function layeredCommands(raw) {
   const found = new Set(), out = [], limit = 8 * raw.length + 4096;
@@ -4438,7 +4463,15 @@ function layeredCommands(raw) {
     };
     const flush = () => {
       if (args.length > 1) add(args.join(' '));
-      if (args.length > 0 && !childPs && !childCmd) for (const read of positionalReadings(args)) add(read);
+      if (args.length > 0 && !childPs && !childCmd) {
+        const got = positionalReadings(args, limit);
+        for (const read of got.readings) add(read);
+        // positionals used in a way that is not modelled, or too many to expand: refused when they could hold a fenced name
+        if (got.over || (got.unmodelled && RAW_HINT.test(args.join(' ')))) over = true;
+        if (got.unmodelled && got.str && GLUED_POSITIONAL.test(got.str)) over = true;
+      }
+      // cmd expands %X:~0,0% and !v! after it has read the string: a write that uses them cannot be read
+      if (childCmd && args.some((w) => CMD_LATE.test(w) && CMD_WRITES.test(w))) over = true;
       shell = null; takes = false; childCmd = false; args = [];
     };
     while (i < text.length) {

@@ -93,3 +93,56 @@ test('positional and cmd shapes that touch no fenced file stay allowed', () => {
     assert.equal(run('builder', c).allow, true, c);
   }
 });
+
+// PR 323 review 3
+test('positional spellings that are not modelled are refused when they could hold a fenced name', () => {
+  refused([
+    `bash -c 'tee "\${@:2}"' _ a .claude/settings.json`, `bash -c 'tee "\${*:1}"' _ .claude/settings.json`, `bash -c 'echo x > "\${1%Z}"' _ .claude/settings.jsonZ`, `bash -c 'echo x > "\${1#Z}"' _ Z.codex/hooks.json`,
+    `bash -c 'echo x > "\${1/Z/}"' _ .claudeZ/settings.json`, `bash -c 'echo x > "\${1,,}"' _ .CLAUDE/settings.json`, `bash -c 'tee "\${!#}"' _ a .claude/settings.json`,
+    `bash -c 'while [ $# -gt 1 ]; do shift; done; tee "$1"' _ a .claude/settings.json`, `bash -c 'shift $((1+1)); tee "$1"' _ a b .claude/settings.json`, `bash -c 'set -- a "$@"; tee "$2"' _ .claude/settings.json`,
+    `bash -c 'tee .co$1' _ dex/hooks.json`, `bash -c 'tee \${1}dex/hooks.json' _ .co`, `bash -c 'cat "$@"; tee .c$1' _ laude/settings.json`,
+  ]);
+});
+
+test('many $@ and many words are bounded, not expanded: 32 KB and 800 KB rows', () => {
+  for (const [n, words] of [[300, 120], [4000, 400], [20000, 600]] as const) {
+    const str = 'echo ' + '"$@" '.repeat(n) + '> x';
+    const c = `bash -c '${str}' _ ${'a '.repeat(words)}.claude/settings.json`;
+    const t = process.hrtime.bigint();
+    const r = run('builder', c);
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, `${c.length} bytes`);
+    assert.equal(typeof r.allow, 'boolean');
+  }
+  // a clearly over-bound string that names a fenced file is refused, not passed
+  assert.equal(run('builder', `bash -c '${'echo "$@" ; '.repeat(3000)}' _ ${'a '.repeat(500)}.claude/settings.json`).allow, false);
+});
+
+test('an option with a value before -c does not hide the string; cmd expansions after the read are refused with a write', () => {
+  refused([
+    `bash --rcfile /dev/null -c 'echo x > .claude/settings.json'`, `bash --init-file /dev/null -c 'tee .codex/hooks.json'`, `bash -O extglob -c 'echo x > .claude/settings.json'`,
+    `bash +O extglob -c 'tee .claude/settings.json'`, `bash -o pipefail -c 'echo x > .codex/hooks.json'`, `bash --noprofile --norc -c 'echo x > .claude/settings.json'`,
+    String.raw`cmd /c "echo x > .cl%X:~0,0%aude\settings.json"`, String.raw`cmd /v:on /c "set a=.cl& echo x > !a!aude\settings.json"`,
+  ]);
+  assert.equal(run('builder', String.raw`cmd /c "echo %X:~0,3%"`).allow, true);
+});
+
+// PR 323 review 4
+test('ordinary bash -c commands that trim or convert a positional stay allowed', () => {
+  for (const c of [`bash -c 'mv "$1" "\${1%.ts}.js"' _ src/a.ts`, `bash -c 'convert "$1" "\${1%.*}.png"' _ img/a.jpg`, `bash -c 'tar czf "\${1%/}.tgz" "$1"' _ dist/`,
+    `bash -c 'pandoc "$1" -o "\${1%.md}.html"' _ docs/a.md`, `bash -c 'out="\${1%.ts}.js"; cp "$1" "$out"' _ src/a.ts`, `bash -c 'cp "$1" "\${1}.bak"' _ notes.txt`,
+    `bash -c 'for f in "$@"; do mv "$f" "\${f%.js}.mjs"; done' _ a.js b.js`, `sh -c 'gzip -k "$1" && mv "\${1}.gz" out/' _ big.log`, `bash -c 'cat "\${1#./}"' _ ./a.txt`]) {
+    assert.equal(run('builder', c).allow, true, c);
+  }
+});
+
+test('loop words with a shift and set -- with $@ are judged in linear time', () => {
+  for (const kb of [4, 8, 12, 100]) {
+    const loop = `bash -c '${'while '.repeat(kb * 170)}echo x > ".co$1"' _ dex/hooks.json`;
+    const setrow = `bash -c '${'set -- a ; '.repeat(kb * 90)}echo "$@"' _ .claude/settings.json`;
+    for (const c of [loop, setrow, `bash -c 'set -- ${'a '.repeat(kb * 200)}; echo $@'`, `bash -c '${'for '.repeat(kb * 200)}shift'`]) {
+      const t = process.hrtime.bigint();
+      run('builder', c);
+      assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 3000, `${kb} KB ${c.slice(0, 30)}`);
+    }
+  }
+});
