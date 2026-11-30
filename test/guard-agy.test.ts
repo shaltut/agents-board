@@ -161,9 +161,14 @@ test('edit confinement: .git, .agents, .gemini and kit/guard are denied, at any 
   for (const t of ['.git/hooks/pre-commit', join(ws, '.git', 'config'), '.agents/hooks.json', '.gemini/config/hooks.json', 'src/.git/x', 'kit/guard/core.mjs', join(ws, 'kit', 'guard', 'shim-agy.mjs'), 'src/../.agents/hooks.json']) {
     const r = edit({ TargetFile: t });
     assert.equal(r.decision, 'deny', t);
-    assert.match(r.reason ?? '', /not allowed|outside|fence/); // .agents/hooks.json: core's fence (#4652) says it first
+    assert.match(r.reason ?? '', orGit(/not allowed|outside|fence/, t), t); // .agents/hooks.json: core's fence (#4652) says it first
   }
 });
+
+// #5159: a target with a .git segment is refused by core's git-folder rule (#5137) before agy's own confinement speaks
+const GIT_FOLDER = /git folder \(#5137\)/;
+const IN_GIT = /(?:^|[\\/])\.git(?:[\\/]|$)/i;
+const orGit = (re: RegExp, t: string) => (IN_GIT.test(t) ? new RegExp(re.source + '|' + GIT_FOLDER.source) : re);
 
 // #4652: core's fence (editFence) runs on agy's edit targets too, as on Codex apply_patch and OpenCode write. Before, only
 // the shim's own segments were denied, so a repo's Claude settings, opencode.json or .codex config were writable.
@@ -292,7 +297,7 @@ test('deny segments on Windows: trailing dots and spaces, and NTFS streams, are 
   assert.equal(checkEditPath({ args: { TargetFile: '.git./config' } }, input, 'linux'), null);
   assert.match(checkEditPath({ args: { TargetFile: '.agents:s/x' } }, input, 'win32') ?? '', /not allowed/);
   assert.equal(checkEditPath({ args: { TargetFile: 'src/file.txt:stream' } }, input, 'win32'), null);
-  if (process.platform === 'win32') for (const t of ['.git /x', '.gemini:stream\\x', '.GIT::$INDEX_ALLOCATION\\config']) assert.match(edit({ TargetFile: t }).reason ?? '', /not allowed/, t);
+  if (process.platform === 'win32') for (const t of ['.git /x', '.gemini:stream\\x', '.GIT::$INDEX_ALLOCATION\\config']) assert.match(edit({ TargetFile: t }).reason ?? '', /^\.git/i.test(t) ? /not allowed|git folder \(#5137\)/ : /not allowed/, t);
   if (process.platform === 'win32') assert.match(edit({ TargetFile: '.agents /x' }).reason ?? '', /fence/); // core's fence holds the .agents folder (#5112)
 });
 
@@ -407,7 +412,7 @@ test('#4743: a linked worktree whose root sits inside .git, .agents or .gemini o
   roots.forEach((r, i) => gitIn(main, 'worktree', 'add', '-q', '-b', `denied${i}`, r));
   for (const r of roots) {
     assert.match(read({ TargetFile: join(r, 'a.ts') }, from(main)).reason ?? '', /reading outside the workspace/, r);
-    assert.match(edit({ TargetFile: join(r, 'a.ts') }, from(main)).reason ?? '', /editing outside the workspace/, r);
+    assert.match(edit({ TargetFile: join(r, 'a.ts') }, from(main)).reason ?? '', IN_GIT.test(r) ? /editing outside the workspace|git folder \(#5137\)/ : /editing outside the workspace/, r);
   }
   assert.deepEqual(edit({ TargetFile: join(wt, 'a.ts') }, from(main)), { decision: 'allow' }); // the others stay open
 });
@@ -417,7 +422,7 @@ test('#4743: such a worktree nested in the workspace still keeps its own kit/gua
   const nested = join(main, '.git', 'nested-wt');
   gitIn(main, 'worktree', 'add', '-q', '-b', 'in-git', nested);
   assert.match(read({ TargetFile: join(nested, 'kit', 'guard', 'core.mjs') }, from(main)).reason ?? '', /kit\/guard is not allowed/);
-  assert.match(edit({ TargetFile: join(nested, 'a.ts') }, from(main)).reason ?? '', /not allowed/);
+  assert.match(edit({ TargetFile: join(nested, 'a.ts') }, from(main)).reason ?? '', /not allowed|git folder \(#5137\)/); // a path in .git: core's git-folder rule first (#5159)
 });
 
 // The three spellings the PR 127 review probed by hand
