@@ -3174,10 +3174,10 @@ const FS_CALL = String.raw`(?:writeFile|appendFile|unlink|rm|rename|copyFile|cp|
 const CODE_WRITE = new RegExp([
   String.raw`(?<!\w)os\.(?:remove|unlink|rmdir|removedirs|rename|renames|replace|truncate|chmod|chown|mkdir|makedirs|symlink|link)(?!\w)`,
   String.raw`(?<!\w)shutil\.(?:rmtree|move|copy\w{0,8})(?!\w)`,
-  String.raw`(?<!\w)open\s*\([^)]{0,300}?,\s*(?:mode\s*=\s*)?["'][rbt]{0,2}[wax+]`,
+  String.raw`(?<!\w)open\s*\([^)]{0,300}?,\s*(?:mode\s*=\s*)?[\x22\x27][rbt]{0,2}[wax+]`,
   String.raw`\.(?:write_text|write_bytes|unlink|rmdir|rmtree|touch|symlink_to|hardlink_to|rename)\s*\(`,
   String.raw`(?<!\w)${FS_CALL}Sync\s*\(`,
-  String.raw`(?:(?<!\w)fs|fs(?:\/promises)?["']\))(?:\.promises)?\.${FS_CALL}\s*\(`,
+  String.raw`(?:(?<!\w)fs|fs(?:\/promises)?[\x22\x27]\))(?:\.promises)?\.${FS_CALL}\s*\(`,
   String.raw`(?<!\w)(?:File\.(?:delete|write|rename|unlink)|FileUtils\.\w+)`,
   String.raw`(?<![.\w])unlink(?!\w)`,
 ].join('|'), 'i');
