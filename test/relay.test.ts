@@ -146,7 +146,7 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
     assert.equal(inbox.got.length, 2, 'message must not be pushed twice');
     // the job runner's messages (#3600) carry no reply hint: nobody reads replies to it. They wait for the window (#3221)
     await sql`select cb.tell(${me}, 'job #4 test at abcdef1: passed (exit 0). 1 passed', 'runner')`;
-    await new Promise((r) => setTimeout(r, 1200));
+    await waitFor(async () => (await sql`select hold_at from cb.sessions where machine = 'testbox' and pane = ${pane}`)[0]?.hold_at != null);
     assert.equal(inbox.got.length, 2, 'a job result waits');
     ({ relay } = await expireHold(sql, pane, relay, env));
     await waitFor(() => /job #4/.test(inbox.got.at(-1)?.message.content ?? ''));
@@ -285,16 +285,15 @@ test('routine notices wait up to 10 min, then one push; anything important takes
   let exited = new Promise((r) => relay.on('exit', r));
   const held = async () => (await sql`select hold_from from cb.sessions where pane = ${pane}`)[0]?.hold_from ?? null;
   const pushes = () => inbox.got.map((g) => g.message.content as string);
-  const upTo = async (ok: () => boolean, ms: number) => { for (const t = Date.now(); !ok() && Date.now() - t < ms;) await wait(50); return ok(); };
+  const upTo = async (ok: () => boolean | Promise<boolean>, ms: number) => { for (const t = Date.now(); !(await ok()) && Date.now() - t < ms;) await wait(50); return await ok(); };
   // the hold is cleared after the push has been taken (a pipe's close can lag on a loaded PC): poll, do not sample once
   const cleared = async () => { for (const t = Date.now(); Date.now() - t < 8000; await wait(100)) if (await held() === null) return true; return false; };
   try {
     await wait(1500);
     // three job results: held, not pushed; then one push at the window's end, still one line per job (Q2996)
     for (const n of [1, 2, 3]) await sql`select cb.tell(${me}, ${`job #${n} test at abcdef1: passed (exit 0).`}, 'runner')`;
-    await wait(1500);
+    assert.ok(await upTo(async () => (await held()) !== null, 5000), 'the hold is on the board');
     assert.equal(inbox.got.length, 0, `runner results must wait: ${JSON.stringify(pushes())}`);
-    assert.notEqual(await held(), null, 'the hold is on the board');
     ({ relay, exited } = await expireHold(sql, pane, relay, env));
     assert.ok(await upTo(() => inbox.got.length > 0, 8000), 'delivered when the window ends');
     await wait(800);
@@ -316,9 +315,8 @@ test('routine notices wait up to 10 min, then one push; anything important takes
     // nothing else arrives to wake it, and its 30 s poll is later
     await sql`select cb.tell(${me}, 'job #9 lint at abcdef1: passed (exit 0).', 'runner')`;
     await sql`select cb.mem_add(project => 'demo', title => 'Second look fact', kind => 'fact', actor => 'W5@pc')`;
-    await wait(1500);
+    assert.ok(await upTo(async () => (await held()) !== null, 5000), 'the hold is on the board');
     assert.equal(inbox.got.length, 2);
-    assert.notEqual(await held(), null);
     relay.kill();
     await exited;
     await sql`update cb.sessions set hold_at = now() - interval '9 minutes 48 seconds', code_sha = null where pane = ${pane}`;
@@ -645,7 +643,7 @@ test('the hold ends right after the push, before the bookkeeping; a bind to anot
   const exited = new Promise((r) => relay.on('exit', r));
   const held = async () => (await sql`select hold_from from cb.sessions where pane = ${pane}`)[0]?.hold_from ?? null;
   const pushes = () => inbox.got.map((g) => g.message.content as string);
-  const upTo = async (ok: () => boolean, ms: number) => { for (const t = Date.now(); !ok() && Date.now() - t < ms;) await wait(50); return ok(); };
+  const upTo = async (ok: () => boolean | Promise<boolean>, ms: number) => { for (const t = Date.now(); !(await ok()) && Date.now() - t < ms;) await wait(50); return await ok(); };
   try {
     await wait(1500);
     // I2: the answer's bookkeeping (cb.answer_delivered) is made slow; the hold must already be gone while it runs, so a
@@ -1179,7 +1177,7 @@ function seatEnv(pane: string | null, inbox?: string, token = 'tok'): Record<str
   if (inbox) { env.CLAUDE_CODE_MESSAGING_SOCKET = inbox; env.CLAUDE_CODE_MESSAGING_TOKEN = token; }
   return env;
 }
-const until = async (ok: () => boolean, ms: number) => { for (const t = Date.now(); !ok() && Date.now() - t < ms;) await wait(50); return ok(); };
+const until = async (ok: () => boolean | Promise<boolean>, ms: number) => { for (const t = Date.now(); !(await ok()) && Date.now() - t < ms;) await wait(50); return await ok(); };
 const exitOf = (p: ReturnType<typeof spawn>) =>
   new Promise<number | null>((r) => (p.exitCode !== null || p.signalCode !== null ? r(p.exitCode) : p.on('exit', (c) => r(c))));
 const lockHolder = (pane: string) => { try { return Number(fs.readFileSync(seatFiles(pane).lock, 'utf8')) || 0; } catch { return 0; } };
@@ -1417,9 +1415,8 @@ test('a new agent session mid-hold gets the held notices once it binds under the
     assert.ok(await until(() => fs.existsSync(f.bridge), 10_000), 'relay up');
     assert.ok(await sidIs('S1'));
     await sql`select cb.tell('W1@test', 'job #5 test at abcdef1: passed (exit 0).', 'runner')`;
-    await wait(1500);
+    assert.ok(await until(async () => (await held()) !== null, 5000), 'hold recorded');
     assert.equal(boxA.got.length, 0, 'held');
-    assert.notEqual(await held(), null);
     // a new Claude in the pane: the row starts again under the seat's own name, the hold cleared
     writeClaudeEndpoint(M, pane, { socket: second, token: 'tok2', sessionId: 'S2' });
     await boxA.close();
@@ -1433,7 +1430,7 @@ test('a new agent session mid-hold gets the held notices once it binds under the
     assert.equal(text(boxB).match(/job #5 test/g)?.length, 1, 'once');
     // again, but the next session binds under another name: dropped, and the log says how many, never what
     await sql`select cb.tell('W1@test', 'job #6 lint at abcdef1: passed (exit 0).', 'runner')`;
-    await wait(1500);
+    assert.ok(await until(async () => (await held()) !== null, 5000), 'hold recorded for job #6');
     assert.ok(!text(boxB).includes('job #6'), 'held');
     writeClaudeEndpoint(M, pane, { socket: third, token: 'tok3', sessionId: 'S3' });
     await boxB.close();
@@ -1446,7 +1443,7 @@ test('a new agent session mid-hold gets the held notices once it binds under the
     // round 3 R1, #4630: the agent dies mid-hold: the relay leaves its copy in the seat's held file for the next relay in
     // the pane, logging how many, never what
     await sql`select cb.tell('R1@test', 'job #7 lint at abcdef1: passed (exit 0).', 'runner')`;
-    await wait(1500);
+    assert.ok(await until(async () => (await held()) !== null, 5000), 'hold recorded for job #7');
     assert.ok(!text(boxC).includes('job #7'), 'held');
     await boxC.close();
     assert.ok(await until(() => /leaving: kept 1 held notices for the next relay in this pane/.test(fs.readFileSync(f.log, 'utf8')), 10_000), 'leaving logs the count');
@@ -1735,7 +1732,7 @@ test('held notices survive a relay restart: the old agent dies, its relay leaves
     assert.ok(await until(() => fs.existsSync(f.bridge), 10_000), 'relay up');
     await wait(1500);
     await sql`select cb.tell('W1@test', 'job #7 test at abcdef1: passed (exit 0).', 'runner')`;
-    await wait(1500);
+    assert.ok(await until(async () => (await sql`select hold_at from cb.sessions where machine = ${M} and pane = ${pane}`)[0]?.hold_at != null, 5000), 'hold recorded');
     assert.equal(boxA.got.length, 0, 'held');
     await boxA.close(); // the old Claude dies; its endpoint still names its socket
     assert.ok(await Promise.race([exitOf(relay).then(() => true), wait(10_000).then(() => false)]), 'the old relay left on its own');
