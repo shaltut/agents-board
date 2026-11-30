@@ -5043,45 +5043,87 @@ function substitutionEnds(text) {
   }
   return { closeParen, closeBrace };
 }
-// Where a body holds what the scan above does not model exactly (a backslash, case, #, a quote or backslash in ${ }, a body that
-// does not close, or one over 2000 characters), the closer is not hunted for: the letters before the opener (a whole word) joined
-// with the letters after ANY closer in the command are looked up in the set of command and variable names the guard fences, and
-// a name formed is refused. The set is capped at its longest name, so each opener and each closer costs a fixed amount: linear
+// What bash reads literally is not read for substitutions: single-quoted text, and a character after a backslash (also inside
+// double quotes and backticks). The same text with those characters replaced, one for one, so every position still lines up. Quotes
+// nest as bash nests them: in a double-quoted string and in a $( ) or backtick body a quote opens its own. One pass over a stack
+// A single-quoted string that a shell runs (after -c, -Command, /c, eval, -exec ...) is code, not text: it is left as it is.
+const GLUE_MASK = '\x01';
+const GLUE_CODE_FLAG = /(?:^|\s)(?:-[A-Za-z]*c|-command|--command|eval|-exec|-execdir|-ok|-okdir|\/[ck])\s*$/i;
+function maskLiteral(text) {
+  if (!/['\\]/.test(text)) return text;
+  const out = text.split(''), stack = ['c'];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i], top = stack[stack.length - 1];
+    if (top === 's' || top === 'k') {
+      if (c === "'") stack.pop();
+      else if (top === 's') out[i] = GLUE_MASK;
+      continue;
+    }
+    if (c === '\\') {
+      out[i] = GLUE_MASK;
+      if (i + 1 < text.length) out[i + 1] = GLUE_MASK;
+      i++;
+      continue;
+    }
+    if (top === 'd') {
+      if (c === '"') stack.pop();
+      else if (c === '$' && text[i + 1] === '(') {
+        stack.push('(');
+        i++;
+      } else if (c === '`') stack.push('`');
+      continue;
+    }
+    if (c === "'") stack.push(GLUE_CODE_FLAG.test(text.slice(Math.max(0, i - 24), i)) ? 'k' : 's');
+    else if (c === '"') stack.push('d');
+    else if (c === '(') stack.push('(');
+    else if (c === ')' && top === '(') stack.pop();
+    else if (c === '`') {
+      if (top === '`') stack.pop();
+      else stack.push('`');
+    }
+  }
+  return out.join('');
+}
+// Where a body holds what the scan below does not model exactly (a backslash, case, #, a here-document, a ${ } or a nested
+// substitution in a ${ }, a quote or backslash in a ${ }, a body that does not close, or one over 2000 characters), the closer is
+// not hunted for: the word before the opener, unquoted and with the pieces before any substitution taken out just before it
+// joined on, is looked up among the names the guard fences, and one that is a name or the start of one is refused (the
+// substitution may print the rest). Each opener reads at most a name's length back, so the lookup is linear
 const GLUE_NAME_WORDS = [...new Set([...FENCE_WORDS, ...ADDED_WORDS, ...PLAIN_WORDS, 'git', 'gh', 'az', 'env', 'export', 'declare', 'typeset', 'readonly',
   'local', 'unset', 'setx', 'taskkill', 'kill', 'sudo', 'bash', 'sh', 'cb_role', 'cb_agent', 'cb_opencode2_active'].map((w) => w.toLowerCase()))];
-const GLUE_BY_PREFIX = new Map();
+const GLUE_PREFIXES = new Set();
 let GLUE_MAX = 0;
 for (const name of GLUE_NAME_WORDS) {
   GLUE_MAX = Math.max(GLUE_MAX, name.length);
-  for (let k = 1; k < name.length; k++) {
-    const prefix = name.slice(0, k);
-    if (!GLUE_BY_PREFIX.has(prefix)) GLUE_BY_PREFIX.set(prefix, []);
-    GLUE_BY_PREFIX.get(prefix).push(name);
-  }
+  for (let k = 1; k <= name.length; k++) GLUE_PREFIXES.add(name.slice(0, k));
 }
-const GLUE_CLOSER_RUN = new RegExp(String.raw`[)}\x60]([\w.-]{1,${GLUE_MAX}})`, 'g');
-const GLUE_UNMODELLED_PAREN = /[\\#]|(?<![\w-])case(?![\w-])/;
+const GLUE_UNMODELLED_PAREN = /[\\#]|<<|\$\{|(?<![\w-])case(?![\w-])/;
 const GLUE_NAME_BUILT = 'a command or variable name built with a substitution the guard cannot read exactly: write the name out';
-function glueNameBuilt(text, at, runs) {
-  let from = at;
-  while (from > 0 && at - from <= GLUE_MAX && GLUE_EDGE.test(text[from - 1])) from--;
-  // the word before the opener, whole: a longer run is another word, and none is a substitution beside a gap
-  if (from === at || at - from > GLUE_MAX) return;
-  const left = text.slice(from, at).toLowerCase(), names = GLUE_BY_PREFIX.get(left);
-  if (!names) return;
-  runs.value ??= new Set(Array.from(text.matchAll(GLUE_CLOSER_RUN), (m) => m[1].toLowerCase()));
-  for (const name of names) if (runs.value.has(name.slice(left.length))) throw new Error(GLUE_NAME_BUILT);
+// the word before the opener at `at`: word characters, with quotes and backslashes taken out, across what was removed just before
+// (ranges maps the end of a removed substitution to its start)
+function glueWordBefore(text, at, ranges) {
+  let word = '', j = at;
+  for (let steps = 0; j > 0 && word.length <= GLUE_MAX && steps < 4 * GLUE_MAX; steps++) {
+    const c = text[j - 1];
+    if (GLUE_EDGE.test(c)) {
+      word = c + word;
+      j--;
+    } else if (c === '"' || c === "'" || c === '\\') j--;
+    else if (ranges.has(j)) j = ranges.get(j);
+    else break;
+  }
+  return word;
 }
 function dropGlued(text) {
   if (!/[$`]/.test(text)) return text;
-  const { closeParen, closeBrace } = substitutionEnds(text);
+  const read = maskLiteral(text), { closeParen, closeBrace } = substitutionEnds(read);
   let out = '', last = 0, removedTo = -1;
-  const runs = { value: null };
-  for (let i = 0; i < text.length;) {
-    const c = text[i], d = text[i + 1];
+  const ranges = new Map();
+  for (let i = 0; i < read.length;) {
+    const c = read[i], d = read[i + 1];
     let end = -1, exact = true;
     if (c === '`') {
-      const j = text.indexOf('`', i + 1);
+      const j = read.indexOf('`', i + 1);
       if (j > 0) end = j + 1;
       exact = j > 0 && j - i <= 2000 && !text.slice(i + 1, j).includes('\\');
     } else if (c === '$') {
@@ -5090,10 +5132,13 @@ function dropGlued(text) {
         exact = end > 0 && end - i <= 2000 && !GLUE_UNMODELLED_PAREN.test(text.slice(i + 2, end - 1));
       } else if (d === '{') {
         end = closeBrace.get(i) ?? -1;
-        exact = end > 0 && end - i <= 2000 && !/["'\\]/.test(text.slice(i + 2, end - 1));
+        exact = end > 0 && end - i <= 2000 && !/["'\\`]|\$\(/.test(text.slice(i + 2, end - 1));
       } else if (d !== undefined && GLUE_SPECIAL.test(d)) end = i + 2;
     }
-    if (!exact) glueNameBuilt(text, i, runs);
+    if (!exact) {
+      const word = glueWordBefore(text, i, ranges);
+      if (word !== '' && word.length <= GLUE_MAX && GLUE_PREFIXES.has(word.toLowerCase())) throw new Error(GLUE_NAME_BUILT);
+    }
     if (end < 0 || !exact) {
       i++;
       continue;
@@ -5111,6 +5156,7 @@ function dropGlued(text) {
       out += text.slice(last, from);
       last = to;
       removedTo = to;
+      ranges.set(to, from);
     }
     i = end;
   }
@@ -5249,15 +5295,23 @@ export function innerCommands(text) {
   // for from the same room
   const carriedInSubstitution = (code) => {
     if (!NAMES_WORDS.test(code) || !code.includes('=')) return false;
-    const { closeParen } = substitutionEnds(code);
-    // (any $(, backtick or ( within 300 characters after an =: in the value, whatever stands between them)
-    for (const m of code.matchAll(/=[^]{0,300}?(\$\(|\x60|\()/g)) {
-      const open = m.index + m[0].length - m[1].length;
-      const end = m[1] === '\x60' ? code.indexOf('\x60', open + 1) + 1 : closeParen.get(open) ?? code.length;
-      const body = code.slice(open, end > open ? end : code.length);
-      room -= body.length;
+    // every $(, ( and backtick pair after the first = (what is quoted or escaped as bash reads it is left out), with no window: its
+    // body is to its close, or to the end when it does not close
+    const eq = code.indexOf('='), read = maskLiteral(code), { closeParen } = substitutionEnds(read);
+    const spans = [];
+    for (const m of read.matchAll(/\$\(|\(/g)) if (m.index > eq) spans.push([m.index, closeParen.get(m.index) ?? code.length]);
+    for (let open = -1, i = read.indexOf('\x60'); i >= 0; i = read.indexOf('\x60', i + 1)) {
+      if (open < 0) open = i;
+      else {
+        if (open > eq) spans.push([open, i + 1]);
+        open = -1;
+      }
+      if (open >= 0 && read.indexOf('\x60', i + 1) < 0 && open > eq) spans.push([open, code.length]);
+    }
+    for (const [open, end] of spans) {
+      room -= end - open;
       if (room < 0) throw new Error(UNPLACED_WORDS);
-      if (NAMES_WORDS.test(body)) return true;
+      if (NAMES_WORDS.test(code.slice(open, end))) return true;
     }
     return false;
   };
