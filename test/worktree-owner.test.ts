@@ -7,8 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts'; // first: pins server/db.ts to TEST_URL
+import { freshDb, postgres, TEST_URL } from './helpers.ts'; // first: pins server/db.ts to TEST_URL
 import { removeWorktree } from '../cli/worktree.ts';
 import { bridgeFiles, seatKey } from '../cli/bridge.ts';
 import { claudeEndpointPath } from '../cli/agents/claude.ts';
@@ -111,10 +110,27 @@ test('#5017 unit: removeWorktree fails closed on unreadable board, refuses anoth
     /working folder of live seat B1@pc \(p1\).*pane/i,
   );
 
-  // Lead of another project cannot remove a live seat's worktree in demo
+  // Lead of another project, or a lead bound with no project, cannot remove a live seat's worktree in demo (#5063)
+  const sessionsWithNoProjLead = [
+    ...sessions,
+    { actor: 'noproj-orch@pc', machine: 'pc', pane: 'p8', project: null, role: 'lead', lead: true, cwd: repo, live: true },
+  ];
   await assert.rejects(
-    async () => await removeWorktree(wt, { cwd: repo, force: true, machine: 'pc', callerPane: 'p9', readSessions: async () => sessions }),
+    async () => await removeWorktree(wt, { cwd: repo, force: true, machine: 'pc', callerPane: 'p9', readSessions: async () => sessionsWithNoProjLead }),
     /working folder of live seat B1@pc \(p1\)/i,
+  );
+  await assert.rejects(
+    async () => await removeWorktree(wt, { cwd: repo, force: true, machine: 'pc', callerPane: 'p8', readSessions: async () => sessionsWithNoProjLead }),
+    /working folder of live seat B1@pc \(p1\)/i,
+  );
+  // A project lead cannot remove an unbound-project live seat's worktree either
+  const unboundOwner = [
+    { actor: 'unbound@pc', machine: 'pc', pane: 'p7', project: null, role: 'builder', lead: false, cwd: wt, live: true },
+    { actor: 'orch@pc', machine: 'pc', pane: 'p0', project: 'demo', role: 'lead', lead: true, cwd: repo, live: true },
+  ];
+  await assert.rejects(
+    async () => await removeWorktree(wt, { cwd: repo, force: true, machine: 'pc', callerPane: 'p0', readSessions: async () => unboundOwner }),
+    /working folder of live seat unbound@pc \(p7\)/i,
   );
 
   // Sibling prefix (wt-owned-other) does NOT block wt-owned
@@ -275,6 +291,56 @@ test('#5017 e2e (Postgres + Worker API): cb.seat_cwd enforces calling seat actor
   assert.equal(textOut.status, 0, textOut.stderr);
   assert.equal(existsSync(wtNotice), false);
   assert.match(textOut.stdout, /2 live seats.*no recorded working folder.*not checked/i);
+});
+
+test('#5063: pane takeover clears stale cwd in cb.iam and cb.inbox, and a lead bound with no project cannot bypass another project\'s seat', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.ensure_project('other')`;
+  const { repo, addWorktree } = makeRepo();
+  const wtTakeover = addWorktree('wt-5063-takeover');
+  const wtSid = addWorktree('wt-5063-sid');
+  const wtLead = addWorktree('wt-5063-lead');
+
+  // 1. cb.iam: new actor taking over a pane clears the previous seat's cwd (never inherited)
+  await sql`select cb.iam('pc', 'p-to', 'B1@pc', 'demo', 'builder')`;
+  await sql`select cb.seat_cwd('pc', 'p-to', ${wtTakeover}, 'B1@pc')`;
+  // Same actor re-binding in the same project keeps cwd
+  await sql`select cb.iam('pc', 'p-to', 'B1@pc', 'demo', 'builder')`;
+  const [sameRebind] = await sql`select cwd from cb.sessions where machine = 'pc' and pane = 'p-to'`;
+  assert.equal(sameRebind!.cwd, wtTakeover, 'same actor + same project rebind keeps cwd');
+  // Another actor taking over the pane clears cwd
+  await sql`select cb.iam('pc', 'p-to', 'B2@pc', 'demo', 'builder')`;
+  const [actorTakeover] = await sql`select actor, cwd from cb.sessions where machine = 'pc' and pane = 'p-to'`;
+  assert.equal(actorTakeover!.actor, 'B2@pc');
+  assert.equal(actorTakeover!.cwd, null, 'new actor taking over pane must clear stale cwd');
+  // Same actor moving to another project (e.g. from the dashboard) keeps cwd so its worktree stays protected
+  await sql`select cb.seat_cwd('pc', 'p-to', ${wtTakeover}, 'B2@pc')`;
+  await sql`select cb.iam('pc', 'p-to', 'B2@pc', 'other', 'builder')`;
+  const [projSwitch] = await sql`select project, cwd from cb.sessions where machine = 'pc' and pane = 'p-to'`;
+  assert.equal(projSwitch!.project, 'other');
+  assert.equal(projSwitch!.cwd, wtTakeover, 'same actor moving to another project must keep cwd');
+
+  // 2. cb.inbox: new agent session_id on a reused pane clears stale cwd; same session_id keeps it
+  await sql`select cb.iam('pc', 'p-sid', 'B1@pc', 'demo', 'builder')`;
+  await sql`select cb.seat_cwd('pc', 'p-sid', ${wtSid}, 'B1@pc')`;
+  await sql`select cb.inbox('pc', 'p-sid', 0, 'sid-1')`;
+  const [sameSid] = await sql`select cwd from cb.sessions where machine = 'pc' and pane = 'p-sid'`;
+  assert.equal(sameSid!.cwd, wtSid, 'initial/same session_id in cb.inbox keeps cwd');
+  await sql`select cb.inbox('pc', 'p-sid', 0, 'sid-2')`;
+  const [newSid] = await sql`select actor, project, cwd from cb.sessions where machine = 'pc' and pane = 'p-sid'`;
+  assert.equal(newSid!.project, null);
+  assert.equal(newSid!.cwd, null, 'new session_id taking over pane in cb.inbox must clear stale cwd');
+
+  // 3. CLI E2E: a lead bound with no project cannot remove a live seat's worktree in demo
+  const iamOwner = runCb(['iam', 'B1@pc', 'demo', '--role', 'builder'], wtLead, { HERDR_PANE_ID: 'p-own' });
+  assert.equal(iamOwner.status, 0, iamOwner.stderr);
+  const iamNoProjLead = runCb(['iam', 'noproj-orch@pc', '--role', 'lead'], repo, { HERDR_PANE_ID: 'p-npl' });
+  assert.equal(iamNoProjLead.status, 0, iamNoProjLead.stderr);
+  const deny = runCb(['worktree', 'remove', '--force', wtLead], repo, { HERDR_PANE_ID: 'p-npl' });
+  assert.notEqual(deny.status, 0, 'lead bound with no project must be refused for demo worktree');
+  assert.match(deny.stderr, /working folder of live seat B1@pc \(p-own\)/i);
+  assert.equal(existsSync(wtLead), true);
 });
 
 test('#5017 concurrency: cb.seat_cwd refuses an old actor waiting behind a concurrent pane rebind without overwriting the new actor\'s cwd', async () => {

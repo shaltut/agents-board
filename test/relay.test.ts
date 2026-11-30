@@ -6,9 +6,8 @@ import { spawn as spawnChild, spawnSync, type SpawnOptions } from 'node:child_pr
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import postgres from 'postgres';
 // first of ours: it names the test database before anything imports server code (#4942)
-import { freshDb, onProject, stranger, TEST_URL } from './helpers.ts';
+import { freshDb, onProject, postgres, stranger, TEST_URL } from './helpers.ts';
 import { bridgeFiles, openBridge, seatKey } from '../cli/bridge.ts';
 import { call } from '../cli/board.ts';
 import { claudeEndpointPath, readClaudeEndpoint, relaunchEnv, writeClaudeEndpoint } from '../cli/agents/claude.ts';

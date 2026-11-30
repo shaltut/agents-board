@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { onProject, TEST_URL } from './helpers.ts';
 import { freshDb, runCb } from './cb-run.ts';
 import { bridgeFiles, seatKey } from '../cli/bridge.ts';

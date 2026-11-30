@@ -245,7 +245,7 @@ test('members keep the guest page: their own questions and tasks, nothing board-
 });
 
 // A connection that is a session (no cb-web), for the SQL guards.
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { TEST_URL } from './helpers.ts';
 function postgresAs(_actor: string) {
   const s = postgres(TEST_URL, { onnotice: () => {} });
