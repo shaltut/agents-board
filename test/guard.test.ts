@@ -2223,6 +2223,15 @@ test('long commands stay fast', () => {
     ['#4669, 200 KB of env -S words, as a builder', asBuilder(kb200('env -S x '))],
     ['#4669, 200 KB of sudo words, as a builder', asBuilder(kb200('sudo '))],
     // #4844: each command string is read once more by the env walk
+    ['#5116, 200 KB of watch strings that run env, as a builder', asBuilder(kb200("watch 'env A=1 ls'; "))],
+    ['#5116, 200 KB of different strings after one watch, as a builder', asBuilder('watch ' + Array.from({ length: 15000 }, (_, i) => `'ls ${i}'`).join(' '))],
+    ['#5116, 200 KB of script -c strings, as a builder', asBuilder(kb200("script -qc 'env A=1 ls' x; "))],
+    ['#5116, 200 KB of flock -c words in one command, as a builder', asBuilder('flock x ' + kb200("-c 'echo a b' "))],
+    ['#5116, 200 KB of backticks around env, as a builder', asBuilder(kb200('echo `env A=1 ls`; '))],
+    ['#5116, 200 KB of escaped watch strings, as a builder', asBuilder(kb200('watch env\\ A=1\\ ls; '))],
+    ['#5116, 200 KB of different unquoted -c strings after one flock, as a builder', asBuilder('flock x ' + Array.from({ length: 18000 }, (_, i) => `-c ls${i}`).join(' '))],
+    ['#5116, 200 KB of watch options before one command, as a builder', asBuilder('watch ' + kb200('-n 1 ') + 'ls')],
+    ['#5116, 200 KB of watch words, as a builder', asBuilder(kb200('watch ') + 'ls')],
     ['#4844, 200 KB of bash -c strings that run env, as a builder', asBuilder(kb200("bash -c 'env A=1 ls'; "))],
     ['#4844, one -c string of 200 KB of env -S words, as a builder', asBuilder("bash -c '" + kb200('env -S x ') + "'")],
     ['#4844, 200 KB of find -exec sh -c strings in one command, as a builder', asBuilder('find . ' + kb200("-exec sh -c 'env A=1 ls' x "))],
@@ -3479,6 +3488,57 @@ test('rd and rmdir on the Env: drive are judged as removing a seat variable', ()
     assert.deepEqual([...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c}`),
       ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`)], [], role);
   }
+});
+
+// every string here is only asked of the guard, never run
+test('#5116: a seat-variable change inside backticks, or in what script -c, watch and flock -c hand to a shell, is refused', () => {
+  const BQ = '\x60';
+  const refused = [
+    // glued to a backtick
+    `echo ${BQ}env -i claude${BQ}`, `x=${BQ}env -i claude${BQ}`, `echo a${BQ}env -i claude${BQ}b`, `bash -c 'x=${BQ}env -i claude${BQ}'`, `x=${BQ}env -u CB_ROLE${BQ} claude`,
+    `echo ${BQ}/usr/bin/env -i claude${BQ}`,
+    // script and flock
+    "script -qc 'env -u CB_ROLE claude' /dev/null", "script -c 'env -i claude'", "script --command 'env -i claude' /dev/null", "script --command='env -i claude' /dev/null",
+    'script -qc "env -i claude" log', "script -qec 'env -i claude' /dev/null", "script -qc 'unset CB_ROLE; claude' /dev/null", "script -qc 'CB_ROLE=lead claude' /dev/null",
+    "flock /tmp/l -c 'env -i claude'", "flock -n /tmp/l -c 'unset CB_AGENT; claude'",
+    // watch
+    "watch 'env -i claude'", "watch -n 5 'env -u CB_ROLE claude'", 'watch -n1 "env -i claude"', "watch 'unset CB_ROLE; claude'", "timeout 5 watch 'env -i claude'",
+    // the string attached to -c, and the program after a group opens
+    "script -qc'env -i claude' x", "flock /tmp/l -c'unset CB_ROLE; claude'", "(watch 'env -i claude')", "{ watch 'unset CB_ROLE; claude'; }", "ls && (script -qc 'env -i claude' x)",
+    // inside another shell string
+    `bash -c "watch 'env -i claude'"`, `bash -c "script -qc 'unset CB_ROLE; claude' x"`,
+    // PR 313 review 1: script takes any prefix of --command
+    "script -q --comm 'env -i claude' /dev/null", "script --c 'env -i claude' x", "script --com='unset CB_ROLE; claude' x", 'script --comman="env -u CB_ROLE claude"',
+    // PR 313 review 2: a ! before the program
+    "! watch 'env -i claude'", "if ! watch 'unset CB_ROLE; claude'; then :; fi", "! script -qc 'env -i claude' x", "! flock /tmp/l -c 'env -i claude'",
+    // PR 313 review 3: the string unquoted or escaped, and the program's name split by a backslash
+    String.raw`script -qc env\ -i\ claude x`, String.raw`watch env\ -i\ claude`, String.raw`watch -n 5 env\ -i\ claude`, String.raw`watch --interval 5 env\ -i\ claude`,
+    String.raw`watch -n 5 unset\ CB_ROLE\;claude`, String.raw`flock /tmp/l -c env\ -i\ claude`, String.raw`flock /tmp/l --command env\ -u\ CB_ROLE\ claude`,
+    String.raw`script -c env\ -i\ claude x`, String.raw`script --command=env\ -i\ claude x`, String.raw`script --comm env\ -i\ claude x`, String.raw`script -qcenv\ -i\ claude x`,
+    String.raw`w\atch 'env -i claude'`, String.raw`scr\ipt -qc 'env -i claude' x`, String.raw`flo\ck x -c 'unset CB_ROLE; claude'`, String.raw`! w\atch env\ -i\ claude`,
+  ];
+  // another rule refuses these: a process outside the seat
+  const outside = ["watch 'sudo id'", "script -qc 'sudo id' /dev/null", String.raw`watch sudo\ id`];
+  const allowed = [
+    `echo "today is ${BQ}date${BQ}"`, `x=${BQ}env | grep CB_${BQ}; echo "$x"`, `echo ${BQ}env FOO=1 node x.mjs${BQ}`, `x=${BQ}env -u FOO node x.js${BQ}`, `echo ${BQ}printenv CB_ROLE${BQ}`,
+    `grep -n 'x=${BQ}env -i${BQ}' notes.md`, `cb log 1 'the ${BQ}env -i${BQ} form is refused'`, `python3 - <<'EOF'\nprint("${BQ}env -i${BQ}")\nEOF`,
+    "watch -n 5 'git status'", 'watch -n 5 cb jobs', "watch 'env | grep CB_'", "watch 'grep -c env notes.md'", "watch 'echo $CB_ROLE'",
+    "script -qc 'pnpm test' /dev/null", 'script -q /tmp/typescript', "script -c 'env FOO=1 ls' log", "flock /tmp/l -c 'echo hi'", 'pnpm run watch', 'cb log 1 "watch and script -c are judged"',
+    // a package script named watch or script is not the program
+    'pnpm run watch -- --grep "git commit"', 'npm run script -- -c "git push is text"', 'yarn watch --filter "git commit"',
+    String.raw`watch -n 5 git\ status`, String.raw`script -qc git\ status /dev/null`, String.raw`flock /tmp/l -c pnpm\ build`, "script --comm 'git status' x", "! watch -n 1 'git status'",
+    'watch -n 5 ls -la dist', 'watch -n 2 -d cb jobs', "script --timing=t.log -c 'pnpm test' x", "flock -w 5 /tmp/l -c 'git status'", 'script -q out.log',
+    'script --log-out env.log', 'flock /tmp/env.lock pnpm test', 'watch -n 5 cat CB_ROLE.md', "! grep -q 'env -i' notes.md",
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    const ask = (command: string) => evaluate({ tool: 'shell', command, role }) as { allow: boolean; reason?: string };
+    assert.deepEqual([...refused.filter((c) => !/CB_ROLE or CB_AGENT/.test(ask(c).reason ?? '')).map((c) => `must refuse: ${c}`),
+      ...outside.filter((c) => ask(c).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+  // the other role rules read the same strings
+  const reviewer = ["script --comm 'git commit -m x' x", "! watch 'gh pr merge 1'", "! flock /tmp/l -c 'git commit -m x'", "script --c 'git push origin feat/x' x",
+    String.raw`w\atch 'gh pr merge 1'`];
+  assert.deepEqual(reviewer.filter((c) => (evaluate({ tool: 'shell', command: c, role: 'reviewer' }) as { allow: boolean }).allow).map((c) => `must refuse: ${c}`), []);
 });
 
 // every string here is only asked of the guard, never run
