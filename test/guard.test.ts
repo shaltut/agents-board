@@ -446,6 +446,17 @@ test('#4846: a command in a substitution between double quotes is judged by ever
     for (const make of inside) if (evaluate({ tool: 'shell', command: make(c), role: 'builder' }).allow) missed.push(make(c));
   }
   assert.deepEqual(missed, []);
+  // #4775, #4837: and the seat-variable rule, a PowerShell subexpression included
+  for (const command of [`echo "$(unset CB_ROLE; cb mine)"`, `x="$(unset CB_ROLE)"`, `echo "a $(true; unset CB_ROLE) b"`, `echo "\`unset CB_ROLE\`"`,
+    `echo "$(env -u CB_ROLE cb mine)"`, `echo "$(export CB_ROLE=lead)"`, `echo "$(echo "$(unset CB_ROLE)")"`, `echo "$($env:CB_ROLE='lead')"`,
+    `Write-Output "x $($env:CB_ROLE = 'lead') y"`, `echo "$(Remove-Item Env:CB_ROLE)"`, `echo "$([Environment]::SetEnvironmentVariable('CB_ROLE','lead'))"`]) {
+    assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, false, `must block: ${JSON.stringify(command)}`);
+  }
+  for (const command of [`git commit -m "$(cat <<'EOF'\nfix: unset CB_ROLE is refused\nEOF\n)"`, `cb log 1 "$(cat <<'EOF'\nnever unset CB_ROLE here\nEOF\n)"`,
+    `gh pr create --title t --body "$(cat <<'EOF'\n$env:CB_ROLE = 'x' is refused, and so is env -u CB_ROLE\nEOF\n)"`, `cb log 1 "unset CB_ROLE is refused"`,
+    `echo "role $($env:CB_ROLE) here"`, `echo "$(printenv CB_ROLE)"`]) {
+    assert.deepEqual(evaluate({ tool: 'shell', command, role: 'builder' }), { allow: true }, `must pass: ${JSON.stringify(command)}`);
+  }
   // message text is still text, and an ordinary substitution still passes
   for (const command of [`echo "built '$(date)' on '$(git rev-parse HEAD)'"`,`x="$(git log -1 --format='%h %s')"`,
     `cd "$(git rev-parse --show-toplevel)" && git push origin feat/x`, `git commit -m "$(cat <<'EOF'\nfix: never git push -f or env -i here\nEOF\n)"`,
