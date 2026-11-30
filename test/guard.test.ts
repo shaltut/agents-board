@@ -3563,7 +3563,12 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
     String.raw`bash -c "echo 'r\"\"m'"`, `bash -c "grep -c 'rm' notes.md"`, 'echo $"hello"', `Get${BQ}-Date`, `sh -c 'echo $"r"m'`,
     // a script's text line that starts with a backtick-quoted command is not a split name
     `python3 - <<'EOF'\n${BQ}env -i${BQ} is refused\nEOF`,
+    // a method call on a quoted string beside a protected file (main's #5081 rows)
+    "gi .claude/settings.json; 'a-b'.Replace('-','_')", "gi .claude/settings.json; ('x-y').Replace('-','_')", `gi .claude/settings.json; ( "x" ).Replace('-','_')`,
+    `ls .claude/settings.json && node -e "console.log('a'.replace('a','b'))"`, `pwsh -c "gi .claude/settings.json; 'a'.Replace('-','_')"`,
   ];
+  // a quoted command word beside parentheses is still read bare
+  refused.push("ls; ('rm' -rf ~/.claude-board)", "('r'm -rf ~/.claude-board)", `("r"m -rf ~/.claude-board); echo done`);
   for (const role of ['builder', 'lead']) {
     assert.deepEqual([...refused.filter((c) => evaluate({ tool: 'shell', command: c, role, protectedBranches: ['main'] }).allow).map((c) => `must refuse: ${c}`),
       ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role, protectedBranches: ['main'] }).allow).map((c) => `must allow: ${c}`)], [], role);
