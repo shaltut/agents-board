@@ -7,6 +7,8 @@ import { postgres } from './helpers.ts';
 import { TEST_URL } from './helpers.ts';
 import { freshDb, runCb } from './cb-run.ts';
 import { loadRoleTexts } from '../db/roles.ts';
+import { releasePath } from '../cli/release.ts';
+import { posix } from 'node:path';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -197,6 +199,13 @@ test('#5212: the SQL Mac cap and its refusal text agree with the shared TS const
   assert.equal(MAC_CAP, 12);
   const schema = readFileSync('db/schema.sql', 'utf8');
   assert.match(schema, new RegExp(`if mac > ${MAC_CAP} then raise exception 'macbook would run % sessions; the cap is ${MAC_CAP}'`));
+});
+
+test('#5212: the cap module used by squad up ships in a worker release', () => {
+  const source = readFileSync('cli/squad-up.ts', 'utf8');
+  const specifier = source.match(/import \{ MAC_CAP \} from '([^']+)'/)?.[1];
+  assert.ok(specifier, 'squad up imports the shared cap');
+  assert.ok(releasePath(posix.normalize(posix.join('cli', specifier))), 'the cap dependency must ship to workers');
 });
 
 test('squad_set keeps a machine workspace label (#3719)', async () => {
