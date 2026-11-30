@@ -2132,7 +2132,8 @@ function cutsGitCall(seg) {
   }
   return hit;
 }
-const FORMAT_WRITE = new RegExp(program('prettier|eslint|biome|dprint|oxlint') + String.raw`[^;&|]*[ \t](?:--write|-w|--fix|--apply)(?![\w-])`, 'i');
+// as one regex each formatter's name read the rest of the segment again: 6 s on 400 KB of them
+const FORMAT_WRITE = thenLater(/[^;&|]+/g, program('prettier|eslint|biome|dprint|oxlint'), String.raw`[ \t](?:--write|-w|--fix|--apply)(?![\w-])`);
 // sort writes only with its output option
 const SORT_OUT = thenLater(SEGMENTS, program('g?sort'), String.raw`[ \t](?:-[a-z]{0,10}o|--output|\/o(?![\w.]))`);
 const writes = (seg, printed) => FENCE_WRITER.test(seg) || (PATHED_WRITER.test(seg) && !PLAIN_READ.test(seg)) || OTHER_WRITE.test(seg) || SORT_OUT.test(seg) || RD_COMMAND.test(seg) || PLAIN_WORD_WRITER.test(seg) ||FSUTIL_WRITE.test(seg) || NET_USE.test(seg) || DOTNET_WRITE.test(seg) || FIND_ACTION.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (FENCE_INTERPRETER.test(seg) && WRITE_CALL.test(seg));

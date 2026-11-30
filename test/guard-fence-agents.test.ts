@@ -1077,7 +1077,9 @@ test('a long run of linker words, paths and redirects into substitutions is judg
   for (const c of [`x .codex ${'/bin/'.repeat(30000)}`, `x .codex ${'bin/r'.repeat(30000)}`, `x .codex ${'\\'.repeat(100000)}rm`, `fsutil ${'a '.repeat(60000)}.codex`, `${'fsutil '.repeat(20000)}.codex`,
     `.codex ${'File.'.repeat(30000)}`, `.codex ${'>$('.repeat(30000)}`, `.codex >$(${'(a)'.repeat(40000)}`, `.codex ${'>"'.repeat(40000)}`, `.codex >"${'a'.repeat(200000)}`, `.codex ${'>`'.repeat(40000)}`, `.codex >${'$(a)'.repeat(30000)}`,
     `python3 .codex ${'link '.repeat(30000)}`, `.codex ${'net '.repeat(30000)}`, `cat .codex ${'/rm '.repeat(30000)}`, `cat .codex ${'$ '.repeat(60000)}`, `${'('.repeat(100000)}cat .codex /rm`,
-    `sort .codex ${'-a '.repeat(30000)}`, `${'sort '.repeat(30000)}.codex`, `.codex ${'-out'.repeat(30000)}`, `.codex ${'export-'.repeat(30000)}`, `.codex ${'gio '.repeat(30000)}`, `.codex ${'\\rm'.repeat(30000)}`]) {
+    `sort .codex ${'-a '.repeat(30000)}`, `${'sort '.repeat(30000)}.codex`, `.codex ${'-out'.repeat(30000)}`, `.codex ${'export-'.repeat(30000)}`, `.codex ${'gio '.repeat(30000)}`, `.codex ${'\\rm'.repeat(30000)}`,
+    // a formatter's name over and over made each one read the rest of the segment for its write flag
+    `${'prettier '.repeat(45000)}.codex`, `.codex ${'/bin/eslint '.repeat(34000)}`]) {
     const t = process.hrtime.bigint();
     evaluate({ tool: 'shell', command: c, role: 'builder' });
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
