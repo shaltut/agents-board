@@ -1027,3 +1027,77 @@ test('a long run of redirects is judged in time', () => {
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
   }
 });
+
+// #5056 and #5050: find's delete action, cmd's rd and cmd switches written against the command (rd/s/q) delete like rm
+const HELD = ['.codex', '.claude', '~/.claude-board', '~/.claude-board/guard', '.pi', '~/.config/opencode', '~/.gemini', 'opencode.json', '.claude/settings.json'];
+test('every delete form is judged on a fenced path: find -delete, rd, and glued cmd switches', () => {
+  const forms: ((p: string) => string)[] = [
+    (p) => `find ${p} -delete`, (p) => `find ${p} -type f -delete`, (p) => `find ${p} -name "*.mjs" -delete`, (p) => `/usr/bin/find ${p} -delete`,
+    (p) => `gfind ${p} -delete`, (p) => `sudo find ${p} -delete`, (p) => `bash -c "find ${p} -delete"`, (p) => `find ${p} \\( -name a -o -name b \\) -delete`,
+    (p) => `find ${p} -exec true \\; -delete`, (p) => `find ${p} -exec true ';' -delete`, (p) => `find ${p} -ok true ";" -delete`, (p) => `find build ${p} -delete`,
+    (p) => `rd /s /q ${p}`, (p) => `RD /S /Q ${p}`, (p) => `rd ${p}`, (p) => `rd -Recurse -Force ${p}`, (p) => `cmd /c rd /s /q ${p}`, (p) => `& rd ${p}`,
+    (p) => `rd/s/q ${p}`, (p) => `rmdir/s/q ${p}`, (p) => `cmd /c rmdir/q/s ${p}`, (p) => `del/q ${p}`, (p) => `erase/f/q ${p}`, (p) => `del/a:h ${p}`,
+    // PR 294 review: rd counts where it is the command, however it is reached, not as an argument
+    (p) => `Get-Item x | ForEach-Object { rd ${p} }`, (p) => `(rd ${p})`, (p) => `sudo rd ${p}`, (p) => `echo y && rd ${p}`, (p) => `echo y | rd ${p}`, (p) => `pwsh -c "rd -r ${p}"`,
+    (p) => `cmd /c "rd ${p}"`, (p) => `cmd /k rd ${p}`, (p) => `if exist x rd /s /q ${p}`, (p) => `x=$(rd ${p})`, (p) => `if ($x) { y } else { RD ${p} }`, (p) => `x | xargs rd ${p}`,
+    // PR 294 re-review: as rmdir is, after = or a quote, and wherever it takes a PowerShell switch
+    (p) => `iex "rd -Recurse -Force ${p}"`, (p) => `$null = rd -r -fo ${p}`, (p) => `iex 'rd ${p}'`, (p) => `Invoke-Expression -Command "rd ${p}"`, (p) => `iex " rd '${p}'"`,
+    (p) => `$x = rd ${p}`, (p) => `$x=rd "${p}"`, (p) => `$env:X += rd ${p}`, (p) => `. rd ${p}`, (p) => `return rd -fo ${p}`, (p) => `x -then rd -LiteralPath ${p}`,
+    (p) => `y z rd -Path ${p}`, (p) => `y z rd -rec ${p}`, (p) => `y z rd -Confirm:$false ${p}`, (p) => `y z RD -ea 0 ${p}`,
+    // third pass: the name in quotes, straight or curly, after PowerShell's call or dot operator
+    (p) => `& "rd" -r -fo ${p}`, (p) => `& 'rd' -Recurse -Force ${p}`, (p) => `&"rd" -r ${p}`, (p) => `. 'rd' -r ${p}`, (p) => `."rd" -r ${p}`, (p) => `& “rd” -r -fo ${p}`, (p) => `&‘rd’ ${p}`,
+    (p) => `. “rd” ${p}`, (p) => `& "rd" ${p}`, (p) => `(& 'rd' ${p})`, (p) => `if ($x) { . 'rd' ${p} }`, (p) => `pwsh -c ". 'rd' -r ${p}"`, (p) => `pwsh -c "& 'rd' ${p}"`, (p) => `$x = . "rd" -r ${p}`,
+  ];
+  const inside = ['cd ~/.claude && find . -delete', 'cd ~/.claude && find -delete', 'cd ~/.claude && find . -exec true \\; -delete', 'cd .codex && rd /s /q x', 'cd ~/.claude-board/guard; rd/s/q x',
+    // the second reading never replaces the first: a path ending in a backslash still ends its own command
+    'echo find -exec; cd .codex\\; Set-Content a.txt x'];
+  const allowed = [
+    'find .codex -name "*.toml"', 'find ~/.claude-board -type f', 'find .claude -newer a.txt -print', 'find . -name "*.tmp" -delete', 'find build -delete',
+    'grep -rn -- "-delete" .codex/config.toml', 'cat docs/3rd.md .codex/config.toml', 'cat .codex/rd.md', 'rd /s /q build', 'rd/s/q dist', 'del/q out.txt',
+    'grep -n rd .codex/config.toml', 'grep -rn "rd" .claude/settings.json', 'ls .codex rd', 'echo rd .codex',
+    'grep -n "rd " .codex/config.toml', 'grep -n \'rd\' .claude/settings.json', 'grep -rn "x=rd" .codex/config.toml', 'FOO=rd cat .codex/config.toml', 'rg "rd |x" .codex/config.toml',
+    'ls rd-notes .codex', 'grep -rn "\'rd\'" .codex/config.toml', 'grep -n \'"rd"\' .claude/settings.json', 'echo "rd" .codex',
+    'cd build && find . -delete', 'find .codex -name "*.toml" -exec cat {} \\; > /tmp/out.txt', 'find build -exec true \\; -delete', 'find .codex -exec cat {} \\; ; rm out.txt',
+  ];
+  const wrong = (role: string) => [
+    ...[...HELD.flatMap((p) => forms.map((f) => f(p))), ...inside].filter((c) => shell(c, role)).map((c) => `must refuse: ${c}`),
+    ...allowed.filter((c) => !shell(c, role)).map((c) => `must allow: ${c}`),
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) assert.deepEqual(wrong(role), [], role);
+});
+
+// #5074: find also writes with its own actions
+test('every find action that writes a file is judged on a fenced path', () => {
+  const files = ['.claude/settings.json', '~/.claude/settings.json', 'opencode.json', '.codex/hooks.json', '~/.claude-board/guard/core.mjs'];
+  const forms: ((f: string) => string)[] = [
+    (f) => `find . -fprint ${f}`, (f) => `find . -fprint0 ${f}`, (f) => `find . -fprintf ${f} '%p'`, (f) => `find . -fls ${f}`,
+    (f) => `find . -name x -fprint "${f}"`, (f) => `gfind . -FLS ${f}`, (f) => String.raw`find . -exec true \; -fprintf ${f} x`, (f) => `find . -ok true ';' -fprint ${f}`,
+  ];
+  const refused = [
+    ...files.flatMap((f) => forms.map((w) => w(f))),
+    'cd ~/.claude && find . -fprint settings.json', 'cd .codex && find /tmp -fls hooks.json',
+    // a search of a fenced folder that writes its list elsewhere names it too
+    'find .codex -fprint /tmp/list.txt',
+    // the folder a 2.x seat's XDG_CONFIG_HOME names is fenced whole (#5004): the new delete forms reach it too
+    'find "$XDG_CONFIG_HOME" -delete', 'find "$XDG_CONFIG_HOME/other" -fprint /tmp/list.txt', 'rd /s /q %XDG_CONFIG_HOME%', 'rd/s/q "%XDG_CONFIG_HOME%\\other"',
+  ];
+  const allowed = [
+    'find . -fprint /tmp/list.txt', 'find . -fprintf out.txt "%p"', 'find .codex -print', 'find .codex -printf "%p"', 'find ~/.claude-board -ls', 'grep -n fprint .codex/config.toml',
+    'find .codex -name "*.toml" -print0',
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+test('a long run of delete words and switches is judged in time', () => {
+  for (const c of [`rd${'/s'.repeat(100000)}x .codex`, `del/a:${'x'.repeat(100000)} .codex`, `${'rd/s'.repeat(30000)} .codex`, `find .codex ${'-delet '.repeat(20000)}`, `${'find '.repeat(30000)}.codex`, `find .codex ${'-exec x \\; '.repeat(20000)}`, `find .codex ${'-fprin '.repeat(20000)}`,
+    // PR 294 re-review: a run of switches whose values hold the next command word
+    `${'del/a:'.repeat(60000)}. .codex`, `${'rd/a:'.repeat(60000)}. .codex`, `${'$'.repeat(200000)} .codex`, `"${' '.repeat(100000)}${'"rd '.repeat(30000)} .codex`, `${'rd - '.repeat(40000)}.codex`, `${'$x = '.repeat(40000)}.codex`,
+    `${'"'.repeat(200000)} .codex`, `${'" . '.repeat(50000)}.codex`, `${'= . '.repeat(50000)}.codex`, `(${' '.repeat(200000)}. .codex`, `"rd"${' '.repeat(200000)}" .codex`]) {
+    const t = process.hrtime.bigint();
+    shell(c, 'builder');
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+  }
+});
