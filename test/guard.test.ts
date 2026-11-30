@@ -3839,3 +3839,13 @@ test('#4921: an inline script that passes the reader\'s limits and names a secre
   const plain = [`node -e "require('fs').readFileSync(('${pad}', 'notes.md'))"`, `python3 -c "${Array.from({ length: 17 }, (_, i) => `k${i}='x.txt'`).join('; ')}; open(k16)"`];
   for (const command of plain) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, command.slice(0, 80));
 });
+
+// #4921 review: a held name checked against the whole statement once per cut read took 5 s at 800 KB
+test('#4921: many reads cut at the cap, with a held name, are read in linear time', () => {
+  const budget = machineBudget();
+  const call = `open(("${'a'.repeat(310)}", "n")[1]), `;
+  const calls = call.repeat(Math.ceil(800000 / call.length));
+  for (const [name, command] of [['python list', `python3 -c 'k=".env"; x=[${calls}]'`], ['python 200 KB', `python3 -c 'k=".env"; x=[${calls.slice(0, 200000)}]'`]]) {
+    withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});

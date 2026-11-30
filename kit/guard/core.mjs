@@ -1964,7 +1964,7 @@ function codeSecretOne(command) {
   const names = new Set();
   for (const statement of marked.split('\n')) {
     if (!statement.startsWith(CODE_MARK)) continue;
-    let cutName = null; // the secret rule the whole statement names, looked for once and only past a cap
+    let cutName = null, cutKept = null; // the secret rule the whole statement names, or a held name it uses: each looked for once, and only past a cap
     for (const [receiver, args, cut] of readsIn(statement)) {
       const why = quotedSecret(args) ?? (receiver && quotedSecret(receiver));
       if (why) return why;
@@ -1972,8 +1972,8 @@ function codeSecretOne(command) {
       if (cut) {
         if ((cutName ??= quotedSecret(statement) ?? false)) return cutName;
         // and a name an earlier statement set to a secret file, anywhere in this one
-        const kept = held?.pattern.exec(statement.replace(LITERAL, ' '));
-        if (kept) return held.why.get(kept[0]);
+        cutKept ??= (held && held.pattern.exec(statement.replace(LITERAL, ' '))) || false;
+        if (cutKept) return held.why.get(cutKept[0]);
       }
       const bare = `${receiver ?? ''} ${args}`;
       argv ||= ARGV.test(bare);
