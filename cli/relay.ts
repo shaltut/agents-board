@@ -163,6 +163,7 @@ const sessionNow = () => { try { return adapter.sessionId?.(seat) || null; } cat
 let lastSession: string | null | undefined; // the id the last inbox read was made with
 let busy = false, again = false, restarting = false;
 let checkDone: Promise<void> | undefined;
+let restartDeferred = false;
 
 // #4352: the commit this relay's code is (the real folder of its path: an installed version's, or a checkout's HEAD),
 // on the seat's row for the Today page's "seats on other code" line. Sent after an inbox read (the row exists then) and
@@ -565,6 +566,8 @@ async function check() {
     busy = false;
     checkDone = undefined;
     finish();
+    // A bounded drain can overrun on a slow mark. Retry as soon as that check ends, even between watchdog ticks.
+    if (restartDeferred) queueMicrotask(watchdog);
   }
 }
 
@@ -643,7 +646,7 @@ setInterval(() => {
 let ticking = false; // unbridge() is async: one exit, not one per tick (leaving, above)
 let stayed: string | undefined; // why waiting code is not started, said once
 let watch: Watch = { dead: 0, seenAlive: false, startedAt: claude ? -Infinity : Date.now() };
-setInterval(async () => {
+async function watchdog() {
   if (leaving || ticking) return;
   ticking = true;
   try {
@@ -664,6 +667,7 @@ setInterval(async () => {
     const v = version(), newCode = v.join() !== born && Date.now() - Math.max(...v) > 3000;
     // new code, or .env or the key file now naming another way to the board (page 3222 3.8)
     const next = restartFor(via, newCode);
+    if (!next || 'stay' in next) restartDeferred = false;
     if (next && 'stay' in next && stayed !== next.stay) log(`relay code changed; not restarting: ${stayed = next.stay}`);
     if (next && 'restart' in next) {
       log(`${next.restart}; restarting`);
@@ -677,7 +681,8 @@ setInterval(async () => {
           new Promise<boolean>((resolve) => { limit = setTimeout(resolve, RESTART_DRAIN_MS, false); })]);
         if (!drained) {
           // A deadline must not turn an uncertain paste into a duplicate. Keep the current relay; retry next tick.
-          log('restart deferred: in-flight check has not finished; keeping relay');
+          if (!restartDeferred) log('restart deferred: in-flight check has not finished; keeping relay');
+          restartDeferred = true;
           return;
         }
         if (leaving || lockPid() !== process.pid) return;
@@ -688,4 +693,5 @@ setInterval(async () => {
       return;
     }
   } finally { ticking = false; }
-}, 2000);
+}
+setInterval(watchdog, 2000);
