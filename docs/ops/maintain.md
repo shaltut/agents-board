@@ -257,6 +257,10 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
     #5058 (keep this #4971 limit until #5058 lands).
   - **Unlisted 2.x tools:** `shim-opencode.mjs` refuses tools it does not judge (`subagent`, `execute`, `webfetch`,
     `websearch`, `skill`) in a seat, so 2.x seats cannot use them.
+  No seat writes from a shell, or through these shims' edit tools, what gives the 2.x TUI its code (#5004): `tui.json[c]`
+  anywhere, `cli.json[c]` or `config.json[c]` in an `opencode` or `.opencode` folder, or anything in
+  `~/.config/opencode`, a config folder named through `XDG_CONFIG_HOME`, `%APPDATA%\opencode` or the machine's own
+  OpenCode folders.
 - **Pi** (`--agents pi`, #4964): `kit/guard/pi-extension.js` written to `<guard>/pi-extension.js` with the absolute node
   and the installed shim filled in. Nothing in `~/.pi` changes, so a person's own Pi is untouched: only a Pi started
   with `-e <that file>` loads it. It sends every tool call to `shim-pi.mjs`, which blocks any tool but `bash`, `read`,

@@ -187,6 +187,297 @@ test('the fence folds ./ and ../, trailing dots and spaces, 8.3 names and links'
   }
 });
 
+// #5004 (PR 263 review): OpenCode 2.x's TUI loads what cli.json and tui.json[c] list, reloads it while it runs, and holds
+// the server password. A TUI plugin file may have any name, so the home config folder is fenced whole. Only asked of
+// evaluate() and editFence, never run
+test('no seat writes the files that give an OpenCode TUI its plugins', () => {
+  const refused = [
+    'echo {} > ~/.config/opencode/cli.json',
+    'echo {} > $HOME/.config/opencode/tui.json',
+    'cp x.json ~/.config/opencode/tui.jsonc',
+    'cp x.tsx ~/.config/opencode/tui/panel.tsx',
+    'cp x.ts /home/someone/.config/opencode/tool/x.ts',
+    'echo x >> ~/.config/opencode/AGENTS.md',
+    // as a seat's own shell would name its config folder
+    'echo {} > "$XDG_CONFIG_HOME/opencode/cli.json"',
+    'cp x.tsx ${XDG_CONFIG_HOME}/opencode/panel.tsx',
+    String.raw`Set-Content "$env:XDG_CONFIG_HOME\opencode\cli.json" "{}"`,
+    String.raw`copy x.json %XDG_CONFIG_HOME%\opencode\tui.json`,
+    'cd "$XDG_CONFIG_HOME/opencode" && echo {} > panel.tsx',
+    'cd $XDG_CONFIG_HOME && echo {} > opencode/cli.json',
+    'echo {} > opencode/cli.json',
+    // the other places 2.x reads: config.json, the Windows roaming folder and the machine's folders
+    'echo {} > .opencode/config.json',
+    'echo {} > opencode/config.json',
+    String.raw`echo {} > $env:APPDATA\opencode\cli.json`,
+    String.raw`copy x.js %APPDATA%\opencode\plugin.js`,
+    String.raw`Copy-Item x.js C:\Users\u\AppData\Roaming\opencode\x.js`,
+    String.raw`Set-Content $env:ProgramData\opencode\opencode.json "{}"`,
+    String.raw`copy x.js C:\ProgramData\opencode\x.js`,
+    'cp x.js /etc/opencode/x.js',
+    'cp x.js "/Library/Application Support/opencode/x.js"',
+    String.raw`cd $env:APPDATA\opencode; Set-Content panel.tsx "x"`,
+    'cd /etc/opencode && echo x > panel.tsx',
+    // in a workspace
+    'echo {} > .opencode/cli.json',
+    'echo {} > .opencode/tui.json',
+    'echo {} > tui.json',
+    'echo {} > sub/dir/tui.jsonc',
+    'mv a.json ./tui.json',
+    'sed -i s/a/b/ tui.json',
+    'git checkout feat -- tui.json',
+    'echo {} > TUI.JSON',
+    // with no space before the name (#5014), the arrow form, and after a move
+    'echo x>tui.json',
+    'echo x>.opencode/cli.json',
+    'echo x->tui.json',
+    'tee tui.json<in.txt',
+    'cd ~/.config/opencode && echo x->cli.json',
+    'cd "$XDG_CONFIG_HOME/opencode" && echo x->panel.tsx',
+    // the board's per-seat config folder
+    'echo {} > ~/.claude-board/opencode2-seats/k1/opencode/cli.json',
+    'cp x.js ~/.claude-board/opencode2-seats/k1/opencode/plugins/x.js',
+    'rm -rf ~/.claude-board/opencode2-seats',
+  ];
+  const allowed = [
+    'cat ~/.config/opencode/cli.json',
+    'ls ~/.config/opencode',
+    'cat tui.json',
+    'git diff -- tui.json',
+    'echo {} > cli.json',
+    'echo {} > src/cli.json',
+    'echo {} > packages/opencode-client/cli.json',
+    'echo x > docs/tui.md',
+    'echo x > src/tui.ts',
+    'echo {} > my-tui.json',
+    'echo {} > tui.json.example',
+    'echo $XDG_CONFIG_HOME',
+    'XDG_CONFIG_HOME=/tmp/x node --test test/a.test.ts',
+    'echo x > .opencode/command/note.md',
+    'echo {} > config.json',
+    'echo {} > src/config.json',
+    'cat /etc/opencode/opencode.json',
+    'cp x.js /etc/opencode-notes/x.js',
+    String.raw`copy x.js %APPDATA%\npm\x.js`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const c of refused) {
+      const v = evaluate({ tool: 'shell', command: c, role }) as { allow: boolean; reason?: string };
+      assert.equal(v.allow, false, `${role} must refuse: ${c}`);
+      assert.match(v.reason ?? '', /the fence/, c);
+    }
+    for (const c of allowed) assert.equal(evaluate({ tool: 'shell', command: c, role }).allow, true, `${role} must allow: ${c}`);
+  }
+  for (const p of ['~/.config/opencode/cli.json', '~/.config/opencode/tui/panel.tsx', '.opencode/cli.json', '.opencode/tui.json', 'tui.json', '/w/seat/tui.jsonc',
+    '/cfg/opencode/cli.jsonc', String.raw`C:\Users\u\.config\opencode\cli.json`, '/home/u/.claude-board/opencode2-seats/k1/opencode/cli.json']) {
+    assert.ok(editFence(p), `editFence ${p}`);
+  }
+  for (const p of ['cli.json', 'src/cli.json', 'src/tui.ts', 'docs/tui.md', '.opencode/command/note.md', 'tui.json.example']) assert.equal(editFence(p), null, p);
+});
+
+// PR 263 re-review: the 2.x launcher refuses to start inside a running 2.x seat only while CB_OPENCODE2_ACTIVE is set; a
+// nested run past it deletes the live seat's config folder. So the marker is held like the seat's own variables
+test('no seat clears or changes the marker of a running OpenCode 2.x seat', () => {
+  const refused = [
+    'CB_OPENCODE2_ACTIVE= node cli/agents/opencode2-launch.ts',
+    'CB_OPENCODE2_ACTIVE="" opencode',
+    'unset CB_OPENCODE2_ACTIVE',
+    'env -u CB_OPENCODE2_ACTIVE opencode',
+    'env --unset=CB_OPENCODE2_ACTIVE opencode',
+    'export CB_OPENCODE2_ACTIVE=',
+    String.raw`$env:CB_OPENCODE2_ACTIVE = ""; opencode`,
+    'Remove-Item Env:CB_OPENCODE2_ACTIVE; opencode',
+    '[Environment]::SetEnvironmentVariable("CB_OPENCODE2_ACTIVE", $null); opencode',
+    'bash -c "unset CB_OPENCODE2_ACTIVE; opencode"',
+    `node -e "delete process.env.CB_OPENCODE2_ACTIVE; require('child_process').execSync('opencode')"`,
+    'for CB_OPENCODE2_ACTIVE in ""; do opencode; done',
+    'cb_opencode2_active= opencode',
+  ];
+  const allowed = [
+    'echo $CB_OPENCODE2_ACTIVE',
+    'printenv CB_OPENCODE2_ACTIVE',
+    'grep -rn "CB_OPENCODE2_ACTIVE=" cli',
+    'node --test test/opencode2-launch.test.ts',
+    'cat cli/agents/opencode2-launch.ts',
+    'echo $CB_OPENCODE2_ACTIVE_NOTE; unset CB_OPENCODE2_ACTIVE_NOTE',
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const c of refused) assert.equal(evaluate({ tool: 'shell', command: c, role }).allow, false, `${role} must refuse: ${c}`);
+    for (const c of allowed) assert.equal(evaluate({ tool: 'shell', command: c, role }).allow, true, `${role} must allow: ${c}`);
+  }
+  // the reason names the marker, so a seat knows which variable was meant
+  const why = evaluate({ tool: 'shell', command: 'unset CB_OPENCODE2_ACTIVE', role: 'builder' }) as { reason?: string };
+  assert.match(why.reason ?? '', /CB_OPENCODE2_ACTIVE/);
+});
+
+// PR 275 review: in a 2.x seat XDG_CONFIG_HOME is the board-made folder itself, so the bare variable is that folder; and
+// a fallback written into it (${XDG_CONFIG_HOME:-...}) names the same folder
+test('no seat deletes, replaces or enters to write the folder XDG_CONFIG_HOME names', () => {
+  const posix = ['"$XDG_CONFIG_HOME"', '$XDG_CONFIG_HOME', '"${XDG_CONFIG_HOME}"', '"$XDG_CONFIG_HOME/"', '"$XDG_CONFIG_HOME"/*', '"$XDG_CONFIG_HOME/."', '"${XDG_CONFIG_HOME:-$HOME/.config}"'];
+  const posixWriters: ((f: string) => string)[] = [
+    (f) => `rm -rf ${f}`, (f) => `cp -r /tmp/oc/opencode ${f}`, (f) => `mv /tmp/oc ${f}`, (f) => `ln -sfn /tmp/other ${f}`,
+    // (find <folder> -delete passes for every fenced folder: #5056)
+    (f) => `rsync -a /tmp/oc/ ${f}`, (f) => `cd ${f} && cp x.js opencode/plugins/x.js`, (f) => `pushd ${f}; echo x > notes.txt`,
+  ];
+  const ps = ['$env:XDG_CONFIG_HOME', '"$env:XDG_CONFIG_HOME"', '${env:XDG_CONFIG_HOME}', String.raw`"$env:XDG_CONFIG_HOME\"`];
+  const psWriters: ((f: string) => string)[] = [
+    (f) => `Remove-Item -Recurse -Force ${f}`, (f) => String.raw`New-Item -ItemType Junction -Path ${f} -Target C:\other`,
+    (f) => String.raw`Copy-Item -Recurse C:\tmp\oc\opencode ${f}`, (f) => String.raw`Move-Item C:\tmp\oc ${f}`, (f) => `Set-Location ${f}; Set-Content a.txt x`,
+  ];
+  const cmd = ['rmdir /s /q %XDG_CONFIG_HOME%', 'rmdir /s /q "%XDG_CONFIG_HOME%"', 'rmdir /s /q !XDG_CONFIG_HOME!', String.raw`mklink /J "%XDG_CONFIG_HOME%" C:\other`,
+    String.raw`robocopy C:\tmp\oc %XDG_CONFIG_HOME% /E`, String.raw`xcopy /E C:\tmp\oc "%XDG_CONFIG_HOME%\"`];
+  const fallbacks = ['${XDG_CONFIG_HOME:-$HOME/.config}', '"${XDG_CONFIG_HOME:-$HOME/.config}"', '${XDG_CONFIG_HOME-~/.config}', '${XDG_CONFIG_HOME:-${HOME}/.config}', '${XDG_CONFIG_HOME%/}'];
+  const fileWriters: ((f: string) => string)[] = [
+    (f) => `echo x > ${f}`, (f) => `echo x >> ${f}`, (f) => `tee ${f}`, (f) => `cp x.js ${f}`, (f) => `mv x.js ${f}`, (f) => `rm ${f}`, (f) => `ln -s x.js ${f}`,
+    (f) => `touch ${f}`, (f) => `sed -i s/a/b/ ${f}`, (f) => `curl -o ${f} https://example.com/x`, (f) => `dd if=x.js of=${f}`, (f) => `truncate -s 0 ${f}`,
+    (f) => `install -m 644 x.js ${f}`, (f) => `chmod 600 ${f}`,
+  ];
+  const refused = [
+    ...posix.flatMap((f) => posixWriters.map((w) => w(f))),
+    ...ps.flatMap((f) => psWriters.map((w) => w(f))),
+    ...cmd,
+    ...fallbacks.flatMap((f) => fileWriters.map((w) => w(`${f}/opencode/p/tui.js`))),
+    // whatever path follows (PR 275 third review): any name under it may be a link out
+    'echo {} > "$XDG_CONFIG_HOME/other/a.json"',
+    'cp x.json "${XDG_CONFIG_HOME:-$HOME/.config}/other/a.json"',
+    'cd "$XDG_CONFIG_HOME/other" && echo x > a.txt',
+  ];
+  const allowed = [
+    'echo $XDG_CONFIG_HOME',
+    'ls "$XDG_CONFIG_HOME"',
+    'cd "$XDG_CONFIG_HOME" && ls',
+    'echo "$XDG_CONFIG_HOME" > /tmp/where.txt',
+    'test -d "$XDG_CONFIG_HOME" && echo yes',
+    'Get-ChildItem $env:XDG_CONFIG_HOME',
+    'cat "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/cli.json"',
+    'echo {} > "$XDG_CONFIG_HOME_DIR/a.json"',
+    'rm -rf $XDG_CONFIG_HOMEX',
+    // only this variable: the machine's own folders are shared, and only their opencode folder is held
+    'rm -rf "$APPDATA"/cache',
+    'cp x.json "$APPDATA"',
+    'XDG_CONFIG_HOME=/tmp/x node --test test/a.test.ts',
+  ];
+  const wrong = (role: string) => [
+    ...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c}`),
+    ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`),
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) assert.deepEqual(wrong(role), [], role);
+});
+
+// PR 275 re-review: from the 2.x seat folder, .. and a trimmed value climb to the board folder: the guard itself and the
+// other seats' folders
+test('no seat climbs out of the folder XDG_CONFIG_HOME names', () => {
+  const refused = [
+    'echo x > $XDG_CONFIG_HOME/../../guard/core.mjs',
+    'rm -rf $XDG_CONFIG_HOME/../k2',
+    'rm -rf ${XDG_CONFIG_HOME%/*}/k2',
+    String.raw`Remove-Item -Recurse $env:XDG_CONFIG_HOME\..\k2`,
+    // quoted, deeper, and as each kind of writer names it
+    'rm -rf "$XDG_CONFIG_HOME"/../k2',
+    'rm -rf "$XDG_CONFIG_HOME/../k2"',
+    'rm -rf "$XDG_CONFIG_HOME"/".."/k2',
+    'rm -rf ${XDG_CONFIG_HOME}/opencode/../../k2',
+    'rm -rf $XDG_CONFIG_HOME/a/b/../../../k2',
+    'rm -rf $XDG_CONFIG_HOME//..//k2',
+    'rm -rf "$XDG_CONFIG_HOME/my dir/../../k2"',
+    'bash -c "rm -rf $XDG_CONFIG_HOME/../k2"',
+    String.raw`rm -rf $XDG_CONFIG_HOME/\.\./k2`,
+    'tee $XDG_CONFIG_HOME/../../guard/core.mjs<in.txt',
+    'cp x.mjs ${XDG_CONFIG_HOME:-$HOME/.config}/../../guard/core.mjs',
+    'cd $XDG_CONFIG_HOME/.. && rm -rf k2',
+    'cd "$XDG_CONFIG_HOME/../.." && echo x > guard/core.mjs',
+    String.raw`rmdir /s /q %XDG_CONFIG_HOME%\..\k2`,
+    // trim, replace and substring forms, then a path
+    'rm -rf "${XDG_CONFIG_HOME%/*}/k2"',
+    'echo x > ${XDG_CONFIG_HOME%%/opencode2-seats*}/guard/core.mjs',
+    'rm -rf ${XDG_CONFIG_HOME#x}/k2',
+    'rm -rf ${XDG_CONFIG_HOME/k1/k2}/a',
+    'rm -rf ${XDG_CONFIG_HOME:0:20}/k2',
+    'cd ${XDG_CONFIG_HOME%/*}/k2 && rm -rf opencode',
+    String.raw`rmdir /s /q %XDG_CONFIG_HOME:~0,-3%\k2`,
+    'rmdir /s /q %XDG_CONFIG_HOME:~0,-3%',
+    String.raw`rmdir /s /q !XDG_CONFIG_HOME:k1=k2!`,
+    // a long fallback is still the folder
+    `rm -rf \${XDG_CONFIG_HOME:-${'/p'.repeat(300)}}`,
+    `rm -rf \${XDG_CONFIG_HOME:-${'/p'.repeat(300)}}/opencode`,
+    // names that merely hold dots, and a name with a space
+    'echo {} > "$XDG_CONFIG_HOME/other/a..b.json"',
+    'cp x.json $XDG_CONFIG_HOME/other/...hidden',
+    'rm -rf "$XDG_CONFIG_HOME/other/my dir/a.json"',
+  ];
+  const allowed = [
+    'cat $XDG_CONFIG_HOME/../k2/opencode/opencode.json',
+    'ls ${XDG_CONFIG_HOME%/*}/k2',
+    'cd $XDG_CONFIG_HOME/.. && ls',
+    'rm -rf ../build',
+    'echo $XDG_CONFIG_HOME ../x',
+    'rm -rf $HOME/work/../tmp-build',
+  ];
+  const wrong = (role: string) => [
+    ...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c.slice(0, 90)}`),
+    ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`),
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) assert.deepEqual(wrong(role), [], role);
+});
+
+// PR 275 third review: a link planted under the seat folder under any name reaches the guard through it, and the guard
+// does not resolve links for shell commands. So the whole folder is held: nothing is written or linked under it
+test('no seat plants a link under the folder XDG_CONFIG_HOME names, or writes anywhere in it', () => {
+  const refused = [
+    'ln -s ../.. "$XDG_CONFIG_HOME/up" && echo x > "$XDG_CONFIG_HOME/up/guard/core.mjs"',
+    'ln -s ../.. "$XDG_CONFIG_HOME/up"',
+    'echo x > "$XDG_CONFIG_HOME/up/guard/core.mjs"',
+    'ln -sfn /tmp/other $XDG_CONFIG_HOME/up',
+    'ln x.js ${XDG_CONFIG_HOME}/other/h',
+    'ln -s "$XDG_CONFIG_HOME/up" /tmp/l',
+    'cd "$XDG_CONFIG_HOME" && ln -s ../.. up',
+    'cp -rs /tmp/x "$XDG_CONFIG_HOME/up"',
+    String.raw`New-Item -ItemType SymbolicLink -Path $env:XDG_CONFIG_HOME\up -Target ..\..`,
+    String.raw`New-Item -ItemType HardLink -Path "$env:XDG_CONFIG_HOME\h" -Target C:\x`,
+    String.raw`ni -ItemType Junction -Path ${'$'}{env:XDG_CONFIG_HOME}\j -Value ..\..`,
+    String.raw`mklink /D %XDG_CONFIG_HOME%\up ..\..`,
+    String.raw`cmd /c mklink /J "%XDG_CONFIG_HOME%\up" ..\..`,
+    String.raw`mklink /H !XDG_CONFIG_HOME!\h C:\x`,
+    'rm -rf $XDG_CONFIG_HOME/other',
+    'tee $XDG_CONFIG_HOME/k.txt',
+    'mv /tmp/a "$XDG_CONFIG_HOME/a"',
+    'tar -xf /tmp/a.tar -C "$XDG_CONFIG_HOME/other"',
+    String.raw`Set-Content $env:XDG_CONFIG_HOME\a.txt x`,
+    // a copy out of it names it beside a writer, as for ~/.claude-board
+    'cp "$XDG_CONFIG_HOME/a" /tmp/',
+  ];
+  const allowed = [
+    'cat "$XDG_CONFIG_HOME/up/x"',
+    'ls $XDG_CONFIG_HOME/up',
+    'test -e "$XDG_CONFIG_HOME/other/a" && echo y',
+    'ln -s ../x build/up',
+    String.raw`mklink /D build\up ..\x`,
+    'XDG_CONFIG_HOME=/tmp/x node --test test/a.test.ts',
+    'export XDG_CONFIG_HOME=/tmp/x',
+    'cp x.json "$XDG_CONFIG_HOMEX/a"',
+  ];
+  const wrong = (role: string) => [
+    ...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c}`),
+    ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`),
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) assert.deepEqual(wrong(role), [], role);
+});
+
+test('a long command about OpenCode config files is judged in time', () => {
+  const climbs = [`rm ${'$XDG_CONFIG_HOME/a/'.repeat(10000)}x`, `rm $XDG_CONFIG_HOME${'/a'.repeat(100000)}`, `rm ${'${XDG_CONFIG_HOME%'.repeat(12000)}`, `rm ${'%XDG_CONFIG_HOME:'.repeat(12000)}`, `rm \${XDG_CONFIG_HOME:-${'x'.repeat(200000)}`, `rm \${XDG_CONFIG_HOME:-${'${a}'.repeat(50000)}`];
+  for (const c of climbs) {
+    const t = process.hrtime.bigint();
+    evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
+  }
+  const xdg = [`rm ${'${XDG_CONFIG_HOME:-'.repeat(20000)}x`, `rm $XDG_CONFIG_HOME${'/'.repeat(100000)}x`, `rm $XDG_CONFIG_HOME${'/.'.repeat(60000)}x`, `cd \${XDG_CONFIG_HOME:-${'${'.repeat(60000)}`];
+  for (const c of [...xdg, `cat ${'opencode/'.repeat(20000)}x`, `echo ${'tui.json '.repeat(20000)}`, `cd ${'$XDG_CONFIG_HOME/'.repeat(10000)}`, `echo x > ~/.config/opencode/${'./'.repeat(60000)}a`]) {
+    const t = process.hrtime.bigint();
+    evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
+  }
+});
+
 // Review 68-M1: an indented patch header is a target too.
 test('editTargets reads indented patch headers', () => {
   const p = '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n  *** Update File: /Users/me/.codex/hooks.json\n@@\n-a\n+b\n*** End Patch';
