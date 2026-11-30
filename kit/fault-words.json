@@ -60,6 +60,7 @@
 "affected",
 "after",
 "afterclose",
+"afterprefix",
 "afterverb",
 "ag",
 "again",

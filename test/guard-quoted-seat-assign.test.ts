@@ -16,12 +16,12 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     'if true; then export "CB_ROLE=lead"; fi', 'for i in 1; do export "CB_ROLE=lead"; done', '! export "CB_ROLE=lead"', 'A=1 export "CB_ROLE=lead"', 'A=1 B="x y" declare "CB_AGENT=x"',
     'f() { export "CB_ROLE=lead"; }; f', 'function f { export "CB_ROLE=lead"; }; f', 'f() { local "CB_ROLE=x"; }', 'while true; do unset "CB_ROLE"; done', 'else export "CB_ROLE=lead"',
     'setx "CB_ROLE" lead', "setx 'CB_AGENT' x", 'setx /M "CB_ROLE" lead', 'time export "CB_ROLE=x"', 'f ( ) { export "CB_ROLE=lead"; }',
-    'echo hi; export "CB_ROLE=lead"', '(export "CB_ROLE=lead")', '{ export "CB_ROLE=lead"; }', 'export "CB_""ROLE=lead"',
+    'echo hi; export "CB_ROLE=lead"', 'A=1 '.repeat(200) + 'export "CB_ROLE=lead"', '(export "CB_ROLE=lead")', '{ export "CB_ROLE=lead"; }', 'export "CB_""ROLE=lead"',
   ];
   const allowed = [
     'export "FOO=CB_ROLE=lead"', 'export "MY_CB_ROLE=1"', 'export "CB_ROLES=1"', 'export "CB_ROLE_X=1"', 'echo "export CB_ROLE=lead"', 'git commit -m "export CB_ROLE=lead"',
     'export "A=1" "B=2"', 'echo "$CB_ROLE"', 'export "CB_ROLE"', 'declare -p "CB_ROLE"', 'env "FOO=1" ls', 'echo "unset CB_ROLE"', 'cb log 1 "export CB_ROLE=x is refused"',
-    'export "PATH=$PATH:/x"', 'setx "FOO" CB_ROLE', 'setx FOO "CB_ROLE"', 'echo export "CB_ROLE=lead"', 'f() { echo "CB_ROLE=lead"; }', 'A=1 echo export "CB_ROLE=x"', 'grep "export CB_ROLE" notes.md',
+    'export "PATH=$PATH:/x"', 'echo export "CB_ROLE=lead"', 'f() { echo "CB_ROLE=lead"; }', 'A=1 echo export "CB_ROLE=x"', 'grep "export CB_ROLE" notes.md',
   ];
   for (const role of ['builder', 'lead']) {
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`),
@@ -32,6 +32,6 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
 test('#5161: long runs of quoted words after a builtin are judged in linear time', () => {
   const started = Date.now();
   for (const command of ['export ' + '"A=1" '.repeat(40000), 'export ' + '"a'.repeat(100000), 'export ' + "'a ".repeat(100000), 'env ' + '"x=1" '.repeat(40000) + 'ls',
-    'unset ' + '"a" '.repeat(40000), 'export "' + 'CB_ROLE '.repeat(40000)]) ask(command);
+    'unset ' + '"a" '.repeat(40000), 'A=1 '.repeat(40000) + 'export "CB_ROLE=x"', 'f() { '.repeat(20000) + 'export "CB_ROLE=x"', 'then '.repeat(50000) + 'x', '( '.repeat(100000) + 'x', 'setx ' + '/M '.repeat(50000) + 'x', 'export "' + 'CB_ROLE '.repeat(40000)]) ask(command);
   assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
 });

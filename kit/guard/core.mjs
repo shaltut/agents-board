@@ -2899,8 +2899,25 @@ function withoutScriptBody(command) {
 }
 // #5161: a builtin that sets or removes variables, given a seat variable in quotes (export "CB_ROLE=x", export "CB_ROLE"=x, unset
 // 'CB_AGENT'): the shell takes the quotes off. The quoted text is blanked in the reading above, so each word of such a
-// segment is read with its quotes off here. Only a segment that starts with the builtin; one pass over its words: linear
-const QUOTED_SET_BUILTIN = /^[ \t(){]*(?:(?:sudo|command|builtin|nohup|time)[ \t]+)*(export|declare|typeset|readonly|local|unset|env|setx)(?![\w.-])([\s\S]*)$/i;
+// segment is read with its quotes off here. The builtin is looked for where a command word can start: after a bracket, !, a
+// keyword (then, do, else ...), an assignment prefix (A=1 export ...) or a function header (f() {, function f {). The prefix
+// is walked word by word, however long: one pass, linear
+const QUOTED_SET_TOKEN = /[(){!]|(?:[^\s"'(){}!]|"[^"]*"|'[^']*')+/g;
+const QUOTED_SET_NAME = /^(?:export|declare|typeset|readonly|local|unset|env|setx)$/i;
+const QUOTED_SET_PREFIX = /^(?:if|then|else|elif|do|while|until|time|sudo|command|builtin|nohup|[(){!]|[A-Za-z_]\w*\+?=.*)$/i;
+// the words from the builtin on, when only a prefix stands before it in the segment; null otherwise
+function afterPrefix(seg) {
+  const tokens = seg.match(QUOTED_SET_TOKEN) ?? [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (QUOTED_SET_NAME.test(t)) return { kind: t.toLowerCase(), rest: tokens.slice(i + 1) };
+    // a function header: name ( ) or function name
+    if (t.toLowerCase() === 'function') { i++; continue; }
+    if (/^[A-Za-z_][\w.-]*$/.test(t) && tokens[i + 1] === '(' && tokens[i + 2] === ')') { i += 2; continue; }
+    if (!QUOTED_SET_PREFIX.test(t)) return null;
+  }
+  return null;
+}
 const QUOTED_SET_PRE = /export|declare|typeset|readonly|local|unset|env|setx/i;
 const QUOTED_WORDS = /(?:[^\s"']+|"[^"]*"|'[^']*')+/g;
 const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
@@ -2908,12 +2925,18 @@ const SEAT_WORD_NAME = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
 function quotedSeatSet(raw) {
   if (!QUOTED_SET_PRE.test(raw) || !/["']/.test(raw)) return false;
   for (const seg of raw.match(SEGMENTS) ?? []) {
-    const m = QUOTED_SET_BUILTIN.exec(seg);
+    const m = afterPrefix(seg);
     if (!m) continue;
-    const removes = m[1].toLowerCase() === 'unset';
-    for (const word of m[2].match(QUOTED_WORDS) ?? []) {
+    const kind = m.kind, removes = kind === 'unset';
+    // setx takes NAME VALUE, no =: the first word that is not a switch is the name
+    let named = kind === 'setx';
+    for (const word of m.rest) {
       const bare = word.replace(/["'\\]/g, '');
       if (SEAT_WORD_SET.test(bare) || (removes && SEAT_WORD_NAME.test(bare))) return true;
+      if (named && !/^[-/]/.test(bare)) {
+        if (SEAT_WORD_NAME.test(bare)) return true;
+        named = false;
+      }
     }
   }
   return false;
