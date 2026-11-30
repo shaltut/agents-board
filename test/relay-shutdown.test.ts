@@ -1,6 +1,6 @@
 // #5190(e): each child is a test-owned process; herdr delivery/liveness and detached relaunches are intercepted.
 import { freshDb, TEST_URL } from './helpers.ts';
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -8,6 +8,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { bridgeFiles, seatKey, seatLockHolder } from '../cli/bridge.ts';
+import { apiBoardFor } from './api-board.ts';
+
+let worker: Awaited<ReturnType<typeof apiBoardFor>> | undefined;
+after(async () => { await worker?.close(); });
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(check: () => boolean | Promise<boolean>, ms = 15_000) {
@@ -28,6 +32,7 @@ for (const how of ['SIGTERM', 'SIGINT', 'crash', 'restart', 'gone']) test(`#5190
     CB_TEST_WATCH_TICK: join(dir, 'tick'),
     NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/pi-shutdown.mjs')).href}` };
   const children: ReturnType<typeof spawn>[] = [];
+  let report: ReturnType<Awaited<ReturnType<typeof apiBoardFor>>['holdReply']> | undefined;
   const start = (args: string[], delay: string) => {
     const p = spawn(process.execPath, ['cli/relay.ts', ...args, '--agent', 'pi'], { env: { ...env, CB_TEST_PI_DELAY_MS: delay }, stdio: 'ignore' });
     children.push(p); return p;
@@ -37,6 +42,12 @@ for (const how of ['SIGTERM', 'SIGINT', 'crash', 'restart', 'gone']) test(`#5190
   const ready = (pid: number) => seatLockHolder(lock) === pid && existsSync(bridgeFiles(key).info)
     && JSON.parse(readFileSync(bridgeFiles(key).info, 'utf8')).pid === pid;
   try {
+    if (how === 'crash') {
+      worker ??= await apiBoardFor();
+      const [{ key: token }] = await sql`select cb.key_issue('testbox', 'machine') as key`;
+      Object.assign(env, worker.env(token, dir, 'machine'));
+      report = worker.holdReply('relay_exit');
+    }
     await sql`select cb.ensure_project('demo')`;
     await sql`select cb.iam('testbox', ${pane}, 'W1@testbox', 'demo', 'reviewer', null, null, null, 'pi')`;
     writeFileSync(mode, 'ok');
@@ -49,6 +60,12 @@ for (const how of ['SIGTERM', 'SIGINT', 'crash', 'restart', 'gone']) test(`#5190
     if (how === 'restart') launcher = start(['--restart'], '0');
     else if (how === 'gone') writeFileSync(gone, 'gone');
     else writeFileSync(action, how); // delivered Node signal event: hard Windows termination is documented separately
+    if (report) {
+      assert.ok(await until(report.waiting, 25_000), 'crash report waits after marks and seat release');
+      const owner = existsSync(bridgeFiles(key).info) ? JSON.parse(readFileSync(bridgeFiles(key).info, 'utf8')).pid : 0;
+      assert.notEqual(owner, first.pid, 'crash closes its bridge before releasing the seat, even while its report waits');
+      report.release();
+    }
     assert.ok(await until(() => first.exitCode !== null || first.signalCode !== null, 25_000), log());
     if (launcher) assert.ok(await until(() => launcher!.exitCode !== null), 'restart launcher completed');
     const [{ seen }] = await sql`select broadcast_seen as seen from cb.sessions where pane = ${pane}`;
@@ -64,6 +81,7 @@ for (const how of ['SIGTERM', 'SIGINT', 'crash', 'restart', 'gone']) test(`#5190
     assert.doesNotMatch(calls()[1][3], /Synthetic shutdown line/);
     assert.doesNotMatch(log(), /Synthetic shutdown line|can you act|synthetic fixture crash text/);
   } finally {
+    report?.release();
     for (const p of children) if (p.exitCode === null && p.signalCode === null) { p.kill(); await new Promise((r) => p.once('exit', r)); }
     await sql.end();
     for (const ext of ['pid', 'log', 'held', 'refused', 'receipt', 'restart']) rmSync(join(tmpdir(), `cb-relay-${key}.${ext}`), { force: true });
