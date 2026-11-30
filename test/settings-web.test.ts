@@ -13,6 +13,12 @@ import {
 } from '../web/src/lib/squad.ts';
 import { PAGES, visiblePages } from '../web/src/lib/route.ts';
 import { NO_ACTOR } from '../web/src/lib/api.ts';
+import * as squadForm from '../web/src/lib/squad.ts';
+import { MAC_CAP } from '../cli/squad-limits.ts';
+
+test('#5212 review: the standalone web cap agrees with the CLI cap', () => {
+  assert.equal(squadForm.MAC_CAP, MAC_CAP);
+});
 
 const root = join(import.meta.dirname, '..');
 const schema = readFileSync(join(root, 'db', 'schema.sql'), 'utf8');
