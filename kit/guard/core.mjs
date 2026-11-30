@@ -2187,26 +2187,32 @@ const PIPE_PATH_OPTION = /^-(?:path|literalpath|filepath|pspath)$/i;
 const PIPE_LITERAL = /^[^-$@(){}`;|,][^$@(){}`;|,]*$/;
 // the stage's own words after the cmdlet name: a literal path of its own, or -Destination on a copy (what is piped is then
 // only read). One pass over at most 40 words; anything it does not know is not an own path
+// Every path the stage WRITES must be a literal of its own. A copy writes its destination only (the source is read, so a piped
+// source is spared); a move takes its source away and writes its destination; any other writer writes its one path. A
+// destination built from the piped object ($_, .FullName, a block, Join-Path with them) is the piped object written
 function pipeOwnPath(name, rest) {
-  const copy = /^(?:copy-item|cpi|cp|copy)$/i.test(name);
+  const kind = /^(?:copy-item|cpi|cp|copy)$/i.test(name) ? 'copy' : /^(?:move-item|mi|mv|move)$/i.test(name) ? 'move' : 'one';
   const words = rest.split(/\s+/).filter((w) => w !== '' && w !== '}' && w !== ')').slice(0, 40);
+  let path, dest;
+  const positional = [];
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
-    if (w.startsWith('-')) {
-      const colon = w.indexOf(':'), option = colon < 0 ? w : w.slice(0, colon), value = colon < 0 ? words[i + 1] : w.slice(colon + 1);
-      if (copy && /^-destination$/i.test(option)) return true;
-      if (PIPE_PATH_OPTION.test(option)) return value !== undefined && PIPE_LITERAL.test(value);
-      if (PIPE_SWITCH.test(option)) continue;
-      if (PIPE_VALUE_OPTION.test(option)) {
-        if (colon < 0) i++;
-        continue;
-      }
-      return false;
+    if (!w.startsWith('-')) {
+      positional.push(w);
+      continue;
     }
-    // a word of its own: Remove-Item dist, Set-Content out.txt
-    return PIPE_LITERAL.test(w);
+    const colon = w.indexOf(':'), option = colon < 0 ? w : w.slice(0, colon), value = colon < 0 ? words[i + 1] ?? '' : w.slice(colon + 1);
+    if (kind !== 'one' && /^-destination$/i.test(option)) dest = value;
+    else if (PIPE_PATH_OPTION.test(option)) path = value;
+    else if (PIPE_SWITCH.test(option)) continue;
+    else if (!PIPE_VALUE_OPTION.test(option)) return false;
+    if (colon < 0) i++;
   }
-  return false;
+  const first = path ?? positional[0], second = dest ?? (path === undefined ? positional[1] : positional[0]);
+  const literal = (w) => w !== undefined && PIPE_LITERAL.test(w);
+  if (kind === 'one') return literal(first);
+  if (kind === 'copy') return second !== undefined ? literal(second) : literal(first);
+  return literal(first) && (second === undefined || literal(second));
 }
 // a writer stage that takes the path from the pipe: its name is where a command starts, and it names no path of its own
 const pipeWrites = (seg) => {
