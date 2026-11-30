@@ -1869,7 +1869,10 @@ begin
         -- has not seen yet, and must not be reset to the relay's own name a moment after it bound
         session_id = null,
         effort = case when excluded.actor = cb.sessions.actor then cb.sessions.effort end, -- #4766: kept as model is
-        running_model = null; -- #4786: what ran before this bind says nothing about now; the relay reads it again
+        running_model = null, -- #4786: what ran before this bind says nothing about now; the relay reads it again
+        -- #5063: a new actor or project on the pane starts clean rather than inheriting the previous seat's folder
+        cwd = case when excluded.actor = cb.sessions.actor and coalesce(excluded.project, cb.sessions.project) is not distinct from cb.sessions.project
+                   then cb.sessions.cwd end;
   -- a name binding again is a new session: a closing mark the supervisor left on its old rows no longer applies (#3601)
   update cb.sessions s set closing_at = null where s.actor = trim(actor) and s.closing_at is not null;
   return trim(actor);
@@ -1905,6 +1908,7 @@ begin
         running_model = case when sid <> cb.sessions.session_id then null else cb.sessions.running_model end,
         effort = case when sid <> cb.sessions.session_id then null else cb.sessions.effort end,
         repo = case when sid <> cb.sessions.session_id then null else cb.sessions.repo end,
+        cwd = case when sid <> cb.sessions.session_id then null else cb.sessions.cwd end,
         broadcast_seen = case when sid <> cb.sessions.session_id then excluded.broadcast_seen else cb.sessions.broadcast_seen end,
         hold_from = case when sid <> cb.sessions.session_id then null else cb.sessions.hold_from end,
         hold_at = case when sid <> cb.sessions.session_id then null else cb.sessions.hold_at end,
