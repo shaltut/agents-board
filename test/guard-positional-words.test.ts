@@ -136,6 +136,33 @@ test('#5132: a glued body the guard does not model exactly is refused when a com
   assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
 });
 
+// the PR 325 fifth check: quoted and escaped text is not read; a backtick escaped or quoted earlier does not pair; the word before an
+// unmodelled opener, with the pieces before earlier substitutions, is matched as a name prefix; every opener counts for the words
+test('#5132: quoted text is not read; escaped openers; name prefixes; every opener', () => {
+  const BT = '`', BS = '\\';
+  const refused = [
+    `echo ${BS}${BT}; r${BT}true${BT}m -rf ${T}`, `echo '${BT}'; r${BT}true${BT}m -rf ${T}`, `echo '${BT}'; export C${BT}true${BT}B_ROLE=lead`, `echo ${BS}${BT}; export C${BT}true${BT}B_ROLE=lead`,
+    `r$(true <<E\n)\nE\n)m -rf ${T}`, 'r$(true $' + '{x//)/})m -rf ' + T, String.raw`r$(true "\\")""m -rf ${T}`,
+    String.raw`r$(true "\\")"m" -rf ${T}`, String.raw`r$(true "\\")''m -rf ${T}`, String.raw`r$(true "\\")$@m -rf ${T}`, String.raw`"r"$(true "\\")m -rf ${T}`,
+    String.raw`'r'$(true "\\")m -rf ${T}`, String.raw`export C$(true \\)B_$(true \\)ROLE=lead`, String.raw`export C$(true)B_$(true \\)ROLE=lead`, String.raw`export C$(true \\)B_$(true)ROLE=lead`,
+  ];
+  const moves = [
+    `bash -c 'a=$((0))$(true; echo "$1"); eval "r\\"\\"m -rf \\$a"' x ${T}`, `bash -c 'a=x${' '.repeat(400)}$(true; echo "$1"); eval "r\\"\\"m -rf \\$a"' x ${T}`,
+    `bash -c 'a=$(true)$(true)$(true; echo "$1"); eval "r\\"\\"m -rf \\$a"' x ${T}`, `bash -c 'x=1; y=$(echo "$1"); eval "r\\"\\"m -rf \\$y"' x ${T}`,
+  ];
+  const allowed = [
+    String.raw`cb log 5 'row: r$(true "\\")m'`, `echo 'Remove${BT}-Item'`, `echo 'r$(true ${BS})m'`, `echo 'export C${BT}true${BT}B_ROLE=lead'`, 'echo "it\'s r$(date)"', `echo 'a' 'r${BT}x ${BS}${BT}y${BT}m'`,
+    `echo ${BS}${BT} r`, 'echo foo$(printf \'%s\\n\' x)bar',
+  ];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...[...refused, ...moves].filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 120)}`),
+      ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+  const started = Date.now();
+  for (const c of ["'".repeat(100001), BS.repeat(100001), '"'.repeat(100001), (BT + BS).repeat(50000), "r$(x '".repeat(30000), 'a=$(' + 'x $(y '.repeat(30000), '$' + '{'.repeat(60000) + '$("' + BS + BS + '")']) ask(c);
+  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+});
+
 // the PR 317 last check: cmdName and the remover word read .exe only; .com is a program suffix too
 test('#5132: a .com suffix on rm, taskkill and git is the bare name', () => {
   const refused = [`rm.com -rf ${T}`, 'taskkill.com /IM node.exe', `find . -exec rm.com -rf ${T} {} +`, 'git.com push origin main', `bash -c 'rm.com -rf ${T}'`];
