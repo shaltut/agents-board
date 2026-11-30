@@ -3531,7 +3531,8 @@ function pastText(code, i, c, runner, unclosed) {
   return i;
 }
 // a comment that holds a quote may be a string or a / / literal read wrong, so it stays in the statement: a # or a //
-// that starts a statement as text to its ; or the line's end, any other as the code it may be
+// that starts a statement as text to its ; or the line's end, any other as the code it may be. One that holds a ; is
+// read a second time as well, kept to the line's end: no ; in it ends a statement or frees a bracket after it
 const QUOTE_HELD = /[\x22\x27\x60]/;
 const STATEMENT_END = /[;\n]/g;
 function startsStatement(code, i) {
@@ -3540,7 +3541,13 @@ function startsStatement(code, i) {
   return j < 0 || '\n;{}'.includes(code[j]);
 }
 function codeStatements(code, runner) {
+  const read = readStatements(code, runner, false);
+  return read.cut ? read.out + readStatements(code, runner, true).out : read.out;
+}
+// whole: such a comment's ; splits nothing; cut says one did in this reading
+function readStatements(code, runner, whole) {
   const marks = new RegExp(CODE_MARKS), unclosed = {};
+  let cut = false;
   // kept: how far such a comment read as code reaches, and floor the depth it began at: it closes nothing opened before it
   let depth = 0, floor = 0, kept = 0, out = `\n${CODE_MARK} `, done = 0;
   const put = (from, to, text) => { out += code.slice(done, from) + text; done = to; };
@@ -3548,16 +3555,17 @@ function codeStatements(code, runner) {
     const c = m[0], i = m.index;
     if (c === '(' || c === '[') depth++;
     else if (c === ')' || c === ']') { if (depth > (i < kept ? floor : 0)) depth--; }
-    else if (c === ';' || c === '\n') put(i, i + 1, depth ? ' ' : `\n${CODE_MARK} `);
+    else if (c === ';' || c === '\n') put(i, i + 1, depth || (whole && c === ';' && i < kept) ? ' ' : `\n${CODE_MARK} `);
     else if (c === '&' || c === '|') put(i, i + 1, ' ');
     else {
       const note = i < kept ? i : pastComment(code, i, c, runner, unclosed);
       if (note > i) {
         if (!QUOTE_HELD.test(code.slice(i, note))) { put(i, note, ' '); marks.lastIndex = note; continue; }
+        cut ||= code.slice(i, note).includes(';');
         if (c === '#' || (code[i + 1] === '/' && startsStatement(code, i))) {
           STATEMENT_END.lastIndex = i;
-          const end = STATEMENT_END.exec(code)?.index ?? code.length;
-          put(i, end, code.slice(i, end).replace(/[&|]/g, ' '));
+          const end = whole ? note : STATEMENT_END.exec(code)?.index ?? code.length;
+          put(i, end, code.slice(i, end).replace(/[;&|]/g, ' '));
           marks.lastIndex = end;
           continue;
         }
@@ -3569,7 +3577,7 @@ function codeStatements(code, runner) {
       if (end > i && (i >= kept || end <= kept)) { put(i, end, code.slice(i, end).replace(/[;&|\n]/g, ' ')); marks.lastIndex = end; }
     }
   }
-  return out + code.slice(done);
+  return { out: out + code.slice(done), cut };
 }
 // a statement writes when it holds a call name that writes files, whatever the receiver (os, a name for it, fs, none
 // for a name imported alone) and however its arguments nest. Narrower than WRITE_CALL, as a statement that only prints
