@@ -2,7 +2,7 @@
 // of those does; this pins what only the functions can get wrong.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { call } from '../cli/board.ts';
 import { OPS } from '../server/ops.ts';

@@ -1,7 +1,10 @@
-// Starts the private Postgres 16 cluster in .pgdata if it isn't running; creates it if missing.
+// Starts the private Postgres 16 cluster in .pgdata if it isn't running; creates it if missing. It takes a sign-in only
+// with the password in .pgdata/cb-password (db/pg-auth.ts).
 import { spawnSync, type SpawnSyncOptions } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { clusterPort, lockDown, newPassword, passwordFile, rememberCluster, requireOwn, savedPassword, savePassword, scramVerifier } from './pg-auth.ts';
 
 const ROOT = join(import.meta.dirname, '..');
 const PGDATA = join(ROOT, '.pgdata');
@@ -29,20 +32,146 @@ export function ownsPg(url: string): boolean {
 }
 
 /** adopt: a server already answering on the port counts as ours (the main checkout's dev cluster). A worktree's test
- *  cluster passes false: it must be its own .pgdata, never whichever cluster happens to serve the port (#4413). */
+ *  cluster passes false: it must be its own .pgdata, never whichever cluster happens to serve the port (#4413).
+ *  #4946: a cluster in `dir` made before it asked for a password is given one here. Only ever the one in `dir`, and only
+ *  once the live server has said that its data folder is `dir`. An adopted server of another checkout is never changed,
+ *  and is refused while it takes sign-ins without a password. */
 export function ensurePg(dir = PGDATA, port = 5434, adopt = true): void {
-  if (adopt && answers(port)) return;
-  if (!existsSync(join(dir, 'PG_VERSION'))) {
-    const i = spawnWithin(join(BIN, 'initdb.exe'), ['-D', dir, '-U', 'cb', '--auth=trust', '-E', 'UTF8'], { stdio: 'pipe', encoding: 'utf8' },
-      INITDB, `initdb in ${dir} (delete that folder before the next try)`);
+  if (adopt && answers(port)) {
+    const mine = existsSync(join(dir, 'PG_VERSION')) && clusterPort(dir) === port ? askServer(dir, port) : undefined;
+    if (!mine?.as) return refuseOpen(port);
+    requirePassword(dir, port, mine.as);
+    rememberCluster(port, dir); // other checkouts use the dev cluster too: where its password is
+    return;
+  }
+  if (!existsSync(join(dir, 'PG_VERSION'))) create(dir);
+  if (!running(dir)) {
+    requireOwn(dir); // the server runs what this folder's settings say, as this user
+    start(dir, port, adopt);
+  }
+  const at = clusterPort(dir) ?? port;
+  if (!takesNoPassword(dir) && !savedPassword(dir)) return; // given a password some other way: nothing to do here
+  // pg_ctl status only says that some process has postmaster.pid's number: after a crash it can be another cluster's
+  const mine = askServer(dir, at);
+  if (!mine.as) {
+    throw new Error(`the server on 127.0.0.1:${at} is not the cluster in ${dir}, or refuses its password (it answered: ${mine.said}). Nothing was changed. `
+      + `If no Postgres runs from that folder, its postmaster.pid is stale: delete ${join(dir, 'postmaster.pid')} and run this again.`);
+  }
+  requirePassword(dir, at, mine.as);
+  rememberCluster(at, dir); // other checkouts may use it (5434, served by whichever started it): where its password is
+}
+
+function create(dir: string): void {
+  requireOwn(dir); // before it is made: whoever owns the folder it goes in could swap it
+  mkdirSync(dir, { recursive: true });
+  lockDown(dir);
+  const password = newPassword();
+  // initdb wants an empty folder, so it reads the password from a file elsewhere, closed to others like the cluster
+  const stage = mkdtempSync(join(tmpdir(), 'cb-pgpw-'));
+  try {
+    lockDown(stage);
+    writeFileSync(join(stage, 'password'), `${password}\n`);
+    const i = spawnWithin(join(BIN, 'initdb.exe'), ['-D', dir, '-U', 'cb', '--auth=scram-sha-256', `--pwfile=${join(stage, 'password')}`, '-E', 'UTF8'],
+      { stdio: 'pipe', encoding: 'utf8' }, INITDB, `initdb in ${dir} (delete that folder before the next try)`);
     // #4401: an initdb that never started has no output: say why, and where it was looked for
     if (i.status !== 0) {
       const hint = (i.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' ? ` (no initdb.exe in ${BIN}: set CB_PG_BIN to PostgreSQL's bin folder)` : '';
       const why = i.error ? `${i.error.message}${hint}` : (i.stderr || i.stdout);
       throw new Error(`could not create Postgres cluster in ${dir}: ${why}`);
     }
+  } finally { rmSync(stage, { recursive: true, force: true }); }
+  savePassword(dir, password);
+}
+
+/** How to sign in as cb: with no password, or with one by SCRAM and nothing else. */
+type SignIn = { password: string; scram: boolean };
+const NO_PASSWORD: SignIn = { password: '', scram: false };
+const bySCRAM = (password: string): SignIn => ({ password, scram: true });
+
+/** psql as cb, with exactly this password and never one from a password file or a prompt. With a password, PostgreSQL
+ *  16's require_auth refuses every other kind of sign-in: whatever holds the port is never sent the password itself. */
+function psql(port: number, statement: string, how: SignIn) {
+  return spawnWithin(join(BIN, 'psql.exe'), ['-X', '-w', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-p', String(port), '-U', 'cb', '-d', 'postgres', '-Atq', '-f', '-'],
+    { input: statement, encoding: 'utf8', env: { ...process.env, PGPASSWORD: how.password, PGPASSFILE: 'NUL', PGCONNECT_TIMEOUT: '10',
+      PGSSLMODE: 'disable', PGREQUIREAUTH: how.scram ? 'scram-sha-256' : undefined } }, QUICK, `psql on port ${port}`);
+}
+
+export const samePath = (a: string, b: string) => {
+  const real = (p: string) => { try { return realpathSync.native(p).toLowerCase(); } catch { return resolve(p).toLowerCase(); } };
+  return real(a) === real(b);
+};
+const takesNoPassword = (dir: string) => readFileSync(join(dir, 'pg_hba.conf'), 'utf8').search(TRUST) >= 0;
+
+/** Asks the live server on the port which data folder it serves. `as`: how it was reached, only when that is `dir`. */
+function askServer(dir: string, port: number): { as?: SignIn; said: string } {
+  const password = savedPassword(dir);
+  // without a password first where the folder's rules allow it: that sends nothing secret
+  const ways = [...(takesNoPassword(dir) ? [NO_PASSWORD] : []), ...(password ? [bySCRAM(password)] : [])];
+  let said = 'nothing';
+  for (const how of ways) {
+    const r = psql(port, 'show data_directory', how);
+    const folder = String(r.stdout ?? '').trim();
+    if (r.status === 0 && samePath(folder, dir)) return { as: how, said: folder };
+    said = r.status === 0 ? `its data folder is ${folder}` : String(r.stderr || r.error?.message).trim();
   }
-  if (running(dir)) return;
+  return { said };
+}
+
+// a pg_hba.conf line whose method is trust (initdb --auth=trust wrote one per kind of connection)
+const TRUST = /^([ \t]*(?:local|host[a-z]*)[ \t][^#\r\n]*[ \t])trust(?=[ \t]*(?:#|\r?$))/gm;
+
+/** Converts a cluster that takes sign-ins without a password: close its folder, set a password, then require it. Each
+ *  step may be repeated: pg_hba.conf changes last, so a run cut short is finished by the next one. */
+function requirePassword(dir: string, port: number, how: SignIn): void {
+  if (!takesNoPassword(dir)) return;
+  const hba = join(dir, 'pg_hba.conf');
+  const rules = readFileSync(hba, 'utf8');
+  lockDown(dir);
+  const password = savePassword(dir);
+  const set = psql(port, `alter role cb password '${scramVerifier(password)}';`, how);
+  if (set.status !== 0) {
+    throw new Error(`could not give the Postgres in ${dir} a password, so it still takes sign-ins without one: ${set.stderr || set.error?.message}`);
+  }
+  writeFileSync(hba, rules.replace(TRUST, '$1scram-sha-256'));
+  spawnWithin(pgCtl, ['-D', dir, 'reload'], { stdio: 'ignore' }, QUICK, `pg_ctl reload in ${dir}`);
+  if (psql(port, 'select 1', NO_PASSWORD).status === 0) throw new Error(`the Postgres in ${dir} still takes sign-ins without a password: look at ${hba}`);
+  const signedIn = psql(port, 'select 1', bySCRAM(password));
+  if (signedIn.status !== 0) throw new Error(`the Postgres in ${dir} now refuses its own password (${passwordFile(dir)}): ${signedIn.stderr}`);
+  console.error(`the Postgres in ${dir} (port ${port}) now needs a password, kept in ${passwordFile(dir)}. This checkout's cb, server and tests read it by themselves. `
+    + 'A checkout or release older than #4946 now fails there with "no password supplied": merge main into it, or until then set PGPASSWORD in its shell to the line in that file.');
+}
+
+/** The folders of this repository's worktrees, as git lists them (the main checkout too); none where there is no git. */
+export function ownWorktrees(root: string): string[] {
+  const env = { ...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_COMMON_DIR: undefined };
+  const r = spawnSync('git', ['-C', root, 'worktree', 'list', '--porcelain'], { encoding: 'utf8', env, windowsHide: true, timeout: QUICK });
+  return r.status === 0 ? [...r.stdout.matchAll(/^worktree (.+?)\r?$/gm)].map((m) => resolve(m[1]!)) : [];
+}
+
+/** Why an open cluster is refused. `folder` is only what whatever answers on the port says, and anyone may answer there:
+ *  it is never repeated and no command is built from it. A command is given only when it names a worktree git knows, and
+ *  is then built from git's spelling of it. */
+export function openRefusal(port: number, folder: string, trees: string[]): string {
+  const refused = `the Postgres on 127.0.0.1:${port} takes sign-ins without a password, from any user of this PC, so it is not used. Its databases stay as they are.`;
+  const tree = trees.find((t) => samePath(join(t, '.pgdata'), folder));
+  if (!tree) {
+    return `${refused} It is not a cluster of any worktree of this repository, so no command is given for it: stop that cluster from where it was started, `
+      + `or have it ask for a password (netstat -ano shows which process listens on the port).`;
+  }
+  // a checkout with this code gives its own cluster a password and keeps it running; any other can only be stopped
+  const fix = existsSync(join(tree, 'db', 'pg-auth.ts')) ? `node "${join(tree, 'db', 'setup.ts')}" --test` : `"${pgCtl}" -D "${join(tree, '.pgdata')}" stop`;
+  return `${refused} It is the cluster of the checkout ${tree}. Run: ${fix}`;
+}
+
+/** #4946: another checkout's cluster that takes sign-ins without a password is not used: using it would keep the hole
+ *  open. It is that checkout's to change. Only this repo's kind of cluster (.pgdata): one started by hand is its owner's. */
+function refuseOpen(port: number): void {
+  const r = psql(port, 'show data_directory', NO_PASSWORD);
+  const folder = String(r.stdout ?? '').trim();
+  if (r.status === 0 && basename(folder) === '.pgdata') throw new Error(openRefusal(port, folder, ownWorktrees(ROOT)));
+}
+
+function start(dir: string, port: number, adopt: boolean): void {
   // stdio 'ignore': the postmaster inherits pg_ctl's handles, so a pipe here never closes and spawnSync hangs.
   const log = join(dir, 'server.log');
   // A worktree's cluster listens on 127.0.0.1 only (the test URL's host): with the default 'localhost', a port another
@@ -70,7 +199,7 @@ function startInheritingNothing(args: string[], what: string) {
   // $p.Handle: read before the exit, so ExitCode is kept; never -Wait, which waits for the postmaster too
   const ps = `$p = Start-Process -FilePath ${q(pgCtl)} -ArgumentList ${q(line)} -WindowStyle Hidden -PassThru; $null = $p.Handle; $p.WaitForExit(); exit $p.ExitCode`;
   return spawnWithin(POWERSHELL, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')],
-    { stdio: 'ignore' }, START, what);
+    { stdio: 'ignore', env: { ...process.env, PGPASSWORD: undefined } }, START, what); // the server needs no client password
 }
 
 const answers = (port: number) =>

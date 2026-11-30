@@ -3,8 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import postgres from 'postgres';
-import { TEST_URL } from './helpers.ts'; // also the claude_board_test* guard
+import { TEST_URL, postgres } from './helpers.ts'; // also the claude_board_test* guard
 import { ensureTestPg } from '../db/pg.ts';
 
 test('schema.sql applies to a brand-new database, twice', { timeout: 120_000 }, async () => {

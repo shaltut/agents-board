@@ -12,13 +12,14 @@
 import postgres from 'postgres';
 import { join } from 'node:path';
 import { readRoleSeeds } from './roles.ts';
+import { localAuth } from './pg-auth.ts';
 
 type Rows = Map<string, string>; // what it is (a name) -> a fingerprint of how it is defined
 export type Report = { lines: string[]; findings: number };
 
 /** One read-only look: pg_catalog first on the path, so no object made by anyone answers for a built-in name. */
 export async function readOnly<T>(url: string, work: (sql: any) => PromiseLike<T>): Promise<T> {
-  const client = postgres(url, { max: 1, onnotice: () => {},
+  const client = postgres(url, { ...localAuth(url), max: 1, onnotice: () => {},
     connection: { application_name: 'cb-audit', default_transaction_read_only: true, search_path: 'pg_catalog, pg_temp', statement_timeout: 120_000 } });
   try { return await client.begin('isolation level repeatable read read only', (sql: any) => work(sql)) as T; }
   finally { await client.end(); }
