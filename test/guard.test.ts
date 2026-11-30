@@ -3499,6 +3499,8 @@ test('#5116: a seat-variable change inside backticks, or in what script -c, watc
     "flock /tmp/l -c 'env -i claude'", "flock -n /tmp/l -c 'unset CB_AGENT; claude'",
     // watch
     "watch 'env -i claude'", "watch -n 5 'env -u CB_ROLE claude'", 'watch -n1 "env -i claude"', "watch 'unset CB_ROLE; claude'", "timeout 5 watch 'env -i claude'",
+    // the string attached to -c, and the program after a group opens
+    "script -qc'env -i claude' x", "flock /tmp/l -c'unset CB_ROLE; claude'", "(watch 'env -i claude')", "{ watch 'unset CB_ROLE; claude'; }", "ls && (script -qc 'env -i claude' x)",
     // inside another shell string
     `bash -c "watch 'env -i claude'"`, `bash -c "script -qc 'unset CB_ROLE; claude' x"`,
   ];
