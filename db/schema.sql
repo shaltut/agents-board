@@ -1870,9 +1870,9 @@ begin
         session_id = null,
         effort = case when excluded.actor = cb.sessions.actor then cb.sessions.effort end, -- #4766: kept as model is
         running_model = null, -- #4786: what ran before this bind says nothing about now; the relay reads it again
-        -- #5063: a new actor or project on the pane starts clean rather than inheriting the previous seat's folder
-        cwd = case when excluded.actor = cb.sessions.actor and coalesce(excluded.project, cb.sessions.project) is not distinct from cb.sessions.project
-                   then cb.sessions.cwd end;
+        -- #5063: a new actor taking over the pane starts clean; the same actor re-binding (even to another project from
+        -- the dashboard) keeps its recorded folder until it runs cb iam elsewhere
+        cwd = case when excluded.actor = cb.sessions.actor then cb.sessions.cwd end;
   -- a name binding again is a new session: a closing mark the supervisor left on its old rows no longer applies (#3601)
   update cb.sessions s set closing_at = null where s.actor = trim(actor) and s.closing_at is not null;
   return trim(actor);

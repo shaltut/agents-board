@@ -315,12 +315,12 @@ test('#5063: pane takeover clears stale cwd in cb.iam and cb.inbox, and a lead b
   const [actorTakeover] = await sql`select actor, cwd from cb.sessions where machine = 'pc' and pane = 'p-to'`;
   assert.equal(actorTakeover!.actor, 'B2@pc');
   assert.equal(actorTakeover!.cwd, null, 'new actor taking over pane must clear stale cwd');
-  // Same actor moving to another project also clears cwd
+  // Same actor moving to another project (e.g. from the dashboard) keeps cwd so its worktree stays protected
   await sql`select cb.seat_cwd('pc', 'p-to', ${wtTakeover}, 'B2@pc')`;
   await sql`select cb.iam('pc', 'p-to', 'B2@pc', 'other', 'builder')`;
   const [projSwitch] = await sql`select project, cwd from cb.sessions where machine = 'pc' and pane = 'p-to'`;
   assert.equal(projSwitch!.project, 'other');
-  assert.equal(projSwitch!.cwd, null, 'moving pane to another project must clear stale cwd');
+  assert.equal(projSwitch!.cwd, wtTakeover, 'same actor moving to another project must keep cwd');
 
   // 2. cb.inbox: new agent session_id on a reused pane clears stale cwd; same session_id keeps it
   await sql`select cb.iam('pc', 'p-sid', 'B1@pc', 'demo', 'builder')`;
