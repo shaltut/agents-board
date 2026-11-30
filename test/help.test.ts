@@ -78,6 +78,15 @@ test('#5168: tell help derives its delay from the relay settle constant', () => 
   assert.doesNotMatch(r.out, /up to 2 minutes/);
 });
 
+test('#660: relay help says an unconfirmed Pi submission is sent once, never resent, and where to look', () => {
+  const r = cb(['help', 'relay']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /DELIVERY_UNCONFIRMED/);
+  assert.match(r.out, /not resent|does not resend/i);
+  assert.match(r.out, /herdr agent read/);
+  assert.match(r.out, /cb faults/);
+});
+
 test('#5127: tick help shows PR-specific markers for intentional closes and partial merges', () => {
   const r = cb(['help', 'tick']);
   assert.equal(r.code, 0, r.err);
