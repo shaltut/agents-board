@@ -3181,6 +3181,20 @@ const CODE_WRITE = new RegExp([
   String.raw`(?<!\w)(?:File\.(?:delete|write|rename|unlink)|FileUtils\.\w+)`,
   String.raw`(?<![.\w])unlink(?!\w)`,
 ].join('|'), 'i');
+// a statement that keeps a fence path in a name (a string, or a path put together), and a later write through that
+// name: its first argument, the destination of a copy, move or link, or a method on it. Written as data, it is a read.
+// The names are capped, which keeps the pass linear
+const HELD_NAMES = 16;
+const KEPT_PATH = new RegExp(String.raw`^\x01[ \t]*(?:(?:const|let|var|my|local|our)[ \t]+)?\$?([A-Za-z_]\w{0,63})[ \t]*=[ \t]*(?=[rbfu]{0,2}[\x22\x27\x60]|(?:os\.path\.\w+|path\.\w+|(?:pathlib\.)?Path)(?!\w))`);
+const writtenThrough = (names) => {
+  const name = String.raw`\$?(?:${[...names].join('|')})(?!\w)`;
+  return new RegExp([
+    String.raw`(?<!\w)open[ \t]*\([ \t]*${name}[ \t]*,[ \t]*(?:mode[ \t]*=[ \t]*)?[\x22\x27][rbt]{0,2}[wax+]`,
+    String.raw`(?<!\w)(?:unlink|os\.(?:remove|unlink|rmdir|removedirs|truncate|chmod|chown|mkdir|makedirs|rename|renames|replace)|shutil\.rmtree|${FS_CALL}Sync|fs(?:\.promises)?\.${FS_CALL}|File\.(?:delete|write|unlink|rename)|FileUtils\.\w+)[ \t]*[( ][ \t]*${name}`,
+    String.raw`(?<!\w)(?:os\.(?:replace|renames?|symlink|link)|shutil\.(?:copy\w{0,8}|move)|(?:fs(?:\.promises)?\.)?(?:rename|copyFile|cp|symlink|link)Sync|fs(?:\.promises)?\.(?:rename|copyFile|cp|symlink|link)|File\.rename)[ \t]*\([^()]{0,200},[ \t]*${name}`,
+    String.raw`(?<![\w.])(?:(?:pathlib\.)?Path\([ \t]*)?${name}[ \t]*\)?[ \t]*\.[ \t]*(?:write_text|write_bytes|unlink|rmdir|rmtree|touch|symlink_to|hardlink_to|rename)[ \t]*\(`,
+  ].join('|'));
+};
 function codeHeredocs(text) {
   if (!text.includes('<<')) return text;
   const lines = text.split('\n'), out = [];
@@ -3282,11 +3296,14 @@ function fenceWriteOne(command, statements = false) {
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
-  let inFence = false;
-  const printed = lonePrint(command);
+  let inFence = false, through = null;
+  const printed = lonePrint(command), held = new Set();
   for (const seg of text.match(SEGMENTS) ?? []) {
     if (statements && seg.startsWith(CODE_MARK)) {
-      if ((inFence || fencePath(seg)) && CODE_WRITE.test(seg)) return FENCE;
+      const fenced = inFence || fencePath(seg);
+      if ((fenced && CODE_WRITE.test(seg)) || through?.test(seg)) return FENCE;
+      const kept = fenced && held.size < HELD_NAMES && KEPT_PATH.exec(seg);
+      if (kept && !held.has(kept[1])) through = writtenThrough(held.add(kept[1]));
       continue;
     }
     // #4590: a cd's own redirect is opened by the shell before cd runs, so it is judged by its own target, never skipped

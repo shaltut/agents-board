@@ -189,11 +189,24 @@ const CODE_WRITES = [
   `& 'C:\\Program Files\\Python312\\python.exe' -c "import os; os.remove('.codex/hooks.json')"`,
   `cd ~/.codex && /usr/local/bin/python3.11 -c "import os; os.remove('hooks.json')"`,
   `/c/tools/py.exe -c "import shutil; shutil.rmtree('.codex')"`,
+  // the path kept in a name by one statement and written through it by a later one
+  `node -e "const f = 'opencode.json'; require('fs').writeFileSync(f, '{}')"`,
+  `python -c "p = '.codex/hooks.json'; open(p, 'w').write('{}')"`,
+  "python3 - <<'EOF'\nfrom pathlib import Path\np = Path('.codex/hooks.json')\np.write_text('{}')\nEOF",
+  `python3 -c "import os; target = os.path.expanduser('~/.codex/hooks.json'); os.replace('/tmp/x', target)"`,
+  `node -e "const path = require('path'); const out = path.join(home, '.claude/settings.json'); fs.copyFileSync('x', out)"`,
+  `perl -e 'my $f = ".codex/hooks.json"; unlink $f;'`,
   // judged as python3 -c is today, whose write words reach further than a statement's
   `python.exe -c "json.dump({}, open(sys.argv[1], mode))" .codex/hooks.json`,
   `"/opt/py 3/bin/python3.13" -c "json.dump({}, handle)" opencode.json`,
 ];
 const CODE_FINE = [
+  // a name that holds a fence path and is read, or written elsewhere as data; another name written
+  `python -c "p = '.codex/hooks.json'; d = open(p).read(); open('/tmp/o', 'w').write(d)"`,
+  `python -c "p = 'opencode.json'; open('/tmp/o', 'w').write(p)"`,
+  `node -e "const f = 'opencode.json'; require('fs').writeFileSync('/tmp/o', f)"`,
+  `python3 -c "import os; src = '.codex/hooks.json'; out = '/tmp/o'; os.replace('/tmp/x', out)"`,
+  "python3 - <<'EOF'\nimport json\ncfg = json.load(open('opencode.json'))\nwith open('/tmp/o', 'w') as fh:\n    json.dump(cfg, fh)\nEOF",
   // #5093: such a spelling that only reads, and the word as part of a folder or a search
   `"C:/Program Files/Python312/python.exe" -c "print(open('opencode.json').read())"`,
   `/usr/bin/python3 -c "import json; print(json.load(open('.codex/hooks.json')))"`,
@@ -238,7 +251,8 @@ test('#5086: long inline scripts are judged in time', () => {
   for (const c of ['python -c "' + kb('a; ') + '" .codex/x', 'python -c "' + kb('\\"') + ' .codex/x', 'python "' + kb('\\" ') + '.codex/x', kb('python <<A\n') + '.codex/x', kb("node 'a;' ") + '.codex/x',
     'bash -c "' + kb("python -c 'a;' ") + '" .codex/x', kb('python ') + '.codex/x', 'python -c \'' + kb(';') + ' .codex/x', kb('python <<A ') + '\n' + kb('x\n') + '.codex/x', kb('\\') + 'python .codex/x',
     '"' + kb('/python') + 'x" -c "a" .codex/x', '"/python' + '1'.repeat(100000) + 'x" -c "a" .codex/x', kb('"/usr/bin/python" ') + 'json.dump( .codex/x', 'json.dump( ' + kb('"a b" ') + '.codex/x',
-    kb('/usr/bin/python3.1 -c "a(;)" ; ') + '.codex/x']) {
+    kb('/usr/bin/python3.1 -c "a(;)" ; ') + '.codex/x', 'python -c "' + Array.from({ length: 4000 }, (_, i) => `n${i} = '.codex/x'; `).join('') + kb('open(n1,1); ') + '"',
+    'python -c "n = \'.codex/x\'; open(' + ' '.repeat(100000) + 'x"', 'python -c "n = \'.codex/x\'; ' + kb('os.replace(a, ') + '"', 'python -c "' + 'a'.repeat(100000) + ' = \'.codex/x\'"']) {
     const t = process.hrtime.bigint();
     evaluate({ tool: 'shell', command: c, role: 'builder' });
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
