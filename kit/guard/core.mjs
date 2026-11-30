@@ -2247,81 +2247,71 @@ const PIPE_LITERAL = /^[^-$@(){}`;|,][^$@(){}`;|,]*$/;
 // Every path the stage WRITES must be a literal of its own. A copy writes its destination only (the source is read, so a piped
 // source is spared); a move takes its source away and writes its destination; any other writer writes its one path. A
 // destination built from the piped object ($_, .FullName, a block, Join-Path with them) is the piped object written
-// The end of a quoted run that starts at i ('' and "" inside a string are one quote of it, a backtick escapes in a double-quoted
-// one), or -1 when it does not close
-function pipeQuoteEnd(text, i) {
-  const q = text[i];
-  for (let j = i + 1; j < text.length; j++) {
-    if (q === '"' && text[j] === '`') j++;
-    else if (text[j] === q) {
-      if (text[j + 1] === q) j++;
-      else return j + 1;
-    }
-  }
-  return -1;
-}
-// The end of the block or expression that opens at i, { } or ( ) with any inside it, or -1 when it does not close
-function pipeBlockEnd(text, i) {
-  let depth = 0;
-  for (let j = i; j < text.length; j++) {
-    const c = text[j];
-    if (c === '`') j++;
-    else if (c === "'" || c === '"') {
-      j = pipeQuoteEnd(text, j) - 1;
-      if (j < 0) return -1;
-    } else if (c === '{' || c === '(') depth++;
-    else if ((c === '}' || c === ')') && --depth === 0) return j + 1;
-  }
-  return -1;
-}
-// The stage's words as PowerShell splits them: a quoted run, a block and an expression are one word with what touches them, a
-// backtick escapes the next character. An unclosed one gives null (the stage is unknown); an unmatched } or ) ends the stage (the
-// block or expression it is in closes there). At most 40 words, one pass: linear
+// The stage is not parsed as PowerShell to find the word it writes (the language has too many ways to hide one). It is spared
+// only in a plain shape the guard reads exactly: all printable ASCII; none of # , ( { @ a backtick < > ; & or a $( ) or ${ }; at
+// most one plain quoted word with no $ in it (the quote is closed in the stage); no variable but the piped object itself ($_ or
+// $PSItem), and that only as what a copy reads or a value; and the word written is one literal, given by -Path, -LiteralPath,
+// -FilePath, -Destination or the documented position. Anything else is refused (Copy-Item $_ "backup dir/$($_.Name)" too, by
+// design: write the destination plainly)
+const PIPE_PLAIN = /^[\x20-\x7e\t]*$/;
+const PIPE_NOT_PLAIN = /[#,({@`<>;&]|\$[({]/;
+const PIPE_TOKEN = /'[^'$]*'|"[^"$]*"|[^\s'"]+/y;
+const PIPE_PIPED = /^\$(?:_|psitem)$/i;
+const PIPE_CONSTANT = /^\$(?:true|false|null)$/i;
+// the stage's words, or null when it is not in the plain shape. A closing } of the block the stage is in may end it
 function pipeWords(rest) {
+  const text = rest.replace(/\s*\}\s*$/, '');
+  if (!PIPE_PLAIN.test(text) || PIPE_NOT_PLAIN.test(text) || /[})]/.test(text)) return null;
   const words = [];
-  let word = '';
-  for (let i = 0; i < rest.length && words.length < 40;) {
-    const c = rest[i];
-    if (/\s/.test(c)) {
-      if (word !== '') words.push(word);
-      word = '';
+  let quoted = 0;
+  for (let i = 0; i < text.length;) {
+    if (/\s/.test(text[i])) {
       i++;
-    } else if (c === '`') {
-      word += rest.slice(i, i + 2);
-      i += 2;
-    } else if (c === "'" || c === '"' || c === '{' || c === '(') {
-      const end = c === '{' || c === '(' ? pipeBlockEnd(rest, i) : pipeQuoteEnd(rest, i);
-      if (end < 0) return null;
-      word += rest.slice(i, end);
-      i = end;
-    } else if (c === '}' || c === ')') break;
-    else {
-      word += c;
-      i++;
+      continue;
     }
+    PIPE_TOKEN.lastIndex = i;
+    const m = PIPE_TOKEN.exec(text);
+    if (!m || words.length >= 40) return null;
+    const w = m[0];
+    // a quote glued to other text (a'b c') is not one plain quoted word; one run only
+    if (/['"]/.test(w)) {
+      if (!/^(?:'[^']*'|"[^"]*")$/.test(w) || ++quoted > 1) return null;
+      const inner = w.slice(1, -1);
+      if (inner === '' || inner.startsWith('-')) return null;
+      words.push({ text: inner, quoted: true });
+    } else {
+      if (w.includes("$") && !PIPE_PIPED.test(w) && !PIPE_CONSTANT.test(w.slice(w.indexOf(":") + 1))) return null;
+      words.push({ text: w, quoted: false });
+    }
+    i = PIPE_TOKEN.lastIndex;
   }
-  if (word !== '') words.push(word);
   return words;
 }
 function pipeOwnPath(name, rest) {
   const kind = /^(?:copy-item|cpi|cp|copy)$/i.test(name) ? 'copy' : /^(?:move-item|mi|mv|move)$/i.test(name) ? 'move' : 'one';
   const words = pipeWords(rest);
   if (words === null) return false;
-  let path, dest;
+  let path, dest, paths = 0, dests = 0;
   const positional = [];
   for (let i = 0; i < words.length; i++) {
-    const w = words[i];
-    if (!w.startsWith('-')) {
+    const { text: w, quoted } = words[i];
+    if (quoted || !w.startsWith('-')) {
       positional.push(w);
       continue;
     }
-    const colon = w.indexOf(':'), option = colon < 0 ? w : w.slice(0, colon), value = colon < 0 ? words[i + 1] ?? '' : w.slice(colon + 1);
-    if (kind !== 'one' && /^-destination$/i.test(option)) dest = value;
-    else if (PIPE_PATH_OPTION.test(option)) path = value;
-    else if (PIPE_SWITCH.test(option)) continue;
+    const colon = w.indexOf(':'), option = colon < 0 ? w : w.slice(0, colon), value = colon < 0 ? words[i + 1]?.text ?? '' : w.slice(colon + 1);
+    if (kind !== 'one' && /^-destination$/i.test(option)) {
+      dest = value;
+      dests++;
+    } else if (PIPE_PATH_OPTION.test(option)) {
+      path = value;
+      paths++;
+    } else if (PIPE_SWITCH.test(option)) continue;
     else if (!PIPE_VALUE_OPTION.test(option)) return false;
     if (colon < 0) i++;
   }
+  // a path or destination given twice, or by name and by position, is not read: refused
+  if (paths > 1 || dests > 1 || (kind === 'one' && path !== undefined && positional.length > 0 && !words.some((x) => /^-value$/i.test(x.text)))) return false;
   const first = path ?? positional[0], second = dest ?? (path === undefined ? positional[1] : positional[0]);
   const literal = (w) => w !== undefined && PIPE_LITERAL.test(w);
   if (kind === 'one') return literal(first);

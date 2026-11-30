@@ -32,6 +32,7 @@ test('#5124: a writing cmdlet fed a fenced path through the pipe is refused; rea
     'gi ' + F + ' | Set-Content -Value a` b', `gi ${F} | Set-Content -Value (1 + 2)`, `gi ${F} | Set-Content -Value { 1 + 2 }`, `gi ${F} | % { Set-Content -Value 'it''s here' $_ }`,
     `gi ${F} | Set-Content -Value 'a b out.txt`, `gi ${F} | Set-Content -Value "a b out.txt`, `gi ${F} | Set-Content -Value (a b out.txt`, `gi ${F} | % { Set-Content -Value @{ a = 'b c' } $_ }`,
     // PR 320 fifth check: no PowerShell parsing to find the written word; a stage is spared only in a plain ASCII shape
+    `gi ${F} | Set-Content -Path 'my out.txt' -Value 'a b'`, `gi ${F} | Set-Content -Value (1 + 2) out.txt`, `gi ${F} | % { Set-Content out.txt -Value 'it''s here' }`,
     `gi ${F} | Set-Content -Value x # note`, `gi ${F} | % { Set-Content -Value x # note\n $_ }`, `gi ${F} | % { Set-Content 'a', 'b' $_ }`, `gi ${F} | % { Set-Content -Value 'a', 'b' $_ }`,
     `gi ${F} | % { Set-Content -Value \u2018a b\u2019 $_ }`, `gi ${F} | % { Set-Content -Value \u201ca b\u201d $_ }`, `gi ${F} | % { Set-Content \u2013Value x $_ }`, `gi ${F} | % { Set-Content \u2014Value 'a b' $_ }`,
     `gi ${F} | % { Set-Content -Value "$(1 + 2)" $_ }`, `gi ${F} | % { Set-Content -Value "a $("b c") d" $_ }`, `gi ${F} | % { Set-Content -Value 'a' 'b' $_ }`, `gi ${F} | Set-Content -Value x, y`,
@@ -50,7 +51,9 @@ test('#5124: a writing cmdlet fed a fenced path through the pipe is refused; rea
     `gi ${F} | Set-Content -Value x out.txt`, `gi ${F} | Remove-Item -Path:dist`, `gi ${F} | Remove-Item -Confirm:$false dist`, `gi ${F} | Add-Content -Path 'log.txt' -NoNewline`,
     `gi ${F} | % { Copy-Item $_ backup.json }`, `gi ${F} | Move-Item x y`, `gi ${F} | Copy-Item -Path src.json -Destination dst.json`, `gi ${F} | Rename-Item a b`,
     `gi ${F} | Set-Content -Value 'a b' out.txt`, `gi ${F} | Set-Content "my out.txt" -Value x`, `gi ${F} | Remove-Item 'my dir'`, `gi ${F} | % { Copy-Item $_ 'my backup.json' }`,
-    `gi ${F} | Set-Content -Value (1 + 2) out.txt`, `gi ${F} | Set-Content -Path 'my out.txt' -Value 'a b'`, `gi ${F} | % { Set-Content out.txt -Value 'it''s here' }`,
+    `gi ${F} | Set-Content -Path 'my out.txt' -Value x`, `gi ${F} | Set-Content -Path out.txt -Value 'a b'`,
+    // by design (PR 320 fifth check): not in the plain shape, so refused: write it plainly
+    // (a second quoted word, an expression, a doubled quote, a destination built with a subexpression)
     `gi ${F} | Set-Content -Path out.txt -Value 'a b'`, `gi ${F} | Add-Content -LiteralPath log.txt -Value x`, `gi ${F} | Out-File -FilePath list.txt -Encoding utf8`, `gi ${F} | Copy-Item -Destination backup.json`,
     'gi README.md | Remove-Item', "'a' | Set-Content x.txt", 'ls dist | rm', 'gi src/x.ts | Move-Item -Destination y',
   ];
