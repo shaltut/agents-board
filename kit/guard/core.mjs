@@ -1828,11 +1828,14 @@ const pathWords = (seg) => (seg.match(PATH_WORD) ?? []).map((w) =>
 // one form per path, so one test covers every spelling: a relative one joined to the folder the shell stands in, then
 // . and .. folded and each name's trailing dots and spaces cut, as Windows cuts them
 const ROOTED = /^(?:[\\/~$%!]|[a-z]:)/i;
+const DRIVE_ROOT = new RegExp(String.raw`^(?:[a-z]:|${SYSTEM_DRIVE})$`, 'i');
 function canonical(word, here = null) {
   const path = here && !ROOTED.test(word) ? `${here}/${word}` : word;
   const lead = /^\/*/.exec(path)[0], parts = [];
   for (const raw of path.slice(lead.length).split('/')) {
     if (raw === '..') {
+      // .. at a drive's or a share's root stays there
+      if (parts.length && (DRIVE_ROOT.test(parts.at(-1)) || (lead.length > 1 && parts.length < 3))) continue;
       if (parts.length && parts.at(-1) !== '..') parts.pop();
       else if (!lead) parts.push(raw);
       continue;
@@ -1854,6 +1857,10 @@ function movedTo(seg, here) {
   const at = to.find((p) => SYSTEM_ABOVE.test(p)) ?? to.at(-1);
   return at && at.length <= 300 ? at : null;
 }
+// the way back: cd - to the folder the last cd left, popd to the one the last pushd left
+const PUSHES = /^\s*(?:pushd|push-location)\s/i;
+const POPS = /^\s*(?:popd|pop-location)(?![\w-])/i;
+const CD_BACK = /^\s*(?:cd|chdir|set-location|sl|pushd|push-location)\s+-(?![\w-])/i;
 const composed = (seg) => {
   if (!OPENCODE_STEP.test(seg)) return false;
   const joins = JOINS.test(seg);
@@ -1872,7 +1879,7 @@ const AT_COMMAND = String.raw`^(?:[^{]*\{)?(?:[\s({&"']|sudo(?=\s)|cmd(?:\.exe)?
 // shell stands in
 const COPIERS = new RegExp(AT_COMMAND + String.raw`(copy-item|cpi|cp|copy|xcopy|move-item|mi|mv|move|ln)(?:\.exe)?(?![\w.\\/-])`, 'i');
 const VALUE_OPTION = /^-(?:filter|include|exclude|erroraction|ea|errorvariable|ev|warningaction|wa|credential|tosession|fromsession)$/i;
-const CMD_SWITCH = /^\/(?:-?[a-z?]|compress|sparse|exclude)(?::.*)?$/i;
+const XCOPY_SWITCH = /^\/(?:-?[a-z?]|compress|sparse|exclude)(?::.*)?$/i;
 function noDestination(seg) {
   const m = COPIERS.exec(seg);
   if (!m) return false;
@@ -1882,7 +1889,7 @@ function noDestination(seg) {
   let operands = 0;
   for (let i = 0; i < args.length; i++) {
     if (VALUE_OPTION.test(args[i])) i++;
-    else if (!args[i].startsWith('-') && !(cmd && CMD_SWITCH.test(args[i]))) operands++;
+    else if (!args[i].startsWith('-') && !(cmd && XCOPY_SWITCH.test(args[i]))) operands++;
   }
   return operands < 2;
 }
@@ -3311,7 +3318,8 @@ function fenceWriteOne(command) {
   if (named && DEFINES_FN.test(blankQuoted(text))) return FENCE;
   if (named && (text.match(SEGMENTS) ?? []).some(cutsGitCall)) return FENCE;
   // here: the folder the shell stands in, followed only when the command names a parent of the machine-wide folder
-  let inFence = false, above = false, here = null;
+  let inFence = false, above = false, here = null, left = null;
+  const pushed = [];
   const printed = lonePrint(command);
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   for (const line of text.match(SEGMENTS) ?? []) {
@@ -3319,11 +3327,14 @@ function fenceWriteOne(command) {
     // #4590: a cd's own redirect is opened by the shell before cd runs, so it is judged by its own target, never skipped
     if (CD.test(seg)) {
       if (redirects(seg, false)) return FENCE;
-      here = parent ? movedTo(seg, here) : null;
+      const to = !parent ? null : CD_BACK.test(seg) ? left : movedTo(seg, here);
+      if (PUSHES.test(seg)) pushed.push(here);
+      [left, here] = [here, to];
       inFence = fenceDir(seg) || (above && SYSTEM_RELATIVE.test(` ${cdArgument(seg)}`)) || (!!here && SYSTEM_FENCE.test(` ${here}`));
       above = !inFence && endsAboveSystem(seg);
       continue;
     }
+    if (pushed.length && POPS.test(seg)) [left, here] = [here, pushed.pop()];
     const makes = MAKES_FOLDER.test(seg) || MAKES_BY_CALL.test(seg);
     if (parent && ((makes || writes(seg, printed)) && targetsData(seg, here) || renamesToOpencode(seg, here))) return FENCE;
     const relative = above && (SYSTEM_RELATIVE.test(seg) || (OPENCODE_STEP.test(seg) && pathWords(seg).includes('.')));

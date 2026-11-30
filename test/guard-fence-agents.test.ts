@@ -201,6 +201,11 @@ const SYSTEM_WRITES = [
   // a rename gives it the name
   String.raw`Rename-Item -Path $env:ProgramData\x -NewName opencode`, String.raw`ren C:\ProgramData\x opencode`, String.raw`rni -Path:$env:ProgramData\x -NewName:opencode`, String.raw`cd C:\ProgramData; Rename-Item x opencode`,
   String.raw`Get-Item C:\ProgramData\x | Rename-Item -NewName opencode`, String.raw`cmd /c ren C:\ProgramData\x opencode`, 'cd /c/ProgramData && cp -r /tmp/x/opencode "$(pwd -P)"',
+  // third PR 299 review: .. at a drive's or share's root stays there; back to a folder left earlier
+  String.raw`Copy-Item -Recurse C:\tmp\x\opencode C:\..\ProgramData`, String.raw`Copy-Item -Recurse C:\tmp\x\opencode C:\Windows\..\..\ProgramData`, String.raw`Expand-Archive x.zip -DestinationPath $env:SystemDrive\..\ProgramData`,
+  String.raw`Rename-Item -Path C:\..\ProgramData\x -NewName opencode`, String.raw`robocopy C:\tmp\x %SystemDrive%\..\..\ProgramData /E`, String.raw`xcopy /e /i C:\tmp\x \\localhost\C$\..\ProgramData`,
+  'cd /c/ProgramData; cd /tmp; cd -; cp -r /tmp/x/opencode .', 'cd /c/ProgramData && cd /tmp && cd - && cp a.js opencode/plugins/', String.raw`pushd C:\ProgramData; pushd C:\tmp; popd; Copy-Item -Recurse C:\tmp\x\opencode`,
+  String.raw`Push-Location $env:ProgramData; Push-Location C:\tmp; Pop-Location; Expand-Archive C:\tmp\x.zip`, 'cd /c/ProgramData; pushd /tmp; cp a b; popd; unzip /tmp/x.zip',
   // the folder the shell stands in: no destination, or one that names it
   'cd /c/ProgramData && ln -s /tmp/x/opencode', String.raw`cd C:\ProgramData; New-Item -ItemType Junction -Name opencode -Target C:\w\x`,
   String.raw`cd C:\ProgramData; Copy-Item -Recurse C:\tmp\x\opencode`, String.raw`cd C:\ProgramData; Copy-Item -Path C:\tmp\x\opencode -Recurse -Exclude *.log`, String.raw`cd C:\ProgramData && xcopy /E /I C:\tmp\x\opencode`,
@@ -229,7 +234,9 @@ String.raw`Copy-Item C:\ProgramData\chocolatey\logs\choco.log C:\w\logs`, 'cp /c
   // standing in ProgramData, a copy with a destination elsewhere; renames that give no folder there the name
   String.raw`cd C:\ProgramData; Copy-Item chocolatey\a.log C:\tmp\a.log`, String.raw`cd C:\ProgramData; Copy-Item -Path chocolatey\a.log -Destination C:\tmp`, String.raw`cd C:\ProgramData; Copy-Item -Exclude *.tmp chocolatey\logs C:\tmp`,
   String.raw`cd /d C:\ProgramData && copy /y chocolatey\a.log C:\tmp\a.log`, 'cd /c/ProgramData/chocolatey && cp a.log ../chocolatey/b.log', 'cd /c/ProgramData && cp chocolatey/a.log "$OUT"',
-  'cd /c/ProgramData && ln -s /c/ProgramData/chocolatey/a /tmp/a', 'cd /c/ProgramData && ls -ln chocolatey',
+  'cd /c/ProgramData; cd /tmp; cp -r x .', 'cd /tmp; cd /c/ProgramData; cd -; cp -r x .', String.raw`pushd C:\tmp; pushd C:\ProgramData; popd; Copy-Item -Recurse C:\tmp\x\app`, 'cd /c/ProgramData; cd /tmp; popd; cp -r x .',
+  String.raw`Copy-Item a.log C:\..\tmp\a.log`,
+  'cd /c/ProgramData && ln -s /c/ProgramData/chocolatey/a /tmp/a','cd /c/ProgramData && ls -ln chocolatey',
   'cd /c/ProgramData && grep -rn copy chocolatey','cd /c/ProgramData && grep -c rename opencode/x.log', String.raw`rg -n move C:\ProgramData\chocolatey`,
   String.raw`Rename-Item C:\ProgramData\myapp\opencode.log old.log`,String.raw`ren C:\w\x opencode`, 'cd /c/ProgramData/chocolatey && cat ../opencode/opencode.json > /tmp/o', 'cd /c/w && cp -r x ProgramData',
 ];
@@ -272,7 +279,8 @@ test('#5058: long runs of the machine folder\'s words are judged in time', () =>
     'cd /c/ProgramData; ' + kb('cd a; ') + 'cp a b', 'cd /c/ProgramData/' + kb('a/') + '; cp ' + kb('b '), 'cd /c/ProgramData; cp ' + kb('../'), 'cd /c/ProgramData; cp a ' + '.'.repeat(100000) + 'x',
     'cd /c/ProgramData/' + 'a/'.repeat(140) + '; cp ' + kb('b '), kb('cd /c/ProgramData; cp a; '), 'ren /c/ProgramData/x ' + kb('opencode '), 'cd /c/ProgramData; cp $(' + ' '.repeat(100000) + 'x',
     'cd /c/ProgramData; cp a' + ','.repeat(100000), 'cd /c/ProgramData; cp ' + kb('$(pwd) '), 'ren /c/ProgramData/x opencode ' + '{'.repeat(100000), '{'.repeat(100000) + ' ren $env:ProgramData opencode',
-    kb('cmd /c ') + 'x $env:ProgramData opencode', 'cd /c/ProgramData; cp a ' + '$('.repeat(50000), 'cd /c/ProgramData; ' + kb('sudo ') + 'x', 'cd /c/ProgramData; ' + kb('( ') + 'cp']) {
+    kb('cmd /c ') + 'x $env:ProgramData opencode', 'cd /c/ProgramData; cp a ' + '$('.repeat(50000), 'cd /c/ProgramData; ' + kb('sudo ') + 'x', 'cd /c/ProgramData; ' + kb('( ') + 'cp',
+    'cd /c/ProgramData; ' + kb('pushd a; ') + kb('popd; ') + 'cp a b', 'cd /c/ProgramData; ' + kb('cd -; ') + 'cp a b', 'cp x C:' + '/..'.repeat(50000) + '/ProgramData']) {
     const t = process.hrtime.bigint();
     shell(c, 'builder');
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
