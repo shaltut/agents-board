@@ -58,8 +58,8 @@ test('a name live on the board, or running in herdr, is skipped', () => {
   assert.equal(p.start.length, 3);
 });
 
-test('the Mac cap of 8 counts other live sessions: the rest are refused', () => {
-  const live = Array.from({ length: 6 }, (_, i) => ({ actor: `other-B${i}@macbook`, machine: 'macbook' }));
+test('#5212: the Mac cap of 12 counts other projects: the rest are refused', () => {
+  const live = Array.from({ length: 10 }, (_, i) => ({ actor: `other-B${i}@macbook`, machine: 'macbook' }));
   const p = planSquad('demo', squad, live, {});
   assert.equal(p.start.filter((l) => l.machine === 'macbook').length, 2);
   assert.deepEqual(p.refused, ['demo-B2@macbook', 'demo-R1@macbook']);
@@ -67,7 +67,7 @@ test('the Mac cap of 8 counts other live sessions: the rest are refused', () => 
 });
 
 test('the Mac cap also counts the agents herdr lists on the Mac (quiet or unnamed)', () => {
-  const p = planSquad('demo', squad, [], {}, 7);
+  const p = planSquad('demo', squad, [], {}, 11);
   assert.equal(p.start.filter((l) => l.machine === 'macbook').length, 1);
   assert.equal(p.refused.length, 3);
 });
@@ -89,7 +89,7 @@ test('agent get: exit 0 live, agent_not_found absent, anything else unknown', ()
 test('the Mac cap counts by the herdr label, whatever the machine key', () => {
   const sq = { ...squad, machines: { shaltoot: squad.machines.shaltoot, mac: squad.machines.macbook },
     roles: { ...squad.roles, builder: { count: 2, model: 'sonnet', machine: 'mac' }, reviewer: { count: 1, model: 'opus', machine: 'mac' }, owner: { model: 'sonnet', machine: 'mac' } } };
-  const live = Array.from({ length: 6 }, (_, i) => ({ actor: `other-B${i}@mac`, machine: 'mac' }));
+  const live = Array.from({ length: 10 }, (_, i) => ({ actor: `other-B${i}@mac`, machine: 'mac' }));
   const p = planSquad('demo', sq, live, {});
   assert.equal(p.start.filter((l) => l.machine === 'mac').length, 2);
   assert.equal(p.refused.length, 2);
@@ -200,9 +200,9 @@ const callFn = (r: any[]) => async (fn: string) => (fn === 'squad_get' ? squad :
 const paneOut = (id: string) => ({ status: 0, stdout: JSON.stringify({ result: { pane_id: id } }), stderr: '' });
 
 test('squad up: a quiet session that herdr lists is not started a second time', async () => {
-  const mac7 = { status: 0, stdout: JSON.stringify({ agents: Array.from({ length: 7 }, (_, i) => ({ name: `a${i}` })) }), stderr: '' };
+  const mac11 = { status: 0, stdout: JSON.stringify({ agents: Array.from({ length: 11 }, (_, i) => ({ name: `a${i}` })) }), stderr: '' };
   const f = fake((c) => {
-    if (c.args[0] === 'agent' && c.args[1] === 'list') return mac7;
+    if (c.args[0] === 'agent' && c.args[1] === 'list') return mac11;
     if (c.args[0] === 'agent' && c.args[1] === 'get') return /b1-macbook|o-claims-macbook/.test(c.args[2]!) ? OK : GONE;
     if (c.args[0] === 'tab') return paneOut('p1');
   });
@@ -215,8 +215,18 @@ test('squad up: a quiet session that herdr lists is not started a second time', 
   // #4860: a seat started by hand has no relay; the way back is squad up
   assert.match(out, /if it was started by hand[^\n]*close its pane and run cb squad up demo again: seats start only through cb squad up/);
   assert.match(out, /started demo-B2@macbook/);
-  assert.match(out, /refused demo-R1@macbook/); // 7 on the Mac + B2 = the cap of 8
+  assert.match(out, /refused demo-R1@macbook: the Mac already has 12 live sessions/);
   assert.ok(f.calls.filter((c) => c.args[1] === 'list').every((c) => c.timeout === 30_000));
+});
+
+test('#5212: squad planning allows twelve Mac sessions and refuses a thirteenth', () => {
+  const sq = { ...squad, roles: { ...squad.roles, builder: { ...squad.roles.builder, count: 8 },
+    reviewer: { ...squad.roles.reviewer, count: 3 } } };
+  assert.equal(planSquad('demo', sq, [], {}).start.filter((l) => l.herdr === 'macbook').length, 12);
+  const over = { ...sq, roles: { ...sq.roles, reviewer: { ...sq.roles.reviewer, count: 4 } } };
+  const p = planSquad('demo', over, [], {});
+  assert.equal(p.start.filter((l) => l.herdr === 'macbook').length, 12);
+  assert.equal(p.refused.length, 1);
 });
 
 test('squad up: a started session whose prompt failed prints the command to send it', async () => {
