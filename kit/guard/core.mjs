@@ -4853,7 +4853,8 @@ const requote = (s) => (s.includes("'") ? `"${s.replace(/["\\$`]/g, '\\$&')}"` :
 // timeout, and a timed-out hook allows; PR 135 review)
 const PRINTS = String.raw`(?:-[neE]{1,3}|--|'%[sb](?:\\n)?'|"%[sb](?:\\n)?"|%[sb])`; // echo's options, printf's format
 const SAYS = String.raw`(?:echo|printf)(?:[ \t]{1,4}${PRINTS}){0,3}[ \t]{1,4}`;
-const ECHOED = new RegExp(String.raw`\$\([ \t]{0,4}${SAYS}(["']?)([\w.-]+)\1[ \t]{0,4}\)|\`${SAYS}(["']?)([\w.-]+)\3\``, 'g');
+// (a word that starts with - is an option, echo -n, which prints nothing: not a name)
+const ECHOED = new RegExp(String.raw`\$\([ \t]{0,4}${SAYS}(["']?)(?!-)([\w.-]+)\1[ \t]{0,4}\)|\`${SAYS}(["']?)(?!-)([\w.-]+)\3\``, 'g');
 const EMPTY_BRACE = /\{([a-z]{1,3}),\}/gi;
 // what a shell leaves out of a word: a command that prints nothing, and an expansion with nothing in it, quoted or not
 const NOTHING = String.raw`(?:(?:echo|printf)[ \t]{1,4}(?:""|'')|true|false|echo|:)`;
@@ -4868,14 +4869,16 @@ const GAPS = new RegExp(GAP, 'g');
 // #5132: a seat variable's name (CB_ROLE ...) split the same ways, and by quotes around any letter ('C'B_ROLE): one gap per
 // alternative with no overlap (a quote is one gap, never also half of an empty pair), so a failed match cannot backtrack
 // into many ways. A match starts at its first letter only: linear
-const SEAT_GAP = String.raw`(?:\x60[ \t]{0,4}${NOTHING}[ \t]{0,4}\x60|\x60|\^|\\|\$(?=[\x22\x27])|[\x22\x27]|${EMPTY})`;
+// Any substitution glued in is a gap, whatever it holds (it may print nothing, or a letter): the name is read without it, judged
+// beside the command as written. Bounded, each alternative opens with a different character: no way to backtrack into many
+const SEAT_GAP = String.raw`(?:\x60[^\x60\n]{0,200}\x60|\$\([^()\n]{0,200}\)|\$\{[^}\n]{0,100}\}|\$[@*!1-9]|\^|\\|\$(?=[\x22\x27])|[\x22\x27])`;
 const SEAT_NAMES = ['CB_ROLE', 'CB_AGENT', 'CB_OPENCODE2_ACTIVE'];
 // Only where the shell takes the word as an argument (export, declare, env, unset ...): C""B_ROLE=x at the start of a command is not
 // an assignment in bash (the name must be unquoted), so it stays as it is
 const SEAT_SPLIT = new RegExp(String.raw`(?<=(?<![\w.-])(?:export|declare|typeset|local|readonly|unset|env|set|setx|printenv)(?![\w.-])[^;&|\n]{0,200})(?<![\w{$])(?:${SEAT_NAMES.map((n) => [...n].join(SEAT_GAP + '*')).join('|')})(?!\w)`, 'gi');
 const SEAT_GAPS = new RegExp(SEAT_GAP, 'g');
 // an empty substitution glued inside a word (r`true`m, r$(true)m, r$()m) is nothing: the word is rm
-const EMPTY_GLUED = new RegExp(String.raw`(?<=[\w.-])(?:\x60[ \t]{0,4}${NOTHING}[ \t]{0,4}\x60|\$\([ \t]{0,4}(?:${NOTHING}[ \t]{0,4})?\))+(?=[\w.-])`, 'g');
+const EMPTY_GLUED = new RegExp(String.raw`(?<=[\w.-])(?:\x60[^\x60\n]{0,200}\x60|\$\([^()\n]{0,200}\)|\$\{[^}\n]{0,100}\})+(?=[\w.-])`, 'g');
 const NAME_SET = /(?<![\w$-])\$?([a-z_]\w*)[ \t]*=[ \t]*(["']?)(git|gh|az)\2(?![\w=./\\-])/gi;
 const VAR_USE = /\$(?:\{(\w+)\}|(\w+))/g;
 // #4828: $x = git rev-parse main (PowerShell; no shell reads it as a string) runs git and $x takes the output, so it
@@ -4995,7 +4998,7 @@ const NAMES_WORDS = /\$(?:[@*\d]|\{!?(?:[@*]|\d))/;
 const NAMED_WORD = /\x22\$(?:([@*\d])|\{([@*]|\d+)\})\x22|\$\{([@*]|\d+)\}|\$([@*\d])/g;
 // #5132: a word taken into a variable, an array, a loop or a read goes on under another name, so the string cannot have the
 // words put in place either: a=$1, export a=$1, a=("$@"), printf -v a "$1", read a <<< "$1", for a; do, for a in "$@"
-const MOVES_WORDS = /\$\{!|\$\{(?:[@*]|\d+)(?![@*\d}])|(?<![\w-])(?:shift|set[ \t]+--|mapfile|readarray|getopts|read|printf[ \t]+-v)(?![\w-])|=[ \t]{0,4}[(\x22\x27]{0,2}\$[@*\d{]|(?<![\w-])for[ \t]+[\w]{1,64}[ \t]{0,4}(?:;|do(?![\w-])|in[ \t][^;\n]{0,400}\$[@*\d{])|<<<[ \t]{0,4}[\x22\x27]?\$[@*\d{]/;
+const MOVES_WORDS = /\$\{!|\$\{(?:[@*]|\d+)(?![@*\d}])|(?<![\w-])(?:shift|set[ \t]+--|mapfile|readarray|getopts|read|printf[ \t]+-v)(?![\w-])|=[^;&|\n]{0,300}?\$[@*\d{]|(?<![\w-])(?:for|select)[ \t]+[\w]{1,64}[ \t]{0,4}(?:;|do(?![\w-])|in[ \t][^;\n]{0,400}\$[@*\d{])|<<<[ \t]{0,4}[\x22\x27]?\$[@*\d{]/;
 const UNPLACED_WORDS = 'a split command word in a -c string whose later words the guard cannot put in place: write the command in the string';
 export function innerCommands(text) {
   const found = new Set(), done = new Set(), judged = new Set();
@@ -5004,11 +5007,13 @@ export function innerCommands(text) {
   let unplaced = false;
   // the string with the words after words[at] where it names them, as typed; null when they cannot be put there
   const placed = (code, words, at) => {
+    // out of room refuses: a command that spends it (many names of many words) must not get its later strings unjudged
     room -= words.length - at;
-    if (room < 0 || MOVES_WORDS.test(code)) return null;
+    if (room < 0) throw new Error(UNPLACED_WORDS);
+    if (MOVES_WORDS.test(code)) return null;
     const after = words.slice(at + 1), rest = after.slice(1).join(' ');
     room -= code.length + (code.match(NAMED_WORD)?.length ?? 0) * (rest.length + 1);
-    if (room < 0) return null;
+    if (room < 0) throw new Error(UNPLACED_WORDS);
     return code.replace(NAMED_WORD, (_m, quoted, braced, inBraces, bare) => {
       const name = quoted ?? braced ?? inBraces ?? bare;
       return name === '@' || name === '*' ? rest : after[name] ?? '';
