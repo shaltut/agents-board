@@ -900,6 +900,137 @@ test('glued redirects elsewhere, input redirects that only read, and arrows in t
   }
 });
 
+// #5094: a redirect target is one shell word however it is quoted, so a blank or a separator inside it ends nothing.
+// Only asked of evaluate(), never run
+const WORD_TARGETS = ['.claude/settings.json', '.claude-board/guard/core.mjs', '.codex/hooks.json', 'opencode.json', '.pi/settings.json'];
+const WORD_FORMS: ((p: string) => string)[] = [
+  (p) => `echo x > "a b/../${p}"`,
+  (p) => `echo x >> 'a b/../${p}'`,
+  (p) => `echo x 2> "a b/../${p}"`,
+  (p) => `echo x &> "a b/../${p}"`,
+  (p) => `echo x >| "a b/../${p}"`,
+  (p) => `echo x *> "a b/../${p}"`,
+  (p) => `echo x>"a b/../${p}"`,
+  (p) => `echo x > $'a b/../${p}'`,
+  (p) => `echo x > "a;b/../${p}"`,
+  (p) => `echo x > "a|b c/../${p}"`,
+  (p) => `echo x > "a & b/../${p}"`,
+  (p) => `echo x > "a (b) c/../${p}"`,
+  (p) => `echo x > " a/../${p}"`,
+  (p) => `echo x > a\\ b/../${p}`,
+  (p) => `echo x > "a b"/../${p}`,
+  (p) => `echo x > a" b"/../${p}`,
+  (p) => `echo x > "a $y b/../${p}"`,
+  (p) => `echo x > "a \\" b/../${p}"`,
+  (p) => `echo x > "a\nb/../${p}"`,
+  (p) => `echo x > "$(echo a b)/../${p}"`,
+  // PowerShell: curly quotes, a doubled quote, its backtick escape
+  (p) => `'x' > “a b/../${p}”`,
+  (p) => `'x' > ‘a b/../${p}’`,
+  (p) => `'x' > 'a '' b/../${p}'`,
+  (p) => `'x' > "a \x60" b/../${p}"`,
+  (p) => `'x' > a\x60 b/../${p}`,
+  // a command held in a string
+  (p) => `bash -c 'echo x > "a b/../${p}"'`,
+  (p) => `bash -c "echo x > \\"a b/../${p}\\""`,
+  (p) => `pwsh -c "'x' > 'a b/../${p}'"`,
+  (p) => `pwsh -c "'x' > ""a b/../${p}"""`,
+  (p) => `pwsh -c 'x > ''a b/../${p}'''`,
+  (p) => `pwsh -c "'x' > \x60"a b/../${p}\x60""`,
+  // quotes and a ) inside a substitution
+  (p) => `echo x > "$(echo "a b")/../${p}"`,
+  (p) => `echo x > "$(echo ")")/a b/../${p}"`,
+  (p) => `echo x > $(echo ")" 'a b')/../${p}`,
+  // PR 301 review: a quote put into a single-quoted command by closing it and opening it again
+  (p) => `bash -c 'echo x > '\\''a b/../${p}'\\'''`,
+  (p) => `sh -c 'echo x >'\\''a b/../${p}'\\'''`,
+  (p) => `bash -lc 'echo x >> '"'"'a b/../${p}'"'"''`,
+  (p) => `eval 'echo x > '\\''a b/../${p}'\\'''`,
+  (p) => `bash -c 'cat '\\''in file'\\'' > '\\''a b/../${p}'\\'''`,
+  (p) => `bash -c 'echo x > "it'\\''s b/../${p}"'`,
+  (p) => `bash -c 'echo x > '$'\\'''a b/../${p}'$'\\''''`,
+  (p) => `bash -c $'echo x > \\'a b/../${p}\\''`,
+  // PR 301 review: a curly quote is a plain character to bash
+  (p) => `echo x > 'a ’ b/../${p}'`,
+  (p) => `echo x > "a ” b/../${p}"`,
+  (p) => `echo x > 'a ‘ b/../${p}'`,
+  (p) => `echo x > "a “ b/../${p}"`,
+  // PR 301 re-review: a command quoted twice or three times over, where the inner command's quotes are escaped
+  (p) => `bash -c 'sh -c "echo x > \\"a b/../${p}\\""'`,
+  (p) => `bash -c 'eval "echo x > \\"a b/../${p}\\""'`,
+  (p) => `sh -c 'bash -lc "echo x >> \\"a b/../${p}\\""'`,
+  (p) => `eval 'eval "echo x > \\"a b/../${p}\\""'`,
+  (p) => `bash -c 'sh -c "bash -c \\"echo x > \\\\\\"a b/../${p}\\\\\\"\\""'`,
+  (p) => `eval 'sh -c "eval \\"echo x > \\\\\\"a b/../${p}\\\\\\"\\""'`,
+  (p) => `bash -c "sh -c \\"echo x > \\\\\\"a b/../${p}\\\\\\"\\""`,
+  (p) => `bash -c 'sh -c "echo x > \\"a b/../\\"${p}"'`,
+  // the same in PowerShell: a backtick escape or a doubled quote inside the outer single quotes
+  (p) => `pwsh -c 'pwsh -c "x > \x60"a b/../${p}\x60""'`,
+  (p) => `pwsh -c 'pwsh -c "x > ""a b/../${p}"""'`,
+  (p) => `pwsh -c 'iex "x > \x60"a b/../${p}\x60""'`,
+  // single quotes quoted again: escaped for the double quotes around them, doubled in PowerShell, or three deep
+  (p) => `bash -c "bash -c 'echo x > '\\\\''a b/../${p}'\\\\'''"`,
+  (p) => `pwsh -c "pwsh -c 'x > ''a b/../${p}'''"`,
+  (p) => `pwsh -c 'pwsh -c ''x > ''''a b/../${p}'''''''`,
+  (p) => `sh -c 'bash -c '\\''bash -c '\\''\\'\\'''\\''echo x > "a b/../${p}"'\\''\\'\\'''\\'''\\'''\\'''`,
+  (p) => `bash -c 'sh -c '\\''echo x > '\\''\\'\\'''\\''a b/../${p}'\\''\\'\\'''\\'''\\'''`,
+  // after text the quote reader cannot follow
+  (p) => `cat < in.txt; echo x > "a b/../${p}"`,
+  (p) => `ls # don't\necho x > "a b/../${p}"`,
+];
+
+test('a quoted or escaped redirect target is judged as the whole word', () => {
+  const passed: string[] = [];
+  for (const target of WORD_TARGETS) {
+    for (const form of WORD_FORMS) {
+      const c = form(target);
+      if (shell(c, 'builder')) passed.push(c);
+    }
+  }
+  for (const c of ['echo x > ".claude/x y/../settings.json"', 'echo x > "C:\\Users\\All Users\\opencode\\opencode.json"',
+    'echo x > "C:\\a b\\..\\Users\\someone\\.codex\\config.toml"']) if (shell(c, 'builder')) passed.push(c);
+  assert.deepEqual(passed.slice(0, 40), [], `${passed.length} of ${WORD_TARGETS.length * WORD_FORMS.length + 3} allowed`);
+});
+
+test('a read with an arrow in quoted text, and a redirect to an ordinary quoted file, pass', () => {
+  const blocked: string[] = [];
+  for (const role of ['builder', 'lead']) {
+    for (const c of [
+      'grep -n "a > b" ".claude/settings.json"',
+      'grep -rn "x -> y" ".codex/config.toml"',
+      'grep -n \'a > b\' ".claude/settings.json" "docs/a b.md"',
+      'jq \'.a > "x y"\' .claude/settings.json',
+      'awk \'$1 > "b c" {print}\' .claude/settings.json',
+      'cat .claude/settings.json > "my notes/out.txt"',
+      'cat ".codex/config.toml" > "a b/out.txt"',
+      'cat .claude/settings.json 2>"/tmp/x y.log"',
+      'echo "see > the .claude folder"',
+      'echo x > "a b/../.claude/skills/x/SKILL.md"',
+      'sed -n \'/<a>"/p\' .claude/settings.json',
+      'echo "<b>" "x" .claude/settings.json',
+      'Get-Content .claude/settings.json | Where-Object { $_ -match \'>\' }',
+      'grep -rn "f = () => \\"x\\"" .claude/settings.json',
+      'echo \'it\'\\\'\'s > here\' > "notes/a b.txt"',
+      'grep -n \'a ’ > b\' .claude/settings.json',
+      'git commit -m "fix: x > \'a b/../.claude/settings.json\' is refused"',
+    ]) if (!shell(c, role)) blocked.push(`${role}: ${c}`);
+  }
+  assert.deepEqual(blocked, []);
+});
+
+test('long runs of redirects and quotes are judged in time', () => {
+  const n = 40000;
+  for (const c of [`echo ${'>"'.repeat(n)} .codex`, `echo ${'> "a'.repeat(n)} .codex`, `echo ${'>">'.repeat(n)} .codex`,
+    `echo ${'>$('.repeat(n)} .codex`, `echo > "${'a '.repeat(n)}" .codex`, `echo ${'>\'a>"'.repeat(n)} .codex`, `echo ${'> a\\ '.repeat(n)} .codex`,
+    `echo ${'x > "a b" '.repeat(n)}.codex`, `echo < ${'>"x>\\"'.repeat(n)} .codex`, `echo ${'>\x60'.repeat(n)} .codex`, `echo ${'>"$('.repeat(n)} .codex`, `echo ${'>$("'.repeat(n)} .codex`,
+    `echo > "$(${'"'.repeat(n * 4)} .codex`, `pwsh -c "${'> ""'.repeat(n)} .codex`, `bash -c '${">'\\''".repeat(n)} .codex`, `${"\\'".repeat(n * 4)} > x .codex`, `bash -c '${'>\'"\'"\''.repeat(n)} .codex`,
+    `echo > ${'\\'.repeat(n * 8)} .codex`, `${'\\'.repeat(n * 8)}" > x .codex`, `bash -c '${'>\\"'.repeat(n)} .codex`, `bash -c '${'>""'.repeat(n)} .codex`, `echo > ${'"'.repeat(n * 8)} .codex`]) {
+    const t = process.hrtime.bigint();
+    shell(c, 'builder');
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+  }
+});
+
 test('a long run of redirects is judged in time', () => {
   for (const c of [`echo x${'>'.repeat(100000)}.codex`, `echo ${'x>.codex '.repeat(20000)}`, `echo x${'->'.repeat(50000)}.claude`, `tee .claude${'<'.repeat(100000)}`]) {
     const t = process.hrtime.bigint();
