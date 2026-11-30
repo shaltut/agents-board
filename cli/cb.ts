@@ -460,7 +460,7 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
         : { out: `nothing about "${q}" in ${scope} or any other project${oldHint}`, json: [] };
     }
     if (sub === 'list') {
-      if (o.project && a[0]) throw new Error('give the project once: cb mem list <project>, or cb mem list --project <project>');
+      if (a.length > 1 || (o.project && a[0])) throw new Error('give the project once: cb mem list <project>, or cb mem list --project <project>');
       const rows: any = await call('mem_list', { project: o.project ?? a[0] ?? sessionProject ?? null, kind: o.kind ?? null, include_old: !!o.all,
         ...(o.unused ? { unused_first: true } : {}) });
       const lines = rows.map((m: any) => memLine(m) + (!o.unused ? '' : m.last_used_at
