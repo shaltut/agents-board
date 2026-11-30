@@ -26,21 +26,24 @@ export function noticeWake(read: () => unknown, o: WakeOpts = {}): () => void {
   };
 }
 
+/** Recognized project-scoped 'cb' channel payload: "<scoped_table>:<project_slug>".
+ *  Matches the 5 tables cb.notify() scopes in db/schema.sql and cb.slug()'s [a-z0-9_.-]+ character set. */
+const SCOPED_PAYLOAD = /^(tasks|events|epics|huddles|memories):([a-z0-9_.-]+)$/;
+
 /** #3219: true when a 'cb' channel notice may affect a relay bound to myProject.
- *  Payload shapes: "<table>:<project>" targets one project; bare "<table>", "<table>:*", empty or anything unparsed is
- *  untargeted and always wakes. An unbound or not-yet-vouched relay (myProject null/empty) never skips (fail-open). */
+ *  Skips ONLY when myProject is non-empty and payload is a complete recognized "<scoped_table>:<project_slug>" whose
+ *  project differs from myProject. Bare tables, wildcards, unknown tables, extra colons, whitespace, empty or
+ *  unrecognized payloads, and unbound/unvouched relays (myProject null/empty) always fail open (return true). */
 export function noticeForProject(payload: unknown, myProject: string | null | undefined): boolean {
   if (!myProject) return true;
   if (typeof payload !== 'string') return true;
-  const colon = payload.indexOf(':');
-  if (colon < 0) return true;
-  const target = payload.slice(colon + 1).trim();
-  if (!target || target === '*') return true;
-  return target === myProject;
+  const m = SCOPED_PAYLOAD.exec(payload);
+  if (!m) return true;
+  return m[2] === myProject;
 }
 
-/** #3219: the bare table name from a 'cb' payload ("events:claude-board" -> "events") for web SSE and Telegram. */
+/** #3219: the bare table name from a recognized scoped 'cb' payload ("events:claude-board" -> "events") for web SSE and Telegram. */
 export function tableOf(payload: string): string {
-  const colon = payload.indexOf(':');
-  return colon < 0 ? payload : payload.slice(0, colon);
+  const m = SCOPED_PAYLOAD.exec(payload);
+  return m ? m[1]! : payload;
 }

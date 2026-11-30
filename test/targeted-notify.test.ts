@@ -111,8 +111,29 @@ test('cb.notify emits table:project for project writes and bare table (untargete
   assert.ok(askP.includes('asks'), `missing untargeted asks: ${askP}`);
   assert.ok(askP.includes('events'), `missing untargeted events: ${askP}`);
 
+  // 7b. Post-rebind recipients: W1 joins alpha huddle and holds alpha card, then rebinds to beta.
+  // Huddle lines and held-card edits/reassignments in alpha must notify beta too (not gamma).
+  await sql`select cb.ensure_project('gamma')`;
+  const hud = (await sql`select cb.huddle_open('Alpha sync', '["W1@testbox"]'::jsonb, null, 'ahmed', 'alpha') as id`)[0]!.id;
+  const held = (await sql`select cb.task_add(project => 'alpha', title => 'Held alpha card', status => 'in_progress', assignee => 'W1@testbox', actor => 'ahmed') as id`)[0]!.id;
+  await sql`select cb.iam(${M}, 'p1', 'W1@testbox', 'beta')`;
+
+  const hudSayP = await capture(() => sql`select cb.huddle_say(${String(hud)}, 'still in alpha huddle', 'ahmed')`);
+  assert.ok(hudSayP.includes('events:alpha') && hudSayP.includes('events:beta'), `missing rebound huddle member project: ${hudSayP}`);
+  assert.ok(!hudSayP.includes('events:gamma'), `should not wake unrelated gamma: ${hudSayP}`);
+
+  const heldNoteP = await capture(() => sql`select cb.log(project => 'alpha', summary => 'ping on held card', task_id => ${String(held)}, actor => 'ahmed')`);
+  assert.ok(heldNoteP.includes('events:alpha') && heldNoteP.includes('events:beta'), `missing rebound assignee project on note: ${heldNoteP}`);
+
+  const reassignP = await capture(() => sql`select cb.task_update(${String(held)}, '{"assignee":"W2@testbox"}'::jsonb, 'ahmed')`);
+  assert.ok(reassignP.includes('events:alpha') && reassignP.includes('events:beta'), `missing rebound previous-assignee project: ${reassignP}`);
+
+  // Board-generated direct message with project='alpha' addressed to W1 (now in beta) must also notify beta
+  const partMsgP = await capture(() => sql`insert into cb.events (actor, project, kind, summary, data) values ('board', 'alpha', 'message', 'part closed', '{"to":"W1@testbox"}'::jsonb)`);
+  assert.ok(partMsgP.includes('events:alpha') && partMsgP.includes('events:beta'), `missing rebound message recipient project: ${partMsgP}`);
+
   // 8. Web SSE tableOf() maps every payload back to TABLE_KEYS (never falls back to 'all')
-  for (const p of [...addP, ...logP, ...moveP, ...projBc, ...globBc, ...projMem, ...globMem, ...ansP, ...askP]) {
+  for (const p of [...addP, ...logP, ...moveP, ...projBc, ...globBc, ...projMem, ...globMem, ...ansP, ...askP, ...hudSayP, ...heldNoteP, ...reassignP, ...partMsgP]) {
     const t = tableOf(p);
     assert.ok(t in TABLE_KEYS, `tableOf(${p}) = ${t} not in TABLE_KEYS`);
     assert.notEqual(keysFor(new Set([t])), 'all');
@@ -183,11 +204,38 @@ test('live relay skips other-project notices and never drops any notice meant fo
     await web`select cb.mem_add(project => 'global', title => 'Global rule for all seats', kind => 'rule', body => '', actor => 'ahmed')`;
     assert.ok(await until(() => text().includes('Global rule for all seats'), 4000), `missed global memory: ${text()}`);
 
-    // 7. Rebind pane from alpha to beta: cb_bind invalidates filter, then beta writes MUST deliver promptly
+    // 7. Rebind pane from alpha to beta while still in an alpha huddle and holding alpha cards:
+    //    once beta is vouched (proven by gamma noise causing 0 wake), alpha huddle lines and
+    //    held-card cancel/reassignment MUST still deliver promptly (well before the 30 s safety poll).
+    await sql`select cb.ensure_project('gamma')`;
+    const hud = (await sql`select cb.huddle_open('Alpha huddle', '["W1@testbox"]'::jsonb, null, 'ahmed', 'alpha') as id`)[0]!.id;
+    const held1 = (await sql`select cb.task_add(project => 'alpha', title => 'Held card to reassign', status => 'in_progress', assignee => 'W1@testbox', actor => 'ahmed') as id`)[0]!.id;
+    const held2 = (await sql`select cb.task_add(project => 'alpha', title => 'Held card to cancel', status => 'in_progress', assignee => 'W1@testbox', actor => 'ahmed') as id`)[0]!.id;
+    assert.ok(await until(() => text().includes('Held card to cancel'), 4000), 'initial held card notice delivered');
+
     await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'beta')`;
-    await wait(600);
+    await wait(1400);
+    // Prove the beta binding is vouched and actively filtering (unrelated gamma noise does not wake)
+    const seenOnBeta = await lastSeen();
+    await sql`select cb.task_add(project => 'gamma', title => 'Gamma noise', actor => 'W2@testbox')`;
+    await wait(1500);
+    assert.equal(await lastSeen(), seenOnBeta, 'beta relay woke for unrelated gamma noise (not vouched?)');
+
     await sql`select cb.tell('W1@testbox', 'now in beta?', 'W2@testbox')`;
     assert.ok(await until(() => text().includes('now in beta?'), 4000), `missed message after rebind to beta: ${text()}`);
+
+    // Post-rebind alpha huddle line -> must arrive promptly (<< 30 s safety poll)
+    await web`select cb.huddle_say(${String(hud)}, 'post-rebind alpha huddle line', 'ahmed')`;
+    assert.ok(await until(() => text().includes('post-rebind alpha huddle line'), 4000), `missed post-rebind alpha huddle line: ${text()}`);
+
+    // Post-rebind held-card reassignment (previous assignee W1) -> must arrive promptly
+    const beforeReassign = inbox.got.length;
+    await web`select cb.task_update(${String(held1)}, '{"assignee":"W2@testbox"}'::jsonb, 'ahmed')`;
+    assert.ok(await until(() => inbox.got.slice(beforeReassign).some((g: any) => String(g.message?.content ?? '').includes('Held card to reassign')), 4000), `missed post-rebind reassignment wake: ${text()}`);
+
+    // Post-rebind held-card cancellation (current assignee W1) -> must arrive promptly
+    await web`select cb.task_move(${String(held2)}, 'cancelled', 'stop now', 'ahmed')`;
+    assert.ok(await until(() => text().includes('stop now'), 4000), `missed post-rebind cancel wake: ${text()}`);
   } finally {
     try { relay.kill(); } catch {}
     await inbox.close();
@@ -250,6 +298,26 @@ test('worker API mode: relay skips other-project SSE notices (0 inbox_ping calls
     await sql`select cb.ask(project => 'beta', body => 'API cross-project q?', options => '[{"label":"Yes"},{"label":"No"}]'::jsonb, reply_to => ${sql.json({ machine: M, pane })}, actor => 'W1@testbox')`;
     await web`select cb.answer('1', 'Yes', 'ahmed')`;
     assert.ok(await until(() => text().includes('API cross-project q?'), 5000), `missed API cross-project answer: ${text()}`);
+
+    // Post-rebind API mode: join alpha huddle + hold alpha card, rebind to beta, prove beta is vouched via gamma noise,
+    // then verify alpha huddle line and held-card reassignment deliver promptly (well before 30 s poll).
+    await sql`select cb.ensure_project('gamma')`;
+    const hud = (await sql`select cb.huddle_open('API alpha huddle', '["W1@testbox"]'::jsonb, null, 'ahmed', 'alpha') as id`)[0]!.id;
+    const held = (await sql`select cb.task_add(project => 'alpha', title => 'API held alpha card', status => 'in_progress', assignee => 'W1@testbox', actor => 'ahmed') as id`)[0]!.id;
+    assert.ok(await until(() => text().includes('API held alpha card'), 5000), 'initial API held card notice delivered');
+
+    await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'beta')`;
+    await wait(1400);
+    const beforeGamma = pings();
+    await sql`select cb.task_add(project => 'gamma', title => 'Gamma API noise', actor => 'W2@testbox')`;
+    await wait(1500);
+    assert.equal(pings(), beforeGamma, `API beta relay called inbox_ping on gamma-only write (${pings() - beforeGamma} extra calls)`);
+
+    await web`select cb.huddle_say(${String(hud)}, 'api post-rebind huddle line', 'ahmed')`;
+    assert.ok(await until(() => text().includes('api post-rebind huddle line'), 5000), `missed API post-rebind huddle line: ${text()}`);
+
+    await web`select cb.task_update(${String(held)}, '{"assignee":"W2@testbox"}'::jsonb, 'ahmed')`;
+    assert.ok(await until(() => text().includes('edited assignee'), 5000), `missed API post-rebind reassignment wake: ${text()}`);
   } finally {
     try { relay.kill(); } catch {}
     await inbox.close();
