@@ -5020,6 +5020,21 @@ function aboveRead(command, cwd, shell) {
 /** A folder a native search tool reads downwards (OpenCode grep, Pi grep): one above a protected folder. */
 export const aboveProtected = (path) => typeof path === 'string' && path !== '' && isAbove(path, null);
 
+// #4852: the text of a script (a file the command runs, or a heredoc body it writes and runs) judged as the commands it
+// holds: the seat-variable and fresh-environment rules, and the dangerous-command and push rules the same text typed in the
+// pane would meet
+function scriptTextWhy(text, role, hostList, vps, protectedBranches) {
+  for (const r of readings(text).flatMap((x) => unredirected(x))) {
+    const inner = innerCommands(stripMessages(r));
+    if (inner.length > MAX_SPLIT_STRINGS) return TOO_MANY_STRINGS;
+    for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
+      const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps) ?? check(t)
+        ?? ((b) => (b ? pushReason(b) : null))(protectedPush(t, protectedBranches));
+      if (why) return why;
+    }
+  }
+  return null;
+}
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [] } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
@@ -5040,15 +5055,10 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       if (bytes > 1024 * 1024) return 'shell scripts exceed the guard read limit (1 MB): split the command';
       const read = readings(text); // #4776: bash drops a script's carriage returns too
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
-      for (const r of read.flatMap((x) => unredirected(x))) {
-        const inner = innerCommands(stripMessages(r));
-        if (inner.length > MAX_SPLIT_STRINGS) return `running ${p.slice(0, 120)}: ${TOO_MANY_STRINGS}`;
-        for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
-          // #4852: and by the dangerous-command rules, as the same text typed in the pane would be
-          const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps) ?? check(t)
-            ?? ((b) => (b ? pushReason(b) : null))(protectedPush(t, protectedBranches));
-          if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
-        }
+      {
+        const why = scriptTextWhy(text, role, hostList, vps, protectedBranches);
+        if (why === TOO_MANY_STRINGS) return `running ${p.slice(0, 120)}: ${why}`;
+        if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
       }
       // other languages quote their own way, so only a shell's script is held to this
       if (shellScript(p, text) && read.some(unplacedRedirect)) return `running ${p.slice(0, 120)}: ${UNPLACED}`;
@@ -6203,12 +6213,15 @@ function calledIn(text, cwd, deployHost) {
 // (a redirect, echo, printf, tee, cp, mv, install, curl -o): escapes and encodings can hide its text, so it is refused.
 const HEREDOC_HEAD = /<<-?[ \t]*(["']?)([A-Za-z_]\w*)\1/;
 const FILE_WORD = (w) => w.replace(/^["']|["']$/g, '').replace(/^\.[\/]/, '');
-const WRITERS = /(?:^|[\s;&|(])(?:tee(?:[ \t]+-\w+)*|cp(?:[ \t]+-\w+)*|mv(?:[ \t]+-\w+)*|install(?:[ \t]+-\w+)*)[ \t]+([^\n;&|]*)/g;
+// tee writes every file it is given; cp, mv and install write only their last operand
+const WRITERS = /(?:^|[\s;&|(])(tee|cp|mv|install)(?:[ \t]+-\w+)*[ \t]+([^\n;&|]*)/g;
+const NOT_A_FILE = /^(?:&|\d*>|\/dev\/|nul$)/i;
 function writtenAndRun(command) {
   const none = { bodies: [], refuse: null };
   const text = String(command ?? '');
   if (!/[<>]|\btee\b|\bcp\b|\bmv\b|\binstall\b|\bcurl\b|\bwget\b/.test(text)) return none;
-  const runs = new Set(scriptRuns(text).map(FILE_WORD));
+  // bash -n only reads a script for syntax
+  const runs = new Set(scriptRuns(text.replace(/\b(?:ba|z|da|k)?sh[ \t]+-n\b[^\n;&|]*/g, ' ')).map(FILE_WORD));
   const lines = text.split('\n'), bodies = [];
   const covered = new Set(); // files whose text is a heredoc body, judged
   for (let i = 0; i < lines.length; i++) {
@@ -6244,9 +6257,12 @@ function writtenAndRun(command) {
   const flat = outside.join('\n').replace(/'[^']*'|"(?:[^"\\]|\\[\s\S])*"/g, (q) => q.replace(/[;&|\n]/g, ' '));
   for (const seg of flat.split(/&&|\|\||[;|\n]/)) {
     const named = [...seg.matchAll(/(?:^|[^<>0-9])>>?[ \t]*([^\s;&|<>]+)/g)].map((m) => m[1]);
-    for (const m of seg.matchAll(WRITERS)) named.push(...m[1].trim().split(/[ \t]+/).filter((x) => !x.startsWith('-')));
+    for (const m of seg.matchAll(WRITERS)) {
+      const files = m[2].trim().split(/[ \t]+/).filter((x) => !x.startsWith('-'));
+      named.push(...(m[1] === 'tee' ? files : files.slice(-1)));
+    }
     for (const m of seg.matchAll(/\b(?:curl|wget)\b[^\n]*?(?:-o|-O|--output|--output-document)[ \t=]*([^\s;&|<>]+)/g)) named.push(m[1]);
-    const hit = named.map(FILE_WORD).find((n) => runs.has(n) && !covered.has(n));
+    const hit = named.map(FILE_WORD).filter((n) => !NOT_A_FILE.test(n)).find((n) => runs.has(n) && !covered.has(n));
     if (hit) return { bodies, refuse: `${hit.slice(0, 120)} is written and run by the same command: the guard reads a script before the command runs, so it cannot see this one's text. Write the file in one command and run it in the next, or use your file editing tool` };
   }
   return { bodies, refuse: null };
@@ -6288,8 +6304,8 @@ export function evaluate(req) {
       const fed = writtenAndRun(command);
       if (fed.refuse) return block('role', fed.refuse);
       for (const body of fed.bodies) {
-        const again = evaluate({ ...req, command: body });
-        if (!again.allow) return block(again.kind, `a heredoc body the command then runs: ${again.reason}`);
+        const why = scriptTextWhy(body, role, Array.isArray(hosts) ? hosts : [], deployHost, Array.isArray(protectedBranches) ? protectedBranches : []);
+        if (why) return block('role', `a heredoc body the command then runs is ${why}`);
       }
       // #4626: only where the tool keeps a stdin open (Codex's exec_command) and only in a role seat
       const typed = stdin === true && role ? readings(command).flatMap((r) => unredirected(r, outputOnly)) : [];

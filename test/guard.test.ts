@@ -3875,7 +3875,7 @@ test('#4852: a heredoc body written to a script the same command runs is judged'
   const ok = [
     "cat > notes.md <<'EOF'\ngit push origin main\nEOF\ncat notes.md",
     "cb tell x \"hi\" <<'EOF'\ngit push origin main\nEOF",
-    "cat > x.sh <<'EOF'\necho hi\nEOF\nbash x.sh",
+    "cat > x.sh <<'EOF'\necho hi\nEOF\nbash x.sh", 'cp a.sh b.sh && bash a.sh', 'bash -n x.sh && echo ok > x.sh', 'ls 2>nul; bash nul.sh', 'cat a > x.json 2>&1; bash x.sh',
   ];
   for (const command of ok) {
     assert.deepEqual(evaluate({ tool: 'shell', command, role: 'builder', protectedBranches: ['main'] }), { allow: true }, command);
