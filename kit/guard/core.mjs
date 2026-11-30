@@ -4047,7 +4047,99 @@ function codeRead(raw) {
   return marked ? fenceWriteOne(marked, true) : null;
 }
 const fenceRead = pwshToo(rawAndJoined(fenceReadings));
-const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw);
+// #5142: a shell started with -c (bash -lc $'...', sh -c '...', pwsh -Command "...", eval "...") runs the string it is
+// given as a command, spelled however many quote layers deep. The layers are not guessed at by the rules above: each
+// -c argument is decoded the way the shell reads it, one layer at a time, and the command that comes out is judged by the
+// plain rules, as if typed. Linear: a decoded argument is part of the text it came from and only ever shorter, each layer
+// is read once, and the total read is capped (over the cap, or past MAX_LAYERS, a command that still names a fence path
+// is refused)
+const MAX_LAYERS = 8;
+const FLAG_C = /^[-/](?:[a-z]{0,6}c|k|co|com|comm|comma|comman|command)$/i;
+const SHELLISH = /^(?:bash|sh|zsh|dash|ksh|ash|busybox|su|pwsh|powershell|cmd|eval|iex|invoke-expression|xargs|ssh|sudo|env|exec|nohup|time|timeout|stdbuf|watch|script|flock)(?:\.exe|\.cmd)?$/i;
+const PS_SHELL = /^(?:pwsh|powershell)(?:\.exe)?$/i;
+const EVALS = /^(?:eval|iex|invoke-expression)$/i;
+const ANSI_CHAR = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', f: '\f', v: '\v', '\\': '\\', '\'': '\'', '"': '"', '?': '?' };
+const WORD_END = new Set([' ', '\t', '\r', '\n', ';', '&', '|', '(', ')', '<', '>']);
+// one word from i, decoded as bash (ps false) or PowerShell reads it: [value, end]
+function decodeWord(text, i, ps) {
+  const n = text.length;
+  let value = '';
+  while (i < n && !WORD_END.has(text[i])) {
+    const c = text[i];
+    if (ps ? c === '`' : c === '\\') {
+      if (i + 1 < n) value += text[i + 1];
+      i += 2;
+    } else if (c === '\'' || (!ps && c === '$' && text[i + 1] === '\'')) {
+      const ansi = c === '$';
+      i += ansi ? 2 : 1;
+      for (; i < n; i++) {
+        const d = text[i];
+        if (d === '\'' && (!ps || text[i + 1] !== '\'')) break;
+        if (ps && d === '\'') { value += d; i++; continue; }
+        if (ansi && d === '\\' && i + 1 < n) {
+          const e = text[++i], hex = e === 'x' ? /^[\da-f]{1,2}/i.exec(text.slice(i + 1, i + 3)) : null, oct = /^[0-7]{1,3}/.exec(text.slice(i, i + 3));
+          if (hex) { value += String.fromCharCode(parseInt(hex[0], 16)); i += hex[0].length; }
+          else if (oct) { value += String.fromCharCode(parseInt(oct[0], 8)); i += oct[0].length - 1; }
+          else value += ANSI_CHAR[e] ?? `\\${e}`;
+        } else value += d;
+      }
+      i++;
+    } else if (c === '"' || (!ps && c === '$' && text[i + 1] === '"')) {
+      i += c === '$' ? 2 : 1;
+      for (; i < n; i++) {
+        const d = text[i];
+        if (d === '"' && !(ps && text[i + 1] === '"')) break;
+        if (ps && d === '"') { value += d; i++; continue; }
+        if (ps ? d === '`' : d === '\\' && /["$`\\\n]/.test(text[i + 1] ?? '')) {
+          if (i + 1 < n) value += text[++i];
+        } else value += d;
+      }
+      i++;
+    } else { value += c; i++; }
+  }
+  return [value, i];
+}
+// the commands that -c arguments hold, at every layer: { found: [string], over: a layer or the cap was passed }
+function innerCommands(raw) {
+  const found = new Set(), limit = 8 * raw.length + 4096;
+  let spent = 0, over = false;
+  const queue = [[raw, 1]];
+  while (queue.length) {
+    const [text, depth] = queue.pop();
+    let shell = null, prev = '', i = 0;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { i++; continue; }
+      if (WORD_END.has(c)) { shell = null; prev = ''; i++; continue; }
+      // each reading is read once: the word, in the shell's two spellings only where its owner is PowerShell
+      const takes = shell !== null && (FLAG_C.test(prev) || EVALS.test(prev));
+      const [value, end] = decodeWord(text, i, takes && PS_SHELL.test(shell));
+      spent += end - i;
+      if (spent > limit) return { found: [...found], over: true };
+      if (takes && value && /[\s<>]/.test(value) && !found.has(value)) {
+        found.add(value);
+        if (depth >= MAX_LAYERS) over ||= RAW_HINT.test(value);
+        else queue.push([value, depth + 1]);
+      }
+      const name = value.replace(/^.*[\\/]/, '');
+      if (SHELLISH.test(name)) shell = name;
+      prev = value;
+      i = Math.max(end, i + 1);
+    }
+  }
+  return { found: [...found], over };
+}
+function peeledFence(raw) {
+  if (!RAW_HINT.test(raw)) return null;
+  const { found, over } = innerCommands(raw);
+  if (over) return FENCE;
+  for (const inner of found) {
+    const why = fenceRead(inner);
+    if (why) return why;
+  }
+  return null;
+}
+const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw);
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)
