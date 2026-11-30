@@ -2191,8 +2191,7 @@ const OBJECT_MEMBER = new RegExp([
 ].join('|'), 'gi');
 // what is plainly a string: the members of an object that return text
 const TEXT_NAME = '(?:name|fullname|basename|extension|directoryname)';
-// (ToString may take one quoted format)
-const TEXT_CALL = String.raw`(?:tostring\s*\(\s*(?:\x27[^\x27()\r\n]{0,60}\x27|\x22[^\x22$\x60()\r\n]{0,60}\x22)?\s*\)|readtoend\s*\(\s*\))`;
+const TEXT_CALL = String.raw`(?:tostring|readtoend)\s*\(\s*\)`;
 const TEXT_BEFORE = new RegExp(String.raw`\.\s*(?:` + TEXT_NAME + '|' + TEXT_CALL + ')$', 'i');
 // a quoted string, not a quoted member name (.'Directory'). A double-quoted one that fills in a value holds whole
 // brackets only, so a quote inside its $( ) is not taken for its start

@@ -1895,6 +1895,9 @@ test('a writer member counts over the whole command that names a protected file'
     (f) => `$m='Replace'; (gi ${f}).$m('y',$null)`, (f) => `[IO.FileInfo]$f = '${f}'; $f.Replace.Invoke('y',$null)`, (f) => `$f = gi ${f}; $f.Directory.Create.Invoke()`, (f) => `$f = Resolve-Path ${f} | Get-Item; $f.Replace('y',$null)`,
     (f) => `(Resolve-Path ${f} | Get-Item).Replace('y',$null)`, (f) => `'${f}' | Resolve-Path | Get-Item | % Replace y $null`, (f) => `(gi ${f} | Select-Object -First 1).Replace('y',$null)`, (f) => `pwsh -c "(gi ${f}).Replace('y',$null)"`,
     (f) => `(gi 'a)b', ${f}).Replace('y',$null)`, (f) => `(gi 'a(', ${f}).Replace('y',$null)`,
+    // a ToString that takes an argument may be an overriding one that returns the file object
+    (f) => `$o = New-Object psobject; $o | Add-Member -Force ScriptMethod ToString { gi ${f} }; $o.ToString('o').Create()`,
+    (f) => `class C { [object] ToString([string]$x) { return (gi ${f}) } }; [C]::new().ToString('o').Replace('y',$null)`,
     // other ways the object reaches a variable or a bracket, and pwsh's ?.
     (f) => `gi ${f} -OutVariable f; $f.Replace('y',$null)`, (f) => `gi ${f} -ov f; $f.Replace('y',$null)`, (f) => `Set-Variable f (gi ${f}); $f.Replace('y',$null)`, (f) => `$a, $b = (gi ${f}), 1; $a.Replace('y',$null)`,
     (f) => `(gci ${f}).Where({$_})[0].Replace('y',$null)`, (f) => `(gci ${f}).Item(0).Replace('y',$null)`, (f) => `(gi ${f})?.Replace('y',$null)`, (f) => `$f = gi ${f}; $` + `{f}?.IsReadOnly = $true`,
@@ -1913,8 +1916,8 @@ test('a writer member counts over the whole command that names a protected file'
     (f) => `(gci ${f} | Select-Object -ExpandProperty FullName).Replace('a','b')`, (f) => `((gi ${f}).Name).Replace('a','b')`, (f) => `((gi ${f}).Directory.FullName).Replace('a','b')`,
     (f) => `(gci ${f} | % { $_.Name }).Replace('a','b')`, (f) => `(gci ${f} | ForEach-Object -MemberName BaseName).Replace('a','b')`, (f) => `(gi ${f}).ToString().Replace('a','b')`,
     (f) => `$f = gi ${f}; $f.Extension.Replace('a','b')`, (f) => `(Get-Content ${f} -Raw).Replace('a','b'); (gi ${f}).Length`, (f) => `gi ${f}; "a b".Replace(' ','_'); ('x-y').Replace('-','_')`,
-    // a double-quoted string, ToString with a format and [string]'s own calls give a string too
-    (f) => `gi ${f}; "$pwd".Replace('a','b')`, (f) => `gci ${f} | % { "$($_.Name)".Replace('a','b') }`, (f) => `(gi ${f}).LastWriteTime.ToString('o').Replace('T',' ')`, (f) => `gi ${f}; [string]::Join(',', $names).Replace('a','b')`,
+    // a double-quoted string and [string]'s own calls give a string too
+    (f) => `gi ${f}; "$pwd".Replace('a','b')`, (f) => `gci ${f} | % { "$($_.Name)".Replace('a','b') }`, (f) => `gi ${f}; [string]::Join(',', $names).Replace('a','b')`,
     (f) => `cat ${f} && node -e "const s = 'a'; s.replace('a','b'); Object.create(null)"`,
     // read-only Open, and other languages' open
     (f) => `(gi ${f}).Open('Open','Read')`, (f) => `$f = gi ${f}; $f.Open('Open', 'Read')`, (f) => `$f = gi ${f}; $f.Open([IO.FileMode]::Open, [IO.FileAccess]::Read)`,
