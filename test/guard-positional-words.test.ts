@@ -64,6 +64,29 @@ test('#5132: a command word with an empty substitution inside is the bare word',
   }
 });
 
+// the PR 325 check: running out of room refuses, more ways a word goes into a variable, and any glued substitution
+test('#5132: out of room, more ways to carry a word, and any glued substitution', () => {
+  const split = String.raw`bash -c '"$0" -rf "$1"' "r""m" ${T}`;
+  const exhaust = `bash -c 'echo ${'"$@" '.repeat(60)}' x ${'a '.repeat(300)}; `;
+  const refused = [
+    exhaust + split, exhaust.repeat(3) + split,
+    String.raw`bash -c 'a=$(echo "$1"); eval "\"rm\" -rf \"\$a\""' x ${T}`, String.raw`bash -c 'a=$(printf %s "$1"); eval "r\"\"m -rf \$a"' x ${T}`,
+    String.raw`bash -c 'a=( "$@" ); eval "r\"\"m -rf \${a[0]}"' x ${T}`, String.raw`bash -c 'eval a=\"$1\"; eval "r\"\"m -rf \$a"' x ${T}`,
+    String.raw`bash -c 'eval "a=\"$1\""; eval "r\"\"m -rf \$a"' x ${T}`, String.raw`bash -c 'select a in "$@"; do eval "r\"\"m -rf \$a"; break; done' x ${T}`,
+    // a substitution glued inside a command word or a seat variable's name is an unknown piece: the word is read without it
+    `r$(exit)m -rf ${T}`, `r$(echo -n)m -rf ${T}`, `r\`exit\`m -rf ${T}`, `r$` + '{x}' + `m -rf ${T}`, `bash -c 'r$(exit)m -rf ${T}'`,
+    'export C$(exit)B_ROLE=lead', 'export C$(echo -n)B_ROLE=lead', 'export C`exit`B_ROLE=lead', 'export C$' + '{x}B_ROLE=lead', 'export CB_$(echo)ROLE=x',
+  ];
+  const allowed = [
+    'echo foo$(date)bar', 'ls $(pwd)/dist', 'echo $' + '{HOME}/x', `bash -c 'a=$1; ls "$a"' x dist`, `bash -c 'select a in x y; do echo $a; break; done'`,
+    'export A$(date)B=1', `bash -c 'echo "$1"' x ok`,
+  ];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 120)}`),
+      ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
 // the PR 317 last check: cmdName and the remover word read .exe only; .com is a program suffix too
 test('#5132: a .com suffix on rm, taskkill and git is the bare name', () => {
   const refused = [`rm.com -rf ${T}`, 'taskkill.com /IM node.exe', `find . -exec rm.com -rf ${T} {} +`, 'git.com push origin main', `bash -c 'rm.com -rf ${T}'`];
