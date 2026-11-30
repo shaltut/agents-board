@@ -227,6 +227,13 @@ test('no seat writes the files that give an OpenCode TUI its plugins', () => {
     'sed -i s/a/b/ tui.json',
     'git checkout feat -- tui.json',
     'echo {} > TUI.JSON',
+    // with no space before the name (#5014), the arrow form, and after a move
+    'echo x>tui.json',
+    'echo x>.opencode/cli.json',
+    'echo x->tui.json',
+    'tee tui.json<in.txt',
+    'cd ~/.config/opencode && echo x->cli.json',
+    'cd "$XDG_CONFIG_HOME/opencode" && echo x->panel.tsx',
     // the board's per-seat config folder
     'echo {} > ~/.claude-board/opencode2-seats/k1/opencode/cli.json',
     'cp x.js ~/.claude-board/opencode2-seats/k1/opencode/plugins/x.js',
@@ -299,6 +306,9 @@ test('no seat clears or changes the marker of a running OpenCode 2.x seat', () =
     for (const c of refused) assert.equal(evaluate({ tool: 'shell', command: c, role }).allow, false, `${role} must refuse: ${c}`);
     for (const c of allowed) assert.equal(evaluate({ tool: 'shell', command: c, role }).allow, true, `${role} must allow: ${c}`);
   }
+  // the reason names the marker, so a seat knows which variable was meant
+  const why = evaluate({ tool: 'shell', command: 'unset CB_OPENCODE2_ACTIVE', role: 'builder' }) as { reason?: string };
+  assert.match(why.reason ?? '', /CB_OPENCODE2_ACTIVE/);
 });
 
 test('a long command about OpenCode config files is judged in time', () => {
