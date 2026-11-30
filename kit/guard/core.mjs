@@ -3118,10 +3118,15 @@ const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini
 const MARK = '\x01';
 const QUOTE_IDIOM = /\x27(?:\\\x27|\x22\x27\x22|\$\x27\\\x27\x27)\x27/g;
 const ESCAPED_QUOTE = /\\\x27/g;
-// 1: a single quote, 2: a double quote, 3: MARK, 0: no quote. The curly ones quote in PowerShell only: to bash they are
-// plain characters
+// Quoted a level or more further down, a quote is a run of backslashes and quotes: \" and \\\", '\\'' inside "...", and
+// in PowerShell a doubled quote. Each run is read as one mark, MARK2 for double quotes, in a view of its own
+const MARK2 = '\x02';
+const SINGLE_RUN = /[\\\x27]{2,}/g;
+const DOUBLE_RUN = /[\\\x22]{2,}/g;
+// 1: a single quote, 2: a double quote, 3: MARK, 4: MARK2, 0: no quote. The curly ones quote in PowerShell only: to bash
+// they are plain characters
 const quoteKind = (c, bash) => (c === '\x27' || (!bash && c >= '\u2018' && c <= '\u201b') ? 1
-  : c === '\x22' || (!bash && c >= '\u201c' && c <= '\u201e') ? 2 : c === MARK ? 3 : 0);
+  : c === '\x22' || (!bash && c >= '\u201c' && c <= '\u201e') ? 2 : c === MARK ? 3 : c === MARK2 ? 4 : 0);
 const WORD_STOP = /[ \t\r\n;&|<>()]/;
 const BASH_ESCAPED = /^[\x22\x24\x5c\x60]/; // what a \ escapes inside "...": before anything else it stays (C:\Users)
 // past the ) that closes the $( at i; a ) inside quotes closes nothing
@@ -3197,10 +3202,11 @@ function targetWord(text, from, esc, outer) {
 }
 // what ends a word for fencePath, held together when quotes made it part of one
 const WORD_BREAKS = /[\s"';&|()<>]+/g;
-// the command as written, and again with the quote idioms read as MARK
+// the command as written, and again with the quote idioms and escaped quotes read as marks
 function spelledRedirect(text) {
-  const plain = text.replaceAll(MARK, '_'), idioms = plain.replace(QUOTE_IDIOM, MARK);
-  return [...new Set([plain, idioms, idioms.replace(ESCAPED_QUOTE, MARK)])].some(redirectWords);
+  const plain = text.replaceAll(MARK, '_').replaceAll(MARK2, '_'), idioms = plain.replace(QUOTE_IDIOM, MARK);
+  const views = [plain, idioms, idioms.replace(ESCAPED_QUOTE, MARK), plain.replace(SINGLE_RUN, MARK), idioms.replace(DOUBLE_RUN, MARK2)];
+  return [...new Set(views)].some(redirectWords);
 }
 // every > is read, one inside quotes too. bashReader says which quote holds it; where it cannot follow, none is assumed
 function redirectWords(text) {

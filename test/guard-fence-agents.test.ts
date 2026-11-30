@@ -955,6 +955,25 @@ const WORD_FORMS: ((p: string) => string)[] = [
   (p) => `echo x > "a ” b/../${p}"`,
   (p) => `echo x > 'a ‘ b/../${p}'`,
   (p) => `echo x > "a “ b/../${p}"`,
+  // PR 301 re-review: a command quoted twice or three times over, where the inner command's quotes are escaped
+  (p) => `bash -c 'sh -c "echo x > \\"a b/../${p}\\""'`,
+  (p) => `bash -c 'eval "echo x > \\"a b/../${p}\\""'`,
+  (p) => `sh -c 'bash -lc "echo x >> \\"a b/../${p}\\""'`,
+  (p) => `eval 'eval "echo x > \\"a b/../${p}\\""'`,
+  (p) => `bash -c 'sh -c "bash -c \\"echo x > \\\\\\"a b/../${p}\\\\\\"\\""'`,
+  (p) => `eval 'sh -c "eval \\"echo x > \\\\\\"a b/../${p}\\\\\\"\\""'`,
+  (p) => `bash -c "sh -c \\"echo x > \\\\\\"a b/../${p}\\\\\\"\\""`,
+  (p) => `bash -c 'sh -c "echo x > \\"a b/../\\"${p}"'`,
+  // the same in PowerShell: a backtick escape or a doubled quote inside the outer single quotes
+  (p) => `pwsh -c 'pwsh -c "x > \x60"a b/../${p}\x60""'`,
+  (p) => `pwsh -c 'pwsh -c "x > ""a b/../${p}"""'`,
+  (p) => `pwsh -c 'iex "x > \x60"a b/../${p}\x60""'`,
+  // single quotes quoted again: escaped for the double quotes around them, doubled in PowerShell, or three deep
+  (p) => `bash -c "bash -c 'echo x > '\\\\''a b/../${p}'\\\\'''"`,
+  (p) => `pwsh -c "pwsh -c 'x > ''a b/../${p}'''"`,
+  (p) => `pwsh -c 'pwsh -c ''x > ''''a b/../${p}'''''''`,
+  (p) => `sh -c 'bash -c '\\''bash -c '\\''\\'\\'''\\''echo x > "a b/../${p}"'\\''\\'\\'''\\'''\\'''\\'''`,
+  (p) => `bash -c 'sh -c '\\''echo x > '\\''\\'\\'''\\''a b/../${p}'\\''\\'\\'''\\'''\\'''`,
   // after text the quote reader cannot follow
   (p) => `cat < in.txt; echo x > "a b/../${p}"`,
   (p) => `ls # don't\necho x > "a b/../${p}"`,
@@ -1004,7 +1023,8 @@ test('long runs of redirects and quotes are judged in time', () => {
   for (const c of [`echo ${'>"'.repeat(n)} .codex`, `echo ${'> "a'.repeat(n)} .codex`, `echo ${'>">'.repeat(n)} .codex`,
     `echo ${'>$('.repeat(n)} .codex`, `echo > "${'a '.repeat(n)}" .codex`, `echo ${'>\'a>"'.repeat(n)} .codex`, `echo ${'> a\\ '.repeat(n)} .codex`,
     `echo ${'x > "a b" '.repeat(n)}.codex`, `echo < ${'>"x>\\"'.repeat(n)} .codex`, `echo ${'>\x60'.repeat(n)} .codex`, `echo ${'>"$('.repeat(n)} .codex`, `echo ${'>$("'.repeat(n)} .codex`,
-    `echo > "$(${'"'.repeat(n * 4)} .codex`, `pwsh -c "${'> ""'.repeat(n)} .codex`, `bash -c '${">'\\''".repeat(n)} .codex`, `${"\\'".repeat(n * 4)} > x .codex`, `bash -c '${'>\'"\'"\''.repeat(n)} .codex`]) {
+    `echo > "$(${'"'.repeat(n * 4)} .codex`, `pwsh -c "${'> ""'.repeat(n)} .codex`, `bash -c '${">'\\''".repeat(n)} .codex`, `${"\\'".repeat(n * 4)} > x .codex`, `bash -c '${'>\'"\'"\''.repeat(n)} .codex`,
+    `echo > ${'\\'.repeat(n * 8)} .codex`, `${'\\'.repeat(n * 8)}" > x .codex`, `bash -c '${'>\\"'.repeat(n)} .codex`, `bash -c '${'>""'.repeat(n)} .codex`, `echo > ${'"'.repeat(n * 8)} .codex`]) {
     const t = process.hrtime.bigint();
     shell(c, 'builder');
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
