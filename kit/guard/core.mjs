@@ -3619,8 +3619,10 @@ const fold = (t) => {
 // nothing leaves hooks.json:: behind
 const noStream = (t) => t.replace(/:(?:\$I30)?:(?:\$(?:DATA|INDEX_ALLOCATION))?(?=[\\/\s"';&|)>]|$)/gi, '');
 // #5166: and with its quote marks gone, as the shell reads a word whose quote pair ends inside it (".cl"aude is .claude)
-const noQuotes = (t) => t.replace(/["']/g, '');
-const forms = (t) => { const u = unhide(t), n = noStream(t), q = noQuotes(t); return q === t ? [t, u, fold(t), fold(u), n, fold(n), noStream(fold(u))] : [t, u, fold(t), fold(u), n, fold(n), noStream(fold(u)), q, fold(q)]; };
+// (a $ before a quote is bash's locale or ANSI-C quoting and goes with it; a backtick is PowerShell's escape, which drops from a name)
+const noEscapes = (t) => t.replace(/\\(?=[a-z])/gi, ''); // (\a is a: "."\agents is .agents)
+const noQuotes = (t) => t.replace(/\$?["'`]/g, '');
+const forms = (t) => { const u = unhide(t), n = noStream(t), q = noQuotes(t); return q === t ? [t, u, fold(t), fold(u), n, fold(n), noStream(fold(u))] : [t, u, fold(t), fold(u), n, fold(n), noStream(fold(u)), q, fold(q), unhide(q), fold(unhide(q)), noEscapes(q)]; };
 const systemPath = (t) => forms(t).some((f) => SYSTEM_FENCE.test(f));
 const fencePath = (t) => forms(t).some((f) => XDG_VALUE.test(f) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
 // also: a relative name that is in the fence from where the shell is
@@ -3639,7 +3641,7 @@ function redirects(seg, anyTarget, also = null) {
 // #5112: .agents and opencode also with quotes or a backslash between their letters, which unhide takes out
 const HINT_GAP = String.raw`[\x22\x27\\]*`; // any number: linear, since a letter or a ~ follows every gap
 const splitName = (name) => [...name].join(HINT_GAP);
-const RAW_HINT = new RegExp(String.raw`\.c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d`, 'i');
+const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d`, 'i');
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
 // A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening

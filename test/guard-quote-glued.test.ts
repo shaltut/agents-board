@@ -41,3 +41,15 @@ test('long runs of quote pairs are judged in time', () => {
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
   }
 });
+
+// PR 335 review: the hint read a dot and the c together, and the quote-free reading was never unhidden
+test('a dot with a quote pair after it, a backslash or $ before a quote, and a PowerShell backtick inside the split name', () => {
+  const BS = String.fromCharCode(92), TICK = String.fromCharCode(96);
+  const names = ['"."claude/settings.json', '"."""c"odex/hooks.json', "'.'claude-board/x", `".cl"${BS}aude/settings.json`, '.cl$"a"ude/settings.json', `.c${TICK}l"aude"/settings.json`,
+    "'.'\"c\"odex/hooks.json", '"."".claude"/settings.json', `.cl${BS}"aude"/settings.json`, '$".c"laude/settings.json', `.c${TICK}laude/settings.json`, `"."${BS}agents/hooks.json`];
+  const wrong: string[] = [];
+  for (const f of names) for (const w of [`tee ${f}`, `cp x ${f}`, `echo x > ${f}`, `Set-Content ${f} x`, `mv x ${f}`, `sed -i s/a/b/ ${f}`, `Remove-Item ${f}`]) {
+    for (const role of ROLES) if (run(role, w).allow) wrong.push(`${role}: ${w}`);
+  }
+  assert.deepEqual(wrong.slice(0, 8), []);
+});
