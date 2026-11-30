@@ -4872,15 +4872,81 @@ const GAPS = new RegExp(GAP, 'g');
 // into many ways. A match starts at its first letter only: linear
 // Any substitution glued in is a gap, whatever it holds (it may print nothing, or a letter): the name is read without it, judged
 // beside the command as written. Bounded, each alternative opens with a different character: no way to backtrack into many
-const SEAT_GAP = String.raw`(?:\x60[^\x60\n/\\]{0,200}\x60|\$\([^()\n]{0,200}\)|\$\{[^}\n]{0,100}\}|\$[@*!1-9]|\^|\\|\$(?=[\x22\x27])|[\x22\x27])`;
+// (A glued substitution is dropped by dropGlued first; here only the single characters a shell or PowerShell drops: a backtick, a
+// caret, a backslash, a quote, the $ of $"...". One character each, none of them two ways: nothing to backtrack into.)
+const SEAT_GAP = String.raw`(?:\x60|\^|\\|\$(?=[\x22\x27])|[\x22\x27])`;
 const SEAT_NAMES = ['CB_ROLE', 'CB_AGENT', 'CB_OPENCODE2_ACTIVE'];
 // Only where the shell takes the word as an argument (export, declare, env, unset ...): C""B_ROLE=x at the start of a command is not
 // an assignment in bash (the name must be unquoted), so it stays as it is
 const SEAT_SPLIT = new RegExp(String.raw`(?<=(?<![\w.-])(?:export|declare|typeset|local|readonly|unset|env|set|setx|printenv)(?![\w.-])[^;&|\n]{0,200})(?<![\w{$])(?:${SEAT_NAMES.map((n) => [...n].join(SEAT_GAP + '*')).join('|')})(?!\w)`, 'gi');
 const SEAT_GAPS = new RegExp(SEAT_GAP, 'g');
-// an empty substitution glued inside a word (r`true`m, r$(true)m, r$()m) is nothing: the word is rm
-// (a backtick pair holds no / or \: `pwd`/`date` is two substitutions, not one with / between)
-const EMPTY_GLUED = new RegExp(String.raw`(?<=[\w.-])(?:\x60[^\x60\n/\\]{0,200}\x60|\$\([^()\n]{0,200}\)|\$\{[^}\n]{0,100}\})+(?=[\w.-])`, 'g');
+// Any substitution or parameter glued into a word (r`true`m, r$(true $(true))m, r"$(true)"m, r${x}m, r$1m) is unknown: whatever it
+// prints is part of the word. The word is read without it, judged beside the command as written, so it can only add a block.
+// One left-to-right pass: backticks pair as bash pairs them, $( and ${ close where the parentheses and braces balance (a quote
+// inside a body hides its brackets), and a substitution glued is one with a word character, $ or a backtick on each side
+// (or another removed one beside it). Each closing is found once, from a stack: linear
+const GLUE_EDGE = /[\w.-]/;
+const GLUE_SPECIAL = /[0-9@*!#?$-]/;
+function substitutionEnds(text) {
+  const closeParen = new Map(), closeBrace = new Map(), parens = [], braces = [];
+  let quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (parens.length > 0 && (c === '"' || c === "'") && text[i - 1] !== '\\') {
+      quote = quote === '' ? c : quote === c ? '' : quote;
+      continue;
+    }
+    if (quote !== '') continue;
+    if (c === '(') parens.push(text[i - 1] === '$' ? i - 1 : i);
+    else if (c === ')') {
+      const open = parens.pop();
+      if (open !== undefined) closeParen.set(open, i + 1);
+    } else if (c === '{' && text[i - 1] === '$') braces.push(i - 1);
+    else if (c === '}') {
+      const open = braces.pop();
+      if (open !== undefined) closeBrace.set(open, i + 1);
+    }
+  }
+  return { closeParen, closeBrace };
+}
+function dropGlued(text) {
+  if (!/[$`]/.test(text)) return text;
+  const { closeParen, closeBrace } = substitutionEnds(text);
+  let out = '', last = 0, removedTo = -1;
+  for (let i = 0; i < text.length;) {
+    const c = text[i], d = text[i + 1];
+    let end = -1;
+    if (c === '`') {
+      const j = text.indexOf('`', i + 1);
+      if (j > 0) end = j + 1;
+    } else if (c === '$') {
+      if (d === '(') end = closeParen.get(i) ?? -1;
+      else if (d === '{') end = closeBrace.get(i) ?? -1;
+      else if (d !== undefined && GLUE_SPECIAL.test(d)) end = i + 2;
+    }
+    if (end < 0) {
+      i++;
+      continue;
+    }
+    // one in double quotes of its own, "$(true)", is taken with them
+    let from = i, to = end;
+    if (text[i - 1] === '"' && text[end] === '"' && i - 1 >= last) {
+      from = i - 1;
+      to = end + 1;
+    }
+    const before = text[from - 1], after = text[to];
+    const left = from === removedTo || (before !== undefined && GLUE_EDGE.test(before));
+    const right = after !== undefined && (GLUE_EDGE.test(after) || after === '$' || after === '`');
+    if (left && right) {
+      out += text.slice(last, from);
+      last = to;
+      removedTo = to;
+    }
+    i = end;
+  }
+  return out + text.slice(last);
+}
+const seatSplit = (text) => text.replace(SEAT_SPLIT, (m) => m.replace(SEAT_GAPS, ''));
 const NAME_SET = /(?<![\w$-])\$?([a-z_]\w*)[ \t]*=[ \t]*(["']?)(git|gh|az)\2(?![\w=./\\-])/gi;
 const VAR_USE = /\$(?:\{(\w+)\}|(\w+))/g;
 // #4828: $x = git rev-parse main (PowerShell; no shell reads it as a string) runs git and $x takes the output, so it
@@ -4889,13 +4955,13 @@ const VAR_USE = /\$(?:\{(\w+)\}|(\w+))/g;
 const MORE_WORDS = /^[ \t]{1,64}[^\s;&|#)}<>]/;
 const takesOutput = (match, quote, text, end) => match.startsWith('$') && !quote && MORE_WORDS.test(text.slice(end, end + 65));
 export function revealed(command) {
-  const text = command.replace(ANSI_C, (_all, body) => requote(ansiText(body)))
+  const read = command.replace(ANSI_C, (_all, body) => requote(ansiText(body)))
     .replace(ECHOED, (_all, _q, a, _p, b) => a ?? b)
     .replace(EMPTY_BRACE, '$1')
     .replace(SPLIT_NAME, (m) => m.replace(GAPS, ''))
-    .replace(EMPTY_GLUED, '')
-    .replace(SEAT_SPLIT, (m) => m.replace(SEAT_GAPS, ''))
     .replace(/\$(?=(["'])(?:git|gh|az)\1)/gi, ''); // $"git" is git: the dollar goes with the locale quote
+  // a seat variable's name split as PowerShell reads it (a lone backtick) and, once the glued substitutions are out, as bash does
+  const text = seatSplit(dropGlued(seatSplit(read)));
   const set = new Map();
   const spaced = text.replace(NAME_SET, (all, name, quote, tool, at, whole) => {
     if (!takesOutput(all, quote, whole, at + all.length)) {
@@ -5008,11 +5074,27 @@ export function innerCommands(text) {
   // true while reading a string whose later words could not be put in place: a split command word met deeper is refused
   let unplaced = false;
   // the string with the words after words[at] where it names them, as typed; null when they cannot be put there
+  // an assignment whose value is a substitution or array that takes a positional word, however long its body or whatever it
+  // holds before it: a=$(true; echo "$1"), a=`...`, a=( $(...) ). The body is found by the brackets' own balance; its size is paid
+  // for from the same room
+  const carriedInSubstitution = (code) => {
+    if (!NAMES_WORDS.test(code) || !code.includes('=')) return false;
+    const { closeParen } = substitutionEnds(code);
+    for (const m of code.matchAll(/=[\x22\x27]?(\$\(|\x60|\()/g)) {
+      const open = m.index + m[0].length - m[1].length;
+      const end = m[1] === '\x60' ? code.indexOf('\x60', open + 1) + 1 : closeParen.get(open) ?? code.length;
+      const body = code.slice(open, end > open ? end : code.length);
+      room -= body.length;
+      if (room < 0) throw new Error(UNPLACED_WORDS);
+      if (NAMES_WORDS.test(body)) return true;
+    }
+    return false;
+  };
   const placed = (code, words, at) => {
     // out of room refuses: a command that spends it (many names of many words) must not get its later strings unjudged
     room -= words.length - at;
     if (room < 0) throw new Error(UNPLACED_WORDS);
-    if (MOVES_WORDS.test(code)) return null;
+    if (MOVES_WORDS.test(code) || carriedInSubstitution(code)) return null;
     const after = words.slice(at + 1), rest = after.slice(1).join(' ');
     room -= code.length + (code.match(NAMED_WORD)?.length ?? 0) * (rest.length + 1);
     if (room < 0) throw new Error(UNPLACED_WORDS);

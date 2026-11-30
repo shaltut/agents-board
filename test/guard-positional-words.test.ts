@@ -95,7 +95,7 @@ test('#5132: a glued substitution or parameter is unknown whatever its body; car
     `r"$(true)"m -rf ${T}`, `r$1m -rf ${T}`, 'export C$1B_ROLE=x', `r$(echo ")")m -rf ${T}`, `r$(true)$(true)m -rf ${T}`, `r$` + '{x:-}' + `m -rf ${T}`,
     'export C$(true $(true))B_ROLE=lead', 'export C"$(true)"B_ROLE=lead', 'export C$(' + 'x '.repeat(200) + ')B_ROLE=lead', `bash -c 'r\`/bin/true\`m -rf ${T}'`,
     `r\`a\`\`b\`m -rf ${T}`,
-    String.raw`bash -c 'a=$(true; echo "$1"); eval "r\"\"m -rf \$a"' x ${T}`, String.raw`bash -c 'a=\`true; echo "$1"\`; eval "r\"\"m -rf \$a"' x ${T}`,
+    String.raw`bash -c 'a=$(true; echo "$1"); eval "r\"\"m -rf \$a"' x ${T}`, 'bash -c \'a=`true; echo "$1"`; eval "r\\"\\"m -rf \\$a"\' x ' + T,
     String.raw`bash -c 'a=$(true | cat; echo "$1"); eval "r\"\"m -rf \$a"' x ${T}`, String.raw`bash -c 'a=( $(true; echo "$@") ); eval "r\"\"m -rf \${a[0]}"' x ${T}`,
     String.raw`bash -c 'a="$(true && echo $1)"; eval "r\"\"m -rf \$a"' x ${T}`,
   ];
