@@ -53,3 +53,15 @@ test('a dot with a quote pair after it, a backslash or $ before a quote, and a P
   }
   assert.deepEqual(wrong.slice(0, 8), []);
 });
+
+// PR 335 review 2: $ and a backtick between a name's letters, and a backslash in a name with no quote in it
+test('a name with $"..", a PowerShell backtick or a bare backslash inside is that name', () => {
+  const BS = String.fromCharCode(92), TICK = String.fromCharCode(96);
+  const names = ['.$"c"laude/settings.json', '.ag$"e"nts/hooks.json', 'op$"e"ncode.json', 'tu$"i".json', `.${TICK}claude/settings.json`, `tui${TICK}.json`, `.c${TICK}odex/hooks.json`,
+    `.${BS}claude/settings.json`, `.c${BS}odex/hooks.json`, `.${BS}agents/hooks.json`, `open${BS}code.json`, `.${BS}claude-board/x`, `$".claude"/settings.json`, `.$'cl'aude/settings.json`];
+  const wrong: string[] = [];
+  for (const f of names) for (const w of [`tee ${f}`, `cp x ${f}`, `echo x > ${f}`, `Set-Content ${f} x`, `mv x ${f}`, `sed -i s/a/b/ ${f}`, `Remove-Item ${f}`]) {
+    for (const role of ROLES) if (run(role, w).allow) wrong.push(`${role}: ${w}`);
+  }
+  assert.deepEqual(wrong.slice(0, 8), []);
+});
