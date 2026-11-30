@@ -1,7 +1,7 @@
 // What a 2.x seat needs before anything is delivered to it, and the opencode2 adapter (#4817 slice 2). Pure: no database.
-import { readdirSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { seatKey } from '../bridge.ts';
 import { checkedEffort } from './effort.ts';
 import { withNoPrompt } from './env.ts';
@@ -30,6 +30,77 @@ export function opencode2Home(env: NodeJS.ProcessEnv, win32 = process.platform =
 export function opencode2SeatConfigRoot(env: NodeJS.ProcessEnv, machine: string, pane: string, win32 = process.platform === 'win32'): string {
   const home = (win32 ? env.USERPROFILE : env.HOME) || homedir();
   return join(home, '.claude-board', 'opencode2-seats', seatKey(machine, pane));
+}
+
+export const MAX_OPENCODE2_RULE_BYTES = 256 * 1024;
+export type VettedRule = { name: string; realPath: string; content: Buffer };
+
+const existsViaLstat = (p: string) => { try { lstatSync(p); return true; } catch { return false; } };
+function isInsideDir(rootReal: string, targetReal: string, win32 = process.platform === 'win32'): boolean {
+  const norm = (p: string) => (win32 ? p.toLowerCase() : p);
+  const rel = relative(norm(rootReal), norm(targetReal));
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel);
+}
+function readCappedFile(realPath: string, maxBytes: number): Buffer | null {
+  let fd: number;
+  try { fd = openSync(realPath, 'r'); } catch { return null; }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const buf = Buffer.allocUnsafe(Math.min(st.size, maxBytes) + 1);
+    let total = 0;
+    while (total <= maxBytes) {
+      const n = readSync(fd, buf, total, buf.length - total, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) return null;
+      if (total === buf.length) {
+        const probe = Buffer.allocUnsafe(1);
+        if (readSync(fd, probe, 0, 1, null) > 0) return null;
+        break;
+      }
+    }
+    return buf.subarray(0, total);
+  } catch { return null; }
+  finally { try { closeSync(fd); } catch {} }
+}
+
+/** Repo-local instruction files (AGENTS.md preferred over CLAUDE.md per folder, from git root down to cwd) vetted for
+ *  realpath containment inside the repo root and a 256 KB size cap, so realPrepareSeatConfig can copy the vetted bytes
+ *  into the fenced per-seat folder (#4971: OPENCODE_DISABLE_PROJECT_CONFIG=1 disables project discovery). */
+export function opencode2RepoRules(cwd: string, maxBytes = MAX_OPENCODE2_RULE_BYTES, hasGit: (d: string) => boolean = (d) => existsSync(join(d, '.git'))): VettedRule[] {
+  const chain: string[] = [];
+  let cur = resolve(cwd), foundGit = false;
+  while (true) {
+    chain.push(cur);
+    if (hasGit(cur)) { foundGit = true; break; }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  const dirs = foundGit ? chain.reverse() : [resolve(cwd)];
+  let rootReal: string;
+  try { rootReal = realpathSync(dirs[0]!); } catch { return []; }
+  const win32 = process.platform === 'win32';
+  const seen = new Set<string>();
+  const vet = (candidate: string): VettedRule | null => {
+    let real: string;
+    try { real = realpathSync(candidate); } catch { return null; }
+    if (!isInsideDir(rootReal, real, win32)) return null;
+    const key = win32 ? real.toLowerCase() : real;
+    if (seen.has(key)) return null;
+    const content = readCappedFile(real, maxBytes);
+    if (content === null) return null;
+    seen.add(key);
+    return { name: basename(candidate), realPath: real, content };
+  };
+  const out: VettedRule[] = [];
+  for (const d of dirs) {
+    const agents = join(d, 'AGENTS.md'), claude = join(d, 'CLAUDE.md');
+    const picked = existsViaLstat(agents) ? vet(agents) : existsViaLstat(claude) ? vet(claude) : null;
+    if (picked) out.push(picked);
+  }
+  return out;
 }
 
 /** How the check below reads the disk. null: not there. A throw: there, and it cannot be read. */

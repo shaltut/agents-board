@@ -306,7 +306,15 @@ export function workerApp(listen: () => Promise<unknown>) {
         await tx`select set_config('cb.client', ${key.id}, true), set_config('statement_timeout', '30s', true)`;
         const sig = await signature(tx, fn);
         if (sig.writes) await bind(tx, now, sig, args, op);
-        else await tx`set transaction read only`; // a read may name any actor, so it must not be able to write
+        else {
+          if (op.ownMachine) {
+            if (args.machine != null && String(args.machine).trim().toLowerCase() !== now.machine) {
+              throw new Refused(403, `this key is for machine ${now.machine}: it cannot read another machine's sessions`);
+            }
+            args.machine = now.machine;
+          }
+          await tx`set transaction read only`; // a read may name any actor, so it must not be able to write
+        }
         ran();
         return selectFn(tx, fn, args, !!op.setof);
       });

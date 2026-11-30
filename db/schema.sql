@@ -313,6 +313,9 @@ alter table cb.sessions add column if not exists relay_exit_at timestamptz;
 -- Null: nothing held. Set and cleared by cb.relay_hold; reset with broadcast_seen when the row starts again.
 alter table cb.sessions add column if not exists hold_from bigint;
 alter table cb.sessions add column if not exists hold_at timestamptz;
+-- #5017: a seat's working folder (recorded by cb iam from inside it; never by the relay), so cb worktree remove
+-- refuses another live seat's recorded worktree. Forward only; older rows stay null.
+alter table cb.sessions add column if not exists cwd text;
 
 create table if not exists cb.settings (
   key   text primary key,
@@ -2221,7 +2224,7 @@ declare p text := cb.read_project(project);
 begin
   return coalesce((select jsonb_agg(x.r order by (x.r ->> 'live') desc, x.r ->> 'actor') from (
     select jsonb_build_object(
-      'actor', a.actor, 'project', s.project, 'machine', s.machine, 'pane', s.pane, 'last_seen', s.last_seen,
+      'actor', a.actor, 'project', s.project, 'machine', s.machine, 'pane', s.pane, 'cwd', s.cwd, 'last_seen', s.last_seen,
       'live', coalesce(s.last_seen > now() - interval '90 seconds', false),
       'unreachable', cb._unreachable(a.actor),  -- #4860
       'stuck', case
@@ -3271,9 +3274,14 @@ create table if not exists cb.memories (
   updated_at    timestamptz not null default now(),
   tsv tsvector generated always as (to_tsvector('english', title || ' ' || body)) stored
 );
+alter table cb.memories add column if not exists used_count bigint not null default 0;
+alter table cb.memories add column if not exists last_used_at timestamptz;
 create index if not exists memories_tsv on cb.memories using gin (tsv);
 create index if not exists memories_scope on cb.memories (project, status, kind);
-create or replace trigger memories_notify after insert or update or delete on cb.memories
+-- Usage telemetry is not an edit: notifying it would refetch the memory search picker, which counts another use.
+create or replace trigger memories_notify after insert or update of id, project, machine, kind, title, body, status,
+  authority, source, links, tags, created_by, confirmed_by, confirmed_at, review_after, superseded_by, created_at, updated_at
+  or delete on cb.memories
   for each statement execute function cb.notify();
 -- "Already ruled" (#553): the memory entry Ahmed answered a question with (cb.answer ruled_by). Here, not with the
 -- other questions columns: cb.memories must exist first.
@@ -3297,6 +3305,8 @@ drop function if exists cb.mem_confirm cascade;
 drop function if exists cb.mem_retire cascade;
 drop function if exists cb.mem_supersede cascade;
 drop function if exists cb.mem_find cascade;
+drop function if exists cb._mem_used cascade;
+drop function if exists cb._memory_cited cascade;
 drop function if exists cb.mem_list cascade;
 drop function if exists cb.mem_show cascade;
 drop function if exists cb.mem_pack cascade;
@@ -3548,31 +3558,57 @@ begin
   return cb._mem_json(m) || jsonb_build_object('similar', '[]'::jsonb);
 end $$;
 
+-- #5035: telemetry is best effort. A read-only caller, a busy row/table or any failed write keeps its read/answer.
+create function cb._mem_used(ids bigint[]) returns void language plpgsql as $$
+begin
+  if coalesce(cardinality(ids), 0) = 0 then return; end if;
+  lock table cb.memories in row exclusive mode nowait;
+  with available as (select m.id from cb.memories m where m.id = any(ids) order by m.id for update skip locked)
+  update cb.memories m set used_count = m.used_count + 1, last_used_at = clock_timestamp()
+    from available a where m.id = a.id;
+exception when others then
+  null;
+end $$;
+
+create function cb._memory_cited() returns trigger language plpgsql as $$
+begin
+  if new.ruled_by is not null and (tg_op = 'INSERT' or new.ruled_by is distinct from old.ruled_by) then
+    perform cb._mem_used(array[new.ruled_by]);
+  end if;
+  return null;
+end $$;
+create or replace trigger memory_cited after insert or update of ruled_by on cb.questions
+  for each row execute function cb._memory_cited();
+
 -- Search titles and bodies (full text, plus a plain substring match for words FTS drops). A project includes the
 -- global entries; no project = everywhere. Live and proposed entries; include_old adds superseded and retired;
 -- live_only keeps live entries not past review (the "Already ruled" picker: what an answer may cite).
-create function cb.mem_find(q text, project text default null, include_old boolean default false, live_only boolean default false) returns jsonb language plpgsql stable as $$
+create function cb.mem_find(q text, project text default null, include_old boolean default false, live_only boolean default false) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
-declare p text := cb._mem_scope(project); s text := trim(coalesce(q, '')); tq tsquery;
+declare p text := cb._mem_scope(project); s text := trim(coalesce(q, '')); tq tsquery; hits jsonb;
 begin
   if s = '' then raise exception 'what to look for is required: cb mem find "<words>"'; end if;
   tq := websearch_to_tsquery('english', s);
-  return coalesce((select jsonb_agg(cb._mem_json(y.m) order by y.n) from (
+  select coalesce((select jsonb_agg(cb._mem_json(y.m) order by y.n) from (
     select m, row_number() over (order by ts_rank(m.tsv, tq) desc, m.id desc) as n
       from cb.memories m
      where (m.tsv @@ tq or m.title ilike '%' || s || '%' or m.body ilike '%' || s || '%')
        and (p is null or m.project = p or m.project is null) and cb._mem_visible(m)
        and (coalesce(include_old, false) or m.status in ('active', 'proposed'))
        and (not coalesce(live_only, false) or (m.status = 'active' and not coalesce(m.review_after < current_date, false)))) y
-   where y.n <= 20), '[]');
+   where y.n <= 20), '[]') into hits;
+  perform cb._mem_used(array(select (m ->> 'id')::bigint from jsonb_array_elements(hits) m));
+  return hits;
 end $$;
 
--- Browse: rules and rulings, facts and gotchas, runbooks; proposals and stale entries are marked.
-create function cb.mem_list(project text default null, kind text default null, include_old boolean default false) returns jsonb language plpgsql stable as $$
+-- Browse: usual kind/scope order, or retirement review with never-used and oldest-used entries first (#5035).
+create function cb.mem_list(project text default null, kind text default null, include_old boolean default false, unused_first boolean default false)
+returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
 declare p text := cb._mem_scope(project); k text := nullif(lower(trim(kind)), '');
 begin
   return coalesce((select jsonb_agg(cb._mem_json(m) order by
+      case when coalesce(unused_first, false) then m.last_used_at end asc nulls first,
       case m.kind when 'rule' then 0 when 'ruling' then 1 when 'fact' then 2 when 'gotcha' then 3 else 4 end, m.project nulls first, m.id)
     from cb.memories m
    where (p is null or m.project = p or m.project is null) and (k is null or m.kind = k) and cb._mem_visible(m)
@@ -7502,7 +7538,9 @@ end $$;
 -- rolled back since): the database is older than the release needs.
 drop function if exists cb.schema_covers cascade;
 drop function if exists cb.seat_code cascade;
+drop function if exists cb.seat_cwd cascade;
 drop function if exists cb.seats_code cascade;
+drop function if exists cb.machine_sessions cascade;
 -- plpgsql: its body is checked when called, so it may name cb.schema_applied, which setup.ts creates after this file
 create function cb.schema_covers(need text) returns boolean language plpgsql stable as $$
 declare a jsonb := cb.schema_applied(); cur bigint; nd bigint;
@@ -7524,6 +7562,45 @@ begin
    where s.machine = lower(trim(machine)) and s.pane = trim(pane) and s.code_sha is distinct from c;
   return exists (select 1 from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane));
 end $$;
+
+-- #5017: a seat records its own working folder (from cb iam inside it), so cb worktree remove refuses another live
+-- seat's worktree. Only the seat bound to (machine, pane) may update its row; returns false when no row exists.
+create function cb.seat_cwd(machine text, pane text, cwd text, actor text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare
+  m text := lower(trim(machine));
+  p text := trim(pane);
+  d text := nullif(trim(coalesce(cwd, '')), '');
+  a text := trim(coalesce(actor, ''));
+  owner text;
+begin
+  if a = '' then raise exception 'seat_cwd: actor is required'; end if;
+  if d is not null and length(d) > 4096 then raise exception 'seat_cwd: path is too long'; end if;
+  -- Lock the session row before checking ownership so a concurrent pane rebind cannot race between check and write.
+  select s.actor into owner from cb.sessions s where s.machine = m and s.pane = p for update;
+  if not found then return false; end if;
+  if owner is distinct from a then
+    raise exception 'seat_cwd: pane %@% belongs to %, not %', p, m, owner, a;
+  end if;
+  update cb.sessions s set cwd = d
+   where s.machine = m and s.pane = p and s.actor = a and s.cwd is distinct from d;
+  return true;
+end $$;
+
+-- #5017: sessions on one machine with their working folder, role, and liveness (seen in the last 90 s, as
+-- cb.sessions_overview counts live), for cb worktree remove's owner check.
+create function cb.machine_sessions(machine text)
+returns table(actor text, pane text, project text, role text, lead boolean, cwd text, live boolean)
+language sql stable as $$
+  select s.actor, s.pane, s.project,
+         coalesce(s.role, case when s.actor = 'orch' or s.actor like 'orch@%' then 'lead' end) as role,
+         cb._is_lead(s.actor, s.project) as lead,
+         s.cwd,
+         coalesce(s.last_seen > now() - interval '90 seconds', false) as live
+    from cb.sessions s
+   where s.machine = lower(trim(machine_sessions.machine))
+   order by s.last_seen desc
+$$;
 
 -- The live seats (relay heard in the last 90 s, as cb.sessions_overview counts them) whose code is not the board's
 -- commit `board`, by machine; an unknown code counts (a relay too old to say it runs older code). Today shows one line.
