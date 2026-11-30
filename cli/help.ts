@@ -178,7 +178,7 @@ The body is required: -b "...", or a second quoted phrase after a quoted title (
     tell: { use: 'cb tell <session> "<message>" [--json]', topic: 'huddle',
       does: 'One message to one session in your project; it arrives there by itself. Names: cb sessions.',
       eg: 'cb tell W2@macbook "take #19 next; #18 is blocked on Q12"',
-      more: '--json gives {id, to, delivery, last_wrote_mins, waits_hours}. delivery is one of: live (its relay is up: delivered within seconds), relay_down (its relay is down but it wrote to the board lately), no_session (no relay session under that name, but it wrote lately), not_seen (no relay and nothing from it in 30 minutes: it may be gone). last_wrote_mins: minutes since it last wrote to the board, null if not in 30 minutes. waits_hours: how long an undelivered message waits for a relay (24), null when live.' },
+      more: '--json gives {id, to, delivery, last_wrote_mins, waits_hours}. delivery is one of: live (its relay is up; a teammate line may wait up to 2 minutes for company), relay_down (its relay is down but it wrote to the board lately), no_session (no relay session under that name, but it wrote lately), not_seen (no relay and nothing from it in 30 minutes: it may be gone). live is not confirmation that the agent read the message or started a turn. Direct questions and urgent lines go at once; routine notices may wait up to 10 minutes (cb help relay). last_wrote_mins: minutes since it last wrote to the board, null if not in 30 minutes. waits_hours: how long an undelivered message waits for a relay (24), null when live; it is not the settle-window delay.' },
     huddle: { reads: ['show'], use: 'cb huddle open "<topic>" <session>... [-t <task id>]\ncb huddle say <id> "<message>"\ncb huddle add <id> <session>...\ncb huddle show <id>\ncb huddle close <id> "<what was decided>"', topic: 'huddle',
       does: 'A group thread with sessions in your project; every line reaches every member. Close it with the outcome.',
       eg: 'cb huddle open "Date parsing" W3@macbook W4@macbook -t 59' },
@@ -517,7 +517,7 @@ is a bug": cb bug <project> "<title>" -b "..."; then post the id back: cb huddle
   relay: `cb help relay: how the board reaches you
 
 The relay is one small background process per seat (this machine and herdr pane), for a Claude Code, codex, opencode,
-agy or pi session. It listens to the board and puts "[Agents Board] ..." messages into that session:
+opencode2, agy or pi session. It listens to the board and puts "[Agents Board] ..." messages into that session:
   - Ahmed's asks: "[Ahmed asks] A<id>: ..." is Ahmed himself; answer with cb reply A<id> "..." (cb help reply)
     When Ahmed asks you something in your terminal that wants a result back, record it first:
     cb asks add "<his ask>", then answer it with cb reply A<id> so the answer is on his Today page
