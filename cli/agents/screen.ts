@@ -12,6 +12,8 @@ const INDENTED_PROMPT = /^[ \t]+[>❯›]/;
 const CHROME = /^[ \t]*[│┃╭╰╌─━▌]/;
 // what the CLIs put before what the agent itself says or runs
 const OUTPUT = /^[ \t]*[●⏺•⎿]/;
+// top-level (column-0) agent turn output, so indented bullets/markers quoted inside an indented prompt cannot reset inputAreaStart
+const TOP_OUTPUT = /^[●⏺•]/;
 // lines the limit message may wrap or continue over, plus a status line, before the input area
 const MORE_LINES = 3;
 
@@ -21,7 +23,7 @@ function inputAreaStart(lines: string[]): number {
   for (let i = lines.length - 1; i >= 0; i--) if (PROMPT.test(lines[i]!)) { at = i; break; }
   if (at < 0) {
     let lastOutput = -1;
-    for (let i = lines.length - 1; i >= 0; i--) if (OUTPUT.test(lines[i]!)) { lastOutput = i; break; }
+    for (let i = lines.length - 1; i >= 0; i--) if (TOP_OUTPUT.test(lines[i]!)) { lastOutput = i; break; }
     for (let i = lastOutput + 1; i < lines.length; i++) if (INDENTED_PROMPT.test(lines[i]!)) { at = i; break; }
   }
   if (at < 0) for (let i = lines.length - 1; i >= 0; i--) if (CHROME.test(lines[i]!)) { at = i; break; }
