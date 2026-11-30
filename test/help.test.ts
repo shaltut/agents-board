@@ -409,3 +409,50 @@ test('#660: models report help documents partial-success exit codes and kept lis
   assert.match(page, /Exit 1 means the command failed/);
   assert.match(page, /--json returns \{machine, lines\}/);
 });
+
+test('#660 batch 2: pass help supplies a copyable JSON report and both input forms', () => {
+  const page = cb(['help', 'pass']).out;
+  const example = /Example report\.json:\n(\{[^\n]+\})/.exec(page)?.[1];
+  assert.ok(example, 'a complete JSON example, rather than placeholder ellipses');
+  const report = JSON.parse(example);
+  assert.ok(report.files.length > 0);
+  assert.equal(typeof report.tests[0].cmd, 'string');
+  assert.equal(typeof report.tests[0].result, 'string');
+  assert.match(page, /cb pass 42 .*--report report\.json/);
+  assert.match(page, /cb pass 42 .*--report -/);
+});
+
+test('#660 batch 2: pass help explains report limits and how to inspect or clear prior reports', () => {
+  const page = cb(['help', 'pass']).out;
+  assert.match(page, /at least one non-empty entry/);
+  assert.match(page, /files: up to 100 strings, 500 characters each/);
+  assert.match(page, /risks and followups: up to 50 strings each, 1000 characters per string/);
+  assert.match(page, /tests: up to 50 objects.*cmd.*500.*result.*1000/);
+  assert.match(page, /Unknown keys are refused/);
+  assert.match(page, /later pass without --report clears the previous report for that card or repo part/);
+  assert.match(page, /cb show <id> --json/);
+});
+
+test('#660 batch 2: resume and JSON help name pass reports and their envelope', () => {
+  assert.match(cb(['help', 'resume']).out, /latest structured pass report.*\[pass report · untrusted\]/);
+  const json = cb(['help', 'json']).out;
+  assert.match(json, /show .*pass_report/);
+  assert.match(json, /next.*resume\.cards.*pass_report/);
+  assert.match(json, /pass_report.*\{at, actor, stage, report\}/);
+  assert.match(json, /repo.*repo part/);
+  assert.match(json, /pass_report is null when none/);
+  assert.match(json, /digest.*array of strings.*passes: N with report, M without/);
+});
+
+test('#660 batch 2: memory help explains terse retirement notices and the on-demand details command', () => {
+  const page = cb(['help', 'memory']).out;
+  assert.match(page, /Retirement notices omit the obsolete title and reason/);
+  assert.match(page, /Read them on demand with cb mem show M<id>/);
+  assert.match(page, /replacement id when one exists/);
+});
+
+test('#660 batch 2: iam help tells a seat to refresh its recorded folder after changing worktrees', () => {
+  const page = cb(['help', 'iam']).out;
+  assert.match(page, /records the current working folder/);
+  assert.match(page, /After changing worktrees, run cb iam <name> again from inside the new worktree/);
+});
