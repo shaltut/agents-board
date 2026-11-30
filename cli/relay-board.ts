@@ -37,7 +37,7 @@ export function openRelayBoard(via: Transport, o: { app: string; code: string; q
       end: async (options?: { timeout?: number }) => { await Promise.allSettled([listener.end(options), queryDb?.end(options)]); } };
     return { board: queries as any, marks: queries as any, forward: queries as any, url: databaseUrl(), db, api: null };
   }
-  const api = apiBoard({ url: via.url, keyFile: via.keyFile, code: o.code });
+  const api = apiBoard({ url: via.url, keyFile: via.keyFile, code: o.code, replyTimeoutMs: RELAY_QUERY_TIMEOUT_MS });
   // a call the board did not take (too many at once from this machine's key, a restart) is sent again. A mark that is
   // lost has the same lines pushed again, so it is tried past the per-minute limit's window
   const again = (budgetMs: number) => withConnectRetry(api, { budgetMs, sleep: o.sleep, now: o.now });
