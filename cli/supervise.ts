@@ -280,6 +280,7 @@ const leadOf = (s: State) => s.sessions.find((x) => x.role === 'lead' && x.live)
 
 async function act(d: Deps, state: State, plan: TickPlan, switches: Switch[], out: string[], log: Log) {
   const { run, dryRun, now, memory } = d, project = state.project;
+  if (plan.capacity) out.push(plan.capacity);
   const tabs: Record<string, { pane: string; panes: number }> = {};
   // true: the agent started and has its first prompt
   const launch = async (what: 'restore' | 'start', l: Launch) => {
