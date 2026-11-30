@@ -3115,10 +3115,50 @@ const QUOTED_PREFIX = /^(?:if|then|else|elif|do|while|until|time|sudo|command|bu
 const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
 const SEAT_WORD_NAME = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
 const SEAT_WORD_REF = /^[A-Za-z_]\w*\+?=CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
+// A separator inside a $( ), a ` `, a $(( )) or a ${ } ends no command of the line: it is blanked here, so the walk below resets only
+// at depth zero. Quoted strings are skipped whole and a backslash keeps the next character (as the tokens below read them); one
+// pass with a counter, no look back: linear
+function flattenSubstitutions(raw) {
+  if (!/[$`]/.test(raw)) return raw;
+  let out = '', depth = 0, tick = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === '\\') {
+      out += raw.slice(i, i + 2);
+      i++;
+    } else if (c === "'" || c === '"') {
+      const end = c === "'" ? raw.indexOf("'", i + 1) : (() => {
+        for (let j = i + 1; j < raw.length; j++) {
+          if (raw[j] === '\\') j++;
+          else if (raw[j] === '"') return j;
+        }
+        return -1;
+      })();
+      const stop = end < 0 ? raw.length : end + 1;
+      out += raw.slice(i, stop);
+      i = stop - 1;
+    } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
+      depth++;
+      out += '$ ';
+      i++;
+    } else if (c === '`') {
+      tick = !tick;
+      depth += tick ? 1 : -1;
+      out += c;
+    } else if (depth > 0 && c === '(') {
+      depth++;
+      out += c;
+    } else if (depth > 0 && (c === ')' || c === '}')) {
+      depth--;
+      out += ' ';
+    } else out += depth > 0 && /[;&|\n]/.test(c) ? ' ' : c;
+  }
+  return out;
+}
 function quotedSeatSet(raw) {
   if (!/"|'|\\|\$/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
   let seen = false, atCommand = true;
-  for (const word of raw.match(QUOTED_SET_TOKEN) ?? []) {
+  for (const word of flattenSubstitutions(raw).match(QUOTED_SET_TOKEN) ?? []) {
     if (/^[;&|\n]/.test(word)) {
       seen = false;
       atCommand = true;
