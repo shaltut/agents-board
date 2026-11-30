@@ -1076,13 +1076,67 @@ test('every other writer is judged on a fenced path', () => {
   for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), allowed)(role), [], role);
 });
 
+// PR 300 review: wrappers before an everyday word, brackets after a reading program, indirect .NET names, sort's
+// shortened output options
+test('an everyday word behind a program that runs it, brackets after a reader, indirect .NET calls and sort prefixes are judged', () => {
+  const targets = [GUARD_FILE, '.codex/hooks.json'];
+  const tick = '\x60';
+  const forms: ((f: string) => string)[] = [
+    (f) => `env link ${f} /tmp/g`, (f) => `command link ${f} /tmp/g`, (f) => `exec link ${f} /tmp/g`, (f) => `nohup link ${f} /tmp/g`, (f) => `nice -n 5 link ${f} /tmp/g`,
+    (f) => `time link ${f} /tmp/g`, (f) => `X=1 link ${f} /tmp/g`, (f) => `A="x y" B=2 link ${f} /tmp/g`, (f) => `echo y | xargs link ${f}`, (f) => `/usr/bin/env link ${f} /tmp/g`,
+    (f) => `timeout 5 mount x ${f}`, (f) => `sudo -u root link ${f} /tmp/g`, (f) => `env -i split x ${f}`, (f) => `X=$(date) link ${f} /tmp/g`, (f) => `if true; then link ${f} /tmp/g; fi`,
+    (f) => `find build -exec link ${f} {} +`, (f) => `bash -c "link ${f} /tmp/g"`, (f) => `cmd /c link ${f} x`, (f) => `iex "link ${f} /tmp/g"`, (f) => `2>/dev/null link ${f} /tmp/g`,
+    (f) => `$null = si ${f} x`, (f) => `"link" ${f} /tmp/g`, (f) => `echo "$(link ${f} /tmp/g)"`, (f) => `! link ${f} /tmp/g`,
+    (f) => `$x.y::Delete('${f}')`, (f) => `[IO.File] ::Delete('${f}')`,
+    // a quoted separator does not make what follows the string a read
+    (f) => `grep -E "a|b" x (/bin/rm ${f})`, (f) => `cat "a;" ; /bin/rm ${f}`, (f) => `echo "a|grep unlink" ; unlink ${f}`, (f) => `echo "a|cat b" | tee-object ${f}`,
+    (f) => `x \\; cat /bin/rm ${f}`, (f) => `less +!link ${f} /tmp/g`,
+    // a bracket or brace runs a command inside a reading one (PowerShell), and rg and less run programs themselves
+    (f) => `cat (/bin/rm -rf ${f})`, (f) => `ls @(/bin/rm -rf ${f})`, (f) => String.raw`Get-Content (C:\PROGRA~1\Git\usr\bin\rm.exe -rf ${f})`, (f) => `cat x { /bin/rm ${f} }`,
+    (f) => `grep x (unlink ${f})`, (f) => `less +!/bin/rm ${f}`, (f) => `rg --pre=/opt/x/rm x ${f}`, (f) => `rg "--pre" /opt/x/rm x ${f}`, (f) => `rg --hostname-bin /opt/x/rm x ${f}`,
+    (f) => `GIT_EXTERNAL_DIFF=/bin/rm git diff ${f}`, (f) => `cat x | /bin/rm ${f}`, (f) => `grep x y; unlink ${f}`, (f) => `grep -n x <(unlink ${f})`,
+    // a segment that starts inside a quoted string only looks like a read
+    (f) => `echo "x; cat " (/bin/rm -rf ${f}) "`, (f) => `echo 'x; cat ' (/bin/rm -rf ${f}) '`, (f) => `echo "x; cat " (/bin/rm -rf ${f})`,
+    (f) => `echo "a\\"; cat " (/bin/rm -rf ${f}) "`, (f) => `x # "\necho "x; cat " (/bin/rm -rf ${f}) "`, (f) => `echo ${tick}"; echo "x; cat " (/bin/rm -rf ${f}) "`,
+    (f) => `x <# " #>; echo "x; cat " (/bin/rm -rf ${f}) "`, (f) => `echo ”x; cat ” (/bin/rm -rf ${f})`,
+    (f) => `$x#"\necho "x; cat " (/bin/rm -rf ${f}) "`, (f) => `less -N+!/bin/rm ${f}`, (f) => `cat x\r/bin/rm -rf ${f}`,
+    // .NET: a member in quotes or computed, a type held in a variable or built in brackets
+    (f) => `[IO.File]::'Delete'('${f}')`, (f) => `[IO.Directory]::"Delete"('${f}')`, (f) => `$t=[IO.File]; $t::Delete('${f}')`, (f) => `('System.IO.File' -as [type])::Delete('${f}')`,
+    (f) => `$t::'Delete'('${f}')`, (f) => `$` + `{t}::Delete('${f}')`, (f) => `[IO.File]::$m('${f}')`, (f) => `[IO.File]::('Delete')('${f}')`, (f) => `(Get-Item '${f}').'Delete'()`,
+    (f) => `[IO.File]::Open('${f}', 'Open', 'Write')`, (f) => `[IO.File]::Open('${f}', 'Create', 'Read')`, (f) => `[IO.File]::Open('${f}', 'Open', 'Read'); [IO.File]::Delete('${f}')`,
+    (f) => `[IO.File]::Open('${f}', 'Open', 'Read').Dispose()`,
+    // sort's output option shortened (GNU takes a prefix, Windows documents /O[UTPUT]) or quoted
+    (f) => `sort --out=${f} x`, (f) => `sort --o=${f} x`, (f) => `sort --outp ${f} x`, (f) => `sort x /OUTPUT ${f}`, (f) => `sort x /outp ${f}`, (f) => `sort "--output=${f}" x`, (f) => `sort "-o" ${f} x`,
+  ];
+  for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), [])(role), [], role);
+});
+
+test('a writer’s name in a plain read of a protected file is only a word', () => {
+  const allowed = [
+    'grep -n trash .codex/config.toml', 'grep -n unlink .claude/settings.json', 'grep -n scp opencode.json', 'rg -n subst .codex/config.toml', 'git log --grep=unlink -- .claude/settings.json',
+    'grep -n trash .git/config', 'git log --grep=unlink -- .git/config', 'rg -n "/bin/rm" .codex/config.toml', 'less ~/.claude-board/bin/install', 'grep -n "File.Delete(" .codex/config.toml',
+    'grep -n "(unlink)" .codex/config.toml', 'git diff origin/patch -- .claude/settings.json', 'grep -rn "Set-Item" .codex/config.toml', 'Select-String -Pattern unlink .codex/config.toml',
+    'diff ~/.claude-board/x/move /tmp/a', 'grep -n "sort -o" .codex/config.toml', 'grep -n link .codex/config.toml', 'cd .codex && grep -n unlink config.toml',
+    `[IO.File]::Open(".codex/config.toml","Open","Read")`, `$s = [System.IO.File]::Open('.codex/config.toml', 'Open', 'Read', 'ReadWrite')`,
+    'cat $' + '{HOME}/.claude-board/bin/rm', 'if grep -q split .codex/config.toml; then echo y; fi', 'grep -n "# unlink" .codex/config.toml',
+    'grep -E "trash|unlink|scp" .codex/config.toml', 'rg -n "Tee-Object;subst" .codex/hooks.json', 'cat .codex/config.toml | grep -c split',
+  ];
+  const refused = ['unlink .git/config', 'echo x | Tee-Object .git/config', 'cat (unlink .git/config)', 'echo "x; cat " (unlink .git/config) "', 'trash ".codex/config.toml"'];
+  for (const role of ALL_ROLES) assert.deepEqual(wrongRows(refused, allowed)(role), [], role);
+});
+
 test('a long run of linker words, paths and redirects into substitutions is judged in time', () => {
   for (const c of [`x .codex ${'/bin/'.repeat(30000)}`, `x .codex ${'bin/r'.repeat(30000)}`, `x .codex ${'\\'.repeat(100000)}rm`, `fsutil ${'a '.repeat(60000)}.codex`, `${'fsutil '.repeat(20000)}.codex`,
     `.codex ${'File.'.repeat(30000)}`, `.codex ${'>$('.repeat(30000)}`, `.codex >$(${'(a)'.repeat(40000)}`, `.codex ${'>"'.repeat(40000)}`, `.codex >"${'a'.repeat(200000)}`, `.codex ${'>`'.repeat(40000)}`, `.codex >${'$(a)'.repeat(30000)}`,
     `python3 .codex ${'link '.repeat(30000)}`, `.codex ${'net '.repeat(30000)}`, `cat .codex ${'/rm '.repeat(30000)}`, `cat .codex ${'$ '.repeat(60000)}`, `${'('.repeat(100000)}cat .codex /rm`,
     `sort .codex ${'-a '.repeat(30000)}`, `${'sort '.repeat(30000)}.codex`, `.codex ${'-out'.repeat(30000)}`, `.codex ${'export-'.repeat(30000)}`, `.codex ${'gio '.repeat(30000)}`, `.codex ${'\\rm'.repeat(30000)}`,
     // a formatter's name over and over made each one read the rest of the segment for its write flag
-    `${'prettier '.repeat(45000)}.codex`, `.codex ${'/bin/eslint '.repeat(34000)}`]) {
+    `${'prettier '.repeat(45000)}.codex`, `.codex ${'/bin/eslint '.repeat(34000)}`,
+    // PR 300 review: wrappers, reads, quotes and .NET names
+    `${'env '.repeat(60000)}.codex`, `${'X=1 '.repeat(60000)}.codex`, `${'(env) '.repeat(40000)}.codex`, `cat ${'"x" '.repeat(50000)}.codex /rm`, `${'cat .codex /rm;'.repeat(15000)}`,
+    `cat .codex /rm ${'"'.repeat(150001)}`, `cat .codex /rm${' '.repeat(200000)}x`, `cat .codex /rm ${')'.repeat(200000)}x`, `less .codex /rm${' '.repeat(200000)}`, `.codex ${']::'.repeat(60000)}`,
+    `.codex ${'$a::'.repeat(40000)}`, `.codex ]${' '.repeat(200000)}`, `.codex $${'a:'.repeat(100000)}`, `.codex ${'). '.repeat(50000)}`, `[IO.File]::Open(${' '.repeat(200000)}.codex`,
+    `sort .codex ${'--o'.repeat(40000)}`, `.codex ${'find -exec '.repeat(20000)}`]) {
     const t = process.hrtime.bigint();
     evaluate({ tool: 'shell', command: c, role: 'builder' });
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
