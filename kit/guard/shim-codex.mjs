@@ -15,6 +15,7 @@ import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } f
 import { hostname, networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 
 let core = null;
 let loadErr = null;
@@ -124,12 +125,17 @@ function isMain() {
   }
 }
 
-if (isMain()) {
+// #5208: the hook run evaluates in a worker (core.runGuarded), so an abort or an overrun is a block, never a skipped hook.
+// An older core.mjs beside this shim has no runGuarded: judge in this process, as before.
+if (!isMainThread && typeof workerData?.cbGuardRaw === 'string') {
+  parentPort.postMessage(runCodexShim(workerData.cbGuardRaw, process.env));
+} else if (isMain()) {
   let out;
   try {
-    out = runCodexShim(readFileSync(0, 'utf8'), process.env);
+    const raw = readFileSync(0, 'utf8');
+    out = typeof core?.runGuarded === 'function' ? await core.runGuarded(new URL(import.meta.url), raw, deny) : runCodexShim(raw, process.env);
   } catch (e) {
     out = deny(`Blocked: guard could not read hook input (${detail(e)})`);
   }
-  process.stdout.write(JSON.stringify(out));
+  process.stdout.write(JSON.stringify(out), () => process.exit(0));
 }

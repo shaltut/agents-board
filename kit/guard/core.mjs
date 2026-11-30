@@ -6252,3 +6252,43 @@ export function evaluate(req) {
     return block('input', `guard error (${String(e?.message ?? e).slice(0, 200)})`);
   }
 }
+
+// #5208: a shim must answer inside its hook's timeout and without dying. An out-of-memory abort (exit 134) or a hook
+// timeout prints nothing, and the agent runs the command as if the hook had not existed, so a shim never evaluates in its
+// own process: it runs its judgement in a worker thread with its own heap and stack limits and a wall-clock bound
+// (below the shortest hook timeout, agy's 10 s), and any worker error, memory abort, early exit or overrun is a block.
+// `file` is the shim's URL: the worker is that same file, which answers run(raw) when it finds workerData.cbGuardRaw.
+// makeBlock(reason) shapes the block in the shim's own CLI format. CB_GUARD_BOUND_MS may only make the bound shorter.
+const GUARD_BOUND_MS = 5000;
+const GUARD_LIMITS = Object.freeze({ maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 32, codeRangeSizeMb: 64, stackSizeMb: 4 });
+export async function runGuarded(file, raw, makeBlock, env = process.env) {
+  const { Worker } = await import('node:worker_threads');
+  const asked = Number(env.CB_GUARD_BOUND_MS);
+  const bound = Number.isFinite(asked) && asked > 0 ? Math.min(asked, GUARD_BOUND_MS) : GUARD_BOUND_MS;
+  return new Promise((done) => {
+    let worker = null;
+    let over = false;
+    let timer = null;
+    const finish = (out) => {
+      if (over) return;
+      over = true;
+      clearTimeout(timer);
+      worker?.terminate().catch(() => {});
+      done(out);
+    };
+    const fail = (why) => finish(makeBlock(`Blocked: guard ${why}`));
+    timer = setTimeout(() => fail(`did not answer within ${bound} ms, so the command is refused (a hook that overruns would be skipped)`), bound);
+    try {
+      worker = new Worker(file, { workerData: { cbGuardRaw: raw }, env, resourceLimits: GUARD_LIMITS, stdout: true, stderr: true });
+      worker.stdout.resume(); // a worker's own output must never reach the hook's stdout
+      worker.stderr.resume();
+      worker.on('message', (m) => (m !== null && typeof m === 'object' && !Array.isArray(m) ? finish(m) : fail('gave an unreadable answer')));
+      worker.on('error', (e) => fail(e?.code === 'ERR_WORKER_OUT_OF_MEMORY' ? 'ran out of memory judging this command' : `stopped on an error (${String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)})`));
+      worker.on('messageerror', () => fail('gave an unreadable answer'));
+      // a message posted before the exit is delivered first; give it a turn before calling a silent exit a crash
+      worker.on('exit', () => setImmediate(() => fail('stopped before it answered')));
+    } catch (e) {
+      fail(`could not start its worker (${String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)})`);
+    }
+  });
+}

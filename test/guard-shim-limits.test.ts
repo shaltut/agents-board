@@ -1,0 +1,129 @@
+// #5208: a crash or an overrun inside a guard shim must be a block, never a skipped hook. Claude Code and the other CLIs run
+// a command when a hook dies with an exit other than the block code or runs past its timeout, so every shim judges in a
+// worker thread (core.runGuarded) with heap and stack limits and a wall-clock bound. Pure: no database, no agent CLI.
+// Each shim runs for real beside a synthetic core.mjs that allocates without bound, loops forever, throws, or exits its thread.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK', 'CB_SYN', 'CB_GUARD_BOUND_MS'];
+
+// the synthetic core: the real runGuarded and helpers, an evaluate that misbehaves as CB_SYN says
+const SYNTHETIC = `import * as real from './real-core.mjs';
+export const { runGuarded, localHosts, editTargets, editPathForms, scriptReader } = real;
+export function evaluate() {
+  const mode = process.env.CB_SYN;
+  if (mode === 'alloc') { const keep = []; for (;;) keep.push(new Array(1e6).fill(7)); }
+  if (mode === 'loop') { for (;;) { /* never answers */ } }
+  if (mode === 'throw') throw new Error('synthetic fault');
+  if (mode === 'exit') process.exit(0);
+  return { allow: true };
+}
+`;
+// the same core without runGuarded: an older core.mjs beside a newer shim
+const OLD_CORE = `export const evaluate = () => ({ allow: true });
+export const localHosts = () => [];
+`;
+
+type Shim = { name: string; file: string; input: unknown; env: Record<string, string>; blocked: (o: Record<string, unknown>) => boolean; allowed: (o: Record<string, unknown>) => boolean };
+const claudeLike = (o: Record<string, unknown>) => o.decision === 'block' && typeof o.reason === 'string' && o.reason.startsWith('Blocked');
+const denyLike = (o: Record<string, unknown>) => {
+  const h = o.hookSpecificOutput as Record<string, unknown> | undefined;
+  return h?.permissionDecision === 'deny' && String(h.permissionDecisionReason).startsWith('Blocked');
+};
+const SHIMS: Shim[] = [
+  { name: 'claude', file: 'shim-claude.mjs', input: { tool_name: 'Bash', tool_input: { command: 'ls' } }, env: { CB_ROLE: 'builder' },
+    blocked: claudeLike, allowed: (o) => Object.keys(o).length === 0 },
+  { name: 'codex', file: 'shim-codex.mjs', input: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' } }, env: { CB_ROLE: 'builder', CB_AGENT: 'codex' },
+    blocked: denyLike, allowed: (o) => Object.keys(o).length === 0 },
+  { name: 'agy', file: 'shim-agy.mjs', input: { toolCall: { id: 't1', name: 'run_command', args: { CommandLine: 'ls' } }, stepIdx: 1, hookEventName: 'PreToolUse' }, env: { CB_ROLE: 'builder', CB_AGENT: 'agy' },
+    blocked: (o) => o.decision === 'deny' || denyLike(o), allowed: (o) => o.decision === 'allow' },
+  { name: 'opencode', file: 'shim-opencode.mjs', input: { tool: 'bash', args: { command: 'ls' }, sessionID: 's' }, env: { CB_ROLE: 'builder', CB_AGENT: 'opencode' },
+    blocked: claudeLike, allowed: (o) => Object.keys(o).length === 0 },
+  { name: 'pi', file: 'shim-pi.mjs', input: { tool: 'bash', input: { command: 'ls' }, cwd: process.cwd() }, env: { CB_ROLE: 'builder', CB_AGENT: 'pi' },
+    blocked: claudeLike, allowed: (o) => Object.keys(o).length === 0 },
+];
+
+/** A folder holding one shim beside a core.mjs that is `core` (the synthetic one, or the given text); removed after the test. */
+function folder(t: { after: (fn: () => void) => void }, shim: string, core = SYNTHETIC) {
+  const d = mkdtempSync(join(tmpdir(), 'cb-shim-limits-'));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  mkdirSync(d, { recursive: true });
+  copyFileSync(join(GUARD, shim), join(d, shim));
+  copyFileSync(join(GUARD, 'core.mjs'), join(d, 'real-core.mjs'));
+  writeFileSync(join(d, 'core.mjs'), core);
+  return d;
+}
+function run(dir: string, s: Shim, extra: Record<string, string>) {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const k of Object.keys(env)) if (CB_ENV.includes(k.toUpperCase())) delete env[k];
+  const started = Date.now();
+  const r = spawnSync(process.execPath, [join(dir, s.file)], { input: JSON.stringify(s.input), encoding: 'utf8', env: { ...env, ...s.env, ...extra }, timeout: 30_000 });
+  return { status: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr, ms: Date.now() - started };
+}
+const answer = (r: { stdout: string }) => JSON.parse(r.stdout) as Record<string, unknown>;
+
+for (const s of SHIMS) {
+  test(`${s.name}: a core that judges normally still allows (the worker path answers)`, (t) => {
+    const r = run(folder(t, s.file), s, { CB_SYN: 'ok' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(s.allowed(answer(r)), r.stdout);
+  });
+  for (const mode of ['alloc', 'throw', 'exit'] as const) {
+    test(`${s.name}: a core that ${{ alloc: 'allocates without bound', throw: 'throws', exit: 'ends its thread silently' }[mode]} is a block, exit 0`, (t) => {
+      const r = run(folder(t, s.file), s, { CB_SYN: mode });
+      assert.equal(r.status, 0, `exit ${r.status} ${r.signal}: ${r.stderr}`);
+      assert.ok(s.blocked(answer(r)), r.stdout);
+    });
+  }
+  test(`${s.name}: a core that loops forever is a block at the bound, exit 0`, (t) => {
+    const r = run(folder(t, s.file), s, { CB_SYN: 'loop', CB_GUARD_BOUND_MS: '700' });
+    assert.equal(r.status, 0, `exit ${r.status} ${r.signal}: ${r.stderr}`);
+    assert.ok(s.blocked(answer(r)), r.stdout);
+    assert.match(String(JSON.stringify(answer(r))), /did not answer within 700 ms/);
+    assert.ok(r.ms < 10_000, `took ${r.ms} ms`);
+  });
+}
+
+test('the bound can be made shorter by CB_GUARD_BOUND_MS but never longer than 5 s', (t) => {
+  const s = SHIMS[0]!;
+  const r = run(folder(t, s.file), s, { CB_SYN: 'loop', CB_GUARD_BOUND_MS: '600000' });
+  assert.match(JSON.stringify(answer(r)), /did not answer within 5000 ms/);
+  assert.ok(r.ms < 15_000, `took ${r.ms} ms`);
+});
+
+test('a core.mjs with no runGuarded (an older copy) is judged in this process, as before', (t) => {
+  for (const s of SHIMS) {
+    const r = run(folder(t, s.file, OLD_CORE), s, {});
+    assert.equal(r.status, 0, `${s.name}: ${r.stderr}`);
+    assert.ok(s.allowed(answer(r)), `${s.name}: ${r.stdout}`);
+  }
+});
+
+test('a missing core.mjs still blocks (the import-failure block is kept)', (t) => {
+  for (const s of SHIMS) {
+    const d = folder(t, s.file);
+    rmSync(join(d, 'core.mjs'));
+    const r = run(d, s, {});
+    assert.equal(r.status, 0, `${s.name}: ${r.stderr}`);
+    assert.ok(s.blocked(answer(r)), `${s.name}: ${r.stdout}`);
+    assert.match(r.stdout, /failed to load core/);
+  }
+});
+
+test('the real core answers through the worker: a refused command is refused, an ordinary one passes', (t) => {
+  const s = SHIMS[0]!;
+  const d = mkdtempSync(join(tmpdir(), 'cb-shim-limits-'));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  for (const f of ['core.mjs', s.file]) copyFileSync(join(GUARD, f), join(d, f));
+  const bad = run(d, { ...s, input: { tool_name: 'Bash', tool_input: { command: 'git push --force' } } }, {});
+  assert.ok(s.blocked(answer(bad)), bad.stdout);
+  assert.match(bad.stdout, /force push/);
+  const ok = run(d, s, {});
+  assert.ok(s.allowed(answer(ok)), ok.stdout);
+});
