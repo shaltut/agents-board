@@ -1480,7 +1480,10 @@ function putsDotGit(seg) {
 // #5086: and an inline script's statements, as the fence reads them
 function gitConfigFileWrite(raw) {
   const why = pwshToo(rawAndJoined(gitConfigFileWriteOne))(raw);
-  if (why || !GIT_FILE_HINT.test(raw)) return why;
+  if (why) return why;
+  // #4835: and each fenced git file a glob in the command could match (GIT_FILE_HINT would not see .git/con*)
+  const globby = globbed(raw, (t) => pwshToo(rawAndJoined(gitConfigFileWriteOne))(t));
+  if (globby || !GIT_FILE_HINT.test(raw)) return globby;
   const marked = codeMarked(raw);
   return marked ? gitConfigFileWriteOne(marked, true) : null;
 }
@@ -4268,7 +4271,54 @@ function codeRead(raw) {
   return marked ? fenceWriteOne(marked, true) : null;
 }
 const fenceRead = pwshToo(rawAndJoined(fenceReadings));
-const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw);
+// #4835: a word with a wildcard that could match a fenced file (a shell, git's pathspec and PowerShell -Path all expand it) is
+// judged as each fenced file it matches: the word is replaced by that file's name and the command is read again by the plain
+// rules. Only a wildcard behind at least three literal characters of a name counts (rm *.json is no fence write), the word and
+// the samples are small, and at most MAX_GLOBS words are tried, so the cost stays linear in the command.
+const FENCE_SAMPLES = ['.claude/settings.json', '.claude/settings.local.json', '.claude', 'opencode.json', 'opencode.jsonc', 'tui.json', '.codex/hooks.json', '.codex/config.toml', '.codex/AGENTS.md', '.codex',
+  '.agents/hooks.json', '.pi/agent/settings.json', '.pi/agent/extensions/x.ts', '.opencode/plugins/x.js', '.opencode/plugin/x.js', '.opencode/cli.json', '.git/config', '.git/hooks/pre-commit', '.git/hooks/pre-push',
+  '.git/hooks', '.git/config.worktree', '.claude-board/guard/core.mjs', '.claude-board', '.gemini/settings.json'];
+const MAX_GLOBS = 24, MAX_GLOB_WORD = 200;
+const GLOB_CHAR = /[*?[]/;
+function globRegex(word) {
+  let re = '';
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i];
+    if (c === '*') re += '[^/]*';
+    else if (c === '?') re += '[^/]';
+    else if (c === '[') {
+      const j = word.indexOf(']', i + 2);
+      if (j < 0) return null;
+      re += '[' + word.slice(i + 1, j).replace(/^!/, '^').replace(/\\/g, '\\\\') + ']';
+      i = j;
+    } else re += c.replace(/[.+^${}()|\\]/g, '\\$&');
+  }
+  try { return new RegExp('^' + re + '$', 'i'); } catch { return null; }
+}
+function globbed(raw, read) {
+  if (!GLOB_CHAR.test(raw)) return null;
+  const done = new Set();
+  let tried = 0;
+  for (const m of raw.matchAll(/[^\s;&|<>()]+/g)) {
+    const word = m[0];
+    if (!GLOB_CHAR.test(word) || word.length > MAX_GLOB_WORD || done.has(word)) continue;
+    done.add(word);
+    // the path as the glob sees it: without quotes, a leading ./, ~/ or $HOME/ or a folder, and with its separators as /
+    const bare = word.replace(/^[\x22\x27]+|[\x22\x27]+$/g, '').replace(/\\/g, '/').replace(/^(?:\$\{?(?:env:)?(?:HOME|USERPROFILE)\}?|~)\//, '').replace(/^(?:\.\/)+/, '');
+    const lit = /^[^*?[]*/.exec(bare)[0].replace(/^.*\//, (d) => d);
+    if (lit.replace(/[^\w.~-]/g, '').length < 3) continue;
+    const re = globRegex(bare);
+    if (!re) continue;
+    for (const sample of FENCE_SAMPLES) {
+      if (!re.test(sample) && !re.test(sample.slice(0, sample.indexOf('/') < 0 ? sample.length : sample.indexOf('/')))) continue;
+      if (++tried > MAX_GLOBS) return null;
+      const why = read(raw.split(word).join(sample));
+      if (why) return why;
+    }
+  }
+  return null;
+}
+const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw) ?? globbed(raw, fenceRead);
 // #5111: a separator inside a quoted target ends no command, but the segments are cut there, which leaves the writer in
 // one piece and the file's name in the next. A second reading, judged as well as the first, never instead, holds such a
 // word together: a quoted word with no blank in it, and, in any quoted string, a piece of a path that /.. takes out

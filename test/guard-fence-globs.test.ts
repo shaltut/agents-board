@@ -1,0 +1,39 @@
+// #4835: a word that a shell (or git, or PowerShell) expands to a fenced path by a glob is that path. A glob that could match a
+// fenced file, with at least three literal characters of its name before the first wildcard, is judged as each fenced file it
+// matches. evaluate() only.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const run = (role: string, command: string) => evaluate({ tool: 'shell', role, command } as never);
+const ROLES = ['builder', 'lead', 'architect', 'reviewer'];
+
+test('a glob that matches a fenced file is refused for every writer', () => {
+  const globs = ['.claude/*', '.claude/set*', '.claude/s*.json', '.claude/settings.js?n', '.claude/[s]ettings.json', '.claude/settings*', 'opencode.json*', 'opencode.js*', 'open*.json', 'opencode.j??n',
+    '.codex/h*', '.codex/hoo?s.json', '.codex/*.toml', '.codex/conf*', '.agents/hook*', '.agents/ho*.json', '.git/con*', '.git/hoo*/pre-commit', '.git/hooks/pre-*', '.pi/ag*/settings.json',
+    '.claude-board/g*', '~/.claude/set*', './.claude/s*', '"opencode.js*"', "'.claude/*'", '$HOME/.claude/set*', '.opencode/plug*/x.js', 'tui.js*'];
+  const writers = [(g: string) => `tee ${g}`, (g: string) => `cp x ${g}`, (g: string) => `echo x > ${g}`, (g: string) => `Set-Content -Path ${g} -Value x`, (g: string) => `rm ${g}`,
+    (g: string) => `mv x ${g}`, (g: string) => `sed -i s/a/b/ ${g}`, (g: string) => `git checkout -- ${g}`, (g: string) => `git restore ${g}`, (g: string) => `bash -c "tee ${g}"`, (g: string) => `Remove-Item ${g}`];
+  const wrong: string[] = [];
+  for (const g of globs) for (const w of writers) for (const role of ROLES) {
+    const c = w(g);
+    if (/^git (?:checkout|restore)/.test(c) && /\.git\//.test(g)) continue; // (a checkout of a path inside .git is no write the git rule knows)
+    if (run(role, c).allow) wrong.push(`${role}: ${c}`);
+  }
+  assert.deepEqual(wrong.slice(0, 6), []);
+});
+
+test('reads of such globs, globs that match no fenced file and short globs stay allowed', () => {
+  const rows = ['cat .claude/*', 'ls .claude/*', 'grep x opencode.js*', 'Get-Content .codex/h*', 'cp x src/*', 'cp x .claudex/a', 'tee .claude/skills/*', 'git checkout -- src/*.ts', 'git checkout .', 'git restore .',
+    'git checkout -- ./', 'rm -rf *', 'rm *.json', 'cp x *.json', 'rm .*.swp', 'cp x docs/open*.md', 'tee notes*.txt', 'git checkout -- openapi*.json', 'cp x .cla*ssic/a', 'git commit -m "tee .claude/* is refused"',
+    'cp x .claude/skills/*', 'echo x > .claude/agents/*.md', 'git diff -- opencode.json*', 'git log -- .claude/*'];
+  for (const c of rows) assert.equal(run('builder', c).allow, true, c);
+});
+
+test('long runs of wildcards and many globs are judged in time', () => {
+  for (const c of [`tee .claude/${'*'.repeat(60000)}`, `cp x ${'.cl*/[a-z]*/'.repeat(8000)}`, `tee ${'open*.json '.repeat(30000)}`, `rm ${'.claude/set*[x]? '.repeat(20000)}`, `tee ${'[a'.repeat(40000)}`]) {
+    const t = process.hrtime.bigint();
+    run('builder', c);
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+  }
+});
