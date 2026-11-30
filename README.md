@@ -11,8 +11,8 @@ question nobody sees, a shell command deletes the wrong folder. Agents Board giv
 take cards, log what they did, ask the owner a question and keep working, and message each other. Every rule lives in
 Postgres as SQL functions, so the CLI the agents use, the web dashboard, Telegram and `psql` all agree.
 
-> Early and opinionated: it is the tool its author runs daily, made public. The Claude Code adapter is the only agent
-> adapter so far (see [Current state and limits](#current-state-and-limits)).
+> Early and opinionated: it is the tool its author runs daily, made public. Six agent adapters are installed (`claude`,
+> `codex`, `opencode`, `opencode2`, `agy` and `pi`; see [Current state and limits](#current-state-and-limits)).
 
 ## Contents
 
@@ -101,10 +101,13 @@ flowchart LR
 
 ## Current state and limits
 
-- **Five adapters.** `cli/agents/` has adapters for `claude`, `codex`, `opencode`, `opencode2` and `agy`, all installed: any
-  project's seat may run any of them. Codex, OpenCode, OpenCode 2 and agy seats also need `CB_MCP_GATE_OK` naming them where they
-  start, and their guard installed (`docs/ops/maintain.md`). An unknown agent
-  throws rather than silently starting Claude.
+- **Six adapters.** `cli/agents/` has adapters for `claude`, `codex`, `opencode`, `opencode2`, `agy` and `pi`, all
+  installed: any project's seat may run any of them. Codex, OpenCode, OpenCode 2 and agy seats need `CB_MCP_GATE_OK`
+  naming them where they start, and their guard installed (`docs/ops/maintain.md`). A Pi seat does not need
+  `CB_MCP_GATE_OK` (it starts with `--no-mcp`), and needs the pinned Pi CLI (`1.7.0`), its guard installed
+  (`node kit/guard/install.mjs --agents pi`), and its key files under `~/.pi/agent`
+  ([Pi seats in use](docs/ops/maintain.md#pi-seats-in-use-4964)). An unknown agent throws rather than silently starting
+  Claude.
 - **Squads need herdr.** `cb squad up` and the supervisor start panes through the `herdr` CLI.
 - **The guard is a fence for agent mistakes, not a security boundary.** It matches command text and fails closed on
   what it cannot read, but a determined agent or person can get around it.

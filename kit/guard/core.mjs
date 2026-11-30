@@ -465,7 +465,7 @@ const DOWNLOAD_TO_IEX = { test: (text) => text.split(/[;&\n]/).some((seg) => {
 // \brm[ \t]+(?:--?[a-z-]+[ \t]+)*(?:-[a-z]*r[a-z]*|--recursive)(?:[ \t]+--?[a-z-]+)*[ \t]+ then the target, read --a two
 // ways (rm --a --a ...: 2^n) and retried every rm inside an option run (-rm -rm ...: count x length). Here each run is
 // read once: an rm start inside it (-rm) ends at the same word with a subset of its flags, so it cannot match either.
-const RM_RUN = /\brm[ \t]+((?:-[a-z-]+[ \t]+)*)/gi;
+const RM_RUN = /\brm(?:\.(?:exe|com))?[ \t]+((?:-[a-z-]+[ \t]+)*)/gi; // #5120: rm.exe is rm
 const RECURSIVE_WORD = /^(?:-[a-z]*r[a-z]*|--recursive)$/i;
 const ROOT_TARGET = /["']?(?:\/\*?|~(?:\/\.?\*)?\/?)(?=["'\s;&|)]|$)/iy;
 const RM_ROOT = { test: (text) => {
@@ -563,7 +563,7 @@ const PATTERNS = [
   // PowerShell and cmd (#4002)
   ['cmd del/rd /s on a drive root', inOneSegment(String.raw`(?<![\w.-])(?:del|erase|rd|rmdir)(?![\w.-])`, SLASH_S, DRIVE_ARG)],
   ['recursive Remove-Item on a root, drive or home folder',
-    inOneSegment(String.raw`(?<![\w.-])(?:remove-item|ri|rd|rmdir|del|erase|rm)(?![\w.-])`, `(?:${RECURSE}|${SLASH_S})`, ROOT_ARG)],
+    inOneSegment(String.raw`(?<![\w.-])(?:remove-item|ri|rd|rmdir|del|erase|rm)(?:\.(?:exe|com))?(?![\w.-])`, `(?:${RECURSE}|${SLASH_S})`, ROOT_ARG)],
   ['Stop-Computer', String.raw`(?<![\w-])stop-computer(?![\w-])`],
   ['Restart-Computer', String.raw`(?<![\w-])restart-computer(?![\w-])`],
   ['disk wipe (Format-Volume, Clear-Disk, Initialize-Disk, Remove-Partition)', String.raw`(?<![\w-])(?:format-volume|clear-disk|initialize-disk|remove-partition)(?![\w-])`],
@@ -1261,7 +1261,10 @@ const RUNS_ENV = /^(GIT_EXTERNAL_DIFF|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_
 const SWITCH = /^(?:true|false|yes|no|on|off|[01])?$/i;
 // a config key whose value git runs as a command (alias and include are gitHides' own)
 // (a switch or an empty value runs nothing: core.fsmonitor=false, credential.helper= clears the helpers)
+const HOOKS_SETTING = /^core\.hookspath$/i;
+const HOOKS_SETTING_WHY = (setting) => `${setting} points git at another folder of hooks, which run unjudged in every call: a squad seat never sets it (#5138). Hooks are Ahmed's: cb ask`;
 function keyRuns(key, value, isEnv) {
+  if (HOOKS_SETTING.test(key) && (isEnv || value !== '')) return true; // a folder of hooks, even one named false (#5138)
   if (!isEnv && SWITCH.test(value)) return false;
   if (/^core\.pager$/i.test(key) || /^pager\./i.test(key)) return isEnv || !PAGER_OK.test(value);
   return !ALIAS_KEY.test(key) && (GIT_RUNS_KEY.test(key) || /\.driver$/i.test(key));
@@ -1396,6 +1399,7 @@ function valueRuns(setting, value, role, text) {
 function gitRuns(w, i, j, role, text) {
   const found = runsValues(w, i, j);
   for (const [setting, value] of found) {
+    if (role && HOOKS_SETTING.test(setting.replace(/^git config /i, ''))) return HOOKS_SETTING_WHY(setting);
     const why = value && valueRuns(setting, value, role, text);
     if (why) return why;
   }
@@ -1545,7 +1549,9 @@ const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail
   '7z', 'jq', 'yq', 'source', 'readallbytes', 'readalltext', 'readalllines', 'show', 'xargs', 'openssl', 'ssh-add', 'import-csv',
   'ipcsv', 'tee'];
 // a reader word (not $type, not part of a path), a dot-source (. ./.env), or an input redirect (< .env, $(<.env))
-const SECRET_READER = new RegExp(String.raw`(?<![\w.$\\/-])(?:${SECRET_READERS.join('|')})(?![\w.\\/-])|(?:^|[\s;&|(])\.(?=[ \t])|(?<![<\d])<(?![<(])`, 'i');
+// #5120: .exe is part of the name, and a program path (/usr/bin/cat, C:\Git\usr\bin\cat.exe) may stand before it; the path
+// is taken only from the start of a word, in one pass, so a long word of slashes stays linear
+const SECRET_READER = new RegExp(String.raw`(?:(?<![\w.$\\/-])|(?<=^|[\s;&|("'\x60])[^\s;&|"'()\x60]*[\\/])(?:${SECRET_READERS.join('|')})(?:\.(?:exe|com))?(?![\w.\\/-])|(?:^|[\s;&|(])\.(?=[ \t])|(?<![<\d])<(?![<(])`, 'i');
 const TEMPLATE_COPY = /^\s*(?:cp|copy|copy-item|cpi)\s+(?:-\S+\s+)*["']?[^\s"']+\.(?:example|sample|template|dist)["']?\s+["']?[^\s"']+["']?\s*$/i;
 const EXCLUDE = /--exclude(?:-dir)?=\S*/gi;
 const dequote = (t) => t.replace(/""|''/g, '');
@@ -2610,7 +2616,7 @@ const FENCE_INTERPRETER = new RegExp(program(INTERPRETER_NAMES), 'i');
 const WRITE_CALL = /write|append|unlink|rename|copy|move|remove|delete|rmdir|rmsync|rmtree|\.rm\s*\(|truncate|chmod|replace|dump|mkdir|\bopen\s*\([^),]{0,300},\s*["'][wax+]|-i\b|--in-place/i;
 // #5081: linking and removing calls. (?<!is_) and (?!\?): is_symlink() and File.symlink? only ask
 const MORE_WRITE_CALL = /(?<!is_)symlink(?!\?)|hardlink_to|\blink(?:sync)?\s*\(|rmtree|\brm(?:sync)?\s*\(|\bcp(?:sync)?\s*\(/i;
-const IN_PLACE = thenLater(SEGMENTS, String.raw`(?<![\w.-])(?:sed|perl)(?![\w.-])`, String.raw`[ \t](?:-[a-z]*i|--in-place)`);
+const IN_PLACE = thenLater(SEGMENTS, String.raw`(?<![\w.-])(?:sed|perl)(?:\.(?:exe|com))?(?![\w.-])`, String.raw`[ \t](?:-[a-z]*i|--in-place)`);
 // the guard's installer, not any project's install.mjs: the file named under a guard folder, or run from inside one
 const INSTALLER = /(?:^|[\s"'\\/])install\.mjs(?![\w.-])/i;
 const GUARD_DIR = /(?:^|[\s"'\\/])guard(?=[\\/\s"';&|)]|$)/i;
@@ -4196,11 +4202,18 @@ export function editTargets(input) {
 // spaces dropped (Windows drops them: .codex.\hooks.json is .codex\hooks.json). The shims add the resolved and real forms
 // (editPathForms), since core has no fs.
 const trimSegments = (p) => p.split(/([\\/]+)/).map((s, i) => (i % 2 || /^\.\.?$/.test(s) ? s : s.replace(/[. ]+$/, '') || s)).join('');
+// #5137: a git folder or a .git file is never a seat's to edit: .git/config and config.worktree (command-running settings),
+// .git/hooks, a worktree's .git file (its gitdir pointer) and the rest of a shared git folder run or steer git in every
+// checkout. Any segment .git (trailing dots, a stream suffix and the 8.3 GIT~1 count), at or above the target. A name like
+// .gitignore or .github is another segment and stays ordinary work.
+const GIT_SEGMENT = /(?:^|[\\/])(?:\.git|git~\d)\.*(?::[^\\/]*)?(?=[\\/]|$)/i;
+const GIT_FENCE = 'the git folder (#5137): .git/config, git hooks and a worktree .git file run or steer git in every checkout, so a squad seat never edits them with an edit tool, as it never writes them from the shell. A change there is for Ahmed alone: cb ask';
 export function editFence(path) {
   if (typeof path !== 'string' || !path.trim()) return 'the edit names an empty target path';
   if (path.startsWith(UNEXPANDED)) return `the guard could not expand the Windows short name in ${path.slice(UNEXPANDED.length)} to the file it writes (PR 110 S3): name the file by its long name`;
   for (const p of new Set([path, trimSegments(path), fold(trimSegments(path))])) {
     if (fencePath(` ${p}`)) return FENCE;
+    if (GIT_SEGMENT.test(p)) return GIT_FENCE;
     if (secretPath(p)) return SECRET;
   }
   return null;

@@ -33,11 +33,14 @@ const ASK_TOOLS = new Set(['request_user_input']);
 const PLAN_TOOLS = new Set(['update_plan']);
 const READ_TOOLS = new Set(['view_image']);
 // #4916: Codex's own clock tools read the time or wait, and change nothing. The hook names a namespaced tool as namespace
-// and name with nothing between (flat_tool_name at rust-v0.172.0): these two names only, so webrun and every other tool
-// stay unrecognized
+// and name with nothing between (flat_tool_name at rust-v0.172.0): these two names only
 const CLOCK_TOOLS = new Set(['clockcurr_time', 'clocksleep']);
+// #5128 (Ahmed, Q3358): the web lookup, namespace web and name run (codex-rs/ext/web-search at rust-v0.172.0), allowed as
+// Claude seats' web tools are. It sends its arguments to the model provider's search service: no file, no shell
+const WEB_TOOLS = new Set(['webrun']);
 /** Every tool name this shim judges; in a board seat any other tool is denied (the installer's matcher is a catch-all, #4609).
- *  Not the clock tools: the seat start check refuses a matcher that misses a name here, and one that misses those loses nothing. */
+ *  Not the clock or web tools: the seat start check refuses a matcher that misses a name here, and one that misses those
+ *  loses nothing. */
 export const HANDLED_TOOLS = [...SHELL_TOOLS, ...EDIT_TOOLS, ...ASK_TOOLS, ...PLAN_TOOLS, ...READ_TOOLS];
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const detail = (e) => String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 200);
@@ -64,12 +67,12 @@ export function parseCodexInput(raw) {
   }
   if (EDIT_TOOLS.has(name)) return { ok: true, tool: 'edit', input, cwd: typeof p.cwd === 'string' ? p.cwd : null };
   if (ASK_TOOLS.has(name)) return { ok: true, tool: 'ask' };
-  if (PLAN_TOOLS.has(name) || CLOCK_TOOLS.has(name)) return { ok: true, tool: 'plan' };
+  if (PLAN_TOOLS.has(name) || CLOCK_TOOLS.has(name) || WEB_TOOLS.has(name)) return { ok: true, tool: 'plan' };
   if (READ_TOOLS.has(name)) {
     if (typeof input.path !== 'string' || !input.path.trim()) return unreadable(`tool_input.path is ${input.path === undefined ? 'missing' : 'not a path'}`);
     return { ok: true, tool: 'read', path: input.path, cwd: typeof p.cwd === 'string' ? p.cwd : null };
   }
-  return { ok: false, unknown: typeof name === 'string' && name !== '', reason: `unrecognized tool ${String(JSON.stringify(name)).slice(0, 80)}: this guard reads Bash, apply_patch, request_user_input, update_plan, view_image, clockcurr_time and clocksleep` };
+  return { ok: false, unknown: typeof name === 'string' && name !== '', reason: `unrecognized tool ${String(JSON.stringify(name)).slice(0, 80)}: this guard reads Bash, apply_patch, request_user_input, update_plan, view_image, clockcurr_time, clocksleep and webrun` };
 }
 
 // An edit's targets as given, resolved against the hook's cwd (a relative hooks.json run from ~/.codex is the fence too),
