@@ -3387,3 +3387,74 @@ test('#4823 review: unquoted here-string words, printed words, more shells, and 
     for (const command of reads) assert.deepEqual(evaluate({ tool: 'shell', command, role }), { allow: true }, `${role}: ${JSON.stringify(command)}`);
   }
 });
+
+// #5075: find deletes with its own action, so a find that starts at a root, a drive or the home folder is destructive
+test('a find that deletes under a root, drive or home folder is a dangerous command', () => {
+  const blocked = [
+    'find / -delete', 'find ~ -delete', 'find $HOME -type f -delete', 'find "$HOME" -delete', 'find ${HOME} -delete', 'find "${HOME}/" -mindepth 1 -delete',
+    'find ~/ -name "*" -delete', 'find /* -delete', 'find ~/* -delete', 'find ~/. -delete', 'find // -delete', 'find /c -delete', 'find /c/ -delete', 'find C:/ -delete', String.raw`find C:\ -delete`,
+    'find $env:USERPROFILE -delete', 'find %USERPROFILE% -delete',
+    'find -L / -delete', 'find -H -O3 ~ -delete', 'find -D tree / -delete', 'find -- / -delete', 'find build / -delete', 'FIND / -DELETE',
+    'sudo find / -xdev -delete', '/usr/bin/find / -delete', 'gfind ~ -delete', 'bash -c "find / -delete"', 'x=$(find / -delete)', '(find ~ -delete)', 'cd x && find / -delete',
+    String.raw`find / -exec true \; -delete`, `find / -exec true ';' -delete`, String.raw`find / \( -name a -o -name b \) -delete`, 'find / \\\n  -delete',
+    // the same deletes through find's exec
+    'find ~ -exec rm -rf {} +', String.raw`find / -execdir /bin/rm {} \;`, 'find $HOME -ok unlink {} +', 'find / -name x -exec shred -u {} +', 'find ~ -exec rmdir {} +',
+    // PR 294 review: BSD's leading options (the Mac), the path after -f included
+    'find -x / -delete', 'find -d ~ -delete', 'find -f ~ -delete', 'find -s ~ -delete', 'find -E -X -P / -delete', 'find -Ex -f $HOME/ -delete', 'find -f / -- -delete',
+    // PR 294 review: what -exec runs, behind a launcher or inside a shell string
+    'find / -exec sudo rm {} +', `find ~ -exec sh -c 'rm "$@"' _ {} +`, 'find / -exec env rm {} +', 'find / -exec busybox rm {} +', String.raw`find / -exec \rm {} +`,
+    String.raw`find ~ -exec sh -c 'echo "$1"; rm "$1"' _ {} \;`, `find ~ -exec bash -c "x && /bin/rm -f \\"$1\\"" _ {} ';'`, 'find / -exec nice -n 5 /bin/rm {} +', 'find / -exec sudo -u root unlink {} +',
+    String.raw`find ~ -exec grep -l x {} \; -exec rm {} +`, String.raw`find ~ -name x -execdir timeout 5 rm {} \;`, 'find / -exec xargs rimraf {} +',
+    // drives in a Linux shell on Windows
+    'find /mnt/c -delete', 'find /cygdrive/d -delete', 'find /d/ -delete',
+    // Git Bash's /c to /h are drives with or without the slash, as in PR 289 (a Linux folder so named is refused too)
+    'find /c -delete', 'find /d -delete', 'find /e -delete', 'find /h -delete', 'find /D -delete', 'find /h/ -delete', 'find /d/* -delete', 'find -x /e -delete',
+    // PR 294 re-review: PowerShell's and cmd's removers in what -exec runs
+    String.raw`find ~ -exec pwsh -c "Remove-Item {}" \;`, String.raw`find ~ -exec pwsh -c "ri {}" \;`, String.raw`find ~ -exec cmd /c del {} \;`, String.raw`find / -exec cmd /c "del /q {}" \;`,
+    String.raw`find / -exec cmd /c del/q {} \;`, 'find / -exec cmd.exe /c erase {} +', String.raw`find ~ -exec powershell.exe -NoProfile -Command Remove-Item -Force {} \;`, String.raw`find ~ -exec cmd //c rd/s/q {} \;`,
+    String.raw`find ~ -exec env pwsh -c "del {}" \;`, String.raw`find / -exec Remove-Item {} \;`, String.raw`find ~ -exec C:\Windows\System32\cmd.exe /c rmdir/q {} \;`, `find ~ -exec pwsh -c "Get-Item {} | ri" ';'`,
+    // PR 294 re-review: a program named by its path is not taken for the reader its name says
+    String.raw`find ~ -exec /tmp/echo rm {} \;`, 'find ~ -exec ./grep rm {} +',
+  ];
+  const passed = [
+    'find . -delete', 'find build -name "*.o" -delete', 'find ~/tmp -delete', 'find "$HOME/work/dist" -delete', 'find $HOMEDIR -delete', 'find /tmp/x -delete', 'find /c/work/dist -delete',
+    'find / -name x', 'find ~ -type f -name "*.log"', 'find / -name x 2>/dev/null', 'find / -exec grep -l x {} +', String.raw`find . \( -name a -o -name b \) -delete`,
+    'find . -name x -newer / -delete', 'find build -delete; ls /', 'find ~ -name x; rm -f a', String.raw`find . -name x -exec rm {} \;`, 'grep -rn find / ; echo -delete',
+    'cb tell orch "never run find / -delete"',
+    // PR 294 review: a one-letter folder is not a drive, and a reader that names a remover in its search deletes nothing
+    'find /w -delete', 'find /x/repo -delete', 'find /b -delete', 'find /i/ -delete', 'find /d/work -delete', 'find /dist -delete', 'find -x . -delete', 'find -f build -delete', 'find ~ -exec grep -l rm {} +', 'find ~ -exec echo rm {} +',
+    String.raw`find ~ -exec ls -l {} \;`, String.raw`find ~ -exec cat {} \; -name rm`, 'find . -exec sudo rm {} +', `find build -exec sh -c 'rm "$@"' _ {} +`,
+    // PR 294 re-review: a remover's name inside a path or a sed script is no remover, and ri or del are PowerShell's and cmd's
+    `find ~ -exec sed -i 's/rm/x/' {} +`, String.raw`find / -exec cp {} /backup/rm/ \;`, `find ~ -exec sed -n "/del/p" {} +`, String.raw`find ~ -exec pwsh -c "Get-Content {}" \;`, String.raw`find ~ -exec cmd /c type {} \;`,
+    String.raw`find ~ -exec mytool --erase {} \;`, String.raw`find ~ -exec cp {} /backup/del \;`, String.raw`find ~ -exec grep -n pwsh {} \; -name ri`,
+  ];
+  for (const c of blocked) assert.ok(check(c), `must block: ${JSON.stringify(c)}`);
+  for (const c of passed) assert.equal(check(c), null, `must pass: ${JSON.stringify(c)}`);
+  // the refusal says what works instead
+  assert.match(check('find ~ -name x -delete') ?? '', /find ~\/w/);
+  // PR 294 review: cmd's switches written against the command or each other, in the dangerous rules too
+  for (const c of [String.raw`rd/s/q C:\ `, String.raw`rd /s/q C:\ `, String.raw`del/s/q C:\ `, String.raw`cmd /c rd/s/q C:\ `, 'rmdir/q/s D:', 'rd /q/s D:', String.raw`cmd /c "rd/s/q C:\"`, String.raw`erase/f/s/q C:\ `,
+    'RD/S/Q c:', String.raw`del /a:h/s C:\ `]) assert.ok(check(c.trimEnd()), `must block: ${JSON.stringify(c)}`);
+  for (const c of ['rd/s/q build', String.raw`rd /s/q C:\work\dist`, 'rd/q C:', 'del/q dist', String.raw`rd/s/q C:\work`]) assert.equal(check(c), null, `must pass: ${JSON.stringify(c)}`);
+  for (const c of [`find ${'/ '.repeat(60000)}-delet`, `find ${'-D '.repeat(30000)}`, 'find / '.repeat(20000), `find ${'/'.repeat(200000)}x -delete`, `find ${'/.'.repeat(60000)}x -delete`,
+    `find x ${'-exec '.repeat(30000)}`, `find / -exec ${'a/'.repeat(100000)}`, `${'find '.repeat(40000)}-delete`,
+    `find / -exec sh ${'a '.repeat(60000)}`, `find / ${'-exec x '.repeat(30000)}`, `find ${'-x '.repeat(40000)}`, `find / '${';'.repeat(100000)}`, `find / ${'"'.repeat(100000)}`,
+    `rd ${'/s'.repeat(60000)}!`, `rd${'/s'.repeat(60000)}! C:`, `${'rd/s '.repeat(30000)}`, `del ${'/a:h'.repeat(40000)} C:`, `find ${'/mnt/'.repeat(30000)} -delete`,
+    // PR 294 re-review: each del after a switch's colon started the whole run again (26 s at 400 KB)
+    `${'del/a:'.repeat(60000)}. x`, `${'rd/a:'.repeat(60000)}. x`, `${'erase/a:'.repeat(40000)}. C:`, `${'del/a-'.repeat(60000)}. x`, `${'rmdir//a:'.repeat(40000)}! x`,
+    `find / ${'-exec pwsh '.repeat(20000)}`, `find / -exec cmd ${'del/q'.repeat(40000)}x`, `find / -exec cmd ${'/del'.repeat(50000)}`]) {
+    const t = process.hrtime.bigint();
+    check(c);
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
+  }
+});
+
+// #5050: rd and rmdir are PowerShell names for Remove-Item, so they remove an Env: item too
+test('rd and rmdir on the Env: drive are judged as removing a seat variable', () => {
+  const refused = ['rd Env:CB_ROLE', 'rmdir env:CB_ROLE', 'rd env:CB_AGENT; codex exec x', 'rmdir Env:\\CB_ROLE', 'RD ENV:CB_ROLE', 'rd -Path Env:CB_ROLE', 'rd env:CB_*', 'rd/s Env:CB_ROLE', 'Get-Item x; rd -Force env:CB_AGENT'];
+  const allowed = ['rd Env:OTHER_VAR', 'rmdir /tmp/x; echo $CB_ROLE', 'rd /s /q build', 'mkdir -p out && rmdir out'];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
