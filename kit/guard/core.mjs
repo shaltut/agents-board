@@ -4906,19 +4906,46 @@ const SHELL_VALUE_OPTION = /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/;
 const MAX_REST_TAKERS = 4;
 const MAX_SPLIT_STRINGS = 256; // more than any real command: each one is judged by every rule
 const TOO_MANY_STRINGS = `more than ${MAX_SPLIT_STRINGS} command strings with their own quoting: split the command`;
+// PR 308 final check: the words after a shell's -c string are its $0, $1 ..., and run where the string names them. A
+// string that moves those words (shift, set --) or takes part of one cannot have them put in place
+const NAMES_WORDS = /\$(?:[@*\d]|\{!?(?:[@*]|\d))/;
+const NAMED_WORD = /\x22\$(?:([@*\d])|\{([@*]|\d+)\})\x22|\$\{([@*]|\d+)\}|\$([@*\d])/g;
+const MOVES_WORDS = /\$\{!|\$\{(?:[@*]|\d+)(?![@*\d}])|(?<![\w-])(?:shift|set[ \t]+--)(?![\w-])/;
+const UNPLACED_WORDS = 'a split command word in a -c string whose later words the guard cannot put in place: write the command in the string';
 export function innerCommands(text) {
   const found = new Set(), done = new Set(), judged = new Set();
+  let room = 8 * text.length + 4000; // all the putting in place of one command: it keeps the work linear
+  // the string with the words after words[at] where it names them, as typed; null when they cannot be put there
+  const placed = (code, words, at) => {
+    room -= words.length - at;
+    if (room < 0 || MOVES_WORDS.test(code)) return null;
+    const after = words.slice(at + 1), rest = after.slice(1).join(' ');
+    room -= code.length + (code.match(NAMED_WORD)?.length ?? 0) * (rest.length + 1);
+    if (room < 0) return null;
+    return code.replace(NAMED_WORD, (_m, quoted, braced, inBraces, bare) => {
+      const name = quoted ?? braced ?? inBraces ?? bare;
+      return name === '@' || name === '*' ? rest : after[name] ?? '';
+    });
+  };
   // a quote that is only escaped for the level above is no difference: a plain nest gets no further reading
   const level = (words) => words.join('\n').replace(QUOTE_ESCAPED_ABOVE, '$1');
-  const judge = (code, plain, ps, depth) => {
+  // filled: the string with its later words in place (placed), where it names any
+  const judge = (code, plain, ps, depth, filled) => {
     // the rest of a line and the word after -c are often the same string
-    const key = `${ps ? 'p' : 'b'}${plain}\0${code}`;
+    const key = `${ps ? 'p' : 'b'}${plain}\0${code}\0${filled}`;
     if (judged.has(key)) return;
     judged.add(key);
     const commands = [], asTyped = [];
     const bare = bareCommands(code, commands);
     bareCommands(plain, asTyped);
-    if (level(commands.map((w) => w.bare)) !== level(asTyped.map((w) => w.typed))) found.add(bare);
+    if (level(commands.map((w) => w.bare)) !== level(asTyped.map((w) => w.typed))) {
+      if (filled === null) throw new Error(UNPLACED_WORDS);
+      found.add(bare);
+      if (filled !== undefined) {
+        found.add(bareCommands(filled));
+        read(filled, ps, depth + 1);
+      }
+    }
     read(code, ps, depth + 1);
   };
   // Every word of a line is looked at once, however far along: the string after a shell's -c, past further options,
@@ -4932,7 +4959,7 @@ export function innerCommands(text) {
         else if (/^(?:-$|[-+].)/.test(x)) skip = SHELL_VALUE_OPTION.test(x);
         else {
           pending = false;
-          judge(x, outerOff(words[i]), false, depth);
+          judge(x, outerOff(words[i]), false, depth, NAMES_WORDS.test(x) ? placed(x, words, i) : undefined);
         }
       }
       if (shell) {
