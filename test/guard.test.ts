@@ -3458,3 +3458,39 @@ test('rd and rmdir on the Env: drive are judged as removing a seat variable', ()
       ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`)], [], role);
   }
 });
+
+// every string here is only asked of the guard, never run
+test('#4844: env clearing the environment inside a command string is judged as the bare form is', () => {
+  const refused = [
+    "bash -c 'env -i claude'", 'bash -c "env -i cb mine"', "sh -c 'env -i claude'", "bash -lc 'env -i claude'", "zsh -c 'env - claude'",
+    "bash -c 'env --ignore-environment claude'", "bash -c 'env -iv claude'", "bash -c 'env -i0 claude'", "bash -c 'env -uCB_AGENT cb mine'",
+    // where env stands inside the string
+    "bash -c '/usr/bin/env -i claude'", "bash -c 'FOO=1 env -i claude'", "bash -c 'nohup env -i claude'", "bash -c 'x=$(env -i claude)'", "bash -c '(env -i claude)'",
+    String.raw`bash -c 'find . -exec env -i claude \;'`,
+    // quotes inside the string
+    `bash -c 'env "-i" claude'`, `bash -c "env '-i' claude"`, `bash -c '"env" -i claude'`, `bash -c 'env -S"-i claude"'`,
+    // other options before the string
+    "bash -c $'env -i claude'", "bash -o errexit -c 'env -i claude'", "bash -c -- 'env -i claude'", "fish --command='env -i claude'",
+    // other readers of a command string
+    "eval 'env -i claude'", 'eval "env -i claude"', 'pwsh -c "env -i claude"', "pwsh -Command 'env -i claude'", 'powershell -c "env -i claude"',
+    'cmd /c "env -i claude"', 'iex "env -i claude"', "xargs -I{} sh -c 'env -i {}'", String.raw`find . -exec sh -c 'env -i claude' \;`, "timeout 5 bash -c 'env -i claude'",
+    // nested
+    `bash -c "bash -c 'env -i claude'"`, String.raw`bash -c "sh -c \"env -i claude\""`, `eval "bash -c 'env -i claude'"`, `env -S 'bash -c "env -i claude"'`,
+    // fed to a shell on stdin
+    "echo 'env -i claude' | bash", String.raw`printf 'env -i claude\n' | sh`, "bash <<< 'env -i claude'",
+  ];
+  const allowed = [
+    "bash -c 'echo hi'", "bash -c 'env | grep CB_'", "bash -c 'env FOO=1 node x.js'", "bash -c 'env -u FOO node x.js'", "bash -c 'printenv CB_ROLE'",
+    "bash -c 'grep -i env file.txt'", `bash -c "grep 'env -i' src"`, "bash -c 'env --help'", `bash -c 'echo "env -i is blocked"'`,
+    "bash -c 'echo $(git rev-parse HEAD)'", "bash -c 'docker run --env -i alpine'", "bash -c 'node --env-file=.env -i'", 'echo "$(date)"',
+    // text about it stays text
+    'cb tell orch "env -i inside bash -c is refused"', `cb log 1 "bash -c 'env -i x' is refused"`, `cb log 1 "$(date): env -i is refused inside bash -c too"`,
+    "grep 'env -i' kit/guard/core.mjs", `grep -n "bash -c 'env -i claude'" test/guard.test.ts`, 'git ls-files | xargs grep -n "env -i"', "echo 'env -i claude' | grep env",
+    // a command whose quotes the guard reads twice, and a message inside the string
+    `bash -c 'echo $(date); grep "env -i" notes.md'`, `bash -c 'cb log 1 "env -i is refused"'`, `echo "$(date)" && bash -c 'grep -c "env -i" f'`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => !/CB_ROLE or CB_AGENT/.test(evaluate({ tool: 'shell', command: c, role }).reason ?? '')).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
