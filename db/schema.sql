@@ -313,8 +313,8 @@ alter table cb.sessions add column if not exists relay_exit_at timestamptz;
 -- Null: nothing held. Set and cleared by cb.relay_hold; reset with broadcast_seen when the row starts again.
 alter table cb.sessions add column if not exists hold_from bigint;
 alter table cb.sessions add column if not exists hold_at timestamptz;
--- #5017: a seat's working folder (reported by cb iam and its relay), so cb worktree remove refuses another live seat's
--- worktree. Forward only; older rows stay null.
+-- #5017: a seat's working folder (recorded by cb iam from inside it; never by the relay), so cb worktree remove
+-- refuses another live seat's recorded worktree. Forward only; older rows stay null.
 alter table cb.sessions add column if not exists cwd text;
 
 create table if not exists cb.settings (

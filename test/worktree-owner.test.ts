@@ -161,13 +161,19 @@ test('#5017 unit: removeWorktree fails closed on unreadable board, refuses anoth
   assert.equal(existsSync(wtLead), false);
 });
 
-test('#5017 help: cb help worktree states recorded-folder scope and that owner check is an accident guard, not a security boundary', () => {
+test('#5017 help: cb help worktree and cb help json document recorded-folder scope, unchecked notice/JSON field, and accident-guard framing', () => {
   const { repo } = makeRepo();
   const h = runCb(['help', 'worktree'], repo);
   assert.equal(h.status, 0, h.stderr);
   assert.match(h.stdout, /recorded/i, 'help must document recorded-folder scope');
   assert.match(h.stdout, /no recorded/i, 'help must state live seats without a recorded folder are not checked');
+  assert.match(h.stdout, /note:.*not checked/i, 'help must document the unchecked live-seats notice line');
+  assert.match(h.stdout, /unchecked/i, 'help must document the unchecked JSON field');
   assert.match(h.stdout, /accident guard.*not a security boundary/i, 'help must state this is an accident guard, not a security boundary');
+
+  const hj = runCb(['help', 'json'], repo);
+  assert.equal(hj.status, 0, hj.stderr);
+  assert.match(hj.stdout, /worktree remove\s+\{removed, unlinked, fallback, cluster, unchecked\}/, 'cb help json must list unchecked in worktree remove shape');
 });
 
 test('#5017 e2e (Postgres + Worker API): cb.seat_cwd enforces calling seat actor, machine_sessions is scoped to key machine, cb iam saves cwd, and cb worktree remove protects live worktrees', async () => {
