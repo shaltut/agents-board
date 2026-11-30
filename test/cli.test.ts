@@ -272,6 +272,10 @@ test('cb tell sends to one session and says whether it is live', async () => {
   await sql`select cb.iam('pc', 'w9:p1', 'L1@pc', 'demo')`; // a relay seen just now
   const live = json('L1@pc');
   assert.deepEqual({ ...live, id: 0, last_wrote_mins: 0 }, { id: 0, to: 'L1@pc', delivery: 'live', last_wrote_mins: 0, waits_hours: null });
+  const queued = cb(['tell', 'L1@pc', 'a teammate line']);
+  assert.equal(queued.code, 0, queued.err);
+  assert.match(queued.out, /relay live: queued; a teammate line may wait up to 2 minutes/);
+  assert.doesNotMatch(queued.out, /delivered within seconds/);
 });
 
 test('cb huddle: open, say, add, show, close; cb huddles lists it', async () => {
