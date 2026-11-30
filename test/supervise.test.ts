@@ -416,8 +416,9 @@ test('two supervised projects in one tick share the 3 starts and the Mac count',
   await sql`delete from cb.events`;
   await sql`insert into cb.sessions (machine, pane, actor, last_seen) select 'macbook', 'o' || i, 'other-B' || i || '@macbook', now() from generate_series(1, 10) i`;
   h = fakeHerdr();
-  await tick(deps(sup, h.run));
+  const out = await tick(deps(sup, h.run));
   assert.equal(h.calls.filter((c) => c.args[1] === 'start').length, 2, 'the Mac cap of 12 counts the starts planned for the first project');
+  assert.match(out.join('\n'), /Mac.*cap.*12.*all projects/);
 });
 
 test('a name that failed to start is not retried for 10 minutes', async () => {
