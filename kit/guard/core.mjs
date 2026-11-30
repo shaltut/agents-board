@@ -318,13 +318,25 @@ const BODY_DEPTH = 3; // heredocs inside heredocs: deeper, quotes hide nothing
 // and @" "@ run every substitution, @' '@ runs none, and a quoted heredoc is read alone, as the script a shell may be
 // fed. A header whose end line is not found is read as code, and a substitution left open runs to the end. One pass per
 // depth. esc is the shell's escape: PowerShell's is the backtick, so it runs none there, and its \ is literal
+// where the backquotes of a text are: those a backslash does not escape, and every one
+function backquotes(text) {
+  const plain = [], all = [];
+  for (let i = text.indexOf('\x60'); i >= 0; i = text.indexOf('\x60', i + 1)) {
+    let k = i;
+    while (k > 0 && text[k - 1] === '\\') k--;
+    all.push(i);
+    if ((i - k) % 2 === 0) plain.push(i);
+  }
+  return { plain, all, at: [0, 0] };
+}
 function quotedSubstitutions(text, esc, found = [], depth = 0) {
-  let ends = null, closings = null, quoted = false, parens = 0, procs = [], ticked = false, ansi = esc === '\\';
+  let ends = null, closings = null, quoted = false, parens = 0, procs = [], ticked = false, nested = false, ticks = null, ansi = esc === '\\';
   // open: the quoted substitutions the reading is inside; endless: here-string kinds with no end line further on
   const pending = [], open = [], endless = new Set();
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
-    if (c === esc) i++;
+    if (ticked && c === '\\' && esc === '\\' && text[i + 1] === '\x60') { nested = !nested; i++; } // \` opens or closes a level inside backquotes
+    else if (c === esc) i++;
     else if (c === '\x22') quoted = !quoted;
     else if (quoted) {
       if (c === '$' && text[i + 1] === '(') {
@@ -358,7 +370,15 @@ function quotedSubstitutions(text, esc, found = [], depth = 0) {
       for (const doc of pending.splice(0)) {
         // inside a $( ) bash also ends a body at a line like EOF)
         const whole = ends(doc.id, at), closing = open.length || procs.length || ticked ? closings(doc.id, at) : null;
-        const end = closing && !(whole?.[0] <= closing[0]) ? closing : whole;
+        let end = closing && !(whole?.[0] <= closing[0]) ? closing : whole;
+        // bash ends a backquote substitution, and a body in it, at its first unescaped backquote (any at a nested level)
+        if (ticked) {
+          ticks ??= backquotes(text);
+          const list = nested ? ticks.all : ticks.plain, k = nested ? 1 : 0;
+          while (ticks.at[k] < list.length && list[ticks.at[k]] <= at) ticks.at[k]++;
+          const tick = list[ticks.at[k]];
+          if (tick !== undefined && !(end?.[0] <= tick)) end = [tick, tick];
+        }
         // no end line: bash takes the rest as the body, so every substitution in it may run. The reading ends there, as
         // another header with no end would read the rest again
         if (!end) {

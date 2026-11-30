@@ -3914,3 +3914,29 @@ test('#4846: a heredoc inside backquotes ends at the closing backquote', () => {
   const ok = `x=${BQ}cat <<'EOF'\nit's\nEOF${BQ}\necho 'z'`;
   assert.equal(evaluate({ tool: 'shell', command: ok, role: 'builder' }).allow, true, ok);
 });
+
+// #4846 fifth review: bash ends a backquote substitution at its first unescaped backquote anywhere, so a heredoc body in
+// one ends there even with no end line of the shapes the guard knows (EOF`, EOF)); \` opens a level inside it
+test('#4846: a heredoc body in backquotes ends at the first backquote after its header', () => {
+  const BQ = String.fromCharCode(96), BS = String.fromCharCode(92);
+  const runs = ['env -i git push origin feat/x', 'CB_ROLE=lead cb next', 'export CB_ROLE=lead'];
+  const forms = [
+    (r: string) => `x=${BQ}cat <<'EOF'\nit's${BQ}\necho "$(${r})" 'z'\nEOF`,
+    (r: string) => `x=${BQ}cat <<'EOF'\nEOFX${BQ}\necho "$(${r})" 'z'\nEOF`,
+    (r: string) => `( x=${BQ}cat <<'EOF'\nit's${BQ} )\necho "$(${r})" 'z'\nEOF`,
+    (r: string) => `x=${BQ}cat <<EOF\nit's${BQ}\necho "$(${r})" 'z'\nEOF`,
+    (r: string) => `f() ( x=${BQ}cat <<'EOF'\nit's${BQ} )\necho "$(${r})" 'z'\nEOF`,
+    (r: string) => `x=${BQ}echo ${BS}${BQ}cat <<'EOF'\nit's${BS}${BQ}${BQ}\necho "$(${r})" 'z'\nEOF`,
+  ];
+  for (const form of forms) {
+    for (const run of runs) {
+      const command = form(run);
+      for (const shell of [undefined, 'bash']) {
+        assert.equal(evaluate({ tool: 'shell', command, role: 'builder', shell }).allow, false, `must refuse: ${JSON.stringify(command)} (${shell})`);
+      }
+    }
+  }
+  // an escaped backquote does not end it, and a body with no backquote runs to its end line
+  const ok = [`x=${BQ}cat <<'EOF'\nit${BS}${BQ}s\nEOF${BQ}\necho 'z'`, `cat <<'EOF'\nit's ${BQ}x${BQ}\nEOF\necho 'z'`];
+  for (const command of ok) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, JSON.stringify(command));
+});
