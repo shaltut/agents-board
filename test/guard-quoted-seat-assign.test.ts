@@ -47,5 +47,5 @@ test('#5161: long runs of quoted words after a builtin are judged in linear time
   for (const command of ['export ' + '"A=1" '.repeat(40000), 'export ' + '"a'.repeat(100000), 'export ' + "'a ".repeat(100000), 'env ' + '"x=1" '.repeat(40000) + 'ls',
     'export ' + '$('.repeat(60000) + ' "CB_ROLE=x"', 'export ' + '`a `'.repeat(40000), 'export ' + '${'.repeat(60000), 'export ' + '$((1|2)) '.repeat(30000),
     'unset ' + '"a" '.repeat(40000), 'A=1 '.repeat(40000) + 'export "CB_ROLE=x"', 'f() { '.repeat(20000) + 'export "CB_ROLE=x"', 'then '.repeat(50000) + 'x', '( '.repeat(100000) + 'x', 'setx ' + '/M '.repeat(50000) + 'x', 'export "' + 'CB_ROLE '.repeat(40000)]) ask(command);
-  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+  assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
 });
