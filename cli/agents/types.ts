@@ -1,9 +1,9 @@
-// The contract every agent CLI (Claude, Codex, OpenCode, Antigravity) meets. Pure types: no runtime code.
+// The contract every agent CLI (Claude, Codex, OpenCode, Antigravity, Pi) meets. Pure types: no runtime code.
 import type { Runner } from '../squad-up.ts';
 
 export type { Runner };
-export type AgentKind = 'claude' | 'codex' | 'opencode' | 'agy';
-export type AgentState = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
+export type AgentKind = 'claude' | 'codex' | 'opencode' | 'agy' | 'pi';
+export type AgentState = 'idle' | 'working' | 'blocked' | 'done' | 'refused' | 'unknown';
 export type SeatHandle = { machine: string; pane: string; actor?: string; herdr?: string | null; herdrName?: string; agent: AgentKind };
 /** `args` are what follows `--` in `herdr agent start <name> --kind <kind> --pane <pane> -- <args>`. */
 /** `prestart` (#4002): run kit/seat/prestart.{sh,ps1} in the pane before the agent starts; squad up adds board, agent,
@@ -38,7 +38,7 @@ export interface AgentAdapter {
   /** The agent session serving the seat now (#4379), handed to cb.inbox: another id than the pane's row has means a new
    *  session in a reused pane, and the row starts again. Optional: an agent without one keeps the row as it is. */
   sessionId?(seat: SeatHandle): string | null;
-  readStatus(seat: SeatHandle, herdrAgent: { agent_status?: string } | null): Promise<AgentStatus>;
+  readStatus(seat: SeatHandle, herdrAgent: { agent_status?: string } | null, paneTail?: string): Promise<AgentStatus>;
   close(seat: SeatHandle, run: Runner): Promise<'sent' | 'failed'>;
   detectQuotaStop(seat: SeatHandle, herdrAgent: { agent_status?: string } | null, paneTail?: string): QuotaSignal | null;
   /** #4787: whether the quota words stand where this CLI prints its own limit message (cli/agents/screen.ts). Only then

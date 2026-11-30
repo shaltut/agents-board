@@ -1,22 +1,15 @@
 // Shared memory (#167): who makes an entry live, what reaches sessions, and what never goes in.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { TEST_URL } from './helpers.ts';
+import { freshDb, runCb as cb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
 async function db() { const s = await freshDb(); clients.push(s); return s; }
 /** A session's connection: anything but the dashboard's application_name. */
 function session() { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; }
-
-function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
-}
 
 const add = async (sql: any, o: { project?: string; title: string; kind: string; body?: string; review?: string; machine?: string; actor?: string; propose?: boolean }) =>
   (await sql`select cb.mem_add(project => ${o.project ?? 'demo'}, title => ${o.title}, kind => ${o.kind}, body => ${o.body ?? ''},
@@ -400,4 +393,23 @@ test('memory: --propose holds a session fact or gotcha for Ahmed instead of maki
   assert.equal((await mem(web, f.id)).status, 'active', 'Ahmed confirms it like any proposal');
   const out = cb(['mem', 'add', 'demo', 'VAL DB session time zone is UTC', '-k', 'fact', '--propose']);
   assert.match(out.out, /proposed/);
+});
+
+test('cb mem add and list accept --project (and list refuses two projects) (#660)', async () => {
+  const web = await db();
+  await web`select cb.ensure_project('demo'), cb.ensure_project('other')`;
+  const added = cb(['mem', 'add', '--project', 'demo', 'Runner uses test DB lock', '-k', 'fact', '--json']);
+  assert.equal(added.code, 0, added.err);
+  const m = JSON.parse(added.out);
+  assert.equal(m.project, 'demo');
+  assert.equal(m.title, 'Runner uses test DB lock');
+  const listed = cb(['mem', 'list', '--project', 'demo', '--json']);
+  assert.equal(listed.code, 0, listed.err);
+  assert.equal(JSON.parse(listed.out).length, 1);
+  const empty = cb(['mem', 'list', '--project', 'other', '--json']);
+  assert.equal(empty.code, 0, empty.err);
+  assert.equal(JSON.parse(empty.out).length, 0);
+  const twice = cb(['mem', 'list', 'demo', '--project', 'other']);
+  assert.equal(twice.code, 1, twice.out);
+  assert.match(twice.err, /give the project once/);
 });

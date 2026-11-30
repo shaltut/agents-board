@@ -1,5 +1,6 @@
 // Board → session push: one relay per seat (machine + pane), whatever agent runs there; its files are keyed on
-// seatKey(machine, pane). It watches the board (Postgres LISTEN) and writes into the agent's inbox through the agent's
+// seatKey(machine, pane). It watches the board (Postgres LISTEN, or the worker API's event stream: cli/relay-board.ts)
+// and writes into the agent's inbox through the agent's
 // adapter (cli/agents/): answers to the session's questions, and changes other people make to its tasks. An idle
 // session gets a new turn; a busy one reads it between tool calls.
 // A non-Claude seat's prestart starts it once the seat checks ready (#4610, kit/seat/prestart.*). Claude Code starts it from its SessionStart hook (this file without --child, or hooks/claude-endpoint.mjs) and hands
@@ -14,17 +15,22 @@ import { appendFileSync, readFileSync, statSync, utimesSync, writeFileSync } fro
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { connect, databaseUrl, machine } from '../server/db.ts';
+import { machine } from '../server/db.ts';
 import { seatKey, seatLockHolder, serveBridge } from './bridge.ts';
+import { call } from './board.ts';
+import { followStream, openRelayBoard, ownSeatName, pingVouch, restartFor } from './relay-board.ts';
+import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
 import { HERDR_NAMED, herdrNameForPane, namelessDead, readRunningModel, watchdogStep, type Watch } from './relay-seat.ts';
 import { realRun } from './squad-up.ts';
 import { clearRefusal, refusalWords, tellRefusal } from './relay-refusal.ts';
+import { watchCrashes } from './relay-crash.ts';
 import { clearClaudeEndpoint, probeSocket, readClaudeEndpoint, relaunchEnv, socketExists, writeClaudeEndpoint } from './agents/claude.ts';
 import type { SeatHandle } from './agents/types.ts';
 import { offerSettled, type Work } from './settle.ts';
 import { HOLD_MS, SETTLE_WINDOW_MS, holdStep, keepLines, type HoldClock } from './notice-hold.ts';
+import { noticeWake } from './notice-wake.ts';
 import { copyCount, readCopies, sortOrphans, sweepHeld, writeCopies, type HeldCopy } from './held-copy.ts';
 import { startedAs } from './started-as.ts';
 import { codeSha } from './release.ts';
@@ -62,11 +68,16 @@ if (refused && !process.argv.includes('--child')) {
 if (refused) { // the detached child: at most about 9.5 s, waited on by nobody
   // the local log keeps the adapter's own text too (the MCP gate's names what to check); the board never gets it
   log(`not started: ${refused}${(() => { try { getAdapter(AGENT); return ''; } catch (e: any) { return ` (${e?.message})`; } })()}`);
-  const db = connect(undefined, { app: 'cb-relay/refused', max: 1 });
-  const told = await Promise.race([tellRefusal(db, { machine: M, pane: PANE }, refused, MEMO).catch((e: any) => `nobody told: ${e?.code ?? 'error'}`),
+  let own: ReturnType<typeof openRelayBoard> | undefined;
+  const telling = async () => {
+    own = openRelayBoard(chooseTransport('machine'), { app: 'cb-relay/refused', code: 'relay-refused' });
+    return tellRefusal(own.board, { machine: M, pane: PANE }, refused, MEMO);
+  };
+  const told = await Promise.race([telling().catch((e: any) => `nobody told: ${e?.code ?? 'error'}`),
     new Promise<string>((r) => setTimeout(r, 8000, 'nobody told: the board did not answer in 8 s').unref())]);
   log(told);
-  await Promise.race([db.end({ timeout: 1 }).catch(() => {}), new Promise((r) => setTimeout(r, 1500).unref())]);
+  const ended = own?.db ? own.db.end({ timeout: 1 }) : own?.api?.end();
+  await Promise.race([Promise.resolve(ended).catch(() => {}), new Promise((r) => setTimeout(r, 1500).unref())]);
   process.exit(1);
 }
 const adapter = getAdapter(AGENT);
@@ -124,6 +135,10 @@ if (!process.argv.includes('--child')) {
 // no newer endpoint is there: no file, or one whose agent the adapter reads dead, and only when that inbox answers
 // (on POSIX a probe: a killed Claude can leave its socket file behind; a relaunch carries no inbox in its env at all). Before the lock check, so a child that leaves on a live lock still corrects a stale file.
 if (claude && SOCKET && TOKEN && !(await aliveNow()) && (await envInboxAnswers()) && handOver()) log('endpoint handed over from env');
+// #3222: the database, or the worker API with this machine's key (cli/transport.ts). A choice that cannot be used says
+// why here (nothing else reads this process's output) and leaves a running relay its seat.
+let via: Transport;
+try { via = chooseTransport('machine'); } catch (e: any) { log(`not started: ${e?.message ?? e}`); process.exit(1); }
 { const held = seatLockHolder(LOCK); if (held && held !== process.pid) process.exit(0); } // one relay per seat
 writeFileSync(LOCK, String(process.pid));
 clearRefusal(MEMO); // a real start (this relay holds the seat): the seat's next refusal is news again
@@ -133,15 +148,18 @@ const keepFresh = setInterval(touch, 2000); // from the start: setting up can ou
 // rollout is one query: select application_name, count(*) from pg_stat_activity group by 1
 const CODE = [SELF, join(HERE, 'bridge.ts'), join(HERE, '..', 'server', 'db.ts'),
   join(HERE, 'agents', 'index.ts'), join(HERE, 'agents', 'claude.ts'), join(HERE, 'relay-seat.ts'),
-  join(HERE, 'notice-hold.ts'), join(HERE, 'held-copy.ts')]; // review 98 L4; #3221: HOLD_MS lives there; #4630
+  join(HERE, 'notice-hold.ts'), join(HERE, 'held-copy.ts'), // review 98 L4; #3221: HOLD_MS lives there; #4630
+  join(HERE, 'board.ts'), join(HERE, '..', 'server', 'ops.ts'), join(HERE, '..', 'server', 'rpc.ts'), // #3222: every board call
+  join(HERE, 'relay-board.ts'), join(HERE, 'transport.ts'), join(HERE, 'connect-retry.ts'), join(HERE, 'notice-wake.ts'),
+  join(HERE, 'relay-crash.ts'), join(HERE, 'survive.ts')];
 const VERSION = createHash('sha1').update(CODE.map((f) => { try { return readFileSync(f); } catch { return ''; } }).join('\0')).digest('hex').slice(0, 7);
-const sql = connect(undefined, { app: `cb-relay/${VERSION}`, max: 1 }); // check() runs one at a time (busy); LISTEN has its own
+const own = openRelayBoard(via, { app: `cb-relay/${VERSION}`, code: VERSION });
+const board = own.board;
 let after = Number.MAX_SAFE_INTEGER; // first check: pending answers only, no history replay
 // #4379: the agent session in the seat (the adapter's answer; Claude: the id its SessionStart wrote with the endpoint),
 // handed to cb.inbox, which resets the pane's row when it is not the row's session. null: the board keeps the row.
 const sessionNow = () => { try { return adapter.sessionId?.(seat) || null; } catch { return null; } };
 let lastSession: string | null | undefined; // the id the last inbox read was made with
-let inboxTakesSession = true; // false once a board older than #4379 (a 3-argument cb.inbox) refused the 4th
 let busy = false, again = false;
 
 // #4352: the commit this relay's code is (the real folder of its path: an installed version's, or a checkout's HEAD),
@@ -168,9 +186,10 @@ const codeNow = () => {
 async function sendCode() {
   if (Date.now() < codeDue) return;
   try {
-    const [{ ok }] = await sql`select cb.seat_code(${M}, ${PANE}, ${codeNow()}) as ok`;
+    const ok = await mark('seat_code', { machine: M, pane: PANE, code_sha: codeNow() });
     if (ok) codeDue = Date.now() + 300_000; // no row yet: the next read tries again
   } catch (e: any) {
+    if (e === STOPPED) throw e;
     // a board from before cb.seat_code: asked again in 5 minutes, so a board deployed after this relay started hears it
     // without a relay restart (a deploy changes no relay file)
     if (e?.code === '42883') codeDue = Date.now() + 300_000;
@@ -180,8 +199,8 @@ async function sendCode() {
 
 // This pane's binding (cb iam), handed to its cb calls with the bridge's hello so a call skips its own lookup (#3256).
 // Dropped the moment it may have changed: a cb_bind notice for this pane (any writer: the dashboard, a cb without the
-// relay, a renamed project), a cb iam this relay ran itself (before cb hears the answer), a LISTEN (re)connect
-// (notices were lost meanwhile). gen stops a read that began before a change from storing the old name.
+// relay, a renamed project), a cb iam this relay ran itself (before cb hears the answer), a LISTEN or event stream
+// (re)connect (notices were lost meanwhile). gen stops a read that began before a change from storing the old name.
 // Each inbox read sends a ping on cb_bind with it; the binding read is kept only once that ping comes back on the
 // LISTEN connection, and served for 35 s from then. Notices arrive in commit order, so every change committed before
 // the read has been heard by then; and a LISTEN connection that died without a close (a laptop asleep, a network
@@ -189,7 +208,9 @@ async function sendCode() {
 const ME = `${M.trim()}:${PANE.trim()}`;
 type Binding = { actor: string; project: string | null };
 let binding: (Binding & { at: number }) | undefined, bindGen = 0, pings = 0;
-const waiting = new Map<string, Binding & { gen: number }>(); // ping → the read it vouches for
+const vouch = pingVouch<Binding & { gen: number }>((r) => {
+  if (r.gen === bindGen) binding = { actor: r.actor, project: r.project, at: Date.now() };
+});
 // #4336: a Next offer is held SETTLE_MS before it is pushed (cli/settle.ts); on a rebind the held offers were for the
 // old binding, so they go (review M1). A relay restart inside the window drops a held offer too (in memory only).
 const SETTLE_MS = 8_000;
@@ -209,11 +230,35 @@ let heldFor: HeldCopy | undefined, orphans: HeldCopy[] = [];
 // The held file follows what is held, not only a clean exit: a relay that is killed (--restart on Windows, a crash)
 // still leaves it. Only the seat's lock holder writes it: a relay that lost the seat must not undo the new one's read.
 const saveCopies = () => {
-  if (lockPid() !== process.pid) return;
+  if (leaving || lockPid() !== process.pid) return;
   try { writeCopies(HELD, [...orphans, ...(heldFor ? [heldFor] : [])]); }
   catch (e: any) { log(`held file not written: ${e?.message ?? e}`); }
 };
 const SEAT = `${PANE.trim()}@${M.trim().toLowerCase()}`; // the row's name before a bind (cb._seat_name)
+const release = () => { try { if (lockPid() === process.pid) writeFileSync(LOCK, ''); } catch {} };
+let leaving = false; // set once, by whatever ends this relay
+const STOPPED = new Error('relay leaving or seat lock taken');
+const requireSeat = () => { if (leaving || lockPid() !== process.pid) throw STOPPED; };
+// Every push/write checks ownership when it starts; ones already started must settle before crash cleanup releases
+// the lock. This includes inbox_ping: a late session id there can reset the binding, even if its reply is discarded.
+const effects = new Set<Promise<unknown>>();
+async function effect<T>(run: () => Promise<T>): Promise<T> {
+  requireSeat();
+  const p = run();
+  effects.add(p);
+  try { return await p; } finally { effects.delete(p); }
+}
+const mark = (fn: string, args: Record<string, unknown>, db = board) => effect(() => call(fn, args, db));
+const deliver = (...args: Parameters<typeof adapter.deliver>) => effect(() => adapter.deliver(...args));
+// #4942: an error nothing caught used to end the relay with no line anywhere (cli/relay-crash.ts). The held file needs
+// no write here: it follows what is held (saveCopies)
+watchCrashes({ log, leaving: async () => {
+  leaving = true;
+  // The normal watchdog stops when leaving is set. Keep the lock fresh while an in-flight push/mark finishes.
+  const fresh = setInterval(touch, 2000);
+  try { await Promise.allSettled([...effects]); } finally { clearInterval(fresh); release(); }
+}, taken: () => !!seatLockHolder(LOCK),
+  tell: (why) => call('relay_exit', { machine: M, pane: PANE, why }, board) });
 /** Pushes what a copy has that the board no longer returns in this read (that rest the read itself delivers). */
 async function pushCopy(was: HeldCopy, i: any) {
   const has = (l: any[] | undefined) => new Set((l ?? []).map((x: any) => Number(x.id)));
@@ -221,19 +266,15 @@ async function pushCopy(was: HeldCopy, i: any) {
   const messages = was.messages.filter((m) => !ms.has(Number(m.id))), broadcasts = was.broadcasts.filter((b) => !bs.has(Number(b.id)));
   const memory = was.memory.filter((x) => !xs.has(Number(x.id))), events = (was.events ?? []).filter((e) => !es.has(Number(e.id)));
   if (!messages.length && !broadcasts.length && !memory.length && !events.length) return;
-  await adapter.deliver(seat, format({ broadcasts, messages, memory, events, answers: [], next_work: [] }));
+  await deliver(seat, format({ broadcasts, messages, memory, events, answers: [], next_work: [] }));
   log(`pushed ${messages.length} messages, ${broadcasts.length} broadcasts, ${memory.length} memory, ${events.length} events held before a bind`);
 }
 const heldBinding = (who: { machine: string; pane: string }) =>
-  who?.machine === M && who?.pane === PANE && binding && Date.now() - binding.at < 35_000
+  !leaving && lockPid() === process.pid && who?.machine === M && who?.pane === PANE && binding && Date.now() - binding.at < 35_000
     ? { actor: binding.actor, project: binding.project } : undefined;
 function bindNotice(p: string) {
   if (p === ME) { forget(); check(); return; }
-  const read = waiting.get(p);
-  if (!read) return; // another relay's ping
-  waiting.delete(p);
-  for (const k of waiting.keys()) if (Number(k.slice(k.lastIndexOf('#') + 1)) < Number(p.slice(p.lastIndexOf('#') + 1))) waiting.delete(k); // older reads: superseded
-  if (read.gen === bindGen) binding = { actor: read.actor, project: read.project, at: Date.now() };
+  if (p.startsWith(`ping:${ME}#`)) vouch.heard(Number(p.slice(`ping:${ME}#`.length))); // else another relay's ping
 }
 
 // Is the agent alive? The adapter's answer (cli/agents/). For Claude, the socket its endpoint names just before each
@@ -351,22 +392,41 @@ function format(raw: any): string {
 }
 
 let deadLogged = false;
+let foreign: string | undefined; // the name already said not to be this machine's
+// #4942: checks that failed since the last whole one, and the early retry they get
+let failed = 0, failedSince = 0;
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
 async function check() {
+  if (leaving || lockPid() !== process.pid) return;
   if (busy) { again = true; return; }
   busy = true;
+  let heard = false, sending = false; // did this check read the board, and did it begin to push
   try {
     do {
+      requireSeat();
       again = false;
       // a dead agent gets no heartbeat and no delivery; the watchdog (below) decides when the relay leaves
-      if (!(await agentAlive())) { if (!deadLogged) log('check: agent not alive; no heartbeat'); deadLogged = true; break; }
+      const alive = await agentAlive();
+      requireSeat();
+      if (!alive) { if (!deadLogged) log('check: agent not alive; no heartbeat'); deadLogged = true; break; }
       deadLogged = false;
-      const gen = bindGen, ping = `ping:${ME}#${++pings}`, sid = sessionNow();
+      // the ping cb.inbox_ping sends is built on the board from the same pane and number
+      const gen = bindGen, n = ++pings, sid = sessionNow();
+      vouch.sent(n);
       lastSession = sid;
-      const [{ i }] = sid && inboxTakesSession
-        ? await sql`select cb.inbox(${M}, ${PANE}, ${after}, ${sid}) as i, pg_notify('cb_bind', ${ping})`
-        : await sql`select cb.inbox(${M}, ${PANE}, ${after}) as i, pg_notify('cb_bind', ${ping})`;
+      const i = await mark('inbox_ping', { machine: M, pane: PANE, after_event: after, session: sid, n });
+      requireSeat();
+      heard = true;
       // 'project' in i: a board older than #3256 doesn't say it, so cb looks itself up
-      if (gen === bindGen && i.actor && 'project' in i) waiting.set(ping, { actor: i.actor, project: i.project, gen });
+      if (gen === bindGen && i.actor && 'project' in i) vouch.read(n, { actor: i.actor, project: i.project, gen });
+      // over the worker API an answer or ask is marked delivered, and a card offer checked, only for a name of this
+      // machine. For any other name the call is refused and the same lines would go again with every read, so such a
+      // read pushes nothing. Messages and card events need no such call
+      if (own.api && i.actor && !ownSeatName(i.actor, M) && (i.asks?.length || i.answers.length || i.sent_back?.length || i.next_work.length)) {
+        if (foreign !== i.actor) log(`nothing pushed: this pane is bound as ${i.actor}, and this machine's key takes an answer, ask or card offer only for a name@${M}: bind it with cb iam <name>@${M}`);
+        foreign = i.actor;
+        break;
+      }
       // #3221: a hold on the board that this read did not start from (a relay that restarted mid-hold reads with no
       // history): read again from the hold's cursor, so the held memory changes come back, once, before anything goes out
       if (i.hold && after !== Number(i.hold.from)) { after = Number(i.hold.from); again = true; continue; }
@@ -378,7 +438,7 @@ async function check() {
       // it is dropped, and the log says how many (never what).
       if (heldFor && (heldFor.actor !== i.actor || heldFor.project !== i.project || heldFor.sid !== sid)) {
         if (heldFor.sid !== sid) orphans.push(heldFor);
-        else await pushCopy(heldFor, i);
+        else { sending = true; await pushCopy(heldFor, i); }
         heldFor = undefined;
       }
       // what the pane's last relay or session left (a relay restart, a new agent, a read with no id between two of the same)
@@ -387,7 +447,7 @@ async function check() {
         orphans = o.keep;
         // this session's own: held again by this relay, so its card lines join the next push (PR 165 review HIGH 1)
         for (const c of o.mine) heldFor = { ...c, events: keepLines(heldFor?.events ?? [], c.events ?? []) };
-        for (const c of o.push) await pushCopy(c, i);
+        for (const c of o.push) { sending = true; await pushCopy(c, i); }
         if (o.dropped) log(`dropped ${o.dropped} held notices: the new session bound under another name`);
         if (o.expired) log(`dropped ${o.expired} held notices: too old to push`); // review 78 N2
       }
@@ -403,7 +463,9 @@ async function check() {
       // out only if the board still has it open for this session; everything else is delivered at once
       const settled = await offerSettled({ pending: pendingWork, offered: i.next_work ?? [], now: Date.now(), settleMs: SETTLE_MS,
         actor: i.actor ?? null, log,
-        stillOpen: async (ids) => ((await sql`select cb.work_still_open(${ids}::bigint[], ${i.actor}) as ids`)[0]!.ids as any[]).map(Number) });
+        // the numbers as a Postgres array literal: call() sends a JS array as jsonb
+        stillOpen: async (ids) => ((await call('work_still_open', { ids: `{${ids.join(',')}}`, actor: i.actor }, board)) as any[]).map(Number) });
+      requireSeat();
       i.next_work = settled.work;
       clearTimeout(settleTimer);
       if (settled.wait !== null) settleTimer = setTimeout(() => { check(); }, settled.wait + 100);
@@ -416,7 +478,8 @@ async function check() {
       if (step.action === 'hold') {
         if (!i.hold) {
           if (after === Number.MAX_SAFE_INTEGER) after = Number(i.last_event); // a first read has no card events to hold
-          await sql`select cb.relay_hold(${M}, ${PANE}, ${after})`;
+          await mark('relay_hold', { machine: M, pane: PANE, from_event: after });
+          requireSeat();
           log(`holding ${step.held} lines`);
         }
         heldFor = { actor: i.actor, project: i.project, sid, messages: i.messages, broadcasts: i.broadcasts, memory: i.memory ?? [], events: i.events, at: step.since };
@@ -432,62 +495,82 @@ async function check() {
         .concat([...(i.answer_copies ?? []), ...(i.bugs ?? [])].map((x: any) => Number(x.event_id)));
       const push = i.asks?.length || i.answers.length || i.sent_back?.length || i.events.length || read.length || i.next_work.length || i.memory?.length;
       if (push) {
-        for (const m of typed) await adapter.deliver(seat, String(m.summary), { raw: true });
+        sending = true;
+        for (const m of typed) await deliver(seat, String(m.summary), { raw: true });
         // only what is left over gets the board's wrapper (a lone typed line must not add an empty "[Agents Board]")
         if (i.asks?.length || i.answers.length || i.sent_back?.length || i.events.length || read.length > typed.length || i.next_work.length || i.memory?.length)
-          await adapter.deliver(seat, format(i));
+          await deliver(seat, format(i));
       }
+      requireSeat();
       heldFor = undefined;
       saveCopies();
       holdClock.seen.clear();
       // #3221 review I2: the hold ends first, on its own, right after the push (or with nothing left to push): a relay
       // that dies in the bookkeeping below must not leave a hold that makes the next one rewind and push it all again
-      if (i.hold) await sql`select cb.relay_hold(${M}, ${PANE}, ${null})`;
+      if (i.hold) await mark('relay_hold', { machine: M, pane: PANE, from_event: null }, own.marks);
       if (push) {
-        for (const a of i.asks ?? []) await sql`select cb.ask_delivered(${String(a.id)}, ${a.upto}, ${i.actor}, ${a.reminder})`;
-        if (read.length) await sql`select cb.broadcast_seen(${M}, ${PANE}, ${Math.max(...read)})`;
+        for (const a of i.asks ?? []) await mark('ask_delivered', { id: a.id, upto: a.upto, delivered_to: i.actor, reminder: a.reminder }, own.marks);
+        if (read.length) await mark('broadcast_seen', { machine: M, pane: PANE, upto: Math.max(...read) }, own.marks);
         // the answer as pushed (#1346): one changed meanwhile stays answered and goes in the next push
-        for (const a of i.answers) await sql`select cb.answer_delivered(${String(a.id)}, ${i.actor ?? `${PANE}@${M}`}, ${'relay'}, ${null}, ${a.answered_at ?? null})`;
+        for (const a of i.answers) await mark('answer_delivered', { id: a.id, delivered_to: i.actor ?? `${PANE}@${M}`, actor: 'relay', sent_back_at: null, answered_at: a.answered_at ?? null }, own.marks);
         // only the send-back pushed: one rewritten (or sent back again) since stays as it is
-        for (const s of i.sent_back ?? []) await sql`select cb.answer_delivered(${String(s.id)}, ${i.actor ?? `${PANE}@${M}`}, ${'relay'}, ${s.at})`;
+        for (const s of i.sent_back ?? []) await mark('answer_delivered', { id: s.id, delivered_to: i.actor ?? `${PANE}@${M}`, actor: 'relay', sent_back_at: s.at }, own.marks);
         log(`pushed ${i.hold ? `(held ${step.held}) ` : ''}${i.asks?.length ?? 0} asks, ${i.bugs?.length ?? 0} bugs, ${i.huddles?.length ?? 0} huddle lines, ${i.messages.length} messages, ${i.answers.length} answers, ${i.sent_back?.length ?? 0} sent back, ${i.events.length} events, ${i.broadcasts.length} broadcasts, ${i.next_work.length} next, ${i.memory?.length ?? 0} memory`);
       }
+      requireSeat();
       after = Number(i.last_event);
       await sendCode();
     } while (again);
+    // said once: without this line a log whose last words are a failure reads as a relay that died there (#4942)
+    if (failed && heard) {
+      log(`reading the board again after ${failed} failed checks over ${Math.round((Date.now() - failedSince) / 1000)} s`);
+      failed = 0;
+      clearTimeout(retryTimer);
+    }
   } catch (e: any) {
-    log(`check failed: ${e?.message}`); // board asleep or inbox busy: the next notify or poll retries
-    // undefined_function: a board without #4379's cb.inbox; ask it the old way from now on, at once
-    if (e?.code === '42883' && inboxTakesSession && /cb\.inbox/.test(String(e?.message))) { inboxTakesSession = false; soon(); }
+    if (e === STOPPED || leaving || lockPid() !== process.pid) { log('check stopped: relay leaving or seat lock taken'); return; }
+    // board asleep or inbox busy: the next notify or poll retries. 42883: the board has no such function yet
+    log(`check failed: ${e?.message}${e?.code === '42883' ? ' (the board is older than this code: deploy the board first)' : ''}`);
+    // #4942: and sooner than the 30 s poll, after 2, 4, 8 and 16 s. Never once a push began: each retry would send it again
+    if (!failed++) failedSince = Date.now();
+    clearTimeout(retryTimer);
+    if (!sending && failed <= 4) retryTimer = setTimeout(() => { check(); }, 1000 * 2 ** failed);
   } finally {
     busy = false;
   }
 }
 
-let timer: NodeJS.Timeout | undefined;
-const soon = () => { clearTimeout(timer); timer = setTimeout(check, 250); };
+const soon = noticeWake(check); // #4935: a quarter second after a burst, and about once a second under a steady stream
 
-await sql.listen('cb', soon, soon).catch((e) => log(`listen failed: ${e?.message}`));
-await sql.listen('cb_bind', bindNotice, () => { forget(); check(); })
-  .catch((e) => log(`listen cb_bind failed: ${e?.message}`));
-log(`relay ${VERSION} up for ${PANE}@${M}`);
+if (own.db) {
+  await own.db.listen('cb', soon, soon).catch((e) => log(`listen failed: ${e?.message}`));
+  await own.db.listen('cb_bind', bindNotice, () => { forget(); check(); })
+    .catch((e) => log(`listen cb_bind failed: ${e?.message}`));
+} else {
+  // 'listen': the stream (re)started, so notices may have been missed
+  followStream(own.api!, ['cb', 'cb_bind'], (channel, data) => {
+    if (channel === 'listen') { forget(); check(); }
+    else if (channel === 'cb_bind') bindNotice(data);
+    else soon();
+  }, log);
+}
+log(`relay ${VERSION} up for ${PANE}@${M}${own.api ? ', on the worker API' : ''}`);
 // #4630: the copies the last relay in this pane left (read once, by the lock holder only), before the first read
 orphans = readCopies(HELD, Date.now());
 sweepHeld(tmpdir(), Date.now()); // review 106 L2: other panes' files too old to push
 if (orphans.length) log(`found ${copyCount(orphans)} held notices from the last relay in this pane`);
 await check();
 // this session's cb calls run on this connection (bridge.ts): no connect of their own
-const unbridge = await serveBridge(sql, key, databaseUrl(), log, {
+const unbridge = leaving || lockPid() !== process.pid ? async () => {} : await serveBridge(own.forward, key, own.url, log, {
   binding: heldBinding,
-  served: (text) => { if (/\bcb\.iam\s*\(/.test(text)) { forget(); check(); } },
+  served: (fn) => { if (fn === 'iam') { forget(); check(); } },
 }).catch((e) => { log(`bridge failed: ${e?.message}`); return async () => {}; });
-for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => { unbridge().finally(() => process.exit(0)); setTimeout(() => process.exit(0), 500); });
+for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => { log(`stopped by ${s}; exiting`); unbridge().finally(() => process.exit(0)); setTimeout(() => process.exit(0), 500); });
 setInterval(check, 30_000); // safety net if a notify is missed while reconnecting
 // Board updates reach running sessions: when this code changes (and has settled), hand over to a fresh relay.
 const version = () => CODE.map((f) => { try { return statSync(f).mtimeMs; } catch { return 0; } });
 const born = version().join();
 
-const release = () => { try { if (lockPid() === process.pid) writeFileSync(LOCK, ''); } catch {} };
 // #3221 round 3 R1, #4630: a relay that exits leaves its copies in the seat's held file, so the next relay in this pane
 // (a new agent's, started after this one left) still has them. The log says how many, never what.
 const keepCopies = () => {
@@ -516,13 +599,14 @@ clearInterval(keepFresh); // the watchdog touches the lock from here on
 // #4786: the model the seat really runs, once a minute, once the agent has been seen up
 setInterval(() => {
   if (leaving || !watch.seenAlive) return;
-  readRunningModel({ adapter, pane: PANE, read: (args) => realRun(null, args, 10_000), save: (model) => sql`select cb.seat_model(${M}, ${PANE}, ${model})` })
+  readRunningModel({ adapter, pane: PANE, read: (args) => realRun(null, args, 10_000), save: (model) => mark('seat_model', { machine: M, pane: PANE, model }) })
     .catch((e: any) => log(`running model not saved: ${e?.message ?? e}`));
 }, 60_000);
 
 // #4610: a non-Claude seat's prestart starts this relay before herdr starts the agent: it waits for it (relay-seat.ts).
 // A Claude relay starts from its session's hook, the agent already up: no grace, as before.
-let leaving = false, ticking = false; // unbridge() is async: one exit, not one per tick
+let ticking = false; // unbridge() is async: one exit, not one per tick (leaving, above)
+let stayed: string | undefined; // why waiting code is not started, said once
 let watch: Watch = { dead: 0, seenAlive: false, startedAt: claude ? -Infinity : Date.now() };
 setInterval(async () => {
   if (leaving || ticking) return;
@@ -530,7 +614,10 @@ setInterval(async () => {
   try {
     if (lockPid() !== process.pid) { leaving = true; await leave(true); return; }
     touch();
-    const alive = await agentAlive(), step = watchdogStep(watch, alive, Date.now());
+    const alive = await agentAlive();
+    if (leaving) return;
+    if (lockPid() !== process.pid) { leaving = true; await leave(true); return; }
+    const step = watchdogStep(watch, alive, Date.now());
     if (!alive && step.state.dead === 1 && watch.dead === 0) log('watchdog: agent not alive (leaves if the next reading agrees)');
     watch = step.state;
     if (alive) {
@@ -539,9 +626,12 @@ setInterval(async () => {
       if (lastSession !== undefined && sessionNow() !== lastSession) { log('a new session in the seat; checking'); forget(); check(); }
     }
     if (step.leave) { leaving = true; await leave(); return; }
-    const v = version();
-    if (v.join() !== born && Date.now() - Math.max(...v) > 3000) {
-      log('relay code changed; restarting');
+    const v = version(), newCode = v.join() !== born && Date.now() - Math.max(...v) > 3000;
+    // new code, or .env or the key file now naming another way to the board (page 3222 3.8)
+    const next = restartFor(via, newCode);
+    if (next && 'stay' in next && stayed !== next.stay) log(`relay code changed; not restarting: ${stayed = next.stay}`);
+    if (next && 'restart' in next) {
+      log(`${next.restart}; restarting`);
       keepCopies();
       release(); leaving = true;
       unbridge().finally(() => { relaunch(); process.exit(0); });

@@ -20,7 +20,7 @@ import { BASH } from './bash.ts';
 const BOARD = fileURLToPath(new URL('..', import.meta.url)).replace(/\\/g, '/').replace(/\/+$/, '');
 // Plainly fake values: the names are what count, and no value is ever printed by a child.
 const CANARY = { GITHUB_PERSONAL_ACCESS_TOKEN: 'not-a-token', CLAUDE_CODE_FAKE_SOCKET: 'fake', ANTHROPIC_FAKE_KEY: 'fake', anthropic_fake_lower: 'fake', CLAUDECODE: '1', CB_KEEP_ME: 'kept' };
-const ALL: ReadonlySet<AgentKind> = new Set(['claude', 'codex', 'opencode', 'agy']);
+const ALL: ReadonlySet<AgentKind> = new Set(['claude', 'codex', 'opencode', 'agy', 'pi']);
 const GATE = { installed: ALL, env: { CB_MCP_GATE_OK: 'codex,opencode,agy' } };
 const noPause = () => {};
 const exe = (sh: string) => (sh === 'bash' ? BASH : sh);
@@ -34,7 +34,7 @@ const codexHooks = (pre: unknown) => JSON.stringify({ hooks: { SessionStart: [{ 
 const CODEX_MATCHER = ADAPTERS.codex.guardInstallSpec!(BOARD).matchers[process.platform as 'win32' | 'darwin' | 'linux'];
 const CODEX_GOOD = [{ matcher: CODEX_MATCHER, hooks: [{ type: 'command', command: `${NODE} ${BOARD}/kit/guard/shim-codex.mjs`, timeout: 30 }] }];
 const AGY_GOOD = { 'cb-guard': { PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: `node ${BOARD}/kit/guard/shim-agy.mjs`, timeout: 10 }] }] } };
-const PLUGIN_GOOD = `export const CbGuard = async () => ({ "tool.execute.before": async (input, output) => run(${JSON.stringify(`${BOARD}/kit/guard/shim-opencode.mjs`)}, input, output) });\n`;
+const PLUGIN_GOOD = `export const CbGuard = async () => ({ "tool.execute.before": async (input, output) => run(${JSON.stringify(`${BOARD}/kit/guard/shim-opencode.mjs`)}, input, output), "shell.env": async () => {} });\n`;
 
 /** A home folder with the guard installed for every agent, and a seat folder agy trusts (unless told otherwise). */
 function world(t: { after: (fn: () => void) => void }, o: { codexHook?: boolean; agyTrusted?: boolean; plugin?: boolean } = {}) {
@@ -102,7 +102,7 @@ function pane(env0: Record<string, string | undefined>, cwd: string, shell = 'ba
   return { run, calls, get agent() { return agent; } };
 }
 const launch = (agent: AgentKind, ws: string, extra: Partial<Launch> = {}): Launch => ({
-  name: 'demo-B1@m', role: 'builder', repo: 'main', seatKey: '1', agent, model: { claude: 'sonnet', codex: 'gpt-5.1-codex', opencode: 'openai/gpt-x', agy: '' }[agent],
+  name: 'demo-B1@m', role: 'builder', repo: 'main', seatKey: '1', agent, model: { claude: 'sonnet', codex: 'gpt-5.1-codex', opencode: 'openai/gpt-x', agy: '', pi: 'anthropic/claude-sonnet-4-5' }[agent],
   machine: 'm', herdr: null, board: BOARD, cwd: ws, settings: `${BOARD}/kit/permissions/builder.json`, prompt: 'cb iam demo-B1@m demo --role builder, then cb next',
   env: { CB_ROLE: 'builder', CB_AGENT: agent, ...(agent === 'opencode' ? { CB_OPENCODE_PORT: '41234' } : {}) }, ...extra,
 });
@@ -110,7 +110,7 @@ const herdrArgv = (calls: string[][]) => calls.map((c) => c.join('\u0000')).join
 
 test('one Claude-only list: every adapter strips it from its launch env, and both prestart scripts carry the same pattern', () => {
   for (const k of Object.keys(CANARY)) assert.equal(isClaudeOnly(k), k !== 'CB_KEEP_ME', k);
-  for (const kind of ['codex', 'opencode', 'agy'] as const) {
+  for (const kind of ['codex', 'opencode', 'agy', 'pi'] as const) {
     const l = { name: 'x@m', role: 'builder', repo: 'main', agent: kind, model: launch(kind, '/w').model, board: '/b', cwd: '/w/x', env: { ...CANARY, CB_OPENCODE_PORT: '41234' } };
     const env = ADAPTERS[kind].buildLaunch(l).env;
     assert.deepEqual(Object.keys(env).filter(isClaudeOnly), [], kind);
@@ -242,6 +242,8 @@ test('seatRefusal reads the guard files, never a substring: crafted Codex, agy a
     ['the shim named in a comment, no hook', `// runs ${BOARD}/kit/guard/shim-opencode.mjs\n`],
     ['a hook running a missing shim', `export default { "tool.execute.before": () => run("${BOARD}/nowhere/shim-opencode.mjs") }\n`],
     ['a relative shim path', 'export default { "tool.execute.before": () => run("./shim-opencode.mjs") }\n'],
+    // #4892: a plugin from before it emptied the server password in tool shells
+    ['a plugin with no shell.env hook', PLUGIN_GOOD.replace(', "shell.env": async () => {}', '')],
   ] as const) {
     writeFileSync(plugin, src);
     assert.match(ocRefusal() ?? 'READY', /does not register tool\.execute\.before/, what);

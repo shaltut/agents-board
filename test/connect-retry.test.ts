@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { neverSent, ranWords, withConnectRetry, checkFirst, onlyReads } from '../cli/connect-retry.ts';
 import { namesCommand, COMMANDS } from '../cli/help.ts';
 import { serveBridge, openBridge } from '../cli/bridge.ts';
+import { call } from '../cli/board.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { connect } from '../server/db.ts';
 
@@ -111,6 +112,7 @@ test('checkFirst names the command that shows whether this one landed, and every
     ['tell', ['W2@test', 'hi'], 'check with cb session W1@test (the messages you sent are in its RECENT list) before running it again'],
     ['broadcast', ['hi all'], 'check with cb session W1@test (the messages you sent are in its RECENT list) before running it again'],
     ['run', ['test'], 'check with cb jobs (the queued and running jobs) before running it again'],
+    ['models', ['report'], 'check with cb models (what each machine last sent) before running it again'],
     ['next', [], 'check with cb mine (your cards) or cb session W1@test (what the board last recorded from you) before running it again'],
     ['show', ['42'], 'it only reads, so running it again is safe'],
   ] as const) assert.equal(checkFirst(cmd, [...args], me), want, cmd);
@@ -164,9 +166,9 @@ test('the relay bridge forwards syscall: a connect timeout is retried through it
     const db = await openBridge(key, url);
     assert.ok(db, 'bridge opened');
     outcomes.push(err('ETIMEDOUT', 'connect'), [{ result: 'ok' }]);
-    assert.deepEqual(await withConnectRetry(db, clock()).unsafe('select 1'), [{ result: 'ok' }]);
+    assert.equal(await call('resume', { actor: 'W1' }, withConnectRetry(db, clock())), 'ok');
     outcomes.push(err('ETIMEDOUT', 'read'), [{ result: 'twice' }]);
-    const e = await withConnectRetry(db, clock()).unsafe('select 1').catch((x: any) => x);
+    const e = await call('resume', { actor: 'W1' }, withConnectRetry(db, clock())).catch((x: any) => x);
     assert.equal(e.code, 'ETIMEDOUT'); assert.equal(e.syscall, 'read');
     assert.equal(outcomes.length, 1, 'not sent again');
     await db.end();
@@ -273,6 +275,7 @@ test('a read whose connection dropped after it was sent says running it again is
 test('cb exits 1, never 3, when an earlier step of the command reached the board before it went away', { skip: noAlias, timeout: 60_000 }, async () => {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`; // only a squad seat queues jobs (#4943)
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('test', 'p1', 'W1@test', 'demo', 'builder')`;
   const runner = connect(TEST_URL, { app: 'cb-runner/test', max: 1 }); clients.push(runner);
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json([{ project: 'demo', recipe: 'test', params: { files: { min: 1, max: 20 } }, db: false }] as any)})`;

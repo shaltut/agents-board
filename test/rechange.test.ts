@@ -2,9 +2,9 @@
 // is delivered again as "CHANGED", and the follow-ups follow the new answer without undoing the old one's.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import postgres from 'postgres';
-import { freshDb, onProject, TEST_URL } from './helpers.ts';
+import { onProject, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -196,9 +196,8 @@ test('cb pending says CHANGED with the old answer', async () => {
   const sql = await db();
   const id = await delivered(sql);
   await answer(sql, id, 'No');
-  const r = spawnSync('node', ['cli/cb.ts', 'pending', 'demo'], { encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1', HERDR_PANE_ID: '' } });
-  assert.match(r.stdout, new RegExp(`Q${id} → W1[\\s\\S]*answer: No\\n  CHANGED: was "Yes"\\. Undo or redo what you did based on the old answer\\.`), r.stdout + r.stderr);
+  const r = runCb(['pending', 'demo'], { CB_ACTOR: 'W1' });
+  assert.match(r.out, new RegExp(`Q${id} → W1[\\s\\S]*answer: No\\n  CHANGED: was "Yes"\\. Undo or redo what you did based on the old answer\\.`), r.out + r.err);
 });
 
 test('a correction holds no task: a follow-up giving its task back does not hand it to the corrected question', async () => {

@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { API, REFUSED, boardAt, freshDb, inRun } from './cb-run.ts';
 import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, literals, faultsOn, CAP_BYTES } from '../kit/fault-line.mjs';
 import { argvShape, kindOf } from '../cli/fault-hook.ts';
 
@@ -18,11 +18,9 @@ const temp = () => { const d = mkdtempSync(join(tmpdir(), 'cb-faults-')); temps.
 
 /** cb with its own fault home and home folder; returns the lines it wrote. */
 function cb(args: string[], env: Record<string, string> = {}, home = temp()) {
-  const r = spawnSync(process.execPath, ['cli/cb.ts', ...args], {
-    encoding: 'utf8', timeout: 60_000,
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W9@test', HERDR_PANE_ID: '', CB_MACHINE: 'testbox', CB_AGENT: '',
-      CLAUDE_CODE_MESSAGING_SOCKET: '', CB_FAULTS_HOME: join(home, 'faults'), HOME: home, USERPROFILE: home, CB_FAULT_SLOW_MS: '', ...env },
-  });
+  const run = inRun('cli/cb.ts', { CB_ACTOR: 'W9@testbox', HERDR_PANE_ID: '', CB_MACHINE: 'testbox', CB_AGENT: '',
+    CLAUDE_CODE_MESSAGING_SOCKET: '', CB_FAULTS_HOME: join(home, 'faults'), HOME: home, USERPROFILE: home, CB_FAULT_SLOW_MS: '', ...env }, args);
+  const r = spawnSync(process.execPath, [run.script, ...args], { encoding: 'utf8', timeout: 60_000, cwd: run.cwd, env: run.env });
   return { code: r.status, out: r.stdout, err: r.stderr, home, lines: lines(join(home, 'faults')) };
 }
 function lines(dir: string): any[] {
@@ -49,8 +47,13 @@ test('canaries: no argument value, flag value, URL part, path or environment val
   ];
   for (const a of runs) cb(a, env, home);
   // the board URL carries a user and a password; local and refused, so it fails fast (refused, not a retry wait)
-  cb(['show', '42'], { ...env, CB_DATABASE_URL: `postgres://${C[4]}:${C[5]}@127.0.0.1:1/${C[6]}` }, home);
+  // an API board's address takes no user: one with a user is refused before anything is sent, one with a path is dialled
+  const secret: Record<string, string>[] = API
+    ? [boardAt(`http://127.0.0.1:1/${C[6]}`), { CB_BOARD_URL: `https://${C[4]}:${C[5]}@board.invalid/${C[6]}` }]
+    : [{ CB_DATABASE_URL: `postgres://${C[4]}:${C[5]}@127.0.0.1:1/${C[6]}` }];
+  for (const board of secret) cb(['show', '42'], { ...env, ...board }, home);
   const text = allText(join(home, 'faults'));
+  assert.doesNotMatch(text, /cbk1_/, 'a board key reached the fault log');
   const ls = lines(join(home, 'faults'));
   assert.ok(ls.length >= 6, `expected a line per failing run, got ${ls.length}`);
   for (const c of C) assert.ok(!text.includes(c), `canary ${c} leaked into the fault log`);
@@ -133,11 +136,12 @@ test('kinds: wrong use, a refusal, a database error, a crash, the board unreacha
   assert.equal(usage.lines[0].exit, 1);
   const refused = cb(['move', '987654', 'done']); // the schema raises (P0001)
   assert.equal(refused.lines[0]?.kind, 'refused', refused.err);
-  const local = cb(['show', '42'], { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board_test_none' });
+  const local = cb(['show', '42'], REFUSED);
   assert.equal(local.lines[0]?.kind, 'not_run'); // this machine's own board refused: nothing ran (no retry wait)
   assert.equal(local.lines[0]?.board, 'local');
   // a board on another machine that never answers: retried, then exit 3, not_run with the tries
-  const remote = cb(['show', '42'], { CB_DATABASE_URL: 'postgres://cb@cb-fault-test.invalid:5432/claude_board_test_none' });
+  const remote = cb(['show', '42'], API ? boardAt('https://cb-fault-test.invalid')
+    : { CB_DATABASE_URL: 'postgres://cb@cb-fault-test.invalid:5432/claude_board_test_none' });
   assert.equal(remote.code, 3, remote.err);
   assert.equal(remote.lines[0].kind, 'not_run');
   assert.equal(remote.lines[0].board, 'remote');
@@ -149,11 +153,11 @@ test('kinds: wrong use, a refusal, a database error, a crash, the board unreacha
 
 test('not faults: a queued lock (exit 2) writes nothing; cb start unreachable exits 0 and writes not_run; slow writes slow', async () => {
   const sql = await freshDb(); clients.push(sql);
-  assert.equal(cb(['lock', 'take', 'db'], { CB_ACTOR: 'A1@test' }).code, 0);
-  const queued = cb(['lock', 'take', 'db'], { CB_ACTOR: 'B1@test' });
+  assert.equal(cb(['lock', 'take', 'db'], { CB_ACTOR: 'A1@testbox' }).code, 0);
+  const queued = cb(['lock', 'take', 'db'], { CB_ACTOR: 'B1@testbox' });
   assert.equal(queued.code, 2, queued.err);
   assert.equal(queued.lines.length, 0);
-  const start = cb(['start'], { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board_test_none' });
+  const start = cb(['start'], REFUSED);
   assert.equal(start.code, 0);
   assert.equal(start.lines[0]?.kind, 'not_run');
   const slow = cb(['help'], { CB_FAULT_SLOW_MS: '1' });
@@ -198,6 +202,10 @@ test('templates: the same fault with other values is one group; an outage is one
   assert.equal(tmplOf(a), a.tmpl);
   // argv: the subcommand of a fixed list only; a first value is never kept
   assert.deepEqual(argvShape(['lock', 'take', 'db'], {}).sub, 'take');
+  assert.equal(argvShape(['squad', 'primary', 'demo', 'B1@pc'], {}).sub, 'primary');
+  assert.equal(argvShape(['models', 'report'], {}).sub, 'report');
+  assert.equal(argvShape(['key', 'install', 'machine'], {}).sub, 'install');
+  assert.equal(argvShape(['key', 'check', 'runner'], {}).sub, 'check');
   assert.equal(argvShape(['show', '42'], {}).sub, null);
 });
 

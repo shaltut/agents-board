@@ -4,11 +4,11 @@
 import { findOnPath, launchFlags, runCli, BOARD, type SpawnSyncFn } from './agent-flags.ts';
 import { spawnSync } from 'node:child_process';
 
-export type ListedAgent = 'codex' | 'opencode' | 'agy';
+export type ListedAgent = 'codex' | 'opencode' | 'agy' | 'pi';
 export type ModelEntry = { id: string; efforts?: string[] };
 export type MachineModels = Record<string, Record<string, { models: ModelEntry[]; at: string }>>;
 /** Each CLI's own list command. Claude Code has none: the page offers its four names. */
-export const LIST_ARGS: Record<ListedAgent, string[]> = { codex: ['debug', 'models'], opencode: ['models'], agy: ['models'] };
+export const LIST_ARGS: Record<ListedAgent, string[]> = { codex: ['debug', 'models'], opencode: ['models'], agy: ['models'], pi: ['--list-models'] };
 const AGENTS = Object.keys(LIST_ARGS) as ListedAgent[];
 const command = (agent: ListedAgent) => `${agent} ${LIST_ARGS[agent].join(' ')}`;
 
@@ -17,8 +17,21 @@ const LINE: Record<'agy' | 'opencode', RegExp> = {
   agy: /^([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\t|\s{2,})\S/,
   opencode: /^([a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95})\s*$/,
 };
+const PI_ID = /^[a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
 
 export function parseModels(agent: ListedAgent, out: string): ModelEntry[] {
+  if (agent === 'pi') {
+    // pi --list-models prints a table: provider  model  context  max-out  thinking  images
+    return out.split(/\r?\n/).flatMap((l) => {
+      const cols = l.trim().split(/\s+/);
+      if (cols.length < 6 || (cols[0] === 'provider' && cols[1] === 'model')) return [];
+      const [provider, model, , , thinking, images] = cols;
+      if ((thinking !== 'yes' && thinking !== 'no') || (images !== 'yes' && images !== 'no')) return [];
+      const id = `${provider}/${model}`;
+      if (!PI_ID.test(id)) return [];
+      return [thinking === 'no' ? { id, efforts: ['off'] } : { id }];
+    });
+  }
   if (agent !== 'codex') return out.split(/\r?\n/).flatMap((l) => { const id = LINE[agent].exec(l)?.[1]; return id ? [{ id }] : []; });
   let list: any;
   try { list = JSON.parse(out.slice(out.indexOf('{'))).models; } catch { /* below */ }
@@ -44,7 +57,7 @@ export function makeLister(o: { timeoutMs?: number; env?: NodeJS.ProcessEnv; spa
   return (agent) => {
     const path = findOnPath(agent, base);
     if (!path) return { path: null };
-    const updateOff = Object.fromEntries(Object.entries(launchFlags(agent, BOARD, BOARD).env).filter(([k]) => /AUTO_?UPDATE/i.test(k)));
+    const updateOff = Object.fromEntries(Object.entries(launchFlags(agent, BOARD, BOARD).env).filter(([k]) => /AUTO_?UPDATE|PI_OFFLINE/i.test(k)));
     const [r] = runCli(path, [LIST_ARGS[agent]], timeoutMs, { ...base, ...updateOff }, spawn, 4 * 1024 * 1024);
     if (r!.error) return { path, error: r!.error === 'ETIMEDOUT' ? `timed out after ${timeoutMs / 1000} s` : r!.error };
     if (r!.status !== 0) return { path, error: `exit ${r!.status}`, out: r!.out, err: r!.err };

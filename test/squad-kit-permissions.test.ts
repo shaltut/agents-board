@@ -174,11 +174,15 @@ test('every role denies every MCP tool and loads no claude.ai connectors', () =>
 // and .env.example/sample/template stay readable.
 const SECRETS = ['.env', '.env.local', '.env.*.local', '.env.production', '.env.prod', '.env.development', '.env.dev',
   '.env.staging', '.env.test', '*.pem', '*.key', '*.p12', '*.pfx', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', '.pgpass',
-  '.netrc', '.git-credentials', '.npmrc', '.pypirc', 'cb-seat-*.claude.json',
+  '.netrc', '.git-credentials', '.npmrc', '.pypirc', 'cb-seat-*.claude.json', 'cb-relay-*.bridge',
   // review #6 I2: the closed list, widened (the guard's shell rule is a pattern; this list can only name files)
   '.env.ci', '.env.uat', '.env.sit', '.env.qa', '.env.bak', '.env.old', '.env.backup', '.env.save', '.env.prod.local',
   '.aws/credentials', '.kube/config', '.docker/config.json', '*.jks', '*.keystore', '*.tfvars', '.htpasswd',
-  'service-account*.json', '.claude/.credentials.json'];
+  'service-account*.json', '.claude/.credentials.json',
+  // #3222 S6: the worker keys
+  '.claude-board/keys/**',
+  // #4964: Pi's folder, whole: its key files have any name
+  '.pi/agent/**', '.claude-board/pi-agent/**'];
 test('every role denies reading secret files anywhere, and keeps .env.example readable', () => {
   for (const r of ROLES) {
     const { deny } = load(r).permissions;

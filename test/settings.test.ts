@@ -2,12 +2,12 @@
 // GitHub watch functions and the owner-only rule on the server.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
+import { TEST_URL } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
+import { freshDb, runCb } from './cb-run.ts';
 import { INSTALLED } from '../cli/agents/index.ts';
 
 const { app } = await import('../server/main.ts');
@@ -20,10 +20,7 @@ async function db() { const s = await freshDb(); clients.push(s); return s; }
 function session() { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; }
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'orch@pc', HERDR_PANE_ID: '', PGAPPNAME: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'orch@pc', PGAPPNAME: '', ...env });
 }
 
 const SQUAD = {
@@ -35,22 +32,23 @@ const MORE = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 4, model: 's
 const events = async (sql: any) => (await sql`select data from cb.events where summary = 'squad updated' order by id`).map((e: any) => e.data);
 const version = async (sql: any) => (await sql`select squad_version as v from cb.projects where slug = 'demo'`)[0].v;
 
-test('the save gate and the launch gate name the same main agents: cb._agents_main() = INSTALLED, all four (#4585, Q3024)', async () => {
+test('the save gate and the launch gate name the same main agents: cb._agents_main() = INSTALLED, all five (#4585, Q3024, #4964)', async () => {
   const sql = await db();
   const [{ a }] = await sql`select cb._agents_main() as a`;
   assert.deepEqual([...a].sort(), [...INSTALLED].sort());
-  assert.deepEqual([...a].sort(), ['agy', 'claude', 'codex', 'opencode']);
+  assert.deepEqual([...a].sort(), ['agy', 'claude', 'codex', 'opencode', 'pi']);
   // any project saves a role and seats of each agent
-  const four = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 4, machine: 'macbook', model: 'sonnet', seats: {
-    '2': { agent: 'codex', model: 'gpt-6.1-sol' }, '3': { agent: 'agy', model: 'gemini-4-neon-xhigh' }, '4': { agent: 'opencode', model: 'anthropic/claude-opus-5-5' } } },
+  const five = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 5, machine: 'macbook', model: 'sonnet', seats: {
+    '2': { agent: 'codex', model: 'gpt-6.1-sol' }, '3': { agent: 'agy', model: 'gemini-4-neon-xhigh' },
+    '4': { agent: 'opencode', model: 'anthropic/claude-opus-5-5' }, '5': { agent: 'pi', model: 'anthropic/claude-sonnet-4-5', effort: 'high' } } },
     reviewer: { count: 1, machine: 'macbook', agent: 'codex', model: 'gpt-6.1-sol' } } };
   await sql`select cb.ensure_project('demo')`;
-  const [{ s }] = await sql`select cb.squad_set('demo', ${sql.json(four)}, 'ahmed') as s`;
-  assert.deepEqual(Object.values(s.roles.builder.seats).map((x: any) => x.agent), ['codex', 'agy', 'opencode']);
+  const [{ s }] = await sql`select cb.squad_set('demo', ${sql.json(five)}, 'ahmed') as s`;
+  assert.deepEqual(Object.values(s.roles.builder.seats).map((x: any) => x.agent), ['codex', 'agy', 'opencode', 'pi']);
   assert.equal(s.roles.reviewer.agent, 'codex');
   // the page offers each as a main agent
   const [{ o }] = await sql`select cb.squad_options() as o`;
-  assert.deepEqual(o.agents.filter((x: any) => x.main).map((x: any) => x.agent), ['claude', 'codex', 'opencode', 'agy']);
+  assert.deepEqual(o.agents.filter((x: any) => x.main).map((x: any) => x.agent), ['claude', 'codex', 'opencode', 'agy', 'pi']);
 });
 
 test('squad_set: each real change raises the version once, a no-op writes nothing, a stale base is refused in plain words', async () => {
@@ -162,7 +160,7 @@ test('squad_options: the agents (main or backup only), the limits and the names 
   await sql`select cb.squad_set('demo', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles,
     builder: { count: 2, machine: 'macbook', fallback: [{ agent: 'codex', model: 'gpt-6.1-sol' }], seats: { '2': { model: 'opus' } } } } })}, 'ahmed')`;
   const [{ o }] = await sql`select cb.squad_options() as o`;
-  assert.deepEqual(o.agents, [{ agent: 'claude', main: true }, { agent: 'codex', main: true }, { agent: 'opencode', main: true }, { agent: 'agy', main: true }]);
+  assert.deepEqual(o.agents, [{ agent: 'claude', main: true }, { agent: 'codex', main: true }, { agent: 'opencode', main: true }, { agent: 'agy', main: true }, { agent: 'pi', main: true }]);
   assert.deepEqual(o.claude_models, ['opus', 'sonnet', 'haiku', 'fable']);
   assert.deepEqual(o.roles, ['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator']);
   assert.equal(o.default_models.builder, 'sonnet');

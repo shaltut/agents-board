@@ -1,4 +1,6 @@
 // cb run / jobs / job: queue checks on the PC runner, read the queue and the logs. Logic lives here, cb.ts only dispatches.
+import { call } from './board.ts';
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const MAX_WAIT_MS = 30 * 60_000;
 type Result = { out: string; json: unknown; code: number };
@@ -32,7 +34,7 @@ function recipeLines(list: any, project: string) {
 /** Why a project has no recipes (#4601): no runner has said hello, or the runners there offer none for it (their config
  *  names other projects). The second is not fixed by waiting for a runner, so it says who adds them. */
 export function recipesNone(list: { runners: { name: string; last_seen?: string | null }[] }, project: string): string {
-  if (!list.runners.length) return 'none: no runner is connected';
+  if (!list.runners.length) return 'none: no runner is connected (run the check yourself in your own worktree: own CB_TEST_DB, --test-concurrency=1)';
   const seen = list.runners.map((r) => `${r.name}, seen ${r.last_seen ? new Date(r.last_seen).toISOString().slice(0, 16).replace('T', ' ') + 'Z' : 'never'}`).join('; ');
   return `none: no runner offers recipes for ${project} (runners: ${seen}); a project's recipes come from the runner's config on its machine (~/.claude-board/runner.json), which Ahmed edits: cb ask`;
 }
@@ -50,10 +52,11 @@ const markedJson = (j: any) => ({ ...j, summary: j.summary == null ? j.summary :
 export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number }): Promise<Result> {
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
-    const [{ l }] = await sql`select cb.jobs_list(${o.project}) as l`;
-    const m = recipeLines(l, o.project!);
+    const l = await call('jobs_list', { project: o.project }, sql);
+    const name: string = l.project ?? o.project!; // as the board resolved it (#4943)
+    const m = recipeLines(l, name);
     if (o.repo) return m.get(o.repo) || `none for ${o.repo}`;
-    if (!m.size) return recipesNone(l, o.project!);
+    if (!m.size) return recipesNone(l, name);
     return oneRepo(m) ? m.get('main')! : [...m].map(([repo, line]) => `${repo}: ${line}`).join('; ');
   };
   if (!o.recipe) throw new Error(`usage: cb run <recipe> --sha <sha> [--<param> <value>...] [--wait]. Recipes: ${await known()}`);
@@ -62,20 +65,20 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number');
   let added: any;
   try {
-    [{ r: added }] = await sql`select cb.job_add(${o.project}, ${o.recipe}, ${o.sha}, ${JSON.stringify(o.params)}::text::jsonb, ${card ?? null}::bigint, ${o.actor}, ${o.repo ?? null}) as r`;
+    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null }, sql);
   } catch (e: any) {
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;
   }
-  // #4527: nothing starts it for now: say so, or cb run --wait sits silent for its 30 minutes
-  const queued = `job #${added.id} queued (${added.ahead} ahead)${added.runner_paused ? '; the runner is paused: it starts when Ahmed resumes it'
-    : added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
+  // #4527: nothing starts it for now: say so, or cb run --wait sits silent for its 30 minutes. A paused runner queues
+  // nothing at all (#4943)
+  const queued = `job #${added.id} queued (${added.ahead} ahead)${added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
   if (!o.wait) return { out: queued, json: added, code: 0 };
   if (!o.json) console.log(queued);
-  // cb.job_finish sends no pg_notify, so poll: LISTEN alone would miss the end
+  // cb.job_finish sends no notice, so poll: LISTEN alone would miss the end
   const until = Date.now() + MAX_WAIT_MS;
   for (;;) {
-    const [{ j }] = await sql`select cb.job_get(${added.id}::bigint) as j`;
+    const j = await call('job_get', { id: added.id }, sql);
     if (!j) throw new Error(`no job #${added.id}`);
     if (!['queued', 'running'].includes(j.state)) return { out: endLine(j), json: markedJson(j), code: j.state === 'passed' ? 0 : 1 };
     if (Date.now() > until) return { out: `still running: cb job ${added.id}`, json: j, code: 1 };
@@ -87,7 +90,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
 export async function endedCmd(sql: any, o: { project: string | null; requester?: string; card?: string }): Promise<Result> {
   const card = o.card?.replace(/^#/, '');
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number. Run: cb help jobs');
-  const [{ l }] = await sql`select cb.jobs_ended(${o.project}, ${o.requester ?? null}, ${card ?? null}::bigint) as l`;
+  const l = await call('jobs_ended', { project: o.project, requester: o.requester ?? null, task_id: card ?? null }, sql);
   const lines = l.jobs.map((j: any) => `#${j.id} ${j.state}${j.exit_code != null ? ` (exit ${j.exit_code})` : ''} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${j.runner}` : ''}${j.task_id ? ` (card #${j.task_id})` : ''}, ended ${new Date(j.finished_at).toISOString().slice(0, 19)}Z`);
   const asked = [o.project, o.requester && `by ${o.requester}`, card && `card #${card}`].filter(Boolean).join(', ');
   if (!lines.length) lines.push(`no ended job${asked ? ` (${asked})` : ''}`);
@@ -98,11 +101,22 @@ export async function endedCmd(sql: any, o: { project: string | null; requester?
   return { out: lines.join('\n'), json: { ...l, jobs: l.jobs.map(markedJson) }, code: 0 };
 }
 
+/** #4943: cb jobs says this first, so a session knows whether to queue a check or run it itself. For a project, only a
+ *  runner that offers it counts; live is the board's word (cb._runner_live, its clock). */
+export function liveLine(runners: any[], project: string | null) {
+  const ours = project ? runners.filter((r) => r.recipes.some((x: any) => x.project === project)) : runners;
+  if (ours.some((r) => r.live)) return 'runner: live';
+  const last = ours.filter((r) => r.last_seen).sort((a, b) => Date.parse(b.last_seen) - Date.parse(a.last_seen))[0];
+  // no mode: a board from before #4943
+  return `runner: not live (last seen ${last ? `${new Date(last.last_seen).toISOString().slice(0, 19)}Z${last.mode && last.mode !== 'on' ? `, ${last.mode}` : ''}` : 'never'})`;
+}
+
 export async function jobsCmd(sql: any, project: string | null): Promise<Result> {
-  const [{ l }] = await sql`select cb.jobs_list(${project}) as l`;
-  const lines = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${j.runner}` : ''}`);
-  if (!lines.length) lines.push('no job queued or running');
-  const projects = project ? [project] : [...new Set<string>(l.runners.flatMap((r: any) => r.recipes.map((x: any) => x.project)))];
+  const l = await call('jobs_list', { project }, sql);
+  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${j.runner}` : ''}`);
+  const name: string | null = l.project ?? project; // as the board resolved it: Demo and an alias match demo's recipes
+  const lines = [liveLine(l.runners, name), ...(queue.length ? queue : ['no job queued or running'])];
+  const projects = name ? [name] : [...new Set<string>(l.runners.flatMap((r: any) => r.recipes.map((x: any) => x.project)))];
   for (const p of projects) {
     const m = recipeLines(l, p);
     if (oneRepo(m)) lines.push(project ? `recipes: ${m.get('main')}` : `recipes (${p}): ${m.get('main')}`);
@@ -118,22 +132,22 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
   // #4527: a project's lead (or Ahmed) holds and releases its project's waiting jobs
   if (sub === 'hold' || sub === 'release') {
     if (!id) throw new Error(usage);
-    await sql`select cb.job_hold(${id}, ${sub === 'hold'}, ${actor})`;
+    await call('job_hold', { project: id, held: sub === 'hold', actor }, sql);
     return { out: sub === 'hold' ? `${id}'s waiting jobs are held: running ones carry on (cb job release ${id})` : `${id}'s jobs start again`, json: { project: id, held: sub === 'hold' }, code: 0 };
   }
   id = id?.replace(/^#/, ''); // after hold and release, whose id is a project
   if (!/^\d+$/.test(id ?? '') || !['show', 'cancel', 'log', 'retry', 'move'].includes(sub ?? '')) throw new Error(usage);
-  if (sub === 'cancel') { await sql`select cb.job_cancel(${id!}::bigint, ${actor})`; return { out: `job #${id} cancelled`, json: { id: Number(id), state: 'cancelled' }, code: 0 }; }
+  if (sub === 'cancel') { await call('job_cancel', { id, actor }, sql); return { out: `job #${id} cancelled`, json: { id: Number(id), state: 'cancelled' }, code: 0 }; }
   if (sub === 'retry') {
-    const [{ r }] = await sql`select cb.job_retry(${id!}::bigint, ${actor}) as r`;
+    const r = await call('job_retry', { id, actor }, sql);
     return { out: `job #${r.id} queued (${r.ahead} ahead), again for job #${id}`, json: r, code: 0 };
   }
   if (sub === 'move') {
     if (!['next', 'up', 'down', 'back'].includes(place ?? '')) throw new Error('usage: cb job move <id> next|up|down|back');
-    const [{ r }] = await sql`select cb.job_move(${id!}::bigint, ${place!}, ${actor}) as r`;
+    const r = await call('job_move', { id, place, actor }, sql);
     return { out: r.moved ? `job #${id} moved ${place}` : `job #${id} is already ${place === 'up' || place === 'next' ? 'first' : 'last'}`, json: r, code: 0 };
   }
-  const [{ j }] = await sql`select cb.job_get(${id!}::bigint) as j`;
+  const j = await call('job_get', { id }, sql);
   if (!j) throw new Error(`no job #${id}: cb jobs lists queued and running jobs, cb jobs --ended the ended ones`);
   if (sub === 'show') return { out: `${endLine(j)}\n${j.project} by ${j.requester}${j.runner ? ` on ${j.runner}` : ''}, params ${JSON.stringify(j.params)}`, json: markedJson(j), code: 0 };
   return logCmd(sql, j, tail);
@@ -154,9 +168,9 @@ function logBase(raw: string): URL {
 async function logCmd(sql: any, j: any, tail?: string): Promise<Result> {
   if (!j.runner) throw new Error(`job #${j.id} has not started: no log yet`);
   if (tail !== undefined && !/^\d+$/.test(tail)) throw new Error('--tail takes a number of lines');
-  const [r] = await sql`select log_url from cb.runners where name = ${j.runner}`;
-  if (!r?.log_url) throw new Error(`the runner on ${j.runner} has no log address`);
-  const url = new URL(`/jobs/${j.id}/log`, logBase(r.log_url));
+  const logUrl = await call('job_log_url', { runner: j.runner }, sql);
+  if (!logUrl) throw new Error(`the runner on ${j.runner} has no log address`);
+  const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl));
   if (tail) url.searchParams.set('tail', tail);
   const dead = () => new Error(`the runner on ${j.runner} is not answering`);
   let res: Response; let body: Buffer;

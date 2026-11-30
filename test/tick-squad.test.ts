@@ -1,10 +1,9 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 
 // cb tick and cb start in a pipeline project (#3598): the lead is never steered around a stage
 const clients: any[] = [];
@@ -20,10 +19,7 @@ function fakeGh(prs: Record<string, any>) {
   return { CB_GH: f, CB_GH_CACHE: join(dir, `cache${n}.json`) };
 }
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'orch@pc', HERDR_PANE_ID: '', ...fakeGh({}), ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'orch@pc', ...fakeGh({}), ...env });
 }
 const URL = 'https://github.com/acme/app/pull/';
 const MERGED = (oid?: string) => ({ state: 'MERGED', headRefOid: '1'.repeat(40), mergeable: 'UNKNOWN', ...(oid ? { mergeCommit: { oid } } : {}) });

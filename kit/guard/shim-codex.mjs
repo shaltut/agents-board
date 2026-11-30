@@ -32,7 +32,12 @@ const ASK_TOOLS = new Set(['request_user_input']);
 // sub-agent's own tools reach this hook (#4612).
 const PLAN_TOOLS = new Set(['update_plan']);
 const READ_TOOLS = new Set(['view_image']);
-/** Every tool name this shim judges; in a board seat any other tool is denied (the installer's matcher is a catch-all, #4609). */
+// #4916: Codex's own clock tools read the time or wait, and change nothing. The hook names a namespaced tool as namespace
+// and name with nothing between (flat_tool_name at rust-v0.172.0): these two names only, so webrun and every other tool
+// stay unrecognized
+const CLOCK_TOOLS = new Set(['clockcurr_time', 'clocksleep']);
+/** Every tool name this shim judges; in a board seat any other tool is denied (the installer's matcher is a catch-all, #4609).
+ *  Not the clock tools: the seat start check refuses a matcher that misses a name here, and one that misses those loses nothing. */
 export const HANDLED_TOOLS = [...SHELL_TOOLS, ...EDIT_TOOLS, ...ASK_TOOLS, ...PLAN_TOOLS, ...READ_TOOLS];
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const detail = (e) => String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 200);
@@ -59,12 +64,12 @@ export function parseCodexInput(raw) {
   }
   if (EDIT_TOOLS.has(name)) return { ok: true, tool: 'edit', input, cwd: typeof p.cwd === 'string' ? p.cwd : null };
   if (ASK_TOOLS.has(name)) return { ok: true, tool: 'ask' };
-  if (PLAN_TOOLS.has(name)) return { ok: true, tool: 'plan' };
+  if (PLAN_TOOLS.has(name) || CLOCK_TOOLS.has(name)) return { ok: true, tool: 'plan' };
   if (READ_TOOLS.has(name)) {
     if (typeof input.path !== 'string' || !input.path.trim()) return unreadable(`tool_input.path is ${input.path === undefined ? 'missing' : 'not a path'}`);
     return { ok: true, tool: 'read', path: input.path, cwd: typeof p.cwd === 'string' ? p.cwd : null };
   }
-  return { ok: false, unknown: typeof name === 'string' && name !== '', reason: `unrecognized tool ${String(JSON.stringify(name)).slice(0, 80)}: this guard reads Bash, apply_patch, request_user_input, update_plan and view_image` };
+  return { ok: false, unknown: typeof name === 'string' && name !== '', reason: `unrecognized tool ${String(JSON.stringify(name)).slice(0, 80)}: this guard reads Bash, apply_patch, request_user_input, update_plan, view_image, clockcurr_time and clocksleep` };
 }
 
 // An edit's targets as given, resolved against the hook's cwd (a relative hooks.json run from ~/.codex is the fence too),
@@ -78,7 +83,7 @@ export function editPaths(input, cwd) {
 
 // One hook run: raw stdin and an env (CB_ROLE, CB_AGENT, CB_PROTECTED_BRANCHES, CB_ALLOW_ASK) in, the hook's JSON object out.
 // CB_AGENT without CB_ROLE blocks (a broken seat launch, #4002); neither set: a hand-started Codex, base rules only.
-export function runCodexShim(raw, env = process.env) {
+export function runCodexShim(raw, env = process.env, platform = process.platform) {
   try {
     if (!core) return deny(`Blocked: guard failed to load core (${detail(loadErr)})`);
     const p = parseCodexInput(raw);
@@ -94,7 +99,8 @@ export function runCodexShim(raw, env = process.env) {
     const paths = p.tool === 'edit' ? editPaths(p.input, p.cwd) : p.tool === 'read' ? [...new Set(core.editPathForms(p.path, p.cwd, FS))] : undefined;
     // #4669: a shell script the command runs is read from the hook's cwd and judged too; ssh to this machine's own name counts
     // stdin: Codex's exec_command keeps a process's input open for write_stdin, which no hook sees (#4626)
-    const v = core.evaluate({ tool: p.tool, command: p.command, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths,
+    // shell (#4914): Codex names its one shell tool Bash everywhere; on Windows what runs the line is PowerShell
+    const v = core.evaluate({ tool: p.tool, command: p.command, shell: platform === 'win32' ? 'powershell' : 'bash', role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths,
       readScript: readerFor(p.cwd ?? process.cwd()), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS, stdin: p.tool === 'shell' });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';

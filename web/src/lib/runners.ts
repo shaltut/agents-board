@@ -164,6 +164,7 @@ export function actionError(e: unknown): string {
   if (/already waiting or running as job #\d+$/.test(m)) return `The same check is already waiting or running (job #${/#(\d+)$/.exec(m)![1]}).`
   if (/not waiting any more|already ended|has not ended/.test(m)) return 'That job has moved on since the page loaded. The list is up to date now.'
   if (/^no recipe /.test(m)) return 'No runner offers that check any more, so it cannot run again.'
+  if (/^no runner is live /.test(m)) return 'No runner can take this check right now, so it was not queued. Resume or start the runner first.'
   if (/must be 1 to (64|9)|cannot be more than slots/.test(m)) return m.charAt(0).toUpperCase() + m.slice(1) + '.'
   return 'That did not go through. Try again in a moment.'
 }

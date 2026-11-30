@@ -217,6 +217,16 @@ begin
 end $$;
 `;
 
+/** Runs `fn` with the pre-#4868 cb.user_add and cb.user_rotate installed, restoring the current ones even on failure (#4907). */
+async function withOldFunctions<T>(sql: any, fn: () => Promise<T>): Promise<T> {
+  try {
+    await sql.unsafe(OLD_FUNCTIONS); // the old schema.sql replaces the functions and leaves the table as it is
+    return await fn();
+  } finally {
+    setup();
+  }
+}
+
 for (const board of ['a board moved over from before', 'a board first set up with hashes']) {
   test(`rolled back on ${board}: the documented statements let the old code add and sign in users; forward again`, { timeout: 400_000 }, async () => {
     const sql = await db();
@@ -227,22 +237,41 @@ for (const board of ['a board moved over from before', 'a board first set up wit
       await sql`alter table cb.users drop column if exists token`; // as a new board has it
       await owner(sql);
     }
-    await sql.unsafe(OLD_FUNCTIONS); // the old schema.sql replaces the functions and leaves the table as it is
-    await sql.unsafe(recovery());
-    /** the old server's sign-in: who has this value */
-    const oldSignIn = async (value: string) => (await sql`select name from cb.users where token = ${value}`).map((r: any) => r.name);
-    const [{ v: added }] = await sql`select cb.user_add('ben', 'Ben') as v`; // someone new, after the recovery
-    assert.match(added ?? '', /^[0-9a-f-]{36}$/, 'a user added after the rollback gets a link');
-    assert.deepEqual(await oldSignIn(added), ['ben']);
-    const [{ v: remade }] = await sql`select cb.user_rotate('ben') as v`;
-    assert.deepEqual(await oldSignIn(remade), ['ben']);
-    assert.equal((await sql`select count(*)::int as n from cb.users where token is null`)[0].n, 0, 'every user, admins too');
-    setup();
+    const { added, remade } = await withOldFunctions(sql, async () => {
+      await sql.unsafe(recovery());
+      /** the old server's sign-in: who has this value */
+      const oldSignIn = async (value: string) => (await sql`select name from cb.users where token = ${value}`).map((r: any) => r.name);
+      const [{ v: added }] = await sql`select cb.user_add('ben', 'Ben') as v`; // someone new, after the recovery
+      assert.match(added ?? '', /^[0-9a-f-]{36}$/, 'a user added after the rollback gets a link');
+      assert.deepEqual(await oldSignIn(added), ['ben']);
+      const [{ v: remade }] = await sql`select cb.user_rotate('ben') as v`;
+      assert.deepEqual(await oldSignIn(remade), ['ben']);
+      assert.equal((await sql`select count(*)::int as n from cb.users where token is null`)[0].n, 0, 'every user, admins too');
+      return { added, remade };
+    });
     assert.equal(await linkStatus(remade), 302, 'forward again: the link made meanwhile works');
     assert.equal(await linkStatus(added), 401, 'and the one it replaced does not');
     assert.equal((await sql`select count(*)::int as n from cb.users where token is not null`)[0].n, 0);
   });
 }
+
+test('a failing rollback restores the current user functions so later tests still work', { timeout: 400_000 }, async () => {
+  const sql = await db();
+  await owner(sql);
+  await assert.rejects(
+    withOldFunctions(sql, async () => {
+      await sql.unsafe(recovery());
+      throw new Error('simulated rollback failure');
+    }),
+    /simulated rollback failure/,
+  );
+  const link = await member(sql, 'cai');
+  assert.equal(await linkStatus(link), 302, 'current cb.user_add hashes links again');
+  const [{ v: rotated }] = await sql`select cb.user_rotate('cai') as v`;
+  assert.equal(await linkStatus(rotated), 302, 'current cb.user_rotate hashes links again');
+  assert.equal(await linkStatus(link), 401);
+  assert.equal((await sql`select count(*)::int as n from cb.users where token is not null`)[0].n, 0);
+});
 
 test('only the server signs a browser in: not a session, and not the web API', async () => {
   const sql = await db();

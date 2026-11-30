@@ -2,9 +2,8 @@
 // the real action, and move --pr dropped the PR. flagsOf (cli/help.ts) is the one list: the usage lines plus `also`.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { freshDb, runCb } from './cb-run.ts';
 import { COMMANDS, flagsOf } from '../cli/help.ts';
 
 const clients: any[] = [];
@@ -43,11 +42,8 @@ test('every example in the manual uses only flags its command takes', () => {
   }
 });
 
-const cb = (args: string[], actor = 'B1@pc') => {
-  const r = spawnSync(process.execPath, ['cli/cb.ts', ...args], { encoding: 'utf8', timeout: 60_000,
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: actor, HERDR_PANE_ID: '', CB_MACHINE: 'testbox', CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '' } });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
-};
+const cb = (args: string[], actor = 'B1@pc') =>
+  runCb(args, { CB_ACTOR: actor, CB_MACHINE: actor.split('@')[1] ?? 'pc', CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '' });
 
 async function board() {
   const sql = await freshDb(); clients.push(sql);

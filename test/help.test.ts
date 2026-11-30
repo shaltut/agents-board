@@ -1,12 +1,11 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { API, freshDb, machineFor, REFUSED, runCb } from './cb-run.ts';
 import { COMMANDS, TOPIC_NAMES, OVERVIEW_TEXT, SNIPPET, help } from '../cli/help.ts';
 import { seatKey } from '../cli/bridge.ts';
 import { claudeEndpointPath, writeClaudeEndpoint } from '../cli/agents/claude.ts';
@@ -18,12 +17,7 @@ async function db() { const s = await freshDb(); clients.push(s); return s; }
 const P = `p-help-${process.pid}`;
 
 function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', CB_MACHINE: 'mac', CB_AGENT: '',
-      CLAUDE_CODE_MESSAGING_SOCKET: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+  return runCb(args, { CB_ACTOR: 'W1@test', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'W1@test', 'test'), CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 
 test('every command in the cb.ts switch has a help entry and appears in cb help', () => {
@@ -70,7 +64,7 @@ test('cb help <topic> and cb help <command> print the detailed page; -h on a com
 
 // #4755: in a herdr pane with no CB_ACTOR, help looked the pane's binding up first, so it failed with the board down
 test('cb help never needs the board: a herdr pane with no CB_ACTOR and a closed port still prints the manual', () => {
-  const down = { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board_test_refused', CB_ACTOR: '', HERDR_PANE_ID: P };
+  const down = { ...REFUSED, CB_ACTOR: '', HERDR_PANE_ID: P };
   for (const args of [['help'], ['help', 'jobs'], []]) {
     const r = cb(args, down);
     assert.equal(r.code, 0, `cb ${args.join(' ')}: ${r.err}`);
@@ -83,8 +77,9 @@ test('cb help never needs the board: a herdr pane with no CB_ACTOR and a closed 
 });
 
 test('a refused board: one punctuation mark before the command to run', () => {
-  const r = cb(['mine'], { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board_test_refused' });
-  assert.match(r.err, /Is Postgres running there\? Run: cb help mine$/);
+  const r = cb(['mine'], REFUSED);
+  // over the API the message already names a command to run (cb key check), so none is added
+  assert.match(r.err, API ? /Is the board server running there\? cb key check asks it$/ : /Is Postgres running there\? Run: cb help mine$/);
 });
 
 test('cb help <unknown> exits 1 and lists the topics and commands', () => {
@@ -97,11 +92,11 @@ test('cb help iam documents --agent; cb help squad documents agent, seats and fa
   const iam = cb(['help', 'iam']);
   assert.equal(iam.code, 0, iam.err);
   assert.match(iam.out, /^cb iam <name> \[project\] .*\[--agent <agent>\]/);
-  assert.match(iam.out, /--agent is .*claude \(the default\), codex, opencode or agy/);
+  assert.match(iam.out, /--agent is .*claude \(the default\), codex, opencode, agy or pi/);
   assert.match(iam.out, /\$CB_AGENT/);
   const squad = cb(['help', 'squad']).out;
   for (const k of ['"agent"', '"fallback"', '"seats"', 'CB_ROLE', 'CB_AGENT']) assert.ok(squad.includes(k), k);
-  assert.match(squad, /"agent" \(claude, the default; codex, opencode or agy start only where CB_MCP_GATE_OK names them\)/);
+  assert.match(squad, /"agent" \(claude, the default; pi starts with MCP off per run; codex, opencode or agy start only where CB_MCP_GATE_OK names them\)/);
   assert.match(squad, /--dry-run only prints the plan, with a would fail line under a seat this machine could not start/);
 });
 
@@ -127,7 +122,7 @@ test('cb start, unbound pane: says how to bind and lists the projects', async ()
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /Project +NOT BOUND/);
   assert.match(r.out, /cb iam <name> <project>/);
-  assert.match(r.out, /W1@mac/);
+  assert.match(r.out, /W1@test/);
   assert.match(r.out, /^ +iris +1 next/m);
   assert.match(r.out, /^ +zephyr/m);
   assert.doesNotMatch(r.out, /cb relay/); // one step at a time
@@ -136,9 +131,9 @@ test('cb start, unbound pane: says how to bind and lists the projects', async ()
 test('cb start, relay started before cb iam (the hook): its row has no project, so still not bound', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'a')`;
-  await sql`select cb.inbox('mac', ${P})`; // what the SessionStart relay does first
+  await sql`select cb.inbox('test', ${P})`; // what the SessionStart relay does first
   const r = cb(['start'], { CB_ACTOR: '', HERDR_PANE_ID: P });
-  assert.match(r.out, new RegExp(`You +${P}@mac \\(not bound\\)`));
+  assert.match(r.out, new RegExp(`You +${P}@test \\(not bound\\)`));
   assert.match(r.out, /cb iam <name> <project>/);
 });
 
@@ -146,7 +141,7 @@ test('cb start, bound without relay: run cb relay; then shows work and the queue
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'held', status => 'in_progress', actor => 'W1@test')`;
   await sql`select cb.task_add(project => 'iris', title => 'top of queue', status => 'next', priority => 'P1')`;
-  await sql`select cb.iam('mac', ${P}, 'W1@test', 'iris')`;
+  await sql`select cb.iam('test', ${P}, 'W1@test', 'iris')`;
   const env = { CB_ACTOR: '', HERDR_PANE_ID: P, CLAUDE_CODE_MESSAGING_SOCKET: `sock-${process.pid}` };
   const r = cb(['start'], env);
   assert.equal(r.code, 0, r.err);
@@ -155,7 +150,7 @@ test('cb start, bound without relay: run cb relay; then shows work and the queue
   assert.match(r.out, /Relay +OFF/);
   assert.match(r.out, /cb relay/);
 
-  const lock = join(tmpdir(), `cb-relay-${seatKey('mac', P)}.pid`);
+  const lock = join(tmpdir(), `cb-relay-${seatKey('test', P)}.pid`);
   writeFileSync(lock, String(process.pid)); // a live relay holds the seat's lock
   try {
     const s = cb(['start'], env);
@@ -176,7 +171,7 @@ test('cb start, bound without relay: run cb relay; then shows work and the queue
 test('cb start, bound with nothing held: tells it to cb next', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'top', status => 'next')`;
-  await sql`select cb.iam('mac', ${P}, 'W1@test', 'iris')`;
+  await sql`select cb.iam('test', ${P}, 'W1@test', 'iris')`;
   const r = cb(['start'], { CB_ACTOR: '', HERDR_PANE_ID: P }); // no Claude inbox in env, no endpoint file
   assert.match(r.out, /Relay +unavailable/);
   assert.match(r.out, /cb next/);
@@ -185,10 +180,10 @@ test('cb start, bound with nothing held: tells it to cb next', async () => {
   const inbox = net.createServer((c) => { c.on('error', () => {}); c.resume(); });
   await new Promise((ok) => inbox.listen(sock, () => ok(undefined)));
   try {
-    writeClaudeEndpoint('mac', P, { socket: sock, token: 'tok' });
+    writeClaudeEndpoint('test', P, { socket: sock, token: 'tok' });
     assert.match(cb(['start'], { CB_ACTOR: '', HERDR_PANE_ID: P }).out, /Relay +OFF/);
   } finally {
-    rmSync(claudeEndpointPath('mac', P), { force: true });
+    rmSync(claudeEndpointPath('test', P), { force: true });
     await new Promise((ok) => inbox.close(ok));
   }
 });
@@ -196,7 +191,7 @@ test('cb start, bound with nothing held: tells it to cb next', async () => {
 test('cb relay needs only a pane; another agent is refused by name; claude needs its inbox in env or an endpoint file', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('iris')`;
-  await sql`select cb.iam('mac', ${P}, 'W1@test', 'iris')`;
+  await sql`select cb.iam('test', ${P}, 'W1@test', 'iris')`;
   assert.match(cb(['relay'], { HERDR_PANE_ID: '' }).err, /cb relay needs a herdr pane/);
   assert.match(cb(['relay', '--agent', 'codex'], { HERDR_PANE_ID: P, CB_MCP_GATE_OK: '' }).err, /agent "codex" cannot start a seat with MCP off/);
   assert.match(cb(['relay', '--agent', 'nope'], { HERDR_PANE_ID: P }).err, /unknown agent "nope"/);
@@ -219,7 +214,10 @@ test('a guessed command gets a did-you-mean hint before the command list', async
   await db();
   const guesses: Record<string, RegExp> = {
     inbox: /cb pending/, whoami: /cb start.*cb iam/, list: /cb brief.*cb mine/, status: /cb brief.*cb mine/, find: /cb search/,
-    q: /cb ask.*cb pending/, question: /cb ask.*cb pending/, claim: /cb next/, projects: /cb start/, card: /cb show/,
+    q: /cb ask.*cb pending/, question: /cb ask.*cb pending/, questions: /cb ask.*cb pending/, claim: /cb next/, take: /cb next/,
+    projects: /cb start/, card: /cb show/, tasks: /cb brief.*cb mine/, cards: /cb brief.*cb mine/,
+    cancel: /cb move .*cancelled.*cb job cancel.*cb withdraw/, who: /cb sessions.*cb start/,
+    history: /cb show .*--all.*cb session/, runners: /cb jobs/,
   };
   for (const [guess, want] of Object.entries(guesses)) {
     const r = cb([guess]);
@@ -252,7 +250,7 @@ test('cb start: a task reassigned away is not "continue"; the footer says a team
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'was mine', status => 'in_progress', actor => 'W1@test')`;
   await sql`select cb.task_update(id => '1', fields => '{"assignee":"W2@test"}', actor => 'orch@test')`;
-  await sql`select cb.iam('mac', ${P}, 'W1@test', 'iris')`;
+  await sql`select cb.iam('test', ${P}, 'W1@test', 'iris')`;
   const r = cb(['start'], { CB_ACTOR: '', HERDR_PANE_ID: P });
   assert.equal(r.code, 0, r.err);
   assert.doesNotMatch(r.out, /continue #1/);
@@ -271,7 +269,7 @@ test('cb mine and cb start: open cards first, then the ones closed or moved off 
   assert.deepEqual((JSON.parse(cb(['mine', '--json']).out) as any[]).map((t) => Number(t.id)), [2, 1, 3]);
   assert.equal(cb(['mine']).out, ['#2 [in_progress] P2 working (W1@test) · iris', '', head,
     '#1 [done] P2 shipped (W1@test) · iris', '#3 [in_progress] P2 taken (W2@test) · iris'].join('\n'));
-  await sql`select cb.iam('mac', ${P}, 'W1@test', 'iris')`;
+  await sql`select cb.iam('test', ${P}, 'W1@test', 'iris')`;
   const s = cb(['start'], { CB_ACTOR: '', HERDR_PANE_ID: P });
   assert.ok(s.out.includes(['YOUR TASKS (cb mine)', '  #2 [in_progress] P2 working (W1@test) · iris', head,
     '  #1 [done] P2 shipped (W1@test) · iris', '  #3 [in_progress] P2 taken (W2@test) · iris', 'QUEUE HEAD'].join('\n')), s.out);
@@ -282,7 +280,7 @@ test('cb mine and cb start: open cards first, then the ones closed or moved off 
 });
 
 test('cb start exits 0 when the board is down, and does not start Postgres', () => {
-  const r = cb(['start'], { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board', HERDR_PANE_ID: P });
+  const r = cb(['start'], { ...(API ? REFUSED : { CB_DATABASE_URL: 'postgres://cb@127.0.0.1:1/claude_board' }), HERDR_PANE_ID: P });
   assert.equal(r.code, 0, r.err);
   assert.match(r.out + r.err, /board unreachable: keep working and register this later\. Retry: cb start/);
 });
@@ -310,6 +308,38 @@ test('cb help and cb help json say which results exit 1 or 3 on stdout', () => {
 
 test('cb help relay covers every agent, how its relay starts, and the held routine notices', () => {
   const page = help('relay')!;
-  for (const w of ['Claude Code', 'codex', 'opencode', 'agy', '--agent', 'prestart', 'CB_MCP_GATE_OK', '10 minutes'])
+  for (const w of ['Claude Code', 'codex', 'opencode', 'agy', 'pi', '--agent', 'prestart', 'CB_MCP_GATE_OK', '10 minutes'])
     assert.ok(page.includes(w), w);
+});
+
+// #660 pass (c16f65b..main): json docs, agent-neutral wording, start relay check for non-Claude seats, update/keys refusals
+test('cb help json documents key install board and squad primary; help text is agent-neutral (#660)', () => {
+  const json = help('json')!;
+  assert.match(json, /key install\s+\{kind, path, board\}/);
+  assert.match(json, /squad primary\s+\{project, seat, ended\}/);
+  assert.match(OVERVIEW_TEXT, /Never use an interactive ask-user tool \(AskUserQuestion, etc\.\)/);
+  assert.match(help('rules')!, /Never use an interactive ask-user tool \(AskUserQuestion, etc\.\)/);
+  assert.match(help('project')!, /Orchestrator: a coding-agent session/);
+  assert.match(help('ask')!, /interactive ask-user tool/);
+});
+
+test('cb start treats a bound non-Claude seat without CB_AGENT as relay OFF, not Claude-inbox unavailable (#660)', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('iris')`;
+  await sql`select cb.iam('test', ${P}, 'W1@test', 'iris', 'builder', null, 'sonnet', null, 'pi')`;
+  const r = cb(['start'], { CB_ACTOR: '', HERDR_PANE_ID: P, CB_AGENT: '' });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Relay +OFF/);
+  assert.match(r.out, /cb relay/);
+});
+
+test('cb update refuses --check with --rollback; cb keys refuses extra arguments and points to cb key (#660)', () => {
+  const u = cb(['update', '--check', '--rollback']);
+  assert.equal(u.code, 1, u.out);
+  assert.match(u.err, /--check.*--rollback.*nothing was changed.*cb update --check/);
+  for (const args of [['keys', 'check'], ['keys', 'install', 'machine']]) {
+    const k = cb(args);
+    assert.equal(k.code, 1, k.out);
+    assert.match(k.err, /cb keys takes no arguments.*cb key install.*cb key check/);
+  }
 });

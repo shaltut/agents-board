@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { callFn } from '../server/rpc.ts';
+import { call } from './board.ts';
 import { dotenv } from '../server/db.ts';
 import { backWhy, reaskHint, flat } from './help.ts';
 
@@ -18,6 +18,7 @@ export const q = (s: any) => { const v = String(s); return /^\w[\w@.:/=-]*$/.tes
 
 /** #4860: why messages to a seat wait (cb._unreachable's answer): what shows it, and the pane its name is still on. */
 export const noRelayWhy = (u: any) => [
+  u.exit ? `its relay left ${dur(u.exit_mins)} ago: ${flat(u.exit)}` : '', // #4942: what the relay said as it went
   u.waiting ? `${u.waiting} message${u.waiting === 1 ? '' : 's'} waiting` : '',
   u.wrote_mins === null ? '' : `wrote to the board ${dur(u.wrote_mins)} ago`,
 ].filter(Boolean).join(', ') + (u.pane ? `; last bound to ${u.pane}@${u.machine} (relay last seen ${dur(u.relay_mins)} ago)` : '; never bound to a pane');
@@ -98,7 +99,7 @@ function github(refs: { repo: string; n: string }[], ttl: (key: string) => numbe
 }
 
 export async function tick(project: string, actor: string) {
-  const b: any = await callFn('tick', { project, actor });
+  const b: any = await call('tick', { project, actor });
   const items: Item[] = [];
   const add = (section: string, who: string, text: string, cmd: string | null, detail?: string) => items.push({ section, who, text, cmd, ...(detail ? { detail } : {}) });
   const P = q(project);

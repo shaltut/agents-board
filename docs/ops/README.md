@@ -43,14 +43,27 @@ his PC and MacBook and the people he shares it with all use one board.
   - the **Telegram bot** (`server/telegram.ts`): pushes Ahmed's open questions, takes his answers;
   - the **GitHub watch** (`server/github.ts`): every 3 minutes, `gh api` for each repo `cb github` lists; one card per
     PR, one short message per poll to orch. GitHub text is always marked untrusted.
-- **The `cb` CLI** (`cli/cb.ts`, `cb help`): how sessions use the board. It talks to Postgres directly
-  (`CB_DATABASE_URL`), so it runs on the worker machines, not on the VPS.
-- **The relay** (`cli/relay.ts`): one per session, started by the SessionStart hook; LISTENs and pushes answers and
-  messages into that Claude Code session as they happen.
+- **The worker API** (`server/worker.ts`, `/w/v1` on the same server, #3222): what workers call instead of Postgres;
+  of them, the job runner ([maintain.md](maintain.md#the-job-runner-on-the-worker-api-3222)), the seat relay
+  ([maintain.md](maintain.md#the-seat-relay-on-the-worker-api-3222)), `cb` and the hooks can so far. `GET /w/v1/hello`; `POST /w/v1/call/<function>` with `{"args": {...}}`, for the functions
+  `server/ops.ts` lists for the key's kind (anything else is 404, code `42883`); `GET /w/v1/events?ch=<channel>`,
+  server-sent events (a machine key: `cb`, and `cb_bind` for its own panes, a relay's inbox pings included; a runner
+  key: `cb_jobs`) with a ping every
+  25 s. A time or bytes in a result, or in a row's own column, arrives as `{"$date": ...}` or `{"$bytes": ...}`.
+  A 503 with `"never_ran": true` means the call never ran and is safe to send again; no other failure says so.
+- **The `cb` CLI** (`cli/cb.ts`, `cb help`): how sessions use the board, from the worker machines. With
+  `CB_BOARD_URL` set (and no `CB_DATABASE_URL` in the environment) it uses the worker API with this machine's key: an
+  address with no key is an error where it first asks the board, never the database. There it cannot list keys or
+  change users, sign-ins or the GitHub watch: it says a worker key does not open them. Otherwise it talks to Postgres.
+- **The relay** (`cli/relay.ts`): one per session, started by the SessionStart hook; LISTENs (on the worker API: follows
+  `/w/v1/events`) and pushes answers and messages into that Claude Code session as they happen.
 - **Hooks** (`hooks/`): `deny-ask.mjs` turns Claude's AskUserQuestion into `cb ask`; `session-start.mjs` points new
   sessions at `cb start`, and after a compaction or a resume hands a bound pane what `cb resume` and `cb role <role>`
   print (at most 2 s; the hint alone when the board does not answer); `usage-stop.mjs` (off until switched on:
-  maintain.md, "Usage ledger") sends each session's token totals to the board.
+  maintain.md, "Usage ledger") sends each session's token totals to the board. The two that reach the board ride the
+  seat's relay when it serves the same board; without it they use the worker API when `CB_BOARD_URL` is set (with this
+  machine's key: an address with no key is an error, never the database), else the database. `CB_DATABASE_URL` in the
+  environment always means the database (`cli/open-board.ts`).
 
 ## Who can do what
 
@@ -66,8 +79,8 @@ Ahmed is the owner: the user `ahmed`, always an admin, never removable. What he 
 Ahmed) answered"). The Users page (key 7) manages accounts. The first admin on a new server is made from the VPS
 shell ([deploy.md](deploy.md#4-the-first-admin)).
 
-**Machines are trusted by their database password.** A session's `cb` connects to Postgres as `cb` with the password,
-over Tailscale. That is full access: whoever has the password can read and change anything, and can act as the
+**Machines on the database are trusted by its password.** A `cb` that uses the database connects to Postgres as `cb`
+with the password, over Tailscale. That is full access: whoever has the password can read and change anything, and can act as the
 dashboard (`PGAPPNAME=cb-web`). That last name is a guard against sessions acting as Ahmed by mistake, not a
 security boundary. So the database password goes only to Ahmed's own machines (the PC, the MacBook, the VPS), and
 Postgres listens only on the VPS's Tailscale address.
@@ -75,13 +88,62 @@ Postgres listens only on the VPS's Tailscale address.
 **Sessions are named, not authenticated.** A session's actor is `W3@macbook`, `orch@shaltoot` and so on. Only a
 signed-in admin (or the dashboard on Ahmed's PC, before the move) can act as `ahmed`.
 
+**Worker keys** (the worker API only). A key is `cbk1_<id>_<secret>`, made for one machine and one kind (`machine`,
+`runner`, `supervisor`), at most two live per machine and kind. The board stores only the sha256 of the secret
+(`cb.worker_keys`). A machine key:
+
+- calls only the listed functions, never the owner's: no answering, no users or sign-ins, no GitHub watch settings, no
+  typing into a session, no project states, no keys;
+- writes only as `name@<its machine>`, never as `ahmed`, and for its own machine; each of its events carries the key's
+  id (`cb.events.client`);
+- marks an answer or an ask delivered only to a seat of its own machine (`delivered_to`, required), and an answer only
+  when that seat is who it goes to (the SQL checks it for every caller). On `answer_delivered` alone its actor may be
+  exactly `relay`, which is how a relay signs those marks;
+- **reads the whole board**: a read may name any session or project. `reply_to` (where an answer is delivered) is the
+  caller's own text, as it is today.
+
+A runner key calls only the runner's own functions (hello, claim, finish, beat, reconcile, its settings, and which
+jobs were cancelled). Each of its writes is held to the key's runner; its two reads answer for any runner name or job id
+(slot counts, cancelled ids). **Whoever has it is that runner:** they can publish its recipes, take the jobs queued for
+them and report any result, a false pass included, with a summary that reaches the requester marked as job output.
+`cb job log` fetches a runner's log address only when it is a Tailscale one.
+
+A supervisor key calls only what `cb supervise` calls: its lease, the board's clock, the squads, sessions and state of
+projects, the job list, its log, marking a seat closing, moving a seat to its squad's backup, and messaging a session.
+It writes only as `supervisor`; in marking and moving, the name it gives is the seat acted on, on any machine.
+**Whoever has it can interrupt any project's squad:** mark seats closing, move one to its backup where the owner turned
+that on (the SQL's own checks still apply), hold the lease so no other supervisor starts, write supervisor log events and
+message any session as `supervisor`. Seats never need it: issue it only for the machine the supervisor runs on. Any
+process of the same user on that machine can read the key file, a seat there included.
+
 ## Security, in one place
 
 - Passwords: bcrypt (pgcrypto, cost 10), at least 8 characters. The cookie `cb_user` is HttpOnly, SameSite=Lax, and
   Secure when the proxy says `X-Forwarded-Proto: https`. 5 wrong passwords for one name from one address lock that
   pair for 2 minutes (the address is the last X-Forwarded-For hop, the one the proxy adds; `cf-connecting-ip` only
-  with `CB_BEHIND_CLOUDFLARE=1`, since a client reaching nginx directly could send it).
+  with `CB_BEHIND_CLOUDFLARE=1`, since a client reaching nginx directly could send it). A proxy told to take the
+  client address from a header the client sends breaks this: [check it](maintain.md#cut-over-workers-off-the-database-3222-s7).
+- An expired password (set so at the [cut-over](maintain.md#cut-over-workers-off-the-database-3222-s7)) opens only the
+  change to a new one: `cb.sign_in_user` answers nobody for it, so any new path is shut unless it asks otherwise.
+- Setting a password ends every browser signed in as that person (`cb.user_password`); whoever changes their own gets a
+  new session. A sign-in made with an old password never comes through the change.
 - CSRF: a POST whose `Origin` is not the board's own `Host` is refused. The proxy must pass `Host` through unchanged.
+- **A board key (a worker key) is never logged, printed, copied or put in an error.** `cb.key_issue` returns it once,
+  to the owner. Under `/w` only that key signs a request in: no cookie, link or local trust does, and no CSRF check
+  applies, since a browser never sends the key by itself. A call runs for 30 s at most. The board logs one line per
+  request: key id, function, status, time, and for a 5xx the error's code; never an argument, a result or an error's
+  text. A revoked key is refused from its next request; a stream it already has open ends at its next check, up to
+  25 s later.
+- **What the worker API lets anyone take** (each refusal is a 429 with `Retry-After`, which `cb` sends again; all of it
+  is counted in the server's memory, so a restart forgets it):
+  - *A stranger:* 20 failed sign-ins a minute from one address (the one the password lock counts), after which keys not
+    seen to work are not even looked up from it. Such keys are looked up four at a time in all, so strangers never hold
+    the database pool. A key that has worked since the server started is unaffected. Behind a shared address (a
+    Cloudflare edge with `CB_BEHIND_CLOUDFLARE=0`), a flood can keep a worker's first sign-in after a restart waiting.
+  - *One key, a leaked one included:* 1200 requests a minute (`CB_API_RATE`), 8 calls in flight, 64 open event streams,
+    and 2 bodies over 1 MB at once. All keys together: 64 calls, 512 streams, 4 large bodies.
+  - *A request:* 1 MB at most (16 MB for a question with pictures, which is about 11 MB of picture files; over the
+    database a question takes 6 of 5 MB), and its body must arrive within 60 s.
 - Sign-ins (`cb.sign_ins`) are stored as SHA-256 hashes: each password sign-in gets its own cookie value (90 days),
   and a member's link is shown once, to the admin who makes it. An admin's cookie is never shown anywhere. Reading the
   database or a backup gives nothing that signs in. It does not stop a holder of the database password, who can still

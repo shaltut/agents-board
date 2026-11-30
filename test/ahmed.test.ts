@@ -3,7 +3,8 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import postgres from 'postgres';
-import { freshDb, TEST_URL } from './helpers.ts';
+import { TEST_URL } from './helpers.ts';
+import { freshDb, runCb as cb } from './cb-run.ts';
 import { lineAuthor } from '../web/src/lib/format.ts';
 
 const clients: any[] = [];
@@ -13,13 +14,6 @@ async function db() { const s = await freshDb(); clients.push(s); return s; }
 function session() { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; }
 
 const ONLY = /only Ahmed's dashboard can act as ahmed: sessions use their own name/;
-
-function cb(args: string[], env: Record<string, string> = {}) {
-  const r = spawnSync('node', ['cli/cb.ts', ...args], {
-    encoding: 'utf8', env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', ...env },
-  });
-  return { code: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
-}
 
 test('a session connection cannot act as ahmed, in any spelling; the dashboard can', async () => {
   const web = await db();

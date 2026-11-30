@@ -40,7 +40,8 @@ export function parseClaudeInput(raw) {
   const name = p.tool_name;
   if (name === undefined || SHELL_TOOLS.has(name)) {
     if (typeof input.command !== 'string') return unreadable(`tool_input.command is ${input.command === undefined ? 'missing' : 'not a string'}`);
-    return { ok: true, tool: 'shell', command: input.command, ...(typeof p.cwd === 'string' && p.cwd ? { cwd: p.cwd } : {}) };
+    // shell: which language the line is in, which decides how a backtick reads (#4914)
+    return { ok: true, tool: 'shell', command: input.command, ...(name ? { shell: name === 'PowerShell' ? 'powershell' : 'bash' } : {}), ...(typeof p.cwd === 'string' && p.cwd ? { cwd: p.cwd } : {}) };
   }
   if (EDIT_TOOLS.has(name)) return { ok: true, tool: 'edit' };
   if (name === 'AskUserQuestion') return { ok: true, tool: 'ask' };
@@ -59,7 +60,7 @@ export function runClaudeShim(raw, env = process.env) {
     const role = String(env.CB_ROLE ?? '').trim();
     const protectedBranches = String(env.CB_PROTECTED_BRANCHES ?? '').split(',').map((s) => s.trim()).filter(Boolean);
     // #4669: a shell script the command runs is read from the hook's cwd and judged too; ssh to this machine's own name counts
-    const v = core.evaluate({ tool: p.tool, command: p.command, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1',
+    const v = core.evaluate({ tool: p.tool, command: p.command, shell: p.shell, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1',
       readScript: readerFor(p.cwd ?? process.cwd()), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';

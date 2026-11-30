@@ -14,7 +14,7 @@ import { ADAPTERS, AGENT_KINDS, isAgentKind, type AgentKind } from './agents/ind
 const BEGIN = '<!-- cb:user-rules begin';
 const END = '<!-- cb:user-rules end -->';
 const BEGIN_LINE = `${BEGIN}: a copy of the Claude Code user rules. Edit ~/.claude/CLAUDE.md, then run: node cli/agent-context.ts user -->`;
-const USAGE = 'usage: node cli/agent-context.ts repo [--check] | node cli/agent-context.ts user [--check] [--agents codex,agy,opencode]';
+const USAGE = 'usage: node cli/agent-context.ts repo [--check] | node cli/agent-context.ts user [--check] [--agents codex,agy,opencode,pi]';
 
 const unix = (s: string) => s.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 const textOf = (file: string) => (existsSync(file) ? readFileSync(file, 'utf8') : null);
