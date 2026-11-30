@@ -1575,7 +1575,7 @@ const KEYS_FROM_BOARD = /(?:^|[\s"'=<])(?:\.[\\/]+)?(?:keys[\\/*]|k(?:ey?)?[*?]|
 const KEYS_STEP = /\s["']?(?:\.[\\/]+)?keys[\\/]*["']?\s*$/i;
 const MOVES = /^[\s({]*(?:cd|chdir|pushd|sl|set-location|push-location)(?![\w.-])/i;
 // a read that goes down into folders. In each flag class the letter that counts is left out before it, so one reading only
-const ALWAYS_DOWN = /(?<![\w.$\\/-])(?:rg|tar|zip|7z|rsync)(?![\w.\\/-])|(?<![\w-])-recurse(?![\w-])/i;
+const ALWAYS_DOWN = /(?<![\w.$\\/-])(?:rg|tar|zip|7z|rsync|compress-archive)(?![\w.\\/-])|(?<![\w-])-recurse(?![\w-])/i;
 const DOWN_WITH_R = /(?<![\w.$\\/-])(?:[ef]?grep|diff|cp|scp)(?![\w.\\/-])/i;
 const DOWN_WITH_A = /(?<![\w.$\\/-])(?:cp|scp)(?![\w.\\/-])/i;
 const R_FLAG = /\s(?:-[a-qs-z]*r[a-z]*|--recursive)(?=\s|$)/i;
@@ -1602,7 +1602,7 @@ const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail
   'fgrep', 'rg', 'ag', 'ack', 'findstr', 'select-string', 'sls', 'awk', 'gawk', 'sed', 'cut', 'sort', 'uniq', 'paste', 'strings',
   'xxd', 'od', 'hexdump', 'base64', 'diff', 'cp', 'copy', 'copy-item', 'cpi', 'scp', 'rsync', 'curl', 'wget', 'nc', 'tar', 'zip',
   '7z', 'jq', 'yq', 'source', 'readallbytes', 'readalltext', 'readalllines', 'show', 'xargs', 'openssl', 'ssh-add', 'import-csv',
-  'ipcsv', 'tee'];
+  'ipcsv', 'tee', 'compress-archive'];
 // a reader word (not $type, not part of a path), a dot-source (. ./.env), or an input redirect (< .env, $(<.env))
 // #5120: .exe is part of the name, and a program path (/usr/bin/cat, C:\Git\usr\bin\cat.exe) may stand before it; the path
 // is taken only from the start of a word, in one pass, so a long word of slashes stays linear
@@ -1645,10 +1645,14 @@ function quotedSegments(text, escape = '\\') {
   if (from < text.length) out.push(text.slice(from));
   return out;
 }
+const LOOP_HEAD = /^[\s({]*(?:for|foreach)(?![\w.-])/i;
 // #3222 S6: a read or a change (#4930) of a worker key, by name or from where an earlier move put the shell
 function keyRead(segments) {
-  let where = null;
+  let where = null, looped = false;
   for (const seg of segments) {
+    // #4921: a loop over the keys, and a later read of a name it fills in
+    if (looped && seg.includes('$') && (SECRET_READER.test(seg) || KEY_CHANGER.test(seg))) return true;
+    looped ||= LOOP_HEAD.test(seg) && KEY_DIR.test(seg);
     if (MOVES.test(seg)) {
       where = KEY_DIR.test(seg) ? 'keys' : BOARD_MOVE.test(seg) ? 'board' : where === 'board' && KEYS_STEP.test(seg) ? 'keys' : null;
       // a substitution in the move's own words runs first, and may read
@@ -1686,7 +1690,13 @@ const XARGS = /(?<![\w.$\\/-])xargs(?![\w.-])/i;
 // a loop reads the names it is given
 const TAKES = /^\s*(?:&\s*)?(?:get-content|gc|cat|type|select-string|sls|copy-item|cpi|copy|cp|move-item|mi|move|mv|get-filehash|import-csv|compress-archive)(?![\w.-])/i;
 const LOOPS = /^[\s({]*(?:(?:while|until|foreach-object|foreach|parallel)(?![\w.-])|%(?=[\s{]))/i;
-function pipedOn(text) {
+// xargs that runs a reader or a changer on the names it is handed
+const xargsReads = (stage) => {
+  if (!XARGS.test(stage)) return false;
+  const run = stage.replace(XARGS, ' ');
+  return SECRET_READER.test(run) || KEY_CHANGER.test(run);
+};
+function pipedOn(text, names = namesPiDir) {
   let loopSeen = false;
   let at = 0;
   for (const statement of text.split(/(;|&&|\|\||\n)/)) {
@@ -1694,7 +1704,7 @@ function pipedOn(text) {
     let stageAt = at;
     for (const stage of statement.split('|')) {
       if (named) {
-        if (TAKES.test(stage)) return true;
+        if (TAKES.test(stage) || xargsReads(stage)) return true;
         // the loop's body stands after it, past the ; that ends this statement: judged once, from the first such loop
         if (!loopSeen && LOOPS.test(stage)) {
           loopSeen = true;
@@ -1702,7 +1712,7 @@ function pipedOn(text) {
           if (SECRET_READER.test(rest) || KEY_CHANGER.test(rest)) return true;
         }
       }
-      named ||= namesPiDir(stage);
+      named ||= names(stage);
       stageAt += stage.length + 1;
     }
     at += statement.length;
@@ -1818,7 +1828,18 @@ function passwordRead(stripped, shell) {
   // and after clean: the quoted cuts need it before, and the "" pairs clean takes out count against the pid's length
   const plain = (t) => t.replace(PROC_ENVIRONS, '/proc/0/environ');
   const readsEnviron = (seg) => PROC_ENVIRON.test(seg) && SECRET_READER.test(seg);
-  return [plain(text).match(SEGMENTS) ?? [], ...cutsOf(plain(stripped), shell)].some((cut) => cut.some(readsEnviron));
+  return [plain(text).match(SEGMENTS) ?? [], ...cutsOf(plain(stripped), shell)].some((cut) => cut.some(readsEnviron) || environFromThere(cut));
+}
+// #4921: environ read by a relative name after moving into /proc or a process's folder
+const PROC_FOLDER = new RegExp(String.raw`(?<![\w.-])\/proc(?:[\\/]+${PID})?(?:[\\/]+task[\\/]+${PID})?[\\/]*["']?(?=[\s;&|)<>]|$)`, 'i');
+const ENVIRON_HERE = /(?:^|[\s=<"'])(?:\.[\\/]+)?(?:[\w$*{}]{1,40}[\\/]+)?environ(?![\w.-])/i;
+function environFromThere(segments) {
+  let there = false;
+  for (const seg of segments) {
+    if (MOVES.test(seg)) there = PROC_FOLDER.test(seg);
+    else if (there && ENVIRON_HERE.test(seg) && SECRET_READER.test(seg)) return true;
+  }
+  return false;
 }
 // cheap first: a text with none of these asks for neither
 const PASSWORD_HINT = /opencode|passw|environ|(?<![\w.$\\/-])ps\s/i;
@@ -1831,12 +1852,16 @@ export function secretPath(path, listing = false) {
 // text is judged too. #4589: the joined text is judged as well as the raw lines (rawAndJoined, as for the fence, #4587):
 // cat \<newline>.env split the reader from the name, and .e\<newline>nv hid the name from the cheap test.
 // (called through, not built here: rawAndJoined is defined further down)
-function secretRead(raw, shell) { return rawAndJoined(workerKeyOne)(raw) ?? rawAndJoined(piFolderOne)(raw) ?? rawAndJoined((c) => secretReadOne(c, shell))(raw); }
+function secretRead(raw, shell) {
+  return rawAndJoined(workerKeyOne)(raw) ?? rawAndJoined(piFolderOne)(raw) ?? rawAndJoined((c) => secretReadOne(c, shell))(raw)
+    ?? rawAndJoined(claudeListedOne)(raw) ?? rawAndJoined(codeSecretOne)(raw);
+}
 // #3222 S6, with the same message stripping; both cuts, never one instead of the other
+const namesKeys = (stage) => KEY_DIR.test(stage);
 function workerKeyOne(command) {
   if (!/\.claude-board|CB_KEY_DIR/i.test(dequote(command))) return null;
   const text = dequote(command.includes('`') ? command : stripMessages(command)).replace(EXCLUDE, ' ');
-  return keyRead(text.match(SEGMENTS) ?? []) || keyRead(quotedSegments(text)) || fedKeyCode(text) ? WORKER_KEY : null;
+  return keyRead(text.match(SEGMENTS) ?? []) || keyRead(quotedSegments(text)) || fedKeyCode(text) || pipedOn(text, namesKeys) ? WORKER_KEY : null;
 }
 function secretReadOne(command, shell) {
   const named = SECRET_NAME.test(command) || SECRET_NAME.test(dequote(command));
@@ -1845,8 +1870,17 @@ function secretReadOne(command, shell) {
   const stripped = command.includes('`') ? command : stripMessages(command);
   if (asks && passwordRead(stripped, shell)) return SERVER_PASSWORD;
   if (!named) return null;
-  const reads = (seg) => !TEMPLATE_COPY.test(seg) && SECRET_NAME.test(seg) && SECRET_READER.test(seg);
+  const reads = (seg) => !TEMPLATE_COPY.test(seg) && SECRET_NAME.test(seg) && (SECRET_READER.test(seg) || filtersSecret(seg));
   return cutsOf(stripped, shell).some((cut) => cut.some(reads)) ? SECRET : null;
+}
+// #4921: perl and ruby with -n or -p read the files named after their code
+const FILTER_RUNNER = /(?<![\w.$-])(?:perl|ruby)[\d.]{0,12}(?:\.exe)?(?=[ \t])/;
+const FILTER_FLAG = /[ \t]-[0acFilnpswWX]{0,8}[np][0-9acFilnpsweEW]{0,8}(?![\w-])/;
+// the code an interpreter's flag takes, so that what is left holds only what the script is handed
+const INLINE_CODE = /([ \t](?:-[a-zA-Z0-9]{0,8}[ceEp]|eval)[ \t]*)(?:'[^']*'|"(?:\\.|[^"\\])*")/g;
+function filtersSecret(seg) {
+  const at = FILTER_RUNNER.exec(seg);
+  return !!at && FILTER_FLAG.test(seg.slice(at.index)) && SECRET_NAME.test(seg.replace(INLINE_CODE, '$1'));
 }
 
 // The fence (#4345). A squad seat runs under bypassPermissions, so the guard's hook entry in ~/.claude/settings*.json
@@ -1909,6 +1943,119 @@ const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFIL
 const PI_GLOBBED = new RegExp(HOME + String.raw`\.(?:[?*]|\[[^\]\s\\/]{1,8}\])[\w*?[\]-]{0,16}[\\/]+agent(?![\w-])`, 'i');
 // ~/.config/opencode whole (#5004): TUI plugin files, custom tools and the CLI config all run or load code
 const HOME_AGENT_FENCE = new RegExp(HOME + String.raw`(?:(?:\.gemini\.*|gemini~\d)(?:[\\/]+[^\s"';&|)>]*)?|\.config\.*[\\/]+opencode\.*(?:[\\/]+[^\s"';&|)>]*)?)` + FENCE_END, 'i');
+// #4921: an inline script reads a file by a call of its own, which no reader word names. A further reading judges each
+// statement of the script (marked as #5086 marks them): a secret file's name in quotes among a reading call's arguments
+// or in the receiver of a reading method, or in a name an earlier statement set to one. A name outside quotes is a
+// property (row.key), one beside the call is data ('.env' in open('.gitignore').read()), and a write-only open reads
+// nothing. Each call looks at a capped stretch, which keeps the pass linear
+const SCRIPT_READ = /(?<!\w)(?:open(?:Sync)?|readFile(?:Sync)?|readTextFile(?:Sync)?|createReadStream|openAsBlob|copyfile|copy2|copytree|copy|copyFile(?:Sync)?|cp(?:Sync)?|move|require|(?:File|IO)\.(?:read|readlines|binread|foreach|new)|Bun\.file|FileInput|fileinput\.input|getlines?|read_text|read_bytes)(?!\w)/g;
+const COPIES = /^(?:copy|cp|move)/;
+const NO_PARENS = /^[ \t]+(?:(?:my|local)[ \t]+)?(?:[$*]?\w+[ \t]*,|\\?[\x22\x27])/;
+const WRITE_ONLY = /[(,][ \t]*(?:mode[ \t]*=[ \t]*|flags?[ \t]*:[ \t]*)?\\?[\x22\x27](?:(?:[wax][bt]?|[bt][wax]|>>?)\\?[\x22\x27]|>)/;
+const LITERAL = /\\?([\x22\x27\x60])((?:(?!\\?\1)[^\n])*)\\?\1/g;
+const SCRIPT_ARGS = 300, SCRIPT_NAMES = 16;
+const ARGV = /(?<!\w)(?:argv|ARGV)(?!\w)/;
+const ENV_FILE = /--env-file(?:-if-exists)?(?:=|[ \t]+)[^\s;&|]*/g;
+// the call's arguments from its (, to its ) or the cap; first: to the first comma of its own
+function argumentsAt(code, at, first) {
+  let depth = 0, quote = '', i = at;
+  const end = Math.min(code.length, at + SCRIPT_ARGS);
+  for (; i < end; i++) {
+    const c = code[i];
+    if (quote) { if (c === quote) quote = ''; }
+    else if (c === '"' || c === "'" || c === '\x60') quote = c;
+    else if (c === '(' || c === '[' || c === '{') depth++;
+    else if ((c === ')' || c === ']' || c === '}') && --depth <= 0) break;
+    else if (first && c === ',' && depth === 1) break;
+  }
+  // #4921 review: the cap ended it, so the rest of the call was not read
+  return { text: code.slice(at, i + 1), cut: i >= end && end < code.length };
+}
+// what a method is called on: names, dots and whole bracket pairs back from its dot
+function receiverAt(code, dot) {
+  let depth = 0, i = dot - 1;
+  const stop = Math.max(0, dot - SCRIPT_ARGS);
+  for (; i >= stop; i--) {
+    const c = code[i];
+    if (c === ')' || c === ']') depth++;
+    else if (c === '(' || c === '[') { if (!depth) break; depth--; }
+    else if (!depth && !/[\w.$]/.test(c)) break;
+  }
+  return { text: code.slice(i + 1, dot), cut: i < stop && stop > 0 };
+}
+// the rule a text's quoted names fall under, each alone and put together as a path join does
+function quotedSecret(text) {
+  const parts = Array.from(text.matchAll(LITERAL), (m) => m[2]);
+  if (!parts.length) return null;
+  const paths = [...parts, parts.join('/')];
+  if (paths.some((p) => KEY_DIR.test(` ${p}`))) return WORKER_KEY;
+  if (paths.some((p) => piPrivate(p))) return PI_PRIVATE;
+  if (paths.some((p) => PROC_ENVIRON.test(p)) || (parts.some((p) => /^\/proc(?![\w.-])/.test(p)) && parts.some((p) => /(?<![\w.-])environ$/.test(p)))) return SERVER_PASSWORD;
+  return paths.some((p) => SECRET_NAME.test(` ${p}`)) ? SECRET : null;
+}
+// a plain string of the code: a call written inside one is text the script handles, as an edit of a test file is
+const STRING = /\\?([\x22\x27])((?:(?!\\?\1)[^\n])*)\\?\1/g;
+// what each reading call of a statement is handed: [its receiver or null, its arguments]
+function* readsIn(statement) {
+  const strings = statement.matchAll(STRING);
+  let text = strings.next().value;
+  for (const m of statement.matchAll(SCRIPT_READ)) {
+    while (text && text.index + text[0].length <= m.index) text = strings.next().value;
+    if (text && text.index < m.index) continue;
+    const name = m[0], after = m.index + name.length;
+    const method = statement[m.index - 1] === '.';
+    const paren = /^[ \t]*\(/.exec(statement.slice(after, after + 8));
+    const found = paren ? argumentsAt(statement, after + paren[0].length - 1, COPIES.test(name))
+      : /^(?:open|File\.|IO\.)/.test(name) && NO_PARENS.test(statement.slice(after, after + 80)) ? { text: statement.slice(after, after + SCRIPT_ARGS), cut: statement.length > after + SCRIPT_ARGS } : null;
+    if (found === null || (name.startsWith('open') && WRITE_ONLY.test(found.text))) continue;
+    const receiver = method && /^(?:open$|read_)/.test(name) ? receiverAt(statement, m.index - 1) : null;
+    yield [receiver?.text ?? null, found.text, found.cut || !!receiver?.cut];
+  }
+}
+function codeSecretOne(command) {
+  // an escaped quote (\".env\") ends a name as a plain one does
+  if (!SECRET_NAME.test(command.replace(/\\(?=[\x22\x27])/g, ' ')) && !/claude-board|CB_KEY_DIR|environ|\.aws|\.kube|\.docker|\.pi/i.test(command)) return null;
+  const marked = codeMarked(command.includes('\x60') ? command : stripMessages(command));
+  if (!marked) return null;
+  let held = null, argv = false;
+  const names = new Set();
+  for (const statement of marked.split('\n')) {
+    if (!statement.startsWith(CODE_MARK)) continue;
+    let cutName = null, cutKept = null; // the secret rule the whole statement names, or a held name it uses: each looked for once, and only past a cap
+    for (const [receiver, args, cut] of readsIn(statement)) {
+      const why = quotedSecret(args) ?? (receiver && quotedSecret(receiver));
+      if (why) return why;
+      // past the stretch read, a secret name may lie unread: one anywhere in the statement refuses
+      if (cut) {
+        if ((cutName ??= quotedSecret(statement) ?? false)) return cutName;
+        // and a name an earlier statement set to a secret file, anywhere in this one
+        cutKept ??= (held && held.pattern.exec(statement.replace(LITERAL, ' '))) || false;
+        if (cutKept) return held.why.get(cutKept[0]);
+      }
+      const bare = `${receiver ?? ''} ${args}`;
+      argv ||= ARGV.test(bare);
+      const kept = held?.pattern.exec(bare.replace(LITERAL, ' '));
+      if (kept) return held.why.get(kept[0]);
+    }
+    const set = KEPT_PATH.exec(statement);
+    const why = set && quotedSecret(statement);
+    if (why && names.size >= SCRIPT_NAMES && !names.has(set[1])) return SECRET; // one more name than are held
+    if (why && !names.has(set[1])) {
+      names.add(set[1]);
+      held = { pattern: new RegExp(String.raw`(?<![\w.])(?:${[...names].join('|')})(?!\w)`), why: new Map([...(held?.why ?? []), [set[1], why]]) };
+    }
+  }
+  // a path the script is handed stands outside its code, in the command that starts the interpreter
+  const handed = (seg) => CODE_RUNNER.test(seg) && SECRET_NAME.test(seg);
+  return argv && (command.replace(ENV_FILE, ' ').replace(INLINE_CODE, '$1').match(SEGMENTS) ?? []).some(handed) ? SECRET : null;
+}
+// #4921: Claude's credentials go along when its folder under a home is listed with the hidden files and the list is piped
+// to a reader (a find of that folder is refused already, as a read of a folder above a protected one)
+const CLAUDE_HOME = new RegExp(String.raw`(?:~|\$\{?(?:env:)?(?:HOME|USERPROFILE)\}?|%USERPROFILE%|[\\/](?:Users|home)[\\/]+[^\\/\s"';&|)>]+|[\\/]root)["']?[\\/]+\.claude[\\/]*["']?(?=[\s;&|)<>]|$)`, 'i');
+const LISTS_HIDDEN = /^[\s({]*(?:ls|gci|get-childitem|dir)(?![\w.-])(?=[^|]*[ \t](?:-[1CcdFfghiklnoqrRSstuUx]*[aA][1aAcCdFfghiklnoqrRSstuUx]*|-force|--all|--almost-all)(?![\w-]))/i;
+const listsClaudeHome = (stage) => LISTS_HIDDEN.test(stage) && CLAUDE_HOME.test(stage);
+const claudeListedOne = (command) => (/\.claude/i.test(command) && pipedOn(dequote(command.includes('\x60') ? command : stripMessages(command)), listsClaudeHome) ? SECRET : null);
+
 // #5058: OpenCode's machine-wide folder, which every 2.x server reads and watches, plugins included, whatever the seat's
 // own settings say: %ProgramData%\opencode (C:\ProgramData lets any user create it), /etc/opencode and
 // /Library/Application Support/opencode (the program's own config discovery; cli/agents/opencode2.ts names the same).
@@ -3773,7 +3920,16 @@ const fold = (t) => {
 // stream, .codex::$INDEX_ALLOCATION or .codex:$I30:$INDEX_ALLOCATION the folder), and a shell that expands $DATA to
 // nothing leaves hooks.json:: behind
 const noStream = (t) => t.replace(/:(?:\$I30)?:(?:\$(?:DATA|INDEX_ALLOCATION))?(?=[\\/\s"';&|)>]|$)/gi, '');
-const forms = (t) => { const u = unhide(t), n = noStream(t); return [t, u, fold(t), fold(u), n, fold(n), noStream(fold(u))]; };
+// #5166: and with its quote marks gone, as the shell reads a word whose quote pair ends inside it (".cl"aude is .claude)
+// (a $ before a quote is bash's locale or ANSI-C quoting and goes with it; a backtick is PowerShell's escape, which drops from a name)
+const noEscapes = (t) => t.replace(/\\(?=[a-z])/gi, ''); // (\a is a: "."\agents is .agents)
+const noQuotes = (t) => t.replace(/\$?["'`]/g, '');
+const forms = (t) => {
+  const u = unhide(t), n = noStream(t), q = noQuotes(t), e = noEscapes(q), out = [t, u, fold(t), fold(u), n, fold(n), noStream(fold(u))];
+  if (q !== t) out.push(q, fold(q), unhide(q), fold(unhide(q)));
+  if (e !== t) out.push(e, fold(e)); // (a backslash before a letter drops with or without a quote in the word)
+  return out;
+};
 const systemPath = (t) => forms(t).some((f) => SYSTEM_FENCE.test(f));
 const fencePath = (t) => forms(t).some((f) => XDG_VALUE.test(f) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
 // also: a relative name that is in the fence from where the shell is
@@ -3790,9 +3946,10 @@ function redirects(seg, anyTarget, also = null) {
 // Stripping only removes text, so a raw command naming neither a fence path nor the installer cannot name one stripped:
 // skip the second stripMessages (the costly step on big heredocs) for nearly every command.
 // #5112: .agents and opencode also with quotes or a backslash between their letters, which unhide takes out
-const HINT_GAP = String.raw`[\x22\x27\\]*`; // any number: linear, since a letter or a ~ follows every gap
+// ($ before a quote is bash's locale quoting and a backtick is PowerShell's escape: both sit inside a name too)
+const HINT_GAP = String.raw`[\x22\x27\\$\x60]*`; // any number: linear, since a letter or a ~ follows every gap
 const splitName = (name) => [...name].join(HINT_GAP);
-const RAW_HINT = new RegExp(String.raw`\.c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|gemini|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|tui\.json|programdata|progra~\d|allusersprofile|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d`, 'i');
+const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d`, 'i');
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
 // A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening

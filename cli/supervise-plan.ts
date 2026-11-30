@@ -1,6 +1,7 @@
 // The supervisor's pure planner: from the board's facts and herdr's, decide this tick's restores, starts, closes and notes.
 import { herdrName, launchFor, runsOn, seatSpec, wantList, type Launch, type Squad, type Want } from './squad-up.ts';
 import type { AgentKind } from './agents/index.ts';
+import { MAC_CAP } from './squad-limits.ts';
 
 export type Session = { actor: string; role: string; area: string | null; repo: string; machine: string | null; pane: string | null; live: boolean;
   holds: number; questions: number; jobs: number; asks: number; last_event: string | null; closing: boolean; last_restore: string | null;
@@ -53,7 +54,7 @@ export type Leaving = { session: string; why: 'busy' | 'down' | 'machine' | 'emp
 export type Restart = { launch: Launch; from: string; to: string };
 export type Refused = { session: string; to: string; why: string };
 export type TickPlan = { restore: Launch[]; start: Launch[]; close: string[]; notes: { what: 'down_again'; session: string }[]; leaving: Leaving[];
-  restart: Restart[]; refused: Refused[]; settled: string[] };
+  restart: Restart[]; refused: Refused[]; settled: string[]; capacity?: string };
 
 /** #4559 (Q3018): how long a seat of a project that gets no work is quiet before it is closed. */
 export const WIND_DOWN_AFTER = 10 * 60_000;
@@ -64,7 +65,7 @@ export const windDownQuiet = (s: Pick<Session, 'last_event'>, stateAt: string | 
 
 /** herdr agent_status values that mean ready for input; an unfocused pane stays `done` after its turn, never `idle`. */
 export const READY = new Set(['idle', 'done']);
-const MIN = 60_000, CLOSE_AFTER = 20 * MIN, RETRY_AFTER = 10 * MIN, RESTORE_EVERY = 30 * MIN, MAC = 'macbook', MAC_CAP = 8;
+const MIN = 60_000, CLOSE_AFTER = 20 * MIN, RETRY_AFTER = 10 * MIN, RESTORE_EVERY = 30 * MIN, MAC = 'macbook';
 const LEAVING_CLOSES = 2; // a bad squad save cannot drain a squad in one tick
 // #4332: a seat restarts on a changed setting only once it has been quiet 5 minutes: past the moment a seat that just
 // passed a card runs cb next and claims the next one, or a fresh one binds (last_event counts from its bind), yet well
@@ -156,7 +157,14 @@ export function planTick(i: TickInput): TickPlan {
   const safe = (n: string) => !by.get(n)?.refused_told && (i.safeToClose ? i.safeToClose[n] === true : READY.has(i.herdrStatus[herdrName(n)] ?? ''));
   let startsLeft = i.startsLeft, macRoom = MAC_CAP - i.macLive;
   const take = (n: string) => { startsLeft--; if (isMac(n)) macRoom--; };
-  const room = (n: string) => startsLeft > 0 && (!isMac(n) || macRoom > 0);
+  const room = (n: string) => {
+    if (startsLeft <= 0) return false;
+    if (isMac(n) && macRoom <= 0) {
+      plan.capacity = `Mac session cap is ${MAC_CAP} across all projects; waiting Mac seats cannot start or restore yet`;
+      return false;
+    }
+    return true;
+  };
   const wanted = wantList(project, squad).filter((w) => w.role !== 'lead');
   // #4559 slice 3 (Q3018): a project that gets no work only closes. Its squad's seats (this version's and earlier
   // ones'), never the lead, whom nothing would start again, or a hand-started session. A seat is closed once herdr shows
