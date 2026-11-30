@@ -38,3 +38,15 @@ test('a long run of escaped quotes is judged in time', () => {
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
   }
 });
+
+// PR 337 review: whatever follows the closing escaped quote after a blank
+test('the card form with any whitespace-led suffix is refused', () => {
+  const sfx = ['2>/dev/null', '|| true', '; echo done', '| head', '&& x', '> f', '>> f', '2>&1', '< /dev/null', '& wait'];
+  const wrong: string[] = [];
+  for (const n of ['.env', '.pgpass', 'id_ed25519', 'secrets/tls.key']) for (const s of sfx) for (const q of ['"', "'"]) {
+    const c = `bash -c "cat ${BS}${q}${n}${BS}${q}" ${s}`;
+    if (run('builder', c).allow) wrong.push(c);
+  }
+  assert.deepEqual(wrong.slice(0, 5), []);
+  assert.equal(run('builder', `bash -c "cat ${BS}".env.example${BS}"" 2>/dev/null`).allow, true);
+});
