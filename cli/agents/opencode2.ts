@@ -1,5 +1,5 @@
 // What a 2.x seat needs before anything is delivered to it, and the opencode2 adapter (#4817 slice 2). Pure: no database.
-import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { seatKey } from '../bridge.ts';
@@ -34,41 +34,76 @@ export function opencode2SeatConfigRoot(env: NodeJS.ProcessEnv, machine: string,
 
 export const MAX_OPENCODE2_RULE_BYTES = 256 * 1024;
 export type VettedRule = { name: string; realPath: string; content: Buffer };
+export type SkippedRule = { path: string; reason: string };
+export type RepoRulesOptions = {
+  maxBytes?: number;
+  hasGit?: (d: string) => boolean;
+  onSkip?: (skip: SkippedRule) => void;
+  /** Test hook invoked right after openSync(real) and before the post-open realpath + device/inode re-check. */
+  afterOpen?: (candidate: string, real: string) => void;
+};
 
-const existsViaLstat = (p: string) => { try { lstatSync(p); return true; } catch { return false; } };
+const lstatSafe = (p: string) => { try { return lstatSync(p); } catch { return null; } };
 function isInsideDir(rootReal: string, targetReal: string, win32 = process.platform === 'win32'): boolean {
   const norm = (p: string) => (win32 ? p.toLowerCase() : p);
   const rel = relative(norm(rootReal), norm(targetReal));
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel);
 }
-function readCappedFile(realPath: string, maxBytes: number): Buffer | null {
+function readVettedFile(
+  candidate: string, real: string, rootReal: string, maxBytes: number, win32: boolean,
+  afterOpen?: (candidate: string, real: string) => void,
+): { ok: true; content: Buffer } | { ok: false; reason: string } {
   let fd: number;
-  try { fd = openSync(realPath, 'r'); } catch { return null; }
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+  try { fd = openSync(real, flags); } catch (e) {
+    return { ok: false, reason: `cannot be opened (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` };
+  }
   try {
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size > maxBytes) return null;
-    const buf = Buffer.allocUnsafe(Math.min(st.size, maxBytes) + 1);
+    afterOpen?.(candidate, real);
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile()) return { ok: false, reason: 'not a regular file' };
+    if (st.nlink > 1n) return { ok: false, reason: `hard link (nlink=${st.nlink})` };
+    if (st.size > BigInt(maxBytes)) return { ok: false, reason: `over ${Math.round(maxBytes / 1024)} KB` };
+    // #5066: re-resolve and verify containment + device/inode identity against the open descriptor to stop TOCTOU swaps
+    let realAfter: string;
+    try { realAfter = realpathSync(candidate); } catch {
+      return { ok: false, reason: 'changed while opening (no longer resolves)' };
+    }
+    if (!isInsideDir(rootReal, realAfter, win32)) {
+      return { ok: false, reason: 'changed while opening (outside repo root)' };
+    }
+    let post: ReturnType<typeof lstatSync>;
+    try { post = lstatSync(realAfter, { bigint: true }); } catch {
+      return { ok: false, reason: 'changed while opening (cannot be checked)' };
+    }
+    if (!post.isFile() || post.nlink > 1n || post.dev !== st.dev || post.ino !== st.ino) {
+      return { ok: false, reason: 'changed while opening (device/inode mismatch)' };
+    }
+    const buf = Buffer.allocUnsafe(Math.min(Number(st.size), maxBytes) + 1);
     let total = 0;
     while (total <= maxBytes) {
       const n = readSync(fd, buf, total, buf.length - total, null);
       if (n === 0) break;
       total += n;
-      if (total > maxBytes) return null;
+      if (total > maxBytes) return { ok: false, reason: `over ${Math.round(maxBytes / 1024)} KB` };
       if (total === buf.length) {
         const probe = Buffer.allocUnsafe(1);
-        if (readSync(fd, probe, 0, 1, null) > 0) return null;
+        if (readSync(fd, probe, 0, 1, null) > 0) return { ok: false, reason: `over ${Math.round(maxBytes / 1024)} KB` };
         break;
       }
     }
-    return buf.subarray(0, total);
-  } catch { return null; }
-  finally { try { closeSync(fd); } catch {} }
+    return { ok: true, content: buf.subarray(0, total) };
+  } catch (e) {
+    return { ok: false, reason: `cannot be read (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})` };
+  } finally { try { closeSync(fd); } catch {} }
 }
 
 /** Repo-local instruction files (AGENTS.md preferred over CLAUDE.md per folder, from git root down to cwd) vetted for
- *  realpath containment inside the repo root and a 256 KB size cap, so realPrepareSeatConfig can copy the vetted bytes
- *  into the fenced per-seat folder (#4971: OPENCODE_DISABLE_PROJECT_CONFIG=1 disables project discovery). */
-export function opencode2RepoRules(cwd: string, maxBytes = MAX_OPENCODE2_RULE_BYTES, hasGit: (d: string) => boolean = (d) => existsSync(join(d, '.git'))): VettedRule[] {
+ *  realpath containment inside the repo root, single link count (nlink <= 1), post-open device/inode identity, and a
+ *  256 KB size cap, so realPrepareSeatConfig can copy the vetted bytes into the fenced per-seat folder (#4971, #5066). */
+export function opencode2RepoRules(cwd: string, opts: RepoRulesOptions = {}): VettedRule[] {
+  const maxBytes = opts.maxBytes ?? MAX_OPENCODE2_RULE_BYTES;
+  const hasGit = opts.hasGit ?? ((d: string) => existsSync(join(d, '.git')));
   const chain: string[] = [];
   let cur = resolve(cwd), foundGit = false;
   while (true) {
@@ -83,21 +118,26 @@ export function opencode2RepoRules(cwd: string, maxBytes = MAX_OPENCODE2_RULE_BY
   try { rootReal = realpathSync(dirs[0]!); } catch { return []; }
   const win32 = process.platform === 'win32';
   const seen = new Set<string>();
+  const skip = (path: string, reason: string) => { opts.onSkip?.({ path, reason }); return null; };
   const vet = (candidate: string): VettedRule | null => {
     let real: string;
-    try { real = realpathSync(candidate); } catch { return null; }
-    if (!isInsideDir(rootReal, real, win32)) return null;
+    try { real = realpathSync(candidate); } catch (e) {
+      return skip(candidate, `cannot be resolved (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
+    }
+    if (!isInsideDir(rootReal, real, win32)) return skip(candidate, 'outside repo root');
     const key = win32 ? real.toLowerCase() : real;
     if (seen.has(key)) return null;
-    const content = readCappedFile(real, maxBytes);
-    if (content === null) return null;
+    const res = readVettedFile(candidate, real, rootReal, maxBytes, win32, opts.afterOpen);
+    if (!res.ok) return skip(candidate, res.reason);
     seen.add(key);
-    return { name: basename(candidate), realPath: real, content };
+    return { name: basename(candidate), realPath: real, content: res.content };
   };
   const out: VettedRule[] = [];
   for (const d of dirs) {
     const agents = join(d, 'AGENTS.md'), claude = join(d, 'CLAUDE.md');
-    const picked = existsViaLstat(agents) ? vet(agents) : existsViaLstat(claude) ? vet(claude) : null;
+    const stA = lstatSafe(agents), stC = lstatSafe(claude);
+    // An AGENTS.md directory does not hide a valid CLAUDE.md (#5066)
+    const picked = stA && !stA.isDirectory() ? vet(agents) : stC && !stC.isDirectory() ? vet(claude) : null;
     if (picked) out.push(picked);
   }
   return out;
