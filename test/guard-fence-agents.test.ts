@@ -257,8 +257,21 @@ const CODE_WRITES = [
   // the shell's own $# and ${#x} inside its double quotes start no comment
   'python -c "n = ${#files[@]}; open(\'.codex/hooks.json\',\'w\')"',
   'python -c "n = $#; import os; os.remove(\'opencode.json\')"',
+  // third PR 302 review: what the reader takes for a comment but holds a quote stays, as it may be a string or a literal
+  "python3 - <<'EOF'\nopen(f'{'#'}' and '.claude/settings.json', 'w')\nEOF",
+  `node -e "if (1) /a\\//.test('a') || require('fs').writeFileSync('.claude/settings.json','x')"`,
+  "node - <<'JS'\nif (1) /a\\//.test('a') || require('fs').writeFileSync(\n  '.claude/settings.json','x')\nJS",
+  "node - <<'JS'\nif (1) /a\\//.test('a'); const p = '.claude/settings.json'\nrequire('fs').writeFileSync(p, 'x')\nJS",
+  // and a ) in such a comment still closes nothing opened before it
+  "python3 - <<'EOF'\nopen(  # ) isn't the end\n  '.claude/settings.json', 'w')\nEOF",
+  "node - <<'JS'\nrequire('fs').writeFileSync( // ) 'x'\n  '.claude/settings.json','x')\nJS",
+  "node - <<'JS'\nrequire('fs').writeFileSync( /* ) \"x\" ] */\n  '.claude/settings.json','x')\nJS",
+  "node - <<'JS'\n// the `settings file\nrequire('fs').writeFileSync(\n  `.claude/settings.json`,'x')\nJS",
 ];
 const CODE_FINE = [
+  // a comment with a quote and a bracket that runs on over two lines keeps later statements apart
+  "python3 - <<'EOF'\n# the file (it's the one\n# with settings)\nprint(open('.claude/settings.json').read())\nopen('/tmp/o', 'w').write('x')\nEOF",
+  "node - <<'JS'\n// the file (it's the one\n// with settings)\nconsole.log(require('fs').readFileSync('opencode.json', 'utf8'))\nrequire('fs').writeFileSync('/tmp/o', 'x')\nJS",
   // a docs edit that only puts the name into text, statement by statement
   "python3 - <<'EOF'\ns = open('docs.md').read()\ns = s.replace('old', 'see .claude/settings.json')\nopen('docs.md', 'w').write(s)\nEOF",
   "python3 - <<'EOF'\nnew = '.claude/settings.json'\ns = open('docs.md').read().replace('x', new)\nopen('docs.md', 'w').write(s)\nEOF",
@@ -365,6 +378,7 @@ test('#5086: long inline scripts are judged in time', () => {
     'python -c "' + ' '.repeat(100000) + kb('/ ') + ' .codex/x"', 'python -c "n = \'.codex/x\'; ' + kb('remove(') + '"',
     ...['\\"\\"\\"', '\\"\\"\\" \n', "\\'\\'\\'a"].map((s) => 'python -c "' + kb(s) + ' .codex/x"'),
     ...['//', '/*', '*/', '/ ', '#', ' #', 'typeof /', '(/*', 'os as ', 'open ,', ',  ', ',mode=', "open(,'", 'Path(', '__import__(', 'import os as o; ', '.replace('].flatMap((s) => ['node -e "' + kb(s) + ' .codex/x"', 'python -c "' + kb(s) + ' .codex/x"']),
+    ...["# ' ", '# " ', "// ' ", '/* \x60 */ ', "# '''\n", '// \x60\n', "/* ' */", "#'#'"].flatMap((s) => ['node -e "' + kb(s) + ' .codex/x"', 'python -c "' + kb(s) + ' .codex/x"', "node - <<'EOF'\n" + kb(s) + '\n.codex/x\nEOF']),
     'node -e "x' + ' '.repeat(100000) + kb('/ ') + ' .codex/x"', 'python -c "' + Array.from({ length: 4000 }, (_, i) => `import os as a${i}; `).join('') + kb('a1.replace(x) ') + ' .codex/x"',
     ...['a; ', 'opencode ','./opencode/x; ', '$(pwd) ', '"x" ', '\n'].map((s) => 'cd /c/ProgramData; python -c "' + kb(s) + '"'),
     ...["open('open(' ", "open(''","open('" + 'a'.repeat(78) + "' ", 'open(a(), ', '.open(', "open('open(" ].map((s) => 'python -c "p = 1\n' + kb(s) + ' .codex/x"')]) {

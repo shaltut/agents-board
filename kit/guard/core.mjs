@@ -3530,21 +3530,43 @@ function pastText(code, i, c, runner, unclosed) {
   unclosed[kind] = nl < 0 ? Infinity : nl;
   return i;
 }
+// a comment that holds a quote may be a string or a / / literal read wrong, so it stays in the statement: a # or a //
+// that starts a statement as text to its ; or the line's end, any other as the code it may be
+const QUOTE_HELD = /[\x22\x27\x60]/;
+const STATEMENT_END = /[;\n]/g;
+function startsStatement(code, i) {
+  let j = i - 1;
+  while (j >= 0 && (code[j] === ' ' || code[j] === '\t')) j--;
+  return j < 0 || '\n;{}'.includes(code[j]);
+}
 function codeStatements(code, runner) {
   const marks = new RegExp(CODE_MARKS), unclosed = {};
-  let depth = 0, out = `\n${CODE_MARK} `, done = 0;
+  // kept: how far such a comment read as code reaches, and floor the depth it began at: it closes nothing opened before it
+  let depth = 0, floor = 0, kept = 0, out = `\n${CODE_MARK} `, done = 0;
   const put = (from, to, text) => { out += code.slice(done, from) + text; done = to; };
   for (let m; (m = marks.exec(code));) {
     const c = m[0], i = m.index;
     if (c === '(' || c === '[') depth++;
-    else if (c === ')' || c === ']') { if (depth) depth--; }
+    else if (c === ')' || c === ']') { if (depth > (i < kept ? floor : 0)) depth--; }
     else if (c === ';' || c === '\n') put(i, i + 1, depth ? ' ' : `\n${CODE_MARK} `);
     else if (c === '&' || c === '|') put(i, i + 1, ' ');
     else {
-      const note = pastComment(code, i, c, runner, unclosed);
-      if (note > i) { put(i, note, ' '); marks.lastIndex = note; continue; }
+      const note = i < kept ? i : pastComment(code, i, c, runner, unclosed);
+      if (note > i) {
+        if (!QUOTE_HELD.test(code.slice(i, note))) { put(i, note, ' '); marks.lastIndex = note; continue; }
+        if (c === '#' || (code[i + 1] === '/' && startsStatement(code, i))) {
+          STATEMENT_END.lastIndex = i;
+          const end = STATEMENT_END.exec(code)?.index ?? code.length;
+          put(i, end, code.slice(i, end).replace(/[&|]/g, ' '));
+          marks.lastIndex = end;
+          continue;
+        }
+        kept = note;
+        floor = depth;
+      }
+      // a string that opens inside a kept comment and ends past it is no string
       const end = pastText(code, i, c, runner, unclosed);
-      if (end > i) { put(i, end, code.slice(i, end).replace(/[;&|\n]/g, ' ')); marks.lastIndex = end; }
+      if (end > i && (i >= kept || end <= kept)) { put(i, end, code.slice(i, end).replace(/[;&|\n]/g, ' ')); marks.lastIndex = end; }
     }
   }
   return out + code.slice(done);
