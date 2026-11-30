@@ -233,8 +233,43 @@ const CODE_WRITES = [
   // a triple quote written with escapes inside the shell's double quotes (the replay found it crashing the reader)
   `python -c "x = \\"\\"\\"a ( \\"\\"\\"; open('.codex/hooks.json','w')"`,
   `python -c "x = \\'\\'\\'a\\'\\'\\'; open('opencode.json','w')"`,
+  // second PR 302 review: a ) in a JS comment or a regex after a keyword closes nothing
+  "node - <<'JS'\nrequire('fs').writeFileSync( // )\n  '.claude/settings.json','x')\nJS",
+  "node - <<'JS'\nrequire('fs').writeFileSync( /* ) */\n  '.claude/settings.json','x')\nJS",
+  "node - <<'JS'\nrequire('fs').writeFileSync(typeof /\\)/ +\n  '.claude/settings.json', 'x')\nJS",
+  `node -e "class A { #n = 1 }; require('fs').writeFileSync('opencode.json','{}')"`,
+  `python -c "a = 10 // 3; open('opencode.json','w')"`,
+  `perl -e 'my @a; print $#a; unlink ".codex/hooks.json";'`,
+  // a writer call name and the path anywhere in one statement, however the call nests and whatever the receiver is
+  `python -c "import os; open(os.path.join(os.getcwd(), '.claude/settings.json'), 'w')"`,
+  "python3 - <<'EOF'\nopen(  # )\n  '.claude/settings.json', 'w')\nEOF",
+  `python -c "import os as o; o.remove('.claude/settings.json')"`,
+  `python -c "import os as o; o.replace('/tmp/x', '.claude/settings.json')"`,
+  `python -c "import os as o; p = 'opencode.json'; o.remove(p)"`,
+  `node -e "const fs=require('fs'); fs.openSync('.claude/settings.json','w')"`,
+  `node -e "const f = 'opencode.json'; require('fs').openSync(f, 'a')"`,
+  `node -e "let a = 1; require('fs').open('opencode.json', { flags: 'w' }, cb)"`,
+  `python -c "import os; os.open('.codex/hooks.json', os.O_WRONLY | os.O_CREAT)"`,
+  `perl -e 'my $x; open(F, ">", ".codex/hooks.json");'`,
+  `python -c "import io; io.open(str(Path(a(b('.codex')))), encoding='utf8', mode='r+')"`,
+  // Python's # needs no blank before it
+  "python3 - <<'EOF'\nopen(name#)\n  or '.claude/settings.json', 'w')\nEOF",
+  // the shell's own $# and ${#x} inside its double quotes start no comment
+  'python -c "n = ${#files[@]}; open(\'.codex/hooks.json\',\'w\')"',
+  'python -c "n = $#; import os; os.remove(\'opencode.json\')"',
 ];
 const CODE_FINE = [
+  // a docs edit that only puts the name into text, statement by statement
+  "python3 - <<'EOF'\ns = open('docs.md').read()\ns = s.replace('old', 'see .claude/settings.json')\nopen('docs.md', 'w').write(s)\nEOF",
+  "python3 - <<'EOF'\nnew = '.claude/settings.json'\ns = open('docs.md').read().replace('x', new)\nopen('docs.md', 'w').write(s)\nEOF",
+  // second PR 302 review: a comment names no path
+  "python3 - <<'EOF'\nimport os\nos.remove('build/x.tmp')  # not .claude/settings.json\nEOF",
+  "node - <<'JS'\nconst fs = require('fs')\nfs.writeFileSync('/tmp/o', '1') // see opencode.json\nJS",
+  "node - <<'JS'\nfs.rmSync('build/x') /* opencode.json */\nJS",
+  // text methods and an argument-free copy write nothing; floor division is no comment
+  "python3 - <<'EOF'\nx = open('.claude/settings.json').read().replace('a', 'b')\nprint(x)\nEOF",
+  "python3 - <<'EOF'\nimport json\nd = json.load(open('opencode.json')).copy()\nEOF",
+  "python3 - <<'EOF'\nhalf = 10 // 2; print(open('opencode.json', encoding='utf-8').read(), half)\nEOF",
   `python -c "x = 1; y = \\"\\"\\"doc\\"\\"\\"; open('/tmp/o','w'); print('.codex/hooks.json')"`,
   `python -c "y = \\"\\"\\"never closed; print('.codex/hooks.json')"`,
   `cd /c/ProgramData; python -c "import os; print(open('opencode/plugins/x.js').read())"`,
@@ -307,12 +342,12 @@ test('#5086: an inline script that writes a git config file is refused; reads st
 });
 
 test('#5086: no mix of quotes, comments and brackets in an inline script breaks the reader', () => {
-  const parts = ['"', "'", '\\"', "\\'", '\x60', '#', '//', '/', '(', ')', '[', ']', ';', '&', '|', '\n', ' ', '\\', '=', 'x', '.codex/x ', 'open(', 'w'];
+  const parts = ['"', "'", '\\"', "\\'", '\x60', '#', '//', '/', '/*', '*/', '(', ')', '[', ']', ';', '&', '|', '\n', ' ', '\\', '=', 'x', '.codex/x ', 'open(', 'w', 'typeof ', 'import os as o', ','];
   let seed = 7;
   const next = (n: number) => { seed = (seed * 48271) % 2147483647; return seed % n; };
   for (let i = 0; i < 20000; i++) {
     const code = Array.from({ length: 1 + next(24) }, () => parts[next(parts.length)]).join('');
-    for (const c of [`python -c "${code}" .codex/x .git/config`, `python3 - <<'EOF'\n${code}\nEOF\n# .codex/x .git/config`]) {
+    for (const c of [`python -c "${code}" .codex/x .git/config`, `python3 - <<'EOF'\n${code}\nEOF\n# .codex/x .git/config`, `node - <<'EOF'\n${code}\nEOF\n# .codex/x .git/config`]) {
       assert.doesNotMatch(String(evaluate({ tool: 'shell', command: c, role: 'builder' }).reason), /guard error/, JSON.stringify(c));
     }
   }
@@ -329,6 +364,8 @@ test('#5086: long inline scripts are judged in time', () => {
     ...["'", "'''x\n", '"\\\n', '/[\n', '(/'].map((s) => "python3 - <<'EOF'\n" + kb(s) + '\nopen(".git/config")\nEOF'),
     'python -c "' + ' '.repeat(100000) + kb('/ ') + ' .codex/x"', 'python -c "n = \'.codex/x\'; ' + kb('remove(') + '"',
     ...['\\"\\"\\"', '\\"\\"\\" \n', "\\'\\'\\'a"].map((s) => 'python -c "' + kb(s) + ' .codex/x"'),
+    ...['//', '/*', '*/', '/ ', '#', ' #', 'typeof /', '(/*', 'os as ', 'open ,', ',  ', ',mode=', "open(,'", 'Path(', '__import__(', 'import os as o; ', '.replace('].flatMap((s) => ['node -e "' + kb(s) + ' .codex/x"', 'python -c "' + kb(s) + ' .codex/x"']),
+    'node -e "x' + ' '.repeat(100000) + kb('/ ') + ' .codex/x"', 'python -c "' + Array.from({ length: 4000 }, (_, i) => `import os as a${i}; `).join('') + kb('a1.replace(x) ') + ' .codex/x"',
     ...['a; ', 'opencode ','./opencode/x; ', '$(pwd) ', '"x" ', '\n'].map((s) => 'cd /c/ProgramData; python -c "' + kb(s) + '"'),
     ...["open('open(' ", "open(''","open('" + 'a'.repeat(78) + "' ", 'open(a(), ', '.open(', "open('open(" ].map((s) => 'python -c "p = 1\n' + kb(s) + ' .codex/x"')]) {
     const t = process.hrtime.bigint();
