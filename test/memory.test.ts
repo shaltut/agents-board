@@ -11,12 +11,14 @@ async function db() { const s = await freshDb(); clients.push(s); return s; }
 /** A session's connection: anything but the dashboard's application_name. */
 function session() { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; }
 
-const add = async (sql: any, o: { project?: string; title: string; kind: string; body?: string; review?: string; machine?: string; actor?: string; propose?: boolean }) =>
+const add = async (sql: any, o: { project?: string; title: string; kind: string; body?: string; review?: string; machine?: string; tags?: string[]; actor?: string; propose?: boolean }) =>
   (await sql`select cb.mem_add(project => ${o.project ?? 'demo'}, title => ${o.title}, kind => ${o.kind}, body => ${o.body ?? ''},
-    review => ${o.review ?? null}, machine => ${o.machine ?? null}, actor => ${o.actor ?? 'W1@pc'}${o.propose ? sql`, propose => true` : sql``}) as m`)[0].m;
+    review => ${o.review ?? null}, machine => ${o.machine ?? null}, tags => ${sql.json(o.tags ?? [])},
+    actor => ${o.actor ?? 'W1@pc'}${o.propose ? sql`, propose => true` : sql``}) as m`)[0].m;
 const mem = async (sql: any, id: number) => (await sql`select * from cb.memories where id = ${id}`)[0];
-const pack = async (sql: any, project: string | null, machine: string | null = null) =>
-  (await sql`select cb.mem_pack(${project}, ${machine}) as p`)[0].p;
+const pack = async (sql: any, project: string | null, machine: string | null = null, context?: { area?: string; role?: string }) =>
+  (await sql`select cb.mem_pack(project => ${project}, machine => ${machine}
+    ${context ? sql`, area => ${context.area ?? null}, role => ${context.role ?? null}` : sql``}) as p`)[0].p;
 
 test('memory: a session fact is live as team with a review date; a session rule waits for Ahmed', async () => {
   const web = await db();
@@ -171,6 +173,82 @@ test('memory: the pack has Ahmed rules first, live facts, runbook titles; never 
   assert.ok(big.entries.reduce((n: number, e: any) => n + e.title.length, 0) <= 2000);
   assert.equal(big.total, 36);
 });
+
+test('memory relevance: iam and brief rank the bound area and role tags ahead of newer entries', async () => {
+  const web = await db();
+  const s = session();
+  await web`select cb.ensure_project('demo')`;
+  const area = await add(s, { title: 'Area guidance', kind: 'fact', tags: ['receipts'] });
+  const role = await add(s, { title: 'Role guidance', kind: 'fact', tags: ['builder'] });
+  const other = await add(s, { title: 'Other area guidance', kind: 'fact', tags: ['audit'] });
+  const plain = await add(s, { title: 'Newest plain guidance', kind: 'fact' });
+  const env = { CB_MACHINE: 'test', HERDR_PANE_ID: `p-memory-relevance-${process.pid}`, CB_ACTOR: '' };
+  const bound = cb(['iam', 'W5@test', 'demo', '--area', 'receipts', '--role', 'builder'], env);
+  assert.equal(bound.code, 0, bound.err);
+  assert.ok(bound.out.indexOf(`M${role.id} `) < bound.out.indexOf(`M${plain.id} `), 'iam promotes the matching role tag');
+  assert.ok(bound.out.indexOf(`M${area.id} `) < bound.out.indexOf(`M${plain.id} `), 'iam promotes the matching area tag');
+  const brief = cb(['brief', '--json'], env);
+  assert.equal(brief.code, 0, brief.err);
+  const expected = [role.id, area.id, plain.id, other.id];
+  assert.deepEqual(JSON.parse(brief.out).memory.entries.map((m: any) => m.id), expected, 'brief uses the stored binding, without repeating flags');
+  assert.deepEqual((await pack(s, 'demo', null, { area: ' RECEIPTS ', role: ' BUILDER ' })).entries.map((m: any) => m.id), expected, 'SQL normalizes the optional context');
+  assert.deepEqual((await pack(s, 'demo')).entries.map((m: any) => m.id), [plain.id, other.id, role.id, area.id], 'omitting context keeps the old order');
+
+  const rebound = cb(['iam', 'W5@test', 'demo', '--area', 'audit', '--role', 'reviewer'], env);
+  assert.equal(rebound.code, 0, rebound.err);
+  const next = cb(['brief', '--json'], env);
+  assert.equal(next.code, 0, next.err);
+  assert.equal(JSON.parse(next.out).memory.entries[0].id, other.id, 'a changed binding changes relevance');
+});
+
+test('memory relevance: matching tags do not outrank a higher kind or authority', async () => {
+  const web = await db();
+  const s = session();
+  await web`select cb.ensure_project('demo')`;
+  const tagged = await add(s, { title: 'Builder fact', kind: 'fact', tags: ['builder'] });
+  const plain = await add(s, { title: 'Newer team fact', kind: 'fact' });
+  const owned = await add(web, { title: 'Owner fact', kind: 'fact', actor: 'ahmed' });
+  const rule = await add(web, { title: 'General rule', kind: 'rule', actor: 'ahmed' });
+  assert.deepEqual((await pack(s, 'demo', null, { role: 'builder' })).entries.map((m: any) => m.id), [rule.id, owned.id, tagged.id, plain.id]);
+});
+
+test('memory relevance: global rules keep precedence over tagged project rules, including at the cap', async () => {
+  const web = await db();
+  await web`select cb.ensure_project('demo')`;
+  const global = await add(web, { project: 'global', title: 'Cross-project rule', kind: 'rule', actor: 'ahmed' });
+  const tagged = await add(web, { title: 'Builder project rule', kind: 'rule', tags: ['builder'], actor: 'ahmed' });
+  assert.deepEqual((await pack(web, 'demo', null, { role: 'builder' })).entries.map((m: any) => m.id), [global.id, tagged.id]);
+  for (let i = 0; i < 19; i++) await add(web, { project: 'global', title: `Global rule ${i}`, kind: 'rule', actor: 'ahmed' });
+  const p = await pack(web, 'demo', null, { role: 'builder' });
+  assert.equal(p.total, 21);
+  assert.equal(p.entries.length, 20);
+  assert.ok(p.entries.every((m: any) => m.project === null), 'matching project tags cannot displace global rules');
+});
+
+for (const match of ['area', 'role']) for (const budget of ['entries', 'characters']) {
+  test(`memory relevance: a matching ${match} rule survives the ${budget} cap`, async () => {
+    const web = await db();
+    await web`select cb.ensure_project('demo')`;
+    const tagged = await add(web, { title: 'Relevant rule', kind: 'rule', tags: [match === 'area' ? 'receipts' : 'builder'], actor: 'ahmed' });
+    for (let i = 0; i < 21; i++) await add(web, {
+      title: `General rule ${i} ` + (budget === 'characters' ? 'x'.repeat(180) : ''), kind: 'rule', actor: 'ahmed',
+    });
+    assert.ok(!(await pack(web, 'demo')).entries.some((m: any) => m.id === tagged.id), 'without context the oldest rule is cut');
+    const env = { CB_MACHINE: 'test', HERDR_PANE_ID: `p-memory-cap-${match}-${budget}-${process.pid}`, CB_ACTOR: '' };
+    const bound = cb(['iam', 'W5@test', 'demo', '--area', 'receipts', '--role', 'builder'], env);
+    assert.equal(bound.code, 0, bound.err);
+    assert.match(bound.out, new RegExp(`M${tagged.id} Relevant rule`), 'iam keeps the matching rule');
+    const brief = cb(['brief', '--json'], env);
+    assert.equal(brief.code, 0, brief.err);
+    const p = JSON.parse(brief.out).memory;
+    assert.equal(p.entries[0].id, tagged.id, 'brief keeps the matching rule first');
+    assert.equal(p.total, 22);
+    assert.ok(p.entries.length <= 20);
+    assert.ok(p.entries.reduce((n: number, m: any) => n + m.title.length, 0) <= 2000);
+    if (budget === 'entries') assert.equal(p.entries.length, 20);
+    else assert.ok(p.entries.length < 20, 'the character cap, rather than the entry cap, binds');
+  });
+}
 
 test('memory: find searches words, includes global, hides old unless asked; add reports near-duplicates', async () => {
   const web = await db();
