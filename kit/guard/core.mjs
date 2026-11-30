@@ -1808,6 +1808,8 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 // #5108: AGENTS.md and AGENTS.override.md in a .codex folder (~/.codex's are instructions every Codex seat on the
 // machine loads), and a repo's .opencode tool, agent, command and mode folders, singular or plural, as OpenCode scans
 // them: custom tools run code, the others are instructions and permissions
+// #5112: and every .agents/skills (Codex loads it from the working folder up to the repository root and from the home,
+// OpenCode too) with the .agents folder itself; its other folders, such as a repo's rules, are free
 // In a 2.x seat XDG_CONFIG_HOME is the board-made folder itself, which a seat never has to write, and a link planted in
 // it under any name reaches the installed guard two levels up (PR 275 reviews). So, as ~/.claude-board is, it is held
 // whole, whatever follows: any use of the value, read by its opening alone ($X, ${X...}, $env:X, ${env:X}, %X...% and
@@ -1816,7 +1818,7 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])(?:XDG_CONFIG_HOME|PI_CODING_AGENT_DIR)(?!\w)/i;
 const OPENCODE_FOLDER_AT = String.raw`(?:\$\{?(?:env:)?(?:APPDATA|PROGRAMDATA)\}?|%(?:APPDATA|PROGRAMDATA)%|AppData[\\/]+Roaming|ProgramData|Application Support|[\\/]etc)[\\/]+opencode\.*`;
 const OPENCODE_UI = String.raw`tui\.jsonc?\.*|(?:\.?opencode\.*|openco~\d)[\\/]+(?:cli|config)\.jsonc?\.*|` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]+[^\s"';&|)>]*)?`;
-const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|\.agents\.*[\\/]+hooks\.json\.*|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
+const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|(?:\.agents\.*|agents~\d)(?:[\\/]+(?:hooks\.json\.*|skills?\.*(?:[\\/]+[^\s"';&|)>]*)?)|[\\/]*)|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode|skill)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
 // #4551 (review 68-m3): bash's $USERPROFILE (Git Bash has it) and PowerShell's ${env:USERPROFILE} too
 const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%|[\\/](?:Users|home)[\\/]+[^\\/\s"';&|)>]+|[\\/]root)[\\/]+`;
 // #4964: a hidden-folder glob under a home folder that hides Pi's name (~/.?i, ~/.[p]i, ~/.*) with agent behind it
@@ -1989,7 +1991,7 @@ const renamesToOpencode = (seg, here) => {
 const IN_BOARD_DIR = /(?:^|[\\/~])\.claude-board\.*(?:[\\/]|$)/i;
 const IS_CLAUDE_DIR = /(?:^|[\\/~])(?:\.claude\.*|claude~\d)[\\/]*$/i;
 // or another agent's config folder: a .codex or .opencode folder, ~/.gemini, ~/.config/opencode
-const IS_AGENT_DIR = /(?:^|[\\/~])(?:\.codex\.*|codex~\d|\.opencode\.*|openco~\d|\.pi\.*|pi~\d)(?:[\\/]|$)/i;
+const IS_AGENT_DIR = /(?:^|[\\/~])(?:(?:\.codex\.*|codex~\d|\.opencode\.*|openco~\d|\.pi\.*|pi~\d)(?:[\\/]|$)|(?:\.agents\.*|agents~\d)(?:[\\/]*$|[\\/]+skills?\.*(?:[\\/]|$)))/i;
 const IS_HOME_AGENT_DIR = new RegExp(HOME + String.raw`(?:\.gemini\.*|gemini~\d|\.config\.*[\\/]+opencode\.*)(?:[\\/]|$)`, 'i');
 const IS_OPENCODE_DIR = new RegExp(String.raw`(?:^|[\\/\s=:(])` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]|$)|^[\\/]etc[\\/]+opencode\.*(?:[\\/]|$)`, 'i');
 // #4590: the cd's redirects go first (cd ~/.claude 2>/dev/null still enters the fence)
@@ -3582,7 +3584,10 @@ function redirects(seg, anyTarget, also = null) {
 }
 // Stripping only removes text, so a raw command naming neither a fence path nor the installer cannot name one stripped:
 // skip the second stripMessages (the costly step on big heredocs) for nearly every command.
-const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini|opencode|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|tui\.json|programdata|progra~\d|allusersprofile|all\\? users|\.["'\\]{0,4}p["'\\]{0,4}i|pi~\d/i;
+// #5112: .agents and opencode also with quotes or a backslash between their letters, which unhide takes out
+const HINT_GAP = String.raw`[\x22\x27\\]*`; // any number: linear, since a letter or a ~ follows every gap
+const splitName = (name) => [...name].join(HINT_GAP);
+const RAW_HINT = new RegExp(String.raw`\.c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|gemini|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|tui\.json|programdata|progra~\d|allusersprofile|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d`, 'i');
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
 // A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening

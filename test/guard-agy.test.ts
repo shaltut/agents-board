@@ -292,7 +292,8 @@ test('deny segments on Windows: trailing dots and spaces, and NTFS streams, are 
   assert.equal(checkEditPath({ args: { TargetFile: '.git./config' } }, input, 'linux'), null);
   assert.match(checkEditPath({ args: { TargetFile: '.agents:s/x' } }, input, 'win32') ?? '', /not allowed/);
   assert.equal(checkEditPath({ args: { TargetFile: 'src/file.txt:stream' } }, input, 'win32'), null);
-  if (process.platform === 'win32') for (const t of ['.agents /x', '.gemini:stream\\x', '.GIT::$INDEX_ALLOCATION\\config']) assert.match(edit({ TargetFile: t }).reason ?? '', /not allowed/, t);
+  if (process.platform === 'win32') for (const t of ['.git /x', '.gemini:stream\\x', '.GIT::$INDEX_ALLOCATION\\config']) assert.match(edit({ TargetFile: t }).reason ?? '', /not allowed/, t);
+  if (process.platform === 'win32') assert.match(edit({ TargetFile: '.agents /x' }).reason ?? '', /fence/); // core's fence holds the .agents folder (#5112)
 });
 
 test('an unknown CB_ROLE denies, shell and edit alike', () => {
