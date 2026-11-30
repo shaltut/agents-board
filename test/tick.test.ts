@@ -323,6 +323,70 @@ test('tick: board vs GitHub uses only the task\'s current links.pr, never PR num
   assert.doesNotMatch(r.out, /BOARD VS GITHUB/);
 });
 
+test('#5127: an intentional closed PR is quiet only on a done card with the matching pr_closed link', async () => {
+  const sql = await db();
+  const prs: Record<string, any> = {};
+  for (const [i, marker] of [URL + '20', URL + '21', 'true', null].entries()) {
+    const id = String(i + 1), pr = URL + (20 + i);
+    prs[20 + i] = { state: 'CLOSED', headRefOid: '1'.repeat(40), mergeable: 'UNKNOWN' };
+    await sql`select cb.task_add(project => 'demo', title => 'completed change', status => 'in_progress', actor => 'orch@test')`;
+    // Exercise the existing CLI: a lead can record the decision while closing the card, or with cb edit later.
+    const args = ['done', id, 'closed on purpose', '--pr', pr, ...(marker ? ['--link', 'pr_closed=' + marker] : [])];
+    if (i === 1) args.splice(args.indexOf('--link'), 2);
+    const r = cb(args);
+    assert.equal(r.code, 0, r.err);
+    if (i === 1) assert.equal(cb(['edit', id, '--link', 'pr_closed=' + marker]).code, 0);
+  }
+  // The first two are deliberate closures (a supersede and an owner decision use the same marker).
+  // Text alone and a boolean-shaped marker do not dismiss a real mismatch.
+  const r = cb(['tick', 'demo', '--json'], fakeGh(prs));
+  assert.equal(r.code, 0, r.err);
+  const drift = JSON.parse(r.out).items.filter((x: any) => x.section === 'github');
+  assert.deepEqual(drift.map((x: any) => x.text), [
+    '#3 done but PR #22 closed unmerged', '#4 done but PR #23 closed unmerged',
+  ]);
+
+  // The old disposition never follows a card to another PR, even one with the same number in another repo.
+  assert.equal(cb(['edit', '1', '--pr', 'https://github.com/acme/other/pull/20']).code, 0);
+  const next = cb(['tick', 'demo'], fakeGh(prs));
+  assert.equal(next.code, 0, next.err);
+  assert.match(next.out, /#1 done but PR #20 closed unmerged/);
+});
+
+test('#5127: a matching pr_part marks a partial merge without hiding other PR drift', async () => {
+  const sql = await db();
+  const rows = [
+    { status: 'backlog', state: 'MERGED', marker: 'pr_part', value: URL + '30', quiet: true },
+    { status: 'in_progress', state: 'MERGED', marker: 'pr_part', value: URL + '31', quiet: true },
+    { status: 'backlog', state: 'MERGED', marker: 'pr_part', value: URL + '99', quiet: false },
+    { status: 'in_progress', state: 'MERGED', marker: 'pr_closed', value: URL + '33', quiet: false },
+    { status: 'in_progress', state: 'CLOSED', marker: 'pr_part', value: URL + '34', quiet: false },
+    { status: 'done', state: 'CLOSED', marker: 'pr_part', value: URL + '35', quiet: false },
+    { status: 'cancelled', state: 'OPEN', marker: 'pr_closed', value: URL + '36', quiet: false },
+    { status: 'in_progress', state: 'MERGED', marker: 'pr_part', value: 'true', quiet: false },
+  ];
+  const prs: Record<string, any> = {};
+  for (const [i, row] of rows.entries()) {
+    const pr = URL + (30 + i);
+    prs[30 + i] = { state: row.state, headRefOid: '2'.repeat(40), mergeable: 'MERGEABLE' };
+    await sql`select cb.task_add(project => 'demo', title => 'change with several parts', status => ${row.status},
+      links => ${sql.json({ pr, [row.marker]: row.value })}, actor => 'orch@test')`;
+  }
+  const r = cb(['tick', 'demo', '--json'], fakeGh(prs));
+  assert.equal(r.code, 0, r.err);
+  const drift = JSON.parse(r.out).items.filter((x: any) => x.section === 'github');
+  assert.deepEqual(drift.map((x: any) => x.text), [
+    '#3 backlog but PR #32 merged', '#4 in_progress but PR #33 merged',
+    '#5 in_progress but PR #34 closed unmerged', '#6 done but PR #35 closed unmerged',
+    '#7 cancelled but PR #36 open', '#8 in_progress but PR #37 merged',
+  ]);
+  assert.deepEqual(drift.map((x: any) => x.cmd), [
+    "cb done 3 'PR #32 merged'", "cb done 4 'PR #33 merged'",
+    "cb move 5 cancelled 'PR #34 closed unmerged'", "cb move 6 next 'PR #35 closed unmerged'",
+    'gh pr close 36 -R acme/app', "cb done 8 'PR #37 merged'",
+  ]);
+});
+
 test('tick: GitHub results are cached for 5 minutes', async () => {
   const sql = await db();
   await seedReviews(sql);
