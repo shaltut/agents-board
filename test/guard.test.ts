@@ -1098,6 +1098,8 @@ const scriptReads = [
   `python3 -c "p = '.env'; print(open(p).read())"`, `node -e "const p = '.env'; console.log(require('fs').readFileSync(p, 'utf8'))"`,
   `python3 -c "from pathlib import Path; p = Path('.env'); print(p.read_text())"`, `python3 -c "import sys; print(open(sys.argv[1]).read())" .env`,
   `node -e "console.log(require('fs').readFileSync(process.argv[1], 'utf8'))" .env`,
+  // after strings that hold the other quote
+  `python3 -c "print(\\"don't\\", open('.env').read())"`, "python3 - <<'EOF'\n# it's the settings file\nprint(\"a 'b\", open('.env').read())\nEOF",
   // heredocs
   "python3 - <<'EOF'\nprint(open('.env').read())\nEOF", "node <<EOF\nconst fs = require('fs')\nconsole.log(fs.readFileSync('.env', 'utf8'))\nEOF",
   "cat <<'EOF' | python3\nwith open('.env') as f:\n    print(f.read())\nEOF",
@@ -1136,6 +1138,9 @@ const scriptUses = [
   // text
   'grep -rn "readFileSync(" kit', `git commit -m "guard: refuse node -e reading .env"`, `cb log 1 "python -c open('.env') ran"`,
   "cat > notes.md <<'EOF'\nUse open('.env') never.\nEOF",
+  // a call written inside a string is text the script handles, as an edit of a test file is
+  "python3 - <<'EOF'\np = 'test/guard.test.ts'\ns = open(p).read()\ns = s.replace(\"readFileSync('.env')\", 'x')\nopen(p, 'w').write(s)\nEOF",
+  `node -e "const s = 'open(\\".env\\")'; console.log(s)"`,
   // listings that read nothing, and other folders
   'ls ~/.claude-board/keys | wc -l', 'ls ~/.claude-board/keys | xargs ls -l', 'find ~/.claude-board/keys -type f | xargs stat', String.raw`gci ~\.claude-board\keys | Select-Object Name`,
   'ls ~/.claude-board/keys | grep claude', 'for f in ~/.claude-board/keys/*; do echo "$f"; done; cat notes.md', 'ls ~/.claude-board/keys && ls docs | xargs cat',

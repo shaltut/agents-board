@@ -1898,9 +1898,15 @@ function quotedSecret(text) {
   if (paths.some((p) => PROC_ENVIRON.test(p)) || (parts.some((p) => /^\/proc(?![\w.-])/.test(p)) && parts.some((p) => /(?<![\w.-])environ$/.test(p)))) return SERVER_PASSWORD;
   return paths.some((p) => SECRET_NAME.test(` ${p}`)) ? SECRET : null;
 }
+// a plain string of the code: a call written inside one is text the script handles, as an edit of a test file is
+const STRING = /\\?([\x22\x27])((?:(?!\\?\1)[^\n])*)\\?\1/g;
 // what each reading call of a statement is handed: [its receiver or null, its arguments]
 function* readsIn(statement) {
+  const strings = statement.matchAll(STRING);
+  let text = strings.next().value;
   for (const m of statement.matchAll(SCRIPT_READ)) {
+    while (text && text.index + text[0].length <= m.index) text = strings.next().value;
+    if (text && text.index < m.index) continue;
     const name = m[0], after = m.index + name.length;
     const method = statement[m.index - 1] === '.';
     const paren = /^[ \t]*\(/.exec(statement.slice(after, after + 8));
