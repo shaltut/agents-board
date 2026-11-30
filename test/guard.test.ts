@@ -2208,6 +2208,10 @@ test('long commands stay fast', () => {
     ['#4669, 200 KB of mapfile -t words, as a builder', asBuilder(kb200('mapfile -t '))],
     ['#4669, 200 KB of env -S words, as a builder', asBuilder(kb200('env -S x '))],
     ['#4669, 200 KB of sudo words, as a builder', asBuilder(kb200('sudo '))],
+    // #4844: each command string is read once more by the env walk
+    ['#4844, 200 KB of bash -c strings that run env, as a builder', asBuilder(kb200("bash -c 'env A=1 ls'; "))],
+    ['#4844, one -c string of 200 KB of env -S words, as a builder', asBuilder("bash -c '" + kb200('env -S x ') + "'")],
+    ['#4844, 200 KB of find -exec sh -c strings in one command, as a builder', asBuilder('find . ' + kb200("-exec sh -c 'env A=1 ls' x "))],
     ['#4669, 200 KB of nohup then tmux, as a builder', asBuilder(kb200('nohup ') + 'tmux ls')],
     ['#4669, 200 KB of ssh -p words, as a builder', asBuilder(kb200('ssh -p '))],
     ['#4669, 200 KB of exec words in node -e, as a builder', asBuilder('node -e "' + kb200('exec ') + '"')],
