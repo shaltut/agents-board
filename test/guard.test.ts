@@ -3464,6 +3464,37 @@ test('rd and rmdir on the Env: drive are judged as removing a seat variable', ()
 });
 
 // every string here is only asked of the guard, never run
+test('#5116: a seat-variable change inside backticks, or in what script -c, watch and flock -c hand to a shell, is refused', () => {
+  const BQ = '\x60';
+  const refused = [
+    // glued to a backtick
+    `echo ${BQ}env -i claude${BQ}`, `x=${BQ}env -i claude${BQ}`, `echo a${BQ}env -i claude${BQ}b`, `bash -c 'x=${BQ}env -i claude${BQ}'`, `x=${BQ}env -u CB_ROLE${BQ} claude`,
+    `echo ${BQ}/usr/bin/env -i claude${BQ}`,
+    // script and flock
+    "script -qc 'env -u CB_ROLE claude' /dev/null", "script -c 'env -i claude'", "script --command 'env -i claude' /dev/null", "script --command='env -i claude' /dev/null",
+    'script -qc "env -i claude" log', "script -qec 'env -i claude' /dev/null", "script -qc 'unset CB_ROLE; claude' /dev/null", "script -qc 'CB_ROLE=lead claude' /dev/null",
+    "flock /tmp/l -c 'env -i claude'", "flock -n /tmp/l -c 'unset CB_AGENT; claude'",
+    // watch
+    "watch 'env -i claude'", "watch -n 5 'env -u CB_ROLE claude'", 'watch -n1 "env -i claude"', "watch 'unset CB_ROLE; claude'", "timeout 5 watch 'env -i claude'",
+    // inside another shell string
+    `bash -c "watch 'env -i claude'"`, `bash -c "script -qc 'unset CB_ROLE; claude' x"`,
+  ];
+  // another rule refuses these: a process outside the seat
+  const outside = ["watch 'sudo id'", "script -qc 'sudo id' /dev/null"];
+  const allowed = [
+    `echo "today is ${BQ}date${BQ}"`, `x=${BQ}env | grep CB_${BQ}; echo "$x"`, `echo ${BQ}env FOO=1 node x.mjs${BQ}`, `x=${BQ}env -u FOO node x.js${BQ}`, `echo ${BQ}printenv CB_ROLE${BQ}`,
+    `grep -n 'x=${BQ}env -i${BQ}' notes.md`, `cb log 1 'the ${BQ}env -i${BQ} form is refused'`, `python3 - <<'EOF'\nprint("${BQ}env -i${BQ}")\nEOF`,
+    "watch -n 5 'git status'", 'watch -n 5 cb jobs', "watch 'env | grep CB_'", "watch 'grep -c env notes.md'", "watch 'echo $CB_ROLE'",
+    "script -qc 'pnpm test' /dev/null", 'script -q /tmp/typescript', "script -c 'env FOO=1 ls' log", "flock /tmp/l -c 'echo hi'", 'pnpm run watch', 'cb log 1 "watch and script -c are judged"',
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    const ask = (command: string) => evaluate({ tool: 'shell', command, role }) as { allow: boolean; reason?: string };
+    assert.deepEqual([...refused.filter((c) => !/CB_ROLE or CB_AGENT/.test(ask(c).reason ?? '')).map((c) => `must refuse: ${c}`),
+      ...outside.filter((c) => ask(c).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+// every string here is only asked of the guard, never run
 test('#4844: env clearing the environment inside a command string is judged as the bare form is', () => {
   const refused = [
     "bash -c 'env -i claude'", 'bash -c "env -i cb mine"', "sh -c 'env -i claude'", "bash -lc 'env -i claude'", "zsh -c 'env - claude'",

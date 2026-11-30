@@ -2409,7 +2409,8 @@ function envChangesSeat(seg) {
   const w = (seg.match(WORD) ?? []).map(unquote);
   let added = 0;
   for (let i = 0; i < w.length; i++) {
-    if (!/^(?:\S*[\\/])?env(?:\.exe)?$/i.test(w[i])) continue;
+    // #5116: a backtick glued before it opens a substitution (x=`env -i claude`)
+    if (!/^(?:\S*[\\/\x60])?env(?:\.exe)?$/i.test(w[i])) continue;
     let splits = 0;
     for (let j = i + 1; j < w.length; j++) {
       const x = w[j];
@@ -2431,6 +2432,7 @@ function envChangesSeat(seg) {
       if (/^--unset(?:=|$)/.test(x)) name = x.length > 7 ? x.slice(8) : w[++j] ?? '';
       else if (/^-[a-zA-Z0-9]*u/.test(x)) name = x.slice(x.indexOf('u') + 1) || (w[++j] ?? '');
       if (name !== null) {
+        if (name.endsWith('\x60')) name = name.slice(0, -1); // the backtick that closes the substitution
         if (!/^[A-Za-z_]\w*$/.test(name) || SEAT_VAR.test(name)) return true;
         continue;
       }
