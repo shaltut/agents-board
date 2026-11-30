@@ -313,6 +313,9 @@ alter table cb.sessions add column if not exists relay_exit_at timestamptz;
 -- Null: nothing held. Set and cleared by cb.relay_hold; reset with broadcast_seen when the row starts again.
 alter table cb.sessions add column if not exists hold_from bigint;
 alter table cb.sessions add column if not exists hold_at timestamptz;
+-- #5017: a seat's working folder (reported by cb iam and its relay), so cb worktree remove refuses another live seat's
+-- worktree. Forward only; older rows stay null.
+alter table cb.sessions add column if not exists cwd text;
 
 create table if not exists cb.settings (
   key   text primary key,
@@ -2221,7 +2224,7 @@ declare p text := cb.read_project(project);
 begin
   return coalesce((select jsonb_agg(x.r order by (x.r ->> 'live') desc, x.r ->> 'actor') from (
     select jsonb_build_object(
-      'actor', a.actor, 'project', s.project, 'machine', s.machine, 'pane', s.pane, 'last_seen', s.last_seen,
+      'actor', a.actor, 'project', s.project, 'machine', s.machine, 'pane', s.pane, 'cwd', s.cwd, 'last_seen', s.last_seen,
       'live', coalesce(s.last_seen > now() - interval '90 seconds', false),
       'unreachable', cb._unreachable(a.actor),  -- #4860
       'stuck', case
@@ -7497,7 +7500,9 @@ end $$;
 -- rolled back since): the database is older than the release needs.
 drop function if exists cb.schema_covers cascade;
 drop function if exists cb.seat_code cascade;
+drop function if exists cb.seat_cwd cascade;
 drop function if exists cb.seats_code cascade;
+drop function if exists cb.machine_sessions cascade;
 -- plpgsql: its body is checked when called, so it may name cb.schema_applied, which setup.ts creates after this file
 create function cb.schema_covers(need text) returns boolean language plpgsql stable as $$
 declare a jsonb := cb.schema_applied(); cur bigint; nd bigint;
@@ -7519,6 +7524,33 @@ begin
    where s.machine = lower(trim(machine)) and s.pane = trim(pane) and s.code_sha is distinct from c;
   return exists (select 1 from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane));
 end $$;
+
+-- #5017: a seat's working folder (reported by cb iam and its relay), so cb worktree remove refuses another live seat's
+-- worktree. True when the seat has a row.
+create function cb.seat_cwd(machine text, pane text, cwd text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare d text := nullif(trim(coalesce(cwd, '')), '');
+begin
+  if d is not null and length(d) > 4096 then raise exception 'seat_cwd: path is too long'; end if;
+  update cb.sessions s set cwd = d
+   where s.machine = lower(trim(machine)) and s.pane = trim(pane) and s.cwd is distinct from d;
+  return exists (select 1 from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane));
+end $$;
+
+-- #5017: sessions on one machine with their working folder, role, and liveness (seen in the last 90 s, as
+-- cb.sessions_overview counts live), for cb worktree remove's owner check.
+create function cb.machine_sessions(machine text)
+returns table(actor text, pane text, project text, role text, lead boolean, cwd text, live boolean)
+language sql stable as $$
+  select s.actor, s.pane, s.project,
+         coalesce(s.role, case when s.actor = 'orch' or s.actor like 'orch@%' then 'lead' end) as role,
+         cb._is_lead(s.actor, s.project) as lead,
+         s.cwd,
+         coalesce(s.last_seen > now() - interval '90 seconds', false) as live
+    from cb.sessions s
+   where s.machine = lower(trim(machine_sessions.machine))
+   order by s.last_seen desc
+$$;
 
 -- The live seats (relay heard in the last 90 s, as cb.sessions_overview counts them) whose code is not the board's
 -- commit `board`, by machine; an unknown code counts (a relay too old to say it runs older code). Today shows one line.

@@ -13,11 +13,24 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { ownTestPg, stopTestPg } from '../db/pg.ts';
 
 export type WorktreeEntry = { path: string; locked: boolean; lockReason?: string; prunable: boolean; bare: boolean };
+export type SessionRow = {
+  actor: string;
+  machine?: string | null;
+  pane?: string | null;
+  project?: string | null;
+  role?: string | null;
+  lead?: boolean | null;
+  cwd?: string | null;
+  live?: boolean | null;
+};
 export type RemoveResult = { removed: string; unlinked: number; fallback: boolean; cluster: string | null };
 export type RemoveOpts = {
   cwd?: string;
   force?: boolean;
   platform?: NodeJS.Platform;
+  machine?: string;
+  callerPane?: string;
+  readSessions?: () => Promise<SessionRow[]>;
   stopCluster?: (root: string) => { ok: boolean; message: string };
   unlinkLinks?: (root: string, platform: NodeJS.Platform) => number;
 };
@@ -29,9 +42,72 @@ function lstatOrNull(p: string) {
   }
 }
 
+function cleanSlashes(s: string): string {
+  return s.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
 function sameExactPath(a: string, b: string): boolean {
-  const clean = (s: string) => s.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '');
-  return clean(a) === clean(b);
+  return cleanSlashes(a) === cleanSlashes(b);
+}
+
+/** True when `candidate` is `target` itself or sits inside `target`. Uses exact canonical filesystem realpaths when
+ *  both exist on disk (so drive/folder case canonicalizes on NTFS while case-sensitive siblings stay distinct), falling
+ *  back to normalized resolved paths when a folder is gone. */
+function isSameOrInside(candidate: string, target: string, platform: NodeJS.Platform): boolean {
+  let candReal: string | null = null;
+  let targetReal: string | null = null;
+  try { candReal = realpathSync.native(resolve(candidate)); } catch {}
+  try { targetReal = realpathSync.native(resolve(target)); } catch {}
+  if (candReal && targetReal) {
+    const c = cleanSlashes(candReal), t = cleanSlashes(targetReal);
+    return c === t || c.startsWith(`${t}/`);
+  }
+  const c = normPath(candidate, platform), t = normPath(target, platform);
+  return c === t || c.startsWith(`${t}/`);
+}
+
+/** #5017: refuses to remove a worktree that is another live seat's working folder on this machine unless the caller is
+ *  that seat or the lead. Fails closed if the board's session rows cannot be read. */
+async function checkWorktreeOwner(entryPath: string, opts: RemoveOpts, platform: NodeJS.Platform): Promise<void> {
+  if (!opts.readSessions) {
+    throw new Error(`could not read live sessions from the board (no board reader configured): refusing to remove ${entryPath} without checking seat ownership. Run cb worktree remove with a reachable board, or check cb sessions and remove it by hand with git worktree remove`);
+  }
+  let sessions: SessionRow[];
+  try {
+    const raw = await opts.readSessions();
+    if (!Array.isArray(raw)) throw new Error('unexpected board response');
+    sessions = raw;
+  } catch (e: any) {
+    const why = String(e?.message ?? e);
+    throw new Error(`could not read live sessions from the board (${why}): refusing to remove ${entryPath} without checking seat ownership. Retry once the board is reachable, or check cb sessions and remove it by hand with git worktree remove`);
+  }
+
+  const thisMachine = (opts.machine ?? '').trim().toLowerCase();
+  const sameMachine = (s: SessionRow) => !thisMachine || !s.machine || s.machine.trim().toLowerCase() === thisMachine;
+  const callerPane = (opts.callerPane ?? '').trim();
+
+  // Trust only this pane's own board binding on this machine (never --as / CB_ACTOR, and clearing HERDR_PANE_ID
+  // cannot impersonate the owner or lead). Lead status comes from the session's role/lead flag, not its name.
+  const me = callerPane ? sessions.find((s) => sameMachine(s) && (s.pane ?? '').trim() === callerPane) : undefined;
+  const callerActor = me?.actor ?? null;
+  const callerProject = me?.project ?? null;
+  const callerIsLead = Boolean(me && (me.lead === true || me.role === 'lead'));
+
+  for (const s of sessions) {
+    if (!s.live) continue;
+    if (!sameMachine(s)) continue;
+    if (typeof s.cwd !== 'string' || !s.cwd.trim()) continue;
+    const isSelf = Boolean(callerPane && ((s.pane ?? '').trim() === callerPane || (callerActor !== null && s.actor === callerActor)));
+    const isProjectLead = callerIsLead && (!callerProject || !s.project || callerProject === s.project);
+    if (isSelf || isProjectLead) continue;
+    if (isSameOrInside(s.cwd, entryPath, platform)) {
+      const paneNote = s.pane ? ` (${s.pane})` : '';
+      const nextStep = callerPane
+        ? `Ask ${s.actor} or the lead (cb tell) to remove it`
+        : `Run from ${s.actor}'s or the lead's pane, or ask them (cb tell) to remove it`;
+      throw new Error(`${entryPath} is the working folder of live seat ${s.actor}${paneNote}: refusing to remove another seat's worktree. ${nextStep}`);
+    }
+  }
 }
 
 /** Finds the exact directory entry name for `name` inside `parent`, preferring an exact match and falling back to a
@@ -179,7 +255,7 @@ function inspectIndex(worktreePath: string, cwd: string): { hasInitializedSubmod
 }
 
 /** Removes a registered linked worktree of the repository at `opts.cwd`, refusing anything else by name. */
-export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): RemoveResult {
+export async function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Promise<RemoveResult> {
   if (!targetArg || !targetArg.trim()) throw new Error('usage: cb worktree remove <path> [--force]. Details: cb help worktree');
   const cwd = opts.cwd ?? process.cwd();
   const force = !!opts.force;
@@ -229,6 +305,9 @@ export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Remove
     throw new Error(`${entry.path} is a symbolic link or junction: refusing to remove it. Inspect git worktree list and remove the link by hand`);
   }
   const onDisk = entryKind !== 'missing';
+
+  // Check live seat ownership on the board BEFORE touching .pgdata, probing handles, unlinking links, or calling git.
+  await checkWorktreeOwner(entry.path, opts, platform);
 
   let hasTrackedSymlink = false;
   if (onDisk) {
@@ -325,11 +404,11 @@ export function removeWorktree(targetArg: string, opts: RemoveOpts = {}): Remove
   return { removed: entry.path, unlinked, fallback: true, cluster };
 }
 
-export function worktreeCmd(args: string[], opts: { force?: boolean; cwd?: string } = {}): { out: string; json: RemoveResult } {
+export async function worktreeCmd(args: string[], opts: RemoveOpts = {}): Promise<{ out: string; json: RemoveResult }> {
   if (args[0] !== 'remove' || args.length !== 2) {
     throw new Error('usage: cb worktree remove <path> [--force]. Details: cb help worktree');
   }
-  const r = removeWorktree(args[1]!, { cwd: opts.cwd, force: opts.force });
+  const r = await removeWorktree(args[1]!, opts);
   const lines: string[] = [];
   if (r.cluster && /^database lost:/m.test(r.cluster)) lines.push(r.cluster);
   lines.push(`removed worktree ${r.removed}${r.fallback ? ' (cleaned leftover files after git unregister)' : ''}`);

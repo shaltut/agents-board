@@ -29,7 +29,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
     start_words task_add task_block task_done task_find task_finish_line task_move task_notes_total task_project
     task_status task_tag task_unblock task_update tick withdraw
     broadcast_seen inbox_ping job_add job_cancel job_get job_hold job_log_url job_move job_retry jobs_ended
-    refusal_targets relay_exit relay_hold resume_for_pane schema_check seat_code seat_model stage_words_for usage_report
+    refusal_targets relay_exit relay_hold resume_for_pane schema_check seat_code seat_cwd seat_model stage_words_for usage_report
     usage_summary work_still_open
   `),
   // a seat's, which the supervisor calls too
@@ -40,7 +40,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
   ...list({ toOwnSeat: true, relayActor: true }, 'answer_delivered'),
   ...list({ toOwnSeat: true }, 'ask_delivered'),
   ...list(rows, `
-    answers_pending ask_parent ask_relay bug_filed held_parts_of huddle_lines huddle_member_names huddle_row mine
+    answers_pending ask_parent ask_relay bug_filed held_parts_of huddle_lines huddle_member_names huddle_row machine_sessions mine
     my_questions question_state questions_brief released_by session_binding session_events session_questions
     session_tasks start_projects task_claim task_filed task_goals task_notes task_queue task_row task_words
     tell_delivery users_overview
