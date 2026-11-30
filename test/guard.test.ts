@@ -3592,16 +3592,22 @@ test('#5114: a split command word in a -c string is read with the words after it
     String.raw`ls; bash -c \"r""m\"' "$@"' x -rf ~/.claude-board`, `bash -c 'r""m "$@"' x -rf ~/.claude-board`,
     // the same string twice with different words after it
     String.raw`bash -c \"r""m\"' "$@"' x ok; bash -c \"r""m\"' "$@"' x -rf ~/.claude-board`,
+    // the lead's check: an eval or a nested -c inside the string, the split word there, the target from the words after it
+    String.raw`bash -c 'eval "\"rm\" -rf $1"' x ~/.claude-board`, String.raw`bash -c 'eval "r\"\"m $@"' x -rf ~/.claude-board`,
+    String.raw`bash -c 'eval "\"rm\" $*"' x -rf ~/.claude-board`, String.raw`sh -c 'eval "r\"\"m -rf $1"' x ~/.claude-board`,
+    String.raw`bash -c 'bash -c "r\"\"m -rf $1"' x ~/.claude-board`, String.raw`bash -c 'eval eval "\"rm\" -rf $1"' x ~/.claude-board`,
   ];
   // where the string moves its words or takes part of one, they cannot be put in place
   const unplaced = [
     'bash -c \\"r""m\\"\' "${@:2}"\' x y -rf ~/.claude-board', String.raw`bash -c \"r""m\"' x; shift; ls "$@"' x a b`,
     'bash -c \\"r""m\\"\' "${!1}"\' x HOME', 'bash -c \\"r""m\\"\' "${1:-x}"\' x y',
+    String.raw`bash -c 'shift; eval "r\"\"m $@"' x a -rf ~/.claude-board`,
   ];
   const allowed = [
     `bash -c 'echo "$1"' x hello`, `bash -c 'echo "$@"' x a b c`, `sh -c 'for f in "$@"; do wc -l "$f"; done' x a.ts b.ts`, "bash -c 'echo ${1:-default}' x",
     `find . -name '*.ts' -exec sh -c 'wc -l "$@"' x {} +`, `bash -c 'shift; echo "$@"' x a b`, `bash -c '"$@"' x pnpm test`, `xargs -I{} bash -c 'grep -c env "$0"' {}`,
     String.raw`bash -c \"e""cho\"' "$@"' x MARK-OK`, String.raw`bash -c \"l""s\"' -la "$1"' x dist`,
+    String.raw`bash -c 'eval "\"ls\" -la $1"' x dist`, String.raw`bash -c 'eval "e\"\"cho $@"' x MARK-OK`,
   ];
   for (const role of ['builder', 'lead']) {
     const ask = (command: string) => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
