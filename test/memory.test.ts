@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { postgres } from './helpers.ts';
 import { TEST_URL } from './helpers.ts';
 import { freshDb, runCb as cb } from './cb-run.ts';
+import { tableOf } from '../cli/notice-wake.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -378,11 +379,11 @@ test('memory usage: counter-only updates send no memory-change notification', as
   try {
     await web`select cb.mem_find('usage quiet', 'demo')`;
     await flush();
-    assert.ok(!messages.includes('memories'), 'counting does not refetch the memory search picker');
+    assert.ok(!messages.some((m) => tableOf(m) === 'memories'), 'counting does not refetch the memory search picker');
     assert.equal(Number((await mem(web, entry.id)).used_count), 1);
     await web`select cb.mem_confirm(${String(entry.id)}, 'Usage quiet entry revised', null, 'ahmed')`;
     await flush();
-    assert.ok(messages.includes('memories'), 'editing memory still sends its normal notification');
+    assert.ok(messages.includes('memories:demo'), 'editing memory still sends its normal notification');
   } finally { await listening.unlisten(); }
 });
 
