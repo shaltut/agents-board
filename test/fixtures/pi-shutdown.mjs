@@ -31,7 +31,7 @@ setInterval(() => {
   const file = process.env.CB_TEST_STOP_ACTION;
   if (!file || !fs.existsSync(file)) return;
   const action = fs.readFileSync(file, 'utf8').trim(); fs.rmSync(file);
-  if (action === 'crash') Promise.reject(new TypeError('synthetic fixture crash text'));
+  if (action === 'crash') Promise.reject(new TypeError('synthetic fixture crash text\n    at synthetic private frame'));
   else process.emit(action);
 }, 100).unref();
 registerHooks({ load(url, context, next) {

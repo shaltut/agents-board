@@ -79,7 +79,7 @@ for (const how of ['SIGTERM', 'SIGINT', 'crash', 'restart', 'gone']) test(`#5190
     await sql`select cb.tell('W1@testbox', 'Synthetic later shutdown line?', 'W2@testbox')`;
     assert.ok(await until(() => calls().length === 2), log());
     assert.doesNotMatch(calls()[1][3], /Synthetic shutdown line/);
-    assert.doesNotMatch(log(), /Synthetic shutdown line|can you act|synthetic fixture crash text/);
+    assert.doesNotMatch(log(), /Synthetic shutdown line|can you act|synthetic fixture crash text|synthetic private frame/);
   } finally {
     report?.release();
     for (const p of children) if (p.exitCode === null && p.signalCode === null) { p.kill(); await new Promise((r) => p.once('exit', r)); }
