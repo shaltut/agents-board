@@ -4546,14 +4546,14 @@ function joinSubst(text) {
 }
 // (substitutions: only the git file rule joins what is inside a $( ), which the fence reads whole as it is)
 // (a backslash before a separator or a blank makes it part of the word: a;b c/../.git/config is one path)
-const ESCAPED_SEP = /\\[;&|<> \t]/g;
+const ESCAPED_SEP = /(?<!\\)(?:\\\\)*\\[;&|<> \t]/g;
 const heldViews = (text, substitutions = false) => {
   const piped = text.replace(GIT_DIR_PIPED, '$1'); // (the held reading keeps no blank in a word; this one keeps them)
   const joined = substitutions ? joinSubst(piped) : piped;
   const held = replaceQuoted(joined.replace(BARE_QUOTED, heldPiece), heldWord, QUOTED_AT, DQ_BODY, true);
   // (a reading of its own: it holds a whole quoted command string that has a walk in it into one word, which only the word's
   // own path could be read from, so it never stands in for the one above)
-  const escaped = text.includes('\\') ? text.replace(ESCAPED_SEP, '_') : text;
+  const escaped = substitutions && text.includes('\\') ? text.replace(ESCAPED_SEP, '_') : text; // (the git rule only: in a message the fence reads a backslash as text)
   return [...new Set([text, piped, joined, held, heldWords(joined), escaped])];
 };
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
