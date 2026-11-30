@@ -6200,7 +6200,7 @@ function calledIn(text, cwd, deployHost) {
 // #4852: the guard reads a script before the command runs, so a file the same command writes is not there to read.
 // A heredoc body written to a file the command runs (cat > x.sh <<'EOF' ... bash x.sh), or piped to a shell
 // (cb tell x "m" <<'EOF' | bash), is returned to be judged as commands. Another writer of a file the command runs
-// (a redirect, tee, cp, mv, install, curl -o) whose text the guard cannot see is refused; echo and printf show theirs.
+// (a redirect, echo, printf, tee, cp, mv, install, curl -o): escapes and encodings can hide its text, so it is refused.
 const HEREDOC_HEAD = /<<-?[ \t]*(["']?)([A-Za-z_]\w*)\1/;
 const FILE_WORD = (w) => w.replace(/^["']|["']$/g, '').replace(/^\.[\/]/, '');
 const WRITERS = /(?:^|[\s;&|(])(?:tee(?:[ \t]+-\w+)*|cp(?:[ \t]+-\w+)*|mv(?:[ \t]+-\w+)*|install(?:[ \t]+-\w+)*)[ \t]+([^\n;&|]*)/g;
@@ -6240,10 +6240,9 @@ function writtenAndRun(command) {
     while (end < lines.length && lines[end].replace(/\r$/, '').replace(/^\t+/, '') !== head[2]) end++;
     i = end;
   }
-  const flat = outside.join('\n');
+  // a separator inside quotes is text, not the end of a command
+  const flat = outside.join('\n').replace(/'[^']*'|"(?:[^"\\]|\\[\s\S])*"/g, (q) => q.replace(/[;&|\n]/g, ' '));
   for (const seg of flat.split(/&&|\|\||[;|\n]/)) {
-    const first = /^\s*(?:\w+=\S*\s+)*(\S+)/.exec(seg)?.[1] ?? '';
-    if (/^(?:echo|printf)$/.test(first.replace(/^.*[\/]/, ''))) continue;
     const named = [...seg.matchAll(/(?:^|[^<>0-9])>>?[ \t]*([^\s;&|<>]+)/g)].map((m) => m[1]);
     for (const m of seg.matchAll(WRITERS)) named.push(...m[1].trim().split(/[ \t]+/).filter((x) => !x.startsWith('-')));
     for (const m of seg.matchAll(/\b(?:curl|wget)\b[^\n]*?(?:-o|-O|--output|--output-document)[ \t=]*([^\s;&|<>]+)/g)) named.push(m[1]);
