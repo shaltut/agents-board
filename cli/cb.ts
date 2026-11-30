@@ -21,6 +21,7 @@ import { squadTrust } from './squad-trust.ts';
 import { modelDrift, squadShow } from './squad-show.ts';
 import { makeLister, modelsShow, reportModels } from './models.ts';
 import { iamArgs } from './iam-args.ts';
+import { SETTLE_WINDOW_MS } from './notice-hold.ts';
 import { titleBody } from './title-body.ts';
 import { faultHook, commandIndex } from './fault-hook.ts';
 import { faultsCmd } from './faults.ts';
@@ -643,7 +644,7 @@ async function run(): Promise<unknown> {
       const [s] = await call('tell_delivery', { who: args[0] });
       // one word for --json (#4453), the text below says the same in words
       const delivery = s.live ? 'live' : s.mins === null ? 'not_seen' : s.has_row ? 'relay_down' : 'no_session';
-      const how = { live: 'relay live: delivered within seconds',
+      const how = { live: `relay live: queued; a teammate line may wait up to ${SETTLE_WINDOW_MS / 60_000} minutes for company`,
         no_session: `no relay session on the board under this name, but it last wrote to the board ${s.mins}m ago: the message waits up to 24h for a relay under this name`,
         relay_down: `its relay is down, but the session last wrote to the board ${s.mins}m ago: the message waits until its relay restarts, up to 24h; reach it in its pane to run cb relay --restart`,
         not_seen: 'relay not live and nothing from the session on the board in 30 minutes: it may be gone; the message waits up to 24h for its relay to start' }[delivery];
