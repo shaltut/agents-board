@@ -2095,3 +2095,17 @@ test('a long run of delete words and switches is judged in time', () => {
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
   }
 });
+
+// #5106: a copier or linker named by its full path, with no destination, writes to the folder the shell stands in
+test('#5106: a full-path copier with no destination in ProgramData is refused, and ordinary ones pass', () => {
+  const refused: [string, string?][] = [
+    ['cd C:/ProgramData && /bin/ln x'], ['cd C:/ProgramData && /usr/bin/cp x'], ['/bin/ln x', 'C:/ProgramData'], ['/usr/bin/cp x', 'C:/ProgramData'],
+    ['C:/Windows/System32/xcopy.exe x', 'C:/ProgramData'], ['/bin/mv x', 'C:/ProgramData'], ['cd C:/ProgramData; C:/Windows/System32/xcopy.exe x'],
+  ];
+  const allowed: [string, string?][] = [
+    ['/usr/bin/cp x', '/tmp'], ['/usr/bin/cp x'], ['C:/Windows/System32/xcopy.exe x', 'C:/tmp'], ['cd /tmp && /bin/cp x'], ['/usr/bin/cp x y', 'C:/tmp'],
+  ];
+  const run = ([command, cwd]: [string, string?]) => evaluate({ tool: 'shell', command, role: 'builder', cwd });
+  assert.deepEqual(refused.filter((r) => run(r).allow).map((r) => `must refuse: ${r}`), []);
+  assert.deepEqual(allowed.filter((r) => !run(r).allow).map((r) => `must allow: ${r}`), []);
+});
