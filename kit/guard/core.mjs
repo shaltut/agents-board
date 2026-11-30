@@ -2177,22 +2177,34 @@ const TAKES_OBJECT = /(?<![\w.-])(?:get-item|get-childitem)(?![\w.-])|(?<![\w.\\
 // the piped object, -Path, -LiteralPath, -FilePath) does not take the path from the pipe: PIPE_OWN_PATH
 // (one run of blanks at each place: two side by side, [ \t]*\(?[ \t]*, were quadratic on 200 KB of blanks)
 const PIPE_WRITER = /(?:^|[{(;])[ \t]*(?:&[ \t]*)?(?:\([ \t]*)?(?:(?:gcm|get-command)[ \t]+)?(?:[\w.]{1,64}\\)?(remove-item|ri|rm|rmdir|rd|del|erase|set-content|sc|add-content|ac|clear-content|clc|out-file|move-item|mi|mv|move|copy-item|cpi|cp|copy|rename-item|rni|ren|set-item|set-itemproperty|sp|remove-itemproperty|rp|clear-itemproperty|clp|clear-item|set-acl|new-item|ni)(?:\.exe)?(?![\w.\\/-])/i;
-const PIPE_VALUE_OPTION = /^-(?:value|v|encoding|filter|include|exclude|stream|credential|destination|newname|name|itemtype|width|inputobject|erroraction|ea|errorvariable|ev|warningaction|wa|outvariable|ov|delimiter|totalcount|tail|first|last|type|propertytype)$/i;
-const PIPE_PATH_OPTION = /^-(?:pa?t?h?|lp|literalpath|literalp[a-z]*|filepath|pspath)(?::|$)/i;
-const PIPE_PIPED_WORD = /\$(?:_|psitem|input)(?![\w])/i;
-// the stage's own words after the cmdlet name: a path of its own, or -Destination on a copy (what is piped is then only read)
+// Options are known by their full names only (an abbreviation, -Va for -Value, or any other option is unknown), so a value is
+// never taken for a path by mistake: an unknown option makes the whole stage unknown, and an unknown stage is refused.
+const PIPE_SWITCH = /^-(?:force|recurse|confirm|whatif|nonewline|passthru|append|noclobber|usetransaction|verbose|debug)$/i;
+const PIPE_VALUE_OPTION = /^-(?:value|encoding|filter|include|exclude|stream|credential|newname|name|itemtype|width|inputobject|delimiter|totalcount|tail|first|last|type|propertytype)$/i;
+const PIPE_PATH_OPTION = /^-(?:path|literalpath|filepath|pspath)$/i;
+// a path of its own is plain text: no variable (the piped object is $_, $PSItem, $input or a -PipelineVariable name), no block
+// (a delay-bound -Path { $_.FullName }), no expression, subexpression or splat
+const PIPE_LITERAL = /^[^-$@(){}`;|,][^$@(){}`;|,]*$/;
+// the stage's own words after the cmdlet name: a literal path of its own, or -Destination on a copy (what is piped is then
+// only read). One pass over at most 40 words; anything it does not know is not an own path
 function pipeOwnPath(name, rest) {
   const copy = /^(?:copy-item|cpi|cp|copy)$/i.test(name);
   const words = rest.split(/\s+/).filter((w) => w !== '' && w !== '}' && w !== ')').slice(0, 40);
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
-    if (PIPE_PATH_OPTION.test(w) || (copy && /^-dest[a-z]*(?::|$)/i.test(w))) return true;
     if (w.startsWith('-')) {
-      if (PIPE_VALUE_OPTION.test(w)) i++;
-      continue;
+      const colon = w.indexOf(':'), option = colon < 0 ? w : w.slice(0, colon), value = colon < 0 ? words[i + 1] : w.slice(colon + 1);
+      if (copy && /^-destination$/i.test(option)) return true;
+      if (PIPE_PATH_OPTION.test(option)) return value !== undefined && PIPE_LITERAL.test(value);
+      if (PIPE_SWITCH.test(option)) continue;
+      if (PIPE_VALUE_OPTION.test(option)) {
+        if (colon < 0) i++;
+        continue;
+      }
+      return false;
     }
-    // a word of its own that is not the piped object: Remove-Item dist, Set-Content out.txt $_
-    return !PIPE_PIPED_WORD.test(w) && !/^[{};]/.test(w);
+    // a word of its own: Remove-Item dist, Set-Content out.txt
+    return PIPE_LITERAL.test(w);
   }
   return false;
 }
