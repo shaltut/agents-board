@@ -164,6 +164,7 @@ let lastSession: string | null | undefined; // the id the last inbox read was ma
 let busy = false, again = false, restarting = false;
 let checkDone: Promise<void> | undefined;
 let restartDeferred = false;
+let restartStarted = 0;
 
 // #4352: the commit this relay's code is (the real folder of its path: an installed version's, or a checkout's HEAD),
 // on the seat's row for the Today page's "seats on other code" line. Sent after an inbox read (the row exists then) and
@@ -567,7 +568,7 @@ async function check() {
     checkDone = undefined;
     finish();
     // A bounded drain can overrun on a slow mark. Retry as soon as that check ends, even between watchdog ticks.
-    if (restartDeferred) queueMicrotask(watchdog);
+    if (restarting) queueMicrotask(watchdog);
   }
 }
 
@@ -633,7 +634,7 @@ async function leave(seatTaken = false) {
   } finally { process.exit(0); }
 }
 
-clearInterval(keepFresh); // the watchdog touches the lock from here on
+// #5190: keep the heartbeat independent of liveness queries and pending shutdown work.
 // #4786: the model the seat really runs, once a minute, once the agent has been seen up
 setInterval(() => {
   if (leaving || restarting || !watch.seenAlive) return;
@@ -667,29 +668,22 @@ async function watchdog() {
     const v = version(), newCode = v.join() !== born && Date.now() - Math.max(...v) > 3000;
     // new code, or .env or the key file now naming another way to the board (page 3222 3.8)
     const next = restartFor(via, newCode);
-    if (!next || 'stay' in next) restartDeferred = false;
+    if (!next || 'stay' in next) { restarting = false; restartDeferred = false; }
     if (next && 'stay' in next && stayed !== next.stay) log(`relay code changed; not restarting: ${stayed = next.stay}`);
     if (next && 'restart' in next) {
-      log(`${next.restart}; restarting`);
-      // #5174: a submitted prompt may still be waiting for activity. Drain the whole check, including the marks
-      // after deliver(), not just its current effect. Quiesce new reads without making requireSeat reject those marks.
-      restarting = true;
-      const fresh = setInterval(touch, 2000);
-      let limit: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const drained = await Promise.race([checkDone?.then(() => true) ?? Promise.resolve(true),
-          new Promise<boolean>((resolve) => { limit = setTimeout(resolve, RESTART_DRAIN_MS, false); })]);
-        if (!drained) {
-          // A deadline must not turn an uncertain paste into a duplicate. Keep the current relay; retry next tick.
-          if (!restartDeferred) log('restart deferred: in-flight check has not finished; keeping relay');
+      if (!restarting) { log(`${next.restart}; restarting`); restartStarted = Date.now(); restarting = true; }
+      // #5190: keep the intent sticky, but never await a drain inside this watchdog. Ownership, liveness and session
+      // checks continue every tick. The check's finally triggers another tick as soon as its marks finish.
+      if (busy) {
+        if (!restartDeferred && Date.now() - restartStarted >= RESTART_DRAIN_MS) {
+          log('restart deferred: in-flight check has not finished; keeping relay');
           restartDeferred = true;
-          return;
         }
-        if (leaving || lockPid() !== process.pid) return;
-        keepCopies();
-        release(); leaving = true;
-        unbridge().finally(() => { relaunch(); process.exit(0); });
-      } finally { clearTimeout(limit); clearInterval(fresh); restarting = false; }
+        return;
+      }
+      keepCopies();
+      release(); leaving = true;
+      unbridge().finally(() => { relaunch(); process.exit(0); });
       return;
     }
   } finally { ticking = false; }
