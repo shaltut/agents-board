@@ -253,7 +253,6 @@ test('no seat writes the files that give an OpenCode TUI its plugins', () => {
     'echo {} > tui.json.example',
     'echo $XDG_CONFIG_HOME',
     'XDG_CONFIG_HOME=/tmp/x node --test test/a.test.ts',
-    'echo {} > "$XDG_CONFIG_HOME/other/a.json"',
     'echo x > .opencode/command/note.md',
     'echo {} > config.json',
     'echo {} > src/config.json',
@@ -338,6 +337,10 @@ test('no seat deletes, replaces or enters to write the folder XDG_CONFIG_HOME na
     ...ps.flatMap((f) => psWriters.map((w) => w(f))),
     ...cmd,
     ...fallbacks.flatMap((f) => fileWriters.map((w) => w(`${f}/opencode/p/tui.js`))),
+    // whatever path follows (PR 275 third review): any name under it may be a link out
+    'echo {} > "$XDG_CONFIG_HOME/other/a.json"',
+    'cp x.json "${XDG_CONFIG_HOME:-$HOME/.config}/other/a.json"',
+    'cd "$XDG_CONFIG_HOME/other" && echo x > a.txt',
   ];
   const allowed = [
     'echo $XDG_CONFIG_HOME',
@@ -347,9 +350,6 @@ test('no seat deletes, replaces or enters to write the folder XDG_CONFIG_HOME na
     'test -d "$XDG_CONFIG_HOME" && echo yes',
     'Get-ChildItem $env:XDG_CONFIG_HOME',
     'cat "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/cli.json"',
-    'echo {} > "$XDG_CONFIG_HOME/other/a.json"',
-    'cp x.json "${XDG_CONFIG_HOME:-$HOME/.config}/other/a.json"',
-    'cd "$XDG_CONFIG_HOME/other" && echo x > a.txt',
     'echo {} > "$XDG_CONFIG_HOME_DIR/a.json"',
     'rm -rf $XDG_CONFIG_HOMEX',
     // only this variable: the machine's own folders are shared, and only their opencode folder is held
@@ -400,21 +400,64 @@ test('no seat climbs out of the folder XDG_CONFIG_HOME names', () => {
     // a long fallback is still the folder
     `rm -rf \${XDG_CONFIG_HOME:-${'/p'.repeat(300)}}`,
     `rm -rf \${XDG_CONFIG_HOME:-${'/p'.repeat(300)}}/opencode`,
+    // names that merely hold dots, and a name with a space
+    'echo {} > "$XDG_CONFIG_HOME/other/a..b.json"',
+    'cp x.json $XDG_CONFIG_HOME/other/...hidden',
+    'rm -rf "$XDG_CONFIG_HOME/other/my dir/a.json"',
   ];
   const allowed = [
     'cat $XDG_CONFIG_HOME/../k2/opencode/opencode.json',
     'ls ${XDG_CONFIG_HOME%/*}/k2',
     'cd $XDG_CONFIG_HOME/.. && ls',
-    'echo {} > "$XDG_CONFIG_HOME/other/a..b.json"',
-    'cp x.json $XDG_CONFIG_HOME/other/...hidden',
-    'cp x.json "${XDG_CONFIG_HOME:-$HOME/.config}/other/a.json"',
     'rm -rf ../build',
     'echo $XDG_CONFIG_HOME ../x',
-    'rm -rf "$XDG_CONFIG_HOME/other/my dir/a.json"',
     'rm -rf $HOME/work/../tmp-build',
   ];
   const wrong = (role: string) => [
     ...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c.slice(0, 90)}`),
+    ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`),
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) assert.deepEqual(wrong(role), [], role);
+});
+
+// PR 275 third review: a link planted under the seat folder under any name reaches the guard through it, and the guard
+// does not resolve links for shell commands. So the whole folder is held: nothing is written or linked under it
+test('no seat plants a link under the folder XDG_CONFIG_HOME names, or writes anywhere in it', () => {
+  const refused = [
+    'ln -s ../.. "$XDG_CONFIG_HOME/up" && echo x > "$XDG_CONFIG_HOME/up/guard/core.mjs"',
+    'ln -s ../.. "$XDG_CONFIG_HOME/up"',
+    'echo x > "$XDG_CONFIG_HOME/up/guard/core.mjs"',
+    'ln -sfn /tmp/other $XDG_CONFIG_HOME/up',
+    'ln x.js ${XDG_CONFIG_HOME}/other/h',
+    'ln -s "$XDG_CONFIG_HOME/up" /tmp/l',
+    'cd "$XDG_CONFIG_HOME" && ln -s ../.. up',
+    'cp -rs /tmp/x "$XDG_CONFIG_HOME/up"',
+    String.raw`New-Item -ItemType SymbolicLink -Path $env:XDG_CONFIG_HOME\up -Target ..\..`,
+    String.raw`New-Item -ItemType HardLink -Path "$env:XDG_CONFIG_HOME\h" -Target C:\x`,
+    String.raw`ni -ItemType Junction -Path ${'$'}{env:XDG_CONFIG_HOME}\j -Value ..\..`,
+    String.raw`mklink /D %XDG_CONFIG_HOME%\up ..\..`,
+    String.raw`cmd /c mklink /J "%XDG_CONFIG_HOME%\up" ..\..`,
+    String.raw`mklink /H !XDG_CONFIG_HOME!\h C:\x`,
+    'rm -rf $XDG_CONFIG_HOME/other',
+    'tee $XDG_CONFIG_HOME/k.txt',
+    'mv /tmp/a "$XDG_CONFIG_HOME/a"',
+    'tar -xf /tmp/a.tar -C "$XDG_CONFIG_HOME/other"',
+    String.raw`Set-Content $env:XDG_CONFIG_HOME\a.txt x`,
+    // a copy out of it names it beside a writer, as for ~/.claude-board
+    'cp "$XDG_CONFIG_HOME/a" /tmp/',
+  ];
+  const allowed = [
+    'cat "$XDG_CONFIG_HOME/up/x"',
+    'ls $XDG_CONFIG_HOME/up',
+    'test -e "$XDG_CONFIG_HOME/other/a" && echo y',
+    'ln -s ../x build/up',
+    String.raw`mklink /D build\up ..\x`,
+    'XDG_CONFIG_HOME=/tmp/x node --test test/a.test.ts',
+    'export XDG_CONFIG_HOME=/tmp/x',
+    'cp x.json "$XDG_CONFIG_HOMEX/a"',
+  ];
+  const wrong = (role: string) => [
+    ...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c}`),
     ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`),
   ];
   for (const role of ['builder', 'reviewer', 'lead']) assert.deepEqual(wrong(role), [], role);
