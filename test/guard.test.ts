@@ -2221,6 +2221,12 @@ test('long commands stay fast', () => {
     ['#5114, one 200 KB run of backslashes in a command word, as a builder', asBuilder('"' + kb200('\\') + 'a')],
     ['#5114, one 200 KB word of $ and unpaired quotes, as a builder', asBuilder(kb200('$"a') + '!')],
     ['#5114, 200 KB of nested command strings with escaped quotes, as a builder', asBuilder(kb200('bash -c "sh -c \'e\\"\\"cho a\'"; '))],
+    // PR 308 second review: command strings are lexed and unquoted a level at a time
+    ['#5114, 200 KB of shell names in one line, as a builder', asBuilder(kb200('bash '))],
+    ['#5114, 200 KB of eval words in one line, as a builder', asBuilder(kb200('eval ') + '"a"')],
+    ['#5114, 200 KB of ssh words with spaced strings, as a builder', asBuilder(kb200('ssh h "a b"; '))],
+    ['#5114, one 200 KB string of doubled quotes for PowerShell, as a builder', asBuilder('pwsh -c "' + kb200('""a ') + '"')],
+    ['#5114, one 200 KB unclosed $\' string, as a builder', asBuilder("bash -c $'" + kb200('\\x'))],
     ['#4669, 200 KB of nohup then tmux, as a builder', asBuilder(kb200('nohup ') + 'tmux ls')],
     ['#4669, 200 KB of ssh -p words, as a builder', asBuilder(kb200('ssh -p '))],
     ['#4669, 200 KB of exec words in node -e, as a builder', asBuilder('node -e "' + kb200('exec ') + '"')],
@@ -3499,6 +3505,12 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
     String.raw`bash -c "sh -c '\"rm\" -rf ~/.claude-board'"`, String.raw`bash -c "s\"\"h -c 'c\"\"p x ~/.claude/settings.json'"`,
     `bash -c '$"r"m -rf ~/.claude-board'`, `bash -""c 'r""m -rf ~/.claude-board'`, `sh -"c" 'e""nv -i claude'`,
     `Remove${BQ}-Item -Recurse ~/.claude-board`, `Remove-${BQ}Item -Recurse ~/.claude-board`, `pwsh -c "Remove${BQ}-Item -Recurse ~/.claude-board"`,
+    // PR 308 second review: each command string is unquoted as its shell does it, a level at a time
+    String.raw`bash -c "bash -c \"e\\\"\\\"nv -i claude\""`, String.raw`bash -c "bash -c \"'e'nv -i claude\""`, String.raw`bash -c "bash -c \"$'e'nv -i claude\""`,
+    String.raw`bash -c "bash -c \"bash -c \\\"r\\\\\\\"\\\\\\\"m -rf ~/.claude-board\\\"\""`, String.raw`bash -c "\\rm -rf ~/.claude-board"`, String.raw`bash -c "e\\nv -i claude"`,
+    String.raw`eval "\\rm -rf ~/.claude-board"`, String.raw`sh -c "bash -c \"\\\\rm -rf ~/.claude-board\""`, String.raw`ssh h "\\rm -rf ~/.claude-board"`,
+    `pwsh -c "r${BQ}"${BQ}"m -Recurse ~/.claude-board"`, `pwsh -Command "pwsh -c 'r''''m -Recurse ~/.claude-board'"`, `powershell -c "r""""m -Recurse ~/.claude-board"`,
+    `iex "r${BQ}"${BQ}"m -Recurse ~/.claude-board"`, String.raw`su -c "\\rm -rf ~/.claude-board"`,
     '/usr/bin/e""nv -i claude', 'nohup e""nv -i claude', 'timeout 5 m""v x ~/.claude/settings.json', String.raw`eval 'c\p x ~/.claude/settings.json'`,
   ];
   const allowed = [
@@ -3513,6 +3525,10 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
     // what is glued to a ) goes on the same word, and a Windows file path keeps its backslashes
     String.raw`ls $HOME "$(pwd)\opencode.json" opencode.json`,
     `grep -n '${BQ}r""m -rf' notes.md`,
+    // ordinary command strings with their own quoting
+    String.raw`bash -c "echo \"\\n\""`, String.raw`bash -c "grep -rn \"rm\" docs"`, String.raw`bash -c "cd \"$HOME/x\" && ls"`, String.raw`ssh h "ls -la \"/srv/a b\""`,
+    String.raw`bash -c "git log --format=\"%h %s\" -3"`, 'eval "$(ssh-agent -s)"', `pwsh -c "Get-Content ${BQ}"notes.md${BQ}""`, `pwsh -c "Write-Host ""rm"""`,
+    String.raw`bash -c "printf '%s\n' \"$x\""`, String.raw`bash -c "sed -n 's/\\(a\\)/\\1/p' notes.md"`,
     // an argument a level down stays an argument
     String.raw`bash -c "echo 'r\"\"m'"`, `bash -c "grep -c 'rm' notes.md"`, 'echo $"hello"', `Get${BQ}-Date`, `sh -c 'echo $"r"m'`,
     // a script's text line that starts with a backtick-quoted command is not a split name
@@ -3522,6 +3538,17 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
     assert.deepEqual([...refused.filter((c) => evaluate({ tool: 'shell', command: c, role, protectedBranches: ['main'] }).allow).map((c) => `must refuse: ${c}`),
       ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role, protectedBranches: ['main'] }).allow).map((c) => `must allow: ${c}`)], [], role);
   }
+});
+
+test('#5114: command strings with their own quoting are limited to what the guard reads', () => {
+  const strings = (n: number) => Array.from({ length: n }, (_, i) => `bash -c "e\\"\\"cho ${i}"`).join('; ');
+  assert.equal(evaluate({ tool: 'shell', command: strings(60), role: 'builder' }).allow, true);
+  assert.match((evaluate({ tool: 'shell', command: strings(300), role: 'builder' }) as { reason?: string }).reason ?? '', /split the command/);
+  // the same in a script the command runs
+  const script = (text: string) => evaluate({ tool: 'shell', command: 'bash tools/x.sh', role: 'builder', readScript: () => text }) as { allow: boolean; reason?: string };
+  assert.equal(script(strings(60)).allow, true);
+  assert.match(script(strings(300)).reason ?? '', /split the command/);
+  assert.match(script('bash -c "e\\\\nv -i claude"').reason ?? '', /CB_ROLE|CB_AGENT/);
 });
 
 // every string here is only asked of the guard, never run
