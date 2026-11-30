@@ -3873,6 +3873,11 @@ test('#4923, #5061: a read-only search whose pattern names a process start or a 
     const shell = /^(?:findstr|Select-String)/.test(command) ? 'powershell' : 'bash';
     assert.equal(search(command, shell).allow, true, command.slice(0, 90));
   }
+  // the dangerous-command rule too (30 Nov, Codex in PowerShell: shutdown only in a pattern)
+  for (const shell of ['powershell', 'bash'] as const) {
+    assert.equal(search("rg --files test | rg '(receipt|drain|restart|shutdown)'; Get-Content test/a.ts, test/b.ts | Select-Object -First 40", shell).allow, true, shell);
+    assert.equal(search('grep -rn "rm -rf /\\|Stop-Computer" docs', shell).allow, true, shell);
+  }
 });
 
 test('#4923, #5061: the same names run, written to or piped into a shell are still refused', () => {
@@ -3895,6 +3900,9 @@ test('#4923, #5061: the same names run, written to or piped into a shell are sti
     'grep -n x f | xargs -I{} wmic process call create {}',
     'find . -exec grep "x" {} ; -exec wmic process call create calc ;',
     'sort -o .claude/settings.json f; grep "install.mjs" f',
+    'grep -rn x f; shutdown -h now',
+    'rg "restart" f | Select-Object -First 3; Restart-Computer',
+    'grep "a” ; wmic process call create calc ; rg “b" f',
   ];
   for (const command of rows) assert.equal(search(command).allow, false, command.slice(0, 90));
   // PowerShell does not take a backslash before a quote as part of the string, so the text after it is a command
