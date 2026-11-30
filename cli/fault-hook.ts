@@ -15,7 +15,7 @@ export const SUBS: Record<string, string[]> = {
   page: ['show', 'set'], lock: ['take', 'release', 'queue'], job: ['show', 'cancel', 'log', 'retry', 'move', 'hold', 'release'],
   mem: ['add', 'find', 'list', 'show', 'rule', 'supersede', 'retire'], squad: ['show', 'set', 'up', 'trust', 'primary'],
   huddle: ['open', 'say', 'add', 'show', 'close'], github: ['add', 'remove', 'mute', 'unmute'], asks: ['add'], user: ['add', 'role', 'password'],
-  models: ['report'], key: ['install', 'check'],
+  models: ['report'], key: ['install', 'check'], worktree: ['remove'],
 };
 // long-running by design: never "slow"
 const NOT_SLOW = new Set(['runner', 'supervise', 'relay', 'update', 'doctor', 'triage']);
