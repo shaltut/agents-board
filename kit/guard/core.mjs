@@ -2102,13 +2102,15 @@ const writes = (seg, printed) => FENCE_WRITER.test(seg) || RD_COMMAND.test(seg) 
 // on a Mac)
 const FIND_ACTION = thenLater(SEGMENTS, String.raw`(?<![\w.-])g?find(?:\.exe)?(?![\w.-])`, String.raw`(?<![\w-])-(?:delete|fprint0?|fprintf|fls)(?![\w-])`);
 // #5050: rd is a delete where it is the command (a segment's start, past ( { $( a dot, sudo or xargs, a cmd /c or a
-// shell's -c string), after the = of a PowerShell assignment or an opening quote when something follows it (iex "rd x"),
-// and wherever it takes a PowerShell switch or cmd's /s or /q. As a bare word anywhere it is also a search term or a
-// name (grep -n rd .codex/config.toml: PR 294 review)
+// shell's -c string, in quotes there too), after the = of a PowerShell assignment or an opening quote when something
+// follows it (iex "rd x"), and wherever it takes a PowerShell switch or cmd's /s or /q. As a bare word anywhere it is
+// also a search term or a name (grep -n rd .codex/config.toml: PR 294 review)
 const RD_FOLLOWED = String.raw`rd(?=[ \t]+(?![\x22\x27](?:[ \t]|$))\S)`;
 const RD_COMMAND = new RegExp([
   String.raw`(?:(?:^|[({\x60])\s*(?:\.\s+)?|(?<![\w-])(?:sudo|xargs)[ \t]+|(?<![\w-])cmd(?:\.exe)?[ \t]+(?:\/{1,2}[a-z][ \t]+)*?\/{1,2}[ck][ \t]+["']?[ \t]*|(?<![\w-])(?:bash|sh|zsh|pwsh|powershell)(?:\.exe)?[ \t]+(?:-[a-z]+[ \t]+)*?-(?:c|command)[ \t]+["']?[ \t]*)rd(?![\w.\\/-])`,
   String.raw`(?:[\x22\x27‘-‟]|\$[^\s=]{0,64}[ \t]*[-+*/%]?=)[ \t]*` + RD_FOLLOWED,
+  // the name in quotes, which PowerShell's call and dot operators run (& "rd" x: the & has split the segment off)
+  String.raw`(?:(?:^|[({\x60\x22\x27‘-‟])\s*(?:\.\s*)?|=[ \t]*\.\s*)[\x22\x27‘-‟]rd[\x22\x27‘-‟](?=[ \t]*(?![\x22\x27](?:[ \t]|$))\S)`,
   String.raw`(?<![\w.\\/-])rd(?:\.exe)?(?:[ \t]*\/{1,2}[sq](?!\w)|[ \t]+-(?:r(?:e(?:c(?:u(?:r(?:se?)?)?)?)?)?|fo(?:r(?:ce?)?)?|path|literalpath|lp|pspath|include|exclude|filter|confirm|whatif|erroraction|ea)(?![\w-]))`,
 ].join('|'), 'i');
 // #5050: cmd takes its switches written against the command (rd/s/q), which the writer words' end does not allow. As in
