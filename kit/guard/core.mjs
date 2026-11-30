@@ -1913,7 +1913,8 @@ const FSUTIL_WRITE = new RegExp(program('fsutil') + String.raw`(?![ \t]+[a-z]+[ 
 const NET_USE = new RegExp(program('net1?') + String.raw`[ \t]+use(?![\w-])`, 'i');
 // .NET calls that remove, link or write: [IO.File]::Delete(...), File.CreateSymbolicLink(...), (Get-Item x).Delete()
 const NET_VERBS = String.raw`(?:delete|move|copy|replace|create|open(?!read|text)|set|write|append|encrypt|decrypt)`;
-const NET_METHODS = '(?:delete|moveto|copyto|createassymboliclink)';
+// (with what a FileInfo or DirectoryInfo writes with; Create and Open have rules of their own below)
+const NET_METHODS = '(?:delete|moveto|copyto|createassymboliclink|createtext|createsubdirectory|openwrite|appendtext|encrypt|decrypt|setaccesscontrol)';
 const ANY_QUOTE = String.raw`[\x22\x27‘-‟]`;
 const DOTNET_WRITE = new RegExp([
   // (PowerShell takes blanks before the ] and after the ::, and an assembly name after the type's)
@@ -1921,8 +1922,18 @@ const DOTNET_WRITE = new RegExp([
   // a method found by reflection ([IO.File].GetMethod('Delete').Invoke(...), InvokeMember)
   String.raw`\.[ \t]*` + ANY_QUOTE + '?(?:get(?:declared|runtime)?(?:method|member)s?|invokemember)' + ANY_QUOTE + String.raw`?[ \t]*\(`,
   String.raw`(?<!\w)(?:file|directory)\.` + NET_VERBS + String.raw`[a-z]{0,40}[ \t]*\(`,
-  String.raw`\.` + NET_METHODS + String.raw`[ \t]*\(`,
+  // PR 300 delta review: PowerShell takes blanks (and a comment, which reads as one) after the member's dot
+  String.raw`\.[ \t]*` + NET_METHODS + String.raw`[ \t]*\(`,
   String.raw`\.[ \t]*` + ANY_QUOTE + NET_METHODS + ANY_QUOTE + String.raw`[ \t]*\(`,
+  // the name given in brackets: .('Delete')()
+  String.raw`\.[ \t]*\([ \t]*` + ANY_QUOTE + '(?:' + NET_METHODS + '|create|open)' + ANY_QUOTE + String.raw`[ \t]*\)[ \t]*\(`,
+  // Create() of a file or folder takes nothing (Object.create(x) is another thing)
+  String.raw`\.[ \t]*` + ANY_QUOTE + '?create' + ANY_QUOTE + String.raw`?[ \t]*\([ \t]*\)`,
+  // Open with a mode or access that writes, one held in a variable or given as a number, or Open alone as the mode,
+  // which gives write access too
+  String.raw`\.[ \t]*` + ANY_QUOTE + '?open' + ANY_QUOTE + String.raw`?[ \t]*\((?:[ \t]*[$\d]|[^)\r\n]{0,200}?(?:create|truncate|append|write|(?:[\x22\x27]open[\x22\x27]|::open)[ \t]*\)))`,
+  // what a file or folder is set to
+  String.raw`\.[ \t]*` + ANY_QUOTE + '?(?:isreadonly|attributes|(?:creation|lastwrite|lastaccess)time(?:utc)?)' + ANY_QUOTE + String.raw`?[ \t]*[-+]?=(?!=)`,
   // PR 300 review: a member of a type given in quotes or computed ([IO.File]::'Delete', ::$m, ::('Delete')), and a type
   // held in a variable or built in brackets ($t::Delete, ('System.IO.File' -as [type])::Delete)
   String.raw`\][ \t]*::[ \t]*(?:[$(]|` + ANY_QUOTE + ')',
@@ -3404,7 +3415,8 @@ const fenceReadings = (t) => {
   return fenceWriteOne(t) ?? (whole === t ? null : fenceWriteOne(whole));
 };
 // PR 300 re-review: how PowerShell reads what the others do not, for the fence and git config rules: a lone CR ends a
-// line, <# #> is a blank, and line ends and comments may stand between :: (or a . after ] ) }) and the member's name.
+// line, <# #> is a blank, and blanks, line ends and comments may stand between :: (or a . after ] ) }) and the
+// member's name.
 // Judged as well as the other readings, never instead of them. A comment is read no further than the next such start,
 // so a long run of them stays linear
 function noBlockComments(t) {
@@ -3417,7 +3429,7 @@ function noBlockComments(t) {
   }
   return out + t.slice(done);
 }
-const MEMBER_GAP = /(::|[\])}][ \t]*\.)[ \t]*(?=[\r\n#])(?:\s+|#(?:(?!::|[\])}][ \t]*\.)[^\r\n])*[\r\n])+/g;
+const MEMBER_GAP = /(::|[\])}][ \t]*\.)(?:\s+|#(?:(?!::|[\])}][ \t]*\.)[^\r\n])*[\r\n])+/g;
 const pwshText = (t) => noBlockComments(t.replace(/\r(?!\n)/g, '\n')).replace(MEMBER_GAP, '$1');
 const pwshToo = (check) => (raw) => {
   const read = pwshText(raw);

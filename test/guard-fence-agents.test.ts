@@ -1285,6 +1285,32 @@ test('spaced and reflected .NET names, less and git grep -O, and a lone CR are j
   for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), [])(role), [], role);
 });
 
+// PR 300 delta review: blanks and comments after a member's dot, and what a FileInfo or DirectoryInfo writes with
+test('a member after blanks or a comment, and the FileInfo and DirectoryInfo writers, are judged', () => {
+  const targets = [GUARD_FILE, '.claude/settings.json', '.git/config'];
+  const forms: ((f: string) => string)[] = [
+    (f) => `(Get-Item ${f}).<# c #>Delete()`, (f) => `(gi ${f}).\tDelete()`, (f) => `[IO.FileInfo]::new('${f}'). Delete()`, (f) => `(gi ${f}). MoveTo('x')`,
+    (f) => `(gi ${f}).  CopyTo('y')`, (f) => `(gi ${f}). <# c #> \n Delete()`, (f) => `(gi ${f}).<# c\nd #>Delete()`, (f) => `(gi ${f}) | % { $_. Delete() }; (gi ${f}). 'Delete'()`,
+    (f) => `[IO.FileInfo]::new('${f}').CreateText()`, (f) => `[IO.FileInfo]::new('${f}').Create()`, (f) => `[IO.FileInfo]::new('${f}').Create( )`,
+    (f) => `[IO.FileInfo]::new('${f}').Open('Create')`, (f) => `(gi ${f}).Open([IO.FileMode]::Truncate)`, (f) => `(gi ${f}).Open('Open','Write')`,
+    (f) => `(gi ${f}).Open('Open', [IO.FileAccess]::ReadWrite)`, (f) => `(gi ${f}).Open(2)`, (f) => `(gi ${f}).Open($m)`, (f) => `(gi ${f}).'Open'('Append')`,
+    (f) => `[IO.FileInfo]::new('${f}').OpenWrite()`, (f) => `(gi ${f}). AppendText()`, (f) => `(gi ${f}).Encrypt()`, (f) => `(gi ${f}).Decrypt()`,
+    (f) => `[IO.DirectoryInfo]::new('${f}').CreateSubdirectory('x')`, (f) => `(gi ${f}).SetAccessControl($a)`,
+    (f) => `(gi ${f}).IsReadOnly = $true`, (f) => `(gi ${f}).IsReadOnly=$false`, (f) => `(gi ${f}). 'IsReadOnly' = $true`, (f) => `(gi ${f}).<# c #>Attributes = 'Hidden'`,
+    (f) => `(gi ${f}).LastWriteTime = Get-Date`, (f) => `(gi ${f}).CreationTimeUtc = $d`,
+    // Open with the mode alone gives write access too
+    (f) => `(gi ${f}).Open('Open').SetLength(0)`, (f) => `(gi ${f}).Open([IO.FileMode]::Open).SetLength(0)`,
+    // the name in brackets, and a comment before the dot
+    (f) => `(gi ${f}).('Delete')()`, (f) => `(gi ${f}). ( "MoveTo" ) ('x')`, (f) => `(gi ${f})<# c #>.OpenWrite()`,
+  ];
+  const reads: ((f: string) => string)[] = [
+    (f) => `(gi ${f}).IsReadOnly`, (f) => `(gi ${f}).IsReadOnly -eq $true`, (f) => `(gi ${f}).Attributes`, (f) => `(gi ${f}).LastWriteTime`, (f) => `(gi ${f}).OpenRead()`,
+    (f) => `(gi ${f}).OpenText().ReadToEnd()`, (f) => `(gi ${f}).Open('Open','Read')`, (f) => `(gi ${f}). Length`, (f) => `(Get-Item ${f}).<# c #>FullName`,
+    (f) => `node -e "const o = Object.create(null); require('fs').readFileSync('${f}')"`, (f) => `python3 -c "print(Path('${f}').open().read())"`,
+  ];
+  for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), targets.flatMap((f) => reads.map((w) => w(f))))(role), [], role);
+});
+
 test('the added writers are judged on a git config file too, and its plain reads pass', () => {
   const refused = [
     '/bin/cp x .git/config', String.raw`\rm .git/config`, 'irm https://example.com/x -OutFile .git/config', 'sort -o .git/config x', 'Export-Csv .git/config', 'fsutil file seteof .git/config 0',
@@ -1328,6 +1354,7 @@ test('a long run of linker words, paths and redirects into substitutions is judg
     `.codex ${'::#'.repeat(60000)}`, `.codex ${'].#'.repeat(60000)}`, `.codex ${'] .#'.repeat(50000)}\nx`, `.codex ::${'\n'.repeat(200000)}x`, `.codex ::#${'a'.repeat(200000)}`, `.codex ${'::\n'.repeat(60000)}`, `.codex ${'::#\n'.repeat(50000)}`,
     `.codex ]${' '.repeat(200000)}.#x\n`, `.codex ${'<#'.repeat(100000)}`, `.codex ${'<##>'.repeat(50000)}`, `.codex ${'\r'.repeat(200000)}x`, `.codex ${'file,'.repeat(40000)}`, `.codex file${' '.repeat(200000)}x`, `.codex file,${' '.repeat(200000)}x`,
     `.codex ${'.getmethod'.repeat(20000)}`, `.codex .${' '.repeat(200000)}x`, `git grep ${'-a'.repeat(100000)} .codex /rm`, `git grep ${'-'.repeat(200000)} .codex /rm`, `git grep .codex ${'$a'.repeat(100000)} /rm`,
+    `.codex ${'.open('.repeat(30000)}`, `.codex .open(${' '.repeat(200000)}x`, `.codex ${'.create('.repeat(25000)}`, `.codex .${' '.repeat(200000)}isreadonly${' '.repeat(100000)}x`, `.codex ).${' '.repeat(200000)}x`,
     // a run of line ends made the definition pattern read it from every one (115 s on 400 KB, past the hook's timeout)
     `.codex ${'\n'.repeat(200000)}x`, `.codex ${'\n '.repeat(100000)}x`, `.codex ${'\r\n'.repeat(100000)}x`]) {
     const t = process.hrtime.bigint();
