@@ -21,3 +21,22 @@ test('similar names stay ordinary work, and a hand-started session keeps the bas
   }
   assert.equal(edit(null, '.git/config').allow, true);
 });
+
+const sh = (role: string | null, command: string) => evaluate({ tool: 'shell', role, command } as never);
+
+test('#5138: core.hooksPath for one git call or in the environment is refused for a role seat', () => {
+  for (const role of ['builder', 'lead', 'reviewer']) {
+    for (const c of ['git -c core.hooksPath=/tmp/h commit -m x', 'git -c core.hookspath=hooks status', 'git -c CORE.HOOKSPATH=false commit -m x',
+      'git --config-env=core.hooksPath=HP commit -m x', 'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/h git commit -m x',
+      'git commit -c core.hooksPath=/tmp/h -m x'.replace('commit -c', '-c').replace('-m x', 'commit -m x')]) {
+      assert.equal(sh(role, c).allow, false, `${role}: ${c}`);
+    }
+  }
+});
+
+test('#5138: other -c settings, an empty hooksPath and a hand-started session stay allowed', () => {
+  assert.equal(sh('builder', 'git -c user.name=a commit -m x').allow, true);
+  assert.equal(sh('builder', 'git -c core.hooksPath= commit -m x').allow, true);
+  assert.equal(sh('builder', 'git commit -m "core.hooksPath docs"').allow, true);
+  assert.equal(sh(null, 'git -c core.hooksPath=/tmp/h commit -m x').allow, true);
+});

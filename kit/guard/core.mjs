@@ -747,7 +747,10 @@ const RUNS_ENV = /^(GIT_EXTERNAL_DIFF|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_
 const SWITCH = /^(?:true|false|yes|no|on|off|[01])?$/i;
 // a config key whose value git runs as a command (alias and include are gitHides' own)
 // (a switch or an empty value runs nothing: core.fsmonitor=false, credential.helper= clears the helpers)
+const HOOKS_KEY = /^core\.hookspath$/i;
+const HOOKS_PATH = (setting) => `${setting} points git at another folder of hooks, which run unjudged in every call: a squad seat never sets it (#5138). Hooks are Ahmed's: cb ask`;
 function keyRuns(key, value, isEnv) {
+  if (HOOKS_KEY.test(key) && (isEnv || value !== '')) return true; // a folder of hooks, even one named false (#5138)
   if (!isEnv && SWITCH.test(value)) return false;
   if (/^core\.pager$/i.test(key) || /^pager\./i.test(key)) return isEnv || !PAGER_OK.test(value);
   return !ALIAS_KEY.test(key) && (GIT_RUNS_KEY.test(key) || /\.driver$/i.test(key));
@@ -829,6 +832,7 @@ function valueRuns(setting, value, role, text) {
 function gitRuns(w, i, j, role, text) {
   const found = runsValues(w, i, j);
   for (const [setting, value] of found) {
+    if (role && HOOKS_KEY.test(setting.replace(/^git config /i, ''))) return HOOKS_PATH(setting);
     const why = value && valueRuns(setting, value, role, text);
     if (why) return why;
   }
