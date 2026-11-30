@@ -286,6 +286,7 @@ function receiptFault(r?: DeliveryReceipt, why: 'marks' | 'save' | 'cleanup' = '
     release: codeNow()?.slice(0, 10), exit: 0 });
 }
 function saveReceipt(r: DeliveryReceipt) {
+  requireSeat(); // a mark reply may arrive after takeover; never overwrite the new holder's receipt
   try { writeReceipt(RECEIPT, r); receiptSaved = true; }
   catch { receiptSaved = false; receiptFault(r, 'save'); }
 }
