@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
+import { BASH } from './bash.ts';
 import { onProject, TEST_URL } from './helpers.ts';
 import { iamArgs } from '../cli/iam-args.ts';
 // On the database no server is running: the CLI talks to Postgres directly. #4934: cli-api-mode.test.ts runs this
@@ -475,6 +476,75 @@ test('bin/cb keeps Node\'s compile cache: converting cb\'s TypeScript was ~190 m
   spawnSync('sh', ['bin/cb', 'help'], { env: { ...env, NODE_COMPILE_CACHE: mine } });
   assert.ok(existsSync(mine));
   rmSync(tmp, { recursive: true, force: true });
+});
+
+test('#5026: a two-line cb log note arrives whole through bin/cb, bin/cb.ps1 (PowerShell), and bin/cb.cmd (stdin -)', dbOnly('the shell wrapper, which no transport changes'), async (t) => {
+  const sql = await db();
+  await sql`select cb.task_add(project => 'demo', title => 'multiline seed')`;
+  const binDir = resolve('bin');
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
+  const cleanPath = (process.env[pathKey] ?? '').split(delimiter).filter((p) => !/volta[\\/]tools[\\/]image/i.test(p));
+  const baseEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    [pathKey]: [binDir, ...cleanPath].join(delimiter),
+    CB_DATABASE_URL: TEST_URL, CB_ACTOR: 'W1@test', HERDR_PANE_ID: '',
+  };
+  const lastNote = async () => (await sql`select summary from cb.events where task_id = 1 and kind = 'note' order by id desc limit 1`)[0]?.summary as string;
+
+  // 1. POSIX launcher (bin/cb via Git Bash on Windows / bash on POSIX)
+  const shNote = 'bash line 1 "<words>" a | b\nbash line 2';
+  const shRes = spawnSync(BASH, ['bin/cb', 'log', '1', shNote], { encoding: 'utf8', env: baseEnv });
+  assert.equal(shRes.status, 0, shRes.stderr);
+  assert.equal(await lastNote(), shNote, 'bin/cb keeps two-line note whole');
+
+  // 2. Windows PowerShell 5.1 and PowerShell 7 (pwsh): bare `cb` resolves to bin/cb.ps1 ahead of bin/cb.cmd
+  if (process.platform === 'win32') {
+    const shells = ['pwsh', 'powershell'].filter((sh) => spawnSync(sh, ['-NoProfile', '-Command', 'exit 0'], { windowsHide: true }).status === 0);
+    assert.ok(shells.length > 0, 'at least one PowerShell shell is available on Windows');
+    for (const sh of shells) {
+      const want = `${sh} line 1 "<words>" a | b\n${sh} line 2`;
+      const cmd = `cb log 1 "${sh} line 1 \`"<words>\`" a | b\`n${sh} line 2"`;
+      const r = spawnSync(sh, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', cmd], { encoding: 'utf8', env: baseEnv, windowsHide: true });
+      assert.equal(r.status, 0, `${sh} log failed: ${r.stdout} ${r.stderr}`);
+      assert.equal(await lastNote(), want, `${sh} -> bin/cb.ps1 keeps quotes, < > | and newlines whole`);
+
+      // unquoted comma-separated tags (PowerShell turns a,b into an array when invoking a .ps1 script)
+      const tagRes = spawnSync(sh, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `cb add demo "${sh} tags" -l alpha,beta`], { encoding: 'utf8', env: baseEnv, windowsHide: true });
+      assert.equal(tagRes.status, 0, `${sh} comma tags failed: ${tagRes.stdout} ${tagRes.stderr}`);
+      const addedId = Number(tagRes.stdout.trim().slice(1));
+      const [{ labels }] = await sql`select labels from cb.tasks where id = ${addedId}`;
+      assert.deepEqual([...labels].sort(), ['alpha', 'beta'], `${sh} -> bin/cb.ps1 keeps unquoted comma list intact`);
+
+      // piped stdin via `cb log 1 -`
+      const pipeWant = `${sh} pipe 1\n${sh} pipe 2`;
+      const pipeRes = spawnSync(sh, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `"${sh} pipe 1\`n${sh} pipe 2" | cb log 1 -`], { encoding: 'utf8', env: baseEnv, windowsHide: true });
+      assert.equal(pipeRes.status, 0, `${sh} pipe failed: ${pipeRes.stdout} ${pipeRes.stderr}`);
+      assert.equal((await lastNote()).replace(/\r\n/g, '\n').trimEnd(), pipeWant, `${sh} -> bin/cb.ps1 forwards piped stdin`);
+    }
+
+    // NODE_COMPILE_CACHE in bin/cb.ps1 (default under TEMP, explicit env wins, caller session env untouched)
+    const tmp = mkdtempSync(join(tmpdir(), 'cb-ps1-ncc-'));
+    t.after(() => rmSync(tmp, { recursive: true, force: true }));
+    const cacheEnv: NodeJS.ProcessEnv = { ...baseEnv, TEMP: tmp, TMP: tmp };
+    delete cacheEnv.NODE_COMPILE_CACHE;
+    const c1 = spawnSync(shells[0]!, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'cb help > $null; if (Test-Path Env:NODE_COMPILE_CACHE) { "LEAKED" } else { "CLEAN" }'],
+      { encoding: 'utf8', env: cacheEnv, windowsHide: true });
+    assert.equal(c1.status, 0, c1.stderr);
+    assert.equal(c1.stdout.trim(), 'CLEAN', 'cb.ps1 does not leak NODE_COMPILE_CACHE into caller shell');
+    assert.ok(readdirSync(join(tmp, 'cb-node-cache')).length > 0, 'cb.ps1 writes compile cache');
+    const mine = join(tmp, 'mine');
+    const c2 = spawnSync(shells[0]!, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'cb help > $null'],
+      { encoding: 'utf8', env: { ...cacheEnv, NODE_COMPILE_CACHE: mine }, windowsHide: true });
+    assert.equal(c2.status, 0, c2.stderr);
+    assert.ok(existsSync(mine), 'explicit NODE_COMPILE_CACHE wins in cb.ps1');
+
+    // 3. cmd.exe launcher (bin/cb.cmd): multi-line note via stdin (`cb log 1 -`) arrives whole
+    const cmdWant = 'cmd line 1\ncmd line 2';
+    const cmdRes = spawnSync('cmd.exe', ['/d', '/c', join(binDir, 'cb.cmd'), 'log', '1', '-'],
+      { encoding: 'utf8', env: baseEnv, input: cmdWant, windowsHide: true });
+    assert.equal(cmdRes.status, 0, cmdRes.stdout + cmdRes.stderr);
+    assert.equal(await lastNote(), cmdWant, 'bin/cb.cmd keeps two-line note whole via stdin -');
+  }
 });
 
 test('cb show prints one task with its body and its notes; a wrong id says how to find one (#660)', async () => {

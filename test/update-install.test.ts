@@ -271,9 +271,10 @@ test('the runner or supervisor is found by its real command lines: through bin/c
     p(`/bin/sh ${live}/bin/cb runner`, 1), p(`node ${live}/bin/../cli/cb.ts supervise`, 2),
     p(`node ${home}/versions/${B}/cli/runner.ts`, 3), p('node cli/cb.ts runner', 4),
     p(`node ${live}/cli/relay.ts --pane w1:p1 --agent claude`, 5), p(`node ${live}/cli/cb.ts sessions`, 6),
-    p('node /elsewhere/claude-board/cli/cb.ts runner', 7), p('node /elsewhere/claude-board/cli/relay.ts', 8)]
+    p('node /elsewhere/claude-board/cli/cb.ts runner', 7), p('node /elsewhere/claude-board/cli/relay.ts', 8),
+    p(`pwsh -File ${live}/bin/cb.ps1 runner`, 9), p(`cmd /c ${live}/bin/cb.cmd supervise`, 10)]
     .map((x) => ({ ...x, cmd: plat(x.cmd) })), (pid) => (pid === 4 ? live : null));
-  assert.deepEqual(run.daemons.map((x) => x.pid), [1, 2, 3, 4]);
+  assert.deepEqual(run.daemons.map((x) => x.pid), [1, 2, 3, 4, 9, 10]);
   assert.deepEqual(run.relays.map((x) => x.pid), [5]);
   assert.deepEqual(run.others.map((x) => x.pid), [6]);
   assert.deepEqual(run.unsure.map((x) => x.pid), []);

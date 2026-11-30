@@ -817,7 +817,7 @@ async function run(): Promise<unknown> {
 
 ${body}`, json: pg };
     }
-    case 'log':
+    case 'log': {
       need(2, 'log <task id> "<what happened>"   e.g. cb log 130 "B64 graded 27/32"');
       // `cb log 130 "..."` means task #130 (sessions kept typing it), not a project named "130"
       if (/^#?\d+$/.test(args[0]) && !o.task) {
@@ -827,8 +827,10 @@ ${body}`, json: pg };
         args[0] = project;
       }
       await guard(o.task);
-      return call('log', { project: args[0], summary: args.slice(1).join(' '), task_id: o.task ?? null, actor })
+      const summary = await fromStdin(args.slice(1).join(' '), 'note');
+      return call('log', { project: args[0], summary, task_id: o.task ?? null, actor })
         .then((ev) => ({ out: 'logged', json: { id: Number(ev), task: o.task == null ? null : Number(String(o.task).replace('#', '')) } }));
+    }
     case 'next': {
       const project = args[0] ?? sessionProject;
       if (!project) throw new Error('no project: say which (cb next iris) or bind this session once (cb iam <name> <project>)');

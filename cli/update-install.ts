@@ -117,8 +117,8 @@ export function runningFrom(L: Layout, procs: Proc[], folderOf: (pid: number) =>
   const norm = (s: string) => (win ? s.replace(/\\/g, '/').toLowerCase() : s);
   const roots = [...new Set([L.live, L.home, real(L.live), real(L.home)].filter((r): r is string => !!r).map((r) => norm(r) + '/'))];
   const mine = new Set([process.pid, process.ppid]);
-  const DAEMON = /(^|[\s"'/])cli\/(runner|supervise)\.ts\b|(^|[\s"'/])(cli\/cb\.ts|bin\/cb)["']?\s+(runner|supervise)\b/;
-  const RELATIVE = /(?:^|[\s"'])((?:\.\/)?(?:cli|bin)\/(?:runner\.ts|supervise\.ts|cb\.ts|cb))["']?(?:\s|$)/;
+  const DAEMON = /(^|[\s"'/])cli\/(runner|supervise)\.ts\b|(^|[\s"'/])(cli\/cb\.ts|bin\/cb(?:\.(?:cmd|ps1))?)["']?\s+(runner|supervise)\b/;
+  const RELATIVE = /(?:^|[\s"'])((?:\.\/)?(?:cli|bin)\/(?:runner\.ts|supervise\.ts|cb\.ts|cb(?:\.(?:cmd|ps1))?))["']?(?:\s|$)/;
   const kind = (c: string) => /\/cli\/relay\.ts\b/.test(norm(c)) ? 'relay' : DAEMON.test(norm(c)) ? 'daemon' : 'other';
   const unsure: Proc[] = [];
   const ours = procs.filter((p) => {
