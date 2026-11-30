@@ -3184,6 +3184,34 @@ test('#4823 review: unquoted here-string words, printed words, more shells, and 
   }
 });
 
+// #5075: find deletes with its own action, so a find that starts at a root, a drive or the home folder is destructive
+test('a find that deletes under a root, drive or home folder is a dangerous command', () => {
+  const blocked = [
+    'find / -delete', 'find ~ -delete', 'find $HOME -type f -delete', 'find "$HOME" -delete', 'find ${HOME} -delete', 'find "${HOME}/" -mindepth 1 -delete',
+    'find ~/ -name "*" -delete', 'find /* -delete', 'find ~/* -delete', 'find ~/. -delete', 'find // -delete', 'find /c -delete', 'find /c/ -delete', 'find C:/ -delete', String.raw`find C:\ -delete`,
+    'find $env:USERPROFILE -delete', 'find %USERPROFILE% -delete',
+    'find -L / -delete', 'find -H -O3 ~ -delete', 'find -D tree / -delete', 'find -- / -delete', 'find build / -delete', 'FIND / -DELETE',
+    'sudo find / -xdev -delete', '/usr/bin/find / -delete', 'gfind ~ -delete', 'bash -c "find / -delete"', 'x=$(find / -delete)', '(find ~ -delete)', 'cd x && find / -delete',
+    String.raw`find / -exec true \; -delete`, `find / -exec true ';' -delete`, String.raw`find / \( -name a -o -name b \) -delete`, 'find / \\\n  -delete',
+    // the same deletes through find's exec
+    'find ~ -exec rm -rf {} +', String.raw`find / -execdir /bin/rm {} \;`, 'find $HOME -ok unlink {} +', 'find / -name x -exec shred -u {} +', 'find ~ -exec rmdir {} +',
+  ];
+  const passed = [
+    'find . -delete', 'find build -name "*.o" -delete', 'find ~/tmp -delete', 'find "$HOME/work/dist" -delete', 'find $HOMEDIR -delete', 'find /tmp/x -delete', 'find /c/work/dist -delete',
+    'find / -name x', 'find ~ -type f -name "*.log"', 'find / -name x 2>/dev/null', 'find / -exec grep -l x {} +', String.raw`find . \( -name a -o -name b \) -delete`,
+    'find . -name x -newer / -delete', 'find build -delete; ls /', 'find ~ -name x; rm -f a', String.raw`find . -name x -exec rm {} \;`, 'grep -rn find / ; echo -delete',
+    'cb tell orch "never run find / -delete"',
+  ];
+  for (const c of blocked) assert.ok(check(c), `must block: ${JSON.stringify(c)}`);
+  for (const c of passed) assert.equal(check(c), null, `must pass: ${JSON.stringify(c)}`);
+  for (const c of [`find ${'/ '.repeat(60000)}-delet`, `find ${'-D '.repeat(30000)}`, 'find / '.repeat(20000), `find ${'/'.repeat(200000)}x -delete`, `find ${'/.'.repeat(60000)}x -delete`,
+    `find x ${'-exec '.repeat(30000)}`, `find / -exec ${'a/'.repeat(100000)}`, `${'find '.repeat(40000)}-delete`]) {
+    const t = process.hrtime.bigint();
+    check(c);
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
+  }
+});
+
 // #5050: rd and rmdir are PowerShell names for Remove-Item, so they remove an Env: item too
 test('rd and rmdir on the Env: drive are judged as removing a seat variable', () => {
   const refused = ['rd Env:CB_ROLE', 'rmdir env:CB_ROLE', 'rd env:CB_AGENT; codex exec x', 'rmdir Env:\\CB_ROLE', 'RD ENV:CB_ROLE', 'rd -Path Env:CB_ROLE', 'rd env:CB_*', 'rd/s Env:CB_ROLE', 'Get-Item x; rd -Force env:CB_AGENT'];

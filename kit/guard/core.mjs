@@ -471,10 +471,37 @@ const RM_ROOT = { test: (text) => {
   return false;
 } };
 
+// #5075: find deletes by itself (-delete, or rm, rmdir, unlink or shred through -exec), from the starting points that come
+// before its first expression. A root, a drive or the home folder among them is destructive. One pass over a segment's
+// words: find opens the starting points, its global options stay in them, and any other option, ( or ! ends them (so the
+// \) of an expression is not read as a \ root)
+const FIND_CALL = /(?<![\w.-])g?find(?:\.exe)?["']?$/i;
+const FIND_GLOBAL = /^(?:--|-[HLPD]|-O\d*)$/;
+const FIND_EXPRESSION = /^(?:-|\\?[()!,])/;
+// / and /*, a drive (c:, Git Bash's /c), the home folder by its names; each further part is one slash, so nothing backtracks
+const FIND_ROOT = /^(?=.)(?:~|\$(?:home(?!\w)|\{home\}|env:(?:userprofile|home)(?!\w)|\{env:(?:userprofile|home)\})|%userprofile%|[a-z]:|\/[a-z](?![^\\/]))?(?:[\\/]\.?\*?)*$/i;
+const FIND_REMOVES = /(?<![\w-])-delete(?![\w-])|(?<![\w-])-(?:exec|execdir|ok|okdir)[ \t]+["']?(?:\S*[\\/])?(?:rm|rmdir|unlink|shred)(?:\.exe)?(?![\w.-])/i;
+function findRemovesRoot(segment) {
+  let starts = false, root = false;
+  const words = segment.split(/\s+/);
+  for (let k = 0; k < words.length; k++) {
+    if (FIND_CALL.test(words[k])) { starts = true; continue; }
+    if (!starts) continue;
+    const word = words[k].replace(/["')]/g, '');
+    if (FIND_GLOBAL.test(word)) { if (word === '-D') k++; continue; }
+    if (FIND_EXPRESSION.test(words[k].replace(/["']/g, ''))) { starts = false; continue; }
+    root ||= FIND_ROOT.test(word);
+  }
+  return root && FIND_REMOVES.test(segment);
+}
+// a quoted ; ends an -exec, not the command
+const FIND_ROOT_DELETE = { test: (text) => SHELL_ESCAPES(text.replace(/';'|";"/g, '_')).split(/[;&|\n]/).some(findRemovesRoot) };
+
 const PATTERNS = [
   // recursive rm (any flag order, -r/-R/--recursive, with or without -f; a non-TTY rm -r never prompts);
   // the target is a bare / /* ~ ~/ ~/* ~/.* (also quoted), not ~/tmp/x
   ['rm -rf /', RM_ROOT],
+  ['find that deletes under a root, drive or home folder', FIND_ROOT_DELETE],
   ['mkfs.', String.raw`\bmkfs\.`],
   ['dd of=/dev/', thenLater(LINES, String.raw`\bdd[ \t]+if=`, String.raw`\bof=/dev/`)], // was \bdd[ \t]+if=.*\bof=/dev/
   ['fork bomb', String.raw`:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:`],
@@ -2018,9 +2045,10 @@ function cutsGitCall(seg) {
   return hit;
 }
 const FORMAT_WRITE =/(?<![\w.\\/-])(?:prettier|eslint|biome|dprint|oxlint)(?![\w.\\/-])[^;&|]*[ \t](?:--write|-w|--fix|--apply)(?![\w-])/i;
-const writes = (seg, printed) => FENCE_WRITER.test(seg) || FIND_DELETE.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg));
-// #5056: find's own delete action, after find in the same segment (gfind is GNU find's name on a Mac)
-const FIND_DELETE = thenLater(SEGMENTS, String.raw`(?<![\w.-])g?find(?:\.exe)?(?![\w.-])`, String.raw`(?<![\w-])-delete(?![\w-])`);
+const writes = (seg, printed) => FENCE_WRITER.test(seg) || FIND_ACTION.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg));
+// #5056, #5074: find's own actions that delete or write a file, after find in the same segment (gfind is GNU find's name
+// on a Mac)
+const FIND_ACTION = thenLater(SEGMENTS, String.raw`(?<![\w.-])g?find(?:\.exe)?(?![\w.-])`, String.raw`(?<![\w-])-(?:delete|fprint0?|fprintf|fls)(?![\w-])`);
 // #5050: cmd takes its switches written against the command (rd/s/q), which the writer words' end does not allow
 const CMD_SWITCHED = /(?<![\w.\\/-])(?:rd|rmdir|del|erase)(?:\/[a-z](?::[\w-]*)?)+(?![\w.\\/-])/i;
 // an interpreter writes only when its code says so (review I3: node x.mjs ~/.claude/settings.json is a read)
