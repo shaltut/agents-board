@@ -1567,6 +1567,8 @@ test('a file object of a protected file writes through a member however the memb
     (f) => `(gi ${f}).SetUnixFileMode.Invoke(0)`, (f) => `(gi ${f}).psobject.Methods.Item('Delete').Invoke()`, (f) => `'${f}' |\n  gi |\n  % Delete`,
     (f) => `(gi ${f}).PSObject.Methods.Match('Delete')[0].Invoke()`, (f) => `foreach ($f in gci ${f}) { $f.Delete.Invoke() }`, (f) => `[System.IO.FileInfo[]]'${f}' | % Delete`,
     (f) => `Resolve-Path ${f} | % { (gi $_).Delete.Invoke() }`, (f) => `(& gi ${f}).Delete.Invoke()`, (f) => `(gi -LiteralPath ${f}).'MoveTo'.Invoke('y')`,
+    // ForEach-Object's parameter shortened, joined with a colon, or after another one
+    (f) => `gi ${f} | % -MemberName:Delete`, (f) => `gi ${f} | % -Mem Delete`, (f) => `gi ${f} | % -a 'y' MoveTo`, (f) => `gi ${f} | ForEach-Object -Verbose Delete`,
   ];
   const reads: ((f: string) => string)[] = [
     (f) => `(gi ${f}).UnixFileMode`, (f) => `(gi ${f}).Name.Replace('a','b')`, (f) => `(gi ${f}).FullName.Replace('\\','/')`, (f) => `(Get-Content ${f}).Replace('a','b')`,
@@ -1574,7 +1576,8 @@ test('a file object of a protected file writes through a member however the memb
     (f) => `(gi ${f}).psobject.Properties['IsReadOnly'].Value`, (f) => `(gi ${f}).ForEach('FullName')`, (f) => `gi ${f} | % FullName`, (f) => `gi ${f} | Select-Object Name, LastWriteTime, Attributes`,
     (f) => `gci ${f} | % Length`, (f) => `ls ${f} | grep delete`, (f) => `ls ${f} && grep -rn "replace" src/`, (f) => `(ls ${f}).Count`, (f) => `if (Test-Path ${f}) { (gi ${f}).Length }`,
     (f) => `$a = (gi ${f}).Attributes; $a`, (f) => `$t = (gi ${f}).LastWriteTime`, (f) => `[IO.FileInfo]::new('${f}').Exists`, (f) => `(gi ${f}).CreationTime`,
-    (f) => `cat ${f} | sed 's/replace/x/'`, (f) => `ls ${f}; git log --grep=delete --oneline`,
+    (f) => `cat ${f} | sed 's/replace/x/'`, (f) => `ls ${f}; git log --grep=delete --oneline`, (f) => `gci ${f} | foreach { $_.Name }`, (f) => `gi ${f} | % { $_.Name }`,
+    (f) => `gci ${f} | ForEach-Object -MemberName FullName`, (f) => `gi ${f} | % -Process { $create }`,
   ];
   for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), targets.flatMap((f) => reads.map((w) => w(f))))(role), [], role);
 });
@@ -1592,7 +1595,7 @@ test('long runs of takers and member names are judged in time', () => {
   for (const c of [`gi .codex ${'.delete'.repeat(n)}`, `gi .codex .${' '.repeat(n * 6)}delete`, `gi .codex ${'% '.repeat(n * 2)}`, `gi .codex %${' '.repeat(n * 6)}x`, `gi .codex foreach${' '.repeat(n * 6)}x`,
     `gi .codex ${'foreach('.repeat(n)}`, `gi .codex ${'methods['.repeat(n)}`, `gi .codex ${"'isreadonly'".repeat(n)}`, `gi .codex 'isreadonly'${' '.repeat(n * 6)}x`, `gi .codex ${".value ".repeat(n)}`,
     `gi .codex ${"'attributes' .value ".repeat(n / 2)}`, `gi .codex .(${' '.repeat(n * 6)}x`, `gi .codex ${'.name.'.repeat(n)}replace`, `gi .codex .name${' '.repeat(n * 6)}x`, `${'gi '.repeat(n * 2)}.codex`,
-    `gi .codex ${'-membername '.repeat(n / 2)}`, `gi .codex ${'| '.repeat(n * 2)}`]) {
+    `gi .codex ${'-membername '.repeat(n / 2)}`, `gi .codex ${'| '.repeat(n * 2)}`, `gi .codex -m${' '.repeat(n * 6)}x`, `gi .codex -m:${' '.repeat(n * 6)}x`, `gi .codex ${'% a '.repeat(n)}`, `gi .codex ${'foreach a '.repeat(n / 2)}`]) {
     const t = process.hrtime.bigint();
     shell(c, 'builder');
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));

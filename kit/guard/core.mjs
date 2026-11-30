@@ -2131,8 +2131,10 @@ const OBJECT_MEMBER = new RegExp([
   // a string that is the name
   QUOTE_MARK + OBJECT_METHODS + QUOTE_MARK,
   String.raw`(?:foreach(?:-object)?[ \t]*\(|(?:methods|members)[ \t]*(?:\[|\.[ \t]*item[ \t]*\())[ \t]*` + QUOTE_MARK + 'open' + QUOTE_MARK,
-  // the bare name ForEach-Object takes
-  String.raw`(?:(?<![\w$])%|(?<![\w-])foreach(?:-object)?(?![\w-])|(?<![\w-])-m(?:embername)?(?![\w-]))[ \t]+(?:` + OBJECT_METHODS + String.raw`|open)(?![\w-])`,
+  // the bare name ForEach-Object takes: after -MemberName, shortened or joined by a colon too, or anywhere before a
+  // block after % or foreach (-a 'y' MoveTo)
+  String.raw`(?<![\w-])-m(?:e[a-z]{0,8})?[ \t:][ \t]*(?:` + OBJECT_METHODS + String.raw`|open)(?![\w-])`,
+  String.raw`(?:(?<![\w$])%|(?<![\w-])foreach(?:-object)?(?![\w-]))[^{\r\n]{0,200}?(?<![\w.\\/$-])(?:` + OBJECT_METHODS + String.raw`|open)(?![\w.\\/-])`,
   // a property set: .('IsReadOnly') = , .ForEach('IsReadOnly', $true), .psobject.Properties['IsReadOnly'].Value =
   String.raw`\.[ \t]*(?:\([ \t]*)?` + QUOTE_MARK + '?' + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`?(?:[ \t]*\))?[ \t]*[-+]?=(?!=)`,
   String.raw`foreach(?:-object)?[ \t]*\([ \t]*` + QUOTE_MARK + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`[ \t]*,`,
