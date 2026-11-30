@@ -1750,6 +1750,33 @@ const SYSTEM_ABOVE_DIR = new RegExp(String.raw`(?:${DATA_VAR}|${DATA_NAMED})[\\/
 const SYSTEM_RELATIVE = new RegExp(String.raw`(?<![^\s"'=:(>\x60])(?:\.[\\/]+)?${SYSTEM_OPENCODE}(?=[\\/\s"';&|)<>\x60]|$)`, 'i');
 // making the folder is how a plugin gets in, so there mkdir counts as a write
 const MAKES_FOLDER = /(?<![\w.\\/-])(?:mkdir|md)(?![\w.\\/-])/i;
+const MAKES_BY_CALL = /(?<!\w)(?:createdirectory|extracttodirectory)(?!\w)/i;
+// PR 299 review: the folder can also be put together from its parent and its name (New-Item -Path <parent> -Name
+// opencode, Join-Path in either order, [IO.Path]::Combine), or come with what is copied or extracted into ProgramData
+const OPENCODE_STEP = new RegExp(String.raw`(?<![^\s"'(,=:\\/\x60])${SYSTEM_OPENCODE}(?=[\\/\s"'),;&|<>\x60]|$)`, 'i');
+// a word that is ProgramData itself, or another of the parents itself (as pathWords gives it: / only)
+const SYSTEM_DRIVE = String.raw`(?:%SystemDrive%|!SystemDrive!|\$\{?(?:env:)?SystemDrive\}?)`;
+const DATA_ITSELF = new RegExp(String.raw`^(?:${DATA_VAR}|(?://[^/]+/[a-z]\$|(?://\?/)?[a-z]:|/(?:(?:mnt|cygdrive)/)?[a-z]|${SYSTEM_DRIVE})/(?:programdata|progra~\d|users/all/? users))$`, 'i');
+const PARENT_ITSELF = /^\/(?:private\/)?etc$|library\/application\/? support$/i;
+const PATH_WORD = /"[^"]*"|'[^']*'|[^\s(),"';]+/g;
+// a segment's words as paths: quotes, an option's name, doubled and trailing separators off
+const pathWords = (seg) => (seg.match(PATH_WORD) ?? []).map((w) => {
+  const p = w.replace(/^["']|["']$/g, '').replace(/^--?(?:[a-z](?=["'$%\\/]|[a-z]:[\\/])|[\w-]+[=:])/i, '').replace(/\\/g, '/').replace(/(?!^)\/{2,}/g, '/');
+  let end = p.length;
+  while (end > 1 && (p[end - 1] === '/' || p[end - 1] === '.')) end--;
+  return p.slice(0, end);
+});
+const composed = (seg) => OPENCODE_STEP.test(seg) && pathWords(seg).some((p) => DATA_ITSELF.test(p) || PARENT_ITSELF.test(p));
+const JOINS = /(?<![\w-])join-path(?![\w-])|path\]::combine/i; // there ProgramData is the start of a path, not the target
+const UNPACKS = /(?<![\w.\\/-])(?:unzip|tar|7z|7za|expand-archive|(?:git|gh[ \t]+repo)[ \t]+clone)(?![\w.\\/-])/i;
+// icacls with no switch that changes anything only lists permissions
+const ACL_LISTING = /^\s*(?:[^\s;&|]*[\\/])?icacls(?:\.exe)?(?![\w.-])(?![^;&|]*[ \t]\/{1,2}(?:grant|deny|remove|setowner|inheritance|inheritancelevel|reset|restore|setintegritylevel|substitute)(?![a-z]))/i;
+// whether what a writing segment writes to is ProgramData itself; there: the shell stands in it
+const targetsData = (seg, there) => {
+  if (ACL_LISTING.test(seg)) return false;
+  const words = pathWords(seg);
+  return (!JOINS.test(seg) && words.some((p) => DATA_ITSELF.test(p))) || (there && (words.includes('.') || UNPACKS.test(seg)));
+};
 // the cd argument is in the fence: anything under .claude-board, or the .claude folder itself
 const IN_BOARD_DIR = /(?:^|[\\/~])\.claude-board\.*(?:[\\/]|$)/i;
 const IS_CLAUDE_DIR = /(?:^|[\\/~])(?:\.claude\.*|claude~\d)[\\/]*$/i;
@@ -3051,7 +3078,7 @@ function redirects(seg, anyTarget, also = null) {
 }
 // Stripping only removes text, so a raw command naming neither a fence path nor the installer cannot name one stripped:
 // skip the second stripMessages (the costly step on big heredocs) for nearly every command.
-const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini|opencode|XDG_CONFIG_HOME|tui\.json|\.["'\\]{0,4}p["'\\]{0,4}i|pi~\d/i;
+const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini|opencode|XDG_CONFIG_HOME|tui\.json|programdata|progra~\d|allusersprofile|all\\? users|\.["'\\]{0,4}p["'\\]{0,4}i|pi~\d/i;
 // a URL names a remote file, never a local one (review 68-I1: curl https://x/.agents/hooks.json -o /tmp/h.json is a read)
 // (a scheme of two or more letters: C://Users/... is a drive, not a URL)
 const URL_WORD = /(?<![\w+.-])[a-z][a-z\d+.-]+:\/\/[^\s"';&|)>]*/gi;
@@ -3126,13 +3153,14 @@ function fenceWriteOne(command) {
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
   if (GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
   const named = fencePath(text);
-  // #5058: a cd toward the machine-wide OpenCode folder, which the command may then name by its relative name
-  if (!named && !(/openco/i.test(text) && SYSTEM_ABOVE.test(text))) return null;
+  // #5058: a parent of the machine-wide OpenCode folder, which the command may cd into, join a name to, or write to
+  const parent = SYSTEM_ABOVE.test(text);
+  if (!named && !parent) return null;
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (named && DEFINES_FN.test(blankQuoted(text))) return FENCE;
   if (named && (text.match(SEGMENTS) ?? []).some(cutsGitCall)) return FENCE;
-  let inFence = false, above = false;
+  let inFence = false, above = false, inData = false;
   const printed = lonePrint(command);
   for (const seg of text.match(SEGMENTS) ?? []) {
     // #4590: a cd's own redirect is opened by the shell before cd runs, so it is judged by its own target, never skipped
@@ -3140,14 +3168,18 @@ function fenceWriteOne(command) {
       if (redirects(seg, false)) return FENCE;
       inFence = fenceDir(seg) || (above && SYSTEM_RELATIVE.test(` ${cdArgument(seg)}`));
       above = !inFence && endsAboveSystem(seg);
+      inData = !inFence && parent && pathWords(cdArgument(seg)).some((p) => DATA_ITSELF.test(p));
       continue;
     }
-    const relative = above && SYSTEM_RELATIVE.test(seg);
-    const names = relative || fencePath(seg);
+    const makes = MAKES_FOLDER.test(seg) || MAKES_BY_CALL.test(seg);
+    if (parent && (makes || writes(seg, printed)) && targetsData(seg, inData)) return FENCE;
+    const relative = above && (SYSTEM_RELATIVE.test(seg) || (OPENCODE_STEP.test(seg) && pathWords(seg).includes('.')));
+    const joined = parent && composed(seg);
+    const names = relative || joined || fencePath(seg);
     if (!names && !inFence) continue;
     if (redirects(seg, inFence && !names, relative ? SYSTEM_RELATIVE : null)) return FENCE;
     if (writes(seg, printed)) return FENCE;
-    if (MAKES_FOLDER.test(seg) && (relative || systemPath(seg))) return FENCE;
+    if (makes && (relative || joined || systemPath(seg))) return FENCE;
   }
   return null;
 }

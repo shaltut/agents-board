@@ -178,8 +178,30 @@ const SYSTEM_WRITES = [
   'cd /etc && cp a.js opencode/plugins/', 'cp a.js "/Library/Application Support/opencode/plugins/"', String.raw`cp a.js /Library/Application\ Support/opencode/plugins/`,
   'cd "/Library/Application Support/opencode" && echo x > plugins/a.js', 'cd "/Library/Application Support" && cp -r /tmp/p opencode/plugins',
   'echo x>/etc/opencode/plugins/a.js', 'cp a.js /etc/./opencode/plugins/', 'cp a.js C:/ProgramData/x/../opencode/plugins/',
+  // PR 299 review: the folder put together from its parent and its name, in any order
+  String.raw`New-Item -Path C:\ProgramData -Name opencode -ItemType Directory`, 'New-Item -Name opencode -Path $env:ProgramData -ItemType Directory', 'ni -ItemType Directory -Name:opencode -Path:C:\\ProgramData',
+  String.raw`Copy-Item a.js (Join-Path -Path C:\ProgramData -ChildPath opencode)`, 'Copy-Item a.js (Join-Path -ChildPath opencode -Path $env:ProgramData)',
+  "Copy-Item a.js ([IO.Path]::Combine($env:ProgramData,'opencode','plugins'))", "[IO.Directory]::CreateDirectory([IO.Path]::Combine($env:ProgramData,'opencode'))",
+  String.raw`Set-Content (Join-Path 'C:\ProgramData' 'opencode\plugins\a.js') x`, "Copy-Item a.js (Join-Path -ChildPath 'opencode/plugins' -Path /etc)",
+  // PR 299 review: whatever writes, copies, moves, extracts or creates into ProgramData itself can make the folder
+  String.raw`Copy-Item -Recurse C:\tmp\x\opencode $env:ProgramData`, String.raw`Expand-Archive x.zip -DestinationPath $env:ProgramData`, 'Expand-Archive x.zip C:\\ProgramData\\',
+  'cp -r /tmp/x/opencode /c/ProgramData', 'cp -r /tmp/x/opencode /c/ProgramData/', 'cp -r /tmp/x/opencode "$PROGRAMDATA"', 'cp -r /tmp/x/opencode /mnt/c/ProgramData/.', 'mv /tmp/x/opencode C:/ProgramData',
+  'cp -t /c/ProgramData -r /tmp/x/opencode', 'cp --target-directory=/c/ProgramData -r /tmp/x/opencode', String.raw`robocopy C:\tmp\x %ProgramData% /E`, String.raw`xcopy /e /i C:\tmp\x C:\PROGRA~3`,
+  String.raw`Move-Item C:\tmp\x\opencode -Destination 'C:\Users\All Users'`, 'unzip x.zip -d /c/ProgramData', 'tar -xf x.tgz -C /c/ProgramData', String.raw`7z x x.zip -oC:\ProgramData`,
+  String.raw`Copy-Item -Recurse C:\tmp\x\* -Destination:$env:ALLUSERSPROFILE`, String.raw`Copy-Item a.js,b.js \\localhost\C$\ProgramData`, '[IO.Compression.ZipFile]::ExtractToDirectory("x.zip", $env:ProgramData)',
+  'cd /c/ProgramData && cp -r /tmp/x/opencode .', 'cd /c/ProgramData && cp -r /tmp/x/opencode ./', String.raw`cd $env:ProgramData; Copy-Item -Recurse C:\tmp\x\opencode .\ `,
+  'cd /c/ProgramData && unzip /tmp/x.zip', String.raw`Set-Location C:\ProgramData; Expand-Archive C:\tmp\x.zip`, 'cd /c/ProgramData && tar -xzf /tmp/x.tgz', 'cd /c/ProgramData && git clone https://example.invalid/x/opencode',
+  String.raw`Expand-Archive x.zip \\?\C:\ProgramData`, String.raw`xcopy /e /i C:\tmp\x %SystemDrive%\ProgramData`, String.raw`Copy-Item -Recurse C:\tmp\x\opencode $env:SystemDrive\ProgramData`,
+  'cd /d C:\\ProgramData && xcopy /e /i C:\\tmp\\x .',String.raw`icacls C:\ProgramData /grant Users:(OI)(CI)F`, 'icacls C:/ProgramData //setowner someone', 'cp -r /tmp/x/opencode /etc', 'cd /etc && cp -r /tmp/x/opencode .', 'mv /tmp/x/opencode "/Library/Application Support"',
 ];
 const SYSTEM_FINE = [
+  // PR 299 review: other tools' folders under ProgramData, and reads of it, stay open
+  'icacls C:/ProgramData', String.raw`icacls C:\ProgramData /findsid someone /t`, 'icacls C:/ProgramData | head -5',
+String.raw`Copy-Item C:\ProgramData\chocolatey\logs\choco.log C:\w\logs`, 'cp /c/ProgramData/Docker/config/daemon.json /tmp/', 'choco install jq', 'ls C:/ProgramData', 'Get-ChildItem $env:ProgramData',
+  String.raw`Set-Content $env:ProgramData\other\a.txt x`, String.raw`mkdir C:\ProgramData\other`, 'cd /c/ProgramData && ls', 'cd /c/ProgramData/chocolatey && cp a.log /tmp/', 'cd /c/ProgramData && cat chocolatey/log.txt > /tmp/x',
+  String.raw`New-Item -Path C:\ProgramData\myapp -ItemType Directory`, "Copy-Item a.js (Join-Path $env:ProgramData 'myapp')", String.raw`rg opencode C:\ProgramData`, 'Get-ChildItem C:\\ProgramData > list.txt',
+  'cp -r src/ProgramData /tmp/x', 'cp a.js ./ProgramData', 'cp a.js ~/w/ProgramData', 'cd /c/ProgramData && cd /tmp && cp -r x .', 'du -sh /c/ProgramData', String.raw`Test-Path (Join-Path $env:ProgramData opencode)`,
+  String.raw`Copy-Item C:\ProgramData\chocolatey\a.log C:\w\opencode\logs`, 'cp /etc/hosts C:/w/opencode/', 'cp a.conf /etc', String.raw`Get-Content $env:ProgramData\x.json | Set-Content out.json`,
   'cat /c/ProgramData/opencode/opencode.json', 'ls "/Library/Application Support/opencode"', String.raw`Get-Content $env:ProgramData\opencode\opencode.json`, 'ls /etc/opencode/plugins',
   'cd /etc && cat hosts', 'cd /etc && opencode --version', 'cd /c/ProgramData && ls opencode', 'cp x C:/ProgramData/other/x', 'cp a.js ~/w/app/opencode/x.js', 'cp a.js src/etc/opencode/x.js',
   'cp /etc/hosts /tmp/h', 'echo opencode > notes.txt', 'cd /c/ProgramData/chocolatey && cp a b', 'mkdir -p src/programdata', 'rg -n "ProgramData" cli',
@@ -204,7 +226,9 @@ test('#5058: no seat writes, deletes, links or steps into OpenCode\'s machine-wi
 test('#5058: long runs of the machine folder\'s words are judged in time', () => {
   const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
   for (const c of ['cp x ' + kb('/etc/'), 'cp x ' + kb('$env:ProgramData\\'), 'cp x ' + kb('$PROGRAMDATA '), 'cp x ' + kb('Library/Application\\ '), kb('cd /etc; ') + 'cp a opencode/x',
-    'cp x ' + kb('programdata/') + 'opencode', 'cp x %ProgramData%' + ' '.repeat(100000) + 'x', 'cp x "$PROGRAMDATA' + '"'.repeat(100000), 'cp x C:' + '\\'.repeat(100000) + 'etc']) {
+    'cp x ' + kb('programdata/') + 'opencode', 'cp x %ProgramData%' + ' '.repeat(100000) + 'x', 'cp x "$PROGRAMDATA' + '"'.repeat(100000), 'cp x C:' + '\\'.repeat(100000) + 'etc',
+    'cp ' + '-'.repeat(100000) + ' $env:ProgramData', 'cp -' + 'a'.repeat(100000) + '! $env:ProgramData', 'cp x C:/ProgramData' + '/.'.repeat(50000) + 'x', 'cp x ' + kb('$env:ProgramData '),
+    kb('cd /c/ProgramData; cp a .; '), kb('cp opencode /etc; '), 'cp x ' + kb('"ProgramData ') + 'opencode', 'cp ' + kb('opencode ') + '/etc']) {
     const t = process.hrtime.bigint();
     shell(c, 'builder');
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
