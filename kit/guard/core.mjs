@@ -1261,7 +1261,10 @@ const RUNS_ENV = /^(GIT_EXTERNAL_DIFF|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_
 const SWITCH = /^(?:true|false|yes|no|on|off|[01])?$/i;
 // a config key whose value git runs as a command (alias and include are gitHides' own)
 // (a switch or an empty value runs nothing: core.fsmonitor=false, credential.helper= clears the helpers)
+const HOOKS_SETTING = /^core\.hookspath$/i;
+const HOOKS_SETTING_WHY = (setting) => `${setting} points git at another folder of hooks, which run unjudged in every call: a squad seat never sets it (#5138). Hooks are Ahmed's: cb ask`;
 function keyRuns(key, value, isEnv) {
+  if (HOOKS_SETTING.test(key) && (isEnv || value !== '')) return true; // a folder of hooks, even one named false (#5138)
   if (!isEnv && SWITCH.test(value)) return false;
   if (/^core\.pager$/i.test(key) || /^pager\./i.test(key)) return isEnv || !PAGER_OK.test(value);
   return !ALIAS_KEY.test(key) && (GIT_RUNS_KEY.test(key) || /\.driver$/i.test(key));
@@ -1396,6 +1399,7 @@ function valueRuns(setting, value, role, text) {
 function gitRuns(w, i, j, role, text) {
   const found = runsValues(w, i, j);
   for (const [setting, value] of found) {
+    if (role && HOOKS_SETTING.test(setting.replace(/^git config /i, ''))) return HOOKS_SETTING_WHY(setting);
     const why = value && valueRuns(setting, value, role, text);
     if (why) return why;
   }
@@ -4189,11 +4193,18 @@ export function editTargets(input) {
 // spaces dropped (Windows drops them: .codex.\hooks.json is .codex\hooks.json). The shims add the resolved and real forms
 // (editPathForms), since core has no fs.
 const trimSegments = (p) => p.split(/([\\/]+)/).map((s, i) => (i % 2 || /^\.\.?$/.test(s) ? s : s.replace(/[. ]+$/, '') || s)).join('');
+// #5137: a git folder or a .git file is never a seat's to edit: .git/config and config.worktree (command-running settings),
+// .git/hooks, a worktree's .git file (its gitdir pointer) and the rest of a shared git folder run or steer git in every
+// checkout. Any segment .git (trailing dots, a stream suffix and the 8.3 GIT~1 count), at or above the target. A name like
+// .gitignore or .github is another segment and stays ordinary work.
+const GIT_SEGMENT = /(?:^|[\\/])(?:\.git|git~\d)\.*(?::[^\\/]*)?(?=[\\/]|$)/i;
+const GIT_FENCE = 'the git folder (#5137): .git/config, git hooks and a worktree .git file run or steer git in every checkout, so a squad seat never edits them with an edit tool, as it never writes them from the shell. A change there is for Ahmed alone: cb ask';
 export function editFence(path) {
   if (typeof path !== 'string' || !path.trim()) return 'the edit names an empty target path';
   if (path.startsWith(UNEXPANDED)) return `the guard could not expand the Windows short name in ${path.slice(UNEXPANDED.length)} to the file it writes (PR 110 S3): name the file by its long name`;
   for (const p of new Set([path, trimSegments(path), fold(trimSegments(path))])) {
     if (fencePath(` ${p}`)) return FENCE;
+    if (GIT_SEGMENT.test(p)) return GIT_FENCE;
     if (secretPath(p)) return SECRET;
   }
   return null;
