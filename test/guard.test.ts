@@ -6,7 +6,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check, evaluate, foldUp, protectedPush, READ_ONLY_ROLES, ROLES, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
+import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
 import { parseClaudeInput, runClaudeShim } from '../kit/guard/shim-claude.mjs';
 import { runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { runOpencodeShim } from '../kit/guard/shim-opencode.mjs';
@@ -3847,5 +3847,69 @@ test('#4921: many reads cut at the cap, with a held name, are read in linear tim
   const calls = call.repeat(Math.ceil(800000 / call.length));
   for (const [name, command] of [['python list', `python3 -c 'k=".env"; x=[${calls}]'`], ['python 200 KB', `python3 -c 'k=".env"; x=[${calls.slice(0, 200000)}]'`]]) {
     withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
+// #4923, #5061: text inside a search pattern is not a command; the same names run, written to or piped stay refused
+const search = (command: string, shell: 'bash' | 'powershell' = 'bash') => evaluate({ tool: 'shell', command, role: 'builder', shell });
+test('#4923, #5061: a read-only search whose pattern names a process start or a fence file is allowed', () => {
+  const rows = [
+    // #5061, as the card has it
+    String.raw`cd /c/w/t5012 && grep -n "matcher\|'Grep'\|\"Grep\"\|Grep|" kit/guard/install.mjs kit/guard/shim-claude.mjs hooks/*.json 2>/dev/null | head -30; grep -n "Grep\|Read(" kit/permissions/builder.json | head -40`,
+    'grep -n "node kit/guard/install.mjs" docs/ops/maintain.md',
+    'grep -rn ".claude/settings.json" cli | head',
+    'rg -n "install.mjs|opencode.json" kit hooks',
+    // #4923: process-listing and process-start names in the pattern
+    'grep -n "wmic process call create" cli/update-install.ts',
+    'grep -rnE "Get-CimInstance|Win32_Process|Create|tasklist" cli/update-install.ts',
+    "grep -nE 'Win32_Process.*Create' cli/update-install.ts | head -5",
+    'grep -e "wmic process call create" -n cli/update-install.ts',
+    'grep -A 3 "wmic process call create" cli/update-install.ts',
+    String.raw`findstr /n /c:"wmic process call create" cli\update-install.ts`,
+    "Select-String -Pattern 'wmic process call create' -Path cli/update-install.ts",
+    'cat cli/update-install.ts | grep "schtasks /create" | wc -l',
+  ];
+  for (const command of rows) {
+    const shell = /^(?:findstr|Select-String)/.test(command) ? 'powershell' : 'bash';
+    assert.equal(search(command, shell).allow, true, command.slice(0, 90));
+  }
+});
+
+test('#4923, #5061: the same names run, written to or piped into a shell are still refused', () => {
+  const rows = [
+    'grep x f; wmic process call create calc',
+    'wmic process call create calc',
+    'grep -n "wmic process call create" f $(wmic process call create calc)',
+    'grep "$(wmic process call create calc)" f',
+    'grep "`wmic process call create calc`" f',
+    'grep -n "wmic process call create" cli/update-install.ts > .claude/settings.json',
+    'grep -rn x cli | tee .claude/settings.json',
+    'grep -rn x cli >> opencode.json',
+    'grep -rn "wmic process call create" cli | sh',
+    'grep -rn "wmic process call create" cli | bash -c "wmic process call create calc"',
+    'grep x f; node kit/guard/install.mjs',
+    'grep x f && cp a .claude/settings.json',
+    'grep "install.mjs" f & node kit/guard/install.mjs',
+    'rg --pre "wmic process call create calc" x f',
+    'grep -n "wmic process call create" f <<< "wmic process call create"',
+    'grep -n x f | xargs -I{} wmic process call create {}',
+    'find . -exec grep "x" {} ; -exec wmic process call create calc ;',
+    'sort -o .claude/settings.json f; grep "install.mjs" f',
+  ];
+  for (const command of rows) assert.equal(search(command).allow, false, command.slice(0, 90));
+  // PowerShell does not take a backslash before a quote as part of the string, so the text after it is a command
+  assert.equal(search(String.raw`grep "a\" ; wmic process call create calc ; "`, 'powershell').allow, false, 'powershell quote');
+});
+
+test('#4923, #5061: long runs of search words, quotes and separators are read in linear time', () => {
+  // the reading itself at 800 KB; the whole verdict at 200 KB, where the rules after it (as slow on main) fit the budget
+  const budget = machineBudget();
+  const kb = (s: string, n = 800000) => s.repeat(Math.ceil(n / s.length));
+  for (const [name, command] of [['flags', 'grep ' + kb('-n ')], ['patterns', 'grep ' + kb('"a" ')], ['pipes', kb('grep x f | ') + 'wc'],
+    ['segments', kb('grep x f; ')], ['open quote', 'grep "' + kb('a')], ['open single quote', "grep '" + kb('a ')], ['escapes', 'grep "' + kb('\\a')],
+    ['redirects', kb('grep x f 2>/dev/null; ')], ['values', 'grep ' + kb('-A 3 ')], ['dollars', 'grep "' + kb('$ ') + '"'], ['moves', kb('cd a; ') + 'grep x f']] as const) {
+    withinBudget(`${name}, read`, (again) => sparePatterns(command + ' '.repeat(again), 'bash'), budget);
+    const small = command.slice(0, 200000);
+    withinBudget(`${name}, judged`, (again) => evaluate({ tool: 'shell', command: small + ' '.repeat(again), role: 'builder', shell: 'bash' }), budget);
   }
 });
