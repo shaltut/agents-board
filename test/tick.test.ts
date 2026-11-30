@@ -331,8 +331,7 @@ test('#5127: an intentional closed PR is quiet only on a done card with the matc
     prs[20 + i] = { state: 'CLOSED', headRefOid: '1'.repeat(40), mergeable: 'UNKNOWN' };
     await sql`select cb.task_add(project => 'demo', title => 'completed change', status => 'in_progress', actor => 'orch@test')`;
     // Exercise the existing CLI: a lead can record the decision while closing the card, or with cb edit later.
-    const args = ['done', id, 'closed on purpose', '--pr', pr, ...(marker ? ['--link', 'pr_closed=' + marker] : [])];
-    if (i === 1) args.splice(args.indexOf('--link'), 2);
+    const args = ['done', id, 'closed on purpose', '--pr', pr, ...(marker && i !== 1 ? ['--link', 'pr_closed=' + marker] : [])];
     const r = cb(args);
     assert.equal(r.code, 0, r.err);
     if (i === 1) assert.equal(cb(['edit', id, '--link', 'pr_closed=' + marker]).code, 0);
@@ -356,14 +355,14 @@ test('#5127: an intentional closed PR is quiet only on a done card with the matc
 test('#5127: a matching pr_part marks a partial merge without hiding other PR drift', async () => {
   const sql = await db();
   const rows = [
-    { status: 'backlog', state: 'MERGED', marker: 'pr_part', value: URL + '30', quiet: true },
-    { status: 'in_progress', state: 'MERGED', marker: 'pr_part', value: URL + '31', quiet: true },
-    { status: 'backlog', state: 'MERGED', marker: 'pr_part', value: URL + '99', quiet: false },
-    { status: 'in_progress', state: 'MERGED', marker: 'pr_closed', value: URL + '33', quiet: false },
-    { status: 'in_progress', state: 'CLOSED', marker: 'pr_part', value: URL + '34', quiet: false },
-    { status: 'done', state: 'CLOSED', marker: 'pr_part', value: URL + '35', quiet: false },
-    { status: 'cancelled', state: 'OPEN', marker: 'pr_closed', value: URL + '36', quiet: false },
-    { status: 'in_progress', state: 'MERGED', marker: 'pr_part', value: 'true', quiet: false },
+    { status: 'backlog', state: 'MERGED', marker: 'pr_part', value: URL + '30' },
+    { status: 'in_progress', state: 'MERGED', marker: 'pr_part', value: URL + '31' },
+    { status: 'backlog', state: 'MERGED', marker: 'pr_part', value: URL + '99' },
+    { status: 'in_progress', state: 'MERGED', marker: 'pr_closed', value: URL + '33' },
+    { status: 'in_progress', state: 'CLOSED', marker: 'pr_part', value: URL + '34' },
+    { status: 'done', state: 'CLOSED', marker: 'pr_part', value: URL + '35' },
+    { status: 'cancelled', state: 'OPEN', marker: 'pr_closed', value: URL + '36' },
+    { status: 'in_progress', state: 'MERGED', marker: 'pr_part', value: 'true' },
   ];
   const prs: Record<string, any> = {};
   for (const [i, row] of rows.entries()) {

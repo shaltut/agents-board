@@ -62,7 +62,6 @@ test('cb help <topic> and cb help <command> print the detailed page; -h on a com
   assert.match(cb(['help', 'project']).out, /cb iam orch@<machine> <slug>/);
 });
 
-// #4755: in a herdr pane with no CB_ACTOR, help looked the pane's binding up first, so it failed with the board down
 test('#5127: tick help shows PR-specific markers for intentional closes and partial merges', () => {
   const r = cb(['help', 'tick']);
   assert.equal(r.code, 0, r.err);
@@ -80,6 +79,7 @@ test('#5127: edit help explains the intentional-close and partial-merge link key
   assert.match(r.out, /exact.*links\.pr/);
 });
 
+// #4755: in a herdr pane with no CB_ACTOR, help looked the pane's binding up first, so it failed with the board down
 test('cb help never needs the board: a herdr pane with no CB_ACTOR and a closed port still prints the manual', () => {
   const down = { ...REFUSED, CB_ACTOR: '', HERDR_PANE_ID: P };
   for (const args of [['help'], ['help', 'jobs'], []]) {
