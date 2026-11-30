@@ -2897,10 +2897,32 @@ function withoutScriptBody(command) {
   }
   return command; // no closing line: nothing is skipped
 }
+// #5161: a builtin that sets or removes variables, given a seat variable in quotes (export "CB_ROLE=x", export "CB_ROLE"=x, unset
+// 'CB_AGENT'): the shell takes the quotes off. The quoted text is blanked in the reading above, so each word of such a
+// segment is read with its quotes off here. Only a segment that starts with the builtin; one pass over its words: linear
+const QUOTED_SET_BUILTIN = /^[ \t(){]*(?:(?:sudo|command|builtin|nohup|time)[ \t]+)*(export|declare|typeset|readonly|local|unset|env|setx)(?![\w.-])([\s\S]*)$/i;
+const QUOTED_SET_PRE = /export|declare|typeset|readonly|local|unset|env|setx/i;
+const QUOTED_WORDS = /(?:[^\s"']+|"[^"]*"|'[^']*')+/g;
+const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
+const SEAT_WORD_NAME = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
+function quotedSeatSet(raw) {
+  if (!QUOTED_SET_PRE.test(raw) || !/["']/.test(raw)) return false;
+  for (const seg of raw.match(SEGMENTS) ?? []) {
+    const m = QUOTED_SET_BUILTIN.exec(seg);
+    if (!m) continue;
+    const removes = m[1].toLowerCase() === 'unset';
+    for (const word of m[2].match(QUOTED_WORDS) ?? []) {
+      const bare = word.replace(/["'\\]/g, '');
+      if (SEAT_WORD_SET.test(bare) || (removes && SEAT_WORD_NAME.test(bare))) return true;
+    }
+  }
+  return false;
+}
 // takerText: what the taker walk reads (#4949). typed: the command is the tool call's own, not a script file's text (#4758)
 function seatVarChangeOne(command, takerText, typed = true) {
   const raw = (typed ? seatText : (text) => stripMessages(text))(String(command ?? ''));
   const t = SEAT_RUNS_CODE.test(raw) ? raw : blankQuoted(raw);
+  if (quotedSeatSet(raw)) return SEAT_VARS_CHANGE;
   if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t)) return SEAT_VARS_CHANGE;
   if (NAME_ASSIGNER.test(raw) && (hiddenNameref(raw) || assignsThrough(raw))) return SEAT_VARS_CHANGE;
   for (const seg of t.match(SEGMENTS) ?? []) {
