@@ -1,7 +1,7 @@
 // cb help: the agent's manual. Kept apart from cb.ts so commands added in parallel merge cleanly.
 // Adding a command? Add its entry to GROUPS below; test/help.test.ts fails until every `case` in cb.ts has one.
 import { SETTLE_WINDOW_MS } from './notice-hold.ts';
-import { MAC_CAP } from '../shared/squad-limits.ts';
+import { MAC_CAP } from './squad-limits.ts';
 
 // reads (#4515): the command only reads (selects and stable functions), so after a lost board connection running it
 // again is safe (cli/connect-retry.ts onlyReads). true: every form; a list: only these first arguments ('' = none,

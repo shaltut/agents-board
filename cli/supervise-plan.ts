@@ -1,7 +1,7 @@
 // The supervisor's pure planner: from the board's facts and herdr's, decide this tick's restores, starts, closes and notes.
 import { herdrName, launchFor, runsOn, seatSpec, wantList, type Launch, type Squad, type Want } from './squad-up.ts';
 import type { AgentKind } from './agents/index.ts';
-import { MAC_CAP } from '../shared/squad-limits.ts';
+import { MAC_CAP } from './squad-limits.ts';
 
 export type Session = { actor: string; role: string; area: string | null; repo: string; machine: string | null; pane: string | null; live: boolean;
   holds: number; questions: number; jobs: number; asks: number; last_event: string | null; closing: boolean; last_restore: string | null;

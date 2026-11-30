@@ -6,7 +6,7 @@ import { getAdapter, isAgentKind, mcpGateOk, type AgentKind } from './agents/ind
 import type { AgentAdapter, LaunchSpec } from './agents/types.ts';
 import { homeTrust, type TrustCheck } from './squad-trust.ts';
 import { EFFORTS } from './agents/effort.ts';
-import { MAC_CAP } from '../shared/squad-limits.ts';
+import { MAC_CAP } from './squad-limits.ts';
 
 // machine.repo: the one repo's folder of a squad without repos; with repos each repo lists its own paths (#3703)
 // machine.workspace: the herdr workspace (its label) new sessions open in; none: herdr's focused one (#3719)

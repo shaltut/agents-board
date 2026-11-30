@@ -195,7 +195,7 @@ test('#5212: squad_set accepts twelve Mac sessions, then refuses thirteen with t
 });
 
 test('#5212: the SQL Mac cap and its refusal text agree with the shared TS constant', async () => {
-  const { MAC_CAP } = await import('../shared/squad-limits.ts');
+  const { MAC_CAP } = await import('../cli/squad-limits.ts');
   assert.equal(MAC_CAP, 12);
   const schema = readFileSync('db/schema.sql', 'utf8');
   assert.match(schema, new RegExp(`if mac > ${MAC_CAP} then raise exception 'macbook would run % sessions; the cap is ${MAC_CAP}'`));
