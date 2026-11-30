@@ -1611,7 +1611,7 @@ const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail
 const LINK_MAKERS = ['ln', 'gln', 'link', 'mklink', 'fsutil', 'createsymboliclink'];
 const SECRET_READER_RE = new RegExp(String.raw`(?:(?<![\w.$\\/-])|(?<=^|[\s;&|("'\x60])[^\s;&|"'()\x60]*[\\/])(?:${[...SECRET_READERS, ...LINK_MAKERS].join('|')})(?:\.(?:exe|com))?(?![\w.\\/-])|(?:^|[\s;&|(])\.(?=[ \t])|(?<![<\d])<(?![<(])`, 'i');
 const NEW_ITEM = /(?<![\w.$\\/-])(?:new-item|ni)(?![\w.\\/-])/i;
-const LINK_TYPE = /-(?:tw*|itw*|i)[ \t]*[: \t=][ \t]*["']?(?:hardlink|symboliclink|symlink|junction)/i;
+const LINK_TYPE = /-(?:t\w*|it\w*|i)[ \t]*[: \t=][ \t]*["']?(?:hardlink|symboliclink|symlink|junction)/i;
 const SECRET_READER = { test: (seg) => SECRET_READER_RE.test(seg) || (NEW_ITEM.test(seg) && LINK_TYPE.test(seg)) };
 const TEMPLATE_COPY = /^\s*(?:cp|copy|copy-item|cpi)\s+(?:-\S+\s+)*["']?[^\s"']+\.(?:example|sample|template|dist)["']?\s+["']?[^\s"']+["']?\s*$/i;
 const EXCLUDE = /--exclude(?:-dir)?=\S*/gi;
