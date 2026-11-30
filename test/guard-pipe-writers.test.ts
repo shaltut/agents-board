@@ -21,6 +21,11 @@ test('#5124: a writing cmdlet fed a fenced path through the pipe is refused; rea
     `gi ${F} | Remove-Item -OutBuffer 1`, `gi ${F} | Remove-Item -wv x`, `gi ${F} | Remove-Item -ErrorA Stop`, `gi ${F} | Set-Content -Va x`,
     `gi ${F} | Remove-Item -Path $PSItem`, `gi ${F} | Remove-Item -Path:$_`, `gi ${F} | Set-Content -Path $input`, `gi ${F} | Remove-Item -Path $dir`,
     `gi ${F} | % { Set-Content -LiteralPath ($_.FullName) x }`, `gi ${F} | Remove-Item -Bogus dist`,
+    // PR 320 third check: what a copy or move WRITES is its destination; one built from the piped object is the piped object
+    `gi ${F} | % { Copy-Item x $_ -Force }`, `gi ${F} | % { cp x $_ }`, `gi ${F} | % { Move-Item x $_ }`, `gi ${F} | Copy-Item -Path x -Destination { $_.FullName }`,
+    `gci .claude | % { Copy-Item x $_.FullName }`, `gi ${F} | % { Copy-Item x (Join-Path $_ settings.json) }`, `gi ${F} | Copy-Item x -Destination $_`,
+    `gi ${F} | % { Copy-Item -LiteralPath x -Destination $PSItem.FullName }`, `gi ${F} | % { copy x $_.PSPath }`, `gi ${F} | % { Move-Item $_ x }`, `gi ${F} | % { mv x $_ }`,
+    `gi ${F} | % { Move-Item -Path x -Destination $_ }`, `gi ${F} | Copy-Item`, `gi ${F} | % { Copy-Item (Join-Path $_ a) $_ }`,
     `gci .claude | Rename-Item -NewName x`, `gi ${F} | & Remove-Item`, `dir ${F} | Add-Content -Value x`, `gi ${F} | Remove-Item.exe`,
   ];
   const allowed = [
@@ -31,6 +36,7 @@ test('#5124: a writing cmdlet fed a fenced path through the pipe is refused; rea
     `gi ${F} | % { $n = 1; Set-Content out.txt $_ }`, `gi ${F} | Copy-Item dest.json`,
     `gi ${F} | Remove-Item -Path dist -Force`, `gi ${F} | Set-Content -Path out.txt -Value x`, `gi ${F} | Out-File -FilePath list.txt -Encoding utf8 -Width 80`,
     `gi ${F} | Set-Content -Value x out.txt`, `gi ${F} | Remove-Item -Path:dist`, `gi ${F} | Remove-Item -Confirm:$false dist`, `gi ${F} | Add-Content -Path 'log.txt' -NoNewline`,
+    `gi ${F} | % { Copy-Item $_ backup.json }`, `gi ${F} | Move-Item x y`, `gi ${F} | Copy-Item -Path src.json -Destination dst.json`, `gi ${F} | Rename-Item a b`,
     'gi README.md | Remove-Item', "'a' | Set-Content x.txt", 'ls dist | rm', 'gi src/x.ts | Move-Item -Destination y',
   ];
   for (const role of ['builder', 'lead']) {
