@@ -179,10 +179,10 @@ The body is required: -b "...", or a second quoted phrase after a quoted title (
       eg: 'cb broadcast "develop is frozen until 14:00Z" --project iris' },
   }],
   ['SHARED MEMORY', {
-    mem: { also: ['labels', 'link', 'pr', 'commit', 'branch', 'propose'], reads: ['find', 'list', 'show'], use: 'cb mem add [project|global] "<title>" -k fact|gotcha|rule|runbook [-b "<body>"] [-t <task>] [--review 30d] [--machine macbook]\ncb mem find "<words>" [--project <p>] [--all]\ncb mem list [project] [-k <kind>] [--all]\ncb mem show M<id>\ncb mem rule Q<id> ["<the rule in one line>"]\ncb mem supersede M<id> "<new title>" [-b "<body>"]\ncb mem retire M<id> ["why"]', topic: 'memory',
+    mem: { also: ['labels', 'link', 'pr', 'commit', 'branch', 'propose'], reads: ['find', 'list', 'show'], use: 'cb mem add [project|global] "<title>" -k fact|gotcha|rule|runbook [-b "<body>"] [-t <task>] [--review 30d] [--machine macbook]\ncb mem find "<words>" [--project <p>] [--all]\ncb mem list [project] [-k <kind>] [--all] [--unused]\ncb mem show M<id>\ncb mem rule Q<id> ["<the rule in one line>"]\ncb mem supersede M<id> "<new title>" [-b "<body>"]\ncb mem retire M<id> ["why"]', topic: 'memory',
       does: 'What every session on every machine should know: Ahmed\'s rules and rulings, facts about systems, known traps, runbooks. cb iam and cb brief show your project\'s; cb mem find before you ask Ahmed or raise a finding.',
       eg: 'cb mem add iris "develop has 3 DB suites failing before any PR; compare against base" -k gotcha -t 219 --review 7d',
-      more: 'A fact or gotcha you add is live at once, labelled team (not Ahmed), and drops out after 14 days unless renewed (--review sets the days); --propose holds it for Ahmed instead. A rule, ruling, runbook, a global entry, or anything that reads like an instruction or carries a URL is a proposal until Ahmed confirms it. Never secrets or personal data: they are refused; write where the value lives. cb mem find searches your bound project; when it has nothing it searches every other project and says so (--project pins it).' },
+      more: 'A fact or gotcha you add is live at once, labelled team (not Ahmed), and drops out after 14 days unless renewed (--review sets the days); --propose holds it for Ahmed instead. A rule, ruling, runbook, a global entry, or anything that reads like an instruction or carries a URL is a proposal until Ahmed confirms it. Never secrets or personal data: they are refused; write where the value lives. cb mem find searches your bound project; when it has nothing it searches every other project and says so (--project pins it). Returned search hits and new Already ruled citations count as uses, best effort. cb mem list --unused helps retirement review: never used first, then oldest last use, with counts/dates; normal list order stays the same.' },
   }],
   ['ORCHESTRATE', {
     supervise: { use: 'cb supervise [--dry-run|--once]', topic: 'orchestrate',
@@ -657,6 +657,8 @@ USE IT
   - Learned something the next session will trip on? cb mem add <project> "<one line>" -k gotcha -t <task>
   - add prints similar entries: if it is the same thing, keep one (cb mem supersede / cb mem retire).
   - Wrong or out of date: cb mem supersede M<id> "<new title>". Ahmed's entries: that only proposes; his stays until he confirms.
+  - Retirement review: cb mem list [project] --unused shows never used first, then oldest last use, with counts/dates.
+    Search hits and new Already ruled citations count as uses, best effort; a failed count write never blocks a read.
 NEVER
   - Secrets, tokens, passwords, connection strings, emails, phone numbers, ID numbers: refused. Write where the value lives.
   - Client content in a global entry: global reaches every session.

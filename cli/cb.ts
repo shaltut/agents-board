@@ -52,6 +52,7 @@ const OPTIONS = {
   sha: { type: 'string' }, card: { type: 'string' }, wait: { type: 'boolean' }, tail: { type: 'string' }, once: { type: 'boolean' },
   repo: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
   ended: { type: 'boolean' }, mine: { type: 'boolean' },
+  unused: { type: 'boolean' },
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
 } as const;
 
@@ -410,6 +411,7 @@ async function released(id: string) {
 /** cb mem <add|rule|find|list|show|supersede|retire>: shared memory. Confirming is Ahmed's, on the Memory page. */
 async function mem(): Promise<{ out?: string; json?: unknown }> {
   const [sub, ...a] = args;
+  if (o.unused && sub !== 'list') throw new Error('--unused goes with cb mem list [project] --unused');
   const after = (m: any, verb: string) => {
     const head = m.status === 'active'
       ? `M${m.id} ${m.kind} ${verb}${m.authority === 'ahmed' ? '' : ` (team, not Ahmed${m.review_after ? `; review ${String(m.review_after).slice(0, 10)}` : ''})`}: ${m.title}`
@@ -449,8 +451,11 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
     }
     if (sub === 'list') {
       if (o.project && a[0]) throw new Error('give the project once: cb mem list <project>, or cb mem list --project <project>');
-      const rows: any = await call('mem_list', { project: o.project ?? a[0] ?? sessionProject ?? null, kind: o.kind ?? null, include_old: !!o.all });
-      return { out: rows.map(memLine).join('\n') || 'no memory here yet: cb mem add <project> "<title>" -k fact', json: rows };
+      const rows: any = await call('mem_list', { project: o.project ?? a[0] ?? sessionProject ?? null, kind: o.kind ?? null, include_old: !!o.all,
+        ...(o.unused ? { unused_first: true } : {}) });
+      const lines = rows.map((m: any) => memLine(m) + (!o.unused ? '' : m.last_used_at
+        ? ` · used ${m.used_count} time(s), last ${String(m.last_used_at).slice(0, 10)}` : ' · never used'));
+      return { out: lines.join('\n') || 'no memory here yet: cb mem add <project> "<title>" -k fact', json: rows };
     }
     if (sub === 'show') {
       if (!a.length) throw new Error('usage: cb mem show M<id>');
