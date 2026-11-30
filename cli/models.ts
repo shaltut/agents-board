@@ -4,18 +4,19 @@
 import { findOnPath, launchFlags, runCli, BOARD, type SpawnSyncFn } from './agent-flags.ts';
 import { spawnSync } from 'node:child_process';
 
-export type ListedAgent = 'codex' | 'opencode' | 'agy' | 'pi';
+export type ListedAgent = 'codex' | 'opencode' | 'opencode2' | 'agy' | 'pi';
 export type ModelEntry = { id: string; efforts?: string[] };
 export type MachineModels = Record<string, Record<string, { models: ModelEntry[]; at: string }>>;
 /** Each CLI's own list command. Claude Code has none: the page offers its four names. */
-export const LIST_ARGS: Record<ListedAgent, string[]> = { codex: ['debug', 'models'], opencode: ['models'], agy: ['models'], pi: ['--list-models'] };
+export const LIST_ARGS: Record<ListedAgent, string[]> = { codex: ['debug', 'models'], opencode: ['models'], opencode2: ['models'], agy: ['models'], pi: ['--list-models'] };
 const AGENTS = Object.keys(LIST_ARGS) as ListedAgent[];
 const command = (agent: ListedAgent) => `${agent} ${LIST_ARGS[agent].join(' ')}`;
 
-// a line that is a model: agy prints "<id><tab><name>", opencode "<provider>/<model>" alone
-const LINE: Record<'agy' | 'opencode', RegExp> = {
+// a line that is a model: agy prints "<id><tab><name>", opencode and opencode2 "<provider>/<model>" alone
+const LINE: Record<'agy' | 'opencode' | 'opencode2', RegExp> = {
   agy: /^([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\t|\s{2,})\S/,
   opencode: /^([a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95})\s*$/,
+  opencode2: /^([a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95})\s*$/,
 };
 const PI_ID = /^[a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
 
@@ -45,7 +46,10 @@ export function parseModels(agent: ListedAgent, out: string): ModelEntry[] {
 }
 
 /** path null: the CLI is not installed here; error: it is, but its list command did not answer. */
-export type Lister = (agent: ListedAgent) => { path: string | null; out?: string; error?: string };
+export type Lister = (agent: ListedAgent) => { path: string | null; out?: string; err?: string; error?: string };
+
+// #4856: agy over ssh on a Mac answered this though it was signed in there. Only matched, never repeated
+const AGY_SIGNED_OUT = /please sign in to view available models/i;
 
 /** Runs the CLI's list command, `timeoutMs` at most (30 s: agy asks its service), with the seats' update-off env.
  *  Codex's answer carries every model's prompt, hundreds of KB, so up to 4 MB is read. */
@@ -57,8 +61,8 @@ export function makeLister(o: { timeoutMs?: number; env?: NodeJS.ProcessEnv; spa
     const updateOff = Object.fromEntries(Object.entries(launchFlags(agent, BOARD, BOARD).env).filter(([k]) => /AUTO_?UPDATE|PI_OFFLINE/i.test(k)));
     const [r] = runCli(path, [LIST_ARGS[agent]], timeoutMs, { ...base, ...updateOff }, spawn, 4 * 1024 * 1024);
     if (r!.error) return { path, error: r!.error === 'ETIMEDOUT' ? `timed out after ${timeoutMs / 1000} s` : r!.error };
-    if (r!.status !== 0) return { path, error: `exit ${r!.status}` };
-    return { path, out: r!.out };
+    if (r!.status !== 0) return { path, error: `exit ${r!.status}`, out: r!.out, err: r!.err };
+    return { path, out: r!.out, err: r!.err };
   };
 }
 
@@ -77,6 +81,10 @@ export async function reportModels(o: { machine: string; list: Lister;
         if (models.length) { lists[agent] = models; continue; }
         why = `no model names in what \`${command(agent)}\` printed`;
       } catch (e: any) { why = String(e?.message ?? e); }
+    }
+    if (agent === 'agy' && AGY_SIGNED_OUT.test(`${r.out ?? ''}\n${r.err ?? ''}`)) {
+      said[agent] = 'agy: list not read (agy is not signed in in this session): the board keeps the last one. On ssh to a machine where agy is signed in, run `cb models report` in a herdr pane there instead; else sign in with `agy`';
+      continue;
     }
     said[agent] = `${agent}: list not read (${why}): the board keeps the last one. Run \`${command(agent)}\` here to see why`;
   }

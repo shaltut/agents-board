@@ -2,7 +2,7 @@
 import type { Runner } from '../squad-up.ts';
 
 export type { Runner };
-export type AgentKind = 'claude' | 'codex' | 'opencode' | 'agy' | 'pi';
+export type AgentKind = 'claude' | 'codex' | 'opencode' | 'opencode2' | 'agy' | 'pi';
 export type AgentState = 'idle' | 'working' | 'blocked' | 'done' | 'refused' | 'unknown';
 export type SeatHandle = { machine: string; pane: string; actor?: string; herdr?: string | null; herdrName?: string; agent: AgentKind };
 /** `args` are what follows `--` in `herdr agent start <name> --kind <kind> --pane <pane> -- <args>`. */
@@ -58,4 +58,7 @@ export interface AgentAdapter {
   /** Null when mcpOff turns every MCP source off. Otherwise what the CLI cannot turn off per run, which must hold on every
    *  machine that runs this agent's seats: getAdapter refuses the agent until CB_MCP_GATE_OK names it (#4392). */
   readonly mcpGate: string | null;
+  /** Optional override for `cb doctor` (`cli/agent-flags.ts`): the real CLI flags to check against `<agent> --help`
+   *  when `buildLaunch().args` targets a wrapper/PATH shim instead of the agent binary directly. */
+  readonly cliFlags?: readonly string[];
 }

@@ -1132,6 +1132,21 @@ test('#4892: no seat asks for its server password or reads another process\'s en
   for (const p of ['/proc/cpuinfo', 'src/environ.ts']) assert.equal(secretPath(p), false, p);
 });
 
+// #4817: a 2.x server and its TUI take the password under its short name
+test('#4817: no seat asks for the 2.x server password by name', () => {
+  const reads = [
+    'echo $OPENCODE_PASSWORD', 'echo "${OPENCODE_PASSWORD}"', 'curl -u "opencode:$OPENCODE_PASSWORD" http://127.0.0.1:4096/api/session', 'echo ${#OPENCODE_PASSWORD}',
+    'echo $env:OPENCODE_PASSWORD', 'Write-Output ${env:OPENCODE_PASSWORD}', 'cmd /c echo %OPENCODE_PASSWORD%', 'cmd /v /c echo !OPENCODE_PASSWORD!', 'cmd /c echo %OPENCODE_PASSWORD:~0,8%',
+    'Get-Content Env:OPENCODE_PASSWORD', String.raw`Get-Item -Path Env:\OPENCODE_PASSWORD`, '[Environment]::GetEnvironmentVariable("OPENCODE_PASSWORD")',
+    'printenv OPENCODE_PASSWORD', 'declare -p OPENCODE_PASSWORD', 'node -p process.env.OPENCODE_PASSWORD', `node -e "console.log(process.env['OPENCODE_PASSWORD'])"`,
+    `python3 -c 'import os; print(os.getenv("OPENCODE_PASSWORD"))'`, 'echo $OPENCODE_\\\nPASSWORD',
+  ];
+  for (const role of ROLES) blocksByRole(role, reads);
+  passes('builder', ['grep -rn OPENCODE_PASSWORD cli kit', 'git commit -m "fix: the launch gives OPENCODE_PASSWORD to two processes"', 'cb log 1 "a shell saw OPENCODE_PASSWORD"',
+    'echo $OPENCODE_PASSWORD_FILE_NAME', 'echo $OPENCODE_SERVER_URL']);
+  assert.deepEqual(shell('echo $OPENCODE_PASSWORD'), {}); // a hand-started session is the owner's
+});
+
 test('#4892: long runs of names, flags and process paths are read in linear time', () => {
   const budget = machineBudget();
   const kb = (s: string) => s.repeat(Math.ceil(200000 / s.length));

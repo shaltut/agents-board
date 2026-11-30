@@ -52,6 +52,7 @@ const OPTIONS = {
   sha: { type: 'string' }, card: { type: 'string' }, wait: { type: 'boolean' }, tail: { type: 'string' }, once: { type: 'boolean' },
   repo: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
   ended: { type: 'boolean' }, mine: { type: 'boolean' },
+  unused: { type: 'boolean' },
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
 } as const;
 
@@ -105,11 +106,11 @@ let sql: any = direct;
 // stale worker and while the database is down (cb update reads the board's schema once, directly, before installing)
 // The manual (cb, cb help) too: it is compiled in, so it never asks who this pane is (#4755)
 const manual = cmd === undefined || cmd === 'help';
-const offline = manual || cmd === 'doctor' || cmd === 'update' || cmd === 'faults' || cmd === 'key' || cmd === 'worktree';
+const offline = manual || cmd === 'doctor' || cmd === 'update' || cmd === 'faults' || cmd === 'key';
 // #3222 S3 (page 3222 3.8): the database, or the board's worker API with this machine's key. A board address with no key
 // stops a command where it first asks the board, so cb key install, the manual and cb doctor still run.
 let target: Transport = { mode: 'db' }, noTransport: Error | null = null;
-if (!manual && !o.help && cmd !== 'faults' && cmd !== 'key' && cmd !== 'worktree') {
+if (!manual && !o.help && cmd !== 'faults' && cmd !== 'key') {
   try { target = chooseTransport('machine'); } catch (e: any) { noTransport = e; }
 }
 // the board's address in this mode: a relay must serve the same one, and errors name it
@@ -186,14 +187,24 @@ function images() {
     return { caption, data: readFileSync(path) };
   });
 }
-/** A question (or -c context) given as "-" comes from stdin: Markdown with a table or several paragraphs is easier
- *  as a heredoc than as one quoted argument. Only one of them can. */
-async function fromStdin(text: string | null | undefined, what: string): Promise<string | null | undefined> {
+/** Text given as "-" comes from stdin (UTF-8, capped at maxBytes): Markdown with a table, a multi-line note on Windows
+ *  (#5026), or several paragraphs is easier piped in than as one quoted argument. Only one of question / -c can use stdin. */
+async function fromStdin(text: string | null | undefined, what: string, maxBytes = 1024 * 1024): Promise<string | null | undefined> {
   if (text !== '-') return text;
   if (o.context === '-' && what === 'question') throw new Error('stdin holds one text: give either the question or -c as "-", not both. Put the other in quotes');
   if (process.stdin.isTTY) throw new Error(`${what} "-" reads stdin: pipe it in, e.g. cb ${cmd} ... - <<'EOF' ... EOF`);
-  let s = '';
-  for await (const chunk of process.stdin) s += chunk;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of process.stdin) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      process.stdin.destroy();
+      throw new Error(`${what} from stdin is over ${Math.round(maxBytes / 1024)} KB: shorten it or attach a link`);
+    }
+    chunks.push(buf);
+  }
+  const s = Buffer.concat(chunks, total).toString('utf8').replace(/^\uFEFF/, '');
   if (!s.trim()) throw new Error(`stdin was empty: the ${what} goes there when you give "-"`);
   return s.replace(/\s+$/, '');
 }
@@ -220,7 +231,7 @@ async function mineLines(rows: any[], who: string, indent: string) {
 }
 
 // #4593 review 100 F3: a card's tags, a for:<agent> label in plain words ("for a Codex seat"), never the raw tag
-const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', agy: 'agy', pi: 'Pi' };
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'agy', pi: 'Pi' };
 function tagWords(labels: string[] | undefined): string {
   if (!labels?.length) return '';
   const agents = labels.map((l) => /^for:(.+)$/i.exec(l.trim())?.[1]?.toLowerCase()).filter((a): a is string => !!a && a in AGENT_NAMES).sort();
@@ -410,6 +421,7 @@ async function released(id: string) {
 /** cb mem <add|rule|find|list|show|supersede|retire>: shared memory. Confirming is Ahmed's, on the Memory page. */
 async function mem(): Promise<{ out?: string; json?: unknown }> {
   const [sub, ...a] = args;
+  if (o.unused && sub !== 'list') throw new Error('--unused goes with cb mem list [project] --unused');
   const after = (m: any, verb: string) => {
     const head = m.status === 'active'
       ? `M${m.id} ${m.kind} ${verb}${m.authority === 'ahmed' ? '' : ` (team, not Ahmed${m.review_after ? `; review ${String(m.review_after).slice(0, 10)}` : ''})`}: ${m.title}`
@@ -449,8 +461,11 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
     }
     if (sub === 'list') {
       if (o.project && a[0]) throw new Error('give the project once: cb mem list <project>, or cb mem list --project <project>');
-      const rows: any = await call('mem_list', { project: o.project ?? a[0] ?? sessionProject ?? null, kind: o.kind ?? null, include_old: !!o.all });
-      return { out: rows.map(memLine).join('\n') || 'no memory here yet: cb mem add <project> "<title>" -k fact', json: rows };
+      const rows: any = await call('mem_list', { project: o.project ?? a[0] ?? sessionProject ?? null, kind: o.kind ?? null, include_old: !!o.all,
+        ...(o.unused ? { unused_first: true } : {}) });
+      const lines = rows.map((m: any) => memLine(m) + (!o.unused ? '' : m.last_used_at
+        ? ` · used ${m.used_count} time(s), last ${String(m.last_used_at).slice(0, 10)}` : ' · never used'));
+      return { out: lines.join('\n') || 'no memory here yet: cb mem add <project> "<title>" -k fact', json: rows };
     }
     if (sub === 'show') {
       if (!a.length) throw new Error('usage: cb mem show M<id>');
@@ -480,7 +495,7 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
 }
 
 async function run(): Promise<unknown> {
-  if (!offline) await resolveActor();
+  if (!offline && cmd !== 'worktree') await resolveActor();
   if ('answered' in sql) sql.answered = 0; // who this pane is was only read: the command's own steps count (ranWords)
   switch (cmd) {
     case 'start':
@@ -690,8 +705,10 @@ async function run(): Promise<unknown> {
       if (o.effort !== undefined) {
         await call('seat_effort', { machine: machine(), pane, effort: o.effort }).catch((e: any) => { if (e.code !== '42883') throw e; });
       }
+      // #5017: record the seat's working folder from inside it (a board rolled back past cb.seat_cwd has 42883 and still binds)
+      await call('seat_cwd', { machine: machine(), pane, cwd: process.cwd(), actor: p }).catch((e: any) => { if (e.code !== '42883') throw e; });
       const [b] = await call('session_binding', { machine: machine(), pane });
-      const pack = b?.project ? packText(await call('mem_pack', { project: b.project, machine: machine() })) : '';
+      const pack = b?.project ? packText(await call('mem_pack', { project: b.project, machine: machine(), area: b.area, role: b.role })) : '';
       const goals = b?.project ? goalsText(await call('goals_list', { project: b.project }) as any[]) : '';
       return { json: { actor: p, machine: machine(), pane, project: b?.project ?? null, role: b?.role ?? null, area: b?.area ?? null },
         out: `this pane (${pane}@${machine()}) is ${p}${b?.role ? ` as ${b.role}${b.area ? ` (area ${b.area})` : ''}` : ''}${b?.project ? `, working on ${b.project}` : ' (no project: add one, cb iam <name> <project>)'}${pack ? `\n\n${pack}` : ''}${goals ? `\n\n${goals}` : ''}${b?.role ? `\n\nYour role: cb role ${b.role}` : ''}` };
@@ -817,7 +834,7 @@ async function run(): Promise<unknown> {
 
 ${body}`, json: pg };
     }
-    case 'log':
+    case 'log': {
       need(2, 'log <task id> "<what happened>"   e.g. cb log 130 "B64 graded 27/32"');
       // `cb log 130 "..."` means task #130 (sessions kept typing it), not a project named "130"
       if (/^#?\d+$/.test(args[0]) && !o.task) {
@@ -827,8 +844,10 @@ ${body}`, json: pg };
         args[0] = project;
       }
       await guard(o.task);
-      return call('log', { project: args[0], summary: args.slice(1).join(' '), task_id: o.task ?? null, actor })
+      const summary = await fromStdin(args.slice(1).join(' '), 'note', 64 * 1024);
+      return call('log', { project: args[0], summary, task_id: o.task ?? null, actor })
         .then((ev) => ({ out: 'logged', json: { id: Number(ev), task: o.task == null ? null : Number(String(o.task).replace('#', '')) } }));
+    }
     case 'next': {
       const project = args[0] ?? sessionProject;
       if (!project) throw new Error('no project: say which (cb next iris) or bind this session once (cb iam <name> <project>)');
@@ -917,7 +936,12 @@ ${body}`, json: pg };
     case 'usage': return usageCmd(sql, o.all ? null : args[0] ?? sessionProject ?? null, o.since); // #4349
     case 'faults': return faultsCmd({ since: o.since }); // #4535: this machine's fault log; never the board
     case 'key': return keyCmd(args); // #3222 S3: this machine's board key; never the database
-    case 'worktree': return worktreeCmd(args, { force: !!o.force }); // #5007: remove a registered linked worktree; never the board
+    case 'worktree': return worktreeCmd(args, {
+      force: !!o.force,
+      machine: machine(),
+      callerPane: pane,
+      readSessions: () => call('machine_sessions', { machine: machine() }) as Promise<any[]>,
+    }); // #5007, #5017: remove a registered linked worktree after live-seat owner check
     case 'keys': { // #3222 S3: the board's worker keys; no worker key may list them, so this needs the database
       if (args.length) throw new Error('cb keys takes no arguments (to install or check this machine\'s key, run: cb key install <kind> or cb key check). Run: cb help keys');
       const rows: any[] = await call('keys_list');
@@ -1148,7 +1172,11 @@ ${body}`, json: pg };
     case 'brief': {
       const b: any = await call('brief', { project: args[0] ?? sessionProject, tag: o.tag ?? null, ...(o.type ? { type: o.type } : {}) });
       // the same pack cb iam prints, with this machine's own entries (cb.brief can't know the machine)
-      if (b.memory && (args[0] ?? sessionProject)) b.memory = await call('mem_pack', { project: args[0] ?? sessionProject, machine: machine() });
+      if (b.memory && (args[0] ?? sessionProject)) {
+        // The bridge hello carries only actor/project, so read the full binding for area/role.
+        const [binding] = pane ? await call('session_binding', { machine: machine(), pane }) : [];
+        b.memory = await call('mem_pack', { project: args[0] ?? sessionProject, machine: machine(), area: binding?.area ?? null, role: binding?.role ?? null });
+      }
       if (o.json) return { json: b };
       printBrief(b);
       return {};

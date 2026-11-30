@@ -226,9 +226,37 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   call to the shim and stops the call on a block, a non-zero exit, a timeout or any other output.
   **OpenCode 2.x (`opencode2`) never runs that file**, so the same step also writes `opencode-plugin-v2.js` beside it as
   `cb-guard-v2.js` (#4817), which does the same through 2.x's `execute.before`; 1.x loads it too and gets no hook from
-  it. `--check` wants both. A shell call's `workdir` is judged as a `cd` to it before the command. The board cannot yet
-  start a 2.x seat. 2.x's default background service does not carry a pane's `CB_ROLE`, so only a server started with
-  that env applies a seat's rules.
+  it. `--check` wants both. A shell call's `workdir` is judged as a `cd` to it before the command. A 2.x seat starts
+  through `cli/agents/opencode2-launch.ts` (reached via the `kit/seat/opencode2-bin/` PATH shim under `herdr --kind
+  opencode`) with a private `opencode2 serve --stdio` server carrying the pane's `CB_ROLE` and `CB_AGENT`, never 2.x's
+  shared background service. Both server and TUI run on a board-made per-seat `XDG_CONFIG_HOME` outside any repo
+  (`~/.claude-board/opencode2-seats/<seatKey>`, cleaned up on exit) holding only a minimal `opencode.json` (with
+  `instructions` forwarding vetted copies of the repo's `AGENTS.md`/`CLAUDE.md`, realpath-contained inside the repo
+  root and capped at 256 KB, copied into the per-seat `rules/` folder), a copy of `cb-guard-v2.js`, and (if present)
+  the owner's `AGENTS.md`, with `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_CONFIG_PROJECT_DISABLE=1` (#4971) so
+  neither the owner's global config/plugins nor plugins added after start in the seat, parent, or home folders ever
+  load in a seat. Before starting the server it
+  refuses nested launches (`CB_OPENCODE2_ACTIVE`), checks that the
+  `opencode2` version is in `OPENCODE2_ACCEPTED` (`2.2.0`), allow-lists `OPENCODE_*` env (`OPENCODE2_ENV_ALLOW`,
+  dropping `OPENCODE_CLI_CONFIG_CONTENT`, `OPENCODE_CONFIG*` and passwords), and refuses any seat, parent, home,
+  per-seat or machine config (`opencode.json[c]`, `cli.json[c]`, `tui.json[c]`) or plugin folder that names a plugin
+  besides built-ins and `cb-guard-v2.js`; after starting the server it waits for the guard's in-server proof marker and
+  re-checks the server's loaded plugin and config lists (`info.plugins` and legacy `info.plugin`) before creating a
+  session or starting the TUI. Only the server and TUI
+  receive the server password (live testing on 2.2.0 Windows confirmed tool shells receive neither password variable).
+  The plugin takes the two proof variables out of the server's env as it loads, so tool shells are not given them either
+  (#5004).
+  Known limits:
+  - **Same-user `/proc` visibility (accepted limit):** on Linux, another process running as the same OS user could read
+    the server or TUI environment through `/proc/<pid>/environ` (same trust class as the `0600` endpoint file and
+    Claude's token file; tool shells themselves do not inherit the password).
+  - **Hot-loaded plugins in the machine folder (#4971, #5058):** `OPENCODE_DISABLE_PROJECT_CONFIG=1` stops post-boot
+    plugin hot-loading in the seat, parent, and home folders, and the per-seat `XDG_CONFIG_HOME` isolates the owner's
+    global folder, but OpenCode 2.x still watches the machine-wide folder (`%ProgramData%\opencode` on Windows,
+    `/Library/Application Support/opencode` on macOS, `/etc/opencode` on Linux); fencing that folder is tracked in
+    #5058 (keep this #4971 limit until #5058 lands).
+  - **Unlisted 2.x tools:** `shim-opencode.mjs` refuses tools it does not judge (`subagent`, `execute`, `webfetch`,
+    `websearch`, `skill`) in a seat, so 2.x seats cannot use them.
 - **Pi** (`--agents pi`, #4964): `kit/guard/pi-extension.js` written to `<guard>/pi-extension.js` with the absolute node
   and the installed shim filled in. Nothing in `~/.pi` changes, so a person's own Pi is untouched: only a Pi started
   with `-e <that file>` loads it. It sends every tool call to `shim-pi.mjs`, which blocks any tool but `bash`, `read`,
@@ -1089,19 +1117,26 @@ pane takes the first session. Without `workspace` a session opens in whichever w
 Sessions already running stay where they are: move them with `herdr pane move <pane> --new-tab --workspace <id>`.
 Card #3719.
 
+## Model lists (`cb models report`)
+
+Run `cb models report` on each machine of a squad: the settings page offers what that machine last sent. **On a Mac, run
+it in a herdr pane or a terminal there, not as a plain ssh command** (a deploy step included): over ssh `agy models`
+answered "sign in" while the same command in a terminal there listed its models (seen 28 Nov 2026, #4856). The report
+then says `agy is not signed in in this session`, and the board keeps the last list.
+
 ## Squad file: Codex, OpenCode and agy seats (#4585)
 
-A role or a seat in any project may give `"agent": "codex"` (or `opencode`, `agy`) with that agent's model (Q3024).
+A role or a seat in any project may give `"agent": "codex"` (or `opencode`, `opencode2`, `agy`) with that agent's model (Q3024, #4817).
 The save gate's list is `cb._agents_main()` in `db/schema.sql`, the launch gate's `INSTALLED` in `cli/agents/index.ts`
-(`test/settings.test.ts` compares them). Each of the three needs, on every machine that runs its seats and where
+(`test/settings.test.ts` compares them). Each needs, on every machine that runs its seats and where
 `cb squad up`, the supervisor and the seat's relay run:
 
-- its MCP check done by Ahmed (no MCP server in that CLI's own config), then `CB_MCP_GATE_OK=codex,opencode,agy`
+- its MCP check done by Ahmed (no MCP server in that CLI's own config), then `CB_MCP_GATE_OK=codex,opencode,opencode2,agy`
   (the ones checked) in that environment; without it the launch fails before any pane (`cb squad up --dry-run` prints a
   `would fail` line under the seat);
 - the guard installed for that CLI (`kit/guard/install.mjs`), which the seat prestart checks before the agent starts.
 
-An OpenCode seat's server port comes from its name (41000-48999, `CB_OPENCODE_PORT`).
+An OpenCode (`opencode` or `opencode2`) seat's server port comes from its name (41000-48999, `CB_OPENCODE_PORT`).
 
 **No interactive sessions in a Codex seat (#4626).** Codex's `exec_command` can leave a process running, and
 `write_stdin` then types into it without any hook, so the guard never sees what a shell, REPL, database client, editor,
@@ -1233,6 +1268,66 @@ squad file (`cb squad set <project> -f <file>`):
   a named session; the lead until set), in `cb.project_role_settings`, set on the same page. `cb role` and the start hook
   print them after the board-wide text. The start hook's re-injection limits are `CAP` and `RESUME_KEEP` in `hooks/session-start.mjs`;
   `test/role-text-size.test.ts` checks every text, with the longest addition, fits them uncut.
+
+## Local reviewer renders (#4584)
+
+The Codex reviewer already runs without a CLI sandbox; its role guard stays in place. With no live squad pipeline,
+M170 requires local checks. For a UI review, build and render the **exact PR head** in a dedicated review worktree:
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm -C web install --frozen-lockfile
+pnpm -s build
+pnpm render -- --db claude_board_test_r1_render --fixture board
+```
+
+`playwright-core` is pinned in the root dev dependencies. This command never downloads a browser: it uses installed
+Microsoft Edge (`msedge`), falling back to Chrome (`chrome`), with the browser sandbox retained. If neither launches,
+it asks for an owner install/repair; do not install a global tool, change home config or weaken the guard to proceed.
+Missing DB/build/browser is a failed check, not a skipped render. Inspect untrusted hook, script and dependency changes
+before executing PR code: these host processes have the user's permissions, not an OS sandbox supplied by the guard.
+
+Pass a unique `--db claude_board_test_<seat>_render`, separate from other checks: the fixture helper truncates that named
+test database. It refuses a missing/default/non-test name, uses the Windows worktree's own test cluster (other hosts
+need local test Postgres provisioned first), asserts the actual
+pool address, seeds synthetic data, and serves the real built Board through the exported app on loopback port 0.
+It never calls `start()` or starts production pollers. The live-update stream is a fixed fixture; page data uses the
+real local test API/DB. Browser requests to other origins and WebSockets are blocked. No live board URL, real browser
+profile, owner credentials or private data is used. Renders never change product source.
+
+The final stdout JSON names `artifacts/render/<run>/receipt.json`. Paths in the receipt are relative to the worktree.
+It records the full SHA, whether sources are dirty, fixture, installed browser/version, test DB address, actual theme,
+route, errors, geometry findings and three PNGs at 375/768/1440 by 900 CSS pixels. Open the PNGs with `view_image`;
+source/geometry checks alone are not a visual review. For a GO require a clean source tree, matching PR head, a fresh
+build and a receipt with no page errors. A dirty exploratory render is labelled as such; a checkout changing during a
+render fails. Artifacts are ignored and are never uploaded or committed automatically.
+
+To practise spotting a **deliberate fixture defect**, use:
+
+```powershell
+pnpm render -- --db claude_board_test_r1_render --fixture overlap
+```
+
+Only that case injects a mobile gear collision; it does not describe a product regression. Inspect the 375 px PNG and
+report the visible overlap and receipt finding. The default fixture is `board`. Flags take precedence; `CB_TEST_DB`
+and `CB_RENDER_FIXTURE` are fallbacks only. `pnpm render -- --help` describes the entry point. Use the flag form in seats,
+without environment assignments in front of it, so the guard can read one explicit command.
+
+The real-browser regression check is opt-in too, and **never included in `pnpm test`**:
+
+```powershell
+node --test --test-concurrency=1 test/render-board.check.ts
+node db/setup.ts --test --stop
+```
+
+The opt-in check supplies its own per-process test DB name unless `CB_TEST_DB` already names one, and passes settings
+to the renderer as flags. Other project tests still use their documented test-DB environment.
+
+Stop only the test cluster owned by this worktree before removing it. The renderer closes its owned browser/server
+and DB connections and removes its temporary browser profile, including failure paths; it retains PNGs/receipt for
+review. Ordinary `test/render-browser.test.ts` tests browser selection and startup refusal without launching a browser.
+The live acceptance is a real Codex reviewer seat running changed tests, rendering/opening the page and reporting the
+known fixture overlap; neither this helper nor green tests give a GO automatically.
 
 ## Tests
 

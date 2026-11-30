@@ -11,12 +11,14 @@ async function db() { const s = await freshDb(); clients.push(s); return s; }
 /** A session's connection: anything but the dashboard's application_name. */
 function session() { const s = postgres(TEST_URL, { onnotice: () => {} }); clients.push(s); return s; }
 
-const add = async (sql: any, o: { project?: string; title: string; kind: string; body?: string; review?: string; machine?: string; actor?: string; propose?: boolean }) =>
+const add = async (sql: any, o: { project?: string; title: string; kind: string; body?: string; review?: string; machine?: string; tags?: string[]; actor?: string; propose?: boolean }) =>
   (await sql`select cb.mem_add(project => ${o.project ?? 'demo'}, title => ${o.title}, kind => ${o.kind}, body => ${o.body ?? ''},
-    review => ${o.review ?? null}, machine => ${o.machine ?? null}, actor => ${o.actor ?? 'W1@pc'}${o.propose ? sql`, propose => true` : sql``}) as m`)[0].m;
+    review => ${o.review ?? null}, machine => ${o.machine ?? null}, tags => ${sql.json(o.tags ?? [])},
+    actor => ${o.actor ?? 'W1@pc'}${o.propose ? sql`, propose => true` : sql``}) as m`)[0].m;
 const mem = async (sql: any, id: number) => (await sql`select * from cb.memories where id = ${id}`)[0];
-const pack = async (sql: any, project: string | null, machine: string | null = null) =>
-  (await sql`select cb.mem_pack(${project}, ${machine}) as p`)[0].p;
+const pack = async (sql: any, project: string | null, machine: string | null = null, context?: { area?: string; role?: string }) =>
+  (await sql`select cb.mem_pack(project => ${project}, machine => ${machine}
+    ${context ? sql`, area => ${context.area ?? null}, role => ${context.role ?? null}` : sql``}) as p`)[0].p;
 
 test('memory: a session fact is live as team with a review date; a session rule waits for Ahmed', async () => {
   const web = await db();
@@ -170,6 +172,248 @@ test('memory: the pack has Ahmed rules first, live facts, runbook titles; never 
   assert.ok(big.entries.length <= 20);
   assert.ok(big.entries.reduce((n: number, e: any) => n + e.title.length, 0) <= 2000);
   assert.equal(big.total, 36);
+});
+
+test('memory relevance: iam and brief rank the bound area and role tags ahead of newer entries', async () => {
+  const web = await db();
+  const s = session();
+  await web`select cb.ensure_project('demo')`;
+  const area = await add(s, { title: 'Area guidance', kind: 'fact', tags: ['receipts'] });
+  const role = await add(s, { title: 'Role guidance', kind: 'fact', tags: ['builder'] });
+  const other = await add(s, { title: 'Other area guidance', kind: 'fact', tags: ['audit'] });
+  const plain = await add(s, { title: 'Newest plain guidance', kind: 'fact' });
+  const env = { CB_MACHINE: 'test', HERDR_PANE_ID: `p-memory-relevance-${process.pid}`, CB_ACTOR: '' };
+  const bound = cb(['iam', 'W5@test', 'demo', '--area', 'receipts', '--role', 'builder'], env);
+  assert.equal(bound.code, 0, bound.err);
+  assert.ok(bound.out.indexOf(`M${role.id} `) < bound.out.indexOf(`M${plain.id} `), 'iam promotes the matching role tag');
+  assert.ok(bound.out.indexOf(`M${area.id} `) < bound.out.indexOf(`M${plain.id} `), 'iam promotes the matching area tag');
+  const brief = cb(['brief', '--json'], env);
+  assert.equal(brief.code, 0, brief.err);
+  const expected = [role.id, area.id, plain.id, other.id];
+  assert.deepEqual(JSON.parse(brief.out).memory.entries.map((m: any) => m.id), expected, 'brief uses the stored binding, without repeating flags');
+  assert.deepEqual((await pack(s, 'demo', null, { area: ' RECEIPTS ', role: ' BUILDER ' })).entries.map((m: any) => m.id), expected, 'SQL normalizes the optional context');
+  assert.deepEqual((await pack(s, 'demo')).entries.map((m: any) => m.id), [plain.id, other.id, role.id, area.id], 'omitting context keeps the old order');
+
+  const rebound = cb(['iam', 'W5@test', 'demo', '--area', 'audit', '--role', 'reviewer'], env);
+  assert.equal(rebound.code, 0, rebound.err);
+  const next = cb(['brief', '--json'], env);
+  assert.equal(next.code, 0, next.err);
+  assert.equal(JSON.parse(next.out).memory.entries[0].id, other.id, 'a changed binding changes relevance');
+});
+
+test('memory relevance: matching tags do not outrank a higher kind or authority', async () => {
+  const web = await db();
+  const s = session();
+  await web`select cb.ensure_project('demo')`;
+  const tagged = await add(s, { title: 'Builder fact', kind: 'fact', tags: ['builder'] });
+  const plain = await add(s, { title: 'Newer team fact', kind: 'fact' });
+  const owned = await add(web, { title: 'Owner fact', kind: 'fact', actor: 'ahmed' });
+  const rule = await add(web, { title: 'General rule', kind: 'rule', actor: 'ahmed' });
+  assert.deepEqual((await pack(s, 'demo', null, { role: 'builder' })).entries.map((m: any) => m.id), [rule.id, owned.id, tagged.id, plain.id]);
+});
+
+test('memory relevance: global rules keep precedence over tagged project rules, including at the cap', async () => {
+  const web = await db();
+  await web`select cb.ensure_project('demo')`;
+  const global = await add(web, { project: 'global', title: 'Cross-project rule', kind: 'rule', actor: 'ahmed' });
+  const tagged = await add(web, { title: 'Builder project rule', kind: 'rule', tags: ['builder'], actor: 'ahmed' });
+  assert.deepEqual((await pack(web, 'demo', null, { role: 'builder' })).entries.map((m: any) => m.id), [global.id, tagged.id]);
+  for (let i = 0; i < 19; i++) await add(web, { project: 'global', title: `Global rule ${i}`, kind: 'rule', actor: 'ahmed' });
+  const p = await pack(web, 'demo', null, { role: 'builder' });
+  assert.equal(p.total, 21);
+  assert.equal(p.entries.length, 20);
+  assert.ok(p.entries.every((m: any) => m.project === null), 'matching project tags cannot displace global rules');
+});
+
+for (const match of ['area', 'role']) for (const budget of ['entries', 'characters']) {
+  test(`memory relevance: a matching ${match} rule survives the ${budget} cap`, async () => {
+    const web = await db();
+    await web`select cb.ensure_project('demo')`;
+    const tagged = await add(web, { title: 'Relevant rule', kind: 'rule', tags: [match === 'area' ? 'receipts' : 'builder'], actor: 'ahmed' });
+    for (let i = 0; i < 21; i++) await add(web, {
+      title: `General rule ${i} ` + (budget === 'characters' ? 'x'.repeat(180) : ''), kind: 'rule', actor: 'ahmed',
+    });
+    assert.ok(!(await pack(web, 'demo')).entries.some((m: any) => m.id === tagged.id), 'without context the oldest rule is cut');
+    const env = { CB_MACHINE: 'test', HERDR_PANE_ID: `p-memory-cap-${match}-${budget}-${process.pid}`, CB_ACTOR: '' };
+    const bound = cb(['iam', 'W5@test', 'demo', '--area', 'receipts', '--role', 'builder'], env);
+    assert.equal(bound.code, 0, bound.err);
+    assert.match(bound.out, new RegExp(`M${tagged.id} Relevant rule`), 'iam keeps the matching rule');
+    const brief = cb(['brief', '--json'], env);
+    assert.equal(brief.code, 0, brief.err);
+    const p = JSON.parse(brief.out).memory;
+    assert.equal(p.entries[0].id, tagged.id, 'brief keeps the matching rule first');
+    assert.equal(p.total, 22);
+    assert.ok(p.entries.length <= 20);
+    assert.ok(p.entries.reduce((n: number, m: any) => n + m.title.length, 0) <= 2000);
+    if (budget === 'entries') assert.equal(p.entries.length, 20);
+    else assert.ok(p.entries.length < 20, 'the character cap, rather than the entry cap, binds');
+  });
+}
+
+test('memory usage: find counts only returned hits and ordinary reads leave metadata unchanged', async () => {
+  const web = await db();
+  const s = session();
+  await web`select cb.ensure_project('demo'), cb.ensure_project('other')`;
+  const first = await add(s, { title: 'Usage needle first', kind: 'fact' });
+  const absent = await add(s, { title: 'Unrelated entry', kind: 'fact' });
+  const outside = await add(s, { project: 'other', title: 'Usage needle outside', kind: 'fact' });
+  assert.equal(first.used_count, 0);
+  assert.equal(first.last_used_at, null);
+  const before = await mem(web, first.id);
+  const found = cb(['mem', 'find', 'usage needle', '--project', 'demo', '--json']);
+  assert.equal(found.code, 0, found.err);
+  assert.deepEqual(JSON.parse(found.out).map((m: any) => m.id), [first.id]);
+  let used = await mem(web, first.id);
+  assert.equal(Number(used.used_count), 1);
+  assert.ok(used.last_used_at);
+  assert.equal(+used.updated_at, +before.updated_at, 'using an entry does not edit it');
+  for (const id of [absent.id, outside.id]) assert.equal(Number((await mem(web, id)).used_count), 0);
+  await s`select cb.mem_show(${String(first.id)}), cb.mem_list('demo'), cb.mem_pack('demo')`;
+  assert.equal(Number((await mem(web, first.id)).used_count), 1, 'show/list/pack are not use events');
+  await s`select cb.mem_find('usage needle', 'demo')`;
+  used = await mem(web, first.id);
+  assert.equal(Number(used.used_count), 2);
+  assert.ok(+used.last_used_at >= +new Date(before.created_at));
+});
+
+test('memory usage: the search cap does not count matching entries it did not return', async () => {
+  const web = await db();
+  await web`select cb.ensure_project('demo')`;
+  const ids: number[] = [];
+  for (let i = 0; i < 22; i++) ids.push((await add(web, { title: `Usage capped item ${i}`, kind: 'fact' })).id);
+  const [{ hits }] = await web`select cb.mem_find('usage capped', 'demo') as hits`;
+  assert.equal(hits.length, 20);
+  const shown = new Set(hits.map((m: any) => m.id));
+  for (const id of ids) assert.equal(Number((await mem(web, id)).used_count), shown.has(id) ? 1 : 0);
+});
+
+test('memory usage: citations count a new ruled_by link once and failed citations do not count', async () => {
+  const web = await db();
+  await web`select cb.ensure_project('demo'), cb.ensure_project('other')`;
+  const rule = await add(web, { title: 'First ruling', kind: 'ruling', actor: 'ahmed' });
+  const other = await add(web, { title: 'Second ruling', kind: 'ruling', actor: 'ahmed' });
+  const outside = await add(web, { project: 'other', title: 'Outside ruling', kind: 'ruling', actor: 'ahmed' });
+  await web`select cb.ask(project => 'demo', body => 'Which rule?', actor => 'W1@pc')`;
+  await assert.rejects(web`select cb.answer('1', null, 'ahmed', ${String(outside.id)})`, /only a global entry/);
+  assert.equal(Number((await mem(web, outside.id)).used_count), 0);
+  await web`select cb.answer('1', null, 'ahmed', ${String(rule.id)})`;
+  assert.equal(Number((await mem(web, rule.id)).used_count), 1);
+  await web`select cb.answer('1', null, 'ahmed', ${String(rule.id)})`;
+  assert.equal(Number((await mem(web, rule.id)).used_count), 1, 'the same link is not a second citation');
+  await web`select cb.answer_delivered('1', 'W1@pc', 'relay')`;
+  await web`select cb.answer('1', null, 'ahmed', ${String(other.id)})`;
+  assert.equal(Number((await mem(web, other.id)).used_count), 1, 'changing a delivered answer counts the new citation');
+  await web`select cb.answer('1', 'A typed answer', 'ahmed')`;
+  assert.equal(Number((await mem(web, other.id)).used_count), 1, 'clearing a citation is not another use');
+});
+
+test('memory usage: a failed count write never breaks search or an answer', async () => {
+  const web = await db();
+  await web`select cb.ensure_project('demo')`;
+  const rule = await add(web, { title: 'Usage unavailable ruling', kind: 'ruling', actor: 'ahmed' });
+  await web`create function cb.test_usage_refused() returns trigger language plpgsql as $$ begin raise exception 'usage write unavailable'; end $$`;
+  await web`create trigger test_usage_refused before update on cb.memories for each row execute function cb.test_usage_refused()`;
+  try {
+    const found = cb(['mem', 'find', 'usage unavailable', '--project', 'demo', '--json']);
+    assert.equal(found.code, 0, found.err);
+    assert.deepEqual(JSON.parse(found.out).map((m: any) => m.id), [rule.id]);
+    await web`select cb.ask(project => 'demo', body => 'Which rule?', actor => 'W1@pc')`;
+    await web`select cb.answer('1', null, 'ahmed', ${String(rule.id)})`;
+    assert.equal((await web`select status from cb.questions where id = 1`)[0].status, 'answered');
+    assert.equal(Number((await mem(web, rule.id)).used_count), 0);
+  } finally {
+    await web`drop trigger test_usage_refused on cb.memories`;
+    await web`drop function cb.test_usage_refused()`;
+  }
+});
+
+test('memory usage: a read-only transaction still returns search hits', async () => {
+  const web = await db();
+  await web`select cb.ensure_project('demo')`;
+  const entry = await add(web, { title: 'Usage readonly entry', kind: 'fact' });
+  await web.begin('read only', async (tx) => {
+    const [{ hits }] = await tx`select cb.mem_find('usage readonly', 'demo') as hits`;
+    assert.deepEqual(hits.map((m: any) => m.id), [entry.id]);
+  });
+  assert.equal(Number((await mem(web, entry.id)).used_count), 0);
+});
+
+for (const lock of ['row', 'table']) test(`memory usage: a ${lock} lock is skipped instead of delaying a search`, async () => {
+  const web = await db();
+  const s = session();
+  await web`select cb.ensure_project('demo')`;
+  const entry = await add(web, { title: 'Usage locked entry', kind: 'fact' });
+  let ready!: () => void, release!: () => void;
+  const locked = new Promise<void>((r) => { ready = r; });
+  const released = new Promise<void>((r) => { release = r; });
+  const holding = s.begin(async (tx) => {
+    if (lock === 'row') await tx`select id from cb.memories where id = ${entry.id} for update`;
+    else await tx`lock table cb.memories in share mode`;
+    ready(); await released;
+  });
+  await locked;
+  try {
+    await web.begin(async (tx) => {
+      await tx`set local statement_timeout = '1s'`;
+      const [{ hits }] = await tx`select cb.mem_find('usage locked', 'demo') as hits`;
+      assert.deepEqual(hits.map((m: any) => m.id), [entry.id]);
+    });
+    assert.equal(Number((await mem(web, entry.id)).used_count), 0);
+  } finally { release(); await holding; }
+});
+
+test('memory usage: counter-only updates send no memory-change notification', async () => {
+  const web = await db();
+  const s = session();
+  await web`select cb.ensure_project('demo')`;
+  const entry = await add(web, { title: 'Usage quiet entry', kind: 'fact', actor: 'ahmed' });
+  const messages: string[] = [];
+  let barrier!: () => void;
+  const listening = await s.listen('cb', (payload) => { if (payload === 'usage-barrier') barrier(); else messages.push(payload); });
+  const flush = async () => {
+    const received = new Promise<void>((r) => { barrier = r; });
+    await web`select pg_notify('cb', 'usage-barrier')`;
+    await received;
+  };
+  try {
+    await web`select cb.mem_find('usage quiet', 'demo')`;
+    await flush();
+    assert.ok(!messages.includes('memories'), 'counting does not refetch the memory search picker');
+    assert.equal(Number((await mem(web, entry.id)).used_count), 1);
+    await web`select cb.mem_confirm(${String(entry.id)}, 'Usage quiet entry revised', null, 'ahmed')`;
+    await flush();
+    assert.ok(messages.includes('memories'), 'editing memory still sends its normal notification');
+  } finally { await listening.unlisten(); }
+});
+
+test('memory usage: unused retirement listing puts never and long unused first, with the default order preserved', async () => {
+  const web = await db();
+  await web`select cb.ensure_project('demo')`;
+  const recent = await add(web, { title: 'Recent cleanup ruling', kind: 'ruling', actor: 'ahmed' });
+  const old = await add(web, { title: 'Older cleanup fact', kind: 'fact', actor: 'ahmed' });
+  const never = await add(web, { title: 'Unused cleanup runbook', kind: 'runbook', actor: 'ahmed' });
+  await web`update cb.memories set used_count = 2, last_used_at = now() where id = ${recent.id}`;
+  await web`update cb.memories set used_count = 5, last_used_at = now() - interval '40 days' where id = ${old.id}`;
+  const normal = cb(['mem', 'list', 'demo', '--json']);
+  assert.equal(normal.code, 0, normal.err);
+  assert.deepEqual(JSON.parse(normal.out).map((m: any) => m.id), [recent.id, old.id, never.id]);
+  const unused = cb(['mem', 'list', 'demo', '--unused', '--json']);
+  assert.equal(unused.code, 0, unused.err);
+  assert.deepEqual(JSON.parse(unused.out).map((m: any) => m.id), [never.id, old.id, recent.id]);
+  const [{ entries }] = await web`select cb.mem_list(project => 'demo', unused_first => true) as entries`;
+  assert.deepEqual(entries.map((m: any) => m.id), [never.id, old.id, recent.id], 'the SQL function owns the order');
+  const text = cb(['mem', 'list', 'demo', '--unused']);
+  assert.equal(text.code, 0, text.err);
+  assert.match(text.out, /Unused cleanup runbook.*never used/);
+  assert.match(text.out, /Older cleanup fact.*used 5.*last/);
+  const filtered = cb(['mem', 'list', 'demo', '--unused', '-k', 'fact', '--json']);
+  assert.equal(filtered.code, 0, filtered.err);
+  assert.deepEqual(JSON.parse(filtered.out).map((m: any) => m.id), [old.id]);
+  assert.equal(Number((await mem(web, never.id)).used_count), 0, 'retirement review is not use');
+  assert.match(cb(['help', 'mem']).out, /--unused/);
+  const wrong = cb(['mem', 'find', 'cleanup', '--unused']);
+  assert.equal(wrong.code, 1);
+  assert.match(wrong.err, /--unused.*mem list/);
 });
 
 test('memory: find searches words, includes global, hides old unless asked; add reports near-duplicates', async () => {

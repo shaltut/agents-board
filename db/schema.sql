@@ -293,7 +293,7 @@ alter table cb.sessions add column if not exists broadcast_seen bigint not null 
 alter table cb.sessions add column if not exists role text;
 -- the agent CLI the session runs (#4002); every session before it was claude
 alter table cb.sessions add column if not exists agent text not null default 'claude';
-select cb._ensure_check('cb.sessions', 'sessions_agent_check', $c$agent in ('claude','codex','opencode','agy','pi')$c$);
+select cb._ensure_check('cb.sessions', 'sessions_agent_check', $c$agent in ('claude','codex','opencode','opencode2','agy','pi')$c$);
 -- the agent session in this pane (#4379), as its relay last saw it (Claude: the session id its SessionStart hook wrote
 -- with the endpoint). Another id in the same pane is another session: cb.inbox resets the row. Null (a row from before
 -- it, or one a cb iam just bound) takes the next id as it is
@@ -313,6 +313,9 @@ alter table cb.sessions add column if not exists relay_exit_at timestamptz;
 -- Null: nothing held. Set and cleared by cb.relay_hold; reset with broadcast_seen when the row starts again.
 alter table cb.sessions add column if not exists hold_from bigint;
 alter table cb.sessions add column if not exists hold_at timestamptz;
+-- #5017: a seat's working folder (recorded by cb iam from inside it; never by the relay), so cb worktree remove
+-- refuses another live seat's recorded worktree. Forward only; older rows stay null.
+alter table cb.sessions add column if not exists cwd text;
 
 create table if not exists cb.settings (
   key   text primary key,
@@ -1889,8 +1892,8 @@ declare p text := cb.read_project(project);  -- unknown project raises; null kee
         ag text := nullif(trim(agent), '');  -- the CLI the session runs (#4002); null: claude, or what it said before
         pp text; held record; eff text;
 begin
-  if ag is not null and ag not in ('claude', 'codex', 'opencode', 'agy', 'pi') then
-    raise exception 'agent must be one of claude, codex, opencode, agy, pi (got %)', ag;
+  if ag is not null and ag not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
+    raise exception 'agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', ag;
   end if;
   -- the repo is one of the project's (a one-repo project: main)
   if rp is not null then
@@ -2293,7 +2296,7 @@ declare p text := cb.read_project(project);
 begin
   return coalesce((select jsonb_agg(x.r order by (x.r ->> 'live') desc, x.r ->> 'actor') from (
     select jsonb_build_object(
-      'actor', a.actor, 'project', s.project, 'machine', s.machine, 'pane', s.pane, 'last_seen', s.last_seen,
+      'actor', a.actor, 'project', s.project, 'machine', s.machine, 'pane', s.pane, 'cwd', s.cwd, 'last_seen', s.last_seen,
       'live', coalesce(s.last_seen > now() - interval '90 seconds', false),
       'unreachable', cb._unreachable(a.actor),  -- #4860
       'stuck', case
@@ -3343,9 +3346,14 @@ create table if not exists cb.memories (
   updated_at    timestamptz not null default now(),
   tsv tsvector generated always as (to_tsvector('english', title || ' ' || body)) stored
 );
+alter table cb.memories add column if not exists used_count bigint not null default 0;
+alter table cb.memories add column if not exists last_used_at timestamptz;
 create index if not exists memories_tsv on cb.memories using gin (tsv);
 create index if not exists memories_scope on cb.memories (project, status, kind);
-create or replace trigger memories_notify after insert or update or delete on cb.memories
+-- Usage telemetry is not an edit: notifying it would refetch the memory search picker, which counts another use.
+create or replace trigger memories_notify after insert or update of id, project, machine, kind, title, body, status,
+  authority, source, links, tags, created_by, confirmed_by, confirmed_at, review_after, superseded_by, created_at, updated_at
+  or delete on cb.memories
   for each row execute function cb.notify();
 -- "Already ruled" (#553): the memory entry Ahmed answered a question with (cb.answer ruled_by). Here, not with the
 -- other questions columns: cb.memories must exist first.
@@ -3369,6 +3377,8 @@ drop function if exists cb.mem_confirm cascade;
 drop function if exists cb.mem_retire cascade;
 drop function if exists cb.mem_supersede cascade;
 drop function if exists cb.mem_find cascade;
+drop function if exists cb._mem_used cascade;
+drop function if exists cb._memory_cited cascade;
 drop function if exists cb.mem_list cascade;
 drop function if exists cb.mem_show cascade;
 drop function if exists cb.mem_pack cascade;
@@ -3620,31 +3630,57 @@ begin
   return cb._mem_json(m) || jsonb_build_object('similar', '[]'::jsonb);
 end $$;
 
+-- #5035: telemetry is best effort. A read-only caller, a busy row/table or any failed write keeps its read/answer.
+create function cb._mem_used(ids bigint[]) returns void language plpgsql as $$
+begin
+  if coalesce(cardinality(ids), 0) = 0 then return; end if;
+  lock table cb.memories in row exclusive mode nowait;
+  with available as (select m.id from cb.memories m where m.id = any(ids) order by m.id for update skip locked)
+  update cb.memories m set used_count = m.used_count + 1, last_used_at = clock_timestamp()
+    from available a where m.id = a.id;
+exception when others then
+  null;
+end $$;
+
+create function cb._memory_cited() returns trigger language plpgsql as $$
+begin
+  if new.ruled_by is not null and (tg_op = 'INSERT' or new.ruled_by is distinct from old.ruled_by) then
+    perform cb._mem_used(array[new.ruled_by]);
+  end if;
+  return null;
+end $$;
+create or replace trigger memory_cited after insert or update of ruled_by on cb.questions
+  for each row execute function cb._memory_cited();
+
 -- Search titles and bodies (full text, plus a plain substring match for words FTS drops). A project includes the
 -- global entries; no project = everywhere. Live and proposed entries; include_old adds superseded and retired;
 -- live_only keeps live entries not past review (the "Already ruled" picker: what an answer may cite).
-create function cb.mem_find(q text, project text default null, include_old boolean default false, live_only boolean default false) returns jsonb language plpgsql stable as $$
+create function cb.mem_find(q text, project text default null, include_old boolean default false, live_only boolean default false) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
-declare p text := cb._mem_scope(project); s text := trim(coalesce(q, '')); tq tsquery;
+declare p text := cb._mem_scope(project); s text := trim(coalesce(q, '')); tq tsquery; hits jsonb;
 begin
   if s = '' then raise exception 'what to look for is required: cb mem find "<words>"'; end if;
   tq := websearch_to_tsquery('english', s);
-  return coalesce((select jsonb_agg(cb._mem_json(y.m) order by y.n) from (
+  select coalesce((select jsonb_agg(cb._mem_json(y.m) order by y.n) from (
     select m, row_number() over (order by ts_rank(m.tsv, tq) desc, m.id desc) as n
       from cb.memories m
      where (m.tsv @@ tq or m.title ilike '%' || s || '%' or m.body ilike '%' || s || '%')
        and (p is null or m.project = p or m.project is null) and cb._mem_visible(m)
        and (coalesce(include_old, false) or m.status in ('active', 'proposed'))
        and (not coalesce(live_only, false) or (m.status = 'active' and not coalesce(m.review_after < current_date, false)))) y
-   where y.n <= 20), '[]');
+   where y.n <= 20), '[]') into hits;
+  perform cb._mem_used(array(select (m ->> 'id')::bigint from jsonb_array_elements(hits) m));
+  return hits;
 end $$;
 
--- Browse: rules and rulings, facts and gotchas, runbooks; proposals and stale entries are marked.
-create function cb.mem_list(project text default null, kind text default null, include_old boolean default false) returns jsonb language plpgsql stable as $$
+-- Browse: usual kind/scope order, or retirement review with never-used and oldest-used entries first (#5035).
+create function cb.mem_list(project text default null, kind text default null, include_old boolean default false, unused_first boolean default false)
+returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
 declare p text := cb._mem_scope(project); k text := nullif(lower(trim(kind)), '');
 begin
   return coalesce((select jsonb_agg(cb._mem_json(m) order by
+      case when coalesce(unused_first, false) then m.last_used_at end asc nulls first,
       case m.kind when 'rule' then 0 when 'ruling' then 1 when 'fact' then 2 when 'gotcha' then 3 else 4 end, m.project nulls first, m.id)
     from cb.memories m
    where (p is null or m.project = p or m.project is null) and (k is null or m.kind = k) and cb._mem_visible(m)
@@ -3665,14 +3701,17 @@ end $$;
 -- What a session is told when it binds (cb iam) and in cb brief: Ahmed's rules and rulings (global first), then live
 -- facts and gotchas not past review (Ahmed's first, then newest), then runbook titles. Never a proposal. Hard cap of
 -- 20 entries and 2000 characters of titles, because ~20 sessions pay for it; total says how many exist (cb mem find).
-create function cb.mem_pack(project text default null, machine text default null) returns jsonb language plpgsql stable as $$
+-- #5023: within each kind group, scope and authority, tags matching the session's area or role come before recency.
+create function cb.mem_pack(project text default null, machine text default null, area text default null, role text default null)
+returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
 declare p text := cb._mem_scope(project); mc text := nullif(lower(trim(machine)), '');
+        context_tags text[] := array_remove(array[nullif(cb.norm_tag(area), ''), nullif(cb.norm_tag(role), '')], null);
 begin
   return (with c as (
     select m.id, m.project, m.kind, m.title, m.authority, m.created_by, m.review_after,
            row_number() over (order by case when m.kind in ('rule', 'ruling') then 0 when m.kind in ('fact', 'gotcha') then 1 else 2 end,
-                                       m.project is not null, m.authority <> 'ahmed', m.id desc) as n
+                                       m.project is not null, m.authority <> 'ahmed', m.tags && context_tags desc, m.id desc) as n
       from cb.memories m
      where m.status = 'active' and (m.project is null or m.project = p) and (m.machine is null or m.machine = mc)
        and not (m.kind in ('fact', 'gotcha') and coalesce(m.review_after < current_date, false))
@@ -4802,13 +4841,13 @@ $$;
 -- out: cb._agents_main is made further down, and a sql function is checked when it is made.
 create function cb._for_agents(labels text[]) returns text[] language sql immutable as $$
   select coalesce(array(select distinct substr(lower(l), 5) from unnest(labels) l
-                         where lower(l) like 'for:%' and substr(lower(l), 5) = any(array['claude', 'codex', 'opencode', 'agy', 'pi']) order by 1), '{}')
+                         where lower(l) like 'for:%' and substr(lower(l), 5) = any(array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']) order by 1), '{}')
 $$;
 
 -- #4593 review 100 F3: the seat a kept card waits for, in plain words: "a Codex seat", "an agy or Codex seat".
 create function cb._agents_words(ag text[]) returns text language sql immutable as $$
   select case when left(w, 1) in ('a', 'e', 'i', 'o', 'u') then 'an ' else 'a ' end || w || ' seat'
-    from (select string_agg(case x when 'claude' then 'Claude' when 'codex' then 'Codex' when 'opencode' then 'OpenCode' when 'pi' then 'Pi' else x end, ' or ' order by n) w
+    from (select string_agg(case x when 'claude' then 'Claude' when 'codex' then 'Codex' when 'opencode' then 'OpenCode' when 'opencode2' then 'OpenCode 2' when 'pi' then 'Pi' else x end, ' or ' order by n) w
             from unnest(ag) with ordinality u(x, n)) z
 $$;
 
@@ -5744,9 +5783,9 @@ begin
       if model is null or model !~ '^[a-z0-9][a-z0-9._-]{0,63}$' or model in ('opus', 'sonnet', 'haiku', 'fable') then
         raise exception '% model for codex must be a Codex model name like gpt-6.1-sol: lower-case letters, digits, . _ -, at most 64 characters, not opus, sonnet, haiku or fable', label;
       end if;
-    when 'opencode' then
+    when 'opencode', 'opencode2' then
       if model is null or model !~ '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$' then
-        raise exception '% model for opencode must be provider/model, like anthropic/claude-opus-5-5', label;
+        raise exception '% model for % must be provider/model, like anthropic/claude-opus-5-5', label, agent;
       end if;
     when 'agy' then
       if model is null or model !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' or model in ('opus', 'sonnet', 'haiku', 'fable') then
@@ -5757,19 +5796,19 @@ begin
         raise exception '% model for pi must be provider/model, like anthropic/claude-sonnet-4-5', label;
       end if;
     else
-      raise exception '% agent must be one of claude, codex, opencode, agy, pi (got %)', label, to_jsonb(agent);
+      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', label, to_jsonb(agent);
   end case;
 end $$;
 
 -- The agents a seat may run as its main agent (#4332): the save gate's one list (_check_seat), read by the settings page
 -- (cb.squad_options). The launch gate is INSTALLED in cli/agents/index.ts; test/settings.test.ts fails when the two differ.
--- All five in every project (#4585 Q3024, #4964 Q3272).
-create function cb._agents_main() returns text[] language sql immutable as $$ select array['claude', 'codex', 'opencode', 'agy', 'pi']::text[] $$;
+-- All six in every project (#4585 Q3024, #4817, #4964 Q3272).
+create function cb._agents_main() returns text[] language sql immutable as $$ select array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']::text[] $$;
 
 -- #4763: the effort levels each agent takes when a seat starts (cli/agents/effort.ts is the same list); none: no effort.
 create function cb._efforts() returns jsonb language sql immutable as $$
   select '{"claude": ["low", "medium", "high", "xhigh", "max"], "codex": ["low", "medium", "high", "xhigh", "max", "ultra"],
-           "opencode": [], "agy": ["low", "medium", "high", "xhigh", "max"],
+           "opencode": [], "opencode2": [], "agy": ["low", "medium", "high", "xhigh", "max"],
            "pi": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]}'::jsonb
 $$;
 
@@ -5793,8 +5832,8 @@ create function cb._check_seat(spec jsonb, ag text, mo text, label text) returns
 declare a text := ag; m text := mo; fb jsonb := '[]'; cnt int; x record; k text; pair text; pairs text[] := '{}';
 begin
   if spec ? 'agent' then
-    if jsonb_typeof(spec->'agent') is distinct from 'string' or spec->>'agent' not in ('claude', 'codex', 'opencode', 'agy', 'pi') then
-      raise exception '% agent must be one of claude, codex, opencode, agy, pi (got %)', label, spec->'agent';
+    if jsonb_typeof(spec->'agent') is distinct from 'string' or spec->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
+      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', label, spec->'agent';
     end if;
     a := spec->>'agent';
     -- only an agent cb can start: a seat saved for another would be refused by squad up and retried by the supervisor
@@ -5821,8 +5860,8 @@ begin
       if exists (select 1 from jsonb_object_keys(x.v) j where j not in ('agent', 'model', 'effort')) then
         raise exception '% has an unknown key: only agent, model and effort', k;
       end if;
-      if jsonb_typeof(x.v->'agent') is distinct from 'string' or x.v->>'agent' not in ('claude', 'codex', 'opencode', 'agy', 'pi') then
-        raise exception '% agent must be one of claude, codex, opencode, agy, pi (got %)', k, coalesce(x.v->'agent', 'null');
+      if jsonb_typeof(x.v->'agent') is distinct from 'string' or x.v->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
+        raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', k, coalesce(x.v->'agent', 'null');
       end if;
       perform cb._check_model(x.v->>'agent', case when jsonb_typeof(x.v->'model') = 'string' then x.v->>'model' end, k);
       if x.v ? 'effort' then perform cb._check_effort(x.v->>'agent', x.v->'effort', k); end if;
@@ -5855,9 +5894,10 @@ begin
   for r in select * from jsonb_each(lists) loop
     shape := case r.key when 'codex' then '^[a-z0-9][a-z0-9._-]{0,63}$'
                         when 'opencode' then '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$'
+                        when 'opencode2' then '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$'
                         when 'agy' then '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
                         when 'pi' then '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$' end;
-    if shape is null then raise exception 'a model list is for codex, opencode, agy or pi (got %)', r.key; end if;
+    if shape is null then raise exception 'a model list is for codex, opencode, opencode2, agy or pi (got %)', r.key; end if;
     -- an if, not OR: jsonb_array_length errors on a non-array
     if jsonb_typeof(r.value) is distinct from 'array' then raise exception '% models must be a list of at most 500', r.key; end if;
     if jsonb_array_length(r.value) > 500 then raise exception '% models must be a list of at most 500', r.key; end if;
@@ -6194,7 +6234,7 @@ create function cb.squad_options() returns jsonb language sql stable as $$
     'roles', to_jsonb(array['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator']),
     'repo_bound_roles', to_jsonb(array['builder', 'reviewer']),
     'agents', (select jsonb_agg(jsonb_build_object('agent', g, 'main', g = any(cb._agents_main())) order by n)
-                 from unnest(array['claude', 'codex', 'opencode', 'agy', 'pi']) with ordinality u(g, n)),
+                 from unnest(array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']) with ordinality u(g, n)),
     'claude_models', to_jsonb(array['opus', 'sonnet', 'haiku', 'fable']),
     'efforts', cb._efforts(),
     'machine_models', coalesce((select jsonb_object_agg(z.machine, z.agents) from
@@ -6207,6 +6247,7 @@ create function cb.squad_options() returns jsonb language sql stable as $$
                                    'path', '^(/|[A-Za-z]:[/\\])', 'path_forbidden', '[[:space:];&|$`<>()''"*?~]',
                                    'codex_model', '^[a-z0-9][a-z0-9._-]{0,63}$',
                                    'opencode_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$',
+                                   'opencode2_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$',
                                    'agy_model', '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$',
                                    'pi_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$'),
     'models_used', cb._models_used(),
@@ -7569,7 +7610,9 @@ end $$;
 -- rolled back since): the database is older than the release needs.
 drop function if exists cb.schema_covers cascade;
 drop function if exists cb.seat_code cascade;
+drop function if exists cb.seat_cwd cascade;
 drop function if exists cb.seats_code cascade;
+drop function if exists cb.machine_sessions cascade;
 -- plpgsql: its body is checked when called, so it may name cb.schema_applied, which setup.ts creates after this file
 create function cb.schema_covers(need text) returns boolean language plpgsql stable as $$
 declare a jsonb := cb.schema_applied(); cur bigint; nd bigint;
@@ -7591,6 +7634,45 @@ begin
    where s.machine = lower(trim(machine)) and s.pane = trim(pane) and s.code_sha is distinct from c;
   return exists (select 1 from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane));
 end $$;
+
+-- #5017: a seat records its own working folder (from cb iam inside it), so cb worktree remove refuses another live
+-- seat's worktree. Only the seat bound to (machine, pane) may update its row; returns false when no row exists.
+create function cb.seat_cwd(machine text, pane text, cwd text, actor text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare
+  m text := lower(trim(machine));
+  p text := trim(pane);
+  d text := nullif(trim(coalesce(cwd, '')), '');
+  a text := trim(coalesce(actor, ''));
+  owner text;
+begin
+  if a = '' then raise exception 'seat_cwd: actor is required'; end if;
+  if d is not null and length(d) > 4096 then raise exception 'seat_cwd: path is too long'; end if;
+  -- Lock the session row before checking ownership so a concurrent pane rebind cannot race between check and write.
+  select s.actor into owner from cb.sessions s where s.machine = m and s.pane = p for update;
+  if not found then return false; end if;
+  if owner is distinct from a then
+    raise exception 'seat_cwd: pane %@% belongs to %, not %', p, m, owner, a;
+  end if;
+  update cb.sessions s set cwd = d
+   where s.machine = m and s.pane = p and s.actor = a and s.cwd is distinct from d;
+  return true;
+end $$;
+
+-- #5017: sessions on one machine with their working folder, role, and liveness (seen in the last 90 s, as
+-- cb.sessions_overview counts live), for cb worktree remove's owner check.
+create function cb.machine_sessions(machine text)
+returns table(actor text, pane text, project text, role text, lead boolean, cwd text, live boolean)
+language sql stable as $$
+  select s.actor, s.pane, s.project,
+         coalesce(s.role, case when s.actor = 'orch' or s.actor like 'orch@%' then 'lead' end) as role,
+         cb._is_lead(s.actor, s.project) as lead,
+         s.cwd,
+         coalesce(s.last_seen > now() - interval '90 seconds', false) as live
+    from cb.sessions s
+   where s.machine = lower(trim(machine_sessions.machine))
+   order by s.last_seen desc
+$$;
 
 -- The live seats (relay heard in the last 90 s, as cb.sessions_overview counts them) whose code is not the board's
 -- commit `board`, by machine; an unknown code counts (a relay too old to say it runs older code). Today shows one line.

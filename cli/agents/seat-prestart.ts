@@ -28,6 +28,7 @@ import { ASK_TOOLS, EDIT_TOOLS, READ_TOOLS, SHELL_TOOLS } from '../../kit/guard/
 import { findOnPath, runCli, type SpawnSyncFn } from '../agent-flags.ts';
 import { isClaudeOnly } from './env.ts';
 import { readOpencodeEndpoint, writeOpencodeEndpoint } from './opencode.ts';
+import { opencode2FilesRefusal, opencode2SeatConfigRoot } from './opencode2.ts';
 import { PI_VERSION } from './pi.ts';
 
 const read = (f: string) => { try { return readFileSync(f, 'utf8'); } catch { return null; } };
@@ -121,6 +122,8 @@ function agyHookRefusal(cwd: string, home: string, platform: NodeJS.Platform): s
   return ok ? null : 'no enabled PreToolUse hook in the seat folder\'s .agents/hooks.json with a catch-all matcher whose command is node running this board\'s kit/guard/shim-agy.mjs (the same bytes, with its core.mjs): install or reinstall the guard';
 }
 
+const OPENCODE_SHIM_RE = /["'\x60]([^"'\x60\r\n]*shim-opencode\.mjs)["'\x60]/g;
+
 /** The OpenCode plugin is the board's cb-guard.js: it registers tool.execute.before and shell.env (#4892: it empties the
  *  server password in the seat's shells, so an older plugin is refused), and runs this board's shim-opencode.mjs
  *  (a quoted absolute path in its source; the same bytes as kit/guard's, with its core.mjs, review 70-M2). Files in the plugins folder load without a config entry. */
@@ -128,10 +131,27 @@ function opencodePluginRefusal(env: NodeJS.ProcessEnv, home: string, platform: N
   const src = read(join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'plugins', 'cb-guard.js'));
   if (src === null) return 'no cb-guard plugin in the OpenCode plugins folder: install the guard first';
   const win = platform === 'win32';
-  const shims = [...src.matchAll(/["'`]([^"'`\r\n]*shim-opencode\.mjs)["'`]/g)].map((m) => hookPath(m[1]!, win, home) as string);
+  const shims = [...src.matchAll(OPENCODE_SHIM_RE)].map((m) => hookPath(m[1]!, win, home) as string);
   const hooked = /tool\.execute\.before/.test(src) && /["']shell\.env["']\s*:/.test(src);
   const ok = hooked && shims.some((f) => isAbs(f) && isFile(f) && sameAsKitGuard(f, 'shim-opencode.mjs'));
   return ok ? null : 'the OpenCode cb-guard plugin does not register tool.execute.before and shell.env with this board\'s kit/guard/shim-opencode.mjs (the same bytes, with its core.mjs): reinstall the guard';
+}
+
+/** The OpenCode 2.x plugin is the board's cb-guard-v2.js: it registers execute.before on tool.hook, writes its launch
+ *  proof marker (CB_GUARD_MARKER / CB_GUARD_NONCE), and runs this board's shim-opencode.mjs (same bytes as kit/guard's,
+ *  with its core.mjs). Also checks the seat's OpenCode config and plugin folders before any 2.x server starts (#4817). */
+function opencode2PluginRefusal(env: NodeJS.ProcessEnv, cwd: string, home: string, machine: string, pane: string, platform: NodeJS.Platform): string | null {
+  const src = read(join(env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'plugins', 'cb-guard-v2.js'));
+  if (src === null) return 'no cb-guard-v2 plugin in the OpenCode plugins folder: install the guard first';
+  const win = platform === 'win32';
+  const shims = [...src.matchAll(OPENCODE_SHIM_RE)].map((m) => hookPath(m[1]!, win, home) as string);
+  const hooked = /tool\.hook\s*\(\s*["']execute\.before["']/.test(src) && /CB_GUARD_MARKER/.test(src) && /CB_GUARD_NONCE/.test(src);
+  const ok = hooked && shims.some((f) => isAbs(f) && isFile(f) && sameAsKitGuard(f, 'shim-opencode.mjs'));
+  if (!ok) return 'the OpenCode 2.x cb-guard-v2 plugin does not register execute.before with proof and this board\'s kit/guard/shim-opencode.mjs (the same bytes, with its core.mjs): reinstall the guard';
+  // The seat runs on a board-made per-seat XDG_CONFIG_HOME (PR 263), so owner global cli.json/plugins never load in it
+  const seatHomeEnv = { ...env, HOME: home, USERPROFILE: home };
+  const seatCfgRoot = opencode2SeatConfigRoot(seatHomeEnv, machine, pane, win);
+  return opencode2FilesRefusal(cwd, { ...seatHomeEnv, XDG_CONFIG_HOME: seatCfgRoot }, undefined, platform);
 }
 
 function readJsonStringAt(src: string, pos: number): { value: string; end: number } | null {
@@ -372,6 +392,12 @@ export function seatRefusal(agent: string, machine: string, pane: string, env: N
     if (!env.OPENCODE_SERVER_PASSWORD) return 'no OpenCode server password in the pane (the secret step failed)';
     if (readOpencodeEndpoint(machine, pane)?.password !== env.OPENCODE_SERVER_PASSWORD) return 'the OpenCode endpoint file does not hold the pane\'s password';
     return opencodePluginRefusal(env, home, platform);
+  }
+  if (agent === 'opencode2') {
+    if (Object.keys(env).some((k) => /^OPENCODE_(?:SERVER_)?PASSWORD$/i.test(k) && env[k])) {
+      return 'an OpenCode server password is already in the pane: only the 2.x server and TUI may hold it';
+    }
+    return opencode2PluginRefusal(env, cwd, home, machine, pane, platform);
   }
   if (agent === 'pi') return piRefusal(env, cwd, home, platform);
   return `no prestart rule for agent "${agent}"`;

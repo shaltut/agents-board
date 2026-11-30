@@ -92,11 +92,11 @@ test('cb help iam documents --agent; cb help squad documents agent, seats and fa
   const iam = cb(['help', 'iam']);
   assert.equal(iam.code, 0, iam.err);
   assert.match(iam.out, /^cb iam <name> \[project\] .*\[--agent <agent>\]/);
-  assert.match(iam.out, /--agent is .*claude \(the default\), codex, opencode, agy or pi/);
+  assert.match(iam.out, /--agent is .*claude \(the default\), codex, opencode, opencode2, agy or pi/);
   assert.match(iam.out, /\$CB_AGENT/);
   const squad = cb(['help', 'squad']).out;
   for (const k of ['"agent"', '"fallback"', '"seats"', 'CB_ROLE', 'CB_AGENT']) assert.ok(squad.includes(k), k);
-  assert.match(squad, /"agent" \(claude, the default; pi starts with MCP off per run; codex, opencode or agy start only where CB_MCP_GATE_OK names them\)/);
+  assert.match(squad, /"agent" \(claude, the default; pi starts with MCP off per run; codex, opencode, opencode2 or agy start only where CB_MCP_GATE_OK names them\)/);
   assert.match(squad, /--dry-run only prints the plan, with a would fail line under a seat this machine could not start/);
 });
 
@@ -342,4 +342,70 @@ test('cb update refuses --check with --rollback; cb keys refuses extra arguments
     assert.equal(k.code, 1, k.out);
     assert.match(k.err, /cb keys takes no arguments.*cb key install.*cb key check/);
   }
+});
+
+test('#660: OpenCode 2 is named in agent choices, model reporting and its MCP/effort requirements', () => {
+  for (const topic of ['iam', 'squad', 'next', 'tag', 'relay']) {
+    const r = cb(['help', topic]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /opencode2/, topic);
+  }
+  assert.match(cb(['help', 'models']).out, /opencode2 models/);
+  assert.match(cb(['help', 'squad']).out, /opencode and opencode2 take none/);
+  assert.match(cb(['help', 'relay']).out, /codex, opencode, opencode2 and agy also need CB_MCP_GATE_OK/);
+});
+
+test('#660: memory help documents both project forms and tag relevance without changing scope precedence', () => {
+  const page = cb(['help', 'mem']).out;
+  assert.match(page, /cb mem add --project <project\|global> "<title>"/);
+  assert.match(page, /cb mem list --project <project>/);
+  assert.match(page, /--project on add makes all positional words the title/);
+  assert.match(page, /list accepts only one project source/);
+  assert.match(page, /--labels <area,role,\.\.\.>/);
+  const memory = cb(['help', 'memory']).out;
+  assert.match(memory, /kind group, global before project, authority, tag relevance, newest/);
+  assert.match(memory, /session's area or role/);
+  assert.match(memory, /caps stay the same/);
+});
+
+test('#660: session and supervisor help explain provider refusal and the lead recovery step', () => {
+  for (const name of ['sessions', 'supervise', 'squad']) {
+    const page = cb(['help', name]).out;
+    assert.match(page, /provider refusal/, name);
+    assert.match(page, /move any held card and restart the seat fresh/, name);
+    assert.match(page, /never automatically resent, rephrased, switched or closed/, name);
+  }
+  assert.match(cb(['help', 'json']).out, /sessions.*stuck is "provider refusal" or "quota"/);
+});
+
+test('#660: run help distinguishes the one-time Node file-load retry from a whole-job retry', () => {
+  const page = cb(['help', 'run']).out;
+  assert.match(page, /node --test.*explicit test files/);
+  assert.match(page, /EBUSY opening a node_modules file at load time/);
+  assert.match(page, /reruns only each affected file once/);
+  assert.match(page, /same job deadline/);
+  assert.match(page, /second failure stays failed/);
+  assert.match(page, /cb job log <id>/);
+  assert.match(page, /unsupported command layouts are not retried/);
+});
+
+test('#660: log help gives runnable Windows and Git Bash stdin examples and refusal semantics', () => {
+  const page = cb(['help', 'log']).out;
+  assert.match(page, /cb log <task id> -/);
+  assert.match(page, /PowerShell 7: Get-Content -Raw -Encoding utf8 note.md \| cb log 130 -/);
+  assert.match(page, /Git Bash: cb log 130 - < note.md/);
+  assert.match(page, /empty or over 64 KB.*exit 1.*nothing is logged/);
+});
+
+test('#660: tick and sessions help include a reported relay crash even without waiting messages', () => {
+  for (const name of ['tick', 'sessions'])
+    assert.match(cb(['help', name]).out, /relay reported a crash.*until.*checks in/, name);
+  assert.match(cb(['help', 'relay']).out, /A relay killed from outside says nothing/);
+});
+
+test('#660: models report help documents partial-success exit codes and kept lists', () => {
+  const page = cb(['help', 'models']).out;
+  assert.match(page, /report exits 0 even if an agent's list could not be read/);
+  assert.match(page, /Exit 1 means the command failed/);
+  assert.match(page, /--json returns \{machine, lines\}/);
 });
