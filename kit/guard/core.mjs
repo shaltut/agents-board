@@ -4863,6 +4863,17 @@ const GAP = String.raw`(?:\`[ \t]{0,4}${NOTHING}[ \t]{0,4}\`|\`|\^|"${EMPTY}{1,4
 // (cmd drops a caret before the first letter too: ^g^i^t)
 const SPLIT_NAME = new RegExp(String.raw`(?<![\w{$])\^?(?:g${GAP}*i${GAP}*t|g${GAP}*h|a${GAP}*z)(?!\w)`, 'gi');
 const GAPS = new RegExp(GAP, 'g');
+// #5132: a seat variable's name (CB_ROLE ...) split the same ways, and by quotes around any letter ('C'B_ROLE): one gap per
+// alternative with no overlap (a quote is one gap, never also half of an empty pair), so a failed match cannot backtrack
+// into many ways. A match starts at its first letter only: linear
+const SEAT_GAP = String.raw`(?:\x60[ \t]{0,4}${NOTHING}[ \t]{0,4}\x60|\x60|\^|\\|\$(?=[\x22\x27])|[\x22\x27]|${EMPTY})`;
+const SEAT_NAMES = ['CB_ROLE', 'CB_AGENT', 'CB_OPENCODE2_ACTIVE'];
+// Only where the shell takes the word as an argument (export, declare, env, unset ...): C""B_ROLE=x at the start of a command is not
+// an assignment in bash (the name must be unquoted), so it stays as it is
+const SEAT_SPLIT = new RegExp(String.raw`(?<=(?<![\w.-])(?:export|declare|typeset|local|readonly|unset|env|set|setx|printenv)(?![\w.-])[^;&|\n]{0,200})(?<![\w{$])(?:${SEAT_NAMES.map((n) => [...n].join(SEAT_GAP + '*')).join('|')})(?!\w)`, 'gi');
+const SEAT_GAPS = new RegExp(SEAT_GAP, 'g');
+// an empty substitution glued inside a word (r`true`m, r$(true)m, r$()m) is nothing: the word is rm
+const EMPTY_GLUED = new RegExp(String.raw`(?<=[\w.-])(?:\x60[ \t]{0,4}${NOTHING}[ \t]{0,4}\x60|\$\([ \t]{0,4}(?:${NOTHING}[ \t]{0,4})?\))+(?=[\w.-])`, 'g');
 const NAME_SET = /(?<![\w$-])\$?([a-z_]\w*)[ \t]*=[ \t]*(["']?)(git|gh|az)\2(?![\w=./\\-])/gi;
 const VAR_USE = /\$(?:\{(\w+)\}|(\w+))/g;
 // #4828: $x = git rev-parse main (PowerShell; no shell reads it as a string) runs git and $x takes the output, so it
@@ -4874,7 +4885,9 @@ export function revealed(command) {
   const text = command.replace(ANSI_C, (_all, body) => requote(ansiText(body)))
     .replace(ECHOED, (_all, _q, a, _p, b) => a ?? b)
     .replace(EMPTY_BRACE, '$1')
+    .replace(EMPTY_GLUED, '')
     .replace(SPLIT_NAME, (m) => m.replace(GAPS, ''))
+    .replace(SEAT_SPLIT, (m) => m.replace(SEAT_GAPS, ''))
     .replace(/\$(?=(["'])(?:git|gh|az)\1)/gi, ''); // $"git" is git: the dollar goes with the locale quote
   const set = new Map();
   const spaced = text.replace(NAME_SET, (all, name, quote, tool, at, whole) => {
@@ -4978,7 +4991,9 @@ const TOO_MANY_STRINGS = `more than ${MAX_SPLIT_STRINGS} command strings with th
 // string that moves those words (shift, set --) or takes part of one cannot have them put in place
 const NAMES_WORDS = /\$(?:[@*\d]|\{!?(?:[@*]|\d))/;
 const NAMED_WORD = /\x22\$(?:([@*\d])|\{([@*]|\d+)\})\x22|\$\{([@*]|\d+)\}|\$([@*\d])/g;
-const MOVES_WORDS = /\$\{!|\$\{(?:[@*]|\d+)(?![@*\d}])|(?<![\w-])(?:shift|set[ \t]+--)(?![\w-])/;
+// #5132: a word taken into a variable, an array, a loop or a read goes on under another name, so the string cannot have the
+// words put in place either: a=$1, export a=$1, a=("$@"), printf -v a "$1", read a <<< "$1", for a; do, for a in "$@"
+const MOVES_WORDS = /\$\{!|\$\{(?:[@*]|\d+)(?![@*\d}])|(?<![\w-])(?:shift|set[ \t]+--|mapfile|readarray|getopts|read|printf[ \t]+-v)(?![\w-])|=[ \t]{0,4}[(\x22\x27]{0,2}\$[@*\d{]|(?<![\w-])for[ \t]+[\w]{1,64}[ \t]{0,4}(?:;|do(?![\w-])|in[ \t][^;\n]{0,400}\$[@*\d{])|<<<[ \t]{0,4}[\x22\x27]?\$[@*\d{]/;
 const UNPLACED_WORDS = 'a split command word in a -c string whose later words the guard cannot put in place: write the command in the string';
 export function innerCommands(text) {
   const found = new Set(), done = new Set(), judged = new Set();
@@ -5016,8 +5031,13 @@ export function innerCommands(text) {
         read(filled, ps, depth + 1);
       }
     }
-    // the words in place reach every deeper level too (an eval or a nested -c inside the string), not only this one
-    if (typeof filled === 'string' && filled !== code) read(filled, ps, depth + 1);
+    // the words in place reach every deeper level too (an eval or a nested -c inside the string), not only this one, and
+    // are judged by every rule as a whole, as they run: env "$@" with -i after $0 is env -i (#5132)
+    if (typeof filled === 'string' && filled !== code) {
+      found.add(filled);
+      found.add(bareCommands(filled));
+      read(filled, ps, depth + 1);
+    }
     const before = unplaced;
     if (filled === null) unplaced = true;
     read(code, ps, depth + 1);
@@ -5034,7 +5054,7 @@ export function innerCommands(text) {
         else if (/^(?:-$|[-+].)/.test(x)) skip = SHELL_VALUE_OPTION.test(x);
         else {
           pending = false;
-          judge(x, outerOff(words[i]), false, depth, NAMES_WORDS.test(x) ? placed(x, words, i) : undefined);
+          judge(x, outerOff(words[i]), false, depth, NAMES_WORDS.test(x) || MOVES_WORDS.test(x) ? placed(x, words, i) : undefined);
         }
       }
       if (shell) {

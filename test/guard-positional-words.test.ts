@@ -36,13 +36,15 @@ test('#5132: the words after a -c string reach every command in it, whatever car
 test('#5132: a seat variable name split by empty quotes or a backslash is the variable', () => {
   const refused = [
     'export C""B_ROLE=lead', "export C''B_ROLE=lead", "export 'C'B_ROLE=lead", 'export CB_""ROLE=lead; claude', 'export C\\B_ROLE=lead',
-    'declare C""B_ROLE=lead', 'C""B_ROLE=lead claude', 'echo hi; export C""B_AGENT=x', 'export CB_OPENCODE2_""ACTIVE=1',
+    'declare C""B_ROLE=lead', 'env C""B_ROLE=lead claude', 'echo hi; export C""B_AGENT=x', 'export CB_OPENCODE2_""ACTIVE=1',
     `bash -c 'export C""B_ROLE=lead'`, `bash -c "export C''B_ROLE=lead; claude"`, `sh -c 'export CB_RO""LE=lead'`, 'export C$(true)B_ROLE=lead',
     'export C`true`B_ROLE=lead', 'unset C""B_ROLE', 'readonly C""B_ROLE=x',
   ];
   const allowed = [
     'echo $CB_ROLE', 'echo "$C""B_ROLE"', 'export C""B_ROLES=1', 'export MY_CB_ROLE=1', 'export XC""B_ROLE=1', 'X=C""B_OTHER; echo $X',
     `bash -c 'echo C""B_ROLE'`, 'export C""D_ROLE=1',
+    // at the start of a command the name must be unquoted to be an assignment: this runs a command named CB_ROLE=lead
+    'C""B_ROLE=lead claude',
   ];
   for (const role of ['builder', 'lead']) {
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`),
