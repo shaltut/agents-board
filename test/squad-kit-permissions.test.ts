@@ -198,10 +198,55 @@ test('every role denies reading secret files anywhere, and keeps .env.example re
 // I4: **/ alone is relative to the session's folder). The real proof is the live check at release (a seat's Edit or
 // Write of ~/.claude/settings.json is refused).
 const FENCE = ['~/.claude/settings*.json', '//**/.claude/settings*.json', '~/.claude-board/**'];
+// #5034: the guard sees only a seat's shell, so the other agents' config files the shell fence holds are Edit rules here
+// too: Pi, Codex, agy and OpenCode (a repo's own, a home folder's and the machine-wide folders)
+const BARE = ['cli.json', 'cli.jsonc', 'config.json', 'config.jsonc'];
+const AGENT_FENCE = [
+  '//**/.pi/**', '//**/.codex/hooks.json', '//**/.codex/*.toml', '//**/.agents/hooks.json',
+  // #5108
+  '//**/.codex/AGENTS.md', '//**/.codex/AGENTS.override.md',
+  ...['tool', 'agent', 'command', 'mode'].flatMap((d) => [`//**/.opencode/${d}/**`, `//**/.opencode/${d}s/**`]),
+  '//**/opencode.json', '//**/opencode.jsonc', '//**/tui.json', '//**/tui.jsonc', '//**/.opencode/plugin/**', '//**/.opencode/plugins/**',
+  ...BARE.flatMap((f) => [`//**/.opencode/${f}`, `//**/opencode/${f}`]),
+  '//**/AppData/Roaming/opencode/**', '//**/ProgramData/opencode/**', '//**/All Users/opencode/**', '//**/Application Support/opencode/**', '//etc/opencode/**',
+  ...['.gemini', '.config/opencode'].flatMap((d) => [`~/${d}/**`, `//**/Users/*/${d}/**`, `//**/home/*/${d}/**`, `//root/${d}/**`]),
+];
 test('every role fences the hook settings and ~/.claude-board (the guard, the runner config) with Edit rules', () => {
   for (const r of ROLES) {
     const { deny } = load(r).permissions;
     for (const p of FENCE) assert.ok(deny.includes(`Edit(${p})`), `${r}: Edit(${p})`);
+  }
+});
+
+// Approximates Claude Code's gitignore-style path matching (//x is the filesystem's /x, ~ the home folder); the real
+// proof is the live check at release
+function covers(rule: string, path: string): boolean {
+  const m = /^Edit\((.*)\)$/.exec(rule);
+  if (!m) return false;
+  const pat = m[1]!.replace(/^\/\//, '/').replace(/^~/, '/home/seat');
+  const re = pat.split(/(\*\*\/|\*\*|\*)/).map((s) => (s === '**/' ? '(?:.*/)?' : s === '**' ? '.*' : s === '*' ? '[^/]*' : s.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))).join('');
+  return new RegExp(`^${re}$`).test(path);
+}
+test('every role denies editing the other agents’ config files, and leaves their neighbours editable', () => {
+  const held = [
+    '/w/repo/.pi/settings.json', '/home/seat/.pi/agent/extensions/x.ts', '/home/seat/.codex/hooks.json', '/c/Users/u/.codex/config.toml', '/w/repo/.codex/review.config.toml',
+    '/w/repo/.agents/hooks.json', '/w/repo/opencode.json', '/w/repo/sub/opencode.jsonc', '/w/repo/tui.json', '/w/repo/.opencode/plugins/x.ts', '/w/repo/.opencode/plugin/a/x.ts',
+    '/w/repo/.opencode/cli.json', '/w/x/opencode/config.jsonc', '/c/Users/u/AppData/Roaming/opencode/x.js', '/c/ProgramData/opencode/plugins/x.js', '/c/Users/All Users/opencode/opencode.json',
+    '/Library/Application Support/opencode/plugins/x.js', '/etc/opencode/x.js', '/home/seat/.gemini/settings.json', '/c/Users/u/.gemini/antigravity/mcp.json', '/root/.gemini/x',
+    '/home/seat/.config/opencode/tool/x.ts', '/c/Users/u/.config/opencode/AGENTS.md', '/home/other/.config/opencode/plugins/x.js',
+    '/home/seat/.codex/AGENTS.md', '/c/Users/u/.codex/AGENTS.override.md', '/w/repo/.opencode/tool/x.ts', '/w/repo/.opencode/tools/x.js', '/w/repo/.opencode/agent/a.md',
+    '/w/repo/.opencode/agents/a/b.md', '/w/repo/sub/.opencode/command/c.md', '/w/repo/.opencode/commands/c.md', '/w/repo/.opencode/mode/m.md', '/w/repo/.opencode/modes/m.md',
+  ];
+  const free = [
+    '/w/repo/.gemini/styleguide.md', '/w/repo/src/config.json', '/w/repo/.codex/notes.md', '/w/repo/.opencode/skill/x.md', '/w/repo/kit/guard/shim-opencode.mjs',
+    '/w/repo/.agents/skills/x.md', '/w/repo/docs/pi.md', '/w/repo/.config/other/x.json', '/w/repo/opencode.md',
+    '/w/repo/AGENTS.md', '/w/repo/docs/AGENTS.md', '/w/repo/.opencode/tool.md', '/w/repo/opencode/tool/x.ts',
+  ];
+  for (const r of ROLES) {
+    const { deny } = load(r).permissions;
+    for (const p of AGENT_FENCE) assert.ok(deny.includes(`Edit(${p})`), `${r}: Edit(${p})`);
+    assert.deepEqual(held.filter((f) => !deny.some((d: string) => covers(d, f))), [], `${r} leaves editable`);
+    assert.deepEqual(free.filter((f) => deny.some((d: string) => covers(d, f))), [], `${r} denies`);
   }
 });
 

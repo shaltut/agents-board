@@ -260,7 +260,14 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   No seat writes from a shell, or through these shims' edit tools, what gives the 2.x TUI its code (#5004): `tui.json[c]`
   anywhere, `cli.json[c]` or `config.json[c]` in an `opencode` or `.opencode` folder, or anything in
   `~/.config/opencode`, a config folder named through `XDG_CONFIG_HOME`, `%APPDATA%\opencode` or the machine's own
-  OpenCode folders.
+  OpenCode folders. Held the same way (#5108): `AGENTS.md` and `AGENTS.override.md` in a `.codex` folder
+  (`~/.codex`'s are instructions every Codex seat on the machine loads; a folder named through `CODEX_HOME` is not
+  covered), and a repo's `.opencode` tool, agent, command and mode folders, singular or plural.
+  A Claude seat's own Edit and Write tools do not pass through the guard, so `kit/permissions/<role>.json` denies them
+  the other agents' config files too (#5034, #5108): any `.pi` folder, `.codex/hooks.json`, `.codex/*.toml` and Codex's
+  two instruction files there, `.agents/hooks.json`, `opencode.json[c]`, OpenCode's plugin, tool, agent, command and
+  mode folders and TUI config, `~/.gemini`, `~/.config/opencode` and the roaming and machine-wide OpenCode folders. A
+  seat started before the deploy keeps its old rules.
 - **Pi** (`--agents pi`, #4964): `kit/guard/pi-extension.js` written to `<guard>/pi-extension.js` with the absolute node
   and the installed shim filled in. Nothing in `~/.pi` changes, so a person's own Pi is untouched: only a Pi started
   with `-e <that file>` loads it. It sends every tool call to `shim-pi.mjs`, which blocks any tool but `bash`, `read`,
