@@ -2212,6 +2212,8 @@ test('long commands stay fast', () => {
     ['#4844, 200 KB of bash -c strings that run env, as a builder', asBuilder(kb200("bash -c 'env A=1 ls'; "))],
     ['#4844, one -c string of 200 KB of env -S words, as a builder', asBuilder("bash -c '" + kb200('env -S x ') + "'")],
     ['#4844, 200 KB of find -exec sh -c strings in one command, as a builder', asBuilder('find . ' + kb200("-exec sh -c 'env A=1 ls' x "))],
+    // #5112: the fence's first look reads folder names with quotes between their letters
+    ['#5112, 200 KB of half-spelled split folder names, as a builder', asBuilder(kb200('.a""g""e"" open""co\\\'\'d '))],
     ['#4669, 200 KB of nohup then tmux, as a builder', asBuilder(kb200('nohup ') + 'tmux ls')],
     ['#4669, 200 KB of ssh -p words, as a builder', asBuilder(kb200('ssh -p '))],
     ['#4669, 200 KB of exec words in node -e, as a builder', asBuilder('node -e "' + kb200('exec ') + '"')],

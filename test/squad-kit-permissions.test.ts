@@ -205,7 +205,9 @@ const AGENT_FENCE = [
   '//**/.pi/**', '//**/.codex/hooks.json', '//**/.codex/*.toml', '//**/.agents/hooks.json',
   // #5108
   '//**/.codex/AGENTS.md', '//**/.codex/AGENTS.override.md',
-  ...['tool', 'agent', 'command', 'mode'].flatMap((d) => [`//**/.opencode/${d}/**`, `//**/.opencode/${d}s/**`]),
+  ...['tool', 'agent', 'command', 'mode', 'skill'].flatMap((d) => [`//**/.opencode/${d}/**`, `//**/.opencode/${d}s/**`]),
+  // #5112: the home's skill folders Codex and OpenCode load
+  ...['.agents/skill', '.agents/skills'].flatMap((d) => [`~/${d}/**`, `//**/Users/*/${d}/**`, `//**/home/*/${d}/**`, `//root/${d}/**`]),
   '//**/opencode.json', '//**/opencode.jsonc', '//**/tui.json', '//**/tui.jsonc', '//**/.opencode/plugin/**', '//**/.opencode/plugins/**',
   ...BARE.flatMap((f) => [`//**/.opencode/${f}`, `//**/opencode/${f}`]),
   '//**/AppData/Roaming/opencode/**', '//**/ProgramData/opencode/**', '//**/All Users/opencode/**', '//**/Application Support/opencode/**', '//etc/opencode/**',
@@ -236,9 +238,10 @@ test('every role denies editing the other agents’ config files, and leaves the
     '/home/seat/.config/opencode/tool/x.ts', '/c/Users/u/.config/opencode/AGENTS.md', '/home/other/.config/opencode/plugins/x.js',
     '/home/seat/.codex/AGENTS.md', '/c/Users/u/.codex/AGENTS.override.md', '/w/repo/.opencode/tool/x.ts', '/w/repo/.opencode/tools/x.js', '/w/repo/.opencode/agent/a.md',
     '/w/repo/.opencode/agents/a/b.md', '/w/repo/sub/.opencode/command/c.md', '/w/repo/.opencode/commands/c.md', '/w/repo/.opencode/mode/m.md', '/w/repo/.opencode/modes/m.md',
+    '/w/repo/.opencode/skill/x.md', '/w/repo/.opencode/skills/x/SKILL.md', '/home/seat/.agents/skills/x/SKILL.md', '/c/Users/u/.agents/skills/x/SKILL.md', '/home/other/.agents/skill/x.md', '/root/.agents/skills/x.md',
   ];
   const free = [
-    '/w/repo/.gemini/styleguide.md', '/w/repo/src/config.json', '/w/repo/.codex/notes.md', '/w/repo/.opencode/skill/x.md', '/w/repo/kit/guard/shim-opencode.mjs',
+    '/w/repo/.gemini/styleguide.md', '/w/repo/src/config.json', '/w/repo/.codex/notes.md', '/w/repo/.opencode/skills.md', '/w/repo/kit/guard/shim-opencode.mjs', '/home/seat/.agents/rules/x.md',
     '/w/repo/.agents/skills/x.md', '/w/repo/docs/pi.md', '/w/repo/.config/other/x.json', '/w/repo/opencode.md',
     '/w/repo/AGENTS.md', '/w/repo/docs/AGENTS.md', '/w/repo/.opencode/tool.md', '/w/repo/opencode/tool/x.ts',
   ];
