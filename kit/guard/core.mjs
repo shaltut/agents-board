@@ -4909,22 +4909,58 @@ function substitutionEnds(text) {
   }
   return { closeParen, closeBrace };
 }
+// Where a body holds what the scan above does not model exactly (a backslash, case, #, a quote or backslash in ${ }, a body that
+// does not close, or one over 2000 characters), the closer is not hunted for: the letters before the opener (a whole word) joined
+// with the letters after ANY closer in the command are looked up in the set of command and variable names the guard fences, and
+// a name formed is refused. The set is capped at its longest name, so each opener and each closer costs a fixed amount: linear
+const GLUE_NAME_WORDS = [...new Set([...FENCE_WORDS, ...ADDED_WORDS, ...PLAIN_WORDS, 'git', 'gh', 'az', 'env', 'export', 'declare', 'typeset', 'readonly',
+  'local', 'unset', 'setx', 'taskkill', 'kill', 'sudo', 'bash', 'sh', 'cb_role', 'cb_agent', 'cb_opencode2_active'].map((w) => w.toLowerCase()))];
+const GLUE_BY_PREFIX = new Map();
+let GLUE_MAX = 0;
+for (const name of GLUE_NAME_WORDS) {
+  GLUE_MAX = Math.max(GLUE_MAX, name.length);
+  for (let k = 1; k < name.length; k++) {
+    const prefix = name.slice(0, k);
+    if (!GLUE_BY_PREFIX.has(prefix)) GLUE_BY_PREFIX.set(prefix, []);
+    GLUE_BY_PREFIX.get(prefix).push(name);
+  }
+}
+const GLUE_CLOSER_RUN = new RegExp(String.raw`[)}\x60]([\w.-]{1,${GLUE_MAX}})`, 'g');
+const GLUE_UNMODELLED_PAREN = /[\\#]|(?<![\w-])case(?![\w-])/;
+const GLUE_NAME_BUILT = 'a command or variable name built with a substitution the guard cannot read exactly: write the name out';
+function glueNameBuilt(text, at, runs) {
+  let from = at;
+  while (from > 0 && at - from <= GLUE_MAX && GLUE_EDGE.test(text[from - 1])) from--;
+  // the word before the opener, whole: a longer run is another word, and none is a substitution beside a gap
+  if (from === at || at - from > GLUE_MAX) return;
+  const left = text.slice(from, at).toLowerCase(), names = GLUE_BY_PREFIX.get(left);
+  if (!names) return;
+  runs.value ??= new Set(Array.from(text.matchAll(GLUE_CLOSER_RUN), (m) => m[1].toLowerCase()));
+  for (const name of names) if (runs.value.has(name.slice(left.length))) throw new Error(GLUE_NAME_BUILT);
+}
 function dropGlued(text) {
   if (!/[$`]/.test(text)) return text;
   const { closeParen, closeBrace } = substitutionEnds(text);
   let out = '', last = 0, removedTo = -1;
+  const runs = { value: null };
   for (let i = 0; i < text.length;) {
     const c = text[i], d = text[i + 1];
-    let end = -1;
+    let end = -1, exact = true;
     if (c === '`') {
       const j = text.indexOf('`', i + 1);
       if (j > 0) end = j + 1;
+      exact = j > 0 && j - i <= 2000 && !text.slice(i + 1, j).includes('\\');
     } else if (c === '$') {
-      if (d === '(') end = closeParen.get(i) ?? -1;
-      else if (d === '{') end = closeBrace.get(i) ?? -1;
-      else if (d !== undefined && GLUE_SPECIAL.test(d)) end = i + 2;
+      if (d === '(') {
+        end = closeParen.get(i) ?? -1;
+        exact = end > 0 && end - i <= 2000 && !GLUE_UNMODELLED_PAREN.test(text.slice(i + 2, end - 1));
+      } else if (d === '{') {
+        end = closeBrace.get(i) ?? -1;
+        exact = end > 0 && end - i <= 2000 && !/["'\\]/.test(text.slice(i + 2, end - 1));
+      } else if (d !== undefined && GLUE_SPECIAL.test(d)) end = i + 2;
     }
-    if (end < 0) {
+    if (!exact) glueNameBuilt(text, i, runs);
+    if (end < 0 || !exact) {
       i++;
       continue;
     }
@@ -5080,7 +5116,8 @@ export function innerCommands(text) {
   const carriedInSubstitution = (code) => {
     if (!NAMES_WORDS.test(code) || !code.includes('=')) return false;
     const { closeParen } = substitutionEnds(code);
-    for (const m of code.matchAll(/=[\x22\x27]?(\$\(|\x60|\()/g)) {
+    // (any $(, backtick or ( within 300 characters after an =: in the value, whatever stands between them)
+    for (const m of code.matchAll(/=[^]{0,300}?(\$\(|\x60|\()/g)) {
       const open = m.index + m[0].length - m[1].length;
       const end = m[1] === '\x60' ? code.indexOf('\x60', open + 1) + 1 : closeParen.get(open) ?? code.length;
       const body = code.slice(open, end > open ? end : code.length);
