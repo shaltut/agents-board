@@ -2899,27 +2899,36 @@ function withoutScriptBody(command) {
   return command; // no closing line: nothing is skipped
 }
 // #5161: a builtin that sets or removes variables, given a seat variable with quotes or a backslash in it (export "CB_ROLE=x",
-// export "CB_ROLE"=x, unset 'CB_AGENT', setx "CB_ROLE" x): the shell takes them off. The quoted text is blanked in the reading
-// above, so the words are read with theirs off here. Nothing is assumed about what stands before the builtin (a keyword, a case
-// arm, an option, a function header, a prefix of any kind): any word that unquotes to one of the builtins (a folder and .exe
-// allowed) followed later in the command by a word that names a seat variable, with a value (NAME=, NAME+=) or, after unset
-// and setx, by itself, is the change. One pass over the words: linear
-const QUOTED_SET_TOKEN = /(?:[^\s"';&|(){}!]|"[^"]*"|'[^']*')+/g;
+// export -n "CB_ROLE", unset 'CB_AGENT', setx "CB_ROLE" x, declare -n r="CB_ROLE"): the shell takes them off. The quoted text is blanked
+// in the reading above, so the words are read with theirs off here, one command at a time (an unescaped ; & | or newline ends
+// one; a backslash makes the next character part of its word, a double-quoted string runs to its own unescaped quote). In each
+// command: any word that unquotes to one of the builtins (a folder and .exe allowed), or a variable or substitution where the
+// command starts ($e "CB_ROLE=x" after e=export), and then a word that names a seat variable, with a value (NAME=, NAME+=), by
+// itself, or as the target of a name reference (r=NAME). Nothing is assumed about what stands before the builtin. One pass: linear
+const QUOTED_SET_TOKEN = /[;&|\n]+|(?:[^\s"';&|(){}!\\]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*')+/g;
 const QUOTED_SET_NAME = /^(?:export|declare|typeset|readonly|local|unset|env|setx)$/;
+const QUOTED_PREFIX = /^(?:if|then|else|elif|do|while|until|time|sudo|command|builtin|nohup|[A-Za-z_]\w*\+?=.*)$/i;
 const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
 const SEAT_WORD_NAME = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
+const SEAT_WORD_REF = /^[A-Za-z_]\w*\+?=CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
 function quotedSeatSet(raw) {
-  if (!/"|'|\\/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx/i.test(raw)) return false;
-  let seen = false, names = false;
+  if (!/"|'|\\|\$/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
+  let seen = false, atCommand = true;
   for (const word of raw.match(QUOTED_SET_TOKEN) ?? []) {
-    const bare = word.replace(/["'\\]/g, '');
-    if (seen) {
-      if (SEAT_WORD_SET.test(bare) || (names && SEAT_WORD_NAME.test(bare))) return true;
+    if (/^[;&|\n]/.test(word)) {
+      seen = false;
+      atCommand = true;
+      continue;
     }
+    const bare = word.replace(/["'\\]/g, '');
+    if (seen && (SEAT_WORD_SET.test(bare) || SEAT_WORD_NAME.test(bare) || SEAT_WORD_REF.test(bare))) return true;
     const program = bare.split('/').pop().toLowerCase().replace(/\.exe$/, '');
-    if (QUOTED_SET_NAME.test(program)) {
-      seen = true;
-      names ||= program === 'unset' || program === 'setx';
+    if (QUOTED_SET_NAME.test(program)) seen = true;
+    if (atCommand) {
+      // a prefix keeps the command position; the first other word is the command, and a variable or substitution there may be a builtin
+      if (QUOTED_PREFIX.test(bare)) continue;
+      if (/^[$`]/.test(bare)) seen = true;
+      atCommand = false;
     }
   }
   return false;
