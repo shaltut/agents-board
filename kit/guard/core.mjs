@@ -4061,7 +4061,6 @@ const fenceRead = pwshToo(rawAndJoined(fenceReadings));
 // is read once, and the total read is capped (over the cap, or past MAX_LAYERS, a command that still names a fence path
 // is refused)
 const MAX_LAYERS = 8;
-const FLAG_C = /^[-/](?:[a-z]{0,6}c|k|co|com|comm|comma|comman|command)$/i;
 const SHELLISH = /^(?:bash|sh|zsh|dash|ksh|ash|busybox|su|pwsh|powershell|cmd|eval|iex|invoke-expression|xargs|ssh|sudo|env|exec|nohup|time|timeout|stdbuf|watch|script|flock)(?:\.exe|\.cmd)?$/i;
 const PS_SHELL = /^(?:pwsh|powershell)(?:\.exe)?$/i;
 const EVALS = /^(?:eval|iex|invoke-expression)$/i;
@@ -4107,43 +4106,73 @@ function decodeWord(text, i, ps) {
   return [value, i];
 }
 // the commands that -c arguments hold, at every layer: { found: [string], over: a layer or the cap was passed }
+// A word is decoded by the shell the text it stands in is written for: the seat's own shell for the command line (bash and
+// PowerShell are both tried, the guard cannot tell which), then the shell that program the string was handed to is (pwsh:
+// PowerShell, the others: bash). Every word after a -c style flag counts, not only the next (bash -ce, -c --, -c -e), and
+// the arguments of one such command are also joined as eval and PowerShell's -Command join them (eval 'echo x >' file)
+const CMD_CARET = /\^(.)/g;
+const POSITIONAL = /\$(?:\d|\{\d\})/;
+const POSITIONAL_G = /\$(?:(\d)|\{(\d)\})/g;
+// a $'...' word read as bash reads it, in a command that is judged as written (its . is a dot)
+const ANSI_WORD = /\$\x27(?:\\.|[^\x27\\])*\x27/g;
+const ansiRead = (text) => (text.includes("$'") ? text.replace(ANSI_WORD, (w) => decodeWord(w, 0, false)[0]) : text);
+const C_FLAG = /^[-+/][a-z]{1,10}$/i;
+const isCFlag = (w) => C_FLAG.test(w) && /[ck]/i.test(w);
 function layeredCommands(raw) {
-  const found = new Set(), limit = 8 * raw.length + 4096;
+  const found = new Set(), out = [], limit = 8 * raw.length + 4096;
   let spent = 0, over = false;
-  const queue = [[raw, 1]];
+  const queue = [[raw, 1, false], [raw, 1, true]];
   while (queue.length) {
-    const [text, depth] = queue.pop();
-    let shell = null, prev = '', i = 0;
+    const [text, depth, ps] = queue.pop();
+    let shell = null, takes = false, childPs = false, childCmd = false, args = [], i = 0;
+    const add = (given) => {
+      const value = childCmd ? given.replace(CMD_CARET, '$1') : given; // cmd drops its escape ^ before it runs the string
+      const key = `${childPs ? 'p' : 'b'}${value}`;
+      if (!value || found.has(key)) return;
+      found.add(key);
+      out.push(value);
+      if (depth >= MAX_LAYERS) over ||= RAW_HINT.test(value);
+      else queue.push([value, depth + 1, childPs]);
+    };
+    const flush = () => {
+      if (args.length > 1) add(args.join(' '));
+      // bash -c 'cmd "$1"' name file: the words after the string are $0, $1 ...
+      if (args.length > 2 && !childPs && POSITIONAL.test(args[0])) add(args[0].replace(POSITIONAL_G, (m, a, b) => args[+(a ?? b) + 1] ?? m));
+      shell = null; takes = false; childCmd = false; args = [];
+    };
     while (i < text.length) {
       const c = text[i];
       if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { i++; continue; }
-      if (WORD_END.has(c)) { shell = null; prev = ''; i++; continue; }
-      // each reading is read once: the word, in the shell's two spellings only where its owner is PowerShell
-      const takes = shell !== null && (FLAG_C.test(prev) || EVALS.test(prev));
-      const [value, end] = decodeWord(text, i, takes && PS_SHELL.test(shell));
+      if (WORD_END.has(c)) { flush(); i++; continue; }
+      const [value, end] = decodeWord(text, i, ps);
       spent += end - i;
-      if (spent > limit) return { found: [...found], over: true };
-      if (takes && value && /[\s<>]/.test(value) && !found.has(value)) {
-        found.add(value);
-        if (depth >= MAX_LAYERS) over ||= RAW_HINT.test(value);
-        else queue.push([value, depth + 1]);
+      if (spent > limit) return { found: out, over: true };
+      if (takes) {
+        if (/[\s<>]/.test(value)) add(value);
+        args.push(value);
+      } else {
+        const name = value.replace(/^.*[\\/]/, '');
+        if (SHELLISH.test(name)) {
+          shell = name;
+          if (EVALS.test(name)) { takes = true; childPs = /^(?:iex|invoke-expression)$/i.test(name); }
+        } else if (shell !== null && isCFlag(value)) { takes = true; childPs = PS_SHELL.test(shell); childCmd = /^cmd(?:\.exe)?$/i.test(shell); }
       }
-      const name = value.replace(/^.*[\\/]/, '');
-      if (SHELLISH.test(name)) shell = name;
-      prev = value;
       i = Math.max(end, i + 1);
     }
+    flush();
   }
-  return { found: [...found], over };
+  return { found: out, over };
 }
 // (a -c style flag or an eval word somewhere: no such word, no layer to read)
-const HAS_C_FLAG = /(?<![\w.\\/-])(?:[-/](?:[a-z]{0,6}c|k|co|com|comm|comma|comman|command)(?![\w-])|(?:eval|iex|invoke-expression)(?![\w-]))/i;
+const HAS_C_FLAG = /(?<![\w.\\/-])(?:[-+/][a-z]{0,9}[ck][a-z]{0,9}(?![\w-])|(?:eval|iex|invoke-expression)(?![\w-]))/i;
 function peeledFence(raw) {
-  if (!HAS_C_FLAG.test(raw) || !RAW_HINT.test(raw)) return null;
-  const { found, over } = layeredCommands(raw);
+  const flagged = HAS_C_FLAG.test(raw);
+  if (!flagged && !raw.includes("$'")) return null;
+  const { found, over } = flagged ? layeredCommands(raw) : { found: [], over: false };
   if (over) return FENCE;
-  for (const inner of found) {
-    const why = fenceRead(inner);
+  for (const inner of [raw, ...found]) {
+    const read = ansiRead(inner);
+    const why = (read === inner ? null : fenceRead(read)) ?? (inner === raw ? null : fenceRead(inner));
     if (why) return why;
   }
   return null;
