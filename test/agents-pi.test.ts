@@ -165,6 +165,28 @@ test('#5158: Pi waits for activity; stalled or timed-out pastes are unconfirmed,
   assert.equal(timed.calls.length, 1);
 });
 
+test('#5158: an already-working Pi accepts a steer without waiting for idle or requiring a new turn', async () => {
+  const calls: Call[] = [];
+  const run: Runner = (m, args, ms) => {
+    calls.push([m, args, ms]);
+    // Herdr can satisfy working immediately for a steer; waiting for idle would wait for the whole current turn.
+    assert.ok(args.includes('--wait'));
+    assert.deepEqual(args.slice(5, 9), ['--until', 'working', '--until', 'blocked']);
+    assert.ok(!args.includes('idle'));
+    return { status: 0, stdout: JSON.stringify({ result: { agent: { agent_status: 'working' } } }) };
+  };
+  assert.equal(await createPiAdapter(run).deliver(seat(), 'synthetic steer'), undefined);
+  assert.equal(calls.length, 1);
+});
+
+test('#5158: only herdr stall/timeout codes are unconfirmed; other refusals still throw', async () => {
+  const stdout = recorder({ status: 1, stdout: JSON.stringify({ error: { code: 'agent_prompt_stalled' } }) });
+  assert.deepEqual(await createPiAdapter(stdout.run).deliver(seat(), 'synthetic body'), { unconfirmed: 'stalled' });
+  const other = recorder({ status: 1, stderr: 'invalid option: timeout' });
+  await assert.rejects(createPiAdapter(other.run).deliver(seat(), 'synthetic body'), /herdr agent prompt failed/);
+  assert.equal(other.calls.length, 1);
+});
+
 test('relay-seat: pi is HERDR_NAMED so a nameless pi relay reads dead and herdrNameForPane matches kind pi', () => {
   assert.equal(namelessDead('pi', undefined), true);
   assert.equal(namelessDead('pi', 'demo-b1-pc'), false);
