@@ -20,7 +20,7 @@ async function until(check: () => boolean | Promise<boolean>, ms = 12_000) {
   return false;
 }
 
-for (const api of [false, true]) for (const scenario of ['hold', 'cursor', 'changed', 'inherited', 'unwritable'])
+for (const api of [false, true]) for (const scenario of ['cursor-event', 'hold', 'cursor', 'changed', 'inherited', 'unwritable'])
 test(`#5190 review: ${api ? 'API' : 'DB'} ${scenario} receipt keeps later deliveries flowing without another paste`,
   { timeout: 65_000 }, async () => {
   const sql = await freshDb();
@@ -54,17 +54,17 @@ test(`#5190 review: ${api ? 'API' : 'DB'} ${scenario} receipt keeps later delive
       Object.assign(env, worker.env(token, dir, 'machine'));
     }
     writeFileSync(mode, 'ok');
-    if (scenario === 'cursor' || scenario === 'hold') {
+    if (scenario.startsWith('cursor') || scenario === 'hold') {
       await sql`create or replace function public.relay_reject_cursor() returns trigger language plpgsql as $$
         begin raise exception 'Synthetic private cursor failure'; end $$`;
-      if (scenario === 'cursor') await sql`create trigger relay_reject_cursor before update on cb.sessions for each row
+      if (scenario.startsWith('cursor')) await sql`create trigger relay_reject_cursor before update on cb.sessions for each row
           when (new.broadcast_seen > old.broadcast_seen) execute function public.relay_reject_cursor()`;
       else await sql`create trigger relay_reject_cursor before update on cb.sessions for each row
           when (new.hold_from is null and old.hold_from is not null) execute function public.relay_reject_cursor()`;
       const first = start();
       assert.ok(await until(() => ready(first.pid!)), log());
       let task: number | undefined;
-      if (scenario === 'cursor') await sql`select cb.tell('W1@testbox', 'Synthetic stuck cursor line?', 'W2@testbox')`;
+      if (scenario.startsWith('cursor')) await sql`select cb.tell('W1@testbox', 'Synthetic stuck cursor line?', 'W2@testbox')`;
       else await sql.begin(async (tx: any) => {
         await tx`select cb.relay_hold('testbox', ${pane}, 0)`;
         const [{ id }] = await tx`select cb.task_add(project => 'demo', title => 'Synthetic held card',
@@ -73,7 +73,9 @@ test(`#5190 review: ${api ? 'API' : 'DB'} ${scenario} receipt keeps later delive
         await tx`select cb.log('demo', 'Synthetic stuck cursor line?', ${String(task)}, actor => 'W2@testbox')`;
       });
       assert.ok(await until(() => calls().length === 1), log());
-      if (scenario === 'cursor') await sql`select cb.tell('W1@testbox', 'Synthetic second cursor line?', 'W2@testbox')`;
+      if (scenario === 'cursor-event') await sql`select cb.task_add(project => 'demo', title => 'Synthetic second cursor line?',
+        assignee => 'W1@testbox', status => 'in_progress', actor => 'W2@testbox')`;
+      else if (scenario === 'cursor') await sql`select cb.tell('W1@testbox', 'Synthetic second cursor line?', 'W2@testbox')`;
       else await sql`select cb.log('demo', 'Synthetic second cursor line?', ${String(task)}, actor => 'W2@testbox')`;
       assert.ok(await until(() => calls().length === 2), 'permanent cursor SQL rejection must not block a later line');
       assert.match(calls()[1]![3]!, /Synthetic second cursor line/);
