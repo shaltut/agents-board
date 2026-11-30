@@ -78,6 +78,7 @@ export function checkFirst(cmd: string | undefined, args: string[], me: string):
     // cb.tell and cb.broadcast record the message as an event of its sender; cb session lists a name's recent events
     : cmd === 'tell' || cmd === 'broadcast' ? `cb session ${me} (the messages you sent are in its RECENT list)`
     : cmd === 'run' ? 'cb jobs (the queued and running jobs)'
+    : cmd === 'models' ? 'cb models (what each machine last sent)'
     : `cb mine (your cards) or cb session ${me} (what the board last recorded from you)`;
   return `check with ${check} before running it again`;
 }

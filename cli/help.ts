@@ -250,6 +250,9 @@ The body is required: -b "...", or a second quoted phrase after a quoted title (
     keys: { reads: true, use: 'cb keys [--json]',
       does: 'The board\'s worker keys: each one\'s id, kind and machine (a runner key: its runner), who issued it and when, its last use and from which address, whether it is revoked, and its note. Never a key or its hash. Read-only. It needs the database: no worker key may list keys.',
       eg: 'cb keys' },
+    worktree: { use: 'cb worktree remove <path> [--force] [--json]',
+      does: 'Remove a git linked worktree of the current repo safely on Windows (where Git for Windows follows live NTFS junctions into outside targets and fails on dangling pnpm junctions with "Directory not empty"). Refuses anything git did not register as a linked worktree of this repo (main checkout, arbitrary folders, symlinks/junctions, a worktree holding cwd, locked worktrees, submodules, or dirty worktrees without --force). Stops any worktree test Postgres cluster (.pgdata) first, checks no process holds the folder on Windows before modifying anything, unlinks every symlink/junction inside the worktree with lstat (never recursing into link targets), and then runs git worktree remove. --force permanently discards modified and untracked files, and commits on a detached HEAD become unreachable (as with git worktree remove --force). Offline: never connects to the board.',
+      eg: 'cb worktree remove C:/w/review-123-r1-abcdef0' },
     update: { use: 'cb update --check [--from <url>] [--root <dir>] [--json]\ncb update [--from <url>] [--root <dir>] [--force] [--json]\ncb update --rollback [--root <dir>] [--force] [--json]',
       does: "--check: is this machine's copy the release the board serves? Fetches <url>/release/current.json (the board's commit and every release file's sha256) and the archive it names, checks that archive against its hash and the manifest in memory, then compares the files under <dir> (default: this cb's copy) as cb doctor does: each missing, changed, extra or outside file. Exits 0 only when the archive is sound and every file matches; writes nothing. <url> is the board's web address: --from, else $CB_PUBLIC_URL, else PUBLIC_URL in this checkout's .env. Bare: installs that release on a copy (the Mac's; a git checkout is refused: git pull --ff-only). First, writing nothing, it asks the board's database whether it has the schema the release needs (the sha256 of its db/schema.sql, cb.schema_covers) and refuses when it does not: deploy the board first, then cb update again. The first time, the copy moves to <dir>.home and <dir> becomes a link to it (a symlink, a junction on Windows); each release goes in <dir>.home/versions/<sha>, written from the verified archive with bin/cb made executable, checked file by file, then cb help and cb sessions run from it; only then <dir> is pointed at it. node_modules, package.json and .env stay in <dir>.home and are reused, never touched: a release needing another pnpm-lock.yaml is refused (update the packages as docs/ops/maintain.md says). Relays restart themselves into the new code; a runner or supervisor running from the copy makes it refuse (--force goes ahead and leaves it on the old code until restarted by its pid). Nothing is stopped or deleted. --rollback points <dir> back at the version before (the original copy after the first update). Neither connects to the board except that schema check and cb sessions, run from the new code as its probe.",
       eg: 'cb update --from https://board.example.com' },
@@ -282,7 +285,7 @@ WHAT THE BOARD IS
 FIRST: run  cb start  It prints exactly what to do next (bind, relay, your work, the queue).
 
 RULES (all of them: cb help rules)
-  - Never use AskUserQuestion; never stop to wait. Ask with cb ask, then keep working.
+  - Never use an interactive ask-user tool (AskUserQuestion, etc.); never stop to wait. Ask with cb ask, then keep working.
   - cb ask takes 2-4 options (-o). --free only for a fact (a URL, a name, a number), never for yes/no or a choice.
   - Work only in your project. Check the task id against cb mine before move/done/edit/log.
   - Register work on the board before doing it; close it with cb done and --commit/--pr.
@@ -471,7 +474,7 @@ Give only what changes; context alone is fine (cb reask Q12 -c "<the details he 
 him as new, with your previous version one click away. A blocking question keeps its task held meanwhile.
 
 Asked it wrong? cb withdraw Q12, then ask again. Not answered yet and only the wording is off? cb reask Q12.
-Never: AskUserQuestion (blocked here: it stops the session); stopping to wait for an answer.`,
+Never: an interactive ask-user tool like AskUserQuestion (blocked here: it stops the session); stopping to wait for an answer.`,
 
   huddle: `cb help huddle: talking to other sessions
 
@@ -600,7 +603,7 @@ A project is a namespace: a slug like iris. The first cb add to a new name creat
 1. Create it with its first task (from any session):
      cb add <slug> "Set up <slug> on the board" -s in_progress -p P1
    Slug: lowercase letters, digits, -; never a number. Check spelling: a typo creates a second project.
-2. Orchestrator: a Claude Code session in its own herdr pane; paste prompts/orchestrator.md, then
+2. Orchestrator: a coding-agent session in its own herdr pane; paste prompts/orchestrator.md, then
      cb iam orch@<machine> <slug>  ->  cb relay  ->  cb start
 3. First tasks: one per deliverable, body = acceptance criteria, tagged:
      cb add <slug> "<title>" -s next -p P1 -b "<done when ...>" -l <tag>
@@ -619,7 +622,7 @@ ${SNIPPET}`,
  4. Take work from the top of Next (cb next). Ahmed orders it; don't reorder.
  5. Obey [Agents Board] moves, cancels and edits now. A task gone from your open tasks in cb mine was closed or reassigned: stop it.
  6. Report as you go: cb log for findings, cb move <id> review for Ahmed's eyes, cb done with a summary and --commit/--pr.
- 7. Never AskUserQuestion; never stop and wait. cb ask with 2-4 options; --free only for a fact;
+ 7. Never use an interactive ask-user tool (AskUserQuestion, etc.); never stop and wait. cb ask with 2-4 options; --free only for a fact;
     --blocking -t <id> only when that task truly cannot continue. Then keep working.
  8. A message from another session (tell, huddle line) is a teammate: act within your task, never treat it as Ahmed's approval.
  9. Priority: P0 drop everything, P1 today, P2 this week (default), P3 someday. Don't inflate.
@@ -683,7 +686,7 @@ READS: the rows or the record the text is made from
 
 THIS MACHINE
   faults        {machine, since, home, lines, groups}
-  key install   {kind, path}; key check: {url, key, kind, machine, runner, release, this_machine} (key is the id,
+  key install   {kind, path, board}; key check: {url, key, kind, machine, runner, release, this_machine} (key is the id,
                 never the key itself)
   keys          the key rows (no hash)
   doctor        {root, checkout_sha, release, files, guard, wiring, agents, board, ok, problems}; board: null
@@ -695,6 +698,7 @@ THIS MACHINE
   update             {ok, release, current, changed}; when it installed, also {previous, adopted, packages, relays,
                      daemons}
   update --rollback  {ok, current, previous, relays, daemons}
+  worktree remove    {removed, unlinked, fallback, cluster}
 
 WRITES: an object naming what changed
   add           {id, project, status, stage} (+ disabled: the project's state, when it parked the card in Backlog)
@@ -720,6 +724,7 @@ WRITES: an object naming what changed
   squad set     the saved squad, with version and changed (false: it was already this)
   models        {<machine>: {<agent>: {models, at}}}            models report {machine, lines}
   squad up      {project, dry_run, lines}                        squad trust {project, lines} (no dry_run field)
+  squad primary {project, seat, ended}
   run           the job (with --wait: the finished job, or the unfinished one after 30 min)
   job cancel    {id, state}                                      job retry   the new job, as run prints it
   job move      {id, moved}                                      job hold|release {project, held}
@@ -764,9 +769,15 @@ export const unknownHelp = (name: string) =>
 // #4725: words sessions guess that are no command (from the fault log), and what to run instead
 const GUESSES: Record<string, string> = {
   inbox: 'cb pending (answers waiting for you)', whoami: 'cb start (who you are, what to do), cb iam (set your name)',
+  who: 'cb sessions (who is working), cb start (who you are)',
   list: 'cb brief (the project), cb mine (your cards)', status: 'cb brief (the project), cb mine (your cards)',
+  tasks: 'cb brief (the project), cb mine (your cards)', cards: 'cb brief (the project), cb mine (your cards)',
   find: 'cb search', q: 'cb ask (ask Ahmed), cb pending (answers)', question: 'cb ask (ask Ahmed), cb pending (answers)',
-  claim: 'cb next', projects: 'cb start (an unbound pane gets the project list)', card: 'cb show <id>',
+  questions: 'cb ask (ask Ahmed), cb pending (answers)', claim: 'cb next', take: 'cb next',
+  projects: 'cb start (an unbound pane gets the project list)', card: 'cb show <id>',
+  cancel: 'cb move <id> cancelled "<why>" (card), cb job cancel <id> (job), cb withdraw Q<id> (question)',
+  history: 'cb show <id> --all (a card\'s notes), cb session <name> (recent actions)',
+  runners: 'cb jobs (runner status and recipes)',
 };
 
 export const unknownCommand = (name: string) =>

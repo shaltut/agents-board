@@ -28,7 +28,7 @@ function world(t: { after: (fn: () => void) => void }) {
   return { root, home, target, seat, tmp, env };
 }
 type World = ReturnType<typeof world>;
-const install = (w: World, agents = ['codex', 'agy', 'opencode']) => installGuard(SRC, w.target, { agents });
+const install = (w: World, agents = ['codex', 'agy', 'opencode', 'pi']) => installGuard(SRC, w.target, { agents });
 const wire = (w: World, o: { agents?: string[]; seats?: string[] } = {}) =>
   wireAgents(w.target, { agents: o.agents ?? ['codex', 'agy', 'opencode'], seats: o.seats ?? [w.seat], env: w.env, home: w.home });
 const codexFile = (w: World) => join(w.home, '.codex', 'hooks.json');
