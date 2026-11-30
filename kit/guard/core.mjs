@@ -1405,7 +1405,7 @@ const GIT_CONFIG_FILE = /(?:^|[\s"'=:(\\/~<>])(?:\.git[\\/]+(?:(?:worktrees|modu
 const GIT_CONFIG_WRITE = 'a write to a git config file (.git/config, ~/.gitconfig and the like) can add an alias or include that renames a git subcommand past the commit, push and merge rules: change a setting with git config (never alias.* or include.*); one that needs the file itself: cb ask';
 // per segment, like the fence: the segment names a git config file and redirects into it or has a writer (not git: git
 // config's own writes are gitHides'); the joined text is judged as well as the raw lines (rawAndJoined)
-function gitConfigFileWrite(raw) { return rawAndJoined(gitConfigFileWriteOne)(raw); }
+function gitConfigFileWrite(raw) { return pwshToo(rawAndJoined(gitConfigFileWriteOne))(raw); }
 function gitConfigFileWriteOne(command) {
   // (config with quote pairs or backslashes inside, as unhide reads it; one cheap test, not an unhide pass per command)
   if (!/c\W*o\W*n\W*f\W*i\W*g/i.test(command)) return null;
@@ -1417,8 +1417,8 @@ function gitConfigFileWriteOne(command) {
     if (!named(seg)) continue;
     for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (named(` ${m[1] ?? ''}`)) return GIT_CONFIG_WRITE;
     if (FENCE_WRITER.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg))) return GIT_CONFIG_WRITE;
-    // #5081's names and calls, except in a plain read
-    if ((ADDED_WRITER.test(seg) || (INTERPRETER.test(seg) && MORE_WRITE_CALL.test(seg))) && !reads(index)) return GIT_CONFIG_WRITE;
+    // #5081's names and calls, all the fence has (writing this file can run code), except in a plain read
+    if (writesByName(seg) && !reads(index)) return GIT_CONFIG_WRITE;
   }
   return null;
 }
@@ -1862,9 +1862,10 @@ const EVERYDAY = new RegExp(String.raw`^(?:${PLAIN_WORDS.join('|')})(?:\.exe|\.c
 const PATHED_WRITER = new RegExp(String.raw`(?<=[\\/])(?:${[...FENCE_WORDS, ...ADDED_WORDS, ...PLAIN_WORDS].join('|')})` + PROGRAM_END, 'i');
 // PR 300 review: a command that plainly reads has a reading program for its name and nothing in it that can run, so a
 // writer's name there is search text or a file name. An allow list: whole quoted strings are text, no bracket or brace
-// may be outside them, rg's and less's own ways to run a program are out, and nothing in the whole text may make the
-// shell read its quotes differently from here
-const READER = /^(?:(?:grep|egrep|fgrep|rg|cat|head|tail|wc|ls|stat|less|more|diff|cmp|dir|type|get-content|gc|get-childitem|gci|get-item|gi|test-path|select-string|sls)(?:\.exe)?|git(?:\.exe)?[ \t]+(?:log|diff|show|blame|grep|status))(?=[ \t\r]|$)/i;
+// may be outside them, rg's and git grep's own ways to run a program are out, and nothing in the whole text may make the
+// shell read its quotes differently from here. less is no reader (nor more, which is less on a Mac): its options run
+// programs (LESSOPEN through --lesskey-content)
+const READER = /^(?:(?:grep|egrep|fgrep|rg|cat|head|tail|wc|ls|stat|diff|cmp|dir|type|get-content|gc|get-childitem|gci|get-item|gi|test-path|select-string|sls)(?:\.exe)?|git(?:\.exe)?[ \t]+(?:log|diff|show|blame|grep|status))(?=[ \t\r]|$)/i;
 // an escaped quote or separator, a curly quote, a backtick, a here-document or here-string, $( or a ${ with more than a
 // name, and PowerShell's --%
 const UNSURE_QUOTES = /\\[\x22\x27;&|]|[\x60\u2018-\u201f]|<<|@[\x22\x27]|--%|\$\(|\$\{(?![A-Za-z_]\w*\})/;
@@ -1877,8 +1878,11 @@ function isPlainRead(masked, written) {
   const body = code.slice(0, end);
   if (!READER.test(body) || /[(){}\r]/.test(body)) return false; // a lone CR ends a line in PowerShell
   const bare = written.replace(/[\x22\x27\\]/g, '').replace(/^[ \t({]+/, '');
-  // (less takes a + inside a bundle of options too: -N+!cmd)
-  return !(/^rg/i.test(bare) && /--(?:pre|hostname-bin)/.test(bare)) && !(/^less/i.test(bare) && bare.includes('+'));
+  // (git grep -O, --open-files-in-pager, alone or in a bundle, runs a program on the files it finds; a variable such
+  // as $IFS may stand where the blank before it would)
+  const args = bare.replace(/\$\{?\w+\}?/g, ' ');
+  if (/^git(?:\.exe)?[ \t]+grep(?![\w-])/i.test(args) && /(?<![\w-])(?:-[A-Za-z0-9]*O|--op)/.test(args)) return false;
+  return !(/^rg/i.test(bare) && /--(?:pre|hostname-bin)/.test(bare));
 }
 // ask(where a segment starts), in order: is the command around it a plain read? A command here ends at a separator
 // outside quotes, so a segment cut at a quoted | or ; belongs to the command that holds the string
@@ -1909,7 +1913,10 @@ const NET_VERBS = String.raw`(?:delete|move|copy|replace|create|open(?!read|text
 const NET_METHODS = '(?:delete|moveto|copyto|createassymboliclink)';
 const ANY_QUOTE = String.raw`[\x22\x27‘-‟]`;
 const DOTNET_WRITE = new RegExp([
-  String.raw`(?<![a-z])(?:file|directory)(?:info)?\][ \t]*::` + NET_VERBS,
+  // (PowerShell takes blanks before the ] and after the ::, and an assembly name after the type's)
+  String.raw`(?<![a-z])(?:file|directory)(?:info)?(?:[ \t]*,[^\]\r\n]{0,1000}|[ \t]*)\][ \t]*::[ \t]*` + NET_VERBS,
+  // a method found by reflection ([IO.File].GetMethod('Delete').Invoke(...), InvokeMember)
+  String.raw`\.[ \t]*` + ANY_QUOTE + '?(?:get(?:declared|runtime)?(?:method|member)s?|invokemember)' + ANY_QUOTE + String.raw`?[ \t]*\(`,
   String.raw`(?<!\w)(?:file|directory)\.` + NET_VERBS + String.raw`[a-z]{0,40}[ \t]*\(`,
   String.raw`\.` + NET_METHODS + String.raw`[ \t]*\(`,
   String.raw`\.[ \t]*` + ANY_QUOTE + NET_METHODS + ANY_QUOTE + String.raw`[ \t]*\(`,
@@ -3233,12 +3240,8 @@ function redirects(seg, anyTarget) {
       if (anyTarget || fencePath(` ${target}`)) return true;
     }
   }
-  for (const m of seg.matchAll(WORD_TARGET)) if (fencePath(` ${m[1]}`)) return true;
   return false;
 }
-// #5081: the target as a whole shell word too, as a quoted blank or a substitution cuts the first chunk short
-// ("$(printenv HOME)/.claude-board/x"). A quote that opens on a blank closes the text before it: not the start of a path
-const WORD_TARGET = />>?[ \t]*((?:"(?![ \t])[^"\n]*"|'(?![ \t])[^'\n]*'|\$\((?:[^()\n]|\([^()\n]*\))*\)|\x60[^\x60\n]*\x60|[^\s;&|<>"'()\x60])+)/g;
 // Stripping only removes text, so a raw command naming neither a fence path nor the installer cannot name one stripped:
 // skip the second stripMessages (the costly step on big heredocs) for nearly every command.
 const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini|opencode|XDG_CONFIG_HOME|tui\.json|\.["'\\]{0,4}p["'\\]{0,4}i|pi~\d/i;
@@ -3364,7 +3367,7 @@ function redirectWords(text) {
 const URL_WORD = /(?<![\w+.-])[a-z][a-z\d+.-]+:\/\/[^\s"';&|)>]*/gi;
 // a definition in command position: name() {, function name, alias [--] name=, hash -p, PowerShell Set-Alias / New-Alias / sal / nal
 // judged with quoted text blanked (round 2: grep -E "a|function b" opencode.json is a search, not a definition)
-const DEFINES_FN = /(?:^|[;&|\n({])\s*(?:[\w.:-]+\s*\(\s*\)\s*[{(\n]|function\s+[\w.:-]+|alias\s+(?:-\S*\s+)*[\w.-]+=|hash\s+-p\s|(?:set-alias|new-alias|sal|nal)\s)/i;
+const DEFINES_FN = /(?:^|[;&|\n({])[^\S\n]*(?:[\w.:-]+\s*\(\s*\)\s*[{(\n]|function\s+[\w.:-]+|alias\s+(?:-\S*\s+)*[\w.-]+=|hash\s+-p\s|(?:set-alias|new-alias|sal|nal)\s)/i;
 // #4587: a line continuation, joined as the shell joins it, before anything reads the command (the prefilter too: a
 // split open\<newline>code.json names no fence word). bash drops a backslash-newline with nothing between, so
 // .cla\<newline>ude is .claude: SHELL_ESCAPES's space would leave that split. Only an odd run of backslashes continues
@@ -3395,7 +3398,27 @@ const fenceReadings = (t) => {
   const whole = FIND_EXEC.test(t) ? t.replace(FIND_ENDS, ' ') : t;
   return fenceWriteOne(t) ?? (whole === t ? null : fenceWriteOne(whole));
 };
-const fenceWrite = rawAndJoined(fenceReadings);
+// PR 300 re-review: how PowerShell reads what the others do not, for the fence and git config rules: a lone CR ends a
+// line, <# #> is a blank, and line ends and comments may stand between :: (or a . after ] ) }) and the member's name.
+// Judged as well as the other readings, never instead of them. A comment is read no further than the next such start,
+// so a long run of them stays linear
+function noBlockComments(t) {
+  let out = '', done = 0;
+  for (let at = t.indexOf('<#'); at >= 0; at = t.indexOf('<#', done)) {
+    const end = t.indexOf('#>', at + 2);
+    if (end < 0) break;
+    out += `${t.slice(done, at)} `;
+    done = end + 2;
+  }
+  return out + t.slice(done);
+}
+const MEMBER_GAP = /(::|[\])}][ \t]*\.)[ \t]*(?=[\r\n#])(?:\s+|#(?:(?!::|[\])}][ \t]*\.)[^\r\n])*[\r\n])+/g;
+const pwshText = (t) => noBlockComments(t.replace(/\r(?!\n)/g, '\n')).replace(MEMBER_GAP, '$1');
+const pwshToo = (check) => (raw) => {
+  const read = pwshText(raw);
+  return check(raw) ?? (read === raw ? null : check(read));
+};
+const fenceWrite = pwshToo(rawAndJoined(fenceReadings));
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)

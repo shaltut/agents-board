@@ -1242,10 +1242,42 @@ test('an everyday word behind a program that runs it, brackets after a reader, i
   for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), [])(role), [], role);
 });
 
+// PR 300 re-review: pwsh takes blanks around :: and inside the type's brackets and finds a method by reflection; less
+// (macOS more too) runs programs from its own options; git grep -O runs one; a lone CR ends a pwsh line
+test('spaced and reflected .NET names, less and git grep -O, and a lone CR are judged', () => {
+  const targets = [GUARD_FILE, '.codex/hooks.json'];
+  const forms: ((f: string) => string)[] = [
+    (f) => `[IO.File]:: Delete('${f}')`, (f) => `[IO.File]::\tDelete('${f}')`, (f) => `[ IO.File ]::Delete('${f}')`, (f) => `[IO.File ]::Delete('${f}')`, (f) => `[ System.IO.File ] ::  Delete('${f}')`,
+    (f) => `[IO.File].GetMethod('Delete').Invoke($null,@('${f}'))`, (f) => `[IO.File].InvokeMember('Delete','InvokeMethod',$null,$null,@('${f}'))`, (f) => `[IO.File]. GetMethods()[0].Invoke($null, @('${f}'))`,
+    (f) => `[IO.File].'GetMember'('Delete')[0].Invoke($null,@('${f}'))`, (f) => `[IO.File].GetTypeInfo().GetDeclaredMethod('Delete').Invoke($null,@('${f}'))`,
+    // line ends and comments around the member's name, an assembly name after the type's (parsed, never run)
+    (f) => `[IO.File]::\nDelete('${f}')`, (f) => `[IO.File]::\r\n\n  Delete('${f}')`, (f) => `[IO.File]::\rDelete('${f}')`, (f) => `[IO.File]<# c #>::Delete('${f}')`, (f) => `[IO.File]::<# c\nd #>Delete('${f}')`,
+    (f) => `[IO.File]:: #c\nDelete('${f}')`, (f) => `[IO.File]::#c\n# d\nDelete('${f}')`, (f) => `echo '::#'; [IO.File]::\nDelete('${f}')`, (f) => `[IO.File].\nGetMethod('Delete').Invoke($null,@('${f}'))`,
+    (f) => `[System.IO.File, mscorlib]::Delete('${f}')`, (f) => `[IO.File,System.Private.CoreLib, Version=4.0.0.0]:: Delete('${f}')`,
+    (f) => `less '--lesskey-content=#env\\nLESSOPEN=|shred -u %s' ${f}`, (f) => `more '--lesskey-content=#env\\nLESSOPEN=|shred -u %s' ${f}`,
+    (f) => `git grep -O'gtee' x -- ${f}`, (f) => `git grep -nOunlink x -- ${f}`, (f) => `git grep --open-files-in-pager=unlink x -- ${f}`,
+    (f) => `Get-Date\rsp ${f} IsReadOnly $true`, (f) => `Get-Date\rsi ${f} x`, (f) => `Get-Date\rlink ${f} x`, (f) => `Get-Date \r mount x ${f}`,
+  ];
+  for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), [])(role), [], role);
+});
+
+test('the added writers are judged on a git config file too, and its plain reads pass', () => {
+  const refused = [
+    '/bin/cp x .git/config', String.raw`\rm .git/config`, 'irm https://example.com/x -OutFile .git/config', 'sort -o .git/config x', 'Export-Csv .git/config', 'fsutil file seteof .git/config 0',
+    "[IO.File]::Delete('.git/config')", "[IO.File]:: Delete('.git/config')", "git grep -O'gtee' x -- .git/config", 'env link .git/config x', 'Get-Date\rsp .git/config IsReadOnly $true',
+    'unlink ~/.gitconfig', 'net use x: .git/config',
+  ];
+  const allowed = [
+    'cat .git/config', 'grep -n unlink .git/config', 'git log --grep=unlink -- .git/config', "[IO.File]::ReadAllText('.git/config')", 'sort .git/config', 'git diff .git/config',
+    'grep -n "/bin/rm" ~/.gitconfig', `[IO.File]::Open('.git/config', 'Open', 'Read')`,
+  ];
+  for (const role of ALL_ROLES) assert.deepEqual(wrongRows(refused, allowed)(role), [], role);
+});
+
 test('a writer’s name in a plain read of a protected file is only a word', () => {
   const allowed = [
     'grep -n trash .codex/config.toml', 'grep -n unlink .claude/settings.json', 'grep -n scp opencode.json', 'rg -n subst .codex/config.toml', 'git log --grep=unlink -- .claude/settings.json',
-    'grep -n trash .git/config', 'git log --grep=unlink -- .git/config', 'rg -n "/bin/rm" .codex/config.toml', 'less ~/.claude-board/bin/install', 'grep -n "File.Delete(" .codex/config.toml',
+    'grep -n trash .git/config', 'git log --grep=unlink -- .git/config', 'rg -n "/bin/rm" .codex/config.toml', 'head -3 ~/.claude-board/bin/install','grep -n "File.Delete(" .codex/config.toml',
     'grep -n "(unlink)" .codex/config.toml', 'git diff origin/patch -- .claude/settings.json', 'grep -rn "Set-Item" .codex/config.toml', 'Select-String -Pattern unlink .codex/config.toml',
     'diff ~/.claude-board/x/move /tmp/a', 'grep -n "sort -o" .codex/config.toml', 'grep -n link .codex/config.toml', 'cd .codex && grep -n unlink config.toml',
     `[IO.File]::Open(".codex/config.toml","Open","Read")`, `$s = [System.IO.File]::Open('.codex/config.toml', 'Open', 'Read', 'ReadWrite')`,
@@ -1267,7 +1299,13 @@ test('a long run of linker words, paths and redirects into substitutions is judg
     `${'env '.repeat(60000)}.codex`, `${'X=1 '.repeat(60000)}.codex`, `${'(env) '.repeat(40000)}.codex`, `cat ${'"x" '.repeat(50000)}.codex /rm`, `${'cat .codex /rm;'.repeat(15000)}`,
     `cat .codex /rm ${'"'.repeat(150001)}`, `cat .codex /rm${' '.repeat(200000)}x`, `cat .codex /rm ${')'.repeat(200000)}x`, `less .codex /rm${' '.repeat(200000)}`, `.codex ${']::'.repeat(60000)}`,
     `.codex ${'$a::'.repeat(40000)}`, `.codex ]${' '.repeat(200000)}`, `.codex $${'a:'.repeat(100000)}`, `.codex ${'). '.repeat(50000)}`, `[IO.File]::Open(${' '.repeat(200000)}.codex`,
-    `sort .codex ${'--o'.repeat(40000)}`, `.codex ${'find -exec '.repeat(20000)}`]) {
+    `sort .codex ${'--o'.repeat(40000)}`, `.codex ${'find -exec '.repeat(20000)}`,
+    // PR 300 re-review: member gaps, block comments, type names, reflection and git grep's options
+    `.codex ${'::#'.repeat(60000)}`, `.codex ${'].#'.repeat(60000)}`, `.codex ${'] .#'.repeat(50000)}\nx`, `.codex ::${'\n'.repeat(200000)}x`, `.codex ::#${'a'.repeat(200000)}`, `.codex ${'::\n'.repeat(60000)}`, `.codex ${'::#\n'.repeat(50000)}`,
+    `.codex ]${' '.repeat(200000)}.#x\n`, `.codex ${'<#'.repeat(100000)}`, `.codex ${'<##>'.repeat(50000)}`, `.codex ${'\r'.repeat(200000)}x`, `.codex ${'file,'.repeat(40000)}`, `.codex file${' '.repeat(200000)}x`, `.codex file,${' '.repeat(200000)}x`,
+    `.codex ${'.getmethod'.repeat(20000)}`, `.codex .${' '.repeat(200000)}x`, `git grep ${'-a'.repeat(100000)} .codex /rm`, `git grep ${'-'.repeat(200000)} .codex /rm`, `git grep .codex ${'$a'.repeat(100000)} /rm`,
+    // a run of line ends made the definition pattern read it from every one (115 s on 400 KB, past the hook's timeout)
+    `.codex ${'\n'.repeat(200000)}x`, `.codex ${'\n '.repeat(100000)}x`, `.codex ${'\r\n'.repeat(100000)}x`]) {
     const t = process.hrtime.bigint();
     evaluate({ tool: 'shell', command: c, role: 'builder' });
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
