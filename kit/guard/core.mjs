@@ -1478,33 +1478,88 @@ function putsDotGit(seg) {
 // puts a .git file down (not git: git config's own writes are gitHides'); the joined text is judged as well as the raw
 // lines (rawAndJoined)
 // #5086: and an inline script's statements, as the fence reads them
+const gitFileRead = (raw) => pwshToo(rawAndJoined(gitConfigFileWriteOne))(raw);
 function gitConfigFileWrite(raw) {
-  const why = pwshToo(rawAndJoined(gitConfigFileWriteOne))(raw);
+  const why = gitFileRead(raw);
   if (why || !GIT_FILE_HINT.test(raw)) return why;
   const marked = codeMarked(raw);
-  return marked ? gitConfigFileWriteOne(marked, true) : null;
+  // #5199: and the commands the -c strings of it hold, as the fence reads them
+  return (marked ? gitConfigFileWriteOne(marked, true) : null) ?? peeledWith(raw, gitFileRead, GIT_CONFIG_WRITE);
 }
+// #5199: where the shell stands and what a command's output stands for. Only text is read, one pass for each step, and every
+// replacement is shorter than the text it replaces or as long.
+// a git rev-parse that asks for the git folder, in $( ), backticks or parentheses (also after a cd and a ; or &&): its output
+const GIT_DIR_CALL = String.raw`git\b[^)\x60|]{0,200}?rev-parse[^)\x60|]{0,100}?--(?:absolute-git-dir|git-common-dir|git-dir)(?![\w-])`;
+const GIT_DIR_SUBST = new RegExp(String.raw`\$?\(\s*(?:(?:cd|pushd|set-location)\b[^)\x60;&]{0,100}[;&]+\s*)?` + GIT_DIR_CALL + String.raw`[^)\x60]{0,120}\)|\x60\s*(?:(?:cd|pushd)\b[^\x60;&]{0,100}[;&]+\s*)?` + GIT_DIR_CALL + String.raw`[^\x60]{0,120}\x60`, 'gi');
+const GIT_DIR_ASSIGNED = new RegExp(String.raw`(=[ \t]*)` + GIT_DIR_CALL + String.raw`[^;&|\n)]{0,100}`, 'gi');
+const GIT_DIR_STAGE = new RegExp(String.raw`(?:^|[;&\n])[ \t]*` + GIT_DIR_CALL + String.raw`[^|;&\n]{0,100}\|`, 'gi');
+const GIT_DIR_NAME = String.raw`(?:\.git|\$\{?(?:env:)?GIT_(?:COMMON_)?DIR\}?)`;
+const GIT_DIR_VAR = new RegExp(String.raw`(?:^|[;&|\n({]|\bdo\b|\bexport\b|\blocal\b|\bdeclare\b|\bset\b)[ \t]*\$?(\w{1,40})[ \t]*=[ \t]*[\x22\x27]?` + GIT_DIR_NAME + String.raw`[\x22\x27]?(?=[\s;&|)]|$)|\bfor[ \t]+(\w{1,40})[ \t]+in[ \t]+[\x22\x27]?` + GIT_DIR_NAME + String.raw`[\x22\x27]?(?=[\s;&|)]|$)`, 'gi');
+const XARGS_SLOT = /xargs[ \t]+(?:-[a-zA-Z0-9]+[ \t]+)*?(?:-I[ \t]*(\S+)|-i(?![\w-])|--replace(?:=(\S+))?)/i;
+const PS_SLOT = /\$_(?![\w])|\$PSItem(?![\w])/gi;
+function gitDirSubstituted(text) {
+  if (!/rev-parse|GIT_DIR|GIT_COMMON_DIR/i.test(text)) return text;
+  let t = text.replace(GIT_DIR_SUBST, '.git').replace(GIT_DIR_ASSIGNED, '$1.git'); // ($g = git rev-parse --git-dir, as PowerShell takes it)
+  // a pipeline that starts with the call: its later stages get the folder as the xargs slot, $_ or an appended last word
+  t = t.replace(GIT_DIR_STAGE, (m) => m.replace(/[^;&\n]+\|$/, ' .git |'));
+  const names = new Set();
+  for (const m of t.matchAll(GIT_DIR_VAR)) names.add((m[1] ?? m[2]).toLowerCase());
+  if (names.size) t = t.replace(/\$\{?(?:env:)?(\w{1,40})\}?/g, (m, name) => (names.has(name.toLowerCase()) ? '.git' : m));
+  if (!/\.git[ \t]*\|/.test(t)) return t;
+  // (xargs and PowerShell stages of a pipeline whose first stage was the call)
+  return t.replace(/(^|[;&\n])([ \t]*\.git[ \t]*\|[^;&\n]*)/g, (m, lead, pipe) => {
+    const slot = XARGS_SLOT.exec(pipe);
+    let out = pipe.replace(PS_SLOT, '.git');
+    if (slot) {
+      const word = slot[1] ?? slot[2] ?? '{}';
+      out = out.split(word).join('.git');
+      if (!pipe.includes(word)) out += ' .git';
+    } else if (/xargs\b/i.test(pipe)) out += ' .git';
+    return lead + out;
+  });
+}
+// the git folder as the argument of a cd: .git or a folder in it, the folder GIT_DIR names, a worktree's or a module's
+const GIT_CD_ARG = /(?:^|[\\/\s=:(])\.git\.*(?:[\\/]|$)|(?:^|[\\/])git~\d(?:[\\/]|$)|\$\{?(?:env:)?GIT_(?:COMMON_)?DIR\b/i;
+const isGitDirArg = (a) => forms(a).some((f) => GIT_CD_ARG.test(f)) || (a.match(CD_WORD) ?? []).some((w) => forms(w.replace(/^-[\w-]+:/, '').replace(/^["']|["']$/g, '')).some((f) => GIT_CD_ARG.test(f)));
+// .git and then hooks or config as words of their own: Join-Path (git rev-parse --show-toplevel) .git hooks pre-commit
+const GIT_WORDS_JOINED = /(?:^|[\s"'(,])\.git[\x22\x27]?[\s,]+[\x22\x27]?(?:hooks|config)(?![\w.-])/i;
 function gitConfigFileWriteOne(command, statements = false) {
   if (!GIT_FILE_HINT.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '> ').replace(BOTH_TO, '> ').replace(GIT_DIR_PIPED, '$1');
   // the fence's spellings of a path: quote pairs and a backslash inside a word, ./ and seg/../ folded (.git/con""fig)
-  const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f)) || gitDirJoined(t);
+  const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f)) || gitDirJoined(t) || GIT_WORDS_JOINED.test(t);
   const target = (t) => named(t) || namesDotGit(t);
   const judge = statements ? statementJudge(named) : null;
   // #5097: a quoted or escaped target as the whole word, which a segment's cut at a quoted separator would hide
   if (!statements && spelledRedirect(text, spelledAs(GIT_FILE_HINT, target))) return GIT_CONFIG_WRITE;
   // #5111: and with a quoted word that holds a separator held together
-  return (statements ? [text] : heldViews(text, true)).some((view) => segmentsWriteGit(view, named, target, judge)) ? GIT_CONFIG_WRITE : null;
+  // #5199: and with what a git rev-parse --git-dir stands for written as .git (in a substitution, a variable, a pipe)
+  const standing = gitDirSubstituted(text);
+  const views = statements ? [text] : [...heldViews(text, true), ...(standing === text ? [] : heldViews(standing, true))];
+  return views.some((view) => segmentsWriteGit(view, named, target, judge)) ? GIT_CONFIG_WRITE : null;
 }
 // does a segment of this reading write what named() or target() names? judge: the statements of an inline script
 function segmentsWriteGit(text, named, target, judge) {
-  const reads = plainReads(text);
+  const reads = plainReads(text), printed = lonePrint(text);
+  let inGit = false, before = false; // where the shell stands: in the git folder; where it stood before the last cd
+  const stack = [];
   let guarded = false, object = false, from = false, end = 0; // object: a file object of such a file (TAKES_OBJECT)
   for (const { 0: seg, index } of text.matchAll(SEGMENTS)) {
     if (judge) {
       if (seg.startsWith(CODE_MARK) && judge(seg)) return true;
       continue;
     }
+    // #5199: a cd (Set-Location, pushd) into the git folder, and any relative write after it
+    if (CD.test(seg)) {
+      if (CD_BACK.test(seg)) [inGit, before] = [before, inGit];
+      else {
+        if (PUSHES.test(seg)) stack.push(inGit);
+        [before, inGit] = [inGit, isGitDirArg(cdArgument(seg))];
+      }
+      continue;
+    }
+    if (POPS.test(seg)) { [before, inGit] = [inGit, stack.pop() ?? false]; continue; }
+    if (inGit && (redirects(seg, true) || writes(seg, printed, () => reads(index)))) return true;
     const file = named(seg), piped = from && text.slice(end, index).includes('|');
     guarded ||= file;
     object ||= (file || piped) && TAKES_OBJECT.test(seg);
@@ -4254,18 +4309,20 @@ function layeredCommands(raw) {
 }
 // (a -c style flag or an eval word somewhere: no such word, no layer to read)
 const HAS_C_FLAG = /(?<![\w.\\/-])(?:[-+/]{1,2}[a-z]{0,9}[ck][a-z]{0,9}(?![\w-])|(?:eval|iex|invoke-expression)(?![\w-]))/i;
-function peeledFence(raw) {
+// the layers of -c strings (and $'..' words) of a command, each judged by read() as if typed: its answer, or null
+function peeledWith(raw, read, refusal) {
   const flagged = HAS_C_FLAG.test(raw);
   if (!flagged && !raw.includes("$'")) return null;
   const { found, over } = flagged ? layeredCommands(raw) : { found: [], over: false };
-  if (over) return FENCE;
+  if (over) return refusal;
   for (const inner of [raw, ...found]) {
-    const read = ansiRead(inner);
-    const why = (read === inner ? null : fenceRead(read)) ?? (inner === raw ? null : fenceRead(inner));
+    const decoded = ansiRead(inner);
+    const why = (decoded === inner ? null : read(decoded)) ?? (inner === raw ? null : read(inner));
     if (why) return why;
   }
   return null;
 }
+const peeledFence = (raw) => peeledWith(raw, fenceRead, FENCE);
 const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw);
 // #5111: a separator inside a quoted target ends no command, but the segments are cut there, which leaves the writer in
 // one piece and the file's name in the next. A second reading, judged as well as the first, never instead, holds such a
@@ -4278,7 +4335,8 @@ const HELD_PIECE_SEP = /[;&|<>\r\n]/g;
 const HELD_SEP = /[;&|<>\s]/g;
 const GONE_PIECE = /(?<=[\\/\x22\x27])[^\\/\x22\x27]+(?=[\\/]+\.\.[\\/])/g;
 const WALKS_ON = /^[\\/]+\.\.[\\/]/;
-const GIT_DIR_PIPED = /(rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+){0,4}--(?:absolute-git-dir|git-common-dir|git-dir))[ \t]*\|[^)\x60]{0,100}(?=[)\x60])/g;
+// (inside a substitution or parentheses only: a pipe at the top level of the command carries the folder on, #5199)
+const GIT_DIR_PIPED = /((?:\$?\(|\x60)[^)\x60]{0,150}?rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+){0,4}--(?:absolute-git-dir|git-common-dir|git-dir))[ \t]*\|[^)\x60]{0,100}(?=[)\x60])/g;
 const heldPiece = (s) => s.replace(/[;&|]/g, '_');
 const heldWord = (s, i, all) => (WALKS_ON.test(all.slice(i + s.length, i + s.length + 4)) ? s.replace(HELD_SEP, '_') : s.includes('..') ? s.replace(GONE_PIECE, (x) => x.replace(HELD_PIECE_SEP, '_')) : s);
 // PR 324 review 2: the shell's words, each quoted string and each run between blanks and separators one piece of a word. A
@@ -4330,13 +4388,16 @@ function joinSubst(text) {
   return out + text.slice(done);
 }
 // (substitutions: only the git file rule joins what is inside a $( ), which the fence reads whole as it is)
+// (a backslash before a separator or a blank makes it part of the word: a;b c/../.git/config is one path)
+const ESCAPED_SEP = /\\[;&|<> \t]/g;
 const heldViews = (text, substitutions = false) => {
   const piped = text.replace(GIT_DIR_PIPED, '$1'); // (the held reading keeps no blank in a word; this one keeps them)
   const joined = substitutions ? joinSubst(piped) : piped;
   const held = replaceQuoted(joined.replace(BARE_QUOTED, heldPiece), heldWord, QUOTED_AT, DQ_BODY, true);
   // (a reading of its own: it holds a whole quoted command string that has a walk in it into one word, which only the word's
   // own path could be read from, so it never stands in for the one above)
-  return [...new Set([text, piped, joined, held, heldWords(joined)])];
+  const escaped = text.includes('\\') ? text.replace(ESCAPED_SEP, '_') : text;
+  return [...new Set([text, piped, joined, held, heldWords(joined), escaped])];
 };
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
