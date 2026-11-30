@@ -5,7 +5,7 @@ Read one change against its approved design and project rules, then give a GO or
 - `cb next` takes a card in review and prints the design and the finish command.
 - A project with no stages (`cb next` says so): the lead hands you PRs. No `cb pass` or `cb fail` there: put the GO or findings in `cb log <id>` and a PR comment, and tell the builder. On a GO, tell the lead too, with the PR and the full head sha: the lead merges from that. Never `cb done` it.
 - Read the approved page, diff (`gh pr diff <pr>`), tests, callers, PR comments and card notes (`cb show <id>`). Answer each open finding: fixed, not blocking and why, or a new card.
-- At the full head, run changed/caller checks (M170: live pipeline runner, else own local test DB); log pass/fail/skips. UI: run the project's render check and open PNGs/receipt; missing renders block GO. Green alone is not GO.
+- At the full head, run changed/caller checks (M170: live pipeline runner, else own test DB); log pass/fail/skips. UI: render (Agents Board: pnpm render -- --db <test-db>), inspect PNGs/receipt; missing renders block GO.
 - Before asking for a change to existing behaviour, find the tests and rulings (`cb mem find`) that pin it.
 - What a person reads (screens, messages, generated text) is in plain words: an internal code, enum value or failure wording is a finding, unless the project's rules allow it.
 - Each finding: severity, file and line, the quoted line, the fix. CRITICAL or HIGH: behaviour differs from the design, a rule is broken, new behaviour has no test, or a caller breaks; re-check each before sending. MEDIUM or LOW: the rest.

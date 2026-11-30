@@ -8,10 +8,12 @@ import { resolve, dirname } from 'node:path';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
+const db = process.env.CB_TEST_DB ?? `claude_board_test_render_${process.pid}`;
 
 test('the fixture render produces three real viewport PNGs and a source receipt', { timeout: 180_000 }, async () => {
-  const { stdout, stderr } = await run(process.execPath, ['test/render-board.ts'], {
-    cwd: resolve(import.meta.dirname, '..'), env: process.env, timeout: 150_000, maxBuffer: 1024 * 1024,
+  const { stdout, stderr } = await run(process.execPath, ['test/render-board.ts', '--db', db, '--fixture', 'board'], {
+    cwd: resolve(import.meta.dirname, '..'), env: { ...process.env, CB_TEST_DB: 'not_a_test_database', CB_RENDER_FIXTURE: 'wrong' },
+    timeout: 150_000, maxBuffer: 1024 * 1024,
   });
   assert.equal(stderr, '');
   const { receipt: file } = JSON.parse(stdout.trim().split('\n').at(-1)!);
@@ -24,6 +26,7 @@ test('the fixture render produces three real viewport PNGs and a source receipt'
     assert.ok(['msedge', 'chrome'].includes(receipt.browser.channel));
     assert.ok(receipt.browser.version);
     assert.match(receipt.database.name, /^claude_board_test/);
+    assert.equal(receipt.database.name, db, 'flags take precedence over the child environment');
     assert.equal(receipt.database.host, '127.0.0.1');
     assert.deepEqual(receipt.captures.map((c: any) => c.width), [375, 768, 1440]);
     for (const capture of receipt.captures) {
@@ -42,8 +45,8 @@ test('the fixture render produces three real viewport PNGs and a source receipt'
 });
 
 test('the known overlap fixture records the mobile gear collision beside three actual images', { timeout: 180_000 }, async () => {
-  const { stdout } = await run(process.execPath, ['test/render-board.ts'], {
-    cwd: resolve(import.meta.dirname, '..'), env: { ...process.env, CB_RENDER_FIXTURE: 'overlap' }, timeout: 150_000,
+  const { stdout } = await run(process.execPath, ['test/render-board.ts', '--', '--db', db, '--fixture', 'overlap'], {
+    cwd: resolve(import.meta.dirname, '..'), env: process.env, timeout: 150_000,
   });
   const { receipt: file } = JSON.parse(stdout.trim().split('\n').at(-1)!);
   const receipt = JSON.parse(await readFile(file, 'utf8'));

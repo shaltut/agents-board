@@ -8,12 +8,30 @@ import { join, relative } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import assert from 'node:assert/strict';
+import { parseArgs } from 'node:util';
 
 const ROOT = join(import.meta.dirname, '..');
 const PROJECT = 'render-fixture';
 const NAME = 'Synthetic project with a deliberately long name for narrow screens';
 const TITLE = 'Prepare synthetic review fixture';
 const WIDTHS = [375, 768, 1440];
+const USAGE = 'pnpm render -- --db claude_board_test_<seat>_render [--fixture board|overlap]';
+
+/** Flags are preferred; the environment is only a fallback for existing test invocations. */
+export function renderSettings(args: string[], env: Record<string, string | undefined> = process.env) {
+  let values;
+  try {
+    ({ values } = parseArgs({ args: args[0] === '--' ? args.slice(1) : args, strict: true, allowPositionals: false,
+      options: { db: { type: 'string' }, fixture: { type: 'string' }, help: { type: 'boolean' } } }));
+  } catch { throw new Error(`Usage: ${USAGE}`); }
+  if (values.help) return null;
+  const db = values.db ?? env.CB_TEST_DB;
+  if (!/^claude_board_test\w+$/.test(db ?? ''))
+    throw new Error(`Use --db claude_board_test_<seat>_render (or CB_TEST_DB). Never use a live/default database. Usage: ${USAGE}`);
+  const fixture = values.fixture ?? env.CB_RENDER_FIXTURE ?? 'board';
+  if (!['board', 'overlap'].includes(fixture)) throw new Error(`--fixture must be board or overlap. Usage: ${USAGE}`);
+  return { db: db!, fixture };
+}
 
 type Launch = (profile: string, options: NonNullable<Parameters<typeof chromium.launchPersistentContext>[1]>) => Promise<BrowserContext>;
 /** Installed branded channels only: playwright-core never installs a browser here. A separate profile per attempt. */
@@ -29,12 +47,9 @@ export async function installedBrowser(profile: string, env: Record<string, stri
   throw new Error('Could not launch installed Microsoft Edge or Chrome. Ask the owner to install or repair one, then rerun pnpm render. No browser was downloaded.');
 }
 
-export async function renderBoard() {
-  // Do this before imports that create pools, setup, or touch any database. No default/shared DB for a reviewer.
-  if (!/^claude_board_test\w+$/.test(process.env.CB_TEST_DB ?? ''))
-    throw new Error('Set your own CB_TEST_DB=claude_board_test_<seat>_render, then run pnpm render. Never use a live database.');
-  const fixture = process.env.CB_RENDER_FIXTURE ?? 'board';
-  if (!['board', 'overlap'].includes(fixture)) throw new Error('CB_RENDER_FIXTURE must be board or overlap.');
+async function renderBoard({ db, fixture }: NonNullable<ReturnType<typeof renderSettings>>) {
+  // Flags were validated before any browser, pool, setup or SQL. Select the test DB before importing helpers/server.
+  process.env.CB_TEST_DB = db;
   if (!existsSync(join(ROOT, 'web/dist/index.html'))) throw new Error('Build this checkout first with pnpm -s build, then run pnpm render.');
   const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
   const status = () => execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], { cwd: ROOT, encoding: 'utf8' });
@@ -139,6 +154,10 @@ export async function renderBoard() {
 }
 
 if (import.meta.main) {
-  try { console.log(JSON.stringify({ receipt: await renderBoard() })); }
+  try {
+    const settings = renderSettings(process.argv.slice(2));
+    if (!settings) console.log(`Usage: ${USAGE}`);
+    else console.log(JSON.stringify({ receipt: await renderBoard(settings) }));
+  }
   catch (e: any) { console.error(e?.message ?? 'Render failed; check the build, named test DB and installed browser.'); process.exitCode = 1; }
 }

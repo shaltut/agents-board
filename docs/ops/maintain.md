@@ -1270,8 +1270,7 @@ M170 requires local checks. For a UI review, build and render the **exact PR hea
 pnpm install --frozen-lockfile
 pnpm -C web install --frozen-lockfile
 pnpm -s build
-$env:CB_TEST_DB = 'claude_board_test_r1_render'
-pnpm -s render
+pnpm render -- --db claude_board_test_r1_render --fixture board
 ```
 
 `playwright-core` is pinned in the root dev dependencies. This command never downloads a browser: it uses installed
@@ -1280,7 +1279,7 @@ it asks for an owner install/repair; do not install a global tool, change home c
 Missing DB/build/browser is a failed check, not a skipped render. Inspect untrusted hook, script and dependency changes
 before executing PR code: these host processes have the user's permissions, not an OS sandbox supplied by the guard.
 
-Use a unique `claude_board_test_<seat>_render` DB, separate from other checks: the fixture helper truncates that named
+Pass a unique `--db claude_board_test_<seat>_render`, separate from other checks: the fixture helper truncates that named
 test database. It refuses a missing/default/non-test name, uses the Windows worktree's own test cluster (other hosts
 need local test Postgres provisioned first), asserts the actual
 pool address, seeds synthetic data, and serves the real built Board through the exported app on loopback port 0.
@@ -1295,9 +1294,16 @@ source/geometry checks alone are not a visual review. For a GO require a clean s
 build and a receipt with no page errors. A dirty exploratory render is labelled as such; a checkout changing during a
 render fails. Artifacts are ignored and are never uploaded or committed automatically.
 
-To practise spotting a **deliberate fixture defect**, set `$env:CB_RENDER_FIXTURE = 'overlap'` and rerun `pnpm -s render`.
+To practise spotting a **deliberate fixture defect**, use:
+
+```powershell
+pnpm render -- --db claude_board_test_r1_render --fixture overlap
+```
+
 Only that case injects a mobile gear collision; it does not describe a product regression. Inspect the 375 px PNG and
-report the visible overlap and receipt finding. The default is `board`; remove that variable for a normal render.
+report the visible overlap and receipt finding. The default fixture is `board`. Flags take precedence; `CB_TEST_DB`
+and `CB_RENDER_FIXTURE` are fallbacks only. `pnpm render -- --help` describes the entry point. Use the flag form in seats,
+without environment assignments in front of it, so the guard can read one explicit command.
 
 The real-browser regression check is opt-in too, and **never included in `pnpm test`**:
 
@@ -1305,6 +1311,9 @@ The real-browser regression check is opt-in too, and **never included in `pnpm t
 node --test --test-concurrency=1 test/render-board.check.ts
 node db/setup.ts --test --stop
 ```
+
+The opt-in check supplies its own per-process test DB name unless `CB_TEST_DB` already names one, and passes settings
+to the renderer as flags. Other project tests still use their documented test-DB environment.
 
 Stop only the test cluster owned by this worktree before removing it. The renderer closes its owned browser/server
 and DB connections and removes its temporary browser profile, including failure paths; it retains PNGs/receipt for

@@ -3,7 +3,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { installedBrowser } from './render-board.ts';
+import { installedBrowser, renderSettings } from './render-board.ts';
+
+test('explicit render flags override environment fallbacks, including pnpm separator forwarding', () => {
+  assert.deepEqual(renderSettings(['--', '--db', 'claude_board_test_flags', '--fixture', 'overlap'], {
+    CB_TEST_DB: 'claude_board_test_environment', CB_RENDER_FIXTURE: 'board',
+  }), { db: 'claude_board_test_flags', fixture: 'overlap' });
+  assert.deepEqual(renderSettings([], { CB_TEST_DB: 'claude_board_test_environment' }), {
+    db: 'claude_board_test_environment', fixture: 'board',
+  });
+});
 
 test('render falls back from an unavailable Edge to installed Chrome, with the browser sandbox retained', async () => {
   const channels: string[] = [];
@@ -32,6 +41,14 @@ test('the entry point refuses a default or non-test database before browser or S
   for (const db of [undefined, 'claude_board_test', 'not_a_test_database']) {
     await assert.rejects(promisify(execFile)(process.execPath, ['test/render-board.ts'], {
       env: { ...process.env, CB_TEST_DB: db }, timeout: 10_000,
-    }), /Set your own CB_TEST_DB=claude_board_test_<seat>_render/);
+    }), /Use --db claude_board_test_<seat>_render/);
   }
+});
+
+test('render flags reject unsafe DBs, unexpected settings and invalid fixtures before startup; help needs no DB', () => {
+  assert.throws(() => renderSettings(['--db', 'not_a_test_database']), /Never use a live\/default database/);
+  assert.throws(() => renderSettings(['--db', 'claude_board_test']), /Never use a live\/default database/);
+  assert.throws(() => renderSettings(['--db', 'claude_board_test_flags', '--fixture', 'unknown']), /--fixture must be/);
+  assert.throws(() => renderSettings(['--browser', 'arbitrary']), /Usage:/);
+  assert.equal(renderSettings(['--help'], {}), null);
 });
