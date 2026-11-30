@@ -1,0 +1,33 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+// #5161: a seat variable (CB_ROLE, CB_AGENT, CB_OPENCODE2_ACTIVE) given to a builtin that sets or removes variables, its
+// whole argument or its name in quotes. The shell takes the quotes off, so it is the same as the unquoted form. Only
+// judged with evaluate(), never run.
+const ask = (command: string, role = 'builder') => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+
+test('#5161: a quoted seat-variable assignment is the assignment', () => {
+  const refused = [
+    'export "CB_ROLE=lead"', 'export "CB_ROLE"=lead', "export 'CB_ROLE=lead'", "export 'CB_AGENT'=x", 'export -n "CB_ROLE=x"', 'declare -x "CB_AGENT=x"',
+    'readonly "CB_ROLE"=x', 'typeset "CB_OPENCODE2_ACTIVE=1"', 'local "CB_ROLE=x"', 'export A=1 "CB_ROLE=lead"', 'cd x && export "CB_ROLE=lead"', 'export "CB_ROLE+=x"',
+    'env "CB_ROLE=lead" claude', 'sudo env "CB_ROLE=lead" x', 'unset "CB_ROLE"', "unset 'CB_AGENT'", 'unset -v "CB_ROLE"', 'export "cb_role=lead"', 'export "CB_ROLE=lead" "A=1"',
+    'echo hi; export "CB_ROLE=lead"', '(export "CB_ROLE=lead")', '{ export "CB_ROLE=lead"; }', 'export "CB_""ROLE=lead"',
+  ];
+  const allowed = [
+    'export "FOO=CB_ROLE=lead"', 'export "MY_CB_ROLE=1"', 'export "CB_ROLES=1"', 'export "CB_ROLE_X=1"', 'echo "export CB_ROLE=lead"', 'git commit -m "export CB_ROLE=lead"',
+    'export "A=1" "B=2"', 'echo "$CB_ROLE"', 'export "CB_ROLE"', 'declare -p "CB_ROLE"', 'env "FOO=1" ls', 'echo "unset CB_ROLE"', 'cb log 1 "export CB_ROLE=x is refused"',
+    'export "PATH=$PATH:/x"', 'grep "export CB_ROLE" notes.md',
+  ];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+test('#5161: long runs of quoted words after a builtin are judged in linear time', () => {
+  const started = Date.now();
+  for (const command of ['export ' + '"A=1" '.repeat(40000), 'export ' + '"a'.repeat(100000), 'export ' + "'a ".repeat(100000), 'env ' + '"x=1" '.repeat(40000) + 'ls',
+    'unset ' + '"a" '.repeat(40000), 'export "' + 'CB_ROLE '.repeat(40000)]) ask(command);
+  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+});
