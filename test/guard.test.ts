@@ -2227,6 +2227,9 @@ test('long commands stay fast', () => {
     ['#5114, 200 KB of ssh words with spaced strings, as a builder', asBuilder(kb200('ssh h "a b"; '))],
     ['#5114, one 200 KB string of doubled quotes for PowerShell, as a builder', asBuilder('pwsh -c "' + kb200('""a ') + '"')],
     ['#5114, one 200 KB unclosed $\' string, as a builder', asBuilder("bash -c $'" + kb200('\\x'))],
+    ['#5114, 200 KB of shells each taking the next as an option value, as a builder', asBuilder(kb200('bash -o ') + '-c "ls"')],
+    ['#5114, 200 KB of pwsh, cmd and ssh words, as a builder', asBuilder(kb200('pwsh cmd ssh "a" '))],
+    ['#5114, eval of a shell -c string nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'eval bash -c ' + JSON.stringify(c), 'ls ' + 'z '.repeat(50000)))],
     ['#4669, 200 KB of nohup then tmux, as a builder', asBuilder(kb200('nohup ') + 'tmux ls')],
     ['#4669, 200 KB of ssh -p words, as a builder', asBuilder(kb200('ssh -p '))],
     ['#4669, 200 KB of exec words in node -e, as a builder', asBuilder('node -e "' + kb200('exec ') + '"')],
@@ -3505,6 +3508,10 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
     String.raw`bash -c "sh -c '\"rm\" -rf ~/.claude-board'"`, String.raw`bash -c "s\"\"h -c 'c\"\"p x ~/.claude/settings.json'"`,
     `bash -c '$"r"m -rf ~/.claude-board'`, `bash -""c 'r""m -rf ~/.claude-board'`, `sh -"c" 'e""nv -i claude'`,
     `Remove${BQ}-Item -Recurse ~/.claude-board`, `Remove-${BQ}Item -Recurse ~/.claude-board`, `pwsh -c "Remove${BQ}-Item -Recurse ~/.claude-board"`,
+    // PR 308 third review: -c is found however far along the line it is
+    String.raw`bash${' -x'.repeat(63)} -c "sh -c 'r\"\"m -rf ~/.claude-board'"`, String.raw`sh${' -e'.repeat(64)} -c "e\"\"nv -i claude"`, String.raw`bash${' -x'.repeat(500)} -c "e\"\"nv -i claude"`,
+    String.raw`bash${' -o pipefail'.repeat(80)} -c "e\"\"nv -i claude"`, String.raw`bash -c -x -o pipefail "e\"\"nv -i claude"`, String.raw`bash -x -c -- "e\"\"nv -i claude"`,
+    String.raw`tcsh -c "e\"\"nv -i claude"`, String.raw`bash run.sh -c "e\"\"nv -i claude"`, String.raw`fish --command="e\"\"nv -i claude"`, String.raw`sudo -u cmd bash -c "e\\nv -i claude"`, String.raw`bash -NoProfile -Command "e\"\"nv -i claude"`,
     // PR 308 second review: each command string is unquoted as its shell does it, a level at a time
     String.raw`bash -c "bash -c \"e\\\"\\\"nv -i claude\""`, String.raw`bash -c "bash -c \"'e'nv -i claude\""`, String.raw`bash -c "bash -c \"$'e'nv -i claude\""`,
     String.raw`bash -c "bash -c \"bash -c \\\"r\\\\\\\"\\\\\\\"m -rf ~/.claude-board\\\"\""`, String.raw`bash -c "\\rm -rf ~/.claude-board"`, String.raw`bash -c "e\\nv -i claude"`,
@@ -3525,6 +3532,7 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
     // what is glued to a ) goes on the same word, and a Windows file path keeps its backslashes
     String.raw`ls $HOME "$(pwd)\opencode.json" opencode.json`,
     `grep -n '${BQ}r""m -rf' notes.md`,
+    `bash${' -x'.repeat(100)} -c "ls -la"`, `bash${' -o pipefail'.repeat(80)} -c "grep -c \\"x\\" notes.md"`,
     // ordinary command strings with their own quoting
     String.raw`bash -c "echo \"\\n\""`, String.raw`bash -c "grep -rn \"rm\" docs"`, String.raw`bash -c "cd \"$HOME/x\" && ls"`, String.raw`ssh h "ls -la \"/srv/a b\""`,
     String.raw`bash -c "git log --format=\"%h %s\" -3"`, 'eval "$(ssh-agent -s)"', `pwsh -c "Get-Content ${BQ}"notes.md${BQ}""`, `pwsh -c "Write-Host ""rm"""`,
