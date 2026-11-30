@@ -1866,12 +1866,16 @@ const WRAPPED_DATA = new RegExp(String.raw`\$\([ \t]{0,8}(${DATA_VAR})[ \t]{0,8}
 // together
 const BEHIND = /^(?:[^{]*\{)?(?:[\s({\x22\x27]|(?:then|do|else|builtin|command|cmd(?:\.exe)?|bash|sh|zsh|pwsh|powershell)(?=\s)|(?:\/[ck]|-(?:c|lc|command))(?=\s))*(?=(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?![\w-]))/i;
 const GLUED_CD = /^(\s*(?:cd|chdir))(?=\.\.|[\\/])/i;
-const spellOut = (seg) => seg.replace(BEHIND, '').replace(GLUED_CD, '$1 ').replace(WRAPPED_DATA, '$1').replace(CWD_WORD, '.');
+// a value written with an operator in its braces (${X%/}, ${X:-y}, ${X[1]#}) reads as the value itself; one that cuts
+// the last name off (%/*) as the folder above it
+const BRACED = /\$\{((?:env:)?(?:ProgramData|ALLUSERSPROFILE|SystemDrive|HomeDrive)|PWD|OLDPWD|DIRSTACK)(?!\w)((?:\$\{[^{}\n]{0,32}\}|[^{}\n]){0,32})\}/gi;
+const unbraced = (_all, name, op) => `$${name}${op.includes('%/*') ? '/..' : ''}`;
+const spellOut = (seg) => seg.replace(BEHIND, '').replace(GLUED_CD, '$1 ').replace(BRACED, unbraced).replace(WRAPPED_DATA, '$1').replace(CWD_WORD, '.');
 // the folder the last cd left, as the shell writes it
 const OLD_WORD = /\$\{?OLDPWD(?!\w)\}?|(?<![^\s\x22\x27=>])~-(?!\w)/g;
-// a folder of the shell's stack: ~1, ~+1, ~-1, $DIRSTACK, $(dirs +1). Which one is not followed: it is taken for a
-// protected folder a cd on this line went to
-const STACK_WORD = /(?<![^\s\x22\x27=>])~[+-]?\d{1,3}(?![\w.~-])|\$\{?DIRSTACK(?:\[[^\]\n]{0,8}\])?(?!\w)\}?|(?:\$\(|\x60)[ \t]{0,8}dirs(?:[ \t]{1,8}-l)?[ \t]{1,8}[+-]\d{1,3}(?:[ \t]{1,8}-l)?[ \t]{0,8}[)\x60]/g;
+// a folder of the shell's stack: ~1, ~+1, ~-1, $DIRSTACK (zsh: $dirstack), $(dirs +1). Which one is not followed: it is
+// taken for a protected folder a cd on this line went to
+const STACK_WORD = /(?<![^\s\x22\x27=>])~[+-]?\d{1,3}(?![\w.~-])|\$(?:DIRSTACK|dirstack)(?!\w)(?:\[[^\]\n]{0,8}\])?|(?:\$\(|\x60)[ \t]{0,8}dirs(?![\w.-])(?:[ \t]{1,8}[-+]\w{1,3}){0,4}[ \t]{0,8}[)\x60]/g;
 // a folder put back into a segment as a word: ProgramData itself by one name, as some of its spellings hold blanks
 const asWord = (path) => () => (DATA_ITSELF.test(path) ? '$ProgramData' : path);
 // where a cd leaves the shell, as far as its words say: the word under ProgramData if one is, else the last. No real
