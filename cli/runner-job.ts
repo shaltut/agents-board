@@ -6,11 +6,13 @@ import {
 } from 'node:fs';
 import { uptime } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { pgCtl } from '../db/pg.ts';
 import type { Board } from './runner-board.ts';
 import { checkParams, expand, jobCwd, jobEnv, missingPaths, recipeFolder, relPaths, type RunnerConfig } from './recipes.ts';
 import { dropLinks } from './slot-links.ts';
 import { afterCounts, cut, logTail, mask, summarize } from './summary.ts';
+import { retryEbusy } from './test-retry.ts';
 
 const WIN = process.platform === 'win32';
 const SHA = /^[0-9a-f]{7,40}$/;
@@ -129,6 +131,23 @@ function header(io: Io, text: string) {
   const line = `$ ${text}`;
   io.headers.add(line);
   writeSync(io.fd, `${line}\n`);
+}
+
+// A load error may be far before the log's summary tail. Scan the whole step without keeping its output in memory.
+function* logLines(fd: number, from: number) {
+  const buf = Buffer.alloc(65_536), decoder = new StringDecoder('utf8');
+  let at = from, pending = '', n: number;
+  while ((n = readSync(fd, buf, 0, buf.length, at)) > 0) {
+    at += n;
+    pending += decoder.write(buf.subarray(0, n));
+    let end: number;
+    while ((end = pending.indexOf('\n')) >= 0) {
+      yield pending.slice(0, Math.min(end, 8192));
+      pending = pending.slice(end + 1);
+    }
+    pending = pending.slice(0, 8192);
+  }
+  if (pending) yield pending;
 }
 
 // Windows launcher, `node -e LAUNCH -- <nostart file> <argv...>`: starts the command without a shell, hidden, with the
@@ -469,10 +488,11 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
   };
   const from = fstatSync(io.fd).size;
   const deadline = Date.now() + recipe.timeout * 1000;
-  let out: Draft | undefined, retried = false;
+  let out: Draft | undefined, retried = false, view: string | undefined, testRetries = 0;
   try {
     for (const [i, argv] of recipe.steps.entries()) {
       const a = expand(argv, params);
+      const before = view ?? tail(from);
       let at = fstatSync(io.fd).size; // where this step's own output starts
       const step = () => run(a, { cwd, env, io, ms: Math.max(0, deadline - Date.now()), stop });
       let r: Ran;
@@ -483,6 +503,16 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
         r = s.r;
         retried = s.retried;
       } else r = await step();
+      const ownOutput = tail(at);
+      const tests = await retryEbusy({ r, out: ownOutput }, a, params.files ?? [], cwd, logLines(io.fd, at), async (args, file) => {
+        writeSync(io.fd, `\nrunner: load-time EBUSY in ${file}; retrying that file once\n`);
+        const start = fstatSync(io.fd).size;
+        const next = await run(args, { cwd, env, io, ms: Math.max(0, deadline - Date.now()), stop });
+        return { r: next, out: tail(start) };
+      }, () => stop.aborted);
+      r = tests.r;
+      testRetries += tests.retried.length;
+      if (view !== undefined || tests.retried.length) view = (before + '\n' + tests.out).slice(-TAIL);
       if (r.stopped) { out = null; break; }
       if (r.startFailed) { out = err(`error: could not start ${a[0]}`); break; }
       if (r.timedOut) { out = err(`error: timed out after ${Math.ceil(recipe.timeout / 60)} min`); break; }
@@ -491,7 +521,7 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
         // step (its place and program's base name only: the command line stays on the PC) and its own last lines, ahead
         // of the counts, so the board's 1000-char cut takes the counts first. No failing name anywhere either: counts
         // are last-wins, so an earlier block that failed shows only in its names
-        const s = summarize(tail(from));
+        const s = summarize(view ?? tail(from));
         const text = s.failed === 0 && s.named === 0
           ? `step ${i + 1} of ${recipe.steps.length} (${basename(a[0]!)}) exited ${r.code}, but no test failed. Its last lines:\n${afterCounts(tail(at)) || '(no output)'}\n${s.text}`
           : s.text;
@@ -500,13 +530,14 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
       }
     }
     if (out === undefined) {
-      const s = summarize(tail(from));
+      const s = summarize(view ?? tail(from));
       out = s.ran === 0 ? { state: 'failed', exit_code: 0, text: `no tests ran: ${s.text}` } : { state: 'passed', exit_code: 0, text: s.text };
     }
   } finally {
     await down();
   }
   if (retried && out) out = { ...out, text: `${STACK_RETRIED} ${out.text}` }; // first: the board's 1000-char cut keeps it
+  if (testRetries && out) out = { ...out, text: `Retried ${testRetries} test file(s) once after a load-time EBUSY. ${out.text}` };
   // #4922: a teardown that read a crash out of the test database's log prints this line; it explains the failures, so it
   // leads the summary (db/pg.ts databaseLost)
   const lost = /^database lost: .*$/m.exec(tail(from))?.[0];
