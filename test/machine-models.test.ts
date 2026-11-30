@@ -26,12 +26,13 @@ test('parseModels reads each CLI\'s list and nothing else', () => {
   assert.deepEqual(parseModels('codex', CODEX), [{ id: 'gpt-6.1-sol', efforts: ['low', 'ultra'] }, { id: 'gpt-6-luna' }], 'a hidden model is not offered');
   assert.deepEqual(parseModels('agy', AGY), [{ id: 'gemini-4-neon-high' }, { id: 'claude-opus-5-5-high' }]);
   assert.deepEqual(parseModels('opencode', OPENCODE), [{ id: 'opencode/big-pickle' }, { id: 'anthropic/claude-opus-5-5' }]);
+  assert.deepEqual(parseModels('opencode2', OPENCODE), [{ id: 'opencode/big-pickle' }, { id: 'anthropic/claude-opus-5-5' }]);
   assert.throws(() => parseModels('codex', 'error: unrecognized subcommand'), /codex debug models did not print its JSON list/);
   assert.deepEqual(parseModels('agy', 'Error: please sign in\n'), [], 'a message is not a model');
 });
 
 test('the list commands are fixed words: each one only lists', () => {
-  assert.deepEqual(LIST_ARGS, { codex: ['debug', 'models'], opencode: ['models'], agy: ['models'], pi: ['--list-models'] });
+  assert.deepEqual(LIST_ARGS, { codex: ['debug', 'models'], opencode: ['models'], opencode2: ['models'], agy: ['models'], pi: ['--list-models'] });
 });
 
 // a fake CLI on PATH (a .cmd on Windows) that runs a node script: it prints its arguments and more than the probe's 256 KB
@@ -87,6 +88,7 @@ test('reportModels sends the lists it could read, and says what it left out', as
   assert.deepEqual(r, [
     'codex: 2 models sent for pc',
     'opencode: not installed here',
+    'opencode2: not installed here',
     'agy: list not read (exit 3): the board keeps the last one. Run `agy models` here to see why',
     'pi: not installed here',
   ]);
@@ -130,7 +132,7 @@ test('machine_models_set refuses a bad report by name', async () => {
   await assert.rejects(set('my pc', one), /machine must be a machine name .*--machine/);
   await assert.rejects(set('pc', {}), /no model list given/);
   await assert.rejects(set('pc', [1]), /no model list given/);
-  await assert.rejects(set('pc', { claude: [] }), /a model list is for codex, opencode, agy or pi \(got claude\)/);
+  await assert.rejects(set('pc', { claude: [] }), /a model list is for codex, opencode, opencode2, agy or pi \(got claude\)/);
   await assert.rejects(set('pc', { codex: 'gpt-7' }), /codex models must be a list of at most 500/);
   await assert.rejects(set('pc', { codex: Array.from({ length: 501 }, (_, i) => ({ id: `m-${i}` })) }), /at most 500/);
   await assert.rejects(set('pc', one, ' '), /actor is required/);

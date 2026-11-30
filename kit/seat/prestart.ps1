@@ -17,7 +17,16 @@ if (-not $__cb_node) {
   if ($Agent -eq 'opencode') {
     $env:OPENCODE_SERVER_PASSWORD = (& $__cb_node "$Board/cli/agents/seat-prestart.ts" secret $Machine $Pane $Port)
     if ($LASTEXITCODE -ne 0 -or -not $env:OPENCODE_SERVER_PASSWORD) { Microsoft.PowerShell.Management\Remove-Item -LiteralPath Env:OPENCODE_SERVER_PASSWORD -ErrorAction SilentlyContinue }
+  } elseif ($Agent -eq 'opencode2') {
+    foreach ($__cb_v in @([Environment]::GetEnvironmentVariables().Keys)) {
+      if ($__cb_v -match '^OPENCODE_(SERVER_)?PASSWORD$') { Microsoft.PowerShell.Management\Remove-Item -LiteralPath "Env:$__cb_v" }
+    }
   }
   & $__cb_node "$Board/cli/agents/seat-prestart.ts" check $Agent $Machine $Pane $Nonce
+  if ($LASTEXITCODE -eq 0 -and $Agent -eq 'opencode2') {
+    $env:PATH = "$([IO.Path]::GetFullPath("$Board/kit/seat/opencode2-bin"))$([IO.Path]::PathSeparator)$env:PATH"
+    $env:CB_OPENCODE_MACHINE = $Machine
+    $env:CB_OPENCODE_PANE = $Pane
+  }
 }
 Microsoft.PowerShell.Utility\Remove-Variable -Name Board, Agent, Machine, Pane, Nonce, Port, __cb_v, __cb_node -ErrorAction SilentlyContinue

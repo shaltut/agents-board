@@ -14,7 +14,9 @@ export type AgentProbe = (kind: AgentKind) => { path: string | null; version?: s
 // effort so that a CLI that drops its effort flag shows here; the
 // flags, not the values, are what is checked. Builder and a read-only role: a read-only seat gets other flags (codex -s).
 const SAMPLE: Record<AgentKind, { model: string; effort?: string; env?: Record<string, string> }> = {
-  claude: { model: 'sonnet', effort: 'high' }, codex: { model: 'gpt-5' }, opencode: { model: 'openai/gpt-5', env: { CB_OPENCODE_PORT: '4999' } },
+  claude: { model: 'sonnet', effort: 'high' }, codex: { model: 'gpt-5' },
+  opencode: { model: 'openai/gpt-5', env: { CB_OPENCODE_PORT: '4999' } },
+  opencode2: { model: 'anthropic/claude-opus-5-5', env: { CB_OPENCODE_PORT: '4999' } },
   agy: { model: 'gemini-3-pro', effort: 'high' },
   pi: { model: 'anthropic/claude-sonnet-4-5', effort: 'high' },
 };
@@ -33,6 +35,7 @@ export function launchFlags(kind: AgentKind, board: string, cwd: string): { flag
       const spec = ADAPTERS[kind].buildLaunch({ name: `doctor-${role}`, role, repo: 'main', agent: kind, model: SAMPLE[kind].model, effort: SAMPLE[kind].effort,
         board, cwd, env: { ...(SAMPLE[kind].env ?? {}) } });
       env = { ...env, ...(spec.env ?? {}) };
+      if (ADAPTERS[kind].cliFlags) { for (const f of ADAPTERS[kind].cliFlags!) flags.add(f); continue; }
       spec.args.forEach((a, i) => {
         if (!FLAG.test(a)) return;
         flags.add(a.replace(/=.*$/s, ''));
