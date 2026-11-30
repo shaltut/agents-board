@@ -4280,7 +4280,7 @@ const HOME_NAME = String.raw`(?:\.gemini|\.agents|gemini~\d)(?![\w-])`;
 const HOME_QUOTES = new RegExp(String.raw`(?<=${HOME_WORD})${QUOTE}(?=[\\/])|(?<=${HOME_WORD}${QUOTE}?[\\/]{1,8}|[\s=>])${QUOTE}(?=${HOME_NAME})|(?<=(?:\.gemini|\.agents|gemini~\d))${QUOTE}`, 'gi');
 const HOME_RELATIVE = new RegExp(String.raw`(?<![^\s\x22\x27=>(,])(?:\.[\\/]+)?(?=${HOME_NAME})`, 'gi');
 // a cd that ends at the home folder: no target (bash's cd alone), or the home word, then redirects at most
-const CD_HOME = new RegExp(String.raw`^[\s({]*(?:(?:cd|chdir)(?![\w-])(?:[ \t]+(?:--?\w*|\/d))*(?=[ \t]*(?:\d?[<>]|[)}]|$))|(?:cd|chdir|pushd|sl|set-location|push-location)[ \t]+(?:(?:--?\w*|\/d)[ \t]+)*${QUOTE}?${HOME_WORD}[\\/]*${QUOTE}?(?![^\s)}<>]))`, 'i');
+const CD_HOME = new RegExp(String.raw`^[\s({]*(?:(?:cd|chdir)(?![\w-])(?:[ \t]+(?:-\w+|--|\/d))*(?=[ \t]*(?:\d?[<>]|[)}]|$))|(?:cd|chdir|pushd|sl|set-location|push-location)[ \t]+(?:(?:-\w+|--|\/d)[ \t]+)*${QUOTE}?${HOME_WORD}[\\/]*${QUOTE}?(?![^\s)}<>]))`, 'i');
 const HOME_ITSELF = /^(?:~|\/root|(?:[a-z]:|(?:\/(?:mnt|cygdrive))?\/[a-z])?\/(?:users|home)\/[^/]+)$/i;
 function homeRead(raw, cwd) {
   if (!HOME_HINT.test(raw)) return null;
@@ -4288,8 +4288,10 @@ function homeRead(raw, cwd) {
   const spelled = stripMessages(raw).replace(HOME_QUOTES, '').replace(SEGMENTS, (seg) => {
     const homeward = CD_HOME.test(seg);
     if (homeward || CD.test(seg) || POPS.test(seg)) {
+      // a cd to a relative .gemini or .agents from the home folder goes to the home's
+      const into = home && !homeward ? seg.replace(HOME_RELATIVE, '~/') : seg;
       home = homeward;
-      return seg;
+      return into;
     }
     return home ? seg.replace(HOME_RELATIVE, '~/') : seg;
   });
@@ -4437,7 +4439,7 @@ function fenceWriteOne(command, statements = false, cwd = null) {
 function segmentsWrite(text, printed, parent, statements, cwd, stands) {
   // here: the folder the shell stands in, followed only when a parent of the machine-wide folder is in play
   let here = parent ? standingIn(cwd) : null, left = null, held = stands ? here : null;
-  let inFence = !!here && SYSTEM_FENCE.test(` ${here}`), above = false;
+  let inFence = !!here && SYSTEM_FENCE.test(` ${here}`), above = !!here && !inFence && SYSTEM_ABOVE_DIR.test(` ${here}`);
   // a segment named a guarded path; a file object of one was taken (TAKES_OBJECT); the last segment judged named one or
   // was piped from one, and where it ended
   let guarded = fencePath(text), object = false, from = false, end = 0;

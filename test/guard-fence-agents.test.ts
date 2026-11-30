@@ -2200,3 +2200,15 @@ test('#5106: a full-path copier with no destination in ProgramData is refused, a
   assert.deepEqual(refused.filter((r) => run(r).allow).map((r) => `must refuse: ${r}`), []);
   assert.deepEqual(allowed.filter((r) => !run(r).allow).map((r) => `must allow: ${r}`), []);
 });
+
+// #5106 review: a second cd from the home folder, a cd - that is no cd home, and a parent of the machine-wide folder as the cwd
+test('#5106: cd into a relative agent folder from home, cd -, and a parent folder as the cwd', () => {
+  const run = (command: string, cwd?: string) => evaluate({ tool: 'shell', command, role: 'builder', cwd });
+  const refused: [string, string?][] = [
+    ['cd ~ && cd .gemini && echo x > settings.json'], ['cd .gemini && echo x > settings.json', '/home/u'], ['Set-Location .gemini; Set-Content settings.json x', 'C:/Users/u'],
+    ['cd ~ && cd .agents && echo x > hooks.json'], ['cp -r x/opencode .', '/etc'], ['mv x/opencode .', '/etc'], ['cp -r x/opencode .', '/Library/Application Support'],
+  ];
+  const allowed: [string, string?][] = [['cd /tmp && cd - && echo x > .gemini/styleguide.md'], ['cd ~ && cd docs && echo x > a.md'], ['cp -r x/y .', '/etc']];
+  assert.deepEqual(refused.filter((r) => run(...r).allow).map((r) => `must refuse: ${r}`), []);
+  assert.deepEqual(allowed.filter((r) => !run(...r).allow).map((r) => `must allow: ${r}`), []);
+});
