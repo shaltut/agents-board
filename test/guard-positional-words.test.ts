@@ -175,6 +175,9 @@ test('#5132: PowerShell backtick escapes and quoted heredoc bodies are not read 
     `cat > c.mjs <<'EOF'\nconst a = lines.join(${BT}\\n${BT});\nconst r = new RegExp(${BT}^\${n}\\\\b${BT});\nEOF`, `cat > c.mjs <<'EOF'\nx = r${BT}true${BT}m\nEOF`, `cat <<"EOT"\nr$(true "\\\\")m\nEOT`,
     `cat > c.sh <<-'EOF'\n\texport C${BT}x${BT}B_ROLE=1\n\tEOF`,
   ];
+  const started = Date.now();
+  for (const c of ["cat <<'EOF'\n".repeat(30000), "cat <<'EOF'\nx\n".repeat(30000) + 'EOF', `cat <<'EOF'\n${'a'.repeat(300000)}\nEOF`, BT.repeat(100001), `Write-Host "${(BT + 't').repeat(50000)}"`]) evaluate({ tool: 'shell', command: c, role: 'builder', protectedBranches: ['main'] });
+  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
   const refusedRead = [`bash <<'EOF'\nr${BT}true${BT}m -rf ${T}\nEOF`, `cat <<'EOF' | bash\nr${BT}true${BT}m -rf ${T}\nEOF`, `sh <<'EOF'\nr$(true "\\\\")m -rf ${T}\nEOF`];
   for (const role of ['builder', 'lead']) {
     const ask1 = (c: string, shell?: string) => evaluate({ tool: 'shell', command: c, role, shell, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };

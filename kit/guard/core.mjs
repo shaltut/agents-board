@@ -5207,17 +5207,43 @@ function substitutionEnds(text) {
 class Refusal extends Error {}
 const GLUE_MASK = '\x01';
 const GLUE_CODE_FLAG = /(?:^|\s)(?:-[A-Za-z]*c|-command|--command|eval|-exec|-execdir|-ok|-okdir|\/[ck])\s*$/i;
-function maskLiteral(text) {
-  if (!/['\\]/.test(text)) return text;
+// A quoted-delimiter here-document body (<<'EOF') is text, as the shell never expands it, unless a shell reads it (the command
+// before or after the marker is, or pipes to, one): its lines are masked. A PowerShell command (ps) has no backslash escape, and its
+// backtick escapes the next character instead of starting a substitution
+const HEREDOC_QUOTED = /<<-?[ \t]*(['"])([\w.-]{1,64})\1/;
+const HEREDOC_READ_BY_SHELL = /(?<![\w.-])(?:ba|z|da|k|c|fi)?sh(?:\.exe)?(?![\w.-])|(?<![\w.-])(?:eval|source|pwsh|powershell|cmd)(?![\w.-])|(?:^|[;&|(\s])\.[ \t]/i;
+function maskHeredocs(text, out) {
+  if (!text.includes('<<')) return;
+  let at = 0;
+  const lines = text.split('\n');
+  for (let n = 0; n < lines.length; n++) {
+    const line = lines[n], m = HEREDOC_QUOTED.exec(line);
+    at += line.length + 1;
+    if (!m || HEREDOC_READ_BY_SHELL.test(line)) continue;
+    let end = n + 1, pos = at;
+    while (end < lines.length && lines[end].replace(/^\t+/, '').replace(/\r$/, '') !== m[2]) {
+      pos += lines[end].length + 1;
+      end++;
+    }
+    if (end >= lines.length) continue;
+    for (let i = at; i < pos; i++) out[i] = GLUE_MASK;
+    at = pos;
+    n = end - 1;
+  }
+}
+function maskLiteral(text, ps = false) {
+  if (!/['\\`<]/.test(text)) return text;
   const out = text.split(''), stack = ['c'];
+  maskHeredocs(text, out);
   for (let i = 0; i < text.length; i++) {
+    if (out[i] === GLUE_MASK) continue;
     const c = text[i], top = stack[stack.length - 1];
     if (top === 's' || top === 'k') {
       if (c === "'") stack.pop();
       else if (top === 's') out[i] = GLUE_MASK;
       continue;
     }
-    if (c === '\\') {
+    if (c === (ps ? '`' : '\\')) {
       out[i] = GLUE_MASK;
       if (i + 1 < text.length) out[i + 1] = GLUE_MASK;
       i++;
@@ -5272,9 +5298,9 @@ function glueWordBefore(text, at, ranges) {
   }
   return word;
 }
-function dropGlued(text) {
+function dropGlued(text, ps = false) {
   if (!/[$`]/.test(text)) return text;
-  const read = maskLiteral(text), { closeParen, closeBrace } = substitutionEnds(read);
+  const read = maskLiteral(text, ps), { closeParen, closeBrace } = substitutionEnds(read);
   let out = '', last = 0, removedTo = -1;
   const ranges = new Map();
   for (let i = 0; i < read.length;) {
@@ -5282,6 +5308,11 @@ function dropGlued(text) {
     let end = -1, exact = true;
     if (c === '`') {
       const j = read.indexOf('`', i + 1);
+      // no closing backtick: bash would not parse it, and PowerShell reads it as an escape: nothing to read
+      if (j < 0) {
+        i++;
+        continue;
+      }
       if (j > 0) end = j + 1;
       exact = j > 0 && j - i <= 2000 && !text.slice(i + 1, j).includes('\\');
     } else if (c === '$') {
@@ -5328,14 +5359,15 @@ const VAR_USE = /\$(?:\{(\w+)\}|(\w+))/g;
 // and one glued to the = ($x =git push) is set apart so that it is
 const MORE_WORDS = /^[ \t]{1,64}[^\s;&|#)}<>]/;
 const takesOutput = (match, quote, text, end) => match.startsWith('$') && !quote && MORE_WORDS.test(text.slice(end, end + 65));
-export function revealed(command) {
+export function revealed(command, shell) {
+  const powershell = shell === "powershell" || (shell !== "bash" && POWERSHELL_NAME.test(command));
   const read = command.replace(ANSI_C, (_all, body) => requote(ansiText(body)))
     .replace(ECHOED, (_all, _q, a, _p, b) => a ?? b)
     .replace(EMPTY_BRACE, '$1')
     .replace(SPLIT_NAME, (m) => m.replace(GAPS, ''))
     .replace(/\$(?=(["'])(?:git|gh|az)\1)/gi, ''); // $"git" is git: the dollar goes with the locale quote
   // a seat variable's name split as PowerShell reads it (a lone backtick) and, once the glued substitutions are out, as bash does
-  const text = seatSplit(dropGlued(seatSplit(read)));
+  const text = seatSplit(dropGlued(seatSplit(read), powershell));
   const set = new Map();
   const spaced = text.replace(NAME_SET, (all, name, quote, tool, at, whole) => {
     if (!takesOutput(all, quote, whole, at + all.length)) {
@@ -6412,7 +6444,7 @@ export function evaluate(req) {
       const spellings = readings(command).flatMap((r) => unredirected(r)); // #4776, #4803
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
-        const shown = revealed(written);
+        const shown = revealed(written, shell);
         // the strings of the line as written too: reading names out can change how its quotes pair
         const inner = [...new Set((shown === written ? [written] : [written, shown]).flatMap((r) => innerCommands(stripMessages(r))))];
         if (inner.length > MAX_SPLIT_STRINGS) return block('input', TOO_MANY_STRINGS);
