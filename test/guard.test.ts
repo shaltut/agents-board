@@ -1441,6 +1441,20 @@ test('#5012: long runs of search words, roots, moves and pipes are read in linea
   }
 });
 
+// #5115: a run that ends in nothing its pattern takes was read again from each of its characters: 33 s at 200 KB,
+// past the hook's timeout, which allows. The runs of backslashes in the folder search, and of slashes in a move into
+// Pi's folder, at four sizes
+test('long runs that match nothing are judged in time', () => {
+  const budget = machineBudget();
+  for (const kib of [100, 200, 400, 800]) {
+    const n = kib * 1024;
+    for (const [name, command] of [['backslashes before a quote', `cp x ${'\\'.repeat(n)}" x`], ['backslashes before a bracket', `ls x${'\\'.repeat(n)}( x`],
+      ['slashes in a move into the board Pi folder', `cd ~/.claude-board; ls; cd pi-agent${'/'.repeat(n)} x`], ['slashes in a move into the Pi folder', `cd ~/.pi; ls; cd agent${'/'.repeat(n)} x`]]) {
+      withinBudget(`${name}, ${kib} KB`, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+    }
+  }
+});
+
 // review #6 I4: for an adapter whose agent reads files natively (agy's read_file), the same names as a path check
 test('secretPath: the secret names as a file path, any separator', () => {
   for (const p of ['deploy/.env', String.raw`C:\w\app\.env.local`, '/home/u/.ssh/id_ed25519', 'secrets/tls.key', '.pgpass', '/home/u/.aws/credentials'])

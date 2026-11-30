@@ -1641,12 +1641,13 @@ const PI_DIR = new RegExp(SECRET_LEAD + '(?:' + PI_AGENT + '|' + PI_BOARD + Stri
 const PI_ABOVE = /(?:(?:(?<=[~\w}%.:)]\/|[~\w}%.:)]\\)|(?<=(?:^|[\s=])(?:\.[\\/])?))(?:\.pi\.?|pi~\d|\.p[*?[][\w*?.[\]-]{0,16}))[\\/]*(?=[\s;&|)<>]|$)/i;
 // after moving into that folder above: a relative name that reaches the agent folder; and the move one step further down
 const PI_FROM_ABOVE = /(?:^|[\s=<])(?:\.[\\/]+)?(?:agent(?![\w-])|a(?:g(?:e(?:nt?)?)?)?[*?[]|[*?])/i;
-const PI_STEP = /\s(?:\.[\\/]+)?agent(?:[\\/]+[^\s;&|]*)?\s*$/i;
+// (#5115: one separator, then the rest, which takes any further ones: as [\\/]+ before it, a long run was split every way)
+const PI_STEP = /\s(?:\.[\\/]+)?agent(?:[\\/][^\s;&|]*)?\s*$/i;
 // a move that stays inside the Pi folder is a relative one; no target, or an absolute, home or filled one, leaves it
 const STAYS = /^[\s({]*(?:cd|chdir|pushd|sl|set-location|push-location)\s+(?:-(?:path|literalpath)\s+)?(?![\\/~$%-]|[a-z]:)[^\s;&|)]/i;
 // after moving into the board folder (#5012): a relative name that reaches its Pi folder, and the move into it
 const PI_FROM_BOARD = /(?:^|[\s=<])(?:\.[\\/]+)?(?:pi-agent(?![\w-])|p(?:i(?:-[a-z]{0,5})?)?[*?[])/i;
-const PI_BOARD_STEP = /\s(?:\.[\\/]+)?pi-agent(?:[\\/]+[^\s;&|]*)?\s*$/i;
+const PI_BOARD_STEP = /\s(?:\.[\\/]+)?pi-agent(?:[\\/][^\s;&|]*)?\s*$/i;
 // a segment that keeps the folder's names for a later one: an assignment, or a loop over them
 const PI_KEPT = /^[\s({]*(?:(?:(?:export|local|declare|readonly)\s+)?(?:[A-Za-z_]\w*=|\$[\w:]+\s*=(?!=))|(?:for|foreach)(?![\w.-]))/i;
 const XARGS = /(?<![\w.$\\/-])xargs(?![\w.-])/i;
@@ -4158,7 +4159,8 @@ function aboveRead(command, cwd, shell) {
   if (!ABOVE_HINT.test(command.replace(/["'\\\x60^]/g, '')) && !ABOVE_HINT.test(command)) return null;
   const text = stripMessages(command).replace(/\$\{((?:env:)?(?:HOME|USERPROFILE|HOMEPATH))\}/gi, '$$$1').replace(/\\\r?\n/g, ' ').replace(/\x60\r?\n/g, ' ').replace(/\x60/g, ' $ ');
   const base = typeof cwd === 'string' && cwd ? folderOf(cwd) : null;
-  const slashed = endSlashes(text, shell).replace(/\\+(?=[\w.*~$%?-])/g, (run) => '/'.repeat(run.length));
+  // #5115: from the first backslash of a run only, or a run that matches nothing is read again from each of them
+  const slashed = endSlashes(text, shell).replace(/(?<!\\)\\+(?=[\w.*~$%?-])/g, (run) => '/'.repeat(run.length));
   return [...new Set([text, slashed])].some((t) => walkAbove(t, { base, handed: false, powershell: shell === 'powershell' })) ? ABOVE_REASON : null;
 }
 /** A folder a native search tool reads downwards (OpenCode grep, Pi grep): one above a protected folder. */
