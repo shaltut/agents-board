@@ -390,6 +390,37 @@ test('no seat deletes, replaces or enters to write the folder XDG_CONFIG_HOME na
   for (const role of ['builder', 'reviewer', 'lead']) assert.deepEqual(wrong(role), [], role);
 });
 
+// #5076: the folder PI_CODING_AGENT_DIR names is Pi's agent folder (settings, extensions, keys): reading it was already
+// refused, removing or replacing it was not
+test('#5076: no seat removes, replaces or writes in the folder PI_CODING_AGENT_DIR names', () => {
+  const posix = ['"$PI_CODING_AGENT_DIR"', '$PI_CODING_AGENT_DIR', '"${PI_CODING_AGENT_DIR}"', '"$PI_CODING_AGENT_DIR/"', '"$PI_CODING_AGENT_DIR"/*', '"${PI_CODING_AGENT_DIR:?}"', '"${PI_CODING_AGENT_DIR:-$HOME/x}"'];
+  const posixWriters: ((f: string) => string)[] = [
+    (f) => `rm -rf ${f}`, (f) => `rm -r -- ${f}`, (f) => `rmdir ${f}`, (f) => `mv ${f} /tmp/x`, (f) => `cp -r /tmp/x ${f}`, (f) => `find ${f} -delete`,
+    (f) => `rsync -a --delete /tmp/e/ ${f}`, (f) => `cd ${f} && rm -rf extensions`, (f) => `pushd ${f}; echo x > notes.txt`,
+  ];
+  const ps = ['$env:PI_CODING_AGENT_DIR', '"$env:PI_CODING_AGENT_DIR"', '${env:PI_CODING_AGENT_DIR}', String.raw`"$env:PI_CODING_AGENT_DIR\extensions"`];
+  const psWriters: ((f: string) => string)[] = [
+    (f) => `Remove-Item -Recurse -Force ${f}`, (f) => `rm -r ${f}`, (f) => `ri ${f} -Recurse`, (f) => String.raw`Move-Item ${f} C:\tmp\x`, (f) => `Set-Location ${f}; Remove-Item -Recurse extensions`,
+  ];
+  const refused = [
+    ...posix.flatMap((f) => posixWriters.map((w) => w(f))),
+    ...ps.flatMap((f) => psWriters.map((w) => w(f))),
+    'rd /s /q %PI_CODING_AGENT_DIR%', 'rmdir /s /q "%PI_CODING_AGENT_DIR%"', 'rd /s /q !PI_CODING_AGENT_DIR!', String.raw`del /q %PI_CODING_AGENT_DIR%\settings.json`,
+    'bash -c "rm -rf $PI_CODING_AGENT_DIR"', 'echo x > "$PI_CODING_AGENT_DIR/settings.json"',
+  ];
+  const allowed = [
+    'echo $PI_CODING_AGENT_DIR', 'ls "$PI_CODING_AGENT_DIR"', 'cd "$PI_CODING_AGENT_DIR" && ls', 'echo "$PI_CODING_AGENT_DIR" > /tmp/where.txt',
+    'test -d "$PI_CODING_AGENT_DIR" && echo yes', 'Get-ChildItem $env:PI_CODING_AGENT_DIR', 'PI_CODING_AGENT_DIR=/tmp/x node --test test/a.test.ts',
+    'rm -rf $PI_CODING_AGENT_DIRX', 'unset PI_CODING_AGENT_DIR', 'grep -rn PI_CODING_AGENT_DIR cli', 'cb log 1 "guard the PI_CODING_AGENT_DIR folder"',
+    'rm -rf /tmp/x; echo $PI_CODING_AGENT_DIR',
+  ];
+  const wrong = (role: string) => [
+    ...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c}`),
+    ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`),
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) assert.deepEqual(wrong(role), [], role);
+});
+
 // PR 275 re-review: from the 2.x seat folder, .. and a trimmed value climb to the board folder: the guard itself and the
 // other seats' folders
 test('no seat climbs out of the folder XDG_CONFIG_HOME names', () => {
