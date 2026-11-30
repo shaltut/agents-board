@@ -96,15 +96,16 @@ async function checkWorktreeOwner(entryPath: string, opts: RemoveOpts, platform:
   // the environment — this is an accident guard, not a security boundary). Lead status comes from role/lead, not name.
   const me = callerPane ? sessions.find((s) => sameMachine(s) && (s.pane ?? '').trim() === callerPane) : undefined;
   const callerActor = me?.actor ?? null;
-  const callerProject = me?.project ?? null;
-  const callerIsLead = Boolean(me && (me.lead === true || me.role === 'lead'));
+  const callerProject = me?.project?.trim() || null;
+  const callerIsLead = Boolean(me && callerProject && (me.lead === true || me.role === 'lead'));
 
   let unchecked = 0;
   for (const s of sessions) {
     if (!s.live) continue;
     if (!sameMachine(s)) continue;
     const isSelf = Boolean(callerPane && ((s.pane ?? '').trim() === callerPane || (callerActor !== null && s.actor === callerActor)));
-    const isProjectLead = callerIsLead && (!callerProject || !s.project || callerProject === s.project);
+    const targetProject = s.project?.trim() || null;
+    const isProjectLead = Boolean(callerIsLead && targetProject && callerProject === targetProject);
     if (isSelf || isProjectLead) continue;
     // Documented scope: only live seats with a recorded folder (cb iam from inside the worktree) are checked;
     // count those without one so cb worktree remove can report how many were not checked.

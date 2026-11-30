@@ -124,9 +124,11 @@ flowchart LR
   only the web UI is compiled.
 - pnpm 10 (the Dockerfile builds with `pnpm@10.33.0`).
 - PostgreSQL 16 (`deploy/compose.yml` runs `postgres:16`). On Windows, `pnpm run setup` creates a private cluster in
-  `.pgdata/` with the binaries from `C:/Program Files/PostgreSQL/16/bin` (override with `CB_PG_BIN`). On macOS or
+  `.pgdata/` with the binaries from `C:/Program Files/PostgreSQL/16/bin` (override with `CB_PG_BIN`); it takes a
+  sign-in only with the password it keeps in `.pgdata/cb-password`, which `cb`, the server and the tests read by
+  themselves ([maintain.md](docs/ops/maintain.md#the-password-of-the-pcs-clusters-4946)). On macOS or
   Linux, run your own Postgres 16 (for example the Docker image) on `127.0.0.1:5434`, with a `cb` user that has trust
-  access and may create databases, or point `CB_DATABASE_URL` at one.
+  access and may create databases (or put a password in the URL or `PGPASSWORD`), or point `CB_DATABASE_URL` at one.
 - Optional: `herdr` for squads, Docker for the server deployment, `gh` for the GitHub watch.
 
 ### Install and set up

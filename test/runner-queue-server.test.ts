@@ -2,7 +2,7 @@
 // event a job change sends. In the style of test/server.test.ts and test/settings.test.ts.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts'; // sets CB_DATABASE_URL before the server's db client loads
 
 const { app, fanQueue } = await import('../server/main.ts');

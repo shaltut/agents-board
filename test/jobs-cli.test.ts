@@ -2,7 +2,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { TEST_URL } from './helpers.ts';
 import { freshDb, runCb, runCbAsync } from './cb-run.ts';
 import { recipesNone, splitRunArgs } from '../cli/jobs.ts';

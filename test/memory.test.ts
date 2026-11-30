@@ -1,7 +1,7 @@
 // Shared memory (#167): who makes an entry live, what reaches sessions, and what never goes in.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { TEST_URL } from './helpers.ts';
 import { freshDb, runCb as cb } from './cb-run.ts';
 
@@ -582,7 +582,7 @@ test('memory push: a supersede is one line naming the replacement; a retire carr
   assert.deepEqual(i.memory.map((x: any) => [x.action, x.memory, x.actor]), [
     ['supersede', old.id, 'W1@pc'], ['confirm', prop.id, 'ahmed'], ['retire', nf.id, 'W3@pc']]);
   const [sup, conf, ret] = i.memory;
-  assert.deepEqual([sup.by, sup.by_title], [nf.id, 'New team fact'], 'the line names the replacement');
+  assert.deepEqual([sup.by, sup.by_title], [nf.id, null], 'name the replacement ID but never its now-retired title');
   assert.equal(Number(conf.replaces), rule.id);
   assert.equal(ret.why, 'the suites are fixed');
 });
@@ -637,6 +637,20 @@ test('memory: --propose holds a session fact or gotcha for Ahmed instead of maki
   assert.equal((await mem(web, f.id)).status, 'active', 'Ahmed confirms it like any proposal');
   const out = cb(['mem', 'add', 'demo', 'VAL DB session time zone is UTC', '-k', 'fact', '--propose']);
   assert.match(out.out, /proposed/);
+});
+
+test('#5068: cb mem list refuses extra positional projects, including with list flags and JSON', async () => {
+  const web = await db();
+  await web`select cb.ensure_project('demo'), cb.ensure_project('other')`;
+  await add(web, { title: 'Receipt scans use 300 dpi', kind: 'fact' });
+  for (const extra of [['other'], ['other', 'third']]) {
+    for (const flags of [[], ['--json'], ['--all', '--unused', '-k', 'fact', '--json']]) {
+      const r = cb(['mem', 'list', 'demo', ...extra, ...flags]);
+      assert.equal(r.code, 1, `extra projects must fail: ${r.out}`);
+      assert.equal(r.out, '', 'no misleading list or JSON result');
+      assert.match(r.err, /give the project once: cb mem list <project>, or cb mem list --project <project>/);
+    }
+  }
 });
 
 test('cb mem add and list accept --project (and list refuses two projects) (#660)', async () => {
