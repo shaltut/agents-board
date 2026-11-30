@@ -2431,6 +2431,9 @@ function pipeWords(rest) {
       words.push({ text: w, quoted: false });
     }
     i = PIPE_TOKEN.lastIndex;
+    // a token ends at a blank or the end: a quote glued to text before or after it (a'b c', 'b c'a, -Value:'x') is one word in
+    // PowerShell, which this split would cut in two, so the stage is not in the plain shape
+    if (i < text.length && !/\s/.test(text[i])) return null;
   }
   return words;
 }

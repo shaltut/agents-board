@@ -67,19 +67,33 @@ test('#5124: a writing cmdlet fed a fenced path through the pipe is refused; rea
   }
 });
 
+// How the time grows, not a wall-clock total a busy machine can pass or miss (#5227): each long command is judged at k and at 2k
+// times its size, the best of up to three runs each; linear work grows by about 2, and anything over 3.2 on a run of 300 ms or more
+// is not linear
 test('#5124: a long pipeline is judged in linear time', () => {
-  const started = Date.now();
-  ask('gi .claude/settings.json' + ' | Select-Object'.repeat(20000));
-  ask('gi README.md' + ' | rm'.repeat(20000));
-  ask('ls ' + 'a|'.repeat(50000) + 'rm');
-  ask('gi .claude/settings.json | % { ' + '$n = 1; '.repeat(30000) + '}');
-  ask('gi .claude/settings.json | ' + 'Set-Content -Value '.repeat(5000) + '-Path x');
-  ask('gi README.md | & (gcm ' + 'a'.repeat(100000) + ')');
-  ask('gi .claude/settings.json | Set-Content -Value ' + "'a b' ".repeat(30000) + 'x');
-  ask('gi .claude/settings.json | Set-Content -Value ' + '('.repeat(100000));
-  ask('gi .claude/settings.json | Set-Content -Value ' + "'".repeat(100001));
-  ask('gi .claude/settings.json | % { ' + '{ ( '.repeat(30000) + 'x');
-  ask('gi .claude/settings.json |' + ' '.repeat(200000) + 'x');
-  ask('gi .claude/settings.json | ' + '( '.repeat(50000) + 'x');
-  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+  const F = '.claude/settings.json';
+  const cases: [string, (k: number) => string][] = [
+    ['select-object stages', (k) => `gi ${F}` + ' | Select-Object'.repeat(10000 * k)], ['rm stages', (k) => 'gi README.md' + ' | rm'.repeat(10000 * k)],
+    ['short stages', (k) => 'ls ' + 'a|'.repeat(25000 * k) + 'rm'], ['blocks with statements', (k) => `gi ${F} | % { ` + '$n = 1; '.repeat(15000 * k) + '}'],
+    ['repeated options', (k) => `gi ${F} | ` + 'Set-Content -Value '.repeat(2500 * k) + '-Path x'], ['one long call', (k) => 'gi README.md | & (gcm ' + 'a'.repeat(50000 * k) + ')'],
+    ['quoted words', (k) => `gi ${F} | Set-Content -Value ` + "'a b' ".repeat(15000 * k) + 'x'], ['open parentheses', (k) => `gi ${F} | Set-Content -Value ` + '('.repeat(50000 * k)],
+    ['open quotes', (k) => `gi ${F} | Set-Content -Value ` + "'".repeat(50001 * k)], ['nested openers', (k) => `gi ${F} | % { ` + '{ ( '.repeat(15000 * k) + 'x'],
+    ['blanks', (k) => `gi ${F} |` + ' '.repeat(100000 * k) + 'x'], ['parentheses and blanks', (k) => `gi ${F} | ` + '( '.repeat(25000 * k) + 'x'],
+    ['glued quotes', (k) => `gi ${F} | Set-Content -Value ` + "a'b c' ".repeat(15000 * k) + 'x'],
+  ];
+  const time = (command: string) => {
+    const from = performance.now();
+    ask(command);
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
 });
