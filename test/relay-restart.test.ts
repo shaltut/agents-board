@@ -68,9 +68,13 @@ for (const api of [false, true]) test(api
       assert.ok(await seen() < id, 'blocked mark has not committed yet');
       assert.equal(calls().length, 1);
       assert.equal(existsSync(relaunched), false, 'no replacement while its mark is unfinished');
+      await wait(23_000); // another bounded drain overruns on the same check: its reason is logged only once
+      assert.equal((log().match(/restart deferred/g) ?? []).length, 1, 'one reason-only deferral line per pending restart');
+      assert.doesNotMatch(log(), /Synthetic restart line|can you act/);
+      assert.equal(seatLockHolder(lock), first.pid, 'the deferred restart still owns a fresh lock');
       pendingMark.release();
     }
-    assert.ok(await until(() => existsSync(relaunched), 25_000), log());
+    assert.ok(await until(() => existsSync(relaunched), pendingMark ? 5000 : 25_000), log());
     assert.ok(await until(() => first.exitCode !== null), 'old relay exited after requesting its replacement');
     const markedBeforeReplacement = await seen();
     const second = start('0');
