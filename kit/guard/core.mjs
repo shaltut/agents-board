@@ -2125,15 +2125,16 @@ const OPEN_READ = /^[ \t]*(?:\$\w+[ \t]*=[ \t]*)?\[(?:System\.)?IO\.File\]::Open
 //   PowerShell expression or before .Invoke, given to ForEach-Object after a pipe or to ForEach( and Methods[, a
 //   property set, and Open taken as the method or given a number or a writing mode
 // - on one that takes a file object for the path (TAKES_OBJECT, through any number of pipes) also: the name after any
-//   dot, as a whole string or ForEach-Object's argument, and any Open but one of read-only names
-// - Replace and Create, which strings have too, there only as a file object's member (ownedBy)
+//   dot, as a whole string or ForEach-Object's argument, and any Open but one of read-only names. Replace and Create,
+//   which strings have too, count there unless what stands before the dot is plainly a string (plainStrings)
 const TAKES_OBJECT = /(?<![\w.-])(?:get-item|get-childitem)(?![\w.-])|(?<![\w.\\/-])(?:gi|gci|ls|dir)(?![\w.\\/-])|(?<![a-z])(?:file|directory)info(?![a-z])/i;
 const MEMBER_NAMES = 'delete|moveto|copyto|createtext|createsubdirectory|createassymboliclink|openwrite|appendtext|encrypt|decrypt|setaccesscontrol|setunixfilemode';
-const OBJECT_METHODS = '(?:' + MEMBER_NAMES + '|setvalue|set_[a-z]{1,40})';
+const OBJECT_METHODS = '(?:' + MEMBER_NAMES + '|replace|create|setvalue|set_[a-z]{1,40})';
 const OBJECT_PROPERTIES = '(?:isreadonly|attributes|unixfilemode|(?:creation|lastwrite|lastaccess)time(?:utc)?)';
 const CALLABLE = '(?:' + MEMBER_NAMES + '|set_' + OBJECT_PROPERTIES + ')';
 const QUOTE_MARK = String.raw`[\x22\x27‘-‟]`;
-const MEMBER_DOT = String.raw`\.\s*(?:\(\s*)?` + QUOTE_MARK + '?';
+// a member's dot, with the name bare, quoted, in brackets or in $( )
+const MEMBER_DOT = String.raw`\.\s*(?:\$?\(\s*)?` + QUOTE_MARK + '?';
 // what stands before a PowerShell member's dot: a bracket's end, a variable or a static member (a bare word does not,
 // so another language's m.delete(k) is not one)
 const EXPRESSION = String.raw`(?<=(?:[)\]}]|\$[\w:.]{0,64}|::\w{1,64})\??)`;
@@ -2174,27 +2175,22 @@ const OBJECT_MEMBER = new RegExp([
   QUOTE_MARK + OBJECT_PROPERTIES + QUOTE_MARK + String.raw`[^\r\n]{0,80}?\.\s*value\s*[-+]?=(?!=)`,
   OPEN_MEMBER + String.raw`\((?!\s*` + READ_LIST + ')',
 ].join('|'), 'gi');
-// Replace and Create by ForEach-Object, or the name held in a variable or compared with
-const PIPED_OWN = new RegExp([
-  String.raw`(?<![\w-])-m(?:e[a-z]{0,8})?[ \t:]\s*` + QUOTE_MARK + String.raw`?(?:replace|create)(?![\w-])`,
-  FOREACH_WORD + String.raw`(?:replace|create)(?![\w.\\/-])`,
-  String.raw`(?:\$\w{1,64}\s*=|(?<![\w-])-[ci]?(?:eq|like|match))\s*` + QUOTE_MARK + '(?:replace|create)' + QUOTE_MARK,
-].join('|'), 'gi');
-// Replace or Create as a member: of a (group), a $variable or $_, with an object's own members and an index between
-const OWN_MEMBER = new RegExp(String.raw`(?:\)|\$\{?(\w{1,64})\}?)(?:\s*\??\.\s*(?:psobject|methods|members|directory|parent|root)(?![\w-])){0,6}(?:\s*\??\[[^\[\]\r\n]{0,40}\]){0,4}\s*\??`
-  + String.raw`(?:\.\s*(?:(?:\(\s*)?` + QUOTE_MARK + String.raw`?|(?:foreach|item|match)\s*\(\s*` + QUOTE_MARK + String.raw`)|\[\s*` + QUOTE_MARK + String.raw`)(?:replace|create)(?![\w-])`, 'gi');
-// what gives a file object, where an expression starts or after a pipe
-const SOURCE = String.raw`(?:(?:[\w.]{0,80}\\)?(?:get-item|get-childitem|gi|gci|ls|dir)(?![\w.\\/-])|\[(?:(?:system\.)?io\.)?(?:file|directory)info|new-object\s+[^)|;\r\n]{0,60}?(?:file|directory)info)`;
-const SOURCE_HEAD = new RegExp(String.raw`^[\s@({&.\x22\x27]{0,40}(?:\$\w{1,64}\s*=\s*[\s@(&]{0,10})?` + SOURCE, 'i');
-const SOURCE_PIPED = new RegExp(String.raw`\|\s*(?:[({&.\x22\x27]{1,8}\s*)?` + SOURCE, 'gi');
-// what stands before a bracket that hands on a file object: [IO.FileInfo]::new( and a collection's .Where( or .Item(
-const HANDS_ON = /(?:(?:file|directory)info\]\s*::\s*new|\.\s*(?:where|item|get|getvalue))\s*$/i;
-// a variable given its object another way (-OutVariable, Set-Variable, $a, $b =): any variable may then hold it
-const NAMES_VARIABLE = /(?<![\w-])(?:-ov|-outv[a-z]{0,10}|set-variable|new-variable|sv|nv)(?![\w-])|\$\w{1,64}[ \t]*,[ \t]*\$\w{1,64}[ \t]*=/i;
-// an expression that ends by telling a text of the object
-const TELLS_TEXT = /(?:(?<=(?:[)\]]|\$)[\w.]{0,64})\.\s*(?:name|fullname|basename|extension|directoryname|length)(?:\s*\})?|(?:%|(?<![\w-])foreach(?:-object)?|(?<![\w-])-exp[a-z]{0,12})\s+(?:-membername\s+)?[\x22\x27]?(?:name|fullname|basename|extension|directoryname|length)[\x22\x27]?)\s*$/i;
-const ASSIGNS = /\[(?:(?:system\.)?io\.)?(?:file|directory)info(?:\[\])?\]\s*\$(\w{1,64})|(?:\$\{?(\w{1,64})\}?\s*=(?!=)|\$(\w{1,64})\s+in(?![\w-]))/gi;
-const SAME_AS = /^\s*\$\{?(\w{1,64})\}?\s*(?:\[[^\]]{0,40}\]\s*)?$/;
+// what is plainly a string: the members of an object that return text
+const TEXT_NAME = '(?:name|fullname|basename|extension|directoryname)';
+const TEXT_CALL = String.raw`(?:tostring|readtoend)\s*\(\s*\)`;
+const TEXT_BEFORE = new RegExp(String.raw`\.\s*(?:` + TEXT_NAME + '|' + TEXT_CALL + ')$', 'i');
+// a quoted literal, not a quoted member name (.'Directory')
+const LITERAL_BEFORE = /(?:^|[^.\w\x22\x27\s])\s*(?:\x27[^\x27\r\n]*\x27|\x22[^\x22$\x60\r\n]*\x22)$/;
+const TEXT_GROUP = new RegExp([
+  // a literal, or Get-Content's output
+  String.raw`^(?:\x27[^\x27]*\x27|\x22[^\x22$\x60]*\x22)$`,
+  String.raw`^(?:get-content|gc|cat|type)(?![\w-])[^|;&{}\r\n]*$`,
+  // a pipeline that ends by telling a text of each object
+  String.raw`\|\s*(?:(?:%|foreach(?:-object)?)(?:\s+(?:-membername\s+)?[\x22\x27]?` + TEXT_NAME + String.raw`[\x22\x27]?|\s*\{\s*\$(?:_|psitem)\.`
+    + TEXT_NAME + String.raw`\s*\})|select(?:-object)?\s+(?:[^|{}\r\n]{0,100}\s)?-exp[a-z]{0,12}\s+[\x22\x27]?` + TEXT_NAME + String.raw`[\x22\x27]?)$`,
+  // a (group) or a variable whose member chain ends in one of those members
+  String.raw`^(?:\((?:[^()]|\([^()]*\))*\)|\$[\w:]+)(?:\s*\.\s*\w+(?:\(\s*\))?){0,8}\s*\.\s*(?:` + TEXT_NAME + '|' + TEXT_CALL + ')$',
+].join('|'), 'i');
 const openings = (text) => {
   const open = [], at = new Map();
   for (let i = 0; i < text.length; i++) {
@@ -2203,34 +2199,28 @@ const openings = (text) => {
   }
   return at;
 };
-// does this OWN_MEMBER match belong to a file object: $_, a variable assigned from one, or a (group) that gives one? A
-// bracket with no partner counts (fail closed)
-function ownedBy(text) {
-  const piped = [...text.matchAll(SOURCE_PIPED)].map((m) => m.index);
-  const pipedIn = (from, to) => {
-    let low = 0, high = piped.length;
-    while (low < high) { const mid = (low + high) >> 1; if (piped[mid] < from) low = mid + 1; else high = mid; }
-    return low < piped.length && piped[low] < to;
-  };
-  const vars = new Set(['_', 'psitem']);
-  for (const m of text.matchAll(ASSIGNS)) {
-    if (m[1]) { vars.add(m[1].toLowerCase()); continue; }
-    const value = text.slice(m.index + m[0].length, m.index + m[0].length + 300).split(/[;\r\n]/)[0];
-    const same = SAME_AS.exec(value);
-    const gives = (SOURCE_HEAD.test(value) || value.search(SOURCE_PIPED) >= 0) && !TELLS_TEXT.test(value);
-    if (gives || (same && vars.has(same[1].toLowerCase()))) vars.add((m[2] ?? m[3]).toLowerCase());
-  }
-  const group = (pairs, close) => {
-    const from = pairs.get(close);
-    if (from === undefined || HANDS_ON.test(text.slice(Math.max(0, from - 80), from))) return true;
-    return (SOURCE_HEAD.test(text.slice(from + 1, Math.min(from + 201, close))) || pipedIn(from, close))
-      && !TELLS_TEXT.test(text.slice(Math.max(from + 1, close - 80), close));
-  };
+// is what stands before the member's dot at this place plainly a string: a quoted literal, a member that returns text,
+// or a (group) that gives one? Anything else may be the file object (fail closed)
+function plainStrings(text) {
   // (brackets are paired as written, and again with whole strings blanked, as one may stand inside a string)
   const masked = text.replace(WHOLE_STRING, (s) => '_'.repeat(s.length));
-  const written = openings(text), blanked = openings(masked), anyVariable = NAMES_VARIABLE.test(text);
-  return (m) => (m[1] !== undefined ? anyVariable || vars.has(m[1].toLowerCase())
-    : group(written, m.index) || (masked[m.index] === ')' && group(blanked, m.index)));
+  const written = openings(text), blanked = openings(masked);
+  const group = (pairs, close) => {
+    const from = pairs.get(close);
+    if (from === undefined || close - from > 600) return false;
+    // (not the brackets of a call, .Item('x'), or of a member's name, .('Directory'))
+    return !/[\w\])}]$|\.\s*\$?$/.test(text.slice(Math.max(0, from - 80), from)) && TEXT_GROUP.test(text.slice(from + 1, close).trim());
+  };
+  return (dot) => {
+    const from = Math.max(0, dot - 600);
+    let before = text.slice(from, dot).trimEnd();
+    if (before.endsWith('?')) before = before.slice(0, -1).trimEnd();
+    if (TEXT_BEFORE.test(before)) return true;
+    const end = from + before.length - 1;
+    if (text[end] === ')') return group(written, end) && (masked[end] !== ')' || group(blanked, end));
+    // (a slice that starts further in may have cut off the dot before the quote)
+    return LITERAL_BEFORE.test(from ? `.${before}` : before);
+  };
 }
 // PowerShell reads blanks, line ends and comments between a member's dot and its name
 const DOT_GAP = /\.(?:\s+|#(?:(?!\.\s*#)[^\r\n])*[\r\n])+/g;
@@ -2244,7 +2234,11 @@ function writesMember(text, object) {
       for (const m of view.matchAll(re)) if (!(reads(m.index) && reads(m.index + m[0].length - 1)) && counts(m)) return true;
       return false;
     };
-    return hits(ANY_MEMBER) || (object && (hits(OBJECT_MEMBER) || hits(PIPED_OWN) || hits(OWN_MEMBER, ownedBy(view))));
+    if (hits(ANY_MEMBER)) return true;
+    if (!object) return false;
+    // Replace and Create after a dot count unless what stands before it is plainly a string
+    const string = plainStrings(view);
+    return hits(OBJECT_MEMBER, (m) => !(m[0][0] === '.' && /(?:replace|create)$/i.test(m[0]) && string(m.index)));
   });
 }
 // git is a reader only through a known read subcommand (review 68-I1: git diff, log, show, blame, grep and status naming a

@@ -1622,12 +1622,20 @@ test('a writer member counts over the whole command that names a protected file'
     // other ways the object reaches a variable or a bracket, and pwsh's ?.
     (f) => `gi ${f} -OutVariable f; $f.Replace('y',$null)`, (f) => `gi ${f} -ov f; $f.Replace('y',$null)`, (f) => `Set-Variable f (gi ${f}); $f.Replace('y',$null)`, (f) => `$a, $b = (gi ${f}), 1; $a.Replace('y',$null)`,
     (f) => `(gci ${f}).Where({$_})[0].Replace('y',$null)`, (f) => `(gci ${f}).Item(0).Replace('y',$null)`, (f) => `(gi ${f})?.Replace('y',$null)`, (f) => `$f = gi ${f}; $` + `{f}?.IsReadOnly = $true`,
+    // PR 300 fourth review: any receiver that is not plainly a string may be the file object, however it got there
+    (f) => `gi ${f} -pv f | % { $f.Replace('y',$null) }`, (f) => `gi ${f} -PipelineVariable f | % { $f.Create() }`, (f) => `gi ${f} | % { ($_).Create() }`, (f) => `(gi ${f}).psobject.BaseObject.Replace('y',$null)`,
+    (f) => `(gi ${f} | ? { $_.Length }).Replace('y',$null)`, (f) => `(gi ${f} | Where-Object { $_.Name }).Replace('y',$null)`, (f) => `$f = gi ${f}; $g = $f | select -First 1; $g.Replace('y',$null)`, (f) => `$f = gi ${f}; @($f).Replace('y',$null)`,
+    (f) => `$h = @{f = gi ${f}}; $h.f.Replace('y',$null)`, (f) => `gi ${f} | & { $input.Replace('y',$null) }`, (f) => `& { $args[0].Replace('y',$null) } (gi ${f})`, (f) => `(gi ${f}).$('Create')()`,
+    (f) => `$f = gi ${f}; $f.$('Replace').Invoke('y',$null)`, (f) => `(1, (gi ${f}))[1].Replace('y',$null)`, (f) => `(gi ${f}).'Directory'.Create()`, (f) => `(gi ${f}). 'Directory'.Create()`,
+    (f) => `(gi ${f}).('Directory').Create()`, (f) => `$c = gci ${f}; $c.Item('x').Replace('y',$null)`, (f) => `(gi ${f}).psobject.Properties['BaseObject'].Value.Replace('y',$null)`, (f) => `$x = @{'a' = gi ${f}}; $x.'a'.Replace('y',$null)`,
+    (f) => `($x = gi ${f} $y.Name).Replace('y',$null)`, (f) => `(Get-Content x | gi ${f}).Replace('y',$null)`, (f) => `$c = (gi ${f}).Name; $c.Replace('a','b')`, (f) => `$t = Get-Content (gi ${f}); $t.Replace('a','b')`,
   ];
   const reads: ((f: string) => string)[] = [
     // the review's false blocks: a string's Replace or Create is no file object's
     (f) => `ls -la ${f} && node -e "console.log('a'.replace('a','b'))"`, (f) => `gi ${f}; 'a-b'.Replace('-','_')`, (f) => `(gi ${f} | % FullName).Replace('\\','/')`,
-    (f) => `$c = (gi ${f}).Name; $c.Replace('a','b')`, (f) => `gi ${f}; $s = 'x'; $s.Replace('a','b')`, (f) => `ls ${f}; node -e "const m = Object.create(null)"`,
-    (f) => `(gci ${f} | Select-Object -ExpandProperty FullName).Replace('a','b')`, (f) => `((gi ${f}).Name).Replace('a','b')`, (f) => `$t = Get-Content (gi ${f}); $t.Replace('a','b')`,
+    (f) => `(gci ${f} | Select-Object -ExpandProperty FullName).Replace('a','b')`, (f) => `((gi ${f}).Name).Replace('a','b')`, (f) => `((gi ${f}).Directory.FullName).Replace('a','b')`,
+    (f) => `(gci ${f} | % { $_.Name }).Replace('a','b')`, (f) => `(gci ${f} | ForEach-Object -MemberName BaseName).Replace('a','b')`, (f) => `(gi ${f}).ToString().Replace('a','b')`,
+    (f) => `$f = gi ${f}; $f.Extension.Replace('a','b')`, (f) => `(Get-Content ${f} -Raw).Replace('a','b'); (gi ${f}).Length`, (f) => `gi ${f}; "a b".Replace(' ','_'); ('x-y').Replace('-','_')`,
     (f) => `cat ${f} && node -e "const s = 'a'; s.replace('a','b'); Object.create(null)"`,
     // read-only Open, and other languages' open
     (f) => `(gi ${f}).Open('Open','Read')`, (f) => `$f = gi ${f}; $f.Open('Open', 'Read')`, (f) => `$f = gi ${f}; $f.Open([IO.FileMode]::Open, [IO.FileAccess]::Read)`,
@@ -1635,7 +1643,7 @@ test('a writer member counts over the whole command that names a protected file'
     // ordinary commands that hold the words
     (f) => `pnpm test src/api.delete.test.ts && cat ${f}`, (f) => `cat ${f}; echo 'delete'`, (f) => `cat ${f}; echo "100% delete-safe"`, (f) => `git commit -m "remove the .Delete() call" && cat ${f}`,
     (f) => `jq '.permissions' ${f}`, (f) => `cat ${f}; cat docs/x.attributes`, (f) => `cat ${f} && node -e "const m = new Map(); m.delete('a'); db.open('x')"`,
-    (f) => `cat ${f} > /dev/null; echo $name.delete $` + `{name}.encrypt`, (f) => `(gi ${f}).Directory.Name.Replace('a','b')`, (f) => `$x = cat ${f}; $y.Open('Open','Read')`,
+    (f) => `cat ${f} > /dev/null; echo $name.delete $` + `{name}.encrypt`, (f) => `(gi ${f}).Directory.Name.Replace('a','b')`, (f) => `$x = cat ${f}; $y.Open('Open','Read')`, (f) => `cat ${f}; $s.Replace('a','b')`,
   ];
   for (const role of ['builder', 'lead']) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), targets.flatMap((f) => reads.map((w) => w(f))))(role), [], role);
   for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), [])(role), [], role);
