@@ -116,7 +116,7 @@ test('deliver, isAlive, readStatus, close, quota: herdr-backed like codex/agy; c
   const { calls, run } = recorder();
   const a = createPiAdapter(run);
   await a.deliver(seat({ herdr: 'macbook' }), 'hello pi');
-  assert.deepEqual(calls, [['macbook', ['agent', 'prompt', 'demo-b1-m', 'hello pi'], 15_000]]);
+  assert.deepEqual(calls, [['macbook', ['agent', 'prompt', 'demo-b1-m', 'hello pi', '--wait', '--until', 'working', '--until', 'blocked', '--timeout', '10000'], 15_000]]);
 
   const fail = recorder({ status: 1, stderr: 'agent_blocked' });
   await assert.rejects(createPiAdapter(fail.run).deliver(seat(), 'SECRET-BODY'), (e: Error) =>
@@ -141,6 +141,28 @@ test('deliver, isAlive, readStatus, close, quota: herdr-backed like codex/agy; c
 
   assert.equal(a.detectQuotaStop(seat(), null, 'out of credits'), null);
   assert.equal(a.atQuotaBanner('out of credits'), false);
+});
+
+test('#5158: Pi waits for activity; stalled or timed-out pastes are unconfirmed, never pasted twice', async () => {
+  const text = '[Agents Board]\nMessage from builder: ' + 'synthetic body '.repeat(1000) + '\nAct on this when needed.';
+  for (const routing of [null, 'macbook']) for (const reason of ['stalled', 'timeout'] as const) {
+    const calls: Call[] = [];
+    const run: Runner = (m, args, ms) => {
+      calls.push([m, args, ms]);
+      assert.equal(args[1], 'prompt', 'no Enter, re-paste or other live operation after uncertainty');
+      // Herdr without --wait reports only the write; --wait exposes the missing activity.
+      return args.includes('--wait') ? { status: 1, stderr: JSON.stringify({ error: { code: reason === 'stalled' ? 'agent_prompt_stalled' : 'timeout' } }) }
+        : { status: 0 };
+    };
+    const result = await createPiAdapter(run).deliver(seat({ herdr: routing }), text);
+    assert.deepEqual(result, { unconfirmed: reason });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], routing);
+    assert.equal(calls[0][1][3], text, 'multi-line/long board text stays intact');
+  }
+  const timed = recorder({ status: null, error: Object.assign(new Error('spawn timed out'), { code: 'ETIMEDOUT' }) });
+  assert.deepEqual(await createPiAdapter(timed.run).deliver(seat(), text), { unconfirmed: 'timeout' });
+  assert.equal(timed.calls.length, 1);
 });
 
 test('relay-seat: pi is HERDR_NAMED so a nameless pi relay reads dead and herdrNameForPane matches kind pi', () => {

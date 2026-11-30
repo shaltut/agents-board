@@ -62,6 +62,13 @@ test('cb help <topic> and cb help <command> print the detailed page; -h on a com
   assert.match(cb(['help', 'project']).out, /cb iam orch@<machine> <slug>/);
 });
 
+test('#5158: tell help explains that live is relay status and a teammate line can wait two minutes', () => {
+  const page = cb(['help', 'tell']).out;
+  assert.match(page, /live .*relay is up.*teammate.*up to 2 minutes/);
+  assert.match(page, /not.*(?:confirm|acknowledg).*agent.*(?:turn|read)/i);
+  assert.doesNotMatch(page, /delivered within seconds/);
+});
+
 test('#5127: tick help shows PR-specific markers for intentional closes and partial merges', () => {
   const r = cb(['help', 'tick']);
   assert.equal(r.code, 0, r.err);
