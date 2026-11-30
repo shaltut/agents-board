@@ -3183,3 +3183,13 @@ test('#4823 review: unquoted here-string words, printed words, more shells, and 
     for (const command of reads) assert.deepEqual(evaluate({ tool: 'shell', command, role }), { allow: true }, `${role}: ${JSON.stringify(command)}`);
   }
 });
+
+// #5050: rd and rmdir are PowerShell names for Remove-Item, so they remove an Env: item too
+test('rd and rmdir on the Env: drive are judged as removing a seat variable', () => {
+  const refused = ['rd Env:CB_ROLE', 'rmdir env:CB_ROLE', 'rd env:CB_AGENT; codex exec x', 'rmdir Env:\\CB_ROLE', 'RD ENV:CB_ROLE', 'rd -Path Env:CB_ROLE', 'rd env:CB_*', 'rd/s Env:CB_ROLE', 'Get-Item x; rd -Force env:CB_AGENT'];
+  const allowed = ['rd Env:OTHER_VAR', 'rmdir /tmp/x; echo $CB_ROLE', 'rd /s /q build', 'mkdir -p out && rmdir out'];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});

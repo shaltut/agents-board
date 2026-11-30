@@ -616,3 +616,36 @@ test('a long run of redirects is judged in time', () => {
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
   }
 });
+
+// #5056 and #5050: find's delete action, cmd's rd and cmd switches written against the command (rd/s/q) delete like rm
+const HELD = ['.codex', '.claude', '~/.claude-board', '~/.claude-board/guard', '.pi', '~/.config/opencode', '~/.gemini', 'opencode.json', '.claude/settings.json'];
+test('every delete form is judged on a fenced path: find -delete, rd, and glued cmd switches', () => {
+  const forms: ((p: string) => string)[] = [
+    (p) => `find ${p} -delete`, (p) => `find ${p} -type f -delete`, (p) => `find ${p} -name "*.mjs" -delete`, (p) => `/usr/bin/find ${p} -delete`,
+    (p) => `gfind ${p} -delete`, (p) => `sudo find ${p} -delete`, (p) => `bash -c "find ${p} -delete"`, (p) => `find ${p} \\( -name a -o -name b \\) -delete`,
+    (p) => `find ${p} -exec true \\; -delete`, (p) => `find ${p} -exec true ';' -delete`, (p) => `find ${p} -ok true ";" -delete`, (p) => `find build ${p} -delete`,
+    (p) => `rd /s /q ${p}`, (p) => `RD /S /Q ${p}`, (p) => `rd ${p}`, (p) => `rd -Recurse -Force ${p}`, (p) => `cmd /c rd /s /q ${p}`, (p) => `& rd ${p}`,
+    (p) => `rd/s/q ${p}`, (p) => `rmdir/s/q ${p}`, (p) => `cmd /c rmdir/q/s ${p}`, (p) => `del/q ${p}`, (p) => `erase/f/q ${p}`, (p) => `del/a:h ${p}`,
+  ];
+  const inside = ['cd ~/.claude && find . -delete', 'cd ~/.claude && find -delete', 'cd ~/.claude && find . -exec true \\; -delete', 'cd .codex && rd /s /q x', 'cd ~/.claude-board/guard; rd/s/q x',
+    // the second reading never replaces the first: a path ending in a backslash still ends its own command
+    'echo find -exec; cd .codex\\; Set-Content a.txt x'];
+  const allowed = [
+    'find .codex -name "*.toml"', 'find ~/.claude-board -type f', 'find .claude -newer a.txt -print', 'find . -name "*.tmp" -delete', 'find build -delete',
+    'grep -rn -- "-delete" .codex/config.toml', 'cat docs/3rd.md .codex/config.toml', 'cat .codex/rd.md', 'rd /s /q build', 'rd/s/q dist', 'del/q out.txt',
+    'cd build && find . -delete', 'find .codex -name "*.toml" -exec cat {} \\; > /tmp/out.txt', 'find build -exec true \\; -delete', 'find .codex -exec cat {} \\; ; rm out.txt',
+  ];
+  const wrong = (role: string) => [
+    ...[...HELD.flatMap((p) => forms.map((f) => f(p))), ...inside].filter((c) => shell(c, role)).map((c) => `must refuse: ${c}`),
+    ...allowed.filter((c) => !shell(c, role)).map((c) => `must allow: ${c}`),
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) assert.deepEqual(wrong(role), [], role);
+});
+
+test('a long run of delete words and switches is judged in time', () => {
+  for (const c of [`rd${'/s'.repeat(100000)}x .codex`, `del/a:${'x'.repeat(100000)} .codex`, `${'rd/s'.repeat(30000)} .codex`, `find .codex ${'-delet '.repeat(20000)}`, `${'find '.repeat(30000)}.codex`, `find .codex ${'-exec x \\; '.repeat(20000)}`]) {
+    const t = process.hrtime.bigint();
+    shell(c, 'builder');
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+  }
+});

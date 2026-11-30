@@ -1742,7 +1742,7 @@ const REDIRECT_TARGET = /(?<![-\d&])\d*>>?[ \t]*["']?(\S*)/g;
 // #5014: to a shell x->file and x-2>file are a word and a redirect; REDIRECT_TARGET leaves them for the arrows in text
 const ARROW_TARGET = /-\d*>>?[ \t]*["']?(\S*)/g;
 const NULL_DEVICE = /^(?:\/dev\/null|\$null|nul)(?![\w/.\\-])/i;
-const FENCE_WORDS = ['tee', 'cp', 'mv', 'rm', 'rmdir', 'ln', 'install', 'rsync', 'dd', 'truncate', 'touch', 'chmod', 'chown',
+const FENCE_WORDS = ['tee', 'cp', 'mv', 'rm', 'rmdir', 'rd', 'ln', 'install', 'rsync', 'dd', 'truncate', 'touch', 'chmod', 'chown',
   'curl', 'wget', 'sponge', 'patch', 'tar', 'unzip', '7z', 'set-content', 'sc', 'add-content', 'ac', 'out-file',
   'new-item', 'ni', 'remove-item', 'ri', 'del', 'erase', 'copy-item', 'cpi', 'copy', 'move-item', 'mi', 'move',
   'rename-item', 'rni', 'ren', 'clear-content', 'clc', 'mklink', 'robocopy', 'xcopy', 'icacls', 'takeown', 'attrib',
@@ -2018,7 +2018,11 @@ function cutsGitCall(seg) {
   return hit;
 }
 const FORMAT_WRITE =/(?<![\w.\\/-])(?:prettier|eslint|biome|dprint|oxlint)(?![\w.\\/-])[^;&|]*[ \t](?:--write|-w|--fix|--apply)(?![\w-])/i;
-const writes = (seg, printed) => FENCE_WRITER.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg));
+const writes = (seg, printed) => FENCE_WRITER.test(seg) || FIND_DELETE.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg));
+// #5056: find's own delete action, after find in the same segment (gfind is GNU find's name on a Mac)
+const FIND_DELETE = thenLater(SEGMENTS, String.raw`(?<![\w.-])g?find(?:\.exe)?(?![\w.-])`, String.raw`(?<![\w-])-delete(?![\w-])`);
+// #5050: cmd takes its switches written against the command (rd/s/q), which the writer words' end does not allow
+const CMD_SWITCHED = /(?<![\w.\\/-])(?:rd|rmdir|del|erase)(?:\/[a-z](?::[\w-]*)?)+(?![\w.\\/-])/i;
 // an interpreter writes only when its code says so (review I3: node x.mjs ~/.claude/settings.json is a read)
 const INTERPRETER = /(?<![\w.\\/-])(?:python3?|py|node|deno|bun|ruby|perl|awk|gawk|sh|bash|zsh|pwsh|powershell)(?![\w.\\/-])/i;
 const WRITE_CALL = /write|append|unlink|rename|copy|move|remove|delete|rmdir|rmsync|truncate|chmod|replace|dump|mkdir|\bopen\s*\([^),]{0,300},\s*["'][wax+]|-i\b|--in-place/i;
@@ -2121,10 +2125,10 @@ function assignsThrough(raw) {
 }
 // a command or call that removes or sets the variable named after it in the same segment (a word before : is a drive:
 // Get-Item Env:CB_ROLE reads)
-const SEAT_VAR_REMOVER = /(?<![\w.$:\\/-])(?:unset|unsetenv|putenv|setenv|setx|delete|del|env|set|reg(?:\.exe)?|(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|ri|rm|erase|cli|si|ni|rni|ren|mi|mv)(?![\w:-])|\.(?:pop|remove)\b|SetEnvironmentVariable|(?<![\w.$:\\/-])(?:export|declare|typeset|local|readonly)[ \t]+(?:[-+]\w+[ \t]+)*?(?:\+\w*x|-\w*n)(?!\w)/i;
+const SEAT_VAR_REMOVER = /(?<![\w.$:\\/-])(?:unset|unsetenv|putenv|setenv|setx|delete|del|env|set|reg(?:\.exe)?|(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|ri|rm|rd|rmdir|erase|cli|si|ni|rni|ren|mi|mv)(?![\w:-])|\.(?:pop|remove)\b|SetEnvironmentVariable|(?<![\w.$:\\/-])(?:export|declare|typeset|local|readonly)[ \t]+(?:[-+]\w+[ \t]+)*?(?:\+\w*x|-\w*n)(?!\w)/i;
 const HIDDEN_NAME = /[$`*?[{(%"']/;
 const UNSET = /(?<![\w.$:\\/-])(?:unset|unsetenv)(?![\w-])/i;
-const ENV_DRIVE_WRITER = /(?<![\w.$:\\/-])(?:(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|ri|rm|del|erase|cli|si|ni|rni|ren|mi|mv)(?![\w-])/i;
+const ENV_DRIVE_WRITER = /(?<![\w.$:\\/-])(?:(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|ri|rm|rd|rmdir|del|erase|cli|si|ni|rni|ren|mi|mv)(?![\w-])/i;
 const ENV_DRIVE = /(?<![\w$])env:[\\/]*([^\s;&|)]*)/gi;
 // #4669 [7]: a quoted name is read only when the argument ends there ("CB_"+"ROLE" is not the name CB_)
 const SET_ENV_CALL = /SetEnvironmentVariable[ \t]*\([ \t]*(?:(['"])([A-Za-z_]\w*)\1(?=[ \t]*[,)]))?/gi;
@@ -3040,7 +3044,15 @@ const NOCLOBBER = /(&?>>?&?)[|!]/g;
 // #4631: >&word sends both streams to the file word, unless word is an fd number or - (>&1, >&-: a duplication). Read
 // as > before the split, or its & cut the target off into a segment of its own
 const BOTH_TO = />&(?![ \t]*[\d-])/g;
-const fenceWrite = rawAndJoined(fenceWriteOne);
+// #5056: find's -exec ends in \; (or a quoted ;) and the same find goes on, to a -delete say. That reading is judged as
+// well as the plain one, never instead of it, so a real end of command (a PowerShell path ending in \) still counts
+const FIND_EXEC = /(?<![\w-])-(?:exec|execdir|ok|okdir)(?![\w-])/i;
+const FIND_ENDS = /(?<!\\)\\;|';'|";"/g;
+const fenceReadings = (t) => {
+  const whole = FIND_EXEC.test(t) ? t.replace(FIND_ENDS, ' ') : t;
+  return fenceWriteOne(t) ?? (whole === t ? null : fenceWriteOne(whole));
+};
+const fenceWrite = rawAndJoined(fenceReadings);
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)
