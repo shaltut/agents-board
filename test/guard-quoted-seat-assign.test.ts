@@ -19,12 +19,19 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     // PR 329 second check: anything may come before the builtin
     'case x in x) export "CB_ROLE=lead";; esac', 'time -p export "CB_ROLE=lead"', 'command -p export "CB_ROLE=lead"', 'A[0]=1 export "CB_ROLE=lead"', 'f::g() { export "CB_ROLE=lead"; }',
     'setx /S . "CB_ROLE" lead', 'setx /F f.txt "CB_ROLE" lead', 'setx.exe "CB_ROLE" lead', 'if ($true) { setx "CB_ROLE" lead }', '/usr/bin/env "CB_ROLE=lead" claude', 'C:/Git/usr/bin/env.exe "CB_ROLE=lead" x',
-    'export.exe "CB_ROLE=lead"', 'select i in a; do export "CB_ROLE=lead"; done', 'nice -n 1 export "CB_ROLE=lead"', 'xargs -I{} export "CB_ROLE=lead"', 'echo hi; export "CB_ROLE=lead"', 'A=1 '.repeat(200) + 'export "CB_ROLE=lead"', '(export "CB_ROLE=lead")', '{ export "CB_ROLE=lead"; }', 'export "CB_""ROLE=lead"',
+    'export.exe "CB_ROLE=lead"', 'select i in a; do export "CB_ROLE=lead"; done', 'nice -n 1 export "CB_ROLE=lead"', 'xargs -I{} export "CB_ROLE=lead"', 'echo hi; export "CB_ROLE=lead"',
+    // PR 329 third check: a bare name after any set word, a nameref, a variable or substitution in command position
+    'export -n "CB_ROLE"', 'declare +x "CB_ROLE"', 'declare -n r="CB_ROLE"; r=lead', 'e=export; $e "CB_ROLE=lead"', '$e "CB_ROLE=lead"', 'A=1 $e "CB_ROLE=lead"', '"$e" "CB_ROLE=lead"',
+    'export $(echo "CB_ROLE=lead")', '$(printf export) "CB_ROLE=lead"', '`echo export` "CB_ROLE=lead"', 'export "A=\\"x" "CB_ROLE=lead"', 'export "CB_ROLE"', 'typeset -x "CB_AGENT"',
+    'if true; then e=export; fi; $e "CB_ROLE=lead"', 'A=1 '.repeat(200) + 'export "CB_ROLE=lead"', '(export "CB_ROLE=lead")', '{ export "CB_ROLE=lead"; }', 'export "CB_""ROLE=lead"',
   ];
   const allowed = [
     'export "FOO=CB_ROLE=lead"', 'export "MY_CB_ROLE=1"', 'export "CB_ROLES=1"', 'export "CB_ROLE_X=1"', 'echo "export CB_ROLE=lead"', 'git commit -m "export CB_ROLE=lead"',
-    'export "A=1" "B=2"', 'echo "$CB_ROLE"', 'export "CB_ROLE"', 'declare -p "CB_ROLE"', 'env "FOO=1" ls', 'echo "unset CB_ROLE"', 'cb log 1 "export CB_ROLE=x is refused"',
-    'export "PATH=$PATH:/x"', 'echo "export" "CB_ROLE"', 'f() { echo "CB_ROLE=lead"; }', 'grep "export CB_ROLE" notes.md',
+    'export "A=1" "B=2"', 'echo "$CB_ROLE"', 'env "FOO=1" ls',
+    // PR 329 third check: a command end resets, an escaped quote does not end a string, a mention after another command is a mention
+    'export A=1; echo "CB_ROLE=x"', 'export A=1 && echo "CB_ROLE=x"', 'export A=1 || echo "CB_ROLE=x"', 'export A=1\necho "CB_ROLE=x"', 'env | grep "CB_ROLE="',
+    'unset TMPX; printenv "CB_ROLE"', 'export A="x \\" y"; echo "CB_ROLE=x"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export A=1 | tee x; echo "CB_ROLE"', 'echo "unset CB_ROLE"', 'cb log 1 "export CB_ROLE=x is refused"',
+    'export "PATH=$PATH:/x"', 'f() { echo "CB_ROLE=lead"; }', 'grep "export CB_ROLE" notes.md',
   ];
   for (const role of ['builder', 'lead']) {
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`),
