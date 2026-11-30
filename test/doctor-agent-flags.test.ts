@@ -41,6 +41,7 @@ test('launchFlags: the flags each adapter passes, from builder and read-only lau
   assert.ok(!codex.flags.some((f) => !f.startsWith('-')), 'values are not flags');
   assert.deepEqual(new Set(launchFlags('claude', ROOT, ROOT).flags), new Set(['--model', '--effort', '--permission-mode', '--settings', '--strict-mcp-config', '--mcp-config']));
   for (const f of ['--hostname', '--port', '-m', '--auto']) assert.ok(launchFlags('opencode', ROOT, ROOT).flags.includes(f), `opencode ${f}`);
+  assert.deepEqual(launchFlags('opencode2', ROOT, ROOT).flags, ['--server', '--session', '--auto']);
   for (const f of ['--dangerously-skip-permissions', '--settings', '--model', '--effort']) assert.ok(launchFlags('agy', ROOT, ROOT).flags.includes(f), `agy ${f}`);
 });
 
@@ -69,7 +70,7 @@ test('the report: help that cannot be read fails the check (PR 95 review F2); no
   assert.ok(r.lines.some((l) => /^agents: agy: launch flags not checked: timed out after 15 s\. Run `agy --help` by hand$/.test(l)), r.lines.join('\n'));
   const none = agentFlagsReport({ root: ROOT, probe: probe({}) });
   assert.equal(none.ok, true);
-  assert.equal(none.lines.length, 5);
+  assert.equal(none.lines.length, 6);
 });
 
 test('cb doctor: the agent check runs only when given a probe, and a missing flag counts as a failed check', () => {

@@ -12,5 +12,20 @@ done
 builtin unset __cb_v
 case "$2" in
   opencode) OPENCODE_SERVER_PASSWORD="$(command node "$1/cli/agents/seat-prestart.ts" secret "$3" "$4" "$6")" && builtin export OPENCODE_SERVER_PASSWORD || builtin unset OPENCODE_SERVER_PASSWORD ;;
+  opencode2) builtin unset OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD ;;
 esac
-command node "$1/cli/agents/seat-prestart.ts" check "$2" "$3" "$4" "$5"
+if command node "$1/cli/agents/seat-prestart.ts" check "$2" "$3" "$4" "$5"; then
+  case "$2" in
+    opencode2)
+      case "$1" in
+        [A-Za-z]:/*) __cb_bin="/${1%%:*}${1#?:}/kit/seat/opencode2-bin" ;;
+        *) __cb_bin="$1/kit/seat/opencode2-bin" ;;
+      esac
+      PATH="$__cb_bin:$PATH"
+      CB_OPENCODE_MACHINE="$3"
+      CB_OPENCODE_PANE="$4"
+      builtin export PATH CB_OPENCODE_MACHINE CB_OPENCODE_PANE
+      builtin unset __cb_bin
+      ;;
+  esac
+fi
