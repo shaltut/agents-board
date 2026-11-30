@@ -465,7 +465,7 @@ const DOWNLOAD_TO_IEX = { test: (text) => text.split(/[;&\n]/).some((seg) => {
 // \brm[ \t]+(?:--?[a-z-]+[ \t]+)*(?:-[a-z]*r[a-z]*|--recursive)(?:[ \t]+--?[a-z-]+)*[ \t]+ then the target, read --a two
 // ways (rm --a --a ...: 2^n) and retried every rm inside an option run (-rm -rm ...: count x length). Here each run is
 // read once: an rm start inside it (-rm) ends at the same word with a subset of its flags, so it cannot match either.
-const RM_RUN = /\brm(?:\.(?:exe|com))?[ \t]+((?:-[a-z-]+[ \t]+)*)/gi; // #5120: rm.exe is rm
+const RM_RUN = /\brm(?:\.(?:exe|com|bat|cmd))?[ \t]+((?:-[a-z-]+[ \t]+)*)/gi; // #5120: rm.exe is rm
 const RECURSIVE_WORD = /^(?:-[a-z]*r[a-z]*|--recursive)$/i;
 const ROOT_TARGET = /["']?(?:\/\*?|~(?:\/\.?\*)?\/?)(?=["'\s;&|)]|$)/iy;
 const RM_ROOT = { test: (text) => {
@@ -494,7 +494,7 @@ const FIND_DELETE_WORD = /(?<![\w-])-delete(?![\w-])/i;
 // name: a path may name anything. A remover's name that a / or \ follows is a folder or a sed script
 const FIND_ROOT_EXEC = /^-(?:exec|execdir|ok|okdir)$/i;
 const FIND_READER = /^(?:grep|egrep|fgrep|rg|echo|printf|ls|cat|head|tail|wc|file|stat)$/i;
-const REMOVER_WORD = /(?<![\w.-])(?:rm|rmdir|unlink|shred|srm|rimraf|remove-item)(?:\.exe)?(?![\w.\\/-])/i;
+const REMOVER_WORD = /(?<![\w.-])(?:rm|rmdir|unlink|shred|srm|rimraf|remove-item)(?:\.(?:exe|com|bat|cmd))?(?![\w.\\/-])/i;
 // PowerShell's and cmd's other names for it count once what runs has started either shell; cmd takes its switches written
 // against them
 const WINDOWS_SHELL = /^(?:cmd|pwsh|powershell)(?:\.exe)?$/i;
@@ -563,7 +563,7 @@ const PATTERNS = [
   // PowerShell and cmd (#4002)
   ['cmd del/rd /s on a drive root', inOneSegment(String.raw`(?<![\w.-])(?:del|erase|rd|rmdir)(?![\w.-])`, SLASH_S, DRIVE_ARG)],
   ['recursive Remove-Item on a root, drive or home folder',
-    inOneSegment(String.raw`(?<![\w.-])(?:remove-item|ri|rd|rmdir|del|erase|rm)(?:\.(?:exe|com))?(?![\w.-])`, `(?:${RECURSE}|${SLASH_S})`, ROOT_ARG)],
+    inOneSegment(String.raw`(?<![\w.-])(?:remove-item|ri|rd|rmdir|del|erase|rm)(?:\.(?:exe|com|bat|cmd))?(?![\w.-])`, `(?:${RECURSE}|${SLASH_S})`, ROOT_ARG)],
   ['Stop-Computer', String.raw`(?<![\w-])stop-computer(?![\w-])`],
   ['Restart-Computer', String.raw`(?<![\w-])restart-computer(?![\w-])`],
   ['disk wipe (Format-Volume, Clear-Disk, Initialize-Disk, Remove-Partition)', String.raw`(?<![\w-])(?:format-volume|clear-disk|initialize-disk|remove-partition)(?![\w-])`],
@@ -583,7 +583,7 @@ export function check(command) {
 const KILL_BY_NAME = `kill by process name: it stops every process with that name on this machine, other sessions' too (node: the board runner, supervisor and relays). A lookup by name (Get-Process node, pgrep, ps | grep, Win32_Process) feeding a stop counts too. Stop only yours, by PID: note it when you start the process (Start-Process -PassThru, or $! in bash), or list them with their command lines and pick yours (Git Bash: powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='node.exe'\\" | Format-List ProcessId, CommandLine"; in Windows PowerShell the inner command alone; from pwsh wrap it in powershell -NoProfile { ... }; Mac: pgrep -fl node), then stop it in the next command: Stop-Process -Id <pid> (Git Bash: taskkill //PID <pid>; Mac: kill <pid>). Or by the port it listens on: netstat -ano | findstr :<port> (the PID ends the LISTENING line), or on the Mac kill $(lsof -t -iTCP:<port> -sTCP:LISTEN); a port Docker publishes belongs to Docker: stop the container instead`;
 // a command word as a name: no quotes, no path, lower case, no .exe (C:\Windows\System32\taskkill.exe is taskkill)
 // (a leading ! too: herdr agent prompt w1 "!pkill node" runs pkill in that session)
-const cmdName = (raw) => raw.replace(/["']/g, '').split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '').replace(/^!/, '');
+const cmdName = (raw) => raw.replace(/["']/g, '').split(/[\\/]/).pop().toLowerCase().replace(/\.(?:exe|com|bat|cmd)$/, '').replace(/^!/, '');
 const KILL_WORDS = new Set(['stop-process', 'spps', 'kill', 'taskkill', 'killall', 'pkill', 'remove-ciminstance', 'terminate',
   'get-process', 'gps', 'ps', 'pgrep', 'pidof', 'tasklist', 'win32_process', 'wmic', 'lsof']);
 const OTHER_TOOL = new Set(['docker', 'podman', 'nerdctl', 'kubectl', 'compose', 'pm2']); // docker ps, docker kill
@@ -1551,7 +1551,7 @@ const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail
 // a reader word (not $type, not part of a path), a dot-source (. ./.env), or an input redirect (< .env, $(<.env))
 // #5120: .exe is part of the name, and a program path (/usr/bin/cat, C:\Git\usr\bin\cat.exe) may stand before it; the path
 // is taken only from the start of a word, in one pass, so a long word of slashes stays linear
-const SECRET_READER = new RegExp(String.raw`(?:(?<![\w.$\\/-])|(?<=^|[\s;&|("'\x60])[^\s;&|"'()\x60]*[\\/])(?:${SECRET_READERS.join('|')})(?:\.(?:exe|com))?(?![\w.\\/-])|(?:^|[\s;&|(])\.(?=[ \t])|(?<![<\d])<(?![<(])`, 'i');
+const SECRET_READER = new RegExp(String.raw`(?:(?<![\w.$\\/-])|(?<=^|[\s;&|("'\x60])[^\s;&|"'()\x60]*[\\/])(?:${SECRET_READERS.join('|')})(?:\.(?:exe|com|bat|cmd))?(?![\w.\\/-])|(?:^|[\s;&|(])\.(?=[ \t])|(?<![<\d])<(?![<(])`, 'i');
 const TEMPLATE_COPY = /^\s*(?:cp|copy|copy-item|cpi)\s+(?:-\S+\s+)*["']?[^\s"']+\.(?:example|sample|template|dist)["']?\s+["']?[^\s"']+["']?\s*$/i;
 const EXCLUDE = /--exclude(?:-dir)?=\S*/gi;
 const dequote = (t) => t.replace(/""|''/g, '');
@@ -2067,7 +2067,7 @@ const ADDED_WORDS = [
 // Set-ItemProperty and Remove-ItemProperty, and split
 const PLAIN_WORDS = ['cli', 'link', 'mount', 'si', 'sp', 'rp', 'split'];
 // the name's end, an .exe or .cmd with it
-const PROGRAM_END = String.raw`(?:\.exe|\.cmd)?(?![\w.\\/-])`;
+const PROGRAM_END = String.raw`(?:\.exe|\.cmd|\.bat|\.com)?(?![\w.\\/-])`;
 // a program's name wherever it starts: on its own, behind any folder (/usr/bin/python3) or bash's backslash
 const program = (names) => String.raw`(?<![\w.-])(?:` + names + ')' + PROGRAM_END;
 // any listed word on its own, .exe and .cmd included
@@ -2613,7 +2613,7 @@ const FENCE_INTERPRETER = new RegExp(program(INTERPRETER_NAMES), 'i');
 const WRITE_CALL = /write|append|unlink|rename|copy|move|remove|delete|rmdir|rmsync|rmtree|\.rm\s*\(|truncate|chmod|replace|dump|mkdir|\bopen\s*\([^),]{0,300},\s*["'][wax+]|-i\b|--in-place/i;
 // #5081: linking and removing calls. (?<!is_) and (?!\?): is_symlink() and File.symlink? only ask
 const MORE_WRITE_CALL = /(?<!is_)symlink(?!\?)|hardlink_to|\blink(?:sync)?\s*\(|rmtree|\brm(?:sync)?\s*\(|\bcp(?:sync)?\s*\(/i;
-const IN_PLACE = thenLater(SEGMENTS, String.raw`(?<![\w.-])(?:sed|perl)(?:\.(?:exe|com))?(?![\w.-])`, String.raw`[ \t](?:-[a-z]*i|--in-place)`);
+const IN_PLACE = thenLater(SEGMENTS, String.raw`(?<![\w.-])(?:sed|perl)(?:\.(?:exe|com|bat|cmd))?(?![\w.-])`, String.raw`[ \t](?:-[a-z]*i|--in-place)`);
 // the guard's installer, not any project's install.mjs: the file named under a guard folder, or run from inside one
 const INSTALLER = /(?:^|[\s"'\\/])install\.mjs(?![\w.-])/i;
 const GUARD_DIR = /(?:^|[\s"'\\/])guard(?=[\\/\s"';&|)]|$)/i;
@@ -2656,7 +2656,7 @@ const SEAT_VAR = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
 const SEAT_VAR_NAMED = /(?<![\w$]|\$\{|\$env:|\$\{env:)CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)(?!\w)/i;
 // an assignment: CB_ROLE=, CB_ROLE+=, export/set CB_ROLE=, $env:CB_ROLE =, process.env.CB_ROLE=, os.environ['CB_ROLE'] =
 // #4669 [6]: PowerShell's braced ${env:CB_ROLE} = ... too (a closing brace before the =)
-const SEAT_VAR_SET = /(?<![\w$]|\$\{)CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)(?!\w)["'`]?[\]}]?[ \t]*\+?=(?!=)/i;
+const SEAT_VAR_SET = /(?<![\w$]|\$\{)CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)(?!\w)["'`]?[\]}]?[ \t]*\+?\\?=(?!=)/i;
 // #4669: for CB_ROLE in ... (or select) assigns it on each pass
 const SEAT_VAR_FOR = /(?<![\w.$:\\/-])(?:for|select)[ \t]+CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)(?!\w)/i;
 // #4669 [5]: eval, declare and the like assigning through a name they are given ($x=, ${x}=): a name the guard cannot read
@@ -2693,6 +2693,8 @@ function hiddenNameref(raw) {
       const plain = unquote(word);
       if (plain.startsWith('#')) break;
       if (/^[-+]/.test(plain)) nameref ||= /^-\w*n/.test(plain);
+      // #5165: declare -n r="CB_ROLE": the reference is made to a seat variable by its plain name
+      else if (nameref && SEAT_VAR.test(plain.replace(/^[A-Za-z_]\w*=/, ''))) return true;
       else if (nameref && !/^\d*[<>]/.test(plain) && (/^[A-Za-z_]\w*$/.test(plain) || expands(word))) return true;
     }
   }
@@ -2717,7 +2719,8 @@ function assignsThrough(raw) {
 const SEAT_VAR_REMOVER = /(?<![\w.$:\\/-])(?:unset|unsetenv|putenv|setenv|setx|delete|del|env|set|reg(?:\.exe)?|(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|ri|rm|rd|rmdir|erase|cli|si|ni|rni|ren|mi|mv)(?![\w:-])|\.(?:pop|remove)\b|SetEnvironmentVariable|(?<![\w.$:\\/-])(?:export|declare|typeset|local|readonly)[ \t]+(?:[-+]\w+[ \t]+)*?(?:\+\w*x|-\w*n)(?!\w)/i;
 const HIDDEN_NAME = /[$`*?[{(%"']/;
 const UNSET = /(?<![\w.$:\\/-])(?:unset|unsetenv)(?![\w-])/i;
-const ENV_DRIVE_WRITER = /(?<![\w.$:\\/-])(?:(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|ri|rm|rd|rmdir|del|erase|cli|si|ni|rni|ren|mi|mv)(?![\w-])/i;
+// (#5165: and the cmdlets that write a file's content: Set-Content "env:CB_ROLE" lead)
+const ENV_DRIVE_WRITER = /(?<![\w.$:\\/-])(?:(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|(?:set|add|clear)-content|out-file|sc|ac|clc|sp|rp|clp|ri|rm|rd|rmdir|del|erase|cli|si|ni|rni|ren|mi|mv)(?![\w-])/i;
 const ENV_DRIVE = /(?<![\w$])env:[\\/]*([^\s;&|)]*)/gi;
 // #4669 [7]: a quoted name is read only when the argument ends there ("CB_"+"ROLE" is not the name CB_)
 const SET_ENV_CALL = /SetEnvironmentVariable[ \t]*\([ \t]*(?:(['"])([A-Za-z_]\w*)\1(?=[ \t]*[,)]))?/gi;
@@ -4873,8 +4876,30 @@ const VAR_USE = /\$(?:\{(\w+)\}|(\w+))/g;
 // and one glued to the = ($x =git push) is set apart so that it is
 const MORE_WORDS = /^[ \t]{1,64}[^\s;&|#)}<>]/;
 const takesOutput = (match, quote, text, end) => match.startsWith('$') && !quote && MORE_WORDS.test(text.slice(end, end + 65));
+// #5165: set -- W1 W2 ... makes those words the positional ones; a later "$@", $@, "$*", $* or $N (quoted or not, braced or
+// not) stands for them: set -- rm "$1"; "$@" -rf X runs rm. Read in one pass, each stretch with the words of the last set before
+// it; the result is judged beside the command as written, so it can only add a block
+const SET_WORDS = /(?<![\w-])set[ \t]+--(?![\w-])([^;&|\n]*)/g;
+const POSITIONAL = /\x22\$(?:([@*])|(\d)|\{(\d)\}|\{([@*])\})\x22|\$(?:([@*])|(\d)|\{(\d)\}|\{([@*])\})/g;
+const SET_PIECES = /(?:[^\s"']|"[^"]*"|'[^']*')+/g;
+function spliceSet(text) {
+  if (!text.includes('--') || !/set[ \t]+--/.test(text)) return text;
+  let out = '', last = 0, words = null;
+  const apply = (chunk) => (words === null ? chunk : chunk.replace(POSITIONAL, (all, ...g) => {
+    const all_ = g[0] ?? g[3] ?? g[4] ?? g[7], digit = g[1] ?? g[2] ?? g[5] ?? g[6];
+    if (all_ !== undefined) return words.join(' ');
+    return digit === '0' ? all : words[Number(digit) - 1] ?? '';
+  }));
+  for (const m of text.matchAll(SET_WORDS)) {
+    const head = m[0].length - m[1].length, given = apply(m[1]);
+    out += apply(text.slice(last, m.index)) + m[0].slice(0, head) + given;
+    words = given.trim().match(SET_PIECES) ?? [];
+    last = m.index + m[0].length;
+  }
+  return out + apply(text.slice(last));
+}
 export function revealed(command) {
-  const text = command.replace(ANSI_C, (_all, body) => requote(ansiText(body)))
+  const text = spliceSet(command).replace(ANSI_C, (_all, body) => requote(ansiText(body)))
     .replace(ECHOED, (_all, _q, a, _p, b) => a ?? b)
     .replace(EMPTY_BRACE, '$1')
     .replace(SPLIT_NAME, (m) => m.replace(GAPS, ''))
