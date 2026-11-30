@@ -36,5 +36,8 @@ test('#5124: a long pipeline is judged in linear time', () => {
   ask('gi .claude/settings.json' + ' | Select-Object'.repeat(20000));
   ask('gi README.md' + ' | rm'.repeat(20000));
   ask('ls ' + 'a|'.repeat(50000) + 'rm');
+  ask('gi .claude/settings.json | % { ' + '$n = 1; '.repeat(30000) + '}');
+  ask('gi .claude/settings.json | ' + 'Set-Content -Value '.repeat(5000) + '-Path x');
+  ask('gi README.md | & (gcm ' + 'a'.repeat(100000) + ')');
   assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
 });

@@ -2171,7 +2171,35 @@ const TAKES_OBJECT = /(?<![\w.-])(?:get-item|get-childitem)(?![\w.-])|(?<![\w.\\
 // #5124: a writing cmdlet (or its alias) that stands where a command starts in a later stage of a pipeline takes the path
 // from what comes down the pipe: gi F | Remove-Item, 'F' | Set-Content, ls F | rm. A reader (Get-Content, Select-String)
 // is not in it. Each stage is read once from its start, so it stays linear
-const PIPE_WRITER = /(?:^|[{(;])[ \t]*(?:&[ \t]*)?(?:remove-item|ri|rm|rmdir|rd|del|erase|set-content|sc|add-content|ac|clear-content|clc|out-file|move-item|mi|mv|move|copy-item|cpi|cp|copy|rename-item|rni|ren|set-item|set-itemproperty|clear-item|set-acl|new-item|ni)(?:\.exe)?(?![\w.\\/-])/i;
+// The name may carry its module (Microsoft.PowerShell.Management\Remove-Item), be called through gcm (& (gcm rm)), and sp and rp
+// are Set-ItemProperty's and Remove-ItemProperty's aliases. A writer that names its own path (a word of its own that is not
+// the piped object, -Path, -LiteralPath, -FilePath) does not take the path from the pipe: PIPE_OWN_PATH
+const PIPE_WRITER = /(?:^|[{(;])[ \t]*(?:&[ \t]*)?\(?[ \t]*(?:(?:gcm|get-command)[ \t]+)?(?:[\w.]{1,64}\\)?(remove-item|ri|rm|rmdir|rd|del|erase|set-content|sc|add-content|ac|clear-content|clc|out-file|move-item|mi|mv|move|copy-item|cpi|cp|copy|rename-item|rni|ren|set-item|set-itemproperty|sp|remove-itemproperty|rp|clear-itemproperty|clp|clear-item|set-acl|new-item|ni)(?:\.exe)?(?![\w.\\/-])/i;
+const PIPE_VALUE_OPTION = /^-(?:value|v|encoding|filter|include|exclude|stream|credential|destination|newname|name|itemtype|width|inputobject|erroraction|ea|errorvariable|ev|warningaction|wa|outvariable|ov|delimiter|totalcount|tail|first|last|type|propertytype)$/i;
+const PIPE_PATH_OPTION = /^-(?:pa?t?h?|lp|literalpath|literalp[a-z]*|filepath|pspath)(?::|$)/i;
+const PIPE_PIPED_WORD = /\$(?:_|psitem|input)(?![\w])/i;
+// the stage's own words after the cmdlet name: a path of its own, or -Destination on a copy (what is piped is then only read)
+function pipeOwnPath(name, rest) {
+  const copy = /^(?:copy-item|cpi|cp|copy)$/i.test(name);
+  const words = rest.split(/\s+/).filter((w) => w !== '' && w !== '}' && w !== ')').slice(0, 40);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (PIPE_PATH_OPTION.test(w) || (copy && /^-dest[a-z]*(?::|$)/i.test(w))) return true;
+    if (w.startsWith('-')) {
+      if (PIPE_VALUE_OPTION.test(w)) i++;
+      continue;
+    }
+    // a word of its own that is not the piped object: Remove-Item dist, Set-Content out.txt $_
+    return !PIPE_PIPED_WORD.test(w) && !/^[{};]/.test(w);
+  }
+  return false;
+}
+// a writer stage that takes the path from the pipe: its name is where a command starts, and it names no path of its own
+const pipeWrites = (seg) => {
+  const m = PIPE_WRITER.exec(seg);
+  // Move-Item -Destination x and Rename-Item -NewName x still move the piped file: only a path of its own spares them
+  return !!m && !pipeOwnPath(m[1], seg.slice(m.index + m[0].length));
+};
 const MEMBER_NAMES = 'delete|moveto|copyto|createtext|createsubdirectory|createassymboliclink|openwrite|appendtext|encrypt|decrypt|setaccesscontrol|setunixfilemode';
 const OBJECT_METHODS = '(?:' + MEMBER_NAMES + '|replace|create|setvalue|set_[a-z]{1,40})';
 const OBJECT_PROPERTIES = '(?:isreadonly|attributes|unixfilemode|(?:creation|lastwrite|lastaccess)time(?:utc)?)';
@@ -4116,7 +4144,7 @@ function fenceWriteOne(command, statements = false) {
   let inFence = false, above = false, here = null, left = null, held = null;
   // a segment named a guarded path; a file object of one was taken (TAKES_OBJECT); the last segment judged named one or
   // was piped from one, and where it ended
-  let guarded = named, object = false, from = false, afterPipe = false, end = 0;
+  let guarded = named, object = false, from = false, afterPipe = false, braces = 0, end = 0;
   const pushed = [];
   const printed = lonePrint(command), reads = plainReads(text), judge = statements ? statementJudge(fencePath) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
@@ -4154,10 +4182,13 @@ function fenceWriteOne(command, statements = false) {
     const reaches = !!here && pathWords(seg).some(fromHere);
     const names = relative || joined || reaches || fencePath(seg);
     // (a call operator after the pipe, | & Remove-Item, leaves a blank segment between)
-    const between = text.slice(end, index), piped = from && (between.includes('|') || (afterPipe && /^[\s&]*$/.test(between)));
+    // (and a block opened in a piped stage, % { $n = 1; rm $_ }, stays piped past its ; until it closes)
+    const between = text.slice(end, index), stage = between.includes('|');
+    const piped = from && (stage || braces > 0 || (afterPipe && /^[\s&]*$/.test(between)));
     afterPipe = piped;
+    braces = piped ? Math.max(0, (stage ? 0 : braces) + (seg.match(/\{/g)?.length ?? 0) - (seg.match(/\}/g)?.length ?? 0)) : 0;
     guarded ||= names || inFence;
-    if (piped && PIPE_WRITER.test(seg)) return FENCE;
+    if (piped && pipeWrites(seg)) return FENCE;
     object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
     [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;
