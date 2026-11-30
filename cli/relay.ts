@@ -736,6 +736,10 @@ let unbridge = async () => {};
 const version = () => CODE.map((f) => { try { return statSync(f).mtimeMs; } catch { return 0; } });
 const born = version().join();
 const RESTART_DRAIN_MS = 20_000;
+// A completed check immediately revisits the watchdog. Failed persistence must wait for the next repair window,
+// rather than turn that completion callback into a tight read/write loop while restart remains pending.
+const RECEIPT_REPAIR_INTERVAL_MS = 2000;
+let receiptRepairAt = 0;
 
 // #3221 round 3 R1, #4630: a relay that exits leaves its copies in the seat's held file, so the next relay in this pane
 // (a new agent's, started after this one left) still has them. The log says how many, never what.
@@ -802,7 +806,10 @@ async function watchdog() {
       // #5190: keep the intent sticky, but never await a drain inside this watchdog. Ownership, liveness and session
       // checks continue every tick. The check's finally triggers another tick as soon as its marks finish.
       if (busy || (receipt && !receiptSaved)) {
-        if (!busy && receipt && !receiptSaved) void check(true);
+        if (!busy && receipt && !receiptSaved && Date.now() >= receiptRepairAt) {
+          receiptRepairAt = Date.now() + RECEIPT_REPAIR_INTERVAL_MS;
+          void check(true);
+        }
         if (!restartDeferred && Date.now() - restartStarted >= RESTART_DRAIN_MS) {
           log('restart deferred: in-flight check has not finished; keeping relay');
           restartDeferred = true;
