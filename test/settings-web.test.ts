@@ -217,8 +217,10 @@ test('the form catches what squad_set refuses before it is sent', () => {
   assert.equal(agentLabel('pi'), 'Pi');
   assert.equal(modelProblem('pi', 'anthropic/claude-sonnet-4-5'), null);
   assert.match(modelProblem('pi', 'sonnet') ?? '', /Pi needs the provider and the model/);
-  const mac = setCount(setCount(squad(), 'builder', 5, 'api'), 'reviewer', 3, 'api'); // 6 + 4 on the MacBook
-  assert.match(texts(mac), /puts 10 seats on the MacBook; it takes 8/);
+  const twelve = setCount(setCount(squad(), 'builder', 7, 'api'), 'reviewer', 3, 'api'); // 8 + 4 on the MacBook
+  assert.doesNotMatch(texts(twelve), /seats on the MacBook/);
+  const mac = setCount(twelve, 'reviewer', 4, 'api');
+  assert.match(texts(mac), /puts 13 seats on the MacBook; it takes 12/);
   const noReview = setCount(squad(), 'reviewer', 0, 'web');
   assert.match(texts(noReview), /Repo web has builders but no reviewers/);
   const noPath = squad(); noPath.roles.qa!.machine = 'mac'; noPath.repos!.api!.paths = { pc: 'C:/src/api' };

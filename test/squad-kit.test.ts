@@ -152,7 +152,7 @@ test('squad_set refuses each invalid squad with the field named', async () => {
     [mod((s) => { s.areas = ['Bad Area']; }), /area "Bad Area" must be a slug/],
     [mod((s) => { s.areas = [null]; }), /area null must be a slug/],
     [mod((s) => { s.areas = ['claims', 'claims']; }), /area claims is listed twice/],
-    [mod((s) => { s.roles.builder.count = 7; }), /macbook would run 9 sessions/],
+    [mod((s) => { s.roles.builder.count = 8; s.roles.reviewer = { count: 3, machine: 'macbook' }; }), /macbook would run 13 sessions; the cap is 12/],
     [mod((s) => { s.extra = 1; }), /unknown key: only machines, roles, areas and supervise .*protected/],
     [mod((s) => { s.roles.builder.extra = 1; }), /role builder has an unknown key/],
     [mod((s) => { s.machines.macbook.extra = 1; }), /machine macbook has an unknown key/],
@@ -174,12 +174,29 @@ test('squad_set refuses each invalid squad with the field named', async () => {
     [mod((s) => { s.machines.macbook.workspace = 'Iris Squad '; }), /machine macbook workspace must be a herdr workspace label/],
     [mod((s) => { s.machines.macbook.workspace = '--focus'; }), /machine macbook workspace must be a herdr workspace label/],
     // the Mac cap counts by the herdr label, whatever the machine key
-    [mod((s) => { s.machines.mac = { ...s.machines.macbook }; s.roles.builder.machine = 'mac'; s.roles.builder.count = 7; s.roles.owner.machine = 'mac'; }), /macbook would run 9 sessions/],
+    [mod((s) => { s.machines.mac = { ...s.machines.macbook }; s.roles.builder.machine = 'mac'; s.roles.builder.count = 8; s.roles.owner.machine = 'mac'; s.roles.reviewer = { count: 3, machine: 'macbook' }; }), /macbook would run 13 sessions; the cap is 12/],
     [[1, 2] as any, /squad needs machines and roles objects/],
   ];
   await assert.rejects(() => sql`select cb.squad_set('', ${sql.json(SQUAD)}, 'ahmed')`, /project is required|unknown project/);
   assert.equal((await sql`select count(*)::int as n from cb.events where summary = 'squad updated'`)[0].n, 0);
   for (const [s, re] of bad) await assert.rejects(() => sql`select cb.squad_set('demo', ${sql.json(s)}, 'ahmed')`, re);
+});
+
+test('#5212: squad_set accepts twelve Mac sessions, then refuses thirteen with the cap named', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('demo')`;
+  const s = mod((x) => { x.roles.builder.count = 8; x.roles.reviewer = { count: 2, machine: 'macbook' }; });
+  await sql`select cb.squad_set('demo', ${sql.json(s)}, 'ahmed')`;
+  assert.equal((await sql`select cb.squad_get('demo') as s`)[0].s.roles.builder.count, 8);
+  s.roles.reviewer.count = 3;
+  await assert.rejects(() => sql`select cb.squad_set('demo', ${sql.json(s)}, 'ahmed')`, /macbook would run 13 sessions; the cap is 12/);
+});
+
+test('#5212: the SQL Mac cap and its refusal text agree with the shared TS constant', async () => {
+  const { MAC_CAP } = await import('../shared/squad-limits.ts');
+  assert.equal(MAC_CAP, 12);
+  const schema = readFileSync('db/schema.sql', 'utf8');
+  assert.match(schema, new RegExp(`if mac > ${MAC_CAP} then raise exception 'macbook would run % sessions; the cap is ${MAC_CAP}'`));
 });
 
 test('squad_set keeps a machine workspace label (#3719)', async () => {

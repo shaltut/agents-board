@@ -21,6 +21,11 @@ function cb(args: string[], env: Record<string, string> = {}) {
   return runCb(args, { CB_ACTOR: 'W1@test', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'W1@test', 'test'), CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 
+test('#5212: squad and supervisor help name the machine-wide Mac cap of twelve', () => {
+  assert.match(help('squad'), /Mac[^.]*12[^.]*all projects/);
+  assert.match(help('supervise'), /12 on the Mac[^.]*all projects/);
+});
+
 test('every command in the cb.ts switch has a help entry and appears in cb help', () => {
   const src = readFileSync('cli/cb.ts', 'utf8');
   const cases = [...src.matchAll(/^\s*case '([a-z-]+)':/gm)].map((m) => m[1]);

@@ -412,12 +412,12 @@ test('two supervised projects in one tick share the 3 starts and the Mac count',
   let h = fakeHerdr();
   await tick(deps(sup, h.run));
   assert.equal(h.calls.filter((c) => c.args[1] === 'start').length, 3, 'one budget of 3 across projects');
-  // 6 sessions already live on the Mac: room for 2 in all, not 2 per project
+  // 10 sessions already live on the Mac: room for 2 in all, not 2 per project
   await sql`delete from cb.events`;
-  await sql`insert into cb.sessions (machine, pane, actor, last_seen) select 'macbook', 'o' || i, 'other-B' || i || '@macbook', now() from generate_series(1, 6) i`;
+  await sql`insert into cb.sessions (machine, pane, actor, last_seen) select 'macbook', 'o' || i, 'other-B' || i || '@macbook', now() from generate_series(1, 10) i`;
   h = fakeHerdr();
   await tick(deps(sup, h.run));
-  assert.equal(h.calls.filter((c) => c.args[1] === 'start').length, 2, 'the Mac cap of 8 counts the starts planned for the first project');
+  assert.equal(h.calls.filter((c) => c.args[1] === 'start').length, 2, 'the Mac cap of 12 counts the starts planned for the first project');
 });
 
 test('a name that failed to start is not retried for 10 minutes', async () => {
