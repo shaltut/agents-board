@@ -20,7 +20,7 @@ async function until(check: () => boolean | Promise<boolean>, ms = 12_000) {
   return false;
 }
 
-for (const api of [false, true]) for (const scenario of ['changed', 'inherited', 'unwritable'])
+for (const api of [false, true]) for (const scenario of ['cursor', 'changed', 'inherited', 'unwritable'])
 test(`#5190 review: ${api ? 'API' : 'DB'} ${scenario} receipt keeps later deliveries flowing without another paste`,
   { timeout: 65_000 }, async () => {
   const sql = await freshDb();
@@ -54,7 +54,28 @@ test(`#5190 review: ${api ? 'API' : 'DB'} ${scenario} receipt keeps later delive
       Object.assign(env, worker.env(token, dir, 'machine'));
     }
     writeFileSync(mode, 'ok');
-    if (scenario === 'inherited') {
+    if (scenario === 'cursor') {
+      await sql`create or replace function public.relay_reject_cursor() returns trigger language plpgsql as $$
+        begin raise exception 'Synthetic private cursor failure'; end $$`;
+      await sql`create trigger relay_reject_cursor before update on cb.sessions for each row
+        when (new.broadcast_seen > old.broadcast_seen) execute function public.relay_reject_cursor()`;
+      const first = start();
+      assert.ok(await until(() => ready(first.pid!)), log());
+      await sql`select cb.tell('W1@testbox', 'Synthetic stuck cursor line?', 'W2@testbox')`;
+      assert.ok(await until(() => calls().length === 1 && /P0001/.test(log())), log());
+      await sql`select cb.tell('W1@testbox', 'Synthetic second cursor line?', 'W2@testbox')`;
+      assert.ok(await until(() => calls().length === 2), 'permanent cursor SQL rejection must not block a later line');
+      assert.match(calls()[1]![3]!, /Synthetic second cursor line/);
+      assert.doesNotMatch(calls()[1]![3]!, /Synthetic stuck cursor line/);
+      writeFileSync(change, 'changed');
+      assert.ok(await until(() => existsSync(relaunched) && first.exitCode !== null), log());
+      assert.ok(existsSync(receipt), 'pending cursor receipt persists through handoff');
+      assert.doesNotMatch(readFileSync(receipt, 'utf8'), /Synthetic|private cursor|token|socket/);
+      const replacement = start();
+      assert.ok(await until(() => ready(replacement.pid!)), log());
+      await wait(2200);
+      assert.equal(calls().length, 2, 'replacement skips both already pasted IDs while the cursor still fails');
+    } else if (scenario === 'inherited') {
       // The previous relay already pasted this message. Its obsolete question mark must not prevent the cursor mark.
       const [{ id }] = await sql`select cb.tell('W1@testbox', 'Synthetic already pasted receipt line?', 'W2@testbox') as id`;
       writeFileSync(receipt, JSON.stringify({ key, at: Date.now(),
@@ -94,18 +115,20 @@ test(`#5190 review: ${api ? 'API' : 'DB'} ${scenario} receipt keeps later delive
     await sql`select cb.tell('W1@testbox', 'Synthetic later receipt recovery line?', 'W2@testbox')`;
     assert.ok(await until(() => calls().length === before + 1), log());
     assert.match(calls().at(-1)![3]!, /Synthetic later receipt recovery line/);
-    assert.doesNotMatch(calls().at(-1)![3]!, /already pasted|unavailable storage|private question|private answer/);
+    assert.doesNotMatch(calls().at(-1)![3]!, /already pasted|unavailable storage|private question|private answer|stuck cursor|second cursor/);
     const faults = readFaults(Date.now() - 120_000, env) as { code: string }[];
     assert.ok(faults.length >= 1, 'rejected marks or unavailable storage remain visible to the lead');
     if (scenario !== 'unwritable') {
       assert.equal((log().match(/P0001/g) ?? []).length, 1, 'the SQL rejection is logged once, with its code');
       assert.ok(faults.some((f) => f.code === 'P0001'));
     }
-    assert.doesNotMatch(log(), /question Q\d+ not found|Synthetic private|Synthetic already pasted|Synthetic unavailable storage|Synthetic later receipt/);
+    assert.doesNotMatch(log(), /question Q\d+ not found|Synthetic private|Synthetic already pasted|Synthetic unavailable storage|Synthetic later receipt|Synthetic stuck cursor|Synthetic second cursor/);
   } finally {
     for (const p of relays) if (p.exitCode === null && p.signalCode === null) {
       p.kill(); await new Promise((r) => p.once('exit', r));
     }
+    await sql`drop trigger if exists relay_reject_cursor on cb.sessions`;
+    await sql`drop function if exists public.relay_reject_cursor()`;
     await sql.end();
     for (const ext of ['pid', 'log', 'held', 'refused']) rmSync(`${base}.${ext}`, { force: true });
     rmSync(receipt, { recursive: true, force: true });
