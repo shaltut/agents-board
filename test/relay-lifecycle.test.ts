@@ -18,9 +18,10 @@ async function until(check: () => boolean | Promise<boolean>, ms = 15_000) {
   return false;
 }
 
-for (const what of ['watchdog', 'quiesce']) test(`#5190: ${what === 'watchdog'
+for (const what of ['watchdog', 'quiesce', 'mark-retry']) test(`#5190: ${what === 'watchdog'
   ? 'the watchdog continues liveness checks during a restart drain'
-  : 'a deferred restart stays quiescent between ticks and hands later lines to its replacement'}`, { timeout: 60_000 }, async () => {
+  : what === 'quiesce' ? 'a deferred restart stays quiescent between ticks and hands later lines to its replacement'
+  : 'an unknown delivery-mark reply retries only that mark before handing over'}`, { timeout: 60_000 }, async () => {
   const sql = await freshDb();
   worker ??= await apiBoardFor();
   const dir = mkdtempSync(join(tmpdir(), 'cb-relay-lifecycle-'));
@@ -44,7 +45,10 @@ for (const what of ['watchdog', 'quiesce']) test(`#5190: ${what === 'watchdog'
   const log = () => existsSync(logFile) ? readFileSync(logFile, 'utf8') : '';
   const ready = (pid: number) => seatLockHolder(lock) === pid && existsSync(bridgeFiles(key).info)
     && JSON.parse(readFileSync(bridgeFiles(key).info, 'utf8')).pid === pid;
-  const held = worker.holdRequest('broadcast_seen');
+  const held = what === 'mark-retry' ? undefined : worker.holdRequest('broadcast_seen');
+  const beforeMarks = worker.seen.filter((fn) => fn === 'broadcast_seen').length;
+  let lost = false;
+  if (!held) worker.loseReply((fn) => fn === 'broadcast_seen' && !lost && (lost = true));
   try {
     await sql`select cb.ensure_project('demo')`;
     await sql`select cb.iam('testbox', ${pane}, 'W1@testbox', 'demo', 'reviewer', null, null, null, 'pi')`;
@@ -54,22 +58,24 @@ for (const what of ['watchdog', 'quiesce']) test(`#5190: ${what === 'watchdog'
     const [{ id }] = await sql`select cb.tell('W1@testbox', 'Synthetic first lifecycle line?', 'W2@testbox') as id`;
     assert.ok(await until(() => calls().length === 1), log());
     writeFileSync(change, 'changed');
-    assert.ok(await until(held.waiting), 'delivery mark pending');
+    if (held) assert.ok(await until(held.waiting), 'delivery mark pending');
     if (what === 'watchdog') {
       const before = lines(gets).length;
       await wait(6000);
       assert.ok(lines(gets).length >= before + 2, 'liveness is checked every two seconds while the drain waits');
-    } else {
+    } else if (what === 'quiesce') {
       assert.ok(await until(() => /restart deferred/.test(log()), 25_000), log());
       // Isolate the between-ticks window. The completion-triggered watchdog remains callable.
       writeFileSync(pause, 'paused');
       await sql`select cb.tell('W1@testbox', 'Synthetic later lifecycle line?', 'W2@testbox')`;
       await wait(1600); // the ordinary notice wake fires while the old check is still busy
     }
-    held.release();
+    held?.release();
     assert.ok(await until(() => existsSync(relaunched), 20_000), log());
     assert.ok(await until(() => first.exitCode !== null), 'old relay exits');
     assert.equal(calls().length, 1, 'old relay must not begin another push after restart was requested');
+    if (!held) assert.equal(worker.seen.filter((fn) => fn === 'broadcast_seen').length - beforeMarks, 2,
+      'unknown mark reply is retried once, without another paste or inbox read');
     const [{ seen }] = await sql`select broadcast_seen as seen from cb.sessions where pane = ${pane}`;
     assert.ok(seen >= id, 'old submission is marked before handoff');
     const second = start('0');
@@ -81,7 +87,8 @@ for (const what of ['watchdog', 'quiesce']) test(`#5190: ${what === 'watchdog'
     }
     assert.doesNotMatch(log(), /Synthetic first lifecycle line|Synthetic later lifecycle line/);
   } finally {
-    held.release();
+    held?.release();
+    worker.loseReply(() => false);
     for (const p of relays) if (p.exitCode === null && p.signalCode === null) { p.kill(); await new Promise((r) => p.once('exit', r)); }
     await sql.end();
     for (const ext of ['pid', 'log', 'held', 'refused']) rmSync(join(tmpdir(), `cb-relay-${key}.${ext}`), { force: true });
