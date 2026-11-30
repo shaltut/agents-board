@@ -1193,9 +1193,33 @@ test('a read with an arrow in quoted text, and a redirect to an ordinary quoted 
   assert.deepEqual(blocked, []);
 });
 
+// #5097: the git config write rule reads a quoted or escaped target as the whole word too
+test('a quoted or escaped redirect target that names a git config file is judged as the whole word', () => {
+  const targets = ['.git/config', '.gitconfig', '.git/config.worktree', '.git/worktrees/w/config', '.config/git/config'];
+  const passed: string[] = [];
+  for (const target of targets) {
+    for (const form of WORD_FORMS) {
+      const c = form(target);
+      if (shell(c, 'builder')) passed.push(c);
+    }
+  }
+  const more = ['echo x > "a;b/../.git/config"', 'echo x > ".git/x y/../config"', 'echo x > ".git/con""fig"', 'echo x > "a b/../.git/c\\onfig"', 'echo x >> "C:\\Users\\some one\\.gitconfig"',
+    'printf x > "$HOME/a b/../.gitconfig"'];
+  for (const role of ['builder', 'lead']) for (const c of more) if (shell(c, role)) passed.push(`${role}: ${c}`);
+  assert.deepEqual(passed.slice(0, 40), [], `${passed.length} of ${targets.length * WORD_FORMS.length + 2 * more.length} allowed`);
+});
+
+test('a read of a git config file with an arrow in quoted text, and a redirect elsewhere, pass', () => {
+  const blocked: string[] = [];
+  for (const c of ['cat .git/config > "my notes/out.txt"', 'grep -n "a > b" ".git/config"', 'grep -rn "x -> y" .gitconfig', 'echo x > "a b/../.git/info/exclude"', 'echo x > "a b/config"',
+    'echo x > "notes/git config.md"', 'echo "see > the .git folder, then config"', 'git config --get user.name > "a b/n.txt"', 'cat ".git/config" 2>"/tmp/x y.log"',
+    'git commit -m "x > \'a b/../.git/config\' is refused"', 'cb log 1 "echo x > \'a b/../.git/config\'"']) if (!shell(c, 'builder')) blocked.push(c);
+  assert.deepEqual(blocked, []);
+});
+
 test('long runs of redirects and quotes are judged in time', () => {
   const n = 40000;
-  for (const c of [`echo ${'>"'.repeat(n)} .codex`, `echo ${'> "a'.repeat(n)} .codex`, `echo ${'>">'.repeat(n)} .codex`,
+  for (const c of [`echo ${'>"config '.repeat(n)} x`, `echo ${'> "a'.repeat(n)} config`, `echo > "${'config '.repeat(n)}"`, `bash -c '${'>\\"config'.repeat(n)}`,`echo ${'>"'.repeat(n)} .codex`, `echo ${'> "a'.repeat(n)} .codex`, `echo ${'>">'.repeat(n)} .codex`,
     `echo ${'>$('.repeat(n)} .codex`, `echo > "${'a '.repeat(n)}" .codex`, `echo ${'>\'a>"'.repeat(n)} .codex`, `echo ${'> a\\ '.repeat(n)} .codex`,
     `echo ${'x > "a b" '.repeat(n)}.codex`, `echo < ${'>"x>\\"'.repeat(n)} .codex`, `echo ${'>\x60'.repeat(n)} .codex`, `echo ${'>"$('.repeat(n)} .codex`, `echo ${'>$("'.repeat(n)} .codex`,
     `echo > "$(${'"'.repeat(n * 4)} .codex`, `pwsh -c "${'> ""'.repeat(n)} .codex`, `bash -c '${">'\\''".repeat(n)} .codex`, `${"\\'".repeat(n * 4)} > x .codex`, `bash -c '${'>\'"\'"\''.repeat(n)} .codex`,
