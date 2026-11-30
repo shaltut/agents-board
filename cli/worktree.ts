@@ -66,8 +66,14 @@ function isSameOrInside(candidate: string, target: string, platform: NodeJS.Plat
   return c === t || c.startsWith(`${t}/`);
 }
 
-/** #5017: refuses to remove a worktree that is another live seat's working folder on this machine unless the caller is
- *  that seat or the lead. Fails closed if the board's session rows cannot be read. */
+/** #5017: accident guard (not a security boundary) that refuses to remove a worktree recorded as another live seat's
+ *  working folder on this machine unless the caller is that seat or the project lead. Fails closed if the board's
+ *  session rows cannot be read.
+ *  Scope & limits:
+ *  - Only checks live seats whose working folder was recorded by `cb iam` from inside it; live seats with no recorded
+ *    folder (cwd is null/empty) are not checked.
+ *  - Caller identity comes from the environment (HERDR_PANE_ID / CB_MACHINE, matching --as across cb; raw
+ *    `git worktree remove --force` is allowed for every seat anyway). Making seat identity unforgeable is separate work. */
 async function checkWorktreeOwner(entryPath: string, opts: RemoveOpts, platform: NodeJS.Platform): Promise<void> {
   if (!opts.readSessions) {
     throw new Error(`could not read live sessions from the board (no board reader configured): refusing to remove ${entryPath} without checking seat ownership. Run cb worktree remove with a reachable board, or check cb sessions and remove it by hand with git worktree remove`);
@@ -86,8 +92,8 @@ async function checkWorktreeOwner(entryPath: string, opts: RemoveOpts, platform:
   const sameMachine = (s: SessionRow) => !thisMachine || !s.machine || s.machine.trim().toLowerCase() === thisMachine;
   const callerPane = (opts.callerPane ?? '').trim();
 
-  // Trust only this pane's own board binding on this machine (never --as / CB_ACTOR, and clearing HERDR_PANE_ID
-  // cannot impersonate the owner or lead). Lead status comes from the session's role/lead flag, not its name.
+  // Look up this pane's binding on this machine (ignores --as / CB_ACTOR; note that HERDR_PANE_ID itself comes from
+  // the environment — this is an accident guard, not a security boundary). Lead status comes from role/lead, not name.
   const me = callerPane ? sessions.find((s) => sameMachine(s) && (s.pane ?? '').trim() === callerPane) : undefined;
   const callerActor = me?.actor ?? null;
   const callerProject = me?.project ?? null;
@@ -96,6 +102,7 @@ async function checkWorktreeOwner(entryPath: string, opts: RemoveOpts, platform:
   for (const s of sessions) {
     if (!s.live) continue;
     if (!sameMachine(s)) continue;
+    // Documented scope: only live seats with a recorded folder (cb iam from inside the worktree) are checked.
     if (typeof s.cwd !== 'string' || !s.cwd.trim()) continue;
     const isSelf = Boolean(callerPane && ((s.pane ?? '').trim() === callerPane || (callerActor !== null && s.actor === callerActor)));
     const isProjectLead = callerIsLead && (!callerProject || !s.project || callerProject === s.project);

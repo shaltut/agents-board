@@ -196,36 +196,6 @@ async function sendCode() {
     else log(`code sha not sent: ${e?.code ?? e?.message}`);
   }
 }
-let cwdDue = 0;
-let lastCwd: string | null = null;
-function paneCwd(): string | null {
-  try {
-    const r = realRun(null, ['agent', 'list'], 10_000);
-    if (r.status === 0) {
-      const parsed = JSON.parse(r.stdout ?? '');
-      const agents = parsed?.result?.agents ?? parsed?.agents;
-      if (Array.isArray(agents)) {
-        const hit = agents.find((a: any) => a && a.pane_id === PANE && typeof a.cwd === 'string' && a.cwd.trim());
-        if (hit) return hit.cwd.trim();
-      }
-    }
-  } catch {}
-  return null;
-}
-async function sendCwd() {
-  if (Date.now() < cwdDue) return;
-  const cwd = paneCwd();
-  cwdDue = Date.now() + 60_000;
-  if (!cwd || cwd === lastCwd) return;
-  try {
-    const ok = await mark('seat_cwd', { machine: M, pane: PANE, cwd });
-    if (ok) lastCwd = cwd;
-  } catch (e: any) {
-    if (e === STOPPED) throw e;
-    if (e?.code === '42883') cwdDue = Date.now() + 300_000;
-    else log(`seat cwd not sent: ${e?.code ?? e?.message}`);
-  }
-}
 
 // This pane's binding (cb iam), handed to its cb calls with the bridge's hello so a call skips its own lookup (#3256).
 // Dropped the moment it may have changed: a cb_bind notice for this pane (any writer: the dashboard, a cb without the
@@ -518,7 +488,6 @@ async function check() {
         for (const t of i.next_work) pendingWork.set(Number(t.id), { t, at: 0 });
         if (step.wait !== null) holdTimer = setTimeout(() => { check(); }, step.wait + 100);
         await sendCode(); // a held read still reports the code it runs (#4352)
-        await sendCwd();
         continue;
       }
       if (heldFor) heldFor.events = i.events; // a push that fails keeps its card lines for the next read
@@ -551,7 +520,6 @@ async function check() {
       requireSeat();
       after = Number(i.last_event);
       await sendCode();
-      await sendCwd();
     } while (again);
     // said once: without this line a log whose last words are a failure reads as a relay that died there (#4942)
     if (failed && heard) {

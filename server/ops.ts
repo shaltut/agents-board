@@ -7,10 +7,11 @@
 export type Kind = 'machine' | 'runner' | 'supervisor';
 /** kinds: whose keys may call it over the worker API; none: only a caller with its own database connection.
  *  bytes: pictures travel in it, so its request may be 16 MB, not 1. machineLabel: its machine argument says what a row
- *  is about, not who is calling. toOwnSeat: it records a delivery, so its delivered_to must be a seat of the key's own
+ *  is about, not who is calling. ownMachine: a read scoped to the key's own machine (naming another machine is 403).
+ *  toOwnSeat: it records a delivery, so its delivered_to must be a seat of the key's own
  *  machine. relayActor: its actor may also be exactly "relay", which is how a relay's own marks are signed. actorTarget:
  *  its actor argument names the session acted on, not who is writing, so the key is not held to it. */
-export type Op = { setof?: true; kinds: readonly Kind[]; bytes?: true; machineLabel?: true; toOwnSeat?: true; relayActor?: true; actorTarget?: true };
+export type Op = { setof?: true; kinds: readonly Kind[]; bytes?: true; machineLabel?: true; ownMachine?: true; toOwnSeat?: true; relayActor?: true; actorTarget?: true };
 
 const seat: readonly Kind[] = ['machine'];
 const list = (more: Omit<Op, 'kinds'> & { kinds?: readonly Kind[] }, names: string) =>
@@ -39,8 +40,9 @@ export const OPS: Record<string, Op> = Object.fromEntries([
   // the relay's two delivery writes (server/worker.ts bind; the SQL checks who an answer or an ask is for)
   ...list({ toOwnSeat: true, relayActor: true }, 'answer_delivered'),
   ...list({ toOwnSeat: true }, 'ask_delivered'),
+  ...list({ ...rows, ownMachine: true }, 'machine_sessions'),
   ...list(rows, `
-    answers_pending ask_parent ask_relay bug_filed held_parts_of huddle_lines huddle_member_names huddle_row machine_sessions mine
+    answers_pending ask_parent ask_relay bug_filed held_parts_of huddle_lines huddle_member_names huddle_row mine
     my_questions question_state questions_brief released_by session_binding session_events session_questions
     session_tasks start_projects task_claim task_filed task_goals task_notes task_queue task_row task_words
     tell_delivery users_overview

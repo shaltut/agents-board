@@ -690,8 +690,8 @@ async function run(): Promise<unknown> {
       if (o.effort !== undefined) {
         await call('seat_effort', { machine: machine(), pane, effort: o.effort }).catch((e: any) => { if (e.code !== '42883') throw e; });
       }
-      // #5017: record the seat's working folder (a board rolled back past cb.seat_cwd has 42883 and still binds)
-      await call('seat_cwd', { machine: machine(), pane, cwd: process.cwd() }).catch((e: any) => { if (e.code !== '42883') throw e; });
+      // #5017: record the seat's working folder from inside it (a board rolled back past cb.seat_cwd has 42883 and still binds)
+      await call('seat_cwd', { machine: machine(), pane, cwd: process.cwd(), actor: p }).catch((e: any) => { if (e.code !== '42883') throw e; });
       const [b] = await call('session_binding', { machine: machine(), pane });
       const pack = b?.project ? packText(await call('mem_pack', { project: b.project, machine: machine() })) : '';
       const goals = b?.project ? goalsText(await call('goals_list', { project: b.project }) as any[]) : '';

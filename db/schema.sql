@@ -7525,16 +7525,27 @@ begin
   return exists (select 1 from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane));
 end $$;
 
--- #5017: a seat's working folder (reported by cb iam and its relay), so cb worktree remove refuses another live seat's
--- worktree. True when the seat has a row.
-create function cb.seat_cwd(machine text, pane text, cwd text) returns boolean language plpgsql as $$
+-- #5017: a seat records its own working folder (from cb iam inside it), so cb worktree remove refuses another live
+-- seat's worktree. Only the seat bound to (machine, pane) may update its row; returns false when no row exists.
+create function cb.seat_cwd(machine text, pane text, cwd text, actor text) returns boolean language plpgsql as $$
 #variable_conflict use_variable
-declare d text := nullif(trim(coalesce(cwd, '')), '');
+declare
+  m text := lower(trim(machine));
+  p text := trim(pane);
+  d text := nullif(trim(coalesce(cwd, '')), '');
+  a text := trim(coalesce(actor, ''));
+  owner text;
 begin
+  if a = '' then raise exception 'seat_cwd: actor is required'; end if;
   if d is not null and length(d) > 4096 then raise exception 'seat_cwd: path is too long'; end if;
+  select s.actor into owner from cb.sessions s where s.machine = m and s.pane = p;
+  if not found then return false; end if;
+  if owner is distinct from a then
+    raise exception 'seat_cwd: pane %@% belongs to %, not %', p, m, owner, a;
+  end if;
   update cb.sessions s set cwd = d
-   where s.machine = lower(trim(machine)) and s.pane = trim(pane) and s.cwd is distinct from d;
-  return exists (select 1 from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane));
+   where s.machine = m and s.pane = p and s.cwd is distinct from d;
+  return true;
 end $$;
 
 -- #5017: sessions on one machine with their working folder, role, and liveness (seen in the last 90 s, as
