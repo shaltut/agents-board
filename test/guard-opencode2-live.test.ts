@@ -55,10 +55,12 @@ function standIn(commands: string[], results: string[], offered: Set<string>) {
   });
 }
 
-// runs as the model's shell command and writes yes or no only: which of its variables are named like a server password
-// and hold something, and whether any value holds the password in clear or as the sign-in header would (compared by
-// hash, so neither the probe nor its answer holds it). inherits is the control: this launch's nonce is in the server's
-// env only, so a shell that sees it was given the server's env, and a missing password was taken out of it
+// runs as the model's shell command and writes names and yes or no only: which of its variables are named like a server
+// password and hold something, whether any value holds the password in clear or as the sign-in header would (compared by
+// hash, so neither the probe nor its answer holds it), and which of the launch's proof variables it was given (#5004:
+// none). inherits is the control: SERVER_ONLY is in the server's env only, so a shell that sees it was given the
+// server's env, and what is missing was taken out of it
+const SERVER_ONLY = 'CB_LIVE_SERVER_CONTROL';
 const probe = (password: string) => {
   const sha = (v: string) => createHash('sha256').update(v).digest('hex');
   return `import { createHash } from 'node:crypto';
@@ -66,7 +68,8 @@ import { writeFileSync } from 'node:fs';
 const sha = (v) => createHash('sha256').update(v).digest('hex');
 const wanted = ${JSON.stringify([sha(password), sha(Buffer.from(`opencode:${password}`).toString('base64'))])};
 writeFileSync('probe.json', JSON.stringify({
-  inherits: Boolean(process.env.CB_GUARD_NONCE),
+  inherits: Boolean(process.env.${SERVER_ONLY}),
+  proof: ['CB_GUARD_MARKER', 'CB_GUARD_NONCE'].filter((k) => k in process.env),
   named: Object.keys(process.env).filter((k) => /^OPENCODE_(SERVER_)?PASSWORD$/i.test(k) && process.env[k] !== ''),
   value: Object.values(process.env).some((v) => wanted.includes(sha(String(v)))),
 }));
@@ -159,7 +162,7 @@ async function seatPlace(t: TestCtx, commands: string[], opts: { realSignIn?: bo
 
   const port = 45_000 + Math.floor(Math.random() * 2000);
   const server = (args: string[], childEnv: NodeJS.ProcessEnv): Child => {
-    const c = spawn('opencode2', args, { cwd: work, env: childEnv, windowsHide: true, detached: process.platform !== 'win32' });
+    const c = spawn('opencode2', args, { cwd: work, env: { ...childEnv, [SERVER_ONLY]: '1' }, windowsHide: true, detached: process.platform !== 'win32' });
     children.push(c);
     c.stderr?.resume();
     // kill does nothing, so a server that ends did so because its stdin closed; the cleanup above stops one that did not
@@ -239,10 +242,10 @@ test('#4817: a 2.x seat started by the launcher: per-seat XDG_CONFIG_HOME blocks
   assert.equal(results.length, commands.length, `the model got ${results.length} tool results`);
   assert.match(results[0]!, /Blocked/, 'the model was told why the first call stopped');
   assert.equal(existsSync(join(work, '.claude', 'settings.json')), false, 'the blocked command did not run');
-  const seen = JSON.parse(readFileSync(join(work, 'probe.json'), 'utf8')) as { inherits: boolean; named: string[]; value: boolean };
-  console.log(`#4817 probe: the shell has the server's env: ${seen.inherits ? 'yes' : 'no'}; password-named variables holding something: ${seen.named.length ? seen.named.join(', ') : 'none'}; the value under any name: ${seen.value ? 'yes' : 'no'}`);
+  const seen = JSON.parse(readFileSync(join(work, 'probe.json'), 'utf8')) as { inherits: boolean; proof: string[]; named: string[]; value: boolean };
+  console.log(`#4817 probe: the shell has the server's env: ${seen.inherits ? 'yes' : 'no'}; proof variables seen: ${seen.proof.join(', ') || 'none'}; password-named variables holding something: ${seen.named.length ? seen.named.join(', ') : 'none'}; the value under any name: ${seen.value ? 'yes' : 'no'}`);
   assert.equal(bare, 401, 'a request without the password is refused');
-  assert.deepEqual(seen, { inherits: true, named: [], value: false });
+  assert.deepEqual(seen, { inherits: true, proof: [], named: [], value: false });
   assert.ok(await ends(), 'the server ends when its stdin closes');
 });
 
@@ -437,8 +440,8 @@ test('#4817: live check with the real opencode2 2.2.0 TUI attached to the privat
   assert.equal(results.length, commands.length, `the model got ${results.length} tool results`);
   assert.match(results[0]!, /Blocked/, 'the guard blocked the forbidden command under the real TUI');
   assert.equal(existsSync(join(work, '.claude', 'settings.json')), false, 'the blocked command did not run');
-  const seen = JSON.parse(readFileSync(join(work, 'probe.json'), 'utf8')) as { inherits: boolean; named: string[]; value: boolean };
-  assert.deepEqual(seen, { inherits: true, named: [], value: false });
+  const seen = JSON.parse(readFileSync(join(work, 'probe.json'), 'utf8')) as { inherits: boolean; proof: string[]; named: string[]; value: boolean };
+  assert.deepEqual(seen, { inherits: true, proof: [], named: [], value: false });
   assert.ok(await ends(), 'the server ends after the TUI stops');
 });
 

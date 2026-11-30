@@ -97,7 +97,7 @@ const GROUPS: [string, Record<string, Cmd>][] = [
   }],
   ['REPORT', {
     log: { use: 'cb log <task id> "<what happened>"   or   cb log <project> "<note>" [-t <task id>]', topic: 'work',
-      does: 'A note in the history: progress and findings worth reading later. The task stays open. A bare number is a task id (cb log 130 "..." logs on task #130).',
+      does: 'A note in the history: progress and findings worth reading later. The task stays open. A bare number is a task id (cb log 130 "..." logs on task #130). Pass "-" as the note to read it from stdin (UTF-8, up to 64 KB): on Windows, multi-line notes go through stdin because cb.cmd cuts arguments at a newline.',
       eg: 'cb log 130 "root cause: parser reads month 0-based"' },
     move: { use: 'cb move <id> <status> ["<note>"]', topic: 'work',
       does: 'Change status: backlog next in_progress blocked review done cancelled. review = needs Ahmed\'s eyes. To finish, prefer cb done (summary + links).',
