@@ -1733,6 +1733,23 @@ const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFIL
 const PI_GLOBBED = new RegExp(HOME + String.raw`\.(?:[?*]|\[[^\]\s\\/]{1,8}\])[\w*?[\]-]{0,16}[\\/]+agent(?![\w-])`, 'i');
 // ~/.config/opencode whole (#5004): TUI plugin files, custom tools and the CLI config all run or load code
 const HOME_AGENT_FENCE = new RegExp(HOME + String.raw`(?:(?:\.gemini\.*|gemini~\d)(?:[\\/]+[^\s"';&|)>]*)?|\.config\.*[\\/]+opencode\.*(?:[\\/]+[^\s"';&|)>]*)?)` + FENCE_END, 'i');
+// #5058: OpenCode's machine-wide folder, which every 2.x server reads and watches, plugins included, whatever the seat's
+// own settings say: %ProgramData%\opencode (C:\ProgramData lets any user create it), /etc/opencode and
+// /Library/Application Support/opencode (the program's own config discovery; cli/agents/opencode2.ts names the same).
+// #5004's OPENCODE_FOLDER_AT holds the plain spellings; here are the other names of those folders, Join-Path, and the
+// move toward them
+const DATA_VAR = String.raw`(?:\$\{?(?:env:)?(?:ProgramData|ALLUSERSPROFILE)\}?|%(?:ProgramData|ALLUSERSPROFILE)%|!(?:ProgramData|ALLUSERSPROFILE)!)`;
+// by name: ProgramData, its short name, its All Users link, the macOS folder; /etc only where a path starts
+const DATA_NAMED = String.raw`(?:(?<![\w-])(?:programdata|progra~\d|all\\? users)\.*|library[\\/]+application\\? support\.*|(?<![^\s"'=:(>\x60])[\\/]+etc\.*)`;
+const SYSTEM_OPENCODE = String.raw`(?:opencode\.*|openco~\d)`;
+// the folder and all in it; after a variable also as the next word (Join-Path $env:ProgramData opencode, New-Item -Name)
+const SYSTEM_FENCE = new RegExp(String.raw`(?:${DATA_VAR}["')]{0,3}(?:[\\/]+|\s+(?:-(?:ChildPath|Name)\s+)?)|${DATA_NAMED}["']?[\\/]+)["']?${SYSTEM_OPENCODE}(?:[\\/]+[^\s"';&|)>]*)?` + FENCE_END, 'i');
+const SYSTEM_ABOVE = new RegExp(String.raw`(?:${DATA_VAR}|${DATA_NAMED})`, 'i');
+// a cd that ends in the folder above it, and there the folder by its relative name
+const SYSTEM_ABOVE_DIR = new RegExp(String.raw`(?:${DATA_VAR}|${DATA_NAMED})[\\/]*["')]{0,3}\s*$`, 'i');
+const SYSTEM_RELATIVE = new RegExp(String.raw`(?<![^\s"'=:(>\x60])(?:\.[\\/]+)?${SYSTEM_OPENCODE}(?=[\\/\s"';&|)<>\x60]|$)`, 'i');
+// making the folder is how a plugin gets in, so there mkdir counts as a write
+const MAKES_FOLDER = /(?<![\w.\\/-])(?:mkdir|md)(?![\w.\\/-])/i;
 // the cd argument is in the fence: anything under .claude-board, or the .claude folder itself
 const IN_BOARD_DIR = /(?:^|[\\/~])\.claude-board\.*(?:[\\/]|$)/i;
 const IS_CLAUDE_DIR = /(?:^|[\\/~])(?:\.claude\.*|claude~\d)[\\/]*$/i;
@@ -1745,7 +1762,9 @@ const IS_OPENCODE_DIR = new RegExp(String.raw`(?:^|[\\/\s=:(])` + OPENCODE_FOLDE
 // sl ~/.claude -ea 0, cd ~/.claude --) hid it from the end-anchored tests. Any word, not the first non-option one: which
 // options take a value is not known here (-ErrorAction 0 ~/.claude), so fail closed. -Path:<dir> names its value too.
 const CD_WORD = /"[^"]*"|'[^']*'|\S+/g;
-const isFenceDir = (a) => forms(a).some((f) => XDG_VALUE.test(f) || IN_BOARD_DIR.test(f) || IS_CLAUDE_DIR.test(f) || IS_AGENT_DIR.test(f) || IS_HOME_AGENT_DIR.test(f) || IS_OPENCODE_DIR.test(f));
+const isFenceDir = (a) => forms(a).some((f) => XDG_VALUE.test(f) || IN_BOARD_DIR.test(f) || IS_CLAUDE_DIR.test(f) || IS_AGENT_DIR.test(f) || IS_HOME_AGENT_DIR.test(f) || IS_OPENCODE_DIR.test(f) || SYSTEM_FENCE.test(` ${f}`));
+const cdArgument = (seg) => seg.replace(CD, '').replace(REDIRECT_TARGET, ' ').trim().replace(/^-[\w-]+[ \t:]+/, '').replace(/^["']|["']$/g, '');
+const endsAboveSystem = (seg) => forms(` ${cdArgument(seg)}`).some((f) => SYSTEM_ABOVE_DIR.test(f));
 const fenceDir = (seg) => {
   const arg = seg.replace(CD, '').replace(REDIRECT_TARGET, ' ').trim();
   if (isFenceDir(arg.replace(/^["']|["']$/g, ''))) return true;
@@ -2971,7 +2990,7 @@ export function scriptReader(cwd, fs) {
 
 const SEAT_VARS_CHANGE = 'changing CB_ROLE or CB_AGENT (assigning, unsetting or removing either, or clearing the environment with env -i or the like): those two variables are what make this pane a seat, so a command or a child CLI (codex exec, opencode run, claude -p, agy) started without them runs with the dangerous-command rules only, and the guard installer would run. Reading them is fine (echo $CB_ROLE). CB_OPENCODE2_ACTIVE, the mark of a running OpenCode 2.x seat, is held the same way. A test that needs other values sets them in its own child\'s env inside the test file. Only changing the text of a file? Use your file editing tool: a script run from the shell is judged as code, its quoted strings too, so an ordinary word there (unset, env:) can read as this. A change to your seat: cb ask';
 const SEAT_VARS_IN_SCRIPT = 'a script body was read as shell: the guard judges an inline script (a python or node heredoc, -c or -e) as commands, its quoted strings too, and words in this one (unset, export, set, del, env: and the like) read as changing the variables that make this pane a seat, though the command names neither. Nothing ran. Only changing the text of a file? Use your file editing tool. A script that must change its environment: cb ask';
-const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins and its home config folder, the folder $XDG_CONFIG_HOME names, any .pi folder) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
+const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
 // a hidden spelling as plain text: quote pairs and a backslash between letters go (only ever an extra test: the
 // original is tested too, so a Windows path keeps its separators)
 const unhide = (t) => t.replace(/""|''/g, '').replace(/(?<=[a-z])\\(?=[a-z])/gi, '');
@@ -3017,13 +3036,15 @@ const fold = (t) => {
 // nothing leaves hooks.json:: behind
 const noStream = (t) => t.replace(/:(?:\$I30)?:(?:\$(?:DATA|INDEX_ALLOCATION))?(?=[\\/\s"';&|)>]|$)/gi, '');
 const forms = (t) => { const u = unhide(t), n = noStream(t); return [t, u, fold(t), fold(u), n, fold(n), noStream(fold(u))]; };
-const fencePath = (t) => forms(t).some((f) => XDG_VALUE.test(f) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f));
-function redirects(seg, anyTarget) {
+const systemPath = (t) => forms(t).some((f) => SYSTEM_FENCE.test(f));
+const fencePath = (t) => forms(t).some((f) => XDG_VALUE.test(f) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+// also: a relative name that is in the fence from where the shell is
+function redirects(seg, anyTarget, also = null) {
   for (const re of [REDIRECT_TARGET, ARROW_TARGET]) {
     for (const m of seg.matchAll(re)) {
       const target = m[1] ?? '';
       if (!target || target.startsWith('&') || NULL_DEVICE.test(target)) continue;
-      if (anyTarget || fencePath(` ${target}`)) return true;
+      if (anyTarget || fencePath(` ${target}`) || also?.test(` ${target}`)) return true;
     }
   }
   return false;
@@ -3104,24 +3125,29 @@ function fenceWriteOne(command) {
   if (!RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
   if (GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
-  if (!fencePath(text)) return null;
+  const named = fencePath(text);
+  // #5058: a cd toward the machine-wide OpenCode folder, which the command may then name by its relative name
+  if (!named && !(/openco/i.test(text) && SYSTEM_ABOVE.test(text))) return null;
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
-  if (DEFINES_FN.test(blankQuoted(text))) return FENCE;
-  if ((text.match(SEGMENTS) ?? []).some(cutsGitCall)) return FENCE;
-  let inFence = false;
+  if (named && DEFINES_FN.test(blankQuoted(text))) return FENCE;
+  if (named && (text.match(SEGMENTS) ?? []).some(cutsGitCall)) return FENCE;
+  let inFence = false, above = false;
   const printed = lonePrint(command);
   for (const seg of text.match(SEGMENTS) ?? []) {
     // #4590: a cd's own redirect is opened by the shell before cd runs, so it is judged by its own target, never skipped
     if (CD.test(seg)) {
       if (redirects(seg, false)) return FENCE;
-      inFence = fenceDir(seg);
+      inFence = fenceDir(seg) || (above && SYSTEM_RELATIVE.test(` ${cdArgument(seg)}`));
+      above = !inFence && endsAboveSystem(seg);
       continue;
     }
-    const names = fencePath(seg);
+    const relative = above && SYSTEM_RELATIVE.test(seg);
+    const names = relative || fencePath(seg);
     if (!names && !inFence) continue;
-    if (redirects(seg, inFence && !names)) return FENCE;
+    if (redirects(seg, inFence && !names, relative ? SYSTEM_RELATIVE : null)) return FENCE;
     if (writes(seg, printed)) return FENCE;
+    if (MAKES_FOLDER.test(seg) && (relative || systemPath(seg))) return FENCE;
   }
   return null;
 }

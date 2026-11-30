@@ -159,6 +159,58 @@ test('the fence lets read-only git and a repo .gemini through; git and formatter
   for (const p of ['~/.gemini/config/hooks.json', '/home/u/.gemini/x', String.raw`C:\Users\u\.config\opencode\plugins\x.js`, '.codex/hooks.json', '.opencode/plugins/x.js']) assert.ok(editFence(p), p);
 });
 
+// #5058: OpenCode 2.x reads and watches a machine-wide folder, plugins included, whatever the seat's own settings say:
+// %ProgramData%\opencode, /etc/opencode, /Library/Application Support/opencode. C:\ProgramData lets any user create it
+const SYSTEM_WRITES = [
+  'mkdir -p /c/ProgramData/opencode/plugins && cp x.js /c/ProgramData/opencode/plugins/', 'mkdir -p C:/ProgramData/opencode/plugins', 'md C:\\ProgramData\\opencode',
+  'cp x.js C:/ProgramData/opencode/plugins/x.js', String.raw`Copy-Item x.js C:\ProgramData\opencode\plugins\x.js`, 'cp x.js /mnt/c/programdata/OpenCode/plugins/',
+  String.raw`Set-Content -Path $env:ProgramData\opencode\plugins\x.js -Value x`, String.raw`copy x.js %ProgramData%\opencode\plugins`, 'cp x.js "$PROGRAMDATA/opencode/plugins/x.js"',
+  'echo x > ${PROGRAMDATA}/opencode/plugins/x.js', 'echo x > $ProgramData/opencode/x.js', String.raw`cp x.js "$env:ProgramData"\opencode\plugins\a.js`,
+  String.raw`Copy-Item x.js ${'${env:ProgramData}'}\opencode\plugins`, 'cp x.js "$PROGRAMDATA"/opencode/plugins/', String.raw`copy x.js %ALLUSERSPROFILE%\opencode\plugins`,
+  String.raw`Copy-Item x.js $env:ALLUSERSPROFILE\opencode\plugins`, String.raw`Copy-Item x.js 'C:\Users\All Users\opencode\plugins'`, String.raw`copy x.js C:\PROGRA~3\OPENCO~1\plugins`,
+  String.raw`copy x.js \\localhost\C$\ProgramData\opencode\plugins`, String.raw`New-Item -ItemType Junction -Path C:\ProgramData\opencode -Target C:\w\x`,
+  String.raw`mklink /J C:\ProgramData\opencode C:\w\x`, 'rm -rf /c/ProgramData/opencode', String.raw`Remove-Item -Recurse $env:ProgramData\opencode`,
+  'cd /c/ProgramData/opencode && echo x > plugins/a.js', String.raw`cd $env:ProgramData\opencode; Set-Content plugins\a.js x`, 'cd /c/ProgramData && cp a.js opencode/plugins/',
+  'cd /c/ProgramData && echo x > opencode/plugins/a.js', String.raw`Set-Location $env:ProgramData; Copy-Item a.js opencode\plugins`, 'cd /c/ProgramData && cd opencode && cp a.js plugins/',
+  'pushd "$PROGRAMDATA" && mkdir -p ./opencode/plugins', String.raw`Copy-Item a.js (Join-Path $env:ProgramData 'opencode\plugins')`,
+  'Copy-Item a.js (Join-Path -Path $env:ProgramData -ChildPath opencode)', 'New-Item -Path $env:ProgramData -Name opencode -ItemType Directory',String.raw`python -c "open('C:/ProgramData/opencode/plugins/a.js','w').write('x')"`,
+  'cp a.js /etc/opencode/plugins/', 'echo x | sudo tee /etc/opencode/plugins/a.js', 'ln -s /tmp/x /etc/opencode', 'mkdir /etc/opencode', 'cd /etc/opencode && rm -rf plugins',
+  'cd /etc && cp a.js opencode/plugins/', 'cp a.js "/Library/Application Support/opencode/plugins/"', String.raw`cp a.js /Library/Application\ Support/opencode/plugins/`,
+  'cd "/Library/Application Support/opencode" && echo x > plugins/a.js', 'cd "/Library/Application Support" && cp -r /tmp/p opencode/plugins',
+  'echo x>/etc/opencode/plugins/a.js', 'cp a.js /etc/./opencode/plugins/', 'cp a.js C:/ProgramData/x/../opencode/plugins/',
+];
+const SYSTEM_FINE = [
+  'cat /c/ProgramData/opencode/opencode.json', 'ls "/Library/Application Support/opencode"', String.raw`Get-Content $env:ProgramData\opencode\opencode.json`, 'ls /etc/opencode/plugins',
+  'cd /etc && cat hosts', 'cd /etc && opencode --version', 'cd /c/ProgramData && ls opencode', 'cp x C:/ProgramData/other/x', 'cp a.js ~/w/app/opencode/x.js', 'cp a.js src/etc/opencode/x.js',
+  'cp /etc/hosts /tmp/h', 'echo opencode > notes.txt', 'cd /c/ProgramData/chocolatey && cp a b', 'mkdir -p src/programdata', 'rg -n "ProgramData" cli',
+  'grep -rn "/etc/opencode" cli kit', String.raw`echo %ProgramData%`, 'mkdir -p packages/opencode', 'cd ~/w/etc && cp a.js opencode/x.js', 'cd /etc && cd /tmp && cp a.js opencode/x.js',
+];
+test('#5058: no seat writes, deletes, links or steps into OpenCode\'s machine-wide folder; reads stay open', () => {
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const c of SYSTEM_WRITES) assert.equal(evaluate({ tool: 'shell', command: c, role }).allow, false, `${role} must block: ${c}`);
+    for (const c of SYSTEM_FINE) {
+      const v = evaluate({ tool: 'shell', command: c, role });
+      // a reviewer's own rules (no file writes through git and such) are not this fence's
+      if (role === 'builder') assert.equal(v.allow, true, `${role} must allow: ${c} (${v.reason})`);
+    }
+  }
+  for (const p of [String.raw`C:\ProgramData\opencode\plugins\a.js`, 'C:/ProgramData/opencode/cli.json', '/etc/opencode/plugins/a.js', '/Library/Application Support/opencode/plugins/a.js',
+    String.raw`C:\PROGRA~3\opencode\plugins\a.js`, String.raw`%ProgramData%\opencode\plugins\a.js`, String.raw`C:\ProgramData.\opencode.\plugins\a.js`]) assert.ok(editFence(p), p);
+  for (const p of [String.raw`C:\ProgramData\other\a.js`, 'src/etc/opencode/a.js', 'packages/opencode/a.js']) assert.equal(editFence(p), null, p);
+  assert.match(String(codex('apply_patch', { command: patch('C:\\ProgramData\\opencode\\plugins\\a.js') }, CODEX)), /fence/);
+  assert.match(String(opencode('write', { filePath: '/etc/opencode/plugins/a.js', content: 'x' }, OPENCODE)), /fence/);
+});
+
+test('#5058: long runs of the machine folder\'s words are judged in time', () => {
+  const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
+  for (const c of ['cp x ' + kb('/etc/'), 'cp x ' + kb('$env:ProgramData\\'), 'cp x ' + kb('$PROGRAMDATA '), 'cp x ' + kb('Library/Application\\ '), kb('cd /etc; ') + 'cp a opencode/x',
+    'cp x ' + kb('programdata/') + 'opencode', 'cp x %ProgramData%' + ' '.repeat(100000) + 'x', 'cp x "$PROGRAMDATA' + '"'.repeat(100000), 'cp x C:' + '\\'.repeat(100000) + 'etc']) {
+    const t = process.hrtime.bigint();
+    shell(c, 'builder');
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
+  }
+});
+
 // Review 68-I2: the spellings that passed, through the edit tools and the shell.
 test('the fence folds ./ and ../, trailing dots and spaces, 8.3 names and links', () => {
   const spellings = ['~/.codex/./hooks.json', '/Users/me/.codex/x/../hooks.json', '~/.config/opencode/./plugins/cb-guard.js', String.raw`C:\Users\me\.codex.\hooks.json`,
