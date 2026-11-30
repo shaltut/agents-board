@@ -813,6 +813,7 @@ const SHELL_C = new Set(['bash', 'sh', 'zsh', 'su']);
 const RUNS_REST = new Set(['ssh', 'eval', 'xargs', 'iex', 'invoke-expression', 'pwsh', 'powershell']);
 const STRING_RUNNERS = new Set(['script', 'flock']); // -c and --command hand their string to a shell
 const SCRIPT_NAMERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'npx', 'pnpx', 'bunx']); // pnpm run watch is not watch
+const ATTACHED_STRING = /^(?:--command=|-[a-z]*c(?=["']))/; // the option's string written on to it
 const PIPE_RUNNERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'cmd', 'iex', 'invoke-expression']);
 function runnerArg(raw, w, name, piped) {
   const seen = []; // seen[k]: which runners are among the names of words 0 .. k-1
@@ -825,7 +826,7 @@ function runnerArg(raw, w, name, piped) {
       string: s.string || (placed && STRING_RUNNERS.has(n)), watch: s.watch || (placed && n === 'watch') };
     const launches = RUNS_REST_SHELL.has(n) || (LAUNCHERS.has(n) && !SCRIPT_NAMERS.has(n));
     launched ||= launches;
-    lead &&= launches || SHELL_KEYWORD.has(n) || ASSIGNMENT.test(raw[k]);
+    lead = /^[({`]$/.test(raw[k]) || (lead && (launches || SHELL_KEYWORD.has(n) || ASSIGNMENT.test(raw[k])));
   }
   return (i) => {
     if (piped) return true;
@@ -835,7 +836,7 @@ function runnerArg(raw, w, name, piped) {
     if (/^-(?:[a-z]*c|co|com|comm|comma|comman|command)$/.test(flag) && before.shellC) return 'code';
     if (/^\/\/?[ck]$/.test(flag) && before.cmd) return 'code';
     // 'shell' (#5116): a string handed to a shell that no walk of the whole command reads
-    if (((/^-[a-z]*c$/.test(flag) || flag === '--command') && before.string) || (seen[i].string && /^--command=/.test(w[i])) || seen[i].watch) return 'shell';
+    if (((/^-[a-z]*c$/.test(flag) || flag === '--command') && before.string) || (seen[i].string && ATTACHED_STRING.test(raw[i])) || seen[i].watch) return 'shell';
     if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return true; // " $ " is a backtick substitution (scanCommands)
     if (/^["']!/.test(raw[i]) && seen[i].herdr) return true;
     return seen[i].rest;
@@ -3086,7 +3087,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
       while (written < writes.length && writes[written].at <= segment.index + tokens[i].index) applyWrite(vars, writes[written++]);
       const runs = /["']/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i);
       if (runs) {
-        const why = follow(u[i].replace(/^--command=/, ''), runs);
+        const why = follow(u[i].slice(ATTACHED_STRING.exec(w[i])?.[0].length ?? 0), runs);
         if (why) return why;
       }
       if (/^[({`]$/.test(w[i])) { cmd = true; continue; }
