@@ -6,7 +6,7 @@ import type net from 'node:net';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { tick } from '../cli/supervise.ts';
 import { apiBoard, call } from '../cli/board.ts';

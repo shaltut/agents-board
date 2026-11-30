@@ -2,7 +2,7 @@
 // part per repo; the card's stage is its least advanced part's.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { TEST_URL } from './helpers.ts';
 import { freshDb, runCb } from './cb-run.ts';
 

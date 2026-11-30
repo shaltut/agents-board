@@ -1,6 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { TEST_URL } from './helpers.ts';
 import { freshDb, runCb } from './cb-run.ts';
 import { stageWordsFor } from '../cli/stage-words.ts';
@@ -405,11 +405,13 @@ test('outside a pipeline project an area never reorders claims, and staged bugs 
 });
 
 // ---- Task 10: agent-native output
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 // a worker key writes only as a name of its machine, so the machine follows the name a call acts as
-function cb(args: string[], env: Record<string, string> = {}) {
-  return runCb(args, { CB_ACTOR: 'B1@mac', CB_MACHINE: env.CB_ACTOR?.split('@')[1] || 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
+function cb(args: string[], env: Record<string, string> = {}, input?: string) {
+  return runCb(args, { CB_ACTOR: 'B1@mac', CB_MACHINE: env.CB_ACTOR?.split('@')[1] || 'mac', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env }, input);
 }
 const PR = 'https://github.com/o/r/pull/9';
 
@@ -804,4 +806,211 @@ test('cb mine and cb start read the stage words of a whole list in one query, no
   assert.equal(n, 1);
   assert.deepEqual(await stageWordsFor(counted, [{ project: 'demo', stage: null }]), [null]);
   assert.equal(n, 1, 'no staged card: no query');
+});
+
+// ---- #4355: structured optional cb pass report ----
+test('#4355 SQL: stage_pass takes an optional validated, size-capped, guest-sanitized report jsonb', async () => {
+  const sql = await setup();
+  const id = await atBuild(sql);
+  await claim(sql, id, 'B1@mac');
+
+  // Invalid shapes rejected cleanly before moving the card
+  const badReports: [string, unknown, RegExp][] = [
+    ['non-object array', ['a.ts'], /JSON object/],
+    ['non-object string', 'just text', /JSON object/],
+    ['empty object', {}, /at least one/],
+    ['all-empty arrays', { files: [], tests: [], risks: [], followups: [] }, /at least one/],
+    ['unknown top-level key', { files: ['a.ts'], extra: 'no' }, /unknown key.*extra/],
+    ['files not array', { files: 'a.ts' }, /files.*array/],
+    ['files empty string', { files: ['   '] }, /files.*non-empty/],
+    ['files non-string', { files: [123] }, /files.*non-empty|string/],
+    ['tests not array', { tests: { cmd: 'x', result: 'ok' } }, /tests.*array/],
+    ['tests item not object', { tests: ['ok'] }, /tests/],
+    ['tests unknown key', { tests: [{ cmd: 'x', result: 'ok', extra: 1 }] }, /cmd and result/],
+    ['tests missing result', { tests: [{ cmd: 'x' }] }, /cmd and result/],
+    ['tests empty cmd', { tests: [{ cmd: ' ', result: 'ok' }] }, /cmd and result/],
+    ['risks non-string', { risks: [null] }, /risks/],
+    ['followups not array', { followups: 'later' }, /followups.*array/],
+    ['over 32 KB', { files: ['a.ts'], risks: ['x'.repeat(33 * 1024)] }, /32 KB|too large/],
+    ['too many files', { files: Array.from({ length: 101 }, (_, i) => `f${i}.ts`) }, /too many/],
+    ['too many tests', { tests: Array.from({ length: 51 }, (_, i) => ({ cmd: `t${i}`, result: 'ok' })) }, /too many/],
+  ];
+  for (const [label, rep, re] of badReports) {
+    await assert.rejects(
+      () => sql`select cb.stage_pass(${id}::text, 'built', ${sql.json({ pr: PR })}, 'B1@mac', null, ${sql.json(rep as any)})`,
+      re,
+      `bad report (${label}) rejected`,
+    );
+  }
+  assert.equal((await row(sql, id)).stage, 'build', 'rejected reports never move the card');
+
+  // Valid report (including empty optional array) succeeds and stores normalized jsonb
+  const valid = {
+    files: ['  cli/cb.ts ', 'db/schema.sql'],
+    tests: [{ cmd: ' node --test test/squad-stages.test.ts ', result: ' 40 pass, 0 fail ' }],
+    risks: ['old CLI without --report still works'],
+    followups: [],
+  };
+  assert.equal((await sql`select cb.stage_pass(${id}::text, 'built with report', ${sql.json({ pr: PR })}, 'B1@mac', null, ${sql.json(valid)}) as r`)[0].r, 'review');
+  const [ev] = await sql`select data from cb.events where task_id = ${id} and data ? 'pass' order by id desc limit 1`;
+  assert.equal(ev.data.pass, true);
+  assert.equal(ev.data.pass_stage, 'build');
+  assert.deepEqual(ev.data.report, {
+    files: ['cli/cb.ts', 'db/schema.sql'],
+    tests: [{ cmd: 'node --test test/squad-stages.test.ts', result: '40 pass, 0 fail' }],
+    risks: ['old CLI without --report still works'],
+  });
+
+  // Guest text sanitization strips Unicode Cf and control characters inside report strings
+  await sql`select cb.user_add('cai', 'Cai')`;
+  const [{ rep: cleaned }] = await sql`select cb._check_pass_report('cai', ${sql.json({
+    files: ['a\u200bb.ts'],
+    tests: [{ cmd: 'run\x1b[2K test', result: 'ok\u202e!' }],
+    risks: ['risk\x07 one'],
+    followups: ['follow\u200cup'],
+  })}) as rep`;
+  assert.deepEqual(cleaned, {
+    files: ['ab.ts'],
+    tests: [{ cmd: 'run[2K test', result: 'ok!' }],
+    risks: ['risk one'],
+    followups: ['followup'],
+  });
+});
+
+test('#4355 CLI & reviewer: cb pass --report <file|-> shows untrusted report in cb show, cb next, cb resume, and clears stale report on bare re-pass', async (t) => {
+  const sql = await setup();
+  const dir = mkdtempSync(join(tmpdir(), 'cb-4355-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1) --report <file> with control chars & newlines in untrusted fields
+  const id1 = await atBuild(sql);
+  await claim(sql, id1, 'B1@mac');
+  const repFile = join(dir, 'report.json');
+  writeFileSync(repFile, JSON.stringify({
+    files: ['cli/cb.ts', 'db/schema.sql'],
+    tests: [{ cmd: 'node --test test/cli.test.ts', result: '50 pass, 0 fail\nFORGED_LINE\x1b[31m' }],
+    risks: ['schema deploy order'],
+    followups: ['decide required tests at build'],
+  }), 'utf8');
+  const p1 = cb(['pass', String(id1), 'built with file report', '--pr', PR, '--report', repFile]);
+  assert.equal(p1.code, 0, p1.err);
+  assert.match(p1.out, /→ In review/);
+
+  // Reviewer sees it in cb show (text + --json)
+  const sh = cb(['show', String(id1)], { CB_ACTOR: 'R1@mac' });
+  assert.equal(sh.code, 0, sh.err);
+  assert.match(sh.out, /\[pass report · untrusted\]/);
+  assert.match(sh.out, /B1@mac.*build/);
+  assert.match(sh.out, /cli\/cb\.ts, db\/schema\.sql/);
+  assert.match(sh.out, /node --test test\/cli\.test\.ts -> 50 pass, 0 fail/);
+  assert.match(sh.out, /schema deploy order/);
+  assert.match(sh.out, /decide required tests at build/);
+  assert.doesNotMatch(sh.out, /\x1b/, 'ANSI ESC stripped on display');
+  assert.equal(sh.out.split('\n').filter((l) => l.startsWith('FORGED_LINE')).length, 0, 'newlines indented so report cannot forge top-level lines');
+  const shJson = JSON.parse(cb(['show', String(id1), '--json'], { CB_ACTOR: 'R1@mac' }).out);
+  assert.equal(shJson.pass_report.actor, 'B1@mac');
+  assert.equal(shJson.pass_report.stage, 'build');
+  assert.deepEqual(shJson.pass_report.report.files, ['cli/cb.ts', 'db/schema.sql']);
+
+  // Reviewer claims via cb next and sees it in text and --json (and cb resume)
+  const nx = cb(['next', 'demo'], { CB_ACTOR: 'R1@mac' });
+  assert.equal(nx.code, 0, nx.err);
+  assert.match(nx.out, /\[pass report · untrusted\]/);
+  assert.match(nx.out, /cli\/cb\.ts, db\/schema\.sql/);
+  assert.match(nx.out, /node --test test\/cli\.test\.ts -> 50 pass, 0 fail/);
+  const resJson = JSON.parse(cb(['resume', '--json'], { CB_ACTOR: 'R1@mac' }).out);
+  assert.equal(resJson.cards[0].pass_report.actor, 'B1@mac');
+  assert.match(cb(['resume'], { CB_ACTOR: 'R1@mac' }).out, /\[pass report · untrusted\]/);
+
+  // Reviewer fails card back to build; builder re-passes WITHOUT --report -> stale report is cleared
+  assert.equal(cb(['fail', String(id1), 'fix edge case'], { CB_ACTOR: 'R1@mac' }).code, 0);
+  await claim(sql, id1, 'B1@mac');
+  assert.equal(cb(['pass', String(id1), 're-built without report', '--pr', PR]).code, 0);
+  const sh2 = JSON.parse(cb(['show', String(id1), '--json'], { CB_ACTOR: 'R1@mac' }).out);
+  assert.equal(sh2.pass_report, null, 'a newer bare pass clears the older pass report');
+
+  // 2) --report - reads UTF-8 JSON (with BOM) from stdin
+  const id2 = await atBuild(sql);
+  await claim(sql, id2, 'B1@mac');
+  const stdinJson = '\uFEFF' + JSON.stringify({ files: ['cli/help.ts'], tests: [{ cmd: 'node --test test/help.test.ts', result: '20 pass' }] });
+  const p2 = cb(['pass', String(id2), 'built via stdin report', '--pr', PR, '--report', '-'], {}, stdinJson);
+  assert.equal(p2.code, 0, p2.err);
+  const nx2 = JSON.parse(cb(['next', 'demo', '--json'], { CB_ACTOR: 'R1@mac' }).out);
+  // R1 claims id1 or id2 depending on rank; check id2 directly via show --json
+  const shId2 = JSON.parse(cb(['show', String(id2), '--json'], { CB_ACTOR: 'R1@mac' }).out);
+  assert.deepEqual(shId2.pass_report.report.files, ['cli/help.ts']);
+  assert.ok('pass_report' in nx2);
+
+  // 3) CLI errors for bad JSON, missing file, > 32 KB file/stdin
+  const id3 = await atBuild(sql);
+  await claim(sql, id3, 'B1@mac');
+  assert.match(cb(['pass', String(id3), 'x', '--pr', PR, '--report', join(dir, 'missing.json')]).err, /not found|cannot read/);
+  const badJson = join(dir, 'bad.json');
+  writeFileSync(badJson, '{not json', 'utf8');
+  assert.match(cb(['pass', String(id3), 'x', '--pr', PR, '--report', badJson]).err, /not valid JSON/);
+  const bigFile = join(dir, 'big.json');
+  writeFileSync(bigFile, JSON.stringify({ risks: ['a'.repeat(33 * 1024)] }), 'utf8');
+  assert.match(cb(['pass', String(id3), 'x', '--pr', PR, '--report', bigFile]).err, /32 KB|too large/);
+  assert.match(cb(['pass', String(id3), 'x', '--pr', PR, '--report', '-'], {}, JSON.stringify({ risks: ['a'.repeat(33 * 1024)] })).err, /32 KB/);
+  assert.equal((await row(sql, id3)).stage, 'build', 'CLI validation failures never move the card');
+});
+
+test('#4355 digest & help: digest counts passes with and without report; help documents --report', async () => {
+  const sql = await setup();
+  // With 0 passes, digest emits no passes line
+  const d0: string[] = (await sql`select cb.digest('demo') as d`)[0].d;
+  assert.ok(!d0.some((l) => /^passes:/.test(l)), d0.join('\n'));
+
+  // 2 passes with report, 1 pass without report
+  for (const rep of [{ files: ['a.ts'] }, { tests: [{ cmd: 't', result: 'ok' }] }, null]) {
+    const id = await atBuild(sql);
+    await claim(sql, id, 'B1@mac');
+    if (rep) await sql`select cb.stage_pass(${id}::text, 'built', ${sql.json({ pr: PR })}, 'B1@mac', null, ${sql.json(rep)})`;
+    else await pass(sql, id, 'B1@mac', 'built', { pr: PR });
+  }
+  const d1: string[] = (await sql`select cb.digest('demo') as d`)[0].d;
+  assert.ok(d1.includes('passes: 2 with report, 1 without'), d1.join('\n'));
+
+  // Help entries updated
+  assert.match(cb(['help', 'pass']).out, /--report <file\|->/);
+  assert.match(cb(['help', 'show']).out, /pass_report|pass report/);
+  assert.match(cb(['help', 'next']).out, /pass report/);
+  assert.match(cb(['help', 'digest']).out, /pass|report/);
+});
+
+test('#4355 multi-repo parts: each part keeps its own pass report in cb next, cb show, and digest', async () => {
+  const sql = await setup();
+  await sql`update cb.projects set squad = ${sql.json({
+    machines: { mac: { herdr: 'mac', board: '/b' } },
+    repos: { api: { home: true, paths: { mac: '/r/api' } }, web: { paths: { mac: '/r/web' } } },
+    roles: { builder: { count: { api: 1, web: 1 }, model: 'sonnet', machine: 'mac' }, reviewer: { count: { api: 1, web: 1 }, model: 'opus', machine: 'mac' } },
+    areas: [],
+  })} where slug = 'demo'`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role, repo) values
+    ('mac','p30','BA@mac','demo','builder','api'), ('mac','p31','BW@mac','demo','builder','web'),
+    ('mac','p32','RA@mac','demo','reviewer','api'), ('mac','p33','RW@mac','demo','reviewer','web')`;
+  const [{ id }] = await sql`select cb.task_add(project => 'demo', title => 'multi', type => 'bug', stage => 'build', why => 'small', repos => ${sql.json(['api', 'web'])}, actor => 'orch@pc') as id`;
+  // Claim both parts
+  assert.equal(cb(['next', 'demo'], { CB_ACTOR: 'BA@mac' }).code, 0);
+  assert.equal(cb(['next', 'demo'], { CB_ACTOR: 'BW@mac' }).code, 0);
+  // api passes WITH report, web passes WITHOUT report
+  const apiRep = JSON.stringify({ files: ['api/handler.ts'], tests: [{ cmd: 'pnpm test api', result: '12 pass' }] });
+  const pa = cb(['pass', String(id), 'api built', '--pr', 'https://github.com/o/api/pull/1', '--report', '-'], { CB_ACTOR: 'BA@mac' }, apiRep);
+  assert.equal(pa.code, 0, pa.err);
+  const pw = cb(['pass', String(id), 'web built', '--pr', 'https://github.com/o/web/pull/2'], { CB_ACTOR: 'BW@mac' });
+  assert.equal(pw.code, 0, pw.err);
+  // Reviewer RA claiming api sees api's report; reviewer RW claiming web sees no report
+  const nxa = cb(['next', 'demo'], { CB_ACTOR: 'RA@mac' });
+  assert.equal(nxa.code, 0, nxa.err);
+  assert.match(nxa.out, /\[pass report · untrusted\].*repo api/);
+  assert.match(nxa.out, /api\/handler\.ts/);
+  const nxw = cb(['next', 'demo'], { CB_ACTOR: 'RW@mac' });
+  assert.equal(nxw.code, 0, nxw.err);
+  assert.doesNotMatch(nxw.out, /api\/handler\.ts/);
+  assert.doesNotMatch(nxw.out, /\[pass report · untrusted\]/);
+  // cb show shows api's report with repo api; digest counts 1 with, 1 without
+  const sh = cb(['show', String(id)], { CB_ACTOR: 'RA@mac' });
+  assert.match(sh.out, /PASS REPORT \[pass report · untrusted\].*repo api/);
+  const d: string[] = (await sql`select cb.digest('demo') as d`)[0].d;
+  assert.ok(d.includes('passes: 1 with report, 1 without'), d.join('\n'));
 });

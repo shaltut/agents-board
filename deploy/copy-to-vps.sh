@@ -17,6 +17,15 @@ VPS=${VPS:-vps2}
 DIR=/opt/claude-board/deploy
 PGBIN=${PGBIN:-"/c/Program Files/PostgreSQL/16/bin"}
 DB=${DB:-claude_board}   # the PC database to copy (tests: DB=claude_board_test_upgrade)
+# --- the PC cluster's password (#4946): for the local psql and pg_dump only, never printed and never exported (ssh, scp
+# and docker get none), and with require_auth, so whatever holds the port is never sent the password itself. Run this
+# from the checkout that holds the cluster, or set PGPASSWORD from that checkout's .pgdata/cb-password yourself
+PCPASS="${PGPASSWORD:-}"; unset PGPASSWORD
+if [ -z "$PCPASS" ] && [ -f .pgdata/cb-password ]; then PCPASS="$(cat .pgdata/cb-password)"; fi
+local_pg() {
+  if [ -n "$PCPASS" ]; then PGPASSWORD="$PCPASS" PGREQUIREAUTH=scram-sha-256 PGSSLMODE=disable "$@"; else "$@"; fi
+}
+# --- end of the password block
 FINAL=0; [ "${1:-}" = --final ] && FINAL=1
 DUMP="$(mktemp -d)/cb-copy.dump"
 say() { printf '\n== %s\n' "$*"; }
@@ -36,15 +45,15 @@ if [ $FINAL = 1 ]; then
     echo "the PC board server still answers on :4747. Stop it first (Ctrl+C in its window), then run this again."; exit 1
   fi
   # read-only, not a Postgres restart: a Postgres started from an agent's session on this PC once crashed (no desktop)
-  "$PGBIN/psql.exe" -h 127.0.0.1 -p 5434 -U cb -d postgres -Atq -c "alter database \"$DB\" set default_transaction_read_only = on" \
+  local_pg "$PGBIN/psql.exe" -h 127.0.0.1 -p 5434 -U cb -d postgres -Atq -c "alter database \"$DB\" set default_transaction_read_only = on" \
     -c "select count(pg_terminate_backend(pid)) from pg_stat_activity where datname = '$DB' and pid <> pg_backend_pid()" >/dev/null
   echo "the PC's $DB is read-only now"
 fi
 
 say "dumping the PC's board"
-"$PGBIN/pg_dump.exe" -h 127.0.0.1 -p 5434 -U cb -d "$DB" -Fc -f "$DUMP"
+local_pg "$PGBIN/pg_dump.exe" -h 127.0.0.1 -p 5434 -U cb -d "$DB" -Fc -f "$DUMP"
 COUNTS="select (select count(*) from cb.tasks)||' tasks, '||(select count(*) from cb.questions)||' questions, '||(select count(*) from cb.events)||' events'"
-echo "PC: $("$PGBIN/psql.exe" -h 127.0.0.1 -p 5434 -U cb -d "$DB" -Atc "$COUNTS")"
+echo "PC: $(local_pg "$PGBIN/psql.exe" -h 127.0.0.1 -p 5434 -U cb -d "$DB" -Atc "$COUNTS")"
 SUM=$(md5sum "$DUMP" | cut -d' ' -f1)
 echo "$(du -h "$DUMP" | cut -f1) dump, md5 $SUM"
 

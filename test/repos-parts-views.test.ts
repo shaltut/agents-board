@@ -2,7 +2,7 @@
 // (resume, the supervisor's holds and closing marks, stalls, the digest), and parts show in plain words.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import postgres from 'postgres';
+import { postgres } from './helpers.ts';
 import { TEST_URL } from './helpers.ts';
 import { freshDb, machineFor, runCb } from './cb-run.ts';
 

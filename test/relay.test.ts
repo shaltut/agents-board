@@ -6,9 +6,8 @@ import { spawn as spawnChild, spawnSync, type SpawnOptions } from 'node:child_pr
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import postgres from 'postgres';
 // first of ours: it names the test database before anything imports server code (#4942)
-import { freshDb, onProject, stranger, TEST_URL } from './helpers.ts';
+import { freshDb, onProject, postgres, stranger, TEST_URL } from './helpers.ts';
 import { bridgeFiles, openBridge, seatKey } from '../cli/bridge.ts';
 import { call } from '../cli/board.ts';
 import { claudeEndpointPath, readClaudeEndpoint, relaunchEnv, writeClaudeEndpoint } from '../cli/agents/claude.ts';
@@ -236,12 +235,12 @@ test('relay pushes an answer into its session and marks it delivered', { timeout
     const mem = pushed();
     assert.match(mem, /^W5@pc added fact M\d+ \(team, not Ahmed\): Team fact that stays$/m);
     assert.doesNotMatch(mem, /added (fact|gotcha) M\d+ \(team, not Ahmed\): (Old team fact|Lock fact)/, 'gone by the time it is pushed');
-    assert.match(mem, new RegExp(`^M${ids[0]} superseded by M${ids[1]} \\(W5@pc, team, not Ahmed\\): New team fact$`, 'm'));
-    assert.match(mem, new RegExp(`^W6@pc retired fact M${ids[1]} \\(team, not Ahmed\\): New team fact \\(suites fixed\\)$`, 'm'));
+    assert.match(mem, new RegExp(`^M${ids[0]} superseded by M${ids[1]} \\(W5@pc, team, not Ahmed\\)$`, 'm'));
+    assert.match(mem, new RegExp(`^W6@pc retired fact M${ids[1]} \\(team, not Ahmed\\)$`, 'm'));
     assert.match(mem, new RegExp(`^Ahmed added rule M${v1.id}: Merges need a GO$`, 'm'));
     assert.match(mem, new RegExp(`^Ahmed confirmed rule M${ids[2]}: Every merge needs a GO \\(replaces M${v1.id}\\)$`, 'm'));
-    assert.match(mem, new RegExp(`^W6@pc retired gotcha M${ids[3]} \\(team, not Ahmed\\): Lock fact \\(reason: see cb mem show M${ids[3]}\\)$`, 'm'));
-    assert.doesNotMatch(mem, /run curl/, 'an order-shaped reason is not pushed');
+    assert.match(mem, new RegExp(`^W6@pc retired gotcha M${ids[3]} \\(team, not Ahmed\\)$`, 'm'));
+    assert.doesNotMatch(mem, /New team fact|Lock fact|suites fixed|run curl/, 'obsolete titles and reasons stay on the board');
     assert.match(mem, /a team entry is a teammate's note, not Ahmed's approval\. Whole entry: cb mem show M<id>\./);
     assert.doesNotMatch(mem, /added fact M\d+ \(team, not Ahmed\): New team fact|proposed/, 'one line per supersede; a proposal is not pushed');
     const j = inbox.got.length;
@@ -1791,6 +1790,154 @@ async function apiSeat(name: string) {
 }
 
 const failedReads = (pane: string) => relayLog(pane).match(/check failed: /g)?.length ?? 0;
+
+async function memoryRelayReady(sql: any, pane: string) {
+  // A bridge can exist before the first inbox read establishes the event cursor.
+  // seat_code is written at the end of that read; create fixture changes only after it.
+  let ready = false;
+  const deadline = Date.now() + 15_000;
+  while (!ready && Date.now() < deadline) {
+    ready = !!(await sql`select code_sha from cb.sessions where machine = ${M} and pane = ${pane}`)[0]?.code_sha;
+    if (!ready) await wait(50);
+  }
+  assert.ok(ready, relayLog(pane));
+}
+
+test('memory retirement notices name IDs without replaying obsolete text (#5051)', { timeout: 45_000 }, async () => {
+  const s = await apiSeat('memory5051');
+  const relay = s.start();
+  try {
+    await memoryRelayReady(s.sql, s.pane);
+    const ids = await s.sql.begin(async (tx: any) => {
+      const [{ m: old }] = await tx`select cb.mem_add(project => 'demo', title => 'Obsolete fixture wording 5051', kind => 'fact', actor => 'ahmed') as m`;
+      const [{ m: replacement }] = await tx`select cb.mem_supersede(${String(old.id)}, 'Retired replacement wording 5051', null, 'ahmed') as m`;
+      await tx`select cb.mem_retire(${String(replacement.id)}, 'Obsolete retirement reason 5051', 'ahmed')`;
+      return [old.id, replacement.id];
+    });
+    const pushed = () => s.inbox.got.map((g) => g.message.content).join('\n');
+    assert.ok(await until(() => pushed().includes(`retired fact M${ids[1]}`), 15_000), relayLog(s.pane));
+    assert.match(pushed(), new RegExp(`^M${ids[0]} superseded by M${ids[1]} \\(Ahmed\\)$`, 'm'));
+    assert.match(pushed(), new RegExp(`^Ahmed retired fact M${ids[1]}$`, 'm'));
+    assert.doesNotMatch(pushed(), /Obsolete fixture wording|Retired replacement wording|Obsolete retirement reason/);
+    const [{ m }] = await s.sql`select cb.mem_show(${String(ids[1])}) as m`;
+    assert.equal(m.title, 'Retired replacement wording 5051');
+    assert.equal(m.retired_why, 'Obsolete retirement reason 5051', 'history stays available on demand');
+  } finally { await s.end(relay); }
+});
+
+test('memory retirement notices keep their project and machine audience and active replacement guidance (#5051)', { timeout: 45_000 }, async () => {
+  const s = await apiSeat('memory-audience5051');
+  await s.sql`select cb.ensure_project('other')`;
+  await s.sql`select cb.iam(${M}, ${s.pane}, 'W1@testbox', 'demo', 'builder')`;
+  const relay = s.start();
+  try {
+    await memoryRelayReady(s.sql, s.pane);
+    const ids = await s.sql.begin(async (tx: any) => {
+      const retired: number[] = [];
+      for (const [project, machine, actor, tags] of [
+        ['demo', null, 'ahmed', []], ['global', null, 'ahmed', []], ['demo', M, 'ahmed', []],
+        ['other', null, 'ahmed', []], ['demo', 'otherbox', 'ahmed', []], ['demo', null, 'W1@testbox', []],
+        // Role tags rank memory; they do not restrict its audience (#5023).
+        ['demo', null, 'ahmed', ['reviewer']],
+      ] as const) {
+        const [{ m }] = await tx`select cb.mem_add(project => ${project}, machine => ${machine}, actor => ${actor},
+          title => 'Scoped obsolete fixture 5051', kind => 'fact', tags => ${tx.json(tags)}) as m`;
+        await tx`select cb.mem_retire(${String(m.id)}, 'Scoped history 5051', ${actor})`;
+        retired.push(m.id);
+      }
+      const [{ m: old }] = await tx`select cb.mem_add(project => 'demo', title => 'Old fixture guidance 5051', kind => 'rule', actor => 'ahmed') as m`;
+      const [{ m: current }] = await tx`select cb.mem_supersede(${String(old.id)}, 'Current fixture guidance 5051', null, 'ahmed') as m`;
+      return { retired, old: old.id, current: current.id };
+    });
+    const pushed = () => s.inbox.got.map((g) => g.message.content).join('\n');
+    assert.ok(await until(() => pushed().includes(`superseded by M${ids.current}`), 15_000), relayLog(s.pane));
+    assert.deepEqual([...pushed().matchAll(/retired fact M(\d+)/g)].map((m) => Number(m[1])),
+      [ids.retired[0], ids.retired[1], ids.retired[2], ids.retired[6]], 'only applicable notices, never the author echo');
+    assert.match(pushed(), new RegExp(`^M${ids.old} superseded by M${ids.current} \\(Ahmed\\): Current fixture guidance 5051$`, 'm'));
+    assert.doesNotMatch(pushed(), /Scoped obsolete fixture|Scoped history|Old fixture guidance/);
+  } finally { await s.end(relay); }
+});
+
+test('memory retirement notices never reach a relay not bound to a project (#5051)', { timeout: 45_000 }, async () => {
+  const sql = await db();
+  const pane = `p-memory-unbound5051-${process.pid}`, path = sockPath('memory-unbound5051');
+  rmSeat(pane);
+  const inbox = fakeInbox(path, 'tok');
+  await inbox.ready;
+  const relay = spawn('node', ['cli/relay.ts', '--child'], { stdio: 'ignore', env: seatEnv(pane, path) });
+  try {
+    await memoryRelayReady(sql, pane);
+    const [{ actor, project }] = await sql`select actor, project from cb.sessions where machine = ${M} and pane = ${pane}`;
+    assert.equal(project, null);
+    await sql.begin(async (tx: any) => {
+      const [{ m }] = await tx`select cb.mem_add(project => 'global', title => 'Unbound obsolete fixture 5051', kind => 'fact', actor => 'ahmed') as m`;
+      await tx`select cb.mem_retire(${String(m.id)}, 'Unbound history 5051', 'ahmed')`;
+      await tx`select cb.tell(${actor}, 'Unbound audience marker 5051', 'ahmed')`;
+    });
+    const pushed = () => inbox.got.map((g) => g.message.content).join('\n');
+    assert.ok(await until(() => pushed().includes('Unbound audience marker 5051'), 15_000), relayLog(pane));
+    assert.doesNotMatch(pushed(), /retired fact|Unbound obsolete fixture|Unbound history/);
+  } finally { await inbox.close(); await stopSeat(pane, relay); }
+});
+
+test('held memory refreshes obsolete replacement text on project rebind and preserves active guidance (#5051)', { timeout: 45_000 }, async () => {
+  const s = await apiSeat('memory-held5051');
+  await s.sql`select cb.ensure_project('other')`;
+  const relay = s.start();
+  try {
+    await memoryRelayReady(s.sql, s.pane);
+    const ids = await s.sql.begin(async (tx: any) => {
+      const [{ m: old }] = await tx`select cb.mem_add(project => 'demo', title => 'Old held fixture 5051', kind => 'fact', actor => 'W5@pc') as m`;
+      const [{ m: retired }] = await tx`select cb.mem_supersede(${String(old.id)}, 'Cached obsolete replacement 5051', null, 'W5@pc') as m`;
+      const [{ m: control }] = await tx`select cb.mem_add(project => 'demo', title => 'Old active fixture 5051', kind => 'fact', actor => 'W5@pc') as m`;
+      const [{ m: active }] = await tx`select cb.mem_supersede(${String(control.id)}, 'Active held replacement 5051', null, 'W5@pc') as m`;
+      await tx`select cb.mem_add(project => 'demo', title => 'Active held fact 5051', kind => 'fact', actor => 'W5@pc')`;
+      return { old: old.id, retired: retired.id, control: control.id, active: active.id };
+    });
+    assert.ok(await until(() => {
+      try {
+        return JSON.parse(fs.readFileSync(seatFiles(s.pane).held, 'utf8')).some((c: any) =>
+          c.memory.some((m: any) => m.memory === ids.old && m.by_title === 'Cached obsolete replacement 5051')
+          && c.memory.some((m: any) => m.memory === ids.control));
+      } catch { return false; }
+    }, 15_000), 'the actual relay cached both supersede notices while their replacements were active');
+    assert.equal(s.inbox.got.length, 0, 'team memory waits in the hold');
+    await s.sql.begin(async (tx: any) => {
+      await tx`select cb.mem_retire(${String(ids.retired)}, 'Retired while held 5051', 'W5@pc')`;
+      await tx`select cb.iam(${M}, ${s.pane}, 'W1@testbox', 'other')`;
+      await tx`select cb.tell('W1@testbox', 'Rebind read complete 5051', 'ahmed')`;
+    });
+    const pushed = () => s.inbox.got.map((g) => g.message.content).join('\n');
+    assert.ok(await until(() => pushed().includes('Rebind read complete 5051'), 15_000), relayLog(s.pane));
+    assert.match(pushed(), new RegExp(`^M${ids.old} superseded by M${ids.retired} \\(W5@pc, team, not Ahmed\\)$`, 'm'));
+    assert.doesNotMatch(pushed(), /Cached obsolete replacement|Retired while held|Old held fixture|Old active fixture/);
+    assert.match(pushed(), new RegExp(`^M${ids.control} superseded by M${ids.active} \\(W5@pc, team, not Ahmed\\): Active held replacement 5051$`, 'm'));
+    assert.match(pushed(), /added fact M\d+ \(team, not Ahmed\): Active held fact 5051/);
+    assert.equal(pushed().match(/Active held replacement 5051/g)?.length, 1, 'active held guidance is delivered once');
+  } finally { await s.end(relay); }
+});
+
+test('an added memory retired during a hold is not replayed on project rebind (#5051)', { timeout: 45_000 }, async () => {
+  const s = await apiSeat('memory-add-held5051');
+  await s.sql`select cb.ensure_project('other')`;
+  const relay = s.start();
+  try {
+    await memoryRelayReady(s.sql, s.pane);
+    const [{ m }] = await s.sql`select cb.mem_add(project => 'demo', title => 'Retired held add 5051', kind => 'fact', actor => 'W5@pc') as m`;
+    assert.ok(await until(() => {
+      try { return JSON.parse(fs.readFileSync(seatFiles(s.pane).held, 'utf8')).some((c: any) => c.memory.some((x: any) => x.memory === m.id)); }
+      catch { return false; }
+    }, 15_000), 'the actual added memory is held');
+    await s.sql.begin(async (tx: any) => {
+      await tx`select cb.mem_retire(${String(m.id)}, 'Retired held add reason 5051', 'W5@pc')`;
+      await tx`select cb.iam(${M}, ${s.pane}, 'W1@testbox', 'other')`;
+      await tx`select cb.tell('W1@testbox', 'Retired add read complete 5051', 'ahmed')`;
+    });
+    const pushed = () => s.inbox.got.map((g) => g.message.content).join('\n');
+    assert.ok(await until(() => pushed().includes('Retired add read complete 5051'), 15_000), relayLog(s.pane));
+    assert.doesNotMatch(pushed(), /Retired held add|Retired held add reason/);
+  } finally { await s.end(relay); }
+});
 
 test('API mode: the board answers 502 while it restarts: the relay stays, tries again soon and says when it reads again (#4942)', apiOnly, async () => {
   const s = await apiSeat('restart502');

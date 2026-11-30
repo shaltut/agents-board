@@ -19,7 +19,7 @@ import { clearOpencodeEndpoint, normalizeAbs, OPENCODE_MODEL, validPort, writeOp
 
 export type Child = { stdout: NodeJS.ReadableStream | null; endStdin(): void; kill(): void; exited: Promise<number> };
 export type PreparedSeatConfig = { root: string; guardPath: string; cleanup(): void };
-export type SeatConfigInput = { env: NodeJS.ProcessEnv; machine: string; pane: string; cwd?: string; seatConfig?: Record<string, unknown> };
+export type SeatConfigInput = { env: NodeJS.ProcessEnv; machine: string; pane: string; cwd?: string; seatConfig?: Record<string, unknown>; say?: (line: string) => void };
 export type LaunchDeps = {
   /** What `opencode2 --version` prints. */
   version(): string;
@@ -63,10 +63,13 @@ export function realPrepareSeatConfig(input: SeatConfigInput, win32 = process.pl
   mkdirSync(pluginsDir, { mode: 0o700 });
   const guardPath = join(pluginsDir, 'cb-guard-v2.js');
   writeFileSync(guardPath, guardSrc, { mode: 0o600 });
-  // #4971: OPENCODE_DISABLE_PROJECT_CONFIG=1 stops project plugin hot-loading and also skips repo AGENTS.md/CLAUDE.md,
-  // so copy vetted repo instruction files (in-repo realpath, 256 KB cap) into the fenced per-seat folder and forward
-  // only those copies via `instructions` in per-seat opencode.json (OpenCode re-reads instruction paths on change).
-  const vettedRules = input.cwd ? opencode2RepoRules(input.cwd) : [];
+  // #4971, #5066: OPENCODE_DISABLE_PROJECT_CONFIG=1 stops project plugin hot-loading and also skips repo
+  // AGENTS.md/CLAUDE.md, so copy vetted repo instruction files (in-repo realpath, nlink <= 1, post-open dev/ino check,
+  // 256 KB cap) into the fenced per-seat folder and forward only those copies via `instructions` in per-seat opencode.json.
+  const say = input.say ?? ((line: string) => { process.stderr.write(`${line}\n`); });
+  const vettedRules = input.cwd ? opencode2RepoRules(input.cwd, {
+    onSkip: ({ path, reason }) => say(`cb: skipped repo rules file ${JSON.stringify(path.replace(/\\/g, '/')).slice(0, 200)}: ${reason}`),
+  }) : [];
   const instructions: string[] = [];
   if (vettedRules.length) {
     const rulesDir = join(ocDir, 'rules');
@@ -129,7 +132,7 @@ export async function launchOpencode2(o: LaunchOptions, deps: LaunchDeps): Promi
   let seatCfg: PreparedSeatConfig;
   try {
     seatCfg = (deps.prepareSeatConfig ?? realPrepareSeatConfig)({
-      env: o.env, machine: o.machine, pane: o.pane, cwd: o.cwd, seatConfig: deps.seatConfig,
+      env: o.env, machine: o.machine, pane: o.pane, cwd: o.cwd, seatConfig: deps.seatConfig, say: deps.say,
     });
   } catch (e) {
     return refuse((e as Error).message);
