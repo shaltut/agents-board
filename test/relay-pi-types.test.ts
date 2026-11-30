@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 test('#5168: relay-pi.test.ts has no TypeScript diagnostics', { timeout: 60_000 }, () => {
   const compiler = join(dirname(fileURLToPath(import.meta.resolve('typescript/package.json'))), 'bin', 'tsc');
-  const r = spawnSync(process.execPath, [compiler, '--noEmit', '--pretty', 'false', '--allowImportingTsExtensions',
+  const r = spawnSync(process.execPath, [compiler, '--noEmit', '--pretty', 'false', '--allowJs', '--allowImportingTsExtensions',
     '--module', 'nodenext', '--target', 'esnext', '--types', 'node', '--skipLibCheck', 'test/relay-pi.test.ts'],
     { encoding: 'utf8', timeout: 45_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
   assert.equal(r.error, undefined);
