@@ -264,7 +264,17 @@ async function pushCopy(was: HeldCopy, i: any) {
   const has = (l: any[] | undefined) => new Set((l ?? []).map((x: any) => Number(x.id)));
   const ms = has(i.messages), bs = has(i.broadcasts), xs = has(i.memory), es = has(i.events);
   const messages = was.messages.filter((m) => !ms.has(Number(m.id))), broadcasts = was.broadcasts.filter((b) => !bs.has(Number(b.id)));
-  const memory = was.memory.filter((x) => !xs.has(Number(x.id))), events = (was.events ?? []).filter((e) => !es.has(Number(e.id)));
+  const memory = [];
+  for (const x of was.memory.filter((x) => !xs.has(Number(x.id)))) {
+    if (['supersede', 'add', 'confirm'].includes(x.action)) {
+      // A copy may outlive its entry or replacement, outside the current inbox's project.
+      const current = await mark('mem_show', { id: String(x.action === 'supersede' ? x.by : x.memory) });
+      requireSeat();
+      if (x.action === 'supersede') memory.push({ ...x, by_title: current.status === 'active' ? current.title : null });
+      else if (current.status === 'active') memory.push({ ...x, title: current.title });
+    } else memory.push(x);
+  }
+  const events = (was.events ?? []).filter((e) => !es.has(Number(e.id)));
   if (!messages.length && !broadcasts.length && !memory.length && !events.length) return;
   await deliver(seat, format({ broadcasts, messages, memory, events, answers: [], next_work: [] }));
   log(`pushed ${messages.length} messages, ${broadcasts.length} broadcasts, ${memory.length} memory, ${events.length} events held before a bind`);
