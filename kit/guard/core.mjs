@@ -43,7 +43,9 @@ const blankQuoted = (text) => replaceQuoted(text, () => '""');
 const PS_STRING_AT = /"(?:\\.|[^"\\$`])*"/y;
 const PS_STRING_BODY = /(?:\\.|[^"\\$`])*/y;
 // A message command plus its same-line args: quoted runs, escaped pairs or bare words (stops at ; & | newline).
-const MESSAGE_HEAD = String.raw`\bcb[ \t]+(?:tell|ask|log|add|bug|done|move|fail|pass|edit)\b|\bgit[ \t]+commit\b|\bgh[ \t]+pr[ \t]+(?:create|comment|review)\b|\bherdr(?:[ \t]+--machine[ \t]+\S+)?[ \t]+agent[ \t]+prompt\b`;
+// #4932: cb by path (node cli/cb.ts), --as before the command, the other commands that carry a note (block, reply,
+// broadcast, huddle open/say/close, mem add), and git -C <dir> commit
+const MESSAGE_HEAD = String.raw`\bcb(?:\.ts)?[ \t]+(?:--as[ \t]+\S+[ \t]+)?(?:(?:tell|ask|log|add|bug|done|move|fail|pass|edit|block|reply|broadcast)|(?:huddle[ \t]+(?:open|say|close)|mem[ \t]+add))\b|\bgit(?:[ \t]+-C[ \t]+(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^\s"']+))?[ \t]+commit\b|\bgh[ \t]+pr[ \t]+(?:create|comment|review)\b|\bherdr(?:[ \t]+--machine[ \t]+\S+)?[ \t]+agent[ \t]+prompt\b`;
 const MESSAGE_AT = new RegExp(MESSAGE_HEAD, 'g');
 const ARG_BLANKS = /[ \t]+/y;
 const ARG_PIECE = new RegExp(String.raw`(${QUOTED})|\\.|[^\s;&|"'\\]+`, 'y'); // a quoted run, an escaped pair or bare text
@@ -356,6 +358,33 @@ function stripMessagesOnce(cmd, inner) {
   return stripMessageArgs(text, docs, inner);
 }
 
+// the $( ) and backtick parts of a double-quoted word, alone in quotes; null when they cannot be told apart from its words
+// (a quote or a lone backtick inside one, an unclosed one): the whole word is then judged. One pass, linear
+function substitutionsOf(q) {
+  let out = '"';
+  for (let i = 1; i < q.length - 1;) {
+    const c = q[i];
+    if (c === '\\') { i += 2; continue; }
+    if (c === '`') {
+      const end = q.indexOf('`', i + 1);
+      if (end < 0 || end >= q.length - 1 || /["'\\]/.test(q.slice(i, end))) return null;
+      out += q.slice(i, end + 1) + ' ';
+      i = end + 1;
+    } else if (c === '$' && q[i + 1] === '(') {
+      let depth = 1, j = i + 2;
+      for (; j < q.length - 1 && depth; j++) {
+        const d = q[j];
+        if (d === '(') depth++;
+        else if (d === ')') depth--;
+        else if (d === '"' || d === "'" || d === '`' || d === '\\') return null;
+      }
+      if (depth) return null;
+      out += q.slice(i, j) + ' ';
+      i = j;
+    } else i++;
+  }
+  return out + '"';
+}
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
 // its text, must be code to bashReader: not in a comment, not inside a quoted word, and not past something the reader
 // cannot follow (from there the text is judged as commands). docs: the heredocs already read, which it steps over.
@@ -397,8 +426,14 @@ function stripMessageArgs(text, docs, inner) {
         if (!isCode(i)) break args;
         if (bash.open.length !== depth || bash.low < depth) continue;
         // kept: a "$(...)" or backtick the shell runs, and a herdr prompt starting with ! (it runs as a shell command there)
-        if ((/^herdr/.test(head) && /^["']!/.test(q)) || ((inner || q.startsWith('"')) && substitutes(q, inner))) continue;
-        out += text.slice(done, i) + '""';
+        if ((/^herdr/.test(head) && /^["']!/.test(q)) || (inner && substitutes(q, inner))) continue;
+        // #4932: a note with a substitution among its words keeps the substitution (it runs), not the words around it
+        let shown = '""';
+        if (q.startsWith('"') && substitutes(q, false)) {
+          shown = substitutionsOf(q);
+          if (shown === null) continue;
+        }
+        out += text.slice(done, i) + shown;
         done = i + q.length;
         bash.skip(done);
       }
