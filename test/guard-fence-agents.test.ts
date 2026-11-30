@@ -958,6 +958,81 @@ test('every find action that writes a file is judged on a fenced path', () => {
   }
 });
 
+// #5081: the other removers, linkers, drive aliases and .NET calls, a writer named by its program's path, and a redirect
+// whose target holds a space or a substitution
+const ALL_ROLES = ['builder', 'reviewer', 'lead'];
+const wrongRows = (refused: string[], allowed: string[]) => (role: string) => [
+  ...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c}`),
+  ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`),
+];
+const GUARD_FILE = '~/.claude-board/guard/core.mjs';
+test('every remover and linker is judged on a fenced path', () => {
+  const files = [GUARD_FILE, '.codex/hooks.json', 'opencode.json', '"$XDG_CONFIG_HOME/x"'];
+  const forms: ((f: string) => string)[] = [
+    (f) => `unlink ${f}`, (f) => `shred -u ${f}`, (f) => `srm ${f}`, (f) => `rimraf ${f}`, (f) => `npx rimraf ${f}`, (f) => `trash ${f}`, (f) => `trash-put ${f}`, (f) => `gio trash ${f}`,
+    (f) => `Clear-Item ${f}`, (f) => `cli ${f}`, (f) => `link ${f} /tmp/g`, (f) => `junction /tmp/j ${f}`, (f) => `junction64.exe /tmp/j ${f}`,
+    // GNU coreutils as a Mac has them
+    (f) => `grm -rf ${f}`, (f) => `grmdir ${f}`, (f) => `gunlink ${f}`, (f) => `gshred -u ${f}`, (f) => `gln -s ${f} /tmp/l`, (f) => `gmv ${f} /tmp/x`, (f) => `gcp x ${f}`,
+    // a writer named by its program's path, with .exe, or with bash's backslash
+    (f) => `/bin/rm ${f}`, (f) => `/usr/bin/unlink ${f}`, (f) => `/usr/bin/ln -s ${f} /tmp/l`, (f) => `/opt/homebrew/bin/grm ${f}`, (f) => `rm.exe ${f}`, (f) => String.raw`\rm ${f}`,
+    (f) => String.raw`"C:\Program Files\Git\usr\bin\rm.exe" ${f}`, (f) => String.raw`C:\Windows\System32\icacls.exe ${f} /grant x`, (f) => `node_modules/.bin/rimraf ${f}`,
+    // fsutil, unless it only asks
+    (f) => `fsutil hardlink create g ${f}`, (f) => `fsutil.exe reparsepoint delete ${f}`, (f) => `fsutil file seteof ${f} 0`, (f) => String.raw`C:\Windows\System32\fsutil.exe hardlink create ${f} x`, (f) => `fsutil "hardlink" "create" g ${f}`,
+    // another name for the folder: a drive or a mount
+    (f) => `subst Q: ${f}`, (f) => `New-PSDrive -Name Q -PSProvider FileSystem -Root ${f}`, (f) => `ndr Q FileSystem ${f}`, (f) => `mount --bind ${f} /tmp/m`, (f) => `net use Q: ${f}`,
+    (f) => `net.exe use Q: ${f}`, (f) => `New-SmbMapping -LocalPath Q: -RemotePath ${f}`,
+    // .NET from PowerShell
+    (f) => `[IO.File]::Delete("${f.replace(/"/g, '')}")`, (f) => `[System.IO.File]::CreateSymbolicLink("l", "${f.replace(/"/g, '')}")`, (f) => `[IO.Directory]::CreateSymbolicLink("l", "${f.replace(/"/g, '')}")`,
+    (f) => `[IO.File]::CreateHardLink("l", "${f.replace(/"/g, '')}")`, (f) => `[IO.File]::Replace("a", "${f.replace(/"/g, '')}", $null)`, (f) => `[IO.File]::OpenWrite("${f.replace(/"/g, '')}")`,
+    (f) => `[IO.File]::Create("${f.replace(/"/g, '')}")`, (f) => `[IO.StreamWriter]::new("${f.replace(/"/g, '')}")`, (f) => `(Get-Item ${f}).Delete()`, (f) => `(Get-Item ${f}).MoveTo("x")`,
+    // interpreters (code with a ; in it is split there and not judged: its own card)
+    (f) => `python3 -c "__import__('os').symlink('x', '${f.replace(/"/g, '')}')"`, (f) => `python3 -c "__import__('os').link('${f.replace(/"/g, '')}', 'l')"`,
+    (f) => `python3 -c "__import__('shutil').rmtree('${f.replace(/"/g, '')}')"`, (f) => `python3 -c "Path('l').hardlink_to('${f.replace(/"/g, '')}')"`,
+    (f) => `node -e "require('fs').symlinkSync('${f.replace(/"/g, '')}', 'l')"`, (f) => `node -e "require('fs').linkSync('${f.replace(/"/g, '')}', 'l')"`,
+    (f) => `node -e "require('fs').promises.rm('${f.replace(/"/g, '')}')"`, (f) => `node -e "require('fs').cpSync('a', '${f.replace(/"/g, '')}')"`,
+    (f) => `/usr/bin/python3 -c "__import__('os').remove('${f.replace(/"/g, '')}')"`,
+    // the everyday words where they are the command
+    (f) => `sudo link ${f} /tmp/g`, (f) => `/bin/link ${f} /tmp/g`, (f) => `/usr/bin/mount --bind ${f} /tmp/m`, (f) => `Get-Item x | ForEach-Object { cli ${f} }`,
+  ];
+  const refused = [
+    ...files.flatMap((f) => forms.map((w) => w(f))),
+    'node_modules/.bin/prettier --write opencode.json',
+    'cd ~/.claude-board && /bin/rm -rf guard', 'cd ~/.claude-board && unlink guard/core.mjs',
+  ];
+  const allowed = [
+    `cat ${GUARD_FILE}`, `ls -la ${GUARD_FILE}`, 'ls ~/.claude-board/bin', 'cat ~/.claude/touch', 'unlink /tmp/x', 'link a b', 'grep -rn trash src',
+    'fsutil reparsepoint query ~/.claude-board/guard', `fsutil hardlink list ${GUARD_FILE}`, `fsutil file queryfileid ${GUARD_FILE}`,
+    `[IO.File]::ReadAllText("${GUARD_FILE}")`, `[IO.File]::OpenRead("${GUARD_FILE}")`, `[IO.File]::Exists("${GUARD_FILE}")`,
+    `python3 -c "import os; print(os.path.islink('${GUARD_FILE}'))"`, `python3 -c "print(Path('${GUARD_FILE}').is_symlink())"`, `node -e "console.log(require('fs').readlinkSync('.codex'))"`,
+    '/usr/bin/cat .codex/config.toml', 'cat .codex/profile.settings',
+    String.raw`grep -rn "\.claude-board" cli`, 'grep -n link .claude/settings.json', 'grep -n mount .codex/config.toml', 'ls .codex cli',
+  ];
+  for (const role of ALL_ROLES) assert.deepEqual(wrongRows(refused, allowed)(role), [], role);
+});
+
+test('a redirect into a fenced path is judged by its whole target, spaces and substitutions included', () => {
+  const refused = [
+    'echo x > "$(printenv HOME)/.claude-board/guard/core.mjs"', 'echo x >> "$(printenv HOME)/.claude-board/guard/core.mjs"', 'echo x > $(printenv HOME)/.claude-board/x',
+    'echo x > "$(echo $HOME)"/.claude-board/x', 'echo x >`printenv HOME`/.claude-board/x', 'echo x > "$HOME/a b/../.claude-board/x"', "echo x > '/home/a b/.codex/hooks.json'",
+    'echo x > "$(dirname "$HOME")/u/.claude-board/x"', 'echo x > $(cygpath -u "$USERPROFILE")/.claude-board/x', 'echo x 2> "/home/a b/.claude/settings.json"', 'echo x->"$(printenv HOME)/.claude-board/x"',
+  ];
+  const allowed = [
+    'echo x > "/tmp/a b/c.txt"', 'echo x > "$(pwd)/out.txt"', 'echo "=>" ".claude-board"', 'cat "$(printenv HOME)/.claude-board/x"', 'cat "/home/a b/.codex/hooks.json" > /tmp/copy.txt',
+    'echo ".codex is the folder" > "/tmp/a b.md"',
+  ];
+  for (const role of ALL_ROLES) assert.deepEqual(wrongRows(refused, allowed)(role), [], role);
+});
+
+test('a long run of linker words, paths and redirects into substitutions is judged in time', () => {
+  for (const c of [`x .codex ${'/bin/'.repeat(30000)}`, `x .codex ${'bin/r'.repeat(30000)}`, `x .codex ${'\\'.repeat(100000)}rm`, `fsutil ${'a '.repeat(60000)}.codex`, `${'fsutil '.repeat(20000)}.codex`,
+    `.codex ${'File.'.repeat(30000)}`, `.codex ${'>$('.repeat(30000)}`, `.codex >$(${'(a)'.repeat(40000)}`, `.codex ${'>"'.repeat(40000)}`, `.codex >"${'a'.repeat(200000)}`, `.codex ${'>`'.repeat(40000)}`, `.codex >${'$(a)'.repeat(30000)}`,
+    `python3 .codex ${'link '.repeat(30000)}`, `.codex ${'net '.repeat(30000)}`]) {
+    const t = process.hrtime.bigint();
+    evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));
+  }
+});
+
 test('a long run of delete words and switches is judged in time', () => {
   for (const c of [`rd${'/s'.repeat(100000)}x .codex`, `del/a:${'x'.repeat(100000)} .codex`, `${'rd/s'.repeat(30000)} .codex`, `find .codex ${'-delet '.repeat(20000)}`, `${'find '.repeat(30000)}.codex`, `find .codex ${'-exec x \\; '.repeat(20000)}`, `find .codex ${'-fprin '.repeat(20000)}`]) {
     const t = process.hrtime.bigint();

@@ -1789,9 +1789,35 @@ const FENCE_WORDS = ['tee', 'cp', 'mv', 'rm', 'rmdir', 'rd', 'ln', 'install', 'r
   'expand-archive', 'invoke-webrequest', 'iwr',
   // .NET from PowerShell ([IO.File]::WriteAllText(...)), and editors
   'writealltext', 'writeallbytes', 'writealllines', 'appendalltext', 'appendalllines',
-  'vi', 'vim', 'nvim', 'nano', 'emacs', 'code', 'notepad'];
-// a whole word (not part of a path or a longer word): touch in ~/.claude/touch is not the command
-const FENCE_WRITER = new RegExp(String.raw`(?<![\w.\\/-])(?:${FENCE_WORDS.join('|')})(?![\w.\\/-])`, 'i');
+  'vi', 'vim', 'nvim', 'nano', 'emacs', 'code', 'notepad',
+  // #5081: other removers and linkers, GNU coreutils' names on a Mac, and what gives a folder a second name (a drive, a
+  // mount), through which a later write names no fenced path
+  'unlink', 'shred', 'srm', 'rimraf', 'trash', 'trash-put', 'clear-item', 'junction', 'junction64',
+  'grm', 'grmdir', 'gunlink', 'gshred', 'gln', 'gmv', 'gcp', 'gtee', 'gdd', 'gtruncate', 'ginstall', 'gtouch', 'gchmod', 'gchown',
+  'subst', 'new-psdrive', 'ndr', 'new-smbmapping'];
+// #5081: where a program's name starts: on its own, behind bash's backslash (\rm), or after a program folder (/bin/rm,
+// node_modules/.bin/rimraf, System32\icacls.exe). Any other path stays a path: touch in ~/.claude/touch is not the command
+const PROGRAM_AT = String.raw`(?:(?<![\w.\\/-])\\?|(?<=(?<![\w-])\.?(?:s?bin|system32|syswow64)[\\/]{1,2}))`;
+// the name's end, an .exe or .cmd with it
+const PROGRAM_END = String.raw`(?:\.exe|\.cmd)?(?![\w.\\/-])`;
+const program = (names) => PROGRAM_AT + '(?:' + names + ')' + PROGRAM_END;
+// a whole word (not part of a path or a longer word)
+const FENCE_WRITER = new RegExp(program(FENCE_WORDS.join('|')), 'i');
+// cli (Clear-Item's alias), link and mount are everyday words and folder names (grep -rn x cli), so they count only
+// where a segment's command starts, past sudo, or after a program folder
+const PLAIN_WORD_WRITER = new RegExp(String.raw`(?:(?:^|[({\x60])[ \t]*(?:sudo[ \t]+)?\\?|(?<=(?<![\w-])s?bin[\\/]))` + '(?:cli|link|mount)' + PROGRAM_END, 'i');
+// fsutil links files, deletes reparse points and cuts files; only its query and list forms just ask. net use maps a drive
+const FSUTIL_WRITE = new RegExp(program('fsutil') + String.raw`(?![ \t]+[a-z]+[ \t]+(?:query[a-z]*|list)(?![\w-]))`, 'i');
+const NET_USE = new RegExp(program('net1?') + String.raw`[ \t]+use(?![\w-])`, 'i');
+// .NET calls that remove, link or write: [IO.File]::Delete(...), File.CreateSymbolicLink(...), (Get-Item x).Delete()
+const NET_VERBS = String.raw`(?:delete|move|copy|replace|create|open(?!read|text)|set|write|append|encrypt|decrypt)`;
+const DOTNET_WRITE = new RegExp([
+  String.raw`(?<![a-z])(?:file|directory)(?:info)?\]::` + NET_VERBS,
+  String.raw`(?<!\w)(?:file|directory)\.` + NET_VERBS + String.raw`[a-z]{0,40}[ \t]*\(`,
+  String.raw`\.(?:delete|moveto|copyto|createassymboliclink)[ \t]*\(`,
+  String.raw`(?<!\w)create(?:symbolic|hard)link(?!\w)`,
+  String.raw`(?<![a-z])(?:streamwriter|filestream)(?![a-z])`,
+].join('|'), 'i');
 // git is a reader only through a known read subcommand (review 68-I1: git diff, log, show, blame, grep and status naming a
 // fence path were blocked), found after its global options (-C dir, -c k=v, --git-dir dir, quoted or not); anything else,
 // an unknown or unreadable form included, or a read with --output, is a writer (fail closed). A formatter writes only
@@ -2057,16 +2083,20 @@ function cutsGitCall(seg) {
   }
   return hit;
 }
-const FORMAT_WRITE =/(?<![\w.\\/-])(?:prettier|eslint|biome|dprint|oxlint)(?![\w.\\/-])[^;&|]*[ \t](?:--write|-w|--fix|--apply)(?![\w-])/i;
-const writes = (seg, printed) => FENCE_WRITER.test(seg) || FIND_ACTION.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (INTERPRETER.test(seg) && WRITE_CALL.test(seg));
+const FORMAT_WRITE = new RegExp(program('prettier|eslint|biome|dprint|oxlint') + String.raw`[^;&|]*[ \t](?:--write|-w|--fix|--apply)(?![\w-])`, 'i');
+const writes = (seg, printed) => FENCE_WRITER.test(seg) || PLAIN_WORD_WRITER.test(seg) || FSUTIL_WRITE.test(seg) || NET_USE.test(seg) || DOTNET_WRITE.test(seg) || FIND_ACTION.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (FENCE_INTERPRETER.test(seg) && WRITE_CALL.test(seg));
 // #5056, #5074: find's own actions that delete or write a file, after find in the same segment (gfind is GNU find's name
 // on a Mac)
 const FIND_ACTION = thenLater(SEGMENTS, String.raw`(?<![\w.-])g?find(?:\.exe)?(?![\w.-])`, String.raw`(?<![\w-])-(?:delete|fprint0?|fprintf|fls)(?![\w-])`);
 // #5050: cmd takes its switches written against the command (rd/s/q), which the writer words' end does not allow
 const CMD_SWITCHED = /(?<![\w.\\/-])(?:rd|rmdir|del|erase)(?:\/[a-z](?::[\w-]*)?)+(?![\w.\\/-])/i;
 // an interpreter writes only when its code says so (review I3: node x.mjs ~/.claude/settings.json is a read)
-const INTERPRETER = /(?<![\w.\\/-])(?:python3?|py|node|deno|bun|ruby|perl|awk|gawk|sh|bash|zsh|pwsh|powershell)(?![\w.\\/-])/i;
-const WRITE_CALL = /write|append|unlink|rename|copy|move|remove|delete|rmdir|rmsync|truncate|chmod|replace|dump|mkdir|\bopen\s*\([^),]{0,300},\s*["'][wax+]|-i\b|--in-place/i;
+const INTERPRETER_NAMES = 'python3?|py|node|deno|bun|ruby|perl|awk|gawk|sh|bash|zsh|pwsh|powershell';
+const INTERPRETER = new RegExp(String.raw`(?<![\w.\\/-])(?:${INTERPRETER_NAMES})(?![\w.\\/-])`, 'i');
+// for the fence, one named by its program's path too (/usr/bin/python3, python.exe)
+const FENCE_INTERPRETER = new RegExp(program(INTERPRETER_NAMES), 'i');
+// (?<!is_) and (?!\?): is_symlink() and File.symlink? only ask
+const WRITE_CALL = /write|append|unlink|rename|copy|move|remove|delete|rmdir|rmsync|truncate|chmod|replace|dump|mkdir|(?<!is_)symlink(?!\?)|hardlink_to|\blink(?:sync)?\s*\(|rmtree|\brm(?:sync)?\s*\(|\bcp(?:sync)?\s*\(|\bopen\s*\([^),]{0,300},\s*["'][wax+]|-i\b|--in-place/i;
 const IN_PLACE = thenLater(SEGMENTS, String.raw`(?<![\w.-])(?:sed|perl)(?![\w.-])`, String.raw`[ \t](?:-[a-z]*i|--in-place)`);
 // the guard's installer, not any project's install.mjs: the file named under a guard folder, or run from inside one
 const INSTALLER = /(?:^|[\s"'\\/])install\.mjs(?![\w.-])/i;
@@ -3054,8 +3084,12 @@ function redirects(seg, anyTarget) {
       if (anyTarget || fencePath(` ${target}`)) return true;
     }
   }
+  for (const m of seg.matchAll(WORD_TARGET)) if (fencePath(` ${m[1]}`)) return true;
   return false;
 }
+// #5081: the target as a whole shell word too, as a quoted blank or a substitution cuts the first chunk short
+// ("$(printenv HOME)/.claude-board/x"). A quote that opens on a blank closes the text before it: not the start of a path
+const WORD_TARGET = />>?[ \t]*((?:"(?![ \t])[^"\n]*"|'(?![ \t])[^'\n]*'|\$\((?:[^()\n]|\([^()\n]*\))*\)|\x60[^\x60\n]*\x60|[^\s;&|<>"'()\x60])+)/g;
 // Stripping only removes text, so a raw command naming neither a fence path nor the installer cannot name one stripped:
 // skip the second stripMessages (the costly step on big heredocs) for nearly every command.
 const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini|opencode|XDG_CONFIG_HOME|tui\.json|\.["'\\]{0,4}p["'\\]{0,4}i|pi~\d/i;
