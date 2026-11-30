@@ -2190,9 +2190,66 @@ const PIPE_LITERAL = /^[^-$@(){}`;|,][^$@(){}`;|,]*$/;
 // Every path the stage WRITES must be a literal of its own. A copy writes its destination only (the source is read, so a piped
 // source is spared); a move takes its source away and writes its destination; any other writer writes its one path. A
 // destination built from the piped object ($_, .FullName, a block, Join-Path with them) is the piped object written
+// The end of a quoted run that starts at i ('' and "" inside a string are one quote of it, a backtick escapes in a double-quoted
+// one), or -1 when it does not close
+function pipeQuoteEnd(text, i) {
+  const q = text[i];
+  for (let j = i + 1; j < text.length; j++) {
+    if (q === '"' && text[j] === '`') j++;
+    else if (text[j] === q) {
+      if (text[j + 1] === q) j++;
+      else return j + 1;
+    }
+  }
+  return -1;
+}
+// The end of the block or expression that opens at i, { } or ( ) with any inside it, or -1 when it does not close
+function pipeBlockEnd(text, i) {
+  let depth = 0;
+  for (let j = i; j < text.length; j++) {
+    const c = text[j];
+    if (c === '`') j++;
+    else if (c === "'" || c === '"') {
+      j = pipeQuoteEnd(text, j) - 1;
+      if (j < 0) return -1;
+    } else if (c === '{' || c === '(') depth++;
+    else if ((c === '}' || c === ')') && --depth === 0) return j + 1;
+  }
+  return -1;
+}
+// The stage's words as PowerShell splits them: a quoted run, a block and an expression are one word with what touches them, a
+// backtick escapes the next character. An unclosed one gives null (the stage is unknown); an unmatched } or ) ends the stage (the
+// block or expression it is in closes there). At most 40 words, one pass: linear
+function pipeWords(rest) {
+  const words = [];
+  let word = '';
+  for (let i = 0; i < rest.length && words.length < 40;) {
+    const c = rest[i];
+    if (/\s/.test(c)) {
+      if (word !== '') words.push(word);
+      word = '';
+      i++;
+    } else if (c === '`') {
+      word += rest.slice(i, i + 2);
+      i += 2;
+    } else if (c === "'" || c === '"' || c === '{' || c === '(') {
+      const end = c === '{' || c === '(' ? pipeBlockEnd(rest, i) : pipeQuoteEnd(rest, i);
+      if (end < 0) return null;
+      word += rest.slice(i, end);
+      i = end;
+    } else if (c === '}' || c === ')') break;
+    else {
+      word += c;
+      i++;
+    }
+  }
+  if (word !== '') words.push(word);
+  return words;
+}
 function pipeOwnPath(name, rest) {
   const kind = /^(?:copy-item|cpi|cp|copy)$/i.test(name) ? 'copy' : /^(?:move-item|mi|mv|move)$/i.test(name) ? 'move' : 'one';
-  const words = rest.split(/\s+/).filter((w) => w !== '' && w !== '}' && w !== ')').slice(0, 40);
+  const words = pipeWords(rest);
+  if (words === null) return false;
   let path, dest;
   const positional = [];
   for (let i = 0; i < words.length; i++) {
