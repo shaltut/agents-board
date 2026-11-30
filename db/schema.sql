@@ -2018,13 +2018,14 @@ begin
                                                      and (e.data ? 'stage' or e.data ->> 'repo' = myrepo))))), '[]'),
     -- Shared memory changes (#553), same audience as broadcasts: bound sessions on the entry's project, every bound
     -- session for a global one, only that machine's for a machine-scoped one. Live on add, Ahmed's confirm, a
-    -- supersede (one line naming the replacement: its add is skipped), a retire with its why. Never a proposal, a
+    -- supersede (replacement ID and its title only while active: its add is skipped), a retire. Never a proposal, a
     -- reject or a renew (none of those changed what sessions are told), and never back to the session that made it.
     'memory', coalesce((select jsonb_agg(jsonb_build_object('id', e.id, 'action', e.data ->> 'action', 'actor', e.actor, 'memory', x.id,
                                                             'kind', x.kind, 'title', x.title,
                                                             'why', case when e.data ? 'why_flagged' then null else e.data ->> 'why' end,
                                                             'why_hidden', e.data ? 'why_flagged', 'urgent', cb._person(e.actor),
-                                                            'replaces', x.source ->> 'supersedes', 'by', n.id, 'by_title', n.title) order by e.id)
+                                                            'replaces', x.source ->> 'supersedes', 'by', n.id,
+                                                            'by_title', case when n.status = 'active' then n.title end) order by e.id)
                           from cb.events e join cb.memories x on x.id = (e.data ->> 'memory')::bigint
                           left join cb.memories n on n.id = x.superseded_by
                          where e.kind = 'memory' and me is not null and proj is not null and e.id > after_event and e.actor <> me

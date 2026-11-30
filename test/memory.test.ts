@@ -416,7 +416,7 @@ test('memory push: a supersede is one line naming the replacement; a retire carr
   assert.deepEqual(i.memory.map((x: any) => [x.action, x.memory, x.actor]), [
     ['supersede', old.id, 'W1@pc'], ['confirm', prop.id, 'ahmed'], ['retire', nf.id, 'W3@pc']]);
   const [sup, conf, ret] = i.memory;
-  assert.deepEqual([sup.by, sup.by_title], [nf.id, 'New team fact'], 'the line names the replacement');
+  assert.deepEqual([sup.by, sup.by_title], [nf.id, null], 'name the replacement ID but never its now-retired title');
   assert.equal(Number(conf.replaces), rule.id);
   assert.equal(ret.why, 'the suites are fixed');
 });
