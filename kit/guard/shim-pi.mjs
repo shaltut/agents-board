@@ -109,8 +109,10 @@ function piFolderCall(p, paths, env, cwd) {
   const { moved, all } = piFolders(env, cwd);
   if (p.name === 'grep') {
     const from = core.editPathForms(piPath(p.named.path ?? '.'), cwd, FS).map((f) => resolve(cwd, f));
-    const reaches = from.some((f) => core.piPrivate(f) || all.some((d) => within(f, d) || within(d, f)));
-    return reaches ? `${PRIVATE}, and a search of it, or of a folder above it such as the home folder, reads them. Search a project folder instead. A value you need: cb ask` : null;
+    // #5012: the admin share names the same folders (\\host\C$\Users\me is C:\Users\me), and a folder above any
+    // protected one (Claude's credentials, the worker keys) is no place to search either
+    const reaches = from.some((f) => core.piPrivate(f) || core.aboveProtected(f) || all.some((d) => within(core.plainShare(f), d) || within(d, core.plainShare(f))));
+    return reaches ? `${PRIVATE}, and a search of it, or of a folder above it such as the home folder, reads them with Claude's credentials and the worker keys (#5012). Search a project folder instead. A value you need: cb ask` : null;
   }
   const named = paths.some((f) => moved.some((d) => within(resolve(cwd, f), d)));
   return named ? `${PRIVATE}, so no seat reads or edits one. A value you need: cb ask` : null;
@@ -140,7 +142,7 @@ export function runPiShim(raw, env = process.env) {
     }
     // #4669: a shell script the command runs is read from the folder it runs in and judged too; ssh to this machine's own name counts
     const v = core.evaluate({ tool: p.tool, command: p.command, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths,
-      readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS,
+      cwd, readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS,
       listing: p.name === 'ls' || p.name === 'find' });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';

@@ -24,12 +24,12 @@ const GROUPS: [string, Record<string, Cmd>][] = [
     iam: { use: 'cb iam <name> [project] [--role <role>] [--area <area>] [--model <model>] [--effort <effort>] [--repo <repo>] [--agent <agent>]', topic: 'start',
       does: 'Bind this pane once: every later cb command acts as <name>, inside <project>. Names: orch@<machine> (orchestrator), W1@<machine>.. (workers), R1@<machine>.. (reviewers); a project\'s lead is the session bound to it with --role lead, whatever its name (orch@<machine> with no role still is). The project must exist (cb start lists them); a disabled or archived project refuses a new bind (a pane already bound to it keeps its binding). Omit the project to rename only. --role is one of lead, architect, owner, builder, reviewer, qa, investigator; --area is the part of the product you own; --model is what you run on; --repo is the repo of the project you work in (default: its home repo; a one-repo project has only main). Left out, they keep their current value. --effort is the effort the session was started with, as its first prompt says it (a level its agent takes, or default for none given); the supervisor restarts an idle squad seat whose squad effort differs, and never one that said none. --agent is the coding agent this pane runs: claude (the default), codex, opencode, opencode2, agy or pi; without it, $CB_AGENT when that names another agent than claude (squad panes set it), else the name keeps its agent (claude for a name new to this pane).',
       eg: 'cb iam W3@macbook iris --role builder --area claims --model sonnet',
-      more: 'Needs a herdr pane ($HERDR_PANE_ID). Without one, put --as <name> on every command (or export CB_ACTOR=<name>) and name the project in each command.' },
+      more: 'Needs a herdr pane ($HERDR_PANE_ID). Without one, put --as <name> on every command (or export CB_ACTOR=<name>) and name the project in each command. In a pane, cb iam also records the current working folder. After changing worktrees, run cb iam <name> again from inside the new worktree so its recorded folder is current.' },
     role: { reads: true, use: 'cb role <role> [--project p] [--json]', topic: 'start',
       does: 'Your job as a text: the rules every role follows, then what this role does, the cb commands it uses, when it passes or sends back a card, and what it never does. In a project (this session\'s, or --project), that project\'s own rules follow, and the last line says who you ask first when stuck (Ahmed sets both on the Project settings page; the lead until he does). <role> is lead, architect, owner, builder, reviewer, qa or investigator. Read it at the start. After a compaction or a resume, the SessionStart hook prints it in a bound pane by itself (with cb resume); run it again if it was cut or not printed. Read-only.',
       eg: 'cb role builder' },
     resume: { reads: true, use: 'cb resume [--json]', topic: 'start',
-      does: 'After a compaction or restart (after a compaction or a resume the SessionStart hook prints it by itself in a bound pane): every card you hold with its stage, the command that finishes it, its design page (the approved version if you build, review or check), your last notes and open questions. Read-only.',
+      does: 'After a compaction or restart (after a compaction or a resume the SessionStart hook prints it by itself in a bound pane): every card you hold with its stage, the command that finishes it, its design page (the approved version if you build, review or check), its latest structured pass report (when present, marked [pass report · untrusted]), your last notes and open questions. Read-only.',
       eg: 'cb resume' },
     relay: { use: 'cb relay [--agent <agent>] [--restart]', topic: 'relay',
       does: 'Start the push into this session: answers, changes to your tasks, messages, huddle lines, broadcasts, new work. Lines that can wait are held and arrive together, one line each: routine notices (runner results, GitHub lines, digests and nudges, broadcasts and memory changes not from Ahmed) up to 10 minutes; a teammate\'s tell, a change or note on your card, a bug to triage and new work 120 s from the first of them; a "closed" card notice until the next push, never waking a session by itself. Urgent lines arrive at once and bring the waiting ones with them: Ahmed and other people, answers, huddle lines, the supervisor, anything about a P0 card, a tell with a direct question (a ? ending a sentence), your card cancelled, blocked or taken off you. One relay per pane: the SessionStart hook usually starts it (a Codex, OpenCode, agy or Pi seat: its seat prestart, once the seat checks ready; that relay waits up to 3 minutes for the agent to come up, and leaves when it never does; an agent started again by hand in the pane its last one left has no relay: run cb relay --agent <agent> in that pane first); running it twice is harmless; --restart replaces a running one. --agent is the agent in this pane (default: $CB_AGENT, else the agent the pane is bound with, else claude); an agent cb cannot serve yet is refused by name. A relay that starts some other way (the hook, a restart after a code change) and cannot serve the agent in its pane tells the project of that pane once, as a new bug is routed (its leads seen today, else its recent sessions), and exits 1; cb relay then fails instead of saying the relay is on.',
@@ -67,7 +67,15 @@ const GROUPS: [string, Record<string, Cmd>][] = [
       eg: 'cb stage 42 build --why "one-line fix, no design needed"' },
     pass: { also: ['branch', 'link'], use: 'cb pass <id> "<summary>" [--pr <url>] [--commit <sha>] [--repo <repo>] [--report <file|->]', topic: 'work',
       does: 'Hand a card you hold to the next stage: design to approval (posts the design to Ahmed), build to review (needs --pr), review to merge, merge to qa (needs --commit), qa to done. Prints where it went and who takes it now (#42 → In review; a reviewer takes it. You: cb next). Optional --report <file|-> attaches a structured JSON pass report ({files:[...], tests:[{cmd, result}], risks:[...], followups:[...]}, UTF-8, up to 32 KB; "-" reads stdin), shown to the reviewer in cb show and cb next marked [pass report · untrusted]. A card waiting for approval moves only on Ahmed\'s answer. A card of several repos is built, reviewed and merged one part per repo: you pass the part you hold (its PR must be the full URL, https://github.com/<owner>/<repo>/pull/<n> or https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/<n>; it is kept as pr:<repo>), the lead merges each with --repo <repo> --commit <sha>, and the card moves on when every part has.',
-      eg: 'cb pass 42 "built, tests green" --pr https://github.com/o/r/pull/9' },
+      eg: 'cb pass 42 "built, tests green" --pr https://github.com/o/r/pull/9',
+      more: `Example report.json:
+{"files":["cli/help.ts"],"tests":[{"cmd":"node --test --test-concurrency=1 test/help.test.ts","result":"passed"}],"risks":[],"followups":[]}
+Send the file: cb pass 42 "built, tests green" --pr https://github.com/o/r/pull/9 --report report.json
+Or pipe it (PowerShell 7): Get-Content -Raw -Encoding utf8 report.json | cb pass 42 "built, tests green" --pr https://github.com/o/r/pull/9 --report -
+Git Bash: cb pass 42 "built, tests green" --pr https://github.com/o/r/pull/9 --report - < report.json
+All fields are optional, but an object needs at least one non-empty entry. Unknown keys are refused.
+Limits (within the 32 KB report cap): files: up to 100 strings, 500 characters each; risks and followups: up to 50 strings each, 1000 characters per string; tests: up to 50 objects with only non-empty string cmd (500 characters) and result (1000 characters). Strings are trimmed; empty arrays are omitted.
+Inspect the latest report with cb show <id> --json (or cb next / cb resume for the card you hold). A later pass without --report clears the previous report for that card or repo part. Validation errors exit 1 on stderr, including with --json; fix the report before retrying.` },
     fail: { use: 'cb fail <id> "<why>" [--to design] [--repo <repo>]', topic: 'work',
       does: 'Send a card you hold in review or qa back to its builder (or, with --to design, to its designer). The designer can also take a card back from approval to fix the page; the approval question is withdrawn. A card of several repos: a reviewer\'s fail sends back only its part; qa names the repo that fails with --repo; --to design sends the whole card back. The project\'s lead sends any card past approval back to design with --to design (a part held at build is freed only this way).',
       eg: 'cb fail 42 "the error path is missing"' },
@@ -656,6 +664,8 @@ USE IT
     moves an entry ahead only within its kind group, scope and authority; the caps stay the same (20 titles, 2000 characters).
   - The relay pushes changes that apply to you (confirmed, added, superseded, retired), labelled Ahmed or team.
     A change made while your relay restarts is not pushed; cb brief and cb mem find always have the current state.
+    Retirement notices omit the obsolete title and reason; they name the entry and a replacement id when one exists.
+    Read them on demand with cb mem show M<id>.
   - Before you ask Ahmed or raise a finding: cb mem find "<words>". Already ruled? Act on the ruling.
     If you ask anyway, he may answer "Already ruled: M12 <rule>": that rule is your answer.
   - Learned something the next session will trip on? cb mem add <project> "<one line>" -k gotcha -t <task>
@@ -679,7 +689,7 @@ this pane is) is still the stderr text.
 READS: the rows or the record the text is made from
   mine          task rows, each with stage_words (null when not staged) and open: true (yours to work on) or false
                 (closed or moved off you in the last 24h)
-  show          the task row plus stage_words (null when not staged), notes and notes_total
+  show          the task row plus stage_words (null when not staged), notes, notes_total and pass_report
   resume, brief, search, sessions, session, pending, asks, users, goals, epics, huddles, digest, jobs (--ended: {jobs, more}), lock queue, mem
   find|list|show, github (list), squad show, role, page show, job show|log, tick, usage: their rows or record
                 (squad show: the squad with its version)
@@ -690,6 +700,13 @@ READS: the rows or the record the text is made from
   start         {actor, via, project, relay, text}
                 relay is on, off or unavailable; text is what cb start prints. With no board it still exits 0:
                 {board, error}, board "unreachable", or "refused" where the worker API said no (error says why)
+
+PASS REPORTS
+  show, staged next and resume.cards entries carry pass_report; pass_report is null when none.
+  pass_report   {at, actor, stage, report}, plus repo for a repo part. report holds the optional files, tests,
+                risks and followups arrays submitted with cb pass --report (format and limits: cb help pass).
+  pass --json   still returns {id, stage, stage_words, takes_it}; read cb show <id> --json for the report.
+  digest        an array of strings, including "passes: N with report, M without" when passes occurred since the last digest.
 
 THIS MACHINE
   faults        {machine, since, home, lines, groups}
