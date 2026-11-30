@@ -1557,6 +1557,9 @@ const PI_FROM_ABOVE = /(?:^|[\s=<])(?:\.[\\/]+)?(?:agent(?![\w-])|a(?:g(?:e(?:nt
 const PI_STEP = /\s(?:\.[\\/]+)?agent(?:[\\/]+[^\s;&|]*)?\s*$/i;
 // a move that stays inside the Pi folder is a relative one; no target, or an absolute, home or filled one, leaves it
 const STAYS = /^[\s({]*(?:cd|chdir|pushd|sl|set-location|push-location)\s+(?:-(?:path|literalpath)\s+)?(?![\\/~$%-]|[a-z]:)[^\s;&|)]/i;
+// after moving into the board folder (#5012): a relative name that reaches its Pi folder, and the move into it
+const PI_FROM_BOARD = /(?:^|[\s=<])(?:\.[\\/]+)?(?:pi-agent(?![\w-])|p(?:i(?:-[a-z]{0,5})?)?[*?[])/i;
+const PI_BOARD_STEP = /\s(?:\.[\\/]+)?pi-agent(?:[\\/]+[^\s;&|]*)?\s*$/i;
 // a segment that keeps the folder's names for a later one: an assignment, or a loop over them
 const PI_KEPT = /^[\s({]*(?:(?:(?:export|local|declare|readonly)\s+)?(?:[A-Za-z_]\w*=|\$[\w:]+\s*=(?!=))|(?:for|foreach)(?![\w.-]))/i;
 const XARGS = /(?<![\w.$\\/-])xargs(?![\w.-])/i;
@@ -1604,7 +1607,7 @@ function piRead(segments) {
     const names = namesPiDir(seg);
     if (MOVES.test(seg)) {
       const plain = seg.replace(/["']/g, '');
-      where = names ? 'in' : namesPiAbove(seg) ? 'above' : where === 'above' && PI_STEP.test(plain) ? 'in' : where === 'in' && STAYS.test(plain) ? 'in' : null;
+      where = names ? 'in' : namesPiAbove(seg) ? 'above' : BOARD_MOVE.test(seg) ? 'board' : (where === 'above' && PI_STEP.test(plain)) || (where === 'board' && PI_BOARD_STEP.test(plain)) ? 'in' : where === 'in' && STAYS.test(plain) ? 'in' : null;
       // a substitution in the move's own words runs first, and may read
       if (!/\$\(|`/.test(seg)) continue;
     }
@@ -1615,6 +1618,7 @@ function piRead(segments) {
     if (!SECRET_READER.test(seg) && !KEY_CHANGER.test(seg)) continue;
     if (names || where === 'in' || kept || (named && XARGS.test(seg))) return true;
     if (namesPiAbove(seg) && readsDown(seg)) return true;
+    if (where === 'board' && PI_FROM_BOARD.test(seg.replace(/["']/g, ''))) return true;
     if (where === 'above' && (PI_FROM_ABOVE.test(seg.replace(/["']/g, '')) || (readsDown(seg) && HERE.test(seg)) || RG_HERE.test(seg))) return true;
   }
   return false;
@@ -3325,7 +3329,428 @@ function piRun(command) {
 // session); a role outside ROLES: blocked (evaluate checks that first). A quoted string is a command here only where a
 // shell runs it (runnerArg), except for main/master: like the protected-branch scan, they read every quoted string, so
 // a mention of pushing main (grep -rn "git push origin main" docs) blocks too.
-export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell } = {}) {
+// #5012: a recursive search or copy of a folder above a protected one reads what the folder rules protect while naming
+// none of it: the home folder, a drive root, /, and ~/.claude (Claude's credentials), ~/.claude-board and ~/.pi. A
+// listing stays open until its names are handed to something that opens the files. A relative path counts from where
+// the shell is: the folder the hook names, then each cd. Accidental holes only (Q3211): an interpreter that walks a
+// folder itself is not read here
+const ABOVE_REASON = 'secret files (#5012): a recursive search or copy of the home folder, a drive root, /, ~/.claude, ~/.claude-board or ~/.pi reads Claude\'s credentials, the worker keys and Pi\'s keys with everything else. Name the project folder you need instead (a subfolder such as ~/.claude/projects is fine, and so is listing names without opening them). Anything else: cb ask';
+const HOME_VAR = /^(?:\$\{?(?:env:)?(?:HOME|USERPROFILE|HOMEPATH)\}?|(?:\$env:HOMEDRIVE|%HOMEDRIVE%)?(?:\$env:HOMEPATH|%(?:HOMEPATH|USERPROFILE|HOME)%)|~[A-Za-z_][\w-]*)(?=\/|$)/i;
+// \\host\C$\x and \\?\C:\x name C:\x
+const ADMIN_SHARE = /^[\\/]{2}(?:\?[\\/]|[^\\/?]+[\\/]([A-Za-z])\$(?=[\\/]|$))/;
+export const plainShare = (path) => String(path).replace(ADMIN_SHARE, (_all, drive) => (drive ? `${drive}:` : ''));
+// a drive: X:, its WSL and Cygwin mounts, and Git Bash's /c to /h (other one-letter root folders are folders)
+const DRIVE = String.raw`(?:[a-z]:|\/(?:mnt|cygdrive)\/[a-z]|\/[c-h])`;
+const ABOVE = new RegExp(String.raw`^(?:\/|${DRIVE}|${DRIVE}?\/(?:users|home)|(?:~|\/root|${DRIVE}?\/(?:users|home)\/[^/]+)(?:\/\.(?:claude|claude-board|pi))?)$`);
+const LONGEST_PATH = 1024; // longer is no folder above anything, and keeping it would make a run of cds quadratic
+const FILE_GLOB = /\.(?:json|jsonl|md|txt|log|toml|yaml|yml|ts|js|mjs|cjs|sh|ps1|py|cs|sql|csv|xml|html|css)$/i;
+const HOME_FOLDER = new RegExp(String.raw`^(?:~|\/root|${DRIVE}?\/(?:users|home)\/[^/]+)$`);
+const PROTECTED_NAMES = ['.claude', '.claude-board', '.pi'];
+// whether a glob step can name no folder that holds protected files: files by their ending (the last step only), or, in
+// a home folder, names that start as no protected folder does, with no .. after
+function namesOthers(step, folder, after) {
+  if (FILE_GLOB.test(step) && after.every((s) => s === '' || s === '.')) return true;
+  const start = /^[^*?[]*/.exec(step)[0].toLowerCase();
+  // a plain beginning only: a short name (CLAUDE~1) is not read
+  return /^[\w.-]+$/.test(start) && HOME_FOLDER.test(folder) && !after.includes('..') && !PROTECTED_NAMES.some((n) => n.startsWith(start));
+}
+// a path as one spelling: lower case, / only, the home folder as ~, . and .. folded, cut before its first glob (what is
+// read is under the folder before it) unless the glob can name nothing protected (namesOthers). null: relative to a
+// folder the guard does not know, remote, or filled in
+function folderOf(word, base = null) {
+  if (word.length > LONGEST_PATH) return null;
+  let p = plainShare(word).replace(/\\/g, '/').replace(HOME_VAR, '~');
+  if (/^(?:[$%]|[^/:]{2,}:)/.test(p)) return null;
+  if (!/^(?:\/|~(?:\/|$)|[A-Za-z]:)/.test(p)) {
+    if (base === null || p === '') return null;
+    p = `${base}/${p}`;
+  }
+  let lead = p.startsWith('/') ? '/' : '';
+  const parts = [];
+  const steps = p.split('/');
+  for (let i = 0; i < steps.length; i++) {
+    const raw = steps[i];
+    const part = raw === '.' || raw === '..' ? raw : raw.replace(/[. ]+$/, '');
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      // above a home folder is the users folder
+      if (parts.at(-1) === '~') { parts[parts.length - 1] = 'home'; lead = '/'; } else parts.pop();
+      continue;
+    }
+    if (/[*?[]/.test(part)) {
+      if (namesOthers(part, lead + parts.join('/'), steps.slice(i + 1))) parts.push(part.toLowerCase());
+      break;
+    }
+    parts.push(part.toLowerCase());
+  }
+  const out = lead + parts.join('/') || '/';
+  return out.length > LONGEST_PATH ? null : out;
+}
+const isAbove = (word, base) => { const f = folderOf(word, base); return f !== null && ABOVE.test(f); };
+
+// PowerShell's parameters: -Name value or -Name:value; a switch takes none, and a name may be cut short
+const PS_FLAGS = ['recurse', 'force', 'container', 'passthru', 'file', 'directory', 'hidden', 'name', 'verbose', 'update', 'confirm', 'whatif', 'followsymlink', 'readonly', 'system'];
+function psArgs(args) {
+  const out = { pos: [], path: [], recurse: false };
+  for (let i = 0; i < args.length; i++) {
+    const m = /^-([A-Za-z]+)(?::(.*))?$/.exec(args[i]);
+    if (!m) { out.pos.push(...args[i].split(',').filter(Boolean)); continue; }
+    const name = m[1].toLowerCase(), is = (full) => full.startsWith(name);
+    if (is('recurse') || (name.length > 1 && is('depth'))) out.recurse = true;
+    if (PS_FLAGS.some(is)) continue;
+    const value = m[2] || (args[++i] ?? '');
+    if (is('path') || is('literalpath') || name === 'lp') out.path.push(...value.split(',').filter(Boolean));
+  }
+  return out;
+}
+const psSources = ({ path, pos }) => (path.length ? path : pos.slice(0, 1));
+const PS_COPY = /^-(?:path|literalpath|destination|recurse|force|container|passthru)(?::|$)/i;
+// a command whose options are letters in clusters: the plain words, and whether a letter or a long flag was given.
+// valued: the letters that take the next word
+function letters(args, valued = '') {
+  const pos = [], seen = new Set();
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') { pos.push(...args.slice(i + 1)); break; }
+    if (a.startsWith('--')) { seen.add(a.split('=')[0]); continue; }
+    if (a.startsWith('-') && a.length > 1) {
+      for (let c = 1; c < a.length; c++) {
+        seen.add(a[c]);
+        if (valued.includes(a[c])) { if (c === a.length - 1) i++; break; }
+      }
+      continue;
+    }
+    pos.push(a);
+  }
+  return { pos, has: (...names) => names.some((n) => seen.has(n)) };
+}
+const orHere = (list) => (list.length ? list : ['.']);
+const allButLast = (list) => list.slice(0, -1);
+// what turns a file's name handed on into a read of the file
+const OPENS = new Set([...SECRET_READERS.filter((x) => x !== 'xargs'), 'compress-archive', 'bash', 'sh', 'zsh', 'pwsh', 'powershell', 'cmd', 'rgrep', 'ugrep', 'ug', 'pax',
+  // more that print, pack or send what a file holds, and interpreters handed the file
+  'rev', 'fold', 'column', 'fmt', 'expand', 'shuf', 'iconv', 'zcat', 'gzip', 'bzip2', 'xz', 'zstd', 'base32', 'dd', 'gpg', 'python', 'python3', 'perl', 'ruby', 'node',
+  'ditto', 'cpio', 'aws', 'rclone', 'gsutil', 'gcloud', 'azcopy']);
+function cpReads(args) {
+  if (args.some((a) => PS_COPY.test(a))) return psCopy(args);
+  const o = letters(args, 'tS');
+  if (!o.has('r', 'R', 'a', '--recursive', '--archive')) return {};
+  return { read: o.has('t', '--target-directory') ? o.pos : allButLast(o.pos) };
+}
+function psCopy(args) {
+  const ps = psArgs(args);
+  return ps.recurse ? { read: psSources(ps) } : {};
+}
+function grepReads(args) {
+  const down = args.some((a, k) => /^-(?!-)[A-Za-z0-9]*[rR]/.test(a) || /^--(?:dereference-)?recursive$|^--directories=recurse$|^-drecurse$/.test(a)
+    || ((a === '-d' || a === '--directories') && args[k + 1] === 'recurse'));
+  if (!down) return {};
+  const { pos, code } = passOperands(PASS_ARGS.grep, args);
+  return { read: orHere(code ? pos : pos.slice(1)) };
+}
+const RG_ARGS = { val: 'gtTmABCMjdrE', code: 'ef', lcode: ['--regexp', '--file'], lval: ['--glob', '--iglob', '--type', '--type-not', '--type-add', '--max-count', '--max-depth', '--maxdepth', '--max-filesize', '--after-context', '--before-context', '--context', '--max-columns', '--threads', '--sort', '--sortr', '--replace', '--encoding', '--color', '--colors', '--engine', '--pre', '--pre-glob', '--ignore-file', '--path-separator', '--context-separator'] };
+// rg, ag, ack: recursive by themselves; with no folder they search this one, unless a pipe feeds them
+function rgReads(args, piped) {
+  const { pos, code } = passOperands(RG_ARGS, args);
+  if (args.includes('--files')) return { list: orHere(pos), kind: 'sh' };
+  if (args.some((a) => /^--(?:type-list|help|version)$/.test(a))) return {};
+  const files = code ? pos : pos.slice(1);
+  return { read: files.length || piped ? files : ['.'] };
+}
+function findReads(args) {
+  let i = 0;
+  while (i < args.length && /^-(?:[HLP]|D|O\d?)$/.test(args[i])) i += args[i] === '-D' ? 2 : 1;
+  const roots = [];
+  for (; i < args.length && !/^[-(!),]/.test(args[i]); i++) roots.push(args[i]);
+  const opens = args.some((a, k) => /^-(?:exec|execdir|ok|okdir)$/.test(a) && OPENS.has(cmdName(args[k + 1] ?? '')));
+  return opens ? { read: orHere(roots) } : { list: orHere(roots), kind: 'sh' };
+}
+function fdReads(args) {
+  const at = args.findIndex((a) => /^(?:-[xX]|--exec(?:-batch)?)$/.test(a));
+  const roots = orHere(letters(at < 0 ? args : args.slice(0, at), 'etdESoj').pos.slice(1));
+  return at >= 0 && OPENS.has(cmdName(args[at + 1] ?? '')) ? { read: roots } : { list: roots, kind: 'sh' };
+}
+// cmd switches: one a word (/s, //E, /is) or several joined (/s/e/y). Each pattern reads a word once
+const ONE_SWITCH = /^\/{1,2}([A-Za-z]+)(?::.*)?$/;
+const JOINED_SWITCHES = /^(?:\/[A-Za-z](?::[^/]*)?){2,}$/;
+const switches = (word) => {
+  const one = ONE_SWITCH.exec(word);
+  if (one) return [one[1].toLowerCase()];
+  return JOINED_SWITCHES.test(word) ? word.toLowerCase().split('/').filter(Boolean).map((p) => p[0]) : [];
+};
+// findstr takes -s as well as /s
+function findstrReads(args) {
+  if (!args.some((a) => switches(a.replace(/^-/, '/')).some((s) => s.includes('s')))) return {};
+  const pos = args.filter((a) => !/^(?:\/{1,2}|-)[A-Za-z]{1,4}(?::.*)?$/.test(a) && !JOINED_SWITCHES.test(a));
+  return { read: orHere(args.some((a) => /^(?:\/{1,2}|-)[cg]:/i.test(a)) ? pos : pos.slice(1)) };
+}
+// robocopy and xcopy: the source is the first word that is no /flag
+function winCopyReads(args) {
+  if (!args.some((a) => switches(a).some((s) => s === 'e' || s === 's' || s === 'mir'))) return {};
+  return { read: args.filter((a) => !switches(a).length).slice(0, 1) };
+}
+// tar reads only when it writes an archive (c, r, u); -C moves the paths after it
+function tarReads(args) {
+  const roots = [];
+  let writes = false, folder = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith('--')) {
+      const [name, value] = a.split('=');
+      if (/^--(?:create|append|update)$/.test(name)) writes = true;
+      else if (name === '--directory') folder = value ?? args[++i];
+      else if (name === '--file' && value === undefined) i++;
+    } else if (a.startsWith('-') || i === 0) {
+      let take = null;
+      for (let c = a.startsWith('-') ? 1 : 0; c < a.length && !take; c++) {
+        if ('cru'.includes(a[c])) writes = true;
+        if (a[c] === 'f' || a[c] === 'C') take = { letter: a[c], glued: a.startsWith('-') ? a.slice(c + 1) : '' };
+        if (a[c] === 'f' && !a.startsWith('-') && /[cru]/.test(a.slice(c + 1))) writes = true;
+      }
+      if (!take) continue;
+      const value = take.glued || args[++i];
+      if (take.letter === 'C') folder = value;
+    } else {
+      roots.push(folder && !/^(?:[\\/~$%]|[A-Za-z]:)/.test(a) ? `${folder}/${a}` : a);
+    }
+  }
+  return writes ? { read: roots } : {};
+}
+function zipReads(args) {
+  const cut = args.findIndex((a) => a === '-x' || a === '-i');
+  const o = letters(cut < 0 ? args : args.slice(0, cut));
+  return o.has('r', '--recurse-paths') ? { read: o.pos.slice(1) } : {};
+}
+const sevenReads = (args) => { const pos = args.filter((a) => !a.startsWith('-')); return /^[au]$/i.test(pos[0] ?? '') ? { read: pos.slice(2) } : {}; };
+function lsReads(args) {
+  const ps = args.some((a) => /^-(?:rec(?:u(?:r(?:s(?:e)?)?)?)?|depth)(?::|$)/i.test(a));
+  if (ps) return { list: orHere(psArgs(args).path.concat(psArgs(args).pos.slice(0, 1))), kind: 'ps' };
+  const o = letters(args);
+  return o.has('R', '--recursive') ? { list: orHere(o.pos), kind: 'sh' } : {};
+}
+function childItemReads(args) {
+  if (args.some((a) => /^\/{1,2}s$/i.test(a))) return { list: orHere(args.filter((a) => !/^\/{1,2}[A-Za-z](?::.*)?$/.test(a))), kind: 'sh' };
+  const ps = psArgs(args);
+  return ps.recurse ? { list: orHere(psSources(ps)), kind: 'ps' } : {};
+}
+// git grep reads files outside a repository only with --no-index; -C moves the paths after it
+const GIT_GREP_ARGS = { val: 'ABCm', code: 'ef', lcode: [], lval: ['--max-depth', '--threads', '--max-count', '--context', '--after-context', '--before-context'] };
+function gitReads(args) {
+  let i = 0, folder = null;
+  for (; i < args.length && args[i].startsWith('-'); i++) {
+    if (/^(?:-C|-c|--git-dir|--work-tree|--namespace)$/.test(args[i])) { if (args[i] === '-C') folder = args[i + 1] ?? null; i++; }
+  }
+  if (args[i] !== 'grep' || !args.includes('--no-index')) return {};
+  const { pos, code } = passOperands(GIT_GREP_ARGS, args.slice(i + 1));
+  const paths = orHere(code ? pos : pos.slice(1));
+  return { read: folder === null ? paths : paths.map((p) => (/^(?:[\\/~$%]|[A-Za-z]:)/.test(p) ? p : `${folder}/${p}`)) };
+}
+function dittoReads(args) {
+  const { pos } = letters(args);
+  return { read: pos.length > 1 ? allButLast(pos) : pos };
+}
+// ugrep and ug: the folders named with -r (or -R), and this folder downwards when given no file
+function ugrepReads(args, piped) {
+  const { read } = grepReads(args);
+  if (read) return { read };
+  if (piped || args.some((a) => /^--(?:help|version)\b/.test(a))) return {};
+  const { pos, code } = passOperands(PASS_ARGS.grep, args);
+  return (code ? pos : pos.slice(1)).length ? {} : { read: ['.'] };
+}
+// pax -w packs the files named, folders and all; -rw copies them to the last word
+function paxReads(args) {
+  const o = letters(args, 'bBefopsxTUG');
+  if (!o.has('w')) return {};
+  return { read: o.has('r') ? allButLast(o.pos) : o.pos };
+}
+// copies off the machine: of the words after the verb, all but the last (where it goes) are read
+const CLOUD_VALUES = new Set(['--profile', '--region', '--exclude', '--include', '--filter', '--endpoint-url', '--acl', '--storage-class', '--grants',
+  '--content-type', '--cache-control', '--ca-bundle', '--output', '--query', '--config', '--exclude-from', '--include-from', '--filter-from',
+  '--transfers', '--checkers', '--bwlimit', '--log-file', '--project', '--account', '--configuration']);
+// a value these may or may not take: the next word is skipped only when it reads as one, never when it may be the source
+const OPTIONAL_VALUES = new Map([['--sse', /^(?:AES256|aws:kms(?::dsse)?)$/i], ['--metadata', /^\{|=/]]);
+function sent(args) {
+  const pos = [];
+  for (let i = 0; i < args.length; i++) {
+    if (!args[i].startsWith('-')) pos.push(args[i]);
+    else if (CLOUD_VALUES.has(args[i]) || OPTIONAL_VALUES.get(args[i])?.test(args[i + 1] ?? '')) i++;
+  }
+  return { read: pos.length > 1 ? allButLast(pos) : pos };
+}
+// the words after the tool's group (s3, storage) and one of its verbs; null when there is no such call
+function afterVerb(args, verbs, group = null) {
+  const from = group === null ? 0 : args.indexOf(group) + 1;
+  if (group !== null && from === 0) return null;
+  const at = args.findIndex((a, k) => k >= from && verbs.includes(a));
+  return at < 0 ? null : { verb: args[at], rest: args.slice(at + 1) };
+}
+const goesDown = (args) => args.some((a) => a === '--recursive' || /^-[A-Za-z]{0,8}[rR]/.test(a));
+function awsReads(args) {
+  const call = afterVerb(args, ['sync', 'cp', 'mv'], 's3');
+  return call && (call.verb === 'sync' || args.includes('--recursive')) ? sent(call.rest) : {};
+}
+function rcloneReads(args) {
+  const call = afterVerb(args, ['copy', 'sync', 'move', 'bisync', 'copyto', 'moveto']);
+  return call ? sent(call.rest) : {};
+}
+function gsutilReads(args, group = null) {
+  const call = afterVerb(args, ['cp', 'mv', 'rsync'], group);
+  return call && goesDown(call.rest) ? sent(call.rest) : {};
+}
+function azcopyReads(args) {
+  const call = afterVerb(args, ['copy', 'cp', 'sync']);
+  return call ? sent(call.rest) : {};
+}
+// what takes the names a listing pipes into it, and reads those files
+// a list of names read from stdin, by any of its names (-, /dev/stdin, /dev/fd/0, /proc/self/fd/0)
+const STDIN = '(?:-|/dev/stdin|/dev/fd/0|/proc/self/fd/0)';
+const IS_STDIN = new RegExp(`^${STDIN}$`);
+const FILES_FROM = new RegExp(`^--files-from=${STDIN}$`);
+const TAR_FROM = new RegExp(`^-[A-Za-z]*T${STDIN}$`);
+const namesFrom = (args, joined, option) => args.some((x, k) => joined.some((j) => j.test(x)) || (option.test(x) && IS_STDIN.test(args[k + 1] ?? '')));
+const NAME_TAKERS = new Map(Object.entries({
+  tar: (a) => Boolean(tarReads(a).read) && namesFrom(a, [FILES_FROM, TAR_FROM], /^(?:--files-from|-[A-Za-z]*T)$/),
+  zip: (a) => a.some((x) => x === '--names-stdin' || /^-[A-Za-z]*@/.test(x)),
+  cpio: (a) => a.some((x) => x === '--create' || x === '--pass-through' || (x.startsWith('-') && !x.startsWith('--') && /[op]/.test(x))),
+  pax: (a) => a.some((x) => /^-[A-Za-z]*w/.test(x)),
+  rsync: (a) => namesFrom(a, [FILES_FROM], /^--files-from$/),
+}));
+const ABOVE_COMMANDS = new Map(Object.entries({
+  rgrep: (a) => grepReads(['-r', ...a]), ugrep: ugrepReads, ug: ugrepReads, pax: paxReads, git: gitReads, ditto: dittoReads, cpio: () => ({}),
+  aws: awsReads, rclone: rcloneReads, gsutil: (a) => gsutilReads(a), gcloud: (a) => gsutilReads(a, 'storage'), azcopy: azcopyReads,
+  grep: grepReads, egrep: grepReads, fgrep: grepReads, rg: rgReads, ag: rgReads, ack: rgReads, findstr: findstrReads,
+  cp: cpReads, copy: psCopy, cpi: psCopy, 'copy-item': psCopy,
+  scp: (a) => { const o = letters(a, 'cFiJloPS'); return o.has('r') ? { read: allButLast(o.pos) } : {}; },
+  rsync: (a) => { const o = letters(a, 'efBMT'); return o.has('r', 'a', '--recursive', '--archive') ? { read: allButLast(o.pos) } : {}; },
+  robocopy: winCopyReads, xcopy: winCopyReads, tar: tarReads, zip: zipReads, '7z': sevenReads, '7za': sevenReads,
+  'compress-archive': (a) => ({ read: psSources(psArgs(a)) }),
+  diff: (a) => { const o = letters(a); return o.has('r', '--recursive') ? { read: o.pos } : {}; },
+  find: findReads, fd: fdReads, fdfind: fdReads, tree: (a) => ({ list: orHere(letters(a, 'LPIo').pos), kind: 'sh' }),
+  ls: lsReads, gci: childItemReads, 'get-childitem': childItemReads, dir: childItemReads,
+}));
+const MOVE_WORDS = new Set(['cd', 'chdir', 'pushd', 'sl', 'set-location', 'push-location', 'popd', 'pop-location']);
+const ABOVE_NAMES = new Set([...ABOVE_COMMANDS.keys(), ...MOVE_WORDS, 'xargs']);
+function moveTo(name, args, base) {
+  if (/^pop/.test(name) || args[0] === '-') return null;
+  const words = /^(?:cd|chdir)$/.test(name) && /^\/d$/i.test(args[0] ?? '') ? args.slice(1) : args;
+  return folderOf(words.find((a) => !a.startsWith('-')) ?? '~', base);
+}
+
+// a loop's own text from where it starts: up to the done that closes it, or the end of its { } blocks. All the rest when
+// the end is not found (a PowerShell loop with no block ends with its statement)
+const LOOP_ENDS = /(?:^|[;&|\n])[ \t]*(do|done)(?![\w-])/g;
+function loopText(rest) {
+  let depth = 0;
+  if (/(?:^|[;&|\n])[ \t]*do(?![\w-])/.test(rest) && !/^[^;\n]*\{/.test(rest)) {
+    for (const m of rest.matchAll(LOOP_ENDS)) {
+      depth += m[1] === 'do' ? 1 : -1;
+      if (depth <= 0) return rest.slice(0, m.index + m[0].length);
+    }
+    return rest;
+  }
+  if (!rest.includes('{')) return /^[^;\n]*/.exec(rest)[0];
+  for (const m of rest.matchAll(/[{}]/g)) {
+    depth += m[0] === '{' ? 1 : -1;
+    // -begin { } -process { }: the next block is the loop's too
+    if (depth <= 0 && !/^[ \t]*(?:-[A-Za-z]{1,12}[ \t]*)?\{/.test(rest.slice(m.index + 1, m.index + 41))) return rest.slice(0, m.index + 1);
+  }
+  return rest;
+}
+const opensFiles = (text) => SECRET_READER.test(text) || KEY_CHANGER.test(text);
+const MAX_LOOPS = 16; // past this many in one walk, all the rest is read once
+// One pass over the command's segments (a quoted string a shell runs is walked the same way). state: base, the folder
+// the shell is in; handed, true inside a substitution something opens; powershell
+function walkAbove(text, state, depth = 0) {
+  let end = 0, before = '', piped = false, listed = null, xargs = false, loops = 0, checked = 0;
+  // whether the loop starting here opens files. One inside text already read is not read again, so a walk stays linear
+  const loopOpens = (from) => {
+    if (from < checked) return false;
+    const rest = text.slice(from);
+    const body = ++loops > MAX_LOOPS ? rest : loopText(rest);
+    checked = from + body.length;
+    return opensFiles(body);
+  };
+  for (const m of text.matchAll(SEGMENT)) {
+    const gap = text.slice(end, m.index);
+    // a { } block and 2>&1 end no pipeline stage; | goes on to the next one; anything else ends the pipeline
+    if (!/^[{}]*$/.test(gap) && !(gap === '&' && /[<>]$/.test(before))) {
+      piped = /^[{}]*\|&?[{}\n]*$/.test(gap);
+      if (!piped) listed = null;
+      xargs = false;
+    }
+    end = m.index + m[0].length;
+    before = m[0];
+    const fallback = gap.includes('||'); // a cd here runs only when what came before failed
+    const raw = m[0].match(WORD) ?? [], w = raw.map(unquote), names = raw.map((x) => scannedName(x, ABOVE_NAMES));
+    if (listed && piped) {
+      if (listed === 'ps' && TAKES.test(m[0])) return true;
+      if (LOOPS.test(m[0]) && loopOpens(m.index)) return true;
+    }
+    const runs = runnerArg(raw, w, names, false);
+    let allPrefix = true, launched = false, opened = false, substituted = false, hits = 0;
+    for (let i = 0; i < w.length; i++) {
+      const name = names[i];
+      if (listed && piped && xargs && OPENS.has(name)) return true;
+      if (depth < 8 && /["']/.test(raw[i]) && /[\s;&|]/.test(w[i]) && runs(i)) {
+        // a string that is itself a substitution ("$(...)", "`...`") gives what it lists to the command it stands in
+        if (walkAbove(w[i], { ...state, handed: state.handed || (opened && /^\s*\$[( ]/.test(w[i])) }, depth + 1)) return true;
+      }
+      const command = allPrefix || launched || /(?:^|=)\$$/.test(w[i - 1] ?? '');
+      allPrefix &&= ASSIGNMENT.test(w[i]) || LAUNCHERS.has(name) || SHELL_KEYWORD.has(w[i]);
+      launched ||= LAUNCHERS.has(name) || RUNS_REST_SHELL.has(name);
+      substituted ||= w[i].endsWith('$');
+      const handsOn = opened && substituted;
+      opened ||= OPENS.has(name);
+      if (!command || !ABOVE_NAMES.has(name)) continue;
+      if (++hits > MAX_COMMANDS_PER_SEGMENT) throw new Error(`${hits} search or copy commands in one command segment are more than the guard reads (${MAX_COMMANDS_PER_SEGMENT}): split the command`);
+      if (name === 'xargs') { xargs = true; continue; }
+      const args = dropRedirects(raw.slice(i + 1)).map(unquote);
+      if (MOVE_WORDS.has(name)) { if (!fallback) state.base = moveTo(name, args, state.base); continue; }
+      if (listed && piped && NAME_TAKERS.get(name)?.(args)) return true;
+      // in PowerShell ls is Get-ChildItem, so its -r goes down into folders
+      const rootsOf = name === 'ls' && state.powershell ? childItemReads : ABOVE_COMMANDS.get(name);
+      const { read = [], list = [], kind } = rootsOf(args, piped);
+      if (read.some((r) => isAbove(r, state.base))) return true;
+      if (!list.some((r) => isAbove(r, state.base))) continue;
+      if (state.handed || handsOn) return true;
+      if (/^(?:for|foreach)$/i.test(w[0] ?? '') && loopOpens(end)) return true;
+      listed = listed === 'ps' ? listed : kind;
+    }
+  }
+  return false;
+}
+// cheap first: nothing without one of these words searches, lists or copies (git only with --no-index)
+const ABOVE_HINT = new RegExp(String.raw`(?<![\w$-])(?:${[...ABOVE_COMMANDS.keys()].filter((k) => k !== 'git').join('|')})(?![\w-])|--no-index(?![\w-])`, 'i');
+// a PowerShell or cmd path that ends in \ (C:\Users\me\ , $HOME\ , ..\..\): there the \ is a separator, never an escaped
+// space or quote. In PowerShell every such word is a path. Elsewhere it is one that reads as a Windows path, or a lone \;
+// before a quote \ is bash's escape, so there only "..\" or "\" standing whole counts, and never for bash. Never before
+// (: \( is bash's. One pass over the words
+const WINDOWS_PATH = /^(?:~|\$|%|[A-Za-z]:|\.{1,2}\\|\\\\)/;
+const endSlashes = (text, shell) => text.replace(/[^\s"';&|()]+/g, (word, at) => {
+  const next = text.charAt(at + word.length);
+  if (!word.endsWith('\\') || next === '(') return word;
+  if (shell !== 'powershell') {
+    if (word !== '\\' && !WINDOWS_PATH.test(word)) return word;
+    if (next === '"' || next === "'") {
+      if (shell === 'bash' || text.charAt(at - 1) !== next || !/^\s?$/.test(text.charAt(at + word.length + 1))) return word;
+    } else if (word === '\\' && !/^\s?$/.test(next)) return word;
+  }
+  let k = word.length;
+  while (word[k - 1] === '\\') k--;
+  return word.slice(0, k) + '/'.repeat(word.length - k);
+});
+// read as written (a bash quoted path, a POSIX one) and with \ as the separator it is to PowerShell and cmd
+function aboveRead(command, cwd, shell) {
+  if (!ABOVE_HINT.test(command.replace(/["'\\\x60^]/g, '')) && !ABOVE_HINT.test(command)) return null;
+  const text = stripMessages(command).replace(/\$\{((?:env:)?(?:HOME|USERPROFILE|HOMEPATH))\}/gi, '$$$1').replace(/\\\r?\n/g, ' ').replace(/\x60\r?\n/g, ' ').replace(/\x60/g, ' $ ');
+  const base = typeof cwd === 'string' && cwd ? folderOf(cwd) : null;
+  const slashed = endSlashes(text, shell).replace(/\\+(?=[\w.*~$%?-])/g, (run) => '/'.repeat(run.length));
+  return [...new Set([text, slashed])].some((t) => walkAbove(t, { base, handed: false, powershell: shell === 'powershell' })) ? ABOVE_REASON : null;
+}
+/** A folder a native search tool reads downwards (OpenCode grep, Pi grep): one above a protected folder. */
+export const aboveProtected = (path) => typeof path === 'string' && path !== '' && isAbove(path, null);
+
+export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -3359,6 +3784,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   }
   const secret = secretRead(String(command ?? ''), shell);
   if (secret) return secret;
+  const above = rawAndJoined((c) => aboveRead(c, cwd, shell))(String(command ?? '')); // #5012
+  if (above) return above;
   const fence = fenceWrite(String(command ?? ''));
   if (fence) return fence;
   const gitConfig = gitConfigFileWrite(String(command ?? '')); // #4661 S1
@@ -4307,7 +4734,7 @@ function calledIn(text, cwd, deployHost) {
 export function evaluate(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
   try {
-    const { tool, command, role = null, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false, shell } = req ?? {};
+    const { tool, command, role = null, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false, shell, cwd, searched } = req ?? {};
     if (role !== null && role !== undefined && role !== '' && !ROLES.includes(role)) {
       return block('input', `unknown CB_ROLE ${JSON.stringify(role)}: a squad seat's role is one of ${ROLES.join(', ')}`);
     }
@@ -4328,7 +4755,7 @@ export function evaluate(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
-          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell });
+          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd });
           if (byRole) return block('role', byRole);
         }
       }
@@ -4358,6 +4785,8 @@ export function evaluate(req) {
     if (tool === 'read') {
       // listing (#4964): the call shows names only (Pi's ls and find), so a folder whose files are private may be named
       if (role && Array.isArray(paths) && paths.some((p) => secretPath(p, req.listing === true))) return block('role', SECRET);
+      // searched: the folders a content search reads downwards (#5012)
+      if (role && Array.isArray(searched) && searched.some(aboveProtected)) return block('role', ABOVE_REASON);
       return { allow: true };
     }
     if (tool === 'ask') return allowAsk === true ? { allow: true } : block('ask', ASK);
