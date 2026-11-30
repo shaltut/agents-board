@@ -12,7 +12,8 @@ export type DeliveryReceipt = { key: string; at: number; fault_at?: number;
 
 const id = (x: unknown) => (typeof x === 'number' && Number.isSafeInteger(x) && x > 0)
   || (typeof x === 'string' && /^\d{1,15}$/.test(x));
-const name = (x: unknown): x is string => typeof x === 'string' && /^[A-Za-z0-9_.@:#-]{1,160}$/.test(x);
+// SQL's identifiers here are nonblank text, including Unicode. Restrict mark functions/fields, not valid seat names.
+const name = (x: unknown): x is string => typeof x === 'string' && x.trim().length > 0;
 const stamp = (x: unknown) => x === null || (typeof x === 'string' && /^[0-9TtZz:+. -]{1,64}$/.test(x));
 function valid(r: any): r is DeliveryReceipt {
   if (!r || Object.keys(r).some((k) => !['key', 'at', 'fault_at', 'scope', 'marks'].includes(k))
