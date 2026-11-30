@@ -1966,7 +1966,12 @@ function codeSecretOne(command) {
       const why = quotedSecret(args) ?? (receiver && quotedSecret(receiver));
       if (why) return why;
       // past the stretch read, a secret name may lie unread: one anywhere in the statement refuses
-      if (cut && (cutName ??= quotedSecret(statement) ?? false)) return cutName;
+      if (cut) {
+        if ((cutName ??= quotedSecret(statement) ?? false)) return cutName;
+        // and a name an earlier statement set to a secret file, anywhere in this one
+        const kept = held?.pattern.exec(statement.replace(LITERAL, ' '));
+        if (kept) return held.why.get(kept[0]);
+      }
       const bare = `${receiver ?? ''} ${args}`;
       argv ||= ARGV.test(bare);
       const kept = held?.pattern.exec(bare.replace(LITERAL, ' '));

@@ -3829,6 +3829,8 @@ test('#4921: an inline script that passes the reader\'s limits and names a secre
   const rows = [
     `node -e "require('fs').readFileSync(('${pad}', '.env'))"`, `python3 -c "open(('${pad}', '.env')[1])"`,
     `python3 -c "from pathlib import Path; Path('${pad}', '.env').read_text()"`, `python3 -c "import shutil; shutil.copy(('${pad}', '.env'), 'x')"`,
+    `node -e "const k='.env'; console.log(require('fs').readFileSync(('${pad}', k), 'utf8'))"`, `python3 -c "k='.env'; open(('${pad}', k)[1])"`,
+    `python3 -c "import os; k=os.path.join('a', '.env'); open(('${pad}', k)[1])"`, `node -e "const k=\`.env\`; require('fs').readFileSync(('${pad}', k))"`,
     `node -e "${Array.from({ length: 17 }, (_, i) => `const k${i}='x.pem';`).join('')} require('fs').readFileSync(k16)"`,
     `python3 -c "${Array.from({ length: 17 }, (_, i) => `k${i}='x.pem'`).join('; ')}; open(k16)"`,
   ];
