@@ -1817,8 +1817,10 @@ const MAKES_BY_CALL = /(?<!\w)(?:createdirectory|extracttodirectory)(?!\w)/i;
 // opencode, Join-Path in either order, [IO.Path]::Combine), or come with what is copied or extracted into ProgramData
 const OPENCODE_STEP = new RegExp(String.raw`(?<![^\s"'(,=:\\/\x60])${SYSTEM_OPENCODE}(?=[\\/\s"'),;&|<>\x60]|$)`, 'i');
 // a path that is ProgramData itself, or another of the parents itself (as canonical gives it)
-const SYSTEM_DRIVE = String.raw`(?:%SystemDrive%|!SystemDrive!|\$\{?(?:env:)?SystemDrive\}?)`;
-const DATA_ITSELF = new RegExp(String.raw`^(?:${DATA_VAR}|(?://[^/]+/[a-z]\$|(?://\?/)?[a-z]:|/(?:(?:mnt|cygdrive)/)?[a-z]|${SYSTEM_DRIVE})/(?:programdata|progra~\d|(?:documents/? and/? settings|users)/all/? users))$`, 'i');
+const SYSTEM_DRIVE = String.raw`(?:%(?:System|Home)Drive%|!(?:System|Home)Drive!|\$\{?(?:env:)?(?:System|Home)Drive\}?)`;
+const DATA_FOLDER = String.raw`(?:programdata|progra~\d|(?:documents/? and/? settings|users)/all/? users)`;
+// \x02 is a folder reached by .. past a variable or ~ (see canonical): there the folder's name is taken for it
+const DATA_ITSELF = new RegExp(String.raw`^(?:${DATA_VAR}|(?://[^/]+/[a-z]\$|(?://(?:\?/)?)?[a-z]:|/{1,2}(?:(?:mnt|cygdrive)/)?[a-z]|${SYSTEM_DRIVE})/${DATA_FOLDER}|\x02/(?:${DATA_FOLDER}|all/? users))$|^/(?:programdata|progra~\d)$`, 'i');
 const PARENT_ITSELF = /^\/(?:private\/)?etc$|library\/application\/? support$/i;
 const DATA_NAME = /^(?:programdata|progra~\d)$/i;
 const PATH_WORD = /"[^"]*"|'[^']*'|[^\s(),"';]+/g;
@@ -1829,14 +1831,25 @@ const pathWords = (seg) => (seg.match(PATH_WORD) ?? []).map((w) =>
 // . and .. folded and each name's trailing dots and spaces cut, as Windows cuts them
 const ROOTED = /^(?:[\\/~$%!]|[a-z]:)/i;
 const DRIVE_ROOT = new RegExp(String.raw`^(?:[a-z]:|${SYSTEM_DRIVE})$`, 'i');
+const DRIVE_RELATIVE = /^[a-z]:(?![\\/])/i;
+const UNKNOWN = '\x02';
+const VARIABLE = /^[$%!~]/;
 function canonical(word, here = null) {
-  const path = here && !ROOTED.test(word) ? `${here}/${word}` : word;
-  const lead = /^\/*/.exec(path)[0], parts = [];
+  // a drive with no separator after it (C:name, C:) is the folder the shell stands in on that drive
+  const named = here && DRIVE_RELATIVE.test(word) ? word.slice(2) || '.' : word;
+  const path = here && !ROOTED.test(named) ? `${here.endsWith('/') ? here.slice(0, -1) : here}/${named}` : named;
+  let lead = /^\/*/.exec(path)[0];
+  const parts = [];
   for (const raw of path.slice(lead.length).split('/')) {
     if (raw === '..') {
-      // .. at a drive's or a share's root stays there
-      if (parts.length && (DRIVE_ROOT.test(parts.at(-1)) || (lead.length > 1 && parts.length < 3))) continue;
-      if (parts.length && parts.at(-1) !== '..') parts.pop();
+      const top = parts.at(-1);
+      // .. at a drive's or a share's root stays there. Past a variable or ~ it leads somewhere unknown, and stays so
+      if (top === UNKNOWN || (top && (DRIVE_ROOT.test(top) || (lead.length > 1 && parts.length < 3)))) continue;
+      if (top && VARIABLE.test(top)) {
+        lead = '';
+        parts.length = 0;
+        parts.push(UNKNOWN);
+      } else if (top && top !== '..') parts.pop();
       else if (!lead) parts.push(raw);
       continue;
     }
@@ -1847,20 +1860,28 @@ function canonical(word, here = null) {
   return lead + parts.join('/');
 }
 // the words that mean the folder the shell stands in read as ., and $( ) around a ProgramData variable comes off
-const CWD_WORD = /\$?\([ \t]{0,8}(?:pwd(?:[ \t]{1,8}-[lp])?|get-location|gl)[ \t]{0,8}\)(?:\.(?:provider)?path(?!\w))?|\x60pwd\x60|(?:\$\{pwd\}|\$pwd(?!\w))(?:\.(?:provider)?path(?!\w))?|%cd%|!cd!/gi;
+const CWD_WORD = /\$?\([ \t]{0,8}(?:pwd(?:[ \t]{1,8}-[lp])?|get-location|gl)[ \t]{0,8}\)(?:\.(?:provider)?path(?!\w))?|\x60pwd\x60|(?:\$\{pwd\}|\$pwd(?!\w))(?:\.(?:provider)?path(?!\w))?|%cd%|!cd!|(?<![^\s\x22\x27=])~\+(?!\w)/gi;
 const WRAPPED_DATA = new RegExp(String.raw`\$\([ \t]{0,8}(${DATA_VAR})[ \t]{0,8}\)`, 'gi');
-const spellOut = (seg) => seg.replace(WRAPPED_DATA, '$1').replace(CWD_WORD, '.');
+// a cd behind a bracket, a { , a shell keyword or the opening of a shell's command string, and cd.. or cd\ written
+// together
+const BEHIND = /^(?:[^{]*\{)?(?:[\s({\x22\x27]|(?:then|do|else|builtin|command|cmd(?:\.exe)?|bash|sh|zsh|pwsh|powershell)(?=\s)|(?:\/[ck]|-(?:c|lc|command))(?=\s))*(?=(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?![\w-]))/i;
+const GLUED_CD = /^(\s*(?:cd|chdir))(?=\.\.|[\\/])/i;
+const spellOut = (seg) => seg.replace(BEHIND, '').replace(GLUED_CD, '$1 ').replace(WRAPPED_DATA, '$1').replace(CWD_WORD, '.');
+// the folder the last cd left, as the shell writes it
+const OLD_WORD = /\$\{?OLDPWD(?!\w)\}?|(?<![^\s\x22\x27=])~-(?!\w)/g;
 // where a cd leaves the shell, as far as its words say: the word under ProgramData if one is, else the last. No real
 // folder's name is longer than the cap, which keeps a long chain of cds linear
 function movedTo(seg, here) {
-  const to = pathWords(seg.replace(CD, '').replace(REDIRECT_TARGET, ' ')).map((w) => canonical(w, here));
+  const to = pathWords(seg.replace(CD, '').replace(REDIRECT_TARGET, ' ')).filter((w) => !w.startsWith('-')).map((w) => canonical(w, here));
   const at = to.find((p) => SYSTEM_ABOVE.test(p)) ?? to.at(-1);
   return at && at.length <= 300 ? at : null;
 }
-// the way back: cd - to the folder the last cd left, popd to the one the last pushd left
+// the way back: cd - to the folder the last cd left, popd to the one the last pushd left. pushd +N goes to one pushed
+// before: a ProgramData among them is taken for it. popd +N only drops an entry
 const PUSHES = /^\s*(?:pushd|push-location)\s/i;
-const POPS = /^\s*(?:popd|pop-location)(?![\w-])/i;
-const CD_BACK = /^\s*(?:cd|chdir|set-location|sl|pushd|push-location)\s+-(?![\w-])/i;
+const ROTATES = /^\s*(?:pushd|push-location)\s+[+-]\d/i;
+const POPS = /^\s*(?:popd|pop-location)(?![\w-])(?!\s+[+-]\d)/i;
+const CD_BACK = /^\s*(?:cd|chdir|set-location|sl|pushd|push-location)\s+(?:(?:-[LPe]|--)\s+)*["']?-(?![\w-])/i;
 const composed = (seg) => {
   if (!OPENCODE_STEP.test(seg)) return false;
   const joins = JOINS.test(seg);
@@ -1874,16 +1895,17 @@ const UNPACKS = /(?<![\w.\\/-])(?:unzip|tar|7z|7za|expand-archive|(?:git|gh[ \t]
 // icacls with no switch that changes anything only lists permissions
 const ACL_LISTING = /^\s*(?:[^\s;&|]*[\\/])?icacls(?:\.exe)?(?![\w.-])(?![^;&|]*[ \t]\/{1,2}(?:grant|deny|remove|setowner|inheritance|inheritancelevel|reset|restore|setintegritylevel|substitute)(?![a-z]))/i;
 // where a segment's own command starts (after a {, sudo or cmd /c too): a word some other command is given is not it
-const AT_COMMAND = String.raw`^(?:[^{]*\{)?(?:[\s({&"']|sudo(?=\s)|cmd(?:\.exe)?(?=\s)|\/[ck](?=\s))*`;
+const AT_COMMAND = String.raw`^(?:[^{]*\{)?(?:[\s({&\x22\x27]|\$\w{1,64}[ \t]{0,8}=|(?:sudo|time|env|nohup|command|xargs)(?=\s)|cmd(?:\.exe)?(?=\s)|\/[ck](?=\s))*`;
 // a copy or move that names no destination (PowerShell's, cmd's), or a link (ln <source>), writes to the folder the
 // shell stands in
 const COPIERS = new RegExp(AT_COMMAND + String.raw`(copy-item|cpi|cp|copy|xcopy|move-item|mi|mv|move|ln)(?:\.exe)?(?![\w.\\/-])`, 'i');
-const VALUE_OPTION = /^-(?:filter|include|exclude|erroraction|ea|errorvariable|ev|warningaction|wa|credential|tosession|fromsession)$/i;
+const VALUE_OPTION = /^-(?:filter|include|exclude|erroraction|ea|errorvariable|ev|warningaction|wa|warningvariable|wv|informationaction|infa|informationvariable|iv|outvariable|ov|outbuffer|ob|pipelinevariable|pv|progressaction|credential|tosession|fromsession)$/i;
 const XCOPY_SWITCH = /^\/(?:-?[a-z?]|compress|sparse|exclude)(?::.*)?$/i;
 function noDestination(seg) {
   const m = COPIERS.exec(seg);
   if (!m) return false;
-  const args = seg.slice(m[0].length).replace(REDIRECT_TARGET, ' ').replace(/,[ \t]*/g, ',').match(/"[^"]*"|'[^']*'|[^\s"';{}()]+/g) ?? [];
+  // (a bracketed expression is one operand)
+  const args = seg.slice(m[0].length).replace(REDIRECT_TARGET, ' ').replace(/\([^()]{0,300}\)/g, ' x ').replace(/,[ \t]*/g, ',').match(/"[^"]*"|'[^']*'|[^\s"';{}()]+/g) ?? [];
   if (args.some((a) => /^-des/i.test(a))) return false;
   const cmd = /copy$|^move$/i.test(m[1]);
   let operands = 0;
@@ -3318,17 +3340,22 @@ function fenceWriteOne(command) {
   if (named && DEFINES_FN.test(blankQuoted(text))) return FENCE;
   if (named && (text.match(SEGMENTS) ?? []).some(cutsGitCall)) return FENCE;
   // here: the folder the shell stands in, followed only when the command names a parent of the machine-wide folder
-  let inFence = false, above = false, here = null, left = null;
+  let inFence = false, above = false, here = null, left = null, dataPushed = null;
   const pushed = [];
   const printed = lonePrint(command);
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   for (const line of text.match(SEGMENTS) ?? []) {
-    const seg = parent ? spellOut(line) : line;
+    const spelled = parent ? spellOut(line) : line;
+    const seg = left ? spelled.replace(OLD_WORD, () => left) : spelled;
     // #4590: a cd's own redirect is opened by the shell before cd runs, so it is judged by its own target, never skipped
     if (CD.test(seg)) {
       if (redirects(seg, false)) return FENCE;
-      const to = !parent ? null : CD_BACK.test(seg) ? left : movedTo(seg, here);
-      if (PUSHES.test(seg)) pushed.push(here);
+      const rotates = ROTATES.test(seg);
+      const to = !parent ? null : rotates ? dataPushed ?? pushed.at(-1) ?? here : CD_BACK.test(seg) ? left : movedTo(seg, here);
+      if (!rotates && PUSHES.test(seg)) {
+        pushed.push(here);
+        if (here && DATA_ITSELF.test(here)) dataPushed = here;
+      }
       [left, here] = [here, to];
       inFence = fenceDir(seg) || (above && SYSTEM_RELATIVE.test(` ${cdArgument(seg)}`)) || (!!here && SYSTEM_FENCE.test(` ${here}`));
       above = !inFence && endsAboveSystem(seg);

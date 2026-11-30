@@ -201,6 +201,23 @@ const SYSTEM_WRITES = [
   // a rename gives it the name
   String.raw`Rename-Item -Path $env:ProgramData\x -NewName opencode`, String.raw`ren C:\ProgramData\x opencode`, String.raw`rni -Path:$env:ProgramData\x -NewName:opencode`, String.raw`cd C:\ProgramData; Rename-Item x opencode`,
   String.raw`Get-Item C:\ProgramData\x | Rename-Item -NewName opencode`, String.raw`cmd /c ren C:\ProgramData\x opencode`, 'cd /c/ProgramData && cp -r /tmp/x/opencode "$(pwd -P)"',
+  // fourth PR 299 review: .. past a variable or ~ leads somewhere unknown, where a ProgramData name counts as it
+  String.raw`Copy-Item -Recurse C:\tmp\x\opencode $env:SystemRoot\..\ProgramData`, String.raw`xcopy /e /i C:\tmp\x %windir%\..\ProgramData`, 'cp -r /tmp/x/opencode "$HOME/../../ProgramData"', 'cp -r /tmp/x/opencode ~/../../ProgramData',
+  String.raw`Copy-Item -Recurse C:\tmp\x\opencode $env:ProgramData\..\..\ProgramData`, String.raw`Expand-Archive x.zip -DestinationPath ${'${env:windir}'}\..\ProgramData`, String.raw`cd $env:SystemRoot; cd ..; Copy-Item -Recurse C:\tmp\x\opencode ProgramData`,
+  String.raw`cd $env:SystemRoot\..; Copy-Item -Recurse C:\tmp\x\opencode ProgramData`, String.raw`Copy-Item -Recurse C:\tmp\x\opencode "$env:SystemRoot\..\Users\All Users"`, String.raw`cd $env:windir\..\ProgramData; Copy-Item -Recurse C:\tmp\x\opencode`,
+  // a drive without a separator is the folder the shell stands in on it
+  String.raw`cd C:\; Copy-Item -Recurse C:\tmp\x\opencode C:ProgramData`, String.raw`cd C:\ProgramData; Copy-Item -Recurse C:\tmp\x\opencode C:`, String.raw`cd C:\ProgramData\chocolatey; robocopy C:\tmp\x C:.. /E`,
+  // other ways back
+  'cd /c/ProgramData; cd /tmp; cd "-"; cp -r /tmp/x/opencode .', 'cd /c/ProgramData; cd /tmp; cd ~-; cp -r /tmp/x/opencode .', 'cd /c/ProgramData; cd /tmp; cd "$OLDPWD"; cp -r /tmp/x/opencode .', 'cd /c/ProgramData; cd /tmp; cd -P -; cp -r /tmp/x/opencode .',
+  'cd /c/ProgramData; cd /tmp; cp -r /tmp/x/opencode "$OLDPWD"', 'cd /c/ProgramData; cd /tmp; cp -r /tmp/x/opencode ${OLDPWD}/', 'cd /c/ProgramData; cd /tmp; cp -r x/opencode ~-', 'cd /c/ProgramData; pushd /tmp; pushd +1; cp -r /tmp/x/opencode .',
+  'cd /c/ProgramData && cp -r /tmp/x/opencode ~+',
+  String.raw`cmd /c "cd /d C:\ProgramData && copy C:\tmp\a ."`, 'bash -c "cd /c/ProgramData && cp -r /tmp/x/opencode ."', String.raw`pwsh -Command "cd C:\ProgramData; Expand-Archive C:\tmp\x.zip"`,
+  String.raw`Copy-Item -Recurse C:\tmp\x\opencode \ProgramData`, String.raw`cd \; Copy-Item -Recurse C:\tmp\x\opencode ProgramData`, String.raw`cd C:\ProgramData; Copy-Item (Join-Path C:\tmp\x opencode) -Recurse`,
+  // a cd behind a bracket or a keyword, cd.. written together, other device spellings, a copier after an assignment
+  '(cd /c/ProgramData && cp -r /tmp/x/opencode .)', 'if true; then cd /c/ProgramData; cp -r /tmp/x/opencode .; fi', String.raw`if ($x) { Set-Location C:\ProgramData; Expand-Archive C:\tmp\x.zip }`,
+  String.raw`cd C:\ProgramData\chocolatey; cd..; Copy-Item -Recurse C:\tmp\x\opencode`, String.raw`Copy-Item -Recurse C:\tmp\x\opencode \\.\C:\ProgramData`, String.raw`Copy-Item -Recurse C:\tmp\x\opencode $env:HOMEDRIVE\ProgramData`,
+  'cp -r /tmp/x/opencode //c/ProgramData', String.raw`cd C:\ProgramData; $r = Copy-Item -Recurse C:\tmp\x\opencode -PassThru`,
+  String.raw`cd C:\ProgramData; Copy-Item -Recurse C:\tmp\x\opencode -OutVariable done`, String.raw`cd C:\w; Set-Location -PassThru C:\ProgramData; Copy-Item -Recurse C:\tmp\x\opencode`,
   // third PR 299 review: .. at a drive's or share's root stays there; back to a folder left earlier
   String.raw`Copy-Item -Recurse C:\tmp\x\opencode C:\..\ProgramData`, String.raw`Copy-Item -Recurse C:\tmp\x\opencode C:\Windows\..\..\ProgramData`, String.raw`Expand-Archive x.zip -DestinationPath $env:SystemDrive\..\ProgramData`,
   String.raw`Rename-Item -Path C:\..\ProgramData\x -NewName opencode`, String.raw`robocopy C:\tmp\x %SystemDrive%\..\..\ProgramData /E`, String.raw`xcopy /e /i C:\tmp\x \\localhost\C$\..\ProgramData`,
@@ -234,7 +251,11 @@ String.raw`Copy-Item C:\ProgramData\chocolatey\logs\choco.log C:\w\logs`, 'cp /c
   // standing in ProgramData, a copy with a destination elsewhere; renames that give no folder there the name
   String.raw`cd C:\ProgramData; Copy-Item chocolatey\a.log C:\tmp\a.log`, String.raw`cd C:\ProgramData; Copy-Item -Path chocolatey\a.log -Destination C:\tmp`, String.raw`cd C:\ProgramData; Copy-Item -Exclude *.tmp chocolatey\logs C:\tmp`,
   String.raw`cd /d C:\ProgramData && copy /y chocolatey\a.log C:\tmp\a.log`, 'cd /c/ProgramData/chocolatey && cp a.log ../chocolatey/b.log', 'cd /c/ProgramData && cp chocolatey/a.log "$OUT"',
-  'cd /c/ProgramData; cd /tmp; cp -r x .', 'cd /tmp; cd /c/ProgramData; cd -; cp -r x .', String.raw`pushd C:\tmp; pushd C:\ProgramData; popd; Copy-Item -Recurse C:\tmp\x\app`, 'cd /c/ProgramData; cd /tmp; popd; cp -r x .',
+  String.raw`cd C:\ProgramData; Copy-Item (Join-Path C:\tmp a.log) C:\w\a.log`, 'bash -c "cd /c/w && cp -r x ."', String.raw`cd \; Copy-Item a.log w\a.log`,
+  String.raw`Copy-Item a.log $env:SystemRoot\..\temp\a.log`,'cp a "$HOME/../shared/a"', 'cp -r x ~/../ProgramDataBackup', String.raw`cd C:\w; Copy-Item a.log C:a.bak`, 'cd /c/ProgramData; cd /tmp; popd +1; cp -r x .',
+  'cd /c/ProgramData; cd /tmp; cp -r "$OLDPWD/chocolatey/logs" .', '(cd /c/ProgramData && cat chocolatey/log.txt)', '(cd /c/w && cp -r x .)', String.raw`cd C:\ProgramData; cd..; Copy-Item -Recurse C:\tmp\x\app`,
+  'cd /c/ProgramData; cd /tmp; cd -; cd /tmp; cp -r x .',
+  'cd /c/ProgramData; cd /tmp; cp -r x .','cd /tmp; cd /c/ProgramData; cd -; cp -r x .', String.raw`pushd C:\tmp; pushd C:\ProgramData; popd; Copy-Item -Recurse C:\tmp\x\app`, 'cd /c/ProgramData; cd /tmp; popd; cp -r x .',
   String.raw`Copy-Item a.log C:\..\tmp\a.log`,
   'cd /c/ProgramData && ln -s /c/ProgramData/chocolatey/a /tmp/a','cd /c/ProgramData && ls -ln chocolatey',
   'cd /c/ProgramData && grep -rn copy chocolatey','cd /c/ProgramData && grep -c rename opencode/x.log', String.raw`rg -n move C:\ProgramData\chocolatey`,
@@ -280,7 +301,10 @@ test('#5058: long runs of the machine folder\'s words are judged in time', () =>
     'cd /c/ProgramData/' + 'a/'.repeat(140) + '; cp ' + kb('b '), kb('cd /c/ProgramData; cp a; '), 'ren /c/ProgramData/x ' + kb('opencode '), 'cd /c/ProgramData; cp $(' + ' '.repeat(100000) + 'x',
     'cd /c/ProgramData; cp a' + ','.repeat(100000), 'cd /c/ProgramData; cp ' + kb('$(pwd) '), 'ren /c/ProgramData/x opencode ' + '{'.repeat(100000), '{'.repeat(100000) + ' ren $env:ProgramData opencode',
     kb('cmd /c ') + 'x $env:ProgramData opencode', 'cd /c/ProgramData; cp a ' + '$('.repeat(50000), 'cd /c/ProgramData; ' + kb('sudo ') + 'x', 'cd /c/ProgramData; ' + kb('( ') + 'cp',
-    'cd /c/ProgramData; ' + kb('pushd a; ') + kb('popd; ') + 'cp a b', 'cd /c/ProgramData; ' + kb('cd -; ') + 'cp a b', 'cp x C:' + '/..'.repeat(50000) + '/ProgramData']) {
+    'cd /c/ProgramData; ' + kb('pushd a; ') + kb('popd; ') + 'cp a b', 'cd /c/ProgramData; ' + kb('cd -; ') + 'cp a b', 'cp x C:' + '/..'.repeat(50000) + '/ProgramData',
+    'cp x $a' + '/..'.repeat(50000) + '/ProgramData', 'cd /c/ProgramData/' + 'a/'.repeat(140) + '; cd /tmp; cp ' + kb('$OLDPWD '), 'cd /c/ProgramData; ' + kb('pushd a; ') + kb('pushd +1; ') + 'cp a b',
+    'cd /c/ProgramData; ' + kb('( ') + 'cd', 'cd /c/ProgramData; ' + kb('then ') + 'x', 'cd /c/ProgramData; ' + kb('(') + 'cp x', 'cd /c/ProgramData; ' + kb('a/') + 'cp x', 'cd /c/ProgramData; ' + kb('& ') + 'x/cp',
+    'cd /c/ProgramData; cd ' + kb('-L ') + 'x', 'cd /c/ProgramData; ' + kb('$a = ') + 'x', 'cd /c/ProgramData; ' + kb('env ') + 'x', 'cd /c/ProgramData; {' + kb('/c ') + 'x', 'cd /c/ProgramData; ' + kb('-c ') + 'x', 'cd /c/ProgramData; ' + kb('bash ') + 'x', 'cd /c/ProgramData; cp ' + kb('( '), 'cd /c/ProgramData; cp ' + kb('(a) ')]) {
     const t = process.hrtime.bigint();
     shell(c, 'builder');
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
