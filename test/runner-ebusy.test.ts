@@ -54,12 +54,12 @@ git('commit', '-qm', 'fixtures');
 git('push', '-q', 'origin', 'main');
 const sha = git('rev-parse', 'HEAD');
 let seq = 0;
-async function job(mode: string, reporter: string, options: { files?: string[]; noise?: boolean } = {}) {
+async function job(mode: string, reporter: string, options: { files?: string[]; fixed?: string[]; noise?: boolean } = {}) {
   const id = ++seq, project = `busy-${id}`;
   const cfg = loadConfig(JSON.stringify({ slots: 1, log: { host: '127.0.0.1', port: 1, peers: [] }, projects: {
     [project]: { base: join(root, 'slots'), git: origin, lockfile: 'lock.txt', install: ['node', '-e', 'void 0'], installTimeout: 60,
       recipes: { test: { params: { files: { pattern: '^[a-z.]+$', max: 3 } },
-        steps: [['node', '--test', '--test-concurrency=1', `--test-reporter=${reporter}`, '{files}']],
+        steps: [['node', '--test', '--test-concurrency=1', `--test-reporter=${reporter}`, ...(options.fixed ?? []), '{files}']],
         env: { BUSY_MODE: mode, ...(options.noise ? { BUSY_NOISE: '1' } : {}) }, timeout: 60 } } },
   } }));
   const result = await runJob({ id, project, recipe: 'test', sha, params: { files: options.files ?? ['busy.test.mjs', 'ok.test.mjs'] } },
@@ -107,6 +107,20 @@ for (const reporter of ['spec', 'tap']) {
     assert.deepEqual([r.busy, r.ok], [2, 1]);
     assert.match(r.result!.summary, /2 passed, 1 failed, 0 skipped/);
     assert.match(r.result!.summary, /unrelated assertion fails/);
+  });
+
+  test(`runner EBUSY: a fixed passing file is not rerun with a parameter file (${reporter})`, async () => {
+    const r = await job('once', reporter, { fixed: ['ok.test.mjs'], files: ['busy.test.mjs'] });
+    assert.equal(r.result?.state, 'passed', r.result?.summary);
+    assert.deepEqual([r.busy, r.ok], [2, 1]);
+    assert.match(r.result!.summary, /2 passed, 0 failed, 0 skipped/);
+  });
+
+  test(`runner EBUSY: a fixed load-failed file is retried without the passing parameter file (${reporter})`, async () => {
+    const r = await job('once', reporter, { fixed: ['busy.test.mjs'], files: ['ok.test.mjs'] });
+    assert.equal(r.result?.state, 'passed', r.result?.summary);
+    assert.deepEqual([r.busy, r.ok], [2, 1]);
+    assert.match(r.result!.summary, /2 passed, 0 failed, 0 skipped/);
   });
 }
 
@@ -201,4 +215,56 @@ const out = ' '.repeat(500000) + '\\nℹ pass 1\\nℹ fail 1\\nℹ skipped 0';
 await retryEbusy({ r, out }, ['node', '--test', 'a.test.mjs'], ['a.test.mjs'], '.', [], async () => { throw new Error('unexpected retry'); }, () => false);
 `;
   execFileSync(process.execPath, ['--input-type=module', '-e', script], { stdio: 'pipe', timeout: 5000, windowsHide: true });
+});
+
+test('runner EBUSY: case-distinct Windows operands retry the exact failed spelling', async () => {
+  // Models a case-sensitive Windows directory through argv/output, without changing the host's filesystem mode.
+  const files = ['a.test.mjs', 'A.test.mjs'];
+  const output = loadError('A.test.mjs') + totals(1, 1);
+  const seen: string[][] = [];
+  const r = await retryEbusy({ r: failed, out: output }, ['node', '--test', ...files], files, root, output.split('\n'), async (args) => {
+    seen.push(args);
+    assert.deepEqual(args, ['node', '--test', 'A.test.mjs'], 'the uppercase load failure, not the passing lowercase file');
+    return { r: { ...failed, code: 0 }, out: totals(1, 0) };
+  }, () => false);
+  assert.deepEqual(seen, [['node', '--test', 'A.test.mjs']]);
+  assert.deepEqual(r.retried, ['A.test.mjs']);
+  assert.equal(r.r.code, 0);
+  assert.match(r.out, /ℹ pass 2\nℹ fail 0/);
+});
+
+test('runner EBUSY: an ambiguous folded Windows filename stays failed without a retry', async () => {
+  const files = ['a.test.mjs', 'A.test.mjs'];
+  const output = loadError('A.TEST.MJS') + totals(1, 1);
+  const r = await retryEbusy({ r: failed, out: output }, ['node', '--test', ...files], files, root, output.split('\n'),
+    async () => { assert.fail('an ambiguous name selected a file'); }, () => false);
+  assert.equal(r.r.code, 1);
+  assert.deepEqual(r.retried, []);
+  assert.match(r.out, /A\.TEST\.MJS/);
+});
+
+test('runner EBUSY: option values remain intact while every test operand is removed', async () => {
+  const output = loadError('busy.test.mjs') + totals(1, 1);
+  const args = ['node', '--import', 'loader.test.mjs', '--test', '--test-name-pattern', 'pattern.test.mjs', 'fixed.test.mjs', 'busy.test.mjs'];
+  const r = await retryEbusy({ r: failed, out: output }, args, ['busy.test.mjs'], root, output.split('\n'), async (retry) => {
+    assert.deepEqual(retry, ['node', '--import', 'loader.test.mjs', '--test', '--test-name-pattern', 'pattern.test.mjs', 'busy.test.mjs']);
+    return { r: { ...failed, code: 0 }, out: totals(1, 0) };
+  }, () => false);
+  assert.equal(r.r.code, 0);
+});
+
+test('runner EBUSY: uncertain options, directory operands and globs leave the job failed', async () => {
+  const output = loadError('busy.test.mjs') + totals(1, 1);
+  for (const args of [
+    ['node', '--test', '--future-option', 'value.test.mjs', 'busy.test.mjs'],
+    ['node', '--test', 'tests', 'busy.test.mjs'],
+    ['node', '--test', '*.test.mjs', 'busy.test.mjs'],
+    ['node', '--test', 'busy.test.mjs', '--import', 'loader.mjs'],
+    ['node', '--test-name-pattern', '--test', 'busy.test.mjs'], // --test is a value, not the test-runner switch
+  ]) {
+    const r = await retryEbusy({ r: failed, out: output }, args, ['busy.test.mjs'], root, output.split('\n'),
+      async () => { assert.fail('an uncertain operand list was retried'); }, () => false);
+    assert.equal(r.r.code, 1);
+    assert.deepEqual(r.retried, []);
+  }
 });
