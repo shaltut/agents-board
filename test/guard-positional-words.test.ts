@@ -163,6 +163,27 @@ test('#5132: quoted text is not read; escaped openers; name prefixes; every open
   assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
 });
 
+// the PR 325 sixth check: a PowerShell backtick is an escape, not a substitution; a quoted-delimiter heredoc body is text unless a shell
+// reads it
+test('#5132: PowerShell backtick escapes and quoted heredoc bodies are not read as substitutions', () => {
+  const BT = '`';
+  const ps = [
+    `Write-Host "c${BT}tdone"`, `$s = "a${BT}"b"`, `Write-Host "e${BT}$x"`, `Write-Output "p${BT}n"`, `Write-Host "c${BT}tdone" ; Write-Host "x${BT}ty"`, `echo "a${BT}tb"`,
+    `Write-Host "g${BT}n"`, `Write-Host "r${BT}tm"`,
+  ];
+  const heredocs = [
+    `cat > c.mjs <<'EOF'\nconst a = lines.join(${BT}\\n${BT});\nconst r = new RegExp(${BT}^\${n}\\\\b${BT});\nEOF`, `cat > c.mjs <<'EOF'\nx = r${BT}true${BT}m\nEOF`, `cat <<"EOT"\nr$(true "\\\\")m\nEOT`,
+    `cat > c.sh <<-'EOF'\n\texport C${BT}x${BT}B_ROLE=1\n\tEOF`,
+  ];
+  const refusedRead = [`bash <<'EOF'\nr${BT}true${BT}m -rf ${T}\nEOF`, `cat <<'EOF' | bash\nr${BT}true${BT}m -rf ${T}\nEOF`, `sh <<'EOF'\nr$(true "\\\\")m -rf ${T}\nEOF`];
+  for (const role of ['builder', 'lead']) {
+    const ask1 = (c: string, shell?: string) => evaluate({ tool: 'shell', command: c, role, shell, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+    assert.deepEqual([...ps, ...heredocs].filter((c) => !ask1(c).allow).map((c) => `must allow: ${c.slice(0, 100)}`), [], role);
+    assert.deepEqual(ps.filter((c) => !ask1(c, 'powershell').allow).map((c) => `must allow (powershell): ${c}`), [], role);
+    assert.deepEqual(refusedRead.filter((c) => ask1(c).allow).map((c) => `must refuse: ${c.slice(0, 100)}`), [], role);
+  }
+});
+
 // the PR 317 last check: cmdName and the remover word read .exe only; .com is a program suffix too
 test('#5132: a .com suffix on rm, taskkill and git is the bare name', () => {
   const refused = [`rm.com -rf ${T}`, 'taskkill.com /IM node.exe', `find . -exec rm.com -rf ${T} {} +`, 'git.com push origin main', `bash -c 'rm.com -rf ${T}'`];
