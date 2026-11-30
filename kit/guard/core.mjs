@@ -4269,6 +4269,8 @@ const BARE_NAME = /^[\x22\x27]?(?:[\w.:~\\/-]*[\\/])?[A-Za-z_][\w.-]*[\x22\x27]?
 const WHOLLY_QUOTED = /^(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27)$/;
 const SHELL_STRING_FLAG = /^(?:-[a-z]*c|-co(?:m(?:m(?:a(?:nd?)?)?)?)?|\/\/?[ck])$/i;
 const TAKES_COMMAND = /^(?:eval|iex|invoke-expression|-(?:exec|execdir|ok|okdir))$/i;
+// a backtick that opens a substitution, bare, after an assignment or inside double quotes: a command stands after it
+const SUBSTITUTION_OPEN = /^(?:[A-Za-z_]\w*\+?=)?\x22?\x60/;
 function bareWord(word) {
   if (!SPLITTERS.test(word)) return word;
   let bare = word.replace(QUOTED_PIECE, '$1$2');
@@ -4278,17 +4280,19 @@ function bareWord(word) {
 export function bareCommands(text) {
   if (!SPLITTERS.test(text)) return text;
   let start = true, launched = false, shell = false, runs = false;
-  return text.replace(COMMAND_TOKEN, (token) => {
+  return text.replace(COMMAND_TOKEN, (token, at) => {
     if (token.length === 1 && ';&|\n(){}'.includes(token)) {
-      start = true;
+      // a path glued to a ) or } goes on the same word ($(pwd)\x), so no command starts there
+      start = !((token === ')' || token === '}') && /^[\\/]/.test(text.charAt(at + 1)));
       launched = shell = runs = false;
       return token;
     }
-    const here = start || runs;
-    const bare = here || (launched && !WHOLLY_QUOTED.test(token)) ? bareWord(token) : token;
-    const name = cmdName(bare);
+    const open = SUBSTITUTION_OPEN.exec(token)?.[0] ?? '';
+    const here = start || runs || open !== '';
+    const bare = here || (launched && !WHOLLY_QUOTED.test(token)) ? open + bareWord(token.slice(open.length)) : token;
+    const name = cmdName(bare.slice(open.length));
     if (here) {
-      const launches = LAUNCHERS.has(name) || SHELL_KEYWORD.has(name);
+      const launches = token === '!' || LAUNCHERS.has(name) || SHELL_KEYWORD.has(name);
       launched ||= launches;
       start = launches || ASSIGNMENT.test(token) || (launched && token.startsWith('-'));
     }

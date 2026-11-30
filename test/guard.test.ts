@@ -3487,6 +3487,9 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
     // other places a command word stands
     'ls; r""m -rf ~/.claude-board', 'ls | xargs -n 1 r""m -rf ~/.claude-board', String.raw`find . -exec r""m -rf ~/.claude-board \;`,
     'FOO=1 r""m -rf ~/.claude-board', 'FOO="a b" r""m -rf ~/.claude-board', 'if true; then c""p x ~/.claude/settings.json; fi', 'echo $(r""m -rf /)',
+    // after !, in a backtick substitution, and glued to an empty $( )
+    '! r""m -rf ~/.claude-board', 'true && ! r""m -rf ~/.claude-board', `echo ${BQ}r""m -rf ~/.claude-board${BQ}`, `x=${BQ}r""m -rf ~/.claude-board${BQ}`,
+    `echo "${BQ}r""m -rf ~/.claude-board${BQ}"`, '$(true)r""m -rf ~/.claude-board',
     '/usr/bin/e""nv -i claude', 'nohup e""nv -i claude', 'timeout 5 m""v x ~/.claude/settings.json', String.raw`eval 'c\p x ~/.claude/settings.json'`,
   ];
   const allowed = [
@@ -3498,6 +3501,9 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
     `python -c 'print("env")'`, `curl -d '{"env": "x"}' http://localhost:4747/healthz`,
     // -c is a command string only for a shell, and a quoted word after a launcher stays an argument
     `grep -c 'e""nv' -i notes.md`, `ls | xargs grep -n 'e""nv' -i notes.md`,
+    // what is glued to a ) goes on the same word, and a Windows file path keeps its backslashes
+    String.raw`ls $HOME "$(pwd)\opencode.json" opencode.json`,
+    `grep -n '${BQ}r""m -rf' notes.md`,
     // a script's text line that starts with a backtick-quoted command is not a split name
     `python3 - <<'EOF'\n${BQ}env -i${BQ} is refused\nEOF`,
   ];
