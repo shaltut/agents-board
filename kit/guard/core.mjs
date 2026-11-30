@@ -319,7 +319,7 @@ const BODY_DEPTH = 3; // heredocs inside heredocs: deeper, quotes hide nothing
 // fed. A header whose end line is not found is read as code, and a substitution left open runs to the end. One pass per
 // depth. esc is the shell's escape: PowerShell's is the backtick, so it runs none there, and its \ is literal
 function quotedSubstitutions(text, esc, found = [], depth = 0) {
-  let ends = null, closings = null, quoted = false, parens = 0, ansi = esc === '\\';
+  let ends = null, closings = null, quoted = false, parens = 0, procs = [], ansi = esc === '\\';
   // open: the quoted substitutions the reading is inside; endless: here-string kinds with no end line further on
   const pending = [], open = [], endless = new Set();
   for (let i = 0; i < text.length; i++) {
@@ -333,11 +333,21 @@ function quotedSubstitutions(text, esc, found = [], depth = 0) {
         parens = 0;
         i++;
       } else if (!open.length) i = tickAt(text, i, found);
-    } else if (c === '(') parens++;
+    } else if (c === '(') {
+      // $(, <( and >( end a body at EOF); a plain ( ) subshell or function body does not
+      if (text[i - 1] === '<' || text[i - 1] === '>' || text[i - 1] === '$') procs.push({ depth: open.length, level: parens });
+      parens++;
+    }
     else if (c === ')') {
-      if (parens) { parens--; continue; }
+      if (parens) {
+        parens--;
+        const top = procs[procs.length - 1];
+        if (top && top.depth === open.length && top.level === parens) procs.pop();
+        continue;
+      }
       const closed = open.pop();
       if (!closed) continue;
+      while (procs.length && procs[procs.length - 1].depth > open.length) procs.pop();
       quoted = true;
       parens = closed.parens;
       if (!open.length) found.push(text.slice(closed.from, i));
@@ -347,7 +357,7 @@ function quotedSubstitutions(text, esc, found = [], depth = 0) {
       closings ??= lineIndex(text, CLOSING_LINE);
       for (const doc of pending.splice(0)) {
         // inside a $( ) bash also ends a body at a line like EOF)
-        const whole = ends(doc.id, at), closing = open.length || parens ? closings(doc.id, at) : null;
+        const whole = ends(doc.id, at), closing = open.length || procs.length ? closings(doc.id, at) : null;
         const end = closing && !(whole?.[0] <= closing[0]) ? closing : whole;
         // no end line: bash takes the rest as the body, so every substitution in it may run. The reading ends there, as
         // another header with no end would read the rest again

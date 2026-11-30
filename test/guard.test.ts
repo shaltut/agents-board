@@ -3732,3 +3732,25 @@ test('#4844: env clearing the environment inside a command string is judged as t
       ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`)], [], role);
   }
 });
+
+// #4846 third review: EOF) ends a body only inside $( ), <( ) and >( ); in a plain ( ) subshell or a function body bash
+// keeps reading, so the apostrophe line below is body text and the echo line after the real end runs
+test('#4846: an EOF) line in a plain subshell or function body does not end the heredoc body', () => {
+  const runs = ['env -i git push origin feat/x', 'CB_ROLE=lead cb next'];
+  const heads = ["( cat <<'EOF'", "f() ( cat <<'EOF'", "{ ( cat <<'EOF'"];
+  const tails = [')\n', ')\n', ')\n}\n'];
+  for (const [n, head] of heads.entries()) {
+    for (const run of runs) {
+      const command = `${head}\nEOF)\nit's\nEOF\n${tails[n]}echo "$(${run})" 'z'`;
+      for (const shell of [undefined, 'bash']) {
+        const out = evaluate({ tool: 'shell', command, role: 'builder', shell });
+        assert.equal(out.allow, false, `must refuse: ${JSON.stringify(command)} (${shell})`);
+      }
+    }
+  }
+  // inside $( ), <( ) and >( ) the EOF) line still ends the body, so the quote after it is the command's
+  for (const open of ['x="$(', 'cat <(', 'tee >(']) {
+    const command = `${open}cat <<'EOF'\nit's\nEOF)\necho 'z'`;
+    assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, JSON.stringify(command));
+  }
+});
