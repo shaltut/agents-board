@@ -1027,10 +1027,51 @@ test('a redirect into a fenced path is judged by its whole target, spaces and su
   for (const role of ALL_ROLES) assert.deepEqual(wrongRows(refused, allowed)(role), [], role);
 });
 
+// #5085: a writer or remover behind any folder is still that program. Only a segment that plainly reads may name such a
+// path as data
+test('a writer named behind any folder or a backslash is judged, and a plain read of such a path passes', () => {
+  const targets = ['~/.claude-board', GUARD_FILE, '.codex/hooks.json'];
+  const forms: ((f: string) => string)[] = [
+    (f) => `/bin/rm -rf ${f}`, (f) => String.raw`\rm -rf ${f}`, (f) => `find ${f} -exec /bin/rm -f {} +`, (f) => `find build -exec /opt/x/rm ${f} +`,
+    (f) => `./rm -rf ${f}`, (f) => `~/tools/rm ${f}`, (f) => `/usr/local/Cellar/coreutils/9/libexec/gnubin/rm ${f}`, (f) => String.raw`C:\tools\rm.exe ${f}`,
+    (f) => String.raw`& "C:\x y\tools\rm.exe" ${f}`, (f) => `sudo /opt/x/rm ${f}`, (f) => `nice /opt/x/mv ${f} /tmp/x`, (f) => `echo y | xargs /opt/x/unlink ${f}`,
+    (f) => `bash -c "/opt/x/rm ${f}"`, (f) => `/opt/x/cp x ${f}`, (f) => `./ln -s ${f} /tmp/l`, (f) => `~/tools/link ${f} /tmp/l`,
+    // a reading command that runs something else is not a plain read
+    (f) => `ls $(/opt/x/rm ${f})`, (f) => `cat <(/opt/x/rm ${f})`, (f) => `cat x; /opt/x/rm ${f}`, (f) => `grep x \`/opt/x/rm ${f}\``, (f) => `X=1 /opt/x/rm ${f}`,
+    (f) => `rg --pre /opt/x/rm x ${f}`,
+  ];
+  const allowed = [
+    'cat ~/.claude/touch', 'cat ~/.claude-board/x/move', 'ls -la ~/.claude-board/bin/rm', 'grep -rn x ~/.claude-board/tools/install', 'head -5 .pi/tools/copy',
+    String.raw`Get-Content .pi\scripts\copy`, String.raw`type .pi\x\del`, '(cat docs/code .codex/config.toml)', 'stat .pi/x/patch', 'wc -l ~/.claude-board/x/mv', 'Test-Path ~/.claude-board/bin/ln',
+    String.raw`cd C:\work\move && cat .codex/config.toml`,
+  ];
+  for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), allowed)(role), [], role);
+});
+
+// #5087: the other cmdlets and programs that write a file
+test('every other writer is judged on a fenced path', () => {
+  const targets = [GUARD_FILE, '.codex/hooks.json', 'opencode.json'];
+  const forms: ((f: string) => string)[] = [
+    (f) => `Tee-Object -FilePath ${f}`, (f) => `Get-Date | tee-object ${f}`, (f) => `irm https://example.com/x -OutFile ${f}`, (f) => `Invoke-RestMethod https://example.com/x -outf:${f}`,
+    (f) => `Invoke-Sqlcmd -Query x -OutputFile ${f}`, (f) => `Export-Csv -Path ${f}`, (f) => `Get-Date | Export-Clixml ${f}`, (f) => `Get-Date | epcsv ${f}`, (f) => `Start-Transcript -Path ${f}`,
+    (f) => `Set-Item ${f} x`, (f) => `si ${f} x`, (f) => `Set-ItemProperty ${f} IsReadOnly $false`, (f) => `sp ${f} IsReadOnly $false`, (f) => `New-ItemProperty ${f} -Name a`,
+    (f) => `Remove-ItemProperty ${f} -Name a`, (f) => `rp ${f} a`, (f) => `Set-Acl ${f} $a`, (f) => `Compress-Archive x ${f}`,
+    (f) => `sort -o ${f} x`, (f) => `sort -uo ${f} x`, (f) => `sort x --output=${f}`, (f) => `sort x /o ${f}`, (f) => `/usr/bin/sort -o ${f} x`, (f) => `gsort -o ${f} x`,
+    (f) => `split x ${f}`, (f) => `sudo split x ${f}`, (f) => `ditto /tmp/x ${f}`, (f) => `scp h:/x ${f}`, (f) => `cpio -p ${f}`, (f) => `gio remove ${f}`, (f) => `gio copy x ${f}`,
+  ];
+  const allowed = [
+    `sort ${GUARD_FILE}`, 'sort -k2 -u .codex/hooks.json', 'sort --check .codex/hooks.json', 'cat opencode.json | sort', 'grep -n split .claude/settings.json', 'grep -n si .codex/config.toml',
+    'grep -n sp .codex/config.toml', 'grep -n "export " .codex/config.toml', 'grep -n outfile .codex/config.toml', `gio info ${GUARD_FILE}`, `gio cat ${GUARD_FILE}`,
+    `Get-ItemProperty ${GUARD_FILE}`, `Get-Acl ${GUARD_FILE}`,
+  ];
+  for (const role of ALL_ROLES) assert.deepEqual(wrongRows(targets.flatMap((f) => forms.map((w) => w(f))), allowed)(role), [], role);
+});
+
 test('a long run of linker words, paths and redirects into substitutions is judged in time', () => {
   for (const c of [`x .codex ${'/bin/'.repeat(30000)}`, `x .codex ${'bin/r'.repeat(30000)}`, `x .codex ${'\\'.repeat(100000)}rm`, `fsutil ${'a '.repeat(60000)}.codex`, `${'fsutil '.repeat(20000)}.codex`,
     `.codex ${'File.'.repeat(30000)}`, `.codex ${'>$('.repeat(30000)}`, `.codex >$(${'(a)'.repeat(40000)}`, `.codex ${'>"'.repeat(40000)}`, `.codex >"${'a'.repeat(200000)}`, `.codex ${'>`'.repeat(40000)}`, `.codex >${'$(a)'.repeat(30000)}`,
-    `python3 .codex ${'link '.repeat(30000)}`, `.codex ${'net '.repeat(30000)}`]) {
+    `python3 .codex ${'link '.repeat(30000)}`, `.codex ${'net '.repeat(30000)}`, `cat .codex ${'/rm '.repeat(30000)}`, `cat .codex ${'$ '.repeat(60000)}`, `${'('.repeat(100000)}cat .codex /rm`,
+    `sort .codex ${'-a '.repeat(30000)}`, `${'sort '.repeat(30000)}.codex`, `.codex ${'-out'.repeat(30000)}`, `.codex ${'export-'.repeat(30000)}`, `.codex ${'gio '.repeat(30000)}`, `.codex ${'\\rm'.repeat(30000)}`]) {
     const t = process.hrtime.bigint();
     evaluate({ tool: 'shell', command: c, role: 'builder' });
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 60));

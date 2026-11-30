@@ -1819,18 +1819,28 @@ const FENCE_WORDS = ['tee', 'cp', 'mv', 'rm', 'rmdir', 'ln','install', 'rsync', 
   // mount), through which a later write names no fenced path
   'unlink', 'shred', 'srm', 'rimraf', 'trash', 'trash-put', 'clear-item', 'junction', 'junction64',
   'grm', 'grmdir', 'gunlink', 'gshred', 'gln', 'gmv', 'gcp', 'gtee', 'gdd', 'gtruncate', 'ginstall', 'gtouch', 'gchmod', 'gchown',
-  'subst', 'new-psdrive', 'ndr', 'new-smbmapping'];
-// #5081: where a program's name starts: on its own, behind bash's backslash (\rm), or after a program folder (/bin/rm,
-// node_modules/.bin/rimraf, System32\icacls.exe). Any other path stays a path: touch in ~/.claude/touch is not the command
-const PROGRAM_AT = String.raw`(?:(?<![\w.\\/-])\\?|(?<=(?<![\w-])\.?(?:s?bin|system32|syswow64)[\\/]{1,2}))`;
+  'subst', 'new-psdrive', 'ndr', 'new-smbmapping',
+  // #5087: the other cmdlets and programs that write a file
+  'tee-object', 'start-transcript', 'set-item', 'set-itemproperty', 'new-itemproperty', 'remove-itemproperty', 'clear-itemproperty',
+  'set-acl', 'compress-archive', 'epcsv', 'ditto', 'scp', 'cpio'];
+// everyday words and folder names (grep -rn x cli): Clear-Item's alias, link, mount, the aliases of Set-Item and
+// Set-ItemProperty and Remove-ItemProperty, and split
+const PLAIN_WORDS = ['cli', 'link', 'mount', 'si', 'sp', 'rp', 'split'];
 // the name's end, an .exe or .cmd with it
 const PROGRAM_END = String.raw`(?:\.exe|\.cmd)?(?![\w.\\/-])`;
-const program = (names) => PROGRAM_AT + '(?:' + names + ')' + PROGRAM_END;
-// a whole word (not part of a path or a longer word)
-const FENCE_WRITER = new RegExp(program(FENCE_WORDS.join('|')), 'i');
-// cli (Clear-Item's alias), link and mount are everyday words and folder names (grep -rn x cli), so they count only
-// where a segment's command starts, past sudo, or after a program folder
-const PLAIN_WORD_WRITER = new RegExp(String.raw`(?:(?:^|[({\x60])[ \t]*(?:sudo[ \t]+)?\\?|(?<=(?<![\w-])s?bin[\\/]))` + '(?:cli|link|mount)' + PROGRAM_END, 'i');
+// a program's name wherever it starts: on its own, behind any folder (/usr/bin/python3) or bash's backslash
+const program = (names) => String.raw`(?<![\w.-])(?:` + names + ')' + PROGRAM_END;
+// a whole word on its own (not part of a path or a longer word)
+const FENCE_WRITER = new RegExp(String.raw`(?<![\w.\\/-])(?:${FENCE_WORDS.join('|')})` + PROGRAM_END, 'i');
+// the everyday words count only where a segment's command starts, past sudo
+const PLAIN_WORD_WRITER = new RegExp(String.raw`(?:^|[({\x60])[ \t]*(?:sudo[ \t]+)?(?:${PLAIN_WORDS.join('|')})` + PROGRAM_END, 'i');
+// #5085: any of them behind a folder or a backslash is still that program (/bin/rm, ./rm, C:\tools\rm.exe, \rm). A path
+// may also just end in such a name (cat ~/.claude/touch), so a segment that plainly reads, and runs nothing inside it,
+// may name one
+const PATHED_WRITER = new RegExp(String.raw`(?<=[\\/])(?:${[...FENCE_WORDS, ...PLAIN_WORDS].join('|')})` + PROGRAM_END, 'i');
+const PLAIN_READ = /^[ \t({]*(?:cat|head|tail|wc|ls|stat|grep|egrep|fgrep|dir|type|get-content|gc|get-childitem|gci|get-item|gi|test-path)(?![\w.\\/-])(?![^]*?(?:\$\(|\x60|[<>]\())/i;
+// #5087: a cmdlet's output file, any Export- cmdlet, and gio's writing verbs
+const OTHER_WRITE = /(?<![\w-])-(?:outf(?:i(?:le?)?)?|outputfile|outputpath)(?![\w-])|(?<![\w.-])export-[a-z]+(?![\w-])|(?<![\w.-])gio(?:\.exe)?[ \t]+(?:remove|move|copy|rename|save|set|trash)(?![\w-])/i;
 // fsutil links files, deletes reparse points and cuts files; only its query and list forms just ask. net use maps a drive
 const FSUTIL_WRITE = new RegExp(program('fsutil') + String.raw`(?![ \t]+[a-z]+[ \t]+(?:query[a-z]*|list)(?![\w-]))`, 'i');
 const NET_USE = new RegExp(program('net1?') + String.raw`[ \t]+use(?![\w-])`, 'i');
@@ -2109,7 +2119,9 @@ function cutsGitCall(seg) {
   return hit;
 }
 const FORMAT_WRITE = new RegExp(program('prettier|eslint|biome|dprint|oxlint') + String.raw`[^;&|]*[ \t](?:--write|-w|--fix|--apply)(?![\w-])`, 'i');
-const writes = (seg, printed) => FENCE_WRITER.test(seg) || RD_COMMAND.test(seg) || PLAIN_WORD_WRITER.test(seg) || FSUTIL_WRITE.test(seg) || NET_USE.test(seg) || DOTNET_WRITE.test(seg) || FIND_ACTION.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (FENCE_INTERPRETER.test(seg) && WRITE_CALL.test(seg));
+// sort writes only with its output option
+const SORT_OUT = thenLater(SEGMENTS, program('g?sort'), String.raw`[ \t](?:-[a-z]{0,10}o|--output|\/o(?![\w.]))`);
+const writes = (seg, printed) => FENCE_WRITER.test(seg) || (PATHED_WRITER.test(seg) && !PLAIN_READ.test(seg)) || OTHER_WRITE.test(seg) || SORT_OUT.test(seg) || RD_COMMAND.test(seg) || PLAIN_WORD_WRITER.test(seg) ||FSUTIL_WRITE.test(seg) || NET_USE.test(seg) || DOTNET_WRITE.test(seg) || FIND_ACTION.test(seg) || CMD_SWITCHED.test(seg) || gitWrites(seg, false, printed) || FORMAT_WRITE.test(seg) || IN_PLACE.test(seg) || (FENCE_INTERPRETER.test(seg) && WRITE_CALL.test(seg));
 // #5056, #5074: find's own actions that delete or write a file, after find in the same segment (gfind is GNU find's name
 // on a Mac)
 const FIND_ACTION = thenLater(SEGMENTS, String.raw`(?<![\w.-])g?find(?:\.exe)?(?![\w.-])`, String.raw`(?<![\w-])-(?:delete|fprint0?|fprintf|fls)(?![\w-])`);
