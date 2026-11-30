@@ -209,6 +209,26 @@ test('templates: the same fault with other values is one group; an outage is one
   assert.equal(argvShape(['show', '42'], {}).sub, null);
 });
 
+test('#5060: worktree remove keeps its subcommand, including after global flags, while its path stays masked', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  const path = join(temp(), 'not-registered');
+  const options = { json: { type: 'boolean' }, as: { type: 'string' }, force: { type: 'boolean' } };
+  for (const prefix of [[], ['--json', '--as', 'W9@testbox']]) {
+    const args = [...prefix, 'worktree', 'remove', path, '--force'];
+    const shape = argvShape(args, options);
+    assert.equal(shape.cmd, 'worktree');
+    assert.equal(shape.sub, 'remove');
+    assert.equal(shape.argc, 1, 'the only positional value is the path');
+    assert.deepEqual(shape.values, prefix.length ? ['W9@testbox', path] : [path]);
+    const r = cb(args);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.err, /not a registered linked worktree|not inside a git repository/); // API fixture is a copy without .git
+    assert.deepEqual(r.lines.map((l) => [l.cmd, l.sub]), [['worktree', 'remove']]);
+    assert.ok(!allText(join(r.home, 'faults')).includes(path));
+  }
+  assert.equal(argvShape(['worktree', 'not-a-subcommand', path], options).sub, null);
+});
+
 // review M1: a word missing from the file is only masked (a note, regenerated at release); a word gone from the source
 // must not stay (a removed name), and a denied name never belongs
 test('the vocabulary holds only words still in the source, and no client or person name', (t) => {
