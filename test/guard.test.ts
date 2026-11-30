@@ -2212,6 +2212,12 @@ test('long commands stay fast', () => {
     ['#4844, 200 KB of bash -c strings that run env, as a builder', asBuilder(kb200("bash -c 'env A=1 ls'; "))],
     ['#4844, one -c string of 200 KB of env -S words, as a builder', asBuilder("bash -c '" + kb200('env -S x ') + "'")],
     ['#4844, 200 KB of find -exec sh -c strings in one command, as a builder', asBuilder('find . ' + kb200("-exec sh -c 'env A=1 ls' x "))],
+    // #5114: the bare-word reading reads each token once, and is judged only when it changes something
+    ['#5114, 200 KB of split command words, as a builder', asBuilder(kb200('e""cho a; '))],
+    ['#5114, 200 KB of assignments each with an open quote, as a builder', asBuilder(kb200('a="\\ '))],
+    ['#5114, one 200 KB word of quote pieces, as a builder', asBuilder(kb200('"a\'a'))],
+    ['#5114, 200 KB of partly quoted words after xargs, as a builder', asBuilder('xargs ' + kb200('a"b" '))],
+    ['#5114, one 200 KB path word with quote pieces, as a builder', asBuilder('/' + kb200('a/""') + '!')],
     ['#4669, 200 KB of nohup then tmux, as a builder', asBuilder(kb200('nohup ') + 'tmux ls')],
     ['#4669, 200 KB of ssh -p words, as a builder', asBuilder(kb200('ssh -p '))],
     ['#4669, 200 KB of exec words in node -e, as a builder', asBuilder('node -e "' + kb200('exec ') + '"')],
@@ -3460,6 +3466,44 @@ test('rd and rmdir on the Env: drive are judged as removing a seat variable', ()
   for (const role of ['builder', 'reviewer', 'lead']) {
     assert.deepEqual([...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must refuse: ${c}`),
       ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+// every string here is only asked of the guard, never run
+test('#5114: a command word split by quotes, a backslash, a backtick or a caret is read as the bare word', () => {
+  const BQ = '\x60';
+  const spellings = [(a: string, b: string) => `${a}""${b}`, (a: string, b: string) => `${a}''${b}`, (a: string, b: string) => `"${a}"${b}`,
+    (a: string, b: string) => `'${a}'${b}`, (a: string, b: string) => `${a}"${b}"`, (a: string, b: string) => `${a}\\${b}`, (a: string, b: string) => `\\${a}${b}`,
+    (a: string, b: string) => `"${a}${b}"`, (a: string, b: string) => `${a}${BQ}${b}`, (a: string, b: string) => `${a}^${b}`];
+  const commands = [['env', ' -i claude'], ['rm', ' -rf ~/.claude-board'], ['rm', ' -rf /'], ['cp', ' /tmp/x ~/.claude/settings.json'],
+    ['mv', ' x ~/.claude/settings.json'], ['tee', ' ~/.claude/settings.json'], ['unset', ' CB_ROLE'], ['sudo', ' id'], ['taskkill', ' /IM node.exe /F'],
+    ['shutdown', ' -h now'], ['cat', ' .env'], ['git', ' push origin main']];
+  const split = commands.flatMap(([word, rest]) => spellings.map((spell) => spell(word[0], word.slice(1)) + rest));
+  const refused = [
+    ...split,
+    ...split.map((c) => `ls && ${c}`),
+    // inside a command string, where the string has no quote of the spelling's kind
+    ...split.map((c) => (c.includes("'") ? `bash -c ${JSON.stringify(c)}` : `bash -c '${c}'`)),
+    // other places a command word stands
+    'ls; r""m -rf ~/.claude-board', 'ls | xargs -n 1 r""m -rf ~/.claude-board', String.raw`find . -exec r""m -rf ~/.claude-board \;`,
+    'FOO=1 r""m -rf ~/.claude-board', 'FOO="a b" r""m -rf ~/.claude-board', 'if true; then c""p x ~/.claude/settings.json; fi', 'echo $(r""m -rf /)',
+    '/usr/bin/e""nv -i claude', 'nohup e""nv -i claude', 'timeout 5 m""v x ~/.claude/settings.json', String.raw`eval 'c\p x ~/.claude/settings.json'`,
+  ];
+  const allowed = [
+    // quoted arguments stay arguments
+    'grep -rn "rm" docs', `echo 'c""p'`, `grep -n 'r""m -rf' notes.md`, String.raw`git log --grep "r\m"`, `rg 'u""nset CB_ROLE' docs`, 'cb log 1 "e\\nv -i is refused"',
+    `printf '%s' 'e""nv'`, `cb tell orch "r''m -rf ~/.claude-board is refused"`,
+    // ordinary quoting of a command word or a path
+    '"git" status', String.raw`"C:\Program Files\Git\bin\git.exe" status`, String.raw`.\tools\build.ps1`, String.raw`\ls -la`, `'l's`, 'r""m -f build.log', String.raw`c\p a.txt b.txt`,
+    `python -c 'print("env")'`, `curl -d '{"env": "x"}' http://localhost:4747/healthz`,
+    // -c is a command string only for a shell, and a quoted word after a launcher stays an argument
+    `grep -c 'e""nv' -i notes.md`, `ls | xargs grep -n 'e""nv' -i notes.md`,
+    // a script's text line that starts with a backtick-quoted command is not a split name
+    `python3 - <<'EOF'\n${BQ}env -i${BQ} is refused\nEOF`,
+  ];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => evaluate({ tool: 'shell', command: c, role, protectedBranches: ['main'] }).allow).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role, protectedBranches: ['main'] }).allow).map((c) => `must allow: ${c}`)], [], role);
   }
 });
 
