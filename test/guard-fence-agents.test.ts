@@ -945,6 +945,8 @@ test('every find action that writes a file is judged on a fenced path', () => {
     'cd ~/.claude && find . -fprint settings.json', 'cd .codex && find /tmp -fls hooks.json',
     // a search of a fenced folder that writes its list elsewhere names it too
     'find .codex -fprint /tmp/list.txt',
+    // the folder a 2.x seat's XDG_CONFIG_HOME names is fenced whole (#5004): the new delete forms reach it too
+    'find "$XDG_CONFIG_HOME" -delete', 'find "$XDG_CONFIG_HOME/other" -fprint /tmp/list.txt', 'rd /s /q %XDG_CONFIG_HOME%', 'rd/s/q "%XDG_CONFIG_HOME%\\other"',
   ];
   const allowed = [
     'find . -fprint /tmp/list.txt', 'find . -fprintf out.txt "%p"', 'find .codex -print', 'find .codex -printf "%p"', 'find ~/.claude-board -ls', 'grep -n fprint .codex/config.toml',
