@@ -9,6 +9,15 @@ import { pathToFileURL } from 'node:url';
 import { API, freshDb, machineFor, REFUSED, runCb } from './cb-run.ts';
 import { COMMANDS, TOPIC_NAMES, OVERVIEW_TEXT, SNIPPET, help } from '../cli/help.ts';
 import { seatKey } from '../cli/bridge.ts';
+
+test('#5190(e): relay help explains cooperative restart, bounded fallback and fresh-PID safety', () => {
+  const page = help('relay');
+  assert.match(page, /cooperative/i);
+  assert.match(page, /60.*seconds|60 s/);
+  assert.match(page, /fallback/i);
+  assert.match(page, /fresh.*lock|lock.*fresh/i);
+  assert.match(page, /stale.*PID|stale.*pid/i);
+});
 import { claudeEndpointPath, writeClaudeEndpoint } from '../cli/agents/claude.ts';
 
 const clients: any[] = [];
