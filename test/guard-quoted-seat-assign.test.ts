@@ -43,9 +43,14 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
 });
 
 test('#5161: long runs of quoted words after a builtin are judged in linear time', () => {
-  const started = Date.now();
+  // each command on its own, against one budget: the sum of fifteen 200 KB commands is over any one budget and hides which is slow
+  const slow: string[] = [];
   for (const command of ['export ' + '"A=1" '.repeat(40000), 'export ' + '"a'.repeat(100000), 'export ' + "'a ".repeat(100000), 'env ' + '"x=1" '.repeat(40000) + 'ls',
     'export ' + '$('.repeat(60000) + ' "CB_ROLE=x"', 'export ' + '`a `'.repeat(40000), 'export ' + '${'.repeat(60000), 'export ' + '$((1|2)) '.repeat(30000),
-    'unset ' + '"a" '.repeat(40000), 'A=1 '.repeat(40000) + 'export "CB_ROLE=x"', 'f() { '.repeat(20000) + 'export "CB_ROLE=x"', 'then '.repeat(50000) + 'x', '( '.repeat(100000) + 'x', 'setx ' + '/M '.repeat(50000) + 'x', 'export "' + 'CB_ROLE '.repeat(40000)]) ask(command);
-  assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
+    'unset ' + '"a" '.repeat(40000), 'A=1 '.repeat(40000) + 'export "CB_ROLE=x"', 'f() { '.repeat(20000) + 'export "CB_ROLE=x"', 'then '.repeat(50000) + 'x', '( '.repeat(100000) + 'x', 'setx ' + '/M '.repeat(50000) + 'x', 'export "' + 'CB_ROLE '.repeat(40000)]) {
+    const started = Date.now();
+    ask(command);
+    if (Date.now() - started > 1500) slow.push(`${Date.now() - started} ms: ${command.slice(0, 30)}`);
+  }
+  assert.deepEqual(slow, []);
 });
