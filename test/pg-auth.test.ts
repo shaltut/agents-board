@@ -607,6 +607,31 @@ test('#5065: default localAuth reads os.hostname() FQDN and os.networkInterfaces
   }
 });
 
+test('#5065: loopback paths never read networkInterfaces(), and remote multi-host reads it once', { skip }, () => {
+  const noCheckout = join(tmp, 'no-checkout');
+  let reads = 0;
+  const machine = { hostname: 'box-test', addresses: () => { reads++; return ['192.0.2.10']; } };
+  const savedHost = process.env.PGHOST;
+  delete process.env.PGHOST;
+  try {
+    for (const u of [
+      'postgres://cb@127.0.0.1:5434/x',
+      'postgres://cb@localhost:5434/x',
+      'postgres://cb@[::1]:5434/x',
+      'postgres://cb@127.0.0.2:5434/x',
+      'postgres:///x',
+      'postgres://cb@db.example.invalid:5432,127.0.0.1:5434/x',
+    ]) {
+      localAuth(u, noCheckout, machine);
+      assert.equal(reads, 0, `loopback/mixed target ${u} must not read interfaces`);
+    }
+    assert.deepEqual(localAuth('postgres://cb@db1.example.invalid:5432,db2.example.invalid:5432/x', noCheckout, machine), {});
+    assert.equal(reads, 1, 'remote host list reads interfaces once per call');
+  } finally {
+    if (savedHost === undefined) delete process.env.PGHOST; else process.env.PGHOST = savedHost;
+  }
+});
+
 test('a server started by hand that takes sign-ins without a password still works with PGPASSWORD set', { skip, timeout: 60_000 }, async () => {
   const port = await freePort();
   const fake = await impostor(port, [0]);

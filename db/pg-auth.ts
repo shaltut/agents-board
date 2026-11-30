@@ -14,7 +14,7 @@ const ROOT = join(import.meta.dirname, '..');
 const OWN_HOST = ['127.0.0.1', 'localhost', '::1', '[::1]'];
 const FAIL_CLOSED = { password: () => '' };
 
-export type LocalMachine = { hostname?: string; addresses?: string[] };
+export type LocalMachine = { hostname?: string; addresses?: string[] | (() => string[]) };
 
 /** Canonicalizes one host as a special URL (http:) does, so numeric IPv4 (127.1, 0x7f000001, 2130706433) and IPv6
  *  literals ([0:0:...:1], [::ffff:127.0.0.1]) reduce to one spelling. Undefined if not a valid host. */
@@ -29,16 +29,18 @@ function canonicalHost(raw: string): string | undefined {
 const isLoopback = (host: string) => OWN_HOST.includes(host) || /^127\.\d+\.\d+\.\d+$/.test(host) || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host);
 
 /** This machine's own canonical interface addresses (IPv4, IPv4-mapped IPv6, and IPv6). Undefined if unreadable (fail closed). */
-function ownAddresses(addresses?: string[]): Set<string> | undefined {
-  let raw = addresses;
-  if (!raw) {
-    try {
+function ownAddresses(addresses?: string[] | (() => string[])): Set<string> | undefined {
+  let raw: string[];
+  try {
+    if (typeof addresses === 'function') raw = addresses();
+    else if (addresses) raw = addresses;
+    else {
       raw = [];
       for (const list of Object.values(networkInterfaces())) {
         for (const entry of list ?? []) if (entry?.address) raw.push(entry.address);
       }
-    } catch { return; }
-  }
+    }
+  } catch { return; }
   const set = new Set<string>();
   for (const addr of raw) {
     const canon = canonicalHost(addr.split('%')[0]!);
@@ -53,16 +55,14 @@ function ownAddresses(addresses?: string[]): Set<string> | undefined {
   return set;
 }
 
-/** True ONLY when `raw` is proven to be a non-loopback TCP host (never loopback, unspecified, single-label/local alias,
- *  this machine's own hostname/FQDN, or any address on its interfaces). Fails closed on anything unrecognized. */
-function isProvenRemoteTcpHost(raw: string, selfLabel: string, ownAddrs: Set<string>): boolean {
+/** Fast static check before reading OS interfaces: returns the canonical host only if `raw` could possibly be a remote
+ *  TCP host (never loopback, unspecified, .localhost, or a single-label name). */
+function staticRemoteCandidate(raw: string): string | undefined {
   const c = canonicalHost(raw);
-  if (!c) return false;
-  if (isLoopback(c) || c.endsWith('.localhost') || c === '0.0.0.0' || c === '[::]' || c === '[::ffff:0:0]') return false;
-  if (selfLabel && (c === selfLabel || c.startsWith(`${selfLabel}.`))) return false;
-  if (ownAddrs.has(c)) return false;
+  if (!c) return;
+  if (isLoopback(c) || c.endsWith('.localhost') || c === '0.0.0.0' || c === '[::]' || c === '[::ffff:0:0]') return;
   // IPv6 literal ([...]) or dotted IPv4/FQDN (single-label names on Windows can resolve locally via hosts/NetBIOS)
-  return c.startsWith('[') || c.includes('.');
+  return c.startsWith('[') || c.includes('.') ? c : undefined;
 }
 
 /** Splits one target entry the way postgres.js does (`x.split(':')[0]` / `[1]`), while keeping bracketed IPv6 intact. */
@@ -201,10 +201,16 @@ export function localAuth(url: string, root = ROOT, machine?: LocalMachine): { p
   if (parsed.u.password) return {};
   const { targets, ssl } = parsed;
   if (!targets) return FAIL_CLOSED; // pipe/socket path or unparseable host entry
-  let selfLabel = '';
-  try { selfLabel = (machine?.hostname ?? hostname()).toLowerCase().replace(/\.$/, '').split('.')[0] ?? ''; } catch {}
-  const ownAddrs = ownAddresses(machine?.addresses);
-  if (selfLabel && ownAddrs && targets.every((t) => isProvenRemoteTcpHost(t.host, selfLabel, ownAddrs))) return {};
+  // check hostname() and networkInterfaces() lazily, only when every target passes the cheap static remote check (#5065)
+  const candidates = targets.map((t) => staticRemoteCandidate(t.host));
+  if (candidates.every((c) => c !== undefined)) {
+    let selfLabel = '';
+    try { selfLabel = (machine?.hostname ?? hostname()).toLowerCase().replace(/\.$/, '').split('.')[0] ?? ''; } catch {}
+    if (selfLabel && (candidates as string[]).every((c) => c !== selfLabel && !c.startsWith(`${selfLabel}.`))) {
+      const ownAddrs = ownAddresses(machine?.addresses);
+      if (ownAddrs && (candidates as string[]).every((c) => !ownAddrs.has(c))) return {};
+    }
+  }
   if (ssl || targets.length !== 1) return FAIL_CLOSED;
   const { host, port } = targets[0]!;
   const canonical = canonicalHost(host) ?? host;
