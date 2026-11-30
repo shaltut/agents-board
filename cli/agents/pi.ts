@@ -6,7 +6,8 @@
 // both by --no-approve and by seat-prestart.ts. Verified in Pi 1.7.0 dist/core/extensions/runner.js (emitToolCall) and live:
 // -e extensions load first, any tool_call { block: true } short-circuits and wins, and a later extension cannot undo it.
 import { join } from 'node:path';
-import { classifyAgentGet, realRun, type Runner } from '../squad-up.ts';
+import { execFile } from 'node:child_process';
+import { classifyAgentGet, type Runner } from '../squad-up.ts';
 import { checkedEffort } from './effort.ts';
 import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import type { AgentAdapter, AgentState, DisableAskSpec, LaunchInput, QuotaSignal, SeatHandle } from './types.ts';
@@ -34,8 +35,22 @@ export function checkPiModel(model: string): void {
   if (!PI_MODEL.test(model)) throw new Error(`pi model must be provider/model (got ${JSON.stringify(model)})`);
 }
 
-// realRun is read when a call is made, never at import: squad-up.ts imports the registry that imports this file.
-export function createPiAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): AgentAdapter {
+type PiRunner = (...args: Parameters<Runner>) => ReturnType<Runner> | Promise<ReturnType<Runner>>;
+// #5168: a prompt can wait for 10-15 s. Keep the event loop free so the relay's 2 s seat-lock heartbeat still runs,
+// including when one inbox read contains several separate submissions. Tests may still inject a synchronous runner.
+const runHerdr: PiRunner = (machine, args, timeout = 15_000) => new Promise<ReturnType<Runner>>((resolve) => {
+  execFile('herdr', [...(machine ? ['--machine', machine] : []), ...args], { encoding: 'utf8', timeout, windowsHide: true },
+    (error, stdout, stderr) => {
+      if (!error) return resolve({ status: 0, stdout, stderr });
+      if (typeof error.code === 'number') return resolve({ status: error.code, stdout, stderr });
+      resolve({ status: null, stdout, stderr,
+        // execFile's error.message may include the whole argv (the prompt). Keep only the system code or signal.
+        error: error.killed ? Object.assign(new Error('herdr timed out'), { code: 'ETIMEDOUT' })
+          : Object.assign(new Error(`herdr failed (${error.code ?? error.signal ?? 'unknown'})`), { code: error.code }) });
+    });
+});
+
+export function createPiAdapter(run: PiRunner = runHerdr): AgentAdapter {
   const adapter: AgentAdapter = {
     kind: 'pi',
     relayStart: 'pane-prestart',
@@ -72,11 +87,15 @@ export function createPiAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): Ag
     // Message text is never logged or included in the error.
     async deliver(seat: SeatHandle, text: string) {
       if (!seat.herdrName) throw new Error('no herdr name for this pi seat');
-      const r = run(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, text,
+      const r = await run(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, text,
         '--wait', '--until', 'working', '--until', 'blocked', '--timeout', '10000'], 15_000);
       if (!ok(r)) {
-        const codes = [r.stderr, r.stdout].map((text) => {
-          try { return JSON.parse(text ?? '').error?.code; } catch { return text?.trim(); }
+        const codes = [r.stderr, r.stdout].flatMap((output) => {
+          const text = String(output ?? '');
+          // Herdr can print a log line before/after its JSON, or pretty-print it. Only match a code field or a bare
+          // code line: prose such as "invalid option: timeout" is still a real refusal, not an uncertain submission.
+          return [...text.split(/\r?\n/).map((line) => line.trim()),
+            ...Array.from(text.matchAll(/"code"\s*:\s*"(agent_prompt_stalled|timeout)"/g), (m) => m[1])];
         });
         if (codes.includes('agent_prompt_stalled')) return { unconfirmed: 'stalled' } as const;
         if ((r.error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT' || codes.includes('timeout'))
@@ -88,7 +107,7 @@ export function createPiAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): Ag
     // `herdr agent get`: exit 0 running, agent_not_found gone, anything else counts as alive.
     async isAlive(seat: SeatHandle) {
       if (!seat.herdrName) return false;
-      return classifyAgentGet(run(seat.herdr ?? null, ['agent', 'get', seat.herdrName], 10_000)) !== 'absent';
+      return classifyAgentGet(await run(seat.herdr ?? null, ['agent', 'get', seat.herdrName], 10_000)) !== 'absent';
     },
 
     async readStatus(_seat, herdrAgent) {
