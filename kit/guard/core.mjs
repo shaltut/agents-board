@@ -3259,7 +3259,8 @@ const HOME_VAR = /^(?:\$\{?(?:env:)?(?:HOME|USERPROFILE|HOMEPATH)\}?|(?:\$env:HO
 // \\host\C$\x and \\?\C:\x name C:\x
 const ADMIN_SHARE = /^[\\/]{2}(?:\?[\\/]|[^\\/?]+[\\/]([A-Za-z])\$(?=[\\/]|$))/;
 export const plainShare = (path) => String(path).replace(ADMIN_SHARE, (_all, drive) => (drive ? `${drive}:` : ''));
-const DRIVE = String.raw`(?:[a-z]:|\/(?:(?:mnt|cygdrive)\/)?[a-z])`;
+// a drive: X:, its WSL and Cygwin mounts, and Git Bash's /c to /h (other one-letter root folders are folders)
+const DRIVE = String.raw`(?:[a-z]:|\/(?:mnt|cygdrive)\/[a-z]|\/[c-h])`;
 const ABOVE = new RegExp(String.raw`^(?:\/|${DRIVE}|${DRIVE}?\/(?:users|home)|(?:~|\/root|${DRIVE}?\/(?:users|home)\/[^/]+)(?:\/\.(?:claude|claude-board|pi))?)$`);
 const LONGEST_PATH = 1024; // longer is no folder above anything, and keeping it would make a run of cds quadratic
 const FILE_GLOB = /\.(?:json|jsonl|md|txt|log|toml|yaml|yml|ts|js|mjs|cjs|sh|ps1|py|cs|sql|csv|xml|html|css)$/i;
@@ -3292,7 +3293,8 @@ function folderOf(word, base = null) {
     const part = raw === '.' || raw === '..' ? raw : raw.replace(/[. ]+$/, '');
     if (part === '' || part === '.') continue;
     if (part === '..') {
-      if (parts.at(-1) === '~') { parts.pop(); lead = '/'; } else parts.pop();
+      // above a home folder is the users folder
+      if (parts.at(-1) === '~') { parts[parts.length - 1] = 'home'; lead = '/'; } else parts.pop();
       continue;
     }
     if (/[*?[]/.test(part)) {
@@ -3345,7 +3347,10 @@ function letters(args, valued = '') {
 const orHere = (list) => (list.length ? list : ['.']);
 const allButLast = (list) => list.slice(0, -1);
 // what turns a file's name handed on into a read of the file
-const OPENS = new Set([...SECRET_READERS.filter((x) => x !== 'xargs'), 'compress-archive', 'bash', 'sh', 'zsh', 'pwsh', 'powershell', 'cmd']);
+const OPENS = new Set([...SECRET_READERS.filter((x) => x !== 'xargs'), 'compress-archive', 'bash', 'sh', 'zsh', 'pwsh', 'powershell', 'cmd', 'rgrep',
+  // more that print, pack or send what a file holds, and interpreters handed the file
+  'rev', 'fold', 'column', 'fmt', 'expand', 'shuf', 'iconv', 'zcat', 'gzip', 'bzip2', 'xz', 'zstd', 'base32', 'dd', 'gpg', 'python', 'python3', 'perl', 'ruby', 'node',
+  'ditto', 'cpio', 'aws', 'rclone', 'gsutil', 'gcloud', 'azcopy']);
 function cpReads(args) {
   if (args.some((a) => PS_COPY.test(a))) return psCopy(args);
   const o = letters(args, 'tS');
@@ -3385,16 +3390,23 @@ function fdReads(args) {
   const roots = orHere(letters(at < 0 ? args : args.slice(0, at), 'etdESoj').pos.slice(1));
   return at >= 0 && OPENS.has(cmdName(args[at + 1] ?? '')) ? { read: roots } : { list: roots, kind: 'sh' };
 }
+// cmd switches: one a word (/s, //E, /is) or several joined (/s/e/y). Each pattern reads a word once
+const ONE_SWITCH = /^\/{1,2}([A-Za-z]+)(?::.*)?$/;
+const JOINED_SWITCHES = /^(?:\/[A-Za-z](?::[^/]*)?){2,}$/;
+const switches = (word) => {
+  const one = ONE_SWITCH.exec(word);
+  if (one) return [one[1].toLowerCase()];
+  return JOINED_SWITCHES.test(word) ? word.toLowerCase().split('/').filter(Boolean).map((p) => p[0]) : [];
+};
 function findstrReads(args) {
-  const flag = /^\/{1,2}[A-Za-z]{1,4}(?::.*)?$/;
-  if (!args.some((a) => /^\/{1,2}[A-Za-z]*[sS][A-Za-z]*$/.test(a))) return {};
-  const pos = args.filter((a) => !flag.test(a));
+  if (!args.some((a) => switches(a).some((s) => s.includes('s')))) return {};
+  const pos = args.filter((a) => !/^\/{1,2}[A-Za-z]{1,4}(?::.*)?$/.test(a) && !JOINED_SWITCHES.test(a));
   return { read: orHere(args.some((a) => /^\/{1,2}[cg]:/i.test(a)) ? pos : pos.slice(1)) };
 }
 // robocopy and xcopy: the source is the first word that is no /flag
 function winCopyReads(args) {
-  if (!args.some((a) => /^\/{1,2}(?:e|s|mir)$/i.test(a))) return {};
-  return { read: args.filter((a) => !/^\/{1,2}[A-Za-z]+(?::.*)?$/.test(a)).slice(0, 1) };
+  if (!args.some((a) => switches(a).some((s) => s === 'e' || s === 's' || s === 'mir'))) return {};
+  return { read: args.filter((a) => !switches(a).length).slice(0, 1) };
 }
 // tar reads only when it writes an archive (c, r, u); -C moves the paths after it
 function tarReads(args) {
@@ -3440,7 +3452,67 @@ function childItemReads(args) {
   const ps = psArgs(args);
   return ps.recurse ? { list: orHere(psSources(ps)), kind: 'ps' } : {};
 }
+// git grep reads files outside a repository only with --no-index; -C moves the paths after it
+const GIT_GREP_ARGS = { val: 'ABCm', code: 'ef', lcode: [], lval: ['--max-depth', '--threads', '--max-count', '--context', '--after-context', '--before-context'] };
+function gitReads(args) {
+  let i = 0, folder = null;
+  for (; i < args.length && args[i].startsWith('-'); i++) {
+    if (/^(?:-C|-c|--git-dir|--work-tree|--namespace)$/.test(args[i])) { if (args[i] === '-C') folder = args[i + 1] ?? null; i++; }
+  }
+  if (args[i] !== 'grep' || !args.includes('--no-index')) return {};
+  const { pos, code } = passOperands(GIT_GREP_ARGS, args.slice(i + 1));
+  const paths = orHere(code ? pos : pos.slice(1));
+  return { read: folder === null ? paths : paths.map((p) => (/^(?:[\\/~$%]|[A-Za-z]:)/.test(p) ? p : `${folder}/${p}`)) };
+}
+function dittoReads(args) {
+  const { pos } = letters(args);
+  return { read: pos.length > 1 ? allButLast(pos) : pos };
+}
+// copies off the machine: of the words after the verb, all but the last (where it goes) are read
+const CLOUD_VALUES = new Set(['--profile', '--region', '--exclude', '--include', '--filter', '--endpoint-url', '--acl', '--storage-class', '--sse', '--grants',
+  '--metadata', '--content-type', '--cache-control', '--ca-bundle', '--output', '--query', '--config', '--exclude-from', '--include-from', '--filter-from',
+  '--transfers', '--checkers', '--bwlimit', '--log-file', '--project', '--account', '--configuration']);
+function sent(args) {
+  const pos = [];
+  for (let i = 0; i < args.length; i++) {
+    if (!args[i].startsWith('-')) pos.push(args[i]); else if (CLOUD_VALUES.has(args[i])) i++;
+  }
+  return { read: pos.length > 1 ? allButLast(pos) : pos };
+}
+// the words after the tool's group (s3, storage) and one of its verbs; null when there is no such call
+function afterVerb(args, verbs, group = null) {
+  const from = group === null ? 0 : args.indexOf(group) + 1;
+  if (group !== null && from === 0) return null;
+  const at = args.findIndex((a, k) => k >= from && verbs.includes(a));
+  return at < 0 ? null : { verb: args[at], rest: args.slice(at + 1) };
+}
+const goesDown = (args) => args.some((a) => a === '--recursive' || /^-[A-Za-z]{0,8}[rR]/.test(a));
+function awsReads(args) {
+  const call = afterVerb(args, ['sync', 'cp', 'mv'], 's3');
+  return call && (call.verb === 'sync' || args.includes('--recursive')) ? sent(call.rest) : {};
+}
+function rcloneReads(args) {
+  const call = afterVerb(args, ['copy', 'sync', 'move', 'bisync', 'copyto', 'moveto']);
+  return call ? sent(call.rest) : {};
+}
+function gsutilReads(args, group = null) {
+  const call = afterVerb(args, ['cp', 'mv', 'rsync'], group);
+  return call && goesDown(call.rest) ? sent(call.rest) : {};
+}
+function azcopyReads(args) {
+  const call = afterVerb(args, ['copy', 'cp', 'sync']);
+  return call ? sent(call.rest) : {};
+}
+// what takes the names a listing pipes into it, and reads those files
+const NAME_TAKERS = new Map(Object.entries({
+  tar: (a) => Boolean(tarReads(a).read) && a.some((x, k) => x === '--files-from=-' || /^-[A-Za-z]*T-$/.test(x) || ((x === '--files-from' || /^-[A-Za-z]*T$/.test(x)) && a[k + 1] === '-')),
+  zip: (a) => a.some((x) => x === '--names-stdin' || /^-[A-Za-z]*@/.test(x)),
+  cpio: (a) => a.some((x) => x === '--create' || x === '--pass-through' || (x.startsWith('-') && !x.startsWith('--') && /[op]/.test(x))),
+  rsync: (a) => a.some((x, k) => x === '--files-from=-' || (x === '--files-from' && a[k + 1] === '-')),
+}));
 const ABOVE_COMMANDS = new Map(Object.entries({
+  rgrep: (a) => grepReads(['-r', ...a]), git: gitReads, ditto: dittoReads, cpio: () => ({}),
+  aws: awsReads, rclone: rcloneReads, gsutil: (a) => gsutilReads(a), gcloud: (a) => gsutilReads(a, 'storage'), azcopy: azcopyReads,
   grep: grepReads, egrep: grepReads, fgrep: grepReads, rg: rgReads, ag: rgReads, ack: rgReads, findstr: findstrReads,
   cp: cpReads, copy: psCopy, cpi: psCopy, 'copy-item': psCopy,
   scp: (a) => { const o = letters(a, 'cFiJloPS'); return o.has('r') ? { read: allButLast(o.pos) } : {}; },
@@ -3529,6 +3601,7 @@ function walkAbove(text, state, depth = 0) {
       if (name === 'xargs') { xargs = true; continue; }
       const args = dropRedirects(raw.slice(i + 1)).map(unquote);
       if (MOVE_WORDS.has(name)) { if (!fallback) state.base = moveTo(name, args, state.base); continue; }
+      if (listed && piped && NAME_TAKERS.get(name)?.(args)) return true;
       // in PowerShell ls is Get-ChildItem, so its -r goes down into folders
       const rootsOf = name === 'ls' && state.powershell ? childItemReads : ABOVE_COMMANDS.get(name);
       const { read = [], list = [], kind } = rootsOf(args, piped);
@@ -3541,14 +3614,23 @@ function walkAbove(text, state, depth = 0) {
   }
   return false;
 }
-// cheap first: nothing without one of these words searches, lists or copies
-const ABOVE_HINT = new RegExp(String.raw`(?<![\w$-])(?:${[...ABOVE_COMMANDS.keys()].join('|')})(?![\w-])`, 'i');
+// cheap first: nothing without one of these words searches, lists or copies (git only with --no-index)
+const ABOVE_HINT = new RegExp(String.raw`(?<![\w$-])(?:${[...ABOVE_COMMANDS.keys()].filter((k) => k !== 'git').join('|')})(?![\w-])|--no-index(?![\w-])`, 'i');
+// a PowerShell or cmd path that ends in \ (C:\Users\me\ , $HOME\): there the \ is a separator, never an escaped space or
+// quote. One pass over the words
+const WINDOWS_PATH = /^(?:~|\$|%|[A-Za-z]:|\\\\)/;
+const endSlashes = (text) => text.replace(/[^\s"';&|()]+/g, (word) => {
+  if (!word.endsWith('\\') || !WINDOWS_PATH.test(word)) return word;
+  let k = word.length;
+  while (word[k - 1] === '\\') k--;
+  return word.slice(0, k) + '/'.repeat(word.length - k);
+});
 // read as written (a bash quoted path, a POSIX one) and with \ as the separator it is to PowerShell and cmd
 function aboveRead(command, cwd, shell) {
   if (!ABOVE_HINT.test(command.replace(/["'\\\x60^]/g, '')) && !ABOVE_HINT.test(command)) return null;
   const text = stripMessages(command).replace(/\$\{((?:env:)?(?:HOME|USERPROFILE|HOMEPATH))\}/gi, '$$$1').replace(/\\\r?\n/g, ' ').replace(/\x60\r?\n/g, ' ').replace(/\x60/g, ' $ ');
   const base = typeof cwd === 'string' && cwd ? folderOf(cwd) : null;
-  const slashed = text.replace(/\\+(?=[\w.*~$%?-])/g, (run) => '/'.repeat(run.length));
+  const slashed = endSlashes(text).replace(/\\+(?=[\w.*~$%?-])/g, (run) => '/'.repeat(run.length));
   return [...new Set([text, slashed])].some((t) => walkAbove(t, { base, handed: false, powershell: shell === 'powershell' })) ? ABOVE_REASON : null;
 }
 /** A folder a native search tool reads downwards (OpenCode grep, Pi grep): one above a protected folder. */
