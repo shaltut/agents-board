@@ -72,6 +72,14 @@ test('#5127: tick help shows PR-specific markers for intentional closes and part
   assert.match(r.out, /new PR.*checked/i);
 });
 
+test('#5127: edit help explains the intentional-close and partial-merge link keys', () => {
+  const r = cb(['help', 'edit']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /pr_closed=<PR>.*done.*closed on purpose/);
+  assert.match(r.out, /pr_part=<PR>.*open.*one part/);
+  assert.match(r.out, /exact.*links\.pr/);
+});
+
 test('cb help never needs the board: a herdr pane with no CB_ACTOR and a closed port still prints the manual', () => {
   const down = { ...REFUSED, CB_ACTOR: '', HERDR_PANE_ID: P };
   for (const args of [['help'], ['help', 'jobs'], []]) {

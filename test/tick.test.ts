@@ -387,6 +387,23 @@ test('#5127: a matching pr_part marks a partial merge without hiding other PR dr
   ]);
 });
 
+test('#5127: real mismatches show the PR-specific command to record an intentional close or partial merge', async () => {
+  const sql = await db();
+  await sql`select cb.task_add(project => 'demo', title => 'completed change', status => 'done',
+    links => ${sql.json({ pr: URL + '40' })}, actor => 'orch@test')`;
+  await sql`select cb.task_add(project => 'demo', title => 'unfinished change', status => 'backlog',
+    links => ${sql.json({ pr: URL + '41' })}, actor => 'orch@test')`;
+  const r = cb(['tick', 'demo'], fakeGh({
+    40: { state: 'CLOSED', headRefOid: '3'.repeat(40), mergeable: 'UNKNOWN' },
+    41: { state: 'MERGED', headRefOid: '4'.repeat(40), mergeable: 'UNKNOWN' },
+  }));
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /#1 done but PR #40 closed unmerged → cb move 1 next/);
+  assert.match(r.out, /closed on purpose\? cb edit 1 --link pr_closed=https:\/\/github\.com\/acme\/app\/pull\/40/);
+  assert.match(r.out, /#2 backlog but PR #41 merged → cb done 2/);
+  assert.match(r.out, /only one part merged\? cb edit 2 --link pr_part=https:\/\/github\.com\/acme\/app\/pull\/41/);
+});
+
 test('tick: GitHub results are cached for 5 minutes', async () => {
   const sql = await db();
   await seedReviews(sql);
