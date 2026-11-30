@@ -28,10 +28,12 @@ for (const scenario of ['handoff', 'stale', 'foreign', 'corrupt']) test(`#5190: 
   const lock = join(tmpdir(), `cb-relay-${key}.pid`), logFile = join(tmpdir(), `cb-relay-${key}.log`);
   const receipt = join(tmpdir(), `cb-relay-${key}.receipt`), mode = join(dir, 'mode'), callsFile = join(dir, 'calls');
   const change = join(dir, 'change'), relaunched = join(dir, 'relaunch');
+  const gets = join(dir, 'gets');
   const env = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'testbox', HERDR_PANE_ID: pane,
     CB_AGENT: 'pi', CB_ACTOR: '', CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', CB_RELAY_SETTLE_MS: '0',
     CB_FAULTS_HOME: join(dir, 'faults'), CB_FAULTS_OFF: '', CB_TEST_PI_MODE: mode, CB_TEST_PI_CALLS: callsFile,
     CB_TEST_RELAY_CHANGE: change, CB_TEST_RELAY_RELAUNCH: relaunched,
+    CB_TEST_PI_GETS: gets,
     NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/pi-restart.mjs')).href}` };
   const relays: ReturnType<typeof spawn>[] = [];
   const start = (delay: string) => {
@@ -68,7 +70,10 @@ for (const scenario of ['handoff', 'stale', 'foreign', 'corrupt']) test(`#5190: 
       assert.doesNotMatch(readFileSync(receipt, 'utf8'), /Synthetic receipt line|can you act|token|socket|endpoint/i);
       assert.equal(faults().length, 1, 'one fault for exhausted mark retries');
       const second = start('0');
-      await wait(2000);
+      const beforeGets = existsSync(gets) ? readFileSync(gets, 'utf8').trim().split('\n').length : 0;
+      await wait(4500);
+      const afterGets = existsSync(gets) ? readFileSync(gets, 'utf8').trim().split('\n').length : 0;
+      assert.ok(afterGets > beforeGets, 'watchdog liveness continues during startup receipt recovery');
       assert.equal(calls().length, 1, 'replacement must not read/paste while receipt marks are still unknown');
       worker.up(); held.release();
       assert.ok(await until(() => ready(second.pid!)), log());
