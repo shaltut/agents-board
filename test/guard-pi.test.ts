@@ -3,9 +3,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parsePiInput, piPath, runPiShim } from '../kit/guard/shim-pi.mjs';
 import { evaluate } from '../kit/guard/core.mjs';
@@ -561,8 +561,14 @@ test('--agents pi installs the shim and writes the extension beside it, and the 
   assert.ok(ok.ok, ok.problems.join('\n'));
   assert.ok(ok.probes >= 5);
   assert.ok(!existsSync(join(home, '.pi')), 'the installer never writes the Pi folder of the person');
-  // the seat start check (slice 2) accepts exactly what the installer writes
-  const start = () => piRefusal({}, join(root, 'seat'), home, process.platform, { probeVersion: () => ({ ok: true, version: PI_VERSION }) });
+  // the seat start check (slice 2) accepts exactly what the installer writes. It also reads every folder above the
+  // seat's (#5001), so here nothing outside the temp root exists: the real home above it may hold skills of its own
+  const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const lstat = (p: string) => {
+    if (norm(p) !== norm(root) && !norm(p).startsWith(norm(root) + sep)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    return lstatSync(p);
+  };
+  const start = () => piRefusal({}, join(root, 'seat'), home, process.platform, { probeVersion: () => ({ ok: true, version: PI_VERSION }), lstat });
   assert.equal(start(), null);
   writeFileSync(extension, `${text}\n// changed`);
   assert.match(check().problems.join('\n'), /pi-extension\.js/);
