@@ -557,6 +557,10 @@ Errors  A board it cannot read is tried again after 2, 4, 8 and 16 s, then every
         again. A relay that crashes logs where, and tells the board: cb tick lists the seat with no relay at once, until
         one checks in. A relay killed from outside says nothing; cb tick lists its seat once it writes or has a message
         waiting.
+Unsure  pi: a message is submitted once; the relay waits up to 10 s for the seat to start a turn (or block). If herdr says
+        it stalled or timed out, the text may sit in the input box: the relay logs one DELIVERY_UNCONFIRMED fault (cb faults;
+        never the text), marks the message delivered and does not resend. Read the pane (herdr agent read) before anyone
+        pastes it again. Any other herdr failure keeps the message and is tried again.
 Check   cb start says whether it is running. Log: cb-relay-<id>.log in the OS temp folder.
 
 Without a relay: run cb mine and cb pending between steps; after acting on an answer, cb delivered <qid> <you>.
