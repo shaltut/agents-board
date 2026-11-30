@@ -820,11 +820,12 @@ function runnerArg(raw, w, name, piped) {
   }
   return (i) => {
     if (piped) return true;
-    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return true; // " $ " is a backtick substitution (scanCommands)
     const flag = (w[i - 1] ?? '').toLowerCase();
     const before = seen[Math.max(0, i - 1)]; // the words before the flag
-    if (/^-(?:[a-z]*c|co|com|comm|comma|comman|command)$/.test(flag) && before.shellC) return true;
-    if (/^\/\/?[ck]$/.test(flag) && before.cmd) return true;
+    // 'code' (#4844): a shell's own command string, which runs for certain
+    if (/^-(?:[a-z]*c|co|com|comm|comma|comman|command)$/.test(flag) && before.shellC) return 'code';
+    if (/^\/\/?[ck]$/.test(flag) && before.cmd) return 'code';
+    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return true; // " $ " is a backtick substitution (scanCommands)
     if (/^["']!/.test(raw[i]) && seen[i].herdr) return true;
     return seen[i].rest;
   };
@@ -1805,6 +1806,168 @@ const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFIL
 const PI_GLOBBED = new RegExp(HOME + String.raw`\.(?:[?*]|\[[^\]\s\\/]{1,8}\])[\w*?[\]-]{0,16}[\\/]+agent(?![\w-])`, 'i');
 // ~/.config/opencode whole (#5004): TUI plugin files, custom tools and the CLI config all run or load code
 const HOME_AGENT_FENCE = new RegExp(HOME + String.raw`(?:(?:\.gemini\.*|gemini~\d)(?:[\\/]+[^\s"';&|)>]*)?|\.config\.*[\\/]+opencode\.*(?:[\\/]+[^\s"';&|)>]*)?)` + FENCE_END, 'i');
+// #5058: OpenCode's machine-wide folder, which every 2.x server reads and watches, plugins included, whatever the seat's
+// own settings say: %ProgramData%\opencode (C:\ProgramData lets any user create it), /etc/opencode and
+// /Library/Application Support/opencode (the program's own config discovery; cli/agents/opencode2.ts names the same).
+// #5004's OPENCODE_FOLDER_AT holds the plain spellings; here are the other names of those folders, Join-Path, and the
+// move toward them
+const DATA_VAR = String.raw`(?:\$\{?(?:env:)?(?:ProgramData|ALLUSERSPROFILE)\}?|%(?:ProgramData|ALLUSERSPROFILE)%|!(?:ProgramData|ALLUSERSPROFILE)!)`;
+// by name: ProgramData, its short name, its All Users link, the macOS folder; /etc only where a path starts
+const DATA_NAMED = String.raw`(?:(?<![\w-])(?:programdata|progra~\d|all\\? users)\.*|library[\\/]+application\\? support\.*|(?<![^\s"'=:(>\x60])[\\/]+etc\.*)`;
+const SYSTEM_OPENCODE = String.raw`(?:opencode\.*|openco~\d)`;
+// the folder and all in it; after a variable also as the next word (Join-Path $env:ProgramData opencode, New-Item -Name)
+const SYSTEM_FENCE = new RegExp(String.raw`(?:${DATA_VAR}["')]{0,3}(?:[\\/]+|\s+(?:-(?:ChildPath|Name)\s+)?)|${DATA_NAMED}["']?[\\/]+)["']?${SYSTEM_OPENCODE}(?:[\\/]+[^\s"';&|)>]*)?` + FENCE_END, 'i');
+const SYSTEM_ABOVE = new RegExp(String.raw`(?:${DATA_VAR}|${DATA_NAMED})`, 'i');
+// a cd that ends in the folder above it, and there the folder by its relative name
+const SYSTEM_ABOVE_DIR = new RegExp(String.raw`(?:${DATA_VAR}|${DATA_NAMED})[\\/]*["')]{0,3}\s*$`, 'i');
+const SYSTEM_RELATIVE = new RegExp(String.raw`(?<![^\s"'=:(>\x60])(?:\.[\\/]+)?${SYSTEM_OPENCODE}(?=[\\/\s"';&|)<>\x60]|$)`, 'i');
+// making the folder is how a plugin gets in, so there mkdir counts as a write
+const MAKES_FOLDER = /(?<![\w.\\/-])(?:mkdir|md)(?![\w.\\/-])/i;
+const MAKES_BY_CALL = /(?<!\w)(?:createdirectory|extracttodirectory)(?!\w)/i;
+// PR 299 review: the folder can also be put together from its parent and its name (New-Item -Path <parent> -Name
+// opencode, Join-Path in either order, [IO.Path]::Combine), or come with what is copied or extracted into ProgramData
+const OPENCODE_STEP = new RegExp(String.raw`(?<![^\s"'(,=:\\/\x60])${SYSTEM_OPENCODE}(?=[\\/\s"'),;&|<>\x60]|$)`, 'i');
+// a path that is ProgramData itself, or another of the parents itself (as canonical gives it)
+const SYSTEM_DRIVE = String.raw`(?:%(?:System|Home)Drive%|!(?:System|Home)Drive!|\$\{?(?:env:)?(?:System|Home)Drive\}?)`;
+const DATA_FOLDER = String.raw`(?:programdata|progra~\d|(?:documents/? and/? settings|users)/all/? users)`;
+// \x02 is a folder reached by .. past a variable or ~ (see canonical): there the folder's name is taken for it
+const DATA_ITSELF = new RegExp(String.raw`^(?:${DATA_VAR}|(?://[^/]+/[a-z]\$|(?://(?:\?/)?)?[a-z]:|/{1,2}(?:(?:mnt|cygdrive)/)?[a-z]|${SYSTEM_DRIVE})/${DATA_FOLDER}|\x02/(?:${DATA_FOLDER}|all/? users))$|^/(?:programdata|progra~\d)$`, 'i');
+const PARENT_ITSELF = /^\/(?:private\/)?etc$|library\/application\/? support$/i;
+const DATA_NAME = /^(?:programdata|progra~\d)$/i;
+const PATH_WORD = /"[^"]*"|'[^']*'|[^\s(),"';]+/g;
+// a segment's words as paths: quotes and an option's name off, / only
+const pathWords = (seg) => (seg.match(PATH_WORD) ?? []).map((w) =>
+  w.replace(/^["']|["']$/g, '').replace(/^--?(?:[a-z](?=["'$%!\\/]|[a-z]:[\\/])|[\w-]+[=:])/i, '').replace(/\\/g, '/').replace(/(?!^)\/{2,}/g, '/'));
+// one form per path, so one test covers every spelling: a relative one joined to the folder the shell stands in, then
+// . and .. folded and each name's trailing dots and spaces cut, as Windows cuts them
+const ROOTED = /^(?:[\\/~$%!]|[a-z]:)/i;
+const DRIVE_ROOT = new RegExp(String.raw`^(?:[a-z]:|${SYSTEM_DRIVE})$`, 'i');
+const DRIVE_RELATIVE = /^[a-z]:(?![\\/])/i;
+const UNKNOWN = '\x02';
+const VARIABLE = /^[$%!~]/;
+function canonical(word, here = null) {
+  // a drive with no separator after it (C:name, C:) is the folder the shell stands in on that drive
+  const named = here && DRIVE_RELATIVE.test(word) ? word.slice(2) || '.' : word;
+  const path = here && !ROOTED.test(named) ? `${here.endsWith('/') ? here.slice(0, -1) : here}/${named}` : named;
+  let lead = /^\/*/.exec(path)[0];
+  const parts = [];
+  for (const raw of path.slice(lead.length).split('/')) {
+    if (raw === '..') {
+      const top = parts.at(-1);
+      // .. at a drive's or a share's root stays there. Past a variable or ~ it leads somewhere unknown, and stays so
+      if (top === UNKNOWN || (top && (DRIVE_ROOT.test(top) || (lead.length > 1 && parts.length < 3)))) continue;
+      if (top && VARIABLE.test(top)) {
+        lead = '';
+        parts.length = 0;
+        parts.push(UNKNOWN);
+      } else if (top && top !== '..') parts.pop();
+      else if (!lead) parts.push(raw);
+      continue;
+    }
+    let end = raw.length;
+    while (end && (raw[end - 1] === '.' || raw[end - 1] === ' ')) end--;
+    if (end) parts.push(raw.slice(0, end));
+  }
+  return lead + parts.join('/');
+}
+// the words that mean the folder the shell stands in read as ., and $( ) around a ProgramData variable comes off
+const CWD_WORD = /\$?\([ \t]{0,8}(?:pwd(?:[ \t]{1,8}-[lp])?|get-location|gl)[ \t]{0,8}\)(?:\.(?:provider)?path(?!\w))?|\x60pwd\x60|(?:\$\{pwd\}|\$pwd(?!\w))(?:\.(?:provider)?path(?!\w))?|%cd%|!cd!|(?<![^\s\x22\x27=>])~\+(?!\w)/gi;
+const WRAPPED_DATA = new RegExp(String.raw`\$\([ \t]{0,8}(${DATA_VAR})[ \t]{0,8}\)`, 'gi');
+// a cd behind a bracket, a { , a shell keyword or the opening of a shell's command string, and cd.. or cd\ written
+// together
+const BEHIND = /^(?:[^{]*\{)?(?:[\s({\x22\x27]|(?:then|do|else|builtin|command|cmd(?:\.exe)?|bash|sh|zsh|pwsh|powershell)(?=\s)|(?:\/[ck]|-(?:c|lc|command))(?=\s))*(?=(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?![\w-]))/i;
+const GLUED_CD = /^(\s*(?:cd|chdir))(?=\.\.|[\\/])/i;
+// a value written with an operator in its braces (${X%/}, ${X:-y}, ${X[1]#}) reads as the value itself; one that cuts
+// the last name off (%/*) as the folder above it. Braces that do not close in the segment take its rest with them
+const BRACED = /\$\{((?:env:)?(?:ProgramData|ALLUSERSPROFILE|SystemDrive|HomeDrive)|PWD|OLDPWD|DIRSTACK)(?!\w)/gi;
+// what opens and closes braces; an escaped character and a quoted run are text
+const BRACE_MARKS = /\\.|\x27[^\x27]*\x27|\x22[^\x22]*\x22|\$\{|\}/g;
+function unbraced(seg) {
+  const start = new RegExp(BRACED), marks = new RegExp(BRACE_MARKS);
+  let out = '', done = 0;
+  for (let m; (m = start.exec(seg));) {
+    let depth = 1, end = seg.length;
+    marks.lastIndex = start.lastIndex;
+    for (let b; depth && (b = marks.exec(seg));) {
+      if (b[0] === '${') depth++;
+      else if (b[0] === '}' && !--depth) end = marks.lastIndex;
+    }
+    out += `${seg.slice(done, m.index)}$${m[1]}${seg.slice(start.lastIndex, end).includes('%/*') ? '/..' : ''}`;
+    done = start.lastIndex = end;
+  }
+  return out + seg.slice(done);
+}
+const spellOut = (seg) => unbraced(seg.replace(BEHIND, '').replace(GLUED_CD, '$1 ')).replace(WRAPPED_DATA, '$1').replace(CWD_WORD, '.');
+// the folder the last cd left, as the shell writes it
+const OLD_WORD = /\$\{?OLDPWD(?!\w)\}?|(?<![^\s\x22\x27=>])~-(?!\w)/g;
+// a folder of the shell's stack: ~1, ~+1, ~-1, $DIRSTACK (zsh: $dirstack), $(dirs +1). Which one is not followed: it is
+// taken for a protected folder a cd on this line went to
+const STACK_WORD = /(?<![^\s\x22\x27=>])~[+-]?\d{1,3}(?![\w.~-])|\$(?:DIRSTACK|dirstack)(?!\w)(?:\[[^\]\n]{0,8}\])?|(?:\$\(|\x60)[ \t]{0,8}dirs(?![\w.-])(?:[ \t]{1,8}[-+]\w{1,3}){0,4}[ \t]{0,8}[)\x60]/g;
+// a folder put back into a segment as a word: ProgramData itself by one name, as some of its spellings hold blanks
+const asWord = (path) => () => (DATA_ITSELF.test(path) ? '$ProgramData' : path);
+// where a cd leaves the shell, as far as its words say: the word under ProgramData if one is, else the last. No real
+// folder's name is longer than the cap, which keeps a long chain of cds linear
+function movedTo(seg, here) {
+  const to = pathWords(seg.replace(CD, '').replace(REDIRECT_TARGET, ' ')).filter((w) => !w.startsWith('-')).map((w) => canonical(w, here));
+  const at = to.find((p) => SYSTEM_ABOVE.test(p)) ?? to.at(-1);
+  return at && at.length <= 300 ? at : null;
+}
+// the way back: cd - to the folder the last cd left, popd to the one the last pushd left. pushd +N (zsh: cd +N too), and
+// a bare pushd, which swaps, go to one the stack holds: a protected folder a cd went to is taken for it. popd +N only
+// drops an entry
+const PUSHES = /^\s*(?:pushd|push-location)\s/i;
+const ROTATES = /^\s*(?:pushd|push-location|cd|chdir)\s+[+-]\d/i;
+const SWAPS = /^\s*pushd(?![\w-])[\s\d)}\x22\x27]*$/i; // judged with the redirects off
+const POPS = /^\s*(?:popd|pop-location)(?![\w-])(?!\s+[+-]\d)/i;
+const CD_BACK = /^\s*(?:cd|chdir|set-location|sl|pushd|push-location)\s+(?:(?:-[LPe]|--)\s+)*["']?-(?![\w-])/i;
+const composed = (seg) => {
+  if (!OPENCODE_STEP.test(seg)) return false;
+  const joins = JOINS.test(seg);
+  return pathWords(seg).some((w) => {
+    const p = canonical(w);
+    return DATA_ITSELF.test(p) || PARENT_ITSELF.test(p) || (joins && DATA_NAME.test(p));
+  });
+};
+const JOINS = /(?<![\w-])join-path(?![\w-])|path\]::combine/i; // there ProgramData is the start of a path, not the target
+const UNPACKS = /(?<![\w.\\/-])(?:unzip|tar|7z|7za|expand-archive|(?:git|gh[ \t]+repo)[ \t]+clone)(?![\w.\\/-])/i;
+// icacls with no switch that changes anything only lists permissions
+const ACL_LISTING = /^\s*(?:[^\s;&|]*[\\/])?icacls(?:\.exe)?(?![\w.-])(?![^;&|]*[ \t]\/{1,2}(?:grant|deny|remove|setowner|inheritance|inheritancelevel|reset|restore|setintegritylevel|substitute)(?![a-z]))/i;
+// where a segment's own command starts (after a {, sudo or cmd /c too): a word some other command is given is not it
+const AT_COMMAND = String.raw`^(?:[^{]*\{)?(?:[\s({&\x22\x27]|\$\w{1,64}[ \t]{0,8}=|(?:sudo|time|env|nohup|command|xargs)(?=\s)|cmd(?:\.exe)?(?=\s)|\/[ck](?=\s))*`;
+// a copy or move that names no destination (PowerShell's, cmd's), or a link (ln <source>), writes to the folder the
+// shell stands in
+const COPIERS = new RegExp(AT_COMMAND + String.raw`(copy-item|cpi|cp|copy|xcopy|move-item|mi|mv|move|ln)(?:\.exe)?(?![\w.\\/-])`, 'i');
+const VALUE_OPTION = /^-(?:filter|include|exclude|erroraction|ea|errorvariable|ev|warningaction|wa|warningvariable|wv|informationaction|infa|informationvariable|iv|outvariable|ov|outbuffer|ob|pipelinevariable|pv|progressaction|credential|tosession|fromsession)$/i;
+const XCOPY_SWITCH = /^\/(?:-?[a-z?]|compress|sparse|exclude)(?::.*)?$/i;
+function noDestination(seg) {
+  const m = COPIERS.exec(seg);
+  if (!m) return false;
+  // (a bracketed expression is one operand)
+  const args = seg.slice(m[0].length).replace(REDIRECT_TARGET, ' ').replace(/\([^()]{0,300}\)/g, ' x ').replace(/,[ \t]*/g, ',').match(/"[^"]*"|'[^']*'|[^\s"';{}()]+/g) ?? [];
+  if (args.some((a) => /^-des/i.test(a))) return false;
+  const cmd = /copy$|^move$/i.test(m[1]);
+  let operands = 0;
+  for (let i = 0; i < args.length; i++) {
+    if (VALUE_OPTION.test(args[i])) i++;
+    else if (!args[i].startsWith('-') && !(cmd && XCOPY_SWITCH.test(args[i]))) operands++;
+  }
+  return operands < 2;
+}
+// whether what a writing segment writes to is ProgramData itself; here: the folder the shell stands in, if a cd said
+const targetsData = (seg, here) => {
+  if (ACL_LISTING.test(seg)) return false;
+  const joins = JOINS.test(seg);
+  if (pathWords(seg).some((w) => w && (!joins || w === '.') && DATA_ITSELF.test(canonical(w, here)))) return true;
+  return !!here && DATA_ITSELF.test(here) && (UNPACKS.test(seg) || noDestination(seg));
+};
+// a rename to opencode of what lies right under ProgramData, or of what a pipe hands it
+const RENAMES = new RegExp(AT_COMMAND + String.raw`(?:rename-item|rni|ren|rename)(?![\w.\\/-])`, 'i');
+const OPENCODE_NAME = new RegExp(`^${SYSTEM_OPENCODE}$`, 'i');
+const renamesToOpencode = (seg, here) => {
+  if (!RENAMES.test(seg) || !OPENCODE_STEP.test(seg)) return false;
+  const old = pathWords(seg).filter((w) => w && !w.startsWith('-') && !RENAMES.test(w) && !OPENCODE_NAME.test(w));
+  return !old.length || old.some((w) => DATA_ITSELF.test(canonical(`${w}/..`, here)));
+};
 // the cd argument is in the fence: anything under .claude-board, or the .claude folder itself
 const IN_BOARD_DIR = /(?:^|[\\/~])\.claude-board\.*(?:[\\/]|$)/i;
 const IS_CLAUDE_DIR = /(?:^|[\\/~])(?:\.claude\.*|claude~\d)[\\/]*$/i;
@@ -1817,7 +1980,9 @@ const IS_OPENCODE_DIR = new RegExp(String.raw`(?:^|[\\/\s=:(])` + OPENCODE_FOLDE
 // sl ~/.claude -ea 0, cd ~/.claude --) hid it from the end-anchored tests. Any word, not the first non-option one: which
 // options take a value is not known here (-ErrorAction 0 ~/.claude), so fail closed. -Path:<dir> names its value too.
 const CD_WORD = /"[^"]*"|'[^']*'|\S+/g;
-const isFenceDir = (a) => forms(a).some((f) => XDG_VALUE.test(f) || IN_BOARD_DIR.test(f) || IS_CLAUDE_DIR.test(f) || IS_AGENT_DIR.test(f) || IS_HOME_AGENT_DIR.test(f) || IS_OPENCODE_DIR.test(f));
+const isFenceDir = (a) => forms(a).some((f) => XDG_VALUE.test(f) || IN_BOARD_DIR.test(f) || IS_CLAUDE_DIR.test(f) || IS_AGENT_DIR.test(f) || IS_HOME_AGENT_DIR.test(f) || IS_OPENCODE_DIR.test(f) || SYSTEM_FENCE.test(` ${f}`));
+const cdArgument = (seg) => seg.replace(CD, '').replace(REDIRECT_TARGET, ' ').trim().replace(/^-[\w-]+[ \t:]+/, '').replace(/^["']|["']$/g, '');
+const endsAboveSystem = (seg) => forms(` ${cdArgument(seg)}`).some((f) => SYSTEM_ABOVE_DIR.test(f));
 const fenceDir = (seg) => {
   const arg = seg.replace(CD, '').replace(REDIRECT_TARGET, ' ').trim();
   if (isFenceDir(arg.replace(/^["']|["']$/g, ''))) return true;
@@ -2421,6 +2586,8 @@ function envChangesSeat(seg) {
   }
   return false;
 }
+// env clearing or changing a seat variable in any segment of a command line
+const envCleared = (text) => (text.match(SEGMENTS) ?? []).some((seg) => ENV_WORD.test(seg) && envChangesSeat(seg));
 // #4669 [2][3][4]: builtins that write a variable named in their arguments: read's, mapfile's and readarray's names (and
 // -a's), printf -v's, getopts's. A seat variable there, or a name the guard cannot read, counts
 const ENV_WORD = /env/i;
@@ -2565,9 +2732,7 @@ function seatVarChangeOne(command, takerText, typed = true) {
     if (u && HIDDEN_NAME.test(seg.slice(u.index + u[0].length))) return SEAT_VARS_CHANGE;
   }
   // the word walks run only where their command names appear (a cheap test first keeps big commands fast)
-  for (const seg of raw.match(SEGMENTS) ?? []) {
-    if (ENV_WORD.test(seg) && envChangesSeat(seg)) return SEAT_VARS_CHANGE;
-  }
+  if (envCleared(raw)) return SEAT_VARS_CHANGE;
   const takers = takerText === command ? raw : stripMessages(takerText);
   for (const seg of takers.match(SEGMENTS) ?? []) {
     if (TAKER_WORD.test(seg) && nameTakers(seg)) return SEAT_VARS_CHANGE;
@@ -2997,7 +3162,10 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   let written = 0;
   const segments = [...raw.matchAll(flat ? SEGMENTS : SEGMENT)];
   const fed = raw.includes('|') || raw.includes('<<<') ? stdinFed(raw, segments) : () => false;
-  const followWith = (text) => {
+  // asCode: a shell runs this string, not just may (a word after ssh or xargs may be data, as in xargs grep "env -i")
+  const followWith = (text, asCode = true) => {
+    // #4844: the seat-variable walk of env reads the words as typed, where a command string is one word
+    if (asCode && envCleared(stripMessages(text, true))) return SEAT_VARS_CHANGE;
     const key = `${flat}\0${vars.get('VPS')}\0${text}`; // the reading and the deploy host change the verdict
     if (walked.has(key)) return null;
     walked.add(key);
@@ -3027,8 +3195,9 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
     let cmd = true;
     for (let i = 0; i < w.length; i++) {
       while (written < writes.length && writes[written].at <= segment.index + tokens[i].index) applyWrite(vars, writes[written++]);
-      if (/["']/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i)) {
-        const why = follow(u[i]);
+      const runs = /["']/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i);
+      if (runs) {
+        const why = follow(u[i], runs === 'code');
         if (why) return why;
       }
       if (/^[({`]$/.test(w[i])) { cmd = true; continue; }
@@ -3203,7 +3372,7 @@ export function scriptReader(cwd, fs) {
 
 const SEAT_VARS_CHANGE = 'changing CB_ROLE or CB_AGENT (assigning, unsetting or removing either, or clearing the environment with env -i or the like): those two variables are what make this pane a seat, so a command or a child CLI (codex exec, opencode run, claude -p, agy) started without them runs with the dangerous-command rules only, and the guard installer would run. Reading them is fine (echo $CB_ROLE). CB_OPENCODE2_ACTIVE, the mark of a running OpenCode 2.x seat, is held the same way. A test that needs other values sets them in its own child\'s env inside the test file. Only changing the text of a file? Use your file editing tool: a script run from the shell is judged as code, its quoted strings too, so an ordinary word there (unset, env:) can read as this. A change to your seat: cb ask';
 const SEAT_VARS_IN_SCRIPT = 'a script body was read as shell: the guard judges an inline script (a python or node heredoc, -c or -e) as commands, its quoted strings too, and words in this one (unset, export, set, del, env: and the like) read as changing the variables that make this pane a seat, though the command names neither. Nothing ran. Only changing the text of a file? Use your file editing tool. A script that must change its environment: cb ask';
-const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins and its home config folder, the folder $XDG_CONFIG_HOME names, any .pi folder) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
+const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
 // a hidden spelling as plain text: quote pairs and a backslash between letters go (only ever an extra test: the
 // original is tested too, so a Windows path keeps its separators)
 const unhide = (t) => t.replace(/""|''/g, '').replace(/(?<=[a-z])\\(?=[a-z])/gi, '');
@@ -3249,20 +3418,22 @@ const fold = (t) => {
 // nothing leaves hooks.json:: behind
 const noStream = (t) => t.replace(/:(?:\$I30)?:(?:\$(?:DATA|INDEX_ALLOCATION))?(?=[\\/\s"';&|)>]|$)/gi, '');
 const forms = (t) => { const u = unhide(t), n = noStream(t); return [t, u, fold(t), fold(u), n, fold(n), noStream(fold(u))]; };
-const fencePath = (t) => forms(t).some((f) => XDG_VALUE.test(f) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f));
-function redirects(seg, anyTarget) {
+const systemPath = (t) => forms(t).some((f) => SYSTEM_FENCE.test(f));
+const fencePath = (t) => forms(t).some((f) => XDG_VALUE.test(f) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+// also: a relative name that is in the fence from where the shell is
+function redirects(seg, anyTarget, also = null) {
   for (const re of [REDIRECT_TARGET, ARROW_TARGET]) {
     for (const m of seg.matchAll(re)) {
       const target = m[1] ?? '';
       if (!target || target.startsWith('&') || NULL_DEVICE.test(target)) continue;
-      if (anyTarget || fencePath(` ${target}`)) return true;
+      if (anyTarget || fencePath(` ${target}`) || also?.(target)) return true;
     }
   }
   return false;
 }
 // Stripping only removes text, so a raw command naming neither a fence path nor the installer cannot name one stripped:
 // skip the second stripMessages (the costly step on big heredocs) for nearly every command.
-const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini|opencode|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|tui\.json|\.["'\\]{0,4}p["'\\]{0,4}i|pi~\d/i;
+const RAW_HINT = /\.c[\w.\\"'*?[-]*|claude~\d|codex~\d|openco~\d|\.agents|gemini|opencode|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|tui\.json|programdata|progra~\d|allusersprofile|all\\? users|\.["'\\]{0,4}p["'\\]{0,4}i|pi~\d/i;
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
 // A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening
@@ -3486,24 +3657,49 @@ function fenceWriteOne(command) {
   if (GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
   // #5094: before the whole text is asked for a fence path, as a quoted blank can hide one from it
   if (spelledRedirect(text, spelledAs(RAW_HINT, fencePath))) return FENCE;
-  if (!fencePath(text)) return null;
+  const named = fencePath(text);
+  // #5058: a parent of the machine-wide OpenCode folder, which the command may cd into, join a name to, or write to
+  const parent = SYSTEM_ABOVE.test(text);
+  if (!named && !parent) return null;
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
-  if (DEFINES_FN.test(blankQuoted(text))) return FENCE;
-  if ((text.match(SEGMENTS) ?? []).some(cutsGitCall)) return FENCE;
-  let inFence = false;
+  if (named && DEFINES_FN.test(blankQuoted(text))) return FENCE;
+  if (named && (text.match(SEGMENTS) ?? []).some(cutsGitCall)) return FENCE;
+  // here: the folder the shell stands in, followed only when the command names a parent of the machine-wide folder
+  let inFence = false, above = false, here = null, left = null, held = null;
+  const pushed = [];
   const printed = lonePrint(command), reads = plainReads(text);
-  for (const { 0: seg, index } of text.matchAll(SEGMENTS)) {
+  const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
+  for (const { 0: line, index } of text.matchAll(SEGMENTS)) {
+    const spelled = parent ? spellOut(line) : line;
+    const back = left ? spelled.replace(OLD_WORD, asWord(left)) : spelled;
+    const seg = held ? back.replace(STACK_WORD, asWord(held)) : back;
+    const swaps = !!held && SWAPS.test(seg.replace(REDIRECT_TARGET, ' '));
     // #4590: a cd's own redirect is opened by the shell before cd runs, so it is judged by its own target, never skipped
-    if (CD.test(seg)) {
+    if (swaps || CD.test(seg)) {
       if (redirects(seg, false)) return FENCE;
-      inFence = fenceDir(seg);
+      const rotates = swaps || ROTATES.test(seg);
+      const to = !parent ? null : rotates ? held ?? pushed.at(-1) ?? here : CD_BACK.test(seg) ? left : movedTo(seg, here);
+      if (!rotates && PUSHES.test(seg)) pushed.push(here);
+      // ProgramData or another parent itself is kept before a folder under one
+      if (to && (DATA_ITSELF.test(to) || PARENT_ITSELF.test(to) || (!held && SYSTEM_ABOVE.test(` ${to}`)))) held = to;
+      [left, here] = [here, to];
+      inFence = fenceDir(seg) || (above && SYSTEM_RELATIVE.test(` ${cdArgument(seg)}`)) || (!!here && SYSTEM_FENCE.test(` ${here}`));
+      above = !inFence && endsAboveSystem(seg);
       continue;
     }
-    const names = fencePath(seg);
+    if (pushed.length && POPS.test(seg)) [left, here] = [here, pushed.pop()];
+    const makes = MAKES_FOLDER.test(seg) || MAKES_BY_CALL.test(seg);
+    if (parent && ((makes || writes(seg, printed, () => reads(index))) && targetsData(seg, here) || renamesToOpencode(seg, here))) return FENCE;
+    const relative = above && (SYSTEM_RELATIVE.test(seg) || (OPENCODE_STEP.test(seg) && pathWords(seg).includes('.')));
+    const joined = parent && composed(seg);
+    const reaches = !!here && pathWords(seg).some(fromHere);
+    const names = relative || joined || reaches || fencePath(seg);
     if (!names && !inFence) continue;
-    if (redirects(seg, inFence && !names)) return FENCE;
+    const also = (target) => (relative && SYSTEM_RELATIVE.test(` ${target}`)) || fromHere(pathWords(target)[0]);
+    if (redirects(seg, inFence && !names, also)) return FENCE;
     if (writes(seg, printed, () => reads(index))) return FENCE;
+    if (makes && (relative || joined || reaches || systemPath(seg))) return FENCE;
   }
   return null;
 }
