@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deny, parseCodexInput, runCodexShim } from '../kit/guard/shim-codex.mjs';
+import { ROLES } from '../kit/guard/core.mjs';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
 const SHIM = join(GUARD, 'shim-codex.mjs');
@@ -203,16 +204,16 @@ test('Codex 0.160\'s other tools reach the catch-all hook under their own names:
 });
 
 // #4916: Codex's own clock tools (namespace clock; the hook joins namespace and name with nothing between them,
-// flat_tool_name at rust-v0.172.0, and a seat's refusals named them so) read the time or wait. Nothing else is let in
-// with them: webrun reaches the network, and a name close to theirs is another tool
-test('#4916: a seat may read the time and sleep; webrun and every name beside the two clock tools stay refused', () => {
+// flat_tool_name at rust-v0.172.0, and a seat's refusals named them so) read the time or wait. A name close to theirs is
+// another tool
+test('#4916: a seat may read the time and sleep; every name beside the two clock tools stays refused', () => {
   const seats = [{ CB_ROLE: 'builder' }, { CB_ROLE: 'reviewer', CB_AGENT: 'codex' }];
   for (const env of seats) {
     for (const [name, input] of [['clockcurr_time', {}], ['clocksleep', { duration_ms: 1000 }]] as [string, unknown][]) {
       assert.equal(run(real(name, input), env).stdout, '{}', name);
     }
   }
-  for (const name of ['webrun', 'clock', 'clockset_alarm', 'clocksleeps', 'xclocksleep', 'clocksleep ', 'ClockSleep', 'clockcurr_time2', 'curr_time', 'sleep',
+  for (const name of ['clock', 'clockset_alarm','clocksleeps', 'xclocksleep', 'clocksleep ', 'ClockSleep', 'clockcurr_time2', 'curr_time', 'sleep',
     'clock__sleep', 'clock__curr_time', 'clock.sleep', 'mcp__clock__sleep', 'mcp__x__clocksleep', 'webclocksleep']) {
     for (const env of seats) {
       const out = run(real(name, { duration_ms: 1 }), env).out;
@@ -223,6 +224,36 @@ test('#4916: a seat may read the time and sleep; webrun and every name beside th
   // a broken seat blocks them as it blocks everything: an unknown role, or a seat with no role
   for (const env of [{ CB_ROLE: 'clockmaker' }, { CB_AGENT: 'codex' }] as Record<string, string>[]) {
     assert.equal(run(real('clocksleep', { duration_ms: 1 }), env).out.hookSpecificOutput?.permissionDecision, 'deny', JSON.stringify(env));
+  }
+});
+
+// #5128 (Ahmed, Q3358): Codex's web lookup is let through, as Claude seats' web tools are. It is namespace web, name run
+// (codex-rs/ext/web-search at rust-v0.172.0), so the hook calls it webrun and passes its JSON arguments, {} for none;
+// arguments that are not JSON arrive as a string. The tool sends them to the model provider's search service: no file,
+// no shell
+test('#5128: every seat role may look things up on the web; unreadable input and a broken seat stay refused', () => {
+  const lookups = [
+    {}, { search_query: [{ q: 'x' }], response_length: 'short' }, { open: [{ ref_id: 'https://example.com/' }] },
+    { find: [{ ref_id: 'turn0search0', pattern: 'x' }] },
+  ];
+  assert.equal(run(real('webrun', lookups[1]), { CB_ROLE: 'builder' }).stdout, '{}');
+  for (const role of ROLES) {
+    for (const input of lookups) assert.deepEqual(runCodexShim(real('webrun', input), { CB_ROLE: role, CB_AGENT: 'codex' }), {}, `${role} ${JSON.stringify(input)}`);
+  }
+  for (const input of ['{"search_query":', ['x'], null, 1, undefined]) {
+    const out: any = runCodexShim(real('webrun', input), { CB_ROLE: 'builder', CB_AGENT: 'codex' });
+    assert.match(out.hookSpecificOutput?.permissionDecisionReason ?? '', /^Blocked: guard could not read hook input/, JSON.stringify(input) ?? 'missing');
+  }
+  for (const env of [{ CB_ROLE: 'webmaster' }, { CB_AGENT: 'codex' }] as Record<string, string>[]) {
+    assert.equal((runCodexShim(real('webrun', {}), env) as any).hookSpecificOutput?.permissionDecision, 'deny', JSON.stringify(env));
+  }
+});
+
+test('#5128: every name beside webrun stays refused', () => {
+  for (const name of ['web', 'run', 'web_run', 'web.run', 'web__run', 'mcp__web', 'mcp__web__run', 'mcp__x__webrun', 'xwebrun', 'webrun ', ' webrun', 'Webrun', 'WebRun',
+    'webrun2', 'webruns', 'websearch', 'web_search', 'webfetch', 'WebSearch', 'WebFetch']) {
+    const out: any = runCodexShim(real(name, { search_query: [{ q: 'x' }] }), { CB_ROLE: 'builder', CB_AGENT: 'codex' });
+    assert.match(out.hookSpecificOutput?.permissionDecisionReason ?? '', /^Blocked: unrecognized tool/, name);
   }
 });
 
