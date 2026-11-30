@@ -16,20 +16,11 @@ test('#4775: a bash substitution in double quotes that changes a seat variable i
   run([
     'echo "$(unset CB_ROLE; cb mine)"', 'echo "$(unset CB_ROLE)"', 'echo "$(export CB_ROLE=lead)"', 'echo "x $(unset CB_AGENT) y"', 'echo "$(env -i claude)"',
     'echo "`unset CB_ROLE`"', 'echo "a `export CB_ROLE=x` b"', 'echo "$(echo "$(unset CB_ROLE)")"', 'echo "$(cd x && unset CB_ROLE)"', 'X="$(unset CB_ROLE)"; cb mine',
-    'cb log 1 "$(unset CB_ROLE)"', 'echo "$( unset CB_ROLE )"', 'echo "$(\
-unset CB_ROLE\
-)"', 'echo "a" "$(export CB_AGENT=y)"', 'echo "$(set +x; unset CB_ROLE)"',
+    'cb log 1 "$(unset CB_ROLE)"', 'echo "$( unset CB_ROLE )"', 'echo "$(\nunset CB_ROLE\n)"', 'echo "a" "$(export CB_AGENT=y)"', 'echo "$(set +x; unset CB_ROLE)"',
     'echo "${x:-$(unset CB_ROLE)}"', 'echo "$(( $(unset CB_ROLE; echo 1) + 1 ))"', 'f "$(CB_ROLE=lead env)"', 'echo "$(env -u CB_ROLE cb mine)"', 'echo "$(unset "CB_ROLE")"',
   ], [
     'echo "$(date)"', 'echo "a $(cb mine) b"', 'echo "$(git status --short)"', 'echo "$CB_ROLE"', 'echo "unset CB_ROLE"', "echo '$(unset CB_ROLE)'", 'echo "\\$(unset CB_ROLE)"',
-    'cb log 1 "unset CB_ROLE is refused"', 'git commit -m "fix: the rule for unset CB_ROLE"', 'echo "$(printf %s hi)"', 'echo "`date`"', 'echo "$(cat <<\'EOF\'\
-unset CB_ROLE\
-EOF\
-)"',
-    'git commit -m "$(cat <<\'EOF\'\
-say: unset CB_ROLE\
-EOF\
-)"', 'x="$(pwd)"; cb mine',
+    'cb log 1 "unset CB_ROLE is refused"', 'echo "$(printf %s hi)"', 'echo "`date`"', 'echo "$(cat <<\'EOF\'\nunset CB_ROLE\nEOF\n)"', 'x="$(pwd)"; cb mine',
   ]);
 });
 
@@ -51,6 +42,15 @@ b" read "$n"', 'x="a;b" y="c;d" read "$n"',
   ], [
     'x="a;b" echo hi', 'x="a;b" read name', 'x="a;b"; echo "$n"', 'echo "a;b" "$n"',
   ]);
+});
+
+test('a quoted heredoc message with a substitution stays allowed; one a shell reads is judged', () => {
+  const allowed = ["git commit -m \"$(cat <<'EOF'\nsay: unset CB_ROLE\nEOF\n)\"", "cb log 1 \"$(cat <<'EOF'\nexport CB_ROLE=x is refused\nEOF\n)\"", 'git commit -m "fix: the rule for unset CB_ROLE"',
+    "git commit -m \"$(cat <<'EOF'\nbody $(unset CB_ROLE) text\nEOF\n)\""];
+  const refused = ["echo \"$(bash <<'EOF'\nunset CB_ROLE\nEOF\n)\"", "echo \"$(cat <<'EOF' | sh\nunset CB_ROLE\nEOF\n)\"", "git commit -m \"$(cat <<EOF\n$(unset CB_ROLE)\nEOF\n)\""];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`), ...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`)], [], role);
+  }
 });
 
 test('long runs of substitutions are judged in linear time', () => {

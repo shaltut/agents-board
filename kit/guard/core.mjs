@@ -3117,7 +3117,8 @@ function seatVarChangeOne(command, takerText, typed = true) {
   // the word walks run only where their command names appear (a cheap test first keeps big commands fast)
   if (envCleared(raw)) return SEAT_VARS_CHANGE;
   const takers = takerText === command ? raw : stripMessages(takerText);
-  for (const seg of takers.match(SEGMENTS) ?? []) {
+  // #4952: and cut quote-aware too, as a quoted ; | & in an earlier value (x="a;b" read "$n") cuts the plain split inside its string
+  for (const seg of [...(takers.match(SEGMENTS) ?? []), ...(TAKER_WORD.test(takers) ? quotedSegments(takers) : [])]) {
     if (TAKER_WORD.test(seg) && nameTakers(seg)) return SEAT_VARS_CHANGE;
   }
   // the Env: drive and .NET take the name as text: judged unblanked (Remove-Item ("Env:" + $n), Env:CB_*)
@@ -4344,9 +4345,79 @@ const heldViews = (text, substitutions = false) => {
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)
 const WHOLE = (text) => text;
-function judgeSeatVars(command, cut = withoutScriptBody, typed = true) {
+// #4775, #4837: a command substitution runs wherever bash expands it (outside single quotes: bare, in double quotes, in a ${ }, in a
+// $(( ))), and a PowerShell subexpression $( ) runs in double quotes. The quoted text is blanked in the reading above, so each body
+// is judged as a command of its own, nested ones in turn. One pass finds the bodies (single-quoted text and an escaped character
+// are skipped, a quote opened inside a body is closed inside it, a body ends where its parentheses balance); each body is judged
+// again at most to 8 levels, and the text read in all is capped at 8 times the command: linear
+const SUBSTITUTION_DEPTH = 8;
+function substitutionBodies(text) {
+  const bodies = [];
+  let quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') {
+      i++;
+      continue;
+    }
+    if (quote === "'") {
+      if (c === "'") quote = '';
+      continue;
+    }
+    if (c === "'") quote = "'";
+    else if (c === '"') quote = quote === '"' ? '' : '"';
+    else if (c === '$' && text[i + 1] === '(') {
+      let depth = 0, inner = '', j = i + 1;
+      for (; j < text.length; j++) {
+        const d = text[j];
+        if (d === '\\') j++;
+        else if (inner !== '') {
+          if (d === inner) inner = '';
+        } else if (d === "'" || d === '"') inner = d;
+        else if (d === '(') depth++;
+        else if (d === ')' && --depth === 0) break;
+      }
+      bodies.push(text.slice(i + 2, j));
+      // nested ones are found when the body is judged in turn
+      i = j;
+    } else if (c === '`') {
+      const j = text.indexOf('`', i + 1);
+      if (j < 0) break;
+      bodies.push(text.slice(i + 1, j));
+      i = j;
+    }
+  }
+  return bodies;
+}
+// A quoted-delimiter here-document body inside a substitution is text (git commit -m "$(cat <<'EOF' ... EOF)"), unless a shell reads
+// it: its lines are left out of the body judged
+const BODY_HEREDOC = /<<-?[ \t]*(['"])([\w.-]{1,64})\1/;
+const BODY_READ_BY_SHELL = /(?<![\w.-])(?:ba|z|da|k|c|fi)?sh(?:\.exe)?(?![\w.-])|(?<![\w.-])(?:eval|source|pwsh|powershell|cmd)(?![\w.-])|(?:^|[;&|(\s])\.[ \t]/i;
+function withoutQuotedBodies(body) {
+  if (!body.includes('<<')) return body;
+  const lines = body.split('\n'), kept = [];
+  for (let n = 0; n < lines.length; n++) {
+    kept.push(lines[n]);
+    const m = BODY_HEREDOC.exec(lines[n]);
+    if (!m || BODY_READ_BY_SHELL.test(lines[n])) continue;
+    let end = n + 1;
+    while (end < lines.length && lines[end].replace(/^\t+/, '').replace(/\r$/, '') !== m[2]) end++;
+    if (end >= lines.length) continue;
+    n = end - 1;
+  }
+  return kept.join('\n');
+}
+function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }) {
   const outside = cut(command), joined = joinLines(command);
-  return seatVarChangeOne(command, outside, typed) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed));
+  const own = seatVarChangeOne(command, outside, typed) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed));
+  if (own || depth >= SUBSTITUTION_DEPTH || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
+  for (const body of substitutionBodies(outside)) {
+    budget.left -= body.length;
+    if (budget.left < 0) return SEAT_VARS_CHANGE;
+    const why = judgeSeatVars(withoutQuotedBodies(body), cut, typed, depth + 1, budget);
+    if (why) return why;
+  }
+  return null;
 }
 // a script file's text: no body is left out of the taker walk (#4949), and no text is exempt (#4758)
 const judgeScriptSeatVars = (text) => judgeSeatVars(text, WHOLE, false);
