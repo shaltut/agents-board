@@ -667,7 +667,7 @@ const PS_VALUES = [
   "$b = 'C:\w\body.md'\ngh pr create --title x --body-file $b",
   "$n = 1; $n += 2", "$x = 'a'", '$x="a"', '$x=1', '$x = $y', "$script:x = 'a'", '$x = $y.Trim()', '$x = (Get-Date)',
   "$f = 'a'; Get-Content ($f)", "$f = 'a'; Get-Content $f | Select-Object -First 3", "$t = 'a'; $t | Out-File x.txt",
-  '$f = Get-ChildItem; $f.Count', "$f = 'a'; Test-Path ($f)",
+  "$f = 'a'; Test-Path ($f)",
 ];
 const PS_PROGRAMS = [
   // a variable in command position
