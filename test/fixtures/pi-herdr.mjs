@@ -13,6 +13,8 @@ function answer(args) {
   if (args[0] === 'agent' && args[1] === 'prompt' && args[2] === name) {
     appendFileSync(process.env.CB_TEST_PI_CALLS, JSON.stringify(args) + '\n');
     const mode = readFileSync(process.env.CB_TEST_PI_MODE, 'utf8').trim();
+    if (mode === 'process-timeout') return { status: null, stdout: '', stderr: '',
+      error: Object.assign(new Error('Command failed: herdr agent prompt ' + args[3]), { killed: true, code: null, signal: 'SIGTERM' }) };
     if (args.includes('--wait') && mode !== 'ok')
       return { status: 1, stdout: '', stderr: JSON.stringify({ error: { code: mode === 'stalled' ? 'agent_prompt_stalled' : 'timeout' } }) };
     return success({});
@@ -30,7 +32,7 @@ cp.spawnSync = (command, args, opts) => {
 cp.execFile = (command, args, opts, callback) => {
   if (command !== 'herdr') return realAsync(command, args, opts, callback);
   const result = answer(args);
-  setTimeout(() => callback(result.status ? Object.assign(new Error('fake herdr exit'), { code: result.status, killed: false }) : null,
+  setTimeout(() => callback(result.error ?? (result.status ? Object.assign(new Error('fake herdr exit'), { code: result.status, killed: false }) : null),
     result.stdout, result.stderr), delay(args));
   return { kill() {} };
 };

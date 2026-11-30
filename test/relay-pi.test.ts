@@ -57,7 +57,7 @@ test('#5168: a single read with three slow Pi submissions keeps the relay lock f
   }
 });
 
-for (const api of [false, true]) for (const reason of ['stalled', 'timeout']) {
+for (const api of [false, true]) for (const reason of ['stalled', 'timeout', 'process-timeout']) {
   test(`#5158: ${api ? 'API' : 'DB'} Pi ${reason} delivery is logged once, acknowledged without a resend, and later lines still arrive`, { timeout: 45_000 }, async () => {
     const sql = await freshDb();
     const dir = mkdtempSync(join(tmpdir(), 'cb-relay-pi-'));
@@ -89,7 +89,7 @@ for (const api of [false, true]) for (const reason of ['stalled', 'timeout']) {
       assert.match(calls()[0][3], /^\[Agents Board\]\n/);
       assert.match(log(), /delivery unconfirmed.*synthetic-pi/);
       const [fault] = faults();
-      assert.ok(fault, 'cb faults receives the confirmation failure');
+      assert.ok(fault && 'code' in fault, 'cb faults receives an ordinary fault row, not a daily-cap row');
       assert.equal(fault.code, 'DELIVERY_UNCONFIRMED');
       assert.deepEqual([fault.src, fault.cmd, fault.agent, fault.machine, fault.pane, fault.actor],
         ['relay', 'relay', 'pi', 'testbox', pane, 'W1@testbox']);
