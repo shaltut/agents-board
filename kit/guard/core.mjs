@@ -327,15 +327,37 @@ function literalBody(line, startsAt) {
   return !!reader && QUOTED_HEADER.test(rest) && startsAt(seg.from) && !(reader[1] && rest.includes('|'));
 }
 const withoutLiteralBodies = (text) => replaceHeredocs(text, (all, line, id, startsAt) => (literalBody(line, startsAt) ? `${line}\n${id}` : all));
-// the command, and as further commands those substitutions (message text and such bodies left out), and the ones quoted
-// inside them
+// "$(cat <<'EOF' ... EOF )" is read here by its text, as the heredoc reader gives up on some of what surrounds it and
+// its body's brackets and quotes would then pair with what follows. Only that shape: the header ends its line, the body
+// ends at the first line that is the delimiter, and ) opens the next line
+const CAT_HEADER = /\$\(cat <<'(\w+)'$/;
+function withoutCatBodies(text) {
+  if (!text.includes("$(cat <<'")) return text;
+  const lines = text.split('\n'), seen = new Map();
+  lines.forEach((line, i) => { const at = seen.get(line); if (at) at.push(i); else seen.set(line, [i]); });
+  const kept = [], next = new Map();
+  for (let i = 0; i < lines.length; i++) {
+    kept.push(lines[i]);
+    const id = CAT_HEADER.exec(lines[i])?.[1];
+    if (!id || namesShell(lines[i])) continue;
+    const ends = seen.get(id) ?? [];
+    let k = next.get(id) ?? 0;
+    while (k < ends.length && ends[k] <= i) k++;
+    next.set(id, k);
+    const end = ends[k];
+    if (end !== undefined && /^[ \t]*\)/.test(lines[end + 1] ?? '')) i = end - 1;
+  }
+  return kept.join('\n');
+}
+// those substitutions as further commands (message text and such bodies left out), and the ones quoted inside them. Read
+// from the command as written: a spelling with redirects taken out may have cut a body or a quote in two
 const SUBSTITUTION_LEVELS = 4;
-function withSubstitutions(text, shell) {
-  const all = [text];
+function substitutions(text, shell) {
+  const all = [];
   if (!text.includes('\x22') || (!text.includes('$(') && !text.includes('\x60'))) return all;
   const esc = shell === 'powershell' ? '\x60' : '\\';
-  const inside = (t) => withoutLiteralBodies(quotedSubstitutions(t, esc));
-  for (let inner = inside(withoutLiteralBodies(stripMessages(text))); inner && all.length <= SUBSTITUTION_LEVELS; inner = inside(inner)) all.push(inner);
+  let inner = withoutCatBodies(withoutLiteralBodies(stripMessages(text)));
+  while ((inner = quotedSubstitutions(inner, esc)) && all.length < SUBSTITUTION_LEVELS) all.push(inner);
   return all;
 }
 
@@ -5137,22 +5159,24 @@ export function evaluate(req) {
     }
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
-      const spellings = readings(command).flatMap((r) => unredirected(r)); // #4776, #4803
-      for (const written of spellings) {
-        // #4737: judged as written, then with split and built names read out (only when that changes something)
+      // #4776, #4803, then #4737: judged as written, then with split and built names read out (only when that changes
+      // something), #4777: and each again without the comments that hold a quote
+      const spellings = (r) => unredirected(r).flatMap((written) => {
         const shown = revealed(written);
-        // #4777: and each again without the comments that hold a quote
-        // #4846: and each substitution between double quotes as a command
-        for (const base of (shown === written ? [written] : [written, shown]).flatMap(withUncommented)) {
-          for (const [level, text] of withSubstitutions(base, shell).entries()) {
-            const danger = check(text);
-            if (danger) return block('dangerous', danger);
-            const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
-            if (branch) return block('dangerous', pushReason(branch));
-            // a PowerShell subexpression is mostly a value, so two filled words in one name no program
-            const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, value: level > 0 && shell === 'powershell' });
-            if (byRole) return block('role', byRole);
-          }
+        return (shown === written ? [written] : [written, shown]).flatMap(withUncommented);
+      });
+      const asWritten = readings(command);
+      // #4846: and each substitution between double quotes as a command
+      const inner = new Set(asWritten.flatMap(withUncommented).flatMap((r) => substitutions(r, shell)));
+      for (const [texts, within] of [[asWritten.flatMap(spellings), false], [[...inner].flatMap(spellings), true]]) {
+        for (const text of texts) {
+          const danger = check(text);
+          if (danger) return block('dangerous', danger);
+          const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
+          if (branch) return block('dangerous', pushReason(branch));
+          // a PowerShell subexpression is mostly a value, so two filled words in one name no program
+          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, value: within && shell === 'powershell' });
+          if (byRole) return block('role', byRole);
         }
       }
       if (readings(command).some(unplacedRedirect)) return block('input', UNPLACED);

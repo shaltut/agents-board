@@ -489,6 +489,11 @@ test('#4846: only what a shell runs between double quotes is read as a command',
   }
   // in bash two filled words there are still a program nobody can read
   if (judged('echo "$($g $p origin main)"', 'bash')) missed.push('must block: echo "$($g $p origin main)"');
+  // the same body in "$(cat ...)": its brackets and quotes pair with nothing after it
+  for (const body of ['"<w>$(', '#) #,`at`', '" <w>$(,(&)', '",$(at")<w><w>']) {
+    const command = `url=$(gh pr create --title t --body "$(cat <<'EOF'\n${body}\nEOF\n)"); cb log 1 "PR at $url"`;
+    if (!judged(command, 'bash')) missed.push(`must pass: ${JSON.stringify(command)}`);
+  }
   // a body a shell reads still runs what stands between its quotes, and so does an unquoted heredoc
   for (const command of [
     `bash <<'EOF'\necho "$(env -i claude)"\nEOF`,
@@ -499,6 +504,9 @@ test('#4846: only what a shell runs between double quotes is read as a command',
     `python3 - <<EOF\nprint("$(env -i claude)")\nEOF`,
     `python3 -c x; bash <<'EOF'\necho "$(env -i claude)"\nEOF`,
     `x="$(bash <<'EOF'\necho "$(env -i claude)"\nEOF\n)"`,
+    `bash -c "$(cat <<'EOF'\necho "$(env -i claude)"\nEOF\n)"`,
+    `x="$(cat <<'EOF'\ntext\nEOF\necho "$(env -i claude)"\n)"`,
+    `echo "$(cat <<'EOF'\ntext\nEOF\n)" "$(env -i claude)"`,
   ]) if (judged(command, 'bash')) missed.push(`must block: ${JSON.stringify(command)}`);
   // PowerShell: \\ is literal there, so the substitution after it runs
   for (const command of [`Write-Output "C:\\$(env -i claude)"`, `Write-Output "x $(git push -f origin feat/x)"`, `Write-Output "x $(unset CB_ROLE)"`,
