@@ -34,6 +34,7 @@ import { noticeForProject, noticeWake } from './notice-wake.ts';
 import { copyCount, readCopies, sortOrphans, sweepHeld, writeCopies, type HeldCopy } from './held-copy.ts';
 import { startedAs } from './started-as.ts';
 import { codeSha } from './release.ts';
+import { writeFault } from '../kit/fault-line.mjs';
 
 // the path this relay was started with: a release flip (cb update) changes what it points at (started-as.ts)
 const SELF = startedAs(process.argv[1], import.meta.filename);
@@ -147,7 +148,7 @@ const keepFresh = setInterval(touch, 2000); // from the start: setting up can ou
 // The files whose change restarts the relay (below); their content names its connections, cb-relay/<version>, so a
 // rollout is one query: select application_name, count(*) from pg_stat_activity group by 1
 const CODE = [SELF, join(HERE, 'bridge.ts'), join(HERE, '..', 'server', 'db.ts'),
-  join(HERE, 'agents', 'index.ts'), join(HERE, 'agents', 'claude.ts'), join(HERE, 'agents', 'opencode.ts'), join(HERE, 'agents', 'opencode2.ts'), join(HERE, 'relay-seat.ts'),
+  join(HERE, 'agents', 'index.ts'), join(HERE, 'agents', 'claude.ts'), join(HERE, 'agents', 'opencode.ts'), join(HERE, 'agents', 'opencode2.ts'), join(HERE, 'agents', 'pi.ts'), join(HERE, 'relay-seat.ts'),
   join(HERE, 'notice-hold.ts'), join(HERE, 'held-copy.ts'), // review 98 L4; #3221: HOLD_MS lives there; #4630
   join(HERE, 'board.ts'), join(HERE, '..', 'server', 'ops.ts'), join(HERE, '..', 'server', 'rpc.ts'), // #3222: every board call
   join(HERE, 'relay-board.ts'), join(HERE, 'transport.ts'), join(HERE, 'connect-retry.ts'), join(HERE, 'notice-wake.ts'),
@@ -249,7 +250,18 @@ async function effect<T>(run: () => Promise<T>): Promise<T> {
   try { return await p; } finally { effects.delete(p); }
 }
 const mark = (fn: string, args: Record<string, unknown>, db = board) => effect(() => call(fn, args, db));
-const deliver = (...args: Parameters<typeof adapter.deliver>) => effect(() => adapter.deliver(...args));
+const deliver = (...args: Parameters<typeof adapter.deliver>) => effect(async () => {
+  const started = Date.now();
+  const result = await adapter.deliver(...args);
+  if (!result?.unconfirmed) return;
+  // #5158: submission may already be in the input box. Acknowledge it once, keep serving later lines, and expose the
+  // missing activity confirmation without logging the body or herdr's output (either may contain private text).
+  log(`delivery unconfirmed for ${seat.herdrName ?? seat.actor ?? SEAT} (${result.unconfirmed}); submitted once, not resent; relay continues; inspect the pane`);
+  writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'DELIVERY_UNCONFIRMED',
+    msg: `agent delivery unconfirmed (${result.unconfirmed}); submitted once, not resent; relay continues`,
+    machine: M, pane: PANE, actor: seat.actor ?? null, agent: adapter.kind,
+    release: codeNow()?.slice(0, 10), ms: Date.now() - started, exit: 0 });
+});
 // #4942: an error nothing caught used to end the relay with no line anywhere (cli/relay-crash.ts). The held file needs
 // no write here: it follows what is held (saveCopies)
 watchCrashes({ log, leaving: async () => {
@@ -426,6 +438,7 @@ async function check() {
       lastSession = sid;
       const i = await mark('inbox_ping', { machine: M, pane: PANE, after_event: after, session: sid, n });
       requireSeat();
+      seat.actor = i.actor ?? undefined;
       heard = true;
       // 'project' in i: a board older than #3256 doesn't say it, so cb looks itself up
       if (gen === bindGen && i.actor && 'project' in i) vouch.read(n, { actor: i.actor, project: i.project, gen });
