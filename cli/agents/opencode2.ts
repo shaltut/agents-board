@@ -1,5 +1,5 @@
 // What a 2.x seat needs before anything is delivered to it, and the opencode2 adapter (#4817 slice 2). Pure: no database.
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { seatKey } from '../bridge.ts';
@@ -30,6 +30,29 @@ export function opencode2Home(env: NodeJS.ProcessEnv, win32 = process.platform =
 export function opencode2SeatConfigRoot(env: NodeJS.ProcessEnv, machine: string, pane: string, win32 = process.platform === 'win32'): string {
   const home = (win32 ? env.USERPROFILE : env.HOME) || homedir();
   return join(home, '.claude-board', 'opencode2-seats', seatKey(machine, pane));
+}
+
+const isFile = (p: string) => { try { return statSync(p).isFile(); } catch { return false; } };
+/** Repo-local instruction files (AGENTS.md preferred over CLAUDE.md per folder, from git root down to cwd) forwarded into
+ *  the per-seat opencode.json because OPENCODE_DISABLE_PROJECT_CONFIG=1 disables project config discovery (#4971). */
+export function opencode2RepoRules(cwd: string, hasFile: (p: string) => boolean = isFile, hasGit: (d: string) => boolean = (d) => existsSync(join(d, '.git'))): string[] {
+  const chain: string[] = [];
+  let cur = resolve(cwd), foundGit = false;
+  while (true) {
+    chain.push(cur);
+    if (hasGit(cur)) { foundGit = true; break; }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  const dirs = foundGit ? chain.reverse() : [resolve(cwd)];
+  const out: string[] = [];
+  for (const d of dirs) {
+    const agents = join(d, 'AGENTS.md'), claude = join(d, 'CLAUDE.md');
+    if (hasFile(agents)) out.push(agents);
+    else if (hasFile(claude)) out.push(claude);
+  }
+  return out;
 }
 
 /** How the check below reads the disk. null: not there. A throw: there, and it cannot be read. */

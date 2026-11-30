@@ -230,9 +230,11 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   through `cli/agents/opencode2-launch.ts` (reached via the `kit/seat/opencode2-bin/` PATH shim under `herdr --kind
   opencode`) with a private `opencode2 serve --stdio` server carrying the pane's `CB_ROLE` and `CB_AGENT`, never 2.x's
   shared background service. Both server and TUI run on a board-made per-seat `XDG_CONFIG_HOME` outside any repo
-  (`~/.claude-board/opencode2-seats/<seatKey>`, cleaned up on exit) holding only a minimal `opencode.json`, a copy of
-  `cb-guard-v2.js`, and (if present) the owner's `AGENTS.md`, so the owner's global plugins, TUI plugins and `cli.json`
-  never load in a seat. Before starting the server it refuses nested launches (`CB_OPENCODE2_ACTIVE`), checks that the
+  (`~/.claude-board/opencode2-seats/<seatKey>`, cleaned up on exit) holding only a minimal `opencode.json` (with
+  `instructions` forwarding the repo's `AGENTS.md`/`CLAUDE.md`), a copy of `cb-guard-v2.js`, and (if present) the
+  owner's `AGENTS.md`, with `OPENCODE_DISABLE_PROJECT_CONFIG=1` (#4971) so neither the owner's global config/plugins nor
+  plugins added after start in the seat, parent, or home folders ever load in a seat. Before starting the server it
+  refuses nested launches (`CB_OPENCODE2_ACTIVE`), checks that the
   `opencode2` version is in `OPENCODE2_ACCEPTED` (`2.2.0`), allow-lists `OPENCODE_*` env (`OPENCODE2_ENV_ALLOW`,
   dropping `OPENCODE_CLI_CONFIG_CONTENT`, `OPENCODE_CONFIG*` and passwords), and refuses any seat, parent, home,
   per-seat or machine config (`opencode.json[c]`, `cli.json[c]`, `tui.json[c]`) or plugin folder that names a plugin
@@ -244,9 +246,6 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   - **Same-user `/proc` visibility (accepted limit):** on Linux, another process running as the same OS user could read
     the server or TUI environment through `/proc/<pid>/environ` (same trust class as the `0600` endpoint file and
     Claude's token file; tool shells themselves do not inherit the password).
-  - **Hot-loaded plugins after start (#4971):** OpenCode 2.x watches its plugin folders after boot, so a plugin file
-    added later (for example by a checkout inside the seat folder) runs without being caught by the pre-start or
-    post-boot checks.
   - **Unlisted 2.x tools:** `shim-opencode.mjs` refuses tools it does not judge (`subagent`, `execute`, `webfetch`,
     `websearch`, `skill`) in a seat, so 2.x seats cannot use them.
 - **Pi** (`--agents pi`, #4964): `kit/guard/pi-extension.js` written to `<guard>/pi-extension.js` with the absolute node

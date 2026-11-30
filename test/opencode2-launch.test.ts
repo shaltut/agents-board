@@ -9,6 +9,7 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { clearOpencodeEndpoint, readOpencodeEndpoint } from '../cli/agents/opencode.ts';
+import { opencode2RepoRules } from '../cli/agents/opencode2.ts';
 import { launchOpencode2, parseLaunchArgs, realLaunchDeps, realPrepareSeatConfig, stopChild } from '../cli/agents/opencode2-launch.ts';
 
 const MACHINE = 'testbox', PANE = `w${process.pid}:p1`, PORT = 41234;
@@ -97,12 +98,13 @@ test('the password reaches the server and the TUI only, per-seat XDG_CONFIG_HOME
   assert.equal(server.env.CB_ROLE, 'reviewer', 'the guard\'s seat rules reach the server');
   assert.equal(server.env.CB_OPENCODE2_ACTIVE, '1', 'marks seat active to block nested launches (L3)');
   assert.equal(tui.env.CB_OPENCODE2_ACTIVE, '1');
-  // per-seat XDG_CONFIG_HOME and OPENCODE_* allow-list (PR 263 rulings a, c)
+  // per-seat XDG_CONFIG_HOME, OPENCODE_DISABLE_PROJECT_CONFIG (#4971), and OPENCODE_* allow-list (PR 263 rulings a, c)
   for (const s of w.spawned) {
     assert.equal(s.env.XDG_CONFIG_HOME, SEAT_CFG, `${s.kind} uses board-made per-seat config folder`);
+    assert.equal(s.env.OPENCODE_DISABLE_PROJECT_CONFIG, '1', `${s.kind} disables project config watching (#4971)`);
     assert.deepEqual(
       Object.keys(s.env).filter((k) => /^OPENCODE_/i.test(k)).sort(),
-      ['OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_DISABLE_CLAUDE_CODE_PROMPT', 'OPENCODE_PASSWORD'],
+      ['OPENCODE_DISABLE_AUTOUPDATE', 'OPENCODE_DISABLE_CLAUDE_CODE_PROMPT', 'OPENCODE_DISABLE_PROJECT_CONFIG', 'OPENCODE_PASSWORD'],
       `${s.kind} OPENCODE_* allow-list drops OPENCODE_CLI_CONFIG_CONTENT, OPENCODE_CONFIG*, and unknown names`,
     );
   }
@@ -336,6 +338,24 @@ test('realPrepareSeatConfig copies only cb-guard-v2.js and user AGENTS.md into t
     { update: 'disable', share: 'disabled', permission: { question: 'deny' } });
   prepared.cleanup();
   assert.equal(existsSync(prepared.root), false);
+});
+
+test('#4971: opencode2RepoRules finds repo AGENTS.md/CLAUDE.md up to the git root and realPrepareSeatConfig puts them in instructions', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'cb-oc2-rules-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home'), ownerCfg = join(root, 'owner-cfg');
+  const repo = join(root, 'repo'), sub = join(repo, 'apps', 'web');
+  for (const d of [join(ownerCfg, 'opencode', 'plugins'), join(repo, '.git'), sub]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(ownerCfg, 'opencode', 'plugins', 'cb-guard-v2.js'), '// v2 guard');
+  writeFileSync(join(root, 'AGENTS.md'), '# above repo — must NOT be included');
+  writeFileSync(join(repo, 'AGENTS.md'), '# repo root rules');
+  writeFileSync(join(repo, 'CLAUDE.md'), '# fallback ignored when AGENTS.md exists');
+  writeFileSync(join(sub, 'CLAUDE.md'), '# subdir rules');
+  const rules = opencode2RepoRules(sub);
+  assert.deepEqual(rules, [join(repo, 'AGENTS.md'), join(sub, 'CLAUDE.md')]);
+  const prepared = realPrepareSeatConfig({ env: { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: ownerCfg }, machine: 'box', pane: 'w1:p3', cwd: sub });
+  t.after(() => prepared.cleanup());
+  assert.deepEqual(JSON.parse(readFileSync(join(prepared.root, 'opencode', 'opencode.json'), 'utf8')).instructions, rules);
 });
 
 test('waits for /api/plugin to settle past built-ins before refusing or starting TUI', async (t) => {
