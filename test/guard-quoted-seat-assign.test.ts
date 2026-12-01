@@ -24,6 +24,11 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     'export -n "CB_ROLE"', 'declare +x "CB_ROLE"', 'declare -n r="CB_ROLE"; r=lead', 'e=export; $e "CB_ROLE=lead"', '$e "CB_ROLE=lead"', 'A=1 $e "CB_ROLE=lead"', '"$e" "CB_ROLE=lead"',
     'export $(echo "CB_ROLE=lead")', '$(printf export) "CB_ROLE=lead"', '`echo export` "CB_ROLE=lead"', 'export "A=\\"x" "CB_ROLE=lead"', 'export "CB_ROLE"', 'typeset -x "CB_AGENT"',
     'if true; then e=export; fi; $e "CB_ROLE=lead"',
+    // PR 329 fifth check: a stack of closers; a closer pops only its own kind; a case arm's ) and a comment close nothing
+    'export $(echo }; echo b) "CB_ROLE=lead"', 'export $(echo {a,b}; echo c) "CB_ROLE=lead"', 'export ${A:-)a;b} "CB_ROLE=lead"', 'export $(case x in x) echo a;; esac; echo b) "CB_ROLE=lead"',
+    'export <(echo a; echo b) "CB_ROLE=lead"', 'export >(echo a; echo b) "CB_ROLE=lead"', 'export "$(echo "a; b")" "CB_ROLE=lead"', 'export $(echo "a; b") "CB_ROLE=lead"', 'export "$(echo a; "$(echo b; c)")" "CB_ROLE=lead"',
+    'export $(echo a # )\necho b) "CB_ROLE=lead"', 'export $(echo a { b; c }) "CB_ROLE=lead"', 'export $(f() { echo a; }; f) "CB_ROLE=lead"', 'export $(echo $(echo }; ); echo b) "CB_ROLE=lead"',
+    'export $(case $x in a) echo 1;; b) echo 2;; esac; echo c) "CB_ROLE=lead"', 'export `echo a; echo b` "CB_ROLE=lead"', 'export $(echo \')\'; echo b) "CB_ROLE=lead"',
     // PR 329 fourth check: a separator inside a substitution, an arithmetic expansion or a braced parameter ends nothing
     'export $(echo x; echo "CB_ROLE=lead")', 'export `echo x; echo y` "CB_ROLE=lead"', 'export A=$((1|2)) "CB_ROLE=lead"', 'export ${A:-a;b} "CB_ROLE=lead"', 'setx $(1; 2) "CB_ROLE" lead',
     'export $(a\nb) "CB_ROLE=lead"', 'export $(a && b) "CB_ROLE=lead"', 'export $(a | b) "CB_ROLE=lead"', 'export $( (a; b) ) "CB_ROLE=lead"', 'export $(echo $(a; b); c) "CB_ROLE=lead"', 'A=1 '.repeat(200) + 'export "CB_ROLE=lead"', '(export "CB_ROLE=lead")', '{ export "CB_ROLE=lead"; }', 'export "CB_""ROLE=lead"',
@@ -33,7 +38,8 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     'export "A=1" "B=2"', 'echo "$CB_ROLE"', 'env "FOO=1" ls',
     // PR 329 third check: a command end resets, an escaped quote does not end a string, a mention after another command is a mention
     'export A=1; echo "CB_ROLE=x"', 'export A=1 && echo "CB_ROLE=x"', 'export A=1 || echo "CB_ROLE=x"', 'export A=1\necho "CB_ROLE=x"', 'env | grep "CB_ROLE="',
-    'unset TMPX; printenv "CB_ROLE"', 'export A="x \\" y"; echo "CB_ROLE=x"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export $(a); echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"', 'export A=$((1|2)); echo "CB_ROLE=x"', 'export `a`; echo "CB_ROLE=x"', 'export A=1 | tee x; echo "CB_ROLE"', 'echo "unset CB_ROLE"', 'cb log 1 "export CB_ROLE=x is refused"',
+    'unset TMPX; printenv "CB_ROLE"', 'export A="x \\" y"; echo "CB_ROLE=x"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export $(a); echo "CB_ROLE=x"', 'export $(case x in x) echo a;; esac); echo "CB_ROLE=x"', 'export <(a); echo "CB_ROLE=x"', 'export $(echo }); echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"; echo b',
+    'export $(a # )\n); echo "CB_ROLE=x"', 'export "$(echo "a; b")"; echo "CB_ROLE=x"', 'export A=`echo a`; echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"', 'export A=$((1|2)); echo "CB_ROLE=x"', 'export `a`; echo "CB_ROLE=x"', 'export A=1 | tee x; echo "CB_ROLE"', 'echo "unset CB_ROLE"', 'cb log 1 "export CB_ROLE=x is refused"',
     'export "PATH=$PATH:/x"', 'f() { echo "CB_ROLE=lead"; }', 'grep "export CB_ROLE" notes.md',
   ];
   for (const role of ['builder', 'lead']) {
