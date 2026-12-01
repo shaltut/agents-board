@@ -54,3 +54,18 @@ test('#5131: long runs of launcher words are judged in linear time', () => {
   }
   assert.deepEqual(slow, []);
 });
+
+// PR 360 review: env long options by any prefix, a glued -c string written with quotes or a backslash around it, a shell cluster holding c
+test('#5131 review: env abbreviations, quoted or escaped glued strings and a -c inside a cluster are read for the role rules', () => {
+  const BS = String.fromCharCode(92);
+  run([
+    'env --c x -i claude', 'env --ch x -i claude', 'env --chd x -i claude', 'env --chdi=x -i claude', 'env --ignore-e claude', 'env --ignore-envi claude',
+    "env --sp 'env -i claude'", "env --s 'env -i claude'", "env --split 'env -i claude'", 'env --sp=\'env -i claude\'', 'env --u CB_ROLE claude', 'env --un CB_ROLE claude', 'env --unse=CB_ROLE claude',
+    "script '-qcgit push origin main' x", "script -q'c''git push origin main' x", 'script -qcgit' + BS + ' push' + BS + ' origin' + BS + ' main x', "script '--command=git push origin main' x",
+    "script '-qcenv -i claude' x", "script -q'c'" + '"env -i claude"' + ' x', "flock x '-cgit push origin main' y",
+    "bash -cv 'git push origin main'", "bash -c'v' 'git push origin main'", "sh -c'e' 'git push origin main'", "bash -ce 'git push origin main'", "zsh -cv 'env -i claude'", "bash -lc 'git push origin main'",
+  ], [
+    'env --c x ls', 'env --chd x FOO=1 ls', 'env --ignore-x ls', "env --sp 'ls -l'", 'env --u FOO ls',
+    "script '-qcls' x", "script -q'c''ls' x", 'script -qcls' + BS + ' -l x', "script '--command=ls' x", "bash -cv 'ls'", "bash -c'v' 'git status'", "sh -ce 'echo hi'",
+  ]);
+});

@@ -817,6 +817,10 @@ const SCRIPT_NAMERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'npx', 'pnpx', 'bun
 // script takes any prefix of --command (getopt), so each one is the option
 const STRING_FLAG = /^(?:-[a-z]*c|--c(?:o|om|omm|omma|omman|ommand)?)$/;
 const ATTACHED_STRING = /^(?:--c(?:o|om|omm|omma|omman|ommand)?=|-[a-z]*c(?=["']))/; // the option's string written on to it
+// #5131: the same on the word with its quotes and backslashes taken out (script '-qcgit push x', -q'c''git push', -qcgit\ push,
+// '--command=git push'): the first c of the cluster is the option, the rest is the string
+const ATTACHED_UNQUOTED = /^(?:--c(?:o|om|omm|omma|omman|ommand)?=|-[a-z]*?c(?=[\s\S]))/;
+const gluedLength = (raw, word) => (ATTACHED_STRING.exec(raw) ?? ATTACHED_UNQUOTED.exec(word))?.[0].length ?? 0;
 // the same option as a word the shell has unquoted, with what is written on to it; and watch's options that take a value
 const STRING_OPTION = /^(?:-[A-Za-bd-z]*c|--c(?:o|om|omm|omma|omman|ommand)?(?:=|$))([\s\S]*)$/;
 const WATCH_OPT_ARG = /^(?:-[A-Za-z]*[nqs]|--interval|--equexit|--shotsdir)$/;
@@ -842,10 +846,10 @@ function runnerArg(raw, w, name, piped) {
     const flag = (w[i - 1] ?? '').toLowerCase();
     const before = seen[Math.max(0, i - 1)]; // the words before the flag
     // 'code' (#4844): a shell's own command string, which runs for certain
-    if (/^-(?:[a-z]*c|co|com|comm|comma|comman|command)$/.test(flag) && before.shellC) return 'code';
+    if (/^-(?:[a-z]*c[a-z]*|co|com|comm|comma|comman|command)$/.test(flag) && before.shellC) return 'code'; // #5131: -cv, -ce too
     if (/^\/\/?[ck]$/.test(flag) && before.cmd) return 'code';
     // 'shell' (#5116): a string handed to a shell that no walk of the whole command reads
-    if ((STRING_FLAG.test(flag) && before.string) || (seen[i].string && ATTACHED_STRING.test(raw[i])) || seen[i].watch) return 'shell';
+    if ((STRING_FLAG.test(flag) && before.string) || (seen[i].string && gluedLength(raw[i], w[i]) > 0) || seen[i].watch) return 'shell';
     if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return true; // " $ " is a backtick substitution (scanCommands)
     if (/^["']!/.test(raw[i]) && seen[i].herdr) return true;
     return seen[i].rest;
@@ -914,9 +918,9 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     }
     const isCommand = quoted(raw, w, name, piped[k]);
     for (let i = 0; i < w.length; i++) {
-      if (/["']/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i)) {
+      if (/["'\\]/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i)) {
         // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
-        const inner = scanCommands(w[i].slice(ATTACHED_STRING.exec(raw[i])?.[0].length ?? 0), names, fn, quoted, isHit, true);
+        const inner = scanCommands(w[i].slice(gluedLength(raw[i], w[i])), names, fn, quoted, isHit, true);
         if (inner) return inner;
       }
     }
@@ -2945,8 +2949,8 @@ function envChangesSeat(seg) {
       const x = w[j];
       if (/^-[0v]*i[0iv]*S/.test(x)) return true; // env -iS: cleared, in the same word as the split
       let split = null;
-      if (x === '-S' || x === '--split-string') split = w[++j] ?? '';
-      else if (x.startsWith('--split-string=')) split = x.slice(15);
+      if (x === '-S' || ENV_SPLIT_WORD.test(x)) split = w[++j] ?? '';
+      else if (ENV_SPLIT_EQ.test(x)) split = x.slice(x.indexOf('=') + 1);
       else if (/^-[a-zA-Z0-9]*S/.test(x)) split = x.slice(x.indexOf('S') + 1) || (w[++j] ?? '');
       if (split !== null) {
         if (++splits > 64) return true; // more than any real command: blocked, so the walk from each env stays short
@@ -2955,10 +2959,10 @@ function envChangesSeat(seg) {
         w.splice(j + 1, 0, ...more);
         continue;
       }
-      if (x === '-' || x === '--ignore-environment' || /^-[a-zA-Z0-9]*i/.test(x)) return true;
+      if (x === '-' || ENV_LONG_IGNORE.test(x) || /^-[a-zA-Z0-9]*i/.test(x)) return true;
       if (/^[A-Za-z_]\w*\+?=/.test(x) && SEAT_VAR.test(x.slice(0, x.search(/\+?=/)))) return true;
       let name = null;
-      if (/^--unset(?:=|$)/.test(x)) name = x.length > 7 ? x.slice(8) : w[++j] ?? '';
+      if (ENV_UNSET_EQ.test(x)) name = x.includes('=') ? x.slice(x.indexOf('=') + 1) : w[++j] ?? '';
       else if (/^-[a-zA-Z0-9]*u/.test(x)) name = x.slice(x.indexOf('u') + 1) || (w[++j] ?? '');
       if (name !== null) {
         if (name.endsWith('\x60')) name = name.slice(0, -1); // the backtick that closes the substitution
@@ -2966,7 +2970,7 @@ function envChangesSeat(seg) {
         continue;
       }
       // -C and --chdir take the folder as their value: it is not the command that ends the options
-      if (/^(?:--chdir|-[0v]*C)$/.test(x)) {
+      if (ENV_CHDIR_WORD.test(x) || /^-[0v]*C$/.test(x)) {
         j++;
         continue;
       }
@@ -3281,8 +3285,15 @@ function freshLaunch(name, a, hosts, role, vars) {
 const TIMEOUT_OPT_ARG = /^(?:-[fpv]*[sk]|--signal|--kill-after)$/;
 // for xargs alone: elsewhere the second letter can be the first one's value (stdbuf -oL)
 const XARGS_OPT_ARG = /^-[0oprtx]*[adEIJLnPs]$/;
-const ENV_SPLIT = /^(?:-[0iv]*S|--split-string(?:=|$))/;
-const ENV_OPT_ARG = /^(?:-[0iv]*[uC]|--unset|--chdir)$/;
+// #5131: env takes each long option by any prefix that is not another option's: --c, --ch ... --chdir; --s ... --split-string;
+// --u ... --unset; --ignore-e ... --ignore-environment
+const prefixes = (full, min) => Array.from({ length: full.length - min + 1 }, (_, k) => full.slice(0, min + k)).join('|');
+const ENV_LONG_SPLIT = prefixes('--split-string', 3), ENV_LONG_UNSET = prefixes('--unset', 3), ENV_LONG_CHDIR = prefixes('--chdir', 3);
+const ENV_LONG_IGNORE = new RegExp('^(?:' + prefixes('--ignore-environment', 10) + ')$');
+const ENV_SPLIT_WORD = new RegExp('^(?:' + ENV_LONG_SPLIT + ')$'), ENV_SPLIT_EQ = new RegExp('^(?:' + ENV_LONG_SPLIT + ')=');
+const ENV_UNSET_EQ = new RegExp('^(?:' + ENV_LONG_UNSET + ')(?:=|$)'), ENV_CHDIR_WORD = new RegExp('^(?:' + ENV_LONG_CHDIR + ')$');
+const ENV_SPLIT = new RegExp('^(?:-[0iv]*S|(?:' + ENV_LONG_SPLIT + ')(?:=|$))');
+const ENV_OPT_ARG = new RegExp('^(?:-[0iv]*[uC]|' + ENV_LONG_UNSET + '|' + ENV_LONG_CHDIR + ')$');
 const FRESH_OPT_ARG = new Set(['-a', '--arg-file', '-d', '--delimiter', '--process-slot-var', '-I', '-J', '-L', '-n', '-P', '-s', '-E', '--eof', '--replace', '--max-args', '--max-procs', '--max-lines', '--max-chars']);
 const SHELL_COMMENT = /"(?:\\.|[^"\\])*"|'[^']*'|\\.|(?:^|[ \t])#[^\n]*/gm;
 // comments as spaces, so every later position still holds
@@ -3607,9 +3618,9 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
     let cmd = true;
     for (let i = 0; i < w.length; i++) {
       while (written < writes.length && writes[written].at <= segment.index + tokens[i].index) applyWrite(vars, writes[written++]);
-      const runs = /["']/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i);
+      const runs = /["'\\]/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i);
       if (runs) {
-        const why = follow(u[i].slice(ATTACHED_STRING.exec(w[i])?.[0].length ?? 0), runs);
+        const why = follow(u[i].slice(gluedLength(w[i], u[i])), runs);
         if (why) return why;
       }
       if (/^[({`]$/.test(w[i])) { cmd = true; continue; }
