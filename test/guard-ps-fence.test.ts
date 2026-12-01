@@ -280,6 +280,10 @@ test('the literal reading of an assigned value is not exponential', () => {
   const t0 = Date.now();
   for (const n of [30, 3000]) ask(`$x = ${'1,'.repeat(n)}1x`);
   ask('$x = ' + '1'.repeat(40) + 'x');
+  // the exact shape that took 12.8 s at d634705 (the fenced hint opens the fence reading; a digit run ending in a non-literal)
+  const shape = Date.now();
+  for (const n of [26, 30, 40]) ask('Get-Item .claude/settings.json; $x = ' + '1'.repeat(n) + 'x');
+  assert.ok(Date.now() - shape < 1000, `digit runs took ${Date.now() - shape} ms`);
   ask('$x = ' + "1 ".repeat(20000) + 'x');
   assert.ok(Date.now() - t0 < 3000, `took ${Date.now() - t0} ms`);
 });
