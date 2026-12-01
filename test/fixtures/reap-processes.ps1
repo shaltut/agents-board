@@ -1,7 +1,8 @@
 param([string]$Scenario, [string]$RecordsBase64, [string]$CommandBase64)
 $ErrorActionPreference = 'Stop'
 $RecordsJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RecordsBase64))
-$record = @($RecordsJson | ConvertFrom-Json)[0]
+$inputRecords = $RecordsJson | ConvertFrom-Json
+$record = $inputRecords[0]
 $born = ([datetime]'1970-01-01T00:00:00Z').AddMilliseconds([double]$record.at).AddSeconds(-5)
 if ($Scenario -eq 'reused') { $born = $born.AddSeconds(10) }
 $global:ReapFakeProcess = [pscustomobject]@{ Id = [int]$record.pid; ProcessName = 'node'; Handle = 42; StartTime = $born; HasExited = $false }
@@ -15,6 +16,11 @@ $global:ReapFakeProcesses = @{}
 $global:ReapFakeProcesses[$global:ReapFakeProcess.Id] = $global:ReapFakeProcess
 $global:ReapFakeRows = @([pscustomobject]@{ ProcessId = [int]$record.pid; ParentProcessId = 0;
   CreationDate = $born; CommandLine = "node -- $($record.mark)" })
+if ($Scenario -eq 'multiple') {
+  $other = [pscustomobject]@{ Id = [int]$inputRecords[1].pid; Handle = 42; StartTime = $born; HasExited = $true }
+  $other | Add-Member ScriptMethod Dispose {}
+  $global:ReapFakeProcesses[$other.Id] = $other
+}
 if ($Scenario -eq 'children') {
   # Only offset 1 is a child born after this parent and still the process CIM saw.
   foreach ($offset in 1..4) {
