@@ -1864,10 +1864,78 @@ export function secretPath(path, listing = false) {
 // (.$'\x65'nv, .en\v), judged beside the command as written, never instead of it. Only when the text has either mark
 const NAME_MARKS = /\\|\$'|["']/; // a quote pair splits a name too (.e"n"v, .'env')
 const QUOTE_PAIRS = /'([\w.-]{0,40})'|"([\w.-]{0,40})"/g;
-function spelledOut(command) {
-  if (!NAME_MARKS.test(command)) return null;
-  const plain = revealed(command).replace(QUOTE_PAIRS, (_all, a, b) => a ?? b).replace(/\\(?=\w)/g, '');
-  return plain === command ? null : plain;
+// A word as the shell reads it: $'...' decoded, quote pairs and a backslash before a letter or digit taken out. Only a word that
+// comes out plain (no blank, no quote left) stands in for the original; any other word is left as written
+function spelledWord(word, depth) {
+  // a whole quoted string with a blank in it may be a command a shell is handed (bash -c "cat .en\v"): read its own words
+  if (depth < 3 && /^"[^"]*(?:\\[\s\S][^"]*)*"$/.test(word) && /\s/.test(word)) {
+    const inner = spelledOut(word.slice(1, -1).replace(/\\([\\"$\x60])/g, '$1'), depth + 1);
+    return inner === null ? word : '"' + inner.replace(/(["\\$\x60])/g, '\\$1') + '"';
+  }
+  if (depth < 3 && /^'[^']*'$/.test(word) && /\s/.test(word)) {
+    const inner = spelledOut(word.slice(1, -1), depth + 1);
+    return inner === null || inner.includes("'") ? word : "'" + inner + "'";
+  }
+  const plain = revealed(word).replace(QUOTE_PAIRS, (_all, x, y) => x ?? y).replace(/\\(?=\w)/g, '');
+  return plain === word || /[\s'"]/.test(plain) ? word : plain;
+}
+const SPELL_BREAK = /[\s;&|()<>]/;
+// Word by word, with the quotes followed as the shell follows them (\" stays escaped in double quotes), and every here-document's
+// body left as it is: a body is data, not commands (PR 359 review). Linear: one pass
+function spelledOut(command, depth = 0) {
+  if (!NAME_MARKS.test(command) || command.length > 1024 * 1024) return null;
+  const n = command.length, pending = [];
+  let out = '', i = 0, from = -1, single = false, double = false;
+  const flush = (to) => {
+    if (from < 0) return;
+    out += spelledWord(command.slice(from, to), depth);
+    from = -1;
+  };
+  while (i < n) {
+    const c = command[i];
+    if (single) { if (c === "'") single = false; i++; continue; }
+    if (double) {
+      if (c === '\\') i += 2;
+      else { if (c === '"') double = false; i++; }
+      continue;
+    }
+    if (c === "'" || c === '"' || c === '\\' || (c === '$' && command[i + 1] === "'") || !SPELL_BREAK.test(c)) {
+      if (from < 0) from = i;
+      if (c === "'") single = true;
+      else if (c === '"') double = true;
+      else if (c === '\\') { i += 2; continue; }
+      else if (c === '$' && command[i + 1] === "'") {
+        i += 2;
+        while (i < n && command[i] !== "'") i += command[i] === '\\' ? 2 : 1;
+      }
+      i++;
+      continue;
+    }
+    flush(i);
+    out += c;
+    i++;
+    if (c === '<' && command[i] === '<' && command[i + 1] !== '<') {
+      const m = /^<[ \t]*-?[ \t]*(?:'([^'\n]{1,64})'|"([^"\n]{1,64})"|\\?([\w.-]{1,64}))/.exec(command.slice(i, i + 160));
+      if (m) {
+        pending.push(m[1] ?? m[2] ?? m[3]);
+        out += m[0]; // the delimiter keeps its quotes: they decide whether the body is data
+        i += m[0].length;
+      }
+    } else if (c === '\n' && pending.length) {
+      for (const delimiter of pending.splice(0)) {
+        while (i < n) {
+          let end = command.indexOf('\n', i);
+          if (end < 0) end = n;
+          const line = command.slice(i, end);
+          out += command.slice(i, Math.min(n, end + 1));
+          i = Math.min(n, end + 1);
+          if (line.trim() === delimiter || line === delimiter) break;
+        }
+      }
+    }
+  }
+  flush(n);
+  return out === command ? null : out;
 }
 function secretRead(raw, shell) {
   const spelled = spelledOut(raw);

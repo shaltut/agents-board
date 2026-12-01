@@ -3888,6 +3888,25 @@ test('#5209: . .env inside -c, dollar-quote pieces and a backslash in the name a
   }
 });
 
+// PR 359 review: real commands that the spelled-out reading must leave allowed: a quoted here-document body is data, and an
+// escaped quote stays escaped
+test('#5209: here-document bodies are data and an escaped quote keeps its place; look-alikes with a real read still refuse', () => {
+  const BS = '\\';
+  const q = (t: string) => t.split('QQ').join(BS + '"');
+  const allowed = [
+    "cat > n.md <<'EOF'\nrun: cat .env\nEOF", 'cat > n.md <<"EOF"\nrun: cat .env\nEOF', "cat > n.md <<'EOF'\nnote: cat .env is read by the shell\nEOF",
+    "cat > n.md <<-'EOF'\n\tcat .env\n\tEOF",
+    q('grep -n "QQscriptsQQ" package.json && node --env-file=.env.local app.js'), q('grep -n "QQtestQQ" package.json; ls .env.test'),
+  ];
+  const refused = [
+    "cat > n.md <<'EOF'\nx\nEOF\ncat .e'n'v", "cat <<'EOF' > n.md\nx\nEOF\ncat .e\"n\"v", "bash <<'EOF'\ncat .env\nEOF", 'cat .e"n"v <<EOF\nx\nEOF', 'bash -c "cat .e' + BS + '"n' + BS + '"v"',
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const command of allowed) assert.equal(evaluate({ tool: 'shell', command, role, shell: 'bash' }).allow, true, role + ': ' + command);
+    for (const command of refused) assert.equal(evaluate({ tool: 'shell', command, role, shell: 'bash' }).allow, false, role + ': ' + command);
+  }
+});
+
 test('#5209: long runs of backslashes, dollar-quote pieces and quote pairs are read in linear time', () => {
   const budget = machineBudget();
   const kb = (s: string, n = 200000) => s.repeat(Math.ceil(n / s.length));
