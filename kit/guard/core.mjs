@@ -4841,7 +4841,7 @@ const psKey = (n) => n.toLowerCase().replace(/^(?:global|script|local|private):/
 const ASSIGNED_VALUE = /((?:^|[;\n{(])[ \t]*\$[\w:]{1,60}(?:\[[^\]\n]*\])?[ \t]*\+?=[ \t]*)([^;\n]*)/g;
 // A value that runs something (a pipe, a call operator, a block, a writer or remover, a method call) is a command and stays; so does the
 // value of a variable that has a method called on it ($f.Delete())
-const PLAIN_VALUE = /^(?:(?:[ \t]*(?:'[^']*'|"[^"$`]*"|-?\d+(?:\.\d+)?|\$(?:true|false|null)|,|@\(|\)))+[ \t]*|[ \t(]*(?:join-path|get-item|gi|get-childitem|gci|ls|dir|resolve-path|rvpa|convert-path|cvpa|split-path|test-path)(?![\w-]).*)$/i;
+const PLAIN_VALUE = /^(?:(?:[ \t]*(?:'[^']*'|"[^"$`]*"|-?\d+(?:\.\d+)?|\$(?:true|false|null)|,|@\(|\)))+[ \t]*|[ \t(]*(?:join-path|get-item|gi|get-childitem|gci|ls|dir|resolve-path|rvpa|convert-path|cvpa|split-path|test-path|get-content|gc)(?![\w-])[^<>|&{}]*)$/i;
 const maskAssigned = (t) => {
   if (!t.includes('$')) return t;
   const called = new Set([...t.matchAll(/\$([\w:]{1,60})(?:\.\w+)+[ \t]*\(/g)].map((m) => m[1].toLowerCase()));
@@ -5072,6 +5072,11 @@ function dropQuotedBodies(text) {
     const rest = text.slice(bodyStart);
     const end = close.exec(rest);
     if (!end) continue;
+    // a body piped onward is commands: a | after the header on its line, or after the closing line (also after a } or a ) )
+    const afterHeader = m[0].slice(m[0].search(/["']\w{1,40}["']/) + m[2].length + 2);
+    const closeAt = bodyStart + end.index + end[0].length;
+    const afterClose = text.slice(closeAt, closeAt + 200);
+    if (afterHeader.includes('|') || /^[ \t]*[})]*[ \t]*\|/.test(afterClose) || /^\r?\n[ \t]*[})]+[ \t]*\|/.test(afterClose)) continue;
     out += text.slice(done, bodyStart);
     done = bodyStart + end.index;
     header.lastIndex = done;

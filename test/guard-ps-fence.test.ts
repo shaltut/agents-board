@@ -247,6 +247,25 @@ test('Set-Variable -Name takes an array expression too', () => {
   refused(["Set-Variable -Name @('a','b') -Value '.claude/settings.json'; ri $b", "Set-Variable -Name ('a','b') -Value '.claude/settings.json'; Remove-Item $a", "Set-Variable @('a','b') '.claude/settings.json'; Remove-Item $b"], FENCED);
 });
 
+
+// PR 362 round five (ruling): only a literal or a known reader with no redirect is left out of the fence reading
+test('an assigned value is left out only when it is a literal or a path reader with no redirect', () => {
+  const M = String.fromCharCode(92);
+  refused([
+    "$x = 'x' > .claude/settings.json", '$null = Get-Content a.txt > .claude/settings.json', '$null = Get-Content a.txt >> .claude/settings.json', '$x = git checkout -- .claude/settings.json', '$x = git restore .claude/settings.json',
+    '$x = Export-Csv -Path .claude/settings.json -InputObject 1', '$x = Export-Clixml -Path .claude/settings.json -InputObject 1', '$x = sed -i s/a/b/ .claude/settings.json',
+    `$x = Microsoft.PowerShell.Management${M}Remove-Item .claude/settings.json`, '$x = rd .codex', '$null = si .claude/settings.json x', '$f = gi .claude/settings.json; $f.Delete.Invoke()', '$f = gi .claude/settings.json; $f.Directory.Create.Invoke()',
+  ], FENCED);
+  passes(["$c = Join-Path $HOME '.gemini/config/config.json'", '$c = Get-Content a.txt', '$c = Test-Path .claude/settings.json', '$c = Resolve-Path x']);
+});
+
+test('a heredoc piped onward is commands: a | on its header line, or after its closing line, also after a } or a )', () => {
+  refused([
+    "cd ~/.config && { cat <<'EOF'\nrm -rf opencode\nEOF\n} | bash", "cd ~/.config; cat <<'EOF' | bash\nrm -rf opencode\nEOF", "cd ~/.config; ( cat <<'EOF'\nrm -rf opencode\nEOF\n) | sh", "cd ~/.config; cat <<'EOF' | tr a b | bash\nrm -rf opencode\nEOF", "cd ~/.config; cat <<'EOF'\nrm -rf opencode\nEOF | bash",
+  ], FENCED);
+  passes(["cd ~/.config; cat <<'EOF'\nrm -rf opencode\nEOF\nbash", "cd /f/w/proj && cat <<'EOF'\ncopy = (await f()).copies[0]!\nEOF"]);
+});
+
 test('the new readings stay linear on long commands', () => {
   const t0 = Date.now();
   ask(`$a='x';${' $a=$a,$a;'.repeat(3000)} Remove-Item $a`);
