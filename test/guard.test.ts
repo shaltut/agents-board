@@ -3840,6 +3840,33 @@ test('#4921: an inline script that passes the reader\'s limits and names a secre
   for (const command of plain) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, command.slice(0, 80));
 });
 
+// #5209: a secret file read by sourcing it inside a -c string, by a name built from $'\x..' pieces, or with a backslash in it
+test('#5209: . .env inside -c, dollar-quote pieces and a backslash in the name are secret reads; look-alikes stay allowed', () => {
+  const reads = [
+    'bash -c ". .env"', "sh -c '. .env'", 'bash -c ". deploy/.env"', 'zsh -c ". ./.env.local"', 'bash -lc ". .env"',
+    String.raw`cat .$'\x65'nv`, String.raw`cat .e$'\x6e'v`, String.raw`cat $'\x2e'env`, String.raw`cat deploy/.$'\x65'nv`, String.raw`cat .en$'\x76'`,
+    String.raw`cat .en\v`, String.raw`cat .\env`, String.raw`cat deploy/.en\v`, String.raw`cat .e\n\v`, String.raw`head -1 .en\v`,
+    String.raw`bash -c "cat .en\v"`, String.raw`cat id_\rsa`, String.raw`source .en\v`,
+  ];
+  const fine = [
+    'bash -c ". .env.example"', 'cat .env.example', String.raw`cat .en\v.example`, String.raw`cat .$'\x65'nv.example`, 'cat docs/ops/maintain.md',
+    'cat src/env.ts', 'bash -c ". ./scripts/setup.sh"', String.raw`cat .$'\x27'env`, String.raw`cat C:\w\app\README.md`, String.raw`ls C:\w\app\deploy`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const command of reads) assert.equal(evaluate({ tool: 'shell', command, role }).allow, false, `${role}: ${command}`);
+    for (const command of fine) assert.equal(evaluate({ tool: 'shell', command, role }).allow, true, `${role}: ${command}`);
+  }
+});
+
+test('#5209: long runs of backslashes, dollar-quote pieces and quote pairs are read in linear time', () => {
+  const budget = machineBudget();
+  const kb = (s: string, n = 200000) => s.repeat(Math.ceil(n / s.length));
+  for (const [name, command] of [['backslashes', 'cat ' + kb('\\a')], ['pieces', 'cat ' + kb("$'\\x65'")], ['pairs', 'cat ' + kb("'a'")], ['dots', 'bash -c "' + kb('. ') + '"'],
+    ['backslash words', kb('cat a\\b; ')]] as const) {
+    withinBudget(name, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
 // #4921 review: a held name checked against the whole statement once per cut read took 5 s at 800 KB
 test('#4921: many reads cut at the cap, with a held name, are read in linear time', () => {
   const budget = machineBudget();

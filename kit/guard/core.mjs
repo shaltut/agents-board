@@ -1606,7 +1606,7 @@ const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail
 // a reader word (not $type, not part of a path), a dot-source (. ./.env), or an input redirect (< .env, $(<.env))
 // #5120: .exe is part of the name, and a program path (/usr/bin/cat, C:\Git\usr\bin\cat.exe) may stand before it; the path
 // is taken only from the start of a word, in one pass, so a long word of slashes stays linear
-const SECRET_READER = new RegExp(String.raw`(?:(?<![\w.$\\/-])|(?<=^|[\s;&|("'\x60])[^\s;&|"'()\x60]*[\\/])(?:${SECRET_READERS.join('|')})(?:\.(?:exe|com))?(?![\w.\\/-])|(?:^|[\s;&|(])\.(?=[ \t])|(?<![<\d])<(?![<(])`, 'i');
+const SECRET_READER = new RegExp(String.raw`(?:(?<![\w.$\\/-])|(?<=^|[\s;&|("'\x60])[^\s;&|"'()\x60]*[\\/])(?:${SECRET_READERS.join('|')})(?:\.(?:exe|com))?(?![\w.\\/-])|(?:^|[\s;&|("'])\.(?=[ \t])|(?<![<\d])<(?![<(])`, 'i');
 const TEMPLATE_COPY = /^\s*(?:cp|copy|copy-item|cpi)\s+(?:-\S+\s+)*["']?[^\s"']+\.(?:example|sample|template|dist)["']?\s+["']?[^\s"']+["']?\s*$/i;
 const EXCLUDE = /--exclude(?:-dir)?=\S*/gi;
 const dequote = (t) => t.replace(/""|''/g, '');
@@ -1852,8 +1852,19 @@ export function secretPath(path, listing = false) {
 // text is judged too. #4589: the joined text is judged as well as the raw lines (rawAndJoined, as for the fence, #4587):
 // cat \<newline>.env split the reader from the name, and .e\<newline>nv hid the name from the cheap test.
 // (called through, not built here: rawAndJoined is defined further down)
+// #5209: the name as a shell reads it: $'\x65' pieces decoded, quote pairs and a backslash before a character taken out
+// (.$'\x65'nv, .en\v), judged beside the command as written, never instead of it. Only when the text has either mark
+const NAME_MARKS = /\\|\$'/;
+const QUOTE_PAIRS = /'([\w.-]{0,40})'|"([\w.-]{0,40})"/g;
+function spelledOut(command) {
+  if (!NAME_MARKS.test(command)) return null;
+  const plain = revealed(command).replace(QUOTE_PAIRS, (_all, a, b) => a ?? b).replace(/\\(?=[^\s\\])/g, '');
+  return plain === command ? null : plain;
+}
 function secretRead(raw, shell) {
+  const spelled = spelledOut(raw);
   return rawAndJoined(workerKeyOne)(raw) ?? rawAndJoined(piFolderOne)(raw) ?? rawAndJoined((c) => secretReadOne(c, shell))(raw)
+    ?? (spelled === null ? null : rawAndJoined((c) => secretReadOne(c, shell))(spelled))
     ?? rawAndJoined(claudeListedOne)(raw) ?? rawAndJoined(codeSecretOne)(raw);
 }
 // #3222 S6, with the same message stripping; both cuts, never one instead of the other
