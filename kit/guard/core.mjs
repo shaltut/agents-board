@@ -5665,6 +5665,32 @@ export function sparePatterns(command, shell) {
   for (const [a, b] of spans) { out += command.slice(at, a) + 'P'; at = b; }
   return out + command.slice(at);
 }
+// #4880 (PR 198 review, #4865): PowerShell's pipeline item ($_ and $PSItem) used as code runs what the item holds: its Invoke methods
+// ($_.Invoke(), $_.Script.Invoke($a), $_.GetNewClosure().Invoke()), dot-sourcing or calling it (. $_, & ($_.Name)), iex and
+// Invoke-Expression on it, a script block made from it ([scriptblock]::Create($_)), Invoke-Command / icm on it. A filter that only
+// reads the item (a property, a comparison, a pipe, a string) is text and stays allowed. Each test is bounded to the statement and to a
+// fixed number of characters, one pass: linear
+const PS_ITEM_CODE = [
+  // an Invoke method anywhere on the item or on what a property of it holds
+  /\$(?:_|psitem)(?:\.[a-z_]\w*(?:\([^()]{0,80}\))?){0,6}\.invoke\w*[ \t]*\(/i,
+  // (the item in parentheses, then the method)
+  /\(\$(?:_|psitem)(?:\.[a-z_]\w*){0,6}\)[ \t]*\.invoke\w*[ \t]*\(/i,
+  // the call and dot operators at a command start (a statement start, a block's {, a ( or a pipe), then the item or a group holding it
+  /(?:^|[;|{(\n]|&&|\|\|)[ \t]*[.&][ \t]*\(?[ \t]*\$(?:_|psitem)(?![\w:])/i,
+  // iex and Invoke-Expression, with the item anywhere in the rest of the statement
+  /(?<![\w.$-])(?:iex|invoke-expression)(?![\w-])[^;|\n]{0,300}?\$(?:_|psitem)(?![\w:])/i,
+  // a script block made from the item
+  /\[scriptblock\]::create[ \t]*\([^)]{0,200}?\$(?:_|psitem)(?![\w:])/i,
+  // Invoke-Command and icm handed the item
+  /(?<![\w.$-])(?:invoke-command|icm)(?![\w-])(?:[ \t]+-(?:scriptblock|script)\b)?[ \t]+\(?[ \t]*\$(?:_|psitem)(?![\w:])/i,
+  /\.getnewclosure[ \t]*\([ \t]*\)[ \t]*\.invoke/i,
+];
+const PS_ITEM_REASON = "the pipeline item ($_) used as code ($_.Invoke(), . $_, & $_, iex $_, [scriptblock]::Create($_), Invoke-Command): it runs what the item holds, which no rule reads. Read the item as a value (a property, a comparison, a pipe) or name the command";
+const psItemCode = (text) => {
+  if (!text.includes('$')) return null;
+  const lower = text;
+  return PS_ITEM_CODE.some((re) => re.test(lower)) ? PS_ITEM_REASON : null;
+};
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
@@ -5672,6 +5698,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
   const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(spared, hostList, role, deployHost);
   if (seatVars) return seatVars;
+  const itemCode = psItemCode(String(command ?? '')); // #4880
+  if (itemCode) return itemCode;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
     let bytes = 0;

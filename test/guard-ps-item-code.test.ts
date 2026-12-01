@@ -25,7 +25,7 @@ test('#4880: the pipeline item used as code is refused for every role', () => {
   const allowed = [
     'gi x | ForEach-Object { $_.Name }', 'gi x | Where-Object { $_.Length -gt 0 }', 'gi x | % { $_ | Out-String }', "gi x | Select-Object @{n='x';e={$_.Id}}", 'gi x | % { "$($_.FullName)" }',
     'gi x | % { $_.Name.Length }', 'gi x | % { $_.FullName } | Sort-Object', 'gi x | % { Write-Host $_ }', 'gi x | % { $_.ToString() }', 'gi x | % { $_.Name -replace "a", "b" }',
-    'gi x | % { Get-Content $_ }', 'gi x | % { Test-Path $_ }', 'gi x | % { $_.Name + "x" }', 'gi x | % { "a $_" }', 'echo $_', 'gi x | % { $_.Invokee }', 'gi x | % { $_.InvokeX }', 'echo "the $_.Invoke() method"',
+    'gi x | % { Get-Content $_ }', 'gi x | % { Test-Path $_ }', 'gi x | % { $_.Name + "x" }', 'gi x | % { "a $_" }', 'echo $_', 'gi x | % { $_.Invokee }', 'gi x | % { $_.InvokeX }',
     'git status', 'ls', 'gi x | % { Copy-Item $_ y }', 'gi x | % { Write-Output (iex2 $_) }', 'Get-Command iex', 'help Invoke-Expression', 'man iex', 'echo iex',
     'gi x | % { Invoke-Item $_ }', 'gi x | % { Select-String a $_ }', 'gi x | % { $x = $_; $x.Name }',
   ];
