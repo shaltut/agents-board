@@ -1207,9 +1207,8 @@ Codex, agy and OpenCode seat's pane also gets `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR
 and a pager only prints.
 Claude's Bash has no stdin, so it does not get this rule. Codex's `update_plan` is
 allowed and `view_image` is a read with the secret-file rule; the sub-agent tools (`collaborationspawn_agent` and its eight
-siblings, #5143) stay blocked in a seat, with a line that names the card, until a live check shows a sub-agent's own tools
-reach the hook with the seat's role. `CB_CODEX_SUBAGENTS=1` in the seat's environment lets them through (for that check; the
-board never sets it).
+siblings, #5143) stay blocked in a seat, by name, with a line that names the card, until a live check shows a sub-agent's own tools
+reach the hook with the seat's role (there is no switch).
 
 ## Pi seats in use (#4964)
 
