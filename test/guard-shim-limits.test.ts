@@ -95,10 +95,10 @@ for (const s of SHIMS) {
   });
 }
 
-test('the bound can be made shorter by CB_GUARD_BOUND_MS but never longer than 5 s', (t) => {
+test('the bound can be made shorter by CB_GUARD_BOUND_MS but never longer than 8 s', (t) => {
   const s = SHIMS[0]!;
   const r = run(folder(t, s.file), s, { CB_SYN: 'loop', CB_GUARD_BOUND_MS: '600000' });
-  assert.match(JSON.stringify(answer(r)), /did not answer within 5000 ms/);
+  assert.match(JSON.stringify(answer(r)), /did not answer within 8000 ms/);
   assert.ok(r.ms < 15_000, `took ${r.ms} ms`);
 });
 

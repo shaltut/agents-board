@@ -6273,7 +6273,7 @@ export function evaluate(req) {
 // Set, one huge split) and abort the whole process. The child gets this process's real environment (a copy made here
 // would be case-sensitive on Windows: cb_role is CB_ROLE there). `file` is the shim's path; makeBlock(reason) shapes the
 // block in the shim's own CLI format. CB_GUARD_BOUND_MS may only make the bound shorter.
-const GUARD_BOUND_MS = 5000;
+const GUARD_BOUND_MS = 8000;
 export async function runGuarded(file, raw, makeBlock, env = process.env) {
   const { spawn } = await import('node:child_process');
   const asked = Number(env.CB_GUARD_BOUND_MS);
