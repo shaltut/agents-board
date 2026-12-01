@@ -2041,10 +2041,30 @@ function withinBudget(name: string, run: (again: number) => unknown, base: numbe
 const GROWTH_BOUND = 5, GROWTH_CEILING = 1.5;
 const textLength = new WeakMap<object, number>();
 const sized = <T extends (again: number) => unknown>(run: T, command: string): T => (textLength.set(run, command.length), run);
-function grownLike(full: (again: number) => unknown, quarter: (again: number) => unknown) {
-  const a = bestRun(full, 1, cpuNow, () => 0), b = bestRun(quarter, 1, cpuNow, () => 0);
+// The CPU clock moves in steps (15.6 ms on Windows). A reading of a few steps is mostly rounding, so a pair whose smaller run is
+// under MIN_STEPS steps is not measurable and is never excused: the ratio of two such readings ranged from 3.0 to 6.0 for the same
+// linear work. The step is measured, not assumed: spin until the clock moves, then time the next move.
+const MIN_STEPS = 20;
+const steps = new Map<() => number, number>();
+function clockStep(now: () => number) {
+  let step = steps.get(now);
+  if (step === undefined) {
+    let a = now();
+    while (now() === a) { /* spin to the start of a step */ }
+    a = now();
+    let b = now();
+    while ((b = now()) === a) { /* and through the next one */ }
+    step = b - a;
+    steps.set(now, step);
+  }
+  return step;
+}
+function grownLike(full: (again: number) => unknown, quarter: (again: number) => unknown, now = cpuNow) {
+  const a = bestRun(full, 1, now, () => 0), b = bestRun(quarter, 1, now, () => 0);
   const ratio = a.ms / Math.max(b.ms, 1), big = textLength.get(full), small = textLength.get(quarter);
-  return { big: a.ms, small: b.ms, ratio, fine: ratio < GROWTH_BOUND && big !== undefined && small !== undefined && small * 3 <= big };
+  const measurable = b.ms >= MIN_STEPS * clockStep(now);
+  const shrunk = big !== undefined && small !== undefined && small * 3 <= big; // read off the registered text, not the clock
+  return { big: a.ms, small: b.ms, ratio, measurable, shrunk, fine: measurable && shrunk && ratio < GROWTH_BOUND };
 }
 // the verdict for a row over its budget, as a pure function of what was measured (the proof rows feed it the mutations)
 const excused = (g: { ms: number; fine: boolean }, budget: number) => g.fine && g.ms <= GROWTH_CEILING * budget;
@@ -2054,6 +2074,7 @@ function withinBudgetOrGrowth(name: string, run: (again: number) => unknown, qua
   if (ms >= base) console.log(`over this machine's own budget: ${said}`);
   if (ms < budget) return;
   const g = quarter ? grownLike(run, quarter) : null;
+  if (g && !g.measurable) console.log(`over budget and not measurable by growth: ${name}: the quarter-size run took ${Math.round(g.small)} ms, under ${MIN_STEPS} steps of the CPU clock`);
   console.log(`over budget, judged by growth: ${name}: ${g ? `${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size (ratio ${g.ratio.toFixed(1)}; ceiling ${Math.round(GROWTH_CEILING * budget)} ms)` : 'no smaller form'}`);
   assert.ok(g && excused({ ms, fine: g.fine }, budget), `${said}; and it is not excused by growth${g ? ` (${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size, ratio ${g.ratio.toFixed(1)}; excused only up to ${Math.round(GROWTH_CEILING * budget)} ms and under a ratio of ${GROWTH_BOUND})` : ''}`);
 }
@@ -2094,15 +2115,27 @@ test('#5227: the timing rows count CPU time: a wait passes, quadratic work fails
 
 test('#5227: the growth check passes linear work and fails quadratic work, and a case that does not shrink gets no pass', () => {
   const quadratic = (n: number) => () => { let x = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) x += (i ^ j) & 1; return x; };
-  const linear = (n: number) => () => { let x = 0; for (let i = 0; i < n * 40000; i++) x += (i ^ n) & 1; return x; };
+  // the smaller linear run is 450 ms, 29 steps of a 15.6 ms CPU clock (MIN_STEPS is 20); the quadratic pair is timed on the wall
+  // clock instead, where a 16-fold ratio has room for load (3000 is 5 ms of CPU: a step or less, so not measurable on that clock)
+  const linear = (n: number) => () => { let x = 0; for (let i = 0; i < n * 400000; i++) x += (i ^ n) & 1; return x; };
+  const wall = () => performance.now();
   const text = (fn: () => number, n: number) => sized(fn, 'x'.repeat(n)); // the text the case stands for, by length
-  assert.equal(grownLike(text(quadratic(8000), 8000), text(quadratic(2000), 2000)).fine, false, 'quadratic growth must fail');
-  // the positive proof may be retried (a busy machine can inflate one reading: job 18590); the negative ones above and below never are
-  let linearPasses = false;
-  for (let attempt = 0; attempt < 4 && !linearPasses; attempt++) linearPasses = grownLike(text(linear(8000), 8000), text(linear(2000), 2000)).fine;
-  assert.equal(linearPasses, true, 'linear growth must pass');
-  assert.equal(grownLike(text(linear(4000), 4000), text(linear(4000), 4000)).fine, false, 'a case of fixed size is not judged by growth');
-  assert.equal(grownLike(linear(8000), linear(2000)).fine, false, 'a case that did not register its text is not judged by growth');
+  const bad = grownLike(text(quadratic(12000), 12000), text(quadratic(3000), 3000), wall);
+  assert.ok(bad.ratio > GROWTH_BOUND && !bad.fine, `quadratic growth must fail (ratio ${bad.ratio.toFixed(1)})`);
+  const good = grownLike(text(linear(8000), 8000), text(linear(2000), 2000));
+  assert.ok(good.measurable, `the smaller linear run took ${Math.round(good.small)} ms: under ${MIN_STEPS} steps of the CPU clock, so the proof is not measurable here`);
+  assert.ok(good.fine, `linear growth must pass (ratio ${good.ratio.toFixed(1)})`);
+  // the length rule, on cheap work (it is read off the registered text, so the clock does not matter)
+  const cheap = (n: number) => () => n;
+  const fixed = grownLike(text(cheap(1), 4000), text(cheap(1), 4000));
+  assert.equal(fixed.shrunk, false, 'a case of fixed size is not judged by growth');
+  assert.equal(fixed.fine, false);
+  const unregistered = grownLike(cheap(1), cheap(2));
+  assert.equal(unregistered.shrunk, false, 'a case that did not register its text is not judged by growth');
+  assert.equal(unregistered.fine, false);
+  assert.equal(grownLike(text(cheap(1), 4000), text(cheap(1), 1000)).shrunk, true);
+  // a pair under MIN_STEPS steps is unmeasurable, even when its ratio reads linear
+  assert.equal(grownLike(text(linear(80), 80), text(linear(20), 20)).measurable, false, 'a few steps of the CPU clock is no measurement');
 });
 
 // #5227 review: the two mutations a reviewer ran against the first growth judge, as the numbers they measured
@@ -2123,7 +2156,7 @@ test('#5227: growth excuses a little, never a real slowdown: a quadratic scan an
   // and the measured ratio is read from the proof helpers: quadratic work does not pass the real function either
   const n = 6000, quad = sized(() => { let x = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) x += (i ^ j) & 1; return x; }, 'x'.repeat(n));
   const q = sized(() => { let x = 0; const m = n / 4; for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) x += (i ^ j) & 1; return x; }, 'x'.repeat(n / 4));
-  assert.equal(grownLike(quad, q).fine, false);
+  assert.equal(grownLike(quad, q, () => performance.now()).fine, false);
 });
 
 test('#4832: a busy machine gets more time, read from the load beside the run; a real slowdown still fails', () => {
