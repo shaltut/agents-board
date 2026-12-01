@@ -37,6 +37,7 @@ import { codeSha } from './release.ts';
 import { writeFault } from '../kit/fault-line.mjs';
 import { readReceipt, writeReceipt, RECEIPT_RETRY_MS, type DeliveryReceipt, type ReceiptMark } from './relay-receipt.ts';
 import { isNetworkError } from './survive.ts';
+import { relayLoadGate } from './relay-reload.ts';
 
 // the path this relay was started with: a release flip (cb update) changes what it points at (started-as.ts)
 const SELF = startedAs(process.argv[1], import.meta.filename);
@@ -155,7 +156,7 @@ const CODE = [SELF, join(HERE, 'bridge.ts'), join(HERE, '..', 'server', 'db.ts')
   join(HERE, 'notice-hold.ts'), join(HERE, 'held-copy.ts'), // review 98 L4; #3221: HOLD_MS lives there; #4630
   join(HERE, 'board.ts'), join(HERE, '..', 'server', 'ops.ts'), join(HERE, '..', 'server', 'rpc.ts'), // #3222: every board call
   join(HERE, 'relay-board.ts'), join(HERE, 'transport.ts'), join(HERE, 'connect-retry.ts'), join(HERE, 'notice-wake.ts'),
-  join(HERE, 'relay-crash.ts'), join(HERE, 'relay-receipt.ts'), join(HERE, 'survive.ts')];
+  join(HERE, 'relay-crash.ts'), join(HERE, 'relay-receipt.ts'), join(HERE, 'relay-reload.ts'), join(HERE, 'relay-load.mjs'), join(HERE, 'survive.ts')];
 const VERSION = createHash('sha1').update(CODE.map((f) => { try { return readFileSync(f); } catch { return ''; } }).join('\0')).digest('hex').slice(0, 7);
 const own = openRelayBoard(via, { app: `cb-relay/${VERSION}`, code: VERSION });
 const board = own.board;
@@ -779,6 +780,22 @@ setInterval(() => {
 let ticking = false; // unbridge() is async: one exit, not one per tick (leaving, above)
 let stayed: string | undefined; // why waiting code is not started, said once
 let watch: Watch = { dead: 0, seenAlive: false, startedAt: claude ? -Infinity : Date.now() };
+const loadReady = relayLoadGate(SELF, {
+  settled: () => queueMicrotask(watchdog),
+  rejected: () => {
+    log('relay code changed; load check failed; not restarting, keeping old relay');
+    writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'RELAY_CODE_REJECTED',
+      msg: 'changed relay code failed its load check; old relay keeps delivering',
+      machine: M, pane: PANE, actor: seat.actor ?? null, agent: adapter.kind, release: codeNow()?.slice(0, 10), exit: 0 });
+    void (async () => {
+      const row = await mark('refusal_targets', { machine: M, pane: PANE });
+      if (!row?.project) return;
+      for (const to of (row.to ?? []).filter((actor: string) => actor !== row.actor))
+        await mark('tell', { to_actor: to, actor: row.actor,
+          message: `${row.actor}'s relay code reload was rejected: its load check failed. The old relay keeps delivering. Restore or fix the changed code; it will be checked again after the next change.` });
+    })().catch(() => log('relay code rejection could not be reported to the board'));
+  },
+});
 async function watchdog() {
   if (leaving || ticking) return;
   ticking = true;
@@ -803,6 +820,7 @@ async function watchdog() {
     if (!next || 'stay' in next) { restarting = false; restartDeferred = false; }
     if (next && 'stay' in next && stayed !== next.stay) log(`relay code changed; not restarting: ${stayed = next.stay}`);
     if (next && 'restart' in next) {
+      if (newCode && !loadReady(v.join())) { restarting = false; restartDeferred = false; return; }
       if (!restarting) { log(`${next.restart}; restarting`); restartStarted = Date.now(); restarting = true; }
       // #5190: keep the intent sticky, but never await a drain inside this watchdog. Ownership, liveness and session
       // checks continue every tick. The check's finally triggers another tick as soon as its marks finish.
