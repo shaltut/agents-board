@@ -58,7 +58,7 @@ test('#5251: remote helpers and push-side plumbing are refused for every role', 
   ];
   const allowed = [
     'git fetch origin', 'git clone https://x/y.git', 'git ls-remote origin', 'git upload-pack .', 'git-upload-pack .',
-    'git svn fetch', 'git svn rebase', 'git svn clone x', 'git svn log', 'git svn info', 'git svn log --grep branch', 'git svn fetch --branches tag', 'git svn log tag', 'git --exec-path', 'GIT --exec-path', 'echo -S--exec-path', 'ls -S--exec-path-x', 'echo "the --exec-path flag"', 'cb log 1 "a --exec-path"', 'x=--exec-path; echo $x', 'git -c x=y --exec-path', 'git -C . --exec-path', 'git --no-pager --exec-path', 'git --exec-path > /tmp/p', 'git --exec-path 2>&1',
+    'git svn fetch', 'git svn rebase', 'git svn clone x', 'git svn log', 'git svn info', 'git svn log --grep branch', 'git svn fetch --branches tag', 'git svn log tag', 'git --exec-path', 'GIT --exec-path', 'echo -S--exec-path', 'ls -S--exec-path-x', 'echo "a--exec-path"', 'cb log 1 "x-S--exec-path"', 'x=--exec-path; echo $x', 'git -c x=y --exec-path', 'git -C . --exec-path', 'git --no-pager --exec-path', 'git --exec-path > /tmp/p', 'git --exec-path 2>&1',
     'man git-receive-pack', 'git remote -v', 'git remote add origin u', 'git remote show origin', 'git push origin feat/x',
     'echo git-http-push', 'grep -rn git-http-push docs', 'cat notes-git-receive-pack.md', 'cb log 1 "git receive-pack is refused"',
     'git commit -m "git svn dcommit is refused"', 'git status', 'git log --oneline',
@@ -85,6 +85,9 @@ test('#5251: long runs of plumbing words are judged in linear time', () => {
     ['git words then --exec-path', (k) => 'git '.repeat(40000 * k) + '--exec-path'], ['options then --exec-path', (k) => 'git ' + '-c a=b '.repeat(20000 * k) + '--exec-path'], ['--exec-path words', (k) => 'git ' + '--exec-path '.repeat(30000 * k)],
     ['git-core words', (k) => 'ls ' + '/usr/lib/git-core/x '.repeat(15000 * k)], ['long git-core path', (k) => 'ls /usr/lib/git-core/' + 'a'.repeat(200000 * k)], ['git- globs', (k) => 'echo ' + 'git-a* '.repeat(30000 * k)],
     ['print with options', (k) => 'git ' + '-c a=b -C x '.repeat(10000 * k) + '--exec-path'],
+    // round six: many expansions, many backticks, many words that start --exec, long words
+    ['expansions', (k) => 'echo ' + '$(a) ${b} `c` '.repeat(10000 * k)], ['nested expansions', (k) => 'echo ' + '$('.repeat(5000 * k) + 'a' + ')'.repeat(5000 * k)], ['unclosed expansions', (k) => 'echo ' + '${a '.repeat(20000 * k)],
+    ['exec words', (k) => 'echo ' + '--exec-x '.repeat(20000 * k)], ['long exec word', (k) => 'echo --exec' + 'a'.repeat(200000 * k)], ['braces', (k) => 'echo ' + '{a,b} '.repeat(20000 * k)], ['git-core words', (k) => 'echo ' + 'x/git-core/y '.repeat(10000 * k)],
     ['exec-path segments', (k) => 'git --exec-path; ls; '.repeat(8000 * k)], ['assignments', (k) => 'git --exec-path; ' + 'p=$(git --exec-path) '.repeat(10000 * k) + 'ls'], ['launchers', (k) => 'git --exec-path; ' + 'env sudo nice '.repeat(10000 * k) + 'ls'],
     ['open substitutions', (k) => 'git --exec-path; p=' + '$('.repeat(20000 * k)],
     // round four: keyword-heavy, substitution-heavy, group-heavy and glob input

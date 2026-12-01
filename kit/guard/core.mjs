@@ -929,27 +929,29 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
 }
 const GIT = new Set(['git']);
 // The exec path (#5251, the lead's ruling): the helpers and the plumbing live in the folder git --exec-path names, and a variable, a
-// listing, a glob, a join or a quote can spell any of them, so a command is not read for where its program starts.
-// (1) git ... --exec-path, in any spelling (any case, git.exe, any global options with or without values, quotes or a backslash in
-//     the word, a backslash-newline inside it), refuses the whole command for every role, unless the whole command is the plain print:
-//     git --exec-path alone, with global options or an output redirect.
-// (2) a word that names a git-core or libexec/git folder (either slash, any case) whose last part holds a variable, a glob, a join or
-//     a plumbing name refuses the command for every role.
-// (3) a path whose last part starts with git- and holds a variable, a backtick or a glob refuses the command (git-r*te-https, git-$n-pack).
-// The accepted cost, named in the PR body: echo, cb log or man text that holds git --exec-path, and ls of a git-core file by a
-// glob or by a plumbing name. Each pass is a regular expression over the text once: linear
-// git ... --exec-path in a command: one pass over each segment, from its first git word to the first --exec-path after it (linear)
-function runsExecPath(plain) {
-  for (const segment of plain.split(/[;&|\n]/)) {
-    if (!segment.toLowerCase().includes('--exec-path')) continue;
-    const git = /(?<![\w.-])git(?:\.exe)?(?![\w.-])/i.exec(segment);
-    if (!git) continue;
-    const lower = segment.toLowerCase();
-    for (let at = lower.indexOf('--exec-path', git.index + git[0].length); at >= 0; at = lower.indexOf('--exec-path', at + 1)) {
-      if (!/[\w=-]/.test(segment[at + 11] ?? ' ')) return true;
-    }
+// listing, a glob, a join or a quote can spell any of them, so nothing is read for where a program starts, and git's own reading of
+// the flag (any word that starts with --exec-path is the flag) is not followed either.
+// (1) a word ANYWHERE that starts with --exec (any case), read after dropping quotes, backslashes, ${...}, $(...), backticks and braces,
+//     refuses the command for every role, unless the whole command is the plain print (git --exec-path alone, with global options or an
+//     output redirect). --exec-path=<dir> is not exempt. A word that only holds it later (-S--exec-path, a quoted message) is no hit.
+// (2) any word that names a git-core or libexec/git folder (either slash, any case) refuses the command, wherever it sits, an
+//     assignment's value included.
+// (3) a path whose last part starts with git- and holds a variable, a backtick or a glob refuses (git-r*te-https, git-$n-pack).
+// The accepted cost, named in the PR body: echo, cb log or man text with a word that starts --exec, git grep -- --exec-path, and ls or
+// reading of git-core. Each test is over one word, or over the text once: linear
+// the text with what a word's spelling can hide taken out, so --exec-pa${e}th, --exec-{path,}, --exec-pa$('th') and --exec-pat`h` read
+// as the words they can be
+function plainWords(command) {
+  let text = command.replace(/\\\r?\n/g, '');
+  // expansions and backticks come out whole (innermost first, a bounded number of times), then quotes, backslashes and braces
+  for (let pass = 0; pass < 4 && /\$\(|\$\{|`/.test(text); pass++) {
+    text = text.replace(/\$\([^()]*\)|\$\{[^{}]*\}|`[^`]*`/g, '');
   }
-  return false;
+  return text.replace(/["'\\{},]/g, '').split(/[\s;&|()<>]+/);
+}
+// the same words with the expansion markers taken out and what they hold kept (the words inside $(git --exec-path) are read too)
+function plainWordsKept(command) {
+  return command.replace(/\\\r?\n/g, '').replace(/\$[({]|[`)}]/g, ' ').replace(/["'\\{},]/g, '').split(/[\s;&|()<>]+/);
 }
 // the whole command is git, global options (-c and -C take a value) and --exec-path, then at most an output redirect
 function isExecPathPrint(plain) {
@@ -966,16 +968,19 @@ function isExecPathPrint(plain) {
 }
 const PLUMBING_NAME = /git-(?:remote-|receive-pack|http-push|send-pack|daemon|svn|lfs)|remote-(?:https?|ftps?|ext|fd)|(?:receive|send)-pack|http-push/i;
 function execPathProgram(command) {
-  // the text as the shell reads its words: quotes, backslashes and a backslash-newline taken out
-  const plain = command.replace(/\\\r?\n/g, '').replace(/["'\\]/g, '');
-  if (plain.includes('--exec-path') && runsExecPath(plain) && !isExecPathPrint(plain)) return 'git --exec-path';
-  // one test per word, each over that word alone: linear
-  const core = /git-core|libexec[\\/]git/i.test(plain);
-  for (const word of plain.split(/[\s;&|()]+/)) {
-    if (word.length < 5) continue;
-    const last = word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1);
-    if (core && /git-core|libexec[\\/]git/i.test(word) && (/[$`*?\[+]/.test(last) || PLUMBING_NAME.test(last))) return word.slice(0, 60);
-    if (/^git-/i.test(last) && /[$`*?\[]/.test(last)) return word.slice(0, 60);
+  const lower = command.toLowerCase();
+  if (lower.includes('exec') && /--exec/i.test(command)) {
+    const plain = command.replace(/\\\r?\n/g, '').replace(/["'\\]/g, '');
+    if ((plainWords(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsKept(command).some((w) => w.toLowerCase().startsWith('--exec'))) && !isExecPathPrint(plain)) return '--exec-path';
+  }
+  if (/git-core|libexec[\\/]git|git-/i.test(command)) {
+    // one test per word, each over that word alone: linear
+    for (const word of command.replace(/\\\r?\n/g, '').replace(/["']/g, '').split(/[\s;&|()]+/)) {
+      if (word.length < 5) continue;
+      if (/git-core|libexec[\\/]git/i.test(word)) return word.slice(0, 60);
+      const last = word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1);
+      if (/^git-/i.test(last) && /[$`*?\[]/.test(last)) return word.slice(0, 60);
+    }
   }
   return null;
 }
