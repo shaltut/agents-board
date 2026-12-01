@@ -147,7 +147,13 @@ test('the command word is found past shell keywords, and one from a variable or 
     'echo "$P" | ! bash', 'echo "$P" | time bash', 'echo "$P" | coproc bash', 'echo "$P" | { bash; }', 'echo "$P" | ( bash )', 'echo "$P" | time -p bash',
     'echo "$P" | $SHELL', 'echo "$P" | $(which bash)', 'echo "$P" | ${SH}', 'echo "$P" | "$X" -s', 'echo "$P" | env $SH', 'echo "$P" | timeout 5 $X', 'echo "$P" | %COMSPEC% /c', 'echo "$P" | \x60which bash\x60',
   ]);
-  passes(['echo "$P" | ! grep x', 'echo "$P" | time wc -l', 'echo "$P" | { cat; }', 'echo "$P" | ( head -1 )', 'echo "$x" | % { $_.Length }', 'echo "$x" | ForEach-Object { $_.Name }', 'echo "$x" | ? { $PSItem.Id }']);
+  passes(['echo "$P" | ! grep x', 'echo "$P" | time wc -l', 'echo "$P" | { cat; }', 'echo "$P" | ( head -1 )']);
+  // PowerShell: a bare variable or a member of $_ is a value; only & $x runs it
+  const ps = (c: string) => evaluate({ tool: 'shell', command: c, role: 'builder', shell: 'powershell', protectedBranches: ['main'] }) as { allow: boolean };
+  for (const c of ['echo "$x" | % { $_.Length }', 'echo "$x" | ForEach-Object { $_.Name }', 'echo "$x" | ? { $PSItem.Id }', 'echo "$x" | % { $tmap2 }', "'{0,-62}' -f $c[0] | Out-String"]) assert.equal(ps(c).allow, true, c);
+  for (const c of ['echo "$x" | & $SHELL', 'echo "$x" | . $sh']) assert.equal(ps(c).allow, false, c);
+  // bash: $_ is the last argument, a command word like any other
+  refused(['echo "$P" | $_', 'echo "$P" | env $_', 'echo "$P" | nice $_', 'echo "$P" | /bin/$SH', 'echo "$P" | env /bin/$SH', "echo \"$P\" | ba$'s'h", 'echo "$P" | ${SH:-bash}']);
 });
 
 // PR 367 round four, ruling: sed and awk run what they are given when their program says so; they are not plain text filters
@@ -158,6 +164,39 @@ test('awk with system(), a pipe or getline, and sed with the e command or flag, 
     `echo "$x" | mawk ${Q}{ "date" | getline d }${Q}`,
   ]);
   passes([`echo "$x" | awk ${Q}{print $1}${Q}`, 'echo "$x" | sed s/a/b/', `echo "$x" | sed -e ${Q}s/see/bee/${Q}`, 'echo "$x" | sed -n 1p', `echo "$x" | awk -F: ${Q}{print $2}${Q}`]);
+});
+
+// PR 367 round four, second part: the sed scanner, command positions, env -S, the bounds, the bounded skip
+test('a sed script is read by commands, not by a regex: plain multi-command scripts pass, e and s///e refuse, and it is linear', () => {
+  const Q = String.fromCharCode(39);
+  passes([
+    `echo "$x" | sed ${Q}s/foo/bar/; s/one/two/${Q}`, `echo "$x" | sed ${Q}s/x/y/; /re/d${Q}`, `echo "$x" | sed -e ${Q}s/a/b/${Q} -e ${Q}s/same/other/${Q}`, `echo "$x" | sed -n ${Q}/e/p${Q}`, `echo "$x" | awk ${Q}/getline/ {n++}${Q}`,
+    `echo "$x" | sed ${Q}s,a,b,g; y/abc/xyz/${Q}`, `echo "$x" | sed ${Q}/start/,/end/ s/e/E/${Q}`,
+  ]);
+  refused([
+    `echo "$x" | sed ${Q}1e${Q}`, 'echo "$x" | sed --expression=e', `echo "$x" | sed -e ${Q}e${Q}`, `echo "$x" | sed ${Q}s/x/y/e${Q}`, `echo "$x" | sed ${Q}s/x/y/; e${Q}`, `echo "$x" | sed ${Q}/re/ e${Q}`, `echo "$x" | sed ${Q}s/a/b/ge${Q}`,
+    `echo "$x" | sed ${Q}$ e${Q}`, `echo "$x" | sed ${Q}s/a\\/b/c/e${Q}`,
+  ]);
+  const t = (c: string) => { const t0 = Date.now(); ask(c); return Date.now() - t0; };
+  const row = (n: number) => `x=$(cat p); echo "$x" | sed ${Q}${' s/"'.repeat(n)}${Q}`;
+  const small = t(row(1000)), big = t(row(8000));
+  assert.ok(big < 3000 && big < 40 * Math.max(small, 30), `${small} ms then ${big} ms`);
+});
+
+test('a word is a command word only at a command position: a redirect target, a part of an expansion and a closing bracket are not', () => {
+  passes([
+    "{ cat <<'EOF'\nx\nEOF\n} > \"$S/m.sh\"; true | tail", 'echo ${HOME} $(date); ls | tail -1', 'echo "$x" | tee > "$OUT"', 'echo "$x" | cat > $LOG', 'echo "$x" | cat 2>"$ERR"', 'ls | tail -1 > "$Z/o"',
+  ]);
+});
+
+test('env -S and --split-string hold a command string, and the bounds fail closed', () => {
+  refused([
+    'echo "$P" | env -S bash', "echo \"$P\" | env -S 'bash -s'", 'echo "$P" | env --split-string=bash', 'echo "$P" | env -Sbash', "echo \"$P\" | env -S 'nice -n 5 bash'",
+    `c=ls; ${'declare -g '.repeat(70)}-n r=c; r=x; echo "$c" | bash`, `c=ls; ${'typeset -g '.repeat(70)}-n r=c; echo "$c" | bash`, `c=ls; c[${'a'.repeat(220)}]=x; echo "$c" | bash`, `c=ls; c[${' '.repeat(210)}0]=x; echo "$c" | bash`,
+    'echo "$P" | find . -maxdepth 0 -exec bash ;', 'echo "$P" | find . -execdir sh -c x ;', 'echo "$P" | taskset 1 env bash', 'echo "$P" | flock -w 5 l bash', 'echo "$P" | firejail --quiet bash', `echo "$P" | tool ${'-a '.repeat(24)}bash`,
+    `echo "$P" | tool ${'-a '.repeat(50)}x`, 'echo "$P" | taskset 1 nice -n 5 bash',
+  ]);
+  passes(['echo "$P" | find . -name x', 'echo "$P" | tool --target bash', 'echo "$P" | node build.js sh']);
 });
 
 test('the variable scan is linear on long runs of declare, a name bracket, and a nameref option', () => {
