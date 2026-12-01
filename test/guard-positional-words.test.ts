@@ -228,6 +228,17 @@ test('#5132: no PowerShell rules from a cmdlet word; heredoc markers in quotes o
   for (const role of ['builder', 'lead']) {
     assert.deepEqual(lost.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${JSON.stringify(c).slice(0, 110)}`), [], role);
   }
+  // round twelve (PR 325 check): the lines are read out one by one and joined back into one text, judged once: a heredoc stays whole, so
+  // a body line holding a code span is not judged as a command of its own (allowed, as on main), and no group of lines ever pairs a quote
+  const bodyLines = [
+    `cat > notes.md <<'EOF'\nOnly the lead runs ${BT}gh pr merge 5${BT}.\nEOF`, `cat > a.md <<'EOF'\n- ${BT}rm -rf ~/.claude-board${BT} is refused\nEOF`,
+    `cat > a.test.ts <<'EOF'\nconst cmd = ${BT}git push origin \${branch}${BT};\nEOF`, `cat > a.md <<'EOF'\nrun ${BT}git commit -m x${BT} later\nEOF`,
+  ];
+  const manyLines = (n: number) => 'echo a\n'.repeat(n) + `cat <<'EOF'\nit's\nEOF\nr${BT}true${BT}m -rf ${T}\necho 'x'`;
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual(bodyLines.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${JSON.stringify(c).slice(0, 110)}`), [], role);
+    for (const n of [8500, 12500]) assert.equal(ask(manyLines(n), role).allow, false, `${n} lines then a split rm, as ${role}`);
+  }
   // round ten (lead ruling): every heredoc body is read, so these are refused, the accepted false block; so are the r9 shapes
   const accepted = [
     `echo "$(cat <<'X'\nx\nX\n)"\nr${BT}true${BT}m -rf ${T}`, `(cat <<'X'\nx\nX\n)# <<'Y'\nr${BT}true${BT}m -rf ${T}\nY`, `(( (x<<y) ))\ny\ncat <<'true'\ntrue\nr${BT}true${BT}m -rf ${T}`,
