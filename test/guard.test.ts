@@ -2034,7 +2034,11 @@ function withinBudget(name: string, run: (again: number) => unknown, base: numbe
 // quadratic 16). The smaller run must really be smaller (the case's text shrinks with it), so a case of fixed size gets no pass
 // "Really smaller" is read off the text, not the clock: a case registers the length of its text (sized), and one that did not,
 // or whose smaller form is not at most a third of it, is judged by its budget alone
-const GROWTH_BOUND = 8;
+// Growth excuses a row only a little: up to GROWTH_CEILING times its load budget (a row that took 2.5 s against a 1.9 s budget is
+// near the 8 s hook limit when the work runs three times, and is not excused whatever its ratio), and only when 4 times the text
+// took under GROWTH_BOUND times as long (linear reads 3.9-4.7 on the runner, quadratic 16: a ratio of 5 has room for noise and
+// still fails a quadratic scan that adds a third to a linear run)
+const GROWTH_BOUND = 5, GROWTH_CEILING = 1.5;
 const textLength = new WeakMap<object, number>();
 const sized = <T extends (again: number) => unknown>(run: T, command: string): T => (textLength.set(run, command.length), run);
 function grownLike(full: (again: number) => unknown, quarter: (again: number) => unknown) {
@@ -2042,14 +2046,16 @@ function grownLike(full: (again: number) => unknown, quarter: (again: number) =>
   const ratio = a.ms / Math.max(b.ms, 1), big = textLength.get(full), small = textLength.get(quarter);
   return { big: a.ms, small: b.ms, ratio, fine: ratio < GROWTH_BOUND && big !== undefined && small !== undefined && small * 3 <= big };
 }
+// the verdict for a row over its budget, as a pure function of what was measured (the proof rows feed it the mutations)
+const excused = (g: { ms: number; fine: boolean }, budget: number) => g.fine && g.ms <= GROWTH_CEILING * budget;
 function withinBudgetOrGrowth(name: string, run: (again: number) => unknown, quarter: ((again: number) => unknown) | undefined, base: number) {
   const { ms, budget, load } = bestRun(run, base);
   const said = `${name} took ${Math.round(ms)} ms at best (budget ${budget} ms; this machine's own ${base} ms, load reference ${Math.round(load)} ms)`;
   if (ms >= base) console.log(`over this machine's own budget: ${said}`);
   if (ms < budget) return;
   const g = quarter ? grownLike(run, quarter) : null;
-  console.log(`over budget, judged by growth: ${name}: ${g ? `${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size (ratio ${g.ratio.toFixed(1)})` : 'no smaller form'}`);
-  assert.ok(g?.fine, `${said}; and it did not grow like the text${g ? ` (${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size)` : ''}`);
+  console.log(`over budget, judged by growth: ${name}: ${g ? `${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size (ratio ${g.ratio.toFixed(1)}; ceiling ${Math.round(GROWTH_CEILING * budget)} ms)` : 'no smaller form'}`);
+  assert.ok(g && excused({ ms, fine: g.fine }, budget), `${said}; and it is not excused by growth${g ? ` (${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size, ratio ${g.ratio.toFixed(1)}; excused only up to ${Math.round(GROWTH_CEILING * budget)} ms and under a ratio of ${GROWTH_BOUND})` : ''}`);
 }
 
 // bestRun on a made-up clock: each run takes the next duration, and the load reference reads the same each time
@@ -2088,12 +2094,33 @@ test('#5227: the timing rows count CPU time: a wait passes, quadratic work fails
 
 test('#5227: the growth check passes linear work and fails quadratic work, and a case that does not shrink gets no pass', () => {
   const quadratic = (n: number) => () => { let x = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) x += (i ^ j) & 1; return x; };
-  const linear = (n: number) => () => { let x = 0; for (let i = 0; i < n * 30000; i++) x += (i ^ n) & 1; return x; };
+  const linear = (n: number) => () => { let x = 0; for (let i = 0; i < n * 40000; i++) x += (i ^ n) & 1; return x; };
   const text = (fn: () => number, n: number) => sized(fn, 'x'.repeat(n)); // the text the case stands for, by length
   assert.equal(grownLike(text(quadratic(8000), 8000), text(quadratic(2000), 2000)).fine, false, 'quadratic growth must fail');
   assert.equal(grownLike(text(linear(8000), 8000), text(linear(2000), 2000)).fine, true, 'linear growth must pass');
   assert.equal(grownLike(text(linear(4000), 4000), text(linear(4000), 4000)).fine, false, 'a case of fixed size is not judged by growth');
   assert.equal(grownLike(linear(8000), linear(2000)).fine, false, 'a case that did not register its text is not judged by growth');
+});
+
+// #5227 review: the two mutations a reviewer ran against the first growth judge, as the numbers they measured
+test('#5227: growth excuses a little, never a real slowdown: a quadratic scan and a 3x linear slowdown both fail', () => {
+  const budget = 1880, ok = { fine: true };
+  // today's flake: 5-10 percent over budget, growing like the text (ratio 4.2): excused
+  assert.equal(excused({ ms: 1969, ...ok }, budget), true);
+  // 800 KB of backslashes after a quadratic scan was added: 2577 ms (over the budget, under the old ceiling), ratio 5.7
+  const quadraticScan = { ms: 2577, fine: 5.7 < GROWTH_BOUND };
+  assert.equal(quadraticScan.fine, false, 'a ratio of 5.7 is no linear growth');
+  assert.equal(excused(quadraticScan, budget), false);
+  // the same work three times: 5719 ms at a linear ratio, near the 8 s hook limit: over the ceiling
+  const threeTimes = { ms: 5719, fine: 4.3 < GROWTH_BOUND };
+  assert.equal(threeTimes.fine, true);
+  assert.equal(excused(threeTimes, budget), false, 'a 3x linear slowdown is over the ceiling');
+  // a doubled linear run (PR 325's real 2x) at 2x the machine's own 1000 ms is over 1.5x the budget too
+  assert.equal(excused({ ms: 2 * 1500, ...ok }, budget), false);
+  // and the measured ratio is read from the proof helpers: quadratic work does not pass the real function either
+  const n = 6000, quad = sized(() => { let x = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) x += (i ^ j) & 1; return x; }, 'x'.repeat(n));
+  const q = sized(() => { let x = 0; const m = n / 4; for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) x += (i ^ j) & 1; return x; }, 'x'.repeat(n / 4));
+  assert.equal(grownLike(quad, q).fine, false);
 });
 
 test('#4832: a busy machine gets more time, read from the load beside the run; a real slowdown still fails', () => {
