@@ -980,6 +980,43 @@ test('secret files (#4347): no seat reads one into its context; using one where 
   assert.deepEqual(shell('cat .env'), {});
 });
 
+// #5067: a link puts the secret's content at a repo path that the read tools, a rules forwarder or a commit then use, so
+// the source of a link is a read of it, as the source of cp is: ln, ln -s, cp -l and -s, mklink, fsutil, New-Item
+const linkReads = [
+  'ln ~/.ssh/id_ed25519 AGENTS.md', 'ln -s ~/.ssh/id_ed25519 AGENTS.md', 'ln -sf ~/.ssh/id_rsa x', 'ln -s .env CLAUDE.md', 'gln -s deploy/.env x',
+  'ln -s "$HOME/.aws/credentials" notes.md', 'cp -l .env x', 'cp -s ~/.ssh/id_ed25519 x', 'link .env x', '/usr/bin/ln -s .env x',
+  'ln -s ~/.claude-board/keys/machine.key AGENTS.md', 'ln -s ~/.claude-board/keys/* .', 'ln -s ~/.pi/agent/auth.json x',
+  'sudo ln -s .env x', 'git status; ln -s .env x', 'ln -s \\\n  .env x',
+  String.raw`fsutil hardlink create AGENTS.md C:\Users\me\.ssh\id_ed25519`, String.raw`fsutil.exe hardlink create x .env`,
+  String.raw`mklink AGENTS.md C:\Users\me\.ssh\id_ed25519`, String.raw`mklink /H AGENTS.md .env`, String.raw`cmd /c mklink /H x .env`,
+  String.raw`mklink /J x %USERPROFILE%\.claude-board\keys`,
+  'New-Item -ItemType HardLink -Path AGENTS.md -Target .env', 'New-Item -ItemType SymbolicLink -Path x -Value ~/.ssh/id_rsa',
+  'ni -Type SymbolicLink -Path x -Target .env', 'New-Item -Path x -ItemType:Junction -Target ~/.claude-board/keys',
+  "New-Item -ItemType 'HardLink' x -Target .env", String.raw`Microsoft.PowerShell.Management\New-Item -ItemType HardLink -Path x -Target .env`,
+  String.raw`& Microsoft.PowerShell.Management\ni -ItemType SymbolicLink x -Target .env`, '[IO.File]::CreateSymbolicLink("x", ".env")',
+];
+const linkUses = [
+  'ln -s README.md docs/readme.md', 'ln -s .env.example x', 'ln src/a.ts src/b.ts', 'cp -l a.txt b.txt', 'cp .env.example .env',
+  'New-Item -ItemType Directory -Path x', 'New-Item .env', 'ni -ItemType File -Path notes.md', 'New-Item -ItemType SymbolicLink -Path x -Target README.md',
+  String.raw`fsutil hardlink create b.txt a.txt`, String.raw`mklink x y`, 'fsutil volume diskfree C:', 'echo hi > .env', 'ls -l .env',
+  'ln -s environment.md x', 'git log --oneline -3; ln -s a b',
+];
+test('#5067: linking a secret file counts as reading it; links between ordinary files pass', () => {
+  blocksByRole('builder', linkReads);
+  passes('builder', linkUses);
+  for (const role of ROLES.filter((r) => r !== 'builder')) {
+    blocksByRole(role, linkReads.filter((_, i) => i % 5 === 0));
+    passes(role, linkUses.filter((_, i) => i % 4 === 0));
+  }
+  assert.match(shell('ln -s .env x', { CB_ROLE: 'builder' }).reason!, /#4347.*model provider.*cb ask/s);
+  for (const long of ['ln -s ' + 'a'.repeat(200000) + ' x', 'ni '.repeat(60000) + 'x', 'ln ' + '-s '.repeat(60000) + '.env', 'mklink '.repeat(40000), 'ni -i' + ' '.repeat(80000) + 'x -Target .env',
+    'ni -Type' + ' '.repeat(80000) + '- x', 'ni ' + '-i '.repeat(30000) + 'x']) {
+    const t0 = Date.now();
+    shell(long, { CB_ROLE: 'builder' });
+    assert.ok(Date.now() - t0 < 3000, `${long.slice(0, 20)}: ${Date.now() - t0} ms`);
+  }
+});
+
 // #4914, PR 243 second review: the backtick is PowerShell's escape only. In bash it closes a code span, and read as an
 // escape it left the quote after it open, which joined the rest of the line
 const bashCodeSpans = [
@@ -3901,6 +3938,52 @@ test('#4921: many reads cut at the cap, with a held name, are read in linear tim
   const calls = call.repeat(Math.ceil(800000 / call.length));
   for (const [name, command] of [['python list', `python3 -c 'k=".env"; x=[${calls}]'`], ['python 200 KB', `python3 -c 'k=".env"; x=[${calls.slice(0, 200000)}]'`]]) {
     withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
+// #4932: free text in a message argument is not a seat-variable change, whichever message command carries it and
+// however the call is chained; what really runs (a substitution, bash -c) and the real changes stay refused
+test('#4932: a note with seat-variable words is text for every message command, chained or not', () => {
+  const refused = (command: string) => /changing CB_ROLE or CB_AGENT/.test(evaluate({ tool: 'shell', command, role: 'builder' }).reason ?? '');
+  const note = 'fixed: unset CB_ROLE and export CB_AGENT=x; env -u CB_ROLE, set CB_ROLE=1, $env:CB_ROLE';
+  const text = [
+    `git commit -m "${note}" && git push origin fix/x && cb log 4932 "${note}"`,
+    `cb huddle say 3 "${note}"`, `cb huddle open "${note}" a b`, `cb huddle close 3 "${note}"`, `cb block 3 "${note}"`,
+    `cb reply 3 "${note}"`, `cb broadcast "${note}" --all`, `cb mem add "${note}"`, `cb --as x log 3 "${note}"`,
+    `git -C dir commit -m "${note}"`, `git -C "a dir" commit -m "${note}"`, `node cli/cb.ts log 3 "${note}"`,
+    `cb log 3 "${note} $(date)"`, `cb log 3 "${note} \`date\` more"`, `cb tell a "$(cb whoami) said: ${note}"`,
+    `git commit -m 'x' && cb run test --app a --sha b && cb log 1 "${note}" && cb tell a "${note}"`,
+  ];
+  for (const command of text) assert.equal(refused(command), false, `must pass: ${command}`);
+  // the live substitution of a note is judged whole when a ) in it may not be its closer (a case arm, a comment, a heredoc, ${x:-)})
+  const dummy = 'rm -rf ~/.claude-board';
+  for (const command of [
+    `cb log 1 "$(case x in x) ${dummy};; esac)"`, `cb log 1 "$(true # )\n${dummy})"`, `cb log 1 "$(cat <<E\n)\nE\n${dummy})"`,
+    `cb log 1 "$(echo \${x:-)}; ${dummy})"`, `git commit -m "$(case x in x) ${dummy};; esac) text"`,
+  ]) assert.notEqual(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, `must be refused: ${command}`);
+  const changes = [
+    'export CB_ROLE=x', 'env CB_ROLE=x ls', 'setx CB_ROLE x', '$env:CB_ROLE=1', 'unset CB_ROLE', 'env -u CB_ROLE ls',
+    "bash -c 'unset CB_ROLE'", 'eval "unset CB_ROLE"',
+  ];
+  for (const change of changes) {
+    assert.equal(refused(change), true, `must be refused: ${change}`);
+    for (const chain of [
+      (c: string) => `git commit -m "note" && ${c}`, (c: string) => `cb log 1 "note" ; ${c}`, (c: string) => `${c} && cb log 1 "note"`,
+      (c: string) => `cb log 1 "${note} $(date)" && ${c}`, (c: string) => `cb block 3 "note"\n${c}`,
+    ]) assert.equal(refused(chain(change)), true, `must be refused chained: ${chain(change)}`);
+  }
+});
+
+test('#4932: notes with many substitutions, open ones and backticks are read in linear time', () => {
+  const budget = machineBudget();
+  const mb = (s: string) => s.repeat(Math.ceil(800000 / s.length));
+  for (const [name, command] of [
+    ['800 KB of closed substitutions in one note', 'cb log 1 "' + mb('a $(b) ') + '"'],
+    ['800 KB of open substitutions in one note', 'cb log 1 "' + mb('$(') + '"'],
+    ['800 KB of backtick pairs in one note', 'cb log 1 "' + mb('`a` ') + '"'],
+    ['800 KB of lone backticks in one note', 'cb log 1 "' + mb('` ') + '"'],
+  ] as const) {
+    withinBudget(name, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
   }
 });
 
