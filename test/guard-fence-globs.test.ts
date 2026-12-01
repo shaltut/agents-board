@@ -59,3 +59,12 @@ test('many stars are judged in linear time, and more matches than the cap are re
   assert.equal(run('builder', `cat ${Array.from({ length: 80 }, (_, i) => `.claude/s*${i}`).join(' ')}`).allow, true); // (a read of non-matching globs)
   assert.equal(run('builder', `cat ${Array.from({ length: 80 }, (_, i) => `.claude/set*${'*'.repeat(i)}`).join(' ')}`).allow, false);
 });
+
+// PR 354 round two
+test('a wildcard word over a cap is refused, not skipped; a one-letter class reads as the letter', () => {
+  const dots = './'.repeat(70);
+  const rows = [`cp evil.txt ${dots}.claude/set*`, `cp evil.txt ${'a/'.repeat(80)}.claude/set*`, `cp evil.txt ${'x'.repeat(260)}/.claude/set*`, `cp evil.txt .claude/${'s'.repeat(260)}*`, 'cp evil.txt .[c]laude/settings.json', 'cp evil.txt .cl[a]ude/set*', 'tee .claude/[s]et*'];
+  for (const role of ROLES) for (const c of rows) assert.equal(run(role, c).allow, false, `${role}: ${c.slice(0, 60)}`);
+  // a long wildcard word that names nothing fenced (a URL with a query) is no refusal
+  assert.equal(run('builder', `curl "https://x.example/${'a'.repeat(300)}?q=1&r=*"`).allow, true);
+});

@@ -4341,15 +4341,29 @@ function globbed(raw, read, refusal = FENCE) {
   let matched = 0; // words that matched a fenced name
   for (const m of raw.matchAll(/[^\s;&|<>()]+/g)) {
     const word = m[0];
-    if (!GLOB_CHAR.test(word) || word.length > MAX_GLOB_WORD || done.has(word)) continue;
+    if (!GLOB_CHAR.test(word) || done.has(word)) continue;
+    // a wildcard word too long to read that could name a fenced file (a long URL query is no such word) is refused, not skipped
+    if (word.length > MAX_GLOB_WORD) { if (RAW_HINT.test(word) || GIT_FILE_HINT.test(word)) return refusal; continue; }
     if (done.size >= MAX_GLOB_WORDS) return refusal;
     done.add(word);
     // as the glob sees it: every quote gone, / for \, a drive and a leading ./ dropped
-    const bare = word.replace(/[\x22\x27\x60]/g, '').replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, '').toLowerCase();
+    const bare = word.replace(/[\x22\x27\x60]/g, '').replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, '')
+      .replace(/(?:^|\/)(?:\.\/)+/g, (m) => (m.startsWith('/') ? '/' : '')) // (/./ runs folded)
+      .replace(/\[([^\]!^\\-])\]/g, '$1') // (a one-letter class [c] is that letter)
+      .toLowerCase();
+    // only one-letter classes: the word is a plain path now, judged as it reads (.claude/[s]ettings.json)
+    if (!GLOB_CHAR.test(bare)) {
+      const plain = read(raw.split(word).join(bare));
+      if (plain) return plain;
+      continue;
+    }
     // the fenced name may start at any folder: try each start (after a /, and at 0)
     let hits = 0; // samples tried for this word: a command that reads passes on the first few, one that writes fails on the first
     const starts = [0];
-    for (let at = bare.indexOf('/'); at >= 0 && starts.length < 64; at = bare.indexOf('/', at + 1)) starts.push(at + 1);
+    for (let at = bare.indexOf('/'); at >= 0; at = bare.indexOf('/', at + 1)) {
+      if (starts.length >= 64) return refusal; // more folders before a wildcard than any real path has
+      starts.push(at + 1);
+    }
     for (const start of starts) {
       const part = bare.slice(start).replace(/^(?:\$\{?(?:env:)?(?:home|userprofile)\}?)\//, '~/');
       const lit = /^[^*?[]*/.exec(part)[0];
