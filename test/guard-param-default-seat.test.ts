@@ -27,6 +27,25 @@ test('#5254: a seat assignment in the default or alternative text of a parameter
   ]);
 });
 
+// PR 371 check (lead): the quote dissolved around a level keeps PR 329's glued forms refused, and a glued default or expansion in the name
+// part of an argument under a set builtin is unknown, so refused (the accepted cost: export "${key}=${value}")
+test('#5254: glued forms stay refused; an expansion in the name part of an argument under a set builtin is refused', () => {
+  const BT = '`';
+  run([
+    // PR 329's glued forms (a quote right after the name)
+    'export CB_ROLE"$(echo =lead)"', 'export CB_ROLE"${X:-=lead}"', `export CB_ROLE"${BT}echo =lead${BT}"`, 'declare -x CB_ROLE"$(echo =lead)"', 'export CB_AGENT"$(echo =x)"', 'export CB_OPENCODE2_ACTIVE"${X:-=1}"',
+    'readonly CB_ROLE"$(echo =lead)"', 'typeset -x CB_ROLE"${X:-=lead}"', 'local -x CB_ROLE"$(echo =lead)"', 'env CB_ROLE"$(echo =lead)" cb next',
+    // a glued default or expansion in the name part
+    'export "${X:-CB_ROLE}=lead"', 'export "${X:-C}B_ROLE=lead"', 'export "CB_ROLE${X:-=lead}"', 'export CB_"$(echo ROLE=lead)"', 'export "C${X:-B_}ROLE=lead"', 'export "$(echo CB_ROLE)=lead"',
+    'declare -x "${X:-CB_AGENT}=x"', 'export "${X}=lead"', 'export "${key}=${value}"', 'export "$(echo A)=1"', 'export "${X:-a}"', 'export "${X}"', 'readonly "${X:-CB_ROLE}=lead"', 'env "${X:-CB_ROLE}=lead" cb next',
+    'x=1 export "${X:-CB_ROLE}=lead"', 'echo hi; export CB_"${Y:-ROLE}=lead"', 'export A=1 "${X:-CB_ROLE}=lead"', 'f() { export "${X:-CB_ROLE}=lead"; }; f',
+  ], [
+    // a literal NAME= with an expanded value stays allowed, and a read or a plain assignment
+    'export A="$(date)"', 'export "A=${X}"', 'export A=${X:-b}', 'export A="${X:-b}" B="$(date)"', 'declare -x A="$(date)"', 'readonly A="${X:-1}"', 'x="${X:-b}"', 'x="$(date)"; export A=1',
+    'echo "${X}=lead"', 'echo "${X:-CB_ROLE}=lead"', 'declare -p "${X}"', 'env A="${X}" ls "${Y}"', 'env -i A=1 ls',
+  ]);
+});
+
 test('#5254: long runs of parameter expansions are judged in linear time', () => {
   const cases: [string, (k: number) => string][] = [
     ['defaults', (k) => 'export ' + '"${X:-a}" '.repeat(15000 * k)], ['nested defaults', (k) => 'export "' + '${X:-'.repeat(5000 * k) + 'a' + '}'.repeat(5000 * k) + '"'],
