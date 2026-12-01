@@ -1988,18 +1988,57 @@ const KEY_CHANGER = new RegExp(String.raw`(?<![\w.$-])(?:${KEY_CHANGERS})(?:\.ex
 const fedKeyCode = (text) => KEY_DIR.test(text) && text.split('\n').some((line) => line.includes('<<') && KEY_CHANGER.test(line));
 // the command cut at ; & | and line ends outside quotes, so a pipe in a quoted pattern leaves the reader beside the
 // file. A line end closes any quote. One pass. escape: bash's \ or PowerShell's backtick (\x60), where "C:\x\" is a
-// whole string. A misread can cut as well as join, so a caller judges this beside the other cuts
-function quotedSegments(text, escape = '\\') {
+// whole string. A misread can cut as well as join, so a caller judges this beside the other cuts (quotedReadings)
+// #4945: opts for the rarer readings: curly (PowerShell's curly quotes quote too, a closer of the same family), nested (a $( ... ) in
+// double quotes holds its own quotes, so the string goes on past them), multiline (a quote runs over line ends, as bash and a
+// PowerShell here-string read it)
+const SPAN_CASE = /(?<![\w.-])case(?=\s)/y;
+const SPAN_ESAC = /(?<![\w.-])esac(?![\w-])/y;
+const HERE_OPEN = /[^\S\r\n]*\r?\n/y; // PowerShell allows blanks between @' and the line end
+function quotedSegments(text, escape = '\\', opts = {}) {
   const out = [];
   let from = 0, quote = '';
+  // PowerShell's quote families: ' and its curly forms are one, " and its curly forms another; inside a string any member closes it,
+  // and two members in a row are one escaped quote (curly reading only)
+  const SINGLES = '\'\u2018\u2019\u201a\u201b', DOUBLES = '"\u201c\u201d\u201e\u201f';
+  const family = (c) => (SINGLES.includes(c) ? SINGLES : DOUBLES.includes(c) ? DOUBLES : '');
+  // to the end of a $( ) or backtick span that opens at i (quoted spans inside it skipped), as the index of its last character
+  const spanEnd = (i) => {
+    const tick = text[i] === '\x60';
+    // cases: open case commands, whose arms end in a ) that closes nothing: no parenthesis counts until esac (none: to the end)
+    let depth = 0, cases = 0, q = '';
+    for (i += 1; i < text.length; i++) {
+      const c = text[i];
+      if (q) { if (c === q) q = ''; else if (c === '\\' && q === '"') i++; continue; }
+      if (c === '"' || c === "'") q = c;
+      else if (tick) { if (c === '\x60') return i; }
+      else if (c === 'c' && at(SPAN_CASE, i)) cases++;
+      else if (c === 'e' && cases && at(SPAN_ESAC, i)) cases--;
+      else if (cases) continue;
+      else if (c === '(') depth++;
+      else if (c === ')' && depth-- === 0) return i;
+    }
+    return text.length;
+  };
+  const at = (re, i) => { re.lastIndex = i; return re.test(text); };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
-    if (c === '\n') quote = '';
+    if (c === '\n' && !opts.multiline) quote = '';
     else if (quote) {
-      if (c === quote) quote = '';
-      else if (c === escape && quote === '"') i++;
+      const fam = opts.curly ? family(quote) : '';
+      if (fam ? fam.includes(c) : c === quote) {
+        if (fam && fam.includes(text[i + 1] ?? '')) i++; // a doubled quote is one inside the string
+        else quote = '';
+      } else if (c === escape && (fam ? fam === DOUBLES : quote === '"')) i++;
+      else if (opts.nested && quote === '"' && ((c === '$' && text[i + 1] === '(') || c === '\x60')) i = spanEnd(i + (c === '$' ? 1 : 0));
       continue;
-    } else if (c === '"' || c === "'") {
+    } else if (c === '"' || c === "'" || (opts.curly && family(c))) {
+      // a PowerShell here-string (@' or @" then a line end) runs to the line that starts with the closing quote and @
+      if (opts.multiline && text[i - 1] === '@' && at(HERE_OPEN, i + 1)) {
+        const end = text.indexOf(`\n${c}@`, i + 1);
+        i = end < 0 ? text.length : end + 2;
+        continue;
+      }
       quote = c;
       continue;
     } else if (c === escape && text[i + 1] !== '\n') { // the raw reading cuts at every line end (joinLines)
@@ -2010,6 +2049,18 @@ function quotedSegments(text, escape = '\\') {
     from = i + 1;
   }
   if (from < text.length) out.push(text.slice(from));
+  return out;
+}
+// every reading of the quotes, as lists of segments (the rarer ones only where their trigger is in the text). backtick: PowerShell's
+// escape too, always for the key and Pi rules (a command there may be either shell)
+function quotedReadings(text, escapes = ['\\', '\x60', '']) {
+  const esc = escapes;
+  const out = esc.map((e) => quotedSegments(text, e));
+  const extra = [];
+  if (/[\u2018-\u201f]/.test(text)) extra.push({ curly: true });
+  if (text.includes('$(') || text.includes('\x60')) extra.push({ nested: true });
+  if (text.includes('\n') && /["'\u2018-\u201f]/.test(text)) extra.push({ multiline: true }, { multiline: true, nested: true, curly: true });
+  for (const opts of extra) for (const e of esc) out.push(quotedSegments(text, e, opts));
   return out;
 }
 const LOOP_HEAD = /^[\s({]*(?:for|foreach)(?![\w.-])/i;
@@ -2125,7 +2176,7 @@ const fedPiCode = (text) => namesPiDir(text) && text.split('\n').some((line) => 
 function piFolderOne(command) {
   if (!mayNamePi(command)) return null;
   const text = dequote(command.includes('`') ? command : stripMessages(command)).replace(EXCLUDE, ' ');
-  return piRead(text.match(SEGMENTS) ?? []) || piRead(quotedSegments(text)) || fedPiCode(text) || pipedOn(text) ? PI_PRIVATE : null;
+  return piRead(text.match(SEGMENTS) ?? []) || quotedReadings(text, ['\\']).some(piRead) || fedPiCode(text) || pipedOn(text) ? PI_PRIVATE : null;
 }
 /** A path in Pi's folder, or the folder itself (the Pi shim lets ls and find name it: they show names only). */
 export function piPrivate(path) {
@@ -2175,7 +2226,7 @@ const POWERSHELL_NAME = /(?<![\w.$\\/-])(?:select-string|sls|get-content|get-chi
 const clean = (t) => dequote(t).replace(EXCLUDE, ' ');
 const cutsOf = (stripped, shell) => {
   const backtick = shell === 'powershell' || (shell !== 'bash' && POWERSHELL_NAME.test(stripped));
-  return [clean(stripped).match(SEGMENTS) ?? [], quotedSegments(stripped).map(clean), quotedSegments(stripped, backtick ? '\x60' : '').map(clean)];
+  return [clean(stripped).match(SEGMENTS) ?? [], ...quotedReadings(stripped, backtick ? ['\\', '\x60'] : ['\\', '']).map((cut) => cut.map(clean))];
 };
 function dumpsPassword(segments) {
   let dumped = false;
@@ -2228,7 +2279,7 @@ const namesKeys = (stage) => KEY_DIR.test(stage);
 function workerKeyOne(command) {
   if (!/\.claude-board|CB_KEY_DIR/i.test(dequote(command))) return null;
   const text = dequote(command.includes('`') ? command : stripMessages(command)).replace(EXCLUDE, ' ');
-  return keyRead(text.match(SEGMENTS) ?? []) || keyRead(quotedSegments(text)) || fedKeyCode(text) || pipedOn(text, namesKeys) ? WORKER_KEY : null;
+  return keyRead(text.match(SEGMENTS) ?? []) || quotedReadings(text).some(keyRead) || fedKeyCode(text) || pipedOn(text, namesKeys) ? WORKER_KEY : null;
 }
 function secretReadOne(command, shell) {
   const named = SECRET_NAME.test(command) || SECRET_NAME.test(dequote(command));
