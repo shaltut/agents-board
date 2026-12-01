@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { runJob, servesFolder } from '../cli/runner-job.ts';
@@ -130,11 +131,11 @@ async function giveKey(as: string, runner = as) {
 if (worker) for (const name of [NAME, 'pc-nopeers']) await giveKey(name);
 
 type Runner = { child: ChildProcess; out: string; exited: Promise<number | null> };
-function startRunner(config = CFG, home = HOME, as = NAME): Runner {
+function startRunner(config = CFG, home = HOME, as = NAME, extraEnv: NodeJS.ProcessEnv = {}): Runner {
   assert.ok(!worker || onKey[as], `no runner key for ${as}`);
   const child = spawn(process.execPath, ['cli/runner.ts'], {
     // without NoDefaultCurrentDirectoryInExePath, as in a plain terminal (an agent's shell may set it): the runner sets it
-    env: { ...process.env, NoDefaultCurrentDirectoryInExePath: undefined, CB_RUNNER_CONFIG: config, CB_RUNNER_HOME: home, CB_DATABASE_URL: TEST_URL, RUNNER_MARKER: '1', ...onKey[as] },
+    env: { ...process.env, NoDefaultCurrentDirectoryInExePath: undefined, CB_RUNNER_CONFIG: config, CB_RUNNER_HOME: home, CB_DATABASE_URL: TEST_URL, RUNNER_MARKER: '1', ...onKey[as], ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
   kids.push(child);
@@ -310,6 +311,30 @@ test('the pid record holds only live roots and goes with the job', async () => {
   await session`select cb.job_cancel(${id}, 'B1@mac')`;
   await until('the runner to drop the job', () => runner.out.includes(`job #${id} cancelled`), STOP_WAIT_MS);
   assert.deepEqual(records(), []);
+});
+
+test('#5230 review: signal shutdown waits for its owned job and never reaps its aborted records', async () => {
+  const action = join(TMP, 'signal-action'), trace = join(TMP, 'signal-trace');
+  runner.child.kill('SIGKILL'); await runner.exited;
+  runner = startRunner(CFG, HOME, NAME, {
+    NODE_OPTIONS: `--import ${pathToFileURL(join(process.cwd(), 'test/fixtures/runner-signal.mjs')).href}`,
+    CB_TEST_RUNNER_SIGNAL_ACTION: action, CB_TEST_RUNNER_SIGNAL_TRACE: trace,
+  });
+  try {
+    await up(runner);
+    const id = await add('multi');
+    await pidOf(id);
+    writeFileSync(trace, '');
+    writeFileSync(action, 'SIGTERM');
+    await runner.exited;
+    assert.equal(readFileSync(trace, 'utf8'), 'owned-stop\n', 'only the owned job ends its tree; no orphan reap runs');
+    assert.match(runner.out, new RegExp(`job #${id} cancelled`), 'job cleanup completes before the runner exits');
+    assert.deepEqual(readdirSync(join(HOME, 'state')).filter((f) => f.endsWith('.pids')), []);
+  } finally {
+    if (runner.child.exitCode === null && runner.child.signalCode === null) runner.child.kill('SIGKILL');
+    await runner.exited;
+    runner = startRunner(); await up(runner);
+  }
 });
 
 test('bad parameters end the job before any git work', async () => {
