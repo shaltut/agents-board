@@ -2059,8 +2059,12 @@ function clockStep(now: () => number) {
   }
   return step;
 }
-function grownLike(full: (again: number) => unknown, quarter: (again: number) => unknown, now = cpuNow) {
-  const a = bestRun(full, 1, now, () => 0), b = bestRun(quarter, 1, now, () => 0);
+// A row over its budget is read as the median of three pairs (the ratio of one pair ranged 2.6-5.05 under the load of a busy
+// day, for linear work; the median of three has under a one in fifty chance of passing 5)
+function grownLike(full: (again: number) => unknown, quarter: (again: number) => unknown, now = cpuNow, pairs = 1) {
+  const seen = Array.from({ length: pairs }, () => ({ a: bestRun(full, 1, now, () => 0), b: bestRun(quarter, 1, now, () => 0) }))
+    .sort((x, y) => x.a.ms / Math.max(x.b.ms, 1) - y.a.ms / Math.max(y.b.ms, 1));
+  const { a, b } = seen[seen.length >> 1];
   const ratio = a.ms / Math.max(b.ms, 1), big = textLength.get(full), small = textLength.get(quarter);
   const measurable = b.ms >= MIN_STEPS * clockStep(now);
   const shrunk = big !== undefined && small !== undefined && small * 3 <= big; // read off the registered text, not the clock
@@ -2073,7 +2077,7 @@ function withinBudgetOrGrowth(name: string, run: (again: number) => unknown, qua
   const said = `${name} took ${Math.round(ms)} ms at best (budget ${budget} ms; this machine's own ${base} ms, load reference ${Math.round(load)} ms)`;
   if (ms >= base) console.log(`over this machine's own budget: ${said}`);
   if (ms < budget) return;
-  const g = quarter ? grownLike(run, quarter) : null;
+  const g = quarter ? grownLike(run, quarter, cpuNow, 3) : null;
   if (g && !g.measurable) console.log(`over budget and not measurable by growth: ${name}: the quarter-size run took ${Math.round(g.small)} ms, under ${MIN_STEPS} steps of the CPU clock`);
   console.log(`over budget, judged by growth: ${name}: ${g ? `${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size (ratio ${g.ratio.toFixed(1)}; ceiling ${Math.round(GROWTH_CEILING * budget)} ms)` : 'no smaller form'}`);
   assert.ok(g && excused({ ms, fine: g.fine }, budget), `${said}; and it is not excused by growth${g ? ` (${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size, ratio ${g.ratio.toFixed(1)}; excused only up to ${Math.round(GROWTH_CEILING * budget)} ms and under a ratio of ${GROWTH_BOUND})` : ''}`);
