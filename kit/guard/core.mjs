@@ -1593,7 +1593,9 @@ function cwdWrites(text, hit) {
   const rotate = (d, i) => d.slice(i).concat(d.slice(0, i));
   for (const { 0: seg, index } of quoteSegments(text)) {
     for (let n = (/^\s*(\(+)/.exec(seg)?.[1].length ?? 0); n > 0 && parens.length < 64; n--) parens.push([cwd, previous]);
-    const closes = /\)+\s*$/.exec(seg)?.[0].replace(/\s/g, '').length ?? 0;
+    // (the trailing close parentheses, counted from the end: a regex for them reads a long run of ) from every start)
+    let closes = 0;
+    for (let e = seg.length - 1; e >= 0 && /[)\s]/.test(seg[e]); e--) if (seg[e] === ')') closes++;
     const closeParens = () => { for (let n = closes; n > 0 && parens.length; n--) [cwd, previous] = parens.pop(); };
     const lead = seg.replace(CD_PREFIX, '');
     const assign = /^\$?(\w{1,40})[ \t]*=[ \t]*(?:[\x22\x27]([^\x22\x27]*)[\x22\x27]|([^\s;&|)]*))[ \t]*$/.exec(lead.trim());
@@ -1609,7 +1611,7 @@ function cwdWrites(text, hit) {
         // pushd with no argument swaps the top two; +N and -N bring the Nth from the left or the right to the top
         const d = dirs(), i = bare ? 1 : arg[0] === '+' ? Number(arg.slice(1)) : d.length - 1 - Number(arg.slice(1));
         if (bare && d.length < 2) { closeParens(); continue; }
-        if (i < 0 || i >= d.length) { [previous, cwd] = [cwd, LOST_CWD]; closeParens(); continue; }
+        if (i < 0 || i >= d.length) { closeParens(); continue; } // (an entry that is not there is an error in the shell: nothing moves)
         previous = cwd;
         setDirs(bare ? [d[1], d[0], ...d.slice(2)] : rotate(d, i));
         if (stackLost) cwd = LOST_CWD;
@@ -1630,7 +1632,7 @@ function cwdWrites(text, hit) {
     if (POP_WORD.test(lead)) {
       const rest = lead.replace(POP_WORD, '').replace(REDIRECT_TARGET, ' ').trim();
       const d = dirs(), i = rest === '' || rest === '+0' ? 0 : /^\+\d{1,4}$/.test(rest) ? Number(rest.slice(1)) : /^-\d{1,4}$/.test(rest) ? d.length - 1 - Number(rest.slice(1)) : -1;
-      if (i < 0 || i >= d.length) { [previous, cwd] = [cwd, LOST_CWD]; closeParens(); continue; }
+      if (i < 0 || i >= d.length) { if (!/^[+-]\d+$/.test(rest)) [previous, cwd] = [cwd, LOST_CWD]; closeParens(); continue; } // (a number that is not there is an error in the shell: nothing moves)
       if (rest === '' && d.length < 2) { [previous, cwd] = [cwd, []]; closeParens(); continue; }
       if (i === 0) { previous = cwd; setDirs(d.slice(1)); } else { d.splice(i, 1); setDirs(d); }
       if (stackLost) cwd = LOST_CWD;
@@ -1663,7 +1665,8 @@ const UNKNOWN_CWD = null;
 // a folder the tracker could not follow (eval text that holds a cd, pushd -n, a stack entry that is not there): from there a relative
 // write is judged by its name for the git folder AND for every fenced folder (UNKNOWN_CWD, a variable, does so for git names only)
 const LOST_CWD = Object.freeze(['\x00lost']);
-const norm = (seg) => seg.replace(/[\x22\x27\x60]/g, '').replace(/[. ]+$/, '').toLowerCase().replace(/^git~\d$/, '.git').replace(/^\$\{?(?:env:)?git_(?:common_)?dir\}?$/, '.git');
+const dropTrailing = (t) => { let e = t.length; while (e > 0 && (t[e - 1] === '.' || t[e - 1] === ' ')) e--; return t.slice(0, e); }; // (not a regex: a long run of dots is read from every start)
+const norm = (seg) => dropTrailing(seg.replace(/[\x22\x27\x60]/g, '')).toLowerCase().replace(/^git~\d$/, '.git').replace(/^\$\{?(?:env:)?git_(?:common_)?dir\}?$/, '.git');
 function cwdStep(cwd, target) {
   if ((cwd === UNKNOWN_CWD || cwd === LOST_CWD) && !/^(?:[\\/]|[A-Za-z]:|~)/.test(target)) return cwd;
   const t = target.replace(/\\/g, '/');
