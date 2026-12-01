@@ -1971,7 +1971,6 @@ function codeNameSecretOne(command) {
     let joined = '';
     for (let w = 0; w < 4 && i + w < names.length; w++) {
       joined += names[i + w];
-      if (w > 0 && !/\.(?:example|sample|template|dist)$/i.test(names[i]) && SECRET_NAME.test(` ${joined}`)) return SECRET;
       if (GLOB_CHAR.test(joined) && joined.replace(/[*?[\]]/g, '').length >= 2 && joined.length <= 60) {
         const tokens = globTokens(joined.toLowerCase());
         if (SECRET_SAMPLES.some((s) => globMatches(tokens, s))) return SECRET;
