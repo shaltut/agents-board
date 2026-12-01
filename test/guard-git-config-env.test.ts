@@ -58,3 +58,23 @@ test('the edit fence is judged in time on long runs of dots', () => {
 test('a home folder set for a build that is no git call stays allowed', () => {
   for (const c of ['HOME=/tmp/h npm test; git status', 'HOME=/tmp/h pnpm build && git add -A', 'echo HOME=x; git status']) assert.equal(run('builder', c).allow, true, c);
 });
+
+// PR 349 review
+test('computed keys, more setters, and a lasting export judged without a git word', () => {
+  refused([
+    'k=core.hooksPath; export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$k GIT_CONFIG_VALUE_0=/tmp/h; git commit -m x', 'export GIT_CONFIG_KEY_0="$(printf core.hooksPath)"; git commit -m x',
+    'export GIT_CONFIG_PARAMETERS="$(printf "\'core.hooksPath=/tmp/h\'")"; git commit -m x', 'GIT_CONFIG_PARAMETERS=$(cat p) git commit -m x', '$env:GIT_CONFIG_KEY_0 = $k; git commit -m x',
+    'Set-Item env:GIT_DIR C:/tmp/o.git; git commit -m x', 'New-Item Env:GIT_CONFIG_GLOBAL -Value C:/tmp/g; git commit -m x', 'Set-Content env:HOME C:/tmp/h; git commit -m x',
+    'read GIT_DIR <<< /tmp/o.git; git commit -m x', 'printf -v GIT_DIR "%s" /tmp/o.git; git commit -m x', 'export {GIT_DIR,X}=/tmp/o.git; git commit -m x',
+    '& (Get-Command git) --git-dir=C:/tmp/o.git commit -m x', 'export GIT_CONFIG_GLOBAL=/tmp/g; npm version patch', 'export GIT_DIR=/tmp/o.git; gh pr create', 'export GIT_CONFIG_GLOBAL=/tmp/g; pre-commit run', 'setx GIT_CONFIG_GLOBAL C:\\g',
+    'export GIT_CONFIG_SYSTEM=/tmp/s', 'export GIT_TEMPLATE_DIR=/tmp/t; git init',
+  ]);
+});
+
+test('this repository\'s own git folder, the null device, quoted text, lower-case names and git -C are no move', () => {
+  const rows = ['git --git-dir=$(git rev-parse --git-common-dir) log -1', 'git --git-dir=.git log', 'git --git-dir .git status', 'git --git-dir="$(git rev-parse --git-dir)" log', 'GIT_DIR=.git git log',
+    'GIT_CONFIG_GLOBAL=NUL git log', '$env:GIT_CONFIG_GLOBAL = "NUL"; git log', 'GIT_CONFIG_GLOBAL=/dev/null git log', 'GIT_CONFIG_SYSTEM=/dev/null git log -1', 'git grep -n "GIT_DIR=" -- docs', 'git grep -n "export HOME=x"',
+    'git_dir=$(git rev-parse --git-dir); ls "$git_dir"', 'home=/tmp/x; git status', 'git -C sub log -1', 'git -C "$(pwd)" status', 'git -C /tmp/x commit -m x', 'git commit -m "export GIT_DIR=/tmp/x"', 'echo "set GIT_DIR=x"'];
+  for (const c of rows) assert.equal(run('builder', c).allow, true, c);
+  assert.equal(run('builder', 'git -c user.name=a -C x log').allow, true);
+});

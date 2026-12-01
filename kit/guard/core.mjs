@@ -1102,46 +1102,87 @@ function configEnvAlias(x) {
 }
 // git's words w, git at i, its subcommand at j: the reason this call gets past the rules, or null
 // #5141: what makes git read another folder of settings and hooks, or run code, from a place the call itself does not show: an
-// earlier export, assignment or PowerShell $env: in the same command, a computed -c key, include.path, core.fsmonitor and the like.
-// A tripwire on the text, for every role seat: only commands that hold a git word are read, once each, and a setting the guard
-// cannot read is refused (fail closed). An ordinary setting (user.name, a switch, an empty value) is left alone.
+// earlier export, assignment or PowerShell $env: in the same command, a computed -c key, include.path and the like.
+// A tripwire on the text, for every role seat. Only text outside quotes is read for a setter (a quoted word is a message or a
+// search pattern; the -c strings are read as layers once PR 323 is in), names are case-sensitive in a shell and not in
+// PowerShell, and a setting the guard cannot read is refused (fail closed). An ordinary setting (user.name, a switch, an empty
+// value), the null device for a config file and this repository's own git folder are left alone.
 const GIT_WORD_ANY = /(?<![\w.-])git(?:\.exe)?(?![\w-])/i;
-const GIT_ENV_MOVES = 'GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG|GIT_TEMPLATE_DIR|GIT_EXEC_PATH';
-// the home folders git reads settings from: refused where the assignment is for a git call or a lasting one (export, $env:, set)
-const HOME_ASSIGN = /(?<![\w.-])(?:\$env:|\$\{env:)?(?:HOME|USERPROFILE|XDG_CONFIG_HOME)\}?[ \t]*=|SetEnvironmentVariable\(\s*[\x22\x27](?:HOME|USERPROFILE|XDG_CONFIG_HOME)/i;
-const LASTING = /\b(?:export|declare|typeset|readonly|set|setx)\b|\$env:|\$\{env:|SetEnvironmentVariable/i;
-const GIT_ENV_ASSIGN = new RegExp(String.raw`(?<![\w.-])(?:\$env:|\$\{env:)?(?:${GIT_ENV_MOVES})\}?[ \t]*=|SetEnvironmentVariable\(\s*[\x22\x27](?:${GIT_ENV_MOVES}|GIT_CONFIG_PARAMETERS)[\x22\x27]|\bset(?:x)?[ \t]+(?:${GIT_ENV_MOVES})=|New-Item[ \t]+-Path[ \t]+Env:\\?(?:${GIT_ENV_MOVES})`, 'i');
-const GIT_ENV_HARMLESS = /(?<![\w.-])GIT_CONFIG_(?:GLOBAL|SYSTEM)=[\x22\x27]?(?:\/dev\/null|nul|NUL)[\x22\x27]?(?![\w./-])|(?<![\w.-])GIT_DIR=[\x22\x27]?(?:\$\(pwd\)|\$PWD|\.)?\/?\.git\/?[\x22\x27]?(?![\w./-])/g;
-const GIT_ENV_KEYS = /GIT_CONFIG_KEY_\d+\W{1,8}([A-Za-z][\w.-]*)/gi;
-const GIT_ENV_PARAMS = /GIT_CONFIG_PARAMETERS/i;
+const GIT_ENV_NAMES = 'GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG|GIT_TEMPLATE_DIR|GIT_EXEC_PATH|GIT_CONFIG_PARAMETERS';
+const HOME_ENV_NAMES = 'HOME|USERPROFILE|XDG_CONFIG_HOME';
+const ENV_NAMES = GIT_ENV_NAMES + '|' + HOME_ENV_NAMES;
+const SH_ASSIGN = new RegExp(String.raw`(?<![\w.$-])(${ENV_NAMES})\+?=`, 'g');
+const SH_BRACE_ASSIGN = new RegExp(String.raw`\{[^}\n]{0,80}\b(?:${ENV_NAMES})\b[^}\n]{0,80}\}=`);
+const SH_BUILTIN_SET = new RegExp(String.raw`\b(?:printf[ \t]+-v|read\b[^;&|\n]*|mapfile[^;&|\n]*|declare[ \t]+-[a-zA-Z]+|typeset[ \t]+-[a-zA-Z]+|local|export|readonly|eval)[ \t]+(?:-\w+[ \t]+)*[\x22\x27]?(?:${ENV_NAMES})(?![\w])`);
+const PS_ENV = new RegExp(String.raw`\$\{?env:(${ENV_NAMES})\}?[ \t]*[+.]?=|\b(?:Set-Item|New-Item|Set-Content|Add-Content|Set-ItemProperty|Clear-Item|si|ni|sc|ac)\b[^;&|\n]*\benv:\\?(${ENV_NAMES})\b|SetEnvironmentVariable\(\s*[\x22\x27](${ENV_NAMES})[\x22\x27]|\bsetx?[ \t]+[\x22]?(${ENV_NAMES})\b`, 'gi');
+const LASTING = /\b(?:export|declare|typeset|readonly|setx)\b|\$\{?env:|\bsetx?[ \t]+\w|SetEnvironmentVariable|\benv:/i;
+// a value that moves nothing: the null device as a config file, and this repository's own git folder
+const NULL_DEVICE_VALUE = /^[\x22\x27]?(?:\/dev\/null|nul|NUL|\$null|\$\{?null\}?)[\x22\x27]?$/;
+const OWN_GIT_DIR = /^[\x22\x27]?(?:\.git|\$PWD\/\.git|\$\(pwd\)\/\.git|\$\((?:git[ \t]+(?:-C[ \t]+\S+[ \t]+)?)rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+)*--(?:git-dir|git-common-dir|absolute-git-dir)[^)]{0,40}\))[\x22\x27]?\/?$/;
+const harmless = (name, value) => (/^GIT_CONFIG_(?:GLOBAL|SYSTEM)$/i.test(name) && NULL_DEVICE_VALUE.test(value)) || (/^GIT_DIR$/i.test(name) && OWN_GIT_DIR.test(value));
+// the word after = at i in the original text
+const valueAt = (text, i) => /^[\x22\x27]?\$\([^)]*\)[\x22\x27]?|^[\x22\x27][^\x22\x27]*[\x22\x27]|^[^\s;&|)]*/.exec(text.slice(i).replace(/^[ 	]+/, ''))?.[0] ?? '';
+// what may stand before an assignment for it to be one: only assignments, export-like words and openers since the segment began
+const ASSIGN_PREFIX = /^(?:[\s({]|\b(?:export|env|declare|typeset|local|readonly|command|exec|time|nohup|sudo)\b|[\x22\x27]?-\w+|\w+=\S*)*$/;
+const HOOK_OR_INCLUDE = (key) => HOOKS_SETTING.test(key) || /^(?:include\.path|includeif\..*\.path)$/i.test(key);
+const NON_LITERAL = /[$\x60]|\bprintf\b|\becho\b/;
+const GIT_ENV_KEY_SET = /GIT_CONFIG_KEY_(\w*)[\x22\x27\s]{0,3}(?:\+?=|,|-Value|\))[\x22\x27\s]{0,3}([^\s;&|\x22\x27)]*)/gi;
 const PARAM_KEY = /[\x27]([A-Za-z][\w.-]*)(?:=|[\x27])/g;
-// a key whose setting runs code, points git at other settings or hooks, or includes another file
-const RUNS_ANY = /^(?:core\.(?:hookspath|fsmonitor|sshcommand|askpass|gitproxy|editor|pager)|include\.path|includeif\..*\.path|sequence\.editor|credential(?:\..*)?\.helper|diff\.external|gpg\..*program|[\w.-]+\.(?:textconv|clean|smudge|process|command|cmd|helper|driver|program))$/i;
-const settingRuns = (key) => HOOKS_SETTING.test(key) || /^(?:include\.path|includeif\..*\.path)$/i.test(key);
-const COMPUTED_KEY = /(?<![\w-])-c[ \t]+[\x22\x27]?[^\s=]*[$\x60]/;
-const GIT_CONFIG_OPTION_VALUE = /^(?:-c|-C|--namespace|--config-env|--git-dir|--work-tree|--exec-path|--super-prefix|--attr-source)$/;
+const GIT_CALL = /(?:\(\s*(?:Get-Command|gcm)\s+git(?:\.exe)?\s*\)|(?<![\w.-])git(?:\.exe)?(?=[ \t]))([^;&|\n]*)/gi;
+const GIT_OPTION_VALUE = /^(?:-c|-C|--namespace|--config-env|--git-dir|--work-tree|--exec-path|--super-prefix|--attr-source)$/;
+const blankKeep = (t) => replaceQuoted(t, (s) => s[0] + ' '.repeat(Math.max(0, s.length - 2)) + s[s.length - 1]);
 function gitEnvOne(command) {
-  if (!GIT_WORD_ANY.test(command)) return null;
+  if (!/GIT_|HOME|USERPROFILE|XDG_CONFIG|\bgit\b|Get-Command|gcm/i.test(command)) return null;
   const text = unhide(stripMessages(command).replace(URL_WORD, ' '));
-  if (!/GIT_|HOME|USERPROFILE|XDG_|SetEnvironmentVariable|\bgit\b[^;&|\n]*(?:-c|--git-dir|--work-tree|config)\b/i.test(text)) return null;
+  const outside = blankKeep(text); // (same offsets, a quoted string's inside blank)
   const refuse = (what) => `${what}: a squad seat never points git at another folder of settings or hooks, or sets a setting that runs code, from a place the call does not show (#5141). A change there is Ahmed's: cb ask`;
-  for (const seg of text.split(/[;&|\n]+/)) if (HOME_ASSIGN.test(seg) && (GIT_WORD_ANY.test(seg) || LASTING.test(seg))) return refuse('a home folder git reads settings from');
-  if (GIT_ENV_ASSIGN.test(text.replace(GIT_ENV_HARMLESS, ' '))) return refuse('an environment variable that moves git\'s folder, its settings or the home folder it reads');
-  for (const m of text.matchAll(GIT_ENV_KEYS)) if (settingRuns(m[1])) return refuse(`GIT_CONFIG_KEY (${m[1]})`);
-  if (GIT_ENV_PARAMS.test(text)) for (const m of text.matchAll(PARAM_KEY)) if (settingRuns(m[1])) return refuse(`GIT_CONFIG_PARAMETERS (${m[1]})`);
-  if (COMPUTED_KEY.test(text)) return refuse('a git -c key the shell fills in, which the guard cannot read');
-  for (const m of text.matchAll(/(?<![\w.-])git(?:\.exe)?(?=[ \t])([^;&|\n]*)/gi)) {
-    const words = m[1].trim().split(/\s+/).map((w) => w.replace(/^[\x22\x27]|[\x22\x27]$/g, ''));
-    let k = 0;
+  const lastingIn = (at) => { const s = outside.lastIndexOf('\n', at), a = Math.max(s, outside.lastIndexOf(';', at), outside.lastIndexOf('&', at), outside.lastIndexOf('|', at)); const e = outside.slice(at).search(/[;&|\n]/); return outside.slice(a + 1, e < 0 ? undefined : at + e); };
+  const segmentOf = lastingIn;
+  const moves = (name, value, at) => {
+    if (harmless(name, value)) return null;
+    // the home folders only where git is called in the same segment or the assignment lasts
+    if (new RegExp(`^(?:${HOME_ENV_NAMES})$`, 'i').test(name)) { const seg = segmentOf(at); return GIT_WORD_ANY.test(seg) || LASTING.test(seg) ? refuse('a home folder git reads settings from') : null; }
+    return refuse(`${name} moves git's folder or settings`);
+  };
+  for (const m of outside.matchAll(SH_ASSIGN)) {
+    const before = outside.slice(0, m.index), start = Math.max(before.lastIndexOf('\n'), before.lastIndexOf(';'), before.lastIndexOf('&'), before.lastIndexOf('|'));
+    if (!ASSIGN_PREFIX.test(before.slice(start + 1))) continue; // a word of some other command (echo GIT_DIR=x), not an assignment
+    const why = moves(m[1], valueAt(text, m.index + m[0].length), m.index);
+    if (why) return why;
+  }
+  if (SH_BRACE_ASSIGN.test(outside) || SH_BUILTIN_SET.test(outside)) return refuse('an environment variable that moves git\'s folder or settings, set by a builtin or a brace list');
+  for (const m of outside.matchAll(PS_ENV)) {
+    const name = m[1] ?? m[2] ?? m[3] ?? m[4];
+    const why = moves(name.toUpperCase(), valueAt(text, m.index + m[0].length), m.index);
+    if (why) return why;
+  }
+  // GIT_CONFIG_KEY_n: its value, from the original text; a key the shell fills in, or built by a command, cannot be read
+  for (const m of text.matchAll(GIT_ENV_KEY_SET)) {
+    const value = m[2].replace(/^-Value[\s]*/i, '');
+    if (value === '' || NON_LITERAL.test(value) || /^[\x22\x27]?$/.test(value)) { if (NON_LITERAL.test(value) || m[1] === '' || /\D/.test(m[1])) return refuse('GIT_CONFIG_KEY the shell fills in, which the guard cannot read'); continue; }
+    if (HOOK_OR_INCLUDE(value)) return refuse(`GIT_CONFIG_KEY (${value})`);
+  }
+  for (const m of text.matchAll(/GIT_CONFIG_PARAMETERS[\x22\x27\s]{0,3}(?:\+?=|,)[\x22\x27\s]{0,3}(\S{0,200})/gi)) {
+    if (NON_LITERAL.test(m[1])) return refuse('GIT_CONFIG_PARAMETERS the shell fills in, which the guard cannot read');
+  }
+  if (/GIT_CONFIG_PARAMETERS/i.test(text)) for (const m of text.matchAll(PARAM_KEY)) if (HOOK_OR_INCLUDE(m[1])) return refuse(`GIT_CONFIG_PARAMETERS (${m[1]})`);
+  for (const call of text.matchAll(GIT_CALL)) {
+    const tail = call[1], words = tail.trim().split(/\s+/).map((w) => w.replace(/^[\x22\x27]|[\x22\x27]$/g, ''));
+    let k = 0, at = 0;
     for (; k < words.length && words[k].startsWith('-'); k++) {
       const w = words[k], flag = w.replace(/=.*/, '');
-      if (/^--(?:git-dir|work-tree|exec-path|super-prefix)$/.test(flag) && !(flag === '--git-dir' && /^(?:\$\(pwd\)|\$PWD|\.)?\/?\.git\/?$/.test(w.includes('=') ? w.slice(w.indexOf('=') + 1) : words[k + 1] ?? ''))) return refuse(`git ${flag}`);
+      at = tail.indexOf(w, at);
+      if (/^--(?:git-dir|work-tree|exec-path|super-prefix)$/.test(flag)) {
+        const value = valueAt(tail, w.includes('=') ? at + flag.length + 1 : at + w.length + (/^\s*/.exec(tail.slice(at + w.length))?.[0].length ?? 0));
+        if (!(flag === '--git-dir' && OWN_GIT_DIR.test(value))) return refuse(`git ${flag}`);
+      }
       if (w === '-c' || /^-c.+/.test(w)) {
         const cfg = w === '-c' ? words[k + 1] ?? '' : w.slice(2);
         const eq = cfg.indexOf('='), key = eq < 0 ? cfg : cfg.slice(0, eq), value = eq < 0 ? '' : cfg.slice(eq + 1);
+        if (/[$\x60]/.test(key)) return refuse('a git -c key the shell fills in, which the guard cannot read');
         if (/^(?:include\.path|includeif\..*\.path)$/i.test(key) && !SWITCH.test(value)) return refuse(`git -c ${key}`);
       }
-      if (GIT_CONFIG_OPTION_VALUE.test(w) && !w.includes('=')) k++;
+      if (GIT_OPTION_VALUE.test(w) && !w.includes('=')) k++;
     }
     if (words[k] === 'config') {
       const rest = words.slice(k + 1);
@@ -5118,7 +5159,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (fence) return fence;
   const gitConfig = gitConfigFileWrite(String(command ?? '')); // #4661 S1
   if (gitConfig) return gitConfig;
-  const gitSettings = gitEnv(String(command ?? '')); // #5141
+  const gitSettings = gitEnv(String(command ?? '')); // #5141 (the -c layers are read once PR 323 is in)
   if (gitSettings) return gitSettings;
   const trust = squadTrustRun(command);
   if (trust) return trust;
