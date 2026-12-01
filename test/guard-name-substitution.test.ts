@@ -75,3 +75,27 @@ test('many separators in substitutions are judged in linear time', () => {
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 4000, c.slice(0, 20));
   }
 });
+
+// PR 372 hold: a cut substitution matters only where a git call that writes can follow what closes it; reads stay open
+test('a cut substitution with no git write after its closer stays a read', () => {
+  const reads = ['echo "$(date; id)"; mv build/a build/b; cat opencode.json', 'x="$(date; id)" && cat opencode.json', 'echo "$(date; id)" log; cat opencode.json',
+    'nice "$(true; which git)" -p status -- .claude/settings.json', 'cat opencode.json; echo `date; id` done'];
+  for (const role of ROLES) for (const c of reads) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
+});
+
+test('options, a filled subcommand, a continued line and --output after the closer are still refused', () => {
+  const s = 'nice "$(true; which git)"';
+  const rows = [`${s} -C . checkout -- .claude/settings.json`, `${s} -C "$(pwd)" checkout -- .claude/settings.json`, `${s} --no-pager restore opencode.json`,
+    `${s} "$(echo checkout)" -- .claude/settings.json`, `${s} \`echo checkout\` -- .claude/settings.json`, `${s} $SUB -- .claude/settings.json`,
+    `${s} \\\n checkout -- .claude/settings.json`, `${s} "check"out -- .claude/settings.json`, `${s} diff --output=.claude/settings.json`,
+    `${s} -c alias.x=checkout x -- .claude/settings.json`, `nice $(true; which git)x checkout -- .claude/settings.json`];
+  for (const role of ROLES) for (const c of rows) assert.equal(run(role, c).allow, false, `${role}: ${c}`);
+});
+
+test('many closers are followed in linear time', () => {
+  for (const unit of [') ', ') "\\" ', ') -p ', `) -C "${' '.repeat(50)}" `, ')"\\\n ']) {
+    const t = process.hrtime.bigint();
+    run('builder', `echo "$(a; b" ${unit.repeat(20000)} cat .claude/settings.json`);
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 4000, unit);
+  }
+});
