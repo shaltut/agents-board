@@ -25,8 +25,12 @@ function cleanEnv(extra: Record<string, string> = {}) {
   return { ...env, ...extra };
 }
 type Out = { decision?: string; reason?: string };
-// One real hook run: exit 0 and JSON on stdout (an empty stdout would be an allow, so JSON.parse failing fails the test)
-function runHook(input: string, env: Record<string, string> = {}, file = SHIM): Out {
+// One hook run. The bulk of the rows call runClaudeShim in this process: a real run now starts a judge child process
+// (#5208, core.runGuarded), and thousands of those do not fit the runner's deadline. A copied or other file, and real: true,
+// run for real: exit 0 and JSON on stdout (an empty stdout would be an allow, so JSON.parse failing fails the test).
+// The real shim, its bound and its crash rows are pinned in test/guard-shim-limits.test.ts for all five shims.
+function runHook(input: string, env: Record<string, string> = {}, file = SHIM, real = false): Out {
+  if (file === SHIM && !real) return JSON.parse(JSON.stringify(runClaudeShim(input, cleanEnv(env) as NodeJS.ProcessEnv)));
   const r = spawnSync(process.execPath, [file], { input, encoding: 'utf8', env: cleanEnv(env) });
   assert.equal(r.status, 0, `exit ${r.status}: ${r.stderr}`);
   return JSON.parse(r.stdout);
@@ -34,6 +38,13 @@ function runHook(input: string, env: Record<string, string> = {}, file = SHIM): 
 const shell = (command: string, env: Record<string, string> = {}, tool_name: string | undefined = 'Bash') =>
   runHook(JSON.stringify(tool_name === undefined ? { tool_input: { command } } : { tool_name, tool_input: { command } }), env);
 const sha = (f: string) => createHash('sha256').update(readFileSync(f)).digest('hex');
+
+test('one real process run of the Claude shim answers as the in-process run does (#5208)', () => {
+  for (const [input, env] of [['{"tool_input":{"command":"ls"}}', {}], ['{"tool_input":{"command":"git reset --hard"}}', {}],
+    ['{"tool_name":"Bash","tool_input":{"command":"gh pr merge 1"}}', { CB_ROLE: 'builder' }], ['not json', {}]] as const) {
+    assert.deepEqual(runHook(input, { ...env }, SHIM, true), runHook(input, { ...env }), input);
+  }
+});
 
 test('omitted tool_name with string command parses as shell; present empty/unknown tool_name fails closed', () => {
   assert.deepEqual(runHook('{"tool_input":{"command":"ls"}}'), {});
