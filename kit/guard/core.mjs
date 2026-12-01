@@ -3212,21 +3212,107 @@ const gitWrites = (seg, inQuote = false, printed = false) => {
 // value) after a filled word opens one that is not clean, nothing tells where that git call ends: the rest of the
 // command, with the path it writes, may be part of it. A quoted command line is read as one too (bash -c '...'), each
 // time with a layer of quotes off, so it always shrinks
-function cutsGitCall(seg) {
+// Only the parentheses the shell reads count (PR 372 review): not an escaped one, one in quotes or in ${ }, or one after a #; a
+// token that opens a double quote and does not close it, or a case (its labels end in a lone )), means the cut fell inside quotes or
+// the end is not worked out: refused
+const readParens = (tok) => {
+  const s = tok.replace(/\\./g, '').replace(/'[^']*'|"[^"]*"|\$\{[^}]*\}/g, '').replace(/["'].*$/s, '');
+  return (s.match(/\(/g) ?? []).length - (s.match(/\)/g) ?? []).length;
+};
+const unclosedQuote = (tok) => (tok.replace(/\\./g, '').replace(/'[^']*'/g, '').match(/"/g) ?? []).length % 2 === 1 || /^[^"]*'[^']*$/.test(tok.replace(/\\./g, '').replace(/"[^"]*"/g, ''));
+const CASE_TOKEN = /(?<![\w.-])case(?![\w-])/;
+const MAX_OPENERS = 64; // substitutions read per segment: more than any real command holds are refused
+// the word without its leading single-quoted pieces ('' and 'a' before a double-quoted part are no substitution, what follows is)
+const afterSingles = (t) => { let s = t; for (let m; (m = /^'[^']*'/.exec(s));) s = s.slice(m[0].length); return s; };
+// the facts about the rest of a segment, from each token on, worked out once per segment (one backward pass): open: a case word or a
+// token with an unclosed quote; ticks: backticks; parens: the read parentheses, opened minus closed
+function suffixFacts(raw) {
+  const comment = raw.findIndex((x) => x.startsWith('#')), end = comment < 0 ? raw.length : comment;
+  const open = new Array(raw.length + 1).fill(false), ticks = new Array(raw.length + 1).fill(0), parens = new Array(raw.length + 1).fill(0);
+  for (let j = end - 1; j >= 0; j--) {
+    open[j] = open[j + 1] || CASE_TOKEN.test(raw[j]) || (j > 0 && unclosedQuote(raw[j]));
+    ticks[j] = ticks[j + 1] + (raw[j] === '`' ? 1 : 0);
+    parens[j] = parens[j + 1] + readParens(raw[j]);
+  }
+  return { open, ticks, parens };
+}
+// does the substitution a word opens stay open to the segment's end, or is its end not worked out? (the word is token k; `at` is
+// where its $( or backtick is, in the word after its leading single-quoted pieces)
+function opensAtEnd(raw, facts, k, word) {
+  if (unclosedQuote(word)) return true; // (the cut fell inside quotes)
+  const at = word.indexOf('$(');
+  if (at < 0) return (word.match(/\x60/g) ?? []).length % 2 === 1 || facts.open[k + 1];
+  return facts.open[k + 1] || CASE_TOKEN.test(word.slice(at)) || 1 + readParens(word.slice(at + 2)) + facts.parens[k + 1] > 0;
+}
+// PR 372 hold: a cut substitution matters only where a git call can follow it. Whatever closes it is a literal ) or backtick
+// in the command, so each one is tried: the rest of its word, blanks, git's options, then the word in the subcommand place.
+// A separator there ends the command. True for a subcommand that writes or is filled in, an option that runs a program, or
+// a read beside --output or grep -O. Every scan stops at a closer or is charged to a budget (past it: true)
+const SUB_CLOSER = /[)\x60]/g;
+const CLOSER_GLUED = /[^\s;&|)\x60]*/y;
+const CLOSER_GAP = /[ \t]*/y;
+const CLOSER_WORD = /(?:\x22(?:\\.|[^\x22\\])*\x22?|\x27[^\x27]*\x27?|\\.|[^\s;&|()\x60\x22\x27\\])*/y;
+const READ_THAT_WRITES = /--output|--op|(?<![\w-])-(?!-)[A-Za-z]*O/;
+function gitMayFollow(command) {
+  const text = command.replace(/\\\r?\n/g, ' ');
+  const writingRead = READ_THAT_WRITES.test(text);
+  let budget = 4 * text.length + 4000, at = 0;
+  const take = (re) => { re.lastIndex = at; const s = re.exec(text)?.[0] ?? ''; at += s.length; budget -= s.length; return s; };
+  const next = () => (take(CLOSER_GAP) && text[at] === '\x60' ? '\x60' : take(CLOSER_WORD));
+  for (const m of text.matchAll(SUB_CLOSER)) {
+    at = m.index + 1;
+    take(CLOSER_GLUED);
+    if (!take(CLOSER_GAP)) continue;
+    for (let options = 0; ; options++) {
+      if (budget < 0 || options > MAX_FILLED_OPTS) return true;
+      if (text[at] === '\x60') return true;
+      const word = take(CLOSER_WORD), v = unquote(word);
+      if (!v.startsWith('-')) {
+        const sub = v.toLowerCase();
+        if (isFilled(v) ? !isPathWord(word) : GIT_COMMANDS.has(sub) && (writingRead || !GIT_READS.has(sub))) return true;
+        break;
+      }
+      if (!GIT_GLOBAL_OPTS.has(v.split('=')[0]) && !/^-C./.test(v)) break;
+      const opt = GIT_OPT_ARG.has(v) ? [v, unquote(next())] : [v];
+      if (gitCallWrites(['git', ...opt, 'status'], true, false)) return true;
+      if (!take(CLOSER_GAP) && !/[ \t]/.test(text[at - 1] ?? '')) break;
+    }
+  }
+  return false;
+}
+function cutsGitCall(seg, follows) {
   const raw = seg.match(GIT_TOKEN) ?? [];
-  let hit = false, ticks = 0;
+  const facts = suffixFacts(raw);
+  let hit = false, openers = 0, tickSeen = 0;
   const cut = () => { hit = true; };
   const unread = () => false;
   for (let k = 0; k < raw.length && !hit; k++) {
     const t = raw[k];
     if (t === '`') {
-      if (ticks++ % 2 === 0) filledWrites(raw, k, unread, false, cut);
+      // a backtick token opens a substitution when it is an even one (its closer is a later backtick); its closer in another
+      // segment, or a case word after it, refuses
+      if (tickSeen++ % 2 === 0) {
+        if (++openers > MAX_OPENERS) return true;
+        filledWrites(raw, k, unread, false, cut);
+        if ((facts.ticks[k] % 2 === 1 || facts.open[k + 1]) && follows()) return true;
+      }
       continue;
     }
     const u = unquote(t);
+    // #4831: a substitution anywhere in the word (glued to letters, in double quotes or bare, after single-quoted pieces) that this
+    // segment ends inside of: SEGMENTS cut it at a separator in it, so what it prints, in the name place of a git call, is not seen
+    // with the words after it. Not provably closed, with a git write able to follow it: refused
+    const word = afterSingles(t);
+    if (/\$\(|\x60/.test(word)) {
+      if (++openers > MAX_OPENERS || (opensAtEnd(raw, facts, k, word) && follows())) return true;
+    }
+    // a bare $( is the tokens $ and ( : read from the ( on
+    if (t.endsWith('$') && raw[k + 1] === '(') {
+      if (++openers > MAX_OPENERS || ((facts.open[k + 2] || 1 + facts.parens[k + 2] > 0) && follows())) return true;
+    }
     if (/["']/.test(t) && /[\s;&|]/.test(u)) {
       const inner = u === t ? t.replace(/["']/g, '') : u;
-      if (inner.length < t.length && (inner.match(SEGMENTS) ?? []).some(cutsGitCall)) return true;
+      if (inner.length < t.length && (inner.match(SEGMENTS) ?? []).some((s) => cutsGitCall(s, follows))) return true;
     }
     if (isFilled(u)) filledWrites(raw, k, unread, false, cut);
   }
@@ -5885,7 +5971,9 @@ function fenceWriteOne(command, statements = false, cwd = null) {
   if (!named && !parent) return null;
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
-  if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
+  let followed;
+  const follows = () => (followed ??= gitMayFollow(text));
+  if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some((s) => cutsGitCall(s, follows)))) return FENCE;
   const printed = lonePrint(command);
   return views.some((view) => segmentsWrite(view, printed, parent, statements, cwd, stands)) ? FENCE : null;
 }
