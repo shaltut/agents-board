@@ -1578,6 +1578,40 @@ function valueRuns(setting, value, role, text) {
   const why = checkRole(value, role);
   return why ? `${setting} runs a command git starts: ${why}` : null;
 }
+// #4948: the same variables set for the rest of the command by a statement of their own (export, declare -x, $env:, Set-Item env:),
+// not only in front of a git call: each value is judged as the command git will run, as the prefix form is (valueRuns). Read from
+// the typed text; an export word has to start a statement, so text that only mentions one is no setter. Linear: each regex is
+// anchored at its own verb, and a word list is read once
+const RUNS_NAMES = 'GIT_EXTERNAL_DIFF|GIT_SSH_COMMAND|GIT_SSH|GIT_EXEC_PATH|GIT_ASKPASS|SSH_ASKPASS|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PROXY_COMMAND|EDITOR|VISUAL|GIT_PAGER|PAGER';
+const RUN_VALUE = String.raw`("(?:\\.|[^"\\])*"|'[^']*'|(?:\\.|[^\s;&|)\\])*)`;
+const EXPORT_WORDS = /(?:^|[;&|\n(]|\b(?:then|do|else)\b)[ \t]*(?:export|declare|typeset|readonly|local)(?:[ \t]+-\w+)*((?:[ \t]+[\w.]+(?:\+?=(?:"(?:\\.|[^"\\])*"|'[^']*'|(?:\\.|[^\s;&|\\])*))?)*)/g;
+const RUN_ASSIGN = new RegExp(String.raw`(?<![\w.$-])(${RUNS_NAMES})\+?=` + RUN_VALUE, 'g');
+const PS_RUN_SET = new RegExp(String.raw`\$\{?env:(${RUNS_NAMES})\}?[ \t]*=[ \t]*` + RUN_VALUE + String.raw`|\b(?:Set-Item|New-Item|Set-Content|si|ni|sc)[ \t]+(?:-Path[ \t]+)?env:(${RUNS_NAMES})[ \t]+(?:-Value[ \t]+)?` + RUN_VALUE, 'gi');
+const runValue = (v) => unquote(v).replace(/\\(.)/g, '$1');
+function lastingRunsEnv(command, role) {
+  const text = stripMessages(String(command ?? ''));
+  if (!/(?:GIT_|EDITOR|VISUAL|PAGER)/.test(text)) return null;
+  const check = (name, value) => {
+    const v = runValue(value);
+    return !v || (/PAGER$/i.test(name) && PAGER_OK.test(v)) ? null : valueRuns(`${name} (set earlier in the command)`, v, role, text);
+  };
+  const seen = new Set(); // (a name is looked up once: a long list of the same one stays linear)
+  for (const m of text.matchAll(EXPORT_WORDS)) {
+    RUN_ASSIGN.lastIndex = 0;
+    for (const a of m[1].matchAll(RUN_ASSIGN)) { const why = check(a[1].toUpperCase(), a[2]); if (why) return why; }
+    // NAME=value; export NAME: the value was assigned in a statement before
+    for (const n of m[1].matchAll(/[ \t]([\w.]+)(?![\w=])/g)) {
+      if (seen.has(n[1]) || !new RegExp(`^(?:${RUNS_NAMES})$`).test(n[1])) continue;
+      seen.add(n[1]);
+      if ( !new RegExp(String.raw`(?:^|[;&|\n(])[ \t]*${n[1]}=` + RUN_VALUE, 'g').test(text)) continue;
+      const set = new RegExp(String.raw`(?:^|[;&|\n(])[ \t]*${n[1]}=` + RUN_VALUE, 'g').exec(text);
+      const why = set && check(n[1].toUpperCase(), set[1]);
+      if (why) return why;
+    }
+  }
+  for (const m of text.matchAll(PS_RUN_SET)) { const why = check((m[1] ?? m[3]).toUpperCase(), m[2] ?? m[4]); if (why) return why; }
+  return null;
+}
 // git's words w, git at i, its subcommand at j: why a setting or variable that runs a command (or a read-only role's
 // subtree write) may not run, or null
 function gitRuns(w, i, j, role, text) {
@@ -5761,6 +5795,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (gitConfig) return gitConfig;
   const gitSettings = gitEnv(String(command ?? '')) ?? peeledGitEnv(String(command ?? '')); // #5141, and the layers of -c strings
   if (gitSettings) return gitSettings;
+  const lastingRuns = lastingRunsEnv(command, role); // #4948
+  if (lastingRuns) return lastingRuns;
   const trust = squadTrustRun(command);
   if (trust) return trust;
   const pi = piRun(command);
