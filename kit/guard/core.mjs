@@ -241,9 +241,9 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
 const COMMENT_QUOTE = /["'`\u2018-\u201f]/;
 const ANSI_QUOTED = /\$'(?:\\[\s\S]|[^'\\])*'/y;
 const ANY_HEADER = /<<-?[ \t]*(["']?)\\?([A-Za-z_]\w*)\1/y;
-// bodies (#5250, #5252): and every ' and " inside a heredoc body blanked too. Bash reads no quote in a body, but the rules that
-// pair quotes did: it's in a body paired with a later 'x' and the lines between (gh pr merge 5) read as quoted text. The body
-// is not dropped: every other character of it is judged as before. Also only a reading beside the command
+// bodies (#5250, #5252): and each heredoc body that holds a quote left out. Bash reads no quote in a body, but the rules that
+// pair quotes did: it's in a body paired with a later 'x' and the lines between (gh pr merge 5) read as quoted text. This
+// reading is only beside the command as written, which holds every body and is judged as before (PR 325: no body is masked)
 export function uncommented(text, bodies = false) {
   if (!text.includes('#') && !(bodies && text.includes('<<'))) return text;
   const ends = lineIndex(text, END_LINE), open = [], pending = [];
@@ -257,12 +257,13 @@ export function uncommented(text, bodies = false) {
     const c = text[i];
     if (c === '\n' && pending.length) { // the heredoc bodies start here: their quotes are not the command's
       let at = i;
-      for (const id of pending) at = ends(id, at)?.[1] ?? at;
-      pending.length = 0;
-      if (bodies && at > i) {
-        const body = text.slice(i, at);
-        if (/["']/.test(body)) { out += text.slice(done, i) + body.replace(/["']/g, ' '); done = at; }
+      for (const id of pending) {
+        const e = ends(id, at);
+        // bodies: the body goes (its end line stays), in this reading only; the command as written holds it
+        if (bodies && e && /["']/.test(text.slice(at, e[0]))) { out += text.slice(done, at); done = e[0]; }
+        at = e?.[1] ?? at;
       }
+      pending.length = 0;
       i = at > i ? at : i + 1;
       continue;
     }
