@@ -2145,7 +2145,9 @@ test('#5227: the growth check passes linear work and fails quadratic work, and a
   const text = (fn: () => number, n: number) => sized(fn, 'x'.repeat(n)); // the text the case stands for, by length
   const bad = grownLike(text(quadratic(12000), 12000), text(quadratic(3000), 3000), wall);
   assert.ok(bad.ratio > GROWTH_BOUND && !bad.fine, `quadratic growth must fail (ratio ${bad.ratio.toFixed(1)})`);
-  const good = grownLike(text(linear(8000), 8000), text(linear(2000), 2000));
+  // both linear proof rows are the median of three pairs, as the real rows are: one pair read 5.40 (the bound is 5) when its
+  // full run met a load the windows did not see, 2 times in 325
+  const good = grownLike(text(linear(8000), 8000), text(linear(2000), 2000), cpuNow, 3);
   assert.ok(good.measurable, `the smaller linear run took ${Math.round(good.small)} ms: under ${MIN_STEPS} steps of the CPU clock, so the proof is not measurable here`);
   assert.ok(good.fine, `linear growth must pass (ratio ${good.ratio.toFixed(1)})`);
   // the length rule, on cheap work (it is read off the registered text, so the clock does not matter)
@@ -2159,7 +2161,7 @@ test('#5227: the growth check passes linear work and fails quadratic work, and a
   assert.equal(grownLike(text(cheap(1), 4000), text(cheap(1), 1000)).shrunk, true);
   // a smaller run under 20 steps alone (about 110 ms here, 7 steps) is repeated back to back until the window is 20 steps, then divided
   const lighter = (n: number) => () => { let x = 0; for (let i = 0; i < n * 100000; i++) x += (i ^ n) & 1; return x; };
-  const repeated = grownLike(text(lighter(8000), 8000), text(lighter(2000), 2000));
+  const repeated = grownLike(text(lighter(8000), 8000), text(lighter(2000), 2000), cpuNow, 3);
   assert.ok(repeated.measurable, `a 110 ms run repeated is a measurement (small ${Math.round(repeated.small)} ms)`);
   assert.ok(repeated.fine, `linear growth must pass when repeated (ratio ${repeated.ratio.toFixed(1)})`);
   assert.ok(repeated.small > 50 && repeated.small < 250, `the per-run time is the window divided by its repeats (${Math.round(repeated.small)} ms)`);
