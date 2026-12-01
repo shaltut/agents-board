@@ -5021,7 +5021,12 @@ export function editTargets(input) {
 // Review 68-I2: every spelling of the path is judged, folded (/./, seg/../) and with each segment's trailing dots and
 // spaces dropped (Windows drops them: .codex.\hooks.json is .codex\hooks.json). The shims add the resolved and real forms
 // (editPathForms), since core has no fs.
-const trimSegments = (p) => p.split(/([\\/]+)/).map((s, i) => (i % 2 || /^\.\.?$/.test(s) ? s : s.replace(/[. ]+$/, '') || s)).join('');
+const trimEnd = (s) => {
+  let n = s.length;
+  while (n > 0 && (s[n - 1] === '.' || s[n - 1] === ' ')) n--;
+  return n === s.length ? s : s.slice(0, n);
+};
+const trimSegments = (p) => p.split(/([\\/]+)/).map((s, i) => (i % 2 || /^\.\.?$/.test(s) ? s : trimEnd(s) || s)).join('');
 // #5137: a git folder or a .git file is never a seat's to edit: .git/config and config.worktree (command-running settings),
 // .git/hooks, a worktree's .git file (its gitdir pointer) and the rest of a shared git folder run or steer git in every
 // checkout. Any segment .git (trailing dots, a stream suffix and the 8.3 GIT~1 count), at or above the target. A name like
