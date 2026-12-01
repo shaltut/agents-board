@@ -405,8 +405,8 @@ or an environment value.
   where two branches both add after the last word (no comma between them), or one removes the last word while the other adds before it (a doubled word, no comma); the file may then be out of order, hold
   a repeat or be no valid JSON until `node kit/fault-line.mjs --words` rewrites it. Run that before the release. A word
   that left the source still fails the test, so after a merge that removed names, regenerate.
-- **Read it:** `cb faults [--since 24h] [--json]`. Local files only; works with the board down.
   A file that cannot be read or holds no words is said once on stderr (`kit/fault-words.json holds no words`): the fault lines are still written, with every message masked whole, and the command goes on.
+- **Read it:** `cb faults [--since 24h] [--json]`. Local files only; works with the board down.
 - **Triage it, by hand only** (Q3002: no schedule): `cb triage --dry-run` first, then `cb triage`. cb decides the
   plain groups itself (wrong use by fewer than 3 sessions, the board unreachable), searches claude-board for cards that
   may hold the rest, and makes one `claude -p --model opus` call with Read, Grep and Glob only (no shell, no MCP
