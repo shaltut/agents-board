@@ -44,6 +44,30 @@ b" read "$n"', 'x="a;b" y="c;d" read "$n"',
   ]);
 });
 
+// PR 348 check: an apostrophe inside double quotes is a letter; a body left unread at the depth limit refuses; the paren count skips
+// comments and quoted-heredoc lines and does not close on a case arm; PowerShell is read with PowerShell's rules
+test('#4837: apostrophes in double quotes, the depth limit, case arms and comments, PowerShell escapes', () => {
+  const nest = (n: number, inner: string) => '$('.repeat(n) + inner + ')'.repeat(n);
+  const refused = [
+    `echo "it's $(unset CB_ROLE; echo x)"`, `echo "it's" "$(export CB_AGENT=x)"`, `echo "don't $(env -i claude) and won't"`, `echo "a'b" "c'd $(unset CB_ROLE)"`,
+    `echo "${nest(8, 'unset CB_ROLE')}"`, `echo "${nest(9, 'unset CB_ROLE')}"`, `echo "${nest(20, 'unset CB_ROLE')}"`, `echo "x $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(unset CB_ROLE))))))))))"`,
+    `echo "$(case x in x) unset CB_ROLE;; esac)"`, `echo "$(case x in x) true;; esac; unset CB_ROLE)"`, `echo "$(true # )\nunset CB_ROLE)"`, `echo "$(case $x in a) true;; b) unset CB_ROLE;; esac)"`,
+    `echo "$(true # a) b\nexport CB_ROLE=x)"`, `echo "$(true <<'E'\n)\nE\n; unset CB_ROLE)"`,
+  ];
+  const allowed = [
+    `git commit -m "it's fine"`, `echo "it's $(date)"`, `echo "don't" "$(git status)"`, `echo "$(case x in x) echo hi;; esac)"`, `echo "$(true # )\necho hi)"`,
+    `git commit -m "$(cat <<'EOF'\nfix :) a) 1) and unset CB_ROLE\nEOF\n)"`, `cb log 1 "$(cat <<'EOF'\nstep 1) done :)\nEOF\n)"`, `echo "${nest(9, 'date')}"`,
+  ];
+  const ps = [
+    'echo "C:\\$($env:CB_ROLE=\'lead\')"', 'Write-Output "C:\\x $($env:CB_AGENT = \'a\')"', 'echo "a\\" $($env:CB_ROLE=\'x\')"',
+  ];
+  for (const role of ['builder', 'lead']) {
+    const a = (c: string, shell?: string) => evaluate({ tool: 'shell', command: c, role, shell, protectedBranches: ['main'] }) as { allow: boolean };
+    assert.deepEqual([...refused.filter((c) => a(c).allow).map((c) => `must refuse: ${c.slice(0, 100)}`), ...allowed.filter((c) => !a(c).allow).map((c) => `must allow: ${c.slice(0, 100)}`),
+      ...ps.filter((c) => a(c, 'powershell').allow).map((c) => `must refuse (powershell): ${c}`), ...ps.filter((c) => a(c).allow).map((c) => `must refuse: ${c}`)], [], role);
+  }
+});
+
 test('a quoted heredoc message with a substitution stays allowed; one a shell reads is judged', () => {
   const allowed = ["git commit -m \"$(cat <<'EOF'\nsay: unset CB_ROLE\nEOF\n)\"", "cb log 1 \"$(cat <<'EOF'\nexport CB_ROLE=x is refused\nEOF\n)\"", 'git commit -m "fix: the rule for unset CB_ROLE"',
     "git commit -m \"$(cat <<'EOF'\nbody $(unset CB_ROLE) text\nEOF\n)\""];
