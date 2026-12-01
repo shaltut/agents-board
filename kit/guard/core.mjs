@@ -6841,6 +6841,27 @@ function calledIn(text, cwd, deployHost) {
   return calls;
 }
 
+// #5046: --% (bare, or quoted: '--%' and "--%" do it too in Windows PowerShell 5.1 and pwsh 7) stops PowerShell's parsing, so
+// the rest of its line goes to the native program as it stands, the quotes of its words no longer joining them: cb squad
+// '--%' 'trust demo' reaches node as squad trust demo. The command is read again with the quotes after the token gone, so the
+// words the program receives are the words the rules see. A line with the token and no command before it is read the same
+// (when unsure, refuse is the extra reading, never less). Linear: one scan for the token, one pass over each line after it
+const STOP_TOKEN = /(?<![\w-])([\x22\x27]?)--%\1(?![\w-])/;
+function stopParsed(text) {
+  if (!text.includes('--%')) return null;
+  let out = '', at = 0, found = false;
+  const re = new RegExp(STOP_TOKEN.source, 'g');
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    if (m.index < at) continue;
+    let end = text.indexOf('\n', m.index);
+    if (end < 0) end = text.length;
+    out += text.slice(at, m.index) + ' --% ' + text.slice(m.index + m[0].length, end).replace(/[\x22\x27]/g, ' ');
+    at = end;
+    re.lastIndex = end;
+    found = true;
+  }
+  return found ? out + text.slice(at) : null;
+}
 export function evaluate(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
   try {
@@ -6855,7 +6876,8 @@ export function evaluate(req) {
     }
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
-      const spellings = readings(command).flatMap((r) => unredirected(r)); // #4776, #4803
+      // #4776, #4803; #5046: and each again as PowerShell passes it after a --% token
+      const spellings = readings(command).flatMap((r) => unredirected(r)).flatMap((r) => { const stop = stopParsed(r); return stop === null ? [r] : [r, stop]; });
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
         const shown = revealed(written);

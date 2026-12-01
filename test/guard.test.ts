@@ -3955,3 +3955,24 @@ test('#4923, #5061: long runs of search words, quotes and separators are read in
     withinBudget(`${name}, judged`, (again) => evaluate({ tool: 'shell', command: small + ' '.repeat(again), role: 'builder', shell: 'bash' }), budget);
   }
 });
+
+// #5046: a --% token, bare or quoted, stops PowerShell's parsing: the rest of the line reaches the program word by word
+test('#5046: the words after a --% token are judged as the program receives them', () => {
+  const ev = (command: string, role = 'builder', shell?: string) => evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] });
+  const refused = [
+    `cb squad '--%' 'trust demo'`, `cb squad "--%" "trust demo"`, `cb squad --% 'trust demo'`, `cb squad '--%' 'trust' demo`, `cb squad '--%' trust 'demo'`,
+    `git '--%' 'push origin main'`, `git "--%" "push -f origin feat/x"`, `echo hi; cb squad '--%' 'trust demo'`, `cb squad '--%' 'trust demo' | cat`,
+  ];
+  for (const command of refused) for (const shell of [undefined, 'powershell']) assert.equal(ev(command, 'builder', shell).allow, false, `must refuse: ${command} (${shell})`);
+  // ordinary uses of the token stay allowed
+  const allowed = [`icacls x --% /grant 'u:(F)'`, `cmd --% /c dir "a b"`, `cb log 1 'the --% token is text'`, `echo '--%'`, `cb squad up --% x`, `cb tell lead 'use --% here'`];
+  for (const command of allowed) assert.equal(ev(command).allow, true, `must allow: ${command}`);
+});
+
+test('#5046: long runs of --% tokens, quotes and lines are read in linear time', () => {
+  const budget = machineBudget();
+  const kb = (s: string) => s.repeat(Math.ceil(200000 / s.length));
+  for (const [name, command] of [['tokens', kb(`cb '--%' 'a b' `)], ['lines', kb(`cb --% 'a b'\n`)], ['quotes', `cb --% ${kb("'a' ")}`], ['bare', kb('--% ')], ['near', kb('x--% --%y ')]]) {
+    withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
