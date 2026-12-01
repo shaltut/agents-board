@@ -37,7 +37,7 @@ import { codeSha } from './release.ts';
 import { writeFault } from '../kit/fault-line.mjs';
 import { readReceipt, writeReceipt, RECEIPT_RETRY_MS, type DeliveryReceipt, type ReceiptMark } from './relay-receipt.ts';
 import { isNetworkError } from './survive.ts';
-import { cooperativeRestart, restartRequested, clearRestart } from './relay-restart.ts';
+import { cooperativeRestart, restartRequested, clearRestart, RESTART_GRACE_MS } from './relay-restart.ts';
 
 // the path this relay was started with: a release flip (cb update) changes what it points at (started-as.ts)
 const SELF = startedAs(process.argv[1], import.meta.filename);
@@ -883,19 +883,21 @@ let signalled = false;
 for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => {
   if (signalled) return;
   signalled = true; log(`stopped by ${s}; draining before exit`);
+  // A single inbox can contain several sequential submissions; give a started push the explicit-restart grace.
+  const drainMs = checkPushing ? RESTART_GRACE_MS : SIGNAL_DRAIN_MS;
   const limit = setTimeout(() => {
-    if (receipt && !receiptSaved) {
-      const msg = `signal drain deadline: ${pastedLines} pasted lines lack complete marks and receipt; ids ${pastedIds.join(', ')}; replacement may re-paste; inspect the pane`;
+    if (pastedLines > 0) {
+      const msg = `signal drain deadline: ${pastedLines} pasted lines lack complete marks; ids ${pastedIds.join(', ')}; replacement may re-paste; inspect the pane`;
       log(msg);
       writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'SIGNAL_DELIVERY_UNCONFIRMED', msg,
-        machine: M, pane: PANE, actor: receipt.scope.actor, agent: adapter.kind,
-        release: codeNow()?.slice(0, 10), ms: SIGNAL_DRAIN_MS, exit: 1 });
+        machine: M, pane: PANE, actor: receipt?.scope.actor ?? seat.actor ?? null, agent: adapter.kind,
+        release: codeNow()?.slice(0, 10), ms: drainMs, exit: 1 });
     } else log('signal drain deadline reached; exiting');
     leaving = true;
     keepCopies(); release();
     void unbridge();
     process.exit(1);
-  }, SIGNAL_DRAIN_MS);
+  }, drainMs);
   const finishSignal = async (code: number) => {
     keepCopies(); release(); await unbridge();
     clearTimeout(limit); // the same overall bound covers bridge cleanup too
