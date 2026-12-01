@@ -2068,16 +2068,17 @@ const MAX_REPEATS = 16;
 function bestWindow(run: (again: number) => unknown, now: () => number) {
   const first = bestRun(run, 1, now, () => 0);
   const need = MIN_STEPS * clockStep(now);
-  // (30 percent over: the first reading is the best of three runs and the window's is not, so it can come out a little short)
-  const repeats = Math.min(MAX_REPEATS, Math.max(1, Math.ceil(1.3 * need / Math.max(first.ms, 0.001))));
-  if (repeats === 1) return first;
-  let best = Infinity, again = 8;
+  if (first.ms >= need) return first;
+  // runs are added until the window itself reaches 20 steps (never a count worked out from an estimate), then the window is divided
+  // by the runs it took; the best of three windows counts. A window that hits MAX_REPEATS short of 20 steps is not measurable.
+  let best = Infinity, bestRuns = 1, again = 8;
   for (let w = 0; w < 3; w++) {
     const from = now();
-    for (let j = 0; j < repeats; j++) run(again++);
-    best = Math.min(best, now() - from);
+    let runs = 0, spent = 0;
+    do { run(again++); runs++; spent = now() - from; } while (spent < need && runs < MAX_REPEATS);
+    if (spent / runs < best / bestRuns) { best = spent; bestRuns = runs; }
   }
-  return { ms: best / repeats, window: best, budget: 1, load: 0 };
+  return { ms: best / bestRuns, window: best, budget: 1, load: 0 };
 }
 function grownLike(full: (again: number) => unknown, quarter: (again: number) => unknown, now = cpuNow, pairs = 1) {
   const seen = Array.from({ length: pairs }, () => ({ a: bestRun(full, 1, now, () => 0), b: bestWindow(quarter, now) }))
