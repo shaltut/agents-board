@@ -3255,6 +3255,8 @@ function freshLaunch(name, a, hosts, role, vars) {
   if (name === 'schtasks') return a.some((x) => /^[/-](?:create|run|change)$/i.test(x)) ? name : null;
   if (/^(?:register|start|set)-scheduled(?:task|job)$/.test(name)) return name;
   if (name === 'explorer' && a.some((x) => /\.(?:bat|cmd|ps1|exe|com|lnk|vbs|js|hta|msi|sh|py)$/i.test(unquote(x)))) return name;
+  // #5160: tmux has no --help of its own (-h on a subcommand is an option: split-window -h): only a bare -h, --help or -V reads the usage
+  if (name === 'tmux' && only(/^(?:-h|--help|-V)$/)) return null;
   if (name === 'tmux') {
     let i = 0;
     while (i < a.length && a[i].startsWith('-') && a[i] !== '-V') i += /^-[LSfcT]$/.test(a[i]) ? 2 : 1;
@@ -3267,6 +3269,15 @@ function freshLaunch(name, a, hosts, role, vars) {
     while (i < a.length && a[i].startsWith('-')) i += HERDR_OPT_ARG.has(a[i]) ? 2 : 1;
     const sub = a.slice(i).filter((x) => !x.startsWith('-')).slice(0, 2).map(unquote);
     if (role === 'lead' && LEAD_HERDR.has(sub.join(' '))) return null;
+    // #5160: --help or -h after the subcommand's own words (at most two), and nothing else, prints a manual and starts nothing:
+    // a third word is a target, any other flag may carry text
+    // a redirect (2>&1, 2>/dev/null, > file) is not a word of the command; a lone > or 2> takes the next word as its file
+    const rest = [];
+    for (let k = i; k < a.length; k++) {
+      if (/^(?:\d?>>?|&>>?)$/.test(a[k])) k++;
+      else if (!/^(?:\d?>>?|&>>?)\S/.test(a[k])) rest.push(a[k]);
+    }
+    if (rest.some((x) => /^(?:--help|-h)$/.test(x)) && rest.filter((x) => x.startsWith('-')).every((x) => /^(?:--help|-h)$/.test(x)) && rest.length - rest.filter((x) => x.startsWith('-')).length <= 2) return null;
     return sub.some((x) => HERDR_RUNS.has(x)) ? `herdr ${sub.join(' ')}` : null;
   }
   return null;
