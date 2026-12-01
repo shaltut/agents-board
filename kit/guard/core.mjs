@@ -915,7 +915,8 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     const isCommand = quoted(raw, w, name, piped[k]);
     for (let i = 0; i < w.length; i++) {
       if (/["']/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i)) {
-        const inner = scanCommands(w[i], names, fn, quoted, isHit, true);
+        // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
+        const inner = scanCommands(w[i].slice(ATTACHED_STRING.exec(raw[i])?.[0].length ?? 0), names, fn, quoted, isHit, true);
         if (inner) return inner;
       }
     }
@@ -2544,7 +2545,7 @@ function gitCallWrites(w, atCommand, runsEnv) {
 // expansion after one of these launchers (sudo $GIT checkout ...), with the argument-position rule. A PowerShell
 // assignment ($x = ...) is not a command word.
 const LAUNCHERS = new Set(['sudo', 'doas', 'env', 'command', 'builtin', 'exec', 'nohup', 'nice', 'timeout', 'gtimeout', 'time', 'stdbuf',
-  'ionice', 'watch', 'parallel', 'strace', 'ltrace', 'xargs', 'npx', 'pnpx', 'bunx', 'pnpm', 'npm', 'yarn', 'bun', 'ssh', 'eval', 'coproc',
+  'ionice', 'taskset', 'chrt', 'watch', 'parallel', 'strace', 'ltrace', 'xargs', 'npx', 'pnpx', 'bunx', 'pnpm', 'npm', 'yarn', 'bun', 'ssh', 'eval', 'coproc',
   'chronic', 'unbuffer', 'flock', 'setsid', 'script', 'runas', 'start', 'start-process', 'find', 'fd', 'busybox', 'wsl', 'winpty']);
 const PS_ASSIGN = /^\$[\w:.{}]+(?:[+\-*/]?=.*)?$/;
 // Every git command name, read or write (PR 77 round 3: a list of only the writing ones missed merge-file, stage and a
@@ -2964,6 +2965,11 @@ function envChangesSeat(seg) {
         if (!/^[A-Za-z_]\w*$/.test(name) || SEAT_VAR.test(name)) return true;
         continue;
       }
+      // -C and --chdir take the folder as their value: it is not the command that ends the options
+      if (/^(?:--chdir|-[0v]*C)$/.test(x)) {
+        j++;
+        continue;
+      }
       if (x.startsWith('-') || /^[A-Za-z_]\w*=/.test(x)) continue;
       i = j - 1; // the command: an env further on is read from there
       break;
@@ -3143,7 +3149,7 @@ function seatVarChangeOne(command, takerText, typed = true) {
 // herdr pane read, wsl -l, schtasks /query). Anywhere: WMI's Win32_Process Create and wmic process call create. In code
 // an interpreter runs: a child given an env of its own (env: {} or env= without process.env or os.environ, clearEnv,
 // unsetenv_others, os.exec*e and os.spawn*e), a delete or pop of a name the guard cannot read, EnvironmentVariables.Clear().
-const FRESH_WRAP = new Set(['nohup', 'time', 'nice', 'command', 'builtin', 'exec', 'xargs', 'setsid', 'stdbuf', 'ionice', 'then', 'do', 'else', 'if', 'while',
+const FRESH_WRAP = new Set(['nohup', 'time', 'nice', 'command', 'builtin', 'exec', 'xargs', 'setsid', 'stdbuf', 'ionice', 'taskset', 'chrt', 'then', 'do', 'else', 'if', 'while',
   'until', '!', '{', 'call', 'start', 'start-process', 'saps', 'busybox', 'coproc']);
 // a cheap first test: a segment that names none of the launchers is not walked word by word
 const FRESH_NAME = /sudo|doas|su\b|runuser|pkexec|runas|psexec|ssh|mosh|systemd-run|\bat\b|batch|crontab|launchctl|wsl|schtasks|scheduled|explorer|tmux|screen|herdr/i;
