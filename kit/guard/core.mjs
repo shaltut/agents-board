@@ -241,14 +241,9 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
 const COMMENT_QUOTE = /["'`\u2018-\u201f]/;
 const ANSI_QUOTED = /\$'(?:\\[\s\S]|[^'\\])*'/y;
 const ANY_HEADER = /<<-?[ \t]*(["']?)\\?([A-Za-z_]\w*)\1/y;
-// bodies (#5250, #5252): and each heredoc body that holds a quote left out. Bash reads no quote in a body, but the rules that
-// pair quotes did: it's in a body paired with a later 'x' and the lines between (gh pr merge 5) read as quoted text. This
-// reading is only beside the command as written, which holds every body and is judged as before (PR 325: no body is masked)
-export function uncommented(text, bodies = false) {
-  if (!text.includes('#') && !(bodies && text.includes('<<'))) return text;
+export function uncommented(text) {
+  if (!text.includes('#')) return text;
   const ends = lineIndex(text, END_LINE), open = [], pending = [];
-  // a body's quote can hide only what a quote after the body pairs with, so no later quote: no extra reading
-  const lastQuote = bodies ? Math.max(text.lastIndexOf('"'), text.lastIndexOf("'")) : -1;
   let out = '', done = 0, i = 0, ansi = true, block = true;
   const comment = (to) => {
     const said = text.slice(i, to);
@@ -259,12 +254,7 @@ export function uncommented(text, bodies = false) {
     const c = text[i];
     if (c === '\n' && pending.length) { // the heredoc bodies start here: their quotes are not the command's
       let at = i;
-      for (const id of pending) {
-        const e = ends(id, at);
-        // bodies: the body goes (its end line stays), in this reading only; the command as written holds it
-        if (bodies && e && lastQuote >= e[1] && /["']/.test(text.slice(at, e[0]))) { out += text.slice(done, at); done = e[0]; }
-        at = e?.[1] ?? at;
-      }
+      for (const id of pending) at = ends(id, at)?.[1] ?? at;
       pending.length = 0;
       i = at > i ? at : i + 1;
       continue;
@@ -301,7 +291,51 @@ export function uncommented(text, bodies = false) {
   return done ? out + text.slice(done) : text;
 }
 // the command, and where it differs the reading without its comment quotes
-const withBodyQuotes = (text) => { const bare = uncommented(text, true); return bare === text ? [text] : [text, bare]; };
+// #5250, #5252: bash reads no quote in a heredoc body, but the rules that pair quotes did: it's in a body paired with a later
+// 'x', and the lines between (gh pr merge 5, an export of a seat variable) were read as quoted text. This reading leaves each
+// body that holds a quote out (its end line stays), and is judged BESIDE the command as written, which holds every body
+// and is judged as before (PR 325: no body is masked); so it can only add blocks. The delimiter is read as bash reads it:
+// the whole word after << or <<-, up to a blank or an operator, quotes and backslashes removed (END-X, E"O"F, 'E.F', 1, ''
+// ended by an empty line). A word that cannot be read that way (a $, a backtick, an unclosed quote) fails closed: from that
+// header on, no quote is a quote, so nothing after it is read as quoted text. One pass over the lines, each read once
+const HERE_WORD = /<<(-?)[ \t]*((?:'[^'\n]*'|"[^"$\x60\\\n]*"|\\\S|[^\s;&|<>()'"\\$\x60])*)(['"$\x60]?)/y;
+function withoutQuotedBodies(text) {
+  if (!text.includes('<<') || !/["']/.test(text)) return [text];
+  const lines = text.split('\n');
+  // quoted[i]: does a quote stand on line i or after it (a body's quote hides something only if one follows the body)
+  const quoted = new Uint8Array(lines.length + 1);
+  for (let i = lines.length - 1; i >= 0; i--) quoted[i] = quoted[i + 1] || /["']/.test(lines[i]) ? 1 : 0;
+  const out = [];
+  let changed = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    out.push(line);
+    if (!line.includes('<<')) continue;
+    const delims = [];
+    for (let from = line.indexOf('<<'); from >= 0; from = line.indexOf('<<', from + 2)) {
+      if (line[from + 2] === '<' || line[from - 1] === '<') continue; // a here-string, or the rest of <<<
+      HERE_WORD.lastIndex = from;
+      const m = HERE_WORD.exec(line);
+      if (!m) continue;
+      if (m[3] || /[$\x60]/.test(m[2])) // fail closed: nothing after this header is read as quoted text
+        return [text, out.join('\n') + '\n' + lines.slice(i + 1).join('\n').replace(/["']/g, ' ')];
+      delims.push({ tabs: m[1] === '-', word: m[2].replace(/['"\\]/g, '') });
+      from = HERE_WORD.lastIndex - 2;
+    }
+    let j = i + 1;
+    for (const d of delims) {
+      const from = j;
+      while (j < lines.length && (d.tabs ? lines[j].replace(/^\t+/, '') : lines[j]) !== d.word) j++;
+      const body = lines.slice(from, j);
+      if (j < lines.length && quoted[j + 1] && body.some((b) => /["']/.test(b))) changed = true;
+      else out.push(...body);
+      if (j < lines.length) out.push(lines[j++]);
+    }
+    i = j - 1;
+  }
+  return changed ? [text, out.join('\n')] : [text];
+}
+const withBodyQuotes = (text) => withoutQuotedBodies(text);
 const withUncommented = (text) => { const bare = uncommented(text); return bare === text ? [text] : [text, bare]; };
 
 const TEXT_WRITER = /^[ \t]*(?:cb[ \t]|cat[ \t]*>>?[ \t]*\S|git[ \t]+commit\b.*-F[ \t]+-)/;
