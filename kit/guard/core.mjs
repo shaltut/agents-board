@@ -4282,14 +4282,30 @@ const HOME_RELATIVE = new RegExp(String.raw`(?<![^\s\x22\x27=>(,])(?:\.[\\/]+)?(
 // a cd that ends at the home folder: no target (bash's cd alone), or the home word, then redirects at most
 const CD_HOME = new RegExp(String.raw`^[\s({]*(?:(?:cd|chdir)(?![\w-])(?:[ \t]+(?:-\w+|--|\/d))*(?=[ \t]*(?:\d?[<>]|[)}]|$))|(?:cd|chdir|pushd|sl|set-location|push-location)[ \t]+(?:(?:-\w+|--|\/d)[ \t]+)*${QUOTE}?${HOME_WORD}[\\/]*${QUOTE}?(?![^\s)}<>]))`, 'i');
 const HOME_ITSELF = /^(?:~|\/root|(?:[a-z]:|(?:\/(?:mnt|cygdrive))?\/[a-z])?\/(?:users|home)\/[^/]+)$/i;
+// cd - (and Set-Location -): back to the folder before
+const HOME_BACK = /^[\s({]*(?:cd|chdir|sl|set-location)[ \t]+(?:--[ \t]+)?-[ \t]*(?=[)}<>]|$)/i;
 function homeRead(raw, cwd) {
   if (!HOME_HINT.test(raw)) return null;
   let home = HOME_ITSELF.test(standingIn(cwd) ?? '');
+  // whether the folder before this one was home (cd -), and the folders pushd left (popd)
+  let before = home;
+  const stack = [];
   const spelled = stripMessages(raw).replace(HOME_QUOTES, '').replace(SEGMENTS, (seg) => {
     const homeward = CD_HOME.test(seg);
-    if (homeward || CD.test(seg) || POPS.test(seg)) {
+    if (HOME_BACK.test(seg)) {
+      [home, before] = [before, home];
+      return seg;
+    }
+    if (POPS.test(seg)) {
+      before = home;
+      home = stack.length ? stack.pop() : false;
+      return seg;
+    }
+    if (homeward || CD.test(seg)) {
       // a cd to a relative .gemini or .agents from the home folder goes to the home's
       const into = home && !homeward ? seg.replace(HOME_RELATIVE, '~/') : seg;
+      if (/^\s*(?:pushd|push-location)/i.test(seg)) stack.push(home);
+      before = home;
       home = homeward;
       return into;
     }

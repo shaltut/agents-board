@@ -2212,3 +2212,18 @@ test('#5106: cd into a relative agent folder from home, cd -, and a parent folde
   assert.deepEqual(refused.filter((r) => run(...r).allow).map((r) => `must refuse: ${r}`), []);
   assert.deepEqual(allowed.filter((r) => !run(...r).allow).map((r) => `must allow: ${r}`), []);
 });
+
+// #5106 third review: cd - goes back to the previous folder, pushd and popd keep a stack of them
+test('#5106: cd - and popd return to the previous folder, home or not', () => {
+  const run = (command: string, cwd?: string) => evaluate({ tool: 'shell', command, role: 'builder', cwd });
+  const refused: [string, string?][] = [
+    ['cd ~ && cd /tmp && cd - && echo x > .gemini/settings.json'], ['cd /tmp && cd - && echo x > .gemini/settings.json', '/home/u'],
+    ['cd C:/tmp; cd -; Set-Content .gemini/settings.json x', 'C:/Users/u'], ['pushd ~ && pushd /tmp && popd && echo x > .agents/hooks.json'],
+    ['cd ~ && pushd /tmp && popd && echo x > .gemini/settings.json'],
+  ];
+  const allowed: [string, string?][] = [
+    ['cd /tmp && cd - && echo x > .gemini/styleguide.md'], ['cd ~ && cd /tmp && echo x > .gemini/styleguide.md'], ['cd /tmp && pushd ~ && popd && echo x > .gemini/styleguide.md'],
+  ];
+  assert.deepEqual(refused.filter((r) => run(...r).allow).map((r) => `must refuse: ${r}`), []);
+  assert.deepEqual(allowed.filter((r) => !run(...r).allow).map((r) => `must allow: ${r}`), []);
+});
