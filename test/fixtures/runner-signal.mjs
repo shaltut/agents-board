@@ -17,10 +17,10 @@ if (action && trace) {
       setTimeout(() => done(null, '', ''), 30); return {};
     }
     if (command === 'powershell.exe') {
-      const at = args.indexOf('-RecordsBase64');
-      if (at >= 0) {
+      const input = args[args.indexOf('-Command') + 1]?.match(/\$recordsJsonBase64 = '([A-Za-z0-9+/=]+)'/);
+      if (input) {
         fs.appendFileSync(trace, 'owned-stop\n');
-        const rows = JSON.parse(Buffer.from(args[at + 1], 'base64').toString('utf8')).map((r) => {
+        const rows = JSON.parse(Buffer.from(input[1], 'base64').toString('utf8')).map((r) => {
           const root = roots.get(Number(r.pid));
           const killed = !!root && root.child.kill('SIGKILL');
           return { index: r.index, status: killed ? 'killed' : 'gone' };

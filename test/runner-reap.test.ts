@@ -27,10 +27,10 @@ for (const scenario of ['reused', 'exited', 'timeout']) test(`#5230 review: ${sc
       setImmediate(() => done(Object.assign(new Error('synthetic timeout'), { code: 'ETIMEDOUT' }), '', ''));
       return {};
     }
-    const old = args.indexOf('-Command'), input = args.indexOf('-RecordsBase64');
-    const driver = [ '-NoProfile', '-NonInteractive', '-File', resolve('test/fixtures/reap-processes.ps1'),
-      '-Scenario', scenario, '-RecordsBase64', input < 0 ? Buffer.from(JSON.stringify([record])).toString('base64') : args[input + 1]!,
-      ...(old < 0 ? ['-ProductionScript', resolve('cli/runner-reap.ps1')] : ['-CommandBase64', Buffer.from(args[old + 1]!).toString('base64')]) ];
+    const source = args[args.indexOf('-Command') + 1]!;
+    const mock = readFileSync(resolve('test/fixtures/reap-processes.ps1'), 'utf8');
+    const driver = ['-NoProfile', '-NonInteractive', '-Command',
+      `& {\n${mock}\n} -Scenario '${scenario}' -RecordsBase64 '${Buffer.from(JSON.stringify([record])).toString('base64')}' -CommandBase64 '${Buffer.from(source).toString('base64')}'`];
     return real(command, driver, { ...options, env: { ...process.env, CB_TEST_REAP_KILLS: kills } }, (error, out, err) => {
       if (error) driverErrors.push(/FullyQualifiedErrorId\s*:\s*([^\r\n]+)/.exec(String(err))?.[1] ?? String(error.code));
       done(error, out, err);

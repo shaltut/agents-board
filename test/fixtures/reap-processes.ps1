@@ -1,4 +1,4 @@
-param([string]$Scenario, [string]$RecordsBase64, [string]$ProductionScript, [string]$CommandBase64)
+param([string]$Scenario, [string]$RecordsBase64, [string]$CommandBase64)
 $ErrorActionPreference = 'Stop'
 $RecordsJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RecordsBase64))
 $record = @($RecordsJson | ConvertFrom-Json)[0]
@@ -21,8 +21,5 @@ function Get-CimInstance {
   return [pscustomobject]@{ ProcessId = [int]$record.pid; ParentProcessId = 0;
     CreationDate = $born; CommandLine = "node -- $($record.mark)" }
 }
-if ($CommandBase64) { Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($CommandBase64))) }
-else {
-  # All process lookups resolve to the fake above; its Kill method only appends a synthetic ID.
-  & $ProductionScript -RecordsBase64 $RecordsBase64
-}
+# All process lookups resolve to the fake above; its Kill method only appends a synthetic ID.
+Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($CommandBase64)))
