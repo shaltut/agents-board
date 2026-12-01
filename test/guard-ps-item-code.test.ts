@@ -141,3 +141,21 @@ test('#4880 round five: child shells by name or path, Add-Type and pipes into a 
   }
   assert.deepEqual(bad, []);
 });
+
+// round six (PR 377 review at 77c29f2)
+test('#4880 round six: -File - and start run the item; a literal script path is exempt; zsh is a shell; a word in quotes is text', () => {
+  const refused = [
+    'gci | % { $_ | pwsh -NoProfile -File - }', 'gci job.bat | % { start $_ -Wait }', 'gci | % { zsh -c $_ }', 'gci | % { fish -c $_ }', 'gci | % { dash -c $_ }', 'gci | % { ksh -c $_ }', 'gci | % { sh $_ }', 'gci | % { bash -c $_ }',
+    'gci | % { env bash -c $_ }', 'gci | % { sudo sh -c $_ }',
+  ];
+  const allowed = [
+    'gci | % { bash ./x.sh -sync $_.Name }', 'gci | % { sh ./run.sh $_.Name }', 'gci | % { bash scripts/build.sh $_.FullName }', 'Write-Host "bash: $($_.Name)"', "Write-Host 'sh and start $_'", 'gci | % { pwsh -File build.ps1 $_ }',
+    'gci | % { zsh ./z.sh $_ }',
+  ];
+  const bad: string[] = [];
+  for (const role of ROLES) for (const shell of ['powershell', undefined]) {
+    for (const c of refused) if (ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must refuse: ${c}`);
+    for (const c of allowed) if (!ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must allow: ${c}`);
+  }
+  assert.deepEqual(bad, []);
+});

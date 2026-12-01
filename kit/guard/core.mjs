@@ -5696,16 +5696,23 @@ const PS_ITEM = /\$(?:_|psitem|input)(?![\w:])|\$\{(?:_|psitem|input)\}/i;
 // sh, by name or by path) refuses unless it runs -File with a literal script path; Add-Type and a pipe into a shell are run words too.
 // Start-Process, saps, Invoke-Item and ii count only as a command word (not inside quotes or a -replace pattern); an alias or function:
 // made from text, -ArgumentList, $input and the rest of the list stay
-const PS_RUN_WORDS = /(?<![\w$-])(?:iex|invoke-expression|icm|invoke-command|set-alias|new-alias|sal|nal|add-type)(?![\w-])|\[scriptblock\]|addscript|invokereturnasis|\.invoke\w*\s*\(|psobject\.methods|\.\s*(?:'[^']{0,80}'|"[^"]{0,80}")\s*\(|(?<![\w$-])(?:alias|function):|-argumentlist|(?:^|[;|{(=,\n&]|\breturn\b)[ \t]*(?:&[ \t]*)?(?:start-process|saps|invoke-item|ii)(?![\w-])/i;
+const PS_RUN_WORDS = /(?<![\w$-])(?:iex|invoke-expression|icm|invoke-command|set-alias|new-alias|sal|nal|add-type)(?![\w-])|\[scriptblock\]|addscript|invokereturnasis|\.invoke\w*\s*\(|psobject\.methods|\.\s*(?:'[^']{0,80}'|"[^"]{0,80}")\s*\(|(?<![\w$-])(?:alias|function):|-argumentlist|(?:^|[;|{(=,\n&]|\breturn\b)[ \t]*(?:&[ \t]*)?(?:start-process|saps|start|invoke-item|ii)(?![\w-])/i;
 const PS_CALL_TARGET = /(?:^|[;|{(=,\n]|&&|\|\||\breturn\b)[ \t]*[.&][ \t]*[$'"({\[@]/i;
-const CHILD_SHELL = /(?<![\w$.-])(?:pwsh|powershell|cmd|bash|sh)(?:\.exe)?(?![\w.-])/gi;
-// a child shell that runs a script file by a literal path, with no command string
-const CHILD_FILE = /^[^;|\n]*?[ \t]-file[ \t]+[\w.\/\\:~-]+/i;
+// A child shell counts as a command word only (a word in quotes, Write-Host "bash: $($_.Name)", is text), after the wrappers that run one
+const CHILD_SHELL = /(?:^|[;|{(\n&=,]|\breturn\b)[ \t]*(?:[&.][ \t]*)?(?:(?:env|sudo|nohup|time|exec|command|call|start|xargs)[ \t]+(?:-\S+[ \t]+)*)*["']?((?:[\w.:~$\/-]*[\/])?(?:pwsh|powershell|cmd|bash|sh|zsh|fish|dash|ksh|csh|tcsh)(?:\.exe)?)["']?(?![\w.-])/gi;
+// a PowerShell child that runs a script file by a literal path (not - : that reads the script from stdin), with no command string; a
+// bash-like child whose first argument is a literal script path (not an option, not the item), where later words are the script's own
+const CHILD_FILE = /^[^;|\n]*?[ \t]-file[ \t]+(?!-(?:[ \t]|$))[\w.\/\:~-]+/i;
+const CHILD_SCRIPT = /^[ \t]+(?![-$])[\w.\/\:~][\w.\/\:~-]*/;
 const CHILD_STRING = /[ \t](?:-[a-z]{0,6}c|-c[a-z]*|-e[a-z]*|\/c|\/k|--command)(?![\w-])/i;
 function childShells(text) {
   for (const m of text.matchAll(CHILD_SHELL)) {
-    const rest = text.slice(m.index, m.index + 400);
-    if (!(CHILD_FILE.test(rest) && !CHILD_STRING.test(rest.split(/[;|\n]/)[0]))) return true;
+    const rest = text.slice(m.index + m[0].length, m.index + m[0].length + 400);
+    const name = m[1].replace(/^.*[\/]/, '').toLowerCase().replace(/\.exe$/, '');
+    if (name === 'pwsh' || name === 'powershell') {
+      if (CHILD_FILE.test(rest) && !CHILD_STRING.test(rest.split(/[;|\n]/)[0])) continue;
+    } else if (name !== 'cmd' && CHILD_SCRIPT.test(rest)) continue;
+    return true;
   }
   return false;
 }
