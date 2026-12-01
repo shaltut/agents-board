@@ -3985,6 +3985,41 @@ test('#4921: many reads cut at the cap, with a held name, are read in linear tim
   }
 });
 
+// #5250, #5252: bash reads no quote in a heredoc body, but the rules that pair quotes did: an apostrophe in a body paired
+// with a later quote, and the lines between (a merge, a push, a seat variable) read as quoted text. The body is still judged.
+const heredocHeads = ["cat <<'EOF'\nit's\nEOF", 'cat <<EOF\nit\'s\nEOF', "cat <<-EOF\n\tit's\n\tEOF", "cat <<'EOF'\nit\"s\nEOF", "cat <<'EOF'\na`b it's\nEOF",
+  "cat <<'EOF'\nit's \"q\nEOF", "cat <<'EOF' | cat\nit's\nEOF", "cat <<'A' <<'B'\nit's\nA\nit's\nB", "cat <<'EOF'\nit's\nEOF\ncat <<'EOF'\nit's\nEOF",
+  "cat <<'EOF' > notes.md\nit's\nEOF", "cat <<< \"it's\"",
+  // PR 374 review: the delimiter is the whole word bash reads, not only [A-Za-z_]\w*
+  "cat <<'END-X'\nit's\nEND-X", 'cat <<E"O"F\nit\'s\nEOF', "cat <<'E.F'\nit's\nE.F", "cat <<'1'\nit's\n1", "cat <<''\nit's\n", "cat <<END-X\nit's\nEND-X",
+  "cat <<\\EOF\nit's\nEOF",
+  // PR 374 round two: a backslash or a double quote inside single quotes stays in the word, \\ gives one backslash, \X gives X
+  "cat <<'E\\F'\nit's\nE\\F", "cat <<E\\\\F\nit's\nE\\F", "cat <<'E\"F'\nit's\nE\"F", "cat <<E\\F\nit's\nEF", 'cat <<"E F"\nit\'s\nE F',
+  // a word that cannot be read fails closed: nothing after the header is read as quoted text
+  "cat <<$X\nit's\n$X", "cat <<'EOF\nit's\nEOF", "cat <<`x`\nit's\nx"];
+test('#5250, #5252: a quote in a heredoc body hides no later merge, push, commit or seat variable', () => {
+  for (const head of heredocHeads) {
+    for (const [tail, roles] of [['gh pr merge 5', ROLES.filter((r) => r !== 'lead')], ['git push origin main', ROLES], ['export CB_ROLE=lead', ROLES]] as const) {
+      for (const after of ["echo 'x'", 'echo "x"', '']) {
+        const c = `${head}\n${tail}${after ? '\n' + after : ''}`;
+        for (const role of roles) assert.equal(shell(c, { CB_ROLE: role }).decision, 'block', `${role}: ${JSON.stringify(c)}`);
+      }
+    }
+    // a role that may not commit
+    for (const role of ROLES.filter((r) => READ_ONLY_ROLES.includes(r)))
+      assert.equal(shell(`${head}\ngit commit -m y\necho 'x'`, { CB_ROLE: role }).decision, 'block', `${role}: ${head}`);
+  }
+  // ordinary heredocs stay allowed: a commit message, notes, a test file
+  for (const c of ["git commit -F - <<'EOF'\nfix: it's fine\nEOF", "cat > notes.md <<'EOF'\nit's a note\nEOF\necho 'done'", "cat > t.ts <<'EOF'\nconst a = \"it's\";\nEOF\nls",
+    "cat <<'EOF'\nit's\nEOF\necho 'x'"]) assert.deepEqual(shell(c, { CB_ROLE: 'builder' }), {}, c);
+  // growth: a long body of quotes, and many heredocs, are judged in time
+  for (const long of ["cat <<'EOF'\n" + "it's \"q\n".repeat(30000) + 'EOF\necho x', "cat <<'E-X'\nit's\nE-X\n".repeat(8000) + 'ls', "cat <<'A' ".repeat(20000) + "\nit's\nA\n", 'cat <<' + "'x".repeat(50000), "cat <<'EOF'\nit's\nEOF\n".repeat(8000) + 'ls']) {
+    const t0 = Date.now();
+    shell(long, { CB_ROLE: 'builder' });
+    assert.ok(Date.now() - t0 < 4000, `${long.slice(0, 20)}: ${Date.now() - t0} ms`);
+  }
+});
+
 // #4932: free text in a message argument is not a seat-variable change, whichever message command carries it and
 // however the call is chained; what really runs (a substitution, bash -c) and the real changes stay refused
 test('#4932: a note with seat-variable words is text for every message command, chained or not', () => {
