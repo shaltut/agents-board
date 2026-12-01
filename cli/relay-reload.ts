@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 export const RELAY_LOAD_TIMEOUT_MS = 15_000;
 // Enough for the initial empty-inbox check, without giving a broken candidate Node's machine-sized default heap.
 export const RELAY_LOAD_HEAP_MB = 128;
+// The young generation adds three semi-spaces; its machine-sized default can exceed the old-space bound.
+export const RELAY_LOAD_SEMI_SPACE_MB = 8;
 export const RELAY_LOAD_OUTPUT_BYTES = 64 * 1024;
 const PROBE = fileURLToPath(new URL('./relay-load.mjs', import.meta.url));
 
@@ -16,7 +18,7 @@ export function relayLoads(file: string): Promise<boolean> {
   return new Promise((resolve) => {
     try {
       // The candidate can install signal handlers while loading: the deadline must forcibly stop this child.
-      execFile(process.execPath, [`--max-old-space-size=${RELAY_LOAD_HEAP_MB}`, '--permission', '--allow-fs-read=*', PROBE, file],
+      execFile(process.execPath, [`--max-old-space-size=${RELAY_LOAD_HEAP_MB}`, `--max-semi-space-size=${RELAY_LOAD_SEMI_SPACE_MB}`, '--permission', '--allow-fs-read=*', PROBE, file],
         { env, windowsHide: true, timeout: RELAY_LOAD_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: RELAY_LOAD_OUTPUT_BYTES, encoding: 'utf8' },
         (error, stdout) => resolve(!error && stdout.trim() === 'cb-relay-load-ok'));
     } catch { resolve(false); }
