@@ -6,7 +6,7 @@ import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deny, parseCodexInput, runCodexShim } from '../kit/guard/shim-codex.mjs';
+import { HANDLED_TOOLS, deny, parseCodexInput, runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { ROLES } from '../kit/guard/core.mjs';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
@@ -654,4 +654,51 @@ test('update_plan is allowed; view_image is a read with the secret rule; spawn_a
     assert.equal(run(call('view_image', input, { cwd: '/w' }), b).out.hookSpecificOutput?.permissionDecision, 'deny', JSON.stringify(input));
   }
   assert.equal(run(call('spawn_agent', { message: 'x' }), b).out.hookSpecificOutput?.permissionDecision, 'deny');
+});
+
+// #5143: Codex's own sub-agent tools (namespace collaboration; names as the hook sends them, namespace and name joined, as
+// clockcurr_time and webrun are; B1's live capture: collaborationspawn_agent). They are named, and refused in a board seat, for
+// every role and with every environment, until a live check shows a child's own tool calls reach this hook with the seat's role:
+// the refusal says why and names #5143. There is no switch.
+const AGENT_NAMES = ['collaborationspawn_agent', 'collaborationsend_input', 'collaborationresume_agent', 'collaborationwait', 'collaborationwait_agent',
+  'collaborationclose_agent', 'collaborationsend_message', 'collaborationfollowup_task', 'collaborationassign_agent_task'];
+test('#5143: the collaboration tools are refused in a board seat, by name, with a line that names the card; outside a seat they pass', () => {
+  const input = { task_name: 'review', fork_turns: 'all', message: 'review the claims change' };
+  for (const name of AGENT_NAMES) {
+    for (const role of ROLES) {
+      const refused = run(call(name, input), { CB_ROLE: role }).out.hookSpecificOutput;
+      assert.equal(refused.permissionDecision, 'deny', `${name} as ${role}`);
+      assert.match(refused.permissionDecisionReason, /#5143/, name);
+      assert.match(refused.permissionDecisionReason, new RegExp(name), name);
+      assert.doesNotMatch(refused.permissionDecisionReason, /unrecognized tool/, name);
+    }
+    // a seat launched without a role is still a broken launch; outside a seat the owner's own Codex passes
+    assert.equal(run(call(name, input), { CB_AGENT: 'codex' }).out.hookSpecificOutput?.permissionDecision, 'deny', `${name} without a role`);
+    assert.equal(run(call(name, input)).stdout, '{}', `${name} outside a seat`);
+  }
+});
+
+test('#5143: no environment variable lets a sub-agent tool through; only these names, only with an object input', () => {
+  const input = { message: 'x' };
+  // the switch the first draft had: it must not exist, whatever it is set to
+  for (const v of ['1', 'true', 'yes', '0', '']) {
+    for (const name of ['CB_CODEX_SUBAGENTS', 'CB_ALLOW_SUBAGENTS', 'CB_ALLOW_ASK']) {
+      assert.equal(run(call('collaborationspawn_agent', input), { CB_ROLE: 'builder', [name]: v }).out.hookSpecificOutput.permissionDecision, 'deny', `${name}=${v}`);
+    }
+  }
+  const lookAlikes = ['collaborationspawn_agents', 'collaboration.spawn_agent', 'collaboration spawn_agent', 'spawn_agent', 'Collaborationspawn_agent', 'collaborationspawn_agent ',
+    'collaborationspawn', 'collaborationlist_agents', 'collaboration', 'collaborationspawn_agent\n', 'xcollaborationspawn_agent', 'collaborationSPAWN_AGENT', 'collaborationspawn_agent2'];
+  for (const name of lookAlikes) {
+    const r = run(call(name, input), { CB_ROLE: 'builder' }).out.hookSpecificOutput;
+    assert.equal(r.permissionDecision, 'deny', name);
+    assert.match(r.permissionDecisionReason, /^Blocked: unrecognized tool/, name);
+  }
+  // not an object, or no input: unreadable
+  for (const bad of ['x', 1, null, [], undefined]) {
+    const raw = JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'collaborationspawn_agent', ...(bad === undefined ? {} : { tool_input: bad }) });
+    assert.equal(run(raw, { CB_ROLE: 'builder' }).out.hookSpecificOutput.permissionDecision, 'deny', JSON.stringify(bad));
+  }
+  // the parser names the kind; the tool list the seat start check reads is unchanged
+  assert.deepEqual(parseCodexInput(call('collaborationspawn_agent', input)), { ok: true, tool: 'agent', name: 'collaborationspawn_agent' });
+  assert.equal(HANDLED_TOOLS.some((n: string) => n.startsWith('collaboration')), false);
 });
