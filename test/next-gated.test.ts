@@ -35,14 +35,14 @@ test('cb next takes an ordinary card past a gated one, and one that merely menti
   const sql = await db();
   const g = await add(sql, '[GATED] parked');
   const mention = await add(sql, 'document the GATED label');
-  assert.match(cb(['next', 'demo']).stdout, new RegExp(`#${mention}\b`));
+  assert.match(cb(['next', 'demo']).stdout, new RegExp(`#${mention}(?![0-9])`));
   assert.equal((await status(sql, g)).status, 'next');
 });
 
 test('cb next still takes a gated card assigned to the seat', async () => {
   const sql = await db();
   const own = await add(sql, '[GATED] mine', [], 'B1@pc');
-  assert.match(cb(['next', 'demo']).stdout, new RegExp(`#${own}\b`));
+  assert.match(cb(['next', 'demo']).stdout, new RegExp(`#${own}(?![0-9])`));
   assert.equal((await status(sql, own)).status, 'in_progress');
 });
 
