@@ -1887,7 +1887,8 @@ function secretReadOne(command, shell) {
 // reader whose operand is not a literal (a $ word, a %var%, a substitution, a backtick, {} or xargs itself) is refused: the reader
 // may be reading what the first one named. A reader of literal files, or a command that only names the secret for a non-reader
 // (echo $p, ls $p), is as before. One test per segment
-const VARIABLE_OPERAND = /[$%]\{?[\w@#*?!(]|\$\(|\x60|\{\}|(?<![\w.-])xargs(?![\w.-])/;
+// (a substitution with no variable in it, head -1 `git ls-files | head -1`, carries no name from another segment: only a $name, ${..}, %var%, {} or xargs does)
+const VARIABLE_OPERAND = /[$%]\{?[\w@#*?!]|\{\}|(?<![\w.-])xargs(?![\w.-])/;
 function readsAcross(cut) {
   let named = false, reader = false;
   for (const whole of cut) {

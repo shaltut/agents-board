@@ -31,7 +31,7 @@ test('loops and variables over other files, and a secret named but not read, sta
   passes([
     'for f in a.txt b.txt; do cat $f; done', 'echo a.txt | xargs cat', 'p=a.txt; cat $p', 'ls .env; cat README.md', 'ls .env && echo done', 'cat .env.example', 'p=.env.example; cat $p', 'for f in .env; do echo $f; done',
     'p=.env; echo $p', 'p=.env; ls $p', 'for f in .env; do wc -c $f; done', 'docker compose --env-file .env up -d', 'node --env-file=.env app.js; cat $LOG', 'for f in src/*.ts; do cat $f; done',
-    'git ls-files | xargs cat', 'ls | xargs cat',
+    'git ls-files | xargs cat', 'ls | xargs cat', 'head -1 `git ls-files | head -1`; ls -la .env', 'ls -la .env; cat $(git ls-files | head -1)', 'ls .env; wc -l $(ls src)',
   ]);
 });
 
