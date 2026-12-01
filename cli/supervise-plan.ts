@@ -160,7 +160,7 @@ export function planTick(i: TickInput): TickPlan {
   const room = (n: string) => {
     if (startsLeft <= 0) return false;
     if (isMac(n) && macRoom <= 0) {
-      plan.capacity = `Mac session cap is ${MAC_CAP} across all projects; waiting Mac seats cannot start or restore yet`;
+      plan.capacity = `${project}: Mac session cap is ${MAC_CAP} across all projects (live sessions plus planned starts); waiting Mac seats deferred. Inspect usage: herdr --machine macbook agent list; later ticks retry when a slot is free`;
       return false;
     }
     return true;
