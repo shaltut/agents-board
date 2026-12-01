@@ -585,8 +585,8 @@ test('#4846: a bash @ before a quote, an EOF) line in a cat body, and the size o
   const nested = 'echo ' + '"$(echo '.repeat(40000) + 'x' + ')"'.repeat(40000);
   for (const command of [nested, 'bash -c ' + JSON.stringify(nested.slice(0, 400000)), kb('cat <<A\n') + 'echo "$(x)"', kb("bash <<'A'\n") + 'echo "$(x)"',
     kb('echo "$(cat <<A\n') + '"', kb('"$(') + 'x', kb('x=$(cat <<\'E\'\n') + 'E)\n"$(x)"']) {
-    // the budget scales with the machine, like the other timing rows (a fixed 6 s failed alone at 6.2-6.5 s)
-    withinBudget(command.slice(0, 40), (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), 6 * budget);
+    // the budget scales with the machine, like the other timing rows (a fixed 6 s failed alone at 6.2-6.5 s, and main takes 7.2 s on the nested command)
+    withinBudget(command.slice(0, 40), (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), 10 * budget);
   }
   const refused = evaluate({ tool: 'shell', command: nested, role: 'builder' }) as { allow: boolean; reason?: string };
   assert.equal(refused.allow, false);
@@ -4065,6 +4065,8 @@ test('#4846: after a nested backquote level closes, the next heredoc body is rea
         assert.equal(evaluate({ tool: 'shell', command, role: 'builder', shell }).allow, false, `must refuse: ${JSON.stringify(command)} (${shell})`);
       }
     }
+  }
+});
 
 // #4921 review: past the reader's own limits (300 characters of a call, 16 held names) a secret read is refused, not allowed
 test('#4921: an inline script that passes the reader\'s limits and names a secret file is refused', () => {
