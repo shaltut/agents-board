@@ -17,7 +17,7 @@ const cb = (args: string[], env: Record<string, string> = {}) => {
   return { status: r.code, stdout: r.out, stderr: r.err };
 };
 const add = async (sql: any, title: string, labels: string[] = [], assignee: string | null = null) =>
-  Number((await sql`select cb.task_add(project => 'demo', title => ${title}, status => 'next', labels => ${JSON.stringify(labels)}::jsonb, assignee => ${assignee})`)[0].task_add);
+  Number((await sql`select cb.task_add(project => 'demo', title => ${title}, status => 'next', labels => ${sql.json(labels)}, assignee => ${assignee})`)[0].task_add);
 const status = async (sql: any, id: number) => (await sql`select status, assignee from cb.tasks where id = ${id}`)[0];
 
 test('cb next skips a [GATED] title and a gated tag, says so, and leaves them in Next', async () => {
