@@ -928,7 +928,62 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   return null;
 }
 const GIT = new Set(['git']);
-const EXEC_PATH_PLUMBING = /git-remote-|remote-https?|remote-ftps?|remote-ext|git-(?:receive-pack|http-push|send-pack|daemon|svn|lfs)\b|(?:receive|http|send)-pack|http-push/i;
+// A command start whose program path is built from git's exec path is refused for every role (the helpers and the plumbing live there,
+// and a listing, a glob, a join or a variable can spell any of them): a command in whose text git --exec-path is run, and one of
+// whose command starts is not a plain literal word (a variable or substitution, a parenthesis, a glob, a join, a path starting with
+// . or ..). A program name read in full that is not plumbing (ls, echo, man, cd) is no hit, and text that only names git
+// --exec-path and a helper is none either. Each segment is read once, from its start: linear
+const EXEC_PATH_RUN = /(?<![\w.-])git(?:\.exe)?[ \t]+(?:-[\w-]+[ \t]+)*--exec-path(?![\w=-])/;
+const EXEC_DYNAMIC = /[$`*?\[(]|^\.{1,2}[\\/]|^~|\+/;
+// the length of a leading NAME=value word (the value may hold quotes, a substitution or backticks), or 0
+function assignmentLength(text) {
+  const head = /^[A-Za-z_]\w*\+?=/.exec(text);
+  if (!head) return 0;
+  let i = head[0].length, depth = 0;
+  for (; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') i++;
+    else if (c === '"' || c === "'") {
+      const end = text.indexOf(c, i + 1);
+      if (end < 0) return text.length;
+      i = end;
+    } else if (c === '`') {
+      const end = text.indexOf('`', i + 1);
+      if (end < 0) return text.length;
+      i = end;
+    } else if (c === '$' && text[i + 1] === '(') {
+      depth++;
+      i++;
+    } else if (c === ')' && depth > 0) depth--;
+    else if (depth === 0 && /\s/.test(c)) break;
+  }
+  return i;
+}
+function execPathProgram(command) {
+  if (!command.includes('--exec-path') || !EXEC_PATH_RUN.test(command)) return null;
+  for (const segment of command.match(/[^;&|\n]+/g) ?? []) {
+    let text = segment.replace(/^[\s{!]+/, ''), launched = false;
+    // leading assignments (p=$(git --exec-path)), launchers and the options of a launcher
+    for (let guard = 0; guard < 64 && text !== ''; guard++) {
+      const skip = assignmentLength(text);
+      if (skip > 0) {
+        text = text.slice(skip).replace(/^\s+/, '');
+        continue;
+      }
+      const first = /^\S+/.exec(text)?.[0] ?? '';
+      if (first === '' || first.length === text.length) break;
+      if (LAUNCHERS.has(cmdName(first)) && cmdName(first) !== 'find') launched = true;
+      else if (!(launched && first.startsWith('-'))) break;
+      text = text.slice(first.length).replace(/^\s+/, '');
+    }
+    // a PowerShell assignment ($q = git --exec-path) starts no program
+    if (/^\$[\w:.{}]+\s*[-+*\/]?=/.test(text)) continue;
+    // the command word: quoted pieces and the text between them, up to the next blank outside quotes
+    const word = /^(?:"[^"]*"|'[^']*'|[^\s"'])+/.exec(text)?.[0] ?? '';
+    if (word !== '' && EXEC_DYNAMIC.test(word)) return word.slice(0, 40);
+  }
+  return null;
+}
 const GIT_PROGRAMS = new Set(['git-http-push', 'git-send-pack', 'git-receive-pack', 'git-daemon', 'git-svn', 'git-lfs', 'git-remote-*']);
 // the index of git's subcommand: past git's own options (git -C <path> -c k=v push)
 function gitSub(w, i) {
@@ -1115,7 +1170,11 @@ function pushProgram(name, args, role) {
   // no seat needs a git server, and receive-pack can be switched on by an option, -c daemon.receivepack or a config write: git daemon
   // is refused in every form, which makes those routes moot
   if (name === 'daemon') return `git daemon serves a repository (and pushes, if receive-pack is switched on by an option or a setting): no seat needs a git server; ${PUSH_WHY}`;
-  if (name === 'svn' && args.some((x) => SVN_WRITES.has(x.toLowerCase()))) return `git svn ${args.find((x) => SVN_WRITES.has(x.toLowerCase()))} writes to the server: ${PUSH_WHY}`;
+  if (name === 'svn') {
+    // the subcommand is the first word that is not an option: git svn log --grep branch only reads
+    const sub = args.find((x) => !x.startsWith('-'))?.toLowerCase();
+    if (sub && SVN_WRITES.has(sub)) return `git svn ${sub} writes to the server: ${PUSH_WHY}`;
+  }
   if (name === 'lfs' && READ_ONLY_ROLES.includes(role) && args.find((x) => !x.startsWith('-'))?.toLowerCase() === 'push') return `git lfs push uploads objects: ${readsOnly(role)}`;
   return null;
 }
@@ -5432,10 +5491,10 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (git) return git;
   // #5251: the same programs run by their own name or path (git-remote-https, /usr/lib/git-core/git-receive-pack, git-http-push.exe),
   // where a command starts
-  // A program whose path is built from git's exec path (a call operator, a substitution at a command start, a variable, a cd into it
-  // and a relative name) is one of those programs run by a name the scan above cannot see: the command that holds git --exec-path
-  // and the name of one of them is refused for every role (printing git --exec-path alone stays allowed)
-  if (/--exec-path/.test(command) && EXEC_PATH_PLUMBING.test(command)) return `a program reached through git's exec path (git-remote-*, receive-pack, http-push, send-pack, daemon, svn) pushes past the role rules: ${PUSH_WHY}`;
+  // A command start whose program path is built from git's exec path (execPathProgram): a call operator, a substitution, a variable, a
+  // listing or glob, a join, or a cd into it and a relative name
+  const built = execPathProgram(command);
+  if (built) return `a program whose path is built from git's exec path (${built}) can be any helper or plumbing there and pushes past the role rules: run the program by its own name, ${PUSH_WHY}`;
   const programs = scanCommands(unbrace(command), GIT_PROGRAMS, (w, i) => {
     if (!isCommandWord(w, i)) return null;
     const name = cmdName(w[i]);

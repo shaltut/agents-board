@@ -61,6 +61,9 @@ test('#5251: long runs of plumbing words are judged in linear time', () => {
     ['helper words', (k) => 'git remote-https '.repeat(10000 * k) + 'x'], ['git-remote names', (k) => 'git-remote-https a; '.repeat(8000 * k)], ['daemon options', (k) => 'git daemon ' + '--export-all '.repeat(20000 * k)],
     ['svn words', (k) => 'git svn fetch; '.repeat(10000 * k)], ['lfs words', (k) => 'git lfs pull; '.repeat(10000 * k)], ['long path word', (k) => '/' + 'a/'.repeat(50000 * k) + 'git-http-push x'],
     ['prefix names', (k) => 'git-remote- '.repeat(20000 * k)],
+    // the exec-path reader: many segments, long assignment values, many launchers
+    ['exec-path segments', (k) => 'git --exec-path; ls; '.repeat(8000 * k)], ['assignments', (k) => 'git --exec-path; ' + 'p=$(git --exec-path) '.repeat(10000 * k) + 'ls'], ['launchers', (k) => 'git --exec-path; ' + 'env sudo nice '.repeat(10000 * k) + 'ls'],
+    ['open substitutions', (k) => 'git --exec-path; p=' + '$('.repeat(20000 * k)], ['long words', (k) => 'git --exec-path; ' + 'a'.repeat(200000 * k)], ['quotes', (k) => 'git --exec-path; ' + '"a" '.repeat(20000 * k)],
   ];
   const time = (c: string) => {
     const from = performance.now();
