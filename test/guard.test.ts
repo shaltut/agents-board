@@ -1504,7 +1504,7 @@ test('long runs that match nothing are judged in time', () => {
     return [['backslashes before a quote', `cp x ${'\\'.repeat(n)}" x`], ['backslashes before a bracket', `ls x${'\\'.repeat(n)}( x`],
       ['slashes in a move into the board Pi folder', `cd ~/.claude-board; ls; cd pi-agent${'/'.repeat(n)} x`], ['slashes in a move into the Pi folder', `cd ~/.pi; ls; cd agent${'/'.repeat(n)} x`]];
   };
-  const runOf = (command: string) => (again: number) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' });
+  const runOf = (command: string) => sized((again: number) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), command);
   for (const kib of [100, 200, 400, 800]) {
     const smaller = new Map(make(kib / 4));
     for (const [name, command] of make(kib)) withinBudgetOrGrowth(`${name}, ${kib} KB`, runOf(command), runOf(smaller.get(name)!), budget); // #5227
@@ -2032,11 +2032,15 @@ function withinBudget(name: string, run: (again: number) => unknown, base: numbe
 // cannot be judged by that budget under load: it is judged by growth instead. The same case at a quarter of the size is timed
 // the same way, and the time must grow like the text: 4 times the text may take at most 8 times as long (linear is 4,
 // quadratic 16). The smaller run must really be smaller (the case's text shrinks with it), so a case of fixed size gets no pass
+// "Really smaller" is read off the text, not the clock: a case registers the length of its text (sized), and one that did not,
+// or whose smaller form is not at most a third of it, is judged by its budget alone
 const GROWTH_BOUND = 8;
+const textLength = new WeakMap<object, number>();
+const sized = <T extends (again: number) => unknown>(run: T, command: string): T => (textLength.set(run, command.length), run);
 function grownLike(full: (again: number) => unknown, quarter: (again: number) => unknown) {
   const a = bestRun(full, 1, cpuNow, () => 0), b = bestRun(quarter, 1, cpuNow, () => 0);
-  const ratio = a.ms / Math.max(b.ms, 1);
-  return { big: a.ms, small: b.ms, ratio, fine: ratio < GROWTH_BOUND && b.ms * 1.5 < a.ms };
+  const ratio = a.ms / Math.max(b.ms, 1), big = textLength.get(full), small = textLength.get(quarter);
+  return { big: a.ms, small: b.ms, ratio, fine: ratio < GROWTH_BOUND && big !== undefined && small !== undefined && small * 3 <= big };
 }
 function withinBudgetOrGrowth(name: string, run: (again: number) => unknown, quarter: ((again: number) => unknown) | undefined, base: number) {
   const { ms, budget, load } = bestRun(run, base);
@@ -2085,10 +2089,11 @@ test('#5227: the timing rows count CPU time: a wait passes, quadratic work fails
 test('#5227: the growth check passes linear work and fails quadratic work, and a case that does not shrink gets no pass', () => {
   const quadratic = (n: number) => () => { let x = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) x += (i ^ j) & 1; return x; };
   const linear = (n: number) => () => { let x = 0; for (let i = 0; i < n * 30000; i++) x += (i ^ n) & 1; return x; };
-  assert.equal(grownLike(quadratic(8000), quadratic(2000)).fine, false, 'quadratic growth must fail');
-  assert.equal(grownLike(linear(8000), linear(2000)).fine, true, 'linear growth must pass');
-  const fixed = grownLike(linear(4000), linear(4000));
-  assert.equal(fixed.fine, false, 'a case of fixed size is not judged by growth');
+  const text = (fn: () => number, n: number) => sized(fn, 'x'.repeat(n)); // the text the case stands for, by length
+  assert.equal(grownLike(text(quadratic(8000), 8000), text(quadratic(2000), 2000)).fine, false, 'quadratic growth must fail');
+  assert.equal(grownLike(text(linear(8000), 8000), text(linear(2000), 2000)).fine, true, 'linear growth must pass');
+  assert.equal(grownLike(text(linear(4000), 4000), text(linear(4000), 4000)).fine, false, 'a case of fixed size is not judged by growth');
+  assert.equal(grownLike(linear(8000), linear(2000)).fine, false, 'a case that did not register its text is not judged by growth');
 });
 
 test('#4832: a busy machine gets more time, read from the load beside the run; a real slowdown still fails', () => {
@@ -2220,7 +2225,7 @@ test('long commands stay fast', () => {
   const big = 'git add ' + 'src/feature/file-0000.ts '.repeat(Math.round(8500 * kb / 200)); // about 200 KB
   const heredocThen600KB = "cat > notes.txt <<'EOF'\n" + 'a line of notes\n'.repeat(37500); // no end line
   const heredocHeaders600KB = "cat > a <<'EOF'\n".repeat(37500); // each header without its end line
-  const asBuilder = (command: string) => (again = 0) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: ['development'] });
+  const asBuilder = (command: string) => sized((again = 0) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: ['development'] }), command);
   const kb200 = (s: string) => s.repeat(Math.ceil(kb * 1000 / s.length));
   const escaped = '\\"'.repeat(Math.round(100000 * kb / 200));
   const tail100KB = 'x '.repeat(Math.round(50000 * kb / 200));
