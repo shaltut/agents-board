@@ -2488,19 +2488,21 @@ function pipeOwnPath(name, rest) {
 // the writers PIPE_WRITER names, and the ones that write a file named by a target word: Tee-Object -FilePath, Export-Csv and
 // Export-Clixml, Compress-Archive and Expand-Archive -DestinationPath, Invoke-WebRequest and Invoke-RestMethod -OutFile. Tools that
 // take no target word (git, npm, pip, tee) are left to the fence's own rules
-const TAINT_WRITER = new RegExp(PIPE_WRITER.source.replace('(remove-item|', '(tee-object|export-csv|epcsv|export-clixml|compress-archive|expand-archive|invoke-webrequest|iwr|invoke-restmethod|irm|remove-item|'), 'i');
+const TAINT_WRITER = new RegExp(PIPE_WRITER.source.replace('(remove-item|', '(tee-object|tee|export-csv|epcsv|export-clixml|compress-archive|expand-archive|invoke-webrequest|iwr|invoke-restmethod|irm|remove-item|'), 'i');
 const TAINT_VALUE_OPTION = /^-(?:uri|method|headers|body|contenttype|timeoutsec|useragent|compressionlevel|maximumredirection|proxy|websession)$/i;
-const TAINT_SWITCH = /^-(?:usebasicparsing|useb|notypeinformation|skipcertificatecheck)$/i;
+const TAINT_SWITCH = /^-(?:usebasicparsing|useb|notypeinformation|skipcertificatecheck|a|i|p)$/i;
+// a word the shell computes: a variable, a splat, a parenthesis, a backtick. A tool with no target word (git add, npm install) holds none
+const COMPUTED_WORD = /[$@(\x60]/;
 const TAINT_ITEM = /(?<![\w-])(?:get-item|gi|get-childitem|gci|resolve-path|rvpa|convert-path|cvpa|get-itemproperty|gp)(?![\w-])|\[(?:system\.)?io\.(?:file|fileinfo|directory|directoryinfo)\]|new-object[ \t]+(?:-typename[ \t]+)?[\x22\x27]?(?:system\.)?io\.(?:fileinfo|directoryinfo)/i;
 // a .NET call that writes, moves, copies, deletes or opens for writing: [IO.File]'s and [IO.Directory]'s statics, a StreamWriter,
 // BinaryWriter or FileStream (::new or New-Object) and Microsoft.VisualBasic's FileSystem. Each call's arguments are read to 300
 // characters, once. A call that opens with read access alone ('Read', OpenRead) is none; the access is the first of Read,
 // Write, ReadWrite (a later ReadWrite is the share mode: Open(p, 'Open', 'Read', 'ReadWrite'))
 const DOTNET_HEAD = new RegExp([
-  String.raw`\[(?:system\.)?io\.(?:file|directory|fileinfo|directoryinfo)\][ \t]*::[ \t]*(?:write|append|delete|move|copy|replace|create|open(?!read|text)|set|encrypt|decrypt)\w*`,
-  String.raw`\[(?:system\.)?io\.(?:streamwriter|binarywriter|filestream)\][ \t]*::[ \t]*new`,
+  String.raw`(?:\(?\[(?:system\.)?io\.(?:file|directory|fileinfo|directoryinfo)\][ \t]*\)?|\$\w{1,64})[ \t]*::[ \t]*(?:write|append|delete|move|copy|replace|create|open(?!read|text)|set|encrypt|decrypt)\w*`,
+  String.raw`(?:\(?\[(?:system\.)?io\.(?:streamwriter|binarywriter|filestream)\][ \t]*\)?|\$\w{1,64})[ \t]*::[ \t]*new`,
   String.raw`new-object[ \t]+(?:-typename[ \t]+)?[\x22\x27]?(?:system\.)?io\.(?:streamwriter|binarywriter|filestream)`,
-  String.raw`\[microsoft\.visualbasic\.fileio\.filesystem\][ \t]*::[ \t]*(?:delete|write|copy|move|rename)\w*`,
+  String.raw`(?:\(?\[microsoft\.visualbasic\.fileio\.filesystem\][ \t]*\)?|\$\w{1,64})[ \t]*::[ \t]*(?:delete|write|copy|move|rename)\w*`,
 ].join('|'), 'gi');
 const DOTNET_ANY = new RegExp(DOTNET_HEAD.source, 'i'); // (a global regex keeps its position between tests)
 const DOTNET_READS = /(?<![\w.])(?:read|openread|opentext)(?![\w.])/i;
@@ -2553,13 +2555,13 @@ function ownTarget(name, rest) {
   return [path ?? positional[0], newName ?? positional[1]].filter((x, i) => i === 0 || x !== undefined);
 }
 // does this segment, in a command that holds a fenced item, write somewhere other than a plain unfenced word?
-function taintedWrite(seg) {
+function taintedWrite(seg, genericWrite) {
   const m = TAINT_WRITER.exec(seg);
   // (piped input only supplies content: a writer with a plain unfenced path of its own writes only there, as #5124 reads it)
   if (m) {
     const own = ownTarget(m[1], seg.slice(m.index + m[0].length));
     if (!own || !own.every(plainTarget)) return true;
-  }
+  } else if (COMPUTED_WORD.test(seg) && !DOTNET_ANY.test(seg) && genericWrite()) return true; // curl -o $f, Start-Transcript -Path $f, cmd /c copy x $f
   DOTNET_HEAD.lastIndex = 0;
   for (let h; (h = DOTNET_HEAD.exec(seg));) {
     const args = seg.slice(h.index + h[0].length, h.index + h[0].length + 300);
@@ -5083,7 +5085,8 @@ function segmentsWrite(text, printed, parent, statements) {
     // #5154: after an item command on a fenced path, a writer needs a plain unfenced target
     // (decided over the whole command before any writer is judged: a writer written before the item command can run after it, in a
     // loop, a filter or a script block; the cost: rm $x; $x = gi F is refused)
-    if (itemSeen && (TAINT_WRITER.test(seg) || DOTNET_ANY.test(seg) || seg.includes('>')) && taintedWrite(seg)) return FENCE;
+    if (itemSeen && (TAINT_WRITER.test(seg) || DOTNET_ANY.test(seg) || seg.includes('>') || (COMPUTED_WORD.test(seg) && writes(seg, printed, () => reads(index))))
+      && taintedWrite(seg, () => writes(seg, printed, () => reads(index)))) return FENCE;
     if (piped && pipeWrites(seg)) return FENCE;
     object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
     [from, end] = [names || inFence || piped, index + line.length];

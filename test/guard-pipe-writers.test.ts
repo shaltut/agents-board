@@ -228,6 +228,24 @@ test('#5154: git, npm and pip stay allowed beside an item command; Tee-Object, E
   }
 });
 
+// #5154 round five: tee and a computed word are judged again
+test('#5154: tee, curl -o, Start-Transcript, cmd /c copy and a .NET call through a parenthesised type are refused when the target is computed; plain tools stay allowed', () => {
+  const F = '.claude/settings.json';
+  const refused = [
+    `$f = gi ${F}; 'x' | tee $f`, `$f = gi ${F}; tee -FilePath $f`, `$f = gi ${F}; curl.exe -o $f https://x`, `$f = gi ${F}; Start-Transcript -Path $f`,
+    `$f = gi ${F}; cmd /c copy /y notes.txt $f`, `$f = gi ${F}; ([IO.File])::Delete($f.FullName)`, `$f = gi ${F}; ([IO.File])::WriteAllText($f.FullName, 'x')`, `$f = gi ${F}; $t = [IO.File]; $t::Delete($f.FullName)`,
+    `$f = gi ${F}; ([IO.StreamWriter])::new($f.FullName)`, `$f = gi ${F}; ([Microsoft.VisualBasic.FileIO.FileSystem])::DeleteFile($f.FullName)`, `gi ${F} | Out-Null; tee ${F}`, `gi ${F} | Out-Null; tee $x`,
+    `gi ${F} | Out-Null; wget -O $o https://x`, `gi ${F} | Out-Null; Start-Transcript $o`,
+  ];
+  const allowed = [
+    `gi ${F} | Out-Null; tee out.txt`, `gi ${F} | Out-Null; tee -a out.txt`, `gi ${F} | Out-Null; git add -A; git status`, `gi ${F} | Out-Null; npm install`, `gi ${F} | Out-Null; pip install x`,
+    `gi ${F} | Out-Null; ([IO.File])::ReadAllText('notes.txt')`, `gi ${F} | Out-Null; ([IO.File])::WriteAllText('out.txt', 'x')`, `gi ${F} | Out-Null; curl.exe https://x`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
 test('#5154: long runs of variables, carriers and .NET calls are read in linear time', () => {
   const F = '.claude/settings.json';
   const cases: [string, (k: number) => string][] = [
