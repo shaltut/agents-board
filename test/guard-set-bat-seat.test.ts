@@ -47,3 +47,40 @@ test('#5165: long runs of set -- and program names are judged in linear time', (
     'declare -n ' + 'r=x '.repeat(50000), 'Set-Content ' + 'env:A '.repeat(40000), 'export ' + 'A\\=1 '.repeat(40000)]) ask(command);
   assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
 });
+
+// PR 333 check (lead): the spliced text is one more reading beside the revealed one, never in place of it; and what a set -- can expand
+// to is capped (doubling, and many segments each naming a long list)
+test('#5165: set -- splicing adds a reading and is capped', () => {
+  const refused = [
+    String.raw`set -- $'\''; echo $1; g''it push -q origin HEAD:main`, String.raw`set -- $'\''; echo $1; r''m -rf ${T}`, String.raw`set -- x; echo $1; g''it push -q origin HEAD:main`,
+    String.raw`set -- a b; echo "$@"; r''m -rf ${T}`, String.raw`set -- $'\'' $'\''; echo $2; g''it push origin main`,
+    // past the cap: refused, quickly
+    `set -- a b; ${'set -- "$@" "$@"; '.repeat(21)}echo hi`, `set -- a b; ${'set -- "$@" "$@"; '.repeat(40)}echo hi`, `set -- ${'a '.repeat(3000)}; ${'echo $@; '.repeat(3000)}`,
+  ];
+  const allowed = ['set -- a b c; echo "$@"', 'set -- x y; echo $1 $2', 'set -e; echo hi', 'set -- a; set -- "$@" b; echo "$@"', 'set -- a b c d e f g h; echo $@ $@ $@'];
+  for (const role of ['builder', 'lead']) {
+    const started = Date.now();
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 80)}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+    assert.ok(Date.now() - started < 8000, `took ${Date.now() - started} ms`);
+  }
+  // growth: many words, many segments naming them (k and 2k times the size)
+  const cases: [string, (k: number) => string][] = [
+    ['words in one set', (k) => 'set -- ' + 'a '.repeat(1000 * k) + '; echo $1'], ['segments naming a short list', (k) => 'set -- a b c; ' + 'echo $@; '.repeat(8000 * k)],
+    ['many sets', (k) => 'set -- a; '.repeat(8000 * k) + 'echo $1'], ['one long list named a few times', (k) => 'set -- ' + 'a '.repeat(150 * k) + '; echo $@ $@ $@'],
+  ];
+  const time = (c: string) => {
+    const from = performance.now();
+    ask(c);
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
+});
