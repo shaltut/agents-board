@@ -5698,23 +5698,35 @@ const PS_ITEM = /\$(?:_|psitem|input)(?![\w:])|\$\{(?:_|psitem|input)\}/i;
 // made from text, -ArgumentList, $input and the rest of the list stay
 const PS_RUN_WORDS = /(?<![\w$-])(?:iex|invoke-expression|icm|invoke-command|set-alias|new-alias|sal|nal|add-type)(?![\w-])|\[scriptblock\]|addscript|invokereturnasis|\.invoke\w*\s*\(|psobject\.methods|\.\s*(?:'[^']{0,80}'|"[^"]{0,80}")\s*\(|(?<![\w$-])(?:alias|function):|-argumentlist|(?:^|[;|{(=,\n&]|\breturn\b)[ \t]*(?:&[ \t]*)?(?:start-process|saps|start|invoke-item|ii)(?![\w-])/i;
 const PS_CALL_TARGET = /(?:^|[;|{(=,\n]|&&|\|\||\breturn\b)[ \t]*[.&][ \t]*[$'"({\[@]/i;
-// A child shell counts as a command word only (a word in quotes, Write-Host "bash: $($_.Name)" or -replace 'bash','sh', is text), after the
-// wrappers that run one (with their option values: nice -n 5, timeout 5, ionice -c 2, stdbuf -oL, taskset 0x1, chrt -f 10)
-const CHILD_SHELL = /(?:^|[;|{(\n&=]|\breturn\b)[ \t]*(?:[&.][ \t]*)?(?:(?:env|sudo|doas|nohup|time|exec|command|call|start|xargs|nice|ionice|timeout|stdbuf|chrt|taskset|setsid)(?:[ \t]+(?:-\S+|\d[\w.,]*|0x[\da-f]+))*[ \t]+)*((?:[\w.:~$\\/-]*[\\/])?(?:pwsh|powershell|cmd|bash|sh|zsh|fish|dash|ksh|csh|tcsh)(?:\.exe)?)(?![\w.-])/gi;
-// a PowerShell child that runs a script file, a bash-like child whose first argument is a script: the WHOLE word must be a literal path
-// (no dollar, backtick or paren: ./$_ and x$_ are built from the item), not an option (- reads stdin), not under /dev or /proc
-// (/dev/stdin, /proc/self/fd/0), and for -File no command string
-const LITERAL_SCRIPT = String.raw`(?!\/?(?:dev|proc)\/)[\w.\/\\:~][\w.\/\\:~-]*(?=[ \t;|)}]|$)`;
-const CHILD_FILE = new RegExp(String.raw`^[^;|\n]*?[ \t]-file[ \t]+` + LITERAL_SCRIPT, 'i');
-const CHILD_SCRIPT = new RegExp(String.raw`^[ \t]+` + LITERAL_SCRIPT);
-const CHILD_STRING = /[ \t](?:-[a-z]{0,6}c|-c[a-z]*|-e[a-z]*|\/c|\/k|--command)(?![\w-])/i;
-function childShells(text) {
-  for (const m of text.matchAll(CHILD_SHELL)) {
-    const rest = text.slice(m.index + m[0].length, m.index + m[0].length + 400);
-    const name = m[1].replace(/^.*[\\/]/, '').toLowerCase().replace(/\.exe$/, '');
+// A child shell counts as a command word only (a word in quotes, Write-Host "bash: $($_.Name)" or -replace 'bash','sh', is text). A statement
+// starts at a command start; its first word is a shell, or a wrapper (env, sudo, nice, timeout, stdbuf, taskset ...), and after a wrapper the
+// next 8 words are scanned one by one: any child-shell word among them makes the stage a shell (no option grammar, so nothing to backtrack)
+const CMD_START = /(?:[;|{(\n&=]|\breturn\b)[ \t]*(?:[&.][ \t]*)?/g;
+const WRAPPERS = new Set(['env', 'sudo', 'doas', 'nohup', 'time', 'exec', 'command', 'call', 'start', 'xargs', 'nice', 'ionice', 'timeout', 'stdbuf', 'chrt', 'taskset', 'setsid']);
+const CHILD_NAME = /^(?:[\w.:~$\\/-]*[\\/])?(?:pwsh|powershell|cmd|bash|sh|zsh|fish|dash|ksh|csh|tcsh)(?:\.exe)?$/i;
+// a script path that is literal: no dollar, backtick or paren (./$_ and x$_ are built from the item), no option (- reads stdin), and no dev,
+// fd or proc part anywhere in it, in any case (/dev/stdin, //dev/stdin, /./dev/stdin, ../../dev/stdin, /proc/self/fd/0)
+function literalScript(word) {
+  const w = (word ?? '').replace(/[)};]+$/, '');
+  return /^[\w.\/\\:~][\w.\/\\:~-]*$/.test(w) && !/(?:^|[\\/])(?:dev|fd|proc)(?:[\\/]|$)/i.test(w);
+}
+const CHILD_STRING = /^(?:-[a-z]{0,6}c|-c[a-z]*|-e[a-z]*|\/c|\/k|--command)$/i;
+function childShells(raw) {
+  const text = `\n${raw}`; // (a newline starts the first statement, so the boundary above consumes a character)
+  for (const start of text.matchAll(CMD_START)) {
+    const at = start.index + start[0].length;
+    const stage = text.slice(at, at + 600).split(/[;|\n&]/)[0];
+    const words = stage.split(/[ \t]+/).filter(Boolean).slice(0, 10);
+    const first = (words[0] ?? '').replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
+    let at0 = CHILD_NAME.test(words[0] ?? '') ? 0 : -1;
+    if (at0 < 0 && WRAPPERS.has(first)) for (let i = 1; i < Math.min(words.length, 9); i++) if (CHILD_NAME.test(words[i])) { at0 = i; break; }
+    if (at0 < 0) continue;
+    const name = words[at0].replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
+    const args = words.slice(at0 + 1);
     if (name === 'pwsh' || name === 'powershell') {
-      if (CHILD_FILE.test(rest) && !CHILD_STRING.test(rest.split(/[;|\n]/)[0])) continue;
-    } else if (name !== 'cmd' && CHILD_SCRIPT.test(rest)) continue;
+      const file = args.findIndex((w) => /^-file$/i.test(w));
+      if (file >= 0 && literalScript(args[file + 1]) && !args.some((w) => CHILD_STRING.test(w))) continue;
+    } else if (name !== 'cmd' && literalScript(args[0])) continue;
     return true;
   }
   return false;

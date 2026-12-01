@@ -179,3 +179,45 @@ test('#4880 round seven: backslash shell paths, -File -, built or /dev script wo
   }
   assert.deepEqual(bad, []);
 });
+
+// round eight (PR 377 review at 5fb7a59): the wrapper scan is word by word; any dev, fd or proc path part refuses; options before the shell
+test('#4880 round eight: wrappers with any options before a shell, and dev/fd/proc script words in any spelling, run the item', () => {
+  const refused = [
+    'gci | % { env X=1 bash -c $_ }', 'gci | % { env -u X bash -c $_ }', 'gci | % { timeout -s KILL 5 bash -c $_ }', 'gci | % { stdbuf -o L sh -c $_ }', 'gci | % { taskset -c 0-3 bash -c $_ }', 'gci | % { sudo -u root -H bash -c $_ }',
+    'gci | % { bash //dev/stdin $_ }', 'gci | % { bash /./dev/stdin $_ }', 'gci | % { bash ../../dev/stdin $_ }', 'gci | % { bash /DEV/stdin $_ }', 'gci | % { bash /dev/fd/0 $_ }', 'gci | % { sh /proc/self/fd/0 $_ }', 'gci | % { pwsh -File //dev/stdin $_ }',
+    'gci | % { nice -n 5 bash -c $_ }',
+  ];
+  const allowed = ['gci | % { env X=1 bash ./x.sh $_.Name }', 'gci | % { timeout 5 bash scripts/run.sh $_.Name }', 'gci | % { $_.Name -replace "dev","x" }'];
+  const bad: string[] = [];
+  for (const role of ROLES) for (const shell of ['powershell', undefined]) {
+    for (const c of refused) if (ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must refuse: ${c}`);
+    for (const c of allowed) if (!ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must allow: ${c}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test('#4880 round eight: a wrapper followed by many option-like words is judged in linear time', () => {
+  const cases: [string, (k: number) => string][] = [
+    ['taskset options', (k) => 'gci | % { taskset ' + '0x1 '.repeat(2000 * k) + 'x $_ }'], ['many wrappers', (k) => 'gci | % { ' + 'nice '.repeat(10000 * k) + '$_ }'], ['many statements', (k) => 'gci | % { $_ }; '.repeat(8000 * k)],
+    ['many shells', (k) => 'gci | % { sh ./a.sh $_ }; '.repeat(5000 * k)],
+  ];
+  const time = (c: string) => {
+    const from = performance.now();
+    ask(c, 'builder', 'powershell');
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
+  // the shape the review measured: taskset, 28 x 0x1 and one more word took 11 s before the scan went word by word
+  const from = performance.now();
+  ask('gci | % { taskset ' + '0x1 '.repeat(28) + 'x $_ }', 'builder', 'powershell');
+  assert.ok(performance.now() - from < 1000, `took ${Math.round(performance.now() - from)} ms`);
+});
