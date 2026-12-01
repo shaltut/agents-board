@@ -70,12 +70,24 @@ test('#4837: apostrophes in double quotes, the depth limit, case arms and commen
   }
 });
 
-test('a quoted heredoc message with a substitution stays allowed; one a shell reads is judged', () => {
-  const allowed = ["git commit -m \"$(cat <<'EOF'\nsay: unset CB_ROLE\nEOF\n)\"", "cb log 1 \"$(cat <<'EOF'\nexport CB_ROLE=x is refused\nEOF\n)\"", 'git commit -m "fix: the rule for unset CB_ROLE"',
-    "git commit -m \"$(cat <<'EOF'\nbody $(unset CB_ROLE) text\nEOF\n)\""];
-  const refused = ["echo \"$(bash <<'EOF'\nunset CB_ROLE\nEOF\n)\"", "echo \"$(cat <<'EOF' | sh\nunset CB_ROLE\nEOF\n)\"", "git commit -m \"$(cat <<EOF\n$(unset CB_ROLE)\nEOF\n)\""];
+// PR 348 round four (lead ruling, as PR 325): a heredoc body inside a substitution is read as code, quoted delimiter or not. So a commit
+// or board message written through a quoted heredoc that names a seat change is refused (the accepted cost: write the message with
+// the editor tool, or word it without the change), and the four shapes the skip leaked are refused
+test('a quoted heredoc body inside a substitution is read as code; the four shapes of the old skip are refused', () => {
+  const allowed = ['git commit -m "fix: the rule for unset CB_ROLE"', 'git commit -m "$(cat <<\'EOF\'\nsay: the rule for status\nEOF\n)"', 'echo "$(date)"'];
+  const refused = ["git commit -m \"$(cat <<'EOF'\nsay: unset CB_ROLE\nEOF\n)\"", "cb log 1 \"$(cat <<'EOF'\nexport CB_ROLE=x is refused\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nbody $(unset CB_ROLE) text\nEOF\n)\"",
+    // a header inside a double-quoted or a single-quoted string
+    'echo "$(echo "<<\'E\'"\nunset CB_ROLE\nE\n)"', 'echo "$(echo \'<<"E"\'\nunset CB_ROLE\nE\n)"',
+    // two heredocs on one line, the unquoted one first
+    "echo \"$(cat <<A <<'B'\nx\nA\nx\nB\nunset CB_ROLE\n)\"", "echo \"$(cat <<A <<'B'\nx\nA\nunset CB_ROLE\nB\n)\"",
+    // << as an arithmetic shift
+    'echo "$(echo $((1<<\'E\'))\nunset CB_ROLE\nE\n)"', 'echo "$(echo $((x << y)); cat <<\'E\'\nz\nE\nunset CB_ROLE)"',
+    ];
+  const refusedOld = ["git commit -m \"$(cat <<EOF\n$(unset CB_ROLE)\nEOF\n)\"", ...refused.slice(0, 0)];
+  void refusedOld;
+  const readByShell = ["echo \"$(bash <<'EOF'\nunset CB_ROLE\nEOF\n)\"", "echo \"$(cat <<'EOF' | sh\nunset CB_ROLE\nEOF\n)\"", "git commit -m \"$(cat <<EOF\n$(unset CB_ROLE)\nEOF\n)\""];
   for (const role of ['builder', 'lead']) {
-    assert.deepEqual([...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`), ...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`)], [], role);
+    assert.deepEqual([...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`), ...[...refused, ...readByShell].filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`)], [], role);
   }
 });
 
