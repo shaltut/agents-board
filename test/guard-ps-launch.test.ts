@@ -27,7 +27,7 @@ test('a splat of the words of a push to main is that push', () => {
     "$a = 'push','origin','main'; $g = 'git'; & $g @a", "$a = 'push','origin','main'; Invoke-Command { git @a }", "$a = 'push','origin'; $a += 'main'; git @a",
     "$A = 'push','origin','main'; git @a", "$a = 'push', 'origin', 'main'; git @a", 
     "$a = 'push','origin','HEAD:main'; git @a", "$a = 'push','origin','refs/heads/main'; git @a", "$a = '-C','.','push','origin','main'; git @a",
-    "$p = 'push'; $a = $p,'origin','main'; git @a", "$a = 'push','origin','main'\ngit @a",
+    "$a = 'push','origin','main'\ngit @a",
   ], 'builder', PUSH);
   refused(["$a = 'commit','-m','x'; git @a", "$a = 'push','origin','feat/x'; git @a"], 'reviewer', /reviewer session reads and reports/);
   refused(["$a = 'push','-f','origin','feat/x'; git @a", "$a = 'push','--force','origin','feat/x'; & git @a"], 'builder', /force push/);
@@ -116,7 +116,8 @@ test('a method or static call on the list variable makes it unknown', () => {
     "$a = 'push','origin','feat'; $a.SetValue('HEAD:main', 2); git @a", "$a = 'push','origin','main'; [array]::Reverse($a); git @a", "$a = 'push','origin','feat'; $a.Add('x'); git @a",
     "$a = 'push','origin','feat'; [Array]::Copy($b, $a, 3); git @a", "$a = 'push','origin','feat'; $a.Clear(); git @a",
   ]);
-  passes(["$a = 'status'; $n = $a.Length; git @a", "$a = 'status'; $b = $a.Count; git @a"]);
+  // (ruling: any mention of the name between the assignment and the splat makes it unknown, a read of a property too)
+  refused(["$a = 'status'; $n = $a.Length; git @a", "$a = 'status'; $b = $a.Count; git @a"]);
 });
 
 test('a hashtable splat into Start-Process is its parameters', () => {
@@ -160,4 +161,31 @@ test('the readings stay linear', () => {
   ask(`git ${'@a '.repeat(5000)}`);
   ask(`Start-Process git -ArgumentList ${"'x',".repeat(8000)}'y'`);
   assert.ok(Date.now() - t0 < 8000, `took ${Date.now() - t0} ms`);
+});
+
+// PR 369 round four (ruling): a list or hashtable is known only when its name appears nowhere else between its literal assignment and the splat
+test('a name mentioned anywhere else between its assignment and the splat is unknown', () => {
+  const A = "$a = 'push','origin','feat'; ";
+  refused([
+    `${A}$b = $a; $b[2] = 'HEAD:main'; git @a`, `${A}$b = $a; $b.SetValue('HEAD:main', 2); git @a`, `${A}$b = $a; [array]::Reverse($b); git @b`, `${A}($a)[2] = 'HEAD:main'; git @a`, `${A}$b = $a; $b[2] = 'HEAD:main'; git @b`,
+    "$s = @{FilePath='git'; ArgumentList='push origin feat'}; $t = $s; $t.ArgumentList = 'push origin HEAD:main'; Start-Process @s",
+    "$s = @{FilePath='git'; ArgumentList='push origin feat'}; $t = $s; $t['ArgumentList'] = 'push origin HEAD:main'; Start-Process @s", "$s = @{FilePath='git'; ArgumentList='push origin feat'}; $t = $s; $t.ArgumentList = 'push origin HEAD:main'; Start-Process @t",
+    `${A}Write-Output $a; git @a`, `${A}Write-Output "$a"; git @a`, `${A}& { $a[2] = 'HEAD:main' }; git @a`, `${A}Write-Output @a; git @a`, `${A}Set-Variable a 1; git @a`, `${A}foo $a; git @a`,
+    `${A}$x = "$a"; git @a`,
+  ]);
+  passes(["$a = 'log','-1'; git @a", "$a = 'status'; $a += '-s'; git @a", "$a = 'status'; git @a; git @a", "$a = 'status'; Write-Output 1; git @a", "$git = 'git'; $a = 'status'; & $git @a", "$a = 'log'; $b = 'x'; $b += 'y'; git @a"]);
+  // the accepted cost: a mention of a harmless list refuses the splat
+  refused(["$a = 'log','-1'; Write-Output $a; git @a"]);
+});
+
+test('the words written out across the splats are capped, and the text read out is not list size times splat count', () => {
+  const t = (c: string) => { const t0 = Date.now(); const v = ask(c); return { ms: Date.now() - t0, allow: v.allow }; };
+  const items = (n: number) => "'" + Array.from({ length: n }, (_, i) => 'w' + i).join("','") + "'";
+  const row = (list: number, splats: number) => `$a = ${items(list)}; ${'git @a; '.repeat(splats)}`;
+  const one = t(row(1000, 1)), many = t(row(1000, 400));
+  assert.equal(many.allow, false, 'past the cap the command refuses');
+  assert.ok(many.ms < 4000 && many.ms < 40 * Math.max(one.ms, 30), `${one.ms} ms then ${many.ms} ms`);
+  const big = t(row(1500, 3000));
+  assert.ok(big.ms < 6000, `${big.ms} ms`);
+  assert.equal(t(`$a = 'status'; ${'git @a; '.repeat(50)}`).allow, true);
 });
