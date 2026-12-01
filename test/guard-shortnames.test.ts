@@ -62,3 +62,22 @@ test('editPathForms: native realpath fails on a short-name path: a form editFenc
   assert.ok(forms.some((f) => editFence(f)), forms.join(' | '));
   assert.ok(!editPathForms(join(ws, 'src', 'a.ts'), ws, fake).some((f) => editFence(f)), 'no short name: nothing extra');
 });
+
+// #5006: a path made mostly of blanks was judged in quadratic time (200 KB took about 15 s)
+test('#5006: editPathForms and editFence read a path of blanks in linear time', () => {
+  const FS = { resolve, dirname, basename, join, realpathSync };
+  const time = (path: string) => {
+    const from = performance.now();
+    editPathForms(path, ws, FS);
+    editFence(path);
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of [['blanks then a name', (k: number) => ' '.repeat(100000 * k) + 'x'], ['blanks and dots', (k: number) => ' .'.repeat(50000 * k) + 'x'], ['blank folders', (k: number) => ('  /').repeat(40000 * k) + 'x'],
+    ['blanks at the end', (k: number) => 'x' + ' '.repeat(100000 * k)], ['dots', (k: number) => '.'.repeat(100000 * k) + 'x']] as const) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) { t1 = Math.min(t1, time(make(1) + ' '.repeat(again))); t2 = Math.min(t2, time(make(2) + ' '.repeat(again))); }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(name + ': ' + Math.round(t1) + ' ms, ' + Math.round(t2) + ' ms at twice the size');
+  }
+  assert.deepEqual(slow, []);
+});
