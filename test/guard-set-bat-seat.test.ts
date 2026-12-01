@@ -41,11 +41,27 @@ test('#5165: seat-variable shapes: a backslash before =, a nameref to the name, 
   ]);
 });
 
+// how the time grows from k to 2k times the size, not a wall-clock total a busy machine can miss (#5227)
 test('#5165: long runs of set -- and program names are judged in linear time', () => {
-  const started = Date.now();
-  for (const command of ['set -- a; '.repeat(30000) + '"$@"', 'set -- ' + 'a '.repeat(100000) + '; "$@"', 'set -- a; ' + '$@ '.repeat(50000), 'rm.bat '.repeat(30000),
-    'declare -n ' + 'r=x '.repeat(50000), 'Set-Content ' + 'env:A '.repeat(40000), 'export ' + 'A\\=1 '.repeat(40000)]) ask(command);
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  const cases: [string, (k: number) => string][] = [
+    ['many sets', (k) => 'set -- a; '.repeat(10000 * k) + '"$@"'], ['one long set', (k) => 'set -- ' + 'a '.repeat(30000 * k) + '; echo 1'], ['many names of a short set', (k) => 'set -- a; ' + '$@ '.repeat(15000 * k)],
+    ['bat names', (k) => 'rm.bat '.repeat(30000 * k)], ['namerefs', (k) => 'declare -n ' + 'r=x '.repeat(30000 * k)], ['content writers', (k) => 'Set-Content ' + 'env:A '.repeat(30000 * k)], ['escaped equals', (k) => 'export ' + 'A\=1 '.repeat(30000 * k)],
+  ];
+  const time = (c: string) => {
+    const from = performance.now();
+    ask(c);
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
 });
 
 // PR 333 check (lead): the spliced text is one more reading beside the revealed one, never in place of it; and what a set -- can expand
