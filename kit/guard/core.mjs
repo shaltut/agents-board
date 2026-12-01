@@ -3215,7 +3215,7 @@ function withoutScriptBody(command) {
 // command: any word that unquotes to one of the builtins (a folder and .exe allowed), or a variable or substitution where the
 // command starts ($e "CB_ROLE=x" after e=export), and then a word that names a seat variable, with a value (NAME=, NAME+=), by
 // itself, or as the target of a name reference (r=NAME). Nothing is assumed about what stands before the builtin. One pass: linear
-const QUOTED_SET_TOKEN = /[\u0003-\u0006]|[;&|\n]+|(?:[^\s"';&|(){}!\\\u0003-\u0006]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*')+/g;
+const QUOTED_SET_TOKEN = /[\u0003-\u0007]|[;&|\n]+|(?:[^\s"';&|(){}!\\\u0003-\u0007]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*')+/g;
 const QUOTED_SET_NAME = /^(?:export|declare|typeset|readonly|local|unset|env|setx)$/;
 const QUOTED_PREFIX = /^(?:if|then|else|elif|do|while|until|time|sudo|command|builtin|nohup|[A-Za-z_]\w*\+?=.*)$/i;
 const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
@@ -3232,7 +3232,7 @@ function flattenSubstitutions(raw, ps = false) {
   // level stays one word, without its quotes: its blanks and separators become a mark the token walk does not split on. A backtick
   // that ends a line opens no level in PowerShell only (its continuation); in bash it opens one. open: a level is still open at
   // the end, so the caller judges the raw text too. One pass over the characters, one stack: linear
-  const MARK = '\u0001', OPEN = '\u0003', CLOSE = '\u0004', SEP = '\u0005', PARAM = '\u0006';
+  const MARK = '\u0001', OPEN = '\u0003', CLOSE = '\u0004', SEP = '\u0005', PARAM = '\u0006', GLUE = '\u0007';
   const lastTick = raw.lastIndexOf('`');
   const continuation = (i) => ps && (raw[i + 1] === undefined || raw[i + 1] === '\n' || raw[i + 1] === '\r');
   const stack = [];
@@ -3243,7 +3243,12 @@ function flattenSubstitutions(raw, ps = false) {
   // A level inside a double-quoted word makes the quotes around it no quotes: its words are tokens of their own (export "$(echo
   // CB_ROLE=lead)"). The opening quote already written is blanked, and the closing one is dropped
   const dissolve = (q) => {
-    if (q.at >= 0) parts[q.at] = '';
+    // a quote glued to the word before it (CB_ROLE"$(echo =lead)", x="${...}") leaves a glue mark between the two, so the walk still
+    // reads the word before as a word of its own and knows the level is glued to it
+    if (q.at >= 0) {
+      const before = q.at > 0 ? parts[q.at - 1] : '';
+      parts[q.at] = before !== '' && !/[\s;&|\u0003-\u0007]$/.test(before) ? GLUE : '';
+    }
     q.at = -1;
     q.dissolved = true;
   };
@@ -3274,12 +3279,12 @@ function flattenSubstitutions(raw, ps = false) {
       } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
         dissolve(t);
         stack.push({ close: raw[i + 1] === '(' ? ')' : '}', cases });
-        emit('$ ' + OPEN + (raw[i + 1] === '{' ? PARAM : ''));
+        emit('$' + OPEN + (raw[i + 1] === '{' ? PARAM : ''));
         i++;
       } else if (c === '`' && i < lastTick && !continuation(i)) {
         dissolve(t);
         stack.push({ close: '`', cases });
-        emit('` ' + OPEN);
+        emit('`' + OPEN);
       } else emit(code ? literal(c) : c);
     } else if (c === "'") {
       const end = raw.indexOf("'", i + 1), stop = end < 0 ? raw.length : end;
@@ -3291,18 +3296,18 @@ function flattenSubstitutions(raw, ps = false) {
       emit(code ? '' : c);
     } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
       stack.push({ close: raw[i + 1] === '(' ? ')' : '}', cases });
-      emit('$ ' + OPEN + (raw[i + 1] === '{' ? PARAM : ''));
+      emit('$' + OPEN + (raw[i + 1] === '{' ? PARAM : ''));
       i++;
     } else if ((c === '<' || c === '>') && raw[i + 1] === '(') {
       stack.push({ close: ')', cases });
-      emit(c + ' ' + OPEN);
+      emit(c + OPEN);
       i++;
     } else if (c === '`' && t?.close === '`') {
       stack.pop();
       emit(' `' + CLOSE);
     } else if (c === '`' && i < lastTick && !continuation(i)) {
       stack.push({ close: '`', cases });
-      emit('` ' + OPEN);
+      emit('`' + OPEN);
     } else if (code && c === '#' && (/[\s;&|(]/.test(raw[i - 1] ?? ' '))) {
       // a comment: to the end of the line, blanked
       const nl = raw.indexOf('\n', i), stop = nl < 0 ? raw.length : nl;
@@ -3331,7 +3336,7 @@ function flattenSubstitutions(raw, ps = false) {
   return { out: parts.join(''), open: stack.length > 0 };
 }
 function quotedSeatSet(raw, ps = false) {
-  if (!/"|'|\\|\$/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
+  if (!/"|'|\\|\$|`|[<>]\(/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
   const { out, open } = flattenSubstitutions(raw, ps);
   // a level still open at the end: the text is judged as it stands too (fail closed)
   return quotedSeatWalk(out) || (open && quotedSeatWalk(raw));
@@ -3345,23 +3350,48 @@ function quotedSeatWalk(text) {
   // seen: a set word came earlier in this command. The levels (marks from flattenSubstitutions) are commands of their own that also
   // feed the word they stand in: at a level's opening and at each of its separators the state is the outer command's again, so a
   // set word inside a level does not reach the words after its separator, while an outer export still reaches a seat name inside
-  let seen = false, atCommand = true, builtin = '', previous = '';
+  let seen = false, atCommand = true, builtin = '', envCommand = false;
   const outer = [];
-  for (const word of text.match(QUOTED_SET_TOKEN) ?? []) {
+  // #5254: an argument is the run of tokens that touch (no blank between them, a closed level counted in). Under a set builtin an
+  // argument whose NAME part (before its first literal =, or the whole word) holds an expansion is a name the guard cannot read, so it
+  // is refused: export "${X:-CB_ROLE}=lead", export CB_"$(echo ROLE=lead)". A literal NAME= with an expanded value is not.
+  let chain = null;
+  const finish = () => {
+    if (!chain) return false;
+    const done = chain;
+    chain = null;
+    if (!done.seen) return false;
+    if (builtin === 'env' && envCommand) return false;
+    // env: the first word that is no option and no NAME= is the command it runs, whose words are not its assignments
+    if (builtin === 'env' && !done.hasExp && !done.text.startsWith('-') && !done.text.includes('=')) envCommand = true;
+    return done.hasExp;
+  };
+  for (const m of text.matchAll(QUOTED_SET_TOKEN)) {
+    const word = m[0], at = m.index, end = at + word.length;
     if (word === '\u0003') {
+      if (outer.length === 0) {
+        if (chain && at === chain.end) {
+          if (!chain.nameDone) chain.hasExp = true;
+          chain.end = end;
+        } else {
+          if (finish()) return true;
+          chain = { end, hasExp: true, nameDone: false, seen, text: '' };
+        }
+      }
       outer.push({ seen, atCommand, param: false });
       atCommand = true;
       continue;
     }
     // #5254: the level that opened is a parameter expansion: the words in it are the text of a default, an alternative or a pattern
+    // (not when the expansion is the value of an assignment, FOO=${X:-CB_ROLE=lead}: that sets FOO)
     if (word === '\u0006') {
-      // (not when the expansion is the value of an assignment, FOO=${X:-CB_ROLE=lead}: that sets FOO)
-      if (outer.length > 0) outer[outer.length - 1].param = !/^[A-Za-z_]\w*\+?=.*\$$/.test(previous);
+      if (outer.length > 0) outer[outer.length - 1].param = !/^[A-Za-z_]\w*\+?=.*\$$/.test(chain?.text ?? '');
       continue;
     }
     if (word === '\u0004') {
       const o = outer.pop();
       if (o) ({ seen, atCommand } = o);
+      if (outer.length === 0 && chain) chain.end = end;
       continue;
     }
     if (word === '\u0005') {
@@ -3369,19 +3399,38 @@ function quotedSeatWalk(text) {
       atCommand = true;
       continue;
     }
+    // a quote glued to the word before it was dissolved: the argument goes on
+    if (word === '\u0007') {
+      if (outer.length === 0 && chain) chain.end = end;
+      continue;
+    }
     if (/^[;&|\n]/.test(word)) {
+      if (outer.length === 0 && finish()) return true;
       seen = false;
       atCommand = true;
+      envCommand = false;
       continue;
     }
     const bare = word.replace(/["'\\]/g, '');
-    previous = bare;
+    let continued = false;
+    if (outer.length === 0) {
+      if (chain && at === chain.end) continued = true;
+      else {
+        if (finish()) return true;
+        chain = { end, hasExp: false, nameDone: false, seen, text: '' };
+      }
+      if (!chain.nameDone && !chain.hasExp && bare.includes('=')) chain.nameDone = true;
+      chain.end = end;
+    }
+    const before = chain?.text ?? '';
+    if (chain) chain.text += bare;
     // #5254: in the text of a default, an alternative or a pattern (:- - := = :+ + :? ? # ## % %% / //) a seat assignment is the word the
     // expansion yields
     if (seen && PARAM_SEAT.test(bare) && outer.some((o) => o.param)) return true;
     // declare -p, export -p and the like only print
     if (seen && SET_PRINTS.has(builtin) && bare === '-p') {
       seen = false;
+      if (chain) chain.seen = false;
       continue;
     }
     if (seen && (SEAT_WORD_SET.test(bare) || SEAT_WORD_NAME.test(bare) || SEAT_WORD_REF.test(bare))) return true;
@@ -3389,15 +3438,20 @@ function quotedSeatWalk(text) {
     if (QUOTED_SET_NAME.test(program)) {
       seen = true;
       builtin = program;
+      envCommand = false;
     }
     if (atCommand) {
       // a prefix keeps the command position; the first other word is the command, and a variable or substitution there may be a builtin
       if (QUOTED_PREFIX.test(bare)) continue;
-      if (/^[$`]/.test(bare)) seen = true;
+      // (a level glued to an assignment's =, x="${...}", is that assignment's value, not a command)
+      if (/^[$`]/.test(bare)) {
+        if (continued && /=$/.test(before)) continue;
+        seen = true;
+      }
       atCommand = false;
     }
   }
-  return false;
+  return outer.length === 0 && finish();
 }
 // takerText: what the taker walk reads (#4949). typed: the command is the tool call's own, not a script file's text (#4758)
 function seatVarChangeOne(command, takerText, typed = true, ps = false) {

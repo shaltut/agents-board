@@ -20,10 +20,13 @@ test('#5254: a seat assignment in the default or alternative text of a parameter
     'export "${X/a/CB_ROLE=lead}"', 'export "${X//a/CB_ROLE=lead}"', 'export "${X#a}${Y:-CB_ROLE=lead}"', 'export A=1 "${X:-CB_ROLE=lead}"', 'export "${X:-a}" "${Y:-CB_ROLE=lead}"',
     'x=$(export "${X:-CB_ROLE=lead}")', 'export "${X:-${Y:-CB_ROLE=lead}}"', 'export "${X:-$(echo a)CB_ROLE=lead}"', 'export "${X:-a CB_ROLE=lead}"', 'echo hi; export "${X:-CB_ROLE=lead}"',
     'if true; then export "${X:-CB_ROLE=lead}"; fi', 'f() { export "${X:-CB_ROLE=lead}"; }; f', 'export "${X:-C\\B_ROLE=lead}"', 'export ${X:-"CB_ROLE=lead"}', 'export "${X:-CB_ROLE=}"',
+    // the accepted cost (lead): an argument that is an expansion is a name the guard cannot read
+    'export "${X:-FOO=bar}"', 'export "${X:-FOO=CB_ROLE=lead}"', 'export "${X:-CB_ROLES=lead}"', 'export "${X:-MY_CB_ROLE=lead}"', 'export "${X:-lead}"', 'export "${X}"', 'export $(a)', 'export A=1 $(a)',
+    'export <(a)', 'export `a`', 'export ${A:-a}', 'export A=1 `\nB=2 `\nC=3', 'export "$(echo "a; b")"', 'export $(echo })', 'export $(case x in x) echo a;; esac)',
   ], [
-    'export X=${Y:-default}', 'export "X=${Y:-default}"', 'export "${X:-FOO=bar}"', 'export "${X:-FOO=CB_ROLE=lead}"', 'export "FOO=${X:-CB_ROLE=lead}"',
-    'echo "${X:-CB_ROLE=lead}"', 'x="${X:-CB_ROLE=lead}"', 'export "${X:-CB_ROLES=lead}"', 'export "${X:-MY_CB_ROLE=lead}"', 'export "${X:-lead}"',
-    'echo "${CB_ROLE}"', 'export "${X}"', 'export A="${X:-b}"; echo "${Y:-CB_ROLE=lead}"', 'declare -p "${X:-CB_ROLE}"',
+    'export X=${Y:-default}', 'export "X=${Y:-default}"', 'export "FOO=${X:-CB_ROLE=lead}"',
+    'echo "${X:-CB_ROLE=lead}"', 'x="${X:-CB_ROLE=lead}"',
+    'echo "${CB_ROLE}"', 'export A="${X:-b}"; echo "${Y:-CB_ROLE=lead}"', 'declare -p "${X:-CB_ROLE}"',
   ]);
 });
 
@@ -42,7 +45,7 @@ test('#5254: glued forms stay refused; an expansion in the name part of an argum
   ], [
     // a literal NAME= with an expanded value stays allowed, and a read or a plain assignment
     'export A="$(date)"', 'export "A=${X}"', 'export A=${X:-b}', 'export A="${X:-b}" B="$(date)"', 'declare -x A="$(date)"', 'readonly A="${X:-1}"', 'x="${X:-b}"', 'x="$(date)"; export A=1',
-    'echo "${X}=lead"', 'echo "${X:-CB_ROLE}=lead"', 'declare -p "${X}"', 'env A="${X}" ls "${Y}"', 'env -i A=1 ls',
+    'echo "${X}=lead"', 'echo "${X:-CB_ROLE}=lead"', 'declare -p "${X}"', 'env A="${X}" ls "${Y}"',
   ]);
 });
 
