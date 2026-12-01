@@ -5996,6 +5996,9 @@ function starred(w, groups) {
   }
   return out + w.slice(at);
 }
+// #5015 round six: and whatever its first item holds when the group STARTS its word ({,git,...}, {/usr/bin/git,...}, {./git,...}: an empty,
+// path or option item still names the command that follows). A group that does not start its word (src/{a,b}, -{a,b}) keeps the glob
+// reading. Grown cost: a word that starts with an unspellable group is refused even as an argument
 // #5015 round five: a group that cannot be spelled within the caps (or past BRACE_WHOLE characters, where nothing is spelled) is
 // refused, never read as a glob, when the first item it would spell is a bare word: no /, no =, not starting with -. That is a
 // command ({git,push,origin,HEAD:main}, {cp,x,<fenced file>}, g{it,x}) or an argument that names a program, behind whatever
@@ -6024,7 +6027,7 @@ export function bracedRead(shown) {
   const whole = text.length <= BRACE_WHOLE;
   const forms = new Set(), stars = [];
   let budget = BRACE_BUDGET, count = 0, refuse = false;
-  const unspelled = (from, to, x, bare) => { if (BARE_FIRST.test(bare)) refuse = true; else stars.push([from, to, x]); };
+  const unspelled = (from, to, x, bare) => { if (text[from] === '{' || BARE_FIRST.test(bare)) refuse = true; else stars.push([from, to, x]); };
   for (const [from, to] of words) {
     const w = text.slice(from, to), groups = braceTree(w);
     if (groups === null) { unspelled(from, to, w.replace(/[{},]/g, '*'), w.replace(/^\{+/, '').replace(/[,}].*$/s, '').replace(/\{/g, '')); continue; }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { bracedForms, evaluate } from '../kit/guard/core.mjs';
+import { bracedForms, bracedRead, evaluate } from '../kit/guard/core.mjs';
 
 // #5015: bash expands {a,b} before a rule reads a path, so a brace group that can spell a protected path counts as that path
 const blocked = (command: string, role = 'builder') => evaluate({ tool: 'shell', command, role }).allow === false;
@@ -42,9 +42,9 @@ test('#5015: a group that holds a program and its arguments is read as that comm
 test('#5015: the extra texts stay few: 32-way words, long texts', () => {
   for (const [name, command, most] of [
     ['a 1.5 KB command of 32-way words', Array.from({ length: 40 }, (_, i) => `f${i}/{a,b}{c,d}{e,f}{g,h}{i,j}x`).join(' '), 17],
-    ['a 60 KB command of braced words', 'echo ' + '{a,b}/x '.repeat(7500), 1],
-    ['a 117 KB command of braced words', 'echo ' + '{a,b}/x '.repeat(14500), 1],
-    ['a 117 KB command of braced words in many segments', Array.from({ length: 9000 }, (_, i) => 'cat {a,b}/x' + i).join('; '), 40],
+    ['a 60 KB command of braced words', 'echo ' + 'src/{a,b}/x '.repeat(7500), 1],
+    ['a 117 KB command of braced words', 'echo ' + 'src/{a,b}/x '.repeat(14500), 1],
+    ['a 117 KB command of braced words in many segments', Array.from({ length: 9000 }, (_, i) => 'cat src/{a,b}/x' + i).join('; '), 40],
   ] as const) {
     const forms = bracedForms(command);
     assert.ok(forms.length >= 1 && forms.length <= most, `${name}: ${forms.length} extra texts`);
@@ -74,9 +74,26 @@ test('#5015: an unspellable group with a bare first item is refused behind every
     assert.equal(refusedBy(command, 'builder'), true, `must be refused: ${command.slice(0, 90)}`);
 });
 
+// round six: an unspellable group that STARTS a word is refused whatever its first item holds (empty, a path, an option); a group
+// that does not start its word (src/{a,b}, -{a,b}) keeps the glob reading
+test('#5015: an unspellable group that starts a word is refused whatever its first item holds', () => {
+  assert.equal(bracedRead('echo ' + '{a,b}/x '.repeat(7500)).refuse, true, 'a long list of words that start with a group is refused (the grown cost)');
+  const pad = Array.from({ length: 6 }, (_, i) => `{a${i},b${i}}`).join(' ');
+  const long = ' ' + 'x '.repeat(9000);
+  for (const role of ROLES) for (const word of [
+    '{,git,push,-q,origin,HEAD:main}', '{{,git},push,-q,origin,HEAD:main}', '{,,git,push,-q,origin,HEAD:main}', '{/usr/bin/git,push,-q,origin,HEAD:main}',
+    '{./git,push,-q,origin,HEAD:main}', '{/usr/bin/env,git,push,-q,origin,HEAD:main}', '{/bin/cp,x,~/.claude/settings.json}', '{-c,x=1,git,push,origin,main}',
+    '{"",git,push,-q,origin,HEAD:main}'.replace('""', ''), '{git,push,-q,origin,HEAD:main}{,}',
+  ]) {
+    assert.equal(refusedBy(`echo ${pad}; ${word}`, role), true, `${role} must be refused after pads: ${word}`);
+    assert.equal(refusedBy(`echo${long}; ${word}`, role), true, `${role} must be refused past 16 KB: ${word}`);
+    assert.equal(refusedBy(`echo ${pad}; env ${word}`, role), true, `${role} must be refused behind env: ${word}`);
+  }
+});
+
 test('#5015: an unspellable group whose first item is a path stays a glob, and short brace lists still pass', () => {
   const pad = Array.from({ length: 6 }, (_, i) => `{a${i},b${i}}`).join(' ');
-  for (const command of ['mkdir -p src/{a,b,c,d,e,f,g,h,i,j}/x', `echo ${pad.replace(/\{a(\d),b\d\}/g, '{./a$1,./b$1}')}`, 'echo {a,b} {c,d}', 'cp x{,.bak}'])
+  for (const command of ['mkdir -p src/{a,b,c,d,e,f,g,h,i,j}/x', `echo ${pad.replace(/\{a(\d),b\d\}/g, 'src/{a$1,b$1}')}`, `echo ${pad.replace(/\{a(\d),b\d\}/g, '-{a$1,b$1}')}`, 'echo {a,b} {c,d}', 'cp x{,.bak}'])
     assert.equal(refusedBy(command, 'builder'), false, `must pass: ${command.slice(0, 90)}`);
 });
 
