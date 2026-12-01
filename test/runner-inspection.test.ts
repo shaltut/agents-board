@@ -11,21 +11,16 @@ import { reap } from '../cli/runner-job.ts';
 
 test('#5230: one bounded slow inspection reaps the marked root and leaves a reused PID alone', { skip: process.platform !== 'win32' }, async (t) => {
   const folder = mkdtempSync(join(tmpdir(), 'cb-reap-'));
-  const killed: string[] = [];
   let queries = 0;
   const run = (file: string, args: string[], options: any) => {
     if (file === 'powershell.exe') {
       queries++;
       assert.deepEqual(args.slice(0, 2), ['-NoProfile', '-NonInteractive']);
-      assert.ok(options.timeout <= 60_000, 'inspection must still have a finite one-minute bound');
+      assert.ok(options.timeout <= 90_000, 'inspection and termination must share a finite batch bound');
       if (options.timeout < 29_000) throw Object.assign(new Error('slow OS query'), { code: 'ETIMEDOUT' });
-      return `101\tnode -- ${join(folder, 'slot-1.nostart')}\r\n102\tnode another-session\r\n`;
+      return JSON.stringify([{ index: 0, status: 'killed' }, { index: 1, status: 'different' }]);
     }
-    assert.equal(file, 'taskkill');
-    if (options.timeout < 10_874) throw Object.assign(new Error('slow tree stop'), { code: 'ETIMEDOUT' });
-    assert.ok(options.timeout <= 30_000, 'tree termination must have a finite bound');
-    killed.push(args[1]!);
-    return '';
+    assert.fail(`unexpected separate process request: ${file}`);
   };
   t.mock.method(childProcess, 'execFileSync', run);
   t.mock.method(childProcess, 'execFile', (file: string, args: string[], options: any, done: Function) => {
@@ -38,7 +33,6 @@ test('#5230: one bounded slow inspection reaps the marked root and leaves a reus
     writeFileSync(join(folder, 'slot-2.pids'), '102 node.exe\n');
     assert.equal(await reap(folder), 1);
     assert.equal(queries, 1, 'all recorded roots share one inspection');
-    assert.deepEqual(killed, ['101'], 'an unrelated process is never killed');
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
@@ -48,13 +42,13 @@ test('#5230: one bounded slow inspection reaps the marked root and leaves a reus
 
 test('#5230: timer checks keep running during inspection and tree termination', { skip: process.platform !== 'win32' }, async (t) => {
   const folder = mkdtempSync(join(tmpdir(), 'cb-reap-'));
-  const output = (file: string) => file === 'powershell.exe' ? `101\tnode -- ${join(folder, 'slot-1.nostart')}\r\n` : '';
+  const output = () => JSON.stringify([{ index: 0, status: 'killed' }]);
   let ticks = 0;
   const progressed: string[] = [];
   t.mock.method(childProcess, 'execFileSync', output);
   t.mock.method(childProcess, 'execFile', (file: string, _args: string[], _options: any, done: Function) => {
     const before = ticks;
-    setTimeout(() => { if (ticks > before) progressed.push(file); done(null, output(file), ''); }, 30);
+    setTimeout(() => { if (ticks > before) progressed.push(file); done(null, output(), ''); }, 30);
     return {};
   });
   syncBuiltinESMExports();
@@ -62,7 +56,7 @@ test('#5230: timer checks keep running during inspection and tree termination', 
   try {
     writeFileSync(join(folder, 'slot-1.pids'), '101 node.exe\n');
     assert.equal(await reap(folder), 1);
-    assert.deepEqual(progressed, ['powershell.exe', 'taskkill'], 'timers must progress during each OS request');
+    assert.deepEqual(progressed, ['powershell.exe'], 'timers must progress during the combined inspection and termination');
   } finally {
     clearInterval(timer);
     t.mock.restoreAll();

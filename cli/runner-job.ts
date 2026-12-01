@@ -1,6 +1,6 @@
 // One runner job (#3600): re-check the row, bring the slot's clone to the sha, install when the lockfile changed, run
 // the recipe's steps and finally steps, and build the board summary. The daemon (cli/runner.ts) claims and finishes.
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import {
   closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync,
 } from 'node:fs';
@@ -14,12 +14,11 @@ import { dropLinks } from './slot-links.ts';
 import { afterCounts, cut, logTail, mask, summarize } from './summary.ts';
 import { retryEbusy } from './test-retry.ts';
 import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
+import { reapWindows, type ReapRoot } from './runner-reap.ts';
 
 const WIN = process.platform === 'win32';
 const SHA = /^[0-9a-f]{7,40}$/;
 const GIT_MS = 600_000, FINALLY_MS = 300_000, DOCKER_MS = 60_000, TAIL = 1_048_576;
-// Tree termination took 11 s under load (#5230). Keep it bounded, with room for the loaded host.
-const TREE_STOP_MS = 30_000;
 
 export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown };
 export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string };
@@ -37,10 +36,12 @@ function record(io: Io) {
 }
 
 /** Kills a process and everything it started. */
-export function treeKill(pid: number | undefined) {
-  if (!pid) return;
-  if (WIN) execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, timeout: TREE_STOP_MS }, () => {});
-  else try { process.kill(-pid, 'SIGKILL'); } catch {}
+export function treeKill(child: ChildProcess, mark: string, at?: number) {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (!WIN) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} return; }
+  const fallback = () => { try { child.kill('SIGKILL'); } catch {} }; // the original ChildProcess handle, never a PID lookup
+  if (!Number.isFinite(at)) { fallback(); return; }
+  void reapWindows([{ index: 0, pid: child.pid, at: at!, mark }]).then(fallback, fallback);
 }
 
 const image = (cmd: string) => { const b = basename(cmd); return WIN && !extname(b) ? `${b}.exe` : b; };
@@ -71,41 +72,57 @@ export const rootMatches = (cmd: string, img: string) => {
   return basename(a) === img || (['node', 'sh', 'bash', 'env'].includes(basename(a)) && basename(b) === img);
 };
 
-/** Kills what a runner that died left running: every pid recorded in <stateDir>/*.pids, then forgets the records. A pid
+/** Kills what a runner that died left running: every pid recorded in <stateDir>/*.pids, then forgets judged records. A pid
  *  may have been reused since, so a record is acted on only when written since the last boot and while the pid still
- *  runs that root: on Windows, a launcher whose argv holds the slot's .nostart path (every root there is node.exe, as
+ *  runs that root: on Windows, a retained handle whose start predates the record and argv holds the slot's .nostart path (every root there is node.exe, as
  *  are agent sessions and relays); on POSIX, the recorded program. OS queries and tree stops yield to the event loop. */
 export async function reap(stateDir: string, say: (m: string) => void = () => {}): Promise<number> {
   const boot = Date.now() - uptime() * 1000;
-  const recs: { pid: string; img: string; mark: string }[] = [];
+  const recs: (ReapRoot & { img: string })[] = [];
+  const saved: { file: string; text: string; at: number; indexes: number[] }[] = [];
   let files: string[] = [];
   try { files = readdirSync(stateDir).filter((f) => f.endsWith('.pids')); } catch {}
   for (const f of files) {
     const file = join(stateDir, f);
     try {
-      if (statSync(file).mtimeMs >= boot) {
+      const at = statSync(file).mtimeMs, text = readFileSync(file, 'utf8'), indexes: number[] = [];
+      saved.push({ file, text, at, indexes });
+      if (at >= boot) {
         // a pid over uint32 (or 0) would make the CIM query below fail for every record
-        for (const m of readFileSync(file, 'utf8').matchAll(/^(\d{1,10}) (.+)$/gm)) if (Number(m[1]) > 0 && Number(m[1]) <= 4294967295) recs.push({ pid: m[1]!, img: m[2]!.trim(), mark: file.replace(/\.pids$/, '.nostart').toLowerCase() });
+        for (const m of text.matchAll(/^(\d{1,10}) (.+)$/gm)) if (Number(m[1]) > 0 && Number(m[1]) <= 4294967295) {
+          const index = recs.length; indexes.push(index);
+          recs.push({ index, pid: Number(m[1]), img: m[2]!.trim(), at, mark: file.replace(/\.pids$/, '.nostart') });
+        }
       }
     } catch {}
-    try { rmSync(file, { force: true }); } catch {}
   }
-  if (!recs.length) return 0;
-  const cmds = await commandLines(recs.map((r) => r.pid));
-  if (!cmds) {
-    say(`could not read the command lines of ${recs.length} recorded process(es); left them running`);
-    return 0;
-  }
+  const judged = new Set<number>();
   let n = 0;
-  for (const r of recs) {
-    const cmd = cmds.get(r.pid);
-    if (cmd === undefined || !(WIN ? cmd.toLowerCase().includes(r.mark) : rootMatches(cmd, r.img))) continue;
-    try {
-      if (WIN) await processOutput('taskkill', ['/pid', r.pid, '/T', '/F'], TREE_STOP_MS);
-      else process.kill(-Number(r.pid), 'SIGKILL'); // its own process group (spawned detached)
-      n++;
-    } catch {}
+  if (WIN) {
+    const statuses = await reapWindows(recs);
+    for (const r of recs) {
+      const status = statuses.get(r.index);
+      if (!status || status === 'unknown') continue;
+      judged.add(r.index);
+      if (status === 'killed') n++;
+      if (status === 'reused') say(`skipped reused pid ${r.pid}: process started later than its record`);
+      if (status === 'different') say(`skipped pid ${r.pid}: a different process holds it`);
+    }
+  } else {
+    const cmds = await commandLines(recs.map((r) => String(r.pid)));
+    if (cmds) for (const r of recs) {
+      const cmd = cmds.get(String(r.pid));
+      if (cmd === undefined || !rootMatches(cmd, r.img)) { judged.add(r.index); continue; }
+      try { process.kill(-r.pid, 'SIGKILL'); n++; judged.add(r.index); }
+      catch (e: any) { if (e?.code === 'ESRCH') judged.add(r.index); }
+    }
   }
+  for (const s of saved) if (s.indexes.every((index) => judged.has(index))) {
+    // Never erase a newer record that changed while this batch was inspecting the old one.
+    try { if (statSync(s.file).mtimeMs === s.at && readFileSync(s.file, 'utf8') === s.text) rmSync(s.file, { force: true }); } catch {}
+  }
+  const left = recs.length - judged.size;
+  if (left) say(`cleanup unconfirmed for ${left} recorded process(es); records kept for retry`);
   return n;
 }
 
@@ -187,9 +204,13 @@ function run(argv: string[], o: { cwd: string; env: NodeJS.ProcessEnv; io: Io; m
     // the record a restarted runner kills from, should this runner die first
     const pid = child.pid;
     if (pid) { o.io.live.set(pid, image(file)); record(o.io); }
+    let recordedAt: number | undefined;
+    try { recordedAt = statSync(o.io.pids).mtimeMs; } catch {}
     let over = false;
-    const timer = setTimeout(() => { r.timedOut = true; treeKill(child.pid); }, o.ms);
-    const onStop = () => { r.stopped = true; treeKill(child.pid); };
+    let treeStopping = false;
+    const stopTree = () => { if (!treeStopping) { treeStopping = true; treeKill(child, o.io.nostart, recordedAt); } };
+    const timer = setTimeout(() => { r.timedOut = true; stopTree(); }, o.ms);
+    const onStop = () => { r.stopped = true; stopTree(); };
     o.stop?.addEventListener('abort', onStop, { once: true });
     const end = () => {
       if (over) return;

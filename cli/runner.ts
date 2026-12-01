@@ -69,24 +69,29 @@ await new Promise<void>((ok) => {
 });
 
 // Before any job: kill what a runner that died left running in the slots (git, installs, steps), so nothing races the
-// next job in the same slot. Stopped by a signal, this runner does the same for its own jobs on the way out.
+// next job in the same slot. On a signal, owned jobs finish their own cleanup through the child handles instead.
 const STATE = join(HOME, 'state');
 // Set before asynchronous signal cleanup: no new job may start while the old roots are being reaped.
 let stopping = false;
 // slot number → job; a DB job also holds one of this runner's private lanes.
 const slots = new Map<number, { id: number; lane?: number; stop: AbortController }>();
+const runningJobs = new Set<Promise<unknown>>();
 const reaped = await reap(STATE, say);
 if (reaped) say(`killed ${reaped} process(es) the last run left behind`);
+if (readdirSync(STATE).some((name) => name.endsWith('.pids'))) {
+  say('orphan cleanup unconfirmed; records kept and no jobs started. Retry: cb runner');
+  process.exit(1);
+}
 for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => {
   if (stopping) return;
   stopping = true;
   for (const slot of slots.values()) slot.stop.abort();
-  void reap(STATE, say).finally(() => process.exit(0));
+  void Promise.allSettled([...runningJobs]).then(() => process.exit(0));
 });
 
 // the version covers all of the runner's own code
 const VERSION = createHash('sha1')
-  .update([import.meta.filename, ...['runner-job.ts', 'process-output.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
+  .update([import.meta.filename, ...['runner-job.ts', 'runner-reap.ts', 'process-output.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
   .digest('hex').slice(0, 7);
 // #3222 S4: a board address with this machine's runner key (cli/transport.ts) puts the runner on the worker API, and
 // then it opens no database connection; else it connects to the database as before. The job env never gets either.
@@ -131,7 +136,10 @@ function start(slot: number, j: any, lane: number | undefined) {
   const stop = new AbortController();
   slots.set(slot, { id: Number(j.id), lane, stop });
   say(`job #${j.id} started in slot ${slot}${lane === undefined ? '' : `, DB lane ${lane}`}`);
-  runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn })
+  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn });
+  runningJobs.add(work);
+  void work.then(() => runningJobs.delete(work), () => runningJobs.delete(work));
+  work
     .then(async (r) => {
       if (!r) return say(`job #${j.id} cancelled`);
       const done = await finish(board, NAME, Number(j.id), r, say);

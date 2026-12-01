@@ -232,12 +232,13 @@ test('a sha nobody pushed, or only on a pull-request ref, is refused', async () 
 });
 
 test('a job over its timeout is killed', async () => {
-  const t = Date.now();
   const id = await add('slow');
   const pid = await pidOf(id);
-  const j = await ended(id, 20_000);
+  // Time from the step starting, excluding a busy slot's clone/install work; the fixture exits itself after 60 s.
+  const t = Date.now();
+  const j = await ended(id, STOP_WAIT_MS);
   assert.equal(j.summary, 'error: timed out after 1 min');
-  assert.ok(Date.now() - t < 20_000);
+  assert.ok(Date.now() - t < STOP_WAIT_MS);
   await until('the slow process to go', () => !alive(pid), 10_000);
 });
 
