@@ -62,6 +62,7 @@ test('#5254: long runs of parameter expansions are judged in linear time', () =>
   const cases: [string, (k: number) => string][] = [
     ['defaults', (k) => 'export ' + '"${X:-a}" '.repeat(15000 * k)], ['nested defaults', (k) => 'export "' + '${X:-'.repeat(5000 * k) + 'a' + '}'.repeat(5000 * k) + '"'],
     ['unclosed', (k) => 'export "' + '${X:-'.repeat(20000 * k)], ['patterns', (k) => 'export ' + '"${X//a/b}" '.repeat(12000 * k)], ['long default', (k) => 'export "${X:-' + 'a'.repeat(200000 * k) + '}"'],
+    ['assignment value, quoted', (k) => 'export X="a ' + '${K} a '.repeat(30000 * k) + '"'], ['assignment value, glued', (k) => 'export X=a' + '${K}a'.repeat(30000 * k)], ['quoted words', (k) => 'echo "a ' + '${K} '.repeat(30000 * k) + '"'],
   ];
   const time = (c: string) => {
     const from = performance.now();

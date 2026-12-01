@@ -3391,7 +3391,7 @@ function quotedSeatWalk(text) {
     // #5254: the level that opened is a parameter expansion: the words in it are the text of a default, an alternative or a pattern
     // (not when the expansion is the value of an assignment, FOO=${X:-CB_ROLE=lead}: that sets FOO)
     if (word === '\u0006') {
-      if (outer.length > 0 && !outer[outer.length - 1].param && !/^[A-Za-z_]\w*\+?=.*\$$/.test(chain?.text ?? '')) {
+      if (outer.length > 0 && !outer[outer.length - 1].param && !(chain?.assign && chain.last === '$')) {
         outer[outer.length - 1].param = true;
         params++;
       }
@@ -3440,10 +3440,12 @@ function quotedSeatWalk(text) {
       if (!chain.nameDone && !chain.hasExp && bare.includes('=')) chain.nameDone = true;
       chain.end = end;
     }
-    const before = chain?.text ?? '';
+    const before = chain?.last ?? ''; // (its last character only: reading a long joined text each word flattens it every time)
     // (the argument's own words only: the words inside a level are not part of its name, and a text that grows with the nesting made the
     // assignment-value test below quadratic)
-    if (chain && outer.length === 0) chain.text += bare;
+    if (chain && outer.length === 0) { chain.text += bare; if (bare) chain.last = bare[bare.length - 1]; }
+    // (decided once per argument: an assignment value when its name part, up to the first literal =, is a variable name)
+    if (chain && outer.length === 0 && chain.assign === undefined && bare.includes('=')) chain.assign = /^[A-Za-z_]\w*\+?=/.test(chain.text);
     // #5254: in the text of a default, an alternative or a pattern (:- - := = :+ + :? ? # ## % %% / //) a seat assignment is the word the
     // expansion yields
     if (seen && PARAM_SEAT.test(bare) && params > 0) return true;
@@ -3465,7 +3467,7 @@ function quotedSeatWalk(text) {
       if (QUOTED_PREFIX.test(bare)) continue;
       // (a level glued to an assignment's =, x="${...}", is that assignment's value, not a command)
       if (/^[$`]/.test(bare)) {
-        if (continued && /=$/.test(before)) continue;
+        if (continued && before === '=') continue;
         seen = true;
       }
       atCommand = false;
