@@ -6599,16 +6599,12 @@ function calledIn(text, cwd, deployHost) {
   return calls;
 }
 
-// each line of a text read out on its own, only the lines that can hold a name split by quotes, a backtick or a substitution (a
-// reading that cannot pair a quote across lines); past REVEAL_LINES lines the lines go in groups, so the number of readings stays bounded
-const REVEAL_LINES = 4000;
+// The lines of a text read out one by one (a reading that cannot pair a quote across lines) and joined back into ONE text, judged
+// once: a heredoc stays whole, so a body line is no command of its own. Only a line that can hold a name split by quotes, a backtick,
+// a backslash or a substitution is read out; every other line stays as it is. No limit on the lines and no groups: each line is read
+// once, so the work is linear
 function revealedByLine(text, shell) {
-  const lines = text.split('\n'), size = Math.max(1, Math.ceil(lines.length / REVEAL_LINES)), out = [];
-  for (let k = 0; k < lines.length; k += size) {
-    const part = lines.slice(k, k + size).join('\n');
-    if (/["'`\\]|\$[({]/.test(part)) out.push(revealed(part, shell));
-  }
-  return out;
+  return text.split('\n').map((line) => (/["'`\\]|\$[({]/.test(line) ? revealed(line, shell) : line)).join('\n');
 }
 
 export function evaluate(req) {
@@ -6631,11 +6627,11 @@ export function evaluate(req) {
         const shown = revealed(written, shell);
         // A quote inside a heredoc body or a comment is no quote of the command (it's, # it's), and pairs with a later one, so the
         // lines between are read as quoted text and a split name on them is missed. Each uncommented variant is read out too, and
-        // each line on its own (up to REVEAL_LINES lines; past it, in groups of lines): a reading that can only add a block
+        // each line on its own, joined back and judged as one text: a reading that can only add a block
         const readOut = [shown];
         for (const v of withUncommented(written)) {
           if (v !== written) readOut.push(revealed(v, shell));
-          if (v.includes('\n')) readOut.push(...revealedByLine(v, shell));
+          if (v.includes('\n')) readOut.push(revealedByLine(v, shell));
         }
         // the strings of the line as written too: reading names out can change how its quotes pair
         const inner = [...new Set([written, ...readOut].flatMap((r) => innerCommands(stripMessages(r))))];

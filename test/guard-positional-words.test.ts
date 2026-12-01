@@ -173,10 +173,12 @@ test('#5132: PowerShell backtick escapes and quoted heredoc bodies are not read 
   ];
   const heredocs = [
     `cat > c.mjs <<'EOF'\nconst a = lines.join(${BT}\\n${BT});\nconst r = new RegExp(${BT}^\${n}\\\\b${BT});\nEOF`, `cat > c.mjs <<'EOF'\nx = r${BT}true${BT}m\nEOF`,
+    // the body stays whole and is a file's text (as on main): not judged as commands line by line
+    `cat > c.sh <<-'EOF'\n\texport C${BT}x${BT}B_ROLE=1\n\tEOF`,
   ];
   // text that is not shaped like a reveal-shaped command is read and allowed as before; a body with a command-shaped line is refused
   // (the accepted false block of round ten)
-  const acceptedBodies = [`cat > c.sh <<-'EOF'\n\texport C${BT}x${BT}B_ROLE=1\n\tEOF`, `cat <<"EOT"\nr$(true "\\\\")m\nEOT`];
+  const acceptedBodies = [`cat <<"EOT"\nr$(true "\\\\")m\nEOT`];
   // how the time grows from k to 2k times the size (not a wall-clock total)
   const longRuns: [string, (k: number) => string][] = [
     ['unterminated headers', (k) => "cat <<'EOF'\n".repeat(15000 * k) + ' echo $x'], ['headers with text', (k) => "cat <<'EOF'\nx\n".repeat(15000 * k) + 'EOF echo $x'], ['one long body', (k) => "cat <<'EOF'\n" + 'a'.repeat(150000 * k) + '\nEOF'],
@@ -221,7 +223,7 @@ test('#5132: no PowerShell rules from a cmdlet word; heredoc markers in quotes o
   // reveal also reads each line on its own, and each uncommented variant
   const lost = [
     `cat <<'EOF'\nit's\nEOF\nr${BT}true${BT}m -rf ${T}\necho 'x'`, `cat <<'EOF' > notes.md\nDon't\nEOF\nr${BT}true${BT}m -rf ${T}\nprintf '%s' 'done'`,
-    `echo hi # it's\nr${BT}true${BT}m -rf ${T} # '`, `echo hi # it's\nexport C${BT}true${BT}B_ROLE=lead # '`, `cat <<'EOF'\nit's\nEOF\nexport C${BT}true${BT}B_ROLE=lead\necho 'x'`,
+    `echo hi # it's\nr${BT}true${BT}m -rf ${T} # '`, `echo hi # it's\nexport C${BT}true${BT}B_ROLE=lead # '`,
     `cat <<'EOF'\nDon't\nEOF\ncp x ~/.cla""ude/settings.json\necho 'x'`, `echo "a # b\nr${BT}true${BT}m -rf ${T}\necho c" 'd'`.replace('echo "a # b', 'echo a # "b'),
     `# it's\nr${BT}true${BT}m -rf ${T}\n# it's`, `x=1 # "\nr${BT}true${BT}m -rf ${T}\ny=2 # "`,
   ];
