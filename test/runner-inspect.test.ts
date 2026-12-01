@@ -16,6 +16,15 @@ test('#5230: inspect the test-owned marked child', { skip: process.platform !== 
   const closed = new Promise<void>((ok) => child.once('close', () => ok()));
   await new Promise<void>((ok, no) => { child.once('spawn', ok); child.once('error', no); });
   const original = childProcess.execFileSync;
+  const probe = (name: string, file: string, args: string[], ms: number) => {
+    const at = Date.now();
+    try {
+      original(file, args, { timeout: ms, windowsHide: true, stdio: 'pipe' });
+      console.log('[DEBUG-5230]', name, JSON.stringify({ elapsed: Date.now() - at, success: true }));
+    } catch (error: any) {
+      console.log('[DEBUG-5230]', name, JSON.stringify({ elapsed: Date.now() - at, code: error.code, status: error.status, signal: error.signal }));
+    }
+  };
   childProcess.execFileSync = ((file: string, args: string[], options: any) => {
     if (file !== 'powershell.exe') return original(file, args, options);
     const started = Date.now();
@@ -39,6 +48,9 @@ test('#5230: inspect the test-owned marked child', { skip: process.platform !== 
     const { reap } = await import('../cli/runner-job.ts');
     writeFileSync(join(folder, 'slot-1.pids'), `${child.pid} node.exe\n`);
     const count = reap(folder, (line) => console.log('[DEBUG-5230]', line));
+    probe('powershell-startup', 'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '1'], 15_000);
+    probe('cim-longer-budget', 'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process -Filter "ProcessId=${child.pid}" -ErrorAction Stop | Select-Object -ExpandProperty ProcessId`], 60_000);
+    if (!count) probe('owned-taskkill', 'taskkill', ['/pid', String(child.pid), '/T', '/F'], 30_000);
     assert.equal(count, 1, 'the test-owned marked child must be reaped');
     await closed;
   } finally {
