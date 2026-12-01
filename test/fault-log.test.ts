@@ -350,7 +350,8 @@ test('#5260: kit/fault-words.json merges without a conflict when two branches ad
       git('checkout', '-q', '-b', 'a'); write(wordsText(one(base))); git('commit', '-qam', 'a');
       git('checkout', '-q', 'main'); git('checkout', '-q', '-b', 'b'); write(wordsText(two(base))); git('commit', '-qam', 'b');
       const merged = git('merge', '-q', '--no-edit', 'a');
-      if (merged.status === 0) {
+      assert.equal(merged.status, 0, `the end-case merge must not conflict: ${merged.stdout}${merged.stderr}`);
+      {
         const text = readFileSync(join(dir, 'kit-words.json'), 'utf8');
         const words = parseWords(text);
         for (const w of want) assert.ok(words.includes(w), `${w} after the merge of ${JSON.stringify(text.slice(-60))}`);
@@ -366,24 +367,53 @@ test('#5260: kit/fault-words.json merges without a conflict when two branches ad
 
 // #5260 review: a vocabulary file that cannot be read, or holds no words, is said once on stderr, the message is masked
 // whole (no word is known, so none leaks) and the line is still built; the command goes on
-test('#5260: an unreadable or empty vocabulary is reported once and masks the whole message', () => {
+test('#5260: an unreadable or empty vocabulary is reported once, masks the whole message, and writeFault still writes the line', () => {
   const dir = mkdtempSync(join(tmpdir(), 'cb-words-'));
+  const nl = String.fromCharCode(10);
   try {
-    const probe = "import { mask } from '" + new URL('../kit/fault-line.mjs', import.meta.url).href + "'; console.log(JSON.stringify([mask('refused: alice opened billing'), mask('again: bob closed ledger')]));";
-    for (const file of [join(dir, 'missing.json'), join(dir, 'empty.json')]) {
-      if (file.endsWith('empty.json')) writeFileSync(file, '[\n]\n');
-      const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, CB_FAULT_WORDS_FILE: file } });
+    const mod = new URL('../kit/fault-line.mjs', import.meta.url).href;
+    const faults = join(dir, 'faults');
+    const probe = `import { writeFault } from '${mod}'; const a = writeFault({ src: 'cb', kind: 'usage', msg: 'refused: alice opened billing', exit: 1 }, { CB_FAULTS_HOME: process.env.FH });`
+      + ` const b = writeFault({ src: 'cb', kind: 'usage', msg: 'again: bob closed ledger', exit: 1 }, { CB_FAULTS_HOME: process.env.FH }); console.log(JSON.stringify([a, b]));`;
+    const run = (file: string, fh: string) => spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, CB_FAULT_WORDS_FILE: file, FH: fh } });
+    for (const name of ['missing.json', 'empty.json']) {
+      const file = join(dir, name), fh = join(faults, name);
+      if (name === 'empty.json') writeFileSync(file, ['[', ']', ''].join(nl));
+      const r = run(file, fh);
       assert.equal(r.status, 0, r.stderr);
-      assert.equal(r.stderr.trim().split(String.fromCharCode(10)).length, 1, 'said once'); // two masks, one line
+      assert.equal(r.stderr.trim().split(nl).length, 1, 'said once'); // two lines written, one diagnostic
       assert.match(r.stderr, /kit\/fault-words\.json holds no words .*node kit\/fault-line\.mjs --words/);
-      const [a, b] = JSON.parse(r.stdout) as string[];
-      for (const m of [a, b]) assert.doesNotMatch(m, /alice|bob|billing|ledger|refused|opened|closed/i);
+      assert.deepEqual(JSON.parse(r.stdout), [true, true]);
+      const written = readdirSync(fh).map((n) => readFileSync(join(fh, n), 'utf8')).join('').trim().split(nl);
+      assert.equal(written.length, 2, 'both fault lines are written');
+      for (const l of written) assert.doesNotMatch(l, /alice|bob|billing|ledger|refused|opened|closed/i);
     }
     // a damaged but readable file still gives its words, and no diagnostic
     const damaged = join(dir, 'damaged.json');
-    writeFileSync(damaged, ['[', '"refused"', '"opened",,', '"closed"', ']'].join(String.fromCharCode(10)));
-    const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, CB_FAULT_WORDS_FILE: damaged } });
+    writeFileSync(damaged, ['[', '"refused"', '"opened",,', '"closed"', ']'].join(nl));
+    const r = run(damaged, join(faults, 'damaged'));
     assert.equal(r.stderr, '');
-    assert.match(r.stdout, /refused/);
+    const line = readdirSync(join(faults, 'damaged')).map((n) => readFileSync(join(faults, 'damaged', n), 'utf8')).join('');
+    assert.match(line, /refused/);
+    assert.doesNotMatch(line, /alice|billing/i);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// PR 386 round two: a word is one whole JSON string. An escaped quote inside an entry cannot open a new word out of its tail
+// (a private name after it would have joined the vocabulary and passed the mask), and an entry that is not letters is none
+test('#5260: an escaped quote inside an entry admits no word', () => {
+  const B = String.fromCharCode(92), nl = String.fromCharCode(10);
+  const text = ['[', '"ab",', `"x${B}"privatesentinel",`, '"cd"', `"ef${B}${B}"`, '"gh1",', '"ij"', ']'].join(nl);
+  assert.deepEqual(parseWords(text), ['ab', 'cd', 'ij']);
+  assert.ok(!parseWords(text).includes('privatesentinel'));
+  const dir = mkdtempSync(join(tmpdir(), 'cb-words-'));
+  try {
+    const file = join(dir, 'w.json');
+    writeFileSync(file, text);
+    const probe = `import { mask } from '${new URL('../kit/fault-line.mjs', import.meta.url).href}'; console.log(mask('ab privatesentinel cd'));`;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, CB_FAULT_WORDS_FILE: file } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stdout, /privatesentinel/);
+    assert.match(r.stdout, /ab/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

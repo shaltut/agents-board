@@ -40,7 +40,17 @@ export function faultsOn(env = process.env) {
 // #5260: the words are read as the quoted strings of the text, one word each, not as one JSON document. The file merges by
 // union (.gitattributes), which can leave a missing or doubled comma where two branches both edit the end; a strict parse
 // would then throw and the mask would lose its vocabulary. Lines of quoted words are all this needs.
-export const parseWords = (text) => Array.from(String(text).matchAll(/"([A-Za-z]{2,})"/g), (m) => m[1]);
+// Each word is read as one whole JSON string, from its opening quote with its escapes consumed, so an escaped quote inside
+// an entry cannot open a new word out of its tail; an entry that is not letters alone is no word.
+export const parseWords = (text) => {
+  const out = [];
+  for (const m of String(text).matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) {
+    let w = '';
+    try { w = JSON.parse(m[0]); } catch { continue; }
+    if (/^[A-Za-z]{2,}$/.test(w)) out.push(w);
+  }
+  return out;
+};
 let WORDS = null;
 function words() {
   if (!WORDS) {
