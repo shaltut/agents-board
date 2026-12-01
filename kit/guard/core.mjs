@@ -3500,14 +3500,32 @@ function runsOwnCode(words) {
   }
   return false;
 }
-const SOURCES_STDIN = /(?:^|[\s;&|({])(?:source|\.)[ \t]+[\x22\x27]?(?:\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0)(?![\w/])/i;
+// source or . in command position (behind a bracket, a keyword, builtin or command, a prefix assignment), read as the shell reads
+// the word: its quotes and backslashes off. It runs its input as commands when its file is under /dev or /proc in any
+// spelling (// and /./ and /../ folded, -- skipped), a substitution (source <(cat)) or something the guard cannot read ($F)
+const SOURCE_LEAD = /^(?:[({]|if|then|else|elif|do|while|until|time|!|builtin|command|exec|[A-Za-z_]\w*=\S*)$/;
+function sourcesInput(seg) {
+  const words = seg.match(GIT_TOKEN) ?? [];
+  let i = 0;
+  while (i < words.length && i < 24 && SOURCE_LEAD.test(handedOn(words[i]))) i++;
+  const head = handedOn(words[i] ?? '');
+  if (head !== 'source' && head !== '.') return false;
+  for (i++; i < words.length && handedOn(words[i]) === '--'; i++);
+  if (i >= words.length) return false;
+  const path = handedOn(words[i]);
+  if (/^[<>]?\(|^[$\x60<]/.test(path) || words[i] === '<' || /<\(/.test(seg.slice(seg.indexOf(words[i - 1]) + words[i - 1].length))) return true;
+  const folded = path.replace(/\/{2,}/g, '/').replace(/(?:\/\.)+(?=\/|$)/g, '');
+  const parts = [];
+  for (const p of folded.split('/')) { if (p === '..') parts.pop(); else parts.push(p); }
+  return /^\/(?:dev|proc)(?:\/|$)/i.test(parts.join('/'));
+}
 const PIPE_END = /(?<!\|)\|&?[\s{}]*$/;
 function stdinFed(raw, segments) {
   const runs = segments.map((m) => {
     const names = (m[0].replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
     // script runs a shell on its input; further on in a stage the word is only a name (tee script)
     // (and source or . of the stdin device, which runs what it is given)
-    const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || SOURCES_STDIN.test(m[0]);
+    const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(m[0]);
     return shell && !SEARCHES.has(names[0]) && !runsOwnCode(m[0].match(GIT_TOKEN) ?? []);
   });
   let lastPiped = 0, pending = false, end = 0;

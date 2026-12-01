@@ -111,3 +111,18 @@ test('a printf star takes its number from the next argument; one that cannot be 
   ], 'builder', /./);
   passes(["printf '%.*s' 2 'lsXXXX' | bash", "printf '%*s' 5 ls | bash"]);
 });
+
+// PR 364 round two: source or . of the input device in any spelling, or of a substitution, reads its input as commands
+test('source and . of the stdin device are a shell reading its input, however they are spelled', () => {
+  const rows = [
+    'source /dev/stdin', 'source -- /dev/stdin', '. /dev/stdin', 'source /dev/fd/0', 'source /proc/self/fd/0', 'source /proc/$BASHPID/fd/0',
+    'source /dev//stdin', 'source /dev/./stdin', `source /dev/std${BSL}in`, `${BSL}source /dev/stdin`, `s${BSL}ource /dev/stdin`, 'source "/dev/stdin"', '"source" /dev/stdin',
+    "'source' '/dev/stdin'", 'source /dev/../dev/stdin', 'builtin source /dev/stdin', 'command . /dev/stdin', 'source <(cat)', 'source $F',
+  ];
+  for (const r of rows) {
+    refused([`echo 'gh pr merge 5' | ${r}`], 'builder', /./);
+    refused([`${r} <<< 'gh pr merge 5'`], 'builder', /./);
+  }
+  refused([`printf 'git commit -m x${BSL}n' | source /dev/stdin`], 'reviewer', /reviewer session reads and reports/);
+  passes(["echo hi | source ./env.sh", "cat x | grep . /dev/null", "echo ls | source ./a.sh", 'ls . /dev/null', 'echo "source /dev/stdin" | grep source']);
+});
