@@ -1,0 +1,56 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { ROLES, evaluate } from '../kit/guard/core.mjs';
+
+// #4880 (PR 198 review, #4865): PowerShell's pipeline item ($_ and $PSItem) used as code. A filter block that only reads the item is
+// text; $_.Invoke(), dot-sourcing or calling it, iex or Invoke-Expression on it, and a script block made from it run what the item
+// holds (a line of a file, a property the pipeline brought). Refused for every role, with the shell named PowerShell or not.
+// Only judged with evaluate(), never run.
+const ask = (command: string, role: string, shell?: string) => evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+const eachRole = (check: (role: string, shell?: string) => string[]) => {
+  for (const role of ROLES) for (const shell of ['powershell', undefined]) assert.deepEqual(check(role, shell), [], `${role} ${shell ?? 'unnamed'}`);
+};
+
+test('#4880: the pipeline item used as code is refused for every role', () => {
+  const refused = [
+    'gi x | % { $_.Invoke() }', 'gi x | ForEach-Object { $_.Invoke() }', 'gi x | Where-Object { $_.Invoke() }', 'gi x | % { $PSItem.Invoke() }', 'gi x | % { $_.Name.Invoke() }', 'gi x | % { $_.InvokeReturnAsIs() }',
+    'gi x | % { $_.Invoke( ) }', 'gi x | % { $_.invoke() }', 'gi x | % { ($_).Invoke() }', '$_.Invoke()', '($_.Invoke())', '$_.Invoke() | Out-Null', 'gi x | % { $_.Script.Invoke($a) }',
+    'gi x | % { . $_ }', 'gi x | % { & $_ }', 'gi x | % { . ($_.Name) }', 'gi x | % { & ($_.Name) }', '. $_', '& $_', '. $PSItem', '& $PSItem.Script', 'gi x | % { .$_ }', 'gi x | % { &$_ }',
+    'gi x | % { iex $_ }', 'gi x | % { Invoke-Expression $_ }', 'gi x | % { Invoke-Expression $_.cmd }', 'iex $_', 'Invoke-Expression $_', 'Invoke-Expression $_.cmd', 'iex ($_.Name)', 'iex "$_"', 'iex $PSItem',
+    'gi x | % { INVOKE-EXPRESSION $_ }', 'gi x | % { iex "$($_.Name)" }', 'gi x | % { iex ("a" + $_) }',
+    'gi x | % { [scriptblock]::Create($_).Invoke() }', 'gi x | % { ([scriptblock]::Create($_)).Invoke() }', 'gi x | % { & ([scriptblock]::Create($_)) }', 'gi x | % { [ScriptBlock]::Create($_.Name) }',
+    'gi x | % { [scriptblock]::Create("echo $_") }', 'gi x | % { $b = [scriptblock]::Create($_); & $b }', 'gi x | % { icm -ScriptBlock ([scriptblock]::Create($_)) }',
+    'gi x | % { $_.GetNewClosure().Invoke() }', 'gi x | % { Invoke-Command -ScriptBlock $_ }', 'gi x | % { Invoke-Command $_ }', 'gi x | % { icm -ScriptBlock $_ }',
+  ];
+  const allowed = [
+    'gi x | ForEach-Object { $_.Name }', 'gi x | Where-Object { $_.Length -gt 0 }', 'gi x | % { $_ | Out-String }', "gi x | Select-Object @{n='x';e={$_.Id}}", 'gi x | % { "$($_.FullName)" }',
+    'gi x | % { $_.Name.Length }', 'gi x | % { $_.FullName } | Sort-Object', 'gi x | % { Write-Host $_ }', 'gi x | % { $_.ToString() }', 'gi x | % { $_.Name -replace "a", "b" }',
+    'gi x | % { Get-Content $_ }', 'gi x | % { Test-Path $_ }', 'gi x | % { $_.Name + "x" }', 'gi x | % { "a $_" }', 'echo $_', 'gi x | % { $_.Invokee }', 'gi x | % { $_.InvokeX }', 'echo "the $_.Invoke() method"',
+    'git status', 'ls', 'gi x | % { Copy-Item $_ y }', 'gi x | % { Write-Output (iex2 $_) }', 'Get-Command iex', 'help Invoke-Expression', 'man iex', 'echo iex',
+    'gi x | % { Invoke-Item $_ }', 'gi x | % { Select-String a $_ }', 'gi x | % { $x = $_; $x.Name }',
+  ];
+  eachRole((role, shell) => [...refused.filter((c) => ask(c, role, shell).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role, shell).allow).map((c) => `must allow: ${c}`)]);
+});
+
+test('#4880: long runs of pipeline items and call operators are judged in linear time', () => {
+  const cases: [string, (k: number) => string][] = [
+    ['items', (k) => 'gi x | % { ' + '$_.Name; '.repeat(15000 * k) + '}'], ['items with parentheses', (k) => 'gi x | % { ' + '($_.Name) '.repeat(15000 * k) + '}'], ['dots', (k) => '. '.repeat(30000 * k) + 'x'],
+    ['ampersands', (k) => '& '.repeat(30000 * k) + 'x'], ['iex words', (k) => 'iex '.repeat(30000 * k) + 'x'], ['create calls', (k) => '[scriptblock]::Create( '.repeat(10000 * k) + 'x'],
+    ['invoke words', (k) => '$_.Invoke'.repeat(20000 * k)], ['long item chain', (k) => '$_' + '.a'.repeat(50000 * k)], ['unclosed parentheses', (k) => 'gi x | % { iex ' + '('.repeat(30000 * k) + '$_'],
+  ];
+  const time = (c: string) => {
+    const from = performance.now();
+    ask(c, 'builder');
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
+});
