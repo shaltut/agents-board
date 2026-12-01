@@ -2068,7 +2068,8 @@ const MAX_REPEATS = 16;
 function bestWindow(run: (again: number) => unknown, now: () => number) {
   const first = bestRun(run, 1, now, () => 0);
   const need = MIN_STEPS * clockStep(now);
-  const repeats = Math.min(MAX_REPEATS, Math.max(1, Math.ceil(need / Math.max(first.ms, 0.001))));
+  // (30 percent over: the first reading is the best of three runs and the window's is not, so it can come out a little short)
+  const repeats = Math.min(MAX_REPEATS, Math.max(1, Math.ceil(1.3 * need / Math.max(first.ms, 0.001))));
   if (repeats === 1) return first;
   let best = Infinity, again = 8;
   for (let w = 0; w < 3; w++) {
