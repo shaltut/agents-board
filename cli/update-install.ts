@@ -26,6 +26,7 @@ import { compareManifest, type Manifest } from './release.ts';
 import { LOCKFILE, lockfileSha } from './release-archive.ts';
 import { boardBase, fetchRelease, needAddress } from './update.ts';
 import { call } from './board.ts';
+import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
 
 const win = process.platform === 'win32';
 const short = (s: string) => s.slice(0, 7);
@@ -88,13 +89,17 @@ function preflight(L: Layout): string[] {
 
 export type Proc = { pid: number; cmd: string };
 /** Every process with its command line (ps; on Windows, CIM through PowerShell). Reads only. */
-export function processes(): Proc[] {
-  const r = win
-    ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.CommandLine)" }'], { encoding: 'utf8', windowsHide: true, timeout: 30_000 })
-    : spawnSync('ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8', timeout: 30_000 });
-  if (r.status !== 0) throw new Error(`cannot list processes (${String(r.stderr || r.error?.message || '').trim().slice(0, 200)})`);
-  return r.stdout.split(/\r?\n/).map((l) => /^\s*(\d+)\s+(.*)$/.exec(l)).filter(Boolean).map((m) => ({ pid: Number(m![1]), cmd: m![2]! }));
+export async function processes(): Promise<Proc[]> {
+  let text: string;
+  try {
+    text = win
+      ? await processOutput('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.CommandLine)" }'], PROCESS_INSPECT_MS)
+      : await processOutput('ps', ['-axww', '-o', 'pid=,command='], PROCESS_INSPECT_MS);
+  } catch (error: any) {
+    throw new Error(`cannot list processes (${String(error?.stderr || error?.message || '').trim().slice(0, 200)})`);
+  }
+  return text.split(/\r?\n/).map((l) => /^\s*(\d+)\s+(.*)$/.exec(l)).filter(Boolean).map((m) => ({ pid: Number(m![1]), cmd: m![2]! }));
 }
 /** The folder in `lsof -a -p <pid> -d cwd -Fn` output (its n line), or null. */
 export function lsofCwd(out: string): string | null {
@@ -293,7 +298,7 @@ async function schemaGate(m: Manifest, ask: (need: string) => Promise<SchemaAnsw
     + `(the release's db/schema.sql ${need.slice(0, 8)}, the board's ${a.current ? a.current.slice(0, 8) : 'unknown'}): ${deploy}`);
 }
 
-export async function install(o: { root: string; from: string; force?: boolean; procs?: () => Proc[]; env?: NodeJS.ProcessEnv; timeoutMs?: number;
+export async function install(o: { root: string; from: string; force?: boolean; procs?: () => Proc[] | Promise<Proc[]>; env?: NodeJS.ProcessEnv; timeoutMs?: number;
   schema: (need: string) => Promise<SchemaAnswer> }) {
   const L = layout(o.root);
   const repaired = preflight(L);
@@ -331,7 +336,7 @@ export async function install(o: { root: string; from: string; force?: boolean; 
   if (through) throw new Error(`this copy's packages link to it by its absolute path (${through}; pnpm does this on Windows): moving the copy to ${L.home} would break them. `
     + 'Install them without links first (pnpm install --frozen-lockfile --config.node-linker=hoisted), then cb update again');
 
-  const run = runningFrom(L, (o.procs ?? processes)());
+  const run = runningFrom(L, await (o.procs ?? processes)());
   refuseDaemons(run, !!o.force);
   takeLock(L);
   try {
@@ -362,7 +367,7 @@ function after(run: ReturnType<typeof runningFrom>) {
   return out;
 }
 
-export function rollback(o: { root: string; force?: boolean; procs?: () => Proc[] }) {
+export async function rollback(o: { root: string; force?: boolean; procs?: () => Proc[] | Promise<Proc[]> }) {
   const L = layout(o.root);
   const repaired = preflight(L);
   if (!isLink(L.live)) throw new Error(`nothing to roll back: ${L.live} is not a link (cb update has not installed a release here)`);
@@ -373,7 +378,7 @@ export function rollback(o: { root: string; force?: boolean; procs?: () => Proc[
     + 'run cb update again to settle it, or point the link by hand');
   const to = targetOf(L, st.previous);
   if (!existsSync(to)) throw new Error(`the previous version is gone (${to})`);
-  const run = runningFrom(L, (o.procs ?? processes)());
+  const run = runningFrom(L, await (o.procs ?? processes)());
   refuseDaemons(run, !!o.force);
   takeLock(L);
   try {
