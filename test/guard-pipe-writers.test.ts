@@ -98,6 +98,47 @@ test('#5124: a long pipeline is judged in linear time', () => {
   assert.deepEqual(slow, []);
 });
 
+// #5249: a parameter written with the colon last (-Value: x, -Path: 'x y') binds the next word, as -Value x does
+test('#5249: -Name: value binds the next word as the value; the plain colon forms and a drive or scope stay free', () => {
+  const F = '.claude/settings.json';
+  const refused = [
+    `gi ${F} | Set-Content -Value: x`, `gi ${F} | Set-Content -Encoding: utf8 -Value x`, `gi ${F} | Add-Content -Value: x`, `gi ${F} | % { Copy-Item -Path: 'x y' $_ }`,
+    `gi ${F} | Set-Content -Value: x -Encoding: utf8`, `gi ${F} | Out-File -Encoding: utf8`, `gi ${F} | Remove-Item -Force: $true`, `gi ${F} | Set-Content -Value:`, `gi ${F} | Set-Content -Value: x -Path: $_`,
+    `gi ${F} | Set-Content -Path: x -Path: y`, `gci .claude | Remove-Item -Force: 1`, `gci .claude | Remove-Item -Confirm: 0`, `gci .claude | Remove-Item -Recurse: 1 -Force: 1`, `gi ${F} | Set-Content -Force: 1 -Value x`, `gi ${F} | Set-Content -NoNewline: 1 -Value x`, `gi ${F} | Remove-Item -Force:`, `gi ${F} | % { Copy-Item -Destination: $_ x }`, `gi ${F} | % { Copy-Item x -Destination: $_ }`, `gi ${F} | Set-Content -Bogus: x`,
+  ];
+  const allowed = [
+    `gi ${F} | Set-Content -Path: out.txt -Value: x`, `gi ${F} | Set-Content -Path: out.txt`, `gi ${F} | Set-Content -Path:out.txt -Value x`, `gi notes.txt | Set-Content -Value: x`, `gi notes.txt | Remove-Item -Force: 1`, `gi ${F} | Set-Content -Path: out.txt -Force: 1 -Value x`,
+    `gi notes.txt | Add-Content -Encoding: utf8 -Value: x`, `gi x | % { Copy-Item -Path: 'x y' $_ }`, `gi ${F} | Set-Content -LiteralPath: 'out dir/a.txt' -Value: x`,
+    `Get-Content ${F} | Set-Content -Path: out.txt`, `gi ${F} | Select-Object -Property: Name`, 'gc C:\w\notes.txt', "$env:X = 'a'; gc notes.txt", `gi ${F} | Out-String`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+test('#5249: long runs of colon parameters are read in linear time', () => {
+  const F = '.claude/settings.json';
+  const cases: [string, (k: number) => string][] = [
+    ['colon options', (k) => `gi ${F} | Set-Content ` + '-Encoding: utf8 '.repeat(2500 * k) + '-Path: x'], ['lone colons', (k) => `gi ${F} | Set-Content ` + '-Value: '.repeat(5000 * k) + 'x'],
+    ['colon words', (k) => `gi ${F} | Set-Content -Value ` + 'a: '.repeat(10000 * k) + 'x'],
+  ];
+  const time = (c: string) => {
+    const from = performance.now();
+    ask(c);
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
+});
+
 // #5154: PowerShell writes the pipe-stage reader (#5124) left open
 test('#5154: a .NET write on the piped object, a variable carrying a fenced item, and clp, Unblock-File and Set-AuthenticodeSignature are refused; reads stay free', () => {
   const F = '.claude/settings.json';
@@ -246,6 +287,47 @@ test('#5154: tee, curl -o, Start-Transcript, cmd /c copy and a .NET call through
   }
 });
 
+// #5154 round six: a copy, move or replace writes its second argument too; tee takes -Variable and -pv
+test('#5154: every path of a .NET copy, move or replace must be plain and unfenced; tee takes its value options', () => {
+  const F = '.claude/settings.json';
+  const refused = [
+    `$f = gi ${F}; [IO.File]::Copy('a.txt', $f.FullName)`, `$f = gi ${F}; [IO.File]::Copy('a.txt', $f.FullName, $true)`, `$f = gi ${F}; [IO.File]::Move('a.txt', $f.FullName)`, `$f = gi ${F}; [System.IO.File]::Replace('a', $f.FullName, 'b')`,
+    `$f = gi ${F}; [IO.File]::Replace('a', 'b', $f.FullName)`, `$f = gi ${F}; ([IO.File])::Copy('a.txt', $f.FullName)`, `$f = gi ${F}; $t = [IO.File]; $t::Move('a', $f.FullName)`,
+    `$f = gi ${F}; [Microsoft.VisualBasic.FileIO.FileSystem]::CopyFile('a', $f.FullName)`, `$f = gi ${F}; [Microsoft.VisualBasic.FileIO.FileSystem]::MoveFile('a', $f.FullName, $true)`,
+    `$f = gi ${F}; [IO.Directory]::Move('d', $f.FullName)`, `gi ${F} | Out-Null; [IO.File]::Copy('a.txt', '${F}')`, `gi ${F} | Out-Null; [IO.File]::Copy('${F}', 'b.txt')`,
+    `gi ${F} | Out-Null; [IO.File]::Copy('a.txt')`, `gi ${F} | Out-Null; [IO.File]::Copy('a.txt', 'b.txt' + $x)`,
+    // a curly quote closes a PowerShell string, so what looks like one quoted word is a concatenation
+    `$f = gi ${F}; [IO.File]::Delete('’ + $f.FullName + ‘')`, `$f = gi ${F}; [IO.File]::Delete("” + $f.FullName + “")`,
+    // the arguments are read to 300 characters: a call cut off there has not ended
+    ...Array.from({ length: 40 }, (_, i) => `gi ${F} | Out-Null; [IO.File]::Copy('a.txt',${' '.repeat(265 + i)}'.cla' + 'ude/settings.json')`),
+    ...Array.from({ length: 40 }, (_, i) => `gi ${F} | Out-Null; [IO.File]::Delete(${' '.repeat(265 + i)}'.cla' + 'ude/settings.json')`),
+  ];
+  const allowed = [
+    `gi ${F} | Out-Null; [IO.File]::Copy('a.txt', 'b.txt')`, `gi ${F} | Out-Null; [IO.File]::Move('a', 'b')`, `gi ${F} | Out-Null; [IO.File]::Copy('a.txt', 'b.txt', $true)`, `gi ${F} | Out-Null; [IO.File]::Replace('a', 'b', 'c')`,
+    `gi ${F} | Out-Null; [Microsoft.VisualBasic.FileIO.FileSystem]::CopyFile('a', 'b')`, `gi ${F} | Out-Null; tee out.txt -Variable v`, `gi ${F} | Out-Null; Tee-Object -FilePath out.txt -pv p`, `gi ${F} | Out-Null; tee -Variable v out.txt`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+test('#5154: blanks around a .NET type are read in linear time', () => {
+  const time = (c: string) => {
+    const from = performance.now();
+    ask(c);
+    return performance.now() - from;
+  };
+  const F = '.claude/settings.json';
+  const slow: string[] = [];
+  for (const [name, make] of [['blanks after the bracket', (k: number) => `gi ${F} | Out-Null; ([IO.File]` + ' '.repeat(80000 * k) + 'x'], ['blanks around the paren', (k: number) => `gi ${F} | Out-Null; ([IO.File]` + ' '.repeat(80000 * k) + ') ' + ' '.repeat(80000 * k) + 'x'],
+    ['blanks after a stream type', (k: number) => `gi ${F} | Out-Null; ([IO.StreamWriter]` + ' '.repeat(80000 * k) + 'x'], ['blanks after a variable type', (k: number) => `gi ${F} | Out-Null; $t` + ' '.repeat(80000 * k) + 'x']] as const) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) { t1 = Math.min(t1, time(make(1) + ' '.repeat(again))); t2 = Math.min(t2, time(make(2) + ' '.repeat(again))); }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
+});
+
 test('#5154: long runs of variables, carriers and .NET calls are read in linear time', () => {
   const F = '.claude/settings.json';
   const cases: [string, (k: number) => string][] = [
@@ -257,31 +339,6 @@ test('#5154: long runs of variables, carriers and .NET calls are read in linear 
     ['options of a writer', (k) => `gi ${F} | Out-Null; Set-Content ` + '-Encoding utf8 '.repeat(5000 * k) + 'out.txt'], ['quoted words of a writer', (k) => `gi ${F} | Out-Null; Set-Content out.txt ` + "'a b' ".repeat(15000 * k)],
     ['.net heads after an item', (k) => `gi ${F} | Out-Null; ` + "[IO.File]::WriteAllText('o.txt', 'x'); ".repeat(5000 * k)],
     ['dotnet calls', (k) => `gi ${F} | % { ` + '[IO.File]::ReadAllText($_.FullName); '.repeat(5000 * k) + '}'], ['open dotnet', (k) => `gi ${F} | % { [IO.File]::Open(` + ' + ' + "'".repeat(50000 * k)],
-||||||| 908ea525
-
-// #5249: a parameter written with the colon last (-Value: x, -Path: 'x y') binds the next word, as -Value x does
-test('#5249: -Name: value binds the next word as the value; the plain colon forms and a drive or scope stay free', () => {
-  const F = '.claude/settings.json';
-  const refused = [
-    `gi ${F} | Set-Content -Value: x`, `gi ${F} | Set-Content -Encoding: utf8 -Value x`, `gi ${F} | Add-Content -Value: x`, `gi ${F} | % { Copy-Item -Path: 'x y' $_ }`,
-    `gi ${F} | Set-Content -Value: x -Encoding: utf8`, `gi ${F} | Out-File -Encoding: utf8`, `gi ${F} | Remove-Item -Force: $true`, `gi ${F} | Set-Content -Value:`, `gi ${F} | Set-Content -Value: x -Path: $_`,
-    `gi ${F} | Set-Content -Path: x -Path: y`, `gci .claude | Remove-Item -Force: 1`, `gci .claude | Remove-Item -Confirm: 0`, `gci .claude | Remove-Item -Recurse: 1 -Force: 1`, `gi ${F} | Set-Content -Force: 1 -Value x`, `gi ${F} | Set-Content -NoNewline: 1 -Value x`, `gi ${F} | Remove-Item -Force:`, `gi ${F} | % { Copy-Item -Destination: $_ x }`, `gi ${F} | % { Copy-Item x -Destination: $_ }`, `gi ${F} | Set-Content -Bogus: x`,
-  ];
-  const allowed = [
-    `gi ${F} | Set-Content -Path: out.txt -Value: x`, `gi ${F} | Set-Content -Path: out.txt`, `gi ${F} | Set-Content -Path:out.txt -Value x`, `gi notes.txt | Set-Content -Value: x`, `gi notes.txt | Remove-Item -Force: 1`, `gi ${F} | Set-Content -Path: out.txt -Force: 1 -Value x`,
-    `gi notes.txt | Add-Content -Encoding: utf8 -Value: x`, `gi x | % { Copy-Item -Path: 'x y' $_ }`, `gi ${F} | Set-Content -LiteralPath: 'out dir/a.txt' -Value: x`,
-    `Get-Content ${F} | Set-Content -Path: out.txt`, `gi ${F} | Select-Object -Property: Name`, 'gc C:\w\notes.txt', "$env:X = 'a'; gc notes.txt", `gi ${F} | Out-String`,
-  ];
-  for (const role of ['builder', 'reviewer', 'lead']) {
-    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
-  }
-});
-
-test('#5249: long runs of colon parameters are read in linear time', () => {
-  const F = '.claude/settings.json';
-  const cases: [string, (k: number) => string][] = [
-    ['colon options', (k) => `gi ${F} | Set-Content ` + '-Encoding: utf8 '.repeat(2500 * k) + '-Path: x'], ['lone colons', (k) => `gi ${F} | Set-Content ` + '-Value: '.repeat(5000 * k) + 'x'],
-    ['colon words', (k) => `gi ${F} | Set-Content -Value ` + 'a: '.repeat(10000 * k) + 'x'],
   ];
   const time = (c: string) => {
     const from = performance.now();

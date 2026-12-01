@@ -2757,7 +2757,7 @@ function pipeOwnPath(name, rest) {
 // Export-Clixml, Compress-Archive and Expand-Archive -DestinationPath, Invoke-WebRequest and Invoke-RestMethod -OutFile. Tools that
 // take no target word (git, npm, pip, tee) are left to the fence's own rules
 const TAINT_WRITER = new RegExp(PIPE_WRITER.source.replace('(remove-item|', '(tee-object|tee|export-csv|epcsv|export-clixml|compress-archive|expand-archive|invoke-webrequest|iwr|invoke-restmethod|irm|remove-item|'), 'i');
-const TAINT_VALUE_OPTION = /^-(?:uri|method|headers|body|contenttype|timeoutsec|useragent|compressionlevel|maximumredirection|proxy|websession)$/i;
+const TAINT_VALUE_OPTION = /^-(?:variable|pv|pipelinevariable|ov|outvariable|ev|errorvariable|wv|warningvariable|ea|erroraction|wa|warningaction|uri|method|headers|body|contenttype|timeoutsec|useragent|compressionlevel|maximumredirection|proxy|websession)$/i;
 const TAINT_SWITCH = /^-(?:usebasicparsing|useb|notypeinformation|skipcertificatecheck|a|i|p)$/i;
 // a word the shell computes: a variable, a splat, a parenthesis, a backtick. A tool with no target word (git add, npm install) holds none
 const COMPUTED_WORD = /[$@(\x60]/;
@@ -2767,10 +2767,10 @@ const TAINT_ITEM = /(?<![\w-])(?:get-item|gi|get-childitem|gci|resolve-path|rvpa
 // characters, once. A call that opens with read access alone ('Read', OpenRead) is none; the access is the first of Read,
 // Write, ReadWrite (a later ReadWrite is the share mode: Open(p, 'Open', 'Read', 'ReadWrite'))
 const DOTNET_HEAD = new RegExp([
-  String.raw`(?:\(?\[(?:system\.)?io\.(?:file|directory|fileinfo|directoryinfo)\][ \t]*\)?|\$\w{1,64})[ \t]*::[ \t]*(?:write|append|delete|move|copy|replace|create|open(?!read|text)|set|encrypt|decrypt)\w*`,
-  String.raw`(?:\(?\[(?:system\.)?io\.(?:streamwriter|binarywriter|filestream)\][ \t]*\)?|\$\w{1,64})[ \t]*::[ \t]*new`,
+  String.raw`(?:\(?\[(?:system\.)?io\.(?:file|directory|fileinfo|directoryinfo)\][ \t]*(?:\)[ \t]*)?|\$\w{1,64}[ \t]*)::[ \t]*(?:write|append|delete|move|copy|replace|create|open(?!read|text)|set|encrypt|decrypt)\w*`,
+  String.raw`(?:\(?\[(?:system\.)?io\.(?:streamwriter|binarywriter|filestream)\][ \t]*(?:\)[ \t]*)?|\$\w{1,64}[ \t]*)::[ \t]*new`,
   String.raw`new-object[ \t]+(?:-typename[ \t]+)?[\x22\x27]?(?:system\.)?io\.(?:streamwriter|binarywriter|filestream)`,
-  String.raw`(?:\(?\[microsoft\.visualbasic\.fileio\.filesystem\][ \t]*\)?|\$\w{1,64})[ \t]*::[ \t]*(?:delete|write|copy|move|rename)\w*`,
+  String.raw`(?:\(?\[microsoft\.visualbasic\.fileio\.filesystem\][ \t]*(?:\)[ \t]*)?|\$\w{1,64}[ \t]*)::[ \t]*(?:delete|write|copy|move|rename)\w*`,
 ].join('|'), 'gi');
 const DOTNET_ANY = new RegExp(DOTNET_HEAD.source, 'i'); // (a global regex keeps its position between tests)
 const DOTNET_READS = /(?<![\w.])(?:read|openread|opentext)(?![\w.])/i;
@@ -2782,10 +2782,17 @@ const plainTarget = (word) => {
   const inner = QUOTED_TARGET.test(word) ? word.slice(1, -1) : word;
   return (inner === word ? PLAIN_TARGET.test(word) : /^[^\s$@(){}`;|,<>*?-]/.test(inner)) && !fencePath(inner);
 };
-// the first argument of a .NET call that is a quoted or bare plain word that is not fenced
-const dotnetTarget = (args) => {
-  const m = /^[ \t]*\(?[ \t]*(\x22[^\x22$`]*\x22|\x27[^\x27]*\x27)/.exec(args);
-  return !!m && plainTarget(m[1]);
+// are the first n arguments of a .NET call quoted plain words that are not fenced? Each must end at a comma, the closing
+// bracket or the segment's end. A curly quote closes a PowerShell string too, so a word holding one is not plain
+const DOTNET_ARG = /^(\x22[^\x22$\x60“-„]*\x22|\x27[^\x27‘-‛]*\x27)[ \t]*(?:,[ \t]*|\)|$)/;
+const dotnetTargets = (args, n) => {
+  let rest = args.replace(/^[ \t]*\(?[ \t]*/, '');
+  for (let i = 0; i < n; i++) {
+    const m = DOTNET_ARG.exec(rest);
+    if (!m || !plainTarget(m[1])) return false;
+    rest = rest.slice(m[0].length);
+  }
+  return true;
 };
 // the words of a stage after the cmdlet name, quoted runs as one word
 const STAGE_WORD = /[\x22][^\x22]*[\x22]|\x27[^\x27]*\x27|[^\s]+/g;
@@ -2832,10 +2839,12 @@ function taintedWrite(seg, genericWrite) {
   } else if (COMPUTED_WORD.test(seg) && !DOTNET_ANY.test(seg) && genericWrite()) return true; // curl -o $f, Start-Transcript -Path $f, cmd /c copy x $f
   DOTNET_HEAD.lastIndex = 0;
   for (let h; (h = DOTNET_HEAD.exec(seg));) {
-    const args = seg.slice(h.index + h[0].length, h.index + h[0].length + 300);
+    const from = h.index + h[0].length, args = seg.slice(from, from + 300);
     const access = args.replace(/(?<![\w.])read[\x22\x27]?[ \t]*,[ \t]*[\x22\x27]?readwrite/i, 'read');
     if (/open(?!read|text)|filestream/i.test(h[0]) && DOTNET_READS.test(access) && !DOTNET_WRITES.test(access)) continue;
-    if (!dotnetTarget(args)) return true;
+    // a copy, move or rename writes its second path too (a replace its third): every one must be plain and unfenced.
+    // Arguments cut off at 300 characters get a mark, so the cut is not read as the call's end
+    if (!dotnetTargets(seg.length > from + 300 ? args + '…' : args, /replace/i.test(h[0]) ? 3 : /copy|move|rename/i.test(h[0]) ? 2 : 1)) return true;
   }
   for (const r of seg.matchAll(REDIRECT_TARGET)) {
     const target = r[1] ?? '';
