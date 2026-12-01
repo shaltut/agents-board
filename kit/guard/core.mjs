@@ -5608,7 +5608,6 @@ const PS_RUNNERS = new Set(['iex', 'invoke-expression', 'start-process', 'saps',
 // the parameters that name what a runner runs (-FilePath:$x too), and the options that take a word that is not the program
 const PS_PROGRAM_PARAM = /^-(?:filepath|command|scriptblock|path|literalpath|file)(?::([^]*))?$/i;
 const PS_OTHER_VALUE = /^-(?:argumentlist|workingdirectory|redirectstandard(?:output|error|input)|verb|windowstyle|credential|environment|computername|session|args|inputobject)$/i;
-const PS_COMPARE = /^-(?:[ci]?(?:eq|ne|like|notlike|match|notmatch|gt|lt|ge|le|contains|notcontains|in|notin|replace|split)|is|isnot|as|and|or|xor|not)$/i;
 // a word the shell fills in or splats: $x, ($x), "$x/y", @x. A single-quoted word is literal
 const filledProgram = (raw) => !!raw && raw[0] !== "'" && (raw[0] === '@' || raw.includes('$'));
 // what a runner is given to run: -FilePath/-Command/... (also with a colon), else its first positional word. The words of
@@ -5724,8 +5723,6 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
           if (raw0 === undefined || (isValue(raw0) && as.rest.slice(1).every((x) => isValue(x) || isOp(x)))) continue;
           word = unquote(raw0); name = cmdName(raw0); args = dropRedirects(as.rest.slice(1).map(unquote));
         } else if (PS_VARWORD.test(word) && psValueUse(p, at.i, pieces, k, segs, text, joined, n)) continue;
-        else if (/^\$(?:_|psitem)(?:\.\w+)*$/i.test(word) && !PS_BAD_MEMBER.test(word)
-          && (word.includes('.') || PS_COMPARE.test(p.w[at.i + 1] ?? '') || /^[ \t]*\}/.test(text.slice(segs[k].end, segs[k].end + 40)))) continue;
         // iex $x, Start-Process $x, ii $x, & (gcm $x), iex @x: what runs is the variable's value, which the guard cannot read.
         // Only the program is judged: Start-Process explorer.exe "$HOME/x" runs explorer.exe
         const program = PS_RUNNERS.has(name) ? runnerProgram(dropRedirects(p.raw.slice(at.i + 1))) : undefined;

@@ -677,9 +677,6 @@ const PS_PROGRAMS = [
 ];
 // PR 346 review: the bracket, pipeline and assignment forms that turn a variable into code, and the false blocks
 PS_VALUES.push(
-  // a Where-Object / ForEach-Object block over $_ (R1, PR 350), a comparison, a property
-  "$a = @('x'); $a | Where-Object { $_ -match 'x' }", "git diff --word-diff | Where-Object { $_.Length -gt 3 }", "1..3 | ForEach-Object { $_ }",
-  "Get-ChildItem | ForEach-Object { $_.Name }", "$a | % { $PSItem.Name }", "$x -eq 1", "$n = 1; $n -gt 0",
   // only the program of Start-Process is judged
   'Start-Process explorer.exe "$HOME/Downloads/x"', "Start-Process -FilePath explorer.exe -ArgumentList $x", 'Start-Process notepad $f', 'saps code "$HOME/x"',
   "$n = $a + 1", "$p = 'a' + $b", '$s = "x" -f $y', "$x = $y.Trim()", "$f = 'a'; Get-Content ($f) | Select-Object -First 2",
