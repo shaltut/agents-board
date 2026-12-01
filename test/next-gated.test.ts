@@ -62,7 +62,7 @@ test('cb start offers no claim of a gated card, lists it as skipped, and says th
   const env = { HERDR_PANE_ID: 'p1', CB_MACHINE: 'pc' };
   const r = cb(['start'], env);
   assert.doesNotMatch(r.stdout, /cb next\s+claim/, r.stdout);
-  assert.match(r.stdout, new RegExp(`skipped, not for you to take: #${g}: parked \(gated\)`), r.stdout);
+  assert.match(r.stdout, new RegExp(`skipped, not for you to take: #${g}: parked [(]gated[)]`), r.stdout);
   assert.match(JSON.parse(cb(['start', '--json'], env).stdout).text, new RegExp(`#${g}: parked`));
   assert.deepEqual(Object.values(await status(sql, g)), ['next', null]);
   await add(sql, 'plain work');
