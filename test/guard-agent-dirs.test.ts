@@ -24,6 +24,20 @@ test('#5113: a folder named by its variable and handed to xargs is refused', () 
   ]) assert.equal(refused(command, role), true, `${role} must be refused: ${command}`);
 });
 
+test('#5113: a fenced name fed to a loop that runs a writer is refused: while, until, read -r, for over a substitution, |&', () => {
+  for (const role of ROLES) for (const command of [
+    'echo $CB_KEY_DIR | while read d; do rm -rf "$d"; done', 'echo $CB_KEY_DIR | while read -r d; do rm -rf "$d"; done', 'echo $CB_KEY_DIR | until ! read d; do rm -rf "$d"; done',
+    'for d in $(echo $CB_KEY_DIR); do rm -rf "$d"; done', 'for d in $(cat $XDG_CONFIG_HOME/list); do mv "$d" /tmp/x; done', 'echo $CB_KEY_DIR |& while read d; do rm -rf "$d"; done',
+    'echo $XDG_CONFIG_HOME | while read d\ndo\n  rm -rf "$d"\ndone', 'echo $CB_KEY_DIR | while read d; do while true; do rm -rf "$d"; break; done; done',
+    'ls ~/.claude-board | while read d; do shred -u "$d"; done', 'echo ~/.claude | while read d; do rm -rf "$d"; done',
+    'printf %s "$CB_KEY_DIR" | while IFS= read -r d; do echo x > "$d/a.key"; done',
+  ]) assert.equal(refused(command, role), true, `${role} must be refused: ${command.replace(/\n/g, ' ')}`);
+  for (const command of [
+    'echo $CB_KEY_DIR | while read d; do ls "$d"; done', 'echo $XDG_CONFIG_HOME | while read d; do echo "$d"; done', 'while true; do rm -rf build; break; done',
+    'ls src | while read f; do rm -f "$f.bak"; done', 'for f in a b; do rm -f "$f"; done', 'echo $CB_KEY_DIR | while read d; do ls "$d"; done; rm -rf build',
+  ]) assert.equal(refused(command, 'builder'), false, `must pass: ${command}`);
+});
+
 test('#5113: a glob that reaches the Pi folder is refused for removing, moving and writing', () => {
   for (const role of ROLES) for (const command of [
     'rm -rf ~/.p*', 'mv ~/.p? /tmp/x', 'rm -rf ~/.[p]i', 'rm -rf ~/.p[a-z]', 'cp x ~/.p*/agent/auth.json', 'echo ~/.p* | xargs rm -rf',
@@ -43,6 +57,9 @@ test('#5113: the new rules are read in linear time', () => {
     ['800 KB of xargs stages after a named folder', 'echo $CB_KEY_DIR | ' + 'xargs ls | '.repeat(70000) + 'cat'],
     ['800 KB of echoed variables', 'echo ' + '$CB_KEY_DIR '.repeat(65000) + '| xargs ls'],
     ['800 KB of segments naming the folder', 'ls $XDG_CONFIG_HOME; '.repeat(40000)],
+    ['800 KB of fed loops', 'echo $CB_KEY_DIR | while read d; do ls "$d"; done; '.repeat(16000)],
+    ['800 KB of nested loop heads', 'echo $CB_KEY_DIR | ' + 'while read d; do '.repeat(45000)],
+    ['800 KB of done words after a fed loop', 'echo $CB_KEY_DIR | while read d; do ls; ' + 'done; '.repeat(130000)],
   ]) {
     const t = performance.now();
     evaluate({ tool: 'shell', command, role: 'builder' });

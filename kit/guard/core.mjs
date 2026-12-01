@@ -4928,13 +4928,15 @@ function fenceWriteOne(command, statements = false) {
   const printed = lonePrint(command);
   return views.some((view) => segmentsWrite(view, printed, parent, statements)) ? FENCE : null;
 }
+const FED_LOOP_HEAD = /^\s*(?:(?:do|then|else)\s+)?(?:while|until|for|select)(?![\w-])/;
+const FED_LOOP_DONE = /^\s*done(?![\w-])/;
 // does a segment of this reading write a fence path? parent: the command names a parent of the machine-wide folder
 function segmentsWrite(text, printed, parent, statements) {
   // here: the folder the shell stands in, followed only when the command names a parent of the machine-wide folder
   let inFence = false, above = false, here = null, left = null, held = null;
   // a segment named a guarded path; a file object of one was taken (TAKES_OBJECT); the last segment judged named one or
   // was piped from one, and where it ended
-  let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
+  let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0, loops = 0;
   const pushed = [];
   const reads = plainReads(text), judge = statements ? statementJudge(fencePath) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
@@ -4978,6 +4980,14 @@ function segmentsWrite(text, printed, parent, statements) {
     afterPipe = piped;
     braces = piped ? Math.max(0, (stage ? 0 : braces) + (seg.match(/\{/g)?.length ?? 0) - (seg.match(/\}/g)?.length ?? 0)) : 0;
     guarded ||= names || inFence;
+    // #5113: a loop fed by a pipe or named by a fence path (echo $X | while read d; do rm -rf "$d"; done; for d in $(echo $X); do ...)
+    // keeps the name for its whole body: the segments cut at the ; before do and done, so the body is piped like a block is
+    const loopHead = FED_LOOP_HEAD.test(seg);
+    if (loops > 0 && !loopHead) {
+      if (FED_LOOP_DONE.test(seg)) loops--;
+      else if (writes(seg, printed, () => false) || [...seg.matchAll(REDIRECT_TARGET)].some((m) => /[$`]/.test(m[1] ?? ''))) return FENCE; // (or a redirect onto a path the loop's variable builds)
+    }
+    if (loopHead && (names || inFence || piped || loops > 0)) loops++;
     if (piped && pipeWrites(seg)) return FENCE;
     // #5113: a name a fence path was echoed or listed under, handed to xargs, which runs a writer on it (echo $X | xargs rm -rf)
     if (piped && stage && XARGS.test(seg) && writes(seg, printed, () => false)) return FENCE;
