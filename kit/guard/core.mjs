@@ -1557,7 +1557,9 @@ function ghRuns(w, i, j) {
 // it can only name files). Linear: every name starts at a path boundary, so a long word is read once.
 // } closes a braced variable written against the name, ${TMPDIR}cb-seat-x (#4903)
 const SECRET_LEAD = String.raw`(?:^|[\s"'=:(\\/~@<,{};|&>$` + '`' + String.raw`])`;
-const SECRET_END = String.raw`(?=[\s"';&|)<>*?[{},:` + '`' + String.raw`]|$)`;
+// #5135: and an escaped quote (a name inside a quoted command line: bash -c "cat \".env\""); its backslashes are read from the
+// first of their run, so a long run stays linear
+const SECRET_END = String.raw`(?=[\s"';&|)<>*?[{},:` + '`' + String.raw`]|(?<!\\)\\+(?=["'\s;&|)<>]|$)|$)`;
 const SOURCE_EXT = String.raw`(?:md|mdx|ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|cs|txt|html|css)`;
 // #3222 S6: the worker keys, ~/.claude-board/keys/<kind>.key: a key lets its holder act as every seat of the machine on
 // the board. The folder and all in it, however the home folder is spelled, a glob that reaches it, and the folder the
@@ -4269,7 +4271,195 @@ function codeRead(raw) {
   return marked ? fenceWriteOne(marked, true) : null;
 }
 const fenceRead = pwshToo(rawAndJoined(fenceReadings));
-const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw);
+// #5142: a shell started with -c (bash -lc $'...', sh -c '...', pwsh -Command "...", eval "...") runs the string it is
+// given as a command, spelled however many quote layers deep. The layers are not guessed at by the rules above: each
+// -c argument is decoded the way the shell reads it, one layer at a time, and the command that comes out is judged by the
+// plain rules, as if typed. Linear: a decoded argument is part of the text it came from and only ever shorter, each layer
+// is read once, and the total read is capped (over the cap, or past MAX_LAYERS, a command that still names a fence path
+// is refused)
+const MAX_LAYERS = 8;
+const SHELLISH = /^(?:bash|sh|zsh|dash|ksh|ash|busybox|su|pwsh|powershell|cmd|eval|iex|invoke-expression|xargs|ssh|sudo|env|exec|nohup|time|timeout|stdbuf|watch|script|flock)(?:\.exe|\.cmd)?$/i;
+const PS_SHELL = /^(?:pwsh|powershell)(?:\.exe)?$/i;
+const EVALS = /^(?:eval|iex|invoke-expression)$/i;
+const ANSI_CHAR = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', f: '\f', v: '\v', '\\': '\\', '\'': '\'', '"': '"', '?': '?' };
+const WORD_END = new Set([' ', '\t', '\r', '\n', ';', '&', '|', '(', ')', '<', '>']);
+// one word from i, decoded as bash (ps false) or PowerShell reads it: [value, end]
+function decodeWord(text, i, ps) {
+  const n = text.length;
+  let value = '';
+  while (i < n && !WORD_END.has(text[i])) {
+    const c = text[i];
+    if (ps ? c === '`' : c === '\\') {
+      if (i + 1 < n) value += text[i + 1];
+      i += 2;
+    } else if (c === '\'' || (!ps && c === '$' && text[i + 1] === '\'')) {
+      const ansi = c === '$';
+      i += ansi ? 2 : 1;
+      for (; i < n; i++) {
+        const d = text[i];
+        if (d === '\'' && (!ps || text[i + 1] !== '\'')) break;
+        if (ps && d === '\'') { value += d; i++; continue; }
+        if (ansi && d === '\\' && i + 1 < n) {
+          const e = text[++i], hex = e === 'x' ? /^[\da-f]{1,2}/i.exec(text.slice(i + 1, i + 3)) : null, oct = /^[0-7]{1,3}/.exec(text.slice(i, i + 3));
+          if (hex) { value += String.fromCharCode(parseInt(hex[0], 16)); i += hex[0].length; }
+          else if (oct) { value += String.fromCharCode(parseInt(oct[0], 8)); i += oct[0].length - 1; }
+          else if (e === 'u' || e === 'U') {
+            const code = /^[\da-f]{1,8}/i.exec(text.slice(i + 1, i + (e === 'u' ? 5 : 9)));
+            if (code && parseInt(code[0], 16) <= 0x10ffff) { value += String.fromCodePoint(parseInt(code[0], 16)); i += code[0].length; } else value += `\\${e}`;
+          } else if (e === 'c' && i + 1 < n) value += String.fromCharCode(text.charCodeAt(++i) & 31);
+          else value += ANSI_CHAR[e] ?? `\\${e}`;
+        } else value += d;
+      }
+      i++;
+    } else if (c === '"' || (!ps && c === '$' && text[i + 1] === '"')) {
+      i += c === '$' ? 2 : 1;
+      for (; i < n; i++) {
+        const d = text[i];
+        if (d === '"' && !(ps && text[i + 1] === '"')) break;
+        if (ps && d === '"') { value += d; i++; continue; }
+        if (ps ? d === '`' : d === '\\' && /["$`\\\n]/.test(text[i + 1] ?? '')) {
+          if (i + 1 < n) value += text[++i];
+        } else value += d;
+      }
+      i++;
+    } else { value += c; i++; }
+  }
+  return [value, i];
+}
+// the commands that -c arguments hold, at every layer: { found: [string], over: a layer or the cap was passed }
+// A word is decoded by the shell the text it stands in is written for: the seat's own shell for the command line (bash and
+// PowerShell are both tried, the guard cannot tell which), then the shell that program the string was handed to is (pwsh:
+// PowerShell, the others: bash). Every word after a -c style flag counts, not only the next (bash -ce, -c --, -c -e), and
+// the arguments of one such command are also joined as eval and PowerShell's -Command join them (eval 'echo x >' file)
+const CMD_CARET = /\^(.)/g;
+// cmd keeps its quotes out of what it runs, and %X:~0,0% is nothing
+const CMD_EMPTY = /%[^%\s:]{1,40}:~-?\d+,0%/g;
+// bash -c 'string' name word ...: the string is the first word that is no option (an option -o / -O takes a word), then $0 and
+// $1... A $N, ${N}, ${N:-w} ${N:+w} $@ $* $# in it is replaced by what it stands for, once for each shift the string does and
+// again for the words a set -- gives it. Each reading is judged as if typed
+const POSITIONAL_G = /\$(?:\{([^}]{1,80})\}|([0-9@*#]))/g;
+const POSITIONAL_PART = /^(\d+|[@*#])(?::?([-=+?])(.*))?$/s;
+function withPositionals(str, zero, pos) {
+  return str.replace(POSITIONAL_G, (m, braced, plain) => {
+    const part = POSITIONAL_PART.exec(braced ?? plain);
+    if (!part) return m;
+    const [, name, op, word = ''] = part;
+    const v = name === '@' || name === '*' ? pos.join(' ') : name === '#' ? String(pos.length) : name === '0' ? zero : (pos[+name - 1] ?? '');
+    if (!op || op === '?') return v;
+    if (op === '+') return v !== '' ? word : '';
+    return v !== '' ? v : word;
+  });
+}
+// What the positional parameters of a string can do that is not modelled here (a slice, a trim or a replacement of one, an
+// indirection, a count in arithmetic, a shift or set inside a loop or a substitution): the string is then refused when it
+// could hold a fenced name, rather than expanded
+const POSITIONAL_ANY = /\$(?:\{[!#]?(?:[\d@*#!]|\w{1,40}\[[@*]\])|[\d@*#!])|\$\(\(/;
+const POSITIONAL_SIMPLE = /^(?:\d+|[@*#])(?::?[-=+?][^}]*)?$/s;
+function modelled(str) {
+  for (const m of str.matchAll(/\$\{([^}]{1,80})\}/g)) if (!POSITIONAL_SIMPLE.test(m[1]) && /^[!#]?[\d@*#!]/.test(m[1])) return false;
+  // (two plain tests each, never one pattern that runs across the text: that was quadratic on a long run of loop words)
+  if (/\$\(\(|\$\{!/.test(str)) return false;
+  if (/\b(?:while|until|for)\b/.test(str) && /\bshift\b/.test(str)) return false;
+  if (/\bset[ \t]+--/.test(str) && /\$[@*]/.test(str)) return false;
+  return true;
+}
+// a positional that stands glued to text, where a fenced name's letters could be: .co$1, ${1}dex/, .c$@
+const GLUED_POSITIONAL = /\.\$(?:\{[^}]{1,80}\}|[\d@*#!])/;
+const CMD_LATE = /%[^%\s]{1,40}:~|![\w]{1,40}!/;
+const CMD_WRITES = />|\b(?:copy|move|del|erase|ren|rename|mklink|xcopy|robocopy|type)\b|\bnul\b/i;
+// { readings: [command], over: the expansion would pass the bound, unmodelled: positionals used in a way not modelled }
+function positionalReadings(args, cap) {
+  let k = 0;
+  while (k < args.length && /^[-+]/.test(args[k])) k += /^[-+][oO]$/.test(args[k]) ? 2 : 1;
+  const str = args[k];
+  const none = { readings: [], over: false, unmodelled: false, str };
+  if (str === undefined || !/\$|\bshift\b|\bset\b/.test(str)) return none;
+  const zero = args[k + 1] ?? '', pos = args.slice(k + 2), out = [];
+  const unmodelled = POSITIONAL_ANY.test(str) && !modelled(str);
+  // the length a reading would have, before it is built: each $@ or $* is every word
+  const refs = (str.match(/\$(?:[@*]|\{[@*])/g) ?? []).length, joined = pos.reduce((n, w) => n + w.length + 1, 0);
+  let shifts = 0;
+  for (const m of str.matchAll(/\bshift(?:[ \t]+(\d{1,2}))?\b/g)) shifts += +(m[1] ?? 1);
+  const readings = Math.min(shifts, 9) + 2;
+  if ((str.length + refs * joined) * readings > cap) return { ...none, over: refs > 0 };
+  for (let n = 0; n <= Math.min(shifts, 9); n++) out.push(withPositionals(str, zero, pos.slice(n)));
+  const set = /\bset[ \t]+--[ \t]+([^;&|\n]*)/.exec(str);
+  if (set) out.push(withPositionals(str, zero, set[1].trim().split(/\s+/).map((w) => w.replace(/^["']|["']$/g, ''))));
+  return { readings: out.filter((r) => r !== str), over: false, unmodelled, str };
+}
+// a $'...' word read as bash reads it, in a command that is judged as written (its . is a dot)
+const ANSI_WORD = /\$\x27(?:\\.|[^\x27\\])*\x27/g;
+const ansiRead = (text) => (text.includes("$'") ? text.replace(ANSI_WORD, (w) => decodeWord(w, 0, false)[0]) : text);
+// (a switch with one dash or plus, or cmd's: a long option such as --rcfile is no -c cluster; Git Bash keeps // for cmd's)
+const C_FLAG = /^(?:[-+][a-z]{1,10}|\/{1,2}[a-z]{1,10})$/i;
+const isCFlag = (w) => C_FLAG.test(w) && /[ck]/i.test(w);
+function layeredCommands(raw) {
+  const found = new Set(), out = [], limit = 8 * raw.length + 4096;
+  let spent = 0, over = false;
+  const queue = [[raw, 1, false], [raw, 1, true]];
+  while (queue.length) {
+    const [text, depth, ps] = queue.pop();
+    let shell = null, takes = false, childPs = false, childCmd = false, args = [], i = 0;
+    const add = (given) => {
+      const value = childCmd ? given.replace(/"/g, '').replace(CMD_EMPTY, '').replace(CMD_CARET, '$1') : given; // cmd drops its escape ^ before it runs the string
+      const key = `${childPs ? 'p' : 'b'}${value}`;
+      if (!value || found.has(key)) return;
+      found.add(key);
+      out.push(value);
+      if (depth >= MAX_LAYERS) over ||= RAW_HINT.test(value);
+      else queue.push([value, depth + 1, childPs]);
+    };
+    const flush = () => {
+      if (args.length > 1) add(args.join(' '));
+      if (args.length > 0 && !childPs && !childCmd) {
+        const got = positionalReadings(args, limit);
+        for (const read of got.readings) add(read);
+        // positionals used in a way that is not modelled, or too many to expand: refused when they could hold a fenced name
+        if (got.over || (got.unmodelled && RAW_HINT.test(args.join(' ')))) over = true;
+        if (got.unmodelled && got.str && GLUED_POSITIONAL.test(got.str)) over = true;
+      }
+      // cmd expands %X:~0,0% and !v! after it has read the string: a write that uses them cannot be read
+      if (childCmd && args.some((w) => CMD_LATE.test(w) && CMD_WRITES.test(w))) over = true;
+      shell = null; takes = false; childCmd = false; args = [];
+    };
+    while (i < text.length) {
+      const c = text[i];
+      if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { i++; continue; }
+      if (WORD_END.has(c)) { flush(); i++; continue; }
+      const [value, end] = decodeWord(text, i, ps);
+      spent += end - i;
+      if (spent > limit) return { found: out, over: true };
+      if (takes) {
+        if (/[\s<>]/.test(value)) add(value);
+        args.push(value);
+      } else {
+        const name = value.replace(/^.*[\\/]/, '');
+        if (SHELLISH.test(name)) {
+          shell = name;
+          if (EVALS.test(name)) { takes = true; childPs = /^(?:iex|invoke-expression)$/i.test(name); }
+        } else if (shell !== null && isCFlag(value)) { takes = true; childPs = PS_SHELL.test(shell); childCmd = /^cmd(?:\.exe)?$/i.test(shell); }
+      }
+      i = Math.max(end, i + 1);
+    }
+    flush();
+  }
+  return { found: out, over };
+}
+// (a -c style flag or an eval word somewhere: no such word, no layer to read)
+const HAS_C_FLAG = /(?<![\w.\\/-])(?:[-+/]{1,2}[a-z]{0,9}[ck][a-z]{0,9}(?![\w-])|(?:eval|iex|invoke-expression)(?![\w-]))/i;
+function peeledFence(raw) {
+  const flagged = HAS_C_FLAG.test(raw);
+  if (!flagged && !raw.includes("$'")) return null;
+  const { found, over } = flagged ? layeredCommands(raw) : { found: [], over: false };
+  if (over) return FENCE;
+  for (const inner of [raw, ...found]) {
+    const read = ansiRead(inner);
+    const why = (read === inner ? null : fenceRead(read)) ?? (inner === raw ? null : fenceRead(inner));
+    if (why) return why;
+  }
+  return null;
+}
+const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw);
 // #5111: a separator inside a quoted target ends no command, but the segments are cut there, which leaves the writer in
 // one piece and the file's name in the next. A second reading, judged as well as the first, never instead, holds such a
 // word together: a quoted word with no blank in it, and, in any quoted string, a piece of a path that /.. takes out
