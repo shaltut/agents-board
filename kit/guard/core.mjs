@@ -3224,7 +3224,8 @@ function seatVarChangeOne(command, takerText, typed = true) {
   // the word walks run only where their command names appear (a cheap test first keeps big commands fast)
   if (envCleared(raw)) return SEAT_VARS_CHANGE;
   const takers = takerText === command ? raw : stripMessages(takerText);
-  for (const seg of takers.match(SEGMENTS) ?? []) {
+  // #4952: and cut quote-aware too, as a quoted ; | & in an earlier value (x="a;b" read "$n") cuts the plain split inside its string
+  for (const seg of [...(takers.match(SEGMENTS) ?? []), ...(TAKER_WORD.test(takers) ? quotedSegments(takers) : [])]) {
     if (TAKER_WORD.test(seg) && nameTakers(seg)) return SEAT_VARS_CHANGE;
   }
   // the Env: drive and .NET take the name as text: judged unblanked (Remove-Item ("Env:" + $n), Env:CB_*)
@@ -4761,9 +4762,102 @@ function expandVars(text) {
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)
 const WHOLE = (text) => text;
-function judgeSeatVars(command, cut = withoutScriptBody, typed = true) {
+// #4775, #4837: a command substitution runs wherever bash expands it (outside single quotes: bare, in double quotes, in a ${ }, in a
+// $(( ))), and a PowerShell subexpression $( ) runs in double quotes. The quoted text is blanked in the reading above, so each body
+// is judged as a command of its own, nested ones in turn. One pass finds the bodies (single-quoted text and an escaped character
+// are skipped, a quote opened inside a body is closed inside it, a body ends where its parentheses balance); each body is judged
+// again at most to 8 levels, and the text read in all is capped at 8 times the command: linear
+const SUBSTITUTION_DEPTH = 8;
+function substitutionBodies(text, ps = false) {
+  const bodies = [];
+  let quote = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === (ps ? '`' : '\\') && quote !== "'") {
+      i++;
+      continue;
+    }
+    if (quote === "'") {
+      if (c === "'") quote = '';
+      continue;
+    }
+    // inside double quotes an apostrophe is a letter, in bash and in PowerShell
+    if (quote === '"') {
+      if (c === '"') quote = '';
+    } else if (c === "'") quote = "'";
+    else if (c === '"') quote = '"';
+    if (c === '$' && text[i + 1] === '(' && quote !== "'") {
+      const { end, cased } = bodyEnd(text, i + 1, ps);
+      // a case arm's ) closes nothing: a body that holds a case runs to the end of the text, judged as the rest of the line
+      bodies.push(text.slice(i + 2, cased ? text.length : end));
+      i = cased ? text.length : end;
+    } else if (c === '`' && !ps && quote !== "'") {
+      const j = text.indexOf('`', i + 1);
+      if (j < 0) break;
+      bodies.push(text.slice(i + 1, j));
+      i = j;
+    }
+  }
+  return bodies;
+}
+// where the ( at `at` closes: brackets are counted outside quotes, comments (a # that starts a word, to the line end) and the lines
+// of a quoted-delimiter here-document; a case word in the body says an arm's ) may be counted wrongly (cased)
+function bodyEnd(text, at, ps) {
+  let depth = 0, inner = '', cased = false;
+  let heredoc = '';
+  for (let j = at; j < text.length; j++) {
+    const d = text[j];
+    if (heredoc !== '') {
+      // skip lines to the one that is the delimiter
+      const nl = text.indexOf('\n', j);
+      const line = text.slice(j, nl < 0 ? text.length : nl).replace(/^\t+/, '').replace(/\r$/, '');
+      if (line === heredoc) heredoc = '';
+      if (nl < 0) return { end: text.length, cased: true };
+      j = nl;
+      continue;
+    }
+    if (d === (ps ? '`' : '\\') && inner !== "'") j++;
+    else if (d === '`' && inner !== "'" && !ps) {
+      // a backtick span is a body of its own: a ) in it closes nothing here (bash pairs the backticks left to right, a backslash escapes)
+      for (j++; j < text.length && text[j] !== '`'; j++) if (text[j] === '\\') j++;
+    } else if (inner !== '') {
+      if (d === inner) inner = '';
+    } else if (d === "'" || d === '"') inner = d;
+    else if (d === '#' && (j === at + 1 || /[\s;&|(]/.test(text[j - 1]))) {
+      const nl = text.indexOf('\n', j);
+      if (nl < 0) return { end: text.length, cased: true };
+      j = nl - 1;
+    } else if (d === '<' && text[j + 1] === '<' && text[j + 2] !== '<') {
+      const m = /^<<-?[ \t]*(?:(['"])([\w.-]{1,64})\1|([\w.-]{1,64}))/.exec(text.slice(j, j + 90));
+      if (m) {
+        heredoc = m[2] ?? m[3];
+        const nl = text.indexOf('\n', j);
+        if (nl < 0) return { end: text.length, cased: true };
+        j = nl;
+        continue;
+      }
+    } else if (d === '(') depth++;
+    else if (d === ')' && --depth === 0) return { end: j, cased };
+    else if (/[cC]/.test(d) && !/[\w.-]/.test(text[j - 1] ?? ' ') && /^case(?![\w-])/i.test(text.slice(j, j + 5))) cased = true;
+  }
+  // no close: to the end of the text
+  return { end: text.length, cased: true };
+}
+// No here-document body inside a substitution is skipped: the guard reads every body as code (the accepted cost, with PR 325's ruling:
+// a commit or board message written through a heredoc that names a seat change is refused; write it with the editor tool)
+function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false) {
   const outside = cut(command), joined = joinLines(command);
-  return seatVarChangeOne(command, outside, typed) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed));
+  const own = seatVarChangeOne(command, outside, typed) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed));
+  if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
+  // a body left unread at the depth limit is refused, not passed
+  if (depth >= SUBSTITUTION_DEPTH) return substitutionBodies(outside, ps).length > 0 ? SEAT_VARS_CHANGE : null;
+  for (const body of substitutionBodies(outside, ps)) {
+    budget.left -= body.length;
+    if (budget.left < 0) return SEAT_VARS_CHANGE;
+    const why = judgeSeatVars(body, cut, typed, depth + 1, budget, ps);
+    if (why) return why;
+  }
+  return null;
 }
 // a script file's text: no body is left out of the taker walk (#4949), and no text is exempt (#4758)
 const judgeScriptSeatVars = (text) => judgeSeatVars(text, WHOLE, false);
@@ -4793,8 +4887,9 @@ function onlyFromScript(command) {
     .replace(SCRIPT_ARG, (all, head, text) => (text[0] === '"' && SHELL_FILLS.test(text) ? all : `${head}""`));
   return rest !== command && judgeSeatVars(rest) === null;
 }
-function seatVarChange(command) {
-  const why = judgeSeatVars(command);
+function seatVarChange(command, shell) {
+  const ps = shell === 'powershell'; // only where the hook says so: a cmdlet name in a bash command must not switch the reading
+  const why = judgeSeatVars(command, withoutScriptBody, true, 0, undefined, ps);
   return why && onlyFromScript(command) ? SEAT_VARS_IN_SCRIPT : why;
 }
 // statements: the further reading of #5086, where a line may be one statement of an inline script
@@ -5606,7 +5701,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
-  const seatVars = seatVarChange(String(command ?? '')) ?? freshEnv(spared, hostList, role, deployHost);
+  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(spared, hostList, role, deployHost);
   if (seatVars) return seatVars;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();

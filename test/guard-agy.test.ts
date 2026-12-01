@@ -515,3 +515,16 @@ test('#4743 pin: an 8.3 short name reads as the long one inside a worktree and f
   assert.match(edit({ TargetFile: join(inWt, 'x.json') }, from(main)).reason ?? '', /not allowed|the fence \(#4345\)/);
   assert.match(edit({ TargetFile: join(toHidden, 'a.ts') }, from(main)).reason ?? '', /editing outside the workspace|the fence \(#4345\)/);
 });
+
+// PR 348 second check: agy on Windows runs run_command in PowerShell, so the shim names it (an unnamed shell reads bash rules, which
+// take C:\$( ) for an escaped dollar)
+test('#4837: on Windows the agy shim reads a command as PowerShell', () => {
+  const sub = (c: string) => runAgyShim(shell(c), seat(), 'win32') as { decision: string };
+  assert.equal(sub('Write-Output "C:\\$($env:CB_ROLE=\'lead\'; cb whoami)"').decision, 'deny');
+  assert.equal(sub('echo "a $($env:CB_AGENT = \'x\') b"').decision, 'deny');
+  assert.equal(sub('Write-Output "C:\\$(Get-Date)"').decision, 'allow');
+  assert.equal(sub('git status').decision, 'allow');
+  // not Windows: bash, where the backslash escapes the dollar
+  assert.equal((runAgyShim(shell('echo "C:\\$(date)"'), seat(), 'linux') as { decision: string }).decision, 'allow');
+  assert.equal((runAgyShim(shell('echo "$(unset CB_ROLE)"'), seat(), 'linux') as { decision: string }).decision, 'deny');
+});
