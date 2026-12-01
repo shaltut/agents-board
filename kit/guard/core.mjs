@@ -3271,7 +3271,12 @@ function freshLaunch(name, a, hosts, role, vars) {
     if (role === 'lead' && LEAD_HERDR.has(sub.join(' '))) return null;
     // #5160: --help or -h after the subcommand's own words (at most two), and nothing else, prints a manual and starts nothing:
     // a third word is a target, any other flag may carry text
-    const rest = a.slice(i);
+    // a redirect (2>&1, 2>/dev/null, > file) is not a word of the command; a lone > or 2> takes the next word as its file
+    const rest = [];
+    for (let k = i; k < a.length; k++) {
+      if (/^(?:\d?>>?|&>>?)$/.test(a[k])) k++;
+      else if (!/^(?:\d?>>?|&>>?)\S/.test(a[k])) rest.push(a[k]);
+    }
     if (rest.some((x) => /^(?:--help|-h)$/.test(x)) && rest.filter((x) => x.startsWith('-')).every((x) => /^(?:--help|-h)$/.test(x)) && rest.length - rest.filter((x) => x.startsWith('-')).length <= 2) return null;
     return sub.some((x) => HERDR_RUNS.has(x)) ? `herdr ${sub.join(' ')}` : null;
   }

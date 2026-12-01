@@ -763,10 +763,11 @@ test('#4669 I2: herdr --machine <m> / -m <m> before a pane run or send-keys is s
 // #5160: a --help or -h read of a pane command's manual starts nothing; a target, text or any other flag keeps it refused
 test('#5160: herdr and tmux manual reads are allowed; the same commands with a target or text are still refused', () => {
   const reads = ['herdr agent prompt --help', 'herdr agent prompt -h', 'herdr pane run --help', 'herdr agent start --help', 'herdr pane send-keys -h',
+    'herdr agent prompt --help 2>&1 | head -20', 'herdr pane split --help 2>&1 | Select-Object -First 25', 'herdr agent prompt --help 2>/dev/null', 'herdr agent prompt --help 2> /dev/null', 'herdr agent start -h 2>$null',
     'herdr --machine macbook agent prompt --help', 'herdr agent prompt --help; herdr --skill', 'herdr --help', 'tmux -h', 'tmux --help', 'tmux -V', 'screen -h', 'screen --help'];
   const refused = ['herdr agent prompt w1:p2 --help', 'herdr agent prompt --help w1:p2 hi', 'herdr pane run --help "codex exec x"', 'herdr pane run -h w1 x',
     'herdr agent prompt --help --text hi', 'herdr agent prompt --help=x', 'herdr agent prompt --help -- w1 x', 'herdr agent prompt --help; herdr agent prompt w1 hi',
-    'herdr agent prompt', 'tmux split-window -h', 'tmux new-session -h', 'tmux new -d --help codex', 'tmux -h new -d codex', 'tmux send-keys -h x', 'screen -h -dm codex'];
+    'herdr agent prompt', 'herdr agent prompt w1:p2 --help 2>&1', 'herdr agent prompt --help w1 2>&1', 'herdr agent prompt --help > out.txt hi', 'herdr agent prompt --help 2>&1 hi', 'tmux split-window -h', 'tmux new-session -h', 'tmux new -d --help codex', 'tmux -h new -d codex', 'tmux send-keys -h x', 'screen -h -dm codex'];
   for (const c of reads) assert.deepEqual(evaluate({ tool: 'shell', command: c, role: 'builder' }), { allow: true }, c);
   for (const c of refused) assert.equal(evaluate({ tool: 'shell', command: c, role: 'builder' }).kind, 'role', c);
 });
