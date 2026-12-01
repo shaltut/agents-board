@@ -17,10 +17,12 @@ async function until(check: () => boolean, ms = 15_000) {
   return false;
 }
 
-test('#5190 review: double storage failure exits on the first signal deadline, faults once, and releases the lock', { timeout: 75_000 }, async () => {
+for (const secondSignal of [false, true]) test(secondSignal
+  ? '#5310: a second stop signal exits immediately, faults once, and releases the lock'
+  : '#5190 review: double storage failure exits on the first signal deadline, faults once, and releases the lock', { timeout: 75_000 }, async () => {
   const sql = await freshDb();
   const dir = mkdtempSync(join(tmpdir(), 'cb-signal-bound-'));
-  const pane = `pi-signal-bound-${process.pid}`, key = seatKey('testbox', pane);
+  const pane = `pi-signal-bound-${secondSignal ? 'second' : 'deadline'}-${process.pid}`, key = seatKey('testbox', pane);
   const base = join(tmpdir(), `cb-relay-${key}`), action = join(dir, 'action'), calls = join(dir, 'calls');
   const env = { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'testbox', HERDR_PANE_ID: pane,
     CB_AGENT: 'pi', CB_ACTOR: '', CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', CB_RELAY_SETTLE_MS: '0',
@@ -48,11 +50,16 @@ test('#5190 review: double storage failure exits on the first signal deadline, f
     assert.ok(await until(() => existsSync(calls) && /P0001/.test(log())), 'paste happened; receipt and post-paste mark both failed');
     const at = Date.now();
     writeFileSync(action, 'SIGTERM');
-    await wait(10_000);
+    await wait(secondSignal ? 1000 : 10_000);
     assert.equal(relay.exitCode, null, 'give the drain its full chance to recover');
-    writeFileSync(action, 'SIGINT'); // a second signal must neither extend the first deadline nor write a second fault
-    assert.ok(await until(() => relay!.exitCode !== null || relay!.signalCode !== null, 15_000), log());
+    if (secondSignal) {
+      writeFileSync(action, 'SIGINT');
+      assert.ok(await until(() => relay!.exitCode !== null || relay!.signalCode !== null, 3000),
+        'a second signal must force exit, rather than wait for the first drain deadline');
+      assert.match(log(), /second stop signal/);
+    } else assert.ok(await until(() => relay!.exitCode !== null || relay!.signalCode !== null, 15_000), log());
     assert.ok(Date.now() - at < 25_000, '20-second drain plus scheduling allowance, not an unbounded exit');
+    assert.equal(relay.exitCode, 1);
     assert.equal(seatLockHolder(`${base}.pid`), 0);
     assert.ok(!existsSync(`${base}.pid`) || readFileSync(`${base}.pid`, 'utf8').trim() === '', 'the lock is released, not merely made stale');
     const faults = readFaults(at, env) as Array<{ code: string; msg: string }>;
