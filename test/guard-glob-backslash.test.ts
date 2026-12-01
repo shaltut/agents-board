@@ -18,6 +18,15 @@ test('ordinary Windows paths with wildcards stay allowed', () => {
   for (const c of ['Get-ChildItem src\\*.ts', 'Copy-Item a.txt build\\out\\*', 'dir C:\\Users\\x\\notes\\*.md', 'cp x .\\build\\*', 'ls .\\src\\app*']) assert.equal(run('builder', c).allow, true, c);
 });
 
+// PR 370 round two: a PowerShell seat reads the backslash as a separator only
+test('a PowerShell seat keeps ordinary config, agents, codex and opencode folder wildcards; other shells still refuse the escape reading', () => {
+  const ps = (c: string) => evaluate({ tool: 'shell', role: 'builder', command: c, shell: 'powershell' } as never);
+  for (const c of ['Remove-Item .\\config\\*', 'Remove-Item .\\agents\\*', 'Remove-Item .\\codex\\*', 'Remove-Item .\\opencode\\*', 'Get-ChildItem .\\claude\\set*', 'Copy-Item x .\\build\\*']) assert.equal(ps(c).allow, true, c);
+  for (const c of ['Remove-Item .\\config\\*', 'Remove-Item .\\opencode\\*']) assert.equal(run('builder', c).allow, false, `unknown shell: ${c}`);
+  assert.equal(evaluate({ tool: 'shell', role: 'builder', command: 'cp evil.txt .\\claude/set*', shell: 'bash' } as never).allow, false);
+  assert.equal(ps('Copy-Item evil.txt .\\.claude\\set*').allow, false);
+});
+
 test('many backslash words are judged in linear time', () => {
   for (const c of [`ls ${'a\\b*c '.repeat(30000)}`, `ls ${'.\\[x]y '.repeat(30000)}`]) {
     const t = process.hrtime.bigint();
