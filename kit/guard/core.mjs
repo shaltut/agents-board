@@ -6007,7 +6007,7 @@ function starred(w, groups) {
 // stays the safe reading. Accepted cost: a long list of bare words past the caps (echo {a0,b0} {a1,b1} x6) is refused
 const BARE_FIRST = /^[^/=\-\s*?[{][^/=\s]*$/;
 // #5015 round seven: any group of the word whose first item, quotes removed, starts with / ./ or ../ (a program given by its path)
-const PATH_START = /^(?:\.{0,2}\/)/;
+const PATH_START = /^(?:\.{0,2}\/|[~$`])/; // (round eight: and an expansion that gives a path: $G/git, ${G}/git, $HOME/bin/git, ~/bin/git, `which git`)
 function startsWithPath(w, groups) {
   for (const g of groups) {
     const first = firstSpelling(w, g.at + 1, g.commas[0] ?? g.end, g.kids.filter((k) => k.end < (g.commas[0] ?? g.end))).replace(/["']/g, '');

@@ -104,6 +104,18 @@ test('#5015: an unspellable group with a path first item is refused behind quote
   }
 });
 
+// round eight: a first item that is an expansion giving a path ($G/git, ${G}/git, ${GIT:-/abs/git}, $HOME/bin/git, ~/bin/git, `which git`/x)
+// counts as path-first too
+test('#5015: an unspellable group whose first item starts with $, ~ or a backtick is refused', () => {
+  const pad = Array.from({ length: 6 }, (_, i) => `{a${i},b${i}}`).join(' ');
+  const long = ' ' + 'x '.repeat(9000);
+  for (const role of ROLES) for (const front of ["''", '', '""', '${x}']) for (const first of ['$G/git', '${G}/git', '${GIT:-/abs/git}', '$HOME/bin/git', '~/bin/git', '$(which git)', '`which git`']) {
+    const word = `${front}{${first},push,-q,origin,HEAD:main}`;
+    assert.equal(refusedBy(`echo ${pad}; ${word}`, role), true, `${role} must be refused after pads: ${word}`);
+    assert.equal(refusedBy(`echo${long}; ${word}`, role), true, `${role} must be refused past 16 KB: ${word}`);
+  }
+});
+
 test('#5015: an unspellable group whose first item is a path stays a glob, and short brace lists still pass', () => {
   const pad = Array.from({ length: 6 }, (_, i) => `{a${i},b${i}}`).join(' ');
   for (const command of ['mkdir -p src/{a,b,c,d,e,f,g,h,i,j}/x', `echo ${pad.replace(/\{a(\d),b\d\}/g, 'src/{a$1,b$1}')}`, `echo ${pad.replace(/\{a(\d),b\d\}/g, '-{a$1,b$1}')}`, 'echo {a,b} {c,d}', 'cp x{,.bak}'])
