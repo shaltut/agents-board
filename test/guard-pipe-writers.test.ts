@@ -114,8 +114,46 @@ test('#5154: a .NET write on the piped object, a variable carrying a fenced item
   const allowed = [
     `gi notes.txt | % { [IO.File]::ReadAllText($_.FullName) }`, `gi ${F} | % { [IO.File]::ReadAllText($_.FullName) }`, `gi ${F} | % { [IO.File]::GetLastWriteTime($_.FullName) }`,
     `gi notes.txt | % { [IO.File]::WriteAllText($_.FullName, 'x') }`, `gi ${F} | % { [IO.File]::WriteAllText('out.txt', 'x') }`,
-    `$f = gi notes.txt; $f | rm`, `$f = gi ${F}; $f | Get-Content`, `$f = gi ${F}; $f.FullName`, `$f = gi ${F}; $f = gi notes.txt; $f | rm`, `$f = gi ${F}; $g = 1; $g | Out-Null`,
+    `$f = gi notes.txt; $f | rm`, `$f = gi ${F}; $f | Get-Content`, `$f = gi ${F}; $f.FullName`, `$f = gi ${F}; $g = 1; $g | Out-Null`,
     `Unblock-File notes.txt`, `Get-ChildItem | % { $_.Name }`, `gi notes.txt | Unblock-File`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+// #5154 round two: carry items, not values
+test('#5154: a carrier holds a fenced item or its path, in any spelling and through hops; values read from the file are not carriers', () => {
+  const F = '.claude/settings.json';
+  const refused = [
+    // re-assignment from itself, a cast, a pipe, hops
+    `$f = gi ${F}; $f = $f; $f | rm`, `$f = gi ${F}; $f = @($f); $f | rm`, `$f = gi ${F}; $f = $f | select; $f | rm`, `$f = gi ${F}; $g = $f; $g | rm`, `$f = gi ${F}; $g = $f; rm $g`,
+    `$f = gi ${F}; $g = ($f); $h = $g; Remove-Item $h`,
+    // other spellings of the name and of the assignment
+    `\${f} = gi ${F}; \${f} | rm`, `$f = gi ${F}; \${f} | rm`, `[object]$f = gi ${F}; $f | rm`, `$global:f = gi ${F}; $global:f | rm`, `$script:f = gi ${F}; $f | rm`, `($f = gi ${F}) | Out-Null; $f | rm`,
+    `sv f (gi ${F}); $f | rm`, `Set-Variable -Name f -Value (gi ${F}); $f | rm`, `New-Variable f (gi ${F}); rm $f`, `Set-Variable f (gi ${F}); $f | rm`,
+    // -OutVariable and -PipelineVariable in any abbreviation
+    `gi ${F} -OutVar f; $f | rm`, `gi ${F} -OutV f; $f | rm`, `gi ${F} -OutVariable 'f'; $f | rm`, `gi ${F} -ov +f; $f | rm`, `gi ${F} -OutVariable:f; $f | rm`,
+    `gi ${F} -pv p | % { [IO.File]::Delete($p.FullName) }`, `gi ${F} -PipelineVariable p | % { Remove-Item $p }`, `gci .claude -PipelineVariable p | % { rm $p }`,
+    // a path property of a carrier or of the piped item
+    `gi ${F} | % { $p = $_.FullName; [IO.File]::WriteAllText($p, 'x') }`, `gi ${F} | % { $p = $_.PSPath; Remove-Item $p }`, `$f = gi ${F}; $p = $f.FullName; [IO.File]::Delete($p)`,
+    `$p = (Resolve-Path ${F}).Path; Remove-Item $p`, `$p = (gi ${F}).FullName; rm $p`, `$p = Convert-Path ${F}; Set-Content $p x`,
+    // .NET writers
+    `gi ${F} | % { [IO.StreamWriter]::new($_.FullName) }`, `gi ${F} | % { New-Object IO.StreamWriter($_.FullName) }`, `gi ${F} | % { New-Object System.IO.StreamWriter $_.FullName }`,
+    `gi ${F} | % { [IO.File]::Create($_.FullName) }`, `gi ${F} | % { [IO.File]::Open($_.FullName, 'Open', 'Write') }`, `gi ${F} | % { [IO.FileStream]::new($_.FullName, 'Open', 'ReadWrite') }`,
+    `gi ${F} | % { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($_.FullName) }`, `$f = gi ${F}; [IO.StreamWriter]::new($f.FullName)`,
+    // a name looked up or run at run time after a carrier is set
+    `$f = gi ${F}; (Get-Variable f).Value | rm`, `$f = gi ${F}; $n = 'f'; (gv $n).Value | Remove-Item`, `$f = gi ${F}; iex '$f | rm'`, `$f = gi ${F}; $ExecutionContext.InvokeCommand.InvokeScript('$f | rm')`,
+  ];
+  const allowed = [
+    // values read from the file or the item
+    `$exists = Test-Path ${F}; if ($exists) { Write-Output ok } else { New-Item notes.txt }`, `$cfg = Get-Content ${F} -Raw | ConvertFrom-Json; Set-Content model.txt $cfg.model`,
+    `$n = (Get-Content ${F}).Count; Add-Content log.txt "lines: $n"`, `$t = (gi ${F}).LastWriteTime; New-Item stamp.txt -Value $t`, `$len = (gi ${F}).Length; Set-Content size.txt $len`,
+    `$h = Get-FileHash ${F}; Set-Content hash.txt $h.Hash`, `$f = gi ${F}; $c = Get-Content $f; Set-Content out.txt $c`, `$f = gi ${F}; $n = $f.Length; Set-Content out.txt $n`,
+    // reads, ordinary items
+    `$f = gi ${F}; $f | Get-Content`, `$f = gi ${F}; $f.FullName`, `$f = gi ${F}; $g = 1; $g | Out-Null`, `$f = gi notes.txt; $f | rm`, `$p = (gi notes.txt).FullName; Remove-Item $p`,
+    `gi ${F} | % { [IO.File]::ReadAllText($_.FullName) }`, `gi ${F} | % { [IO.File]::Open($_.FullName, 'Open', 'Read') }`, `gi ${F} | % { [IO.File]::OpenRead($_.FullName) }`,
+    `gi ${F} -OutVariable f | Out-Null; $f.Length`, `$f = gi notes.txt; (Get-Variable f).Value | Out-Null`, `Get-Variable | Out-Null`,
   ];
   for (const role of ['builder', 'reviewer', 'lead']) {
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
@@ -127,6 +165,8 @@ test('#5154: long runs of variables, carriers and .NET calls are read in linear 
   const cases: [string, (k: number) => string][] = [
     ['assignments', (k) => `gi ${F}; ` + '$a = 1; '.repeat(15000 * k) + '$f | rm'], ['carrier uses', (k) => `$f = gi ${F}; ` + 'Write-Output $f; '.repeat(10000 * k)],
     ['many carriers', (k) => Array.from({ length: 3000 * k }, (_, i) => `$v${i} = gi ${F}`).join('; ')], ['out variables', (k) => `gi ${F} ` + '-ov f '.repeat(15000 * k)],
+    ['casts', (k) => '[a]'.repeat(20000 * k) + `$f = gi ${F}; $f | rm`], ['abbreviated options', (k) => `gi ${F} ` + '-OutVa f '.repeat(10000 * k)], ['carrier hops', (k) => `$f = gi ${F}; ` + '$g = $f; '.repeat(10000 * k) + '$g | rm'],
+    ['set variables', (k) => `$f = gi ${F}; ` + 'sv a (gi x); '.repeat(10000 * k)], ['blind lookups', (k) => `$f = gi ${F}; ` + 'gv x; '.repeat(10000 * k) + 'ls'], ['open dotnet heads', (k) => `$f = gi ${F}; ` + '[IO.File]::Open($f, '.repeat(10000 * k)],
     ['dotnet calls', (k) => `gi ${F} | % { ` + '[IO.File]::ReadAllText($_.FullName); '.repeat(5000 * k) + '}'], ['open dotnet', (k) => `gi ${F} | % { [IO.File]::Open(` + ' + ' + "'".repeat(50000 * k)],
   ];
   const time = (c: string) => {

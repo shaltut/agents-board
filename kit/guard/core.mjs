@@ -2478,14 +2478,64 @@ function pipeOwnPath(name, rest) {
   if (kind === 'copy') return second !== undefined ? literal(second) : literal(first);
   return literal(first) && (second === undefined || literal(second));
 }
-// #5154: a .NET static call that writes, moves, copies, deletes or opens for writing, given the piped object ($_, $PSItem,
-// $input) in a stage fed by a fenced item: gi F | % { [IO.File]::WriteAllText($_.FullName, 'x') }. A call that only reads
-// (ReadAllText, Exists, GetLastWriteTime) is none. The arguments are read to 300 characters from the call, once
-const DOTNET_PIPED = /\[(?:system\.)?io\.(?:file|directory|fileinfo|directoryinfo)\][ \t]*::[ \t]*(?:write|append|delete|move|copy|replace|create|open(?!read|text)|set|encrypt|decrypt)\w*[^\n]{0,300}?\$(?:_|psitem|input)(?![\w])/i;
-// #5154: a variable that holds a fenced item ($f = gi F, gi F -OutVariable f): a later use of it names the fenced path
-const CARRIER_SET = /^[ \t]*\$(\w{1,64})[ \t]*=/;
-const CARRIER_OUT = /(?<![\w-])-(?:outvariable|ov)[ \t:]+\$?(\w{1,64})/gi;
+// #5154: a .NET call that writes, moves, copies, deletes or opens for writing: [IO.File]'s and [IO.Directory]'s statics, a
+// StreamWriter, BinaryWriter or FileStream (::new or New-Object) and Microsoft.VisualBasic's FileSystem. It counts when what it is
+// given is the piped object ($_, $PSItem, $input) of a stage fed by a fenced item, or a carrier; a call that only reads, or opens
+// with read access alone ('Read', OpenRead), is none. Each call's arguments are read to 300 characters, once
+const DOTNET_HEAD = new RegExp([
+  String.raw`\[(?:system\.)?io\.(?:file|directory|fileinfo|directoryinfo)\][ \t]*::[ \t]*(?:write|append|delete|move|copy|replace|create|open(?!read|text)|set|encrypt|decrypt)\w*`,
+  String.raw`\[(?:system\.)?io\.(?:streamwriter|binarywriter|filestream)\][ \t]*::[ \t]*new`,
+  String.raw`new-object[ \t]+(?:-typename[ \t]+)?[\x22\x27]?(?:system\.)?io\.(?:streamwriter|binarywriter|filestream)`,
+  String.raw`\[microsoft\.visualbasic\.fileio\.filesystem\][ \t]*::[ \t]*(?:delete|write|copy|move|rename)\w*`,
+].join('|'), 'gi');
+const DOTNET_READS = /(?<![\w.])(?:read|openread|opentext)(?![\w.])/i;
+const DOTNET_WRITES = /(?<![\w.])(?:write|readwrite|append|create|createnew|truncate|openorcreate)(?![\w.])/i;
+const DOTNET_ARG = /\$(?:_|psitem|input)(?![\w])/i;
+function dotnetWrites(seg, piped, carrierUse, direct) {
+  DOTNET_HEAD.lastIndex = 0;
+  for (let m; (m = DOTNET_HEAD.exec(seg));) {
+    const args = seg.slice(m.index + m[0].length, m.index + m[0].length + 300);
+    // a read-only open: the access named is read and nothing that writes (File::Open, FileStream)
+    const opens = /open(?!read|text)|filestream/i.test(m[0]);
+    if (opens && DOTNET_READS.test(args) && !DOTNET_WRITES.test(args)) continue;
+    if (direct || (piped && DOTNET_ARG.test(args)) || (carrierUse !== null && carrierUse.test(args))) return true;
+  }
+  return false;
+}
+// #5154: a carrier is a variable that holds a fenced ITEM or its path, never a value read from the file. It is set, in any
+// spelling (a plain name, a braced one, a type cast, a scope prefix, a parenthesised assignment, sv, Set-Variable,
+// New-Variable), from an item command naming a fenced path, from another carrier (also @(carrier), (carrier), a pipe into
+// select, a re-assignment from itself), or from a path property of a carrier or of a piped fenced $_; and by -OutVariable,
+// -PipelineVariable, -ov, -pv (any abbreviation, quoted or with a +) on such a command. Carriers are never dropped: an
+// assignment elsewhere may not run (an if), so a later use still names the path
+const abbrev = (full, min) => Array.from({ length: full.length - min + 1 }, (_, k) => full.slice(0, min + k)).join('|');
+const CARRIER_SCOPE = String.raw`(?:(?:global|script|local|private|using):)?`;
+const CARRIER_ASSIGN = new RegExp(String.raw`^[ \t(]*(?:(?:(?:%|foreach(?:-object)?)[ \t]*)?\{[ \t]*)?(?:\[[\w.]{1,60}\][ \t]*)*\$(?:${CARRIER_SCOPE}(\w{1,64})|\{(?:${CARRIER_SCOPE})?(\w{1,64})\})[ \t]*\+?=(?!=)([\s\S]*)$`, 'i');
+const CARRIER_SV = /^[ \t(]*(?:sv|set-variable|new-variable|nv)[ \t]+(?:-name[ \t]+)?[\x22\x27]?(\w{1,64})[\x22\x27]?[ \t]*([\s\S]*)$/i;
+const CARRIER_OUT = new RegExp(String.raw`(?<![\w-])-(?:ov|${abbrev('outvariable', 4)}|pv|${abbrev('pipelinevariable', 2)})(?:[ \t]+|:)\+?[\x22\x27]?\$?(\w{1,64})`, 'gi');
+const ITEM_COMMAND = /(?<![\w-])(?:get-item|gi|get-childitem|gci|ls|dir|resolve-path|rvpa|convert-path|cvpa)(?![\w-])/i;
+const VALUE_COMMAND = /(?<![\w-])(?:test-path|get-content|gc|cat|type|convertfrom-\w+|select-string|sls|measure-object|measure|get-filehash|get-acl|get-itemproperty|gp|get-itempropertyvalue|gpv|out-string)(?![\w-])|\[(?:system\.)?io\.file\][ \t]*::[ \t]*(?:read|exists|get)\w*/i;
+const PATH_PROPERTY = /^(?:path|fullname|pspath|psparentpath|pschildname|directory|directoryname|parent|name|root)$/i;
+const MEMBER_AFTER_VALUE = /(?:[)\]}]|\$\w{1,64}|\$\{\w{1,64}\})[ \t]*\??\.[ \t]*(\w{1,64})/g;
+const isValue = (expr) => VALUE_COMMAND.test(expr) || [...expr.matchAll(MEMBER_AFTER_VALUE)].some((m) => !PATH_PROPERTY.test(m[1]));
+const BLIND = /(?<![\w-])(?:get-variable|gv|invoke-expression|iex)(?![\w-])|\$executioncontext/i;
 const MAX_CARRIERS = 16;
+const carrierPattern = (names) => new RegExp(String.raw`\$(?:${CARRIER_SCOPE}|\{${CARRIER_SCOPE})(?:${[...names].join('|')})(?!\w)`, 'i');
+// the names a segment makes carriers: fence: it names a fenced path; uses: it uses a carrier; fedItem: it stands in a stage fed a
+// fenced item, so $_ is that item
+function carrierTargets(seg, fence, uses, carrierUse, fedItem) {
+  const out = [];
+  const assign = CARRIER_ASSIGN.exec(seg), sv = assign ? null : CARRIER_SV.exec(seg);
+  const target = assign ? (assign[1] ?? assign[2]) : sv?.[1], expr = assign ? assign[3] : sv?.[2];
+  if (target !== undefined && expr !== undefined && !isValue(expr)) {
+    const fromItem = fence && ITEM_COMMAND.test(expr);
+    const fromCarrier = uses && carrierUse !== null && carrierUse.test(expr);
+    const fromPiped = fedItem && /\$(?:_|psitem)(?![\w])/i.test(expr);
+    if (fromItem || fromCarrier || fromPiped) out.push(target.toLowerCase());
+  }
+  if ((fence || uses || fedItem) && ITEM_COMMAND.test(seg)) for (const m of seg.matchAll(CARRIER_OUT)) out.push(m[1].toLowerCase());
+  return out;
+}
 // a writer stage that takes the path from the pipe: its name is where a command starts, and it names no path of its own
 const pipeWrites = (seg) => {
   const m = PIPE_WRITER.exec(seg);
@@ -4946,7 +4996,7 @@ function segmentsWrite(text, printed, parent, statements) {
   let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
   const pushed = [];
   const carriers = new Set();
-  let carrierUse = null;
+  let carrierUse = null, blind = false;
   const reads = plainReads(text), judge = statements ? statementJudge(fencePath) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   for (const { 0: line, index } of text.matchAll(SEGMENTS)) {
@@ -4982,25 +5032,26 @@ function segmentsWrite(text, printed, parent, statements) {
     const joined = parent && composed(seg);
     const reaches = !!here && pathWords(seg).some(fromHere);
     const direct = relative || joined || reaches || fencePath(seg);
-    // #5154: a name that holds a fenced item stands for it in a later segment
-    const carried = !direct && carrierUse !== null && carrierUse.test(seg);
-    const names = direct || carried;
-    if (direct && carriers.size < MAX_CARRIERS) {
-      const set = CARRIER_SET.exec(seg), out = [...seg.matchAll(CARRIER_OUT)].map((m) => m[1]);
-      for (const name of [...(set ? [set[1]] : []), ...out]) if (carriers.size < MAX_CARRIERS) carriers.add(name.toLowerCase());
-      if (carriers.size) carrierUse = new RegExp(String.raw`\$(?:${[...carriers].join('|')})(?!\w)`, 'i');
-    } else if (!direct && carriers.size) {
-      const set = CARRIER_SET.exec(seg);
-      if (set && carriers.delete(set[1].toLowerCase())) carrierUse = carriers.size ? new RegExp(String.raw`\$(?:${[...carriers].join('|')})(?!\w)`, 'i') : null;
-    }
     // (a call operator after the pipe, | & Remove-Item, leaves a blank segment between)
     // (and a block opened in a piped stage, % { $n = 1; rm $_ }, stays piped past its ; until it closes)
     const between = text.slice(end, index), stage = between.includes('|');
     const piped = from && (stage || braces > 0 || (afterPipe && /^[\s&]*$/.test(between)));
     afterPipe = piped;
     braces = piped ? Math.max(0, (stage ? 0 : braces) + (seg.match(/\{/g)?.length ?? 0) - (seg.match(/\}/g)?.length ?? 0)) : 0;
+    // #5154: a carrier stands for the fenced path it holds in a later segment
+    const uses = !direct && carrierUse !== null && carrierUse.test(seg);
+    const names = direct || uses;
+    for (const name of carrierTargets(seg, direct, uses, carrierUse, piped)) {
+      if (carriers.size < MAX_CARRIERS || carriers.has(name)) carriers.add(name);
+      else blind = true; // too many to follow: later writers refuse
+      carrierUse = carrierPattern(carriers);
+    }
+    if (carriers.size && BLIND.test(seg)) blind = true; // a name built or looked up at run time: which one cannot be told
     guarded ||= names || inFence;
-    if (piped && (pipeWrites(seg) || DOTNET_PIPED.test(seg))) return FENCE;
+    if (piped && (pipeWrites(seg) || dotnetWrites(seg, true, carrierUse, false))) return FENCE;
+    if (direct && dotnetWrites(seg, false, carrierUse, true)) return FENCE;
+    if (uses && dotnetWrites(seg, false, carrierUse, false)) return FENCE;
+    if (blind && (writes(seg, printed, () => reads(index)) || DOTNET_HEAD.test(seg))) return FENCE;
     object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
     [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;
