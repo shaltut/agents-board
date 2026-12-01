@@ -6006,6 +6006,15 @@ function starred(w, groups) {
 // group whose first item holds a / or = or starts with - (mkdir -p src/{a,b}/x) is a path, an assignment or an option: a glob
 // stays the safe reading. Accepted cost: a long list of bare words past the caps (echo {a0,b0} {a1,b1} x6) is refused
 const BARE_FIRST = /^[^/=\-\s*?[{][^/=\s]*$/;
+// #5015 round seven: any group of the word whose first item, quotes removed, starts with / ./ or ../ (a program given by its path)
+const PATH_START = /^(?:\.{0,2}\/)/;
+function startsWithPath(w, groups) {
+  for (const g of groups) {
+    const first = firstSpelling(w, g.at + 1, g.commas[0] ?? g.end, g.kids.filter((k) => k.end < (g.commas[0] ?? g.end))).replace(/["']/g, '');
+    if (PATH_START.test(first) || startsWithPath(w, g.kids)) return true;
+  }
+  return false;
+}
 // the first spelling of w[from, to): every group read as its first item (a group with no comma is not a group: as written)
 function firstSpelling(w, from, to, groups) {
   let out = '', at = from;
@@ -6027,17 +6036,17 @@ export function bracedRead(shown) {
   const whole = text.length <= BRACE_WHOLE;
   const forms = new Set(), stars = [];
   let budget = BRACE_BUDGET, count = 0, refuse = false;
-  const unspelled = (from, to, x, bare) => { if (text[from] === '{' || BARE_FIRST.test(bare)) refuse = true; else stars.push([from, to, x]); };
+  const unspelled = (from, to, x, bare, w, groups) => { if (text[from] === '{' || BARE_FIRST.test(bare) || (groups && startsWithPath(w, groups))) refuse = true; else stars.push([from, to, x]); };
   for (const [from, to] of words) {
     const w = text.slice(from, to), groups = braceTree(w);
-    if (groups === null) { unspelled(from, to, w.replace(/[{},]/g, '*'), w.replace(/^\{+/, '').replace(/[,}].*$/s, '').replace(/\{/g, '')); continue; }
+    if (groups === null) { unspelled(from, to, w.replace(/[{},]/g, '*'), w.replace(/^\{+/, '').replace(/[,}].*$/s, '').replace(/\{/g, ''), w, null); if (!refuse && /\{["']*(?:\.{0,2}\/)/.test(w)) refuse = true; continue; }
     if (!groups.length) continue;
     const ways = whole ? spell(w, 0, w.length, groups, BRACE_WORD) : null;
-    if (!ways) { unspelled(from, to, starred(w, groups), firstSpelling(w, 0, w.length, groups)); continue; }
+    if (!ways) { unspelled(from, to, starred(w, groups), firstSpelling(w, 0, w.length, groups), w, groups); continue; }
     if (ways.length === 1 && ways[0] === w) continue;
     // bash runs the spellings of a group as one command ({git,push,origin} is git push origin), and each alone as a word
     const spelled = [ways.join(' '), ...ways];
-    if (count + spelled.length > BRACE_FORMS || spelled.length * text.length > budget) { unspelled(from, to, starred(w, groups), ways[0]); continue; }
+    if (count + spelled.length > BRACE_FORMS || spelled.length * text.length > budget) { unspelled(from, to, starred(w, groups), ways[0], w, groups); continue; }
     count += spelled.length;
     budget -= spelled.length * text.length;
     for (const x of spelled) forms.add(text.slice(0, from) + x + text.slice(to));

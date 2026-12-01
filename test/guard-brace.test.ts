@@ -91,6 +91,19 @@ test('#5015: an unspellable group that starts a word is refused whatever its fir
   }
 });
 
+// round seven: an unspellable group whose first item, quotes removed, starts with / ./ or ../ is refused wherever it sits in its word
+// (behind empty quotes, an expansion, $@): the start-of-word check saw only the first character
+test('#5015: an unspellable group with a path first item is refused behind quotes and expansions', () => {
+  const pad = Array.from({ length: 6 }, (_, i) => `{a${i},b${i}}`).join(' ');
+  const long = ' ' + 'x '.repeat(9000);
+  const push = ',push,-q,origin,HEAD:main}';
+  for (const role of ROLES) for (const front of ["''", '""', '${x}', "$''", '${x:-}', '$@', '""""', "'' ''".replace(' ', '')]) for (const first of ['/usr/bin/git', './git', '../git', '/usr/bin/env', '/bin/cp']) {
+    const word = `${front}{${first}${first === '/usr/bin/env' ? ',git' : ''}${push}`;
+    assert.equal(refusedBy(`echo ${pad}; ${word}`, role), true, `${role} must be refused after pads: ${word}`);
+    assert.equal(refusedBy(`echo${long}; ${word}`, role), true, `${role} must be refused past 16 KB: ${word}`);
+  }
+});
+
 test('#5015: an unspellable group whose first item is a path stays a glob, and short brace lists still pass', () => {
   const pad = Array.from({ length: 6 }, (_, i) => `{a${i},b${i}}`).join(' ');
   for (const command of ['mkdir -p src/{a,b,c,d,e,f,g,h,i,j}/x', `echo ${pad.replace(/\{a(\d),b\d\}/g, 'src/{a$1,b$1}')}`, `echo ${pad.replace(/\{a(\d),b\d\}/g, '-{a$1,b$1}')}`, 'echo {a,b} {c,d}', 'cp x{,.bak}'])
