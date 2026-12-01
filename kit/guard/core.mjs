@@ -1502,40 +1502,15 @@ function gitConfigFileWriteOne(command, statements = false) {
   // #5111: and with a quoted word that holds a separator held together
   return (statements ? [text] : heldViews(text, true)).some((view) => segmentsWriteGit(view, named, target, judge)) ? GIT_CONFIG_WRITE : null;
 }
-// #5261: where a cd segment leaves the shell: the part of the path below a .git folder ('' for .git itself, '/hooks' for
-// .git/hooks), null for any other folder, undefined when the segment is no cd. Not a path the guard can place (a variable, a
-// substitution) is a cd elsewhere: it names no .git
-const GIT_CD = /^\s*(?:cd|pushd|chdir|set-location|push-location|sl)(?![\w-])\s*(.*)$/i;
-function gitDirOfCd(seg) {
-  const m = GIT_CD.exec(seg);
-  if (!m) return undefined;
-  const words = (m[1].replace(REDIRECT_TARGET, ' ').match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? []).map((w) => w.replace(/^-path:?/i, '').replace(/["']/g, '')).filter((w) => w && !/^-[\w-]*$/.test(w));
-  for (const w of words) {
-    const at = /(?:^|[\\/])\.git((?:[\\/][^\\/]+)*)[\\/]*$/i.exec(w);
-    if (at) return at[1].replace(/\\/g, '/');
-  }
-  return null;
-}
-// a writer in a segment, or a redirect, whose target by relative name is a fenced git file of the folder the shell stands in
-function writesHere(seg, rest, named) {
-  const here = (name) => named(` .git${rest}/${name.replace(/^(?:\.[\\/])+/, '')}`);
-  for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (m[1] && here(m[1].replace(/["']/g, ''))) return true;
-  if (!FENCE_WRITER.test(seg) && !IN_PLACE.test(seg)) return false;
-  return (seg.replace(REDIRECT_TARGET, ' ').match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? []).some((w) => !w.startsWith('-') && here(w.replace(/["']/g, '')));
-}
 // does a segment of this reading write what named() or target() names? judge: the statements of an inline script
 function segmentsWriteGit(text, named, target, judge) {
   const reads = plainReads(text);
   let guarded = false, object = false, from = false, end = 0; // object: a file object of such a file (TAKES_OBJECT)
-  let cwd = null; // #5261: below a .git folder after a cd into it (see gitDirOfCd)
   for (const { 0: seg, index } of text.matchAll(SEGMENTS)) {
     if (judge) {
       if (seg.startsWith(CODE_MARK) && judge(seg)) return true;
       continue;
     }
-    const moved = gitDirOfCd(seg);
-    if (moved !== undefined) cwd = moved;
-    else if (cwd !== null && writesHere(seg, cwd, named)) return true;
     const file = named(seg), piped = from && text.slice(end, index).includes('|');
     guarded ||= file;
     object ||= (file || piped) && TAKES_OBJECT.test(seg);
@@ -4442,6 +4417,8 @@ function fencedSamples() {
   fenceSamples = [...out];
   return fenceSamples;
 }
+const POSIX_CLASSES = { alpha: 'a-zA-Z', digit: '0-9', alnum: 'a-zA-Z0-9', lower: 'a-z', upper: 'A-Z', xdigit: '0-9a-fA-F', space: ' \t', blank: ' \t',
+  punct: '!"#$%&\'()*+,./:;<=>?@[\\]^_`{|}~-', word: 'a-zA-Z0-9_', print: ' -~', graph: '!-~', cntrl: '' };
 // a pattern as tokens: [kind, value]: '*' any run, '?' one, 'c' a class (set, negated), 'l' a literal
 function globTokens(word) {
   const out = [];
@@ -4449,9 +4426,20 @@ function globTokens(word) {
     const c = word[i];
     if (c === '*') { if (out.at(-1)?.[0] !== '*') out.push(['*']); } else if (c === '?') out.push(['?']);
     else if (c === '[') {
-      const j = word.indexOf(']', i + 2);
-      if (j < 0) out.push(['l', c]);
-      else { const body = word.slice(i + 1, j); out.push(['c', body.replace(/^[!^]/, ''), /^[!^]/.test(body)]); i = j; }
+      // the class ends at the first ] after its first member, and a [:name:] inside it is a POSIX class (#5261)
+      let j = i + 1;
+      if (word[j] === '!' || word[j] === '^') j++;
+      if (word[j] === ']') j++; // a ] right after the [ is a member
+      for (; j < word.length; j++) {
+        if (word[j] === '[' && word[j + 1] === ':') { const e = word.indexOf(':]', j + 2); if (e > 0) { j = e + 1; continue; } }
+        if (word[j] === ']') break;
+      }
+      if (j >= word.length) out.push(['l', c]);
+      else {
+        const body = word.slice(i + 1, j);
+        out.push(['c', body.replace(/^[!^]/, '').replace(/\[:([a-z]+):\]/g, (m, name) => POSIX_CLASSES[name] ?? ''), /^[!^]/.test(body)]);
+        i = j;
+      }
     } else out.push(['l', c]);
   }
   return out;
@@ -4478,14 +4466,17 @@ function globMatches(tokens, s) {
 }
 // #5261: the same, as a shell expands it: no wildcard crosses a /. Used for a word with little literal text, where the wider
 // reading (a * crossing /) would refuse rm *.json
-function globMatchesInSegments(tokens, s) {
+// dotless: bash without dotglob does not let a wildcard at the start of a path segment match a name that starts with a dot
+// (cp src/*/*.json dist/ never reaches .claude/settings.json); PowerShell and a shell the hook does not name match it
+function globMatchesInSegments(tokens, s, dotless = false) {
   let t = 0, i = 0, star = -1, back = 0;
+  const hidden = (at) => dotless && s[at] === '.' && (at === 0 || s[at - 1] === '/');
   while (i < s.length) {
     const tok = tokens[t];
     if (tok && tok[0] === '*') { star = t++; back = i; continue; }
-    if (tok && s[i] !== '/' && (tok[0] === '?' || (tok[0] === 'l' && tok[1] === s[i]) || (tok[0] === 'c' && inClass(tok[1], s[i]) !== tok[2]))) { t++; i++; continue; }
+    if (tok && s[i] !== '/' && !(tok[0] !== 'l' && hidden(i)) && (tok[0] === '?' || (tok[0] === 'l' && tok[1] === s[i]) || (tok[0] === 'c' && inClass(tok[1], s[i]) !== tok[2]))) { t++; i++; continue; }
     if (tok && tok[0] === 'l' && tok[1] === '/' && s[i] === '/') { t++; i++; continue; }
-    if (star < 0 || s[back] === '/') return false;
+    if (star < 0 || s[back] === '/' || hidden(back)) return false;
     t = star + 1;
     i = ++back;
   }
@@ -4506,7 +4497,7 @@ function namesFenceAtSegment(bare) {
   }
   return false;
 }
-function globbed(raw, read, refusal = FENCE) {
+function globbed(raw, read, refusal = FENCE, shell = undefined) {
   if (!GLOB_CHAR.test(raw)) return null;
   const done = new Set();
   const plains = new Map(); // words that fold to a plain path: all rewritten together and the text read once, after the loop
@@ -4535,20 +4526,23 @@ function globbed(raw, read, refusal = FENCE) {
       starts.push(at + 1);
     }
     for (const start of starts) {
-      const part = bare.slice(start).replace(/^(?:\$\{?(?:env:)?(?:home|userprofile)\}?)\//, '~/');
+      const part = bare.slice(start).replace(/^(?:\$\{?(?:env:)?(?:home|userprofile)\}?)\//, '~/').replace(/(?<=.)\/+$/, ''); // (a trailing / names the folder)
       const lit = /^[^*?[]*/.exec(part)[0];
       if (lit === part) continue;
       // #5261: under three literal characters a * crossing / would refuse rm *.json, so such a word counts only when it names a
       // folder of its own (.c?aude/set*), and then as a shell expands it: a wildcard stays inside its folder or file name
       const short = lit.replace(/[^\w.~-]/g, '').length < 3;
       if (short) {
-        if (!part.includes('/')) continue;
+        // a short word with no folder in it is the name of a hidden folder only when it starts with a dot (rm -rf .?laude); *.ts, ?.md pass
+        if (!part.includes('/') && !lit.startsWith('.')) continue;
         if (++shorts > MAX_SHORT_GLOBS) return refusal;
       }
       const tokens = globTokens(part);
-      const matches = short ? globMatchesInSegments : globMatches;
+      const matches = short ? (tokens, low) => globMatchesInSegments(tokens, low, shell === 'bash') : globMatches;
       for (const sample of fencedSamples()) {
         const low = sample.toLowerCase();
+        // a relative short word cannot reach the home folder's ~/ samples (a directory named ~ is no real path)
+        if (short && low.startsWith('~') && !part.startsWith('~')) continue;
         if (!short && !low.startsWith(lit) && !lit.startsWith(low) && !low.startsWith(lit.replace(/\/[^/]*$/, ''))) continue;
         if (!matches(tokens, low)) continue;
         if (hits === 0 && ++matched > MAX_GLOBS) return refusal;
@@ -4753,7 +4747,7 @@ function peeledFence(raw) {
   }
   return null;
 }
-const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw) ?? globbed(raw, fenceRead);
+const fenceWrite = (raw, shell) => fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw) ?? globbed(raw, fenceRead, FENCE, shell);
 // #5111: a separator inside a quoted target ends no command, but the segments are cut there, which leaves the writer in
 // one piece and the file's name in the next. A second reading, judged as well as the first, never instead, holds such a
 // word together: a quoted word with no blank in it, and, in any quoted string, a piece of a path that /.. takes out
@@ -5756,7 +5750,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (secret) return secret;
   const above = rawAndJoined((c) => aboveRead(c, cwd, shell))(String(command ?? '')); // #5012
   if (above) return above;
-  const fence = fenceWrite(spared);
+  const fence = fenceWrite(spared, shell);
   if (fence) return fence;
   const gitConfig = gitConfigFileWrite(String(command ?? '')); // #4661 S1
   if (gitConfig) return gitConfig;
