@@ -37,17 +37,23 @@ export function faultsOn(env = process.env) {
   return !env.NODE_TEST_CONTEXT && !/\/claude_board_test\w*(?:\?|$)/.test(env.CB_DATABASE_URL ?? '');
 }
 
-// #5260: the words are read as the quoted strings of the text, one word each, not as one JSON document. The file merges by
-// union (.gitattributes), which can leave a missing or doubled comma where two branches both edit the end; a strict parse
-// would then throw and the mask would lose its vocabulary. Lines of quoted words are all this needs.
-// Each word is read as one whole JSON string, from its opening quote with its escapes consumed, so an escaped quote inside
-// an entry cannot open a new word out of its tail; an entry that is not letters alone is no word.
+// #5260: the words are read tolerantly (the file merges by union, .gitattributes, which can leave a comma missing or doubled).
+// The file as a JSON array when it is one. Otherwise (a union merge can leave a comma missing or doubled at the end of the
+// list) line by line: a line trimmed of one trailing comma and given to JSON.parse alone; one that parses to a string is a
+// word, any other line is skipped. A line is never split or rescanned, so there is no restart in the middle of a line (an
+// escaped quote cannot open a word) and the work is linear. An entry that is not letters alone is no word.
+const isWord = (w) => typeof w === 'string' && /^[A-Za-z]{2,}$/.test(w);
 export const parseWords = (text) => {
+  const src = String(text);
+  try {
+    const all = JSON.parse(src);
+    if (Array.isArray(all)) return all.filter(isWord);
+  } catch {}
   const out = [];
-  for (const m of String(text).matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) {
-    let w = '';
-    try { w = JSON.parse(m[0]); } catch { continue; }
-    if (/^[A-Za-z]{2,}$/.test(w)) out.push(w);
+  for (const line of src.split('\n')) {
+    let w;
+    try { w = JSON.parse(line.trim().replace(/,$/, '')); } catch { continue; }
+    if (isWord(w)) out.push(w);
   }
   return out;
 };

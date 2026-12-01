@@ -417,3 +417,31 @@ test('#5260: an escaped quote inside an entry admits no word', () => {
     assert.match(r.stdout, /ab/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// PR 386 round three: a raw newline inside an unfinished entry, and an unclosed quote followed by many escaped quotes. The file is
+// a JSON array when it parses; else each line alone, so nothing restarts mid-line and no suffix becomes a word; and it is linear
+test('#5260: a raw newline in an entry, or an unclosed quote with many escaped quotes, admits no word and costs one pass', () => {
+  const B = String.fromCharCode(92), nl = String.fromCharCode(10);
+  const broken = ['[', '"ab",', '"unfinished', `${B}"privatesentinel",`, '"cd"', ']'].join(nl);
+  assert.deepEqual(parseWords(broken), ['ab', 'cd']);
+  const dir = mkdtempSync(join(tmpdir(), 'cb-words-'));
+  try {
+    const file = join(dir, 'w.json');
+    writeFileSync(file, broken);
+    const mod = new URL('../kit/fault-line.mjs', import.meta.url).href;
+    const probe = `import { writeFault } from '${mod}'; writeFault({ src: 'cb', kind: 'usage', msg: 'ab privatesentinel cd', exit: 1 }, { CB_FAULTS_HOME: process.env.FH });`;
+    const fh = join(dir, 'faults');
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, CB_FAULT_WORDS_FILE: file, FH: fh } });
+    assert.equal(r.status, 0, r.stderr);
+    const line = readdirSync(fh).map((n) => readFileSync(join(fh, n), 'utf8')).join('');
+    assert.ok(line.length > 0, 'the fault line is written');
+    assert.doesNotMatch(line, /privatesentinel/);
+    assert.match(line, /ab/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  // 200 KB of escaped quotes after an unclosed quote, and 200 KB of lines: one pass each
+  for (const big of ['[' + nl + '"x' + `${B}"a`.repeat(70000) + nl + ']', ['[', ...Array.from({ length: 40000 }, (_, i) => `"w${B}"${i}`), ']'].join(nl)]) {
+    const t0 = Date.now();
+    assert.deepEqual(parseWords(big), []);
+    assert.ok(Date.now() - t0 < 1000, `${Date.now() - t0} ms`);
+  }
+});
