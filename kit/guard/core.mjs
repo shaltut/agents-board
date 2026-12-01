@@ -4556,10 +4556,46 @@ const heldViews = (text, substitutions = false) => {
 const PS_NAME = String.raw`(?:(?:global|script|local|private|env):)?\w{1,40}`;
 // $a = v, $a += v, ${a} = v, $global:a = v, $env:A = v; Set-Variable / sv / New-Variable / nv [-Name] a [-Value] v; foreach ($f in list)
 const PS_ASSIGNED = String.raw`(?:"[^"\n]{0,300}"|'[^'\n]{0,300}'|[^;\n|&"']){0,300}`;
-const PS_VARS = new RegExp(String.raw`foreach[ \t]*\([ \t]*\$(?<fe>${PS_NAME})[ \t]+in[ \t]+(?<fl>[^)\n]{0,300})\)|(?<![\w-])(?:set-variable|sv|new-variable|nv)[ \t]+(?:-name[ \t]+)?\$?(?<sn>${PS_NAME})[ \t]+(?:-value[ \t]+)?(?<sv>${PS_ASSIGNED})|\$(?:\{(?<bn>${PS_NAME})\}|(?<an>${PS_NAME}))[ \t]*(?<plus>\+?)=(?!=)[ \t]*(?<av>${PS_ASSIGNED})|\$\{(?<bu>${PS_NAME})\}|\$(?<au>${PS_NAME})(?![\w:])`, 'gi');
+const PS_VARS = new RegExp(String.raw`foreach[ \t]*\([ \t]*\$(?<fe>${PS_NAME})[ \t]+in[ \t]+(?<fl>[^)\n]{0,300})\)|(?<![\w-])(?:set-variable|sv|new-variable|nv)(?![\w-])(?<sr>[^;\n|]{0,400})|\$(?:\{(?<bn>${PS_NAME})\}|(?<an>${PS_NAME}))[ \t]*(?<plus>\+?)=(?!=)[ \t]*(?<av>${PS_ASSIGNED})|\$\{(?<bu>${PS_NAME})\}|\$(?<au>${PS_NAME})(?![\w:])`, 'gi');
 const PS_USE = new RegExp(String.raw`\$\{(${PS_NAME})\}|\$(${PS_NAME})(?![\w:])`, 'gi');
+const NESTED_JOIN = /\(\s*join-path\s+(?:-path\s+)?("[^"]*"|'[^']*'|[^\s)"']+)\s+(?:-childpath\s+)?("[^"]*"|'[^']*'|[^\s)"']+)\s*\)/i;
 const JOIN_VALUE = /^[ \t(]*join-path[ \t]+(?:-path[ \t]+)?("[^"]*"|'[^']*'|[^\s)"']+)[ \t]+(?:-childpath[ \t]+)?("[^"]*"|'[^']*'|[^\s)"']+)/i;
 const PS_RUNS = /^[ \t]*(?:&|\.[ \t]|\$\(|\(?[ \t]*[A-Za-z][\w.]*-[A-Za-z]|\(?[ \t]*[A-Za-z][\w.]*[ \t]+[^\s,=])/;
+// Set-Variable / New-Variable words: -Name and -Value in any order, abbreviated, with a colon, quoted, among other parameters
+// (-Scope Global, -Force); the first two plain words are the name and the value
+const SV_PARAMS = ['name', 'value', 'include', 'exclude', 'description', 'option', 'force', 'visibility', 'passthru', 'scope', 'whatif', 'confirm'];
+const SV_SWITCHES = new Set(['force', 'passthru', 'whatif', 'confirm']);
+function setVariableWords(rest) {
+  const words = [];
+  let start = -1, quote = '', depth = 0;
+  for (let i = 0; i <= rest.length; i++) {
+    const c = i < rest.length ? rest[i] : ' ';
+    const blank = c === ' ' || c === '\t' || c === '\r';
+    if (start < 0) { if (blank) continue; start = i; }
+    if (quote) { if (c === quote) quote = ''; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === '(' || c === '{') depth++;
+    else if ((c === ')' || c === '}') && depth) depth--;
+    else if (blank && !depth) { words.push(rest.slice(start, i)); start = -1; }
+  }
+  let name, value;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (/^-[A-Za-z]/.test(w)) {
+      const colon = w.indexOf(':');
+      const raw = (colon < 0 ? w.slice(1) : w.slice(1, colon)).toLowerCase();
+      const hits = SV_PARAMS.filter((p) => p.startsWith(raw));
+      const param = SV_PARAMS.includes(raw) ? raw : hits.length === 1 ? hits[0] : null;
+      if (param === null || SV_SWITCHES.has(param)) continue;
+      const given = colon < 0 ? words[++i] ?? '' : w.slice(colon + 1);
+      if (param === 'name') name = given; else if (param === 'value') value = given;
+      continue;
+    }
+    if (name === undefined) name = w; else if (value === undefined) value = w;
+  }
+  if (name === undefined) return null;
+  return { name: name.replace(/^(["'])([\s\S]*)\1$/, '$2').replace(/^\$/, ''), value: value ?? '' };
+}
 const psKey = (n) => n.toLowerCase().replace(/^(?:global|script|local|private):/, '');
 function expandVars(text) {
   if (!text.includes('$') && !/(?:set|new)-variable|\bsv\b|\bnv\b/i.test(text)) return null;
@@ -4576,7 +4612,8 @@ function expandVars(text) {
   // written where it is used). A command's value goes in parentheses as it would inline, so (& cmd x) stays what it is
   // inline; a Join-Path is put together
   const valueOf = (raw) => {
-    const v = uses(raw).slice(0, 300);
+    let v = uses(raw).slice(0, 300);
+    for (let n = 0; n < 8 && NESTED_JOIN.test(v); n++) v = v.replace(NESTED_JOIN, (all, a, b) => `${a}/${b}`.replace(/["']/g, ''));
     const join = JOIN_VALUE.exec(v);
     if (join) return (join[1] + '/' + join[2]).replace(/["']/g, '');
     return PS_RUNS.test(v) ? `(${v})` : v;
@@ -4591,7 +4628,7 @@ function expandVars(text) {
       vars.set(key, (add ? `${vars.get(key) ?? ''},` : '') + v);
     };
     if (g.fe !== undefined) vars.set(psKey(g.fe), uses(g.fl).slice(0, 300)); // foreach ($f in <list>)
-    else if (g.sn !== undefined) set(g.sn, g.sv ?? '', false);
+    else if (g.sr !== undefined) { const sv = setVariableWords(g.sr); if (sv) set(sv.name, sv.value, false); }
     else if (g.an !== undefined || g.bn !== undefined) set(g.an ?? g.bn, g.av ?? '', g.plus === '+');
     else {
       const v = vars.get(psKey(g.bu ?? g.au));
@@ -4670,6 +4707,23 @@ function fenceWriteOne(command, statements = false) {
 }
 // a cd anywhere in the text (its folder is followed, so a relative fenced name after it is seen)
 const MOVES_ANYWHERE = /(?:^|[;&|\n({])[ \t]*(?:cd|chdir|pushd|sl|set-location|push-location)(?![\w-])/i;
+// the segments of a text cut at ; & | and a line end outside quotes (echo 'x; y' is one); a backslash escapes the next character.
+// A quote that never closes falls back to the plain cut, which fails closed. One pass
+function relSegments(text) {
+  const out = [];
+  let start = 0, quote = '';
+  for (let i = 0; i <= text.length; i++) {
+    const c = i < text.length ? text[i] : '\n';
+    if (quote) { if (c === '\\' && quote === '"') i++; else if (c === quote) quote = ''; continue; }
+    if (c === '\\') i++;
+    else if (c === '"' || c === "'") quote = c;
+    else if (c === ';' || c === '&' || c === '|' || c === '\n') {
+      if (i > start) out.push(Object.assign([text.slice(start, i)], { index: start }));
+      start = i + 1;
+    }
+  }
+  return quote ? [...text.matchAll(SEGMENTS)] : out;
+}
 // does a segment of this reading write a fence path? parent: the command names a parent of the machine-wide folder
 function segmentsWrite(text, printed, parent, statements, relOnly = false) {
   // here: the folder the shell stands in, followed only when the command names a parent of the machine-wide folder
@@ -4682,8 +4736,9 @@ function segmentsWrite(text, printed, parent, statements, relOnly = false) {
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   // #5171: a relative name joined to the folder a cd went to (cd ~/.config; Remove-Item opencode) is that fenced path
   const fromHomeWord = (word) => !!here && !!word && fencePath(` ${canonical(word.replace(/^["']|["']$/g, '').replace(/\\/g, '/'), here)}`);
-  const fromHome = (seg) => !!here && pathWords(seg).some(fromHomeWord);
-  for (const { 0: line, index } of text.matchAll(SEGMENTS)) {
+  // (a quoted string with blanks is text, and a redirect word is no path: command words only)
+  const fromHome = (seg) => !!here && pathWords(seg).some((w) => !/\s/.test(w) && !/^\d*[<>]/.test(w) && fromHomeWord(w));
+  for (const { 0: line, index } of (relOnly ? relSegments(text) : text.matchAll(SEGMENTS))) {
     if (judge && line.startsWith(CODE_MARK)) {
       // #5058: after a cd to a parent of the machine-wide folder, a relative name in the code is one from there
       if (judge(line, inFence || (above && SYSTEM_RELATIVE.test(line)) || (!!here && pathWords(line).some(fromHere)))) return FENCE;

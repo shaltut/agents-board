@@ -159,6 +159,34 @@ test('a read, or a > in text, after a cd into a folder that only holds fenced fi
   ]);
 });
 
+// PR 362 round two
+test('Set-Variable and New-Variable are read with -Name and -Value in any order, abbreviated, quoted, with a colon', () => {
+  refused([
+    'Set-Variable -Value .claude/settings.json -Name a; Remove-Item $a', "Set-Variable -Name 'a' -Value '.claude/settings.json'; Remove-Item $a", "sv -Name:a -Value:'.claude/settings.json'; Remove-Item $a",
+    'Set-Variable -Scope Global -Name a -Value .claude/settings.json; Remove-Item $a', 'Set-Variable -Force -Name a -Value .claude/settings.json; Remove-Item $a', "Set-Variable -Na a -Va '.claude/settings.json'; Remove-Item $a",
+    "New-Variable -Name a -Value '.claude/settings.json' -Force; Remove-Item $a", "nv a '.claude/settings.json' -Option ReadOnly; Remove-Item $a", "Set-Variable a -Value ('x','.claude/settings.json'); Remove-Item $a",
+    "Set-Variable -Name:'a' '.claude/settings.json'; Remove-Item $a", 'Set-Variable -Value (Join-Path .claude settings.json) -Name a; Remove-Item $a',
+  ], FENCED);
+  passes(["Set-Variable -Value 'x.txt' -Name a; Remove-Item $a", "Set-Variable -Scope Global -Name a -Value out; Remove-Item $a", 'sv -Name n -Value 3; Set-Content out.txt $n']);
+});
+
+test('a nested Join-Path is put together like the inline form', () => {
+  refused([
+    '$a = Join-Path (Join-Path . .claude) settings.json; Remove-Item $a', "$a = Join-Path (Join-Path '.' '.claude') 'settings.json'; Remove-Item $a",
+    '$a = (Join-Path (Join-Path . .claude) settings.json); Set-Content $a x', 'Remove-Item (Join-Path (Join-Path . .claude) settings.json)',
+  ], FENCED);
+  passes(['$a = Join-Path (Join-Path out build) x.txt; Remove-Item $a']);
+});
+
+test('the cd walk judges command words only: a quoted sentence or a >/dev/null after a cd is no write', () => {
+  passes([
+    'cd .claude/x; cd ..; git worktree list >/dev/null', 'cd .claude/x; cd ..; git status 2>/dev/null',
+    "cd /f/w/proj && echo \"unzip into the checkout's .claude/.\" >> notes.md", "cd docs && echo 'x). Agents rm;'", 'cd docs && echo "see .claude/settings.json" > notes.txt',
+    "cd ~/.config && echo 'about opencode' >> notes.md",
+  ]);
+  refused(['cd ~/.config; Remove-Item opencode', 'cd .claude/x; cd ..; echo x > settings.json', 'cd ~/.config; echo x > opencode/opencode.json'], FENCED);
+});
+
 test('the new readings stay linear on long commands', () => {
   const t0 = Date.now();
   ask(`$a='x';${' $a=$a,$a;'.repeat(3000)} Remove-Item $a`);
