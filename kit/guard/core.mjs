@@ -5992,13 +5992,17 @@ const takesOutput = (match, quote, text, end) => match.startsWith('$') && !quote
 const SET_WORDS = /(?<![\w-])set[ \t]+--(?![\w-])([^;&|\n]*)/g;
 const POSITIONAL = /\x22\$(?:([@*])|(\d)|\{(\d)\}|\{([@*])\})\x22|\$(?:([@*])|(\d)|\{(\d)\}|\{([@*])\})/g;
 const SET_PIECES = /(?:[^\s"']|"[^"]*"|'[^']*')+/g;
+// What a set -- can expand to is capped: the text read out may be 8 times the command and 4000 characters over, and past it the command
+// is refused (set -- "$@" "$@" repeated doubles the list each time; many segments naming a long list multiply it)
 function spliceSet(text) {
   if (!text.includes('--') || !/set[ \t]+--/.test(text)) return text;
-  let out = '', last = 0, words = null;
+  let out = '', last = 0, words = null, room = 8 * text.length + 4000;
   const apply = (chunk) => (words === null ? chunk : chunk.replace(POSITIONAL, (all, ...g) => {
     const all_ = g[0] ?? g[3] ?? g[4] ?? g[7], digit = g[1] ?? g[2] ?? g[5] ?? g[6];
-    if (all_ !== undefined) return words.join(' ');
-    return digit === '0' ? all : words[Number(digit) - 1] ?? '';
+    const put = all_ !== undefined ? words.join(' ') : digit === '0' ? all : words[Number(digit) - 1] ?? '';
+    room -= put.length;
+    if (room < 0) throw new Error('set -- words that expand past what the guard reads (8 times the command): split the command, or name the words');
+    return put;
   }));
   for (const m of text.matchAll(SET_WORDS)) {
     const head = m[0].length - m[1].length, given = apply(m[1]);
@@ -6012,7 +6016,7 @@ export function revealed(command, shell) {
   // PowerShell rules only where the hook says it is PowerShell: a cmdlet name anywhere in a bash command (echo gci, # sls) must not
   // switch the reading and make a bash backtick an escape
   const powershell = shell === 'powershell';
-  const read = spliceSet(command).replace(ANSI_C, (_all, body) => requote(ansiText(body)))
+  const read = command.replace(ANSI_C, (_all, body) => requote(ansiText(body)))
     .replace(ECHOED, (_all, _q, a, _p, b) => a ?? b)
     .replace(EMPTY_BRACE, '$1')
     .replace(SPLIT_NAME, (m) => m.replace(GAPS, ''))
@@ -7108,6 +7112,10 @@ export function evaluate(req) {
         // lines between are read as quoted text and a split name on them is missed. Each uncommented variant is read out too, and
         // each line on its own, joined back and judged as one text: a reading that can only add a block
         const readOut = [shown];
+        // #5165: the text with the words of a set -- put where "$@", $@ and $N name them is one more reading beside the revealed one, never in
+        // place of it (a quote in the set's words can change how the rest pairs)
+        const spliced = spliceSet(written);
+        if (spliced !== written) readOut.push(revealed(spliced, shell));
         for (const v of withUncommented(written)) {
           if (v !== written) readOut.push(revealed(v, shell));
           if (v.includes('\n')) readOut.push(revealedByLine(v, shell));
