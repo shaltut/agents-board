@@ -1555,8 +1555,6 @@ const EVAL_MOVE = /^eval(?![\w.-])[\s\S]{0,2000}?(?:^|[\s;&"'(])(?:cd|chdir|push
 const POP_WORD = /^(?:popd|pop-location)(?![\w.-])/i;
 const STACK_N = /^[+-]\d{1,4}$/;
 // a quoted string with a blank in it is a sentence or a script, never a file name the walk follows: it is left out
-// what a script writes with: a write or copy call, a remover, a writer cmdlet, an open for writing
-const SCRIPT_WRITES = /write|append|copy|rename|unlink|remove|rmdir|rmtree|rmSync|truncate|mkdir|move|chmod|symlink|link\b|set-content|add-content|out-file|new-item|clear-content|tee-object|open\([^)\r\n]{0,200},[ \t]*["'][wax+]|["']\s*>>?\s*["']|>/i;
 // a lone trailing backslash (a continuation) off the end, scanned from the end: a regex for it reads a long run of blanks from every start
 const dropTrailingBackslash = (t) => { let e = t.length; while (e > 0 && (t[e - 1] === ' ' || t[e - 1] === '\t')) e--; if (e > 0 && t[e - 1] === '\\') { while (e > 0 && t[e - 1] === '\\') e--; while (e > 0 && (t[e - 1] === ' ' || t[e - 1] === '\t')) e--; return t.slice(0, e); } return t; };
 const blankSentences = (seg) => seg.replace(/"[^"\n]*\s[^"\n]*"|'[^'\n]*\s[^'\n]*'/g, ' ');
@@ -1659,8 +1657,8 @@ function cwdWrites(text, hit, inside = () => false) {
       for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (!quoted?.[m.index] && hit(cwd, m[1] ?? '')) return true;
       // An inline script (node -e, python -c, pwsh -c) run from a fenced folder is refused: what it writes is code the walk does not
       // follow. From any other folder its string is code for the other rules, and its other words are read as any command's
-      // (only a script that writes: a read of a fenced file from its own folder stays open, as the other rules leave it)
-      if (INLINE_SCRIPT.test(seg) && inside(cwd) && SCRIPT_WRITES.test(seg)) return true;
+      // (strict: a list of write words in arbitrary code is beaten by building the name, so any inline script refuses here)
+      if (INLINE_SCRIPT.test(seg) && inside(cwd)) return true;
       if (writtenWords(dropTrailingBackslash(blankSentences(seg))).some((w) => hit(cwd, w)) && !reads(index)) return true;
     }
     closeParens();
