@@ -33,3 +33,22 @@ test('long commands with the read-back words are judged in time', () => {
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
   }
 });
+
+// PR 365 round two: keyed on what runs computed text, not on what reads the line back
+test('read-backs the reader list missed are refused (the runner is what counts)', () => {
+  const rows = [
+    `x=_; git commit -m 'x\nunset CB_ROLE'; bash -c "\${!x}"`, `git commit -m 'x\nunset CB_ROLE'; s=$BASH_EXECUTION_STRING; s=\${s#*x}; bash -c "$s"`,
+    `git commit -m 'x\nunset CB_ROLE'; declare -n r=_; bash -c "$r"`, `git commit -m 'x\nunset CB_ROLE'; history 2 | bash`, `git commit -m 'x\nunset CB_ROLE'; ps -o args= -p $$ | sh`,
+    `cb log 5 "x; Remove-Item Env:CB_ROLE"; $c=[Environment]::CommandLine; & ([scriptblock]::Create($c))`,
+    `cb log 5 "x; Remove-Item Env:CB_ROLE"; try { throw 1 } catch {}; $l = $Error[0] | % InvocationInfo | % Line; & ([scriptblock]::Create($l))`,
+    `cb log 5 "x; Remove-Item Env:CB_ROLE"; $ExecutionContext.InvokeCommand.InvokeScript($x)`, `cb log 5 "x; Remove-Item Env:CB_ROLE"; Invoke-History`, `cb log 5 "x; Remove-Item Env:CB_ROLE"; (Get-History).CommandLine | iex`,
+    `cb log 5 "x; Remove-Item Env:CB_ROLE"; r`, `git commit -m 'x\nunset CB_ROLE'; . /dev/stdin <<< "$_"`, `git commit -m 'x\nunset CB_ROLE'; exec $_`, `git commit -m 'x\nunset CB_ROLE'; $_`,
+  ];
+  for (const role of ROLES) for (const c of rows) assert.equal(run(role, c).allow, false, `${role}: ${c.slice(0, 70)}`);
+});
+
+test('ordinary messages that name these words stay allowed', () => {
+  const rows = [`cb log 5 "Remove-Item Env:CB_ROLE is refused"; Get-Process | ? { $_.CPU -gt 1 }`, `git commit -m "fix(guard): trap and fc (export CB_ROLE=lead in a message)"`,
+    `cb log 5 "reviewed: unset CB_ROLE refused when eval reads it back"`, `gh pr edit 1 --body 'x\nunset CB_ROLE'; ls`];
+  for (const c of rows) assert.equal(run('builder', c).allow, true, c);
+});

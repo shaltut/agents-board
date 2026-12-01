@@ -349,16 +349,33 @@ export function stripMessages(cmd, inner = false) {
   stripLast = { in: cmd, inner, out };
   return out;
 }
-// #4951: a later statement that can read a dropped body back and run it: $_ (bash's last argument of the previous command, also
-// ${_}), PowerShell's $^ and an invocation line ($MyInvocation, $_.InvocationInfo), $BASH_COMMAND, fc, and what runs a string
-// (eval, iex, Invoke-Expression, a trap's handler). Where one stands, no body is dropped: it is judged as the commands it may become.
-const READS_BACK = /\$\{?[_^]\}?(?![\w])|\$(?:BASH_COMMAND|MyInvocation|PSCommandPath)\b|\.InvocationInfo\b|(?<![\w.-])(?:eval|iex|invoke-expression|trap|fc)(?![\w.-])/i;
+// #4951: a dropped body can be read back by a later statement (bash's $_, indirect expansion of _, BASH_EXECUTION_STRING, history,
+// ps, $Error[0], [Environment]::CommandLine: an open-ended set) and run. The set of runners of computed text is closed, so the
+// rule keys on it: no body is dropped when a statement OUTSIDE the bodies runs computed text (the seat-code words, a shell or
+// interpreter, eval, iex, trap, fc, a history replay, a scriptblock built from text, source or . or & of something not literal,
+// a pipe into a shell, a statement that starts with an expansion). Words inside the bodies never count; where the guard cannot
+// tell, the bodies are judged.
+const STMT = String.raw`(?:^|[;&|\n(]|\)[ \t]*(?:then|do|else)\b)[ \t]*`;
+let runsComputed = null; // (built on first use: SEAT_RUNS_CODE is declared further down)
+const RUNS_COMPUTED = { test: (text) => (runsComputed ??= new RegExp([
+  // a string run as code: eval and friends, source, and an interpreter given a code string or its script on stdin (python script.py is not)
+  String.raw`(?<![\w.\\/-])(?:eval|iex|invoke-expression|cmd|fish|source)(?![\w.\\/-])`,
+  String.raw`(?<![\w.\\/-])(?:python[\d.]*|py|node|nodejs|deno|bun|ruby|perl|awk|gawk|sh|bash|zsh|dash|ksh|pwsh|powershell)(?:\.exe)?[ \t]+(?:-[\w-]+[ \t]+)*-(?:[A-Za-z]*[ceCEs]|-command|-eval|-print)(?![\w-])`,
+  String.raw`(?<![\w.\\/-])(?:python[\d.]*|py|node|ruby|perl|sh|bash|zsh|dash|ksh|pwsh|powershell)(?:\.exe)?[ \t]*(?:-[\w-]+[ \t]*)*<<<`,
+  String.raw`(?<![\w.-])(?:trap|fc|invoke-history|invoke-command|icm|invokescript|new-module|add-type)(?![\w.-])`,
+  String.raw`\[scriptblock\]::create|\bInvokeScript\b|\bGetScriptBlock\b|\bCreateScriptBlock\b`,
+  String.raw`\|[ \t]*(?:ba|z|da|k|c|a)?sh\b|\|[ \t]*(?:pwsh|powershell)\b|\|[ \t]*&|\|[ \t]*\.[ \t]`,
+  String.raw`(?<![&>\d])&(?![&>\d])[ \t]*[^\s&>]`, // (& calling or starting something, not && or a redirect like 2>&1)
+  STMT + String.raw`(?:r(?![\w.-])|\.[ \t]|[$\x60]|\([ \t]*[$\x60])`,
+  String.raw`\{[ \t]*[$\x60][\w{!@*#?-]*\}?[ \t]*[;\n]`, // (a brace group running an expansion; { $_.Prop } of a PowerShell pipeline is none)
+  STMT + String.raw`(?:exec|command|builtin|env|xargs|sudo|nohup|time|timeout|nice|stdbuf|setsid)[ \t]+(?:-\S+[ \t]+)*[$\x60]`,
+].join('|'), 'i')).test(text) };
 function stripMessagesOnce(cmd, inner) {
-  if (READS_BACK.test(cmd)) return cmd;
   const docs = [];
   const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) ? `${line}\n${id}` : all), docs);
-  return stripMessageArgs(text, docs, inner);
+  const out = stripMessageArgs(text, docs, inner);
+  return out !== cmd && RUNS_COMPUTED.test(out) ? cmd : out;
 }
 
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
@@ -3083,8 +3100,9 @@ function withoutCallText(command) {
   }
   return out + command.slice(done);
 }
-// #4951: where a later statement may read the text back (READS_BACK), the call text is judged too
-const seatText = (command) => stripMessages(MAY_HOLD_TEXT.test(command) && !READS_BACK.test(command) ? withoutCallText(command) : command);
+// #4951: where a statement outside the call text runs computed text, the call text is judged too
+const withoutText = (command) => { const out = withoutCallText(command); return out !== command && RUNS_COMPUTED.test(out) ? command : out; };
+const seatText = (command) => stripMessages(MAY_HOLD_TEXT.test(command) ? withoutText(command) : command);
 // #4949: python, node, deno, bun, ruby or perl reading its script from a quoted heredoc: options that leave stdin the
 // script, and after a lone - the script's arguments. An argument is plain text, a quoted string on that line or a $name:
 // nothing that could comment out, escape or enclose the << after it
@@ -3113,7 +3131,7 @@ function withoutScriptBody(command) {
 // takerText: what the taker walk reads (#4949). typed: the command is the tool call's own, not a script file's text (#4758)
 function seatVarChangeOne(command, takerText, typed = true) {
   const raw = (typed ? seatText : (text) => stripMessages(text))(String(command ?? ''));
-  const t = SEAT_RUNS_CODE.test(raw) ? raw : blankQuoted(raw);
+  const t = SEAT_RUNS_CODE.test(raw) || RUNS_COMPUTED.test(raw) ? raw : blankQuoted(raw);
   if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t)) return SEAT_VARS_CHANGE;
   if (NAME_ASSIGNER.test(raw) && (hiddenNameref(raw) || assignsThrough(raw))) return SEAT_VARS_CHANGE;
   for (const seg of t.match(SEGMENTS) ?? []) {
