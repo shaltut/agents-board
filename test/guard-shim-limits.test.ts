@@ -4,7 +4,7 @@
 // Each shim runs for real beside a synthetic core.mjs that allocates without bound, loops forever, throws, or exits its thread.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,19 +12,20 @@ import { fileURLToPath } from 'node:url';
 import { scriptReader } from '../kit/guard/core.mjs';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
-const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK', 'CB_SYN', 'CB_SYN_START_MS', 'CB_SYN_JUDGE_MS', 'CB_GUARD_BOUND_MS'];
+const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK', 'CB_SYN', 'CB_SYN_PARENT_MS', 'CB_SYN_START_MS', 'CB_SYN_JUDGE_MS', 'CB_GUARD_BOUND_MS'];
 
 // the synthetic core: the real runGuarded and helpers, an evaluate that misbehaves as CB_SYN says
 const SYNTHETIC = `import * as real from './real-core.mjs';
 export const { runGuarded, localHosts, editTargets, editPathForms, scriptReader } = real;
-// (#5300) a slow machine, simulated in the judge child only: a busy wait while the core loads, and another while it judges
-const busy = (ms) => { const t = Date.now(); while (Date.now() - t < ms); };
+// (#5300) a slow machine: a blocking sleep (no CPU, so shims run side by side) while the hook process loads the core, while
+// the judge child loads it, and while the child judges
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(ms));
 const inChild = process.argv.includes('--cb-guard-child');
-if (inChild && process.env.CB_SYN_START_MS) busy(Number(process.env.CB_SYN_START_MS));
-if (inChild && process.env.CB_SYN === 'hangstart') for (;;) { /* never finishes loading */ }
+if (!inChild && process.env.CB_SYN_PARENT_MS) sleep(process.env.CB_SYN_PARENT_MS);
+if (inChild && process.env.CB_SYN_START_MS) sleep(process.env.CB_SYN_START_MS);
 export function evaluate() {
   const mode = process.env.CB_SYN;
-  if (process.env.CB_SYN_JUDGE_MS) busy(Number(process.env.CB_SYN_JUDGE_MS));
+  if (process.env.CB_SYN_JUDGE_MS) sleep(process.env.CB_SYN_JUDGE_MS);
   if (mode === 'map') { const m = new Map(); for (let i = 0; ; i++) m.set('k' + i, { i }); }
   if (mode === 'set') { const m = new Set(); for (let i = 0; ; i++) m.add({ i, s: 'x'.repeat(50) }); }
   if (mode === 'dict') { const o = {}; for (let i = 0; ; i++) o['k' + i] = [i]; }
@@ -70,14 +71,33 @@ function folder(t: { after: (fn: () => void) => void }, shim: string, core = SYN
   writeFileSync(join(d, 'core.mjs'), core);
   return d;
 }
-function run(dir: string, s: Shim, extra: Record<string, string>) {
+function hookEnv(s: Shim, extra: Record<string, string>) {
   const env: Record<string, string | undefined> = { ...process.env };
   for (const k of Object.keys(env)) if (CB_ENV.includes(k.toUpperCase())) delete env[k];
+  return { ...env, ...s.env, ...extra };
+}
+function run(dir: string, s: Shim, extra: Record<string, string>) {
   const started = Date.now();
-  const r = spawnSync(process.execPath, [join(dir, s.file)], { input: JSON.stringify(s.input), encoding: 'utf8', env: { ...env, ...s.env, ...extra }, timeout: 30_000 });
+  const r = spawnSync(process.execPath, [join(dir, s.file)], { input: JSON.stringify(s.input), encoding: 'utf8', env: hookEnv(s, extra), timeout: 30_000 });
   return { status: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr, ms: Date.now() - started };
 }
 const answer = (r: { stdout: string }) => JSON.parse(r.stdout) as Record<string, unknown>;
+/** Every shim's real hook run at the same time (the timing rows sleep, so they do not slow each other), each checked. */
+async function everyShim(t: { after: (fn: () => void) => void }, extra: Record<string, string>, check: (s: Shim, r: ReturnType<typeof run>) => void) {
+  await Promise.all(SHIMS.map((s) => {
+    const dir = folder(t, s.file);
+    const started = Date.now();
+    return new Promise<void>((done, failed) => {
+      const child = execFile(process.execPath, [join(dir, s.file)], { encoding: 'utf8', env: hookEnv(s, extra), timeout: 30_000 }, (e, stdout, stderr) => {
+        try {
+          check(s, { status: child.exitCode, signal: child.signalCode, stdout, stderr, ms: Date.now() - started });
+          done();
+        } catch (x) { failed(x); }
+      });
+      child.stdin!.end(JSON.stringify(s.input));
+    });
+  }));
+}
 
 for (const s of SHIMS) {
   test(`${s.name}: a core that judges normally still allows (the worker path answers)`, (t) => {
@@ -174,24 +194,48 @@ test('the real hook environment reaches the judge: a lower-case cb_role counts o
 
 // #5300: the start of the judge child (node and core.mjs loading) is not the judging. A loaded machine can spend seconds starting, and
 // that must not eat the judging bound; a child that never starts or never finishes is still stopped.
-test('a slow start and a slow judge, each inside its own bound, answer: the 8 s total of PR 343 refused this', (t) => {
-  const s = SHIMS[0]!;
-  const r = run(folder(t, s.file), s, { CB_SYN: 'ok', CB_SYN_START_MS: '5000', CB_SYN_JUDGE_MS: '5000' });
-  assert.equal(r.status, 0, r.stderr);
-  assert.ok(s.allowed(answer(r)), r.stdout);
-  assert.ok(r.ms > 9_000 && r.ms < 20_000, `took ${r.ms} ms`);
+// 15 s is the shortest hook timeout (agy's, the OpenCode and Pi plugins' spawn, the least doctor accepts for Claude): a
+// shim that has not answered by then is skipped, so every row here must be done before it.
+const HOOK_MS = 15_000;
+test('every shim: a slow start and a slow judge, each inside its own bound, answer: the 8 s total of PR 343 refused this', async (t) => {
+  await everyShim(t, { CB_SYN: 'ok', CB_SYN_START_MS: '3500', CB_SYN_JUDGE_MS: '5500' }, (s, r) => {
+    assert.equal(r.status, 0, `${s.name}: ${r.stderr}`);
+    assert.ok(s.allowed(answer(r)), `${s.name}: ${r.stdout}`);
+    assert.ok(r.ms > 8_500 && r.ms < HOOK_MS, `${s.name} took ${r.ms} ms`);
+  });
 });
 
-test('a judge child that never finishes loading is stopped at the start bound, one that never finishes judging at the judging bound', (t) => {
-  const s = SHIMS[0]!;
-  const start = run(folder(t, s.file), s, { CB_SYN: 'hangstart' });
-  assert.ok(s.blocked(answer(start)), start.stdout);
-  assert.match(start.stdout, /did not start judging within 6000 ms/);
-  assert.ok(start.ms < 11_000, `took ${start.ms} ms`);
-  const judge = run(folder(t, s.file), s, { CB_SYN: 'loop', CB_SYN_START_MS: '2000' });
-  assert.ok(s.blocked(answer(judge)), judge.stdout);
-  assert.match(judge.stdout, /did not answer within 8000 ms of starting to judge/);
-  assert.ok(judge.ms > 9_500 && judge.ms < 16_000, `took ${judge.ms} ms`);
+test('every shim: a judge child that never finishes loading is stopped at the start bound', async (t) => {
+  await everyShim(t, { CB_SYN: 'ok', CB_SYN_START_MS: '25000' }, (s, r) => {
+    assert.ok(s.blocked(answer(r)), `${s.name}: ${r.stdout}`);
+    assert.match(r.stdout, /did not start judging within 6000 ms/, s.name);
+    assert.ok(r.ms < 11_000, `${s.name} took ${r.ms} ms`);
+  });
+});
+
+test('every shim: a judge child that never finishes judging is stopped at the judging bound', async (t) => {
+  await everyShim(t, { CB_SYN: 'ok', CB_SYN_START_MS: '2000', CB_SYN_JUDGE_MS: '25000' }, (s, r) => {
+    assert.ok(s.blocked(answer(r)), `${s.name}: ${r.stdout}`);
+    assert.match(r.stdout, /did not answer within 8000 ms of starting to judge/, s.name);
+    assert.ok(r.ms > 9_500 && r.ms < HOOK_MS, `${s.name} took ${r.ms} ms`);
+  });
+});
+
+// the hook's timeout runs from the start of the shim's own process, so a slow start of that process counts too
+test('every shim: a slow hook process and a slow child, then a judge that hangs, refuse before the hook timeout', async (t) => {
+  await everyShim(t, { CB_SYN: 'ok', CB_SYN_PARENT_MS: '4000', CB_SYN_START_MS: '4000', CB_SYN_JUDGE_MS: '25000' }, (s, r) => {
+    assert.ok(r.ms < HOOK_MS, `${s.name} took ${r.ms} ms`);
+    assert.ok(s.blocked(answer(r)), `${s.name}: ${r.stdout}`);
+    assert.match(r.stdout, /did not answer within 13000 ms of the hook's start/, s.name);
+  });
+});
+
+test('every shim: a slow hook process, then a child that never loads, refuse before the hook timeout', async (t) => {
+  await everyShim(t, { CB_SYN: 'ok', CB_SYN_PARENT_MS: '10000', CB_SYN_START_MS: '25000' }, (s, r) => {
+    assert.ok(r.ms < HOOK_MS, `${s.name} took ${r.ms} ms`);
+    assert.ok(s.blocked(answer(r)), `${s.name}: ${r.stdout}`);
+    assert.match(r.stdout, /did not answer within 13000 ms of the hook's start/, s.name);
+  });
 });
 
 test('a shim without the start mark keeps the single bound from the spawn', async (t) => {

@@ -6919,10 +6919,13 @@ export function evaluate(req) {
 // block in the shim's own CLI format. CB_GUARD_BOUND_MS may only make the bound shorter.
 // #5300: a loaded machine can take seconds just to start the child node and load core.mjs, and that start is not the judging that
 // might run away. A shim that sends the start mark (opts.marker: the child writes one byte to its stderr once it has loaded core and
-// is about to judge) gets two bounds: GUARD_START_MS to reach the mark, and GUARD_BOUND_MS to judge from it. Together they stay under
-// the shortest hook timeout (agy's 15 s from PR 343). A shim without the mark keeps the single bound from the spawn.
+// is about to judge) gets two bounds: GUARD_START_MS to reach the mark, and GUARD_BOUND_MS to judge from it. A shim without the
+// mark keeps the single bound from the spawn. The hook's timeout (15 s at the shortest: agy, the OpenCode and Pi plugins, the least
+// doctor accepts for Claude) runs from the start of the shim's own process, which a loaded machine slows too, so with the mark both
+// bounds are also cut at GUARD_DEADLINE_MS of this process's life (performance.now() counts from its start).
 const GUARD_BOUND_MS = 8000;
 const GUARD_START_MS = 6000;
+const GUARD_DEADLINE_MS = 13000;
 export async function runGuarded(file, raw, makeBlock, env = process.env, opts = {}) {
   const { spawn } = await import('node:child_process');
   const asked = Number(env.CB_GUARD_BOUND_MS);
@@ -6938,7 +6941,14 @@ export async function runGuarded(file, raw, makeBlock, env = process.env, opts =
       done(answer);
     };
     const fail = (why) => finish(makeBlock(`Blocked: guard ${why}`));
-    timer = setTimeout(() => fail(opts.marker === true ? `did not start judging within ${startBound} ms, so the command is refused (a hook that overruns would be skipped)` : `did not answer within ${bound} ms, so the command is refused (a hook that overruns would be skipped)`), startBound);
+    // one timer at a time: `ms` from now, or what is left before the deadline when that is less
+    const arm = (ms, why) => {
+      clearTimeout(timer);
+      const left = opts.marker === true ? GUARD_DEADLINE_MS - performance.now() : Infinity;
+      const said = left < ms ? `did not answer within ${GUARD_DEADLINE_MS} ms of the hook's start` : why;
+      timer = setTimeout(() => fail(`${said}, so the command is refused (a hook that overruns would be skipped)`), Math.max(0, Math.min(ms, left)));
+    };
+    arm(startBound, opts.marker === true ? `did not start judging within ${startBound} ms` : `did not answer within ${bound} ms`);
     try {
       child = spawn(process.execPath, ['--max-old-space-size=512', file, '--cb-guard-child'], { env: process.env, stdio: ['pipe', 'pipe', opts.marker === true ? 'pipe' : 'ignore'], windowsHide: true });
       child.stdout.setEncoding('utf8');
@@ -6948,8 +6958,7 @@ export async function runGuarded(file, raw, makeBlock, env = process.env, opts =
         child.stderr.on('data', () => {
           if (marked || over) return;
           marked = true;
-          clearTimeout(timer);
-          timer = setTimeout(() => fail(`did not answer within ${bound} ms of starting to judge, so the command is refused (a hook that overruns would be skipped)`), bound);
+          arm(bound, `did not answer within ${bound} ms of starting to judge`);
         });
       }
       child.stdout.on('data', (d) => { out += d; if (out.length > 1_000_000) fail('gave an answer too long to be one'); });
