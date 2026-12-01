@@ -6,7 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpat
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ASK_TOOLS, DENIED_TOOLS, EDIT_TOOLS, PATH_ARGS, READ_TOOLS, SHELL_TOOLS, checkEditPath, normSegment, parseAgyInput, runAgyShim } from '../kit/guard/shim-agy.mjs';
+import { ASK_TOOLS, DENIED_TOOLS, EDIT_TOOLS, PATH_ARGS, READ_TOOLS, SHELL_TOOLS, TASK_LOG_DIR, TASK_TOOLS, checkEditPath, normSegment, parseAgyInput, runAgyShim } from '../kit/guard/shim-agy.mjs';
 import { agyAdapter } from '../cli/agents/agy.ts';
 
 const SHIM = fileURLToPath(new URL('../kit/guard/shim-agy.mjs', import.meta.url));
@@ -105,7 +105,7 @@ test('fails closed on malformed input: empty, bad JSON, wrong shapes, missing pi
 });
 
 test('an unlisted tool is denied (reads, subagents, MCP, case and spacing variants)', () => {
-  for (const name of ['list_dir', 'grep_search', 'search_web', 'invoke_subagent', 'call_mcp_tool', 'manage_task', 'Bash', 'run_command ', 'RUN_COMMAND', 'View_File']) {
+  for (const name of ['list_dir', 'grep_search', 'search_web', 'invoke_subagent', 'call_mcp_tool', 'Manage_Task', 'manage_task ', 'manage_tasks', 'Bash', 'run_command ', 'RUN_COMMAND', 'View_File']) {
     const r = runAgyShim(tool(name), seat());
     assert.equal(r.decision, 'deny', name);
     assert.match(r.reason ?? '', /^Blocked: unrecognized tool /);
@@ -123,13 +123,14 @@ test('send_command_input is denied for every role (it would feed a running inter
 test('the shim\'s tool sets and guardInstallSpec agree: a catch-all matcher, sets disjoint, every tool handled', () => {
   const spec = agyAdapter.guardInstallSpec('C:/w/board', 'win32');
   for (const p of ['win32', 'darwin', 'linux'] as const) assert.equal(spec.matchers[p], '.*'); // catch-all: the shim denies what it cannot judge
-  const all = [SHELL_TOOLS, EDIT_TOOLS, READ_TOOLS, ASK_TOOLS, DENIED_TOOLS].flat();
+  const all = [SHELL_TOOLS, EDIT_TOOLS, READ_TOOLS, ASK_TOOLS, TASK_TOOLS, DENIED_TOOLS].flat();
   assert.equal(new Set(all).size, all.length, 'a tool name is in two sets');
   assert.ok(DENIED_TOOLS.includes('send_command_input'));
   const re = new RegExp(`^(?:${spec.matchers.win32})$`);
   for (const name of [...all, 'some_tool_nobody_listed']) assert.ok(re.test(name), `matcher misses ${name}`);
   // a handled tool is never the "unrecognized" denial; the denied one never parses
   for (const name of [...SHELL_TOOLS, ...EDIT_TOOLS, ...READ_TOOLS, ...ASK_TOOLS]) assert.equal(parseAgyInput(tool(name, { CommandLine: 'ls' })).ok, true, name);
+  for (const name of TASK_TOOLS) assert.equal(parseAgyInput(tool(name, { Action: 'list' })).ok, true, name);
   for (const name of DENIED_TOOLS) assert.equal(parseAgyInput(tool(name)).ok, false);
 });
 
@@ -236,6 +237,62 @@ test('read confinement: inside the workspace is allowed (.git too), outside is d
     assert.equal(r.decision, 'deny', t);
     assert.match(r.reason ?? '', /reading outside the workspace/);
   }
+});
+
+// #5011: agy's own manage_task tool and a read of its task log (B7, 29 Nov: both were refused)
+test('#5011: manage_task is allowed by exact name with Action list, status or kill, for every role; send_input, no Action and look-alikes are not', () => {
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const args of [{ Action: 'list' }, { Action: 'status', TaskId: 't1' }, { Action: 'kill', TaskId: 't1' }, { action: 'KILL' }, { ACTION: ' Status ' }]) {
+      assert.deepEqual(runAgyShim(tool('manage_task', args), seat({ CB_ROLE: role })), { decision: 'allow' }, `${role} ${JSON.stringify(args)}`);
+    }
+  }
+  const typed = 'git push origin main\n';
+  for (const args of [{ Action: 'send_input', TaskId: 't1', Input: typed }, { action: 'SEND_INPUT', Input: typed }, {}, { TaskId: 't1' }, { Action: '' }, { Action: 'delete' }, { Action: 'list ' + 'x' },
+    { Action: ['list'] }, { Action: 3 }, { Action: null }, { Action: 'list', action: 'send_input' }, { Action: 'send_input', action: 'list' }, { Input: typed }]) {
+    const r = runAgyShim(tool('manage_task', args), seat());
+    assert.equal(r.decision, 'deny', JSON.stringify(args));
+  }
+  assert.equal(runAgyShim(JSON.stringify({ toolCall: { name: 'manage_task' } }), seat()).decision, 'deny', 'no args');
+  for (const args of ['x', 3, null, ['a']]) assert.equal(runAgyShim(tool('manage_task', args), seat()).decision, 'deny', JSON.stringify(args));
+  assert.equal(runAgyShim(tool('manage_task', { Action: 'list' }), { CB_AGENT: 'agy' }).decision, 'deny', 'no role');
+});
+
+test('#5011: a read inside agy own task-log folder is allowed; the folder, other .gemini files, writes and secrets are not', (t) => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'agy-home-')));
+  const logs = join(home, ...TASK_LOG_DIR, 'task-1');
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(join(logs, 'output.log'), 'ok');
+  mkdirSync(join(home, '.gemini', 'config'), { recursive: true });
+  const asSeat = (name: string, args: unknown, role = 'builder') => runAgyShim(tool(name, args, { cwd: ws, workspacePaths: [ws] }), seat({ CB_ROLE: role, USERPROFILE: home, HOME: home }));
+  for (const name of READ_TOOLS) for (const role of ['builder', 'reviewer']) {
+    assert.deepEqual(asSeat(name, { AbsolutePath: join(logs, 'output.log') }, role), { decision: 'allow' }, `${name} ${role}`);
+  }
+  for (const t of [join(home, ...TASK_LOG_DIR), join(home, ...TASK_LOG_DIR, '..', 'config', 'hooks.json'), join(home, '.gemini', 'config', 'hooks.json'),
+    join(home, ...TASK_LOG_DIR, '..', '..', '..', '.ssh', 'id_ed25519'), join(home, ...TASK_LOG_DIR) + '-other/x', join(logs, '.env'), join(outside, 'x')]) {
+    assert.equal(asSeat('read_file', { AbsolutePath: t }).decision, 'deny', t);
+  }
+  // a write there is an edit: denied (.gemini)
+  assert.equal(asSeat('write_file', { TargetFile: join(logs, 'output.log') }).decision, 'deny', 'write');
+  // a junction at brain/ itself (or above it) must not carry the allowance to its target
+  const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), 'agy-brain-')));
+  writeFileSync(join(elsewhere, 'x.log'), 'x');
+  const home2 = realpathSync(mkdtempSync(join(tmpdir(), 'agy-home2-')));
+  mkdirSync(join(home2, '.gemini', 'antigravity-cli'), { recursive: true });
+  // only making the link is allowed to fail (no right to link); the asserts after it are never swallowed
+  let linked = true;
+  try { symlinkSync(elsewhere, join(home2, ...TASK_LOG_DIR), 'junction'); } catch { linked = false; }
+  if (linked) {
+    const via = runAgyShim(tool('read_file', { AbsolutePath: join(home2, ...TASK_LOG_DIR, 'x.log') }, { cwd: ws, workspacePaths: [ws] }), seat({ CB_ROLE: 'builder', USERPROFILE: home2, HOME: home2 }));
+    assert.equal(via.decision, 'deny', 'brain junction');
+  }
+  rmSync(home2, { recursive: true, force: true });
+  rmSync(elsewhere, { recursive: true, force: true });
+  // a link in the folder that leads out of it
+  let inside = true;
+  try { symlinkSync(join(outside), join(logs, 'out'), 'junction'); } catch { inside = false; }
+  if (inside) assert.equal(asSeat('read_file', { AbsolutePath: join(logs, 'out', 'x') }).decision, 'deny', 'link');
+  rmSync(home, { recursive: true, force: true });
+  if (!linked || !inside) t.skip('no symlink right on this machine');
 });
 
 test('read confinement: .gemini, .agents and kit/guard are denied like edits; a missing path or cwd denies', () => {
