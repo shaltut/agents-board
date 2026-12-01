@@ -3778,7 +3778,7 @@ function stageIsShell(names0, words0, ps = false) {
   return false;
 }
 // the words of a segment as the walker reads them: redirects and their targets taken out, then split as the shell splits
-const REDIRECT_AND_TARGET = /(?<![\w-])\d*[<>]{1,3}&?[ \t]*(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s;&|()]+)/g;
+const REDIRECT_AND_TARGET = /(?<![-=])\d*[<>]{1,3}&?[ \t]*(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s;&|()]+)/g;
 function segmentRunsShell(text, ps = false) {
   const words = (text.includes('<') || text.includes('>') ? text.replace(REDIRECT_AND_TARGET, ' ') : text).match(GIT_TOKEN) ?? [];
   const names = words.map((w) => cmdName(w));

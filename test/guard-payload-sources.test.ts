@@ -199,6 +199,12 @@ test('env -S and --split-string hold a command string, and the bounds fail close
   passes(['echo "$P" | find . -name x', 'echo "$P" | tool --target bash', 'echo "$P" | node build.js sh']);
 });
 
+// job 18807: a redirect glued to the word before it (sh<<<"sudo id") is taken out of the stage's words, not left in the word
+test('a redirect glued to a shell word does not hide the shell', () => {
+  refused(['sh<<<"sudo id"', 'bash<<<sudo\\ id', "bash<<<'git push origin main'", 'bash<<<"$x"', 'sh<<EOF\nsudo id\nEOF'], 'builder', /./);
+  passes(['sh<<<"ls"', 'cat<<<"hi"']);
+});
+
 test('the variable scan is linear on long runs of declare, a name bracket, and a nameref option', () => {
   const t = (c: string) => { const t0 = Date.now(); ask(c); return Date.now() - t0; };
   const rows = [(n: number) => 'declare ' + 'a '.repeat(n) + '| bash', (n: number) => 'x' + '['.repeat(n) + ' | bash', (n: number) => 'declare ' + '-A '.repeat(n) + '| bash', (n: number) => 'local ' + 'x'.repeat(n) + '[1 | bash', (n: number) => 'c=ls; ' + 'a[ '.repeat(n) + '| bash'];
