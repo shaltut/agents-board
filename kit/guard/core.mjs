@@ -4999,17 +4999,22 @@ function namesFenceAtSegment(bare) {
 // #5261 round three: which characters of the text sit inside quotes (the quote marks too), by one pass. A backslash escapes a quote
 // outside single quotes. Linear
 function quotedMask(raw) {
-  const mask = new Uint8Array(raw.length);
-  let q = '';
+  const mask = new Int32Array(raw.length); // 0: outside quotes; else the index where the quoted span starts, plus 1
+  let q = '', start = 0;
   for (let i = 0; i < raw.length; i++) {
     const c = raw[i];
     if (q) {
-      mask[i] = 1;
-      if (c === '\\' && q === '"') { if (i + 1 < raw.length) mask[++i] = 1; } else if (c === q) q = '';
-    } else if (c === '"' || c === "'") { q = c; mask[i] = 1; } else if (c === '\\' && (raw[i + 1] === '"' || raw[i + 1] === "'")) i++;
+      mask[i] = start;
+      if (c === '\\' && q === '"') { if (i + 1 < raw.length) mask[++i] = start; } else if (c === q) q = '';
+    } else if (c === '"' || c === "'") { q = c; start = i + 1; mask[i] = start; } else if (c === '\\' && (raw[i + 1] === '"' || raw[i + 1] === "'")) i++;
   }
   return mask;
 }
+// commands that read a quoted string as code, or hand it on to one (its glob characters are the inner command's: bash -c "tee .claude/*"):
+// a quoted glob there is still a glob. git is judged by its argument: the value of an option (-m, --grep) is text, a pathspec is not
+const STRING_READERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash', 'mksh', 'fish', 'csh', 'tcsh', 'pwsh', 'powershell', 'cmd', 'eval', 'iex', 'invoke-expression',
+  'ssh', 'sudo', 'doas', 'env', 'xargs', 'nohup', 'time', 'timeout', 'nice', 'command', 'exec', 'watch', 'script', 'flock', 'busybox', 'su', 'runas', 'start-process', 'wsl']);
+const wordBefore = (raw, at) => /(\S+)\s*$/.exec(raw.slice(Math.max(0, at - 200), at))?.[1] ?? '';
 // the commands whose arguments are paths a shell or PowerShell expands: a writer, or a cmdlet and its aliases that take a -Path
 const PATH_CMDLETS = new Set(['remove-item', 'ri', 'del', 'erase', 'rd', 'copy-item', 'cpi', 'copy', 'move-item', 'mi', 'move', 'rename-item', 'rni', 'ren',
   'set-content', 'sc', 'add-content', 'ac', 'clear-content', 'clc', 'get-content', 'gc', 'cat', 'type', 'out-file', 'new-item', 'ni', 'get-childitem', 'gci',
@@ -5022,21 +5027,29 @@ function globbed(raw, read, refusal = FENCE, shell = null) {
   const escapes = shell !== 'powershell' || BASH_NAME.test(raw);
   if (!GLOB_CHAR.test(raw)) return null;
   const mask = quotedMask(raw);
-  let command = '', prevEnd = 0; // the command word of the segment the word is in
+  let command = '', prevEnd = 0, positional = 0; // the command word of the segment the word is in, and how many operands it has had
   const done = new Set();
   const plains = [new Map(), new Map()]; // words that fold to a plain path, by reading (PowerShell, bash): each set rewritten together, the text read once, after the loop
   let matched = 0; // words that matched a fenced name
   let shorts = 0; // words with a folder and little literal text before the wildcard, read as a shell expands them (#5261)
   for (const m of raw.matchAll(/[^\s;&|<>()]+/g)) {
     let word = m[0];
-    if (m.index === 0 || /[;&|\n(]/.test(raw.slice(prevEnd, m.index))) command = cmdName(word);
+    const gap = raw.slice(prevEnd, m.index);
+    if (m.index === 0 || /[;&|\n(]/.test(gap)) { command = cmdName(word); positional = 0; } else if (!word.startsWith('-')) positional++;
     prevEnd = m.index + word.length;
+    // a file operand where a path is meant, whatever the command: the target of a redirect, and a sed's files (its first operand is the program)
+    const pathOperand = /[<>]\s*$/.test(gap) || (command === 'sed' && positional >= 2 && !/^(?:-[eEf]|--expression|--file)$/.test(wordBefore(raw, m.index)));
     if (!GLOB_CHAR.test(word)) continue;
     // a glob character inside quotes is literal in bash; elsewhere only an argument of a path cmdlet or a writer globs (a quoted argument of a
     // native program, a method, a pattern or a message is text): it is read as the plain character it stands for
-    if (shell === 'bash' || !GLOB_COMMANDS.has(command)) {
+    if (!STRING_READERS.has(command) && (shell === 'bash' || (!GLOB_COMMANDS.has(command) && !pathOperand))) {
       let masked = '';
-      for (let i = 0; i < word.length; i++) masked += mask[m.index + i] && QUOTED_GLOB[word[i]] ? QUOTED_GLOB[word[i]] : word[i];
+      for (let i = 0; i < word.length; i++) {
+        const span = mask[m.index + i];
+        // (git: a quoted pathspec globs too; only an option's value, -m "..." or --grep "...", is text)
+        const text = span && QUOTED_GLOB[word[i]] && (command !== 'git' || wordBefore(raw, span - 1).startsWith('-')) && wordBefore(raw, span - 1) !== '--';
+        masked += text ? QUOTED_GLOB[word[i]] : word[i];
+      }
       if (masked !== word) { if (!GLOB_CHAR.test(masked)) continue; word = masked; }
     }
     if (done.has(word)) continue;

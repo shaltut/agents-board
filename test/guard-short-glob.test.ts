@@ -40,6 +40,11 @@ test('#5261: quoted text is not read as a glob', () => {
     assert.equal(refused(command, role, 'bash'), false, `${role} in bash a quoted glob character is literal: ${command}`);
   for (const role of ROLES) for (const shell of [undefined, 'powershell']) for (const command of ['cp x ".?laude/set*"', 'Remove-Item ".?laude/set*"', "Copy-Item x '.c?aude/set*'", 'rm "*/*.json"', "Remove-Item -Path '.?laude/set*'"])
     assert.equal(refused(command, role, shell), true, `${role} ${shell ?? 'unnamed'} a cmdlet path argument globs: ${command}`);
+  // the readers of quoted strings, git pathspecs, a sed's files and a redirect's target are not message text: they keep their quoted globs
+  for (const role of ROLES) for (const command of ['bash -c "tee .claude/*"', "sh -c 'cp x .?laude/set*'", "git checkout -- '.pi*settings.json'", 'git restore ".claude*"', 'sed -i s/a/b/ "opencode.js*"', 'echo x > "opencode.js*"', 'sudo tee ".claude/set*"'])
+    assert.equal(refused(command, role), true, `${role} must be refused: ${command}`);
+  for (const command of ['sed -e \'s/a/b/\' -e \'s/.*//\' f.txt', 'sed -n \'/x*/p\' f.txt', 'git log --grep "cp x .?laude/set*"', 'git commit -m "tee .claude/* is refused"', 'git log --format="%h*" -n 3'])
+    assert.equal(refused(command, 'builder'), false, `must pass: ${command}`);
   // an unquoted glob and a mixed word are still globs, in bash too
   for (const command of ['cp x .?laude/set*', 'cp x .?laude/"set"*']) assert.equal(refused(command, 'builder', 'bash'), true, `bash must refuse: ${command}`);
 });
