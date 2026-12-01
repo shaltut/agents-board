@@ -111,12 +111,13 @@ function isMain() {
 // #5208: the hook run judges in a child process (core.runGuarded), so an abort or an overrun is a block, never a skipped hook.
 // The child is this file with --cb-guard-child: it answers on stdout. An older core.mjs has no runGuarded: judge here, as before.
 if (process.argv.includes('--cb-guard-child')) {
+  process.stderr.write('\x01'); // the start mark: core is loaded and judging begins (core.runGuarded, #5300)
   process.stdout.write(JSON.stringify(runOpencodeShim(readFileSync(0, 'utf8'), process.env)));
 } else if (isMain()) {
   let out;
   try {
     const raw = readFileSync(0, 'utf8');
-    out = typeof core?.runGuarded === 'function' ? await core.runGuarded(fileURLToPath(import.meta.url), raw, block) : runOpencodeShim(raw, process.env);
+    out = typeof core?.runGuarded === 'function' ? await core.runGuarded(fileURLToPath(import.meta.url), raw, block, process.env, { marker: true }) : runOpencodeShim(raw, process.env);
   } catch (e) {
     out = block(`Blocked: guard could not read hook input (${detail(e)})`);
   }

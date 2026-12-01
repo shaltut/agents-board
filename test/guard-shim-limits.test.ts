@@ -12,13 +12,19 @@ import { fileURLToPath } from 'node:url';
 import { scriptReader } from '../kit/guard/core.mjs';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
-const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK', 'CB_SYN', 'CB_GUARD_BOUND_MS'];
+const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK', 'CB_SYN', 'CB_SYN_START_MS', 'CB_SYN_JUDGE_MS', 'CB_GUARD_BOUND_MS'];
 
 // the synthetic core: the real runGuarded and helpers, an evaluate that misbehaves as CB_SYN says
 const SYNTHETIC = `import * as real from './real-core.mjs';
 export const { runGuarded, localHosts, editTargets, editPathForms, scriptReader } = real;
+// (#5300) a slow machine, simulated in the judge child only: a busy wait while the core loads, and another while it judges
+const busy = (ms) => { const t = Date.now(); while (Date.now() - t < ms); };
+const inChild = process.argv.includes('--cb-guard-child');
+if (inChild && process.env.CB_SYN_START_MS) busy(Number(process.env.CB_SYN_START_MS));
+if (inChild && process.env.CB_SYN === 'hangstart') for (;;) { /* never finishes loading */ }
 export function evaluate() {
   const mode = process.env.CB_SYN;
+  if (process.env.CB_SYN_JUDGE_MS) busy(Number(process.env.CB_SYN_JUDGE_MS));
   if (mode === 'map') { const m = new Map(); for (let i = 0; ; i++) m.set('k' + i, { i }); }
   if (mode === 'set') { const m = new Set(); for (let i = 0; ; i++) m.add({ i, s: 'x'.repeat(50) }); }
   if (mode === 'dict') { const o = {}; for (let i = 0; ; i++) o['k' + i] = [i]; }
@@ -164,4 +170,40 @@ test('the real hook environment reaches the judge: a lower-case cb_role counts o
   for (const k of Object.keys(env)) if (CB_ENV.includes(k.toUpperCase())) delete env[k];
   const r = spawnSync(process.execPath, [join(d, s.file)], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'gh pr merge 1' } }), encoding: 'utf8', env: { ...env, cb_role: 'builder' }, timeout: 30_000 });
   assert.ok(s.blocked(JSON.parse(r.stdout)), r.stdout);
+});
+
+// #5300: the start of the judge child (node and core.mjs loading) is not the judging. A loaded machine can spend seconds starting, and
+// that must not eat the judging bound; a child that never starts or never finishes is still stopped.
+test('a slow start and a slow judge, each inside its own bound, answer: the 8 s total of PR 343 refused this', (t) => {
+  const s = SHIMS[0]!;
+  const r = run(folder(t, s.file), s, { CB_SYN: 'ok', CB_SYN_START_MS: '5000', CB_SYN_JUDGE_MS: '5000' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(s.allowed(answer(r)), r.stdout);
+  assert.ok(r.ms > 9_000 && r.ms < 20_000, `took ${r.ms} ms`);
+});
+
+test('a judge child that never finishes loading is stopped at the start bound, one that never finishes judging at the judging bound', (t) => {
+  const s = SHIMS[0]!;
+  const start = run(folder(t, s.file), s, { CB_SYN: 'hangstart' });
+  assert.ok(s.blocked(answer(start)), start.stdout);
+  assert.match(start.stdout, /did not start judging within 6000 ms/);
+  assert.ok(start.ms < 11_000, `took ${start.ms} ms`);
+  const judge = run(folder(t, s.file), s, { CB_SYN: 'loop', CB_SYN_START_MS: '2000' });
+  assert.ok(s.blocked(answer(judge)), judge.stdout);
+  assert.match(judge.stdout, /did not answer within 8000 ms of starting to judge/);
+  assert.ok(judge.ms > 9_500 && judge.ms < 16_000, `took ${judge.ms} ms`);
+});
+
+test('a shim without the start mark keeps the single bound from the spawn', async (t) => {
+  const d = mkdtempSync(join(tmpdir(), 'cb-shim-limits-'));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  const quick = join(d, 'quick.mjs'), slow = join(d, 'slow.mjs');
+  writeFileSync(quick, "process.stdout.write('{}');\n");
+  writeFileSync(slow, "const t = Date.now(); while (Date.now() - t < 5000);\nprocess.stdout.write('{}');\n");
+  const { runGuarded } = await import('../kit/guard/core.mjs');
+  const block = (reason: string) => ({ decision: 'block', reason });
+  assert.deepEqual(await runGuarded(quick, '{}', block, {}), {});
+  const out = await runGuarded(slow, '{}', block, { CB_GUARD_BOUND_MS: '700' }) as { decision?: string; reason?: string };
+  assert.equal(out.decision, 'block');
+  assert.match(out.reason ?? '', /did not answer within 700 ms,/);
 });
