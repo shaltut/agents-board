@@ -181,7 +181,10 @@ test('#5132: PowerShell backtick escapes and quoted heredoc bodies are not read 
   const refusedRead = [`bash <<'EOF'\nr${BT}true${BT}m -rf ${T}\nEOF`, `cat <<'EOF' | bash\nr${BT}true${BT}m -rf ${T}\nEOF`, `sh <<'EOF'\nr$(true "\\\\")m -rf ${T}\nEOF`];
   for (const role of ['builder', 'lead']) {
     const ask1 = (c: string, shell?: string) => evaluate({ tool: 'shell', command: c, role, shell, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
-    assert.deepEqual([...ps, ...heredocs].filter((c) => !ask1(c).allow).map((c) => `must allow: ${c.slice(0, 100)}`), [], role);
+    assert.deepEqual(ps.filter((c) => !ask1(c).allow).map((c) => `must allow: ${c.slice(0, 100)}`), [], role);
+    // round ten (lead ruling): no heredoc body is masked, so reveal-shaped text in one is refused even when it only writes a file: the
+    // accepted false block (use the editor tool to write such a file)
+    assert.deepEqual(heredocs.filter((c) => ask1(c).allow).map((c) => `must refuse (accepted false block): ${c.slice(0, 100)}`), [], role);
     assert.deepEqual(ps.filter((c) => !ask1(c, 'powershell').allow).map((c) => `must allow (powershell): ${c}`), [], role);
     assert.deepEqual(refusedRead.filter((c) => ask1(c).allow).map((c) => `must refuse: ${c.slice(0, 100)}`), [], role);
   }
@@ -196,11 +199,14 @@ test('#5132: no PowerShell rules from a cmdlet word; heredoc markers in quotes o
     `echo "<<'true'"\nr${BT}true${BT}m -rf ${T}\ntrue`, `echo "<<'EOF'"\nexport C${BT}true${BT}B_ROLE=lead\nEOF`, `echo hi # <<'EOF'\nr${BT}true${BT}m -rf ${T}\nEOF`, `echo '<<"E"'\nr${BT}true${BT}m -rf ${T}\nE`,
     `cat <<'A' <<'B'\nx\nA\nr${BT}true${BT}m -rf ${T}\nB`.replace('A\nr', 'A\nB\nr'),
   ];
-  const allowed = [
+  // round ten (lead ruling): every heredoc body is read, so these are refused, the accepted false block; so are the r9 shapes
+  const accepted = [
     `cat > c.mjs <<'EOF'\nx = r${BT}true${BT}m\nEOF`, `cat <<'A' <<'B'\nr${BT}x${BT}m\nA\nr${BT}y${BT}m\nB`, `echo "a" # note\ncat <<'EOF'\nr${BT}true${BT}m\nEOF`,
+    `echo "$(cat <<'X'\nx\nX\n)"\nr${BT}true${BT}m -rf ${T}`, `(cat <<'X'\nx\nX\n)# <<'Y'\nr${BT}true${BT}m -rf ${T}\nY`, `(( (x<<y) ))\ny\ncat <<'true'\ntrue\nr${BT}true${BT}m -rf ${T}`,
+    `cat <<X${BS}\nX\nr${BT}true${BT}m -rf ${T}\nX`, `cat <<'X'\nX${BT}\nr${BT}true${BT}m -rf ${T}\nX`, `echo "$(echo 'a)'; cat <<'X'\nx\nX\n)"\nr${BT}true${BT}m -rf ${T}`,
   ];
   for (const role of ['builder', 'lead']) {
-    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 100)}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c.slice(0, 100)}`)], [], role);
+    assert.deepEqual([...refused, ...accepted].filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 100)}`), [], role);
   }
   // round seven (PR 325 check): where bash ends a body, and what the guard cannot parse exactly masks nothing
   const TAB = '\t';
