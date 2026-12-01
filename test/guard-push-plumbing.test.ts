@@ -41,6 +41,12 @@ test('#5251: remote helpers and push-side plumbing are refused for every role', 
     '$p = git --exec-path; . ((git --exec-path) + \'/git-rem\' + \'ote-https\') origin u', '$p = git --exec-path; & ($p + \'/git-receive-pack\') .',
     'printf x | /mingw64/libexec/git-core/git-r*te-ht*s.exe origin u', '& "$env:ProgramFiles\\Git\\mingw64\\libexec\\git-core\\git-r*te-ht*s.exe" origin u', '/usr/lib/git-core/git-rec*-pack .', '/usr/lib/git-core/* .', 'git-r*te-https origin u',
     'git svn dcommit', 'git svn dcommit --dry-run', 'git -C x svn dcommit', 'git-svn dcommit', 'git SVN dcommit',
+    // round six (lead): a word anywhere that starts with --exec (any case), read without quotes, backslashes, expansions, backticks and
+    // braces, refuses the command unless it is the plain print; and any git-core or libexec/git word refuses, assignment values included
+    'git --exec-pathx', 'git --exec-path-x', 'git --exec-path_ x', 'git --exec-{path,}', 'e=pat; git --exec-pa${e}th', 'git --exec-pat`echo h`', "git --exec-pa$('th')", 'git --exec-path=/tmp', 'GIT --EXEC-PATH x', 'x git --exec-path y',
+    'p=$(git --exec-pa"th"); "$p"/git-x', 'git --exec-path; ls', 'git --exec-path && echo hi', 'git -c a=b --exec-path x', 'git grep -n -- --exec-path', 'cb x; git --exec-pa\\th',
+    'p=/mingw64/libexec/git-core; h=git-rem"ote-https"; "$p/$h" origin u', 'p=/usr/lib/git-core', 'x="C:/Program Files/Git/mingw64/libexec/git-core"', 'ls /usr/lib/git-core', 'ls /usr/lib/git-core/', 'cat /usr/lib/git-core/git-remote-https',
+    'ls /usr/lib/GIT-CORE', 'ls C:\\Git\\mingw64\\libexec\\git', 'cd /usr/lib/git-core', 'echo "see libexec/git/"',
     // round five (lead ruling): git --exec-path in any spelling refuses the whole command unless it is the plain print; a word naming a
     // git-core or libexec/git folder whose last part holds a variable, a glob, a join or a plumbing name refuses the command; the accepted cost
     'echo "use git --exec-path to find git-remote-https"', 'cb log 1 "see git --exec-path (git-remote-https)"', 'git --exec-path; man git-remote-https', 'echo $(git --exec-path)', 'ls $(git --exec-path)', 'Get-ChildItem (git --exec-path)',
@@ -52,9 +58,9 @@ test('#5251: remote helpers and push-side plumbing are refused for every role', 
   ];
   const allowed = [
     'git fetch origin', 'git clone https://x/y.git', 'git ls-remote origin', 'git upload-pack .', 'git-upload-pack .',
-    'git svn fetch', 'git svn rebase', 'git svn clone x', 'git svn log', 'git svn info', 'git svn log --grep branch', 'git svn fetch --branches tag', 'git svn log tag', 'git --exec-path', 'GIT --exec-path', 'git -c x=y --exec-path', 'git -C . --exec-path', 'git --no-pager --exec-path', 'git --exec-path > /tmp/p', 'git --exec-path 2>&1',
+    'git svn fetch', 'git svn rebase', 'git svn clone x', 'git svn log', 'git svn info', 'git svn log --grep branch', 'git svn fetch --branches tag', 'git svn log tag', 'git --exec-path', 'GIT --exec-path', 'echo -S--exec-path', 'ls -S--exec-path-x', 'echo "the --exec-path flag"', 'cb log 1 "a --exec-path"', 'x=--exec-path; echo $x', 'git -c x=y --exec-path', 'git -C . --exec-path', 'git --no-pager --exec-path', 'git --exec-path > /tmp/p', 'git --exec-path 2>&1',
     'man git-receive-pack', 'git remote -v', 'git remote add origin u', 'git remote show origin', 'git push origin feat/x',
-    'ls /usr/lib/git-core', 'ls /usr/lib/git-core/', 'echo git-http-push', 'grep -rn git-http-push docs', 'cat notes-git-receive-pack.md', 'cb log 1 "git receive-pack is refused"',
+    'echo git-http-push', 'grep -rn git-http-push docs', 'cat notes-git-receive-pack.md', 'cb log 1 "git receive-pack is refused"',
     'git commit -m "git svn dcommit is refused"', 'git status', 'git log --oneline',
   ];
   eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow && !(READ_ONLY_ROLES.includes(role) && /^git (?:push|commit)|--exec-path (?:2>&1|> )/.test(c))).map((c) => `must allow: ${c}`)]);
