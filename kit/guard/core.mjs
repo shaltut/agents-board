@@ -5019,18 +5019,62 @@ const WHOLE = (text) => text;
 // are skipped, a quote opened inside a body is closed inside it, a body ends where its parentheses balance); each body is judged
 // again at most to 8 levels, and the text read in all is capped at 8 times the command: linear
 const SUBSTITUTION_DEPTH = 8;
-function substitutionBodies(text, ps = false) {
-  const bodies = [];
+// #4846, one reader: a here-document body is not shell text. Its lines are no quotes (an apostrophe there opens nothing), a body
+// with a quoted delimiter runs nothing, and an unquoted one runs only its own substitutions; PowerShell's @' '@ is data and
+// its @" "@ runs only its subexpressions, and a smart single quote (\u2018-\u201b) pairs like a plain one
+const SUBST_HEREDOC = /<<-?[ \t]*(?:(['"])([\w.-]{1,64})\1|([\w.-]{1,64}))/y;
+const PS_SMART = /[\u2018-\u201b]/;
+// the end of a here-document whose header is at i: [start of its body, start of its end line, end of that line], or null
+function heredocSpan(text, i, name, dash) {
+  const nl = text.indexOf('\n', i);
+  if (nl < 0) return null;
+  for (let at = nl + 1, end; at <= text.length; at = end + 1) {
+    end = text.indexOf('\n', at);
+    if (end < 0) end = text.length;
+    const line = text.slice(at, end).replace(/\r$/, '');
+    if ((dash ? line.replace(/^\t+/, '') : line) === name) return [nl + 1, at, end];
+    if (end >= text.length) return null;
+  }
+  return null;
+}
+function substitutionBodies(text, ps = false, flat = false) {
+  const bodies = [], noEnd = new Set();
   let quote = '';
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
+    if (flat) quote = '';
     if (c === (ps ? '`' : '\\') && quote !== "'") {
       i++;
       continue;
     }
     if (quote === "'") {
-      if (c === "'") quote = '';
+      if (c === "'" || (ps && PS_SMART.test(c))) quote = '';
       continue;
+    }
+    if (!flat && quote === '') {
+      if (!ps && c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') {
+        SUBST_HEREDOC.lastIndex = i;
+        const h = SUBST_HEREDOC.exec(text);
+        // (a name with no end line further on has none after a later header either: looked for once)
+        const name = h && (h[2] ?? h[3]), key = name + (h && h[0][2] === '-' ? '-' : '');
+        const span = h && !noEnd.has(key) ? heredocSpan(text, i, name, h[0][2] === '-') : null;
+        if (h && !span) noEnd.add(key);
+        if (span) {
+          if (!h[1]) bodies.push(...substitutionBodies(text.slice(span[0], span[1]), ps, true)); // an unquoted body expands
+          i = span[2];
+          continue;
+        }
+      } else if (ps && c === '@' && (text[i + 1] === "'" || text[i + 1] === '"') && /^[ \t]*\r?\n/.test(text.slice(i + 2, i + 40))) {
+        const close = text.indexOf(`\n${text[i + 1]}@`, i + 2);
+        if (close >= 0) {
+          if (text[i + 1] === '"') bodies.push(...substitutionBodies(text.slice(i + 2, close), ps, true));
+          i = close + 2;
+          continue;
+        }
+      } else if (ps && PS_SMART.test(c)) {
+        quote = "'";
+        continue;
+      }
     }
     // inside double quotes an apostrophe is a letter, in bash and in PowerShell
     if (quote === '"') {
@@ -5061,8 +5105,14 @@ function bodyEnd(text, at, ps) {
     if (heredoc !== '') {
       // skip lines to the one that is the delimiter
       const nl = text.indexOf('\n', j);
-      const line = text.slice(j, nl < 0 ? text.length : nl).replace(/^\t+/, '').replace(/\r$/, '');
+      const raw = text.slice(j, nl < 0 ? text.length : nl), line = raw.replace(/^\t+/, '').replace(/\r$/, '');
       if (line === heredoc) heredoc = '';
+      else if (line.startsWith(heredoc) && /^[ \t]*[)`]/.test(line.slice(heredoc.length))) {
+        // inside $( ) bash ends the body at EOF) too: the ) is the substitution's own
+        j += raw.length - line.length + heredoc.length - 1;
+        heredoc = '';
+        continue;
+      }
       if (nl < 0) return { end: text.length, cased: true };
       j = nl;
       continue;
@@ -5105,10 +5155,26 @@ function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0
   for (const body of substitutionBodies(outside, ps)) {
     budget.left -= body.length;
     if (budget.left < 0) return SEAT_VARS_CHANGE;
-    const why = judgeSeatVars(body, cut, typed, depth + 1, budget, ps);
+    const why = judgeSeatVars(withoutCatData(body), cut, typed, depth + 1, budget, ps);
     if (why) return why;
   }
   return null;
+}
+// #4846: cat <<'EOF' in a substitution prints its body as it stands: data (a commit message, a note), not commands
+const CAT_DATA = /^[ \t]*cat[ \t]*<<-?[ \t]*(['"])([\w.-]{1,64})\1[ \t]*\r?$/;
+function withoutCatData(body) {
+  if (!body.includes('<<')) return body;
+  const lines = body.split('\n');
+  let out = [];
+  for (let i = 0; i < lines.length; i++) {
+    out.push(lines[i]);
+    const m = CAT_DATA.exec(lines[i]);
+    if (!m) continue;
+    let j = i + 1;
+    while (j < lines.length && lines[j].replace(/\r$/, '').replace(/^\t+/, '') !== m[2]) j++;
+    if (j < lines.length) i = j - 1; // the end line stays, the body goes
+  }
+  return out.join('\n');
 }
 // a script file's text: no body is left out of the taker walk (#4949), and no text is exempt (#4758)
 const judgeScriptSeatVars = (text) => judgeSeatVars(text, WHOLE, false);

@@ -605,7 +605,8 @@ test('#4846: a bash @ before a quote, an EOF) line in a cat body, and the size o
   }
   const refused = evaluate({ tool: 'shell', command: nested, role: 'builder' }) as { allow: boolean; reason?: string };
   assert.equal(refused.allow, false);
-  assert.match(refused.reason ?? '', /split the command/);
+  // refused either by this reader's size cap or, first, by the seat-variable reader's depth limit (PR 348)
+  assert.match(refused.reason ?? '', /split the command|CB_ROLE or CB_AGENT/);
 });
 
 // #4827: a quoted word deeper than the message command is not its text: it belongs to a command in a substitution
