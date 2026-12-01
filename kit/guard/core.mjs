@@ -3255,6 +3255,8 @@ function freshLaunch(name, a, hosts, role, vars) {
   if (name === 'schtasks') return a.some((x) => /^[/-](?:create|run|change)$/i.test(x)) ? name : null;
   if (/^(?:register|start|set)-scheduled(?:task|job)$/.test(name)) return name;
   if (name === 'explorer' && a.some((x) => /\.(?:bat|cmd|ps1|exe|com|lnk|vbs|js|hta|msi|sh|py)$/i.test(unquote(x)))) return name;
+  // #5160: tmux has no --help of its own (-h on a subcommand is an option: split-window -h): only a bare -h, --help or -V reads the usage
+  if (name === 'tmux' && only(/^(?:-h|--help|-V)$/)) return null;
   if (name === 'tmux') {
     let i = 0;
     while (i < a.length && a[i].startsWith('-') && a[i] !== '-V') i += /^-[LSfcT]$/.test(a[i]) ? 2 : 1;
@@ -3267,6 +3269,15 @@ function freshLaunch(name, a, hosts, role, vars) {
     while (i < a.length && a[i].startsWith('-')) i += HERDR_OPT_ARG.has(a[i]) ? 2 : 1;
     const sub = a.slice(i).filter((x) => !x.startsWith('-')).slice(0, 2).map(unquote);
     if (role === 'lead' && LEAD_HERDR.has(sub.join(' '))) return null;
+    // #5160: --help or -h after the subcommand's own words (at most two), and nothing else, prints a manual and starts nothing:
+    // a third word is a target, any other flag may carry text
+    // a redirect (2>&1, 2>/dev/null, > file) is not a word of the command; a lone > or 2> takes the next word as its file
+    const rest = [];
+    for (let k = i; k < a.length; k++) {
+      if (/^(?:\d?>>?|&>>?)$/.test(a[k])) k++;
+      else if (!/^(?:\d?>>?|&>>?)\S/.test(a[k])) rest.push(a[k]);
+    }
+    if (rest.some((x) => /^(?:--help|-h)$/.test(x)) && rest.filter((x) => x.startsWith('-')).every((x) => /^(?:--help|-h)$/.test(x)) && rest.length - rest.filter((x) => x.startsWith('-')).length <= 2) return null;
     return sub.some((x) => HERDR_RUNS.has(x)) ? `herdr ${sub.join(' ')}` : null;
   }
   return null;
@@ -3764,6 +3775,8 @@ function binaryFile(f, fs) {
 export function scriptReader(cwd, fs) {
   return (p) => {
     let f, st;
+    // #5208: a script on a network share can stall a read for minutes: not read, so the command is refused
+    if (/^[\\/]{2}[^\\/?.]/.test(String(p)) || /^[\\/]{2}[^\\/?.]/.test(String(cwd ?? ''))) throw new Error('a script on a network path (//host or \\host) is not read by the guard: copy it into the workspace first');
     try {
       f = fs.resolve(cwd || '.', p);
       st = fs.statSync(f);
@@ -5225,11 +5238,122 @@ function scriptTextWhy(text, role, hostList, vps, protectedBranches) {
   }
   return null;
 }
+// #4923, #5061: text inside a search pattern is not a command. When the whole command is a read-only search (grep, rg,
+// findstr, Select-String, perhaps after a cd, fed by cat or ls, cut by head, tail or wc, joined by ; && || | or a new
+// line, its only redirects to /dev/null, nul, $null or 2>&1), the pattern argument is read as a bare word P by the two
+// rules that took its text for a command: the fresh-environment start (#4669) and the fence write (#4345). Anything
+// else, even one word outside the list (a substitution, a here-document, <, a file redirect, & alone, a flag that runs
+// a program such as rg --pre), is judged as written. File names are left in place. One pass over sticky tokens, no
+// token can be read two ways, so a failed read ends the pass: linear.
+const SEARCH_TOKEN = {
+  bash: /[ \t]+|(\r?\n|;|&&|\|\||\|)|((?:[12]?>[ \t]*(?:\/dev\/null|nul|\$null)|2>&1)(?=[ \t;&|\r\n]|$))|((?:[\w.\/:=,+@~*?[\]-]|\x5c[\w.*\x5c\/-]|\x27[^\x27\u2018-\u201f]*\x27|\x22(?:\x5c[^\u2018-\u201f]|[^\x22\x5c$\x60\u2018-\u201f]|\$(?![\w({[!@#*?$-]))*\x22)+)/y,
+  strict: /[ \t]+|(\r?\n|;|&&|\|\||\|)|((?:[12]?>[ \t]*(?:\/dev\/null|nul|\$null)|2>&1)(?=[ \t;&|\r\n]|$))|((?:[\w.\/:=,+@~*?[\]-]|\x5c[\w.*\x5c\/-]|\x27[^\x27\u2018-\u201f]*\x27|\x22(?:[^\x22\x5c$\x60\u2018-\u201f]|\$(?![\w({[!@#*?$-]))*\x22)+)/y,
+};
+const SEARCHER = /^(?:grep|egrep|fgrep|rg|findstr|select-string|sls)$/i;
+const SEARCH_FEED = /^(?:cat|type|get-content|gc|ls|dir|gci|get-childitem|head|tail|wc|select-object|measure-object)$/i;
+const SEARCH_BAD_FLAG = /^--(?:pre|hostname)/i; // rg --pre runs a program on each file
+// flags that take the next word as their value (a wrong guess only blanks a file name, which a read-only search never writes)
+const SEARCH_VALUE_SHORT = { grep: new Set('ABCmdDfe'.split('')), rg: new Set('ABCmgtTEjMrfed'.split('')) };
+const SEARCH_VALUE_LONG = /^--(?:after-context|before-context|context|max-count|file|include|exclude|exclude-dir|exclude-from|directories|devices|label|binary-files|glob|iglob|type|type-not|type-add|encoding|threads|max-columns|max-depth|replace|sort|sortr|ignore-file|colors?)$/i;
+const SELECT_VALUE = /^-(?:path|literalpath|include|exclude|context|encoding|culture)$/i;
+const SELECT_SWITCH = /^-(?:casesensitive|simplematch|list|quiet|notmatch|allmatches|raw|nomatches)$/i;
+function searchSpans(words) {
+  const name = words[0].text.toLowerCase(), spans = [];
+  // a quote or backslash in a word that is a flag once unquoted (rg --p""re, -\-pre): judged as written
+  if (words.some((w) => /["'\\]/.test(w.text) && w.text.replace(/["'\\]/g, '').startsWith('-'))) return null;
+  let have = false;
+  const take = (w, from = 0) => { if (!have) { spans.push([w.start + from, w.end]); have = true; } };
+  if (name === 'findstr') {
+    for (const w of words.slice(1)) {
+      if (/^\/c:/i.test(w.text)) take(w, 3);
+      else if (/^\/g:/i.test(w.text)) have = true;
+      else if (!/^\/[a-z]/i.test(w.text)) take(w);
+    }
+    return spans;
+  }
+  if (name === 'select-string' || name === 'sls') {
+    let after = false;
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (!after && /^-pattern$/i.test(w.text) && words[i + 1]) { take(words[++i]); continue; }
+      const attached = /^-pattern:/i.exec(w.text);
+      if (!after && attached) { take(w, attached[0].length); continue; }
+      if (w.text.startsWith('-') && w.text.length > 1 && !after) {
+        if (SELECT_VALUE.test(w.text)) i++;
+        else if (!SELECT_SWITCH.test(w.text)) return null; // a parameter this does not know: judged as written
+        continue;
+      }
+      take(w);
+    }
+    return spans;
+  }
+  const valued = SEARCH_VALUE_SHORT[name === 'rg' ? 'rg' : 'grep'];
+  let after = false;
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i], t = w.text;
+    if (after || !/^-./.test(t)) { take(w); continue; }
+    if (t === '--') { after = true; continue; }
+    if (SEARCH_BAD_FLAG.test(t)) return null;
+    if (t.startsWith('--')) {
+      const eq = t.indexOf('=');
+      const long = eq < 0 ? t : t.slice(0, eq);
+      if (/^--(?:regexp|file)$/i.test(long)) {
+        if (/^--regexp$/i.test(long)) { if (eq >= 0) take(w, eq + 1); else if (words[i + 1]) take(words[++i]); }
+        else { have = true; if (eq < 0) i++; }
+      } else if (eq < 0 && SEARCH_VALUE_LONG.test(long)) i++;
+      continue;
+    }
+    for (let k = 1; k < t.length; k++) {
+      if (!valued.has(t[k])) continue;
+      const attached = k + 1 < t.length;
+      if (t[k] === 'e') { if (attached) take(w, k + 1); else if (words[i + 1]) take(words[++i]); }
+      else if (t[k] === 'f') { have = true; if (!attached) i++; }
+      else if (!attached) i++;
+      break;
+    }
+  }
+  return spans;
+}
+export function sparePatterns(command, shell) {
+  if (command.length > 1024 * 1024) return command;
+  const token = SEARCH_TOKEN[shell === 'bash' ? 'bash' : 'strict'];
+  const segments = [];
+  let words = [], pos = 0;
+  while (pos < command.length) {
+    token.lastIndex = pos;
+    const m = token.exec(command);
+    if (!m) return command;
+    const [text, sep, redirect, word] = m;
+    if (sep !== undefined) { segments.push(words); words = []; }
+    else if (word !== undefined) words.push({ text, start: pos, end: pos + text.length });
+    else if (redirect === undefined && !/^[ \t]+$/.test(text)) return command;
+    pos += text.length;
+  }
+  segments.push(words);
+  const spans = [];
+  let searches = 0;
+  for (const seg of segments) {
+    if (!seg.length) continue; // an empty piece (a trailing ; or a blank line)
+    const head = seg[0].text;
+    if (head === 'cd' && seg.length === 2) continue;
+    if (SEARCH_FEED.test(head)) continue;
+    if (!SEARCHER.test(head)) return command;
+    const found = searchSpans(seg);
+    if (!found) return command;
+    spans.push(...found);
+    searches++;
+  }
+  if (!searches || !spans.length) return command;
+  let out = '', at = 0;
+  for (const [a, b] of spans) { out += command.slice(at, a) + 'P'; at = b; }
+  return out + command.slice(at);
+}
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, protectedBranches = [] } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
-  const seatVars = seatVarChange(String(command ?? '')) ?? freshEnv(String(command ?? ''), hostList, role, deployHost);
+  const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
+  const seatVars = seatVarChange(String(command ?? '')) ?? freshEnv(spared, hostList, role, deployHost);
   if (seatVars) return seatVars;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
@@ -5262,7 +5386,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (secret) return secret;
   const above = rawAndJoined((c) => aboveRead(c, cwd, shell))(String(command ?? '')); // #5012
   if (above) return above;
-  const fence = fenceWrite(String(command ?? ''));
+  const fence = fenceWrite(spared);
   if (fence) return fence;
   const gitConfig = gitConfigFileWrite(String(command ?? '')); // #4661 S1
   if (gitConfig) return gitConfig;
@@ -6497,7 +6621,7 @@ export function evaluate(req) {
         if (inner.length > MAX_SPLIT_STRINGS) return block('input', TOO_MANY_STRINGS);
         // #4777: and each again without the comments that hold a quote. #5114: and with split command words read bare
         for (const text of [...new Set([written, shown, bareCommands(shown), ...inner])].flatMap(withUncommented)) {
-          const danger = check(text);
+          const danger = check(sparePatterns(text, shell)); // #4923
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
@@ -6547,4 +6671,48 @@ export function evaluate(req) {
   } catch (e) {
     return block('input', `guard error (${String(e?.message ?? e).slice(0, 200)})`);
   }
+}
+
+// #5208: a shim must answer inside its hook's timeout and without dying. An out-of-memory abort (exit 134) or a hook
+// timeout prints nothing, and the agent runs the command as if the hook had not existed, so a shim never judges in its
+// own process: it runs the judgement in a child process (the shim file itself, started with --cb-guard-child, the hook
+// input on stdin, its answer as JSON on stdout) and blocks on any non-zero exit, signal, unreadable answer, or a child
+// still running at the bound, which it kills. A process, not a thread: a worker's heap limits miss some growth (a Map, a
+// Set, one huge split) and abort the whole process. The child gets this process's real environment (a copy made here
+// would be case-sensitive on Windows: cb_role is CB_ROLE there). `file` is the shim's path; makeBlock(reason) shapes the
+// block in the shim's own CLI format. CB_GUARD_BOUND_MS may only make the bound shorter.
+const GUARD_BOUND_MS = 8000;
+export async function runGuarded(file, raw, makeBlock, env = process.env) {
+  const { spawn } = await import('node:child_process');
+  const asked = Number(env.CB_GUARD_BOUND_MS);
+  const bound = Number.isFinite(asked) && asked > 0 ? Math.min(asked, GUARD_BOUND_MS) : GUARD_BOUND_MS;
+  return new Promise((done) => {
+    let child = null, over = false, timer = null, out = '';
+    const finish = (answer) => {
+      if (over) return;
+      over = true;
+      clearTimeout(timer);
+      try { child?.kill('SIGKILL'); } catch { /* already gone */ }
+      done(answer);
+    };
+    const fail = (why) => finish(makeBlock(`Blocked: guard ${why}`));
+    timer = setTimeout(() => fail(`did not answer within ${bound} ms, so the command is refused (a hook that overruns would be skipped)`), bound);
+    try {
+      child = spawn(process.execPath, ['--max-old-space-size=512', file, '--cb-guard-child'], { env: process.env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (d) => { out += d; if (out.length > 1_000_000) fail('gave an answer too long to be one'); });
+      child.stdin.on('error', () => {}); // a child that died first: its exit says so
+      child.on('error', (e) => fail(`could not start its judge (${String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)})`));
+      child.on('close', (code, signal) => {
+        if (code !== 0) return fail(code === null ? `judge was stopped by ${signal}` : `judge stopped with exit ${code} (out of memory or a crash)`);
+        let m;
+        try { m = JSON.parse(out); } catch { return fail('gave an unreadable answer'); }
+        if (m === null || typeof m !== 'object' || Array.isArray(m)) return fail('gave an unreadable answer');
+        finish(m);
+      });
+      child.stdin.end(raw);
+    } catch (e) {
+      fail(`could not start its judge (${String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)})`);
+    }
+  });
 }

@@ -6,7 +6,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check, evaluate, foldUp, protectedPush, READ_ONLY_ROLES, ROLES, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
+import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
 import { parseClaudeInput, runClaudeShim } from '../kit/guard/shim-claude.mjs';
 import { runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { runOpencodeShim } from '../kit/guard/shim-opencode.mjs';
@@ -25,8 +25,12 @@ function cleanEnv(extra: Record<string, string> = {}) {
   return { ...env, ...extra };
 }
 type Out = { decision?: string; reason?: string };
-// One real hook run: exit 0 and JSON on stdout (an empty stdout would be an allow, so JSON.parse failing fails the test)
-function runHook(input: string, env: Record<string, string> = {}, file = SHIM): Out {
+// One hook run. The bulk of the rows call runClaudeShim in this process: a real run now starts a judge child process
+// (#5208, core.runGuarded), and thousands of those do not fit the runner's deadline. A copied or other file, and real: true,
+// run for real: exit 0 and JSON on stdout (an empty stdout would be an allow, so JSON.parse failing fails the test).
+// The real shim, its bound and its crash rows are pinned in test/guard-shim-limits.test.ts for all five shims.
+function runHook(input: string, env: Record<string, string> = {}, file = SHIM, real = false): Out {
+  if (file === SHIM && !real) return JSON.parse(JSON.stringify(runClaudeShim(input, cleanEnv(env) as NodeJS.ProcessEnv)));
   const r = spawnSync(process.execPath, [file], { input, encoding: 'utf8', env: cleanEnv(env) });
   assert.equal(r.status, 0, `exit ${r.status}: ${r.stderr}`);
   return JSON.parse(r.stdout);
@@ -34,6 +38,13 @@ function runHook(input: string, env: Record<string, string> = {}, file = SHIM): 
 const shell = (command: string, env: Record<string, string> = {}, tool_name: string | undefined = 'Bash') =>
   runHook(JSON.stringify(tool_name === undefined ? { tool_input: { command } } : { tool_name, tool_input: { command } }), env);
 const sha = (f: string) => createHash('sha256').update(readFileSync(f)).digest('hex');
+
+test('one real process run of the Claude shim answers as the in-process run does (#5208)', () => {
+  for (const [input, env] of [['{"tool_input":{"command":"ls"}}', {}], ['{"tool_input":{"command":"git reset --hard"}}', {}],
+    ['{"tool_name":"Bash","tool_input":{"command":"gh pr merge 1"}}', { CB_ROLE: 'builder' }], ['not json', {}]] as const) {
+    assert.deepEqual(runHook(input, { ...env }, SHIM, true), runHook(input, { ...env }), input);
+  }
+});
 
 test('omitted tool_name with string command parses as shell; present empty/unknown tool_name fails closed', () => {
   assert.deepEqual(runHook('{"tool_input":{"command":"ls"}}'), {});
@@ -758,6 +769,18 @@ test('#4669 I2: herdr --machine <m> / -m <m> before a pane run or send-keys is s
   for (const c of ['herdr --machine macbook agent list', 'herdr -m macbook pane read w1:p1 --lines 20', 'herdr --machine macbook machine status']) {
     assert.deepEqual(evaluate({ tool: 'shell', command: c, role: 'builder' }), { allow: true }, c);
   }
+});
+
+// #5160: a --help or -h read of a pane command's manual starts nothing; a target, text or any other flag keeps it refused
+test('#5160: herdr and tmux manual reads are allowed; the same commands with a target or text are still refused', () => {
+  const reads = ['herdr agent prompt --help', 'herdr agent prompt -h', 'herdr pane run --help', 'herdr agent start --help', 'herdr pane send-keys -h',
+    'herdr agent prompt --help 2>&1 | head -20', 'herdr pane split --help 2>&1 | Select-Object -First 25', 'herdr agent prompt --help 2>/dev/null', 'herdr agent prompt --help 2> /dev/null', 'herdr agent start -h 2>$null',
+    'herdr --machine macbook agent prompt --help', 'herdr agent prompt --help; herdr --skill', 'herdr --help', 'tmux -h', 'tmux --help', 'tmux -V', 'screen -h', 'screen --help'];
+  const refused = ['herdr agent prompt w1:p2 --help', 'herdr agent prompt --help w1:p2 hi', 'herdr pane run --help "codex exec x"', 'herdr pane run -h w1 x',
+    'herdr agent prompt --help --text hi', 'herdr agent prompt --help=x', 'herdr agent prompt --help -- w1 x', 'herdr agent prompt --help; herdr agent prompt w1 hi',
+    'herdr agent prompt', 'herdr agent prompt w1:p2 --help 2>&1', 'herdr agent prompt --help w1 2>&1', 'herdr agent prompt --help > out.txt hi', 'herdr agent prompt --help 2>&1 hi', 'tmux split-window -h', 'tmux new-session -h', 'tmux new -d --help codex', 'tmux -h new -d codex', 'tmux send-keys -h x', 'screen -h -dm codex'];
+  for (const c of reads) assert.deepEqual(evaluate({ tool: 'shell', command: c, role: 'builder' }), { allow: true }, c);
+  for (const c of refused) assert.equal(evaluate({ tool: 'shell', command: c, role: 'builder' }).kind, 'role', c);
 });
 
 // N1 / #4707 R2-1: a lead seat keeps herdr agent prompt, herdr pane send-keys and a resolved variable naming the deploy VPS
@@ -3847,6 +3870,85 @@ test('#4921: many reads cut at the cap, with a held name, are read in linear tim
   const calls = call.repeat(Math.ceil(800000 / call.length));
   for (const [name, command] of [['python list', `python3 -c 'k=".env"; x=[${calls}]'`], ['python 200 KB', `python3 -c 'k=".env"; x=[${calls.slice(0, 200000)}]'`]]) {
     withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
+// #4923, #5061: text inside a search pattern is not a command; the same names run, written to or piped stay refused
+const search = (command: string, shell: 'bash' | 'powershell' = 'bash') => evaluate({ tool: 'shell', command, role: 'builder', shell });
+test('#4923, #5061: a read-only search whose pattern names a process start or a fence file is allowed', () => {
+  const rows = [
+    // #5061, as the card has it
+    String.raw`cd /c/w/t5012 && grep -n "matcher\|'Grep'\|\"Grep\"\|Grep|" kit/guard/install.mjs kit/guard/shim-claude.mjs hooks/*.json 2>/dev/null | head -30; grep -n "Grep\|Read(" kit/permissions/builder.json | head -40`,
+    'grep -n "node kit/guard/install.mjs" docs/ops/maintain.md',
+    'grep -rn ".claude/settings.json" cli | head',
+    'rg -n "install.mjs|opencode.json" kit hooks',
+    // #4923: process-listing and process-start names in the pattern
+    'grep -n "wmic process call create" cli/update-install.ts',
+    'grep -rnE "Get-CimInstance|Win32_Process|Create|tasklist" cli/update-install.ts',
+    "grep -nE 'Win32_Process.*Create' cli/update-install.ts | head -5",
+    'grep -e "wmic process call create" -n cli/update-install.ts',
+    'grep -A 3 "wmic process call create" cli/update-install.ts',
+    String.raw`findstr /n /c:"wmic process call create" cli\update-install.ts`,
+    "Select-String -Pattern 'wmic process call create' -Path cli/update-install.ts",
+    'cat cli/update-install.ts | grep "schtasks /create" | wc -l',
+  ];
+  for (const command of rows) {
+    const shell = /^(?:findstr|Select-String)/.test(command) ? 'powershell' : 'bash';
+    assert.equal(search(command, shell).allow, true, command.slice(0, 90));
+  }
+  // the dangerous-command rule too (30 Nov, Codex in PowerShell: shutdown only in a pattern)
+  for (const shell of ['powershell', 'bash'] as const) {
+    assert.equal(search("rg --files test | rg '(receipt|drain|restart|shutdown)'; Get-Content test/a.ts, test/b.ts | Select-Object -First 40", shell).allow, true, shell);
+    assert.equal(search('grep -rn "rm -rf /|Stop-Computer" docs', shell).allow, true, shell);
+  }
+});
+
+test('#4923, #5061: the same names run, written to or piped into a shell are still refused', () => {
+  const rows = [
+    'grep x f; wmic process call create calc',
+    'wmic process call create calc',
+    'grep -n "wmic process call create" f $(wmic process call create calc)',
+    'grep "$(wmic process call create calc)" f',
+    'grep "`wmic process call create calc`" f',
+    'grep -n "wmic process call create" cli/update-install.ts > .claude/settings.json',
+    'grep -rn x cli | tee .claude/settings.json',
+    'grep -rn x cli >> opencode.json',
+    'grep -rn "wmic process call create" cli | sh',
+    'grep -rn "wmic process call create" cli | bash -c "wmic process call create calc"',
+    'grep x f; node kit/guard/install.mjs',
+    'grep x f && cp a .claude/settings.json',
+    'grep "install.mjs" f & node kit/guard/install.mjs',
+    'rg --pre "wmic process call create calc" x f',
+    'grep -n "wmic process call create" f <<< "wmic process call create"',
+    'grep -n x f | xargs -I{} wmic process call create {}',
+    'find . -exec grep "x" {} ; -exec wmic process call create calc ;',
+    'sort -o .claude/settings.json f; grep "install.mjs" f',
+    'grep -rn x f; shutdown -h now',
+    'rg "restart" f | Select-Object -First 3; Restart-Computer',
+    'grep "a” ; wmic process call create calc ; rg “b" f',
+  ];
+  for (const command of rows) assert.equal(search(command).allow, false, command.slice(0, 90));
+  // PR 344 review: PowerShell has no backslash escape in a string; a quote or backslash in a flag; a redirect ends at a blank
+  assert.equal(search(String.raw`sls "\$(Remove-Item .claude/settings.json)" f.txt`, 'powershell').allow, false, 'powershell backslash in a string');
+  for (const c of ['rg --p""re rm x .claude/settings.json', String.raw`rg -\-pre rm x .claude/settings.json`, 'rg -"-pre" rm x .claude/settings.json', 'rg --"pre" rm x .claude/settings.json', String.raw`rg --pr\e rm x .claude/settings.json`]) {
+    assert.equal(search(c, 'powershell').allow, false, 'powershell ' + c);
+    assert.equal(search(c).allow, false, c);
+  }
+  assert.equal(search(String.raw`grep >$null\.claude/settings.json -h "" evil.json`).allow, false, 'redirect target');
+  // PowerShell does not take a backslash before a quote as part of the string, so the text after it is a command
+  assert.equal(search(String.raw`grep "a\" ; wmic process call create calc ; "`, 'powershell').allow, false, 'powershell quote');
+});
+
+test('#4923, #5061: long runs of search words, quotes and separators are read in linear time', () => {
+  // the reading itself at 800 KB; the whole verdict at 200 KB, where the rules after it (as slow on main) fit the budget
+  const budget = machineBudget();
+  const kb = (s: string, n = 800000) => s.repeat(Math.ceil(n / s.length));
+  for (const [name, command] of [['flags', 'grep ' + kb('-n ')], ['patterns', 'grep ' + kb('"a" ')], ['pipes', kb('grep x f | ') + 'wc'],
+    ['segments', kb('grep x f; ')], ['open quote', 'grep "' + kb('a')], ['open single quote', "grep '" + kb('a ')], ['escapes', 'grep "' + kb('\\a')],
+    ['redirects', kb('grep x f 2>/dev/null; ')], ['values', 'grep ' + kb('-A 3 ')], ['dollars', 'grep "' + kb('$ ') + '"'], ['moves', kb('cd a; ') + 'grep x f']] as const) {
+    withinBudget(`${name}, read`, (again) => sparePatterns(command + ' '.repeat(again), 'bash'), budget);
+    const small = command.slice(0, 200000);
+    withinBudget(`${name}, judged`, (again) => evaluate({ tool: 'shell', command: small + ' '.repeat(again), role: 'builder', shell: 'bash' }), budget);
   }
 });
 
