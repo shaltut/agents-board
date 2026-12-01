@@ -4116,11 +4116,30 @@ test('#5046: the words after a --% token are judged as the program receives them
   const refused = [
     `cb squad '--%' 'trust demo'`, `cb squad "--%" "trust demo"`, `cb squad --% 'trust demo'`, `cb squad '--%' 'trust' demo`, `cb squad '--%' trust 'demo'`,
     `git '--%' 'push origin main'`, `git "--%" "push -f origin feat/x"`, `echo hi; cb squad '--%' 'trust demo'`, `cb squad '--%' 'trust demo' | cat`,
-    // glued, built and held tokens
-    `cb squad '--%'trust demo`, `cb squad "--%"trust 'demo'`, `git '--%'push 'origin main'`, `cb squad ('-'+'-%') 'trust demo'`, `cb squad "--$('%')" 'trust demo'`,
-    `cb squad ([string]'--%') 'trust demo'`, `$x='--%'\ncb squad $x 'trust demo'`, `$x = "--%"; cb squad $x 'trust demo'`,
+    // glued tokens
+    `cb squad '--%'trust demo`, `cb squad "--%"trust 'demo'`, `git '--%'push 'origin main'`,
   ];
   for (const command of refused) for (const shell of [undefined, 'powershell']) assert.equal(ev(command, 'builder', shell).allow, false, `must refuse: ${command} (${shell})`);
+  // a built or held token: only PowerShell makes a value of it, and no part of it need be written (no % anywhere)
+  const built = [
+    `cb squad ('-'+'-%') 'trust demo'`, `cb squad "--$('%')" 'trust demo'`, `cb squad ([string]'--%') 'trust demo'`, `$x='--%'\ncb squad $x 'trust demo'`,
+    `$x = "--%"; cb squad $x 'trust demo'`, `$x = '--' + [char]37; cb squad $x 'trust demo'`, `cb squad ('--' + [char]37) 'trust demo'`,
+    `cb squad ('--' + [char]0x25) 'trust demo'`, `cb squad "--$([char]37)" 'trust demo'`, `$x = [Text.Encoding]::ASCII.GetString((45,45,37)); cb squad $x 'trust demo'`,
+    'cb squad "--`u{25}" \'trust demo\'', `$a = '--' + [char]37; cb squad @a 'trust demo'`, `cb squad @'\n--%\n'@ 'trust demo'`, `$r = cb squad $x 'trust demo'`,
+    `if ($true) { cb squad $x 'trust demo' }`, `cb squad $(Get-Token) 'trust demo'`, `cb squad $x 2>&1 'trust demo'`, `cb squad @('--' + [char]37) 'trust demo'`,
+    'cb squad `\n$x \'trust demo\'', 'cb squad `\r\n"--$([char]37)" \'trust demo\'',
+  ];
+  for (const command of built) assert.equal(ev(command, 'builder', 'powershell').allow, false, `must refuse: ${command} (powershell)`);
+  // the token's effect ends with its statement, a here-string stays whole, and a block starts a statement of its own
+  const separate = [
+    `git log -1 --format=%H "$f" && cb log 1 "git push origin main is refused"`, `git log -1 "$f"; cb log 1 "git push origin main is refused"`,
+    `ls | % { $a = $_.Name; $b = 1; "$a $b" }`, `ls | % { $a = $_.Name; cb log 1 "git reset --hard is blocked" }`, `ls | %{ $_.Name; cb log 1 'git push origin main is refused' }`,
+    '$f = \'p.mjs\'; Set-Content $f @\'\nconst odd = n % 2;\nconst s = `${a} ${b}`;\nlog(`${s}`);\n\'@',
+    '$f = \'p.mjs\'; Set-Content $f @\'\nconst odd = n % 2;\nconsole.log(`${x} done`, \'git push origin main\');\n\'@',
+    '$f = \'p.mjs\'; Set-Content $f @\'\nconst odd = n % 2;\n  `${user}`.trim()\n\'@',
+    `Write-Output $x | Out-String; cb log 1 'git reset --hard is blocked'`,
+  ];
+  for (const command of separate) assert.equal(ev(command, 'builder', 'powershell').allow, true, `must allow: ${command} (powershell)`);
   // ordinary uses of the token stay allowed, and a token inside a quoted string is text (and bash has no such token)
   const allowed = [`icacls x --% /grant 'u:(F)'`, `cmd --% /c dir "a b"`, `cb log 1 'the --% token is text'`, `echo '--%'`, `cb squad up --% x`, `cb tell lead 'use --% here'`,
     `cb tell lead "fixed: cb squad '--%' 'trust demo' is refused"`, `gh pr comment 385 --body "the --% token: 'git push origin main' now refuses"`,
@@ -4136,5 +4155,8 @@ test('#5046: long runs of --% tokens, quotes and lines are read in linear time',
   for (const [name, command] of [['tokens', kb(`cb '--%' 'a b' `)], ['lines', kb(`cb --% 'a b'\n`)], ['quotes', `cb --% ${kb("'a' ")}`], ['bare', kb('--% ')], ['near', kb('x--% --%y ')],
     ['message', `cb tell lead "${kb("a '--%' b ")}"`], ['messages', kb(`cb tell lead "a '--%' b"; `)], ['variables', kb('cb $x $y ')]]) {
     withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+  for (const [name, command] of [['ps variables', kb('cb $x $y ')], ['ps statements', kb("cb $x 'a b'; ")], ['ps open parens', `cb ${kb('$( ')}`], ['ps open here-strings', kb(`cb @'\n`)], ['ps braces', kb('cb ${ ')]]) {
+    withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', shell: 'powershell' }), budget);
   }
 });
