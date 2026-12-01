@@ -3896,6 +3896,8 @@ function binaryFile(f, fs) {
 export function scriptReader(cwd, fs) {
   return (p) => {
     let f, st;
+    // #5208: a script on a network share can stall a read for minutes: not read, so the command is refused
+    if (/^[\\/]{2}[^\\/?.]/.test(String(p)) || /^[\\/]{2}[^\\/?.]/.test(String(cwd ?? ''))) throw new Error('a script on a network path (//host or \\host) is not read by the guard: copy it into the workspace first');
     try {
       f = fs.resolve(cwd || '.', p);
       st = fs.statSync(f);
@@ -6584,4 +6586,48 @@ export function evaluate(req) {
   } catch (e) {
     return block('input', `guard error (${String(e?.message ?? e).slice(0, 200)})`);
   }
+}
+
+// #5208: a shim must answer inside its hook's timeout and without dying. An out-of-memory abort (exit 134) or a hook
+// timeout prints nothing, and the agent runs the command as if the hook had not existed, so a shim never judges in its
+// own process: it runs the judgement in a child process (the shim file itself, started with --cb-guard-child, the hook
+// input on stdin, its answer as JSON on stdout) and blocks on any non-zero exit, signal, unreadable answer, or a child
+// still running at the bound, which it kills. A process, not a thread: a worker's heap limits miss some growth (a Map, a
+// Set, one huge split) and abort the whole process. The child gets this process's real environment (a copy made here
+// would be case-sensitive on Windows: cb_role is CB_ROLE there). `file` is the shim's path; makeBlock(reason) shapes the
+// block in the shim's own CLI format. CB_GUARD_BOUND_MS may only make the bound shorter.
+const GUARD_BOUND_MS = 8000;
+export async function runGuarded(file, raw, makeBlock, env = process.env) {
+  const { spawn } = await import('node:child_process');
+  const asked = Number(env.CB_GUARD_BOUND_MS);
+  const bound = Number.isFinite(asked) && asked > 0 ? Math.min(asked, GUARD_BOUND_MS) : GUARD_BOUND_MS;
+  return new Promise((done) => {
+    let child = null, over = false, timer = null, out = '';
+    const finish = (answer) => {
+      if (over) return;
+      over = true;
+      clearTimeout(timer);
+      try { child?.kill('SIGKILL'); } catch { /* already gone */ }
+      done(answer);
+    };
+    const fail = (why) => finish(makeBlock(`Blocked: guard ${why}`));
+    timer = setTimeout(() => fail(`did not answer within ${bound} ms, so the command is refused (a hook that overruns would be skipped)`), bound);
+    try {
+      child = spawn(process.execPath, ['--max-old-space-size=512', file, '--cb-guard-child'], { env: process.env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (d) => { out += d; if (out.length > 1_000_000) fail('gave an answer too long to be one'); });
+      child.stdin.on('error', () => {}); // a child that died first: its exit says so
+      child.on('error', (e) => fail(`could not start its judge (${String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)})`));
+      child.on('close', (code, signal) => {
+        if (code !== 0) return fail(code === null ? `judge was stopped by ${signal}` : `judge stopped with exit ${code} (out of memory or a crash)`);
+        let m;
+        try { m = JSON.parse(out); } catch { return fail('gave an unreadable answer'); }
+        if (m === null || typeof m !== 'object' || Array.isArray(m)) return fail('gave an unreadable answer');
+        finish(m);
+      });
+      child.stdin.end(raw);
+    } catch (e) {
+      fail(`could not start its judge (${String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)})`);
+    }
+  });
 }

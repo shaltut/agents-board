@@ -9,7 +9,7 @@
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { hostname, networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 let core = null;
 let loadErr = null;
@@ -108,12 +108,17 @@ function isMain() {
   }
 }
 
-if (isMain()) {
+// #5208: the hook run judges in a child process (core.runGuarded), so an abort or an overrun is a block, never a skipped hook.
+// The child is this file with --cb-guard-child: it answers on stdout. An older core.mjs has no runGuarded: judge here, as before.
+if (process.argv.includes('--cb-guard-child')) {
+  process.stdout.write(JSON.stringify(runOpencodeShim(readFileSync(0, 'utf8'), process.env)));
+} else if (isMain()) {
   let out;
   try {
-    out = runOpencodeShim(readFileSync(0, 'utf8'), process.env);
+    const raw = readFileSync(0, 'utf8');
+    out = typeof core?.runGuarded === 'function' ? await core.runGuarded(fileURLToPath(import.meta.url), raw, block) : runOpencodeShim(raw, process.env);
   } catch (e) {
     out = block(`Blocked: guard could not read hook input (${detail(e)})`);
   }
-  process.stdout.write(JSON.stringify(out));
+  process.stdout.write(JSON.stringify(out), () => process.exit(0));
 }
