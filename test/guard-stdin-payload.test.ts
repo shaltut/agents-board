@@ -140,3 +140,20 @@ test('a redirect before the path of source or . is skipped', () => {
   refused(["echo 'gh pr merge 5' | source 0<&0 /dev/stdin", "echo 'gh pr merge 5' | source 2>/dev/null /dev/stdin", "echo 'gh pr merge 5' | . 2>/dev/null /dev/stdin", "echo 'gh pr merge 5' | source 2> /dev/null /dev/stdin"], 'builder', /./);
   passes(['echo ls | source 2>/dev/null ./env.sh']);
 });
+
+// PR 364 round four: a repeated line is judged once only when the lines are independent of each other
+test('a long payload whose lines are joined by a pipe, a continuation, && or || or an open quote is judged whole', () => {
+  const merge = "echo 'gh pr merge 5'";
+  const shapes = (n: number) => {
+    const pad = 'true\n'.repeat(n);
+    return [`${pad}${merge} |\ncat\n${pad}${merge} |\nbash`, `${pad}${merge} ${BSL}\n| bash\n${pad}`];
+  };
+  for (const n of [3, 6000]) {
+    for (const payload of shapes(n)) {
+      // as the text of a here-string (double quotes keep its line ends) and as the lines of one printf
+      const asHere = `bash <<< "${payload.replaceAll(BSL, BSL + BSL).replaceAll('"', BSL + '"')}"`;
+      const asPrintf = `printf '%s\\n' ${payload.split('\n').map((l) => `"${l.replaceAll(BSL, BSL + BSL).replaceAll('"', BSL + '"')}"`).join(' ')} | bash`;
+      refused([asHere, asPrintf], 'builder', /./);
+    }
+  }
+});
