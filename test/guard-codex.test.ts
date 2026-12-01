@@ -697,7 +697,13 @@ PS_VALUES.push(
   "$n = $a + 1", "$p = 'a' + $b", '$s = "x" -f $y', "$x = $y.Trim()", "$f = 'a'; Get-Content ($f) | Select-Object -First 2",
   "[IO.File]::WriteAllText($f, $t)", "$t = [IO.File]::ReadAllText($f).Replace($a, $b)", "git commit -F ($f)", "gh pr create --body-file ($b)",
 );
+PS_VALUES.push(
+  // a message that holds the shape of a call operator on a bracket is only text (a lead's FAIL note)
+  'cb log 12 "x; & (y) $HOME"', "cb tell W1 'a; . ($x) b'",
+);
 PS_PROGRAMS.push(
+  // round two: a bracketed value that a later stage runs, and a pipe into the call operator on any name
+  "$x='python'; @($x) | iex", "$x='python'; @($x) | python", "$x | & 'iex'", '$x | & (gcm iex)', "$x | & ('i'+'ex')", "$x='a'; Join-Path ($x) 'b' | iex",
   // a value only when nothing later runs it
   "$x = 'python'; $x | iex", "$x | Invoke-Expression", "$x | iex | Out-Null", "$x | pwsh -c -", "$x | python", "$x | node", "$x | & $y", "$x | foo | iex",
   // the = of a chain runs the rest
@@ -723,7 +729,8 @@ test('#5010: a PowerShell variable used as a value is no program; one in command
 });
 
 test('#5010: long runs of assignments and variables are judged quickly', () => {
-  for (const long of ["$f = 'a'; ".repeat(60000), '$x = ' + '$y.Trim(); '.repeat(60000), "$f = 'a'; Get-Content (" + '$f, '.repeat(150000) + ')',
+  for (const long of ["$x = 'a'; " + 'Join-Path ($x) '.repeat(6000), "$x = 'a'; " + '[IO.File]::ReadAllText($x); '.repeat(4000), "$x = 'a'; " + '@($x) | foo; '.repeat(6000),
+    "$f = 'a'; ".repeat(60000), '$x = ' + '$y.Trim(); '.repeat(60000), "$f = 'a'; Get-Content (" + '$f, '.repeat(150000) + ')',
     '$x | '.repeat(100000) + 'foo']) {
     const t0 = Date.now();
     winSeat(long);

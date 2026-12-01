@@ -5878,6 +5878,8 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
     else if (w0 === 'done' && stack.length) { const j = stack.pop(); loopFed[j] = redir[k] || piped[j]; }
   }
   const powershell = depth === 0 && vars.powershell, opened = powershell ? text.search(OPENER) : -1;
+  // #5010: what the PowerShell value rules work out once per segment, so a long command is read once
+  const psm = powershell ? { later: new Int8Array(n).fill(-1), call: new Int8Array(n).fill(-1), blank: undefined } : null;
   const loops = [];
   let feeding = 0, pass = null;
   for (let k = 0; k < n; k++) {
@@ -5916,12 +5918,12 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
           const isOp = (x) => /^(?:[-+*/%]|-(?:f|join|split|replace|creplace|and|or|xor|band|bor|shl|shr|as|is))$/i.test(x);
           if (raw0 === undefined || (isValue(raw0) && as.rest.slice(1).every((x) => isValue(x) || isOp(x)))) continue;
           word = unquote(raw0); name = cmdName(raw0); asArgs = as.rest.slice(1); args = dropRedirects(as.rest.slice(1).map(unquote));
-        } else if (PS_VARWORD.test(word) && psValueUse(p, at.i, pieces, k, segs, text, joined, n)) continue;
+        } else if (PS_VARWORD.test(word) && psValueUse(p, at.i, pieces, k, segs, text, joined, n, psm)) continue;
         // iex $x, Start-Process $x, ii $x, & (gcm $x), iex @x: what runs is the variable's value, which the guard cannot read.
         // Only the program is judged: Start-Process explorer.exe "$HOME/x" runs explorer.exe
         const program = PS_RUNNERS.has(name) ? runnerProgram(dropRedirects(asArgs ?? p.raw.slice(at.i + 1))) : undefined;
         if (filledProgram(program)) return `a command named by a variable (${program.slice(0, 40)}), which the guard cannot read: name the program`;
-        if (PS_CALL_BRACKET.test(text.slice(k ? segs[k - 1].start : 0, segs[k].end)) && /[$@]/.test(segs[k].s)) return 'a command named by a variable (a call operator on a bracket that holds one), which the guard cannot read: name the program';
+        if (psCallBracket(psm, k, segs, text)) return 'a command named by a variable (a call operator on a bracket that holds one), which the guard cannot read: name the program';
       }
       if (/[$`]/.test(word)) {
         // B1: $X read through a literal assignment in the command; any other variable or expansion is unreadable
@@ -5944,28 +5946,58 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
 
 // #5010: is this $variable word (the piece's command word) used as a value? As a pipeline's whole first stage (the next
 // segment follows a |), or as a bracketed argument ($f), ($f, 'x') that no & call operator, . or runner/interpreter takes
-function psValueUse(p, i, pieces, k, segs, text, joined, n) {
-  const before = text.slice(0, segs[k].start);
-  if (/&[ \t\r\n]*$/.test(before)) return false;
+// a pipe, or a pipe and the call operator, between two segments
+const PS_PIPE_GAP = /^[ \t\r\n]*\|[ \t]*(?:&[ \t]*)?$/;
+const psRunnerWord = (x) => { const c = cmdName(x); return PS_RUNNERS.has(c) || RUNS_INPUT.has(c) || PYTHON.test(c) || x === '&' || x === '.'; };
+// does a later stage of the pipeline that segment k is in run what it is given? The call operator after a pipe counts,
+// whatever it names ($x | & 'iex', & (gcm iex), & ('i'+'ex')). Once per segment: walks forward to a known one, then back
+function psLater(m, pieces, segs, text, joined, n, k) {
+  // (after a pipe the call operator splits the text: a blank segment, then & before the name)
+  const linked = (j) => j < n && (joined[j] || PS_PIPE_GAP.test(text.slice(segs[j - 1].end, segs[j].start))
+    || (j - 1 > k && !segs[j - 1].s.trim() && /^[ \t]*&[ \t]*$/.test(text.slice(segs[j - 1].end, segs[j].start))));
+  const runs = (j) => /&/.test(text.slice(segs[j - 1].end, segs[j].start)) || pieces[j].some((pc) => pc.w.some(psRunnerWord));
+  const path = [];
+  let j = k;
+  while (m.later[j] < 0 && linked(j + 1)) { path.push(j); j++; }
+  if (m.later[j] < 0) m.later[j] = 0;
+  let r = m.later[j];
+  while (path.length) { const q = path.pop(); r = r || runs(q + 1) ? 1 : 0; m.later[q] = r; }
+  return m.later[k] === 1;
+}
+// a call operator or a dot on a bracket or a splat, with a variable in the segment: read with quoted text blanked, so a
+// message that holds the shape (cb log 1 "x; & (y) $HOME") is not one
+function psCallBracket(m, k, segs, text) {
+  if (m.call[k] < 0) {
+    m.blank ??= replaceQuoted(text, (q) => (q[0] === '{' ? q : ' '.repeat(q.length)));
+    m.call[k] = PS_CALL_BRACKET.test(m.blank.slice(k ? segs[k - 1].start : 0, segs[k].end)) && /[$@]/.test(m.blank.slice(segs[k].start, segs[k].end)) ? 1 : 0;
+  }
+  return m.call[k] === 1;
+}
+function psValueUse(p, i, pieces, k, segs, text, joined, n, m) {
+  // behind a call operator ($a = & $x is judged on its own): a few characters back, and more blanks than that fail closed
+  const tail = text.slice(Math.max(0, segs[k].start - 64), segs[k].start);
+  if (/&[ \t\r\n]*$/.test(tail) || (tail.length === 64 && !tail.trim())) return false;
   if (p === pieces[k][0]) {
     if (!(pieces[k].length === 1 && p.w.length === i + 1 && !p.w[i].endsWith(',') && !joined[k] && k + 1 < n && PS_APART.test(k ? text.slice(segs[k - 1].end, segs[k].start) : '')
-      && text.slice(segs[k].end, segs[k + 1].start) === '|')) return false;
+      && PS_PIPE_GAP.test(text.slice(segs[k].end, segs[k + 1].start)))) return false;
     // a value, unless a later stage of the pipeline runs what it is given ($x | iex, $x | pwsh, $x | python)
-    for (let j = k + 1; j < n && (j === k + 1 || joined[j]); j++) {
-      if (pieces[j].some((pc) => pc.w.some((x) => { const c = cmdName(x); return PS_RUNNERS.has(c) || RUNS_INPUT.has(c) || PYTHON.test(c) || x === '&' || x === '.'; }))) return false;
-    }
-    return true;
+    return !psLater(m, pieces, segs, text, joined, n, k);
   }
   if (p.after !== '(' || !p.w.slice(i).every((x, j) => PS_VARWORD.test(x) || /^["']/.test(p.raw[i + j]) || /^\d+(?:\.\d+)?,?$/.test(x))) return false;
+  // a pipeline after the bracket can run what it holds (@($x) | iex)
+  if (psLater(m, pieces, segs, text, joined, n, k)) return false;
   // every command of the segment ahead of it must only read, join or handle it: ([scriptblock]::Create($x)) and
-  // Set-Alias g ($x) turn a string into code
-  for (const pc of pieces[k]) {
-    if (pc === p) break;
-    const h = commandAt(pc);
-    if (h.shell) return false;
-    if (h.i >= 0 && !psSafeHead(pc.raw[h.i])) return false;
+  // Set-Alias g ($x) turn a string into code. Known for all pieces of the segment in one pass
+  const ps = pieces[k];
+  if (!ps.safe) {
+    ps.safe = new Uint8Array(ps.length + 1);
+    ps.safe[0] = 1;
+    for (let q = 0; q < ps.length; q++) {
+      const h = commandAt(ps[q]);
+      ps.safe[q + 1] = ps.safe[q] && !h.shell && (h.i < 0 || psSafeHead(ps[q].raw[h.i])) ? 1 : 0;
+    }
   }
-  return true;
+  return ps.safe[p.idx] === 1;
 }
 
 // pieces of one segment: { raw, w, inner }; inner holds the text of a double-quoted "$(...)" or "`...`" (a command too)
@@ -5974,7 +6006,7 @@ function piecesOf(seg) {
   // after: the token that opened the piece ('' at the segment's start); #5010 reads it for a variable inside a bracket
   let after = '', cur = { raw: [], w: [], inner: [], after }, word = null;
   const endWord = () => { if (word !== null) { cur.raw.push(word); cur.w.push(unquote(word)); word = null; } };
-  const endPiece = (t) => { endWord(); if (cur.raw.length || cur.inner.length) out.push(cur); after = t ?? after; cur = { raw: [], w: [], inner: [], after }; };
+  const endPiece = (t) => { endWord(); if (cur.raw.length || cur.inner.length) { cur.idx = out.length; out.push(cur); } after = t ?? after; cur = { raw: [], w: [], inner: [], after }; };
   for (const [t] of seg.matchAll(SESSION_TOKEN)) {
     if (/^\s/.test(t)) endWord();
     else if (t === '(' || t === ')' || t === '`') endPiece(t);
