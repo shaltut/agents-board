@@ -7882,6 +7882,349 @@ function calledIn(text, cwd, deployHost) {
   return calls;
 }
 
+// #4822: PowerShell hands a program its arguments by splatting (git @a, & git @a) or through Start-Process -ArgumentList. Both
+// are read out as the literal command they run, which every rule then judges as a typed one: a variable that holds a list of
+// words is written out where it is splatted, an argument list is joined behind the program's name. One that cannot be read
+// (a variable never given a literal list, a call, an expression), handed to git or to a program the guard cannot name, refuses.
+// One pass over the text for each step; values are cut at 300 characters.
+// { texts, refuse }: the extra readings to judge, or why the command refuses
+const LAUNCH_HINT = /@\w|(?<![\w-])(?:start-process|saps|start)(?![\w-])/i;
+const START_SWITCHES = new Set(['nonewwindow', 'passthru', 'wait', 'loaduserprofile', 'usenewenvironment']);
+const START_PARAMS = ['filepath', 'argumentlist', 'credential', 'workingdirectory', 'loaduserprofile', 'nonewwindow', 'passthru', 'redirectstandarderror', 'redirectstandardinput', 'redirectstandardoutput', 'verb', 'windowstyle', 'wait', 'usenewenvironment', 'environment'];
+// words cut at blanks outside quotes and ( ) { }; a blank beside a comma does not cut (-ArgumentList push, origin, main)
+function psWords(text) {
+  const words = [];
+  let start = -1, quote = '', depth = 0;
+  for (let i = 0; i <= text.length; i++) {
+    const c = i < text.length ? text[i] : ' ';
+    const blank = c === ' ' || c === '\t' || c === '\r';
+    if (start < 0) { if (blank) continue; start = i; }
+    if (quote) { if (c === quote) quote = ''; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === '(' || c === '{') depth++;
+    else if ((c === ')' || c === '}') && depth) depth--;
+    else if (blank && !depth) {
+      let k = i;
+      while (k < text.length && (text[k] === ' ' || text[k] === '\t')) k++;
+      const before = text.slice(start, i).trimEnd().endsWith(',');
+      if (before || text[k] === ',') { i = k - 1; continue; }
+      words.push(text.slice(start, i));
+      start = -1;
+    }
+  }
+  return words;
+}
+const unquoteWord = (w) => (/^(["'])[\s\S]*\1$/.test(w) ? w.slice(1, -1) : w);
+// a value as a list of words (null: not readable): 'a','b' / @('a','b') / a,b / one string. Words that hold a $ stay as written
+// (the push rules read a branch the shell fills in themselves)
+function psList(value, vars, bare = false) {
+  let v = value.trim();
+  // (inside parentheses PowerShell reads an expression, where a bare word is a command, not a string)
+  while (/^@?\(/.test(v) && v.endsWith(')')) { v = v.replace(/^@?\(/, '').slice(0, -1).trim(); bare = false; }
+  if (!v) return [];
+  const out = [];
+  for (const part of splitCommas(v)) {
+    const p = part.trim();
+    const q = /^(["'])([\s\S]*)\1$/.exec(p);
+    if (q) { if (q[1] === '"' && /[`($]/.test(q[2])) return null; out.push(q[2]); continue; } // (an expandable string names variables or runs a command: not a literal)
+    const named = /^\$(\w{1,40})$/.exec(p);
+    if (named) return null; // a variable in a value is a reference to it (PowerShell shares the list): neither is known from here
+    if (bare ? /^[\w./:\\~=+-]+$/.test(p) : /^-?\d+(?:\.\d+)?$/.test(p)) { out.push(p); continue; }
+    return null;
+  }
+  return out;
+}
+function splitCommas(v) {
+  const parts = [];
+  let start = 0, quote = '', depth = 0;
+  for (let i = 0; i < v.length; i++) {
+    const c = v[i];
+    if (quote) { if (c === quote) quote = ''; } else if (c === '"' || c === "'") quote = c;
+    else if (c === '(' || c === '{') depth++;
+    else if ((c === ')' || c === '}') && depth) depth--;
+    else if (c === ',' && !depth) { parts.push(v.slice(start, i)); start = i + 1; }
+  }
+  parts.push(v.slice(start));
+  return parts;
+}
+const programName = (w) => unquoteWord(w).replace(/^.*[\\/]/, '').replace(/\.(?:exe|cmd|bat|com)$/i, '').toLowerCase();
+// the text with everything inside quotes blanked (the quote marks stay), the same length: positions in it are positions in the text
+function blankQuotes(text) {
+  const out = text.split('');
+  let quote = '';
+  for (let i = 0; i < out.length; i++) {
+    const c = out[i];
+    if (quote) { if (c === quote) quote = ''; else if (c !== '\n') out[i] = ' '; } else if (c === '"' || c === "'") quote = c;
+  }
+  return out.join('');
+}
+const LAUNCH_ASSIGN = /^[ \t]*\$((?:(?:global|script|local|private):)?\w{1,40})(\[[^\]\n]*\])?[ \t]*(\+?)=(?!=)[ \t]*([\s\S]*)$/;
+const launchKey = (n) => n.toLowerCase().replace(/^(?:global|script|local|private|using):/, '');
+const LAUNCH_START_WORD = /^(?:start-process|saps|start)$/i;
+// PowerShell command words only (text inside quotes, a commit message or a cb log line, is never read, except a $( ) in a
+// double-quoted string, which PowerShell runs). One forward pass: each segment (cut at ; | a line end and braces, outside
+// quotes) is read once, with the variable map kept as it goes; a call inside an assignment, parentheses, $( ) or a cast is read
+// as a command, to a small depth. A variable is a list (an array of words), a hashtable (a map of strings) or null (not known)
+const LAUNCH_LIST_CAP = 2000; // a list built past this many words by += is no longer read
+const LAUNCH_DEPTH = 6;
+const METHOD_ON = /\$((?:(?:global|script|local|private):)?\w{1,40})\.[A-Za-z_]\w*[ \t]*\(/g;
+const STATIC_CALL = /\[[\w.]+\]::\w+[ \t]*\(([^)\n]{0,300})\)/g;
+const PWSH_STRING = /(?<![\w.-])(?:pwsh|powershell)(?:\.exe)?(?:[ \t]+-\w+(?![\w-])(?:[ \t]+(?!-)[^\s"']+)?)*[ \t]+-(?:c|command)[ \t]+(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^']|'')*)')/gi;
+// the words of a hashtable literal @{ a = 'x'; b = 'y' } as a map (names lower-case, values as written)
+function psHash(value) {
+  const body = value.trim().replace(/^@\{/, '').replace(/\}$/, '');
+  const map = new Map();
+  for (const part of splitOutside(body, /[;\n]/)) {
+    const eq = part.indexOf('=');
+    if (eq > 0) map.set(part.slice(0, eq).trim().replace(/^["']|["']$/g, '').toLowerCase(), part.slice(eq + 1).trim());
+  }
+  return map;
+}
+function splitOutside(text, sep) {
+  const parts = [];
+  let start = 0, quote = '', depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) { if (c === quote) quote = ''; } else if (c === '"' || c === "'") quote = c;
+    else if (c === '(' || c === '{') depth++;
+    else if ((c === ')' || c === '}') && depth) depth--;
+    else if (!depth && sep.test(c)) { parts.push(text.slice(start, i)); start = i + 1; }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+// the text of every $( ) and ( ) in a word or segment, to the depth allowed (the contents are read as commands of their own)
+function nestedCommands(word, depth, queue) {
+  if (depth >= LAUNCH_DEPTH) return false;
+  let quote = '', stack = [];
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i];
+    if (quote === "'") { if (c === "'") quote = ''; continue; }
+    if (c === '"') { quote = quote ? '' : '"'; continue; }
+    if (!quote && c === "'") { quote = "'"; continue; }
+    if (c === '(') stack.push(i + 1);
+    else if (c === ')' && stack.length) { const from = stack.pop(); if (stack.length === 0) queue.push({ text: word.slice(from, i), depth: depth + 1 }); }
+  }
+  return true;
+}
+function psLaunched(text, shell) {
+  if (!LAUNCH_HINT.test(text) && !/pwsh|powershell/i.test(text)) return { texts: [], refuse: null };
+  const texts = [];
+  // a PowerShell script handed to pwsh or powershell -Command from any shell
+  if (/pwsh|powershell/i.test(text)) {
+    for (const m of text.matchAll(PWSH_STRING)) {
+      const inner = m[1] !== undefined ? m[1].replace(/\\(["$`\\])/g, '$1') : m[2].replace(/''/g, "'");
+      const out = readPowerShell(inner);
+      if (out.refuse) return out;
+      texts.push(...out.texts);
+    }
+  }
+  if (shell !== 'powershell') return { texts, refuse: null };
+  const out = readPowerShell(text);
+  return { texts: [...texts, ...out.texts], refuse: out.refuse };
+}
+// the keys of the variables a segment names, once for each mention ($a, a in braces, @a, $global:a), in double quotes and parentheses too;
+// text in single quotes is no mention
+function mentionKeys(seg) {
+  const keys = [];
+  let t = seg;
+  if (t.includes("'")) { let quote = false; t = t.split('').map((c) => { if (c === "'") { quote = !quote; return c; } return quote ? ' ' : c; }).join(''); }
+  for (const m of t.matchAll(/[$@]\{?((?:(?:global|script|local|private|using):)?\w{1,40})/g)) keys.push(launchKey(m[1]));
+  return keys;
+}
+// how many of the splats in a segment are given to git, Start-Process or a variable that holds git (the splats the reading expands):
+// each such mention is the splat itself, which does not make the list unknown. Past 64 splats in one segment none counts
+function feedingSplats(seg, vars) {
+  const counts = new Map();
+  const found = [...seg.matchAll(/(?<![\w$@`'"-])@((?:(?:global|script|local|private|using):)?\w{1,40})(?![\w(])/g)];
+  if (found.length > 64) return counts;
+  // one forward pass over the segment finds where the statement before each splat starts; only its first words are read
+  let at = 0, last = 0;
+  for (const m of found) {
+    for (; at < m.index; at++) if (';|\n({&'.includes(seg[at])) last = at + 1;
+    const b = last;
+    let words = psWords(seg.slice(b, Math.min(m.index, b + 400)));
+    if (words[0] === '.') words = words.slice(1);
+    if (words.length > 2 && words[1] === '=') words = words.slice(2);
+    let program = words[0] ?? '';
+    const asVar = /^\$((?:(?:global|script|local|private|using):)?\w{1,40})$/.exec(program);
+    if (asVar) { const known = vars.get(launchKey(asVar[1])); program = Array.isArray(known) ? known[0] ?? '' : ''; }
+    if (programName(program) === 'git' || LAUNCH_START_WORD.test(program)) counts.set(launchKey(m[1]), (counts.get(launchKey(m[1])) ?? 0) + 1);
+  }
+  return counts;
+}
+const LISTS_UNKNOWN = /(?<![\w-])(?:iex|invoke-expression|get-variable|gv)(?![\w-])|(?<![\w-])executioncontext(?![\w-])|variable:|\[scriptblock\]|(?<![\w-])(?:function|filter)[ \t]+[\w:-]|(?:^|[;|\n({])[ \t]*[&.][ \t]*\{|=[ \t]*\{/i;
+const LAUNCH_WORDS_CAP = 20000; // the words written out across all the splats of a command; past it the command refuses
+function readPowerShell(text) {
+  if (!LAUNCH_HINT.test(text)) return { texts: [], refuse: null };
+  const texts = [];
+  const vars = new Map();
+  const unreadable = (what) => `${what}: the guard cannot read the words handed to git here, so it cannot see whether this pushes to a protected branch or commits: write the git command out`;
+  const budget = { left: LAUNCH_WORDS_CAP };
+  // (fail closed, #4822 round five) Code that can change or read a variable by a name the reader does not see makes every list
+  // unknown: iex, Get-Variable, variable:, a script block (run, stored or created), a function or a filter. And a name is known
+  // only if every whole-word occurrence of it in the command text, quotes included, is its own literal assignment or a splat
+  // given to git or Start-Process (checked at the end, over the names a splat read)
+  const noLists = LISTS_UNKNOWN.test(text);
+  const used = new Set(), legit = new Map();
+  const view = { get: (k) => { used.add(k); return noLists ? undefined : vars.get(k); } };
+  const queue = [{ text, depth: 0 }];
+  for (let q = 0; q < queue.length && q < 5000; q++) {
+    const { text: body, depth } = queue[q];
+    if (!LAUNCH_HINT.test(body) && depth > 0) continue;
+    const blank = blankQuotes(body);
+    const cuts = [];
+    // (a hashtable literal @{ } is a value, not a script block)
+    let hash = 0;
+    for (let i = 0; i < blank.length; i++) {
+      const c = blank[i];
+      if (c === '{' && blank[i - 1] === '@') hash++;
+      else if (c === '}' && hash) hash--;
+      else if (!hash && ';|\n{}'.includes(c)) cuts.push(i);
+    }
+    cuts.push(blank.length);
+    let from = 0;
+    for (const to of cuts) {
+      const start = from;
+      from = to + 1;
+      if (to <= start) continue;
+      let seg = body.slice(start, to);
+      // a method or a static call on a variable can change it: the list is no longer known
+      if (seg.includes('(')) {
+        for (const m of seg.matchAll(METHOD_ON)) vars.set(launchKey(m[1]), null);
+        for (const m of seg.matchAll(STATIC_CALL)) for (const v of m[1].matchAll(/\$((?:(?:global|script|local|private):)?\w{1,40})/g)) vars.set(launchKey(v[1]), null);
+      }
+      // $s.Key = value on a hashtable sets that entry; on anything else the variable is no longer known
+      const member = /^[ \t]*\$((?:(?:global|script|local|private):)?\w{1,40})\.(\w{1,40})[ \t]*=(?!=)[ \t]*([\s\S]*)$/.exec(seg);
+      if (member) {
+        vars.set(launchKey(member[1]), null);
+        continue;
+      }
+      const m = LAUNCH_ASSIGN.exec(seg);
+      const lhs = m && !m[2] ? launchKey(m[1]) : null;
+      if (m) {
+        // $a = <value>, $a += <value>, $a[i] = <value>; a value that is no list is read as a command ($r = git @a)
+        const key = launchKey(m[1]);
+        const value = m[4];
+        if (m[2]) vars.set(key, null); // an element changed: the list is no longer known
+        else if (/^@\{/.test(value.trim())) { if (depth === 0) legit.set(key, (legit.get(key) ?? 0) + 1); vars.set(key, psHash(value)); continue; } else {
+          const list = psList(value, vars);
+          if (list !== null) {
+            if (depth === 0) legit.set(key, (legit.get(key) ?? 0) + 1);
+            const old = vars.get(key);
+            if (!m[3]) vars.set(key, list);
+            else if (Array.isArray(old) && old.length + list.length <= LAUNCH_LIST_CAP) { for (const w of list) old.push(w); } else vars.set(key, null);
+            continue;
+          }
+          vars.set(key, null);
+          seg = value;
+        }
+      }
+      let words = psWords(seg);
+      // a call operator (also glued: &git), dot sourcing, a cast, a leading comma and a whole command in parentheses or $( )
+      for (let n = 0; n < 6 && words.length; n++) {
+        const w0 = words[0];
+        if (w0 === '&' || w0 === '.') words = words.slice(1);
+        else if (/^&[^&\s]/.test(w0)) words = [w0.slice(1), ...words.slice(1)];
+        else if (/^,/.test(w0) && w0.length > 1) words = [w0.slice(1), ...words.slice(1)];
+        else if (/^\[[\w.]+\](?=[($\w'"])/.test(w0)) words = [w0.replace(/^\[[\w.]+\]/, ''), ...words.slice(1)];
+        else if (/^\$?\(.*\)$/.test(w0) && words.length === 1) words = psWords(w0.replace(/^\$?\(/, '').slice(0, -1));
+        else break;
+      }
+      // the parentheses and $( ) inside the words are commands of their own
+      if (/[($]\(|\(/.test(seg)) { if (!nestedCommands(seg, depth, queue)) return { texts, refuse: unreadable('commands nested deeper than the guard reads') }; }
+      if (!words.length) continue;
+      // a name mentioned anywhere between its literal assignment and the splat (a reference, a member, an argument, a string, a block)
+      // is unknown; the assignment's own name and the splats given to git or Start-Process are not mentions that count
+      // (a variable cmdlet names its variable without a $: every variable is unknown after it)
+      if (/(?<![\w-])(?:set-variable|sv|new-variable|nv|remove-variable|clear-variable|rv|clv|set-item|si)(?![\w-])/i.test(seg)) for (const k of vars.keys()) vars.set(k, null);
+      const allowed = feedingSplats(seg, vars);
+      if (lhs) allowed.set(lhs, (allowed.get(lhs) ?? 0) + 1);
+      if (depth === 0) for (const [k, n] of feedingSplats(seg, vars)) legit.set(k, (legit.get(k) ?? 0) + n);
+      const seen = new Map();
+      for (const k of mentionKeys(seg)) seen.set(k, (seen.get(k) ?? 0) + 1);
+      for (const [k, n] of seen) if (vars.get(k) && n > (allowed.get(k) ?? 0)) vars.set(k, null);
+      const splats = words.filter((w) => /^@(?:(?:global|script|local|private|using):)?\w{1,40}$/.test(w));
+      const program = words[0];
+      if (LAUNCH_START_WORD.test(program)) {
+        const outp = startProcess(words.slice(1), view, unreadable, budget);
+        if (outp.refuse) return { texts, refuse: outp.refuse };
+        if (outp.text) texts.push(outp.text);
+        continue;
+      }
+      if (!splats.length) continue;
+      const asVar = /^\$((?:(?:global|script|local|private|using):)?\w{1,40})$/.exec(program);
+      let name = programName(program);
+      if (asVar) { const known = view.get(launchKey(asVar[1])); name = Array.isArray(known) && known[0] ? programName(known[0]) : null; }
+      else if (/^[($]/.test(program)) name = null; // an expression, a call: the program is not named
+      if (name === null) return { texts, refuse: unreadable(`${program.slice(0, 40)} @${splats[0].slice(1)}`) };
+      if (name !== 'git') continue;
+      const outw = ['git'];
+      for (const w of words.slice(1)) {
+        const s = /^@((?:(?:global|script|local|private|using):)?\w{1,40})$/.exec(w);
+        if (!s) { outw.push(unquoteWord(w)); continue; }
+        const list = view.get(launchKey(s[1]));
+        if (list instanceof Map) continue; // a hashtable splat gives git named parameters, which are no git words
+        if (!Array.isArray(list)) return { texts, refuse: unreadable(`git @${s[1]}`) };
+        if ((budget.left -= list.length) < 0) return { texts, refuse: unreadable('splats that write out more words than the guard reads') };
+        outw.push(...list);
+      }
+      texts.push(outw.join(' '));
+    }
+  }
+  // every whole-word occurrence of a name a splat read must be its own literal assignment or a splat given to git or Start-Process
+  if (used.size > 64) return { texts, refuse: unreadable('more splatted names than the guard reads') };
+  for (const k of used) {
+    if (!/^\w{1,40}$/.test(k)) continue;
+    const total = (text.match(new RegExp('(?<![\\w])' + k + '(?![\\w])', 'gi')) ?? []).length;
+    if (total > (legit.get(k) ?? 0)) return { texts, refuse: unreadable('@' + k + ': the name appears elsewhere in the command, where it may change the list') };
+  }
+  // (more nested commands than the guard works through: one that holds a splat or Start-Process cannot be read)
+  if (queue.length > 5000 && queue.slice(5000).some((x) => LAUNCH_HINT.test(x.text))) return { texts, refuse: unreadable('commands nested more than the guard reads') };
+  return { texts, refuse: null };
+}
+// Start-Process (saps, start) after its name: the program (-FilePath or the first plain word), then -ArgumentList (any
+// unambiguous abbreviation, -Args, a colon form) or the second plain word; the switches and other parameters are skipped. A
+// splatted hashtable (Start-Process @s) gives its entries as parameters, a splatted list as plain words.
+// { text } the command read out, or { refuse }
+function startProcess(given, vars, unreadable, budget) {
+  const words = [];
+  for (const w of given) {
+    const s = /^@((?:(?:global|script|local|private|using):)?\w{1,40})$/.exec(w);
+    if (!s) { words.push(w); continue; }
+    const v = vars.get(launchKey(s[1]));
+    if (v instanceof Map) { for (const [k, val] of v) words.push(`-${k}`, ...(/^\$(?:true|false)$/i.test(val) ? [] : [val])); } else if (Array.isArray(v)) words.push(...v);
+    else return { refuse: unreadable(`Start-Process @${s[1]}`) };
+    if ((budget.left -= (v instanceof Map ? v.size : v.length) + 1) < 0) return { refuse: unreadable('splats that write out more words than the guard reads') };
+  }
+  let program, args, positional = 0, unknownParam = false;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w.startsWith('-')) {
+      const [raw, glued] = [w.slice(1).split(':')[0].toLowerCase(), w.includes(':') ? w.slice(w.indexOf(':') + 1) : null];
+      const hits = START_PARAMS.filter((p) => p.startsWith(raw));
+      const name = START_PARAMS.includes(raw) ? raw : raw === 'args' ? 'argumentlist' : hits.length === 1 ? hits[0] : null;
+      if (!name) { unknownParam = true; continue; }
+      if (START_SWITCHES.has(name)) continue;
+      const value = glued ?? words[++i] ?? '';
+      if (name === 'filepath') program = value; else if (name === 'argumentlist') args = value;
+      continue;
+    }
+    if (positional === 0) program = w; else if (positional === 1) args = w;
+    positional++;
+  }
+  if (program === undefined) return {};
+  let name = programName(program);
+  const progVar = /^\$((?:(?:global|script|local|private|using):)?\w{1,40})$/.exec(program);
+  if (progVar) { const known = vars.get(launchKey(progVar[1])); name = Array.isArray(known) && known[0] ? programName(known[0]) : null; if (Array.isArray(known) && known[0]) program = known[0]; }
+  else if (/^\(/.test(program)) name = null;
+  const list = args === undefined ? [] : psList(args, vars, true);
+  const shellLike = name === null || name === 'git' || /^(?:pwsh|powershell|cmd|bash|sh|zsh|wsl|ssh|env)$/.test(name);
+  if (list === null || unknownParam) return shellLike ? { refuse: unreadable(`Start-Process ${program.slice(0, 40)}`) } : {};
+  // (a program the guard cannot name is read as git: its arguments are judged as git's)
+  return { text: `${name === null ? 'git' : unquoteWord(program)} ${list.join(' ')}`.trim() };
+}
+
 // The lines of a text read out one by one (a reading that cannot pair a quote across lines) and joined back into ONE text, judged
 // once: a heredoc stays whole, so a body line is no command of its own. Only a line that can hold a name split by quotes, a backtick,
 // a backslash or a substitution is read out; every other line stays as it is. No limit on the lines and no groups: each line is read
@@ -7932,7 +8275,10 @@ export function evaluate(req) {
         const inner = [...new Set([...new Set([written, ...readOut])].flatMap((r) => innerCommands(stripMessages(r))))];
         if (inner.length > MAX_SPLIT_STRINGS) return block('input', TOO_MANY_STRINGS);
         // #4777: and each again without the comments that hold a quote. #5114: and with split command words read bare
-        for (const text of [...new Set([written, ...readOut, bareCommands(shown), ...(splicedShown === null ? [] : [bareCommands(splicedShown)]), ...inner])].flatMap(withUncommented)) {
+        // #4822: a splat or Start-Process read out as the git command it runs
+        const launched = psLaunched(shown, shell);
+        if (launched.refuse) return block('input', launched.refuse);
+        for (const text of [...new Set([written, ...readOut, bareCommands(shown), ...(splicedShown === null ? [] : [bareCommands(splicedShown)]), ...inner, ...launched.texts])].flatMap(withUncommented)) {
           const danger = check(sparePatterns(text, shell)); // #4923
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
