@@ -147,7 +147,7 @@ test('the command word is found past shell keywords, and one from a variable or 
     'echo "$P" | ! bash', 'echo "$P" | time bash', 'echo "$P" | coproc bash', 'echo "$P" | { bash; }', 'echo "$P" | ( bash )', 'echo "$P" | time -p bash',
     'echo "$P" | $SHELL', 'echo "$P" | $(which bash)', 'echo "$P" | ${SH}', 'echo "$P" | "$X" -s', 'echo "$P" | env $SH', 'echo "$P" | timeout 5 $X', 'echo "$P" | %COMSPEC% /c', 'echo "$P" | \x60which bash\x60',
   ]);
-  passes(['echo "$P" | ! grep x', 'echo "$P" | time wc -l', 'echo "$P" | { cat; }', 'echo "$P" | ( head -1 )']);
+  passes(['echo "$P" | ! grep x', 'echo "$P" | time wc -l', 'echo "$P" | { cat; }', 'echo "$P" | ( head -1 )', 'echo "$x" | % { $_.Length }', 'echo "$x" | ForEach-Object { $_.Name }', 'echo "$x" | ? { $PSItem.Id }']);
 });
 
 // PR 367 round four, ruling: sed and awk run what they are given when their program says so; they are not plain text filters
