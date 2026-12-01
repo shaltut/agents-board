@@ -1893,33 +1893,58 @@ function filtersSecret(seg) {
   return !!at && FILTER_FLAG.test(seg.slice(at.index)) && SECRET_NAME.test(seg.replace(INLINE_CODE, '$1'));
 }
 // #5145 (PR 318 review of #4921): secret reads that were still open. (1) perl and ruby with -n or -p over /proc/<pid>/environ (the
-// filter flag reads the file named after the code, as a reader word does). (2) xargs handed a listing or a secret name by the stage
-// before it: echo .env | xargs cat, ls | xargs cat. (3) A name an inline script builds ('.e'+'nv', chr(46), ['.e','nv'].join(''),
-// a glob, several declarators, a name held in a dict, a name inside exec), and php -r (file_get_contents, readfile, fopen). (5) The
-// Codex login, ~/.codex/auth.json, is a secret name now (SECRET_NAME). The script rule reads the quoted pieces of the code in order
-// (a window of up to four neighbours, joined, as one name) and refuses when the code has a file read and the pieces spell a secret
-// file or a glob that could. A bounded number of pieces and windows: linear
-const CODE_ANY = /(?<![\w.$\\/-])(?:node|nodejs|bun|deno|python[\d.]*|py|pypy[\d.]*|ruby|perl|php[\d.]*)(?:\.exe)?(?=[ \t])/i;
+// filter flag reads the file named after the code, as a reader word does). (2) xargs aimed at dot files: any stage before it that names
+// a secret (echo .env, printf, a glob that could match one), lists dot files (ls -a, ls -a .) or finds by a name pattern that could
+// match one (find . -name '.*'). (3) A name an inline script builds, one order-free check: the code's pieces (quoted literals, decoded
+// escapes, chr and fromCharCode, base64 literals beside a decoder) spell a secret name when it splits into pieces that are all in that
+// set, in any order, a / or a word break between them free (reverse order, five pieces, a piece set between declarations); a glob that
+// could match a secret name; a name held in a collection and read through a non-literal; exec or eval text that names one; php's
+// include, require, file, readfile and fopen. An interpreter named by path counts. (5) The Codex login, ~/.codex/auth.json, is a
+// secret name (SECRET_NAME). Bounded pieces and one pass per name: linear
+const CODE_ANY = /(?<![\w.$-])(?:node|nodejs|bun|deno|python[\d.]*|py|pypy[\d.]*|ruby|perl|php[\d.]*)(?:\.exe)?(?=[ \t])/i;
+const PHP_RUNNER = /(?<![\w.$-])php[\d.]*(?:\.exe)?(?=[ \t])/i;
 const CODE_FILE_READ = /(?<!\w)(?:open|openSync|readFileSync|readFile|readTextFile|createReadStream|file_get_contents|readfile|fopen|fpassthru|SplFileObject|parse_ini_file|read_text|read_bytes|(?:File|IO)\.(?:read|readlines|binread|open|foreach)|fileinput|Bun\.file|copyfile|copy2|copy)(?!\w)/g;
+const PHP_FILE_READ = /(?<![\w.>$-])(?:include|include_once|require|require_once|file|highlight_file|show_source)(?![\w])/;
 const CODE_EXEC = /(?<![\w.])(?:exec|eval|compile|execfile|Function|assert|create_function)\s*\(|\bnew\s+Function\b/;
-const SECRET_SAMPLES = ['.env', '.env.local', '.env.production', '.pgpass', '.netrc', '.npmrc', '.pypirc', '.htpasswd', '.git-credentials', 'id_rsa', 'id_ed25519', 'server.pem', 'private.key', 'cert.p12', '.credentials.json', '.aws/credentials', '.kube/config', '.docker/config.json', '.codex/auth.json'];
-const CHR_CALL = /(?:\bchr|\bString\.fromCharCode|\bfromCharCode)\(\s*(\d{1,3})\s*\)/g;
+const CODE_DECODER = /atob|b64decode|base64|Buffer\.from|decode\(/i;
+const SECRET_SAMPLES = ['.env', '.env.local', '.env.production', '.pgpass', '.netrc', '.npmrc', '.pypirc', '.htpasswd', '.git-credentials', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'server.pem', 'private.key', 'cert.p12', '.credentials.json', '.aws/credentials', '.kube/config', '.docker/config.json', '.codex/auth.json'];
+const CHR_CALL = /(?:\bchr|\bfromCharCode)\(\s*(0x[\da-f]{1,4}|\d{1,3})\s*\)/gi;
 const MAX_PIECES = 400;
+// whether name splits into pieces that are all in the set (at least two of them), a / or a \ free
+function spelledFrom(name, set) {
+  const best = new Array(name.length + 1).fill(Infinity);
+  best[0] = 0;
+  for (let at = 0; at < name.length; at++) {
+    if (best[at] === Infinity) continue;
+    if (name[at] === '/' || name[at] === '\\') best[at + 1] = Math.min(best[at + 1], best[at]);
+    for (const lit of set) {
+      if (lit.length > name.length - at || lit === name || !name.startsWith(lit, at)) continue;
+      best[at + lit.length] = Math.min(best[at + lit.length], best[at] + 1);
+    }
+  }
+  return best[name.length] >= 2 && best[name.length] !== Infinity;
+}
 function codeNameSecretOne(command) {
   if (!CODE_ANY.test(command)) return null;
+  const php = PHP_RUNNER.test(command);
   CODE_FILE_READ.lastIndex = 0;
-  if (!CODE_FILE_READ.test(command)) return null;
-  CODE_FILE_READ.lastIndex = 0; // (a global pattern keeps its place, and matchAll starts there)
-  // the code as the interpreter reads it: an escaped quote is a quote, \x2e and \u002e are the character, chr(46) a one-letter piece
+  const reads = CODE_FILE_READ.test(command) || (php && PHP_FILE_READ.test(command));
+  CODE_FILE_READ.lastIndex = 0;
+  if (!reads) return null;
+  // the code as the interpreter reads it: an escaped quote is a quote; hex, octal, \u and \u{} escapes and chr / fromCharCode are the character
   const text = command.replace(/\\(?=["'])/g, '')
-    .replace(/\\x([0-9a-f]{2})|\\u00([0-9a-f]{2})/gi, (_, a, b) => String.fromCharCode(parseInt(a ?? b, 16)))
-    .replace(CHR_CALL, (_, n) => (+n === 34 || +n === 39 || +n === 96 || +n > 126 ? "'_'" : `'${String.fromCharCode(+n)}'`));
-  // php: a call that reads, with the secret named inside its arguments (the other interpreters' calls are read by codeSecretOne, which
-  // knows a write-only open and a template name)
-  // (and any call, where the text had a spelling to decode: \x2e, chr(46))
-  for (const m of PHP_RUNNER.test(command) || text !== command ? text.matchAll(CODE_FILE_READ) : []) {
-    const close = text.indexOf(')', m.index);
-    const why = quotedSecret(text.slice(m.index, close < 0 || close - m.index > 200 ? m.index + 200 : close));
+    .replace(/\\x([\da-f]{2})|\\u\{([\da-f]{1,6})\}|\\u([\da-f]{4})|\\([0-7]{3})/gi, (_, a, b, c, d) => {
+      const code = parseInt(a ?? b ?? c ?? d, d === undefined ? 16 : 8);
+      return code > 0x10ffff ? '_' : String.fromCodePoint(code);
+    })
+    .replace(CHR_CALL, (_, n) => {
+      const code = Number(n);
+      return code === 34 || code === 39 || code === 96 || code === 92 || code > 126 || code < 32 ? "'_'" : `'${String.fromCharCode(code)}'`;
+    });
+  // php: a call that reads, with the secret named inside its arguments
+  for (const m of php || text !== command ? text.matchAll(CODE_FILE_READ) : []) {
+    const close = text.slice(m.index, m.index + 200).indexOf(')');
+    const why = quotedSecret(text.slice(m.index, close < 0 ? m.index + 200 : m.index + close));
     if (why) return why;
   }
   // the quoted pieces in order, a wrapper quote (one that holds the other kind) left out
@@ -1928,8 +1953,20 @@ function codeNameSecretOne(command) {
     pieces.push(m[1] ?? m[2]);
     if (pieces.length > MAX_PIECES) return SECRET; // more pieces than a name is built from, next to a file read
   }
-  const cheap = (s) => /^[\w.*?[\]/\\~-]{0,60}$/.test(s);
-  const names = pieces.map((p) => (cheap(p) ? p : '|'));
+  const names = pieces.map((p) => (/^[\w.*?[\]/\\~=-]{0,60}$/.test(p) ? p : '|'));
+  const set = new Set();
+  for (const p of names) if (p) { set.add(p.toLowerCase()); for (const part of p.split(/[/\\]/)) if (part) set.add(part.toLowerCase()); }
+  // a base64 literal beside a decoder is its decoded text
+  if (CODE_DECODER.test(text)) {
+    for (const p of names) {
+      if (!/^[A-Za-z\d+/]{4,60}={0,2}$/.test(p)) continue;
+      const plain = Buffer.from(p, 'base64').toString('latin1');
+      if (/^[\x20-\x7e]{1,60}$/.test(plain) && SECRET_NAME.test(` ${plain}`)) return SECRET;
+      if (/^[\x20-\x7e]{1,60}$/.test(plain)) { set.add(plain.toLowerCase()); for (const part of plain.split(/[/\\]/)) if (part) set.add(part.toLowerCase()); }
+    }
+  }
+  if (SECRET_SAMPLES.some((name) => spelledFrom(name, set))) return SECRET;
+  // a glob (one piece, or up to four neighbours joined) that could match a secret name
   for (let i = 0; i < names.length; i++) {
     let joined = '';
     for (let w = 0; w < 4 && i + w < names.length; w++) {
@@ -1947,11 +1984,35 @@ function codeNameSecretOne(command) {
   if (CODE_EXEC.test(text) && SECRET_NAME.test(text)) return SECRET;
   return null;
 }
-// xargs handed what it reads by the stage before it: a secret's name (echo .env | xargs cat), or a listing that holds one (ls,
-// dir, a find with no name test): the listing may hold a key or a secret. A listing narrowed by a name or a path (ls src, find
-// . -name '*.ts', git ls-files, which lists tracked files) is ordinary files
-const LISTING = /^\s*(?:ls|dir|gci|get-childitem)(?![\w.-])((?:\s+-[\w-]+)*)\s*$/i;
-const PHP_RUNNER = /(?<![\w.$\\/-])php[\d.]*(?:\.exe)?(?=[ \t])/i;
+// xargs handed what it reads by a stage before it, aimed at dot files: a stage that names a secret (echo .env, printf '.env\0', a glob
+// that could match one: echo .e*v), lists dot files (ls -a, ls -a .) or finds by a name pattern that could match one (find . -name
+// '.*'). A listing not aimed at dot files (ls, ls src, find -type f, git ls-files) is a bulk read like grep -r, and stays allowed
+const LISTS_DOT = /^\s*(?:ls|dir|gci|get-childitem|find|fd|tree)(?![\w.-])/i;
+const DOT_FLAG = /(?:^|\s)(?:-[a-z]*[aA][a-zA-Z]*|--all|--almost-all|-force|-hidden)(?![\w-])/i;
+const FIND_NAME = /\s-(?:i?name|i?path|i?wholename|i?regex)\s+(\S+)/gi;
+const namesSecret = (word) => {
+  const w = word.replace(/["'`]/g, '').replace(/\\[0nrt]/g, '').replace(/^(?:\.\/)+/, '').toLowerCase();
+  if (!w) return false;
+  if (SECRET_NAME.test(` ${w}`)) return true;
+  if (!GLOB_CHAR.test(w)) return false;
+  const tokens = globTokens(w);
+  return SECRET_SAMPLES.some((s) => globMatches(tokens, s) || globMatches(tokens, s.replace(/^.*\//, '')));
+};
+function aimedAtDots(stage) {
+  const words = stage.trim().split(/\s+/);
+  const head = words[0]?.toLowerCase() ?? '';
+  if (/^(?:echo|printf|write-output|write-host)$/.test(head)) return words.slice(1).some(namesSecret);
+  if (!LISTS_DOT.test(stage)) return false;
+  if (/^find$/.test(head) || head === 'fd') {
+    for (const m of stage.matchAll(FIND_NAME)) if (namesSecret(m[1].replace(/^\*(?=\.)/, ''))) return true;
+    return /^fd$/.test(head) && /\s-(?:H|I|-hidden)(?![\w-])/.test(stage);
+  }
+  const operands = words.slice(1).filter((w) => !w.startsWith('-'));
+  if (operands.some(namesSecret)) return true;
+  if (!DOT_FLAG.test(stage)) return false;
+  // a dot flag: the dot files of the folder it lists, unless it names a folder that is no dot (ls -a src)
+  return operands.length === 0 || operands.some((w) => /^\.{1,2}[\\/]*$/.test(w));
+}
 // a search reader given its file operands (grep -n pat notes.md) reads those, not what is piped in
 const XARGS_SEARCH = /^\s*xargs(?:\s+-\S+(?:\s+\S+)?)*\s+(?:grep|egrep|fgrep|rg)\s+(?:-\S+\s+)*[^\s-]\S*\s+(?:-\S+\s+)*[^\s-]/i;
 function xargsListedOne(command) {
@@ -1960,10 +2021,9 @@ function xargsListedOne(command) {
   for (const statement of text.split(/;|&&|\|\||\n/)) {
     const stages = statement.split('|');
     for (let i = 1; i < stages.length; i++) {
-      if (!xargsReads(stages[i])) continue;
-      const fed = stages[i - 1];
-      const echoes = /^\s*(?:echo|printf|write-output|write-host)(?![\w.-])/i.test(fed);
-      if ((echoes && SECRET_NAME.test(` ${fed.replace(/^\s*\w[\w-]*/, ' ').replace(/\\[nrt]/g, ' ')}`)) || (LISTING.test(fed) && !XARGS_SEARCH.test(stages[i]))) return SECRET;
+      if (!xargsReads(stages[i]) || XARGS_SEARCH.test(stages[i])) continue;
+      // every stage before it: a sort or a head between the listing and xargs changes nothing
+      for (let j = 0; j < i; j++) if (aimedAtDots(stages[j])) return SECRET;
     }
   }
   return null;
