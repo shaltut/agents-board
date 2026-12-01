@@ -1483,7 +1483,10 @@ function putsDotGit(seg) {
 // #5086: and an inline script's statements, as the fence reads them
 function gitConfigFileWrite(raw) {
   const why = pwshToo(rawAndJoined(gitConfigFileWriteOne))(raw);
-  if (why || !GIT_FILE_HINT.test(raw)) return why;
+  if (why) return why;
+  // #4835: and each fenced git file a glob in the command could match (GIT_FILE_HINT would not see .git/con*)
+  const globby = globbed(raw, (t) => pwshToo(rawAndJoined(gitConfigFileWriteOne))(t), GIT_CONFIG_WRITE);
+  if (globby || !GIT_FILE_HINT.test(raw)) return globby;
   const marked = codeMarked(raw);
   return marked ? gitConfigFileWriteOne(marked, true) : null;
 }
@@ -4389,7 +4392,7 @@ function codeRead(raw, cwd) {
   return marked ? fenceWriteOne(marked, true, cwd) : null;
 }
 const fenceRead = pwshToo(rawAndJoined(fenceReadings));
-const fenceWrite = (raw, cwd) => fenceRead(raw, cwd) ?? codeRead(raw, cwd) ?? homeRead(raw, cwd) ?? peeledFence(raw, cwd);
+const fenceWrite = (raw, cwd) => fenceRead(raw, cwd) ?? codeRead(raw, cwd) ?? homeRead(raw, cwd) ?? peeledFence(raw, cwd) ?? globbed(raw, (t) => fenceRead(t, cwd));
 // #5106: after a cd home, or standing there, a relative .gemini or .agents is the home's, and a quote around the name or
 // after the home word names the same folder. One more reading writes both out
 const HOME_HINT = /gemini|agents/i;
@@ -4491,6 +4494,130 @@ const standing = (cwd) => {
   const at = standingIn(cwd);
   return !!at && (SYSTEM_ABOVE.test(` ${at}`) || PARENT_ITSELF.test(at));
 };
+// #4835: a word with a wildcard that could match a fenced file (a shell, git's pathspec and PowerShell -Path all expand it) is
+// judged as each fenced file it matches: the word is replaced by that file's name and the command is read again by the plain
+// fence rules. The fenced names are not a hand list: candidates (each folder the fence names, with the files that live in them)
+// are asked of the fence itself and kept when it fences them. The matcher is a two-pointer one (never a RegExp built from the
+// word, whose stars are exponential), and a * crosses / as git's pathspec does, which only makes the reading wider. Only a
+// wildcard behind at least three literal characters of a name counts (rm *.json is no fence write). The fenced name may follow
+// any folders (sub/.claude/set*, ../.claude/*, an absolute or a drive path). Over MAX_GLOBS matches in one command, or too many
+// distinct wildcard words, the command is refused rather than left unjudged.
+const MAX_GLOBS = 48, MAX_GLOB_WORDS = 2000, MAX_GLOB_WORD = 240;
+const GLOB_CHAR = /[*?[]/;
+const GLOB_FOLDERS = ['.claude', '.claude/skills', '.claude/agents', '.codex', '.codex/hooks', '.agents', '.agents/skills', '.pi', '.pi/agent', '.pi/agent/extensions', '.opencode', '.opencode/plugins', '.opencode/plugin',
+  '.opencode/tools', '.opencode/tool', '.opencode/agents', '.opencode/agent', '.opencode/commands', '.opencode/command', '.opencode/skills', '.opencode/modes', '.gemini', '.gemini/antigravity', '.gemini/config', '.git', '.git/hooks',
+  '.git/info', '.git/worktrees/x', '.git/modules/x', '.git/modules/x/hooks', '.claude-board', '.claude-board/guard', '.claude-board/keys', '.config/opencode', '.config/opencode/plugins', '.config/git'];
+const GLOB_FILES = ['settings.json', 'settings.local.json', 'hooks.json', 'config.toml', 'config', 'config.worktree', 'AGENTS.md', 'AGENTS.override.md', 'pre-commit', 'pre-push', 'commit-msg', 'post-checkout', 'x.js', 'x.ts', 'x.md',
+  'core.mjs', 'mcp.json', 'cli.json', 'x.json', 'SKILL.md', 'attributes', 'auth.json', 'models.json', 'a.json'];
+const GLOB_ROOT_FILES = ['opencode.json', 'opencode.jsonc', 'tui.json', 'AGENTS.md', '.claude', '.codex', '.agents', '.pi', '.gemini', '.git', '.opencode', '.claude-board', '.gitconfig'];
+let fenceSamples = null;
+function fencedSamples() {
+  if (fenceSamples) return fenceSamples;
+  const out = new Set();
+  const candidates = [...GLOB_ROOT_FILES, ...GLOB_FOLDERS];
+  for (const d of GLOB_FOLDERS) for (const f of GLOB_FILES) candidates.push(`${d}/${f}`);
+  for (const c of candidates.flatMap((x) => [x, `~/${x}`])) if (fencePath(` ${c}`) || GIT_CONFIG_FILE.test(` ${c}`)) out.add(c);
+  fenceSamples = [...out];
+  return fenceSamples;
+}
+// a pattern as tokens: [kind, value]: '*' any run, '?' one, 'c' a class (set, negated), 'l' a literal
+function globTokens(word) {
+  const out = [];
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i];
+    if (c === '*') { if (out.at(-1)?.[0] !== '*') out.push(['*']); } else if (c === '?') out.push(['?']);
+    else if (c === '[') {
+      const j = word.indexOf(']', i + 2);
+      if (j < 0) out.push(['l', c]);
+      else { const body = word.slice(i + 1, j); out.push(['c', body.replace(/^[!^]/, ''), /^[!^]/.test(body)]); i = j; }
+    } else out.push(['l', c]);
+  }
+  return out;
+}
+const inClass = (set, ch) => {
+  for (let i = 0; i < set.length; i++) {
+    if (set[i + 1] === '-' && i + 2 < set.length) { if (ch >= set[i] && ch <= set[i + 2]) return true; i += 2; } else if (set[i] === ch) return true;
+  }
+  return false;
+};
+// whether the tokens match all of s; a * crosses /; linear in tokens x text at worst (one backtrack point)
+function globMatches(tokens, s) {
+  let t = 0, i = 0, star = -1, back = 0;
+  while (i < s.length) {
+    const tok = tokens[t];
+    if (tok && tok[0] === '*') { star = t++; back = i; continue; }
+    if (tok && (tok[0] === '?' || (tok[0] === 'l' && tok[1] === s[i]) || (tok[0] === 'c' && inClass(tok[1], s[i]) !== tok[2]))) { t++; i++; continue; }
+    if (star < 0) return false;
+    t = star + 1;
+    i = ++back;
+  }
+  while (tokens[t]?.[0] === '*') t++;
+  return t === tokens.length;
+}
+// PR 354 round three: a fenced name that starts a path segment of the word (its start, or after a /), tried with sticky
+// patterns so no slice is made: linear in the word
+const SEGMENT_HINT = new RegExp(`(?:${RAW_HINT.source})`, 'iy');
+const SEGMENT_GIT_HINT = new RegExp(`(?:${GIT_FILE_HINT.source})`, 'iy');
+function namesFenceAtSegment(bare) {
+  for (let from = 0; from <= bare.length; from++) {
+    if (from > 0 && bare[from - 1] !== '/') continue;
+    SEGMENT_HINT.lastIndex = from;
+    if (SEGMENT_HINT.test(bare)) return true;
+    SEGMENT_GIT_HINT.lastIndex = from;
+    if (SEGMENT_GIT_HINT.test(bare)) return true;
+  }
+  return false;
+}
+function globbed(raw, read, refusal = FENCE) {
+  if (!GLOB_CHAR.test(raw)) return null;
+  const done = new Set();
+  const plains = new Map(); // words that fold to a plain path: all rewritten together and the text read once, after the loop
+  let matched = 0; // words that matched a fenced name
+  for (const m of raw.matchAll(/[^\s;&|<>()]+/g)) {
+    const word = m[0];
+    if (!GLOB_CHAR.test(word) || done.has(word)) continue;
+    if (done.size >= MAX_GLOB_WORDS) return refusal;
+    done.add(word);
+    // as the glob sees it: every quote gone, / for \, a drive and a leading ./ dropped
+    const bare = word.replace(/[\x22\x27\x60]/g, '').replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, '')
+      .replace(/(?:^|\/)(?:\.\/)+/g, (m) => (m.startsWith('/') ? '/' : '')) // (/./ runs folded)
+      .replace(/\[([^\]!^\\-])\]/g, '$1') // (a one-letter class [c] is that letter)
+      .toLowerCase();
+    // a wildcard word still over the cap after the folds is refused only if a fenced name starts a path segment of it (a long
+    // URL query or pattern is no such word); the folds come first, so ./ runs and [c] classes cannot hide the name
+    if (bare.length > MAX_GLOB_WORD) { if (namesFenceAtSegment(bare)) return refusal; continue; }
+    // only one-letter classes: the word is a plain path now, judged as it reads (.claude/[s]ettings.json)
+    if (!GLOB_CHAR.test(bare)) { plains.set(word, bare); continue; }
+    // the fenced name may start at any folder: try each start (after a /, and at 0)
+    let hits = 0; // samples tried for this word: a command that reads passes on the first few, one that writes fails on the first
+    const starts = [0];
+    for (let at = bare.indexOf('/'); at >= 0; at = bare.indexOf('/', at + 1)) {
+      if (starts.length >= 64) return refusal; // more folders before a wildcard than any real path has
+      starts.push(at + 1);
+    }
+    for (const start of starts) {
+      const part = bare.slice(start).replace(/^(?:\$\{?(?:env:)?(?:home|userprofile)\}?)\//, '~/');
+      const lit = /^[^*?[]*/.exec(part)[0];
+      if (lit.replace(/[^\w.~-]/g, '').length < 3 || lit === part) continue;
+      const tokens = globTokens(part);
+      for (const sample of fencedSamples()) {
+        const low = sample.toLowerCase();
+        if (!low.startsWith(lit) && !lit.startsWith(low) && !low.startsWith(lit.replace(/\/[^/]*$/, ''))) continue;
+        if (!globMatches(tokens, low)) continue;
+        if (hits === 0 && ++matched > MAX_GLOBS) return refusal;
+        if (hits++ >= 4) break;
+        const why = read(raw.split(word).join(sample));
+        if (why) return why;
+      }
+    }
+  }
+  // every one-letter-class word rewritten at once (a word is cut out whole: split on it, joined with its plain path), read once
+  if (plains.size) {
+    const text = raw.replace(/[^\s;&|<>()]+/g, (w) => plains.get(w) ?? w);
+    return read(text) || null;
+  }
+  return null;
+}
 // #5142: a shell started with -c (bash -lc $'...', sh -c '...', pwsh -Command "...", eval "...") runs the string it is
 // given as a command, spelled however many quote layers deep. The layers are not guessed at by the rules above: each
 // -c argument is decoded the way the shell reads it, one layer at a time, and the command that comes out is judged by the
