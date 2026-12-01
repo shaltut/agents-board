@@ -6850,7 +6850,8 @@ function calledIn(text, cwd, deployHost) {
 // string is text (a message that names --%), and bash has no such token: not read there. One pass over the characters: linear
 const STOP_MAYBE = /^(?:--%|[($\[]|-{1,2}[$(])/;
 function stopParsed(text, shell) {
-  if (shell === 'bash' || !/--%|\$|\(|\[/.test(text)) return null;
+  // every form of the token (bare, glued, built, held) has its % in the text: no % no token, so an ordinary $var or ( ) is never read as one
+  if (shell === 'bash' || !text.includes('%')) return null;
   let out = '', at = 0, found = false, i = 0, first = true;
   const n = text.length;
   while (i < n) {
