@@ -5698,10 +5698,6 @@ const PS_ITEM = /\$(?:_|psitem|input)(?![\w:])|\$\{(?:_|psitem|input)\}/i;
 // made from text, -ArgumentList, $input and the rest of the list stay
 const PS_RUN_WORDS = /(?<![\w$-])(?:iex|invoke-expression|icm|invoke-command|set-alias|new-alias|sal|nal|add-type)(?![\w-])|\[scriptblock\]|addscript|invokereturnasis|\.invoke\w*\s*\(|psobject\.methods|\.\s*(?:'[^']{0,80}'|"[^"]{0,80}")\s*\(|(?<![\w$-])(?:alias|function):|-argumentlist|(?:^|[;|{(=,\n&]|\breturn\b)[ \t]*(?:&[ \t]*)?(?:start-process|saps|start|invoke-item|ii)(?![\w-])/i;
 const PS_CALL_TARGET = /(?:^|[;|{(=,\n]|&&|\|\||\breturn\b)[ \t]*[.&][ \t]*[$'"({\[@]/i;
-// A child shell counts as a command word only (a word in quotes, Write-Host "bash: $($_.Name)" or -replace 'bash','sh', is text). A statement
-// starts at a command start; its first word is a shell, or a wrapper (env, sudo, nice, timeout, stdbuf, taskset ...), and after a wrapper the
-// next 8 words are scanned one by one: any child-shell word among them makes the stage a shell (no option grammar, so nothing to backtrack)
-const CMD_START = /(?:[;|{(\n&=]|\breturn\b)[ \t]*(?:[&.][ \t]*)?/g;
 const WRAPPERS = new Set(['env', 'sudo', 'doas', 'nohup', 'time', 'exec', 'command', 'call', 'start', 'xargs', 'nice', 'ionice', 'timeout', 'stdbuf', 'chrt', 'taskset', 'setsid']);
 const CHILD_NAME = /^(?:[\w.:~$\\/-]*[\\/])?(?:pwsh|powershell|cmd|bash|sh|zsh|fish|dash|ksh|csh|tcsh)(?:\.exe)?$/i;
 // a script path that is literal: no dollar, backtick or paren (./$_ and x$_ are built from the item), no option (- reads stdin), and no dev,
@@ -5711,25 +5707,60 @@ function literalScript(word) {
   return /^[\w.\/\\:~][\w.\/\\:~-]*$/.test(w) && !/(?:^|[\\/])(?:dev|fd|proc)(?:[\\/]|$)/i.test(w);
 }
 const CHILD_STRING = /^(?:-[a-z]{0,6}c|-c[a-z]*|-e[a-z]*|\/c|\/k|--command)$/i;
-function childShells(raw) {
-  const text = `\n${raw}`; // (a newline starts the first statement, so the boundary above consumes a character)
-  for (const start of text.matchAll(CMD_START)) {
-    const at = start.index + start[0].length;
-    const stage = text.slice(at, at + 600).split(/[;|\n&]/)[0];
-    const words = stage.split(/[ \t]+/).filter(Boolean).slice(0, 10);
-    const first = (words[0] ?? '').replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
-    let at0 = CHILD_NAME.test(words[0] ?? '') ? 0 : -1;
-    if (at0 < 0 && WRAPPERS.has(first)) for (let i = 1; i < Math.min(words.length, 9); i++) if (CHILD_NAME.test(words[i])) { at0 = i; break; }
-    if (at0 < 0) continue;
-    const name = words[at0].replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
-    const args = words.slice(at0 + 1);
-    if (name === 'pwsh' || name === 'powershell') {
-      const file = args.findIndex((w) => /^-file$/i.test(w));
-      if (file >= 0 && literalScript(args[file + 1]) && !args.some((w) => CHILD_STRING.test(w))) continue;
-    } else if (name !== 'cmd' && literalScript(args[0])) continue;
-    return true;
+const ASSIGNED = /^[\w$:.]+=/;
+const baseName = (w) => w.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
+// one statement (at most 40 words): does it start a child shell, by itself or after wrappers, that runs a command string?
+function statementRunsShell(words) {
+  const n = words.length;
+  let i = 0;
+  if (words[0]?.toLowerCase() === 'return') i++;
+  // assignments before the command ($x = bash -c ..., x=bash, A=1 bash -c ...) are not the command
+  while (i < n) {
+    const w = words[i];
+    if (w === '=') { i++; continue; }
+    if (ASSIGNED.test(w)) {
+      const value = w.slice(w.indexOf('=') + 1);
+      if (value && (CHILD_NAME.test(value) || WRAPPERS.has(baseName(value)))) { words[i] = value; break; }
+      i++;
+      continue;
+    }
+    if (words[i + 1] === '=') { i += 2; continue; }
+    break;
   }
-  return false;
+  if (i >= n) return false;
+  let at = -1;
+  if (CHILD_NAME.test(words[i])) at = i;
+  else if (WRAPPERS.has(baseName(words[i]))) {
+    // after a wrapper the next 8 words are scanned, one by one (an assignment does not count), and the window starts again at each wrapper
+    let budget = 8;
+    for (let k = i + 1; k < n && budget > 0; k++) {
+      if (CHILD_NAME.test(words[k])) { at = k; break; }
+      if (WRAPPERS.has(baseName(words[k]))) budget = 8;
+      else if (!ASSIGNED.test(words[k])) budget--;
+    }
+  }
+  if (at < 0) return false;
+  const name = baseName(words[at]);
+  const args = words.slice(at + 1);
+  if (name === 'pwsh' || name === 'powershell') {
+    const file = args.findIndex((w) => /^-file$/i.test(w));
+    if (file >= 0 && literalScript(args[file + 1]) && !args.some((w) => CHILD_STRING.test(w))) return false;
+  } else if (name !== 'cmd' && literalScript(args[0])) return false;
+  return true;
+}
+// A child shell counts as a command word only (a word in quotes, Write-Host "bash: $($_.Name)" or -replace 'bash','sh', is text). One pass over
+// the text, a statement ends at ; | & a newline ( {, each read once, 40 words at most; a ) or } glued to a word is not part of it
+function childShells(text) {
+  const tokens = /[;|&\n({]|[^\s;|&({]+/g;
+  let words = [];
+  for (const m of text.matchAll(tokens)) {
+    const t = m[0];
+    if (t.length === 1 && ';|&\n({'.includes(t)) {
+      if (words.length && statementRunsShell(words)) return true;
+      words = [];
+    } else if (words.length < 40) words.push(t.replace(/[)}]+$/, ''));
+  }
+  return words.length > 0 && statementRunsShell(words);
 }
 const SEARCH_TOOL = /^[ \t({]*(?:git[ \t]+(?:-[^ \t]+[ \t]+)*grep|grep|egrep|fgrep|rg|ag|ack|select-string|sls|findstr)(?![\w-])/i;
 // a statement that starts a search tool only holds the item in its arguments (it searches for the text, it runs nothing), unless it holds

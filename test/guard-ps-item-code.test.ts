@@ -221,3 +221,39 @@ test('#4880 round eight: a wrapper followed by many option-like words is judged 
   ask('gci | % { taskset ' + '0x1 '.repeat(28) + 'x $_ }', 'builder', 'powershell');
   assert.ok(performance.now() - from < 1000, `took ${Math.round(performance.now() - from)} ms`);
 });
+
+// round nine (PR 377 review at 779e71e): a ) or } glued to the shell word, assignments and wrapper chains, and runs of separators
+test('#4880 round nine: a glued ) or }, assignment prefixes and wrapper chains hide no shell', () => {
+  const eight = 'A=1 B=2 C=3 D=4 E=5 F=6 G=7 H=8';
+  const refused = [
+    'gci | % { $_ | bash}', '(gci | % { $_ | cmd)', 'gci | % { $_ | sh) }', `gci | % { env ${eight} bash -c $_ }`, 'gci | % { nice -n 5 nice -n 5 nice -n 5 bash -c $_ }', 'gci | % { env nice timeout 5 stdbuf -oL bash -c $_ }',
+    'gci | % { $x = bash -c $_ }', 'gci | % { x=bash; $x -c $_ }', 'gci | % { A=1 bash -c $_ }', 'gci | % { timeout 5 env A=1 B=2 sh -c $_ }',
+  ];
+  const allowed = ['gci | % { env A=1 bash ./x.sh $_.Name }', 'gci | % { $_.Name }', 'gci | % { $x = $_.Name }'];
+  const bad: string[] = [];
+  for (const role of ROLES) for (const shell of ['powershell', undefined]) {
+    for (const c of refused) if (ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must refuse: ${c}`);
+    for (const c of allowed) if (!ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must allow: ${c}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test('#4880 round nine: 400 KB of ; | & or newlines costs what plain text costs', () => {
+  const time = (c: string) => {
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const from = performance.now();
+      ask(c, 'builder', 'powershell');
+      best = Math.min(best, performance.now() - from);
+    }
+    return best;
+  };
+  const head = 'gci | % { $_ }; ';
+  const base = time(head + 'a '.repeat(200000));
+  const slow: string[] = [];
+  for (const [name, run] of [['semicolons', ';'], ['pipes', '|'], ['newlines', '\n'], ['ampersands', '&'], ['parens', '(']] as [string, string][]) {
+    const t = time(head + run.repeat(400000));
+    if (t > Math.max(500, 4 * base)) slow.push(`${name}: ${Math.round(t)} ms against ${Math.round(base)} ms of plain text`);
+  }
+  assert.deepEqual(slow, []);
+});
