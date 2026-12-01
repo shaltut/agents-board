@@ -19,6 +19,42 @@ async function until(check: () => boolean | Promise<boolean>, ms = 15_000) {
   return false;
 }
 
+test('#5190 review: a signalled former holder leaves the next holder copies untouched', { timeout: 45_000 }, async () => {
+  const sql = await freshDb();
+  const dir = mkdtempSync(join(tmpdir(), 'cb-relay-taken-'));
+  const pane = `pi-taken-${process.pid}`, key = seatKey('testbox', pane);
+  const base = join(tmpdir(), `cb-relay-${key}`), action = join(dir, 'action');
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  let relay: ReturnType<typeof spawn> | undefined;
+  try {
+    await sql`select cb.ensure_project('demo')`;
+    await sql`select cb.iam('testbox', ${pane}, 'W1@testbox', 'demo', 'reviewer', null, null, null, 'pi')`;
+    relay = spawn(process.execPath, ['cli/relay.ts', '--child', '--agent', 'pi'], { stdio: 'ignore', env: {
+      ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'testbox', HERDR_PANE_ID: pane,
+      CB_AGENT: 'pi', CB_ACTOR: '', CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '',
+      CB_TEST_STOP_ACTION: action, CB_TEST_TAKEOVER_LOCK: `${base}.pid`, CB_TEST_TAKEOVER_HELD: `${base}.held`,
+      CB_TEST_PI_MODE: join(dir, 'mode'), CB_TEST_PI_CALLS: join(dir, 'calls'),
+      CB_TEST_RELAY_RELAUNCH: join(dir, 'relaunch'), CB_FAULTS_HOME: join(dir, 'faults'),
+      NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/pi-shutdown.mjs')).href}`,
+    } });
+    assert.ok(await until(() => seatLockHolder(`${base}.pid`) === relay!.pid && existsSync(bridgeFiles(key).info)));
+    // The fixture changes ownership and delivers the signal in one turn, before the old watchdog can notice.
+    writeFileSync(action, `takeover ${holder.pid}`);
+    assert.ok(await until(() => relay!.exitCode !== null || relay!.signalCode !== null));
+    assert.equal(readFileSync(`${base}.held`, 'utf8'), 'synthetic next holder notices\n');
+    assert.equal(seatLockHolder(`${base}.pid`), holder.pid);
+    assert.equal(existsSync(join(dir, 'relaunch')), false);
+  } finally {
+    for (const child of [relay, holder]) if (child && child.exitCode === null && child.signalCode === null) {
+      child.kill(); await new Promise((ok) => child.once('exit', ok));
+    }
+    await sql.end();
+    for (const ext of ['pid', 'log', 'held', 'refused', 'receipt', 'restart']) rmSync(`${base}.${ext}`, { force: true });
+    rmSync(bridgeFiles(key).info, { force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 for (const how of ['SIGTERM', 'SIGINT', 'crash', 'restart', 'gone']) test(`#5190(e): ${how} during a Pi wait finishes its marks before replacement`, { timeout: 60_000 }, async () => {
   const sql = await freshDb();
   const dir = mkdtempSync(join(tmpdir(), 'cb-relay-stop-'));

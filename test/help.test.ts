@@ -18,6 +18,10 @@ test('#5190(e): relay help explains cooperative restart, bounded fallback and fr
   assert.match(page, /fresh.*lock|lock.*fresh/i);
   assert.match(page, /stale.*PID|stale.*pid/i);
 });
+test('#5190 review: relay help keeps the agent flag and its explanation together', () => {
+  assert.doesNotMatch(help('relay'), /^\s*--agent\s*$/m);
+  assert.match(help('relay'), /--agent defaults to \$CB_AGENT/);
+});
 import { claudeEndpointPath, writeClaudeEndpoint } from '../cli/agents/claude.ts';
 
 const clients: any[] = [];

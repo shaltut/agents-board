@@ -31,7 +31,11 @@ setInterval(() => {
   const file = process.env.CB_TEST_STOP_ACTION;
   if (!file || !fs.existsSync(file)) return;
   const action = fs.readFileSync(file, 'utf8').trim(); fs.rmSync(file);
-  if (action === 'crash') Promise.reject(new TypeError('synthetic fixture crash text\n    at synthetic private frame'));
+  if (action.startsWith('takeover ')) {
+    fs.writeFileSync(process.env.CB_TEST_TAKEOVER_LOCK, action.slice('takeover '.length));
+    fs.writeFileSync(process.env.CB_TEST_TAKEOVER_HELD, 'synthetic next holder notices\n');
+    process.emit('SIGTERM');
+  } else if (action === 'crash') Promise.reject(new TypeError('synthetic fixture crash text\n    at synthetic private frame'));
   else process.emit(action);
 }, 100).unref();
 registerHooks({ load(url, context, next) {
