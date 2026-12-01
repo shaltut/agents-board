@@ -116,6 +116,37 @@ test('#5015: an unspellable group whose first item starts with $, ~ or a backtic
   }
 });
 
+// round nine: the } of ${G} does not close the group around it, a group nested past the depth limit that could start a command word is
+// refused (no narrower fallback), and both hold for a short command and behind every pad count, not only past the caps
+test('#5015: a path-first group is refused at any length, pad count and depth', () => {
+  const closes = ',}'.repeat(9);
+  const reviewed = [
+    "G=/usr/bin; ''{${G}/git,push,-q,origin,HEAD:main}",
+    '""{${GIT:-/usr/bin/git},push,-q,origin,HEAD:main}',
+    `G=/usr/bin; $@${'{'.repeat(10)}$G/git${closes},push,-q,origin,HEAD:main}`,
+    `G=/usr/bin; ''${'{'.repeat(10)}$G/git${',--no-pager}'.repeat(9)},push,-q,origin,HEAD:main}`,
+  ];
+  for (const role of ROLES) for (const command of reviewed) assert.equal(refusedBy(command, role), true, `${role} must be refused: ${command}`);
+  const pads = Array.from({ length: 7 }, (_, n) => (n ? `echo ${Array.from({ length: n }, (_, i) => `{a${i},b${i}}`).join(' ')}; ` : ''));
+  const long = `echo ${'x '.repeat(9000)}; `;
+  const firsts = ['/usr/bin/git', '$G/git', '${G}/git', '${G:-/usr/bin}/git', '${GIT:-/usr/bin/git}', '$HOME/bin/git', '~/bin/git', '$(which git)', '`which git`'];
+  const allowed: string[] = [];
+  for (const front of ['', "''", '""', '$@', "$''", '${x}']) for (const first of firsts) for (const depth of [1, 2, 6, 7, 8, 9, 12]) {
+    // behind a quoted empty prefix an empty item stays an (empty) argument and git would not run: --no-pager items stand in
+    const item = /[\x22\x27]$/.test(front) ? ',--no-pager}' : ',}';
+    const word = `${front}${'{'.repeat(depth)}${first}${item.repeat(depth - 1)},push,-q,origin,HEAD:main}`;
+    for (const [n, before] of [...pads, long].entries()) if (!refusedBy(before + word, 'builder')) allowed.push(`pads ${n}: ${word}`);
+  }
+  assert.deepEqual(allowed.slice(0, 40), [], `${allowed.length} allowed`);
+});
+
+test('#5015: variables beside and inside ordinary brace groups still pass', () => {
+  for (const command of [
+    'cp ${SRC}/{a,b}.txt out/', 'mkdir -p ${OUT:-/tmp/out}/{a,b}', 'echo ${x:-a,b}', 'echo {${x},b}', 'ls ${dir}{,.bak}', 'echo $${a,b}',
+    `echo src/${'{'.repeat(10)}a,b${'}'.repeat(10)}`,
+  ]) assert.equal(refusedBy(command, 'builder'), false, `must pass: ${command}`);
+});
+
 test('#5015: an unspellable group whose first item is a path stays a glob, and short brace lists still pass', () => {
   const pad = Array.from({ length: 6 }, (_, i) => `{a${i},b${i}}`).join(' ');
   for (const command of ['mkdir -p src/{a,b,c,d,e,f,g,h,i,j}/x', `echo ${pad.replace(/\{a(\d),b\d\}/g, 'src/{a$1,b$1}')}`, `echo ${pad.replace(/\{a(\d),b\d\}/g, '-{a$1,b$1}')}`, 'echo {a,b} {c,d}', 'cp x{,.bak}'])
@@ -164,6 +195,10 @@ test('#5015: spellings are limited, and read in linear time', () => {
     ['100 KB of nested comma-less braces', 'cat ' + '{'.repeat(50000) + '}'.repeat(50000)],
     ['1.6 MB of {1..3} sequences', 'cat ' + '{1..3}'.repeat(270000)],
     ['160 KB before a braced target', 'cat ' + 'x '.repeat(80000) + '~/.' + 'pi/{agent,x}/auth.json'],
+    ['800 KB of open substitutions in a group', 'cat {a,b} ' + '$('.repeat(400000)],
+    ['800 KB of substitutions with groups', 'cat ' + '{$(x),b} '.repeat(90000)],
+    ['800 KB of nested parameter openings', 'cat ' + '${'.repeat(200000) + '{a,b}'.repeat(80000)],
+    ['800 KB of dollars before braces', 'cat ' + '$${a,b}'.repeat(110000)],
   ]) {
     const t = performance.now();
     evaluate({ tool: 'shell', command, role: 'builder' });

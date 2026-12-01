@@ -5941,20 +5941,28 @@ function braceWords(text) {
 }
 // the groups of one word, found in one pass with quotes and escapes skipped, as nested { at, end, commas, kids };
 // null when nested deeper than BRACE_DEPTH. A group never closed is not listed: its text stays as written
+// round nine: a dollar and a brace open a parameter expansion, not a group: it takes its own closing brace (so the one of a plain
+// variable does not close the group around it) and its own commas; a group inside it is listed with the groups around it (two dollars
+// are the process id, so a brace after them is a group)
 function braceTree(w) {
   const open = [], groups = [];
-  let quote = '';
+  let quote = '', dollar = false, depth = 0;
   for (let i = 0; i < w.length; i++) {
     const c = w[i];
     if (quote) { if (c === quote) quote = ''; else if (c === '\\' && quote === '"') i++; continue; }
+    const afterDollar = dollar;
+    dollar = c === '$' && !afterDollar;
     if (c === '\\') i++;
     else if (c === '"' || c === "'") quote = c;
-    else if (c === '{' && w[i - 1] !== '$') {
-      if (open.length >= BRACE_DEPTH) return null;
+    else if (c === '{' && afterDollar) open.push({ param: true, commas: [], kids: open.at(-1)?.kids ?? groups }); // (shared, not copied up)
+    else if (c === '{') {
+      if (++depth > BRACE_DEPTH) return null;
       open.push({ at: i, end: -1, commas: [], kids: [] });
     } else if (c === ',' && open.length) open.at(-1).commas.push(i);
     else if (c === '}' && open.length) {
       const g = open.pop();
+      if (g.param) continue;
+      depth--;
       g.end = i;
       (open.length ? open.at(-1).kids : groups).push(g);
     }
@@ -6008,6 +6016,9 @@ function starred(w, groups) {
 const BARE_FIRST = /^[^/=\-\s*?[{][^/=\s]*$/;
 // #5015 round seven: any group of the word whose first item, quotes removed, starts with / ./ or ../ (a program given by its path)
 const PATH_START = /^(?:\.{0,2}\/|[~$`])/; // (round eight: and an expansion that gives a path: $G/git, ${G}/git, $HOME/bin/git, ~/bin/git, `which git`)
+// round nine: a word nested past BRACE_DEPTH is not read at all, so it is refused when it could start a command word (it starts with a
+// brace, a quote, an expansion, an escape, ~ or a path) or any group in it starts with a path; src/{..., -{... keep the glob reading
+const DEEP_COMMAND = /^(?:[{\x22\x27\x60$\\~]|\.{0,2}\/)|\{[\x22\x27]*(?:\.{0,2}\/|[~$\x60])/;
 function startsWithPath(w, groups) {
   for (const g of groups) {
     const first = firstSpelling(w, g.at + 1, g.commas[0] ?? g.end, g.kids.filter((k) => k.end < (g.commas[0] ?? g.end))).replace(/["']/g, '');
@@ -6026,29 +6037,40 @@ function firstSpelling(w, from, to, groups) {
   }
   return out + w.slice(at, to);
 }
+// round nine: a substitution holds spaces and ( ), which end a word here but not in bash ({{$(which git),},push,...}): a command that
+// has one is read a second time with each substitution standing as one expansion (innermost first, three levels)
+const SUBSTITUTION = /\$\([^()]*\)|\x60[^\x60]*\x60/g;
 // { forms: the extra texts to judge, refuse: a group in command position that cannot be spelled }
 export function bracedRead(shown) {
-  const none = { forms: [], refuse: false };
-  if (!shown.includes('{') || (!shown.includes(',') && !shown.includes('..'))) return none;
+  if (!shown.includes('{') || (!shown.includes(',') && !shown.includes('..'))) return { forms: [], refuse: false };
   const text = stripMessages(shown);
+  let plain = text;
+  for (let level = 0; level < 3; level++) plain = plain.replace(SUBSTITUTION, '$_');
+  const forms = new Set(), spent = { chars: BRACE_BUDGET, count: 0 };
+  let refuse = false;
+  for (const reading of plain === text ? [text] : [text, plain]) if (braceReading(reading, forms, spent)) refuse = true;
+  return { forms: [...forms], refuse };
+}
+// one reading of the text: its extra texts go into forms, against the shared budget; true when a group in it must be refused
+function braceReading(text, forms, spent) {
   const words = braceWords(text);
-  if (!words.length) return none;
+  if (!words.length) return false;
   const whole = text.length <= BRACE_WHOLE;
-  const forms = new Set(), stars = [];
-  let budget = BRACE_BUDGET, count = 0, refuse = false;
+  const stars = [];
+  let refuse = false;
   const unspelled = (from, to, x, bare, w, groups) => { if (text[from] === '{' || BARE_FIRST.test(bare) || (groups && startsWithPath(w, groups))) refuse = true; else stars.push([from, to, x]); };
   for (const [from, to] of words) {
     const w = text.slice(from, to), groups = braceTree(w);
-    if (groups === null) { unspelled(from, to, w.replace(/[{},]/g, '*'), w.replace(/^\{+/, '').replace(/[,}].*$/s, '').replace(/\{/g, ''), w, null); if (!refuse && /\{["']*(?:\.{0,2}\/)/.test(w)) refuse = true; continue; }
+    if (groups === null) { unspelled(from, to, w.replace(/[{},]/g, '*'), w.replace(/^\{+/, '').replace(/[,}].*$/s, '').replace(/\{/g, ''), w, null); if (!refuse && w.includes(',') && DEEP_COMMAND.test(w)) refuse = true; continue; }
     if (!groups.length) continue;
     const ways = whole ? spell(w, 0, w.length, groups, BRACE_WORD) : null;
     if (!ways) { unspelled(from, to, starred(w, groups), firstSpelling(w, 0, w.length, groups), w, groups); continue; }
     if (ways.length === 1 && ways[0] === w) continue;
     // bash runs the spellings of a group as one command ({git,push,origin} is git push origin), and each alone as a word
     const spelled = [ways.join(' '), ...ways];
-    if (count + spelled.length > BRACE_FORMS || spelled.length * text.length > budget) { unspelled(from, to, starred(w, groups), ways[0], w, groups); continue; }
-    count += spelled.length;
-    budget -= spelled.length * text.length;
+    if (spent.count + spelled.length > BRACE_FORMS || spelled.length * text.length > spent.chars) { unspelled(from, to, starred(w, groups), ways[0], w, groups); continue; }
+    spent.count += spelled.length;
+    spent.chars -= spelled.length * text.length;
     for (const x of spelled) forms.add(text.slice(0, from) + x + text.slice(to));
   }
   // every word that could not be spelled, as a glob, in one text of the whole command
@@ -6057,10 +6079,10 @@ export function bracedRead(shown) {
     for (const [from, to, x] of stars) { out += text.slice(at, from) + x; at = to; }
     forms.add(out + text.slice(at));
   }
-  return { forms: [...forms], refuse };
+  return refuse;
 }
 export const bracedForms = (shown) => bracedRead(shown).forms;
-const BRACE_REFUSED = 'a brace group that starts with a bare word ({git,push,...}, {cp,x,...}, g{it,x}) and has too many spellings to read: bash would run it as one command with every spelling as its arguments, so it is refused, not read as a glob. Write the command out, or split it';
+const BRACE_REFUSED = 'a brace group that can name a command ({git,push,...}, g{it,x}, {$G/git,...}) and has too many spellings or levels to read: bash would run it as one command with every spelling as its arguments, so it is refused, not read as a glob. Write the command out, or split it';
 const MAX_SPLIT_STRINGS = 256; // more than any real command: each one is judged by every rule
 const TOO_MANY_STRINGS = `more than ${MAX_SPLIT_STRINGS} command strings with their own quoting: split the command`;
 // PR 308 final check: the words after a shell's -c string are its $0, $1 ..., and run where the string names them. A
