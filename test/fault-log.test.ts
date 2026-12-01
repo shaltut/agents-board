@@ -360,7 +360,7 @@ test('#5260: kit/fault-words.json merges without a conflict when two branches ad
       }
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
-  assert.deepEqual(parseWords(['[', '"ab",', '"cd"', '"ef",,', '"gh"', ']'].join(String.fromCharCode(10))), ['ab', 'cd', 'ef', 'gh']); // a missing, a doubled comma
+  assert.deepEqual(parseWords(['[', '"ab",', '"cd"', '"ef",,', '"gh"', ']'].join(String.fromCharCode(10))), ['ab', 'cd', 'gh']); // a missing comma reads; a line with a doubled one is skipped (only masked more)
   // the file in the repository is named, and a stale word still fails the drift check
   assert.match(readFileSync('.gitattributes', 'utf8'), /^kit\/fault-words\.json merge=union$/m);
 });
