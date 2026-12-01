@@ -54,3 +54,19 @@ test('#4880: long runs of pipeline items and call operators are judged in linear
   }
   assert.deepEqual(slow, []);
 });
+
+// round two (PR 377 review at a515294): the 13 spellings that still ran the item, by statement not by spelling
+test('#4880 round two: the item run by any statement shape is refused; ordinary uses stay allowed', () => {
+  const refused = [
+    'gci | % { ${_}.Invoke() }', 'gci | % { $_ | iex }', 'gci | % { $r = & $_; $r }', 'gci | % { & "$_" }', "gci | % { $_.'Invoke'() }", 'gci | % { $_."Invoke"() }',
+    "gci | % { $_.PSObject.Methods['Invoke'].Invoke() }", 'gci | % { icm -sc $_ }', 'gci | % { $x = $_; & $x }', 'gci | % { & ${PSItem} }', 'gci | % { . ${_} }', 'gci | % { return & $_ }',
+    'gci | % { ($ps).AddScript($_) }', 'gci | % { $x.InvokeReturnAsIs($_) }', 'gci | % { [scriptblock]::Create($_) }', 'gci | % { Invoke-Command -ScriptBlock $_ }', 'gci | % { & $exe $_ }',
+  ];
+  const allowed = ['gci | % { $_.Name }', 'gci | % { & git -C $_ status }', 'gci | % { git -C $_ status }', 'gci | ? { $_.Length -gt 5 }', 'gci | % { "$_" }', 'gci | % { $_ | Out-String }'];
+  const bad: string[] = [];
+  for (const role of ROLES) for (const shell of ['powershell', undefined]) {
+    for (const c of refused) if (ask(c, role, shell).allow) bad.push(`${role} must refuse: ${c}`);
+    for (const c of allowed) if (!ask(c, role, shell).allow) bad.push(`${role} must allow: ${c}`);
+  }
+  assert.deepEqual(bad, []);
+});

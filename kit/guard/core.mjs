@@ -5686,10 +5686,18 @@ const PS_ITEM_CODE = [
   /\.getnewclosure[ \t]*\([ \t]*\)[ \t]*\.invoke/i,
 ];
 const PS_ITEM_REASON = "the pipeline item ($_) used as code ($_.Invoke(), . $_, & $_, iex $_, [scriptblock]::Create($_), Invoke-Command): it runs what the item holds, which no rule reads. Read the item as a value (a property, a comparison, a pipe) or name the command";
+// round two (PR 377): by statement, not by spelling. A command holding the item ($_, ${_}, $PSItem, ${PSItem}, any case) anywhere is
+// refused when it holds a way to run text as code (iex, Invoke-Expression, icm, Invoke-Command with any parameters, [scriptblock],
+// AddScript, InvokeReturnAsIs, .Invoke(, PSObject.Methods, a quoted member call), or a & or . call whose target is not a bare command
+// name (a variable, string, group, block or type) at any statement start. Accepted cost: ForEach-Object { & $exe $_ } refuses;
+// & git -C $_ status stays allowed. Each test is one linear pass with a bounded look
+const PS_ITEM = /\$(?:_|psitem)(?![\w:])|\$\{(?:_|psitem)\}/i;
+const PS_RUN_WORDS = /(?<![\w$-])(?:iex|invoke-expression|icm|invoke-command)(?![\w-])|\[scriptblock\]|addscript|invokereturnasis|\.invoke\w*\s*\(|psobject\.methods|\.\s*(?:'[^']{0,80}'|"[^"]{0,80}")\s*\(/i;
+const PS_CALL_TARGET = /(?:^|[;|{(=,\n]|&&|\|\||\breturn\b)[ \t]*[.&][ \t]*[$'"({\[@]/i;
 const psItemCode = (text) => {
   if (!text.includes('$')) return null;
-  const lower = text;
-  return PS_ITEM_CODE.some((re) => re.test(lower)) ? PS_ITEM_REASON : null;
+  if (PS_ITEM.test(text) && (PS_RUN_WORDS.test(text) || PS_CALL_TARGET.test(text))) return PS_ITEM_REASON;
+  return PS_ITEM_CODE.some((re) => re.test(text)) ? PS_ITEM_REASON : null;
 };
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
   if (!role) return null;
