@@ -3657,16 +3657,41 @@ const STAGE_CARRIERS = new Set(['docker', 'podman', 'kubectl', 'ssh', 'mosh', 'w
 // programs that only filter text and never run what they are given as a command word
 const TEXT_FILTERS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'tee', 'wc', 'head', 'tail', 'sort', 'uniq', 'cut', 'tr', 'jq', 'cat', 'diff', 'cmp', 'xxd', 'od', 'base64', 'column', 'fold', 'paste', 'rev', 'tac', 'nl', 'echo', 'printf', 'true', 'ls', 'stat']);
 const STAGE_CAP = 40;
+// programs that run the command given after their options: no option's value is skipped after them
+const EXEC_WRAPPERS = new Set(['firejail', 'unshare', 'flock', 'taskset', 'numactl', 'chrt', 'setpriv', 'bwrap', 'gosu', 'su-exec', 'systemd-run', 'proot', 'fakeroot', 'strace', 'ltrace', 'watch', 'winpty', 'sg', 'newgrp', 'dumb-init', 'tini', 'caffeinate', 'script', 'unbuffer', 'cpulimit', 'runcon', 'prlimit', 'chpst', 'setarch', 'schroot', 'proxychains', 'torsocks', 'time']);
 // THE command-word walker (PR 367 and PR 342 both use it): the index of the command word of a segment after assignments, shell keywords
-// (if then elif else do while until ! time coproc, a bracket), wrappers and their options with values. unreadable: the command word is
-// a variable or a substitution, or more words than the cap stand before it, so what runs is not known
+// (if then elif else do while until ! time coproc, a bracket, in PowerShell the call operators & and .), wrappers and their options
+// with values (env -S's value is a command string and is read as words). unreadable: the command word holds a $, a backtick or a
+// %NAME%, or more words than the cap stand before it, so what runs is not known. In PowerShell a bare $variable is a value, only
+// & $variable and . $variable run it. A closing } or ) starts nothing
 const SHELL_KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', 'coproc', '{', '(', '{(']);
-function commandWord(names, words) {
+const unq = (w) => (w ?? '').replace(/^["']|["']$/g, '');
+// env -S 'a b' / --split-string=a / -Sa: the value is a command string, so its words stand in the segment in its place
+function expandEnvSplit(words) {
+  const out = [];
+  let env = false, expanded = 0;
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k], u = unq(w);
+    if (cmdName(u) === 'env') env = true;
+    let value = null;
+    if (env && expanded < 64) {
+      if ((u === '-S' || u === '--split-string') && k + 1 < words.length) { value = unq(words[++k]); } else if (/^-S./.test(u) && !u.startsWith('--')) value = u.slice(2); else if (u.startsWith('--split-string=')) value = u.slice(15); // (the option itself goes: its value's words stand in its place)
+    }
+    if (value === null) { out.push(w); continue; }
+    expanded++;
+    out.push(...(value.match(GIT_TOKEN) ?? []).slice(0, 200)); // (the words of the value replace it)
+  }
+  return out;
+}
+function commandWord(names0, words0, ps = false) {
+  const words = words0.some((w) => /^-S|^--split-string/.test(unq(w))) ? expandEnvSplit(words0) : words0;
+  const names = words === words0 ? names0 : words.map((w) => cmdName(w));
   let i = 0, wrapper = '';
+  if (unq(words[0]) === '}' || unq(words[0]) === ')') return { i: 0, head: '', unreadable: false, words, names };
   for (; i < names.length && i < STAGE_CAP; i++) {
-    const w = (words[i] ?? '').replace(/^["']|["']$/g, ''), n = names[i];
+    const w = unq(words[i]), n = names[i];
     if (/^[A-Za-z_]\w*=/.test(w)) continue; // an assignment before the command
-    if (SHELL_KEYWORDS.has(w) || SHELL_KEYWORDS.has(n)) { wrapper = ''; continue; }
+    if (SHELL_KEYWORDS.has(w) || SHELL_KEYWORDS.has(n) || (ps && (w === '&' || w === '.'))) { wrapper = ''; continue; }
     if (STAGE_WRAPPERS.has(n)) { wrapper = n; continue; } // (wrappers nest: env nice timeout 5 bash)
     if (wrapper && w.startsWith('-')) { // an option of the wrapper, and its value when it takes one (glued -I{} and --opt=v are one word)
       const base = w.includes('=') ? w.slice(0, w.indexOf('=')) : w.length > 2 && !w.startsWith('--') ? w.slice(0, 2) : w;
@@ -3678,44 +3703,100 @@ function commandWord(names, words) {
     if (wrapper === 'xargs' && w === '{}') continue;
     break;
   }
-  if (i >= STAGE_CAP) return { i, head: '', unreadable: true }; // more wrappers and options than the guard reads (fail closed)
-  const first = (words[i] ?? '').replace(/^["']/, '');
-  // (not the pipeline item of a PowerShell block, % { $_.Length }: a member of it is a value, never a command)
-  if (/^(?:\$|%\w[^%\s]*%|\x60)/.test(first) && !/^\$(?:_|PSItem)(?:\.\w|$)/i.test(first)) return { i, head: '', unreadable: true }; // a command word from a variable or a substitution
-  return { i, head: names[i] ?? '', unreadable: false };
+  if (i >= STAGE_CAP) return { i, head: '', unreadable: true, words, names }; // more wrappers and options than the guard reads (fail closed)
+  const first = unq(words[i]);
+  const holds = /[$\x60]|^%\w[^%\s]*%/.test(first);
+  // in PowerShell a bare variable (also a member of one) is a value; only & $x or . $x runs it
+  const called = !ps || (i > 0 && (unq(words[i - 1]) === '&' || unq(words[i - 1]) === '.'));
+  if (holds && called) return { i, head: '', unreadable: true, words, names };
+  return { i, head: names[i] ?? '', unreadable: false, words, names };
 }
-function stageIsShell(names, words) {
-  const isShell = (n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n);
-  const { i, head, unreadable } = commandWord(names, words);
-  if (unreadable) return true;
-  if (isShell(head)) return true;
-  // awk runs a command with system() or a pipe or getline, and sed with the e command or the e flag of s: the input is then commands
-  if (/^(?:awk|gawk|mawk|nawk)$/.test(head) && /system\s*\(|\|\s*"|\|\s*getline|getline|print\s*\||printf[^;]*\|/.test(words.slice(i + 1).join(' '))) return true;
-  if (head === 'sed' && /(?:^|[;{'"\s])e(?:[\s;}'"]|$)|(?:^|[;{'"\s])s([^\w\s]).*?\1.*?\1[a-z]*e/.test(words.slice(i + 1).join(' '))) return true;
-  if (TEXT_FILTERS.has(head)) return false;
-  if (STAGE_CARRIERS.has(head)) return names.slice(i + 1).some(isShell);
-  if (head === '') return false;
-  // an unknown command word: a shell as one of its first two positional words (unshare -r bash, flock /tmp/l bash, taskset 1 bash) runs it;
-  // an option's value after a long option (--target bash) and a word after a script file (run.py sh) do not count
-  let seen = 0;
-  for (let k = i + 1; k < words.length && k < i + 1 + 24; k++) {
-    const w = words[k].replace(/^["']|["']$/g, '');
-    if (w.startsWith('--')) { if (!w.includes('=')) k++; continue; }
-    if (w.startsWith('-') && w.length > 1) continue;
-    if (isShell(names[k])) return true;
-    if (STAGE_SCRIPT.test(w) || ++seen >= 2) return false;
+// a sed script read in one pass, not by a regex: the commands, each s command's three delimited parts (backslash escapes honoured)
+// and then its flags; an e command, or an e among an s command's flags, runs a command. words: the arguments after sed
+function sedRunsCommands(args) {
+  const scripts = [];
+  for (let k = 0; k < args.length; k++) {
+    const a = unq(args[k]);
+    if (a === '-e' || a === '--expression') { if (k + 1 < args.length) scripts.push(unq(args[++k])); } else if (a.startsWith('--expression=')) scripts.push(a.slice(13));
+    else if (/^-[A-Za-z]*e$/.test(a) && k + 1 < args.length && !/^-[A-Za-z]*[fs]/.test(a)) scripts.push(unq(args[++k]));
+    else if (!a.startsWith('-') && !scripts.length) scripts.push(a); // the first plain word is the script when no -e was given
+  }
+  for (const t of scripts) {
+    let i = 0;
+    const n = Math.min(t.length, 100000);
+    const skipPart = (d) => { while (i < n && t[i] !== d) { if (t[i] === '\\') i++; i++; } i++; };
+    while (i < n) {
+      while (i < n && /[\s;{}!]/.test(t[i])) i++;
+      // an address: numbers, $, a step, a regex /../ or \c..c with flags, a range
+      for (;;) {
+        if (/[\d$,~+]/.test(t[i] ?? '')) { i++; continue; }
+        if (t[i] === '/' || (t[i] === '\\' && i + 1 < n)) { const d = t[i] === '\\' ? t[i + 1] : '/'; i += t[i] === '\\' ? 2 : 1; skipPart(d); while (/[IM]/.test(t[i] ?? '')) i++; continue; }
+        break;
+      }
+      while (i < n && /[\s!]/.test(t[i])) i++;
+      const c = t[i++];
+      if (c === undefined) break;
+      if (c === 'e') return true;
+      if (c === 's') {
+        const d = t[i++];
+        if (d === undefined) break;
+        skipPart(d); skipPart(d);
+        while (i < n && /[A-Za-z0-9]/.test(t[i])) { if (t[i] === 'e') return true; i++; }
+      } else if (c === 'y') { const d = t[i++]; if (d === undefined) break; skipPart(d); skipPart(d); } else if (/[aic]/.test(c) || /[rwRWbtT:lLqQ]/.test(c)) { while (i < n && t[i] !== '\n' && !(/[rwRWbtT:lLqQ]/.test(c) && t[i] === ';')) i++; }
+    }
   }
   return false;
 }
-function segmentRunsShell(text) {
-  const names = (text.replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
+// awk runs a command with system(, a pipe to a string (| "cmd"), |&, or a pipe into getline ("cmd" | getline); a bare getline reads a file
+const AWK_RUNS = /system\s*\(|\|\s*["']|\|&|\|\s*getline/;
+function stageIsShell(names0, words0, ps = false) {
+  const isShell = (n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n);
+  const { i, head, unreadable, words, names } = commandWord(names0, words0, ps);
+  if (unreadable) return true;
+  if (isShell(head)) return true;
+  const rest = words.slice(i + 1);
+  if (/^(?:awk|gawk|mawk|nawk)$/.test(head) && AWK_RUNS.test(rest.join(' '))) return true;
+  if (head === 'sed' && sedRunsCommands(rest)) return true;
+  // find runs a command with -exec, -execdir, -ok and -okdir
+  if (head === 'find' && rest.some((w) => /^-(?:exec|execdir|ok|okdir)$/.test(unq(w)))) return true;
+  if (TEXT_FILTERS.has(head)) return false;
+  if (STAGE_CARRIERS.has(head)) return names.slice(i + 1).some(isShell);
+  if (head === '') return false;
+  // an unknown command word: a shell among its next 8 positional words (unshare -r bash, flock /tmp/l bash, taskset 1 env bash) runs it;
+  // options are skipped (a long option's value, --target bash, too) and a script file ends the look (run.py sh); more than 40 words of
+  // options is a shell (fail closed)
+  let seen = 0;
+  for (let k = i + 1, looked = 0; k < words.length; k++) {
+    if (++looked > STAGE_CAP) return true;
+    const w = unq(words[k]);
+    // (a long option's value is skipped, --target bash, except after a program whose job is to run the command that follows its options)
+    if (w.startsWith('--')) { if (!w.includes('=') && !EXEC_WRAPPERS.has(head)) k++; continue; }
+    if (w.startsWith('-') && w.length > 1) continue;
+    if (isShell(names[k])) return true;
+    if (STAGE_SCRIPT.test(w) || ++seen >= 8) return false;
+  }
+  return false;
+}
+// the words of a segment as the walker reads them: redirects and their targets taken out, then split as the shell splits
+const REDIRECT_AND_TARGET = /(?<![\w-])\d*[<>]{1,3}&?[ \t]*(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s;&|()]+)/g;
+function segmentRunsShell(text, ps = false) {
+  const words = (text.includes('<') || text.includes('>') ? text.replace(REDIRECT_AND_TARGET, ' ') : text).match(GIT_TOKEN) ?? [];
+  const names = words.map((w) => cmdName(w));
   // script runs a shell on its input; further on in a stage the word is only a name (tee script)
   // (and source or . of the stdin device, which runs what it is given)
-  const shell = names[0] === 'script' || stageIsShell(names, text.replace(/[<>]+/g, ' ').match(WORD) ?? []) || sourcesInput(text);
+  const shell = names[0] === 'script' || stageIsShell(names, words, ps) || sourcesInput(text);
   return shell && !SEARCHES.has(names[0]) && !runsOwnCode(text.match(GIT_TOKEN) ?? []);
 }
-function stdinFed(raw, segments) {
-  const runs = segments.map((m) => segmentRunsShell(m[0]));
+function stdinFed(raw, segments, ps = false) {
+  // (a segment that follows a single & in PowerShell is the target of the call operator: & $x)
+  // (a segment right after a } is the rest of a word, ${HOME} $(date), never a command: a group's close is followed by a separator; one right
+  // after a { with no blank is the inside of ${ } or {a,b}. Neither starts a command, so neither is a shell)
+  const runs = segments.map((m) => {
+    const before = raw[m.index - 1] ?? '';
+    // ({} on its own, xargs -I{}, is a placeholder: the text after it is the rest of that stage, which the loop below joins)
+    if ((before === '}' && raw[m.index - 2] !== '{') || (before === '{' && !/^\s/.test(m[0]))) return false;
+    return segmentRunsShell(ps && /(?<!&)&[ 	]*$/.test(raw.slice(Math.max(0, m.index - 12), m.index)) ? `& ${m[0]}` : m[0], ps);
+  });
   let lastPiped = 0, pending = false, end = 0;
   for (const [k, m] of segments.entries()) {
     pending ||= PIPE_END.test(raw.slice(end, m.index));
@@ -3962,14 +4043,31 @@ function sameLinesOnce(text) {
   return [...new Set(lines)].join('\n');
 }
 const PRINTF_STAGE = /^[\s({]*(?:(?:[A-Za-z_]\w*=\S*|builtin|command)\s+)*printf(?![\w-])/;
-function fedPayloads(command) {
+// (fail closed) a -n declaration, any eval, a declare, typeset, local, export or readonly word with a quote or [ in its name part, and an
+// array-element assignment set a variable the reader does not see. One pass over the statements; each test is anchored at a word or the
+// statement's start, so it is linear and has no bound to run past
+function setsUnseen(raw) {
+  if (/(?<![\w.-])eval(?![\w-])/.test(raw)) return true;
+  for (const stmt of raw.split(/[;&|\n]+/)) {
+    const t = stmt.trim();
+    if (!t) continue;
+    if (/^[A-Za-z_]\w*\[[^\]]*\][ \t]*\+?=/.test(t)) return true; // c[0]=x
+    if (!/^(?:declare|typeset|local|export|readonly)\b/.test(t)) continue;
+    for (const w of t.split(/[ \t]+/)) {
+      if (/^-[A-Za-z]*n/.test(w)) return true; // a nameref
+      if (/^[A-Za-z_]*["'\[]/.test(w) || /^["']/.test(w)) return true; // a quoted or bracketed name part
+    }
+  }
+  return false;
+}
+function fedPayloads(command, ps = false) {
   // (stripping only removes text, so a command with none of these marks has none after it: the strip is the costly step)
   const typed = String(command ?? '');
   if (!typed.includes('|') && !typed.includes('<<<') && !typed.includes('<(')) return [];
   const raw = blankComments(stripMessages(typed));
   if (!raw.includes('|') && !raw.includes('<<<') && !raw.includes('<(')) return [];
   const segments = [...raw.matchAll(SEGMENT)];
-  const fed = stdinFed(raw, segments);
+  const fed = stdinFed(raw, segments, ps);
   const out = [];
   const add = (text, seg) => { if (text && text !== seg && !out.includes(text)) out.push(text); };
   // a rewrite between a text the guard can read (an echo, a printf, a here-string, a heredoc) and the shell it is piped into: what
@@ -4003,7 +4101,7 @@ function fedPayloads(command) {
   for (const [n, count] of assignedAt) if (count > (leadingAt.get(n) ?? 0)) unknownNames.add(n);
   // (fail closed) a -n declaration, any eval, a declare, typeset, local, export or readonly word with a quote or [ in its name part, and
   // an array-element assignment set a variable the reader does not see: every variable is then unknown
-  const noVars = /(?<![\w.-])(?:declare|typeset|local)[ \t]+(?:-[A-Za-z]*n|[^;&|\n]{0,200}[ \t]-[A-Za-z]*n)|(?<![\w.-])eval(?![\w-])|(?<![\w.-])(?:declare|typeset|local|export|readonly)[ \t]+(?:-[\w-]+[ \t]+)*[A-Za-z_]*["'\[]|(?<![\w$.-])[A-Za-z_]\w*\[[^\]\n]{0,200}\][ \t]*\+?=/.test(raw);
+  const noVars = setsUnseen(raw);
   // each process substitution, with the segment it is in: one handed to a shell is its input, and one in a stage that feeds a
   // shell (cat - <(echo x) | bash) changes what the shell gets in a way the guard does not follow
   const substitutions = [];
@@ -7252,7 +7350,7 @@ export function evaluate(req) {
         }
       }
       if (readings(command).some(unplacedRedirect)) return block('input', UNPLACED);
-      const fed = fedPayloads(command);
+      const fed = fedPayloads(command, shell === 'powershell');
       if (fed === null) return block('input', FED_UNREADABLE);
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
       for (const payload of fed) {
