@@ -4271,6 +4271,7 @@ drop function if exists cb._agents_words cascade;
 drop function if exists cb._kept cascade;
 drop function if exists cb._for_fits cascade;
 drop function if exists cb._claimable_any cascade;
+drop function if exists cb._gated cascade;
 drop function if exists cb.work_still_open cascade;
 drop function if exists cb._offerable cascade;
 drop function if exists cb._busy cascade;
@@ -5002,12 +5003,19 @@ create function cb._for_fits(t cb.tasks, a text) returns boolean language sql st
       or cardinality(cb._for_agents(t.labels)) = 0 or cb._agent(a) = any(cb._for_agents(t.labels))
 $$;
 
+-- #5235: a card the lead parked: tagged gated, or a title that starts with [GATED]. Never handed out by cb next, cb start,
+-- the relay's offers or cb tick; its assignee keeps it. A card that only mentions the word in its title is no parked card.
+create function cb._gated(t cb.tasks) returns boolean language sql immutable as $$
+  select 'gated' = any(t.labels) or t.title ~* '^\s*\[gated\]'
+$$;
+
 -- Everything but the for: labels (#4593 split it out: cb._for_skipped names what only a label kept from a).
 create function cb._claimable_any(t cb.tasks, a text) returns boolean language sql stable as $$
   select case
     when cb._closing(a) then false
     -- #4559: the one place "no new work" lives: cb next, the cb start preview, the relay's offers and cb tick's "can take"
     when not cb._live(t.project) then false
+    when cb._gated(t) and t.assignee is distinct from a then false
     -- #4972: in a project without stages, reviewer/qa/investigator seats only claim cards assigned to them (builders take unassigned Next cards)
     when not cb._pipeline(t.project) then
       coalesce(t.assignee = a, false) or coalesce(cb._role(a) not in ('reviewer', 'qa', 'investigator'), true)
@@ -5039,10 +5047,13 @@ $$;
 
 -- #4593: why cb next found nothing for a: the Next cards of the project a could take but for their for: labels (review 100
 -- F7: never a card its role could not take anyway), as "#660: waiting for a Codex seat" (at most 5), or null.
+-- #5235: and the parked (gated) cards it passed, as "#3739: parked (gated)"
 create function cb._for_skipped(project text, a text) returns text language sql stable as $$
-  select string_agg(format('#%s: waiting for %s', t.id, cb._agents_words(cb._for_agents(t.labels))), ', ' order by t.id)
+  select string_agg(case when cb._gated(t) then format('#%s: parked (gated)', t.id)
+                         else format('#%s: waiting for %s', t.id, cb._agents_words(cb._for_agents(t.labels))) end, ', ' order by t.id)
     from (select t.* from cb.tasks t where t.status = 'next' and t.project = $1 and t.assignee is null
-            and not cb._for_fits(t, $2) and cb._claimable_any(t, $2)
+            and (cb._gated(t) and cb._live($1) and not cb._closing($2)
+                 or (not cb._for_fits(t, $2) and cb._claimable_any(t, $2)))
           order by t.id limit 5) t
 $$;
 
