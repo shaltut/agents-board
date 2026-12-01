@@ -117,3 +117,27 @@ test('#4880 round four: pwsh strings in a bash seat, substitutions in a search, 
   }
   assert.deepEqual(bad, []);
 });
+
+// round five (PR 377 review at b39bee4): any child-shell word in a command holding the item refuses unless it runs -File with a literal path
+test('#4880 round five: child shells by name or path, Add-Type and pipes into a shell are run words; command words only; bash seats judge pwsh strings', () => {
+  const PSH = '/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe';
+  const refused = [
+    `gci | % { ${PSH} -c $_ }`, 'gci | % { cmd /c $_ }', 'gci | % { pwsh --command $_ }', 'gci | % { pwsh /Command $_ }', 'gci | % { $_ | pwsh }', 'gci | % { $_ | powershell -nop -c - }', 'gci | % { Add-Type $_ }',
+    'gci | % { findstr x (iex $_) }', 'gci | % { sh $_ }', 'gci | % { bash -c $_ }', 'gci | % { pwsh -Comm $_ }', 'gci | % { pwsh -File $_ }', 'gci | % { ii $_ }', 'gci | % { Start-Process $_ }', 'gci | % { & ii $_ }',
+  ];
+  const allowed = [
+    "gci | % { $_.Name -replace 'ii','x' }", 'Write-Host "saps and ii $_"', "gci | % { $_.Name -replace 'saps','x' }", 'gci | % { pwsh -File build.ps1 $_ }', 'gci | % { & git -C $_ status }', 'gci | % { $_.Name -sync }',
+  ];
+  const inBash = [`${PSH} -c 'gci | % { iex $_ }'`, "powershell.exe -c 'gci | % { cmd /c $_ }'", "pwsh -NoProfile -c 'gc jobs.txt | % { iex $_ }'", "pwsh -c 'gci | % { findstr x (iex $_) }'"];
+  const bashAllowed = ["grep -rn 'pwsh -c $_' kit/", 'rg -n "powershell.exe -c \$_" kit/', "grep -rn 'iex $_' kit/guard/", "pwsh -c 'gci | % { $_.Name }'", 'echo $_ | sh'];
+  const bad: string[] = [];
+  for (const role of ROLES) {
+    for (const shell of ['powershell', undefined]) {
+      for (const c of refused) if (ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must refuse: ${c}`);
+      for (const c of allowed) if (!ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must allow: ${c}`);
+    }
+    for (const c of inBash) if (ask(c, role, 'bash').allow) bad.push(`${role} bash must refuse: ${c}`);
+    for (const c of bashAllowed) if (!ask(c, role, 'bash').allow) bad.push(`${role} bash must allow: ${c}`);
+  }
+  assert.deepEqual(bad, []);
+});
