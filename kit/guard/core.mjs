@@ -1852,13 +1852,13 @@ export function secretPath(path, listing = false) {
 // text is judged too. #4589: the joined text is judged as well as the raw lines (rawAndJoined, as for the fence, #4587):
 // cat \<newline>.env split the reader from the name, and .e\<newline>nv hid the name from the cheap test.
 // (called through, not built here: rawAndJoined is defined further down)
-// #5209: the name as a shell reads it: $'\x65' pieces decoded, quote pairs and a backslash before a character taken out
+// #5209: the name as a shell reads it: $'\x65' pieces decoded, quote pairs and a backslash before a letter or digit taken out
 // (.$'\x65'nv, .en\v), judged beside the command as written, never instead of it. Only when the text has either mark
 const NAME_MARKS = /\\|\$'/;
 const QUOTE_PAIRS = /'([\w.-]{0,40})'|"([\w.-]{0,40})"/g;
 function spelledOut(command) {
   if (!NAME_MARKS.test(command)) return null;
-  const plain = revealed(command).replace(QUOTE_PAIRS, (_all, a, b) => a ?? b).replace(/\\(?=[^\s\\])/g, '');
+  const plain = revealed(command).replace(QUOTE_PAIRS, (_all, a, b) => a ?? b).replace(/\\(?=\w)/g, '');
   return plain === command ? null : plain;
 }
 function secretRead(raw, shell) {
