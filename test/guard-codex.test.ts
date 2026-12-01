@@ -537,12 +537,24 @@ test('a string handed on is judged on its own text, and its outer command on its
 // the item that starts the block needs a property: where an outer shell fills in $_, a bare one is a program's path
 test('a bare item and a double-quoted wrapper are judged as before (#4865)', () => {
   const refused = [
-    'Get-Process | % { $_ }', 'Get-Process | % { $PSItem }', "Get-ChildItem | Where-Object { $_ -like '*.ts' }",
+    'Get-Process | % { $_ }', 'Get-Process | % { $PSItem }',
     // bash and PowerShell both fill $_ in inside double quotes, before pwsh reads the string
     'pwsh -NoProfile -Command "Get-Process | % { $_ }"', 'pwsh -NoProfile -Command "Get-Process | Where-Object { $_.Name -eq \'node\' }"',
     'powershell.exe -NoProfile -NonInteractive -c "Get-Process | ? { $_.Id -gt 4 }"',
   ];
   for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+// #5010: where the shell is known to be PowerShell (a Windows Codex seat), a bare item that a comparison follows leads a filter
+// block too. Where it is not, a shell may fill $_ in first, so it is judged as before
+test('#5010: a bare item followed by a comparison is a filter on Windows only', () => {
+  const bare = ["Get-ChildItem | Where-Object { $_ -like '*.ts' }", "Get-Content x.log | ? { $_ -match 'a' -and $_ -notmatch 'b' }"];
+  for (const c of bare) {
+    assert.deepEqual(winSeat(c), {}, c);
+    assert.equal(winSeat(c, 'linux').hookSpecificOutput?.permissionDecision, 'deny', c);
+  }
+  for (const c of ['Get-Process | % { $_ python }', "Get-Process | ? { $_ -eq 'a'; python }", 'Get-Process | ? { $_ -eq $x }', "Get-Process | ? { $_ -eq 'a' } | & $y", 'Get-Process | % { $_ }'])
+    assert.equal(winSeat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
 });
 
 // how a handed-on string reads hangs on the outer shell's quoting, so only a command typed directly is spared
