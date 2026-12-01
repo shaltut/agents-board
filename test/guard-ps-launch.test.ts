@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
 
-const ask = (command: string, role = 'builder') => evaluate({ tool: 'shell', command, role, shell: 'powershell', protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+const ask = (command: string, role = 'builder', shell = 'powershell') => evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
 const PUSH = /protected branch main/;
 const refused = (rows: string[], role = 'builder', why?: RegExp) => {
   for (const c of rows) {
@@ -64,6 +64,40 @@ test('Start-Process with an argument list the guard cannot read, handed to git, 
   passes(["Start-Process git -ArgumentList 'status'"], 'reviewer');
   // (a variable as the argument list is refused as a filled-in word already on main; with the list read out it is the same push)
   refused(["$a = 'push','origin','main'; Start-Process git -ArgumentList $a", "$a = 'push origin main'; Start-Process git -ArgumentList $a", '$a = push,origin,main; git @a', "$a = 'origin','main'; git push @a"]);
+});
+
+// PR 369 round two
+test('scoped splats, an element assignment and a program that is not named are read or refused', () => {
+  refused([
+    "$global:a = 'push','origin','HEAD:main'; git @global:a", "$script:a = 'push','origin','main'; git @script:a", "$local:a = 'push','origin','main'; git @local:a",
+    "$a = 'push','origin','main'; Start-Job { git @using:a }", "$a = 'push','origin','main'; Start-Job -ScriptBlock { & git @using:a }",
+  ], 'builder', PUSH);
+  refused([
+    "$a = 'push','origin','feat'; $a[2] = 'HEAD:main'; git @a", "$a = 'push','origin','feat'; $a[2]='main'; & git @a", "$a = 'push','origin','main'; $a[0] = 'status'; git @a",
+    '$git = (Get-Command git).Source; $a = "push","origin","main"; & $git @a', "$a = 'push','origin','main'; & (Get-Command git) @a", "$a = 'push','origin','main'; . git @a",
+    "$a = 'push','origin','main'; & $g @a", "$a = 'push','origin','main'; & (Resolve-Path git.exe) @a",
+  ]);
+  passes(["$git = 'git'; $a = 'status'; & $git @a", "$a = 'status'; . git @a"]);
+});
+
+test('only PowerShell command words are read: text in quotes, and any other shell, are as on main', () => {
+  const ok = ["git commit -m 'docs: start git push with a feature branch'", 'cb log 1 "start git push origin main is refused"', "echo 'git @a'"];
+  for (const c of ok) {
+    assert.deepEqual(ask(c), { allow: true }, `powershell: ${c}`);
+    assert.deepEqual(ask(c, 'builder', 'bash'), { allow: true }, `bash: ${c}`);
+  }
+  // another shell reads @a and start as something else, so a PowerShell reading is not made of its commands
+  for (const c of ["$a = 'push','origin','main'; git @a", "Start-Process git -ArgumentList 'push origin main'"]) assert.deepEqual(ask(c, 'builder', 'bash').allow !== undefined, true, c);
+  refused(["Start-Process git -ArgumentList 'push origin main'; echo 'x'", "echo 'x'; Start-Process git -ArgumentList 'push origin main'", "$p = Start-Process git -ArgumentList 'push origin main' -PassThru"], 'builder', PUSH);
+});
+
+test('the readings grow with the text: many assignments, splats and Start-Process words', () => {
+  const t = (c: string) => { const t0 = Date.now(); ask(c); return Date.now() - t0; };
+  const rows = [(n: number) => `${"$a = 'x'; ".repeat(n)}${'git @a; '.repeat(n)}`, (n: number) => 'start '.repeat(n), (n: number) => `${"$a = 'x'; ".repeat(n)}git ${'@a '.repeat(n)}`, (n: number) => `git ${'@a '.repeat(n)}`];
+  for (const row of rows) {
+    const small = t(row(4000)), big = t(row(40000));
+    assert.ok(big < 8000 && big < 30 * Math.max(small, 30), `${row(2).slice(0, 30)}: ${small} ms then ${big} ms`);
+  }
 });
 
 test('the readings stay linear', () => {
