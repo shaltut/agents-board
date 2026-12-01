@@ -1,0 +1,43 @@
+// #5190(e): explicit restarts request a graceful handoff, then retain a bounded, fresh-PID-only fallback.
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { seatLockHolder } from './bridge.ts';
+
+// One Pi wait (15 s), one bounded receipt flush (at most 40 s), plus watchdog/bridge slack. A hung relay still gives way.
+export const RESTART_GRACE_MS = 60_000;
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const request = (file: string): { pid: number; at: number } | undefined => {
+  try { const x = JSON.parse(readFileSync(file, 'utf8')); return Number.isSafeInteger(x.pid) && Number.isFinite(x.at) ? x : undefined; }
+  catch { return undefined; }
+};
+export function restartRequested(file: string, pid: number, since = 0) {
+  const r = request(file);
+  return r?.pid === pid && r.at >= since && Date.now() - r.at <= RESTART_GRACE_MS + 5000;
+}
+export function clearRestart(file: string, pid: number) {
+  if (request(file)?.pid === pid) rmSync(file, { force: true });
+}
+
+export async function cooperativeRestart(o: { lock: string; file: string; pid: number; relaunch: () => unknown; log: (m: string) => void }) {
+  const tmp = `${o.file}.tmp.${process.pid}`;
+  rmSync(tmp, { force: true });
+  try { writeFileSync(tmp, JSON.stringify({ pid: o.pid, at: Date.now() }), { mode: 0o600, flag: 'wx' }); renameSync(tmp, o.file); }
+  finally { rmSync(tmp, { force: true }); }
+  for (const end = Date.now() + RESTART_GRACE_MS; Date.now() < end; await wait(100)) {
+    const held = seatLockHolder(o.lock);
+    if (held && held !== o.pid) { clearRestart(o.file, o.pid); return true; }
+    if (!restartRequested(o.file, o.pid)) return true; // old relay acknowledged: its handoff launches the replacement
+    if (!alive(o.pid)) break;
+  }
+  // Only a currently fresh holder is safe to signal; a stale lock may name a reused PID belonging to another program.
+  if (seatLockHolder(o.lock) === o.pid) {
+    o.log('relay restart grace expired; fallback stops the fresh lock holder');
+    try { process.kill(o.pid, 'SIGKILL'); } catch {}
+    await wait(250);
+    if (seatLockHolder(o.lock) === o.pid) { o.log('relay restart fallback could not stop its fresh holder'); return false; }
+  }
+  const held = seatLockHolder(o.lock);
+  clearRestart(o.file, o.pid);
+  if (!held) o.relaunch();
+  return true;
+}
