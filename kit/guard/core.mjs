@@ -1004,6 +1004,80 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   return null;
 }
 const GIT = new Set(['git']);
+// The exec path (#5251, the lead's ruling): the helpers and the plumbing live in the folder git --exec-path names, and a variable, a
+// listing, a glob, a join or a quote can spell any of them, so nothing is read for where a program starts, and git's own reading of
+// the flag (any word that starts with --exec-path is the flag) is not followed either.
+// (1) a word ANYWHERE that starts with --exec (any case), read after dropping quotes, backslashes, ${...}, $(...), backticks and braces,
+//     refuses the command for every role, unless the whole command is the plain print (git --exec-path alone, with global options or an
+//     output redirect). --exec-path=<dir> is not exempt. A word that only holds it later (-S--exec-path, a quoted message) is no hit.
+// (2) any word that names a git-core or libexec/git folder (either slash, any case) refuses the command, wherever it sits, an
+//     assignment's value included.
+// (3) a path whose last part starts with git- and holds a variable, a backtick or a glob refuses (git-r*te-https, git-$n-pack).
+// The accepted cost, named in the PR body: echo, cb log or man text with a word that starts --exec, git grep -- --exec-path, and ls or
+// reading of git-core. Each test is over one word, or over the text once: linear
+// the text with what a word's spelling can hide taken out, so --exec-pa${e}th, --exec-{path,}, --exec-pa$('th') and --exec-pat`h` read
+// as the words they can be
+function plainWords(command) {
+  let text = command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' '); // ($IFS is a blank)
+  // expansions and backticks come out whole (innermost first, a bounded number of times), then quotes, backslashes and braces
+  for (let pass = 0; pass < 4 && /\$\(|\$\{|`/.test(text); pass++) {
+    text = text.replace(/\$\([^()]*\)|\$\{[^{}]*\}|`[^`]*`/g, '');
+  }
+  // (a backtick left over, with no partner, is dropped too: pwsh --e`xec-path)
+  return text.replace(/["'\\{},`]/g, '').split(/[\s;&|()<>]+/);
+}
+// the same words with the expansion markers taken out and what they hold kept (the words inside $(git --exec-path) are read too)
+function plainWordsKept(command) {
+  return command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ').replace(/\$[({]|[`)}]/g, ' ').replace(/["'\\{},]/g, '').split(/[\s;&|()<>]+/);
+}
+// a third reading (round eight): ${...} dropped whole, then the marks of $( ) and backticks, quotes, backslashes, braces and commas REMOVED, not
+// blanked, so a flag spelled inside a substitution (p=$(git -{-,}exec-path), $(git --ex${e}ec-path), pwsh git --e`xec-pat`h) reads as one word
+// (round nine) over k = 0..3: the innermost $( ), ${ } and backtick pair dropped k times first (an empty substitution inside an outer one:
+// p=$(git --e$(true)xec-path), --e$(:;)xec-path, pwsh $(git --e$(@())xec-path)), then the marks removed. Four readings, each linear
+const GONE_INNER = /\$\((?:[^()$`]|\$(?![({])|\([^()]*\))*\)|\$\{[^{}]*\}|`[^`]*`/g;
+function plainWordsGone(command) {
+  let text = command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ');
+  const words = [];
+  for (let k = 0; k < 4; k++) {
+    words.push(...text.replace(/\$\(|[)(`"'\\{},]/g, (m) => (m === '(' ? ' ' : '')).split(/[\s;&|<>]+/));
+    const next = text.replace(GONE_INNER, '');
+    if (next === text) break;
+    text = next;
+  }
+  return words;
+}
+// the whole command is git, global options (-c and -C take a value) and --exec-path, then at most an output redirect
+function isExecPathPrint(plain) {
+  const words = plain.trim().split(/\s+/);
+  if (!/^git(?:\.exe)?$/i.test(words[0] ?? '')) return false;
+  let i = 1;
+  while (i < words.length && words[i].toLowerCase() !== '--exec-path') {
+    if (!/^-/.test(words[i])) return false;
+    i += words[i] === '-c' || words[i] === '-C' ? 2 : 1;
+  }
+  if (i >= words.length) return false;
+  const rest = words.slice(i + 1);
+  return rest.length === 0 || (rest.length === 1 && /^[12]?>>?\S+$|^2>&1$/.test(rest[0])) || (rest.length === 2 && /^[12]?>>?$/.test(rest[0]));
+}
+const PLUMBING_NAME = /git-(?:remote-|receive-pack|http-push|send-pack|daemon|svn|lfs)|remote-(?:https?|ftps?|ext|fd)|(?:receive|send)-pack|http-push/i;
+function execPathProgram(command) {
+  {
+    // (the print is the plain spelling only: git -""-exec-path is the same print, but a quote or a backslash in the flag is how the helper is spelled)
+    const plain = command.replace(/\\\r?\n/g, '');
+    if ((plainWords(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsKept(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsGone(command).some((w) => w.toLowerCase().startsWith('--exec'))) && !isExecPathPrint(plain)) return '--exec-path';
+  }
+  if (/git-core|libexec[\\/]git|git-/i.test(command)) {
+    // one test per word, each over that word alone: linear
+    for (const word of command.replace(/\\\r?\n/g, '').replace(/["']/g, '').split(/[\s;&|()]+/)) {
+      if (word.length < 5) continue;
+      if (/git-core|libexec[\\/]git/i.test(word)) return word.slice(0, 60);
+      const last = word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1);
+      if (/^git-/i.test(last) && /[$`*?\[]/.test(last)) return word.slice(0, 60);
+    }
+  }
+  return null;
+}
+const GIT_PROGRAMS = new Set(['git-http-push', 'git-send-pack', 'git-receive-pack', 'git-daemon', 'git-svn', 'git-lfs', 'git-remote-*']);
 // the index of git's subcommand: past git's own options (git -C <path> -c k=v push)
 function gitSub(w, i) {
   let j = i + 1;
@@ -1175,6 +1249,27 @@ function configEnvAlias(x) {
   if (k === 'XDG_CONFIG_HOME') return true; // #4661 B3: git reads $XDG_CONFIG_HOME/git/config, which can hold an alias
   if (k === 'GIT_CONFIG_PARAMETERS' || /^GIT_CONFIG_KEY_\d+$/.test(k)) return /(?:^|['"\s])(?:alias|include|includeif)\./i.test(m[2]);
   return (k === 'GIT_CONFIG' || k === 'GIT_CONFIG_GLOBAL' || k === 'GIT_CONFIG_SYSTEM') && !CONFIG_NULL.test(m[2]);
+}
+// #5251: a git remote helper (remote-http, remote-https, remote-ftp, remote-ftps, remote-ext, any remote-*) takes a push on its
+// stdin; receive-pack writes refs without git push's branch rules; daemon with receive-pack enabled serves pushes; svn dcommit
+// pushes to a server; lfs push uploads objects (no ref moves: refused for the read-only roles only). name: the program's name
+// without git- and in lower case; args: the words after it. The reason, or null
+const SVN_WRITES = new Set(['dcommit', 'commit-diff', 'set-tree', 'branch', 'tag']);
+const PUSH_WHY = 'it pushes past the role rules (the branch rules of git push do not read it): push with git push, naming a feature branch';
+function pushProgram(name, args, role) {
+  if (/^remote-[\w.-]+$/.test(name)) return `a remote helper takes a push on its stdin: ${PUSH_WHY}`;
+  if (name === 'receive-pack') return `receive-pack writes refs: ${PUSH_WHY}`;
+  if (name === 'http-push' || name === 'send-pack') return `${name} pushes past the branch rules: ${PUSH_WHY}`;
+  // no seat needs a git server, and receive-pack can be switched on by an option, -c daemon.receivepack or a config write: git daemon
+  // is refused in every form, which makes those routes moot
+  if (name === 'daemon') return `git daemon serves a repository (and pushes, if receive-pack is switched on by an option or a setting): no seat needs a git server; ${PUSH_WHY}`;
+  if (name === 'svn') {
+    // the subcommand is the first word that is not an option: git svn log --grep branch only reads
+    const sub = args.find((x) => !x.startsWith('-'))?.toLowerCase();
+    if (sub && SVN_WRITES.has(sub)) return `git svn ${sub} writes to the server: ${PUSH_WHY}`;
+  }
+  if (name === 'lfs' && READ_ONLY_ROLES.includes(role) && args.find((x) => !x.startsWith('-'))?.toLowerCase() === 'push') return `git lfs push uploads objects: ${readsOnly(role)}`;
+  return null;
 }
 // git's words w, git at i, its subcommand at j: the reason this call gets past the rules, or null
 // #5141: what makes git read another folder of settings and hooks, or run code, from a place the call itself does not show: an
@@ -1364,6 +1459,10 @@ function gitHides(w, i, j, role, text) {
   if (runs) return runs;
   const sub = w[j];
   if (sub === undefined) return null;
+  // #5251: the external programs that push or serve pushes, in any case (an external program runs by any case on a case-insensitive
+  // file system)
+  const external = pushProgram(sub.toLowerCase(), w.slice(j + 1), role);
+  if (external) return `git ${sub}: ${external}`;
   if (sub === 'config') {
     // git config [--global] alias.x <value>, git config set alias.x <value>: a key followed by a value is a write
     const args = stopArgs(w.slice(j + 1)); // to a redirection: --get alias.c 2>/dev/null reads
@@ -6245,6 +6344,18 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     return why && filled >= 0 ? why + filledNote(w[i]) : why;
   }, runnerArg, gitOrFilled);
   if (git) return git;
+  // #5251: the same programs run by their own name or path (git-remote-https, /usr/lib/git-core/git-receive-pack, git-http-push.exe),
+  // where a command starts
+  // git's exec path asked for or named in a way the program scan cannot follow (execPathProgram)
+  const built = execPathProgram(command);
+  if (built) return `a program whose path is built from git's exec path (${built}) can be any helper or plumbing there and pushes past the role rules: run the program by its own name, ${PUSH_WHY}`;
+  const programs = scanCommands(unbrace(command), GIT_PROGRAMS, (w, i) => {
+    if (!isCommandWord(w, i)) return null;
+    const name = cmdName(w[i]);
+    const why = pushProgram(name.slice(4), w.slice(i + 1), role);
+    return why ? `${name}: ${why}` : null;
+  }, runnerArg, (_w, name, i) => /^git-[\w.-]+$/.test(name[i]));
+  if (programs) return programs;
   const branch = protectedPush(command, ['main', 'master']);
   if (branch) return pushReason(branch);
   if (role === 'lead') return null;
