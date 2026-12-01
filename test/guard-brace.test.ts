@@ -56,6 +56,30 @@ test('#5015: the extra texts stay few: 32-way words, long texts', () => {
 // round four: a group in command position past the caps is refused, never a glob; past 16 KB one whole-command text reads each group
 const ROLES = ['builder', 'lead', 'reviewer', 'qa', 'architect', 'investigator', 'owner'];
 const refusedBy = (command: string, role: string) => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }).allow === false;
+// round five: no list of command fronts. A group that cannot be spelled within the caps is refused wherever it stands when its
+// first item is a bare word (no /, no =, not starting with -): that is a command or an argument that names a program
+test('#5015: an unspellable group with a bare first item is refused behind every front, after pads and past 16 KB', () => {
+  const pad = Array.from({ length: 6 }, (_, i) => `{a${i},b${i}}`).join(' ');
+  const long = ' ' + 'x '.repeat(9000);
+  const push = '{git,push,-q,origin,HEAD:main}', fronts = [
+    'eval', 'timeout 60', 'nice -n 5', 'env -u X', 'exec -a n', 'stdbuf -o0', 'setsid', 'watch', 'flock f', 'ionice -c3', 'chrt -i 0', 'unbuffer',
+    'script -qc', 'coproc', 'sudo', 'command', 'time', 'nohup', 'xargs', 'env A=1', 'doas', 'then', 'do', 'if', 'while', '!', 'builtin', 'busybox',
+  ];
+  for (const role of ROLES) for (const front of fronts) {
+    assert.equal(refusedBy(`echo ${pad}; ${front} ${push}`, role), true, `${role} must be refused after pads: ${front}`);
+    assert.equal(refusedBy(`echo${long}; ${front} ${push}`, role), true, `${role} must be refused past 16 KB: ${front}`);
+  }
+  for (const command of [`echo ${pad}; case x in x) ${push};; esac`, `echo ${pad}; g{it,x} push -q origin HEAD:main`, `echo ${pad}; echo $(${push})`,
+    `echo ${pad}; a=1 ${push}`, `echo ${pad}\n${push}`, `echo ${pad}; ( ${push} )`, `echo ${pad}; { ${push}; }`, `echo ${pad}; ${push}`])
+    assert.equal(refusedBy(command, 'builder'), true, `must be refused: ${command.slice(0, 90)}`);
+});
+
+test('#5015: an unspellable group whose first item is a path stays a glob, and short brace lists still pass', () => {
+  const pad = Array.from({ length: 6 }, (_, i) => `{a${i},b${i}}`).join(' ');
+  for (const command of ['mkdir -p src/{a,b,c,d,e,f,g,h,i,j}/x', `echo ${pad.replace(/\{a(\d),b\d\}/g, '{./a$1,./b$1}')}`, 'echo {a,b} {c,d}', 'cp x{,.bak}'])
+    assert.equal(refusedBy(command, 'builder'), false, `must pass: ${command.slice(0, 90)}`);
+});
+
 test('#5015: a command-position group past the caps is refused for every role', () => {
   const pad = (n: number) => Array.from({ length: n }, (_, i) => `{a${i},b${i}}`).join(' ');
   for (const role of ROLES) for (const command of [

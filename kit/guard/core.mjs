@@ -5996,24 +5996,23 @@ function starred(w, groups) {
   }
   return out + w.slice(at);
 }
-// #5015 round four: a word in command position (the first word of a command, after an assignment, env, sudo, xargs, do ...) that
-// holds a group and cannot be spelled within the caps is refused, never read as a glob: a glob would lose the command it names
-// ({git,push,origin,HEAD:main} is git push, {cp,x,<fenced file>} is a write). Past BRACE_WHOLE characters nothing is spelled:
-// one text of the whole command reads every group that is not a command as a glob
-const COMMAND_PREFIX = /^(?:env|sudo|doas|command|exec|time|nohup|xargs|builtin|do|then|else|if|while|until|!|\S*=\S*|-\S*)$/i;
-function atCommand(text, from) {
-  let i = from;
-  for (let step = 0; step < 16; step++) {
-    while (i > 0 && (text[i - 1] === ' ' || text[i - 1] === '\t')) i--;
-    if (i === 0) return true;
-    const c = text[i - 1];
-    if (c === ';' || c === '&' || c === '|' || c === '\n' || c === '(' || c === '`' || c === '{') return true;
-    let j = i;
-    while (j > 0 && !' \t\n;&|()`'.includes(text[j - 1])) j--;
-    if (!COMMAND_PREFIX.test(text.slice(j, i))) return false;
-    i = j;
+// #5015 round five: a group that cannot be spelled within the caps (or past BRACE_WHOLE characters, where nothing is spelled) is
+// refused, never read as a glob, when the first item it would spell is a bare word: no /, no =, not starting with -. That is a
+// command ({git,push,origin,HEAD:main}, {cp,x,<fenced file>}, g{it,x}) or an argument that names a program, behind whatever
+// front the shell accepts (eval, timeout 60, nice -n 5, env -u X, exec -a n, case x in x) ...): no list of fronts is kept. A
+// group whose first item holds a / or = or starts with - (mkdir -p src/{a,b}/x) is a path, an assignment or an option: a glob
+// stays the safe reading. Accepted cost: a long list of bare words past the caps (echo {a0,b0} {a1,b1} x6) is refused
+const BARE_FIRST = /^[^/=\-\s*?[{][^/=\s]*$/;
+// the first spelling of w[from, to): every group read as its first item (a group with no comma is not a group: as written)
+function firstSpelling(w, from, to, groups) {
+  let out = '', at = from;
+  for (const g of groups) {
+    out += w.slice(at, g.at);
+    at = g.end + 1;
+    if (!g.commas.length) out += w.slice(g.at, g.end + 1);
+    else out += firstSpelling(w, g.at + 1, g.commas[0], g.kids.filter((k) => k.end < g.commas[0]));
   }
-  return true; // a longer run of prefix words than any command has: fail closed
+  return out + w.slice(at, to);
 }
 // { forms: the extra texts to judge, refuse: a group in command position that cannot be spelled }
 export function bracedRead(shown) {
@@ -6025,17 +6024,17 @@ export function bracedRead(shown) {
   const whole = text.length <= BRACE_WHOLE;
   const forms = new Set(), stars = [];
   let budget = BRACE_BUDGET, count = 0, refuse = false;
-  const unspelled = (from, to, x) => { if (atCommand(text, from)) refuse = true; else stars.push([from, to, x]); };
+  const unspelled = (from, to, x, bare) => { if (BARE_FIRST.test(bare)) refuse = true; else stars.push([from, to, x]); };
   for (const [from, to] of words) {
     const w = text.slice(from, to), groups = braceTree(w);
-    if (groups === null) { unspelled(from, to, w.replace(/[{},]/g, '*')); continue; }
+    if (groups === null) { unspelled(from, to, w.replace(/[{},]/g, '*'), w.replace(/^\{+/, '').replace(/[,}].*$/s, '').replace(/\{/g, '')); continue; }
     if (!groups.length) continue;
     const ways = whole ? spell(w, 0, w.length, groups, BRACE_WORD) : null;
-    if (!ways) { unspelled(from, to, starred(w, groups)); continue; }
+    if (!ways) { unspelled(from, to, starred(w, groups), firstSpelling(w, 0, w.length, groups)); continue; }
     if (ways.length === 1 && ways[0] === w) continue;
     // bash runs the spellings of a group as one command ({git,push,origin} is git push origin), and each alone as a word
     const spelled = [ways.join(' '), ...ways];
-    if (count + spelled.length > BRACE_FORMS || spelled.length * text.length > budget) { unspelled(from, to, starred(w, groups)); continue; }
+    if (count + spelled.length > BRACE_FORMS || spelled.length * text.length > budget) { unspelled(from, to, starred(w, groups), ways[0]); continue; }
     count += spelled.length;
     budget -= spelled.length * text.length;
     for (const x of spelled) forms.add(text.slice(0, from) + x + text.slice(to));
@@ -6049,7 +6048,7 @@ export function bracedRead(shown) {
   return { forms: [...forms], refuse };
 }
 export const bracedForms = (shown) => bracedRead(shown).forms;
-const BRACE_REFUSED = 'a brace group that is a command word ({git,push,...}, {cp,x,...}) and has too many spellings to read: bash would run it as one command with every spelling as its arguments, so it is refused, not read as a glob. Write the command out, or split it';
+const BRACE_REFUSED = 'a brace group that starts with a bare word ({git,push,...}, {cp,x,...}, g{it,x}) and has too many spellings to read: bash would run it as one command with every spelling as its arguments, so it is refused, not read as a glob. Write the command out, or split it';
 const MAX_SPLIT_STRINGS = 256; // more than any real command: each one is judged by every rule
 const TOO_MANY_STRINGS = `more than ${MAX_SPLIT_STRINGS} command strings with their own quoting: split the command`;
 // PR 308 final check: the words after a shell's -c string are its $0, $1 ..., and run where the string names them. A
