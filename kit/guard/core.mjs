@@ -3274,6 +3274,8 @@ function freshLaunch(name, a, hosts, role, vars) {
   if (name === 'schtasks') return a.some((x) => /^[/-](?:create|run|change)$/i.test(x)) ? name : null;
   if (/^(?:register|start|set)-scheduled(?:task|job)$/.test(name)) return name;
   if (name === 'explorer' && a.some((x) => /\.(?:bat|cmd|ps1|exe|com|lnk|vbs|js|hta|msi|sh|py)$/i.test(unquote(x)))) return name;
+  // #5160: tmux has no --help of its own (-h on a subcommand is an option: split-window -h): only a bare -h, --help or -V reads the usage
+  if (name === 'tmux' && only(/^(?:-h|--help|-V)$/)) return null;
   if (name === 'tmux') {
     let i = 0;
     while (i < a.length && a[i].startsWith('-') && a[i] !== '-V') i += /^-[LSfcT]$/.test(a[i]) ? 2 : 1;
@@ -3286,6 +3288,15 @@ function freshLaunch(name, a, hosts, role, vars) {
     while (i < a.length && a[i].startsWith('-')) i += HERDR_OPT_ARG.has(a[i]) ? 2 : 1;
     const sub = a.slice(i).filter((x) => !x.startsWith('-')).slice(0, 2).map(unquote);
     if (role === 'lead' && LEAD_HERDR.has(sub.join(' '))) return null;
+    // #5160: --help or -h after the subcommand's own words (at most two), and nothing else, prints a manual and starts nothing:
+    // a third word is a target, any other flag may carry text
+    // a redirect (2>&1, 2>/dev/null, > file) is not a word of the command; a lone > or 2> takes the next word as its file
+    const rest = [];
+    for (let k = i; k < a.length; k++) {
+      if (/^(?:\d?>>?|&>>?)$/.test(a[k])) k++;
+      else if (!/^(?:\d?>>?|&>>?)\S/.test(a[k])) rest.push(a[k]);
+    }
+    if (rest.some((x) => /^(?:--help|-h)$/.test(x)) && rest.filter((x) => x.startsWith('-')).every((x) => /^(?:--help|-h)$/.test(x)) && rest.length - rest.filter((x) => x.startsWith('-')).length <= 2) return null;
     return sub.some((x) => HERDR_RUNS.has(x)) ? `herdr ${sub.join(' ')}` : null;
   }
   return null;
@@ -5231,11 +5242,122 @@ function aboveRead(command, cwd, shell) {
 /** A folder a native search tool reads downwards (OpenCode grep, Pi grep): one above a protected folder. */
 export const aboveProtected = (path) => typeof path === 'string' && path !== '' && isAbove(path, null);
 
+// #4923, #5061: text inside a search pattern is not a command. When the whole command is a read-only search (grep, rg,
+// findstr, Select-String, perhaps after a cd, fed by cat or ls, cut by head, tail or wc, joined by ; && || | or a new
+// line, its only redirects to /dev/null, nul, $null or 2>&1), the pattern argument is read as a bare word P by the two
+// rules that took its text for a command: the fresh-environment start (#4669) and the fence write (#4345). Anything
+// else, even one word outside the list (a substitution, a here-document, <, a file redirect, & alone, a flag that runs
+// a program such as rg --pre), is judged as written. File names are left in place. One pass over sticky tokens, no
+// token can be read two ways, so a failed read ends the pass: linear.
+const SEARCH_TOKEN = {
+  bash: /[ \t]+|(\r?\n|;|&&|\|\||\|)|((?:[12]?>[ \t]*(?:\/dev\/null|nul|\$null)|2>&1)(?=[ \t;&|\r\n]|$))|((?:[\w.\/:=,+@~*?[\]-]|\x5c[\w.*\x5c\/-]|\x27[^\x27\u2018-\u201f]*\x27|\x22(?:\x5c[^\u2018-\u201f]|[^\x22\x5c$\x60\u2018-\u201f]|\$(?![\w({[!@#*?$-]))*\x22)+)/y,
+  strict: /[ \t]+|(\r?\n|;|&&|\|\||\|)|((?:[12]?>[ \t]*(?:\/dev\/null|nul|\$null)|2>&1)(?=[ \t;&|\r\n]|$))|((?:[\w.\/:=,+@~*?[\]-]|\x5c[\w.*\x5c\/-]|\x27[^\x27\u2018-\u201f]*\x27|\x22(?:[^\x22\x5c$\x60\u2018-\u201f]|\$(?![\w({[!@#*?$-]))*\x22)+)/y,
+};
+const SEARCHER = /^(?:grep|egrep|fgrep|rg|findstr|select-string|sls)$/i;
+const SEARCH_FEED = /^(?:cat|type|get-content|gc|ls|dir|gci|get-childitem|head|tail|wc|select-object|measure-object)$/i;
+const SEARCH_BAD_FLAG = /^--(?:pre|hostname)/i; // rg --pre runs a program on each file
+// flags that take the next word as their value (a wrong guess only blanks a file name, which a read-only search never writes)
+const SEARCH_VALUE_SHORT = { grep: new Set('ABCmdDfe'.split('')), rg: new Set('ABCmgtTEjMrfed'.split('')) };
+const SEARCH_VALUE_LONG = /^--(?:after-context|before-context|context|max-count|file|include|exclude|exclude-dir|exclude-from|directories|devices|label|binary-files|glob|iglob|type|type-not|type-add|encoding|threads|max-columns|max-depth|replace|sort|sortr|ignore-file|colors?)$/i;
+const SELECT_VALUE = /^-(?:path|literalpath|include|exclude|context|encoding|culture)$/i;
+const SELECT_SWITCH = /^-(?:casesensitive|simplematch|list|quiet|notmatch|allmatches|raw|nomatches)$/i;
+function searchSpans(words) {
+  const name = words[0].text.toLowerCase(), spans = [];
+  // a quote or backslash in a word that is a flag once unquoted (rg --p""re, -\-pre): judged as written
+  if (words.some((w) => /["'\\]/.test(w.text) && w.text.replace(/["'\\]/g, '').startsWith('-'))) return null;
+  let have = false;
+  const take = (w, from = 0) => { if (!have) { spans.push([w.start + from, w.end]); have = true; } };
+  if (name === 'findstr') {
+    for (const w of words.slice(1)) {
+      if (/^\/c:/i.test(w.text)) take(w, 3);
+      else if (/^\/g:/i.test(w.text)) have = true;
+      else if (!/^\/[a-z]/i.test(w.text)) take(w);
+    }
+    return spans;
+  }
+  if (name === 'select-string' || name === 'sls') {
+    let after = false;
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (!after && /^-pattern$/i.test(w.text) && words[i + 1]) { take(words[++i]); continue; }
+      const attached = /^-pattern:/i.exec(w.text);
+      if (!after && attached) { take(w, attached[0].length); continue; }
+      if (w.text.startsWith('-') && w.text.length > 1 && !after) {
+        if (SELECT_VALUE.test(w.text)) i++;
+        else if (!SELECT_SWITCH.test(w.text)) return null; // a parameter this does not know: judged as written
+        continue;
+      }
+      take(w);
+    }
+    return spans;
+  }
+  const valued = SEARCH_VALUE_SHORT[name === 'rg' ? 'rg' : 'grep'];
+  let after = false;
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i], t = w.text;
+    if (after || !/^-./.test(t)) { take(w); continue; }
+    if (t === '--') { after = true; continue; }
+    if (SEARCH_BAD_FLAG.test(t)) return null;
+    if (t.startsWith('--')) {
+      const eq = t.indexOf('=');
+      const long = eq < 0 ? t : t.slice(0, eq);
+      if (/^--(?:regexp|file)$/i.test(long)) {
+        if (/^--regexp$/i.test(long)) { if (eq >= 0) take(w, eq + 1); else if (words[i + 1]) take(words[++i]); }
+        else { have = true; if (eq < 0) i++; }
+      } else if (eq < 0 && SEARCH_VALUE_LONG.test(long)) i++;
+      continue;
+    }
+    for (let k = 1; k < t.length; k++) {
+      if (!valued.has(t[k])) continue;
+      const attached = k + 1 < t.length;
+      if (t[k] === 'e') { if (attached) take(w, k + 1); else if (words[i + 1]) take(words[++i]); }
+      else if (t[k] === 'f') { have = true; if (!attached) i++; }
+      else if (!attached) i++;
+      break;
+    }
+  }
+  return spans;
+}
+export function sparePatterns(command, shell) {
+  if (command.length > 1024 * 1024) return command;
+  const token = SEARCH_TOKEN[shell === 'bash' ? 'bash' : 'strict'];
+  const segments = [];
+  let words = [], pos = 0;
+  while (pos < command.length) {
+    token.lastIndex = pos;
+    const m = token.exec(command);
+    if (!m) return command;
+    const [text, sep, redirect, word] = m;
+    if (sep !== undefined) { segments.push(words); words = []; }
+    else if (word !== undefined) words.push({ text, start: pos, end: pos + text.length });
+    else if (redirect === undefined && !/^[ \t]+$/.test(text)) return command;
+    pos += text.length;
+  }
+  segments.push(words);
+  const spans = [];
+  let searches = 0;
+  for (const seg of segments) {
+    if (!seg.length) continue; // an empty piece (a trailing ; or a blank line)
+    const head = seg[0].text;
+    if (head === 'cd' && seg.length === 2) continue;
+    if (SEARCH_FEED.test(head)) continue;
+    if (!SEARCHER.test(head)) return command;
+    const found = searchSpans(seg);
+    if (!found) return command;
+    spans.push(...found);
+    searches++;
+  }
+  if (!searches || !spans.length) return command;
+  let out = '', at = 0;
+  for (const [a, b] of spans) { out += command.slice(at, a) + 'P'; at = b; }
+  return out + command.slice(at);
+}
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
-  const seatVars = seatVarChange(String(command ?? '')) ?? freshEnv(String(command ?? ''), hostList, role, deployHost);
+  const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
+  const seatVars = seatVarChange(String(command ?? '')) ?? freshEnv(spared, hostList, role, deployHost);
   if (seatVars) return seatVars;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
@@ -5271,7 +5393,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (secret) return secret;
   const above = rawAndJoined((c) => aboveRead(c, cwd, shell))(String(command ?? '')); // #5012
   if (above) return above;
-  const fence = fenceWrite(String(command ?? ''));
+  const fence = fenceWrite(spared);
   if (fence) return fence;
   const gitConfig = gitConfigFileWrite(String(command ?? '')); // #4661 S1
   if (gitConfig) return gitConfig;
@@ -6438,7 +6560,7 @@ export function evaluate(req) {
         if (inner.length > MAX_SPLIT_STRINGS) return block('input', TOO_MANY_STRINGS);
         // #4777: and each again without the comments that hold a quote. #5114: and with split command words read bare
         for (const text of [...new Set([written, shown, bareCommands(shown), ...inner])].flatMap(withUncommented)) {
-          const danger = check(text);
+          const danger = check(sparePatterns(text, shell)); // #4923
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
