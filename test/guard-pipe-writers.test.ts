@@ -104,10 +104,10 @@ test('#5249: -Name: value binds the next word as the value; the plain colon form
   const refused = [
     `gi ${F} | Set-Content -Value: x`, `gi ${F} | Set-Content -Encoding: utf8 -Value x`, `gi ${F} | Add-Content -Value: x`, `gi ${F} | % { Copy-Item -Path: 'x y' $_ }`,
     `gi ${F} | Set-Content -Value: x -Encoding: utf8`, `gi ${F} | Out-File -Encoding: utf8`, `gi ${F} | Remove-Item -Force: $true`, `gi ${F} | Set-Content -Value:`, `gi ${F} | Set-Content -Value: x -Path: $_`,
-    `gi ${F} | Set-Content -Path: x -Path: y`, `gi ${F} | % { Copy-Item -Destination: $_ x }`, `gi ${F} | % { Copy-Item x -Destination: $_ }`, `gi ${F} | Set-Content -Bogus: x`,
+    `gi ${F} | Set-Content -Path: x -Path: y`, `gci .claude | Remove-Item -Force: 1`, `gci .claude | Remove-Item -Confirm: 0`, `gci .claude | Remove-Item -Recurse: 1 -Force: 1`, `gi ${F} | Set-Content -Force: 1 -Value x`, `gi ${F} | Set-Content -NoNewline: 1 -Value x`, `gi ${F} | Remove-Item -Force:`, `gi ${F} | % { Copy-Item -Destination: $_ x }`, `gi ${F} | % { Copy-Item x -Destination: $_ }`, `gi ${F} | Set-Content -Bogus: x`,
   ];
   const allowed = [
-    `gi ${F} | Set-Content -Path: out.txt -Value: x`, `gi ${F} | Set-Content -Path: out.txt`, `gi ${F} | Set-Content -Path:out.txt -Value x`, `gi notes.txt | Set-Content -Value: x`,
+    `gi ${F} | Set-Content -Path: out.txt -Value: x`, `gi ${F} | Set-Content -Path: out.txt`, `gi ${F} | Set-Content -Path:out.txt -Value x`, `gi notes.txt | Set-Content -Value: x`, `gi notes.txt | Remove-Item -Force: 1`, `gi ${F} | Set-Content -Path: out.txt -Force: 1 -Value x`,
     `gi notes.txt | Add-Content -Encoding: utf8 -Value: x`, `gi x | % { Copy-Item -Path: 'x y' $_ }`, `gi ${F} | Set-Content -LiteralPath: 'out dir/a.txt' -Value: x`,
     `Get-Content ${F} | Set-Content -Path: out.txt`, `gi ${F} | Select-Object -Property: Name`, 'gc C:\w\notes.txt', "$env:X = 'a'; gc notes.txt", `gi ${F} | Out-String`,
   ];

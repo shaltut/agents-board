@@ -2469,7 +2469,10 @@ function pipeOwnPath(name, rest) {
     } else if (PIPE_PATH_OPTION.test(option)) {
       path = value;
       paths++;
-    } else if (PIPE_SWITCH.test(option)) continue;
+    } else if (PIPE_SWITCH.test(option)) {
+      if (spaced) i++; // -Force: 1 binds the 1 as the switch's value, as a parameter's value
+      continue;
+    }
     else if (!PIPE_VALUE_OPTION.test(option)) return false;
     if (colon < 0 || spaced) i++;
   }
