@@ -1587,7 +1587,10 @@ function valueRuns(setting, value, role, text) {
 const RUNS_NAMES = 'GIT_EXTERNAL_DIFF|GIT_SSH_COMMAND|GIT_SSH|GIT_EXEC_PATH|GIT_ASKPASS|SSH_ASKPASS|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_PROXY_COMMAND|EDITOR|VISUAL|GIT_PAGER|PAGER';
 const RUN_VALUE = String.raw`("(?:\\.|[^"\\])*"|'[^']*'|(?:\\.|[^\s;&|)\\])*)`;
 const RUN_ANY = new RegExp(String.raw`(?<![\w.$-])["']?(${RUNS_NAMES})["']?\+?=` + RUN_VALUE, 'gi');
-const RUN_QUOTED_WHOLE = new RegExp(String.raw`(["'])(${RUNS_NAMES})\+?=((?:(?!\1)[^\\]|\\.)*)\1`, 'gi');
+// a whole assignment in quotes ('GIT_EDITOR=...'): found at its name (one anchored match each), the value read to the next quote of
+// the same kind within MAX_QUOTED_VALUE characters, so no opener scans to the end of the text (PR 373 round two: quadratic)
+const RUN_QUOTED_AT = new RegExp(String.raw`(["'])(${RUNS_NAMES})\+?=`, 'gi');
+const MAX_QUOTED_VALUE = 2000;
 const PS_RUN_SET = new RegExp(String.raw`\$\{?env:(${RUNS_NAMES})\}?[ \t]*=[ \t]*` + RUN_VALUE + String.raw`|\b(?:Set-Item|New-Item|Set-Content|si|ni|sc)[ \t]+(?:-Path[ \t]+)?env:(${RUNS_NAMES})[ \t]+(?:-Value[ \t]+)?` + RUN_VALUE, 'gi');
 const runValue = (v) => unquote(v).replace(/\\([ \t"'])/g, '$1'); // (a backslash before a blank or quote only: a Windows path keeps its own)
 const MAX_RUN_VALUES = 64;
@@ -1602,7 +1605,12 @@ function lastingRunValues(command) {
     if (v && !(/PAGER$/i.test(name) && PAGER_OK.test(v))) seen.set(`${name.toUpperCase()}\n${v}`, [name.toUpperCase(), v]);
   };
   for (const m of text.matchAll(RUN_ANY)) add(m[1], m[2]);
-  for (const m of text.matchAll(RUN_QUOTED_WHOLE)) add(m[2], m[3]);
+  for (const m of text.matchAll(RUN_QUOTED_AT)) {
+    const from = m.index + m[0].length, window = text.slice(from, from + MAX_QUOTED_VALUE + 1);
+    const end = window.indexOf(m[1]);
+    // no closing quote in reach: the value is read to the window's end (fail closed: what is there is judged)
+    add(m[2], end < 0 ? window.slice(0, MAX_QUOTED_VALUE) : window.slice(0, end));
+  }
   for (const m of text.matchAll(PS_RUN_SET)) add(m[1] ?? m[3], m[2] ?? m[4]);
   return [...seen.values()];
 }

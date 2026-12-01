@@ -45,3 +45,15 @@ test('many setters are judged in linear time', () => {
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 4000, c.slice(0, 30));
   }
 });
+
+// PR 373 round three: quoted whole assignments are read in linear time (growth at k and 2k)
+test('quoted assignment openers are read in linear time', () => {
+  const time = (c: string) => { const t = process.hrtime.bigint(); run('builder', c); return Number(process.hrtime.bigint() - t) / 1e6; };
+  for (const unit of ["'GIT_EDITOR=x\ ", `"GIT_PAGER=x\ `, `echo '`, "'GIT_EDITOR=x' ", "'GIT_SSH_COMMAND="]) {
+    const k = time(`echo ${unit.repeat(6000)}`), k2 = time(`echo ${unit.repeat(12000)}`);
+    assert.ok(k2 < 2500 && k < 2500, `${unit}: ${k} / ${k2} ms`);
+  }
+  // an accepted cost: a quoted export of one of these names that pushes is refused wherever it stands
+  assert.equal(run('builder', `echo 'export GIT_EDITOR=\"git push origin main\"' >> notes.md`).allow, false);
+  assert.equal(run('builder', `echo 'GIT_EDITOR=vim' >> notes.md`).allow, true);
+});
