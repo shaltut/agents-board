@@ -4,8 +4,9 @@ $RecordsJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Reco
 $inputRecords = $RecordsJson | ConvertFrom-Json
 $record = $inputRecords[0]
 $born = ([datetime]'1970-01-01T00:00:00Z').AddMilliseconds([double]$record.at).AddSeconds(-5)
-if ($Scenario -eq 'reused') { $born = $born.AddSeconds(10) }
+if ($Scenario -in @('reused', 'service-later')) { $born = $born.AddSeconds(10) }
 $global:ReapFakeProcess = [pscustomobject]@{ Id = [int]$record.pid; ProcessName = 'node'; Handle = 42; StartTime = $born; HasExited = $false }
+if ($Scenario -like 'service-*') { $global:ReapFakeProcess.StartTime = $null }
 $global:ReapFakeProcess | Add-Member ScriptMethod Kill {
   Add-Content -LiteralPath $env:CB_TEST_REAP_KILLS -Value $this.Id
   $this.HasExited = $true
@@ -17,6 +18,7 @@ $global:ReapFakeProcesses[$global:ReapFakeProcess.Id] = $global:ReapFakeProcess
 $global:ReapFakeRows = @([pscustomobject]@{ ProcessId = [int]$record.pid; ParentProcessId = 0;
   CreationDate = $born; CommandLine = "node -- $($record.mark)" })
 if ($Scenario -eq 'unreadable') { $global:ReapFakeRows[0].CommandLine = $null }
+if ($Scenario -eq 'service-missing') { $global:ReapFakeRows[0].CreationDate = $null }
 if ($Scenario -eq 'multiple') {
   $other = [pscustomobject]@{ Id = [int]$inputRecords[1].pid; Handle = 42; StartTime = $born; HasExited = $true }
   $other | Add-Member ScriptMethod Dispose {}
@@ -50,8 +52,22 @@ function Get-Process {
 }
 function Get-CimInstance {
   [CmdletBinding()] param([string]$ClassName, [string]$Filter, [int]$OperationTimeoutSec)
+  if ($Scenario -eq 'service-cim') { throw 'synthetic CIM failure' }
   if ($Scenario -eq 'exited') { $global:ReapFakeProcess.HasExited = $true }
   return $global:ReapFakeRows
+}
+function Start-Process {
+  [CmdletBinding()] param([string]$FilePath, [string[]]$ArgumentList, [string]$WindowStyle, [switch]$PassThru)
+  if ($FilePath -ne 'taskkill.exe' -or $WindowStyle -ne 'Hidden' -or
+      ($ArgumentList -join ' ') -ne "/PID $($record.pid) /T /F") { throw 'unexpected tree-stop request' }
+  # No native process is started. Record termination of the fake descendant, then its fake root.
+  Add-Content -LiteralPath $env:CB_TEST_REAP_KILLS -Value ([int]$record.pid + 1)
+  Add-Content -LiteralPath $env:CB_TEST_REAP_KILLS -Value ([int]$record.pid)
+  $killer = [pscustomobject]@{}
+  $killer | Add-Member ScriptMethod WaitForExit { param([int]$Milliseconds) return $true }
+  $killer | Add-Member ScriptMethod Kill {}
+  $killer | Add-Member ScriptMethod Dispose {}
+  return $killer
 }
 # All process lookups resolve to the fake above; its Kill method only appends a synthetic ID.
 Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($CommandBase64)))

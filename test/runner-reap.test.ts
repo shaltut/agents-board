@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { reap } from '../cli/runner-job.ts';
 
-for (const scenario of ['reused', 'exited', 'timeout', 'children', 'multiple', 'unreadable']) test(`#5230 review: ${scenario} root is never killed or incorrectly forgotten`, { skip: process.platform !== 'win32' }, async (t) => {
+for (const scenario of ['reused', 'exited', 'timeout', 'children', 'multiple', 'unreadable',
+  'service-later', 'service-older', 'service-missing', 'service-cim']) test(`#5230 review: ${scenario} root is never killed or incorrectly forgotten`, { skip: process.platform !== 'win32' }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'cb-reap-review-'));
   const file = join(dir, 'slot-1.pids'), kills = join(dir, 'kills');
   // Synthetic IDs only. Neither this test nor the fixture invokes a native termination command.
@@ -46,8 +47,8 @@ for (const scenario of ['reused', 'exited', 'timeout', 'children', 'multiple', '
     assert.deepEqual(readFileSync(kills, 'utf8').trim().split(/\r?\n/).filter(Boolean),
       scenario === 'children' ? [String(pid + 1), String(pid)] : scenario === 'multiple' ? [String(pid)] : [],
       'only a matching child born after its parent and the retained root may reach termination');
-    assert.equal(existsSync(file), ['timeout', 'unreadable'].includes(scenario), 'only a judged record can be removed');
-    if (scenario === 'reused') assert.match(messages.join('\n'), /later|reused|different process/i);
+    assert.equal(existsSync(file), ['timeout', 'unreadable', 'service-older', 'service-missing', 'service-cim'].includes(scenario), 'only a judged record can be removed');
+    if (scenario === 'reused' || scenario === 'service-later') assert.match(messages.join('\n'), /later|reused|different process/i);
   } finally {
     t.mock.restoreAll(); syncBuiltinESMExports();
     rmSync(dir, { recursive: true, force: true });
