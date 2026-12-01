@@ -28,6 +28,22 @@ test('#5261: in bash a wildcard at the start of a path segment does not match a 
   for (const role of ROLES) assert.equal(refused('cp x .?laude/set*', role, 'bash'), true, `a literal dot is a dot in bash too: ${role}`);
 });
 
+// round three: quoted text is not a glob. In bash a quoted glob character is literal; in PowerShell (or a shell the hook does not name)
+// only a path argument of a cmdlet or a writer globs, and a quoted argument of a native program, a method or a message is text
+test('#5261: quoted text is not read as a glob', () => {
+  for (const role of ROLES) for (const shell of [undefined, 'bash', 'powershell']) for (const command of [
+    "sed -i 's/.*//' f.txt", "sed -i 's/.*/x/' notes.md", "grep '.*' f", "awk '{print $1}' f", "sed 's/a.*b/c/' f", "perl -pe 's/.*//' f",
+    '$s -replace \'.*\', \'\'', "[regex]::Replace($s, '.*', '')", "[regex]'.?laude/set*'", "Select-String -Pattern '.*' f.txt", "'a.*b' -match $x",
+    'cb log 1 "rm -f */*.json"', 'cb tell a "cp x .?laude/set*"', 'git log --grep "rm -f */*.json"', 'echo "rm -rf .?laude/*"', "echo 'cp x .c?aude/set*'",
+  ]) assert.equal(refused(command, role, shell), false, `${role} ${shell ?? 'unnamed'} must pass: ${command}`);
+  for (const role of ROLES) for (const command of ['cp x ".?laude/set*"', "cp x '.c?aude/set*'", 'rm -f "*/*.json"', 'rm ".?laude"'])
+    assert.equal(refused(command, role, 'bash'), false, `${role} in bash a quoted glob character is literal: ${command}`);
+  for (const role of ROLES) for (const shell of [undefined, 'powershell']) for (const command of ['cp x ".?laude/set*"', 'Remove-Item ".?laude/set*"', "Copy-Item x '.c?aude/set*'", 'rm "*/*.json"', "Remove-Item -Path '.?laude/set*'"])
+    assert.equal(refused(command, role, shell), true, `${role} ${shell ?? 'unnamed'} a cmdlet path argument globs: ${command}`);
+  // an unquoted glob and a mixed word are still globs, in bash too
+  for (const command of ['cp x .?laude/set*', 'cp x .?laude/"set"*']) assert.equal(refused(command, 'builder', 'bash'), true, `bash must refuse: ${command}`);
+});
+
 test('#5261: ordinary short globs, reads and git work stay allowed', () => {
   for (const role of ROLES) for (const shell of [undefined, 'bash', 'powershell']) for (const command of [
     'rm *.ts', 'cp x ./?.md', 'cat src/*.js', 'ls *.json', 'cp a.ts b/*.ts', 'rm -rf dist/*', 'cp x .?/y.ts', 'cat .?a*', 'ls .c?aude/set*',
@@ -43,6 +59,10 @@ test('#5261: many short globs are read in linear time', () => {
     ['800 KB of bracket classes', 'ls ' + '[[:alpha:]]a '.repeat(60000)],
     ['800 KB of unclosed brackets', 'ls ' + '[[:alpha:'.repeat(90000)],
     ['800 KB of trailing slashes', 'ls a' + '/'.repeat(800000)],
+    ['800 KB of quoted globs', 'cb log 1 ' + '"a/*/?.b" '.repeat(80000)],
+    ['800 KB of quote marks around globs', 'ls ' + '"*"?\'*\' '.repeat(110000)],
+    ['800 KB of unclosed double quotes and stars', 'ls "' + '*/?'.repeat(260000)],
+    ['800 KB of segments with a command word each', 'sed -i \'s/.*//\' f; '.repeat(40000)],
   ]) {
     const t = performance.now();
     evaluate({ tool: 'shell', command, role: 'builder' });

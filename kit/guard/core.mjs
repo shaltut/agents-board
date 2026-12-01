@@ -4497,15 +4497,47 @@ function namesFenceAtSegment(bare) {
   }
   return false;
 }
+// #5261 round three: which characters of the text sit inside quotes (the quote marks too), by one pass. A backslash escapes a quote
+// outside single quotes. Linear
+function quotedMask(raw) {
+  const mask = new Uint8Array(raw.length);
+  let q = '';
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (q) {
+      mask[i] = 1;
+      if (c === '\\' && q === '"') { if (i + 1 < raw.length) mask[++i] = 1; } else if (c === q) q = '';
+    } else if (c === '"' || c === "'") { q = c; mask[i] = 1; } else if (c === '\\' && (raw[i + 1] === '"' || raw[i + 1] === "'")) i++;
+  }
+  return mask;
+}
+// the commands whose arguments are paths a shell or PowerShell expands: a writer, or a cmdlet and its aliases that take a -Path
+const PATH_CMDLETS = new Set(['remove-item', 'ri', 'del', 'erase', 'rd', 'copy-item', 'cpi', 'copy', 'move-item', 'mi', 'move', 'rename-item', 'rni', 'ren',
+  'set-content', 'sc', 'add-content', 'ac', 'clear-content', 'clc', 'get-content', 'gc', 'cat', 'type', 'out-file', 'new-item', 'ni', 'get-childitem', 'gci',
+  'ls', 'dir', 'get-item', 'gi', 'test-path', 'invoke-item', 'ii', 'set-itemproperty', 'sp', 'expand-archive', 'compress-archive', 'resolve-path', 'rvpa']);
+const GLOB_COMMANDS = new Set([...FENCE_WORDS, ...PATH_CMDLETS]);
+const QUOTED_GLOB = { '*': '\u0001', '?': '\u0002', '[': '\u0003' };
 function globbed(raw, read, refusal = FENCE, shell = undefined) {
   if (!GLOB_CHAR.test(raw)) return null;
+  const mask = quotedMask(raw);
+  let command = '', prevEnd = 0; // the command word of the segment the word is in
   const done = new Set();
   const plains = new Map(); // words that fold to a plain path: all rewritten together and the text read once, after the loop
   let matched = 0; // words that matched a fenced name
   let shorts = 0; // words with a folder and little literal text before the wildcard, read as a shell expands them (#5261)
   for (const m of raw.matchAll(/[^\s;&|<>()]+/g)) {
-    const word = m[0];
-    if (!GLOB_CHAR.test(word) || done.has(word)) continue;
+    let word = m[0];
+    if (m.index === 0 || /[;&|\n(]/.test(raw.slice(prevEnd, m.index))) command = cmdName(word);
+    prevEnd = m.index + word.length;
+    if (!GLOB_CHAR.test(word)) continue;
+    // a glob character inside quotes is literal in bash; elsewhere only an argument of a path cmdlet or a writer globs (a quoted argument of a
+    // native program, a method, a pattern or a message is text): it is read as the plain character it stands for
+    if (shell === 'bash' || !GLOB_COMMANDS.has(command)) {
+      let masked = '';
+      for (let i = 0; i < word.length; i++) masked += mask[m.index + i] && QUOTED_GLOB[word[i]] ? QUOTED_GLOB[word[i]] : word[i];
+      if (masked !== word) { if (!GLOB_CHAR.test(masked)) continue; word = masked; }
+    }
+    if (done.has(word)) continue;
     if (done.size >= MAX_GLOB_WORDS) return refusal;
     done.add(word);
     // as the glob sees it: every quote gone, / for \, a drive and a leading ./ dropped
@@ -4547,7 +4579,7 @@ function globbed(raw, read, refusal = FENCE, shell = undefined) {
         if (!matches(tokens, low)) continue;
         if (hits === 0 && ++matched > MAX_GLOBS) return refusal;
         if (hits++ >= 4) break;
-        const why = read(raw.split(word).join(sample));
+        const why = read(raw.split(m[0]).join(sample));
         if (why) return why;
       }
     }
