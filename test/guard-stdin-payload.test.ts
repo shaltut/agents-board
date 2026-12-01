@@ -76,3 +76,38 @@ test('the payload walk stays linear on a long pipeline and a long payload', () =
   ask(`bash <<< '${'ls; '.repeat(20000)}'`);
   assert.ok(Date.now() - t0 < 8000, `took ${Date.now() - t0} ms`);
 });
+
+// PR 364 review: a payload is passed on the way bash passes it (single quotes verbatim; in double quotes only \$, a backtick,
+// \", \ and a newline lose their backslash), and a printf * takes its number from the next argument
+const SQ = String.fromCharCode(39), BSL = String.fromCharCode(92);
+test('a payload with an escaped quote is paired the way bash pairs it', () => {
+  refused([
+    `bash <<< "echo ${BSL}'; git commit -m x; echo ${BSL}'"`,
+    `sh <<< "echo ${BSL}'; git commit -m x; echo ${BSL}'"`,
+    `source /dev/stdin <<< "echo ${BSL}'; git commit -m x; echo ${BSL}'"`,
+  ], 'reviewer', /reviewer session reads and reports/);
+  refused([
+    `bash <<< ${SQ}echo ${BSL}${SQ}${SQ}; gh pr merge 5; echo ${BSL}${SQ}${SQ}${SQ}`,
+    `sh <<< ${SQ}echo ${BSL}${SQ}${SQ}; gh pr merge 5; echo ${BSL}${SQ}${SQ}${SQ}`,
+    `source /dev/stdin <<< ${SQ}echo ${BSL}${SQ}${SQ}; gh pr merge 5; echo ${BSL}${SQ}${SQ}${SQ}`,
+  ], 'builder', /./);
+  // ordinary quoting nested one level after another: every depth refuses (deep ones as too deep)
+  const wrap = (p: string) => `bash <<< ${SQ}${p.replaceAll(SQ, `${SQ}${BSL}${SQ}${SQ}`)}${SQ}`;
+  let p = 'gh pr merge 5';
+  for (let depth = 1; depth <= 6; depth++) {
+    p = wrap(p);
+    assert.equal(ask(p).allow, false, `depth ${depth}: ${p}`);
+  }
+  passes([`bash <<< "echo ${BSL}'hi${BSL}'"`, `bash <<< ${SQ}echo ${BSL}${SQ}`, `bash <<< "echo ${BSL}$HOME"`]);
+});
+
+test('a printf star takes its number from the next argument; one that cannot be read refuses', () => {
+  refused([
+    "printf '%.*s' 20 'git push origin mainzz' | bash",
+    "printf '%*.*s' 0 20 'git push origin mainzz' | bash",
+    "printf '%.*s\n' 20 'git push origin mainzz' | bash",
+    "printf '%.*s' $N 'git push origin main' | bash",
+    "printf '%.*s' x 'git push origin main' | bash",
+  ], 'builder', /./);
+  passes(["printf '%.*s' 2 'lsXXXX' | bash", "printf '%*s' 5 ls | bash"]);
+});

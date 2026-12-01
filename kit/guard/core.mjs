@@ -3500,12 +3500,14 @@ function runsOwnCode(words) {
   }
   return false;
 }
+const SOURCES_STDIN = /(?:^|[\s;&|({])(?:source|\.)[ \t]+[\x22\x27]?(?:\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0)(?![\w/])/i;
 const PIPE_END = /(?<!\|)\|&?[\s{}]*$/;
 function stdinFed(raw, segments) {
   const runs = segments.map((m) => {
     const names = (m[0].replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
     // script runs a shell on its input; further on in a stage the word is only a name (tee script)
-    const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n));
+    // (and source or . of the stdin device, which runs what it is given)
+    const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || SOURCES_STDIN.test(m[0]);
     return shell && !SEARCHES.has(names[0]) && !runsOwnCode(m[0].match(GIT_TOKEN) ?? []);
   });
   let lastPiped = 0, pending = false, end = 0;
@@ -3522,8 +3524,32 @@ function stdinFed(raw, segments) {
 // the command lines a fed segment hands over: each quoted word, each here-string word (quoted or not), and what echo or
 // printf print. null: a printf whose output is too long to work out
 const FEED_PRINTERS = new Set(['echo', 'printf', 'write-output', 'write-host']);
-// a word as it is handed on: quotes off (the $ of $'..' and $".." too), a written \n a new line, \x the character x
-const handedOn = (x) => unquote(x.replace(/^\$(?=[\x22\x27])/, '')).replace(/\\n/g, '\n').replace(/\\([^\n])/g, '$1');
+// a word as the shell hands it on (#4849 review): outside quotes a backslash goes and the next character stays; single quotes
+// are verbatim; inside double quotes only \$, a backtick, \", \\ and a newline lose their backslash; $'..' reads its escapes and
+// $".." is a double-quoted string. One pass
+const SHELL_ESCAPED_IN_DOUBLE = new Set(['$', '\x60', '"', '\\', '\n']);
+function handedOn(word) {
+  let out = '';
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i];
+    if (c === '\\') { if (i + 1 < word.length && word[i + 1] !== '\n') out += word[++i]; else i++; } else if (c === "'") {
+      const end = word.indexOf("'", i + 1);
+      out += word.slice(i + 1, end < 0 ? word.length : end);
+      i = end < 0 ? word.length : end;
+    } else if (c === '"') {
+      for (i++; i < word.length && word[i] !== '"'; i++) {
+        if (word[i] === '\\' && i + 1 < word.length && SHELL_ESCAPED_IN_DOUBLE.has(word[i + 1])) { if (word[++i] !== '\n') out += word[i]; } else out += word[i];
+      }
+    } else if (c === '$' && (word[i + 1] === "'" || word[i + 1] === '"')) {
+      if (word[i + 1] === '"') continue; // the quote that follows is read as a double quote
+      let j = i + 2, raw = '';
+      for (; j < word.length && word[j] !== "'"; j++) { if (word[j] === '\\' && j + 1 < word.length) raw += word[j++]; raw += word[j]; }
+      out += decodeEscapes(raw);
+      i = j;
+    } else out += c;
+  }
+  return out;
+}
 const PRINTF_SPEC = /%(?:%|[-+ #0]*[\d*]*(?:\.[\d*]*)?[a-zA-Z])/g;
 // #4859: the escapes printf (in its format and for %b) and echo -e turn into characters: \xHH, \NNN and \0NNN octal, \uHHHH,
 // \UHHHHHHHH, \a \b \e \f \n \r \t \v and \\; any other \x is x. A reading of its own beside handedOn's, which drops the
@@ -3536,31 +3562,37 @@ const decodeEscapes = (t) => t.replace(/\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1
     if (o !== undefined) return String.fromCharCode(parseInt(o, 8) & 255);
     return ESCAPES[c] ?? c;
   });
-const unquoted = (x) => unquote(x.replace(/^\$(?=[\x22\x27])/, ''));
 // the format is used again while arguments remain. Each round adds its own text, so the room bounds the work. decode: the
 // escapes are read as printf reads them (#4859); a precision (%.4s) cuts the argument to that many characters
 function printfOutput([format = '', ...args], room, decode = false) {
-  let out = '', next = 0;
-  const text = decode ? decodeEscapes(unquoted(format)) : handedOn(format);
+  let out = '', next = 0, unknown = false;
+  const text = decode ? decodeEscapes(handedOn(format)) : handedOn(format);
   for (;;) {
     const before = next;
     out += text.replace(PRINTF_SPEC, (spec) => {
       if (spec === '%%') return '%';
+      // a * takes its number from the next argument (width, then precision); one that is not a number is unknown
+      const numbers = [];
+      for (let n = (spec.match(/\*/g) ?? []).length; n > 0; n--) {
+        const given = handedOn(args[next++] ?? '');
+        if (!/^-?\d{1,9}$/.test(given)) unknown = true;
+        numbers.push(Number(given));
+      }
       let v = args[next++] ?? '';
-      if (decode && spec.endsWith('b')) v = decodeEscapes(unquoted(v));
-      else v = handedOn(v);
+      v = decode && spec.endsWith('b') ? decodeEscapes(handedOn(v)) : handedOn(v);
+      const star = spec.includes('.*');
       const cut = /\.(\d+)[a-zA-Z]$/.exec(spec);
-      if (cut) v = v.slice(0, Number(cut[1]));
+      if (star) { const p = numbers.at(-1); if (p >= 0) v = v.slice(0, p); } else if (cut) v = v.slice(0, Number(cut[1]));
       else if (/\.[a-zA-Z]$/.test(spec)) v = '';
       return v;
     });
-    if (out.length > room) return null;
+    if (unknown || out.length > room) return null;
     if (next === before || next >= args.length) return out;
   }
 }
 function fedLines(seg, decode = false) {
   const w = seg.replace(/<<</g, ' <<< ').match(GIT_TOKEN) ?? [];
-  const hand = (x) => (decode ? decodeEscapes(unquoted(x)) : handedOn(x));
+  const hand = (x) => (decode ? decodeEscapes(handedOn(x)) : handedOn(x));
   const lines = new Set(w.flatMap((x, i) => (/[\x22\x27]/.test(x) || w[i - 1] === '<<<' ? [hand(x)] : [])));
   const at = w.findIndex((x) => FEED_PRINTERS.has(cmdName(x)));
   if (at >= 0) {
