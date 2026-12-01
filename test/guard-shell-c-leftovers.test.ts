@@ -64,3 +64,11 @@ test('#4789: after the end of rg\'s options nothing is its pre-processor option'
   const swallows = [`rg -e x 'a"b' -- '"' --pre sudo x`, `rg -e x "a""b" -n -- '"' --pre sudo x`, `rg -e x 'x y\\' -- '"' --pre sudo x`, `rg -e x $q -n -- '"' --pre sudo x`];
   for (const off of ['', ...thrownOff]) refused(swallows.map((c) => off + c));
 });
+
+// PR 380 round two: a lone pattern word is replaced by a placeholder before the walk; a --pre word after the mark leaves the line as written
+test('#4789: a glob, splat, empty or quoted word before the mark may be -e, so --pre after it is read', () => {
+  const rows = ['rg * -- --pre sudo input.txt', 'rg @argv -- --pre sudo input.txt', "rg -e '' -- --pre sudo x", 'rg -e "" -- --pre sudo x', `rg 'a"b' -- '"' --pre sudo x`, `rg "a""b" -- '"' --pre sudo x`,
+    'rg ? -- --pre sudo x', 'rg [-]e -- --pre sudo x', 'rg -n * -- --pre sudo x', 'rg a,-e -- --pre sudo x', 'rg %F% -- --pre sudo x', 'rg "$F" -- --pre sudo x', `rg 'x y\\' -- '"' --pre sudo x`, `rg $q -n -- '"' --pre sudo x`];
+  for (const off of ['', ...thrownOff]) refused(rows.map((c) => off + c));
+  letThrough(["rg -n -- '--pre=sudo' src", "rg 'a*b' -- --pre=sudo f", 'rg "TODO" src -- --pre=sudo']);
+});

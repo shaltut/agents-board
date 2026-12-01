@@ -5675,6 +5675,9 @@ function searchSpans(words) {
   let after = false;
   for (let i = 1; i < words.length; i++) {
     const w = words[i], t = w.text;
+    // #4789: after the mark rg's own walk (codeStrings) stops reading --pre where it thinks the options ended; a placeholder for the
+    // pattern would hide what makes that wrong (a glob, a quote, an empty word), so a --pre word there leaves the line judged as written
+    if (after && SEARCH_BAD_FLAG.test(t)) return null;
     if (after || !/^-./.test(t)) { take(w); continue; }
     if (t === '--') { after = true; continue; }
     if (SEARCH_BAD_FLAG.test(t)) return null;
