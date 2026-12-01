@@ -3224,7 +3224,7 @@ function withoutScriptBody(command) {
 }
 // takerText: what the taker walk reads (#4949). typed: the command is the tool call's own, not a script file's text (#4758)
 // #4875: a shell behind a path (/bin/bash5, C:\tools\ksh93.exe) or $SHELL runs its string too: SEAT_RUNS_CODE's names do not start after a /
-const SHELL_RUNS_CODE = new RegExp(String.raw`(?:^|[\s;&|(\x60"'=])(?:[^\s"';&|()]*[\\/])?(?:${SHELL_ALT}|\$\{?shell\}?)(?:\.exe)?(?![\w.\\/$-])`, 'i');
+const SHELL_RUNS_CODE = new RegExp(String.raw`(?:^|[\s;&|(\x60"'=])(?:[^\s"';&|()\x60=]*[\\/])?(?:${SHELL_ALT}|\$\{?shell\}?)(?:\.exe)?(?![\w.\\/$-])`, 'i');
 function seatVarChangeOne(command, takerText, typed = true) {
   const raw = (typed ? seatText : (text) => stripMessages(text))(String(command ?? ''));
   const t = SEAT_RUNS_CODE.test(raw) || SHELL_RUNS_CODE.test(raw) ? raw : blankQuoted(raw);

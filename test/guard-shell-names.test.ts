@@ -40,6 +40,11 @@ test('#4875: a run of shell names is read in linear time', () => {
     ['200 KB of path parts before a shell name', 'echo ' + 'a/'.repeat(100000) + 'ksh93 "x"'],
     ['200 KB of slashes and shell-like words', ('/bin/ksh93x '.repeat(16000)) + '"unset x"'],
     ['200 KB of $SHELL words', '$SHELL '.repeat(28000) + '-c ls'],
+    // the shapes job 18748 found quadratic in the path part of a shell name: one long word with many boundary characters in it
+    ['200 KB of backtick-separated path parts', 'cat environ ' + '/proc/`'.repeat(30000)],
+    ['200 KB of = separated words', 'cp .git ' + 'of='.repeat(70000)],
+    ['200 KB of quote and semicolon separated parts', 'echo ' + 'a/"b;'.repeat(40000) + ' "x"'],
+    ['200 KB of (, | and & separated slashes', 'echo ' + 'a/(b|c&'.repeat(30000)],
   ]) {
     const t = performance.now();
     evaluate({ tool: 'shell', command, role: 'builder' });
