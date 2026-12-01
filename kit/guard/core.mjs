@@ -8064,6 +8064,94 @@ function calledIn(text, cwd, deployHost) {
   return calls;
 }
 
+// #5046: --% (bare, or quoted: '--%' and "--%" do it too in Windows PowerShell 5.1 and pwsh 7) stops PowerShell's parsing, so
+// the rest of its statement goes to the native program as it stands, the quotes of its words no longer joining them: cb squad
+// '--%' 'trust demo' reaches node as squad trust demo. A word whose value, quotes taken out, starts with --% is the token
+// (glued ones too: '--%'trust). Where the hook says PowerShell, so is an argument whose value the guard cannot see: a variable,
+// a splat, a parenthesised expression or a subexpression, or a - or -- joined to one ($x, @a, ('-'+'-%'), "--$([char]37)"), as
+// the token need not be written anywhere. The command is read again with the quotes after the token gone, up to the end of that
+// statement (a here-string stays whole), which are the words the program receives; both readings are judged. A token inside a
+// quoted string is text (a message that names --%), and bash has no such token: not read there. Each character is read once,
+// and a here-string closer that is missing is looked for once: linear
+const STOP_MAYBE = /^(?:\(|\$|@[A-Za-z_(]|-{1,2}[$(])/;
+const STOP_HERE = /@([\x22\x27])[ \t]*\r?\n/y;
+const STOP_ASSIGN = /^[-+*/%?]*=$/;
+const STOP_CONTINUED = /\x60\r?\n/y; // a backtick at a line's end: the statement goes on
+function stopParsed(text, shell) {
+  const built = shell === 'powershell';
+  if (shell === 'bash' || (!built && !text.includes('%'))) return null;
+  const n = text.length, open = new Set(); // here-string kinds with no end further on
+  const hereAt = (i) => {
+    STOP_HERE.lastIndex = i;
+    const h = STOP_HERE.exec(text);
+    if (!h || open.has(h[1])) return null;
+    const end = text.indexOf(`\n${h[1]}@`, i + 2);
+    if (end < 0) { open.add(h[1]); return null; }
+    return { quote: h[1], body: text.slice(STOP_HERE.lastIndex, Math.max(STOP_HERE.lastIndex, end)), end: end + 3 };
+  };
+  // from i to the end of the statement, the quote characters blanked. depth: the ( the token's own word left open; bare: the
+  // written, unquoted token, after which a newline ends the statement even between quotes
+  const rest = (i, depth, bare) => {
+    let out = '', q = '', vars = 0;
+    for (; i < n; i++) {
+      const d = text[i];
+      if (d === '\n' && (bare || (!q && depth === 0))) break;
+      if (q) {
+        if (d === q) q = '';
+      } else if (d === '"' || d === "'") q = d;
+      else if (d === '@') {
+        const h = hereAt(i);
+        if (h) { out += text.slice(i, h.end); i = h.end - 1; continue; }
+      } else if (d === '`') { out += d + (text[i + 1] ?? ''); i++; continue; }
+      else if (d === '(') depth++;
+      else if (d === ')') { if (depth === 0) break; depth--; }
+      else if (d === '{') { if (text[i - 1] === '$') vars++; else if (depth === 0) break; }
+      else if (d === '}') { if (vars > 0) vars--; else if (depth === 0) break; }
+      else if (depth === 0 && (d === ';' || d === '|' || (d === '&' && text[i - 1] !== '>'))) break;
+      out += d === '"' || d === "'" ? ' ' : d;
+    }
+    return { out, end: i };
+  };
+  let out = '', at = 0, found = false, i = 0, first = true;
+  while (i < n) {
+    const c = text[i];
+    if (c === '\n' || c === ';' || c === '|' || c === '&' || c === '{' || c === '}') { first = true; i++; continue; }
+    if (c === ' ' || c === '\t' || c === '\r' || c === ')') { i++; continue; }
+    STOP_CONTINUED.lastIndex = i;
+    if (STOP_CONTINUED.test(text)) { i = STOP_CONTINUED.lastIndex; continue; }
+    // a word: quoted parts and a here-string are atomic, its value is what is left with the quotes out
+    const from = i;
+    let value = '', q = '', depth = 0, vars = 0;
+    const here = c === '@' ? hereAt(i) : null;
+    if (here) { value = here.body; i = here.end; }
+    else for (; i < n; i++) {
+      const d = text[i];
+      if (q) {
+        if (d === '`' && q === '"') { value += text[i + 1] ?? ''; i++; } else if (d === q) { if (text[i + 1] === q) { value += d; i++; } else q = ''; } else value += d;
+        continue;
+      }
+      if (d === ' ' || d === '\t' || d === '\r' || d === '\n' || d === ';' || d === '|' || d === '&') break;
+      if (d === '(') depth++;
+      else if (d === ')') { if (depth === 0) break; depth--; }
+      else if (d === '{') { if (text[i - 1] !== '$') break; vars++; }
+      else if (d === '}') { if (vars === 0) break; vars--; }
+      if (d === "'" || d === '"') q = d; else value += d;
+    }
+    const isFirst = first;
+    // the word after an = starts a command: $r = cb ...
+    first = STOP_ASSIGN.test(value);
+    if (isFirst) continue;
+    const written = value.startsWith('--%');
+    // a `u{25} escape spells a character, in a word that is or may begin with it
+    if (!written && !(built && (here ? here.quote === '"' && value.startsWith('$') : STOP_MAYBE.test(value) || text.slice(from, i).includes('`u{')))) continue;
+    const after = rest(i, depth, written && text.startsWith('--%', from));
+    // a glued token (--%trust) hands the rest of its own word on too
+    out += (written ? text.slice(at, from) + ' --% ' + value.slice(3) : text.slice(at, i)) + ' ' + after.out;
+    at = i = after.end;
+    found = true;
+  }
+  return found ? out + text.slice(at) : null;
+}
 // The lines of a text read out one by one (a reading that cannot pair a quote across lines) and joined back into ONE text, judged
 // once: a heredoc stays whole, so a body line is no command of its own. Only a line that can hold a name split by quotes, a backtick,
 // a backslash or a substitution is read out; every other line stays as it is. No limit on the lines and no groups: each line is read
@@ -8092,7 +8180,8 @@ export function evaluate(req) {
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       const judge = (command, depth) => {
-      const spellings = readings(command).flatMap((r) => unredirected(r)); // #4776, #4803
+      // #4776, #4803; #5046: and each again as PowerShell passes it after a --% token
+      const spellings = readings(command).flatMap((r) => unredirected(r)).flatMap((r) => { const stop = stopParsed(r, shell); return stop === null ? [r] : [r, stop]; });
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
         const shown = revealed(written, shell);
