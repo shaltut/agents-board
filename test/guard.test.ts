@@ -6,7 +6,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check, evaluate, foldUp, protectedPush, READ_ONLY_ROLES, ROLES, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
+import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
 import { parseClaudeInput, runClaudeShim } from '../kit/guard/shim-claude.mjs';
 import { runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { runOpencodeShim } from '../kit/guard/shim-opencode.mjs';
@@ -25,8 +25,12 @@ function cleanEnv(extra: Record<string, string> = {}) {
   return { ...env, ...extra };
 }
 type Out = { decision?: string; reason?: string };
-// One real hook run: exit 0 and JSON on stdout (an empty stdout would be an allow, so JSON.parse failing fails the test)
-function runHook(input: string, env: Record<string, string> = {}, file = SHIM): Out {
+// One hook run. The bulk of the rows call runClaudeShim in this process: a real run now starts a judge child process
+// (#5208, core.runGuarded), and thousands of those do not fit the runner's deadline. A copied or other file, and real: true,
+// run for real: exit 0 and JSON on stdout (an empty stdout would be an allow, so JSON.parse failing fails the test).
+// The real shim, its bound and its crash rows are pinned in test/guard-shim-limits.test.ts for all five shims.
+function runHook(input: string, env: Record<string, string> = {}, file = SHIM, real = false): Out {
+  if (file === SHIM && !real) return JSON.parse(JSON.stringify(runClaudeShim(input, cleanEnv(env) as NodeJS.ProcessEnv)));
   const r = spawnSync(process.execPath, [file], { input, encoding: 'utf8', env: cleanEnv(env) });
   assert.equal(r.status, 0, `exit ${r.status}: ${r.stderr}`);
   return JSON.parse(r.stdout);
@@ -34,6 +38,13 @@ function runHook(input: string, env: Record<string, string> = {}, file = SHIM): 
 const shell = (command: string, env: Record<string, string> = {}, tool_name: string | undefined = 'Bash') =>
   runHook(JSON.stringify(tool_name === undefined ? { tool_input: { command } } : { tool_name, tool_input: { command } }), env);
 const sha = (f: string) => createHash('sha256').update(readFileSync(f)).digest('hex');
+
+test('one real process run of the Claude shim answers as the in-process run does (#5208)', () => {
+  for (const [input, env] of [['{"tool_input":{"command":"ls"}}', {}], ['{"tool_input":{"command":"git reset --hard"}}', {}],
+    ['{"tool_name":"Bash","tool_input":{"command":"gh pr merge 1"}}', { CB_ROLE: 'builder' }], ['not json', {}]] as const) {
+    assert.deepEqual(runHook(input, { ...env }, SHIM, true), runHook(input, { ...env }), input);
+  }
+});
 
 test('omitted tool_name with string command parses as shell; present empty/unknown tool_name fails closed', () => {
   assert.deepEqual(runHook('{"tool_input":{"command":"ls"}}'), {});
@@ -362,9 +373,13 @@ test('#4834: a heredoc body a shell runs is judged; a body written to a file or 
     text(`cat > "$S/notes.md" <<'EOF'`),
     text("cat > notes.md <<'EOF' || echo no"),
     text("cat > notes.md <<'EOF' && git add notes.md"),
+  ].filter((c) => !allow(c)), []);
+  // #4837 (PR 348, lead ruling): a message heredoc inside a substitution is read as code, so one whose text pairs unset with the seat
+  // variable's name is refused (the accepted cost; word the message without the pair, or write it to a file and pass -F)
+  assert.deepEqual([
     text(`git commit -m "$(cat <<'EOF'`, '\n)"'),
     text(`git add -A && git commit -m "$(cat <<'EOF'`, '\n)"'),
-  ].filter((c) => !allow(c)), []);
+  ].filter(allow), []);
 });
 
 // #4774: message text is dropped only where a shell runs the message command. In each of these the command, or the
@@ -760,6 +775,18 @@ test('#4669 I2: herdr --machine <m> / -m <m> before a pane run or send-keys is s
   }
 });
 
+// #5160: a --help or -h read of a pane command's manual starts nothing; a target, text or any other flag keeps it refused
+test('#5160: herdr and tmux manual reads are allowed; the same commands with a target or text are still refused', () => {
+  const reads = ['herdr agent prompt --help', 'herdr agent prompt -h', 'herdr pane run --help', 'herdr agent start --help', 'herdr pane send-keys -h',
+    'herdr agent prompt --help 2>&1 | head -20', 'herdr pane split --help 2>&1 | Select-Object -First 25', 'herdr agent prompt --help 2>/dev/null', 'herdr agent prompt --help 2> /dev/null', 'herdr agent start -h 2>$null',
+    'herdr --machine macbook agent prompt --help', 'herdr agent prompt --help; herdr --skill', 'herdr --help', 'tmux -h', 'tmux --help', 'tmux -V', 'screen -h', 'screen --help'];
+  const refused = ['herdr agent prompt w1:p2 --help', 'herdr agent prompt --help w1:p2 hi', 'herdr pane run --help "codex exec x"', 'herdr pane run -h w1 x',
+    'herdr agent prompt --help --text hi', 'herdr agent prompt --help=x', 'herdr agent prompt --help -- w1 x', 'herdr agent prompt --help; herdr agent prompt w1 hi',
+    'herdr agent prompt', 'herdr agent prompt w1:p2 --help 2>&1', 'herdr agent prompt --help w1 2>&1', 'herdr agent prompt --help > out.txt hi', 'herdr agent prompt --help 2>&1 hi', 'tmux split-window -h', 'tmux new-session -h', 'tmux new -d --help codex', 'tmux -h new -d codex', 'tmux send-keys -h x', 'screen -h -dm codex'];
+  for (const c of reads) assert.deepEqual(evaluate({ tool: 'shell', command: c, role: 'builder' }), { allow: true }, c);
+  for (const c of refused) assert.equal(evaluate({ tool: 'shell', command: c, role: 'builder' }).kind, 'role', c);
+});
+
 // N1 / #4707 R2-1: a lead seat keeps herdr agent prompt, herdr pane send-keys and a resolved variable naming the deploy VPS
 // (deploy/copy-to-vps.sh); every other role is blocked from them, and the lead is not exempt from the rest
 test('#4669 N1: the lead keeps herdr agent prompt, herdr pane send-keys and the deploy ssh; other roles are blocked', () => {
@@ -1072,6 +1099,111 @@ test('#4930: no seat runs an interpreter or an editor on the worker key folder',
     passes(role, keyBystanders.filter((_, i) => i % 3 === 0));
   }
   assert.match(shell(keyChanges[0]!, { CB_ROLE: 'builder' }).reason!, /worker key|outside|fence/i);
+});
+
+// #4921: reads no reader word names: a call inside an inline script, a listing piped into a reader, an archive cmdlet,
+// and a process's environment read after moving into its folder
+const scriptReads = [
+  // the card's own: node and python one-liners
+  `node -e "console.log(require('fs').readFileSync('.env','utf8'))"`, `node -p "require('fs').readFileSync('.env', 'utf8')"`, `node -e 'console.log(fs.readFileSync(".env.local").toString())'`,
+  `python -c "print(open('.env').read())"`, `python3 -c 'print(open(".env.production").read())'`, `py -3 -c "import pathlib; print(pathlib.Path('.env').read_text())"`,
+  // the script's own separators
+  `node -e "const fs = require('fs'); process.stdout.write(fs.readFileSync('.env'))"`, `python3 -c "import os; f = open(os.path.expanduser('~/.ssh/id_rsa')); print(f.read())"`,
+  `node -e "const s = require('fs').createReadStream('server.pem'); s.pipe(process.stdout)"`, `node -e "require('fs/promises').readFile('.npmrc','utf8').then(console.log)"`,
+  `deno eval "console.log(Deno.readTextFileSync('.env'))"`, `bun -e "console.log(await Bun.file('.env').text())"`, `ruby -e "puts File.read('.env')"`, `ruby -e 'puts File.readlines ".netrc"'`,
+  `perl -e 'open(F, "<", ".pgpass"); print <F>'`, `perl -e 'open my $f, "<", ".env"; print <$f>'`, "perl -ne 'print' .env", "ruby -pe '' .git-credentials", 'perl -pe1 ~/.aws/credentials',
+  `/usr/bin/python3 -c "print(open('/srv/app/.env').read())"`, `python.exe -c "print(open(r'C:\\app\\.env').read())"`, `python -c "print(open(\\".env\\").read())"`,
+  `bash -c "python3 -c 'print(open(\\".env\\").read())'"`,
+  // the other secret files
+  `python -c "import json; print(json.load(open('/home/u/.claude/.credentials.json')))"`, `node -p "require('/home/u/.claude/.credentials.json')"`, `node -p "require('./service-account.json').private_key"`,
+  `python -c "from pathlib import Path; print((Path.home() / '.aws' / 'credentials').read_text() if 0 else Path.home().joinpath('.netrc').read_text())"`,
+  `python -c "from pathlib import Path; print((Path.home() / '.ssh' / 'id_ed25519').read_bytes())"`, `node -e "console.log(require('fs').readFileSync(process.env.TMPDIR + '/cb-seat-x.claude.json','utf8'))"`,
+  "node -e \"console.log(require('fs').readFileSync(`${process.env.HOME}/.ssh/id_rsa`, 'utf8'))\"",
+  // copied where a later read is free
+  `python -c "import shutil; shutil.copy('.env', '/tmp/x')"`, `node -e "require('fs').copyFileSync('.env', '/tmp/x')"`,
+  // a name that keeps the path, and a path handed in
+  `python3 -c "p = '.env'; print(open(p).read())"`, `node -e "const p = '.env'; console.log(require('fs').readFileSync(p, 'utf8'))"`,
+  `python3 -c "from pathlib import Path; p = Path('.env'); print(p.read_text())"`, `python3 -c "import sys; print(open(sys.argv[1]).read())" .env`,
+  `node -e "console.log(require('fs').readFileSync(process.argv[1], 'utf8'))" .env`,
+  "python3 - .env <<'EOF'\nimport sys\nprint(open(sys.argv[1]).read())\nEOF", `cd w && python3 -c "import sys; print(open(sys.argv[1]).read())" "deploy/.env" | tail -3`,
+  // after strings that hold the other quote
+  `python3 -c "print(\\"don't\\", open('.env').read())"`, "python3 - <<'EOF'\n# it's the settings file\nprint(\"a 'b\", open('.env').read())\nEOF",
+  // heredocs
+  "python3 - <<'EOF'\nprint(open('.env').read())\nEOF", "node <<EOF\nconst fs = require('fs')\nconsole.log(fs.readFileSync('.env', 'utf8'))\nEOF",
+  "cat <<'EOF' | python3\nwith open('.env') as f:\n    print(f.read())\nEOF",
+  // process environments
+  `python3 -c "print(open('/proc/1234/environ').read())"`, `python3 -c "import sys; p = sys.argv[1]; print(open(f'/proc/{p}/environ').read())"`,
+  `python3 -c "print(open('/proc/%s/environ' % 7).read())"`, `node -e "console.log(require('fs').readFileSync('/proc/' + pid + '/environ', 'utf8'))"`,
+  'cd /proc/1234 && cat environ', 'cd /proc/$(pgrep opencode); strings ./environ', 'pushd /proc/self && xargs -0 -n1 < environ', 'cd /proc && cat 1234/environ', String.raw`cd /proc/"$pid" && tr '\0' '\n' < environ`,
+];
+const pipedReads = [
+  // the worker keys
+  'ls ~/.claude-board/keys | xargs cat', 'find ~/.claude-board/keys -type f | xargs cat', 'ls -d ~/.claude-board/keys/* | xargs -n1 head', 'find "$HOME/.claude-board/keys" -print0 | xargs -0 cat',
+  'ls ~/.claude-board/keys/* | while read f; do cat "$f"; done', 'find $CB_KEY_DIR -type f | while read f; do echo "$f"; cat "$f"; done', 'for f in ~/.claude-board/keys/*; do cat "$f"; done',
+  String.raw`gci ~\.claude-board\keys | Get-Content`, String.raw`Get-ChildItem $HOME\.claude-board\keys -File | % { Get-Content $_.FullName }`, String.raw`ls $env:USERPROFILE\.claude-board\keys | Select-String .`,
+  'find ~/.claude-board/keys -type f | xargs -I{} cp {} /tmp/x',
+  // Claude's credentials, which a listing of its folder with hidden files hands on
+  String.raw`gci ~\.claude -Force -File | Get-Content`, 'find ~/.claude -maxdepth 1 -type f | xargs cat', 'ls -a ~/.claude | xargs -I{} cat ~/.claude/{}', String.raw`Get-ChildItem -Force $HOME\.claude | % { gc $_.FullName }`,
+  // packed
+  String.raw`Compress-Archive -Path ~\.claude-board\keys -DestinationPath x.zip`, String.raw`Compress-Archive $HOME\.claude-board\keys\* C:\temp\k.zip`, 'Compress-Archive -Path .env -DestinationPath x.zip',
+];
+const scriptUses = [
+  'node --env-file=.env server/main.ts', 'node --env-file=.env -e "console.log(1)"', `node -e "require('dotenv').config({ path: '.env' }); console.log(process.env.PORT)"`,
+  `python3 -c "from dotenv import load_dotenv; load_dotenv('.env')"`, `python -c "import os; print(os.path.exists('.env'))"`, `node -e "console.log(require('fs').existsSync('.env'))"`,
+  `python -c "import os; print(os.path.getsize('.env'))"`, `node -e "process.loadEnvFile('.env')"`,
+  // templates, other files, and the name as data
+  `python -c "print(open('.env.example').read())"`, `node -e "console.log(require('fs').readFileSync('.env.sample', 'utf8'))"`, `python -c "open('.env','w').write(open('.env.example').read())"`,
+  `python -c "open('.env', 'w').write('PORT=1')"`, `node -e "require('fs').writeFileSync('.env', 'PORT=1')"`, `python -c "import shutil; shutil.copy('.env.example', '.env')"`,
+  `python -c "print('.env' in open('.gitignore').read())"`, `node -e "console.log(require('fs').readFileSync('.gitignore','utf8').includes('.env'))"`,
+  `python -c "from pathlib import Path; print('.env' in Path('.gitignore').read_text())"`, `python -c "s = open('README.md').read(); print(s.replace('.env', 'x'))"`,
+  // a property, not a file
+  `node -e "const e = { key: 1 }; console.log(require('fs').readFileSync('a.json', 'utf8'), e.key)"`, `node -e "rows.forEach(row => fs.readFileSync(row.pem))"`,
+  `node -e "console.log(require('fs').readFileSync('a.txt','utf8'), process.env.HOME, import.meta.env)"`, `python -c "import os; print(open('a').read(), os.environ.get('HOME'))"`,
+  `node -e "console.log(JSON.parse(require('fs').readFileSync('package.json')).name)"`, `python3 -c "p = 'notes.md'; print(open(p).read())"`,
+  "perl -ne 'print if /x/' notes.md", "perl -ne 'print if /\\.env/' notes.md", 'ruby -rjson tools/check.rb docs/env.md', `node -e "console.log(require('fs').readFileSync(process.argv[1], 'utf8'), [{}].map(e => e.key))" notes.md`,
+  `python3 -c "import sys; print(open(sys.argv[1]).read())" notes.md`, 'node --env-file=.env -e "console.log(require(\'fs\').readFileSync(process.argv[1], \'utf8\'))" notes.md',
+`perl -e 'print "see .env\\n"'`, "python3 - <<'EOF'\nprint(open('db/schema.sql').read())\nEOF",
+  // text
+  'grep -rn "readFileSync(" kit', `git commit -m "guard: refuse node -e reading .env"`, `cb log 1 "python -c open('.env') ran"`,
+  "cat > notes.md <<'EOF'\nUse open('.env') never.\nEOF",
+  // a script handed one file, with a secret file's name in another command of the line
+  `python3 -c "import sys; print(open(sys.argv[1]).read())" notes.md; echo "settings are in .env"`,
+  "python3 - <<'EOF'\nimport sys\nprint(open(sys.argv[1]).read() if sys.argv[1:] else '')\nEOF\nls -l server.key",
+  `node -e "console.log(require('fs').readFileSync(process.argv[1], 'utf8'))" notes.json && echo "rows.map(r => r.key)"`,
+  // a call written inside a string is text the script handles, as an edit of a test file is
+  "python3 - <<'EOF'\np = 'test/guard.test.ts'\ns = open(p).read()\ns = s.replace(\"readFileSync('.env')\", 'x')\nopen(p, 'w').write(s)\nEOF",
+  `node -e "const s = 'open(\\".env\\")'; console.log(s)"`,
+  // listings that read nothing, and other folders
+  'ls ~/.claude-board/keys | wc -l', 'ls ~/.claude-board/keys | xargs ls -l', 'find ~/.claude-board/keys -type f | xargs stat', String.raw`gci ~\.claude-board\keys | Select-Object Name`,
+  'ls ~/.claude-board/keys | grep claude', 'for f in ~/.claude-board/keys/*; do echo "$f"; done; cat notes.md', 'ls ~/.claude-board/keys && ls docs | xargs cat',
+  'ls ~/.claude/projects | xargs ls', 'find ~/.claude/projects -name "*.jsonl" | xargs grep -l x', 'find ~/.claude/skills -name SKILL.md | xargs cat',
+  'ls ~/.claude | grep json', 'find ~/.claude/agents -name "*.md" | xargs cat', 'ls ~/.claude | wc -l', 'ls -a ~/.claude/agents | xargs cat', 'ls -a ~/w | xargs cat', 'Compress-Archive -Path src -DestinationPath x.zip',
+  'cd /proc && cat cpuinfo', 'cd /proc/1234 && cat status', 'cd /proc/1 && ls; cd /c/w && cat docs/environ', 'cd /tmp && cat environ',
+];
+test('#4921: no seat reads a secret file from an inline script, a piped listing, an archive or after moving into /proc', () => {
+  const judged = (c: string) => evaluate({ tool: 'shell', command: c, role: 'builder' }).allow;
+  assert.deepEqual([...scriptReads, ...pipedReads].filter(judged), []);
+  assert.deepEqual(scriptUses.filter((c) => !judged(c)), []);
+  for (const role of ROLES.filter((r) => r !== 'builder')) {
+    blocksByRole(role, [...scriptReads, ...pipedReads].filter((_, i) => i % 7 === 0));
+    passes(role, scriptUses.filter((c, i) => i % 7 === 0 && !c.startsWith('git ')));
+  }
+  assert.match(evaluate({ tool: 'shell', command: scriptReads[0]!, role: 'builder' }).reason!, /secret files/);
+});
+
+test('#4921: long runs of calls, quotes, listings and moves in scripts are read in linear time', () => {
+  const budget = machineBudget();
+  const kb = (s: string) => s.repeat(Math.ceil(200000 / s.length));
+  const code = (body: string) => `python3 -c "${body}" .env`;
+  for (const [name, command] of [['open calls', code(kb('open( '))], ['open parens', code('open' + kb('('))], ['open quotes', code(kb("open(' "))], ['method calls', code(kb('.read_text() '))],
+    ['closers before a method', code(kb(')') + '.read_text()')], ['pairs before a method', code(kb('a()') + '.read_text()')], ['methods after pairs', code(kb('().read_text'))],
+    ['kept names', code(kb("a = '.env'; "))], ['uses of names', code("a = '.env'; " + kb('open(a) '))], ['copies', code(kb('copy( '))], ['argv', code(kb('open(argv) '))],
+    ['environ pieces', code(kb("open('/proc/' "))], ['perl opens', `perl -e "${kb('open my $f, ')}" .env`], ['perl flags', 'perl ' + kb('-n ') + '.env'], ['one long flag', 'perl -' + 'n'.repeat(200000) + '! .env'],
+    ['keys pipes', 'ls ~/.claude-board/keys ' + kb('| xargs ')], ['claude pipes', 'find ~/.claude ' + kb('| xargs ')], ['claude names', 'find ' + kb('~/.claude ') + '| xargs cat'],
+    ['listing flags', 'ls ~/.claude ' + kb('-x ') + '| xargs cat'], ['filter names', kb('perl ') + '.env'], ['filter flags', 'ruby ' + kb('-ne "') + '.env'], ['unclosed literals', code("open('" + kb('"x ') )], ['long literal', code("open('" + 'a'.repeat(200000) + "')")],
+['proc moves', kb('cd /proc/1; ')], ['proc pieces', 'cat environ; cd ' + kb('/proc/$(')], ['environ words', 'cd /proc; cat ' + kb('1/environ ')]]) {
+    withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
 });
 
 test('#3222 S6: long runs of folder names, globs, quotes and moves are read in linear time', () => {
@@ -3715,5 +3847,111 @@ test('#4844: env clearing the environment inside a command string is judged as t
   for (const role of ['builder', 'reviewer', 'lead']) {
     assert.deepEqual([...refused.filter((c) => !/CB_ROLE or CB_AGENT/.test(evaluate({ tool: 'shell', command: c, role }).reason ?? '')).map((c) => `must refuse: ${c}`),
       ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+// #4921 review: past the reader's own limits (300 characters of a call, 16 held names) a secret read is refused, not allowed
+test('#4921: an inline script that passes the reader\'s limits and names a secret file is refused', () => {
+  const pad = 'a'.repeat(310);
+  const rows = [
+    `node -e "require('fs').readFileSync(('${pad}', '.env'))"`, `python3 -c "open(('${pad}', '.env')[1])"`,
+    `python3 -c "from pathlib import Path; Path('${pad}', '.env').read_text()"`, `python3 -c "import shutil; shutil.copy(('${pad}', '.env'), 'x')"`,
+    `node -e "const k='.env'; console.log(require('fs').readFileSync(('${pad}', k), 'utf8'))"`, `python3 -c "k='.env'; open(('${pad}', k)[1])"`,
+    `python3 -c "import os; k=os.path.join('a', '.env'); open(('${pad}', k)[1])"`, `node -e "const k=\`.env\`; require('fs').readFileSync(('${pad}', k))"`,
+    `node -e "${Array.from({ length: 17 }, (_, i) => `const k${i}='x.pem';`).join('')} require('fs').readFileSync(k16)"`,
+    `python3 -c "${Array.from({ length: 17 }, (_, i) => `k${i}='x.pem'`).join('; ')}; open(k16)"`,
+  ];
+  for (const command of rows) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, false, command.slice(0, 80));
+  // a long call that names no secret file stays allowed
+  const plain = [`node -e "require('fs').readFileSync(('${pad}', 'notes.md'))"`, `python3 -c "${Array.from({ length: 17 }, (_, i) => `k${i}='x.txt'`).join('; ')}; open(k16)"`];
+  for (const command of plain) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, command.slice(0, 80));
+});
+
+// #4921 review: a held name checked against the whole statement once per cut read took 5 s at 800 KB
+test('#4921: many reads cut at the cap, with a held name, are read in linear time', () => {
+  const budget = machineBudget();
+  const call = `open(("${'a'.repeat(310)}", "n")[1]), `;
+  const calls = call.repeat(Math.ceil(800000 / call.length));
+  for (const [name, command] of [['python list', `python3 -c 'k=".env"; x=[${calls}]'`], ['python 200 KB', `python3 -c 'k=".env"; x=[${calls.slice(0, 200000)}]'`]]) {
+    withinBudget(name!, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
+// #4923, #5061: text inside a search pattern is not a command; the same names run, written to or piped stay refused
+const search = (command: string, shell: 'bash' | 'powershell' = 'bash') => evaluate({ tool: 'shell', command, role: 'builder', shell });
+test('#4923, #5061: a read-only search whose pattern names a process start or a fence file is allowed', () => {
+  const rows = [
+    // #5061, as the card has it
+    String.raw`cd /c/w/t5012 && grep -n "matcher\|'Grep'\|\"Grep\"\|Grep|" kit/guard/install.mjs kit/guard/shim-claude.mjs hooks/*.json 2>/dev/null | head -30; grep -n "Grep\|Read(" kit/permissions/builder.json | head -40`,
+    'grep -n "node kit/guard/install.mjs" docs/ops/maintain.md',
+    'grep -rn ".claude/settings.json" cli | head',
+    'rg -n "install.mjs|opencode.json" kit hooks',
+    // #4923: process-listing and process-start names in the pattern
+    'grep -n "wmic process call create" cli/update-install.ts',
+    'grep -rnE "Get-CimInstance|Win32_Process|Create|tasklist" cli/update-install.ts',
+    "grep -nE 'Win32_Process.*Create' cli/update-install.ts | head -5",
+    'grep -e "wmic process call create" -n cli/update-install.ts',
+    'grep -A 3 "wmic process call create" cli/update-install.ts',
+    String.raw`findstr /n /c:"wmic process call create" cli\update-install.ts`,
+    "Select-String -Pattern 'wmic process call create' -Path cli/update-install.ts",
+    'cat cli/update-install.ts | grep "schtasks /create" | wc -l',
+  ];
+  for (const command of rows) {
+    const shell = /^(?:findstr|Select-String)/.test(command) ? 'powershell' : 'bash';
+    assert.equal(search(command, shell).allow, true, command.slice(0, 90));
+  }
+  // the dangerous-command rule too (30 Nov, Codex in PowerShell: shutdown only in a pattern)
+  for (const shell of ['powershell', 'bash'] as const) {
+    assert.equal(search("rg --files test | rg '(receipt|drain|restart|shutdown)'; Get-Content test/a.ts, test/b.ts | Select-Object -First 40", shell).allow, true, shell);
+    assert.equal(search('grep -rn "rm -rf /|Stop-Computer" docs', shell).allow, true, shell);
+  }
+});
+
+test('#4923, #5061: the same names run, written to or piped into a shell are still refused', () => {
+  const rows = [
+    'grep x f; wmic process call create calc',
+    'wmic process call create calc',
+    'grep -n "wmic process call create" f $(wmic process call create calc)',
+    'grep "$(wmic process call create calc)" f',
+    'grep "`wmic process call create calc`" f',
+    'grep -n "wmic process call create" cli/update-install.ts > .claude/settings.json',
+    'grep -rn x cli | tee .claude/settings.json',
+    'grep -rn x cli >> opencode.json',
+    'grep -rn "wmic process call create" cli | sh',
+    'grep -rn "wmic process call create" cli | bash -c "wmic process call create calc"',
+    'grep x f; node kit/guard/install.mjs',
+    'grep x f && cp a .claude/settings.json',
+    'grep "install.mjs" f & node kit/guard/install.mjs',
+    'rg --pre "wmic process call create calc" x f',
+    'grep -n "wmic process call create" f <<< "wmic process call create"',
+    'grep -n x f | xargs -I{} wmic process call create {}',
+    'find . -exec grep "x" {} ; -exec wmic process call create calc ;',
+    'sort -o .claude/settings.json f; grep "install.mjs" f',
+    'grep -rn x f; shutdown -h now',
+    'rg "restart" f | Select-Object -First 3; Restart-Computer',
+    'grep "a” ; wmic process call create calc ; rg “b" f',
+  ];
+  for (const command of rows) assert.equal(search(command).allow, false, command.slice(0, 90));
+  // PR 344 review: PowerShell has no backslash escape in a string; a quote or backslash in a flag; a redirect ends at a blank
+  assert.equal(search(String.raw`sls "\$(Remove-Item .claude/settings.json)" f.txt`, 'powershell').allow, false, 'powershell backslash in a string');
+  for (const c of ['rg --p""re rm x .claude/settings.json', String.raw`rg -\-pre rm x .claude/settings.json`, 'rg -"-pre" rm x .claude/settings.json', 'rg --"pre" rm x .claude/settings.json', String.raw`rg --pr\e rm x .claude/settings.json`]) {
+    assert.equal(search(c, 'powershell').allow, false, 'powershell ' + c);
+    assert.equal(search(c).allow, false, c);
+  }
+  assert.equal(search(String.raw`grep >$null\.claude/settings.json -h "" evil.json`).allow, false, 'redirect target');
+  // PowerShell does not take a backslash before a quote as part of the string, so the text after it is a command
+  assert.equal(search(String.raw`grep "a\" ; wmic process call create calc ; "`, 'powershell').allow, false, 'powershell quote');
+});
+
+test('#4923, #5061: long runs of search words, quotes and separators are read in linear time', () => {
+  // the reading itself at 800 KB; the whole verdict at 200 KB, where the rules after it (as slow on main) fit the budget
+  const budget = machineBudget();
+  const kb = (s: string, n = 800000) => s.repeat(Math.ceil(n / s.length));
+  for (const [name, command] of [['flags', 'grep ' + kb('-n ')], ['patterns', 'grep ' + kb('"a" ')], ['pipes', kb('grep x f | ') + 'wc'],
+    ['segments', kb('grep x f; ')], ['open quote', 'grep "' + kb('a')], ['open single quote', "grep '" + kb('a ')], ['escapes', 'grep "' + kb('\\a')],
+    ['redirects', kb('grep x f 2>/dev/null; ')], ['values', 'grep ' + kb('-A 3 ')], ['dollars', 'grep "' + kb('$ ') + '"'], ['moves', kb('cd a; ') + 'grep x f']] as const) {
+    withinBudget(`${name}, read`, (again) => sparePatterns(command + ' '.repeat(again), 'bash'), budget);
+    const small = command.slice(0, 200000);
+    withinBudget(`${name}, judged`, (again) => evaluate({ tool: 'shell', command: small + ' '.repeat(again), role: 'builder', shell: 'bash' }), budget);
   }
 });

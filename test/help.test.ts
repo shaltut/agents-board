@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { API, freshDb, machineFor, REFUSED, runCb } from './cb-run.ts';
 import { COMMANDS, TOPIC_NAMES, OVERVIEW_TEXT, SNIPPET, help } from '../cli/help.ts';
 import { seatKey } from '../cli/bridge.ts';
@@ -19,6 +20,26 @@ const P = `p-help-${process.pid}`;
 function cb(args: string[], env: Record<string, string> = {}) {
   return runCb(args, { CB_ACTOR: 'W1@test', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'W1@test', 'test'), CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
+
+test('#5212: squad and supervisor help name the machine-wide Mac cap of twelve', () => {
+  assert.match(help('squad'), /Mac[^.]*12[^.]*all projects/);
+  assert.match(help('supervise'), /12 on the Mac[^.]*all projects/);
+});
+
+test('#660: squad capacity help explains planned starts, inspection and result exit status', () => {
+  const text = help('squad');
+  assert.match(text, /live sessions plus planned starts/);
+  assert.match(text, /herdr --machine macbook agent list/);
+  assert.match(text, /capacity refusals[^.]*--json[^.]*exit 0/i);
+});
+
+test('#660: supervisor capacity help explains inspection, automatic retry and quiet repeated status', () => {
+  const text = help('supervise');
+  assert.match(text, /herdr --machine macbook agent list/);
+  assert.match(text, /later ticks[^.]*slot is free/);
+  assert.match(text, /once per project[^.]*clears or changes/);
+  assert.match(text, /--dry-run always shows it/);
+});
 
 test('every command in the cb.ts switch has a help entry and appears in cb help', () => {
   const src = readFileSync('cli/cb.ts', 'utf8');
@@ -67,6 +88,23 @@ test('#5158: tell help explains that live is relay status and a teammate line ca
   assert.match(page, /live .*relay is up.*teammate.*up to 2 minutes/);
   assert.match(page, /not.*(?:confirm|acknowledg).*agent.*(?:turn|read)/i);
   assert.doesNotMatch(page, /delivered within seconds/);
+});
+
+test('#5168: tell help derives its delay from the relay settle constant', () => {
+  const fixture = pathToFileURL(join(import.meta.dirname, 'fixtures', 'settle-window.mjs')).href;
+  const r = cb(['help', 'tell'], { NODE_OPTIONS: `--import ${fixture}` });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /teammate.*up to 5 minutes/);
+  assert.doesNotMatch(r.out, /up to 2 minutes/);
+});
+
+test('#660: relay help says an unconfirmed Pi submission is sent once, never resent, and where to look', () => {
+  const r = cb(['help', 'relay']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /DELIVERY_UNCONFIRMED/);
+  assert.match(r.out, /not resent|does not resend/i);
+  assert.match(r.out, /herdr agent read/);
+  assert.match(r.out, /cb faults/);
 });
 
 test('#5127: tick help shows PR-specific markers for intentional closes and partial merges', () => {

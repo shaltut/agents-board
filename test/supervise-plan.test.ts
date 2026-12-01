@@ -48,8 +48,30 @@ test('a hand-started session counts and is never closed', () => {
   assert.deepEqual(tick(state({ sessions: [foo] })).close, []);
 });
 
-test('the Mac cap counts other projects', () => {
-  assert.equal(tick(state({ waiting: { builder: { main: 5 } } }), { macLive: 7 }).start.length, 1);
+test('#5212: the Mac cap counts other projects and names the limit when full', () => {
+  const st = state({ waiting: { builder: { main: 5 } } });
+  assert.equal(tick(st, { macLive: 11 }).start.length, 1);
+  const full = tick(st, { macLive: 12 });
+  assert.equal(full.start.length, 0);
+  assert.match(full.capacity ?? '', /Mac.*cap.*12.*all projects/);
+  assert.match(full.capacity ?? '', /^sv: Mac/);
+  assert.match(full.capacity ?? '', /live sessions plus planned starts/);
+  assert.match(full.capacity ?? '', /herdr --machine macbook agent list/);
+  assert.equal(tick(st, { macLive: 0, startsLeft: 0 }).capacity, undefined);
+});
+
+test('#5212: the supervisor can plan twelve Mac sessions, but never thirteen', () => {
+  const st = state({ waiting: { builder: { main: 8 }, reviewer: { main: 4 } } });
+  st.squad = { ...squad, roles: { ...squad.roles, builder: { ...squad.roles.builder, count: 8 },
+    reviewer: { ...squad.roles.reviewer, count: 4 } } };
+  assert.equal(tick(st, { startsLeft: 20 }).start.length, 12);
+  st.waiting.architect = 1;
+  const over = tick(st, { startsLeft: 20 });
+  assert.equal(over.start.length, 12);
+  assert.match(over.capacity ?? '', /Mac.*cap.*12/);
+  const down = state({ sessions: [sess('sv-B1@macbook', 'builder', { live: false, holds: 1 })] });
+  assert.equal(tick(down, { macLive: 11 }).restore.length, 1);
+  assert.match(tick(down, { macLive: 12 }).capacity ?? '', /cap.*12/);
 });
 
 test('3 starts per tick', () => {
@@ -204,8 +226,8 @@ test('3 starts per tick and the Mac cap hold across repo groups', () => {
   const both = (o: Partial<TickInput>) => tick(zed({ api: 2, dashboard: 1 }), o).start;
   assert.deepEqual(names(both({ startsLeft: 3 })), ['zed-B1@macbook', 'zed-B2@macbook', 'zed-dashboard-B1@macbook']);
   assert.deepEqual(names(both({ startsLeft: 2 })), ['zed-B1@macbook', 'zed-B2@macbook']);
-  assert.deepEqual(names(both({ startsLeft: 3, macLive: 6 })), ['zed-B1@macbook', 'zed-B2@macbook']);
-  assert.deepEqual(names(both({ startsLeft: 3, macLive: 7 })), ['zed-B1@macbook']);
+  assert.deepEqual(names(both({ startsLeft: 3, macLive: 10 })), ['zed-B1@macbook', 'zed-B2@macbook']);
+  assert.deepEqual(names(both({ startsLeft: 3, macLive: 11 })), ['zed-B1@macbook']);
   // reviewers of both repos share the same budget
   const st = zed({ api: 2, dashboard: 1 }); st.waiting.reviewer = { api: 1, dashboard: 1 };
   assert.equal(tick(st, { startsLeft: 3 }).start.length, 3);
@@ -341,7 +363,7 @@ test('restarts: 2 a tick from the shared start budget, after starts; never the l
   const first = tick(state({ sessions: three, waiting: { architect: 1 } }), { ...readyAll, startsLeft: 1 });
   assert.deepEqual([names(first.start), restarts(first)], [['sv-A1@macbook'], []]);
   // the Mac at its cap: a restart frees its own slot, so it still goes ahead
-  assert.deepEqual(restarts(tick(state({ sessions: [three[0]!] }), { ...readyAll, macLive: 8 })), ['sv-B1@macbook']);
+  assert.deepEqual(restarts(tick(state({ sessions: [three[0]!] }), { ...readyAll, macLive: 12 })), ['sv-B1@macbook']);
   // the lead on the wrong model, idle and holding nothing; a hand-started builder; a seat the squad dropped (B3 at count 2)
   const lead = sess('orch@shaltoot', 'lead', { machine: 'shaltoot', model: 'sonnet', last_event: ago(90) });
   const p = tick(state({ sessions: [lead, onHaiku('foo@macbook'), onHaiku('sv-B3@macbook')] }), { ...readyAll, pastSeats: past });

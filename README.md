@@ -77,6 +77,7 @@ flowchart LR
   Teammates can sign in with a member role and see only what is handed to them.
 - **Squads** are a lead plus role seats (architect, owner, builder, reviewer, qa, investigator) described by a squad
   file (`cb squad set`) and started by `cb squad up` (`cli/squad-up.ts`) as agent sessions in herdr terminal panes.
+  The Mac has one cap of 12 sessions across all projects, including sessions outside the board.
 - **The supervisor** (`cb supervise`, `cli/supervise.ts`) keeps supervised squads in line with their queues: it starts
   seats for waiting cards, restores a seat that went down holding cards, closes seats idle for 20 minutes that hold
   nothing, and restarts the runner when it stops beating.
