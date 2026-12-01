@@ -1062,6 +1062,8 @@ test('editTargets reads indented patch headers', () => {
 const shell = (command: string, role: string) => evaluate({ tool: 'shell', command, role }).allow;
 test('the fence judges git as a command: a search for the word git is a read; git behind a launcher or spelled as a path still writes', () => {
   const reads = ['rg -n git opencode.json', 'grep git .codex/config.toml', 'node cli/cb.ts help git -- .codex', 'cb help git -- .codex',
+    // #4923, #5061: text in a read-only search's pattern is not a command, whatever it says
+    'rg -n "git add" opencode.json',
     'rg "git" opencode.json', 'grep -rn git status opencode.json', 'nice git log -- opencode.json', 'git "diff" opencode.json'];
   const writes = ['/usr/bin/git add opencode.json', 'git.exe add opencode.json', '"C:/Program Files/Git/cmd/git.exe" add opencode.json',
     'bash -c "git add opencode.json"', 'bash -c "cd x; git add opencode.json"', "sh -c 'git add .codex/config.toml'", 'xargs git add < l opencode.json',
@@ -1070,7 +1072,7 @@ test('the fence judges git as a command: a search for the word git is a read; gi
     'env -u X git add opencode.json', 'GIT_DIR=.git git add opencode.json', 'echo $(git add opencode.json)', '(git add opencode.json)',
     '{ git add opencode.json; }', 'if true; then git add opencode.json; fi', 'time git add opencode.json', '! git add opencode.json',
     'command git add opencode.json', 'nohup git add opencode.json', 'ssh h git add opencode.json', 'npx git add opencode.json',
-    'sudo git $SUB opencode.json', 'rg -n "git add" opencode.json',
+    'sudo git $SUB opencode.json',
     // the review's fail-closed git forms
     'git -c alias.x=checkout x opencode.json', 'git -C . apply opencode.json', 'git stash push opencode.json', 'git restore opencode.json',
     'git config -f .codex/config.toml a.b c', 'git update-index opencode.json', 'git diff --output=/home/u/.codex/hooks.json',
