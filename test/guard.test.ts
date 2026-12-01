@@ -992,7 +992,8 @@ const linkReads = [
   String.raw`mklink /J x %USERPROFILE%\.claude-board\keys`,
   'New-Item -ItemType HardLink -Path AGENTS.md -Target .env', 'New-Item -ItemType SymbolicLink -Path x -Value ~/.ssh/id_rsa',
   'ni -Type SymbolicLink -Path x -Target .env', 'New-Item -Path x -ItemType:Junction -Target ~/.claude-board/keys',
-  "New-Item -ItemType 'HardLink' x -Target .env", '[IO.File]::CreateSymbolicLink("x", ".env")',
+  "New-Item -ItemType 'HardLink' x -Target .env", String.raw`Microsoft.PowerShell.Management\New-Item -ItemType HardLink -Path x -Target .env`,
+  String.raw`& Microsoft.PowerShell.Management\ni -ItemType SymbolicLink x -Target .env`, '[IO.File]::CreateSymbolicLink("x", ".env")',
 ];
 const linkUses = [
   'ln -s README.md docs/readme.md', 'ln -s .env.example x', 'ln src/a.ts src/b.ts', 'cp -l a.txt b.txt', 'cp .env.example .env',
@@ -1008,7 +1009,8 @@ test('#5067: linking a secret file counts as reading it; links between ordinary 
     passes(role, linkUses.filter((_, i) => i % 4 === 0));
   }
   assert.match(shell('ln -s .env x', { CB_ROLE: 'builder' }).reason!, /#4347.*model provider.*cb ask/s);
-  for (const long of ['ln -s ' + 'a'.repeat(200000) + ' x', 'ni '.repeat(60000) + 'x', 'ln ' + '-s '.repeat(60000) + '.env', 'mklink '.repeat(40000)]) {
+  for (const long of ['ln -s ' + 'a'.repeat(200000) + ' x', 'ni '.repeat(60000) + 'x', 'ln ' + '-s '.repeat(60000) + '.env', 'mklink '.repeat(40000), 'ni -i' + ' '.repeat(80000) + 'x -Target .env',
+    'ni -Type' + ' '.repeat(80000) + '- x', 'ni ' + '-i '.repeat(30000) + 'x']) {
     const t0 = Date.now();
     shell(long, { CB_ROLE: 'builder' });
     assert.ok(Date.now() - t0 < 3000, `${long.slice(0, 20)}: ${Date.now() - t0} ms`);

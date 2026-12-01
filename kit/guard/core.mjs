@@ -1618,8 +1618,10 @@ const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail
 // use (cp -l and -s are cp). New-Item makes a link only with a link type, so it is tested apart: one cheap test each
 const LINK_MAKERS = ['ln', 'gln', 'link', 'mklink', 'fsutil', 'createsymboliclink'];
 const SECRET_READER_RE = new RegExp(String.raw`(?:(?<![\w.$\\/-])|(?<=^|[\s;&|("'\x60])[^\s;&|"'()\x60]*[\\/])(?:${[...SECRET_READERS, ...LINK_MAKERS].join('|')})(?:\.(?:exe|com))?(?![\w.\\/-])|(?:^|[\s;&|(])\.(?=[ \t])|(?<![<\d])<(?![<(])`, 'i');
-const NEW_ITEM = /(?<![\w.$\\/-])(?:new-item|ni)(?![\w.\\/-])/i;
-const LINK_TYPE = /-(?:t\w*|it\w*|i)[ \t]*[: \t=][ \t]*["']?(?:hardlink|symboliclink|symlink|junction)/i;
+// (a module path may stand before the name, as before a reader: Microsoft.PowerShell.Management\New-Item)
+const NEW_ITEM = /(?:(?<![\w.$\\/-])|(?<=^|[\s;&|("'\x60])[^\s;&|"'()\x60]*[\\/])(?:new-item|ni)(?![\w.\\/-])/i;
+// (blanks or one : or =, each blank run read once: no backtracking over a long run)
+const LINK_TYPE = /-(?:t\w*|it\w*|i)(?:[ \t]+|[ \t]*[:=][ \t]*)["']?(?:hardlink|symboliclink|symlink|junction)/i;
 const SECRET_READER = { test: (seg) => SECRET_READER_RE.test(seg) || (NEW_ITEM.test(seg) && LINK_TYPE.test(seg)) };
 const TEMPLATE_COPY = /^\s*(?:cp|copy|copy-item|cpi)\s+(?:-\S+\s+)*["']?[^\s"']+\.(?:example|sample|template|dist)["']?\s+["']?[^\s"']+["']?\s*$/i;
 const EXCLUDE = /--exclude(?:-dir)?=\S*/gi;
