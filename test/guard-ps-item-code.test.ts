@@ -27,7 +27,7 @@ test('#4880: the pipeline item used as code is refused for every role', () => {
     'gi x | % { $_.Name.Length }', 'gi x | % { $_.FullName } | Sort-Object', 'gi x | % { Write-Host $_ }', 'gi x | % { $_.ToString() }', 'gi x | % { $_.Name -replace "a", "b" }',
     'gi x | % { Get-Content $_ }', 'gi x | % { Test-Path $_ }', 'gi x | % { $_.Name + "x" }', 'gi x | % { "a $_" }', 'echo $_', 'gi x | % { $_.Invokee }', 'gi x | % { $_.InvokeX }',
     'git status', 'ls', 'gi x | % { Copy-Item $_ y }', 'gi x | % { Write-Output (iex2 $_) }', 'Get-Command iex', 'help Invoke-Expression', 'man iex', 'echo iex',
-    'gi x | % { Invoke-Item $_ }', 'gi x | % { Select-String a $_ }', 'gi x | % { $x = $_; $x.Name }',
+    'gi x | % { Select-String a $_ }', 'gi x | % { $x = $_; $x.Name }',
   ];
   eachRole((role, shell) => [...refused.filter((c) => ask(c, role, shell).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role, shell).allow).map((c) => `must allow: ${c}`)]);
 });
@@ -92,6 +92,28 @@ test('#4880 round three: child shells, aliases and $input run the item; searches
       if (!ask(c, role, undefined).allow) bad.push(`${role} unnamed must allow: ${c}`);
     }
     for (const c of ['gci | % { iex $_ }', 'bash -c $_']) if (!ask(`grep x y; ${c}`, role, undefined).allow === false) bad.push(`${role} unnamed must refuse after a search: ${c}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+// round four (PR 377 review at 30bab2a): a bash seat's pwsh string, a search holding a substitution, flag prefixes, function:, Start-Process and Invoke-Item
+test('#4880 round four: pwsh strings in a bash seat, substitutions in a search, flag prefixes and more run words', () => {
+  const psOnly = [
+    "pwsh -NoProfile -c 'gc jobs.txt | % { iex $_ }'", "powershell -Command 'gci | % { icm -sc $_ }'", "pwsh -c 'gci | % { & $_ }'", 'pwsh -NoProfile -EncodedCommand $_',
+  ];
+  const refused = [
+    ...psOnly, 'gci | % { findstr x $(iex $_) }', 'gci | % { grep x @(iex $_) }', 'gci | % { rg x `iex $_` }', 'gci | % { pwsh -Comm $_ }', 'gci | % { pwsh -Com $_ }', 'gci | % { pwsh -e $_ }', 'gci | % { pwsh -en $_ }',
+    'gci | % { pwsh -EncodedComm $_ }', "function x { iex $args }; gci | % { x $_ }", 'Set-Item function:x { iex $args }; gci | % { x $_ }', 'gci | % { Start-Process $_ }', 'gci | % { saps $_ }', 'gci | % { Invoke-Item $_ }', 'gci | % { ii $_ }',
+  ];
+  const allowed = ['gci | % { $_.Name }', "grep -rn 'iex $_' kit/guard/", 'rg -n "\$PSItem|addscript" kit/guard/core.mjs'];
+  const bad: string[] = [];
+  for (const role of ROLES) {
+    for (const shell of ['powershell', undefined]) {
+      for (const c of refused) if (ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must refuse: ${c}`);
+      for (const c of allowed) if (!ask(c, role, shell).allow && shell === undefined) bad.push(`${role} unnamed must allow: ${c}`);
+    }
+    for (const c of psOnly) if (ask(c, role, 'bash').allow) bad.push(`${role} bash must refuse: ${c}`);
+    for (const c of allowed) if (!ask(c, role, 'bash').allow) bad.push(`${role} bash must allow: ${c}`);
   }
   assert.deepEqual(bad, []);
 });
