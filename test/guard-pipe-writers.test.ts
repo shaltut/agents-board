@@ -257,6 +257,31 @@ test('#5154: long runs of variables, carriers and .NET calls are read in linear 
     ['options of a writer', (k) => `gi ${F} | Out-Null; Set-Content ` + '-Encoding utf8 '.repeat(5000 * k) + 'out.txt'], ['quoted words of a writer', (k) => `gi ${F} | Out-Null; Set-Content out.txt ` + "'a b' ".repeat(15000 * k)],
     ['.net heads after an item', (k) => `gi ${F} | Out-Null; ` + "[IO.File]::WriteAllText('o.txt', 'x'); ".repeat(5000 * k)],
     ['dotnet calls', (k) => `gi ${F} | % { ` + '[IO.File]::ReadAllText($_.FullName); '.repeat(5000 * k) + '}'], ['open dotnet', (k) => `gi ${F} | % { [IO.File]::Open(` + ' + ' + "'".repeat(50000 * k)],
+||||||| 908ea525
+
+// #5249: a parameter written with the colon last (-Value: x, -Path: 'x y') binds the next word, as -Value x does
+test('#5249: -Name: value binds the next word as the value; the plain colon forms and a drive or scope stay free', () => {
+  const F = '.claude/settings.json';
+  const refused = [
+    `gi ${F} | Set-Content -Value: x`, `gi ${F} | Set-Content -Encoding: utf8 -Value x`, `gi ${F} | Add-Content -Value: x`, `gi ${F} | % { Copy-Item -Path: 'x y' $_ }`,
+    `gi ${F} | Set-Content -Value: x -Encoding: utf8`, `gi ${F} | Out-File -Encoding: utf8`, `gi ${F} | Remove-Item -Force: $true`, `gi ${F} | Set-Content -Value:`, `gi ${F} | Set-Content -Value: x -Path: $_`,
+    `gi ${F} | Set-Content -Path: x -Path: y`, `gci .claude | Remove-Item -Force: 1`, `gci .claude | Remove-Item -Confirm: 0`, `gci .claude | Remove-Item -Recurse: 1 -Force: 1`, `gi ${F} | Set-Content -Force: 1 -Value x`, `gi ${F} | Set-Content -NoNewline: 1 -Value x`, `gi ${F} | Remove-Item -Force:`, `gi ${F} | % { Copy-Item -Destination: $_ x }`, `gi ${F} | % { Copy-Item x -Destination: $_ }`, `gi ${F} | Set-Content -Bogus: x`,
+  ];
+  const allowed = [
+    `gi ${F} | Set-Content -Path: out.txt -Value: x`, `gi ${F} | Set-Content -Path: out.txt`, `gi ${F} | Set-Content -Path:out.txt -Value x`, `gi notes.txt | Set-Content -Value: x`, `gi notes.txt | Remove-Item -Force: 1`, `gi ${F} | Set-Content -Path: out.txt -Force: 1 -Value x`,
+    `gi notes.txt | Add-Content -Encoding: utf8 -Value: x`, `gi x | % { Copy-Item -Path: 'x y' $_ }`, `gi ${F} | Set-Content -LiteralPath: 'out dir/a.txt' -Value: x`,
+    `Get-Content ${F} | Set-Content -Path: out.txt`, `gi ${F} | Select-Object -Property: Name`, 'gc C:\w\notes.txt', "$env:X = 'a'; gc notes.txt", `gi ${F} | Out-String`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+test('#5249: long runs of colon parameters are read in linear time', () => {
+  const F = '.claude/settings.json';
+  const cases: [string, (k: number) => string][] = [
+    ['colon options', (k) => `gi ${F} | Set-Content ` + '-Encoding: utf8 '.repeat(2500 * k) + '-Path: x'], ['lone colons', (k) => `gi ${F} | Set-Content ` + '-Value: '.repeat(5000 * k) + 'x'],
+    ['colon words', (k) => `gi ${F} | Set-Content -Value ` + 'a: '.repeat(10000 * k) + 'x'],
   ];
   const time = (c: string) => {
     const from = performance.now();
