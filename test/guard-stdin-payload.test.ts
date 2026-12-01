@@ -157,3 +157,22 @@ test('a long payload whose lines are joined by a pipe, a continuation, && or || 
     }
   }
 });
+
+// PR 364 round six: bash goes on with a pipe after a comment, so a payload with any # is judged whole
+test('a long payload with a comment after a pipe is judged whole', () => {
+  const merge = "echo 'gh pr merge 5'";
+  const shapes = (n: number) => {
+    const pad = 'true\n'.repeat(n);
+    return [
+      `${pad}${merge} | # x\ncat\n${pad}${merge} | # x\nbash`, `${pad}${merge} |\t#x\nbash\n${pad}`, `${pad}${merge} |& # x\nbash`, `${pad}${merge} |\n# a comment line\nbash\n${pad}`,
+      `${pad}${merge} |\n\nbash\n${pad}`, `${pad}${merge} | # x\n\n# y\nbash`,
+    ];
+  };
+  for (const n of [3, 4000, 7000]) {
+    for (const payload of shapes(n)) {
+      const asHere = `bash <<< "${payload.replaceAll(BSL, BSL + BSL).replaceAll('"', BSL + '"')}"`;
+      const asPrintf = `printf '%s\\n' ${payload.split('\n').map((l) => `"${l.replaceAll(BSL, BSL + BSL).replaceAll('"', BSL + '"')}"`).join(' ')} | bash`;
+      refused([asHere, asPrintf], 'builder', /./);
+    }
+  }
+});
