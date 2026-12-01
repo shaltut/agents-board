@@ -62,6 +62,7 @@
 "affected",
 "after",
 "afterclose",
+"afterpipe",
 "afterverb",
 "ag",
 "again",
