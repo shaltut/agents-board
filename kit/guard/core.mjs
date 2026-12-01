@@ -1695,11 +1695,11 @@ function putsDotGit(seg) {
 // puts a .git file down (not git: git config's own writes are gitHides'); the joined text is judged as well as the raw
 // lines (rawAndJoined)
 // #5086: and an inline script's statements, as the fence reads them
-function gitConfigFileWrite(raw) {
+function gitConfigFileWrite(raw, shell = null) {
   const why = pwshToo(rawAndJoined(gitConfigFileWriteOne))(raw);
   if (why) return why;
   // #4835: and each fenced git file a glob in the command could match (GIT_FILE_HINT would not see .git/con*)
-  const globby = globbed(raw, (t) => pwshToo(rawAndJoined(gitConfigFileWriteOne))(t), GIT_CONFIG_WRITE);
+  const globby = globbed(raw, (t) => pwshToo(rawAndJoined(gitConfigFileWriteOne))(t), GIT_CONFIG_WRITE, shell);
   if (globby || !GIT_FILE_HINT.test(raw)) return globby;
   const marked = codeMarked(raw);
   return marked ? gitConfigFileWriteOne(marked, true) : null;
@@ -4679,18 +4679,24 @@ function namesFenceAtSegment(bare) {
   }
   return false;
 }
-function globbed(raw, read, refusal = FENCE) {
+const BASH_NAME = /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|ash|busybox|wsl)(?:\.exe)?(?![\w.-])/i;
+function globbed(raw, read, refusal = FENCE, shell = null) {
+  // PowerShell's reading alone applies to PowerShell's own words: a command that names a bash or sh (a -c string handed to one) keeps both
+  const escapes = shell !== 'powershell' || BASH_NAME.test(raw);
   if (!GLOB_CHAR.test(raw)) return null;
   const done = new Set();
-  const plains = new Map(); // words that fold to a plain path: all rewritten together and the text read once, after the loop
+  const plains = [new Map(), new Map()]; // words that fold to a plain path, by reading (PowerShell, bash): each set rewritten together, the text read once, after the loop
   let matched = 0; // words that matched a fenced name
   for (const m of raw.matchAll(/[^\s;&|<>()]+/g)) {
     const word = m[0];
     if (!GLOB_CHAR.test(word) || done.has(word)) continue;
     if (done.size >= MAX_GLOB_WORDS) return refusal;
     done.add(word);
-    // as the glob sees it: every quote gone, / for \, a drive and a leading ./ dropped
-    const bare = word.replace(/[\x22\x27\x60]/g, '').replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, '')
+    // #5255: a backslash is a separator to PowerShell and an escape to bash (\c is c, so .\claude/set* is .claude/set*): a word that
+    // holds one is judged both ways, each reading in full, as the shell is not known
+    for (const reading of word.includes('\\') && escapes ? [0, 1] : [0]) { // (a PowerShell seat: the backslash is a separator only, but not for what a bash it starts reads)
+    // as the glob sees it: every quote gone, / for \ (bash: the backslash dropped), a drive and a leading ./ dropped
+    const bare = word.replace(/[\x22\x27\x60]/g, '').replace(/\\/g, reading ? '' : '/').replace(/^[A-Za-z]:(?=\/)/, '')
       .replace(/(?:^|\/)(?:\.\/)+/g, (m) => (m.startsWith('/') ? '/' : '')) // (/./ runs folded)
       .replace(/\[([^\]!^\\-])\]/g, '$1') // (a one-letter class [c] is that letter)
       .toLowerCase();
@@ -4698,7 +4704,7 @@ function globbed(raw, read, refusal = FENCE) {
     // URL query or pattern is no such word); the folds come first, so ./ runs and [c] classes cannot hide the name
     if (bare.length > MAX_GLOB_WORD) { if (namesFenceAtSegment(bare)) return refusal; continue; }
     // only one-letter classes: the word is a plain path now, judged as it reads (.claude/[s]ettings.json)
-    if (!GLOB_CHAR.test(bare)) { plains.set(word, bare); continue; }
+    if (!GLOB_CHAR.test(bare)) { plains[reading].set(word, bare); continue; }
     // the fenced name may start at any folder: try each start (after a /, and at 0)
     let hits = 0; // samples tried for this word: a command that reads passes on the first few, one that writes fails on the first
     const starts = [0];
@@ -4721,11 +4727,13 @@ function globbed(raw, read, refusal = FENCE) {
         if (why) return why;
       }
     }
+    }
   }
   // every one-letter-class word rewritten at once (a word is cut out whole: split on it, joined with its plain path), read once
-  if (plains.size) {
-    const text = raw.replace(/[^\s;&|<>()]+/g, (w) => plains.get(w) ?? w);
-    return read(text) || null;
+  for (const plain of plains) {
+    if (!plain.size) continue;
+    const why = read(raw.replace(/[^\s;&|<>()]+/g, (w) => plain.get(w) ?? w));
+    if (why) return why;
   }
   return null;
 }
@@ -4917,7 +4925,7 @@ function peeledFence(raw) {
   }
   return null;
 }
-const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw) ?? globbed(raw, fenceRead);
+const fenceWrite = (raw, shell = null) => fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw) ?? globbed(raw, fenceRead, FENCE, shell);
 // #5111: a separator inside a quoted target ends no command, but the segments are cut there, which leaves the writer in
 // one piece and the file's name in the next. A second reading, judged as well as the first, never instead, holds such a
 // word together: a quoted word with no blank in it, and, in any quoted string, a piece of a path that /.. takes out
@@ -5920,9 +5928,9 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (secret) return secret;
   const above = rawAndJoined((c) => aboveRead(c, cwd, shell))(String(command ?? '')); // #5012
   if (above) return above;
-  const fence = fenceWrite(spared);
+  const fence = fenceWrite(spared, shell);
   if (fence) return fence;
-  const gitConfig = gitConfigFileWrite(String(command ?? '')); // #4661 S1
+  const gitConfig = gitConfigFileWrite(String(command ?? ''), shell); // #4661 S1
   if (gitConfig) return gitConfig;
   const gitSettings = gitEnv(String(command ?? '')) ?? peeledGitEnv(String(command ?? '')); // #5141, and the layers of -c strings
   if (gitSettings) return gitSettings;
