@@ -5727,7 +5727,7 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
         // Only the program is judged: Start-Process explorer.exe "$HOME/x" runs explorer.exe
         const program = PS_RUNNERS.has(name) ? runnerProgram(dropRedirects(p.raw.slice(at.i + 1))) : undefined;
         if (filledProgram(program)) return `a command named by a variable (${program.slice(0, 40)}), which the guard cannot read: name the program`;
-        if (PS_CALL_BRACKET.test(segs[k].s) && segs[k].s.includes('$')) return 'a command named by a variable (a call operator on a bracket that holds one), which the guard cannot read: name the program';
+        if (PS_CALL_BRACKET.test(text.slice(k ? segs[k - 1].start : 0, segs[k].end)) && segs[k].s.includes('$')) return 'a command named by a variable (a call operator on a bracket that holds one), which the guard cannot read: name the program';
       }
       if (/[$`]/.test(word)) {
         // B1: $X read through a literal assignment in the command; any other variable or expansion is unreadable
