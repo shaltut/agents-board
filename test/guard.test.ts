@@ -980,6 +980,43 @@ test('secret files (#4347): no seat reads one into its context; using one where 
   assert.deepEqual(shell('cat .env'), {});
 });
 
+// #5067: a link puts the secret's content at a repo path that the read tools, a rules forwarder or a commit then use, so
+// the source of a link is a read of it, as the source of cp is: ln, ln -s, cp -l and -s, mklink, fsutil, New-Item
+const linkReads = [
+  'ln ~/.ssh/id_ed25519 AGENTS.md', 'ln -s ~/.ssh/id_ed25519 AGENTS.md', 'ln -sf ~/.ssh/id_rsa x', 'ln -s .env CLAUDE.md', 'gln -s deploy/.env x',
+  'ln -s "$HOME/.aws/credentials" notes.md', 'cp -l .env x', 'cp -s ~/.ssh/id_ed25519 x', 'link .env x', '/usr/bin/ln -s .env x',
+  'ln -s ~/.claude-board/keys/machine.key AGENTS.md', 'ln -s ~/.claude-board/keys/* .', 'ln -s ~/.pi/agent/auth.json x',
+  'sudo ln -s .env x', 'git status; ln -s .env x', 'ln -s \\\n  .env x',
+  String.raw`fsutil hardlink create AGENTS.md C:\Users\me\.ssh\id_ed25519`, String.raw`fsutil.exe hardlink create x .env`,
+  String.raw`mklink AGENTS.md C:\Users\me\.ssh\id_ed25519`, String.raw`mklink /H AGENTS.md .env`, String.raw`cmd /c mklink /H x .env`,
+  String.raw`mklink /J x %USERPROFILE%\.claude-board\keys`,
+  'New-Item -ItemType HardLink -Path AGENTS.md -Target .env', 'New-Item -ItemType SymbolicLink -Path x -Value ~/.ssh/id_rsa',
+  'ni -Type SymbolicLink -Path x -Target .env', 'New-Item -Path x -ItemType:Junction -Target ~/.claude-board/keys',
+  "New-Item -ItemType 'HardLink' x -Target .env", String.raw`Microsoft.PowerShell.Management\New-Item -ItemType HardLink -Path x -Target .env`,
+  String.raw`& Microsoft.PowerShell.Management\ni -ItemType SymbolicLink x -Target .env`, '[IO.File]::CreateSymbolicLink("x", ".env")',
+];
+const linkUses = [
+  'ln -s README.md docs/readme.md', 'ln -s .env.example x', 'ln src/a.ts src/b.ts', 'cp -l a.txt b.txt', 'cp .env.example .env',
+  'New-Item -ItemType Directory -Path x', 'New-Item .env', 'ni -ItemType File -Path notes.md', 'New-Item -ItemType SymbolicLink -Path x -Target README.md',
+  String.raw`fsutil hardlink create b.txt a.txt`, String.raw`mklink x y`, 'fsutil volume diskfree C:', 'echo hi > .env', 'ls -l .env',
+  'ln -s environment.md x', 'git log --oneline -3; ln -s a b',
+];
+test('#5067: linking a secret file counts as reading it; links between ordinary files pass', () => {
+  blocksByRole('builder', linkReads);
+  passes('builder', linkUses);
+  for (const role of ROLES.filter((r) => r !== 'builder')) {
+    blocksByRole(role, linkReads.filter((_, i) => i % 5 === 0));
+    passes(role, linkUses.filter((_, i) => i % 4 === 0));
+  }
+  assert.match(shell('ln -s .env x', { CB_ROLE: 'builder' }).reason!, /#4347.*model provider.*cb ask/s);
+  for (const long of ['ln -s ' + 'a'.repeat(200000) + ' x', 'ni '.repeat(60000) + 'x', 'ln ' + '-s '.repeat(60000) + '.env', 'mklink '.repeat(40000), 'ni -i' + ' '.repeat(80000) + 'x -Target .env',
+    'ni -Type' + ' '.repeat(80000) + '- x', 'ni ' + '-i '.repeat(30000) + 'x']) {
+    const t0 = Date.now();
+    shell(long, { CB_ROLE: 'builder' });
+    assert.ok(Date.now() - t0 < 3000, `${long.slice(0, 20)}: ${Date.now() - t0} ms`);
+  }
+});
+
 // #4914, PR 243 second review: the backtick is PowerShell's escape only. In bash it closes a code span, and read as an
 // escape it left the quote after it open, which joined the rest of the line
 const bashCodeSpans = [
