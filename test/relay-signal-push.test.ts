@@ -18,7 +18,7 @@ async function until(check: () => boolean | Promise<boolean>, ms = 20_000) {
 
 for (const scenario of ['complete', 'deadline']) test(`#5190 review: signal ${scenario === 'complete'
   ? 'allows three started 9-second submissions to finish and never re-pastes them'
-  : 'deadline reports pasted IDs even before a receipt exists'}`, { timeout: 100_000 }, async () => {
+  : 'deadline reports pasted and in-flight IDs even before a receipt exists (#5310)'}`, { timeout: 100_000 }, async () => {
   const sql = await freshDb();
   const dir = mkdtempSync(join(tmpdir(), 'cb-signal-push-'));
   const pane = `pi-signal-push-${scenario}-${process.pid}`, key = seatKey('testbox', pane);
@@ -70,6 +70,11 @@ for (const scenario of ['complete', 'deadline']) test(`#5190 review: signal ${sc
       assert.equal(faults.filter((fault) => fault.code === 'SIGNAL_DELIVERY_UNCONFIRMED').length, 1,
         'a receipt has not been created yet, but a completed paste still needs a fault');
       assert.match(log(), new RegExp(`signal drain[^\\n]*ids[^\\n]*${ids[0]}`));
+      const diagnostic = log().split('\n').find((line) => line.includes('signal drain deadline:')) ?? '';
+      assert.match(diagnostic, new RegExp(`event:${ids[1]}(?:[,; ]|$)`),
+        'the second submission is already in flight and may be pasted again; name its ID too');
+      assert.doesNotMatch(diagnostic, new RegExp(`event:${ids[2]}(?:[,; ]|$)`),
+        'the third submission has not started and must not be reported as submitted');
       assert.ok(Number(seen) < ids[0]);
       assert.equal(first.exitCode, 1);
       assert.equal(seatLockHolder(`${base}.pid`), 0);
