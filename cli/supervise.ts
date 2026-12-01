@@ -32,6 +32,7 @@ const BOARD = join(import.meta.dirname, '..'); // the board checkout on this PC:
 // closeSkipAt: names herdr lists but could not find for a close (an unnamed pane), skipped 10 minutes
 // elsewhereToldAt: per project, when "its PC is another machine" was last said; runnerPane: the runner tab this run opened
 // leavingTold (#3770): per leaving seat, the reason last said in the log: said again only when it changes
+// capacityTold (#660): per project, the capacity line last printed while starts or restores remain deferred
 // restartTried (#4332): per seat, the setting this run closed it to restart on, or refused: planTick's restartTried
 // unreadTold (#4787): seats whose screen could not be checked for a quota stop: said again only after it could be
 // sighted (#4787): per seat, the pane where this check saw its CLI's limit message at the banner spot. Every tick starts
@@ -39,7 +40,7 @@ const BOARD = join(import.meta.dirname, '..'); // the board checkout on this PC:
 // (and a new supervisor) starts over. The board's quota note is said once and is no sighting
 export type Memory = { failedAt: Map<string, number>; blockedTold: Set<string>; launched: Set<string>; runnerToldAt: number; runnerStartedAt: number;
   closeSkipAt: Map<string, number>; elsewhereToldAt: Map<string, number>; leavingTold: Map<string, string>; restartTried: Map<string, string>;
-  unreadTold: Set<string>; sighted: Map<string, string>; actsOnTold?: string; runnerPane?: { pane: string; terminal?: string } };
+  unreadTold: Set<string>; sighted: Map<string, string>; capacityTold?: Map<string, string>; actsOnTold?: string; runnerPane?: { pane: string; terminal?: string } };
 export type Deps = {
   sql: any; run: Runner; dryRun: boolean; now: number; memory: Memory; runnerConfig: string | null;
   probe: (host: string, port: number) => Promise<boolean>; sleep?: (ms: number) => Promise<void>; clock?: () => number;
@@ -280,6 +281,11 @@ const leadOf = (s: State) => s.sessions.find((x) => x.role === 'lead' && x.live)
 
 async function act(d: Deps, state: State, plan: TickPlan, switches: Switch[], out: string[], log: Log) {
   const { run, dryRun, now, memory } = d, project = state.project;
+  if (plan.capacity && (dryRun || memory.capacityTold?.get(project) !== plan.capacity)) out.push(plan.capacity);
+  if (!dryRun) {
+    const told = memory.capacityTold ??= new Map<string, string>();
+    if (plan.capacity) told.set(project, plan.capacity); else told.delete(project);
+  }
   const tabs: Record<string, { pane: string; panes: number }> = {};
   // true: the agent started and has its first prompt
   const launch = async (what: 'restore' | 'start', l: Launch) => {

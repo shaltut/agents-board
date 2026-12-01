@@ -6,6 +6,7 @@ import { getAdapter, isAgentKind, mcpGateOk, type AgentKind } from './agents/ind
 import type { AgentAdapter, LaunchSpec } from './agents/types.ts';
 import { homeTrust, type TrustCheck } from './squad-trust.ts';
 import { EFFORTS } from './agents/effort.ts';
+import { MAC_CAP } from './squad-limits.ts';
 
 // machine.repo: the one repo's folder of a squad without repos; with repos each repo lists its own paths (#3703)
 // machine.workspace: the herdr workspace (its label) new sessions open in; none: herdr's focused one (#3719)
@@ -31,7 +32,7 @@ export type Launch = { name: string; role: string; area?: string; repo: string; 
 
 const LETTER: Record<string, string> = { architect: 'A', builder: 'B', reviewer: 'R', qa: 'Q', investigator: 'I' };
 const ORDER = ['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator'];
-const MAC = 'macbook', MAC_CAP = 8;
+const MAC = 'macbook';
 
 type Live = { actor: string; machine: string; project?: string | null; role?: string | null };
 // a session not live now, as sessions_overview gives it: its actor's latest session, last_seen as an ISO time
@@ -499,7 +500,7 @@ export async function squadUp(project: string, dryRun: boolean, callFn: (fn: str
   }
   for (const l of plan.herdrOnly) lines.push(`skip ${l.name}: running in herdr but not on the board (not bound?)`, `  ${promptCommand(l)}`,
     `  if it was started by hand (no relay: cb sessions says "messages to it wait"), close its pane and run cb squad up ${project} again: seats start only through cb squad up`);
-  for (const n of plan.refused) lines.push(`refused ${n}: the Mac already has ${MAC_CAP} live sessions`);
+  for (const n of plan.refused) lines.push(`refused ${n}: Mac session cap is ${MAC_CAP} across all projects (live sessions plus planned starts); inspect with herdr --machine macbook agent list, then retry cb squad up ${project}${dryRun ? ' --dry-run' : ''} when a slot is free`);
   const untrusted = new Map(toStart.map((l) => [l.name, trust?.(l, project) ?? null]));
   for (const l of toStart) {
     if (untrusted.get(l.name)) { lines.push(`failed ${l.name}: ${untrusted.get(l.name)}`); continue; }
