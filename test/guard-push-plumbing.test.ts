@@ -110,3 +110,14 @@ test('#5251: long runs of plumbing words are judged in linear time', () => {
   }
   assert.deepEqual(slow, []);
 });
+
+// round seven (PR 366 review at 3efc473): the word readings run for every command, a lone backtick is dropped, $IFS is a blank
+test('#5251 round seven: --exec-path spelled with quotes, backslashes, braces, expansions, a lone backtick or $IFS is refused', () => {
+  const BT = '`';
+  const refused = [
+    'git -""-exec-path', 'git -\\-exec-path', 'git --ex""ec-path', 'git --e\\xec-path', "git -''-exec-path", "pwsh -c \"git -''-exec-path\"", 'git -{-,}exec-path', 'git --ex${e}ec-path', `pwsh --e${BT}xec-path`,
+    "git --ex$('')ec-path", 'git$IFS--exec-path', 'git${IFS}--exec-path', 'git --exec-path/x', `git --e${BT}xec-path`, 'git "--ex""ec-path"',
+  ];
+  const allowed = ['git --exec-path', 'git status', 'git rev-parse --show-toplevel', 'echo hello', 'git log --oneline', 'git -C x --exec-path'];
+  eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)]);
+});

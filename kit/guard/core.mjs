@@ -942,16 +942,17 @@ const GIT = new Set(['git']);
 // the text with what a word's spelling can hide taken out, so --exec-pa${e}th, --exec-{path,}, --exec-pa$('th') and --exec-pat`h` read
 // as the words they can be
 function plainWords(command) {
-  let text = command.replace(/\\\r?\n/g, '');
+  let text = command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' '); // ($IFS is a blank)
   // expansions and backticks come out whole (innermost first, a bounded number of times), then quotes, backslashes and braces
   for (let pass = 0; pass < 4 && /\$\(|\$\{|`/.test(text); pass++) {
     text = text.replace(/\$\([^()]*\)|\$\{[^{}]*\}|`[^`]*`/g, '');
   }
-  return text.replace(/["'\\{},]/g, '').split(/[\s;&|()<>]+/);
+  // (a backtick left over, with no partner, is dropped too: pwsh --e`xec-path)
+  return text.replace(/["'\\{},`]/g, '').split(/[\s;&|()<>]+/);
 }
 // the same words with the expansion markers taken out and what they hold kept (the words inside $(git --exec-path) are read too)
 function plainWordsKept(command) {
-  return command.replace(/\\\r?\n/g, '').replace(/\$[({]|[`)}]/g, ' ').replace(/["'\\{},]/g, '').split(/[\s;&|()<>]+/);
+  return command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ').replace(/\$[({]|[`)}]/g, ' ').replace(/["'\\{},]/g, '').split(/[\s;&|()<>]+/);
 }
 // the whole command is git, global options (-c and -C take a value) and --exec-path, then at most an output redirect
 function isExecPathPrint(plain) {
@@ -968,9 +969,9 @@ function isExecPathPrint(plain) {
 }
 const PLUMBING_NAME = /git-(?:remote-|receive-pack|http-push|send-pack|daemon|svn|lfs)|remote-(?:https?|ftps?|ext|fd)|(?:receive|send)-pack|http-push/i;
 function execPathProgram(command) {
-  const lower = command.toLowerCase();
-  if (lower.includes('exec') && /--exec/i.test(command)) {
-    const plain = command.replace(/\\\r?\n/g, '').replace(/["'\\]/g, '');
+  {
+    // (the print is the plain spelling only: git -""-exec-path is the same print, but a quote or a backslash in the flag is how the helper is spelled)
+    const plain = command.replace(/\\\r?\n/g, '');
     if ((plainWords(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsKept(command).some((w) => w.toLowerCase().startsWith('--exec'))) && !isExecPathPrint(plain)) return '--exec-path';
   }
   if (/git-core|libexec[\\/]git|git-/i.test(command)) {
