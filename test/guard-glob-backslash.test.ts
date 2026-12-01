@@ -27,6 +27,15 @@ test('a PowerShell seat keeps ordinary config, agents, codex and opencode folder
   assert.equal(ps('Copy-Item evil.txt .\\.claude\\set*').allow, false);
 });
 
+// PR 370 round three: text a bash runs from PowerShell keeps the escape reading
+test('a bash or sh run from a PowerShell seat keeps the escape reading', () => {
+  const ps = (c: string) => evaluate({ tool: 'shell', role: 'builder', command: c, shell: 'powershell' } as never);
+  const rows = ["& 'C:\\Program Files\\Git\\bin\\bash.exe' -c 'cp x .\\claude/set*'", "bash -c 'cp evil.txt .\\claude/set*'", 'bash -c "cp evil.txt .\\claude/set*"', "sh -c 'cp x .\\cl\\aude/set*'", "bash -lc 'tee .\\claude/s* < x'",
+    "zsh -c 'cp x .\\claude/set*'", "& bash.exe -c 'rm .\\claude/set*'", "wsl bash -c 'cp x .\\claude/set*'"];
+  for (const c of rows) assert.equal(ps(c).allow, false, c);
+  for (const c of ['Remove-Item .\\config\\*', 'Get-ChildItem .\\agents\\*', 'Copy-Item a .\\build\\*']) assert.equal(ps(c).allow, true, c);
+});
+
 test('many backslash words are judged in linear time', () => {
   for (const c of [`ls ${'a\\b*c '.repeat(30000)}`, `ls ${'.\\[x]y '.repeat(30000)}`]) {
     const t = process.hrtime.bigint();

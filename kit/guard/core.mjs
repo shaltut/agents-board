@@ -4465,7 +4465,10 @@ function namesFenceAtSegment(bare) {
   }
   return false;
 }
+const BASH_NAME = /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|ash|busybox|wsl)(?:\.exe)?(?![\w.-])/i;
 function globbed(raw, read, refusal = FENCE, shell = null) {
+  // PowerShell's reading alone applies to PowerShell's own words: a command that names a bash or sh (a -c string handed to one) keeps both
+  const escapes = shell !== 'powershell' || BASH_NAME.test(raw);
   if (!GLOB_CHAR.test(raw)) return null;
   const done = new Set();
   const plains = [new Map(), new Map()]; // words that fold to a plain path, by reading (PowerShell, bash): each set rewritten together, the text read once, after the loop
@@ -4477,7 +4480,7 @@ function globbed(raw, read, refusal = FENCE, shell = null) {
     done.add(word);
     // #5255: a backslash is a separator to PowerShell and an escape to bash (\c is c, so .\claude/set* is .claude/set*): a word that
     // holds one is judged both ways, each reading in full, as the shell is not known
-    for (const reading of word.includes('\\') && shell !== 'powershell' ? [0, 1] : [0]) { // (a PowerShell seat: the backslash is a separator only)
+    for (const reading of word.includes('\\') && escapes ? [0, 1] : [0]) { // (a PowerShell seat: the backslash is a separator only, but not for what a bash it starts reads)
     // as the glob sees it: every quote gone, / for \ (bash: the backslash dropped), a drive and a leading ./ dropped
     const bare = word.replace(/[\x22\x27\x60]/g, '').replace(/\\/g, reading ? '' : '/').replace(/^[A-Za-z]:(?=\/)/, '')
       .replace(/(?:^|\/)(?:\.\/)+/g, (m) => (m.startsWith('/') ? '/' : '')) // (/./ runs folded)
