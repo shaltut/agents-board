@@ -3111,7 +3111,7 @@ function withoutScriptBody(command) {
 // command: any word that unquotes to one of the builtins (a folder and .exe allowed), or a variable or substitution where the
 // command starts ($e "CB_ROLE=x" after e=export), and then a word that names a seat variable, with a value (NAME=, NAME+=), by
 // itself, or as the target of a name reference (r=NAME). Nothing is assumed about what stands before the builtin. One pass: linear
-const QUOTED_SET_TOKEN = /[\u0003\u0004\u0005]|[;&|\n]+|(?:[^\s"';&|(){}!\\\u0003-\u0005]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*')+/g;
+const QUOTED_SET_TOKEN = /[\u0003-\u0006]|[;&|\n]+|(?:[^\s"';&|(){}!\\\u0003-\u0006]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*')+/g;
 const QUOTED_SET_NAME = /^(?:export|declare|typeset|readonly|local|unset|env|setx)$/;
 const QUOTED_PREFIX = /^(?:if|then|else|elif|do|while|until|time|sudo|command|builtin|nohup|[A-Za-z_]\w*\+?=.*)$/i;
 const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
@@ -3128,7 +3128,7 @@ function flattenSubstitutions(raw, ps = false) {
   // level stays one word, without its quotes: its blanks and separators become a mark the token walk does not split on. A backtick
   // that ends a line opens no level in PowerShell only (its continuation); in bash it opens one. open: a level is still open at
   // the end, so the caller judges the raw text too. One pass over the characters, one stack: linear
-  const MARK = '\u0001', OPEN = '\u0003', CLOSE = '\u0004', SEP = '\u0005';
+  const MARK = '\u0001', OPEN = '\u0003', CLOSE = '\u0004', SEP = '\u0005', PARAM = '\u0006';
   const lastTick = raw.lastIndexOf('`');
   const continuation = (i) => ps && (raw[i + 1] === undefined || raw[i + 1] === '\n' || raw[i + 1] === '\r');
   const stack = [];
@@ -3139,7 +3139,7 @@ function flattenSubstitutions(raw, ps = false) {
   // A level inside a double-quoted word makes the quotes around it no quotes: its words are tokens of their own (export "$(echo
   // CB_ROLE=lead)"). The opening quote already written is blanked, and the closing one is dropped
   const dissolve = (q) => {
-    if (q.at >= 0) parts[q.at] = ' ';
+    if (q.at >= 0) parts[q.at] = '';
     q.at = -1;
     q.dissolved = true;
   };
@@ -3170,7 +3170,7 @@ function flattenSubstitutions(raw, ps = false) {
       } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
         dissolve(t);
         stack.push({ close: raw[i + 1] === '(' ? ')' : '}', cases });
-        emit('$ ' + OPEN);
+        emit('$ ' + OPEN + (raw[i + 1] === '{' ? PARAM : ''));
         i++;
       } else if (c === '`' && i < lastTick && !continuation(i)) {
         dissolve(t);
@@ -3187,7 +3187,7 @@ function flattenSubstitutions(raw, ps = false) {
       emit(code ? '' : c);
     } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
       stack.push({ close: raw[i + 1] === '(' ? ')' : '}', cases });
-      emit('$ ' + OPEN);
+      emit('$ ' + OPEN + (raw[i + 1] === '{' ? PARAM : ''));
       i++;
     } else if ((c === '<' || c === '>') && raw[i + 1] === '(') {
       stack.push({ close: ')', cases });
@@ -3233,17 +3233,26 @@ function quotedSeatSet(raw, ps = false) {
   return quotedSeatWalk(out) || (open && quotedSeatWalk(raw));
 }
 // -p only prints for declare and typeset (export -p and readonly -p still set: refused)
+// the word of a default, an alternative or a replacement that starts right after the operator: X:-CB_ROLE=lead, X=CB_ROLE=lead,
+// X/a/CB_ROLE=lead (not X:-FOO=CB_ROLE=lead, which yields a word that sets FOO)
+const PARAM_SEAT = /^[^:\-=+?\/]*(?:(?::?[-=+?])|\/{1,2}[^\/]*\/)CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
 const SET_PRINTS = new Set(['declare', 'typeset']);
 function quotedSeatWalk(text) {
   // seen: a set word came earlier in this command. The levels (marks from flattenSubstitutions) are commands of their own that also
   // feed the word they stand in: at a level's opening and at each of its separators the state is the outer command's again, so a
   // set word inside a level does not reach the words after its separator, while an outer export still reaches a seat name inside
-  let seen = false, atCommand = true, builtin = '';
+  let seen = false, atCommand = true, builtin = '', previous = '';
   const outer = [];
   for (const word of text.match(QUOTED_SET_TOKEN) ?? []) {
     if (word === '\u0003') {
-      outer.push({ seen, atCommand });
+      outer.push({ seen, atCommand, param: false });
       atCommand = true;
+      continue;
+    }
+    // #5254: the level that opened is a parameter expansion: the words in it are the text of a default, an alternative or a pattern
+    if (word === '\u0006') {
+      // (not when the expansion is the value of an assignment, FOO=${X:-CB_ROLE=lead}: that sets FOO)
+      if (outer.length > 0) outer[outer.length - 1].param = !/^[A-Za-z_]\w*\+?=.*\$$/.test(previous);
       continue;
     }
     if (word === '\u0004') {
@@ -3262,6 +3271,10 @@ function quotedSeatWalk(text) {
       continue;
     }
     const bare = word.replace(/["'\\]/g, '');
+    previous = bare;
+    // #5254: in the text of a default, an alternative or a pattern (:- - := = :+ + :? ? # ## % %% / //) a seat assignment is the word the
+    // expansion yields
+    if (seen && PARAM_SEAT.test(bare) && outer.some((o) => o.param)) return true;
     // declare -p, export -p and the like only print
     if (seen && SET_PRINTS.has(builtin) && bare === '-p') {
       seen = false;
