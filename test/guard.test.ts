@@ -3898,6 +3898,9 @@ test('#5250, #5252: a quote in a heredoc body hides no later merge, push, commit
     const t0 = Date.now();
     shell(long, { CB_ROLE: 'builder' });
     assert.ok(Date.now() - t0 < 4000, `${long.slice(0, 20)}: ${Date.now() - t0} ms`);
+  }
+});
+
 // #4923, #5061: text inside a search pattern is not a command; the same names run, written to or piped stay refused
 const search = (command: string, shell: 'bash' | 'powershell' = 'bash') => evaluate({ tool: 'shell', command, role: 'builder', shell });
 test('#4923, #5061: a read-only search whose pattern names a process start or a fence file is allowed', () => {
