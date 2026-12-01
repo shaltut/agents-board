@@ -152,7 +152,7 @@ test('#5154: a carrier holds a fenced item or its path, in any spelling and thro
     `$h = Get-FileHash ${F}; Set-Content hash.txt $h.Hash`, `$f = gi ${F}; $c = Get-Content $f; Set-Content out.txt $c`, `$f = gi ${F}; $n = $f.Length; Set-Content out.txt $n`,
     // reads, ordinary items
     `$f = gi ${F}; $f | Get-Content`, `$f = gi ${F}; $f.FullName`, `$f = gi ${F}; $g = 1; $g | Out-Null`, `$f = gi notes.txt; $f | rm`, `$p = (gi notes.txt).FullName; Remove-Item $p`,
-    `gi ${F} | % { [IO.File]::ReadAllText($_.FullName) }`, `gi ${F} | % { [IO.File]::Open($_.FullName, 'Open', 'Read') }`, `gi ${F} | % { [IO.File]::OpenRead($_.FullName) }`,
+    `gi ${F} | % { [IO.File]::ReadAllText($_.FullName) }`, `gi ${F} | % { [IO.File]::Open($_.FullName, 'Open', 'Read') }`, `gi ${F} | % { [IO.File]::OpenRead($_.FullName) }`, `gi ${F} | % { [IO.File]::Open($_.FullName, 'Open', 'Read', 'ReadWrite') }`,
     `gi ${F} -OutVariable f | Out-Null; $f.Length`, `$f = gi notes.txt; (Get-Variable f).Value | Out-Null`, `Get-Variable | Out-Null`,
   ];
   for (const role of ['builder', 'reviewer', 'lead']) {

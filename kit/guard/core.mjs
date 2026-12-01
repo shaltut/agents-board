@@ -2497,7 +2497,9 @@ function dotnetWrites(seg, piped, carrierUse, direct) {
     const args = seg.slice(m.index + m[0].length, m.index + m[0].length + 300);
     // a read-only open: the access named is read and nothing that writes (File::Open, FileStream)
     const opens = /open(?!read|text)|filestream/i.test(m[0]);
-    if (opens && DOTNET_READS.test(args) && !DOTNET_WRITES.test(args)) continue;
+    // (the access is the first of Read, Write, ReadWrite; a later ReadWrite is the share mode: Open(p, 'Open', 'Read', 'ReadWrite'))
+    const access = args.replace(/(?<![w.])read["']?[ 	]*,[ 	]*["']?readwrite/i, 'read');
+    if (opens && DOTNET_READS.test(access) && !DOTNET_WRITES.test(access)) continue;
     if (direct || (piped && DOTNET_ARG.test(args)) || (carrierUse !== null && carrierUse.test(args))) return true;
   }
   return false;
