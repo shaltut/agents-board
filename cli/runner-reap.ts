@@ -9,7 +9,8 @@ export type ReapStatus = 'killed' | 'gone' | 'reused' | 'different' | 'unknown';
 // CIM supplies relationships/command lines only. None of those command lines are returned to Node or logged.
 const WINDOWS_REAP = String.raw`
 $ErrorActionPreference = 'Stop'
-$records = @([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($recordsJsonBase64)) | ConvertFrom-Json)
+# Assign the JSON array directly: @(... | ConvertFrom-Json) nests it on Windows PowerShell 5.1.
+$records = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($recordsJsonBase64)) | ConvertFrom-Json
 $handles = New-Object 'System.Collections.Generic.List[object]'
 $roots = New-Object 'System.Collections.Generic.List[object]'
 $epoch = ([datetime]'1970-01-01T00:00:00Z').ToUniversalTime()
