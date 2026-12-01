@@ -3375,10 +3375,10 @@ function quotedSeatWalk(text) {
           chain.end = end;
         } else {
           if (finish()) return true;
-          chain = { end, hasExp: true, nameDone: false, seen, text: '' };
+          chain = { end, hasExp: true, nameDone: false, seen: seen && builtin !== '', text: '' };
         }
       }
-      outer.push({ seen, atCommand, param: false });
+      outer.push({ seen, atCommand, param: false, builtin });
       atCommand = true;
       continue;
     }
@@ -3390,12 +3390,13 @@ function quotedSeatWalk(text) {
     }
     if (word === '\u0004') {
       const o = outer.pop();
-      if (o) ({ seen, atCommand } = o);
+      if (o) ({ seen, atCommand, builtin } = o);
       if (outer.length === 0 && chain) chain.end = end;
       continue;
     }
     if (word === '\u0005') {
       seen = outer.at(-1)?.seen ?? false;
+      builtin = outer.at(-1)?.builtin ?? '';
       atCommand = true;
       continue;
     }
@@ -3407,6 +3408,7 @@ function quotedSeatWalk(text) {
     if (/^[;&|\n]/.test(word)) {
       if (outer.length === 0 && finish()) return true;
       seen = false;
+      builtin = '';
       atCommand = true;
       envCommand = false;
       continue;
@@ -3417,7 +3419,8 @@ function quotedSeatWalk(text) {
       if (chain && at === chain.end) continued = true;
       else {
         if (finish()) return true;
-        chain = { end, hasExp: false, nameDone: false, seen, text: '' };
+        // (only a set builtin the guard knows by name: a variable or substitution at a command start may be one, but is not read as one)
+        chain = { end, hasExp: false, nameDone: false, seen: seen && builtin !== '', text: '' };
       }
       if (!chain.nameDone && !chain.hasExp && bare.includes('=')) chain.nameDone = true;
       chain.end = end;

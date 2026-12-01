@@ -45,6 +45,8 @@ test('#5254: glued forms stay refused; an expansion in the name part of an argum
   ], [
     // a literal NAME= with an expanded value stays allowed, and a read or a plain assignment
     'export A="$(date)"', 'export "A=${X}"', 'export A=${X:-b}', 'export A="${X:-b}" B="$(date)"', 'declare -x A="$(date)"', 'readonly A="${X:-1}"', 'x="${X:-b}"', 'x="$(date)"; export A=1',
+    // a variable or substitution at a command start is not a set builtin: its expansion arguments are not names (job 18504: #4815, #4949)
+    'python3 - <<\'EOF\'\n`--dry-run` is read before `--force`\nEOF', 'python3 <<\'EOF\'\n`--dry-run` is read before `--force`\nEOF', 'python -I <<\'EOF\'\n`a` and `b`\nEOF',
     'echo "${X}=lead"', 'echo "${X:-CB_ROLE}=lead"', 'declare -p "${X}"', 'env A="${X}" ls "${Y}"',
   ]);
 });
