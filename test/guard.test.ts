@@ -3879,6 +3879,9 @@ test('#5123: a same-quote f-string and a path put together across lines are read
     "python3 -c \"p = f'{f'{1}'}/.claude/settings.json'; " + W + '"',
     "python3 -c \"p = f'{x:{'>'}5}/.claude/settings.json'; " + W + '"',
     'python3 -c \'p = f"{";"}/.claude/settings.json"; open(p, "w")\'',
+    // PR 368 review: a backslash before { is a literal backslash, and the brace still opens a field
+    "python3 -c \"x = f'" + BS + "{';'}'[:0] + '.claude/settings.json'; open(x, 'w')\"", "python3 -c \"x = rf'" + BS + "{';'}'[:0] + '.claude/settings.json'; open(x, 'w')\"",
+    "python3 -c \"x = f'" + BS + "{';'}/.claude/settings.json'; open(x, 'w')\"",
     // where it cannot tell where the f-string ends, with a fence path in the command: refused
     "python3 -c \"x = f'{1 # c'; open('.claude/settings.json', 'w')\"",
     "python3 -c \"x = f'{1; open('.claude/settings.json', 'w')\"",
@@ -3893,7 +3896,11 @@ test('#5123: a same-quote f-string and a path put together across lines are read
     "node -e \"const p =\n'.claude/settings.json'\nrequire('fs').writeFileSync(p, 'x')\"",
     "node -e \"let p = '.claude/'\np += 'settings.json'\nrequire('fs').writeFileSync(p, 'x')\"",
   ];
+  const dq = (t: string) => t.split('QQ').join(BS + '"');
   const allowed = [
+    // PR 368 review: the shell's own escapes in a double-quoted body, then another command that names a git config path
+    dq("python3 -c \"d={'m':1}; print(f'{d[QQmQQ]}')\""), dq("python3 -c \"d={'m':1}; print(f'{d[QQmQQ]}')\" && cat notes.txt"),
+    dq("python3 -c \"d={'m':1}; print(f'{d[QQmQQ]}')\"; git config --get user.name"),
     "python3 -c \"print(f'{1+1=}', f'{3:{4}}'); print(open('.claude/settings.json').read())\"",
     "python3 -c \"print(f'{{x}}', f'{x!r:{w}}'); print(open('.claude/settings.json').read())\"",
     "python3 -c \"x = f'{')'}'; print(open('.claude/settings.json').read())\"",

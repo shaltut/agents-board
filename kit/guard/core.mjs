@@ -1496,7 +1496,7 @@ function gitConfigFileWriteOne(command, statements = false) {
   // the fence's spellings of a path: quote pairs and a backslash inside a word, ./ and seg/../ folded (.git/con""fig)
   const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f)) || gitDirJoined(t);
   const target = (t) => named(t) || namesDotGit(t);
-  const judge = statements ? statementJudge(named) : null;
+  const judge = statements ? statementJudge(named, target(text)) : null;
   // #5097: a quoted or escaped target as the whole word, which a segment's cut at a quoted separator would hide
   if (!statements && spelledRedirect(text, spelledAs(GIT_FILE_HINT, target))) return GIT_CONFIG_WRITE;
   // #5111: and with a quoted word that holds a separator held together
@@ -4195,7 +4195,7 @@ function pastFString(code, open, quote, triple) {
     }
     if (top.k === 's') {
       if (ch === '\\') {
-        if (!top.raw && code[i + 1] === 'N' && code[i + 2] === '{') { const at = code.indexOf('}', i + 3); if (at < 0) return -1; i = at + 1; } else i += 2;
+        if (!top.raw && code[i + 1] === 'N' && code[i + 2] === '{') { const at = code.indexOf('}', i + 3); if (at < 0) return -1; i = at + 1; } else i += code[i + 1] === '{' ? 1 : 2; // \{ opens a field (3.12)
         continue;
       }
       if (top.t ? code.startsWith(top.q + top.q + top.q, i) : ch === top.q) {
@@ -4396,12 +4396,12 @@ const writtenThrough = (names) => {
 };
 // judges code statements in turn: one that names such a path (or follows a cd into its folder) and writes, or writes
 // through a name an earlier one set to it
-function statementJudge(namesPath) {
+function statementJudge(namesPath, whole = true) {
   let through = null, replaces = null;
   const held = new Set(), aliases = new Set();
   const parts = new Map();
   return (seg, inside = false) => {
-    if (seg.includes(UNSURE)) return true; // #5123: this command names a fence path, and the code's strings cannot be told apart
+    if (seg.includes(UNSURE)) return whole; // #5123: where the command names the judge's own path, the code's strings cannot be told apart
     const named = inside || namesPath(seg);
     const alias = aliases.size < OS_ALIASES && OS_ALIAS.exec(seg);
     if (alias) replaces = new RegExp(String.raw`(?<![\w.])(?:${[...aliases.add(alias[1])].join('|')})\.replace[ \t]*\(`);
@@ -4440,6 +4440,8 @@ function codeHeredocs(text) {
   }
   return out.join('\n');
 }
+// the code a double-quoted shell string gives its interpreter: the shell drops the backslash of \" \\ \$ \` and of a line end
+const unescapeDq = (body) => (body.includes('\\') ? body.replace(/\\([\\"$\x60\n])/g, (_m, ch) => (ch === '\n' ? '' : ch)) : body);
 // #5123: as DQ_BODY, but a backslash before a line end is part of the string too (the shell drops both)
 const DQ_CODE = /(?:\\[\s\S]|[^"\\])*/y;
 // one pass: each stretch between quotes and separators is looked at once. A " with no close is not tried again (#4742)
@@ -4464,7 +4466,7 @@ function joinCode(text, depth = 0) {
     if (end < 0) continue;
     const body = text.slice(i + 1, end);
     let read = body;
-    if (runner) read = codeStatements(body, runner);
+    if (runner) read = codeStatements(c === '"' ? unescapeDq(body) : body, runner);
     else if (QUOTED_RUNNER.test(body)) runner = body.split(/[\\/]/).pop();
     else if (depth < 2 && CODE_RUNNER.test(body)) read = joinCode(body, depth + 1);
     if (read !== body) { out += text.slice(done, i + 1) + read; done = end; }
@@ -5027,7 +5029,7 @@ function segmentsWrite(text, printed, parent, statements) {
   // was piped from one, and where it ended
   let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
   const pushed = [];
-  const reads = plainReads(text), judge = statements ? statementJudge(fencePath) : null;
+  const reads = plainReads(text), judge = statements ? statementJudge(fencePath, guarded) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   for (const { 0: line, index } of text.matchAll(SEGMENTS)) {
     if (judge && line.startsWith(CODE_MARK)) {
