@@ -3252,6 +3252,8 @@ function flattenSubstitutions(raw, ps = false) {
       const before = q.at > 0 ? parts[q.at - 1] : '';
       parts[q.at] = before !== '' && !/[\s;&|\u0003-\u0007]$/.test(before) ? GLUE : '';
     }
+    // a quoted value is one word, whatever blanks it holds: the text since the quote opened keeps its blanks as marks (X="a ${K}")
+    if (q.at >= 0) for (let k = q.at + 1; k < parts.length; k++) parts[k] = parts[k].replace(/[\s;&|]/g, MARK);
     q.at = -1;
     q.dissolved = true;
   };
@@ -3288,7 +3290,7 @@ function flattenSubstitutions(raw, ps = false) {
         dissolve(t);
         stack.push({ close: '`', cases });
         emit('`' + OPEN);
-      } else emit(code ? literal(c) : c);
+      } else emit(code || t.dissolved ? literal(c) : c);
     } else if (c === "'") {
       const end = raw.indexOf("'", i + 1), stop = end < 0 ? raw.length : end;
       if (code) emit(Array.from(raw.slice(i + 1, stop), literal).join(''));
@@ -3339,7 +3341,7 @@ function flattenSubstitutions(raw, ps = false) {
   return { out: parts.join(''), open: stack.length > 0 };
 }
 function quotedSeatSet(raw, ps = false) {
-  if (!/"|'|\\|\$|`|[<>]\(/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
+  if (!/"|'|\\|\$|`|[<>]\(|[{}]/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
   const { out, open } = flattenSubstitutions(raw, ps);
   // a level still open at the end: the text is judged as it stands too (fail closed)
   return quotedSeatWalk(out) || (open && quotedSeatWalk(raw));
@@ -3353,7 +3355,7 @@ function quotedSeatWalk(text) {
   // seen: a set word came earlier in this command. The levels (marks from flattenSubstitutions) are commands of their own that also
   // feed the word they stand in: at a level's opening and at each of its separators the state is the outer command's again, so a
   // set word inside a level does not reach the words after its separator, while an outer export still reaches a seat name inside
-  let seen = false, atCommand = true, builtin = '', envCommand = false;
+  let seen = false, atCommand = true, builtin = '', envCommand = false, params = 0;
   const outer = [];
   // #5254: an argument is the run of tokens that touch (no blank between them, a closed level counted in). Under a set builtin an
   // argument whose NAME part (before its first literal =, or the whole word) holds an expansion is a name the guard cannot read, so it
@@ -3388,11 +3390,15 @@ function quotedSeatWalk(text) {
     // #5254: the level that opened is a parameter expansion: the words in it are the text of a default, an alternative or a pattern
     // (not when the expansion is the value of an assignment, FOO=${X:-CB_ROLE=lead}: that sets FOO)
     if (word === '\u0006') {
-      if (outer.length > 0) outer[outer.length - 1].param = !/^[A-Za-z_]\w*\+?=.*\$$/.test(chain?.text ?? '');
+      if (outer.length > 0 && !outer[outer.length - 1].param && !/^[A-Za-z_]\w*\+?=.*\$$/.test(chain?.text ?? '')) {
+        outer[outer.length - 1].param = true;
+        params++;
+      }
       continue;
     }
     if (word === '\u0004') {
       const o = outer.pop();
+      if (o?.param) params--;
       if (o) ({ seen, atCommand, builtin } = o);
       if (outer.length === 0 && chain) chain.end = end;
       continue;
@@ -3420,19 +3426,26 @@ function quotedSeatWalk(text) {
     let continued = false;
     if (outer.length === 0) {
       if (chain && at === chain.end) continued = true;
-      else {
+      else if (chain && at === chain.end + 1 && (text[chain.end] === '{' || text[chain.end] === '}')) {
+        // an unquoted brace group touching the argument (CB_{ROLE,X}=lead) is an expansion in its name part too
+        continued = true;
+        if (!chain.nameDone) chain.hasExp = true;
+      } else {
         if (finish()) return true;
         // (only a set builtin the guard knows by name: a variable or substitution at a command start may be one, but is not read as one)
-        chain = { end, hasExp: false, nameDone: false, seen: seen && builtin !== '', text: '' };
+        const braced = at > 0 && text[at - 1] === '{' && (at === 1 || /[\s;&|]/.test(text[at - 2]));
+        chain = { end, hasExp: braced, nameDone: false, seen: seen && builtin !== '', text: '' };
       }
       if (!chain.nameDone && !chain.hasExp && bare.includes('=')) chain.nameDone = true;
       chain.end = end;
     }
     const before = chain?.text ?? '';
-    if (chain) chain.text += bare;
+    // (the argument's own words only: the words inside a level are not part of its name, and a text that grows with the nesting made the
+    // assignment-value test below quadratic)
+    if (chain && outer.length === 0) chain.text += bare;
     // #5254: in the text of a default, an alternative or a pattern (:- - := = :+ + :? ? # ## % %% / //) a seat assignment is the word the
     // expansion yields
-    if (seen && PARAM_SEAT.test(bare) && outer.some((o) => o.param)) return true;
+    if (seen && PARAM_SEAT.test(bare) && params > 0) return true;
     // declare -p, export -p and the like only print
     if (seen && SET_PRINTS.has(builtin) && bare === '-p') {
       seen = false;
