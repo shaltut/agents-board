@@ -418,9 +418,9 @@ test('#5260: an escaped quote inside an entry admits no word', () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-// PR 386 round three: a raw newline inside an unfinished entry, and an unclosed quote followed by many escaped quotes. The file is
-// a JSON array when it parses; else each line alone, so nothing restarts mid-line and no suffix becomes a word; and it is linear
-test('#5260: a raw newline in an entry, or an unclosed quote with many escaped quotes, admits no word and costs one pass', () => {
+// PR 386 round three: a raw newline inside an unfinished entry. The file is a JSON array when it parses; else each line alone,
+// so nothing restarts mid-line and no suffix becomes a word
+test('#5260: a raw newline in an entry admits no word', () => {
   const B = String.fromCharCode(92), nl = String.fromCharCode(10);
   const broken = ['[', '"ab",', '"unfinished', `${B}"privatesentinel",`, '"cd"', ']'].join(nl);
   assert.deepEqual(parseWords(broken), ['ab', 'cd']);
@@ -438,21 +438,32 @@ test('#5260: a raw newline in an entry, or an unclosed quote with many escaped q
     assert.doesNotMatch(line, /privatesentinel/);
     assert.match(line, /ab/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
-  // 200 KB of escaped quotes after an unclosed quote, and 200 KB of lines: one pass each
-  for (const big of ['[' + nl + '"x' + `${B}"a`.repeat(70000) + nl + ']', ['[', ...Array.from({ length: 40000 }, (_, i) => `"w${B}"${i}`), ']'].join(nl)]) {
-    const t0 = Date.now();
-    assert.deepEqual(parseWords(big), []);
-    assert.ok(Date.now() - t0 < 1000, `${Date.now() - t0} ms`);
-  }
 });
 
-// PR 386 round four review: two words on one line are no word (the line is skipped, only masked more), and the same one-pass
-// reading holds at 2 MB
-test('#5260: two words on one line read as none; a 2 MB file is read in one pass', () => {
-  const nl = String.fromCharCode(10);
-  assert.deepEqual(parseWords(['[', '"ab" "cd",', '"ef"', ']'].join(nl)), ['ef']);
-  const t0 = Date.now();
-  assert.equal(parseWords('[' + nl + '"x' + String.fromCharCode(92) + '"a'.repeat(700000) + nl + ']').length, 0);
-  assert.equal(parseWords(['[', ...Array.from({ length: 200000 }, (_, i) => '"ab",'), '"cd"', ']'].join(nl)).length, 200001);
-  assert.ok(Date.now() - t0 < 3000, `${Date.now() - t0} ms`);
+// PR 386 round four review: two words on one line are no word (the line is skipped, only masked more)
+test('#5260: two words on one line read as none', () => {
+  assert.deepEqual(parseWords(['[', '"ab" "cd",', '"ef"', ']'].join(String.fromCharCode(10))), ['ef']);
+});
+
+// PR 386 round four review: about 2 MB of damaged file is read in one pass. The read runs in a child with a time limit, so a
+// reader that rescans (hours on the first shape) fails the test here and does not hang the run. `text` is the code that
+// builds the file in the child
+const readsInOnePass = (text: string, words: number) => {
+  const mod = new URL('../kit/fault-line.mjs', import.meta.url).href;
+  const probe = `import { parseWords } from '${mod}'; const B = String.fromCharCode(92), nl = String.fromCharCode(10); const text = ${text};`
+    + ` console.log(JSON.stringify([text.length, parseWords(text).length]));`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(r.status, 0, `not read within 20 s (signal ${r.signal}) ${r.stderr}`);
+  const [length, found] = JSON.parse(r.stdout);
+  assert.ok(length >= 2_000_000, `${length} characters`);
+  assert.equal(found, words);
+};
+
+test('#5260: an unclosed quote followed by 2 MB of escaped quotes is read in one pass', () => {
+  readsInOnePass(`'[' + nl + '"x' + (B + '"a').repeat(700000) + nl + ']'`, 0);
+});
+
+// a growth bound only (the earlier reader was linear here too): the closing bracket is missing, so every line is read alone
+test('#5260: a damaged file of 2 MB of lines is read line by line in one pass', () => {
+  readsInOnePass(`'[' + nl + ('"ab",' + nl + '"w' + B + '"i' + nl).repeat(200000)`, 200000);
 });
