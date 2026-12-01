@@ -57,3 +57,10 @@ test('quoted assignment openers are read in linear time', () => {
   assert.equal(run('builder', `echo 'export GIT_EDITOR=\"git push origin main\"' >> notes.md`).allow, false);
   assert.equal(run('builder', `echo 'GIT_EDITOR=vim' >> notes.md`).allow, true);
 });
+
+// PR 373 round four: a quoted setter whose close is past the read window is refused, not judged on the window
+test('a quoted setter value longer than the window is refused for every role', () => {
+  const long = `export 'GIT_EDITOR=${' '.repeat(2100)}touch HIT'; git commit --allow-empty`;
+  for (const role of ['builder', 'lead', 'architect', 'reviewer', 'qa', 'investigator', 'designer']) assert.equal(run(role, long).allow, false, role);
+  assert.equal(run('builder', `export 'GIT_EDITOR=${' '.repeat(100)}vim'; git commit`).allow, true);
+});

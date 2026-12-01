@@ -1608,8 +1608,9 @@ function lastingRunValues(command) {
   for (const m of text.matchAll(RUN_QUOTED_AT)) {
     const from = m.index + m[0].length, window = text.slice(from, from + MAX_QUOTED_VALUE + 1);
     const end = window.indexOf(m[1]);
-    // no closing quote in reach: the value is read to the window's end (fail closed: what is there is judged)
-    add(m[2], end < 0 ? window.slice(0, MAX_QUOTED_VALUE) : window.slice(0, end));
+    // no closing quote in reach: what lies past the window is not judged, so the setter is refused as a value the guard cannot read
+    // (a stand-in with a $, which valueRuns refuses as one the shell fills in)
+    add(m[2], end < 0 ? `$QUOTED_VALUE_TOO_LONG_FOR_THE_GUARD_TO_READ(${window.slice(0, 40)})` : window.slice(0, end));
   }
   for (const m of text.matchAll(PS_RUN_SET)) add(m[1] ?? m[3], m[2] ?? m[4]);
   return [...seen.values()];
