@@ -1118,16 +1118,24 @@ const PS_ENV = new RegExp(String.raw`\$\{?env:(${ENV_NAMES})\}?[ \t]*[+.]?=|\b(?
 const LASTING = /\b(?:export|declare|typeset|readonly|setx)\b|\$\{?env:|\bsetx?[ \t]+\w|SetEnvironmentVariable|\benv:/i;
 // a value that moves nothing: the null device as a config file, and this repository's own git folder
 const NULL_DEVICE_VALUE = /^[\x22\x27]?(?:\/dev\/null|nul|NUL|\$null|\$\{?null\}?)[\x22\x27]?$/;
-const OWN_GIT_DIR = /^[\x22\x27]?(?:\.git|\$PWD\/\.git|\$\(pwd\)\/\.git|\$\((?:git[ \t]+(?:-C[ \t]+\S+[ \t]+)?)rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+)*--(?:git-dir|git-common-dir|absolute-git-dir)[^)]{0,40}\))[\x22\x27]?\/?$/;
+const OWN_GIT_DIR = /^[\x22\x27]?(?:\.git|(?![^\x22\x27]*\.\.)(?:[A-Za-z]:)?[\w.~:\\/-]*[\\/]\.git|\$PWD\/\.git|\$\(pwd\)\/\.git|\$\((?:git[ \t]+(?:-C[ \t]+\S+[ \t]+)?)rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+)*--(?:git-dir|git-common-dir|absolute-git-dir)[^)]{0,40}\))[\x22\x27]?\/?$/;
 const harmless = (name, value) => (/^GIT_CONFIG_(?:GLOBAL|SYSTEM)$/i.test(name) && NULL_DEVICE_VALUE.test(value)) || (/^GIT_DIR$/i.test(name) && OWN_GIT_DIR.test(value));
 // the word after = at i in the original text
 const valueAt = (text, i) => /^[\x22\x27]?\$\([^)]*\)[^\s;&|]*|^[\x22\x27][^\x22\x27]*[\x22\x27]|^[^\s;&|)]*/.exec(text.slice(i).replace(/^[ 	]+/, ''))?.[0] ?? '';
 // what may stand before an assignment for it to be one: only assignments, export-like words and openers since the segment began
-const ASSIGN_PREFIX = /^(?:[\s({]|\b(?:export|env|declare|typeset|local|readonly|command|exec|time|nohup|sudo)\b|[\x22\x27]?-\w+|\w+=\S*)*$/;
+const ASSIGN_PREFIX = /^(?:[\s({]|\b(?:export|env|declare|typeset|local|readonly|command|exec|time|nohup|sudo)\b|-[uC][ \t]+\S+|[\x22\x27]?-\w+|\w+=\S*)*$/;
 const HOOK_OR_INCLUDE = (key) => HOOKS_SETTING.test(key) || /^(?:include\.path|includeif\..*\.path)$/i.test(key);
 const NON_LITERAL = /[$\x60]|\bprintf\b|\becho\b/;
+// PR 349 round three: env keys that run code (alias too), a PARAMETERS value that is not a plain literal, one filled by a builtin
+const ENV_KEY_RUNS = (key) => HOOK_OR_INCLUDE(key) || /^alias\./i.test(key);
+const PARAM_NON_LITERAL = /[$\x60(<]|\b(?:printf|echo|cat|Get-Content|gc|type)\b|[ \t]-f\b/i;
+const PARAM_FILLED = /\b(?:printf[ \t]+-v|read\b[^;&|\n]*|mapfile[^;&|\n]*)[ \t]+(?:-\w+[ \t]+)*[\x22\x27]?GIT_CONFIG_(?:PARAMETERS|KEY_\w*)(?![\w])/;
+// names in quotes are blank in `outside`: export "GIT_DIR=x", env "GIT_DIR=x" git, env -S "GIT_DIR=x git", SetEnvironmentVariable("GIT_DIR", ..)
+const QUOTED_ASSIGN = new RegExp(String.raw`\b(?:export|declare|typeset|readonly|local|env)(?:[ \t]+(?:-[uC][ \t]+\w+|-\w+|\w+=\S*))*[ \t]+[\x22\x27](${ENV_NAMES})\+?=`, 'gi');
+const GIT_ENV_SPLIT = /\benv[ \t]+[^;&|\n]{0,300}?(?:-S|--split-string)[ \t=]*([\x22\x27])([^\x22\x27]*)\1/gi;
+const SET_ENV_QUOTED = new RegExp(String.raw`SetEnvironmentVariable\(\s*[\x22\x27](${ENV_NAMES})[\x22\x27]`, 'gi');
 const GIT_ENV_KEY_SET = /GIT_CONFIG_KEY_(\w*)[\x22\x27\s]{0,3}(?:\+?=|,|-Value|\))[\x22\x27\s]{0,3}([^\s;&|\x22\x27)]*)/gi;
-const PARAM_KEY = /[\x27]([A-Za-z][\w.-]*)(?:=|[\x27])/g;
+const PARAM_PIECE = /\x27([^\x27]*)\x27/g; // each 'key=value' of GIT_CONFIG_PARAMETERS: its key is read up to the = (or the closing quote)
 const GIT_CALL = /(?:\(\s*(?:Get-Command|gcm)\s+git(?:\.exe)?\s*\)|(?<![\w.-])git(?:\.exe)?(?=[ \t]))([^;&|\n]*)/gi;
 const GIT_OPTION_VALUE = /^(?:-c|-C|--namespace|--config-env|--git-dir|--work-tree|--exec-path|--super-prefix|--attr-source)$/;
 const blankKeep = (t) => replaceQuoted(t, (s) => s[0] + ' '.repeat(Math.max(0, s.length - 2)) + s[s.length - 1]);
@@ -1136,23 +1144,47 @@ function gitEnvOne(command) {
   const text = unhide(stripMessages(command).replace(URL_WORD, ' '));
   const outside = blankKeep(text); // (same offsets, a quoted string's inside blank)
   const refuse = (what) => `${what}: a squad seat never points git at another folder of settings or hooks, or sets a setting that runs code, from a place the call does not show (#5141). A change there is Ahmed's: cb ask`;
-  const lastingIn = (at) => { const s = outside.lastIndexOf('\n', at), a = Math.max(s, outside.lastIndexOf(';', at), outside.lastIndexOf('&', at), outside.lastIndexOf('|', at)); const e = outside.slice(at).search(/[;&|\n]/); return outside.slice(a + 1, e < 0 ? undefined : at + e); };
-  const segmentOf = lastingIn;
+  // the segment around an offset, read once: its text and the rule tests on it, cached by where it starts (a command of many
+  // assignments is one pass over the text, not one scan of it per match)
+  let seps = null, gitLast = null;
+  const segs = new Map();
+  const segmentInfo = (at) => {
+    seps ??= Array.from(outside.matchAll(/[;&|\n]/g), (x) => x.index);
+    let lo = 0, hi = seps.length; // the first separator at or after at
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (seps[mid] < at) lo = mid + 1; else hi = mid; }
+    const start = lo > 0 ? seps[lo - 1] + 1 : 0, end = lo < seps.length ? seps[lo] : outside.length;
+    let info = segs.get(start);
+    if (!info) {
+      const seg = outside.slice(start, end);
+      segs.set(start, info = { start, seg, git: GIT_WORD_ANY.test(seg), lasting: LASTING.test(seg), standalone: null, valid: null, lastAt: -1 });
+    }
+    return info;
+  };
+  // does git stand as a word at or after this offset
+  const gitFrom = (at) => {
+    gitLast ??= Array.from(outside.matchAll(new RegExp(GIT_WORD_ANY.source, 'gi')), (x) => x.index).pop() ?? -1;
+    return gitLast >= at;
+  };
   // an assignment that stands alone (or is exported) lasts for what follows; one in front of a command is for that command only
-  const standalone = (seg) => LASTING.test(seg) || !/\S/.test(seg.replace(/^[ \t({]*(?:(?:export|env)[ \t]+)?(?:\$\{?env:)?\w+\}?[ \t]*[+.]?=[ \t]*(?:["'][^"']*["']|\S*)/, ''));
+  const standalone = (info) => info.standalone ??= LASTING.test(info.seg) || !/\S/.test(info.seg.replace(/^[ \t({]*(?:(?:export|env)[ \t]+)?(?:\$\{?env:)?\w+\}?[ \t]*[+.]?=[ \t]*(?:["'][^"']*["']|\S*)/, ''));
   const moves = (name, value, at) => {
     if (harmless(name, value)) return null;
     // the home folders only where git is called in the same segment or the assignment lasts
     if (new RegExp(`^(?:${HOME_ENV_NAMES})$`, 'i').test(name)) {
       // (XDG_CONFIG_HOME alone may be exported: the fence reads the paths under it; HOME and USERPROFILE too only where git is called or the assignment lasts)
-      const seg = segmentOf(at);
-      return GIT_WORD_ANY.test(seg) || (standalone(seg, at) && GIT_WORD_ANY.test(outside.slice(at))) || (!/^XDG_CONFIG_HOME$/i.test(name) && LASTING.test(seg)) ? refuse('a home folder git reads settings from') : null;
+      const info = segmentInfo(at);
+      return info.git || (standalone(info) && gitFrom(at)) || (!/^XDG_CONFIG_HOME$/i.test(name) && info.lasting) ? refuse('a home folder git reads settings from') : null;
     }
     return refuse(`${name} moves git's folder or settings`);
   };
   for (const m of outside.matchAll(SH_ASSIGN)) {
-    const before = outside.slice(0, m.index), start = Math.max(before.lastIndexOf('\n'), before.lastIndexOf(';'), before.lastIndexOf('&'), before.lastIndexOf('|'));
-    if (!ASSIGN_PREFIX.test(before.slice(start + 1))) continue; // a word of some other command (echo GIT_DIR=x), not an assignment
+    // a word of some other command (echo GIT_DIR=x) is no assignment: the words before the first match in its segment are read
+    // once, then only the span from the earlier match (a segment that failed once stays failed)
+    const info = segmentInfo(m.index);
+    const ok = info.valid === null ? ASSIGN_PREFIX.test(outside.slice(info.start, m.index)) : info.valid && ASSIGN_PREFIX.test(outside.slice(info.lastAt, m.index));
+    info.valid = ok;
+    info.lastAt = m.index;
+    if (!ok) continue;
     const why = moves(m[1], valueAt(text, m.index + m[0].length), m.index);
     if (why) return why;
   }
@@ -1162,16 +1194,31 @@ function gitEnvOne(command) {
     const why = moves(name.toUpperCase(), valueAt(text, m.index + m[0].length), m.index);
     if (why) return why;
   }
+  for (const m of text.matchAll(QUOTED_ASSIGN)) {
+    const why = moves(m[1].toUpperCase(), valueAt(text, m.index + m[0].length), m.index);
+    if (why) return why;
+  }
+  for (const m of text.matchAll(GIT_ENV_SPLIT)) {
+    for (const a of m[2].matchAll(SH_ASSIGN)) {
+      const why = moves(a[1].toUpperCase(), valueAt(m[2], a.index + a[0].length), m.index);
+      if (why) return why;
+    }
+  }
+  for (const m of text.matchAll(SET_ENV_QUOTED)) {
+    const why = moves(m[1].toUpperCase(), '', m.index);
+    if (why) return why;
+  }
+  if (PARAM_FILLED.test(outside)) return refuse('GIT_CONFIG_PARAMETERS or GIT_CONFIG_KEY the shell fills in, which the guard cannot read');
   // GIT_CONFIG_KEY_n: its value, from the original text; a key the shell fills in, or built by a command, cannot be read
   for (const m of text.matchAll(GIT_ENV_KEY_SET)) {
     const value = m[2].replace(/^-Value[\s]*/i, '');
     if (value === '' || NON_LITERAL.test(value) || /^[\x22\x27]?$/.test(value)) { if (NON_LITERAL.test(value) || m[1] === '' || /\D/.test(m[1])) return refuse('GIT_CONFIG_KEY the shell fills in, which the guard cannot read'); continue; }
-    if (HOOK_OR_INCLUDE(value)) return refuse(`GIT_CONFIG_KEY (${value})`);
+    if (ENV_KEY_RUNS(value)) return refuse(`GIT_CONFIG_KEY (${value})`);
   }
-  for (const m of text.matchAll(/GIT_CONFIG_PARAMETERS[\x22\x27\s]{0,3}(?:\+?=|,)[\x22\x27\s]{0,3}(\S{0,200})/gi)) {
-    if (NON_LITERAL.test(m[1])) return refuse('GIT_CONFIG_PARAMETERS the shell fills in, which the guard cannot read');
+  for (const m of text.matchAll(/GIT_CONFIG_PARAMETERS[\x22\x27\s]{0,3}(?:\+?=|,|-Value)[\x22\x27\s]{0,3}([^;&|\n]{0,300})/gi)) {
+    if (PARAM_NON_LITERAL.test(m[1])) return refuse('GIT_CONFIG_PARAMETERS the shell fills in, which the guard cannot read');
   }
-  if (/GIT_CONFIG_PARAMETERS/i.test(text)) for (const m of text.matchAll(PARAM_KEY)) if (HOOK_OR_INCLUDE(m[1])) return refuse(`GIT_CONFIG_PARAMETERS (${m[1]})`);
+  if (/GIT_CONFIG_PARAMETERS/i.test(text)) for (const m of text.matchAll(PARAM_PIECE)) { const key = m[1].split('=')[0]; if (ENV_KEY_RUNS(key)) return refuse(`GIT_CONFIG_PARAMETERS (${key})`); }
   for (const call of text.matchAll(GIT_CALL)) {
     const tail = call[1], words = tail.trim().split(/\s+/).map((w) => w.replace(/^[\x22\x27]|[\x22\x27]$/g, ''));
     let k = 0, at = 0;

@@ -85,3 +85,34 @@ test('the same setters inside -c strings', () => {
   }
   assert.equal(run('builder', `bash -c "git log -1"`).allow, true);
 });
+
+// PR 349 round three
+test('GIT_CONFIG_PARAMETERS: keys are read to the = or the quote, and a value the guard cannot read is refused', () => {
+  refused([
+    `export GIT_CONFIG_PARAMETERS="'includeIf.onbranch:*.path=/tmp/i'"; git status`, `GIT_CONFIG_PARAMETERS="'include.path=/tmp/i'" git status`, `export GIT_CONFIG_PARAMETERS="'alias.st=!sh -c x'"; git st`,
+    `export GIT_CONFIG_PARAMETERS="'core.hooksPath=/tmp/h'"; git status`,
+    `printf -v GIT_CONFIG_PARAMETERS "'%s'" core.hooksPath=/tmp/h; export GIT_CONFIG_PARAMETERS; git status`, `read -r GIT_CONFIG_PARAMETERS < p; export GIT_CONFIG_PARAMETERS; git status`,
+    `$env:GIT_CONFIG_PARAMETERS = "'{0}=/tmp/h'" -f 'core.hooksPath'; git status`, `$env:GIT_CONFIG_PARAMETERS = Get-Content p; git status`, `$env:GIT_CONFIG_PARAMETERS = (gc p); git status`,
+  ]);
+  for (const c of [`export GIT_CONFIG_PARAMETERS="'user.name=a'"; git status`, `GIT_CONFIG_PARAMETERS="'color.ui=always'" git log`]) assert.equal(run('builder', c).allow, true, c);
+});
+
+test('a project checkout .git named by --git-dir through a variable is no move', () => {
+  for (const c of [`G="git --git-dir=C:/w/sq-board/.git"; $G fetch origin`, `G="git --git-dir=/home/u/proj/.git"; $G worktree list`, `git --git-dir=/home/u/proj/.git log -1`, `GIT_DIR=/home/u/proj/.git git log -1`]) assert.equal(run('builder', c).allow, true, c);
+  refused([`git --git-dir=/tmp/other.git log`, `git --git-dir=/home/u/proj/.git/../../x log`, `git --git-dir=/tmp/x/.git/hooks log`, `G="git --git-dir=/tmp/o.git"; $G fetch`]);
+});
+
+test('quoted and option-led setters are refused again', () => {
+  refused([
+    `env -S "GIT_DIR=/tmp/o.git git status"`, `env -u HOME HOME=/tmp/h git status`, `export "GIT_DIR=/tmp/o.git"; git status`, `export 'GIT_CONFIG_GLOBAL=/tmp/g'; git status`, `env "GIT_DIR=/tmp/o.git" git status`,
+    `[Environment]::SetEnvironmentVariable("GIT_DIR","C:/tmp/o.git","Process"); git status`, `[System.Environment]::SetEnvironmentVariable('GIT_CONFIG_GLOBAL','C:/g'); git log`, `env -i -u X GIT_DIR=/tmp/o.git git status`,
+  ]);
+});
+
+test('many setters and matches are judged in linear time', () => {
+  for (const c of [`${'GIT_DIR=.git '.repeat(30000)}git status`, `${'echo GIT_DIR=x '.repeat(30000)}`, `${'export HOME_X=1 '.repeat(30000)}; git status`, `x ${'HOME=a '.repeat(40000)}`]) {
+    const t = process.hrtime.bigint();
+    run('builder', c);
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 4000, c.slice(0, 30));
+  }
+});
