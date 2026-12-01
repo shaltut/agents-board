@@ -360,6 +360,9 @@ function stripMessagesOnce(cmd, inner) {
 
 // the $( ) and backtick parts of a double-quoted word, alone in quotes; null when they cannot be told apart from its words
 // (a quote or a lone backtick inside one, an unclosed one): the whole word is then judged. One pass, linear
+// a ) that does not close the substitution (a case arm, a # comment, a heredoc body line, ${x:-)}) cannot be told from one that
+// does by counting: a body holding case, #, << or ${ is not read here, and its whole word is judged as before (fail closed)
+const SUBSTITUTION_HARD = /\bcase\b|#|<<|\$\{/;
 function substitutionsOf(q) {
   let out = '"';
   for (let i = 1; i < q.length - 1;) {
@@ -367,7 +370,7 @@ function substitutionsOf(q) {
     if (c === '\\') { i += 2; continue; }
     if (c === '`') {
       const end = q.indexOf('`', i + 1);
-      if (end < 0 || end >= q.length - 1 || /["'\\]/.test(q.slice(i, end))) return null;
+      if (end < 0 || end >= q.length - 1 || /["'\\]/.test(q.slice(i, end)) || SUBSTITUTION_HARD.test(q.slice(i, end))) return null;
       out += q.slice(i, end + 1) + ' ';
       i = end + 1;
     } else if (c === '$' && q[i + 1] === '(') {
@@ -378,7 +381,7 @@ function substitutionsOf(q) {
         else if (d === ')') depth--;
         else if (d === '"' || d === "'" || d === '`' || d === '\\') return null;
       }
-      if (depth) return null;
+      if (depth || SUBSTITUTION_HARD.test(q.slice(i, j))) return null;
       out += q.slice(i, j) + ' ';
       i = j;
     } else i++;
