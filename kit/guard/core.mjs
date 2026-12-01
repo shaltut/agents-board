@@ -331,8 +331,10 @@ function withoutQuotedBodies(text) {
       const from = j;
       while (j < lines.length && (d.tabs ? lines[j].replace(/^\t+/, '') : lines[j]) !== d.word) j++;
       const body = lines.slice(from, j);
-      // the end line goes with the body when the body goes: it is no shell text either, and a quote in it (E"F) would pair
-      if (j < lines.length && quoted[j + 1] && (body.some((b) => /["']/.test(b)) || /["']/.test(lines[j]))) { changed = true; j++; }
+      // the end line stays (a script reader takes the word as the end of its text), unless a quote stands in it (E"F): that
+      // quote is no shell quote either, and would pair with a later one
+      const gone = j < lines.length && quoted[j + 1] && /["']/.test(lines[j]);
+      if (j < lines.length && quoted[j + 1] && (gone || body.some((b) => /["']/.test(b)))) { changed = true; if (!gone) out.push(lines[j]); j++; }
       else { out.push(...body); if (j < lines.length) out.push(lines[j++]); }
     }
     i = j - 1;
