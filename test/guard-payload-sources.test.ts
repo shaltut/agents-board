@@ -108,6 +108,25 @@ test('a process substitution handed to a stage that feeds a shell is its input',
   passes(['bash < <(echo ls)', 'diff <(ls a) <(ls b)', 'cat <(echo hi)', 'cat <(echo ls) | grep l', 'echo ls | cat - <(echo pwd) | cat']);
 });
 
+// PR 367 round two: a variable set by an element, a quoted name, an eval or a nameref is unknown; and shell-ness is the stage's command word
+test('a variable set unseen (element, quoted name, eval, nameref) is unknown; any such word makes every variable unknown', () => {
+  const G = 'git push origin main';
+  refused([
+    `c=ls; c[0]='${G}'; echo "$c" | bash`, `c=ls; declare "c"='${G}'; echo "$c" | bash`, `c=ls; eval "c""='${G}'"; echo "$c" | bash`, `c=ls; declare -n r=c; r='${G}'; echo "$c" | bash`,
+    `c=ls; typeset -n r=c; r='${G}'; echo "$c" | bash`, `c=ls; local -n r=c; r='${G}'; echo "$c" | bash`, `c=ls; export "c"='${G}'; echo "$c" | bash`, `c=ls; readonly 'c'='${G}'; echo "$c" | bash`,
+    `c=ls; declare c[0]='${G}'; echo "$c" | bash`, `c=ls; eval 'x=1'; c='${G}'; echo "$c" | bash`, `c=ls; declare -n r=d; echo "$c" | bash`, `c=ls; arr[1]=x; echo "$c" | bash`,
+    // accepted costs
+    'for f in a b; do echo "$f" | bash; done', 'arr=(a b); echo "${arr[0]}" | bash',
+  ]);
+  passes(['c=ls; echo "$c" | bash', "c='git status'; bash <<< \"$c\"", 'c=ls; c=pwd; echo "$c" | bash']);
+});
+
+test('a stage is a shell by its command word after wrappers, not by any word that is bash', () => {
+  passes(['echo "$P" | claude -p --disallowedTools Bash', 'echo "$x" | node build.js --target bash', 'echo "$x" | grep bash', 'echo "$P" | python3 run.py sh', 'printf "%s" "$x" | tee bash.log']);
+  refused(['echo "$P" | docker run -i img bash', 'echo "$P" | env X=1 bash', 'echo "$P" | sudo -n bash', 'echo "$P" | timeout 5 bash', 'echo "$P" | nice -n 5 sh', 'echo "$P" | ssh host bash', 'echo "$P" | xargs -I{} bash -c {}',
+    'echo "$P" | nohup bash', 'echo "$P" | command bash', 'echo "$P" | busybox sh', 'echo "$P" | kubectl exec -i pod -- bash', 'echo "$P" | stdbuf -o0 bash']);
+});
+
 test('the two scans grow with the text: many process substitutions, and a long chain of shells', () => {
   const t = (c: string) => { const t0 = Date.now(); ask(c); return Date.now() - t0; };
   const rows = [(n: number) => 'cat <(echo a) '.repeat(n), (n: number) => `echo a${' | bash'.repeat(n)}`, (n: number) => `echo a${' | cat'.repeat(n)} | bash`, (n: number) => `bash ${'<(echo a) '.repeat(n)}`, (n: number) => `${'echo a | tr a b; '.repeat(n)}echo a | bash`];

@@ -3641,11 +3641,28 @@ function sourcesInput(seg) {
   return /^\/(?:dev|proc)(?:\/|$)/i.test(parts.join('/'));
 }
 const PIPE_END = /(?<!\|)\|&?[\s{}]*$/;
+// a stage is a shell when its command word, after wrappers (env, sudo, timeout 5, nice -n 5, xargs -I{}, assignments) is one, or it
+// is a program that carries a command to run (docker run -i img bash, ssh host bash, kubectl exec -i pod -- bash) and a shell comes after.
+// Not when bash is only a word among its arguments (claude -p --disallowedTools Bash, node build.js --target bash)
+const STAGE_WRAPPERS = new Set(['env', 'sudo', 'doas', 'nohup', 'time', 'command', 'exec', 'builtin', 'nice', 'ionice', 'stdbuf', 'timeout', 'gtimeout', 'xargs', 'setsid', 'chroot']);
+const STAGE_CARRIERS = new Set(['docker', 'podman', 'kubectl', 'ssh', 'mosh', 'wsl', 'nsenter', 'busybox', 'flatpak', 'su', 'runuser', 'lxc', 'incus', 'toolbox', 'distrobox', 'sshpass', 'ctr', 'nerdctl', 'oc']);
+function stageIsShell(names, words) {
+  let i = 0;
+  while (i < names.length && i < 40) {
+    const w = words[i] ?? '';
+    if (STAGE_WRAPPERS.has(names[i]) || /^[A-Za-z_]\w*=/.test(w) || (i > 0 && (w.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(w) || w === '{}' || /^-I/.test(w)) && STAGE_WRAPPERS.has(names[i - 1] ?? '')) || w.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(w)) i++;
+    else break;
+  }
+  const head = names[i] ?? '';
+  if (PIPE_RUNNERS.has(head) || MORE_STDIN_SHELLS.has(head)) return true;
+  if (STAGE_CARRIERS.has(head)) return names.slice(i + 1).some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n));
+  return false;
+}
 function segmentRunsShell(text) {
   const names = (text.replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
   // script runs a shell on its input; further on in a stage the word is only a name (tee script)
   // (and source or . of the stdin device, which runs what it is given)
-  const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(text);
+  const shell = names[0] === 'script' || stageIsShell(names, text.replace(/[<>]+/g, ' ').match(WORD) ?? []) || sourcesInput(text);
   return shell && !SEARCHES.has(names[0]) && !runsOwnCode(text.match(GIT_TOKEN) ?? []);
 }
 function stdinFed(raw, segments) {
@@ -3856,6 +3873,7 @@ function groupDepths(text) {
 }
 // what a plain assignment (and a prefix one, c=x cmd) holds, and the names a read, a for or printf -v may set to anything
 const ASSIGNED = /^([A-Za-z_]\w*)=([\s\S]*)$/;
+const ALL_NAMES = { has: () => true };
 function noteVariables(seg, vars, ctx, unknownNames) {
   const w = shellWords(seg);
   let i = 0;
@@ -3934,6 +3952,9 @@ function fedPayloads(command) {
     for (; i < w.length; i++) { const a = ASSIGNED.exec(w[i]); if (!a) break; leadingAt.set(a[1], (leadingAt.get(a[1]) ?? 0) + 1); if (nameref) unknownNames.add(a[1]); }
   }
   for (const [n, count] of assignedAt) if (count > (leadingAt.get(n) ?? 0)) unknownNames.add(n);
+  // (fail closed) a -n declaration, any eval, a declare, typeset, local, export or readonly word with a quote or [ in its name part, and
+  // an array-element assignment set a variable the reader does not see: every variable is then unknown
+  const noVars = /(?<![\w.-])(?:declare|typeset|local)[ \t]+(?:-[A-Za-z]*n|[^;&|\n]*[ \t]-[A-Za-z]*n)|(?<![\w.-])eval(?![\w-])|(?<![\w.-])(?:declare|typeset|local|export|readonly)[ \t]+(?:-[\w-]+[ \t]+)*[A-Za-z_]*["'\[]|(?<![\w$.-])[A-Za-z_]\w*\[[^\]\n]*\][ \t]*\+?=/.test(raw);
   // each process substitution, with the segment it is in: one handed to a shell is its input, and one in a stage that feeds a
   // shell (cat - <(echo x) | bash) changes what the shell gets in a way the guard does not follow
   const substitutions = [];
@@ -3952,7 +3973,7 @@ function fedPayloads(command) {
     const ctx = { vars, unknown: false, sub: null };
     ctx.sub = (inner) => substituted(inner, decode, ctx);
     for (const [k, m] of segments.entries()) {
-      noteVariables(m[0], vars, ctx, unknownNames);
+      noteVariables(m[0], vars, ctx, noVars ? ALL_NAMES : unknownNames);
       if (!fed(k)) continue;
       // printf always decodes its format and %b arguments, which is the decoding reading exactly: the plain one adds only a second
       // full-size copy of a long payload to judge
