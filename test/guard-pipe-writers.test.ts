@@ -160,6 +160,34 @@ test('#5154: a carrier holds a fenced item or its path, in any spelling and thro
   }
 });
 
+// #5154 round three: no variable is followed. After an item command on a fenced path, a writer needs a plain unfenced target
+test('#5154: after an item command on a fenced path a writer needs a plain unfenced target; content uses stay allowed', () => {
+  const F = '.claude/settings.json';
+  const refused = [
+    // the spellings that dropped the item in round two
+    `gi ${F} | sv f; $f | rm`, `$f = $g = gi ${F}; $f | rm`, `[void]($f = gi ${F}); Remove-Item $f`, `$f ??= gi ${F}; $f | rm`, `$variable:f = gi ${F}; Remove-Item $variable:f`,
+    `$f = gi ${F}; Remove-Item $f.ToString()`, `$p = (gi ${F}).ProviderPath; Remove-Item $p`, `$f = gi ${F}; Set-Content $f x`, `$f = gi ${F}; Set-Content -Path $f -Value x`,
+    // a computed or fenced target after the item command
+    `gi ${F} | Out-Null; $d = 'out.txt'; Set-Content $d x`, `gi ${F} | Out-Null; Set-Content (Join-Path . x) y`, `gi ${F} | Out-Null; echo hi > $out`, `gi ${F} | Out-Null; echo hi > ${F}`,
+    `gi ${F} | Out-Null; Remove-Item ${F}`, `gi ${F} | Out-Null; Set-Content -Path ${F} -Value x`, `gi ${F} | Out-Null; [IO.File]::WriteAllText($p, 'x')`, `gi ${F} | Out-Null; [IO.File]::Delete(${F})`,
+    `gi ${F} | Out-Null; tee out.txt`, `gi ${F} | Out-Null; Set-Content`, `gi ${F} | Out-Null; Set-Content -Bogus y x`,
+    `Get-ItemProperty ${F} | Out-Null; Remove-Item $x`, `Resolve-Path ${F} | Out-Null; Remove-Item $x`, `Convert-Path ${F} | Out-Null; Remove-Item $x`, `gci .claude | Out-Null; Remove-Item $x`,
+    `[IO.FileInfo]::new('${F}') | Out-Null; Remove-Item $x`,
+  ];
+  const allowed = [
+    // content uses of the item, and a plain target of its own
+    `gi ${F} | Out-Null; Add-Content log.txt "checked $f"`, `gi ${F} -OutVariable f; Set-Content out.txt $f.Name`, `$f = gi ${F}; New-Item notes.txt`, `$f = gi ${F}; Add-Content log.txt "checked $f"`,
+    `$f = gi ${F}; echo hi > out.txt`, `gi ${F} | Out-Null; echo $? 2>&1`, `$f = gi ${F}; $f.Length | Set-Content size.txt`, `$f = gi ${F}; Set-Content -Path out.txt -Value $f.FullName`,
+    `$f = gi ${F}; Remove-Item 'my dir'`, `$f = gi ${F}; [IO.File]::WriteAllText('out.txt', $f.Name)`, `$f = gi ${F}; Copy-Item notes.txt backup.txt`, `$f = gi ${F}; $f | Get-Content | Set-Content out.txt`,
+    `$f = gi ${F}; [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')`, `$exists = Test-Path ${F}; if ($exists) { Write-Output ok } else { New-Item notes.txt }`,
+    `$cfg = Get-Content ${F} -Raw | ConvertFrom-Json; Set-Content model.txt $cfg.model`, `$n = (Get-Content ${F}).Count; Add-Content log.txt "lines: $n"`, `$t = (gi ${F}).LastWriteTime; New-Item stamp.txt -Value $t`,
+    `$f = gi notes.txt; $f | rm`, `$p = (gi notes.txt).FullName; Remove-Item $p`, `Get-Variable | Out-Null`, `$f = gi ${F}; $f.FullName`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
 test('#5154: long runs of variables, carriers and .NET calls are read in linear time', () => {
   const F = '.claude/settings.json';
   const cases: [string, (k: number) => string][] = [
@@ -167,6 +195,9 @@ test('#5154: long runs of variables, carriers and .NET calls are read in linear 
     ['many carriers', (k) => Array.from({ length: 3000 * k }, (_, i) => `$v${i} = gi ${F}`).join('; ')], ['out variables', (k) => `gi ${F} ` + '-ov f '.repeat(15000 * k)],
     ['casts', (k) => '[a]'.repeat(20000 * k) + `$f = gi ${F}; $f | rm`], ['abbreviated options', (k) => `gi ${F} ` + '-OutVa f '.repeat(10000 * k)], ['carrier hops', (k) => `$f = gi ${F}; ` + '$g = $f; '.repeat(10000 * k) + '$g | rm'],
     ['set variables', (k) => `$f = gi ${F}; ` + 'sv a (gi x); '.repeat(10000 * k)], ['blind lookups', (k) => `$f = gi ${F}; ` + 'gv x; '.repeat(10000 * k) + 'ls'], ['open dotnet heads', (k) => `$f = gi ${F}; ` + '[IO.File]::Open($f, '.repeat(10000 * k)],
+    ['writers after an item', (k) => `gi ${F} | Out-Null; ` + 'Set-Content out.txt x; '.repeat(8000 * k)], ['redirects after an item', (k) => `gi ${F} | Out-Null; ` + 'echo a > o.txt; '.repeat(10000 * k)],
+    ['options of a writer', (k) => `gi ${F} | Out-Null; Set-Content ` + '-Encoding utf8 '.repeat(5000 * k) + 'out.txt'], ['quoted words of a writer', (k) => `gi ${F} | Out-Null; Set-Content out.txt ` + "'a b' ".repeat(15000 * k)],
+    ['.net heads after an item', (k) => `gi ${F} | Out-Null; ` + "[IO.File]::WriteAllText('o.txt', 'x'); ".repeat(5000 * k)],
     ['dotnet calls', (k) => `gi ${F} | % { ` + '[IO.File]::ReadAllText($_.FullName); '.repeat(5000 * k) + '}'], ['open dotnet', (k) => `gi ${F} | % { [IO.File]::Open(` + ' + ' + "'".repeat(50000 * k)],
   ];
   const time = (c: string) => {
