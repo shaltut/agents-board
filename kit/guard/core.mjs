@@ -2188,7 +2188,8 @@ const ACL_LISTING = /^\s*(?:[^\s;&|]*[\\/])?icacls(?:\.exe)?(?![\w.-])(?![^;&|]*
 const AT_COMMAND = String.raw`^(?:[^{]*\{)?(?:[\s({&\x22\x27]|\$\w{1,64}[ \t]{0,8}=|(?:sudo|time|env|nohup|command|xargs)(?=\s)|cmd(?:\.exe)?(?=\s)|\/[ck](?=\s))*`;
 // a copy or move that names no destination (PowerShell's, cmd's), or a link (ln <source>), writes to the folder the
 // shell stands in
-const COPIERS = new RegExp(AT_COMMAND + String.raw`(copy-item|cpi|cp|copy|xcopy|move-item|mi|mv|move|ln)(?:\.exe)?(?![\w.\\/-])`, 'i');
+// #5106: named by its path too (/bin/cp, C:/Windows/System32/xcopy.exe)
+const COPIERS = new RegExp(AT_COMMAND + String.raw`(?:[^\s\x22\x27;&|()<>]*[\\/])?(copy-item|cpi|cp|copy|xcopy|move-item|mi|mv|move|ln)(?:\.exe)?(?![\w.\\/-])`, 'i');
 const VALUE_OPTION = /^-(?:filter|include|exclude|erroraction|ea|errorvariable|ev|warningaction|wa|warningvariable|wv|informationaction|infa|informationvariable|iv|outvariable|ov|outbuffer|ob|pipelinevariable|pv|progressaction|credential|tosession|fromsession)$/i;
 const XCOPY_SWITCH = /^\/(?:-?[a-z?]|compress|sparse|exclude)(?::.*)?$/i;
 function noDestination(seg) {
@@ -3994,9 +3995,9 @@ const DEFINES_FN = /(?:^|[;&|\n({])[^\S\n]*(?:[\w.:-]+\s*\(\s*\)\s*[{(\n]|functi
 // C:\tmp\<newline>Copy-Item ...), and in a bash comment the newline still ends the line (ls # x\<newline>cp ...). Each
 // reading blocks on its own; the joined one runs only when joining changed something, so the cost is at most two passes.
 const joinLines = (t) => t.replace(/(?<!\\)((?:\\\\)*)\\\r?\n/g, '$1').replace(/`\r?\n/g, ' ');
-const rawAndJoined = (check) => (raw) => {
+const rawAndJoined = (check) => (raw, ...rest) => {
   const joined = joinLines(raw);
-  return check(raw) ?? (joined === raw ? null : check(joined));
+  return check(raw, ...rest) ?? (joined === raw ? null : check(joined, ...rest));
 };
 // #4594: >| (n>| too) is bash's noclobber override, a redirect: read as > before the split, or its | cut the target off
 // into a segment of its own. #4631: zsh's clobber forms too (Mac seat panes run zsh): >!, >>|, >>!, &>|, &>!, >&|,
@@ -4010,9 +4011,9 @@ const BOTH_TO = />&(?![ \t]*[\d-])/g;
 // well as the plain one, never instead of it, so a real end of command (a PowerShell path ending in \) still counts
 const FIND_EXEC = /(?<![\w-])-(?:exec|execdir|ok|okdir)(?![\w-])/i;
 const FIND_ENDS = /(?<!\\)\\;|';'|";"/g;
-const fenceReadings = (t) => {
+const fenceReadings = (t, cwd) => {
   const whole = FIND_EXEC.test(t) ? t.replace(FIND_ENDS, ' ') : t;
-  return fenceWriteOne(t) ?? (whole === t ? null : fenceWriteOne(whole));
+  return fenceWriteOne(t, false, cwd) ?? (whole === t ? null : fenceWriteOne(whole, false, cwd));
 };
 // PR 300 re-review: how PowerShell reads what the others do not, for the fence and git config rules: a lone CR ends a
 // line, <# #> is a blank, and blanks, line ends and comments may stand between :: (or a . after ] ) }) and the
@@ -4031,9 +4032,9 @@ function noBlockComments(t) {
 }
 const MEMBER_GAP = /(::|[\])}][ \t]*\.)(?:\s+|#(?:(?!::|[\])}][ \t]*\.)[^\r\n])*[\r\n])+/g;
 const pwshText = (t) => noBlockComments(t.replace(/\r(?!\n)/g, '\n')).replace(MEMBER_GAP, '$1');
-const pwshToo = (check) => (raw) => {
+const pwshToo = (check) => (raw, ...rest) => {
   const read = pwshText(raw);
-  return check(raw) ?? (read === raw ? null : check(read));
+  return check(raw, ...rest) ?? (read === raw ? null : check(read, ...rest));
 };
 // #5086: an inline script's own separators cut it into segments that name no interpreter, so no one segment both ran
 // code and wrote. A further reading marks each of the script's statements as an interpreter's: a quoted string after one
@@ -4267,11 +4268,87 @@ function codeMarked(raw) {
   const joined = joinCode(codeHeredocs(raw));
   return joined === raw ? null : joined;
 }
-function codeRead(raw) {
-  const marked = RAW_HINT.test(raw) ? codeMarked(raw) : null;
-  return marked ? fenceWriteOne(marked, true) : null;
+function codeRead(raw, cwd) {
+  const marked = RAW_HINT.test(raw) || standing(cwd) ? codeMarked(raw) : null;
+  return marked ? fenceWriteOne(marked, true, cwd) : null;
 }
 const fenceRead = pwshToo(rawAndJoined(fenceReadings));
+const fenceWrite = (raw, cwd) => fenceRead(raw, cwd) ?? codeRead(raw, cwd) ?? homeRead(raw, cwd) ?? peeledFence(raw, cwd);
+// #5106: after a cd home, or standing there, a relative .gemini or .agents is the home's, and a quote around the name or
+// after the home word names the same folder. One more reading writes both out
+const HOME_HINT = /gemini|agents/i;
+const HOME_WORD = String.raw`(?:~|\$\{?(?:env:)?(?:HOME|USERPROFILE)\}?|%USERPROFILE%)`;
+const QUOTE = String.raw`[\x22\x27]`;
+const HOME_NAME = String.raw`(?:\.gemini|\.agents|gemini~\d)(?![\w-])`;
+// the quotes of "$HOME"/x, ~/".gemini" and ".gemini"/x
+const HOME_QUOTES = new RegExp(String.raw`(?<=${HOME_WORD})${QUOTE}(?=[\\/])|(?<=${HOME_WORD}${QUOTE}?[\\/]{1,8}|[\s=>])${QUOTE}(?=${HOME_NAME})|(?<=(?:\.gemini|\.agents|gemini~\d))${QUOTE}`, 'gi');
+const HOME_RELATIVE = new RegExp(String.raw`(?<![^\s\x22\x27=>(,])(?:\.[\\/]+)?(?=${HOME_NAME})`, 'gi');
+// a cd that ends at the home folder: no target (bash's cd alone), or the home word, then redirects at most
+const CD_HOME = new RegExp(String.raw`^[\s({]*(?:(?:cd|chdir)(?![\w-])(?:[ \t]+(?:-\w+|--|\/d))*(?=[ \t]*(?:\d?[<>]|[)}]|$))|(?:cd|chdir|pushd|sl|set-location|push-location)[ \t]+(?:(?:-\w+|--|\/d)[ \t]+)*${QUOTE}?${HOME_WORD}[\\/]*${QUOTE}?(?![^\s)}<>]))`, 'i');
+const HOME_ITSELF = /^(?:~|\/root|(?:[a-z]:|(?:\/(?:mnt|cygdrive))?\/[a-z])?\/(?:users|home)\/[^/]+)$/i;
+// cd - (also with -L, -P, -e or -@ before it): back to the folder before. A leading ( is not matched here: a cd in a
+// subshell is read below, as one the outside cannot follow
+const HOME_BACK = /^[\s{]*(?:cd|chdir|sl|set-location)(?:[ \t]+(?:-[LPe@]+|--))*[ \t]+-[ \t]*(?=[)}<>]|$)/i;
+// what keeps a stack or the previous folder in a way this reading does not follow
+const HOME_STACK = /^[\s({]*(?:pushd|popd|dirs|push-location|pop-location)(?![\w-])|OLDPWD/i;
+// whether the folder is the home's: true, false, or null for one the reading cannot follow, which is judged as home
+// (fail closed). A cd inside ( ) or in a pipe stage moves a subshell, so the outside is left as it was, or unknown
+function homeRead(raw, cwd) {
+  if (!HOME_HINT.test(raw)) return null;
+  const atHome = HOME_ITSELF.test(standingIn(cwd) ?? '');
+  let home = atHome, before = atHome;
+  const isHome = () => home !== false;
+  // parens and backquotes open at the point read so far, outside quotes (counted once, from where the last segment ended)
+  let depth = 0, quote = '', scanned = 0, ticks = false;
+  const open = (text, to) => {
+    for (; scanned < to; scanned++) {
+      const c = text[scanned];
+      if (quote) { if (c === quote) quote = ''; else if (c === '\\' && quote === '"') scanned++; }
+      else if (c === '"' || c === "'") quote = c;
+      else if (c === '`') ticks = !ticks;
+      else if (c === '(') depth++;
+      else if (c === ')' && depth > 0) depth--;
+    }
+    return depth;
+  };
+  const spelled = stripMessages(raw).replace(HOME_QUOTES, '').replace(SEGMENTS, (seg, at, whole) => {
+    const level = open(whole, at);
+    const homeward = CD_HOME.test(seg);
+    const moves = homeward || CD.test(seg) || HOME_BACK.test(seg);
+    const sub = level > 0 || ticks || /^\s*[`(]/.test(seg) || /(?<!\|)\|\s*$/.test(whole.slice(Math.max(0, at - 8), at))
+      || /^\s*\|(?!\|)/.test(whole.slice(at + seg.length, at + seg.length + 3));
+    if (HOME_STACK.test(seg)) { // pushd, popd, dirs, OLDPWD: not followed
+      home = null;
+      before = null;
+      return seg.replace(HOME_RELATIVE, '~/');
+    }
+    if (moves) {
+      const back = HOME_BACK.test(seg);
+      // a cd to a relative .gemini or .agents from the home folder goes to the home's
+      const into = isHome() && !homeward ? seg.replace(HOME_RELATIVE, '~/') : seg;
+      if (sub) {
+        // a subshell's move is the subshell's: the outside is left as it was, and unknown where the move could hide home
+        const now = homeward ? true : back ? null : false;
+        home = now === false ? (isHome() ? null : false) : now;
+      } else if (back) {
+        [home, before] = [before, home];
+      } else {
+        before = home;
+        home = homeward;
+      }
+      return into;
+    }
+    return isHome() ? seg.replace(HOME_RELATIVE, '~/') : seg;
+  });
+  return spelled === raw ? null : fenceRead(spelled, cwd);
+}
+// #5106: the folder the shell stands in as the shim reports it, in the form the fence compares (no real one is longer
+// than the cap), and whether it is ProgramData, another parent of the machine-wide folder, or lies under one
+const standingIn = (cwd) => (typeof cwd === 'string' && cwd && cwd.length <= 300 ? canonical(cwd.replace(/\\/g, '/')) : null);
+const standing = (cwd) => {
+  const at = standingIn(cwd);
+  return !!at && (SYSTEM_ABOVE.test(` ${at}`) || PARENT_ITSELF.test(at));
+};
 // #5142: a shell started with -c (bash -lc $'...', sh -c '...', pwsh -Command "...", eval "...") runs the string it is
 // given as a command, spelled however many quote layers deep. The layers are not guessed at by the rules above: each
 // -c argument is decoded the way the shell reads it, one layer at a time, and the command that comes out is judged by the
@@ -4448,19 +4525,18 @@ function layeredCommands(raw) {
 }
 // (a -c style flag or an eval word somewhere: no such word, no layer to read)
 const HAS_C_FLAG = /(?<![\w.\\/-])(?:[-+/]{1,2}[a-z]{0,9}[ck][a-z]{0,9}(?![\w-])|(?:eval|iex|invoke-expression)(?![\w-]))/i;
-function peeledFence(raw) {
+function peeledFence(raw, cwd) {
   const flagged = HAS_C_FLAG.test(raw);
   if (!flagged && !raw.includes("$'")) return null;
   const { found, over } = flagged ? layeredCommands(raw) : { found: [], over: false };
   if (over) return FENCE;
   for (const inner of [raw, ...found]) {
     const read = ansiRead(inner);
-    const why = (read === inner ? null : fenceRead(read)) ?? (inner === raw ? null : fenceRead(inner));
+    const why = (read === inner ? null : fenceRead(read, cwd)) ?? (inner === raw ? null : fenceRead(inner, cwd));
     if (why) return why;
   }
   return null;
 }
-const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw);
 // #5111: a separator inside a quoted target ends no command, but the segments are cut there, which leaves the writer in
 // one piece and the file's name in the next. A second reading, judged as well as the first, never instead, holds such a
 // word together: a quoted word with no blank in it, and, in any quoted string, a piece of a path that /.. takes out
@@ -4573,27 +4649,30 @@ function seatVarChange(command) {
   return why && onlyFromScript(command) ? SEAT_VARS_IN_SCRIPT : why;
 }
 // statements: the further reading of #5086, where a line may be one statement of an inline script
-function fenceWriteOne(command, statements = false) {
-  if (!RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
+function fenceWriteOne(command, statements = false, cwd = null) {
+  const stands = standing(cwd);
+  if (!stands && !RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
   if (!statements && GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
   // #5094: before the whole text is asked for a fence path, as a quoted blank can hide one from it
   if (!statements && spelledRedirect(text, spelledAs(RAW_HINT, fencePath))) return FENCE;
   const views = statements ? [text] : heldViews(text); // #5111
   const named = views.some(fencePath);
-  // #5058: a parent of the machine-wide OpenCode folder, which the command may cd into, join a name to, or write to
-  const parent = SYSTEM_ABOVE.test(text);
+  // #5058: a parent of the machine-wide OpenCode folder, which the command may cd into, join a name to, or write to,
+  // or stand in already (#5106)
+  const parent = stands || SYSTEM_ABOVE.test(text);
   if (!named && !parent) return null;
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   const printed = lonePrint(command);
-  return views.some((view) => segmentsWrite(view, printed, parent, statements)) ? FENCE : null;
+  return views.some((view) => segmentsWrite(view, printed, parent, statements, cwd, stands)) ? FENCE : null;
 }
 // does a segment of this reading write a fence path? parent: the command names a parent of the machine-wide folder
-function segmentsWrite(text, printed, parent, statements) {
-  // here: the folder the shell stands in, followed only when the command names a parent of the machine-wide folder
-  let inFence = false, above = false, here = null, left = null, held = null;
+function segmentsWrite(text, printed, parent, statements, cwd, stands) {
+  // here: the folder the shell stands in, followed only when a parent of the machine-wide folder is in play
+  let here = parent ? standingIn(cwd) : null, left = null, held = stands ? here : null;
+  let inFence = !!here && SYSTEM_FENCE.test(` ${here}`), above = !!here && !inFence && SYSTEM_ABOVE_DIR.test(` ${here}`);
   // a segment named a guarded path; a file object of one was taken (TAKES_OBJECT); the last segment judged named one or
   // was piped from one, and where it ended
   let guarded = fencePath(text), object = false, from = false, end = 0;
@@ -5252,7 +5331,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (secret) return secret;
   const above = rawAndJoined((c) => aboveRead(c, cwd, shell))(String(command ?? '')); // #5012
   if (above) return above;
-  const fence = fenceWrite(String(command ?? ''));
+  const fence = fenceWrite(String(command ?? ''), cwd);
   if (fence) return fence;
   const gitConfig = gitConfigFileWrite(String(command ?? '')); // #4661 S1
   if (gitConfig) return gitConfig;
