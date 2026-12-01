@@ -1343,6 +1343,7 @@
 "getaddrinfo",
 "getenv",
 "getenvironmentvariables",
+"getline",
 "getopts",
 "getprocessesbyname",
 "gets",

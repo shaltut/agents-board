@@ -3655,7 +3655,7 @@ const WRAPPER_VALUE_OPTS = {
 };
 const STAGE_CARRIERS = new Set(['docker', 'podman', 'kubectl', 'ssh', 'mosh', 'wsl', 'nsenter', 'busybox', 'flatpak', 'su', 'runuser', 'lxc', 'incus', 'toolbox', 'distrobox', 'sshpass', 'ctr', 'nerdctl', 'oc']);
 // programs that only filter text and never run what they are given as a command word
-const TEXT_FILTERS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'tee', 'wc', 'head', 'tail', 'sort', 'uniq', 'cut', 'tr', 'jq', 'cat', 'less', 'more', 'sed', 'awk', 'diff', 'cmp', 'xxd', 'od', 'base64', 'column', 'fold', 'paste', 'rev', 'tac', 'nl', 'echo', 'printf', 'true', 'ls', 'find', 'stat']);
+const TEXT_FILTERS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'tee', 'wc', 'head', 'tail', 'sort', 'uniq', 'cut', 'tr', 'jq', 'cat', 'diff', 'cmp', 'xxd', 'od', 'base64', 'column', 'fold', 'paste', 'rev', 'tac', 'nl', 'echo', 'printf', 'true', 'ls', 'stat']);
 const STAGE_CAP = 40;
 // THE command-word walker (PR 367 and PR 342 both use it): the index of the command word of a segment after assignments, shell keywords
 // (if then elif else do while until ! time coproc, a bracket), wrappers and their options with values. unreadable: the command word is
@@ -3688,6 +3688,9 @@ function stageIsShell(names, words) {
   const { i, head, unreadable } = commandWord(names, words);
   if (unreadable) return true;
   if (isShell(head)) return true;
+  // awk runs a command with system() or a pipe or getline, and sed with the e command or the e flag of s: the input is then commands
+  if (/^(?:awk|gawk|mawk|nawk)$/.test(head) && /system\s*\(|\|\s*"|\|\s*getline|getline|print\s*\||printf[^;]*\|/.test(words.slice(i + 1).join(' '))) return true;
+  if (head === 'sed' && /(?:^|[;{'"\s])e(?:[\s;}'"]|$)|(?:^|[;{'"\s])s([^\w\s]).*?\1.*?\1[a-z]*e/.test(words.slice(i + 1).join(' '))) return true;
   if (TEXT_FILTERS.has(head)) return false;
   if (STAGE_CARRIERS.has(head)) return names.slice(i + 1).some(isShell);
   if (head === '') return false;
