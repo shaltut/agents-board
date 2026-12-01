@@ -406,6 +406,22 @@ test('a started session whose first prompt failed is blocked: the lead gets the 
   assert.ok(!d.memory.failedAt.has('sv-B1@macbook'));
 });
 
+test('#660: capacity status is said once per project, then again after its block clears', async () => {
+  const { sql, sup } = await setup();
+  await card(sql);
+  await sql`insert into cb.sessions (machine, pane, actor, last_seen)
+    select 'macbook', 'o' || i, 'other-B' || i || '@macbook', now() from generate_series(1, 12) i`;
+  const h = fakeHerdr(), d = deps(sup, h.run);
+  const cap = (lines: string[]) => lines.filter((l) => /Mac session cap/.test(l));
+  assert.equal(cap(await tick(d)).length, 1);
+  assert.equal(cap(await tick(d)).length, 0, 'unchanged capacity must not drown later notices');
+  assert.equal(cap(await tick({ ...d, dryRun: true })).length, 1, 'dry-run still prints the current blocking plan');
+  await sql`update cb.tasks set status = 'done'`;
+  assert.equal(cap(await tick(d)).length, 0);
+  await card(sql);
+  assert.equal(cap(await tick(d)).length, 1, 'a new blocking episode is visible');
+});
+
 test('two supervised projects in one tick share the 3 starts and the Mac count', async () => {
   const { sql, sup } = await setup(['sv', 'sw']);
   for (const project of ['sv', 'sv', 'sw', 'sw']) await card(sql, { project });

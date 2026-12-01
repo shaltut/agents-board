@@ -15,6 +15,21 @@ test('#5015: a brace group that can spell a protected path is refused as that pa
   ]) assert.equal(blocked(command), true, `must be refused: ${command}`);
 });
 
+test('#5015: past the limits a group is read as a glob, never skipped; quotes and other segments do not hide one', () => {
+  const pi = '~/.' + 'pi';
+  for (const command of [
+    `cat ${pi}/{a,b,c,d,e,f,g,h,agent}/auth.json`, 'cat ~/.{a,b,}{x,y,pi}/agent/auth.json', `cat ${pi}/{agent,"x y"}/auth.json`,
+    `for f in ${pi}/{agent,x}/auth.json; do cat $f; done`, `cat ${pi}/{x,{y,agent}}/auth.json`,
+    'cat ' + 'x '.repeat(80000) + `${pi}/{agent,x}/auth.json`,
+  ]) assert.equal(blocked(command), true, `must be refused: ${command.slice(0, 80)}`);
+});
+
+test('#5015: text that is data, not a command, stays allowed: a message and a file a heredoc writes', () => {
+  const pi = '~/.' + 'pi';
+  for (const command of [`git commit -m 'see ${pi}/{agent,x}/auth.json'`, `cat > t.ts <<'EOF'\ncat ${pi}/{agent,x}/auth.json\nEOF`])
+    assert.equal(blocked(command), false, `must pass: ${command}`);
+});
+
 test('#5015: ordinary brace words, variables and find placeholders still pass', () => {
   for (const command of [
     'cat ~/{a,b}/c.txt', 'git log --format={x,y}', 'find . -exec echo {} \\;', 'echo ${HOME}/x', 'cat docs/{a,b}.md', 'cat src/{a,b}.ts',
@@ -31,6 +46,9 @@ test('#5015: spellings are limited, and read in linear time', () => {
     ['800 KB of open groups', 'cat ' + '{a,'.repeat(260000)],
     ['800 KB of nested groups', 'cat ' + '{a,'.repeat(130000) + '}'.repeat(130000)],
     ['800 KB of segments with groups', '{a,b}x; '.repeat(100000)],
+    ['100 KB of nested comma-less braces', 'cat ' + '{'.repeat(50000) + '}'.repeat(50000)],
+    ['1.6 MB of {1..3} sequences', 'cat ' + '{1..3}'.repeat(270000)],
+    ['160 KB before a braced target', 'cat ' + 'x '.repeat(80000) + '~/.' + 'pi/{agent,x}/auth.json'],
   ]) {
     const t = performance.now();
     evaluate({ tool: 'shell', command, role: 'builder' });
