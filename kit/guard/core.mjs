@@ -5953,6 +5953,135 @@ export function sparePatterns(command, shell) {
   for (const [a, b] of spans) { out += command.slice(at, a) + 'P'; at = b; }
   return out + command.slice(at);
 }
+// #4880 (PR 198 review, #4865): PowerShell's pipeline item ($_ and $PSItem) used as code runs what the item holds: its Invoke methods
+// ($_.Invoke(), $_.Script.Invoke($a), $_.GetNewClosure().Invoke()), dot-sourcing or calling it (. $_, & ($_.Name)), iex and
+// Invoke-Expression on it, a script block made from it ([scriptblock]::Create($_)), Invoke-Command / icm on it. A filter that only
+// reads the item (a property, a comparison, a pipe, a string) is text and stays allowed. Each test is bounded to the statement and to a
+// fixed number of characters, one pass: linear
+const PS_ITEM_CODE = [
+  // an Invoke method anywhere on the item or on what a property of it holds
+  /\$(?:_|psitem)(?:\.[a-z_]\w*(?:\([^()]{0,80}\))?){0,6}\.invoke\w*[ \t]*\(/i,
+  // (the item in parentheses, then the method)
+  /\(\$(?:_|psitem)(?:\.[a-z_]\w*){0,6}\)[ \t]*\.invoke\w*[ \t]*\(/i,
+  // the call and dot operators at a command start (a statement start, a block's {, a ( or a pipe), then the item or a group holding it
+  /(?:^|[;|{(\n]|&&|\|\|)[ \t]*[.&][ \t]*\(?[ \t]*\$(?:_|psitem)(?![\w:])/i,
+  // iex and Invoke-Expression, with the item anywhere in the rest of the statement
+  /(?<![\w.$-])(?:iex|invoke-expression)(?![\w-])[^;|\n]{0,300}?\$(?:_|psitem)(?![\w:])/i,
+  // a script block made from the item
+  /\[scriptblock\]::create[ \t]*\([^)]{0,200}?\$(?:_|psitem)(?![\w:])/i,
+  // Invoke-Command and icm handed the item
+  /(?<![\w.$-])(?:invoke-command|icm)(?![\w-])(?:[ \t]+-(?:scriptblock|script)\b)?[ \t]+\(?[ \t]*\$(?:_|psitem)(?![\w:])/i,
+  /\.getnewclosure[ \t]*\([ \t]*\)[ \t]*\.invoke/i,
+];
+const PS_ITEM_REASON = "the pipeline item ($_) used as code ($_.Invoke(), . $_, & $_, iex $_, [scriptblock]::Create($_), Invoke-Command): it runs what the item holds, which no rule reads. Read the item as a value (a property, a comparison, a pipe) or name the command";
+// round two (PR 377): by statement, not by spelling. A command holding the item ($_, ${_}, $PSItem, ${PSItem}, any case) anywhere is
+// refused when it holds a way to run text as code (iex, Invoke-Expression, icm, Invoke-Command with any parameters, [scriptblock],
+// AddScript, InvokeReturnAsIs, .Invoke(, PSObject.Methods, a quoted member call), or a & or . call whose target is not a bare command
+// name (a variable, string, group, block or type) at any statement start. Accepted cost: ForEach-Object { & $exe $_ } refuses;
+// & git -C $_ status stays allowed. Each test is one linear pass with a bounded look
+const PS_ITEM = /\$(?:_|psitem|input)(?![\w:])|\$\{(?:_|psitem|input)\}/i;
+// round five (the lead's ruling that ends the flag list): in a command holding the item, ANY child-shell word (pwsh, powershell, cmd, bash,
+// sh, by name or by path) refuses unless it runs -File with a literal script path; Add-Type and a pipe into a shell are run words too.
+// Start-Process, saps, Invoke-Item and ii count only as a command word (not inside quotes or a -replace pattern); an alias or function:
+// made from text, -ArgumentList, $input and the rest of the list stay
+const PS_RUN_WORDS = /(?<![\w$-])(?:iex|invoke-expression|icm|invoke-command|set-alias|new-alias|sal|nal|add-type)(?![\w-])|\[scriptblock\]|addscript|invokereturnasis|\.invoke\w*\s*\(|psobject\.methods|\.\s*(?:'[^']{0,80}'|"[^"]{0,80}")\s*\(|(?<![\w$-])(?:alias|function):|-argumentlist|(?:^|[;|{(=,\n&]|\breturn\b)[ \t]*(?:&[ \t]*)?(?:start-process|saps|start|invoke-item|ii)(?![\w-])/i;
+const PS_CALL_TARGET = /(?:^|[;|{(=,\n]|&&|\|\||\breturn\b)[ \t]*[.&][ \t]*[$'"({\[@]/i;
+const WRAPPERS = new Set(['env', 'sudo', 'doas', 'nohup', 'time', 'exec', 'command', 'call', 'start', 'xargs', 'nice', 'ionice', 'timeout', 'stdbuf', 'chrt', 'taskset', 'setsid']);
+const CHILD_NAME = /^(?:[\w.:~$\\/-]*[\\/])?(?:pwsh|powershell|cmd|bash|sh|zsh|fish|dash|ksh|csh|tcsh)(?:\.exe)?$/i;
+// a script path that is literal: no dollar, backtick or paren (./$_ and x$_ are built from the item), no option (- reads stdin), and no dev,
+// fd or proc part anywhere in it, in any case (/dev/stdin, //dev/stdin, /./dev/stdin, ../../dev/stdin, /proc/self/fd/0)
+function literalScript(word) {
+  const w = (word ?? '').replace(/[)};]+$/, '');
+  return /^[\w.\/\\:~][\w.\/\\:~-]*$/.test(w) && !/(?:^|[\\/])(?:dev|fd|proc)(?:[\\/]|$)/i.test(w);
+}
+const CHILD_STRING = /^(?:-[a-z]{0,6}c|-c[a-z]*|-e[a-z]*|\/c|\/k|--command)$/i;
+const ASSIGNED = /^[\w$:.]+=/;
+const baseName = (w) => w.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
+// one statement (at most 40 words): does it start a child shell, by itself or after wrappers, that runs a command string?
+function statementRunsShell(words) {
+  const n = words.length;
+  let i = 0;
+  if (words[0]?.toLowerCase() === 'return') i++;
+  // assignments before the command ($x = bash -c ..., x=bash, A=1 bash -c ...) are not the command
+  while (i < n) {
+    const w = words[i];
+    if (w === '=') { i++; continue; }
+    if (ASSIGNED.test(w)) {
+      const value = w.slice(w.indexOf('=') + 1);
+      if (value && (CHILD_NAME.test(value) || WRAPPERS.has(baseName(value)))) { words[i] = value; break; }
+      i++;
+      continue;
+    }
+    if (words[i + 1] === '=') { i += 2; continue; }
+    break;
+  }
+  if (i >= n) return false;
+  let at = -1;
+  if (CHILD_NAME.test(words[i])) at = i;
+  else if (WRAPPERS.has(baseName(words[i]))) {
+    // after a wrapper the next 8 words are scanned, one by one (an assignment does not count), and the window starts again at each wrapper
+    let budget = 8;
+    for (let k = i + 1; k < n && budget > 0; k++) {
+      if (CHILD_NAME.test(words[k])) { at = k; break; }
+      if (WRAPPERS.has(baseName(words[k]))) budget = 8;
+      else if (!ASSIGNED.test(words[k])) budget--;
+    }
+  }
+  if (at < 0) return false;
+  const name = baseName(words[at]);
+  const args = words.slice(at + 1);
+  if (name === 'pwsh' || name === 'powershell') {
+    const file = args.findIndex((w) => /^-file$/i.test(w));
+    if (file >= 0 && literalScript(args[file + 1]) && !args.some((w) => CHILD_STRING.test(w))) return false;
+  } else if (name !== 'cmd' && literalScript(args[0])) return false;
+  return true;
+}
+// A child shell counts as a command word only (a word in quotes, Write-Host "bash: $($_.Name)" or -replace 'bash','sh', is text). One pass over
+// the text, a statement ends at ; | & a newline ( {, each read once, 40 words at most; a ) or } glued to a word is not part of it
+function childShells(text) {
+  const tokens = /[;|&\n({]|[^\s;|&({]+/g;
+  let words = [];
+  for (const m of text.matchAll(tokens)) {
+    const t = m[0];
+    if (t.length === 1 && ';|&\n({'.includes(t)) {
+      if (words.length && statementRunsShell(words)) return true;
+      words = [];
+    } else if (words.length < 40) words.push(t.replace(/[)}]+$/, ''));
+  }
+  return words.length > 0 && statementRunsShell(words);
+}
+const SEARCH_TOOL = /^[ \t({]*(?:git[ \t]+(?:-[^ \t]+[ \t]+)*grep|grep|egrep|fgrep|rg|ag|ack|select-string|sls|findstr)(?![\w-])/i;
+// a statement that starts a search tool only holds the item in its arguments (it searches for the text, it runs nothing), unless it holds
+// a substitution, a backtick or a group ( outside quotes. Cut at ; & | and line ends outside quotes: one pass
+function withoutSearches(text) {
+  let out = '', piece = '', quote = '', group = false;
+  const flush = (sep) => { out += (SEARCH_TOOL.test(piece) && !group && !/\$[(]|@[(]|`/.test(piece) ? '' : piece) + sep; piece = ''; group = false; };
+  for (const c of text) {
+    if (quote) { piece += c; if (c === quote) quote = ''; continue; }
+    if (c === "'" || c === '"') { quote = c; piece += c; continue; }
+    if (c === ';' || c === '&' || c === '|' || c === '\n') flush(c);
+    else { if (c === '(') group = true; piece += c; }
+  }
+  flush('');
+  return out;
+}
+// the child's text from its first word on, in a bash seat (the bash text before it is not PowerShell)
+const PS_CHILD = /(?<![\w$.-])(?:pwsh|powershell)(?:\.exe)?(?![\w.-])/i;
+const psItemCode = (text, shell) => {
+  if (!text.includes('$')) return null;
+  let read = shell === 'powershell' ? text : withoutSearches(text);
+  if (shell === 'bash') {
+    // a bash seat's own text is not PowerShell, but every pwsh or powershell string it starts is, and only a $_ inside one is the item
+    const child = PS_CHILD.exec(read);
+    if (!child) return null;
+    read = read.slice(child.index + child[0].length);
+    // (the string handed to it is the item itself: pwsh -c $_)
+    if (/^[^;|\n]*?[ \t](?:-[a-z]{0,6}c|-c\w*|-e\w*|--command|\/c)[ \t]+["']?\$(?:_|psitem|input|\{)/i.test(read)) return PS_ITEM_REASON;
+  }
+  if (!PS_ITEM.test(read)) return null;
+  if (PS_RUN_WORDS.test(read) || PS_CALL_TARGET.test(read) || childShells(read)) return PS_ITEM_REASON;
+  return PS_ITEM_CODE.some((re) => re.test(read)) ? PS_ITEM_REASON : null;
+};
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
@@ -5960,6 +6089,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
   const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(spared, hostList, role, deployHost);
   if (seatVars) return seatVars;
+  const itemCode = psItemCode(String(command ?? ''), shell); // #4880
+  if (itemCode) return itemCode;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
     let bytes = 0;
