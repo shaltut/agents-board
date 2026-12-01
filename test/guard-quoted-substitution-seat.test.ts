@@ -66,7 +66,7 @@ test('#4837: apostrophes in double quotes, the depth limit, case arms and commen
   for (const role of ['builder', 'lead']) {
     const a = (c: string, shell?: string) => evaluate({ tool: 'shell', command: c, role, shell, protectedBranches: ['main'] }) as { allow: boolean };
     assert.deepEqual([...refused.filter((c) => a(c).allow).map((c) => `must refuse: ${c.slice(0, 100)}`), ...allowed.filter((c) => !a(c).allow).map((c) => `must allow: ${c.slice(0, 100)}`),
-      ...ps.filter((c) => a(c, 'powershell').allow).map((c) => `must refuse (powershell): ${c}`), ...ps.filter((c) => a(c).allow).map((c) => `must refuse: ${c}`)], [], role);
+      ...ps.filter((c) => a(c, 'powershell').allow).map((c) => `must refuse (powershell): ${c}`), ...[`echo gci; echo "\`date\`" "$(unset CB_ROLE)"`, `# sls\necho "$(unset CB_ROLE)"`].filter((c) => a(c).allow).map((c) => `must refuse: ${c}`)], [], role);
   }
 });
 

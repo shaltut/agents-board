@@ -4484,7 +4484,7 @@ function onlyFromScript(command) {
   return rest !== command && judgeSeatVars(rest) === null;
 }
 function seatVarChange(command, shell) {
-  const ps = shell === 'powershell' || (shell !== 'bash' && (POWERSHELL_NAME.test(command) || /\$env:|\[Environment\]::|(?<![\w-])(?:Remove-Item|Set-Item|Write-Output|Write-Host)(?![\w-])/i.test(command)));
+  const ps = shell === 'powershell'; // only where the hook says so: a cmdlet name in a bash command must not switch the reading
   const why = judgeSeatVars(command, withoutScriptBody, true, 0, undefined, ps);
   return why && onlyFromScript(command) ? SEAT_VARS_IN_SCRIPT : why;
 }
