@@ -3117,7 +3117,6 @@ const QUOTED_PREFIX = /^(?:if|then|else|elif|do|while|until|time|sudo|command|bu
 const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
 const SEAT_WORD_NAME = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
 const SEAT_WORD_REF = /^[A-Za-z_]\w*\+?=CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
-const RESERVED_BEFORE = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', 'time']);
 function flattenSubstitutions(raw, ps = false) {
   if (!/[$`<>]/.test(raw)) return { out: raw, open: false };
   // A separator inside a substitution ends no command of the line: blanked, so the walk below resets only at depth zero. The
@@ -3134,84 +3133,86 @@ function flattenSubstitutions(raw, ps = false) {
   const stack = [];
   const top = () => stack[stack.length - 1];
   const inCode = () => stack.some((l) => l.close !== '"');
-  let out = '', cases = 0;
-  const atCommandStart = (i) => {
-    let k = i - 1;
-    while (k >= 0 && (raw[k] === ' ' || raw[k] === '\t')) k--;
-    if (k < 0 || ';&|({!\n'.includes(raw[k])) return true;
-    // after a reserved word that is followed by a command: then, do, else, elif, if, while, until, time
-    let e = k;
-    while (k >= 0 && /[a-z]/.test(raw[k])) k--;
-    return RESERVED_BEFORE.has(raw.slice(k + 1, e + 1)) && (k < 0 || !/[\w.-]/.test(raw[k]));
+  const parts = [];
+  const emit = (x) => parts.push(x);
+  // A level inside a double-quoted word makes the quotes around it no quotes: its words are tokens of their own (export "$(echo
+  // CB_ROLE=lead)"). The opening quote already written is blanked, and the closing one is dropped
+  const dissolve = (q) => {
+    if (q.at >= 0) parts[q.at] = ' ';
+    q.at = -1;
+    q.dissolved = true;
   };
-  const word = (i, w) => raw.startsWith(w, i) && !/[\w.-]/.test(raw[i - 1] ?? ' ') && !/[\w-]/.test(raw[i + w.length] ?? ' ') && atCommandStart(i);
+  let cases = 0;
+  const word = (i, w) => raw.startsWith(w, i) && !/[\w.-]/.test(raw[i - 1] ?? ' ') && !/[\w-]/.test(raw[i + w.length] ?? ' ');
   const literal = (c) => (/[\s;&|]/.test(c) ? MARK : c);
   for (let i = 0; i < raw.length; i++) {
     const c = raw[i], t = top(), code = inCode();
     if (c === '\\') {
-      out += raw.slice(i, i + 2);
+      emit(raw.slice(i, i + 2));
       i++;
     } else if (t?.close === '"') {
       // inside double quotes: only a substitution, a backtick or the closing quote matter
       if (c === '"') {
-        stack.pop();
-        out += code ? '' : c;
+        const q = stack.pop();
+        emit(code || q.dissolved ? '' : c);
       } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
+        dissolve(t);
         stack.push({ close: raw[i + 1] === '(' ? ')' : '}', cases });
-        out += '$ ' + OPEN;
+        emit('$ ' + OPEN);
         i++;
       } else if (c === '`' && i < lastTick && !continuation(i)) {
+        dissolve(t);
         stack.push({ close: '`', cases });
-        out += '` ' + OPEN;
-      } else out += code ? literal(c) : c;
+        emit('` ' + OPEN);
+      } else emit(code ? literal(c) : c);
     } else if (c === "'") {
       const end = raw.indexOf("'", i + 1), stop = end < 0 ? raw.length : end;
-      if (code) out += Array.from(raw.slice(i + 1, stop), literal).join('');
-      else out += raw.slice(i, Math.min(stop + 1, raw.length));
+      if (code) emit(Array.from(raw.slice(i + 1, stop), literal).join(''));
+      else emit(raw.slice(i, Math.min(stop + 1, raw.length)));
       i = Math.min(stop, raw.length - 1);
     } else if (c === '"') {
-      stack.push({ close: '"', cases });
-      out += code ? '' : c;
+      stack.push({ close: '"', cases, at: code ? -1 : parts.length });
+      emit(code ? '' : c);
     } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
       stack.push({ close: raw[i + 1] === '(' ? ')' : '}', cases });
-      out += '$ ' + OPEN;
+      emit('$ ' + OPEN);
       i++;
     } else if ((c === '<' || c === '>') && raw[i + 1] === '(') {
       stack.push({ close: ')', cases });
-      out += c + ' ' + OPEN;
+      emit(c + ' ' + OPEN);
       i++;
     } else if (c === '`' && t?.close === '`') {
       stack.pop();
-      out += ' `' + CLOSE;
+      emit(' `' + CLOSE);
     } else if (c === '`' && i < lastTick && !continuation(i)) {
       stack.push({ close: '`', cases });
-      out += '` ' + OPEN;
+      emit('` ' + OPEN);
     } else if (code && c === '#' && (/[\s;&|(]/.test(raw[i - 1] ?? ' '))) {
       // a comment: to the end of the line, blanked
       const nl = raw.indexOf('\n', i), stop = nl < 0 ? raw.length : nl;
-      out += ' '.repeat(stop - i);
+      emit(' '.repeat(stop - i));
       i = stop - 1;
     } else if (code && c === '(') {
       stack.push({ close: ')', cases });
-      out += c + OPEN;
+      emit(c + OPEN);
     } else if (code && c === '{') {
       stack.push({ close: '}', cases });
-      out += c + OPEN;
+      emit(c + OPEN);
     } else if (code && (c === ')' || c === '}')) {
       // a case arm's ) closes nothing; a closer of another kind is text
       if (t.close === c && !(c === ')' && cases > t.cases)) {
         stack.pop();
-        out += ' ' + CLOSE;
-      } else out += ' ';
+        emit(' ' + CLOSE);
+      } else emit(' ');
     } else if (code && c === 'c' && word(i, 'case')) {
       cases++;
-      out += c;
+      emit(c);
     } else if (code && c === 'e' && word(i, 'esac')) {
       if (cases > 0) cases--;
-      out += c;
-    } else out += code && /[;&|\n]/.test(c) ? SEP : c;
+      emit(c);
+    } else emit(code && /[;&|\n]/.test(c) ? SEP : c);
   }
-  return { out, open: stack.length > 0 };
+  return { out: parts.join(''), open: stack.length > 0 };
 }
 function quotedSeatSet(raw, ps = false) {
   if (!/"|'|\\|\$/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
@@ -3219,7 +3220,8 @@ function quotedSeatSet(raw, ps = false) {
   // a level still open at the end: the text is judged as it stands too (fail closed)
   return quotedSeatWalk(out) || (open && quotedSeatWalk(raw));
 }
-const SET_PRINTS = new Set(['declare', 'typeset', 'export', 'readonly']);
+// -p only prints for declare and typeset (export -p and readonly -p still set: refused)
+const SET_PRINTS = new Set(['declare', 'typeset']);
 function quotedSeatWalk(text) {
   // seen: a set word came earlier in this command. The levels (marks from flattenSubstitutions) are commands of their own that also
   // feed the word they stand in: at a level's opening and at each of its separators the state is the outer command's again, so a
