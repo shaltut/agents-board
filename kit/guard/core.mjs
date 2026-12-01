@@ -928,6 +928,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   return null;
 }
 const GIT = new Set(['git']);
+const EXEC_PATH_PLUMBING = /git-remote-|remote-https?|remote-ftps?|remote-ext|git-(?:receive-pack|http-push|send-pack|daemon|svn|lfs)\b|(?:receive|http|send)-pack|http-push/i;
 const GIT_PROGRAMS = new Set(['git-http-push', 'git-send-pack', 'git-receive-pack', 'git-daemon', 'git-svn', 'git-lfs', 'git-remote-*']);
 // the index of git's subcommand: past git's own options (git -C <path> -c k=v push)
 function gitSub(w, i) {
@@ -1105,13 +1106,16 @@ function configEnvAlias(x) {
 // stdin; receive-pack writes refs without git push's branch rules; daemon with receive-pack enabled serves pushes; svn dcommit
 // pushes to a server; lfs push uploads objects (no ref moves: refused for the read-only roles only). name: the program's name
 // without git- and in lower case; args: the words after it. The reason, or null
+const SVN_WRITES = new Set(['dcommit', 'commit-diff', 'set-tree', 'branch', 'tag']);
 const PUSH_WHY = 'it pushes past the role rules (the branch rules of git push do not read it): push with git push, naming a feature branch';
 function pushProgram(name, args, role) {
   if (/^remote-[\w.-]+$/.test(name)) return `a remote helper takes a push on its stdin: ${PUSH_WHY}`;
   if (name === 'receive-pack') return `receive-pack writes refs: ${PUSH_WHY}`;
   if (name === 'http-push' || name === 'send-pack') return `${name} pushes past the branch rules: ${PUSH_WHY}`;
-  if (name === 'daemon' && args.some((x) => /^--enable=(?:[\w-]*,)*receive-pack(?:,|$)/i.test(x))) return `git daemon with receive-pack enabled serves pushes: ${PUSH_WHY}`;
-  if (name === 'svn' && args.some((x) => x.toLowerCase() === 'dcommit')) return `git svn dcommit pushes to a server: ${PUSH_WHY}`;
+  // no seat needs a git server, and receive-pack can be switched on by an option, -c daemon.receivepack or a config write: git daemon
+  // is refused in every form, which makes those routes moot
+  if (name === 'daemon') return `git daemon serves a repository (and pushes, if receive-pack is switched on by an option or a setting): no seat needs a git server; ${PUSH_WHY}`;
+  if (name === 'svn' && args.some((x) => SVN_WRITES.has(x.toLowerCase()))) return `git svn ${args.find((x) => SVN_WRITES.has(x.toLowerCase()))} writes to the server: ${PUSH_WHY}`;
   if (name === 'lfs' && READ_ONLY_ROLES.includes(role) && args.find((x) => !x.startsWith('-'))?.toLowerCase() === 'push') return `git lfs push uploads objects: ${readsOnly(role)}`;
   return null;
 }
@@ -5425,6 +5429,10 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (git) return git;
   // #5251: the same programs run by their own name or path (git-remote-https, /usr/lib/git-core/git-receive-pack, git-http-push.exe),
   // where a command starts
+  // A program whose path is built from git's exec path (a call operator, a substitution at a command start, a variable, a cd into it
+  // and a relative name) is one of those programs run by a name the scan above cannot see: the command that holds git --exec-path
+  // and the name of one of them is refused for every role (printing git --exec-path alone stays allowed)
+  if (/--exec-path/.test(command) && EXEC_PATH_PLUMBING.test(command)) return `a program reached through git's exec path (git-remote-*, receive-pack, http-push, send-pack, daemon, svn) pushes past the role rules: ${PUSH_WHY}`;
   const programs = scanCommands(unbrace(command), GIT_PROGRAMS, (w, i) => {
     if (!isCommandWord(w, i)) return null;
     const name = cmdName(w[i]);
