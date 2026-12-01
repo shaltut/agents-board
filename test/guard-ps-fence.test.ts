@@ -42,7 +42,8 @@ test('an ordinary variable is no false block', () => {
   passes([
     '$files = Get-ChildItem *.ts; Remove-Item $files',
     "$a='x','y.txt'; Remove-Item $a",
-    "$s = Get-Content .claude/settings.json -Raw; Set-Content out.txt $s",
+    '$a = Get-Content list.txt; Remove-Item $a',
+    '$s = & cmd .claude/settings.json; Remove-Item $s',
     "$p = '.claude/settings.json'; Get-Content $p",
     "$p = '.claude/settings.json'; Test-Path $p",
     '$n = 3; Set-Content out.txt $n',
@@ -109,6 +110,20 @@ test('a write to the Env: drive that names a seat variable changes the seat', ()
 });
 
 // PR 362 review: other spellings of the variable, command values, the content cmdlets on the Env: drive, and reads after a cd
+// the ruling: a variable is judged as its value written inline. Main refuses the inline forms below, so the variable forms refuse;
+// main allows Remove-Item (Get-Content list.txt) and Remove-Item (& cmd ...), so those variable forms pass
+test('a variable is judged as the same value written inline', () => {
+  refused([
+    "$s = Get-Content .claude/settings.json -Raw; Set-Content out.txt $s",
+    '$s = Get-Content .claude/settings.json; Remove-Item $s',
+  ], FENCED);
+  refused([
+    'Set-Content out.txt (Get-Content .claude/settings.json -Raw)',
+    'Remove-Item (Get-Content .claude/settings.json)',
+  ], FENCED);
+  passes(['Remove-Item (Get-Content list.txt)', 'Remove-Item (& cmd .claude/settings.json)']);
+});
+
 test('scoped and braced names, Set-Variable and command values that give a fenced path are that path', () => {
   refused([
     "$global:a='x','.claude/settings.json'; Remove-Item $global:a",

@@ -4544,8 +4544,6 @@ const PS_NAME = String.raw`(?:(?:global|script|local|private|env):)?\w{1,40}`;
 const PS_ASSIGNED = String.raw`(?:"[^"\n]{0,300}"|'[^'\n]{0,300}'|[^;\n|&"']){0,300}`;
 const PS_VARS = new RegExp(String.raw`foreach[ \t]*\([ \t]*\$(?<fe>${PS_NAME})[ \t]+in[ \t]+(?<fl>[^)\n]{0,300})\)|(?<![\w-])(?:set-variable|sv|new-variable|nv)[ \t]+(?:-name[ \t]+)?\$?(?<sn>${PS_NAME})[ \t]+(?:-value[ \t]+)?(?<sv>${PS_ASSIGNED})|\$(?:\{(?<bn>${PS_NAME})\}|(?<an>${PS_NAME}))[ \t]*(?<plus>\+?)=(?!=)[ \t]*(?<av>${PS_ASSIGNED})|\$\{(?<bu>${PS_NAME})\}|\$(?<au>${PS_NAME})(?![\w:])`, 'gi');
 const PS_USE = new RegExp(String.raw`\$\{(${PS_NAME})\}|\$(${PS_NAME})(?![\w:])`, 'gi');
-// the commands whose value is a path or a list of them: kept as written (Get-Item .claude\x, gci .claude), a Join-Path put together
-const PATH_VALUE = /^[ \t(]*(?:get-item|gi|get-childitem|gci|ls|dir|resolve-path|rvpa|convert-path|cvpa)(?![\w-])/i;
 const JOIN_VALUE = /^[ \t(]*join-path[ \t]+(?:-path[ \t]+)?("[^"]*"|'[^']*'|[^\s)"']+)[ \t]+(?:-childpath[ \t]+)?("[^"]*"|'[^']*'|[^\s)"']+)/i;
 const PS_RUNS = /^[ \t]*(?:&|\.[ \t]|\$\(|\(?[ \t]*[A-Za-z][\w.]*-[A-Za-z]|\(?[ \t]*[A-Za-z][\w.]*[ \t]+[^\s,=])/;
 const psKey = (n) => n.toLowerCase().replace(/^(?:global|script|local|private):/, '');
@@ -4560,14 +4558,14 @@ function expandVars(text) {
     grown += v.length;
     return v;
   });
-  // what a value stands for: a list of names as written; a path command's words, or its Join-Path put together; null: a
-  // value that runs something else holds what that printed (Get-Content f, & cmd), which is no name
+  // what a value stands for: the same text as if it were written inline (the ruling: a variable is judged as its value
+  // written where it is used). A command's value goes in parentheses as it would inline, so (& cmd x) stays what it is
+  // inline; a Join-Path is put together
   const valueOf = (raw) => {
     const v = uses(raw).slice(0, 300);
     const join = JOIN_VALUE.exec(v);
     if (join) return (join[1] + '/' + join[2]).replace(/["']/g, '');
-    if (PATH_VALUE.test(v)) return v;
-    return PS_RUNS.test(v) ? null : v;
+    return PS_RUNS.test(v) ? `(${v})` : v;
   };
   let out = '', done = 0, changed = false;
   for (const m of text.matchAll(PS_VARS)) {
@@ -4576,8 +4574,7 @@ function expandVars(text) {
     done = m.index;
     const set = (name, value, add) => {
       const key = psKey(name), v = valueOf(value);
-      if (v === null) vars.delete(key);
-      else vars.set(key, (add ? `${vars.get(key) ?? ''},` : '') + v);
+      vars.set(key, (add ? `${vars.get(key) ?? ''},` : '') + v);
     };
     if (g.fe !== undefined) vars.set(psKey(g.fe), uses(g.fl).slice(0, 300)); // foreach ($f in <list>)
     else if (g.sn !== undefined) set(g.sn, g.sv ?? '', false);
