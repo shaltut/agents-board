@@ -322,9 +322,9 @@ const CODE_FINE = [
   "python3 - <<'EOF'\nprint($a,\n  $(b\n  )) # opencode.json\nEOF",
   "node -e \"log($bin,\n '$(x;', 'opencode.json')\"",
   // a statement that only reads or prints, though it says replace or dumps, in or after a fenced folder
-  `cd ~/.claude && python3 -c "import json; d = json.load(open('settings.json')); print(json.dumps(d))"`,
+  // (a python -c run from inside ~/.claude is refused by the strict inline-script rule of #5136: see test/guard-git-cd.test.ts)
   "python3 - <<'EOF'\ns = open('.claude/settings.json').read()\nprint(s.replace('a', 'b'))\nEOF",
-  "cd ~/.claude && python3 - <<'EOF'\nimport json\nrows = []\nrows.append(1)\nprint(json.dumps(rows))\nEOF",
+  // (a python3 - heredoc run from inside the claude folder is refused by the strict inline-script rule of #5136: see test/guard-git-cd.test.ts)
   `node -e "const s = require('fs').readFileSync('opencode.json', 'utf8'); console.log(s.replace(/a/g, 'b'))"`,
   // one statement reads the fenced file, another writes elsewhere
   "python3 - <<'EOF'\nimport json\nd = json.load(open('/home/u/.claude/projects/x/a.json'))\nopen('/tmp/out.json', 'w').write(json.dumps(d))\nEOF",
