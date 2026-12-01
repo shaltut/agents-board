@@ -1502,15 +1502,40 @@ function gitConfigFileWriteOne(command, statements = false) {
   // #5111: and with a quoted word that holds a separator held together
   return (statements ? [text] : heldViews(text, true)).some((view) => segmentsWriteGit(view, named, target, judge)) ? GIT_CONFIG_WRITE : null;
 }
+// #5261: where a cd segment leaves the shell: the part of the path below a .git folder ('' for .git itself, '/hooks' for
+// .git/hooks), null for any other folder, undefined when the segment is no cd. Not a path the guard can place (a variable, a
+// substitution) is a cd elsewhere: it names no .git
+const GIT_CD = /^\s*(?:cd|pushd|chdir|set-location|push-location|sl)(?![\w-])\s*(.*)$/i;
+function gitDirOfCd(seg) {
+  const m = GIT_CD.exec(seg);
+  if (!m) return undefined;
+  const words = (m[1].replace(REDIRECT_TARGET, ' ').match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? []).map((w) => w.replace(/^-path:?/i, '').replace(/["']/g, '')).filter((w) => w && !/^-[\w-]*$/.test(w));
+  for (const w of words) {
+    const at = /(?:^|[\\/])\.git((?:[\\/][^\\/]+)*)[\\/]*$/i.exec(w);
+    if (at) return at[1].replace(/\\/g, '/');
+  }
+  return null;
+}
+// a writer in a segment, or a redirect, whose target by relative name is a fenced git file of the folder the shell stands in
+function writesHere(seg, rest, named) {
+  const here = (name) => named(` .git${rest}/${name.replace(/^(?:\.[\\/])+/, '')}`);
+  for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (m[1] && here(m[1].replace(/["']/g, ''))) return true;
+  if (!FENCE_WRITER.test(seg) && !IN_PLACE.test(seg)) return false;
+  return (seg.replace(REDIRECT_TARGET, ' ').match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? []).some((w) => !w.startsWith('-') && here(w.replace(/["']/g, '')));
+}
 // does a segment of this reading write what named() or target() names? judge: the statements of an inline script
 function segmentsWriteGit(text, named, target, judge) {
   const reads = plainReads(text);
   let guarded = false, object = false, from = false, end = 0; // object: a file object of such a file (TAKES_OBJECT)
+  let cwd = null; // #5261: below a .git folder after a cd into it (see gitDirOfCd)
   for (const { 0: seg, index } of text.matchAll(SEGMENTS)) {
     if (judge) {
       if (seg.startsWith(CODE_MARK) && judge(seg)) return true;
       continue;
     }
+    const moved = gitDirOfCd(seg);
+    if (moved !== undefined) cwd = moved;
+    else if (cwd !== null && writesHere(seg, cwd, named)) return true;
     const file = named(seg), piped = from && text.slice(end, index).includes('|');
     guarded ||= file;
     object ||= (file || piped) && TAKES_OBJECT.test(seg);
@@ -4399,7 +4424,7 @@ const fenceRead = pwshToo(rawAndJoined(fenceReadings));
 // wildcard behind at least three literal characters of a name counts (rm *.json is no fence write). The fenced name may follow
 // any folders (sub/.claude/set*, ../.claude/*, an absolute or a drive path). Over MAX_GLOBS matches in one command, or too many
 // distinct wildcard words, the command is refused rather than left unjudged.
-const MAX_GLOBS = 48, MAX_GLOB_WORDS = 2000, MAX_GLOB_WORD = 240;
+const MAX_GLOBS = 48, MAX_GLOB_WORDS = 2000, MAX_GLOB_WORD = 240, MAX_SHORT_GLOBS = 64;
 const GLOB_CHAR = /[*?[]/;
 const GLOB_FOLDERS = ['.claude', '.claude/skills', '.claude/agents', '.codex', '.codex/hooks', '.agents', '.agents/skills', '.pi', '.pi/agent', '.pi/agent/extensions', '.opencode', '.opencode/plugins', '.opencode/plugin',
   '.opencode/tools', '.opencode/tool', '.opencode/agents', '.opencode/agent', '.opencode/commands', '.opencode/command', '.opencode/skills', '.opencode/modes', '.gemini', '.gemini/antigravity', '.gemini/config', '.git', '.git/hooks',
@@ -4451,6 +4476,22 @@ function globMatches(tokens, s) {
   while (tokens[t]?.[0] === '*') t++;
   return t === tokens.length;
 }
+// #5261: the same, as a shell expands it: no wildcard crosses a /. Used for a word with little literal text, where the wider
+// reading (a * crossing /) would refuse rm *.json
+function globMatchesInSegments(tokens, s) {
+  let t = 0, i = 0, star = -1, back = 0;
+  while (i < s.length) {
+    const tok = tokens[t];
+    if (tok && tok[0] === '*') { star = t++; back = i; continue; }
+    if (tok && s[i] !== '/' && (tok[0] === '?' || (tok[0] === 'l' && tok[1] === s[i]) || (tok[0] === 'c' && inClass(tok[1], s[i]) !== tok[2]))) { t++; i++; continue; }
+    if (tok && tok[0] === 'l' && tok[1] === '/' && s[i] === '/') { t++; i++; continue; }
+    if (star < 0 || s[back] === '/') return false;
+    t = star + 1;
+    i = ++back;
+  }
+  while (tokens[t]?.[0] === '*') t++;
+  return t === tokens.length;
+}
 // PR 354 round three: a fenced name that starts a path segment of the word (its start, or after a /), tried with sticky
 // patterns so no slice is made: linear in the word
 const SEGMENT_HINT = new RegExp(`(?:${RAW_HINT.source})`, 'iy');
@@ -4470,6 +4511,7 @@ function globbed(raw, read, refusal = FENCE) {
   const done = new Set();
   const plains = new Map(); // words that fold to a plain path: all rewritten together and the text read once, after the loop
   let matched = 0; // words that matched a fenced name
+  let shorts = 0; // words with a folder and little literal text before the wildcard, read as a shell expands them (#5261)
   for (const m of raw.matchAll(/[^\s;&|<>()]+/g)) {
     const word = m[0];
     if (!GLOB_CHAR.test(word) || done.has(word)) continue;
@@ -4495,12 +4537,20 @@ function globbed(raw, read, refusal = FENCE) {
     for (const start of starts) {
       const part = bare.slice(start).replace(/^(?:\$\{?(?:env:)?(?:home|userprofile)\}?)\//, '~/');
       const lit = /^[^*?[]*/.exec(part)[0];
-      if (lit.replace(/[^\w.~-]/g, '').length < 3 || lit === part) continue;
+      if (lit === part) continue;
+      // #5261: under three literal characters a * crossing / would refuse rm *.json, so such a word counts only when it names a
+      // folder of its own (.c?aude/set*), and then as a shell expands it: a wildcard stays inside its folder or file name
+      const short = lit.replace(/[^\w.~-]/g, '').length < 3;
+      if (short) {
+        if (!part.includes('/')) continue;
+        if (++shorts > MAX_SHORT_GLOBS) return refusal;
+      }
       const tokens = globTokens(part);
+      const matches = short ? globMatchesInSegments : globMatches;
       for (const sample of fencedSamples()) {
         const low = sample.toLowerCase();
-        if (!low.startsWith(lit) && !lit.startsWith(low) && !low.startsWith(lit.replace(/\/[^/]*$/, ''))) continue;
-        if (!globMatches(tokens, low)) continue;
+        if (!short && !low.startsWith(lit) && !lit.startsWith(low) && !low.startsWith(lit.replace(/\/[^/]*$/, ''))) continue;
+        if (!matches(tokens, low)) continue;
         if (hits === 0 && ++matched > MAX_GLOBS) return refusal;
         if (hits++ >= 4) break;
         const why = read(raw.split(word).join(sample));
