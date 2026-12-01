@@ -6561,7 +6561,7 @@ const urlBase = (u) => u.replace(/^["']|["']$/g, '').replace(/[?#].*$/, '').repl
 // the files one segment writes, as [names read, names it cannot read]
 function writesOf(seg, written, opaque) {
   const add = (w) => { if (!w || NOT_A_FILE.test(w)) return; (UNREADABLE.test(w) ? opaque : written).push(w); };
-  for (const m of seg.matchAll(/(?:^|[^<>])(?:\d*|&)>{1,2}\|?[ \t]*([^\s;&|<>]+)/g)) add(m[1]);
+  for (const m of seg.matchAll(/(?<![\d<>])(?:\d+|&)?>{1,2}\|?[ \t]*([^\s;&|<>]+)/g)) add(m[1]);
   const w = seg.trim().split(/[ \t]+/).filter(Boolean);
   let i = 0;
   while (i < w.length && (/^[A-Za-z_]\w*=/.test(w[i]) || /^(?:sudo|command|nohup|time|exec|env|builtin)$/.test(w[i]))) i++;
@@ -6650,7 +6650,7 @@ function writtenAndRun(command) {
       bodies.push(body);
       coveredHeader.add(i);
       // the header's own words still run or write other things: only its heredoc target is left out
-      outside.push(lines[i].replace(/(?:\d*|&)>{1,2}\|?[ \t]*[^\s;&|<>]+/g, ' '));
+      outside.push(lines[i].replace(/(?<![\d<>])(?:\d+|&)?>{1,2}\|?[ \t]*[^\s;&|<>]+/g, ' '));
     } else outside.push(lines[i]);
     // an interpreter's heredoc body names the files it writes
     if (INTERP_WORDS.test((before.trim().split(/[ \t]+/).find((x) => !/^[A-Za-z_]\w*=/.test(x)) ?? '').replace(/^.*[\\/]/, ''))) outside.push(body);
