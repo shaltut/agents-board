@@ -1868,7 +1868,7 @@ const QUOTE_PAIRS = /'([\w.-]{0,40})'|"([\w.-]{0,40})"/g;
 // comes out plain (no blank, no quote left) stands in for the original; any other word is left as written
 function spelledWord(word, depth) {
   // a whole quoted string with a blank in it may be a command a shell is handed (bash -c "cat .en\v"): read its own words
-  if (depth < 3 && /^"[^"]*(?:\\[\s\S][^"]*)*"$/.test(word) && /\s/.test(word)) {
+  if (depth < 3 && /^"(?:\\[\s\S]|[^"\\])*"$/.test(word) && /\s/.test(word)) {
     const inner = spelledOut(word.slice(1, -1).replace(/\\([\\"$\x60])/g, '$1'), depth + 1);
     return inner === null ? word : '"' + inner.replace(/(["\\$\x60])/g, '\\$1') + '"';
   }

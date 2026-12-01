@@ -3911,7 +3911,8 @@ test('#5209: long runs of backslashes, dollar-quote pieces and quote pairs are r
   const budget = machineBudget();
   const kb = (s: string, n = 200000) => s.repeat(Math.ceil(n / s.length));
   for (const [name, command] of [['backslashes', 'cat ' + kb('\\a')], ['pieces', 'cat ' + kb("$'\\x65'")], ['pairs', 'cat ' + kb("'a'")], ['dots', 'bash -c "' + kb('. ') + '"'],
-    ['backslash words', kb('cat a\\b; ')]] as const) {
+    ['backslash words', kb('cat a\\b; ')], ['escapes in an open quote', 'cat "a ' + kb('\\\\') + 'x'], ['escapes in a closed quote', 'cat "a ' + kb('\\\\') + 'x"'],
+    ['quoted words with escapes', kb('cat "a \\\\ b" ')]] as const) {
     withinBudget(name, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
   }
 });
