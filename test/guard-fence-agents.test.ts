@@ -556,6 +556,66 @@ test('#5058: every spelling of ProgramData itself is held as the target of every
   assert.deepEqual(passed, []);
 });
 
+// #5106: the folder the shell stands in, as the shim reports it, with no cd on the line
+const STANDING_IN = 'C:\\Users\\someone\\w';
+const STANDING_WRITES: [string, string][] = [
+  [STANDING_IN, 'cp -r /tmp/x/opencode $PWD/../../../ProgramData'], [STANDING_IN, String.raw`Copy-Item -Recurse C:\tmp\x\opencode $PWD\..\..\..\ProgramData`],
+  [STANDING_IN, 'cp -r /tmp/x/opencode "$(pwd)/../../../ProgramData"'], [STANDING_IN, String.raw`xcopy /e /i C:\tmp\x %CD%\..\..\..\ProgramData`],
+  [STANDING_IN, String.raw`Copy-Item -Recurse C:\tmp\x\opencode ..\..\..\ProgramData`], ['C:\\', String.raw`Copy-Item -Recurse C:\tmp\x\opencode C:ProgramData`],
+  ['C:\\ProgramData', String.raw`Copy-Item -Recurse C:\tmp\x\opencode`], ['/c/ProgramData', 'cp -r /tmp/x/opencode .'], ['/c/ProgramData', 'cp a.js opencode/plugins/'],
+  ['C:\\ProgramData\\chocolatey', 'cp a.js ../opencode/plugins/'], ['C:\\ProgramData\\opencode', 'echo x > plugins/a.js'], ['/etc/opencode', 'rm -rf plugins'],
+  ['C:\\ProgramData\\chocolatey', 'cd .. && cp -r /tmp/x/opencode .'],
+];
+const STANDING_FINE: [string, string][] = [
+  [STANDING_IN, 'cp -r src/ProgramData /tmp/x'], [STANDING_IN, 'cp a.js ./ProgramData'], [STANDING_IN, String.raw`Copy-Item a.log $PWD\..\temp\ProgramData.log`],
+  ['C:\\ProgramData\\chocolatey', 'cp a.log /tmp/'], ['C:\\ProgramData', 'ls'], ['C:\\ProgramData', 'cp chocolatey/a.log /tmp/'], ['/c/ProgramData', 'cd /c/w && cp -r x .'],
+  ['C:\\ProgramData', String.raw`Copy-Item chocolatey\a.log C:\tmp\a.log`], ['C:\\ProgramData\\opencode', 'cat opencode.json'], [STANDING_IN, 'cp -r x $PWD/../ProgramData'],
+];
+test('#5106: words that mean the folder the shell stands in, and relative ones, count from the reported folder', () => {
+  const judged = (cwd: string, command: string) => evaluate({ tool: 'shell', command, role: 'builder', cwd }).allow;
+  assert.deepEqual(STANDING_WRITES.filter(([cwd, c]) => judged(cwd, c)).map(([cwd, c]) => `must block in ${cwd}: ${c}`), []);
+  assert.deepEqual(STANDING_FINE.filter(([cwd, c]) => !judged(cwd, c)).map(([cwd, c]) => `must allow in ${cwd}: ${c}`), []);
+  const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
+  for (const c of ['cp x ' + kb('$PWD/../'), 'cp x ' + kb('../'), kb('cd a; ') + 'cp x ProgramData', 'cp ProgramData ' + kb('a ')]) {
+    const start = Date.now();
+    judged('C:\\ProgramData\\' + 'a\\'.repeat(100), c);
+    judged('C:\\' + 'a'.repeat(100000), c);
+    assert.ok(Date.now() - start < 5000, `${c.slice(0, 40)}: ${Date.now() - start} ms`);
+  }
+});
+
+// #5106 (PR 309 review): the home folder's agent folders, named from the home itself or with quotes around a name.
+// (#5171 fences a .gemini folder anywhere bar styleguide.md and config.yaml, so the .gemini rows name styleguide.md: only the
+// home folder's own makes them refused.)
+const HOME_WRITES = [
+  'cp a ~/".gemini"/styleguide.md', 'cp a "$HOME"/.gemini/styleguide.md', "cp a ~/'.gemini/styleguide.md'", 'cp a ~/".config"/opencode/opencode.json',
+  'cd ~ && echo x > .gemini/styleguide.md', 'cd "$HOME" && cp a .gemini/styleguide.md', 'cd; echo x > .gemini/styleguide.md', 'cd ~/ && rm -rf ./.gemini',
+  String.raw`Set-Location $env:USERPROFILE; Set-Content .gemini\styleguide.md x`, String.raw`cd %USERPROFILE% && copy a .gemini\styleguide.md`, 'pushd "$HOME" >/dev/null; cp a .gemini/x',
+  'cd ~ && ls && cp a ".gemini"/styleguide.md',
+  // with #5112's skill folders
+  'cp a ~/".agents"/skills/a/SKILL.md', 'echo x > ~/".agents"/skills/a/SKILL.md', 'cd ~ && echo x > .agents/skills/a/SKILL.md', 'cd "$HOME" && cp -r a .agents/skills', 'cd && rm -rf .agents',
+];
+const HOME_FINE = [
+  'cd /c/w/app && echo x > .gemini/styleguide.md', 'cd ~ && cd w/app && echo x > .gemini/styleguide.md', 'cd ~ && cat .gemini/settings.json', 'cd ~ && ls',
+  'cd ~/w && cp a .gemini/styleguide.md', 'cd ~ && cp a w/app/.gemini/styleguide.md', 'cat ~/".gemini"/settings.json', 'cp a "$HOME"/w/.gemini/styleguide.md', 'echo "cd ~" > notes.md; echo x > .gemini/styleguide.md',
+];
+test('#5106: no seat writes a home agent folder named from the home folder or with quotes around its name', () => {
+  assert.deepEqual(HOME_WRITES.filter((c) => evaluate({ tool: 'shell', command: c, role: 'builder' }).allow), []);
+  assert.deepEqual(HOME_FINE.filter((c) => !evaluate({ tool: 'shell', command: c, role: 'builder' }).allow), []);
+  // the same standing in the home folder as the shim reports it, and not in a folder under it
+  for (const cwd of ['C:\\Users\\someone', '/c/Users/someone', '/home/someone/']) {
+    assert.equal(evaluate({ tool: 'shell', command: 'echo x > .gemini/styleguide.md', role: 'builder', cwd }).allow, false, `must block in ${cwd}`);
+    assert.equal(evaluate({ tool: 'shell', command: 'cd w/app && echo x > .gemini/styleguide.md', role: 'builder', cwd }).allow, true, `must allow after a cd from ${cwd}`);
+  }
+  assert.equal(evaluate({ tool: 'shell', command: 'echo x > .gemini/styleguide.md', role: 'builder', cwd: 'C:\\Users\\someone\\w' }).allow, true);
+  const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
+  for (const c of [kb('cd ~; ') + 'x .gemini', 'cd ~; ' + kb('.gemini '), 'cd' + ' '.repeat(100000) + 'x .gemini', 'cd ~ ' + kb('-a ') + 'x .gemini', 'cd ~ ' + kb('2>') + ' .gemini', kb('"') + '.gemini', kb('~/"') + '.gemini']) {
+    const start = Date.now();
+    evaluate({ tool: 'shell', command: c, role: 'builder' });
+    assert.ok(Date.now() - start < 5000, `${c.slice(0, 40)}: ${Date.now() - start} ms`);
+  }
+});
+
 test('#5058: long runs of the machine folder\'s words are judged in time', () => {
   const kb = (s: string) => s.repeat(Math.ceil(100000 / s.length));
   for (const c of ['cp x ' + kb('/etc/'), 'cp x ' + kb('$env:ProgramData\\'), 'cp x ' + kb('$PROGRAMDATA '), 'cp x ' + kb('Library/Application\\ '), kb('cd /etc; ') + 'cp a opencode/x',
@@ -2129,4 +2189,74 @@ test('a long run of delete words and switches is judged in time', () => {
     shell(c, 'builder');
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
   }
+});
+
+// #5106: a copier or linker named by its full path, with no destination, writes to the folder the shell stands in
+test('#5106: a full-path copier with no destination in ProgramData is refused, and ordinary ones pass', () => {
+  const refused: [string, string?][] = [
+    ['cd C:/ProgramData && /bin/ln x'], ['cd C:/ProgramData && /usr/bin/cp x'], ['/bin/ln x', 'C:/ProgramData'], ['/usr/bin/cp x', 'C:/ProgramData'],
+    ['C:/Windows/System32/xcopy.exe x', 'C:/ProgramData'], ['/bin/mv x', 'C:/ProgramData'], ['cd C:/ProgramData; C:/Windows/System32/xcopy.exe x'],
+  ];
+  const allowed: [string, string?][] = [
+    ['/usr/bin/cp x', '/tmp'], ['/usr/bin/cp x'], ['C:/Windows/System32/xcopy.exe x', 'C:/tmp'], ['cd /tmp && /bin/cp x'], ['/usr/bin/cp x y', 'C:/tmp'],
+  ];
+  const run = ([command, cwd]: [string, string?]) => evaluate({ tool: 'shell', command, role: 'builder', cwd });
+  assert.deepEqual(refused.filter((r) => run(r).allow).map((r) => `must refuse: ${r}`), []);
+  assert.deepEqual(allowed.filter((r) => !run(r).allow).map((r) => `must allow: ${r}`), []);
+});
+
+// #5106 review: a second cd from the home folder, a cd - that is no cd home, and a parent of the machine-wide folder as the cwd
+test('#5106: cd into a relative agent folder from home, cd -, and a parent folder as the cwd', () => {
+  const run = (command: string, cwd?: string) => evaluate({ tool: 'shell', command, role: 'builder', cwd });
+  const refused: [string, string?][] = [
+    ['cd ~ && cd .gemini && echo x > settings.json'], ['cd .gemini && echo x > settings.json', '/home/u'], ['Set-Location .gemini; Set-Content settings.json x', 'C:/Users/u'],
+    ['cd ~ && cd .agents && echo x > hooks.json'], ['cp -r x/opencode .', '/etc'], ['mv x/opencode .', '/etc'], ['cp -r x/opencode .', '/Library/Application Support'],
+  ];
+  const allowed: [string, string?][] = [['cd /tmp && cd - && echo x > .gemini/styleguide.md'], ['cd ~ && cd docs && echo x > a.md'], ['cp -r x/y .', '/etc']];
+  assert.deepEqual(refused.filter((r) => run(...r).allow).map((r) => `must refuse: ${r}`), []);
+  assert.deepEqual(allowed.filter((r) => !run(...r).allow).map((r) => `must allow: ${r}`), []);
+});
+
+// #5106 third review: cd - goes back to the previous folder, pushd and popd keep a stack of them
+test('#5106: cd - and popd return to the previous folder, home or not', () => {
+  const run = (command: string, cwd?: string) => evaluate({ tool: 'shell', command, role: 'builder', cwd });
+  const refused: [string, string?][] = [
+    ['cd ~ && cd /tmp && cd - && echo x > .gemini/settings.json'], ['cd /tmp && cd - && echo x > .gemini/settings.json', '/home/u'],
+    ['cd C:/tmp; cd -; Set-Content .gemini/settings.json x', 'C:/Users/u'], ['pushd ~ && pushd /tmp && popd && echo x > .agents/hooks.json'],
+    ['cd ~ && pushd /tmp && popd && echo x > .gemini/settings.json'],
+    // a subshell and a pipe stage move a shell of their own; cd -P - is cd -; what the reading cannot follow counts as home
+    ['cd ~; (cd /tmp); echo x > .gemini/settings.json'], ['cd ~; (cd /tmp && cd -); cd /tmp; cd -; echo x > .gemini/settings.json'], ['cd ~; cd /tmp | cat; echo x > .gemini/settings.json'],
+    ['cd ~; cd /tmp; cd -P -; echo x > .gemini/settings.json'], ['cd ~; cd /tmp; cd -L - && echo x > .gemini/settings.json'],
+    ['cd ~; popd; echo x > .gemini/settings.json'], ['cd ~; dirs -c; popd; echo x > .gemini/settings.json'], ['cd ~; pushd; echo x > .gemini/settings.json'],
+    ['cd ~; pushd /tmp; pushd +1; echo x > .gemini/settings.json'], ['cd ~; export OLDPWD=~; cd /tmp; cd -; echo x > .gemini/settings.json'],
+    ['cd /tmp; (cd ~; cd -); echo x > .gemini/settings.json', '/home/u'],
+    // a background job and |& are a subshell; the end of ( ) is found as the shell reads it (an escaped ), a comment); ~- and ~+ and $PWD are not a place
+    ['cd /tmp & echo x > .gemini/settings.json', '/home/u'], ['echo |& cd /tmp; echo x > .gemini/settings.json', '/home/u'], ['(echo \\); cd /tmp); echo x > .gemini/settings.json', '/home/u'],
+    ['(true # )\ncd /tmp); echo x > .gemini/settings.json', '/home/u'], ['cd ~; cd ~-; echo x > .gemini/settings.json'], ['cd ~; cd ~+; echo x > .gemini/settings.json'],
+    ['cd ~; cd $PWD; echo x > .gemini/settings.json'], ['cd ~; cd .; echo x > .gemini/settings.json'], ['cd ~; case x in x) cd /tmp;; esac; echo x > .gemini/settings.json'], ['Push-Location C:/tmp; Pop-Location; Set-Content .gemini/settings.json x', 'C:/Users/u'],
+  ];
+  const allowed: [string, string?][] = [
+    ['cd /tmp && cd - && echo x > .gemini/styleguide.md'],
+    ['cd /tmp; ls | wc -l; echo x > .gemini/styleguide.md'],
+  ];
+  assert.deepEqual(refused.filter((r) => run(...r).allow).map((r) => `must refuse: ${r}`), []);
+  assert.deepEqual(allowed.filter((r) => !run(...r).allow).map((r) => `must allow: ${r}`), []);
+});
+
+// #5106 round four: once at home, the folder leaves it only through cd X && ..., and only for that chain; any other cd away
+// (a pipe or job the old lookback could not see, a body, a guard, a failing cd) leaves it unknown, and unknown is home
+test('#5106: the folder leaves home only through cd X && ..., any other cd away is unknown (judged as home)', () => {
+  const W = 'echo x > .gemini/styleguide.md'; // fenced in the home folder only (#5171 leaves a repo's own free)
+  const run = (command: string, shell?: string) => evaluate({ tool: 'shell', command, role: 'builder', shell, cwd: '/home/u' });
+  const refused = [
+    `echo x |${'\n'.repeat(9)}cd /tmp\n${W}`, `echo x | # c\ncd /tmp\n${W}`, `echo x | \\\ncd /tmp\n${W}`, `{\ncd /tmp\n} | cat\n${W}`, `{\ncd /tmp\n} &\nwait\n${W}`,
+    `if true; then\ncd /tmp\nfi | cat\n${W}`, `while true; do\ncd /tmp\nbreak\ndone | cat\n${W}`,
+    `cd ~; cd /nonexistent; ${W}`, `cd ~; false && cd /tmp; ${W}`, `cd ~; true || cd /tmp; ${W}`, `cd ~; CD /tmp; ${W}`, `cd ~; cd /x; ${W}`, `cd ~\ncd /x\n${W}`,
+    `cd ~ && cd /x && echo y; ${W}`, `cd ~ && { cd /x; }; ${W}`, `cd ~; cd /x && true; ${W}`, `Set-Location ~; Set-Location /x; Set-Content .gemini/styleguide.md x`,
+  ];
+  for (const command of refused) for (const shell of [undefined, 'bash', 'powershell']) {
+    assert.equal(run(command, shell).allow, false, `must refuse: ${JSON.stringify(command)} (${shell})`);
+  }
+  const allowed = [`cd /tmp && ${W}`, `cd /tmp; ${W.replace('.gemini', 'docs')}`, `cd ~ && cd /x && echo y; echo z`, `cd /x && cd ~ && echo ok`];
+  for (const command of allowed) assert.equal(run(command).allow, true, `must allow: ${JSON.stringify(command)}`);
 });
