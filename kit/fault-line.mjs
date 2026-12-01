@@ -37,9 +37,40 @@ export function faultsOn(env = process.env) {
   return !env.NODE_TEST_CONTEXT && !/\/claude_board_test\w*(?:\?|$)/.test(env.CB_DATABASE_URL ?? '');
 }
 
+// #5260: the words are read tolerantly (the file merges by union, .gitattributes, which can leave a comma missing or doubled).
+// The file as a JSON array when it is one. Otherwise (a union merge can leave a comma missing or doubled at the end of the
+// list) line by line: a line trimmed of one trailing comma and given to JSON.parse alone; one that parses to a string is a
+// word, any other line is skipped. A line is never split or rescanned, so there is no restart in the middle of a line (an
+// escaped quote cannot open a word) and the work is linear. An entry that is not letters alone is no word.
+const isWord = (w) => typeof w === 'string' && /^[A-Za-z]{2,}$/.test(w);
+export const parseWords = (text) => {
+  const src = String(text);
+  try {
+    const all = JSON.parse(src);
+    if (Array.isArray(all)) return all.filter(isWord);
+  } catch {}
+  const out = [];
+  for (const line of src.split('\n')) {
+    let w;
+    try { w = JSON.parse(line.trim().replace(/,$/, '')); } catch { continue; }
+    if (isWord(w)) out.push(w);
+  }
+  return out;
+};
 let WORDS = null;
 function words() {
-  if (!WORDS) WORDS = new Set(JSON.parse(readFileSync(join(ROOT, 'kit', 'fault-words.json'), 'utf8')));
+  if (!WORDS) {
+    let list = [], why = '';
+    // (CB_FAULT_WORDS_FILE: only the tests set it, to read a damaged file)
+    try { list = parseWords(readFileSync(process.env.CB_FAULT_WORDS_FILE || join(ROOT, 'kit', 'fault-words.json'), 'utf8')); } catch (e) { why = String(e?.code ?? 'unreadable'); }
+    if (!list.length) {
+      // #5260: an unreadable or empty vocabulary used to throw here, and writeFault swallowed it: every fault line was lost
+      // without a word. Now each message is masked whole (no word is known, so none can leak), the line is still written,
+      // and this says so once. The command goes on.
+      try { process.stderr.write(`cb: kit/fault-words.json holds no words (${why || 'empty'}): fault lines keep only the masked shape of a message; regenerate it with node kit/fault-line.mjs --words` + String.fromCharCode(10)); } catch {}
+    }
+    WORDS = new Set(list);
+  }
   return WORDS;
 }
 
@@ -272,7 +303,7 @@ export const wordsText = (list) => '[\n' + list.map((w) => JSON.stringify(w)).jo
 export function wordsDrift(root = ROOT) {
   const now = new Set(buildWords(root));
   let file = [];
-  try { file = JSON.parse(readFileSync(join(root, 'kit', 'fault-words.json'), 'utf8')); } catch {}
+  try { file = parseWords(readFileSync(join(root, 'kit', 'fault-words.json'), 'utf8')); } catch {}
   const have = new Set(file);
   return { missing: [...now].filter((w) => !have.has(w)), extra: file.filter((w) => !now.has(w)) };
 }
