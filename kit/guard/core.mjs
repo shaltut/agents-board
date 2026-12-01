@@ -1144,6 +1144,9 @@ function gitHides(w, i, j, role, text) {
     const reading = args.some((x) => CONFIG_READ.test(x)) || /^(?:get|list|unset)$/.test(pos[0] ?? '');
   }
   if (sub === 'send-pack' || sub === 'http-push') return `git ${sub} pushes past the branch rules: push with git push, ${NAME_IT}`;
+  // #4847: git's own subcommands are case-sensitive, but an external git-<name> program runs by any case on a case-insensitive file
+  // system (Windows, the Mac's default): git HTTP-PUSH runs git-http-push.exe
+  if (sub.toLowerCase() === 'http-push') return `git ${sub} pushes past the branch rules: push with git push, ${NAME_IT}`;
   // #4661 S1: a subcommand the shell fills in can be push (S=push; git $S origin $B), for every role
   if ((isFilled(sub) || /[$`%]/.test(sub)) && isCommandWord(w, i)) return `git ${sub}: a subcommand the shell fills in can push past the branch rules: name the subcommand`;
   if (!READ_ONLY_ROLES.includes(role)) return null;
