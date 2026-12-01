@@ -1557,8 +1557,38 @@ const STACK_N = /^[+-]\d{1,4}$/;
 // a quoted string with a blank in it is a sentence or a script, never a file name the walk follows: it is left out
 // a lone trailing backslash (a continuation) off the end, scanned from the end: a regex for it reads a long run of blanks from every start
 const dropTrailingBackslash = (t) => { let e = t.length; while (e > 0 && (t[e - 1] === ' ' || t[e - 1] === '\t')) e--; if (e > 0 && t[e - 1] === '\\') { while (e > 0 && t[e - 1] === '\\') e--; while (e > 0 && (t[e - 1] === ' ' || t[e - 1] === '\t')) e--; return t.slice(0, e); } return t; };
-const blankSentences = (seg) => seg.replace(/"[^"\n]*\s[^"\n]*"|'[^'\n]*\s[^'\n]*'/g, ' ');
-const INLINE_SCRIPT = /^[\s({]*(?:[A-Za-z_]\w*=\S*\s+)*(?:node|nodejs|python3?|py|ruby|perl|deno|bun|php|pwsh|powershell)(?:\.exe)?\s+(?:-\S+\s+)*-(?:e|c|command|eval|r)(?![\w-])/i;
+const SENTENCE = /"(?:[^"\\\n]|\\.)*"|'[^'\n]*'/g;
+const blankSentences = (seg) => seg.replace(SENTENCE, (q) => (/\s/.test(q) && !/\$\(|\x60|\$\{/.test(q) ? ' ' : q));
+// In a fenced folder a shell or an interpreter is judged by its command word, after wrappers (env, sudo, timeout 5, nice, xargs, assignments),
+// not by a list of flags: it refuses unless it runs a named script file and is fed nothing (no heredoc, here-string or pipe into it).
+// awk needs -f file (its first word is program text). Linear: the words of one segment
+const INTERPRETERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'ash', 'pwsh', 'powershell', 'cmd', 'node', 'nodejs', 'bun', 'deno', 'python', 'python2', 'python3', 'py', 'perl', 'ruby', 'php', 'lua', 'luajit', 'rscript', 'osascript', 'awk', 'gawk', 'mawk', 'nawk', 'tclsh', 'wish', 'groovy', 'julia', 'sbcl', 'ts-node', 'tsx']);
+const SCRIPT_WRAPPERS = new Set(['env', 'sudo', 'doas', 'nohup', 'time', 'command', 'exec', 'builtin', 'nice', 'ionice', 'stdbuf', 'timeout', 'gtimeout', 'xargs', 'setsid']);
+const SCRIPT_FILE_WORD = /^[\w./\\:~$-]+\.(?:[cm]?js|ts|py|pyw|rb|pl|pm|php|lua|sh|bash|zsh|ps1|psm1|bat|cmd|r|awk|tcl|groovy|jl)$/i;
+const INLINE_FLAG = /^(?:-[A-Za-z]*[ecpr]|--eval|--print|-enc|-encodedcommand|-command|-c|\/[ckr]|-i|-)$/i;
+function interpreterRunsInline(seg, before) {
+  const words = seg.match(GIT_TOKEN) ?? [];
+  let i = 0;
+  while (i < words.length && i < 40) {
+    const w = words[i], n = cmdName(w);
+    if (/^[({]$/.test(w) || /^[A-Za-z_]\w*=/.test(w) || SCRIPT_WRAPPERS.has(n) || (i > 0 && (w.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(w) || w === '{}') && SCRIPT_WRAPPERS.has(cmdName(words[i - 1])))) i++;
+    else break;
+  }
+  const head = cmdName(words[i] ?? '').replace(/\d+(?:\.\d+)*$/, (d) => (/^python|^py$|^ruby|^perl|^php|^lua/i.test(cmdName(words[i] ?? '')) ? d : d));
+  if (!INTERPRETERS.has(head) && !INTERPRETERS.has(head.replace(/[\d.]+$/, ''))) return false;
+  // fed: a heredoc or here-string in the segment, or a pipe into it
+  if (/<<</.test(seg) || /(?<!<)<<(?!<)/.test(seg) || /\|&?[ \t]*$/.test(before.replace(/[ \t]+$/, ''))) return true;
+  const args = words.slice(i + 1).map((a) => a.replace(/^["']|["']$/g, ''));
+  const awk = /awk$/.test(head);
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (awk) { if (a === '-f' && SCRIPT_FILE_WORD.test(args[k + 1] ?? '')) return false; if (/^-f.+/.test(a) && SCRIPT_FILE_WORD.test(a.slice(2))) return false; continue; }
+    if (INLINE_FLAG.test(a)) return true;
+    if (a.startsWith('-')) continue; // another option (-NoProfile, -u, --no-warnings)
+    return !SCRIPT_FILE_WORD.test(a); // the first word that is no option: a script file is fine, anything else is code or a name the walk cannot read
+  }
+  return true; // no script named: the interpreter reads what it is given
+}
 // the segments of a text, cut at ; & | and a line end that are outside quotes (node -e "a;b(x=>y)" is one). A quote that never
 // closes (an apostrophe in text) cannot be told from one that holds the rest, so the plain cut is used: more segments, which fails
 // closed. One pass
@@ -1658,8 +1688,10 @@ function cwdWrites(text, hit, inside = () => false) {
       // An inline script (node -e, python -c, pwsh -c) run from a fenced folder is refused: what it writes is code the walk does not
       // follow. From any other folder its string is code for the other rules, and its other words are read as any command's
       // (strict: a list of write words in arbitrary code is beaten by building the name, so any inline script refuses here)
-      if (INLINE_SCRIPT.test(seg) && inside(cwd)) return true;
-      if (writtenWords(dropTrailingBackslash(blankSentences(seg))).some((w) => hit(cwd, w)) && !reads(index)) return true;
+      const fenced = inside(cwd);
+      if (fenced && interpreterRunsInline(seg, text.slice(Math.max(0, index - 4), index))) return true;
+      // (outside a fenced folder a quoted sentence is no file name; inside one no string is left out)
+      if (writtenWords(dropTrailingBackslash(fenced ? seg : blankSentences(seg))).some((w) => hit(cwd, w)) && !reads(index)) return true;
     }
     closeParens();
   }

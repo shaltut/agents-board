@@ -240,3 +240,25 @@ test('the same reads done the ordinary ways stay allowed (the accepted cost of t
     'cd ~/.claude && cat settings.json', 'cd ~/.claude && jq .hooks settings.json'];
   for (const c of ok) assert.equal(run('builder', c).allow, true, c);
 });
+
+// PR 342 round seven: the command word decides in a fenced folder; no string is left out there; an escaped quote is honored elsewhere
+test('in a fenced folder a shell or an interpreter refuses unless it runs a named script file fed nothing', () => {
+  refused([
+    'cd .git && node --eval "1"', 'cd .git && node -p "1"', "cd .git && node - <<'EOF'\n1\nEOF", "cd .git && python3 - <<'EOF'\nprint(1)\nEOF", 'cd .git && pwsh -enc AAAA', 'cd .git && pwsh -NoProfile -Command "1"',
+    "cd .git && awk 'BEGIN{print > \"hooks/pre-commit\"}'", 'cd .git && gawk "BEGIN{print 1}"', "cd .git && bash -c 'cp ../x hooks/pre-commit'", 'cd .git && sh -c "echo hi"', 'cd .claude && cmd /c "dir"', 'cd .git && ruby -e "1"',
+    'cd .git && php -r "1"', 'cd .git && perl -E "say 1"', "cd .git && lua -e 'print(1)'", 'cd .git && Rscript -e "1"', "cd .git && osascript -e 'beep'", 'cd .git && env X=1 node -e "1"', 'cd .git && timeout 5 python3 -c "1"',
+    'cd .git && echo x | node build.js', 'cd .git && node build.js <<< x', 'cd .git && python3 run.py <<EOF\nx\nEOF', 'cd .git && node', 'cd .git && python3', 'cd .git && bash', 'cd .claude && zsh -s',
+    'cd .git && cp ../x "$(echo hooks/pre-commit)"', "cd .git && cp ../x hooks/pre-commit 'a b'", 'cd .git && awk "BEGIN{system(\"cp ../x hooks/pre-commit\")}"',
+  ]);
+  const ok = ['cd .git && node build.js', 'cd .claude && python3 tools/check.py arg', 'cd .git && bash scripts/run.sh', 'cd .git && awk -f prog.awk config', 'cd .git && env X=1 node build.js', 'cd .git && pwsh ./run.ps1',
+    'cd src && node -e "1"', 'cd src && python3 - <<EOF\nprint(1)\nEOF', 'cd src && bash -c "ls"', 'cd src && awk "BEGIN{print 1}"'];
+  for (const c of ok) assert.equal(run('builder', c).allow, true, c);
+});
+
+test('outside a fenced folder a quoted sentence with an escaped quote is no write target', () => {
+  const ok = [
+    "cd /tmp/x && node -e \"const a = \\\"['/etc/', 'opencode']\\\"; console.log(a)\"", "cd /tmp/x && echo \"say \\\"hooks/pre-commit\\\" to him\" > notes.txt", "cd /tmp/x && sed -e 's#a#hooks/pre-commit and config#' in.txt > out.txt",
+  ];
+  for (const role of ROLES) for (const c of ok) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
+  refused(['cd .git && echo "a b" > hooks/pre-commit', 'cd /tmp/x && cp ../x "$(echo ../.git/hooks/pre-commit)"']);
+});
