@@ -7452,6 +7452,9 @@ const PS_COMPARED = String.raw`(?:[ \t]+-(?:eq|ne|like|notlike|match|notmatch|gt
 // the item that leads needs a property: where a shell fills in $_ before PowerShell reads it, a bare one is a program
 const PS_BODY = String.raw`[ \t]*(?=\$(?:_|PSItem)\.)${PS_MEMBER}${PS_COMPARED}(?:[ \t]+-(?:and|or)(?:[ \t]+-not)?[ \t]+${PS_VALUE}${PS_COMPARED})*[ \t]*`;
 const PS_FILTER_EXPR = new RegExp(`^${PS_BODY}$`, 'i');
+// #5010: known to be PowerShell (no shell fills $_ in first), a bare item that a comparison follows leads too: { $_ -match 'x' }
+const PS_BODY_PS = PS_BODY.replace(String.raw`(?=\$(?:_|PSItem)\.)`, () => String.raw`(?=\$(?:_|PSItem)(?:\.|[ \t]+-(?:eq|ne|like|notlike|match|notmatch|gt|lt|ge|le|contains|in)[ \t]))`);
+const PS_FILTER_EXPR_PS = new RegExp(`^${PS_BODY_PS}$`, 'i');
 // plain characters (no # < > $ @ & ( ) { } or backtick), strings with nothing to fill in or escape, and filter blocks. Each
 // string or block starts with a character that is not plain, so the repeat reads the text one way only: linear
 const PS_PLAIN = String.raw`[\w \t\r\n.:,/\\|;?%*=+\[\]-]*`;
@@ -7461,13 +7464,75 @@ const PS_PLAIN_COMMAND = new RegExp(String.raw`^${PS_PLAIN}(?:(?:${PS_STRING}|\{
 // refused anywhere: a curly quote (PowerShell pairs it with a plain one), two quotes side by side ('' is one quote inside a
 // string to PowerShell and nothing to bash), \ before a quote (an escape to bash only) and --% (PowerShell takes what
 // follows as it stands)
-const plainFilters = (t) => !PS_QUOTE.test(t) && !/[\x22\x27]{2}|\\[\x22\x27]|--%/.test(t) && PS_PLAIN_COMMAND.test(t);
+const PS_PLAIN_COMMAND_PS = new RegExp(String.raw`^${PS_PLAIN}(?:(?:${PS_STRING}|\{${PS_BODY_PS}\})${PS_PLAIN})*$`, 'i');
+const plainFilters = (t, ps = false) => !PS_QUOTE.test(t) && !/[\x22\x27]{2}|\\[\x22\x27]|--%/.test(t) && (ps ? PS_PLAIN_COMMAND_PS : PS_PLAIN_COMMAND).test(t);
+
+// #5010: in PowerShell a $variable is a value wherever no call operator (& or .) or runner names it: the target of an
+// assignment ($f = ...), the input of a pipeline ($log | Select-String x), an argument inside a bracket or a method call
+// ([IO.File]::ReadAllText($f), Get-Content ($f)). Only the statement start (bare $x, $x args) and what & . and the
+// runners below call through a variable stay refused. Cheap tests only, each over one word.
+const PS_VARWORD = /^\$(?:(?:script|local|private|global):)?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*,?$|^\$\{[^}\s$`]+\},?$/;
+const PS_BAD_MEMBER = /\.(?:invoke|invokereturnasis|invokewithcontext|getnewclosure)$/i;
+// a target that only holds a value: no $env: (it changes what runs, see psEnvSet), no member or index, and none of the
+// variables PowerShell itself reads (default parameter values, the profile, preferences, ...)
+const PS_TARGET = /^\$(?:(?:script|local|private|global):)?(?!(?:psdefaultparametervalues|executioncontext|profile|home|host|pshome|pwd|pid|input|args|null|true|false|error|psscriptroot|pscommandpath|myinvocation|shellid|psmodulepath|psversiontable|psboundparameters|psitem|this|foreach|switch|matches|lastexitcode|stacktrace|event|sender|eventargs|eventsubscriber|consolefilename|maximumhistorycount|ofs|nestedpromptlevel|pssessionoption|psemailserver|psculture|psuiculture|pscmdletbinding)$|\w*preference$)[A-Za-z_]\w*$/i;
+// what a PowerShell statement runs by name or through a string: a variable among its words keeps it refused (iex ($x) too)
+const PS_RUNNERS = new Set(['iex', 'invoke-expression', 'start-process', 'saps', 'start', 'invoke-command', 'icm', 'invoke-item', 'ii']);
+// the parameters that name what a runner runs (-FilePath:$x too), and the options that take a word that is not the program
+const PS_PROGRAM_PARAM = /^-(?:filepath|command|scriptblock|path|literalpath|file)(?::([^]*))?$/i;
+const PS_OTHER_VALUE = /^-(?:argumentlist|workingdirectory|redirectstandard(?:output|error|input)|verb|windowstyle|credential|environment|computername|session|args|inputobject)$/i;
+// a word the shell fills in or splats: $x, ($x), "$x/y", @x. A single-quoted word is literal
+const filledProgram = (raw) => !!raw && raw[0] !== "'" && (raw[0] === '@' || raw.includes('$'));
+// what a runner is given to run: -FilePath/-Command/... (also with a colon), else its first positional word. The words of
+// another option (-ArgumentList x) and a switch are not it: Start-Process explorer.exe "$HOME/x" runs explorer.exe
+function runnerProgram(raw) {
+  for (let i = 0; i < raw.length; i++) {
+    const a = raw[i], m = PS_PROGRAM_PARAM.exec(a);
+    if (m) return m[1] ? m[1] : raw[i + 1];
+    if (a[0] === '-' && a.length > 1 && !/^-\d/.test(a)) { if (PS_OTHER_VALUE.test(a)) i++; continue; }
+    return a;
+  }
+  return undefined;
+}
+// a call operator that takes a bracket or a splat (& (gcm $x), . ($x), & @x): what runs is worked out from a value
+const PS_CALL_BRACKET = /(?:^|[;|{(=])[ \t]*[&.][ \t]*[(@]/;
+// the commands a bracket may hold a variable for without making it code: readers and joiners of paths, string methods and
+// the .NET types that only handle files, paths, strings and numbers. Any other command ahead of a variable in a bracket
+// (ForEach-Object ([scriptblock]::Create($x)), Set-Alias g ($x), .AddScript($x), .Invoke) is refused
+const PS_SAFE_CMDS = new Set(['get-content', 'gc', 'cat', 'type', 'test-path', 'join-path', 'split-path', 'resolve-path', 'select-string', 'sls',
+  'get-item', 'gi', 'get-childitem', 'gci', 'ls', 'dir', 'get-filehash', 'write-output', 'echo', 'write-host', 'out-file', 'set-content', 'add-content',
+  'measure-object', 'get-date', 'convert-path', 'select-object', 'sort-object', 'write-error', 'write-warning', 'copy-item', 'cp', 'copy', 'move-item',
+  'mv', 'move', 'remove-item', 'rm', 'del', 'get-location', 'set-location', 'cd']);
+const PS_ALIAS_RUNS = new Set(['sal', 'nal', 'si', 'set', 'sv', 'nv', 'sp', 'ni', 'ipmo', 'ndr', 'sajb', 'spps', 'oh', 'cvpa', 'gcm', 'foreach', 'where', 'sc']);
+const PS_SAFE_TYPE = /^\[(?:system\.)?(?:io\.(?:file|path|directory)|string|math|regex|convert|datetime|guid|environment)\]::\w+$/i;
+const PS_SAFE_METHOD = /^(?:\$[\w:]+)?\.(?:replace|trim|trimstart|trimend|split|substring|contains|startswith|endswith|indexof|lastindexof|tolower|toupper|tostring|padleft|padright|insert|remove|equals|join|format|add|containskey|gettype|getfullpath|normalize)$/i;
+function psSafeHead(raw) {
+  const w = raw.replace(/,$/, '');
+  if (w[0] === '[') return PS_SAFE_TYPE.test(w);
+  if (w[0] === '$' || w[0] === '.') return PS_VARWORD.test(w) ? !PS_BAD_MEMBER.test(w) : PS_SAFE_METHOD.test(w);
+  if (w[0] === '"' || w[0] === "'" || /^[\d-]/.test(w)) return true;
+  const name = cmdName(w);
+  if (PS_RUNNERS.has(name) || RUNS_INPUT.has(name) || PYTHON.test(name) || PS_ALIAS_RUNS.has(name)) return false;
+  if (name.includes('-')) return PS_SAFE_CMDS.has(name);
+  return !name.includes('::') && !name.includes('.');
+}
+// the words of an assignment ($x = ..., $x=..., $x += ...) split into what runs after the target, or null
+function psAssignment(w, i) { // w: the raw words, quotes kept
+  const first = w[i];
+  if (first === undefined || first[0] !== '$') return null;
+  const m = /^(\$[^\s=]*?)[-+*/%]?=([^]*)$/.exec(first);
+  let target, rest;
+  if (m) { target = m[1]; rest = m[2] === '' ? w.slice(i + 1) : [m[2], ...w.slice(i + 1)]; }
+  else if (/^[-+*/%]?=$/.test(w[i + 1] ?? '')) { target = first; rest = w.slice(i + 2); }
+  else return null;
+  return PS_TARGET.test(target) ? { rest } : null;
+}
 
 function sessionIn(cmd, fed, depth, vars = new Map()) {
   if (depth > SESSION_DEPTH) return 'a command nested deeper than the guard reads';
   // #4865: only a command typed directly is spared. How a handed-on string reads (pwsh -c, cmd /c, ssh, eval, $( )) hangs
   // on the quoting of the shell around it, so every such string is judged as before
-  const typed = depth === 0 && plainFilters(cmd);
+  const typed = depth === 0 && plainFilters(cmd, vars.powershell);
   // B2: a stdin copy (<&0, exec 3<&0; <&3, < /dev/stdin) goes before the split (its & would cut the segment): removing it
   // only takes a feed away, never adds one
   // #4658: find's {} is a word of its own, not a brace that ends the command (-exec bash {} runs each file as a script)
@@ -7492,6 +7557,8 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
     else if (w0 === 'done' && stack.length) { const j = stack.pop(); loopFed[j] = redir[k] || piped[j]; }
   }
   const powershell = depth === 0 && vars.powershell, opened = powershell ? text.search(OPENER) : -1;
+  // #5010: what the PowerShell value rules work out once per segment, so a long command is read once
+  const psm = powershell ? { later: new Int8Array(n).fill(-1), call: new Int8Array(n).fill(-1), blank: undefined } : null;
   const loops = [];
   let feeding = 0, pass = null;
   for (let k = 0; k < n; k++) {
@@ -7515,17 +7582,37 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
       if (powershell && p.w[at.i] === '.' && args[0]?.startsWith('$')) return `a command named by a variable (. ${args[0].slice(0, 40)}), which the guard cannot read: name the program`;
       // (once a segment: ${ } is a variable's name and @{ } a hashtable, so neither opens a block)
       if (at.i === 0 && typed && p === pieces[k][0] && k > 0 && text.slice(segs[k - 1].end, segs[k].start) === '{'
-        && PS_FILTER_HEAD.test(segs[k - 1].s) && text[segs[k].end] === '}' && PS_FILTER_EXPR.test(segs[k].s)
+        && PS_FILTER_HEAD.test(segs[k - 1].s) && text[segs[k].end] === '}' && (powershell ? PS_FILTER_EXPR_PS : PS_FILTER_EXPR).test(segs[k].s)
         && !(k + 1 < n && text.slice(segs[k].end, segs[k + 1].start) === '}' && segs[k + 1].s.trim())) continue;
-      if (/[$`]/.test(p.w[at.i])) {
+      let word = p.w[at.i], asArgs;
+      if (powershell && !PS_QUOTE.test(text)) {
+        // #5010: an assignment runs only its right-hand side, and a variable used as a value is no program
+        const as = psAssignment(p.raw, at.i);
+        if (as) {
+          const raw0 = as.rest[0];
+          // nothing after it, or one value (a variable, a quoted string, a number) with only operators and more values
+          // after it ($p = "$HOME/x", $n = $a + 1): a value. $x = $y = python is not: the second = runs python. A $( )
+          // inside a string is judged as its own command (p.inner)
+          const isValue = (x) => (PS_VARWORD.test(x) && !PS_BAD_MEMBER.test(x)) || /^["']|^\d+(?:\.\d+)?$/.test(x);
+          const isOp = (x) => /^(?:[-+*/%]|-(?:f|join|split|replace|creplace|and|or|xor|band|bor|shl|shr|as|is))$/i.test(x);
+          if (raw0 === undefined || (isValue(raw0) && as.rest.slice(1).every((x) => isValue(x) || isOp(x)))) continue;
+          word = unquote(raw0); name = cmdName(raw0); asArgs = as.rest.slice(1); args = dropRedirects(as.rest.slice(1).map(unquote));
+        } else if (PS_VARWORD.test(word) && psValueUse(p, at.i, pieces, k, segs, text, joined, n, psm)) continue;
+        // iex $x, Start-Process $x, ii $x, & (gcm $x), iex @x: what runs is the variable's value, which the guard cannot read.
+        // Only the program is judged: Start-Process explorer.exe "$HOME/x" runs explorer.exe
+        const program = PS_RUNNERS.has(name) ? runnerProgram(dropRedirects(asArgs ?? p.raw.slice(at.i + 1))) : undefined;
+        if (filledProgram(program)) return `a command named by a variable (${program.slice(0, 40)}), which the guard cannot read: name the program`;
+        if (psCallBracket(psm, k, segs, text)) return 'a command named by a variable (a call operator on a bracket that holds one), which the guard cannot read: name the program';
+      }
+      if (/[$`]/.test(word)) {
         // B1: $X read through a literal assignment in the command; any other variable or expansion is unreadable
-        const v = VAR_WORD.exec(p.w[at.i]), val = v && vars.get(v[1] ?? v[2]);
-        if (val === undefined || val === null) return `a command named by a variable (${p.w[at.i].slice(0, 40)}), which the guard cannot read: name the program`;
+        const v = VAR_WORD.exec(word), val = v && vars.get(v[1] ?? v[2]);
+        if (val === undefined || val === null) return `a command named by a variable (${word.slice(0, 40)}), which the guard cannot read: name the program`;
         const words = val.trim().split(/[ \t]+/).filter(Boolean);
         if (!words.length) continue;
         name = cmdName(words[0]);
         args = [...words.slice(1), ...args];
-        if (/[$`]/.test(words[0])) return `a command named by a variable (${p.w[at.i].slice(0, 40)}), which the guard cannot read: name the program`;
+        if (/[$`]/.test(words[0])) return `a command named by a variable (${word.slice(0, 40)}), which the guard cannot read: name the program`;
       }
       if (pass && (RUNS_INPUT.has(name) || PYTHON.test(name))) return `${pass} | ${name}`;
       if (!here && !joined[k] && PASS_THROUGH.has(name) && passReads(name, args)) pass = name;
@@ -7536,15 +7623,72 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
   return null;
 }
 
+// #5010: is this $variable word (the piece's command word) used as a value? As a pipeline's whole first stage (the next
+// segment follows a |), or as a bracketed argument ($f), ($f, 'x') that no & call operator, . or runner/interpreter takes
+// a pipe, or a pipe and the call operator, between two segments
+const PS_PIPE_GAP = /^[ \t\r\n]*\|[ \t]*(?:&[ \t]*)?$/;
+const psRunnerWord = (x) => { const c = cmdName(x); return PS_RUNNERS.has(c) || RUNS_INPUT.has(c) || PYTHON.test(c) || x === '&' || x === '.'; };
+// does a later stage of the pipeline that segment k is in run what it is given? The call operator after a pipe counts,
+// whatever it names ($x | & 'iex', & (gcm iex), & ('i'+'ex')). Once per segment: walks forward to a known one, then back
+function psLater(m, pieces, segs, text, joined, n, k) {
+  // (after a pipe the call operator splits the text: a blank segment, then & before the name)
+  const linked = (j) => j < n && (joined[j] || PS_PIPE_GAP.test(text.slice(segs[j - 1].end, segs[j].start))
+    || (j - 1 > k && !segs[j - 1].s.trim() && /^[ \t]*&[ \t]*$/.test(text.slice(segs[j - 1].end, segs[j].start))));
+  const runs = (j) => /&/.test(text.slice(segs[j - 1].end, segs[j].start)) || pieces[j].some((pc) => pc.w.some(psRunnerWord));
+  const path = [];
+  let j = k;
+  while (m.later[j] < 0 && linked(j + 1)) { path.push(j); j++; }
+  if (m.later[j] < 0) m.later[j] = 0;
+  let r = m.later[j];
+  while (path.length) { const q = path.pop(); r = r || runs(q + 1) ? 1 : 0; m.later[q] = r; }
+  return m.later[k] === 1;
+}
+// a call operator or a dot on a bracket or a splat, with a variable in the segment: read with quoted text blanked, so a
+// message that holds the shape (cb log 1 "x; & (y) $HOME") is not one
+function psCallBracket(m, k, segs, text) {
+  if (m.call[k] < 0) {
+    m.blank ??= replaceQuoted(text, (q) => (q[0] === '{' ? q : ' '.repeat(q.length)));
+    m.call[k] = PS_CALL_BRACKET.test(m.blank.slice(k ? segs[k - 1].start : 0, segs[k].end)) && /[$@]/.test(m.blank.slice(segs[k].start, segs[k].end)) ? 1 : 0;
+  }
+  return m.call[k] === 1;
+}
+function psValueUse(p, i, pieces, k, segs, text, joined, n, m) {
+  // behind a call operator ($a = & $x is judged on its own): a few characters back, and more blanks than that fail closed
+  const tail = text.slice(Math.max(0, segs[k].start - 64), segs[k].start);
+  if (/&[ \t\r\n]*$/.test(tail) || (tail.length === 64 && !tail.trim())) return false;
+  if (p === pieces[k][0]) {
+    if (!(pieces[k].length === 1 && p.w.length === i + 1 && !p.w[i].endsWith(',') && !joined[k] && k + 1 < n && PS_APART.test(k ? text.slice(segs[k - 1].end, segs[k].start) : '')
+      && PS_PIPE_GAP.test(text.slice(segs[k].end, segs[k + 1].start)))) return false;
+    // a value, unless a later stage of the pipeline runs what it is given ($x | iex, $x | pwsh, $x | python)
+    return !psLater(m, pieces, segs, text, joined, n, k);
+  }
+  if (p.after !== '(' || !p.w.slice(i).every((x, j) => PS_VARWORD.test(x) || /^["']/.test(p.raw[i + j]) || /^\d+(?:\.\d+)?,?$/.test(x))) return false;
+  // a pipeline after the bracket can run what it holds (@($x) | iex)
+  if (psLater(m, pieces, segs, text, joined, n, k)) return false;
+  // every command of the segment ahead of it must only read, join or handle it: ([scriptblock]::Create($x)) and
+  // Set-Alias g ($x) turn a string into code. Known for all pieces of the segment in one pass
+  const ps = pieces[k];
+  if (!ps.safe) {
+    ps.safe = new Uint8Array(ps.length + 1);
+    ps.safe[0] = 1;
+    for (let q = 0; q < ps.length; q++) {
+      const h = commandAt(ps[q]);
+      ps.safe[q + 1] = ps.safe[q] && !h.shell && (h.i < 0 || psSafeHead(ps[q].raw[h.i])) ? 1 : 0;
+    }
+  }
+  return ps.safe[p.idx] === 1;
+}
+
 // pieces of one segment: { raw, w, inner }; inner holds the text of a double-quoted "$(...)" or "`...`" (a command too)
 function piecesOf(seg) {
   const out = [];
-  let cur = { raw: [], w: [], inner: [] }, word = null;
+  // after: the token that opened the piece ('' at the segment's start); #5010 reads it for a variable inside a bracket
+  let after = '', cur = { raw: [], w: [], inner: [], after }, word = null;
   const endWord = () => { if (word !== null) { cur.raw.push(word); cur.w.push(unquote(word)); word = null; } };
-  const endPiece = () => { endWord(); if (cur.raw.length || cur.inner.length) out.push(cur); cur = { raw: [], w: [], inner: [] }; };
+  const endPiece = (t) => { endWord(); if (cur.raw.length || cur.inner.length) { cur.idx = out.length; out.push(cur); } after = t ?? after; cur = { raw: [], w: [], inner: [], after }; };
   for (const [t] of seg.matchAll(SESSION_TOKEN)) {
     if (/^\s/.test(t)) endWord();
-    else if (t === '(' || t === ')' || t === '`') endPiece();
+    else if (t === '(' || t === ')' || t === '`') endPiece(t);
     else {
       if (t[0] === '"' && /\$\(|`/.test(t)) cur.inner.push(t.slice(1, t.endsWith('"') && t.length > 1 ? -1 : undefined).replace(/^[^]*?(?:\$\(|`)/, '').replace(/[)`][^)`]*$/, ''));
       word = (word ?? '') + t;

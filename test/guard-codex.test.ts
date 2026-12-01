@@ -537,12 +537,24 @@ test('a string handed on is judged on its own text, and its outer command on its
 // the item that starts the block needs a property: where an outer shell fills in $_, a bare one is a program's path
 test('a bare item and a double-quoted wrapper are judged as before (#4865)', () => {
   const refused = [
-    'Get-Process | % { $_ }', 'Get-Process | % { $PSItem }', "Get-ChildItem | Where-Object { $_ -like '*.ts' }",
+    'Get-Process | % { $_ }', 'Get-Process | % { $PSItem }',
     // bash and PowerShell both fill $_ in inside double quotes, before pwsh reads the string
     'pwsh -NoProfile -Command "Get-Process | % { $_ }"', 'pwsh -NoProfile -Command "Get-Process | Where-Object { $_.Name -eq \'node\' }"',
     'powershell.exe -NoProfile -NonInteractive -c "Get-Process | ? { $_.Id -gt 4 }"',
   ];
   for (const c of refused) assert.equal(seat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+// #5010: where the shell is known to be PowerShell (a Windows Codex seat), a bare item that a comparison follows leads a filter
+// block too. Where it is not, a shell may fill $_ in first, so it is judged as before
+test('#5010: a bare item followed by a comparison is a filter on Windows only', () => {
+  const bare = ["Get-ChildItem | Where-Object { $_ -like '*.ts' }", "Get-Content x.log | ? { $_ -match 'a' -and $_ -notmatch 'b' }"];
+  for (const c of bare) {
+    assert.deepEqual(winSeat(c), {}, c);
+    assert.equal(winSeat(c, 'linux').hookSpecificOutput?.permissionDecision, 'deny', c);
+  }
+  for (const c of ['Get-Process | % { $_ python }', "Get-Process | ? { $_ -eq 'a'; python }", 'Get-Process | ? { $_ -eq $x }', "Get-Process | ? { $_ -eq 'a' } | & $y", 'Get-Process | % { $_ }'])
+    assert.equal(winSeat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
 });
 
 // how a handed-on string reads hangs on the outer shell's quoting, so only a command typed directly is spared
@@ -654,6 +666,76 @@ test('update_plan is allowed; view_image is a read with the secret rule; spawn_a
     assert.equal(run(call('view_image', input, { cwd: '/w' }), b).out.hookSpecificOutput?.permissionDecision, 'deny', JSON.stringify(input));
   }
   assert.equal(run(call('spawn_agent', { message: 'x' }), b).out.hookSpecificOutput?.permissionDecision, 'deny');
+});
+
+// #5010: in PowerShell a variable used as a value (the target of an assignment, a pipeline's input, an argument in a
+// method call or a bracket) is no program. A variable in command position still is, and so is every interactive session.
+const PS_VALUES = [
+  // B1, 30 Nov (#5212): refused as "a command named by a variable ($taskFile)"
+  "$f = Join-Path (Get-Location) 'cli/help.ts'; $t = [IO.File]::ReadAllText($f); $t = $t.Replace('a', 'b'); [IO.File]::WriteAllText($f, $t); cb job log 18076 --tail 10",
+  // the card's two real cases: a log's text piped on, a temp body path for gh --body-file
+  "$log = Get-Content x.log; $log | Select-String 'pass' | Measure-Object",
+  "$b = Join-Path $env:TEMP 'body.md'; gh pr create --body-file $b",
+  "$b = 'C:\w\body.md'\ngh pr create --title x --body-file $b",
+  "$n = 1; $n += 2", "$x = 'a'", '$x="a"', '$x=1', '$x = $y', "$script:x = 'a'", '$x = $y.Trim()', '$x = (Get-Date)',
+  "$f = 'a'; Get-Content ($f)", "$f = 'a'; Get-Content $f | Select-Object -First 3", "$t = 'a'; $t | Out-File x.txt",
+  "$f = 'a'; Test-Path ($f)",
+];
+const PS_PROGRAMS = [
+  // a variable in command position
+  '& $x', '. $x', '$x', '$x args', '&$x', '& "$x"', "$x = 'a'; & $x", "$x = 'a'\n$x", "$x = 'a'; $x args", '$x | & $y', 'foo | $x',
+  '& ($x)', '. ($x)', '&($x)', '$a = & $x', '$a = & ($x)', '& $x | foo', "$x = 'a'; $x | & $y",
+  '$a = $(& $x)',
+];
+// PR 346 review: the bracket, pipeline and assignment forms that turn a variable into code, and the false blocks
+PS_VALUES.push(
+  // a filter block that starts with the bare item (R1, PR 350: the line that was refused), and a plain one
+  "git diff --word-diff=porcelain origin/main...289359556b07703f4e72f923c62ec354fb0a5e4c -- cli/help.ts | Where-Object { $_ -match '^[+-]' -and $_ -notmatch '^(---|\\+\\+\\+)' }; git show 289359556b07703f4e72f923c62ec354fb0a5e4c:cli/supervise.ts | Select-Object -Skip 274 -First 110; gh pr view 350 --json baseRefOid",
+  "Get-Content x.log | Where-Object { $_ -match 'fail' }", "Get-Process | ? { $_ -eq 'a' }", "1..3 | ForEach-Object { $_.Name }",
+  // only the program of Start-Process is judged
+  'Start-Process explorer.exe "$HOME/Downloads/x"', "Start-Process -FilePath explorer.exe -ArgumentList $x", 'Start-Process notepad $f', 'saps code "$HOME/x"',
+  "$n = $a + 1", "$p = 'a' + $b", '$s = "x" -f $y', "$x = $y.Trim()", "$f = 'a'; Get-Content ($f) | Select-Object -First 2",
+  "[IO.File]::WriteAllText($f, $t)", "$t = [IO.File]::ReadAllText($f).Replace($a, $b)", "git commit -F ($f)", "gh pr create --body-file ($b)",
+);
+PS_VALUES.push(
+  // a message that holds the shape of a call operator on a bracket is only text (a lead's FAIL note)
+  'cb log 12 "x; & (y) $HOME"', "cb tell W1 'a; . ($x) b'",
+);
+PS_PROGRAMS.push(
+  // round two: a bracketed value that a later stage runs, and a pipe into the call operator on any name
+  "$x='python'; @($x) | iex", "$x='python'; @($x) | python", "$x | & 'iex'", '$x | & (gcm iex)', "$x | & ('i'+'ex')", "$x='a'; Join-Path ($x) 'b' | iex",
+  // a value only when nothing later runs it
+  "$x = 'python'; $x | iex", "$x | Invoke-Expression", "$x | iex | Out-Null", "$x | pwsh -c -", "$x | python", "$x | node", "$x | & $y", "$x | foo | iex",
+  // the = of a chain runs the rest
+  '$x = $y = python', '$x = $y = bash', '$x = $y = & $z', '$x = $y = iex $z',
+  // a bracketed variable that becomes code
+  '1 | ForEach-Object ([scriptblock]::Create($x))', '[scriptblock]::Create($x).Invoke()', '[powershell]::Create().AddScript($x).Invoke()',
+  "Set-Alias g ($x); g", "Set-Item function:g ([scriptblock]::Create($x)); g", 'sal g ($x)', '$ExecutionContext.InvokeCommand.InvokeScript($x)',
+  '[Diagnostics.Process]::Start($x)', 'Invoke-Command ($x)', 'foreach ($x)', '$sb.Invoke($x)',
+  // call operators and runners on a bracket, a splat or the colon form
+  '& (gcm $x)', '. (gcm $x)', '$a = & (gcm $x)', 'Start-Process -FilePath:$x', 'Invoke-Expression -Command:$x', 'iex @x', '& @x', 'ii $x', 'Invoke-Item $x',
+  'Start-Process "$x"', 'Start-Process "$HOME/x.exe"', 'Start-Process -FilePath "$x" -ArgumentList y', 'Start-Process -Wait $x', 'iex "$x"',
+);
+const PS_RUNNERS = [
+  'iex $x', 'iex ($x)', 'Invoke-Expression $x', 'Invoke-Expression ($x)', 'Start-Process $x', 'Start-Process ($x)', 'Start-Process -FilePath $x',
+  'saps $x', "$a = 'ls'; iex $a", 'pwsh -c ($x)', 'powershell -Command ($x)', 'node ($x)', 'bash -c ($x)', '$a = iex $x',
+];
+const PS_SESSIONS = ['$x = python', '$x = node', '$x = Read-Host', '$x = psql', '$env:EDITOR = "x"', '$x = bash', '$x = [Console]::ReadLine()'];
+test('#5010: a PowerShell variable used as a value is no program; one in command position still is', () => {
+  for (const c of PS_VALUES) assert.deepEqual(winSeat(c), {}, c);
+  for (const c of [...PS_PROGRAMS, ...PS_RUNNERS, ...PS_SESSIONS]) assert.equal(winSeat(c).hookSpecificOutput?.permissionDecision, 'deny', c);
+  // in bash the same text is a command named by a variable
+  for (const c of PS_VALUES.slice(0, 3)) assert.equal(winSeat(c, 'linux').hookSpecificOutput?.permissionDecision, 'deny', c);
+});
+
+test('#5010: long runs of assignments and variables are judged quickly', () => {
+  for (const long of ["$x = 'a'; " + 'Join-Path ($x) '.repeat(6000), "$x = 'a'; " + '[IO.File]::ReadAllText($x); '.repeat(4000), "$x = 'a'; " + '@($x) | foo; '.repeat(6000),
+    "$f = 'a'; ".repeat(60000), '$x = ' + '$y.Trim(); '.repeat(60000), "$f = 'a'; Get-Content (" + '$f, '.repeat(150000) + ')',
+    '$x | '.repeat(100000) + 'foo']) {
+    const t0 = Date.now();
+    winSeat(long);
+    assert.ok(Date.now() - t0 < 5000, `${long.slice(0, 40)}: ${Date.now() - t0} ms`);
+  }
 });
 
 // #5143: Codex's own sub-agent tools (namespace collaboration; names as the hook sends them, namespace and name joined, as
