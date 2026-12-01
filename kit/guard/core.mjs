@@ -2740,6 +2740,20 @@ const gitWrites = (seg, inQuote = false, printed = false) => {
 // value) after a filled word opens one that is not clean, nothing tells where that git call ends: the rest of the
 // command, with the path it writes, may be part of it. A quoted command line is read as one too (bash -c '...'), each
 // time with a layer of quotes off, so it always shrinks
+// does the substitution that token k opens stay open to the segment's end? $( counted against ), or an odd backtick; the balance of
+// the tokens from the end is worked out once per segment (linear)
+const balances = new WeakMap();
+function opensAtEnd(raw, k) {
+  const t = raw[k];
+  if (t.includes('\x60') && !t.includes('$(')) return (t.match(/\x60/g) ?? []).length % 2 === 1;
+  let from = balances.get(raw);
+  if (!from) {
+    from = new Array(raw.length + 1).fill(0);
+    for (let j = raw.length - 1; j >= 0; j--) from[j] = from[j + 1] + (raw[j].match(/\(/g) ?? []).length - (raw[j].match(/\)/g) ?? []).length;
+    balances.set(raw, from);
+  }
+  return from[k] > 0;
+}
 function cutsGitCall(seg) {
   const raw = seg.match(GIT_TOKEN) ?? [];
   let hit = false, ticks = 0;
@@ -2752,6 +2766,9 @@ function cutsGitCall(seg) {
       continue;
     }
     const u = unquote(t);
+    // #4831: a substitution (in double quotes or bare) that this segment ends inside of: SEGMENTS cut it at a separator in it, so
+    // what it prints, in the name place of a git call, is not seen with the words after it. Not provably closed: refused
+    if (/^"?(?:\$\(|\x60)/.test(t) && opensAtEnd(raw, k)) return true;
     if (/["']/.test(t) && /[\s;&|]/.test(u)) {
       const inner = u === t ? t.replace(/["']/g, '') : u;
       if (inner.length < t.length && (inner.match(SEGMENTS) ?? []).some(cutsGitCall)) return true;
