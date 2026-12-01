@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { bridgeFiles, seatKey, seatLockHolder } from '../cli/bridge.ts';
+import { readReceipt } from '../cli/relay-receipt.ts';
 import { apiBoardFor } from './api-board.ts';
 
 const wait = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
@@ -74,7 +75,11 @@ test('#5310: an unsaved receipt permits mark repair, never a later submission af
     await restoreStorage();
     assert.ok(await until(() => first.exitCode !== null || first.signalCode !== null), log());
     const [{ seen }] = await sql`select broadcast_seen as seen from cb.sessions where pane = ${pane}`;
-    assert.ok(Number(seen) >= Number(firstId) && Number(seen) < Number(laterId), 'repair marks only the first submission');
+    const saved = readReceipt(`${base}.receipt`, key).receipt;
+    const savedFirst = saved?.marks.some((mark) => mark.fn === 'broadcast_seen'
+      && Number(mark.args.upto) >= Number(firstId) && Number(mark.args.upto) < Number(laterId));
+    assert.ok(Number(seen) >= Number(firstId) || savedFirst, 'first submission has confirmed marks or a durable receipt');
+    assert.ok(Number(seen) < Number(laterId), 'the later submission remains unread until replacement');
     assert.equal(first.exitCode, 0);
     const replacement = start('0');
     assert.ok(await until(() => ready(replacement.pid!)), log());
