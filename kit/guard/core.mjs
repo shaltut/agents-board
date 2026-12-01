@@ -281,7 +281,8 @@ export function uncommented(text) {
       const h = ANY_HEADER.exec(text);
       if (h) { pending.push(h[2]); i = ANY_HEADER.lastIndex; continue; }
     }
-    if (c === '#' && (i === 0 || WORD_START.test(text[i - 1]))) {
+    // #4846: after a ) too: it ends a word in bash, and after a $( ) PowerShell starts a comment there
+    if (c === '#' && (i === 0 || WORD_START.test(text[i - 1]) || text[i - 1] === ')')) {
       const nl = text.indexOf('\n', i);
       comment(nl < 0 ? text.length : nl);
       continue;
@@ -294,6 +295,239 @@ export function uncommented(text) {
 }
 // the command, and where it differs the reading without its comment quotes
 const withUncommented = (text) => { const bare = uncommented(text); return bare === text ? [text] : [text, bare]; };
+// #4846: the backtick substitution that opens at i, kept; returns where reading goes on
+function tickAt(text, i, found) {
+  const end = text[i] === '\x60' ? text.indexOf('\x60', i + 1) : -1;
+  if (end < 0) return i;
+  found.push(text.slice(i + 1, end));
+  return end;
+}
+// every substitution of a body whose quotes are plain text: an unquoted heredoc, a PowerShell @" "@
+function everySubstitution(text, esc, found) {
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === esc) i++;
+    else if (text[i] === '$' && text[i + 1] === '(') {
+      const end = pastSubstitution(text, i, esc);
+      found.push(text.slice(i + 2, end - 1));
+      i = end - 1;
+    } else i = tickAt(text, i, found);
+  }
+}
+const HERE_STRING = /@([\x22\x27])[ \t]*\r?\n/y;
+const BODY_DEPTH = 3; // heredocs inside heredocs: deeper, quotes hide nothing
+// #4846: what a shell runs inside double quotes: each $( ) and backtick there, whatever stands around it (a ' is plain
+// text between double quotes, so it hides none). Inside a $( ) the text is code again, read the same way up to its ).
+// A heredoc body and a here-string are regions of their own, so an apostrophe there opens nothing: an unquoted heredoc
+// and @" "@ run every substitution, @' '@ runs none, and a quoted heredoc is read alone, as the script a shell may be
+// fed. A header whose end line is not found is read as code, and a substitution left open runs to the end. One pass per
+// depth. esc is the shell's escape: PowerShell's is the backtick, so it runs none there, and its \ is literal
+// where the backquotes of a text end a body: those a backslash does not escape, and every one (an escaped one at its backslash)
+function backquotes(text) {
+  const plain = [], all = [];
+  for (let i = text.indexOf('\x60'); i >= 0; i = text.indexOf('\x60', i + 1)) {
+    let k = i;
+    while (k > 0 && text[k - 1] === '\\') k--;
+    // an escaped one ends a nested level, and the scan goes on from its backslash, which is what reads it as one
+    all.push((i - k) % 2 === 0 ? i : i - 1);
+    if ((i - k) % 2 === 0) plain.push(i);
+  }
+  return { plain, all, at: [0, 0] };
+}
+function quotedSubstitutions(text, esc, found = [], depth = 0) {
+  let ends = null, closings = null, quoted = false, parens = 0, procs = [], ticked = false, nested = false, ticks = null, ansi = esc === '\\';
+  // open: the quoted substitutions the reading is inside; endless: here-string kinds with no end line further on
+  const pending = [], open = [], endless = new Set();
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (ticked && c === '\\' && esc === '\\' && text[i + 1] === '\x60') { nested = !nested; i++; } // \` opens or closes a level inside backquotes
+    else if (c === esc) i++;
+    else if (c === '\x22') quoted = !quoted;
+    else if (quoted) {
+      if (c === '$' && text[i + 1] === '(') {
+        open.push({ from: i + 2, parens });
+        quoted = false;
+        parens = 0;
+        i++;
+      } else if (!open.length) i = tickAt(text, i, found);
+    } else if (c === '(') {
+      // $(, <( and >( end a body at EOF); a plain ( ) subshell or function body does not
+      if (text[i - 1] === '<' || text[i - 1] === '>' || text[i - 1] === '$') procs.push({ depth: open.length, level: parens });
+      parens++;
+    } else if (c === '`') ticked = !ticked; // an unquoted backquote pair ends a body at EOF` too
+    else if (c === ')') {
+      if (parens) {
+        parens--;
+        const top = procs[procs.length - 1];
+        if (top && top.depth === open.length && top.level === parens) procs.pop();
+        continue;
+      }
+      const closed = open.pop();
+      if (!closed) continue;
+      while (procs.length && procs[procs.length - 1].depth > open.length) procs.pop();
+      quoted = true;
+      parens = closed.parens;
+      if (!open.length) found.push(text.slice(closed.from, i));
+    } else if (c === '\n' && pending.length) {
+      let at = i;
+      ends ??= lineIndex(text, END_LINE);
+      closings ??= lineIndex(text, CLOSING_LINE);
+      for (const doc of pending.splice(0)) {
+        // inside a $( ) bash also ends a body at a line like EOF)
+        const whole = ends(doc.id, at), closing = open.length || procs.length || ticked ? closings(doc.id, at) : null;
+        let end = closing && !(whole?.[0] <= closing[0]) ? closing : whole;
+        // bash ends a backquote substitution, and a body in it, at its first unescaped backquote (any at a nested level)
+        if (ticked) {
+          ticks ??= backquotes(text);
+          const list = nested ? ticks.all : ticks.plain, k = nested ? 1 : 0;
+          while (ticks.at[k] < list.length && list[ticks.at[k]] <= at) ticks.at[k]++;
+          const tick = list[ticks.at[k]];
+          if (tick !== undefined && !(end?.[0] <= tick)) end = [tick, tick];
+        }
+        // no end line: bash takes the rest as the body, so every substitution in it may run. The reading ends there, as
+        // another header with no end would read the rest again
+        if (!end) {
+          everySubstitution(text.slice(at + 1), esc, found);
+          if (open.length) found.push(text.slice(open[0].from));
+          return found;
+        }
+        const body = text.slice(at + 1, Math.max(at + 1, end[0]));
+        if (doc.runs || depth >= BODY_DEPTH) everySubstitution(body, esc, found);
+        else quotedSubstitutions(body, esc, found, depth + 1);
+        at = end[1];
+      }
+      if (at > i) i = at - 1;
+    } else if (c === '<' && text[i + 1] === '<') {
+      if (text[i + 2] === '<') { i += 2; continue; }
+      ANY_HEADER.lastIndex = i;
+      const h = ANY_HEADER.exec(text);
+      if (!h) continue;
+      pending.push({ id: h[2], runs: !h[1] && !h[0].includes('\\') });
+      i = ANY_HEADER.lastIndex - 1;
+    } else if (c === '@' && esc === '\x60') { // to bash it is @ and then a plain quote
+      HERE_STRING.lastIndex = i;
+      const h = HERE_STRING.exec(text);
+      if (!h || endless.has(h[1])) continue;
+      const end = text.indexOf(`\n${h[1]}@`, i + 2);
+      if (end < 0) { endless.add(h[1]); continue; }
+      if (h[1] === '\x22') everySubstitution(text.slice(HERE_STRING.lastIndex, end), esc, found);
+      i = end + 2;
+    } else if (c === '\x27') {
+      // bash's $'..' holds \' ; every other '..' ends at the next '
+      let end = -1;
+      if (ansi && text[i - 1] === '$') {
+        ANSI_QUOTED.lastIndex = i - 1;
+        ansi = ANSI_QUOTED.test(text);
+        if (ansi) end = ANSI_QUOTED.lastIndex - 1;
+      }
+      if (end < 0) end = text.indexOf('\x27', i + 1);
+      if (end >= 0) i = end;
+    }
+  }
+  if (open.length) found.push(text.slice(open[0].from));
+  return found;
+}
+// PowerShell reads @' and @" at a line's end as here-strings and the typographic quotes as quotes; bash does neither.
+// Where the shell is not named and either stands in the text, both readings are taken
+const HERE_MARK = /@[\x22\x27]/;
+const psQuotes = (t) => t.replace(/[^\x00-\x7f]/g, (c) => ['', '\x27', '\x22'][quoteKind(c, false)] || c);
+function quotedReadings(text, shell) {
+  const read = shell === 'powershell' ? [] : [quotedSubstitutions(text, '\\')];
+  if (shell === 'powershell' || (shell !== 'bash' && (HERE_MARK.test(text) || PS_QUOTE.test(text)))) read.push(quotedSubstitutions(psQuotes(text), '\x60'));
+  return read.flat().filter(Boolean);
+}
+// the command strings a shell, eval, iex or cmd takes, unquoted as codeStrings reads them. Past the cap in one segment
+// the rest of the segment is read as one
+const STRING_TAKERS = /^(?:eval|iex|invoke-expression|cmd|pwsh|powershell)$/;
+function commandStrings(text) {
+  const found = [];
+  for (const [segment] of text.matchAll(SEGMENT)) {
+    const w = segment.match(WORD) ?? [];
+    for (let k = 0, taken = 0; k < w.length; k++) {
+      const name = cmdName(shellValue(w[k]));
+      const rest = STRING_TAKERS.test(name);
+      if (!rest && !SCRIPT_SHELLS.has(name)) continue;
+      if (++taken > MAX_COMMANDS_PER_SEGMENT) { found.push(w.slice(k).map(shellValue).join(' ')); break; }
+      const strings = codeStrings(name, w.slice(k + 1), false);
+      found.push(...strings);
+      if (rest && strings.length) break; // it took every later word with it
+    }
+  }
+  return found;
+}
+// a quoted heredoc that one of these reads is text to the shell: no substitution written in its body runs. Any other
+// reader, a shell named on the line, or a cat or tee piped on keeps the body
+const QUOTED_HEADER = /^<<-?[ \t]*[\x22\x27\x5c]/;
+const TEXT_READER = /^[ \t]*(?:[^\s;&|<>\x22\x27]*[\\/])?(?:python[\d.]*|py|node(?:js)?|deno|bun|ruby|perl|(cat|tee)|git|cb|gh)(?:\.exe)?(?=[ \t<]|$)/;
+function literalBody(line, startsAt) {
+  if (line.split('<<').length !== 2 || namesShell(line)) return false;
+  const at = line.indexOf('<<'), rest = line.slice(at), seg = heredocSegment(line, at), reader = TEXT_READER.exec(seg.text);
+  return !!reader && QUOTED_HEADER.test(rest) && startsAt(seg.from) && !(reader[1] && rest.includes('|'));
+}
+const withoutLiteralBodies = (text) => replaceHeredocs(text, (all, line, id, startsAt) => (literalBody(line, startsAt) ? `${line}\n${id}` : all));
+// "$(cat <<'EOF' ... EOF )" is read here by its text, as the heredoc reader gives up on some of what surrounds it and
+// its body's brackets and quotes would then pair with what follows. Only that shape: the header ends its line, and the
+// body ends at a line like EOF) (bash 5.2 closes there, and what follows is kept), or at the first line that is the
+// delimiter where ) opens the next line
+const CAT_HEADER = /\$\(cat <<'(\w+)'$/;
+const CLOSED_END = /^(\w+)(?=[ \t]*[)\x60])/;
+function withoutCatBodies(text) {
+  if (!text.includes("$(cat <<'")) return text;
+  const lines = text.split('\n'), seen = new Map(); // word -> the lines that may end its body
+  const may = (word, i) => { const at = seen.get(word); if (at) at.push(i); else seen.set(word, [i]); };
+  lines.forEach((line, i) => { may(line, i); const closed = CLOSED_END.exec(line); if (closed) may(closed[1], i); });
+  const kept = [], next = new Map();
+  for (let i = 0; i < lines.length; i++) {
+    kept.push(lines[i]);
+    const id = CAT_HEADER.exec(lines[i])?.[1];
+    if (!id || namesShell(lines[i])) continue;
+    const ends = seen.get(id) ?? [];
+    let k = next.get(id) ?? 0;
+    while (k < ends.length && ends[k] <= i) k++;
+    next.set(id, k);
+    const end = ends[k];
+    if (end !== undefined && (lines[end] !== id || /^[ \t]*\)/.test(lines[end + 1] ?? ''))) i = end - 1;
+  }
+  return kept.join('\n');
+}
+// those substitutions as further commands (message text and such bodies left out), the ones quoted inside them, and the
+// same in each command string a shell or eval takes. Read from the command as written: a spelling with redirects taken
+// out may have cut a body or a quote in two. One level's finds are judged as the lines of one command, and no text is
+// read twice. Every rule reads the finds again, so past a size the answer is null and the command is refused: it would
+// run past the time a hook has
+const SUBSTITUTION_LEVELS = 6;
+const READ_AGAIN_CAP = 200_000;
+const READ_AGAIN = 'guard could not read this command in the time a hook has: over 200 KB of it stands in substitutions and command strings, which every rule reads again. To run it, split the command, or put the long text in a file';
+const mayRun = (t) => t.includes('$(') || t.includes('\x60');
+function substitutions(text, shell) {
+  const all = [];
+  if (!mayRun(text)) return all;
+  const seen = new Set();
+  let size = 0;
+  // [text, whether it is a command line, whose message text and bodies are left out]
+  let level = [[text, true]];
+  for (let depth = 0; depth < SUBSTITUTION_LEVELS && level.length; depth++) {
+    const next = [], here = [];
+    const queue = (t, command) => {
+      if (!mayRun(t) || seen.has(`${command}\0${t}`)) return false;
+      seen.add(`${command}\0${t}`);
+      next.push([t, command]);
+      return true;
+    };
+    for (const [t, command] of level) {
+      const read = command ? withoutCatBodies(withoutLiteralBodies(stripMessages(t))) : t;
+      for (const inner of quotedReadings(read, shell)) { here.push(inner); queue(inner, false); }
+      for (const body of commandStrings(read)) if (queue(body, true)) size += body.length;
+    }
+    if (here.length) {
+      const lines = here.join('\n');
+      size += lines.length;
+      all.push(lines);
+    }
+    if (size > READ_AGAIN_CAP) return null;
+    level = next;
+  }
+  return all;
+}
 
 const TEXT_WRITER = /^[ \t]*(?:cb[ \t]|cat[ \t]*>>?[ \t]*\S|git[ \t]+commit\b.*-F[ \t]+-)/;
 const SUBST_CAT = /\$\([ \t]*cat[ \t]*$/;
@@ -5563,18 +5797,63 @@ const WHOLE = (text) => text;
 // are skipped, a quote opened inside a body is closed inside it, a body ends where its parentheses balance); each body is judged
 // again at most to 8 levels, and the text read in all is capped at 8 times the command: linear
 const SUBSTITUTION_DEPTH = 8;
-function substitutionBodies(text, ps = false) {
-  const bodies = [];
+// #4846, one reader: a here-document body is not shell text. Its lines are no quotes (an apostrophe there opens nothing), a body
+// with a quoted delimiter runs nothing, and an unquoted one runs only its own substitutions; PowerShell's @' '@ is data and
+// its @" "@ runs only its subexpressions, and a smart single quote (\u2018-\u201b) pairs like a plain one
+const SUBST_HEREDOC = /<<-?[ \t]*(?:(['"])([\w.-]{1,64})\1|([\w.-]{1,64}))/y;
+const PS_SMART = /[\u2018-\u201b]/;
+// a line that is a delimiter and nothing else, as << reads it and as <<- does (leading tabs dropped)
+const DOC_END = /\n([\w.-]{1,64})\r?(?=\n|$)/g;
+const DASH_END = /\n\t*([\w.-]{1,64})\r?(?=\n|$)/g;
+// the end of a here-document whose header is at i: [start of its body, start of its end line, end of that line], or null. The
+// next newline and the end lines are each found once and callers ask with a growing i: linear, however many headers have no end
+function heredocSpans(text) {
+  let nl = 0, plain = null, dashed = null;
+  return (i, name, dash) => {
+    if (nl >= 0 && nl <= i) nl = text.indexOf('\n', i);
+    if (nl < 0) return null;
+    const ends = dash ? (dashed ??= lineIndex(text, DASH_END)) : (plain ??= lineIndex(text, DOC_END));
+    const at = ends(name, nl);
+    return at ? [nl + 1, at[0] + 1, at[1]] : null;
+  };
+}
+function substitutionBodies(text, ps = false, flat = false) {
+  // openEnded: here-string kinds with no end line further on, so none after a later opener either
+  const bodies = [], spanOf = heredocSpans(text), openEnded = new Set();
   let quote = '';
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
+    if (flat) quote = '';
     if (c === (ps ? '`' : '\\') && quote !== "'") {
       i++;
       continue;
     }
     if (quote === "'") {
-      if (c === "'") quote = '';
+      if (c === "'" || (ps && PS_SMART.test(c))) quote = '';
       continue;
+    }
+    if (!flat && quote === '') {
+      if (!ps && c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') {
+        SUBST_HEREDOC.lastIndex = i;
+        const h = SUBST_HEREDOC.exec(text);
+        const span = h ? spanOf(i, h[2] ?? h[3], h[0][2] === '-') : null;
+        if (span) {
+          if (!h[1]) bodies.push(...substitutionBodies(text.slice(span[0], span[1]), ps, true)); // an unquoted body expands
+          i = span[2];
+          continue;
+        }
+      } else if (ps && c === '@' && (text[i + 1] === "'" || text[i + 1] === '"') && /^[ \t]*\r?\n/.test(text.slice(i + 2, i + 40))) {
+        const close = openEnded.has(text[i + 1]) ? -1 : text.indexOf(`\n${text[i + 1]}@`, i + 2);
+        if (close >= 0) {
+          if (text[i + 1] === '"') bodies.push(...substitutionBodies(text.slice(i + 2, close), ps, true));
+          i = close + 2;
+          continue;
+        }
+        openEnded.add(text[i + 1]);
+      } else if (ps && PS_SMART.test(c)) {
+        quote = "'";
+        continue;
+      }
     }
     // inside double quotes an apostrophe is a letter, in bash and in PowerShell
     if (quote === '"') {
@@ -5605,8 +5884,14 @@ function bodyEnd(text, at, ps) {
     if (heredoc !== '') {
       // skip lines to the one that is the delimiter
       const nl = text.indexOf('\n', j);
-      const line = text.slice(j, nl < 0 ? text.length : nl).replace(/^\t+/, '').replace(/\r$/, '');
+      const raw = text.slice(j, nl < 0 ? text.length : nl), line = raw.replace(/^\t+/, '').replace(/\r$/, '');
       if (line === heredoc) heredoc = '';
+      else if (line.startsWith(heredoc) && /^[ \t]*[)`]/.test(line.slice(heredoc.length))) {
+        // inside $( ) bash ends the body at EOF) too: the ) is the substitution's own
+        j += raw.length - line.length + heredoc.length - 1;
+        heredoc = '';
+        continue;
+      }
       if (nl < 0) return { end: text.length, cased: true };
       j = nl;
       continue;
@@ -5649,10 +5934,33 @@ function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0
   for (const body of substitutionBodies(outside, ps)) {
     budget.left -= body.length;
     if (budget.left < 0) return SEAT_VARS_CHANGE;
-    const why = judgeSeatVars(body, cut, typed, depth + 1, budget, ps);
+    const why = judgeSeatVars(withoutCatData(body), cut, typed, depth + 1, budget, ps);
     if (why) return why;
   }
   return null;
+}
+// #4846: cat <<'EOF' in a substitution prints its body as it stands: data (a commit message, a note), not commands
+const CAT_DATA = /^[ \t]*cat[ \t]*<<-?[ \t]*(['"])([\w.-]{1,64})\1[ \t]*\r?$/;
+function withoutCatData(body) {
+  if (!body.includes('<<')) return body;
+  const lines = body.split('\n'), out = [];
+  let ends = null; // a line as the end of a body reads it -> where it stands, last first; built once, so linear
+  for (let i = 0; i < lines.length; i++) {
+    out.push(lines[i]);
+    const m = CAT_DATA.exec(lines[i]);
+    if (!m) continue;
+    if (!ends) {
+      ends = new Map();
+      for (let j = lines.length - 1; j >= 0; j--) {
+        const text = lines[j].replace(/\r$/, '').replace(/^\t+/, ''), at = ends.get(text);
+        if (at) at.push(j); else ends.set(text, [j]);
+      }
+    }
+    const at = ends.get(m[2]) ?? [];
+    while (at.length && at[at.length - 1] <= i) at.pop();
+    if (at.length) i = at[at.length - 1] - 1; // the end line stays, the body goes
+  }
+  return out.join('\n');
 }
 // a script file's text: no body is left out of the taker walk (#4949), and no text is exempt (#4758)
 const judgeScriptSeatVars = (text) => judgeSeatVars(text, WHOLE, false);
@@ -6454,7 +6762,7 @@ export function sparePatterns(command, shell) {
   for (const [a, b] of spans) { out += command.slice(at, a) + 'P'; at = b; }
   return out + command.slice(at);
 }
-export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
+export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd, value = false } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
@@ -6521,7 +6829,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const git = scanCommands(unbrace(command), GIT, (w, i) => {
     const filled = filledGit(w, i); // #4815: a command the shell fills in, read as git
     const j = filled < 0 ? gitSub(w, i) : filled;
-    if (filled >= 0 && filledPart(w[j] ?? '')) return isProgram(w, i) ? bothFilled(w[i], w[j]) : null;
+    if (filled >= 0 && filledPart(w[j] ?? '')) return !value && isProgram(w, i) ? bothFilled(w[i], w[j]) : null;
     const why = gitHides(w, i, j, role, command) // #4638: aliases, push and commit plumbing, a read-only role's git ci
       ?? (w[j] === 'push' ? pushRules(w, j) : null);
     return why && filled >= 0 ? why + filledNote(w[i]) : why;
@@ -7910,8 +8218,8 @@ export function evaluate(req) {
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       const judge = (command, depth) => {
-      const spellings = readings(command).flatMap((r) => unredirected(r)); // #4776, #4803
-      for (const written of spellings) {
+      // one text and its readings by every shell rule; `within`: it stands in a substitution between double quotes (#4846)
+      const judgeText = (written, within) => {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
         const shown = revealed(written, shell);
         // A quote inside a heredoc body or a comment is no quote of the command (it's, # it's), and pairs with a later one, so the
@@ -7937,11 +8245,25 @@ export function evaluate(req) {
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
           if (branch) return block('dangerous', pushReason(branch));
-          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd });
+          // a PowerShell subexpression is mostly a value, so two filled words in one name no program
+          const byRole = checkRole(text, role, { readScript, hosts, deployHost, shell, cwd, value: within && shell === 'powershell' });
           if (byRole) return block('role', byRole);
         }
+        return null;
+      };
+      const asWritten = readings(command);
+      for (const written of asWritten.flatMap((r) => unredirected(r))) { // #4776, #4803
+        const why = judgeText(written, false);
+        if (why) return why;
       }
-      if (readings(command).some(unplacedRedirect)) return block('input', UNPLACED);
+      // #4846: and each substitution between double quotes as a command
+      const found = asWritten.flatMap(withUncommented).map((r) => substitutions(r, shell));
+      if (found.includes(null)) return block('input', READ_AGAIN);
+      for (const written of [...new Set(found.flat())].flatMap((r) => unredirected(r))) {
+        const why = judgeText(written, true);
+        if (why) return why;
+      }
+      if (asWritten.some(unplacedRedirect)) return block('input', UNPLACED);
       const fed = fedPayloads(command);
       if (fed === null) return block('input', FED_UNREADABLE);
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);

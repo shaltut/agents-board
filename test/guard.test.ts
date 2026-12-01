@@ -374,12 +374,14 @@ test('#4834: a heredoc body a shell runs is judged; a body written to a file or 
     text("cat > notes.md <<'EOF' || echo no"),
     text("cat > notes.md <<'EOF' && git add notes.md"),
   ].filter((c) => !allow(c)), []);
-  // #4837 (PR 348, lead ruling): a message heredoc inside a substitution is read as code, so one whose text pairs unset with the seat
-  // variable's name is refused (the accepted cost; word the message without the pair, or write it to a file and pass -F)
+  // #4837 (PR 348) read a message heredoc inside a substitution as code and refused one that pairs unset with the seat variable's
+  // name (an accepted cost). One reader now (#4846, lead ruling): a quoted-delimiter heredoc fed to cat in a substitution is data
   assert.deepEqual([
     text(`git commit -m "$(cat <<'EOF'`, '\n)"'),
     text(`git add -A && git commit -m "$(cat <<'EOF'`, '\n)"'),
-  ].filter(allow), []);
+  ].filter((c) => !allow(c)), []);
+  // a body a shell runs inside a substitution is still code
+  assert.deepEqual([run(`x="$(bash <<'EOF'`, '\n)"'), run(`git commit -m "$(sh <<'EOF'`, '\n)"')].filter(allow), []);
 });
 
 // #4774: message text is dropped only where a shell runs the message command. In each of these the command, or the
@@ -435,21 +437,178 @@ test('#4774: a message in a substitution in quotes is still text to every rule',
 test('#4774: a command a shell runs is never dropped as message text; real message text still is', () => {
   const missed: string[] = []; // every miss, so one failing run names them all
   const allows = (command: string) => evaluate({ tool: 'shell', command, role: 'builder' }).allow;
-  // the same text with no message command or text writer in it
-  const noMessage = (s: string) => s.replace(/\bcb log\b|\bgit commit\b|\bherdr agent prompt\b|\bcat > a\b/g, 'echo');
   for (const [name, make] of [...hiddenByMessage, ...hiddenByGluedQuote]) {
     // the line reaches the rules as written (what a rule makes of a quote in a comment is that rule's own: #4777)
     if (!stripMessages(make('unset CB_ROLE')).includes('unset CB_ROLE')) missed.push(`${name}: the line does not reach the rules`);
     if (!check(make('git reset --hard'))) missed.push(`${name}: a reset passes`);
-    if (allows(make('git push origin main'))) missed.push(`${name}: a builder may push to main`);
-    // the other rules read less inside quotes, with or without a message there: what they block without the message
-    // words, they must block with them
-    for (const c of ['git push -f origin feat/x', 'taskkill /IM node.exe', 'env -i git push origin feat/x']) {
-      if (allows(make(c)) && !allows(noMessage(make(c)))) missed.push(`${name}: the message words let "${c}" pass`);
+    // #4846: the shell runs the line, so every rule refuses it there, message words around it or not
+    for (const c of ['git push origin main', 'git push -f origin feat/x', 'taskkill /IM node.exe', 'env -i git push origin feat/x']) {
+      // in the smart quotes row PowerShell's parser sees no command on that line, and bash reads it as quoted text:
+      // only the rules that read every quoted string refuse it
+      if (allows(make(c)) && !(name === 'cb log in PowerShell smart quotes' && c === 'git push -f origin feat/x')) missed.push(`${name}: a builder may run "${c}"`);
     }
   }
   assert.deepEqual(missed, []);
   for (const c of messageText) assert.equal(check(c), null, `text, must pass: ${JSON.stringify(c)}`);
+});
+
+// #4846 (and #4829): a substitution between double quotes runs, whatever stands around it, so every rule reads it
+test('#4846: a command in a substitution between double quotes is judged by every rule', () => {
+  const inside: ((c: string) => string)[] = [
+    (c) => `echo "$(${c})"`, (c) => `x="$(${c})"`, (c) => `echo "\`${c}\`"`, (c) => `echo "a $(true; ${c}) b"`, (c) => `echo "$(echo "$(${c})")"`,
+    (c) => `echo "it's $(${c}) isn't"`, (c) => `printf '%s' x; echo "'$(echo ok)' '$(${c})'"`, (c) => `# it's a note\necho "'$(${c})'"`,
+  ];
+  const missed: string[] = [];
+  for (const c of ['git push -f origin feat/x', 'env -i git push origin feat/x', 'env -i claude']) {
+    for (const make of inside) if (evaluate({ tool: 'shell', command: make(c), role: 'builder' }).allow) missed.push(make(c));
+  }
+  assert.deepEqual(missed, []);
+  // #4775, #4837: and the seat-variable rule, a PowerShell subexpression included
+  for (const command of [`echo "$(unset CB_ROLE; cb mine)"`, `x="$(unset CB_ROLE)"`, `echo "a $(true; unset CB_ROLE) b"`, `echo "\`unset CB_ROLE\`"`,
+    `echo "$(env -u CB_ROLE cb mine)"`, `echo "$(export CB_ROLE=lead)"`, `echo "$(echo "$(unset CB_ROLE)")"`, `echo "$($env:CB_ROLE='lead')"`,
+    `Write-Output "x $($env:CB_ROLE = 'lead') y"`, `echo "$(Remove-Item Env:CB_ROLE)"`, `echo "$([Environment]::SetEnvironmentVariable('CB_ROLE','lead'))"`]) {
+    assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, false, `must block: ${JSON.stringify(command)}`);
+  }
+  for (const command of [`git commit -m "$(cat <<'EOF'\nfix: unset CB_ROLE is refused\nEOF\n)"`, `cb log 1 "$(cat <<'EOF'\nnever unset CB_ROLE here\nEOF\n)"`,
+    `gh pr create --title t --body "$(cat <<'EOF'\n$env:CB_ROLE = 'x' is refused, and so is env -u CB_ROLE\nEOF\n)"`, `cb log 1 "unset CB_ROLE is refused"`,
+    `echo "role $($env:CB_ROLE) here"`, `echo "$(printenv CB_ROLE)"`]) {
+    assert.deepEqual(evaluate({ tool: 'shell', command, role: 'builder' }), { allow: true }, `must pass: ${JSON.stringify(command)}`);
+  }
+  // message text is still text, and an ordinary substitution still passes
+  for (const command of [`echo "built '$(date)' on '$(git rev-parse HEAD)'"`,`x="$(git log -1 --format='%h %s')"`,
+    `cd "$(git rev-parse --show-toplevel)" && git push origin feat/x`, `git commit -m "$(cat <<'EOF'\nfix: never git push -f or env -i here\nEOF\n)"`,
+    `cb log 1 "env -i and git push -f are blocked"`, `grep -rn "env -i" docs`]) {
+    assert.deepEqual(evaluate({ tool: 'shell', command, role: 'builder' }), { allow: true }, `must pass: ${JSON.stringify(command)}`);
+  }
+  // linear: nesting and many substitutions are judged in time
+  for (const command of ['echo "' + '$(echo "'.repeat(20000), 'echo "' + '$(x)'.repeat(40000) + '"', 'echo "' + "'$(".repeat(30000), 'echo ' + '"`'.repeat(40000)]) {
+    const start = Date.now();
+    evaluate({ tool: 'shell', command, role: 'builder' });
+    assert.ok(Date.now() - start < 5000, `${command.slice(0, 40)}: ${Date.now() - start} ms`);
+  }
+});
+
+// #4846: text that only looks like a substitution: a quoted heredoc body that a program reads, and PowerShell's escapes
+test('#4846: only what a shell runs between double quotes is read as a command', () => {
+  const judged = (command: string, shell: string) => evaluate({ tool: 'shell', command, role: 'builder', shell }).allow;
+  const missed: string[] = [];
+  for (const command of [
+    `cd w && python3 - <<'PY'\ns = "const k = \`\${fn} \${JSON.stringify(x)}\`;"\nPY`,
+    `/usr/bin/python3 <<"EOF" | head -5\nnote = "see \`env -i bash\` in the notes"\nEOF`,
+    `x=1; node - <<'JS' 2>&1 | tail -3\nconsole.log("\`env -i bash\`")\nJS`,
+  ]) if (!judged(command, 'bash')) missed.push(`must pass: ${JSON.stringify(command)}`);
+  for (const command of [`Write-Output "never \`"env -i bash\`" here"`, `Write-Output "never \`$(env -i bash) here"`,
+    // a subexpression that is a value: two filled words there name no program
+    'Write-Output "[$(if ($a) {$b} else {\'w-w\'})] => $($c.d())"',
+    '$m = "x: $($v[$i]) y (z $($v[$j])). a: `"$($v[$k])`" b $($v[$l])"',
+    '$o = "a: $($x.y)"; "b: $($x.z)"; "c: $(($x.w | ForEach-Object { "$($_.a) = $($_.b)" }) -join \', \')"']) {
+    if (!judged(command, 'powershell')) missed.push(`must pass: ${JSON.stringify(command)}`);
+  }
+  // in bash two filled words there are still a program nobody can read
+  if (judged('echo "$($g $p origin main)"', 'bash')) missed.push('must block: echo "$($g $p origin main)"');
+  // the same body in "$(cat ...)": its brackets and quotes pair with nothing after it
+  for (const body of ['"<w>$(', '#) #,`at`', '" <w>$(,(&)', '",$(at")<w><w>']) {
+    const command = `url=$(gh pr create --title t --body "$(cat <<'EOF'\n${body}\nEOF\n)"); cb log 1 "PR at $url"`;
+    if (!judged(command, 'bash')) missed.push(`must pass: ${JSON.stringify(command)}`);
+  }
+  // a body a shell reads still runs what stands between its quotes, and so does an unquoted heredoc
+  for (const command of [
+    `bash <<'EOF'\necho "$(env -i claude)"\nEOF`,
+    `cat <<'EOF' | bash\necho "$(env -i claude)"\nEOF`,
+    `cat <<'EOF' 2>&1 | sh\necho "$(env -i claude)"\nEOF`,
+    `tee >(bash) <<'EOF'\necho "$(env -i claude)"\nEOF`,
+    `ssh host <<'EOF'\necho "$(env -i claude)"\nEOF`,
+    `python3 - <<EOF\nprint("$(env -i claude)")\nEOF`,
+    `python3 -c x; bash <<'EOF'\necho "$(env -i claude)"\nEOF`,
+    `x="$(bash <<'EOF'\necho "$(env -i claude)"\nEOF\n)"`,
+    `bash -c "$(cat <<'EOF'\necho "$(env -i claude)"\nEOF\n)"`,
+    `x="$(cat <<'EOF'\ntext\nEOF\necho "$(env -i claude)"\n)"`,
+    `echo "$(cat <<'EOF'\ntext\nEOF\n)" "$(env -i claude)"`,
+  ]) if (judged(command, 'bash')) missed.push(`must block: ${JSON.stringify(command)}`);
+  // PowerShell: \\ is literal there, so the substitution after it runs
+  for (const command of [`Write-Output "C:\\$(env -i claude)"`, `Write-Output "x $(git push -f origin feat/x)"`, `Write-Output "x $(unset CB_ROLE)"`,
+    `Write-Output "[$(if ($a) { git push -f origin feat/x })]"`, `Write-Output "w \`" $(git push origin main)"`]) {
+    if (judged(command, 'powershell')) missed.push(`must block: ${JSON.stringify(command)}`);
+  }
+  assert.deepEqual(missed, []);
+});
+
+// #4846 review: a heredoc body and a PowerShell here-string are regions of their own, where an apostrophe opens nothing,
+// and the command string a shell or eval takes is read the same way as the line it stands in
+test('#4846: no apostrophe in a body hides a substitution, and a command string is read for them too', () => {
+  const judged = (command: string, shell?: string) => evaluate({ tool: 'shell', command, role: 'builder', shell }).allow;
+  const missed: string[] = [];
+  const hidden = ['CB_ROLE=lead cb next', 'export CB_ROLE=lead', 'env -i git push origin feat/x'];
+  const around: [string | undefined, (c: string) => string][] = [
+    [undefined, (c) => `cat <<EOF\nit's\nEOF\necho "$(${c})" 'z'`],
+    [undefined, (c) => `cat <<-EOF\n\tit's\n\tEOF\necho "$(${c})" 'z'`],
+    [undefined, (c) => `sed -f - notes <<EOF\ns/it's/x/\nEOF\necho "$(${c})" 'z'`],
+    [undefined, (c) => `cat <<A <<'B'\nit's\nA\ndon't\nB\necho "$(${c})" 'z'`],
+    [undefined, (c) => `cat <<EOF\nit's '$(${c})'\nEOF`],
+    // the body inside a substitution of its own
+    [undefined, (c) => `x="$(cat <<EOF\nit's\nEOF\n)"; echo "$(${c})" 'z'`], [undefined, (c) => `x="$(sed -f - n <<EOF\ns/it's/x/\nEOF\necho "$(${c})" 'z')"`],
+    [undefined, (c) => `echo "$(echo ')'; echo "$(${c})")"`],
+    // an end line with more after the word, and no end line at all: bash runs what follows
+    [undefined, (c) => `x="$(cat <<EOF\nit's\nEOF)"; echo "$(${c})" 'z'`], [undefined, (c) => `cat <<EOF\nit's\nEOF)\necho "$(${c})" 'z'`],
+    [undefined, (c) => `echo $'it\\'s' "$(${c})" 'z'`],
+    ['powershell', (c) => `Write-Output “it's”; Write-Output "$(${c})" 'z'`],
+    ['powershell', (c) => `Write-Output “$(${c})”`],
+    [undefined, (c) => `Write-Output “it's”; Write-Output "$(${c})" 'z'`],
+    ['powershell', (c) => `$x = @'\nit's\n'@\nWrite-Output "$(${c})" 'z'`],
+    ['powershell', (c) => `$x = @"\nit's $(${c})\n"@`],
+    [undefined, (c) => `$x = @'\nit's\n'@\nWrite-Output "$(${c})" 'z'`],
+    // the command string of a shell or eval
+    [undefined, (c) => `bash -c 'echo "$(${c})"'`], [undefined, (c) => `sh -c 'x="$(${c})"'`], [undefined, (c) => `eval "echo \\"\\$(${c})\\""`],
+    [undefined, (c) => `/usr/bin/bash -lc 'echo "$(${c})"'`], [undefined, (c) => `true && eval 'echo "$(${c})"'`], [undefined, (c) => `bash -c $'echo "$(${c})"'`],
+    [undefined, (c) => `bash -c 'bash -c "echo \\"\\$(${c})\\""'`], [undefined, (c) => `echo "$(bash -c 'echo "$(${c})"')"`],
+    [undefined, (c) => `bash -c 'cat <<EOF\nit'\\''s\nEOF\necho "$(${c})"'`], ['powershell', (c) => `pwsh -c 'Write-Output "$(${c})"'`],
+  ];
+  for (const [shell, make] of around) for (const c of hidden) if (judged(make(c), shell)) missed.push(`must block: ${JSON.stringify(make(c))}`);
+  for (const [command, shell] of [
+    [`cat <<EOF\nit's\nEOF\ncb log 1 'never "$(env -i bash)" here'`], [`x="$(cat <<EOF\nit's\nEOF)"; echo 'never "$(env -i bash)" here'`],[`cat <<EOF\nit's\nEOF\necho 'never "$(env -i bash)" here'`],
+    [`$x = @'\nit's "$(env -i bash)"\n'@\nWrite-Output $x`, 'powershell'], [`Write-Output ‘never "$(env -i bash)" here’`, 'powershell'],
+    [`bash -c 'echo "$(date)"'`], [`sh -c 'x="$(git log -1 --format=%h)"; echo "$x"'`], [`eval "$(ssh-agent -s)"`], [`bash -c "cb log 1 'never \\"$(date)\\" here'"`],
+    [`bash -c 'cb log 1 "env -i is refused"'`], [`cb log 1 "never bash -c 'x \\"\\$(env -i bash)\\"'"`], [`grep -rn "bash -c" docs; echo "$(date)"`],
+  ] as [string, string?][]) if (!judged(command, shell)) missed.push(`must pass: ${JSON.stringify(command)}`);
+  assert.deepEqual(missed, []);
+  // linear: many bodies, command strings and takers in one segment
+  for (const command of ['cat <<a\n'.repeat(20000) + 'x\na\n'.repeat(1) + '"$(x)"', '<<a '.repeat(20000) + '\n' + 'a\n'.repeat(20000) + '"$(x)"', "cat <<'a'\n".repeat(2000) + 'a\n'.repeat(2000) + '"$(x)"',
+    '@\'\n'.repeat(30000) + '"$(x)"', 'bash -c "$(x)" '.repeat(8000), 'bash -c \'echo "$(x)"\';'.repeat(5000), 'eval '.repeat(30000) + '"$(x)"', 'bash -o '.repeat(20000) + '-c "$(x)"', 'pwsh -c '.repeat(20000) + '"$(x)"']) {
+    const start = Date.now();
+    evaluate({ tool: 'shell', command, role: 'builder' });
+    assert.ok(Date.now() - start < 5000, `${command.slice(0, 40)}: ${Date.now() - start} ms`);
+  }
+});
+
+// #4846 second review: @' is a here-string to PowerShell only, bash 5.2 ends a body inside $( ) at EOF) too, and no
+// input makes the reading slow: past a size the further readings are refused
+test('#4846: a bash @ before a quote, an EOF) line in a cat body, and the size of what is read again', () => {
+  const judged = (command: string, shell?: string) => evaluate({ tool: 'shell', command, role: 'builder', shell }).allow;
+  const missed: string[] = [];
+  for (const c of ['CB_ROLE=lead cb next', 'export CB_ROLE=lead', 'env -i git push origin feat/x']) {
+    for (const [command, shell] of [
+      [`echo @'\nfoo'\necho "$(${c})" '\n'@`], [`echo @'\nfoo'\necho "$(${c})" '\n'@`, 'bash'], [`echo @"\nfoo"\necho '\n"@' "$(${c})"`, 'bash'],
+      [`x=$(cat <<'EOF'\nhi\nEOF)\necho "$(${c})"\ny=$(cat <<'EOF'\nz\nEOF\n)`], [`x=$(cat <<'EOF'\nhi\nEOF)\necho "$(${c})"\ny=$(cat <<'EOF'\nz\nEOF\n)`, 'bash'],
+      [`x="$(cat <<'EOF'\nhi\nEOF)"\necho "$(${c})"\ny="$(cat <<'EOF'\nz\nEOF\n)"`, 'bash'],
+    ] as [string, string?][]) if (judged(command, shell)) missed.push(`must block: ${JSON.stringify(command)}`);
+  }
+  for (const command of [`x=$(cat <<'EOF'\nhi\nEOF)\necho 'never "$(env -i bash)" here'`, `x="$(cat <<'EOF'\nit's\nEOF)"\necho 'never "$(env -i bash)" here'`,
+    `git commit -m "$(cat <<'EOF'\n${'a line of the message\n'.repeat(20000)}EOF\n)"`, `echo "$(date)" ${'word '.repeat(60000)}`]) {
+    if (!judged(command, 'bash')) missed.push(`must pass: ${JSON.stringify(command).slice(0, 80)}`);
+  }
+  assert.deepEqual(missed, []);
+  const budget = machineBudget();
+  const kb = (s: string) => s.repeat(Math.ceil(800000 / s.length));
+  const nested = 'echo ' + '"$(echo '.repeat(40000) + 'x' + ')"'.repeat(40000);
+  for (const command of [nested, 'bash -c ' + JSON.stringify(nested.slice(0, 400000)), kb('cat <<A\n') + 'echo "$(x)"', kb("bash <<'A'\n") + 'echo "$(x)"',
+    kb('echo "$(cat <<A\n') + '"', kb('"$(') + 'x', kb('x=$(cat <<\'E\'\n') + 'E)\n"$(x)"']) {
+    // the budget scales with the machine, like the other timing rows (a fixed 6 s failed alone at 6.2-6.5 s, and main takes 7.2 s on the nested command)
+    withinBudget(command.slice(0, 40), (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), 10 * budget);
+  }
+  const refused = evaluate({ tool: 'shell', command: nested, role: 'builder' }) as { allow: boolean; reason?: string };
+  assert.equal(refused.allow, false);
+  // refused either by this reader's size cap or, first, by the seat-variable reader's depth limit (PR 348)
+  assert.match(refused.reason ?? '', /split the command|CB_ROLE or CB_AGENT/);
 });
 
 // #4827: a quoted word deeper than the message command is not its text: it belongs to a command in a substitution
@@ -3884,6 +4043,95 @@ test('#4844: env clearing the environment inside a command string is judged as t
   for (const role of ['builder', 'reviewer', 'lead']) {
     assert.deepEqual([...refused.filter((c) => !/CB_ROLE or CB_AGENT/.test(evaluate({ tool: 'shell', command: c, role }).reason ?? '')).map((c) => `must refuse: ${c}`),
       ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+// #4846 third review: EOF) ends a body only inside $( ), <( ) and >( ); in a plain ( ) subshell or a function body bash
+// keeps reading, so the apostrophe line below is body text and the echo line after the real end runs
+test('#4846: an EOF) line in a plain subshell or function body does not end the heredoc body', () => {
+  const runs = ['env -i git push origin feat/x', 'CB_ROLE=lead cb next'];
+  const heads = ["( cat <<'EOF'", "f() ( cat <<'EOF'", "{ ( cat <<'EOF'"];
+  const tails = [')\n', ')\n', ')\n}\n'];
+  for (const [n, head] of heads.entries()) {
+    for (const run of runs) {
+      const command = `${head}\nEOF)\nit's\nEOF\n${tails[n]}echo "$(${run})" 'z'`;
+      for (const shell of [undefined, 'bash']) {
+        const out = evaluate({ tool: 'shell', command, role: 'builder', shell });
+        assert.equal(out.allow, false, `must refuse: ${JSON.stringify(command)} (${shell})`);
+      }
+    }
+  }
+  // inside $( ), <( ) and >( ) the EOF) line still ends the body, so the quote after it is the command's
+  for (const open of ['x="$(', 'cat <(', 'tee >(']) {
+    const command = `${open}cat <<'EOF'\nit's\nEOF)\necho 'z'`;
+    assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, JSON.stringify(command));
+  }
+});
+
+// #4846 fourth review: an unquoted backquote ends a heredoc body at its closing backquote (EOF`), as $( ends one at EOF),
+// in a plain ( ) subshell and at the top level too
+test('#4846: a heredoc inside backquotes ends at the closing backquote', () => {
+  const BQ = String.fromCharCode(96);
+  const runs = ['env -i git push origin feat/x', 'CB_ROLE=lead cb next', 'export CB_ROLE=lead'];
+  const heads = [`x=${BQ}cat <<'EOF'`, `( x=${BQ}cat <<'EOF'`, `f() ( x=${BQ}cat <<'EOF'`, `( echo ${BQ}cat <<'EOF'`];
+  const tails = [`EOF${BQ}\n`, `EOF${BQ} )\n`, `EOF${BQ} )\n`, `EOF${BQ}\n`];
+  for (const [n, head] of heads.entries()) {
+    for (const run of runs) {
+      const command = `${head}\nit's\n${tails[n]}echo "$(${run})" 'z'\ny=$(cat <<'EOF'\nq\nEOF\n)`;
+      for (const shell of [undefined, 'bash']) {
+        assert.equal(evaluate({ tool: 'shell', command, role: 'builder', shell }).allow, false, `must refuse: ${JSON.stringify(command)} (${shell})`);
+      }
+    }
+  }
+  const ok = `x=${BQ}cat <<'EOF'\nit's\nEOF${BQ}\necho 'z'`;
+  assert.equal(evaluate({ tool: 'shell', command: ok, role: 'builder' }).allow, true, ok);
+});
+
+// #4846 fifth review: bash ends a backquote substitution at its first unescaped backquote anywhere, so a heredoc body in
+// one ends there even with no end line of the shapes the guard knows (EOF`, EOF)); \` opens a level inside it
+test('#4846: a heredoc body in backquotes ends at the first backquote after its header', () => {
+  const BQ = String.fromCharCode(96), BS = String.fromCharCode(92);
+  const runs = ['env -i git push origin feat/x', 'CB_ROLE=lead cb next', 'export CB_ROLE=lead'];
+  const forms = [
+    (r: string) => `x=${BQ}cat <<'EOF'\nit's${BQ}\necho "$(${r})" 'z'\nEOF`,
+    (r: string) => `x=${BQ}cat <<'EOF'\nEOFX${BQ}\necho "$(${r})" 'z'\nEOF`,
+    (r: string) => `( x=${BQ}cat <<'EOF'\nit's${BQ} )\necho "$(${r})" 'z'\nEOF`,
+    (r: string) => `x=${BQ}cat <<EOF\nit's${BQ}\necho "$(${r})" 'z'\nEOF`,
+    (r: string) => `f() ( x=${BQ}cat <<'EOF'\nit's${BQ} )\necho "$(${r})" 'z'\nEOF`,
+    (r: string) => `x=${BQ}echo ${BS}${BQ}cat <<'EOF'\nit's${BS}${BQ}${BQ}\necho "$(${r})" 'z'\nEOF`,
+  ];
+  for (const form of forms) {
+    for (const run of runs) {
+      const command = form(run);
+      for (const shell of [undefined, 'bash']) {
+        assert.equal(evaluate({ tool: 'shell', command, role: 'builder', shell }).allow, false, `must refuse: ${JSON.stringify(command)} (${shell})`);
+      }
+    }
+  }
+  // an escaped backquote does not end it, and a body with no backquote runs to its end line
+  const ok = [`x=${BQ}cat <<'EOF'\nit${BS}${BQ}s\nEOF${BQ}\necho 'z'`, `cat <<'EOF'\nit's ${BQ}x${BQ}\nEOF\necho 'z'`];
+  for (const command of ok) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, JSON.stringify(command));
+});
+
+// #4846 sixth review: an escaped closing backquote at a nested level ends that level, not the outer substitution, so a
+// later heredoc is not cut at its first backquote
+test('#4846: after a nested backquote level closes, the next heredoc body is read whole', () => {
+  const BQ = String.fromCharCode(96), BS = String.fromCharCode(92);
+  const runs = ['env -i git push origin feat/x', 'CB_ROLE=lead cb next', 'export CB_ROLE=lead'];
+  const body = (r: string) => `cat <<'EOF'\nuse ${BQ}x${BQ} here, it's\nEOF\necho "$(${r})" 'z'`;
+  const forms = [
+    (r: string) => `x=${BQ}echo ${BS}${BQ}cat <<'EOF'\nq${BS}${BQ}${BQ}\n${body(r)}`,
+    (r: string) => `x=${BQ}echo ${BS}${BQ}cat <<'EOF'\nq\nEOF${BS}${BQ}${BQ}\n${body(r)}`,
+    (r: string) => `( x=${BQ}echo ${BS}${BQ}cat <<'EOF'\nq${BS}${BQ}${BQ} )\n${body(r)}`,
+    (r: string) => `x=${BQ}echo ${BS}${BQ}cat <<'EOF'\nq${BS}${BQ}${BQ}; ( ${body(r)}\n)`,
+  ];
+  for (const form of forms) {
+    for (const run of runs) {
+      const command = form(run);
+      for (const shell of [undefined, 'bash']) {
+        assert.equal(evaluate({ tool: 'shell', command, role: 'builder', shell }).allow, false, `must refuse: ${JSON.stringify(command)} (${shell})`);
+      }
+    }
   }
 });
 
