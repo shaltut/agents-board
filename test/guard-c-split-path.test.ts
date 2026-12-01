@@ -70,3 +70,39 @@ test('#5126: long runs of glued substitutions and -c layers are judged in linear
   }
   assert.deepEqual(slow, []);
 });
+
+// PR 378 review (1c272aa): the close is found inside quotes, a body over 2000 characters, and under three literal characters
+test('#5126 round two: quoted closes, long bodies and short relative names are refused; ordinary words stay allowed', () => {
+  const long = 'x'.repeat(2100);
+  const BT = '`';
+  const base = [
+    'cp x ~/.claude/set$(: "(")tings.json', 'cp x ~/.claude/set${z:+"}"}tings.json', `cp x ~/.claude/set$(: ${long})tings.json`, `cp x ~/.claude/set${BT}: ${long}${BT}tings.json`,
+    'cp x .c$()l$()aude/settings.json', 'cp x .c$()laude/settings.json', 'cp x "$PWD/.c$()laude/settings.json"', 'cp x r/.c$()laude/settings.json', 'echo x >> .c$()laude/settings.json',
+    "cp x ~/.claude/set$(: ')')tings.json", 'cp x ~/.claude/set$(: \))tings.json',
+  ];
+  const refused = base.flatMap((c) => [c, `bash -c '${c.replace(/'/g, `'\''`)}'`, `eval '${c.replace(/'/g, `'\''`)}'`]);
+  const allowed = ['cp a$()b c', 'cp x dist/set$(: "(")tings.json', 'cp x .c$()ache/data.json', 'cp x r/a$()b/settings.json', 'ls $(pwd)/dist', 'echo $(date)x.txt', `cp x notes/${BT}date${BT}.txt`];
+  eachRole((role, shell) => [...refused.filter((c) => ask(c, role, shell).allow).map((c) => `must refuse: ${c.slice(0, 90)}`), ...allowed.filter((c) => !ask(c, role, shell).allow).map((c) => `must allow: ${c}`)]);
+});
+
+test('#5126 round two: many unclosed expansions are judged in linear time', () => {
+  const cases: [string, (k: number) => string][] = [
+    ['unclosed parens', (k) => 'cp x ~/.claude/' + 'a$(: ('.repeat(8000 * k)], ['unclosed backticks', (k) => 'cp x ~/.claude/' + 'a`b '.repeat(10000 * k)], ['quoted closes', (k) => 'cp x ~/.claude/' + 'a$(: "'.repeat(8000 * k)],
+    ['long bodies', (k) => 'cp x ~/' + 'a$(' + 'z'.repeat(1900) + ' '.repeat(1) + ')'.repeat(1) + 'b '.repeat(60 * k)], ['short names', (k) => 'cp x ' + '.c$()l '.repeat(15000 * k)],
+  ];
+  const time = (c: string) => {
+    const from = performance.now();
+    ask(c, 'builder');
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
+});

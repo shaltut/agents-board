@@ -4465,7 +4465,7 @@ function namesFenceAtSegment(bare) {
   }
   return false;
 }
-function globbed(raw, read, refusal = FENCE) {
+function globbed(raw, read, refusal = FENCE, glued = false) {
   if (!GLOB_CHAR.test(raw)) return null;
   const done = new Set();
   const plains = new Map(); // words that fold to a plain path: all rewritten together and the text read once, after the loop
@@ -4495,7 +4495,8 @@ function globbed(raw, read, refusal = FENCE) {
     for (const start of starts) {
       const part = bare.slice(start).replace(/^(?:\$\{?(?:env:)?(?:home|userprofile)\}?)\//, '~/');
       const lit = /^[^*?[]*/.exec(part)[0];
-      if (lit.replace(/[^\w.~-]/g, '').length < 3 || lit === part) continue;
+      // (a word made of glued expansions, #5126, is also judged by the text after its last wildcard: .c*laude/settings.json)
+      if (lit === part || (lit.replace(/[^\w.~-]/g, '').length < 3 && !(glued && part.replace(/^.*[*?[]/, '').replace(/[^\w.~-]/g, '').length >= 3))) continue;
       const tokens = globTokens(part);
       for (const sample of fencedSamples()) {
         const low = sample.toLowerCase();
@@ -4703,7 +4704,7 @@ function peeledFence(raw) {
     // #5126: a substitution or parameter glued into a name inside the layer is a wildcard there (the layer is read as typed)
     if (inner !== raw) {
       const glued = gluedAsGlob(inner);
-      const gluedWhy = glued === inner ? null : globbed(glued, fenceRead);
+      const gluedWhy = glued === inner ? null : globbed(glued, fenceRead, FENCE, true);
       if (gluedWhy) return gluedWhy;
     }
   }
@@ -4715,6 +4716,23 @@ function peeledFence(raw) {
 // glued when a letter, digit, dot, underscore or hyphen touches it on either side (a / or a blank beside it is not: ~/.claude/$f and
 // $(pwd)/dist stay as they were). Single-quoted text is literal and not read. One pass, a bounded body per substitution: linear
 const GLUE_NAME = /[\w.-]/;
+// the index after the close of an expansion whose body starts at from: quoted text and a backslash's next character are skipped (the
+// close inside "(" or "}" is no close); -1 when none within 2000 characters
+const GLUE_WORD_STOP = /[\s;&|<>]/g;
+function closeOf(raw, from, close) {
+  let depth = 1;
+  const end = Math.min(raw.length, from + 2000);
+  for (let j = from; j < end; j++) {
+    const c = raw[j];
+    if (c === '\\') j++;
+    else if (c === "'" && close !== '`') { while (++j < end && raw[j] !== "'"); }
+    else if (c === '"' && close !== '`') { while (++j < end && raw[j] !== '"') if (raw[j] === '\\') j++; }
+    else if (close === '`') { if (c === '`') return j + 1; }
+    else if (c === (close === ')' ? '(' : '{')) depth++;
+    else if (c === close && --depth === 0) return j + 1;
+  }
+  return -1;
+}
 function gluedAsGlob(raw) {
   if (!/[$`]/.test(raw)) return raw;
   let out = '', last = 0;
@@ -4730,27 +4748,28 @@ function gluedAsGlob(raw) {
       i++;
       continue;
     }
-    let end = -1;
+    let end = -1, opened = false;
     if (c === '$') {
       const d = raw[i + 1];
       if (d === '(' || d === '{') {
-        // the matching close, bounded: a body longer than 2000 characters or one that does not close is not read as one
-        const open = d, close = d === '(' ? ')' : '}';
-        let depth = 0;
-        for (let j = i + 1; j < n && j - i <= 2000; j++) {
-          if (raw[j] === open) depth++;
-          else if (raw[j] === close && --depth === 0) {
-            end = j + 1;
-            break;
-          }
-        }
+        opened = true;
+        end = closeOf(raw, i + 2, d === '(' ? ')' : '}');
       } else if (d !== undefined && /[A-Za-z_@*0-9?!#$-]/.test(d)) {
         end = i + 2;
         if (/[A-Za-z_]/.test(d)) while (end < n && /\w/.test(raw[end])) end++;
       }
     } else if (c === '`') {
-      const j = raw.indexOf('`', i + 1);
-      if (j > 0 && j - i <= 2000) end = j + 1;
+      opened = true;
+      end = closeOf(raw, i + 1, '`');
+    }
+    // an expansion that does not close within the bound (or at all) is read as one: the rest of its word is a wildcard
+    if (opened && end < 0) {
+      GLUE_WORD_STOP.lastIndex = i + 2;
+      end = GLUE_WORD_STOP.exec(raw)?.index ?? n;
+      out += raw.slice(last, i) + '*';
+      last = end;
+      i = end - 1;
+      continue;
     }
     if (end < 0) continue;
     const before = raw[i - 1] ?? ' ', after = raw[end] ?? ' ';
@@ -4764,7 +4783,7 @@ function gluedAsGlob(raw) {
 }
 const fenceWrite = (raw) => {
   const glued = gluedAsGlob(raw);
-  return fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw) ?? globbed(raw, fenceRead) ?? (glued === raw ? null : globbed(glued, fenceRead));
+  return fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw) ?? globbed(raw, fenceRead) ?? (glued === raw ? null : globbed(glued, fenceRead, FENCE, true));
 };
 // #5111: a separator inside a quoted target ends no command, but the segments are cut there, which leaves the writer in
 // one piece and the file's name in the next. A second reading, judged as well as the first, never instead, holds such a
