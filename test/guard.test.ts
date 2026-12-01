@@ -1499,12 +1499,15 @@ test('#5012: long runs of search words, roots, moves and pipes are read in linea
 // Pi's folder, at four sizes
 test('long runs that match nothing are judged in time', () => {
   const budget = machineBudget();
+  const make = (kib: number): [string, string][] => {
+    const n = Math.round(kib * 1024);
+    return [['backslashes before a quote', `cp x ${'\\'.repeat(n)}" x`], ['backslashes before a bracket', `ls x${'\\'.repeat(n)}( x`],
+      ['slashes in a move into the board Pi folder', `cd ~/.claude-board; ls; cd pi-agent${'/'.repeat(n)} x`], ['slashes in a move into the Pi folder', `cd ~/.pi; ls; cd agent${'/'.repeat(n)} x`]];
+  };
+  const runOf = (command: string) => (again: number) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' });
   for (const kib of [100, 200, 400, 800]) {
-    const n = kib * 1024;
-    for (const [name, command] of [['backslashes before a quote', `cp x ${'\\'.repeat(n)}" x`], ['backslashes before a bracket', `ls x${'\\'.repeat(n)}( x`],
-      ['slashes in a move into the board Pi folder', `cd ~/.claude-board; ls; cd pi-agent${'/'.repeat(n)} x`], ['slashes in a move into the Pi folder', `cd ~/.pi; ls; cd agent${'/'.repeat(n)} x`]]) {
-      withinBudget(`${name}, ${kib} KB`, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
-    }
+    const smaller = new Map(make(kib / 4));
+    for (const [name, command] of make(kib)) withinBudgetOrGrowth(`${name}, ${kib} KB`, runOf(command), runOf(smaller.get(name)!), budget); // #5227
   }
 });
 
@@ -2025,6 +2028,26 @@ function withinBudget(name: string, run: (again: number) => unknown, base: numbe
   assert.ok(ms < budget, said);
 }
 
+// #5227: a row that sits near its absolute budget even on a quiet machine (an 800 KB run of backslashes takes 1.6 s of a 2 s cap)
+// cannot be judged by that budget under load: it is judged by growth instead. The same case at a quarter of the size is timed
+// the same way, and the time must grow like the text: 4 times the text may take at most 8 times as long (linear is 4,
+// quadratic 16). The smaller run must really be smaller (the case's text shrinks with it), so a case of fixed size gets no pass
+const GROWTH_BOUND = 8;
+function grownLike(full: (again: number) => unknown, quarter: (again: number) => unknown) {
+  const a = bestRun(full, 1, cpuNow, () => 0), b = bestRun(quarter, 1, cpuNow, () => 0);
+  const ratio = a.ms / Math.max(b.ms, 1);
+  return { big: a.ms, small: b.ms, ratio, fine: ratio < GROWTH_BOUND && b.ms * 1.5 < a.ms };
+}
+function withinBudgetOrGrowth(name: string, run: (again: number) => unknown, quarter: ((again: number) => unknown) | undefined, base: number) {
+  const { ms, budget, load } = bestRun(run, base);
+  const said = `${name} took ${Math.round(ms)} ms at best (budget ${budget} ms; this machine's own ${base} ms, load reference ${Math.round(load)} ms)`;
+  if (ms >= base) console.log(`over this machine's own budget: ${said}`);
+  if (ms < budget) return;
+  const g = quarter ? grownLike(run, quarter) : null;
+  console.log(`over budget, judged by growth: ${name}: ${g ? `${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size (ratio ${g.ratio.toFixed(1)})` : 'no smaller form'}`);
+  assert.ok(g?.fine, `${said}; and it did not grow like the text${g ? ` (${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size)` : ''}`);
+}
+
 // bestRun on a made-up clock: each run takes the next duration, and the load reference reads the same each time
 function timedAs(durations: readonly number[], reference: number) {
   let clock = 0, asked = 0;
@@ -2057,6 +2080,15 @@ test('#5227: the timing rows count CPU time: a wait passes, quadratic work fails
   assert.ok(cheap.ms < cheap.budget, `linear work took ${cheap.ms} ms (budget ${cheap.budget})`);
   const slow = bestRun(quadratic, base, cpuNow, quiet);
   assert.ok(slow.ms >= slow.budget, `quadratic work took only ${slow.ms} ms (budget ${slow.budget}): the row would not bite`);
+});
+
+test('#5227: the growth check passes linear work and fails quadratic work, and a case that does not shrink gets no pass', () => {
+  const quadratic = (n: number) => () => { let x = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) x += (i ^ j) & 1; return x; };
+  const linear = (n: number) => () => { let x = 0; for (let i = 0; i < n * 30000; i++) x += (i ^ n) & 1; return x; };
+  assert.equal(grownLike(quadratic(8000), quadratic(2000)).fine, false, 'quadratic growth must fail');
+  assert.equal(grownLike(linear(8000), linear(2000)).fine, true, 'linear growth must pass');
+  const fixed = grownLike(linear(4000), linear(4000));
+  assert.equal(fixed.fine, false, 'a case of fixed size is not judged by growth');
 });
 
 test('#4832: a busy machine gets more time, read from the load beside the run; a real slowdown still fails', () => {
@@ -2184,14 +2216,15 @@ test('#4813: the one-pass seg/../ fold gives what the regex gave', () => {
 
 test('long commands stay fast', () => {
   const budget = machineBudget();
-  const big = 'git add ' + 'src/feature/file-0000.ts '.repeat(8500); // about 200 KB
+  const build = (kb: number): [string, (again: number) => unknown][] => {
+  const big = 'git add ' + 'src/feature/file-0000.ts '.repeat(Math.round(8500 * kb / 200)); // about 200 KB
   const heredocThen600KB = "cat > notes.txt <<'EOF'\n" + 'a line of notes\n'.repeat(37500); // no end line
   const heredocHeaders600KB = "cat > a <<'EOF'\n".repeat(37500); // each header without its end line
   const asBuilder = (command: string) => (again = 0) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: ['development'] });
-  const kb200 = (s: string) => s.repeat(Math.ceil(200000 / s.length));
-  const escaped = '\\"'.repeat(100000);
-  const tail100KB = 'x '.repeat(50000);
-  const cases: [string, (again: number) => unknown][] = [
+  const kb200 = (s: string) => s.repeat(Math.ceil(kb * 1000 / s.length));
+  const escaped = '\\"'.repeat(Math.round(100000 * kb / 200));
+  const tail100KB = 'x '.repeat(Math.round(50000 * kb / 200));
+  return [
     // #4758: the seat rule's own reading of gh text and notes
     ['#4758, 200 KB of gh pr edit lines with a body each', asBuilder(kb200("gh pr edit 1 -b 'unset x'; "))],
     ['#4758, one gh pr edit with 200 KB of body flags', asBuilder('gh pr edit 1 ' + kb200("-b 'x' "))],
@@ -2443,7 +2476,10 @@ test('long commands stay fast', () => {
     ["#4742, escaped quotes with a quoted 'a' after each", asBuilder('echo ' + "\\\"'a'".repeat(40000))],
     ['#4742, escaped quotes, as a seat with a stdin', () => evaluate({ tool: 'shell', command: 'echo ' + escaped, role: 'builder', stdin: true })],
   ];
-  for (const [name, run] of cases) withinBudget(name, run, budget);
+  };
+  // a case that sits over its budget is judged by its growth against the same case at a quarter of the size (#5227)
+  const smaller = new Map(build(50));
+  for (const [name, run] of build(200)) withinBudgetOrGrowth(name, run, smaller.get(name), budget);
   // reading every git/gh/az word's arguments to the segment's end is (count x length): past 16 in one segment, block
   passes('builder', ['echo ' + 'git '.repeat(16)]);
   const many = evaluate({ tool: 'shell', command: 'echo ' + 'git '.repeat(17), role: 'builder' });
