@@ -217,7 +217,9 @@ export function editPaths(call, input) {
 const readerFor = (cwd) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync }) : null);
 
 // One hook run: raw stdin and an env (CB_ROLE, CB_AGENT, CB_PROTECTED_BRANCHES, CB_ALLOW_ASK) in, the hook's JSON object out.
-export function runAgyShim(raw, env = process.env) {
+// platform: agy runs run_command in PowerShell on Windows, so the guard is told which language the line is in (#4837: a backslash
+// before $( is no escape there)
+export function runAgyShim(raw, env = process.env, platform = process.platform) {
   try {
     if (!core) return deny(`Blocked: guard failed to load core (${detail(loadErr)})`);
     const p = parseAgyInput(raw);
@@ -236,7 +238,7 @@ export function runAgyShim(raw, env = process.env) {
     const callCwd = p.tool === 'shell' ? p.call.args?.Cwd : undefined;
     const cwd = typeof callCwd === 'string' && callCwd ? callCwd
       : isObject(p.input) && typeof p.input.cwd === 'string' && p.input.cwd ? p.input.cwd : process.cwd();
-    const v = core.evaluate({ tool: p.tool, command: p.command, role, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', cwd,
+    const v = core.evaluate({ tool: p.tool, command: p.command, shell: platform === 'win32' ? 'powershell' : 'bash', role, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', cwd,
       paths: p.tool === 'edit' ? editPaths(p.call, p.input) : undefined, readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
     if (v?.allow === true) {
       if (p.tool === 'edit') {

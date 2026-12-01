@@ -4590,7 +4590,10 @@ function bodyEnd(text, at, ps) {
       continue;
     }
     if (d === (ps ? '`' : '\\') && inner !== "'") j++;
-    else if (inner !== '') {
+    else if (d === '`' && inner === '' && !ps) {
+      // a backtick span is a body of its own: a ) in it closes nothing here (bash pairs the backticks left to right, a backslash escapes)
+      for (j++; j < text.length && text[j] !== '`'; j++) if (text[j] === '\\') j++;
+    } else if (inner !== '') {
       if (d === inner) inner = '';
     } else if (d === "'" || d === '"') inner = d;
     else if (d === '#' && (j === at + 1 || /[\s;&|(]/.test(text[j - 1]))) {
