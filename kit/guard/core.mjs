@@ -5011,7 +5011,34 @@ function quotedMask(raw) {
   return mask;
 }
 // commands that read a quoted string as code, or hand it on to one (its glob characters are the inner command's: bash -c "tee .claude/*"):
-// a quoted glob there is still a glob. git is judged by its argument: the value of an option (-m, --grep) is text, a pathspec is not
+// a quoted glob there is still a glob. So is one that find matches names with, and every quoted word of git but a message or a pattern
+// (a pathspec globs)
+const FIND_NAME = /^-i?(?:name|path|wholename|lname)$/;
+// round four: a quoted span that is text whatever it holds: the value a content cmdlet writes, and a git message, format or pattern.
+// A strictly bounded shape: the words of the segment before the quote are the cmdlet and its path, or end in -Value or the git option.
+// A double-quoted span that holds a $ or a backtick runs something and is no such text. One bounded look back per quote: linear
+const CONTENT_CMDLETS = new Set(['set-content', 'sc', 'add-content', 'ac']);
+const VALUE_CMDLETS = new Set([...CONTENT_CMDLETS, 'new-item', 'ni', 'set-item', 'si', 'set-itemproperty', 'sp']);
+const GIT_TEXT_OPTION = /^--(?:grep|format|pretty|author|committer|message)=?$/;
+function quotedText(raw, mask, from, open) {
+  if (open - from > 300) return false;
+  const words = raw.slice(from, open).trim().split(/\s+/);
+  const name = cmdName(words[0]), prev = words.length > 1 ? words.at(-1) : '';
+  let text = false;
+  if (VALUE_CMDLETS.has(name)) {
+    text = prev.toLowerCase() === '-value' || (CONTENT_CMDLETS.has(name) && !prev.startsWith('-')
+      && (words.length === 2 || (words.length === 3 && /^-(?:path|literalpath)$/i.test(words[1]))));
+  } else if (name === 'git') {
+    let at = 1;
+    while (words[at] === '-C' || words[at] === '-c') at += 2;
+    const sub = words[at] ?? '';
+    text = GIT_TEXT_OPTION.test(prev) || (/^(?:commit|tag|notes|merge|stash)$/.test(sub) && /^-[A-Za-z]*m$/.test(prev)) || (sub === 'log' && /^-[SG]$/.test(prev))
+      || (sub === 'grep' && words.slice(at + 1).every((w) => /^(?:-[A-Za-z]+|--[\w-]+)$/.test(w)));
+  }
+  if (!text || raw[open] !== '"') return text;
+  for (let i = open + 1; i < raw.length && mask[i] === open + 1; i++) if (raw[i] === '$' || raw[i] === '\x60') return false;
+  return true;
+}
 const STRING_READERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash', 'mksh', 'fish', 'csh', 'tcsh', 'pwsh', 'powershell', 'cmd', 'eval', 'iex', 'invoke-expression',
   'ssh', 'sudo', 'doas', 'env', 'xargs', 'nohup', 'time', 'timeout', 'nice', 'command', 'exec', 'watch', 'script', 'flock', 'busybox', 'su', 'runas', 'start-process', 'wsl']);
 const wordBefore = (raw, at) => /(\S+)\s*$/.exec(raw.slice(Math.max(0, at - 200), at))?.[1] ?? '';
@@ -5028,6 +5055,8 @@ function globbed(raw, read, refusal = FENCE, shell = null) {
   if (!GLOB_CHAR.test(raw)) return null;
   const mask = quotedMask(raw);
   let command = '', prevEnd = 0, positional = 0; // the command word of the segment the word is in, and how many operands it has had
+  let segmentFrom = 0;
+  const textSpans = new Set(), readerSpans = new Set(), findSpans = new Map(); // quoted spans: text, handed to a string reader, a find name
   const done = new Set();
   const plains = [new Map(), new Map()]; // words that fold to a plain path, by reading (PowerShell, bash): each set rewritten together, the text read once, after the loop
   let matched = 0; // words that matched a fenced name
@@ -5035,19 +5064,31 @@ function globbed(raw, read, refusal = FENCE, shell = null) {
   for (const m of raw.matchAll(/[^\s;&|<>()]+/g)) {
     let word = m[0];
     const gap = raw.slice(prevEnd, m.index);
-    if (m.index === 0 || /[;&|\n(]/.test(gap)) { command = cmdName(word); positional = 0; } else if (!word.startsWith('-')) positional++;
+    if (m.index === 0 || /[;&|\n(]/.test(gap)) { command = cmdName(word); positional = 0; segmentFrom = m.index; } else if (!word.startsWith('-')) positional++;
     prevEnd = m.index + word.length;
+    // asked where the quote opens: a separator inside it starts no new command for it
+    for (let i = m.index; i < prevEnd; i++) {
+      if (mask[i] !== i + 1) continue;
+      if (STRING_READERS.has(command)) readerSpans.add(i + 1); else if (quotedText(raw, mask, segmentFrom, i)) textSpans.add(i + 1);
+    }
     // a file operand where a path is meant, whatever the command: the target of a redirect, and a sed's files (its first operand is the program)
     const pathOperand = /[<>]\s*$/.test(gap) || (command === 'sed' && positional >= 2 && !/^(?:-[eEf]|--expression|--file)$/.test(wordBefore(raw, m.index)));
     if (!GLOB_CHAR.test(word)) continue;
     // a glob character inside quotes is literal in bash; elsewhere only an argument of a path cmdlet or a writer globs (a quoted argument of a
     // native program, a method, a pattern or a message is text): it is read as the plain character it stands for
-    if (!STRING_READERS.has(command) && (shell === 'bash' || (!GLOB_COMMANDS.has(command) && !pathOperand))) {
+    const literal = !STRING_READERS.has(command) && command !== 'git' && (shell === 'bash' || (!GLOB_COMMANDS.has(command) && !pathOperand));
+    if (literal || textSpans.size) {
       let masked = '';
       for (let i = 0; i < word.length; i++) {
         const span = mask[m.index + i];
-        // (git: a quoted pathspec globs too; only an option's value, -m "..." or --grep "...", is text)
-        const text = span && QUOTED_GLOB[word[i]] && (command !== 'git' || wordBefore(raw, span - 1).startsWith('-')) && wordBefore(raw, span - 1) !== '--';
+        let text = false;
+        if (span && QUOTED_GLOB[word[i]]) {
+          if (textSpans.has(span)) text = true;
+          else if (literal && !readerSpans.has(span)) {
+            if (!findSpans.has(span)) findSpans.set(span, FIND_NAME.test(wordBefore(raw, span - 1)));
+            text = !findSpans.get(span);
+          }
+        }
         masked += text ? QUOTED_GLOB[word[i]] : word[i];
       }
       if (masked !== word) { if (!GLOB_CHAR.test(masked)) continue; word = masked; }

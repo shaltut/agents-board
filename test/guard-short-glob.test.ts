@@ -45,6 +45,25 @@ test('#5261: quoted text is not read as a glob', () => {
     assert.equal(refused(command, role), true, `${role} must be refused: ${command}`);
   for (const command of ['sed -e \'s/a/b/\' -e \'s/.*//\' f.txt', 'sed -n \'/x*/p\' f.txt', 'git log --grep "cp x .?laude/set*"', 'git commit -m "tee .claude/* is refused"', 'git log --format="%h*" -n 3'])
     assert.equal(refused(command, 'builder'), false, `must pass: ${command}`);
+  // round four, the review's rows: commands that expand a quoted glob themselves (git pathspecs, -c and eval strings, cmd, find -name)
+  for (const role of ROLES) for (const shell of [undefined, 'bash']) for (const command of [
+    "git checkout -- '.claude/set*'", "git restore -- '.claude/*.json'", 'git checkout -q \'.claude/set*\'', 'git restore --staged --worktree \'.claude/*.json\'', "git checkout -m '.claude/set*'",
+    'bash -c "echo NEW | tee .claude/*"', 'cmd /c copy /y settings.json ".claude\\*.json"', "bash -c 'cp x .?laude/settings.json'", "eval 'cp x .?laude/settings.json'",
+    'sh -c "rm -rf .?laude"', "find . -maxdepth 1 -name '.?laude' -exec rm -rf {} +", "find . -path './.?laude/*' -delete", "pwsh -c 'Set-Content .?laude/settings.json x'",
+  ]) assert.equal(refused(command, role, shell), true, `${role} ${shell ?? 'unnamed'} must be refused: ${command}`);
+  // a content cmdlet's value and a git message are text; its path, whatever stands before it, and a value that runs something are not
+  for (const role of ROLES) for (const shell of [undefined, 'powershell']) {
+    for (const command of [
+      "Set-Content notes.md 'run rm -rf .?laude'", "Add-Content log.md '- cp x */settings.json refused'", "Set-Content notes.md -Value '*/settings.json'",
+      "Add-Content -Path log.md -Value '*/settings.json'", "Set-Content -Path log.md '- cp x */settings.json refused'", "Add-Content log.md 'step 1; rm .?laude'",
+      'git log --pretty="%h *" -n 3', "git grep '.*'", "git grep -n 'a.*b' src", "find . -name '*.ts'", "find . -name '*.json' -delete",
+      ...(role === 'builder' ? ['git commit -am "tee .claude/* is refused"', 'git commit -m "x; rm .?laude"'] : []),
+    ]) assert.equal(refused(command, role, shell), false, `${role} ${shell ?? 'unnamed'} must pass: ${command}`);
+    for (const command of [
+      "Set-Content '.?laude/set*' x", "Set-Content -Path '.?laude/set*' -Value x", "Add-Content -Value x -Path '.?laude/set*'", "Set-Content -Value x '.?laude/set*'",
+      "Set-Content -Encoding utf8 '.?laude/set*' x", 'Set-Content notes.md "$(Remove-Item .?laude/set*)"', "Set-Content notes.md x; Remove-Item '.?laude/set*'",
+    ]) assert.equal(refused(command, role, shell), true, `${role} ${shell ?? 'unnamed'} must be refused: ${command}`);
+  }
   // an unquoted glob and a mixed word are still globs, in bash too
   for (const command of ['cp x .?laude/set*', 'cp x .?laude/"set"*']) assert.equal(refused(command, 'builder', 'bash'), true, `bash must refuse: ${command}`);
 });
@@ -68,6 +87,11 @@ test('#5261: many short globs are read in linear time', () => {
     ['800 KB of quote marks around globs', 'ls ' + '"*"?\'*\' '.repeat(110000)],
     ['800 KB of unclosed double quotes and stars', 'ls "' + '*/?'.repeat(260000)],
     ['800 KB of segments with a command word each', 'sed -i \'s/.*//\' f; '.repeat(40000)],
+    ['800 KB of quoted values after one cmdlet', 'Set-Content a ' + "'*' ".repeat(200000)],
+    ['800 KB of cmdlet segments with a quoted value', "Set-Content a '*/x';".repeat(40000)],
+    ['800 KB of one double-quoted value', 'Set-Content a "' + '*/? '.repeat(200000) + '"'],
+    ['800 KB of find names', 'find . ' + "-name '*/?' ".repeat(60000)],
+    ['800 KB of quoted globs in one find word', 'find . -name \'' + '*?'.repeat(400000) + "'"],
   ]) {
     const t = performance.now();
     evaluate({ tool: 'shell', command, role: 'builder' });
