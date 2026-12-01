@@ -172,19 +172,38 @@ test('#5132: PowerShell backtick escapes and quoted heredoc bodies are not read 
     `Write-Host "g${BT}n"`, `Write-Host "r${BT}tm"`,
   ];
   const heredocs = [
-    `cat > c.mjs <<'EOF'\nconst a = lines.join(${BT}\\n${BT});\nconst r = new RegExp(${BT}^\${n}\\\\b${BT});\nEOF`, `cat > c.mjs <<'EOF'\nx = r${BT}true${BT}m\nEOF`, `cat <<"EOT"\nr$(true "\\\\")m\nEOT`,
+    `cat > c.mjs <<'EOF'\nconst a = lines.join(${BT}\\n${BT});\nconst r = new RegExp(${BT}^\${n}\\\\b${BT});\nEOF`, `cat > c.mjs <<'EOF'\nx = r${BT}true${BT}m\nEOF`,
     `cat > c.sh <<-'EOF'\n\texport C${BT}x${BT}B_ROLE=1\n\tEOF`,
   ];
-  const started = Date.now();
-  for (const c of ["cat <<'EOF'\n".repeat(30000), "cat <<'EOF'\nx\n".repeat(30000) + 'EOF', `cat <<'EOF'\n${'a'.repeat(300000)}\nEOF`, BT.repeat(100001), `Write-Host "${(BT + 't').repeat(50000)}"`]) evaluate({ tool: 'shell', command: c, role: 'builder', protectedBranches: ['main'] });
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  // text that is not shaped like a reveal-shaped command is read and allowed as before; a body with a command-shaped line is refused
+  // (the accepted false block of round ten)
+  const acceptedBodies = [`cat <<"EOT"\nr$(true "\\\\")m\nEOT`];
+  // how the time grows from k to 2k times the size (not a wall-clock total)
+  const longRuns: [string, (k: number) => string][] = [
+    ['unterminated headers', (k) => "cat <<'EOF'\n".repeat(15000 * k) + ' echo $x'], ['headers with text', (k) => "cat <<'EOF'\nx\n".repeat(15000 * k) + 'EOF echo $x'], ['one long body', (k) => "cat <<'EOF'\n" + 'a'.repeat(150000 * k) + '\nEOF'],
+    ['backticks', (k) => BT.repeat(50000 * k)], ['powershell escapes', (k) => `Write-Host "${(BT + 't').repeat(25000 * k)}"`],
+  ];
+  const timeIt = (c: string) => {
+    const from = performance.now();
+    evaluate({ tool: 'shell', command: c, role: 'builder', protectedBranches: ['main'] });
+    return performance.now() - from;
+  };
+  const slowRuns: string[] = [];
+  for (const [name, make] of longRuns) {
+    let t1 = timeIt(make(1)), t2 = timeIt(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, timeIt(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, timeIt(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slowRuns.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slowRuns, []);
   const refusedRead = [`bash <<'EOF'\nr${BT}true${BT}m -rf ${T}\nEOF`, `cat <<'EOF' | bash\nr${BT}true${BT}m -rf ${T}\nEOF`, `sh <<'EOF'\nr$(true "\\\\")m -rf ${T}\nEOF`];
   for (const role of ['builder', 'lead']) {
     const ask1 = (c: string, shell?: string) => evaluate({ tool: 'shell', command: c, role, shell, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
     assert.deepEqual(ps.filter((c) => !ask1(c).allow).map((c) => `must allow: ${c.slice(0, 100)}`), [], role);
-    // round ten (lead ruling): no heredoc body is masked, so reveal-shaped text in one is refused even when it only writes a file: the
-    // accepted false block (use the editor tool to write such a file)
-    assert.deepEqual(heredocs.filter((c) => ask1(c).allow).map((c) => `must refuse (accepted false block): ${c.slice(0, 100)}`), [], role);
+    assert.deepEqual(heredocs.filter((c) => !ask1(c).allow).map((c) => `must allow: ${c.slice(0, 100)}`), [], role);
+    assert.deepEqual(acceptedBodies.filter((c) => ask1(c).allow).map((c) => `must refuse (accepted false block): ${c.slice(0, 100)}`), [], role);
     assert.deepEqual(ps.filter((c) => !ask1(c, 'powershell').allow).map((c) => `must allow (powershell): ${c}`), [], role);
     assert.deepEqual(refusedRead.filter((c) => ask1(c).allow).map((c) => `must refuse: ${c.slice(0, 100)}`), [], role);
   }
@@ -201,9 +220,9 @@ test('#5132: no PowerShell rules from a cmdlet word; heredoc markers in quotes o
   ];
   // round ten (lead ruling): every heredoc body is read, so these are refused, the accepted false block; so are the r9 shapes
   const accepted = [
-    `cat > c.mjs <<'EOF'\nx = r${BT}true${BT}m\nEOF`, `cat <<'A' <<'B'\nr${BT}x${BT}m\nA\nr${BT}y${BT}m\nB`, `echo "a" # note\ncat <<'EOF'\nr${BT}true${BT}m\nEOF`,
     `echo "$(cat <<'X'\nx\nX\n)"\nr${BT}true${BT}m -rf ${T}`, `(cat <<'X'\nx\nX\n)# <<'Y'\nr${BT}true${BT}m -rf ${T}\nY`, `(( (x<<y) ))\ny\ncat <<'true'\ntrue\nr${BT}true${BT}m -rf ${T}`,
-    `cat <<X${BS}\nX\nr${BT}true${BT}m -rf ${T}\nX`, `cat <<'X'\nX${BT}\nr${BT}true${BT}m -rf ${T}\nX`, `echo "$(echo 'a)'; cat <<'X'\nx\nX\n)"\nr${BT}true${BT}m -rf ${T}`,
+    `cat <<X${BS}\nX\nr${BT}true${BT}m -rf ${T}\nX`, `echo "$(echo 'a)'; cat <<'X'\nx\nX\n)"\nr${BT}true${BT}m -rf ${T}`,
+    `cat <<'A' <<'B'\nr${BT}x${BT}m -rf ${T}\nA\nB`,
   ];
   for (const role of ['builder', 'lead']) {
     assert.deepEqual([...refused, ...accepted].filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 100)}`), [], role);

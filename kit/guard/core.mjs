@@ -5399,100 +5399,12 @@ function substitutionEnds(text) {
 class Refusal extends Error {}
 const GLUE_MASK = '\x01';
 const GLUE_CODE_FLAG = /(?:^|\s)(?:-[A-Za-z]*c|-command|--command|eval|-exec|-execdir|-ok|-okdir|\/[ck])\s*$/i;
-// A quoted-delimiter here-document body (<<'EOF') is text, as the shell never expands it, unless a shell reads it (the command
-// before or after the marker is, or pipes to, one): its lines are masked. A PowerShell command (ps) has no backslash escape, and its
-// backtick escapes the next character instead of starting a substitution
-const MASK_HEREDOC_HEADER = /^<<(-?)[ \t]*(?:'([\w.-]{1,64})'|"([\w.-]{1,64})"|([A-Za-z_0-9][\w.-]{0,63}))(?=$|[ \t\r\n;&|()<>])/;
-const HEREDOC_READ_BY_SHELL = /(?<![\w.-])(?:ba|z|da|k|c|fi)?sh(?:\.exe)?(?![\w.-])|(?<![\w.-])(?:eval|source|pwsh|powershell|cmd)(?![\w.-])|(?:^|[;&|(\s])\.[ \t]/i;
-function maskHeredocs(text, out) {
-  if (!text.includes('<<')) return;
-  // One pass over the code: quotes are tracked (across lines), a # that starts a word outside quotes is a comment to the line end,
-  // and a << is a here-document header only outside both. At the end of the line the bodies of its headers follow, each to the
-  // line bash ends it at; a quoted one nobody reads is masked. What the guard cannot parse exactly (a delimiter with a quote or a
-  // backslash glued to it, an unterminated body) ends the search: nothing after it is masked, so a line bash runs is never taken
-  // for text. The line's end, and whether a shell reads the line, are found once per line: linear
-  let quote = '', pending = [], lineFrom = 0, lineTo = -1, lineShell = false, arith = 0, sub = 0;
-  const lineOf = (i) => {
-    if (i > lineTo) {
-      lineFrom = text.lastIndexOf('\n', i) + 1;
-      const nl = text.indexOf('\n', i);
-      lineTo = nl < 0 ? text.length : nl;
-      lineShell = HEREDOC_READ_BY_SHELL.test(text.slice(lineFrom, lineTo));
-    }
-    return lineShell;
-  };
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (quote !== '') {
-      if (c === '\\' && quote === '"') i++;
-      else if (c === quote) quote = '';
-      continue;
-    }
-    if (c === '\\') i++;
-    else if (c === "'" || c === '"') quote = c;
-    else if (c === '#' && (i === 0 || /[\s;&|(]/.test(text[i - 1]))) {
-      const nl = text.indexOf('\n', i);
-      if (nl < 0) break;
-      i = nl - 1;
-    } else if (c === '(' && text[i + 1] === '(') {
-      // arithmetic ((  )) or $(( )): a << in it is a shift
-      arith++;
-      i++;
-    } else if (c === ')' && text[i + 1] === ')' && arith > 0) {
-      arith--;
-      i++;
-    } else if (c === '$' && text[i + 1] === '(' && text[i + 2] !== '(') {
-      sub++;
-      i++;
-    } else if (c === ')' && sub > 0) sub--;
-    else if (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<' && text[i + 2] !== '(') {
-      const m = MASK_HEREDOC_HEADER.exec(text.slice(i, i + 90));
-      // Mask a body only where bash surely opens it. A << in arithmetic, glued after a word (1<<2, x<<y), with a number for its
-      // delimiter (bash reads cat <<2 as a here-document, and let x=1<<2 as a shift) or one that does not parse: nothing after it is
-      // masked (a false block in such text is accepted; a masked command is not)
-      if (!m || arith > 0 || /[\w)\]}$]/.test(text[i - 1] ?? ' ') || /^\d+$/.test(m[2] ?? m[3] ?? m[4] ?? '')) return;
-      pending.push({ id: m[2] ?? m[3] ?? m[4], quoted: m[2] !== undefined || m[3] !== undefined, dash: m[1] === '-', shell: lineOf(i) });
-      i += m[0].length - 1;
-    } else if (c === '\n' && pending.length > 0) {
-      let at = i + 1;
-      for (const h of pending) {
-        let pos = at, found = false;
-        while (pos < text.length) {
-          const nl = text.indexOf('\n', pos), end = nl < 0 ? text.length : nl;
-          // tabs are stripped only by <<-; bash 5.2 also ends the body at the delimiter followed by ) inside a $( )
-          let line = text.slice(pos, end).replace(/\r$/, '');
-          if (h.dash) line = line.replace(/^\t+/, '');
-          if (line === h.id) {
-            found = true;
-            break;
-          }
-          // bash 5.2 ends a body at the delimiter followed by ) only inside $( ): outside it the line is body, and a guard that reads
-          // it differently cannot say where the body ends, so nothing after it is masked
-          if (line.startsWith(h.id + ')')) {
-            if (sub > 0) {
-              found = true;
-              break;
-            }
-            return;
-          }
-          pos = end + 1;
-        }
-        if (!found) return;
-        if (h.quoted && !h.shell) for (let k = at; k < pos; k++) out[k] = GLUE_MASK;
-        // the body is not code: the scan goes on after its delimiter line
-        const nl2 = text.indexOf('\n', pos);
-        at = nl2 < 0 ? text.length : nl2 + 1;
-      }
-      pending = [];
-      i = at - 2;
-      if (at >= text.length) return;
-    }
-  }
-}
+// A PowerShell command (ps) has no backslash escape, and its backtick escapes the next character instead of starting a
+// substitution. No here-document body is masked: the guard reads every body as code (a body with reveal-shaped text is refused even
+// when it only writes a file: the accepted false block, #5132 round ten)
 function maskLiteral(text, ps = false) {
-  if (!/['\\`<]/.test(text)) return text;
+  if (!/['\\`]/.test(text)) return text;
   const out = text.split(''), stack = ['c'];
-  maskHeredocs(text, out);
   for (let i = 0; i < text.length; i++) {
     if (out[i] === GLUE_MASK) continue;
     const c = text[i], top = stack[stack.length - 1];
