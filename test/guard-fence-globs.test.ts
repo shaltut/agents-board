@@ -68,3 +68,20 @@ test('a wildcard word over a cap is refused, not skipped; a one-letter class rea
   // a long wildcard word that names nothing fenced (a URL with a query) is no refusal
   assert.equal(run('builder', `curl "https://x.example/${'a'.repeat(300)}?q=1&r=*"`).allow, true);
 });
+
+// PR 354 round three
+test('a long wildcard word is refused only when a fenced name starts a path segment; folds come first', () => {
+  const dots = './'.repeat(130);
+  for (const role of ROLES) for (const c of [`cp x ${dots}.[c]laude/set*`, `cp x ${dots}[o]pencode.json`, `cp x ${dots}.[p]i/agent/settings.json`, `tee ${dots}.claude/set*`]) assert.equal(run(role, c).allow, false, `${role}: ${c.slice(0, 40)}`);
+  const long = (s: string) => `${'a'.repeat(300)}${s}`;
+  for (const c of [`curl "https://x.example/${long('?q=hooks,config,*')}"`, `rg "${long('.*hooks.*opencode.*')}" src`, `az vm list --query "[?name=='${long('')}'].{n:name}"`, `curl https://x.example/${long('/a-claude-doc/*')}`]) assert.equal(run('builder', c).allow, true, c.slice(0, 50));
+});
+
+test('many one-letter-class words are read in linear time', () => {
+  const words = Array.from({ length: 6000 }, (_, i) => `file${i}[x]`).join(' ');
+  for (const c of [`echo ${words}`, `${'echo a[b]c '.repeat(20000)}`]) {
+    const t = process.hrtime.bigint();
+    run('builder', c);
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 4000, c.slice(0, 30));
+  }
+});

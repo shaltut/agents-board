@@ -4335,15 +4335,28 @@ function globMatches(tokens, s) {
   while (tokens[t]?.[0] === '*') t++;
   return t === tokens.length;
 }
+// PR 354 round three: a fenced name that starts a path segment of the word (its start, or after a /), tried with sticky
+// patterns so no slice is made: linear in the word
+const SEGMENT_HINT = new RegExp(`(?:${RAW_HINT.source})`, 'iy');
+const SEGMENT_GIT_HINT = new RegExp(`(?:${GIT_FILE_HINT.source})`, 'iy');
+function namesFenceAtSegment(bare) {
+  for (let from = 0; from <= bare.length; from++) {
+    if (from > 0 && bare[from - 1] !== '/') continue;
+    SEGMENT_HINT.lastIndex = from;
+    if (SEGMENT_HINT.test(bare)) return true;
+    SEGMENT_GIT_HINT.lastIndex = from;
+    if (SEGMENT_GIT_HINT.test(bare)) return true;
+  }
+  return false;
+}
 function globbed(raw, read, refusal = FENCE) {
   if (!GLOB_CHAR.test(raw)) return null;
   const done = new Set();
+  const plains = new Map(); // words that fold to a plain path: all rewritten together and the text read once, after the loop
   let matched = 0; // words that matched a fenced name
   for (const m of raw.matchAll(/[^\s;&|<>()]+/g)) {
     const word = m[0];
     if (!GLOB_CHAR.test(word) || done.has(word)) continue;
-    // a wildcard word too long to read that could name a fenced file (a long URL query is no such word) is refused, not skipped
-    if (word.length > MAX_GLOB_WORD) { if (RAW_HINT.test(word) || GIT_FILE_HINT.test(word)) return refusal; continue; }
     if (done.size >= MAX_GLOB_WORDS) return refusal;
     done.add(word);
     // as the glob sees it: every quote gone, / for \, a drive and a leading ./ dropped
@@ -4351,12 +4364,11 @@ function globbed(raw, read, refusal = FENCE) {
       .replace(/(?:^|\/)(?:\.\/)+/g, (m) => (m.startsWith('/') ? '/' : '')) // (/./ runs folded)
       .replace(/\[([^\]!^\\-])\]/g, '$1') // (a one-letter class [c] is that letter)
       .toLowerCase();
+    // a wildcard word still over the cap after the folds is refused only if a fenced name starts a path segment of it (a long
+    // URL query or pattern is no such word); the folds come first, so ./ runs and [c] classes cannot hide the name
+    if (bare.length > MAX_GLOB_WORD) { if (namesFenceAtSegment(bare)) return refusal; continue; }
     // only one-letter classes: the word is a plain path now, judged as it reads (.claude/[s]ettings.json)
-    if (!GLOB_CHAR.test(bare)) {
-      const plain = read(raw.split(word).join(bare));
-      if (plain) return plain;
-      continue;
-    }
+    if (!GLOB_CHAR.test(bare)) { plains.set(word, bare); continue; }
     // the fenced name may start at any folder: try each start (after a /, and at 0)
     let hits = 0; // samples tried for this word: a command that reads passes on the first few, one that writes fails on the first
     const starts = [0];
@@ -4379,6 +4391,11 @@ function globbed(raw, read, refusal = FENCE) {
         if (why) return why;
       }
     }
+  }
+  // every one-letter-class word rewritten at once (a word is cut out whole: split on it, joined with its plain path), read once
+  if (plains.size) {
+    const text = raw.replace(/[^\s;&|<>()]+/g, (w) => plains.get(w) ?? w);
+    return read(text) || null;
   }
   return null;
 }
