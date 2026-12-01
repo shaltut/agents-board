@@ -855,11 +855,47 @@ const SCRIPT_NAMERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'npx', 'pnpx', 'bun
 // script takes any prefix of --command (getopt), so each one is the option
 const STRING_FLAG = /^(?:-[a-z]*c|--c(?:o|om|omm|omma|omman|ommand)?)$/;
 const ATTACHED_STRING = /^(?:--c(?:o|om|omm|omma|omman|ommand)?=|-[a-z]*c(?=["']))/; // the option's string written on to it
+// #5131: the same on the word with its quotes and backslashes taken out (script '-qcgit push x', -q'c''git push', -qcgit\ push,
+// '--command=git push'): the first c of the cluster is the option, the rest is the string
+const ATTACHED_UNQUOTED = /^(?:--c(?:o|om|omm|omma|omman|ommand)?=|-[a-z]*?c(?=[\s\S]))/;
+const gluedLength = (raw, word) => (ATTACHED_STRING.exec(raw) ?? ATTACHED_UNQUOTED.exec(word))?.[0].length ?? 0;
 // the same option as a word the shell has unquoted, with what is written on to it; and watch's options that take a value
 const STRING_OPTION = /^(?:-[A-Za-bd-z]*c|--c(?:o|om|omm|omma|omman|ommand)?(?:=|$))([\s\S]*)$/;
 const WATCH_OPT_ARG = /^(?:-[A-Za-z]*[nqs]|--interval|--equexit|--shotsdir)$/;
 const PIPE_RUNNERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'cmd', 'iex', 'invoke-expression']);
+// #5131: bash, sh and zsh take the first word that is not an option after a -c as the command string: past option words (-x,
+// +x, clusters), the argument of each o and O (-o posix, -coO a b, +o posix), -- and a lone -. A word holding an expansion
+// ($e, ${e:+-v}, $(...)) before the string makes the string unknown: every later word is then read as the string, so the command
+// is refused when any of them would be
+const SHELL_PLAIN = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+const SHELL_LONG_FLAGS = /^--(?:posix|norc|noprofile|login|verbose|restricted|noediting|debugger|help|version|dump-strings|dump-po-strings|no-rcfile|pretty-print)$/;
+function shellStrings(w, name) {
+  const at = new Array(w.length).fill(false);
+  // c: a -c was seen; args: option values still to come (each o or O in a cluster takes its own word); end: -- or - was seen;
+  // unknown: a word with an expansion ($ or a backtick, alone or glued into an option word, before or after the c) stood from the
+  // shell's name on, so which word is the string cannot be told: every later word is
+  let opt = null;
+  for (let k = 0; k < w.length; k++) {
+    if (opt) {
+      const x = w[k];
+      if (opt.unknown) at[k] = true;
+      else if (/[$\x60]/.test(x)) { opt.unknown = true; at[k] = true; } // any word with an expansion, alone or inside an option word
+      else if (opt.args > 0) opt.args--;
+      else if (!opt.end && (x === '--' || x === '-')) opt.end = true;
+      else if (!opt.end && /^[-+][A-Za-z]+$/.test(x)) {
+        if (x[0] === '-' && x.includes('c')) opt.c = true;
+        opt.args += (x.match(/[oO]/g) ?? []).length;
+      } else if (!opt.end && x.startsWith('--') && SHELL_LONG_FLAGS.test(x)) { /* no value */ }
+      else if (!opt.end && /^--(?:rcfile|init-file)$/.test(x)) opt.args++;
+      else { if (opt.c) at[k] = true; opt = null; }
+      if (opt && opt.end && opt.c && x !== '--' && x !== '-') { at[k] = true; opt = null; }
+    }
+    if (SHELL_PLAIN.has(name[k])) opt = { c: false, args: 0, end: false, unknown: false };
+  }
+  return at;
+}
 function runnerArg(raw, w, name, piped) {
+  const stringAt = shellStrings(w, name);
   const seen = []; // seen[k]: which runners are among the names of words 0 .. k-1
   let s = { shellC: false, cmd: false, herdr: false, rest: false, string: false, watch: false };
   let lead = true, launched = false; // where a command may stand, as isCommandWord reads it, in one pass
@@ -880,10 +916,11 @@ function runnerArg(raw, w, name, piped) {
     const flag = (w[i - 1] ?? '').toLowerCase();
     const before = seen[Math.max(0, i - 1)]; // the words before the flag
     // 'code' (#4844): a shell's own command string, which runs for certain
-    if (/^-(?:[a-z]*c|co|com|comm|comma|comman|command)$/.test(flag) && before.shellC) return 'code';
+    if (/^-(?:[a-z]*c[a-z]*|co|com|comm|comma|comman|command)$/.test(flag) && before.shellC) return 'code'; // #5131: -cv, -ce too
+    if (stringAt[i]) return 'code'; // #5131: past the options that follow a -c
     if (/^\/\/?[ck]$/.test(flag) && before.cmd) return 'code';
     // 'shell' (#5116): a string handed to a shell that no walk of the whole command reads
-    if ((STRING_FLAG.test(flag) && before.string) || (seen[i].string && ATTACHED_STRING.test(raw[i])) || seen[i].watch) return 'shell';
+    if ((STRING_FLAG.test(flag) && before.string) || (seen[i].string && gluedLength(raw[i], w[i]) > 0) || seen[i].watch) return 'shell';
     if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return true; // " $ " is a backtick substitution (scanCommands)
     if (/^["']!/.test(raw[i]) && seen[i].herdr) return true;
     return seen[i].rest;
@@ -952,8 +989,9 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     }
     const isCommand = quoted(raw, w, name, piped[k]);
     for (let i = 0; i < w.length; i++) {
-      if (/["']/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i)) {
-        const inner = scanCommands(w[i], names, fn, quoted, isHit, true);
+      if (/["'\\]/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i)) {
+        // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
+        const inner = scanCommands(w[i].slice(gluedLength(raw[i], w[i])), names, fn, quoted, isHit, true);
         if (inner) return inner;
       }
     }
@@ -2865,7 +2903,7 @@ function gitCallWrites(w, atCommand, runsEnv) {
 // expansion after one of these launchers (sudo $GIT checkout ...), with the argument-position rule. A PowerShell
 // assignment ($x = ...) is not a command word.
 const LAUNCHERS = new Set(['sudo', 'doas', 'env', 'command', 'builtin', 'exec', 'nohup', 'nice', 'timeout', 'gtimeout', 'time', 'stdbuf',
-  'ionice', 'watch', 'parallel', 'strace', 'ltrace', 'xargs', 'npx', 'pnpx', 'bunx', 'pnpm', 'npm', 'yarn', 'bun', 'ssh', 'eval', 'coproc',
+  'ionice', 'taskset', 'chrt', 'watch', 'parallel', 'strace', 'ltrace', 'xargs', 'npx', 'pnpx', 'bunx', 'pnpm', 'npm', 'yarn', 'bun', 'ssh', 'eval', 'coproc',
   'chronic', 'unbuffer', 'flock', 'setsid', 'script', 'runas', 'start', 'start-process', 'find', 'fd', 'busybox', 'wsl', 'winpty']);
 const PS_ASSIGN = /^\$[\w:.{}]+(?:[+\-*/]?=.*)?$/;
 // Every git command name, read or write (PR 77 round 3: a list of only the writing ones missed merge-file, stage and a
@@ -3265,8 +3303,8 @@ function envChangesSeat(seg) {
       const x = w[j];
       if (/^-[0v]*i[0iv]*S/.test(x)) return true; // env -iS: cleared, in the same word as the split
       let split = null;
-      if (x === '-S' || x === '--split-string') split = w[++j] ?? '';
-      else if (x.startsWith('--split-string=')) split = x.slice(15);
+      if (x === '-S' || ENV_SPLIT_WORD.test(x)) split = w[++j] ?? '';
+      else if (ENV_SPLIT_EQ.test(x)) split = x.slice(x.indexOf('=') + 1);
       else if (/^-[a-zA-Z0-9]*S/.test(x)) split = x.slice(x.indexOf('S') + 1) || (w[++j] ?? '');
       if (split !== null) {
         if (++splits > 64) return true; // more than any real command: blocked, so the walk from each env stays short
@@ -3275,14 +3313,19 @@ function envChangesSeat(seg) {
         w.splice(j + 1, 0, ...more);
         continue;
       }
-      if (x === '-' || x === '--ignore-environment' || /^-[a-zA-Z0-9]*i/.test(x)) return true;
+      if (x === '-' || ENV_LONG_IGNORE.test(x) || /^-[a-zA-Z0-9]*i/.test(x)) return true;
       if (/^[A-Za-z_]\w*\+?=/.test(x) && SEAT_VAR.test(x.slice(0, x.search(/\+?=/)))) return true;
       let name = null;
-      if (/^--unset(?:=|$)/.test(x)) name = x.length > 7 ? x.slice(8) : w[++j] ?? '';
+      if (ENV_UNSET_EQ.test(x)) name = x.includes('=') ? x.slice(x.indexOf('=') + 1) : w[++j] ?? '';
       else if (/^-[a-zA-Z0-9]*u/.test(x)) name = x.slice(x.indexOf('u') + 1) || (w[++j] ?? '');
       if (name !== null) {
         if (name.endsWith('\x60')) name = name.slice(0, -1); // the backtick that closes the substitution
         if (!/^[A-Za-z_]\w*$/.test(name) || SEAT_VAR.test(name)) return true;
+        continue;
+      }
+      // -C and --chdir take the folder as their value: it is not the command that ends the options
+      if (ENV_CHDIR_WORD.test(x) || /^-[0v]*C$/.test(x)) {
+        j++;
         continue;
       }
       if (x.startsWith('-') || /^[A-Za-z_]\w*=/.test(x)) continue;
@@ -3465,7 +3508,7 @@ function seatVarChangeOne(command, takerText, typed = true) {
 // herdr pane read, wsl -l, schtasks /query). Anywhere: WMI's Win32_Process Create and wmic process call create. In code
 // an interpreter runs: a child given an env of its own (env: {} or env= without process.env or os.environ, clearEnv,
 // unsetenv_others, os.exec*e and os.spawn*e), a delete or pop of a name the guard cannot read, EnvironmentVariables.Clear().
-const FRESH_WRAP = new Set(['nohup', 'time', 'nice', 'command', 'builtin', 'exec', 'xargs', 'setsid', 'stdbuf', 'ionice', 'then', 'do', 'else', 'if', 'while',
+const FRESH_WRAP = new Set(['nohup', 'time', 'nice', 'command', 'builtin', 'exec', 'xargs', 'setsid', 'stdbuf', 'ionice', 'taskset', 'chrt', 'then', 'do', 'else', 'if', 'while',
   'until', '!', '{', 'call', 'start', 'start-process', 'saps', 'busybox', 'coproc']);
 // a cheap first test: a segment that names none of the launchers is not walked word by word
 const FRESH_NAME = /sudo|doas|su\b|runuser|pkexec|runas|psexec|ssh|mosh|systemd-run|\bat\b|batch|crontab|launchctl|wsl|schtasks|scheduled|explorer|tmux|screen|herdr/i;
@@ -3608,8 +3651,15 @@ function freshLaunch(name, a, hosts, role, vars) {
 const TIMEOUT_OPT_ARG = /^(?:-[fpv]*[sk]|--signal|--kill-after)$/;
 // for xargs alone: elsewhere the second letter can be the first one's value (stdbuf -oL)
 const XARGS_OPT_ARG = /^-[0oprtx]*[adEIJLnPs]$/;
-const ENV_SPLIT = /^(?:-[0iv]*S|--split-string(?:=|$))/;
-const ENV_OPT_ARG = /^(?:-[0iv]*[uC]|--unset|--chdir)$/;
+// #5131: env takes each long option by any prefix that is not another option's: --c, --ch ... --chdir; --s ... --split-string;
+// --u ... --unset; --ignore-e ... --ignore-environment
+const prefixes = (full, min) => Array.from({ length: full.length - min + 1 }, (_, k) => full.slice(0, min + k)).join('|');
+const ENV_LONG_SPLIT = prefixes('--split-string', 3), ENV_LONG_UNSET = prefixes('--unset', 3), ENV_LONG_CHDIR = prefixes('--chdir', 3);
+const ENV_LONG_IGNORE = new RegExp('^(?:' + prefixes('--ignore-environment', 10) + ')$');
+const ENV_SPLIT_WORD = new RegExp('^(?:' + ENV_LONG_SPLIT + ')$'), ENV_SPLIT_EQ = new RegExp('^(?:' + ENV_LONG_SPLIT + ')=');
+const ENV_UNSET_EQ = new RegExp('^(?:' + ENV_LONG_UNSET + ')(?:=|$)'), ENV_CHDIR_WORD = new RegExp('^(?:' + ENV_LONG_CHDIR + ')$');
+const ENV_SPLIT = new RegExp('^(?:-[0iv]*S|(?:' + ENV_LONG_SPLIT + ')(?:=|$))');
+const ENV_OPT_ARG = new RegExp('^(?:-[0iv]*[uC]|' + ENV_LONG_UNSET + '|' + ENV_LONG_CHDIR + ')$');
 const FRESH_OPT_ARG = new Set(['-a', '--arg-file', '-d', '--delimiter', '--process-slot-var', '-I', '-J', '-L', '-n', '-P', '-s', '-E', '--eof', '--replace', '--max-args', '--max-procs', '--max-lines', '--max-chars']);
 const SHELL_COMMENT = /"(?:\\.|[^"\\])*"|'[^']*'|\\.|(?:^|[ \t])#[^\n]*/gm;
 // comments as spaces, so every later position still holds
@@ -3934,9 +3984,9 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
     let cmd = true;
     for (let i = 0; i < w.length; i++) {
       while (written < writes.length && writes[written].at <= segment.index + tokens[i].index) applyWrite(vars, writes[written++]);
-      const runs = /["']/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i);
+      const runs = /["'\\]/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i);
       if (runs) {
-        const why = follow(u[i].slice(ATTACHED_STRING.exec(w[i])?.[0].length ?? 0), runs);
+        const why = follow(u[i].slice(gluedLength(w[i], u[i])), runs);
         if (why) return why;
       }
       if (/^[({`]$/.test(w[i])) { cmd = true; continue; }
