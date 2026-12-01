@@ -23,6 +23,13 @@ test('the same words with no fenced file, and a single command in the substituti
   for (const c of ['nice "$(which git)" checkout -- .claude/settings.json']) assert.equal(run('builder', c).allow, false, c);
 });
 
+// PR 372 round two: a parenthesis the shell does not read as the substitution's end (escaped, quoted, a case label, in ${ }) balances nothing
+test('a substitution closed only by a parenthesis the shell does not read is refused', () => {
+  const subs = ['nice "$(: \\); which git)"', 'nice "$(echo \')\'; which git)"', 'nice "$(echo \\); which git)"', 'nice "$(case x in x) :; esac; which git)"', 'nice "$(echo ${x:-)}; which git)"', 'nice $(: \\); which git)', 'nice $(echo ")"; which git)', 'env "$(printf \'%s)\' a; which git)"'];
+  for (const role of ROLES) for (const s of subs) assert.equal(run(role, `${s} checkout -- .claude/settings.json`).allow, false, `${role}: ${s}`);
+  assert.equal(run('builder', 'nice "$(: \\); which git)" status').allow, true);
+});
+
 test('many separators in substitutions are judged in linear time', () => {
   for (const c of [`nice ${'"$(a; b)" '.repeat(20000)}checkout -- .claude/s.json`, `nice "$(${'a; '.repeat(60000)}which git)" checkout -- .claude/s.json`]) {
     const t = process.hrtime.bigint();

@@ -2843,17 +2843,30 @@ const gitWrites = (seg, inQuote = false, printed = false) => {
 // time with a layer of quotes off, so it always shrinks
 // does the substitution that token k opens stay open to the segment's end? $( counted against ), or an odd backtick; the balance of
 // the tokens from the end is worked out once per segment (linear)
+// Only the parentheses the shell reads count (PR 372 round two): not an escaped one, one in quotes or in ${ }, or one after a #; a
+// token that opens a double quote and does not close it, or a case (its labels end in a lone )), means the cut fell inside quotes or
+// the end is not worked out: refused
 const balances = new WeakMap();
+const readParens = (tok) => {
+  const s = tok.replace(/\\./g, '').replace(/'[^']*'|"[^"]*"|\$\{[^}]*\}/g, '').replace(/["'].*$/s, '');
+  return (s.match(/\(/g) ?? []).length - (s.match(/\)/g) ?? []).length;
+};
+const unclosedQuote = (tok) => (tok.replace(/\\./g, '').replace(/'[^']*'/g, '').match(/"/g) ?? []).length % 2 === 1 || /^[^"]*'[^']*$/.test(tok.replace(/\\./g, '').replace(/"[^"]*"/g, ''));
 function opensAtEnd(raw, k) {
   const t = raw[k];
+  if (unclosedQuote(t)) return true; // (the cut fell inside quotes)
   if (t.includes('\x60') && !t.includes('$(')) return (t.match(/\x60/g) ?? []).length % 2 === 1;
-  let from = balances.get(raw);
-  if (!from) {
-    from = new Array(raw.length + 1).fill(0);
-    for (let j = raw.length - 1; j >= 0; j--) from[j] = from[j + 1] + (raw[j].match(/\(/g) ?? []).length - (raw[j].match(/\)/g) ?? []).length;
-    balances.set(raw, from);
+  let info = balances.get(raw);
+  if (!info) {
+    const comment = raw.findIndex((x) => x.startsWith('#')), end = comment < 0 ? raw.length : comment;
+    const from = new Array(raw.length + 1).fill(0);
+    for (let j = end - 1; j >= 0; j--) from[j] = from[j + 1] + readParens(raw[j]);
+    // a case word, or an unclosed quote in a later token, after the opener: not provably closed
+    const open = new Array(raw.length + 1).fill(false);
+    for (let j = end - 1; j >= 0; j--) open[j] = open[j + 1] || raw[j] === 'case' || (j > 0 && unclosedQuote(raw[j]));
+    balances.set(raw, info = { from, open });
   }
-  return from[k] > 0;
+  return info.from[k] > 0 || info.open[k + 1];
 }
 function cutsGitCall(seg) {
   const raw = seg.match(GIT_TOKEN) ?? [];
