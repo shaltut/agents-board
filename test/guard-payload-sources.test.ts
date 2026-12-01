@@ -150,6 +150,16 @@ test('the command word is found past shell keywords, and one from a variable or 
   passes(['echo "$P" | ! grep x', 'echo "$P" | time wc -l', 'echo "$P" | { cat; }', 'echo "$P" | ( head -1 )']);
 });
 
+// PR 367 round four, ruling: sed and awk run what they are given when their program says so; they are not plain text filters
+test('awk with system(), a pipe or getline, and sed with the e command or flag, run the input; plain awk and sed do not', () => {
+  const Q = String.fromCharCode(39);
+  refused([
+    `echo "$x" | awk ${Q}{system($0)}${Q}`, `echo "$x" | gawk ${Q}{ print | "sh" }${Q}`, `echo "$x" | awk ${Q}BEGIN{while (("cat" | getline l) > 0) print l}${Q}`, 'echo "$x" | sed e', `echo "$x" | sed ${Q}s/x/y/e${Q}`, `echo "$x" | sed -e ${Q}e${Q}`,
+    `echo "$x" | mawk ${Q}{ "date" | getline d }${Q}`,
+  ]);
+  passes([`echo "$x" | awk ${Q}{print $1}${Q}`, 'echo "$x" | sed s/a/b/', `echo "$x" | sed -e ${Q}s/see/bee/${Q}`, 'echo "$x" | sed -n 1p', `echo "$x" | awk -F: ${Q}{print $2}${Q}`]);
+});
+
 test('the variable scan is linear on long runs of declare, a name bracket, and a nameref option', () => {
   const t = (c: string) => { const t0 = Date.now(); ask(c); return Date.now() - t0; };
   const rows = [(n: number) => 'declare ' + 'a '.repeat(n) + '| bash', (n: number) => 'x' + '['.repeat(n) + ' | bash', (n: number) => 'declare ' + '-A '.repeat(n) + '| bash', (n: number) => 'local ' + 'x'.repeat(n) + '[1 | bash', (n: number) => 'c=ls; ' + 'a[ '.repeat(n) + '| bash'];
