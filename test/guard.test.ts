@@ -1536,12 +1536,15 @@ test('#5012: long runs of search words, roots, moves and pipes are read in linea
 // Pi's folder, at four sizes
 test('long runs that match nothing are judged in time', () => {
   const budget = machineBudget();
+  const make = (kib: number): [string, string][] => {
+    const n = Math.round(kib * 1024);
+    return [['backslashes before a quote', `cp x ${'\\'.repeat(n)}" x`], ['backslashes before a bracket', `ls x${'\\'.repeat(n)}( x`],
+      ['slashes in a move into the board Pi folder', `cd ~/.claude-board; ls; cd pi-agent${'/'.repeat(n)} x`], ['slashes in a move into the Pi folder', `cd ~/.pi; ls; cd agent${'/'.repeat(n)} x`]];
+  };
+  const runOf = (command: string) => sized((again: number) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), command);
   for (const kib of [100, 200, 400, 800]) {
-    const n = kib * 1024;
-    for (const [name, command] of [['backslashes before a quote', `cp x ${'\\'.repeat(n)}" x`], ['backslashes before a bracket', `ls x${'\\'.repeat(n)}( x`],
-      ['slashes in a move into the board Pi folder', `cd ~/.claude-board; ls; cd pi-agent${'/'.repeat(n)} x`], ['slashes in a move into the Pi folder', `cd ~/.pi; ls; cd agent${'/'.repeat(n)} x`]]) {
-      withinBudget(`${name}, ${kib} KB`, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
-    }
+    const smaller = new Map(make(kib / 4));
+    for (const [name, command] of make(kib)) withinBudgetOrGrowth(`${name}, ${kib} KB`, runOf(command), runOf(smaller.get(name)!), budget); // #5227
   }
 });
 
@@ -2003,13 +2006,20 @@ test('guard: a concatenated PowerShell variable name drops the $HOME/ exemption 
 // keeps the 1 s budget; the VPS's slower cores (about 70 ms) get about 1.7 s. The margin is thin: with review #5's
 // unbounded open( scan put back, its case took 1.9 s on the PC against the 1 s budget (the review of #4402). So the
 // multiplier must not be raised: a slower machine gets more time only through the reference.
+// #5227: the timing rows measure CPU time, not the wall clock. evaluate() is synchronous work of one
+// thread, so its CPU time is the same on a busy machine and a quiet one up to cache effects, while the wall clock also
+// counts every wait for a core that a loaded PC (seats, review agents, a release suite) makes. A linear-time regression
+// still shows (the work itself grows), a busy machine no longer does. Milliseconds of user plus system time.
+// The main thread's own CPU time (Node 23.9+): process.cpuUsage also counts the garbage collector's helper threads, which read
+// 30% above the wall clock on the PC runner (job 18228) and move with the load. The fallback is the process's.
+const cpuNow = () => { const u = typeof process.threadCpuUsage === 'function' ? process.threadCpuUsage() : process.cpuUsage(); return (u.user + u.system) / 1000; };
 function machineBudget() {
   const s = 'a line of notes\n'.repeat(37500);
   let best = Infinity, n = 0;
   for (let i = 0; i < 6; i++) {
-    const t = performance.now();
+    const t = cpuNow();
     for (let k = 0; k < 5; k++) n += s.split('\n').map((l) => l.trim()).join(' ').replace(/\s+/g, ' ').length + (s.match(/notes/g)?.length ?? 0);
-    if (i > 0) best = Math.min(best, performance.now() - t); // the first round warms up
+    if (i > 0) best = Math.min(best, cpuNow() - t); // the first round warms up
   }
   assert.ok(n > 0);
   return Math.max(1000, Math.round(best * 25));
@@ -2023,17 +2033,17 @@ function machineBudget() {
 function loadReference() {
   const s = 'a line of notes\n'.repeat(37500);
   let n = 0;
-  const from = performance.now();
+  const from = cpuNow();
   for (let k = 0; k < 30; k++) n += s.split('\n').map((l) => l.trim()).join(' ').replace(/\s+/g, ' ').length + (s.match(/notes/g)?.length ?? 0);
   assert.ok(n > 0);
-  return performance.now() - from;
+  return cpuNow() - from;
 }
 const loadBudget = (base: number, reference: number) => Math.min(2 * base, Math.max(base, Math.round(8 * reference)));
 
 // #4807: one slow run of a case on a busy machine is no regression. A case over budget runs again, twice at most, and the
 // run furthest inside its budget counts: a real slowdown is over every time. The guard keeps its last stripped text and
 // its HOME answers between calls, so a rerun gets `again` to change its text by, after a small command
-function bestRun(run: (again: number) => unknown, base: number, now = () => performance.now(), reference = loadReference) {
+function bestRun(run: (again: number) => unknown, base: number, now = cpuNow, reference = loadReference) {
   let best = { ms: Infinity, budget: base, load: 0 };
   for (let again = 0; again < 3 && best.ms >= best.budget; again++) {
     if (again > 0) evaluate({ tool: 'shell', command: 'ls', role: 'builder' });
@@ -2055,6 +2065,80 @@ function withinBudget(name: string, run: (again: number) => unknown, base: numbe
   assert.ok(ms < budget, said);
 }
 
+// #5227: a row that sits near its absolute budget even on a quiet machine (an 800 KB run of backslashes takes 1.6 s of a 2 s cap)
+// cannot be judged by that budget under load: it is judged by growth instead. The same case at a quarter of the size is timed
+// the same way, and the time must grow like the text: 4 times the text may take at most 8 times as long (linear is 4,
+// quadratic 16). The smaller run must really be smaller (the case's text shrinks with it), so a case of fixed size gets no pass
+// "Really smaller" is read off the text, not the clock: a case registers the length of its text (sized), and one that did not,
+// or whose smaller form is not at most a third of it, is judged by its budget alone
+// Growth excuses a row only a little: up to GROWTH_CEILING times its load budget (a row that took 2.5 s against a 1.9 s budget is
+// near the 8 s hook limit when the work runs three times, and is not excused whatever its ratio), and only when 4 times the text
+// took under GROWTH_BOUND times as long (linear reads 3.9-4.7 on the runner, quadratic 16: a ratio of 5 has room for noise and
+// still fails a quadratic scan that adds a third to a linear run)
+const GROWTH_BOUND = 5, GROWTH_CEILING = 1.5;
+const textLength = new WeakMap<object, number>();
+const sized = <T extends (again: number) => unknown>(run: T, command: string): T => (textLength.set(run, command.length), run);
+// The CPU clock moves in steps (15.6 ms on Windows). A reading of a few steps is mostly rounding, so a pair whose smaller run is
+// under MIN_STEPS steps is not measurable and is never excused: the ratio of two such readings ranged from 3.0 to 6.0 for the same
+// linear work. The step is measured, not assumed: spin until the clock moves, then time the next move.
+const MIN_STEPS = 20;
+const steps = new Map<() => number, number>();
+function clockStep(now: () => number) {
+  let step = steps.get(now);
+  if (step === undefined) {
+    let a = now();
+    while (now() === a) { /* spin to the start of a step */ }
+    a = now();
+    let b = now();
+    while ((b = now()) === a) { /* and through the next one */ }
+    step = b - a;
+    steps.set(now, step);
+  }
+  return step;
+}
+// A row over its budget is read as the median of three pairs (the ratio of one pair ranged 2.6-5.05 under the load of a busy
+// day, for linear work; the median of three has under a one in fifty chance of passing 5)
+// The smaller run is repeated back to back until the window is MIN_STEPS steps long, and the window divided by its repeats: the 200 KB
+// quarter of the 800 KB backslash row took 234-515 ms across loaded runs, and under 20 steps (312 ms) it was never excused. At most
+// MAX_REPEATS repeats: a run of a few microseconds does not become a measurement by repeating it a million times.
+const MAX_REPEATS = 16;
+function bestWindow(run: (again: number) => unknown, now: () => number) {
+  const first = bestRun(run, 1, now, () => 0);
+  const need = MIN_STEPS * clockStep(now);
+  if (first.ms >= need) return first;
+  // runs are added until the window itself reaches 20 steps (never a count worked out from an estimate), then the window is divided
+  // by the runs it took; the best of three windows counts. A window that hits MAX_REPEATS short of 20 steps is not measurable.
+  let best = Infinity, bestRuns = 1, again = 8;
+  for (let w = 0; w < 3; w++) {
+    const from = now();
+    let runs = 0, spent = 0;
+    do { run(again++); runs++; spent = now() - from; } while (spent < need && runs < MAX_REPEATS);
+    if (spent / runs < best / bestRuns) { best = spent; bestRuns = runs; }
+  }
+  return { ms: best / bestRuns, window: best, budget: 1, load: 0 };
+}
+function grownLike(full: (again: number) => unknown, quarter: (again: number) => unknown, now = cpuNow, pairs = 1) {
+  const seen = Array.from({ length: pairs }, () => ({ a: bestRun(full, 1, now, () => 0), b: bestWindow(quarter, now) }))
+    .sort((x, y) => x.a.ms / Math.max(x.b.ms, 1) - y.a.ms / Math.max(y.b.ms, 1));
+  const { a, b } = seen[seen.length >> 1];
+  const ratio = a.ms / Math.max(b.ms, 1), big = textLength.get(full), small = textLength.get(quarter);
+  const measurable = ('window' in b ? b.window : b.ms) >= MIN_STEPS * clockStep(now);
+  const shrunk = big !== undefined && small !== undefined && small * 3 <= big; // read off the registered text, not the clock
+  return { big: a.ms, small: b.ms, ratio, measurable, shrunk, fine: measurable && shrunk && ratio < GROWTH_BOUND };
+}
+// the verdict for a row over its budget, as a pure function of what was measured (the proof rows feed it the mutations)
+const excused = (g: { ms: number; fine: boolean }, budget: number) => g.fine && g.ms <= GROWTH_CEILING * budget;
+function withinBudgetOrGrowth(name: string, run: (again: number) => unknown, quarter: ((again: number) => unknown) | undefined, base: number) {
+  const { ms, budget, load } = bestRun(run, base);
+  const said = `${name} took ${Math.round(ms)} ms at best (budget ${budget} ms; this machine's own ${base} ms, load reference ${Math.round(load)} ms)`;
+  if (ms >= base) console.log(`over this machine's own budget: ${said}`);
+  if (ms < budget) return;
+  const g = quarter ? grownLike(run, quarter, cpuNow, 3) : null;
+  if (g && !g.measurable) console.log(`over budget and not measurable by growth: ${name}: the quarter-size run took ${Math.round(g.small)} ms, under ${MIN_STEPS} steps of the CPU clock`);
+  console.log(`over budget, judged by growth: ${name}: ${g ? `${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size (ratio ${g.ratio.toFixed(1)}; ceiling ${Math.round(GROWTH_CEILING * budget)} ms)` : 'no smaller form'}`);
+  assert.ok(g && excused({ ms, fine: g.fine }, budget), `${said}; and it is not excused by growth${g ? ` (${Math.round(g.big)} ms against ${Math.round(g.small)} ms at a quarter of the size, ratio ${g.ratio.toFixed(1)}; excused only up to ${Math.round(GROWTH_CEILING * budget)} ms and under a ratio of ${GROWTH_BOUND})` : ''}`);
+}
+
 // bestRun on a made-up clock: each run takes the next duration, and the load reference reads the same each time
 function timedAs(durations: readonly number[], reference: number) {
   let clock = 0, asked = 0;
@@ -2070,6 +2154,78 @@ test('#4807: a case over budget runs again and its best run counts; one that is 
     assert.equal(got.budget, 1000, String(durations));
     assert.deepEqual(got.seen, runs, String(durations));
   }
+});
+
+// #5227: the row measures work, not waiting: a run that only waits for a core (a sleep stands for it) is not slow, and a
+// quadratic one is. Measured the way the rows measure (bestRun on the CPU clock), with a made-up quiet load reference
+test('#5227: the timing rows count CPU time: a wait passes, quadratic work fails, linear work passes', () => {
+  const N = 20000;
+  const quadratic = () => { let x = 0; for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) x += (i ^ j) & 1; return x; };
+  const linear = () => { let x = 0; for (let i = 0; i < N; i++) x += (i ^ N) & 1; return x; };
+  const wait = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const quiet = () => 1;
+  const base = 60;
+  const waited = bestRun(() => wait(400), base, cpuNow, quiet);
+  assert.ok(waited.ms < base, `a 400 ms wait counted as ${waited.ms} ms of work`);
+  const cheap = bestRun(linear, base, cpuNow, quiet);
+  assert.ok(cheap.ms < cheap.budget, `linear work took ${cheap.ms} ms (budget ${cheap.budget})`);
+  const slow = bestRun(quadratic, base, cpuNow, quiet);
+  assert.ok(slow.ms >= slow.budget, `quadratic work took only ${slow.ms} ms (budget ${slow.budget}): the row would not bite`);
+});
+
+test('#5227: the growth check passes linear work and fails quadratic work, and a case that does not shrink gets no pass', () => {
+  const quadratic = (n: number) => () => { let x = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) x += (i ^ j) & 1; return x; };
+  // the smaller linear run is 450 ms, 29 steps of a 15.6 ms CPU clock (MIN_STEPS is 20); the quadratic pair is timed on the wall
+  // clock instead, where a 16-fold ratio has room for load (3000 is 5 ms of CPU: a step or less, so not measurable on that clock)
+  const linear = (n: number) => () => { let x = 0; for (let i = 0; i < n * 400000; i++) x += (i ^ n) & 1; return x; };
+  const wall = () => performance.now();
+  const text = (fn: () => number, n: number) => sized(fn, 'x'.repeat(n)); // the text the case stands for, by length
+  const bad = grownLike(text(quadratic(12000), 12000), text(quadratic(3000), 3000), wall);
+  assert.ok(bad.ratio > GROWTH_BOUND && !bad.fine, `quadratic growth must fail (ratio ${bad.ratio.toFixed(1)})`);
+  // both linear proof rows are the median of three pairs, as the real rows are: one pair read 5.40 (the bound is 5) when its
+  // full run met a load the windows did not see, 2 times in 325
+  const good = grownLike(text(linear(8000), 8000), text(linear(2000), 2000), cpuNow, 3);
+  assert.ok(good.measurable, `the smaller linear run took ${Math.round(good.small)} ms: under ${MIN_STEPS} steps of the CPU clock, so the proof is not measurable here`);
+  assert.ok(good.fine, `linear growth must pass (ratio ${good.ratio.toFixed(1)})`);
+  // the length rule, on cheap work (it is read off the registered text, so the clock does not matter)
+  const cheap = (n: number) => () => n;
+  const fixed = grownLike(text(cheap(1), 4000), text(cheap(1), 4000));
+  assert.equal(fixed.shrunk, false, 'a case of fixed size is not judged by growth');
+  assert.equal(fixed.fine, false);
+  const unregistered = grownLike(cheap(1), cheap(2));
+  assert.equal(unregistered.shrunk, false, 'a case that did not register its text is not judged by growth');
+  assert.equal(unregistered.fine, false);
+  assert.equal(grownLike(text(cheap(1), 4000), text(cheap(1), 1000)).shrunk, true);
+  // a smaller run under 20 steps alone (about 110 ms here, 7 steps) is repeated back to back until the window is 20 steps, then divided
+  const lighter = (n: number) => () => { let x = 0; for (let i = 0; i < n * 100000; i++) x += (i ^ n) & 1; return x; };
+  const repeated = grownLike(text(lighter(8000), 8000), text(lighter(2000), 2000), cpuNow, 3);
+  assert.ok(repeated.measurable, `a 110 ms run repeated is a measurement (small ${Math.round(repeated.small)} ms)`);
+  assert.ok(repeated.fine, `linear growth must pass when repeated (ratio ${repeated.ratio.toFixed(1)})`);
+  assert.ok(repeated.small > 50 && repeated.small < 250, `the per-run time is the window divided by its repeats (${Math.round(repeated.small)} ms)`);
+  // a pair under MIN_STEPS steps is unmeasurable, even when its ratio reads linear
+  // (even repeated to the cap: a run of a few microseconds never fills 20 steps in 16 repeats)
+  assert.equal(grownLike(text(linear(80), 80), text(linear(20), 20)).measurable, false, 'a few steps of the CPU clock is no measurement');
+});
+
+// #5227 review: the two mutations a reviewer ran against the first growth judge, as the numbers they measured
+test('#5227: growth excuses a little, never a real slowdown: a quadratic scan and a 3x linear slowdown both fail', () => {
+  const budget = 1880, ok = { fine: true };
+  // today's flake: 5-10 percent over budget, growing like the text (ratio 4.2): excused
+  assert.equal(excused({ ms: 1969, ...ok }, budget), true);
+  // 800 KB of backslashes after a quadratic scan was added: 2577 ms (over the budget, under the old ceiling), ratio 5.7
+  const quadraticScan = { ms: 2577, fine: 5.7 < GROWTH_BOUND };
+  assert.equal(quadraticScan.fine, false, 'a ratio of 5.7 is no linear growth');
+  assert.equal(excused(quadraticScan, budget), false);
+  // the same work three times: 5719 ms at a linear ratio, near the 8 s hook limit: over the ceiling
+  const threeTimes = { ms: 5719, fine: 4.3 < GROWTH_BOUND };
+  assert.equal(threeTimes.fine, true);
+  assert.equal(excused(threeTimes, budget), false, 'a 3x linear slowdown is over the ceiling');
+  // a doubled linear run (PR 325's real 2x) at 2x the machine's own 1000 ms is over 1.5x the budget too
+  assert.equal(excused({ ms: 2 * 1500, ...ok }, budget), false);
+  // and the measured ratio is read from the proof helpers: quadratic work does not pass the real function either
+  const n = 6000, quad = sized(() => { let x = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) x += (i ^ j) & 1; return x; }, 'x'.repeat(n));
+  const q = sized(() => { let x = 0; const m = n / 4; for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) x += (i ^ j) & 1; return x; }, 'x'.repeat(n / 4));
+  assert.equal(grownLike(quad, q, () => performance.now()).fine, false);
 });
 
 test('#4832: a busy machine gets more time, read from the load beside the run; a real slowdown still fails', () => {
@@ -2197,14 +2353,17 @@ test('#4813: the one-pass seg/../ fold gives what the regex gave', () => {
 
 test('long commands stay fast', () => {
   const budget = machineBudget();
-  const big = 'git add ' + 'src/feature/file-0000.ts '.repeat(8500); // about 200 KB
-  const heredocThen600KB = "cat > notes.txt <<'EOF'\n" + 'a line of notes\n'.repeat(37500); // no end line
-  const heredocHeaders600KB = "cat > a <<'EOF'\n".repeat(37500); // each header without its end line
-  const asBuilder = (command: string) => (again = 0) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: ['development'] });
-  const kb200 = (s: string) => s.repeat(Math.ceil(200000 / s.length));
-  const escaped = '\\"'.repeat(100000);
-  const tail100KB = 'x '.repeat(50000);
-  const cases: [string, (again: number) => unknown][] = [
+  const build = (kb: number): [string, (again: number) => unknown][] => {
+  const big = 'git add ' + 'src/feature/file-0000.ts '.repeat(Math.round(8500 * kb / 200)); // about 200 KB
+  // both shrink with the case, so a run over its budget under load can be judged by growth (the headers row read 1828 ms of a
+  // 1752 ms budget on a loaded runner and, being a fixed size, could not be)
+  const heredocThen600KB = "cat > notes.txt <<'EOF'\n" + 'a line of notes\n'.repeat(Math.round(37500 * kb / 200)); // no end line
+  const heredocHeaders600KB = "cat > a <<'EOF'\n".repeat(Math.round(37500 * kb / 200)); // each header without its end line
+  const asBuilder = (command: string) => sized((again = 0) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: ['development'] }), command);
+  const kb200 = (s: string) => s.repeat(Math.ceil(kb * 1000 / s.length));
+  const escaped = '\\"'.repeat(Math.round(100000 * kb / 200));
+  const tail100KB = 'x '.repeat(Math.round(50000 * kb / 200));
+  return [
     // #4758: the seat rule's own reading of gh text and notes
     ['#4758, 200 KB of gh pr edit lines with a body each', asBuilder(kb200("gh pr edit 1 -b 'unset x'; "))],
     ['#4758, one gh pr edit with 200 KB of body flags', asBuilder('gh pr edit 1 ' + kb200("-b 'x' "))],
@@ -2456,7 +2615,10 @@ test('long commands stay fast', () => {
     ["#4742, escaped quotes with a quoted 'a' after each", asBuilder('echo ' + "\\\"'a'".repeat(40000))],
     ['#4742, escaped quotes, as a seat with a stdin', () => evaluate({ tool: 'shell', command: 'echo ' + escaped, role: 'builder', stdin: true })],
   ];
-  for (const [name, run] of cases) withinBudget(name, run, budget);
+  };
+  // a case that sits over its budget is judged by its growth against the same case at a quarter of the size (#5227)
+  const smaller = new Map(build(50));
+  for (const [name, run] of build(200)) withinBudgetOrGrowth(name, run, smaller.get(name), budget);
   // reading every git/gh/az word's arguments to the segment's end is (count x length): past 16 in one segment, block
   passes('builder', ['echo ' + 'git '.repeat(16)]);
   const many = evaluate({ tool: 'shell', command: 'echo ' + 'git '.repeat(17), role: 'builder' });
