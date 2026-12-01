@@ -5057,9 +5057,9 @@ $$;
 create function cb._for_skipped(project text, a text) returns text language sql stable as $$
   select string_agg(case when cb._gated(t) then format('#%s: parked (gated)', t.id)
                          else format('#%s: waiting for %s', t.id, cb._agents_words(cb._for_agents(t.labels))) end, ', ' order by t.id)
-    from (select t.* from cb.tasks t where t.status = 'next' and t.project = $1 and t.assignee is null
-            and (cb._gated(t) and cb._claimable_role(t, $2)
-                 or (not cb._for_fits(t, $2) and cb._claimable_any(t, $2)))
+    from (select t.* from cb.tasks t where t.status = 'next' and t.project = $1
+            and (cb._gated(t) and (t.assignee is null or t.assignee = $2) and cb._claimable_role(t, $2)
+                 or (t.assignee is null and not cb._for_fits(t, $2) and cb._claimable_any(t, $2)))
           order by t.id limit 5) t
 $$;
 

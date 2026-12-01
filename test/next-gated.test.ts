@@ -73,7 +73,8 @@ test('the skipped line keeps role eligibility: a reviewer in a staged project is
   const sql = await db();
   await sql`insert into cb.sessions (machine, pane, actor, project, agent, role) values ('pc', 'p3', 'R1@pc', 'demo', 'claude', 'reviewer')`;
   await sql`select cb.project_pipeline('demo', true, 'ahmed')`;
-  const g = Number((await sql`select cb.task_add(project => 'demo', title => '[GATED] build it', status => 'next', stage => 'build', why => 'small work')`)[0].task_add);
+  const g = await add(sql, '[GATED] build it');
+  await sql`update cb.tasks set stage = 'build' where id = ${g}`;
   const asReviewer = runCb(['next', 'demo'], { CB_ACTOR: 'R1@pc' }).out;
   assert.doesNotMatch(asReviewer, new RegExp(`#${g}`), asReviewer);
   const asBuilder = cb(['next', 'demo']).stdout;
