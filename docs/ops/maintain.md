@@ -399,6 +399,11 @@ or an environment value.
   and merge it before the release. A word missing from it is only masked, never leaked, so a stale file is a note,
   not a failure. `test/fault-log.test.ts` fails only when the file holds a word no longer in the source (a removed name
   must not survive) or a denied name.
+  Two branches that add different new words merge without a conflict (`.gitattributes`: `kit/fault-words.json
+  merge=union`, git's built-in driver, no setup): both words are kept, in whatever order, and the file is read as a set.
+  Run the command again before the release to sort it and drop a repeat. A word that left the source still fails the test,
+  so after a merge that removed names, regenerate. The one case union cannot join is two branches that both add after
+  the last word (the closing comma): regenerate.
 - **Read it:** `cb faults [--since 24h] [--json]`. Local files only; works with the board down.
 - **Triage it, by hand only** (Q3002: no schedule): `cb triage --dry-run` first, then `cb triage`. cb decides the
   plain groups itself (wrong use by fewer than 3 sessions, the board unreachable), searches claude-board for cards that

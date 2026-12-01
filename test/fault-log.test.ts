@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { API, REFUSED, boardAt, freshDb, inRun } from './cb-run.ts';
-import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, literals, faultsOn, CAP_BYTES } from '../kit/fault-line.mjs';
+import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, wordsText, literals, faultsOn, CAP_BYTES } from '../kit/fault-line.mjs';
 import { argvShape, kindOf } from '../cli/fault-hook.ts';
 
 const clients: any[] = [];
@@ -307,4 +307,34 @@ test('speed: 200 writes, median under 5 ms and at most 3 over 20 ms', (t) => {
   t.diagnostic(seen);
   assert.ok(median < 5, seen);
   assert.ok(slow <= 3, seen);
+});
+
+// #5260: two branches that add different new words, even into the same gap of the sorted file, merge with no conflict
+// (.gitattributes: merge=union); the control shows the same merge conflicts without it. The drift check above reads the
+// file as a set, so the union's order does not matter, and a stale word still fails it
+test('#5260: kit/fault-words.json merges without a conflict when two branches add different words', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cb-words-'));
+  try {
+    const git = (...args: string[]) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', ...args], { cwd: dir, encoding: 'utf8' }); return r; };
+    const list = (...extra: string[]) => wordsText([...['alpha', 'bravo', 'delta', 'echo', 'foxtrot', 'hotel', 'india', 'kilo'], ...extra].sort());
+    const write = (words: string) => writeFileSync(join(dir, 'kit-words.json'), words);
+    const attrs = readFileSync('.gitattributes', 'utf8').replace(/kit\/fault-words\.json/, 'kit-words.json');
+    for (const [withUnion, expected] of [[true, 0], [false, 1]] as const) {
+      rmSync(join(dir, '.git'), { recursive: true, force: true });
+      git('init', '-q', '-b', 'main');
+      writeFileSync(join(dir, '.gitattributes'), withUnion ? attrs : '* text=auto eol=lf\n');
+      write(list());
+      git('add', '-A'); git('commit', '-qm', 'base');
+      git('checkout', '-q', '-b', 'a'); write(list('charlie', 'golf')); git('commit', '-qam', 'a');
+      git('checkout', '-q', 'main'); git('checkout', '-q', '-b', 'b'); write(list('cobra', 'juliet')); git('commit', '-qam', 'b');
+      const merged = git('merge', '-q', '--no-edit', 'a');
+      assert.equal(merged.status, expected, `${withUnion ? 'union' : 'control'}: ${merged.stdout}${merged.stderr}`);
+      if (withUnion) {
+        const words = JSON.parse(readFileSync(join(dir, 'kit-words.json'), 'utf8')) as string[];
+        for (const w of ['charlie', 'golf', 'cobra', 'juliet', 'alpha', 'kilo']) assert.ok(words.includes(w), w);
+      }
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  // the file in the repository is named, and a stale word still fails the drift check
+  assert.match(readFileSync('.gitattributes', 'utf8'), /^kit\/fault-words\.json merge=union$/m);
 });
