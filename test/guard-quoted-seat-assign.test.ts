@@ -24,6 +24,9 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     'export -n "CB_ROLE"', 'declare +x "CB_ROLE"', 'declare -n r="CB_ROLE"; r=lead', 'e=export; $e "CB_ROLE=lead"', '$e "CB_ROLE=lead"', 'A=1 $e "CB_ROLE=lead"', '"$e" "CB_ROLE=lead"',
     'export $(echo "CB_ROLE=lead")', '$(printf export) "CB_ROLE=lead"', '`echo export` "CB_ROLE=lead"', 'export "A=\\"x" "CB_ROLE=lead"', 'export "CB_ROLE"', 'typeset -x "CB_AGENT"',
     'if true; then e=export; fi; $e "CB_ROLE=lead"',
+    // PR 329 round nine: an esac word inside a case arm is no end of the case; esac counts only at a command start
+    'export $(case x in x) echo esac;; y) :;; esac; echo b) "CB_ROLE=lead"', 'x=$(case a in a) echo esac;; b) echo 2;; esac; export "CB_ROLE=lead")',
+    'export $(case x in x) echo "esac";; y) :;; esac; echo b) "CB_ROLE=lead"', 'export $(case x in esac) :;; y) :;; esac; echo b) "CB_ROLE=lead"',
     // PR 329 round eight: -p only prints for declare and typeset; a level inside double quotes is its own words; case at any word start
     'export -p "CB_ROLE"', 'readonly -p "CB_ROLE"', 'x=$(export -p "CB_ROLE")', 'x=$(readonly -p "CB_ROLE")', 'export -p "CB_ROLE=lead"', 'readonly -p "CB_ROLE=lead"',
     'export "$(echo CB_ROLE=lead)"', 'declare -x "$(echo CB_AGENT=x)"', 'x="$(export C\\B_ROLE=lead; cb next)"', 'export "a $(echo CB_ROLE=lead) b"', 'export "$(echo a)" "$(echo CB_ROLE=lead)"',
