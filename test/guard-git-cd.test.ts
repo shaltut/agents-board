@@ -262,3 +262,29 @@ test('outside a fenced folder a quoted sentence with an escaped quote is no writ
   for (const role of ROLES) for (const c of ok) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
   refused(['cd .git && echo "a b" > hooks/pre-commit', 'cd /tmp/x && cp ../x "$(echo ../.git/hooks/pre-commit)"']);
 });
+
+// PR 342 round eight (on the shared command-word walker of PR 367): info flags, wrappers and keywords, unknown words before an interpreter
+test('in a fenced folder an options-only run passes only with info flags', () => {
+  const ok = ['cd .git && node -v', 'cd .git && node --version', 'cd .claude && python3 -V', 'cd .git && pwsh -v', 'cd .git && bash --version', 'cd .git && ruby --help', 'cd .git && perl -v', 'cd .git && node -h'];
+  for (const c of ok) assert.equal(run('builder', c).allow, true, c);
+  refused(['cd .git && node --eval="1"', 'cd .git && node --print="1"', 'cd .git && node -v -e "1"', 'cd .git && python3 -V -c "1"', 'cd .git && node --version build.js; node']);
+});
+
+test('the command word is read past wrappers with value options, keywords, a variable and an unknown wrapper', () => {
+  refused([
+    'cd .git && env -u HOME node -e "1"', 'cd .git && env -C . bash -c "1"', 'cd .git && timeout -s KILL 5 python3 -c "1"', 'cd .git && nice -n 5 node -e "1"', 'cd .git && exec -a x bash -c "1"',
+    'cd .git; if true; then node -e "1"; fi', 'cd .git; for f in a; do node -e "1"; done', 'cd .git && ! node -e "1"', 'cd .git && $X -e "1"', 'cd .git && $(which node) -e "1"', `cd .git && ${'env '.repeat(41)}node -e "1"`,
+    'cd .git && unshare -r bash -c "1"', 'cd .git && flock /tmp/l node -e "1"', 'cd .git && firejail python3 -c "1"', 'cd .git && taskset 1 node -e "1"', 'cd .git && sudo -u root -H bash -c "1"', 'cd .git && time node -e "1"',
+    'cd .git && chroot / bash -c "1"',
+  ]);
+  const ok = ['cd .git && env -u HOME node build.js', 'cd .git && timeout -s KILL 5 python3 run.py', 'cd .git && nice -n 5 node build.js', 'cd .git; if true; then node build.js; fi', 'cd .git && cat config'];
+  for (const c of ok) assert.equal(run('builder', c).allow, true, c);
+});
+
+test('only an unescaped substitution keeps a string; escaped dollars and backticks are text', () => {
+  const ok = [
+    "cd /tmp/x && node -e \"console.log(\\\`a\\\`, \\$\{x})\"", "cd /tmp/x && echo \"cost: \$(5) and \\\`tick\\\`\" > notes.txt", "cd /tmp/x && echo 'a $( b' > notes.txt",
+  ];
+  for (const role of ROLES) for (const c of ok) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
+  refused(['cd .git && cp ../x "$(echo hooks/pre-commit)"', 'cd .git && cp ../x "a \\$(echo hooks/pre-commit)"']);
+});
