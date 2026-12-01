@@ -7010,6 +7010,7 @@ function feedingSplats(seg, vars) {
   }
   return counts;
 }
+const LISTS_UNKNOWN = /(?<![\w-])(?:iex|invoke-expression|get-variable|gv)(?![\w-])|variable:|\[scriptblock\]|(?<![\w-])(?:function|filter)[ \t]+[\w:-]|(?:^|[;|\n({])[ \t]*[&.][ \t]*\{|=[ \t]*\{/i;
 const LAUNCH_WORDS_CAP = 20000; // the words written out across all the splats of a command; past it the command refuses
 function readPowerShell(text) {
   if (!LAUNCH_HINT.test(text)) return { texts: [], refuse: null };
@@ -7017,6 +7018,13 @@ function readPowerShell(text) {
   const vars = new Map();
   const unreadable = (what) => `${what}: the guard cannot read the words handed to git here, so it cannot see whether this pushes to a protected branch or commits: write the git command out`;
   const budget = { left: LAUNCH_WORDS_CAP };
+  // (fail closed, #4822 round five) Code that can change or read a variable by a name the reader does not see makes every list
+  // unknown: iex, Get-Variable, variable:, a script block (run, stored or created), a function or a filter. And a name is known
+  // only if every whole-word occurrence of it in the command text, quotes included, is its own literal assignment or a splat
+  // given to git or Start-Process (checked at the end, over the names a splat read)
+  const noLists = LISTS_UNKNOWN.test(text);
+  const used = new Set(), legit = new Map();
+  const view = { get: (k) => { used.add(k); return noLists ? undefined : vars.get(k); } };
   const queue = [{ text, depth: 0 }];
   for (let q = 0; q < queue.length && q < 5000; q++) {
     const { text: body, depth } = queue[q];
@@ -7056,9 +7064,10 @@ function readPowerShell(text) {
         const key = launchKey(m[1]);
         const value = m[4];
         if (m[2]) vars.set(key, null); // an element changed: the list is no longer known
-        else if (/^@\{/.test(value.trim())) { vars.set(key, psHash(value)); continue; } else {
+        else if (/^@\{/.test(value.trim())) { if (depth === 0) legit.set(key, (legit.get(key) ?? 0) + 1); vars.set(key, psHash(value)); continue; } else {
           const list = psList(value, vars);
           if (list !== null) {
+            if (depth === 0) legit.set(key, (legit.get(key) ?? 0) + 1);
             const old = vars.get(key);
             if (!m[3]) vars.set(key, list);
             else if (Array.isArray(old) && old.length + list.length <= LAUNCH_LIST_CAP) { for (const w of list) old.push(w); } else vars.set(key, null);
@@ -7088,13 +7097,14 @@ function readPowerShell(text) {
       if (/(?<![\w-])(?:set-variable|sv|new-variable|nv|remove-variable|clear-variable|rv|clv|set-item|si)(?![\w-])/i.test(seg)) for (const k of vars.keys()) vars.set(k, null);
       const allowed = feedingSplats(seg, vars);
       if (lhs) allowed.set(lhs, (allowed.get(lhs) ?? 0) + 1);
+      if (depth === 0) for (const [k, n] of feedingSplats(seg, vars)) legit.set(k, (legit.get(k) ?? 0) + n);
       const seen = new Map();
       for (const k of mentionKeys(seg)) seen.set(k, (seen.get(k) ?? 0) + 1);
       for (const [k, n] of seen) if (vars.get(k) && n > (allowed.get(k) ?? 0)) vars.set(k, null);
       const splats = words.filter((w) => /^@(?:(?:global|script|local|private|using):)?\w{1,40}$/.test(w));
       const program = words[0];
       if (LAUNCH_START_WORD.test(program)) {
-        const outp = startProcess(words.slice(1), vars, unreadable, budget);
+        const outp = startProcess(words.slice(1), view, unreadable, budget);
         if (outp.refuse) return { texts, refuse: outp.refuse };
         if (outp.text) texts.push(outp.text);
         continue;
@@ -7102,7 +7112,7 @@ function readPowerShell(text) {
       if (!splats.length) continue;
       const asVar = /^\$((?:(?:global|script|local|private|using):)?\w{1,40})$/.exec(program);
       let name = programName(program);
-      if (asVar) { const known = vars.get(launchKey(asVar[1])); name = Array.isArray(known) && known[0] ? programName(known[0]) : null; }
+      if (asVar) { const known = view.get(launchKey(asVar[1])); name = Array.isArray(known) && known[0] ? programName(known[0]) : null; }
       else if (/^[($]/.test(program)) name = null; // an expression, a call: the program is not named
       if (name === null) return { texts, refuse: unreadable(`${program.slice(0, 40)} @${splats[0].slice(1)}`) };
       if (name !== 'git') continue;
@@ -7110,7 +7120,7 @@ function readPowerShell(text) {
       for (const w of words.slice(1)) {
         const s = /^@((?:(?:global|script|local|private|using):)?\w{1,40})$/.exec(w);
         if (!s) { outw.push(unquoteWord(w)); continue; }
-        const list = vars.get(launchKey(s[1]));
+        const list = view.get(launchKey(s[1]));
         if (list instanceof Map) continue; // a hashtable splat gives git named parameters, which are no git words
         if (!Array.isArray(list)) return { texts, refuse: unreadable(`git @${s[1]}`) };
         if ((budget.left -= list.length) < 0) return { texts, refuse: unreadable('splats that write out more words than the guard reads') };
@@ -7118,6 +7128,13 @@ function readPowerShell(text) {
       }
       texts.push(outw.join(' '));
     }
+  }
+  // every whole-word occurrence of a name a splat read must be its own literal assignment or a splat given to git or Start-Process
+  if (used.size > 64) return { texts, refuse: unreadable('more splatted names than the guard reads') };
+  for (const k of used) {
+    if (!/^\w{1,40}$/.test(k)) continue;
+    const total = (text.match(new RegExp('(?<![\\w])' + k + '(?![\\w])', 'gi')) ?? []).length;
+    if (total > (legit.get(k) ?? 0)) return { texts, refuse: unreadable('@' + k + ': the name appears elsewhere in the command, where it may change the list') };
   }
   // (more nested commands than the guard works through: one that holds a splat or Start-Process cannot be read)
   if (queue.length > 5000 && queue.slice(5000).some((x) => LAUNCH_HINT.test(x.text))) return { texts, refuse: unreadable('commands nested more than the guard reads') };

@@ -154,6 +154,22 @@ test('+= appends in place and a list past the cap is no longer read; the work gr
   assert.ok(b2.ms < 8000 && b2.ms < 30 * Math.max(s2.ms, 30), `${s2.ms} ms then ${b2.ms} ms`);
 });
 
+// PR 369 round five (ruling): a name counts as plain text over the whole command, and code that reaches variables by name makes every list unknown
+test('a name that appears anywhere else in the command, quotes included, is unknown; so is every list when code reaches variables by name', () => {
+  const A = "$a = 'push','origin','feat'; ";
+  refused([
+    `${A}${'$'}{a}[2] = 'HEAD:main'; git @a`, `${A}(Get-Variable a).Value[2] = 'HEAD:main'; git @a`, `${A}(gv a).Value[2] = 'HEAD:main'; git @a`, `${A}(Get-Variable a -ValueOnly)[2] = 'HEAD:main'; git @a`,
+    `${A}Get-Variable a | % { $_.Value[2] = 'HEAD:main' }; git @a`, `${A}(Get-Item variable:a).Value[2] = 'HEAD:main'; git @a`, `${A}$variable:a[2] = 'HEAD:main'; git @a`,
+    "$s = @{FilePath='git'; ArgumentList='push origin feat'}; (Get-Variable s).Value.ArgumentList = 'push origin HEAD:main'; Start-Process @s",
+    `${A}iex '$a[2] = ''HEAD:main'''; git @a`, `${A}Invoke-Expression '$a[2] = "HEAD:main"'; git @a`,
+    `$f = { $a[2] = 'HEAD:main' }; ${A}& $f; git @a`, `function f { $a[2] = 'HEAD:main' }; ${A}f; git @a`, "$g = { $s.ArgumentList = 'push origin HEAD:main' }; $s = @{FilePath='git'; ArgumentList='push origin feat'}; & $g; Start-Process @s",
+    `${A}[scriptblock]::Create('$a[2] = ''HEAD:main''').Invoke(); git @a`, `${A}filter h { $a[2] = 'x' }; git @a`, `${A}. { $a[2] = 'HEAD:main' }; git @a`, `${A}& { $a[2] = 'HEAD:main' }; git @a`,
+    // the name as an ordinary word elsewhere: the accepted cost
+    "$a = 'log','-1'; Write-Output 'a message'; git @a",
+  ]);
+  passes(["$a = 'status'; git @a", "$a = 'log','--oneline'; $a += '-3'; git @a", "$stat = 'status'; git @stat; git @stat"]);
+});
+
 test('the readings stay linear', () => {
   const t0 = Date.now();
   ask(`${"$a = 'push','origin'; ".repeat(3000)}git @a`);
