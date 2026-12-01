@@ -1879,7 +1879,41 @@ function secretReadOne(command, shell) {
   if (asks && passwordRead(stripped, shell)) return SERVER_PASSWORD;
   if (!named) return null;
   const reads = (seg) => !TEMPLATE_COPY.test(seg) && SECRET_NAME.test(seg) && (SECRET_READER.test(seg) || filtersSecret(seg));
-  return cutsOf(stripped, shell).some((cut) => cut.some(reads) || readsAcross(cut)) ? SECRET : null;
+  if (cutsOf(stripped, shell).some((cut) => cut.some(reads))) return SECRET;
+  // #5273: across segments, read on the text without the bodies of heredocs (data), so a body that names a secret names nothing
+  const body = withoutHeredocBodies(stripped);
+  return cutsOf(body, shell).some((cut) => readsAcross(cut)) || pipedIntoReader(body, shell) ? SECRET : null;
+}
+// the heredoc bodies of a command left out (a body is text handed to a program, not a command, and names no file the command reads)
+function withoutHeredocBodies(text) {
+  if (!text.includes('<<')) return text;
+  let out = '', done = 0;
+  const header = /<<-?[ \t]*(["']?)(\w{1,40})\1[^\n]*\n/g;
+  for (let m; (m = header.exec(text));) {
+    if (/^<<</.test(text.slice(m.index, m.index + 3))) continue;
+    const start = m.index + m[0].length;
+    const end = new RegExp('^[ \\t]*' + m[2] + '[ \\t]*$', 'm').exec(text.slice(start));
+    if (!end) continue;
+    out += text.slice(done, start);
+    done = start + end.index;
+    header.lastIndex = done;
+  }
+  return done ? out + text.slice(done) : text;
+}
+// PowerShell hands the objects a listing makes to the reader after it: ls .env | cat, Get-Item .env | gc, ls .env | sls . read the file.
+// Only in PowerShell (in a Unix shell the listing is names); a reader with a stage before it that names a secret
+const PS_PIPE_READERS = /(?<![\w.$-])(?:cat|gc|get-content|type|sls|select-string|more|less|import-csv|ipcsv|convertfrom-json|out-string)(?![\w.-])/i;
+function pipedIntoReader(text, shell) {
+  if (!(shell === 'powershell' || (shell !== 'bash' && POWERSHELL_NAME.test(text)))) return false;
+  for (const stmt of text.split(/[;&\n]+/)) {
+    if (!stmt.includes('|')) continue;
+    let named = false;
+    for (const stage of stmt.split('|')) {
+      if (named && PS_PIPE_READERS.test(stage)) return true;
+      if (!TEMPLATE_COPY.test(stage) && SECRET_NAME.test(stage)) named = true;
+    }
+  }
+  return false;
 }
 // #5273: a secret named in one segment and read in another (a for loop over the path whose body cats the loop variable, the path
 // echoed into xargs cat or a while read loop, a variable or an array that holds it and a later cat of the variable). Each segment
@@ -1888,14 +1922,18 @@ function secretReadOne(command, shell) {
 // may be reading what the first one named. A reader of literal files, or a command that only names the secret for a non-reader
 // (echo $p, ls $p), is as before. One test per segment
 // (a substitution with no variable in it, head -1 `git ls-files | head -1`, carries no name from another segment: only a $name, ${..}, %var%, {} or xargs does)
-const VARIABLE_OPERAND = /[$%]\{?[\w@#*?!]|\{\}|(?<![\w.-])xargs(?![\w.-])/;
+// ($name, ${..}, %name%, a splat @name, {} or xargs; single-quoted text is literal, and %s or --format=%H is no variable)
+const VARIABLE_OPERAND = /\$\{?[\w@#*?!]|%\w[^%\s]*%|(?<![\w.@-])@\w|\{\}|(?<![\w.-])xargs(?![\w.-])/;
+// the programs that take --env-file and use the file themselves: only after one is the flag no read
+const ENV_FILE_TAKERS = /^\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:node|nodejs|bun|deno|docker|docker-compose|podman|compose|dotenv|uv|npx|pnpm|npm|yarn|tsx|ts-node)(?:\.exe)?(?![\w.-])/i;
 function readsAcross(cut) {
   let named = false, reader = false;
   for (const whole of cut) {
     if (TEMPLATE_COPY.test(whole)) continue;
-    const seg = whole.includes('--env-file') ? whole.replace(ENV_FILE, ' ') : whole; // (--env-file=.env hands the file to the program, as the script reading allows)
+    // (--env-file=.env hands the file to a program that uses it, as the script reading allows; after echo or xargs it names the file)
+    const seg = whole.includes('--env-file') && ENV_FILE_TAKERS.test(whole) ? whole.replace(ENV_FILE, ' ') : whole;
     if (SECRET_NAME.test(seg)) named = true;
-    else if (SECRET_READER.test(seg) && VARIABLE_OPERAND.test(seg)) reader = true;
+    else if (SECRET_READER.test(seg) && VARIABLE_OPERAND.test(seg.replace(/'[^']*'/g, "''"))) reader = true;
     if (named && reader) return true;
   }
   return false;

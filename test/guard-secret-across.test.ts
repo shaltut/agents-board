@@ -42,3 +42,27 @@ test('the cross-segment reading stays linear', () => {
   evaluate({ tool: 'shell', command: `${'for f in a b; do cat $f; done; '.repeat(5000)}`, role: 'builder' });
   assert.ok(Date.now() - t0 < 6000, `took ${Date.now() - t0} ms`);
 });
+
+// PR 384 round two
+const ps = (command: string, role = 'builder') => evaluate({ tool: 'shell', command, role, shell: 'powershell' }) as { allow: boolean; reason?: string };
+test('PowerShell: a splat is an operand, and a reader fed by a listing that names a secret reads it', () => {
+  for (const role of ROLES) for (const c of ['ls .env | cat', 'Get-Item .env | gc', 'ls .env | sls .', 'gci .env | Get-Content', "$a=@('.env'); gc @a", "$h=@{Path='.env'}; Get-Content @h", 'Get-ChildItem .env | Select-String x', "ls ~/.netrc | type"]) {
+    const v = ps(c, role);
+    assert.equal(v.allow, false, `${role} must be refused: ${c}`);
+    assert.match(v.reason ?? '', /secret files/, c);
+  }
+  for (const c of ['ls src | cat', 'Get-Item a.txt | gc', 'ls .env.example | cat', 'ls .env', 'ls .env; cat README.md', "$a=@('a.txt'); gc @a"]) assert.equal(ps(c).allow, true, c);
+});
+
+test('--env-file is no read only after a program that takes it', () => {
+  refused(['echo --env-file .env | xargs -n1 cat', 'for f in --env-file .env; do cat -- "$f"; done', 'printf "%s\\n" --env-file=.env | xargs cat']);
+  passes(['node --env-file=.env app.js; cat $LOG', 'docker run --env-file .env img; cat $LOG', 'bun --env-file=.env run x; cat $f', 'FOO=1 node --env-file .env a.js; tail $LOG']);
+});
+
+test('single-quoted text, heredoc bodies and a lone % are no operand or name', () => {
+  passes([
+    "ls .env; awk '{print $1}' data.txt", "ls .env; sed -n '$p' log.txt", "ls .env; grep -c '%s' fmt.c", 'ls .env; git show -s --format=%H HEAD', "gh pr create --body-file - <<'EOF'\nmentions .env here\nEOF\ntail $LOG",
+    "cat <<'EOF' > notes.md\nthe .env file\nEOF\ncat $LOG", 'ls .env; scp a user@host:b', "ls .env; cat 'a b'",
+  ]);
+  refused(['ls .env; cat $f', 'ls .env; cat %f%', "ls .env; echo x <<'EOF'\n.env\nEOF\ncat $p; cat .env"]);
+});
