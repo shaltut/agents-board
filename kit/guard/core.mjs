@@ -4841,13 +4841,15 @@ const psKey = (n) => n.toLowerCase().replace(/^(?:global|script|local|private):/
 const ASSIGNED_VALUE = /((?:^|[;\n{(])[ \t]*\$[\w:]{1,60}(?:\[[^\]\n]*\])?[ \t]*\+?=[ \t]*)([^;\n]*)/g;
 // A value that runs something (a pipe, a call operator, a block, a writer or remover, a method call) is a command and stays; so does the
 // value of a variable that has a method called on it ($f.Delete())
+const PLAIN_VALUE = /^(?:(?:[ \t]*(?:'[^']*'|"[^"$`]*"|-?\d+(?:\.\d+)?|\$(?:true|false|null)|,|@\(|\)))+[ \t]*|[ \t(]*(?:join-path|get-item|gi|get-childitem|gci|ls|dir|resolve-path|rvpa|convert-path|cvpa|split-path|test-path)(?![\w-]).*)$/i;
 const maskAssigned = (t) => {
   if (!t.includes('$')) return t;
-  const called = new Set([...t.matchAll(/\$([\w:]{1,60})\.\w+[ \t]*\(/g)].map((m) => m[1].toLowerCase()));
+  const called = new Set([...t.matchAll(/\$([\w:]{1,60})(?:\.\w+)+[ \t]*\(/g)].map((m) => m[1].toLowerCase()));
   return t.replace(ASSIGNED_VALUE, (all, lead, value) => {
     const name = /\$([\w:]{1,60})/.exec(lead)?.[1].toLowerCase();
     if (called.has(name) || /[|&{}]|\.\w+[ \t]*\(|::/.test(value) || FENCE_WRITER.test(value) || ADDED_WRITER.test(value)) return all;
-    return `${lead}0`;
+    // only a literal or a command that computes or reads a path is left out; any other command (rd, a script) stays as it is
+    return PLAIN_VALUE.test(value) ? `${lead}0` : all;
   });
 };
 function expandVars(text) {
