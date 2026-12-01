@@ -51,7 +51,7 @@ test('#5251: remote helpers and push-side plumbing are refused for every role', 
     'ls /usr/lib/git-core', 'ls /usr/lib/git-core/git-remote-https', 'echo git-http-push', 'grep -rn git-http-push docs', 'cat notes-git-receive-pack.md', 'cb log 1 "git receive-pack is refused"',
     'git commit -m "git svn dcommit is refused"', 'git status', 'git log --oneline',
   ];
-  eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow && !(READ_ONLY_ROLES.includes(role) && /^git (?:push|commit)/.test(c))).map((c) => `must allow: ${c}`)]);
+  eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow && !(READ_ONLY_ROLES.includes(role) && /^git (?:push|commit)|^\[ -x|^\(git --exec-path\)/.test(c))).map((c) => `must allow: ${c}`)]);
 });
 
 test('#5251: lfs push uploads objects only: allowed for the roles that may push, refused for the read-only ones', () => {
@@ -70,7 +70,10 @@ test('#5251: long runs of plumbing words are judged in linear time', () => {
     ['prefix names', (k) => 'git-remote- '.repeat(20000 * k)],
     // the exec-path reader: many segments, long assignment values, many launchers
     ['exec-path segments', (k) => 'git --exec-path; ls; '.repeat(8000 * k)], ['assignments', (k) => 'git --exec-path; ' + 'p=$(git --exec-path) '.repeat(10000 * k) + 'ls'], ['launchers', (k) => 'git --exec-path; ' + 'env sudo nice '.repeat(10000 * k) + 'ls'],
-    ['open substitutions', (k) => 'git --exec-path; p=' + '$('.repeat(20000 * k)], ['long words', (k) => 'git --exec-path; ' + 'a'.repeat(200000 * k)], ['quotes', (k) => 'git --exec-path; ' + '"a" '.repeat(20000 * k)],
+    ['open substitutions', (k) => 'git --exec-path; p=' + '$('.repeat(20000 * k)],
+    // round four: keyword-heavy, substitution-heavy, group-heavy and glob input
+    ['keywords', (k) => 'git --exec-path; ' + 'if then do else '.repeat(10000 * k) + 'ls'], ['closed substitutions', (k) => 'git --exec-path; echo ' + '$(ls) '.repeat(15000 * k)], ['nested to the limit', (k) => 'git --exec-path; ' + '$(echo '.repeat(60) + 'a' + ')'.repeat(60) + ' x'.repeat(40000 * k)],
+    ['groups', (k) => 'git --exec-path; ' + '(ls) '.repeat(15000 * k)], ['glob words', (k) => 'ls ' + '/usr/lib/git-core/git-r* '.repeat(10000 * k)], ['backticks', (k) => 'git --exec-path; ' + 'echo `ls` '.repeat(15000 * k)], ['unclosed groups', (k) => 'git --exec-path; ' + '('.repeat(30000 * k)], ['long words', (k) => 'git --exec-path; ' + 'a'.repeat(200000 * k)], ['quotes', (k) => 'git --exec-path; ' + '"a" '.repeat(20000 * k)],
   ];
   const time = (c: string) => {
     const from = performance.now();

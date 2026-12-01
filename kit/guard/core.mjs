@@ -929,60 +929,148 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
 }
 const GIT = new Set(['git']);
 // A command start whose program path is built from git's exec path is refused for every role (the helpers and the plumbing live there,
-// and a listing, a glob, a join or a variable can spell any of them): a command in whose text git --exec-path is run, and one of
-// whose command starts is not a plain literal word (a variable or substitution, a parenthesis, a glob, a join, a path starting with
-// . or ..). A program name read in full that is not plumbing (ls, echo, man, cd) is no hit, and text that only names git
-// --exec-path and a helper is none either. Each segment is read once, from its start: linear
-const EXEC_PATH_RUN = /(?<![\w.-])git(?:\.exe)?[ \t]+(?:-[\w-]+[ \t]+)*--exec-path(?![\w=-])/;
+// and a listing, a glob, a join or a variable can spell any of them). Every command start is judged, not the segment's first word:
+// after ; & | and a newline, after then, do, else, elif, if, while, until, !, time, { and ( , inside $( ), backticks and ( ), after a
+// PowerShell . and & (the call operators: a group after them is the program), past leading assignments and launchers. A command
+// start that is not a plain literal word (a variable or substitution, a glob, a join, a path starting with . or ..) is a hit in a
+// command that runs git --exec-path (in any case, with any global options); a glob whose last path part starts with git-, or that
+// sits in git-core or libexec/git, is a hit in any command. A program name read in full that is not plumbing (ls, echo, man, cd), a
+// test ([ -x ... ]), an expression ((git --exec-path) -replace ...) and text that only names the exec path and a helper are no hit.
+// One pass over the characters, one stack of open substitutions: linear
+const EXEC_PATH_RUN = /(?<![\w.-])git(?:\.exe)?(?![\w.-])[^;&|\n]*?--exec-path(?![\w=-])/i;
 const EXEC_DYNAMIC = /[$`*?\[(]|^\.{1,2}[\\/]|^~|\+/;
-// the length of a leading NAME=value word (the value may hold quotes, a substitution or backticks), or 0
-function assignmentLength(text) {
-  const head = /^[A-Za-z_]\w*\+?=/.exec(text);
-  if (!head) return 0;
-  let i = head[0].length, depth = 0;
-  for (; i < text.length; i++) {
-    const c = text[i];
-    if (c === '\\') i++;
-    else if (c === '"' || c === "'") {
-      const end = text.indexOf(c, i + 1);
-      if (end < 0) return text.length;
-      i = end;
-    } else if (c === '`') {
-      const end = text.indexOf('`', i + 1);
-      if (end < 0) return text.length;
-      i = end;
-    } else if (c === '$' && text[i + 1] === '(') {
-      depth++;
-      i++;
-    } else if (c === ')' && depth > 0) depth--;
-    else if (depth === 0 && /\s/.test(c)) break;
-  }
-  return i;
-}
+const EXEC_KEYWORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', '{', 'coproc']);
+const EXEC_MAX_DEPTH = 64;
 function execPathProgram(command) {
-  if (!command.includes('--exec-path') || !EXEC_PATH_RUN.test(command)) return null;
-  for (const segment of command.match(/[^;&|\n]+/g) ?? []) {
-    let text = segment.replace(/^[\s{!]+/, ''), launched = false;
-    // leading assignments (p=$(git --exec-path)), launchers and the options of a launcher
-    for (let guard = 0; guard < 64 && text !== ''; guard++) {
-      const skip = assignmentLength(text);
-      if (skip > 0) {
-        text = text.slice(skip).replace(/^\s+/, '');
+  const tainted = command.includes('--exec-path') && EXEC_PATH_RUN.test(command);
+  if (!tainted && !(/[*?\[]/.test(command) && /git-|git-core|libexec/i.test(command))) return null;
+  const text = command, n = text.length;
+  let i = 0, hit = null;
+  const isHit = (w) => {
+    if (w === '[' || w === '[[') return false;
+    const plain = w.replace(/["']/g, '');
+    if (/[*?\[]/.test(plain) && (/(?:^|[\\/])git-[^\\/]*$/i.test(plain) || /git-core|libexec[\\/]git/i.test(plain))) return true;
+    return tainted && EXEC_DYNAMIC.test(w);
+  };
+  // reads the commands up to the closer (a ) of a $( ) or ( ), a backtick) or the end; every command start is judged
+  const run = (closer, depth) => {
+    if (depth > EXEC_MAX_DEPTH) throw new Refusal('commands nested deeper than the guard reads (64) in a command that runs git --exec-path: split the command');
+    let start = true, called = false, launched = false;
+    while (i < n && hit === null) {
+      const c = text[i];
+      if (c === closer) {
+        i++;
+        return;
+      }
+      if (c === ' ' || c === '\t' || c === '\r') {
+        i++;
         continue;
       }
-      const first = /^\S+/.exec(text)?.[0] ?? '';
-      if (first === '' || first.length === text.length) break;
-      if (LAUNCHERS.has(cmdName(first)) && cmdName(first) !== 'find') launched = true;
-      else if (!(launched && first.startsWith('-'))) break;
-      text = text.slice(first.length).replace(/^\s+/, '');
+      if (c === '\n' || c === ';' || c === '|') {
+        start = true; called = false; launched = false;
+        i++;
+        continue;
+      }
+      if (c === '&') {
+        const double = text[i + 1] === '&';
+        i += double ? 2 : 1;
+        start = true; launched = false;
+        called = !double;
+        continue;
+      }
+      if (c === '(' || c === '{') {
+        // a group or a block: a program when a call operator stands before it, otherwise an expression or a subshell whose commands are read
+        if (start && called && c === '(') hit = '(';
+        i++;
+        if (c === '(') {
+          run(')', depth + 1);
+          start = false; called = false;
+        } else start = true;
+        continue;
+      }
+      if (c === ')' || c === '}') {
+        i++;
+        start = false;
+        continue;
+      }
+      // a word: quoted pieces, escapes and substitutions glued together
+      let word = '';
+      while (i < n) {
+        const d = text[i];
+        if (d === ' ' || d === '\t' || d === '\r' || d === '\n' || d === ';' || d === '&' || d === '|' || d === closer || d === ')') break;
+        if (d === '(' && (word.endsWith('$') || word.endsWith('<') || word.endsWith('>'))) {
+          i++;
+          run(')', depth + 1);
+          word += '()';
+          continue;
+        }
+        if (d === '(' || d === '{') break;
+        if (d === '`') {
+          i++;
+          run('`', depth + 1);
+          word += '`';
+          continue;
+        }
+        if (d === '\\') {
+          word += text.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        if (d === "'") {
+          const end = text.indexOf("'", i + 1), stop = end < 0 ? n : end + 1;
+          word += text.slice(i, stop);
+          i = stop;
+          continue;
+        }
+        if (d === '"') {
+          word += d;
+          i++;
+          while (i < n && text[i] !== '"') {
+            if (text[i] === '\\') {
+              word += text.slice(i, i + 2);
+              i += 2;
+            } else if (text[i] === '$' && text[i + 1] === '(') {
+              word += '$()';
+              i += 2;
+              run(')', depth + 1);
+            } else if (text[i] === '`') {
+              i++;
+              run('`', depth + 1);
+              word += '`';
+            } else word += text[i++];
+          }
+          if (i < n) word += text[i++];
+          continue;
+        }
+        word += d;
+        i++;
+      }
+      if (word === '') {
+        i++;
+        continue;
+      }
+      if (!start) continue;
+      // a PowerShell assignment ($q = ...), a bash one (p=$(...)), a keyword, a call operator or a launcher: the command is after it
+      if (/^\$[\w:.{}]+$/.test(word) && /^[ \t]*[-+*\/]?=(?!=)/.test(text.slice(i, i + 4))) {
+        start = false;
+        continue;
+      }
+      if (/^[A-Za-z_]\w*\+?=/.test(word) || EXEC_KEYWORDS.has(word)) continue;
+      if (word === '.') {
+        called = true;
+        continue;
+      }
+      if (LAUNCHERS.has(cmdName(word)) && cmdName(word) !== 'find') {
+        launched = true;
+        continue;
+      }
+      if (launched && word.startsWith('-')) continue;
+      if (isHit(word)) hit = word.slice(0, 40);
+      start = false; called = false; launched = false;
     }
-    // a PowerShell assignment ($q = git --exec-path) starts no program
-    if (/^\$[\w:.{}]+\s*[-+*\/]?=/.test(text)) continue;
-    // the command word: quoted pieces and the text between them, up to the next blank outside quotes
-    const word = /^(?:"[^"]*"|'[^']*'|[^\s"'])+/.exec(text)?.[0] ?? '';
-    if (word !== '' && EXEC_DYNAMIC.test(word)) return word.slice(0, 40);
-  }
-  return null;
+  };
+  run(null, 0);
+  return hit;
 }
 const GIT_PROGRAMS = new Set(['git-http-push', 'git-send-pack', 'git-receive-pack', 'git-daemon', 'git-svn', 'git-lfs', 'git-remote-*']);
 // the index of git's subcommand: past git's own options (git -C <path> -c k=v push)
