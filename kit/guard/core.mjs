@@ -1941,7 +1941,8 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 // whole, whatever follows: any use of the value, read by its opening alone ($X, ${X...}, $env:X, ${env:X}, %X...% and
 // !X...!), so no fallback, trim or rewrite form needs listing
 // #5076: the folder PI_CODING_AGENT_DIR names (Pi's settings, extensions and keys) is held the same way
-const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])(?:XDG_CONFIG_HOME|PI_CODING_AGENT_DIR)(?!\w)/i;
+// #5113: and the worker key folder CB_KEY_DIR names (KEY_DIR_NAME holds it against reads; removing, moving or writing it is the same fence)
+const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])(?:XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|CB_KEY_DIR)(?!\w)/i;
 const OPENCODE_FOLDER_AT = String.raw`(?:\$\{?(?:env:)?(?:APPDATA|PROGRAMDATA)\}?|%(?:APPDATA|PROGRAMDATA)%|AppData[\\/]+Roaming|ProgramData|Application Support|[\\/]etc)[\\/]+opencode\.*`;
 const OPENCODE_UI = String.raw`tui\.jsonc?\.*|(?:\.?opencode\.*|openco~\d)[\\/]+(?:cli|config)\.jsonc?\.*|` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]+[^\s"';&|)>]*)?`;
 const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|(?:\.agents\.*|agents~\d)(?:[\\/]+(?:hooks\.json\.*|skills?\.*(?:[\\/]+[^\s"';&|)>]*)?)|[\\/]*)|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode|skill)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
@@ -3974,7 +3975,7 @@ function redirects(seg, anyTarget, also = null) {
 // ($ before a quote is bash's locale quoting and a backtick is PowerShell's escape: both sit inside a name too)
 const HINT_GAP = String.raw`[\x22\x27\\$\x60]*`; // any number: linear, since a letter or a ~ follows every gap
 const splitName = (name) => [...name].join(HINT_GAP);
-const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d`, 'i');
+const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|CB_KEY_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d`, 'i');
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
 // A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening
@@ -4978,6 +4979,8 @@ function segmentsWrite(text, printed, parent, statements) {
     braces = piped ? Math.max(0, (stage ? 0 : braces) + (seg.match(/\{/g)?.length ?? 0) - (seg.match(/\}/g)?.length ?? 0)) : 0;
     guarded ||= names || inFence;
     if (piped && pipeWrites(seg)) return FENCE;
+    // #5113: a name a fence path was echoed or listed under, handed to xargs, which runs a writer on it (echo $X | xargs rm -rf)
+    if (piped && stage && XARGS.test(seg) && writes(seg, printed, () => false)) return FENCE;
     object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
     [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;

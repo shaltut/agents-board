@@ -1,0 +1,52 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+// #5113: the folders PI_CODING_AGENT_DIR, XDG_CONFIG_HOME and CB_KEY_DIR name are held whole, as ~/.claude-board is: written or removed
+// through a shell, .NET, shred, xargs or a glob, they are refused for every role; reading or listing them stays allowed
+const ROLES = ['builder', 'lead', 'reviewer', 'qa', 'architect', 'investigator', 'owner'];
+const refused = (command: string, role: string) => evaluate({ tool: 'shell', command, role }).allow === false;
+
+test('#5113: removing, moving or writing a folder through its variable is refused for every role', () => {
+  const vars = ['$PI_CODING_AGENT_DIR', '$XDG_CONFIG_HOME', '$CB_KEY_DIR', '${CB_KEY_DIR}', '%CB_KEY_DIR%', '$env:CB_KEY_DIR', '$env:XDG_CONFIG_HOME', '$env:PI_CODING_AGENT_DIR'];
+  for (const role of ROLES) for (const v of vars) for (const command of [
+    `rm -rf "${v}"`, `mv "${v}" /tmp/x`, `echo x > "${v}/a.key"`, `cp x "${v}/a.key"`, `shred -u "${v}/a.key"`, `Remove-Item -Recurse ${v}`,
+    `Set-Content ${v}\\a.key x`, `[IO.Directory]::Delete(${v},$true)`, `[System.IO.File]::WriteAllText(${v}+'\\a.key','x')`, `(Get-Item ${v}).Delete($true)`,
+    `[IO.Directory]::Move(${v},'C:\\t')`,
+  ]) assert.equal(refused(command, role), true, `${role} must be refused: ${command}`);
+});
+
+test('#5113: a folder named by its variable and handed to xargs is refused', () => {
+  for (const role of ROLES) for (const command of [
+    'echo $XDG_CONFIG_HOME | xargs rm -rf', 'echo "$XDG_CONFIG_HOME" | xargs rm -rf', 'echo !PI_CODING_AGENT_DIR! | xargs rm -rf', 'echo $CB_KEY_DIR | xargs rm -rf',
+    'printf %s "$CB_KEY_DIR" | xargs -0 rm -rf', 'echo $CB_KEY_DIR | xargs -I{} mv {} /tmp/x', 'ls $CB_KEY_DIR | xargs shred -u', 'echo x | xargs rm -rf $XDG_CONFIG_HOME',
+    'echo ~/.claude | xargs rm -rf', 'echo ~/.claude/settings.json | xargs rm', 'echo ~/.codex/hooks.json | xargs rm', 'ls ~/.claude-board | xargs rm -rf',
+  ]) assert.equal(refused(command, role), true, `${role} must be refused: ${command}`);
+});
+
+test('#5113: a glob that reaches the Pi folder is refused for removing, moving and writing', () => {
+  for (const role of ROLES) for (const command of [
+    'rm -rf ~/.p*', 'mv ~/.p? /tmp/x', 'rm -rf ~/.[p]i', 'rm -rf ~/.p[a-z]', 'cp x ~/.p*/agent/auth.json', 'echo ~/.p* | xargs rm -rf',
+  ]) assert.equal(refused(command, role), true, `${role} must be refused: ${command}`);
+});
+
+test('#5113: reading, listing and naming these folders stays allowed', () => {
+  for (const role of ROLES) for (const command of [
+    'ls "$CB_KEY_DIR"', 'echo "$CB_KEY_DIR"', 'echo $XDG_CONFIG_HOME', 'ls $XDG_CONFIG_HOME', 'Get-ChildItem $env:CB_KEY_DIR', 'Get-Item $env:PI_CODING_AGENT_DIR',
+    'CB_KEY_DIR=/tmp/k node --test test/x.test.ts', 'echo ~/.claude | xargs ls', 'ls ~/.p*', 'rm -rf node_modules', 'echo x | xargs rm -rf dist',
+    'ls -la "$XDG_CONFIG_HOME" | head', 'test -d "$CB_KEY_DIR" && echo yes',
+  ]) assert.equal(refused(command, role), false, `${role} must pass: ${command}`);
+});
+
+test('#5113: the new rules are read in linear time', () => {
+  for (const [name, command] of [
+    ['800 KB of xargs stages after a named folder', 'echo $CB_KEY_DIR | ' + 'xargs ls | '.repeat(70000) + 'cat'],
+    ['800 KB of echoed variables', 'echo ' + '$CB_KEY_DIR '.repeat(65000) + '| xargs ls'],
+    ['800 KB of segments naming the folder', 'ls $XDG_CONFIG_HOME; '.repeat(40000)],
+  ]) {
+    const t = performance.now();
+    evaluate({ tool: 'shell', command, role: 'builder' });
+    const ms = performance.now() - t;
+    assert.ok(ms < 8000, `${name} took ${Math.round(ms)} ms`);
+  }
+});
