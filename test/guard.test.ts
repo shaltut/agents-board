@@ -3904,6 +3904,56 @@ test('#4921: an inline script that passes the reader\'s limits and names a secre
   for (const command of plain) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, command.slice(0, 80));
 });
 
+// #5209: a secret file read by sourcing it inside a -c string, by a name built from $'\x..' pieces, or with a backslash in it
+test('#5209: . .env inside -c, dollar-quote pieces and a backslash in the name are secret reads; look-alikes stay allowed', () => {
+  const reads = [
+    'bash -c ". .env"', "sh -c '. .env'", 'bash -c ". deploy/.env"', 'zsh -c ". ./.env.local"', 'bash -lc ". .env"',
+    String.raw`cat .$'\x65'nv`, String.raw`cat .e$'\x6e'v`, String.raw`cat $'\x2e'env`, String.raw`cat deploy/.$'\x65'nv`, String.raw`cat .en$'\x76'`,
+    'cat .e"n"v', 'cat ".e"' + "'n'v", "cat .'env'", "cat '.'env", 'cat ~/.pg"pass"', 'cat deploy/.e"n"v.local',
+    String.raw`cat ~/.claude-board/k$'\x65'ys/builder`, String.raw`cat ~/.claude-board/ke\ys/builder`, String.raw`cat ~/.claude-b\oard/keys/builder`, 'cat ~/.claude-b"oard"/keys/builder', "cat ~/.'claude-board'/keys/builder",
+    String.raw`cat .en\v`, String.raw`cat .\env`, String.raw`cat deploy/.en\v`, String.raw`cat .e\n\v`, String.raw`head -1 .en\v`,
+    String.raw`bash -c "cat .en\v"`, String.raw`cat id_\rsa`, String.raw`source .en\v`,
+  ];
+  const fine = [
+    'bash -c ". .env.example"', 'cat .env.example', String.raw`cat .en\v.example`, String.raw`cat .$'\x65'nv.example`, 'cat docs/ops/maintain.md',
+    'cat ".env.example"', 'cat "docs/ops/maintain.md"', 'echo "hello" "world"', 'ls ~/.claude-board',
+    'cat src/env.ts', 'bash -c ". ./scripts/setup.sh"', String.raw`cat .$'\x27'env`, String.raw`cat C:\w\app\README.md`, String.raw`ls C:\w\app\deploy`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const command of reads) assert.equal(evaluate({ tool: 'shell', command, role }).allow, false, `${role}: ${command}`);
+    for (const command of fine) assert.equal(evaluate({ tool: 'shell', command, role }).allow, true, `${role}: ${command}`);
+  }
+});
+
+// PR 359 review: real commands that the spelled-out reading must leave allowed: a quoted here-document body is data, and an
+// escaped quote stays escaped
+test('#5209: here-document bodies are data and an escaped quote keeps its place; look-alikes with a real read still refuse', () => {
+  const BS = '\\';
+  const q = (t: string) => t.split('QQ').join(BS + '"');
+  const allowed = [
+    "cat > n.md <<'EOF'\nrun: cat .env\nEOF", 'cat > n.md <<"EOF"\nrun: cat .env\nEOF', "cat > n.md <<'EOF'\nnote: cat .env is read by the shell\nEOF",
+    "cat > n.md <<-'EOF'\n\tcat .env\n\tEOF",
+    q('grep -n "QQscriptsQQ" package.json && node --env-file=.env.local app.js'), q('grep -n "QQtestQQ" package.json; ls .env.test'),
+  ];
+  const refused = [
+    "cat > n.md <<'EOF'\nx\nEOF\ncat .e'n'v", "cat <<'EOF' > n.md\nx\nEOF\ncat .e\"n\"v", "bash <<'EOF'\ncat .env\nEOF", 'cat .e"n"v <<EOF\nx\nEOF', 'bash -c "cat .e' + BS + '"n' + BS + '"v"',
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const command of allowed) assert.equal(evaluate({ tool: 'shell', command, role, shell: 'bash' }).allow, true, role + ': ' + command);
+    for (const command of refused) assert.equal(evaluate({ tool: 'shell', command, role, shell: 'bash' }).allow, false, role + ': ' + command);
+  }
+});
+
+test('#5209: long runs of backslashes, dollar-quote pieces and quote pairs are read in linear time', () => {
+  const budget = machineBudget();
+  const kb = (s: string, n = 200000) => s.repeat(Math.ceil(n / s.length));
+  for (const [name, command] of [['backslashes', 'cat ' + kb('\\a')], ['pieces', 'cat ' + kb("$'\\x65'")], ['pairs', 'cat ' + kb("'a'")], ['dots', 'bash -c "' + kb('. ') + '"'],
+    ['backslash words', kb('cat a\\b; ')], ['escapes in an open quote', 'cat "a ' + kb('\\\\') + 'x'], ['escapes in a closed quote', 'cat "a ' + kb('\\\\') + 'x"'],
+    ['quoted words with escapes', kb('cat "a \\\\ b" ')]] as const) {
+    withinBudget(name, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
 // #5123: Python 3.12 same-quote f-strings (PEP 701) and a fenced path assigned across lines in interpreter code
 test('#5123: a same-quote f-string and a path put together across lines are read; ordinary f-strings stay allowed', () => {
   const BS = '\\';
