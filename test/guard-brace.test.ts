@@ -24,6 +24,33 @@ test('#5015: past the limits a group is read as a glob, never skipped; quotes an
   ]) assert.equal(blocked(command), true, `must be refused: ${command.slice(0, 80)}`);
 });
 
+// round two: bash runs every spelling of a group as ONE command, so a group holding the program and its arguments is that command
+test('#5015: a group that holds a program and its arguments is read as that command', () => {
+  for (const command of [
+    'x={git,push,origin,HEAD:main}; echo $x', '{git,push,origin,HEAD:main}', '{git,push,origin,development}', '{tee,~/.' + 'claude/settings.json}',
+    '{cp,x,~/.' + 'claude/settings.json}', '{rm,-rf,~/.' + 'claude}', 'echo ok && {rm,-rf,~/.claude-board}',
+  ]) {
+    const r = evaluate({ tool: 'shell', command, role: 'builder', protectedBranches: ['main', 'development'] });
+    if (/^x=/.test(command)) continue;
+    assert.equal(r.allow, false, `must be refused: ${command}`);
+  }
+});
+
+test('#5015: the extra texts stay few and cheap: 32-way words, long texts', () => {
+  const time = (command: string) => { const t = performance.now(); evaluate({ tool: 'shell', command, role: 'builder' }); return performance.now() - t; };
+  const plain = (command: string) => command.replace(/[{},]/g, 'x');
+  for (const [name, command] of [
+    ['a 1.5 KB command of 32-way words', Array.from({ length: 40 }, (_, i) => `f${i}/{a,b}{c,d}{e,f}{g,h}{i,j}x`).join(' ')],
+    ['a 60 KB command of braced words', 'echo ' + '{a,b}/x '.repeat(7500)],
+    ['a 117 KB command of braced words', 'echo ' + '{a,b}/x '.repeat(14500)],
+  ] as const) {
+    const braced = Math.min(time(command), time(command));
+    const same = Math.min(time(plain(command)), time(plain(command)));
+    // a ratio, not a time: the same text with the braces made plain words is the cost of the rules alone
+    assert.ok(braced < 2.5 * same + 20, `${name}: ${Math.round(braced)} ms against ${Math.round(same)} ms without braces`);
+  }
+});
+
 test('#5015: text that is data, not a command, stays allowed: a message and a file a heredoc writes', () => {
   const pi = '~/.' + 'pi';
   for (const command of [`git commit -m 'see ${pi}/{agent,x}/auth.json'`, `cat > t.ts <<'EOF'\ncat ${pi}/{agent,x}/auth.json\nEOF`])
