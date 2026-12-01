@@ -1,0 +1,73 @@
+// #5266: a real running relay and an isolated source copy. No live checkout, Pi, herdr or production board is used.
+import { freshDb, TEST_URL } from './helpers.ts';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { bridgeFiles, seatKey, seatLockHolder } from '../cli/bridge.ts';
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until(check: () => boolean | Promise<boolean>, ms = 20_000) {
+  for (const end = Date.now() + ms; Date.now() < end; await wait(100)) if (await check()) return true;
+  return false;
+}
+
+test('#5266: broken candidate keeps the old relay delivering, tells the board once, and a corrected candidate restarts', { timeout: 90_000 }, async () => {
+  const sql = await freshDb();
+  // Inside the test checkout so imports find its installed dependencies without copying any credentials or env file.
+  const dir = mkdtempSync(join(process.cwd(), '.relay-preflight-'));
+  for (const folder of ['cli', 'server', 'db', 'kit']) cpSync(resolve(folder), join(dir, folder), { recursive: true });
+  cpSync(resolve('package.json'), join(dir, 'package.json'));
+  const entry = join(dir, 'cli', 'relay.ts'), original = readFileSync(entry, 'utf8');
+  const pane = `preflight-${process.pid}`, key = seatKey('testbox', pane);
+  const lock = join(tmpdir(), `cb-relay-${key}.pid`), logFile = join(tmpdir(), `cb-relay-${key}.log`);
+  const mode = join(dir, 'mode'), callsFile = join(dir, 'calls'), relaunched = join(dir, 'relaunch');
+  writeFileSync(mode, 'ok');
+  const log = () => existsSync(logFile) ? readFileSync(logFile, 'utf8') : '';
+  const calls = () => existsSync(callsFile) ? readFileSync(callsFile, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+  const faults = () => sql`select summary from cb.events where kind = 'message' and data->>'to' = 'Lead@testbox' order by id`;
+  let child: ReturnType<typeof spawn> | undefined;
+  try {
+    await sql`select cb.ensure_project('demo')`;
+    await sql`select cb.iam('testbox', ${`lead-${process.pid}`}, 'Lead@testbox', 'demo', 'lead')`;
+    await sql`select cb.iam('testbox', ${pane}, 'W1@testbox', 'demo', 'builder', null, null, null, 'pi')`;
+    child = spawn(process.execPath, [entry, '--child', '--agent', 'pi'], { cwd: dir, stdio: 'ignore', windowsHide: true,
+      env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'testbox', HERDR_PANE_ID: pane,
+        CB_AGENT: 'pi', CB_ACTOR: '', CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '',
+        CB_RELAY_SETTLE_MS: '0', CB_FAULTS_HOME: join(dir, 'faults'), CB_TEST_PI_MODE: mode, CB_TEST_PI_CALLS: callsFile,
+        CB_TEST_RELAY_SOURCE: entry, CB_TEST_RELAY_RELAUNCH: relaunched,
+        NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/pi-preflight.mjs')).href}` } });
+    assert.ok(await until(() => seatLockHolder(lock) === child!.pid && existsSync(bridgeFiles(key).info)), log());
+    const broken = original.replace('    do {\n      requireSeat();', '    do { checkPushing = false;\n      requireSeat();');
+    assert.notEqual(broken, original, 'the incident assignment was injected into the real check loop');
+    writeFileSync(entry, broken);
+    assert.ok(await until(async () => {
+      assert.equal(child!.exitCode, null, `the old relay must survive a rejected candidate: ${log()}`);
+      return (await faults()).length === 1;
+    }), log());
+    assert.match((await faults())[0].summary, /relay.*(?:code|reload).*(?:reject|fail)|(?:code|reload).*(?:reject|fail).*relay/i);
+    await sql`select cb.tell('W1@testbox', 'Synthetic survivor message after broken reload?', 'Lead@testbox')`;
+    assert.ok(await until(() => calls().some((args) => String(args[3]).includes('Synthetic survivor message'))), log());
+    await wait(5000); // repeated watchdog ticks must not tell the board again for this candidate
+    assert.equal((await faults()).length, 1);
+    assert.equal(child.exitCode, null);
+    assert.equal(existsSync(relaunched), false, 'the rejected candidate never replaces the running relay');
+    assert.match(log(), /(?:preflight|code|reload).*(?:reject|fail|not restarting)/i);
+    writeFileSync(entry, original + '\n// Synthetic corrected candidate.\n');
+    assert.ok(await until(() => existsSync(relaunched)), log());
+    assert.ok(await until(() => child!.exitCode !== null), 'the valid change still hands over');
+    assert.equal((await faults()).length, 1);
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.kill(); await new Promise((done) => child!.once('exit', done));
+    }
+    await sql.end();
+    for (const ext of ['pid', 'log', 'held', 'receipt', 'refused']) rmSync(join(tmpdir(), `cb-relay-${key}.${ext}`), { force: true });
+    rmSync(bridgeFiles(key).info, { force: true });
+    assert.ok(resolve(dir).startsWith(resolve(process.cwd()) + '\\') || resolve(dir).startsWith(resolve(process.cwd()) + '/'));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
