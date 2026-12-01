@@ -349,7 +349,12 @@ export function stripMessages(cmd, inner = false) {
   stripLast = { in: cmd, inner, out };
   return out;
 }
+// #4951: a later statement that can read a dropped body back and run it: $_ (bash's last argument of the previous command, also
+// ${_}), PowerShell's $^ and an invocation line ($MyInvocation, $_.InvocationInfo), $BASH_COMMAND, fc, and what runs a string
+// (eval, iex, Invoke-Expression, a trap's handler). Where one stands, no body is dropped: it is judged as the commands it may become.
+const READS_BACK = /\$\{?[_^]\}?(?![\w])|\$(?:BASH_COMMAND|MyInvocation|PSCommandPath)\b|\.InvocationInfo\b|(?<![\w.-])(?:eval|iex|invoke-expression|trap|fc)(?![\w.-])/i;
 function stripMessagesOnce(cmd, inner) {
+  if (READS_BACK.test(cmd)) return cmd;
   const docs = [];
   const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) ? `${line}\n${id}` : all), docs);
@@ -2928,7 +2933,7 @@ const ENV_DRIVE = /(?<![\w$])env:[\\/]*([^\s;&|)]*)/gi;
 // #4669 [7]: a quoted name is read only when the argument ends there ("CB_"+"ROLE" is not the name CB_)
 const SET_ENV_CALL = /SetEnvironmentVariable[ \t]*\([ \t]*(?:(['"])([A-Za-z_]\w*)\1(?=[ \t]*[,)]))?/gi;
 const ENV_CLEARS = /(?<![\w.$:\\/-])exec[ \t]+-[a-z]*c(?![\w-])|-usenewenv\w*|environ\.clear[ \t]*\(|process\.env[ \t]*=(?!=)/i;
-const SEAT_RUNS_CODE = new RegExp(String.raw`${INTERPRETER.source}|(?<![\w.\\/-])(?:eval|iex|invoke-expression|cmd|fish|source)(?![\w.\\/-])`, 'i');
+const SEAT_RUNS_CODE = new RegExp(String.raw`${INTERPRETER.source}|(?<![\w.\\/-])(?:eval|iex|invoke-expression|fc|trap|cmd|fish|source)(?![\w.\\/-])`, 'i');
 // env's own options, word by word up to its command: -i, -, --ignore-environment, or -u/--unset of a seat variable or of
 // a name the guard cannot read
 // #4669 [1]: words are read with their quotes off, as env receives them (env -S'-i' is env -S-i; env C'B'_ROLE= sets
@@ -3078,7 +3083,8 @@ function withoutCallText(command) {
   }
   return out + command.slice(done);
 }
-const seatText = (command) => stripMessages(MAY_HOLD_TEXT.test(command) ? withoutCallText(command) : command);
+// #4951: where a later statement may read the text back (READS_BACK), the call text is judged too
+const seatText = (command) => stripMessages(MAY_HOLD_TEXT.test(command) && !READS_BACK.test(command) ? withoutCallText(command) : command);
 // #4949: python, node, deno, bun, ruby or perl reading its script from a quoted heredoc: options that leave stdin the
 // script, and after a lone - the script's arguments. An argument is plain text, a quoted string on that line or a $name:
 // nothing that could comment out, escape or enclose the << after it
