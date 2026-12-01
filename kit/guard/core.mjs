@@ -3552,6 +3552,24 @@ function fedLines(seg) {
   }
   return [...lines].join('\n');
 }
+// #4849: the texts a command hands to shells on their stdin, each to be judged as a typed command: one per fed segment (what
+// fedLines reads). null: a printf whose output is too long to work out, which refuses
+const FED_UNREADABLE = 'a printf (or a here-string) fed into a shell makes text the guard cannot work out, so it cannot see the command the shell would run: write the command out, or run it without the pipe';
+const FED_TOO_DEEP = 'commands fed into shells, themselves fed into shells, nested deeper than the guard reads: write the command out';
+function fedPayloads(command) {
+  const raw = blankComments(stripMessages(String(command ?? '')));
+  if (!raw.includes('|') && !raw.includes('<<<')) return [];
+  const segments = [...raw.matchAll(SEGMENT)];
+  const fed = stdinFed(raw, segments);
+  const out = [];
+  for (const [k, m] of segments.entries()) {
+    if (!fed(k)) continue;
+    const text = fedLines(m[0]);
+    if (text === null) return null;
+    if (text && text !== m[0]) out.push(text);
+  }
+  return out;
+}
 // flat: the second reading. It follows the same strings as the first, since after a lost quote count only it sees them.
 // A string it follows gets the second reading only, so the readings never multiply from one level to the next
 function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
@@ -6401,6 +6419,12 @@ export function evaluate(req) {
     }
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
+      // #4849: the shell rules a typed command gets (danger, protected push, role rules, an unplaceable redirect). A command
+      // fed to a shell on its stdin (printf '...' | bash, bash <<< '...') is judged by all of them as the text it hands over,
+      // as if typed; a payload the guard cannot read refuses. Each payload goes through this again, a few levels down and a
+      // fixed number in all, which keeps the work linear
+      const budget = { left: 32 };
+      const judge = (command, depth) => {
       const spellings = readings(command).flatMap((r) => unredirected(r)); // #4776, #4803
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
@@ -6419,6 +6443,18 @@ export function evaluate(req) {
         }
       }
       if (readings(command).some(unplacedRedirect)) return block('input', UNPLACED);
+      const fed = fedPayloads(command);
+      if (fed === null) return block('input', FED_UNREADABLE);
+      if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
+      for (const payload of fed) {
+        if (--budget.left < 0) return block('input', FED_TOO_DEEP);
+        const why = judge(payload, depth + 1);
+        if (why) return why;
+      }
+      return null;
+      };
+      const verdict = judge(command, 0);
+      if (verdict) return verdict;
       // #4626: only where the tool keeps a stdin open (Codex's exec_command) and only in a role seat
       const typed = stdin === true && role ? readings(command).flatMap((r) => unredirected(r, outputOnly)) : [];
       const session = typed.map((text) => stdinSession(text, shell)).find(Boolean) ?? null;
