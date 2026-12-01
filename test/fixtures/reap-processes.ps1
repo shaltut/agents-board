@@ -16,6 +16,7 @@ $global:ReapFakeProcesses = @{}
 $global:ReapFakeProcesses[$global:ReapFakeProcess.Id] = $global:ReapFakeProcess
 $global:ReapFakeRows = @([pscustomobject]@{ ProcessId = [int]$record.pid; ParentProcessId = 0;
   CreationDate = $born; CommandLine = "node -- $($record.mark)" })
+if ($Scenario -eq 'unreadable') { $global:ReapFakeRows[0].CommandLine = $null }
 if ($Scenario -eq 'multiple') {
   $other = [pscustomobject]@{ Id = [int]$inputRecords[1].pid; Handle = 42; StartTime = $born; HasExited = $true }
   $other | Add-Member ScriptMethod Dispose {}
