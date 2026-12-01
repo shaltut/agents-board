@@ -34,13 +34,20 @@ test('#5251: remote helpers and push-side plumbing are refused for every role', 
     "'capabilities`n`n' | & (Get-ChildItem (git --exec-path) -Filter '*te-https.exe').FullName origin u", "& ((git --exec-path) + '/git-rem' + 'ote-https') origin u",
     'p=$(git --exec-path); printf "capabilities\\n\\n" | "$p"/git-r*te-ht*s.exe origin u', 'p=$(git --exec-path); "$p"/git-rec*-pack .', 'p=$(git --exec-path); "$p"/git-r?ceive-pack .',
     'p=$(git --exec-path); n=receive; "$p/git-$n-pack" .', 'PATH=$(git --exec-path):$PATH git-r*te-https origin u', 'cd "$(git --exec-path)" && ./git-r*ive-pack .', '$q = git --exec-path; & "$q\\git-http-pu*.exe" origin x',
+    // round four (lead): the exec path asked in another spelling, every command start, a glob on the fixed path
+    '$p = GIT --exec-path; "capabilities`n`n" | & ($p + \'/git-rem\' + \'ote-https\') origin u', 'q=$(git -c x=y --exec-path); printf x | "$q"/git-r*te-ht*s.exe origin u', 'q=$(git -C . --exec-path); "$q"/git-r*ive-pack .', 'q=$(Git.exe --exec-path); "$q"/git-r*ive-pack .',
+    'p=$(git --exec-path); for f in "$p"/git-r*te-ht*s.exe; do "$f" origin u; done', 'p=$(git --exec-path); out=$("$p"/git-r*te-ht*s.exe origin u <<< x)', 'p=$(git --exec-path); if true; then "$p"/git-r*ive-pack .; fi',
+    'p=$(git --exec-path); while true; do "$p"/git-r*ive-pack .; done', 'p=$(git --exec-path); { "$p"/git-r*ive-pack .; }', 'p=$(git --exec-path); ! "$p"/git-r*ive-pack .', 'p=$(git --exec-path); x=`"$p"/git-r*ive-pack .`',
+    '$p = git --exec-path; . ((git --exec-path) + \'/git-rem\' + \'ote-https\') origin u', '$p = git --exec-path; & ($p + \'/git-receive-pack\') .',
+    'printf x | /mingw64/libexec/git-core/git-r*te-ht*s.exe origin u', '& "$env:ProgramFiles\\Git\\mingw64\\libexec\\git-core\\git-r*te-ht*s.exe" origin u', '/usr/lib/git-core/git-rec*-pack .', '/usr/lib/git-core/* .', 'git-r*te-https origin u',
     'git svn dcommit', 'git svn dcommit --dry-run', 'git -C x svn dcommit', 'git-svn dcommit', 'git SVN dcommit',
     'sudo git receive-pack .', 'env A=1 git remote-https origin u', 'x=$(git receive-pack .)', 'cd y && git svn dcommit', "bash -c 'git receive-pack .'", 'timeout 5 git-http-push origin x',
   ];
   const allowed = [
     'git fetch origin', 'git clone https://x/y.git', 'git ls-remote origin', 'git upload-pack .', 'git-upload-pack .',
     'git svn fetch', 'git svn rebase', 'git svn clone x', 'git svn log', 'git svn info', 'git svn log --grep branch', 'git svn fetch --branches tag', 'git svn log tag', 'git --exec-path', 'echo "use git --exec-path to find git-remote-https"', 'cb log 1 "see git --exec-path (git-remote-https) and git-receive-pack"', 'git --exec-path; man git-remote-https',
-    'man git-receive-pack', 'echo $(git --exec-path)', 'ls $(git --exec-path)', 'Get-ChildItem (git --exec-path)', 'git remote -v', 'git remote add origin u', 'git remote show origin', 'git push origin feat/x',
+    'man git-receive-pack', 'echo $(git --exec-path)', '[ -x "$(git --exec-path)/git-remote-https" ] && echo yes', '(git --exec-path) -replace "a", "b"', 'ls /usr/lib/git-core/*.sh', 'ls /usr/lib/git-core/git-r*', 'p=$(git --exec-path); ls "$p"/git-r*',
+    'p=$(git --exec-path); echo "$p"', 'p=$(git --exec-path); cd "$p"; ls', 'GIT --exec-path', 'git -c x=y --exec-path', 'ls $(git --exec-path)', 'Get-ChildItem (git --exec-path)', 'git remote -v', 'git remote add origin u', 'git remote show origin', 'git push origin feat/x',
     'ls /usr/lib/git-core', 'ls /usr/lib/git-core/git-remote-https', 'echo git-http-push', 'grep -rn git-http-push docs', 'cat notes-git-receive-pack.md', 'cb log 1 "git receive-pack is refused"',
     'git commit -m "git svn dcommit is refused"', 'git status', 'git log --oneline',
   ];
