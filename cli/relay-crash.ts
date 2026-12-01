@@ -31,8 +31,13 @@ export function watchCrashes(o: { log: (m: string) => void; leaving: () => void 
   let dying = false;
   const handle = (e: any) => {
     if (isNetworkError(e)) return o.log(`lost the board connection: ${e?.message} (${e?.code ?? 'network'}); carrying on`);
-    // the frames only: the first lines of a stack are the message
-    const at = String(e?.stack ?? '').split('\n').filter((l) => /^\s+at /.test(l)).slice(0, 12).join('\n');
+    // Remove the complete header first: a multiline message can contain a convincing "    at ..." line.
+    // Unknown/custom stack formats get no frames rather than copying any part of an exception's message.
+    const message = String(e?.message ?? '');
+    const header = String(e?.name ?? 'Error') + (message ? ': ' + message : '');
+    const stack = String(e?.stack ?? '');
+    const at = (stack.startsWith(header + '\n') ? stack.slice(header.length + 1) : '')
+      .split('\n').filter((l) => /^\s+at /.test(l)).slice(0, 12).join('\n');
     o.log(`crashed: ${named(e)}\n${at}`);
     if (dying) return;
     dying = true;
