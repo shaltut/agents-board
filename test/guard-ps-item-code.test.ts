@@ -238,6 +238,61 @@ test('#4880 round nine: a glued ) or }, assignment prefixes and wrapper chains h
   assert.deepEqual(bad, []);
 });
 
+// round ten (PR 377 review at 80b4383): dot-sourcing a shell, every assignment spelling, no word cap before the shell, and a { inside a word
+test('#4880 round ten: dot-source, assignments, long wrapper chains and quoted braces or separators hide no shell', () => {
+  const many = (word: (i: number) => string, n: number) => Array.from({ length: n }, (_, i) => word(i)).join(' ');
+  const refused = [
+    // a leading . is the dot-source operator
+    'gci | % { . bash -c $_ }', 'gci | % { . cmd /c $_ }', 'gci | % { $_ | . cmd }', 'gci | % { $r = . bash -c $_ }',
+    // assignments
+    'gci | % { $r += bash -c $_ }', 'gci | % { $r =bash -c $_ }', 'gci | % { $r ??= bash -c $_ }', 'gci | % { $r -= bash -c $_ }', 'gci | % { $a, $b = bash -c $_ }', 'gci | % { $a,$b=bash -c $_ }',
+    'gci | % { $a, $b =bash -c $_ }', 'gci | % { [string]$r = bash -c $_ }', 'gci | % { $x[ 0 ]=bash -c $_ }', 'gci | % { $x[ 0 ] += bash -c $_ }', 'gci | % { x=bash env bash -c $_ }',
+    // no cap before the shell word
+    `gci | % { env ${many((i) => `A${i}=1`, 39)} bash -c $_ }`, `gci | % { ${many(() => 'nice', 41)} bash -c $_ }`, `gci | % { ${many(() => 'env', 41)} bash -c $_ }`, `gci | % { $_ | env ${many((i) => `A${i}=1`, 45)} bash }`,
+    // a brace or a separator inside quotes cuts no statement
+    "gci | % { $_ | xargs -I '{}' bash -c '{}' }", 'gci | % { $_ | xargs -I "{}" sh -c "{}" }', 'gci | % { $_ | xargs -I {} bash -c {} }', "gci | % { $_ | xargs -I '(x)' sh -c '(x)' }", "gci | % { $_ | xargs -d ';' sh -c x }",
+    "gci | % { $_ | xargs -d '|' bash -c x }",
+    // a quote glued into the name, or around it after a wrapper
+    "gci | % { ba''sh -c $_ }", "gci | % { env 'bash' -c $_ }", 'gci | % { $_ | xargs "sh" }',
+    // a shell name before = with a command flag is no hashtable key
+    'gci | % { cmd = /c $_ }', 'gci | % { cmd =/c $_ }', 'gci | % { bash = -c $_ }',
+  ];
+  const allowed = [
+    'gci | % { [pscustomobject]@{ pid = $_.Id; cmd = $_.CommandLine } }', "gci | % { @{ sh = $_.Name -eq 'x' } }", 'gci | % { $r += $_.Length }', 'gci | % { $a, $b = $_.Name, 1 }', 'gci | % { shellcheck --shell=bash $_ }',
+    "gci | % { $s = 'bash'; $_.Name }", "gci | % { $_.Name -replace '{}', 'x' }", 'gci | % { . ./x.ps1; $_.Name }', `gci | % { env ${many((i) => `A${i}=1`, 45)} bash ./x.sh $_.Name }`, 'gci | % { $out = bash ./x.sh $_.Name }',
+  ];
+  const bad: string[] = [];
+  for (const role of ROLES) for (const shell of ['powershell', undefined]) {
+    for (const c of refused) if (ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must refuse: ${c}`);
+    for (const c of allowed) if (!ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must allow: ${c}`);
+  }
+  assert.deepEqual(bad, []);
+});
+
+test('#4880 round ten: 400 KB of closing brackets, quotes, equals signs or wrappers costs what plain text costs', () => {
+  const time = (c: string) => {
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const from = performance.now();
+      ask(c, 'builder', 'powershell');
+      best = Math.min(best, performance.now() - from);
+    }
+    return best;
+  };
+  const head = 'gci | % { $_ }; ';
+  const base = time(head + 'a '.repeat(200000));
+  const slow: string[] = [];
+  const cases: [string, string][] = [
+    ['closing brackets in one word', ')'.repeat(400000) + 'x'], ['closing braces in one word', '}'.repeat(400000) + 'x'], ['double quotes', '"'.repeat(400000)], ['spaced quotes', "' ".repeat(200000)], ['equals words', '= '.repeat(200000)],
+    ['shell keys', 'sh = '.repeat(80000)], ['wrappers', 'env '.repeat(100000)], ['glued braces', 'a{'.repeat(200000)], ['dot words', '. '.repeat(200000)],
+  ];
+  for (const [name, tail] of cases) {
+    const t = time(head + tail);
+    if (t > Math.max(800, 5 * base)) slow.push(`${name}: ${Math.round(t)} ms against ${Math.round(base)} ms of plain text`);
+  }
+  assert.deepEqual(slow, []);
+});
+
 test('#4880 round nine: 400 KB of ; | & or newlines costs what plain text costs', () => {
   const time = (c: string) => {
     let best = Infinity;
