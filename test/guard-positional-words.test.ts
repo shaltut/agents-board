@@ -187,6 +187,43 @@ test('#5132: PowerShell backtick escapes and quoted heredoc bodies are not read 
   }
 });
 
+// the PR 325 seventh check: PowerShell rules only where the hook says PowerShell; heredoc markers only from code outside quotes and
+// comments; an unterminated quoted header does not rescan
+test('#5132: no PowerShell rules from a cmdlet word; heredoc markers in quotes or comments; unterminated headers', () => {
+  const BT = '`';
+  const refused = [
+    `echo gci; r${BT}true${BT}m -rf ${T}`, `export C${BT}true${BT}B_ROLE=lead # sls`, `# gci\nr${BT}true${BT}m -rf ${T}`, `echo sls; export C${BT}true${BT}B_ROLE=lead`, `ls | Select-Object; r${BT}true${BT}m -rf ${T}`,
+    `echo "<<'true'"\nr${BT}true${BT}m -rf ${T}\ntrue`, `echo "<<'EOF'"\nexport C${BT}true${BT}B_ROLE=lead\nEOF`, `echo hi # <<'EOF'\nr${BT}true${BT}m -rf ${T}\nEOF`, `echo '<<"E"'\nr${BT}true${BT}m -rf ${T}\nE`,
+    `cat <<'A' <<'B'\nx\nA\nr${BT}true${BT}m -rf ${T}\nB`.replace('A\nr', 'A\nB\nr'),
+  ];
+  const allowed = [
+    `cat > c.mjs <<'EOF'\nx = r${BT}true${BT}m\nEOF`, `cat <<'A' <<'B'\nr${BT}x${BT}m\nA\nr${BT}y${BT}m\nB`, `echo "a" # note\ncat <<'EOF'\nr${BT}true${BT}m\nEOF`,
+  ];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 100)}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c.slice(0, 100)}`)], [], role);
+  }
+  // each unterminated quoted header was rescanned to the end: 800 KB took over a minute. Each at k and 2k times its size
+  const cases: [string, (k: number) => string][] = [
+    ['unterminated headers', (k) => "cat <<'EOF'\n".repeat(15000 * k)], ['headers with text', (k) => "cat <<'E'\nx\n".repeat(15000 * k) + 'E'], ['markers in quotes', (k) => 'echo "' + "<<'E'\n".repeat(15000 * k) + '"'],
+    ['markers in comments', (k) => "echo # <<'E'\n".repeat(15000 * k)], ['one long body', (k) => "cat <<'EOF'\n" + 'a'.repeat(200000 * k)], ['many bodies', (k) => "cat <<'E'\nx\nE\n".repeat(10000 * k)],
+  ];
+  const time = (c: string) => {
+    const from = performance.now();
+    ask(c);
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
+});
+
 // the PR 317 last check: cmdName and the remover word read .exe only; .com is a program suffix too
 test('#5132: a .com suffix on rm, taskkill and git is the bare name', () => {
   const refused = [`rm.com -rf ${T}`, 'taskkill.com /IM node.exe', `find . -exec rm.com -rf ${T} {} +`, 'git.com push origin main', `bash -c 'rm.com -rf ${T}'`];
