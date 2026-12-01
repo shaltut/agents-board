@@ -1879,7 +1879,25 @@ function secretReadOne(command, shell) {
   if (asks && passwordRead(stripped, shell)) return SERVER_PASSWORD;
   if (!named) return null;
   const reads = (seg) => !TEMPLATE_COPY.test(seg) && SECRET_NAME.test(seg) && (SECRET_READER.test(seg) || filtersSecret(seg));
-  return cutsOf(stripped, shell).some((cut) => cut.some(reads)) ? SECRET : null;
+  return cutsOf(stripped, shell).some((cut) => cut.some(reads) || readsAcross(cut)) ? SECRET : null;
+}
+// #5273: a secret named in one segment and read in another (a for loop over the path whose body cats the loop variable, the path
+// echoed into xargs cat or a while read loop, a variable or an array that holds it and a later cat of the variable). Each segment
+// is judged alone above, so neither both names and reads. Here a command that names a secret in one segment and has, in another, a
+// reader whose operand is not a literal (a $ word, a %var%, a substitution, a backtick, {} or xargs itself) is refused: the reader
+// may be reading what the first one named. A reader of literal files, or a command that only names the secret for a non-reader
+// (echo $p, ls $p), is as before. One test per segment
+const VARIABLE_OPERAND = /[$%]\{?[\w@#*?!(]|\$\(|\x60|\{\}|(?<![\w.-])xargs(?![\w.-])/;
+function readsAcross(cut) {
+  let named = false, reader = false;
+  for (const whole of cut) {
+    if (TEMPLATE_COPY.test(whole)) continue;
+    const seg = whole.includes('--env-file') ? whole.replace(ENV_FILE, ' ') : whole; // (--env-file=.env hands the file to the program, as the script reading allows)
+    if (SECRET_NAME.test(seg)) named = true;
+    else if (SECRET_READER.test(seg) && VARIABLE_OPERAND.test(seg)) reader = true;
+    if (named && reader) return true;
+  }
+  return false;
 }
 // #4921: perl and ruby with -n or -p read the files named after their code
 const FILTER_RUNNER = /(?<![\w.$-])(?:perl|ruby)[\d.]{0,12}(?:\.exe)?(?=[ \t])/;
