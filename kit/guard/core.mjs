@@ -5231,7 +5231,7 @@ function scriptTextWhy(text, role, hostList, vps, protectedBranches) {
     const inner = innerCommands(stripMessages(r));
     if (inner.length > MAX_SPLIT_STRINGS) return TOO_MANY_STRINGS;
     for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
-      const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps) ?? check(t)
+      const why = (role ? judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps) : null) ?? check(t)
         ?? ((b) => (b ? pushReason(b) : null))(protectedPush(t, protectedBranches));
       if (why) return why;
     }
@@ -6522,14 +6522,22 @@ function calledIn(text, cwd, deployHost) {
 }
 
 // #4852: the guard reads a script before the command runs, so a file the same command writes is not there to read.
-// A heredoc body written to a file the command runs (cat > x.sh <<'EOF' ... bash x.sh), or piped to a shell
-// (cb tell x "m" <<'EOF' | bash), is returned to be judged as commands. Another writer of a file the command runs
-// (a redirect, echo, printf, tee, cp, mv, install, curl -o): escapes and encodings can hide its text, so it is refused.
+// One reading of every write (any redirect form, tee, cp, mv, ln, install, dd, sed -i, curl and wget output flags, the
+// PowerShell writers, an interpreter that names the file) and every run (a shell, source, ., & or ./ with the file as
+// its word, behind xargs, sudo or find -exec, or its text fed to eval, sh -c or source) of the command: a file that is
+// both is refused, and so is a run, or a write, whose name cannot be read when the other is there. A heredoc body written
+// to a file that is run, or piped to a shell, is returned to be judged as the commands it is
 const HEREDOC_HEAD = /<<-?[ \t]*(["']?)([A-Za-z_]\w*)\1/;
-const FILE_WORD = (w) => w.replace(/^["']|["']$/g, '').replace(/^\.[\/]/, '');
-// tee writes every file it is given; cp, mv and install write only their last operand
-const WRITERS = /(?:^|[\s;&|(])(tee|cp|mv|install)(?:[ \t]+-\w+)*[ \t]+([^\n;&|]*)/g;
-const NOT_A_FILE = /^(?:&|\d*>|\/dev\/|nul$)/i;
+const FILE_WORD = (w) => w.replace(/^["']|["']$/g, '').replace(/^\.[\\/]/, '');
+// the name a path ends in, which is how a write and a run are matched: a cd before one of them moves only that one's path
+const BASE_OF = (w) => FILE_WORD(w).replace(/[\\/]+$/, '').replace(/^.*[\\/]/, '').toLowerCase();
+const UNREADABLE = /[$`*?]|^~|^\(/;
+const NOT_A_FILE = /^(?:&|\d*>|\/dev\/|nul$|\$null$)/i;
+const DATA_FILE = /\.(?:log|txt|json|out|md|csv|tmp|err|diff|patch|ya?ml|xml|html|pid|lock)$/i;
+const SHELL_WORDS = /^(?:ba|z|da|k|mk|a)?sh(?:\.exe)?$/i;
+const INTERP_WORDS = /^(?:python[\d.]*|py|node|nodejs|deno|bun|perl|ruby|php|pwsh|powershell)(?:\.exe)?$/i;
+const PS_WRITERS = /^(?:set-content|add-content|out-file|new-item|copy-item|move-item|tee-object|export-csv|sc|ac|ni|cpi|mi|cp|mv)$/i;
+const PS_FILE_CALL = /(?:WriteAll(?:Text|Lines|Bytes)|AppendAll(?:Text|Lines)|File\]::(?:Create|OpenWrite|Copy|Move))\(\s*(?:["']([^"']+)["']|(\$\w+))/gi;
 // the text with the separators inside a closed '...' or "..." blanked, in one pass (a quote never closed leaves the rest as it is)
 function quotedBlank(t) {
   let out = '', at = 0;
@@ -6546,55 +6554,118 @@ function quotedBlank(t) {
   }
   return out + t.slice(at);
 }
+const urlBase = (u) => u.replace(/^["']|["']$/g, '').replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/^.*\//, '');
+// the files one segment writes, as [names read, names it cannot read]
+function writesOf(seg, written, opaque) {
+  const add = (w) => { if (!w || NOT_A_FILE.test(w)) return; (UNREADABLE.test(w) ? opaque : written).push(w); };
+  for (const m of seg.matchAll(/(?:^|[^<>])(?:\d*|&)>{1,2}\|?[ \t]*([^\s;&|<>]+)/g)) add(m[1]);
+  const w = seg.trim().split(/[ \t]+/).filter(Boolean);
+  let i = 0;
+  while (i < w.length && (/^[A-Za-z_]\w*=/.test(w[i]) || /^(?:sudo|command|nohup|time|exec|env|builtin)$/.test(w[i]))) i++;
+  const cmd = (w[i] ?? '').replace(/^["']|["']$/g, '').replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
+  const args = w.slice(i + 1), plain = args.filter((a) => !a.startsWith('-'));
+  if (cmd === 'tee') plain.forEach(add);
+  else if (cmd === 'cp' || cmd === 'mv' || cmd === 'install') add(plain[plain.length - 1]);
+  else if (cmd === 'ln') plain.forEach((a) => add(a)); // a link is another name for the file
+  else if (cmd === 'dd') args.forEach((a) => { if (a.startsWith('of=')) add(a.slice(3)); });
+  else if (cmd === 'sed' && args.some((a) => /^-[A-Za-z]*i/.test(a) || a === '--in-place' || a.startsWith('--in-place='))) plain.slice(1).forEach(add);
+  else if (cmd === 'curl' || cmd === 'wget') {
+    let named = false;
+    for (let k = 0; k < args.length; k++) {
+      const a = args[k];
+      if (/^-[A-Za-z]*[oO]$/.test(a) && !(cmd === 'curl' && a.endsWith('O'))) { add(args[k + 1]); named = true; k++; }
+      else if (/^-[oO]./.test(a) && !/^-O[A-Za-z]/.test(a)) { add(a.slice(2)); named = true; }
+      else if (a === '--output' || a === '--output-document') { add(args[k + 1]); named = true; k++; }
+      else if (/^--output(?:-document)?=/.test(a)) { add(a.slice(a.indexOf('=') + 1)); named = true; }
+    }
+    // curl -O and wget with no output flag keep the remote name
+    if (!named || (cmd === 'curl' && args.some((a) => /^-[A-Za-z]*O$|^--remote-name/.test(a)))) {
+      for (const a of plain) if (/^["']?(?:https?|ftp):\/\//i.test(a)) add(urlBase(a));
+    }
+  } else if (PS_WRITERS.test(cmd)) plain.forEach(add);
+  else if (INTERP_WORDS.test(cmd)) {
+    // (the lookahead leaves the closing quote to open the next string: open('x.sh','w') holds x.sh)
+    for (const m of seg.matchAll(/["']([^"'\s()]+)(?=["'])/g)) add(m[1]);
+  }
+  for (const m of seg.matchAll(PS_FILE_CALL)) add(m[1] ?? m[2]);
+  return written;
+}
+// the files one segment runs, as names read; opaque.run is set for a run whose name cannot be read
+function runsOf(seg, runs, opaque) {
+  const w = seg.trim().split(/[ \t]+/).filter(Boolean);
+  const add = (a) => {
+    if (!a) return;
+    if (UNREADABLE.test(a)) opaque.run = true;
+    else runs.push(a);
+  };
+  for (let i = 0; i < w.length; i++) {
+    const t = w[i].replace(/^["']|["']$/g, ''), name = t.replace(/^.*[\\/]/, '');
+    // a shell word counts where a command stands: first, or behind a wrapper (xargs, sudo, find -exec ...), not as an argument (grep sh x.sh)
+    let j = i - 1;
+    while (j >= 0 && (w[j].startsWith('-') || /^\d+$/.test(w[j]) || /^[A-Za-z_]\w*=/.test(w[j]))) j--;
+    const placed = j < 0 || /^(?:xargs|sudo|doas|env|nohup|time|exec|command|setsid|timeout|-exec|-execdir|-ok|-okdir|then|do|else)$/.test(w[j]) || /^-(?:exec|execdir|ok|okdir)$/.test(w[i - 1] ?? '');
+    const shell = (placed && SHELL_WORDS.test(name)) || (i === 0 && /^(?:source|\.|&|call)$/.test(t));
+    if (i === 0 && /^\$[\w{]/.test(t)) opaque.run = true; // the command word is a variable
+    if (!shell && !(i > 0 && /^(?:source|\.|&)$/.test(t) && /^(?:sudo|time|env|nohup|exec|command)$/.test(w[i - 1]))) continue;
+    // the file a shell is given: past its options; -c takes code, not a file (its text is read elsewhere)
+    let syntaxOnly = false; // bash -n only reads the file
+    for (let k = i + 1; k < w.length; k++) {
+      const a = w[k];
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a)) break;
+      if (/^-[A-Za-z]*n[A-Za-z]*$/.test(a)) syntaxOnly = true;
+      if (a.startsWith('-')) continue;
+      if (syntaxOnly) break;
+      add(a);
+      break;
+    }
+  }
+  for (const m of seg.matchAll(/(?:^|[ \t])\.?[\\/][^\s;&|<>]*\.(?:sh|bash|zsh|ps1|cmd|bat)\b/gi)) runs.push(m[0].trim());
+  // its text fed to a shell: eval "$(cat x.sh)", sh -c "$(cat x.sh)", source <(cat x.sh)
+  for (const m of seg.matchAll(/(?:eval|source|\.|(?:ba|z|da|k)?sh(?:[ \t]+-\w+)*)[ \t]+["']?(?:\$\(|`|<\()[ \t]*(?:cat|type|get-content|gc)[ \t]+([^\s)`"']+)/gi)) add(m[1]);
+  // find -name x.sh -exec bash {} \;
+  if (/\bfind\b/.test(seg) && /-exec(?:dir)?\b/.test(seg)) for (const m of seg.matchAll(/-i?(?:name|path)[ \t]+["']?([^\s"']+)/g)) add(m[1]);
+}
 function writtenAndRun(command) {
   const none = { bodies: [], refuse: null };
   const text = String(command ?? '');
-  if (!/[<>]|\btee\b|\bcp\b|\bmv\b|\binstall\b|\bcurl\b|\bwget\b/.test(text)) return none;
-  // bash -n only reads a script for syntax
-  const runs = new Set(scriptRuns(text.replace(/\b(?:ba|z|da|k)?sh[ \t]+-n\b[^\n;&|]*/g, ' ')).map(FILE_WORD));
-  const lines = text.split('\n'), bodies = [];
-  const covered = new Set(); // files whose text is a heredoc body, judged
+  if (!/[<>]|\btee\b|\bcp\b|\bmv\b|\bln\b|\binstall\b|\bcurl\b|\bwget\b|\bdd\b|\bsed\b|-content\b|out-file|\bnew-item\b|WriteAll|AppendAll|\bopen\b/i.test(text)) return none;
+  const lines = text.split('\n'), bodies = [], outside = [];
+  const coveredHeader = new Set(); // heredoc header lines whose body is judged as the script it writes
+  const scripts = new Set(scriptRuns(text.replace(/\b(?:ba|z|da|k)?sh[ \t]+-n\b[^\n;&|]*/g, ' ')).map(BASE_OF)); // a cd is not followed: names only
+  const flatRuns = [], opaque = { run: false };
   for (let i = 0; i < lines.length; i++) {
     const head = HEREDOC_HEAD.exec(lines[i]);
-    if (!head || lines[i].includes('<<<')) continue;
+    if (!head || lines[i].includes('<<<')) { outside.push(lines[i]); continue; }
     let end = i + 1;
     while (end < lines.length && lines[end].replace(/\r$/, '').replace(/^\t+/, '') !== head[2]) end++;
     const body = lines.slice(i + 1, end).join('\n');
-    const after = lines[i].slice(head.index + head[0].length);
+    const after = lines[i].slice(head.index + head[0].length), before = lines[i].slice(0, head.index);
     const piped = /\|[^\n]*\b(?:ba|z|da|k|mk|a)?sh\b/.test(after);
-    const targets = [...after.matchAll(/(?:^|[^<>])>>?[ \t]*([^\s;&|<>]+)/g)].map((m) => m[1])
-      .concat([...lines[i].matchAll(/\btee(?:[ \t]+-\w+)*[ \t]+([^\s;&|<>]+)/g)].map((m) => m[1]));
-    const before = lines[i].slice(0, head.index);
-    targets.push(...[...before.matchAll(/(?:^|[^<>])>>?[ \t]*([^\s;&|<>]+)/g)].map((m) => m[1]));
-    const written = targets.map(FILE_WORD).filter((t) => runs.has(t));
-    if (piped || written.length) {
+    const targets = [];
+    writesOf(`${before} ${after}`, targets, []);
+    if (piped || targets.some((t) => scripts.has(BASE_OF(t)))) {
       bodies.push(body);
-      for (const t of written) covered.add(t);
-    }
+      coveredHeader.add(i);
+      // the header's own words still run or write other things: only its heredoc target is left out
+      outside.push(lines[i].replace(/(?:\d*|&)>{1,2}\|?[ \t]*[^\s;&|<>]+/g, ' '));
+    } else outside.push(lines[i]);
+    // an interpreter's heredoc body names the files it writes
+    if (INTERP_WORDS.test((before.trim().split(/[ \t]+/).find((x) => !/^[A-Za-z_]\w*=/.test(x)) ?? '').replace(/^.*[\\/]/, ''))) outside.push(body);
     i = end;
   }
-  // the lines outside any heredoc body: the other writers
-  const outside = [];
-  for (let i = 0; i < lines.length; i++) {
-    outside.push(lines[i]);
-    const head = HEREDOC_HEAD.exec(lines[i]);
-    if (!head || lines[i].includes('<<<')) continue;
-    let end = i + 1;
-    while (end < lines.length && lines[end].replace(/\r$/, '').replace(/^\t+/, '') !== head[2]) end++;
-    i = end;
+  const written = [], opaqueWrites = [];
+  // (>| and &> are redirects, not a pipe and a background job)
+  for (const seg of quotedBlank(outside.join('\n')).replace(/>\|/g, '> ').replace(/&>/g, '> ').split(/&&|\|\||\|&|[;&|\n]/)) {
+    writesOf(seg, written, opaqueWrites);
+    runsOf(seg, flatRuns, opaque);
   }
-  // a separator inside quotes is text, not the end of a command
-  const flat = quotedBlank(outside.join('\n'));
-  for (const seg of flat.split(/&&|\|\||[;|\n]/)) {
-    const named = [...seg.matchAll(/(?:^|[^<>0-9])>>?[ \t]*([^\s;&|<>]+)/g)].map((m) => m[1]);
-    for (const m of seg.matchAll(WRITERS)) {
-      const files = m[2].trim().split(/[ \t]+/).filter((x) => !x.startsWith('-'));
-      named.push(...(m[1] === 'tee' ? files : files.slice(-1)));
-    }
-    for (const m of seg.matchAll(/\b(?:curl|wget)\b[^\n]*?(?:-o|-O|--output|--output-document)[ \t=]*([^\s;&|<>]+)/g)) named.push(m[1]);
-    const hit = named.map(FILE_WORD).filter((n) => !NOT_A_FILE.test(n)).find((n) => runs.has(n) && !covered.has(n));
-    if (hit) return { bodies, refuse: `${hit.slice(0, 120)} is written and run by the same command: the guard reads a script before the command runs, so it cannot see this one's text. Write the file in one command and run it in the next, or use your file editing tool` };
-  }
+  const runBases = new Set([...scripts, ...flatRuns.map(BASE_OF)]);
+  const why = (name) => `${name.slice(0, 120)} is written and run by the same command: the guard reads a script before the command runs, so it cannot see this one's text. Write the file in one command and run it in the next, or use your file editing tool`;
+  const hit = written.find((n) => runBases.has(BASE_OF(n)));
+  if (hit) return { bodies, refuse: why(hit) };
+  // a name the guard cannot read, on either side, with the other side present
+  if (opaqueWrites.length && (runBases.size || opaque.run)) return { bodies, refuse: `a file this command writes has a name the guard cannot read (${opaqueWrites[0].slice(0, 60)}), and the command runs a script: ${why('it').replace(/^it is written and run by the same command: /, '')}` };
+  if (opaque.run && written.some((n) => !DATA_FILE.test(n))) return { bodies, refuse: `a script this command runs has a name the guard cannot read, and it writes a file too: ${why('it').replace(/^it is written and run by the same command: /, '')}` };
   return { bodies, refuse: null };
 }
 
@@ -6632,10 +6703,11 @@ export function evaluate(req) {
       if (readings(command).some(unplacedRedirect)) return block('input', UNPLACED);
       // #4852: a body the command writes to a file it runs, or pipes to a shell, is judged as the commands it is
       const fed = writtenAndRun(command);
-      if (fed.refuse) return block('role', fed.refuse);
+      // the role rules bind a seat only: a hand-started session (no role) keeps the dangerous-command rules alone
+      if (fed.refuse && role) return block('role', fed.refuse);
       for (const body of fed.bodies) {
         const why = scriptTextWhy(body, role, Array.isArray(hosts) ? hosts : [], deployHost, Array.isArray(protectedBranches) ? protectedBranches : []);
-        if (why) return block('role', `a heredoc body the command then runs is ${why}`);
+        if (why) return block(role ? 'role' : 'dangerous', `a heredoc body the command then runs is ${why}`);
       }
       // #4626: only where the tool keeps a stdin open (Codex's exec_command) and only in a role seat
       const typed = stdin === true && role ? readings(command).flatMap((r) => unredirected(r, outputOnly)) : [];
