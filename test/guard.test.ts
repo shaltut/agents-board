@@ -3851,6 +3851,64 @@ test('#4921: an inline script that passes the reader\'s limits and names a secre
   for (const command of plain) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, command.slice(0, 80));
 });
 
+// #5123: Python 3.12 same-quote f-strings (PEP 701) and a fenced path assigned across lines in interpreter code
+test('#5123: a same-quote f-string and a path put together across lines are read; ordinary f-strings stay allowed', () => {
+  const BS = '\\';
+  const W = "open(p, 'w')";
+  const refused = [
+    // a ; or a line end inside the braces, as the same quote
+    "python3 -c \"p = f'{';'}/.claude/settings.json'; " + W + '"',
+    "python3 -c \"p = f'{'\n'}/.claude/settings.json'\n" + W + '"',
+    "python3 -c \"p = f'{')'}/.claude/settings.json'; " + W + '"',
+    "python3 -c \"p = f'{f'{1}'}/.claude/settings.json'; " + W + '"',
+    "python3 -c \"p = f'{x:{'>'}5}/.claude/settings.json'; " + W + '"',
+    'python3 -c \'p = f"{";"}/.claude/settings.json"; open(p, "w")\'',
+    // where it cannot tell where the f-string ends, with a fence path in the command: refused
+    "python3 -c \"x = f'{1 # c'; open('.claude/settings.json', 'w')\"",
+    "python3 -c \"x = f'{1; open('.claude/settings.json', 'w')\"",
+    // a path assigned across lines
+    "python3 - <<'EOF'\np = " + BS + "\n  '.claude/settings.json'\n" + W + '\nEOF',
+    'python3 -c "p = ' + BS + "\n'.claude/settings.json'\n" + W + '"',
+    "python3 - <<'EOF'\np = ('.claude/'\n  'settings.json')\n" + W + '\nEOF',
+    "python3 - <<'EOF'\np = ('.claude/' +\n  'settings.json')\n" + W + '\nEOF',
+    "python3 - <<'EOF'\np = '.claude/'\np += 'settings.json'\n" + W + '\nEOF',
+    "python3 - <<'EOF'\np = '.claude/'\np = p + 'settings.json'\n" + W + '\nEOF',
+    "python3 - <<'EOF'\nq = 'x'\np = '.claude/'\nq += 'a'\np += 'settings.json'\n" + W + '\nEOF',
+    "node -e \"const p =\n'.claude/settings.json'\nrequire('fs').writeFileSync(p, 'x')\"",
+    "node -e \"let p = '.claude/'\np += 'settings.json'\nrequire('fs').writeFileSync(p, 'x')\"",
+  ];
+  const allowed = [
+    "python3 -c \"print(f'{1+1=}', f'{3:{4}}'); print(open('.claude/settings.json').read())\"",
+    "python3 -c \"print(f'{{x}}', f'{x!r:{w}}'); print(open('.claude/settings.json').read())\"",
+    "python3 -c \"x = f'{')'}'; print(open('.claude/settings.json').read())\"",
+    "python3 -c \"x = f'{'('}'; print(open('.claude/settings.json').read())\"",
+    "python3 -c \"print(f'{1 # c'); print(1)\"",
+    "python3 -c \"x = f'{1; print(x)\"",
+    "python3 -c \"p = f'{x}/notes.txt'; open(p, 'w')\"",
+    "python3 -c \"p = f'{';'}/notes.txt'; open(p, 'w')\"",
+    "python3 - <<'EOF'\np = " + BS + "\n  'notes.txt'\n" + W + '\nEOF',
+    "python3 - <<'EOF'\np = ('notes/'\n  'a.txt')\n" + W + '\nEOF',
+    "python3 - <<'EOF'\np = 'notes'\np += '.txt'\n" + W + '\nEOF',
+    "node -e \"const p =\n'notes.txt'\nrequire('fs').writeFileSync(p, 'x')\"",
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    for (const command of refused) assert.equal(evaluate({ tool: 'shell', command, role, shell: 'bash' }).allow, false, role + ': ' + command);
+    for (const command of allowed) assert.equal(evaluate({ tool: 'shell', command, role, shell: 'bash' }).allow, true, role + ': ' + command);
+  }
+});
+
+test('#5123: long runs of f-strings, quotes in braces, nesting and continued lines are read in linear time', () => {
+  const budget = machineBudget();
+  const kb = (t: string, n = 200000) => t.repeat(Math.ceil(n / t.length));
+  const open = "open('.claude/settings.json', 'w')";
+  for (const [name, command] of [['same-quote fields', "python3 -c \"x = " + kb("f'{')'}' + ") + open + '"'], ['unclosed fields', "python3 -c \"x = f'" + kb('{') + "'; " + open + '"'],
+    ['deep nesting', "python3 -c \"x = " + kb("f'{") + open + '"'], ['specs', "python3 -c \"x = " + kb("f'{a:{b:{c}}}' + ") + open + '"'],
+    ['continued lines', "python3 - <<'EOF'\np = " + kb('\\\n') + "'.claude/settings.json'\n" + open + '\nEOF'], ['built names', "python3 - <<'EOF'\n" + kb("p += 'a'\n") + open + '\nEOF'],
+    ['many names', "python3 - <<'EOF'\n" + kb('p1 = "a"\nq2 = "b"\n') + open + '\nEOF']] as const) {
+    withinBudget(name, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', shell: 'bash' }), budget);
+  }
+});
+
 // #4921 review: a held name checked against the whole statement once per cut read took 5 s at 800 KB
 test('#4921: many reads cut at the cap, with a held name, are read in linear time', () => {
   const budget = machineBudget();
