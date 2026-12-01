@@ -106,3 +106,21 @@ test('#5126 round two: many unclosed expansions are judged in linear time', () =
   }
   assert.deepEqual(slow, []);
 });
+
+// PR 378 round two review (5663304): the tail rule refused ordinary variable names; a body past the bound wrote the file
+test('#5126 round three: ordinary names with a leading variable stay allowed; an unreadable write target refuses', () => {
+  const long = 'x'.repeat(2100);
+  const BT = '`';
+  const allowed = [
+    'cp a.json "$name.json"', 'cp a.json ${name}.json', 'cp a.md "$TITLE.md"', 'echo x > "$f.json"', 'cp x ${OUT}settings.json', 'cp x "${OUT}/settings.json"', 'echo x > $dir$name.json', 'cp a.json $name.json',
+    'cat ~/.claude/settings.json | wc -l', 'cp x notes/$n.json',
+  ];
+  const refused = [`cp x .c$(: ${long})laude/settings.json`, `cp x .c${BT}: ${long}${BT}laude/settings.json`, 'cp x .c$(: laude/settings.json', `echo x > .c$(: ${long})laude/settings.json`];
+  const all = [...refused, ...refused.map((c) => `bash -c '${c.replace(/'/g, `'\''`)}'`)];
+  const bad: string[] = [];
+  for (const role of ROLES) for (const shell of ['bash', 'powershell', undefined]) {
+    for (const c of all) if (ask(c, role, shell).allow) bad.push(`${role} must refuse: ${c.slice(0, 70)}`);
+    for (const c of allowed) if (!ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must allow: ${c.slice(0, 70)}`);
+  }
+  assert.deepEqual(bad, []);
+});

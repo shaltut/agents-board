@@ -4496,7 +4496,7 @@ function globbed(raw, read, refusal = FENCE, glued = false) {
       const part = bare.slice(start).replace(/^(?:\$\{?(?:env:)?(?:home|userprofile)\}?)\//, '~/');
       const lit = /^[^*?[]*/.exec(part)[0];
       // (a word made of glued expansions, #5126, is also judged by the text after its last wildcard: .c*laude/settings.json)
-      if (lit === part || (lit.replace(/[^\w.~-]/g, '').length < 3 && !(glued && part.replace(/^.*[*?[]/, '').replace(/[^\w.~-]/g, '').length >= 3))) continue;
+      if (lit === part || (lit.replace(/[^\w.~-]/g, '').length < 3 && !(glued && lit.length > 0 && part.replace(/^.*[*?[]/, '').replace(/[^\w.~-]/g, '').length >= 3 && fencedSamples().some((f) => f.toLowerCase().startsWith(lit))))) continue;
       const tokens = globTokens(part);
       for (const sample of fencedSamples()) {
         const low = sample.toLowerCase();
@@ -4703,8 +4703,9 @@ function peeledFence(raw) {
     if (why) return why;
     // #5126: a substitution or parameter glued into a name inside the layer is a wildcard there (the layer is read as typed)
     if (inner !== raw) {
-      const glued = gluedAsGlob(inner);
-      const gluedWhy = glued === inner ? null : globbed(glued, fenceRead, FENCE, true);
+      const unread = [];
+      const glued = gluedAsGlob(inner, unread);
+      const gluedWhy = (glued === inner ? null : globbed(glued, fenceRead, FENCE, true)) ?? unreadWrite(inner, unread);
       if (gluedWhy) return gluedWhy;
     }
   }
@@ -4733,7 +4734,7 @@ function closeOf(raw, from, close) {
   }
   return -1;
 }
-function gluedAsGlob(raw) {
+function gluedAsGlob(raw, unread = []) {
   if (!/[$`]/.test(raw)) return raw;
   let out = '', last = 0;
   const n = raw.length;
@@ -4766,6 +4767,12 @@ function gluedAsGlob(raw) {
     if (opened && end < 0) {
       GLUE_WORD_STOP.lastIndex = i + 2;
       end = GLUE_WORD_STOP.exec(raw)?.index ?? n;
+      // (an unclosed backtick is no hit: PowerShell's own escape is a backtick; one whose body runs past the bound is)
+      if (unread.length < 8 && (c !== '`' || raw.length - i > 2000)) {
+        let from = i;
+        while (from > 0 && !/[\s;&|<>]/.test(raw[from - 1])) from--;
+        unread.push([from, end]);
+      }
       out += raw.slice(last, i) + '*';
       last = end;
       i = end - 1;
@@ -4781,9 +4788,22 @@ function gluedAsGlob(raw) {
   }
   return last === 0 ? raw : out + raw.slice(last);
 }
+// (the ruling on PR 378: a word that holds an expansion the guard cannot read, one past the bound or one that never closes, is judged as
+// each kind of fenced file it could be: a command that writes its target refuses, one that only reads it does not)
+const UNREAD_TARGETS = ['.claude/settings.json', '.claude-board/guard/core.mjs', '.codex/hooks.json', '.git/hooks/pre-commit', '.pi/agent/settings.json', '.opencode/plugins/x.js', '.gemini/settings.json', '.agents/hooks.json'];
+function unreadWrite(raw, unread) {
+  for (const [from, to] of unread) {
+    for (const target of UNREAD_TARGETS) {
+      const why = fenceRead(raw.slice(0, from) + target + raw.slice(to));
+      if (why) return why;
+    }
+  }
+  return null;
+}
 const fenceWrite = (raw) => {
-  const glued = gluedAsGlob(raw);
-  return fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw) ?? globbed(raw, fenceRead) ?? (glued === raw ? null : globbed(glued, fenceRead, FENCE, true));
+  const unread = [];
+  const glued = gluedAsGlob(raw, unread);
+  return fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw) ?? globbed(raw, fenceRead) ?? (glued === raw ? null : globbed(glued, fenceRead, FENCE, true)) ?? unreadWrite(raw, unread);
 };
 // #5111: a separator inside a quoted target ends no command, but the segments are cut there, which leaves the writer in
 // one piece and the file's name in the next. A second reading, judged as well as the first, never instead, holds such a
