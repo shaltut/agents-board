@@ -30,6 +30,17 @@ test('a substitution closed only by a parenthesis the shell does not read is ref
   assert.equal(run('builder', 'nice "$(: \\); which git)" status').allow, true);
 });
 
+// PR 372 round three: a separator inside an inner double-quoted string of the substitution hides the opener
+test('a separator inside an inner quoted string of a substitution is refused beside a fenced file', () => {
+  const subs = ['nice "$(echo "a;b" >/dev/null; which git)"', 'nice "$(echo "a&b"; which git)"', 'nice "$(echo "a|b" | cat; which git)"', 'env "$(printf "%s" "x;y"; command -v git)"', 'nice "$(echo "a;b"\nwhich git)"', 'nice $(echo "a;b"; which git)'];
+  for (const role of ROLES) for (const s of subs) assert.equal(run(role, `${s} checkout -- .claude/settings.json`).allow, false, `${role}: ${s}`);
+  for (const c of ['nice "$(echo "a;b"; which git)" status', 'echo "$(date "+%a;%b")" > notes.txt']) assert.equal(run('builder', c).allow, true, c);
+  const many = `nice ${'"$(a)" '.repeat(5000)}checkout -- .claude/s.json`;
+  const t = process.hrtime.bigint();
+  run('builder', many);
+  assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 4000, 'many openers');
+});
+
 test('many separators in substitutions are judged in linear time', () => {
   for (const c of [`nice ${'"$(a; b)" '.repeat(20000)}checkout -- .claude/s.json`, `nice "$(${'a; '.repeat(60000)}which git)" checkout -- .claude/s.json`]) {
     const t = process.hrtime.bigint();

@@ -2855,6 +2855,7 @@ const readParens = (tok) => {
   return (s.match(/\(/g) ?? []).length - (s.match(/\)/g) ?? []).length;
 };
 const unclosedQuote = (tok) => (tok.replace(/\\./g, '').replace(/'[^']*'/g, '').match(/"/g) ?? []).length % 2 === 1 || /^[^"]*'[^']*$/.test(tok.replace(/\\./g, '').replace(/"[^"]*"/g, ''));
+const MAX_OPENERS = 64; // substitutions read per segment: more than any real command holds are refused
 function opensAtEnd(raw, k) {
   const t = raw[k];
   if (unclosedQuote(t)) return true; // (the cut fell inside quotes)
@@ -2862,14 +2863,18 @@ function opensAtEnd(raw, k) {
   let info = balances.get(raw);
   if (!info) {
     const comment = raw.findIndex((x) => x.startsWith('#')), end = comment < 0 ? raw.length : comment;
-    const from = new Array(raw.length + 1).fill(0);
-    for (let j = end - 1; j >= 0; j--) from[j] = from[j + 1] + readParens(raw[j]);
     // a case word, or an unclosed quote in a later token, after the opener: not provably closed
     const open = new Array(raw.length + 1).fill(false);
     for (let j = end - 1; j >= 0; j--) open[j] = open[j + 1] || raw[j] === 'case' || (j > 0 && unclosedQuote(raw[j]));
-    balances.set(raw, info = { from, open });
+    balances.set(raw, info = { end, open, read: 0 });
   }
-  return info.from[k] > 0 || info.open[k + 1];
+  if (++info.read > MAX_OPENERS) return true;
+  if (info.open[k + 1]) return true;
+  // the segment from the opener on, read as the shell would after it: the quotes are paired from the $( itself (not from the
+  // token's own opening quote, so a separator inside an inner string cannot hide it), and only a ) the shell reads closes it
+  const rest = raw.slice(k, info.end).join(' ');
+  const at = rest.indexOf('$(');
+  return at < 0 || 1 + readParens(rest.slice(at + 2)) > 0;
 }
 function cutsGitCall(seg) {
   const raw = seg.match(GIT_TOKEN) ?? [];
