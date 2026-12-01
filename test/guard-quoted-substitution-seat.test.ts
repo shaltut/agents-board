@@ -70,15 +70,14 @@ test('#4837: apostrophes in double quotes, the depth limit, case arms and commen
   }
 });
 
-// PR 348 round four (lead ruling, as PR 325): a heredoc body inside a substitution is read as code, quoted delimiter or not. So a commit
-// or board message written through a quoted heredoc that names a seat change is refused (the accepted cost: write the message with
-// the editor tool, or word it without the change), and the four shapes the skip leaked are refused
-test('a quoted heredoc body inside a substitution is read as code; the four shapes of the old skip are refused', () => {
-  const allowed = ['git commit -m "fix: the rule for unset CB_ROLE"', 'git commit -m "$(cat <<\'EOF\'\nsay: the rule for status\nEOF\n)"', 'echo "$(date)"'];
-  const refused = ["git commit -m \"$(cat <<'EOF'\nsay: unset CB_ROLE\nEOF\n)\"", "cb log 1 \"$(cat <<'EOF'\nexport CB_ROLE=x is refused\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nbody $(unset CB_ROLE) text\nEOF\n)\"",
-    // accepted cost (lead): a message heredoc in a substitution is refused when a line pairs read, unset or a seat change with a backtick
-    // span or a substitution, even with no seat variable named
-    "git commit -m \"$(cat <<'EOF'\nfix: read `x` once\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nfix: unset $(date) once\nEOF\n)\"",
+// #4846, one reader (lead ruling, replaces PR 348's accepted cost): the body of a quoted-delimiter heredoc that cat prints inside a
+// substitution is data, so a commit or board message written that way may name a seat change. The four shapes the old skip leaked
+// stay refused, and so does a body that a shell is fed
+test('a quoted cat heredoc inside a substitution is data; the four shapes of the old skip are refused', () => {
+  const allowed = ['git commit -m "fix: the rule for unset CB_ROLE"', 'git commit -m "$(cat <<\'EOF\'\nsay: the rule for status\nEOF\n)"', 'echo "$(date)"',
+    "git commit -m \"$(cat <<'EOF'\nsay: unset CB_ROLE\nEOF\n)\"", "cb log 1 \"$(cat <<'EOF'\nexport CB_ROLE=x is refused\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nbody $(unset CB_ROLE) text\nEOF\n)\"",
+    "git commit -m \"$(cat <<'EOF'\nfix: read `x` once\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nfix: unset $(date) once\nEOF\n)\""];
+  const refused = [
     // a header inside a double-quoted or a single-quoted string
     'echo "$(echo "<<\'E\'"\nunset CB_ROLE\nE\n)"', 'echo "$(echo \'<<"E"\'\nunset CB_ROLE\nE\n)"',
     // two heredocs on one line, the unquoted one first
@@ -94,30 +93,45 @@ test('a quoted heredoc body inside a substitution is read as code; the four shap
 
 // How the time grows, not a clock total (#5227): each long command at k and at 2k times its size; linear work grows by about 2, and
 // anything over 3.2 on a run of 300 ms or more is not linear
+function growsLinearly(cases: [string, (k: number) => string, string?][]) {
+  const time = (command: string, shell?: string) => {
+    const from = performance.now();
+    evaluate({ tool: 'shell', command, role: 'builder', shell, protectedBranches: ['main'] });
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make, shell] of cases) {
+    let t1 = time(make(1), shell), t2 = time(make(2), shell);
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again), shell));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again), shell));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
+}
+
+// #4846, PR 311 review: a header or opener whose end never comes was searched for to the end of the text, each time again
+test('headers and here-strings with no end are read in linear time', () => {
+  const numbered = (n: number, make: (i: number) => string) => Array.from({ length: n }, (_, i) => make(i)).join('');
+  growsLinearly([
+    ['one unended cat header, repeated', (k) => 'git commit -m "$(' + `cat <<'E'\nx\n`.repeat(3600 * k) + ')"'],
+    ['unended cat headers, each name new', (k) => 'git commit -m "$(' + numbered(4000 * k, (i) => `cat <<'E${i}'\n`) + ')"'],
+    ['unended headers beside a substitution', (k) => 'echo "$(x)"\n' + numbered(12000 * k, (i) => `: <<E${i}\n`)],
+    ['unended headers on one line', (k) => 'echo "$(x)"; : ' + numbered(12000 * k, (i) => `<<E${i} `) + '\n' + 'x\n'.repeat(20000 * k)],
+    ['unended PowerShell here-strings', (k) => `@'\n`.repeat(33000 * k) + '"$(x)"', 'powershell'],
+  ]);
+});
+
 test('long runs of substitutions are judged in linear time', () => {
-  const cases: [string, (k: number) => string][] = [
+  growsLinearly([
     ['open substitutions', (k) => 'echo "' + '$('.repeat(15000 * k)], ['unclosed bodies', (k) => 'echo "' + '$(a '.repeat(15000 * k) + ')"'], ['backtick pairs', (k) => 'echo "' + '`a`'.repeat(20000 * k) + '"'],
     ['open quotes in bodies', (k) => 'echo "' + '$(echo "'.repeat(2500 * k)], ['many quoted substitutions', (k) => 'echo ' + '"$(x)" '.repeat(15000 * k)],
     ['many changes', (k) => 'echo "' + '$(unset X) '.repeat(10000 * k) + '"'], ['comments', (k) => 'echo "$(' + 'true # )\n'.repeat(15000 * k) + ')"'],
     ['case arms', (k) => 'echo "$(case x in ' + 'x) true;; '.repeat(15000 * k) + 'esac)"'], ['heredoc lines', (k) => `echo "$(cat <<'E'\n` + ':) a) 1)\n'.repeat(20000 * k) + 'E\n)"'],
     ['apostrophes', (k) => 'echo "' + "it's $(date) ".repeat(10000 * k) + '"'], ['powershell escapes', (k) => 'echo "' + 'C:\\$(date)`'.repeat(10000 * k) + '" $env:X'],
     ['nested to the limit', (k) => 'echo "' + '$('.repeat(8) + 'date' + ')'.repeat(8) + ' x'.repeat(40000 * k) + '"'],
-  ];
-  const time = (command: string) => {
-    const from = performance.now();
-    ask(command);
-    return performance.now() - from;
-  };
-  const slow: string[] = [];
-  for (const [name, make] of cases) {
-    let t1 = time(make(1)), t2 = time(make(2));
-    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
-      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
-      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
-    }
-    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
-  }
-  assert.deepEqual(slow, []);
+  ]);
 });
 
 // PR 348 second check: a backtick span holding ) does not end the $( body

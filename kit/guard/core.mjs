@@ -5802,21 +5802,24 @@ const SUBSTITUTION_DEPTH = 8;
 // its @" "@ runs only its subexpressions, and a smart single quote (\u2018-\u201b) pairs like a plain one
 const SUBST_HEREDOC = /<<-?[ \t]*(?:(['"])([\w.-]{1,64})\1|([\w.-]{1,64}))/y;
 const PS_SMART = /[\u2018-\u201b]/;
-// the end of a here-document whose header is at i: [start of its body, start of its end line, end of that line], or null
-function heredocSpan(text, i, name, dash) {
-  const nl = text.indexOf('\n', i);
-  if (nl < 0) return null;
-  for (let at = nl + 1, end; at <= text.length; at = end + 1) {
-    end = text.indexOf('\n', at);
-    if (end < 0) end = text.length;
-    const line = text.slice(at, end).replace(/\r$/, '');
-    if ((dash ? line.replace(/^\t+/, '') : line) === name) return [nl + 1, at, end];
-    if (end >= text.length) return null;
-  }
-  return null;
+// a line that is a delimiter and nothing else, as << reads it and as <<- does (leading tabs dropped)
+const DOC_END = /\n([\w.-]{1,64})\r?(?=\n|$)/g;
+const DASH_END = /\n\t*([\w.-]{1,64})\r?(?=\n|$)/g;
+// the end of a here-document whose header is at i: [start of its body, start of its end line, end of that line], or null. The
+// next newline and the end lines are each found once and callers ask with a growing i: linear, however many headers have no end
+function heredocSpans(text) {
+  let nl = 0, plain = null, dashed = null;
+  return (i, name, dash) => {
+    if (nl >= 0 && nl <= i) nl = text.indexOf('\n', i);
+    if (nl < 0) return null;
+    const ends = dash ? (dashed ??= lineIndex(text, DASH_END)) : (plain ??= lineIndex(text, DOC_END));
+    const at = ends(name, nl);
+    return at ? [nl + 1, at[0] + 1, at[1]] : null;
+  };
 }
 function substitutionBodies(text, ps = false, flat = false) {
-  const bodies = [], noEnd = new Set();
+  // openEnded: here-string kinds with no end line further on, so none after a later opener either
+  const bodies = [], spanOf = heredocSpans(text), openEnded = new Set();
   let quote = '';
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
@@ -5833,22 +5836,20 @@ function substitutionBodies(text, ps = false, flat = false) {
       if (!ps && c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') {
         SUBST_HEREDOC.lastIndex = i;
         const h = SUBST_HEREDOC.exec(text);
-        // (a name with no end line further on has none after a later header either: looked for once)
-        const name = h && (h[2] ?? h[3]), key = name + (h && h[0][2] === '-' ? '-' : '');
-        const span = h && !noEnd.has(key) ? heredocSpan(text, i, name, h[0][2] === '-') : null;
-        if (h && !span) noEnd.add(key);
+        const span = h ? spanOf(i, h[2] ?? h[3], h[0][2] === '-') : null;
         if (span) {
           if (!h[1]) bodies.push(...substitutionBodies(text.slice(span[0], span[1]), ps, true)); // an unquoted body expands
           i = span[2];
           continue;
         }
       } else if (ps && c === '@' && (text[i + 1] === "'" || text[i + 1] === '"') && /^[ \t]*\r?\n/.test(text.slice(i + 2, i + 40))) {
-        const close = text.indexOf(`\n${text[i + 1]}@`, i + 2);
+        const close = openEnded.has(text[i + 1]) ? -1 : text.indexOf(`\n${text[i + 1]}@`, i + 2);
         if (close >= 0) {
           if (text[i + 1] === '"') bodies.push(...substitutionBodies(text.slice(i + 2, close), ps, true));
           i = close + 2;
           continue;
         }
+        openEnded.add(text[i + 1]);
       } else if (ps && PS_SMART.test(c)) {
         quote = "'";
         continue;
@@ -5942,15 +5943,22 @@ function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0
 const CAT_DATA = /^[ \t]*cat[ \t]*<<-?[ \t]*(['"])([\w.-]{1,64})\1[ \t]*\r?$/;
 function withoutCatData(body) {
   if (!body.includes('<<')) return body;
-  const lines = body.split('\n');
-  let out = [];
+  const lines = body.split('\n'), out = [];
+  let ends = null; // a line as the end of a body reads it -> where it stands, last first; built once, so linear
   for (let i = 0; i < lines.length; i++) {
     out.push(lines[i]);
     const m = CAT_DATA.exec(lines[i]);
     if (!m) continue;
-    let j = i + 1;
-    while (j < lines.length && lines[j].replace(/\r$/, '').replace(/^\t+/, '') !== m[2]) j++;
-    if (j < lines.length) i = j - 1; // the end line stays, the body goes
+    if (!ends) {
+      ends = new Map();
+      for (let j = lines.length - 1; j >= 0; j--) {
+        const text = lines[j].replace(/\r$/, '').replace(/^\t+/, ''), at = ends.get(text);
+        if (at) at.push(j); else ends.set(text, [j]);
+      }
+    }
+    const at = ends.get(m[2]) ?? [];
+    while (at.length && at[at.length - 1] <= i) at.pop();
+    if (at.length) i = at[at.length - 1] - 1; // the end line stays, the body goes
   }
   return out.join('\n');
 }
