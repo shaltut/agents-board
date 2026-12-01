@@ -121,3 +121,14 @@ test('#5251 round seven: --exec-path spelled with quotes, backslashes, braces, e
   const allowed = ['git --exec-path', 'git status', 'git rev-parse --show-toplevel', 'echo hello', 'git log --oneline', 'git -C x --exec-path'];
   eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)]);
 });
+
+// round eight (PR 366 review at 51810ff): the flag spelled inside a substitution or between backtick pairs
+test('#5251 round eight: --exec-path spelled inside $( ) or with braces, ${} and backticks together is refused', () => {
+  const BT = '`';
+  const refused = [
+    'p=$(git -{-,}exec-path); "$p"/git-remote-https origin u', 'p=$(git --ex${e}ec-path); echo $p', `pwsh -c "$p = git --e${BT}xec-pat${BT}h"`, 'x=$(git --ex${e}ec-pa${f}th)', 'echo $(git -{-,}exec-path)',
+    `$p = git --e${BT}xec-pat${BT}h`,
+  ];
+  const allowed = ['git --exec-path', 'p=$(git rev-parse HEAD); echo $p', 'echo ${HOME} $(pwd)', 'git log --oneline -n 3'];
+  eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)]);
+});

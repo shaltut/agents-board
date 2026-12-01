@@ -954,6 +954,13 @@ function plainWords(command) {
 function plainWordsKept(command) {
   return command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ').replace(/\$[({]|[`)}]/g, ' ').replace(/["'\\{},]/g, '').split(/[\s;&|()<>]+/);
 }
+// a third reading (round eight): ${...} dropped whole, then the marks of $( ) and backticks, quotes, backslashes, braces and commas REMOVED, not
+// blanked, so a flag spelled inside a substitution (p=$(git -{-,}exec-path), $(git --ex${e}ec-path), pwsh git --e`xec-pat`h) reads as one word
+function plainWordsGone(command) {
+  let text = command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ');
+  for (let pass = 0; pass < 4 && /\$\{/.test(text); pass++) text = text.replace(/\$\{[^{}]*\}/g, '');
+  return text.replace(/\$\(|[)(`"'\\{},]/g, (m) => (m === '(' ? ' ' : '')).split(/[\s;&|<>]+/);
+}
 // the whole command is git, global options (-c and -C take a value) and --exec-path, then at most an output redirect
 function isExecPathPrint(plain) {
   const words = plain.trim().split(/\s+/);
@@ -972,7 +979,7 @@ function execPathProgram(command) {
   {
     // (the print is the plain spelling only: git -""-exec-path is the same print, but a quote or a backslash in the flag is how the helper is spelled)
     const plain = command.replace(/\\\r?\n/g, '');
-    if ((plainWords(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsKept(command).some((w) => w.toLowerCase().startsWith('--exec'))) && !isExecPathPrint(plain)) return '--exec-path';
+    if ((plainWords(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsKept(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsGone(command).some((w) => w.toLowerCase().startsWith('--exec'))) && !isExecPathPrint(plain)) return '--exec-path';
   }
   if (/git-core|libexec[\\/]git|git-/i.test(command)) {
     // one test per word, each over that word alone: linear
