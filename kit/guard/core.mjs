@@ -1113,7 +1113,7 @@ const HOME_ENV_NAMES = 'HOME|USERPROFILE|XDG_CONFIG_HOME';
 const ENV_NAMES = GIT_ENV_NAMES + '|' + HOME_ENV_NAMES;
 const SH_ASSIGN = new RegExp(String.raw`(?<![\w.$-])(${ENV_NAMES})\+?=`, 'g');
 const SH_BRACE_ASSIGN = new RegExp(String.raw`\{[^}\n]{0,80}\b(?:${ENV_NAMES})\b[^}\n]{0,80}\}=`);
-const SH_BUILTIN_SET = new RegExp(String.raw`\b(?:printf[ \t]+-v|read\b[^;&|\n]*|mapfile[^;&|\n]*|declare[ \t]+-[a-zA-Z]+|typeset[ \t]+-[a-zA-Z]+|local|export|readonly|eval)[ \t]+(?:-\w+[ \t]+)*[\x22\x27]?(?:${ENV_NAMES})(?![\w])`);
+const SH_BUILTIN_SET = new RegExp(String.raw`\b(?:printf[ \t]+-v|read\b[^;&|\n]*|mapfile[^;&|\n]*)[ \t]+(?:-\w+[ \t]+)*[\x22\x27]?(?:${GIT_ENV_NAMES}|HOME|USERPROFILE)(?![\w])`); // (export NAME=v is an assignment, read above)
 const PS_ENV = new RegExp(String.raw`\$\{?env:(${ENV_NAMES})\}?[ \t]*[+.]?=|\b(?:Set-Item|New-Item|Set-Content|Add-Content|Set-ItemProperty|Clear-Item|si|ni|sc|ac)\b[^;&|\n]*\benv:\\?(${ENV_NAMES})\b|SetEnvironmentVariable\(\s*[\x22\x27](${ENV_NAMES})[\x22\x27]|\bsetx?[ \t]+[\x22]?(${ENV_NAMES})\b`, 'gi');
 const LASTING = /\b(?:export|declare|typeset|readonly|setx)\b|\$\{?env:|\bsetx?[ \t]+\w|SetEnvironmentVariable|\benv:/i;
 // a value that moves nothing: the null device as a config file, and this repository's own git folder
@@ -1121,7 +1121,7 @@ const NULL_DEVICE_VALUE = /^[\x22\x27]?(?:\/dev\/null|nul|NUL|\$null|\$\{?null\}
 const OWN_GIT_DIR = /^[\x22\x27]?(?:\.git|\$PWD\/\.git|\$\(pwd\)\/\.git|\$\((?:git[ \t]+(?:-C[ \t]+\S+[ \t]+)?)rev-parse[ \t]+(?:--[\w=-]{1,40}[ \t]+)*--(?:git-dir|git-common-dir|absolute-git-dir)[^)]{0,40}\))[\x22\x27]?\/?$/;
 const harmless = (name, value) => (/^GIT_CONFIG_(?:GLOBAL|SYSTEM)$/i.test(name) && NULL_DEVICE_VALUE.test(value)) || (/^GIT_DIR$/i.test(name) && OWN_GIT_DIR.test(value));
 // the word after = at i in the original text
-const valueAt = (text, i) => /^[\x22\x27]?\$\([^)]*\)[\x22\x27]?|^[\x22\x27][^\x22\x27]*[\x22\x27]|^[^\s;&|)]*/.exec(text.slice(i).replace(/^[ 	]+/, ''))?.[0] ?? '';
+const valueAt = (text, i) => /^[\x22\x27]?\$\([^)]*\)[^\s;&|]*|^[\x22\x27][^\x22\x27]*[\x22\x27]|^[^\s;&|)]*/.exec(text.slice(i).replace(/^[ 	]+/, ''))?.[0] ?? '';
 // what may stand before an assignment for it to be one: only assignments, export-like words and openers since the segment began
 const ASSIGN_PREFIX = /^(?:[\s({]|\b(?:export|env|declare|typeset|local|readonly|command|exec|time|nohup|sudo)\b|[\x22\x27]?-\w+|\w+=\S*)*$/;
 const HOOK_OR_INCLUDE = (key) => HOOKS_SETTING.test(key) || /^(?:include\.path|includeif\..*\.path)$/i.test(key);
@@ -1138,10 +1138,16 @@ function gitEnvOne(command) {
   const refuse = (what) => `${what}: a squad seat never points git at another folder of settings or hooks, or sets a setting that runs code, from a place the call does not show (#5141). A change there is Ahmed's: cb ask`;
   const lastingIn = (at) => { const s = outside.lastIndexOf('\n', at), a = Math.max(s, outside.lastIndexOf(';', at), outside.lastIndexOf('&', at), outside.lastIndexOf('|', at)); const e = outside.slice(at).search(/[;&|\n]/); return outside.slice(a + 1, e < 0 ? undefined : at + e); };
   const segmentOf = lastingIn;
+  // an assignment that stands alone (or is exported) lasts for what follows; one in front of a command is for that command only
+  const standalone = (seg) => LASTING.test(seg) || !/\S/.test(seg.replace(/^[ \t({]*(?:(?:export|env)[ \t]+)?(?:\$\{?env:)?\w+\}?[ \t]*[+.]?=[ \t]*(?:["'][^"']*["']|\S*)/, ''));
   const moves = (name, value, at) => {
     if (harmless(name, value)) return null;
     // the home folders only where git is called in the same segment or the assignment lasts
-    if (new RegExp(`^(?:${HOME_ENV_NAMES})$`, 'i').test(name)) { const seg = segmentOf(at); return GIT_WORD_ANY.test(seg) || LASTING.test(seg) ? refuse('a home folder git reads settings from') : null; }
+    if (new RegExp(`^(?:${HOME_ENV_NAMES})$`, 'i').test(name)) {
+      // (XDG_CONFIG_HOME alone may be exported: the fence reads the paths under it; HOME and USERPROFILE too only where git is called or the assignment lasts)
+      const seg = segmentOf(at);
+      return GIT_WORD_ANY.test(seg) || (standalone(seg, at) && GIT_WORD_ANY.test(outside.slice(at))) || (!/^XDG_CONFIG_HOME$/i.test(name) && LASTING.test(seg)) ? refuse('a home folder git reads settings from') : null;
+    }
     return refuse(`${name} moves git's folder or settings`);
   };
   for (const m of outside.matchAll(SH_ASSIGN)) {
