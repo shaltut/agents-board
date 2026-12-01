@@ -1,0 +1,16 @@
+import fs from 'node:fs';
+let s = fs.readFileSync('kit/guard/core.mjs', 'utf8');
+const a = s.indexOf('function freshEnvOne(');
+let f = s.slice(a);
+const swap = (o, n) => { if (!f.includes(o)) throw new Error(o.slice(0, 60)); f = f.replace(o, () => n); };
+swap("  let written = 0;\n  const segments", "  let written = 0, finds = false, after = 0; // finds: inside a find command; after: where the segment before ended (#4789)\n  const segments");
+swap("    const seg = segment[0];\n    if (/win32_process", "    let seg = segment[0];\n    if (finds) {\n      // find goes on over braces, where a segment also ends, and over its own end mark, \; or a quoted ; (the flat reading cuts at that ; too)\n      const mark = FRESH_FIND_END.exec(raw.slice(after - 1, after + 2))?.[0];\n      if (/[;&|\n]/.test(raw.slice(after + (mark ? 1 : 0), segment.index))) finds = false;\n      // the flat reading cuts a quoted ; in two: left in, its closing quote would pair with the next one\n      else if (flat && mark && mark !== '\\;') seg = ` ${seg.slice(1)}`;\n    }\n    after = segment.index + seg.length;\n    if (/win32_process");
+swap("    if (!FRESH_NAME.test(seg) && !CODE_CARRIER.test(seg)) {", "    if (!FRESH_NAME.test(seg) && !CODE_CARRIER.test(seg) && !FRESH_FIND_WORD.test(seg)) {");
+swap("if (!FRESH_NAME.test(plain) && !CODE_CARRIER.test(plain) && !FRESH_NAME.test(unhide(seg))) continue;", "if (!FRESH_NAME.test(plain) && !CODE_CARRIER.test(plain) && !FRESH_FIND_WORD.test(plain) && !FRESH_NAME.test(unhide(seg))) continue;");
+swap("    let cmd = true;\n    for (let i = 0; i < w.length; i++) {\n      while (written", "    // find's ; ends an action's words, so each word is read once; open: actions since the last one\n    const ends = (k) => finds && shellValue(w[k]) === ';';\n    let cmd = true, open = 0;\n    for (let i = 0; i < w.length; i++) {\n      while (written");
+swap("      const runs = /[\"']/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i);", "      if (finds && FRESH_FIND_EXEC.test(shellValue(w[i]))) {\n        // with no ; between them each action's words run to the end of the segment: past a handful, refused unread\n        if (++open > MAX_COMMANDS_PER_SEGMENT) return FRESH_ENV('more find actions with no ; between them than the guard reads');\n        cmd = true; // what follows is a command of its own\n        continue;\n      }\n      if (ends(i)) open = 0;\n      const runs = /[\"']/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i);");
+swap("            const why = follow([split, ...w.slice(i + 1)].join(' '));", "            let stop = i + 1;\n            while (stop < w.length && !ends(stop)) stop++;\n            const why = follow([split, ...w.slice(i + 1, stop)].join(' '));");
+swap("      if (why) return FRESH_ENV(why);\n      // its arguments end", "      if (why) return FRESH_ENV(why);\n      if (name === 'find') finds = true;\n      // its arguments end");
+swap("while (end < w.length && !/^[(){}`]$/.test(w[end])) end++;", "while (end < w.length && !/^[(){}`]$/.test(w[end]) && !ends(end)) end++;");
+s = s.slice(0, a) + f;
+fs.writeFileSync('kit/guard/core.mjs', s);
