@@ -6866,7 +6866,8 @@ export function evaluate(req) {
           if (v.includes('\n')) readOut.push(revealedByLine(v, shell));
         }
         // the strings of the line as written too: reading names out can change how its quotes pair
-        const inner = [...new Set([written, ...readOut].flatMap((r) => innerCommands(stripMessages(r))))];
+        // each distinct text once: a reading that changed nothing is the text again, and its strings need no second walk
+        const inner = [...new Set([...new Set([written, ...readOut])].flatMap((r) => innerCommands(stripMessages(r))))];
         if (inner.length > MAX_SPLIT_STRINGS) return block('input', TOO_MANY_STRINGS);
         // #4777: and each again without the comments that hold a quote. #5114: and with split command words read bare
         for (const text of [...new Set([written, ...readOut, bareCommands(shown), ...inner])].flatMap(withUncommented)) {

@@ -315,6 +315,29 @@ true`,
 });
 
 // the PR 317 last check: cmdName and the remover word read .exe only; .com is a program suffix too
+// Batch run (lead): a -c string nested 8 deep around 100 KB took 3074 ms against a 2000 ms budget, twice main's: each distinct text is
+// walked once (a reading that changed nothing is the text again). The cost of depth is judged against the same command at depth 1, so
+// a busy machine does not move it; and growth at depth 4 and 8 with the size
+test('#5132: a nested -c string is read once per distinct text: depth 8 costs about what main costs, and time grows with size at depth 4 and 8', () => {
+  const nest = (depth: number, size: number) => Array.from({ length: depth }).reduce<string>((c) => 'eval bash -c ' + JSON.stringify(c), 'ls ' + 'z '.repeat(size));
+  const best = (command: string, runs = 3) => {
+    let ms = Infinity;
+    for (let r = 0; r < runs; r++) {
+      const from = performance.now();
+      evaluate({ tool: 'shell', command: command + ' '.repeat(r), role: 'builder', protectedBranches: ['development'] });
+      ms = Math.min(ms, performance.now() - from);
+    }
+    return ms;
+  };
+  // main: depth 8 over depth 1 is about 3.5; reading every text twice made it 6.4
+  const one = best(nest(1, 50000)), eight = best(nest(8, 50000));
+  assert.ok(eight / Math.max(one, 20) < 5, `depth 8 took ${Math.round(eight)} ms, depth 1 ${Math.round(one)} ms`);
+  for (const depth of [4, 8]) {
+    const small = best(nest(depth, 12500)), large = best(nest(depth, 25000));
+    assert.ok(large < 300 || large / Math.max(small, 20) < 3.2, `depth ${depth}: ${Math.round(small)} ms, ${Math.round(large)} ms at twice the size`);
+  }
+});
+
 test('#5132: a .com suffix on rm, taskkill and git is the bare name', () => {
   const refused = [`rm.com -rf ${T}`, 'taskkill.com /IM node.exe', `find . -exec rm.com -rf ${T} {} +`, 'git.com push origin main', `bash -c 'rm.com -rf ${T}'`];
   const allowed = ['curl https://example.com', 'ls x.com', 'git.com status', 'taskkill.com /PID 123', 'rm.com -rf dist'];
