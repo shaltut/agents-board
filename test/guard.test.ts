@@ -2355,8 +2355,10 @@ test('long commands stay fast', () => {
   const budget = machineBudget();
   const build = (kb: number): [string, (again: number) => unknown][] => {
   const big = 'git add ' + 'src/feature/file-0000.ts '.repeat(Math.round(8500 * kb / 200)); // about 200 KB
-  const heredocThen600KB = "cat > notes.txt <<'EOF'\n" + 'a line of notes\n'.repeat(37500); // no end line
-  const heredocHeaders600KB = "cat > a <<'EOF'\n".repeat(37500); // each header without its end line
+  // both shrink with the case, so a run over its budget under load can be judged by growth (the headers row read 1828 ms of a
+  // 1752 ms budget on a loaded runner and, being a fixed size, could not be)
+  const heredocThen600KB = "cat > notes.txt <<'EOF'\n" + 'a line of notes\n'.repeat(Math.round(37500 * kb / 200)); // no end line
+  const heredocHeaders600KB = "cat > a <<'EOF'\n".repeat(Math.round(37500 * kb / 200)); // each header without its end line
   const asBuilder = (command: string) => sized((again = 0) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: ['development'] }), command);
   const kb200 = (s: string) => s.repeat(Math.ceil(kb * 1000 / s.length));
   const escaped = '\\"'.repeat(Math.round(100000 * kb / 200));
