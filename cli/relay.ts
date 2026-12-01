@@ -180,10 +180,12 @@ let unbridge = async () => {};
 // Keep the total count and only the last 100 IDs so a permanent SQL rejection cannot grow this list forever.
 let pastedLines = 0;
 const pastedIds: string[] = [];
-function rememberPasted(kind: string, ids: unknown[]) {
-  const safe = ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0);
-  pastedLines += safe.length;
-  pastedIds.push(...safe.map((id) => `${kind}:${id}`));
+let inFlightIds: string[] = [];
+const deliveryIds = (kind: string, ids: unknown[]) => ids.map(Number)
+  .filter((id) => Number.isSafeInteger(id) && id > 0).map((id) => `${kind}:${id}`);
+function rememberPasted(ids: string[]) {
+  pastedLines += ids.length;
+  pastedIds.push(...ids);
   if (pastedIds.length > 100) pastedIds.splice(0, pastedIds.length - 100);
 }
 function clearPasted() { pastedLines = 0; pastedIds.length = 0; }
@@ -275,11 +277,15 @@ async function effect<T>(run: () => Promise<T>): Promise<T> {
   try { return await p; } finally { effects.delete(p); }
 }
 const mark = (fn: string, args: Record<string, unknown>, db = board) => effect(() => call(fn, args, db));
-const deliver = (...args: Parameters<typeof adapter.deliver>) => effect(async () => {
+const deliver = (ids: string[], ...args: Parameters<typeof adapter.deliver>) => effect(async () => {
   if (stopping && !checkPushing) throw STOPPED;
   checkPushing = true;
   const started = Date.now();
-  const result = await adapter.deliver(...args);
+  // A paste may already have reached the pane while its activity confirmation is still pending.
+  inFlightIds = ids.slice(-100);
+  let result: Awaited<ReturnType<typeof adapter.deliver>>;
+  try { result = await adapter.deliver(...args); rememberPasted(ids); }
+  finally { inFlightIds = []; }
   if (!result?.unconfirmed) return;
   // #5158: submission may already be in the input box. Acknowledge it once, keep serving later lines, and expose the
   // missing activity confirmation without logging the body or herdr's output (either may contain private text).
@@ -410,7 +416,9 @@ async function pushCopy(was: HeldCopy, i: any) {
   }
   const events = (was.events ?? []).filter((e) => !es.has(Number(e.id)));
   if (!messages.length && !broadcasts.length && !memory.length && !events.length) return;
-  await deliver(seat, format({ broadcasts, messages, memory, events, answers: [], next_work: [] }));
+  const ids = [...deliveryIds('event', [...messages, ...broadcasts, ...events].map((x) => x.id)),
+    ...deliveryIds('memory', memory.map((x) => x.id))];
+  await deliver(ids, seat, format({ broadcasts, messages, memory, events, answers: [], next_work: [] }));
   log(`pushed ${messages.length} messages, ${broadcasts.length} broadcasts, ${memory.length} memory, ${events.length} events held before a bind`);
 }
 const heldBinding = (who: { machine: string; pane: string }) =>
@@ -676,17 +684,17 @@ async function check(repairReceipt = false) {
       const push = i.asks?.length || i.answers.length || i.sent_back?.length || i.events.length || read.length || i.next_work.length || i.memory?.length;
       if (push) {
         sending = true;
-        for (const m of typed) { await deliver(seat, String(m.summary), { raw: true }); rememberPasted('event', [m.id]); }
+        for (const m of typed) await deliver(deliveryIds('event', [m.id]), seat, String(m.summary), { raw: true });
         // only what is left over gets the board's wrapper (a lone typed line must not add an empty "[Agents Board]")
         if (i.asks?.length || i.answers.length || i.sent_back?.length || i.events.length || read.length > typed.length || i.next_work.length || i.memory?.length) {
-          await deliver(seat, format(i));
           const rawIds = new Set(typed.map((m: any) => Number(m.id)));
-          rememberPasted('event', read.filter((id) => !rawIds.has(id)));
-          rememberPasted('event', i.events.map((x: any) => x.id));
-          rememberPasted('memory', (i.memory ?? []).map((x: any) => x.id));
-          rememberPasted('ask', (i.asks ?? []).map((x: any) => x.id));
-          rememberPasted('answer', [...i.answers, ...(i.sent_back ?? [])].map((x: any) => x.id));
-          rememberPasted('task', i.next_work.map((x: any) => x.id));
+          const ids = [...deliveryIds('event', read.filter((id) => !rawIds.has(id))),
+            ...deliveryIds('event', i.events.map((x: any) => x.id)),
+            ...deliveryIds('memory', (i.memory ?? []).map((x: any) => x.id)),
+            ...deliveryIds('ask', (i.asks ?? []).map((x: any) => x.id)),
+            ...deliveryIds('answer', [...i.answers, ...(i.sent_back ?? [])].map((x: any) => x.id)),
+            ...deliveryIds('task', i.next_work.map((x: any) => x.id))];
+          await deliver(ids, seat, format(i));
         }
       }
       requireSeat();
@@ -888,8 +896,8 @@ for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => {
   // A single inbox can contain several sequential submissions; give a started push the explicit-restart grace.
   const drainMs = checkPushing ? RESTART_GRACE_MS : SIGNAL_DRAIN_MS;
   const limit = setTimeout(() => {
-    if (pastedLines > 0) {
-      const msg = `signal drain deadline: ${pastedLines} pasted lines lack complete marks; ids ${pastedIds.join(', ')}; replacement may re-paste; inspect the pane`;
+    if (pastedLines > 0 || inFlightIds.length) {
+      const msg = `signal drain deadline: ${pastedLines} pasted lines lack complete marks; ids ${pastedIds.join(', ')}; in flight ids ${inFlightIds.join(', ')}; replacement may re-paste; inspect the pane`;
       log(msg);
       writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'SIGNAL_DELIVERY_UNCONFIRMED', msg,
         machine: M, pane: PANE, actor: receipt?.scope.actor ?? seat.actor ?? null, agent: adapter.kind,
