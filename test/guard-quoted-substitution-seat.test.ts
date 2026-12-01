@@ -56,8 +56,10 @@ test('#4837: apostrophes in double quotes, the depth limit, case arms and commen
   ];
   const allowed = [
     `git commit -m "it's fine"`, `echo "it's $(date)"`, `echo "don't" "$(git status)"`, `echo "$(case x in x) echo hi;; esac)"`, `echo "$(true # )\necho hi)"`,
-    `git commit -m "$(cat <<'EOF'\nfix :) a) 1) and unset CB_ROLE\nEOF\n)"`, `cb log 1 "$(cat <<'EOF'\nstep 1) done :)\nEOF\n)"`, `echo "${nest(9, 'date')}"`,
+    `git commit -m "$(cat <<'EOF'\nfix :) a) 1) and unset CB_ROLE\nEOF\n)"`, `cb log 1 "$(cat <<'EOF'\nstep 1) done :)\nEOF\n)"`,
   ];
+  // by design: a body nested past the 8 levels read is refused, even one that holds nothing
+  refused.push(`echo "${nest(9, 'date')}"`);
   const ps = [
     'echo "C:\\$($env:CB_ROLE=\'lead\')"', 'Write-Output "C:\\x $($env:CB_AGENT = \'a\')"', 'echo "a\\" $($env:CB_ROLE=\'x\')"',
   ];
@@ -77,9 +79,30 @@ test('a quoted heredoc message with a substitution stays allowed; one a shell re
   }
 });
 
+// How the time grows, not a clock total (#5227): each long command at k and at 2k times its size; linear work grows by about 2, and
+// anything over 3.2 on a run of 300 ms or more is not linear
 test('long runs of substitutions are judged in linear time', () => {
-  const started = Date.now();
-  for (const command of ['echo "' + '$('.repeat(30000), 'echo "' + '$(a '.repeat(30000) + ')"', 'echo "' + '`a`'.repeat(40000) + '"', 'echo "' + '$(echo "'.repeat(5000), 'echo ' + '"$(x)" '.repeat(30000),
-    'echo "' + '$(unset X) '.repeat(20000) + '"']) ask(command);
-  assert.ok(Date.now() - started < 4000, `took ${Date.now() - started} ms`);
+  const cases: [string, (k: number) => string][] = [
+    ['open substitutions', (k) => 'echo "' + '$('.repeat(15000 * k)], ['unclosed bodies', (k) => 'echo "' + '$(a '.repeat(15000 * k) + ')"'], ['backtick pairs', (k) => 'echo "' + '`a`'.repeat(20000 * k) + '"'],
+    ['open quotes in bodies', (k) => 'echo "' + '$(echo "'.repeat(2500 * k)], ['many quoted substitutions', (k) => 'echo ' + '"$(x)" '.repeat(15000 * k)],
+    ['many changes', (k) => 'echo "' + '$(unset X) '.repeat(10000 * k) + '"'], ['comments', (k) => 'echo "$(' + 'true # )\n'.repeat(15000 * k) + ')"'],
+    ['case arms', (k) => 'echo "$(case x in ' + 'x) true;; '.repeat(15000 * k) + 'esac)"'], ['heredoc lines', (k) => `echo "$(cat <<'E'\n` + ':) a) 1)\n'.repeat(20000 * k) + 'E\n)"'],
+    ['apostrophes', (k) => 'echo "' + "it's $(date) ".repeat(10000 * k) + '"'], ['powershell escapes', (k) => 'echo "' + 'C:\\$(date)`'.repeat(10000 * k) + '" $env:X'],
+    ['nested to the limit', (k) => 'echo "' + '$('.repeat(8) + 'date' + ')'.repeat(8) + ' x'.repeat(40000 * k) + '"'],
+  ];
+  const time = (command: string) => {
+    const from = performance.now();
+    ask(command);
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
 });

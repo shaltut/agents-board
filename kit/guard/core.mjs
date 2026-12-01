@@ -4351,12 +4351,12 @@ const WHOLE = (text) => text;
 // are skipped, a quote opened inside a body is closed inside it, a body ends where its parentheses balance); each body is judged
 // again at most to 8 levels, and the text read in all is capped at 8 times the command: linear
 const SUBSTITUTION_DEPTH = 8;
-function substitutionBodies(text) {
+function substitutionBodies(text, ps = false) {
   const bodies = [];
   let quote = '';
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
-    if (c === '\\') {
+    if (c === (ps ? '`' : '\\') && quote !== "'") {
       i++;
       continue;
     }
@@ -4364,23 +4364,17 @@ function substitutionBodies(text) {
       if (c === "'") quote = '';
       continue;
     }
-    if (c === "'") quote = "'";
-    else if (c === '"') quote = quote === '"' ? '' : '"';
-    else if (c === '$' && text[i + 1] === '(') {
-      let depth = 0, inner = '', j = i + 1;
-      for (; j < text.length; j++) {
-        const d = text[j];
-        if (d === '\\') j++;
-        else if (inner !== '') {
-          if (d === inner) inner = '';
-        } else if (d === "'" || d === '"') inner = d;
-        else if (d === '(') depth++;
-        else if (d === ')' && --depth === 0) break;
-      }
-      bodies.push(text.slice(i + 2, j));
-      // nested ones are found when the body is judged in turn
-      i = j;
-    } else if (c === '`') {
+    // inside double quotes an apostrophe is a letter, in bash and in PowerShell
+    if (quote === '"') {
+      if (c === '"') quote = '';
+    } else if (c === "'") quote = "'";
+    else if (c === '"') quote = '"';
+    if (c === '$' && text[i + 1] === '(' && quote !== "'") {
+      const { end, cased } = bodyEnd(text, i + 1, ps);
+      // a case arm's ) closes nothing: a body that holds a case runs to the end of the text, judged as the rest of the line
+      bodies.push(text.slice(i + 2, cased ? text.length : end));
+      i = cased ? text.length : end;
+    } else if (c === '`' && !ps && quote !== "'") {
       const j = text.indexOf('`', i + 1);
       if (j < 0) break;
       bodies.push(text.slice(i + 1, j));
@@ -4388,6 +4382,46 @@ function substitutionBodies(text) {
     }
   }
   return bodies;
+}
+// where the ( at `at` closes: brackets are counted outside quotes, comments (a # that starts a word, to the line end) and the lines
+// of a quoted-delimiter here-document; a case word in the body says an arm's ) may be counted wrongly (cased)
+function bodyEnd(text, at, ps) {
+  let depth = 0, inner = '', cased = false;
+  let heredoc = '';
+  for (let j = at; j < text.length; j++) {
+    const d = text[j];
+    if (heredoc !== '') {
+      // skip lines to the one that is the delimiter
+      const nl = text.indexOf('\n', j);
+      const line = text.slice(j, nl < 0 ? text.length : nl).replace(/^\t+/, '').replace(/\r$/, '');
+      if (line === heredoc) heredoc = '';
+      if (nl < 0) return { end: text.length, cased: true };
+      j = nl;
+      continue;
+    }
+    if (d === (ps ? '`' : '\\') && inner !== "'") j++;
+    else if (inner !== '') {
+      if (d === inner) inner = '';
+    } else if (d === "'" || d === '"') inner = d;
+    else if (d === '#' && (j === at + 1 || /[\s;&|(]/.test(text[j - 1]))) {
+      const nl = text.indexOf('\n', j);
+      if (nl < 0) return { end: text.length, cased: true };
+      j = nl - 1;
+    } else if (d === '<' && text[j + 1] === '<' && text[j + 2] !== '<') {
+      const m = /^<<-?[ \t]*(?:(['"])([\w.-]{1,64})\1|([\w.-]{1,64}))/.exec(text.slice(j, j + 90));
+      if (m) {
+        heredoc = m[2] ?? m[3];
+        const nl = text.indexOf('\n', j);
+        if (nl < 0) return { end: text.length, cased: true };
+        j = nl;
+        continue;
+      }
+    } else if (d === '(') depth++;
+    else if (d === ')' && --depth === 0) return { end: j, cased };
+    else if (/[cC]/.test(d) && !/[\w.-]/.test(text[j - 1] ?? ' ') && /^case(?![\w-])/i.test(text.slice(j, j + 5))) cased = true;
+  }
+  // no close: to the end of the text
+  return { end: text.length, cased: true };
 }
 // A quoted-delimiter here-document body inside a substitution is text (git commit -m "$(cat <<'EOF' ... EOF)"), unless a shell reads
 // it: its lines are left out of the body judged
@@ -4407,14 +4441,16 @@ function withoutQuotedBodies(body) {
   }
   return kept.join('\n');
 }
-function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }) {
+function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false) {
   const outside = cut(command), joined = joinLines(command);
   const own = seatVarChangeOne(command, outside, typed) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed));
-  if (own || depth >= SUBSTITUTION_DEPTH || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
-  for (const body of substitutionBodies(outside)) {
+  if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
+  // a body left unread at the depth limit is refused, not passed
+  if (depth >= SUBSTITUTION_DEPTH) return substitutionBodies(outside, ps).length > 0 ? SEAT_VARS_CHANGE : null;
+  for (const body of substitutionBodies(outside, ps)) {
     budget.left -= body.length;
     if (budget.left < 0) return SEAT_VARS_CHANGE;
-    const why = judgeSeatVars(withoutQuotedBodies(body), cut, typed, depth + 1, budget);
+    const why = judgeSeatVars(withoutQuotedBodies(body), cut, typed, depth + 1, budget, ps);
     if (why) return why;
   }
   return null;
@@ -4447,8 +4483,9 @@ function onlyFromScript(command) {
     .replace(SCRIPT_ARG, (all, head, text) => (text[0] === '"' && SHELL_FILLS.test(text) ? all : `${head}""`));
   return rest !== command && judgeSeatVars(rest) === null;
 }
-function seatVarChange(command) {
-  const why = judgeSeatVars(command);
+function seatVarChange(command, shell) {
+  const ps = shell === 'powershell' || (shell !== 'bash' && (POWERSHELL_NAME.test(command) || /\$env:|\[Environment\]::|(?<![\w-])(?:Remove-Item|Set-Item|Write-Output|Write-Host)(?![\w-])/i.test(command)));
+  const why = judgeSeatVars(command, withoutScriptBody, true, 0, undefined, ps);
   return why && onlyFromScript(command) ? SEAT_VARS_IN_SCRIPT : why;
 }
 // statements: the further reading of #5086, where a line may be one statement of an inline script
@@ -5095,7 +5132,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
-  const seatVars = seatVarChange(String(command ?? '')) ?? freshEnv(String(command ?? ''), hostList, role, deployHost);
+  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(String(command ?? ''), hostList, role, deployHost);
   if (seatVars) return seatVars;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
