@@ -3524,8 +3524,10 @@ function sourcesInput(seg) {
   while (i < words.length && i < 24 && SOURCE_LEAD.test(handedOn(words[i]))) i++;
   const head = handedOn(words[i] ?? '');
   if (head !== 'source' && head !== '.') return false;
-  for (i++; i < words.length && handedOn(words[i]) === '--'; i++);
-  if (i >= words.length) return false;
+  // (a redirect before the path is skipped: source 0<&0 /dev/stdin; a < ( is a process substitution, read below)
+  for (i++; i < words.length && (handedOn(words[i]) === '--' || (/^\d*[<>]/.test(handedOn(words[i])) && !(words[i] === '<' && words[i + 1] === '('))); i++);
+  // (a redirect that the cut at & ends, source 0<& 0 /dev/stdin: the path is in the next segment, so it is read as the input)
+  if (i >= words.length) return /[<>]$/.test(words.at(-1) ?? '') && i > 1;
   const path = handedOn(words[i]);
   if (/^[<>]?\(|^[$\x60<]/.test(path) || words[i] === '<' || /<\(/.test(seg.slice(seg.indexOf(words[i - 1]) + words[i - 1].length))) return true;
   const folded = path.replace(/\/{2,}/g, '/').replace(/(?:\/\.)+(?=\/|$)/g, '');
@@ -3646,6 +3648,15 @@ function fedLines(seg, decode = false) {
 // fedLines reads). null: a printf whose output is too long to work out, which refuses
 const FED_UNREADABLE = 'a printf (or a here-string) fed into a shell makes text the guard cannot work out, so it cannot see the command the shell would run: write the command out, or run it without the pipe';
 const FED_TOO_DEEP = 'commands fed into shells, themselves fed into shells, nested deeper than the guard reads: write the command out';
+// A long payload of plain commands that stand alone (no cd, assignment, group, loop, here-document or the like, which a later
+// line could depend on) is judged one line at a time, so a line that repeats is judged once: printf '%s\n' x x x ... is a hundred
+// thousand copies of one command. Linear; a payload with any such word is judged whole
+const LINES_DEPEND = /=|<<|[{}()`$]|(?:^|[\s;&|])(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location|eval|source|\.|alias|function|export|unset|declare|typeset|local|readonly|read|trap|shopt|set|exec|builtin|command|env|if|then|else|elif|fi|for|while|until|do|done|case|esac|select|time|coproc)(?![\w.-])/;
+function sameLinesOnce(text) {
+  if (text.length < 20000 || LINES_DEPEND.test(text)) return text;
+  return [...new Set(text.split('\n'))].join('\n');
+}
+const PRINTF_STAGE = /^[\s({]*(?:(?:[A-Za-z_]\w*=\S*|builtin|command)\s+)*printf(?![\w-])/;
 function fedPayloads(command) {
   const raw = blankComments(stripMessages(String(command ?? '')));
   if (!raw.includes('|') && !raw.includes('<<<')) return [];
@@ -3654,10 +3665,14 @@ function fedPayloads(command) {
   const out = [];
   for (const [k, m] of segments.entries()) {
     if (!fed(k)) continue;
-    for (const decode of [false, true]) {
+    // printf always decodes its format and %b arguments, which is the decoding reading exactly: the plain one adds only a second
+    // full-size copy of a long payload to judge
+    const printf = PRINTF_STAGE.test(m[0]);
+    for (const decode of printf ? [true] : [false, true]) {
       const text = fedLines(m[0], decode);
       if (text === null) return null;
-      if (text && text !== m[0] && !out.includes(text)) out.push(text);
+      const payload = text && sameLinesOnce(text);
+      if (payload && payload !== m[0] && !out.includes(payload)) out.push(payload);
     }
   }
   return out;

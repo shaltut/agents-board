@@ -126,3 +126,17 @@ test('source and . of the stdin device are a shell reading its input, however th
   refused([`printf 'git commit -m x${BSL}n' | source /dev/stdin`], 'reviewer', /reviewer session reads and reports/);
   passes(["echo hi | source ./env.sh", "cat x | grep . /dev/null", "echo ls | source ./a.sh", 'ls . /dev/null', 'echo "source /dev/stdin" | grep source']);
 });
+
+// PR 364 round three: a long printf fed to a shell is worked out once (printf decodes its own format, so the plain reading adds
+// only a second full-size copy), and a redirect before source's path is skipped
+test('a printf with 100,000 arguments into sh costs at most about twice the same printf typed alone', () => {
+  const args = 'x '.repeat(100000);
+  const best = (c: string) => { let b = Infinity; for (let i = 0; i < 3; i++) { const t = process.hrtime.bigint(); ask(c); b = Math.min(b, Number(process.hrtime.bigint() - t) / 1e6); } return b; };
+  const alone = best(`printf '%s${BSL}n' ${args}`), piped = best(`printf '%s${BSL}n' ${args}| sh`);
+  assert.ok(piped < 3 * alone + 300, `${Math.round(piped)} ms piped, ${Math.round(alone)} ms alone`);
+});
+
+test('a redirect before the path of source or . is skipped', () => {
+  refused(["echo 'gh pr merge 5' | source 0<&0 /dev/stdin", "echo 'gh pr merge 5' | source 2>/dev/null /dev/stdin", "echo 'gh pr merge 5' | . 2>/dev/null /dev/stdin", "echo 'gh pr merge 5' | source 2> /dev/null /dev/stdin"], 'builder', /./);
+  passes(['echo ls | source 2>/dev/null ./env.sh']);
+});
