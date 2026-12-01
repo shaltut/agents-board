@@ -83,3 +83,24 @@ test('#5161: long runs of quoted words after a builtin are judged in linear time
   }
   assert.deepEqual(slow, []);
 });
+
+// (PR 329 batch finding) a quoted note of open substitutions must cost what it cost before the quoted reading: a command that names no seat
+// variable is not walked. Judged against the same size of plain text, best of three, floor 300 ms
+test('#5161: 800 KB of open substitutions in a quoted note or value is judged at the cost of plain text', () => {
+  const time = (c: string) => {
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const from = performance.now();
+      ask(c);
+      best = Math.min(best, performance.now() - from);
+    }
+    return best;
+  };
+  const open = '$('.repeat(400000), plain = 'a '.repeat(400000);
+  const slow: string[] = [];
+  for (const [name, make] of [['cb log', (x: string) => `cb log 1 "${x}"`], ['export', (x: string) => `export X="${x}"`], ['echo', (x: string) => `echo "${x}"`]] as [string, (x: string) => string][]) {
+    const t = time(make(open)), base = time(make(plain));
+    if (t > Math.max(300, 4 * base)) slow.push(`${name}: ${Math.round(t)} ms against ${Math.round(base)} ms of plain text`);
+  }
+  assert.deepEqual(slow, []);
+});

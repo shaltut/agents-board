@@ -3332,6 +3332,9 @@ function flattenSubstitutions(raw, ps = false) {
 }
 function quotedSeatSet(raw, ps = false) {
   if (!/"|'|\\|\$/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
+  // (the walk only ever refuses a word that names a seat variable, with its quotes and backslashes off: a command with no such name is not
+  // walked, so a big quoted note of open substitutions costs what it cost before the quoted reading, PR 329 batch finding)
+  if (!/cb_(?:role|agent|opencode2_active)/i.test(raw.replace(/["'\\]/g, ''))) return false;
   const { out, open } = flattenSubstitutions(raw, ps);
   // a level still open at the end: the text is judged as it stands too (fail closed)
   return quotedSeatWalk(out) || (open && quotedSeatWalk(raw));
