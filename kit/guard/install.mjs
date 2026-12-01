@@ -472,7 +472,7 @@ export function wireAgents(targetDir, { agents = [], seats = [], env = process.e
         if (dup !== null) { problems.push(`agy: ${file} repeats the key "${dup}": rewriting it would drop one, so fix it by hand`); continue; }
       } catch (e) { problems.push(`agy: ${file} is not JSON or cannot be read (${e?.message ?? e}): fix it by hand`); continue; }
       if (!isObj(doc)) { problems.push(`agy: ${file} is not a JSON object: fix it by hand`); continue; }
-      const group = { PreToolUse: [{ matcher: AGENT_MATCHERS.agy, hooks: [{ type: 'command', command: agyCommand(shim), timeout: 10 }] }] };
+      const group = { PreToolUse: [{ matcher: AGENT_MATCHERS.agy, hooks: [{ type: 'command', command: agyCommand(shim), timeout: 15 }] }] };
       writeIfChanged(file, `${JSON.stringify({ ...doc, 'cb-guard': group }, null, 2)}\n`, changed);
       // the hook file never shows up as a change in the seat's repo
       const ex = seatExclude(s);

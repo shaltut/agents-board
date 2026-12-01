@@ -4271,6 +4271,8 @@ drop function if exists cb._agents_words cascade;
 drop function if exists cb._kept cascade;
 drop function if exists cb._for_fits cascade;
 drop function if exists cb._claimable_any cascade;
+drop function if exists cb._gated cascade;
+drop function if exists cb._claimable_role cascade;
 drop function if exists cb.work_still_open cascade;
 drop function if exists cb._offerable cascade;
 drop function if exists cb._busy cascade;
@@ -5002,8 +5004,15 @@ create function cb._for_fits(t cb.tasks, a text) returns boolean language sql st
       or cardinality(cb._for_agents(t.labels)) = 0 or cb._agent(a) = any(cb._for_agents(t.labels))
 $$;
 
--- Everything but the for: labels (#4593 split it out: cb._for_skipped names what only a label kept from a).
-create function cb._claimable_any(t cb.tasks, a text) returns boolean language sql stable as $$
+-- #5235: a card the lead parked: tagged gated, or a title that starts with [GATED]. Never handed out by cb next, cb start,
+-- the relay's offers or cb tick; its assignee keeps it. A card that only mentions the word in its title is no parked card.
+create function cb._gated(t cb.tasks) returns boolean language sql immutable as $$
+  select 'gated' = any(t.labels) or t.title ~* '^\s*\[gated\]'
+$$;
+
+-- Everything but the for: labels and the parked mark (#4593 split the labels out: cb._for_skipped names what only a label
+-- kept from a; #5235 the mark): may a's role take this card.
+create function cb._claimable_role(t cb.tasks, a text) returns boolean language sql stable as $$
   select case
     when cb._closing(a) then false
     -- #4559: the one place "no new work" lives: cb next, the cb start preview, the relay's offers and cb tick's "can take"
@@ -5032,6 +5041,11 @@ create function cb._claimable_any(t cb.tasks, a text) returns boolean language s
     end
 $$;
 
+-- #5235: a parked card is never handed out, not even to its assignee (a card already held stays held: only a new claim asks)
+create function cb._claimable_any(t cb.tasks, a text) returns boolean language sql stable as $$
+  select not cb._gated(t) and cb._claimable_role(t, a)
+$$;
+
 create function cb._claimable(t cb.tasks, a text) returns boolean language sql stable as $$
   -- #4593: a card kept for:<agent> goes only to a seat of that agent, or to its assignee
   select cb._for_fits(t, a) and cb._claimable_any(t, a)
@@ -5039,10 +5053,13 @@ $$;
 
 -- #4593: why cb next found nothing for a: the Next cards of the project a could take but for their for: labels (review 100
 -- F7: never a card its role could not take anyway), as "#660: waiting for a Codex seat" (at most 5), or null.
+-- #5235: and the parked (gated) cards it passed, as "#3739: parked (gated)"
 create function cb._for_skipped(project text, a text) returns text language sql stable as $$
-  select string_agg(format('#%s: waiting for %s', t.id, cb._agents_words(cb._for_agents(t.labels))), ', ' order by t.id)
-    from (select t.* from cb.tasks t where t.status = 'next' and t.project = $1 and t.assignee is null
-            and not cb._for_fits(t, $2) and cb._claimable_any(t, $2)
+  select string_agg(case when cb._gated(t) then format('#%s: parked (gated)', t.id)
+                         else format('#%s: waiting for %s', t.id, cb._agents_words(cb._for_agents(t.labels))) end, ', ' order by t.id)
+    from (select t.* from cb.tasks t where t.status = 'next' and t.project = $1
+            and (cb._gated(t) and (t.assignee is null or t.assignee = $2) and cb._claimable_role(t, $2)
+                 or (t.assignee is null and not cb._for_fits(t, $2) and cb._claimable_any(t, $2)))
           order by t.id limit 5) t
 $$;
 
@@ -7895,7 +7912,8 @@ $$;
 -- what cb start says in a project that gets no work, and to a reviewer/qa/investigator seat where the lead hands out work
 create function cb.start_words(project text, actor text) returns jsonb language sql stable as $$
   select jsonb_build_object('wait', cb._wait_words(start_words.project),
-                            'review', cb._no_stage_next_words(start_words.project, start_words.actor))
+                            'review', cb._no_stage_next_words(start_words.project, start_words.actor),
+                            'skipped', cb._for_skipped(start_words.project, start_words.actor))
 $$;
 
 -- how a staged card in a pipeline project is finished; a part holder gets its part's line (#3703)

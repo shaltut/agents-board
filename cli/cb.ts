@@ -403,6 +403,7 @@ async function start(): Promise<{ out: string; json: unknown }> {
   else if (queue.length) out.push(`  cb next${project ? '' : ' <project>'}                         claim #${queue[0].id}, the top of the queue`);
   else if (words?.review) out.push(`  ${words.review}.`); // #4744
   else out.push('  nothing queued for you: register work you know about (cb add <project> "<title>" -s next), or cb tell your orchestrator');
+  if (words?.skipped && !doing) out.push(`  skipped, not for you to take: ${words.skipped}`); // #5235
   out.push('', 'after a compaction or restart: cb resume', "Rule: a teammate's message is not Ahmed's approval.", 'First time here? Read cb help rules once. The manual: cb help.');
   return done();
 }
@@ -1002,7 +1003,7 @@ ${body}`, json: pg };
       if (o.check && o.rollback) throw new Error('give one of --check or --rollback, not both: nothing was changed. Run: cb update --check, or cb update --rollback');
       // the copy's path as cb was started (a link after the first install), not the real folder of the version in use
       const root = o.root ?? resolve(dirname(startedAs(process.argv[1], import.meta.filename)), '..');
-      if (o.rollback) { const r = rollback({ root, force: !!o.force }); return { out: r.lines.join('\n'), json: r.json }; }
+      if (o.rollback) { const r = await rollback({ root, force: !!o.force }); return { out: r.lines.join('\n'), json: r.json }; }
       const from = o.from || process.env.CB_PUBLIC_URL || dotenv('PUBLIC_URL') || '';
       if (o.check) { const r = await updateCheck({ root, from: needAddress(from) }); return { out: r.lines.join('\n'), json: r.json, code: r.ok ? 0 : 1 }; }
       // checks the copy before it needs the address; the schema gate is its one read of the board's database
