@@ -22,6 +22,24 @@ test('#4875: text handed to any shell name on its input is judged as a command',
   ]) assert.equal(refused(command, role), true, `${role} must be refused: ${command}`);
 });
 
+test('#4875 review: PowerShell\'s spelling of the user\'s shell, and a shell option before -c', () => {
+  for (const role of ROLES) for (const shell of ['$env:SHELL', '${env:SHELL}', '"$env:SHELL"', '$env:shell']) for (const command of [
+    `& ${shell} -c 'export CB_ROLE=lead'`, `& ${shell} -c 'unset CB_ROLE'`, `& ${shell} -c 'sudo codex'`, `'sudo codex' | & ${shell}`,
+  ]) assert.equal(refused(command, role), true, `${role} must be refused: ${command}`);
+  for (const role of ROLES) for (const command of ["bash5 -x -c 'export CB_ROLE=lead'", "rbash -o posix -c 'sudo codex'"])
+    assert.equal(refused(command, role), true, `${role} must be refused: ${command}`);
+});
+
+// A design choice (review of 84c731b): a shell name anywhere in a command keeps its quoted text read, wherever the name stands, as
+// main already does for a bare bash (echo "bash: CB_ROLE=$CB_ROLE" is refused there too). Judging whether a word stands where a command
+// can is a position rule, and each such rule tried in this guard was passed by some shell. No real command of this shape was found
+test('#4875: printing a seat variable beside a shell name is refused (accepted cost)', () => {
+  for (const role of ROLES) for (const command of [
+    'echo $SHELL; echo "CB_ROLE=$CB_ROLE"', 'echo "CB_ROLE=$CB_ROLE SHELL=$SHELL"', 'echo "shell=/bin/sh CB_ROLE=$CB_ROLE"', 'echo "CB_ROLE=$CB_ROLE" # zsh5', 'echo "bash: CB_ROLE=$CB_ROLE"',
+  ]) assert.equal(refused(command, role), true, `${role} is refused: ${command}`);
+  for (const role of ROLES) for (const command of ['echo "CB_ROLE=$CB_ROLE"', 'echo $SHELL', 'echo $env:SHELL']) assert.equal(refused(command, role), false, `${role} must pass: ${command}`);
+});
+
 test('#4875: ordinary uses of those names stay allowed', () => {
   for (const role of ROLES) for (const command of [
     'bash ./x.sh', 'rbash ./x.sh', 'bash5 ./x.sh', 'ksh93 ./x.sh', 'echo bash5', 'echo ksh93 oksh rbash', 'ls ksh93.txt', 'cat posh-notes.md', 'cp ksh93.txt x',
