@@ -1629,18 +1629,29 @@ const KEY_CHANGER = new RegExp(String.raw`(?<![\w.$-])(?:${KEY_CHANGERS})(?:\.ex
 const fedKeyCode = (text) => KEY_DIR.test(text) && text.split('\n').some((line) => line.includes('<<') && KEY_CHANGER.test(line));
 // the command cut at ; & | and line ends outside quotes, so a pipe in a quoted pattern leaves the reader beside the
 // file. A line end closes any quote. One pass. escape: bash's \ or PowerShell's backtick (\x60), where "C:\x\" is a
-// whole string. A misread can cut as well as join, so a caller judges this beside the other cuts
-function quotedSegments(text, escape = '\\') {
+// whole string. A misread can cut as well as join, so a caller judges this beside the other cuts (quotedReadings)
+// #4945: opts for the rarer readings: curly (PowerShell's curly quotes quote too, a closer of the same family), nested (a $( ... ) in
+// double quotes holds its own quotes, so the string goes on past them), multiline (a quote runs over line ends, as bash and a
+// PowerShell here-string read it)
+function quotedSegments(text, escape = '\\', opts = {}) {
   const out = [];
   let from = 0, quote = '';
+  const closes = (c) => (opts.curly && /[\u2018-\u201b]/.test(quote) ? /[\u2018-\u201b]/.test(c) : opts.curly && /[\u201c-\u201f]/.test(quote) ? /[\u201c-\u201f]/.test(c) : c === quote);
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
-    if (c === '\n') quote = '';
+    if (c === '\n' && !opts.multiline) quote = '';
     else if (quote) {
-      if (c === quote) quote = '';
+      if (closes(c)) quote = '';
       else if (c === escape && quote === '"') i++;
+      else if (opts.nested && quote === '"' && c === '$' && text[i + 1] === '(') { // to the matching ), quotes inside it ignored
+        let depth = 0;
+        for (i++; i < text.length; i++) {
+          if (text[i] === '(') depth++;
+          else if (text[i] === ')' && --depth === 0) break;
+        }
+      }
       continue;
-    } else if (c === '"' || c === "'") {
+    } else if (c === '"' || c === "'" || (opts.curly && /[\u2018-\u201f]/.test(c))) {
       quote = c;
       continue;
     } else if (c === escape && text[i + 1] !== '\n') { // the raw reading cuts at every line end (joinLines)
@@ -1651,6 +1662,18 @@ function quotedSegments(text, escape = '\\') {
     from = i + 1;
   }
   if (from < text.length) out.push(text.slice(from));
+  return out;
+}
+// every reading of the quotes, as lists of segments (the rarer ones only where their trigger is in the text). backtick: PowerShell's
+// escape too, always for the key and Pi rules (a command there may be either shell)
+function quotedReadings(text, escapes = ['\\', '\x60', '']) {
+  const esc = escapes;
+  const out = esc.map((e) => quotedSegments(text, e));
+  const extra = [];
+  if (/[\u2018-\u201f]/.test(text)) extra.push({ curly: true });
+  if (text.includes('$(')) extra.push({ nested: true });
+  if (text.includes('\n') && /["'\u2018-\u201f]/.test(text)) extra.push({ multiline: true }, { multiline: true, nested: true, curly: true });
+  for (const opts of extra) for (const e of esc) out.push(quotedSegments(text, e, opts));
   return out;
 }
 const LOOP_HEAD = /^[\s({]*(?:for|foreach)(?![\w.-])/i;
@@ -1766,7 +1789,7 @@ const fedPiCode = (text) => namesPiDir(text) && text.split('\n').some((line) => 
 function piFolderOne(command) {
   if (!mayNamePi(command)) return null;
   const text = dequote(command.includes('`') ? command : stripMessages(command)).replace(EXCLUDE, ' ');
-  return piRead(text.match(SEGMENTS) ?? []) || piRead(quotedSegments(text)) || fedPiCode(text) || pipedOn(text) ? PI_PRIVATE : null;
+  return piRead(text.match(SEGMENTS) ?? []) || quotedReadings(text, ['\\']).some(piRead) || fedPiCode(text) || pipedOn(text) ? PI_PRIVATE : null;
 }
 /** A path in Pi's folder, or the folder itself (the Pi shim lets ls and find name it: they show names only). */
 export function piPrivate(path) {
@@ -1816,7 +1839,7 @@ const POWERSHELL_NAME = /(?<![\w.$\\/-])(?:select-string|sls|get-content|get-chi
 const clean = (t) => dequote(t).replace(EXCLUDE, ' ');
 const cutsOf = (stripped, shell) => {
   const backtick = shell === 'powershell' || (shell !== 'bash' && POWERSHELL_NAME.test(stripped));
-  return [clean(stripped).match(SEGMENTS) ?? [], quotedSegments(stripped).map(clean), quotedSegments(stripped, backtick ? '\x60' : '').map(clean)];
+  return [clean(stripped).match(SEGMENTS) ?? [], ...quotedReadings(stripped, backtick ? ['\\', '\x60'] : ['\\', '']).map((cut) => cut.map(clean))];
 };
 function dumpsPassword(segments) {
   let dumped = false;
@@ -1869,7 +1892,7 @@ const namesKeys = (stage) => KEY_DIR.test(stage);
 function workerKeyOne(command) {
   if (!/\.claude-board|CB_KEY_DIR/i.test(dequote(command))) return null;
   const text = dequote(command.includes('`') ? command : stripMessages(command)).replace(EXCLUDE, ' ');
-  return keyRead(text.match(SEGMENTS) ?? []) || keyRead(quotedSegments(text)) || fedKeyCode(text) || pipedOn(text, namesKeys) ? WORKER_KEY : null;
+  return keyRead(text.match(SEGMENTS) ?? []) || quotedReadings(text).some(keyRead) || fedKeyCode(text) || pipedOn(text, namesKeys) ? WORKER_KEY : null;
 }
 function secretReadOne(command, shell) {
   const named = SECRET_NAME.test(command) || SECRET_NAME.test(dequote(command));
