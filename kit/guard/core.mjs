@@ -6216,6 +6216,22 @@ const FILE_WORD = (w) => w.replace(/^["']|["']$/g, '').replace(/^\.[\/]/, '');
 // tee writes every file it is given; cp, mv and install write only their last operand
 const WRITERS = /(?:^|[\s;&|(])(tee|cp|mv|install)(?:[ \t]+-\w+)*[ \t]+([^\n;&|]*)/g;
 const NOT_A_FILE = /^(?:&|\d*>|\/dev\/|nul$)/i;
+// the text with the separators inside a closed '...' or "..." blanked, in one pass (a quote never closed leaves the rest as it is)
+function quotedBlank(t) {
+  let out = '', at = 0;
+  for (let i = 0; i < t.length; i++) {
+    const q = t[i];
+    if (q === '\\') { i++; continue; }
+    if (q !== "'" && q !== '"') continue;
+    let j = i + 1;
+    while (j < t.length && t[j] !== q) j += q === '"' && t[j] === '\\' ? 2 : 1;
+    if (j >= t.length) break;
+    out += t.slice(at, i) + t.slice(i, j + 1).replace(/[;&|\n]/g, ' ');
+    at = j + 1;
+    i = j;
+  }
+  return out + t.slice(at);
+}
 function writtenAndRun(command) {
   const none = { bodies: [], refuse: null };
   const text = String(command ?? '');
@@ -6254,7 +6270,7 @@ function writtenAndRun(command) {
     i = end;
   }
   // a separator inside quotes is text, not the end of a command
-  const flat = outside.join('\n').replace(/'[^']*'|"(?:[^"\\]|\\[\s\S])*"/g, (q) => q.replace(/[;&|\n]/g, ' '));
+  const flat = quotedBlank(outside.join('\n'));
   for (const seg of flat.split(/&&|\|\||[;|\n]/)) {
     const named = [...seg.matchAll(/(?:^|[^<>0-9])>>?[ \t]*([^\s;&|<>]+)/g)].map((m) => m[1]);
     for (const m of seg.matchAll(WRITERS)) {
