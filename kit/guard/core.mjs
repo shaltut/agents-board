@@ -1551,6 +1551,7 @@ const MOVE_WORD = /^(?:cd|chdir|pushd|set-location|push-location|sl)(?![\w.-])/i
 const EVAL_MOVE = /^eval(?![\w.-])[\s\S]{0,2000}?(?:^|[\s;&"'(])(?:cd|chdir|pushd|popd|set-location|sl|push-location)(?![\w-])/i;
 const POP_WORD = /^(?:popd|pop-location)(?![\w.-])/i;
 const STACK_N = /^[+-]\d{1,4}$/;
+const INLINE_SCRIPT = /^[\s({]*(?:[A-Za-z_]\w*=\S*\s+)*(?:node|nodejs|python3?|py|ruby|perl|deno|bun|php|pwsh|powershell)(?:\.exe)?\s+(?:-\S+\s+)*-(?:e|c|command|eval|r)(?![\w-])/i;
 // the segments of a text, cut at ; & | and a line end that are outside quotes (node -e "a;b(x=>y)" is one). A quote that never
 // closes (an apostrophe in text) cannot be told from one that holds the rest, so the plain cut is used: more segments, which fails
 // closed. One pass
@@ -1560,7 +1561,8 @@ function quoteSegments(text) {
   for (let i = 0; i <= text.length; i++) {
     const c = i < text.length ? text[i] : '\n';
     if (quote) { if (c === '\\' && quote === '"') i++; else if (c === quote) quote = ''; continue; }
-    if (c === '"' || c === "'") quote = c;
+    if (c === '\\') i++; // outside quotes a backslash escapes the next character (echo \'; cd .git is no quote)
+    else if (c === '"' || c === "'") quote = c;
     else if (c === ';' || c === '&' || c === '|' || c === '\n') {
       if (i > start) out.push(Object.assign([text.slice(start, i)], { index: start }));
       start = i + 1;
@@ -1646,7 +1648,8 @@ function cwdWrites(text, hit) {
       // (a > inside quotes is text: node -e "a.some(x=>/.git/.test(x))")
       const quoted = seg.includes('>') ? quotedMask(seg) : null;
       for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (!quoted?.[m.index] && hit(cwd, m[1] ?? '')) return true;
-      if (writtenWords(seg).some((w) => hit(cwd, w)) && !reads(index)) return true;
+      // (an inline script's own words are code, read as statements by the other rules: a name inside its string is no write target here)
+      if (!INLINE_SCRIPT.test(seg) && writtenWords(seg).some((w) => hit(cwd, w)) && !reads(index)) return true;
     }
     closeParens();
   }

@@ -174,3 +174,31 @@ test('cd -- .git, pushd -- .git, builtin cd -- .git and command -- cd .git are a
   const ok = ['cd -- src; cp x y', 'cd -- .git; cat HEAD > /tmp/head.txt'];
   for (const c of ok) assert.equal(run('builder', c).allow, true, c);
 });
+
+// PR 342 round four
+test('an escaped apostrophe or quote outside quotes is no quote, and an inline script after a cd is not read as the walk', () => {
+  refused([
+    "echo \\'; cd .git; cp ../x hooks/pre-commit; echo \\'", 'echo \\"; cd .git; cp ../x hooks/pre-commit; echo \\"', "echo a\\'b; cd .git; cp x hooks/pre-commit; echo c\\'d",
+    "echo \\'; cd .claude; cp x settings.json; echo \\'",
+  ]);
+  const ok = [
+    "cd C:/w/x && node -e \"const s='see ~/.claude-board'; require('fs').writeFileSync('out.txt', s)\"",
+    "cd x && node -e \"const s='see .git/hooks'; require('fs').writeFileSync('out.txt', s)\"",
+    "cd x && python -c \"s='see .claude/settings.json'; open('out.txt','w').write(s)\"",
+    "cd x && node -e 'console.log(1)' && cp a b", 'cd x && echo "a ~/.claude-board b" > notes.txt',
+  ];
+  for (const role of ROLES) for (const c of ok) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
+});
+
+test('an entry that is not on the directory stack moves nothing', () => {
+  const ok = ['cd /c/ProgramData; cd /tmp; popd +1; cp -r x .', 'pushd /tmp; popd +3; cp x y', 'cd .git; pushd +2; cat HEAD > /tmp/h.txt'];
+  for (const c of ok) assert.equal(run('builder', c).allow, true, c);
+  refused(['pushd .git; popd +5; cp x hooks/pre-commit']);
+});
+
+test('the tracker reads a long run of ) and of dots in linear time', () => {
+  const t = (c: string) => { const t0 = Date.now(); run('builder', c); return Date.now() - t0; };
+  const small = t('cd x; cp a ' + ')'.repeat(20000) + 'x') + t('cd x; cp a ' + '.'.repeat(20000) + 'x');
+  const big = t('cd x; cp a ' + ')'.repeat(200000) + 'x') + t('cd x; cp a ' + '.'.repeat(200000) + 'x');
+  assert.ok(big < 8000 && big < 40 * Math.max(small, 25), `${small} ms then ${big} ms`);
+});
