@@ -3885,6 +3885,8 @@ const heredocHeads = ["cat <<'EOF'\nit's\nEOF", 'cat <<EOF\nit\'s\nEOF', "cat <<
   // PR 374 review: the delimiter is the whole word bash reads, not only [A-Za-z_]\w*
   "cat <<'END-X'\nit's\nEND-X", 'cat <<E"O"F\nit\'s\nEOF', "cat <<'E.F'\nit's\nE.F", "cat <<'1'\nit's\n1", "cat <<''\nit's\n", "cat <<END-X\nit's\nEND-X",
   "cat <<\\EOF\nit's\nEOF",
+  // PR 374 round two: a backslash or a double quote inside single quotes stays in the word, \\ gives one backslash, \X gives X
+  "cat <<'E\\F'\nit's\nE\\F", "cat <<E\\\\F\nit's\nE\\F", "cat <<'E\"F'\nit's\nE\"F", "cat <<E\\F\nit's\nEF", 'cat <<"E F"\nit\'s\nE F',
   // a word that cannot be read fails closed: nothing after the header is read as quoted text
   "cat <<$X\nit's\n$X", "cat <<'EOF\nit's\nEOF", "cat <<`x`\nit's\nx"];
 test('#5250, #5252: a quote in a heredoc body hides no later merge, push, commit or seat variable', () => {

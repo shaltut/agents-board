@@ -299,6 +299,10 @@ export function uncommented(text) {
 // ended by an empty line). A word that cannot be read that way (a $, a backtick, an unclosed quote) fails closed: from that
 // header on, no quote is a quote, so nothing after it is read as quoted text. One pass over the lines, each read once
 const HERE_WORD = /<<(-?)[ \t]*((?:'[^'\n]*'|"[^"$\x60\\\n]*"|\\\S|[^\s;&|<>()'"\\$\x60])*)(['"$\x60]?)/y;
+// the word as bash takes it, part by part: '...' keeps its content as written (a backslash or a " stays), "..." keeps its
+// content, a backslash and the character after it give that character, and bare text stays as written
+const WORD_PART = /'([^']*)'|"([^"]*)"|\\(\S)|([^'"\\]+)/g;
+const heredocWord = (raw) => Array.from(raw.matchAll(WORD_PART), (p) => p[1] ?? p[2] ?? p[3] ?? p[4]).join('');
 function withoutQuotedBodies(text) {
   if (!text.includes('<<') || !/["']/.test(text)) return [text];
   const lines = text.split('\n');
@@ -319,7 +323,7 @@ function withoutQuotedBodies(text) {
       if (!m) continue;
       if (m[3] || /[$\x60]/.test(m[2])) // fail closed: nothing after this header is read as quoted text
         return [text, out.join('\n') + '\n' + lines.slice(i + 1).join('\n').replace(/["']/g, ' ')];
-      delims.push({ tabs: m[1] === '-', word: m[2].replace(/['"\\]/g, '') });
+      delims.push({ tabs: m[1] === '-', word: heredocWord(m[2]) });
       from = HERE_WORD.lastIndex - 2;
     }
     let j = i + 1;
