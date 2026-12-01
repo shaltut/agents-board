@@ -170,6 +170,24 @@ test('a name that appears anywhere else in the command, quotes included, is unkn
   passes(["$a = 'status'; git @a", "$a = 'log','--oneline'; $a += '-3'; git @a", "$stat = 'status'; git @stat; git @stat"]);
 });
 
+// PR 369 round six
+test('$ExecutionContext anywhere in the command makes every list and hashtable unknown (a computed variable name)', () => {
+  const A = "$a = 'push','origin','feat'; ";
+  refused([
+    `${A}$ExecutionContext.SessionState.PSVariable.Get([char]97).Value[3] = 'HEAD:main'; git @a`, `${A}$ExecutionContext.SessionState.PSVariable.GetValue([char]97); git @a`,
+    `${A}$ExecutionContext.SessionState.PSVariable.Set([char]97, 'x'); git @a`, `${A}Invoke-Command { $ExecutionContext.SessionState.PSVariable.Get([char]97).Value[2] = 'HEAD:main' }; git @a`,
+    "$s = @{FilePath='git'; ArgumentList='push origin feat'}; $ExecutionContext.SessionState.PSVariable.Get([char]115).Value.ArgumentList = 'push origin HEAD:main'; Start-Process @s", `${A}$executioncontext.InvokeCommand.InvokeScript('1'); git @a`,
+  ]);
+  passes(["$a = 'status'; git @a"]);
+});
+
+test('64 splats after a long segment are read in one pass', () => {
+  const t = (c: string) => { const t0 = Date.now(); ask(c); return Date.now() - t0; };
+  const row = (n: number) => `$a = 'status'; Write-Output '${'x'.repeat(n)}'; ${'git @a '.repeat(64)}`;
+  const small = t(row(20000)), big = t(row(580000));
+  assert.ok(big < 4000 && big < 60 * Math.max(small, 25), `${small} ms then ${big} ms`);
+});
+
 test('the readings stay linear', () => {
   const t0 = Date.now();
   ask(`${"$a = 'push','origin'; ".repeat(3000)}git @a`);

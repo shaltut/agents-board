@@ -6997,10 +6997,12 @@ function feedingSplats(seg, vars) {
   const counts = new Map();
   const found = [...seg.matchAll(/(?<![\w$@`'"-])@((?:(?:global|script|local|private|using):)?\w{1,40})(?![\w(])/g)];
   if (found.length > 64) return counts;
+  // one forward pass over the segment finds where the statement before each splat starts; only its first words are read
+  let at = 0, last = 0;
   for (const m of found) {
-    let b = m.index;
-    while (b > 0 && !';|\n({&'.includes(seg[b - 1])) b--;
-    let words = psWords(seg.slice(b, m.index));
+    for (; at < m.index; at++) if (';|\n({&'.includes(seg[at])) last = at + 1;
+    const b = last;
+    let words = psWords(seg.slice(b, Math.min(m.index, b + 400)));
     if (words[0] === '.') words = words.slice(1);
     if (words.length > 2 && words[1] === '=') words = words.slice(2);
     let program = words[0] ?? '';
@@ -7010,7 +7012,7 @@ function feedingSplats(seg, vars) {
   }
   return counts;
 }
-const LISTS_UNKNOWN = /(?<![\w-])(?:iex|invoke-expression|get-variable|gv)(?![\w-])|variable:|\[scriptblock\]|(?<![\w-])(?:function|filter)[ \t]+[\w:-]|(?:^|[;|\n({])[ \t]*[&.][ \t]*\{|=[ \t]*\{/i;
+const LISTS_UNKNOWN = /(?<![\w-])(?:iex|invoke-expression|get-variable|gv)(?![\w-])|\$ExecutionContext|variable:|\[scriptblock\]|(?<![\w-])(?:function|filter)[ \t]+[\w:-]|(?:^|[;|\n({])[ \t]*[&.][ \t]*\{|=[ \t]*\{/i;
 const LAUNCH_WORDS_CAP = 20000; // the words written out across all the splats of a command; past it the command refuses
 function readPowerShell(text) {
   if (!LAUNCH_HINT.test(text)) return { texts: [], refuse: null };
