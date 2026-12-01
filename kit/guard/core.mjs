@@ -3940,7 +3940,8 @@ function commandWord(names, words) {
   }
   if (i >= STAGE_CAP) return { i, head: '', unreadable: true }; // more wrappers and options than the guard reads (fail closed)
   const first = (words[i] ?? '').replace(/^["']/, '');
-  if (/^(?:\$|%|\x60)/.test(first)) return { i, head: '', unreadable: true }; // a command word from a variable or a substitution
+  // (not the pipeline item of a PowerShell block, % { $_.Length }: a member of it is a value, never a command)
+  if (/^(?:\$|%\w[^%\s]*%|\x60)/.test(first) && !/^\$(?:_|PSItem)(?:\.\w|$)/i.test(first)) return { i, head: '', unreadable: true }; // a command word from a variable or a substitution
   return { i, head: names[i] ?? '', unreadable: false };
 }
 function stageIsShell(names, words) {
