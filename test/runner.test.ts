@@ -243,7 +243,9 @@ test('a job over its timeout is killed', async () => {
 });
 
 test('finally runs after a timeout', async () => {
-  const j = await ended(await add('cleanup'), 20_000);
+  const id = await add('cleanup');
+  await pidOf(id); // exclude slot setup; the 60 s fixture must still be interrupted before its natural exit
+  const j = await ended(id, STOP_WAIT_MS);
   assert.equal(j.summary, 'error: timed out after 1 min');
   assert.ok([1, 2].some((s) => existsSync(join(TMP, 'r', `demo-${s}`, 'done.txt'))));
 });
