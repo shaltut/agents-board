@@ -1924,6 +1924,20 @@ function spelledFrom(name, set) {
   }
   return best[name.length] >= 2 && best[name.length] !== Infinity;
 }
+// whether a quoted piece stands inside a [ ] or { } collection (not only in the arguments of a call): the nearest open bracket before it,
+// looking back at most 200 characters
+function inCollection(text, lit) {
+  for (let from = text.indexOf(lit), seen = 0; from > 0 && seen < 20; from = text.indexOf(lit, from + 1), seen++) {
+    let depth = 0;
+    for (let j = from - 1; j >= 0 && j > from - 200; j--) {
+      const c = text[j];
+      if (c === ']' || c === '}' || c === ')') depth++;
+      else if (c === '[' || c === '{') { if (depth === 0) return true; depth--; }
+      else if (c === '(') { if (depth === 0) break; depth--; }
+    }
+  }
+  return false;
+}
 function codeNameSecretOne(command) {
   if (!CODE_ANY.test(command)) return null;
   const php = PHP_RUNNER.test(command);
@@ -1932,17 +1946,20 @@ function codeNameSecretOne(command) {
   CODE_FILE_READ.lastIndex = 0;
   if (!reads) return null;
   // the code as the interpreter reads it: an escaped quote is a quote; hex, octal, \u and \u{} escapes and chr / fromCharCode are the character
+  let decoded = false; // (whether a spelling was decoded: an escaped quote alone is no decoding)
   const text = command.replace(/\\(?=["'])/g, '')
     .replace(/\\x([\da-f]{2})|\\u\{([\da-f]{1,6})\}|\\u([\da-f]{4})|\\([0-7]{3})/gi, (_, a, b, c, d) => {
       const code = parseInt(a ?? b ?? c ?? d, d === undefined ? 16 : 8);
+      decoded = true;
       return code > 0x10ffff ? '_' : String.fromCodePoint(code);
     })
     .replace(CHR_CALL, (_, n) => {
       const code = Number(n);
+      decoded = true;
       return code === 34 || code === 39 || code === 96 || code === 92 || code > 126 || code < 32 ? "'_'" : `'${String.fromCharCode(code)}'`;
     });
   // php: a call that reads, with the secret named inside its arguments
-  for (const m of php || text !== command ? text.matchAll(CODE_FILE_READ) : []) {
+  for (const m of php || decoded ? text.matchAll(CODE_FILE_READ) : []) {
     const close = text.slice(m.index, m.index + 200).indexOf(')');
     const why = quotedSecret(text.slice(m.index, close < 0 ? m.index + 200 : m.index + close));
     if (why) return why;
@@ -1978,7 +1995,7 @@ function codeNameSecretOne(command) {
     }
   }
   // a name held in a collection, then read through something that is not a literal (k={'f':'.env'}; open(k['f']))
-  if (names.some((p) => SECRET_NAME.test(` ${p}`)) && /(?<!\w)(?:open|openSync|readFileSync|readFile|readTextFile|file_get_contents|readfile|fopen|read_text|(?:File|IO)\.(?:read|readlines|open))\s*\(\s*[^\s'"`)]/.test(text)) return SECRET;
+  if (names.some((p) => SECRET_NAME.test(` ${p}`) && inCollection(text, p)) && /(?<!\w)(?:open|openSync|readFileSync|readFile|readTextFile|file_get_contents|readfile|fopen|read_text|(?:File|IO)\.(?:read|readlines|open))\s*\(\s*[^\s'"`)]/.test(text)) return SECRET;
   // a script run from a string (exec, eval, Function) that names one anywhere
   if (CODE_EXEC.test(text) && SECRET_NAME.test(text)) return SECRET;
   return null;
