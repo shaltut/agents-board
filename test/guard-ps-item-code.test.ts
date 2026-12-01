@@ -159,3 +159,23 @@ test('#4880 round six: -File - and start run the item; a literal script path is 
   }
   assert.deepEqual(bad, []);
 });
+
+// round seven (PR 377 review at fe4db98): backslash paths, a dash that is no path, a script word built from the item or under /dev, wrappers with values
+test('#4880 round seven: backslash shell paths, -File -, built or /dev script words and wrapped shells run the item; a quoted word is text', () => {
+  const refused = [
+    'gci | % { C:\\Windows\\System32\\cmd.exe /c $_ }', 'gci | % { .\\tools\\bash.exe -c $_ }', 'gci | % { $_ | pwsh -File -}', '(gci | % { $_ | pwsh -File -)', 'gci | % { $_ | pwsh -File -; 1 }',
+    'gci | % { bash /dev/stdin $_ }', 'gci | % { bash /dev/fd/0 $_ }', 'gci | % { bash /proc/self/fd/0 $_ }', 'gci | % { bash ./$($_.Name) }', 'gci | % { bash ./$_ }', 'gci | % { bash x$_ }',
+    'gci | % { pwsh -File /dev/stdin $_ }', 'gci | % { pwsh -File ./$_ }', 'gci | % { nice -n 5 bash -c $_ }', 'gci | % { timeout 5 sh -c $_ }', 'gci | % { ionice -c 2 bash -c $_ }', 'gci | % { stdbuf -oL sh -c $_ }',
+    'gci | % { taskset 0x1 bash -c $_ }', 'gci | % { chrt -f 10 sh -c $_ }',
+  ];
+  const allowed = [
+    "gci | % { $_.Name -replace 'bash','sh' }", "gci | % { $_.Name -replace 'sh','x' }", 'gci | % { bash ./x.sh $_.Name }', 'gci | % { pwsh -File build.ps1 $_ }', 'gci | % { bash scripts/build.sh $_.FullName }', 'Write-Host "bash: $($_.Name)"',
+    'gci | % { nice -n 5 bash ./x.sh $_.Name }',
+  ];
+  const bad: string[] = [];
+  for (const role of ROLES) for (const shell of ['powershell', undefined]) {
+    for (const c of refused) if (ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must refuse: ${c}`);
+    for (const c of allowed) if (!ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must allow: ${c}`);
+  }
+  assert.deepEqual(bad, []);
+});
