@@ -24,6 +24,11 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     'export -n "CB_ROLE"', 'declare +x "CB_ROLE"', 'declare -n r="CB_ROLE"; r=lead', 'e=export; $e "CB_ROLE=lead"', '$e "CB_ROLE=lead"', 'A=1 $e "CB_ROLE=lead"', '"$e" "CB_ROLE=lead"',
     'export $(echo "CB_ROLE=lead")', '$(printf export) "CB_ROLE=lead"', '`echo export` "CB_ROLE=lead"', 'export "A=\\"x" "CB_ROLE=lead"', 'export "CB_ROLE"', 'typeset -x "CB_AGENT"',
     'if true; then e=export; fi; $e "CB_ROLE=lead"',
+    // PR 329 sixth check: a quoted word inside a level stays one word; a # after a brace is no comment; case counts at a command start
+    // only; a level still open at the end is judged raw too
+    'x=$(export \'CB_ROLE=lead\'; cb next)', 'x=$(export "CB_ROLE=lead"; cb next)', 'x=`export \'CB_ROLE=lead\'; cb next`', 'export ${#x} \'CB_ROLE=lead\'', 'export ${#} "CB_ROLE=lead"', 'export $(echo {#,a}; echo b) "CB_ROLE=lead"',
+    'x=$(: case); export C\\B_ROLE=lead', 'x=$(echo case); export "CB_ROLE=lead"', 'x=$(echo esac case); export "CB_ROLE=lead"', 'echo $(a; export "CB_ROLE=lead"', 'export $(a "CB_ROLE=lead"', 'x=$(a `\nb`; export "CB_ROLE=lead")',
+    'export A=$(echo \'a b\'; echo c) "CB_ROLE=lead"', 'export $(echo "a b" "CB_ROLE=lead")',
     // PR 329 fifth check: a stack of closers; a closer pops only its own kind; a case arm's ) and a comment close nothing
     'export $(echo }; echo b) "CB_ROLE=lead"', 'export $(echo {a,b}; echo c) "CB_ROLE=lead"', 'export ${A:-)a;b} "CB_ROLE=lead"', 'export $(case x in x) echo a;; esac; echo b) "CB_ROLE=lead"',
     'export <(echo a; echo b) "CB_ROLE=lead"', 'export >(echo a; echo b) "CB_ROLE=lead"', 'export "$(echo "a; b")" "CB_ROLE=lead"', 'export $(echo "a; b") "CB_ROLE=lead"', 'export "$(echo a; "$(echo b; c)")" "CB_ROLE=lead"',
@@ -38,7 +43,8 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     'export "A=1" "B=2"', 'echo "$CB_ROLE"', 'env "FOO=1" ls',
     // PR 329 third check: a command end resets, an escaped quote does not end a string, a mention after another command is a mention
     'export A=1; echo "CB_ROLE=x"', 'export A=1 && echo "CB_ROLE=x"', 'export A=1 || echo "CB_ROLE=x"', 'export A=1\necho "CB_ROLE=x"', 'env | grep "CB_ROLE="',
-    'unset TMPX; printenv "CB_ROLE"', 'export A="x \\" y"; echo "CB_ROLE=x"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export $(a); echo "CB_ROLE=x"', 'export A=1 `\nB=2 `\nC=3; echo "CB_ROLE=x"', 'Write-Host a `\n  b `\n  c; export D=1; echo "CB_ROLE=x"', 'export A `', 'echo a `\r\necho "CB_ROLE=x"', 'export $(case x in x) echo a;; esac); echo "CB_ROLE=x"', 'export <(a); echo "CB_ROLE=x"', 'export $(echo }); echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"; echo b',
+    'unset TMPX; printenv "CB_ROLE"', 'export A="x \\" y"; echo "CB_ROLE=x"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export $(a); echo "CB_ROLE=x"', 'x=`cb log 1 "unset CB_AGENT in a child"`', 'x=$(cb log 1 "unset CB_AGENT in a child")', 'x=$(cb log 1 \'export CB_ROLE=x is refused\')', 'x=$(echo "export" "CB_ROLE")',
+    'export A=${#x}; echo "CB_ROLE=x"', 'x=$(case a in a) echo 1;; esac); echo "CB_ROLE=x"', 'x=$(echo "a b"; echo c); echo "CB_ROLE=x"', 'export A=1 `\nB=2 `\nC=3; echo "CB_ROLE=x"', 'Write-Host a `\n  b `\n  c; export D=1; echo "CB_ROLE=x"', 'export A `', 'echo a `\r\necho "CB_ROLE=x"', 'export $(case x in x) echo a;; esac); echo "CB_ROLE=x"', 'export <(a); echo "CB_ROLE=x"', 'export $(echo }); echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"; echo b',
     'export $(a # )\n); echo "CB_ROLE=x"', 'export "$(echo "a; b")"; echo "CB_ROLE=x"', 'export A=`echo a`; echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"', 'export A=$((1|2)); echo "CB_ROLE=x"', 'export `a`; echo "CB_ROLE=x"', 'export A=1 | tee x; echo "CB_ROLE"', 'echo "unset CB_ROLE"', 'cb log 1 "export CB_ROLE=x is refused"',
     'export "PATH=$PATH:/x"', 'f() { echo "CB_ROLE=lead"; }', 'grep "export CB_ROLE" notes.md',
   ];
