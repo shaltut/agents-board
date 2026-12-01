@@ -6,7 +6,7 @@ import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deny, parseCodexInput, runCodexShim } from '../kit/guard/shim-codex.mjs';
+import { HANDLED_TOOLS, deny, parseCodexInput, runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { ROLES } from '../kit/guard/core.mjs';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
@@ -654,4 +654,59 @@ test('update_plan is allowed; view_image is a read with the secret rule; spawn_a
     assert.equal(run(call('view_image', input, { cwd: '/w' }), b).out.hookSpecificOutput?.permissionDecision, 'deny', JSON.stringify(input));
   }
   assert.equal(run(call('spawn_agent', { message: 'x' }), b).out.hookSpecificOutput?.permissionDecision, 'deny');
+});
+
+// #5143: Codex's own sub-agent tools (namespace collaboration; names as the hook sends them, namespace and name joined, as
+// clockcurr_time and webrun are; B1's live capture: collaborationspawn_agent). They are judged as what they are, and stay refused
+// in a board seat until a live check shows a child's own tool calls reach this hook with the seat's role: the refusal names #5143
+// and the one switch that lets the live check run. With CB_CODEX_SUBAGENTS=1 they pass, for every role.
+const AGENT_NAMES = ['collaborationspawn_agent', 'collaborationsend_input', 'collaborationresume_agent', 'collaborationwait', 'collaborationwait_agent',
+  'collaborationclose_agent', 'collaborationsend_message', 'collaborationfollowup_task', 'collaborationassign_agent_task'];
+test('#5143: the collaboration tools are named in the refusal; with CB_CODEX_SUBAGENTS=1 a seat passes them, for every role', () => {
+  const input = { task_name: 'review', fork_turns: 'all', message: 'review the claims change' };
+  for (const name of AGENT_NAMES) {
+    for (const role of ROLES) {
+      const refused = run(call(name, input), { CB_ROLE: role }).out.hookSpecificOutput;
+      assert.equal(refused.permissionDecision, 'deny', `${name} as ${role}`);
+      assert.match(refused.permissionDecisionReason, /#5143/, name);
+      assert.match(refused.permissionDecisionReason, /CB_CODEX_SUBAGENTS=1/, name);
+      assert.match(refused.permissionDecisionReason, new RegExp(name), name);
+      assert.equal(run(call(name, input), { CB_ROLE: role, CB_CODEX_SUBAGENTS: '1' }).stdout, '{}', `${name} as ${role} with the switch`);
+    }
+    // a seat launched without a role is still a broken launch; outside a seat the owner's own Codex passes
+    assert.equal(run(call(name, input), { CB_AGENT: 'codex' }).out.hookSpecificOutput?.permissionDecision, 'deny', `${name} without a role`);
+    assert.equal(run(call(name, input)).stdout, '{}', `${name} outside a seat`);
+  }
+});
+
+test('#5143: only those names, only with an object input, and only exactly 1 switches them on', () => {
+  const input = { message: 'x' };
+  const lookAlikes = ['collaborationspawn_agents', 'collaboration.spawn_agent', 'collaboration spawn_agent', 'spawn_agent', 'Collaborationspawn_agent', 'collaborationspawn_agent ',
+    'collaborationspawn', 'collaborationlist_agents', 'collaboration', 'collaborationspawn_agent\n', 'xcollaborationspawn_agent', 'collaborationSPAWN_AGENT', 'collaborationspawn_agent2'];
+  for (const name of lookAlikes) {
+    for (const env of [{ CB_ROLE: 'builder' }, { CB_ROLE: 'builder', CB_CODEX_SUBAGENTS: '1' }]) {
+      const r = run(call(name, input), env).out.hookSpecificOutput;
+      assert.equal(r.permissionDecision, 'deny', name);
+      assert.match(r.permissionDecisionReason, /^Blocked: unrecognized tool/, name);
+    }
+  }
+  // not an object, or no input: unreadable, refused even with the switch
+  for (const bad of ['x', 1, null, [], undefined]) {
+    const raw = JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'collaborationspawn_agent', ...(bad === undefined ? {} : { tool_input: bad }) });
+    assert.equal(run(raw, { CB_ROLE: 'builder', CB_CODEX_SUBAGENTS: '1' }).out.hookSpecificOutput.permissionDecision, 'deny', JSON.stringify(bad));
+  }
+  // the switch is exactly 1
+  for (const v of ['', '0', 'true', 'yes', ' 1', '1 ', '11', 'on']) {
+    assert.equal(run(call('collaborationspawn_agent', input), { CB_ROLE: 'builder', CB_CODEX_SUBAGENTS: v }).out.hookSpecificOutput.permissionDecision, 'deny', JSON.stringify(v));
+  }
+  // the parser names the kind; the tool list the seat start check reads is unchanged
+  assert.deepEqual(parseCodexInput(call('collaborationspawn_agent', input)), { ok: true, tool: 'agent', name: 'collaborationspawn_agent' });
+  assert.equal(HANDLED_TOOLS.some((n: string) => n.startsWith('collaboration')), false);
+});
+
+test('#5143: with the switch on, every other rule still applies to the seat: the shell, an edit, a question', () => {
+  const env = { CB_ROLE: 'reviewer', CB_CODEX_SUBAGENTS: '1' };
+  assert.equal(run(bash('git push origin feat/x'), env).out.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.equal(run(call('apply_patch', { command: '*** Begin Patch\n*** Update File: src/a.ts\n*** End Patch' }), env).out.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.equal(run(call('mcp__x__y', {}), env).out.hookSpecificOutput?.permissionDecision, 'deny');
 });
