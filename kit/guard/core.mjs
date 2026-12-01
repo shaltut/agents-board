@@ -2034,7 +2034,9 @@ function codeNameSecretOne(command) {
     const before = P.slice(Math.max(0, m.index - 40), m.index), after = P.slice(m.index + m[0].length, m.index + m[0].length + 40);
     const mode = new RegExp(String.raw`^\s*,\s*${PH}`).exec(after);
     const data = /^\s+(?:not\s+)?in\b/.test(after) || /(?:replace|includes|count|startswith|endswith|indexOf|find|contains|split)\s*\(\s*$/.test(before)
-      || (mode && /\($/.test(before) && /^[wax]b?\+?$/.test(val(mode[1])));
+      || (mode && /\($/.test(before) && /^[wax]b?\+?$/.test(val(mode[1])))
+      // the destination of a copy (shutil.copy('.env.example', '.env')): written, not read
+      || /(?:copy\w*|cp\w*|move|rename)\s*\(\s*(?:\u0002\d+\u0003|[\w.]+)\s*,\s*$/.test(before);
     if (!data) return named || SECRET;
   }
   // a listing of the folder with a read of a name that is no literal

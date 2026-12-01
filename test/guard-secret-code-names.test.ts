@@ -23,7 +23,7 @@ test('#5145 round six: a name held in a collection, a call or a lambda, at any d
     `python3 -c "print([open(f).read() for f in ['a.txt', '.env']])"`,
   ], [
     `python3 -c "print('.env' in open('.gitignore').read())"`, `python3 -c "s=open('x.md').read(); print(s.replace('.env', 'x'))"`, `node -e "console.log(require('fs').readFileSync('a.txt','utf8').includes('.env'))"`,
-    `python3 -c "open('.env', 'w').write('PORT=1')"`, `python3 -c "print(open('x.md').read().count('.env'))"`, `python3 -c "print(open('x.md').read().startswith('.env'))"`, `node -e "const s = 'open(\\".env\\")'; console.log(s)"`,
+    `python3 -c "open('.env', 'w').write('PORT=1')"`, `python -c "import shutil; shutil.copy('.env.example', '.env')"`, `node -e "require('fs').copyFileSync('.env.example', '.env')"`, `python3 -c "print(open('x.md').read().count('.env'))"`, `python3 -c "print(open('x.md').read().startswith('.env'))"`, `node -e "const s = 'open(\\".env\\")'; console.log(s)"`,
     "python3 - <<'EOF'\np = 'test/guard.test.ts'\ns = open(p).read()\ns = s.replace(\"readFileSync('.env')\", 'x')\nopen(p, 'w').write(s)\nEOF",
   ]);
 });
