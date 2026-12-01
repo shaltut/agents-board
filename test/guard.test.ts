@@ -3882,6 +3882,12 @@ test('#5123: a same-quote f-string and a path put together across lines are read
     // PR 368 review: a backslash before { is a literal backslash, and the brace still opens a field
     "python3 -c \"x = f'" + BS + "{';'}'[:0] + '.claude/settings.json'; open(x, 'w')\"", "python3 -c \"x = rf'" + BS + "{';'}'[:0] + '.claude/settings.json'; open(x, 'w')\"",
     "python3 -c \"x = f'" + BS + "{';'}/.claude/settings.json'; open(x, 'w')\"",
+    // PR 368 round two review: an f-string whose end is unsure, after a name was set to a fence path or to pieces of one
+    "python3 -c \"p = '.claude/' 'settings.json'; open(p if f'{1 # c' else p, 'w')\"",
+    "python3 - <<'EOF'\np = '.claude/' 'settings.json'\nopen(p if f'{1 # c' else p, 'w')\nEOF",
+    "python3 - <<'EOF'\np = '.claude/'\np += 'settings.json'\nopen(p if f'{1 # c' else p, 'w')\nEOF",
+    "python3 - <<'EOF'\np = '.git/'\np += 'config'\nopen(p if f'{1 # c' else p, 'w')\nEOF",
+    "python3 -c \"p = '.claude/settings.json'; open(p if f'{1; 2' else p, 'w')\"",
     // where it cannot tell where the f-string ends, with a fence path in the command: refused
     "python3 -c \"x = f'{1 # c'; open('.claude/settings.json', 'w')\"",
     "python3 -c \"x = f'{1; open('.claude/settings.json', 'w')\"",

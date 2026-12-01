@@ -4401,7 +4401,9 @@ function statementJudge(namesPath, whole = true) {
   const held = new Set(), aliases = new Set();
   const parts = new Map();
   return (seg, inside = false) => {
-    if (seg.includes(UNSURE)) return whole; // #5123: where the command names the judge's own path, the code's strings cannot be told apart
+    // #5123: where the command names the judge's own path, or a name was set to one (or to pieces of text), the code's strings
+    // cannot be told apart. The marker is the last statement, so every name set before it is counted
+    if (seg.includes(UNSURE)) return whole || held.size > 0 || parts.size > 0;
     const named = inside || namesPath(seg);
     const alias = aliases.size < OS_ALIASES && OS_ALIAS.exec(seg);
     if (alias) replaces = new RegExp(String.raw`(?<![\w.])(?:${[...aliases.add(alias[1])].join('|')})\.replace[ \t]*\(`);
