@@ -18,6 +18,10 @@ const SYNTHETIC = `import * as real from './real-core.mjs';
 export const { runGuarded, localHosts, editTargets, editPathForms, scriptReader } = real;
 export function evaluate() {
   const mode = process.env.CB_SYN;
+  if (mode === 'map') { const m = new Map(); for (let i = 0; ; i++) m.set('k' + i, { i }); }
+  if (mode === 'set') { const m = new Set(); for (let i = 0; ; i++) m.add({ i, s: 'x'.repeat(50) }); }
+  if (mode === 'dict') { const o = {}; for (let i = 0; ; i++) o['k' + i] = [i]; }
+  if (mode === 'split') { let t = 'a,'.repeat(5e7); for (;;) t = t.split(',').join(',,'); }
   if (mode === 'alloc') { const keep = []; for (;;) keep.push(new Array(1e6).fill(7)); }
   if (mode === 'loop') { for (;;) { /* never answers */ } }
   if (mode === 'throw') throw new Error('synthetic fault');
@@ -74,8 +78,8 @@ for (const s of SHIMS) {
     assert.equal(r.status, 0, r.stderr);
     assert.ok(s.allowed(answer(r)), r.stdout);
   });
-  for (const mode of ['alloc', 'throw', 'exit'] as const) {
-    test(`${s.name}: a core that ${{ alloc: 'allocates without bound', throw: 'throws', exit: 'ends its thread silently' }[mode]} is a block, exit 0`, (t) => {
+  for (const mode of ['alloc', 'map', 'set', 'dict', 'split', 'throw', 'exit'] as const) {
+    test(`${s.name}: a core that ${{ alloc: 'allocates without bound', map: 'grows a Map without bound', set: 'grows a Set without bound', dict: 'grows a dictionary object without bound', split: 'splits one huge string again and again', throw: 'throws', exit: 'ends its process silently' }[mode]} is a block, exit 0`, (t) => {
       const r = run(folder(t, s.file), s, { CB_SYN: mode });
       assert.equal(r.status, 0, `exit ${r.status} ${r.signal}: ${r.stderr}`);
       assert.ok(s.blocked(answer(r)), r.stdout);
@@ -126,4 +130,27 @@ test('the real core answers through the worker: a refused command is refused, an
   assert.match(bad.stdout, /force push/);
   const ok = run(d, s, {});
   assert.ok(s.allowed(answer(ok)), ok.stdout);
+});
+
+test('a script on a network path is not read, and the shim answers and exits at once (a stalled share held it 74 s)', (t) => {
+  const s = SHIMS[0]!;
+  const d = mkdtempSync(join(tmpdir(), 'cb-shim-limits-'));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  for (const f of ['core.mjs', s.file]) copyFileSync(join(GUARD, f), join(d, f));
+  // 192.0.2.7 is TEST-NET-1: nothing answers there
+  const r = run(d, { ...s, input: { tool_name: 'Bash', tool_input: { command: 'source //192.0.2.7/s/x.sh; git push --force' } } }, {});
+  assert.ok(s.blocked(answer(r)), r.stdout);
+  assert.ok(r.ms < 8_000, `took ${r.ms} ms`);
+});
+
+test('the real hook environment reaches the judge: a lower-case cb_role counts on Windows', (t) => {
+  if (process.platform !== 'win32') return t.skip('the environment is case-sensitive here');
+  const s = SHIMS[0]!;
+  const d = mkdtempSync(join(tmpdir(), 'cb-shim-limits-'));
+  t.after(() => rmSync(d, { recursive: true, force: true }));
+  for (const f of ['core.mjs', s.file]) copyFileSync(join(GUARD, f), join(d, f));
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const k of Object.keys(env)) if (CB_ENV.includes(k.toUpperCase())) delete env[k];
+  const r = spawnSync(process.execPath, [join(d, s.file)], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'gh pr merge 1' } }), encoding: 'utf8', env: { ...env, cb_role: 'builder' }, timeout: 30_000 });
+  assert.ok(s.blocked(JSON.parse(r.stdout)), r.stdout);
 });

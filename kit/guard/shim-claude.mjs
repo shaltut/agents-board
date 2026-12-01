@@ -7,8 +7,7 @@
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { hostname, networkInterfaces } from 'node:os';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 let core = null;
 let loadErr = null;
@@ -83,15 +82,15 @@ function isMain() {
   }
 }
 
-// #5208: the hook run evaluates in a worker (core.runGuarded), so an abort or an overrun is a block, never a skipped hook.
-// An older core.mjs beside this shim has no runGuarded: judge in this process, as before.
-if (!isMainThread && typeof workerData?.cbGuardRaw === 'string') {
-  parentPort.postMessage(runClaudeShim(workerData.cbGuardRaw, process.env));
+// #5208: the hook run judges in a child process (core.runGuarded), so an abort or an overrun is a block, never a skipped hook.
+// The child is this file with --cb-guard-child: it answers on stdout. An older core.mjs has no runGuarded: judge here, as before.
+if (process.argv.includes('--cb-guard-child')) {
+  process.stdout.write(JSON.stringify(runClaudeShim(readFileSync(0, 'utf8'), process.env)));
 } else if (isMain()) {
   let out;
   try {
     const raw = readFileSync(0, 'utf8');
-    out = typeof core?.runGuarded === 'function' ? await core.runGuarded(new URL(import.meta.url), raw, block) : runClaudeShim(raw, process.env);
+    out = typeof core?.runGuarded === 'function' ? await core.runGuarded(fileURLToPath(import.meta.url), raw, block) : runClaudeShim(raw, process.env);
   } catch (e) {
     out = block(`Blocked: guard could not read hook input (${detail(e)})`);
   }
