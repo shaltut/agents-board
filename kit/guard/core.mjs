@@ -1856,7 +1856,7 @@ export function secretPath(path, listing = false) {
 // (called through, not built here: rawAndJoined is defined further down)
 // #5209: the name as a shell reads it: $'\x65' pieces decoded, quote pairs and a backslash before a letter or digit taken out
 // (.$'\x65'nv, .en\v), judged beside the command as written, never instead of it. Only when the text has either mark
-const NAME_MARKS = /\\|\$'/;
+const NAME_MARKS = /\\|\$'|["']/; // a quote pair splits a name too (.e"n"v, .'env')
 const QUOTE_PAIRS = /'([\w.-]{0,40})'|"([\w.-]{0,40})"/g;
 function spelledOut(command) {
   if (!NAME_MARKS.test(command)) return null;
@@ -1865,8 +1865,8 @@ function spelledOut(command) {
 }
 function secretRead(raw, shell) {
   const spelled = spelledOut(raw);
-  return rawAndJoined(workerKeyOne)(raw) ?? rawAndJoined(piFolderOne)(raw) ?? rawAndJoined((c) => secretReadOne(c, shell))(raw)
-    ?? (spelled === null ? null : rawAndJoined((c) => secretReadOne(c, shell))(spelled))
+  const both = (judge) => rawAndJoined(judge)(raw) ?? (spelled === null ? null : rawAndJoined(judge)(spelled));
+  return both(workerKeyOne) ?? both(piFolderOne) ?? both((c) => secretReadOne(c, shell))
     ?? rawAndJoined(claudeListedOne)(raw) ?? rawAndJoined(codeSecretOne)(raw);
 }
 // #3222 S6, with the same message stripping; both cuts, never one instead of the other

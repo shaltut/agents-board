@@ -3868,11 +3868,14 @@ test('#5209: . .env inside -c, dollar-quote pieces and a backslash in the name a
   const reads = [
     'bash -c ". .env"', "sh -c '. .env'", 'bash -c ". deploy/.env"', 'zsh -c ". ./.env.local"', 'bash -lc ". .env"',
     String.raw`cat .$'\x65'nv`, String.raw`cat .e$'\x6e'v`, String.raw`cat $'\x2e'env`, String.raw`cat deploy/.$'\x65'nv`, String.raw`cat .en$'\x76'`,
+    'cat .e"n"v', 'cat ".e"' + "'n'v", "cat .'env'", "cat '.'env", 'cat ~/.pg"pass"', 'cat deploy/.e"n"v.local',
+    String.raw`cat ~/.claude-board/k$'\x65'ys/builder`, String.raw`cat ~/.claude-board/ke\ys/builder`, String.raw`cat ~/.claude-b\oard/keys/builder`, 'cat ~/.claude-b"oard"/keys/builder', "cat ~/.'claude-board'/keys/builder",
     String.raw`cat .en\v`, String.raw`cat .\env`, String.raw`cat deploy/.en\v`, String.raw`cat .e\n\v`, String.raw`head -1 .en\v`,
     String.raw`bash -c "cat .en\v"`, String.raw`cat id_\rsa`, String.raw`source .en\v`,
   ];
   const fine = [
     'bash -c ". .env.example"', 'cat .env.example', String.raw`cat .en\v.example`, String.raw`cat .$'\x65'nv.example`, 'cat docs/ops/maintain.md',
+    'cat ".env.example"', 'cat "docs/ops/maintain.md"', 'echo "hello" "world"', 'ls ~/.claude-board',
     'cat src/env.ts', 'bash -c ". ./scripts/setup.sh"', String.raw`cat .$'\x27'env`, String.raw`cat C:\w\app\README.md`, String.raw`ls C:\w\app\deploy`,
   ];
   for (const role of ['builder', 'reviewer', 'lead']) {
