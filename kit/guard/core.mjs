@@ -7012,7 +7012,7 @@ function feedingSplats(seg, vars) {
   }
   return counts;
 }
-const LISTS_UNKNOWN = /(?<![\w-])(?:iex|invoke-expression|get-variable|gv)(?![\w-])|\$ExecutionContext|variable:|\[scriptblock\]|(?<![\w-])(?:function|filter)[ \t]+[\w:-]|(?:^|[;|\n({])[ \t]*[&.][ \t]*\{|=[ \t]*\{/i;
+const LISTS_UNKNOWN = /(?<![\w-])(?:iex|invoke-expression|get-variable|gv)(?![\w-])|(?<![\w-])executioncontext(?![\w-])|variable:|\[scriptblock\]|(?<![\w-])(?:function|filter)[ \t]+[\w:-]|(?:^|[;|\n({])[ \t]*[&.][ \t]*\{|=[ \t]*\{/i;
 const LAUNCH_WORDS_CAP = 20000; // the words written out across all the splats of a command; past it the command refuses
 function readPowerShell(text) {
   if (!LAUNCH_HINT.test(text)) return { texts: [], refuse: null };

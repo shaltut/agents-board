@@ -178,6 +178,12 @@ test('$ExecutionContext anywhere in the command makes every list and hashtable u
     `${A}$ExecutionContext.SessionState.PSVariable.Set([char]97, 'x'); git @a`, `${A}Invoke-Command { $ExecutionContext.SessionState.PSVariable.Get([char]97).Value[2] = 'HEAD:main' }; git @a`,
     "$s = @{FilePath='git'; ArgumentList='push origin feat'}; $ExecutionContext.SessionState.PSVariable.Get([char]115).Value.ArgumentList = 'push origin HEAD:main'; Start-Process @s", `${A}$executioncontext.InvokeCommand.InvokeScript('1'); git @a`,
   ]);
+  // the name in every spelling: braces and the scope prefixes
+  const G = "[char]97).Value[3] = 'HEAD:main'; git @a";
+  refused([
+    `${A}${'$'}{ExecutionContext}.SessionState.PSVariable.Get(${G}`, `${A}$global:ExecutionContext.SessionState.PSVariable.Get(${G}`, `${A}${'$'}{global:ExecutionContext}.SessionState.PSVariable.Get(${G}`,
+    `${A}$script:ExecutionContext.SessionState.PSVariable.Get(${G}`, `${A}$local:ExecutionContext.SessionState.PSVariable.Get(${G}`,
+  ]);
   passes(["$a = 'status'; git @a"]);
 });
 
