@@ -31,7 +31,7 @@ test('#5251: remote helpers and push-side plumbing are refused for every role', 
     'ls /usr/lib/git-core', 'ls /usr/lib/git-core/git-remote-https', 'echo git-http-push', 'grep -rn git-http-push docs', 'cat notes-git-receive-pack.md', 'cb log 1 "git receive-pack is refused"',
     'git commit -m "git svn dcommit is refused"', 'git status', 'git log --oneline',
   ];
-  eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow && !(READ_ONLY_ROLES.includes(role) && c.startsWith('git push'))).map((c) => `must allow: ${c}`)]);
+  eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow && !(READ_ONLY_ROLES.includes(role) && /^git (?:push|commit)/.test(c))).map((c) => `must allow: ${c}`)]);
 });
 
 test('#5251: lfs push uploads objects only: allowed for the roles that may push, refused for the read-only ones', () => {

@@ -928,6 +928,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   return null;
 }
 const GIT = new Set(['git']);
+const GIT_PROGRAMS = new Set(['git-http-push', 'git-send-pack', 'git-receive-pack', 'git-daemon', 'git-svn', 'git-lfs', 'git-remote-*']);
 // the index of git's subcommand: past git's own options (git -C <path> -c k=v push)
 function gitSub(w, i) {
   let j = i + 1;
@@ -1100,6 +1101,20 @@ function configEnvAlias(x) {
   if (k === 'GIT_CONFIG_PARAMETERS' || /^GIT_CONFIG_KEY_\d+$/.test(k)) return /(?:^|['"\s])(?:alias|include|includeif)\./i.test(m[2]);
   return (k === 'GIT_CONFIG' || k === 'GIT_CONFIG_GLOBAL' || k === 'GIT_CONFIG_SYSTEM') && !CONFIG_NULL.test(m[2]);
 }
+// #5251: a git remote helper (remote-http, remote-https, remote-ftp, remote-ftps, remote-ext, any remote-*) takes a push on its
+// stdin; receive-pack writes refs without git push's branch rules; daemon with receive-pack enabled serves pushes; svn dcommit
+// pushes to a server; lfs push uploads objects (no ref moves: refused for the read-only roles only). name: the program's name
+// without git- and in lower case; args: the words after it. The reason, or null
+const PUSH_WHY = 'it pushes past the role rules (the branch rules of git push do not read it): push with git push, naming a feature branch';
+function pushProgram(name, args, role) {
+  if (/^remote-[\w.-]+$/.test(name)) return `a remote helper takes a push on its stdin: ${PUSH_WHY}`;
+  if (name === 'receive-pack') return `receive-pack writes refs: ${PUSH_WHY}`;
+  if (name === 'http-push' || name === 'send-pack') return `${name} pushes past the branch rules: ${PUSH_WHY}`;
+  if (name === 'daemon' && args.some((x) => /^--enable=(?:[\w-]*,)*receive-pack(?:,|$)/i.test(x))) return `git daemon with receive-pack enabled serves pushes: ${PUSH_WHY}`;
+  if (name === 'svn' && args.some((x) => x.toLowerCase() === 'dcommit')) return `git svn dcommit pushes to a server: ${PUSH_WHY}`;
+  if (name === 'lfs' && READ_ONLY_ROLES.includes(role) && args.find((x) => !x.startsWith('-'))?.toLowerCase() === 'push') return `git lfs push uploads objects: ${readsOnly(role)}`;
+  return null;
+}
 // git's words w, git at i, its subcommand at j: the reason this call gets past the rules, or null
 function gitHides(w, i, j, role, text) {
   for (let k = 0; k < i; k++) if (configEnvAlias(w[k])) return `${w[k].split('=')[0]} before git: ${ALIASES}`;
@@ -1112,6 +1127,10 @@ function gitHides(w, i, j, role, text) {
   if (runs) return runs;
   const sub = w[j];
   if (sub === undefined) return null;
+  // #5251: the external programs that push or serve pushes, in any case (an external program runs by any case on a case-insensitive
+  // file system)
+  const external = pushProgram(sub.toLowerCase(), w.slice(j + 1), role);
+  if (external) return `git ${sub}: ${external}`;
   if (sub === 'config') {
     // git config [--global] alias.x <value>, git config set alias.x <value>: a key followed by a value is a write
     const args = stopArgs(w.slice(j + 1)); // to a redirection: --get alias.c 2>/dev/null reads
@@ -5282,6 +5301,15 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     return why && filled >= 0 ? why + filledNote(w[i]) : why;
   }, runnerArg, gitOrFilled);
   if (git) return git;
+  // #5251: the same programs run by their own name or path (git-remote-https, /usr/lib/git-core/git-receive-pack, git-http-push.exe),
+  // where a command starts
+  const programs = scanCommands(unbrace(command), GIT_PROGRAMS, (w, i) => {
+    if (!isCommandWord(w, i)) return null;
+    const name = cmdName(w[i]);
+    const why = pushProgram(name.slice(4), w.slice(i + 1), role);
+    return why ? `${name}: ${why}` : null;
+  }, runnerArg, (_w, name, i) => /^git-[\w.-]+$/.test(name[i]));
+  if (programs) return programs;
   const branch = protectedPush(command, ['main', 'master']);
   if (branch) return pushReason(branch);
   if (role === 'lead') return null;
