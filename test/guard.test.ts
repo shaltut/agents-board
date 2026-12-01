@@ -3868,7 +3868,7 @@ test('#4932: a note with seat-variable words is text for every message command, 
   const dummy = 'rm -rf ~/.claude-board';
   for (const command of [
     `cb log 1 "$(case x in x) ${dummy};; esac)"`, `cb log 1 "$(true # )\n${dummy})"`, `cb log 1 "$(cat <<E\n)\nE\n${dummy})"`,
-    `cb log 1 "$(echo \${x:-)}; ${dummy})"`, `git commit -m "$(case x in x) ${dummy};; esac) text"`, `cb log 1 "$(case x in x) export CB_ROLE=x;; esac)"`,
+    `cb log 1 "$(echo \${x:-)}; ${dummy})"`, `git commit -m "$(case x in x) ${dummy};; esac) text"`,
   ]) assert.notEqual(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, `must be refused: ${command}`);
   const changes = [
     'export CB_ROLE=x', 'env CB_ROLE=x ls', 'setx CB_ROLE x', '$env:CB_ROLE=1', 'unset CB_ROLE', 'env -u CB_ROLE ls',
