@@ -43,7 +43,18 @@ export function faultsOn(env = process.env) {
 export const parseWords = (text) => Array.from(String(text).matchAll(/"([A-Za-z]{2,})"/g), (m) => m[1]);
 let WORDS = null;
 function words() {
-  if (!WORDS) WORDS = new Set(parseWords(readFileSync(join(ROOT, 'kit', 'fault-words.json'), 'utf8')));
+  if (!WORDS) {
+    let list = [], why = '';
+    // (CB_FAULT_WORDS_FILE: only the tests set it, to read a damaged file)
+    try { list = parseWords(readFileSync(process.env.CB_FAULT_WORDS_FILE || join(ROOT, 'kit', 'fault-words.json'), 'utf8')); } catch (e) { why = String(e?.code ?? 'unreadable'); }
+    if (!list.length) {
+      // #5260: an unreadable or empty vocabulary used to throw here, and writeFault swallowed it: every fault line was lost
+      // without a word. Now each message is masked whole (no word is known, so none can leak), the line is still written,
+      // and this says so once. The command goes on.
+      try { process.stderr.write(`cb: kit/fault-words.json holds no words (${why || 'empty'}): fault lines keep only the masked shape of a message; regenerate it with node kit/fault-line.mjs --words` + String.fromCharCode(10)); } catch {}
+    }
+    WORDS = new Set(list);
+  }
   return WORDS;
 }
 

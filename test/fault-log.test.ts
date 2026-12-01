@@ -359,12 +359,31 @@ test('#5260: kit/fault-words.json merges without a conflict when two branches ad
       }
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
-  assert.deepEqual(parseWords('[
-"ab",
-"cd"
-"ef",,
-"gh"
-]'), ['ab', 'cd', 'ef', 'gh']); // a missing, a doubled comma
+  assert.deepEqual(parseWords(['[', '"ab",', '"cd"', '"ef",,', '"gh"', ']'].join(String.fromCharCode(10))), ['ab', 'cd', 'ef', 'gh']); // a missing, a doubled comma
   // the file in the repository is named, and a stale word still fails the drift check
   assert.match(readFileSync('.gitattributes', 'utf8'), /^kit\/fault-words\.json merge=union$/m);
+});
+
+// #5260 review: a vocabulary file that cannot be read, or holds no words, is said once on stderr, the message is masked
+// whole (no word is known, so none leaks) and the line is still built; the command goes on
+test('#5260: an unreadable or empty vocabulary is reported once and masks the whole message', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cb-words-'));
+  try {
+    const probe = "import { mask } from '" + new URL('../kit/fault-line.mjs', import.meta.url).href + "'; console.log(JSON.stringify([mask('refused: alice opened billing'), mask('again: bob closed ledger')]));";
+    for (const file of [join(dir, 'missing.json'), join(dir, 'empty.json')]) {
+      if (file.endsWith('empty.json')) writeFileSync(file, '[\n]\n');
+      const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, CB_FAULT_WORDS_FILE: file } });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stderr.trim().split(String.fromCharCode(10)).length, 1, 'said once'); // two masks, one line
+      assert.match(r.stderr, /kit\/fault-words\.json holds no words .*node kit\/fault-line\.mjs --words/);
+      const [a, b] = JSON.parse(r.stdout) as string[];
+      for (const m of [a, b]) assert.doesNotMatch(m, /alice|bob|billing|ledger|refused|opened|closed/i);
+    }
+    // a damaged but readable file still gives its words, and no diagnostic
+    const damaged = join(dir, 'damaged.json');
+    writeFileSync(damaged, ['[', '"refused"', '"opened",,', '"closed"', ']'].join(String.fromCharCode(10)));
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, CB_FAULT_WORDS_FILE: damaged } });
+    assert.equal(r.stderr, '');
+    assert.match(r.stdout, /refused/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
