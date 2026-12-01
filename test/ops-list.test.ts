@@ -21,6 +21,9 @@ const CALLED = [...new Set([
   ...CALL_FILES.flatMap((f) => named(read(f), /(?<![\w.])call\(/g)),
   // #4942: the relay's mark() is call() behind its ownership fence for pushes and their bookkeeping
   ...named(read('cli/relay.ts'), /(?<![\w.])mark\(/g),
+  // #5276: and the receipt marks it pushes ({ fn: 'ask_delivered', ... }), which cli/relay-receipt.ts applies; read from the pushes in
+  // relay.ts, not from the ReceiptMark type
+  ...[...read('cli/relay.ts').matchAll(/marks\.push\(\{ fn: '([a-z_]+)'/g)].map((m) => m[1]!),
   ...named(read('cli/squad-up.ts'), /\bcallFn\(/g),
   ...named(read('cli/squad-trust.ts'), /\bcallFn\(/g),
   // the runner's three files name theirs through board(), which is call() on the runner's own connection
