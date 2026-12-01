@@ -3876,7 +3876,7 @@ test('#4923, #5061: a read-only search whose pattern names a process start or a 
   // the dangerous-command rule too (30 Nov, Codex in PowerShell: shutdown only in a pattern)
   for (const shell of ['powershell', 'bash'] as const) {
     assert.equal(search("rg --files test | rg '(receipt|drain|restart|shutdown)'; Get-Content test/a.ts, test/b.ts | Select-Object -First 40", shell).allow, true, shell);
-    assert.equal(search('grep -rn "rm -rf /\\|Stop-Computer" docs', shell).allow, true, shell);
+    assert.equal(search('grep -rn "rm -rf /|Stop-Computer" docs', shell).allow, true, shell);
   }
 });
 
@@ -3905,6 +3905,13 @@ test('#4923, #5061: the same names run, written to or piped into a shell are sti
     'grep "a” ; wmic process call create calc ; rg “b" f',
   ];
   for (const command of rows) assert.equal(search(command).allow, false, command.slice(0, 90));
+  // PR 344 review: PowerShell has no backslash escape in a string; a quote or backslash in a flag; a redirect ends at a blank
+  assert.equal(search(String.raw`sls "\$(Remove-Item .claude/settings.json)" f.txt`, 'powershell').allow, false, 'powershell backslash in a string');
+  for (const c of ['rg --p""re rm x .claude/settings.json', String.raw`rg -\-pre rm x .claude/settings.json`, 'rg -"-pre" rm x .claude/settings.json', 'rg --"pre" rm x .claude/settings.json', String.raw`rg --pr\e rm x .claude/settings.json`]) {
+    assert.equal(search(c, 'powershell').allow, false, 'powershell ' + c);
+    assert.equal(search(c).allow, false, c);
+  }
+  assert.equal(search(String.raw`grep >$null\.claude/settings.json -h "" evil.json`).allow, false, 'redirect target');
   // PowerShell does not take a backslash before a quote as part of the string, so the text after it is a command
   assert.equal(search(String.raw`grep "a\" ; wmic process call create calc ; "`, 'powershell').allow, false, 'powershell quote');
 });
