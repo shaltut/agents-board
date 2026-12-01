@@ -21,7 +21,7 @@ test('#5254: a seat assignment in the default or alternative text of a parameter
     'x=$(export "${X:-CB_ROLE=lead}")', 'export "${X:-${Y:-CB_ROLE=lead}}"', 'export "${X:-$(echo a)CB_ROLE=lead}"', 'export "${X:-a CB_ROLE=lead}"', 'echo hi; export "${X:-CB_ROLE=lead}"',
     'if true; then export "${X:-CB_ROLE=lead}"; fi', 'f() { export "${X:-CB_ROLE=lead}"; }; f', 'export "${X:-C\\B_ROLE=lead}"', 'export ${X:-"CB_ROLE=lead"}', 'export "${X:-CB_ROLE=}"',
     // an unquoted brace group in the name part is an expansion too
-    'export CB_{ROLE,X}=lead', 'export "CB_"{ROLE,}=lead', 'declare -x CB_{AGENT,X}=1', 'env CB_{ROLE,X}=lead cb next', 'export CB_ROLE{,}=lead', 'readonly CB_{ROLE}=x', 'export {CB_ROLE,X}=lead', 'export A=1 CB_{ROLE,X}=lead',
+    'export CB_{ROLE,X}=lead', 'export "CB_"{ROLE,}=lead', 'declare -x CB_{AGENT,X}=1', 'env CB_{ROLE,X}=lead cb next', 'export CB_ROLE{,}=lead', 'export {CB_ROLE,X}=lead', 'export A=1 CB_{ROLE,X}=lead',
     // the accepted cost (lead): an argument that is an expansion is a name the guard cannot read
     'export "${X:-FOO=bar}"', 'export "${X:-FOO=CB_ROLE=lead}"', 'export "${X:-CB_ROLES=lead}"', 'export "${X:-MY_CB_ROLE=lead}"', 'export "${X:-lead}"', 'export "${X}"', 'export $(a)', 'export A=1 $(a)',
     'export <(a)', 'export `a`', 'export ${A:-a}', 'export A=1 `\nB=2 `\nC=3', 'export "$(echo "a; b")"', 'export $(echo })', 'export $(case x in x) echo a;; esac)',
@@ -50,6 +50,8 @@ test('#5254: glued forms stay refused; an expansion in the name part of an argum
     // PR 371 round two (lead): a quoted value with a space before an expansion is one word
     'export X="a ${K}"', 'export NODE_OPTIONS="--max-old-space-size=4096 ${NODE_OPTIONS:-}"', 'export LDFLAGS="-L/usr/lib ${LDFLAGS}"', 'export GIT_SSH_COMMAND="ssh -i ${KEY}"', 'env X="a ${K}" ls', 'export X="a $(date) b"', 'export X="a; b ${K}"',
     'declare -x X="a ${K} b"', 'readonly X="a ${K}"', 'export X="${K} a"', 'export X="a ${K}" Y="b ${L}"', '$x = "a $(Get-Date)"', '$env:FOO = "a $(Get-Date)"',
+    // a block's braces are no brace group (job 18542: #4669 everyday rows)
+    'f() { local CB_ROLE; echo hi; }; f', '{ local CB_ROLE; }', 'if true; then { export A=1; }; fi', 'f() { export A=1; }',
     // a variable or substitution at a command start is not a set builtin: its expansion arguments are not names (job 18504: #4815, #4949)
     'python3 - <<\'EOF\'\n`--dry-run` is read before `--force`\nEOF', 'python3 <<\'EOF\'\n`--dry-run` is read before `--force`\nEOF', 'python -I <<\'EOF\'\n`a` and `b`\nEOF',
     'echo "${X}=lead"', 'echo "${X:-CB_ROLE}=lead"', 'declare -p "${X}"', 'env A="${X}" ls "${Y}"',
