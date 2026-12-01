@@ -76,7 +76,10 @@ test('#5131 round two: a -c string after option words, an o or O argument and --
   const refused = [
     `bash -co posix ${M}`, `bash -cO extglob ${M}`, `bash -c -v ${M}`, `bash -c -- ${M}`, `bash -c -o posix ${M}`, `bash -c +o posix ${M}`, `bash -ce -- ${M}`, `sh -c -e ${M}`,
     `bash -c +x ${M}`, `bash -c -O extglob -v ${M}`, `zsh -c -f ${M}`, `bash -c --norc ${M}`, `bash -c --posix --norc -x ${M}`, `bash -c --rcfile x ${M}`, `bash -c -x -- ${M}`,
+    // PR 360 round three: a lone -, each o or O with its own value, an expansion among the options
+    `bash -c - ${M}`, `bash -c -x - ${M}`, `bash -c -oO posix extglob ${M}`, `bash -coO posix extglob ${M}`, `bash -c -o posix -O extglob ${M}`, `bash -cOO extglob dotglob ${M}`,
+    `bash -c $e ${M}`, 'bash -c ${e:+-v} ' + M, 'bash -c $(echo -v) ' + M, 'bash -c `echo -v` ' + M, `bash -c -x $e ${M}`, `bash -c -o $e ${M}`,
   ];
-  const allowed = ["bash -co posix 'ls'", "bash -cO extglob 'echo hi'", "bash -c -v 'git status'", "bash -c -- 'ls'", "sh -c -e 'echo hi'", "bash -c -o posix 'ls -l'", 'bash script.sh -c x', 'bash -x script.sh'];
+  const allowed = ["bash -co posix 'ls'", "bash -cO extglob 'echo hi'", "bash -c -v 'git status'", "bash -c -- 'ls'", "sh -c -e 'echo hi'", "bash -c -o posix 'ls -l'", 'bash script.sh -c x', 'bash -x script.sh', "bash -c - 'ls'", "bash -coO posix extglob 'ls'", "bash -c -oO posix extglob 'git status'", 'bash -c "$CMD"', 'bash $HOME/run.sh x'];
   assert.deepEqual([...refused.filter((c) => ask(c).allow), ...allowed.filter((c) => !ask(c).allow)], []);
 });

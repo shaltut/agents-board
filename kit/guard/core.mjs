@@ -826,27 +826,32 @@ const STRING_OPTION = /^(?:-[A-Za-bd-z]*c|--c(?:o|om|omm|omma|omman|ommand)?(?:=
 const WATCH_OPT_ARG = /^(?:-[A-Za-z]*[nqs]|--interval|--equexit|--shotsdir)$/;
 const PIPE_RUNNERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'cmd', 'iex', 'invoke-expression']);
 // #5131: bash, sh and zsh take the first word that is not an option after a -c as the command string: past option words (-x,
-// +x, clusters), the argument of o and O (-o posix, -cO extglob, +o posix) and --. A long option that is not listed takes the
-// next word as its string too, so the string is never skipped: a word that cannot be classified is read as the string
+// +x, clusters), the argument of each o and O (-o posix, -coO a b, +o posix), -- and a lone -. A word holding an expansion
+// ($e, ${e:+-v}, $(...)) before the string makes the string unknown: every later word is then read as the string, so the command
+// is refused when any of them would be
 const SHELL_PLAIN = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 const SHELL_LONG_FLAGS = /^--(?:posix|norc|noprofile|login|verbose|restricted|noediting|debugger|help|version|dump-strings|dump-po-strings|no-rcfile|pretty-print)$/;
 function shellStrings(w, name) {
   const at = new Array(w.length).fill(false);
-  let opt = null; // { c: a -c was seen, arg: the next word is an option's value, end: -- was seen }
+  // c: a -c was seen; args: option values still to come (each o or O in a cluster takes its own word); end: -- or - was seen;
+  // unknown: a word with an expansion stood among the options, so which word is the string cannot be told: every later word is
+  let opt = null;
   for (let k = 0; k < w.length; k++) {
     if (opt) {
       const x = w[k];
-      if (opt.arg) opt.arg = false;
-      else if (!opt.end && x === '--') opt.end = true;
+      if (opt.unknown) at[k] = true;
+      else if (opt.args > 0) opt.args--;
+      else if (!opt.end && (x === '--' || x === '-')) opt.end = true;
       else if (!opt.end && /^[-+][A-Za-z]+$/.test(x)) {
         if (x[0] === '-' && x.includes('c')) opt.c = true;
-        if (/[oO]/.test(x)) opt.arg = true;
+        opt.args += (x.match(/[oO]/g) ?? []).length;
       } else if (!opt.end && x.startsWith('--') && SHELL_LONG_FLAGS.test(x)) { /* no value */ }
-      else if (!opt.end && /^--(?:rcfile|init-file)$/.test(x)) opt.arg = true;
+      else if (!opt.end && /^--(?:rcfile|init-file)$/.test(x)) opt.args++;
+      else if (opt.c && /[$\x60]/.test(x)) { opt.unknown = true; at[k] = true; }
       else { if (opt.c) at[k] = true; opt = null; }
-      if (opt && opt.end && opt.c && x !== '--') { at[k] = true; opt = null; }
+      if (opt && opt.end && opt.c && x !== '--' && x !== '-') { at[k] = true; opt = null; }
     }
-    if (SHELL_PLAIN.has(name[k])) opt = { c: false, arg: false, end: false };
+    if (SHELL_PLAIN.has(name[k])) opt = { c: false, args: 0, end: false, unknown: false };
   }
   return at;
 }
