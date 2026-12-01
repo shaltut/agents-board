@@ -360,7 +360,7 @@ test('#5260: kit/fault-words.json merges without a conflict when two branches ad
       }
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
-  assert.deepEqual(parseWords(['[', '"ab",', '"cd"', '"ef",,', '"gh"', ']'].join(String.fromCharCode(10))), ['ab', 'cd', 'ef', 'gh']); // a missing, a doubled comma
+  assert.deepEqual(parseWords(['[', '"ab",', '"cd"', '"ef",,', '"gh"', ']'].join(String.fromCharCode(10))), ['ab', 'cd', 'gh']); // a missing comma reads; a line with a doubled one is skipped (only masked more)
   // the file in the repository is named, and a stale word still fails the drift check
   assert.match(readFileSync('.gitattributes', 'utf8'), /^kit\/fault-words\.json merge=union$/m);
 });
@@ -416,4 +416,43 @@ test('#5260: an escaped quote inside an entry admits no word', () => {
     assert.doesNotMatch(r.stdout, /privatesentinel/);
     assert.match(r.stdout, /ab/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// PR 386 round three: a raw newline inside an unfinished entry, and an unclosed quote followed by many escaped quotes. The file is
+// a JSON array when it parses; else each line alone, so nothing restarts mid-line and no suffix becomes a word; and it is linear
+test('#5260: a raw newline in an entry, or an unclosed quote with many escaped quotes, admits no word and costs one pass', () => {
+  const B = String.fromCharCode(92), nl = String.fromCharCode(10);
+  const broken = ['[', '"ab",', '"unfinished', `${B}"privatesentinel",`, '"cd"', ']'].join(nl);
+  assert.deepEqual(parseWords(broken), ['ab', 'cd']);
+  const dir = mkdtempSync(join(tmpdir(), 'cb-words-'));
+  try {
+    const file = join(dir, 'w.json');
+    writeFileSync(file, broken);
+    const mod = new URL('../kit/fault-line.mjs', import.meta.url).href;
+    const probe = `import { writeFault } from '${mod}'; writeFault({ src: 'cb', kind: 'usage', msg: 'ab privatesentinel cd', exit: 1 }, { CB_FAULTS_HOME: process.env.FH });`;
+    const fh = join(dir, 'faults');
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, CB_FAULT_WORDS_FILE: file, FH: fh } });
+    assert.equal(r.status, 0, r.stderr);
+    const line = readdirSync(fh).map((n) => readFileSync(join(fh, n), 'utf8')).join('');
+    assert.ok(line.length > 0, 'the fault line is written');
+    assert.doesNotMatch(line, /privatesentinel/);
+    assert.match(line, /ab/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  // 200 KB of escaped quotes after an unclosed quote, and 200 KB of lines: one pass each
+  for (const big of ['[' + nl + '"x' + `${B}"a`.repeat(70000) + nl + ']', ['[', ...Array.from({ length: 40000 }, (_, i) => `"w${B}"${i}`), ']'].join(nl)]) {
+    const t0 = Date.now();
+    assert.deepEqual(parseWords(big), []);
+    assert.ok(Date.now() - t0 < 1000, `${Date.now() - t0} ms`);
+  }
+});
+
+// PR 386 round four review: two words on one line are no word (the line is skipped, only masked more), and the same one-pass
+// reading holds at 2 MB
+test('#5260: two words on one line read as none; a 2 MB file is read in one pass', () => {
+  const nl = String.fromCharCode(10);
+  assert.deepEqual(parseWords(['[', '"ab" "cd",', '"ef"', ']'].join(nl)), ['ef']);
+  const t0 = Date.now();
+  assert.equal(parseWords('[' + nl + '"x' + String.fromCharCode(92) + '"a'.repeat(700000) + nl + ']').length, 0);
+  assert.equal(parseWords(['[', ...Array.from({ length: 200000 }, (_, i) => '"ab",'), '"cd"', ']'].join(nl)).length, 200001);
+  assert.ok(Date.now() - t0 < 3000, `${Date.now() - t0} ms`);
 });
