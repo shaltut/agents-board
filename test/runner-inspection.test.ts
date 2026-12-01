@@ -49,18 +49,20 @@ test('#5230: one bounded slow inspection reaps the marked root and leaves a reus
 test('#5230: timer checks keep running during inspection and tree termination', { skip: process.platform !== 'win32' }, async (t) => {
   const folder = mkdtempSync(join(tmpdir(), 'cb-reap-'));
   const output = (file: string) => file === 'powershell.exe' ? `101\tnode -- ${join(folder, 'slot-1.nostart')}\r\n` : '';
+  let ticks = 0;
+  const progressed: string[] = [];
   t.mock.method(childProcess, 'execFileSync', output);
   t.mock.method(childProcess, 'execFile', (file: string, _args: string[], _options: any, done: Function) => {
-    setTimeout(() => done(null, output(file), ''), 30);
+    const before = ticks;
+    setTimeout(() => { if (ticks > before) progressed.push(file); done(null, output(file), ''); }, 30);
     return {};
   });
   syncBuiltinESMExports();
-  let ticks = 0;
   const timer = setInterval(() => ticks++, 5);
   try {
     writeFileSync(join(folder, 'slot-1.pids'), '101 node.exe\n');
     assert.equal(await reap(folder), 1);
-    assert.ok(ticks >= 2, 'runner beats and cancel checks must get timer turns while OS requests wait');
+    assert.deepEqual(progressed, ['powershell.exe', 'taskkill'], 'timers must progress during each OS request');
   } finally {
     clearInterval(timer);
     t.mock.restoreAll();
