@@ -1636,22 +1636,42 @@ const fedKeyCode = (text) => KEY_DIR.test(text) && text.split('\n').some((line) 
 function quotedSegments(text, escape = '\\', opts = {}) {
   const out = [];
   let from = 0, quote = '';
-  const closes = (c) => (opts.curly && /[\u2018-\u201b]/.test(quote) ? /[\u2018-\u201b]/.test(c) : opts.curly && /[\u201c-\u201f]/.test(quote) ? /[\u201c-\u201f]/.test(c) : c === quote);
+  // PowerShell's quote families: ' and its curly forms are one, " and its curly forms another; inside a string any member closes it,
+  // and two members in a row are one escaped quote (curly reading only)
+  const SINGLES = '\'\u2018\u2019\u201a\u201b', DOUBLES = '"\u201c\u201d\u201e\u201f';
+  const family = (c) => (SINGLES.includes(c) ? SINGLES : DOUBLES.includes(c) ? DOUBLES : '');
+  // to the end of a $( ) or backtick span that opens at i (quoted spans inside it skipped), as the index of its last character
+  const spanEnd = (i) => {
+    const tick = text[i] === '\x60';
+    let depth = 0, q = '';
+    for (i += tick ? 1 : 1; i < text.length; i++) {
+      const c = text[i];
+      if (q) { if (c === q) q = ''; else if (c === '\\' && q === '"') i++; continue; }
+      if (c === '"' || c === "'") q = c;
+      else if (tick) { if (c === '\x60') return i; }
+      else if (c === '(') depth++;
+      else if (c === ')' && depth-- === 0) return i;
+    }
+    return text.length;
+  };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === '\n' && !opts.multiline) quote = '';
     else if (quote) {
-      if (closes(c)) quote = '';
-      else if (c === escape && quote === '"') i++;
-      else if (opts.nested && quote === '"' && c === '$' && text[i + 1] === '(') { // to the matching ), quotes inside it ignored
-        let depth = 0;
-        for (i++; i < text.length; i++) {
-          if (text[i] === '(') depth++;
-          else if (text[i] === ')' && --depth === 0) break;
-        }
-      }
+      const fam = opts.curly ? family(quote) : '';
+      if (fam ? fam.includes(c) : c === quote) {
+        if (fam && fam.includes(text[i + 1] ?? '')) i++; // a doubled quote is one inside the string
+        else quote = '';
+      } else if (c === escape && quote === '"') i++;
+      else if (opts.nested && quote === '"' && ((c === '$' && text[i + 1] === '(') || c === '\x60')) i = spanEnd(i + (c === '$' ? 1 : 0));
       continue;
-    } else if (c === '"' || c === "'" || (opts.curly && /[\u2018-\u201f]/.test(c))) {
+    } else if (c === '"' || c === "'" || (opts.curly && family(c))) {
+      // a PowerShell here-string (@' or @" then a line end) runs to the line that starts with the closing quote and @
+      if (opts.multiline && text[i - 1] === '@' && /^\r?\n/.test(text.slice(i + 1, i + 3))) {
+        const end = text.indexOf(`\n${c}@`, i + 1);
+        i = end < 0 ? text.length : end + 2;
+        continue;
+      }
       quote = c;
       continue;
     } else if (c === escape && text[i + 1] !== '\n') { // the raw reading cuts at every line end (joinLines)
@@ -1671,7 +1691,7 @@ function quotedReadings(text, escapes = ['\\', '\x60', '']) {
   const out = esc.map((e) => quotedSegments(text, e));
   const extra = [];
   if (/[\u2018-\u201f]/.test(text)) extra.push({ curly: true });
-  if (text.includes('$(')) extra.push({ nested: true });
+  if (text.includes('$(') || text.includes('\x60')) extra.push({ nested: true });
   if (text.includes('\n') && /["'\u2018-\u201f]/.test(text)) extra.push({ multiline: true }, { multiline: true, nested: true, curly: true });
   for (const opts of extra) for (const e of esc) out.push(quotedSegments(text, e, opts));
   return out;

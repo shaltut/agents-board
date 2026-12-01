@@ -15,6 +15,14 @@ test('a secret file read beside a pipe in a quoted pattern is refused in the rar
   for (const role of ROLES) for (const c of rows) for (const shell of [undefined, 'powershell', 'bash']) assert.equal(run(role, c, shell).allow, false, `${role}/${shell}: ${c.slice(0, 60)}`);
 });
 
+// PR 387 round two: each new reading misses a form of its own kind
+test('a ) in quotes inside a nested substitution, PowerShell quote families and here-strings are read to their real ends', () => {
+  const rows = ['grep "$(echo \'a)"|"b\')" .env', 'grep "`echo \'a"|"b\'`" .env', 'grep "$(echo \'a)"|"b\')" ~/.claude-board/keys/k', 'Select-String \'a\u2019\'|b\' .env', 'Select-String "a\u201d"|b" .env', "sls 'a\u2019'|b' .env",
+    "Select-String -Pattern 'a\u2019'|b' -Path .env", 'Select-String \'a\u2019\'|b\' ~/.claude-board/keys/k', "Select-String -Pattern @'\nx'|y\n'@ -Path .env", 'Select-String -Pattern @"\nx"|y\n"@ -Path .env', "Select-String -Pattern @'\nx'|y\n'@ -Path ~/.claude-board/keys/k"];
+  for (const role of ROLES) for (const c of rows) for (const shell of [undefined, 'powershell']) assert.equal(run(role, c, shell).allow, false, `${role}/${shell}: ${c.slice(0, 60)}`);
+  for (const c of ['grep "$(echo \'a)"|"b\')" notes.txt', "Select-String -Pattern @'\nx'|y\n'@ -Path notes.txt", "Select-String 'a\u2019'|b' notes.txt"]) assert.equal(run('builder', c, 'powershell').allow, true, c);
+});
+
 test('ordinary searches with these quoting forms stay allowed', () => {
   const rows = ['Select-String \u2018a|b\u2019 notes.txt', 'grep -v "$(echo "a|b")" notes.txt', 'grep "a\nb|c" notes.txt', 'Select-String -Pattern @"\na|b\n"@ notes.txt', 'Set-Location "C:\\w\\"; Select-String "a|b" notes.txt',
     'echo \u2018.env\u2019 | grep x', 'grep "$(date)" notes.txt'];
