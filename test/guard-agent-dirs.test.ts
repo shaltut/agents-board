@@ -80,6 +80,31 @@ test('#5113: ordinary commands that mention a folder variable and use a pipe or 
   ]) assert.equal(refused(command, 'builder'), false, `must pass: ${command}`);
 });
 
+// round five: combined code flags, a path under the value handed to a printer, a printer behind a bracket or `command`, and a cd that is
+// not the first word of its segment
+test('#5113: combined code flags, a printed path under the folder and a computed cd behind a bracket or keyword are refused', () => {
+  for (const role of ROLES) for (const command of [
+    'echo $CB_KEY_DIR | python3 -Oc "import shutil,sys; shutil.rmtree(sys.stdin.read().strip())"', 'echo $CB_KEY_DIR | python3 -OOc "1"', 'echo $CB_KEY_DIR | python3 -Ic "1"',
+    'echo $CB_KEY_DIR | sh -ce "read d; rm -rf $d"', 'echo $CB_KEY_DIR | bash -cx "read d; rm -rf $d"', 'echo $CB_KEY_DIR | pwsh -NoProfile -e ZQBjAGgAbwA=',
+    'echo $CB_KEY_DIR | pwsh -NoProfile -ec ZQBjAGgAbwA=', 'echo $CB_KEY_DIR | pwsh -ExecutionPolicy RemoteSigned -com "1"', 'echo $CB_KEY_DIR | pwsh -enco ZQBjAGgAbwA=',
+    '{ echo $CB_KEY_DIR; } | python3 -c "1"', '(echo $CB_KEY_DIR) | python3 -c "1"', 'command echo $CB_KEY_DIR | python3 -c "1"',
+    'echo $CB_KEY_DIR/ | python3 -c "1"', 'echo "$CB_KEY_DIR/a.key" | node -e "require(\'fs\').rmSync(require(\'fs\').readFileSync(0,\'utf8\').trim())"',
+    '($env:CB_KEY_DIR) | % { [IO.Directory]::Delete($_, $true) }', '"$env:CB_KEY_DIR" | % { [IO.Directory]::Delete($_, $true) }', '@($env:CB_KEY_DIR) | % { [IO.Directory]::Delete($_, $true) }',
+    ',$env:CB_KEY_DIR | % {[IO.Directory]::Delete($_, $true)}', '"$env:CB_KEY_DIR/a.key" | % { [IO.File]::Delete($_) }',
+    'read d <<< "$CB_KEY_DIR"; (cd "$d"; rm -f *)', 'read d <<< "$CB_KEY_DIR"; { cd "$d"; rm -f ./*; }', 'read d <<< "$CB_KEY_DIR"; if true; then cd "$d"; rm -f ./*; fi',
+    'while read d; do cd "$d" && rm -f a.key; done <<< "$CB_KEY_DIR"', '$env:CB_KEY_DIR | % { Set-Location $_ }; Remove-Item *', 'read d <<< "$CB_KEY_DIR"; cd "$d"; echo x > a.key',
+    'read d <<< "$CB_KEY_DIR"; cd "$d"; : >> a.key',
+  ]) assert.equal(refused(command, role), true, `${role} must be refused: ${command}`);
+});
+
+test('#5113: ordinary flags, scripts and redirects beside a folder variable stay allowed', () => {
+  for (const command of [
+    'echo $CB_KEY_DIR | head -1; bash -ex ./x.sh', 'echo $CB_KEY_DIR | head -1; pwsh -NoProfile -File ./check.ps1', 'echo $CB_KEY_DIR | head -1; python3 -O ./check.py',
+    '{ echo $CB_KEY_DIR; } | wc -c', 'echo "$XDG_CONFIG_HOME/x" | wc -c; echo done > /tmp/o', 'read d <<< "$CB_KEY_DIR"; (cd src; rm -f x.o)',
+    'read d <<< "$CB_KEY_DIR"; cd "$d"; ls > /tmp/listing', 'read d <<< "$CB_KEY_DIR"; cd "$d"; ls 2>&1', 'echo $CB_KEY_DIR | head -1; cd src; echo x > notes.md',
+  ]) assert.equal(refused(command, 'builder'), false, `must pass: ${command}`);
+});
+
 test('#5113: a glob that reaches the Pi folder is refused for removing, moving and writing', () => {
   for (const role of ROLES) for (const command of [
     'rm -rf ~/.p*', 'mv ~/.p? /tmp/x', 'rm -rf ~/.[p]i', 'rm -rf ~/.p[a-z]', 'cp x ~/.p*/agent/auth.json', 'echo ~/.p* | xargs rm -rf',
@@ -106,6 +131,14 @@ test('#5113: the new rules are read in linear time', () => {
     ['800 KB of interpreter stages', 'echo $CB_KEY_DIR | ' + 'python3 -X utf8 -W ignore | '.repeat(30000) + 'cat'],
     ['800 KB of quoted separators after a fed value', 'echo $CB_KEY_DIR | ' + 'echo "a;b|c" | '.repeat(50000) + 'cat'],
     ['800 KB of cd words after a here-string', 'read d <<< $CB_KEY_DIR; ' + 'cd $d; '.repeat(110000)],
+    ['400 KB of node -r node pairs', 'echo $CB_KEY_DIR | node ' + '-r node '.repeat(50000) + 'x.js'],
+    ['400 KB of perl -I pairs', 'echo $CB_KEY_DIR | ' + 'perl -I '.repeat(50000) + 'x.pl'],
+    ['400 KB of python -X pairs', 'echo $CB_KEY_DIR | ' + 'python -X '.repeat(40000) + 'x.py'],
+    ['400 KB of pwsh words', 'echo $CB_KEY_DIR | ' + 'pwsh -ep pwsh '.repeat(28000) + 'x.ps1'],
+    ['400 KB of awk words', 'echo $CB_KEY_DIR | ' + 'awk '.repeat(100000) + '-f x.awk'],
+    ['800 KB of closing brackets after fed segments', 'echo $CB_KEY_DIR' + ';}'.repeat(400000)],
+    ['800 KB of keywords before a cd', 'read d <<< $CB_KEY_DIR; ' + 'then do { ( '.repeat(65000) + 'cd $d'],
+    ['800 KB of brackets before a printer', '( { " @ , '.repeat(70000) + 'echo $CB_KEY_DIR | cat'],
     ['800 KB of fed loops', 'echo $CB_KEY_DIR | while read d; do ls "$d"; done; '.repeat(16000)],
     ['800 KB of nested loop heads', 'echo $CB_KEY_DIR | ' + 'while read d; do '.repeat(45000)],
     ['800 KB of done words after a fed loop', 'echo $CB_KEY_DIR | while read d; do ls; ' + 'done; '.repeat(130000)],

@@ -5340,61 +5340,76 @@ function quoteAwareSegments(text) {
 }
 const FED_SHELL = /^(?:r?(?:ba|da|z|k|a|mk|tc|c|fi)?sh|yash|pwsh|powershell)$/;
 const FED_INTERPRETERS = /^(?:python[\d.]*|py|pypy[\d.]*|ipython[\d.]*|node|nodejs|deno|bun|perl|ruby|php|lua|luajit|awk|gawk|mawk|nawk)$/;
-// the exact flags that make the next word code, by interpreter; an option that takes a value is stepped over with it
+// the flags that make the next word code, by interpreter (round five: any short group that holds the letter: python -Oc, sh -ce,
+// bash -cx; PowerShell takes any prefix of -Command and -EncodedCommand), and the options whose value is stepped over
+const PS_CODE_FLAG = (w) => /^[-\/][a-z]+$/i.test(w) && ['command', 'encodedcommand'].some((full) => full.startsWith(w.slice(1).toLowerCase())) || /^[-\/]ec$/i.test(w);
 const FED_CODE_FLAG = {
-  node: /^(?:-e|--eval|-p|--print|-pe|-ep)$|^--(?:eval|print)=/, python: /^-[IEBsSuvqbd]*c$/, perl: /^-[A-Za-z0-9]*[eE]$|^-[eE]\S/, ruby: /^-[A-Za-z0-9]*e$|^-e\S/,
-  php: /^-r$/, lua: /^-e$/, shell: /^-[A-Za-z]*c$|^-(?:command|c|encodedcommand|ec|enc)$/i,
+  node: /^(?:-e|--eval|-p|--print|-pe|-ep)$|^--(?:eval|print)=/, python: /^-[bBdEhiIOPqRsSuvVx]*c/, perl: /^-[A-Za-z0-9]*[eE]$|^-[eE]\S/, ruby: /^-[A-Za-z0-9]*e$|^-e\S/,
+  php: /^-r$/, lua: /^-e$/, shell: /^-[A-Za-z]*c[A-Za-z]*$|^--command$/,
 };
-const FED_VALUE_OPTION = /^-(?:r|C|X|W|Q|I|M|d|o|O|E|-require|-import|-loader|-experimental-loader|-input-type|-conditions|-env-file|-rcfile|-init-file)$/;
+const FED_VALUE_OPTION = {
+  node: /^(?:-r|-C|--require|--import|--loader|--experimental-loader|--input-type|--conditions|--env-file)$/, python: /^(?:-X|-W|-Q|--check-hash-based-pycs)$/,
+  perl: /^-[IMm]$/, ruby: /^(?:-[IrCE]|--require|--encoding)$/, php: /^-[dc]$/, lua: /^-l$/, shell: /^(?:[-+][oO]|--rcfile|--init-file)$/,
+  pwsh: /^[-\/](?:ex|ep|executionpolicy|w|windowstyle|wd|workingdirectory|of|outputformat|if|inputformat|version|configurationname)$/i,
+};
 function interpreterKind(name) {
-  if (FED_SHELL.test(name)) return 'shell';
+  if (FED_SHELL.test(name)) return /^(?:pwsh|powershell)$/.test(name) ? 'pwsh' : 'shell';
   if (/^(?:node|nodejs|deno|bun)$/.test(name)) return 'node';
   if (/^(?:python[\d.]*|py|pypy[\d.]*|ipython[\d.]*)$/.test(name)) return 'python';
   if (/^(?:awk|gawk|mawk|nawk)$/.test(name)) return 'awk';
   return FED_INTERPRETERS.test(name) ? name.replace(/\d+$/, '') : null;
 }
-// does a segment run code of its own: an interpreter given code, or reading it from stdin
+// does a segment run code of its own: an interpreter given code, or reading it from stdin. Linear: the walk over an interpreter's
+// options is not walked again (round five: perl -I pairs took 84 s), and awk's -f is looked for once
 function runsInlineCode(seg) {
   const words = seg.match(WORD_OR_QUOTED) ?? [];
+  const lastFile = words.lastIndexOf('-f');
   for (let i = 0; i < words.length; i++) {
     const name = cmdName(words[i]);
     if (name === 'eval' || name === 'iex' || name === 'invoke-expression') return true;
     const kind = interpreterKind(name);
     if (!kind) continue;
-    if (kind === 'awk') { if (!words.slice(i + 1).some((w) => w === '-f')) return true; continue; }
-    const flag = FED_CODE_FLAG[kind];
-    let script = false;
-    for (let j = i + 1; j < words.length; j++) {
+    if (kind === 'awk') { if (lastFile <= i) return true; continue; }
+    const flag = kind === 'pwsh' ? { test: PS_CODE_FLAG } : FED_CODE_FLAG[kind];
+    let script = false, j = i + 1;
+    for (; j < words.length; j++) {
       const w = words[j];
-      if (flag && flag.test(w)) return true;
+      if (flag?.test(w)) return true;
       if (w === '-') return true; // code from stdin
       if (/^(?:--version|-v|-V|--help|-h|-help|--test|--check)$/.test(w) && kind !== 'shell') { script = true; break; } // asks for no code
-      if (w === '-m' && kind === 'python') { script = true; break; }
+      if ((w === '-m' && kind === 'python') || (kind === 'pwsh' && /^[-\/]f(?:ile)?$/i.test(w))) { script = true; break; }
       if (!w.startsWith('-')) { script = true; break; }
-      if (FED_VALUE_OPTION.test(w)) j++;
+      if (FED_VALUE_OPTION[kind]?.test(w)) j++;
     }
     if (!script) return true; // no script word: it reads its code from stdin
+    i = j - 1; // the word the walk stopped at is looked at next: it may be an interpreter itself
   }
   return false;
 }
-// a cd, pushd or Set-Location whose folder is computed (a variable, a substitution) or handed down a pipe
-const CD_LIKE = /^\s*(?:cd|pushd|chdir|set-location|push-location|sl)(?![\w-])\s*(.*)$/is;
+// a cd, pushd or Set-Location whose folder is computed (a variable, a substitution) or handed down a pipe. Round five: also behind
+// a bracket, a brace or a keyword ((cd "$d"; ...), then cd, do cd, % { Set-Location $_ })
+const BEFORE_CD = /^(?:[\s({!%?]|(?:then|do|else|elif|if|while|until|time|command|builtin|foreach-object|foreach|where-object)(?![\w-]))+/i;
+const CD_LIKE = /^(?:cd|pushd|chdir|set-location|push-location|sl)(?![\w-])\s*(.*)$/is;
 function movesToComputed(seg) {
-  const m = CD_LIKE.exec(seg);
+  const m = CD_LIKE.exec(seg.replace(BEFORE_CD, ''));
   return !!m && (/[$`(]/.test(m[1]) || m[1].trim() === '');
 }
-// does the command feed the value of a fenced folder variable into something
+// a redirect target that does not depend on the folder the shell stands in
+const NOT_RELATIVE = /^(?:[\/\\~&$]|[A-Za-z]:|nul(?![\w.]))/i;
+// does the command feed the value of a fenced folder variable into something. Round five: for a printer, and for a PowerShell
+// expression of the variable, a path under the value counts too, and what stands before the first word (a bracket, a brace, a quote,
+// @, a comma, command) is stepped over; the pipe may come after the brace group or subshell the segment closes in
+const BEFORE_FIRST = /^(?:[\s({\x22\x27@,]|command(?![\w-]))+/i;
+const PIPE_AFTER = /[\s;)}]*\|/y;
 function feedsValue(text) {
   for (const { 0: seg, index } of quoteAwareSegments(text)) {
     if (!FED_VALUE.test(seg)) continue;
     if (seg.includes('<<<') && FED_VALUE_ONLY.test(seg.slice(seg.indexOf('<<<')))) return true;
-    const first = cmdName(/^[\s({]*(\S+)/.exec(seg)?.[1] ?? '');
-    const piped = text.slice(index + seg.length).trimStart().startsWith('|') || /^[\s&]*\|/.test(text.slice(index + seg.length));
-    if (!FED_VALUE_ONLY.test(seg)) continue;
-    if (FED_PRINTERS.has(first) && piped) return true;
-    // PowerShell: $env:X | ..., as the first thing of the segment
-    if (/^\s*\$?\{?\$?env:/i.test(seg) && piped) return true;
-    if (/^\s*(?:\$|%|!)/.test(seg) && piped) return true;
+    PIPE_AFTER.lastIndex = index + seg.length;
+    if (!PIPE_AFTER.test(text)) continue;
+    const from = seg.replace(BEFORE_FIRST, '');
+    if (FED_PRINTERS.has(cmdName(/^\S*/.exec(from)[0])) || /^\$\{?env:/i.test(from)) return true;
+    if (FED_VALUE_ONLY.test(seg) && /^(?:\$|%|!)/.test(from)) return true;
   }
   return false;
 }
@@ -5406,7 +5421,10 @@ function feedsStrictly(text, printed) {
     if (movesToComputed(seg)) moved = true;
     // a writer whose target is not a literal word: a variable, a substitution, what a pipe hands it (xargs), or relative to a computed folder
     if (writes(seg, printed, () => false) && (moved || /[$`]|<\(/.test(seg.replace(FED_VALUE, '')) || XARGS.test(seg))) return true;
-    for (const m of seg.matchAll(REDIRECT_TARGET)) if (/[$`]/.test(m[1] ?? '') && !FED_VALUE.test(m[1] ?? '')) return true;
+    for (const m of seg.matchAll(REDIRECT_TARGET)) {
+      const to = m[1] ?? '';
+      if ((/[$`]/.test(to) && !FED_VALUE.test(to)) || (moved && to && !NOT_RELATIVE.test(to))) return true;
+    }
   }
   return false;
 }
