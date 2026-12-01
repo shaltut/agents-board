@@ -4435,7 +4435,7 @@ function homeRead(raw, cwd) {
     return depth;
   };
   // once at home, the folder leaves it only through cd X && ..., and only for that && chain: a cd away joined any other way
-  // (; or a newline, a group, a pipe, a background job, a loop or if body, after && or ||) leaves it unknown, and unknown
+  // (; or a newline, a group, a pipe, a background job, a loop or if body, after ||) leaves it unknown, and unknown
   // counts as home. chain: the folder is not home because of a cd X && just read
   let chain = false, last = 0;
   const spelled = stripMessages(raw).replace(HOME_QUOTES, '').replace(SEGMENTS, (whole0, at, whole) => {
@@ -4448,7 +4448,8 @@ function homeRead(raw, cwd) {
     const seg = kw ? whole0.slice(kw[0].length) : whole0;
     const homeward = CD_HOME.test(seg);
     const moves = homeward || CD.test(seg) || HOME_BACK.test(seg);
-    const guarded = /&&|\|\|/.test(gap);
+    // after ||, a cd may be skipped; after &&, what follows runs only if the cd did, so && stays one chain
+    const guarded = /\|\|/.test(gap);
     const sub = !!kw || guarded || level > 0 || ticks || lost || /^\s*[`(]/.test(seg) || /\|/.test(gap.replace(/\|\|/g, ''))
       || /^\s*(?:\|(?!\|)|&(?!&))/.test(whole.slice(last, last + 3));
     if (HOME_STACK.test(seg)) { // pushd, popd, dirs, OLDPWD: not followed
