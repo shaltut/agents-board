@@ -3873,7 +3873,6 @@ test('#4921: many reads cut at the cap, with a held name, are read in linear tim
   }
 });
 
-<<<<<<< HEAD
 // #5250, #5252: bash reads no quote in a heredoc body, but the rules that pair quotes did: an apostrophe in a body paired
 // with a later quote, and the lines between (a merge, a push, a seat variable) read as quoted text. The body is still judged.
 const heredocHeads = ["cat <<'EOF'\nit's\nEOF", 'cat <<EOF\nit\'s\nEOF', "cat <<-EOF\n\tit's\n\tEOF", "cat <<'EOF'\nit\"s\nEOF", "cat <<'EOF'\na`b it's\nEOF",
@@ -3899,8 +3898,6 @@ test('#5250, #5252: a quote in a heredoc body hides no later merge, push, commit
     const t0 = Date.now();
     shell(long, { CB_ROLE: 'builder' });
     assert.ok(Date.now() - t0 < 4000, `${long.slice(0, 20)}: ${Date.now() - t0} ms`);
-||||||| d2c5a4c5
-=======
 // #4923, #5061: text inside a search pattern is not a command; the same names run, written to or piped stay refused
 const search = (command: string, shell: 'bash' | 'powershell' = 'bash') => evaluate({ tool: 'shell', command, role: 'builder', shell });
 test('#4923, #5061: a read-only search whose pattern names a process start or a fence file is allowed', () => {
@@ -3977,6 +3974,5 @@ test('#4923, #5061: long runs of search words, quotes and separators are read in
     withinBudget(`${name}, read`, (again) => sparePatterns(command + ' '.repeat(again), 'bash'), budget);
     const small = command.slice(0, 200000);
     withinBudget(`${name}, judged`, (again) => evaluate({ tool: 'shell', command: small + ' '.repeat(again), role: 'builder', shell: 'bash' }), budget);
->>>>>>> origin/main
   }
 });
