@@ -100,6 +100,59 @@ test('the readings grow with the text: many assignments, splats and Start-Proces
   }
 });
 
+// PR 369 round three
+test('a call inside an assignment, parentheses, $( ), a string or a cast is read as a command', () => {
+  const A = "$a = 'push','origin','HEAD:main'; ";
+  refused([
+    `${A}$r = git @a`, `${A}$null = git @a`, `${A}$x = (git @a)`, `${A}$(git @a)`, `${A}Write-Output "$(git @a)"`, `${A},(git @a)`, `${A}[void](git @a)`, `${A}$r = & git @a`,
+    `${A}$x = $(git @a)`, `${A}Write-Output (git @a)`, `${A}foreach ($i in 1) { git @a }`, `${A}if ($true) { $r = git @a }`, `${A}$r = ((git @a))`, `${A}[void]$(git @a)`, `${A}&git @a`, `${A}& git @a`,
+    `${A}$r = &git @a`, `$r = Start-Process git -ArgumentList 'push origin HEAD:main'`, "Write-Output $(Start-Process git -ArgumentList 'push origin HEAD:main')",
+  ], 'builder', /./);
+  passes(["$a = 'status'; $r = git @a", "$a = 'status'; $x = (git @a)", "$a = 'status'; Write-Output \"$(git @a)\"", "Write-Output 'text $(git @a)'", "$a = 'status'; [void](git @a)"]);
+});
+
+test('a method or static call on the list variable makes it unknown', () => {
+  refused([
+    "$a = 'push','origin','feat'; $a.SetValue('HEAD:main', 2); git @a", "$a = 'push','origin','main'; [array]::Reverse($a); git @a", "$a = 'push','origin','feat'; $a.Add('x'); git @a",
+    "$a = 'push','origin','feat'; [Array]::Copy($b, $a, 3); git @a", "$a = 'push','origin','feat'; $a.Clear(); git @a",
+  ]);
+  passes(["$a = 'status'; $n = $a.Length; git @a", "$a = 'status'; $b = $a.Count; git @a"]);
+});
+
+test('a hashtable splat into Start-Process is its parameters', () => {
+  refused([
+    "$s = @{FilePath='git'; ArgumentList='push origin HEAD:main'; Wait=$true; NoNewWindow=$true}; Start-Process @s", "$s = @{ FilePath = 'git'; ArgumentList = 'push','origin','main' }; Start-Process @s",
+    "$s = @{ArgumentList='push origin main'; FilePath='git.exe'}; saps @s", "$s = @{FilePath='git'}; $s.ArgumentList = 'push origin main'; Start-Process @s", '$s = Get-Params; Start-Process @s',
+    "$p = 'push','origin','main'; Start-Process git @p",
+  ]);
+  passes(["$s = @{FilePath='notepad'; Wait=$true}; Start-Process @s", "$s = @{FilePath='git'; ArgumentList='status'}; Start-Process @s"]);
+});
+
+test('the PowerShell text of a pwsh or powershell -Command string is read from any shell', () => {
+  const Q = String.fromCharCode(39);
+  const scripts = [
+    `pwsh -NoProfile -Command ${Q}$a = "push","origin","HEAD:main"; git @a${Q}`, `powershell -c ${Q}Start-Process git -ArgumentList "push origin main"${Q}`,
+    `pwsh -NoProfile -NonInteractive -Command ${Q}$r = git @args${Q}`, `pwsh.exe -c "$a = 'push','origin','main'; git @a"`.replace(/[$]a/g, BS + '$a'),
+  ];
+  for (const c of scripts) {
+    assert.equal(ask(c, 'builder', 'bash').allow, false, `bash: ${c}`);
+    assert.equal(ask(c, 'builder', 'powershell').allow, false, `powershell: ${c}`);
+  }
+  for (const c of [`pwsh -NoProfile -Command ${Q}Get-ChildItem${Q}`, `pwsh -c ${Q}$a = "status"; git @a${Q}`]) assert.deepEqual(ask(c, 'builder', 'bash'), { allow: true }, c);
+});
+
+test('+= appends in place and a list past the cap is no longer read; the work grows with the text', () => {
+  const t = (c: string) => { const t0 = Date.now(); const v = ask(c); return { ms: Date.now() - t0, allow: v.allow }; };
+  const row = (n: number) => `$a = 'x'; ${"$a += 'y'; ".repeat(n)}git @a`;
+  const small = t(row(4000)), big = t(row(60000));
+  assert.ok(big.ms < 8000 && big.ms < 30 * Math.max(small.ms, 30), `${small.ms} ms then ${big.ms} ms`);
+  assert.equal(big.allow, false); // past the cap the list is not read: git @a refuses
+  assert.equal(ask(`$a = 'status'; ${"$a += 'y'; ".repeat(10)}git @a`).allow, true);
+  const items = (n: number) => `$a = 'x'; ${"$a += 'a','b','c','d','e','f','g','h'; ".repeat(n)}git @a`;
+  const s2 = t(items(1000)), b2 = t(items(20000));
+  assert.ok(b2.ms < 8000 && b2.ms < 30 * Math.max(s2.ms, 30), `${s2.ms} ms then ${b2.ms} ms`);
+});
+
 test('the readings stay linear', () => {
   const t0 = Date.now();
   ask(`${"$a = 'push','origin'; ".repeat(3000)}git @a`);
