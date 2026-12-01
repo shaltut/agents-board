@@ -825,7 +825,33 @@ const gluedLength = (raw, word) => (ATTACHED_STRING.exec(raw) ?? ATTACHED_UNQUOT
 const STRING_OPTION = /^(?:-[A-Za-bd-z]*c|--c(?:o|om|omm|omma|omman|ommand)?(?:=|$))([\s\S]*)$/;
 const WATCH_OPT_ARG = /^(?:-[A-Za-z]*[nqs]|--interval|--equexit|--shotsdir)$/;
 const PIPE_RUNNERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'cmd', 'iex', 'invoke-expression']);
+// #5131: bash, sh and zsh take the first word that is not an option after a -c as the command string: past option words (-x,
+// +x, clusters), the argument of o and O (-o posix, -cO extglob, +o posix) and --. A long option that is not listed takes the
+// next word as its string too, so the string is never skipped: a word that cannot be classified is read as the string
+const SHELL_PLAIN = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+const SHELL_LONG_FLAGS = /^--(?:posix|norc|noprofile|login|verbose|restricted|noediting|debugger|help|version|dump-strings|dump-po-strings|no-rcfile|pretty-print)$/;
+function shellStrings(w, name) {
+  const at = new Array(w.length).fill(false);
+  let opt = null; // { c: a -c was seen, arg: the next word is an option's value, end: -- was seen }
+  for (let k = 0; k < w.length; k++) {
+    if (opt) {
+      const x = w[k];
+      if (opt.arg) opt.arg = false;
+      else if (!opt.end && x === '--') opt.end = true;
+      else if (!opt.end && /^[-+][A-Za-z]+$/.test(x)) {
+        if (x[0] === '-' && x.includes('c')) opt.c = true;
+        if (/[oO]/.test(x)) opt.arg = true;
+      } else if (!opt.end && x.startsWith('--') && SHELL_LONG_FLAGS.test(x)) { /* no value */ }
+      else if (!opt.end && /^--(?:rcfile|init-file)$/.test(x)) opt.arg = true;
+      else { if (opt.c) at[k] = true; opt = null; }
+      if (opt && opt.end && opt.c && x !== '--') { at[k] = true; opt = null; }
+    }
+    if (SHELL_PLAIN.has(name[k])) opt = { c: false, arg: false, end: false };
+  }
+  return at;
+}
 function runnerArg(raw, w, name, piped) {
+  const stringAt = shellStrings(w, name);
   const seen = []; // seen[k]: which runners are among the names of words 0 .. k-1
   let s = { shellC: false, cmd: false, herdr: false, rest: false, string: false, watch: false };
   let lead = true, launched = false; // where a command may stand, as isCommandWord reads it, in one pass
@@ -847,6 +873,7 @@ function runnerArg(raw, w, name, piped) {
     const before = seen[Math.max(0, i - 1)]; // the words before the flag
     // 'code' (#4844): a shell's own command string, which runs for certain
     if (/^-(?:[a-z]*c[a-z]*|co|com|comm|comma|comman|command)$/.test(flag) && before.shellC) return 'code'; // #5131: -cv, -ce too
+    if (stringAt[i]) return 'code'; // #5131: past the options that follow a -c
     if (/^\/\/?[ck]$/.test(flag) && before.cmd) return 'code';
     // 'shell' (#5116): a string handed to a shell that no walk of the whole command reads
     if ((STRING_FLAG.test(flag) && before.string) || (seen[i].string && gluedLength(raw[i], w[i]) > 0) || seen[i].watch) return 'shell';

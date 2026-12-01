@@ -69,3 +69,14 @@ test('#5131 review: env abbreviations, quoted or escaped glued strings and a -c 
     "script '-qcls' x", "script -q'c''ls' x", 'script -qcls' + BS + ' -l x', "script '--command=ls' x", "bash -cv 'ls'", "bash -c'v' 'git status'", "sh -ce 'echo hi'",
   ]);
 });
+
+// PR 360 round two: the command string is the first word that is not an option after the shell's c (judged as a builder, who may not merge)
+test('#5131 round two: a -c string after option words, an o or O argument and -- is read for the role rules', () => {
+  const M = "'gh pr merge 5'";
+  const refused = [
+    `bash -co posix ${M}`, `bash -cO extglob ${M}`, `bash -c -v ${M}`, `bash -c -- ${M}`, `bash -c -o posix ${M}`, `bash -c +o posix ${M}`, `bash -ce -- ${M}`, `sh -c -e ${M}`,
+    `bash -c +x ${M}`, `bash -c -O extglob -v ${M}`, `zsh -c -f ${M}`, `bash -c --norc ${M}`, `bash -c --posix --norc -x ${M}`, `bash -c --rcfile x ${M}`, `bash -c -x -- ${M}`,
+  ];
+  const allowed = ["bash -co posix 'ls'", "bash -cO extglob 'echo hi'", "bash -c -v 'git status'", "bash -c -- 'ls'", "sh -c -e 'echo hi'", "bash -c -o posix 'ls -l'", 'bash script.sh -c x', 'bash -x script.sh'];
+  assert.deepEqual([...refused.filter((c) => ask(c).allow), ...allowed.filter((c) => !ask(c).allow)], []);
+});
