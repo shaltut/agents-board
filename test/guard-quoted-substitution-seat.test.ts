@@ -76,6 +76,9 @@ test('#4837: apostrophes in double quotes, the depth limit, case arms and commen
 test('a quoted heredoc body inside a substitution is read as code; the four shapes of the old skip are refused', () => {
   const allowed = ['git commit -m "fix: the rule for unset CB_ROLE"', 'git commit -m "$(cat <<\'EOF\'\nsay: the rule for status\nEOF\n)"', 'echo "$(date)"'];
   const refused = ["git commit -m \"$(cat <<'EOF'\nsay: unset CB_ROLE\nEOF\n)\"", "cb log 1 \"$(cat <<'EOF'\nexport CB_ROLE=x is refused\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nbody $(unset CB_ROLE) text\nEOF\n)\"",
+    // accepted cost (lead): a message heredoc in a substitution is refused when a line pairs read, unset or a seat change with a backtick
+    // span or a substitution, even with no seat variable named
+    "git commit -m \"$(cat <<'EOF'\nfix: read `x` once\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nfix: unset $(date) once\nEOF\n)\"",
     // a header inside a double-quoted or a single-quoted string
     'echo "$(echo "<<\'E\'"\nunset CB_ROLE\nE\n)"', 'echo "$(echo \'<<"E"\'\nunset CB_ROLE\nE\n)"',
     // two heredocs on one line, the unquoted one first
