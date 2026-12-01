@@ -4618,24 +4618,8 @@ function bodyEnd(text, at, ps) {
   // no close: to the end of the text
   return { end: text.length, cased: true };
 }
-// A quoted-delimiter here-document body inside a substitution is text (git commit -m "$(cat <<'EOF' ... EOF)"), unless a shell reads
-// it: its lines are left out of the body judged
-const BODY_HEREDOC = /<<-?[ \t]*(['"])([\w.-]{1,64})\1/;
-const BODY_READ_BY_SHELL = /(?<![\w.-])(?:ba|z|da|k|c|fi)?sh(?:\.exe)?(?![\w.-])|(?<![\w.-])(?:eval|source|pwsh|powershell|cmd)(?![\w.-])|(?:^|[;&|(\s])\.[ \t]/i;
-function withoutQuotedBodies(body) {
-  if (!body.includes('<<')) return body;
-  const lines = body.split('\n'), kept = [];
-  for (let n = 0; n < lines.length; n++) {
-    kept.push(lines[n]);
-    const m = BODY_HEREDOC.exec(lines[n]);
-    if (!m || BODY_READ_BY_SHELL.test(lines[n])) continue;
-    let end = n + 1;
-    while (end < lines.length && lines[end].replace(/^\t+/, '').replace(/\r$/, '') !== m[2]) end++;
-    if (end >= lines.length) continue;
-    n = end - 1;
-  }
-  return kept.join('\n');
-}
+// No here-document body inside a substitution is skipped: the guard reads every body as code (the accepted cost, with PR 325's ruling:
+// a commit or board message written through a heredoc that names a seat change is refused; write it with the editor tool)
 function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false) {
   const outside = cut(command), joined = joinLines(command);
   const own = seatVarChangeOne(command, outside, typed) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed));
@@ -4645,7 +4629,7 @@ function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0
   for (const body of substitutionBodies(outside, ps)) {
     budget.left -= body.length;
     if (budget.left < 0) return SEAT_VARS_CHANGE;
-    const why = judgeSeatVars(withoutQuotedBodies(body), cut, typed, depth + 1, budget, ps);
+    const why = judgeSeatVars(body, cut, typed, depth + 1, budget, ps);
     if (why) return why;
   }
   return null;

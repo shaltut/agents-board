@@ -20,7 +20,7 @@ test('#4775: a bash substitution in double quotes that changes a seat variable i
     'echo "${x:-$(unset CB_ROLE)}"', 'echo "$(( $(unset CB_ROLE; echo 1) + 1 ))"', 'f "$(CB_ROLE=lead env)"', 'echo "$(env -u CB_ROLE cb mine)"', 'echo "$(unset "CB_ROLE")"',
   ], [
     'echo "$(date)"', 'echo "a $(cb mine) b"', 'echo "$(git status --short)"', 'echo "$CB_ROLE"', 'echo "unset CB_ROLE"', "echo '$(unset CB_ROLE)'", 'echo "\\$(unset CB_ROLE)"',
-    'cb log 1 "unset CB_ROLE is refused"', 'echo "$(printf %s hi)"', 'echo "`date`"', 'echo "$(cat <<\'EOF\'\nunset CB_ROLE\nEOF\n)"', 'x="$(pwd)"; cb mine',
+    'cb log 1 "unset CB_ROLE is refused"', 'echo "$(printf %s hi)"', 'echo "`date`"', 'x="$(pwd)"; cb mine',
   ]);
 });
 
@@ -56,7 +56,7 @@ test('#4837: apostrophes in double quotes, the depth limit, case arms and commen
   ];
   const allowed = [
     `git commit -m "it's fine"`, `echo "it's $(date)"`, `echo "don't" "$(git status)"`, `echo "$(case x in x) echo hi;; esac)"`, `echo "$(true # )\necho hi)"`,
-    `git commit -m "$(cat <<'EOF'\nfix :) a) 1) and unset CB_ROLE\nEOF\n)"`, `cb log 1 "$(cat <<'EOF'\nstep 1) done :)\nEOF\n)"`,
+    `git commit -m "$(cat <<'EOF'\nfix :) a) 1) and a status\nEOF\n)"`, `cb log 1 "$(cat <<'EOF'\nstep 1) done :)\nEOF\n)"`,
   ];
   // by design: a body nested past the 8 levels read is refused, even one that holds nothing
   refused.push(`echo "${nest(9, 'date')}"`);
@@ -83,8 +83,6 @@ test('a quoted heredoc body inside a substitution is read as code; the four shap
     // << as an arithmetic shift
     'echo "$(echo $((1<<\'E\'))\nunset CB_ROLE\nE\n)"', 'echo "$(echo $((x << y)); cat <<\'E\'\nz\nE\nunset CB_ROLE)"',
     ];
-  const refusedOld = ["git commit -m \"$(cat <<EOF\n$(unset CB_ROLE)\nEOF\n)\"", ...refused.slice(0, 0)];
-  void refusedOld;
   const readByShell = ["echo \"$(bash <<'EOF'\nunset CB_ROLE\nEOF\n)\"", "echo \"$(cat <<'EOF' | sh\nunset CB_ROLE\nEOF\n)\"", "git commit -m \"$(cat <<EOF\n$(unset CB_ROLE)\nEOF\n)\""];
   for (const role of ['builder', 'lead']) {
     assert.deepEqual([...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`), ...[...refused, ...readByShell].filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`)], [], role);
