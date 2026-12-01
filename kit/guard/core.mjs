@@ -1121,6 +1121,9 @@ function gitHides(w, i, j, role, text) {
     const reading = args.some((x) => CONFIG_READ.test(x)) || /^(?:get|list|unset)$/.test(pos[0] ?? '');
   }
   if (sub === 'send-pack' || sub === 'http-push') return `git ${sub} pushes past the branch rules: push with git push, ${NAME_IT}`;
+  // #4847: git's own subcommands are case-sensitive, but an external git-<name> program runs by any case on a case-insensitive file
+  // system (Windows, the Mac's default): git HTTP-PUSH runs git-http-push.exe
+  if (sub.toLowerCase() === 'http-push') return `git ${sub} pushes past the branch rules: push with git push, ${NAME_IT}`;
   // #4661 S1: a subcommand the shell fills in can be push (S=push; git $S origin $B), for every role
   if ((isFilled(sub) || /[$`%]/.test(sub)) && isCommandWord(w, i)) return `git ${sub}: a subcommand the shell fills in can push past the branch rules: name the subcommand`;
   if (!READ_ONLY_ROLES.includes(role)) return null;
@@ -2378,6 +2381,107 @@ const OPEN_READ = /^[ \t]*(?:\$\w+[ \t]*=[ \t]*)?\[(?:System\.)?IO\.File\]::Open
 //   dot, as a whole string or ForEach-Object's argument, and any Open but one of read-only names. Replace and Create,
 //   which strings have too, count there unless what stands before the dot is plainly a string (plainStrings)
 const TAKES_OBJECT = /(?<![\w.-])(?:get-item|get-childitem)(?![\w.-])|(?<![\w.\\/-])(?:gi|gci|ls|dir)(?![\w.\\/-])|(?<![a-z])(?:file|directory)info(?![a-z])/i;
+// #5124: a writing cmdlet (or its alias) that stands where a command starts in a later stage of a pipeline takes the path
+// from what comes down the pipe: gi F | Remove-Item, 'F' | Set-Content, ls F | rm. A reader (Get-Content, Select-String)
+// is not in it. Each stage is read once from its start, so it stays linear
+// The name may carry its module (Microsoft.PowerShell.Management\Remove-Item), be called through gcm (& (gcm rm)), and sp and rp
+// are Set-ItemProperty's and Remove-ItemProperty's aliases. A writer that names its own path (a word of its own that is not
+// the piped object, -Path, -LiteralPath, -FilePath) does not take the path from the pipe: PIPE_OWN_PATH
+// (one run of blanks at each place: two side by side, [ \t]*\(?[ \t]*, were quadratic on 200 KB of blanks)
+const PIPE_WRITER = /(?:^|[{(;])[ \t]*(?:&[ \t]*)?(?:\([ \t]*)?(?:(?:gcm|get-command)[ \t]+)?(?:[\w.]{1,64}\\)?(remove-item|ri|rm|rmdir|rd|del|erase|set-content|sc|add-content|ac|clear-content|clc|out-file|move-item|mi|mv|move|copy-item|cpi|cp|copy|rename-item|rni|ren|set-item|set-itemproperty|sp|remove-itemproperty|rp|clear-itemproperty|clp|clear-item|set-acl|new-item|ni)(?:\.exe)?(?![\w.\\/-])/i;
+// Options are known by their full names only (an abbreviation, -Va for -Value, or any other option is unknown), so a value is
+// never taken for a path by mistake: an unknown option makes the whole stage unknown, and an unknown stage is refused.
+const PIPE_SWITCH = /^-(?:force|recurse|confirm|whatif|nonewline|passthru|append|noclobber|usetransaction|verbose|debug)$/i;
+const PIPE_VALUE_OPTION = /^-(?:value|encoding|filter|include|exclude|stream|credential|newname|name|itemtype|width|inputobject|delimiter|totalcount|tail|first|last|type|propertytype)$/i;
+const PIPE_PATH_OPTION = /^-(?:path|literalpath|filepath|pspath)$/i;
+// a path of its own is plain text: no variable (the piped object is $_, $PSItem, $input or a -PipelineVariable name), no block
+// (a delay-bound -Path { $_.FullName }), no expression, subexpression or splat
+const PIPE_LITERAL = /^[^-$@(){}`;|,][^$@(){}`;|,]*$/;
+// the stage's own words after the cmdlet name: a literal path of its own, or -Destination on a copy (what is piped is then
+// only read). One pass over at most 40 words; anything it does not know is not an own path
+// Every path the stage WRITES must be a literal of its own. A copy writes its destination only (the source is read, so a piped
+// source is spared); a move takes its source away and writes its destination; any other writer writes its one path. A
+// destination built from the piped object ($_, .FullName, a block, Join-Path with them) is the piped object written
+// The stage is not parsed as PowerShell to find the word it writes (the language has too many ways to hide one). It is spared
+// only in a plain shape the guard reads exactly: all printable ASCII; none of # , ( { @ a backtick < > ; & or a $( ) or ${ }; at
+// most one plain quoted word with no $ in it (the quote is closed in the stage); no variable but the piped object itself ($_ or
+// $PSItem), and that only as what a copy reads or a value; and the word written is one literal, given by -Path, -LiteralPath,
+// -FilePath, -Destination or the documented position. Anything else is refused (Copy-Item $_ "backup dir/$($_.Name)" too, by
+// design: write the destination plainly)
+const PIPE_PLAIN = /^[\x20-\x7e\t]*$/;
+const PIPE_NOT_PLAIN = /[#,({@`<>;&]|\$[({]/;
+const PIPE_TOKEN = /'[^'$]*'|"[^"$]*"|[^\s'"]+/y;
+const PIPE_PIPED = /^\$(?:_|psitem)$/i;
+const PIPE_CONSTANT = /^\$(?:true|false|null)$/i;
+// the stage's words, or null when it is not in the plain shape. A closing } of the block the stage is in may end it
+function pipeWords(rest) {
+  const text = rest.replace(/\s*\}\s*$/, '');
+  if (!PIPE_PLAIN.test(text) || PIPE_NOT_PLAIN.test(text) || /[})]/.test(text)) return null;
+  const words = [];
+  let quoted = 0;
+  for (let i = 0; i < text.length;) {
+    if (/\s/.test(text[i])) {
+      i++;
+      continue;
+    }
+    PIPE_TOKEN.lastIndex = i;
+    const m = PIPE_TOKEN.exec(text);
+    if (!m || words.length >= 40) return null;
+    const w = m[0];
+    // a quote glued to other text (a'b c') is not one plain quoted word; one run only
+    if (/['"]/.test(w)) {
+      if (!/^(?:'[^']*'|"[^"]*")$/.test(w) || ++quoted > 1) return null;
+      const inner = w.slice(1, -1);
+      if (inner === '' || inner.startsWith('-')) return null;
+      words.push({ text: inner, quoted: true });
+    } else {
+      if (w.includes("$") && !PIPE_PIPED.test(w) && !PIPE_CONSTANT.test(w.slice(w.indexOf(":") + 1))) return null;
+      words.push({ text: w, quoted: false });
+    }
+    i = PIPE_TOKEN.lastIndex;
+    // a token ends at a blank or the end: a quote glued to text before or after it (a'b c', 'b c'a, -Value:'x') is one word in
+    // PowerShell, which this split would cut in two, so the stage is not in the plain shape
+    if (i < text.length && !/\s/.test(text[i])) return null;
+  }
+  return words;
+}
+function pipeOwnPath(name, rest) {
+  const kind = /^(?:copy-item|cpi|cp|copy)$/i.test(name) ? 'copy' : /^(?:move-item|mi|mv|move)$/i.test(name) ? 'move' : 'one';
+  const words = pipeWords(rest);
+  if (words === null) return false;
+  let path, dest, paths = 0, dests = 0;
+  const positional = [];
+  for (let i = 0; i < words.length; i++) {
+    const { text: w, quoted } = words[i];
+    if (quoted || !w.startsWith('-')) {
+      positional.push(w);
+      continue;
+    }
+    const colon = w.indexOf(':'), option = colon < 0 ? w : w.slice(0, colon), value = colon < 0 ? words[i + 1]?.text ?? '' : w.slice(colon + 1);
+    if (kind !== 'one' && /^-destination$/i.test(option)) {
+      dest = value;
+      dests++;
+    } else if (PIPE_PATH_OPTION.test(option)) {
+      path = value;
+      paths++;
+    } else if (PIPE_SWITCH.test(option)) continue;
+    else if (!PIPE_VALUE_OPTION.test(option)) return false;
+    if (colon < 0) i++;
+  }
+  // a path or destination given twice, or by name and by position, is not read: refused
+  if (paths > 1 || dests > 1 || (kind === 'one' && path !== undefined && positional.length > 0 && !words.some((x) => /^-value$/i.test(x.text)))) return false;
+  const first = path ?? positional[0], second = dest ?? (path === undefined ? positional[1] : positional[0]);
+  const literal = (w) => w !== undefined && PIPE_LITERAL.test(w);
+  if (kind === 'one') return literal(first);
+  if (kind === 'copy') return second !== undefined ? literal(second) : literal(first);
+  return literal(first) && (second === undefined || literal(second));
+}
+// a writer stage that takes the path from the pipe: its name is where a command starts, and it names no path of its own
+const pipeWrites = (seg) => {
+  const m = PIPE_WRITER.exec(seg);
+  // Move-Item -Destination x and Rename-Item -NewName x still move the piped file: only a path of its own spares them
+  return !!m && !pipeOwnPath(m[1], seg.slice(m.index + m[0].length));
+};
 const MEMBER_NAMES = 'delete|moveto|copyto|createtext|createsubdirectory|createassymboliclink|openwrite|appendtext|encrypt|decrypt|setaccesscontrol|setunixfilemode';
 const OBJECT_METHODS = '(?:' + MEMBER_NAMES + '|replace|create|setvalue|set_[a-z]{1,40})';
 const OBJECT_PROPERTIES = '(?:isreadonly|attributes|unixfilemode|(?:creation|lastwrite|lastaccess)time(?:utc)?)';
@@ -4734,7 +4838,7 @@ function segmentsWrite(text, printed, parent, statements) {
   let inFence = false, above = false, here = null, left = null, held = null;
   // a segment named a guarded path; a file object of one was taken (TAKES_OBJECT); the last segment judged named one or
   // was piped from one, and where it ended
-  let guarded = fencePath(text), object = false, from = false, end = 0;
+  let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
   const pushed = [];
   const reads = plainReads(text), judge = statements ? statementJudge(fencePath) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
@@ -4771,8 +4875,14 @@ function segmentsWrite(text, printed, parent, statements) {
     const joined = parent && composed(seg);
     const reaches = !!here && pathWords(seg).some(fromHere);
     const names = relative || joined || reaches || fencePath(seg);
-    const piped = from && text.slice(end, index).includes('|');
+    // (a call operator after the pipe, | & Remove-Item, leaves a blank segment between)
+    // (and a block opened in a piped stage, % { $n = 1; rm $_ }, stays piped past its ; until it closes)
+    const between = text.slice(end, index), stage = between.includes('|');
+    const piped = from && (stage || braces > 0 || (afterPipe && /^[\s&]*$/.test(between)));
+    afterPipe = piped;
+    braces = piped ? Math.max(0, (stage ? 0 : braces) + (seg.match(/\{/g)?.length ?? 0) - (seg.match(/\}/g)?.length ?? 0)) : 0;
     guarded ||= names || inFence;
+    if (piped && pipeWrites(seg)) return FENCE;
     object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
     [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;
