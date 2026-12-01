@@ -257,7 +257,7 @@ test('#5011: manage_task is allowed by exact name with Action list, status or ki
   assert.equal(runAgyShim(tool('manage_task', { Action: 'list' }), { CB_AGENT: 'agy' }).decision, 'deny', 'no role');
 });
 
-test('#5011: a read inside agy own task-log folder is allowed; the folder, other .gemini files, writes and secrets are not', () => {
+test('#5011: a read inside agy own task-log folder is allowed; the folder, other .gemini files, writes and secrets are not', (t) => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'agy-home-')));
   const logs = join(home, ...TASK_LOG_DIR, 'task-1');
   mkdirSync(logs, { recursive: true });
@@ -278,19 +278,21 @@ test('#5011: a read inside agy own task-log folder is allowed; the folder, other
   writeFileSync(join(elsewhere, 'x.log'), 'x');
   const home2 = realpathSync(mkdtempSync(join(tmpdir(), 'agy-home2-')));
   mkdirSync(join(home2, '.gemini', 'antigravity-cli'), { recursive: true });
-  try {
-    symlinkSync(elsewhere, join(home2, ...TASK_LOG_DIR), 'junction');
+  // only making the link is allowed to fail (no right to link); the asserts after it are never swallowed
+  let linked = true;
+  try { symlinkSync(elsewhere, join(home2, ...TASK_LOG_DIR), 'junction'); } catch { linked = false; }
+  if (linked) {
     const via = runAgyShim(tool('read_file', { AbsolutePath: join(home2, ...TASK_LOG_DIR, 'x.log') }, { cwd: ws, workspacePaths: [ws] }), seat({ CB_ROLE: 'builder', USERPROFILE: home2, HOME: home2 }));
     assert.equal(via.decision, 'deny', 'brain junction');
-  } catch { /* no symlink right on this machine */ }
+  }
   rmSync(home2, { recursive: true, force: true });
   rmSync(elsewhere, { recursive: true, force: true });
   // a link in the folder that leads out of it
-  try {
-    symlinkSync(join(outside), join(logs, 'out'), 'junction');
-    assert.equal(asSeat('read_file', { AbsolutePath: join(logs, 'out', 'x') }).decision, 'deny', 'link');
-  } catch { /* no symlink right on this machine */ }
+  let inside = true;
+  try { symlinkSync(join(outside), join(logs, 'out'), 'junction'); } catch { inside = false; }
+  if (inside) assert.equal(asSeat('read_file', { AbsolutePath: join(logs, 'out', 'x') }).decision, 'deny', 'link');
   rmSync(home, { recursive: true, force: true });
+  if (!linked || !inside) t.skip('no symlink right on this machine');
 });
 
 test('read confinement: .gemini, .agents and kit/guard are denied like edits; a missing path or cwd denies', () => {
