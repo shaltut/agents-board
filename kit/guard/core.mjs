@@ -2634,7 +2634,9 @@ const ADDED_WORDS = [
   'subst', 'new-psdrive', 'ndr', 'new-smbmapping',
   // #5087: the other cmdlets and programs that write a file
   'tee-object', 'start-transcript', 'set-item', 'set-itemproperty', 'new-itemproperty', 'remove-itemproperty', 'clear-itemproperty',
-  'set-acl', 'compress-archive', 'epcsv', 'ditto', 'scp', 'cpio'];
+  'set-acl', 'compress-archive', 'epcsv', 'ditto', 'scp', 'cpio',
+  // #5154: Clear-ItemProperty's alias, and the cmdlets that rewrite a file's zone mark or signature
+  'clp', 'unblock-file', 'set-authenticodesignature'];
 // everyday words and folder names (grep -rn x cli): Clear-Item's alias, link, mount, the aliases of Set-Item and
 // Set-ItemProperty and Remove-ItemProperty, and split
 const PLAIN_WORDS = ['cli', 'link', 'mount', 'si', 'sp', 'rp', 'split'];
@@ -2748,7 +2750,7 @@ const TAKES_OBJECT = /(?<![\w.-])(?:get-item|get-childitem)(?![\w.-])|(?<![\w.\\
 // are Set-ItemProperty's and Remove-ItemProperty's aliases. A writer that names its own path (a word of its own that is not
 // the piped object, -Path, -LiteralPath, -FilePath) does not take the path from the pipe: PIPE_OWN_PATH
 // (one run of blanks at each place: two side by side, [ \t]*\(?[ \t]*, were quadratic on 200 KB of blanks)
-const PIPE_WRITER = /(?:^|[{(;])[ \t]*(?:&[ \t]*)?(?:\([ \t]*)?(?:(?:gcm|get-command)[ \t]+)?(?:[\w.]{1,64}\\)?(remove-item|ri|rm|rmdir|rd|del|erase|set-content|sc|add-content|ac|clear-content|clc|out-file|move-item|mi|mv|move|copy-item|cpi|cp|copy|rename-item|rni|ren|set-item|set-itemproperty|sp|remove-itemproperty|rp|clear-itemproperty|clp|clear-item|set-acl|new-item|ni)(?:\.exe)?(?![\w.\\/-])/i;
+const PIPE_WRITER = /(?:^|[{(;])[ \t]*(?:&[ \t]*)?(?:\([ \t]*)?(?:(?:gcm|get-command)[ \t]+)?(?:[\w.]{1,64}\\)?(remove-item|ri|rm|rmdir|rd|del|erase|set-content|sc|add-content|ac|clear-content|clc|out-file|move-item|mi|mv|move|copy-item|cpi|cp|copy|rename-item|rni|ren|set-item|set-itemproperty|sp|remove-itemproperty|rp|clear-itemproperty|clp|clear-item|set-acl|new-item|ni|unblock-file|set-authenticodesignature)(?:\.exe)?(?![\w.\\/-])/i;
 // Options are known by their full names only (an abbreviation, -Va for -Value, or any other option is unknown), so a value is
 // never taken for a path by mistake: an unknown option makes the whole stage unknown, and an unknown stage is refused.
 const PIPE_SWITCH = /^-(?:force|recurse|confirm|whatif|nonewline|passthru|append|noclobber|usetransaction|verbose|debug)$/i;
@@ -2843,6 +2845,113 @@ function pipeOwnPath(name, rest) {
   if (kind === 'one') return literal(first);
   if (kind === 'copy') return second !== undefined ? literal(second) : literal(first);
   return literal(first) && (second === undefined || literal(second));
+}
+// #5154: once a command holds an item command on a fenced path (Get-Item, gi, Get-ChildItem, gci, Resolve-Path, Convert-Path,
+// Get-ItemProperty, or a .NET FileInfo or File call naming it), the item can reach a writer by any road (a variable, a
+// hop, a cast, a property, a pipe, a string built at run time), so no variable is followed. Instead every writer in the
+// command, from there on, must name its target as a plain word that is not a fenced path, and take no piped input. What a
+// writer writes is its own business: Add-Content log.txt "checked $f" and Set-Content out.txt $f.Name stay allowed. The
+// cost: a computed target (Set-Content $path x, Remove-Item (Join-Path $d x)) is refused in such a command; write the
+// target plainly. ls and dir are left out (a Mac's shell has them too)
+// the writers PIPE_WRITER names, and the ones that write a file named by a target word: Tee-Object -FilePath, Export-Csv and
+// Export-Clixml, Compress-Archive and Expand-Archive -DestinationPath, Invoke-WebRequest and Invoke-RestMethod -OutFile. Tools that
+// take no target word (git, npm, pip, tee) are left to the fence's own rules
+const TAINT_WRITER = new RegExp(PIPE_WRITER.source.replace('(remove-item|', '(tee-object|tee|export-csv|epcsv|export-clixml|compress-archive|expand-archive|invoke-webrequest|iwr|invoke-restmethod|irm|remove-item|'), 'i');
+const TAINT_VALUE_OPTION = /^-(?:variable|pv|pipelinevariable|ov|outvariable|ev|errorvariable|wv|warningvariable|ea|erroraction|wa|warningaction|uri|method|headers|body|contenttype|timeoutsec|useragent|compressionlevel|maximumredirection|proxy|websession)$/i;
+const TAINT_SWITCH = /^-(?:usebasicparsing|useb|notypeinformation|skipcertificatecheck|a|i|p)$/i;
+// a word the shell computes: a variable, a splat, a parenthesis, a backtick. A tool with no target word (git add, npm install) holds none
+const COMPUTED_WORD = /[$@(\x60]/;
+const TAINT_ITEM = /(?<![\w-])(?:get-item|gi|get-childitem|gci|resolve-path|rvpa|convert-path|cvpa|get-itemproperty|gp)(?![\w-])|\[(?:system\.)?io\.(?:file|fileinfo|directory|directoryinfo)\]|new-object[ \t]+(?:-typename[ \t]+)?[\x22\x27]?(?:system\.)?io\.(?:fileinfo|directoryinfo)/i;
+// a .NET call that writes, moves, copies, deletes or opens for writing: [IO.File]'s and [IO.Directory]'s statics, a StreamWriter,
+// BinaryWriter or FileStream (::new or New-Object) and Microsoft.VisualBasic's FileSystem. Each call's arguments are read to 300
+// characters, once. A call that opens with read access alone ('Read', OpenRead) is none; the access is the first of Read,
+// Write, ReadWrite (a later ReadWrite is the share mode: Open(p, 'Open', 'Read', 'ReadWrite'))
+const DOTNET_HEAD = new RegExp([
+  String.raw`(?:\(?\[(?:system\.)?io\.(?:file|directory|fileinfo|directoryinfo)\][ \t]*(?:\)[ \t]*)?|\$\w{1,64}[ \t]*)::[ \t]*(?:write|append|delete|move|copy|replace|create|open(?!read|text)|set|encrypt|decrypt)\w*`,
+  String.raw`(?:\(?\[(?:system\.)?io\.(?:streamwriter|binarywriter|filestream)\][ \t]*(?:\)[ \t]*)?|\$\w{1,64}[ \t]*)::[ \t]*new`,
+  String.raw`new-object[ \t]+(?:-typename[ \t]+)?[\x22\x27]?(?:system\.)?io\.(?:streamwriter|binarywriter|filestream)`,
+  String.raw`(?:\(?\[microsoft\.visualbasic\.fileio\.filesystem\][ \t]*(?:\)[ \t]*)?|\$\w{1,64}[ \t]*)::[ \t]*(?:delete|write|copy|move|rename)\w*`,
+].join('|'), 'gi');
+const DOTNET_ANY = new RegExp(DOTNET_HEAD.source, 'i'); // (a global regex keeps its position between tests)
+const DOTNET_READS = /(?<![\w.])(?:read|openread|opentext)(?![\w.])/i;
+const DOTNET_WRITES = /(?<![\w.])(?:write|readwrite|append|create|createnew|truncate|openorcreate)(?![\w.])/i;
+const PLAIN_TARGET = /^[^\s$@(){}`;|,<>*?\x22\x27-][^\s$@(){}`;|,<>*?\x22\x27]*$/;
+const QUOTED_TARGET = /^(?:\x22[^\x22$`]+\x22|\x27[^\x27]+\x27)$/;
+const plainTarget = (word) => {
+  if (word === undefined) return false;
+  const inner = QUOTED_TARGET.test(word) ? word.slice(1, -1) : word;
+  return (inner === word ? PLAIN_TARGET.test(word) : /^[^\s$@(){}`;|,<>*?-]/.test(inner)) && !fencePath(inner);
+};
+// are the first n arguments of a .NET call quoted plain words that are not fenced? Each must end at a comma, the closing
+// bracket or the segment's end. A curly quote closes a PowerShell string too, so a word holding one is not plain
+const DOTNET_ARG = /^(\x22[^\x22$\x60“-„]*\x22|\x27[^\x27‘-‛]*\x27)[ \t]*(?:,[ \t]*|\)|$)/;
+const dotnetTargets = (args, n) => {
+  let rest = args.replace(/^[ \t]*\(?[ \t]*/, '');
+  for (let i = 0; i < n; i++) {
+    const m = DOTNET_ARG.exec(rest);
+    if (!m || !plainTarget(m[1])) return false;
+    rest = rest.slice(m[0].length);
+  }
+  return true;
+};
+// the words of a stage after the cmdlet name, quoted runs as one word
+const STAGE_WORD = /[\x22][^\x22]*[\x22]|\x27[^\x27]*\x27|[^\s]+/g;
+// a writer's own target: -Path, -LiteralPath, -FilePath, or the first word that is no option (and no option's value); a copy or
+// move writes its -Destination or its second word. An option the guard does not know makes the target unknown
+function ownTarget(name, rest) {
+  const kind = /^(?:copy-item|cpi|cp|copy)$/i.test(name) ? 'copy' : /^(?:move-item|mi|mv|move)$/i.test(name) ? 'move' : /^(?:rename-item|rni|ren)$/i.test(name) ? 'rename' : /^(?:compress-archive|expand-archive)$/i.test(name) ? 'archive' : /^(?:invoke-webrequest|iwr|invoke-restmethod|irm)$/i.test(name) ? 'outfile' : 'one';
+  const words = (rest.replace(/\s*\}\s*$/, '').match(STAGE_WORD) ?? []).slice(0, 40);
+  const positional = [];
+  let path, dest, newName;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (!w.startsWith('-')) { positional.push(w); continue; }
+    const colon = w.indexOf(':'), option = colon < 0 ? w : w.slice(0, colon), spaced = colon >= 0 && colon === w.length - 1;
+    const value = colon < 0 || spaced ? words[i + 1] : w.slice(colon + 1);
+    if ((kind === 'copy' || kind === 'move') && /^-destination$/i.test(option)) dest = value;
+    else if (kind === 'rename' && /^-newname$/i.test(option)) newName = value;
+    else if (kind === 'archive' && /^-destinationpath$/i.test(option)) dest = value;
+    else if (kind === 'outfile' && /^-outfile$/i.test(option)) dest = value;
+    else if (PIPE_PATH_OPTION.test(option)) path = value;
+    else if (PIPE_SWITCH.test(option) || TAINT_SWITCH.test(option)) { if (spaced) i++; continue; }
+    else if (!PIPE_VALUE_OPTION.test(option) && !TAINT_VALUE_OPTION.test(option)) return undefined;
+    if (colon < 0 || spaced) i++;
+  }
+  // the paths the command acts on, each of which must be plain and unfenced. A move or a rename takes its SOURCE away, so the source
+  // must be given too: with only a destination (Move-Item -Destination x, Rename-Item -NewName x) the item that comes down the
+  // pipe is the one moved. A copy only reads its source, so a destination alone will do
+  if (kind === 'one') return [path ?? positional[0]];
+  // an archive writes (or expands into) its destination: -DestinationPath or the second word. A web call writes only with -OutFile
+  if (kind === 'archive') return [dest ?? (path === undefined ? positional[1] : positional[0])];
+  if (kind === 'outfile') return dest === undefined ? [] : [dest];
+  const second = dest ?? (path === undefined ? positional[1] : positional[0]);
+  if (kind === 'copy') return [second ?? (path ?? positional[0])];
+  if (kind === 'move') return [path ?? positional[0], second];
+  return [path ?? positional[0], newName ?? positional[1]].filter((x, i) => i === 0 || x !== undefined);
+}
+// does this segment, in a command that holds a fenced item, write somewhere other than a plain unfenced word?
+function taintedWrite(seg, genericWrite) {
+  const m = TAINT_WRITER.exec(seg);
+  // (piped input only supplies content: a writer with a plain unfenced path of its own writes only there, as #5124 reads it)
+  if (m) {
+    const own = ownTarget(m[1], seg.slice(m.index + m[0].length));
+    if (!own || !own.every(plainTarget)) return true;
+  } else if (COMPUTED_WORD.test(seg) && !DOTNET_ANY.test(seg) && genericWrite()) return true; // curl -o $f, Start-Transcript -Path $f, cmd /c copy x $f
+  DOTNET_HEAD.lastIndex = 0;
+  for (let h; (h = DOTNET_HEAD.exec(seg));) {
+    const from = h.index + h[0].length, args = seg.slice(from, from + 300);
+    const access = args.replace(/(?<![\w.])read[\x22\x27]?[ \t]*,[ \t]*[\x22\x27]?readwrite/i, 'read');
+    if (/open(?!read|text)|filestream/i.test(h[0]) && DOTNET_READS.test(access) && !DOTNET_WRITES.test(access)) continue;
+    // a copy, move or rename writes its second path too (a replace its third): every one must be plain and unfenced.
+    // Arguments cut off at 300 characters get a mark, so the cut is not read as the call's end
+    if (!dotnetTargets(seg.length > from + 300 ? args + '…' : args, /replace/i.test(h[0]) ? 3 : /copy|move|rename/i.test(h[0]) ? 2 : 1)) return true;
+  }
+  for (const r of seg.matchAll(REDIRECT_TARGET)) {
+    const target = r[1] ?? '';
+    if (target === '' || target.startsWith('&') || NULL_DEVICE.test(target)) continue;
+    if (!plainTarget(target)) return true;
+  }
+  return false;
 }
 // a writer stage that takes the path from the pipe: its name is where a command starts, and it names no path of its own
 const pipeWrites = (seg) => {
@@ -5898,6 +6007,10 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
   // was piped from one, and where it ended
   let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
   const pushed = [];
+  let itemSeen = false;
+  if (!statements && TAINT_ITEM.test(text) && guarded) {
+    for (const m of text.matchAll(SEGMENTS)) if (TAINT_ITEM.test(m[0]) && fencePath(m[0])) { itemSeen = true; break; }
+  }
   const reads = plainReads(text), judge = statements ? statementJudge(fencePath, guarded) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   for (const { 0: line, index } of text.matchAll(SEGMENTS)) {
@@ -5932,14 +6045,20 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
     const relative = above && (SYSTEM_RELATIVE.test(seg) || (OPENCODE_STEP.test(seg) && pathWords(seg).includes('.')));
     const joined = parent && composed(seg);
     const reaches = !!here && pathWords(seg).some(fromHere);
-    const names = relative || joined || reaches || fencePath(seg);
+    const direct = relative || joined || reaches || fencePath(seg);
     // (a call operator after the pipe, | & Remove-Item, leaves a blank segment between)
     // (and a block opened in a piped stage, % { $n = 1; rm $_ }, stays piped past its ; until it closes)
     const between = text.slice(end, index), stage = between.includes('|');
     const piped = from && (stage || braces > 0 || (afterPipe && /^[\s&]*$/.test(between)));
     afterPipe = piped;
     braces = piped ? Math.max(0, (stage ? 0 : braces) + (seg.match(/\{/g)?.length ?? 0) - (seg.match(/\}/g)?.length ?? 0)) : 0;
+    const names = direct;
     guarded ||= names || inFence;
+    // #5154: after an item command on a fenced path, a writer needs a plain unfenced target
+    // (decided over the whole command before any writer is judged: a writer written before the item command can run after it, in a
+    // loop, a filter or a script block; the cost: rm $x; $x = gi F is refused)
+    if (itemSeen && (TAINT_WRITER.test(seg) || DOTNET_ANY.test(seg) || seg.includes('>') || (COMPUTED_WORD.test(seg) && writes(seg, printed, () => reads(index))))
+      && taintedWrite(seg, () => writes(seg, printed, () => reads(index)))) return FENCE;
     if (piped && pipeWrites(seg)) return FENCE;
     object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
     [from, end] = [names || inFence || piped, index + line.length];
