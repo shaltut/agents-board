@@ -1605,7 +1605,7 @@ const BRIDGE_NAME = String.raw`cb-relay${NAME_REST}(?:\.bridge|(?<!${OTHER_RELAY
 // a glob that starts before either name is spelled out (cb*, cb-*, cb-r*): what stands before it must be able to start
 // cb-relay or cb-seat, so cbor* and cb-job-7* are other files (PR 203 second review)
 const SHORT_NAME = String.raw`cb(?:-(?:r(?:e(?:la?)?)?|s(?:ea?)?)?)?(?=[*?[])${NAME_REST}(?:\.json|\.bridge|(?<!${OTHER_RELAY_FILE})${ENDING_STAR})`;
-const SECRET_NAME = new RegExp(SECRET_LEAD + String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END, 'i');
+const SECRET_NAME = new RegExp(SECRET_LEAD + String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.codex[\\/]+auth\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END, 'i');
 const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'grep', 'egrep',
   'fgrep', 'rg', 'ag', 'ack', 'findstr', 'select-string', 'sls', 'awk', 'gawk', 'sed', 'cut', 'sort', 'uniq', 'paste', 'strings',
   'xxd', 'od', 'hexdump', 'base64', 'diff', 'cp', 'copy', 'copy-item', 'cpi', 'scp', 'rsync', 'curl', 'wget', 'nc', 'tar', 'zip',
@@ -1835,7 +1835,8 @@ function passwordRead(stripped, shell) {
   // the pid made plain first: a pipe inside its substitution would cut the reader from the path. Made plain both before
   // and after clean: the quoted cuts need it before, and the "" pairs clean takes out count against the pid's length
   const plain = (t) => t.replace(PROC_ENVIRONS, '/proc/0/environ');
-  const readsEnviron = (seg) => PROC_ENVIRON.test(seg) && SECRET_READER.test(seg);
+  // (#5145: perl and ruby with -n or -p read the file named after their code as a reader word does)
+  const readsEnviron = (seg) => PROC_ENVIRON.test(seg) && (SECRET_READER.test(seg) || filterFlagged(seg));
   return [plain(text).match(SEGMENTS) ?? [], ...cutsOf(plain(stripped), shell)].some((cut) => cut.some(readsEnviron) || environFromThere(cut));
 }
 // #4921: environ read by a relative name after moving into /proc or a process's folder
@@ -1862,7 +1863,7 @@ export function secretPath(path, listing = false) {
 // (called through, not built here: rawAndJoined is defined further down)
 function secretRead(raw, shell) {
   return rawAndJoined(workerKeyOne)(raw) ?? rawAndJoined(piFolderOne)(raw) ?? rawAndJoined((c) => secretReadOne(c, shell))(raw)
-    ?? rawAndJoined(claudeListedOne)(raw) ?? rawAndJoined(codeSecretOne)(raw);
+    ?? rawAndJoined(claudeListedOne)(raw) ?? rawAndJoined(codeSecretOne)(raw) ?? rawAndJoined(xargsListedOne)(raw) ?? rawAndJoined(codeNameSecretOne)(raw);
 }
 // #3222 S6, with the same message stripping; both cuts, never one instead of the other
 const namesKeys = (stage) => KEY_DIR.test(stage);
@@ -1886,9 +1887,83 @@ const FILTER_RUNNER = /(?<![\w.$-])(?:perl|ruby)[\d.]{0,12}(?:\.exe)?(?=[ \t])/;
 const FILTER_FLAG = /[ \t]-[0acFilnpswWX]{0,8}[np][0-9acFilnpsweEW]{0,8}(?![\w-])/;
 // the code an interpreter's flag takes, so that what is left holds only what the script is handed
 const INLINE_CODE = /([ \t](?:-[a-zA-Z0-9]{0,8}[ceEp]|eval)[ \t]*)(?:'[^']*'|"(?:\\.|[^"\\])*")/g;
+const filterFlagged = (seg) => { const at = FILTER_RUNNER.exec(seg); return !!at && FILTER_FLAG.test(seg.slice(at.index)); };
 function filtersSecret(seg) {
   const at = FILTER_RUNNER.exec(seg);
   return !!at && FILTER_FLAG.test(seg.slice(at.index)) && SECRET_NAME.test(seg.replace(INLINE_CODE, '$1'));
+}
+// #5145 (PR 318 review of #4921): secret reads that were still open. (1) perl and ruby with -n or -p over /proc/<pid>/environ (the
+// filter flag reads the file named after the code, as a reader word does). (2) xargs handed a listing or a secret name by the stage
+// before it: echo .env | xargs cat, ls | xargs cat. (3) A name an inline script builds ('.e'+'nv', chr(46), ['.e','nv'].join(''),
+// a glob, several declarators, a name held in a dict, a name inside exec), and php -r (file_get_contents, readfile, fopen). (5) The
+// Codex login, ~/.codex/auth.json, is a secret name now (SECRET_NAME). The script rule reads the quoted pieces of the code in order
+// (a window of up to four neighbours, joined, as one name) and refuses when the code has a file read and the pieces spell a secret
+// file or a glob that could. A bounded number of pieces and windows: linear
+const CODE_ANY = /(?<![\w.$\\/-])(?:node|nodejs|bun|deno|python[\d.]*|py|pypy[\d.]*|ruby|perl|php[\d.]*)(?:\.exe)?(?=[ \t])/i;
+const CODE_FILE_READ = /(?<!\w)(?:open|openSync|readFileSync|readFile|readTextFile|createReadStream|file_get_contents|readfile|fopen|fpassthru|SplFileObject|parse_ini_file|read_text|read_bytes|(?:File|IO)\.(?:read|readlines|binread|open|foreach)|fileinput|Bun\.file|copyfile|copy2|copy)(?!\w)/g;
+const CODE_EXEC = /(?<![\w.])(?:exec|eval|compile|execfile|Function|assert|create_function)\s*\(|\bnew\s+Function\b/;
+const SECRET_SAMPLES = ['.env', '.env.local', '.env.production', '.pgpass', '.netrc', '.npmrc', '.pypirc', '.htpasswd', '.git-credentials', 'id_rsa', 'id_ed25519', 'server.pem', 'private.key', 'cert.p12', '.credentials.json', '.aws/credentials', '.kube/config', '.docker/config.json', '.codex/auth.json'];
+const CHR_CALL = /(?:\bchr|\bString\.fromCharCode|\bfromCharCode)\(\s*(\d{1,3})\s*\)/g;
+const MAX_PIECES = 400;
+function codeNameSecretOne(command) {
+  if (!CODE_ANY.test(command)) return null;
+  CODE_FILE_READ.lastIndex = 0;
+  if (!CODE_FILE_READ.test(command)) return null;
+  CODE_FILE_READ.lastIndex = 0; // (a global pattern keeps its place, and matchAll starts there)
+  // the code as the interpreter reads it: an escaped quote is a quote, \x2e and \u002e are the character, chr(46) a one-letter piece
+  const text = command.replace(/\\(?=["'])/g, '')
+    .replace(/\\x([0-9a-f]{2})|\\u00([0-9a-f]{2})/gi, (_, a, b) => String.fromCharCode(parseInt(a ?? b, 16)))
+    .replace(CHR_CALL, (_, n) => (+n === 34 || +n === 39 || +n === 96 || +n > 126 ? "'_'" : `'${String.fromCharCode(+n)}'`));
+  // a call that reads, with the secret named inside its arguments, whatever the interpreter (php's too)
+  for (const m of text.matchAll(CODE_FILE_READ)) {
+    const close = text.indexOf(')', m.index);
+    const why = quotedSecret(text.slice(m.index, close < 0 || close - m.index > 200 ? m.index + 200 : close));
+    if (why) return why;
+  }
+  // the quoted pieces in order, a wrapper quote (one that holds the other kind) left out
+  const pieces = [];
+  for (const m of text.matchAll(/'([^'\n"]*)'|"([^"\n']*)"/g)) {
+    pieces.push(m[1] ?? m[2]);
+    if (pieces.length > MAX_PIECES) return SECRET; // more pieces than a name is built from, next to a file read
+  }
+  const cheap = (s) => /^[\w.*?[\]/\\~-]{0,60}$/.test(s);
+  const names = pieces.map((p) => (cheap(p) ? p : '|'));
+  for (let i = 0; i < names.length; i++) {
+    let joined = '';
+    for (let w = 0; w < 4 && i + w < names.length; w++) {
+      joined += names[i + w];
+      if (w > 0 && SECRET_NAME.test(` ${joined}`)) return SECRET;
+      if (GLOB_CHAR.test(joined) && joined.replace(/[*?[\]]/g, '').length >= 2 && joined.length <= 60) {
+        const tokens = globTokens(joined.toLowerCase());
+        if (SECRET_SAMPLES.some((s) => globMatches(tokens, s))) return SECRET;
+      }
+    }
+  }
+  // a name held in a collection, then read through something that is not a literal (k={'f':'.env'}; open(k['f']))
+  if (names.some((p) => SECRET_NAME.test(` ${p}`)) && /(?<!\w)(?:open|openSync|readFileSync|readFile|readTextFile|file_get_contents|readfile|fopen|read_text|(?:File|IO)\.(?:read|readlines|open))\s*\(\s*[^\s'"`)]/.test(text)) return SECRET;
+  // a script run from a string (exec, eval, Function) that names one anywhere
+  if (CODE_EXEC.test(text) && SECRET_NAME.test(text)) return SECRET;
+  return null;
+}
+// xargs handed what it reads by the stage before it: a secret's name (echo .env | xargs cat), or a listing that holds one (ls,
+// dir, a find with no name test): the listing may hold a key or a secret. A listing narrowed by a name or a path (ls src, find
+// . -name '*.ts', git ls-files, which lists tracked files) is ordinary files
+const LISTING = /^\s*(?:ls|dir|gci|get-childitem)(?![\w.-])((?:\s+-[\w-]+)*)\s*$/i;
+const FIND_ALL = /^\s*find(?![\w.-])/i;
+const FIND_NARROW = /\s-(?:i?name|i?path|i?regex|i?wholename|newer\w*|user|group|perm)(?![\w-])/;
+function xargsListedOne(command) {
+  if (!XARGS.test(command)) return null;
+  const text = dequote(command.includes('`') ? command : stripMessages(command));
+  for (const statement of text.split(/;|&&|\|\||\n/)) {
+    const stages = statement.split('|');
+    for (let i = 1; i < stages.length; i++) {
+      if (!xargsReads(stages[i])) continue;
+      const fed = stages[i - 1];
+      const echoes = /^\s*(?:echo|printf|write-output|write-host)(?![\w.-])/i.test(fed);
+      if ((echoes && SECRET_NAME.test(` ${fed.replace(/^\s*\w[\w-]*/, ' ').replace(/\\[nrt]/g, ' ')}`)) || LISTING.test(fed) || (FIND_ALL.test(fed) && !FIND_NARROW.test(fed))) return SECRET;
+    }
+  }
+  return null;
 }
 
 // The fence (#4345). A squad seat runs under bypassPermissions, so the guard's hook entry in ~/.claude/settings*.json
