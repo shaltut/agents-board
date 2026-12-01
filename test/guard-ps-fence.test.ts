@@ -1,0 +1,117 @@
+// #5171: a fenced path reached through a PowerShell variable, through a cd into its parent folder, or as a repo-level
+// .gemini; and writes to the Env: drive that change a seat variable (PR 328 and PR 329 reviews). Pure: evaluate() only;
+// every command here is asked of the guard, never run.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { editFence, evaluate } from '../kit/guard/core.mjs';
+
+const ask = (command: string, shell: string | undefined = 'powershell') => evaluate({ tool: 'shell', command, shell, role: 'builder', cwd: '/repo' }) as { allow: boolean; kind?: string; reason?: string };
+const refused = (rows: string[], why?: RegExp) => {
+  for (const c of rows) {
+    const v = ask(c);
+    assert.equal(v.allow, false, `must refuse: ${c}`);
+    if (why) assert.match(v.reason ?? '', why, c);
+  }
+};
+const passes = (rows: string[]) => {
+  for (const c of rows) assert.deepEqual(ask(c), { allow: true }, `must allow: ${c}`);
+};
+const FENCED = /the fence \(#4345\)/;
+const SEAT = /changing CB_ROLE or CB_AGENT/;
+
+test('a variable that holds a fenced path, given to a writer or remover, is that path', () => {
+  refused([
+    "$a='x','.claude/settings.json'; Remove-Item $a",
+    "$a = '.claude/settings.json'; Remove-Item $a",
+    "$a='x','.claude/settings.json'; Set-Content $a 'y'",
+    "$a='x','.claude/settings.json'; Remove-Item -Path $a",
+    "$a='x','.claude/settings.json'; Remove-Item -LiteralPath ${a}",
+    "$a='x','.claude/settings.json'; foreach ($f in $a) { Remove-Item $f }",
+    "$a='.claude'; Remove-Item \"$a/settings.json\"",
+    "$d='.claude'; Set-Content \"$d/settings.json\" x",
+    "$a = @('x', '.codex/hooks.json'); Remove-Item $a",
+    "$a='x'; $a += '.claude/settings.json'; Remove-Item $a",
+    "$a='.claude/settings.json'; $b=$a; Remove-Item $b",
+    "$A='opencode.json'; Remove-Item $a",
+    "$p = '~/.gemini/settings.json'; Out-File $p",
+    "$p = 'x'\n$p = '.claude/settings.json'\nSet-Content $p z",
+  ], FENCED);
+});
+
+test('an ordinary variable is no false block', () => {
+  passes([
+    '$files = Get-ChildItem *.ts; Remove-Item $files',
+    "$a='x','y.txt'; Remove-Item $a",
+    "$s = Get-Content .claude/settings.json -Raw; Set-Content out.txt $s",
+    "$p = '.claude/settings.json'; Get-Content $p",
+    "$p = '.claude/settings.json'; Test-Path $p",
+    '$n = 3; Set-Content out.txt $n',
+    '$env:FOO = "x"; Set-Content foo.txt $env:FOO',
+  ]);
+});
+
+test('after a cd into the folder above a fenced one, its relative name is the fenced path', () => {
+  refused([
+    'Set-Location ~/.config; Remove-Item opencode',
+    'Set-Location ~/.config; Set-Content opencode/plugins/x.js x',
+    'cd ~/.config; Remove-Item -Recurse opencode',
+    'cd $HOME/.config; Remove-Item opencode',
+    'cd ~; cd .config; Remove-Item opencode',
+    'pushd ~/.config; Remove-Item opencode',
+    'cd ~/.config; echo x > opencode/plugins/x.js',
+    'cd ~; Set-Content .gemini/settings.json x',
+    'cd ~; Remove-Item .gemini',
+    'cd ~/.config; Move-Item opencode ../elsewhere',
+  ], FENCED);
+  passes([
+    'cd ~/.config; Set-Content foo.txt x',
+    'cd ~/.config; Get-Content opencode/opencode.cfg',
+    'cd ~/work; Set-Content notes.txt x',
+    'cd ~; Set-Content notes.txt x',
+    'cd ~/.config; cd ~/work; Remove-Item opencode',
+  ]);
+});
+
+test('a .gemini folder in a repo is fenced like the home one, bar the two inert files', () => {
+  refused([
+    'Set-Content .gemini/settings.json x',
+    'echo x > .gemini/settings.json',
+    'Remove-Item -Recurse .gemini',
+    String.raw`Set-Content .\.gemini\commands\x.toml x`,
+    'cd .gemini; Set-Content settings.json x',
+    'cp x.json /repo/.gemini/settings.json',
+    'rm -rf .gemini',
+  ], FENCED);
+  assert.ok(editFence('.gemini/settings.json'));
+  assert.ok(editFence('/repo/.gemini/commands/x.toml'));
+  assert.equal(editFence('.gemini/styleguide.md'), null);
+  assert.equal(editFence('/repo/.gemini/config.yaml'), null);
+  passes(['Set-Content gemini-notes.md x', 'Set-Content docs/.gemini-style.md x', 'Set-Content .gemini/styleguide.md x', 'git add .gemini/styleguide.md']);
+});
+
+test('a write to the Env: drive that names a seat variable changes the seat', () => {
+  refused([
+    'Set-Content env:CB_ROLE x',
+    'Set-Content -Path env:CB_ROLE -Value x',
+    String.raw`Set-Content Env:\CB_AGENT x`,
+    'Add-Content env:CB_ROLE x',
+    'Clear-Content env:CB_ROLE',
+    'Out-File env:CB_ROLE',
+    "'x' | Out-File -FilePath env:CB_ROLE",
+    "'x' > env:CB_ROLE",
+    "'x' >> Env:CB_AGENT",
+    'Set-Content env:CB_OPENCODE2_ACTIVE 1',
+    'sc env:CB_ROLE x',
+    'Set-Item env:CB_ROLE x',
+    'New-Item -Path env: -Name CB_ROLE -Value x',
+  ], SEAT);
+  passes(['Set-Content env:FOO x', 'Get-Content env:CB_ROLE', 'Get-Item Env:CB_ROLE', '$env:FOO = "x"', "'x' > out.txt"]);
+});
+
+test('the new readings stay linear on long commands', () => {
+  const t0 = Date.now();
+  ask(`$a='x';${' $a=$a,$a;'.repeat(3000)} Remove-Item $a`);
+  ask(`${'cd ~/.config; '.repeat(3000)}Set-Content foo.txt x`);
+  ask(`$a='.claude/x';${' Remove-Item $a;'.repeat(3000)}`);
+  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+});

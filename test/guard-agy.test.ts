@@ -412,7 +412,7 @@ test('#4743: a linked worktree whose root sits inside .git, .agents or .gemini o
   roots.forEach((r, i) => gitIn(main, 'worktree', 'add', '-q', '-b', `denied${i}`, r));
   for (const r of roots) {
     assert.match(read({ TargetFile: join(r, 'a.ts') }, from(main)).reason ?? '', /reading outside the workspace/, r);
-    assert.match(edit({ TargetFile: join(r, 'a.ts') }, from(main)).reason ?? '', IN_GIT.test(r) ? /editing outside the workspace|git folder \(#5137\)/ : /editing outside the workspace/, r);
+    assert.match(edit({ TargetFile: join(r, 'a.ts') }, from(main)).reason ?? '', IN_GIT.test(r) ? /editing outside the workspace|git folder \(#5137\)/ : /editing outside the workspace|the fence \(#4345\)/, r); // a repo-level .gemini is the fence's too (#5171)
   }
   assert.deepEqual(edit({ TargetFile: join(wt, 'a.ts') }, from(main)), { decision: 'allow' }); // the others stay open
 });
@@ -455,6 +455,6 @@ test('#4743 pin: an 8.3 short name reads as the long one inside a worktree and f
   mkdirSync(join(wt, '.gemini'));
   const inWt = join(wt, 'GEMINI~1'), toHidden = join(base, 'GEMINI~1', 'a');
   if (process.platform !== 'win32' || !existsSync(inWt) || !existsSync(toHidden)) { t.skip('no 8.3 names here'); return; }
-  assert.match(edit({ TargetFile: join(inWt, 'x.json') }, from(main)).reason ?? '', /not allowed/);
-  assert.match(edit({ TargetFile: join(toHidden, 'a.ts') }, from(main)).reason ?? '', /editing outside the workspace/);
+  assert.match(edit({ TargetFile: join(inWt, 'x.json') }, from(main)).reason ?? '', /not allowed|the fence \(#4345\)/);
+  assert.match(edit({ TargetFile: join(toHidden, 'a.ts') }, from(main)).reason ?? '', /editing outside the workspace|the fence \(#4345\)/);
 });
