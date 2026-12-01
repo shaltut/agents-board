@@ -3896,7 +3896,10 @@ function sameLinesOnce(text) {
 }
 const PRINTF_STAGE = /^[\s({]*(?:(?:[A-Za-z_]\w*=\S*|builtin|command)\s+)*printf(?![\w-])/;
 function fedPayloads(command) {
-  const raw = blankComments(stripMessages(String(command ?? '')));
+  // (stripping only removes text, so a command with none of these marks has none after it: the strip is the costly step)
+  const typed = String(command ?? '');
+  if (!typed.includes('|') && !typed.includes('<<<') && !typed.includes('<(')) return [];
+  const raw = blankComments(stripMessages(typed));
   if (!raw.includes('|') && !raw.includes('<<<') && !raw.includes('<(')) return [];
   const segments = [...raw.matchAll(SEGMENT)];
   const fed = stdinFed(raw, segments);
