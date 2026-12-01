@@ -6919,6 +6919,177 @@ const POWERSHELL_STRING = new Set(['iex', 'invoke-expression', 'pwsh', 'powershe
 const SHELL_STRING_WORD = /^(?:-[A-Za-z]*c[A-Za-z]*|--command)$/;
 const SHELL_VALUE_OPTION = /^(?:[-+][A-Za-z]*[oO]|--rcfile|--init-file)$/;
 const MAX_REST_TAKERS = 4;
+// #5015: bash expands {a,b} before any rule reads a path (cat ~/.pi/{agent,x}/auth.json is cat ~/.pi/agent/auth.json), so
+// the command is also judged once for each spelling of each word that holds a group: that word spelled out, every other
+// word as typed. Words are cut outside quotes ({agent,"x y"} is one word). A command's own message text and the text a
+// heredoc writes to a file are data, not commands (stripMessages), so they are not spelled. Fail closed, never open: a group
+// that is a sequence ({a..c}), a word that spells more than BRACE_WORD ways, nesting deeper than BRACE_DEPTH, or more
+// text than BRACE_BUDGET to judge again reads as a glob (*) instead, which the folder rules already treat as reaching the
+// folder. Linear: one stack pass per word matches its braces; the spelling count is bounded before any is built; every
+// extra text counts against the budget; an unclosed or odd group stays as written, as bash leaves it
+const BRACE_WORD = 8, BRACE_DEPTH = 8, BRACE_BUDGET = 250000, BRACE_FORMS = 16, BRACE_WHOLE = 16000; // each extra text costs a full pass of every rule
+const BRACE_BREAK = /[\s;&|<>()]/;
+// the words of text outside quotes that hold a {, as [from, to) offsets; a word with a quoted span stays one word
+function braceWords(text) {
+  const words = [];
+  let from = -1, quote = '', held = false;
+  const end = (i) => { if (from >= 0 && held) words.push([from, i]); from = -1; held = false; };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) { if (c === quote) quote = ''; else if (c === '\\' && quote === '"') i++; continue; }
+    if (c === ' ' || c === '\n' || c === ';' || c === '&' || c === '|' || c === '(' || c === ')' || c === '<' || c === '>' || c === '\t' || c === '\r' || (c > '\x7f' && BRACE_BREAK.test(c))) { end(i); continue; }
+    if (from < 0) from = i;
+    if (c === '\\') i++;
+    else if (c === '"' || c === "'") quote = c;
+    else if (c === '{') held = true;
+  }
+  end(text.length);
+  return words;
+}
+// the groups of one word, found in one pass with quotes and escapes skipped, as nested { at, end, commas, kids };
+// null when nested deeper than BRACE_DEPTH. A group never closed is not listed: its text stays as written
+// round nine: a dollar and a brace open a parameter expansion, not a group: it takes its own closing brace (so the one of a plain
+// variable does not close the group around it) and its own commas; a group inside it is listed with the groups around it (two dollars
+// are the process id, so a brace after them is a group)
+function braceTree(w) {
+  const open = [], groups = [];
+  let quote = '', dollar = false, depth = 0;
+  for (let i = 0; i < w.length; i++) {
+    const c = w[i];
+    if (quote) { if (c === quote) quote = ''; else if (c === '\\' && quote === '"') i++; continue; }
+    const afterDollar = dollar;
+    dollar = c === '$' && !afterDollar;
+    if (c === '\\') i++;
+    else if (c === '"' || c === "'") quote = c;
+    else if (c === '{' && afterDollar) open.push({ param: true, commas: [], kids: open.at(-1)?.kids ?? groups }); // (shared, not copied up)
+    else if (c === '{') {
+      if (++depth > BRACE_DEPTH) return null;
+      open.push({ at: i, end: -1, commas: [], kids: [] });
+    } else if (c === ',' && open.length) open.at(-1).commas.push(i);
+    else if (c === '}' && open.length) {
+      const g = open.pop();
+      if (g.param) continue;
+      depth--;
+      g.end = i;
+      (open.length ? open.at(-1).kids : groups).push(g);
+    }
+  }
+  return groups;
+}
+const SEQUENCE = /^-?\w+\.\.-?\w+(?:\.\.-?\d+)?$/;
+// the ways w[from, to) spells with its groups expanded; null when there are more than limit
+function spell(w, from, to, groups, limit) {
+  let ways = [''], at = from;
+  for (const g of groups) {
+    const lit = w.slice(at, g.at);
+    at = g.end + 1;
+    let alts;
+    if (!g.commas.length) alts = SEQUENCE.test(w.slice(g.at + 1, g.end)) ? ['*'] : [w.slice(g.at, g.end + 1)];
+    else {
+      alts = [];
+      let start = g.at + 1;
+      for (const stop of [...g.commas, g.end]) {
+        const inner = spell(w, start, stop, g.kids.filter((k) => k.at >= start && k.end < stop), limit);
+        if (!inner) return null;
+        alts.push(...inner);
+        if (alts.length > limit) return null;
+        start = stop + 1;
+      }
+    }
+    if (ways.length * alts.length > limit) return null;
+    ways = ways.flatMap((x) => alts.map((y) => x + lit + y));
+  }
+  return ways.map((x) => x + w.slice(at, to));
+}
+// the word with each group that expands read as a glob
+function starred(w, groups) {
+  let out = '', at = 0;
+  for (const g of groups) {
+    if (!g.commas.length && !SEQUENCE.test(w.slice(g.at + 1, g.end))) continue;
+    out += w.slice(at, g.at) + '*';
+    at = g.end + 1;
+  }
+  return out + w.slice(at);
+}
+// #5015 round six: and whatever its first item holds when the group STARTS its word ({,git,...}, {/usr/bin/git,...}, {./git,...}: an empty,
+// path or option item still names the command that follows). A group that does not start its word (src/{a,b}, -{a,b}) keeps the glob
+// reading. Grown cost: a word that starts with an unspellable group is refused even as an argument
+// #5015 round five: a group that cannot be spelled within the caps (or past BRACE_WHOLE characters, where nothing is spelled) is
+// refused, never read as a glob, when the first item it would spell is a bare word: no /, no =, not starting with -. That is a
+// command ({git,push,origin,HEAD:main}, {cp,x,<fenced file>}, g{it,x}) or an argument that names a program, behind whatever
+// front the shell accepts (eval, timeout 60, nice -n 5, env -u X, exec -a n, case x in x) ...): no list of fronts is kept. A
+// group whose first item holds a / or = or starts with - (mkdir -p src/{a,b}/x) is a path, an assignment or an option: a glob
+// stays the safe reading. Accepted cost: a long list of bare words past the caps (echo {a0,b0} {a1,b1} x6) is refused
+const BARE_FIRST = /^[^/=\-\s*?[{][^/=\s]*$/;
+// #5015 round seven: any group of the word whose first item, quotes removed, starts with / ./ or ../ (a program given by its path)
+const PATH_START = /^(?:\.{0,2}\/|[~$`])/; // (round eight: and an expansion that gives a path: $G/git, ${G}/git, $HOME/bin/git, ~/bin/git, `which git`)
+// round nine: a word nested past BRACE_DEPTH is not read at all, so it is refused when it could start a command word (it starts with a
+// brace, a quote, an expansion, an escape, ~ or a path) or any group in it starts with a path; src/{..., -{... keep the glob reading
+const DEEP_COMMAND = /^(?:[{\x22\x27\x60$\\~]|\.{0,2}\/)|\{[\x22\x27]*(?:\.{0,2}\/|[~$\x60])/;
+function startsWithPath(w, groups) {
+  for (const g of groups) {
+    const first = firstSpelling(w, g.at + 1, g.commas[0] ?? g.end, g.kids.filter((k) => k.end < (g.commas[0] ?? g.end))).replace(/["']/g, '');
+    if (PATH_START.test(first) || startsWithPath(w, g.kids)) return true;
+  }
+  return false;
+}
+// the first spelling of w[from, to): every group read as its first item (a group with no comma is not a group: as written)
+function firstSpelling(w, from, to, groups) {
+  let out = '', at = from;
+  for (const g of groups) {
+    out += w.slice(at, g.at);
+    at = g.end + 1;
+    if (!g.commas.length) out += w.slice(g.at, g.end + 1);
+    else out += firstSpelling(w, g.at + 1, g.commas[0], g.kids.filter((k) => k.end < g.commas[0]));
+  }
+  return out + w.slice(at, to);
+}
+// round nine: a substitution holds spaces and ( ), which end a word here but not in bash ({{$(which git),},push,...}): a command that
+// has one is read a second time with each substitution standing as one expansion (innermost first, three levels)
+const SUBSTITUTION = /\$\([^()]*\)|\x60[^\x60]*\x60/g;
+// { forms: the extra texts to judge, refuse: a group in command position that cannot be spelled }
+export function bracedRead(shown) {
+  if (!shown.includes('{') || (!shown.includes(',') && !shown.includes('..'))) return { forms: [], refuse: false };
+  const text = stripMessages(shown);
+  let plain = text;
+  for (let level = 0; level < 3; level++) plain = plain.replace(SUBSTITUTION, '$_');
+  const forms = new Set(), spent = { chars: BRACE_BUDGET, count: 0 };
+  let refuse = false;
+  for (const reading of plain === text ? [text] : [text, plain]) if (braceReading(reading, forms, spent)) refuse = true;
+  return { forms: [...forms], refuse };
+}
+// one reading of the text: its extra texts go into forms, against the shared budget; true when a group in it must be refused
+function braceReading(text, forms, spent) {
+  const words = braceWords(text);
+  if (!words.length) return false;
+  const whole = text.length <= BRACE_WHOLE;
+  const stars = [];
+  let refuse = false;
+  const unspelled = (from, to, x, bare, w, groups) => { if (text[from] === '{' || BARE_FIRST.test(bare) || (groups && startsWithPath(w, groups))) refuse = true; else stars.push([from, to, x]); };
+  for (const [from, to] of words) {
+    const w = text.slice(from, to), groups = braceTree(w);
+    if (groups === null) { unspelled(from, to, w.replace(/[{},]/g, '*'), w.replace(/^\{+/, '').replace(/[,}].*$/s, '').replace(/\{/g, ''), w, null); if (!refuse && w.includes(',') && DEEP_COMMAND.test(w)) refuse = true; continue; }
+    if (!groups.length) continue;
+    const ways = whole ? spell(w, 0, w.length, groups, BRACE_WORD) : null;
+    if (!ways) { unspelled(from, to, starred(w, groups), firstSpelling(w, 0, w.length, groups), w, groups); continue; }
+    if (ways.length === 1 && ways[0] === w) continue;
+    // bash runs the spellings of a group as one command ({git,push,origin} is git push origin), and each alone as a word
+    const spelled = [ways.join(' '), ...ways];
+    if (spent.count + spelled.length > BRACE_FORMS || spelled.length * text.length > spent.chars) { unspelled(from, to, starred(w, groups), ways[0], w, groups); continue; }
+    spent.count += spelled.length;
+    spent.chars -= spelled.length * text.length;
+    for (const x of spelled) forms.add(text.slice(0, from) + x + text.slice(to));
+  }
+  // every word that could not be spelled, as a glob, in one text of the whole command
+  if (stars.length) {
+    let out = '', at = 0;
+    for (const [from, to, x] of stars) { out += text.slice(at, from) + x; at = to; }
+    forms.add(out + text.slice(at));
+  }
+  return refuse;
+}
+export const bracedForms = (shown) => bracedRead(shown).forms;
+const BRACE_REFUSED = 'a brace group that can name a command ({git,push,...}, g{it,x}, {$G/git,...}) and has too many spellings or levels to read: bash would run it as one command with every spelling as its arguments, so it is refused, not read as a glob. Write the command out, or split it';
 const MAX_SPLIT_STRINGS = 256; // more than any real command: each one is judged by every rule
 const TOO_MANY_STRINGS = `more than ${MAX_SPLIT_STRINGS} command strings with their own quoting: split the command`;
 // PR 308 final check: the words after a shell's -c string are its $0, $1 ..., and run where the string names them. A
@@ -7932,7 +8103,9 @@ export function evaluate(req) {
         const inner = [...new Set([...new Set([written, ...readOut])].flatMap((r) => innerCommands(stripMessages(r))))];
         if (inner.length > MAX_SPLIT_STRINGS) return block('input', TOO_MANY_STRINGS);
         // #4777: and each again without the comments that hold a quote. #5114: and with split command words read bare
-        for (const text of [...new Set([written, ...readOut, bareCommands(shown), ...(splicedShown === null ? [] : [bareCommands(splicedShown)]), ...inner])].flatMap(withUncommented)) {
+        const braced = bracedRead(shown); // #5015
+        if (braced.refuse && role) return block('role', BRACE_REFUSED);
+        for (const text of [...new Set([written, ...readOut, bareCommands(shown), ...(splicedShown === null ? [] : [bareCommands(splicedShown)]), ...inner, ...braced.forms])].flatMap(withUncommented)) {
           const danger = check(sparePatterns(text, shell)); // #4923
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
