@@ -37,3 +37,25 @@ test('long runs of wildcards and many globs are judged in time', () => {
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
   }
 });
+
+// PR 354 review
+test('inner quotes, a folder before the fenced name, git pathspec stars across /, and names the fence holds', () => {
+  const BS = String.fromCharCode(92);
+  const rows = ['cp evil open"code".js*', "cp evil open'code'.js*", 'cp x sub/.claude/set*', 'cp x ../.claude/set*', 'cp x /home/u/.claude/set*', `cp x C:${BS}u${BS}..${BS}.claude${BS}*`, 'cp x a/b/c/.codex/h*',
+    "git checkout -- '.pi*settings.json'", 'git checkout -- ".pi*"', 'git checkout -- .claude*', 'tee tui.js*', 'tee .agents/sk*', 'tee .opencode/too*/x.ts', 'tee .codex/AGENTS.o*', 'tee ~/.gem*/settings.json',
+    'rm -rf .claude-board/g*', 'rm .opencode/plug*', 'Set-Content -Path ../../.codex/hoo* -Value x', 'cp x .codex/hooks.js*'];
+  for (const role of ROLES) for (const c of rows) assert.equal(run(role, c).allow, false, `${role}: ${c}`);
+});
+
+test('many stars are judged in linear time, and more matches than the cap are refused, not left unjudged', () => {
+  for (const n of [20, 200, 5000, 100000]) {
+    for (const c of [`tee .git/${'*'.repeat(n)}x`, `cp x .claude/${'*a'.repeat(Math.min(n, 5000))}x`, `rm .cl${'?*'.repeat(Math.min(n, 5000))}x`]) {
+      const t = process.hrtime.bigint();
+      run('builder', c);
+      assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 3000, `${n} ${c.slice(0, 30)}`);
+    }
+  }
+  // many different globs that each match a fenced name: past the cap the command is refused
+  assert.equal(run('builder', `cat ${Array.from({ length: 80 }, (_, i) => `.claude/s*${i}`).join(' ')}`).allow, true); // (a read of non-matching globs)
+  assert.equal(run('builder', `cat ${Array.from({ length: 80 }, (_, i) => `.claude/set*${'*'.repeat(i)}`).join(' ')}`).allow, false);
+});
