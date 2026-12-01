@@ -141,6 +141,15 @@ test('a stage is a shell after wrapper options with values, unlisted wrappers an
   ]);
 });
 
+// PR 367 round four, the shared command-word walker (also used by PR 342): keywords, a command word from a variable or substitution
+test('the command word is found past shell keywords, and one from a variable or a substitution is a shell', () => {
+  refused([
+    'echo "$P" | ! bash', 'echo "$P" | time bash', 'echo "$P" | coproc bash', 'echo "$P" | { bash; }', 'echo "$P" | ( bash )', 'echo "$P" | time -p bash',
+    'echo "$P" | $SHELL', 'echo "$P" | $(which bash)', 'echo "$P" | ${SH}', 'echo "$P" | "$X" -s', 'echo "$P" | env $SH', 'echo "$P" | timeout 5 $X', 'echo "$P" | %COMSPEC% /c', 'echo "$P" | \x60which bash\x60',
+  ]);
+  passes(['echo "$P" | ! grep x', 'echo "$P" | time wc -l', 'echo "$P" | { cat; }', 'echo "$P" | ( head -1 )']);
+});
+
 test('the variable scan is linear on long runs of declare, a name bracket, and a nameref option', () => {
   const t = (c: string) => { const t0 = Date.now(); ask(c); return Date.now() - t0; };
   const rows = [(n: number) => 'declare ' + 'a '.repeat(n) + '| bash', (n: number) => 'x' + '['.repeat(n) + ' | bash', (n: number) => 'declare ' + '-A '.repeat(n) + '| bash', (n: number) => 'local ' + 'x'.repeat(n) + '[1 | bash', (n: number) => 'c=ls; ' + 'a[ '.repeat(n) + '| bash'];

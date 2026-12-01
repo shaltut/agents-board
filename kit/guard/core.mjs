@@ -3657,12 +3657,16 @@ const STAGE_CARRIERS = new Set(['docker', 'podman', 'kubectl', 'ssh', 'mosh', 'w
 // programs that only filter text and never run what they are given as a command word
 const TEXT_FILTERS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'tee', 'wc', 'head', 'tail', 'sort', 'uniq', 'cut', 'tr', 'jq', 'cat', 'less', 'more', 'sed', 'awk', 'diff', 'cmp', 'xxd', 'od', 'base64', 'column', 'fold', 'paste', 'rev', 'tac', 'nl', 'echo', 'printf', 'true', 'ls', 'find', 'stat']);
 const STAGE_CAP = 40;
-function stageIsShell(names, words) {
+// THE command-word walker (PR 367 and PR 342 both use it): the index of the command word of a segment after assignments, shell keywords
+// (if then elif else do while until ! time coproc, a bracket), wrappers and their options with values. unreadable: the command word is
+// a variable or a substitution, or more words than the cap stand before it, so what runs is not known
+const SHELL_KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', 'coproc', '{', '(', '{(']);
+function commandWord(names, words) {
   let i = 0, wrapper = '';
-  const isShell = (n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n);
   for (; i < names.length && i < STAGE_CAP; i++) {
     const w = (words[i] ?? '').replace(/^["']|["']$/g, ''), n = names[i];
     if (/^[A-Za-z_]\w*=/.test(w)) continue; // an assignment before the command
+    if (SHELL_KEYWORDS.has(w) || SHELL_KEYWORDS.has(n)) { wrapper = ''; continue; }
     if (STAGE_WRAPPERS.has(n)) { wrapper = n; continue; } // (wrappers nest: env nice timeout 5 bash)
     if (wrapper && w.startsWith('-')) { // an option of the wrapper, and its value when it takes one (glued -I{} and --opt=v are one word)
       const base = w.includes('=') ? w.slice(0, w.indexOf('=')) : w.length > 2 && !w.startsWith('--') ? w.slice(0, 2) : w;
@@ -3674,8 +3678,15 @@ function stageIsShell(names, words) {
     if (wrapper === 'xargs' && w === '{}') continue;
     break;
   }
-  if (i >= STAGE_CAP) return true; // more wrappers and options than the guard reads: a shell (fail closed)
-  const head = names[i] ?? '';
+  if (i >= STAGE_CAP) return { i, head: '', unreadable: true }; // more wrappers and options than the guard reads (fail closed)
+  const first = (words[i] ?? '').replace(/^["']/, '');
+  if (/^(?:\$|%|\x60)/.test(first)) return { i, head: '', unreadable: true }; // a command word from a variable or a substitution
+  return { i, head: names[i] ?? '', unreadable: false };
+}
+function stageIsShell(names, words) {
+  const isShell = (n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n);
+  const { i, head, unreadable } = commandWord(names, words);
+  if (unreadable) return true;
   if (isShell(head)) return true;
   if (TEXT_FILTERS.has(head)) return false;
   if (STAGE_CARRIERS.has(head)) return names.slice(i + 1).some(isShell);
