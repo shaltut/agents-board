@@ -3763,7 +3763,7 @@ export function scriptReader(cwd, fs) {
   return (p) => {
     let f, st;
     // #5208: a script on a network share can stall a read for minutes: not read, so the command is refused
-    if (/^[\/]{2}[^\/?.]/.test(String(p)) || /^[\/]{2}[^\/?.]/.test(String(cwd ?? ''))) throw new Error('a script on a network path (//host or \\host) is not read by the guard: copy it into the workspace first');
+    if (/^[\\/]{2}[^\\/?.]/.test(String(p)) || /^[\\/]{2}[^\\/?.]/.test(String(cwd ?? ''))) throw new Error('a script on a network path (//host or \\host) is not read by the guard: copy it into the workspace first');
     try {
       f = fs.resolve(cwd || '.', p);
       st = fs.statSync(f);
@@ -6284,7 +6284,7 @@ export async function runGuarded(file, raw, makeBlock, env = process.env) {
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (d) => { out += d; if (out.length > 1_000_000) fail('gave an answer too long to be one'); });
       child.stdin.on('error', () => {}); // a child that died first: its exit says so
-      child.on('error', (e) => fail(`could not start its judge (${String(e?.message ?? e).replace(/s+/g, ' ').slice(0, 120)})`));
+      child.on('error', (e) => fail(`could not start its judge (${String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)})`));
       child.on('close', (code, signal) => {
         if (code !== 0) return fail(code === null ? `judge was stopped by ${signal}` : `judge stopped with exit ${code} (out of memory or a crash)`);
         let m;
@@ -6294,7 +6294,7 @@ export async function runGuarded(file, raw, makeBlock, env = process.env) {
       });
       child.stdin.end(raw);
     } catch (e) {
-      fail(`could not start its judge (${String(e?.message ?? e).replace(/s+/g, ' ').slice(0, 120)})`);
+      fail(`could not start its judge (${String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)})`);
     }
   });
 }

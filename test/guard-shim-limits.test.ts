@@ -9,6 +9,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { scriptReader } from '../kit/guard/core.mjs';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
 const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK', 'CB_SYN', 'CB_GUARD_BOUND_MS'];
@@ -141,6 +142,16 @@ test('a script on a network path is not read, and the shim answers and exits at 
   const r = run(d, { ...s, input: { tool_name: 'Bash', tool_input: { command: 'source //192.0.2.7/s/x.sh; git push --force' } } }, {});
   assert.ok(s.blocked(answer(r)), r.stdout);
   assert.ok(r.ms < 8_000, `took ${r.ms} ms`);
+});
+
+test('scriptReader refuses a // and a backslash network path before it touches the file system', () => {
+  for (const p of ['//192.0.2.7/s/x.sh', String.raw`\\192.0.2.7\s\x.sh`, '\\192.0.2.7/s/x.sh']) {
+    let touched = 0;
+    const read = scriptReader('/repo', { resolve: (a: string, b: string) => b, statSync: () => { touched++; throw new Error('stalled'); }, readFileSync: () => { touched++; return ''; } });
+    assert.throws(() => read(p), /network path/, p);
+    assert.equal(touched, 0, p);
+  }
+  assert.equal(scriptReader('/repo', { resolve: (a: string, b: string) => b, statSync: () => { throw new Error('none'); }, readFileSync: () => '' })('x.sh'), null);
 });
 
 test('the real hook environment reaches the judge: a lower-case cb_role counts on Windows', (t) => {
