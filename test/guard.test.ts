@@ -3867,6 +3867,33 @@ test('#4921: an inline script that passes the reader\'s limits and names a secre
   for (const command of plain) assert.equal(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, command.slice(0, 80));
 });
 
+// #4838: the fold of seg/../ had a cap of 8 passes, so a write nine folders deep that climbs back with nine ../ got through
+test('#4838: any number of levels of ../ fold, in any spelling; ordinary relative paths stay allowed', () => {
+  const down = (n: number, folder = 'd') => (folder + '/').repeat(n), up = (n: number) => '../'.repeat(n);
+  const refused = [8, 9, 10, 20, 100, 1000].flatMap((n) => [
+    'echo x > ~/.claude/' + down(n) + up(n) + 'settings.json', 'cp a ~/.claude/' + down(n) + up(n) + 'settings.json', 'echo x >> ~/.claude/' + down(n) + up(n) + 'settings.json',
+    'echo x > ~/.codex/' + down(n) + up(n) + 'hooks.json', 'rm ~/.claude/' + down(n, 'a b') .replace(/ /g, '') + up(n) + 'settings.json',
+  ]);
+  // folded in more than one way: down one, up two and down again
+  refused.push('echo x > ~/.claude/' + down(9) + up(9) + 'x/../' + 'settings.json', 'echo x > ~/.claude/' + down(12) + up(6) + up(6) + 'settings.json');
+  const allowed = [
+    'echo x > notes/' + down(9) + up(9) + 'a.txt', 'echo x > a/b/../c.txt', 'cat ~/.claude/' + down(9) + up(9) + 'settings.json', 'echo x > out/' + down(1000) + up(1000) + 'a.txt', 'echo x > ~/.claude/' + down(9) + up(8) + 'notes.txt',
+    'echo x > ' + down(20) + up(20) + 'ok.txt',
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => evaluate({ tool: 'shell', command: c, role }).allow).map((c) => 'must refuse: ' + c.slice(0, 90)), ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role }).allow).map((c) => 'must allow: ' + c.slice(0, 90))], [], role);
+  }
+});
+
+test('#4838: long runs of folders and ../ are folded in linear time', () => {
+  const budget = machineBudget();
+  const kb = (t: string, n = 200000) => t.repeat(Math.ceil(n / t.length));
+  for (const [name, command] of [['down then up', 'echo x > ~/.claude/' + kb('d/', 100000) + kb('../', 100000) + 'settings.json'], ['pairs', 'echo x > ~/.claude/' + kb('a/../') + 'settings.json'], ['up only', 'echo x > ' + kb('../')],
+    ['down only', 'echo x > ~/.claude/' + kb('d/')], ['nested pairs', 'echo x > ~/.claude/' + kb('d/', 100000).replace(/d\//g, 'd/e/') + kb('../../', 100000) + 'settings.json'], ['equals starts', 'echo x > ' + kb('x=a/../')]] as const) {
+    withinBudget(name, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
 // #4921 review: a held name checked against the whole statement once per cut read took 5 s at 800 KB
 test('#4921: many reads cut at the cap, with a held name, are read in linear time', () => {
   const budget = machineBudget();

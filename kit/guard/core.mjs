@@ -3932,14 +3932,55 @@ export function foldUp(s) {
   }
   return done ? out + s.slice(done) : s;
 }
+// #4838: foldUp to its fixed point in ONE pass, with no cap on how many levels fold. foldUp takes one pass of seg/../ pairs, so
+// a/b/../../c needs two, and eight passes left nine levels standing. Here the input is read once as runs (a segment's
+// characters), separator runs and other characters, and kept on a stack: a run that is exactly .. after a separator run, and
+// below it a run that starts a segment (as foldUp reads it), takes both off and the .. with its separators; the next .. then meets
+// whatever was below. Every token is pushed and popped once, so a run of levels is linear
+const FOLD_TOKEN = /([^\\/\s"';&|)>]+)|([\\/]+)|([\s"';&|)>]+)/g;
+const firstStart = (text, from) => {
+  for (let i = Math.max(1, from); i < text.length; i++) if (BEFORE_SEG.test(text[i - 1])) return i;
+  return text.length;
+};
+export function foldAll(s) {
+  if (!s.includes('..')) return s;
+  const stack = []; // { kind: 'run' | 'sep' | 'other', text, inner } (inner: the first start inside a run, past its first character)
+  let changed = false;
+  FOLD_TOKEN.lastIndex = 0;
+  let next = FOLD_TOKEN.exec(s);
+  while (next) {
+    const tok = next;
+    next = FOLD_TOKEN.exec(s);
+    if (tok[1] !== undefined) {
+      const text = tok[1], top = stack[stack.length - 1];
+      if (text === '..' && top?.kind === 'sep' && stack.length > 1 && stack[stack.length - 2].kind === 'run') {
+        const run = stack[stack.length - 2], before = stack[stack.length - 3];
+        const prev = before ? before.text[before.text.length - 1] : undefined;
+        // where the segment starts in the run: its first character if what is before it is a start, else the first start inside it
+        const from = prev === undefined || BEFORE_SEG.test(prev) ? 0 : run.inner;
+        const left = run.text.slice(from, from + 3);
+        if (from < run.text.length && left !== '.' && left !== '..') {
+          stack.pop();
+          if (from === 0) stack.pop();
+          else { run.text = run.text.slice(0, from); run.inner = Math.min(run.inner, run.text.length); }
+          if (next && next[2] !== undefined) next = FOLD_TOKEN.exec(s); // the separators after the .. go with it
+          changed = true;
+          continue;
+        }
+      }
+      if (top?.kind === 'run') { // a run joined to what is left of one: one run again
+        const start = top.text.length;
+        top.text += text;
+        if (top.inner >= start) top.inner = firstStart(top.text, start);
+      } else stack.push({ kind: 'run', text, inner: firstStart(text, 1) });
+    } else if (tok[2] !== undefined) stack.push({ kind: 'sep', text: tok[2], inner: 0 });
+    else stack.push({ kind: 'other', text: tok[3], inner: 0 });
+  }
+  return changed ? stack.map((t) => t.text).join('') : s;
+}
 const fold = (t) => {
   let s = t.replace(/(?<=[\\/])\.{3,}(?:[\\/]+|(?=[\s"';&|)>]|$))/g, '').replace(/(?<=[\\/])(?:\.[\\/]+)+/g, '');
-  for (let i = 0; i < 8; i++) {
-    const n = foldUp(s);
-    if (n === s) break;
-    s = n;
-  }
-  return s;
+  return foldAll(s); // #4838: to the end, in one pass: nine levels of ../ fold as one does
 };
 // #4551 (review 68-m3): an NTFS stream suffix names the file or folder itself (hooks.json::$DATA is hooks.json's main
 // stream, .codex::$INDEX_ALLOCATION or .codex:$I30:$INDEX_ALLOCATION the folder), and a shell that expands $DATA to
