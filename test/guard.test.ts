@@ -1939,13 +1939,18 @@ test('guard: a concatenated PowerShell variable name drops the $HOME/ exemption 
 // keeps the 1 s budget; the VPS's slower cores (about 70 ms) get about 1.7 s. The margin is thin: with review #5's
 // unbounded open( scan put back, its case took 1.9 s on the PC against the 1 s budget (the review of #4402). So the
 // multiplier must not be raised: a slower machine gets more time only through the reference.
+// #5227: the timing rows measure the CPU time of this process, not the wall clock. evaluate() is synchronous work of one
+// thread, so its CPU time is the same on a busy machine and a quiet one up to cache effects, while the wall clock also
+// counts every wait for a core that a loaded PC (seats, review agents, a release suite) makes. A linear-time regression
+// still shows (the work itself grows), a busy machine no longer does. Milliseconds of user plus system time.
+const cpuNow = () => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; };
 function machineBudget() {
   const s = 'a line of notes\n'.repeat(37500);
   let best = Infinity, n = 0;
   for (let i = 0; i < 6; i++) {
-    const t = performance.now();
+    const t = cpuNow();
     for (let k = 0; k < 5; k++) n += s.split('\n').map((l) => l.trim()).join(' ').replace(/\s+/g, ' ').length + (s.match(/notes/g)?.length ?? 0);
-    if (i > 0) best = Math.min(best, performance.now() - t); // the first round warms up
+    if (i > 0) best = Math.min(best, cpuNow() - t); // the first round warms up
   }
   assert.ok(n > 0);
   return Math.max(1000, Math.round(best * 25));
@@ -1959,17 +1964,17 @@ function machineBudget() {
 function loadReference() {
   const s = 'a line of notes\n'.repeat(37500);
   let n = 0;
-  const from = performance.now();
+  const from = cpuNow();
   for (let k = 0; k < 30; k++) n += s.split('\n').map((l) => l.trim()).join(' ').replace(/\s+/g, ' ').length + (s.match(/notes/g)?.length ?? 0);
   assert.ok(n > 0);
-  return performance.now() - from;
+  return cpuNow() - from;
 }
 const loadBudget = (base: number, reference: number) => Math.min(2 * base, Math.max(base, Math.round(8 * reference)));
 
 // #4807: one slow run of a case on a busy machine is no regression. A case over budget runs again, twice at most, and the
 // run furthest inside its budget counts: a real slowdown is over every time. The guard keeps its last stripped text and
 // its HOME answers between calls, so a rerun gets `again` to change its text by, after a small command
-function bestRun(run: (again: number) => unknown, base: number, now = () => performance.now(), reference = loadReference) {
+function bestRun(run: (again: number) => unknown, base: number, now = cpuNow, reference = loadReference) {
   let best = { ms: Infinity, budget: base, load: 0 };
   for (let again = 0; again < 3 && best.ms >= best.budget; again++) {
     if (again > 0) evaluate({ tool: 'shell', command: 'ls', role: 'builder' });
@@ -2006,6 +2011,23 @@ test('#4807: a case over budget runs again and its best run counts; one that is 
     assert.equal(got.budget, 1000, String(durations));
     assert.deepEqual(got.seen, runs, String(durations));
   }
+});
+
+// #5227: the row measures work, not waiting: a run that only waits for a core (a sleep stands for it) is not slow, and a
+// quadratic one is. Measured the way the rows measure (bestRun on the CPU clock), with a made-up quiet load reference
+test('#5227: the timing rows count CPU time: a wait passes, quadratic work fails, linear work passes', () => {
+  const N = 20000;
+  const quadratic = () => { let x = 0; for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) x += (i ^ j) & 1; return x; };
+  const linear = () => { let x = 0; for (let i = 0; i < N; i++) x += (i ^ N) & 1; return x; };
+  const wait = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const quiet = () => 1;
+  const base = 60;
+  const waited = bestRun(() => wait(400), base, cpuNow, quiet);
+  assert.ok(waited.ms < base, `a 400 ms wait counted as ${waited.ms} ms of work`);
+  const cheap = bestRun(linear, base, cpuNow, quiet);
+  assert.ok(cheap.ms < cheap.budget, `linear work took ${cheap.ms} ms (budget ${cheap.budget})`);
+  const slow = bestRun(quadratic, base, cpuNow, quiet);
+  assert.ok(slow.ms >= slow.budget, `quadratic work took only ${slow.ms} ms (budget ${slow.budget}): the row would not bite`);
 });
 
 test('#4832: a busy machine gets more time, read from the load beside the run; a real slowdown still fails', () => {
