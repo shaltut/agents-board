@@ -45,8 +45,8 @@ test('#5266: broken candidate keeps the old relay delivering, tells the board on
         NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/pi-preflight.mjs')).href}` } });
     assert.ok(await until(() => seatLockHolder(lock) === child!.pid && existsSync(bridgeFiles(key).info)), log());
     // A unique undeclared name keeps the incident reproducible after PR 338 declares checkPushing.
-    const broken = original.replace(/    do \{[^\n]*\n      requireSeat\(\);/, '    do { missingRelayLocal5266 = false;\n      requireSeat();');
-    assert.notEqual(broken, original, 'an undeclared assignment was injected into the real check loop');
+    const broken = original.replace(/^    do \{/m, '    do { missingRelayLocal5266 = false;');
+    assert.ok(broken !== original, 'an undeclared assignment was injected into the real check loop');
     writeFileSync(entry, broken);
     assert.ok(await until(async () => {
       assert.equal(child!.exitCode, null, `the old relay must survive a rejected candidate: ${log()}`);
