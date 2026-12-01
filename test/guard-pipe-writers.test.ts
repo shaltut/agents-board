@@ -97,3 +97,51 @@ test('#5124: a long pipeline is judged in linear time', () => {
   }
   assert.deepEqual(slow, []);
 });
+
+// #5154: PowerShell writes the pipe-stage reader (#5124) left open
+test('#5154: a .NET write on the piped object, a variable carrying a fenced item, and clp, Unblock-File and Set-AuthenticodeSignature are refused; reads stay free', () => {
+  const F = '.claude/settings.json';
+  const refused = [
+    // a .NET static write given the piped object
+    `gi ${F} | % { [IO.File]::WriteAllText($_.FullName, 'x') }`, `gi ${F} | % { [System.IO.File]::WriteAllText($_.FullName, 'x') }`, `gi ${F} | ForEach-Object { [IO.File]::Delete($_.FullName) }`,
+    `gi ${F} | % { [IO.File]::AppendAllText($_.PSPath, 'x') }`, `gi ${F} | % { [IO.File]::Move($_.FullName, 'y') }`, `gi ${F} | % { [IO.File]::Open($_.FullName, 'Open', 'Write') }`,
+    // a variable that carries the item to a later writer, by assignment or -OutVariable
+    `$f = gi ${F}; $f | rm`, `$f = Get-Item ${F}; $f | Remove-Item`, `$f = gi ${F}; $f | Set-Content -Value x`, `gi ${F} -OutVariable f; $f | rm`, `gi ${F} -ov f | Out-Null; $f | rm`,
+    `$f = gi ${F}; Remove-Item $f`, `$f = gi ${F}; Remove-Item -Path $f`, `$f = gi ${F}; [IO.File]::WriteAllText($f.FullName, 'x')`, `$a = 1; $f = gi ${F}; $a = 2; $f | rm`,
+    // the cmdlets that rewrite a file's zone mark, signature or properties
+    `clp ${F} x`, `Unblock-File ${F}`, `Set-AuthenticodeSignature ${F} $cert`, `gi ${F} | Unblock-File`, `gi ${F} | clp -Name x`, `gi ${F} | Set-AuthenticodeSignature -Certificate $c`,
+  ];
+  const allowed = [
+    `gi notes.txt | % { [IO.File]::ReadAllText($_.FullName) }`, `gi ${F} | % { [IO.File]::ReadAllText($_.FullName) }`, `gi ${F} | % { [IO.File]::GetLastWriteTime($_.FullName) }`,
+    `gi notes.txt | % { [IO.File]::WriteAllText($_.FullName, 'x') }`, `gi ${F} | % { [IO.File]::WriteAllText('out.txt', 'x') }`,
+    `$f = gi notes.txt; $f | rm`, `$f = gi ${F}; $f | Get-Content`, `$f = gi ${F}; $f.FullName`, `$f = gi ${F}; $f = gi notes.txt; $f | rm`, `$f = gi ${F}; $g = 1; $g | Out-Null`,
+    `Unblock-File notes.txt`, `Get-ChildItem | % { $_.Name }`, `gi notes.txt | Unblock-File`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+test('#5154: long runs of variables, carriers and .NET calls are read in linear time', () => {
+  const F = '.claude/settings.json';
+  const cases: [string, (k: number) => string][] = [
+    ['assignments', (k) => `gi ${F}; ` + '$a = 1; '.repeat(15000 * k) + '$f | rm'], ['carrier uses', (k) => `$f = gi ${F}; ` + 'Write-Output $f; '.repeat(10000 * k)],
+    ['many carriers', (k) => Array.from({ length: 3000 * k }, (_, i) => `$v${i} = gi ${F}`).join('; ')], ['out variables', (k) => `gi ${F} ` + '-ov f '.repeat(15000 * k)],
+    ['dotnet calls', (k) => `gi ${F} | % { ` + '[IO.File]::ReadAllText($_.FullName); '.repeat(5000 * k) + '}'], ['open dotnet', (k) => `gi ${F} | % { [IO.File]::Open(` + ' + ' + "'".repeat(50000 * k)],
+  ];
+  const time = (c: string) => {
+    const from = performance.now();
+    ask(c);
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
+});
