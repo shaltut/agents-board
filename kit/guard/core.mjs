@@ -3644,18 +3644,52 @@ const PIPE_END = /(?<!\|)\|&?[\s{}]*$/;
 // a stage is a shell when its command word, after wrappers (env, sudo, timeout 5, nice -n 5, xargs -I{}, assignments) is one, or it
 // is a program that carries a command to run (docker run -i img bash, ssh host bash, kubectl exec -i pod -- bash) and a shell comes after.
 // Not when bash is only a word among its arguments (claude -p --disallowedTools Bash, node build.js --target bash)
+const STAGE_SCRIPT = /\.(?:[cm]?js|ts|py|rb|pl|php|lua|sh|ps1|r)$/i;
 const STAGE_WRAPPERS = new Set(['env', 'sudo', 'doas', 'nohup', 'time', 'command', 'exec', 'builtin', 'nice', 'ionice', 'stdbuf', 'timeout', 'gtimeout', 'xargs', 'setsid', 'chroot']);
+// the options of each wrapper that take a value as the next word (env -u HOME, timeout -s KILL 5, exec -a x, ...)
+const WRAPPER_VALUE_OPTS = {
+  env: ['-u', '-C', '-S', '--unset', '--chdir', '--split-string'], timeout: ['-s', '-k', '--signal', '--kill-after'], gtimeout: ['-s', '-k', '--signal', '--kill-after'], exec: ['-a'],
+  nice: ['-n', '--adjustment'], ionice: ['-c', '-n', '-p', '-P', '-u'], stdbuf: ['-i', '-o', '-e'], time: ['-f', '-o'],
+  sudo: ['-u', '-g', '-h', '-p', '-C', '-D', '-r', '-t', '-U', '-T', '--user', '--group', '--host', '--prompt', '--close-from', '--chdir', '--role', '--type', '--other-user', '--command-timeout'],
+  doas: ['-u', '-C'], xargs: ['-I', '-n', '-P', '-d', '-L', '-a', '-E', '-s', '-R', '-S'], setsid: [], nohup: [], command: [], builtin: [], chroot: ['--userspec', '--groups'],
+};
 const STAGE_CARRIERS = new Set(['docker', 'podman', 'kubectl', 'ssh', 'mosh', 'wsl', 'nsenter', 'busybox', 'flatpak', 'su', 'runuser', 'lxc', 'incus', 'toolbox', 'distrobox', 'sshpass', 'ctr', 'nerdctl', 'oc']);
+// programs that only filter text and never run what they are given as a command word
+const TEXT_FILTERS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'tee', 'wc', 'head', 'tail', 'sort', 'uniq', 'cut', 'tr', 'jq', 'cat', 'less', 'more', 'sed', 'awk', 'diff', 'cmp', 'xxd', 'od', 'base64', 'column', 'fold', 'paste', 'rev', 'tac', 'nl', 'echo', 'printf', 'true', 'ls', 'find', 'stat']);
+const STAGE_CAP = 40;
 function stageIsShell(names, words) {
-  let i = 0;
-  while (i < names.length && i < 40) {
-    const w = words[i] ?? '';
-    if (STAGE_WRAPPERS.has(names[i]) || /^[A-Za-z_]\w*=/.test(w) || (i > 0 && (w.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(w) || w === '{}' || /^-I/.test(w)) && STAGE_WRAPPERS.has(names[i - 1] ?? '')) || w.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(w)) i++;
-    else break;
+  let i = 0, wrapper = '';
+  const isShell = (n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n);
+  for (; i < names.length && i < STAGE_CAP; i++) {
+    const w = (words[i] ?? '').replace(/^["']|["']$/g, ''), n = names[i];
+    if (/^[A-Za-z_]\w*=/.test(w)) continue; // an assignment before the command
+    if (STAGE_WRAPPERS.has(n)) { wrapper = n; continue; } // (wrappers nest: env nice timeout 5 bash)
+    if (wrapper && w.startsWith('-')) { // an option of the wrapper, and its value when it takes one (glued -I{} and --opt=v are one word)
+      const base = w.includes('=') ? w.slice(0, w.indexOf('=')) : w.length > 2 && !w.startsWith('--') ? w.slice(0, 2) : w;
+      if ((WRAPPER_VALUE_OPTS[wrapper] ?? []).includes(base) && !w.includes('=') && w === base) i++;
+      continue;
+    }
+    if (wrapper === 'timeout' || wrapper === 'gtimeout') { if (/^\d+(?:\.\d+)?[smhd]?$/.test(w)) { wrapper = 'timeout-done'; continue; } }
+    if (wrapper === 'chroot') { wrapper = 'chroot-done'; continue; } // the new root is the first positional
+    if (wrapper === 'xargs' && w === '{}') continue;
+    break;
   }
+  if (i >= STAGE_CAP) return true; // more wrappers and options than the guard reads: a shell (fail closed)
   const head = names[i] ?? '';
-  if (PIPE_RUNNERS.has(head) || MORE_STDIN_SHELLS.has(head)) return true;
-  if (STAGE_CARRIERS.has(head)) return names.slice(i + 1).some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n));
+  if (isShell(head)) return true;
+  if (TEXT_FILTERS.has(head)) return false;
+  if (STAGE_CARRIERS.has(head)) return names.slice(i + 1).some(isShell);
+  if (head === '') return false;
+  // an unknown command word: a shell as one of its first two positional words (unshare -r bash, flock /tmp/l bash, taskset 1 bash) runs it;
+  // an option's value after a long option (--target bash) and a word after a script file (run.py sh) do not count
+  let seen = 0;
+  for (let k = i + 1; k < words.length && k < i + 1 + 24; k++) {
+    const w = words[k].replace(/^["']|["']$/g, '');
+    if (w.startsWith('--')) { if (!w.includes('=')) k++; continue; }
+    if (w.startsWith('-') && w.length > 1) continue;
+    if (isShell(names[k])) return true;
+    if (STAGE_SCRIPT.test(w) || ++seen >= 2) return false;
+  }
   return false;
 }
 function segmentRunsShell(text) {
@@ -3954,7 +3988,7 @@ function fedPayloads(command) {
   for (const [n, count] of assignedAt) if (count > (leadingAt.get(n) ?? 0)) unknownNames.add(n);
   // (fail closed) a -n declaration, any eval, a declare, typeset, local, export or readonly word with a quote or [ in its name part, and
   // an array-element assignment set a variable the reader does not see: every variable is then unknown
-  const noVars = /(?<![\w.-])(?:declare|typeset|local)[ \t]+(?:-[A-Za-z]*n|[^;&|\n]*[ \t]-[A-Za-z]*n)|(?<![\w.-])eval(?![\w-])|(?<![\w.-])(?:declare|typeset|local|export|readonly)[ \t]+(?:-[\w-]+[ \t]+)*[A-Za-z_]*["'\[]|(?<![\w$.-])[A-Za-z_]\w*\[[^\]\n]*\][ \t]*\+?=/.test(raw);
+  const noVars = /(?<![\w.-])(?:declare|typeset|local)[ \t]+(?:-[A-Za-z]*n|[^;&|\n]{0,200}[ \t]-[A-Za-z]*n)|(?<![\w.-])eval(?![\w-])|(?<![\w.-])(?:declare|typeset|local|export|readonly)[ \t]+(?:-[\w-]+[ \t]+)*[A-Za-z_]*["'\[]|(?<![\w$.-])[A-Za-z_]\w*\[[^\]\n]{0,200}\][ \t]*\+?=/.test(raw);
   // each process substitution, with the segment it is in: one handed to a shell is its input, and one in a stage that feeds a
   // shell (cat - <(echo x) | bash) changes what the shell gets in a way the guard does not follow
   const substitutions = [];

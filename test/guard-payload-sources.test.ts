@@ -127,6 +127,29 @@ test('a stage is a shell by its command word after wrappers, not by any word tha
     'echo "$P" | nohup bash', 'echo "$P" | command bash', 'echo "$P" | busybox sh', 'echo "$P" | kubectl exec -i pod -- bash', 'echo "$P" | stdbuf -o0 bash']);
 });
 
+// PR 367 round three: wrapper options with values, unlisted wrappers, the cap, text filters, and the noVars scan
+test('a stage is a shell after wrapper options with values, unlisted wrappers and past the word cap; text filters never are', () => {
+  refused([
+    'echo "$P" | env -u HOME bash', 'echo "$P" | env -C . bash', 'echo "$P" | env -i -u HOME -- bash', 'echo "$P" | timeout -s KILL 5 bash', 'echo "$P" | timeout --signal=KILL 5 bash', 'echo "$P" | exec -a x bash',
+    'echo "$P" | chroot / bash', 'echo "$P" | nice -n 5 -- bash', 'echo "$P" | sudo -u root -H bash', 'echo "$P" | stdbuf -o0 -e0 bash', 'echo "$P" | xargs -n1 -I{} bash -c {}',
+    'echo "$P" | unshare -r bash', 'echo "$P" | firejail bash', 'echo "$P" | flock /tmp/l bash', 'echo "$P" | taskset 1 bash', 'echo "$P" | numactl -N 0 bash', 'echo "$P" | gosu user bash', 'echo "$P" | chrt 10 bash',
+    'echo "$P" | watch bash', 'echo "$P" | winpty bash', 'echo "$P" | sg grp bash', `echo "$P" | ${'env '.repeat(45)}bash`, `echo "$P" | ${'nice '.repeat(50)}tr a b`,
+  ]);
+  passes([
+    'echo "$P" | claude -p --disallowedTools Bash', 'echo "$x" | node build.js --target bash', 'echo "$x" | python3 run.py sh', 'echo "$x" | grep bash', 'echo "$x" | rg -n bash', 'echo "$x" | tee bash.log', 'echo "$x" | wc -l bash',
+    'echo "$x" | head -1', 'echo "$x" | sort | uniq', 'echo "$x" | jq .', 'echo "$x" | cat', 'echo "$x" | less', 'echo "$x" | tr a b', 'echo "$x" | cut -c1-3',
+  ]);
+});
+
+test('the variable scan is linear on long runs of declare, a name bracket, and a nameref option', () => {
+  const t = (c: string) => { const t0 = Date.now(); ask(c); return Date.now() - t0; };
+  const rows = [(n: number) => 'declare ' + 'a '.repeat(n) + '| bash', (n: number) => 'x' + '['.repeat(n) + ' | bash', (n: number) => 'declare ' + '-A '.repeat(n) + '| bash', (n: number) => 'local ' + 'x'.repeat(n) + '[1 | bash', (n: number) => 'c=ls; ' + 'a[ '.repeat(n) + '| bash'];
+  for (const row of rows) {
+    const small = t(row(10000)), big = t(row(100000));
+    assert.ok(big < 4000 && big < 40 * Math.max(small, 30), `${row(2).slice(0, 24)}: ${small} ms then ${big} ms`);
+  }
+});
+
 test('the two scans grow with the text: many process substitutions, and a long chain of shells', () => {
   const t = (c: string) => { const t0 = Date.now(); ask(c); return Date.now() - t0; };
   const rows = [(n: number) => 'cat <(echo a) '.repeat(n), (n: number) => `echo a${' | bash'.repeat(n)}`, (n: number) => `echo a${' | cat'.repeat(n)} | bash`, (n: number) => `bash ${'<(echo a) '.repeat(n)}`, (n: number) => `${'echo a | tr a b; '.repeat(n)}echo a | bash`];
