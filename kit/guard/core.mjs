@@ -5996,55 +5996,60 @@ function starred(w, groups) {
   }
   return out + w.slice(at);
 }
-export function bracedForms(shown) {
-  if (!shown.includes('{') || (!shown.includes(',') && !shown.includes('..'))) return [];
+// #5015 round four: a word in command position (the first word of a command, after an assignment, env, sudo, xargs, do ...) that
+// holds a group and cannot be spelled within the caps is refused, never read as a glob: a glob would lose the command it names
+// ({git,push,origin,HEAD:main} is git push, {cp,x,<fenced file>} is a write). Past BRACE_WHOLE characters nothing is spelled:
+// one text of the whole command reads every group that is not a command as a glob
+const COMMAND_PREFIX = /^(?:env|sudo|doas|command|exec|time|nohup|xargs|builtin|do|then|else|if|while|until|!|\S*=\S*|-\S*)$/i;
+function atCommand(text, from) {
+  let i = from;
+  for (let step = 0; step < 16; step++) {
+    while (i > 0 && (text[i - 1] === ' ' || text[i - 1] === '\t')) i--;
+    if (i === 0) return true;
+    const c = text[i - 1];
+    if (c === ';' || c === '&' || c === '|' || c === '\n' || c === '(' || c === '`' || c === '{') return true;
+    let j = i;
+    while (j > 0 && !' \t\n;&|()`'.includes(text[j - 1])) j--;
+    if (!COMMAND_PREFIX.test(text.slice(j, i))) return false;
+    i = j;
+  }
+  return true; // a longer run of prefix words than any command has: fail closed
+}
+// { forms: the extra texts to judge, refuse: a group in command position that cannot be spelled }
+export function bracedRead(shown) {
+  const none = { forms: [], refuse: false };
+  if (!shown.includes('{') || (!shown.includes(',') && !shown.includes('..'))) return none;
   const text = stripMessages(shown);
   const words = braceWords(text);
-  if (!words.length) return [];
-  // a short command is spelled whole (a cd or a variable before the braced word still counts); a long one only in the
-  // segment of the braced word: its extra texts then add up to the command's own length, never a pass of every rule per word
+  if (!words.length) return none;
   const whole = text.length <= BRACE_WHOLE;
-  const breaks = [];
-  if (!whole) for (const m of text.matchAll(/[;&|\n]/g)) breaks.push(m.index);
-  const scopeOf = (at) => {
-    if (whole) return [0, text.length];
-    let lo = 0, hi = breaks.length;
-    while (lo < hi) { const mid = (lo + hi) >> 1; if (breaks[mid] < at) lo = mid + 1; else hi = mid; }
-    return [lo === 0 ? 0 : breaks[lo - 1] + 1, lo < breaks.length ? breaks[lo] : text.length];
-  };
-  const forms = new Set(), stars = new Map(); // stars: scope start -> [scope end, [[from, to, glob]...]]
-  let budget = BRACE_BUDGET, count = 0;
-  const star = (scope, from, to, x) => {
-    if (!stars.has(scope[0])) stars.set(scope[0], [scope[1], []]);
-    stars.get(scope[0])[1].push([from, to, x]);
-  };
+  const forms = new Set(), stars = [];
+  let budget = BRACE_BUDGET, count = 0, refuse = false;
+  const unspelled = (from, to, x) => { if (atCommand(text, from)) refuse = true; else stars.push([from, to, x]); };
   for (const [from, to] of words) {
-    const w = text.slice(from, to), groups = braceTree(w), scope = scopeOf(from), size = scope[1] - scope[0];
-    if (groups === null) { star(scope, from, to, w.replace(/[{},]/g, '*')); continue; }
+    const w = text.slice(from, to), groups = braceTree(w);
+    if (groups === null) { unspelled(from, to, w.replace(/[{},]/g, '*')); continue; }
     if (!groups.length) continue;
-    const ways = spell(w, 0, w.length, groups, BRACE_WORD);
-    if (!ways) { star(scope, from, to, starred(w, groups)); continue; }
+    const ways = whole ? spell(w, 0, w.length, groups, BRACE_WORD) : null;
+    if (!ways) { unspelled(from, to, starred(w, groups)); continue; }
     if (ways.length === 1 && ways[0] === w) continue;
     // bash runs the spellings of a group as one command ({git,push,origin} is git push origin), and each alone as a word
     const spelled = [ways.join(' '), ...ways];
-    if (size > BRACE_WHOLE || count + spelled.length > BRACE_FORMS || spelled.length * size > budget) { star(scope, from, to, starred(w, groups)); continue; }
+    if (count + spelled.length > BRACE_FORMS || spelled.length * text.length > budget) { unspelled(from, to, starred(w, groups)); continue; }
     count += spelled.length;
-    budget -= spelled.length * size;
-    for (const x of spelled) forms.add(text.slice(scope[0], from) + x + text.slice(to, scope[1]));
+    budget -= spelled.length * text.length;
+    for (const x of spelled) forms.add(text.slice(0, from) + x + text.slice(to));
   }
-  // every word that could not be spelled, as a glob, one text for each scope
-  // (globs in several scopes are one text of the whole command: a text for each would be as many passes as scopes)
-  if (stars.size > 1) {
+  // every word that could not be spelled, as a glob, in one text of the whole command
+  if (stars.length) {
     let out = '', at = 0;
-    for (const [, [, list]] of [...stars].sort((a, b) => a[0] - b[0])) for (const [from, to, x] of list) { out += text.slice(at, from) + x; at = to; }
+    for (const [from, to, x] of stars) { out += text.slice(at, from) + x; at = to; }
     forms.add(out + text.slice(at));
-  } else for (const [start, [end, list]] of stars) {
-    let out = '', at = start;
-    for (const [from, to, x] of list) { out += text.slice(at, from) + x; at = to; }
-    forms.add(out + text.slice(at, end));
   }
-  return [...forms];
+  return { forms: [...forms], refuse };
 }
+export const bracedForms = (shown) => bracedRead(shown).forms;
+const BRACE_REFUSED = 'a brace group that is a command word ({git,push,...}, {cp,x,...}) and has too many spellings to read: bash would run it as one command with every spelling as its arguments, so it is refused, not read as a glob. Write the command out, or split it';
 const MAX_SPLIT_STRINGS = 256; // more than any real command: each one is judged by every rule
 const TOO_MANY_STRINGS = `more than ${MAX_SPLIT_STRINGS} command strings with their own quoting: split the command`;
 // PR 308 final check: the words after a shell's -c string are its $0, $1 ..., and run where the string names them. A
@@ -6996,7 +7001,9 @@ export function evaluate(req) {
         const inner = [...new Set((shown === written ? [written] : [written, shown]).flatMap((r) => innerCommands(stripMessages(r))))];
         if (inner.length > MAX_SPLIT_STRINGS) return block('input', TOO_MANY_STRINGS);
         // #4777: and each again without the comments that hold a quote. #5114: and with split command words read bare
-        for (const text of [...new Set([written, shown, bareCommands(shown), ...inner, ...bracedForms(shown)])].flatMap(withUncommented)) {
+        const braced = bracedRead(shown); // #5015
+        if (braced.refuse && role) return block('role', BRACE_REFUSED);
+        for (const text of [...new Set([written, shown, bareCommands(shown), ...inner, ...braced.forms])].flatMap(withUncommented)) {
           const danger = check(sparePatterns(text, shell)); // #4923
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);

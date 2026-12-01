@@ -44,13 +44,33 @@ test('#5015: the extra texts stay few: 32-way words, long texts', () => {
     ['a 1.5 KB command of 32-way words', Array.from({ length: 40 }, (_, i) => `f${i}/{a,b}{c,d}{e,f}{g,h}{i,j}x`).join(' '), 17],
     ['a 60 KB command of braced words', 'echo ' + '{a,b}/x '.repeat(7500), 1],
     ['a 117 KB command of braced words', 'echo ' + '{a,b}/x '.repeat(14500), 1],
-    ['a 117 KB command of braced words in many segments', Array.from({ length: 9000 }, (_, i) => '{a,b}/x' + i).join('; '), 40],
+    ['a 117 KB command of braced words in many segments', Array.from({ length: 9000 }, (_, i) => 'cat {a,b}/x' + i).join('; '), 40],
   ] as const) {
     const forms = bracedForms(command);
     assert.ok(forms.length >= 1 && forms.length <= most, `${name}: ${forms.length} extra texts`);
     const chars = forms.reduce((n, f) => n + f.length, 0);
     assert.ok(chars <= command.length + 250000, `${name}: ${chars} characters judged again`);
   }
+});
+
+// round four: a group in command position past the caps is refused, never a glob; past 16 KB one whole-command text reads each group
+const ROLES = ['builder', 'lead', 'reviewer', 'qa', 'architect', 'investigator', 'owner'];
+const refusedBy = (command: string, role: string) => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }).allow === false;
+test('#5015: a command-position group past the caps is refused for every role', () => {
+  const pad = (n: number) => Array.from({ length: n }, (_, i) => `{a${i},b${i}}`).join(' ');
+  for (const role of ROLES) for (const command of [
+    `echo ${pad(4)}; {git,push,-q,origin,HEAD:main}`, '{git,push,a,b,c,d,e,origin,main}', `echo ${pad(5)}; {cp,x,~/.claude/settings.json}`,
+    `echo ${pad(6)}\n{git,push,origin,main}`, `echo ${pad(5)} && sudo {git,push,origin,main}`, `echo ${pad(5)}; x=1 {git,push,origin,main}`,
+    `echo ${pad(5)}; xargs {git,push,origin,main}`,
+  ]) assert.equal(refusedBy(command, role), true, `${role} must be refused: ${command.slice(0, 90)}`);
+});
+
+test('#5015: past 16 KB one whole-command text reads every group as a glob, so a group in a later segment is still judged', () => {
+  const padding = ' ' + 'x '.repeat(9000);
+  for (const command of [
+    `cd ~/.pi; cat {agent,x}/auth.json; echo${padding}`, `cd ~/.pi; cat x {agent,x}/auth.json | head; echo${padding}`,
+    `echo${padding}; cd ~/.pi; cat {agent,x}/auth.json`, `echo${padding}; cat ~/.pi/{agent,x}/auth.json`, `cd ~/.pi && cat {a*,b}/auth.json && echo${padding}`,
+  ]) assert.equal(refusedBy(command, 'builder'), true, `must be refused: ${command.slice(0, 80)}`);
 });
 
 test('#5015: text that is data, not a command, stays allowed: a message and a file a heredoc writes', () => {
