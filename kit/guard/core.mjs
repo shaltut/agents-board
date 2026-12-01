@@ -1589,7 +1589,7 @@ const RUN_VALUE = String.raw`("(?:\\.|[^"\\])*"|'[^']*'|(?:\\.|[^\s;&|)\\])*)`;
 const RUN_ANY = new RegExp(String.raw`(?<![\w.$-])["']?(${RUNS_NAMES})["']?\+?=` + RUN_VALUE, 'gi');
 const RUN_QUOTED_WHOLE = new RegExp(String.raw`(["'])(${RUNS_NAMES})\+?=((?:(?!\1)[^\\]|\\.)*)\1`, 'gi');
 const PS_RUN_SET = new RegExp(String.raw`\$\{?env:(${RUNS_NAMES})\}?[ \t]*=[ \t]*` + RUN_VALUE + String.raw`|\b(?:Set-Item|New-Item|Set-Content|si|ni|sc)[ \t]+(?:-Path[ \t]+)?env:(${RUNS_NAMES})[ \t]+(?:-Value[ \t]+)?` + RUN_VALUE, 'gi');
-const runValue = (v) => unquote(v).replace(/\\(.)/g, '$1');
+const runValue = (v) => unquote(v).replace(/\\([ \t"'])/g, '$1'); // (a backslash before a blank or quote only: a Windows path keeps its own)
 const MAX_RUN_VALUES = 64;
 // [[NAME, value]] of every such assignment in the typed text, de-duplicated
 function lastingRunValues(command) {
