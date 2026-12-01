@@ -2274,7 +2274,9 @@ const ADDED_WORDS = [
   'subst', 'new-psdrive', 'ndr', 'new-smbmapping',
   // #5087: the other cmdlets and programs that write a file
   'tee-object', 'start-transcript', 'set-item', 'set-itemproperty', 'new-itemproperty', 'remove-itemproperty', 'clear-itemproperty',
-  'set-acl', 'compress-archive', 'epcsv', 'ditto', 'scp', 'cpio'];
+  'set-acl', 'compress-archive', 'epcsv', 'ditto', 'scp', 'cpio',
+  // #5154: Clear-ItemProperty's alias, and the cmdlets that rewrite a file's zone mark or signature
+  'clp', 'unblock-file', 'set-authenticodesignature'];
 // everyday words and folder names (grep -rn x cli): Clear-Item's alias, link, mount, the aliases of Set-Item and
 // Set-ItemProperty and Remove-ItemProperty, and split
 const PLAIN_WORDS = ['cli', 'link', 'mount', 'si', 'sp', 'rp', 'split'];
@@ -2388,7 +2390,7 @@ const TAKES_OBJECT = /(?<![\w.-])(?:get-item|get-childitem)(?![\w.-])|(?<![\w.\\
 // are Set-ItemProperty's and Remove-ItemProperty's aliases. A writer that names its own path (a word of its own that is not
 // the piped object, -Path, -LiteralPath, -FilePath) does not take the path from the pipe: PIPE_OWN_PATH
 // (one run of blanks at each place: two side by side, [ \t]*\(?[ \t]*, were quadratic on 200 KB of blanks)
-const PIPE_WRITER = /(?:^|[{(;])[ \t]*(?:&[ \t]*)?(?:\([ \t]*)?(?:(?:gcm|get-command)[ \t]+)?(?:[\w.]{1,64}\\)?(remove-item|ri|rm|rmdir|rd|del|erase|set-content|sc|add-content|ac|clear-content|clc|out-file|move-item|mi|mv|move|copy-item|cpi|cp|copy|rename-item|rni|ren|set-item|set-itemproperty|sp|remove-itemproperty|rp|clear-itemproperty|clp|clear-item|set-acl|new-item|ni)(?:\.exe)?(?![\w.\\/-])/i;
+const PIPE_WRITER = /(?:^|[{(;])[ \t]*(?:&[ \t]*)?(?:\([ \t]*)?(?:(?:gcm|get-command)[ \t]+)?(?:[\w.]{1,64}\\)?(remove-item|ri|rm|rmdir|rd|del|erase|set-content|sc|add-content|ac|clear-content|clc|out-file|move-item|mi|mv|move|copy-item|cpi|cp|copy|rename-item|rni|ren|set-item|set-itemproperty|sp|remove-itemproperty|rp|clear-itemproperty|clp|clear-item|set-acl|new-item|ni|unblock-file|set-authenticodesignature)(?:\.exe)?(?![\w.\\/-])/i;
 // Options are known by their full names only (an abbreviation, -Va for -Value, or any other option is unknown), so a value is
 // never taken for a path by mistake: an unknown option makes the whole stage unknown, and an unknown stage is refused.
 const PIPE_SWITCH = /^-(?:force|recurse|confirm|whatif|nonewline|passthru|append|noclobber|usetransaction|verbose|debug)$/i;
@@ -2476,6 +2478,14 @@ function pipeOwnPath(name, rest) {
   if (kind === 'copy') return second !== undefined ? literal(second) : literal(first);
   return literal(first) && (second === undefined || literal(second));
 }
+// #5154: a .NET static call that writes, moves, copies, deletes or opens for writing, given the piped object ($_, $PSItem,
+// $input) in a stage fed by a fenced item: gi F | % { [IO.File]::WriteAllText($_.FullName, 'x') }. A call that only reads
+// (ReadAllText, Exists, GetLastWriteTime) is none. The arguments are read to 300 characters from the call, once
+const DOTNET_PIPED = /\[(?:system\.)?io\.(?:file|directory|fileinfo|directoryinfo)\][ \t]*::[ \t]*(?:write|append|delete|move|copy|replace|create|open(?!read|text)|set|encrypt|decrypt)\w*[^\n]{0,300}?\$(?:_|psitem|input)(?![\w])/i;
+// #5154: a variable that holds a fenced item ($f = gi F, gi F -OutVariable f): a later use of it names the fenced path
+const CARRIER_SET = /^[ \t]*\$(\w{1,64})[ \t]*=/;
+const CARRIER_OUT = /(?<![\w-])-(?:outvariable|ov)[ \t:]+\$?(\w{1,64})/gi;
+const MAX_CARRIERS = 16;
 // a writer stage that takes the path from the pipe: its name is where a command starts, and it names no path of its own
 const pipeWrites = (seg) => {
   const m = PIPE_WRITER.exec(seg);
@@ -4935,6 +4945,8 @@ function segmentsWrite(text, printed, parent, statements) {
   // was piped from one, and where it ended
   let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
   const pushed = [];
+  const carriers = new Set();
+  let carrierUse = null;
   const reads = plainReads(text), judge = statements ? statementJudge(fencePath) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   for (const { 0: line, index } of text.matchAll(SEGMENTS)) {
@@ -4969,7 +4981,18 @@ function segmentsWrite(text, printed, parent, statements) {
     const relative = above && (SYSTEM_RELATIVE.test(seg) || (OPENCODE_STEP.test(seg) && pathWords(seg).includes('.')));
     const joined = parent && composed(seg);
     const reaches = !!here && pathWords(seg).some(fromHere);
-    const names = relative || joined || reaches || fencePath(seg);
+    const direct = relative || joined || reaches || fencePath(seg);
+    // #5154: a name that holds a fenced item stands for it in a later segment
+    const carried = !direct && carrierUse !== null && carrierUse.test(seg);
+    const names = direct || carried;
+    if (direct && carriers.size < MAX_CARRIERS) {
+      const set = CARRIER_SET.exec(seg), out = [...seg.matchAll(CARRIER_OUT)].map((m) => m[1]);
+      for (const name of [...(set ? [set[1]] : []), ...out]) if (carriers.size < MAX_CARRIERS) carriers.add(name.toLowerCase());
+      if (carriers.size) carrierUse = new RegExp(String.raw`\$(?:${[...carriers].join('|')})(?!\w)`, 'i');
+    } else if (!direct && carriers.size) {
+      const set = CARRIER_SET.exec(seg);
+      if (set && carriers.delete(set[1].toLowerCase())) carrierUse = carriers.size ? new RegExp(String.raw`\$(?:${[...carriers].join('|')})(?!\w)`, 'i') : null;
+    }
     // (a call operator after the pipe, | & Remove-Item, leaves a blank segment between)
     // (and a block opened in a piped stage, % { $n = 1; rm $_ }, stays piped past its ; until it closes)
     const between = text.slice(end, index), stage = between.includes('|');
@@ -4977,7 +5000,7 @@ function segmentsWrite(text, printed, parent, statements) {
     afterPipe = piped;
     braces = piped ? Math.max(0, (stage ? 0 : braces) + (seg.match(/\{/g)?.length ?? 0) - (seg.match(/\}/g)?.length ?? 0)) : 0;
     guarded ||= names || inFence;
-    if (piped && pipeWrites(seg)) return FENCE;
+    if (piped && (pipeWrites(seg) || DOTNET_PIPED.test(seg))) return FENCE;
     object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
     [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;
