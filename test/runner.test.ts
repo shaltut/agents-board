@@ -14,7 +14,7 @@ import { loadConfig } from '../cli/recipes.ts';
 
 const WIN = process.platform === 'win32';
 const NAME = 'pc-test';
-// A loaded Windows taskkill takes over 10 s (#5230). Stay below slow.mjs's 60 s self-exit so a missed kill still fails.
+// Windows tree termination takes over 10 s under load (#5230). Stay below slow.mjs's 60 s self-exit so a missed kill fails.
 const STOP_WAIT_MS = 45_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code !== 'ESRCH'; } };
