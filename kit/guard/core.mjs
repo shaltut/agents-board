@@ -1857,7 +1857,7 @@ const BRIDGE_NAME = String.raw`cb-relay${NAME_REST}(?:\.bridge|(?<!${OTHER_RELAY
 // a glob that starts before either name is spelled out (cb*, cb-*, cb-r*): what stands before it must be able to start
 // cb-relay or cb-seat, so cbor* and cb-job-7* are other files (PR 203 second review)
 const SHORT_NAME = String.raw`cb(?:-(?:r(?:e(?:la?)?)?|s(?:ea?)?)?)?(?=[*?[])${NAME_REST}(?:\.json|\.bridge|(?<!${OTHER_RELAY_FILE})${ENDING_STAR})`;
-const SECRET_NAME = new RegExp(SECRET_LEAD + String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END, 'i');
+const SECRET_NAME = new RegExp(SECRET_LEAD + String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.codex[\\/]+auth\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END, 'i');
 const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'grep', 'egrep',
   'fgrep', 'rg', 'ag', 'ack', 'findstr', 'select-string', 'sls', 'awk', 'gawk', 'sed', 'cut', 'sort', 'uniq', 'paste', 'strings',
   'xxd', 'od', 'hexdump', 'base64', 'diff', 'cp', 'copy', 'copy-item', 'cpi', 'scp', 'rsync', 'curl', 'wget', 'nc', 'tar', 'zip',
@@ -2095,7 +2095,8 @@ function passwordRead(stripped, shell) {
   // the pid made plain first: a pipe inside its substitution would cut the reader from the path. Made plain both before
   // and after clean: the quoted cuts need it before, and the "" pairs clean takes out count against the pid's length
   const plain = (t) => t.replace(PROC_ENVIRONS, '/proc/0/environ');
-  const readsEnviron = (seg) => PROC_ENVIRON.test(seg) && SECRET_READER.test(seg);
+  // (#5145: perl and ruby with -n or -p read the file named after their code as a reader word does)
+  const readsEnviron = (seg) => PROC_ENVIRON.test(seg) && (SECRET_READER.test(seg) || filterFlagged(seg));
   return [plain(text).match(SEGMENTS) ?? [], ...cutsOf(plain(stripped), shell)].some((cut) => cut.some(readsEnviron) || environFromThere(cut));
 }
 // #4921: environ read by a relative name after moving into /proc or a process's folder
@@ -2122,7 +2123,7 @@ export function secretPath(path, listing = false) {
 // (called through, not built here: rawAndJoined is defined further down)
 function secretRead(raw, shell) {
   return rawAndJoined(workerKeyOne)(raw) ?? rawAndJoined(piFolderOne)(raw) ?? rawAndJoined((c) => secretReadOne(c, shell))(raw)
-    ?? rawAndJoined(claudeListedOne)(raw) ?? rawAndJoined(codeSecretOne)(raw);
+    ?? rawAndJoined(claudeListedOne)(raw) ?? rawAndJoined(codeSecretOne)(raw) ?? rawAndJoined(xargsListedOne)(raw) ?? rawAndJoined(codeNameSecretOne)(raw);
 }
 // #3222 S6, with the same message stripping; both cuts, never one instead of the other
 const namesKeys = (stage) => KEY_DIR.test(stage);
@@ -2146,9 +2147,207 @@ const FILTER_RUNNER = /(?<![\w.$-])(?:perl|ruby)[\d.]{0,12}(?:\.exe)?(?=[ \t])/;
 const FILTER_FLAG = /[ \t]-[0acFilnpswWX]{0,8}[np][0-9acFilnpsweEW]{0,8}(?![\w-])/;
 // the code an interpreter's flag takes, so that what is left holds only what the script is handed
 const INLINE_CODE = /([ \t](?:-[a-zA-Z0-9]{0,8}[ceEp]|eval)[ \t]*)(?:'[^']*'|"(?:\\.|[^"\\])*")/g;
+const filterFlagged = (seg) => { const at = FILTER_RUNNER.exec(seg); return !!at && FILTER_FLAG.test(seg.slice(at.index)); };
 function filtersSecret(seg) {
   const at = FILTER_RUNNER.exec(seg);
   return !!at && FILTER_FLAG.test(seg.slice(at.index)) && SECRET_NAME.test(seg.replace(INLINE_CODE, '$1'));
+}
+// #5145 (PR 318 review of #4921): secret reads that were still open. (1) perl and ruby with -n or -p over /proc/<pid>/environ (the
+// filter flag reads the file named after the code, as a reader word does). (2) xargs aimed at dot files: any stage before it that names
+// a secret (echo .env, printf, a glob that could match one), lists dot files (ls -a, ls -a .) or finds by a name pattern that could
+// match one (find . -name '.*'). (3) An inline script's code (the lead's round-six ruling): only the interpreter's code argument is judged
+// (python -c, node -e, perl or ruby -e, php -r, a heredoc to one), never message text (cb log, git commit -m, --body: stripMessages). Its
+// quoted pieces are read as the interpreter reads them (escapes: hex, unicode, octal of 1 to 3 digits; chr, fromCharCode with any number of
+// arguments, bytes([...]), map(chr, [...]), Buffer.from([...]), base64 literals), a name is spelled only from pieces joined by an operator in
+// order (+, ., %, .format, an f-string, implicit concatenation, a join of a list), and a secret name held ANYWHERE in the code (a list, a
+// tuple, a dict, dict(...), str(...), an argument of a function or a lambda, any distance) refuses unless it is plainly data: left of in, an
+// argument of replace, includes, count, startswith, endswith, indexOf, find or split, a write-mode open, or text inside another string. A glob
+// that can match a dot name counts as naming every secret in that folder; a directory listing with a read of a name that is no literal too.
+// (5) The Codex login, ~/.codex/auth.json, is a secret name (SECRET_NAME). Bounded pieces, a bounded number of passes, each one linear
+const CODE_START = /(?:^|[;|&(\n])[ \t]*(?:(?:env|sudo|nohup|time|exec)[ \t]+(?:-\S+[ \t]+)*)*(?:[\w.:~$\\/-]*[\\/])?(?:node|nodejs|bun|deno|python[\d.]*|py|pypy[\d.]*|ruby|perl|php[\d.]*)(?:\.exe)?(?=[ \t])/i;
+const PHP_RUNNER = /(?<![\w.$-])php[\d.]*(?:\.exe)?(?=[ \t])/i;
+const CODE_FILE_READ = /(?<!\w)(?:open|openSync|readFileSync|readFile|readTextFile|createReadStream|file_get_contents|readfile|fopen|fpassthru|SplFileObject|parse_ini_file|read_text|read_bytes|(?:File|IO)\.(?:read|readlines|binread|open|foreach)|fileinput|Bun\.file|copyfile|copy2|copy)(?!\w)/;
+const PHP_FILE_READ = /(?<![\w.>$-])(?:include|include_once|require|require_once|file|highlight_file|show_source)(?![\w])/;
+const CODE_EXEC = /(?<![\w.])(?:exec|eval|compile|execfile|Function|assert|create_function)\s*\(|\bnew\s+Function\b/;
+const CODE_LISTING = /(?<!\w)(?:readdirSync|readdir|listdir|scandir|iterdir|walk|opendir)\s*\(/;
+const CODE_READ_NONLITERAL = /(?<!\w)(?:open|openSync|readFileSync|readFile|readTextFile|file_get_contents|readfile|fopen|read_text|(?:File|IO)\.(?:read|readlines|open))\s*\(\s*[^\s\u0002)]/;
+const SECRET_SAMPLES = ['.env', '.env.local', '.env.production', '.pgpass', '.netrc', '.npmrc', '.pypirc', '.htpasswd', '.git-credentials', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'server.pem', 'private.key', 'cert.p12', '.credentials.json', '.aws/credentials', '.kube/config', '.docker/config.json', '.codex/auth.json'];
+const MAX_PIECES = 600, MAX_CODE = 200000;
+// the code with each quoted string taken out as a numbered piece (\u0002 n \u0003), its escapes decoded; a nested quote is text of its piece
+function literalise(code) {
+  const lits = [];
+  let out = '', i = 0;
+  const n = code.length;
+  while (i < n) {
+    const c = code[i];
+    if (c !== '"' && c !== "'" && c !== '`') { out += c; i++; continue; }
+    const q = code.startsWith(c.repeat(3), i) && c !== '`' ? c.repeat(3) : c;
+    const isF = /^[fF]$/.test(code[i - 1] ?? '') && !/[\w$]/.test(code[i - 2] ?? ' ');
+    let j = i + q.length, v = '';
+    while (j < n && !code.startsWith(q, j)) {
+      if (code[j] === '\\' && j + 1 < n) {
+        const rest = code.slice(j + 1, j + 12);
+        let m;
+        if ((m = /^x([\da-f]{2})/i.exec(rest)) || (m = /^u([\da-f]{4})/i.exec(rest)) || (m = /^u\{([\da-f]{1,6})\}/i.exec(rest))) {
+          const cp = parseInt(m[1], 16);
+          v += cp > 0x10ffff ? '_' : String.fromCodePoint(cp);
+          j += 1 + m[0].length;
+        } else if ((m = /^([0-7]{1,3})/.exec(rest))) { v += String.fromCharCode(parseInt(m[1], 8)); j += 1 + m[0].length; }
+        else { v += rest[0] === 'n' ? '\n' : rest[0] === 't' ? '\t' : rest[0]; j += 2; }
+      } else v += code[j++];
+      if (v.length > 2000) { j = code.indexOf(q, j); if (j < 0) j = n; break; }
+    }
+    lits.push({ v, f: isF });
+    out += `\u0002${lits.length - 1}\u0003`;
+    i = j + q.length;
+    if (lits.length > MAX_PIECES) return null;
+  }
+  return { text: out, lits };
+}
+const PH = '\u0002(\\d+)\u0003';
+const PH_LIST = `((?:${PH}\\s*,?\\s*)+)`;
+const codesOf = (list) => String.fromCharCode(...list.split(',').map((s) => Number(s.trim())).filter((x) => Number.isFinite(x) && x >= 0 && x < 0x110000).slice(0, 80));
+// the code the interpreter is handed: the shell's quoting of its -c, -e, -r or -E argument taken off (a heredoc or a bare argument is as written)
+function codeArgument(rest) {
+  const flag = /^(?:[ \t]+-[\w-]+)*?[ \t]+-(?:[a-zA-Z]*[cerE])[ \t]+(?=["'])/.exec(rest);
+  if (!flag) return rest;
+  const q = rest[flag[0].length];
+  let out = '';
+  for (let i = flag[0].length + 1; i < rest.length; i++) {
+    const c = rest[i];
+    if (c === q) break;
+    if (q === '"' && c === '\\' && i + 1 < rest.length && /["\\$`]/.test(rest[i + 1])) { out += rest[++i]; continue; }
+    out += c;
+  }
+  return out;
+}
+function codeNameSecretOne(command) {
+  const stripped = command.includes('`') ? command : stripMessages(command);
+  const start = CODE_START.exec(stripped);
+  if (!start) return null;
+  const code = codeArgument(stripped.slice(start.index + start[0].length));
+  if (code.length > MAX_CODE) return /(?:file|open|read|include|require)/i.test(code) ? SECRET : null; // too big to read, next to a file read
+  const php = PHP_RUNNER.test(stripped.slice(start.index, start.index + start[0].length + 1));
+  if (!CODE_FILE_READ.test(code) && !(php && PHP_FILE_READ.test(code))) return null;
+  const lit = literalise(code);
+  if (!lit) return SECRET; // more pieces than a name is built from, next to a file read
+  const { lits } = lit;
+  let P = lit.text;
+  const put = (v) => { lits.push({ v: v.slice(0, 200) }); return `\u0002${lits.length - 1}\u0003`; };
+  const val = (i) => lits[Number(i)].v;
+  const itemsOf = (list) => [...list.matchAll(new RegExp(PH, 'g'))].map((m) => val(m[1]));
+  // decoders: chr, fromCharCode with any number of arguments, bytes([...]), map(chr, [...]), Buffer.from([...]), base64 literals
+  P = P.replace(/\b(?:chr|unichr)\(\s*(0x[\da-f]+|\d{1,6})\s*\)/gi, (_, n) => put(codesOf(n)))
+    .replace(/(?:String\.)?fromCharCode\(\s*((?:0x[\da-f]+|\d+)(?:\s*,\s*(?:0x[\da-f]+|\d+))*)\s*\)/gi, (_, a) => put(codesOf(a)))
+    .replace(/\bmap\(\s*chr\s*,\s*[[(]\s*([\dxa-f\s,]+)[\])]\s*\)/gi, (_, a) => put(codesOf(a)))
+    .replace(/(?:bytes|bytearray|Buffer\.from|Uint8Array\.from)\(\s*\[([\dxa-f\s,]+)\]\s*(?:,[^)]*)?\)(?:\.(?:decode|toString)\([^)]*\))?/gi, (_, a) => put(codesOf(a)))
+    .replace(new RegExp(String.raw`(?:b64decode|atob|Buffer\.from)\(\s*${PH}\s*(?:,\s*${PH}\s*)?\)(?:\.(?:decode|toString)\([^)]*\))?`, 'g'), (all, a) => {
+      if (!/^[A-Za-z\d+/]{4,60}={0,2}$/.test(val(a))) return all;
+      const plain = Buffer.from(val(a), 'base64').toString('latin1');
+      return /^[\x20-\x7e]{1,60}$/.test(plain) ? put(plain) : all;
+    });
+  // names a value was given (x = '.e', a, b = '.e', 'nv', p = ['.', 'env']) stand for it where they are an operand
+  const vars = new Map();
+  for (const m of P.matchAll(new RegExp(String.raw`(?<![\w$.])([A-Za-z_$][\w$]*)\s*=\s*(?!=)(${PH}|\[[^\]\n]*\]|\([^)\n]*\))`, 'g'))) {
+    if (vars.size >= 80) break;
+    vars.set(m[1], m[2]);
+  }
+  for (const m of P.matchAll(new RegExp(String.raw`(?<![\w$.])([A-Za-z_$][\w$]*(?:\s*,\s*[A-Za-z_$][\w$]*)+)\s*=\s*(${PH}(?:\s*,\s*${PH})+)`, 'g'))) {
+    const names = m[1].split(',').map((s) => s.trim()), values = [...m[2].matchAll(new RegExp(PH, 'g'))].map((x) => x[0]);
+    names.forEach((nm, k) => { if (values[k] !== undefined && vars.size < 80) vars.set(nm, values[k]); });
+  }
+  if (vars.size) {
+    for (const [name, value] of vars) {
+      const esc = name.replace(/[$]/g, '\\$');
+      P = P.replace(new RegExp(String.raw`(?<![\w$.])${esc}(?![\w$]|\s*=(?!=)|\s*\()`, 'g'), () => value);
+    }
+    for (const l of lits) if (l.f) l.v = l.v.replace(/\{([A-Za-z_]\w*)\}/g, (all, nm) => { const x = vars.get(nm); const mm = x && new RegExp(`^${PH}$`).exec(x); return mm ? val(mm[1]) : all; });
+  }
+  // pieces joined by an operator, in order: +, ., implicit concatenation, % and .format, a join of a list; until nothing changes
+  const ops = [
+    [new RegExp(String.raw`${PH}(?:[ \t]*[+.][ \t]*|[ \t]*)${PH}`, 'g'), (_, a, b) => put(val(a) + val(b))],
+    [new RegExp(String.raw`${PH}\s*%\s*(?:\(\s*${PH_LIST}\)|${PH})`, 'g'), (_, a, list, _i, one) => { const args = list ? itemsOf(list) : [val(one)]; let k = 0; return put(val(a).replace(/%[sd]/g, () => args[k++] ?? '')); }],
+    [new RegExp(String.raw`${PH}\.format\(\s*${PH_LIST}\)`, 'g'), (_, a, list) => { const args = itemsOf(list); let k = 0; return put(val(a).replace(/\{\d*\}/g, () => args[k++] ?? '')); }],
+    [new RegExp(String.raw`${PH}\.join\(\s*[[(]\s*${PH_LIST}[\])]\s*\)`, 'g'), (_, a, list) => put(itemsOf(list).join(val(a)))],
+    [new RegExp(String.raw`[[(]\s*${PH_LIST}[\])]\.join\(\s*${PH}\s*\)`, 'g'), (_, list, _x, b) => put(itemsOf(list).join(val(b)))],
+    [new RegExp(String.raw`(?:implode|join)\(\s*${PH}\s*,\s*[[(]?\s*${PH_LIST}[\])]?\s*\)`, 'g'), (_, a, list) => put(itemsOf(list).join(val(a)))],
+    [new RegExp(String.raw`${PH}\.join\(\s*${PH}\s*\)`, 'g'), (_, a, b) => put(val(b))],
+  ];
+  for (let pass = 0; pass < 8; pass++) {
+    let changed = false;
+    for (const [re, fn] of ops) {
+      const next = P.replace(re, (...args) => fn(...args));
+      if (next !== P) { P = next; changed = true; }
+    }
+    if (!changed || lits.length > MAX_PIECES * 4) break;
+  }
+  // every piece left in the code: a secret name held anywhere refuses, unless it is plainly data
+  let seen = 0;
+  for (const m of P.matchAll(new RegExp(PH, 'g'))) {
+    if (++seen > MAX_PIECES * 2) return SECRET;
+    const v = val(m[1]);
+    if (v.length > 120 || !/^[\w.~*?[\]/\\:=-]+$/.test(v)) continue; // (a piece with a blank, a quote or a bracket is text, not a name)
+    const named = quotedSecret(`'${v.replace(/'/g, '')}'`);
+    const globBefore = P.slice(Math.max(0, m.index - 40), m.index);
+    const globbed = GLOB_CHAR.test(v) && v.length <= 80 && ((/^(?:[\w.~/-]*\/)?\.[*?[]/.test(v) && /(?:glob|iglob|rglob|fnmatch|filter|scandir|readdir|listdir|Dir)\w*\s*\(\s*$/i.test(globBefore)) || (v.replace(/[*?[\]]/g, '').length >= 2 && SECRET_SAMPLES.some((s) => globMatches(globTokens(v.toLowerCase()), s))));
+    if (!named && !globbed) continue;
+    const before = P.slice(Math.max(0, m.index - 40), m.index), after = P.slice(m.index + m[0].length, m.index + m[0].length + 40);
+    const mode = new RegExp(String.raw`^\s*,\s*${PH}`).exec(after);
+    const data = /^\s+(?:not\s+)?in\b/.test(after) || /(?:replace|includes|count|startswith|endswith|indexOf|find|contains|split)\s*\(\s*$/.test(before)
+      || (mode && /\($/.test(before) && /^[wax]b?\+?$/.test(val(mode[1])))
+      // the destination of a copy (shutil.copy('.env.example', '.env')): written, not read
+      || /(?:copy\w*|cp\w*|move|rename)\s*\(\s*(?:\u0002\d+\u0003|[\w.]+)\s*,\s*$/.test(before);
+    if (!data) return named || SECRET;
+  }
+  // a listing of the folder with a read of a name that is no literal
+  if (CODE_LISTING.test(P) && CODE_READ_NONLITERAL.test(P)) return SECRET;
+  // a script run from a string (exec, eval, Function) that names one anywhere
+  if (CODE_EXEC.test(P) && lits.some((l) => SECRET_NAME.test(` ${l.v.replace(/\\/g, '')}`))) return SECRET;
+  return null;
+}
+// xargs handed what it reads by a stage before it, aimed at dot files: a stage that names a secret (echo .env, printf '.env\0', a glob
+// that could match one: echo .e*v), lists dot files (ls -a, ls -a .) or finds by a name pattern that could match one (find . -name
+// '.*'). A listing not aimed at dot files (ls, ls src, find -type f, git ls-files) is a bulk read like grep -r, and stays allowed
+const LISTS_DOT = /^\s*(?:ls|dir|gci|get-childitem|find|fd|tree)(?![\w.-])/i;
+const DOT_FLAG = /(?:^|\s)(?:-[a-z]*[aA][a-zA-Z]*|--all|--almost-all|-force|-hidden)(?![\w-])/i;
+const FIND_NAME = /\s-(?:i?name|i?path|i?wholename|i?regex)\s+(\S+)/gi;
+const namesSecret = (word) => {
+  const w = word.replace(/["'`]/g, '').replace(/\\[0nrt]/g, '').replace(/^(?:\.\/)+/, '').toLowerCase();
+  if (!w) return false;
+  if (SECRET_NAME.test(` ${w}`)) return true;
+  if (!GLOB_CHAR.test(w)) return false;
+  const tokens = globTokens(w);
+  return SECRET_SAMPLES.some((s) => globMatches(tokens, s) || globMatches(tokens, s.replace(/^.*\//, '')));
+};
+function aimedAtDots(stage) {
+  const words = stage.trim().split(/\s+/);
+  const head = words[0]?.toLowerCase() ?? '';
+  if (/^(?:echo|printf|write-output|write-host)$/.test(head)) return words.slice(1).some(namesSecret);
+  if (!LISTS_DOT.test(stage)) return false;
+  if (/^find$/.test(head) || head === 'fd') {
+    for (const m of stage.matchAll(FIND_NAME)) if (namesSecret(m[1].replace(/^\*(?=\.)/, ''))) return true;
+    return /^fd$/.test(head) && /\s-(?:H|I|-hidden)(?![\w-])/.test(stage);
+  }
+  const operands = words.slice(1).filter((w) => !w.startsWith('-'));
+  if (operands.some(namesSecret)) return true;
+  if (!DOT_FLAG.test(stage)) return false;
+  // a dot flag: the dot files of the folder it lists, unless it names a folder that is no dot (ls -a src)
+  return operands.length === 0 || operands.some((w) => /^\.{1,2}[\\/]*$/.test(w));
+}
+// a search reader given its file operands (grep -n pat notes.md) reads those, not what is piped in
+const XARGS_SEARCH = /^\s*xargs(?:\s+-\S+(?:\s+\S+)?)*\s+(?:grep|egrep|fgrep|rg)\s+(?:-\S+\s+)*[^\s-]\S*\s+(?:-\S+\s+)*[^\s-]/i;
+function xargsListedOne(command) {
+  if (!XARGS.test(command)) return null;
+  const text = dequote(command.includes('`') ? command : stripMessages(command));
+  for (const statement of text.split(/;|&&|\|\||\n/)) {
+    const stages = statement.split('|');
+    for (let i = 1; i < stages.length; i++) {
+      if (!xargsReads(stages[i]) || XARGS_SEARCH.test(stages[i])) continue;
+      // every stage before it: a sort or a head between the listing and xargs changes nothing
+      for (let j = 0; j < i; j++) if (aimedAtDots(stages[j])) return SECRET;
+    }
+  }
+  return null;
 }
 
 // The fence (#4345). A squad seat runs under bypassPermissions, so the guard's hook entry in ~/.claude/settings*.json
