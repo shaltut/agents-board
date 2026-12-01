@@ -108,6 +108,42 @@ test('a write to the Env: drive that names a seat variable changes the seat', ()
   passes(['Set-Content env:FOO x', 'Get-Content env:CB_ROLE', 'Get-Item Env:CB_ROLE', '$env:FOO = "x"', "'x' > out.txt"]);
 });
 
+// PR 362 review: other spellings of the variable, command values, the content cmdlets on the Env: drive, and reads after a cd
+test('scoped and braced names, Set-Variable and command values that give a fenced path are that path', () => {
+  refused([
+    "$global:a='x','.claude/settings.json'; Remove-Item $global:a",
+    "$script:a='.claude/settings.json'; Remove-Item $script:a",
+    "${a}='.claude/settings.json'; Remove-Item ${a}",
+    "$a='.claude/settings.json'; Remove-Item ${a}",
+    "$env:A='.claude/settings.json'; Remove-Item $env:A",
+    "Set-Variable a '.claude/settings.json'; Remove-Item $a",
+    "Set-Variable -Name a -Value '.claude/settings.json'; Remove-Item $a",
+    "sv a ('x','.claude/settings.json'); Remove-Item $a",
+    "New-Variable a '.claude/settings.json'; Remove-Item $a",
+    '$a = gi x.txt,.claude/settings.json; Remove-Item $a',
+    '$a = Join-Path .claude settings.json; Remove-Item $a',
+    "$a = (Join-Path '.claude' 'settings.json'); Set-Content $a x",
+  ], FENCED);
+  passes(['$a = Join-Path out build; Remove-Item $a', "Set-Variable a 'x.txt'; Remove-Item $a", '$global:n = 3; Set-Content out.txt $global:n']);
+});
+
+test('the content cmdlets change a seat variable from inside the Env: drive too', () => {
+  refused(['Set-Location env:; Set-Content CB_ROLE lead', 'Set-Location env:; Add-Content CB_AGENT x', 'Set-Location env:; Clear-Content CB_ROLE', 'cd env:; Set-Item CB_ROLE x'], SEAT);
+  passes(['Set-Location env:; Set-Content FOO x', 'Set-Location env:; Get-Content CB_ROLE']);
+});
+
+test('a read, or a > in text, after a cd into a folder that only holds fenced files is no write', () => {
+  passes([
+    "cd ~/.codex/sessions; grep -n 'a => b' x.json",
+    'cd ~/.codex/sessions; echo $((a>b))',
+    'cd ~/.codex/sessions && grep -c "=>" f.jsonl',
+    'cd ../.. && git log --oneline -3 >/dev/null',
+    'cd ~/.gemini && cat settings.json',
+    'cat ~/.gemini/settings.json | head',
+    'cb note 1 "it\'s done"; cd .. && ls',
+  ]);
+});
+
 test('the new readings stay linear on long commands', () => {
   const t0 = Date.now();
   ask(`$a='x';${' $a=$a,$a;'.repeat(3000)} Remove-Item $a`);

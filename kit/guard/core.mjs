@@ -2920,7 +2920,7 @@ function assignsThrough(raw) {
 }
 // a command or call that removes or sets the variable named after it in the same segment (a word before : is a drive:
 // Get-Item Env:CB_ROLE reads)
-const SEAT_VAR_REMOVER = /(?<![\w.$:\\/-])(?:unset|unsetenv|putenv|setenv|setx|delete|del|env|set|reg(?:\.exe)?|(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|ri|rm|rd|rmdir|erase|cli|si|ni|rni|ren|mi|mv)(?![\w:-])|\.(?:pop|remove)\b|SetEnvironmentVariable|(?<![\w.$:\\/-])(?:export|declare|typeset|local|readonly)[ \t]+(?:[-+]\w+[ \t]+)*?(?:\+\w*x|-\w*n)(?!\w)/i;
+const SEAT_VAR_REMOVER = /(?<![\w.$:\\/-])(?:unset|unsetenv|putenv|setenv|setx|delete|del|env|set|reg(?:\.exe)?|(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|(?:set|add|clear)-content|sc|ac|clc|out-file|ri|rm|rd|rmdir|erase|cli|si|ni|rni|ren|mi|mv)(?![\w:-])|\.(?:pop|remove)\b|SetEnvironmentVariable|(?<![\w.$:\\/-])(?:export|declare|typeset|local|readonly)[ \t]+(?:[-+]\w+[ \t]+)*?(?:\+\w*x|-\w*n)(?!\w)/i;
 const HIDDEN_NAME = /[$`*?[{(%"']/;
 const UNSET = /(?<![\w.$:\\/-])(?:unset|unsetenv)(?![\w-])/i;
 // #5171: the content cmdlets write a variable through the drive as well (Set-Content env:CB_ROLE x), and so does a redirect to it
@@ -4539,32 +4539,51 @@ const heldViews = (text, substitutions = false) => {
 // value that runs something (Get-Content f, gi x,y, & cmd) holds what the command printed, not a name, and so a read
 // kept in a variable and written elsewhere stays free. Linear: one pass; a value is cut at 300 characters and the text may
 // grow by a fixed multiple only. null when nothing was written out.
-const PS_VARS = /foreach[ \t]*\([ \t]*\$(\w{1,40})[ \t]+in[ \t]+([^)\n]{0,300})\)|\$(\w{1,40})[ \t]*(\+?)=(?!=)[ \t]*((?:"[^"\n]{0,300}"|'[^'\n]{0,300}'|[^;\n|&"']){0,300})|\$\{(\w{1,40})\}|\$(\w{1,40})(?![\w:])/gi;
-const PS_USE = /\$\{(\w{1,40})\}|\$(\w{1,40})(?![\w:])/gi;
+const PS_NAME = String.raw`(?:(?:global|script|local|private|env):)?\w{1,40}`;
+// $a = v, $a += v, ${a} = v, $global:a = v, $env:A = v; Set-Variable / sv / New-Variable / nv [-Name] a [-Value] v; foreach ($f in list)
+const PS_ASSIGNED = String.raw`(?:"[^"\n]{0,300}"|'[^'\n]{0,300}'|[^;\n|&"']){0,300}`;
+const PS_VARS = new RegExp(String.raw`foreach[ \t]*\([ \t]*\$(?<fe>${PS_NAME})[ \t]+in[ \t]+(?<fl>[^)\n]{0,300})\)|(?<![\w-])(?:set-variable|sv|new-variable|nv)[ \t]+(?:-name[ \t]+)?\$?(?<sn>${PS_NAME})[ \t]+(?:-value[ \t]+)?(?<sv>${PS_ASSIGNED})|\$(?:\{(?<bn>${PS_NAME})\}|(?<an>${PS_NAME}))[ \t]*(?<plus>\+?)=(?!=)[ \t]*(?<av>${PS_ASSIGNED})|\$\{(?<bu>${PS_NAME})\}|\$(?<au>${PS_NAME})(?![\w:])`, 'gi');
+const PS_USE = new RegExp(String.raw`\$\{(${PS_NAME})\}|\$(${PS_NAME})(?![\w:])`, 'gi');
+// the commands whose value is a path or a list of them: kept as written (Get-Item .claude\x, gci .claude), a Join-Path put together
+const PATH_VALUE = /^[ \t(]*(?:get-item|gi|get-childitem|gci|ls|dir|resolve-path|rvpa|convert-path|cvpa)(?![\w-])/i;
+const JOIN_VALUE = /^[ \t(]*join-path[ \t]+(?:-path[ \t]+)?("[^"]*"|'[^']*'|[^\s)"']+)[ \t]+(?:-childpath[ \t]+)?("[^"]*"|'[^']*'|[^\s)"']+)/i;
 const PS_RUNS = /^[ \t]*(?:&|\.[ \t]|\$\(|\(?[ \t]*[A-Za-z][\w.]*-[A-Za-z]|\(?[ \t]*[A-Za-z][\w.]*[ \t]+[^\s,=])/;
+const psKey = (n) => n.toLowerCase().replace(/^(?:global|script|local|private):/, '');
 function expandVars(text) {
-  if (!text.includes('$')) return null;
+  if (!text.includes('$') && !/(?:set|new)-variable|\bsv\b|\bnv\b/i.test(text)) return null;
   const vars = new Map();
   const room = 8 * text.length + 4096;
   let grown = 0;
-  const uses = (s) => s.replace(PS_USE, (all, a, b) => {
-    const v = vars.get((a ?? b).toLowerCase());
+  const uses = (t) => t.replace(PS_USE, (all, a, b) => {
+    const v = vars.get(psKey(a ?? b));
     if (v === undefined || grown + v.length > room) return all;
     grown += v.length;
     return v;
   });
+  // what a value stands for: a list of names as written; a path command's words, or its Join-Path put together; null: a
+  // value that runs something else holds what that printed (Get-Content f, & cmd), which is no name
+  const valueOf = (raw) => {
+    const v = uses(raw).slice(0, 300);
+    const join = JOIN_VALUE.exec(v);
+    if (join) return (join[1] + '/' + join[2]).replace(/["']/g, '');
+    if (PATH_VALUE.test(v)) return v;
+    return PS_RUNS.test(v) ? null : v;
+  };
   let out = '', done = 0, changed = false;
   for (const m of text.matchAll(PS_VARS)) {
+    const g = m.groups;
     out += text.slice(done, m.index);
     done = m.index;
-    if (m[1] !== undefined) { // foreach ($f in <list>)
-      vars.set(m[1].toLowerCase(), uses(m[2]).slice(0, 300));
-    } else if (m[3] !== undefined) { // $a = <value>, $a += <value>
-      const name = m[3].toLowerCase(), value = m[5] ?? '';
-      if (PS_RUNS.test(value)) vars.delete(name);
-      else vars.set(name, (m[4] ? `${vars.get(name) ?? ''},` : '') + uses(value).slice(0, 300));
-    } else {
-      const v = vars.get((m[6] ?? m[7]).toLowerCase());
+    const set = (name, value, add) => {
+      const key = psKey(name), v = valueOf(value);
+      if (v === null) vars.delete(key);
+      else vars.set(key, (add ? `${vars.get(key) ?? ''},` : '') + v);
+    };
+    if (g.fe !== undefined) vars.set(psKey(g.fe), uses(g.fl).slice(0, 300)); // foreach ($f in <list>)
+    else if (g.sn !== undefined) set(g.sn, g.sv ?? '', false);
+    else if (g.an !== undefined || g.bn !== undefined) set(g.an ?? g.bn, g.av ?? '', g.plus === '+');
+    else {
+      const v = vars.get(psKey(g.bu ?? g.au));
       if (v !== undefined && grown + v.length <= room) {
         grown += v.length;
         out += v;
@@ -4633,12 +4652,15 @@ function fenceWriteOne(command, statements = false) {
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   const printed = lonePrint(command);
-  return views.some((view) => segmentsWrite(view, printed, parent, statements)) ? FENCE : null;
+  // relOnly (#5171): nothing in the text names a fence path, so only a relative name after a cd can reach one; the walk then
+  // judges no cd's folder as fence (a read, or a > in a => or $((a>b)), after cd ~/.codex/sessions stays free)
+  const relOnly = !named && !parent;
+  return views.some((view) => segmentsWrite(view, printed, parent, statements, relOnly)) ? FENCE : null;
 }
 // a cd anywhere in the text (its folder is followed, so a relative fenced name after it is seen)
 const MOVES_ANYWHERE = /(?:^|[;&|\n({])[ \t]*(?:cd|chdir|pushd|sl|set-location|push-location)(?![\w-])/i;
 // does a segment of this reading write a fence path? parent: the command names a parent of the machine-wide folder
-function segmentsWrite(text, printed, parent, statements) {
+function segmentsWrite(text, printed, parent, statements, relOnly = false) {
   // here: the folder the shell stands in, followed only when the command names a parent of the machine-wide folder
   let inFence = false, above = false, here = null, left = null, held = null;
   // a segment named a guarded path; a file object of one was taken (TAKES_OBJECT); the last segment judged named one or
@@ -4669,7 +4691,7 @@ function segmentsWrite(text, printed, parent, statements) {
       // ProgramData or another parent itself is kept before a folder under one
       if (to && (DATA_ITSELF.test(to) || PARENT_ITSELF.test(to) || (!held && SYSTEM_ABOVE.test(` ${to}`)))) held = to;
       [left, here] = [here, to];
-      inFence = fenceDir(seg) || (above && SYSTEM_RELATIVE.test(` ${cdArgument(seg)}`)) || (!!here && SYSTEM_FENCE.test(` ${here}`));
+      inFence = !relOnly && (fenceDir(seg) || (above && SYSTEM_RELATIVE.test(` ${cdArgument(seg)}`)) || (!!here && SYSTEM_FENCE.test(` ${here}`)));
       above = !inFence && endsAboveSystem(seg);
       continue;
     }
@@ -5821,9 +5843,9 @@ export function stdinSession(command, shell) {
 const PS_FILTER_HEAD = /^\s*(?:where-object|foreach-object|\?|%)(?:\s+-(?:filterscript|process))?\s*$/i;
 const PS_MEMBER = String.raw`\$(?:_|PSItem)(?:\.[a-z_]\w*)*`;
 const PS_VALUE = String.raw`(?:${PS_MEMBER}|'[^']*'|"[^"$\x60\\]*"|-?\d+(?:\.\d+)?(?:[kmgtp]b)?|\$(?:true|false|null))`;
-const PS_COMPARED = String.raw`(?:[ \t]+-(?:eq|ne|like|notlike|match|notmatch|gt|lt|ge|le|contains|in)[ \t]+${PS_VALUE})?`;
+const PS_COMPARED = String.raw`(?:[ \t]+-(?:eq|ne|like|notlike|match|notmatch|gt|lt|ge|le|contains|in)[ \t]+${PS_ASSIGNED})?`;
 // the item that leads needs a property: where a shell fills in $_ before PowerShell reads it, a bare one is a program
-const PS_BODY = String.raw`[ \t]*(?=\$(?:_|PSItem)\.)${PS_MEMBER}${PS_COMPARED}(?:[ \t]+-(?:and|or)(?:[ \t]+-not)?[ \t]+${PS_VALUE}${PS_COMPARED})*[ \t]*`;
+const PS_BODY = String.raw`[ \t]*(?=\$(?:_|PSItem)\.)${PS_MEMBER}${PS_COMPARED}(?:[ \t]+-(?:and|or)(?:[ \t]+-not)?[ \t]+${PS_ASSIGNED}${PS_COMPARED})*[ \t]*`;
 const PS_FILTER_EXPR = new RegExp(`^${PS_BODY}$`, 'i');
 // plain characters (no # < > $ @ & ( ) { } or backtick), strings with nothing to fill in or escape, and filter blocks. Each
 // string or block starts with a character that is not plain, so the repeat reads the text one way only: linear
