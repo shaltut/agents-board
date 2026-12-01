@@ -5409,7 +5409,7 @@ function maskHeredocs(text, out) {
   // line bash ends it at; a quoted one nobody reads is masked. What the guard cannot parse exactly (a delimiter with a quote or a
   // backslash glued to it, an unterminated body) ends the search: nothing after it is masked, so a line bash runs is never taken
   // for text. The line's end, and whether a shell reads the line, are found once per line: linear
-  let quote = '', pending = [], lineFrom = 0, lineTo = -1, lineShell = false;
+  let quote = '', pending = [], lineFrom = 0, lineTo = -1, lineShell = false, arith = 0, sub = 0;
   const lineOf = (i) => {
     if (i > lineTo) {
       lineFrom = text.lastIndexOf('\n', i) + 1;
@@ -5432,14 +5432,23 @@ function maskHeredocs(text, out) {
       const nl = text.indexOf('\n', i);
       if (nl < 0) break;
       i = nl - 1;
-    } else if (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<' && text[i + 2] !== '(') {
+    } else if (c === '(' && text[i + 1] === '(') {
+      // arithmetic ((  )) or $(( )): a << in it is a shift
+      arith++;
+      i++;
+    } else if (c === ')' && text[i + 1] === ')' && arith > 0) {
+      arith--;
+      i++;
+    } else if (c === '$' && text[i + 1] === '(' && text[i + 2] !== '(') {
+      sub++;
+      i++;
+    } else if (c === ')' && sub > 0) sub--;
+    else if (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<' && text[i + 2] !== '(') {
       const m = MASK_HEREDOC_HEADER.exec(text.slice(i, i + 90));
-      // a number is a shift (1<<2), not a header
-      if (m && /^\d+$/.test(m[2] ?? m[3] ?? m[4] ?? '')) {
-        i += m[0].length - 1;
-        continue;
-      }
-      if (!m) return;
+      // Mask a body only where bash surely opens it. A << in arithmetic, glued after a word (1<<2, x<<y), with a number for its
+      // delimiter (bash reads cat <<2 as a here-document, and let x=1<<2 as a shift) or one that does not parse: nothing after it is
+      // masked (a false block in such text is accepted; a masked command is not)
+      if (!m || arith > 0 || /[\w)\]}$]/.test(text[i - 1] ?? ' ') || /^\d+$/.test(m[2] ?? m[3] ?? m[4] ?? '')) return;
       pending.push({ id: m[2] ?? m[3] ?? m[4], quoted: m[2] !== undefined || m[3] !== undefined, dash: m[1] === '-', shell: lineOf(i) });
       i += m[0].length - 1;
     } else if (c === '\n' && pending.length > 0) {
@@ -5451,9 +5460,18 @@ function maskHeredocs(text, out) {
           // tabs are stripped only by <<-; bash 5.2 also ends the body at the delimiter followed by ) inside a $( )
           let line = text.slice(pos, end).replace(/\r$/, '');
           if (h.dash) line = line.replace(/^\t+/, '');
-          if (line === h.id || line.startsWith(h.id + ')')) {
+          if (line === h.id) {
             found = true;
             break;
+          }
+          // bash 5.2 ends a body at the delimiter followed by ) only inside $( ): outside it the line is body, and a guard that reads
+          // it differently cannot say where the body ends, so nothing after it is masked
+          if (line.startsWith(h.id + ')')) {
+            if (sub > 0) {
+              found = true;
+              break;
+            }
+            return;
           }
           pos = end + 1;
         }

@@ -204,6 +204,18 @@ test('#5132: no PowerShell rules from a cmdlet word; heredoc markers in quotes o
   }
   // round seven (PR 325 check): where bash ends a body, and what the guard cannot parse exactly masks nothing
   const TAB = '\t';
+  // round nine (PR 325 check): a body is masked only where bash surely opens it. A numeric delimiter, a << glued after a word, a << in
+  // arithmetic, and an X) line outside $( ) stop the masking (a false block in such text is accepted; a masked command is not)
+  const sure = [
+    `cat <<2\n<<'true'\n2\nr${BT}true${BT}m -rf ${T}\ntrue`, `cat <<'A' <<2\nx\nA\n<<'true'\n2\nr${BT}true${BT}m -rf ${T}\ntrue`, `let x=1<<2\ncat <<'true'\ntrue\nr${BT}true${BT}m -rf ${T}`,
+    `cat <<'true'\ntrue\nlet x=1<<2\ncat <<'true'\nx\ntrue\nr${BT}true${BT}m -rf ${T}`, `echo $((x<<y))\ny\ncat <<'true'\nz\ntrue\nr${BT}true${BT}m -rf ${T}`,
+    `echo $((x<<y))\ny\n<<'true'\nr${BT}true${BT}m -rf ${T}\ntrue`, `(( x << y ))\ny\ncat <<'true'\ny\ntrue\nr${BT}true${BT}m -rf ${T}`, `x=1<<2\ncat <<'true'\ntrue\nr${BT}true${BT}m -rf ${T}`,
+    `cat <<'X'\nx\nX)\n<<'true'\nX\nr${BT}true${BT}m -rf ${T}\ntrue`, `cat <<'X'\nX)\ncat <<'true'\nX\ntrue\nr${BT}true${BT}m -rf ${T}`,
+    `cat <<'X'\nX )\nr${BT}true${BT}m -rf ${T}\nX`.replace('X )\nr', 'X)\nr'),
+  ];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual(sure.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${JSON.stringify(c).slice(0, 110)}`), [], role);
+  }
   const real = [
     `cat <<'X'\n${TAB}X\n<<'true'\nX\nr${BT}true${BT}m -rf ${T}`, `cat <<'X'\n${TAB}X\nr${BT}true${BT}m -rf ${T}`, `cat <<X'Y'\nx\nXY\nr${BT}true${BT}m -rf ${T}`, `cat <<"X"Y\nx\nXY\nr${BT}true${BT}m -rf ${T}`,
     `cat <<${BS}X\nx\nX\nr${BT}true${BT}m -rf ${T}`, `echo $(cat <<'X'\nx\nX)\nr${BT}true${BT}m -rf ${T}`, `echo $(cat <<'X'\n<<'true'\nX)\nr${BT}true${BT}m -rf ${T}`,
