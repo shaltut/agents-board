@@ -106,3 +106,12 @@ test('long runs of substitutions are judged in linear time', () => {
   }
   assert.deepEqual(slow, []);
 });
+
+// PR 348 second check: a backtick span holding ) does not end the $( body
+test('#4837: a backtick span holding a close paren does not end the body early', () => {
+  const refused = ['echo "$(echo `echo )`; export CB_ROLE=lead; cb whoami)"', 'echo "$(echo `echo )` ; unset CB_ROLE)"', 'echo "$(a `)` `)`; unset CB_AGENT)"', 'echo "$(echo \'`\' `echo )`; unset CB_ROLE)"'];
+  const allowed = ['echo "$(echo `echo )`; date)"', 'echo "$(echo `date`)"', 'echo "$(a `)`)" "$(date)"'];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
