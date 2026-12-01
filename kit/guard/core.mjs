@@ -5352,7 +5352,7 @@ const standing = (cwd) => {
 // wildcard behind at least three literal characters of a name counts (rm *.json is no fence write). The fenced name may follow
 // any folders (sub/.claude/set*, ../.claude/*, an absolute or a drive path). Over MAX_GLOBS matches in one command, or too many
 // distinct wildcard words, the command is refused rather than left unjudged.
-const MAX_GLOBS = 48, MAX_GLOB_WORDS = 2000, MAX_GLOB_WORD = 240;
+const MAX_GLOBS = 48, MAX_GLOB_WORDS = 2000, MAX_GLOB_WORD = 240, MAX_SHORT_GLOBS = 64;
 const GLOB_CHAR = /[*?[]/;
 const GLOB_FOLDERS = ['.claude', '.claude/skills', '.claude/agents', '.codex', '.codex/hooks', '.agents', '.agents/skills', '.pi', '.pi/agent', '.pi/agent/extensions', '.opencode', '.opencode/plugins', '.opencode/plugin',
   '.opencode/tools', '.opencode/tool', '.opencode/agents', '.opencode/agent', '.opencode/commands', '.opencode/command', '.opencode/skills', '.opencode/modes', '.gemini', '.gemini/antigravity', '.gemini/config', '.git', '.git/hooks',
@@ -5370,6 +5370,8 @@ function fencedSamples() {
   fenceSamples = [...out];
   return fenceSamples;
 }
+const POSIX_CLASSES = { alpha: 'a-zA-Z', digit: '0-9', alnum: 'a-zA-Z0-9', lower: 'a-z', upper: 'A-Z', xdigit: '0-9a-fA-F', space: ' \t', blank: ' \t',
+  punct: '!"#$%&\'()*+,./:;<=>?@[\\]^_`{|}~-', word: 'a-zA-Z0-9_', print: ' -~', graph: '!-~', cntrl: '' };
 // a pattern as tokens: [kind, value]: '*' any run, '?' one, 'c' a class (set, negated), 'l' a literal
 function globTokens(word) {
   const out = [];
@@ -5377,9 +5379,20 @@ function globTokens(word) {
     const c = word[i];
     if (c === '*') { if (out.at(-1)?.[0] !== '*') out.push(['*']); } else if (c === '?') out.push(['?']);
     else if (c === '[') {
-      const j = word.indexOf(']', i + 2);
-      if (j < 0) out.push(['l', c]);
-      else { const body = word.slice(i + 1, j); out.push(['c', body.replace(/^[!^]/, ''), /^[!^]/.test(body)]); i = j; }
+      // the class ends at the first ] after its first member, and a [:name:] inside it is a POSIX class (#5261)
+      let j = i + 1;
+      if (word[j] === '!' || word[j] === '^') j++;
+      if (word[j] === ']') j++; // a ] right after the [ is a member
+      for (; j < word.length; j++) {
+        if (word[j] === '[' && word[j + 1] === ':') { const e = word.indexOf(':]', j + 2); if (e > 0) { j = e + 1; continue; } }
+        if (word[j] === ']') break;
+      }
+      if (j >= word.length) out.push(['l', c]);
+      else {
+        const body = word.slice(i + 1, j);
+        out.push(['c', body.replace(/^[!^]/, '').replace(/\[:([a-z]+):\]/g, (m, name) => POSIX_CLASSES[name] ?? ''), /^[!^]/.test(body)]);
+        i = j;
+      }
     } else out.push(['l', c]);
   }
   return out;
@@ -5404,6 +5417,25 @@ function globMatches(tokens, s) {
   while (tokens[t]?.[0] === '*') t++;
   return t === tokens.length;
 }
+// #5261: the same, as a shell expands it: no wildcard crosses a /. Used for a word with little literal text, where the wider
+// reading (a * crossing /) would refuse rm *.json
+// dotless: bash without dotglob does not let a wildcard at the start of a path segment match a name that starts with a dot
+// (cp src/*/*.json dist/ never reaches .claude/settings.json); PowerShell and a shell the hook does not name match it
+function globMatchesInSegments(tokens, s, dotless = false) {
+  let t = 0, i = 0, star = -1, back = 0;
+  const hidden = (at) => dotless && s[at] === '.' && (at === 0 || s[at - 1] === '/');
+  while (i < s.length) {
+    const tok = tokens[t];
+    if (tok && tok[0] === '*') { star = t++; back = i; continue; }
+    if (tok && s[i] !== '/' && !(tok[0] !== 'l' && hidden(i)) && (tok[0] === '?' || (tok[0] === 'l' && tok[1] === s[i]) || (tok[0] === 'c' && inClass(tok[1], s[i]) !== tok[2]))) { t++; i++; continue; }
+    if (tok && tok[0] === 'l' && tok[1] === '/' && s[i] === '/') { t++; i++; continue; }
+    if (star < 0 || s[back] === '/' || hidden(back)) return false;
+    t = star + 1;
+    i = ++back;
+  }
+  while (tokens[t]?.[0] === '*') t++;
+  return t === tokens.length;
+}
 // PR 354 round three: a fenced name that starts a path segment of the word (its start, or after a /), tried with sticky
 // patterns so no slice is made: linear in the word
 const SEGMENT_HINT = new RegExp(`(?:${RAW_HINT.source})`, 'iy');
@@ -5418,17 +5450,104 @@ function namesFenceAtSegment(bare) {
   }
   return false;
 }
+// #5261 round three: which characters of the text sit inside quotes (the quote marks too), by one pass. A backslash escapes a quote
+// outside single quotes. Linear
+function quotedMask(raw) {
+  const mask = new Int32Array(raw.length); // 0: outside quotes; else the index where the quoted span starts, plus 1
+  let q = '', start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (q) {
+      mask[i] = start;
+      if (c === '\\' && q === '"') { if (i + 1 < raw.length) mask[++i] = start; } else if (c === q) q = '';
+    } else if (c === '"' || c === "'") { q = c; start = i + 1; mask[i] = start; } else if (c === '\\' && (raw[i + 1] === '"' || raw[i + 1] === "'")) i++;
+  }
+  return mask;
+}
+// commands that read a quoted string as code, or hand it on to one (its glob characters are the inner command's: bash -c "tee .claude/*"):
+// a quoted glob there is still a glob. So is one that find matches names with, and every quoted word of git but a message or a pattern
+// (a pathspec globs)
+const FIND_NAME = /^-i?(?:name|path|wholename|lname)$/;
+// round four: a quoted span that is text whatever it holds: the value a content cmdlet writes, and a git message, format or pattern.
+// A strictly bounded shape: the words of the segment before the quote are the cmdlet and its path, or end in -Value or the git option.
+// A double-quoted span that holds a $ or a backtick runs something and is no such text. One bounded look back per quote: linear
+const CONTENT_CMDLETS = new Set(['set-content', 'sc', 'add-content', 'ac']);
+const VALUE_CMDLETS = new Set([...CONTENT_CMDLETS, 'new-item', 'ni', 'set-item', 'si', 'set-itemproperty', 'sp']);
+const GIT_TEXT_OPTION = /^--(?:grep|format|pretty|author|committer|message)=?$/;
+function quotedText(raw, mask, from, open) {
+  if (open - from > 300) return false;
+  const words = raw.slice(from, open).trim().split(/\s+/);
+  const name = cmdName(words[0]), prev = words.length > 1 ? words.at(-1) : '';
+  let text = false;
+  if (VALUE_CMDLETS.has(name)) {
+    text = prev.toLowerCase() === '-value' || (CONTENT_CMDLETS.has(name) && !prev.startsWith('-')
+      && (words.length === 2 || (words.length === 3 && /^-(?:path|literalpath)$/i.test(words[1]))));
+  } else if (name === 'git') {
+    let at = 1;
+    while (words[at] === '-C' || words[at] === '-c') at += 2;
+    const sub = words[at] ?? '';
+    text = GIT_TEXT_OPTION.test(prev) || (/^(?:commit|tag|notes|merge|stash)$/.test(sub) && /^-[A-Za-z]*m$/.test(prev)) || (sub === 'log' && /^-[SG]$/.test(prev))
+      || (sub === 'grep' && words.slice(at + 1).every((w) => /^(?:-[A-Za-z]+|--[\w-]+)$/.test(w)));
+  }
+  if (!text || raw[open] !== '"') return text;
+  for (let i = open + 1; i < raw.length && mask[i] === open + 1; i++) if (raw[i] === '$' || raw[i] === '\x60') return false;
+  return true;
+}
+const STRING_READERS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash', 'mksh', 'fish', 'csh', 'tcsh', 'pwsh', 'powershell', 'cmd', 'eval', 'iex', 'invoke-expression',
+  'ssh', 'sudo', 'doas', 'env', 'xargs', 'nohup', 'time', 'timeout', 'nice', 'command', 'exec', 'watch', 'script', 'flock', 'busybox', 'su', 'runas', 'start-process', 'wsl']);
+const wordBefore = (raw, at) => /(\S+)\s*$/.exec(raw.slice(Math.max(0, at - 200), at))?.[1] ?? '';
+// the commands whose arguments are paths a shell or PowerShell expands: a writer, or a cmdlet and its aliases that take a -Path
+const PATH_CMDLETS = new Set(['remove-item', 'ri', 'del', 'erase', 'rd', 'copy-item', 'cpi', 'copy', 'move-item', 'mi', 'move', 'rename-item', 'rni', 'ren',
+  'set-content', 'sc', 'add-content', 'ac', 'clear-content', 'clc', 'get-content', 'gc', 'cat', 'type', 'out-file', 'new-item', 'ni', 'get-childitem', 'gci',
+  'ls', 'dir', 'get-item', 'gi', 'test-path', 'invoke-item', 'ii', 'set-itemproperty', 'sp', 'expand-archive', 'compress-archive', 'resolve-path', 'rvpa']);
+const GLOB_COMMANDS = new Set([...FENCE_WORDS, ...PATH_CMDLETS]);
+const QUOTED_GLOB = { '*': '\u0001', '?': '\u0002', '[': '\u0003' };
 const BASH_NAME = /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|ash|busybox|wsl)(?:\.exe)?(?![\w.-])/i;
 function globbed(raw, read, refusal = FENCE, shell = null) {
   // PowerShell's reading alone applies to PowerShell's own words: a command that names a bash or sh (a -c string handed to one) keeps both
   const escapes = shell !== 'powershell' || BASH_NAME.test(raw);
   if (!GLOB_CHAR.test(raw)) return null;
+  const mask = quotedMask(raw);
+  let command = '', prevEnd = 0, positional = 0; // the command word of the segment the word is in, and how many operands it has had
+  let segmentFrom = 0;
+  const textSpans = new Set(), readerSpans = new Set(), findSpans = new Map(); // quoted spans: text, handed to a string reader, a find name
   const done = new Set();
   const plains = [new Map(), new Map()]; // words that fold to a plain path, by reading (PowerShell, bash): each set rewritten together, the text read once, after the loop
   let matched = 0; // words that matched a fenced name
+  let shorts = 0; // words with a folder and little literal text before the wildcard, read as a shell expands them (#5261)
   for (const m of raw.matchAll(/[^\s;&|<>()]+/g)) {
-    const word = m[0];
-    if (!GLOB_CHAR.test(word) || done.has(word)) continue;
+    let word = m[0];
+    const gap = raw.slice(prevEnd, m.index);
+    if (m.index === 0 || /[;&|\n(]/.test(gap)) { command = cmdName(word); positional = 0; segmentFrom = m.index; } else if (!word.startsWith('-')) positional++;
+    prevEnd = m.index + word.length;
+    // asked where the quote opens: a separator inside it starts no new command for it
+    for (let i = m.index; i < prevEnd; i++) {
+      if (mask[i] !== i + 1) continue;
+      if (STRING_READERS.has(command)) readerSpans.add(i + 1); else if (quotedText(raw, mask, segmentFrom, i)) textSpans.add(i + 1);
+    }
+    // a file operand where a path is meant, whatever the command: the target of a redirect, and a sed's files (its first operand is the program)
+    const pathOperand = /[<>]\s*$/.test(gap) || (command === 'sed' && positional >= 2 && !/^(?:-[eEf]|--expression|--file)$/.test(wordBefore(raw, m.index)));
+    if (!GLOB_CHAR.test(word)) continue;
+    // a glob character inside quotes is literal in bash; elsewhere only an argument of a path cmdlet or a writer globs (a quoted argument of a
+    // native program, a method, a pattern or a message is text): it is read as the plain character it stands for
+    const literal = !STRING_READERS.has(command) && command !== 'git' && (shell === 'bash' || (!GLOB_COMMANDS.has(command) && !pathOperand));
+    if (literal || textSpans.size) {
+      let masked = '';
+      for (let i = 0; i < word.length; i++) {
+        const span = mask[m.index + i];
+        let text = false;
+        if (span && QUOTED_GLOB[word[i]]) {
+          if (textSpans.has(span)) text = true;
+          else if (literal && !readerSpans.has(span)) {
+            if (!findSpans.has(span)) findSpans.set(span, FIND_NAME.test(wordBefore(raw, span - 1)));
+            text = !findSpans.get(span);
+          }
+        }
+        masked += text ? QUOTED_GLOB[word[i]] : word[i];
+      }
+      if (masked !== word) { if (!GLOB_CHAR.test(masked)) continue; word = masked; }
+    }
+    if (done.has(word)) continue;
     if (done.size >= MAX_GLOB_WORDS) return refusal;
     done.add(word);
     // #5255: a backslash is a separator to PowerShell and an escape to bash (\c is c, so .\claude/set* is .claude/set*): a word that
@@ -5452,17 +5571,28 @@ function globbed(raw, read, refusal = FENCE, shell = null) {
       starts.push(at + 1);
     }
     for (const start of starts) {
-      const part = bare.slice(start).replace(/^(?:\$\{?(?:env:)?(?:home|userprofile)\}?)\//, '~/');
+      const part = bare.slice(start).replace(/^(?:\$\{?(?:env:)?(?:home|userprofile)\}?)\//, '~/').replace(/(?<=.)\/+$/, ''); // (a trailing / names the folder)
       const lit = /^[^*?[]*/.exec(part)[0];
-      if (lit.replace(/[^\w.~-]/g, '').length < 3 || lit === part) continue;
+      if (lit === part) continue;
+      // #5261: under three literal characters a * crossing / would refuse rm *.json, so such a word counts only when it names a
+      // folder of its own (.c?aude/set*), and then as a shell expands it: a wildcard stays inside its folder or file name
+      const short = lit.replace(/[^\w.~-]/g, '').length < 3;
+      if (short) {
+        // a short word with no folder in it is the name of a hidden folder only when it starts with a dot (rm -rf .?laude); *.ts, ?.md pass
+        if (!part.includes('/') && !lit.startsWith('.')) continue;
+        if (++shorts > MAX_SHORT_GLOBS) return refusal;
+      }
       const tokens = globTokens(part);
+      const matches = short ? (tokens, low) => globMatchesInSegments(tokens, low, shell === 'bash') : globMatches;
       for (const sample of fencedSamples()) {
         const low = sample.toLowerCase();
-        if (!low.startsWith(lit) && !lit.startsWith(low) && !low.startsWith(lit.replace(/\/[^/]*$/, ''))) continue;
-        if (!globMatches(tokens, low)) continue;
+        // a relative short word cannot reach the home folder's ~/ samples (a directory named ~ is no real path)
+        if (short && low.startsWith('~') && !part.startsWith('~')) continue;
+        if (!short && !low.startsWith(lit) && !lit.startsWith(low) && !low.startsWith(lit.replace(/\/[^/]*$/, ''))) continue;
+        if (!matches(tokens, low)) continue;
         if (hits === 0 && ++matched > MAX_GLOBS) return refusal;
         if (hits++ >= 4) break;
-        const why = read(raw.split(word).join(sample));
+        const why = read(raw.split(m[0]).join(sample));
         if (why) return why;
       }
     }
