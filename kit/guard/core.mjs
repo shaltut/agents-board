@@ -2300,7 +2300,8 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 // whole, whatever follows: any use of the value, read by its opening alone ($X, ${X...}, $env:X, ${env:X}, %X...% and
 // !X...!), so no fallback, trim or rewrite form needs listing
 // #5076: the folder PI_CODING_AGENT_DIR names (Pi's settings, extensions and keys) is held the same way
-const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])(?:XDG_CONFIG_HOME|PI_CODING_AGENT_DIR)(?!\w)/i;
+// #5113: and the worker key folder CB_KEY_DIR names (KEY_DIR_NAME holds it against reads; removing, moving or writing it is the same fence)
+const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])(?:XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|CB_KEY_DIR)(?!\w)/i;
 const OPENCODE_FOLDER_AT = String.raw`(?:\$\{?(?:env:)?(?:APPDATA|PROGRAMDATA)\}?|%(?:APPDATA|PROGRAMDATA)%|AppData[\\/]+Roaming|ProgramData|Application Support|[\\/]etc)[\\/]+opencode\.*`;
 const OPENCODE_UI = String.raw`tui\.jsonc?\.*|(?:\.?opencode\.*|openco~\d)[\\/]+(?:cli|config)\.jsonc?\.*|` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]+[^\s"';&|)>]*)?`;
 const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|(?:\.agents\.*|agents~\d)(?:[\\/]+(?:hooks\.json\.*|skills?\.*(?:[\\/]+[^\s"';&|)>]*)?)|[\\/]*)|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode|skill)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
@@ -4729,7 +4730,7 @@ function redirects(seg, anyTarget, also = null) {
 // ($ before a quote is bash's locale quoting and a backtick is PowerShell's escape: both sit inside a name too)
 const HINT_GAP = String.raw`[\x22\x27\\$\x60]*`; // any number: linear, since a letter or a ~ follows every gap
 const splitName = (name) => [...name].join(HINT_GAP);
-const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d`, 'i');
+const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|CB_KEY_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d`, 'i');
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
 // A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening
@@ -5887,8 +5888,126 @@ function fenceWriteOne(command, statements = false, cwd = null) {
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   const printed = lonePrint(command);
+  if (!statements && views.some((view) => feedsStrictly(view, printed))) return FENCE; // #5113
   return views.some((view) => segmentsWrite(view, printed, parent, statements, cwd, stands)) ? FENCE : null;
 }
+// #5113 round three, four: when a command feeds the VALUE of a fenced folder variable into anything (echo, printf, printenv, a here-string,
+// or $env:X at the start of a pipeline; the variable followed by / or \ is a file under the folder, not the value), no later stage, loop,
+// brace group or subshell may write, remove or run code on it: a writer refuses unless its target is a literal word, a cd, pushd or
+// Set-Location to a computed or piped folder makes every later writer computed, and a stage that runs inline code refuses: a shell -c,
+// perl or ruby -e, python -c, node -e or -p, php -r, an awk program, eval, an interpreter with no script word (it reads its code from stdin),
+// a .NET call in a script block. Accepted cost: a command that pipes the folder name somewhere and also writes to a computed target, or
+// runs a shell or interpreter program or awk on it, refuses. Each segment is looked at once: linear
+const FED_VALUE = new RegExp(XDG_VALUE.source, 'i');
+const FED_VALUE_ONLY = new RegExp(XDG_VALUE.source + String.raw`\}?(?![\\/])`, 'i'); // the value, not a path under it
+const FED_PRINTERS = new Set(['echo', 'printf', 'printenv', 'print', 'write-output', 'write-host', 'out-string']);
+const FED_DOTNET_CALL = /\[[\w.]+\]::[ \t]*(?:delete|move|write\w*|copy|create\w*|set\w*|append\w*|replace)|\.(?:delete|moveto|copyto|create\w*)\(/i;
+const WORD_OR_QUOTED = /"[^"]*"|'[^']*'|[^\s"']+/g;
+// the segments of a command, cut at ; & | and a newline outside quotes: [{ 0: text, index }] (a ; inside a quoted string is no cut)
+function quoteAwareSegments(text) {
+  const out = [];
+  let q = '', from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '\\' && q === '"') i++; else if (c === q) q = ''; continue; }
+    if (c === '"' || c === "'") q = c;
+    else if (c === ';' || c === '&' || c === '|' || c === '\n') { if (i > from) out.push({ 0: text.slice(from, i), index: from }); from = i + 1; }
+  }
+  if (text.length > from) out.push({ 0: text.slice(from), index: from });
+  return out;
+}
+const FED_SHELL = /^(?:r?(?:ba|da|z|k|a|mk|tc|c|fi)?sh|yash|pwsh|powershell)$/;
+const FED_INTERPRETERS = /^(?:python[\d.]*|py|pypy[\d.]*|ipython[\d.]*|node|nodejs|deno|bun|perl|ruby|php|lua|luajit|awk|gawk|mawk|nawk)$/;
+// the flags that make the next word code, by interpreter (round five: any short group that holds the letter: python -Oc, sh -ce,
+// bash -cx; PowerShell takes any prefix of -Command and -EncodedCommand), and the options whose value is stepped over
+const PS_CODE_FLAG = (w) => /^[-\/][a-z]+$/i.test(w) && ['command', 'encodedcommand'].some((full) => full.startsWith(w.slice(1).toLowerCase())) || /^[-\/]ec$/i.test(w);
+const FED_CODE_FLAG = {
+  node: /^(?:-e|--eval|-p|--print|-pe|-ep)$|^--(?:eval|print)=/, python: /^-[bBdEhiIOPqRsSuvVx]*c/, perl: /^-[A-Za-z0-9]*[eE]$|^-[eE]\S/, ruby: /^-[A-Za-z0-9]*e$|^-e\S/,
+  php: /^-r$/, lua: /^-e$/, shell: /^-[A-Za-z]*c[A-Za-z]*$|^--command$/,
+};
+const FED_VALUE_OPTION = {
+  node: /^(?:-r|-C|--require|--import|--loader|--experimental-loader|--input-type|--conditions|--env-file)$/, python: /^(?:-X|-W|-Q|--check-hash-based-pycs)$/,
+  perl: /^-[IMm]$/, ruby: /^(?:-[IrCE]|--require|--encoding)$/, php: /^-[dc]$/, lua: /^-l$/, shell: /^(?:[-+][oO]|--rcfile|--init-file)$/,
+  pwsh: /^[-\/](?:ex|ep|executionpolicy|w|windowstyle|wd|workingdirectory|of|outputformat|if|inputformat|version|configurationname)$/i,
+};
+function interpreterKind(name) {
+  if (FED_SHELL.test(name)) return /^(?:pwsh|powershell)$/.test(name) ? 'pwsh' : 'shell';
+  if (/^(?:node|nodejs|deno|bun)$/.test(name)) return 'node';
+  if (/^(?:python[\d.]*|py|pypy[\d.]*|ipython[\d.]*)$/.test(name)) return 'python';
+  if (/^(?:awk|gawk|mawk|nawk)$/.test(name)) return 'awk';
+  return FED_INTERPRETERS.test(name) ? name.replace(/\d+$/, '') : null;
+}
+// does a segment run code of its own: an interpreter given code, or reading it from stdin. Linear: the walk over an interpreter's
+// options is not walked again (round five: perl -I pairs took 84 s), and awk's -f is looked for once
+function runsInlineCode(seg) {
+  const words = seg.match(WORD_OR_QUOTED) ?? [];
+  const lastFile = words.lastIndexOf('-f');
+  for (let i = 0; i < words.length; i++) {
+    const name = cmdName(words[i]);
+    if (name === 'eval' || name === 'iex' || name === 'invoke-expression') return true;
+    const kind = interpreterKind(name);
+    if (!kind) continue;
+    if (kind === 'awk') { if (lastFile <= i) return true; continue; }
+    const flag = kind === 'pwsh' ? { test: PS_CODE_FLAG } : FED_CODE_FLAG[kind];
+    let script = false, j = i + 1;
+    for (; j < words.length; j++) {
+      const w = words[j];
+      if (flag?.test(w)) return true;
+      if (w === '-') return true; // code from stdin
+      if (/^(?:--version|-v|-V|--help|-h|-help|--test|--check)$/.test(w) && kind !== 'shell') { script = true; break; } // asks for no code
+      if ((w === '-m' && kind === 'python') || (kind === 'pwsh' && /^[-\/]f(?:ile)?$/i.test(w))) { script = true; break; }
+      if (!w.startsWith('-')) { script = true; break; }
+      if (FED_VALUE_OPTION[kind]?.test(w)) j++;
+    }
+    if (!script) return true; // no script word: it reads its code from stdin
+    i = j - 1; // the word the walk stopped at is looked at next: it may be an interpreter itself
+  }
+  return false;
+}
+// a cd, pushd or Set-Location whose folder is computed (a variable, a substitution) or handed down a pipe. Round five: also behind
+// a bracket, a brace or a keyword ((cd "$d"; ...), then cd, do cd, % { Set-Location $_ })
+const BEFORE_CD = /^(?:[\s({!%?]|(?:then|do|else|elif|if|while|until|time|command|builtin|foreach-object|foreach|where-object)(?![\w-]))+/i;
+const CD_LIKE = /^(?:cd|pushd|chdir|set-location|push-location|sl)(?![\w-])\s*(.*)$/is;
+function movesToComputed(seg) {
+  const m = CD_LIKE.exec(seg.replace(BEFORE_CD, ''));
+  return !!m && (/[$`(]/.test(m[1]) || m[1].trim() === '');
+}
+// a redirect target that does not depend on the folder the shell stands in
+const NOT_RELATIVE = /^(?:[\/\\~&$]|[A-Za-z]:|nul(?![\w.]))/i;
+// does the command feed the value of a fenced folder variable into something. Round five: for a printer, and for a PowerShell
+// expression of the variable, a path under the value counts too, and what stands before the first word (a bracket, a brace, a quote,
+// @, a comma, command) is stepped over; the pipe may come after the brace group or subshell the segment closes in
+const BEFORE_FIRST = /^(?:[\s({\x22\x27@,]|command(?![\w-]))+/i;
+const PIPE_AFTER = /[\s;)}]*\|/y;
+function feedsValue(text) {
+  for (const { 0: seg, index } of quoteAwareSegments(text)) {
+    if (!FED_VALUE.test(seg)) continue;
+    if (seg.includes('<<<') && FED_VALUE_ONLY.test(seg.slice(seg.indexOf('<<<')))) return true;
+    PIPE_AFTER.lastIndex = index + seg.length;
+    if (!PIPE_AFTER.test(text)) continue;
+    const from = seg.replace(BEFORE_FIRST, '');
+    if (FED_PRINTERS.has(cmdName(/^\S*/.exec(from)[0])) || /^\$\{?env:/i.test(from)) return true;
+    if (FED_VALUE_ONLY.test(seg) && /^(?:\$|%|!)/.test(from)) return true;
+  }
+  return false;
+}
+function feedsStrictly(text, printed) {
+  if (!FED_VALUE.test(text) || !/[|<]/.test(text) || !feedsValue(text)) return false;
+  let moved = false;
+  for (const { 0: seg } of quoteAwareSegments(text)) {
+    if (runsInlineCode(seg) || FED_DOTNET_CALL.test(seg)) return true;
+    if (movesToComputed(seg)) moved = true;
+    // a writer whose target is not a literal word: a variable, a substitution, what a pipe hands it (xargs), or relative to a computed folder
+    if (writes(seg, printed, () => false) && (moved || /[$`]|<\(/.test(seg.replace(FED_VALUE, '')) || XARGS.test(seg))) return true;
+    for (const m of seg.matchAll(REDIRECT_TARGET)) {
+      const to = m[1] ?? '';
+      if ((/[$`]/.test(to) && !FED_VALUE.test(to)) || (moved && to && !NOT_RELATIVE.test(to))) return true;
+    }
+  }
+  return false;
+}
+const FED_LOOP_HEAD = /^\s*(?:(?:do|then|else)\s+)?(?:while|until|for|select)(?![\w-])/;
+const FED_LOOP_DONE = /^\s*done(?![\w-])/;
 // does a segment of this reading write a fence path? parent: the command names a parent of the machine-wide folder
 function segmentsWrite(text, printed, parent, statements, cwd, stands) {
   // here: the folder the shell stands in, followed only when a parent of the machine-wide folder is in play
@@ -5896,7 +6015,7 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
   let inFence = !!here && SYSTEM_FENCE.test(` ${here}`), above = !!here && !inFence && SYSTEM_ABOVE_DIR.test(` ${here}`);
   // a segment named a guarded path; a file object of one was taken (TAKES_OBJECT); the last segment judged named one or
   // was piped from one, and where it ended
-  let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
+  let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0, loops = 0;
   const pushed = [];
   const reads = plainReads(text), judge = statements ? statementJudge(fencePath, guarded) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
@@ -5940,7 +6059,17 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
     afterPipe = piped;
     braces = piped ? Math.max(0, (stage ? 0 : braces) + (seg.match(/\{/g)?.length ?? 0) - (seg.match(/\}/g)?.length ?? 0)) : 0;
     guarded ||= names || inFence;
+    // #5113: a loop fed by a pipe or named by a fence path (echo $X | while read d; do rm -rf "$d"; done; for d in $(echo $X); do ...)
+    // keeps the name for its whole body: the segments cut at the ; before do and done, so the body is piped like a block is
+    const loopHead = FED_LOOP_HEAD.test(seg);
+    if (loops > 0 && !loopHead) {
+      if (FED_LOOP_DONE.test(seg)) loops--;
+      else if (writes(seg, printed, () => false) || [...seg.matchAll(REDIRECT_TARGET)].some((m) => /[$`]/.test(m[1] ?? ''))) return FENCE; // (or a redirect onto a path the loop's variable builds)
+    }
+    if (loopHead && (names || inFence || piped || loops > 0)) loops++;
     if (piped && pipeWrites(seg)) return FENCE;
+    // #5113: a name a fence path was echoed or listed under, handed to xargs, which runs a writer on it (echo $X | xargs rm -rf)
+    if (piped && stage && XARGS.test(seg) && writes(seg, printed, () => false)) return FENCE;
     object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
     [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;
