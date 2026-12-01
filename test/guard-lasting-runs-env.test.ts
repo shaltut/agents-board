@@ -20,8 +20,22 @@ test('a lasting setter of a command-running variable holding a push to a protect
 
 test('ordinary values and text that only mentions the setter stay allowed', () => {
   const rows = [`export GIT_PAGER=less; git log`, `export GIT_EDITOR='vim'; git commit`, `export GIT_SSH_COMMAND='ssh -i k'; git fetch`, `export GIT_EDITOR='git push origin feature'; git commit`,
-    `echo "export GIT_PAGER='git push origin main'"`, `git commit -m "export GIT_PAGER='git push origin main'"`, `export GIT_PAGER=cat; git log`, `$env:GIT_EDITOR='code --wait'; git commit`, `export PATH=$PATH:/x; git status`];
+    `git commit -m "export GIT_PAGER='git push origin main'"`, `export GIT_PAGER=cat; git log`, `$env:GIT_EDITOR='code --wait'; git commit`, `export PATH=$PATH:/x; git status`];
   for (const c of rows) assert.equal(run('builder', c).allow, true, c);
+});
+
+// PR 373 round two: every assignment of such a name counts, whatever stands in front of it; and the seat's own protected list
+test('assignments in any spelling are judged, and the seat\'s own protected branches count', () => {
+  const v = `'git push origin main'`;
+  const rows = [`export -- GIT_EDITOR=${v}; git commit`, `export 'GIT_EDITOR=git push origin main'; git commit`, `export G\\IT_EDITOR=${v}; git commit`, `export "GIT_EDITOR"=${v}; git commit`, `{ export GIT_EDITOR=${v}; }; git commit`,
+    `builtin export GIT_EDITOR=${v}; git commit`, `command export GIT_EDITOR=${v}; git commit`, `eval "export GIT_EDITOR=${v}"; git commit`, `export GIT_EDITOR=vim; GIT_EDITOR=${v}; git commit`,
+    `GIT_EDITOR=vim; GIT_EDITOR=${v}; export GIT_EDITOR; git commit`, `set -a; GIT_EDITOR=${v}; git commit`, `set -o allexport; GIT_EDITOR=${v}; git commit`, `GIT_EDITOR=${v}; git commit`, `git_editor=${v}; git commit`];
+  for (const role of ROLES) for (const c of rows) assert.equal(run(role, c).allow, false, `${role}: ${c.slice(0, 70)}`);
+  const dev = (c: string) => evaluate({ tool: 'shell', role: 'builder', command: c, protectedBranches: ['development'] } as never);
+  assert.equal(dev(`export GIT_EDITOR='git push origin development'; git commit`).allow, false);
+  assert.equal(dev(`GIT_EDITOR='git push origin development' git commit`).allow, false);
+  assert.equal(dev(`export GIT_EDITOR='git push origin feature'; git commit`).allow, true);
+  assert.equal(run('builder', `export A=1; ${Array.from({ length: 70 }, (_, i) => `GIT_EDITOR=v${i}`).join('; ')}; git commit`).allow, false);
 });
 
 test('many setters are judged in linear time', () => {
