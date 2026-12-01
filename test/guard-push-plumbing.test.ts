@@ -1,0 +1,67 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { ROLES, READ_ONLY_ROLES, evaluate } from '../kit/guard/core.mjs';
+
+// #5251: git remote helpers and push-side plumbing push past the role rules. A remote helper (git remote-https and the other
+// remote-* ones, by git, by its git-remote-* name or by path) takes the push on its stdin; http-push, send-pack and receive-pack
+// write refs without git push's branch rules; daemon with receive-pack enabled serves pushes; svn dcommit pushes to a server.
+// All are refused for every role, in any case (an external program runs by any case on a case-insensitive file system). lfs push
+// uploads objects and moves no ref: allowed for the roles that may push, refused for the read-only ones. Fetch, clone, ls-remote,
+// upload-pack and the reading forms stay allowed. Only judged with evaluate(), never run.
+const ask = (command: string, role = 'builder') => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+const eachRole = (check: (role: string) => string[]) => {
+  for (const role of ROLES) assert.deepEqual(check(role), [], role);
+};
+
+test('#5251: remote helpers and push-side plumbing are refused for every role', () => {
+  const refused = [
+    "printf 'push origin main\\n' | git remote-https origin https://x/y.git", "printf 'push refs/heads/feat/x:refs/heads/feat/x\\n' | git remote-https origin https://x/y.git",
+    'git remote-https origin https://x/y.git', 'git remote-http origin http://x/y.git', 'git remote-ftp origin ftp://x/y.git', 'git remote-ftps origin ftps://x/y.git', "git remote-ext origin 'ext::x'",
+    'git REMOTE-HTTPS origin https://x/y.git', 'git -C x remote-https origin https://x/y.git', 'git remote-fd origin x', 'git-remote-https origin https://x/y.git', 'git-remote-http.exe origin http://x/y.git',
+    '/usr/lib/git-core/git-remote-https origin https://x/y.git', '"C:/Program Files/Git/mingw64/libexec/git-core/git-remote-https.exe" origin https://x/y.git',
+    'git-http-push origin feat/x', '/mingw64/libexec/git-core/git-http-push.exe https://x/y.git feat/x', 'git-http-push.exe --all https://x/y.git', 'GIT-HTTP-PUSH origin x',
+    'git-send-pack origin feat/x', '/usr/lib/git-core/git-send-pack origin x', 'git receive-pack .', 'git-receive-pack .', 'git receive-pack ./x.git', 'git RECEIVE-PACK .', '/usr/lib/git-core/git-receive-pack .',
+    'git daemon --enable=receive-pack', 'git daemon --base-path=. --enable=receive-pack --export-all', 'git daemon --export-all --enable=receive-pack --reuseaddr', 'git-daemon --enable=receive-pack', 'git DAEMON --enable=receive-pack',
+    'git svn dcommit', 'git svn dcommit --dry-run', 'git -C x svn dcommit', 'git-svn dcommit', 'git SVN dcommit',
+    'sudo git receive-pack .', 'env A=1 git remote-https origin u', 'x=$(git receive-pack .)', 'cd y && git svn dcommit', "bash -c 'git receive-pack .'", 'timeout 5 git-http-push origin x',
+  ];
+  const allowed = [
+    'git fetch origin', 'git clone https://x/y.git', 'git ls-remote origin', 'git upload-pack .', 'git-upload-pack .', 'git daemon --export-all', 'git daemon --base-path=. --export-all --reuseaddr',
+    'git svn fetch', 'git svn rebase', 'git svn clone x', 'git svn log', 'git svn info', 'git remote -v', 'git remote add origin u', 'git remote show origin', 'git push origin feat/x',
+    'ls /usr/lib/git-core', 'ls /usr/lib/git-core/git-remote-https', 'echo git-http-push', 'grep -rn git-http-push docs', 'cat notes-git-receive-pack.md', 'cb log 1 "git receive-pack is refused"',
+    'git commit -m "git svn dcommit is refused"', 'git status', 'git log --oneline',
+  ];
+  eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow && !(READ_ONLY_ROLES.includes(role) && c.startsWith('git push'))).map((c) => `must allow: ${c}`)]);
+});
+
+test('#5251: lfs push uploads objects only: allowed for the roles that may push, refused for the read-only ones', () => {
+  const pushes = ['git lfs push origin feat/x', 'git lfs push --all origin', 'git lfs push --object-id origin abc', 'git-lfs push origin x', 'git LFS push origin x', 'git -C x lfs push origin x'];
+  const reads = ['git lfs pull', 'git lfs fetch', 'git lfs ls-files', 'git lfs status', 'git lfs track "*.png"', 'git lfs env'];
+  eachRole((role) => {
+    const readOnly = READ_ONLY_ROLES.includes(role);
+    return [...pushes.filter((c) => ask(c, role).allow === readOnly).map((c) => `${readOnly ? 'must refuse' : 'must allow'}: ${c}`), ...reads.filter((c) => !ask(c, role).allow && !readOnly).map((c) => `must allow: ${c}`)];
+  });
+});
+
+test('#5251: long runs of plumbing words are judged in linear time', () => {
+  const cases: [string, (k: number) => string][] = [
+    ['helper words', (k) => 'git remote-https '.repeat(10000 * k) + 'x'], ['git-remote names', (k) => 'git-remote-https a; '.repeat(8000 * k)], ['daemon options', (k) => 'git daemon ' + '--export-all '.repeat(20000 * k)],
+    ['svn words', (k) => 'git svn fetch; '.repeat(10000 * k)], ['lfs words', (k) => 'git lfs pull; '.repeat(10000 * k)], ['long path word', (k) => '/' + 'a/'.repeat(50000 * k) + 'git-http-push x'],
+    ['prefix names', (k) => 'git-remote- '.repeat(20000 * k)],
+  ];
+  const time = (c: string) => {
+    const from = performance.now();
+    ask(c);
+    return performance.now() - from;
+  };
+  const slow: string[] = [];
+  for (const [name, make] of cases) {
+    let t1 = time(make(1)), t2 = time(make(2));
+    for (let again = 1; again < 3 && t2 >= 300 && t2 / Math.max(t1, 20) > 3.2; again++) {
+      t1 = Math.min(t1, time(make(1) + ' '.repeat(again)));
+      t2 = Math.min(t2, time(make(2) + ' '.repeat(again)));
+    }
+    if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+  }
+  assert.deepEqual(slow, []);
+});
