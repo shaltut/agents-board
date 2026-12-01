@@ -86,7 +86,7 @@ for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => {
 
 // the version covers all of the runner's own code
 const VERSION = createHash('sha1')
-  .update([import.meta.filename, ...['runner-job.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
+  .update([import.meta.filename, ...['runner-job.ts', 'process-output.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
   .digest('hex').slice(0, 7);
 // #3222 S4: a board address with this machine's runner key (cli/transport.ts) puts the runner on the worker API, and
 // then it opens no database connection; else it connects to the database as before. The job env never gets either.

@@ -13,13 +13,13 @@ import { checkParams, expand, jobCwd, jobEnv, missingPaths, recipeFolder, relPat
 import { dropLinks } from './slot-links.ts';
 import { afterCounts, cut, logTail, mask, summarize } from './summary.ts';
 import { retryEbusy } from './test-retry.ts';
+import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
 
 const WIN = process.platform === 'win32';
 const SHA = /^[0-9a-f]{7,40}$/;
 const GIT_MS = 600_000, FINALLY_MS = 300_000, DOCKER_MS = 60_000, TAIL = 1_048_576;
-// On the busy PC, one CIM query took 13-29 s and taskkill took 11 s (#5230). Keep both bounded, with room for load.
-// These waits are asynchronous so beats and cancellation checks continue while Windows answers.
-const PROCESS_INSPECT_MS = 60_000, TREE_STOP_MS = 30_000;
+// Tree termination took 11 s under load (#5230). Keep it bounded, with room for the loaded host.
+const TREE_STOP_MS = 30_000;
 
 export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown };
 export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string };
@@ -44,10 +44,6 @@ export function treeKill(pid: number | undefined) {
 }
 
 const image = (cmd: string) => { const b = basename(cmd); return WIN && !extname(b) ? `${b}.exe` : b; };
-
-const processOutput = (file: string, args: string[], timeout: number): Promise<string> => new Promise((ok, no) => {
-  execFile(file, args, { windowsHide: true, encoding: 'utf8', timeout }, (error, stdout) => error ? no(error) : ok(stdout));
-});
 
 // pid → command line, for the pids still running; null when they cannot be read. Windows: one CIM query
 // ((Get-Process).CommandLine comes back empty on the PC). POSIX: /proc, else ps.

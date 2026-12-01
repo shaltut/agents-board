@@ -1002,7 +1002,7 @@ ${body}`, json: pg };
       if (o.check && o.rollback) throw new Error('give one of --check or --rollback, not both: nothing was changed. Run: cb update --check, or cb update --rollback');
       // the copy's path as cb was started (a link after the first install), not the real folder of the version in use
       const root = o.root ?? resolve(dirname(startedAs(process.argv[1], import.meta.filename)), '..');
-      if (o.rollback) { const r = rollback({ root, force: !!o.force }); return { out: r.lines.join('\n'), json: r.json }; }
+      if (o.rollback) { const r = await rollback({ root, force: !!o.force }); return { out: r.lines.join('\n'), json: r.json }; }
       const from = o.from || process.env.CB_PUBLIC_URL || dotenv('PUBLIC_URL') || '';
       if (o.check) { const r = await updateCheck({ root, from: needAddress(from) }); return { out: r.lines.join('\n'), json: r.json, code: r.ok ? 0 : 1 }; }
       // checks the copy before it needs the address; the schema gate is its one read of the board's database
