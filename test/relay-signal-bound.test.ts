@@ -61,6 +61,8 @@ test('#5190 review: double storage failure exits on the first signal deadline, f
     assert.doesNotMatch(log() + JSON.stringify(faults), /Synthetic double failure|private message/);
   } finally {
     if (relay && relay.exitCode === null && relay.signalCode === null) { relay.kill(); await new Promise((ok) => relay!.once('exit', ok)); }
+    await sql`drop trigger if exists signal_reject_cursor on cb.sessions`;
+    await sql`drop function if exists public.signal_reject_cursor()`;
     await sql.end();
     for (const ext of ['pid', 'log', 'held', 'refused', 'restart']) rmSync(`${base}.${ext}`, { force: true });
     rmSync(`${base}.receipt`, { recursive: true, force: true });
