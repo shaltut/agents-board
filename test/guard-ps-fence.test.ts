@@ -187,6 +187,34 @@ test('the cd walk judges command words only: a quoted sentence or a >/dev/null a
   refused(['cd ~/.config; Remove-Item opencode', 'cd .claude/x; cd ..; echo x > settings.json', 'cd ~/.config; echo x > opencode/opencode.json'], FENCED);
 });
 
+// PR 362 round three
+const BSL = String.fromCharCode(92);
+test('Set-Variable -Name takes a list of names: each is set', () => {
+  refused([
+    'Set-Variable -Name a,b -Value .claude/settings.json; Remove-Item $b', 'Set-Variable -Name a,b -Value .claude/settings.json; Remove-Item $a', "Set-Variable -Name 'a','b' -Value '.claude/settings.json'; Remove-Item $b",
+    "sv a,b '.claude/settings.json'; Remove-Item $b", "Set-Variable -Value '.claude/settings.json' -Name x, y; Remove-Item $y",
+  ], FENCED);
+  passes(["Set-Variable -Name a,b -Value 'x.txt'; Remove-Item $b"]);
+});
+
+test('a member or index read of a variable is no path, and a fenced path a variable holds matters only where it reaches a write', () => {
+  const d = `$d = Get-Content a.json -Raw | ConvertFrom-Json`;
+  passes([
+    `cd C:${BSL}tmp${BSL}s; ${d}; $cd = $d.c[0].docs; foreach ($x in $cd) { $x }`, `cd C:${BSL}tmp${BSL}s; ${d}; $cd = $d.items; foreach ($x in $cd) { $x }`, `cd C:${BSL}tmp${BSL}s; ${d}; foreach ($x in $d.c[0].docs) { $x }`,
+    `$c = Join-Path $HOME '.gemini${BSL}config${BSL}config.json'; $v = $k.$n; "$n : $cnt $(if ($v -and -not ($v -is [array])) { '(' + (@($v.PSObject.Properties.Name) -join ',') + ')' })"`,
+    `$c = Join-Path $HOME '.gemini${BSL}config${BSL}config.json'; Get-Content $c`, `$c = '.claude/settings.json'; $n = 1; Write-Output $n`,
+  ]);
+  refused([
+    `$c = Join-Path $HOME '.gemini${BSL}config${BSL}config.json'; Set-Content $c x`, "$c = '.claude/settings.json'; Remove-Item $c", "$a = 'x','.claude/settings.json'; Remove-Item $a[1]",
+    "$a = '.claude/settings.json'; [IO.File]::WriteAllText($a, 'x')", "$f = '.claude/settings.json'; 'x' | Set-Content $f", `$a = (Get-Content list.txt); $b = '.claude/settings.json'; Remove-Item $b`,
+  ], FENCED);
+});
+
+test('a heredoc body after a cd is data for the relative-name walk', () => {
+  passes(["cd /f/w/proj && cat <<'EOF'\ncopy = (await f()).copies[0]!\nEOF", "cd docs\ncat <<\"EOF\"\nrm opencode\nEOF\nls", "cd ~/.config && cat <<'EOF'\nx = opencode\nEOF"]);
+  refused(["cd ~/.config\ncat <<'EOF'\nx\nEOF\nRemove-Item opencode", 'cd ~/.config; cat <<EOF > opencode/opencode.json\nx\nEOF'], FENCED);
+});
+
 test('the new readings stay linear on long commands', () => {
   const t0 = Date.now();
   ask(`$a='x';${' $a=$a,$a;'.repeat(3000)} Remove-Item $a`);
