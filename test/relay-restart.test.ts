@@ -20,7 +20,7 @@ async function until(check: () => boolean | Promise<boolean>, ms = 15_000) {
 }
 
 for (const api of [false, true]) test(api
-  ? '#5174: API restart defers at the drain deadline, keeping its lock until the delivery mark can commit'
+  ? '#5174: API restart waits for its delivery mark before handing over'
   : '#5174: DB code-change restart during a Pi wait marks the submission before its replacement reads', { timeout: 60_000 }, async () => {
   const sql = await freshDb();
   const dir = mkdtempSync(join(tmpdir(), 'cb-pi-restart-'));
@@ -62,14 +62,13 @@ for (const api of [false, true]) test(api
     if (pendingMark) {
       // The paste has finished, but SQL has not run. Waiting for the adapter alone would still restart too early.
       assert.ok(await until(() => pendingMark!.waiting()), 'seen mark waiting before reaching the board');
-      assert.ok(await until(() => /restart deferred/.test(log()), 25_000), log());
-      assert.equal(first.exitCode, null, 'the drain deadline defers rather than forcing an unsafe exit');
+      await wait(6000); // several watchdog ticks; still inside the bounded receipt retry budget
+      assert.equal(first.exitCode, null, 'a pending mark must not force an unsafe exit');
       assert.equal(seatLockHolder(lock), first.pid, 'the lock stays fresh throughout the drain');
       assert.ok(await seen() < id, 'blocked mark has not committed yet');
       assert.equal(calls().length, 1);
       assert.equal(existsSync(relaunched), false, 'no replacement while its mark is unfinished');
-      await wait(23_000); // another bounded drain overruns on the same check: its reason is logged only once
-      assert.equal((log().match(/restart deferred/g) ?? []).length, 1, 'one reason-only deferral line per pending restart');
+      assert.equal((log().match(/relay code changed; restarting/g) ?? []).length, 1, 'one restart announcement per pending restart (#5190)');
       assert.doesNotMatch(log(), /Synthetic restart line|can you act/);
       assert.equal(seatLockHolder(lock), first.pid, 'the deferred restart still owns a fresh lock');
       pendingMark.release();
