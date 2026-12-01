@@ -6843,22 +6843,44 @@ function calledIn(text, cwd, deployHost) {
 
 // #5046: --% (bare, or quoted: '--%' and "--%" do it too in Windows PowerShell 5.1 and pwsh 7) stops PowerShell's parsing, so
 // the rest of its line goes to the native program as it stands, the quotes of its words no longer joining them: cb squad
-// '--%' 'trust demo' reaches node as squad trust demo. The command is read again with the quotes after the token gone, so the
-// words the program receives are the words the rules see. A line with the token and no command before it is read the same
-// (when unsure, refuse is the extra reading, never less). Linear: one scan for the token, one pass over each line after it
-const STOP_TOKEN = /(?<![\w-])([\x22\x27]?)--%\1(?![\w-])/;
-function stopParsed(text) {
-  if (!text.includes('--%')) return null;
-  let out = '', at = 0, found = false;
-  const re = new RegExp(STOP_TOKEN.source, 'g');
-  for (let m = re.exec(text); m; m = re.exec(text)) {
-    if (m.index < at) continue;
-    let end = text.indexOf('\n', m.index);
-    if (end < 0) end = text.length;
-    out += text.slice(at, m.index) + ' --% ' + text.slice(m.index + m[0].length, end).replace(/[\x22\x27]/g, ' ');
-    at = end;
-    re.lastIndex = end;
-    found = true;
+// '--%' 'trust demo' reaches node as squad trust demo. A word whose value, quotes taken out, starts with --% is the token
+// (glued ones too: '--%'trust), and so is one that can produce it where the guard cannot see the value: a parenthesised
+// expression, a subexpression or a variable standing as an argument ('-'+'-%', "--$('%')", $x). The command is read again with
+// the quotes after the token gone, which are the words the program receives; both readings are judged. A token inside a quoted
+// string is text (a message that names --%), and bash has no such token: not read there. One pass over the characters: linear
+const STOP_MAYBE = /^(?:--%|[($\[]|-{1,2}[$(])/;
+function stopParsed(text, shell) {
+  if (shell === 'bash' || !/--%|\$|\(|\[/.test(text)) return null;
+  let out = '', at = 0, found = false, i = 0, first = true;
+  const n = text.length;
+  while (i < n) {
+    const c = text[i];
+    if (c === '\n') { first = true; i++; continue; }
+    if (c === ' ' || c === '\t' || c === '\r' || c === ';' || c === '|' || c === '&') { if (c !== ' ' && c !== '\t' && c !== '\r') first = true; i++; continue; }
+    // a word: quoted parts are atomic, its value is what is left with the quotes out
+    const from = i;
+    let value = '', q = '';
+    for (; i < n; i++) {
+      const d = text[i];
+      if (q) {
+        if (d === '`' && q === '"') { value += text[i + 1] ?? ''; i++; } else if (d === q) { if (text[i + 1] === q) { value += d; i++; } else q = ''; } else value += d;
+      } else if (d === "'" || d === '"') q = d;
+      else if (d === ' ' || d === '\t' || d === '\r' || d === '\n' || d === ';' || d === '|' || d === '&') break;
+      else value += d;
+    }
+    const isFirst = first;
+    first = false;
+    if (!isFirst && STOP_MAYBE.test(value)) {
+      let end = text.indexOf('\n', i);
+      if (end < 0) end = text.length;
+      // the rest of the line, up to a separator the program does not take (a ; or | still ends the statement)
+      // a glued token (--%trust) hands the rest of its own word on too
+      const lead = value.startsWith('--%') ? text.slice(at, from) + ' --% ' + value.slice(3) : text.slice(at, i);
+      out += lead + ' ' + text.slice(i, end).replace(/[\x22\x27]/g, ' ');
+      at = end;
+      i = end;
+      found = true;
+    }
   }
   return found ? out + text.slice(at) : null;
 }
@@ -6877,7 +6899,7 @@ export function evaluate(req) {
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
       // #4776, #4803; #5046: and each again as PowerShell passes it after a --% token
-      const spellings = readings(command).flatMap((r) => unredirected(r)).flatMap((r) => { const stop = stopParsed(r); return stop === null ? [r] : [r, stop]; });
+      const spellings = readings(command).flatMap((r) => unredirected(r)).flatMap((r) => { const stop = stopParsed(r, shell); return stop === null ? [r] : [r, stop]; });
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
         const shown = revealed(written);
