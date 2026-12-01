@@ -38,6 +38,14 @@ const CLOCK_TOOLS = new Set(['clockcurr_time', 'clocksleep']);
 // #5128 (Ahmed, Q3358): the web lookup, namespace web and name run (codex-rs/ext/web-search at rust-v0.172.0), allowed as
 // Claude seats' web tools are. It sends its arguments to the model provider's search service: no file, no shell
 const WEB_TOOLS = new Set(['webrun']);
+// #5143: Codex's own sub-agent tools (namespace collaboration, codex-rs multi-agent at 0.172.0; the hook joins namespace and name, and
+// B1's live capture saw collaborationspawn_agent). A child is another Codex thread of the same session: whether ITS tool calls reach
+// this hook, with the seat's CB_ROLE in their env, has not been shown (the spawn was refused before any child existed, so a live
+// check could not run). Until it is shown they stay refused in a board seat, by name, with a line that says why and names this card;
+// there is no switch that lets them through. Only these names, only with an object input
+const AGENT_TOOLS = new Set(['collaborationspawn_agent', 'collaborationsend_input', 'collaborationresume_agent', 'collaborationwait', 'collaborationwait_agent',
+  'collaborationclose_agent', 'collaborationsend_message', 'collaborationfollowup_task', 'collaborationassign_agent_task']);
+const AGENT_REFUSAL = (name) => `Blocked: ${name} starts or steers another Codex agent, and the guard has not been shown that a child's own tool calls reach it with this seat's role (#5143). Do the work in this seat, or ask the lead`;
 /** Every tool name this shim judges; in a board seat any other tool is denied (the installer's matcher is a catch-all, #4609).
  *  Not the clock or web tools: the seat start check refuses a matcher that misses a name here, and one that misses those
  *  loses nothing. */
@@ -67,6 +75,7 @@ export function parseCodexInput(raw) {
   }
   if (EDIT_TOOLS.has(name)) return { ok: true, tool: 'edit', input, cwd: typeof p.cwd === 'string' ? p.cwd : null };
   if (ASK_TOOLS.has(name)) return { ok: true, tool: 'ask' };
+  if (AGENT_TOOLS.has(name)) return { ok: true, tool: 'agent', name };
   if (PLAN_TOOLS.has(name) || CLOCK_TOOLS.has(name) || WEB_TOOLS.has(name)) return { ok: true, tool: 'plan' };
   if (READ_TOOLS.has(name)) {
     if (typeof input.path !== 'string' || !input.path.trim()) return unreadable(`tool_input.path is ${input.path === undefined ? 'missing' : 'not a path'}`);
@@ -98,6 +107,8 @@ export function runCodexShim(raw, env = process.env, platform = process.platform
     // CB_ALLOW_ASK as AskUserQuestion does
     const seat = !!(role || agent);
     if (!p.ok) return !seat && p.unknown ? {} : deny(`Blocked: ${p.reason}`);
+    // #5143: outside a seat the owner's own Codex passes; in a seat a sub-agent tool is refused by name
+    if (p.tool === 'agent') return !seat ? {} : deny(AGENT_REFUSAL(p.name));
     const protectedBranches = String(env.CB_PROTECTED_BRANCHES ?? '').split(',').map((s) => s.trim()).filter(Boolean);
     const paths = p.tool === 'edit' ? editPaths(p.input, p.cwd) : p.tool === 'read' ? [...new Set(core.editPathForms(p.path, p.cwd, FS))] : undefined;
     // #4669: a shell script the command runs is read from the hook's cwd and judged too; ssh to this machine's own name counts
