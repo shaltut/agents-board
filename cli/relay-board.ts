@@ -6,15 +6,38 @@ import { withConnectRetry, type RetryOpts } from './connect-retry.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { connect, databaseUrl } from '../server/db.ts';
 
+// #5190: polls/marks must settle before the OS's dead-socket timeout. The server stops a blocked statement first;
+// the client deadline also bounds a lost reply. Neither applies to the long-lived LISTEN connection.
+export const RELAY_STATEMENT_TIMEOUT_MS = 15_000;
+export const RELAY_QUERY_TIMEOUT_MS = 20_000;
+
 /** board: what the relay's own calls run on. marks: the calls that record a push. forward: where the bridge sends cb's
  *  calls, with no retry of its own (cb has one). url: the address cb names to the bridge, so the two are on one board.
  *  db or api, never both. */
-export function openRelayBoard(via: Transport, o: { app: string; code: string } & Pick<RetryOpts, 'sleep' | 'now'>) {
+export function openRelayBoard(via: Transport, o: { app: string; code: string; queryTimeoutMs?: number; statementTimeoutMs?: number } & Pick<RetryOpts, 'sleep' | 'now'>) {
   if (via.mode === 'db') {
-    const db = connect(undefined, { app: o.app, max: 1 }); // check() runs one at a time (busy); LISTEN has its own
-    return { board: db as any, marks: db as any, forward: db as any, url: databaseUrl(), db, api: null };
+    const listener = connect(undefined, { app: o.app, max: 1 });
+    let queryDb: ReturnType<typeof connect> | undefined;
+    const queries = { async unsafe(text: string, values: any[] = [], options: any = {}) {
+      const db = queryDb ??= connect(undefined, { app: o.app, max: 1,
+        statementTimeoutMs: o.statementTimeoutMs ?? RELAY_STATEMENT_TIMEOUT_MS });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([db.unsafe(text, values, options), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            if (queryDb === db) queryDb = undefined;
+            // Reject/retire this connection, never replay its query: a write may have committed before its reply was lost.
+            void db.end({ timeout: 0 }).catch(() => {});
+            reject(Object.assign(new Error('relay query reply timed out; outcome unknown'), { code: 'CB_NO_ANSWER' }));
+          }, o.queryTimeoutMs ?? RELAY_QUERY_TIMEOUT_MS);
+        })]);
+      } finally { clearTimeout(timer); }
+    } };
+    const db = { listen: listener.listen.bind(listener),
+      end: async (options?: { timeout?: number }) => { await Promise.allSettled([listener.end(options), queryDb?.end(options)]); } };
+    return { board: queries as any, marks: queries as any, forward: queries as any, url: databaseUrl(), db, api: null };
   }
-  const api = apiBoard({ url: via.url, keyFile: via.keyFile, code: o.code });
+  const api = apiBoard({ url: via.url, keyFile: via.keyFile, code: o.code, replyTimeoutMs: RELAY_QUERY_TIMEOUT_MS });
   // a call the board did not take (too many at once from this machine's key, a restart) is sent again. A mark that is
   // lost has the same lines pushed again, so it is tried past the per-minute limit's window
   const again = (budgetMs: number) => withConnectRetry(api, { budgetMs, sleep: o.sleep, now: o.now });
