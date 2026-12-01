@@ -736,7 +736,6 @@ test('#5010: long runs of assignments and variables are judged quickly', () => {
     winSeat(long);
     assert.ok(Date.now() - t0 < 5000, `${long.slice(0, 40)}: ${Date.now() - t0} ms`);
   }
-||||||| cb47c194
 
 // #5143: Codex's own sub-agent tools (namespace collaboration; names as the hook sends them, namespace and name joined, as
 // clockcurr_time and webrun are; B1's live capture: collaborationspawn_agent). They are named, and refused in a board seat, for
