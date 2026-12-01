@@ -2485,6 +2485,12 @@ function pipeOwnPath(name, rest) {
 // writer writes is its own business: Add-Content log.txt "checked $f" and Set-Content out.txt $f.Name stay allowed. The
 // cost: a computed target (Set-Content $path x, Remove-Item (Join-Path $d x)) is refused in such a command; write the
 // target plainly. ls and dir are left out (a Mac's shell has them too)
+// the writers PIPE_WRITER names, and the ones that write a file named by a target word: Tee-Object -FilePath, Export-Csv and
+// Export-Clixml, Compress-Archive and Expand-Archive -DestinationPath, Invoke-WebRequest and Invoke-RestMethod -OutFile. Tools that
+// take no target word (git, npm, pip, tee) are left to the fence's own rules
+const TAINT_WRITER = new RegExp(PIPE_WRITER.source.replace('(remove-item|', '(tee-object|export-csv|epcsv|export-clixml|compress-archive|expand-archive|invoke-webrequest|iwr|invoke-restmethod|irm|remove-item|'), 'i');
+const TAINT_VALUE_OPTION = /^-(?:uri|method|headers|body|contenttype|timeoutsec|useragent|compressionlevel|maximumredirection|proxy|websession)$/i;
+const TAINT_SWITCH = /^-(?:usebasicparsing|useb|notypeinformation|skipcertificatecheck)$/i;
 const TAINT_ITEM = /(?<![\w-])(?:get-item|gi|get-childitem|gci|resolve-path|rvpa|convert-path|cvpa|get-itemproperty|gp)(?![\w-])|\[(?:system\.)?io\.(?:file|fileinfo|directory|directoryinfo)\]|new-object[ \t]+(?:-typename[ \t]+)?[\x22\x27]?(?:system\.)?io\.(?:fileinfo|directoryinfo)/i;
 // a .NET call that writes, moves, copies, deletes or opens for writing: [IO.File]'s and [IO.Directory]'s statics, a StreamWriter,
 // BinaryWriter or FileStream (::new or New-Object) and Microsoft.VisualBasic's FileSystem. Each call's arguments are read to 300
@@ -2516,7 +2522,7 @@ const STAGE_WORD = /[\x22][^\x22]*[\x22]|\x27[^\x27]*\x27|[^\s]+/g;
 // a writer's own target: -Path, -LiteralPath, -FilePath, or the first word that is no option (and no option's value); a copy or
 // move writes its -Destination or its second word. An option the guard does not know makes the target unknown
 function ownTarget(name, rest) {
-  const kind = /^(?:copy-item|cpi|cp|copy)$/i.test(name) ? 'copy' : /^(?:move-item|mi|mv|move)$/i.test(name) ? 'move' : /^(?:rename-item|rni|ren)$/i.test(name) ? 'rename' : 'one';
+  const kind = /^(?:copy-item|cpi|cp|copy)$/i.test(name) ? 'copy' : /^(?:move-item|mi|mv|move)$/i.test(name) ? 'move' : /^(?:rename-item|rni|ren)$/i.test(name) ? 'rename' : /^(?:compress-archive|expand-archive)$/i.test(name) ? 'archive' : /^(?:invoke-webrequest|iwr|invoke-restmethod|irm)$/i.test(name) ? 'outfile' : 'one';
   const words = (rest.replace(/\s*\}\s*$/, '').match(STAGE_WORD) ?? []).slice(0, 40);
   const positional = [];
   let path, dest, newName;
@@ -2527,28 +2533,33 @@ function ownTarget(name, rest) {
     const value = colon < 0 || spaced ? words[i + 1] : w.slice(colon + 1);
     if ((kind === 'copy' || kind === 'move') && /^-destination$/i.test(option)) dest = value;
     else if (kind === 'rename' && /^-newname$/i.test(option)) newName = value;
+    else if (kind === 'archive' && /^-destinationpath$/i.test(option)) dest = value;
+    else if (kind === 'outfile' && /^-outfile$/i.test(option)) dest = value;
     else if (PIPE_PATH_OPTION.test(option)) path = value;
-    else if (PIPE_SWITCH.test(option)) { if (spaced) i++; continue; }
-    else if (!PIPE_VALUE_OPTION.test(option)) return undefined;
+    else if (PIPE_SWITCH.test(option) || TAINT_SWITCH.test(option)) { if (spaced) i++; continue; }
+    else if (!PIPE_VALUE_OPTION.test(option) && !TAINT_VALUE_OPTION.test(option)) return undefined;
     if (colon < 0 || spaced) i++;
   }
   // the paths the command acts on, each of which must be plain and unfenced. A move or a rename takes its SOURCE away, so the source
   // must be given too: with only a destination (Move-Item -Destination x, Rename-Item -NewName x) the item that comes down the
   // pipe is the one moved. A copy only reads its source, so a destination alone will do
   if (kind === 'one') return [path ?? positional[0]];
+  // an archive writes (or expands into) its destination: -DestinationPath or the second word. A web call writes only with -OutFile
+  if (kind === 'archive') return [dest ?? (path === undefined ? positional[1] : positional[0])];
+  if (kind === 'outfile') return dest === undefined ? [] : [dest];
   const second = dest ?? (path === undefined ? positional[1] : positional[0]);
   if (kind === 'copy') return [second ?? (path ?? positional[0])];
   if (kind === 'move') return [path ?? positional[0], second];
   return [path ?? positional[0], newName ?? positional[1]].filter((x, i) => i === 0 || x !== undefined);
 }
 // does this segment, in a command that holds a fenced item, write somewhere other than a plain unfenced word?
-function taintedWrite(seg, genericWrite) {
-  const m = PIPE_WRITER.exec(seg);
+function taintedWrite(seg) {
+  const m = TAINT_WRITER.exec(seg);
   // (piped input only supplies content: a writer with a plain unfenced path of its own writes only there, as #5124 reads it)
   if (m) {
     const own = ownTarget(m[1], seg.slice(m.index + m[0].length));
     if (!own || !own.every(plainTarget)) return true;
-  } else if (!DOTNET_ANY.test(seg) && genericWrite()) return true;
+  }
   DOTNET_HEAD.lastIndex = 0;
   for (let h; (h = DOTNET_HEAD.exec(seg));) {
     const args = seg.slice(h.index + h[0].length, h.index + h[0].length + 300);
@@ -5023,6 +5034,9 @@ function segmentsWrite(text, printed, parent, statements) {
   let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
   const pushed = [];
   let itemSeen = false;
+  if (!statements && TAINT_ITEM.test(text) && guarded) {
+    for (const m of text.matchAll(SEGMENTS)) if (TAINT_ITEM.test(m[0]) && fencePath(m[0])) { itemSeen = true; break; }
+  }
   const reads = plainReads(text), judge = statements ? statementJudge(fencePath) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   for (const { 0: line, index } of text.matchAll(SEGMENTS)) {
@@ -5067,9 +5081,9 @@ function segmentsWrite(text, printed, parent, statements) {
     const names = direct;
     guarded ||= names || inFence;
     // #5154: after an item command on a fenced path, a writer needs a plain unfenced target
-    if (direct && TAINT_ITEM.test(seg)) itemSeen = true;
-    if (itemSeen && (PIPE_WRITER.test(seg) || DOTNET_ANY.test(seg) || seg.includes('>') || writes(seg, printed, () => reads(index)))
-      && taintedWrite(seg, () => writes(seg, printed, () => reads(index)))) return FENCE;
+    // (decided over the whole command before any writer is judged: a writer written before the item command can run after it, in a
+    // loop, a filter or a script block; the cost: rm $x; $x = gi F is refused)
+    if (itemSeen && (TAINT_WRITER.test(seg) || DOTNET_ANY.test(seg) || seg.includes('>')) && taintedWrite(seg)) return FENCE;
     if (piped && pipeWrites(seg)) return FENCE;
     object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
     [from, end] = [names || inFence || piped, index + line.length];

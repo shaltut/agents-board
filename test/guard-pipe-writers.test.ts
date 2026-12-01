@@ -170,7 +170,7 @@ test('#5154: after an item command on a fenced path a writer needs a plain unfen
     // a computed or fenced target after the item command
     `gi ${F} | Out-Null; $d = 'out.txt'; Set-Content $d x`, `gi ${F} | Out-Null; Set-Content (Join-Path . x) y`, `gi ${F} | Out-Null; echo hi > $out`, `gi ${F} | Out-Null; echo hi > ${F}`,
     `gi ${F} | Out-Null; Remove-Item ${F}`, `gi ${F} | Out-Null; Set-Content -Path ${F} -Value x`, `gi ${F} | Out-Null; [IO.File]::WriteAllText($p, 'x')`, `gi ${F} | Out-Null; [IO.File]::Delete(${F})`,
-    `gi ${F} | Out-Null; tee out.txt`, `gi ${F} | Out-Null; Set-Content`, `gi ${F} | Out-Null; Set-Content -Bogus y x`,
+    `gi ${F} | Out-Null; Set-Content`, `gi ${F} | Out-Null; Set-Content -Bogus y x`,
     `Get-ItemProperty ${F} | Out-Null; Remove-Item $x`, `Resolve-Path ${F} | Out-Null; Remove-Item $x`, `Convert-Path ${F} | Out-Null; Remove-Item $x`, `gci .claude | Out-Null; Remove-Item $x`,
     `[IO.FileInfo]::new('${F}') | Out-Null; Remove-Item $x`,
   ];
@@ -200,6 +200,28 @@ test('#5154: a move or rename with no source of its own takes the piped item awa
   const allowed = [
     `gi ${F} | Copy-Item -Destination backup.json`, `gi ${F} | Move-Item x y`, `gi ${F} | Rename-Item a -NewName b`, `gi ${F} | Set-Content -Path out.txt`, `gi ${F} | Out-File list.txt`,
     `gi ${F} | Add-Content -LiteralPath log.txt`, `gi ${F} | Copy-Item dest.json`, `gi ${F} | Move-Item -Path a -Destination b`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
+// #5154 round three, second check: tools with no target word are left to the fence's rules; target-word writers are read; a writer written before the item command is judged too
+test('#5154: git, npm and pip stay allowed beside an item command; Tee-Object, Export-*, archives and -OutFile are read for their target; a writer before the item command is judged', () => {
+  const F = '.claude/settings.json';
+  const refused = [
+    `gi ${F} | Out-Null; Tee-Object -FilePath $x`, `gi ${F} | Out-Null; Tee-Object $x`, `gi ${F} | Out-Null; Export-Csv $p`, `gi ${F} | Out-Null; Export-Clixml -Path $p`, `gi ${F} | Out-Null; epcsv $p`,
+    `gi ${F} | Out-Null; Compress-Archive a $dest`, `gi ${F} | Out-Null; Compress-Archive -Path a -DestinationPath $d`, `gi ${F} | Out-Null; Expand-Archive z $d`, `gi ${F} | Out-Null; Expand-Archive -Path z`,
+    `gi ${F} | Out-Null; iwr https://x -OutFile $o`, `gi ${F} | Out-Null; Invoke-WebRequest https://x -OutFile ${F}`, `gi ${F} | Out-Null; irm https://x -Bogus y -OutFile o.txt`, `gi ${F} | Out-Null; Tee-Object -FilePath ${F}`,
+    // a writer written before the item command that runs after it
+    `rm $x; $x = gi ${F}`, `foreach ($i in 1) { Remove-Item $x; $x = gi ${F} }`, `$b = { Remove-Item $x }; $x = gi ${F}; & $b`, `$x = gi ${F}; & { Remove-Item $x }`, `filter f { Remove-Item $_ }; gi ${F} | f`,
+    `while ($i -lt 1) { Set-Content $x y; $x = gi ${F}; $i++ }`, `[IO.File]::Delete($x); $x = gi ${F}`, `echo hi > $out; gi ${F} | Out-Null`,
+  ];
+  const allowed = [
+    `gi ${F} | Out-Null; git add -A; git status`, `gi ${F} | Out-Null; npm install`, `gi ${F} | Out-Null; git pull; git stash`, `gi ${F} | Out-Null; pip install x`, `gi ${F} | Out-Null; tee out.txt`,
+    `gi ${F} | Out-Null; Tee-Object -FilePath log.txt`, `gi ${F} | Out-Null; Export-Csv out.csv`, `gi ${F} | Out-Null; Export-Clixml -Path o.xml`, `gi ${F} | Out-Null; Compress-Archive src out.zip`,
+    `gi ${F} | Out-Null; Compress-Archive -Path src -DestinationPath out.zip -Force`, `gi ${F} | Out-Null; Expand-Archive z.zip dest`, `gi ${F} | Out-Null; iwr https://x -OutFile page.html`, `gi ${F} | Out-Null; iwr https://x -UseBasicParsing`,
+    `gi ${F} | Out-Null; irm https://x`, `rm out.txt; $x = gi ${F}`, `$x = gi notes.txt; rm $y`,
   ];
   for (const role of ['builder', 'reviewer', 'lead']) {
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
