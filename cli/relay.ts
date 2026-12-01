@@ -38,6 +38,7 @@ import { writeFault } from '../kit/fault-line.mjs';
 import { readReceipt, writeReceipt, RECEIPT_RETRY_MS, type DeliveryReceipt, type ReceiptMark } from './relay-receipt.ts';
 import { isNetworkError } from './survive.ts';
 import { relayLoadGate } from './relay-reload.ts';
+import { cooperativeRestart, restartRequested, clearRestart, RESTART_GRACE_MS } from './relay-restart.ts';
 
 // the path this relay was started with: a release flip (cb update) changes what it points at (started-as.ts)
 const SELF = startedAs(process.argv[1], import.meta.filename);
@@ -56,6 +57,8 @@ const LOCK = join(tmpdir(), `cb-relay-${key}.pid`);
 const LOG = join(tmpdir(), `cb-relay-${key}.log`);
 const HELD = join(tmpdir(), `cb-relay-${key}.held`); // #4630: the held copy, for the next relay in this pane
 const RECEIPT = join(tmpdir(), `cb-relay-${key}.receipt`);
+const RESTART = join(tmpdir(), `cb-relay-${key}.restart`);
+const STARTED_AT = Date.now();
 const log = (m: string) => { try { appendFileSync(LOG, `${new Date().toISOString()} ${m}\n`); } catch {} };
 
 const AGENT = flag('--agent') || process.env.CB_AGENT || 'claude';
@@ -129,7 +132,7 @@ if (!process.argv.includes('--child')) {
   }
   if (process.argv.includes('--restart')) {
     const old = seatLockHolder(LOCK); // only a fresh lock's pid is a relay: a stale one's may be any process by now
-    if (old && old !== process.pid) try { process.kill(old); } catch {}
+    if (old && old !== process.pid) process.exit(await cooperativeRestart({ lock: LOCK, file: RESTART, pid: old, relaunch, log }) ? 0 : 1);
     writeFileSync(LOCK, '');
   }
   relaunch();
@@ -156,7 +159,7 @@ const CODE = [SELF, join(HERE, 'bridge.ts'), join(HERE, '..', 'server', 'db.ts')
   join(HERE, 'notice-hold.ts'), join(HERE, 'held-copy.ts'), // review 98 L4; #3221: HOLD_MS lives there; #4630
   join(HERE, 'board.ts'), join(HERE, '..', 'server', 'ops.ts'), join(HERE, '..', 'server', 'rpc.ts'), // #3222: every board call
   join(HERE, 'relay-board.ts'), join(HERE, 'transport.ts'), join(HERE, 'connect-retry.ts'), join(HERE, 'notice-wake.ts'),
-  join(HERE, 'relay-crash.ts'), join(HERE, 'relay-receipt.ts'), join(HERE, 'relay-reload.ts'), join(HERE, 'relay-load.mjs'), join(HERE, 'survive.ts')];
+  join(HERE, 'relay-crash.ts'), join(HERE, 'relay-receipt.ts'), join(HERE, 'relay-restart.ts'), join(HERE, 'relay-reload.ts'), join(HERE, 'relay-load.mjs'), join(HERE, 'survive.ts')];
 const VERSION = createHash('sha1').update(CODE.map((f) => { try { return readFileSync(f); } catch { return ''; } }).join('\0')).digest('hex').slice(0, 7);
 const own = openRelayBoard(via, { app: `cb-relay/${VERSION}`, code: VERSION });
 const board = own.board;
@@ -171,6 +174,20 @@ let restartDeferred = false;
 let restartStarted = 0;
 let receiptLoaded = false, receiptSaved = true;
 let receipt: DeliveryReceipt | undefined;
+let stopping = false, checkPushing = false;
+let stopDone: Promise<void> | undefined;
+let unbridge = async () => {};
+// Diagnostic IDs only: report an unsettled paste on a forced signal exit without retaining message bodies.
+// Keep the total count and only the last 100 IDs so a permanent SQL rejection cannot grow this list forever.
+let pastedLines = 0;
+const pastedIds: string[] = [];
+function rememberPasted(kind: string, ids: unknown[]) {
+  const safe = ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0);
+  pastedLines += safe.length;
+  pastedIds.push(...safe.map((id) => `${kind}:${id}`));
+  if (pastedIds.length > 100) pastedIds.splice(0, pastedIds.length - 100);
+}
+function clearPasted() { pastedLines = 0; pastedIds.length = 0; }
 
 // #4352: the commit this relay's code is (the real folder of its path: an installed version's, or a checkout's HEAD),
 // on the seat's row for the Today page's "seats on other code" line. Sent after an inbox read (the row exists then) and
@@ -260,6 +277,8 @@ async function effect<T>(run: () => Promise<T>): Promise<T> {
 }
 const mark = (fn: string, args: Record<string, unknown>, db = board) => effect(() => call(fn, args, db));
 const deliver = (...args: Parameters<typeof adapter.deliver>) => effect(async () => {
+  if (stopping && !checkPushing) throw STOPPED;
+  checkPushing = true;
   const started = Date.now();
   const result = await adapter.deliver(...args);
   if (!result?.unconfirmed) return;
@@ -342,6 +361,7 @@ async function flushReceipt(): Promise<boolean> {
       requireSeat();
       try { rmSync(RECEIPT, { force: true }); } catch { receiptFault(r, 'cleanup'); }
       receipt = undefined; receiptSaved = true; markRetryAt = 0; markRetryDelay = 1000;
+      clearPasted();
       return true;
     } catch (e: any) {
       if (e === STOPPED || leaving || lockPid() !== process.pid) throw STOPPED;
@@ -352,13 +372,26 @@ async function flushReceipt(): Promise<boolean> {
   receiptFault(r);
   return false;
 }
+function stopWork(): Promise<void> {
+  if (stopDone) return stopDone;
+  stopping = true;
+  // An unread reply must never begin a paste during cleanup. A paste already in progress must finish through its
+  // marks (or durable receipt) before we release the seat; merely waiting for the current effect rejected those marks.
+  if (!checkPushing && !(receipt && !receiptSaved)) leaving = true;
+  return stopDone = (async () => {
+    await checkDone;
+    await Promise.allSettled([...effects]);
+    while (receipt && !receiptSaved && lockPid() === process.pid) {
+      await flushReceipt();
+      if (!receiptSaved) await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    leaving = true;
+  })();
+}
 // #4942: an error nothing caught used to end the relay with no line anywhere (cli/relay-crash.ts). The held file needs
 // no write here: it follows what is held (saveCopies)
 watchCrashes({ log, leaving: async () => {
-  leaving = true;
-  // The normal watchdog stops when leaving is set. Keep the lock fresh while an in-flight push/mark finishes.
-  const fresh = setInterval(touch, 2000);
-  try { await Promise.allSettled([...effects]); } finally { clearInterval(fresh); release(); }
+  try { await stopWork(); await unbridge(); } finally { release(); }
 }, taken: () => !!seatLockHolder(LOCK),
   tell: (why) => call('relay_exit', { machine: M, pane: PANE, why }, board) });
 /** Pushes what a copy has that the board no longer returns in this read (that rest the read itself delivers). */
@@ -509,7 +542,7 @@ let foreign: string | undefined; // the name already said not to be this machine
 let failed = 0, failedSince = 0;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 async function check(repairReceipt = false) {
-  if (leaving || (restarting && !repairReceipt) || lockPid() !== process.pid) return;
+  if (leaving || ((restarting || stopping) && !repairReceipt) || lockPid() !== process.pid) return;
   if (busy) { again = true; return; }
   busy = true;
   let finish!: () => void;
@@ -528,6 +561,7 @@ async function check(repairReceipt = false) {
     }
     if (receipt && !await flushReceipt()) { retryTimer = setTimeout(check, 2000); return; }
     do {
+      checkPushing = false;
       requireSeat();
       again = false;
       // a dead agent gets no heartbeat and no delivery; the watchdog (below) decides when the relay leaves
@@ -643,10 +677,18 @@ async function check(repairReceipt = false) {
       const push = i.asks?.length || i.answers.length || i.sent_back?.length || i.events.length || read.length || i.next_work.length || i.memory?.length;
       if (push) {
         sending = true;
-        for (const m of typed) await deliver(seat, String(m.summary), { raw: true });
+        for (const m of typed) { await deliver(seat, String(m.summary), { raw: true }); rememberPasted('event', [m.id]); }
         // only what is left over gets the board's wrapper (a lone typed line must not add an empty "[Agents Board]")
-        if (i.asks?.length || i.answers.length || i.sent_back?.length || i.events.length || read.length > typed.length || i.next_work.length || i.memory?.length)
+        if (i.asks?.length || i.answers.length || i.sent_back?.length || i.events.length || read.length > typed.length || i.next_work.length || i.memory?.length) {
           await deliver(seat, format(i));
+          const rawIds = new Set(typed.map((m: any) => Number(m.id)));
+          rememberPasted('event', read.filter((id) => !rawIds.has(id)));
+          rememberPasted('event', i.events.map((x: any) => x.id));
+          rememberPasted('memory', (i.memory ?? []).map((x: any) => x.id));
+          rememberPasted('ask', (i.asks ?? []).map((x: any) => x.id));
+          rememberPasted('answer', [...i.answers, ...(i.sent_back ?? [])].map((x: any) => x.id));
+          rememberPasted('task', i.next_work.map((x: any) => x.id));
+        }
       }
       requireSeat();
       heldFor = undefined;
@@ -683,8 +725,9 @@ async function check(repairReceipt = false) {
       else for (const m of marks) await mark(m.fn, m.args, own.marks);
       requireSeat();
       after = Number(i.last_event);
+      if (!receipt) clearPasted();
       await sendCode();
-    } while (again && !restarting);
+    } while (again && !restarting && !stopping);
     // said once: without this line a log whose last words are a failure reads as a relay that died there (#4942)
     if (failed && heard) {
       log(`reading the board again after ${failed} failed checks over ${Math.round((Date.now() - failedSince) / 1000)} s`);
@@ -701,10 +744,11 @@ async function check(repairReceipt = false) {
     if (!sending && failed <= 4) retryTimer = setTimeout(() => { check(); }, 1000 * 2 ** failed);
   } finally {
     busy = false;
+    checkPushing = false;
     checkDone = undefined;
     finish();
     // A bounded drain can overrun on a slow mark. Retry as soon as that check ends, even between watchdog ticks.
-    if (restarting) queueMicrotask(watchdog);
+    if (restarting && !stopping) queueMicrotask(watchdog);
   }
 }
 
@@ -733,7 +777,6 @@ log(`relay ${VERSION} up for ${PANE}@${M}${own.api ? ', on the worker API' : ''}
 orphans = readCopies(HELD, Date.now());
 sweepHeld(tmpdir(), Date.now()); // review 106 L2: other panes' files too old to push
 if (orphans.length) log(`found ${copyCount(orphans)} held notices from the last relay in this pane`);
-let unbridge = async () => {};
 // Board updates reach running sessions: when this code changes (and has settled), hand over to a fresh relay.
 const version = () => CODE.map((f) => { try { return statSync(f).mtimeMs; } catch { return 0; } });
 const born = version().join();
@@ -745,32 +788,39 @@ let receiptRepairAt = 0;
 
 // #3221 round 3 R1, #4630: a relay that exits leaves its copies in the seat's held file, so the next relay in this pane
 // (a new agent's, started after this one left) still has them. The log says how many, never what.
-const keepCopies = () => {
+function keepCopies() {
+  if (lockPid() !== process.pid) return; // signal cleanup must not overwrite the next holder's notices
   const cs = [...orphans, ...(heldFor ? [heldFor] : [])], n = copyCount(cs);
   try { writeCopies(HELD, cs); if (n) log(`leaving: kept ${n} held notices for the next relay in this pane`); }
   catch { if (n) log(`leaving: dropped ${n} held notices (the held file could not be written)`); }
-};
+}
 
 /** The agent is gone: clear what it handed over, free the seat, and hand it to a new agent in the same pane if one
  *  wrote its endpoint meanwhile (its hook's relay child may have left on this relay's lock).
  *  seatTaken: the lock names another relay (this one's looked stale, or --restart cleared it). The agent may be alive
  *  and served by that relay, so its endpoint and the lock stay; this relay only closes its own bridge. */
-async function leave(seatTaken = false) {
+let leaveDone: Promise<void> | undefined;
+function leave(seatTaken = false): Promise<void> {
+  if (leaveDone) return leaveDone;
+  const oldSocket = lastSocket;
   log(seatTaken ? 'seat lock taken by another relay; exiting' : 'agent gone; exiting');
-  if (!seatTaken) keepCopies(); // review 106 L1: the relay that took the seat read the file already, and serves this agent
-  try {
-    if (seatTaken) { await unbridge(); return; }
-    if (claude && lastSocket) clearClaudeEndpoint(M, PANE, lastSocket);
-    release();
-    await unbridge();
-    if (await agentAlive()) { log('a new session holds the seat; handing over'); relaunch(); }
-  } finally { process.exit(0); }
+  return leaveDone = (async () => {
+    try {
+      await stopWork();
+      if (seatTaken || lockPid() !== process.pid) { await unbridge(); return; }
+      keepCopies();
+      if (claude && oldSocket) clearClaudeEndpoint(M, PANE, oldSocket);
+      release();
+      await unbridge();
+      if (await agentAlive()) { log('a new session holds the seat; handing over'); relaunch(); }
+    } finally { process.exit(0); }
+  })();
 }
 
 // #5190: keep the heartbeat independent of liveness queries and pending shutdown work.
 // #4786: the model the seat really runs, once a minute, once the agent has been seen up
 setInterval(() => {
-  if (leaving || restarting || !watch.seenAlive) return;
+  if (leaving || restarting || stopping || !watch.seenAlive) return;
   readRunningModel({ adapter, pane: PANE, read: (args) => realRun(null, args, 10_000), save: (model) => mark('seat_model', { machine: M, pane: PANE, model }) })
     .catch((e: any) => log(`running model not saved: ${e?.message ?? e}`));
 }, 60_000);
@@ -800,11 +850,11 @@ async function watchdog() {
   if (leaving || ticking) return;
   ticking = true;
   try {
-    if (lockPid() !== process.pid) { leaving = true; await leave(true); return; }
+    if (lockPid() !== process.pid) { void leave(true); return; }
     touch();
     const alive = await agentAlive();
     if (leaving) return;
-    if (lockPid() !== process.pid) { leaving = true; await leave(true); return; }
+    if (lockPid() !== process.pid) { void leave(true); return; }
     const step = watchdogStep(watch, alive, Date.now());
     if (!alive && step.state.dead === 1 && watch.dead === 0) log('watchdog: agent not alive (leaves if the next reading agrees)');
     watch = step.state;
@@ -813,15 +863,17 @@ async function watchdog() {
       // once, so no cb call of the new session is handed it, and let the board reset the row now, not at the next poll
       if (lastSession !== undefined && sessionNow() !== lastSession) { log('a new session in the seat; checking'); forget(); check(); }
     }
-    if (step.leave) { leaving = true; await leave(); return; }
+    if (step.leave) { void leave(); return; }
+    if (stopping) return;
     const v = version(), newCode = v.join() !== born && Date.now() - Math.max(...v) > 3000;
     // new code, or .env or the key file now naming another way to the board (page 3222 3.8)
-    const next = restartFor(via, newCode);
+    const requested = restartRequested(RESTART, process.pid, STARTED_AT);
+    const next = restartFor(via, newCode || requested);
     if (!next || 'stay' in next) { restarting = false; restartDeferred = false; }
     if (next && 'stay' in next && stayed !== next.stay) log(`relay code changed; not restarting: ${stayed = next.stay}`);
     if (next && 'restart' in next) {
       if (newCode && !loadReady(v.join())) { restarting = false; restartDeferred = false; return; }
-      if (!restarting) { log(`${next.restart}; restarting`); restartStarted = Date.now(); restarting = true; }
+      if (!restarting) { log(`${requested ? 'relay restart requested' : next.restart}; restarting`); restartStarted = Date.now(); restarting = true; }
       // #5190: keep the intent sticky, but never await a drain inside this watchdog. Ownership, liveness and session
       // checks continue every tick. The check's finally triggers another tick as soon as its marks finish.
       if (busy || (receipt && !receiptSaved)) {
@@ -836,6 +888,7 @@ async function watchdog() {
         return;
       }
       keepCopies();
+      clearRestart(RESTART, process.pid);
       release(); leaving = true;
       unbridge().finally(() => { relaunch(); process.exit(0); });
       return;
@@ -843,12 +896,40 @@ async function watchdog() {
   } finally { ticking = false; }
 }
 setInterval(watchdog, 2000);
+// A signal must end the process even if both receipt persistence and post-paste marks are unavailable (#5190 c).
+// A repeated line after that double failure is preferable to a relay outliving its pane and holding the seat.
+const SIGNAL_DRAIN_MS = 20_000;
+let signalled = false;
+for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => {
+  if (signalled) return;
+  signalled = true; log(`stopped by ${s}; draining before exit`);
+  // A single inbox can contain several sequential submissions; give a started push the explicit-restart grace.
+  const drainMs = checkPushing ? RESTART_GRACE_MS : SIGNAL_DRAIN_MS;
+  const limit = setTimeout(() => {
+    if (pastedLines > 0) {
+      const msg = `signal drain deadline: ${pastedLines} pasted lines lack complete marks; ids ${pastedIds.join(', ')}; replacement may re-paste; inspect the pane`;
+      log(msg);
+      writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'SIGNAL_DELIVERY_UNCONFIRMED', msg,
+        machine: M, pane: PANE, actor: receipt?.scope.actor ?? seat.actor ?? null, agent: adapter.kind,
+        release: codeNow()?.slice(0, 10), ms: drainMs, exit: 1 });
+    } else log('signal drain deadline reached; exiting');
+    leaving = true;
+    keepCopies(); release();
+    void unbridge();
+    process.exit(1);
+  }, drainMs);
+  const finishSignal = async (code: number) => {
+    keepCopies(); release(); await unbridge();
+    clearTimeout(limit); // the same overall bound covers bridge cleanup too
+    process.exit(code);
+  };
+  void stopWork().then(() => finishSignal(0), () => finishSignal(1));
+});
 // #5190: register safety polling before the initial receipt recovery, which may itself need a full retry budget.
 await check();
 // this session's cb calls run on this connection (bridge.ts): no connect of their own
-unbridge = leaving || lockPid() !== process.pid ? async () => {} : await serveBridge(own.forward, key, own.url, log, {
+unbridge = leaving || stopping || lockPid() !== process.pid ? async () => {} : await serveBridge(own.forward, key, own.url, log, {
   binding: heldBinding,
   served: (fn) => { if (fn === 'iam') { forget(); check(); } },
 }).catch((e) => { log(`bridge failed: ${e?.message}`); return async () => {}; });
-for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => { log(`stopped by ${s}; exiting`); unbridge().finally(() => process.exit(0)); setTimeout(() => process.exit(0), 500); });
 setInterval(check, 30_000); // safety net if a notify is missed while reconnecting
