@@ -3520,14 +3520,15 @@ function sourcesInput(seg) {
   return /^\/(?:dev|proc)(?:\/|$)/i.test(parts.join('/'));
 }
 const PIPE_END = /(?<!\|)\|&?[\s{}]*$/;
+function segmentRunsShell(text) {
+  const names = (text.replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
+  // script runs a shell on its input; further on in a stage the word is only a name (tee script)
+  // (and source or . of the stdin device, which runs what it is given)
+  const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(text);
+  return shell && !SEARCHES.has(names[0]) && !runsOwnCode(text.match(GIT_TOKEN) ?? []);
+}
 function stdinFed(raw, segments) {
-  const runs = segments.map((m) => {
-    const names = (m[0].replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
-    // script runs a shell on its input; further on in a stage the word is only a name (tee script)
-    // (and source or . of the stdin device, which runs what it is given)
-    const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(m[0]);
-    return shell && !SEARCHES.has(names[0]) && !runsOwnCode(m[0].match(GIT_TOKEN) ?? []);
-  });
+  const runs = segments.map((m) => segmentRunsShell(m[0]));
   let lastPiped = 0, pending = false, end = 0;
   for (const [k, m] of segments.entries()) {
     pending ||= PIPE_END.test(raw.slice(end, m.index));
@@ -3537,7 +3538,7 @@ function stdinFed(raw, segments) {
     // the & of 2>&1 and the braces of xargs -I{} cut a stage in two: its tail is the same stage
     pending &&= /[<>]$/.test(m[0]) || raw[end] === '{' || raw[end] === '}';
   }
-  return (k) => k < lastPiped || (runs[k] && segments[k][0].includes('<<<'));
+  return Object.assign((k) => k < lastPiped || (runs[k] && segments[k][0].includes('<<<')), { runs });
 }
 // the command lines a fed segment hands over: each quoted word, each here-string word (quoted or not), and what echo or
 // printf print. null: a printf whose output is too long to work out
@@ -3546,8 +3547,36 @@ const FEED_PRINTERS = new Set(['echo', 'printf', 'write-output', 'write-host']);
 // are verbatim; inside double quotes only \$, a backtick, \", \\ and a newline lose their backslash; $'..' reads its escapes and
 // $".." is a double-quoted string. One pass
 const SHELL_ESCAPED_IN_DOUBLE = new Set(['$', '\x60', '"', '\\', '\n']);
-function handedOn(word) {
+function handedOn(word, ctx = null) {
   let out = '';
+  // an expansion outside single quotes. With a ctx ({ vars, sub, unknown }) it is replaced by what it holds; one that cannot be
+  // read marks the ctx unknown and leaves nothing. Without one the text stays as written. Returns [text, last index used]
+  const expand = (i) => {
+    const near = word.slice(i, i + 80);
+    let end, value;
+    if (word[i] === '\x60') {
+      end = word.indexOf('\x60', i + 1);
+      if (end < 0) end = word.length;
+      value = ctx.sub(word.slice(i + 1, end));
+    } else if (word[i + 1] === '(') {
+      let depth = 1, j = i + 2;
+      for (; j < word.length && j < i + 1200; j++) { if (word[j] === '(') depth++; else if (word[j] === ')' && !--depth) break; }
+      end = j;
+      value = word[i + 2] === '(' || depth ? null : ctx.sub(word.slice(i + 2, j));
+    } else {
+      const named = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/.exec(near);
+      const other = named ? null : /^\$(?:\{[^}]*\}?|[0-9@*#?!$-])/.exec(near);
+      if (!named && !other) return null; // a $ on its own is text
+      end = i + (named ?? other)[0].length - 1;
+      value = named ? ctx.vars.get(named[1] ?? named[2]) : null;
+    }
+    if (value === null || value === undefined) { ctx.unknown = true; value = ''; }
+    return [value, end];
+  };
+  const expansion = (i) => {
+    if (!ctx || (word[i] !== '$' && word[i] !== '\x60')) return null;
+    return expand(i);
+  };
   for (let i = 0; i < word.length; i++) {
     const c = word[i];
     if (c === '\\') { if (i + 1 < word.length && word[i + 1] !== '\n') out += word[++i]; else i++; } else if (c === "'") {
@@ -3556,7 +3585,9 @@ function handedOn(word) {
       i = end < 0 ? word.length : end;
     } else if (c === '"') {
       for (i++; i < word.length && word[i] !== '"'; i++) {
-        if (word[i] === '\\' && i + 1 < word.length && SHELL_ESCAPED_IN_DOUBLE.has(word[i + 1])) { if (word[++i] !== '\n') out += word[i]; } else out += word[i];
+        if (word[i] === '\\' && i + 1 < word.length && SHELL_ESCAPED_IN_DOUBLE.has(word[i + 1])) { if (word[++i] !== '\n') out += word[i]; continue; }
+        const e = expansion(i);
+        if (e) { out += e[0]; i = e[1]; } else out += word[i];
       }
     } else if (c === '$' && (word[i + 1] === "'" || word[i + 1] === '"')) {
       if (word[i + 1] === '"') continue; // the quote that follows is read as a double quote
@@ -3564,7 +3595,10 @@ function handedOn(word) {
       for (; j < word.length && word[j] !== "'"; j++) { if (word[j] === '\\' && j + 1 < word.length) raw += word[j++]; raw += word[j]; }
       out += decodeEscapes(raw);
       i = j;
-    } else out += c;
+    } else {
+      const e = expansion(i);
+      if (e) { out += e[0]; i = e[1]; } else out += c;
+    }
   }
   return out;
 }
@@ -3582,9 +3616,39 @@ const decodeEscapes = (t) => t.replace(/\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1
   });
 // the format is used again while arguments remain. Each round adds its own text, so the room bounds the work. decode: the
 // escapes are read as printf reads them (#4859); a precision (%.4s) cuts the argument to that many characters
-function printfOutput([format = '', ...args], room, decode = false) {
+// the words of a text as the shell cuts them: at blanks outside quotes, a $( ) and backticks, which stay inside their word. One pass
+function shellWords(text) {
+  const words = [];
+  let start = -1, quote = '', depth = 0, tick = false;
+  for (let i = 0; i <= text.length; i++) {
+    const c = i < text.length ? text[i] : ' ';
+    const blank = c === ' ' || c === '\t' || c === '\n' || c === '\r';
+    if (start < 0) { if (!blank) start = i; else continue; }
+    if (c === '\\' && quote !== "'" && i + 1 < text.length) { i++; continue; }
+    if (quote) { if (c === quote) quote = ''; else if (quote === '"' && c === '$' && text[i + 1] === '(') depth++; else if (depth && c === ')') depth--; continue; }
+    if (c === "'" || c === '"') quote = c;
+    else if (c === '\x60') tick = !tick;
+    else if (c === '$' && text[i + 1] === '(') { depth++; i++; } else if (depth && c === '(') depth++;
+    else if (depth && c === ')') depth--;
+    else if (blank && !depth && !tick) { words.push(text.slice(start, i)); start = -1; }
+  }
+  return start >= 0 ? [...words, text.slice(start)] : words;
+}
+// what echo or printf print, from their words (w), the printer first. null: a printf whose output is too long
+// to work out, or one whose * number or word the guard cannot read (ctx.unknown)
+function printed(w, length, decode, ctx) {
+  const name = cmdName(w[0]);
+  let from = 1;
+  if (name === 'printf') {
+    while (w[from] === '-v' || w[from] === '--') from += w[from] === '-v' ? 2 : 1;
+    return printfOutput(w.slice(from), 4 * length + 1000, decode, ctx);
+  }
+  while ((name === 'echo' ? /^-[neE]+$/ : /^-\w+$/).test(w[from] ?? '')) from++;
+  return w.slice(from).map((x) => { const t = handedOn(x, ctx); return decode ? decodeEscapes(t) : t; }).join(' ');
+}
+function printfOutput([format = '', ...args], room, decode = false, ctx = null) {
   let out = '', next = 0, unknown = false;
-  const text = decode ? decodeEscapes(handedOn(format)) : handedOn(format);
+  const text = decode ? decodeEscapes(handedOn(format, ctx)) : handedOn(format, ctx);
   for (;;) {
     const before = next;
     out += text.replace(PRINTF_SPEC, (spec) => {
@@ -3592,58 +3656,126 @@ function printfOutput([format = '', ...args], room, decode = false) {
       // a * takes its number from the next argument (width, then precision); one that is not a number is unknown
       const numbers = [];
       for (let n = (spec.match(/\*/g) ?? []).length; n > 0; n--) {
-        const given = handedOn(args[next++] ?? '');
+        const given = handedOn(args[next++] ?? '', ctx);
         if (!/^-?\d{1,9}$/.test(given)) unknown = true;
         numbers.push(Number(given));
       }
       let v = args[next++] ?? '';
-      v = decode && spec.endsWith('b') ? decodeEscapes(handedOn(v)) : handedOn(v);
+      v = decode && spec.endsWith('b') ? decodeEscapes(handedOn(v, ctx)) : handedOn(v, ctx);
       const star = spec.includes('.*');
       const cut = /\.(\d+)[a-zA-Z]$/.exec(spec);
       if (star) { const p = numbers.at(-1); if (p >= 0) v = v.slice(0, p); } else if (cut) v = v.slice(0, Number(cut[1]));
       else if (/\.[a-zA-Z]$/.test(spec)) v = '';
+      if (spec.endsWith('c')) v = [...v][0] ?? ''; // %c prints the first character of its argument
       return v;
     });
-    if (unknown || out.length > room) return null;
+    if (unknown || ctx?.unknown || out.length > room) return null;
     if (next === before || next >= args.length) return out;
   }
 }
-function fedLines(seg, decode = false) {
-  const w = seg.replace(/<<</g, ' <<< ').match(GIT_TOKEN) ?? [];
-  const hand = (x) => (decode ? decodeEscapes(handedOn(x)) : handedOn(x));
-  const lines = new Set(w.flatMap((x, i) => (/[\x22\x27]/.test(x) || w[i - 1] === '<<<' ? [hand(x)] : [])));
+// ctx (#5253): where the words may hold expansions: a here-string word and what echo or printf print are read with it, so a
+// variable or a substitution there is replaced by what it holds, and one that cannot be read gives null (unknown)
+function fedLines(seg, decode = false, ctx = null) {
+  const padded = seg.replace(/<<</g, ' <<< ');
+  const tokens = [...padded.matchAll(GIT_TOKEN)], w = tokens.map((t) => t[0]);
+  const hand = (x, expands) => { const t = handedOn(x, expands ? ctx : null); return decode ? decodeEscapes(t) : t; };
+  const lines = new Set(w.flatMap((x, i) => (/[\x22\x27]/.test(x) || w[i - 1] === '<<<' ? [hand(x, w[i - 1] === '<<<')] : [])));
   const at = w.findIndex((x) => FEED_PRINTERS.has(cmdName(x)));
   if (at >= 0) {
-    const name = cmdName(w[at]);
-    let from = at + 1;
-    if (name === 'printf') {
-      while (w[from] === '-v' || w[from] === '--') from += w[from] === '-v' ? 2 : 1;
-      const out = printfOutput(w.slice(from), 4 * seg.length + 1000, decode);
-      if (out === null) return null;
-      lines.add(out);
-    } else {
-      while ((name === 'echo' ? /^-[neE]+$/ : /^-\w+$/).test(w[from] ?? '')) from++;
-      lines.add(w.slice(from).map(hand).join(' '));
-    }
+    const out = printed(shellWords(padded.slice(tokens[at].index)), seg.length, decode, ctx);
+    if (out === null) return null;
+    lines.add(out);
   }
-  return [...lines].join('\n');
+  return ctx?.unknown ? null : [...lines].join('\n');
+}
+// the output of a command substitution that is one echo or printf; null for anything else (the value is unknown)
+function substituted(inner, decode, ctx) {
+  const text = inner.trim();
+  if (!text || /[|;&<>\x60\n]|\$\(/.test(text)) return null;
+  const w = shellWords(text);
+  const name = cmdName(w[0] ?? '');
+  if (name !== 'echo' && name !== 'printf') return null;
+  const own = { vars: ctx.vars, sub: ctx.sub, unknown: false };
+  const out = printed(w, text.length, decode, own);
+  return out === null || own.unknown ? null : out.replace(/\n+$/, '');
+}
+// the commands that rewrite their input (what is judged is then not what the shell gets); grep -o and head -c cut it
+const TRANSFORMS = new Set(['tr', 'sed', 'awk', 'gawk', 'mawk', 'nawk', 'perl', 'python', 'python3', 'ruby', 'node', 'php', 'lua', 'rev', 'xxd', 'base64', 'base32', 'basenc',
+  'openssl', 'cut', 'paste', 'iconv', 'dd', 'od', 'uudecode', 'gzip', 'gunzip', 'zcat', 'bzcat', 'xz', 'unxz', 'xzcat', 'zstd', 'fold', 'fmt', 'expand', 'unexpand', 'colrm',
+  'column', 'nl', 'jq', 'yq', 'envsubst', 'tac', 'pr', 'split', 'csplit']);
+function rewrites(seg) {
+  const w = seg.match(GIT_TOKEN) ?? [];
+  let i = 0;
+  while (i < w.length && i < 24 && SOURCE_LEAD.test(handedOn(w[i]))) i++;
+  const name = cmdName(w[i] ?? '');
+  if (TRANSFORMS.has(name)) return true;
+  const options = w.slice(i + 1).map((x) => handedOn(x));
+  if (name === 'grep' || name === 'egrep' || name === 'fgrep' || name === 'rg') return options.some((o) => /^-[a-zA-Z]*o|^--only-matching$/.test(o));
+  if (name === 'head' || name === 'tail') return options.some((o) => /^-[a-zA-Z]*c|^--bytes/.test(o));
+  return false;
+}
+// what a plain assignment (and a prefix one, c=x cmd) holds, and the names a read, a for or printf -v may set to anything
+const ASSIGNED = /^([A-Za-z_]\w*)=([\s\S]*)$/;
+function noteVariables(seg, vars, ctx) {
+  const w = shellWords(seg);
+  let i = 0;
+  while (i < w.length && /^(?:export|local|declare|typeset|readonly|-[\w-]+)$/.test(w[i])) i++;
+  for (; i < w.length; i++) {
+    const m = ASSIGNED.exec(w[i]);
+    if (!m) break;
+    const own = { vars, sub: ctx.sub, unknown: false };
+    const value = handedOn(m[2], own);
+    vars.set(m[1], own.unknown ? null : value);
+  }
+  const head = cmdName(w[i] ?? '');
+  if (/^(?:read|mapfile|readarray|getopts)$/.test(head)) for (const x of w.slice(i + 1)) if (/^[A-Za-z_]\w*$/.test(x)) vars.set(x, null);
+  for (const m of seg.matchAll(/(?:\bfor[ \t]+|printf[ \t]+-v[ \t]+)([A-Za-z_]\w*)/g)) vars.set(m[1], null);
 }
 // #4849: the texts a command hands to shells on their stdin, each to be judged as a typed command: one per fed segment (what
-// fedLines reads). null: a printf whose output is too long to work out, which refuses
-const FED_UNREADABLE = 'a printf (or a here-string) fed into a shell makes text the guard cannot work out, so it cannot see the command the shell would run: write the command out, or run it without the pipe';
+// fedLines reads), and (#5253) each process substitution a shell is given (bash < <(echo P), source <(...)). A variable
+// is read as what it was last given; a substitution that is one echo or printf as its output; a rewrite on the way
+// (TRANSFORMS) and anything else it cannot read gives null: the command refuses
+const FED_UNREADABLE = 'a printf, a variable, a substitution or a rewrite (tr, sed, base64 -d...) feeding a shell makes text the guard cannot work out, so it cannot see the command the shell would run: write the command out, or run it without the pipe';
 const FED_TOO_DEEP = 'commands fed into shells, themselves fed into shells, nested deeper than the guard reads: write the command out';
 function fedPayloads(command) {
   const raw = blankComments(stripMessages(String(command ?? '')));
-  if (!raw.includes('|') && !raw.includes('<<<')) return [];
+  if (!raw.includes('|') && !raw.includes('<<<') && !raw.includes('<(')) return [];
   const segments = [...raw.matchAll(SEGMENT)];
   const fed = stdinFed(raw, segments);
   const out = [];
-  for (const [k, m] of segments.entries()) {
-    if (!fed(k)) continue;
-    for (const decode of [false, true]) {
-      const text = fedLines(m[0], decode);
+  const add = (text, seg) => { if (text && text !== seg && !out.includes(text)) out.push(text); };
+  // a rewrite between a stage and the shell it is piped into
+  for (let j = 1; j < segments.length; j++) {
+    if (!fed.runs[j]) continue;
+    for (let k = j - 1; k >= 0 && raw.slice(segments[k].index + segments[k][0].length, segments[k + 1].index).trim().match(/^\|&?$/); k--) {
+      if (rewrites(segments[k][0])) return null;
+    }
+  }
+  const substitutions = [...raw.matchAll(/<\(/g)];
+  for (const decode of [false, true]) {
+    const vars = new Map();
+    const ctx = { vars, unknown: false, sub: null };
+    ctx.sub = (inner) => substituted(inner, decode, ctx);
+    for (const [k, m] of segments.entries()) {
+      noteVariables(m[0], vars, ctx);
+      if (!fed(k)) continue;
+      ctx.unknown = false;
+      const text = fedLines(m[0], decode, ctx);
       if (text === null) return null;
-      if (text && text !== m[0] && !out.includes(text)) out.push(text);
+      add(text, m[0]);
+    }
+    for (const s of substitutions) {
+      // the command the substitution is given to, and what the substitution holds
+      const start = Math.max(raw.lastIndexOf(';', s.index), raw.lastIndexOf('&', s.index), raw.lastIndexOf('|', s.index), raw.lastIndexOf('\n', s.index)) + 1;
+      const prefix = raw.slice(start, s.index);
+      if (!segmentRunsShell(`${prefix} <(x)`)) continue;
+      let depth = 1, j = s.index + 2;
+      for (; j < raw.length && j < s.index + 4000; j++) { if (raw[j] === '(') depth++; else if (raw[j] === ')' && !--depth) break; }
+      if (depth) return null;
+      ctx.unknown = false;
+      const text = substituted(raw.slice(s.index + 2, j), decode, ctx);
+      if (text === null) return null;
+      add(text, '');
     }
   }
   return out;
