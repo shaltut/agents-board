@@ -176,6 +176,17 @@ let receipt: DeliveryReceipt | undefined;
 let stopping = false, checkPushing = false;
 let stopDone: Promise<void> | undefined;
 let unbridge = async () => {};
+// Diagnostic IDs only: report an unsettled paste on a forced signal exit without retaining message bodies.
+// Keep the total count and only the last 100 IDs so a permanent SQL rejection cannot grow this list forever.
+let pastedLines = 0;
+const pastedIds: string[] = [];
+function rememberPasted(kind: string, ids: unknown[]) {
+  const safe = ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0);
+  pastedLines += safe.length;
+  pastedIds.push(...safe.map((id) => `${kind}:${id}`));
+  if (pastedIds.length > 100) pastedIds.splice(0, pastedIds.length - 100);
+}
+function clearPasted() { pastedLines = 0; pastedIds.length = 0; }
 
 // #4352: the commit this relay's code is (the real folder of its path: an installed version's, or a checkout's HEAD),
 // on the seat's row for the Today page's "seats on other code" line. Sent after an inbox read (the row exists then) and
@@ -348,6 +359,7 @@ async function flushReceipt(): Promise<boolean> {
       requireSeat();
       try { rmSync(RECEIPT, { force: true }); } catch { receiptFault(r, 'cleanup'); }
       receipt = undefined; receiptSaved = true; markRetryAt = 0; markRetryDelay = 1000;
+      clearPasted();
       return true;
     } catch (e: any) {
       if (e === STOPPED || leaving || lockPid() !== process.pid) throw STOPPED;
@@ -662,10 +674,18 @@ async function check(repairReceipt = false) {
       const push = i.asks?.length || i.answers.length || i.sent_back?.length || i.events.length || read.length || i.next_work.length || i.memory?.length;
       if (push) {
         sending = true;
-        for (const m of typed) await deliver(seat, String(m.summary), { raw: true });
+        for (const m of typed) { await deliver(seat, String(m.summary), { raw: true }); rememberPasted('event', [m.id]); }
         // only what is left over gets the board's wrapper (a lone typed line must not add an empty "[Agents Board]")
-        if (i.asks?.length || i.answers.length || i.sent_back?.length || i.events.length || read.length > typed.length || i.next_work.length || i.memory?.length)
+        if (i.asks?.length || i.answers.length || i.sent_back?.length || i.events.length || read.length > typed.length || i.next_work.length || i.memory?.length) {
           await deliver(seat, format(i));
+          const rawIds = new Set(typed.map((m: any) => Number(m.id)));
+          rememberPasted('event', read.filter((id) => !rawIds.has(id)));
+          rememberPasted('event', i.events.map((x: any) => x.id));
+          rememberPasted('memory', (i.memory ?? []).map((x: any) => x.id));
+          rememberPasted('ask', (i.asks ?? []).map((x: any) => x.id));
+          rememberPasted('answer', [...i.answers, ...(i.sent_back ?? [])].map((x: any) => x.id));
+          rememberPasted('task', i.next_work.map((x: any) => x.id));
+        }
       }
       requireSeat();
       heldFor = undefined;
@@ -702,6 +722,7 @@ async function check(repairReceipt = false) {
       else for (const m of marks) await mark(m.fn, m.args, own.marks);
       requireSeat();
       after = Number(i.last_event);
+      if (!receipt) clearPasted();
       await sendCode();
     } while (again && !restarting && !stopping);
     // said once: without this line a log whose last words are a failure reads as a relay that died there (#4942)
@@ -855,11 +876,32 @@ async function watchdog() {
   } finally { ticking = false; }
 }
 setInterval(watchdog, 2000);
+// A signal must end the process even if both receipt persistence and post-paste marks are unavailable (#5190 c).
+// A repeated line after that double failure is preferable to a relay outliving its pane and holding the seat.
+const SIGNAL_DRAIN_MS = 20_000;
 let signalled = false;
 for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => {
   if (signalled) return;
   signalled = true; log(`stopped by ${s}; draining before exit`);
-  void stopWork().then(async () => { keepCopies(); release(); await unbridge(); process.exit(0); }, () => process.exit(1));
+  const limit = setTimeout(() => {
+    if (receipt && !receiptSaved) {
+      const msg = `signal drain deadline: ${pastedLines} pasted lines lack complete marks and receipt; ids ${pastedIds.join(', ')}; replacement may re-paste; inspect the pane`;
+      log(msg);
+      writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'SIGNAL_DELIVERY_UNCONFIRMED', msg,
+        machine: M, pane: PANE, actor: receipt.scope.actor, agent: adapter.kind,
+        release: codeNow()?.slice(0, 10), ms: SIGNAL_DRAIN_MS, exit: 1 });
+    } else log('signal drain deadline reached; exiting');
+    leaving = true;
+    keepCopies(); release();
+    void unbridge();
+    process.exit(1);
+  }, SIGNAL_DRAIN_MS);
+  const finishSignal = async (code: number) => {
+    keepCopies(); release(); await unbridge();
+    clearTimeout(limit); // the same overall bound covers bridge cleanup too
+    process.exit(code);
+  };
+  void stopWork().then(() => finishSignal(0), () => finishSignal(1));
 });
 // #5190: register safety polling before the initial receipt recovery, which may itself need a full retry budget.
 await check();

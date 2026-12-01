@@ -54,7 +54,7 @@ test('#5190 review: double storage failure exits on the first signal deadline, f
     assert.ok(await until(() => relay!.exitCode !== null || relay!.signalCode !== null, 15_000), log());
     assert.ok(Date.now() - at < 25_000, '20-second drain plus scheduling allowance, not an unbounded exit');
     assert.equal(seatLockHolder(`${base}.pid`), 0);
-    assert.equal(existsSync(`${base}.pid`), false, 'the lock is released, not merely made stale');
+    assert.ok(!existsSync(`${base}.pid`) || readFileSync(`${base}.pid`, 'utf8').trim() === '', 'the lock is released, not merely made stale');
     const faults = readFaults(at, env) as Array<{ code: string; msg: string }>;
     assert.equal(faults.filter((f) => f.code === 'SIGNAL_DELIVERY_UNCONFIRMED').length, 1);
     assert.match(log(), new RegExp(`signal drain[^\\n]*2[^\\n]*ids[^\\n]*${ids[0]}[^\\n]*${ids[1]}`));

@@ -1218,6 +1218,9 @@ On Windows, `TerminateProcess` (including a forced kill by PID) bypasses the rel
 terminal submission and the post-paste receipt can therefore leave an unmarked line that a replacement pastes again.
 Use the cooperative `cb relay --restart` path; its 60-second fallback remains available for a hung relay. After any
 forced termination, inspect the pane before resending: terminal input and a local receipt cannot commit atomically.
+SIGTERM/SIGINT drain for at most 20 seconds, then release the seat and exit. If both the receipt and post-paste marks
+could not be written, one `SIGNAL_DELIVERY_UNCONFIRMED` fault reports the count and IDs (no bodies); a replacement may
+repeat those lines. This bounded exit takes priority over preventing repeats in that double failure.
 
 - **Squad file and model rule:** set `"agent": "pi"` on a role or a seat entry (both `cb._agents_main()` in
   `db/schema.sql` and `INSTALLED` in `cli/agents/index.ts` include `pi`). The model must be in `provider/model` form
