@@ -145,7 +145,7 @@ test('a script on a network path is not read, and the shim answers and exits at 
 });
 
 test('scriptReader refuses a // and a backslash network path before it touches the file system', () => {
-  for (const p of ['//192.0.2.7/s/x.sh', String.raw`\\192.0.2.7\s\x.sh`, '\\192.0.2.7/s/x.sh']) {
+  for (const p of ['//192.0.2.7/s/x.sh', String.raw`\\192.0.2.7\s\x.sh`, '\\\\192.0.2.7/s/x.sh']) {
     let touched = 0;
     const read = scriptReader('/repo', { resolve: (a: string, b: string) => b, statSync: () => { touched++; throw new Error('stalled'); }, readFileSync: () => { touched++; return ''; } });
     assert.throws(() => read(p), /network path/, p);
