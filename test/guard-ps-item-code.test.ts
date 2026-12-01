@@ -70,3 +70,28 @@ test('#4880 round two: the item run by any statement shape is refused; ordinary 
   }
   assert.deepEqual(bad, []);
 });
+
+// round three (PR 377 review at 20c8332): a child shell handed the item, an alias made from text, $input, and the bash-seat search false block
+test('#4880 round three: child shells, aliases and $input run the item; searches for the text stay allowed', () => {
+  const refused = [
+    'gci | % { pwsh -NoProfile -c $_ }', 'gci | % { powershell -Command $_ }', 'gci | % { Start-Process pwsh -ArgumentList "-NoProfile","-c",$_ }', 'gci | % { bash -c $_ }', 'gci | % { cmd /c $_ }', 'gci | % { sh -c $_ }',
+    "sal x ('Invoke-'+'Expression'); gci | % { x $_ }", "Set-Alias x iex; gci | % { x $_ }", "New-Alias x iex; gci | % { x $_ }", "nal x iex; gci | % { x $_ }", "Set-Item alias:x iex; gci | % { x $_ }",
+    'gc jobs.txt | & { $input | iex }', 'foreach ($l in $input) { iex $l }', 'gc jobs.txt | & { ${input} | iex }', 'gc j.txt | & { $r = & $input; $r }',
+  ];
+  const allowed = ['gci | % { $_.Name }', 'gci | % { & git -C $_ status }', 'gci | ? { $_.Length -gt 5 }', 'gc j.txt | ForEach-Object { $input.Count }'];
+  const bad: string[] = [];
+  for (const role of ROLES) for (const shell of ['powershell', undefined]) {
+    for (const c of refused) if (ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must refuse: ${c}`);
+    for (const c of allowed) if (!ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must allow: ${c}`);
+  }
+  // a search for the text: bash seats never judge it; with the shell unnamed a search tool's own arguments are text
+  const searches = ["grep -rn 'iex $_' kit/guard/", 'rg -n "\$PSItem|addscript" kit/guard/core.mjs', "git grep -n 'icm $_' -- kit", "Select-String -Pattern 'iex $_' kit/guard/core.mjs", "findstr /s \"AddScript $_\" *.mjs"];
+  for (const role of ROLES) {
+    for (const c of searches) {
+      if (!ask(c, role, 'bash').allow) bad.push(`${role} bash must allow: ${c}`);
+      if (!ask(c, role, undefined).allow) bad.push(`${role} unnamed must allow: ${c}`);
+    }
+    for (const c of ['gci | % { iex $_ }', 'bash -c $_']) if (!ask(`grep x y; ${c}`, role, undefined).allow === false) bad.push(`${role} unnamed must refuse after a search: ${c}`);
+  }
+  assert.deepEqual(bad, []);
+});

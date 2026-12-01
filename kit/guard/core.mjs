@@ -5691,13 +5691,31 @@ const PS_ITEM_REASON = "the pipeline item ($_) used as code ($_.Invoke(), . $_, 
 // AddScript, InvokeReturnAsIs, .Invoke(, PSObject.Methods, a quoted member call), or a & or . call whose target is not a bare command
 // name (a variable, string, group, block or type) at any statement start. Accepted cost: ForEach-Object { & $exe $_ } refuses;
 // & git -C $_ status stays allowed. Each test is one linear pass with a bounded look
-const PS_ITEM = /\$(?:_|psitem)(?![\w:])|\$\{(?:_|psitem)\}/i;
-const PS_RUN_WORDS = /(?<![\w$-])(?:iex|invoke-expression|icm|invoke-command)(?![\w-])|\[scriptblock\]|addscript|invokereturnasis|\.invoke\w*\s*\(|psobject\.methods|\.\s*(?:'[^']{0,80}'|"[^"]{0,80}")\s*\(/i;
+const PS_ITEM = /\$(?:_|psitem|input)(?![\w:])|\$\{(?:_|psitem|input)\}/i;
+// round three: a child shell handed the item (pwsh -c $_, bash -c $_, cmd /c $_, Start-Process -ArgumentList), an alias made from text, and
+// $input (the whole input of a script block) are run words as well
+const PS_RUN_WORDS = /(?<![\w$-])(?:iex|invoke-expression|icm|invoke-command|set-alias|new-alias|sal|nal)(?![\w-])|\[scriptblock\]|addscript|invokereturnasis|\.invoke\w*\s*\(|psobject\.methods|\.\s*(?:'[^']{0,80}'|"[^"]{0,80}")\s*\(|(?<![\w$-])alias:|-argumentlist|(?<![\w$./-])(?:pwsh|powershell|bash|sh|zsh|cmd)(?:\.exe)?(?![\w.-])[^;|\n]{0,200}?[ \t](?:-c|-command|-encodedcommand|-ec|\/c|\/k)(?![\w-])/i;
 const PS_CALL_TARGET = /(?:^|[;|{(=,\n]|&&|\|\||\breturn\b)[ \t]*[.&][ \t]*[$'"({\[@]/i;
-const psItemCode = (text) => {
-  if (!text.includes('$')) return null;
-  if (PS_ITEM.test(text) && (PS_RUN_WORDS.test(text) || PS_CALL_TARGET.test(text))) return PS_ITEM_REASON;
-  return PS_ITEM_CODE.some((re) => re.test(text)) ? PS_ITEM_REASON : null;
+const SEARCH_TOOL = /^[ \t({]*(?:git[ \t]+(?:-[^ \t]+[ \t]+)*grep|grep|egrep|fgrep|rg|ag|ack|select-string|sls|findstr)(?![\w-])/i;
+// with the shell unnamed, a statement that starts a search tool only holds the item in its arguments: it searches for the text, it runs
+// nothing. Cut at ; & | and line ends outside quotes: one pass
+function withoutSearches(text) {
+  let out = '', piece = '', quote = '';
+  const flush = (sep) => { out += (SEARCH_TOOL.test(piece) ? '' : piece) + sep; piece = ''; }; // (the separators stay: & is a call operator too)
+  for (const c of text) {
+    if (quote) { piece += c; if (c === quote) quote = ''; continue; }
+    if (c === "'" || c === '"') { quote = c; piece += c; continue; }
+    if (c === ';' || c === '&' || c === '|' || c === '\n') flush(c);
+    else piece += c;
+  }
+  flush('');
+  return out;
+}
+const psItemCode = (text, shell) => {
+  if (!text.includes('$') || shell === 'bash') return null;
+  const read = shell === undefined ? withoutSearches(text) : text;
+  if (PS_ITEM.test(read) && (PS_RUN_WORDS.test(read) || PS_CALL_TARGET.test(read))) return PS_ITEM_REASON;
+  return PS_ITEM_CODE.some((re) => re.test(read)) ? PS_ITEM_REASON : null;
 };
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
   if (!role) return null;
@@ -5706,7 +5724,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
   const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(spared, hostList, role, deployHost);
   if (seatVars) return seatVars;
-  const itemCode = psItemCode(String(command ?? '')); // #4880
+  const itemCode = psItemCode(String(command ?? ''), shell); // #4880
   if (itemCode) return itemCode;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
