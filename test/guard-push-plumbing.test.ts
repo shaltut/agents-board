@@ -142,3 +142,10 @@ test('#5251 round nine: --exec-path with a substitution or expansion spelled ins
   const allowed = ['git --exec-path', 'p=$(git rev-parse HEAD); echo $(date)', 'echo $(pwd) ${HOME}', 'git log --oneline'];
   eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)]);
 });
+
+// (PR 366 round nine reviewer: rows 3-5 of the round-eight finding wrapped in an outer substitution, where d8b252c let them through)
+test('#5251 round nine: an empty substitution inside the flag, wrapped in an outer substitution, is refused', () => {
+  const refused = ['p=$(git --e$(echo)xec-path)', 'p=$(git --e$(:;)xec-path)', 'p=$(git --e"$(:)"xec-path)', 'p=$(git --e$(echo)xec-path); "$p"/git-remote-https origin u'];
+  const allowed = ['p=$(git rev-parse HEAD)', 'p=$(git --exec-path)'];
+  eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => c !== 'p=$(git --exec-path)' && !ask(c, role).allow).map((c) => `must allow: ${c}`)]);
+});
