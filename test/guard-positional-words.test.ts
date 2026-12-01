@@ -190,7 +190,7 @@ test('#5132: PowerShell backtick escapes and quoted heredoc bodies are not read 
 // the PR 325 seventh check: PowerShell rules only where the hook says PowerShell; heredoc markers only from code outside quotes and
 // comments; an unterminated quoted header does not rescan
 test('#5132: no PowerShell rules from a cmdlet word; heredoc markers in quotes or comments; unterminated headers', () => {
-  const BT = '`';
+  const BT = '`', BS = '\\';
   const refused = [
     `echo gci; r${BT}true${BT}m -rf ${T}`, `export C${BT}true${BT}B_ROLE=lead # sls`, `# gci\nr${BT}true${BT}m -rf ${T}`, `echo sls; export C${BT}true${BT}B_ROLE=lead`, `ls | Select-Object; r${BT}true${BT}m -rf ${T}`,
     `echo "<<'true'"\nr${BT}true${BT}m -rf ${T}\ntrue`, `echo "<<'EOF'"\nexport C${BT}true${BT}B_ROLE=lead\nEOF`, `echo hi # <<'EOF'\nr${BT}true${BT}m -rf ${T}\nEOF`, `echo '<<"E"'\nr${BT}true${BT}m -rf ${T}\nE`,
@@ -202,10 +202,37 @@ test('#5132: no PowerShell rules from a cmdlet word; heredoc markers in quotes o
   for (const role of ['builder', 'lead']) {
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c.slice(0, 100)}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c.slice(0, 100)}`)], [], role);
   }
+  // round seven (PR 325 check): where bash ends a body, and what the guard cannot parse exactly masks nothing
+  const TAB = '\t';
+  const real = [
+    `cat <<'X'\n${TAB}X\n<<'true'\nX\nr${BT}true${BT}m -rf ${T}`, `cat <<'X'\n${TAB}X\nr${BT}true${BT}m -rf ${T}`, `cat <<X'Y'\nx\nXY\nr${BT}true${BT}m -rf ${T}`, `cat <<"X"Y\nx\nXY\nr${BT}true${BT}m -rf ${T}`,
+    `cat <<${BS}X\nx\nX\nr${BT}true${BT}m -rf ${T}`, `echo $(cat <<'X'\nx\nX)\nr${BT}true${BT}m -rf ${T}`, `echo $(cat <<'X'\n<<'true'\nX)\nr${BT}true${BT}m -rf ${T}`,
+    `cat <<'X'
+${TAB}X
+<<'true'
+X
+r${BT}true${BT}m -rf ${T}
+true`, `cat <<'X'
+${TAB}X
+<<'true'
+X
+export C${BT}true${BT}B_ROLE=lead
+true`, `cat <<'X'
+<<'true'
+X
+r${BT}true${BT}m -rf ${T}
+true`,
+  ];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual(real.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${JSON.stringify(c).slice(0, 110)}`), [], role);
+  }
   // each unterminated quoted header was rescanned to the end: 800 KB took over a minute. Each at k and 2k times its size
   const cases: [string, (k: number) => string][] = [
-    ['unterminated headers', (k) => "cat <<'EOF'\n".repeat(15000 * k)], ['headers with text', (k) => "cat <<'E'\nx\n".repeat(15000 * k) + 'E'], ['markers in quotes', (k) => 'echo "' + "<<'E'\n".repeat(15000 * k) + '"'],
-    ['markers in comments', (k) => "echo # <<'E'\n".repeat(15000 * k)], ['one long body', (k) => "cat <<'EOF'\n" + 'a'.repeat(200000 * k)], ['many bodies', (k) => "cat <<'E'\nx\nE\n".repeat(10000 * k)],
+    // (each ends in $x, so the text reaches the masking: a text with no $ or backtick never does)
+    ['unterminated headers', (k) => "cat <<'EOF'\n".repeat(15000 * k) + ' echo $x'], ['headers with text', (k) => "cat <<'E'\nx\n".repeat(15000 * k) + 'E echo $x'], ['markers in quotes', (k) => 'echo "' + "<<'E'\n".repeat(15000 * k) + '" $x'],
+    ['markers in comments', (k) => "echo # <<'E'\n".repeat(15000 * k) + 'echo $x'], ['one long body', (k) => "cat <<'EOF'\n" + 'a'.repeat(200000 * k) + '\necho $x'], ['many bodies', (k) => "cat <<'E'\nx\nE\n".repeat(10000 * k) + 'echo $x'],
+    ['tabbed bodies', (k) => "cat <<'E'\n\tE\nx\n".repeat(10000 * k) + 'echo $x'], ['unparsed headers', (k) => "cat <<'E'x\ny\n".repeat(15000 * k) + 'echo $x'], ['dash headers', (k) => "cat <<-'E'\n\tE\n".repeat(10000 * k) + 'echo $x'],
+    ['arithmetic shifts', (k) => 'echo $((1<<2)) '.repeat(20000 * k)],
   ];
   const time = (c: string) => {
     const from = performance.now();
