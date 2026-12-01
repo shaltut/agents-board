@@ -3877,6 +3877,52 @@ test('#4921: many reads cut at the cap, with a held name, are read in linear tim
   }
 });
 
+// #4932: free text in a message argument is not a seat-variable change, whichever message command carries it and
+// however the call is chained; what really runs (a substitution, bash -c) and the real changes stay refused
+test('#4932: a note with seat-variable words is text for every message command, chained or not', () => {
+  const refused = (command: string) => /changing CB_ROLE or CB_AGENT/.test(evaluate({ tool: 'shell', command, role: 'builder' }).reason ?? '');
+  const note = 'fixed: unset CB_ROLE and export CB_AGENT=x; env -u CB_ROLE, set CB_ROLE=1, $env:CB_ROLE';
+  const text = [
+    `git commit -m "${note}" && git push origin fix/x && cb log 4932 "${note}"`,
+    `cb huddle say 3 "${note}"`, `cb huddle open "${note}" a b`, `cb huddle close 3 "${note}"`, `cb block 3 "${note}"`,
+    `cb reply 3 "${note}"`, `cb broadcast "${note}" --all`, `cb mem add "${note}"`, `cb --as x log 3 "${note}"`,
+    `git -C dir commit -m "${note}"`, `git -C "a dir" commit -m "${note}"`, `node cli/cb.ts log 3 "${note}"`,
+    `cb log 3 "${note} $(date)"`, `cb log 3 "${note} \`date\` more"`, `cb tell a "$(cb whoami) said: ${note}"`,
+    `git commit -m 'x' && cb run test --app a --sha b && cb log 1 "${note}" && cb tell a "${note}"`,
+  ];
+  for (const command of text) assert.equal(refused(command), false, `must pass: ${command}`);
+  // the live substitution of a note is judged whole when a ) in it may not be its closer (a case arm, a comment, a heredoc, ${x:-)})
+  const dummy = 'rm -rf ~/.claude-board';
+  for (const command of [
+    `cb log 1 "$(case x in x) ${dummy};; esac)"`, `cb log 1 "$(true # )\n${dummy})"`, `cb log 1 "$(cat <<E\n)\nE\n${dummy})"`,
+    `cb log 1 "$(echo \${x:-)}; ${dummy})"`, `git commit -m "$(case x in x) ${dummy};; esac) text"`,
+  ]) assert.notEqual(evaluate({ tool: 'shell', command, role: 'builder' }).allow, true, `must be refused: ${command}`);
+  const changes = [
+    'export CB_ROLE=x', 'env CB_ROLE=x ls', 'setx CB_ROLE x', '$env:CB_ROLE=1', 'unset CB_ROLE', 'env -u CB_ROLE ls',
+    "bash -c 'unset CB_ROLE'", 'eval "unset CB_ROLE"',
+  ];
+  for (const change of changes) {
+    assert.equal(refused(change), true, `must be refused: ${change}`);
+    for (const chain of [
+      (c: string) => `git commit -m "note" && ${c}`, (c: string) => `cb log 1 "note" ; ${c}`, (c: string) => `${c} && cb log 1 "note"`,
+      (c: string) => `cb log 1 "${note} $(date)" && ${c}`, (c: string) => `cb block 3 "note"\n${c}`,
+    ]) assert.equal(refused(chain(change)), true, `must be refused chained: ${chain(change)}`);
+  }
+});
+
+test('#4932: notes with many substitutions, open ones and backticks are read in linear time', () => {
+  const budget = machineBudget();
+  const mb = (s: string) => s.repeat(Math.ceil(800000 / s.length));
+  for (const [name, command] of [
+    ['800 KB of closed substitutions in one note', 'cb log 1 "' + mb('a $(b) ') + '"'],
+    ['800 KB of open substitutions in one note', 'cb log 1 "' + mb('$(') + '"'],
+    ['800 KB of backtick pairs in one note', 'cb log 1 "' + mb('`a` ') + '"'],
+    ['800 KB of lone backticks in one note', 'cb log 1 "' + mb('` ') + '"'],
+  ] as const) {
+    withinBudget(name, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
+  }
+});
+
 // #4923, #5061: text inside a search pattern is not a command; the same names run, written to or piped stay refused
 const search = (command: string, shell: 'bash' | 'powershell' = 'bash') => evaluate({ tool: 'shell', command, role: 'builder', shell });
 test('#4923, #5061: a read-only search whose pattern names a process start or a fence file is allowed', () => {
