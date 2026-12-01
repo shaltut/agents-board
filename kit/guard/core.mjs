@@ -3744,12 +3744,17 @@ function fedPayloads(command) {
   const fed = stdinFed(raw, segments);
   const out = [];
   const add = (text, seg) => { if (text && text !== seg && !out.includes(text)) out.push(text); };
-  // a rewrite between a stage and the shell it is piped into
+  // a rewrite between a text the guard can read (an echo, a printf, a here-string) and the shell it is piped into: what is judged
+  // is then not what the shell gets. A rewrite of a file or another command's output (sed -e s/a/b/ f | bash) is as before
   for (let j = 1; j < segments.length; j++) {
     if (!fed.runs[j]) continue;
+    let rewritten = false, readable = false;
     for (let k = j - 1; k >= 0 && raw.slice(segments[k].index + segments[k][0].length, segments[k + 1].index).trim().match(/^\|&?$/); k--) {
-      if (rewrites(segments[k][0])) return null;
+      const seg = segments[k][0];
+      rewritten ||= rewrites(seg);
+      readable ||= seg.includes('<<<') || FEED_PRINTERS.has(cmdName(seg.trim().match(GIT_TOKEN)?.[0] ?? ''));
     }
+    if (rewritten && readable) return null;
   }
   const substitutions = [...raw.matchAll(/<\(/g)];
   for (const decode of [false, true]) {

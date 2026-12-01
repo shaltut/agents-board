@@ -53,12 +53,13 @@ test('a transform between the text and the shell (tr, base64 -d, sed, rev, xxd, 
     "echo 'Z2ggcHIgbWVyZ2UgNQ==' | base64 -d | bash", "echo 'ht pr merge 5' | sed 's/ht/gh/' | bash", "echo 'GH PR MERGE 5' | tr A-Z a-z | bash",
     "echo '5 egrem rp hg' | rev | bash", "echo '676820707220' | xxd -r -p | bash", "echo 'xxgh pr merge 5' | cut -c3- | bash", "echo 'gh pr merge 5' | awk '{print}' | sh",
     "printf 'gh pr merge 5' | perl -pe 's/x/y/' | bash", "echo 'gh pr merge 5' | tee /dev/null | sed s/q/r/ | bash", "echo 'gh pr merge 5' | grep -o 'gh.*' | bash",
-    "echo 'xxgh pr merge 5' | head -c 100 | tr -d x | bash", "cat f | base64 -d | bash", "curl -s u | sed 's/a/b/' | bash", "echo 'cGFzdGU=' | base64 --decode | sh",
+    "echo 'xxgh pr merge 5' | head -c 100 | tr -d x | bash", "echo 'cGFzdGU=' | base64 --decode | sh",
     "echo 'gh pr merge 5' | tr -d '\\r' | source /dev/stdin",
   ]);
   refused(["echo 'git commit -m x' | tr -d '\\r' | bash"], 'reviewer', /./);
   passes([
-    'git status | bash', 'echo ls | bash', 'cat install.sh | bash', "echo ls | tr a-z A-Z | cat", 'echo hi | sed s/hi/ho/', 'cat x | grep y | jq .', 'echo ls | sed s/ls/pwd/ | cat',
+    // a rewrite of a file or of another command's output is as on main: only the text of an echo, a printf or a here-string is read
+    'sed -e s/a/b/ f | bash', 'cat f | base64 -d | bash', 'git status | bash', 'echo ls | bash', 'cat install.sh | bash', "echo ls | tr a-z A-Z | cat", 'echo hi | sed s/hi/ho/', 'cat x | grep y | jq .', 'echo ls | sed s/ls/pwd/ | cat',
     "sed -i s/a/b/ f; echo ls | bash", "tr a b < f; echo ls | bash", 'cat "$f" | bash', "echo ls | grep -v x | bash", 'echo x | base64 -d | cat',
   ]);
 });
