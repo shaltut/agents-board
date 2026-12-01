@@ -37,6 +37,7 @@ export const ASK_TOOLS = Object.freeze(['ask_question']);
 // #5011: agy's own background-task manager (reactive completion wakeups). It starts and runs nothing a run_command would not
 // (that is judged on its own), and changes no file, so the name is allowed, exactly (a Set match, like Codex's clock tools).
 export const TASK_TOOLS = Object.freeze(['manage_task']);
+export const TASK_ACTIONS = Object.freeze(['list', 'status', 'kill']);
 // agy keeps each task's log under <home>/.gemini/antigravity-cli/brain/: reads there (and only reads) are allowed.
 export const TASK_LOG_DIR = Object.freeze(['.gemini', 'antigravity-cli', 'brain']);
 // Known and denied for every role: send_command_input writes stdin into a running command (an interpreter or ssh started
@@ -75,7 +76,14 @@ export function parseAgyInput(raw) {
   if (EDIT_TOOLS.includes(name)) return { ok: true, tool: 'edit', call, input: p };
   if (READ_TOOLS.includes(name)) return { ok: true, tool: 'read', call, input: p };
   if (ASK_TOOLS.includes(name)) return { ok: true, tool: 'ask', call, input: p };
-  if (TASK_TOOLS.includes(name)) return call.args === undefined || isObject(call.args) ? { ok: true, tool: 'plan', call, input: p } : unreadable('toolCall.args is not an object');
+  if (TASK_TOOLS.includes(name)) {
+    // manage_task with action send_input types into a running task: the hole send_command_input is denied for. Only a listed
+    // action passes; a missing, unknown, repeated (any case) or non-string one does not
+    const keys = isObject(call.args) ? Object.keys(call.args).filter((k) => k.toLowerCase() === 'action') : [];
+    const action = keys.length === 1 ? call.args[keys[0]] : undefined;
+    if (typeof action === 'string' && TASK_ACTIONS.includes(action.trim().toLowerCase())) return { ok: true, tool: 'plan', call, input: p };
+    return { ok: false, reason: `manage_task is allowed only with an Action of ${TASK_ACTIONS.join(', ')} (send_input types into a running task, past the command rules)` };
+  }
   if (DENIED_TOOLS.includes(name)) return { ok: false, reason: `tool ${name} is denied for every role until a hook log confirms its text field` };
   return { ok: false, reason: `unrecognized tool ${String(JSON.stringify(name)).slice(0, 80)}: this guard judges ${[...SHELL_TOOLS, ...EDIT_TOOLS, ...READ_TOOLS, ...ASK_TOOLS, ...TASK_TOOLS].join(', ')} only` };
 }
@@ -175,8 +183,10 @@ export function checkPath(call, input, mode = 'edit', platform = process.platfor
     if (abs === null) return `${SHORT} (${k})`;
     // #5011: a file inside agy's own task-log folder, read only (the folder itself, and any write there, stay judged below)
     if (mode === 'read' && home) {
-      const logs = real(resolve(home, ...TASK_LOG_DIR));
-      if (logs !== null && below(logs, abs) !== null) continue;
+      // the folder must be what it is named: a junction at brain/ (or above it) would carry the allowance to its target
+      const home0 = real(resolve(home));
+      const named = home0 === null ? null : resolve(home0, ...TASK_LOG_DIR), logs = named === null ? null : real(named);
+      if (logs !== null && sameFolder(logs, named, platform) && below(logs, abs) !== null) continue;
     }
     if (!grants.some((r) => below(r, abs) !== null)) return `${verb} outside the workspace and its git worktrees (${k})`;
     const rels = roots.map((r) => below(r, abs)).filter((r) => r !== null);
@@ -189,6 +199,7 @@ export function checkPath(call, input, mode = 'edit', platform = process.platfor
   }
   return null;
 }
+const sameFolder = (a, b, platform) => (platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
 export const checkEditPath = (call, input, platform = process.platform) => checkPath(call, input, 'edit', platform);
 
 // null, or the reason a read or edit names a secret file. Runs after checkPath, which has confirmed a string path and a cwd.

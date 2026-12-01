@@ -129,7 +129,8 @@ test('the shim\'s tool sets and guardInstallSpec agree: a catch-all matcher, set
   const re = new RegExp(`^(?:${spec.matchers.win32})$`);
   for (const name of [...all, 'some_tool_nobody_listed']) assert.ok(re.test(name), `matcher misses ${name}`);
   // a handled tool is never the "unrecognized" denial; the denied one never parses
-  for (const name of [...SHELL_TOOLS, ...EDIT_TOOLS, ...READ_TOOLS, ...ASK_TOOLS, ...TASK_TOOLS]) assert.equal(parseAgyInput(tool(name, { CommandLine: 'ls' })).ok, true, name);
+  for (const name of [...SHELL_TOOLS, ...EDIT_TOOLS, ...READ_TOOLS, ...ASK_TOOLS]) assert.equal(parseAgyInput(tool(name, { CommandLine: 'ls' })).ok, true, name);
+  for (const name of TASK_TOOLS) assert.equal(parseAgyInput(tool(name, { Action: 'list' })).ok, true, name);
   for (const name of DENIED_TOOLS) assert.equal(parseAgyInput(tool(name)).ok, false);
 });
 
@@ -239,13 +240,21 @@ test('read confinement: inside the workspace is allowed (.git too), outside is d
 });
 
 // #5011: agy's own manage_task tool and a read of its task log (B7, 29 Nov: both were refused)
-test('#5011: manage_task is allowed by exact name, for every role; a look-alike or an odd argument is not', () => {
+test('#5011: manage_task is allowed by exact name with Action list, status or kill, for every role; send_input, no Action and look-alikes are not', () => {
   for (const role of ['builder', 'reviewer', 'lead']) {
-    assert.deepEqual(runAgyShim(tool('manage_task', { Action: 'list' }), seat({ CB_ROLE: role })), { decision: 'allow' }, role);
-    assert.deepEqual(runAgyShim(JSON.stringify({ toolCall: { name: 'manage_task' } }), seat({ CB_ROLE: role })), { decision: 'allow' }, role);
+    for (const args of [{ Action: 'list' }, { Action: 'status', TaskId: 't1' }, { Action: 'kill', TaskId: 't1' }, { action: 'KILL' }, { ACTION: ' Status ' }]) {
+      assert.deepEqual(runAgyShim(tool('manage_task', args), seat({ CB_ROLE: role })), { decision: 'allow' }, `${role} ${JSON.stringify(args)}`);
+    }
   }
+  const typed = 'git push origin main\n';
+  for (const args of [{ Action: 'send_input', TaskId: 't1', Input: typed }, { action: 'SEND_INPUT', Input: typed }, {}, { TaskId: 't1' }, { Action: '' }, { Action: 'delete' }, { Action: 'list ' + 'x' },
+    { Action: ['list'] }, { Action: 3 }, { Action: null }, { Action: 'list', action: 'send_input' }, { Action: 'send_input', action: 'list' }, { Input: typed }]) {
+    const r = runAgyShim(tool('manage_task', args), seat());
+    assert.equal(r.decision, 'deny', JSON.stringify(args));
+  }
+  assert.equal(runAgyShim(JSON.stringify({ toolCall: { name: 'manage_task' } }), seat()).decision, 'deny', 'no args');
   for (const args of ['x', 3, null, ['a']]) assert.equal(runAgyShim(tool('manage_task', args), seat()).decision, 'deny', JSON.stringify(args));
-  assert.equal(runAgyShim(tool('manage_task'), { CB_AGENT: 'agy' }).decision, 'deny', 'no role');
+  assert.equal(runAgyShim(tool('manage_task', { Action: 'list' }), { CB_AGENT: 'agy' }).decision, 'deny', 'no role');
 });
 
 test('#5011: a read inside agy own task-log folder is allowed; the folder, other .gemini files, writes and secrets are not', () => {
@@ -264,6 +273,18 @@ test('#5011: a read inside agy own task-log folder is allowed; the folder, other
   }
   // a write there is an edit: denied (.gemini)
   assert.equal(asSeat('write_file', { TargetFile: join(logs, 'output.log') }).decision, 'deny', 'write');
+  // a junction at brain/ itself (or above it) must not carry the allowance to its target
+  const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), 'agy-brain-')));
+  writeFileSync(join(elsewhere, 'x.log'), 'x');
+  const home2 = realpathSync(mkdtempSync(join(tmpdir(), 'agy-home2-')));
+  mkdirSync(join(home2, '.gemini', 'antigravity-cli'), { recursive: true });
+  try {
+    symlinkSync(elsewhere, join(home2, ...TASK_LOG_DIR), 'junction');
+    const via = runAgyShim(tool('read_file', { AbsolutePath: join(home2, ...TASK_LOG_DIR, 'x.log') }, { cwd: ws, workspacePaths: [ws] }), seat({ CB_ROLE: 'builder', USERPROFILE: home2, HOME: home2 }));
+    assert.equal(via.decision, 'deny', 'brain junction');
+  } catch { /* no symlink right on this machine */ }
+  rmSync(home2, { recursive: true, force: true });
+  rmSync(elsewhere, { recursive: true, force: true });
   // a link in the folder that leads out of it
   try {
     symlinkSync(join(outside), join(logs, 'out'), 'junction');
