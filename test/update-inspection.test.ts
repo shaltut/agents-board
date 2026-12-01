@@ -4,6 +4,13 @@ import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { processes } from '../cli/update-install.ts';
+import { processOutput } from '../cli/process-output.ts';
+
+test('#5230 review: a growing process list fits within a named bounded output budget', { timeout: 15_000 }, async () => {
+  const size = 2 * 1024 * 1024;
+  const text = await processOutput(process.execPath, ['-e', `process.stdout.write('x'.repeat(${size}))`], 10_000);
+  assert.equal(text.length, size);
+});
 
 test('#5230: update inspection waits for slow CIM without blocking timers', { skip: process.platform !== 'win32' }, async (t) => {
   const stdout = '101\tnode "copy with spaces/cli/relay.ts"\r\n';
