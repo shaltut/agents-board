@@ -78,3 +78,10 @@ test('this repository\'s own git folder, the null device, quoted text, lower-cas
   for (const c of rows) assert.equal(run('builder', c).allow, true, c);
   assert.equal(run('builder', 'git -c user.name=a -C x log').allow, true);
 });
+
+test('the same setters inside -c strings', () => {
+  for (const c of ['bash -c "export GIT_DIR=/tmp/o.git; git commit -m x"', "sh -c 'GIT_DIR=/tmp/o.git git status'", `bash -c "git --git-dir=/tmp/o.git log"`, `pwsh -c '$env:GIT_CONFIG_GLOBAL = "C:/g"; git log'`]) {
+    assert.equal(run('builder', c).allow, false, c);
+  }
+  assert.equal(run('builder', `bash -c "git log -1"`).allow, true);
+});
