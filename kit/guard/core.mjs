@@ -623,6 +623,16 @@ const KILL_BY_NAME = `kill by process name: it stops every process with that nam
 // a command word as a name: no quotes, no path, lower case, no .exe (C:\Windows\System32\taskkill.exe is taskkill)
 // (a leading ! too: herdr agent prompt w1 "!pkill node" runs pkill in that session)
 const cmdName = (raw) => raw.replace(/["']/g, '').split(/[\\/]/).pop().toLowerCase().replace(/\.(?:exe|com|bat|cmd)$/, '').replace(/^!/, '');
+// #4875: the shells, in one place. A shell is a known family name with an optional r (restricted: rbash) and an optional version
+// (bash5, ksh93, bash-5.1), a path and .exe being cmdName's; $SHELL and ${SHELL} are the user's shell. Every list of shell names
+// below is a ShellNames, so a variant is a shell wherever the base name is, and a list does not have to name each one
+const SHELL_FAMILY = 'bash|sh|zsh|dash|ksh|mksh|oksh|pdksh|posh|ash|yash|fish|csh|tcsh';
+const SHELL_ALT = String.raw`r?(?:${SHELL_FAMILY})(?:-?\d+(?:\.\d+)*)?`;
+// ($SHELL, ${SHELL}, PowerShell's $env:SHELL and, after the walkers drop the $ and braces, the word shell)
+const SHELL_VARIANT = new RegExp(String.raw`^(?:${SHELL_ALT}|\$?\{?(?:env:)?shell\}?)$`);
+class ShellNames extends Set {
+  has(name) { return super.has(name) || SHELL_VARIANT.test(name); }
+}
 const KILL_WORDS = new Set(['stop-process', 'spps', 'kill', 'taskkill', 'killall', 'pkill', 'remove-ciminstance', 'terminate',
   'get-process', 'gps', 'ps', 'pgrep', 'pidof', 'tasklist', 'win32_process', 'wmic', 'lsof']);
 const OTHER_TOOL = new Set(['docker', 'podman', 'nerdctl', 'kubectl', 'compose', 'pm2']); // docker ps, docker kill
@@ -673,7 +683,7 @@ const oneProcess = (w) => w.some((x) => /^\s*processid\s*=\s*\S+\s*$/i.test(x))
 const KILL_SEGMENT = new RegExp(String.raw`(?:${QUOTED}|\\.|[^;&|\n{}"'\\])+`, 'g');
 // cmd /c "taskkill" ..., bash -c, pwsh -Command: after a shell, the next word runs (grep -c "kill" is grep's)
 const RUNS_NEXT = new Set(['c', 'k', '-c', '-command']);
-const SHELLS = new Set(['cmd', 'bash', 'sh', 'zsh', 'pwsh', 'powershell']);
+const SHELLS = new ShellNames(['cmd', 'bash', 'sh', 'zsh', 'pwsh', 'powershell']);
 const TERMINATE_AFTER = new Set(['-methodname', '-name', 'call', '=', 'methodname']); // Invoke-CimMethod -Name Terminate, splats
 // -InputObject and its abbreviations down to -Inp (-In is ambiguous), colon-bound too: -Inp (...), -InputObject:(...)
 const INPUT_OBJECT = /^-inp(?:u(?:t(?:o(?:b(?:j(?:e(?:c(?:t)?)?)?)?)?)?)?)?:?$/;
@@ -848,7 +858,7 @@ const unquote = (w) => (/["'\\]/.test(w)
 // Each is built once per segment (the earlier words' names become prefix flags, so a long segment stays linear) and
 // answers for word i.
 const EVERY_QUOTED = () => () => true;
-const SHELL_C = new Set(['bash', 'sh', 'zsh', 'su']);
+const SHELL_C = new ShellNames(['bash', 'sh', 'zsh', 'su']);
 const RUNS_REST = new Set(['ssh', 'eval', 'xargs', 'iex', 'invoke-expression', 'pwsh', 'powershell']);
 const STRING_RUNNERS = new Set(['script', 'flock']); // -c and --command hand their string to a shell
 const SCRIPT_NAMERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'npx', 'pnpx', 'bunx']); // pnpm run watch is not watch
@@ -862,12 +872,13 @@ const gluedLength = (raw, word) => (ATTACHED_STRING.exec(raw) ?? ATTACHED_UNQUOT
 // the same option as a word the shell has unquoted, with what is written on to it; and watch's options that take a value
 const STRING_OPTION = /^(?:-[A-Za-bd-z]*c|--c(?:o|om|omm|omma|omman|ommand)?(?:=|$))([\s\S]*)$/;
 const WATCH_OPT_ARG = /^(?:-[A-Za-z]*[nqs]|--interval|--equexit|--shotsdir)$/;
-const PIPE_RUNNERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'cmd', 'iex', 'invoke-expression']);
+// (source and . run the text they read from /dev/stdin as commands: source /dev/stdin <<< 'text', echo text | . /dev/stdin; #4875)
+const PIPE_RUNNERS = new ShellNames(['sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'cmd', 'iex', 'invoke-expression', 'source', '.']);
 // #5131: bash, sh and zsh take the first word that is not an option after a -c as the command string: past option words (-x,
 // +x, clusters), the argument of each o and O (-o posix, -coO a b, +o posix), -- and a lone -. A word holding an expansion
 // ($e, ${e:+-v}, $(...)) before the string makes the string unknown: every later word is then read as the string, so the command
 // is refused when any of them would be
-const SHELL_PLAIN = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+const SHELL_PLAIN = new ShellNames(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 const SHELL_LONG_FLAGS = /^--(?:posix|norc|noprofile|login|verbose|restricted|noediting|debugger|help|version|dump-strings|dump-po-strings|no-rcfile|pretty-print)$/;
 function shellStrings(w, name) {
   const at = new Array(w.length).fill(false);
@@ -3284,10 +3295,10 @@ const RD_COMMAND = new RegExp([
 // SLASH_S, a word after a : is a switch's value
 const CMD_SWITCHED = /(?<![\w.\\/:-])(?:rd|rmdir|del|erase)(?:\/[a-z](?::[\w-]*)?)+(?![\w.\\/-])/i;
 // an interpreter writes only when its code says so (review I3: node x.mjs ~/.claude/settings.json is a read)
-const INTERPRETER_NAMES = 'python3?|py|node|deno|bun|ruby|perl|awk|gawk|sh|bash|zsh|pwsh|powershell';
+const INTERPRETER_NAMES = 'python3?|py|node|deno|bun|ruby|perl|awk|gawk|' + SHELL_ALT + '|pwsh|powershell';
 const INTERPRETER = new RegExp(String.raw`(?<![\w.\\/-])(?:${INTERPRETER_NAMES})(?![\w.\\/-])`, 'i');
 // #5093: also spelled with its folder, .exe or a version, quoted when the folder has a space
-const INTERPRETER_NAME = /^(?:python[\d.]*|py|pypy[\d.]*|nodejs|node|deno|bun|ruby|perl|awk|gawk|sh|bash|zsh|pwsh|powershell)$/;
+const INTERPRETER_NAME = new RegExp('^(?:python[\\d.]*|py|pypy[\\d.]*|nodejs|node|deno|bun|ruby|perl|awk|gawk|' + SHELL_ALT + '|pwsh|powershell)$');
 const runsInterpreter = (seg) => (seg.match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? []).some((w) => INTERPRETER_NAME.test(cmdName(w)));
 // #5085: for #5081's linking and removing calls, one with .cmd or behind a bracket or = too
 const FENCE_INTERPRETER = new RegExp(program(INTERPRETER_NAMES), 'i');
@@ -3769,9 +3780,11 @@ function quotedSeatWalk(text) {
   return false;
 }
 // takerText: what the taker walk reads (#4949). typed: the command is the tool call's own, not a script file's text (#4758)
+// #4875: a shell behind a path (/bin/bash5, C:\tools\ksh93.exe) or $SHELL runs its string too: SEAT_RUNS_CODE's names do not start after a /
+const SHELL_RUNS_CODE = new RegExp(String.raw`(?:^|[\s;&|(\x60"'=])(?:[^\s"';&|()\x60=]*[\\/])?(?:${SHELL_ALT}|\$\{?(?:env:)?shell\}?)(?:\.exe)?(?![\w.\\/$-])`, 'i');
 function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   const raw = (typed ? seatText : (text) => stripMessages(text))(String(command ?? ''));
-  const t = SEAT_RUNS_CODE.test(raw) ? raw : blankQuoted(raw);
+  const t = SEAT_RUNS_CODE.test(raw) || SHELL_RUNS_CODE.test(raw) ? raw : blankQuoted(raw);
   if (quotedSeatSet(raw, ps)) return SEAT_VARS_CHANGE;
   if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t)) return SEAT_VARS_CHANGE;
   if (NAME_ASSIGNER.test(raw) && (hiddenNameref(raw) || assignsThrough(raw))) return SEAT_VARS_CHANGE;
@@ -4216,7 +4229,7 @@ const SEARCHES = new Set(['grep', 'egrep', 'fgrep', 'rg', 'findstr', 'select-str
 // a shell given its code by -c reads its stdin as commands only if that code goes on to, and the ways to do that have no
 // end. So a stage is let off only for a shell at its start (after env and assignments, never under xargs) whose code is
 // written out in quotes and is nothing but commands known to take stdin as data
-const CODE_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+const CODE_SHELLS = new ShellNames(['sh', 'bash', 'zsh', 'dash', 'ksh']);
 const DATA_ONLY = new Set(['cat', 'grep', 'wc', 'head', 'tail', 'sort', 'uniq', 'cut', 'tr', 'tee', 'jq']);
 const takesData = (code) => !/[$\x60(){}<\\\x22\x27]/.test(code) && code.split(/[;&|\n]+/).every((part) => !part.trim() || DATA_ONLY.has(part.trim().split(/\s+/)[0]));
 function runsOwnCode(words) {
@@ -4540,7 +4553,7 @@ const FRESH_ENV = (what) => `starting a process with a fresh environment (${what
 // through the shim's readScript and its text judged for the seat-variable and fresh-environment rules. Interpreter files
 // (node x.js, python x.py) are not read: tests spawn children with their own env on purpose.
 const SCRIPT_EXT = /\.(?:sh|bash|zsh|ksh|fish|ps1|psm1|cmd|bat)$/i;
-const SCRIPT_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish']);
+const SCRIPT_SHELLS = new ShellNames(['bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish']);
 const SCRIPT_LEAD = new Set(['nohup', 'time', 'exec', 'command', 'nice', 'builtin']);
 const pathWord = (w) => w.replace(/["']/g, '');
 const scriptPath = (base, p) => !base || /^(?:[a-z]:|[\\/])/i.test(p) ? p : `${base}/${p}`;
@@ -5418,7 +5431,7 @@ function namesFenceAtSegment(bare) {
   }
   return false;
 }
-const BASH_NAME = /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|ash|busybox|wsl)(?:\.exe)?(?![\w.-])/i;
+const BASH_NAME = new RegExp(String.raw`(?<![\w.-])(?:${SHELL_ALT}|busybox|wsl)(?:\.exe)?(?![\w.-])`, 'i');
 function globbed(raw, read, refusal = FENCE, shell = null) {
   // PowerShell's reading alone applies to PowerShell's own words: a command that names a bash or sh (a -c string handed to one) keeps both
   const escapes = shell !== 'powershell' || BASH_NAME.test(raw);
@@ -5483,7 +5496,7 @@ function globbed(raw, read, refusal = FENCE, shell = null) {
 // is read once, and the total read is capped (over the cap, or past MAX_LAYERS, a command that still names a fence path
 // is refused)
 const MAX_LAYERS = 8;
-const SHELLISH = /^(?:bash|sh|zsh|dash|ksh|ash|busybox|su|pwsh|powershell|cmd|eval|iex|invoke-expression|xargs|ssh|sudo|env|exec|nohup|time|timeout|stdbuf|watch|script|flock)(?:\.exe|\.cmd)?$/i;
+const SHELLISH = new RegExp('^(?:' + SHELL_ALT + '|busybox|su|pwsh|powershell|cmd|eval|iex|invoke-expression|xargs|ssh|sudo|env|exec|nohup|time|timeout|stdbuf|watch|script|flock)(?:\\.exe|\\.cmd)?$', 'i');
 const PS_SHELL = /^(?:pwsh|powershell)(?:\.exe)?$/i;
 const EVALS = /^(?:eval|iex|invoke-expression)$/i;
 const ANSI_CHAR = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', f: '\f', v: '\v', '\\': '\\', '\'': '\'', '"': '"', '?': '?' };
@@ -7263,7 +7276,7 @@ export function innerCommands(text) {
 // One pass over the words, and an inner command is a substring read at most SESSION_DEPTH times deeper: linear. Fail
 // closed: an unknown option to docker or kubectl -i, a docker run -i, or a nesting past the limit counts as a session.
 const SESSION_DEPTH = 4;
-const POSIX_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'yash', 'fish', 'csh', 'tcsh']);
+const POSIX_SHELLS = new ShellNames(['bash', 'sh', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'yash', 'fish', 'csh', 'tcsh']);
 const PYTHON = /^(?:python[\d.]*|py|pypy[\d.]*|ipython[\d.]*)$/;
 // Interpreters: s = short options, l = long ones; code ends the options with code or an exit (a one-shot), inter makes it
 // interactive, arg takes a value. A first word that is not an option is a script (one-shot); '-' is the input (a session).
@@ -7381,7 +7394,7 @@ const SESSION_WRAP = {
 const LOOP_START = new Set(['while', 'until', 'for', 'select']);
 const PASS_THROUGH = new Set(['cat', 'tac', 'tee', 'dd', 'head', 'tail', 'tr', 'cut', 'sed', 'grep', 'sort', 'uniq', 'base64', 'xxd', 'rev', 'nl', 'fold', 'paste']);
 const PASS_FILES = new Set(['cat', 'tac', 'base64', 'xxd', 'rev', 'nl', 'sort', 'uniq', 'fold', 'paste']); // every plain word is a file
-const RUNS_INPUT = new Set([...POSIX_SHELLS, 'pwsh', 'powershell', 'cmd', 'node', 'nodejs', 'deno', 'bun', 'perl', 'ruby', 'php', 'lua', 'luajit', 'julia', 'r',
+const RUNS_INPUT = new ShellNames([...POSIX_SHELLS, 'pwsh', 'powershell', 'cmd', 'node', 'nodejs', 'deno', 'bun', 'perl', 'ruby', 'php', 'lua', 'luajit', 'julia', 'r',
   'rscript', 'iex', 'invoke-expression', 'xargs', 'awk', 'gawk', 'mawk', 'nawk', 'source', '.', 'psql', 'mysql', 'mariadb', 'sqlite3', 'sqlcmd',
   'mongosh', 'redis-cli', 'ssh', 'su', 'sudo', 'doas', 'expect', 'tclsh', 'wish']);
 const STDIN_DEV = /^(?:\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0)$/;
@@ -7917,7 +7930,7 @@ function wordEnd(text, i, powershell) {
 // #4825: a string can reach a shell after any options, by <<< or down a pipe, so no option is read: a quoted target
 // that cannot be placed refuses where its command, or a later one in its pipeline, names a shell (POSIX_SHELLS, ssh or
 // eval; in any case)
-const SHELL_NAMED = new RegExp(`(?<![\\w.-])(?:${[...POSIX_SHELLS, 'ssh', 'eval'].join('|')})(?:\\.exe)?(?![\\w.-])`, 'i');
+const SHELL_NAMED = new RegExp(`(?<![\\w.-])(?:${SHELL_ALT}|ssh|eval)(?:\\.exe)?(?![\\w.-])`, 'i');
 // as written, and with quotes and backslashes taken out, so a split name is seen and a Windows path still is
 const namesShell = (text) => SHELL_NAMED.test(text) || SHELL_NAMED.test(text.replace(/["'\\]/g, ''));
 const NAME_OVERLAP = 64; // a name split over quotes is looked for this far back
