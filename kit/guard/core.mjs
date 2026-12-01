@@ -3340,9 +3340,31 @@ function flattenSubstitutions(raw, ps = false) {
   }
   return { out: parts.join(''), open: stack.length > 0 };
 }
+// a set builtin with an argument whose name part (up to its first =) holds an expansion, a brace or a process substitution, anywhere in its
+// command: one pass, a builtin inside a command already read is not read again
+const SET_BUILTIN = /(?:^|[\s;&|(])(?:export|declare|typeset|readonly|local|env|setx)(?![\w-])/gi;
+const SEGMENT_END = /[;&|\n]/g;
+const EXPANDED_ARG = /(?:^|[ \t])(?:[^\s=]*[$`{]|<\()/;
+function setNameExpanded(text) {
+  SET_BUILTIN.lastIndex = 0;
+  for (let m = SET_BUILTIN.exec(text); m; m = SET_BUILTIN.exec(text)) {
+    SEGMENT_END.lastIndex = SET_BUILTIN.lastIndex;
+    const end = SEGMENT_END.exec(text)?.index ?? text.length;
+    if (EXPANDED_ARG.test(text.slice(SET_BUILTIN.lastIndex, end))) return true;
+    SET_BUILTIN.lastIndex = Math.max(end, SET_BUILTIN.lastIndex);
+  }
+  return false;
+}
 function quotedSeatSet(raw, ps = false) {
   // (a brace group with a comma or a range is an expansion; a block's { } with blanks is not)
   if (!/"|'|\\|\$|`|[<>]\(|\{[^\s{}]*(?:,|\.\.)[^\s{}]*\}/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
+  // (the walk only ever refuses a word that names a seat variable, with its quotes and backslashes off, or a set builtin's argument whose
+  // name part holds an expansion (#5254): a command with neither is not walked, so a big quoted note of open substitutions costs what it
+  // cost before the quoted reading, PR 329 batch finding)
+  {
+    const bare = raw.replace(/["'\\]/g, '');
+    if (!/cb_/i.test(bare) && !setNameExpanded(bare)) return false;
+  }
   const { out, open } = flattenSubstitutions(raw, ps);
   // a level still open at the end: the text is judged as it stands too (fail closed)
   return quotedSeatWalk(out) || (open && quotedSeatWalk(raw));
