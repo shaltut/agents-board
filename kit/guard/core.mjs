@@ -1108,7 +1108,7 @@ function configEnvAlias(x) {
 // PowerShell, and a setting the guard cannot read is refused (fail closed). An ordinary setting (user.name, a switch, an empty
 // value), the null device for a config file and this repository's own git folder are left alone.
 const GIT_WORD_ANY = /(?<![\w.-])git(?:\.exe)?(?![\w-])/i;
-const GIT_ENV_NAMES = 'GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG|GIT_TEMPLATE_DIR|GIT_EXEC_PATH|GIT_CONFIG_PARAMETERS';
+const GIT_ENV_NAMES = 'GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG|GIT_TEMPLATE_DIR|GIT_EXEC_PATH'; // (GIT_CONFIG_PARAMETERS is read by its keys below)
 const HOME_ENV_NAMES = 'HOME|USERPROFILE|XDG_CONFIG_HOME';
 const ENV_NAMES = GIT_ENV_NAMES + '|' + HOME_ENV_NAMES;
 const SH_ASSIGN = new RegExp(String.raw`(?<![\w.$-])(${ENV_NAMES})\+?=`, 'g');
@@ -1178,7 +1178,7 @@ function gitEnvOne(command) {
     for (; k < words.length && words[k].startsWith('-'); k++) {
       const w = words[k], flag = w.replace(/=.*/, '');
       at = tail.indexOf(w, at);
-      if (/^--(?:git-dir|work-tree|exec-path|super-prefix)$/.test(flag)) {
+      if (/^--(?:git-dir|work-tree|exec-path|super-prefix)$/.test(flag) && !(flag === '--exec-path' && !w.includes('='))) { // (--exec-path alone only prints the folder)
         const value = valueAt(tail, w.includes('=') ? at + flag.length + 1 : at + w.length + (/^\s*/.exec(tail.slice(at + w.length))?.[0].length ?? 0));
         if (!(flag === '--git-dir' && OWN_GIT_DIR.test(value))) return refuse(`git ${flag}`);
       }
