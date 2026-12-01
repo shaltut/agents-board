@@ -56,6 +56,18 @@ test('a substitution anywhere in the word, glued to letters, is read as an opene
   for (const c of ['ls .claude/settings.json "$(git rev-parse --show-toplevel)/test/cases"', 'cat testcases.json', 'cat lowercase.txt', 'echo "$(date) usecase"', 'nice g$(true; echo it) status', 'echo "$(echo showcase)" .claude/settings.json']) assert.equal(run('builder', c).allow, true, c);
 });
 
+// PR 372 round six: single-quoted pieces before the opener, and timing on the fenced line itself
+test('a word that starts with single-quoted pieces still holds its opener; openers are read in linear time on a fenced line', () => {
+  const subs = ['\'\'"g$(true; echo it)"', "'a'\"g$(case a in a) echo it;; esac)\"", "''g$(true; echo it)", "'x''y'\"$(true; echo it)\""];
+  for (const role of ROLES) for (const s of subs) assert.equal(run(role, `nice ${s} checkout -- .claude/settings.json`).allow, false, `${role}: ${s}`);
+  assert.equal(run('builder', "nice ''\"g$(true; echo it)\" status").allow, true);
+  const time = (c: string) => { const t = process.hrtime.bigint(); run('builder', c); return Number(process.hrtime.bigint() - t) / 1e6; };
+  for (const unit of ['$(:) ', 'g$(:) ', '`:` ', '"g$(:)" ', "''$(:) "]) {
+    const k = time(`nice ${unit.repeat(6000)}checkout -- .claude/settings.json`), k2 = time(`nice ${unit.repeat(12000)}checkout -- .claude/settings.json`);
+    assert.ok(k < 2500 && k2 < 2500, `${unit}: ${k} / ${k2} ms`);
+  }
+});
+
 test('many separators in substitutions are judged in linear time', () => {
   for (const c of [`nice ${'"$(a; b)" '.repeat(20000)}checkout -- .claude/s.json`, `nice "$(${'a; '.repeat(60000)}which git)" checkout -- .claude/s.json`]) {
     const t = process.hrtime.bigint();

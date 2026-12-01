@@ -2844,61 +2844,68 @@ const gitWrites = (seg, inQuote = false, printed = false) => {
 // value) after a filled word opens one that is not clean, nothing tells where that git call ends: the rest of the
 // command, with the path it writes, may be part of it. A quoted command line is read as one too (bash -c '...'), each
 // time with a layer of quotes off, so it always shrinks
-// does the substitution that token k opens stay open to the segment's end? $( counted against ), or an odd backtick; the balance of
-// the tokens from the end is worked out once per segment (linear)
-// Only the parentheses the shell reads count (PR 372 round two): not an escaped one, one in quotes or in ${ }, or one after a #; a
+// Only the parentheses the shell reads count (PR 372 review): not an escaped one, one in quotes or in ${ }, or one after a #; a
 // token that opens a double quote and does not close it, or a case (its labels end in a lone )), means the cut fell inside quotes or
 // the end is not worked out: refused
-const balances = new WeakMap();
 const readParens = (tok) => {
   const s = tok.replace(/\\./g, '').replace(/'[^']*'|"[^"]*"|\$\{[^}]*\}/g, '').replace(/["'].*$/s, '');
   return (s.match(/\(/g) ?? []).length - (s.match(/\)/g) ?? []).length;
 };
 const unclosedQuote = (tok) => (tok.replace(/\\./g, '').replace(/'[^']*'/g, '').match(/"/g) ?? []).length % 2 === 1 || /^[^"]*'[^']*$/.test(tok.replace(/\\./g, '').replace(/"[^"]*"/g, ''));
+const CASE_TOKEN = /(?<![\w.-])case(?![\w-])/;
 const MAX_OPENERS = 64; // substitutions read per segment: more than any real command holds are refused
-function opensAtEnd(raw, k) {
-  const t = raw[k];
-  if (unclosedQuote(t)) return true; // (the cut fell inside quotes)
-  if (t.includes('\x60') && !t.includes('$(')) return (t.match(/\x60/g) ?? []).length % 2 === 1;
-  let info = balances.get(raw);
-  if (!info) {
-    const comment = raw.findIndex((x) => x.startsWith('#')), end = comment < 0 ? raw.length : comment;
-    // a case word, or an unclosed quote in a later token, after the opener: not provably closed
-    const open = new Array(raw.length + 1).fill(false);
-    for (let j = end - 1; j >= 0; j--) open[j] = open[j + 1] || raw[j] === 'case' || (j > 0 && unclosedQuote(raw[j]));
-    balances.set(raw, info = { end, open, read: 0 });
+// the word without its leading single-quoted pieces ('' and 'a' before a double-quoted part are no substitution, what follows is)
+const afterSingles = (t) => { let s = t; for (let m; (m = /^'[^']*'/.exec(s));) s = s.slice(m[0].length); return s; };
+// the facts about the rest of a segment, from each token on, worked out once per segment (one backward pass): open: a case word or a
+// token with an unclosed quote; ticks: backticks; parens: the read parentheses, opened minus closed
+function suffixFacts(raw) {
+  const comment = raw.findIndex((x) => x.startsWith('#')), end = comment < 0 ? raw.length : comment;
+  const open = new Array(raw.length + 1).fill(false), ticks = new Array(raw.length + 1).fill(0), parens = new Array(raw.length + 1).fill(0);
+  for (let j = end - 1; j >= 0; j--) {
+    open[j] = open[j + 1] || CASE_TOKEN.test(raw[j]) || (j > 0 && unclosedQuote(raw[j]));
+    ticks[j] = ticks[j + 1] + (raw[j] === '`' ? 1 : 0);
+    parens[j] = parens[j + 1] + readParens(raw[j]);
   }
-  if (++info.read > MAX_OPENERS) return true;
-  if (info.open[k + 1]) return true;
-  // the segment from the opener on, read as the shell would after it: the quotes are paired from the $( itself (not from the
-  // token's own opening quote, so a separator inside an inner string cannot hide it), and only a ) the shell reads closes it
-  const rest = raw.slice(k, info.end).join(' ');
-  const at = rest.indexOf('$(');
-  // a case word anywhere from the opener on (glued to $(, {, && or ;, or inside backticks): its labels end in a lone ), so the end
-  // is not worked out
-  return at < 0 || /(?<![\w.-])case(?![\w-])/.test(rest.slice(at)) || 1 + readParens(rest.slice(at + 2)) > 0;
+  return { open, ticks, parens };
+}
+// does the substitution a word opens stay open to the segment's end, or is its end not worked out? (the word is token k; `at` is
+// where its $( or backtick is, in the word after its leading single-quoted pieces)
+function opensAtEnd(raw, facts, k, word) {
+  if (unclosedQuote(word)) return true; // (the cut fell inside quotes)
+  const at = word.indexOf('$(');
+  if (at < 0) return (word.match(/\x60/g) ?? []).length % 2 === 1 || facts.open[k + 1];
+  return facts.open[k + 1] || CASE_TOKEN.test(word.slice(at)) || 1 + readParens(word.slice(at + 2)) + facts.parens[k + 1] > 0;
 }
 function cutsGitCall(seg) {
   const raw = seg.match(GIT_TOKEN) ?? [];
-  let hit = false, ticks = 0;
+  const facts = suffixFacts(raw);
+  let hit = false, openers = 0, tickSeen = 0;
   const cut = () => { hit = true; };
   const unread = () => false;
   for (let k = 0; k < raw.length && !hit; k++) {
     const t = raw[k];
     if (t === '`') {
-      if (ticks++ % 2 === 0) {
+      // a backtick token opens a substitution when it is an even one (its closer is a later backtick); its closer in another
+      // segment, or a case word after it, refuses
+      if (tickSeen++ % 2 === 0) {
+        if (++openers > MAX_OPENERS) return true;
         filledWrites(raw, k, unread, false, cut);
-        if (raw.slice(k).filter((x) => x === '`').length % 2 === 1) return true; // (its closing backtick is in another segment: a cut inside it)
-        if (/(?<![\w.-])case(?![\w-])/.test(raw.slice(k + 1).join(' '))) return true; // (a case label's ) is read as the end of a substitution)
+        if (facts.ticks[k] % 2 === 1 || facts.open[k + 1]) return true;
       }
       continue;
     }
     const u = unquote(t);
-    // #4831: a substitution (in double quotes or bare) that this segment ends inside of: SEGMENTS cut it at a separator in it, so
-    // what it prints, in the name place of a git call, is not seen with the words after it. Not provably closed: refused
-    if (!t.startsWith("'") && /\$\(|\x60/.test(t) && opensAtEnd(raw, k)) return true; // (anywhere in the word: g$(...) too)
-    // a bare $( is the tokens $ and ( : a case word after it is read as for a glued one
-    if (t.endsWith('$') && raw[k + 1] === '(' && (/(?<![\w.-])case(?![\w-])/.test(raw.slice(k + 2).join(' ')) || 1 + readParens(raw.slice(k + 2).join(' ')) > 0)) return true; // (or one this segment leaves open: a cut at && ; | inside it)
+    // #4831: a substitution anywhere in the word (glued to letters, in double quotes or bare, after single-quoted pieces) that this
+    // segment ends inside of: SEGMENTS cut it at a separator in it, so what it prints, in the name place of a git call, is not seen
+    // with the words after it. Not provably closed: refused
+    const word = afterSingles(t);
+    if (/\$\(|\x60/.test(word)) {
+      if (++openers > MAX_OPENERS || opensAtEnd(raw, facts, k, word)) return true;
+    }
+    // a bare $( is the tokens $ and ( : read from the ( on
+    if (t.endsWith('$') && raw[k + 1] === '(') {
+      if (++openers > MAX_OPENERS || facts.open[k + 2] || 1 + facts.parens[k + 2] > 0) return true;
+    }
     if (/["']/.test(t) && /[\s;&|]/.test(u)) {
       const inner = u === t ? t.replace(/["']/g, '') : u;
       if (inner.length < t.length && (inner.match(SEGMENTS) ?? []).some(cutsGitCall)) return true;
