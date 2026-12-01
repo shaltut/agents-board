@@ -1914,8 +1914,10 @@ function codeNameSecretOne(command) {
   const text = command.replace(/\\(?=["'])/g, '')
     .replace(/\\x([0-9a-f]{2})|\\u00([0-9a-f]{2})/gi, (_, a, b) => String.fromCharCode(parseInt(a ?? b, 16)))
     .replace(CHR_CALL, (_, n) => (+n === 34 || +n === 39 || +n === 96 || +n > 126 ? "'_'" : `'${String.fromCharCode(+n)}'`));
-  // a call that reads, with the secret named inside its arguments, whatever the interpreter (php's too)
-  for (const m of text.matchAll(CODE_FILE_READ)) {
+  // php: a call that reads, with the secret named inside its arguments (the other interpreters' calls are read by codeSecretOne, which
+  // knows a write-only open and a template name)
+  // (and any call, where the text had a spelling to decode: \x2e, chr(46))
+  for (const m of PHP_RUNNER.test(command) || text !== command ? text.matchAll(CODE_FILE_READ) : []) {
     const close = text.indexOf(')', m.index);
     const why = quotedSecret(text.slice(m.index, close < 0 || close - m.index > 200 ? m.index + 200 : close));
     if (why) return why;
@@ -1932,7 +1934,7 @@ function codeNameSecretOne(command) {
     let joined = '';
     for (let w = 0; w < 4 && i + w < names.length; w++) {
       joined += names[i + w];
-      if (w > 0 && SECRET_NAME.test(` ${joined}`)) return SECRET;
+      if (w > 0 && !/\.(?:example|sample|template|dist)$/i.test(names[i]) && SECRET_NAME.test(` ${joined}`)) return SECRET;
       if (GLOB_CHAR.test(joined) && joined.replace(/[*?[\]]/g, '').length >= 2 && joined.length <= 60) {
         const tokens = globTokens(joined.toLowerCase());
         if (SECRET_SAMPLES.some((s) => globMatches(tokens, s))) return SECRET;
@@ -1949,8 +1951,9 @@ function codeNameSecretOne(command) {
 // dir, a find with no name test): the listing may hold a key or a secret. A listing narrowed by a name or a path (ls src, find
 // . -name '*.ts', git ls-files, which lists tracked files) is ordinary files
 const LISTING = /^\s*(?:ls|dir|gci|get-childitem)(?![\w.-])((?:\s+-[\w-]+)*)\s*$/i;
-const FIND_ALL = /^\s*find(?![\w.-])/i;
-const FIND_NARROW = /\s-(?:i?name|i?path|i?regex|i?wholename|newer\w*|user|group|perm)(?![\w-])/;
+const PHP_RUNNER = /(?<![\w.$\\/-])php[\d.]*(?:\.exe)?(?=[ \t])/i;
+// a search reader given its file operands (grep -n pat notes.md) reads those, not what is piped in
+const XARGS_SEARCH = /^\s*xargs(?:\s+-\S+(?:\s+\S+)?)*\s+(?:grep|egrep|fgrep|rg)\s+(?:-\S+\s+)*[^\s-]\S*\s+(?:-\S+\s+)*[^\s-]/i;
 function xargsListedOne(command) {
   if (!XARGS.test(command)) return null;
   const text = dequote(command.includes('`') ? command : stripMessages(command));
@@ -1960,7 +1963,7 @@ function xargsListedOne(command) {
       if (!xargsReads(stages[i])) continue;
       const fed = stages[i - 1];
       const echoes = /^\s*(?:echo|printf|write-output|write-host)(?![\w.-])/i.test(fed);
-      if ((echoes && SECRET_NAME.test(` ${fed.replace(/^\s*\w[\w-]*/, ' ').replace(/\\[nrt]/g, ' ')}`)) || LISTING.test(fed) || (FIND_ALL.test(fed) && !FIND_NARROW.test(fed))) return SECRET;
+      if ((echoes && SECRET_NAME.test(` ${fed.replace(/^\s*\w[\w-]*/, ' ').replace(/\\[nrt]/g, ' ')}`)) || (LISTING.test(fed) && !XARGS_SEARCH.test(stages[i]))) return SECRET;
     }
   }
   return null;

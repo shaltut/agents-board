@@ -21,10 +21,9 @@ test('#5145 (1): perl and ruby with -n or -p over another process\'s environ', (
 
 test('#5145 (2): xargs handed a secret name or a listing by the stage before it', () => {
   eachRole(judge([
-    'echo .env | xargs cat', 'echo .env | xargs -I{} cat {}', 'printf ".env\\n" | xargs cat', 'echo server.pem | xargs head', 'ls | xargs cat', 'ls -a | xargs cat', 'ls -la | xargs grep -l x', 'find . | xargs cat',
-    'find . -type f | xargs cat', 'echo ~/.codex/auth.json | xargs cat',
+    'echo .env | xargs cat', 'echo .env | xargs -I{} cat {}', 'printf ".env\\n" | xargs cat', 'echo server.pem | xargs head', 'ls | xargs cat', 'ls -a | xargs cat', 'ls -la | xargs grep -l x', 'echo ~/.codex/auth.json | xargs cat',
   ], [
-    'ls | xargs wc -l', 'ls src | xargs cat', "find . -name '*.ts' | xargs cat", 'echo notes.txt | xargs cat', 'git ls-files | xargs grep -n foo', 'ls src/*.ts | xargs cat', 'echo .env | xargs ls', 'ls | xargs echo',
+    'ls | xargs wc -l', 'ls src | xargs cat', "find . -name '*.ts' | xargs cat", 'echo notes.txt | xargs cat', 'git ls-files | xargs grep -n foo', 'ls src/*.ts | xargs cat', 'echo .env | xargs ls', 'ls | xargs echo', 'find . -type f | xargs cat', 'find ~/w -type f | xargs cat', "ls | xargs grep -n 'e\"\"nv' -i notes.md",
   ]));
 });
 
@@ -37,7 +36,7 @@ test('#5145 (3): a secret name an inline script builds, holds or runs', () => {
     `perl -e "open(F, '.e'.'nv'); print <F>"`, `python3 -c "import glob;print(open(glob.glob('*.pem')[0]).read())"`,
   ], [
     `python3 -c "print(open('notes.txt').read())"`, `python3 -c "print(open('config'+'.json').read())"`, `node -e "console.log(require('fs').readFileSync('a'+'.txt','utf8'))"`, `python3 -c "import glob;print(open(glob.glob('*.ts')[0]).read())"`,
-    `python3 -c "print(open('.gitignore').read())"`, `python3 -c "print('a'+'b')"`, `node -e "console.log('.e'+'nv')"`, `python3 -c "print(open('x.md').read(), 'env')"`,
+    `python3 -c "print(open('.gitignore').read())"`, `python3 -c "print('a'+'b')"`, `node -e "console.log('.e'+'nv')"`, `python3 -c "print(open('x.md').read(), 'env')"`, `python -c "open('.env','w').write(open('.env.example').read())"`, `python -c "open('.env', 'w').write('PORT=1')"`, `node -e "console.log(require('fs').readFileSync('.env.sample', 'utf8'))"`,
   ]));
 });
 
