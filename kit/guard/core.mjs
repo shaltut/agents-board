@@ -362,17 +362,27 @@ let runsComputed = null; // (built on first use: SEAT_RUNS_CODE is declared furt
 // Only one fed a fixed quoted heredoc (python - <<'PY') is no runner of computed text. Past the reader's budget: a runner.
 const LITERAL_HEREDOC = /<<(?!<)-?[ \t]*(?:'\w+'|"\w+")/;
 const RUNNER_MARK = '__LITERAL_HEREDOC__';
-const RUNNER_BASE = new Set(['eval', 'iex', 'invoke-expression', 'source', 'cmd', 'fish', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'python', 'py', 'node', 'nodejs', 'deno', 'bun', 'ruby', 'perl', 'awk', 'gawk']);
+const RUNNER_BASE = new Set(['eval', 'iex', 'invoke-expression', 'source', 'cmd', 'fish', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'python', 'py', 'node', 'nodejs', 'deno', 'bun', 'ruby', 'perl', 'awk', 'gawk', 'sed', 'gsed', 'php', 'rscript', 'lua', 'tclsh', 'osascript', 'expect']);
 const isRunnerName = (n) => RUNNER_BASE.has(n) || INTERPRETER_NAME.test(n) || POSIX_SHELLS.has(n);
-function runnerIn(text) {
+// round four (fail closed): where the command holds seat-word text, a heredoc fed to a runner is code like any other (a body can
+// read the command line back and run it); with none, a quoted heredoc is fixed text
+const SEAT_TEXT = /CB_[A-Z]|OPENCODE2_ACTIVE|unset|Remove-Item|export|SetEnvironmentVariable|env:/i;
+function runnerIn(text, whole) {
   if (!/[a-z]/i.test(text)) return false;
   try {
+    if (SEAT_TEXT.test(whole)) return scanCommands(text, RUNNER_BASE, () => true, EVERY_QUOTED, (_w, name, i) => isRunnerName(name[i])) === true;
     // a quoted heredoc's body and end line are fixed text: out of the reading, its operator marked
     const fixed = replaceHeredocs(text, (all, line) => (LITERAL_HEREDOC.test(line) ? line.replace(LITERAL_HEREDOC, RUNNER_MARK) : all));
     return scanCommands(fixed, RUNNER_BASE, (w) => !w.includes(RUNNER_MARK), EVERY_QUOTED, (_w, name, i) => isRunnerName(name[i])) === true;
   } catch { return true; }
 }
-const RUNS_COMPUTED = { test: (text) => runnerIn(text) || (runsComputed ??= new RegExp([
+const RUNS_COMPUTED = { test: (text, whole = text) => runnerIn(text, whole) || (runsComputed ??= new RegExp([
+  // more runners (env -S, a pipeline built from a string) and every way to read the command line back (round four)
+  String.raw`(?<![\w.-])env[ \t]+(?:-\S+[ \t]+)*(?:-[A-Za-z]*S|--split-string)`,
+  String.raw`\bCreate(?:Nested)?Pipeline\b|\bAddScript\b`,
+  String.raw`\$\{?_\}?(?![\w.\[])|\$\^(?!\w)|\$\{?(?:BASH_COMMAND|BASH_EXECUTION_STRING|MyInvocation|PSCommandPath)\b|\.InvocationInfo\b`,
+  String.raw`(?<![\w.-])(?:history|get-history)(?![\w.-])|/proc/[^\s;&|]{0,80}cmdline|(?<![\w-])(?:GetCommandLineArgs|CommandLine)(?![\w-])`,
+  String.raw`(?<![\w.-])ps[ \t]+(?:-\w+[ \t]+)*-o[ \t]*(?:args|command|cmd)`,
   String.raw`(?<![\w.-])(?:trap|fc|invoke-history|invoke-command|icm|invokescript|new-module|add-type)(?![\w.-])`,
   String.raw`scriptblock\]::create|\bInvokeScript\b|\bGetScriptBlock\b|\bCreateScriptBlock\b|\bNewScriptBlock\b|\.AddScript\b|\.AddCommand\b`,
   String.raw`\|[ \t]*(?:ba|z|da|k|c|a)?sh\b|\|[ \t]*(?:pwsh|powershell)\b|\|[ \t]*&|\|[ \t]*\.[ \t]`,
@@ -386,7 +396,7 @@ function stripMessagesOnce(cmd, inner) {
   const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) ? `${line}\n${id}` : all), docs);
   const out = stripMessageArgs(text, docs, inner);
-  return out !== cmd && RUNS_COMPUTED.test(out) ? cmd : out;
+  return out !== cmd && RUNS_COMPUTED.test(out, cmd) ? cmd : out;
 }
 
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
@@ -3219,7 +3229,7 @@ function withoutCallText(command) {
   return out + command.slice(done);
 }
 // #4951: where a statement outside the call text runs computed text, the call text is judged too
-const withoutText = (command) => { const out = withoutCallText(command); return out !== command && RUNS_COMPUTED.test(out) ? command : out; };
+const withoutText = (command) => { const out = withoutCallText(command); return out !== command && RUNS_COMPUTED.test(out, command) ? command : out; };
 const seatText = (command) => stripMessages(MAY_HOLD_TEXT.test(command) ? withoutText(command) : command);
 // #4949: python, node, deno, bun, ruby or perl reading its script from a quoted heredoc: options that leave stdin the
 // script, and after a lone - the script's arguments. An argument is plain text, a quoted string on that line or a $name:
