@@ -68,3 +68,21 @@ test('#5190 review: double storage failure exits on the first signal deadline, f
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('#5190 review: the storage-failure fixture leaves later sessions able to mark a delivered message', async () => {
+  const sql = await freshDb();
+  const pane = `after-signal-bound-${process.pid}`;
+  try {
+    await sql`select cb.ensure_project('demo')`;
+    await sql`select cb.iam('testbox', ${pane}, 'W1@testbox', 'demo', 'reviewer')`;
+    const [{ id }] = await sql`select cb.tell('W1@testbox', 'Synthetic message after signal fixture?', 'W2@testbox') as id`;
+    await assert.doesNotReject(async () => {
+      await sql`select cb.broadcast_seen('testbox', ${pane}, ${id})`;
+    }, 'the preceding failure fixture must not leave a trigger that rejects later deliveries');
+  } finally {
+    // This row also cleans up after its intentional red run, so the runner job never contaminates another file.
+    await sql`drop trigger if exists signal_reject_cursor on cb.sessions`;
+    await sql`drop function if exists public.signal_reject_cursor()`;
+    await sql.end();
+  }
+});
