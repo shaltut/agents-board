@@ -22,3 +22,17 @@ test('#5190: receipt scope preserves names accepted by SQL without allowing body
     ]) assert.throws(() => writeReceipt(file, injected as DeliveryReceipt), /invalid delivery receipt scope/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('#5190 review: pending SQL receipt persists only its event cursor and fault timestamp', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cb-receipt-pending-')), file = join(dir, 'receipt');
+  const key = seatKey('testbox', 'p-pending');
+  const receipt = { key, at: Date.now(), after: 42, sql_at: Date.now(),
+    scope: { machine: 'testbox', pane: 'p-pending', actor: 'W1@testbox', project: 'demo' },
+    marks: [{ fn: 'relay_hold' as const, args: { machine: 'testbox', pane: 'p-pending', from_event: null } }] };
+  try {
+    writeReceipt(file, receipt);
+    assert.deepEqual(readReceipt(file, key), { receipt });
+    assert.throws(() => writeReceipt(file, { ...receipt, after: 'body' } as any), /invalid delivery receipt scope/);
+    assert.throws(() => writeReceipt(file, { ...receipt, sql_at: 'token' } as any), /invalid delivery receipt scope/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

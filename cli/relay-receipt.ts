@@ -7,7 +7,7 @@ export const RECEIPT_MAX_AGE_MS = 24 * 60 * 60_000;
 /** A failed acknowledgement gets this retry budget, then a receipt/fault handoff, rather than an OS socket wait. */
 export const RECEIPT_RETRY_MS = 20_000;
 export type ReceiptMark = { fn: 'relay_hold' | 'broadcast_seen' | 'ask_delivered' | 'answer_delivered'; args: Record<string, any> };
-export type DeliveryReceipt = { key: string; at: number; fault_at?: number;
+export type DeliveryReceipt = { key: string; at: number; fault_at?: number; sql_at?: number; after?: number;
   scope: { machine: string; pane: string; actor: string; project: string | null }; marks: ReceiptMark[] };
 
 const id = (x: unknown) => (typeof x === 'number' && Number.isSafeInteger(x) && x > 0)
@@ -16,8 +16,10 @@ const id = (x: unknown) => (typeof x === 'number' && Number.isSafeInteger(x) && 
 const name = (x: unknown): x is string => typeof x === 'string' && x.trim().length > 0;
 const stamp = (x: unknown) => x === null || (typeof x === 'string' && /^[0-9TtZz:+. -]{1,64}$/.test(x));
 function valid(r: any): r is DeliveryReceipt {
-  if (!r || Object.keys(r).some((k) => !['key', 'at', 'fault_at', 'scope', 'marks'].includes(k))
-      || !Number.isFinite(r.at) || (r.fault_at !== undefined && !Number.isFinite(r.fault_at))) return false;
+  if (!r || Object.keys(r).some((k) => !['key', 'at', 'fault_at', 'sql_at', 'after', 'scope', 'marks'].includes(k))
+      || !Number.isFinite(r.at) || (r.fault_at !== undefined && !Number.isFinite(r.fault_at))
+      || (r.sql_at !== undefined && !Number.isFinite(r.sql_at))
+      || (r.after !== undefined && (!Number.isSafeInteger(r.after) || r.after < 0))) return false;
   const s = r.scope;
   if (!s || Object.keys(s).some((k) => !['machine', 'pane', 'actor', 'project'].includes(k))
       || !name(s.machine) || !name(s.pane) || !name(s.actor) || !(s.project === null || name(s.project))
@@ -52,11 +54,13 @@ export function readReceipt(file: string, key: string, now = Date.now()): { rece
     raw = JSON.parse(readFileSync(file, 'utf8'));
   } catch (e: any) {
     if (e?.code === 'ENOENT') return {};
-    rmSync(file, { force: true }); return { discarded: 'corrupt' };
+    // An unusable path may be a directory or read-only. Discard it in memory; never remove a directory recursively.
+    try { rmSync(file, { force: true }); } catch {}
+    return { discarded: 'corrupt' };
   }
   const discarded = typeof raw?.key === 'string' && raw.key !== key ? 'foreign'
     : Number.isFinite(raw?.at) && now - raw.at > RECEIPT_MAX_AGE_MS ? 'stale'
     : !valid(raw) || raw.at > now + 5 * 60_000 ? 'corrupt' : undefined;
-  if (discarded) { rmSync(file, { force: true }); return { discarded }; }
+  if (discarded) { try { rmSync(file, { force: true }); } catch {} return { discarded }; }
   return { receipt: raw };
 }
