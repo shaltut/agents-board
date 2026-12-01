@@ -266,6 +266,24 @@ test('a heredoc piped onward is commands: a | on its header line, or after its c
   passes(["cd ~/.config; cat <<'EOF'\nrm -rf opencode\nEOF\nbash", "cd /f/w/proj && cat <<'EOF'\ncopy = (await f()).copies[0]!\nEOF"]);
 });
 
+// PR 362 round six
+test('a command nested in a reader argument, and a reader name redefined as an alias or function, are not left out', () => {
+  refused([
+    '$x = gi (rd .codex -Recurse)', '$x = Test-Path $(git checkout -- .claude/settings.json)', '$x = Get-Item @(rd .claude -Recurse)', '$x = Get-Content "$(Remove-Item .claude/settings.json)"', '$x = Join-Path (rd .codex) x',
+    'Set-Alias gi Remove-Item -Force; $x = gi .claude/settings.json', 'New-Alias ls Remove-Item; $x = ls .claude/settings.json', 'sal gi ri; $x = gi .claude/settings.json', 'function Get-Item { Remove-Item @args }; $x = Get-Item .claude/settings.json',
+    'filter gi { Remove-Item .claude/settings.json }; $x = gi',
+  ], FENCED);
+  passes(["$c = Join-Path $HOME '.gemini/config/config.json'", '$c = Get-Content a.txt', '$c = Resolve-Path x']);
+});
+
+test('the literal reading of an assigned value is not exponential', () => {
+  const t0 = Date.now();
+  for (const n of [30, 3000]) ask(`$x = ${'1,'.repeat(n)}1x`);
+  ask('$x = ' + '1'.repeat(40) + 'x');
+  ask('$x = ' + "1 ".repeat(20000) + 'x');
+  assert.ok(Date.now() - t0 < 3000, `took ${Date.now() - t0} ms`);
+});
+
 test('the new readings stay linear on long commands', () => {
   const t0 = Date.now();
   ask(`$a='x';${' $a=$a,$a;'.repeat(3000)} Remove-Item $a`);

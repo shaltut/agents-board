@@ -4841,9 +4841,11 @@ const psKey = (n) => n.toLowerCase().replace(/^(?:global|script|local|private):/
 const ASSIGNED_VALUE = /((?:^|[;\n{(])[ \t]*\$[\w:]{1,60}(?:\[[^\]\n]*\])?[ \t]*\+?=[ \t]*)([^;\n]*)/g;
 // A value that runs something (a pipe, a call operator, a block, a writer or remover, a method call) is a command and stays; so does the
 // value of a variable that has a method called on it ($f.Delete())
-const PLAIN_VALUE = /^(?:(?:[ \t]*(?:'[^']*'|"[^"$`]*"|-?\d+(?:\.\d+)?|\$(?:true|false|null)|,|@\(|\)))+[ \t]*|[ \t(]*(?:join-path|get-item|gi|get-childitem|gci|ls|dir|resolve-path|rvpa|convert-path|cvpa|split-path|test-path|get-content|gc)(?![\w-])[^<>|&{}]*)$/i;
+const PLAIN_VALUE = /^(?:(?:[ \t]*(?:'[^']*'|"[^"$`()]*"|-?\d+(?:\.\d+)?(?![\d.])|\$(?:true|false|null)|,|@\(|\)))+[ \t]*|[ \t(]*(?:join-path|get-item|gi|get-childitem|gci|ls|dir|resolve-path|rvpa|convert-path|cvpa|split-path|test-path|get-content|gc)(?![\w-])[^<>|&{}()]*)$/i;
+// a command that defines an alias or a function can make a reader's name run anything: then nothing is left out
+const MASK_REDEFINES = /(?<![\w-])(?:set-alias|new-alias|sal|nal|function|filter)(?![\w-])|alias:/i;
 const maskAssigned = (t) => {
-  if (!t.includes('$')) return t;
+  if (!t.includes('$') || MASK_REDEFINES.test(t)) return t;
   const called = new Set([...t.matchAll(/\$([\w:]{1,60})(?:\.\w+)+[ \t]*\(/g)].map((m) => m[1].toLowerCase()));
   return t.replace(ASSIGNED_VALUE, (all, lead, value) => {
     const name = /\$([\w:]{1,60})/.exec(lead)?.[1].toLowerCase();
