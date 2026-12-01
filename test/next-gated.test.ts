@@ -31,14 +31,19 @@ test('cb next skips a [GATED] title and a gated tag, says so, and leaves them in
   for (const id of [a, b, c]) assert.deepEqual(Object.values(await status(sql, id)), ['next', null]);
 });
 
-test('cb next takes an ordinary card past a gated one, one that merely mentions GATED, and its own gated card', async () => {
+test('cb next takes an ordinary card past a gated one, and one that merely mentions GATED', async () => {
   const sql = await db();
   const g = await add(sql, '[GATED] parked');
   const mention = await add(sql, 'document the GATED label');
   assert.match(cb(['next', 'demo']).stdout, new RegExp(`#${mention}\b`));
   assert.equal((await status(sql, g)).status, 'next');
+});
+
+test('cb next still takes a gated card assigned to the seat', async () => {
+  const sql = await db();
   const own = await add(sql, '[GATED] mine', [], 'B1@pc');
   assert.match(cb(['next', 'demo']).stdout, new RegExp(`#${own}\b`));
+  assert.equal((await status(sql, own)).status, 'in_progress');
 });
 
 test('cb start does not claim a gated card either', async () => {
