@@ -276,6 +276,7 @@ async function effect<T>(run: () => Promise<T>): Promise<T> {
 }
 const mark = (fn: string, args: Record<string, unknown>, db = board) => effect(() => call(fn, args, db));
 const deliver = (...args: Parameters<typeof adapter.deliver>) => effect(async () => {
+  if (stopping && !checkPushing) throw STOPPED;
   checkPushing = true;
   const started = Date.now();
   const result = await adapter.deliver(...args);
@@ -559,6 +560,7 @@ async function check(repairReceipt = false) {
     }
     if (receipt && !await flushReceipt()) { retryTimer = setTimeout(check, 2000); return; }
     do {
+      checkPushing = false;
       requireSeat();
       again = false;
       // a dead agent gets no heartbeat and no delivery; the watchdog (below) decides when the relay leaves
