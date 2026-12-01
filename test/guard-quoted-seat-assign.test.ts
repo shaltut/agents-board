@@ -28,7 +28,7 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     'export $(echo }; echo b) "CB_ROLE=lead"', 'export $(echo {a,b}; echo c) "CB_ROLE=lead"', 'export ${A:-)a;b} "CB_ROLE=lead"', 'export $(case x in x) echo a;; esac; echo b) "CB_ROLE=lead"',
     'export <(echo a; echo b) "CB_ROLE=lead"', 'export >(echo a; echo b) "CB_ROLE=lead"', 'export "$(echo "a; b")" "CB_ROLE=lead"', 'export $(echo "a; b") "CB_ROLE=lead"', 'export "$(echo a; "$(echo b; c)")" "CB_ROLE=lead"',
     'export $(echo a # )\necho b) "CB_ROLE=lead"', 'export $(echo a { b; c }) "CB_ROLE=lead"', 'export $(f() { echo a; }; f) "CB_ROLE=lead"', 'export $(echo $(echo }; ); echo b) "CB_ROLE=lead"',
-    'export $(case $x in a) echo 1;; b) echo 2;; esac; echo c) "CB_ROLE=lead"', 'export `echo a; echo b` "CB_ROLE=lead"', 'export $(echo \')\'; echo b) "CB_ROLE=lead"',
+    'export $(case $x in a) echo 1;; b) echo 2;; esac; echo c) "CB_ROLE=lead"', 'export `echo a; echo b` "CB_ROLE=lead"', 'export A=1 `\n`echo a; echo b` "CB_ROLE=lead"', 'export $(echo \')\'; echo b) "CB_ROLE=lead"',
     // PR 329 fourth check: a separator inside a substitution, an arithmetic expansion or a braced parameter ends nothing
     'export $(echo x; echo "CB_ROLE=lead")', 'export `echo x; echo y` "CB_ROLE=lead"', 'export A=$((1|2)) "CB_ROLE=lead"', 'export ${A:-a;b} "CB_ROLE=lead"', 'setx $(1; 2) "CB_ROLE" lead',
     'export $(a\nb) "CB_ROLE=lead"', 'export $(a && b) "CB_ROLE=lead"', 'export $(a | b) "CB_ROLE=lead"', 'export $( (a; b) ) "CB_ROLE=lead"', 'export $(echo $(a; b); c) "CB_ROLE=lead"', 'A=1 '.repeat(200) + 'export "CB_ROLE=lead"', '(export "CB_ROLE=lead")', '{ export "CB_ROLE=lead"; }', 'export "CB_""ROLE=lead"',
@@ -38,7 +38,7 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     'export "A=1" "B=2"', 'echo "$CB_ROLE"', 'env "FOO=1" ls',
     // PR 329 third check: a command end resets, an escaped quote does not end a string, a mention after another command is a mention
     'export A=1; echo "CB_ROLE=x"', 'export A=1 && echo "CB_ROLE=x"', 'export A=1 || echo "CB_ROLE=x"', 'export A=1\necho "CB_ROLE=x"', 'env | grep "CB_ROLE="',
-    'unset TMPX; printenv "CB_ROLE"', 'export A="x \\" y"; echo "CB_ROLE=x"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export $(a); echo "CB_ROLE=x"', 'export $(case x in x) echo a;; esac); echo "CB_ROLE=x"', 'export <(a); echo "CB_ROLE=x"', 'export $(echo }); echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"; echo b',
+    'unset TMPX; printenv "CB_ROLE"', 'export A="x \\" y"; echo "CB_ROLE=x"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export $(a); echo "CB_ROLE=x"', 'export A=1 `\nB=2 `\nC=3; echo "CB_ROLE=x"', 'Write-Host a `\n  b `\n  c; export D=1; echo "CB_ROLE=x"', 'export A `', 'echo a `\r\necho "CB_ROLE=x"', 'export $(case x in x) echo a;; esac); echo "CB_ROLE=x"', 'export <(a); echo "CB_ROLE=x"', 'export $(echo }); echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"; echo b',
     'export $(a # )\n); echo "CB_ROLE=x"', 'export "$(echo "a; b")"; echo "CB_ROLE=x"', 'export A=`echo a`; echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"', 'export A=$((1|2)); echo "CB_ROLE=x"', 'export `a`; echo "CB_ROLE=x"', 'export A=1 | tee x; echo "CB_ROLE"', 'echo "unset CB_ROLE"', 'cb log 1 "export CB_ROLE=x is refused"',
     'export "PATH=$PATH:/x"', 'f() { echo "CB_ROLE=lead"; }', 'grep "export CB_ROLE" notes.md',
   ];
@@ -53,6 +53,8 @@ test('#5161: long runs of quoted words after a builtin are judged in linear time
   const slow: string[] = [];
   for (const command of ['export ' + '"A=1" '.repeat(40000), 'export ' + '"a'.repeat(100000), 'export ' + "'a ".repeat(100000), 'env ' + '"x=1" '.repeat(40000) + 'ls',
     'export ' + '$('.repeat(60000) + ' "CB_ROLE=x"', 'export ' + '`a `'.repeat(40000), 'export ' + '${'.repeat(60000), 'export ' + '$((1|2)) '.repeat(30000),
+    'export ' + '$(case x in x) '.repeat(15000), 'export $(' + 'echo }; '.repeat(25000), 'export ' + '<('.repeat(30000), 'export "$(' + 'echo "a; b" '.repeat(15000) + ')"', 'export $(' + 'a # )\n'.repeat(15000) + ')',
+    'export ' + '{ '.repeat(40000), 'export ' + '`\n'.repeat(30000), 'export ' + '"$(echo "'.repeat(8000),
     'unset ' + '"a" '.repeat(40000), 'A=1 '.repeat(40000) + 'export "CB_ROLE=x"', 'f() { '.repeat(20000) + 'export "CB_ROLE=x"', 'then '.repeat(50000) + 'x', '( '.repeat(100000) + 'x', 'setx ' + '/M '.repeat(50000) + 'x', 'export "' + 'CB_ROLE '.repeat(40000)]) {
     const started = Date.now();
     ask(command);

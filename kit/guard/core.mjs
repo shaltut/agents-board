@@ -3115,43 +3115,85 @@ const QUOTED_PREFIX = /^(?:if|then|else|elif|do|while|until|time|sudo|command|bu
 const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
 const SEAT_WORD_NAME = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
 const SEAT_WORD_REF = /^[A-Za-z_]\w*\+?=CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
-// A separator inside a $( ), a ` `, a $(( )) or a ${ } ends no command of the line: it is blanked here, so the walk below resets only
-// at depth zero. Quoted strings are skipped whole and a backslash keeps the next character (as the tokens below read them); one
-// pass with a counter, no look back: linear
 function flattenSubstitutions(raw) {
-  if (!/[$`]/.test(raw)) return raw;
-  let out = '', depth = 0, tick = false;
+  if (!/[$`<>]/.test(raw)) return raw;
+  // A separator inside a substitution ends no command of the line: blanked, so the walk below resets only at depth zero. The
+  // levels are a stack of their own closers: $( ( <( >( close at ), ${ { at }, a backtick at the next backtick, a double quote at its
+  // own quote; a closer pops only its own kind (a stray ) or } inside another level is text). A case arm's ) closes nothing (a
+  // level counts the cases open inside it), a # that starts a word ends the level's line, a single-quoted string and an escaped
+  // character are skipped. A backtick with none after it (a PowerShell line continuation) opens no level. Quote characters inside a
+  // level are blanked, so the quotes of the whole word still pair outside. One pass over the characters, one stack: linear
+  const lastTick = raw.lastIndexOf('`');
+  // a backtick that ends a line (PowerShell's continuation) or the text opens nothing
+  const continuation = (i) => raw[i + 1] === undefined || raw[i + 1] === '\n' || raw[i + 1] === '\r';
+  const stack = [];
+  const top = () => stack[stack.length - 1];
+  const inCode = () => stack.some((l) => l.close !== '"');
+  let out = '', cases = 0;
+  const word = (i, w) => raw.startsWith(w, i) && !/[\w.-]/.test(raw[i - 1] ?? ' ') && !/[\w-]/.test(raw[i + w.length] ?? ' ');
   for (let i = 0; i < raw.length; i++) {
-    const c = raw[i];
+    const c = raw[i], t = top(), code = inCode();
     if (c === '\\') {
-      out += raw.slice(i, i + 2);
+      out += code ? '  ' : raw.slice(i, i + 2);
       i++;
-    } else if (c === "'" || c === '"') {
-      const end = c === "'" ? raw.indexOf("'", i + 1) : (() => {
-        for (let j = i + 1; j < raw.length; j++) {
-          if (raw[j] === '\\') j++;
-          else if (raw[j] === '"') return j;
-        }
-        return -1;
-      })();
-      const stop = end < 0 ? raw.length : end + 1;
-      out += raw.slice(i, stop);
+    } else if (t?.close === '"') {
+      // inside double quotes: only a substitution, a backtick or the closing quote matter
+      if (c === '"') {
+        stack.pop();
+        out += code ? ' ' : c;
+      } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
+        stack.push({ close: raw[i + 1] === '(' ? ')' : '}', cases });
+        out += '$ ';
+        i++;
+      } else if (c === '`' && i < lastTick && !continuation(i)) {
+        stack.push({ close: '`', cases });
+        out += c;
+      } else out += code && /[;&|\n]/.test(c) ? ' ' : c;
+    } else if (c === "'") {
+      const end = raw.indexOf("'", i + 1), stop = end < 0 ? raw.length : end + 1;
+      out += code ? ' '.repeat(stop - i) : raw.slice(i, stop);
       i = stop - 1;
+    } else if (c === '"') {
+      stack.push({ close: '"', cases });
+      out += code ? ' ' : c;
     } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
-      depth++;
+      stack.push({ close: raw[i + 1] === '(' ? ')' : '}', cases });
       out += '$ ';
       i++;
-    } else if (c === '`') {
-      tick = !tick;
-      depth += tick ? 1 : -1;
+    } else if ((c === '<' || c === '>') && raw[i + 1] === '(') {
+      stack.push({ close: ')', cases });
+      out += c + ' ';
+      i++;
+    } else if (c === '`' && t?.close === '`') {
+      stack.pop();
       out += c;
-    } else if (depth > 0 && c === '(') {
-      depth++;
+    } else if (c === '`' && i < lastTick && !continuation(i)) {
+      stack.push({ close: '`', cases });
       out += c;
-    } else if (depth > 0 && (c === ')' || c === '}')) {
-      depth--;
-      out += ' ';
-    } else out += depth > 0 && /[;&|\n]/.test(c) ? ' ' : c;
+    } else if (code && c === '#' && (/[\s;&|({]/.test(raw[i - 1] ?? ' '))) {
+      // a comment: to the end of the line, blanked
+      const nl = raw.indexOf('\n', i), stop = nl < 0 ? raw.length : nl;
+      out += ' '.repeat(stop - i);
+      i = stop - 1;
+    } else if (code && c === '(') {
+      stack.push({ close: ')', cases });
+      out += c;
+    } else if (code && c === '{') {
+      stack.push({ close: '}', cases });
+      out += c;
+    } else if (code && (c === ')' || c === '}')) {
+      // a case arm's ) closes nothing; a closer of another kind is text
+      if (t.close === c && !(c === ')' && cases > t.cases)) {
+        stack.pop();
+        out += ' ';
+      } else out += ' ';
+    } else if (code && c === 'c' && word(i, 'case')) {
+      cases++;
+      out += c;
+    } else if (code && c === 'e' && word(i, 'esac')) {
+      if (cases > 0) cases--;
+      out += c;
+    } else out += code && /[;&|\n]/.test(c) ? ' ' : c;
   }
   return out;
 }
