@@ -5210,25 +5210,59 @@ const GLUE_CODE_FLAG = /(?:^|\s)(?:-[A-Za-z]*c|-command|--command|eval|-exec|-ex
 // A quoted-delimiter here-document body (<<'EOF') is text, as the shell never expands it, unless a shell reads it (the command
 // before or after the marker is, or pipes to, one): its lines are masked. A PowerShell command (ps) has no backslash escape, and its
 // backtick escapes the next character instead of starting a substitution
-const HEREDOC_QUOTED = /<<-?[ \t]*(['"])([\w.-]{1,64})\1/;
+const MASK_HEREDOC_HEADER = /^<<-?[ \t]*(?:(['"])([\w.-]{1,64})\1|([\w.-]{1,64}))/;
 const HEREDOC_READ_BY_SHELL = /(?<![\w.-])(?:ba|z|da|k|c|fi)?sh(?:\.exe)?(?![\w.-])|(?<![\w.-])(?:eval|source|pwsh|powershell|cmd)(?![\w.-])|(?:^|[;&|(\s])\.[ \t]/i;
 function maskHeredocs(text, out) {
   if (!text.includes('<<')) return;
-  let at = 0;
-  const lines = text.split('\n');
-  for (let n = 0; n < lines.length; n++) {
-    const line = lines[n], m = HEREDOC_QUOTED.exec(line);
-    at += line.length + 1;
-    if (!m || HEREDOC_READ_BY_SHELL.test(line)) continue;
-    let end = n + 1, pos = at;
-    while (end < lines.length && lines[end].replace(/^\t+/, '').replace(/\r$/, '') !== m[2]) {
-      pos += lines[end].length + 1;
-      end++;
+  // One pass over the code: quotes are tracked (across lines), a # that starts a word outside quotes is a comment to the line end,
+  // and a << is a here-document header only outside both. At the end of the line the bodies of its headers follow, each to its
+  // delimiter line; a quoted one nobody reads is masked. A header with no delimiter line ends the search (what follows is its
+  // body, which the shell never reads as code), so each line is looked at once: linear
+  let quote = '', pending = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote !== '') {
+      if (c === '\\' && quote === '"') i++;
+      else if (c === quote) quote = '';
+      continue;
     }
-    if (end >= lines.length) continue;
-    for (let i = at; i < pos; i++) out[i] = GLUE_MASK;
-    at = pos;
-    n = end - 1;
+    if (c === '\\') i++;
+    else if (c === "'" || c === '"') quote = c;
+    else if (c === '#' && (i === 0 || /[\s;&|(]/.test(text[i - 1]))) {
+      const nl = text.indexOf('\n', i);
+      if (nl < 0) break;
+      i = nl - 1;
+    } else if (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<' && text[i + 2] !== '(') {
+      const m = MASK_HEREDOC_HEADER.exec(text.slice(i, i + 90));
+      if (m) {
+        const lineEnd = text.indexOf('\n', i), lineStart = text.lastIndexOf('\n', i) + 1;
+        const line = text.slice(lineStart, lineEnd < 0 ? text.length : lineEnd);
+        pending.push({ id: m[2] ?? m[3], quoted: m[1] !== undefined, shell: HEREDOC_READ_BY_SHELL.test(line) });
+        i += m[0].length - 1;
+      }
+    } else if (c === '\n' && pending.length > 0) {
+      let at = i + 1;
+      for (const h of pending) {
+        let pos = at, found = false;
+        while (pos < text.length) {
+          const nl = text.indexOf('\n', pos), end = nl < 0 ? text.length : nl;
+          const line = text.slice(pos, end).replace(/^\t+/, '').replace(/\r$/, '');
+          if (line === h.id) {
+            found = true;
+            break;
+          }
+          pos = end + 1;
+        }
+        if (!found) return;
+        if (h.quoted && !h.shell) for (let k = at; k < pos; k++) out[k] = GLUE_MASK;
+        // the body is not code: the scan goes on after its delimiter line
+        const nl2 = text.indexOf('\n', pos);
+        at = nl2 < 0 ? text.length : nl2 + 1;
+      }
+      pending = [];
+      i = at - 2;
+      if (at >= text.length) return;
+    }
   }
 }
 function maskLiteral(text, ps = false) {
@@ -5360,7 +5394,9 @@ const VAR_USE = /\$(?:\{(\w+)\}|(\w+))/g;
 const MORE_WORDS = /^[ \t]{1,64}[^\s;&|#)}<>]/;
 const takesOutput = (match, quote, text, end) => match.startsWith('$') && !quote && MORE_WORDS.test(text.slice(end, end + 65));
 export function revealed(command, shell) {
-  const powershell = shell === "powershell" || (shell !== "bash" && POWERSHELL_NAME.test(command));
+  // PowerShell rules only where the hook says it is PowerShell: a cmdlet name anywhere in a bash command (echo gci, # sls) must not
+  // switch the reading and make a bash backtick an escape
+  const powershell = shell === 'powershell';
   const read = command.replace(ANSI_C, (_all, body) => requote(ansiText(body)))
     .replace(ECHOED, (_all, _q, a, _p, b) => a ?? b)
     .replace(EMPTY_BRACE, '$1')
