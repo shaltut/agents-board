@@ -21,6 +21,26 @@ function cb(args: string[], env: Record<string, string> = {}) {
   return runCb(args, { CB_ACTOR: 'W1@test', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'W1@test', 'test'), CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 
+test('#5212: squad and supervisor help name the machine-wide Mac cap of twelve', () => {
+  assert.match(help('squad'), /Mac[^.]*12[^.]*all projects/);
+  assert.match(help('supervise'), /12 on the Mac[^.]*all projects/);
+});
+
+test('#660: squad capacity help explains planned starts, inspection and result exit status', () => {
+  const text = help('squad');
+  assert.match(text, /live sessions plus planned starts/);
+  assert.match(text, /herdr --machine macbook agent list/);
+  assert.match(text, /capacity refusals[^.]*--json[^.]*exit 0/i);
+});
+
+test('#660: supervisor capacity help explains inspection, automatic retry and quiet repeated status', () => {
+  const text = help('supervise');
+  assert.match(text, /herdr --machine macbook agent list/);
+  assert.match(text, /later ticks[^.]*slot is free/);
+  assert.match(text, /once per project[^.]*clears or changes/);
+  assert.match(text, /--dry-run always shows it/);
+});
+
 test('every command in the cb.ts switch has a help entry and appears in cb help', () => {
   const src = readFileSync('cli/cb.ts', 'utf8');
   const cases = [...src.matchAll(/^\s*case '([a-z-]+)':/gm)].map((m) => m[1]);
@@ -76,6 +96,15 @@ test('#5168: tell help derives its delay from the relay settle constant', () => 
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /teammate.*up to 5 minutes/);
   assert.doesNotMatch(r.out, /up to 2 minutes/);
+});
+
+test('#660: relay help says an unconfirmed Pi submission is sent once, never resent, and where to look', () => {
+  const r = cb(['help', 'relay']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /DELIVERY_UNCONFIRMED/);
+  assert.match(r.out, /not resent|does not resend/i);
+  assert.match(r.out, /herdr agent read/);
+  assert.match(r.out, /cb faults/);
 });
 
 test('#5127: tick help shows PR-specific markers for intentional closes and partial merges', () => {
