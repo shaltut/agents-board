@@ -15,6 +15,7 @@ for (const scenario of ['reused', 'exited', 'timeout']) test(`#5230 review: ${sc
   const pid = 2147483601;
   writeFileSync(file, `${pid} node.exe\n`); writeFileSync(kills, '');
   const record = { index: 0, pid, mark: file.replace(/\.pids$/, '.nostart'), at: statSync(file).mtimeMs };
+  const driverErrors: string[] = [];
   const real = cp.execFile;
   t.mock.method(cp, 'execFile', (command: string, args: string[], options: any, done: Function) => {
     if (command === 'taskkill') {
@@ -26,16 +27,21 @@ for (const scenario of ['reused', 'exited', 'timeout']) test(`#5230 review: ${sc
       setImmediate(() => done(Object.assign(new Error('synthetic timeout'), { code: 'ETIMEDOUT' }), '', ''));
       return {};
     }
-    const old = args.indexOf('-Command'), input = args.indexOf('-RecordsJson');
+    const old = args.indexOf('-Command'), input = args.indexOf('-RecordsBase64');
     const driver = [ '-NoProfile', '-NonInteractive', '-File', resolve('test/fixtures/reap-processes.ps1'),
-      '-Scenario', scenario, '-RecordsJson', input < 0 ? JSON.stringify([record]) : args[input + 1]!,
-      ...(old < 0 ? ['-ProductionScript', resolve('cli/runner-reap.ps1')] : ['-CommandText', args[old + 1]!]) ];
-    return real(command, driver, { ...options, env: { ...process.env, CB_TEST_REAP_KILLS: kills } }, done as any);
+      '-Scenario', scenario, '-RecordsBase64', input < 0 ? Buffer.from(JSON.stringify([record])).toString('base64') : args[input + 1]!,
+      ...(old < 0 ? ['-ProductionScript', resolve('cli/runner-reap.ps1')] : ['-CommandBase64', Buffer.from(args[old + 1]!).toString('base64')]) ];
+    return real(command, driver, { ...options, env: { ...process.env, CB_TEST_REAP_KILLS: kills } }, (error, out, err) => {
+      if (error) driverErrors.push(/FullyQualifiedErrorId\s*:\s*([^\r\n]+)/.exec(String(err))?.[1] ?? String(error.code));
+      done(error, out, err);
+    });
   });
   syncBuiltinESMExports();
   try {
     const messages: string[] = [];
-    assert.equal(await reap(dir, (line) => messages.push(line)), 0, 'no root was actually killed');
+    const count = await reap(dir, (line) => messages.push(line));
+    assert.deepEqual(driverErrors, [], 'the no-kill fixture must run successfully');
+    assert.equal(count, 0, 'no root was actually killed');
     assert.equal(readFileSync(kills, 'utf8'), '', 'a reused or exited process must never reach termination');
     assert.equal(existsSync(file), scenario === 'timeout', 'only a judged record can be removed');
     if (scenario === 'reused') assert.match(messages.join('\n'), /later|reused|different process/i);

@@ -1,5 +1,6 @@
-param([string]$Scenario, [string]$RecordsJson, [string]$ProductionScript, [string]$CommandText)
+param([string]$Scenario, [string]$RecordsBase64, [string]$ProductionScript, [string]$CommandBase64)
 $ErrorActionPreference = 'Stop'
+$RecordsJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RecordsBase64))
 $record = @($RecordsJson | ConvertFrom-Json)[0]
 $born = ([datetime]'1970-01-01T00:00:00Z').AddMilliseconds([double]$record.at).AddSeconds(-5)
 if ($Scenario -eq 'reused') { $born = $born.AddSeconds(10) }
@@ -20,8 +21,8 @@ function Get-CimInstance {
   return [pscustomobject]@{ ProcessId = [int]$record.pid; ParentProcessId = 0;
     CreationDate = $born; CommandLine = "node -- $($record.mark)" }
 }
-if ($CommandText) { Invoke-Expression $CommandText }
+if ($CommandBase64) { Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($CommandBase64))) }
 else {
   # All process lookups resolve to the fake above; its Kill method only appends a synthetic ID.
-  & $ProductionScript -RecordsJson $RecordsJson
+  & $ProductionScript -RecordsBase64 $RecordsBase64
 }
