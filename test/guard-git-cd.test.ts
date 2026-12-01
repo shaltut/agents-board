@@ -141,3 +141,36 @@ test('a > inside quotes after a cd is text, not a redirect', () => {
   for (const role of ROLES) for (const c of ok) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
   refused(['cd .git && echo x > "hooks/pre-commit"', "cd .git && echo x > 'config'", 'cd .git && echo "a>b" > hooks/pre-commit']);
 });
+
+// PR 342 round three
+test('a separator inside quotes does not make a > outside them: node -e "a;b(x=>/.git/)" after a cd is allowed', () => {
+  const ok = [
+    'cd x && node -e "a;b(x=>/' + BS + '.git/)"', 'cd x && node -e "a&&b(x=>/' + BS + '.git/)"', 'cd x && node -e "a|b(x=>/' + BS + '.git/)"',
+    "cd x && node -e 'a;b(x=>/" + BS + ".git/)'", 'cd .git && grep -c "a;b=>c" config', "cd x && echo 'it is; done' && cp a b",
+  ];
+  for (const role of ROLES) for (const c of ok) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
+  // an apostrophe that is only text does not hide the cd after it
+  refused(["echo don't; cd .git; cp x hooks/pre-commit", 'echo "it' + "'" + 's"; cd .git; cp x hooks/pre-commit']);
+  refused(['cd .git && echo "a;b" > hooks/pre-commit']);
+});
+
+test('pushd -n, a (pattern) case arm and an eval that holds a cd lose the folder, for every fence', () => {
+  refused([
+    'pushd -n .git >/dev/null; pushd >/dev/null; cp ../x hooks/pre-commit', 'pushd -n .git; pushd +1; cp ../x hooks/pre-commit', 'pushd /tmp; pushd -n .git; pushd +2; cp ../x hooks/pre-commit',
+    'pushd -n .git; cp x hooks/pre-commit', 'pushd -n .git; popd; cp x hooks/pre-commit',
+    'case x in (x) cd .git;; esac; cp ../x hooks/pre-commit', 'case x in (a) ls;; (b) cd .git;; esac; cp x hooks/pre-commit', 'case x in (x) cd .claude;; esac; cp x settings.json',
+    'eval "cd .claude"; cp ../x settings.json', 'eval "cd ~/.claude"; cp ../x settings.json', 'eval "cd $HOME/.claude"; cp ../x settings.json', "eval 'cd .codex'; cp x hooks.json",
+    'eval "cd .claude-board/guard"; cp x core.mjs', 'eval "cd .git"; cp ../x hooks/pre-commit',
+  ]);
+  const ok = ['eval "ls"; cp settings.json x', 'eval "cd src"; cp x y.txt', 'pushd -n src; cp x y.txt', 'eval "cd /tmp"; cp x y.txt'];
+  for (const c of ok) assert.equal(run('builder', c).allow, true, c);
+});
+
+test('cd -- .git, pushd -- .git, builtin cd -- .git and command -- cd .git are a cd', () => {
+  refused([
+    'cd -- .git; cp ../x hooks/pre-commit', 'pushd -- .git; cp ../x hooks/pre-commit', 'builtin cd -- .git; cp ../x hooks/pre-commit', 'command -- cd .git; cp ../x hooks/pre-commit',
+    'cd -- .claude && cp x settings.json', 'builtin cd -- ~/.claude && cp x settings.json',
+  ]);
+  const ok = ['cd -- src; cp x y', 'cd -- .git; cat HEAD > /tmp/head.txt'];
+  for (const c of ok) assert.equal(run('builder', c).allow, true, c);
+});
