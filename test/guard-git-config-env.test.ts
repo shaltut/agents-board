@@ -127,3 +127,16 @@ test('read, mapfile and the PowerShell setters are read in linear time, and a pe
   refused([`setx GIT_DIR .git`, `setx GIT_CONFIG_GLOBAL NUL`, `read -r a b GIT_DIR <<< x; git status`, `mapfile -t GIT_DIR < f; git status`, `Set-Item env:GIT_DIR C:/tmp/o.git; git status`, `ni env:HOME -Value C:/h; git status`]);
   for (const c of [`GIT_DIR=.git git log`, `git --git-dir=.git log`, `read -r a b; echo HOME`, `Set-Item env:PATH x`]) assert.equal(run('builder', c).allow, true, c);
 });
+
+// PR 349 round five
+test('read, read -r, mapfile and readarray beside a GIT_CONFIG_ name: refused, and read in linear time', () => {
+  refused([`read -r GIT_CONFIG_PARAMETERS < p; git status`, `readarray GIT_CONFIG_KEY_0 < p; git status`, `mapfile -t GIT_CONFIG_PARAMETERS < p; git status`, `read a b GIT_CONFIG_KEY_1 <<< x; git status`, `readarray -t HOME < p; git status`]);
+  for (const verb of ['read ', 'read -r ', 'mapfile ', 'readarray ', 'read a ']) {
+    for (const c of [`${verb.repeat(15000)}x`, `${verb.repeat(15000)}GIT_CONFIG_COUNT`, `${'echo GIT_CONFIG_KEY_0 '.repeat(8000)}`]) {
+      const t = process.hrtime.bigint();
+      run('builder', c);
+      assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 2500, c.slice(0, 30));
+    }
+  }
+  assert.equal(run('builder', `read -r a b; echo GIT_CONFIG_COUNT`).allow, true);
+});

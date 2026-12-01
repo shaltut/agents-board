@@ -1117,7 +1117,7 @@ const SH_BRACE_ASSIGN = new RegExp(String.raw`\{[^}\n]{0,80}\b(?:${ENV_NAMES})\b
 // (a scan to the segment end from each `read ` is quadratic): printf -v is anchored; read and mapfile are found once per segment
 const SH_PRINTF_V = new RegExp(String.raw`\bprintf[ \t]+-v[ \t]+(?:-\w+[ \t]+)*[\x22\x27]?(?:${GIT_ENV_NAMES}|HOME|USERPROFILE)(?![\w])`);
 const SH_SET_NAME = new RegExp(String.raw`[ \t][\x22\x27]?(?:${GIT_ENV_NAMES}|HOME|USERPROFILE)(?![\w])`, 'g');
-const SH_READ_VERB = /\b(?:read|mapfile)\b/;
+const SH_READ_VERB = /\b(?:read|mapfile|readarray)\b/;
 const PS_SET_VERB = /\b(?:Set-Item|New-Item|Set-Content|Add-Content|Set-ItemProperty|Clear-Item|si|ni|sc|ac)\b/i;
 const PS_ENV_NAME = new RegExp(String.raw`\benv:\\?(${ENV_NAMES})\b`, 'gi');
 const PS_ENV = new RegExp(String.raw`\$\{?env:(${ENV_NAMES})\}?[ \t]*[+.]?=|SetEnvironmentVariable\(\s*[\x22\x27](${ENV_NAMES})[\x22\x27]|\bsetx?[ \t]+[\x22]?(${ENV_NAMES})\b`, 'gi');
@@ -1135,7 +1135,9 @@ const NON_LITERAL = /[$\x60]|\bprintf\b|\becho\b/;
 // PR 349 round three: env keys that run code (alias too), a PARAMETERS value that is not a plain literal, one filled by a builtin
 const ENV_KEY_RUNS = (key) => HOOK_OR_INCLUDE(key) || /^alias\./i.test(key);
 const PARAM_NON_LITERAL = /[$\x60(<]|\b(?:printf|echo|cat|Get-Content|gc|type)\b|[ \t]-f\b/i;
-const PARAM_FILLED = /\b(?:printf[ \t]+-v|read\b[^;&|\n]*|mapfile[^;&|\n]*)[ \t]+(?:-\w+[ \t]+)*[\x22\x27]?GIT_CONFIG_(?:PARAMETERS|KEY_\w*)(?![\w])/;
+// (the name is found first and the verb looked for before it in its segment, as for SH_SET_NAME: no scan from each verb)
+const PARAM_PRINTF_V = /\bprintf[ \t]+-v[ \t]+(?:-\w+[ \t]+)*[\x22\x27]?GIT_CONFIG_(?:PARAMETERS|KEY_\w*)(?![\w])/;
+const PARAM_NAME = /[ \t][\x22\x27]?GIT_CONFIG_(?:PARAMETERS|KEY_\w*)(?![\w])/g;
 // names in quotes are blank in `outside`: export "GIT_DIR=x", env "GIT_DIR=x" git, env -S "GIT_DIR=x git", SetEnvironmentVariable("GIT_DIR", ..)
 const QUOTED_ASSIGN = new RegExp(String.raw`\b(?:export|declare|typeset|readonly|local|env)(?:[ \t]+(?:-[uC][ \t]+\w+|-\w+|\w+=\S*))*[ \t]+[\x22\x27](${ENV_NAMES})\+?=`, 'gi');
 const GIT_ENV_SPLIT = /\benv[ \t]+[^;&|\n]{0,300}?(?:-S|--split-string)[ \t=]*([\x22\x27])([^\x22\x27]*)\1/gi;
@@ -1222,7 +1224,7 @@ function gitEnvOne(command) {
     const why = moves(m[1].toUpperCase(), '', m.index);
     if (why) return why;
   }
-  if (PARAM_FILLED.test(outside)) return refuse('GIT_CONFIG_PARAMETERS or GIT_CONFIG_KEY the shell fills in, which the guard cannot read');
+  if (PARAM_PRINTF_V.test(outside) || Array.from(outside.matchAll(PARAM_NAME)).some((m) => verbBefore(segmentInfo(m.index), 'readAt', SH_READ_VERB, m.index))) return refuse('GIT_CONFIG_PARAMETERS or GIT_CONFIG_KEY the shell fills in, which the guard cannot read');
   // GIT_CONFIG_KEY_n: its value, from the original text; a key the shell fills in, or built by a command, cannot be read
   for (const m of text.matchAll(GIT_ENV_KEY_SET)) {
     const value = m[2].replace(/^-Value[\s]*/i, '');
