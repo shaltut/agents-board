@@ -6260,7 +6260,7 @@ begin
     select min(k) into nm from jsonb_object_keys(coalesce(roles->'builder'->'count', '{}')) k where not coalesce(roles->'reviewer'->'count' ? k, false);
     if nm is not null then raise exception 'repo % has builders but no reviewers: add a reviewer count for %', nm, nm; end if;
   end if;
-  if mac > 8 then raise exception 'macbook would run % sessions; the cap is 8', mac; end if;
+  if mac > 12 then raise exception 'macbook would run % sessions; the cap is 12', mac; end if;
   -- herdr names are at most 32 characters (cli/squad-up.ts herdrName maps one character to one): each role's longest
   -- session name must fit. Home repo <p>-B2@m, another repo <p>-<repo>-B2@m (builders and reviewers only: project-wide
   -- roles are always <p>-Q1@m), owners <p>-O-<area>@m, the lead orch@m, or <p>-orch@m when orch@m leads another
