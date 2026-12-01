@@ -1483,7 +1483,10 @@ function putsDotGit(seg) {
 // #5086: and an inline script's statements, as the fence reads them
 function gitConfigFileWrite(raw) {
   const why = pwshToo(rawAndJoined(gitConfigFileWriteOne))(raw);
-  if (why || !GIT_FILE_HINT.test(raw)) return why;
+  if (why) return why;
+  // #4835: and each fenced git file a glob in the command could match (GIT_FILE_HINT would not see .git/con*)
+  const globby = globbed(raw, (t) => pwshToo(rawAndJoined(gitConfigFileWriteOne))(t), GIT_CONFIG_WRITE);
+  if (globby || !GIT_FILE_HINT.test(raw)) return globby;
   const marked = codeMarked(raw);
   return marked ? gitConfigFileWriteOne(marked, true) : null;
 }
@@ -4389,6 +4392,130 @@ function codeRead(raw) {
   return marked ? fenceWriteOne(marked, true) : null;
 }
 const fenceRead = pwshToo(rawAndJoined(fenceReadings));
+// #4835: a word with a wildcard that could match a fenced file (a shell, git's pathspec and PowerShell -Path all expand it) is
+// judged as each fenced file it matches: the word is replaced by that file's name and the command is read again by the plain
+// fence rules. The fenced names are not a hand list: candidates (each folder the fence names, with the files that live in them)
+// are asked of the fence itself and kept when it fences them. The matcher is a two-pointer one (never a RegExp built from the
+// word, whose stars are exponential), and a * crosses / as git's pathspec does, which only makes the reading wider. Only a
+// wildcard behind at least three literal characters of a name counts (rm *.json is no fence write). The fenced name may follow
+// any folders (sub/.claude/set*, ../.claude/*, an absolute or a drive path). Over MAX_GLOBS matches in one command, or too many
+// distinct wildcard words, the command is refused rather than left unjudged.
+const MAX_GLOBS = 48, MAX_GLOB_WORDS = 2000, MAX_GLOB_WORD = 240;
+const GLOB_CHAR = /[*?[]/;
+const GLOB_FOLDERS = ['.claude', '.claude/skills', '.claude/agents', '.codex', '.codex/hooks', '.agents', '.agents/skills', '.pi', '.pi/agent', '.pi/agent/extensions', '.opencode', '.opencode/plugins', '.opencode/plugin',
+  '.opencode/tools', '.opencode/tool', '.opencode/agents', '.opencode/agent', '.opencode/commands', '.opencode/command', '.opencode/skills', '.opencode/modes', '.gemini', '.gemini/antigravity', '.gemini/config', '.git', '.git/hooks',
+  '.git/info', '.git/worktrees/x', '.git/modules/x', '.git/modules/x/hooks', '.claude-board', '.claude-board/guard', '.claude-board/keys', '.config/opencode', '.config/opencode/plugins', '.config/git'];
+const GLOB_FILES = ['settings.json', 'settings.local.json', 'hooks.json', 'config.toml', 'config', 'config.worktree', 'AGENTS.md', 'AGENTS.override.md', 'pre-commit', 'pre-push', 'commit-msg', 'post-checkout', 'x.js', 'x.ts', 'x.md',
+  'core.mjs', 'mcp.json', 'cli.json', 'x.json', 'SKILL.md', 'attributes', 'auth.json', 'models.json', 'a.json'];
+const GLOB_ROOT_FILES = ['opencode.json', 'opencode.jsonc', 'tui.json', 'AGENTS.md', '.claude', '.codex', '.agents', '.pi', '.gemini', '.git', '.opencode', '.claude-board', '.gitconfig'];
+let fenceSamples = null;
+function fencedSamples() {
+  if (fenceSamples) return fenceSamples;
+  const out = new Set();
+  const candidates = [...GLOB_ROOT_FILES, ...GLOB_FOLDERS];
+  for (const d of GLOB_FOLDERS) for (const f of GLOB_FILES) candidates.push(`${d}/${f}`);
+  for (const c of candidates.flatMap((x) => [x, `~/${x}`])) if (fencePath(` ${c}`) || GIT_CONFIG_FILE.test(` ${c}`)) out.add(c);
+  fenceSamples = [...out];
+  return fenceSamples;
+}
+// a pattern as tokens: [kind, value]: '*' any run, '?' one, 'c' a class (set, negated), 'l' a literal
+function globTokens(word) {
+  const out = [];
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i];
+    if (c === '*') { if (out.at(-1)?.[0] !== '*') out.push(['*']); } else if (c === '?') out.push(['?']);
+    else if (c === '[') {
+      const j = word.indexOf(']', i + 2);
+      if (j < 0) out.push(['l', c]);
+      else { const body = word.slice(i + 1, j); out.push(['c', body.replace(/^[!^]/, ''), /^[!^]/.test(body)]); i = j; }
+    } else out.push(['l', c]);
+  }
+  return out;
+}
+const inClass = (set, ch) => {
+  for (let i = 0; i < set.length; i++) {
+    if (set[i + 1] === '-' && i + 2 < set.length) { if (ch >= set[i] && ch <= set[i + 2]) return true; i += 2; } else if (set[i] === ch) return true;
+  }
+  return false;
+};
+// whether the tokens match all of s; a * crosses /; linear in tokens x text at worst (one backtrack point)
+function globMatches(tokens, s) {
+  let t = 0, i = 0, star = -1, back = 0;
+  while (i < s.length) {
+    const tok = tokens[t];
+    if (tok && tok[0] === '*') { star = t++; back = i; continue; }
+    if (tok && (tok[0] === '?' || (tok[0] === 'l' && tok[1] === s[i]) || (tok[0] === 'c' && inClass(tok[1], s[i]) !== tok[2]))) { t++; i++; continue; }
+    if (star < 0) return false;
+    t = star + 1;
+    i = ++back;
+  }
+  while (tokens[t]?.[0] === '*') t++;
+  return t === tokens.length;
+}
+// PR 354 round three: a fenced name that starts a path segment of the word (its start, or after a /), tried with sticky
+// patterns so no slice is made: linear in the word
+const SEGMENT_HINT = new RegExp(`(?:${RAW_HINT.source})`, 'iy');
+const SEGMENT_GIT_HINT = new RegExp(`(?:${GIT_FILE_HINT.source})`, 'iy');
+function namesFenceAtSegment(bare) {
+  for (let from = 0; from <= bare.length; from++) {
+    if (from > 0 && bare[from - 1] !== '/') continue;
+    SEGMENT_HINT.lastIndex = from;
+    if (SEGMENT_HINT.test(bare)) return true;
+    SEGMENT_GIT_HINT.lastIndex = from;
+    if (SEGMENT_GIT_HINT.test(bare)) return true;
+  }
+  return false;
+}
+function globbed(raw, read, refusal = FENCE) {
+  if (!GLOB_CHAR.test(raw)) return null;
+  const done = new Set();
+  const plains = new Map(); // words that fold to a plain path: all rewritten together and the text read once, after the loop
+  let matched = 0; // words that matched a fenced name
+  for (const m of raw.matchAll(/[^\s;&|<>()]+/g)) {
+    const word = m[0];
+    if (!GLOB_CHAR.test(word) || done.has(word)) continue;
+    if (done.size >= MAX_GLOB_WORDS) return refusal;
+    done.add(word);
+    // as the glob sees it: every quote gone, / for \, a drive and a leading ./ dropped
+    const bare = word.replace(/[\x22\x27\x60]/g, '').replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, '')
+      .replace(/(?:^|\/)(?:\.\/)+/g, (m) => (m.startsWith('/') ? '/' : '')) // (/./ runs folded)
+      .replace(/\[([^\]!^\\-])\]/g, '$1') // (a one-letter class [c] is that letter)
+      .toLowerCase();
+    // a wildcard word still over the cap after the folds is refused only if a fenced name starts a path segment of it (a long
+    // URL query or pattern is no such word); the folds come first, so ./ runs and [c] classes cannot hide the name
+    if (bare.length > MAX_GLOB_WORD) { if (namesFenceAtSegment(bare)) return refusal; continue; }
+    // only one-letter classes: the word is a plain path now, judged as it reads (.claude/[s]ettings.json)
+    if (!GLOB_CHAR.test(bare)) { plains.set(word, bare); continue; }
+    // the fenced name may start at any folder: try each start (after a /, and at 0)
+    let hits = 0; // samples tried for this word: a command that reads passes on the first few, one that writes fails on the first
+    const starts = [0];
+    for (let at = bare.indexOf('/'); at >= 0; at = bare.indexOf('/', at + 1)) {
+      if (starts.length >= 64) return refusal; // more folders before a wildcard than any real path has
+      starts.push(at + 1);
+    }
+    for (const start of starts) {
+      const part = bare.slice(start).replace(/^(?:\$\{?(?:env:)?(?:home|userprofile)\}?)\//, '~/');
+      const lit = /^[^*?[]*/.exec(part)[0];
+      if (lit.replace(/[^\w.~-]/g, '').length < 3 || lit === part) continue;
+      const tokens = globTokens(part);
+      for (const sample of fencedSamples()) {
+        const low = sample.toLowerCase();
+        if (!low.startsWith(lit) && !lit.startsWith(low) && !low.startsWith(lit.replace(/\/[^/]*$/, ''))) continue;
+        if (!globMatches(tokens, low)) continue;
+        if (hits === 0 && ++matched > MAX_GLOBS) return refusal;
+        if (hits++ >= 4) break;
+        const why = read(raw.split(word).join(sample));
+        if (why) return why;
+      }
+    }
+  }
+  // every one-letter-class word rewritten at once (a word is cut out whole: split on it, joined with its plain path), read once
+  if (plains.size) {
+    const text = raw.replace(/[^\s;&|<>()]+/g, (w) => plains.get(w) ?? w);
+    return read(text) || null;
+  }
+  return null;
+}
 // #5142: a shell started with -c (bash -lc $'...', sh -c '...', pwsh -Command "...", eval "...") runs the string it is
 // given as a command, spelled however many quote layers deep. The layers are not guessed at by the rules above: each
 // -c argument is decoded the way the shell reads it, one layer at a time, and the command that comes out is judged by the
@@ -4577,7 +4704,7 @@ function peeledFence(raw) {
   }
   return null;
 }
-const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw);
+const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw) ?? globbed(raw, fenceRead);
 // #5111: a separator inside a quoted target ends no command, but the segments are cut there, which leaves the writer in
 // one piece and the file's name in the next. A second reading, judged as well as the first, never instead, holds such a
 // word together: a quoted word with no blank in it, and, in any quoted string, a piece of a path that /.. takes out
@@ -4658,8 +4785,11 @@ const heldViews = (text, substitutions = false) => {
 const PS_NAME = String.raw`(?:(?:global|script|local|private|env):)?\w{1,40}`;
 // $a = v, $a += v, ${a} = v, $global:a = v, $env:A = v; Set-Variable / sv / New-Variable / nv [-Name] a [-Value] v; foreach ($f in list)
 const PS_ASSIGNED = String.raw`(?:"[^"\n]{0,300}"|'[^'\n]{0,300}'|[^;\n|&"']){0,300}`;
-const PS_VARS = new RegExp(String.raw`foreach[ \t]*\([ \t]*\$(?<fe>${PS_NAME})[ \t]+in[ \t]+(?<fl>[^)\n]{0,300})\)|(?<![\w-])(?:set-variable|sv|new-variable|nv)(?![\w-])(?<sr>[^;\n|]{0,400})|\$(?:\{(?<bn>${PS_NAME})\}|(?<an>${PS_NAME}))[ \t]*(?<plus>\+?)=(?!=)[ \t]*(?<av>${PS_ASSIGNED})|\$\{(?<bu>${PS_NAME})\}|\$(?<au>${PS_NAME})(?![\w:])`, 'gi');
-const PS_USE = new RegExp(String.raw`\$\{(${PS_NAME})\}|\$(${PS_NAME})(?![\w:])`, 'gi');
+const PS_CHAIN = String.raw`((?:\.\w{1,40}|\[[^\]\n]{0,40}\]){0,6})`;
+const PS_VARS = new RegExp(String.raw`foreach[ \t]*\([ \t]*\$(?<fe>${PS_NAME})[ \t]+in[ \t]+(?<fl>[^)\n]{0,300})\)|(?<![\w-])(?:set-variable|sv|new-variable|nv)(?![\w-])(?<sr>[^;\n|]{0,400})|\$(?:\{(?<bn>${PS_NAME})\}|(?<an>${PS_NAME}))[ \t]*(?<plus>\+?)=(?!=)[ \t]*(?<av>${PS_ASSIGNED})|\$\{(?<bu>${PS_NAME})\}${PS_CHAIN.replace('((', '(?<chain>(')}|\$(?<au>${PS_NAME})(?![\w:])${PS_CHAIN.replace('((', '(?<chain2>(')}`, 'gi');
+const PS_USE = new RegExp(String.raw`\$\{(${PS_NAME})\}${PS_CHAIN}|\$(${PS_NAME})(?![\w:])${PS_CHAIN}`, 'gi');
+// a member or index read ($f.FullName, $a[0], $d.c[0].docs) of a value: the value stays, the chain is one word that is no path
+const neutralChain = (chain) => (chain ? ` ${chain.replace(/[.\[\]'"]/g, '_')}` : '');
 const NESTED_JOIN = /\(\s*join-path\s+(?:-path\s+)?("[^"]*"|'[^']*'|[^\s)"']+)\s+(?:-childpath\s+)?("[^"]*"|'[^']*'|[^\s)"']+)\s*\)/i;
 const JOIN_VALUE = /^[ \t(]*join-path[ \t]+(?:-path[ \t]+)?("[^"]*"|'[^']*'|[^\s)"']+)[ \t]+(?:-childpath[ \t]+)?("[^"]*"|'[^']*'|[^\s)"']+)/i;
 const PS_RUNS = /^[ \t]*(?:&|\.[ \t]|\$\(|\(?[ \t]*[A-Za-z][\w.]*-[A-Za-z]|\(?[ \t]*[A-Za-z][\w.]*[ \t]+[^\s,=])/;
@@ -4704,30 +4834,37 @@ function setVariableWords(rest) {
   }
   if (name === undefined) return null;
   // (-Name takes a list: each name is set)
-  const names = name.split(',').map((n) => n.trim().replace(/^(["'])([\s\S]*)\1$/, '$2').replace(/^\$/, '')).filter(Boolean);
+  const names = name.replace(/^@?\(([\s\S]*)\)$/, '$1').split(',').map((n) => n.trim().replace(/^(["'])([\s\S]*)\1$/, '$2').replace(/^\$/, '')).filter(Boolean);
   return { names, value: value ?? '' };
 }
 const psKey = (n) => n.toLowerCase().replace(/^(?:global|script|local|private):/, '');
-const ASSIGNED_VALUE = /((?:^|[;\n{(])[ \t]*\$[\w:]{1,60}(?:\[[^\]\n]*\])?[ \t]*\+?=[ \t]*)[^;\n]*/g;
-const maskAssigned = (t) => (t.includes('$') ? t.replace(ASSIGNED_VALUE, '$10') : t);
+const ASSIGNED_VALUE = /((?:^|[;\n{(])[ \t]*\$[\w:]{1,60}(?:\[[^\]\n]*\])?[ \t]*\+?=[ \t]*)([^;\n]*)/g;
+// A value that runs something (a pipe, a call operator, a block, a writer or remover, a method call) is a command and stays; so does the
+// value of a variable that has a method called on it ($f.Delete())
+const maskAssigned = (t) => {
+  if (!t.includes('$')) return t;
+  const called = new Set([...t.matchAll(/\$([\w:]{1,60})\.\w+[ \t]*\(/g)].map((m) => m[1].toLowerCase()));
+  return t.replace(ASSIGNED_VALUE, (all, lead, value) => {
+    const name = /\$([\w:]{1,60})/.exec(lead)?.[1].toLowerCase();
+    if (called.has(name) || /[|&{}]|\.\w+[ \t]*\(|::/.test(value) || FENCE_WRITER.test(value) || ADDED_WRITER.test(value)) return all;
+    return `${lead}0`;
+  });
+};
 function expandVars(text) {
   if (!text.includes('$') && !/(?:set|new)-variable|\bsv\b|\bnv\b/i.test(text)) return null;
   const vars = new Map();
   const room = 8 * text.length + 4096;
   let grown = 0;
-  // (a member or index read of what a command printed, (Get-Content f).c[0].docs, is no path: it is left as it stands)
-  const memberRead = (v, next) => v.startsWith('(') && (next === '.' || next === '[');
-  const uses = (t) => t.replace(PS_USE, (all, a, b, at) => {
+  const uses = (t) => t.replace(PS_USE, (all, a, chain1, b, chain2) => {
     const v = vars.get(psKey(a ?? b));
-    if (v === undefined || grown + v.length > room || memberRead(v, t[at + all.length])) return all;
+    if (v === undefined || grown + v.length > room) return all;
     grown += v.length;
-    return v;
+    return v + neutralChain(chain1 ?? chain2);
   });
   // what a value stands for: the same text as if it were written inline (the ruling: a variable is judged as its value
   // written where it is used). A command's value goes in parentheses as it would inline, so (& cmd x) stays what it is
   // inline; a Join-Path is put together
   const valueOf = (raw) => {
-    if (/^[ \t(]*\$[\w:]+(?:\.|\[)/.test(raw)) return ''; // a member or index of a variable is a value, not a path
     let v = uses(raw).slice(0, 300);
     for (let n = 0; n < 8 && NESTED_JOIN.test(v); n++) v = v.replace(NESTED_JOIN, (all, a, b) => `${a}/${b}`.replace(/["']/g, ''));
     const join = JOIN_VALUE.exec(v);
@@ -4748,9 +4885,9 @@ function expandVars(text) {
     else if (g.an !== undefined || g.bn !== undefined) set(g.an ?? g.bn, g.av ?? '', g.plus === '+');
     else {
       const v = vars.get(psKey(g.bu ?? g.au));
-      if (v !== undefined && grown + v.length <= room && !memberRead(v, text[m.index + m[0].length])) {
+      if (v !== undefined && grown + v.length <= room) {
         grown += v.length;
-        out += v;
+        out += v + neutralChain(g.chain ?? g.chain2);
         done = m.index + m[0].length;
         changed = true;
       }
@@ -4919,12 +5056,16 @@ function fenceWriteOne(command, statements = false) {
 }
 // the bodies of heredocs with a quoted delimiter are data (nothing in them is expanded): left out of the relative-name walk, which
 // reads command words. A body with no closing line stays. One pass
+const FEEDS_CODE = /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|fish|ash|pwsh|powershell|cmd|python[\d.]*|py|node|nodejs|ruby|perl|php|deno|bun|source|eval|xargs|ssh|wsl)(?:\.exe)?(?![\w.-])|[ \t]\.[ \t]/i;
 function dropQuotedBodies(text) {
   if (!text.includes('<<')) return text;
   let out = '', done = 0;
   const header = /<<-?[ \t]*(["'])(\w{1,40})\1[^\n]*\n/g;
   for (let m; (m = header.exec(text));) {
     const bodyStart = m.index + m[0].length;
+    // a body fed to a shell or an interpreter is commands, quoted delimiter or not: the header's line is read for one
+    const lineStart = text.lastIndexOf('\n', m.index) + 1;
+    if (FEEDS_CODE.test(text.slice(lineStart, bodyStart))) continue;
     const close = new RegExp('^[ \\t]*' + m[2] + '[ \\t]*$', 'm');
     const rest = text.slice(bodyStart);
     const end = close.exec(rest);

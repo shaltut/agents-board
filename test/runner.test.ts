@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { runJob, servesFolder } from '../cli/runner-job.ts';
@@ -14,6 +15,8 @@ import { loadConfig } from '../cli/recipes.ts';
 
 const WIN = process.platform === 'win32';
 const NAME = 'pc-test';
+// Windows tree termination takes over 10 s under load (#5230). Stay below slow.mjs's 60 s self-exit so a missed kill fails.
+const STOP_WAIT_MS = 45_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code !== 'ESRCH'; } };
 const freePort = () => new Promise<number>((ok) => { const s = createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as any).port; s.close(() => ok(p)); }); });
@@ -128,11 +131,11 @@ async function giveKey(as: string, runner = as) {
 if (worker) for (const name of [NAME, 'pc-nopeers']) await giveKey(name);
 
 type Runner = { child: ChildProcess; out: string; exited: Promise<number | null> };
-function startRunner(config = CFG, home = HOME, as = NAME): Runner {
+function startRunner(config = CFG, home = HOME, as = NAME, extraEnv: NodeJS.ProcessEnv = {}): Runner {
   assert.ok(!worker || onKey[as], `no runner key for ${as}`);
   const child = spawn(process.execPath, ['cli/runner.ts'], {
     // without NoDefaultCurrentDirectoryInExePath, as in a plain terminal (an agent's shell may set it): the runner sets it
-    env: { ...process.env, NoDefaultCurrentDirectoryInExePath: undefined, CB_RUNNER_CONFIG: config, CB_RUNNER_HOME: home, CB_DATABASE_URL: TEST_URL, RUNNER_MARKER: '1', ...onKey[as] },
+    env: { ...process.env, NoDefaultCurrentDirectoryInExePath: undefined, CB_RUNNER_CONFIG: config, CB_RUNNER_HOME: home, CB_DATABASE_URL: TEST_URL, RUNNER_MARKER: '1', ...onKey[as], ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
   kids.push(child);
@@ -229,17 +232,20 @@ test('a sha nobody pushed, or only on a pull-request ref, is refused', async () 
 });
 
 test('a job over its timeout is killed', async () => {
-  const t = Date.now();
   const id = await add('slow');
   const pid = await pidOf(id);
-  const j = await ended(id, 20_000);
+  // Time from the step starting, excluding a busy slot's clone/install work; the fixture exits itself after 60 s.
+  const t = Date.now();
+  const j = await ended(id, STOP_WAIT_MS);
   assert.equal(j.summary, 'error: timed out after 1 min');
-  assert.ok(Date.now() - t < 20_000);
+  assert.ok(Date.now() - t < STOP_WAIT_MS);
   await until('the slow process to go', () => !alive(pid), 10_000);
 });
 
 test('finally runs after a timeout', async () => {
-  const j = await ended(await add('cleanup'), 20_000);
+  const id = await add('cleanup');
+  await pidOf(id); // exclude slot setup; the 60 s fixture must still be interrupted before its natural exit
+  const j = await ended(id, STOP_WAIT_MS);
   assert.equal(j.summary, 'error: timed out after 1 min');
   assert.ok([1, 2].some((s) => existsSync(join(TMP, 'r', `demo-${s}`, 'done.txt'))));
 });
@@ -289,8 +295,8 @@ test('cancel stops a running job', async () => {
   const id = await add('slow');
   const pid = await pidOf(id);
   await session`select cb.job_cancel(${id}, 'B1@mac')`;
-  await until('the slow process to go', () => !alive(pid), 10_000, 50);
-  await until('the runner to drop the job', () => runner.out.includes(`job #${id} cancelled`), 10_000);
+  await until('the slow process to go', () => !alive(pid), STOP_WAIT_MS, 50);
+  await until('the runner to drop the job', () => runner.out.includes(`job #${id} cancelled`), STOP_WAIT_MS);
   assert.equal((await get(id)).state, 'cancelled');
 });
 
@@ -306,8 +312,32 @@ test('the pid record holds only live roots and goes with the job', async () => {
   assert.equal(lines.length, 1, lines.join(' | '));
   assert.ok(alive(Number(lines[0]!.split(' ')[0])), 'the recorded root is live');
   await session`select cb.job_cancel(${id}, 'B1@mac')`;
-  await until('the runner to drop the job', () => runner.out.includes(`job #${id} cancelled`), 10_000);
+  await until('the runner to drop the job', () => runner.out.includes(`job #${id} cancelled`), STOP_WAIT_MS);
   assert.deepEqual(records(), []);
+});
+
+test('#5230 review: signal shutdown waits for its owned job and never reaps its aborted records', async () => {
+  const action = join(TMP, 'signal-action'), trace = join(TMP, 'signal-trace');
+  runner.child.kill('SIGKILL'); await runner.exited;
+  runner = startRunner(CFG, HOME, NAME, {
+    NODE_OPTIONS: `--import ${pathToFileURL(join(process.cwd(), 'test/fixtures/runner-signal.mjs')).href}`,
+    CB_TEST_RUNNER_SIGNAL_ACTION: action, CB_TEST_RUNNER_SIGNAL_TRACE: trace,
+  });
+  try {
+    await up(runner);
+    const id = await add('multi');
+    await pidOf(id);
+    writeFileSync(trace, '');
+    writeFileSync(action, 'SIGTERM');
+    await runner.exited;
+    assert.equal(readFileSync(trace, 'utf8'), 'owned-stop\n', 'only the owned job ends its tree; no orphan reap runs');
+    assert.match(runner.out, new RegExp(`job #${id} cancelled`), 'job cleanup completes before the runner exits');
+    assert.deepEqual(readdirSync(join(HOME, 'state')).filter((f) => f.endsWith('.pids')), []);
+  } finally {
+    if (runner.child.exitCode === null && runner.child.signalCode === null) runner.child.kill('SIGKILL');
+    await runner.exited;
+    runner = startRunner(); await up(runner);
+  }
 });
 
 test('bad parameters end the job before any git work', async () => {

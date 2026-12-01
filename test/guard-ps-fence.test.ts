@@ -215,6 +215,38 @@ test('a heredoc body after a cd is data for the relative-name walk', () => {
   refused(["cd ~/.config\ncat <<'EOF'\nx\nEOF\nRemove-Item opencode", 'cd ~/.config; cat <<EOF > opencode/opencode.json\nx\nEOF'], FENCED);
 });
 
+// PR 362 round four
+test('an assigned command is judged as it is: only a plain literal value is left out of the fence reading', () => {
+  refused([
+    '$null = Remove-Item .claude/settings.json', "$r = Set-Content .claude/settings.json x", '$x = & { Remove-Item .claude/settings.json }', '$x = 1 | % { Remove-Item .claude/settings.json }',
+    '$x = Remove-Item ~/.codex/config.toml', "$x = Out-File .claude/settings.json", "$x = Copy-Item a.txt .claude/settings.json", "$x = New-Item .claude/settings.json", '$x = Move-Item a .codex/hooks.json',
+    '$x = Add-Content .claude/settings.json x', '$f = Get-Item .claude/settings.json; $f.Delete()', '$f = Get-Item ~/.claude/settings.json; $f.Delete()', "$f = [IO.File]::Delete('.claude/settings.json')",
+  ], FENCED);
+  passes([`$c = Join-Path $HOME '.gemini${BSL}config${BSL}config.json'; Write-Output 1`, "$f = Get-Item .claude/settings.json; $f.FullName", "$p = '.claude/settings.json'; $n = 1"]);
+});
+
+test('a member or index read of a variable spares a read but keeps the value', () => {
+  refused([
+    '$f = Get-Item .claude/settings.json; Remove-Item $f.FullName', '$f = Get-Item .claude/settings.json; $p = $f.FullName; Remove-Item $p', "$a = '.claude/settings.json','x'; $b = $a[0]; Remove-Item $b",
+    "$a = ('.claude/settings.json','x'); Remove-Item $a[0]", "$a = '.claude/settings.json','x'; Remove-Item $a[0]", '$f = Get-Item ~/.claude/settings.json; Set-Content $f.FullName x',
+  ], FENCED);
+  passes([
+    `cd C:${BSL}tmp${BSL}s; $d = Get-Content a.json -Raw | ConvertFrom-Json; $cd = $d.c[0].docs; foreach ($x in $cd) { $x }`, '$f = Get-Item a.txt; Remove-Item $f.FullName', '$f = Get-Item .claude/settings.json; Get-Content $f.FullName',
+  ]);
+});
+
+test('a heredoc body fed to a shell or an interpreter is commands, quoted delimiter or not', () => {
+  refused([
+    "cd ~/.config && bash <<'EOF'\nrm -rf opencode\nEOF", "cd ~/.config && sh <<'EOF'\nrm -rf opencode\nEOF", "cd ~/.config; pwsh -Command - <<'EOF'\nRemove-Item opencode\nEOF",
+    "cd ~/.config; cat <<'EOF' | bash\nrm -rf opencode\nEOF", "cd ~/.config; bash -s <<\"EOF\"\nrm -rf opencode\nEOF",
+  ], FENCED);
+  passes(["cd /f/w/proj && cat <<'EOF'\ncopy = (await f()).copies[0]!\nEOF", "cd ~/.config && cat <<'EOF'\nx = opencode\nEOF"]);
+});
+
+test('Set-Variable -Name takes an array expression too', () => {
+  refused(["Set-Variable -Name @('a','b') -Value '.claude/settings.json'; ri $b", "Set-Variable -Name ('a','b') -Value '.claude/settings.json'; Remove-Item $a", "Set-Variable @('a','b') '.claude/settings.json'; Remove-Item $b"], FENCED);
+});
+
 test('the new readings stay linear on long commands', () => {
   const t0 = Date.now();
   ask(`$a='x';${' $a=$a,$a;'.repeat(3000)} Remove-Item $a`);
