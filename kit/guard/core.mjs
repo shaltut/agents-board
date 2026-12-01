@@ -5588,7 +5588,7 @@ const MAX_REST_TAKERS = 4;
 // text than BRACE_BUDGET to judge again reads as a glob (*) instead, which the folder rules already treat as reaching the
 // folder. Linear: one stack pass per word matches its braces; the spelling count is bounded before any is built; every
 // extra text counts against the budget; an unclosed or odd group stays as written, as bash leaves it
-const BRACE_WORD = 32, BRACE_DEPTH = 8, BRACE_BUDGET = 1200000;
+const BRACE_WORD = 32, BRACE_DEPTH = 8, BRACE_BUDGET = 250000; // each extra text costs a full pass of every rule: long text gets the one glob form
 const BRACE_BREAK = /[\s;&|<>()]/;
 // the words of text outside quotes that hold a {, as [from, to) offsets; a word with a quoted span stays one word
 function braceWords(text) {
