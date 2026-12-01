@@ -6491,65 +6491,68 @@ const WRAPPERS = new Set(['env', 'sudo', 'doas', 'nohup', 'time', 'exec', 'comma
 const CHILD_NAME = /^(?:[\w.:~$\\/-]*[\\/])?(?:pwsh|powershell|cmd|bash|sh|zsh|fish|dash|ksh|csh|tcsh)(?:\.exe)?$/i;
 // a script path that is literal: no dollar, backtick or paren (./$_ and x$_ are built from the item), no option (- reads stdin), and no dev,
 // fd or proc part anywhere in it, in any case (/dev/stdin, //dev/stdin, /./dev/stdin, ../../dev/stdin, /proc/self/fd/0)
-function literalScript(word) {
-  const w = (word ?? '').replace(/[)};]+$/, '');
-  return /^[\w.\/\\:~][\w.\/\\:~-]*$/.test(w) && !/(?:^|[\\/])(?:dev|fd|proc)(?:[\\/]|$)/i.test(w);
+function literalScript(word = '') {
+  return /^[\w.\/\\:~][\w.\/\\:~-]*$/.test(word) && !/(?:^|[\\/])(?:dev|fd|proc)(?:[\\/]|$)/i.test(word);
 }
 const CHILD_STRING = /^(?:-[a-z]{0,6}c|-c[a-z]*|-e[a-z]*|\/c|\/k|--command)$/i;
-const PS_ASSIGNED = /^[\w$:.]+=/;
 const baseName = (w) => w.replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase();
-// one statement (at most 40 words): does it start a child shell, by itself or after wrappers, that runs a command string?
-function statementRunsShell(words) {
-  const n = words.length;
-  let i = 0;
-  if (words[0]?.toLowerCase() === 'return') i++;
-  // assignments before the command ($x = bash -c ..., x=bash, A=1 bash -c ...) are not the command
-  while (i < n) {
-    const w = words[i];
-    if (w === '=') { i++; continue; }
-    if (PS_ASSIGNED.test(w)) {
-      const value = w.slice(w.indexOf('=') + 1);
-      if (value && (CHILD_NAME.test(value) || WRAPPERS.has(baseName(value)))) { words[i] = value; break; }
-      i++;
-      continue;
-    }
-    if (words[i + 1] === '=') { i += 2; continue; }
-    break;
-  }
-  if (i >= n) return false;
-  let at = -1;
-  if (CHILD_NAME.test(words[i])) at = i;
-  else if (WRAPPERS.has(baseName(words[i]))) {
-    // after a wrapper the next 8 words are scanned, one by one (an assignment does not count), and the window starts again at each wrapper
-    let budget = 8;
-    for (let k = i + 1; k < n && budget > 0; k++) {
-      if (CHILD_NAME.test(words[k])) { at = k; break; }
-      if (WRAPPERS.has(baseName(words[k]))) budget = 8;
-      else if (!PS_ASSIGNED.test(words[k])) budget--;
-    }
-  }
-  if (at < 0) return false;
-  const name = baseName(words[at]);
-  const args = words.slice(at + 1);
-  if (name === 'pwsh' || name === 'powershell') {
-    const file = args.findIndex((w) => /^-file$/i.test(w));
-    if (file >= 0 && literalScript(args[file + 1]) && !args.some((w) => CHILD_STRING.test(w))) return false;
-  } else if (name !== 'cmd' && literalScript(args[0])) return false;
-  return true;
+// a word with = that writes an assignment wherever it stands: it ends with one (+=, ??=), or starts a target ($a=x, =x, [int]$a=x, ]=x)
+const ASSIGNS = /=$|^[=$\[]|\][-+*\/%?]{0,2}=/;
+// round ten: a flag that makes a shell name before = a command after all (cmd = /c $_), where without one it is a hashtable key
+const KEY_FLAG = /^=?(?:(?:[-+][a-z]{0,6}c|--command|-e(?:c|n[a-z]*)?)$|\/[ck])/i;
+// does the shell run more than a literal script file?
+function runsMoreThanScript(name, args) {
+  if (name === 'cmd') return true;
+  if (name !== 'pwsh' && name !== 'powershell') return !literalScript(args[0]);
+  const file = args.findIndex((w) => /^-file$/i.test(w));
+  return file < 0 || !literalScript(args[file + 1]) || args.some((w) => CHILD_STRING.test(w));
 }
-// A child shell counts as a command word only (a word in quotes, Write-Host "bash: $($_.Name)" or -replace 'bash','sh', is text). One pass over
-// the text, a statement ends at ; | & a newline ( {, each read once, 40 words at most; a ) or } glued to a word is not part of it
-function childShells(text) {
-  const tokens = /[;|&\n({]|[^\s;|&({]+/g;
-  let words = [];
-  for (const m of text.matchAll(tokens)) {
-    const t = m[0];
-    if (t.length === 1 && ';|&\n({'.includes(t)) {
-      if (words.length && statementRunsShell(words)) return true;
-      words = [];
-    } else if (words.length < 40) words.push(t.replace(/[)}]+$/, ''));
+// one statement: does a child shell stand where a command may (the first word; after return or a leading . ; after an assignment or a
+// NAME=value prefix; among the 8 words after a wrapper, assignments not counted, again after each wrapper), and run more than a literal
+// script? No cap before the shell word: each word is read once, and the words after the shell once
+function statementRunsShell(words) {
+  let open = true, window = 0, flagged;
+  for (let k = 0; k < words.length; k++) {
+    const word = words[k];
+    const eq = word.lastIndexOf('=');
+    const assigns = eq >= 0 && (open || window > 0 || ASSIGNS.test(word));
+    const name = assigns ? word.slice(eq + 1) : word;
+    const may = open || window > 0 || assigns;
+    if (may && CHILD_NAME.test(name) && !(words[k + 1]?.startsWith('=') && !(flagged ??= words.some((w) => KEY_FLAG.test(w))))) {
+      // (a NAME=value prefix holds the shell for later, x=bash; $x -c: refused whatever follows)
+      return (assigns && /^[\w.:]/.test(word)) || runsMoreThanScript(baseName(name), words.slice(k + 1));
+    }
+    if (may && WRAPPERS.has(baseName(name))) window = 8;
+    else if (window > 0 && eq < 0) window--;
+    open = assigns || word === '.' || word.toLowerCase() === 'return';
   }
-  return words.length > 0 && statementRunsShell(words);
+  return false;
+}
+// A child shell counts as a command word only (a word in quotes, Write-Host "bash: $($_.Name)" or -replace 'bash','sh', is text). A
+// statement ends at ; | & a newline ( {, and a ) or } at the end of a word is not part of it. The words are read two ways, and a shell in
+// either refuses: with every separator cutting, so a $( ) inside quotes is read; and with quoted text held together and a { or ( cutting
+// only where a word starts, so xargs -I '{}' sh -c and -d ';' stay one statement. Each reading is one pass
+const WORD_READINGS = [/[;|&\n({]|[^\s;|&({]+/g, /[;|&\n({]|(?:'[^']*'|"[^"]*"|[^\s;|&({'"])(?:'[^']*'|"[^"]*"|[^\s;|&'"]+)*/g];
+// (a loop: an end-anchored regex reads a long run of brackets again from each one)
+function trimClose(word) {
+  let n = word.length;
+  while (word[n - 1] === ')' || word[n - 1] === '}') n--;
+  return word.slice(0, n);
+}
+function childShells(text) {
+  return WORD_READINGS.some((reading) => {
+    let words = [];
+    for (const [t] of text.matchAll(reading)) {
+      if (t.length === 1 && ';|&\n({'.includes(t)) {
+        if (words.length && statementRunsShell(words)) return true;
+        words = [];
+      } else {
+        const word = trimClose(t);
+        if (word) words.push(word);
+      }
+    }
+    return words.length > 0 && statementRunsShell(words);
+  });
 }
 const SEARCH_TOOL = /^[ \t({]*(?:git[ \t]+(?:-[^ \t]+[ \t]+)*grep|grep|egrep|fgrep|rg|ag|ack|select-string|sls|findstr)(?![\w-])/i;
 // a statement that starts a search tool only holds the item in its arguments (it searches for the text, it runs nothing), unless it holds

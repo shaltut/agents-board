@@ -284,7 +284,7 @@ test('#4880 round ten: 400 KB of closing brackets, quotes, equals signs or wrapp
   const slow: string[] = [];
   const cases: [string, string][] = [
     ['closing brackets in one word', ')'.repeat(400000) + 'x'], ['closing braces in one word', '}'.repeat(400000) + 'x'], ['double quotes', '"'.repeat(400000)], ['spaced quotes', "' ".repeat(200000)], ['equals words', '= '.repeat(200000)],
-    ['shell keys', 'sh = '.repeat(80000)], ['wrappers', 'env '.repeat(100000)], ['glued braces', 'a{'.repeat(200000)], ['dot words', '. '.repeat(200000)],
+    ['shell keys', 'sh = '.repeat(80000)], ['wrappers', 'env '.repeat(100000)], ['quoted words', "'a b' ".repeat(60000)], ['dot words', '. '.repeat(200000)],
   ];
   for (const [name, tail] of cases) {
     const t = time(head + tail);
