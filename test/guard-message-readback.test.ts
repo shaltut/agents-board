@@ -52,3 +52,25 @@ test('ordinary messages that name these words stay allowed', () => {
     `cb log 5 "reviewed: unset CB_ROLE refused when eval reads it back"`, `gh pr edit 1 --body 'x\nunset CB_ROLE'; ls`];
   for (const c of rows) assert.equal(run('builder', c).allow, true, c);
 });
+
+// PR 365 round three: any shell or interpreter name in the command is a runner, with a path, a wrapper or any arguments
+test('a shell or interpreter anywhere outside the bodies keeps the bodies judged', () => {
+  const body = `'x\nunset CB_ROLE'`;
+  const runners = [`/bin/bash -c "$_"`, `echo "$_" | env bash`, `echo "$_" | command bash`, `bash -o posix -c "$_"`, `bash - <<< "$_"`, `bash /dev/stdin <<< "$_"`, `bash <(echo "$_")`, `printf "%s" "$_" > t.sh; bash t.sh`,
+    `pwsh -Command "$_"`, `[System.Management.Automation.ScriptBlock]::Create($x)`, `$ps.AddScript($x)`, `$ExecutionContext.InvokeCommand.NewScriptBlock($x)`, `awk "$_"`, `node -p "$_"`, `exec /usr/bin/env -i bash -c "$_"`,
+    `timeout 5 sh -c "$_"`, `nohup /usr/local/bin/zsh -c "$_"`, `xargs -0 bash -c x`, `C:\\Windows\\System32\\cmd.exe /c "$_"`, `python3 -c "$_"`, `ruby -e "$_"`, `perl -e "$_"`];
+  for (const role of ROLES) for (const r of runners) assert.equal(run(role, `git commit -m ${body}; ${r}`).allow, false, `${role}: ${r}`);
+});
+
+test('an interpreter fed a fixed quoted heredoc runs no computed text', () => {
+  const rows = [`python3 - <<'PY'\nprint("it's")\nPY\ncb log 1 "git reset --hard"`, `cb log 1 "git reset --hard"; bash <<'EOF'\necho hi\nEOF`];
+  for (const c of rows) assert.equal(run('builder', c).allow, true, c);
+});
+
+test('many runner names are judged in linear time', () => {
+  for (const c of [`cb log 5 'x'; ${'bash a; '.repeat(20000)}`, `cb log 5 'x'; ${'echo a | env bash; '.repeat(10000)}`, `cb log 5 'x'; ${'/bin/sh '.repeat(40000)}`]) {
+    const t = process.hrtime.bigint();
+    run('builder', c);
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 30));
+  }
+});

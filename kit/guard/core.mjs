@@ -357,13 +357,24 @@ export function stripMessages(cmd, inner = false) {
 // tell, the bodies are judged.
 const STMT = String.raw`(?:^|[;&|\n(]|\)[ \t]*(?:then|do|else)\b)[ \t]*`;
 let runsComputed = null; // (built on first use: SEAT_RUNS_CODE is declared further down)
-const RUNS_COMPUTED = { test: (text) => (runsComputed ??= new RegExp([
-  // a string run as code: eval and friends, source, and an interpreter given a code string or its script on stdin (python script.py is not)
-  String.raw`(?<![\w.\\/-])(?:eval|iex|invoke-expression|cmd|fish|source)(?![\w.\\/-])`,
-  String.raw`(?<![\w.\\/-])(?:python[\d.]*|py|node|nodejs|deno|bun|ruby|perl|awk|gawk|sh|bash|zsh|dash|ksh|pwsh|powershell)(?:\.exe)?[ \t]+(?:-[\w-]+[ \t]+)*-(?:[A-Za-z]*[ceCEs]|-command|-eval|-print)(?![\w-])`,
-  String.raw`(?<![\w.\\/-])(?:python[\d.]*|py|node|ruby|perl|sh|bash|zsh|dash|ksh|pwsh|powershell)(?:\.exe)?[ \t]*(?:-[\w-]+[ \t]*)*<<<`,
+// a shell or interpreter named anywhere in a command (any path, any wrapper, any arguments) is a runner, read by the guard's own
+// command reader (scanCommands: names with a path or .exe, the words of a launcher's command, a pipe's stages, quoted -c strings).
+// Only one fed a fixed quoted heredoc (python - <<'PY') is no runner of computed text. Past the reader's budget: a runner.
+const LITERAL_HEREDOC = /<<(?!<)-?[ \t]*(?:'\w+'|"\w+")/;
+const RUNNER_MARK = '__LITERAL_HEREDOC__';
+const RUNNER_BASE = new Set(['eval', 'iex', 'invoke-expression', 'source', 'cmd', 'fish', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'python', 'py', 'node', 'nodejs', 'deno', 'bun', 'ruby', 'perl', 'awk', 'gawk']);
+const isRunnerName = (n) => RUNNER_BASE.has(n) || INTERPRETER_NAME.test(n) || POSIX_SHELLS.has(n);
+function runnerIn(text) {
+  if (!/[a-z]/i.test(text)) return false;
+  try {
+    // a quoted heredoc's body and end line are fixed text: out of the reading, its operator marked
+    const fixed = replaceHeredocs(text, (all, line) => (LITERAL_HEREDOC.test(line) ? line.replace(LITERAL_HEREDOC, RUNNER_MARK) : all));
+    return scanCommands(fixed, RUNNER_BASE, (w) => !w.includes(RUNNER_MARK), EVERY_QUOTED, (_w, name, i) => isRunnerName(name[i])) === true;
+  } catch { return true; }
+}
+const RUNS_COMPUTED = { test: (text) => runnerIn(text) || (runsComputed ??= new RegExp([
   String.raw`(?<![\w.-])(?:trap|fc|invoke-history|invoke-command|icm|invokescript|new-module|add-type)(?![\w.-])`,
-  String.raw`\[scriptblock\]::create|\bInvokeScript\b|\bGetScriptBlock\b|\bCreateScriptBlock\b`,
+  String.raw`scriptblock\]::create|\bInvokeScript\b|\bGetScriptBlock\b|\bCreateScriptBlock\b|\bNewScriptBlock\b|\.AddScript\b|\.AddCommand\b`,
   String.raw`\|[ \t]*(?:ba|z|da|k|c|a)?sh\b|\|[ \t]*(?:pwsh|powershell)\b|\|[ \t]*&|\|[ \t]*\.[ \t]`,
   String.raw`(?<![&>\d])&(?![&>\d])[ \t]*[^\s&>]`, // (& calling or starting something, not && or a redirect like 2>&1)
   STMT + String.raw`(?:r(?![\w.-])|\.[ \t]|[$\x60]|\([ \t]*[$\x60])`,
