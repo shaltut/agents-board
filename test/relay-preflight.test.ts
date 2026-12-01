@@ -57,7 +57,9 @@ test('#5266: broken candidate keeps the old relay delivering, tells the board on
     assert.equal(child.exitCode, null);
     assert.equal(existsSync(relaunched), false, 'the rejected candidate never replaces the running relay');
     assert.match(log(), /(?:preflight|code|reload).*(?:reject|fail|not restarting)/i);
-    writeFileSync(entry, original + '\n// Synthetic corrected candidate.\n');
+    // The candidate sees only the smoke child's synthetic board. Require a bounded heap there; the running
+    // relay itself keeps its normal runtime settings. A successful correction must still pass this check.
+    writeFileSync(entry, original + `\nif (globalThis.__cbRelayLoad && (await import('node:v8')).getHeapStatistics().heap_size_limit > 200 * 1024 * 1024) throw new Error('unbounded smoke-check heap');\n`);
     assert.ok(await until(() => existsSync(relaunched)), log());
     assert.ok(await until(() => child!.exitCode !== null), 'the valid change still hands over');
     assert.equal((await faults()).length, 1);
