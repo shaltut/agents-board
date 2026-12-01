@@ -6862,7 +6862,13 @@ function calledIn(text, cwd, deployHost) {
 const HEREDOC_HEAD = /<<-?[ \t]*(["']?)([A-Za-z_]\w*)\1/;
 const FILE_WORD = (w) => w.replace(/^["']|["']$/g, '').replace(/^\.[\\/]/, '');
 // the name a path ends in, which is how a write and a run are matched: a cd before one of them moves only that one's path
-const BASE_OF = (w) => FILE_WORD(w).replace(/[\\/]+$/, '').replace(/^.*[\\/]/, '').toLowerCase();
+const BASE_OF = (w) => {
+  // by hand: a /[\\/]+$/ scan is read again from every slash of a long run
+  let t = FILE_WORD(w), e = t.length;
+  while (e > 0 && (t[e - 1] === '/' || t[e - 1] === '\\')) e--;
+  t = t.slice(0, e);
+  return t.slice(Math.max(t.lastIndexOf('/'), t.lastIndexOf('\\')) + 1).toLowerCase();
+};
 const UNREADABLE = /[$`*?]|^~|^\(/;
 const NOT_A_FILE = /^(?:&|\d*>|\/dev\/|nul$|\$null$)/i;
 const DATA_FILE = /\.(?:log|txt|json|out|md|csv|tmp|err|diff|patch|ya?ml|xml|html|pid|lock)$/i;
