@@ -215,8 +215,21 @@ test('squad up: a quiet session that herdr lists is not started a second time', 
   // #4860: a seat started by hand has no relay; the way back is squad up
   assert.match(out, /if it was started by hand[^\n]*close its pane and run cb squad up demo again: seats start only through cb squad up/);
   assert.match(out, /started demo-B2@macbook/);
-  assert.match(out, /refused demo-R1@macbook: the Mac already has 12 live sessions/);
+  assert.match(out, /refused demo-R1@macbook: Mac session cap is 12 across all projects/);
+  assert.match(out, /herdr --machine macbook agent list[^\n]*cb squad up demo/);
   assert.ok(f.calls.filter((c) => c.args[1] === 'list').every((c) => c.timeout === 30_000));
+});
+
+test('#660: a dry-run capacity refusal counts planned starts and preserves dry-run in the retry', async () => {
+  const f = fake((c) => {
+    if (c.args[1] === 'list') return { status: 0, stdout: JSON.stringify({ agents: Array.from({ length: 11 }, (_, i) => ({ name: `a${i}` })) }), stderr: '' };
+    if (c.args[1] === 'get') return GONE;
+  });
+  const out = await squadUp('demo', true, callFn([]), f.run);
+  assert.match(out, /refused [^\n]*cap is 12[^\n]*live sessions plus planned starts/);
+  assert.match(out, /herdr --machine macbook agent list[^\n]*cb squad up demo --dry-run/);
+  assert.doesNotMatch(out, /already has 12 live sessions/);
+  assert.ok(!f.calls.some((c) => c.args[0] === 'tab' || c.args[1] === 'start'));
 });
 
 test('#5212: squad planning allows twelve Mac sessions and refuses a thirteenth', () => {
