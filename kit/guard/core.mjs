@@ -3824,20 +3824,39 @@ function substituted(inner, decode, ctx) {
 const TRANSFORMS = new Set(['tr', 'sed', 'awk', 'gawk', 'mawk', 'nawk', 'perl', 'python', 'python3', 'ruby', 'node', 'php', 'lua', 'rev', 'xxd', 'base64', 'base32', 'basenc',
   'openssl', 'cut', 'paste', 'iconv', 'dd', 'od', 'uudecode', 'gzip', 'gunzip', 'zcat', 'bzcat', 'xz', 'unxz', 'xzcat', 'zstd', 'fold', 'fmt', 'expand', 'unexpand', 'colrm',
   'column', 'nl', 'jq', 'yq', 'envsubst', 'tac', 'pr', 'split', 'csplit']);
-function rewrites(seg) {
+// A stage between a text and a shell, read for what it does to its input. rewrite: it is anything but a pass-through (cat, tee) or
+// a printer itself, since only those leave the text as the guard read it (env tr, timeout 5 tr, stdbuf, busybox, t\r, a { } or
+// ( ) group, xargs and every other program count). readable: it holds an echo, a printf or a heredoc, so the text is one the guard
+// worked out. Words that only close a group are neither
+const STAGE_LEAD = /^(?:[({!]|[A-Za-z_]\w*=\S*)$/;
+const PASS_STAGES = new Set(['echo', 'printf', 'write-output', 'write-host', 'cat', 'tee', 'true', ':']);
+const STAGE_CLOSERS = new Set(['}', ')', 'fi', 'done', 'esac', 'then', 'do', 'else', 'elif']);
+function stageKind(seg) {
   const w = seg.match(GIT_TOKEN) ?? [];
   let i = 0;
-  while (i < w.length && i < 24 && SOURCE_LEAD.test(handedOn(w[i]))) i++;
-  const name = cmdName(w[i] ?? '');
-  if (TRANSFORMS.has(name)) return true;
-  const options = w.slice(i + 1).map((x) => handedOn(x));
-  if (name === 'grep' || name === 'egrep' || name === 'fgrep' || name === 'rg') return options.some((o) => /^-[a-zA-Z]*o|^--only-matching$/.test(o));
-  if (name === 'head' || name === 'tail') return options.some((o) => /^-[a-zA-Z]*c|^--bytes/.test(o));
-  return false;
+  while (i < w.length && i < 24 && STAGE_LEAD.test(handedOn(w[i]))) i++;
+  const name = i < w.length ? cmdName(handedOn(w[i])) : '';
+  const readable = seg.includes('<<') || /(?<![\w$.-])(?:echo|printf)(?![\w.-])/.test(seg);
+  return { rewrite: name !== '' && !STAGE_CLOSERS.has(name) && !PASS_STAGES.has(name), readable };
+}
+// how deep in { } and ( ) each position of a text is, outside quotes (one pass): a ; inside a group does not end a pipe chain
+function groupDepths(text) {
+  const depth = new Int32Array(text.length + 1);
+  let d = 0, quote = '';
+  for (let i = 0; i < text.length; i++) {
+    depth[i] = d;
+    const c = text[i];
+    if (quote) { if (c === '\\' && quote === '"') { i++; depth[i] = d; } else if (c === quote) quote = ''; continue; }
+    if (c === '\\') { i++; depth[i] = d; } else if (c === '"' || c === "'") quote = c;
+    else if (c === '{' || c === '(') d++;
+    else if ((c === '}' || c === ')') && d) d--;
+  }
+  depth[text.length] = d;
+  return depth;
 }
 // what a plain assignment (and a prefix one, c=x cmd) holds, and the names a read, a for or printf -v may set to anything
 const ASSIGNED = /^([A-Za-z_]\w*)=([\s\S]*)$/;
-function noteVariables(seg, vars, ctx) {
+function noteVariables(seg, vars, ctx, unknownNames) {
   const w = shellWords(seg);
   let i = 0;
   while (i < w.length && /^(?:export|local|declare|typeset|readonly|-[\w-]+)$/.test(w[i])) i++;
@@ -3846,7 +3865,7 @@ function noteVariables(seg, vars, ctx) {
     if (!m) break;
     const own = { vars, sub: ctx.sub, unknown: false };
     const value = handedOn(m[2], own);
-    vars.set(m[1], own.unknown ? null : value);
+    vars.set(m[1], own.unknown || unknownNames.has(m[1]) ? null : value);
   }
   const head = cmdName(w[i] ?? '');
   if (/^(?:read|mapfile|readarray|getopts)$/.test(head)) for (const x of w.slice(i + 1)) if (/^[A-Za-z_]\w*$/.test(x)) vars.set(x, null);
@@ -3883,25 +3902,54 @@ function fedPayloads(command) {
   const fed = stdinFed(raw, segments);
   const out = [];
   const add = (text, seg) => { if (text && text !== seg && !out.includes(text)) out.push(text); };
-  // a rewrite between a text the guard can read (an echo, a printf, a here-string) and the shell it is piped into: what is judged
-  // is then not what the shell gets. A rewrite of a file or another command's output (sed -e s/a/b/ f | bash) is as before
-  for (let j = 1; j < segments.length; j++) {
-    if (!fed.runs[j]) continue;
-    let rewritten = false, readable = false;
-    for (let k = j - 1; k >= 0 && raw.slice(segments[k].index + segments[k][0].length, segments[k + 1].index).trim().match(/^\|&?$/); k--) {
-      const seg = segments[k][0];
-      rewritten ||= rewrites(seg);
-      readable ||= seg.includes('<<<') || FEED_PRINTERS.has(cmdName(seg.trim().match(GIT_TOKEN)?.[0] ?? ''));
+  // a rewrite between a text the guard can read (an echo, a printf, a here-string, a heredoc) and the shell it is piped into: what
+  // is judged is then not what the shell gets. One pass: what the pipe chain so far did is carried forward and reset where the
+  // chain ends (a ; & or line end outside any { } or ( ) group). A rewrite of a file or another command's output
+  // (sed -e s/a/b/ f | bash) is as before
+  const depths = groupDepths(raw);
+  let rewritten = false, readable = false;
+  for (let j = 0; j < segments.length; j++) {
+    if (j > 0) {
+      const at = segments[j - 1].index + segments[j - 1][0].length;
+      const sep = raw.slice(at, segments[j].index).trim();
+      if (!/^\|&?$/.test(sep) && Math.max(depths[at], depths[segments[j].index]) === 0) { rewritten = false; readable = false; }
     }
-    if (rewritten && readable) return null;
+    if (fed.runs[j] && rewritten && readable) return null;
+    const kind = stageKind(segments[j][0]);
+    rewritten ||= kind.rewrite;
+    readable ||= kind.readable;
   }
-  const substitutions = [...raw.matchAll(/<\(/g)];
+  // a name given a value anywhere but at the start of a statement (a then or do body, a group, eval "c=...", the := form, declare -n)
+  // may hold anything: each plain assignment at a statement's start is counted, and a name with another one is unknown
+  const assignedAt = new Map(), leadingAt = new Map(), unknownNames = new Set();
+  for (const m of raw.matchAll(/(?<![\w$.-])([A-Za-z_]\w*)\+?=(?!=)|\$\{([A-Za-z_]\w*):?=/g)) { const n = m[1] ?? m[2]; assignedAt.set(n, (assignedAt.get(n) ?? 0) + 1); }
+  for (const m of segments) {
+    const w = shellWords(m[0]);
+    let i = 0, nameref = false;
+    while (i < w.length && /^(?:export|local|declare|typeset|readonly|-[\w-]+)$/.test(w[i])) { if (/^-[a-z]*n/.test(w[i])) nameref = true; i++; }
+    // (declare -n c=d makes c stand for d: c is no value)
+    for (; i < w.length; i++) { const a = ASSIGNED.exec(w[i]); if (!a) break; leadingAt.set(a[1], (leadingAt.get(a[1]) ?? 0) + 1); if (nameref) unknownNames.add(a[1]); }
+  }
+  for (const [n, count] of assignedAt) if (count > (leadingAt.get(n) ?? 0)) unknownNames.add(n);
+  // each process substitution, with the segment it is in: one handed to a shell is its input, and one in a stage that feeds a
+  // shell (cat - <(echo x) | bash) changes what the shell gets in a way the guard does not follow
+  const substitutions = [];
+  for (let k = 0, at = 0; ; ) {
+    const i = raw.indexOf('<(', at);
+    if (i < 0) break;
+    while (k + 1 < segments.length && segments[k + 1].index <= i) k++;
+    if (segments.length && (fed.runs[k] || fed(k))) {
+      if (!fed.runs[k]) return null;
+      substitutions.push(i);
+    }
+    at = i + 2;
+  }
   for (const decode of [false, true]) {
     const vars = new Map();
     const ctx = { vars, unknown: false, sub: null };
     ctx.sub = (inner) => substituted(inner, decode, ctx);
     for (const [k, m] of segments.entries()) {
-      noteVariables(m[0], vars, ctx);
+      noteVariables(m[0], vars, ctx, unknownNames);
       if (!fed(k)) continue;
       // printf always decodes its format and %b arguments, which is the decoding reading exactly: the plain one adds only a second
       // full-size copy of a long payload to judge
@@ -3911,16 +3959,12 @@ function fedPayloads(command) {
       if (text === null) return null;
       add(sameLinesOnce(text), m[0]);
     }
-    for (const s of substitutions) {
-      // the command the substitution is given to, and what the substitution holds
-      const start = Math.max(raw.lastIndexOf(';', s.index), raw.lastIndexOf('&', s.index), raw.lastIndexOf('|', s.index), raw.lastIndexOf('\n', s.index)) + 1;
-      const prefix = raw.slice(start, s.index);
-      if (!segmentRunsShell(`${prefix} <(x)`)) continue;
-      let depth = 1, j = s.index + 2;
-      for (; j < raw.length && j < s.index + 4000; j++) { if (raw[j] === '(') depth++; else if (raw[j] === ')' && !--depth) break; }
+    for (const at of substitutions) {
+      let depth = 1, j = at + 2;
+      for (; j < raw.length && j < at + 4000; j++) { if (raw[j] === '(') depth++; else if (raw[j] === ')' && !--depth) break; }
       if (depth) return null;
       ctx.unknown = false;
-      const text = substituted(raw.slice(s.index + 2, j), decode, ctx);
+      const text = substituted(raw.slice(at + 2, j), decode, ctx);
       if (text === null) return null;
       add(text, '');
     }
