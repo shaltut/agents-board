@@ -2709,16 +2709,24 @@ function pipeOwnPath(name, rest) {
       positional.push(w);
       continue;
     }
-    const colon = w.indexOf(':'), option = colon < 0 ? w : w.slice(0, colon), value = colon < 0 ? words[i + 1]?.text ?? '' : w.slice(colon + 1);
+    const colon = w.indexOf(':'), option = colon < 0 ? w : w.slice(0, colon);
+    // #5249: -Name: value (the colon last in the word) binds the next word as its value, as -Name value does; no next word
+    // leaves the stage unknown
+    const spaced = colon >= 0 && colon === w.length - 1;
+    if (spaced && i + 1 >= words.length) return false;
+    const value = colon < 0 || spaced ? words[i + 1]?.text ?? '' : w.slice(colon + 1);
     if (kind !== 'one' && /^-destination$/i.test(option)) {
       dest = value;
       dests++;
     } else if (PIPE_PATH_OPTION.test(option)) {
       path = value;
       paths++;
-    } else if (PIPE_SWITCH.test(option)) continue;
+    } else if (PIPE_SWITCH.test(option)) {
+      if (spaced) i++; // -Force: 1 binds the 1 as the switch's value, as a parameter's value
+      continue;
+    }
     else if (!PIPE_VALUE_OPTION.test(option)) return false;
-    if (colon < 0) i++;
+    if (colon < 0 || spaced) i++;
   }
   // a path or destination given twice, or by name and by position, is not read: refused
   if (paths > 1 || dests > 1 || (kind === 'one' && path !== undefined && positional.length > 0 && !words.some((x) => /^-value$/i.test(x.text)))) return false;
