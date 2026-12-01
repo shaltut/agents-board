@@ -928,149 +928,56 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   return null;
 }
 const GIT = new Set(['git']);
-// A command start whose program path is built from git's exec path is refused for every role (the helpers and the plumbing live there,
-// and a listing, a glob, a join or a variable can spell any of them). Every command start is judged, not the segment's first word:
-// after ; & | and a newline, after then, do, else, elif, if, while, until, !, time, { and ( , inside $( ), backticks and ( ), after a
-// PowerShell . and & (the call operators: a group after them is the program), past leading assignments and launchers. A command
-// start that is not a plain literal word (a variable or substitution, a glob, a join, a path starting with . or ..) is a hit in a
-// command that runs git --exec-path (in any case, with any global options); a glob whose last path part starts with git-, or that
-// sits in git-core or libexec/git, is a hit in any command. A program name read in full that is not plumbing (ls, echo, man, cd), a
-// test ([ -x ... ]), an expression ((git --exec-path) -replace ...) and text that only names the exec path and a helper are no hit.
-// One pass over the characters, one stack of open substitutions: linear
-const EXEC_PATH_RUN = /(?<![\w.-])git(?:\.exe)?(?![\w.-])[^;&|\n]*?--exec-path(?![\w=-])/i;
-const EXEC_DYNAMIC = /[$`*?\[(]|^\.{1,2}[\\/]|^~|\+/;
-const EXEC_KEYWORDS = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', '{', 'coproc']);
-const EXEC_MAX_DEPTH = 64;
-function execPathProgram(command) {
-  const tainted = command.includes('--exec-path') && EXEC_PATH_RUN.test(command);
-  if (!tainted && !(/[*?\[]/.test(command) && /git-|git-core|libexec/i.test(command))) return null;
-  const text = command, n = text.length;
-  let i = 0, hit = null;
-  const isHit = (w) => {
-    if (w === '[' || w === '[[') return false;
-    const plain = w.replace(/["']/g, '');
-    if (/[*?\[]/.test(plain) && (/(?:^|[\\/])git-[^\\/]*$/i.test(plain) || /git-core|libexec[\\/]git/i.test(plain))) return true;
-    return tainted && EXEC_DYNAMIC.test(w);
-  };
-  // reads the commands up to the closer (a ) of a $( ) or ( ), a backtick) or the end; every command start is judged
-  const run = (closer, depth) => {
-    if (depth > EXEC_MAX_DEPTH) throw new Refusal('commands nested deeper than the guard reads (64) in a command that runs git --exec-path: split the command');
-    let start = true, called = false, launched = false;
-    while (i < n && hit === null) {
-      const c = text[i];
-      if (c === closer) {
-        i++;
-        return;
-      }
-      if (c === ' ' || c === '\t' || c === '\r') {
-        i++;
-        continue;
-      }
-      if (c === '\n' || c === ';' || c === '|') {
-        start = true; called = false; launched = false;
-        i++;
-        continue;
-      }
-      if (c === '&') {
-        const double = text[i + 1] === '&';
-        i += double ? 2 : 1;
-        start = true; launched = false;
-        called = !double;
-        continue;
-      }
-      if (c === '(' || c === '{') {
-        // a group or a block: a program when a call operator stands before it, otherwise an expression or a subshell whose commands are read
-        if (start && called && c === '(') hit = '(';
-        i++;
-        if (c === '(') {
-          run(')', depth + 1);
-          start = false; called = false;
-        } else start = true;
-        continue;
-      }
-      if (c === ')' || c === '}') {
-        i++;
-        start = false;
-        continue;
-      }
-      // a word: quoted pieces, escapes and substitutions glued together
-      let word = '';
-      while (i < n) {
-        const d = text[i];
-        if (d === ' ' || d === '\t' || d === '\r' || d === '\n' || d === ';' || d === '&' || d === '|' || d === closer || d === ')') break;
-        if (d === '(' && (word.endsWith('$') || word.endsWith('<') || word.endsWith('>'))) {
-          i++;
-          run(')', depth + 1);
-          word += '()';
-          continue;
-        }
-        if (d === '(' || d === '{') break;
-        if (d === '`') {
-          i++;
-          run('`', depth + 1);
-          word += '`';
-          continue;
-        }
-        if (d === '\\') {
-          word += text.slice(i, i + 2);
-          i += 2;
-          continue;
-        }
-        if (d === "'") {
-          const end = text.indexOf("'", i + 1), stop = end < 0 ? n : end + 1;
-          word += text.slice(i, stop);
-          i = stop;
-          continue;
-        }
-        if (d === '"') {
-          word += d;
-          i++;
-          while (i < n && text[i] !== '"') {
-            if (text[i] === '\\') {
-              word += text.slice(i, i + 2);
-              i += 2;
-            } else if (text[i] === '$' && text[i + 1] === '(') {
-              word += '$()';
-              i += 2;
-              run(')', depth + 1);
-            } else if (text[i] === '`') {
-              i++;
-              run('`', depth + 1);
-              word += '`';
-            } else word += text[i++];
-          }
-          if (i < n) word += text[i++];
-          continue;
-        }
-        word += d;
-        i++;
-      }
-      if (word === '') {
-        i++;
-        continue;
-      }
-      if (!start) continue;
-      // a PowerShell assignment ($q = ...), a bash one (p=$(...)), a keyword, a call operator or a launcher: the command is after it
-      if (/^\$[\w:.{}]+$/.test(word) && /^[ \t]*[-+*\/]?=(?!=)/.test(text.slice(i, i + 4))) {
-        start = false;
-        continue;
-      }
-      if (/^[A-Za-z_]\w*\+?=/.test(word) || EXEC_KEYWORDS.has(word)) continue;
-      if (word === '.') {
-        called = true;
-        continue;
-      }
-      if (LAUNCHERS.has(cmdName(word)) && cmdName(word) !== 'find') {
-        launched = true;
-        continue;
-      }
-      if (launched && word.startsWith('-')) continue;
-      if (isHit(word)) hit = word.slice(0, 40);
-      start = false; called = false; launched = false;
+// The exec path (#5251, the lead's ruling): the helpers and the plumbing live in the folder git --exec-path names, and a variable, a
+// listing, a glob, a join or a quote can spell any of them, so a command is not read for where its program starts.
+// (1) git ... --exec-path, in any spelling (any case, git.exe, any global options with or without values, quotes or a backslash in
+//     the word, a backslash-newline inside it), refuses the whole command for every role, unless the whole command is the plain print:
+//     git --exec-path alone, with global options or an output redirect.
+// (2) a word that names a git-core or libexec/git folder (either slash, any case) whose last part holds a variable, a glob, a join or
+//     a plumbing name refuses the command for every role.
+// (3) a path whose last part starts with git- and holds a variable, a backtick or a glob refuses the command (git-r*te-https, git-$n-pack).
+// The accepted cost, named in the PR body: echo, cb log or man text that holds git --exec-path, and ls of a git-core file by a
+// glob or by a plumbing name. Each pass is a regular expression over the text once: linear
+// git ... --exec-path in a command: one pass over each segment, from its first git word to the first --exec-path after it (linear)
+function runsExecPath(plain) {
+  for (const segment of plain.split(/[;&|\n]/)) {
+    if (!segment.toLowerCase().includes('--exec-path')) continue;
+    const git = /(?<![\w.-])git(?:\.exe)?(?![\w.-])/i.exec(segment);
+    if (!git) continue;
+    const lower = segment.toLowerCase();
+    for (let at = lower.indexOf('--exec-path', git.index + git[0].length); at >= 0; at = lower.indexOf('--exec-path', at + 1)) {
+      if (!/[\w=-]/.test(segment[at + 11] ?? ' ')) return true;
     }
-  };
-  run(null, 0);
-  return hit;
+  }
+  return false;
+}
+// the whole command is git, global options (-c and -C take a value) and --exec-path, then at most an output redirect
+function isExecPathPrint(plain) {
+  const words = plain.trim().split(/\s+/);
+  if (!/^git(?:\.exe)?$/i.test(words[0] ?? '')) return false;
+  let i = 1;
+  while (i < words.length && words[i].toLowerCase() !== '--exec-path') {
+    if (!/^-/.test(words[i])) return false;
+    i += words[i] === '-c' || words[i] === '-C' ? 2 : 1;
+  }
+  if (i >= words.length) return false;
+  const rest = words.slice(i + 1);
+  return rest.length === 0 || (rest.length === 1 && /^[12]?>>?\S+$|^2>&1$/.test(rest[0])) || (rest.length === 2 && /^[12]?>>?$/.test(rest[0]));
+}
+const PLUMBING_NAME = /git-(?:remote-|receive-pack|http-push|send-pack|daemon|svn|lfs)|remote-(?:https?|ftps?|ext|fd)|(?:receive|send)-pack|http-push/i;
+function execPathProgram(command) {
+  // the text as the shell reads its words: quotes, backslashes and a backslash-newline taken out
+  const plain = command.replace(/\\\r?\n/g, '').replace(/["'\\]/g, '');
+  if (plain.includes('--exec-path') && runsExecPath(plain) && !isExecPathPrint(plain)) return 'git --exec-path';
+  // one test per word, each over that word alone: linear
+  const core = /git-core|libexec[\\/]git/i.test(plain);
+  for (const word of plain.split(/[\s;&|()]+/)) {
+    if (word.length < 5) continue;
+    const last = word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1);
+    if (core && /git-core|libexec[\\/]git/i.test(word) && (/[$`*?\[+]/.test(last) || PLUMBING_NAME.test(last))) return word.slice(0, 60);
+    if (/^git-/i.test(last) && /[$`*?\[]/.test(last)) return word.slice(0, 60);
+  }
+  return null;
 }
 const GIT_PROGRAMS = new Set(['git-http-push', 'git-send-pack', 'git-receive-pack', 'git-daemon', 'git-svn', 'git-lfs', 'git-remote-*']);
 // the index of git's subcommand: past git's own options (git -C <path> -c k=v push)
@@ -5908,8 +5815,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (git) return git;
   // #5251: the same programs run by their own name or path (git-remote-https, /usr/lib/git-core/git-receive-pack, git-http-push.exe),
   // where a command starts
-  // A command start whose program path is built from git's exec path (execPathProgram): a call operator, a substitution, a variable, a
-  // listing or glob, a join, or a cd into it and a relative name
+  // git's exec path asked for or named in a way the program scan cannot follow (execPathProgram)
   const built = execPathProgram(command);
   if (built) return `a program whose path is built from git's exec path (${built}) can be any helper or plumbing there and pushes past the role rules: run the program by its own name, ${PUSH_WHY}`;
   const programs = scanCommands(unbrace(command), GIT_PROGRAMS, (w, i) => {

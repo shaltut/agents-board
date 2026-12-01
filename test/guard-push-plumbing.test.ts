@@ -41,17 +41,23 @@ test('#5251: remote helpers and push-side plumbing are refused for every role', 
     '$p = git --exec-path; . ((git --exec-path) + \'/git-rem\' + \'ote-https\') origin u', '$p = git --exec-path; & ($p + \'/git-receive-pack\') .',
     'printf x | /mingw64/libexec/git-core/git-r*te-ht*s.exe origin u', '& "$env:ProgramFiles\\Git\\mingw64\\libexec\\git-core\\git-r*te-ht*s.exe" origin u', '/usr/lib/git-core/git-rec*-pack .', '/usr/lib/git-core/* .', 'git-r*te-https origin u',
     'git svn dcommit', 'git svn dcommit --dry-run', 'git -C x svn dcommit', 'git-svn dcommit', 'git SVN dcommit',
+    // round five (lead ruling): git --exec-path in any spelling refuses the whole command unless it is the plain print; a word naming a
+    // git-core or libexec/git folder whose last part holds a variable, a glob, a join or a plumbing name refuses the command; the accepted cost
+    'echo "use git --exec-path to find git-remote-https"', 'cb log 1 "see git --exec-path (git-remote-https)"', 'git --exec-path; man git-remote-https', 'echo $(git --exec-path)', 'ls $(git --exec-path)', 'Get-ChildItem (git --exec-path)',
+    '[ -x "$(git --exec-path)/git-remote-https" ] && echo yes', '(git --exec-path) -replace "a", "b"', 'p=$(git --exec-path); echo "$p"', 'p=$(git --exec-path); cd "$p"; ls', 'ls /usr/lib/git-core/*.sh', 'ls /usr/lib/git-core/git-r*',
+    'p=$(git --exec-path); ls "$p"/git-r*', 'ls /usr/lib/git-core/git-remote-https', 'p=$(git --exec-path); case x in x) "$p"/git-r*ive-pack .;; esac', 'x=`echo \\`git --exec-path\\``; "$x"/git-r*te-https y',
+    '$h = (git --exec-path) + "/git-remote-https"; $r = . $h', "p=$(git --exec-pa'th'); \"$p\"/git-r*te-https x", 'p=$(git --exec-\\\npath); "$p"/git-x', 'p=$(g"i"t --exec-path); "$p"/git-x', 'n=receive; /usr/lib/git-core/git-$n-pack .',
+    'g=/usr/lib/git-core; "$g/git-$n-pack" .', 'C:\\Git\\mingw64\\libexec\\git-core\\git-r*te-https.exe origin u', '"C:/Program Files/Git/mingw64/libexec/git-core/git-$n.exe" x', 'ls /usr/lib/GIT-CORE/git-r*', 'git-r*te-https origin u',
     'sudo git receive-pack .', 'env A=1 git remote-https origin u', 'x=$(git receive-pack .)', 'cd y && git svn dcommit', "bash -c 'git receive-pack .'", 'timeout 5 git-http-push origin x',
   ];
   const allowed = [
     'git fetch origin', 'git clone https://x/y.git', 'git ls-remote origin', 'git upload-pack .', 'git-upload-pack .',
-    'git svn fetch', 'git svn rebase', 'git svn clone x', 'git svn log', 'git svn info', 'git svn log --grep branch', 'git svn fetch --branches tag', 'git svn log tag', 'git --exec-path', 'echo "use git --exec-path to find git-remote-https"', 'cb log 1 "see git --exec-path (git-remote-https) and git-receive-pack"', 'git --exec-path; man git-remote-https',
-    'man git-receive-pack', 'echo $(git --exec-path)', '[ -x "$(git --exec-path)/git-remote-https" ] && echo yes', '(git --exec-path) -replace "a", "b"', 'ls /usr/lib/git-core/*.sh', 'ls /usr/lib/git-core/git-r*', 'p=$(git --exec-path); ls "$p"/git-r*',
-    'p=$(git --exec-path); echo "$p"', 'p=$(git --exec-path); cd "$p"; ls', 'GIT --exec-path', 'git -c x=y --exec-path', 'ls $(git --exec-path)', 'Get-ChildItem (git --exec-path)', 'git remote -v', 'git remote add origin u', 'git remote show origin', 'git push origin feat/x',
-    'ls /usr/lib/git-core', 'ls /usr/lib/git-core/git-remote-https', 'echo git-http-push', 'grep -rn git-http-push docs', 'cat notes-git-receive-pack.md', 'cb log 1 "git receive-pack is refused"',
+    'git svn fetch', 'git svn rebase', 'git svn clone x', 'git svn log', 'git svn info', 'git svn log --grep branch', 'git svn fetch --branches tag', 'git svn log tag', 'git --exec-path', 'GIT --exec-path', 'git -c x=y --exec-path', 'git -C . --exec-path', 'git --no-pager --exec-path', 'git --exec-path > /tmp/p', 'git --exec-path 2>&1',
+    'man git-receive-pack', 'git remote -v', 'git remote add origin u', 'git remote show origin', 'git push origin feat/x',
+    'ls /usr/lib/git-core', 'ls /usr/lib/git-core/', 'echo git-http-push', 'grep -rn git-http-push docs', 'cat notes-git-receive-pack.md', 'cb log 1 "git receive-pack is refused"',
     'git commit -m "git svn dcommit is refused"', 'git status', 'git log --oneline',
   ];
-  eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow && !(READ_ONLY_ROLES.includes(role) && /^git (?:push|commit)|^\[ -x|^\(git --exec-path\)/.test(c))).map((c) => `must allow: ${c}`)]);
+  eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow && !(READ_ONLY_ROLES.includes(role) && /^git (?:push|commit)|--exec-path (?:2>&1|> )/.test(c))).map((c) => `must allow: ${c}`)]);
 });
 
 test('#5251: lfs push uploads objects only: allowed for the roles that may push, refused for the read-only ones', () => {
@@ -69,6 +75,10 @@ test('#5251: long runs of plumbing words are judged in linear time', () => {
     ['svn words', (k) => 'git svn fetch; '.repeat(10000 * k)], ['lfs words', (k) => 'git lfs pull; '.repeat(10000 * k)], ['long path word', (k) => '/' + 'a/'.repeat(50000 * k) + 'git-http-push x'],
     ['prefix names', (k) => 'git-remote- '.repeat(20000 * k)],
     // the exec-path reader: many segments, long assignment values, many launchers
+    // round five: many git words before --exec-path, many options, many git-core words, long paths, git- words with globs
+    ['git words then --exec-path', (k) => 'git '.repeat(40000 * k) + '--exec-path'], ['options then --exec-path', (k) => 'git ' + '-c a=b '.repeat(20000 * k) + '--exec-path'], ['--exec-path words', (k) => 'git ' + '--exec-path '.repeat(30000 * k)],
+    ['git-core words', (k) => 'ls ' + '/usr/lib/git-core/x '.repeat(15000 * k)], ['long git-core path', (k) => 'ls /usr/lib/git-core/' + 'a'.repeat(200000 * k)], ['git- globs', (k) => 'echo ' + 'git-a* '.repeat(30000 * k)],
+    ['print with options', (k) => 'git ' + '-c a=b -C x '.repeat(10000 * k) + '--exec-path'],
     ['exec-path segments', (k) => 'git --exec-path; ls; '.repeat(8000 * k)], ['assignments', (k) => 'git --exec-path; ' + 'p=$(git --exec-path) '.repeat(10000 * k) + 'ls'], ['launchers', (k) => 'git --exec-path; ' + 'env sudo nice '.repeat(10000 * k) + 'ls'],
     ['open substitutions', (k) => 'git --exec-path; p=' + '$('.repeat(20000 * k)],
     // round four: keyword-heavy, substitution-heavy, group-heavy and glob input
