@@ -2234,9 +2234,27 @@ test('#5106: cd - and popd return to the previous folder, home or not', () => {
     ['cd ~; cd $PWD; echo x > .gemini/settings.json'], ['cd ~; cd .; echo x > .gemini/settings.json'], ['cd ~; case x in x) cd /tmp;; esac; echo x > .gemini/settings.json'], ['Push-Location C:/tmp; Pop-Location; Set-Content .gemini/settings.json x', 'C:/Users/u'],
   ];
   const allowed: [string, string?][] = [
-    ['cd /tmp && cd - && echo x > .gemini/styleguide.md'], ['cd ~ && cd /tmp && echo x > .gemini/styleguide.md'],
+    ['cd /tmp && cd - && echo x > .gemini/styleguide.md'],
     ['cd /tmp; ls | wc -l; echo x > .gemini/styleguide.md'],
   ];
   assert.deepEqual(refused.filter((r) => run(...r).allow).map((r) => `must refuse: ${r}`), []);
   assert.deepEqual(allowed.filter((r) => !run(...r).allow).map((r) => `must allow: ${r}`), []);
+});
+
+// #5106 round four: once at home, the folder leaves it only through cd X && ..., and only for that chain; any other cd away
+// (a pipe or job the old lookback could not see, a body, a guard, a failing cd) leaves it unknown, and unknown is home
+test('#5106: the folder leaves home only through cd X && ..., any other cd away is unknown (judged as home)', () => {
+  const W = 'echo x > .gemini/settings.json';
+  const run = (command: string, shell?: string) => evaluate({ tool: 'shell', command, role: 'builder', shell, cwd: '/home/u' });
+  const refused = [
+    `echo x |${'\n'.repeat(9)}cd /tmp\n${W}`, `echo x | # c\ncd /tmp\n${W}`, `echo x | \\\ncd /tmp\n${W}`, `{\ncd /tmp\n} | cat\n${W}`, `{\ncd /tmp\n} &\nwait\n${W}`,
+    `if true; then\ncd /tmp\nfi | cat\n${W}`, `while true; do\ncd /tmp\nbreak\ndone | cat\n${W}`,
+    `cd ~; cd /nonexistent; ${W}`, `cd ~; false && cd /tmp; ${W}`, `cd ~; true || cd /tmp; ${W}`, `cd ~; CD /tmp; ${W}`, `cd ~; cd /x; ${W}`, `cd ~\ncd /x\n${W}`,
+    `cd ~ && cd /x && echo y; ${W}`, `cd ~ && { cd /x; }; ${W}`, `cd ~; cd /x && true; ${W}`, `Set-Location ~; Set-Location /x; Set-Content .gemini/settings.json x`,
+  ];
+  for (const command of refused) for (const shell of [undefined, 'bash', 'powershell']) {
+    assert.equal(run(command, shell).allow, false, `must refuse: ${JSON.stringify(command)} (${shell})`);
+  }
+  const allowed = [`cd /tmp && ${W}`, `cd /tmp; ${W.replace('.gemini', 'docs')}`, `cd ~ && cd /x && echo y; echo z`, `cd /x && cd ~ && echo ok`];
+  for (const command of allowed) assert.equal(run(command).allow, true, `must allow: ${JSON.stringify(command)}`);
 });

@@ -4329,34 +4329,52 @@ function homeRead(raw, cwd) {
     if (quote) lost = true;
     return depth;
   };
-  const spelled = stripMessages(raw).replace(HOME_QUOTES, '').replace(SEGMENTS, (seg, at, whole) => {
+  // once at home, the folder leaves it only through cd X && ..., and only for that && chain: a cd away joined any other way
+  // (; or a newline, a group, a pipe, a background job, a loop or if body, after && or ||) leaves it unknown, and unknown
+  // counts as home. chain: the folder is not home because of a cd X && just read
+  let chain = false, last = 0;
+  const spelled = stripMessages(raw).replace(HOME_QUOTES, '').replace(SEGMENTS, (whole0, at, whole) => {
     const level = open(whole, at);
+    const gap = whole.slice(last, at);
+    last = at + whole0.length;
+    if (chain && !/^\s*&&\s*$/.test(gap)) { home = null; chain = false; } // the chain ended: where the shell stands is no longer known
+    // a keyword in front of a command (then, do, else, if, while ...) puts it in a body that may not run
+    const kw = /^\s*(?:(?:then|do|else|elif|if|while|until|time|!)\s+)+/i.exec(whole0);
+    const seg = kw ? whole0.slice(kw[0].length) : whole0;
     const homeward = CD_HOME.test(seg);
     const moves = homeward || CD.test(seg) || HOME_BACK.test(seg);
-    const sub = level > 0 || ticks || lost || /^\s*[`(]/.test(seg) || /(?<!\|)\|&?\s*$/.test(whole.slice(Math.max(0, at - 8), at))
-      || /^\s*(?:\|(?!\|)|&(?!&))/.test(whole.slice(at + seg.length, at + seg.length + 3));
+    const guarded = /&&|\|\|/.test(gap);
+    const sub = !!kw || guarded || level > 0 || ticks || lost || /^\s*[`(]/.test(seg) || /\|/.test(gap.replace(/\|\|/g, ''))
+      || /^\s*(?:\|(?!\|)|&(?!&))/.test(whole.slice(last, last + 3));
     if (HOME_STACK.test(seg)) { // pushd, popd, dirs, OLDPWD: not followed
       home = null;
       before = null;
-      return seg.replace(HOME_RELATIVE, '~/');
+      chain = false;
+      return whole0.replace(HOME_RELATIVE, '~/');
     }
     if (moves) {
       const back = HOME_BACK.test(seg);
       // a cd to a relative .gemini or .agents from the home folder goes to the home's
-      const into = isHome() && !homeward ? seg.replace(HOME_RELATIVE, '~/') : seg;
+      const into = isHome() && !homeward ? whole0.replace(HOME_RELATIVE, '~/') : whole0;
+      const named = !(back || CD_UNNAMED.test(seg));
       if (sub) {
-        // a subshell's move is the subshell's: the outside is left as it was, and unknown where the move could hide home
-        const now = homeward ? true : back || CD_UNNAMED.test(seg) ? null : false;
+        // a conditional or subshell move is not certain: the outside is left as it was, and unknown where the move could hide home
+        const now = homeward ? true : named ? false : back && home === false && before === false ? false : null;
         home = now === false ? (isHome() ? null : false) : now;
       } else if (back) {
         [home, before] = [before, home];
+      } else if (homeward) {
+        before = home;
+        home = true;
       } else {
         before = home;
-        home = homeward ? true : CD_UNNAMED.test(seg) ? null : false;
+        if (!isHome()) home = false;
+        else if (named && /^\s*&&/.test(whole.slice(last, last + 4))) { home = false; chain = true; } // cd X && W: W is in X
+        else home = null;
       }
       return into;
     }
-    return isHome() ? seg.replace(HOME_RELATIVE, '~/') : seg;
+    return isHome() ? whole0.replace(HOME_RELATIVE, '~/') : whole0;
   });
   return spelled === raw ? null : fenceRead(spelled, cwd);
 }
