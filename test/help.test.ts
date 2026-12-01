@@ -26,6 +26,21 @@ test('#5212: squad and supervisor help name the machine-wide Mac cap of twelve',
   assert.match(help('supervise'), /12 on the Mac[^.]*all projects/);
 });
 
+test('#660: squad capacity help explains planned starts, inspection and result exit status', () => {
+  const text = help('squad');
+  assert.match(text, /live sessions plus planned starts/);
+  assert.match(text, /herdr --machine macbook agent list/);
+  assert.match(text, /capacity refusals[^.]*--json[^.]*exit 0/i);
+});
+
+test('#660: supervisor capacity help explains inspection, automatic retry and quiet repeated status', () => {
+  const text = help('supervise');
+  assert.match(text, /herdr --machine macbook agent list/);
+  assert.match(text, /later ticks[^.]*slot is free/);
+  assert.match(text, /once per project[^.]*clears or changes/);
+  assert.match(text, /--dry-run always shows it/);
+});
+
 test('every command in the cb.ts switch has a help entry and appears in cb help', () => {
   const src = readFileSync('cli/cb.ts', 'utf8');
   const cases = [...src.matchAll(/^\s*case '([a-z-]+)':/gm)].map((m) => m[1]);

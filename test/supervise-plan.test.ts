@@ -54,6 +54,9 @@ test('#5212: the Mac cap counts other projects and names the limit when full', (
   const full = tick(st, { macLive: 12 });
   assert.equal(full.start.length, 0);
   assert.match(full.capacity ?? '', /Mac.*cap.*12.*all projects/);
+  assert.match(full.capacity ?? '', /^sv: Mac/);
+  assert.match(full.capacity ?? '', /live sessions plus planned starts/);
+  assert.match(full.capacity ?? '', /herdr --machine macbook agent list/);
   assert.equal(tick(st, { macLive: 0, startsLeft: 0 }).capacity, undefined);
 });
 
