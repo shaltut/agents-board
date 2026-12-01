@@ -7,7 +7,10 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { bridgeFiles, seatKey, seatLockHolder } from '../cli/bridge.ts';
+import { relayLoads } from '../cli/relay-reload.ts';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until(check: () => boolean | Promise<boolean>, ms = 20_000) {
@@ -72,5 +75,27 @@ test('#5266: broken candidate keeps the old relay delivering, tells the board on
     rmSync(bridgeFiles(key).info, { force: true });
     assert.ok(resolve(dir).startsWith(resolve(process.cwd()) + '\\') || resolve(dir).startsWith(resolve(process.cwd()) + '/'));
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#5266: a load check that ignores graceful termination is forcibly rejected at its deadline', async (t) => {
+  // Windows terminates on SIGTERM too; pin the stronger cross-platform contract without launching or killing a PID.
+  t.mock.method(cp, 'execFile', (_file, _args, options, done) => {
+    queueMicrotask(() => {
+      if (options.killSignal === 'SIGKILL') done(Object.assign(new Error('synthetic deadline'), { killed: true }), '', '');
+    });
+    return {};
+  });
+  syncBuiltinESMExports();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      relayLoads('synthetic-candidate.ts'),
+      new Promise<string>((r) => { timer = setTimeout(r, 100, 'still waiting for graceful termination'); }),
+    ]);
+    assert.equal(result, false, 'a non-answering candidate is rejected without waiting for its signal handler');
+  } finally {
+    clearTimeout(timer);
+    t.mock.restoreAll(); syncBuiltinESMExports();
   }
 });
