@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { API, REFUSED, boardAt, freshDb, inRun } from './cb-run.ts';
-import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, wordsText, literals, faultsOn, CAP_BYTES } from '../kit/fault-line.mjs';
+import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, wordsText, parseWords, literals, faultsOn, CAP_BYTES } from '../kit/fault-line.mjs';
 import { argvShape, kindOf } from '../cli/fault-hook.ts';
 
 const clients: any[] = [];
@@ -241,7 +241,7 @@ test('the vocabulary holds only words still in the source, and no client or pers
   const hashes = new Set(['a2ba597eed6f656e', 'a9a6d86ec5b16639', '5ea83b530ba80969', '6862ed95c7c0bd3d', 'a8a34b63086e2165',
     '046b3f95f318bb19', '2b54971bb79ed11e', '9eeb1a7fdbdb4f72', '654b0ca8f8f44ffb',
     '21297e6e966afbd0', '94e75f5d3b1e2ded', '7314222aaec22193', 'ae9777a110ef32e6', '96a26fc3089e1e70']);
-  for (const w of JSON.parse(file)) assert.ok(!hashes.has(createHash('sha256').update(w).digest('hex').slice(0, 16)), 'a denied name is in kit/fault-words.json');
+  for (const w of parseWords(file)) assert.ok(!hashes.has(createHash('sha256').update(w).digest('hex').slice(0, 16)), 'a denied name is in kit/fault-words.json');
   assert.deepEqual(literals("a('one two'); // it's a comment\nb(`x ${c('three')} four`)"), ['one two', 'x ', 'three', ' four']);
 });
 
@@ -330,11 +330,41 @@ test('#5260: kit/fault-words.json merges without a conflict when two branches ad
       const merged = git('merge', '-q', '--no-edit', 'a');
       assert.equal(merged.status, expected, `${withUnion ? 'union' : 'control'}: ${merged.stdout}${merged.stderr}`);
       if (withUnion) {
-        const words = JSON.parse(readFileSync(join(dir, 'kit-words.json'), 'utf8')) as string[];
+        const words = parseWords(readFileSync(join(dir, 'kit-words.json'), 'utf8'));
         for (const w of ['charlie', 'golf', 'cobra', 'juliet', 'alpha', 'kilo']) assert.ok(words.includes(w), w);
       }
     }
+    // the ends (review): both branches append after the last word, and one removes the last word while the other adds before it.
+    // Union may leave no comma or a doubled one there, so the reader takes the quoted words and never parses one document
+    const ends = [
+      [(w: string[]) => [...w, 'zzone'], (w: string[]) => [...w, 'zztwo'], ['zzone', 'zztwo', 'alpha']],
+      [(w: string[]) => w.filter((x) => x !== 'kilo'), (w: string[]) => [...w.filter((x) => x !== 'kilo'), 'juliet', 'kilo'].sort(), ['juliet', 'hotel', 'alpha']],
+    ] as const;
+    for (const [one, two, want] of ends) {
+      rmSync(join(dir, '.git'), { recursive: true, force: true });
+      git('init', '-q', '-b', 'main');
+      writeFileSync(join(dir, '.gitattributes'), attrs);
+      const base = ['alpha', 'bravo', 'delta', 'echo', 'foxtrot', 'hotel', 'india', 'kilo'];
+      write(wordsText(base));
+      git('add', '-A'); git('commit', '-qm', 'base');
+      git('checkout', '-q', '-b', 'a'); write(wordsText(one(base))); git('commit', '-qam', 'a');
+      git('checkout', '-q', 'main'); git('checkout', '-q', '-b', 'b'); write(wordsText(two(base))); git('commit', '-qam', 'b');
+      const merged = git('merge', '-q', '--no-edit', 'a');
+      if (merged.status === 0) {
+        const text = readFileSync(join(dir, 'kit-words.json'), 'utf8');
+        const words = parseWords(text);
+        for (const w of want) assert.ok(words.includes(w), `${w} after the merge of ${JSON.stringify(text.slice(-60))}`);
+        // and the drift reader sees the same words however the commas stand
+        assert.deepEqual(new Set(words), new Set(parseWords(text.replace(/,/g, ' '))));
+      }
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+  assert.deepEqual(parseWords('[
+"ab",
+"cd"
+"ef",,
+"gh"
+]'), ['ab', 'cd', 'ef', 'gh']); // a missing, a doubled comma
   // the file in the repository is named, and a stale word still fails the drift check
   assert.match(readFileSync('.gitattributes', 'utf8'), /^kit\/fault-words\.json merge=union$/m);
 });

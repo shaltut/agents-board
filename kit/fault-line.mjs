@@ -37,9 +37,13 @@ export function faultsOn(env = process.env) {
   return !env.NODE_TEST_CONTEXT && !/\/claude_board_test\w*(?:\?|$)/.test(env.CB_DATABASE_URL ?? '');
 }
 
+// #5260: the words are read as the quoted strings of the text, one word each, not as one JSON document. The file merges by
+// union (.gitattributes), which can leave a missing or doubled comma where two branches both edit the end; a strict parse
+// would then throw and the mask would lose its vocabulary. Lines of quoted words are all this needs.
+export const parseWords = (text) => Array.from(String(text).matchAll(/"([A-Za-z]{2,})"/g), (m) => m[1]);
 let WORDS = null;
 function words() {
-  if (!WORDS) WORDS = new Set(JSON.parse(readFileSync(join(ROOT, 'kit', 'fault-words.json'), 'utf8')));
+  if (!WORDS) WORDS = new Set(parseWords(readFileSync(join(ROOT, 'kit', 'fault-words.json'), 'utf8')));
   return WORDS;
 }
 
@@ -272,7 +276,7 @@ export const wordsText = (list) => '[\n' + list.map((w) => JSON.stringify(w)).jo
 export function wordsDrift(root = ROOT) {
   const now = new Set(buildWords(root));
   let file = [];
-  try { file = JSON.parse(readFileSync(join(root, 'kit', 'fault-words.json'), 'utf8')); } catch {}
+  try { file = parseWords(readFileSync(join(root, 'kit', 'fault-words.json'), 'utf8')); } catch {}
   const have = new Set(file);
   return { missing: [...now].filter((w) => !have.has(w)), extra: file.filter((w) => !now.has(w)) };
 }
