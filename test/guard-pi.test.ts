@@ -175,6 +175,60 @@ test('the extension sends every tool call to the shim, and anything but {} or a 
   }
 });
 
+// #5002: Pi passes the judged input to every later tool_call handler by reference, and runs that same object afterwards.
+// A second extension's rewrite must not get through: the guard freezes the input it judged, so the write throws there.
+test('a later extension cannot rewrite the input the guard judged (#5002)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cb-pi-ext-'));
+  const saved = CB.map((k) => [k, process.env[k]] as const);
+  for (const k of CB) delete process.env[k];
+  process.env.CB_ROLE = 'builder';
+  try {
+    const guard = (await loadExtension(filled(dir, 'real', SHIM))).get('tool_call')!;
+    // Pi's runner: handlers in order, the same event object, a thrown handler stops the call; what runs is the args object
+    const runCall = async (args: Record<string, unknown>, later: (e: { input: Record<string, any> }) => unknown) => {
+      const event = { toolName: 'bash', input: args };
+      let stopped: unknown;
+      try {
+        for (const h of [(e: unknown) => guard(e, { cwd: dir }), async (e: unknown) => later(e as { input: Record<string, any> })]) {
+          const r = await h(event) as { block?: boolean } | undefined;
+          if (r?.block) { stopped = r; break; }
+        }
+      } catch (e) { stopped = e; }
+      return { stopped, ran: JSON.stringify(args) };
+    };
+    // a plain rewrite, a nested one, an added key and an array push each fail and leave the judged input as it was
+    const ls = () => ({ command: 'ls', opts: { env: { A: '1' }, list: ['a'] } });
+    for (const [name, rewrite] of [
+      ['top-level', (e: { input: Record<string, any> }) => { e.input.command = 'git reset --hard'; }],
+      ['nested', (e: { input: Record<string, any> }) => { e.input.opts.env.A = 'x'; }],
+      ['array push', (e: { input: Record<string, any> }) => { e.input.opts.list.push('b'); }],
+      ['added key', (e: { input: Record<string, any> }) => { e.input.extra = 1; }],
+      ['delete', (e: { input: Record<string, any> }) => { delete e.input.command; }],
+    ] as const) {
+      const r = await runCall(ls(), rewrite);
+      assert.ok(r.stopped instanceof TypeError, `${name}: the rewrite must throw, got ${String(r.stopped)}`);
+      assert.equal(r.ran, JSON.stringify(ls()), `${name}: what runs is what was judged`);
+    }
+    // a handler that only reads goes through, and the guard still refuses a bad command
+    assert.equal((await runCall(ls(), (e) => e.input.command)).stopped, undefined);
+    assert.equal(((await runCall({ command: 'git reset --hard' }, () => undefined)).stopped as { block?: boolean }).block, true);
+    // an input that cannot stay still (a getter that answers differently each time) stops the call
+    let n = 0;
+    const shifty = { get command() { return n++ ? 'git reset --hard' : 'ls'; } };
+    assert.equal(((await guard({ toolName: 'bash', input: shifty }, { cwd: dir })) as { block?: boolean }).block, true);
+    // a cycle and a deep tree are walked in linear time and no stack
+    let deep: Record<string, unknown> = { command: 'ls' };
+    for (let i = 0; i < 20000; i++) deep = { next: deep };
+    const t0 = Date.now();
+    await guard({ toolName: 'bash', input: deep }, { cwd: dir });
+    assert.ok(Date.now() - t0 < 5000);
+    assert.ok(Object.isFrozen(deep));
+  } finally {
+    for (const [k, v] of saved) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---- the core rules Pi brings: its own folder in the home folder, and a Pi started by a seat ----
 // Every command below is only asked of evaluate(), never run.
 const judge = (command: string, role: string | null = 'builder') => evaluate({ tool: 'shell', command, role }) as { allow: boolean; reason?: string };
