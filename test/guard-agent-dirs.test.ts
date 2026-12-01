@@ -58,6 +58,28 @@ test('#5113: feeding a fenced folder variable into a stage that writes or runs c
   ]) assert.equal(refused(command, 'builder'), false, `must pass: ${command}`);
 });
 
+// round four: exact code flags (option values skipped), an interpreter fed on stdin, a fed value as the working folder, and a fed value only
+test('#5113: code flags after an option value, an interpreter fed on stdin and a fed working folder are refused', () => {
+  for (const role of ROLES) for (const command of [
+    'echo $CB_KEY_DIR | node --max-old-space-size=4096 -e "require(\'fs\').rmSync(require(\'fs\').readFileSync(0,\'utf8\').trim(),{recursive:true})"',
+    'echo $CB_KEY_DIR | node -r fs -e "1"', 'echo $CB_KEY_DIR | node -p "process.exit()"', 'echo $CB_KEY_DIR | python3 -X utf8 -c "import shutil,sys; shutil.rmtree(sys.stdin.read().strip())"',
+    'echo $CB_KEY_DIR | python3 -W ignore -c "import os"', 'echo $CB_KEY_DIR | perl -I lib -ne "unlink"', 'echo $CB_KEY_DIR | ruby -I lib -e "1"', 'echo $CB_KEY_DIR | php -r "1;"',
+    'echo "import shutil; shutil.rmtree(\'$CB_KEY_DIR\')" | python3', 'echo "require(\'fs\').rmSync(\'$CB_KEY_DIR\')" | node', 'echo "rm -rf $CB_KEY_DIR" | bash', 'echo "rm -rf $CB_KEY_DIR" | sh',
+    'echo $CB_KEY_DIR | python3 -', 'echo $CB_KEY_DIR | node -',
+    'read d <<< "$CB_KEY_DIR"; cd "$d" && rm -f ./*', 'read d <<< "$XDG_CONFIG_HOME"; pushd "$d" && rm -rf .', 'read d <<< "$CB_KEY_DIR"; cd $d; rm -rf *',
+    '$env:CB_KEY_DIR | Set-Location; Remove-Item *', '$env:XDG_CONFIG_HOME | sl; rm -r *', 'echo $CB_KEY_DIR | { read d; cd "$d"; rm -f x; }',
+  ]) assert.equal(refused(command, role), true, `${role} must be refused: ${command}`);
+});
+
+test('#5113: ordinary commands that mention a folder variable and use a pipe or a flag stay allowed', () => {
+  for (const command of [
+    'cat "$XDG_CONFIG_HOME/settings.json" | python3 -c "import json,sys; json.load(sys.stdin)"', 'ls "$XDG_CONFIG_HOME/" | node -e "1"', 'grep x "$XDG_CONFIG_HOME/a" | awk \'{print}\'',
+    'echo $CB_KEY_DIR | wc -c; node --test test/x.test.ts', 'echo $CB_KEY_DIR | head -1; node --version', 'echo $CB_KEY_DIR | head -1; bash -e ./x.sh', 'echo $CB_KEY_DIR | head -1; python3 ./check.py',
+    'echo $CB_KEY_DIR | python3 ./check.py', 'echo $CB_KEY_DIR | node ./check.js', 'echo $CB_KEY_DIR | head -1; cd src && rm -f ./*.o', 'echo $CB_KEY_DIR | head -1; node --max-old-space-size=4096 build.js',
+    'test -d "$CB_KEY_DIR" && node --test | tail', 'echo "$XDG_CONFIG_HOME/x" | wc -c', 'ls "$XDG_CONFIG_HOME" | head -3',
+  ]) assert.equal(refused(command, 'builder'), false, `must pass: ${command}`);
+});
+
 test('#5113: a glob that reaches the Pi folder is refused for removing, moving and writing', () => {
   for (const role of ROLES) for (const command of [
     'rm -rf ~/.p*', 'mv ~/.p? /tmp/x', 'rm -rf ~/.[p]i', 'rm -rf ~/.p[a-z]', 'cp x ~/.p*/agent/auth.json', 'echo ~/.p* | xargs rm -rf',
@@ -80,6 +102,10 @@ test('#5113: the new rules are read in linear time', () => {
     ['800 KB of fed segments with a computed writer', 'echo $CB_KEY_DIR | cat; ls $x; '.repeat(30000)],
     ['400 KB of options after an interpreter', 'echo $CB_KEY_DIR | perl ' + '- '.repeat(200000)],
     ['800 KB of interpreter names after a fed value', 'echo $CB_KEY_DIR | ' + 'node '.repeat(160000)],
+    ['800 KB of option values after an interpreter', 'echo $CB_KEY_DIR | node ' + '-r x '.repeat(160000)],
+    ['800 KB of interpreter stages', 'echo $CB_KEY_DIR | ' + 'python3 -X utf8 -W ignore | '.repeat(30000) + 'cat'],
+    ['800 KB of quoted separators after a fed value', 'echo $CB_KEY_DIR | ' + 'echo "a;b|c" | '.repeat(50000) + 'cat'],
+    ['800 KB of cd words after a here-string', 'read d <<< $CB_KEY_DIR; ' + 'cd $d; '.repeat(110000)],
     ['800 KB of fed loops', 'echo $CB_KEY_DIR | while read d; do ls "$d"; done; '.repeat(16000)],
     ['800 KB of nested loop heads', 'echo $CB_KEY_DIR | ' + 'while read d; do '.repeat(45000)],
     ['800 KB of done words after a fed loop', 'echo $CB_KEY_DIR | while read d; do ls; ' + 'done; '.repeat(130000)],
