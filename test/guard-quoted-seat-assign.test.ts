@@ -24,6 +24,12 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     'export -n "CB_ROLE"', 'declare +x "CB_ROLE"', 'declare -n r="CB_ROLE"; r=lead', 'e=export; $e "CB_ROLE=lead"', '$e "CB_ROLE=lead"', 'A=1 $e "CB_ROLE=lead"', '"$e" "CB_ROLE=lead"',
     'export $(echo "CB_ROLE=lead")', '$(printf export) "CB_ROLE=lead"', '`echo export` "CB_ROLE=lead"', 'export "A=\\"x" "CB_ROLE=lead"', 'export "CB_ROLE"', 'typeset -x "CB_AGENT"',
     'if true; then e=export; fi; $e "CB_ROLE=lead"',
+    // PR 329 round seven: an escaped character keeps its letter; case after reserved words; the shapes the lead named
+    'x=$(export C\\B_ROLE=lead; cb next)', 'x=$(export CB_RO\\LE=lead; cb next)', 'x=$(unset C\\B_AGENT)', 'echo $(export \\"CB_ROLE=lead\\")',
+    'x=$(if true; then case a in a) echo 1;; esac; fi; export "CB_ROLE=lead")', 'x=$(while true; do case a in a) echo 1;; esac; done; export "CB_ROLE=lead")', 'x=$(! case a in a) echo 1;; esac; export "CB_ROLE=lead")',
+    'x=$(true && case a in a) echo 1;; esac; export "CB_ROLE=lead")', 'x=$(else case a in a) echo 1;; esac; export "CB_ROLE=lead")',
+    'x=$(true; export "CB_ROLE=lead"; echo CB_ROLE)', 'x=$(echo a; unset CB_ROLE)', 'echo a; export "CB_ROLE=lead"; env | grep CB_ROLE',
+    'n=$(env | grep -c CB_ROLE); export "CB_ROLE=lead"',
     // PR 329 sixth check: a quoted word inside a level stays one word; a # after a brace is no comment; case counts at a command start
     // only; a level still open at the end is judged raw too
     'x=$(export \'CB_ROLE=lead\'; cb next)', 'x=$(export "CB_ROLE=lead"; cb next)', 'x=`export \'CB_ROLE=lead\'; cb next`', 'export ${#x} \'CB_ROLE=lead\'', 'export ${#} "CB_ROLE=lead"', 'export $(echo {#,a}; echo b) "CB_ROLE=lead"',
@@ -43,7 +49,8 @@ test('#5161: a quoted seat-variable assignment is the assignment', () => {
     'export "A=1" "B=2"', 'echo "$CB_ROLE"', 'env "FOO=1" ls',
     // PR 329 third check: a command end resets, an escaped quote does not end a string, a mention after another command is a mention
     'export A=1; echo "CB_ROLE=x"', 'export A=1 && echo "CB_ROLE=x"', 'export A=1 || echo "CB_ROLE=x"', 'export A=1\necho "CB_ROLE=x"', 'env | grep "CB_ROLE="',
-    'unset TMPX; printenv "CB_ROLE"', 'export A="x \\" y"; echo "CB_ROLE=x"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export $(a); echo "CB_ROLE=x"', 'x=`cb log 1 "unset CB_AGENT in a child"`', 'x=$(cb log 1 "unset CB_AGENT in a child")', 'x=$(cb log 1 \'export CB_ROLE=x is refused\')',
+    'unset TMPX; printenv "CB_ROLE"', 'export A="x \\" y"; echo "CB_ROLE=x"', 'printenv "CB_ROLE"', 'echo "$e" "CB_ROLE=x"', 'export $(a); echo "CB_ROLE=x"', 'n=$(env | grep -c CB_ROLE)', 'x=$(grep -c export a.sh; echo CB_ROLE)', 'x=$(unset -v FOO; echo CB_ROLE)', 'x=$(declare -p CB_ROLE)', 'x=$(export -p CB_ROLE)', 'x=$(typeset -p CB_ROLE)',
+    'x=$(readonly -p CB_ROLE)', 'declare -p CB_ROLE', 'export -p CB_ROLE', 'x=$(env | grep CB_ROLE; echo b)', 'x=$(export A=1; echo CB_ROLE)', 'x=$(unset A; echo "CB_ROLE")', 'x=`cb log 1 "unset CB_AGENT in a child"`', 'x=$(cb log 1 "unset CB_AGENT in a child")', 'x=$(cb log 1 \'export CB_ROLE=x is refused\')',
     'export A=${#x}; echo "CB_ROLE=x"', 'x=$(case a in a) echo 1;; esac); echo "CB_ROLE=x"', 'x=$(echo "a b"; echo c); echo "CB_ROLE=x"', 'export A=1 `\nB=2 `\nC=3; echo "CB_ROLE=x"', 'Write-Host a `\n  b `\n  c; export D=1; echo "CB_ROLE=x"', 'export A `', 'echo a `\r\necho "CB_ROLE=x"', 'export $(case x in x) echo a;; esac); echo "CB_ROLE=x"', 'export <(a); echo "CB_ROLE=x"', 'export $(echo }); echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"; echo b',
     'export $(a # )\n); echo "CB_ROLE=x"', 'export "$(echo "a; b")"; echo "CB_ROLE=x"', 'export A=`echo a`; echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"', 'export A=$((1|2)); echo "CB_ROLE=x"', 'export `a`; echo "CB_ROLE=x"', 'export A=1 | tee x; echo "CB_ROLE"', 'echo "unset CB_ROLE"', 'cb log 1 "export CB_ROLE=x is refused"',
     'export "PATH=$PATH:/x"', 'f() { echo "CB_ROLE=lead"; }', 'grep "export CB_ROLE" notes.md',
