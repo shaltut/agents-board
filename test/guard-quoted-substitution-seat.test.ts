@@ -115,3 +115,13 @@ test('#4837: a backtick span holding a close paren does not end the body early',
     assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
   }
 });
+
+// PR 348 round three check: a backtick opens a span inside double quotes too
+test('#4837: a backtick span inside double quotes in a body does not end it at a close paren in the span', () => {
+  const BT = '`';
+  const refused = [`echo "$(echo "${BT}echo "x)"${BT}"; unset CB_ROLE; cb whoami)"`, `echo "$(echo "${BT}echo )${BT}" ; export CB_ROLE=lead)"`, `echo "$(a "${BT}b )${BT}" "${BT}c )${BT}"; unset CB_AGENT)"`];
+  const allowed = [`echo "$(echo "${BT}echo )${BT}"; date)"`, `echo "$(echo "${BT}date${BT}")"`];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
