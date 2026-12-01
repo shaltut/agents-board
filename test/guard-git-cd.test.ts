@@ -22,7 +22,6 @@ test('a cd into a fenced folder, inside a -c string too, guards the write after 
     }
   }
   // (a write that stays in the fenced folder is only a fence write where it names a fenced file: .claude/skills is ordinary)
-  assert.deepEqual(wrong.filter((c) => /\.pi|\.agents/.test(c) && !/hooks\.json|settings\.json/.test(c)).slice(0, 0), []);
   assert.deepEqual(wrong.filter((c) => /\.claude|\.codex/.test(c)).slice(0, 5), []);
 });
 
@@ -64,4 +63,39 @@ test('long runs of cds, variables and pipes are judged in time', () => {
     run('builder', c);
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
   }
+});
+
+// PR 342 review
+test('the folder is tracked: .. and relative steps, cd -, OLDPWD, pushd/popd, a cd in ( ) { } and if, a variable holding .git', () => {
+  refused([
+    'cd .git && cd hooks && cp ../../x pre-commit', 'cd .git/hooks && cd .. && cp ../x config', 'cd .git/hooks && cd ../.. && cd .git && cp x config', 'cd .git/hooks; cd ..; cd -; cp x pre-commit', 'cd .git; cd hooks; cd ..; cd "$OLDPWD"; cp x pre-commit',
+    'pushd .git; pushd hooks; popd; cp x config', 'cd .git; (cd hooks && cp x pre-commit)', '(cd .git && cp x config)', '{ cd .git; cp x config; }', 'if true; then cd .git; cp x config; fi', 'cd a/../.git && cp x config',
+    'd=.git; cd $d && cp x hooks/pre-commit', 'd=.git; cd "$d"; cp x hooks/pre-commit', '$d = ".git"; Set-Location $d; Copy-Item x hooks/pre-commit', "$d = '.git'; Set-Location -Path $d; Set-Content config x",
+    'cd "$(some-unknown-thing)" && cp x hooks/pre-commit', 'cd $X && echo x > config', 'cd $X; cp x .git/config', 'cd .git && cd ../.git && cp x config',
+    'Copy-Item x (Join-Path -Path .git -ChildPath hooks/pre-commit)', 'Copy-Item x (Join-Path -ChildPath hooks/pre-commit -Path .git)', 'git rev-parse --git-dir | while read d; do cp x "$d/hooks/pre-commit"; done',
+    'git rev-parse --git-dir | while read -r d; do echo x > "$d/config"; done',
+  ]);
+});
+
+test('a write that leaves the git folder, and git reads from inside it, stay allowed', () => {
+  const rows = ['cd .git && cat HEAD > /tmp/head.txt', 'cd .git && cp HEAD /tmp/head.txt', 'cd .git && cp config ../backup-config', 'cd .git/hooks && cp pre-commit ../../saved', 'cd .git && git branch -a', 'cd .git && git remote -v',
+    'cd .git && git config -l', 'cd .git && git count-objects -v', 'cd .git && git log -1', 'cd .git && ls hooks && cat config', 'cd .git && cd .. && cp x y', 'cd .git; cd ..; echo x > notes.txt', 'cd .git/hooks && cd ../.. && cp x y',
+    'pushd .git && popd && cp x y', '(cd .git && ls); cp x y', 'cd .git && cd - && cp x config.example', 'cd src && cd ../.. && cp x y', 'd=.git; ls $d; cp x y', 'd=src; cd $d && cp x y', 'cd "$HOME" && cp x y', 'cd $X && cp x y.txt'];
+  for (const c of rows) assert.equal(run('builder', c).allow, true, c);
+});
+
+// PR 342 review: the fenced folders get the same folder tracking
+test('a fenced folder followed through .. , cd -, OLDPWD, pushd, parentheses and a variable', () => {
+  refused([
+    'cd .claude/skills && cd .. && cp x settings.json', 'cd .claude && cd skills && cd .. && echo x > settings.json', 'd=.claude; cd $d && cp x settings.json', 'd=.claude; cd "$d"; echo x > settings.json',
+    '$d = ".claude"; Set-Location $d; Copy-Item x settings.json', '(cd .claude && cp x settings.json)', '{ cd .claude; cp x settings.json; }', 'if true; then cd .claude; cp x settings.json; fi',
+    'cd .claude/skills; cd ..; cd -; cp x ../settings.json', 'pushd .claude; pushd skills; popd; cp x settings.json', 'cd .claude; cd skills; cd ..; cd "$OLDPWD"; cd ..; cp x settings.json',
+    'cd .codex/sub && cd .. && cp x hooks.json', 'cd .codex/sub; cd ..; cd -; cd ..; cp x config.toml', 'cd ~/.claude/skills && cd .. && cp x settings.json', 'cd .claude-board/guard && cd .. && cp x runner.json',
+    'cd .pi/agent && cp x settings.json', 'cd .pi && cd agent && cd .. && echo x > agent/auth.json',
+  ]);
+});
+
+test('a fenced folder: writes that leave it, and the plain work inside, stay allowed', () => {
+  const rows = ['(cd .claude && ls); cp x settings.json.bak', 'cd .claude && cd .. && cp x y', 'cd .claude/skills && cp x a.md', 'cd .claude && cat settings.json', 'cd .claude/skills && cd .. && ls', 'cd .claude/agents && cp x a.md', 'd=.claude; ls $d', 'd=src; cd $d && cp x y', 'cd .codex && cat hooks.json'];
+  for (const c of rows) assert.equal(run('builder', c).allow, true, c);
 });

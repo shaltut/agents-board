@@ -1504,6 +1504,8 @@ function gitDirSubstituted(text) {
   t = t.replace(GIT_DIR_STAGE, (m) => m.replace(/[^;&\n]+\|$/, ' .git |'));
   const names = new Set();
   for (const m of t.matchAll(GIT_DIR_VAR)) names.add((m[1] ?? m[2]).toLowerCase());
+  // a pipe from the call into a while-read loop: the variable read holds the git folder
+  for (const m of t.matchAll(/\.git[ \t]*\|[^;&\n]*\bread[ \t]+(?:-\w+[ \t]+)*(\w{1,40})/g)) names.add(m[1].toLowerCase());
   if (names.size) t = t.replace(/\$\{?(?:env:)?(\w{1,40})\}?/g, (m, name) => (names.has(name.toLowerCase()) ? '.git' : m));
   if (!/\.git[ \t]*\|/.test(t)) return t;
   // (xargs and PowerShell stages of a pipeline whose first stage was the call)
@@ -1522,7 +1524,7 @@ function gitDirSubstituted(text) {
 const GIT_CD_ARG = /(?:^|[\\/\s=:(])\.git\.*(?:[\\/]|$)|(?:^|[\\/])git~\d(?:[\\/]|$)|\$\{?(?:env:)?GIT_(?:COMMON_)?DIR\b/i;
 const isGitDirArg = (a) => forms(a).some((f) => GIT_CD_ARG.test(f)) || (a.match(CD_WORD) ?? []).some((w) => forms(w.replace(/^-[\w-]+:/, '').replace(/^["']|["']$/g, '')).some((f) => GIT_CD_ARG.test(f)));
 // .git and then hooks or config as words of their own: Join-Path (git rev-parse --show-toplevel) .git hooks pre-commit
-const GIT_WORDS_JOINED = /(?:^|[\s"'(,])\.git[\x22\x27]?[\s,]+[\x22\x27]?(?:hooks|config)(?![\w.-])/i;
+const GIT_WORDS_JOINED = /(?:^|[\s"'(,])\.git[\x22\x27]?[\s,]+(?:-ChildPath[ \t]+)?[\x22\x27]?(?:hooks|config)(?![\w.-])|-ChildPath[ \t]+[\x22\x27]?(?:hooks|config)(?![\w.-])[^)]{0,40}-Path[ \t]+[\x22\x27]?\.git\b/i;
 function gitConfigFileWriteOne(command, statements = false) {
   if (!GIT_FILE_HINT.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '> ').replace(BOTH_TO, '> ').replace(GIT_DIR_PIPED, '$1');
@@ -1538,28 +1540,98 @@ function gitConfigFileWriteOne(command, statements = false) {
   const views = statements ? [text] : [...heldViews(text, true), ...(standing === text ? [] : heldViews(standing, true))];
   return views.some((view) => segmentsWriteGit(view, named, target, judge)) ? GIT_CONFIG_WRITE : null;
 }
+// Follow the folder through a command's segments, and ask hit(cwd, word) of each write target: a redirect's, or a writer's own.
+// cwd is the folder as segments (see cwdStep) or UNKNOWN_CWD; hit is only asked once the shell has left where it started or
+// does not know where it stands. Subshell parentheses scope a cd, a variable that holds a folder (d=.git; cd $d) is read.
+function cwdWrites(text, hit) {
+  const reads = plainReads(text);
+  const parens = [], vars = new Map(); // the folder at each open ( ; name -> word of a plain assignment
+  let cwd = [], previous = [], stack = [];
+  for (const { 0: seg, index } of text.matchAll(SEGMENTS)) {
+    for (let n = (/^\s*(\(+)/.exec(seg)?.[1].length ?? 0); n > 0 && parens.length < 64; n--) parens.push([cwd, previous]);
+    const closes = /\)+\s*$/.exec(seg)?.[0].replace(/\s/g, '').length ?? 0;
+    const closeParens = () => { for (let n = closes; n > 0 && parens.length; n--) [cwd, previous] = parens.pop(); };
+    const lead = seg.replace(CD_LEAD, '');
+    const assign = /^\$?(\w{1,40})[ \t]*=[ \t]*(?:[\x22\x27]([^\x22\x27]*)[\x22\x27]|([^\s;&|)]*))[ \t]*$/.exec(lead.trim());
+    if (assign) { vars.set(assign[1].toLowerCase(), assign[2] ?? assign[3] ?? ''); closeParens(); continue; }
+    if (CD.test(lead)) {
+      let arg = cdArgument(lead).replace(/^["']|["']$/g, '');
+      const named = /^\$\{?(?:env:)?(\w{1,40})\}?((?:[\\/].*)?)$/.exec(arg);
+      if (named && vars.has(named[1].toLowerCase())) arg = vars.get(named[1].toLowerCase()) + named[2];
+      let to;
+      if (CD_BACK.test(lead) || /^\$\{?OLDPWD\}?$/.test(arg)) to = previous;
+      else if (arg === '' || arg === '~') to = ['~'];
+      else if (/[$\x60*?[]/.test(arg) && !/^\$\{?(?:env:)?GIT_(?:COMMON_)?DIR\}?(?:[\\/]|$)/i.test(arg)) to = UNKNOWN_CWD;
+      else to = cwdStep(cwd, arg);
+      if (PUSHES.test(lead)) stack.push(cwd);
+      [previous, cwd] = [cwd, to];
+      closeParens();
+      continue;
+    }
+    if (POPS.test(lead)) { [previous, cwd] = [cwd, stack.pop() ?? []]; closeParens(); continue; }
+    if (cwd === UNKNOWN_CWD || cwd.length) {
+      for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (hit(cwd, m[1] ?? '')) return true;
+      if (writtenWords(seg).some((w) => hit(cwd, w)) && !reads(index)) return true;
+    }
+    closeParens();
+  }
+  return false;
+}
+// a write target resolved against cwd, as a path string
+const resolvedPath = (cwd, w) => { const r = cwdStep(cwd, w.replace(/^["']|["']$/g, '')); return Array.isArray(r) ? r.join('/').replace(/^\/\//, '/') : ''; };
+const inGitHit = (cwd, w) => landsInGit(cwd, w);
+// (the fence: the resolved path is a fenced one; a folder the guard cannot read is judged by the plain rules)
+const inFenceHit = (cwd, w) => { const bare = w.replace(/^["']|["']$/g, ''); if (!bare || NULL_DEVICE.test(bare) || bare.startsWith('&') || cwd === UNKNOWN_CWD) return false; return fencePath(` ${resolvedPath(cwd, bare)}`); };
 // does a segment of this reading write what named() or target() names? judge: the statements of an inline script
+// #5199: where the shell stands, as a folder path: relative steps, .., cd -, $OLDPWD, a pushd/popd stack, an absolute target. A
+// segment's write targets are resolved against it and judged by whether they land in the git folder, so a write that leaves it
+// (cd .git && cat HEAD > /tmp/head.txt) is no git write, and a cd out and in again is followed (cd .git/hooks && cd .. && ...).
+// A folder the guard cannot read (a variable, a substitution) is UNKNOWN_CWD: a relative write whose name is a git folder name
+// then fails closed. Text only, one pass over the segments; each path is a few segments.
+const UNKNOWN_CWD = null;
+const norm = (seg) => seg.replace(/[\x22\x27\x60]/g, '').replace(/[. ]+$/, '').toLowerCase().replace(/^git~\d$/, '.git').replace(/^\$\{?(?:env:)?git_(?:common_)?dir\}?$/, '.git');
+function cwdStep(cwd, target) {
+  if (cwd === UNKNOWN_CWD && !/^(?:[\\/]|[A-Za-z]:|~)/.test(target)) return UNKNOWN_CWD;
+  const t = target.replace(/\\/g, '/');
+  let base = cwd ?? [];
+  if (/^(?:\/|[A-Za-z]:|~)/.test(t)) base = [/^~/.test(t) ? '~' : '/'];
+  for (const part of t.replace(/^(?:[A-Za-z]:)/, '').split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') { if (base.length && base.at(-1) !== '..' && base.at(-1) !== '/' && base.at(-1) !== '~') base = base.slice(0, -1); else if (!base.length || base.at(-1) === '..') base = [...base, '..']; } else { if (base.length >= 48) return UNKNOWN_CWD; base = [...base, norm(part)]; } // (deeper than any real folder: unreadable, fails closed for git names)
+  }
+  return base;
+}
+const cwdInGit = (cwd) => Array.isArray(cwd) && cwd.includes('.git');
+const GIT_NAMES_IN_WORD = /(?:^|[\\/])(?:hooks|config(?:\.worktree)?|\.git|info|modules|worktrees)(?:[\\/]|$)/i;
+// does a write to word w land in the git folder, standing in cwd?
+function landsInGit(cwd, w) {
+  const bare = w.replace(/^[\x22\x27]|[\x22\x27]$/g, '');
+  if (!bare || bare.startsWith('&') || NULL_DEVICE.test(bare) || bare.startsWith('-')) return false;
+  if (cwd === UNKNOWN_CWD) return !/^(?:[\\/]|[A-Za-z]:|~)/.test(bare) && GIT_NAMES_IN_WORD.test(bare);
+  return cwdInGit(cwdStep(cwd, bare));
+}
+// the words a writer command writes to (not the ones it reads): a copy's last word, every file word of the others
+function writtenWords(seg) {
+  const t = seg.replace(LEFT_OUT, ' ').replace(REDIRECT_TARGET, ' ').replace(/^[\s({]*(?:(?:if|then|else|elif|do|while|until|time|!)\s+)*/, '');
+  const words = t.split(/\s+/).filter(Boolean);
+  const cmd = (words[0] ?? '').replace(/^["']|["']$/g, '');
+  if (!words.length || /^(?:git|gh|cb|echo|printf|cat|ls|grep|head|tail|wc|diff|stat|type|dir|pwd)(?:\.exe)?$/i.test(cmd)) return [];
+  const args = words.slice(1).filter((w) => !NOT_AN_ARGUMENT.test(w) && !/^-/.test(w));
+  if (PUTS_LAST.test(t)) return args.slice(-1);
+  if (PUTS_ANY.test(t) || IN_PLACE.test(t) || PUTS_BY_CALL.test(t) || FENCE_WRITER.test(t)) return args;
+  return [];
+}
+const CD_LEAD = /^[\s({]*(?:(?:if|then|else|elif|do|while|until|time|!)\s+)*/;
 function segmentsWriteGit(text, named, target, judge) {
-  const reads = plainReads(text), printed = lonePrint(text);
-  let inGit = false, before = false; // where the shell stands: in the git folder; where it stood before the last cd
-  const stack = [];
+  const reads = plainReads(text);
+  // #5199: the folder the shell stands in, followed through cd, pushd and popd: a write that lands in the git folder
+  if (!judge && cwdWrites(text, inGitHit)) return true;
   let guarded = false, object = false, from = false, end = 0; // object: a file object of such a file (TAKES_OBJECT)
   for (const { 0: seg, index } of text.matchAll(SEGMENTS)) {
     if (judge) {
       if (seg.startsWith(CODE_MARK) && judge(seg)) return true;
       continue;
     }
-    // #5199: a cd (Set-Location, pushd) into the git folder, and any relative write after it
-    if (CD.test(seg)) {
-      if (CD_BACK.test(seg)) [inGit, before] = [before, inGit];
-      else {
-        if (PUSHES.test(seg)) stack.push(inGit);
-        [before, inGit] = [inGit, isGitDirArg(cdArgument(seg))];
-      }
-      continue;
-    }
-    if (POPS.test(seg)) { [before, inGit] = [inGit, stack.pop() ?? false]; continue; }
-    if (inGit && (redirects(seg, true) || writes(seg, printed, () => reads(index)))) return true;
     const file = named(seg), piped = from && text.slice(end, index).includes('|');
     guarded ||= file;
     object ||= (file || piped) && TAKES_OBJECT.test(seg);
@@ -4642,12 +4714,16 @@ function fenceWriteOne(command, statements = false) {
   const named = views.some(fencePath);
   // #5058: a parent of the machine-wide OpenCode folder, which the command may cd into, join a name to, or write to
   const parent = SYSTEM_ABOVE.test(text);
+  // #5136: the folder followed through cd, pushd and popd: a write that resolves to a fenced path (the command may name no fenced
+  // path at all: cd .claude/skills && cd .. && cp x settings.json)
+  if (!statements && views.some((view) => cwdWrites(view, inFenceHit))) return FENCE;
   if (!named && !parent) return null;
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   const printed = lonePrint(command);
-  return views.some((view) => segmentsWrite(view, printed, parent, statements)) ? FENCE : null;
+  if (views.some((view) => segmentsWrite(view, printed, parent, statements))) return FENCE;
+  return null;
 }
 // does a segment of this reading write a fence path? parent: the command names a parent of the machine-wide folder
 function segmentsWrite(text, printed, parent, statements) {
