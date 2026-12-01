@@ -14,6 +14,8 @@ import { loadConfig } from '../cli/recipes.ts';
 
 const WIN = process.platform === 'win32';
 const NAME = 'pc-test';
+// A loaded Windows taskkill takes over 10 s (#5230). Stay below slow.mjs's 60 s self-exit so a missed kill still fails.
+const STOP_WAIT_MS = 45_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code !== 'ESRCH'; } };
 const freePort = () => new Promise<number>((ok) => { const s = createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as any).port; s.close(() => ok(p)); }); });
@@ -289,8 +291,8 @@ test('cancel stops a running job', async () => {
   const id = await add('slow');
   const pid = await pidOf(id);
   await session`select cb.job_cancel(${id}, 'B1@mac')`;
-  await until('the slow process to go', () => !alive(pid), 10_000, 50);
-  await until('the runner to drop the job', () => runner.out.includes(`job #${id} cancelled`), 10_000);
+  await until('the slow process to go', () => !alive(pid), STOP_WAIT_MS, 50);
+  await until('the runner to drop the job', () => runner.out.includes(`job #${id} cancelled`), STOP_WAIT_MS);
   assert.equal((await get(id)).state, 'cancelled');
 });
 
@@ -306,7 +308,7 @@ test('the pid record holds only live roots and goes with the job', async () => {
   assert.equal(lines.length, 1, lines.join(' | '));
   assert.ok(alive(Number(lines[0]!.split(' ')[0])), 'the recorded root is live');
   await session`select cb.job_cancel(${id}, 'B1@mac')`;
-  await until('the runner to drop the job', () => runner.out.includes(`job #${id} cancelled`), 10_000);
+  await until('the runner to drop the job', () => runner.out.includes(`job #${id} cancelled`), STOP_WAIT_MS);
   assert.deepEqual(records(), []);
 });
 

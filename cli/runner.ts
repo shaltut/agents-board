@@ -71,9 +71,18 @@ await new Promise<void>((ok) => {
 // Before any job: kill what a runner that died left running in the slots (git, installs, steps), so nothing races the
 // next job in the same slot. Stopped by a signal, this runner does the same for its own jobs on the way out.
 const STATE = join(HOME, 'state');
-const reaped = reap(STATE, say);
+// Set before asynchronous signal cleanup: no new job may start while the old roots are being reaped.
+let stopping = false;
+// slot number → job; a DB job also holds one of this runner's private lanes.
+const slots = new Map<number, { id: number; lane?: number; stop: AbortController }>();
+const reaped = await reap(STATE, say);
 if (reaped) say(`killed ${reaped} process(es) the last run left behind`);
-for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => { reap(STATE, say); process.exit(0); });
+for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => {
+  if (stopping) return;
+  stopping = true;
+  for (const slot of slots.values()) slot.stop.abort();
+  void reap(STATE, say).finally(() => process.exit(0));
+});
 
 // the version covers all of the runner's own code
 const VERSION = createHash('sha1')
@@ -118,9 +127,6 @@ const prune = () => {
 prune();
 setInterval(prune, 86_400_000);
 
-// slot number → the job in it; a DB job also holds a lane (its own test stack and ports), dbLanes of them at once
-const slots = new Map<number, { id: number; lane?: number; stop: AbortController }>();
-
 function start(slot: number, j: any, lane: number | undefined) {
   const stop = new AbortController();
   slots.set(slot, { id: Number(j.id), lane, stop });
@@ -139,6 +145,7 @@ function start(slot: number, j: any, lane: number | undefined) {
 // One claim loop at a time: a notice, the beat and a job's end can all ask at once.
 let claiming = false, again = false, lostClaim = false;
 async function claim() {
+  if (stopping) return;
   if (claiming) { again = true; return; }
   claiming = true;
   try {
@@ -150,12 +157,12 @@ async function claim() {
     }
     do {
       again = false;
-      for (;;) {
+      for (; !stopping;) {
         const free = Array.from({ length: cfg.slots }, (_, i) => i + 1).find((s) => !slots.has(s));
         if (free === undefined) break;
         const lane = freeLane([...slots.values()].flatMap((s) => s.lane === undefined ? [] : [s.lane]), cfg.dbLanes);
         const j = await board('job_claim', { runner: NAME, allow_db: lane !== undefined });
-        if (!j) break;
+        if (!j || stopping) break;
         start(free, j, j.db === true ? lane : undefined);
       }
     } while (again);

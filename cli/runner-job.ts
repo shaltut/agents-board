@@ -1,6 +1,6 @@
 // One runner job (#3600): re-check the row, bring the slot's clone to the sha, install when the lockfile changed, run
 // the recipe's steps and finally steps, and build the board summary. The daemon (cli/runner.ts) claims and finishes.
-import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import {
   closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync,
 } from 'node:fs';
@@ -17,6 +17,9 @@ import { retryEbusy } from './test-retry.ts';
 const WIN = process.platform === 'win32';
 const SHA = /^[0-9a-f]{7,40}$/;
 const GIT_MS = 600_000, FINALLY_MS = 300_000, DOCKER_MS = 60_000, TAIL = 1_048_576;
+// On the busy PC, one CIM query took 13-29 s and taskkill took 11 s (#5230). Keep both bounded, with room for load.
+// These waits are asynchronous so beats and cancellation checks continue while Windows answers.
+const PROCESS_INSPECT_MS = 60_000, TREE_STOP_MS = 30_000;
 
 export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown };
 export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string };
@@ -36,25 +39,29 @@ function record(io: Io) {
 /** Kills a process and everything it started. */
 export function treeKill(pid: number | undefined) {
   if (!pid) return;
-  if (WIN) execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => {});
+  if (WIN) execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, timeout: TREE_STOP_MS }, () => {});
   else try { process.kill(-pid, 'SIGKILL'); } catch {}
 }
 
 const image = (cmd: string) => { const b = basename(cmd); return WIN && !extname(b) ? `${b}.exe` : b; };
 
+const processOutput = (file: string, args: string[], timeout: number): Promise<string> => new Promise((ok, no) => {
+  execFile(file, args, { windowsHide: true, encoding: 'utf8', timeout }, (error, stdout) => error ? no(error) : ok(stdout));
+});
+
 // pid → command line, for the pids still running; null when they cannot be read. Windows: one CIM query
 // ((Get-Process).CommandLine comes back empty on the PC). POSIX: /proc, else ps.
-function commandLines(pids: string[]): Map<string, string> | null {
+async function commandLines(pids: string[]): Promise<Map<string, string> | null> {
   const out = new Map<string, string>();
   try {
     if (WIN) {
       const q = `Get-CimInstance Win32_Process -Filter "${pids.map((p) => `ProcessId=${p}`).join(' OR ')}" -ErrorAction Stop | ForEach-Object { "$($_.ProcessId)\`t$($_.CommandLine)" }`;
-      const text = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', q], { windowsHide: true, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
+      const text = await processOutput('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', q], PROCESS_INSPECT_MS);
       for (const m of text.matchAll(/^(\d+)\t(.*)$/gm)) out.set(m[1]!, m[2]!.trim());
     } else {
       for (const p of pids) {
         try { out.set(p, readFileSync(`/proc/${p}/cmdline`, 'utf8').split('\0').join(' ').trim()); } catch {
-          try { out.set(p, execFileSync('ps', ['-o', 'args=', '-p', p], { encoding: 'utf8', timeout: 10_000 }).trim()); } catch {}
+          try { out.set(p, (await processOutput('ps', ['-o', 'args=', '-p', p], 10_000)).trim()); } catch {}
         }
       }
     }
@@ -71,8 +78,8 @@ export const rootMatches = (cmd: string, img: string) => {
 /** Kills what a runner that died left running: every pid recorded in <stateDir>/*.pids, then forgets the records. A pid
  *  may have been reused since, so a record is acted on only when written since the last boot and while the pid still
  *  runs that root: on Windows, a launcher whose argv holds the slot's .nostart path (every root there is node.exe, as
- *  are agent sessions and relays); on POSIX, the recorded program. Synchronous. */
-export function reap(stateDir: string, say: (m: string) => void = () => {}): number {
+ *  are agent sessions and relays); on POSIX, the recorded program. OS queries and tree stops yield to the event loop. */
+export async function reap(stateDir: string, say: (m: string) => void = () => {}): Promise<number> {
   const boot = Date.now() - uptime() * 1000;
   const recs: { pid: string; img: string; mark: string }[] = [];
   let files: string[] = [];
@@ -88,7 +95,7 @@ export function reap(stateDir: string, say: (m: string) => void = () => {}): num
     try { rmSync(file, { force: true }); } catch {}
   }
   if (!recs.length) return 0;
-  const cmds = commandLines(recs.map((r) => r.pid));
+  const cmds = await commandLines(recs.map((r) => r.pid));
   if (!cmds) {
     say(`could not read the command lines of ${recs.length} recorded process(es); left them running`);
     return 0;
@@ -98,7 +105,7 @@ export function reap(stateDir: string, say: (m: string) => void = () => {}): num
     const cmd = cmds.get(r.pid);
     if (cmd === undefined || !(WIN ? cmd.toLowerCase().includes(r.mark) : rootMatches(cmd, r.img))) continue;
     try {
-      if (WIN) execFileSync('taskkill', ['/pid', r.pid, '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 10_000 });
+      if (WIN) await processOutput('taskkill', ['/pid', r.pid, '/T', '/F'], TREE_STOP_MS);
       else process.kill(-Number(r.pid), 'SIGKILL'); // its own process group (spawned detached)
       n++;
     } catch {}
@@ -116,11 +123,11 @@ export const servesFolder = (cmd: string, dir: string): boolean => {
 // The pid of a Postgres a job left running from this data folder, or undefined. The pid file is the job's to write, and
 // a stale one (after a crash) may name a pid another cluster runs on now: only a process whose own command line names
 // this folder counts.
-function leftPostmaster(pgdata: string): string | undefined {
+async function leftPostmaster(pgdata: string): Promise<string | undefined> {
   let pid = '';
   try { pid = readFileSync(join(pgdata, 'postmaster.pid'), 'utf8').split(/\r?\n/)[0]!.trim(); } catch { return; }
   if (!/^[1-9]\d{0,9}$/.test(pid) || Number(pid) > 4294967295) return;
-  return servesFolder(commandLines([pid])?.get(pid) ?? '', pgdata) ? pid : undefined;
+  return servesFolder((await commandLines([pid]))?.get(pid) ?? '', pgdata) ? pid : undefined;
 }
 
 // A `$ argv` line, always on a line of its own (the last command may have ended without a newline).
@@ -409,7 +416,9 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
   // tree kill reaches it) and holds .pgdata/server.log open: git clean deleted the cluster's other files under it, then
   // failed on that one. Stop it first. After dropLinks: a linked .pgdata never points pg_ctl outside the slot.
   const pgdata = join(dir, '.pgdata');
-  if (WIN && leftPostmaster(pgdata)) {
+  const postmaster = WIN ? await leftPostmaster(pgdata) : undefined;
+  if (stop.aborted) return null;
+  if (postmaster) {
     writeSync(io.fd, 'runner: a job left Postgres running in the slot: stopping it\n');
     await run([pgCtl, '-D', pgdata, 'stop', '-m', 'immediate', '-w'], { cwd: dir, env: genv, io, ms: DOCKER_MS, stop });
     if (stop.aborted) return null;
