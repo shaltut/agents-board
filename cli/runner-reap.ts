@@ -18,7 +18,7 @@ function Is-Missing($errorRecord) { return $errorRecord.CategoryInfo.Category -e
 function Birth-Key($date) { return ([datetime]$date).ToUniversalTime().ToString('yyyyMMddHHmmssffffff') }
 try {
   foreach ($entry in $records) {
-    $root = [pscustomobject]@{ index = $entry.index; process = $null; start = $null; mark = $entry.mark; status = 'unknown' }
+    $root = [pscustomobject]@{ index = $entry.index; pid = $entry.pid; at = $entry.at; process = $null; start = $null; mark = $entry.mark; status = 'unknown' }
     [void]$roots.Add($root)
     try {
       $processObject = Get-Process -Id ([int]$entry.pid) -ErrorAction Stop
@@ -29,15 +29,26 @@ try {
       if ($processObject.HasExited) { $root.status = 'gone' }
       elseif (($root.start - $epoch).TotalMilliseconds -gt [double]$entry.at) { $root.status = 'reused' }
       else { $root.status = 'candidate' }
-    } catch { if (Is-Missing $_) { $root.status = 'gone' } }
+    } catch { if (Is-Missing $_) { $root.status = 'gone' } else { $root.status = 'unreadable' } }
   }
   $snapshot = @()
-  if (@($roots | Where-Object { $_.status -eq 'candidate' }).Count) {
+  if (@($roots | Where-Object { $_.status -in @('candidate', 'unreadable') }).Count) {
     try { $snapshot = @(Get-CimInstance Win32_Process -OperationTimeoutSec $queryTimeoutSec -ErrorAction Stop) }
-    catch { foreach ($root in $roots) { if ($root.status -eq 'candidate') { $root.status = 'unknown' } } }
+    catch { foreach ($root in $roots) { if ($root.status -in @('candidate', 'unreadable')) { $root.status = 'unknown' } } }
   }
   $clock = [Diagnostics.Stopwatch]::StartNew()
   foreach ($root in $roots) {
+    if ($root.status -eq 'unreadable') {
+      $root.status = 'unknown'
+      $row = $snapshot | Where-Object { $_.ProcessId -eq $root.pid } | Select-Object -First 1
+      # Services can hide native StartTime. CIM may prove reuse, but may never authorize a kill here.
+      try {
+        if ($row.CreationDate -and (([datetime]$row.CreationDate).ToUniversalTime() - $epoch).TotalMilliseconds -gt [double]$root.at) {
+          $root.status = 'reused'
+        }
+      } catch {}
+      continue
+    }
     if ($root.status -ne 'candidate') { continue }
     if ($root.process.HasExited) { $root.status = 'gone'; continue }
     $row = $snapshot | Where-Object { $_.ProcessId -eq $root.process.Id } | Select-Object -First 1
@@ -110,4 +121,27 @@ export async function reapWindows(roots: ReapRoot[]): Promise<Map<number, ReapSt
     }
     return statuses;
   } catch { return new Map(); }
+}
+
+// Only for a still-owned ChildProcess after inspection fails. Pin the validated root handle until taskkill exits:
+// Windows cannot reuse that PID while the handle is open, even if the root exits during the tree stop.
+const OWNED_STOP = String.raw`
+$ErrorActionPreference = 'Stop'
+$owned = Get-Process -Id $rootPid -ErrorAction Stop
+try {
+  $null = $owned.Handle
+  if ($owned.HasExited -or -not $owned.StartTime) { return }
+  $epoch = ([datetime]'1970-01-01T00:00:00Z').ToUniversalTime()
+  if (($owned.StartTime.ToUniversalTime() - $epoch).TotalMilliseconds -gt $recordedAt) { return }
+  $killer = Start-Process -FilePath 'taskkill.exe' -ArgumentList @('/PID', [string]$rootPid, '/T', '/F') -WindowStyle Hidden -PassThru
+  try {
+    if (-not $killer.WaitForExit($killBudgetMs)) { $killer.Kill(); $killer.WaitForExit() }
+  } finally { $killer.Dispose() }
+} finally { $owned.Dispose() }
+`;
+
+export async function stopOwnedWindows(pid: number, at: number): Promise<void> {
+  const command = `$rootPid = ${pid};\n$recordedAt = ${at};\n$killBudgetMs = ${TREE_STOP_MS};\n` + OWNED_STOP;
+  // The outer minute leaves room for PowerShell startup and the bounded 30 s tree stop; it never queries CIM.
+  try { await processOutput('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], PROCESS_INSPECT_MS); } catch {}
 }

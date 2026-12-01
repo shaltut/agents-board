@@ -14,7 +14,7 @@ import { dropLinks } from './slot-links.ts';
 import { afterCounts, cut, logTail, mask, summarize } from './summary.ts';
 import { retryEbusy } from './test-retry.ts';
 import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
-import { reapWindows, type ReapRoot } from './runner-reap.ts';
+import { reapWindows, stopOwnedWindows, type ReapRoot } from './runner-reap.ts';
 
 const WIN = process.platform === 'win32';
 const SHA = /^[0-9a-f]{7,40}$/;
@@ -39,8 +39,12 @@ function record(io: Io) {
 export function treeKill(child: ChildProcess, mark: string, at?: number) {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
   if (!WIN) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} return; }
-  const fallback = () => { try { child.kill('SIGKILL'); } catch {} }; // the original ChildProcess handle, never a PID lookup
-  if (!Number.isFinite(at)) { fallback(); return; }
+  const fallback = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    await stopOwnedWindows(child.pid!, Number.isFinite(at) ? at! : Date.now());
+    try { child.kill('SIGKILL'); } catch {} // last resort through the original ChildProcess handle
+  };
+  if (!Number.isFinite(at)) { void fallback(); return; }
   void reapWindows([{ index: 0, pid: child.pid, at: at!, mark }]).then(fallback, fallback);
 }
 
