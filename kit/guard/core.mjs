@@ -2516,32 +2516,38 @@ const STAGE_WORD = /[\x22][^\x22]*[\x22]|\x27[^\x27]*\x27|[^\s]+/g;
 // a writer's own target: -Path, -LiteralPath, -FilePath, or the first word that is no option (and no option's value); a copy or
 // move writes its -Destination or its second word. An option the guard does not know makes the target unknown
 function ownTarget(name, rest) {
-  const kind = /^(?:copy-item|cpi|cp|copy)$/i.test(name) ? 'copy' : /^(?:move-item|mi|mv|move)$/i.test(name) ? 'move' : 'one';
+  const kind = /^(?:copy-item|cpi|cp|copy)$/i.test(name) ? 'copy' : /^(?:move-item|mi|mv|move)$/i.test(name) ? 'move' : /^(?:rename-item|rni|ren)$/i.test(name) ? 'rename' : 'one';
   const words = (rest.replace(/\s*\}\s*$/, '').match(STAGE_WORD) ?? []).slice(0, 40);
   const positional = [];
-  let path, dest;
+  let path, dest, newName;
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
     if (!w.startsWith('-')) { positional.push(w); continue; }
     const colon = w.indexOf(':'), option = colon < 0 ? w : w.slice(0, colon), spaced = colon >= 0 && colon === w.length - 1;
     const value = colon < 0 || spaced ? words[i + 1] : w.slice(colon + 1);
-    if (kind !== 'one' && /^-destination$/i.test(option)) dest = value;
+    if ((kind === 'copy' || kind === 'move') && /^-destination$/i.test(option)) dest = value;
+    else if (kind === 'rename' && /^-newname$/i.test(option)) newName = value;
     else if (PIPE_PATH_OPTION.test(option)) path = value;
     else if (PIPE_SWITCH.test(option)) { if (spaced) i++; continue; }
     else if (!PIPE_VALUE_OPTION.test(option)) return undefined;
     if (colon < 0 || spaced) i++;
   }
-  if (kind === 'one') return path ?? positional[0];
-  // what a copy or move writes: -Destination, or the second word; one word alone is the destination when the source comes down the pipe
+  // the paths the command acts on, each of which must be plain and unfenced. A move or a rename takes its SOURCE away, so the source
+  // must be given too: with only a destination (Move-Item -Destination x, Rename-Item -NewName x) the item that comes down the
+  // pipe is the one moved. A copy only reads its source, so a destination alone will do
+  if (kind === 'one') return [path ?? positional[0]];
   const second = dest ?? (path === undefined ? positional[1] : positional[0]);
-  return second ?? (path ?? positional[0]);
+  if (kind === 'copy') return [second ?? (path ?? positional[0])];
+  if (kind === 'move') return [path ?? positional[0], second];
+  return [path ?? positional[0], newName ?? positional[1]].filter((x, i) => i === 0 || x !== undefined);
 }
 // does this segment, in a command that holds a fenced item, write somewhere other than a plain unfenced word?
 function taintedWrite(seg, genericWrite) {
   const m = PIPE_WRITER.exec(seg);
   // (piped input only supplies content: a writer with a plain unfenced path of its own writes only there, as #5124 reads it)
   if (m) {
-    if (!plainTarget(ownTarget(m[1], seg.slice(m.index + m[0].length)))) return true;
+    const own = ownTarget(m[1], seg.slice(m.index + m[0].length));
+    if (!own || !own.every(plainTarget)) return true;
   } else if (!DOTNET_ANY.test(seg) && genericWrite()) return true;
   DOTNET_HEAD.lastIndex = 0;
   for (let h; (h = DOTNET_HEAD.exec(seg));) {

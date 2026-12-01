@@ -188,6 +188,24 @@ test('#5154: after an item command on a fenced path a writer needs a plain unfen
   }
 });
 
+// #5154 round three, the lead's line: where the piped item is the path that changes, an own plain path does not make it safe
+test('#5154: a move or rename with no source of its own takes the piped item away; content writers and copies with a plain path stay allowed', () => {
+  const F = '.claude/settings.json';
+  const refused = [
+    `gi ${F} | Move-Item -Destination out.txt`, `gi ${F} | Rename-Item -NewName x`, `gi ${F} | Move-Item out.txt`, `gi ${F} | mi -Destination out.txt`, `gi ${F} | mv -Destination:out.txt`,
+    `gi ${F} | ren -NewName x`, `gi ${F} | rni -NewName:x`, `gi ${F} | Move-Item $_ out.txt`, `gi ${F} | Out-Null; Move-Item -Destination out.txt`, `gi ${F} | Out-Null; Rename-Item -NewName x`,
+    `gi ${F} | Remove-Item`, `gi ${F} | Clear-Content`, `gi ${F} | Clear-Item`, `gi ${F} | Set-ItemProperty -Name x -Value y`, `gi ${F} | Set-Acl`, `gi ${F} | Unblock-File`,
+    `gi ${F} | Copy-Item -Destination ${F}`, `gi ${F} | Copy-Item -Destination $d`, `gi ${F} | Move-Item ${F} y`, `gi ${F} | Move-Item x ${F}`,
+  ];
+  const allowed = [
+    `gi ${F} | Copy-Item -Destination backup.json`, `gi ${F} | Move-Item x y`, `gi ${F} | Rename-Item a -NewName b`, `gi ${F} | Set-Content -Path out.txt`, `gi ${F} | Out-File list.txt`,
+    `gi ${F} | Add-Content -LiteralPath log.txt`, `gi ${F} | Copy-Item dest.json`, `gi ${F} | Move-Item -Path a -Destination b`,
+  ];
+  for (const role of ['builder', 'reviewer', 'lead']) {
+    assert.deepEqual([...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)], [], role);
+  }
+});
+
 test('#5154: long runs of variables, carriers and .NET calls are read in linear time', () => {
   const F = '.claude/settings.json';
   const cases: [string, (k: number) => string][] = [
