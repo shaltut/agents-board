@@ -36,18 +36,20 @@ test('#5015: a group that holds a program and its arguments is read as that comm
   }
 });
 
-test('#5015: the extra texts stay few and cheap: 32-way words, long texts', () => {
-  const time = (command: string) => { const t = performance.now(); evaluate({ tool: 'shell', command, role: 'builder' }); return performance.now() - t; };
-  const plain = (command: string) => command.replace(/[{},]/g, 'x');
-  for (const [name, command] of [
-    ['a 1.5 KB command of 32-way words', Array.from({ length: 40 }, (_, i) => `f${i}/{a,b}{c,d}{e,f}{g,h}{i,j}x`).join(' ')],
-    ['a 60 KB command of braced words', 'echo ' + '{a,b}/x '.repeat(7500)],
-    ['a 117 KB command of braced words', 'echo ' + '{a,b}/x '.repeat(14500)],
+// each extra text costs a full pass of every rule, so the cost is pinned by what is judged again: a few texts, and no more
+// text than the command itself for a long one. (A time row would measure the machine: on the PC runner, 60 KB of braced
+// words took 94 ms on main and 119 ms here.)
+test('#5015: the extra texts stay few: 32-way words, long texts', () => {
+  for (const [name, command, most] of [
+    ['a 1.5 KB command of 32-way words', Array.from({ length: 40 }, (_, i) => `f${i}/{a,b}{c,d}{e,f}{g,h}{i,j}x`).join(' '), 17],
+    ['a 60 KB command of braced words', 'echo ' + '{a,b}/x '.repeat(7500), 1],
+    ['a 117 KB command of braced words', 'echo ' + '{a,b}/x '.repeat(14500), 1],
+    ['a 117 KB command of braced words in many segments', Array.from({ length: 9000 }, (_, i) => '{a,b}/x' + i).join('; '), 40],
   ] as const) {
-    const braced = Math.min(time(command), time(command));
-    const same = Math.min(time(plain(command)), time(plain(command)));
-    // a ratio, not a time: the same text with the braces made plain words is the cost of the rules alone
-    assert.ok(braced < 2.5 * same + 20, `${name}: ${Math.round(braced)} ms against ${Math.round(same)} ms without braces`);
+    const forms = bracedForms(command);
+    assert.ok(forms.length >= 1 && forms.length <= most, `${name}: ${forms.length} extra texts`);
+    const chars = forms.reduce((n, f) => n + f.length, 0);
+    assert.ok(chars <= command.length + 250000, `${name}: ${chars} characters judged again`);
   }
 });
 

@@ -5920,7 +5920,7 @@ const MAX_REST_TAKERS = 4;
 // text than BRACE_BUDGET to judge again reads as a glob (*) instead, which the folder rules already treat as reaching the
 // folder. Linear: one stack pass per word matches its braces; the spelling count is bounded before any is built; every
 // extra text counts against the budget; an unclosed or odd group stays as written, as bash leaves it
-const BRACE_WORD = 32, BRACE_DEPTH = 8, BRACE_BUDGET = 250000; // each extra text costs a full pass of every rule: long text gets the one glob form
+const BRACE_WORD = 8, BRACE_DEPTH = 8, BRACE_BUDGET = 250000, BRACE_FORMS = 16, BRACE_WHOLE = 16000; // each extra text costs a full pass of every rule
 const BRACE_BREAK = /[\s;&|<>()]/;
 // the words of text outside quotes that hold a {, as [from, to) offsets; a word with a quoted span stays one word
 function braceWords(text) {
@@ -5930,7 +5930,7 @@ function braceWords(text) {
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (quote) { if (c === quote) quote = ''; else if (c === '\\' && quote === '"') i++; continue; }
-    if (BRACE_BREAK.test(c)) { end(i); continue; }
+    if (c === ' ' || c === '\n' || c === ';' || c === '&' || c === '|' || c === '(' || c === ')' || c === '<' || c === '>' || c === '\t' || c === '\r' || (c > '\x7f' && BRACE_BREAK.test(c))) { end(i); continue; }
     if (from < 0) from = i;
     if (c === '\\') i++;
     else if (c === '"' || c === "'") quote = c;
@@ -6000,23 +6000,48 @@ export function bracedForms(shown) {
   if (!shown.includes('{') || (!shown.includes(',') && !shown.includes('..'))) return [];
   const text = stripMessages(shown);
   const words = braceWords(text);
-  const forms = new Set(), stars = [];
-  let budget = BRACE_BUDGET;
+  if (!words.length) return [];
+  // a short command is spelled whole (a cd or a variable before the braced word still counts); a long one only in the
+  // segment of the braced word: its extra texts then add up to the command's own length, never a pass of every rule per word
+  const whole = text.length <= BRACE_WHOLE;
+  const breaks = [];
+  if (!whole) for (const m of text.matchAll(/[;&|\n]/g)) breaks.push(m.index);
+  const scopeOf = (at) => {
+    if (whole) return [0, text.length];
+    let lo = 0, hi = breaks.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (breaks[mid] < at) lo = mid + 1; else hi = mid; }
+    return [lo === 0 ? 0 : breaks[lo - 1] + 1, lo < breaks.length ? breaks[lo] : text.length];
+  };
+  const forms = new Set(), stars = new Map(); // stars: scope start -> [scope end, [[from, to, glob]...]]
+  let budget = BRACE_BUDGET, count = 0;
+  const star = (scope, from, to, x) => {
+    if (!stars.has(scope[0])) stars.set(scope[0], [scope[1], []]);
+    stars.get(scope[0])[1].push([from, to, x]);
+  };
   for (const [from, to] of words) {
-    const w = text.slice(from, to), groups = braceTree(w);
-    if (groups === null) { stars.push([from, to, w.replace(/[{},]/g, '*')]); continue; }
+    const w = text.slice(from, to), groups = braceTree(w), scope = scopeOf(from), size = scope[1] - scope[0];
+    if (groups === null) { star(scope, from, to, w.replace(/[{},]/g, '*')); continue; }
     if (!groups.length) continue;
     const ways = spell(w, 0, w.length, groups, BRACE_WORD);
-    if (!ways || ways.length * text.length > budget) { stars.push([from, to, starred(w, groups)]); continue; }
+    if (!ways) { star(scope, from, to, starred(w, groups)); continue; }
     if (ways.length === 1 && ways[0] === w) continue;
-    budget -= ways.length * text.length;
-    for (const x of ways) forms.add(text.slice(0, from) + x + text.slice(to));
+    // bash runs the spellings of a group as one command ({git,push,origin} is git push origin), and each alone as a word
+    const spelled = [ways.join(' '), ...ways];
+    if (size > BRACE_WHOLE || count + spelled.length > BRACE_FORMS || spelled.length * size > budget) { star(scope, from, to, starred(w, groups)); continue; }
+    count += spelled.length;
+    budget -= spelled.length * size;
+    for (const x of spelled) forms.add(text.slice(scope[0], from) + x + text.slice(to, scope[1]));
   }
-  // every word that could not be spelled, read as a glob in one more text, however many words there are
-  if (stars.length) {
+  // every word that could not be spelled, as a glob, one text for each scope
+  // (globs in several scopes are one text of the whole command: a text for each would be as many passes as scopes)
+  if (stars.size > 1) {
     let out = '', at = 0;
-    for (const [from, to, x] of stars) { out += text.slice(at, from) + x; at = to; }
+    for (const [, [, list]] of [...stars].sort((a, b) => a[0] - b[0])) for (const [from, to, x] of list) { out += text.slice(at, from) + x; at = to; }
     forms.add(out + text.slice(at));
+  } else for (const [start, [end, list]] of stars) {
+    let out = '', at = start;
+    for (const [from, to, x] of list) { out += text.slice(at, from) + x; at = to; }
+    forms.add(out + text.slice(at, end));
   }
   return [...forms];
 }
