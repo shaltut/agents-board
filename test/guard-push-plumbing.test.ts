@@ -21,13 +21,21 @@ test('#5251: remote helpers and push-side plumbing are refused for every role', 
     '/usr/lib/git-core/git-remote-https origin https://x/y.git', '"C:/Program Files/Git/mingw64/libexec/git-core/git-remote-https.exe" origin https://x/y.git',
     'git-http-push origin feat/x', '/mingw64/libexec/git-core/git-http-push.exe https://x/y.git feat/x', 'git-http-push.exe --all https://x/y.git', 'GIT-HTTP-PUSH origin x',
     'git-send-pack origin feat/x', '/usr/lib/git-core/git-send-pack origin x', 'git receive-pack .', 'git-receive-pack .', 'git receive-pack ./x.git', 'git RECEIVE-PACK .', '/usr/lib/git-core/git-receive-pack .',
+    // round two (lead): git daemon in every form (no seat needs a git server; the config routes are moot)
+    'git daemon --export-all', 'git daemon --base-path=. --export-all --reuseaddr', 'git daemon', 'git -c daemon.receivepack=true daemon --export-all', 'git-daemon --export-all', 'git DAEMON --export-all',
     'git daemon --enable=receive-pack', 'git daemon --base-path=. --enable=receive-pack --export-all', 'git daemon --export-all --enable=receive-pack --reuseaddr', 'git-daemon --enable=receive-pack', 'git DAEMON --enable=receive-pack',
+    // the svn siblings that write to the server
+    'git svn commit-diff a b url', 'git svn set-tree abc', 'git svn branch feat', 'git svn tag v1', 'git-svn commit-diff a b', 'git SVN set-tree abc',
+    // a program reached through git's exec path: a call operator, a substitution at a command start, a variable, a cd then a relative name
+    '& (Join-Path (git --exec-path) git-remote-https) origin u', '& ((git --exec-path) + "/git-remote-https") origin u', '$p = Join-Path (git --exec-path) git-remote-https; & $p origin u',
+    'Set-Location (git --exec-path); .\\git-receive-pack.exe .', 'cd "$(git --exec-path)" && ./git-receive-pack .', '$(git --exec-path)/git-remote-https origin u', "printf 'push x\\n' | $(git --exec-path)/git-remote-https origin u",
+    'p=$(git --exec-path)/git-http-push; $p origin x', '`git --exec-path`/git-send-pack origin x', '"$(git --exec-path)/git-daemon" --enable=receive-pack', '& ((git --exec-path) + "/git-remote-" + "https") origin u',
     'git svn dcommit', 'git svn dcommit --dry-run', 'git -C x svn dcommit', 'git-svn dcommit', 'git SVN dcommit',
     'sudo git receive-pack .', 'env A=1 git remote-https origin u', 'x=$(git receive-pack .)', 'cd y && git svn dcommit', "bash -c 'git receive-pack .'", 'timeout 5 git-http-push origin x',
   ];
   const allowed = [
-    'git fetch origin', 'git clone https://x/y.git', 'git ls-remote origin', 'git upload-pack .', 'git-upload-pack .', 'git daemon --export-all', 'git daemon --base-path=. --export-all --reuseaddr',
-    'git svn fetch', 'git svn rebase', 'git svn clone x', 'git svn log', 'git svn info', 'git remote -v', 'git remote add origin u', 'git remote show origin', 'git push origin feat/x',
+    'git fetch origin', 'git clone https://x/y.git', 'git ls-remote origin', 'git upload-pack .', 'git-upload-pack .',
+    'git svn fetch', 'git svn rebase', 'git svn clone x', 'git svn log', 'git svn info', 'git --exec-path', 'echo $(git --exec-path)', 'ls $(git --exec-path)', 'Get-ChildItem (git --exec-path)', 'git remote -v', 'git remote add origin u', 'git remote show origin', 'git push origin feat/x',
     'ls /usr/lib/git-core', 'ls /usr/lib/git-core/git-remote-https', 'echo git-http-push', 'grep -rn git-http-push docs', 'cat notes-git-receive-pack.md', 'cb log 1 "git receive-pack is refused"',
     'git commit -m "git svn dcommit is refused"', 'git status', 'git log --oneline',
   ];
