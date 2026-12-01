@@ -4301,7 +4301,9 @@ const HOME_ITSELF = /^(?:~|\/root|(?:[a-z]:|(?:\/(?:mnt|cygdrive))?\/[a-z])?\/(?
 // subshell is read below, as one the outside cannot follow
 const HOME_BACK = /^[\s{]*(?:cd|chdir|sl|set-location)(?:[ \t]+(?:-[LPe@]+|--))*[ \t]+-[ \t]*(?=[)}<>]|$)/i;
 // what keeps a stack or the previous folder in a way this reading does not follow
-const HOME_STACK = /^[\s({]*(?:pushd|popd|dirs|push-location|pop-location)(?![\w-])|OLDPWD/i;
+const HOME_STACK = /^[\s({]*(?:pushd|popd|dirs|push-location|pop-location)(?![\w-])|OLDPWD|~[-+](?![\w-])/i;
+// a cd whose target is no named place (a variable, a glob, a substitution, the folder itself)
+const CD_UNNAMED = /^[\s({]*(?:cd|chdir|sl|set-location)(?:[ \t]+(?:-[LPe@]+|--|-(?:LiteralPath|Path)))*[ \t]*(?:$|[)}<>]|[^\s)}<>]*[$`*?\[{][^\s)}<>]*|\.[\\/]*(?![^\s)}<>])|["']{2})/i;
 // whether the folder is the home's: true, false, or null for one the reading cannot follow, which is judged as home
 // (fail closed). A cd inside ( ) or in a pipe stage moves a subshell, so the outside is left as it was, or unknown
 function homeRead(raw, cwd) {
@@ -4311,23 +4313,28 @@ function homeRead(raw, cwd) {
   const isHome = () => home !== false;
   // parens and backquotes open at the point read so far, outside quotes (counted once, from where the last segment ended)
   let depth = 0, quote = '', scanned = 0, ticks = false;
+  // text whose ( ) this count cannot follow (a case pattern's ), a heredoc, $(( ))): every cd is read as one in a subshell
+  let lost = /(?<![\w.-])case(?![\w.-])|<<|\$\(\(/.test(raw);
   const open = (text, to) => {
     for (; scanned < to; scanned++) {
       const c = text[scanned];
       if (quote) { if (c === quote) quote = ''; else if (c === '\\' && quote === '"') scanned++; }
+      else if (c === '\\') scanned++;
+      else if (c === '#' && (scanned === 0 || /[\s;&|()]/.test(text[scanned - 1]))) { while (scanned < text.length && text[scanned] !== '\n') scanned++; }
       else if (c === '"' || c === "'") quote = c;
       else if (c === '`') ticks = !ticks;
       else if (c === '(') depth++;
-      else if (c === ')' && depth > 0) depth--;
+      else if (c === ')') { if (depth > 0) depth--; else lost = true; }
     }
+    if (quote) lost = true;
     return depth;
   };
   const spelled = stripMessages(raw).replace(HOME_QUOTES, '').replace(SEGMENTS, (seg, at, whole) => {
     const level = open(whole, at);
     const homeward = CD_HOME.test(seg);
     const moves = homeward || CD.test(seg) || HOME_BACK.test(seg);
-    const sub = level > 0 || ticks || /^\s*[`(]/.test(seg) || /(?<!\|)\|\s*$/.test(whole.slice(Math.max(0, at - 8), at))
-      || /^\s*\|(?!\|)/.test(whole.slice(at + seg.length, at + seg.length + 3));
+    const sub = level > 0 || ticks || lost || /^\s*[`(]/.test(seg) || /(?<!\|)\|&?\s*$/.test(whole.slice(Math.max(0, at - 8), at))
+      || /^\s*(?:\|(?!\|)|&(?!&))/.test(whole.slice(at + seg.length, at + seg.length + 3));
     if (HOME_STACK.test(seg)) { // pushd, popd, dirs, OLDPWD: not followed
       home = null;
       before = null;
@@ -4339,13 +4346,13 @@ function homeRead(raw, cwd) {
       const into = isHome() && !homeward ? seg.replace(HOME_RELATIVE, '~/') : seg;
       if (sub) {
         // a subshell's move is the subshell's: the outside is left as it was, and unknown where the move could hide home
-        const now = homeward ? true : back ? null : false;
+        const now = homeward ? true : back || CD_UNNAMED.test(seg) ? null : false;
         home = now === false ? (isHome() ? null : false) : now;
       } else if (back) {
         [home, before] = [before, home];
       } else {
         before = home;
-        home = homeward;
+        home = homeward ? true : CD_UNNAMED.test(seg) ? null : false;
       }
       return into;
     }

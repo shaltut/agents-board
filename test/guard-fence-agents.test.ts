@@ -2227,7 +2227,11 @@ test('#5106: cd - and popd return to the previous folder, home or not', () => {
     ['cd ~; cd /tmp; cd -P -; echo x > .gemini/settings.json'], ['cd ~; cd /tmp; cd -L - && echo x > .gemini/settings.json'],
     ['cd ~; popd; echo x > .gemini/settings.json'], ['cd ~; dirs -c; popd; echo x > .gemini/settings.json'], ['cd ~; pushd; echo x > .gemini/settings.json'],
     ['cd ~; pushd /tmp; pushd +1; echo x > .gemini/settings.json'], ['cd ~; export OLDPWD=~; cd /tmp; cd -; echo x > .gemini/settings.json'],
-    ['cd /tmp; (cd ~; cd -); echo x > .gemini/settings.json', '/home/u'], ['Push-Location C:/tmp; Pop-Location; Set-Content .gemini/settings.json x', 'C:/Users/u'],
+    ['cd /tmp; (cd ~; cd -); echo x > .gemini/settings.json', '/home/u'],
+    // a background job and |& are a subshell; the end of ( ) is found as the shell reads it (an escaped ), a comment); ~- and ~+ and $PWD are not a place
+    ['cd /tmp & echo x > .gemini/settings.json', '/home/u'], ['echo |& cd /tmp; echo x > .gemini/settings.json', '/home/u'], ['(echo \\); cd /tmp); echo x > .gemini/settings.json', '/home/u'],
+    ['(true # )\ncd /tmp); echo x > .gemini/settings.json', '/home/u'], ['cd ~; cd ~-; echo x > .gemini/settings.json'], ['cd ~; cd ~+; echo x > .gemini/settings.json'],
+    ['cd ~; cd $PWD; echo x > .gemini/settings.json'], ['cd ~; cd .; echo x > .gemini/settings.json'], ['cd ~; case x in x) cd /tmp;; esac; echo x > .gemini/settings.json'], ['Push-Location C:/tmp; Pop-Location; Set-Content .gemini/settings.json x', 'C:/Users/u'],
   ];
   const allowed: [string, string?][] = [
     ['cd /tmp && cd - && echo x > .gemini/styleguide.md'], ['cd ~ && cd /tmp && echo x > .gemini/styleguide.md'],
