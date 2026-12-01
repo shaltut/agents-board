@@ -42,7 +42,8 @@ try {
     if ($root.process.HasExited) { $root.status = 'gone'; continue }
     $row = $snapshot | Where-Object { $_.ProcessId -eq $root.process.Id } | Select-Object -First 1
     if (-not $row) { $root.status = 'unknown'; continue }
-    if (-not $row.CommandLine -or $row.CommandLine.IndexOf($root.mark, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+    if (-not $row.CommandLine) { $root.status = 'unknown'; continue }
+    if ($row.CommandLine.IndexOf($root.mark, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
       $root.status = 'different'; continue
     }
     if ((Birth-Key $row.CreationDate) -ne (Birth-Key $root.start)) { $root.status = 'reused'; continue }
