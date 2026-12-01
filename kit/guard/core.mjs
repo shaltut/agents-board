@@ -1557,7 +1557,9 @@ function ghRuns(w, i, j) {
 // it can only name files). Linear: every name starts at a path boundary, so a long word is read once.
 // } closes a braced variable written against the name, ${TMPDIR}cb-seat-x (#4903)
 const SECRET_LEAD = String.raw`(?:^|[\s"'=:(\\/~@<,{};|&>$` + '`' + String.raw`])`;
-const SECRET_END = String.raw`(?=[\s"';&|)<>*?[{},:` + '`' + String.raw`]|$)`;
+// #5135: and an escaped quote (a name inside a quoted command line: bash -c "cat \".env\""); its backslashes are read from the
+// first of their run, so a long run stays linear
+const SECRET_END = String.raw`(?=[\s"';&|)<>*?[{},:` + '`' + String.raw`]|(?<!\\)\\+(?=["'\s;&|)<>]|$)|$)`;
 const SOURCE_EXT = String.raw`(?:md|mdx|ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|cs|txt|html|css)`;
 // #3222 S6: the worker keys, ~/.claude-board/keys/<kind>.key: a key lets its holder act as every seat of the machine on
 // the board. The folder and all in it, however the home folder is spelled, a glob that reaches it, and the folder the
@@ -1936,7 +1938,7 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])(?:XDG_CONFIG_HOME|PI_CODING_AGENT_DIR)(?!\w)/i;
 const OPENCODE_FOLDER_AT = String.raw`(?:\$\{?(?:env:)?(?:APPDATA|PROGRAMDATA)\}?|%(?:APPDATA|PROGRAMDATA)%|AppData[\\/]+Roaming|ProgramData|Application Support|[\\/]etc)[\\/]+opencode\.*`;
 const OPENCODE_UI = String.raw`tui\.jsonc?\.*|(?:\.?opencode\.*|openco~\d)[\\/]+(?:cli|config)\.jsonc?\.*|` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]+[^\s"';&|)>]*)?`;
-const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|(?:\.agents\.*|agents~\d)(?:[\\/]+(?:hooks\.json\.*|skills?\.*(?:[\\/]+[^\s"';&|)>]*)?)|[\\/]*)|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode|skill)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
+const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.gemini\.*|gemini~\d)(?:[\\/]+(?!(?:styleguide\.md|config\.yaml)(?=[\s"';&|)<>,]|$))[^\s"';&|)>]*|[\\/]*)|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|(?:\.agents\.*|agents~\d)(?:[\\/]+(?:hooks\.json\.*|skills?\.*(?:[\\/]+[^\s"';&|)>]*)?)|[\\/]*)|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode|skill)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
 // #4551 (review 68-m3): bash's $USERPROFILE (Git Bash has it) and PowerShell's ${env:USERPROFILE} too
 const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%|[\\/](?:Users|home)[\\/]+[^\\/\s"';&|)>]+|[\\/]root)[\\/]+`;
 // #4964: a hidden-folder glob under a home folder that hides Pi's name (~/.?i, ~/.[p]i, ~/.*) with agent behind it
@@ -2222,7 +2224,7 @@ const renamesToOpencode = (seg, here) => {
 const IN_BOARD_DIR = /(?:^|[\\/~])\.claude-board\.*(?:[\\/]|$)/i;
 const IS_CLAUDE_DIR = /(?:^|[\\/~])(?:\.claude\.*|claude~\d)[\\/]*$/i;
 // or another agent's config folder: a .codex or .opencode folder, ~/.gemini, ~/.config/opencode
-const IS_AGENT_DIR = /(?:^|[\\/~])(?:(?:\.codex\.*|codex~\d|\.opencode\.*|openco~\d|\.pi\.*|pi~\d)(?:[\\/]|$)|(?:\.agents\.*|agents~\d)(?:[\\/]*$|[\\/]+skills?\.*(?:[\\/]|$)))/i;
+const IS_AGENT_DIR = /(?:^|[\\/~])(?:(?:\.codex\.*|codex~\d|\.gemini\.*|gemini~\d|\.opencode\.*|openco~\d|\.pi\.*|pi~\d)(?:[\\/]|$)|(?:\.agents\.*|agents~\d)(?:[\\/]*$|[\\/]+skills?\.*(?:[\\/]|$)))/i;
 const IS_HOME_AGENT_DIR = new RegExp(HOME + String.raw`(?:\.gemini\.*|gemini~\d|\.config\.*[\\/]+opencode\.*)(?:[\\/]|$)`, 'i');
 const IS_OPENCODE_DIR = new RegExp(String.raw`(?:^|[\\/\s=:(])` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]|$)|^[\\/]etc[\\/]+opencode\.*(?:[\\/]|$)`, 'i');
 // #4590: the cd's redirects go first (cd ~/.claude 2>/dev/null still enters the fence)
@@ -2921,7 +2923,8 @@ function assignsThrough(raw) {
 const SEAT_VAR_REMOVER = /(?<![\w.$:\\/-])(?:unset|unsetenv|putenv|setenv|setx|delete|del|env|set|reg(?:\.exe)?|(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|ri|rm|rd|rmdir|erase|cli|si|ni|rni|ren|mi|mv)(?![\w:-])|\.(?:pop|remove)\b|SetEnvironmentVariable|(?<![\w.$:\\/-])(?:export|declare|typeset|local|readonly)[ \t]+(?:[-+]\w+[ \t]+)*?(?:\+\w*x|-\w*n)(?!\w)/i;
 const HIDDEN_NAME = /[$`*?[{(%"']/;
 const UNSET = /(?<![\w.$:\\/-])(?:unset|unsetenv)(?![\w-])/i;
-const ENV_DRIVE_WRITER = /(?<![\w.$:\\/-])(?:(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|ri|rm|rd|rmdir|del|erase|cli|si|ni|rni|ren|mi|mv)(?![\w-])/i;
+// #5171: the content cmdlets write a variable through the drive as well (Set-Content env:CB_ROLE x), and so does a redirect to it
+const ENV_DRIVE_WRITER = /(?<![\w.$:\\/-])(?:(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|ri|rm|rd|rmdir|del|erase|cli|si|ni|rni|ren|mi|mv|(?:set|add|clear)-content|sc|ac|clc|out-file|tee-object)(?![\w-])|>>?[ \t]*["']?env:/i;
 const ENV_DRIVE = /(?<![\w$])env:[\\/]*([^\s;&|)]*)/gi;
 // #4669 [7]: a quoted name is read only when the argument ends there ("CB_"+"ROLE" is not the name CB_)
 const SET_ENV_CALL = /SetEnvironmentVariable[ \t]*\([ \t]*(?:(['"])([A-Za-z_]\w*)\1(?=[ \t]*[,)]))?/gi;
@@ -4528,6 +4531,48 @@ const heldViews = (text, substitutions = false) => {
   // own path could be read from, so it never stands in for the one above)
   return [...new Set([text, piped, joined, held, heldWords(joined)])];
 };
+// #5171: a PowerShell variable that holds a name (a list too), then used where the name would be:
+// $a='x','.claude/settings.json'; Remove-Item $a. The text is read again with each use of a variable written out as the
+// literal it was last given, in order (so $b=$a follows), and a foreach variable takes its list. Only literal values count: a
+// value that runs something (Get-Content f, gi x,y, & cmd) holds what the command printed, not a name, and so a read
+// kept in a variable and written elsewhere stays free. Linear: one pass; a value is cut at 300 characters and the text may
+// grow by a fixed multiple only. null when nothing was written out.
+const PS_VARS = /foreach[ \t]*\([ \t]*\$(\w{1,40})[ \t]+in[ \t]+([^)\n]{0,300})\)|\$(\w{1,40})[ \t]*(\+?)=(?!=)[ \t]*((?:"[^"\n]{0,300}"|'[^'\n]{0,300}'|[^;\n|&"']){0,300})|\$\{(\w{1,40})\}|\$(\w{1,40})(?![\w:])/gi;
+const PS_USE = /\$\{(\w{1,40})\}|\$(\w{1,40})(?![\w:])/gi;
+const PS_RUNS = /^[ \t]*(?:&|\.[ \t]|\$\(|\(?[ \t]*[A-Za-z][\w.]*-[A-Za-z]|\(?[ \t]*[A-Za-z][\w.]*[ \t]+[^\s,=])/;
+function expandVars(text) {
+  if (!text.includes('$')) return null;
+  const vars = new Map();
+  const room = 8 * text.length + 4096;
+  let grown = 0;
+  const uses = (s) => s.replace(PS_USE, (all, a, b) => {
+    const v = vars.get((a ?? b).toLowerCase());
+    if (v === undefined || grown + v.length > room) return all;
+    grown += v.length;
+    return v;
+  });
+  let out = '', done = 0, changed = false;
+  for (const m of text.matchAll(PS_VARS)) {
+    out += text.slice(done, m.index);
+    done = m.index;
+    if (m[1] !== undefined) { // foreach ($f in <list>)
+      vars.set(m[1].toLowerCase(), uses(m[2]).slice(0, 300));
+    } else if (m[3] !== undefined) { // $a = <value>, $a += <value>
+      const name = m[3].toLowerCase(), value = m[5] ?? '';
+      if (PS_RUNS.test(value)) vars.delete(name);
+      else vars.set(name, (m[4] ? `${vars.get(name) ?? ''},` : '') + uses(value).slice(0, 300));
+    } else {
+      const v = vars.get((m[6] ?? m[7]).toLowerCase());
+      if (v !== undefined && grown + v.length <= room) {
+        grown += v.length;
+        out += v;
+        done = m.index + m[0].length;
+        changed = true;
+      }
+    }
+  }
+  return changed ? out + text.slice(done) : null;
+}
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)
@@ -4576,16 +4621,20 @@ function fenceWriteOne(command, statements = false) {
   // #5094: before the whole text is asked for a fence path, as a quoted blank can hide one from it
   if (!statements && spelledRedirect(text, spelledAs(RAW_HINT, fencePath))) return FENCE;
   const views = statements ? [text] : heldViews(text); // #5111
+  const expanded = statements ? null : expandVars(text); // #5171
+  if (expanded !== null) views.push(...heldViews(expanded));
   const named = views.some(fencePath);
   // #5058: a parent of the machine-wide OpenCode folder, which the command may cd into, join a name to, or write to
   const parent = SYSTEM_ABOVE.test(text);
-  if (!named && !parent) return null;
+  if (!named && !parent && !MOVES_ANYWHERE.test(text)) return null; // #5171: a cd can reach a fenced name by its relative one
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   const printed = lonePrint(command);
   return views.some((view) => segmentsWrite(view, printed, parent, statements)) ? FENCE : null;
 }
+// a cd anywhere in the text (its folder is followed, so a relative fenced name after it is seen)
+const MOVES_ANYWHERE = /(?:^|[;&|\n({])[ \t]*(?:cd|chdir|pushd|sl|set-location|push-location)(?![\w-])/i;
 // does a segment of this reading write a fence path? parent: the command names a parent of the machine-wide folder
 function segmentsWrite(text, printed, parent, statements) {
   // here: the folder the shell stands in, followed only when the command names a parent of the machine-wide folder
@@ -4596,6 +4645,9 @@ function segmentsWrite(text, printed, parent, statements) {
   const pushed = [];
   const reads = plainReads(text), judge = statements ? statementJudge(fencePath) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
+  // #5171: a relative name joined to the folder a cd went to (cd ~/.config; Remove-Item opencode) is that fenced path
+  const fromHomeWord = (word) => !!here && !!word && fencePath(` ${canonical(word.replace(/^["']|["']$/g, '').replace(/\\/g, '/'), here)}`);
+  const fromHome = (seg) => !!here && pathWords(seg).some(fromHomeWord);
   for (const { 0: line, index } of text.matchAll(SEGMENTS)) {
     if (judge && line.startsWith(CODE_MARK)) {
       // #5058: after a cd to a parent of the machine-wide folder, a relative name in the code is one from there
@@ -4610,7 +4662,7 @@ function segmentsWrite(text, printed, parent, statements) {
     if (swaps || CD.test(seg)) {
       if (redirects(seg, false)) return FENCE;
       const rotates = swaps || ROTATES.test(seg);
-      const to = !parent ? null : rotates ? held ?? pushed.at(-1) ?? here : CD_BACK.test(seg) ? left : movedTo(seg, here);
+      const to = rotates ? held ?? pushed.at(-1) ?? here : CD_BACK.test(seg) ? left : movedTo(seg, here);
       if (!rotates && PUSHES.test(seg)) pushed.push(here);
       // ProgramData or another parent itself is kept before a folder under one
       if (to && (DATA_ITSELF.test(to) || PARENT_ITSELF.test(to) || (!held && SYSTEM_ABOVE.test(` ${to}`)))) held = to;
@@ -4628,13 +4680,13 @@ function segmentsWrite(text, printed, parent, statements) {
     const relative = above && (SYSTEM_RELATIVE.test(seg) || (OPENCODE_STEP.test(seg) && pathWords(seg).includes('.')));
     const joined = parent && composed(seg);
     const reaches = !!here && pathWords(seg).some(fromHere);
-    const names = relative || joined || reaches || fencePath(seg);
+    const names = relative || joined || reaches || fencePath(seg) || fromHome(seg);
     const piped = from && text.slice(end, index).includes('|');
     guarded ||= names || inFence;
     object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
     [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;
-    const also = (target) => (relative && SYSTEM_RELATIVE.test(` ${target}`)) || fromHere(pathWords(target)[0]);
+    const also = (target) => (relative && SYSTEM_RELATIVE.test(` ${target}`)) || fromHere(pathWords(target)[0]) || fromHomeWord(target);
     if (redirects(seg, inFence && !names, also)) return FENCE;
     if (writes(seg, printed, () => reads(index))) return FENCE;
     if (makes && (relative || joined || reaches || systemPath(seg))) return FENCE;
