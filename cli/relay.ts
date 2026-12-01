@@ -765,6 +765,7 @@ let receiptRepairAt = 0;
 // #3221 round 3 R1, #4630: a relay that exits leaves its copies in the seat's held file, so the next relay in this pane
 // (a new agent's, started after this one left) still has them. The log says how many, never what.
 function keepCopies() {
+  if (lockPid() !== process.pid) return; // signal cleanup must not overwrite the next holder's notices
   const cs = [...orphans, ...(heldFor ? [heldFor] : [])], n = copyCount(cs);
   try { writeCopies(HELD, cs); if (n) log(`leaving: kept ${n} held notices for the next relay in this pane`); }
   catch { if (n) log(`leaving: dropped ${n} held notices (the held file could not be written)`); }
