@@ -1748,7 +1748,7 @@ function gitConfigFileWriteOne(command, statements = false) {
   // the fence's spellings of a path: quote pairs and a backslash inside a word, ./ and seg/../ folded (.git/con""fig)
   const named = (t) => forms(t).some((f) => GIT_CONFIG_FILE.test(f)) || gitDirJoined(t);
   const target = (t) => named(t) || namesDotGit(t);
-  const judge = statements ? statementJudge(named) : null;
+  const judge = statements ? statementJudge(named, target(text)) : null;
   // #5097: a quoted or escaped target as the whole word, which a segment's cut at a quoted separator would hide
   if (!statements && spelledRedirect(text, spelledAs(GIT_FILE_HINT, target))) return GIT_CONFIG_WRITE;
   // #5111: and with a quoted word that holds a separator held together
@@ -4455,6 +4455,61 @@ const TEXT_AT = {
   '\x60': /\x60(?:\\[\s\S]|[^\x60\\])*\x60/y,
   '/': /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^\/\\\n[])+\//y,
 };
+// #5123: a Python f-string as PEP 701 (3.12) reads it: the same quote may appear inside the braces ({')'}), replacement
+// fields nest ({x:{w}}), and a format spec is text up to its closing brace. The end of the string, or -1 when this cannot
+// be sure (a # inside a field, a string that never closes, nesting past the cap): the caller then refuses rather than
+// guesses. One pass: each character is read once; a stack holds the open strings and fields
+const F_PREFIX = /(?:^|[^\w])(?:[rR]?[fF][rR]?|[rR][fF])$/;
+const PY_STR_PREFIX = /[rRbBuUfF]{0,2}$/;
+const F_DEPTH = 40;
+function pastFString(code, open, quote, triple) {
+  const n = code.length, stack = [{ k: 's', q: quote, t: triple, f: true, raw: /[rR]/.test(code.slice(Math.max(0, open - 3), open)) }];
+  let i = open + (triple ? 3 : 1);
+  while (i < n && stack.length) {
+    const top = stack[stack.length - 1], ch = code[i];
+    if (top.k === 's' && top.spec) {
+      if (ch === '{') { if (stack.length >= F_DEPTH) return -1; stack.push({ k: 'e', d: 0 }); }
+      else if (ch === '}') { stack.pop(); stack.pop(); }
+      i++;
+      continue;
+    }
+    if (top.k === 's') {
+      if (ch === '\\') {
+        if (!top.raw && code[i + 1] === 'N' && code[i + 2] === '{') { const at = code.indexOf('}', i + 3); if (at < 0) return -1; i = at + 1; } else i += code[i + 1] === '{' ? 1 : 2; // \{ opens a field (3.12)
+        continue;
+      }
+      if (top.t ? code.startsWith(top.q + top.q + top.q, i) : ch === top.q) {
+        i += top.t ? 3 : 1;
+        stack.pop();
+        if (!stack.length) return i;
+        continue;
+      }
+      if (ch === '\n' && !top.t) return -1;
+      if (top.f && ch === '{') {
+        if (code[i + 1] === '{') i += 2;
+        else { if (stack.length >= F_DEPTH) return -1; stack.push({ k: 'e', d: 0 }); i++; }
+        continue;
+      }
+      if (top.f && ch === '}' && code[i + 1] === '}') { i += 2; continue; }
+      i++;
+      continue;
+    }
+    // inside a replacement field
+    if (ch === '"' || ch === "'") {
+      const t = code.startsWith(ch + ch + ch, i), pre = PY_STR_PREFIX.exec(code.slice(Math.max(0, i - 2), i))[0];
+      if (stack.length >= F_DEPTH) return -1;
+      stack.push({ k: 's', q: ch, t, f: /[fF]/.test(pre), raw: /[rR]/.test(pre) });
+      i += t ? 3 : 1;
+    } else if (ch === '#') return -1;
+    else if (ch === '(' || ch === '[' || ch === '{') { top.d++; i++; }
+    else if (ch === ')' || ch === ']') { if (top.d > 0) top.d--; i++; }
+    else if (ch === '}') { if (top.d > 0) top.d--; else stack.pop(); i++; }
+    else if (ch === ':' && top.d === 0) { stack.push({ k: 's', spec: true }); i++; }
+    else i++;
+  }
+  return -1;
+}
+const UNSURE = 'CB_UNSURE_FSTRING'; // a statement the reader puts in when it could not tell where an f-string ends
 // the interpreter's comments: // and /* */ for JavaScript, # for the others (JavaScript's # names a private field,
 // and Python's // divides)
 const COMMENTS_AS_JS = /^(?:node|deno|bun)/i;
@@ -4520,17 +4575,27 @@ function codeStatements(code, runner) {
   const read = readStatements(code, runner, false);
   return read.cut ? read.out + readStatements(code, runner, true).out : read.out;
 }
+// #5123: a line that continues in the next: a backslash last (the backslash is dropped too, as a space), or an = or a + last
+// that is not part of ==, !=, <=, >=, ++ or ->; Python's own = at a line end only continues in brackets, which the depth
+// already follows, and a wrong guess here only joins two statements, which is read more strictly
+const GOES_ON = /(?:^|[^=!<>+\-])(?:=|\+)[ \t\r]*$/;
+function lineGoesOn(code, nl) {
+  const start = code.lastIndexOf('\n', nl - 1) + 1, line = code.slice(Math.max(start, nl - 200), nl);
+  const slash = /\\[ \t\r]*$/.exec(line);
+  return slash ? nl - line.length + slash.index : GOES_ON.test(line) ? nl : -1;
+}
 // whole: such a comment's ; splits nothing; cut says one did in this reading
 function readStatements(code, runner, whole) {
   const marks = new RegExp(CODE_MARKS), unclosed = {};
   let cut = false;
   // kept: how far such a comment read as code reaches, and floor the depth it began at: it closes nothing opened before it
-  let depth = 0, floor = 0, kept = 0, out = `\n${CODE_MARK} `, done = 0;
+  let depth = 0, floor = 0, kept = 0, out = `\n${CODE_MARK} `, done = 0, unsure = false;
   const put = (from, to, text) => { out += code.slice(done, from) + text; done = to; };
   for (let m; (m = marks.exec(code));) {
     const c = m[0], i = m.index;
     if (c === '(' || c === '[') depth++;
     else if (c === ')' || c === ']') { if (depth > (i < kept ? floor : 0)) depth--; }
+    else if (c === '\n' && lineGoesOn(code, i) >= 0) put(lineGoesOn(code, i), i + 1, ' '); // #5123: p = \<newline>'.claude/...', const p =<newline>'...'
     else if (c === ';' || c === '\n') put(i, i + 1, depth || (whole && c === ';' && i < kept) ? ' ' : `\n${CODE_MARK} `);
     else if (c === '&' || c === '|') put(i, i + 1, ' ');
     else {
@@ -4549,11 +4614,16 @@ function readStatements(code, runner, whole) {
         floor = depth;
       }
       // a string that opens inside a kept comment and ends past it is no string
-      const end = pastText(code, i, c, runner, unclosed);
+      let end = -1;
+      if ((c === '"' || c === "'") && COMMENTS_AS_PYTHON.test(runner) && F_PREFIX.test(code.slice(Math.max(0, i - 3), i))) {
+        end = pastFString(code, i, c, code.startsWith(c + c + c, i));
+        if (end < 0) unsure = true;
+      }
+      if (end < 0) end = pastText(code, i, c, runner, unclosed);
       if (end > i && (i >= kept || end <= kept)) { put(i, end, code.slice(i, end).replace(/[;&|\n]/g, ' ')); marks.lastIndex = end; }
     }
   }
-  return { out: out + code.slice(done), cut };
+  return { out: out + code.slice(done) + (unsure ? `\n${CODE_MARK} ${UNSURE}` : ''), cut };
 }
 // a statement writes when it holds a call name that writes files, whatever the receiver (os, a name for it, fs, none
 // for a name imported alone) and however its arguments nest. Narrower than WRITE_CALL, as a statement that only prints
@@ -4589,6 +4659,11 @@ const OS_ALIASES = 4;
 // The names are capped, which keeps the pass linear
 const HELD_NAMES = 16;
 const KEPT_PATH = new RegExp(String.raw`^\x01[ \t]*(?:(?:const|let|var|my|local|our)[ \t]+)?\$?([A-Za-z_]\w{0,63})[ \t]*=[ \t]*(?=[rbfu]{0,2}[\x22\x27\x60]|(?:os\.path\.\w+|path\.\w+|(?:pathlib\.)?Path)(?!\w))`);
+const ASSIGNED = /^\x01[ \t]*(?:(?:const|let|var|my|local|our)[ \t]+)?\$?([A-Za-z_]\w{0,63})[ \t]*(\+?=)(?!=)[ \t]*([\s\S]*)$/;
+const PART_CAP = 2000;
+// text pieces put together: 'a' 'b', 'a' + 'b', "a" "b" read as one text 'ab'
+const LITERAL_GAP = /([\x22\x27\x60])[ \t\r\n\x01]*(?:\+[ \t\r\n\x01]*)?[rbfuRBFU]{0,2}([\x22\x27\x60])/g;
+const joinLiterals = (t) => t.replace(LITERAL_GAP, '');
 const writtenThrough = (names) => {
   const name = String.raw`\$?(?:${[...names].join('|')})(?!\w)`;
   return new RegExp([
@@ -4601,16 +4676,33 @@ const writtenThrough = (names) => {
 };
 // judges code statements in turn: one that names such a path (or follows a cd into its folder) and writes, or writes
 // through a name an earlier one set to it
-function statementJudge(namesPath) {
+function statementJudge(namesPath, whole = true) {
   let through = null, replaces = null;
   const held = new Set(), aliases = new Set();
+  const parts = new Map();
   return (seg, inside = false) => {
+    // #5123: where the command names the judge's own path, or a name was set to one (or to pieces of text), the code's strings
+    // cannot be told apart. The marker is the last statement, so every name set before it is counted
+    if (seg.includes(UNSURE)) return whole || held.size > 0 || parts.size > 0;
     const named = inside || namesPath(seg);
     const alias = aliases.size < OS_ALIASES && OS_ALIAS.exec(seg);
     if (alias) replaces = new RegExp(String.raw`(?<![\w.])(?:${[...aliases.add(alias[1])].join('|')})\.replace[ \t]*\(`);
     if ((named && (codeWrites(seg) || replaces?.test(seg))) || through?.test(seg)) return true;
     const kept = named && held.size < HELD_NAMES && KEPT_PATH.exec(seg);
     if (kept && !held.has(kept[1])) through = writtenThrough(held.add(kept[1]));
+    // #5123: a name set to a text that is a fence path only once its pieces are put together: ('.claude/' 'settings.json'),
+    // p = '.cla' then p += 'ude/settings.json'. The text so far is kept (capped) per name
+    const set = ASSIGNED.exec(seg);
+    if (set && held.size < HELD_NAMES) {
+      const [, name, op, rest] = set;
+      const earlier = parts.get(name);
+      if (op === '=' && !rest.startsWith(name) && !/^\(?[ \t]*[rbfuRBFU]{0,2}[\x22\x27\x60]/.test(rest)) parts.delete(name);
+      else if (op === '+=' ? earlier !== undefined : true) {
+        const text = (op === '+=' || rest.startsWith(name) ? (earlier ?? '') + ' + ' + rest : rest).slice(0, PART_CAP);
+        if (parts.size < HELD_NAMES || parts.has(name)) parts.set(name, text);
+        if (!held.has(name) && namesPath(joinLiterals(text))) through = writtenThrough(held.add(name));
+      }
+    }
     return false;
   };
 }
@@ -4630,6 +4722,10 @@ function codeHeredocs(text) {
   }
   return out.join('\n');
 }
+// the code a double-quoted shell string gives its interpreter: the shell drops the backslash of \" \\ \$ \` and of a line end
+const unescapeDq = (body) => (body.includes('\\') ? body.replace(/\\([\\"$\x60\n])/g, (_m, ch) => (ch === '\n' ? '' : ch)) : body);
+// #5123: as DQ_BODY, but a backslash before a line end is part of the string too (the shell drops both)
+const DQ_CODE = /(?:\\[\s\S]|[^"\\])*/y;
 // one pass: each stretch between quotes and separators is looked at once. A " with no close is not tried again (#4742)
 function joinCode(text, depth = 0) {
   const marks = /["';&|\n\\]/g;
@@ -4645,14 +4741,14 @@ function joinCode(text, depth = 0) {
     let end = -1;
     if (c === "'") end = text.indexOf("'", i + 1);
     else {
-      DQ_BODY.lastIndex = i + 1;
-      DQ_BODY.exec(text);
-      if (text[DQ_BODY.lastIndex] === '"') end = DQ_BODY.lastIndex; else dead = DQ_BODY.lastIndex;
+      DQ_CODE.lastIndex = i + 1;
+      DQ_CODE.exec(text);
+      if (text[DQ_CODE.lastIndex] === '"') end = DQ_CODE.lastIndex; else dead = DQ_CODE.lastIndex;
     }
     if (end < 0) continue;
     const body = text.slice(i + 1, end);
     let read = body;
-    if (runner) read = codeStatements(body, runner);
+    if (runner) read = codeStatements(c === '"' ? unescapeDq(body) : body, runner);
     else if (QUOTED_RUNNER.test(body)) runner = body.split(/[\\/]/).pop();
     else if (depth < 2 && CODE_RUNNER.test(body)) read = joinCode(body, depth + 1);
     if (read !== body) { out += text.slice(done, i + 1) + read; done = end; }
@@ -5223,7 +5319,7 @@ function segmentsWrite(text, printed, parent, statements) {
   // was piped from one, and where it ended
   let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
   const pushed = [];
-  const reads = plainReads(text), judge = statements ? statementJudge(fencePath) : null;
+  const reads = plainReads(text), judge = statements ? statementJudge(fencePath, guarded) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   for (const { 0: line, index } of text.matchAll(SEGMENTS)) {
     if (judge && line.startsWith(CODE_MARK)) {
