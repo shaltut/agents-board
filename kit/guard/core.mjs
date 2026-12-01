@@ -3117,22 +3117,30 @@ const QUOTED_PREFIX = /^(?:if|then|else|elif|do|while|until|time|sudo|command|bu
 const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
 const SEAT_WORD_NAME = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
 const SEAT_WORD_REF = /^[A-Za-z_]\w*\+?=CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
-function flattenSubstitutions(raw) {
-  if (!/[$`<>]/.test(raw)) return raw;
+function flattenSubstitutions(raw, ps = false) {
+  if (!/[$`<>]/.test(raw)) return { out: raw, open: false };
   // A separator inside a substitution ends no command of the line: blanked, so the walk below resets only at depth zero. The
   // levels are a stack of their own closers: $( ( <( >( close at ), ${ { at }, a backtick at the next backtick, a double quote at its
   // own quote; a closer pops only its own kind (a stray ) or } inside another level is text). A case arm's ) closes nothing (a
-  // level counts the cases open inside it), a # that starts a word ends the level's line, a single-quoted string and an escaped
-  // character are skipped. A backtick with none after it (a PowerShell line continuation) opens no level. Quote characters inside a
-  // level are blanked, so the quotes of the whole word still pair outside. One pass over the characters, one stack: linear
+  // level counts the cases open inside it: case and esac count only where a command starts), a # that starts a word (after a blank,
+  // ; & | or a paren, not after a brace: ${#x}) ends the level's line, and an escaped character is skipped. A quoted string inside a
+  // level stays one word, without its quotes: its blanks and separators become a mark the token walk does not split on. A backtick
+  // that ends a line opens no level in PowerShell only (its continuation); in bash it opens one. open: a level is still open at
+  // the end, so the caller judges the raw text too. One pass over the characters, one stack: linear
+  const MARK = '\u0001';
   const lastTick = raw.lastIndexOf('`');
-  // a backtick that ends a line (PowerShell's continuation) or the text opens nothing
-  const continuation = (i) => raw[i + 1] === undefined || raw[i + 1] === '\n' || raw[i + 1] === '\r';
+  const continuation = (i) => ps && (raw[i + 1] === undefined || raw[i + 1] === '\n' || raw[i + 1] === '\r');
   const stack = [];
   const top = () => stack[stack.length - 1];
   const inCode = () => stack.some((l) => l.close !== '"');
   let out = '', cases = 0;
-  const word = (i, w) => raw.startsWith(w, i) && !/[\w.-]/.test(raw[i - 1] ?? ' ') && !/[\w-]/.test(raw[i + w.length] ?? ' ');
+  const atCommandStart = (i) => {
+    let k = i - 1;
+    while (k >= 0 && (raw[k] === ' ' || raw[k] === '\t')) k--;
+    return k < 0 || ';&|({\n'.includes(raw[k]);
+  };
+  const word = (i, w) => raw.startsWith(w, i) && !/[\w.-]/.test(raw[i - 1] ?? ' ') && !/[\w-]/.test(raw[i + w.length] ?? ' ') && atCommandStart(i);
+  const literal = (c) => (/[\s;&|]/.test(c) ? MARK : c);
   for (let i = 0; i < raw.length; i++) {
     const c = raw[i], t = top(), code = inCode();
     if (c === '\\') {
@@ -3142,22 +3150,23 @@ function flattenSubstitutions(raw) {
       // inside double quotes: only a substitution, a backtick or the closing quote matter
       if (c === '"') {
         stack.pop();
-        out += code ? ' ' : c;
+        out += code ? '' : c;
       } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
         stack.push({ close: raw[i + 1] === '(' ? ')' : '}', cases });
         out += '$ ';
         i++;
       } else if (c === '`' && i < lastTick && !continuation(i)) {
         stack.push({ close: '`', cases });
-        out += c;
-      } else out += code && /[;&|\n]/.test(c) ? ' ' : c;
+        out += '` ';
+      } else out += code ? literal(c) : c;
     } else if (c === "'") {
-      const end = raw.indexOf("'", i + 1), stop = end < 0 ? raw.length : end + 1;
-      out += code ? ' '.repeat(stop - i) : raw.slice(i, stop);
-      i = stop - 1;
+      const end = raw.indexOf("'", i + 1), stop = end < 0 ? raw.length : end;
+      if (code) out += Array.from(raw.slice(i + 1, stop), literal).join('');
+      else out += raw.slice(i, Math.min(stop + 1, raw.length));
+      i = Math.min(stop, raw.length - 1);
     } else if (c === '"') {
       stack.push({ close: '"', cases });
-      out += code ? ' ' : c;
+      out += code ? '' : c;
     } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
       stack.push({ close: raw[i + 1] === '(' ? ')' : '}', cases });
       out += '$ ';
@@ -3168,11 +3177,11 @@ function flattenSubstitutions(raw) {
       i++;
     } else if (c === '`' && t?.close === '`') {
       stack.pop();
-      out += c;
+      out += ' `';
     } else if (c === '`' && i < lastTick && !continuation(i)) {
       stack.push({ close: '`', cases });
-      out += c;
-    } else if (code && c === '#' && (/[\s;&|({]/.test(raw[i - 1] ?? ' '))) {
+      out += '` ';
+    } else if (code && c === '#' && (/[\s;&|(]/.test(raw[i - 1] ?? ' '))) {
       // a comment: to the end of the line, blanked
       const nl = raw.indexOf('\n', i), stop = nl < 0 ? raw.length : nl;
       out += ' '.repeat(stop - i);
@@ -3197,12 +3206,17 @@ function flattenSubstitutions(raw) {
       out += c;
     } else out += code && /[;&|\n]/.test(c) ? ' ' : c;
   }
-  return out;
+  return { out, open: stack.length > 0 };
 }
-function quotedSeatSet(raw) {
+function quotedSeatSet(raw, ps = false) {
   if (!/"|'|\\|\$/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
+  const { out, open } = flattenSubstitutions(raw, ps);
+  // a level still open at the end: the text is judged as it stands too (fail closed)
+  return quotedSeatWalk(out) || (open && quotedSeatWalk(raw));
+}
+function quotedSeatWalk(text) {
   let seen = false, atCommand = true;
-  for (const word of flattenSubstitutions(raw).match(QUOTED_SET_TOKEN) ?? []) {
+  for (const word of text.match(QUOTED_SET_TOKEN) ?? []) {
     if (/^[;&|\n]/.test(word)) {
       seen = false;
       atCommand = true;
@@ -3222,10 +3236,10 @@ function quotedSeatSet(raw) {
   return false;
 }
 // takerText: what the taker walk reads (#4949). typed: the command is the tool call's own, not a script file's text (#4758)
-function seatVarChangeOne(command, takerText, typed = true) {
+function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   const raw = (typed ? seatText : (text) => stripMessages(text))(String(command ?? ''));
   const t = SEAT_RUNS_CODE.test(raw) ? raw : blankQuoted(raw);
-  if (quotedSeatSet(raw)) return SEAT_VARS_CHANGE;
+  if (quotedSeatSet(raw, ps)) return SEAT_VARS_CHANGE;
   if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t)) return SEAT_VARS_CHANGE;
   if (NAME_ASSIGNER.test(raw) && (hiddenNameref(raw) || assignsThrough(raw))) return SEAT_VARS_CHANGE;
   for (const seg of t.match(SEGMENTS) ?? []) {
@@ -4652,9 +4666,9 @@ const heldViews = (text, substitutions = false) => {
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)
 const WHOLE = (text) => text;
-function judgeSeatVars(command, cut = withoutScriptBody, typed = true) {
+function judgeSeatVars(command, cut = withoutScriptBody, typed = true, ps = false) {
   const outside = cut(command), joined = joinLines(command);
-  return seatVarChangeOne(command, outside, typed) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed));
+  return seatVarChangeOne(command, outside, typed, ps) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed, ps));
 }
 // a script file's text: no body is left out of the taker walk (#4949), and no text is exempt (#4758)
 const judgeScriptSeatVars = (text) => judgeSeatVars(text, WHOLE, false);
@@ -4684,8 +4698,9 @@ function onlyFromScript(command) {
     .replace(SCRIPT_ARG, (all, head, text) => (text[0] === '"' && SHELL_FILLS.test(text) ? all : `${head}""`));
   return rest !== command && judgeSeatVars(rest) === null;
 }
-function seatVarChange(command) {
-  const why = judgeSeatVars(command);
+function seatVarChange(command, shell) {
+  // PowerShell's continuation backtick only where the hook says PowerShell
+  const why = judgeSeatVars(command, withoutScriptBody, true, shell === 'powershell');
   return why && onlyFromScript(command) ? SEAT_VARS_IN_SCRIPT : why;
 }
 // statements: the further reading of #5086, where a line may be one statement of an inline script
@@ -5332,7 +5347,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
-  const seatVars = seatVarChange(String(command ?? '')) ?? freshEnv(String(command ?? ''), hostList, role, deployHost);
+  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(String(command ?? ''), hostList, role, deployHost);
   if (seatVars) return seatVars;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
