@@ -2220,9 +2220,16 @@ test('#5106: cd - and popd return to the previous folder, home or not', () => {
     ['cd ~ && cd /tmp && cd - && echo x > .gemini/settings.json'], ['cd /tmp && cd - && echo x > .gemini/settings.json', '/home/u'],
     ['cd C:/tmp; cd -; Set-Content .gemini/settings.json x', 'C:/Users/u'], ['pushd ~ && pushd /tmp && popd && echo x > .agents/hooks.json'],
     ['cd ~ && pushd /tmp && popd && echo x > .gemini/settings.json'],
+    // a subshell and a pipe stage move a shell of their own; cd -P - is cd -; what the reading cannot follow counts as home
+    ['cd ~; (cd /tmp); echo x > .gemini/settings.json'], ['cd ~; (cd /tmp && cd -); cd /tmp; cd -; echo x > .gemini/settings.json'], ['cd ~; cd /tmp | cat; echo x > .gemini/settings.json'],
+    ['cd ~; cd /tmp; cd -P -; echo x > .gemini/settings.json'], ['cd ~; cd /tmp; cd -L - && echo x > .gemini/settings.json'],
+    ['cd ~; popd; echo x > .gemini/settings.json'], ['cd ~; dirs -c; popd; echo x > .gemini/settings.json'], ['cd ~; pushd; echo x > .gemini/settings.json'],
+    ['cd ~; pushd /tmp; pushd +1; echo x > .gemini/settings.json'], ['cd ~; export OLDPWD=~; cd /tmp; cd -; echo x > .gemini/settings.json'],
+    ['cd /tmp; (cd ~; cd -); echo x > .gemini/settings.json', '/home/u'], ['Push-Location C:/tmp; Pop-Location; Set-Content .gemini/settings.json x', 'C:/Users/u'],
   ];
   const allowed: [string, string?][] = [
-    ['cd /tmp && cd - && echo x > .gemini/styleguide.md'], ['cd ~ && cd /tmp && echo x > .gemini/styleguide.md'], ['cd /tmp && pushd ~ && popd && echo x > .gemini/styleguide.md'],
+    ['cd /tmp && cd - && echo x > .gemini/styleguide.md'], ['cd ~ && cd /tmp && echo x > .gemini/styleguide.md'],
+    ['cd /tmp; ls | wc -l; echo x > .gemini/styleguide.md'],
   ];
   assert.deepEqual(refused.filter((r) => run(...r).allow).map((r) => `must refuse: ${r}`), []);
   assert.deepEqual(allowed.filter((r) => !run(...r).allow).map((r) => `must allow: ${r}`), []);
