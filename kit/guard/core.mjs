@@ -3117,6 +3117,7 @@ const QUOTED_PREFIX = /^(?:if|then|else|elif|do|while|until|time|sudo|command|bu
 const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
 const SEAT_WORD_NAME = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
 const SEAT_WORD_REF = /^[A-Za-z_]\w*\+?=CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
+const COMMAND_RESERVED = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', 'time']);
 function flattenSubstitutions(raw, ps = false) {
   if (!/[$`<>]/.test(raw)) return { out: raw, open: false };
   // A separator inside a substitution ends no command of the line: blanked, so the walk below resets only at depth zero. The
@@ -3144,6 +3145,17 @@ function flattenSubstitutions(raw, ps = false) {
   };
   let cases = 0;
   const word = (i, w) => raw.startsWith(w, i) && !/[\w.-]/.test(raw[i - 1] ?? ' ') && !/[\w-]/.test(raw[i + w.length] ?? ' ');
+  // esac ends a case only where a command starts (an esac word inside an arm, echo esac, is an argument): after a blank run that
+  // follows ; & | ( { ! a newline, or a reserved word that is followed by a command. case itself counts at any word start: a false
+  // count only leaves the level open, and an open level at the end judges the raw text too
+  const atCommandStart = (i) => {
+    let k = i - 1;
+    while (k >= 0 && (raw[k] === ' ' || raw[k] === '\t')) k--;
+    if (k < 0 || ';&|({!\n'.includes(raw[k])) return true;
+    const e = k;
+    while (k >= 0 && /[a-z]/.test(raw[k])) k--;
+    return COMMAND_RESERVED.has(raw.slice(k + 1, e + 1)) && (k < 0 || !/[\w.-]/.test(raw[k]));
+  };
   const literal = (c) => (/[\s;&|]/.test(c) ? MARK : c);
   for (let i = 0; i < raw.length; i++) {
     const c = raw[i], t = top(), code = inCode();
@@ -3207,7 +3219,7 @@ function flattenSubstitutions(raw, ps = false) {
     } else if (code && c === 'c' && word(i, 'case')) {
       cases++;
       emit(c);
-    } else if (code && c === 'e' && word(i, 'esac')) {
+    } else if (code && c === 'e' && word(i, 'esac') && atCommandStart(i)) {
       if (cases > 0) cases--;
       emit(c);
     } else emit(code && /[;&|\n]/.test(c) ? SEP : c);
