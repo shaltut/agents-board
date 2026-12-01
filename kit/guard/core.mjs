@@ -4926,7 +4926,26 @@ function fenceWriteOne(command, statements = false) {
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   const printed = lonePrint(command);
+  if (!statements && views.some((view) => feedsStrictly(view, printed))) return FENCE; // #5113
   return views.some((view) => segmentsWrite(view, printed, parent, statements)) ? FENCE : null;
+}
+// #5113 round three: when a command feeds the value of a fenced folder variable into anything (a pipe, a here-string, a redirect in),
+// no later stage, loop, brace group or subshell may write, remove or run code on it: a writer refuses unless its target is a literal
+// word, and a stage that runs inline code (a shell -c, perl -e, python -c, node -e, an awk program, eval, a .NET call in a script block)
+// refuses. Accepted cost: a command that pipes the folder name somewhere and also writes to a computed target refuses. Each segment is
+// looked at once: linear
+const FED_VALUE = new RegExp(XDG_VALUE.source, 'i');
+const FED_INLINE_CODE = /(?<![\w.\/$-])(?:(?:ba|da|z|k|a|mk|tc|c)?sh|pwsh|powershell|perl|ruby|python[\d.]*|py|node|nodejs|deno|bun|php|lua)(?:\.exe)?[ 	]+(?:-[\w-]*[ 	]+)*-{1,2}(?:[a-zA-Z]*[ceCEn][a-zA-Z]*|command|eval|exec)(?![\w-])|(?<![\w.\/$-])(?:awk|gawk|mawk|nawk|eval|iex|invoke-expression)(?![\w.-])/i;
+const FED_DOTNET_CALL = /\[[\w.]+\]::[ 	]*(?:delete|move|write\w*|copy|create\w*|set\w*|append\w*|replace)|\.(?:delete|moveto|copyto|create\w*)\(/i;
+function feedsStrictly(text, printed) {
+  if (!FED_VALUE.test(text) || !/[|<]/.test(text)) return false;
+  for (const { 0: seg } of text.matchAll(SEGMENTS)) {
+    if (FED_INLINE_CODE.test(seg) || FED_DOTNET_CALL.test(seg)) return true;
+    // a writer whose target is not a literal word: a variable, a substitution, or what a pipe hands it (xargs)
+    if (writes(seg, printed, () => false) && (/[$`]|<\(/.test(seg.replace(FED_VALUE, '')) || XARGS.test(seg))) return true;
+    for (const m of seg.matchAll(REDIRECT_TARGET)) if (/[$`]/.test(m[1] ?? '') && !FED_VALUE.test(m[1] ?? '')) return true;
+  }
+  return false;
 }
 const FED_LOOP_HEAD = /^\s*(?:(?:do|then|else)\s+)?(?:while|until|for|select)(?![\w-])/;
 const FED_LOOP_DONE = /^\s*done(?![\w-])/;

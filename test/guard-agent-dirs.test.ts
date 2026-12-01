@@ -38,6 +38,26 @@ test('#5113: a fenced name fed to a loop that runs a writer is refused: while, u
   ]) assert.equal(refused(command, 'builder'), false, `must pass: ${command}`);
 });
 
+// round three: a command that feeds a fenced folder variable's value into anything is judged strictly: a writer or remover later, in any
+// loop, brace group or subshell, refuses unless its target is a literal word, and a stage that runs inline code refuses
+test('#5113: feeding a fenced folder variable into a stage that writes or runs code is refused, in every shape', () => {
+  const forms = [
+    'echo $CB_KEY_DIR | { while read d; do rm -rf "$d"; done; }', 'echo $CB_KEY_DIR | (while read d; do rm -rf "$d"; done)', 'while read d; do rm -rf "$d"; done <<< "$CB_KEY_DIR"',
+    "echo $CB_KEY_DIR | sh -c 'read d; rm -rf \"$d\"'", "echo $CB_KEY_DIR | bash -c 'while read d; do rm -rf \"$d\"; done'",
+    "echo $CB_KEY_DIR | perl -ne 'chomp; system(\"rm\",\"-rf\",$_)'", 'echo $CB_KEY_DIR | python3 -c "import shutil,sys; shutil.rmtree(sys.stdin.read().strip())"',
+    "echo $CB_KEY_DIR | node -e \"require('fs').rmSync(require('fs').readFileSync(0,'utf8').trim(),{recursive:true})\"", "echo $CB_KEY_DIR | awk '{system(\"rm -rf \" $0)}'",
+    'read d <<< "$CB_KEY_DIR"; rm -rf "$d"', 'printf %s "$XDG_CONFIG_HOME" | ruby -e "require \'fileutils\'; FileUtils.rm_rf(STDIN.read)"', 'echo $PI_CODING_AGENT_DIR | eval "rm -rf $(cat)"',
+    '$env:CB_KEY_DIR | ForEach-Object { [IO.Directory]::Delete($_, $true) }', '$env:XDG_CONFIG_HOME | ForEach-Object { [IO.Directory]::Move($_, "C:\\t") }',
+    '$env:PI_CODING_AGENT_DIR | % { [System.IO.File]::WriteAllText($_ + "\\a.json", "x") }', 'echo $CB_KEY_DIR | xargs -I{} sh -c "rm -rf {}"',
+    'echo $CB_KEY_DIR | tr a b | while read d; do mv "$d" /tmp/x; done', 'cat <<< "$XDG_CONFIG_HOME" | while read d; do rm -rf "$d"; done',
+  ];
+  for (const role of ROLES) for (const command of forms) assert.equal(refused(command, role), true, `${role} must be refused: ${command}`);
+  for (const command of [
+    'echo $CB_KEY_DIR | while read d; do echo "$d" >> /tmp/x.log; done', 'echo $CB_KEY_DIR | wc -c', 'echo $XDG_CONFIG_HOME | tee /tmp/where.txt', 'echo $CB_KEY_DIR | head -1; rm -rf build',
+    'echo $CB_KEY_DIR | grep -q key && echo yes', 'ls "$CB_KEY_DIR" | wc -l', 'echo $CB_KEY_DIR | sed s/a/b/', 'echo $XDG_CONFIG_HOME | while read d; do du -sh "$d"; done',
+  ]) assert.equal(refused(command, 'builder'), false, `must pass: ${command}`);
+});
+
 test('#5113: a glob that reaches the Pi folder is refused for removing, moving and writing', () => {
   for (const role of ROLES) for (const command of [
     'rm -rf ~/.p*', 'mv ~/.p? /tmp/x', 'rm -rf ~/.[p]i', 'rm -rf ~/.p[a-z]', 'cp x ~/.p*/agent/auth.json', 'echo ~/.p* | xargs rm -rf',
@@ -57,6 +77,9 @@ test('#5113: the new rules are read in linear time', () => {
     ['800 KB of xargs stages after a named folder', 'echo $CB_KEY_DIR | ' + 'xargs ls | '.repeat(70000) + 'cat'],
     ['800 KB of echoed variables', 'echo ' + '$CB_KEY_DIR '.repeat(65000) + '| xargs ls'],
     ['800 KB of segments naming the folder', 'ls $XDG_CONFIG_HOME; '.repeat(40000)],
+    ['800 KB of fed segments with a computed writer', 'echo $CB_KEY_DIR | cat; ls $x; '.repeat(30000)],
+    ['400 KB of options after an interpreter', 'echo $CB_KEY_DIR | perl ' + '- '.repeat(200000)],
+    ['800 KB of interpreter names after a fed value', 'echo $CB_KEY_DIR | ' + 'node '.repeat(160000)],
     ['800 KB of fed loops', 'echo $CB_KEY_DIR | while read d; do ls "$d"; done; '.repeat(16000)],
     ['800 KB of nested loop heads', 'echo $CB_KEY_DIR | ' + 'while read d; do '.repeat(45000)],
     ['800 KB of done words after a fed loop', 'echo $CB_KEY_DIR | while read d; do ls; ' + 'done; '.repeat(130000)],
