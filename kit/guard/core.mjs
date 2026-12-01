@@ -4700,10 +4700,72 @@ function peeledFence(raw) {
     const read = ansiRead(inner);
     const why = (read === inner ? null : fenceRead(read)) ?? (inner === raw ? null : fenceRead(inner));
     if (why) return why;
+    // #5126: a substitution or parameter glued into a name inside the layer is a wildcard there (the layer is read as typed)
+    if (inner !== raw) {
+      const glued = gluedAsGlob(inner);
+      const gluedWhy = glued === inner ? null : globbed(glued, fenceRead);
+      if (gluedWhy) return gluedWhy;
+    }
   }
   return null;
 }
-const fenceWrite = (raw) => fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw) ?? globbed(raw, fenceRead);
+// #5126: a substitution or a parameter glued into a word (set$()tings.json, ho${z}oks.json, ~/.claude-b$(true)oard, set$@tings) is
+// filled in by the shell with something the guard cannot know: with nothing, it leaves the fenced name; with a letter, it can spell
+// one. Read as a wildcard, as #4835 reads one: the word is judged as each fenced file it could be. A substitution or parameter is
+// glued when a letter, digit, dot, underscore or hyphen touches it on either side (a / or a blank beside it is not: ~/.claude/$f and
+// $(pwd)/dist stay as they were). Single-quoted text is literal and not read. One pass, a bounded body per substitution: linear
+const GLUE_NAME = /[\w.-]/;
+function gluedAsGlob(raw) {
+  if (!/[$`]/.test(raw)) return raw;
+  let out = '', last = 0;
+  const n = raw.length;
+  for (let i = 0; i < n; i++) {
+    const c = raw[i];
+    if (c === "'") {
+      const end = raw.indexOf("'", i + 1);
+      i = end < 0 ? n : end;
+      continue;
+    }
+    if (c === '\\') {
+      i++;
+      continue;
+    }
+    let end = -1;
+    if (c === '$') {
+      const d = raw[i + 1];
+      if (d === '(' || d === '{') {
+        // the matching close, bounded: a body longer than 2000 characters or one that does not close is not read as one
+        const open = d, close = d === '(' ? ')' : '}';
+        let depth = 0;
+        for (let j = i + 1; j < n && j - i <= 2000; j++) {
+          if (raw[j] === open) depth++;
+          else if (raw[j] === close && --depth === 0) {
+            end = j + 1;
+            break;
+          }
+        }
+      } else if (d !== undefined && /[A-Za-z_@*0-9?!#$-]/.test(d)) {
+        end = i + 2;
+        if (/[A-Za-z_]/.test(d)) while (end < n && /\w/.test(raw[end])) end++;
+      }
+    } else if (c === '`') {
+      const j = raw.indexOf('`', i + 1);
+      if (j > 0 && j - i <= 2000) end = j + 1;
+    }
+    if (end < 0) continue;
+    const before = raw[i - 1] ?? ' ', after = raw[end] ?? ' ';
+    if (GLUE_NAME.test(before) || GLUE_NAME.test(after)) {
+      out += raw.slice(last, i) + '*';
+      last = end;
+    }
+    i = end - 1;
+  }
+  return last === 0 ? raw : out + raw.slice(last);
+}
+const fenceWrite = (raw) => {
+  const glued = gluedAsGlob(raw);
+  return fenceRead(raw) ?? codeRead(raw) ?? peeledFence(raw) ?? globbed(raw, fenceRead) ?? (glued === raw ? null : globbed(glued, fenceRead));
+};
 // #5111: a separator inside a quoted target ends no command, but the segments are cut there, which leaves the writer in
 // one piece and the file's name in the next. A second reading, judged as well as the first, never instead, holds such a
 // word together: a quoted word with no blank in it, and, in any quoted string, a piece of a path that /.. takes out

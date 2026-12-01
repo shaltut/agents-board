@@ -39,7 +39,7 @@ test('#5126: a substitution or parameter glued into a fenced name is a wildcard:
     ['cp x ~/.claude/set$zz.json', 'x'], ['cp x ~/.claude/$()settings.json', 'x'], ['cp x ~/.claude/settings.json$()', 'x'], ['cp x ~/.claude/settings$().json', 'x'], ['cp x ~/.claude/set${z:-}tings.json', 'x'],
     ['cp x ~/.claude/set$(echo a b)tings.json', 'x'], ['cp x ~/.claude/s$(true)e$(true)t$(true)tings.json', 'x'], ['echo x > ~/.claude/set$()tings.json', 'x'], ['echo x | tee ~/.codex/ho$()oks.json', 'x'],
   ].map(([c]) => c);
-  const layer = (c: string) => [c, `bash -c '${c.replace(/'/g, `'\\''`)}'`, `eval '${c.replace(/'/g, `'\\''`)}'`, `sh -c "${c.replace(/(["\\$${BT}])/g, '\\$1')}"`, `bash -c 'bash -c '\\''${c.replace(/'/g, '').replace(/\\/g, '')}'\\'''`];
+  const layer = (c: string) => [c, `bash -c '${c.replace(/'/g, `'\\''`)}'`, `eval '${c.replace(/'/g, `'\\''`)}'`, `sh -c "${c.replace(/(["\\$`])/g, '\\$1')}"`, `bash -c 'bash -c '\\''${c.replace(/'/g, '').replace(/\\/g, '')}'\\'''`];
   const refused = names.flatMap(layer);
   const allowed = [
     'cp a$()b c', 'cp x ~/.claude/$f', 'cp x ~/.claude/${f}', 'cp x "$HOME/.claude/$f"', 'ls ~/.claude/set$()tings.json', 'cat ~/.claude/set$()tings.json', 'echo $() > out.txt', 'ls $(pwd)/dist', 'cp $src dist/', 'cp x dist/set$()tings.json',
