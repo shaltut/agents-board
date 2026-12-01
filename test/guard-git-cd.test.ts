@@ -202,3 +202,31 @@ test('the tracker reads a long run of ) and of dots in linear time', () => {
   const big = t('cd x; cp a ' + ')'.repeat(200000) + 'x') + t('cd x; cp a ' + '.'.repeat(200000) + 'x');
   assert.ok(big < 8000 && big < 40 * Math.max(small, 25), `${small} ms then ${big} ms`);
 });
+
+// PR 342 round five
+test('an inline script run from a fenced folder is refused; from any other folder it is free', () => {
+  refused([
+    "cd .git && node -e \"require('fs').copyFileSync('a','hooks/pre-commit')\"", "cd .git && python3 -c \"open('hooks/pre-commit','w').write('x')\"", "cd .git/hooks && node -e \"require('fs').writeFileSync('pre-commit','x')\"",
+    "cd .claude && node -e \"require('fs').writeFileSync('settings.json','x')\"", "cd .git; pwsh -c \"Set-Content hooks/pre-commit x\"", "cd .claude; ruby -e \"File.write('settings.json','x')\"",
+    "pushd .git; node -e \"1\"", "cd .git && perl -e \"1\"",
+    "eval \"cd .git\"; node -e \"require('fs').writeFileSync('hooks/pre-commit','x')\"",
+  ]);
+  const ok = [
+    "cd src && node -e \"require('fs').writeFileSync('out.txt','x')\"", "cd x && python -c \"print(1)\"", "cd C:/w/x && node -e \"const s='see ~/.claude-board'; require('fs').writeFileSync('out.txt', s)\"",
+    "cd x && pwsh -c \"Get-ChildItem\"", "cd x && node -e \"console.log(process.argv[1])\" out.txt",
+  ];
+  for (const role of ROLES) for (const c of ok) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
+});
+
+test('a trailing backslash does not hide the last segment from the tracker', () => {
+  refused(['cd .git; cp x hooks/pre-commit' + BS, 'cd .git\ncp x hooks/pre-commit ' + BS, "echo a; cd .git; cp x hooks/pre-commit" + BS + BS + BS]);
+});
+
+test('a sentence quoted in a sed or other command is no write target after a cd', () => {
+  const ok = [
+    "cd sub && sed -e \"s#a#const f = join(p.root, 'opencode', 'opencode.json'); writeFileSync(f, x)#\" in.mjs > out.mjs",
+    "cd sub && sed -e 's#a#writeFileSync(join(root, \".git\", \"hooks\", \"pre-commit\"), x)#' in.mjs > out.mjs",
+  ];
+  for (const role of ROLES) for (const c of ok) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
+  refused(['cd .git && cp x "hooks/pre-commit"', "cd .git && cp x 'config'"]);
+});
