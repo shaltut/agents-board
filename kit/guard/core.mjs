@@ -5060,7 +5060,13 @@ function codeRead(raw, cwd) {
   return marked ? fenceWriteOne(marked, true, cwd) : null;
 }
 const fenceRead = pwshToo(rawAndJoined(fenceReadings));
-const fenceWrite = (raw, cwd, shell = null) => fenceRead(raw, cwd) ?? codeRead(raw, cwd) ?? homeRead(raw, cwd) ?? peeledFence(raw, cwd) ?? globbed(raw, (t) => fenceRead(t, cwd), FENCE, shell);
+// (#5126: judged again with each glued expansion read as a wildcard, and each unreadable one as a fenced file)
+const fenceWrite = (raw, cwd, shell = null) => {
+  const read = (t) => fenceRead(t, cwd);
+  const unread = [];
+  const glued = gluedAsGlob(raw, unread);
+  return read(raw) ?? codeRead(raw, cwd) ?? homeRead(raw, cwd) ?? peeledFence(raw, cwd) ?? globbed(raw, read, FENCE, shell) ?? (glued === raw ? null : globbed(glued, read, FENCE, shell, true)) ?? unreadWrite(raw, unread, cwd);
+};
 // #5106: after a cd home, or standing there, a relative .gemini or .agents is the home's, and a quote around the name or
 // after the home word names the same folder. One more reading writes both out
 const HOME_HINT = /gemini|agents/i;
@@ -5237,7 +5243,7 @@ function namesFenceAtSegment(bare) {
   return false;
 }
 const BASH_NAME = /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|ash|busybox|wsl)(?:\.exe)?(?![\w.-])/i;
-function globbed(raw, read, refusal = FENCE, shell = null) {
+function globbed(raw, read, refusal = FENCE, shell = null, glued = false) {
   // PowerShell's reading alone applies to PowerShell's own words: a command that names a bash or sh (a -c string handed to one) keeps both
   const escapes = shell !== 'powershell' || BASH_NAME.test(raw);
   if (!GLOB_CHAR.test(raw)) return null;
@@ -5269,10 +5275,18 @@ function globbed(raw, read, refusal = FENCE, shell = null) {
       if (starts.length >= 64) return refusal; // more folders before a wildcard than any real path has
       starts.push(at + 1);
     }
+    // (a word made of glued expansions: the text after each wildcard may be a fenced path of its own, ${z}.claude/settings.json)
+    if (glued) for (let at = bare.indexOf('*'); at >= 0 && starts.length < 64; at = bare.indexOf('*', at + 1)) if (!starts.includes(at + 1)) starts.push(at + 1);
     for (const start of starts) {
       const part = bare.slice(start).replace(/^(?:\$\{?(?:env:)?(?:home|userprofile)\}?)\//, '~/');
       const lit = /^[^*?[]*/.exec(part)[0];
-      if (lit.replace(/[^\w.~-]/g, '').length < 3 || lit === part) continue;
+      // (a word made of glued expansions, #5126, is also judged by the text after its last wildcard: .c*laude/settings.json)
+      // (that text, with no wildcard left, is judged as the plain path it is: a command that writes it refuses, .json or settings.json passes)
+      if (glued && lit === part && start > 0 && (fencePath(` ${part}`) || GIT_CONFIG_FILE.test(` ${part}`))) {
+        const why = read(raw.split(word).join(part));
+        if (why) return why;
+      }
+      if (lit === part || (lit.replace(/[^\w.~-]/g, '').length < 3 && !(glued && lit.length > 0 && part.replace(/^.*[*?[]/, '').replace(/[^\w.~-]/g, '').length >= 3 && fencedSamples().some((f) => f.toLowerCase().startsWith(lit))))) continue;
       const tokens = globTokens(part);
       for (const sample of fencedSamples()) {
         const low = sample.toLowerCase();
@@ -5479,6 +5493,102 @@ function peeledFence(raw, cwd) {
     const read = ansiRead(inner);
     const why = (read === inner ? null : fenceRead(read, cwd)) ?? (inner === raw ? null : fenceRead(inner, cwd));
     if (why) return why;
+    // #5126: a substitution or parameter glued into a name inside the layer is a wildcard there (the layer is read as typed)
+    if (inner !== raw) {
+      const unread = [];
+      const glued = gluedAsGlob(inner, unread);
+      const gluedWhy = (glued === inner ? null : globbed(glued, (t) => fenceRead(t, cwd), FENCE, null, true)) ?? unreadWrite(inner, unread, cwd);
+      if (gluedWhy) return gluedWhy;
+    }
+  }
+  return null;
+}
+// #5126: a substitution or a parameter glued into a word (set$()tings.json, ho${z}oks.json, ~/.claude-b$(true)oard, set$@tings) is
+// filled in by the shell with something the guard cannot know: with nothing, it leaves the fenced name; with a letter, it can spell
+// one. Read as a wildcard, as #4835 reads one: the word is judged as each fenced file it could be. A substitution or parameter is
+// glued when a letter, digit, dot, underscore or hyphen touches it on either side (a / or a blank beside it is not: ~/.claude/$f and
+// $(pwd)/dist stay as they were). Single-quoted text is literal and not read. One pass, a bounded body per substitution: linear
+const GLUE_NAME = /[\w.-]/;
+// the index after the close of an expansion whose body starts at from: quoted text and a backslash's next character are skipped (the
+// close inside "(" or "}" is no close); -1 when none within 2000 characters
+const GLUE_WORD_STOP = /[\s;&|<>]/g;
+function closeOf(raw, from, close) {
+  let depth = 1;
+  const end = Math.min(raw.length, from + 2000);
+  for (let j = from; j < end; j++) {
+    const c = raw[j];
+    if (c === '\\') j++;
+    else if (c === "'" && close !== '`') { while (++j < end && raw[j] !== "'"); }
+    else if (c === '"' && close !== '`') { while (++j < end && raw[j] !== '"') if (raw[j] === '\\') j++; }
+    else if (close === '`') { if (c === '`') return j + 1; }
+    else if (c === (close === ')' ? '(' : '{')) depth++;
+    else if (c === close && --depth === 0) return j + 1;
+  }
+  return -1;
+}
+function gluedAsGlob(raw, unread = []) {
+  if (!/[$`]/.test(raw)) return raw;
+  let out = '', last = 0;
+  const n = raw.length;
+  for (let i = 0; i < n; i++) {
+    const c = raw[i];
+    if (c === "'") {
+      const end = raw.indexOf("'", i + 1);
+      i = end < 0 ? n : end;
+      continue;
+    }
+    if (c === '\\') {
+      i++;
+      continue;
+    }
+    let end = -1, opened = false;
+    if (c === '$') {
+      const d = raw[i + 1];
+      if (d === '(' || d === '{') {
+        opened = true;
+        end = closeOf(raw, i + 2, d === '(' ? ')' : '}');
+      } else if (d !== undefined && /[A-Za-z_@*0-9?!#$-]/.test(d)) {
+        end = i + 2;
+        if (/[A-Za-z_]/.test(d)) while (end < n && /\w/.test(raw[end])) end++;
+      }
+    } else if (c === '`') {
+      opened = true;
+      end = closeOf(raw, i + 1, '`');
+    }
+    // an expansion that does not close within the bound (or at all) is read as one: the rest of its word is a wildcard
+    if (opened && end < 0) {
+      GLUE_WORD_STOP.lastIndex = i + 2;
+      end = GLUE_WORD_STOP.exec(raw)?.index ?? n;
+      // (an unclosed backtick is no hit: PowerShell's own escape is a backtick; one whose body runs past the bound is)
+      if (unread.length < 8 && (c !== '`' || raw.length - i > 2000)) {
+        let from = i;
+        while (from > 0 && !/[\s;&|<>]/.test(raw[from - 1])) from--;
+        unread.push([from, end]);
+      }
+      out += raw.slice(last, i) + '*';
+      last = end;
+      i = end - 1;
+      continue;
+    }
+    if (end < 0) continue;
+    const before = raw[i - 1] ?? ' ', after = raw[end] ?? ' ';
+    if (GLUE_NAME.test(before) || GLUE_NAME.test(after)) {
+      out += raw.slice(last, i) + '*';
+      last = end;
+    }
+    i = end - 1;
+  }
+  return last === 0 ? raw : out + raw.slice(last);
+}
+// (the ruling on PR 378: a word that holds an expansion the guard cannot read, one past the bound or one that never closes, is judged as
+// each kind of fenced file it could be: a command that writes its target refuses, one that only reads it does not)
+const UNREAD_TARGETS = ['.claude/settings.json', '.claude-board/guard/core.mjs', '.codex/hooks.json', '.git/hooks/pre-commit', '.pi/agent/settings.json', '.opencode/plugins/x.js', '.gemini/settings.json', '.agents/hooks.json'];
+function unreadWrite(raw, unread, cwd) {
+  for (const [from, to] of unread) {
+    for (const target of UNREAD_TARGETS) {
+      const why = fenceRead(raw.slice(0, from) + target + raw.slice(to), cwd);
+      if (why) return why;
+    }
   }
   return null;
 }
