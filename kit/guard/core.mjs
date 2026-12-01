@@ -2876,7 +2876,7 @@ function opensAtEnd(raw, k) {
   const at = rest.indexOf('$(');
   // a case word anywhere from the opener on (glued to $(, {, && or ;, or inside backticks): its labels end in a lone ), so the end
   // is not worked out
-  return at < 0 || /(?<![w.-])case(?![w-])/.test(rest.slice(at)) || 1 + readParens(rest.slice(at + 2)) > 0;
+  return at < 0 || /(?<![\w.-])case(?![\w-])/.test(rest.slice(at)) || 1 + readParens(rest.slice(at + 2)) > 0;
 }
 function cutsGitCall(seg) {
   const raw = seg.match(GIT_TOKEN) ?? [];
@@ -2888,6 +2888,7 @@ function cutsGitCall(seg) {
     if (t === '`') {
       if (ticks++ % 2 === 0) {
         filledWrites(raw, k, unread, false, cut);
+        if (raw.slice(k).filter((x) => x === '`').length % 2 === 1) return true; // (its closing backtick is in another segment: a cut inside it)
         if (/(?<![\w.-])case(?![\w-])/.test(raw.slice(k + 1).join(' '))) return true; // (a case label's ) is read as the end of a substitution)
       }
       continue;
@@ -2895,9 +2896,9 @@ function cutsGitCall(seg) {
     const u = unquote(t);
     // #4831: a substitution (in double quotes or bare) that this segment ends inside of: SEGMENTS cut it at a separator in it, so
     // what it prints, in the name place of a git call, is not seen with the words after it. Not provably closed: refused
-    if (/^"?(?:\$\(|\x60)/.test(t) && opensAtEnd(raw, k)) return true;
+    if (!t.startsWith("'") && /\$\(|\x60/.test(t) && opensAtEnd(raw, k)) return true; // (anywhere in the word: g$(...) too)
     // a bare $( is the tokens $ and ( : a case word after it is read as for a glued one
-    if (t === '$' && raw[k + 1] === '(' && (/(?<![\w.-])case(?![\w-])/.test(raw.slice(k + 2).join(' ')) || 1 + readParens(raw.slice(k + 2).join(' ')) > 0)) return true; // (or one this segment leaves open: a cut at && ; | inside it)
+    if (t.endsWith('$') && raw[k + 1] === '(' && (/(?<![\w.-])case(?![\w-])/.test(raw.slice(k + 2).join(' ')) || 1 + readParens(raw.slice(k + 2).join(' ')) > 0)) return true; // (or one this segment leaves open: a cut at && ; | inside it)
     if (/["']/.test(t) && /[\s;&|]/.test(u)) {
       const inner = u === t ? t.replace(/["']/g, '') : u;
       if (inner.length < t.length && (inner.match(SEGMENTS) ?? []).some(cutsGitCall)) return true;

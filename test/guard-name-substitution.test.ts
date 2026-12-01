@@ -49,6 +49,13 @@ test('a bare or backticked case in a substitution in the name place is refused b
   assert.equal(run('builder', 'nice $(case a in a) which git;; esac) status').allow, true);
 });
 
+// PR 372 round five: a letter glued before the opener; and a word that only contains case is no case
+test('a substitution anywhere in the word, glued to letters, is read as an opener', () => {
+  const subs = ['g$(true; echo it)', 'g$(case a in a) echo it;; esac)', '"g$(true; echo it)"', '"g$(case a in a) echo it;; esac)"', 'gi$(true; echo t)', 'x$(true&&case a in a) echo t;; esac)', 'g`true; echo it`', '"g`true; echo it`"'];
+  for (const role of ROLES) for (const s of subs) for (const w of ['nice ', '']) assert.equal(run(role, `${w}${s} checkout -- .claude/settings.json`).allow, false, `${role}: ${w}${s}`);
+  for (const c of ['ls .claude/settings.json "$(git rev-parse --show-toplevel)/test/cases"', 'cat testcases.json', 'cat lowercase.txt', 'echo "$(date) usecase"', 'nice g$(true; echo it) status', 'echo "$(echo showcase)" .claude/settings.json']) assert.equal(run('builder', c).allow, true, c);
+});
+
 test('many separators in substitutions are judged in linear time', () => {
   for (const c of [`nice ${'"$(a; b)" '.repeat(20000)}checkout -- .claude/s.json`, `nice "$(${'a; '.repeat(60000)}which git)" checkout -- .claude/s.json`]) {
     const t = process.hrtime.bigint();
