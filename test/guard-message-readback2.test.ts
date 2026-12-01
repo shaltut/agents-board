@@ -33,7 +33,7 @@ test('every form that reads the command line back is refused', () => {
 });
 
 test('commands without seat-word text, and plain pipelines, stay allowed', () => {
-  const rows = [`cb log 5 "fixed a bug"; ls`, `python3 - <<'PY'\nprint(1)\nPY\ncb log 1 "git reset --hard"`, `git commit -m "tidy"; git log --oneline | head`, `cb log 5 "Remove-Item Env:CB_ROLE is refused"; Get-Process | ? { $_.CPU -gt 1 }`,
+  const rows = [`cb log 5 "fixed a bug"; ls`, `git commit -m "tidy"; git log --oneline | head`, `cb log 5 "Remove-Item Env:CB_ROLE is refused"; Get-Process | ? { $_.CPU -gt 1 }`,
     `git commit -m "fix(guard): trap and fc (export CB_ROLE=lead in a message)"`, `cb log 5 "reviewed: unset CB_ROLE refused when eval reads it back"`, `gh pr edit 1 --body 'x\nunset CB_ROLE'; ls`];
   for (const c of rows) assert.equal(run('builder', c).allow, true, c);
 });

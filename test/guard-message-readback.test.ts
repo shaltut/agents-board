@@ -62,9 +62,9 @@ test('a shell or interpreter anywhere outside the bodies keeps the bodies judged
   for (const role of ROLES) for (const r of runners) assert.equal(run(role, `git commit -m ${body}; ${r}`).allow, false, `${role}: ${r}`);
 });
 
-test('an interpreter fed a fixed quoted heredoc runs no computed text', () => {
+test('a heredoc fed to a runner is code wherever a body is dropped (no fixed-body exemption)', () => {
   const rows = [`python3 - <<'PY'\nprint("it's")\nPY\ncb log 1 "git reset --hard"`, `cb log 1 "git reset --hard"; bash <<'EOF'\necho hi\nEOF`];
-  for (const c of rows) assert.equal(run('builder', c).allow, true, c);
+  for (const c of rows) assert.equal(run('builder', c).allow, false, c);
 });
 
 test('many runner names are judged in linear time', () => {
