@@ -4492,10 +4492,17 @@ function globbed(raw, read, refusal = FENCE, glued = false) {
       if (starts.length >= 64) return refusal; // more folders before a wildcard than any real path has
       starts.push(at + 1);
     }
+    // (a word made of glued expansions: the text after each wildcard may be a fenced path of its own, ${z}.claude/settings.json)
+    if (glued) for (let at = bare.indexOf('*'); at >= 0 && starts.length < 64; at = bare.indexOf('*', at + 1)) if (!starts.includes(at + 1)) starts.push(at + 1);
     for (const start of starts) {
       const part = bare.slice(start).replace(/^(?:\$\{?(?:env:)?(?:home|userprofile)\}?)\//, '~/');
       const lit = /^[^*?[]*/.exec(part)[0];
       // (a word made of glued expansions, #5126, is also judged by the text after its last wildcard: .c*laude/settings.json)
+      // (that text, with no wildcard left, is judged as the plain path it is: a command that writes it refuses, .json or settings.json passes)
+      if (glued && lit === part && start > 0 && (fencePath(` ${part}`) || GIT_CONFIG_FILE.test(` ${part}`))) {
+        const why = read(raw.split(word).join(part));
+        if (why) return why;
+      }
       if (lit === part || (lit.replace(/[^\w.~-]/g, '').length < 3 && !(glued && lit.length > 0 && part.replace(/^.*[*?[]/, '').replace(/[^\w.~-]/g, '').length >= 3 && fencedSamples().some((f) => f.toLowerCase().startsWith(lit))))) continue;
       const tokens = globTokens(part);
       for (const sample of fencedSamples()) {

@@ -124,3 +124,20 @@ test('#5126 round three: ordinary names with a leading variable stay allowed; an
   }
   assert.deepEqual(bad, []);
 });
+
+// PR 378 round three review (822a417): an expansion at the start of the word, ahead of a fenced name
+test('#5126 round four: an expansion before a fenced name is refused; .json, settings.json and .md stay allowed', () => {
+  const BT = '`';
+  const base = [
+    'cp x ${z}.claude/settings.json', 'cp x $(:).c$()laude/settings.json', 'echo x > ${z}.c$()laude/settings.json', 'cp x "${z}.claude/settings.json"', 'cp x "$(:).claude-board/guard/core.mjs"', 'cp x ${z}.codex/hooks.json',
+    `cp x ${BT}:${BT}.claude/settings.json`, 'mv x $z.claude/settings.json', 'tee ${z}.claude/settings.json',
+  ];
+  const refused = [...base, ...base.map((c) => `bash -c '${c.replace(/'/g, `'\''`)}'`), 'pwsh -c "Set-Content ${z}.claude/settings.json x"', 'pwsh "${z}.claude/settings.json"'];
+  const allowed = ['cp a.json "${z}.json"', 'cp x ${z}settings.json', 'cp x ${z}.md', 'cp x "$name.json"', 'cp x ${z}notes/a.md', 'cat ${z}.claude/settings.json', 'echo x > ${OUT}.json'];
+  const bad: string[] = [];
+  for (const role of ROLES) for (const shell of ['bash', 'powershell', undefined]) {
+    for (const c of refused) if (!c.startsWith('pwsh') && ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must refuse: ${c.slice(0, 70)}`);
+    for (const c of allowed) if (!ask(c, role, shell).allow) bad.push(`${role} ${shell ?? 'unnamed'} must allow: ${c.slice(0, 70)}`);
+  }
+  assert.deepEqual(bad, []);
+});
