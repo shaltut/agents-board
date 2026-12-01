@@ -3492,6 +3492,8 @@ const takesData = (code) => !/[$\x60(){}<\\\x22\x27]/.test(code) && code.split(/
 function runsOwnCode(words) {
   let i = 0;
   while (i < words.length && (cmdName(words[i]) === 'env' || ASSIGNMENT.test(words[i]))) i++;
+  // #4859: BASH_ENV and ENV name a file a shell runs first: /dev/stdin there makes its input commands, whatever its code
+  if (words.slice(0, i).some((x) => /^(?:BASH_ENV|ENV)=/i.test(unquote(x)))) return false;
   if (!CODE_SHELLS.has(cmdName(words[i] ?? ''))) return false;
   for (i++; /^-./.test(words[i] ?? '') && words[i] !== '--' && words[i] !== '-s'; i++) {
     if (/^-[a-z]*c$/.test(words[i])) return /^(?:\x22[^\x22]*\x22|\x27[^\x27]*\x27)$/.test(words[i + 1] ?? '') && takesData(words[i + 1].slice(1, -1));
@@ -3522,32 +3524,56 @@ function stdinFed(raw, segments) {
 const FEED_PRINTERS = new Set(['echo', 'printf', 'write-output', 'write-host']);
 // a word as it is handed on: quotes off (the $ of $'..' and $".." too), a written \n a new line, \x the character x
 const handedOn = (x) => unquote(x.replace(/^\$(?=[\x22\x27])/, '')).replace(/\\n/g, '\n').replace(/\\([^\n])/g, '$1');
-const PRINTF_SPEC = /%(?:%|[-+ #0]*[\d*]*(?:\.[\d*]+)?[a-zA-Z])/g;
-// the format is used again while arguments remain. Each round adds its own text, so the room bounds the work
-function printfOutput([format = '', ...args], room) {
+const PRINTF_SPEC = /%(?:%|[-+ #0]*[\d*]*(?:\.[\d*]*)?[a-zA-Z])/g;
+// #4859: the escapes printf (in its format and for %b) and echo -e turn into characters: \xHH, \NNN and \0NNN octal, \uHHHH,
+// \UHHHHHHHH, \a \b \e \f \n \r \t \v and \\; any other \x is x. A reading of its own beside handedOn's, which drops the
+// backslash and so loses the character (\x67 is g)
+const ESCAPES = { a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\' };
+const decodeEscapes = (t) => t.replace(/\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|0?([0-7]{1,3})|([\s\S]))/g,
+  (all, x, u, big, o, c) => {
+    const code = x ?? u ?? big;
+    if (code !== undefined) { const n = parseInt(code, 16); return n <= 0x10ffff ? String.fromCodePoint(n) : ''; }
+    if (o !== undefined) return String.fromCharCode(parseInt(o, 8) & 255);
+    return ESCAPES[c] ?? c;
+  });
+const unquoted = (x) => unquote(x.replace(/^\$(?=[\x22\x27])/, ''));
+// the format is used again while arguments remain. Each round adds its own text, so the room bounds the work. decode: the
+// escapes are read as printf reads them (#4859); a precision (%.4s) cuts the argument to that many characters
+function printfOutput([format = '', ...args], room, decode = false) {
   let out = '', next = 0;
+  const text = decode ? decodeEscapes(unquoted(format)) : handedOn(format);
   for (;;) {
     const before = next;
-    out += format.replace(PRINTF_SPEC, (s) => (s === '%%' ? '%' : args[next++] ?? ''));
+    out += text.replace(PRINTF_SPEC, (spec) => {
+      if (spec === '%%') return '%';
+      let v = args[next++] ?? '';
+      if (decode && spec.endsWith('b')) v = decodeEscapes(unquoted(v));
+      else v = handedOn(v);
+      const cut = /\.(\d+)[a-zA-Z]$/.exec(spec);
+      if (cut) v = v.slice(0, Number(cut[1]));
+      else if (/\.[a-zA-Z]$/.test(spec)) v = '';
+      return v;
+    });
     if (out.length > room) return null;
     if (next === before || next >= args.length) return out;
   }
 }
-function fedLines(seg) {
+function fedLines(seg, decode = false) {
   const w = seg.replace(/<<</g, ' <<< ').match(GIT_TOKEN) ?? [];
-  const lines = new Set(w.flatMap((x, i) => (/[\x22\x27]/.test(x) || w[i - 1] === '<<<' ? [handedOn(x)] : [])));
+  const hand = (x) => (decode ? decodeEscapes(unquoted(x)) : handedOn(x));
+  const lines = new Set(w.flatMap((x, i) => (/[\x22\x27]/.test(x) || w[i - 1] === '<<<' ? [hand(x)] : [])));
   const at = w.findIndex((x) => FEED_PRINTERS.has(cmdName(x)));
   if (at >= 0) {
     const name = cmdName(w[at]);
     let from = at + 1;
     if (name === 'printf') {
       while (w[from] === '-v' || w[from] === '--') from += w[from] === '-v' ? 2 : 1;
-      const out = printfOutput(w.slice(from).map(handedOn), 4 * seg.length + 1000);
+      const out = printfOutput(w.slice(from), 4 * seg.length + 1000, decode);
       if (out === null) return null;
       lines.add(out);
     } else {
       while ((name === 'echo' ? /^-[neE]+$/ : /^-\w+$/).test(w[from] ?? '')) from++;
-      lines.add(w.slice(from).map(handedOn).join(' '));
+      lines.add(w.slice(from).map(hand).join(' '));
     }
   }
   return [...lines].join('\n');
@@ -3564,9 +3590,11 @@ function fedPayloads(command) {
   const out = [];
   for (const [k, m] of segments.entries()) {
     if (!fed(k)) continue;
-    const text = fedLines(m[0]);
-    if (text === null) return null;
-    if (text && text !== m[0]) out.push(text);
+    for (const decode of [false, true]) {
+      const text = fedLines(m[0], decode);
+      if (text === null) return null;
+      if (text && text !== m[0] && !out.includes(text)) out.push(text);
+    }
   }
   return out;
 }
