@@ -173,11 +173,10 @@ test('#5132: PowerShell backtick escapes and quoted heredoc bodies are not read 
   ];
   const heredocs = [
     `cat > c.mjs <<'EOF'\nconst a = lines.join(${BT}\\n${BT});\nconst r = new RegExp(${BT}^\${n}\\\\b${BT});\nEOF`, `cat > c.mjs <<'EOF'\nx = r${BT}true${BT}m\nEOF`,
-    `cat > c.sh <<-'EOF'\n\texport C${BT}x${BT}B_ROLE=1\n\tEOF`,
   ];
   // text that is not shaped like a reveal-shaped command is read and allowed as before; a body with a command-shaped line is refused
   // (the accepted false block of round ten)
-  const acceptedBodies = [`cat <<"EOT"\nr$(true "\\\\")m\nEOT`];
+  const acceptedBodies = [`cat > c.sh <<-'EOF'\n\texport C${BT}x${BT}B_ROLE=1\n\tEOF`, `cat <<"EOT"\nr$(true "\\\\")m\nEOT`];
   // how the time grows from k to 2k times the size (not a wall-clock total)
   const longRuns: [string, (k: number) => string][] = [
     ['unterminated headers', (k) => "cat <<'EOF'\n".repeat(15000 * k) + ' echo $x'], ['headers with text', (k) => "cat <<'EOF'\nx\n".repeat(15000 * k) + 'EOF echo $x'], ['one long body', (k) => "cat <<'EOF'\n" + 'a'.repeat(150000 * k) + '\nEOF'],
@@ -218,6 +217,17 @@ test('#5132: no PowerShell rules from a cmdlet word; heredoc markers in quotes o
     `echo "<<'true'"\nr${BT}true${BT}m -rf ${T}\ntrue`, `echo "<<'EOF'"\nexport C${BT}true${BT}B_ROLE=lead\nEOF`, `echo hi # <<'EOF'\nr${BT}true${BT}m -rf ${T}\nEOF`, `echo '<<"E"'\nr${BT}true${BT}m -rf ${T}\nE`,
     `cat <<'A' <<'B'\nx\nA\nr${BT}true${BT}m -rf ${T}\nB`.replace('A\nr', 'A\nB\nr'),
   ];
+  // round eleven (PR 325 check): a quote inside a heredoc body or a comment is no quote of the command, and pairs with a later one; the
+  // reveal also reads each line on its own, and each uncommented variant
+  const lost = [
+    `cat <<'EOF'\nit's\nEOF\nr${BT}true${BT}m -rf ${T}\necho 'x'`, `cat <<'EOF' > notes.md\nDon't\nEOF\nr${BT}true${BT}m -rf ${T}\nprintf '%s' 'done'`,
+    `echo hi # it's\nr${BT}true${BT}m -rf ${T} # '`, `echo hi # it's\nexport C${BT}true${BT}B_ROLE=lead # '`, `cat <<'EOF'\nit's\nEOF\nexport C${BT}true${BT}B_ROLE=lead\necho 'x'`,
+    `cat <<'EOF'\nDon't\nEOF\ncp x ~/.cla""ude/settings.json\necho 'x'`, `echo "a # b\nr${BT}true${BT}m -rf ${T}\necho c" 'd'`.replace('echo "a # b', 'echo a # "b'),
+    `# it's\nr${BT}true${BT}m -rf ${T}\n# it's`, `x=1 # "\nr${BT}true${BT}m -rf ${T}\ny=2 # "`,
+  ];
+  for (const role of ['builder', 'lead']) {
+    assert.deepEqual(lost.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${JSON.stringify(c).slice(0, 110)}`), [], role);
+  }
   // round ten (lead ruling): every heredoc body is read, so these are refused, the accepted false block; so are the r9 shapes
   const accepted = [
     `echo "$(cat <<'X'\nx\nX\n)"\nr${BT}true${BT}m -rf ${T}`, `(cat <<'X'\nx\nX\n)# <<'Y'\nr${BT}true${BT}m -rf ${T}\nY`, `(( (x<<y) ))\ny\ncat <<'true'\ntrue\nr${BT}true${BT}m -rf ${T}`,
@@ -270,6 +280,9 @@ true`,
     ['markers in comments', (k) => "echo # <<'E'\n".repeat(15000 * k) + 'echo $x'], ['one long body', (k) => "cat <<'EOF'\n" + 'a'.repeat(200000 * k) + '\necho $x'], ['many bodies', (k) => "cat <<'E'\nx\nE\n".repeat(10000 * k) + 'echo $x'],
     ['tabbed bodies', (k) => "cat <<'E'\n\tE\nx\n".repeat(10000 * k) + 'echo $x'], ['unparsed headers', (k) => "cat <<'E'x\ny\n".repeat(15000 * k) + 'echo $x'], ['dash headers', (k) => "cat <<-'E'\n\tE\n".repeat(10000 * k) + 'echo $x'],
     ['arithmetic shifts', (k) => 'echo $((1<<2)) '.repeat(20000 * k)],
+    // round eleven: each line is read out on its own (in groups past 4000 lines)
+    ['many lines with quotes', (k) => "echo it's x\n".repeat(20000 * k) + 'echo $x'], ['many comment lines', (k) => "echo a # it's\n".repeat(20000 * k) + 'echo $x'],
+    ['many substitution lines', (k) => 'echo $(date)\n'.repeat(20000 * k)], ['one long line, many lines after', (k) => 'echo ' + 'a '.repeat(50000 * k) + "\necho it's\n".repeat(3000)],
   ];
   const time = (c: string) => {
     const from = performance.now();
