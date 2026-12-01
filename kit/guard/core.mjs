@@ -7115,7 +7115,8 @@ export function evaluate(req) {
         // #5165: the text with the words of a set -- put where "$@", $@ and $N name them is one more reading beside the revealed one, never in
         // place of it (a quote in the set's words can change how the rest pairs)
         const spliced = spliceSet(written);
-        if (spliced !== written) readOut.push(revealed(spliced, shell));
+        let splicedShown = null;
+        if (spliced !== written) readOut.push((splicedShown = revealed(spliced, shell)));
         for (const v of withUncommented(written)) {
           if (v !== written) readOut.push(revealed(v, shell));
           if (v.includes('\n')) readOut.push(revealedByLine(v, shell));
@@ -7125,7 +7126,7 @@ export function evaluate(req) {
         const inner = [...new Set([...new Set([written, ...readOut])].flatMap((r) => innerCommands(stripMessages(r))))];
         if (inner.length > MAX_SPLIT_STRINGS) return block('input', TOO_MANY_STRINGS);
         // #4777: and each again without the comments that hold a quote. #5114: and with split command words read bare
-        for (const text of [...new Set([written, ...readOut, bareCommands(shown), ...inner])].flatMap(withUncommented)) {
+        for (const text of [...new Set([written, ...readOut, bareCommands(shown), ...(splicedShown === null ? [] : [bareCommands(splicedShown)]), ...inner])].flatMap(withUncommented)) {
           const danger = check(sparePatterns(text, shell)); // #4923
           if (danger) return block('dangerous', danger);
           const branch = protectedPush(text, Array.isArray(protectedBranches) ? protectedBranches : []);
