@@ -956,10 +956,19 @@ function plainWordsKept(command) {
 }
 // a third reading (round eight): ${...} dropped whole, then the marks of $( ) and backticks, quotes, backslashes, braces and commas REMOVED, not
 // blanked, so a flag spelled inside a substitution (p=$(git -{-,}exec-path), $(git --ex${e}ec-path), pwsh git --e`xec-pat`h) reads as one word
+// (round nine) over k = 0..3: the innermost $( ), ${ } and backtick pair dropped k times first (an empty substitution inside an outer one:
+// p=$(git --e$(true)xec-path), --e$(:;)xec-path, pwsh $(git --e$(@())xec-path)), then the marks removed. Four readings, each linear
+const GONE_INNER = /\$\((?:[^()$`]|\$(?![({])|\([^()]*\))*\)|\$\{[^{}]*\}|`[^`]*`/g;
 function plainWordsGone(command) {
   let text = command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ');
-  for (let pass = 0; pass < 4 && /\$\{/.test(text); pass++) text = text.replace(/\$\{[^{}]*\}/g, '');
-  return text.replace(/\$\(|[)(`"'\\{},]/g, (m) => (m === '(' ? ' ' : '')).split(/[\s;&|<>]+/);
+  const words = [];
+  for (let k = 0; k < 4; k++) {
+    words.push(...text.replace(/\$\(|[)(`"'\\{},]/g, (m) => (m === '(' ? ' ' : '')).split(/[\s;&|<>]+/));
+    const next = text.replace(GONE_INNER, '');
+    if (next === text) break;
+    text = next;
+  }
+  return words;
 }
 // the whole command is git, global options (-c and -C take a value) and --exec-path, then at most an output redirect
 function isExecPathPrint(plain) {

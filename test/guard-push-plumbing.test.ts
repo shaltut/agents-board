@@ -132,3 +132,13 @@ test('#5251 round eight: --exec-path spelled inside $( ) or with braces, ${} and
   const allowed = ['git --exec-path', 'p=$(git rev-parse HEAD); echo $p', 'echo ${HOME} $(pwd)', 'git log --oneline -n 3'];
   eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)]);
 });
+
+// round nine (PR 366 review at d8b252c): an empty substitution inside an outer one
+test('#5251 round nine: --exec-path with a substitution or expansion spelled inside an outer substitution is refused', () => {
+  const refused = [
+    'p=$(git --e$(true)xec-path); echo $p', 'echo "$(git --e$(true)xec-path)"', 'git --e$(echo)xec-path', 'git --e$(:;)xec-path', 'git --e"$(:)"xec-path', 'pwsh -c "$p = $(git --e$(@())xec-path)"',
+    'p=$(git --e$(true)xec-$(true)path)', 'p=$(git --e${e}xec-pa$(true)th)', 'p=$(git --e`true`xec-path)',
+  ];
+  const allowed = ['git --exec-path', 'p=$(git rev-parse HEAD); echo $(date)', 'echo $(pwd) ${HOME}', 'git log --oneline'];
+  eachRole((role) => [...refused.filter((c) => ask(c, role).allow).map((c) => `must refuse: ${c}`), ...allowed.filter((c) => !ask(c, role).allow).map((c) => `must allow: ${c}`)]);
+});
