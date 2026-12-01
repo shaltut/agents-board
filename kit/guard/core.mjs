@@ -247,6 +247,8 @@ const ANY_HEADER = /<<-?[ \t]*(["']?)\\?([A-Za-z_]\w*)\1/y;
 export function uncommented(text, bodies = false) {
   if (!text.includes('#') && !(bodies && text.includes('<<'))) return text;
   const ends = lineIndex(text, END_LINE), open = [], pending = [];
+  // a body's quote can hide only what a quote after the body pairs with, so no later quote: no extra reading
+  const lastQuote = bodies ? Math.max(text.lastIndexOf('"'), text.lastIndexOf("'")) : -1;
   let out = '', done = 0, i = 0, ansi = true, block = true;
   const comment = (to) => {
     const said = text.slice(i, to);
@@ -260,7 +262,7 @@ export function uncommented(text, bodies = false) {
       for (const id of pending) {
         const e = ends(id, at);
         // bodies: the body goes (its end line stays), in this reading only; the command as written holds it
-        if (bodies && e && /["']/.test(text.slice(at, e[0]))) { out += text.slice(done, at); done = e[0]; }
+        if (bodies && e && lastQuote >= e[1] && /["']/.test(text.slice(at, e[0]))) { out += text.slice(done, at); done = e[0]; }
         at = e?.[1] ?? at;
       }
       pending.length = 0;
