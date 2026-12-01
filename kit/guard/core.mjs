@@ -1540,37 +1540,87 @@ function gitConfigFileWriteOne(command, statements = false) {
   const views = statements ? [text] : [...heldViews(text, true), ...(standing === text ? [] : heldViews(standing, true))];
   return views.some((view) => segmentsWriteGit(view, named, target, judge)) ? GIT_CONFIG_WRITE : null;
 }
+// what may stand before a cd on its segment: a bracket, a shell keyword, builtin or command (and their options), a prefix
+// assignment (CDPATH=. cd x), a case arm (case x in x) cd .git) or a later arm (x) cd .git)
+const CD_PREFIX = /^[\s({]*(?:(?:(?:if|then|else|elif|do|while|until|time|!)(?![\w.-])\s*|(?:builtin|command)(?![\w.-])(?:\s+-\w+)*\s*|[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|[^\s;&|)]*)\s+(?=\S)|case\s+\S+\s+in\s+|[\w*|.-]+\)\s+(?=\S))){0,16}/i;
+// the move words, alone or with an argument; a bare one is a cd to the home folder, a bare pushd swaps
+const MOVE_WORD = /^(?:cd|chdir|pushd|set-location|push-location|sl)(?![\w.-])/i;
+const EVAL_MOVE = /^eval(?![\w.-])[\s\S]{0,2000}?(?:^|[\s;&"'(])(?:cd|chdir|pushd|popd|set-location|sl|push-location)(?![\w-])/i;
+const POP_WORD = /^(?:popd|pop-location)(?![\w.-])/i;
+const STACK_N = /^[+-]\d{1,4}$/;
+// the positions in a segment that sit inside quotes (a > there is text); one pass
+function quotedMask(seg) {
+  const mask = new Uint8Array(seg.length);
+  let quote = '';
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i];
+    if (quote) {
+      mask[i] = 1;
+      if (c === '\\' && quote === '"') { if (i + 1 < seg.length) mask[++i] = 1; } else if (c === quote) quote = '';
+    } else if (c === '"' || c === "'") { quote = c; mask[i] = 1; }
+  }
+  return mask;
+}
 // Follow the folder through a command's segments, and ask hit(cwd, word) of each write target: a redirect's, or a writer's own.
 // cwd is the folder as segments (see cwdStep) or UNKNOWN_CWD; hit is only asked once the shell has left where it started or
 // does not know where it stands. Subshell parentheses scope a cd, a variable that holds a folder (d=.git; cd $d) is read.
+// The directory stack is followed with its rotations (a bare pushd swaps, pushd +N and -N rotate, popd +N removes one); a
+// move the tracker cannot follow (eval text, pushd -n, a stack entry that is not there) leaves the folder unknown.
 function cwdWrites(text, hit) {
   const reads = plainReads(text);
   const parens = [], vars = new Map(); // the folder at each open ( ; name -> word of a plain assignment
-  let cwd = [], previous = [], stack = [];
+  let cwd = [], previous = [], stack = []; // stack: the saved folders, the latest last (bash's dirs without its first entry)
+  const dirs = () => [cwd, ...stack.toReversed()];
+  const setDirs = (d) => { cwd = d[0] ?? []; stack = d.slice(1).toReversed(); };
+  const rotate = (d, i) => d.slice(i).concat(d.slice(0, i));
   for (const { 0: seg, index } of text.matchAll(SEGMENTS)) {
     for (let n = (/^\s*(\(+)/.exec(seg)?.[1].length ?? 0); n > 0 && parens.length < 64; n--) parens.push([cwd, previous]);
     const closes = /\)+\s*$/.exec(seg)?.[0].replace(/\s/g, '').length ?? 0;
     const closeParens = () => { for (let n = closes; n > 0 && parens.length; n--) [cwd, previous] = parens.pop(); };
-    const lead = seg.replace(CD_LEAD, '');
+    const lead = seg.replace(CD_PREFIX, '');
     const assign = /^\$?(\w{1,40})[ \t]*=[ \t]*(?:[\x22\x27]([^\x22\x27]*)[\x22\x27]|([^\s;&|)]*))[ \t]*$/.exec(lead.trim());
     if (assign) { vars.set(assign[1].toLowerCase(), assign[2] ?? assign[3] ?? ''); closeParens(); continue; }
-    if (CD.test(lead)) {
-      let arg = cdArgument(lead).replace(/^["']|["']$/g, '');
+    if (EVAL_MOVE.test(lead)) { [previous, cwd] = [cwd, UNKNOWN_CWD]; closeParens(); continue; }
+    const move = MOVE_WORD.exec(lead)?.[0].toLowerCase();
+    if (move) {
+      let arg = lead.slice(move.length).replace(REDIRECT_TARGET, ' ').trim().replace(/^(?:\/d|-[A-Za-z][\w-]*)(?:[ \t:]+|$)/i, '').replace(/^["']|["']$/g, '');
       const named = /^\$\{?(?:env:)?(\w{1,40})\}?((?:[\\/].*)?)$/.exec(arg);
       if (named && vars.has(named[1].toLowerCase())) arg = vars.get(named[1].toLowerCase()) + named[2];
+      const pushes = move === 'pushd' || move === 'push-location', bare = lead.slice(move.length).replace(REDIRECT_TARGET, ' ').trim() === '';
+      if (pushes && (bare || STACK_N.test(arg))) {
+        // pushd with no argument swaps the top two; +N and -N bring the Nth from the left or the right to the top
+        const d = dirs(), i = bare ? 1 : arg[0] === '+' ? Number(arg.slice(1)) : d.length - 1 - Number(arg.slice(1));
+        if (bare && d.length < 2) { closeParens(); continue; }
+        if (i < 0 || i >= d.length) { [previous, cwd] = [cwd, UNKNOWN_CWD]; closeParens(); continue; }
+        previous = cwd;
+        setDirs(bare ? [d[1], d[0], ...d.slice(2)] : rotate(d, i));
+        closeParens();
+        continue;
+      }
       let to;
       if (CD_BACK.test(lead) || /^\$\{?OLDPWD\}?$/.test(arg)) to = previous;
       else if (arg === '' || arg === '~') to = ['~'];
+      else if (STACK_N.test(arg) || (pushes && /^-[A-Za-z]/.test(lead.slice(move.length).trim()))) to = UNKNOWN_CWD; // zsh cd +N, pushd -n: not followed
       else if (/[$\x60*?[]/.test(arg) && !/^\$\{?(?:env:)?GIT_(?:COMMON_)?DIR\}?(?:[\\/]|$)/i.test(arg)) to = UNKNOWN_CWD;
       else to = cwdStep(cwd, arg);
-      if (PUSHES.test(lead)) stack.push(cwd);
+      if (pushes) stack.push(cwd);
       [previous, cwd] = [cwd, to];
       closeParens();
       continue;
     }
-    if (POPS.test(lead)) { [previous, cwd] = [cwd, stack.pop() ?? []]; closeParens(); continue; }
+    if (POP_WORD.test(lead)) {
+      const rest = lead.replace(POP_WORD, '').replace(REDIRECT_TARGET, ' ').trim();
+      const d = dirs(), i = rest === '' || rest === '+0' ? 0 : /^\+\d{1,4}$/.test(rest) ? Number(rest.slice(1)) : /^-\d{1,4}$/.test(rest) ? d.length - 1 - Number(rest.slice(1)) : -1;
+      if (i < 0 || i >= d.length) { [previous, cwd] = [cwd, UNKNOWN_CWD]; closeParens(); continue; }
+      if (rest === '' && d.length < 2) { [previous, cwd] = [cwd, []]; closeParens(); continue; }
+      if (i === 0) { previous = cwd; setDirs(d.slice(1)); } else { d.splice(i, 1); setDirs(d); }
+      closeParens();
+      continue;
+    }
     if (cwd === UNKNOWN_CWD || cwd.length) {
-      for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (hit(cwd, m[1] ?? '')) return true;
+      // (a > inside quotes is text: node -e "a.some(x=>/.git/.test(x))")
+      const quoted = seg.includes('>') ? quotedMask(seg) : null;
+      for (const re of [REDIRECT_TARGET, ARROW_TARGET]) for (const m of seg.matchAll(re)) if (!quoted?.[m.index] && hit(cwd, m[1] ?? '')) return true;
       if (writtenWords(seg).some((w) => hit(cwd, w)) && !reads(index)) return true;
     }
     closeParens();

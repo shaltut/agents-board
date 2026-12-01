@@ -99,3 +99,45 @@ test('a fenced folder: writes that leave it, and the plain work inside, stay all
   const rows = ['(cd .claude && ls); cp x settings.json.bak', 'cd .claude && cd .. && cp x y', 'cd .claude/skills && cp x a.md', 'cd .claude && cat settings.json', 'cd .claude/skills && cd .. && ls', 'cd .claude/agents && cp x a.md', 'd=.claude; ls $d', 'd=src; cd $d && cp x y', 'cd .codex && cat hooks.json'];
   for (const c of rows) assert.equal(run('builder', c).allow, true, c);
 });
+
+// PR 342 review, round two: the pushd stack, a cd read through its prefixes, and a > that is only text
+test('a bare pushd and pushd +N rotate the stack; a folder the tracker cannot follow fails closed', () => {
+  refused([
+    'pushd .git >/dev/null; pushd /tmp >/dev/null; pushd >/dev/null; cp ../x hooks/pre-commit',
+    'pushd .git >/dev/null; pushd /tmp >/dev/null; pushd +1 >/dev/null; cp ../x hooks/pre-commit',
+    'pushd .git; pushd /tmp; pushd; cp x hooks/pre-commit',
+    'pushd .git; pushd /tmp; pushd -1; cp x hooks/pre-commit',
+    'pushd .git; pushd /tmp; pushd /usr; pushd +2; cp x hooks/pre-commit',
+    'pushd /tmp; pushd .git; pushd; pushd; cp x hooks/pre-commit',
+    'pushd .git; pushd /tmp; pushd /usr; popd +1; popd; cp x hooks/pre-commit',
+    'pushd .claude; pushd /tmp; pushd; cp x settings.json',
+    'pushd ~/.claude; pushd /tmp; pushd; cp x settings.json',
+    'pushd .git; pushd -n /tmp; cp x hooks/pre-commit',
+    'pushd .git; pushd $X; pushd; cp x hooks/pre-commit',
+  ]);
+  const ok = ['pushd .git; pushd /tmp; cp x y', 'pushd .git; pushd /tmp; pushd; pushd; cp x y', 'pushd /tmp; pushd .git; pushd; cp x hooks-notes.txt', 'pushd .git; pushd /tmp; popd; popd; cp x y'];
+  for (const c of ok) assert.equal(run('builder', c).allow, true, c);
+});
+
+test('a cd behind builtin, command, a prefix assignment, a case arm, cmd /c cd /d or eval text is followed', () => {
+  refused([
+    'builtin cd .git; cp ../x hooks/pre-commit', 'command cd .git; cp ../x hooks/pre-commit', 'command -p cd .git; cp x hooks/pre-commit',
+    'CDPATH=. cd .git; cp ../x hooks/pre-commit', 'CDPATH= cd .git && cp x hooks/pre-commit', 'case x in x) cd .git;; esac; cp ../x hooks/pre-commit',
+    'case x in a) ls;; b) cd .git;; esac; cp x hooks/pre-commit', 'eval "cd .git"; cp ../x hooks/pre-commit', "eval 'cd .git' && cp x hooks/pre-commit",
+    'builtin cd ~/.claude && cp x settings.json', 'command cd .claude; cp x settings.json', 'case x in x) cd .claude;; esac; cp x settings.json',
+    'cmd /c "cd /d .git && copy ..' + BS + 'x hooks' + BS + 'pre-commit"', 'cmd /c "cd /d .claude && copy x settings.json"',
+    'builtin pushd .git; cp x hooks/pre-commit',
+  ]);
+  const ok = ['builtin cd src; cp x y', 'command cd src && cp x y', 'CDPATH=. cd src; cp x y', 'case x in x) cd src;; esac; cp x y', 'eval "ls"; cp x y', 'builtin cd .git; cat HEAD > /tmp/head.txt'];
+  for (const c of ok) assert.equal(run('builder', c).allow, true, c);
+});
+
+test('a > inside quotes after a cd is text, not a redirect', () => {
+  const ok = [
+    'cd x && node -e "a.some(x=>/' + BS + '.git' + BS + 'b/.test(x))"',
+    "cd x && node -e 'a.some(x=>/" + BS + ".git" + BS + "b/.test(x))'",
+    'cd .git && grep -c "=>" config', "cd x && echo 'a > b.git/config'", 'cd C:/w/x && node -e "console.log(a.map(x=>x.name))"',
+  ];
+  for (const role of ROLES) for (const c of ok) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
+  refused(['cd .git && echo x > "hooks/pre-commit"', "cd .git && echo x > 'config'", 'cd .git && echo "a>b" > hooks/pre-commit']);
+});
