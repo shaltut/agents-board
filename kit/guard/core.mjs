@@ -3587,10 +3587,192 @@ function withoutScriptBody(command) {
   }
   return command; // no closing line: nothing is skipped
 }
+// #5161: a builtin that sets or removes variables, given a seat variable with quotes or a backslash in it (export "CB_ROLE=x",
+// export -n "CB_ROLE", unset 'CB_AGENT', setx "CB_ROLE" x, declare -n r="CB_ROLE"): the shell takes them off. The quoted text is blanked
+// in the reading above, so the words are read with theirs off here, one command at a time (an unescaped ; & | or newline ends
+// one; a backslash makes the next character part of its word, a double-quoted string runs to its own unescaped quote). In each
+// command: any word that unquotes to one of the builtins (a folder and .exe allowed), or a variable or substitution where the
+// command starts ($e "CB_ROLE=x" after e=export), and then a word that names a seat variable, with a value (NAME=, NAME+=), by
+// itself, or as the target of a name reference (r=NAME). Nothing is assumed about what stands before the builtin. One pass: linear
+const QUOTED_SET_TOKEN = /[\u0003\u0004\u0005]|[;&|\n]+|(?:[^\s"';&|(){}!\\\u0003-\u0005]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*')+/g;
+const QUOTED_SET_NAME = /^(?:export|declare|typeset|readonly|local|unset|env|setx)$/;
+const QUOTED_PREFIX = /^(?:if|then|else|elif|do|while|until|time|sudo|command|builtin|nohup|[A-Za-z_]\w*\+?=.*)$/i;
+const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
+const SEAT_WORD_NAME = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
+const SEAT_WORD_REF = /^[A-Za-z_]\w*\+?=CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
+const COMMAND_RESERVED = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', 'time']);
+function flattenSubstitutions(raw, ps = false) {
+  if (!/[$`<>]/.test(raw)) return { out: raw, open: false };
+  // A separator inside a substitution ends no command of the line: blanked, so the walk below resets only at depth zero. The
+  // levels are a stack of their own closers: $( ( <( >( close at ), ${ { at }, a backtick at the next backtick, a double quote at its
+  // own quote; a closer pops only its own kind (a stray ) or } inside another level is text). A case arm's ) closes nothing (a
+  // level counts the cases open inside it: case and esac count only where a command starts), a # that starts a word (after a blank,
+  // ; & | or a paren, not after a brace: ${#x}) ends the level's line, and an escaped character is skipped. A quoted string inside a
+  // level stays one word, without its quotes: its blanks and separators become a mark the token walk does not split on. A backtick
+  // that ends a line opens no level in PowerShell only (its continuation); in bash it opens one. open: a level is still open at
+  // the end, so the caller judges the raw text too. One pass over the characters, one stack: linear
+  const MARK = '\u0001', OPEN = '\u0003', CLOSE = '\u0004', SEP = '\u0005';
+  const lastTick = raw.lastIndexOf('`');
+  const continuation = (i) => ps && (raw[i + 1] === undefined || raw[i + 1] === '\n' || raw[i + 1] === '\r');
+  const stack = [];
+  const top = () => stack[stack.length - 1];
+  const inCode = () => stack.some((l) => l.close !== '"');
+  const parts = [];
+  const emit = (x) => parts.push(x);
+  // A level inside a double-quoted word makes the quotes around it no quotes: its words are tokens of their own (export "$(echo
+  // CB_ROLE=lead)"). The opening quote already written is blanked, and the closing one is dropped
+  const dissolve = (q) => {
+    if (q.at >= 0) parts[q.at] = ' ';
+    q.at = -1;
+    q.dissolved = true;
+  };
+  let cases = 0;
+  const word = (i, w) => raw.startsWith(w, i) && !/[\w.-]/.test(raw[i - 1] ?? ' ') && !/[\w-]/.test(raw[i + w.length] ?? ' ');
+  // esac ends a case only where a command starts (an esac word inside an arm, echo esac, is an argument): after a blank run that
+  // follows ; & | ( { ! a newline, or a reserved word that is followed by a command. case itself counts at any word start: a false
+  // count only leaves the level open, and an open level at the end judges the raw text too
+  const atCommandStart = (i) => {
+    let k = i - 1;
+    while (k >= 0 && (raw[k] === ' ' || raw[k] === '\t')) k--;
+    if (k < 0 || ';&|({!\n'.includes(raw[k])) return true;
+    const e = k;
+    while (k >= 0 && /[a-z]/.test(raw[k])) k--;
+    return COMMAND_RESERVED.has(raw.slice(k + 1, e + 1)) && (k < 0 || !/[\w.-]/.test(raw[k]));
+  };
+  const literal = (c) => (/[\s;&|]/.test(c) ? MARK : c);
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i], t = top(), code = inCode();
+    if (c === '\\') {
+      emit(raw.slice(i, i + 2));
+      i++;
+    } else if (t?.close === '"') {
+      // inside double quotes: only a substitution, a backtick or the closing quote matter
+      if (c === '"') {
+        const q = stack.pop();
+        emit(code || q.dissolved ? '' : c);
+      } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
+        dissolve(t);
+        stack.push({ close: raw[i + 1] === '(' ? ')' : '}', cases });
+        emit('$ ' + OPEN);
+        i++;
+      } else if (c === '`' && i < lastTick && !continuation(i)) {
+        dissolve(t);
+        stack.push({ close: '`', cases });
+        emit('` ' + OPEN);
+      } else emit(code ? literal(c) : c);
+    } else if (c === "'") {
+      const end = raw.indexOf("'", i + 1), stop = end < 0 ? raw.length : end;
+      if (code) emit(Array.from(raw.slice(i + 1, stop), literal).join(''));
+      else emit(raw.slice(i, Math.min(stop + 1, raw.length)));
+      i = Math.min(stop, raw.length - 1);
+    } else if (c === '"') {
+      stack.push({ close: '"', cases, at: code ? -1 : parts.length });
+      emit(code ? '' : c);
+    } else if (c === '$' && (raw[i + 1] === '(' || raw[i + 1] === '{')) {
+      stack.push({ close: raw[i + 1] === '(' ? ')' : '}', cases });
+      emit('$ ' + OPEN);
+      i++;
+    } else if ((c === '<' || c === '>') && raw[i + 1] === '(') {
+      stack.push({ close: ')', cases });
+      emit(c + ' ' + OPEN);
+      i++;
+    } else if (c === '`' && t?.close === '`') {
+      stack.pop();
+      emit(' `' + CLOSE);
+    } else if (c === '`' && i < lastTick && !continuation(i)) {
+      stack.push({ close: '`', cases });
+      emit('` ' + OPEN);
+    } else if (code && c === '#' && (/[\s;&|(]/.test(raw[i - 1] ?? ' '))) {
+      // a comment: to the end of the line, blanked
+      const nl = raw.indexOf('\n', i), stop = nl < 0 ? raw.length : nl;
+      emit(' '.repeat(stop - i));
+      i = stop - 1;
+    } else if (code && c === '(') {
+      stack.push({ close: ')', cases });
+      emit(c + OPEN);
+    } else if (code && c === '{') {
+      stack.push({ close: '}', cases });
+      emit(c + OPEN);
+    } else if (code && (c === ')' || c === '}')) {
+      // a case arm's ) closes nothing; a closer of another kind is text
+      if (t.close === c && !(c === ')' && cases > t.cases)) {
+        stack.pop();
+        emit(' ' + CLOSE);
+      } else emit(' ');
+    } else if (code && c === 'c' && word(i, 'case')) {
+      cases++;
+      emit(c);
+    } else if (code && c === 'e' && word(i, 'esac') && atCommandStart(i)) {
+      if (cases > 0) cases--;
+      emit(c);
+    } else emit(code && /[;&|\n]/.test(c) ? SEP : c);
+  }
+  return { out: parts.join(''), open: stack.length > 0 };
+}
+function quotedSeatSet(raw, ps = false) {
+  if (!/"|'|\\|\$/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
+  // (the walk only ever refuses a word that names a seat variable, with its quotes and backslashes off: a command with no such name is not
+  // walked, so a big quoted note of open substitutions costs what it cost before the quoted reading, PR 329 batch finding)
+  if (!/cb_(?:role|agent|opencode2_active)/i.test(raw.replace(/["'\\]/g, ''))) return false;
+  const { out, open } = flattenSubstitutions(raw, ps);
+  // a level still open at the end: the text is judged as it stands too (fail closed)
+  return quotedSeatWalk(out) || (open && quotedSeatWalk(raw));
+}
+// -p only prints for declare and typeset (export -p and readonly -p still set: refused)
+const SET_PRINTS = new Set(['declare', 'typeset']);
+function quotedSeatWalk(text) {
+  // seen: a set word came earlier in this command. The levels (marks from flattenSubstitutions) are commands of their own that also
+  // feed the word they stand in: at a level's opening and at each of its separators the state is the outer command's again, so a
+  // set word inside a level does not reach the words after its separator, while an outer export still reaches a seat name inside
+  let seen = false, atCommand = true, builtin = '';
+  const outer = [];
+  for (const word of text.match(QUOTED_SET_TOKEN) ?? []) {
+    if (word === '\u0003') {
+      outer.push({ seen, atCommand });
+      atCommand = true;
+      continue;
+    }
+    if (word === '\u0004') {
+      const o = outer.pop();
+      if (o) ({ seen, atCommand } = o);
+      continue;
+    }
+    if (word === '\u0005') {
+      seen = outer.at(-1)?.seen ?? false;
+      atCommand = true;
+      continue;
+    }
+    if (/^[;&|\n]/.test(word)) {
+      seen = false;
+      atCommand = true;
+      continue;
+    }
+    const bare = word.replace(/["'\\]/g, '');
+    // declare -p, export -p and the like only print
+    if (seen && SET_PRINTS.has(builtin) && bare === '-p') {
+      seen = false;
+      continue;
+    }
+    if (seen && (SEAT_WORD_SET.test(bare) || SEAT_WORD_NAME.test(bare) || SEAT_WORD_REF.test(bare))) return true;
+    const program = bare.split('/').pop().toLowerCase().replace(/\.exe$/, '');
+    if (QUOTED_SET_NAME.test(program)) {
+      seen = true;
+      builtin = program;
+    }
+    if (atCommand) {
+      // a prefix keeps the command position; the first other word is the command, and a variable or substitution there may be a builtin
+      if (QUOTED_PREFIX.test(bare)) continue;
+      if (/^[$`]/.test(bare)) seen = true;
+      atCommand = false;
+    }
+  }
+  return false;
+}
 // takerText: what the taker walk reads (#4949). typed: the command is the tool call's own, not a script file's text (#4758)
-function seatVarChangeOne(command, takerText, typed = true) {
+function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   const raw = (typed ? seatText : (text) => stripMessages(text))(String(command ?? ''));
   const t = SEAT_RUNS_CODE.test(raw) ? raw : blankQuoted(raw);
+  if (quotedSeatSet(raw, ps)) return SEAT_VARS_CHANGE;
   if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t)) return SEAT_VARS_CHANGE;
   if (NAME_ASSIGNER.test(raw) && (hiddenNameref(raw) || assignsThrough(raw))) return SEAT_VARS_CHANGE;
   for (const seg of t.match(SEGMENTS) ?? []) {
@@ -5642,7 +5824,7 @@ function bodyEnd(text, at, ps) {
 // a commit or board message written through a heredoc that names a seat change is refused; write it with the editor tool)
 function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false) {
   const outside = cut(command), joined = joinLines(command);
-  const own = seatVarChangeOne(command, outside, typed) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed));
+  const own = seatVarChangeOne(command, outside, typed, ps) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed, ps));
   if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
   // a body left unread at the depth limit is refused, not passed
   if (depth >= SUBSTITUTION_DEPTH) return substitutionBodies(outside, ps).length > 0 ? SEAT_VARS_CHANGE : null;
