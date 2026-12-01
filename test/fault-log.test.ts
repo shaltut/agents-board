@@ -445,3 +445,14 @@ test('#5260: a raw newline in an entry, or an unclosed quote with many escaped q
     assert.ok(Date.now() - t0 < 1000, `${Date.now() - t0} ms`);
   }
 });
+
+// PR 386 round four review: two words on one line are no word (the line is skipped, only masked more), and the same one-pass
+// reading holds at 2 MB
+test('#5260: two words on one line read as none; a 2 MB file is read in one pass', () => {
+  const nl = String.fromCharCode(10);
+  assert.deepEqual(parseWords(['[', '"ab" "cd",', '"ef"', ']'].join(nl)), ['ef']);
+  const t0 = Date.now();
+  assert.equal(parseWords('[' + nl + '"x' + String.fromCharCode(92) + '"a'.repeat(700000) + nl + ']').length, 0);
+  assert.equal(parseWords(['[', ...Array.from({ length: 200000 }, (_, i) => '"ab",'), '"cd"', ']'].join(nl)).length, 200001);
+  assert.ok(Date.now() - t0 < 3000, `${Date.now() - t0} ms`);
+});
