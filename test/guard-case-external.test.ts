@@ -20,9 +20,15 @@ test('#4847: http-push in any case pushes past the branch rules, as the lowercas
     'sudo git HTTP-PUSH origin x', 'echo git HTTP-PUSH origin x', 'env A=1 git HTTP-PUSH origin x', 'x=$(git HTTP-PUSH origin x)', 'cd y && git HTTP-PUSH origin x', 'git HTTP-PUSH', 'git http-push',
   ], [
     // git's own names stay case-sensitive, and ordinary pushes and words are unchanged
-    'git push origin feat/x', 'git status', 'git log --oneline', 'git log --oneline HTTP-PUSH', 'cb log 1 "git HTTP-PUSH is refused"',
-    'git commit -m "http-push"', 'ls HTTP-PUSH', 'grep -rn HTTP-PUSH src',
+    'git status', 'git log --oneline', 'git log --oneline HTTP-PUSH', 'cb log 1 "git HTTP-PUSH is refused"',
+    'ls HTTP-PUSH', 'grep -rn HTTP-PUSH src',
   ]);
+});
+
+test('#4847: ordinary pushes and commits that name http-push as text are unchanged', () => {
+  for (const role of ['builder', 'lead']) {
+    for (const c of ['git push origin feat/x', 'git commit -m "http-push"', 'git commit -m "HTTP-PUSH is refused"']) assert.equal(ask(c, role).allow, true, role + ': ' + c);
+  }
 });
 
 test('#4847: the externals that push are read in linear time, in any case', () => {
