@@ -677,6 +677,9 @@ const PS_PROGRAMS = [
 ];
 // PR 346 review: the bracket, pipeline and assignment forms that turn a variable into code, and the false blocks
 PS_VALUES.push(
+  // a filter block that starts with the bare item (R1, PR 350: the line that was refused), and a plain one
+  "git diff --word-diff=porcelain origin/main...289359556b07703f4e72f923c62ec354fb0a5e4c -- cli/help.ts | Where-Object { $_ -match '^[+-]' -and $_ -notmatch '^(---|\\+\\+\\+)' }; git show 289359556b07703f4e72f923c62ec354fb0a5e4c:cli/supervise.ts | Select-Object -Skip 274 -First 110; gh pr view 350 --json baseRefOid",
+  "Get-Content x.log | Where-Object { $_ -match 'fail' }", "Get-Process | ? { $_ -eq 'a' }", "1..3 | ForEach-Object { $_.Name }",
   // only the program of Start-Process is judged
   'Start-Process explorer.exe "$HOME/Downloads/x"', "Start-Process -FilePath explorer.exe -ArgumentList $x", 'Start-Process notepad $f', 'saps code "$HOME/x"',
   "$n = $a + 1", "$p = 'a' + $b", '$s = "x" -f $y', "$x = $y.Trim()", "$f = 'a'; Get-Content ($f) | Select-Object -First 2",

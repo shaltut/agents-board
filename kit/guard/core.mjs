@@ -5583,6 +5583,9 @@ const PS_COMPARED = String.raw`(?:[ \t]+-(?:eq|ne|like|notlike|match|notmatch|gt
 // the item that leads needs a property: where a shell fills in $_ before PowerShell reads it, a bare one is a program
 const PS_BODY = String.raw`[ \t]*(?=\$(?:_|PSItem)\.)${PS_MEMBER}${PS_COMPARED}(?:[ \t]+-(?:and|or)(?:[ \t]+-not)?[ \t]+${PS_VALUE}${PS_COMPARED})*[ \t]*`;
 const PS_FILTER_EXPR = new RegExp(`^${PS_BODY}$`, 'i');
+// #5010: known to be PowerShell (no shell fills $_ in first), a bare item that a comparison follows leads too: { $_ -match 'x' }
+const PS_BODY_PS = PS_BODY.replace(String.raw`(?=\$(?:_|PSItem)\.)`, () => String.raw`(?=\$(?:_|PSItem)(?:\.|[ \t]+-(?:eq|ne|like|notlike|match|notmatch|gt|lt|ge|le|contains|in)[ \t]))`);
+const PS_FILTER_EXPR_PS = new RegExp(`^${PS_BODY_PS}$`, 'i');
 // plain characters (no # < > $ @ & ( ) { } or backtick), strings with nothing to fill in or escape, and filter blocks. Each
 // string or block starts with a character that is not plain, so the repeat reads the text one way only: linear
 const PS_PLAIN = String.raw`[\w \t\r\n.:,/\\|;?%*=+\[\]-]*`;
@@ -5592,7 +5595,8 @@ const PS_PLAIN_COMMAND = new RegExp(String.raw`^${PS_PLAIN}(?:(?:${PS_STRING}|\{
 // refused anywhere: a curly quote (PowerShell pairs it with a plain one), two quotes side by side ('' is one quote inside a
 // string to PowerShell and nothing to bash), \ before a quote (an escape to bash only) and --% (PowerShell takes what
 // follows as it stands)
-const plainFilters = (t) => !PS_QUOTE.test(t) && !/[\x22\x27]{2}|\\[\x22\x27]|--%/.test(t) && PS_PLAIN_COMMAND.test(t);
+const PS_PLAIN_COMMAND_PS = new RegExp(String.raw`^${PS_PLAIN}(?:(?:${PS_STRING}|\{${PS_BODY_PS}\})${PS_PLAIN})*$`, 'i');
+const plainFilters = (t, ps = false) => !PS_QUOTE.test(t) && !/[\x22\x27]{2}|\\[\x22\x27]|--%/.test(t) && (ps ? PS_PLAIN_COMMAND_PS : PS_PLAIN_COMMAND).test(t);
 
 // #5010: in PowerShell a $variable is a value wherever no call operator (& or .) or runner names it: the target of an
 // assignment ($f = ...), the input of a pipeline ($log | Select-String x), an argument inside a bracket or a method call
@@ -5659,7 +5663,7 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
   if (depth > SESSION_DEPTH) return 'a command nested deeper than the guard reads';
   // #4865: only a command typed directly is spared. How a handed-on string reads (pwsh -c, cmd /c, ssh, eval, $( )) hangs
   // on the quoting of the shell around it, so every such string is judged as before
-  const typed = depth === 0 && plainFilters(cmd);
+  const typed = depth === 0 && plainFilters(cmd, vars.powershell);
   // B2: a stdin copy (<&0, exec 3<&0; <&3, < /dev/stdin) goes before the split (its & would cut the segment): removing it
   // only takes a feed away, never adds one
   // #4658: find's {} is a word of its own, not a brace that ends the command (-exec bash {} runs each file as a script)
@@ -5707,9 +5711,9 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
       if (powershell && p.w[at.i] === '.' && args[0]?.startsWith('$')) return `a command named by a variable (. ${args[0].slice(0, 40)}), which the guard cannot read: name the program`;
       // (once a segment: ${ } is a variable's name and @{ } a hashtable, so neither opens a block)
       if (at.i === 0 && typed && p === pieces[k][0] && k > 0 && text.slice(segs[k - 1].end, segs[k].start) === '{'
-        && PS_FILTER_HEAD.test(segs[k - 1].s) && text[segs[k].end] === '}' && PS_FILTER_EXPR.test(segs[k].s)
+        && PS_FILTER_HEAD.test(segs[k - 1].s) && text[segs[k].end] === '}' && (powershell ? PS_FILTER_EXPR_PS : PS_FILTER_EXPR).test(segs[k].s)
         && !(k + 1 < n && text.slice(segs[k].end, segs[k + 1].start) === '}' && segs[k + 1].s.trim())) continue;
-      let word = p.w[at.i];
+      let word = p.w[at.i], asArgs;
       if (powershell && !PS_QUOTE.test(text)) {
         // #5010: an assignment runs only its right-hand side, and a variable used as a value is no program
         const as = psAssignment(p.raw, at.i);
@@ -5721,13 +5725,13 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
           const isValue = (x) => (PS_VARWORD.test(x) && !PS_BAD_MEMBER.test(x)) || /^["']|^\d+(?:\.\d+)?$/.test(x);
           const isOp = (x) => /^(?:[-+*/%]|-(?:f|join|split|replace|creplace|and|or|xor|band|bor|shl|shr|as|is))$/i.test(x);
           if (raw0 === undefined || (isValue(raw0) && as.rest.slice(1).every((x) => isValue(x) || isOp(x)))) continue;
-          word = unquote(raw0); name = cmdName(raw0); args = dropRedirects(as.rest.slice(1).map(unquote));
+          word = unquote(raw0); name = cmdName(raw0); asArgs = as.rest.slice(1); args = dropRedirects(as.rest.slice(1).map(unquote));
         } else if (PS_VARWORD.test(word) && psValueUse(p, at.i, pieces, k, segs, text, joined, n)) continue;
         // iex $x, Start-Process $x, ii $x, & (gcm $x), iex @x: what runs is the variable's value, which the guard cannot read.
         // Only the program is judged: Start-Process explorer.exe "$HOME/x" runs explorer.exe
-        const program = PS_RUNNERS.has(name) ? runnerProgram(dropRedirects(p.raw.slice(at.i + 1))) : undefined;
+        const program = PS_RUNNERS.has(name) ? runnerProgram(dropRedirects(asArgs ?? p.raw.slice(at.i + 1))) : undefined;
         if (filledProgram(program)) return `a command named by a variable (${program.slice(0, 40)}), which the guard cannot read: name the program`;
-        if (PS_CALL_BRACKET.test(text.slice(k ? segs[k - 1].start : 0, segs[k].end)) && segs[k].s.includes('$')) return 'a command named by a variable (a call operator on a bracket that holds one), which the guard cannot read: name the program';
+        if (PS_CALL_BRACKET.test(text.slice(k ? segs[k - 1].start : 0, segs[k].end)) && /[$@]/.test(segs[k].s)) return 'a command named by a variable (a call operator on a bracket that holds one), which the guard cannot read: name the program';
       }
       if (/[$`]/.test(word)) {
         // B1: $X read through a literal assignment in the command; any other variable or expansion is unreadable
