@@ -22,11 +22,37 @@ function judge(tool, input, cwd) {
   return 'Blocked: the board guard gave no decision';
 }
 
+// #5002: Pi hands every tool_call handler the very object the tool will run with (agent-session.js _beforeToolCall passes
+// args by reference, and pi-agent-core runs prepared.args after the hooks, with no second look), so a later extension
+// could rewrite the command after this guard allowed it. The judged input is frozen, deep, in place: a later write to it
+// throws in that extension, which stops the call, instead of changing what runs. Iterative with a seen set, so a cycle
+// or a deep tree costs linear time and no stack. Returns false when the input is not left frozen (a call is then stopped).
+function freezeInput(input) {
+  if (input === null || typeof input !== 'object') return true;
+  const seen = new Set();
+  const todo = [input];
+  while (todo.length) {
+    const o = todo.pop();
+    if (seen.has(o)) continue;
+    seen.add(o);
+    Object.freeze(o);
+    if (!Object.isFrozen(o)) return false;
+    for (const k of Reflect.ownKeys(o)) {
+      const d = Object.getOwnPropertyDescriptor(o, k);
+      if (d && typeof d.get === 'function') return false; // a getter can answer differently the second time
+      const v = d?.value;
+      if (v !== null && typeof v === 'object') todo.push(v);
+    }
+  }
+  return true;
+}
+
 export default function cbGuard(pi) {
   pi.on('tool_call', async (event, ctx) => {
     let why;
     try {
-      why = judge(event?.toolName, event?.input, ctx?.cwd);
+      // frozen before it is judged, so what the shim reads is what stays
+      why = freezeInput(event?.input) ? judge(event?.toolName, event?.input, ctx?.cwd) : 'Blocked: the board guard could not hold the input of this call still, so a later extension could change it after the check';
     } catch (e) {
       why = `Blocked: the board guard could not read this call (${String(e?.message ?? e).slice(0, 200)})`;
     }
