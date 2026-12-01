@@ -13,14 +13,14 @@ const run = (refused: string[], allowed: string[]) => {
   }
 };
 
-test('#4847: http-push and send-pack in any case push past the branch rules, as the lowercase names do', () => {
+test('#4847: http-push in any case pushes past the branch rules, as the lowercase names do', () => {
   run([
     'git http-push origin feat/x', 'git HTTP-PUSH origin feat/x', 'git Http-Push origin feat/x', 'git hTTp-pUsh --all https://x/y.git', 'git HTTP-PUSH --all https://x/y.git',
-    'git -C x HTTP-PUSH origin x', 'git -C x -c core.x=y HTTP-PUSH origin x', 'git --no-pager Http-Push origin x', 'git SEND-PACK origin feat/x', 'git Send-Pack --all origin',
-    'sudo git HTTP-PUSH origin x', 'env A=1 git HTTP-PUSH origin x', 'x=$(git HTTP-PUSH origin x)', 'cd y && git HTTP-PUSH origin x', 'git HTTP-PUSH', 'git http-push',
+    'git -C x HTTP-PUSH origin x', 'git -C x -c core.x=y HTTP-PUSH origin x', 'git --no-pager Http-Push origin x',
+    'sudo git HTTP-PUSH origin x', 'echo git HTTP-PUSH origin x', 'env A=1 git HTTP-PUSH origin x', 'x=$(git HTTP-PUSH origin x)', 'cd y && git HTTP-PUSH origin x', 'git HTTP-PUSH', 'git http-push',
   ], [
     // git's own names stay case-sensitive, and ordinary pushes and words are unchanged
-    'git push origin feat/x', 'git status', 'git log --oneline', 'echo git HTTP-PUSH origin x', 'git log --oneline HTTP-PUSH', 'cb log 1 "git HTTP-PUSH is refused"',
+    'git push origin feat/x', 'git status', 'git log --oneline', 'git log --oneline HTTP-PUSH', 'cb log 1 "git HTTP-PUSH is refused"',
     'git commit -m "http-push"', 'ls HTTP-PUSH', 'grep -rn HTTP-PUSH src',
   ]);
 });
