@@ -40,9 +40,16 @@ setInterval(() => {
 }, 100).unref();
 registerHooks({ load(url, context, next) {
   const result = next(url, context);
-  if (!process.env.CB_TEST_RESTART_SHORT || !url.endsWith('/relay-restart.ts')) return result;
+  if (process.env.CB_TEST_SIGNAL_SHORT && url.endsWith('/relay.ts')) {
+    const source = String(result.source);
+    const changed = source.replace(/(const SIGNAL_DRAIN_MS\s*=\s*)20_000/, (_m, prefix) => `${prefix}2000`);
+    if (source === changed) throw new Error('signal fixture could not find the drain constant');
+    return { ...result, source: changed };
+  }
+  if (!(process.env.CB_TEST_RESTART_SHORT || process.env.CB_TEST_SIGNAL_SHORT) || !url.endsWith('/relay-restart.ts')) return result;
   const source = String(result.source);
-  const changed = source.replace(/(export const RESTART_GRACE_MS\s*=\s*)60_000/, (_m, prefix) => `${prefix}500`);
+  const changed = source.replace(/(export const RESTART_GRACE_MS\s*=\s*)60_000/,
+    (_m, prefix) => `${prefix}${process.env.CB_TEST_SIGNAL_SHORT ? 2000 : 500}`);
   if (source === changed) throw new Error('restart fixture could not find the grace constant');
   return { ...result, source: changed };
 } });
