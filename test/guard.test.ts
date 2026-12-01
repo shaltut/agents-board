@@ -2061,12 +2061,29 @@ function clockStep(now: () => number) {
 }
 // A row over its budget is read as the median of three pairs (the ratio of one pair ranged 2.6-5.05 under the load of a busy
 // day, for linear work; the median of three has under a one in fifty chance of passing 5)
+// The smaller run is repeated back to back until the window is MIN_STEPS steps long, and the window divided by its repeats: the 200 KB
+// quarter of the 800 KB backslash row took 234-515 ms across loaded runs, and under 20 steps (312 ms) it was never excused. At most
+// MAX_REPEATS repeats: a run of a few microseconds does not become a measurement by repeating it a million times.
+const MAX_REPEATS = 16;
+function bestWindow(run: (again: number) => unknown, now: () => number) {
+  const first = bestRun(run, 1, now, () => 0);
+  const need = MIN_STEPS * clockStep(now);
+  const repeats = Math.min(MAX_REPEATS, Math.max(1, Math.ceil(need / Math.max(first.ms, 0.001))));
+  if (repeats === 1) return first;
+  let best = Infinity, again = 8;
+  for (let w = 0; w < 3; w++) {
+    const from = now();
+    for (let j = 0; j < repeats; j++) run(again++);
+    best = Math.min(best, now() - from);
+  }
+  return { ms: best / repeats, window: best, budget: 1, load: 0 };
+}
 function grownLike(full: (again: number) => unknown, quarter: (again: number) => unknown, now = cpuNow, pairs = 1) {
-  const seen = Array.from({ length: pairs }, () => ({ a: bestRun(full, 1, now, () => 0), b: bestRun(quarter, 1, now, () => 0) }))
+  const seen = Array.from({ length: pairs }, () => ({ a: bestRun(full, 1, now, () => 0), b: bestWindow(quarter, now) }))
     .sort((x, y) => x.a.ms / Math.max(x.b.ms, 1) - y.a.ms / Math.max(y.b.ms, 1));
   const { a, b } = seen[seen.length >> 1];
   const ratio = a.ms / Math.max(b.ms, 1), big = textLength.get(full), small = textLength.get(quarter);
-  const measurable = b.ms >= MIN_STEPS * clockStep(now);
+  const measurable = ('window' in b ? b.window : b.ms) >= MIN_STEPS * clockStep(now);
   const shrunk = big !== undefined && small !== undefined && small * 3 <= big; // read off the registered text, not the clock
   return { big: a.ms, small: b.ms, ratio, measurable, shrunk, fine: measurable && shrunk && ratio < GROWTH_BOUND };
 }
@@ -2138,7 +2155,14 @@ test('#5227: the growth check passes linear work and fails quadratic work, and a
   assert.equal(unregistered.shrunk, false, 'a case that did not register its text is not judged by growth');
   assert.equal(unregistered.fine, false);
   assert.equal(grownLike(text(cheap(1), 4000), text(cheap(1), 1000)).shrunk, true);
+  // a smaller run under 20 steps alone (about 110 ms here, 7 steps) is repeated back to back until the window is 20 steps, then divided
+  const lighter = (n: number) => () => { let x = 0; for (let i = 0; i < n * 100000; i++) x += (i ^ n) & 1; return x; };
+  const repeated = grownLike(text(lighter(8000), 8000), text(lighter(2000), 2000));
+  assert.ok(repeated.measurable, `a 110 ms run repeated is a measurement (small ${Math.round(repeated.small)} ms)`);
+  assert.ok(repeated.fine, `linear growth must pass when repeated (ratio ${repeated.ratio.toFixed(1)})`);
+  assert.ok(repeated.small > 50 && repeated.small < 250, `the per-run time is the window divided by its repeats (${Math.round(repeated.small)} ms)`);
   // a pair under MIN_STEPS steps is unmeasurable, even when its ratio reads linear
+  // (even repeated to the cap: a run of a few microseconds never fills 20 steps in 16 repeats)
   assert.equal(grownLike(text(linear(80), 80), text(linear(20), 20)).measurable, false, 'a few steps of the CPU clock is no measurement');
 });
 
