@@ -1966,11 +1966,13 @@ test('guard: a concatenated PowerShell variable name drops the $HOME/ exemption 
 // keeps the 1 s budget; the VPS's slower cores (about 70 ms) get about 1.7 s. The margin is thin: with review #5's
 // unbounded open( scan put back, its case took 1.9 s on the PC against the 1 s budget (the review of #4402). So the
 // multiplier must not be raised: a slower machine gets more time only through the reference.
-// #5227: the timing rows measure the CPU time of this process, not the wall clock. evaluate() is synchronous work of one
+// #5227: the timing rows measure CPU time, not the wall clock. evaluate() is synchronous work of one
 // thread, so its CPU time is the same on a busy machine and a quiet one up to cache effects, while the wall clock also
 // counts every wait for a core that a loaded PC (seats, review agents, a release suite) makes. A linear-time regression
 // still shows (the work itself grows), a busy machine no longer does. Milliseconds of user plus system time.
-const cpuNow = () => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; };
+// The main thread's own CPU time (Node 23.9+): process.cpuUsage also counts the garbage collector's helper threads, which read
+// 30% above the wall clock on the PC runner (job 18228) and move with the load. The fallback is the process's.
+const cpuNow = () => { const u = typeof process.threadCpuUsage === 'function' ? process.threadCpuUsage() : process.cpuUsage(); return (u.user + u.system) / 1000; };
 function machineBudget() {
   const s = 'a line of notes\n'.repeat(37500);
   let best = Infinity, n = 0;
