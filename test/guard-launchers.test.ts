@@ -79,6 +79,8 @@ test('#5131 round two: a -c string after option words, an o or O argument and --
     // PR 360 round three: a lone -, each o or O with its own value, an expansion among the options
     `bash -c - ${M}`, `bash -c -x - ${M}`, `bash -c -oO posix extglob ${M}`, `bash -coO posix extglob ${M}`, `bash -c -o posix -O extglob ${M}`, `bash -cOO extglob dotglob ${M}`,
     `bash -c $e ${M}`, 'bash -c ${e:+-v} ' + M, 'bash -c $(echo -v) ' + M, 'bash -c `echo -v` ' + M, `bash -c -x $e ${M}`, `bash -c -o $e ${M}`,
+    // PR 360 round four: an expansion alone or glued into an option word, before or after the c
+    `bash $e -c -v ${M}`, 'bash ${e:+-x} -c -- ' + M, 'bash -c$e ' + M, 'bash -c${e:-} ' + M, 'bash -c"$e" -v ' + M, "bash -$e'c' -v " + M, 'bash -v$e -c ' + M, 'sh $(echo -e) -c -x ' + M, 'bash -c -x -$e ' + M,
   ];
   const allowed = ["bash -co posix 'ls'", "bash -cO extglob 'echo hi'", "bash -c -v 'git status'", "bash -c -- 'ls'", "sh -c -e 'echo hi'", "bash -c -o posix 'ls -l'", 'bash script.sh -c x', 'bash -x script.sh', "bash -c - 'ls'", "bash -coO posix extglob 'ls'", "bash -c -oO posix extglob 'git status'", 'bash -c "$CMD"', 'bash $HOME/run.sh x'];
   assert.deepEqual([...refused.filter((c) => ask(c).allow), ...allowed.filter((c) => !ask(c).allow)], []);

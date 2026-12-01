@@ -834,12 +834,14 @@ const SHELL_LONG_FLAGS = /^--(?:posix|norc|noprofile|login|verbose|restricted|no
 function shellStrings(w, name) {
   const at = new Array(w.length).fill(false);
   // c: a -c was seen; args: option values still to come (each o or O in a cluster takes its own word); end: -- or - was seen;
-  // unknown: a word with an expansion stood among the options, so which word is the string cannot be told: every later word is
+  // unknown: a word with an expansion ($ or a backtick, alone or glued into an option word, before or after the c) stood from the
+  // shell's name on, so which word is the string cannot be told: every later word is
   let opt = null;
   for (let k = 0; k < w.length; k++) {
     if (opt) {
       const x = w[k];
       if (opt.unknown) at[k] = true;
+      else if (/[$\x60]/.test(x)) { opt.unknown = true; at[k] = true; } // any word with an expansion, alone or inside an option word
       else if (opt.args > 0) opt.args--;
       else if (!opt.end && (x === '--' || x === '-')) opt.end = true;
       else if (!opt.end && /^[-+][A-Za-z]+$/.test(x)) {
@@ -847,7 +849,6 @@ function shellStrings(w, name) {
         opt.args += (x.match(/[oO]/g) ?? []).length;
       } else if (!opt.end && x.startsWith('--') && SHELL_LONG_FLAGS.test(x)) { /* no value */ }
       else if (!opt.end && /^--(?:rcfile|init-file)$/.test(x)) opt.args++;
-      else if (opt.c && /[$\x60]/.test(x)) { opt.unknown = true; at[k] = true; }
       else { if (opt.c) at[k] = true; opt = null; }
       if (opt && opt.end && opt.c && x !== '--' && x !== '-') { at[k] = true; opt = null; }
     }
