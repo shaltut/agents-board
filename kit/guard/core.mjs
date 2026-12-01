@@ -241,8 +241,11 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
 const COMMENT_QUOTE = /["'`\u2018-\u201f]/;
 const ANSI_QUOTED = /\$'(?:\\[\s\S]|[^'\\])*'/y;
 const ANY_HEADER = /<<-?[ \t]*(["']?)\\?([A-Za-z_]\w*)\1/y;
-export function uncommented(text) {
-  if (!text.includes('#')) return text;
+// bodies (#5250, #5252): and every ' and " inside a heredoc body blanked too. Bash reads no quote in a body, but the rules that
+// pair quotes did: it's in a body paired with a later 'x' and the lines between (gh pr merge 5) read as quoted text. The body
+// is not dropped: every other character of it is judged as before. Also only a reading beside the command
+export function uncommented(text, bodies = false) {
+  if (!text.includes('#') && !(bodies && text.includes('<<'))) return text;
   const ends = lineIndex(text, END_LINE), open = [], pending = [];
   let out = '', done = 0, i = 0, ansi = true, block = true;
   const comment = (to) => {
@@ -256,6 +259,10 @@ export function uncommented(text) {
       let at = i;
       for (const id of pending) at = ends(id, at)?.[1] ?? at;
       pending.length = 0;
+      if (bodies && at > i) {
+        const body = text.slice(i, at);
+        if (/["']/.test(body)) { out += text.slice(done, i) + body.replace(/["']/g, ' '); done = at; }
+      }
       i = at > i ? at : i + 1;
       continue;
     }
@@ -291,6 +298,7 @@ export function uncommented(text) {
   return done ? out + text.slice(done) : text;
 }
 // the command, and where it differs the reading without its comment quotes
+const withBodyQuotes = (text) => { const bare = uncommented(text, true); return bare === text ? [text] : [text, bare]; };
 const withUncommented = (text) => { const bare = uncommented(text); return bare === text ? [text] : [text, bare]; };
 
 const TEXT_WRITER = /^[ \t]*(?:cb[ \t]|cat[ \t]*>>?[ \t]*\S|git[ \t]+commit\b.*-F[ \t]+-)/;
@@ -6401,7 +6409,7 @@ export function evaluate(req) {
     }
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
-      const spellings = readings(command).flatMap((r) => unredirected(r)); // #4776, #4803
+      const spellings = readings(command).flatMap(withBodyQuotes).flatMap((r) => unredirected(r)); // #4776, #4803; #5250
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
         const shown = revealed(written);
