@@ -1992,6 +1992,9 @@ const fedKeyCode = (text) => KEY_DIR.test(text) && text.split('\n').some((line) 
 // #4945: opts for the rarer readings: curly (PowerShell's curly quotes quote too, a closer of the same family), nested (a $( ... ) in
 // double quotes holds its own quotes, so the string goes on past them), multiline (a quote runs over line ends, as bash and a
 // PowerShell here-string read it)
+const SPAN_CASE = /(?<![\w.-])case(?=\s)/y;
+const SPAN_ESAC = /(?<![\w.-])esac(?![\w-])/y;
+const HERE_OPEN = /[^\S\r\n]*\r?\n/y; // PowerShell allows blanks between @' and the line end
 function quotedSegments(text, escape = '\\', opts = {}) {
   const out = [];
   let from = 0, quote = '';
@@ -2002,17 +2005,22 @@ function quotedSegments(text, escape = '\\', opts = {}) {
   // to the end of a $( ) or backtick span that opens at i (quoted spans inside it skipped), as the index of its last character
   const spanEnd = (i) => {
     const tick = text[i] === '\x60';
-    let depth = 0, q = '';
-    for (i += tick ? 1 : 1; i < text.length; i++) {
+    // cases: open case commands, whose arms end in a ) that closes nothing: no parenthesis counts until esac (none: to the end)
+    let depth = 0, cases = 0, q = '';
+    for (i += 1; i < text.length; i++) {
       const c = text[i];
       if (q) { if (c === q) q = ''; else if (c === '\\' && q === '"') i++; continue; }
       if (c === '"' || c === "'") q = c;
       else if (tick) { if (c === '\x60') return i; }
+      else if (c === 'c' && at(SPAN_CASE, i)) cases++;
+      else if (c === 'e' && cases && at(SPAN_ESAC, i)) cases--;
+      else if (cases) continue;
       else if (c === '(') depth++;
       else if (c === ')' && depth-- === 0) return i;
     }
     return text.length;
   };
+  const at = (re, i) => { re.lastIndex = i; return re.test(text); };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c === '\n' && !opts.multiline) quote = '';
@@ -2021,12 +2029,12 @@ function quotedSegments(text, escape = '\\', opts = {}) {
       if (fam ? fam.includes(c) : c === quote) {
         if (fam && fam.includes(text[i + 1] ?? '')) i++; // a doubled quote is one inside the string
         else quote = '';
-      } else if (c === escape && quote === '"') i++;
+      } else if (c === escape && (fam ? fam === DOUBLES : quote === '"')) i++;
       else if (opts.nested && quote === '"' && ((c === '$' && text[i + 1] === '(') || c === '\x60')) i = spanEnd(i + (c === '$' ? 1 : 0));
       continue;
     } else if (c === '"' || c === "'" || (opts.curly && family(c))) {
       // a PowerShell here-string (@' or @" then a line end) runs to the line that starts with the closing quote and @
-      if (opts.multiline && text[i - 1] === '@' && /^\r?\n/.test(text.slice(i + 1, i + 3))) {
+      if (opts.multiline && text[i - 1] === '@' && at(HERE_OPEN, i + 1)) {
         const end = text.indexOf(`\n${c}@`, i + 1);
         i = end < 0 ? text.length : end + 2;
         continue;

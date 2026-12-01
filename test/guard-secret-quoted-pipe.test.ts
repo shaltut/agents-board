@@ -23,6 +23,24 @@ test('a ) in quotes inside a nested substitution, PowerShell quote families and 
   for (const c of ['grep "$(echo \'a)"|"b\')" notes.txt', "Select-String -Pattern @'\nx'|y\n'@ -Path notes.txt", "Select-String 'a\u2019'|b' notes.txt"]) assert.equal(run('builder', c, 'powershell').allow, true, c);
 });
 
+// PR 387 round three: a case arm's ) inside a nested substitution, an escaped curly double quote, blanks after a here-string opener
+test('a case arm, an escaped curly double quote and blanks after a here-string opener do not end a string early', () => {
+  const forms = [
+    (f: string) => `grep "$(case x in x) echo 'a)"|"b';; esac)" ${f}`,
+    (f: string) => `grep "$(case x in (x) echo 'a)"|"b';; esac)" ${f}`,
+    (f: string) => `Select-String “a\x60”|b” ${f}`,
+    (f: string) => `Select-String "a\x60”|b" ${f}`,
+    (f: string) => `Select-String -Pattern @'  \nx'|y\n'@ -Path ${f}`,
+    (f: string) => `Select-String -Pattern @"  \nx"|y\n"@ -Path ${f}`,
+    (f: string) => `Select-String -Pattern @'\t\r\nx'|y\r\n'@ -Path ${f}`,
+  ];
+  for (const role of ROLES) for (const form of forms) for (const f of ['.env', '~/.claude-board/keys/k']) {
+    for (const shell of [undefined, 'powershell']) assert.equal(run(role, form(f), shell).allow, false, `${role}/${shell}: ${JSON.stringify(form(f))}`);
+  }
+  for (const form of forms) for (const shell of [undefined, 'powershell']) assert.equal(run('builder', form('notes.txt'), shell).allow, true, `${shell}: ${JSON.stringify(form('notes.txt'))}`);
+  assert.equal(run('builder', 'echo "$(case $x in a) echo b;; esac)"; grep foo notes.txt; echo .env.example').allow, true);
+});
+
 test('ordinary searches with these quoting forms stay allowed', () => {
   const rows = ['Select-String \u2018a|b\u2019 notes.txt', 'grep -v "$(echo "a|b")" notes.txt', 'grep "a\nb|c" notes.txt', 'Select-String -Pattern @"\na|b\n"@ notes.txt', 'Set-Location "C:\\w\\"; Select-String "a|b" notes.txt',
     'echo \u2018.env\u2019 | grep x', 'grep "$(date)" notes.txt'];
@@ -30,7 +48,7 @@ test('ordinary searches with these quoting forms stay allowed', () => {
 });
 
 test('the extra readings are linear', () => {
-  for (const c of [`grep ${'"$(a "b|c" '.repeat(20000)} .env`, `grep ${"\u2018a|b ".repeat(30000)} notes`, `grep "${'a\n'.repeat(60000)}" notes`, `grep ${'"$(('.repeat(30000)} x`]) {
+  for (const c of [`grep ${'"$(a "b|c" '.repeat(20000)} .env`, `grep ${"\u2018a|b ".repeat(30000)} notes`, `grep "${'a\n'.repeat(60000)}" notes`, `grep ${'"$(('.repeat(30000)} x`, `grep "$(${'case '.repeat(60000)}" x`, `grep ${("@'" + ' '.repeat(40)).repeat(5000)}\n x`, `grep @'${' '.repeat(200000)}x notes`]) {
     const t = process.hrtime.bigint();
     run('builder', c);
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 20));
