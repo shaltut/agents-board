@@ -2874,7 +2874,9 @@ function opensAtEnd(raw, k) {
   // token's own opening quote, so a separator inside an inner string cannot hide it), and only a ) the shell reads closes it
   const rest = raw.slice(k, info.end).join(' ');
   const at = rest.indexOf('$(');
-  return at < 0 || 1 + readParens(rest.slice(at + 2)) > 0;
+  // a case word anywhere from the opener on (glued to $(, {, && or ;, or inside backticks): its labels end in a lone ), so the end
+  // is not worked out
+  return at < 0 || /(?<![w.-])case(?![w-])/.test(rest.slice(at)) || 1 + readParens(rest.slice(at + 2)) > 0;
 }
 function cutsGitCall(seg) {
   const raw = seg.match(GIT_TOKEN) ?? [];
@@ -2884,13 +2886,18 @@ function cutsGitCall(seg) {
   for (let k = 0; k < raw.length && !hit; k++) {
     const t = raw[k];
     if (t === '`') {
-      if (ticks++ % 2 === 0) filledWrites(raw, k, unread, false, cut);
+      if (ticks++ % 2 === 0) {
+        filledWrites(raw, k, unread, false, cut);
+        if (/(?<![\w.-])case(?![\w-])/.test(raw.slice(k + 1).join(' '))) return true; // (a case label's ) is read as the end of a substitution)
+      }
       continue;
     }
     const u = unquote(t);
     // #4831: a substitution (in double quotes or bare) that this segment ends inside of: SEGMENTS cut it at a separator in it, so
     // what it prints, in the name place of a git call, is not seen with the words after it. Not provably closed: refused
     if (/^"?(?:\$\(|\x60)/.test(t) && opensAtEnd(raw, k)) return true;
+    // a bare $( is the tokens $ and ( : a case word after it is read as for a glued one
+    if (t === '$' && raw[k + 1] === '(' && (/(?<![\w.-])case(?![\w-])/.test(raw.slice(k + 2).join(' ')) || 1 + readParens(raw.slice(k + 2).join(' ')) > 0)) return true; // (or one this segment leaves open: a cut at && ; | inside it)
     if (/["']/.test(t) && /[\s;&|]/.test(u)) {
       const inner = u === t ? t.replace(/["']/g, '') : u;
       if (inner.length < t.length && (inner.match(SEGMENTS) ?? []).some(cutsGitCall)) return true;

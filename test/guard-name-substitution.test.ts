@@ -41,6 +41,14 @@ test('a separator inside an inner quoted string of a substitution is refused bes
   assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 4000, 'many openers');
 });
 
+// PR 372 round four: a case word anywhere in the substitution means its end is not worked out
+test('a bare or backticked case in a substitution in the name place is refused beside a fenced file', () => {
+  const subs = ['nice $(case a in a) which git;; esac)', 'nice $( case a in a) which git;; esac)', 'env $(case a in a) which git;; esac)', 'nice $(case a in *) which git;; esac)', 'nice $(case a in a|b) which git;; esac)',
+    'nice `case a in a) which git;; esac`', 'nice $({ case a in a) which git;; esac; })', 'nice $(true&&case a in a) which git;; esac)', 'nice $(true;case a in a) which git;; esac)'];
+  for (const role of ROLES) for (const s of subs) assert.equal(run(role, `${s} checkout -- .claude/settings.json`).allow, false, `${role}: ${s}`);
+  assert.equal(run('builder', 'nice $(case a in a) which git;; esac) status').allow, true);
+});
+
 test('many separators in substitutions are judged in linear time', () => {
   for (const c of [`nice ${'"$(a; b)" '.repeat(20000)}checkout -- .claude/s.json`, `nice "$(${'a; '.repeat(60000)}which git)" checkout -- .claude/s.json`]) {
     const t = process.hrtime.bigint();
