@@ -278,6 +278,8 @@ async function effect<T>(run: () => Promise<T>): Promise<T> {
 }
 const mark = (fn: string, args: Record<string, unknown>, db = board) => effect(() => call(fn, args, db));
 const deliver = (ids: string[], ...args: Parameters<typeof adapter.deliver>) => effect(async () => {
+  // Cleanup can retain ownership to repair an unsaved receipt; that must not permit a new push.
+  if (stopping && !checkPushing) throw STOPPED;
   checkPushing = true;
   const started = Date.now();
   // A paste may already have reached the pane while its activity confirmation is still pending.
