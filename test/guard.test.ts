@@ -2097,7 +2097,10 @@ test('#5227: the growth check passes linear work and fails quadratic work, and a
   const linear = (n: number) => () => { let x = 0; for (let i = 0; i < n * 40000; i++) x += (i ^ n) & 1; return x; };
   const text = (fn: () => number, n: number) => sized(fn, 'x'.repeat(n)); // the text the case stands for, by length
   assert.equal(grownLike(text(quadratic(8000), 8000), text(quadratic(2000), 2000)).fine, false, 'quadratic growth must fail');
-  assert.equal(grownLike(text(linear(8000), 8000), text(linear(2000), 2000)).fine, true, 'linear growth must pass');
+  // the positive proof may be retried (a busy machine can inflate one reading: job 18590); the negative ones above and below never are
+  let linearPasses = false;
+  for (let attempt = 0; attempt < 4 && !linearPasses; attempt++) linearPasses = grownLike(text(linear(8000), 8000), text(linear(2000), 2000)).fine;
+  assert.equal(linearPasses, true, 'linear growth must pass');
   assert.equal(grownLike(text(linear(4000), 4000), text(linear(4000), 4000)).fine, false, 'a case of fixed size is not judged by growth');
   assert.equal(grownLike(linear(8000), linear(2000)).fine, false, 'a case that did not register its text is not judged by growth');
 });
