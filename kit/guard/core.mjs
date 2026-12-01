@@ -1113,8 +1113,14 @@ const HOME_ENV_NAMES = 'HOME|USERPROFILE|XDG_CONFIG_HOME';
 const ENV_NAMES = GIT_ENV_NAMES + '|' + HOME_ENV_NAMES;
 const SH_ASSIGN = new RegExp(String.raw`(?<![\w.$-])(${ENV_NAMES})\+?=`, 'g');
 const SH_BRACE_ASSIGN = new RegExp(String.raw`\{[^}\n]{0,80}\b(?:${ENV_NAMES})\b[^}\n]{0,80}\}=`);
-const SH_BUILTIN_SET = new RegExp(String.raw`\b(?:printf[ \t]+-v|read\b[^;&|\n]*|mapfile[^;&|\n]*)[ \t]+(?:-\w+[ \t]+)*[\x22\x27]?(?:${GIT_ENV_NAMES}|HOME|USERPROFILE)(?![\w])`); // (export NAME=v is an assignment, read above)
-const PS_ENV = new RegExp(String.raw`\$\{?env:(${ENV_NAMES})\}?[ \t]*[+.]?=|\b(?:Set-Item|New-Item|Set-Content|Add-Content|Set-ItemProperty|Clear-Item|si|ni|sc|ac)\b[^;&|\n]*\benv:\\?(${ENV_NAMES})\b|SetEnvironmentVariable\(\s*[\x22\x27](${ENV_NAMES})[\x22\x27]|\bsetx?[ \t]+[\x22]?(${ENV_NAMES})\b`, 'gi');
+// (export NAME=v is an assignment, read above.) PR 349 round four: the verb is looked for from the name, not the name from the verb
+// (a scan to the segment end from each `read ` is quadratic): printf -v is anchored; read and mapfile are found once per segment
+const SH_PRINTF_V = new RegExp(String.raw`\bprintf[ \t]+-v[ \t]+(?:-\w+[ \t]+)*[\x22\x27]?(?:${GIT_ENV_NAMES}|HOME|USERPROFILE)(?![\w])`);
+const SH_SET_NAME = new RegExp(String.raw`[ \t][\x22\x27]?(?:${GIT_ENV_NAMES}|HOME|USERPROFILE)(?![\w])`, 'g');
+const SH_READ_VERB = /\b(?:read|mapfile)\b/;
+const PS_SET_VERB = /\b(?:Set-Item|New-Item|Set-Content|Add-Content|Set-ItemProperty|Clear-Item|si|ni|sc|ac)\b/i;
+const PS_ENV_NAME = new RegExp(String.raw`\benv:\\?(${ENV_NAMES})\b`, 'gi');
+const PS_ENV = new RegExp(String.raw`\$\{?env:(${ENV_NAMES})\}?[ \t]*[+.]?=|SetEnvironmentVariable\(\s*[\x22\x27](${ENV_NAMES})[\x22\x27]|\bsetx?[ \t]+[\x22]?(${ENV_NAMES})\b`, 'gi');
 const LASTING = /\b(?:export|declare|typeset|readonly|setx)\b|\$\{?env:|\bsetx?[ \t]+\w|SetEnvironmentVariable|\benv:/i;
 // a value that moves nothing: the null device as a config file, and this repository's own git folder
 const NULL_DEVICE_VALUE = /^[\x22\x27]?(?:\/dev\/null|nul|NUL|\$null|\$\{?null\}?)[\x22\x27]?$/;
@@ -1167,8 +1173,8 @@ function gitEnvOne(command) {
   };
   // an assignment that stands alone (or is exported) lasts for what follows; one in front of a command is for that command only
   const standalone = (info) => info.standalone ??= LASTING.test(info.seg) || !/\S/.test(info.seg.replace(/^[ \t({]*(?:(?:export|env)[ \t]+)?(?:\$\{?env:)?\w+\}?[ \t]*[+.]?=[ \t]*(?:["'][^"']*["']|\S*)/, ''));
-  const moves = (name, value, at) => {
-    if (harmless(name, value)) return null;
+  const moves = (name, value, at, lasting = false) => {
+    if (!lasting && harmless(name, value)) return null; // (setx persists: no own-folder or null-device exemption)
     // the home folders only where git is called in the same segment or the assignment lasts
     if (new RegExp(`^(?:${HOME_ENV_NAMES})$`, 'i').test(name)) {
       // (XDG_CONFIG_HOME alone may be exported: the fence reads the paths under it; HOME and USERPROFILE too only where git is called or the assignment lasts)
@@ -1188,10 +1194,18 @@ function gitEnvOne(command) {
     const why = moves(m[1], valueAt(text, m.index + m[0].length), m.index);
     if (why) return why;
   }
-  if (SH_BRACE_ASSIGN.test(outside) || SH_BUILTIN_SET.test(outside)) return refuse('an environment variable that moves git\'s folder or settings, set by a builtin or a brace list');
+  // the first verb of a kind in a segment, read once; a name hit after it is the verb's operand
+  const verbBefore = (info, key, re, at) => {
+    if (info[key] === undefined) { const x = re.exec(info.seg); info[key] = x ? info.start + x.index : -1; }
+    return info[key] >= 0 && info[key] < at;
+  };
+  const BUILTIN = 'an environment variable that moves git\'s folder or settings, set by a builtin or a brace list';
+  if (SH_BRACE_ASSIGN.test(outside) || SH_PRINTF_V.test(outside)) return refuse(BUILTIN);
+  for (const m of outside.matchAll(SH_SET_NAME)) if (verbBefore(segmentInfo(m.index), 'readAt', SH_READ_VERB, m.index)) return refuse(BUILTIN);
+  for (const m of outside.matchAll(PS_ENV_NAME)) if (verbBefore(segmentInfo(m.index), 'psVerbAt', PS_SET_VERB, m.index)) return refuse(BUILTIN);
   for (const m of outside.matchAll(PS_ENV)) {
-    const name = m[1] ?? m[2] ?? m[3] ?? m[4];
-    const why = moves(name.toUpperCase(), valueAt(text, m.index + m[0].length), m.index);
+    const name = m[1] ?? m[2] ?? m[3];
+    const why = moves(name.toUpperCase(), valueAt(text, m.index + m[0].length), m.index, /^setx/i.test(m[0]));
     if (why) return why;
   }
   for (const m of text.matchAll(QUOTED_ASSIGN)) {

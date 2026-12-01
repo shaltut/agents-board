@@ -116,3 +116,14 @@ test('many setters and matches are judged in linear time', () => {
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 4000, c.slice(0, 30));
   }
 });
+
+// PR 349 round four
+test('read, mapfile and the PowerShell setters are read in linear time, and a persistent setx is no own-folder exemption', () => {
+  for (const c of [`${'read '.repeat(25000)}`, `${'mapfile '.repeat(15000)}`, `${'Set-Item '.repeat(12000)}`, `${'si '.repeat(30000)}x`, `${'read a '.repeat(15000)}HOME`, `${'echo HOME '.repeat(15000)}`, `${'ni '.repeat(20000)}env:X`]) {
+    const t = process.hrtime.bigint();
+    run('builder', c);
+    assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 2500, c.slice(0, 30));
+  }
+  refused([`setx GIT_DIR .git`, `setx GIT_CONFIG_GLOBAL NUL`, `read -r a b GIT_DIR <<< x; git status`, `mapfile -t GIT_DIR < f; git status`, `Set-Item env:GIT_DIR C:/tmp/o.git; git status`, `ni env:HOME -Value C:/h; git status`]);
+  for (const c of [`GIT_DIR=.git git log`, `git --git-dir=.git log`, `read -r a b; echo HOME`, `Set-Item env:PATH x`]) assert.equal(run('builder', c).allow, true, c);
+});
