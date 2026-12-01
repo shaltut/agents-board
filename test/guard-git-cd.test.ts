@@ -208,12 +208,11 @@ test('an inline script run from a fenced folder is refused; from any other folde
   refused([
     "cd .git && node -e \"require('fs').copyFileSync('a','hooks/pre-commit')\"", "cd .git && python3 -c \"open('hooks/pre-commit','w').write('x')\"", "cd .git/hooks && node -e \"require('fs').writeFileSync('pre-commit','x')\"",
     "cd .claude && node -e \"require('fs').writeFileSync('settings.json','x')\"", "cd .git; pwsh -c \"Set-Content hooks/pre-commit x\"", "cd .claude; ruby -e \"File.write('settings.json','x')\"",
-    "pushd .git; node -e \"1\"", "cd .git && perl -e \"1\"",
     "eval \"cd .git\"; node -e \"require('fs').writeFileSync('hooks/pre-commit','x')\"",
   ]);
   const ok = [
     "cd src && node -e \"require('fs').writeFileSync('out.txt','x')\"", "cd x && python -c \"print(1)\"", "cd C:/w/x && node -e \"const s='see ~/.claude-board'; require('fs').writeFileSync('out.txt', s)\"",
-    "cd x && pwsh -c \"Get-ChildItem\"", "cd x && node -e \"console.log(process.argv[1])\" out.txt",
+    "cd x && pwsh -c \"Get-ChildItem\"", "cd .git && node -e \"console.log(require('fs').readFileSync('config','utf8'))\"", "cd ~/.claude && python3 -c \"import json; print(json.load(open('settings.json')))\"", "cd x && node -e \"console.log(process.argv[1])\" out.txt",
   ];
   for (const role of ROLES) for (const c of ok) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
 });
