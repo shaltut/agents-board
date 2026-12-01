@@ -351,11 +351,74 @@ export function stripMessages(cmd, inner = false) {
   stripLast = { in: cmd, inner, out };
   return out;
 }
+// #4951: a dropped body can be read back by a later statement (bash's $_, indirect expansion of _, BASH_EXECUTION_STRING, history,
+// ps, $Error[0], [Environment]::CommandLine: an open-ended set) and run. The set of runners of computed text is closed, so the
+// rule keys on it: no body is dropped when a statement OUTSIDE the bodies runs computed text (the seat-code words, a shell or
+// interpreter, eval, iex, trap, fc, a history replay, a scriptblock built from text, source or . or & of something not literal,
+// a pipe into a shell, a statement that starts with an expansion). Words inside the bodies never count; where the guard cannot
+// tell, the bodies are judged.
+const STMT = String.raw`(?:^|[;&|\n(]|\)[ \t]*(?:then|do|else)\b)[ \t]*`;
+let runsComputed = null; // (built on first use: SEAT_RUNS_CODE is declared further down)
+// a shell or interpreter named anywhere in a command (any path, any wrapper, any arguments) is a runner, read by the guard's own
+// command reader (scanCommands: names with a path or .exe, the words of a launcher's command, a pipe's stages, quoted -c strings).
+// Only one fed a fixed quoted heredoc (python - <<'PY') is no runner of computed text. Past the reader's budget: a runner.
+const LITERAL_HEREDOC = /<<(?!<)-?[ \t]*(?:'\w+'|"\w+")/;
+const RUNNER_MARK = '__LITERAL_HEREDOC__';
+const RUNNER_BASE = new Set(['eval', 'iex', 'invoke-expression', 'source', 'cmd', 'fish', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'python', 'py', 'node', 'nodejs', 'deno', 'bun', 'ruby', 'perl', 'awk', 'gawk', 'make', 'gmake', 'm4', 'dc', 'watch', 'flock', 'script', 'sed', 'gsed', 'php', 'rscript', 'lua', 'tclsh', 'osascript', 'expect']);
+const isRunnerName = (n) => RUNNER_BASE.has(n) || INTERPRETER_NAME.test(n) || POSIX_SHELLS.has(n);
+// round five (fail closed): whenever a body is dropped, a heredoc fed to a runner is code like any other (a body can read the command
+// line back and run it), whatever the dropped text holds: no seat-word gate and no fixed-body exemption
+function runnerIn(text) {
+  if (!/[a-z]/i.test(text)) return false;
+  try {
+    // (runs of empty statements are one for the reader: it works per segment, so a long run of them would cost more than the text)
+    return scanCommands(text.replace(/;{3,}/g, ';;').replace(/\n{3,}/g, '\n\n'), RUNNER_BASE, () => true, EVERY_QUOTED, (_w, name, i) => isRunnerName(name[i])) === true;
+  } catch { return true; }
+}
+// what reads the command line back (a source), apart from what runs a string (a runner)
+let sourcesRe = null;
+const READS_COMMAND_LINE = { test: (text) => (sourcesRe ??= new RegExp([
+  String.raw`\$\{?_\}?(?![\w.\[])|\$\{!|\$\^(?!\w)|\$\{?(?:BASH_COMMAND|BASH_EXECUTION_STRING|MyInvocation|PSCommandPath)\b|\.InvocationInfo\b`,
+  String.raw`(?<![\w.-])(?:history|get-history)(?![\w.-])|/proc\b|(?<![\w-])(?:GetCommandLineArgs|CommandLine)(?![\w-])`,
+  String.raw`(?<![\w.-])ps[ \t]+(?:-\w*[ofFwWeEaA]\w*|[auxfwe]+)(?![\w-])|(?<![\w.-])pgrep[ \t]+-\w*[af]`,
+].join('|'), 'i')).test(text) };
+const RUNS_COMPUTED = { test: (text) => runnerIn(text) || READS_COMMAND_LINE.test(text) || (runsComputed ??= new RegExp([
+  String.raw`(?<![\w.-])rebase\b[^;&|\n]{0,200}[ \t](?:--exec|-x)|(?<![\w.-])bisect[ \t]+run\b`,
+  // more runners (env -S, a pipeline built from a string) and every way to read the command line back (round four)
+  String.raw`(?<![\w.-])env[ \t]+(?:-\S+[ \t]+)*(?:-[A-Za-z]*S|--split-string)`,
+  String.raw`\bCreate(?:Nested)?Pipeline\b|\bAddScript\b`,
+  String.raw`(?<![\w.-])(?:trap|fc|invoke-history|invoke-command|icm|invokescript|new-module|add-type)(?![\w.-])`,
+  String.raw`scriptblock\]::create|\bInvokeScript\b|\bGetScriptBlock\b|\bCreateScriptBlock\b|\bNewScriptBlock\b|\.AddScript\b|\.AddCommand\b`,
+  String.raw`\|[ \t]*(?:ba|z|da|k|c|a)?sh\b|\|[ \t]*(?:pwsh|powershell)\b|\|[ \t]*&|\|[ \t]*\.[ \t]`,
+  String.raw`(?<![&>\d])&(?![&>\d])[ \t]*[^\s&>]`, // (& calling or starting something, not && or a redirect like 2>&1)
+  STMT + String.raw`(?:r(?![\w.-])|\.[ \t]|[$\x60]|\([ \t]*[$\x60])`,
+  String.raw`\{[ \t]*[$\x60][\w{!@*#?-]*\}?[ \t]*[;\n]`, // (a brace group running an expansion; { $_.Prop } of a PowerShell pipeline is none)
+  STMT + String.raw`(?:exec|command|builtin|env|xargs|sudo|nohup|time|timeout|nice|stdbuf|setsid)[ \t]+(?:-\S+[ \t]+)*[$\x60]`,
+].join('|'), 'i')).test(text) };
+// #4951 round five: a heredoc written to a file (cat > f <<EOF) is no dropped message body judged as shell: it is dropped (checked
+// for the command-line read-back words only, which keep it as code), and running the written file in the same command is another
+// rule's (#4852). The runner rule applies only where a message body was dropped.
+const FILE_HEREDOC = /^[ \t]*cat[ \t]*>>?[ \t]*\S/;
 function stripMessagesOnce(cmd, inner) {
   const docs = [];
+  let messageHeredoc = false;
+  // the read-back words are looked for once, in the whole command: a body that holds one is kept as code (not once per heredoc: an
+  // unended header takes the rest of the text, so that would be quadratic)
+  const reads = READS_COMMAND_LINE.test(cmd);
   const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
-  const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) ? `${line}\n${id}` : all), docs);
-  return stripMessageArgs(text, docs, inner);
+  // (the command that holds the <<: the line from its last separator on)
+  const toFile = (all, line) => { const last = line.slice(Math.max(line.lastIndexOf(';'), line.lastIndexOf('&'), line.lastIndexOf('|')) + 1); return FILE_HEREDOC.test(last) && !MESSAGE_READER.test(last); };
+  const text = replaceHeredocs(cmd, (all, line, id, startsAt) => {
+    if (!drops(all, line, startsAt)) return all;
+    if (toFile(all, line)) return reads ? all : `${line}\n${id}`; // (kept as code when it can read the line back)
+    messageHeredoc = true;
+    return `${line}\n${id}`;
+  }, docs);
+  const out = stripMessageArgs(text, docs, inner);
+  const bodies = messageHeredoc || out.length !== text.length;
+  if (!bodies || !RUNS_COMPUTED.test(out)) return out;
+  // a runner outside the bodies: the message bodies are judged; the written files' text stays out
+  return replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) && toFile(all, line) && !reads ? `${line}\n${id}` : all));
 }
 
 // the $( ) and backtick parts of a double-quoted word, alone in quotes; null when they cannot be told apart from its words
@@ -3406,7 +3469,7 @@ const ENV_DRIVE = /(?<![\w$])env:[\\/]*([^\s;&|)]*)/gi;
 // #4669 [7]: a quoted name is read only when the argument ends there ("CB_"+"ROLE" is not the name CB_)
 const SET_ENV_CALL = /SetEnvironmentVariable[ \t]*\([ \t]*(?:(['"])([A-Za-z_]\w*)\1(?=[ \t]*[,)]))?/gi;
 const ENV_CLEARS = /(?<![\w.$:\\/-])exec[ \t]+-[a-z]*c(?![\w-])|-usenewenv\w*|environ\.clear[ \t]*\(|process\.env[ \t]*=(?!=)/i;
-const SEAT_RUNS_CODE = new RegExp(String.raw`${INTERPRETER.source}|(?<![\w.\\/-])(?:eval|iex|invoke-expression|cmd|fish|source)(?![\w.\\/-])`, 'i');
+const SEAT_RUNS_CODE = new RegExp(String.raw`${INTERPRETER.source}|(?<![\w.\\/-])(?:eval|iex|invoke-expression|fc|trap|cmd|fish|source)(?![\w.\\/-])`, 'i');
 // env's own options, word by word up to its command: -i, -, --ignore-environment, or -u/--unset of a seat variable or of
 // a name the guard cannot read
 // #4669 [1]: words are read with their quotes off, as env receives them (env -S'-i' is env -S-i; env C'B'_ROLE= sets
@@ -3561,7 +3624,9 @@ function withoutCallText(command) {
   }
   return out + command.slice(done);
 }
-const seatText = (command) => stripMessages(MAY_HOLD_TEXT.test(command) ? withoutCallText(command) : command);
+// #4951: where a statement outside the call text runs computed text, the call text is judged too
+const withoutText = (command) => { const out = withoutCallText(command); return out !== command && RUNS_COMPUTED.test(out) ? command : out; };
+const seatText = (command) => stripMessages(MAY_HOLD_TEXT.test(command) ? withoutText(command) : command);
 // #4949: python, node, deno, bun, ruby or perl reading its script from a quoted heredoc: options that leave stdin the
 // script, and after a lone - the script's arguments. An argument is plain text, a quoted string on that line or a $name:
 // nothing that could comment out, escape or enclose the << after it
@@ -3771,7 +3836,7 @@ function quotedSeatWalk(text) {
 // takerText: what the taker walk reads (#4949). typed: the command is the tool call's own, not a script file's text (#4758)
 function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   const raw = (typed ? seatText : (text) => stripMessages(text))(String(command ?? ''));
-  const t = SEAT_RUNS_CODE.test(raw) ? raw : blankQuoted(raw);
+  const t = SEAT_RUNS_CODE.test(raw) || RUNS_COMPUTED.test(raw) ? raw : blankQuoted(raw);
   if (quotedSeatSet(raw, ps)) return SEAT_VARS_CHANGE;
   if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t)) return SEAT_VARS_CHANGE;
   if (NAME_ASSIGNER.test(raw) && (hiddenNameref(raw) || assignsThrough(raw))) return SEAT_VARS_CHANGE;

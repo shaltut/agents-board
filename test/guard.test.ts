@@ -409,7 +409,7 @@ const messageText = [
   `cb log 1 "a" && cb tell lead 'git reset --hard'`,
   `out=$(cb log 1 "git reset --hard")`, `echo "$(cb log 1 'git reset --hard')"`,
   `cat > a <<'EOF'\ndon't\nEOF\ncb log 1 "git reset --hard"`,
-  `python3 - <<'PY'\nprint("it's")\nPY\ncb log 1 "git reset --hard"`,
+  // (a message plus a heredoc fed to python or any runner in one command is refused since #4951: the heredoc is code; run them apart)
   `git commit -m "$(cat <<'EOF'\nfix: it's done\nEOF\n)" && gh pr create --title "t" --body "git reset --hard"`,
   `cb log 1 "he said \\"no\\" to git reset --hard"`,
   `git add -A && git commit -m 'fix: no git reset --hard' -m 'git reset --hard again'`,
