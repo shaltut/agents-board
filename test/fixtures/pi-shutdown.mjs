@@ -23,15 +23,23 @@ cp.spawn = (command, args, options) => {
 };
 syncBuiltinESMExports();
 const interval = globalThis.setInterval;
-globalThis.setInterval = (callback, ms, ...args) => interval(callback.name === 'watchdog' ? async () => {
-  await callback(...args);
-  if (process.env.CB_TEST_WATCH_TICK) fs.writeFileSync(process.env.CB_TEST_WATCH_TICK, 'observed');
-} : callback, ms, ...args);
+let check;
+globalThis.setInterval = (callback, ms, ...args) => {
+  if (callback.name === 'check') check = callback;
+  return interval(callback.name === 'watchdog' ? async () => {
+    await callback(...args);
+    if (process.env.CB_TEST_WATCH_TICK) fs.writeFileSync(process.env.CB_TEST_WATCH_TICK, 'observed');
+  } : callback, ms, ...args);
+};
 setInterval(() => {
   const file = process.env.CB_TEST_STOP_ACTION;
   if (!file || !fs.existsSync(file)) return;
   const action = fs.readFileSync(file, 'utf8').trim(); fs.rmSync(file);
-  if (action.startsWith('takeover ')) {
+  if (action === 'check') {
+    if (!check) throw new Error('periodic check callback not registered');
+    check();
+    fs.writeFileSync(process.env.CB_TEST_CHECK_ACK, 'called');
+  } else if (action.startsWith('takeover ')) {
     fs.writeFileSync(process.env.CB_TEST_TAKEOVER_LOCK, action.slice('takeover '.length));
     fs.writeFileSync(process.env.CB_TEST_TAKEOVER_HELD, 'synthetic next holder notices\n');
     process.emit('SIGTERM');
