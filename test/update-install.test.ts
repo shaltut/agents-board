@@ -300,18 +300,18 @@ test('#4572: a relative runner counts only when its working folder is the copy; 
   assert.deepEqual(asked, [1, 2, 3, 4, 5], 'the folder is read only for a relative runner or supervisor');
 });
 
-test('#4572: a relative runner whose folder cannot be read refuses and says so, never that it runs from this copy; --force goes ahead', () => {
+test('#4572: a relative runner whose folder cannot be read refuses and says so, never that it runs from this copy; --force goes ahead', async () => {
   const where = realpathSync(live);
   const procs = () => [{ pid: 999_999_991, cmd: 'node cli/runner.ts' }]; // no such pid: its folder cannot be read on any OS
-  assert.throws(() => rollback({ root: live, procs }), (e: any) => {
+  await assert.rejects(() => rollback({ root: live, procs }), (e: any) => {
     assert.match(e.message, /^pid 999999991 runs a runner or supervisor by a relative path and its working folder could not be read.*: it may be this copy's or another checkout's\. .*if it is not, pass --force$/);
     assert.doesNotMatch(e.message, /runs from this copy/);
     return true;
   });
   assert.equal(realpathSync(live), where);
-  const r = rollback({ root: live, procs, force: true });
+  const r = await rollback({ root: live, procs, force: true });
   assert.ok(r.lines.some((l) => /^runner\/supervisor: pid 999999991 runs a runner or supervisor by a relative path .*restart it by its pid \(never by name\)$/.test(l)), r.lines.join('\n'));
-  rollback({ root: live, procs: () => [] }); // and back
+  await rollback({ root: live, procs: () => [] }); // and back
   assert.equal(realpathSync(live), where);
 });
 
