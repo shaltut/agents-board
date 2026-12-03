@@ -617,7 +617,7 @@ async function check(repairReceipt = false) {
       // machine. For any other name the call is refused and the same lines would go again with every read, so such a
       // read pushes nothing. Messages and card events need no such call
       if (own.api && i.actor && !ownSeatName(i.actor, M) && (i.asks?.length || i.answers.length || i.sent_back?.length || i.next_work.length)) {
-        if (foreign !== i.actor) log(`nothing pushed: this pane is bound as ${i.actor}, and this machine's key takes an answer, ask or card offer only for a name@${M}: bind it with cb iam <name>@${M}`);
+        if (foreign !== i.actor) log(`nothing pushed: this pane is bound as ${i.actor}, and this machine's key takes an answer, ask or card offer only for a name@${M}: bind it with cb iam <name>@${M} --takeover`);
         foreign = i.actor;
         break;
       }

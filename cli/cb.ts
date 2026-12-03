@@ -736,8 +736,11 @@ async function run(): Promise<unknown> {
       need(1, 'iam <name> [project] [--role <role>] [--area <area>] [--model <model>] [--effort <effort>] [--repo <repo>] [--agent <agent>] [--takeover]   e.g. cb iam W1@macbook iris --role builder');
       if (!pane) throw new Error('cb iam needs a herdr pane ($HERDR_PANE_ID); use --as <name> on each command instead');
       const here = await herePane(o.agent || process.env.CB_AGENT || 'claude'), at = here.pane;
-      // #5858: never rename a seat that is using this pane by accident (a board rolled back past cb.iam_check has 42883)
-      if (!o.takeover) await call('iam_check', { machine: machine(), pane: at, actor: args[0]! }).catch((e: any) => { if (e.code !== '42883') throw e; });
+      // #5858: never rename a seat that is using this pane by accident. Older code binds as before: a board rolled back
+      // past cb.iam_check (42883), or this seat's relay on code from before it (its bridge refuses the unknown name)
+      if (!o.takeover) await call('iam_check', { machine: machine(), pane: at, actor: args[0]! }).catch((e: any) => {
+        if (e.code !== '42883' && !/^unknown board function iam_check:/.test(String(e.message))) throw e;
+      });
       // a Claude cb iam sends no agent: the 8 arguments a rolled-back cb.iam still takes (cli/iam-args.ts)
       const p = await call('iam', iamArgs({ machine: machine(), pane: at, actor: args[0]!, project: args[1], role: o.role, area: o.area,
         model: o.model, repo: o.repo, agent: o.agent }, process.env.CB_AGENT));

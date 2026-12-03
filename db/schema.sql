@@ -7831,7 +7831,7 @@ begin
     raise exception 'pane %@% is in use by % (%): cb iam % would take over its name, cards and messages. If you are another agent, your HERDR_PANE_ID is that seat''s, not yours: a Codex started by hand without --no-daemon shares the first seat''s environment; restart it with --no-daemon, or start seats with cb squad up. If this session is % renaming itself, or really replaces it in this pane, run cb iam % --takeover',
       p, m, s.actor,
       case when s.last_seen > now() - interval '90 seconds' then 'seen ' || extract(epoch from now() - s.last_seen)::int || ' s ago'
-           else 'wrote to the board ' || ceil(extract(epoch from now() - wrote) / 60)::int || ' min ago' end,
+           else 'wrote to the board ' || floor(extract(epoch from now() - wrote) / 60)::int || ' min ago' end,
       a, s.actor, a;
   end if;
 end $$;

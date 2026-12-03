@@ -343,7 +343,8 @@ next vs mine: mine = what you already hold (read-only). next = claim a new task 
 
 Resumed, cleared or compacted session: run cb start again. The binding is per herdr pane and survives;
 the relay restarts by itself (SessionStart hook) and cb start says if it did not. If the binding names
-someone else (a previous session in this pane), rebind: cb iam <name> <project>. A new Claude in the
+someone else (a previous session in this pane), rebind: cb iam <name> <project> (add --takeover when it says that
+name is still in use here and you know it is that previous session). A new Claude in the
 pane (another session id, claude --resume of another session too) starts unbound once its relay sees
 it: run cb start, then cb iam.
 

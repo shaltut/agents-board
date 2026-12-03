@@ -15,6 +15,7 @@ import { stranger, TEST_URL } from './helpers.ts';
 import { API, BOARD, boardAt, dbOnly, freshDb, inRun, relayBoard } from './cb-run.ts';
 import { serveBridge, openBridge, bridgeFiles, seatKey } from '../cli/bridge.ts';
 import { call } from '../cli/board.ts';
+import { OPS } from '../server/ops.ts';
 import v8 from 'node:v8';
 import { claudeEndpointPath } from '../cli/agents/claude.ts';
 
@@ -306,6 +307,23 @@ test('cb finds bridge by seatKey without CLAUDE_CODE_MESSAGING_SOCKET', { timeou
   try {
     assert.equal(await addedVia(sql, seat(pane), 'by seat'), 'FromTheSeat@testbox', 'cb went through the seat relay (its hello named it)');
   } finally { await stop(); }
+});
+
+test('#5858: cb iam through a relay on older code (no iam_check in its board functions) still binds', { timeout: 30_000 }, async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  const pane = `p-oldrelay-${process.pid}`;
+  const relay = relayBoard(); clients.push(relay);
+  const stop = await serveBridge(relay.db, seatKey('testbox', pane), relay.url);
+  const check = OPS.iam_check; delete OPS.iam_check; // the relay's code predates cb.iam_check: it refuses the name
+  try {
+    const run = seat(pane);
+    const child = spawn('node', [run.script, 'iam', 'Old1@testbox', 'demo'], { cwd: run.cwd, env: run.env, stdio: ['ignore', 'ignore', 'pipe'] });
+    let err = ''; child.stderr!.on('data', (d) => { err += d; });
+    const code = await Promise.race([new Promise((r) => child.on('exit', r)), wait(20_000).then(() => { child.kill(); return 'timeout'; })]);
+    assert.equal(code, 0, err);
+    assert.equal((await sql`select actor from cb.sessions where pane = ${pane}`)[0]?.actor, 'Old1@testbox');
+  } finally { OPS.iam_check = check; await stop(); }
 });
 
 test('cb falls back to legacy sha1(SOCKET) bridge key during rolling upgrade', { timeout: 30_000, ...dbOnly('a relay old enough to be keyed by its socket predates the worker API') }, async () => {

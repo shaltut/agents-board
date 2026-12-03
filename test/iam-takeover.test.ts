@@ -7,8 +7,8 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { freshDb } from './helpers.ts';
-import { runCb as cb } from './cb-run.ts';
+// freshDb from cb-run.ts: in API mode (iam-takeover-api-mode.test.ts) it also installs the machine keys
+import { freshDb, runCb as cb } from './cb-run.ts';
 
 let sql: Awaited<ReturnType<typeof freshDb>>;
 after(async () => { await sql?.end(); });
@@ -42,7 +42,7 @@ test('iam_check: a name quiet for 10 minutes passes; one that wrote to the board
   await quiet('wT:pQ', 15);
   await check('wT:pQ', 'PCB5@testbox');
   await wrote('PCB4@testbox', 3);
-  await assert.rejects(check('wT:pQ', 'PCB5@testbox'), /in use by PCB4@testbox/);
+  await assert.rejects(check('wT:pQ', 'PCB5@testbox'), /in use by PCB4@testbox \(wrote to the board 3 min ago\)/, 'whole minutes, rounded down');
 });
 
 test('iam_check: a name that wrote lately but whose latest binding is another pane does not hold this one', async () => {
