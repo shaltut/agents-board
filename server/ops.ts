@@ -29,7 +29,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
     seat_effort session_project_of sessions_overview squad_get squad_options squad_set stage_fail stage_pass stage_set
     start_words task_add task_block task_done task_find task_finish_line task_move task_notes_total task_project
     task_status task_tag task_unblock task_update tick withdraw
-    broadcast_seen inbox_ping job_add job_cancel job_get job_hold job_log_url job_move job_retry jobs_ended
+    broadcast_seen iam_check inbox_ping job_add job_cancel job_get job_hold job_log_url job_move job_retry jobs_ended
     refusal_targets relay_exit relay_hold resume_for_pane schema_check seat_code seat_cwd seat_model seat_move stage_words_for usage_report
     usage_summary work_still_open
   `),

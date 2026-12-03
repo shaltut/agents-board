@@ -629,7 +629,7 @@ supervisor reach the board through its API with a per-machine key. **Every step 
   4. Check the name each seat's pane is bound as (`cb sessions`): it must be `<name>@<machine>`, the machine written
      **exactly as the machine key has it, case included** (`cb key check machine` prints it). Over the API the key takes
      nothing written for any other name: once an answer, an ask or a card offer waits for such a pane, nothing more is
-     pushed to it, and its relay's log says `nothing pushed: this pane is bound as ...`. Bind it again with `cb iam`, with the same project and role flags, then see that it still shows the work it held
+     pushed to it, and its relay's log says `nothing pushed: this pane is bound as ...`. Bind it again with `cb iam ... --takeover` (its relay keeps the old name in use), with the same project and role flags, then see that it still shows the work it held
      (`cb mine`). Check the names once more after step 2. More on the relay:
      [The seat relay on the worker API](#the-seat-relay-on-the-worker-api-3222).
 - **The Mac gate (HARD), on the worker API, before any real squad restarts on the Mac** and before the PC is switched.
@@ -795,7 +795,7 @@ a new volume and a restore, never just a new image tag.
 | `cb runner` exits: "this machine's runner key is ... and this runner is ..." | the installed key was issued for another runner name or kind | issue one for this runner's name and install it ([the runner on the worker API](#the-job-runner-on-the-worker-api-3222)) |
 | The runner's pane says "the board's notice stream has not opened"; jobs start up to 30 s late | the proxy fails or buffers `/w/v1/events` while calls work | let it pass that path unbuffered ([deploy.md](deploy.md)); no restart |
 | A relay's log says "the board's notice stream has not opened"; messages arrive up to 30 s late | the same | the same |
-| A relay's log says "nothing pushed: this pane is bound as ..." | on the worker API, a name that is not `<name>@<this machine>` | bind the pane again: `cb iam <name>@<machine>` |
+| A relay's log says "nothing pushed: this pane is bound as ..." | on the worker API, a name that is not `<name>@<this machine>` | bind the pane again: `cb iam <name>@<machine> --takeover` |
 | A relay's log says "not started: CB_BOARD_URL is set but this machine has no machine key" | a board address, no key | install the machine key ([the relay on the worker API](#the-seat-relay-on-the-worker-api-3222)), then `cb relay --restart` or start the session again |
 | The runner's pane repeats "the board refused the notice stream" or "claim failed: the board refused this machine's key" | its key was revoked or mistyped | install a live one; no restart |
 | A worker's `cb` errors "function cb.x(...) does not exist" | the worker's code is older or newer than the VPS's schema | update the worker's checkout (Upgrade) |
@@ -929,7 +929,7 @@ connection and its log's start line ends `on the worker API`.
 1. Check the names the machine's panes are bound as (`cb sessions`): each must be `<name>@<machine>`, the machine
    written exactly as the key has it (lower case). Over the API the key takes nothing written for another name. Such a
    pane still gets messages and card events, but once an answer, an ask or a card offer waits for it, nothing more is
-   pushed, and its relay's log says `nothing pushed: this pane is bound as ...`: bind it again with `cb iam`.
+   pushed, and its relay's log says `nothing pushed: this pane is bound as ...`: bind it again with `cb iam <name>@<machine> --takeover`.
 2. Issue the machine's key (kind `machine`) and pipe it into `cb key install machine` with `CB_BOARD_URL` set for that
    one command (the key is stored for that board); `cb key check machine`, with the same address, names it.
 3. Only then set `CB_BOARD_URL` for good (in `.env`, or in what starts the sessions).
