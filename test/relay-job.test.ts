@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { bridgeFiles, seatKey, seatLockHolder } from '../cli/bridge.ts';
 import { quoteWinArg } from '../cli/detach.ts';
@@ -69,8 +69,31 @@ test('#5799: cb relay in a kill-on-close job that does not let a process leave: 
   const r = cbRelayInJob(pane, false);
   assert.equal(r.code, 1, `${r.err}\n${r.raw}`);
   assert.match(r.err, /relay was not started/);
-  assert.match(r.err, new RegExp(`relay\\.ts" --pane ${pane} --agent pi`));
+  assert.match(r.err, new RegExp(`relay\\.ts" --pane "${pane}" --agent pi`));
   assert.doesNotMatch(r.err, /relay on/);
   await wait(1500);
   assert.equal(seatLockHolder(join(tmpdir(), `cb-relay-${seatKey('testbox', pane)}.pid`)), 0, 'no relay that will die with the command');
+});
+
+test('#5799: cb relay where PowerShell cannot answer: the relay starts, and cb says it could not check, with the outside command', { skip: !win, timeout: 180_000 }, async () => {
+  sql ??= await freshDb();
+  const pane = `job-unchecked-${process.pid}`; panes.push(pane);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.iam('testbox', ${pane}, 'W3@testbox', 'demo', 'builder', null, null, null, 'pi')`;
+  const mode = join(dir, 'mode'), calls = join(dir, 'calls');
+  writeFileSync(mode, 'ok');
+  // PATH holds only node's folder: powershell.exe is not found
+  const r = spawnSync(process.execPath, [resolve('cli/cb.ts'), 'relay', '--agent', 'pi'], { encoding: 'utf8', timeout: 120_000, windowsHide: true,
+    env: { ...process.env, PATH: dirname(process.execPath), CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'testbox', HERDR_PANE_ID: pane,
+      CB_AGENT: 'pi', CB_ACTOR: '', CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', CB_TEST_PI_MODE: mode, CB_TEST_PI_CALLS: calls,
+      NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/pi-herdr.mjs')).href}` } });
+  assert.equal(r.status, 1, `${r.stdout}\n${r.stderr}`);
+  assert.match(r.stderr, /relay started, but cb could not check/);
+  assert.match(r.stderr, /PowerShell could not run: ENOENT/);
+  assert.match(r.stderr, new RegExp(`relay\\.ts" --pane "${pane}" --agent pi`));
+  const key = seatKey('testbox', pane);
+  let held = 0;
+  for (let i = 0; i < 60 && !held; i++) { await wait(500); held = seatLockHolder(join(tmpdir(), `cb-relay-${key}.pid`)); }
+  assert.ok(held > 0, 'the relay runs');
+  assert.match(readFileSync(join(tmpdir(), `cb-relay-${key}.log`), 'utf8'), /start unchecked: PowerShell could not run: ENOENT/);
 });

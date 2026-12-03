@@ -70,7 +70,9 @@ const AGENT = flag('--agent') || process.env.CB_AGENT || 'claude';
 const MEMO = join(tmpdir(), `cb-relay-${key}.refused`);
 const refused = refusalWords(AGENT);
 if (refused && !process.argv.includes('--child')) {
-  spawn(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', AGENT],
+  // #5799: cb relay may run inside an agent tool's job that would end this child with the command: start it outside
+  if (flag('--agent')) startDetached(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', AGENT], relaunchEnv(process.env));
+  else spawn(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', AGENT],
     { detached: true, stdio: 'ignore', windowsHide: true, env: relaunchEnv(process.env) }).unref();
   process.exit(flag('--agent') ? 1 : 0);
 }
@@ -141,15 +143,14 @@ const handOver = (pid?: number) => {
 const mayTakeSeat = async () => { const ep = readClaudeEndpoint(M, PANE); return !ep || ep.socket === SOCKET || !(await aliveNow()); };
 
 // #5799: cb relay (an explicit --agent) may run inside an agent tool's Windows job that ends every process it started
-// when the command ends (agy's run_command): the relay starts outside that job, or not at all, saying why (exit 3, which
-// cb relay turns into the command to run from outside). The hook (no --agent) starts it as before: it must return at once.
+// when the command ends (agy's run_command): the relay starts outside that job, or not at all, saying why (exit 3), or
+// starts unchecked when PowerShell could not answer (exit 4); cb relay turns both into the command to run from outside.
+// The hook (no --agent) starts it as before: it must return at once.
 function launch() {
   if (!flag('--agent')) { relaunch(); return; }
   const r = startDetached(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', adapter.kind], relaunchEnv(process.env));
-  if (!r.refused) return;
-  log(`not started: ${r.refused}`);
-  process.stderr.write(r.refused + '\n');
-  process.exit(3);
+  if (r.refused) { log(`not started: ${r.refused}`); process.stderr.write(r.refused + '\n'); process.exit(3); }
+  if (r.unchecked) { log(`start unchecked: ${r.unchecked}`); process.stderr.write(r.unchecked + '\n'); process.exit(4); }
 }
 
 // The hook must return at once: hand Claude's inbox over, re-launch detached and exit. --restart replaces a running relay.

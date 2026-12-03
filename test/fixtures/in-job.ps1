@@ -1,7 +1,8 @@
 # #5799: runs one command line inside a new Windows job object that kills every process in it when the job closes, as
 # agy's run_command does, waits for it, then closes the job. -Breakaway lets a process in the job start a child outside
-# it (JOB_OBJECT_LIMIT_BREAKAWAY_OK). Prints the command's exit code. Test-only: never used by the board itself.
-param([Parameter(Mandatory)] [string] $CommandLine, [switch] $Breakaway)
+# it (JOB_OBJECT_LIMIT_BREAKAWAY_OK); -Silent makes every child leave it (SILENT_BREAKAWAY_OK, as a herdr pane's job and
+# libuv's do). agy's own job is KILL_ON_JOB_CLOSE only. Prints the command's exit code. Test-only.
+param([Parameter(Mandatory)] [string] $CommandLine, [switch] $Breakaway, [switch] $Silent)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -20,10 +21,10 @@ public static class InJob {
   [DllImport("kernel32")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
   [DllImport("kernel32")] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
   [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
-  public static uint Run(string cmd, bool breakaway) {
+  public static uint Run(string cmd, bool breakaway, bool silent) {
     IntPtr job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
     EXT info = new EXT();
-    info.Basic.LimitFlags = 0x2000u | (breakaway ? 0x800u : 0u); // KILL_ON_JOB_CLOSE, BREAKAWAY_OK
+    info.Basic.LimitFlags = 0x2000u | (breakaway ? 0x800u : 0u) | (silent ? 0x1000u : 0u); // KILL_ON_JOB_CLOSE, BREAKAWAY_OK, SILENT_BREAKAWAY_OK
     if (!SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(EXT)))) throw new Exception("SetInformationJobObject " + Marshal.GetLastWin32Error());
     SI si = new SI(); si.cb = Marshal.SizeOf(typeof(SI)); PI pi;
     // CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB (out of this PowerShell's own jobs, into the new one)
@@ -40,4 +41,4 @@ public static class InJob {
   }
 }
 '@
-[InJob]::Run($CommandLine, [bool]$Breakaway)
+[InJob]::Run($CommandLine, [bool]$Breakaway, [bool]$Silent)
