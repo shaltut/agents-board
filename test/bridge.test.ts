@@ -260,7 +260,7 @@ test('cb takes its name from the relay, and hears every change: its own cb iam, 
     await wait(400);
     assert.equal(await addedBy(), 'W9@testbox');
     if (!API) {
-      cb(base, 'iam', 'W10@testbox');                                          // a cb without the relay
+      cb(base, 'iam', 'W10@testbox', '--takeover');                            // a cb without the relay; #5858: renaming a live seat says so
       await wait(400);
       assert.equal(await addedBy(), 'W10@testbox');
       // the relay's connections cut (Postgres restarted, a network change): a rename meanwhile is not missed

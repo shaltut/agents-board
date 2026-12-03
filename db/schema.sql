@@ -7764,6 +7764,7 @@ drop function if exists cb.schema_covers cascade;
 drop function if exists cb.seat_code cascade;
 drop function if exists cb.seat_cwd cascade;
 drop function if exists cb.seat_move cascade;
+drop function if exists cb.iam_check cascade;
 drop function if exists cb.seats_code cascade;
 drop function if exists cb.machine_sessions cascade;
 -- plpgsql: its body is checked when called, so it may name cb.schema_applied, which setup.ts creates after this file
@@ -7810,6 +7811,29 @@ begin
   update cb.sessions s set cwd = d
    where s.machine = m and s.pane = p and s.actor = a and s.cwd is distinct from d;
   return true;
+end $$;
+
+-- #5858: cb iam must not silently rename a seat that is using its pane. Six Codex seats started by hand shared one
+-- daemon, so one HERDR_PANE_ID: each cb iam renamed the first seat, and every write went out under the last name. The pane's
+-- name is in use when its row was bound or relayed in the last 90 s (as live elsewhere), or it wrote to the board in the
+-- last 10 minutes while this pane is its latest binding. The same name, no row, or the relay's own unnamed row pass.
+-- cb iam asks this before cb.iam; --takeover skips it. Raises with what to do; returns nothing.
+create function cb.iam_check(machine text, pane text, actor text) returns void language plpgsql stable as $$
+#variable_conflict use_variable
+declare m text := lower(trim(machine)); p text := trim(pane); a text := trim(actor); s cb.sessions; wrote timestamptz;
+begin
+  select * into s from cb.sessions x where x.machine = m and x.pane = p;
+  if s.actor is null or s.actor = a or s.actor = cb._seat_name(m, p) then return; end if;
+  if not exists (select 1 from cb.sessions y where y.actor = s.actor and y.last_seen > s.last_seen) then
+    select max(e.at) into wrote from cb.events e where e.actor = s.actor and e.at > now() - interval '10 minutes';
+  end if;
+  if s.last_seen > now() - interval '90 seconds' or wrote is not null then
+    raise exception 'pane %@% is in use by % (%): cb iam % would take over its name, cards and messages. If you are another agent, your HERDR_PANE_ID is that seat''s, not yours: a Codex started by hand without --no-daemon shares the first seat''s environment; restart it with --no-daemon, or start seats with cb squad up. If this session is % renaming itself, or really replaces it in this pane, run cb iam % --takeover',
+      p, m, s.actor,
+      case when s.last_seen > now() - interval '90 seconds' then 'seen ' || extract(epoch from now() - s.last_seen)::int || ' s ago'
+           else 'wrote to the board ' || ceil(extract(epoch from now() - wrote) / 60)::int || ' min ago' end,
+      a, s.actor, a;
+  end if;
 end $$;
 
 -- #5612: herdr pane move gives a pane a new id. The seat's relay moves its row there, with all it holds (binding, marks,
