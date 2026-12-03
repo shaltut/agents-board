@@ -97,3 +97,18 @@ test('#5799: cb relay where PowerShell cannot answer: the relay starts, and cb s
   assert.ok(held > 0, 'the relay runs');
   assert.match(readFileSync(join(tmpdir(), `cb-relay-${key}.log`), 'utf8'), /start unchecked: PowerShell could not run: ENOENT/);
 });
+
+test("#5846: a relay that refuses its agent, started inside a job like agy's: the board cannot be told, and its log says so", { skip: !win, timeout: 180_000 }, async () => {
+  const pane = `job-refused-${process.pid}`; panes.push(pane);
+  const out = join(dir, `${pane}.out`);
+  // codex with CB_MCP_GATE_OK empty: the relay refuses it (relay-refusal.test.ts) and starts a child to tell the board
+  const line = [process.execPath, resolve('cli/relay.ts'), '--pane', pane, '--agent', 'codex'].map(quoteWinArg).join(' ');
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', resolve('test/fixtures/in-job.ps1'),
+    '-CommandLine', `cmd.exe /d /s /c "${line} 2> ${quoteWinArg(out)}"`], { encoding: 'utf8', timeout: 180_000, windowsHide: true,
+    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'testbox', CB_MCP_GATE_OK: '', CB_AGENT: '',
+      CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', CLAUDE_CODE_SESSION_ID: '' } });
+  assert.equal(r.stdout.trim(), '1', `relay exit: ${r.stdout} ${r.stderr}`);
+  const log = readFileSync(join(tmpdir(), `cb-relay-${seatKey('testbox', pane)}.log`), 'utf8');
+  assert.match(log, /not started: the MCP check for codex/);
+  assert.match(log, /the board was not told: .*job/);
+});
