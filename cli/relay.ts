@@ -23,7 +23,7 @@ import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
 import { HERDR_NAMED, herdrNameForPane, namelessDead, readRunningModel, watchdogStep, type Watch } from './relay-seat.ts';
-import { locateSeat, paneState, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
+import { locateSeat, paneNow, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
 import { realRun } from './squad-up.ts';
 import { clearRefusal, refusalWords, tellRefusal } from './relay-refusal.ts';
 import { watchCrashes } from './relay-crash.ts';
@@ -100,8 +100,18 @@ const touch = () => { if (lockPid() !== process.pid) return; const now = new Dat
 // machine's herdr by its pane (the relay runs where the seat runs). Until herdr lists an agent in the pane, it stays unset.
 const learnHerdrName = () => {
   if (!HERDR_NAMED.has(adapter.kind) || seat.herdrName) return;
-  try { const r = realRun(null, ['agent', 'list'], 10_000); if (r.status === 0) seat.herdrName = herdrNameForPane(JSON.parse(r.stdout ?? ''), PANE, adapter.kind) ?? undefined; } catch {}
-  // #5612: a relay started after its pane moved finds the agent by the name an earlier relay of this seat kept
+  try {
+    const r = realRun(null, ['agent', 'list'], 10_000);
+    if (r.status === 0) {
+      const list = JSON.parse(r.stdout ?? '');
+      seat.herdrName = herdrNameForPane(list, PANE, adapter.kind) ?? undefined;
+      // #5612: a relay started under the id its pane had before herdr pane move: herdr still answers that id, with the new one
+      if (!seat.herdrName) touch(); // the second herdr call: the lock stays fresh
+      const now = seat.herdrName ? undefined : paneNow(realRun(null, ['pane', 'get', PANE], 10_000)).pane;
+      if (now && now !== PANE) seat.herdrName = herdrNameForPane(list, now, adapter.kind) ?? undefined;
+    }
+  } catch {}
+  // #5612: else the name an earlier relay of this seat kept (an id herdr no longer answers: it restarted since)
   const kept = readWhere(M, PANE);
   seat.herdrName ??= kept.name;
   if (!seat.herdrName) return;
@@ -839,6 +849,7 @@ let followAt = 0, goneAt = 0;
 async function followPane(): Promise<boolean> {
   if (!HERDR_NAMED.has(adapter.kind) || !seat.herdrName || Date.now() < followAt) return false;
   followAt = Date.now() + FOLLOW_MS;
+  touch(); // a herdr call can take 10 s: the lock stays fresh through it (a lock unseen for 15 s reads abandoned)
   let to: string | null = null;
   try { const r = realRun(null, ['agent', 'list'], 10_000); if (r.status === 0) to = locateSeat(JSON.parse(String(r.stdout ?? '')), { kind: adapter.kind, name: seat.herdrName }); } catch {}
   if (!to || to === PANE || readWhere(M, PANE).stuck === to) return false;
@@ -846,9 +857,14 @@ async function followPane(): Promise<boolean> {
   log(`herdr moved this seat's pane ${PANE} to ${to}; following it there`);
   await stopWork(); // no read runs past here: a read of the old pane would make it a row again
   if (lockPid() !== process.pid) { void leave(true); return true; }
+  let b: any;
   try {
-    const [b] = await call('session_binding', { machine: M, pane: PANE }, board);
-    if (b) await call('seat_move', { machine: M, from_pane: PANE, to_pane: to, actor: b.actor }, board);
+    [b] = await call('session_binding', { machine: M, pane: PANE }, board);
+    if (b) await call('seat_move', { machine: M, from_pane: PANE, to_pane: to, actor: b.actor }, board).catch(async (e: any) => {
+      // a reply lost after the commit: the row is at the new pane already
+      const [there] = await call('session_binding', { machine: M, pane: to }, board).catch(() => []);
+      if (there?.actor !== b.actor) throw e;
+    });
     recordMove(M, PANE, to);
   } catch (e: any) {
     const msg = `herdr moved pane ${PANE} to ${to} but the seat could not follow (${e?.code ?? e?.message}): in the seat, HERDR_PANE_ID=${to} cb iam <its name>, then cb relay --restart`;
@@ -871,7 +887,8 @@ async function followPane(): Promise<boolean> {
 async function paneGone(): Promise<boolean> {
   if (!HERDR_NAMED.has(adapter.kind) || seat.herdrName || Date.now() < goneAt) return false;
   goneAt = Date.now() + FOLLOW_MS;
-  if (paneState(realRun(null, ['pane', 'get', PANE], 10_000)) !== 'gone') return false;
+  touch();
+  try { if (paneNow(realRun(null, ['pane', 'get', PANE], 10_000)).state !== 'gone') return false; } catch { return false; }
   const why = PANE_GONE_WHY(adapter.kind, PANE);
   log(why);
   await call('relay_exit', { machine: M, pane: PANE, why }, board).catch((e: any) => log(`exit line not sent: ${e?.code ?? e?.message}`));

@@ -554,13 +554,14 @@ Needs   a herdr pane ($HERDR_PANE_ID). codex, opencode, opencode2 and agy also n
                   cb-seat-<id>.claude.json in the OS temp folder. A new session in the same pane is served by the same
                   relay, and its pane's binding starts again (the session id changed).
         codex, agy, pi   herdr: the relay finds the pane's agent there and types each message with herdr agent prompt.
-Moved   herdr pane move gives a pane a new id; the shells in it keep the old $HERDR_PANE_ID. A codex, agy or pi relay finds
-        its agent by herdr name within 10 s, moves the seat's row to the new pane and follows; cb in the seat's shells
-        follows with it. cb iam and cb relay in a pane herdr no longer has find the seat's agent (its herdr name, else
-        the one agent of its kind in this folder) or refuse and say how to set $HERDR_PANE_ID. A relay that cannot find
-        its pane says so on the board (cb sessions, its exit line) and in its log.
         opencode, opencode2  the seat's endpoint file (written by prestart or the 2.x launcher): messages go to OpenCode's local server.
 Stops   by itself when the agent is gone: no more "live" for that pane.
+Moved   herdr pane move gives a pane a new id; the shells in it keep the old $HERDR_PANE_ID. A codex, agy or pi relay finds
+        its agent by herdr name within 10 s, moves the seat's row to the new pane and follows; cb in the seat's shells
+        follows with it, and its questions' answers come to the new pane. cb iam and cb relay bind the pane as herdr names
+        it now (herdr answers an old id with the new one until it restarts; after that, the seat's herdr name, else the
+        one agent of its kind in this folder), or refuse and say how to set $HERDR_PANE_ID; another seat already bound
+        there is refused. A relay that cannot find its pane says so on the board (cb sessions, its exit line) and in its log.
 Errors  A board it cannot read is tried again after 2, 4, 8 and 16 s, then every 30 s; the log says when reads work
         again. A relay that crashes logs where, and tells the board: cb tick lists the seat with no relay at once, until
         one checks in. A relay killed from outside says nothing; cb tick lists its seat once it writes or has a message

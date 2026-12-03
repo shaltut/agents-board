@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { currentPane, locateSeat, paneState, readWhere, recordMove, seatPane, whereFile, writeWhere, PANE_GONE_WHY } from '../cli/pane-follow.ts';
+import { currentPane, locateSeat, paneNow, readWhere, recordMove, seatPane, whereFile, writeWhere, PANE_GONE_WHY } from '../cli/pane-follow.ts';
 import { seatKey } from '../cli/bridge.ts';
 
 const M = `pf-${process.pid}`;
@@ -22,12 +22,15 @@ const list = { result: { agents: [
   { name: 'demo-l1', pane_id: 'wT:p5', agent: 'claude', cwd: 'E:\\w\\pc2' },
 ] } };
 
-test('paneState: herdr pane get exit 0 is live, pane_not_found is gone, anything else unknown', () => {
-  assert.equal(paneState({ status: 0, stdout: '{}' }), 'live');
-  assert.equal(paneState({ status: 1, stdout: '{"error":{"code":"pane_not_found","message":"pane wR:pJ not found"}}', stderr: '' }), 'gone');
-  assert.equal(paneState({ status: 1, stdout: '', stderr: '{"error":{"code":"pane_not_found"}}' }), 'gone');
-  assert.equal(paneState({ status: 1, stdout: '', stderr: 'server not running' }), 'unknown');
-  assert.equal(paneState({ status: null, error: new Error('spawn herdr ENOENT') }), 'unknown');
+test('paneNow: herdr pane get answers with the pane as it is now; pane_not_found is gone; anything else unknown', () => {
+  assert.deepEqual(paneNow({ status: 0, stdout: '{"result":{"pane":{"pane_id":"wG:p1"},"type":"pane_info"}}' }), { state: 'live', pane: 'wG:p1' });
+  // real herdr 0.9.5: right after herdr pane move, the old id still answers, with the moved pane under its new id
+  assert.deepEqual(paneNow({ status: 0, stdout: '{"result":{"pane":{"pane_id":"w1:p3"}}}' }), { state: 'live', pane: 'w1:p3' });
+  assert.deepEqual(paneNow({ status: 0, stdout: 'not json' }), { state: 'live' });
+  assert.deepEqual(paneNow({ status: 1, stdout: '{"error":{"code":"pane_not_found","message":"pane wR:pJ not found"}}', stderr: '' }), { state: 'gone' });
+  assert.deepEqual(paneNow({ status: 1, stdout: '', stderr: '{"error":{"code":"pane_not_found"}}' }), { state: 'gone' });
+  assert.deepEqual(paneNow({ status: 1, stdout: '', stderr: 'server not running' }), { state: 'unknown' });
+  assert.deepEqual(paneNow({ status: null, error: new Error('spawn herdr ENOENT') }), { state: 'unknown' });
 });
 
 test('locateSeat: by herdr name and kind; with no name, the one agent of the kind in the seat folder', () => {
@@ -75,13 +78,15 @@ test('seatPane: follows a move only to a live relay that names this pane as wher
 });
 
 type Call = string[];
-const fakeRun = (gone: Set<string>, agents: unknown = list) => {
+// as real herdr 0.9.5: a pane id in gone is not found (after a herdr restart); one in moved still answers, with the pane's
+// new id (right after herdr pane move); any other is live under its own id
+const fakeRun = (gone: Set<string>, agents: unknown = list, moved: Record<string, string> = {}) => {
   const calls: Call[] = [];
   const run = (_m: string | null, args: string[]) => {
     calls.push(args);
     if (args[0] === 'pane' && args[1] === 'get') return gone.has(args[2]!)
       ? { status: 1, stdout: `{"error":{"code":"pane_not_found","message":"pane ${args[2]} not found"}}`, stderr: '' }
-      : { status: 0, stdout: '{}', stderr: '' };
+      : { status: 0, stdout: JSON.stringify({ result: { pane: { pane_id: moved[args[2]!] ?? args[2] } } }), stderr: '' };
     if (args[0] === 'agent' && args[1] === 'list') return { status: 0, stdout: JSON.stringify(agents), stderr: '' };
     throw new Error(`unexpected herdr call ${args.join(' ')}`);
   };
@@ -95,6 +100,12 @@ test('currentPane: a live env pane is used as it is; Claude and OpenCode seats a
   assert.deepEqual(currentPane({ machine: M, pane: 'wG:p2', kind: 'claude', cwd: 'E:\\w\\pc2', run: g.run }), { pane: 'wG:p2' });
   assert.deepEqual(currentPane({ machine: M, pane: 'wG:p2', kind: 'opencode', cwd: 'E:\\w\\pc2', run: g.run }), { pane: 'wG:p2' });
   assert.equal(g.calls.length, 0, 'their delivery never goes through the pane id: no herdr call');
+});
+
+test('currentPane: an env pane herdr moved resolves to its new id at once, with no name or folder needed (review of PR 398, blocker 1)', () => {
+  const f = fakeRun(new Set(), list, { 'w2:p3': 'w1:p3' });
+  assert.deepEqual(currentPane({ machine: M, pane: 'w2:p3', kind: 'codex', cwd: 'C:\nowhere', run: f.run }), { pane: 'w1:p3', moved: 'w2:p3' });
+  assert.deepEqual(f.calls, [['pane', 'get', 'w2:p3']], 'one herdr call');
 });
 
 test('currentPane: a gone env pane resolves by the herdr name its relay kept, else by the seat folder', () => {

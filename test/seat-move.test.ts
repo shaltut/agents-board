@@ -20,6 +20,23 @@ test('seat_move: the row goes to the new pane with what it held; the old pane ha
   assert.deepEqual({ ...(await row('wT:p3')) }, { actor: 'W1@testbox', project: 'demo', role: 'builder', agent: 'codex', broadcast_seen: '42', cwd: 'E:/w/pc1' });
 });
 
+test('seat_move: a question asked before the move is answered at the new pane (review of PR 398, blocker 3)', async () => {
+  await sql`select cb.iam('testbox', 'wM:q1', 'W9@testbox', 'demo', 'builder', null, null, null, 'codex')`;
+  const reply = { machine: 'testbox', pane: 'wM:q1' };
+  const [{ id: open }] = await sql`select cb.ask(project => 'demo', body => 'Synthetic: which?', reply_to => ${sql.json(reply)}, actor => 'W9@testbox') as id`;
+  const [{ id: early }] = await sql`select cb.ask(project => 'demo', body => 'Synthetic: answered before?', reply_to => ${sql.json(reply)}, actor => 'W9@testbox') as id`;
+  await sql`select cb.answer(${String(early)}, 'Yes')`;
+  // another seat's question on another pane stays where it is
+  await sql`select cb.iam('testbox', 'wM:q2', 'W8@testbox', 'demo', 'builder', null, null, null, 'codex')`;
+  const [{ id: other }] = await sql`select cb.ask(project => 'demo', body => 'Synthetic: other?', reply_to => ${sql.json({ machine: 'testbox', pane: 'wM:q2' })}, actor => 'W8@testbox') as id`;
+  await sql`select cb.seat_move('testbox', 'wM:q1', 'wT:q1', 'W9@testbox')`;
+  await sql`select cb.answer(${String(open)}, 'Synthetic answer')`;
+  const [{ i }] = await sql`select cb.inbox('testbox', 'wT:q1', 0) as i`;
+  assert.deepEqual(i.answers.map((a: any) => Number(a.id)).sort(), [Number(open), Number(early)].sort(), 'both answers reach the moved seat');
+  const panes = await sql`select id, reply_to ->> 'pane' as pane from cb.questions order by id`;
+  assert.deepEqual(panes.map((p: any) => [Number(p.id), p.pane]), [[Number(open), 'wT:q1'], [Number(early), 'wT:q1'], [Number(other), 'wM:q2']]);
+});
+
 test('seat_move: only the seat itself moves its row; no row is false', async () => {
   await sql`select cb.iam('testbox', 'wM:p6', 'W2@testbox', 'demo', 'builder', null, null, null, 'agy')`;
   await assert.rejects(sql`select cb.seat_move('testbox', 'wM:p6', 'wT:p4', 'W3@testbox')`, /belongs to W2@testbox/);

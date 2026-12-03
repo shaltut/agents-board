@@ -10,6 +10,7 @@ import { iamArgs } from '../cli/iam-args.ts';
 // On the database no server is running: the CLI talks to Postgres directly. #4934: cli-api-mode.test.ts runs this
 // file again with cb on the board's worker API.
 import { API, dbOnly, freshDb, runCb as cb } from './cb-run.ts';
+import { pathToFileURL } from 'node:url';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -623,9 +624,11 @@ test('cb iam --agent and $CB_AGENT store agent; default claude omits agent param
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
   const agent = async (pane: string) => (await sql`select agent from cb.sessions where pane = ${pane}`)[0]?.agent;
-  // CB_AGENT always given: a run from a pane that set it must not change what is tested
+  // CB_AGENT always given: a run from a pane that set it must not change what is tested. #5612: a codex cb iam asks herdr
+  // where its pane is; these panes are not herdr's, and no test reaches the live herdr: herdr is missing for these runs
+  const noHerdr = `--import ${pathToFileURL(resolve('test/fixtures/no-herdr.mjs')).href}`;
   const iam = (args: string[], pane: string, envAgent = '') => {
-    const r = cb(['iam', ...args], { HERDR_PANE_ID: pane, CB_ACTOR: '', CB_AGENT: envAgent, CLAUDE_CODE_MESSAGING_SOCKET: '' });
+    const r = cb(['iam', ...args], { HERDR_PANE_ID: pane, CB_ACTOR: '', CB_AGENT: envAgent, CLAUDE_CODE_MESSAGING_SOCKET: '', NODE_OPTIONS: noHerdr });
     assert.equal(r.code, 0, r.err);
     return r;
   };

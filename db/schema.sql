@@ -7834,11 +7834,14 @@ begin
     if there is distinct from a and there is distinct from cb._seat_name(m, t) then
       raise exception 'seat_move: pane %@% is bound to %', t, m, there;
     end if;
-    -- the seat bound there already (cb iam at its new pane): the old row goes, the newer binding stays
-    if there = a then delete from cb.sessions s where s.machine = m and s.pane = f; return true; end if;
-    delete from cb.sessions s where s.machine = m and s.pane = t;
+    delete from cb.sessions s where s.machine = m and s.pane = case when there = a then f else t end;
   end if;
+  -- the seat bound there already (cb iam at its new pane) keeps that newer row; else this row moves
   update cb.sessions s set pane = t where s.machine = m and s.pane = f;
+  -- answers come back to the pane a question was asked from (cb.inbox, cb._answer_is_for): the seat's unfinished ones follow it
+  update cb.questions q set reply_to = jsonb_set(q.reply_to, '{pane}', to_jsonb(t))
+   where lower(q.reply_to ->> 'machine') = m and q.reply_to ->> 'pane' = f
+     and q.status in ('open', 'answered', 'sent_back', 'dormant');
   return true;
 end $$;
 

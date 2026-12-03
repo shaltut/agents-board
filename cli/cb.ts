@@ -149,8 +149,11 @@ async function herePane(kind: string): Promise<{ pane: string; note: string }> {
   const here = currentPane({ machine: machine(), pane, kind, cwd: process.cwd(), run: realRun });
   if (here.pane === pane) return { pane, note: '' };
   const [b] = await call('session_binding', { machine: machine(), pane });
-  // refused (another seat bound there, an older board without cb.seat_move): the bind that follows still binds the new pane
-  if (b) await call('seat_move', { machine: machine(), from_pane: pane, to_pane: here.pane, actor: b.actor }).catch(() => {});
+  // another seat bound at the new pane: never take its row over. Any other refusal (an older board without cb.seat_move,
+  // this pane bound under another name) leaves the old row, and the bind that follows binds the new pane
+  if (b) await call('seat_move', { machine: machine(), from_pane: pane, to_pane: here.pane, actor: b.actor }).catch((e: any) => {
+    if (/is bound to/.test(e?.message ?? '')) throw new Error(`herdr moved this pane: ${pane} is now ${here.pane}, but the board has another seat there (${e.message}). Check herdr agent list and cb sessions, then ask the lead`);
+  });
   try { recordMove(machine(), pane, here.pane); } catch {} // only a shortcut for later cb calls in this shell
   return { pane: here.pane, note: `herdr moved this pane: ${pane} is now ${here.pane}\n` };
 }

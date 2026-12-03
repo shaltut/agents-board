@@ -54,11 +54,17 @@ export function seatPane(machine: string, pane: string): string {
   return at;
 }
 
-/** `herdr pane get <pane>`: exit 0 is live, pane_not_found is gone, anything else (herdr down, a timeout) unknown. */
-export function paneState(r: Res): 'live' | 'gone' | 'unknown' {
-  if (r.error) return 'unknown';
-  if (r.status === 0) return 'live';
-  return r.status === 1 && /pane_not_found/.test(`${r.stdout ?? ''}${r.stderr ?? ''}`) ? 'gone' : 'unknown';
+/** `herdr pane get <pane>`: exit 0 is live, with the pane's id as it is now (herdr 0.9.5 still answers an id a pane
+ *  moved away from, with its new id, until herdr restarts); pane_not_found is gone; anything else (herdr down, a timeout)
+ *  unknown. */
+export function paneNow(r: Res): { state: 'live' | 'gone' | 'unknown'; pane?: string } {
+  if (r.error) return { state: 'unknown' };
+  if (r.status === 0) {
+    let id: unknown;
+    try { id = JSON.parse(String(r.stdout ?? ''))?.result?.pane?.pane_id; } catch {}
+    return typeof id === 'string' && id ? { state: 'live', pane: id } : { state: 'live' };
+  }
+  return { state: r.status === 1 && /pane_not_found/.test(`${r.stdout ?? ''}${r.stderr ?? ''}`) ? 'gone' : 'unknown' };
 }
 
 const dirKey = (d: string, platform: string) => {
@@ -88,9 +94,10 @@ export const PANE_GONE_WHY = (kind: string, pane: string) =>
  *  cannot answer (a hiccup never refuses a bind). */
 export function currentPane(o: { machine: string; pane: string; kind: string; cwd: string; run: Run }): { pane: string; moved?: string } {
   if (!HERDR_NAMED.has(o.kind)) return { pane: o.pane };
-  const at = seatPane(o.machine, o.pane);
-  const state = paneState(o.run(null, ['pane', 'get', at], 10_000));
-  if (state !== 'gone') return at === o.pane ? { pane: at } : { pane: at, moved: o.pane };
+  let at = seatPane(o.machine, o.pane);
+  const now = paneNow(o.run(null, ['pane', 'get', at], 10_000));
+  if (now.state === 'live' && now.pane) at = now.pane; // herdr names the pane a moved id is now
+  if (now.state !== 'gone') return at === o.pane ? { pane: at } : { pane: at, moved: o.pane };
   let list: unknown = null;
   try { const r = o.run(null, ['agent', 'list'], 10_000); if (r.status === 0) list = JSON.parse(String(r.stdout ?? '')); } catch {}
   const to = locateSeat(list, { kind: o.kind, name: readWhere(o.machine, at).name, cwd: o.cwd });
