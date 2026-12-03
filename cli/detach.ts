@@ -14,7 +14,7 @@ export function quoteWinArg(a: string): string {
   return `"${a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
 }
 
-// The C# PowerShell compiles. Prints "pid <n> plain", "pid <n> breakaway" or "refused <why>". The command line comes in
+// The C# PowerShell compiles. Prints "pid <n> plain", "pid <n> breakaway", "refused <why>" or "failed <why>". The command line comes in
 // CB_DETACH_COMMAND, read as data and cleared before the start so the new process does not inherit it.
 const SCRIPT = `$ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
@@ -42,6 +42,8 @@ public static class CbDetach {
   public static string Start(string cmd) {
     PI pi; string why = Try(cmd, 0, out pi);
     string how = "plain";
+    // #5846: a first start that failed for another reason (no such program, ...) is no job's doing: said as it is
+    if (why != null && why != "still in a job") return "failed " + why;
     if (why == "still in a job") { why = Try(cmd, 0x01000000u, out pi); how = "breakaway"; } // CREATE_BREAKAWAY_FROM_JOB
     if (why != null) return "refused " + why;
     ResumeThread(pi.hThread); Close(pi);
@@ -53,10 +55,10 @@ $cmd = $env:CB_DETACH_COMMAND
 [Environment]::SetEnvironmentVariable('CB_DETACH_COMMAND', $null)
 [CbDetach]::Start($cmd)`;
 
-export type Detached = { pid?: number; how?: 'plain' | 'breakaway'; refused?: string; unchecked?: string };
+export type Detached = { pid?: number; how?: 'plain' | 'breakaway'; refused?: string; failed?: string; unchecked?: string };
 
 /** Starts file with args detached, with env, so that a Windows job its launcher is in does not end it (see the top).
- *  refused: nothing was started. unchecked: started plainly, as before #5799, because PowerShell could not answer. */
+ *  refused: nothing was started (a job lets nothing leave). failed: nothing was started, for another reason. unchecked: started plainly, as before #5799, because PowerShell could not answer. */
 export function startDetached(file: string, args: string[], env: NodeJS.ProcessEnv): Detached {
   const plain = () => {
     const c = spawn(file, args, { detached: true, stdio: 'ignore', windowsHide: true, env });
@@ -69,6 +71,7 @@ export function startDetached(file: string, args: string[], env: NodeJS.ProcessE
   const out = String(r.stdout ?? '').trim().split(/\r?\n/).pop() ?? '';
   const ok = /^pid (\d+) (plain|breakaway)$/.exec(out);
   if (ok) return { pid: Number(ok[1]), how: ok[2] as 'plain' | 'breakaway' };
+  if (/^failed /.test(out)) return { failed: `could not start it: ${out.slice(7)}` };
   if (/^refused /.test(out)) return { refused: `this command runs in a Windows job that ends what it starts when the command ends and lets nothing leave it (${out.slice(8)})` };
   const err = r.error as NodeJS.ErrnoException | undefined;
   const cause = err?.code === 'ETIMEDOUT' ? 'PowerShell timed out after 60 s'

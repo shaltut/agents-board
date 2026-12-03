@@ -71,8 +71,12 @@ const MEMO = join(tmpdir(), `cb-relay-${key}.refused`);
 const refused = refusalWords(AGENT);
 if (refused && !process.argv.includes('--child')) {
   // #5799: cb relay may run inside an agent tool's job that would end this child with the command: start it outside
-  if (flag('--agent')) startDetached(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', AGENT], relaunchEnv(process.env));
-  else spawn(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', AGENT],
+  if (flag('--agent')) {
+    // #5846: the child that tells the board did not start (or may end with the command): the log cb relay names says so
+    const r = startDetached(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', AGENT], relaunchEnv(process.env));
+    const why = r.refused ?? r.failed ?? (r.unchecked && `it may end with this command: ${r.unchecked}`);
+    if (why) log(`not started: ${refused}; the board was not told: ${why}`);
+  } else spawn(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', AGENT],
     { detached: true, stdio: 'ignore', windowsHide: true, env: relaunchEnv(process.env) }).unref();
   process.exit(flag('--agent') ? 1 : 0);
 }
@@ -151,6 +155,7 @@ function launch() {
   const r = startDetached(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', adapter.kind], relaunchEnv(process.env));
   if (r.refused) { log(`not started: ${r.refused}`); process.stderr.write(r.refused + '\n'); process.exit(3); }
   if (r.unchecked) { log(`start unchecked: ${r.unchecked}`); process.stderr.write(r.unchecked + '\n'); process.exit(4); }
+  if (r.failed) { log(`not started: ${r.failed}`); process.exit(1); } // #5846: no job's doing; cb relay names this log
 }
 
 // The hook must return at once: hand Claude's inbox over, re-launch detached and exit. --restart replaces a running relay.

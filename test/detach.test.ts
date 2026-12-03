@@ -84,3 +84,11 @@ test('startDetached when PowerShell cannot run: the plain start, with the cause,
   assert.match(r.unchecked ?? '', /PowerShell/);
   assert.match(r.unchecked ?? '', /ENOENT/);
 });
+
+test('#5846: startDetached of a program that is not there: a failed start, not worded as a job refusal', { skip: !win }, () => {
+  const r = startDetached(join(dir, 'no-such-program.exe'), [], process.env);
+  assert.equal(r.pid, undefined, JSON.stringify(r));
+  assert.equal(r.refused, undefined, 'not a job refusal');
+  assert.equal(r.unchecked, undefined);
+  assert.match(r.failed ?? '', /could not start it: CreateProcess error 2\b/);
+});
