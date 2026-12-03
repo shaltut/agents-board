@@ -16,7 +16,8 @@ import { keyCmd } from './key.ts';
 import { withConnectRetry, neverSent, ranWords, checkFirst, onlyReads } from './connect-retry.ts';
 import { getAdapter } from './agents/index.ts';
 import { readClaudeEndpoint, socketExists } from './agents/claude.ts';
-import { squadUp } from './squad-up.ts';
+import { realRun, squadUp } from './squad-up.ts';
+import { currentPane, recordMove, seatPane } from './pane-follow.ts';
 import { squadTrust } from './squad-trust.ts';
 import { modelDrift, squadShow } from './squad-show.ts';
 import { makeLister, modelsShow, reportModels } from './models.ts';
@@ -89,7 +90,8 @@ try {
 const o: any = Object.fromEntries(Object.entries(parsed.values).map(([k, v]) => [k, unmark(v)]));
 const pos: string[] = parsed.positionals.map(unmark);
 
-const pane = process.env.HERDR_PANE_ID || '';
+// #5612: a seat whose herdr pane moved keeps the old id in its env; its relay leaves a pointer to the new one
+const pane = seatPane(machine(), process.env.HERDR_PANE_ID || '');
 // --as, then $CB_ACTOR, then the name this pane gave itself with `cb iam`, then <pane>@<machine>: the board's name for
 // this machine (page 3222 3.3). A worker key writes only as a name of its own machine, so the hostname will not do.
 let actor = o.as || process.env.CB_ACTOR || `${pane || 'session'}@${machine()}`;
@@ -140,6 +142,21 @@ if (!localBoard && cmd !== 'start') sql = withConnectRetry(sql);
 useBoard(sql);
 
 let sessionProject: string | null = null;
+
+/** #5612: the pane cb iam and cb relay bind: this one, or, when herdr no longer has it (herdr pane move), the seat's agent
+ *  found again (pane-follow.ts); none found refuses with what to do. The seat's row goes with it. */
+async function herePane(kind: string): Promise<{ pane: string; note: string }> {
+  const here = currentPane({ machine: machine(), pane, kind, cwd: process.cwd(), run: realRun });
+  if (here.pane === pane) return { pane, note: '' };
+  const [b] = await call('session_binding', { machine: machine(), pane });
+  // another seat bound at the new pane: never take its row over. Any other refusal (an older board without cb.seat_move,
+  // this pane bound under another name) leaves the old row, and the bind that follows binds the new pane
+  if (b) await call('seat_move', { machine: machine(), from_pane: pane, to_pane: here.pane, actor: b.actor }).catch((e: any) => {
+    if (/is bound to/.test(e?.message ?? '')) throw new Error(`herdr moved this pane: ${pane} is now ${here.pane}, but the board has another seat there (${e.message}). Check herdr agent list and cb sessions, then ask the lead`);
+  });
+  try { recordMove(machine(), pane, here.pane); } catch {} // only a shortcut for later cb calls in this shell
+  return { pane: here.pane, note: `herdr moved this pane: ${pane} is now ${here.pane}\n` };
+}
 
 /** This pane's binding (cb iam): its actor, unless --as/$CB_ACTOR say otherwise, and its project. */
 async function resolveActor() {
@@ -702,32 +719,37 @@ async function run(): Promise<unknown> {
         (await call('session_binding', { machine: machine(), pane }).catch(() => []))[0]?.agent || 'claude';
       getAdapter(agent); // an agent cb cannot serve yet fails here, by name
       if (agent === 'claude' && !claudeInbox()) throw new Error('no session inbox here (needs a Claude Code session, 2.1.234+). Without a relay, run cb mine and cb pending between steps');
+      const here = await herePane(agent);
       // through the path cb was started with, not its real one: a release flip then restarts the relay (started-as.ts)
       const relayFile = join(dirname(startedAs(process.argv[1], import.meta.filename)), 'relay.ts');
-      const r = spawnSync(process.execPath, [relayFile, '--pane', pane, '--agent', agent, ...(o.restart ? ['--restart'] : [])], { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
-      // #5799: run inside an agent tool's job (agy's run_command) that would end the relay with the command: not started
-      if (r.status === 3) throw new Error(`the relay was not started: ${String(r.stderr).trim()}. Start it from a shell outside this agent (another herdr pane on this machine): node "${relayFile}" --pane ${pane} --agent ${agent}`);
+      const r = spawnSync(process.execPath, [relayFile, '--pane', here.pane, '--agent', agent, ...(o.restart ? ['--restart'] : [])], { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
+      // #5799: run inside an agent tool's job (agy's run_command) that would end the relay with the command: not started (3),
+      // or started without the check (4): either way, the command that starts it from outside
+      const outside = `node "${relayFile}" --pane "${here.pane}" --agent ${agent}`;
+      if (r.status === 3) throw new Error(`the relay was not started: ${String(r.stderr).trim()}. Start it from a shell outside this agent (another herdr pane on this machine): ${outside}`);
+      if (r.status === 4) throw new Error(`the relay started, but cb could not check whether this command's job will end it with the command (${String(r.stderr).trim()}). If this runs from an agent tool (the run_command of agy), start it from a shell outside this agent (another herdr pane on this machine): ${outside}`);
       // #4429: a relay that refused this seat exits 1 (and told the project on the board when it could); never "relay on"
       if (r.status !== 0) throw new Error(`the relay did not start (exit ${r.status ?? r.signal}); its reason is in the relay log, cb-relay-*.log in this machine's temp folder. Without a relay, run cb mine and cb pending between steps`);
-      return { out: `relay on for ${pane}@${machine()}: answers and changes to your tasks now arrive in this session`, json: { machine: machine(), pane, agent, relay: 'on' } };
+      return { out: `${here.note}relay on for ${here.pane}@${machine()}: answers and changes to your tasks now arrive in this session`, json: { machine: machine(), pane: here.pane, agent, relay: 'on' } };
     }
     case 'iam': {
       need(1, 'iam <name> [project] [--role <role>] [--area <area>] [--model <model>] [--effort <effort>] [--repo <repo>] [--agent <agent>]   e.g. cb iam W1@macbook iris --role builder');
       if (!pane) throw new Error('cb iam needs a herdr pane ($HERDR_PANE_ID); use --as <name> on each command instead');
+      const here = await herePane(o.agent || process.env.CB_AGENT || 'claude'), at = here.pane;
       // a Claude cb iam sends no agent: the 8 arguments a rolled-back cb.iam still takes (cli/iam-args.ts)
-      const p = await call('iam', iamArgs({ machine: machine(), pane, actor: args[0]!, project: args[1], role: o.role, area: o.area,
+      const p = await call('iam', iamArgs({ machine: machine(), pane: at, actor: args[0]!, project: args[1], role: o.role, area: o.area,
         model: o.model, repo: o.repo, agent: o.agent }, process.env.CB_AGENT));
       // #4766: after the bind, on its own: a board rolled back past it has no cb.seat_effort (42883) and still binds
       if (o.effort !== undefined) {
-        await call('seat_effort', { machine: machine(), pane, effort: o.effort }).catch((e: any) => { if (e.code !== '42883') throw e; });
+        await call('seat_effort', { machine: machine(), pane: at, effort: o.effort }).catch((e: any) => { if (e.code !== '42883') throw e; });
       }
       // #5017: record the seat's working folder from inside it (a board rolled back past cb.seat_cwd has 42883 and still binds)
-      await call('seat_cwd', { machine: machine(), pane, cwd: process.cwd(), actor: p }).catch((e: any) => { if (e.code !== '42883') throw e; });
-      const [b] = await call('session_binding', { machine: machine(), pane });
+      await call('seat_cwd', { machine: machine(), pane: at, cwd: process.cwd(), actor: p }).catch((e: any) => { if (e.code !== '42883') throw e; });
+      const [b] = await call('session_binding', { machine: machine(), pane: at });
       const pack = b?.project ? packText(await call('mem_pack', { project: b.project, machine: machine(), area: b.area, role: b.role })) : '';
       const goals = b?.project ? goalsText(await call('goals_list', { project: b.project }) as any[]) : '';
-      return { json: { actor: p, machine: machine(), pane, project: b?.project ?? null, role: b?.role ?? null, area: b?.area ?? null },
-        out: `this pane (${pane}@${machine()}) is ${p}${b?.role ? ` as ${b.role}${b.area ? ` (area ${b.area})` : ''}` : ''}${b?.project ? `, working on ${b.project}` : ' (no project: add one, cb iam <name> <project>)'}${pack ? `\n\n${pack}` : ''}${goals ? `\n\n${goals}` : ''}${b?.role ? `\n\nYour role: cb role ${b.role}` : ''}` };
+      return { json: { actor: p, machine: machine(), pane: at, project: b?.project ?? null, role: b?.role ?? null, area: b?.area ?? null },
+        out: `${here.note}this pane (${at}@${machine()}) is ${p}${b?.role ? ` as ${b.role}${b.area ? ` (area ${b.area})` : ''}` : ''}${b?.project ? `, working on ${b.project}` : ' (no project: add one, cb iam <name> <project>)'}${pack ? `\n\n${pack}` : ''}${goals ? `\n\n${goals}` : ''}${b?.role ? `\n\nYour role: cb role ${b.role}` : ''}` };
     }
     case 'mem':
       return await mem();

@@ -11,7 +11,7 @@
 // blip (on macOS a connect is also refused while a listener's accept queue is full) never ends a healthy relay. So an
 // agent that accepts no connection for minutes (stopped with Ctrl+Z, held in a debugger) counts as dead.
 import { spawn } from 'node:child_process';
-import { appendFileSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -23,6 +23,7 @@ import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
 import { HERDR_NAMED, herdrNameForPane, namelessDead, readRunningModel, watchdogStep, type Watch } from './relay-seat.ts';
+import { locateSeat, paneNow, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
 import { realRun } from './squad-up.ts';
 import { clearRefusal, refusalWords, tellRefusal } from './relay-refusal.ts';
 import { watchCrashes } from './relay-crash.ts';
@@ -100,15 +101,30 @@ const touch = () => { if (lockPid() !== process.pid) return; const now = new Dat
 // machine's herdr by its pane (the relay runs where the seat runs). Until herdr lists an agent in the pane, it stays unset.
 const learnHerdrName = () => {
   if (!HERDR_NAMED.has(adapter.kind) || seat.herdrName) return;
-  try { const r = realRun(null, ['agent', 'list'], 10_000); if (r.status === 0) seat.herdrName = herdrNameForPane(JSON.parse(r.stdout ?? ''), PANE, adapter.kind) ?? undefined; } catch {}
-  if (seat.herdrName) log(`herdr agent in this pane: ${seat.herdrName}`);
+  try {
+    const r = realRun(null, ['agent', 'list'], 10_000);
+    if (r.status === 0) {
+      const list = JSON.parse(r.stdout ?? '');
+      seat.herdrName = herdrNameForPane(list, PANE, adapter.kind) ?? undefined;
+      // #5612: a relay started under the id its pane had before herdr pane move: herdr still answers that id, with the new one
+      if (!seat.herdrName) touch(); // the second herdr call: the lock stays fresh
+      const now = seat.herdrName ? undefined : paneNow(realRun(null, ['pane', 'get', PANE], 10_000)).pane;
+      if (now && now !== PANE) seat.herdrName = herdrNameForPane(list, now, adapter.kind) ?? undefined;
+    }
+  } catch {}
+  // #5612: else the name an earlier relay of this seat kept (an id herdr no longer answers: it restarted since)
+  const kept = readWhere(M, PANE);
+  seat.herdrName ??= kept.name;
+  if (!seat.herdrName) return;
+  log(`herdr agent in this pane: ${seat.herdrName}`);
+  if (kept.name !== seat.herdrName) try { writeWhere(M, PANE, { ...kept, name: seat.herdrName }); } catch (e: any) { log(`where file not written: ${e?.code ?? e}`); }
 };
 const aliveNow = async () => {
   learnHerdrName();
   if (namelessDead(adapter.kind, seat.herdrName)) return false; // review 98 I1: no name, no agent to reach
   try { return await adapter.isAlive(seat); } catch { return true; }
 };
-const relaunch = () => spawn(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', adapter.kind],
+const relaunch = (pane = PANE) => spawn(process.execPath, [SELF, '--child', '--pane', pane, '--agent', adapter.kind],
   { detached: true, stdio: 'ignore', windowsHide: true, env: relaunchEnv(process.env) }).unref();
 /** The env inbox answers: its socket is there (statSync, never a connect to a Windows pipe) and, on POSIX, accepts a
  *  connection (a killed Claude can leave its socket file behind, so a file is not enough). Same probe as isAlive. */
@@ -171,7 +187,7 @@ const CODE = [SELF, join(HERE, 'bridge.ts'), join(HERE, '..', 'server', 'db.ts')
   join(HERE, 'notice-hold.ts'), join(HERE, 'held-copy.ts'), // review 98 L4; #3221: HOLD_MS lives there; #4630
   join(HERE, 'board.ts'), join(HERE, '..', 'server', 'ops.ts'), join(HERE, '..', 'server', 'rpc.ts'), // #3222: every board call
   join(HERE, 'relay-board.ts'), join(HERE, 'transport.ts'), join(HERE, 'connect-retry.ts'), join(HERE, 'notice-wake.ts'),
-  join(HERE, 'relay-crash.ts'), join(HERE, 'relay-receipt.ts'), join(HERE, 'relay-restart.ts'), join(HERE, 'survive.ts')];
+  join(HERE, 'relay-crash.ts'), join(HERE, 'relay-receipt.ts'), join(HERE, 'relay-restart.ts'), join(HERE, 'survive.ts'), join(HERE, 'pane-follow.ts')];
 const VERSION = createHash('sha1').update(CODE.map((f) => { try { return readFileSync(f); } catch { return ''; } }).join('\0')).digest('hex').slice(0, 7);
 const own = openRelayBoard(via, { app: `cb-relay/${VERSION}`, code: VERSION });
 const board = own.board;
@@ -837,6 +853,61 @@ setInterval(() => {
     .catch((e: any) => log(`running model not saved: ${e?.message ?? e}`));
 }, 60_000);
 
+// #5612: herdr pane move gives the seat's pane a new id. A relay that reaches its agent by herdr name looks for it every
+// 10 s; found in another pane, it moves the seat's row there (cb.seat_move: binding and marks kept), leaves the old pane's
+// files pointing on (pane-follow.ts, so cb in the seat's shells follows too) and starts again under the new id. A move the
+// board refuses is said once (log, fault line) and the relay keeps serving here: herdr still reaches the agent by name.
+const FOLLOW_MS = 10_000;
+let followAt = 0, goneAt = 0;
+async function followPane(): Promise<boolean> {
+  if (!HERDR_NAMED.has(adapter.kind) || !seat.herdrName || Date.now() < followAt) return false;
+  followAt = Date.now() + FOLLOW_MS;
+  touch(); // a herdr call can take 10 s: the lock stays fresh through it (a lock unseen for 15 s reads abandoned)
+  let to: string | null = null;
+  try { const r = realRun(null, ['agent', 'list'], 10_000); if (r.status === 0) to = locateSeat(JSON.parse(String(r.stdout ?? '')), { kind: adapter.kind, name: seat.herdrName }); } catch {}
+  if (!to || to === PANE || readWhere(M, PANE).stuck === to) return false;
+  let next: string = to;
+  log(`herdr moved this seat's pane ${PANE} to ${to}; following it there`);
+  await stopWork(); // no read runs past here: a read of the old pane would make it a row again
+  if (lockPid() !== process.pid) { void leave(true); return true; }
+  let b: any;
+  try {
+    [b] = await call('session_binding', { machine: M, pane: PANE }, board);
+    if (b) await call('seat_move', { machine: M, from_pane: PANE, to_pane: to, actor: b.actor }, board).catch(async (e: any) => {
+      // a reply lost after the commit: the row is at the new pane already
+      const [there] = await call('session_binding', { machine: M, pane: to }, board).catch(() => []);
+      if (there?.actor !== b.actor) throw e;
+    });
+    recordMove(M, PANE, to);
+  } catch (e: any) {
+    const msg = `herdr moved pane ${PANE} to ${to} but the seat could not follow (${e?.code ?? e?.message}): in the seat, HERDR_PANE_ID=${to} cb iam <its name>, then cb relay --restart`;
+    log(msg);
+    writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'PANE_MOVE_FAILED', msg, machine: M, pane: PANE,
+      actor: seat.actor ?? null, agent: adapter.kind, release: codeNow()?.slice(0, 10), exit: 0 });
+    try { writeWhere(M, PANE, { ...readWhere(M, PANE), stuck: to }); } catch {}
+    next = PANE; // start again here, serving by name as before
+  }
+  keepCopies();
+  if (next !== PANE) try { renameSync(HELD, join(tmpdir(), `cb-relay-${seatKey(M, next)}.held`)); } catch {} // none held: no file
+  clearRestart(RESTART, process.pid);
+  release();
+  await unbridge();
+  relaunch(next);
+  process.exit(0);
+}
+/** A relay that never found its agent, in a pane herdr no longer has (moved or closed): says so on its row (cb sessions
+ *  shows the relay's exit line) and in its log, then leaves, instead of ending silently when its start grace runs out. */
+async function paneGone(): Promise<boolean> {
+  if (!HERDR_NAMED.has(adapter.kind) || seat.herdrName || Date.now() < goneAt) return false;
+  goneAt = Date.now() + FOLLOW_MS;
+  touch();
+  try { if (paneNow(realRun(null, ['pane', 'get', PANE], 10_000)).state !== 'gone') return false; } catch { return false; }
+  const why = PANE_GONE_WHY(adapter.kind, PANE);
+  log(why);
+  await call('relay_exit', { machine: M, pane: PANE, why }, board).catch((e: any) => log(`exit line not sent: ${e?.code ?? e?.message}`));
+  return true;
+}
+
 // #4610: a non-Claude seat's prestart starts this relay before herdr starts the agent: it waits for it (relay-seat.ts).
 // A Claude relay starts from its session's hook, the agent already up: no grace, as before.
 let ticking = false; // unbridge() is async: one exit, not one per tick (leaving, above)
@@ -860,7 +931,9 @@ async function watchdog() {
       if (lastSession !== undefined && sessionNow() !== lastSession) { log('a new session in the seat; checking'); forget(); check(); }
     }
     if (step.leave) { void leave(); return; }
+    if (!alive && await paneGone()) { void leave(); return; }
     if (stopping) return;
+    if (alive && !restarting && !busy && !receipt && await followPane()) return;
     const v = version(), newCode = v.join() !== born && Date.now() - Math.max(...v) > 3000;
     // new code, or .env or the key file now naming another way to the board (page 3222 3.8)
     const requested = restartRequested(RESTART, process.pid, STARTED_AT);
