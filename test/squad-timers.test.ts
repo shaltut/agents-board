@@ -221,7 +221,7 @@ test('digests go every 15 minutes, at once on a P0, and never empty', async () =
   assert.equal(at, true, 'and the time is still recorded');
 });
 
-test('pipeline projects stop sending the lead per-event copies', async () => {
+test('no project sends the lead per-event answer copies; pipeline projects also skip the other copies (#5935)', async () => {
   const { sql, age } = await setup();
   await sql`select cb.ensure_project('old')`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p5','orch@pc2','old',null), ('mac','p6','W2@mac','old',null)`;
@@ -229,8 +229,8 @@ test('pipeline projects stop sending the lead per-event copies', async () => {
   const dq = await q('demo', 'B1@mac'), oq = await q('old', 'W2@mac');
   await sql`select cb.answer(${String(dq)}, 'yes')`; await sql`select cb.answer(${String(oq)}, 'yes')`;
   const box = async (m: string, p: string) => (await sql`select cb.inbox(${m}, ${p}, 0) as i`)[0].i;
-  assert.equal((await box('pc', 'p4')).answer_copies.length, 0, 'pipeline: no copy');
-  assert.equal((await box('pc', 'p5')).answer_copies.length, 1, 'plain project: still a copy');
+  assert.equal('answer_copies' in await box('pc', 'p4'), false, 'pipeline: no copy');
+  assert.equal('answer_copies' in await box('pc', 'p5'), false, 'plain project: no copy either');
   // a pinged staged card asks its holder only
   await age(120);
   await sql`select cb.task_ping_set('1', true, 'ahmed')`;

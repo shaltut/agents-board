@@ -1960,7 +1960,7 @@ $$;
 -- session: the agent session the relay serves (#4379; Claude: its session id), or null when its agent names none.
 create function cb.inbox(machine text, pane text, after_event bigint default 0, session text default null) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
-declare m text := lower(trim(machine)); sid text := nullif(trim(session), ''); me text; proj text; seen bigint; myrepo text; am_lead boolean; ag text;
+declare m text := lower(trim(machine)); sid text := nullif(trim(session), ''); me text; proj text; seen bigint; myrepo text; ag text;
         hf bigint; ha timestamptz;
 begin
   -- a new session (relay before cb iam) starts from now; until it joins a project it hears no broadcasts.
@@ -1989,7 +1989,6 @@ begin
   returning cb.sessions.actor, cb.sessions.project, cb.sessions.broadcast_seen, cb.sessions.agent, cb.sessions.hold_from, cb.sessions.hold_at
        into me, proj, seen, ag, hf, ha;
   myrepo := cb._repo(me);  -- once, not per event row (next_work)
-  am_lead := cb._is_lead(me, proj);  -- once too (answer_copies)
   return jsonb_build_object(
     'actor', me,
     'project', proj, -- with actor: the binding the relay hands to cb (#3256)
@@ -2031,12 +2030,8 @@ begin
                             from cb.events e
                            where e.kind = 'message' and e.data ->> 'to' = me and e.id > seen
                              and e.at > now() - interval '24 hours'), '[]'),
-    -- the project's lead (cb._is_lead, as huddle admin) gets a copy of Ahmed's answers to its workers
-    'answer_copies', coalesce((select jsonb_agg(jsonb_build_object('event_id', e.id, 'id', q.id, 'task_id', q.task_id, 'asked_by', q.asked_by, 'answered_by', q.answered_by,
-                                                                   'body', q.body, 'answer', q.answer, 'was', e.data ->> 'was') order by e.id)
-                                 from cb.events e join cb.questions q on q.id = e.question_id
-                                where e.kind = 'answered' and am_lead and e.project = proj and not cb._pipeline(proj)  -- a pipeline lead gets cb.digest instead
-                                  and q.asked_by <> me and e.id > seen and e.at > now() - interval '24 hours'), '[]'),
+    -- no 'answer_copies' (#5935): an answer reaches only its asker. A lead hears of an answer nobody collected from
+    -- cb.digest line 5 (sent by cb.tick), and reads any in cb pending / cb brief. An old relay reads i.answer_copies ?? [].
     -- new unassigned bugs filed in my project, if I triage it (cb.triagers: its lead, else everyone bound)
     'bugs', coalesce((select jsonb_agg(jsonb_build_object('event_id', e.id, 'id', t.id, 'project', t.project, 'title', t.title,
                                                           'body', t.body, 'priority', t.priority, 'actor', e.actor,

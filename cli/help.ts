@@ -602,8 +602,8 @@ Act for a worker: add --as <worker> to any command.
 
 Deliver a pending answer: send it to the session in reply_to (cb tell, or herdr), quoting question and
 answer; empty reply_to: to whoever asked (asked_by), or act on it yourself. Then cb delivered <qid> <session>.
-Answer copies: when a worker's question is answered you get a "(copy for you as orchestrator)". The worker
-acts on it; you update plan, tasks or priorities if it changes them.
+An answer goes only to its asker, not to you. You hear of one nobody collected (the asker's relay has been gone
+10 minutes) from the digest; cb pending lists them, and cb brief shows recent ones.
 
 Start a worker (load the herdr skill first): open a pane, paste prompts/session.md, and its first commands are
   cb iam W<n>@<machine> <project>   then   cb relay   then   cb start

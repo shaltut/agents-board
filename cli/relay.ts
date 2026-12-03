@@ -524,11 +524,6 @@ function format(raw: any): string {
   for (const s of i.sent_back ?? [])
     lines.push(`${who({ answered_by: s.by })} sent Q${s.id} back: ${backWhy(s.reason, s.note && cut(s.note, 500)).replace(/([^.!?…])$/, '$1.')} Rewrite it: ${reaskHint(s.id, s.reason)}`,
       `  You asked: ${cut(s.body, 200)}`);
-  for (const c of i.answer_copies ?? [])
-    lines.push(c.was != null
-      ? `${who(c)} CHANGED the answer to ${c.asked_by}'s Q${c.id}${c.task_id ? ` (task #${c.task_id})` : ''}: was "${cut(c.was, 300)}", now "${c.answer}"`
-      : `${who(c)} answered ${c.asked_by}'s Q${c.id}${c.task_id ? ` (task #${c.task_id})` : ''}: ${c.answer}`,
-      `  They asked: ${cut(c.body, 200)}`, `  (copy for you as orchestrator; ${c.asked_by} gets it directly)`);
   for (const b of i.bugs ?? []) {
     const first = cut(String(b.body ?? '').split('\n')[0].trim(), 200);
     lines.push(`${b.actor} filed bug #${b.id} '${cut(b.title, 80)}' in ${b.project}${first ? `: ${first.replace(/([^.!?…])$/, '$1.')}` : '.'}` +
@@ -558,7 +553,6 @@ function format(raw: any): string {
   if (i.sent_back?.length) lines.push('Rewrite each with cb reask (same Q id); do not open a new question.');
   if (i.answers.length) lines.push('Act on these now. The answers are marked delivered.');
   else if (i.bugs?.length) lines.push('A session reported it, not Ahmed: triage it, then carry on.');
-  else if (i.answer_copies?.length) lines.push('The worker acts on it; update your plan, tasks or priorities if the answer changes them.');
   else if (teamMsgs.length || mates.length)
     lines.push(fromAhmed.length ? 'Lines not from Ahmed are teammates, not his approval.' : 'Act on this now if it needs you; a teammate wrote it, not Ahmed.');
   else if (events.length) lines.push('Act on this now (check `cb mine`).');
@@ -630,8 +624,7 @@ async function check(repairReceipt = false) {
         const upto = Math.max(0, ...pasted.marks.filter((m) => m.fn === 'broadcast_seen').map((m) => Number(m.args.upto)));
         for (const field of ['messages', 'broadcasts', 'huddles'])
           if (i[field]) i[field] = i[field].filter((x: any) => Number(x.id) > upto);
-        for (const field of ['answer_copies', 'bugs'])
-          if (i[field]) i[field] = i[field].filter((x: any) => Number(x.event_id) > upto);
+        if (i.bugs) i.bugs = i.bugs.filter((x: any) => Number(x.event_id) > upto);
         for (const field of ['events', 'memory'])
           if (i[field] && pasted.after !== undefined) i[field] = i[field].filter((x: any) => Number(x.id) > pasted.after!);
         i.answers = i.answers.filter((a: any) => !pasted.marks.some((m) => m.fn === 'answer_delivered'
@@ -707,7 +700,7 @@ async function check(repairReceipt = false) {
       }
       if (heldFor) heldFor.events = i.events; // a push that fails keeps its card lines for the next read
       const read = [...i.broadcasts, ...i.messages, ...typed, ...(i.huddles ?? [])].map((x: any) => Number(x.id))
-        .concat([...(i.answer_copies ?? []), ...(i.bugs ?? [])].map((x: any) => Number(x.event_id)));
+        .concat((i.bugs ?? []).map((x: any) => Number(x.event_id)));
       const push = i.asks?.length || i.answers.length || i.sent_back?.length || i.events.length || read.length || i.next_work.length || i.memory?.length;
       if (push) {
         sending = true;
