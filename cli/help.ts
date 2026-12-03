@@ -789,7 +789,8 @@ export const OVERVIEW_TEXT = [
   '\nWINDOWS\n  PowerShell and cmd run bin\\cb.exe, which cb builds from bin\\cb-exe.cs on its first run where bin is on PATH (with\n' +
   '  the C# compiler of the .NET Framework in Windows). It passes line breaks, quotes and < > | & whole. Where it is not\n' +
   '  built, bin\\cb.cmd runs through cmd.exe, which keeps only the first line of an argument: cb refuses a line break there,\n' +
-  '  so pipe the text in as "-". Windows PowerShell 5.1 drops a " inside an argument for every program: pipe that in too.',
+  '  so pipe the text in as "-". Windows PowerShell 5.1 drops a " inside an argument for every program: pipe that in too,\n' +
+  '  after $OutputEncoding = [Text.UTF8Encoding]::new() (5.1 pipes ASCII by default: other letters arrive as ?).',
 ].join('\n');
 
 /** cb help [name]: the overview, a topic page, or a command page; null for an unknown name. */

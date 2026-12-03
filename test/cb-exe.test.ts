@@ -4,7 +4,7 @@
 // Pure: no database. Windows only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
@@ -57,6 +57,34 @@ test('ensureCbExe builds bin\\cb.exe only where bin is on PATH, and again only w
   utimesSync(join(root, 'bin', 'cb-exe.cs'), later, later); // a changed launcher
   assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built');
   assert.deepEqual(readdirSync(bin).sort(), ['cb-exe.cs', 'cb.exe'], 'no build leftovers');
+});
+
+test('ensureCbExe replaces a cb.exe that is running (a long cb runner), and its leftover goes once nothing runs it; a node other than the pinned one is never baked in', { skip }, async () => {
+  const { root, bin } = layout();
+  const exe = join(bin, 'cb.exe');
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built');
+  const running = spawn(exe, ['stdin'], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true }); // waits on its stdin
+  const exited = new Promise((ok) => running.on('exit', ok));
+  try {
+    await new Promise((ok) => setTimeout(ok, 500));
+    // a source newer than the exe yet in the past, so the build it causes is newer still (a future time stays newer)
+    const newer = new Date(statSync(exe).mtimeMs + 100);
+    utimesSync(join(bin, 'cb-exe.cs'), newer, newer);
+    assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built', 'a running exe does not make every later call build again');
+    assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'fresh');
+    assert.equal(readdirSync(bin).filter((f) => /\.old\.exe$/.test(f)).length, 1, 'the running one moved aside');
+  } finally {
+    running.stdin!.end(); // a failed assert must not leave it waiting on stdin: that kept the whole test run alive
+    await exited;
+  }
+  const newer = new Date(statSync(exe).mtimeMs + 100);
+  utimesSync(join(bin, 'cb-exe.cs'), newer, newer);
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built');
+  assert.deepEqual(readdirSync(bin).sort(), ['cb-exe.cs', 'cb.exe'], 'the leftover is gone');
+
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', volta: { node: '0.0.1' } }));
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'other-node');
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin), 'v0.0.1'), 'built', 'the pinned node is');
 });
 
 const ARGS = ['log', '1', 'l1\nl2 & echo INJECTED', 'a <b> | c & d', 'say "hi" > o.txt & echo PWNED', 'x"', '& echo INJ8', '', 'tab\tin', 'after'];

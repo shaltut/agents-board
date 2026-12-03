@@ -24,10 +24,10 @@ static class CbExe {
     // Node's compile cache, as bin\cb.cmd sets it
     if (Environment.GetEnvironmentVariable("NODE_COMPILE_CACHE") == null)
       Environment.SetEnvironmentVariable("NODE_COMPILE_CACHE", Path.Combine(Path.GetTempPath(), "cb-node-cache"));
-    Environment.SetEnvironmentVariable("CB_LAUNCHER", "exe"); // cb.ts: do not rebuild this exe with the node it runs on
+    Environment.SetEnvironmentVariable("CB_LAUNCHER", "exe"); // cb.ts: say so when package.json pins another node
     // Ctrl+C reaches node through the console; this exe waits for it and returns its exit code
     Console.CancelKeyPress += (s, e) => e.Cancel = true;
-    var start = new ProcessStartInfo(Node, "\"" + script + "\"" + rest) { UseShellExecute = false };
+    var start = new ProcessStartInfo(Node, "\"" + script + "\" " + rest) { UseShellExecute = false };
     using (var p = Process.Start(start)) { p.WaitForExit(); return p.ExitCode; }
   }
 }
