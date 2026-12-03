@@ -109,7 +109,7 @@ Inspect the latest report with cb show <id> --json (or cb next / cb resume for t
   }],
   ['REPORT', {
     log: { use: 'cb log <task id> "<what happened>"   or   cb log <project> "<note>" [-t <task id>]\ncb log <task id> -   (read the note from stdin)', topic: 'work',
-      does: 'A note in the history: progress and findings worth reading later. The task stays open. A bare number is a task id (cb log 130 "..." logs on task #130). Pass "-" as the note to read it from stdin (UTF-8, up to 64 KB): on Windows, multi-line notes go through stdin because cb.cmd cuts arguments at a newline.',
+      does: 'A note in the history: progress and findings worth reading later. The task stays open. A bare number is a task id (cb log 130 "..." logs on task #130). Pass "-" as the note to read it from stdin (UTF-8, up to 64 KB).',
       eg: 'cb log 130 "root cause: parser reads month 0-based"',
       more: 'Pipe a UTF-8 file: PowerShell 7: Get-Content -Raw -Encoding utf8 note.md | cb log 130 -\nGit Bash: cb log 130 - < note.md\nA note that is empty or over 64 KB is refused (exit 1, text on stderr even with --json); nothing is logged.' },
     move: { use: 'cb move <id> <status> ["<note>"]', topic: 'work',
@@ -784,7 +784,13 @@ export const OVERVIEW_TEXT = [
   ...GROUPS.map(([g, c]) => `\n${g}\n${Object.values(c).map(entry).join('\n')}`),
   '\nGLOBAL FLAGS\n  --as <name>                  act as <name> (an orchestrator acting for a worker)\n' +
   '  --reply-to <machine>:<pane>  with --as on cb ask: where the worker\'s answer goes (else it comes back to you)\n' +
-  '  --json                       one JSON value on stdout instead of the text (cb help json); errors stay text on stderr\n  -h, --help                   help for the command given',
+  '  --json                       one JSON value on stdout instead of the text (cb help json); errors stay text on stderr\n  -h, --help                   help for the command given\n' +
+  '  -b -, --why -, --title -     read that text from stdin (UTF-8; one text per call, as cb log <id> -, cb ask - and -c -)\n' +
+  '\nWINDOWS\n  PowerShell and cmd run bin\\cb.exe, which cb builds from bin\\cb-exe.cs on its first run where bin is on PATH (with\n' +
+  '  the C# compiler of the .NET Framework in Windows). It passes line breaks, quotes and < > | & whole. Where it is not\n' +
+  '  built, bin\\cb.cmd runs through cmd.exe, which keeps only the first line of an argument: cb refuses a line break there,\n' +
+  '  so pipe the text in as "-". Windows PowerShell 5.1 drops a " inside an argument for every program: pipe that in too,\n' +
+  '  after $OutputEncoding = [Text.UTF8Encoding]::new() (5.1 pipes ASCII by default: other letters arrive as ?).',
 ].join('\n');
 
 /** cb help [name]: the overview, a topic page, or a command page; null for an unknown name. */

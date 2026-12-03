@@ -328,6 +328,25 @@ test('cb ask - and -c - read Markdown from stdin: a table keeps its lines; cb re
   assert.equal(v2.body, '## Export format, v2');
 });
 
+test('#5466: -b -, --why - and --title - read their text from stdin (as cb log <id> - and -c - do); stdin holds one text', async () => {
+  const sql = await db();
+  await sql`select cb.task_add(project => 'demo', title => 'seed')`;
+  const body = ['what happened', '', '| step | result |', '|---|---|', '| 1 | cut after line one |', ''].join('\n');
+  const r = cb(['bug', 'demo', 'Multi-line body', '-b', '-'], {}, body);
+  assert.equal(r.code, 0, r.err);
+  const [t] = await sql`select id, body from cb.tasks order by id desc limit 1`;
+  assert.equal(t.body, body.trimEnd());
+  assert.equal(cb(['edit', String(t.id), '--title', '-'], {}, 'Retitled from stdin\r\n').code, 0);
+  assert.equal((await sql`select title from cb.tasks where id = ${t.id}`)[0].title, 'Retitled from stdin');
+  assert.match(cb(['help']).out, /-b -, --why -, --title -/);
+  const two = cb(['edit', String(t.id), '--title', '-', '-b', '-'], {}, 'x');
+  assert.equal(two.code, 1);
+  assert.match(two.err, /stdin holds one text/);
+  const why = cb(['stage', String(t.id), 'build', '--why', '-'], {}, '');
+  assert.equal(why.code, 1);
+  assert.match(why.err, /stdin was empty/, '--why - reads stdin too');
+});
+
 test('cb user add adds a person (Ahmed copies the link); cb ask --to and cb assign hand questions and tasks to a user', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'PO sign-off')`;
