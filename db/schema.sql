@@ -7763,6 +7763,7 @@ end $$;
 drop function if exists cb.schema_covers cascade;
 drop function if exists cb.seat_code cascade;
 drop function if exists cb.seat_cwd cascade;
+drop function if exists cb.seat_move cascade;
 drop function if exists cb.seats_code cascade;
 drop function if exists cb.machine_sessions cascade;
 -- plpgsql: its body is checked when called, so it may name cb.schema_applied, which setup.ts creates after this file
@@ -7808,6 +7809,36 @@ begin
   end if;
   update cb.sessions s set cwd = d
    where s.machine = m and s.pane = p and s.actor = a and s.cwd is distinct from d;
+  return true;
+end $$;
+
+-- #5612: herdr pane move gives a pane a new id. The seat's relay moves its row there, with all it holds (binding, marks,
+-- folder), so nothing is bound again. Only the seat moves its own row. A row already at the new pane is the relay's own
+-- (pane@machine) or this seat's (a cb iam there): it gives way; another seat's refuses. No row to move: false.
+create function cb.seat_move(machine text, from_pane text, to_pane text, actor text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare
+  m text := lower(trim(machine));
+  f text := trim(from_pane);
+  t text := trim(to_pane);
+  a text := trim(coalesce(actor, ''));
+  owner text; there text;
+begin
+  if a = '' or coalesce(f, '') = '' or coalesce(t, '') = '' then raise exception 'seat_move: actor and both panes are required'; end if;
+  if f = t then raise exception 'seat_move: % is not another pane', t; end if;
+  select s.actor into owner from cb.sessions s where s.machine = m and s.pane = f for update;
+  if not found then return false; end if;
+  if owner is distinct from a then raise exception 'seat_move: pane %@% belongs to %, not %', f, m, owner, a; end if;
+  select s.actor into there from cb.sessions s where s.machine = m and s.pane = t for update;
+  if found then
+    if there is distinct from a and there is distinct from cb._seat_name(m, t) then
+      raise exception 'seat_move: pane %@% is bound to %', t, m, there;
+    end if;
+    -- the seat bound there already (cb iam at its new pane): the old row goes, the newer binding stays
+    if there = a then delete from cb.sessions s where s.machine = m and s.pane = f; return true; end if;
+    delete from cb.sessions s where s.machine = m and s.pane = t;
+  end if;
+  update cb.sessions s set pane = t where s.machine = m and s.pane = f;
   return true;
 end $$;
 
