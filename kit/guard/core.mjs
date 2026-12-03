@@ -2303,7 +2303,7 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])(?:XDG_CONFIG_HOME|PI_CODING_AGENT_DIR)(?!\w)/i;
 const OPENCODE_FOLDER_AT = String.raw`(?:\$\{?(?:env:)?(?:APPDATA|PROGRAMDATA)\}?|%(?:APPDATA|PROGRAMDATA)%|AppData[\\/]+Roaming|ProgramData|Application Support|[\\/]etc)[\\/]+opencode\.*`;
 const OPENCODE_UI = String.raw`tui\.jsonc?\.*|(?:\.?opencode\.*|openco~\d)[\\/]+(?:cli|config)\.jsonc?\.*|` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]+[^\s"';&|)>]*)?`;
-const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|(?:\.agents\.*|agents~\d)(?:[\\/]+(?:hooks\.json\.*|skills?\.*(?:[\\/]+[^\s"';&|)>]*)?)|[\\/]*)|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode|skill)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
+const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.gemini\.*|gemini~\d)(?:[\\/]+(?!(?:styleguide\.md|config\.yaml)(?=[\s"';&|)<>,]|$))[^\s"';&|)>]*|[\\/]*)|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|(?:\.agents\.*|agents~\d)(?:[\\/]+(?:hooks\.json\.*|skills?\.*(?:[\\/]+[^\s"';&|)>]*)?)|[\\/]*)|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode|skill)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
 // #4551 (review 68-m3): bash's $USERPROFILE (Git Bash has it) and PowerShell's ${env:USERPROFILE} too
 const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%|[\\/](?:Users|home)[\\/]+[^\\/\s"';&|)>]+|[\\/]root)[\\/]+`;
 // #4964: a hidden-folder glob under a home folder that hides Pi's name (~/.?i, ~/.[p]i, ~/.*) with agent behind it
@@ -2590,7 +2590,7 @@ const renamesToOpencode = (seg, here) => {
 const IN_BOARD_DIR = /(?:^|[\\/~])\.claude-board\.*(?:[\\/]|$)/i;
 const IS_CLAUDE_DIR = /(?:^|[\\/~])(?:\.claude\.*|claude~\d)[\\/]*$/i;
 // or another agent's config folder: a .codex or .opencode folder, ~/.gemini, ~/.config/opencode
-const IS_AGENT_DIR = /(?:^|[\\/~])(?:(?:\.codex\.*|codex~\d|\.opencode\.*|openco~\d|\.pi\.*|pi~\d)(?:[\\/]|$)|(?:\.agents\.*|agents~\d)(?:[\\/]*$|[\\/]+skills?\.*(?:[\\/]|$)))/i;
+const IS_AGENT_DIR = /(?:^|[\\/~])(?:(?:\.codex\.*|codex~\d|\.gemini\.*|gemini~\d|\.opencode\.*|openco~\d|\.pi\.*|pi~\d)(?:[\\/]|$)|(?:\.agents\.*|agents~\d)(?:[\\/]*$|[\\/]+skills?\.*(?:[\\/]|$)))/i;
 const IS_HOME_AGENT_DIR = new RegExp(HOME + String.raw`(?:\.gemini\.*|gemini~\d|\.config\.*[\\/]+opencode\.*)(?:[\\/]|$)`, 'i');
 const IS_OPENCODE_DIR = new RegExp(String.raw`(?:^|[\\/\s=:(])` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]|$)|^[\\/]etc[\\/]+opencode\.*(?:[\\/]|$)`, 'i');
 // #4590: the cd's redirects go first (cd ~/.claude 2>/dev/null still enters the fence)
@@ -3397,11 +3397,12 @@ function assignsThrough(raw) {
 }
 // a command or call that removes or sets the variable named after it in the same segment (a word before : is a drive:
 // Get-Item Env:CB_ROLE reads)
-const SEAT_VAR_REMOVER = /(?<![\w.$:\\/-])(?:unset|unsetenv|putenv|setenv|setx|delete|del|env|set|reg(?:\.exe)?|(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|ri|rm|rd|rmdir|erase|cli|si|ni|rni|ren|mi|mv)(?![\w:-])|\.(?:pop|remove)\b|SetEnvironmentVariable|(?<![\w.$:\\/-])(?:export|declare|typeset|local|readonly)[ \t]+(?:[-+]\w+[ \t]+)*?(?:\+\w*x|-\w*n)(?!\w)/i;
+const SEAT_VAR_REMOVER = /(?<![\w.$:\\/-])(?:unset|unsetenv|putenv|setenv|setx|delete|del|env|set|reg(?:\.exe)?|(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|(?:set|add|clear)-content|sc|ac|clc|out-file|ri|rm|rd|rmdir|erase|cli|si|ni|rni|ren|mi|mv)(?![\w:-])|\.(?:pop|remove)\b|SetEnvironmentVariable|(?<![\w.$:\\/-])(?:export|declare|typeset|local|readonly)[ \t]+(?:[-+]\w+[ \t]+)*?(?:\+\w*x|-\w*n)(?!\w)/i;
 const HIDDEN_NAME = /[$`*?[{(%"']/;
 const UNSET = /(?<![\w.$:\\/-])(?:unset|unsetenv)(?![\w-])/i;
-// (#5165: and the cmdlets that write a file's content: Set-Content "env:CB_ROLE" lead)
-const ENV_DRIVE_WRITER = /(?<![\w.$:\\/-])(?:(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|(?:set|add|clear)-content|out-file|sc|ac|clc|sp|rp|clp|ri|rm|rd|rmdir|del|erase|cli|si|ni|rni|ren|mi|mv)(?![\w-])/i;
+// #5171 and #5165: the content cmdlets write a variable through the drive as well (Set-Content env:CB_ROLE x), and so does a
+// redirect to it
+const ENV_DRIVE_WRITER = /(?<![\w.$:\\/-])(?:(?:remove|clear|set|new|rename|move|copy)-item(?:property)?|(?:set|add|clear)-content|out-file|tee-object|sc|ac|clc|sp|rp|clp|ri|rm|rd|rmdir|del|erase|cli|si|ni|rni|ren|mi|mv)(?![\w-])|>>?[ \t]*["']?env:/i;
 const ENV_DRIVE = /(?<![\w$])env:[\\/]*([^\s;&|)]*)/gi;
 // #4669 [7]: a quoted name is read only when the argument ends there ("CB_"+"ROLE" is not the name CB_)
 const SET_ENV_CALL = /SetEnvironmentVariable[ \t]*\([ \t]*(?:(['"])([A-Za-z_]\w*)\1(?=[ \t]*[,)]))?/gi;
@@ -5735,6 +5736,129 @@ const heldViews = (text, substitutions = false) => {
   // own path could be read from, so it never stands in for the one above)
   return [...new Set([text, piped, joined, held, heldWords(joined)])];
 };
+// #5171: a PowerShell variable that holds a name (a list too), then used where the name would be:
+// $a='x','.claude/settings.json'; Remove-Item $a. The text is read again with each use of a variable written out as the
+// literal it was last given, in order (so $b=$a follows), and a foreach variable takes its list. Only literal values count: a
+// value that runs something (Get-Content f, gi x,y, & cmd) holds what the command printed, not a name, and so a read
+// kept in a variable and written elsewhere stays free. Linear: one pass; a value is cut at 300 characters and the text may
+// grow by a fixed multiple only. null when nothing was written out.
+const PS_NAME = String.raw`(?:(?:global|script|local|private|env):)?\w{1,40}`;
+// $a = v, $a += v, ${a} = v, $global:a = v, $env:A = v; Set-Variable / sv / New-Variable / nv [-Name] a [-Value] v; foreach ($f in list)
+const PS_ASSIGNED = String.raw`(?:"[^"\n]{0,300}"|'[^'\n]{0,300}'|[^;\n|&"']){0,300}`;
+const PS_CHAIN = String.raw`((?:\.\w{1,40}|\[[^\]\n]{0,40}\]){0,6})`;
+const PS_VARS = new RegExp(String.raw`foreach[ \t]*\([ \t]*\$(?<fe>${PS_NAME})[ \t]+in[ \t]+(?<fl>[^)\n]{0,300})\)|(?<![\w-])(?:set-variable|sv|new-variable|nv)(?![\w-])(?<sr>[^;\n|]{0,400})|\$(?:\{(?<bn>${PS_NAME})\}|(?<an>${PS_NAME}))[ \t]*(?<plus>\+?)=(?!=)[ \t]*(?<av>${PS_ASSIGNED})|\$\{(?<bu>${PS_NAME})\}${PS_CHAIN.replace('((', '(?<chain>(')}|\$(?<au>${PS_NAME})(?![\w:])${PS_CHAIN.replace('((', '(?<chain2>(')}`, 'gi');
+const PS_USE = new RegExp(String.raw`\$\{(${PS_NAME})\}${PS_CHAIN}|\$(${PS_NAME})(?![\w:])${PS_CHAIN}`, 'gi');
+// a member or index read ($f.FullName, $a[0], $d.c[0].docs) of a value: the value stays, the chain is one word that is no path
+const neutralChain = (chain) => (chain ? ` ${chain.replace(/[.\[\]'"]/g, '_')}` : '');
+const NESTED_JOIN = /\(\s*join-path\s+(?:-path\s+)?("[^"]*"|'[^']*'|[^\s)"']+)\s+(?:-childpath\s+)?("[^"]*"|'[^']*'|[^\s)"']+)\s*\)/i;
+const JOIN_VALUE = /^[ \t(]*join-path[ \t]+(?:-path[ \t]+)?("[^"]*"|'[^']*'|[^\s)"']+)[ \t]+(?:-childpath[ \t]+)?("[^"]*"|'[^']*'|[^\s)"']+)/i;
+const PS_RUNS = /^[ \t]*(?:&|\.[ \t]|\$\(|\(?[ \t]*[A-Za-z][\w.]*-[A-Za-z]|\(?[ \t]*[A-Za-z][\w.]*[ \t]+[^\s,=])/;
+// Set-Variable / New-Variable words: -Name and -Value in any order, abbreviated, with a colon, quoted, among other parameters
+// (-Scope Global, -Force); the first two plain words are the name and the value
+const SV_PARAMS = ['name', 'value', 'include', 'exclude', 'description', 'option', 'force', 'visibility', 'passthru', 'scope', 'whatif', 'confirm'];
+const SV_SWITCHES = new Set(['force', 'passthru', 'whatif', 'confirm']);
+function setVariableWords(rest) {
+  const words = [];
+  let start = -1, quote = '', depth = 0;
+  for (let i = 0; i <= rest.length; i++) {
+    const c = i < rest.length ? rest[i] : ' ';
+    const blank = c === ' ' || c === '\t' || c === '\r';
+    if (start < 0) { if (blank) continue; start = i; }
+    if (quote) { if (c === quote) quote = ''; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === '(' || c === '{') depth++;
+    else if ((c === ')' || c === '}') && depth) depth--;
+    else if (blank && !depth) {
+      // (a blank beside a comma does not cut: -Name x, y)
+      let k = i;
+      while (k < rest.length && (rest[k] === ' ' || rest[k] === '\t')) k++;
+      if (rest.slice(start, i).trimEnd().endsWith(',') || rest[k] === ',') { i = k - 1; continue; }
+      words.push(rest.slice(start, i));
+      start = -1;
+    }
+  }
+  let name, value;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (/^-[A-Za-z]/.test(w)) {
+      const colon = w.indexOf(':');
+      const raw = (colon < 0 ? w.slice(1) : w.slice(1, colon)).toLowerCase();
+      const hits = SV_PARAMS.filter((p) => p.startsWith(raw));
+      const param = SV_PARAMS.includes(raw) ? raw : hits.length === 1 ? hits[0] : null;
+      if (param === null || SV_SWITCHES.has(param)) continue;
+      const given = colon < 0 ? words[++i] ?? '' : w.slice(colon + 1);
+      if (param === 'name') name = given; else if (param === 'value') value = given;
+      continue;
+    }
+    if (name === undefined) name = w; else if (value === undefined) value = w;
+  }
+  if (name === undefined) return null;
+  // (-Name takes a list: each name is set)
+  const names = name.replace(/^@?\(([\s\S]*)\)$/, '$1').split(',').map((n) => n.trim().replace(/^(["'])([\s\S]*)\1$/, '$2').replace(/^\$/, '')).filter(Boolean);
+  return { names, value: value ?? '' };
+}
+const psKey = (n) => n.toLowerCase().replace(/^(?:global|script|local|private):/, '');
+const ASSIGNED_VALUE = /((?:^|[;\n{(])[ \t]*\$[\w:]{1,60}(?:\[[^\]\n]*\])?[ \t]*\+?=[ \t]*)([^;\n]*)/g;
+// A value that runs something (a pipe, a call operator, a block, a writer or remover, a method call) is a command and stays; so does the
+// value of a variable that has a method called on it ($f.Delete())
+const PLAIN_VALUE = /^(?:(?:[ \t]*(?:'[^']*'|"[^"$`()]*"|-?\d+(?:\.\d+)?(?![\d.])|\$(?:true|false|null)|,|@\(|\)))+[ \t]*|[ \t(]*(?:join-path|get-item|gi|get-childitem|gci|ls|dir|resolve-path|rvpa|convert-path|cvpa|split-path|test-path|get-content|gc)(?![\w-])[^<>|&{}()]*)$/i;
+// a command that defines an alias or a function can make a reader's name run anything: then nothing is left out
+const MASK_REDEFINES = /(?<![\w-])(?:set-alias|new-alias|sal|nal|function|filter)(?![\w-])|alias:/i;
+const maskAssigned = (t) => {
+  if (!t.includes('$') || MASK_REDEFINES.test(t)) return t;
+  const called = new Set([...t.matchAll(/\$([\w:]{1,60})(?:\.\w+)+[ \t]*\(/g)].map((m) => m[1].toLowerCase()));
+  return t.replace(ASSIGNED_VALUE, (all, lead, value) => {
+    const name = /\$([\w:]{1,60})/.exec(lead)?.[1].toLowerCase();
+    if (called.has(name) || /[|&{}]|\.\w+[ \t]*\(|::/.test(value) || FENCE_WRITER.test(value) || ADDED_WRITER.test(value)) return all;
+    // only a literal or a command that computes or reads a path is left out; any other command (rd, a script) stays as it is
+    return PLAIN_VALUE.test(value) ? `${lead}0` : all;
+  });
+};
+function expandVars(text) {
+  if (!text.includes('$') && !/(?:set|new)-variable|\bsv\b|\bnv\b/i.test(text)) return null;
+  const vars = new Map();
+  const room = 8 * text.length + 4096;
+  let grown = 0;
+  const uses = (t) => t.replace(PS_USE, (all, a, chain1, b, chain2) => {
+    const v = vars.get(psKey(a ?? b));
+    if (v === undefined || grown + v.length > room) return all;
+    grown += v.length;
+    return v + neutralChain(chain1 ?? chain2);
+  });
+  // what a value stands for: the same text as if it were written inline (the ruling: a variable is judged as its value
+  // written where it is used). A command's value goes in parentheses as it would inline, so (& cmd x) stays what it is
+  // inline; a Join-Path is put together
+  const valueOf = (raw) => {
+    let v = uses(raw).slice(0, 300);
+    for (let n = 0; n < 8 && NESTED_JOIN.test(v); n++) v = v.replace(NESTED_JOIN, (all, a, b) => `${a}/${b}`.replace(/["']/g, ''));
+    const join = JOIN_VALUE.exec(v);
+    if (join) return (join[1] + '/' + join[2]).replace(/["']/g, '');
+    return PS_RUNS.test(v) ? `(${v})` : v;
+  };
+  let out = '', done = 0, changed = false;
+  for (const m of text.matchAll(PS_VARS)) {
+    const g = m.groups;
+    out += text.slice(done, m.index);
+    done = m.index;
+    const set = (name, value, add) => {
+      const key = psKey(name), v = valueOf(value);
+      vars.set(key, (add ? `${vars.get(key) ?? ''},` : '') + v);
+    };
+    if (g.fe !== undefined) vars.set(psKey(g.fe), uses(g.fl).slice(0, 300)); // foreach ($f in <list>)
+    else if (g.sr !== undefined) { const sv = setVariableWords(g.sr); if (sv) for (const n of sv.names) set(n, sv.value, false); }
+    else if (g.an !== undefined || g.bn !== undefined) set(g.an ?? g.bn, g.av ?? '', g.plus === '+');
+    else {
+      const v = vars.get(psKey(g.bu ?? g.au));
+      if (v !== undefined && grown + v.length <= room) {
+        grown += v.length;
+        out += v + neutralChain(g.chain ?? g.chain2);
+        done = m.index + m[0].length;
+        changed = true;
+      }
+    }
+  }
+  return changed ? out + text.slice(done) : null;
+}
 // as rawAndJoined, with the taker walk's text cut before the lines are joined: a body line that ends in a backtick
 // would otherwise swallow the closing line. cut: what leaves a body out of that walk (nothing for a script file's text,
 // as the line that runs or sources it may have renamed the interpreter)
@@ -5877,21 +6001,75 @@ function fenceWriteOne(command, statements = false, cwd = null) {
   if (!statements && GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
   // #5094: before the whole text is asked for a fence path, as a quoted blank can hide one from it
   if (!statements && spelledRedirect(text, spelledAs(RAW_HINT, fencePath))) return FENCE;
-  const views = statements ? [text] : heldViews(text); // #5111
+  // #5171: what a PowerShell variable is given matters where the variable reaches a write, a remove or a run, which the reading
+  // with its uses written out judges: the assignment's own value is left out of the views
+  const views = statements ? [text] : heldViews(maskAssigned(text)); // #5111
+  const expanded = statements ? null : expandVars(text);
+  if (expanded !== null) views.push(...heldViews(maskAssigned(expanded)));
   const named = views.some(fencePath);
   // #5058: a parent of the machine-wide OpenCode folder, which the command may cd into, join a name to, or write to,
   // or stand in already (#5106)
   const parent = stands || SYSTEM_ABOVE.test(text);
-  if (!named && !parent) return null;
+  if (!named && !parent && !MOVES_ANYWHERE.test(text)) return null; // #5171: a cd can reach a fenced name by its relative one
   // PR 77 review M1: a function or alias defined on the same line moves the writer into another segment (f() { cp x "$1";
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   const printed = lonePrint(command);
-  return views.some((view) => segmentsWrite(view, printed, parent, statements, cwd, stands)) ? FENCE : null;
+  // relOnly (#5171): nothing in the text names a fence path, so only a relative name after a cd can reach one; the walk then
+  // judges no cd's folder as fence (a read, or a > in a => or $((a>b)), after cd ~/.codex/sessions stays free)
+  const relOnly = !named && !parent;
+  return views.some((view) => segmentsWrite(relOnly ? dropQuotedBodies(view) : view, printed, parent, statements, cwd, stands, relOnly)) ? FENCE : null;
+}
+// the bodies of heredocs with a quoted delimiter are data (nothing in them is expanded): left out of the relative-name walk, which
+// reads command words. A body with no closing line stays. One pass
+const FEEDS_CODE = /(?<![\w.-])(?:bash|sh|zsh|dash|ksh|fish|ash|pwsh|powershell|cmd|python[\d.]*|py|node|nodejs|ruby|perl|php|deno|bun|source|eval|xargs|ssh|wsl)(?:\.exe)?(?![\w.-])|[ \t]\.[ \t]/i;
+function dropQuotedBodies(text) {
+  if (!text.includes('<<')) return text;
+  let out = '', done = 0;
+  const header = /<<-?[ \t]*(["'])(\w{1,40})\1[^\n]*\n/g;
+  for (let m; (m = header.exec(text));) {
+    const bodyStart = m.index + m[0].length;
+    // a body fed to a shell or an interpreter is commands, quoted delimiter or not: the header's line is read for one
+    const lineStart = text.lastIndexOf('\n', m.index) + 1;
+    if (FEEDS_CODE.test(text.slice(lineStart, bodyStart))) continue;
+    const close = new RegExp('^[ \\t]*' + m[2] + '[ \\t]*$', 'm');
+    const rest = text.slice(bodyStart);
+    const end = close.exec(rest);
+    if (!end) continue;
+    // a body piped onward is commands: a | after the header on its line, or after the closing line (also after a } or a ) )
+    const afterHeader = m[0].slice(m[0].search(/["']\w{1,40}["']/) + m[2].length + 2);
+    const closeAt = bodyStart + end.index + end[0].length;
+    const afterClose = text.slice(closeAt, closeAt + 200);
+    if (afterHeader.includes('|') || /^[ \t]*[})]*[ \t]*\|/.test(afterClose) || /^\r?\n[ \t]*[})]+[ \t]*\|/.test(afterClose)) continue;
+    out += text.slice(done, bodyStart);
+    done = bodyStart + end.index;
+    header.lastIndex = done;
+  }
+  return done ? out + text.slice(done) : text;
+}
+// a cd anywhere in the text (its folder is followed, so a relative fenced name after it is seen)
+const MOVES_ANYWHERE = /(?:^|[;&|\n({])[ \t]*(?:cd|chdir|pushd|sl|set-location|push-location)(?![\w-])/i;
+// the segments of a text cut at ; & | and a line end outside quotes (echo 'x; y' is one); a backslash escapes the next character.
+// A quote that never closes falls back to the plain cut, which fails closed. One pass
+function relSegments(text) {
+  const out = [];
+  let start = 0, quote = '';
+  for (let i = 0; i <= text.length; i++) {
+    const c = i < text.length ? text[i] : '\n';
+    if (quote) { if (c === '\\' && quote === '"') i++; else if (c === quote) quote = ''; continue; }
+    if (c === '\\') i++;
+    else if (c === '"' || c === "'") quote = c;
+    else if (c === ';' || c === '&' || c === '|' || c === '\n') {
+      if (i > start) out.push(Object.assign([text.slice(start, i)], { index: start }));
+      start = i + 1;
+    }
+  }
+  return quote ? [...text.matchAll(SEGMENTS)] : out;
 }
 // does a segment of this reading write a fence path? parent: the command names a parent of the machine-wide folder
-function segmentsWrite(text, printed, parent, statements, cwd, stands) {
-  // here: the folder the shell stands in, followed only when a parent of the machine-wide folder is in play
+function segmentsWrite(text, printed, parent, statements, cwd, stands, relOnly = false) {
+  // here: the folder the shell stands in: at the start only when a parent of the machine-wide folder is in play, then
+  // followed through every cd (#5171)
   let here = parent ? standingIn(cwd) : null, left = null, held = stands ? here : null;
   let inFence = !!here && SYSTEM_FENCE.test(` ${here}`), above = !!here && !inFence && SYSTEM_ABOVE_DIR.test(` ${here}`);
   // a segment named a guarded path; a file object of one was taken (TAKES_OBJECT); the last segment judged named one or
@@ -5900,7 +6078,11 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
   const pushed = [];
   const reads = plainReads(text), judge = statements ? statementJudge(fencePath, guarded) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
-  for (const { 0: line, index } of text.matchAll(SEGMENTS)) {
+  // #5171: a relative name joined to the folder a cd went to (cd ~/.config; Remove-Item opencode) is that fenced path
+  const fromHomeWord = (word) => !!here && !!word && fencePath(` ${canonical(word.replace(/^["']|["']$/g, '').replace(/\\/g, '/'), here)}`);
+  // (a quoted string with blanks is text, and a redirect word is no path: command words only)
+  const fromHome = (seg) => !!here && pathWords(seg).some((w) => !/\s/.test(w) && !/^\d*[<>]/.test(w) && fromHomeWord(w));
+  for (const { 0: line, index } of (relOnly ? relSegments(text) : text.matchAll(SEGMENTS))) {
     if (judge && line.startsWith(CODE_MARK)) {
       // #5058: after a cd to a parent of the machine-wide folder, a relative name in the code is one from there
       if (judge(line, inFence || (above && SYSTEM_RELATIVE.test(line)) || (!!here && pathWords(line).some(fromHere)))) return FENCE;
@@ -5914,12 +6096,12 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
     if (swaps || CD.test(seg)) {
       if (redirects(seg, false)) return FENCE;
       const rotates = swaps || ROTATES.test(seg);
-      const to = !parent ? null : rotates ? held ?? pushed.at(-1) ?? here : CD_BACK.test(seg) ? left : movedTo(seg, here);
+      const to = rotates ? held ?? pushed.at(-1) ?? here : CD_BACK.test(seg) ? left : movedTo(seg, here);
       if (!rotates && PUSHES.test(seg)) pushed.push(here);
       // ProgramData or another parent itself is kept before a folder under one
       if (to && (DATA_ITSELF.test(to) || PARENT_ITSELF.test(to) || (!held && SYSTEM_ABOVE.test(` ${to}`)))) held = to;
       [left, here] = [here, to];
-      inFence = fenceDir(seg) || (above && SYSTEM_RELATIVE.test(` ${cdArgument(seg)}`)) || (!!here && SYSTEM_FENCE.test(` ${here}`));
+      inFence = !relOnly && (fenceDir(seg) || (above && SYSTEM_RELATIVE.test(` ${cdArgument(seg)}`)) || (!!here && SYSTEM_FENCE.test(` ${here}`)));
       above = !inFence && endsAboveSystem(seg);
       continue;
     }
@@ -5932,7 +6114,7 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
     const relative = above && (SYSTEM_RELATIVE.test(seg) || (OPENCODE_STEP.test(seg) && pathWords(seg).includes('.')));
     const joined = parent && composed(seg);
     const reaches = !!here && pathWords(seg).some(fromHere);
-    const names = relative || joined || reaches || fencePath(seg);
+    const names = relative || joined || reaches || fencePath(seg) || fromHome(seg);
     // (a call operator after the pipe, | & Remove-Item, leaves a blank segment between)
     // (and a block opened in a piped stage, % { $n = 1; rm $_ }, stays piped past its ; until it closes)
     const between = text.slice(end, index), stage = between.includes('|');
@@ -5944,7 +6126,7 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
     object ||= (names || inFence || piped) && TAKES_OBJECT.test(seg); // writesMember
     [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;
-    const also = (target) => (relative && SYSTEM_RELATIVE.test(` ${target}`)) || fromHere(pathWords(target)[0]);
+    const also = (target) => (relative && SYSTEM_RELATIVE.test(` ${target}`)) || fromHere(pathWords(target)[0]) || fromHomeWord(target);
     if (redirects(seg, inFence && !names, also)) return FENCE;
     if (writes(seg, printed, () => reads(index))) return FENCE;
     if (makes && (relative || joined || reaches || systemPath(seg))) return FENCE;

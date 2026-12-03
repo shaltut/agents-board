@@ -584,25 +584,27 @@ test('#5106: words that mean the folder the shell stands in, and relative ones, 
   }
 });
 
-// #5106 (PR 309 review): the home folder's agent folders, named from the home itself or with quotes around a name
+// #5106 (PR 309 review): the home folder's agent folders, named from the home itself or with quotes around a name.
+// (#5171 fences a .gemini folder anywhere bar styleguide.md and config.yaml, so the .gemini rows name styleguide.md: only the
+// home folder's own makes them refused.)
 const HOME_WRITES = [
-  'cp a ~/".gemini"/settings.json', 'cp a "$HOME"/.gemini/settings.json', "cp a ~/'.gemini/settings.json'", 'cp a ~/".config"/opencode/opencode.json',
-  'cd ~ && echo x > .gemini/settings.json', 'cd "$HOME" && cp a .gemini/settings.json', 'cd; echo x > .gemini/settings.json', 'cd ~/ && rm -rf ./.gemini',
-  String.raw`Set-Location $env:USERPROFILE; Set-Content .gemini\settings.json x`, String.raw`cd %USERPROFILE% && copy a .gemini\settings.json`, 'pushd "$HOME" >/dev/null; cp a .gemini/x',
-  'cd ~ && ls && cp a ".gemini"/settings.json',
+  'cp a ~/".gemini"/styleguide.md', 'cp a "$HOME"/.gemini/styleguide.md', "cp a ~/'.gemini/styleguide.md'", 'cp a ~/".config"/opencode/opencode.json',
+  'cd ~ && echo x > .gemini/styleguide.md', 'cd "$HOME" && cp a .gemini/styleguide.md', 'cd; echo x > .gemini/styleguide.md', 'cd ~/ && rm -rf ./.gemini',
+  String.raw`Set-Location $env:USERPROFILE; Set-Content .gemini\styleguide.md x`, String.raw`cd %USERPROFILE% && copy a .gemini\styleguide.md`, 'pushd "$HOME" >/dev/null; cp a .gemini/x',
+  'cd ~ && ls && cp a ".gemini"/styleguide.md',
   // with #5112's skill folders
   'cp a ~/".agents"/skills/a/SKILL.md', 'echo x > ~/".agents"/skills/a/SKILL.md', 'cd ~ && echo x > .agents/skills/a/SKILL.md', 'cd "$HOME" && cp -r a .agents/skills', 'cd && rm -rf .agents',
 ];
 const HOME_FINE = [
   'cd /c/w/app && echo x > .gemini/styleguide.md', 'cd ~ && cd w/app && echo x > .gemini/styleguide.md', 'cd ~ && cat .gemini/settings.json', 'cd ~ && ls',
-  'cd ~/w && cp a .gemini/styleguide.md', 'cd ~ && cp a w/app/.gemini/styleguide.md', 'cat ~/".gemini"/settings.json', 'cp a "$HOME"/w/.gemini/x', 'echo "cd ~" > notes.md; echo x > .gemini/styleguide.md',
+  'cd ~/w && cp a .gemini/styleguide.md', 'cd ~ && cp a w/app/.gemini/styleguide.md', 'cat ~/".gemini"/settings.json', 'cp a "$HOME"/w/.gemini/styleguide.md', 'echo "cd ~" > notes.md; echo x > .gemini/styleguide.md',
 ];
 test('#5106: no seat writes a home agent folder named from the home folder or with quotes around its name', () => {
   assert.deepEqual(HOME_WRITES.filter((c) => evaluate({ tool: 'shell', command: c, role: 'builder' }).allow), []);
   assert.deepEqual(HOME_FINE.filter((c) => !evaluate({ tool: 'shell', command: c, role: 'builder' }).allow), []);
   // the same standing in the home folder as the shim reports it, and not in a folder under it
   for (const cwd of ['C:\\Users\\someone', '/c/Users/someone', '/home/someone/']) {
-    assert.equal(evaluate({ tool: 'shell', command: 'echo x > .gemini/settings.json', role: 'builder', cwd }).allow, false, `must block in ${cwd}`);
+    assert.equal(evaluate({ tool: 'shell', command: 'echo x > .gemini/styleguide.md', role: 'builder', cwd }).allow, false, `must block in ${cwd}`);
     assert.equal(evaluate({ tool: 'shell', command: 'cd w/app && echo x > .gemini/styleguide.md', role: 'builder', cwd }).allow, true, `must allow after a cd from ${cwd}`);
   }
   assert.equal(evaluate({ tool: 'shell', command: 'echo x > .gemini/styleguide.md', role: 'builder', cwd: 'C:\\Users\\someone\\w' }).allow, true);
@@ -2244,13 +2246,13 @@ test('#5106: cd - and popd return to the previous folder, home or not', () => {
 // #5106 round four: once at home, the folder leaves it only through cd X && ..., and only for that chain; any other cd away
 // (a pipe or job the old lookback could not see, a body, a guard, a failing cd) leaves it unknown, and unknown is home
 test('#5106: the folder leaves home only through cd X && ..., any other cd away is unknown (judged as home)', () => {
-  const W = 'echo x > .gemini/settings.json';
+  const W = 'echo x > .gemini/styleguide.md'; // fenced in the home folder only (#5171 leaves a repo's own free)
   const run = (command: string, shell?: string) => evaluate({ tool: 'shell', command, role: 'builder', shell, cwd: '/home/u' });
   const refused = [
     `echo x |${'\n'.repeat(9)}cd /tmp\n${W}`, `echo x | # c\ncd /tmp\n${W}`, `echo x | \\\ncd /tmp\n${W}`, `{\ncd /tmp\n} | cat\n${W}`, `{\ncd /tmp\n} &\nwait\n${W}`,
     `if true; then\ncd /tmp\nfi | cat\n${W}`, `while true; do\ncd /tmp\nbreak\ndone | cat\n${W}`,
     `cd ~; cd /nonexistent; ${W}`, `cd ~; false && cd /tmp; ${W}`, `cd ~; true || cd /tmp; ${W}`, `cd ~; CD /tmp; ${W}`, `cd ~; cd /x; ${W}`, `cd ~\ncd /x\n${W}`,
-    `cd ~ && cd /x && echo y; ${W}`, `cd ~ && { cd /x; }; ${W}`, `cd ~; cd /x && true; ${W}`, `Set-Location ~; Set-Location /x; Set-Content .gemini/settings.json x`,
+    `cd ~ && cd /x && echo y; ${W}`, `cd ~ && { cd /x; }; ${W}`, `cd ~; cd /x && true; ${W}`, `Set-Location ~; Set-Location /x; Set-Content .gemini/styleguide.md x`,
   ];
   for (const command of refused) for (const shell of [undefined, 'bash', 'powershell']) {
     assert.equal(run(command, shell).allow, false, `must refuse: ${JSON.stringify(command)} (${shell})`);
