@@ -73,7 +73,7 @@ export function holdStep(i: any, typed: unknown[], clock: HoldClock = { seen: ne
   const since = clocked ?? riding ?? clock.now;
   const held = lines.filter((l) => l.wait !== 'now').length;
   const urgent = held < lines.length || typed.length > 0
-    || [i.asks, i.answers, i.sent_back, i.answer_copies, i.huddles].some((l) => (l?.length ?? 0) > 0);
+    || [i.asks, i.answers, i.sent_back, i.huddles].some((l) => (l?.length ?? 0) > 0);
   const deliver: HoldStep = { action: 'deliver', held, wait: null, since };
   if (urgent) return deliver;
   if (!lines.length) { clock.seen.clear(); return { action: 'none', held: 0, wait: null, since }; }
