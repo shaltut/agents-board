@@ -107,7 +107,7 @@ test('cb doctor: a machine matching the release passes; missing and changed file
   writeFileSync(mf, JSON.stringify({ format: FORMAT, sha: 'c'.repeat(40), files }));
   const guard = guardOf(root);
   const opts = { root, manifest: mf, guardTarget: guard, settingsFile: null };
-  put(root, 'bin/cb.exe', 'MZ'); // built on the machine from bin/cb-exe.cs (#5466): never in a release, never an extra
+  put(root, 'bin/cb.exe.state', 'ok 0'); put(root, 'bin/cb.exe', 'MZ'); // built on the machine from bin/cb-exe.cs (#5466): never in a release, never an extra
 
   const good = doctor(opts);
   assert.equal(good.ok, true, good.lines.join('\n'));

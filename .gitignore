@@ -11,3 +11,5 @@ release.tgz
 # built on Windows by cli/cb-exe.ts from bin/cb-exe.cs (#5466), and its build leftovers
 bin/cb.exe
 bin/cb.*.exe
+bin/cb.exe.state
+bin/cb.exe.lock
