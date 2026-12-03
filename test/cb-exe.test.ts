@@ -5,9 +5,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { basename, delimiter, join, resolve } from 'node:path';
 import { ensureCbExe } from '../cli/cb-exe.ts';
 import { neverReleased } from '../cli/release.ts';
 
@@ -65,32 +65,63 @@ test('ensureCbExe builds bin/cb.exe only where bin is on PATH, and again only wh
   assert.deepEqual(readdirSync(bin).sort(), ['cb-exe.cs', 'cb.exe', 'cb.exe.state'], 'no build leftovers, no lock');
 });
 
-test('ensureCbExe replaces a cb.exe that is running (a long cb runner), and its leftover goes once nothing runs it; a node other than the pinned one is never baked in', { skip }, async () => {
+test('a cb.exe that is running (a long cb runner) is never moved: the new build waits as cb.next.exe and a later call swaps it in; a node other than the pinned one is never baked in', { skip }, async () => {
   const { root, bin } = layout();
-  const exe = join(bin, 'cb.exe');
+  const exe = join(bin, 'cb.exe'), next = join(bin, 'cb.next.exe');
   assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built');
   const running = spawn(exe, ['stdin'], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true }); // waits on its stdin
   const exited = new Promise((ok) => running.on('exit', ok));
   try {
     await new Promise((ok) => setTimeout(ok, 500));
     touchSource(bin, 1);
-    assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built', 'a running exe does not make every later call build again');
-    assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'fresh');
-    assert.equal(readdirSync(bin).filter((f) => /\.old\.exe$/.test(f)).length, 1, 'the running one moved aside');
+    assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'pending');
+    assert.ok(existsSync(exe) && existsSync(next), 'the old exe stays, the new one is parked');
+    assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'pending', 'parked, not built again');
   } finally {
     running.stdin!.end(); // a failed assert must not leave it waiting on stdin: that kept the whole test run alive
     await exited;
   }
-  touchSource(bin, 2);
-  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built');
-  assert.deepEqual(readdirSync(bin).sort(), ['cb-exe.cs', 'cb.exe', 'cb.exe.state'], 'the leftover is gone');
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built', 'swapped in once the old one is free');
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'fresh');
+  assert.deepEqual(readdirSync(bin).sort(), ['cb-exe.cs', 'cb.exe', 'cb.exe.state']);
 
   writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', volta: { node: '0.0.1' } }));
   assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'other-node');
   assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin), 'v0.0.1'), 'built', 'the pinned node is');
 });
 
-test('cb.exe launched while it is rebuilt never finds its path empty: every launch runs and exits 0 (PR 397 review)', { skip, timeout: 180_000 }, async () => {
+test('the swap is one rename: refused (EPERM), the old exe is never moved or deleted; moved aside only when its baked node is gone (PR 397 review 2)', { skip }, () => {
+  const { bin } = layout();
+  const exe = join(bin, 'cb.exe'), next = join(bin, 'cb.next.exe');
+  const calls: string[] = [];
+  let refuse = Infinity; // how many more renames onto cb.exe are refused
+  const rename = (from: string, to: string) => {
+    calls.push(`${basename(from)}>${basename(to)}`);
+    if (to === exe && refuse-- > 0) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+    renameSync(from, to);
+  };
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built');
+  const before = readFileSync(exe);
+  touchSource(bin, 1);
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin), process.version, rename), 'pending');
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin), process.version, rename), 'pending');
+  assert.equal(calls.filter((c) => c.startsWith('cb.exe>')).length, 0, 'the old exe was never moved');
+  assert.deepEqual(readFileSync(exe), before, 'nor changed');
+  assert.ok(existsSync(next));
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built', 'a later call swaps it in');
+  assert.equal(existsSync(next), false);
+  assert.notDeepEqual(readFileSync(exe), before);
+
+  // an exe whose node is gone fails at once anyway: that one may move aside to make room
+  touchSource(bin, 2);
+  assert.equal(ensureCbExe(bin, 'C:\\gone\\node.exe', pathWith(bin)), 'built');
+  touchSource(bin, 3);
+  calls.length = 0; refuse = 1;
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin), process.version, rename), 'built');
+  assert.deepEqual(calls.filter((c) => !/^cb\.\d+\.exe>/.test(c)), ['cb.next.exe>cb.exe', `cb.exe>cb.${process.pid}.old.exe`, 'cb.next.exe>cb.exe']);
+});
+
+test('cb.exe launched while it is rebuilt always runs (smoke: a sub-ms gap is pinned by the EPERM test above)', { skip, timeout: 180_000 }, async () => {
   const { bin } = layout();
   const exe = join(bin, 'cb.exe');
   assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built');
@@ -107,7 +138,7 @@ test('cb.exe launched while it is rebuilt never finds its path empty: every laun
   for (let round = 1; round <= 8; round++) {
     for (let i = 0; i < 3; i++) runs.push(launch());
     touchSource(bin, round);
-    assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built');
+    assert.match(ensureCbExe(bin, process.execPath, pathWith(bin)), /^(built|pending)$/);
   }
   for (const r of await Promise.all(runs)) {
     assert.equal(r.code, 0, 'a launch did not run');
@@ -115,26 +146,33 @@ test('cb.exe launched while it is rebuilt never finds its path empty: every laun
   }
 });
 
-test('a build that cannot happen never breaks cb, is not retried on every call, and is tried again when its source changes', { skip }, () => {
+test('a build that cannot happen never breaks cb, is not retried on every call, and is tried again once its cause is fixed', { skip }, () => {
   const { bin } = layout();
+  const failed = () => JSON.parse(state(bin)).failed as string | undefined;
   const temp = { TEMP: process.env.TEMP, TMP: process.env.TMP };
   const gone = join(bin, 'no-such-temp');
   process.env.TEMP = gone; process.env.TMP = gone; // os.tmpdir() reads these on each call
   try {
     assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'none', 'an unusable TEMP is no crash');
+    assert.ok(failed());
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(join(bin, 'cb.exe.state'), old, old);
+    assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'none');
+    assert.equal(statSync(join(bin, 'cb.exe.state')).mtimeMs, old.getTime(), 'remembered: not tried again on this call');
   } finally {
     process.env.TEMP = temp.TEMP; process.env.TMP = temp.TMP;
   }
-  assert.match(state(bin), /^failed /);
-  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'none', 'the failure is remembered: no build on this call');
-  assert.equal(existsSync(join(bin, 'cb.exe')), false);
-  touchSource(bin, 'fixed');
-  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built');
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'built', 'TEMP works again: tried at once');
+  assert.equal(failed(), undefined);
 
   writeFileSync(join(bin, 'cb-exe.cs'), 'not C#');
   assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'none', 'a compile error');
-  assert.match(state(bin), /^failed /);
+  assert.ok(failed());
   assert.ok(existsSync(join(bin, 'cb.exe')), 'the last good exe stays');
+  const old = new Date(Date.now() - 6 * 60_000);
+  utimesSync(join(bin, 'cb.exe.state'), old, old);
+  assert.equal(ensureCbExe(bin, process.execPath, pathWith(bin)), 'none');
+  assert.ok(statSync(join(bin, 'cb.exe.state')).mtimeMs > old.getTime(), 'tried again after a few minutes');
 });
 
 test('one builder at a time; a dead builder\'s lock and temp exe are cleared, a live one\'s are not; $ in a node path is baked in as written', { skip }, () => {
@@ -213,6 +251,6 @@ test('bin/cb.exe and its build leftovers are never committed', () => {
   assert.match(ignore, /^bin\/cb\.\*\.exe$/m);
   assert.match(ignore, /^bin\/cb\.exe\.state$/m);
   assert.match(ignore, /^bin\/cb\.exe\.lock$/m);
-  for (const p of ['bin/cb.exe', 'bin/cb.123.exe', 'bin/cb.123.old.exe', 'bin/cb.exe.state', 'bin/cb.exe.lock']) assert.ok(neverReleased(p), p);
+  for (const p of ['bin/cb.exe', 'bin/cb.123.exe', 'bin/cb.123.old.exe', 'bin/cb.next.exe', 'bin/cb.exe.state', 'bin/cb.exe.lock']) assert.ok(neverReleased(p), p);
   assert.equal(neverReleased('bin/cb-exe.cs'), false);
 });

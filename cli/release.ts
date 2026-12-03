@@ -70,7 +70,7 @@ export function releasePath(p: string) {
 }
 /** A file a release must never carry, whatever git tracks: an env file (secrets) or anything installed. */
 export const neverReleased = (p: string) => p.split('/').some((s) => s === 'node_modules' || s === '.env' || s.startsWith('.env.'))
-  || /^bin\/cb(\.\d+(\.old)?)?\.exe(\.state|\.lock)?$/.test(p); // built on each Windows machine from bin/cb-exe.cs (#5466)
+  || /^bin\/cb(\.\d+(\.old)?|\.next)?\.exe(\.state|\.lock)?$/.test(p); // built on each Windows machine from bin/cb-exe.cs (#5466)
 
 /** A manifest checked: the right format, a commit, and only relative paths inside the release folders (a manifest from
  *  the board or a file must never make a path reach outside the checkout). `from` names it in errors. */

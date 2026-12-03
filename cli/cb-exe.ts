@@ -15,64 +15,107 @@ const mtime = (f: string) => { try { return statSync(f).mtimeMs; } catch { retur
 const norm = (p: string) => resolve(p).replace(/[\\/]+$/, '').toLowerCase();
 const read = (f: string) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; } };
-const FAILED_RETRY_MS = 60 * 60_000; // a failed build is tried again after an hour, or at once when what it builds changes
-const LOCK_STALE_MS = 2 * 60_000; // longer than csc's own 60 s timeout: a lock this old is a builder that died
 
-type Built = 'off-path' | 'fresh' | 'built' | 'other-node' | 'none';
+const FAILED_RETRY_MS = 5 * 60_000; // a failed build is tried again after 5 min, or at once when its key or TEMP changes
+const LOCK_STALE_MS = 2 * 60_000; // longer than csc's own 60 s timeout: a lock this old is a builder that died
+const BUSY = ['EPERM', 'EACCES', 'EBUSY'];
+
+type Built = 'off-path' | 'fresh' | 'built' | 'pending' | 'other-node' | 'none';
+/** bin\cb.exe.state: the key and baked node of the exe in place, of a build parked as cb.next.exe, of a failed build. */
+type State = { cur?: string; node?: string; next?: string; nextNode?: string; failed?: string };
+type Rename = (from: string, to: string) => void;
 
 /** bin\cb.exe made or remade from bin\cb-exe.cs for this node, when bin is on PATH (only there does PowerShell find it,
  *  so a checkout whose bin is not on PATH gets none; a test that puts it there, as test/cli.test.ts does, gets one, which
  *  git ignores) and what it was built from changed: the node path, package.json's node pin or the source (kept in
- *  bin\cb.exe.state; file times are not used, so a pull that only touches them rebuilds nothing). 'other-node' when
- *  this node is not the pinned one (an old cb.exe runs it: it is not baked in again); 'none' when it is not built on
- *  this call: no compiler, another cb building it, or a failed build (remembered, so not retried on every call). Never
- *  throws: cb runs whatever the build does. */
-export function ensureCbExe(binDir: string, node: string, env: NodeJS.ProcessEnv = process.env, version = process.version): Built {
-  try { return ensure(binDir, node, env, version); } catch { return 'none'; }
+ *  bin\cb.exe.state; file times are not used, so a pull that only touches them rebuilds nothing). 'pending' when the
+ *  new build waits as bin\cb.next.exe for the old exe to be free (a later call swaps it in). 'other-node' when this
+ *  node is not the pinned one (an old cb.exe runs it: it is not baked in again); 'none' when it is not built on this
+ *  call: no compiler, another cb building it, or a failed build (remembered for a while, so not retried on every call).
+ *  Never throws: cb runs whatever the build does. `rename` is for tests. */
+export function ensureCbExe(binDir: string, node: string, env: NodeJS.ProcessEnv = process.env, version = process.version,
+  rename: Rename = renameSync): Built {
+  try { return ensure(binDir, node, env, version, rename); } catch { return 'none'; }
 }
 
-function ensure(binDir: string, node: string, env: NodeJS.ProcessEnv, version: string): Built {
+function ensure(binDir: string, node: string, env: NodeJS.ProcessEnv, version: string, rename: Rename): Built {
   const path = Object.entries(env).find(([k]) => k.toLowerCase() === 'path')?.[1] ?? '';
   if (!path.split(';').some((d) => d && norm(d) === norm(binDir))) return 'off-path';
-  const exe = join(binDir, 'cb.exe'), stateFile = join(binDir, 'cb.exe.state'), source = read(join(binDir, 'cb-exe.cs'));
+  const exe = join(binDir, 'cb.exe'), next = join(binDir, 'cb.next.exe'), stateFile = join(binDir, 'cb.exe.state');
+  const source = read(join(binDir, 'cb-exe.cs'));
   if (!source) return 'none';
-  let pin: unknown;
+  let pin: unknown, s: State = {};
   try { pin = JSON.parse(read(join(binDir, '..', 'package.json')))?.volta?.node; } catch { /* no package.json: no pin */ }
+  try { s = JSON.parse(read(stateFile)) ?? {}; } catch { /* none yet */ }
   const key = createHash('sha256').update(`${node}\0${typeof pin === 'string' ? pin : ''}\0${source}`).digest('hex');
-  const state = read(stateFile);
-  if (state === `ok ${key}` && existsSync(exe)) return 'fresh';
+  if (s.cur === key && existsSync(exe)) return 'fresh';
   if (typeof pin === 'string' && version !== `v${pin}`) return 'other-node';
-  if (state === `failed ${key}` && Date.now() - mtime(stateFile) < FAILED_RETRY_MS) return 'none';
+  const parked = s.next === key && existsSync(next);
+  // a failure is keyed on what was built and where it was built: a TEMP that works again is tried at once
+  const failedAs = `${key} ${tmpdir()}`;
+  if (!parked && s.failed === failedAs && Date.now() - mtime(stateFile) < FAILED_RETRY_MS) return 'none';
   const win = env.SystemRoot ?? env.windir ?? 'C:\\Windows';
   const csc = ['Framework64', 'Framework'].map((f) => join(win, 'Microsoft.NET', f, 'v4.0.30319', 'csc.exe')).find((f) => existsSync(f));
-  if (!csc || node.includes('"')) return 'none';
+  if (!parked && (!csc || node.includes('"'))) return 'none';
 
   // one builder at a time: the others run on with what is there
   const lock = join(binDir, 'cb.exe.lock');
   if (!takeLock(lock)) return 'none';
-  let tmp = '';
-  const tmpExe = join(binDir, `cb.${process.pid}.exe`);
+  const save = () => writeFileSync(stateFile, JSON.stringify(s));
   try {
     // leftovers: old exes moved aside (deleted once nothing runs them) and temp builds of builders that died
     for (const f of readdirSync(binDir)) {
       const m = /^cb\.(\d+)(\.old)?\.exe$/.exec(f);
       if (m && (m[2] || !alive(Number(m[1])))) try { rmSync(join(binDir, f), { force: true }); } catch { /* still running */ }
     }
+    if (!parked) {
+      if (!build(csc!, source, node, binDir, next, rename)) {
+        s.failed = failedAs;
+        try { save(); } catch { /* not remembered, then */ }
+        return 'none';
+      }
+      s = { ...s, next: key, nextNode: node, failed: undefined };
+      save();
+    }
+    return swap(exe, next, binDir, s, rename) ? (save(), 'built') : 'pending';
+  } finally {
+    try { rmSync(lock, { force: true }); } catch { /* stale after LOCK_STALE_MS */ }
+  }
+}
+
+/** bin\cb-exe.cs compiled for this node into bin\cb.next.exe; false when it cannot be (no TEMP, a compile error). */
+function build(csc: string, source: string, node: string, binDir: string, next: string, rename: Rename) {
+  let tmp = '';
+  const tmpExe = join(binDir, `cb.${process.pid}.exe`);
+  try {
     tmp = mkdtempSync(join(tmpdir(), 'cb-exe-'));
     const tmpSrc = join(tmp, 'cb-exe.cs');
     writeFileSync(tmpSrc, source.replace('__NODE__', () => node)); // a function: $& or $' in the path is no pattern
     const r = spawnSync(csc, ['-nologo', '-optimize', `-out:${tmpExe}`, tmpSrc], { windowsHide: true, timeout: 60_000 });
-    if (r.status !== 0) throw new Error('csc failed');
-    moveIn(tmpExe, exe, binDir);
-    writeFileSync(stateFile, `ok ${key}`);
-    return 'built';
+    if (r.status !== 0) return false;
+    rename(tmpExe, next); // nothing runs cb.next.exe: it is replaced whole
+    return true;
   } catch {
-    try { writeFileSync(stateFile, `failed ${key}`); } catch { /* remembered next time, then */ }
-    return 'none';
+    return false;
   } finally {
     for (const f of [tmp, tmpExe]) if (f) try { rmSync(f, { recursive: true, force: true }); } catch { /* a later build clears it */ }
-    try { rmSync(lock, { force: true }); } catch { /* stale after LOCK_STALE_MS */ }
   }
+}
+
+/** cb.next.exe made bin\cb.exe by one rename, so the path is never empty: a cb.exe that starts while it is hangs on
+ *  Windows' "could not be started" dialog (PR 397 review). While anything has the old exe open, the rename is refused
+ *  and the new one stays parked for a later call; the old exe still works. Only an old exe whose baked node is gone
+ *  (it fails at once anyway) is moved aside to make room. True when the new exe is in place (state updated). */
+function swap(exe: string, next: string, binDir: string, s: State, rename: Rename) {
+  try { rename(next, exe); } catch (e) {
+    if (!BUSY.includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+    if (!s.node || existsSync(s.node)) return false;
+    const old = join(binDir, `cb.${process.pid}.old.exe`);
+    try { rename(exe, old); } catch { return false; }
+    try { rename(next, exe); } catch (e2) { rename(old, exe); throw e2; }
+  }
+  Object.assign(s, { cur: s.next, node: s.nextNode, next: undefined, nextNode: undefined });
+  return true;
 }
 
 /** The lock file made, or a stale one (its builder died) taken over; false while another cb builds. */
@@ -85,20 +128,6 @@ function takeLock(lock: string) {
   }
   return false;
 }
-
-/** The new exe in place with bin\cb.exe never missing: a cb.exe that starts while its path is empty hangs on Windows'
- *  "could not be started" dialog (PR 397 review). One rename replaces the old exe; only a running one refuses that,
- *  and then it is renamed aside and the new one moved in right after: the shortest gap Windows allows. */
-function moveIn(tmpExe: string, exe: string, binDir: string) {
-  try { renameSync(tmpExe, exe); return; } catch (e) {
-    if (!['EPERM', 'EACCES', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
-  }
-  const old = join(binDir, `cb.${process.pid}.old.exe`);
-  renameSync(exe, old);
-  try { renameSync(tmpExe, exe); } catch (e) { renameSync(old, exe); throw e; }
-  try { rmSync(old, { force: true }); } catch { /* still running: a later build removes it */ }
-}
-
 
 /** What cb.ts does first on Windows: drop the launchers' variables (cb's own children must not inherit them), build
  *  bin\cb.exe when it is due, and refuse a command that bin\cb.cmd cut at a line break (CB_CMDLINE is cmd.exe's whole
