@@ -37,6 +37,7 @@ import { codeSha } from './release.ts';
 import { writeFault } from '../kit/fault-line.mjs';
 import { readReceipt, writeReceipt, RECEIPT_RETRY_MS, type DeliveryReceipt, type ReceiptMark } from './relay-receipt.ts';
 import { isNetworkError } from './survive.ts';
+import { startDetached } from './detach.ts';
 import { cooperativeRestart, restartRequested, clearRestart, RESTART_GRACE_MS } from './relay-restart.ts';
 
 // the path this relay was started with: a release flip (cb update) changes what it points at (started-as.ts)
@@ -123,6 +124,18 @@ const handOver = (pid?: number) => {
  *  relay, and the session already here keeps its own. Same socket (a /clear, a resume) or a dead agent: it does. */
 const mayTakeSeat = async () => { const ep = readClaudeEndpoint(M, PANE); return !ep || ep.socket === SOCKET || !(await aliveNow()); };
 
+// #5799: cb relay (an explicit --agent) may run inside an agent tool's Windows job that ends every process it started
+// when the command ends (agy's run_command): the relay starts outside that job, or not at all, saying why (exit 3, which
+// cb relay turns into the command to run from outside). The hook (no --agent) starts it as before: it must return at once.
+function launch() {
+  if (!flag('--agent')) { relaunch(); return; }
+  const r = startDetached(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', adapter.kind], relaunchEnv(process.env));
+  if (!r.refused) return;
+  log(`not started: ${r.refused}`);
+  process.stderr.write(r.refused + '\n');
+  process.exit(3);
+}
+
 // The hook must return at once: hand Claude's inbox over, re-launch detached and exit. --restart replaces a running relay.
 if (!process.argv.includes('--child')) {
   if (claude) {
@@ -131,10 +144,10 @@ if (!process.argv.includes('--child')) {
   }
   if (process.argv.includes('--restart')) {
     const old = seatLockHolder(LOCK); // only a fresh lock's pid is a relay: a stale one's may be any process by now
-    if (old && old !== process.pid) process.exit(await cooperativeRestart({ lock: LOCK, file: RESTART, pid: old, relaunch, log }) ? 0 : 1);
+    if (old && old !== process.pid) process.exit(await cooperativeRestart({ lock: LOCK, file: RESTART, pid: old, relaunch: launch, log }) ? 0 : 1);
     writeFileSync(LOCK, '');
   }
-  relaunch();
+  launch();
   process.exit(0);
 }
 

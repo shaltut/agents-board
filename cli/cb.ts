@@ -703,7 +703,10 @@ async function run(): Promise<unknown> {
       getAdapter(agent); // an agent cb cannot serve yet fails here, by name
       if (agent === 'claude' && !claudeInbox()) throw new Error('no session inbox here (needs a Claude Code session, 2.1.234+). Without a relay, run cb mine and cb pending between steps');
       // through the path cb was started with, not its real one: a release flip then restarts the relay (started-as.ts)
-      const r = spawnSync(process.execPath, [join(dirname(startedAs(process.argv[1], import.meta.filename)), 'relay.ts'), '--pane', pane, '--agent', agent, ...(o.restart ? ['--restart'] : [])], { stdio: 'ignore' });
+      const relayFile = join(dirname(startedAs(process.argv[1], import.meta.filename)), 'relay.ts');
+      const r = spawnSync(process.execPath, [relayFile, '--pane', pane, '--agent', agent, ...(o.restart ? ['--restart'] : [])], { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
+      // #5799: run inside an agent tool's job (agy's run_command) that would end the relay with the command: not started
+      if (r.status === 3) throw new Error(`the relay was not started: ${String(r.stderr).trim()}. Start it from a shell outside this agent (another herdr pane on this machine): node "${relayFile}" --pane ${pane} --agent ${agent}`);
       // #4429: a relay that refused this seat exits 1 (and told the project on the board when it could); never "relay on"
       if (r.status !== 0) throw new Error(`the relay did not start (exit ${r.status ?? r.signal}); its reason is in the relay log, cb-relay-*.log in this machine's temp folder. Without a relay, run cb mine and cb pending between steps`);
       return { out: `relay on for ${pane}@${machine()}: answers and changes to your tasks now arrive in this session`, json: { machine: machine(), pane, agent, relay: 'on' } };
