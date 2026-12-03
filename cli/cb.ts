@@ -36,6 +36,11 @@ import { worktreeCmd } from './worktree.ts';
 import { startedAs } from './started-as.ts';
 import { needAddress, updateCheck } from './update.ts';
 import { askSchema, install, rollback } from './update-install.ts';
+import { windowsLaunch } from './cb-exe.ts';
+
+// #5466: Windows' launchers first (cli/cb-exe.ts): build bin\cb.exe when due; refuse a line break cb.cmd cut
+const cut = windowsLaunch();
+if (cut) { console.error(cut); process.exit(1); }
 
 const OPTIONS = {
   as: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
@@ -189,11 +194,14 @@ function images() {
     return { caption, data: readFileSync(path) };
   });
 }
+let stdinRead = ''; // what came from stdin: it holds one text
 /** Text given as "-" comes from stdin (UTF-8, capped at maxBytes): Markdown with a table, a multi-line note on Windows
  *  (#5026), or several paragraphs is easier piped in than as one quoted argument. Only one of question / -c can use stdin. */
 async function fromStdin(text: string | null | undefined, what: string, maxBytes = 1024 * 1024): Promise<string | null | undefined> {
   if (text !== '-') return text;
   if (o.context === '-' && what === 'question') throw new Error('stdin holds one text: give either the question or -c as "-", not both. Put the other in quotes');
+  if (stdinRead) throw new Error(`stdin holds one text: ${stdinRead} already came from it, so give the ${what} in quotes`);
+  stdinRead = what;
   if (process.stdin.isTTY) throw new Error(`${what} "-" reads stdin: pipe it in, e.g. cb ${cmd} ... - <<'EOF' ... EOF`);
   const chunks: Buffer[] = [];
   let total = 0;
@@ -499,6 +507,8 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
 
 async function run(): Promise<unknown> {
   if (!offline && cmd !== 'worktree') await resolveActor();
+  // #5466: any text flag given as "-" reads stdin, the way to send several lines from PowerShell or cmd
+  for (const k of ['body', 'why', 'title'] as const) o[k] = await fromStdin(o[k], k === 'body' ? 'body' : `--${k}`);
   if ('answered' in sql) sql.answered = 0; // who this pane is was only read: the command's own steps count (ranWords)
   switch (cmd) {
     case 'start':
