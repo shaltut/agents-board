@@ -721,7 +721,13 @@ async function run(): Promise<unknown> {
       if (agent === 'claude' && !claudeInbox()) throw new Error('no session inbox here (needs a Claude Code session, 2.1.234+). Without a relay, run cb mine and cb pending between steps');
       const here = await herePane(agent);
       // through the path cb was started with, not its real one: a release flip then restarts the relay (started-as.ts)
-      const r = spawnSync(process.execPath, [join(dirname(startedAs(process.argv[1], import.meta.filename)), 'relay.ts'), '--pane', here.pane, '--agent', agent, ...(o.restart ? ['--restart'] : [])], { stdio: 'ignore' });
+      const relayFile = join(dirname(startedAs(process.argv[1], import.meta.filename)), 'relay.ts');
+      const r = spawnSync(process.execPath, [relayFile, '--pane', here.pane, '--agent', agent, ...(o.restart ? ['--restart'] : [])], { stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
+      // #5799: run inside an agent tool's job (agy's run_command) that would end the relay with the command: not started (3),
+      // or started without the check (4): either way, the command that starts it from outside
+      const outside = `node "${relayFile}" --pane "${here.pane}" --agent ${agent}`;
+      if (r.status === 3) throw new Error(`the relay was not started: ${String(r.stderr).trim()}. Start it from a shell outside this agent (another herdr pane on this machine): ${outside}`);
+      if (r.status === 4) throw new Error(`the relay started, but cb could not check whether this command's job will end it with the command (${String(r.stderr).trim()}). If this runs from an agent tool (the run_command of agy), start it from a shell outside this agent (another herdr pane on this machine): ${outside}`);
       // #4429: a relay that refused this seat exits 1 (and told the project on the board when it could); never "relay on"
       if (r.status !== 0) throw new Error(`the relay did not start (exit ${r.status ?? r.signal}); its reason is in the relay log, cb-relay-*.log in this machine's temp folder. Without a relay, run cb mine and cb pending between steps`);
       return { out: `${here.note}relay on for ${here.pane}@${machine()}: answers and changes to your tasks now arrive in this session`, json: { machine: machine(), pane: here.pane, agent, relay: 'on' } };
