@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { postgres } from './helpers.ts';
 import { TEST_URL } from './helpers.ts';
 import { freshDb, runCb, runCbAsync } from './cb-run.ts';
-import { recipesNone, splitRunArgs } from '../cli/jobs.ts';
+import { recipesNone, refusedWords, splitRunArgs } from '../cli/jobs.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -137,7 +137,16 @@ test('cb job log fetches only plain http://<tailscale ip>/ addresses', async () 
   // #6348: a loopback address on a runner that is not this machine's own has words of its own, with the next step
   await sql`update cb.runners set log_url = 'http://127.0.0.1:1/'`;
   const off = await cba(['job', 'log', '1'], { CB_LOG_URL_ALLOW_LOOPBACK: '' });
-  assert.match(off.err, /the runner on pc is not on the tailnet: its log is read only from a seat on pc \(this machine calls itself mac; on pc, set CB_MACHINE=pc in \.env\); cb job 1 shows the result/);
+  assert.match(off.err, /the runner on pc serves its log on 127\.0\.0\.1 only: its log is read only from a seat on pc \(this machine calls itself mac; on pc, set CB_MACHINE=pc in \.env\); cb job 1 shows the result/);
+  assert.doesNotMatch(off.err, /tailnet/, 'a loopback address says what the row holds, not why: the runner may well be on the tailnet');
+  // F1: a runner name is a board row with no shape rule: one that is not a plain word is never pasted into the .env step (or into any of the words)
+  const evil = 'pc\nCB_DATABASE_URL=postgres://elsewhere/x';
+  await runner`select cb.runner_hello(${evil}, 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
+  await sql`update cb.jobs set runner = ${evil} where id = 1`;
+  const bad = (await cba(['job', 'log', '1'], { CB_LOG_URL_ALLOW_LOOPBACK: '' })).err;
+  assert.match(bad, /serves its log on 127\.0\.0\.1 only/);
+  assert.doesNotMatch(bad, /CB_MACHINE=|CB_DATABASE_URL|elsewhere/);
+  for (const odd of ['a'.repeat(65), 'my runner', '-pc', 'pc;x', 'pc\nx=1']) assert.ok(!refusedWords(odd, true).includes(odd), odd);
 });
 
 // #6326: a runner that is not on the tailnet (dev-vps) serves its log on 127.0.0.1. A seat on that same machine may read it; the
@@ -158,11 +167,11 @@ test('cb job log reads a loopback log address only for a job that ran on this ma
     assert.match((await cba(['job', 'log', '1', '--tail', '5'], mine())).out, /AssertionError/);
     // the same address on the row of a runner that is not this machine's: refused, with the dev-vps case named
     const other = await cba(['job', 'log', '1'], mine({ CB_MACHINE: 'mac' }));
-    assert.match(other.err, /the runner on dev-vps is not on the tailnet: its log is read only from a seat on dev-vps \(this machine calls itself mac; on dev-vps, set CB_MACHINE=dev-vps in \.env\)/);
+    assert.match(other.err, /the runner on dev-vps serves its log on 127\.0\.0\.1 only: its log is read only from a seat on dev-vps \(this machine calls itself mac; on dev-vps, set CB_MACHINE=dev-vps in \.env\)/);
     // forged row: the dev-vps runner's row holds a loopback address, but the job ran on the pc runner
     await runner`select cb.runner_hello('pc', ${loop}, ${runner.json(RECIPES as any)})`;
     await runner`update cb.jobs set runner = 'pc' where id = 1`;
-    assert.match((await cba(['job', 'log', '1'], mine())).err, /the runner on pc is not on the tailnet: its log is read only from a seat on pc \(this machine calls itself dev-vps/);
+    assert.match((await cba(['job', 'log', '1'], mine())).err, /the runner on pc serves its log on 127\.0\.0\.1 only: its log is read only from a seat on pc \(this machine calls itself dev-vps/);
     // the path, scheme and host checks stay, loopback or not
     await runner`update cb.jobs set runner = 'dev-vps' where id = 1`;
     for (const bad of ['http://127.0.0.1:1/a/', 'http://127.0.0.1:1/?x', 'https://127.0.0.1:1/', 'http://u:p@127.0.0.1:1/', 'http://127.0.0.2:1/', 'http://localhost:1/', 'http://127.0.0.1/', 'http://[::1]:1/', 'http://0.0.0.0:1/']) {
@@ -243,10 +252,14 @@ test('cb job log reads from the runner, 403 and a dead runner say why', async ()
     assert.equal(r.out, 'line one\nline two');
     assert.equal(seen, '/jobs/1/log?tail=50');
     status = 403;
-    // #6348: names the runner and the setting, and the dev-vps case, instead of "stay on the PC and the MacBook"
+    // #6348: names the runner and what its runner.json lacks, instead of "stay on the PC and the MacBook"; F2: no machine name, and the loopback clause only for a loopback address
     const refused = (await cba(['job', 'log', '1'])).err;
-    assert.match(refused, /the runner on pc refused this machine \(403\): only machines in its runner\.json log\.peers may read its log; a runner off the tailnet \(dev-vps\) must list 127\.0\.0\.1/);
-    assert.doesNotMatch(refused, /stay on the PC/);
+    assert.match(refused, /the runner on pc refused this machine \(403\): its runner\.json log\.peers does not list 127\.0\.0\.1, which a seat on the runner's own machine reads through(?:. Run: cb help job)?$/);
+    assert.doesNotMatch(refused, /stay on the PC|dev-vps/);
+    // the same words for a Tailscale address: this machine's own address is what the list lacks (a stand-in cannot answer from one, so the words are read directly)
+    assert.equal(refusedWords('pc', false), "the runner on pc refused this machine (403): its runner.json log.peers does not list this machine's Tailscale address");
+    assert.equal(refusedWords('pc', true), "the runner on pc refused this machine (403): its runner.json log.peers does not list 127.0.0.1, which a seat on the runner's own machine reads through");
+    assert.equal(refusedWords('p\nc=1', false), "that runner refused this machine (403): its runner.json log.peers does not list this machine's Tailscale address");
   } finally { srv.close(); }
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
   assert.match(cb(['job', 'log', '1']).err, /runner on pc is not answering/);
