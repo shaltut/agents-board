@@ -1032,7 +1032,7 @@ ${body}`, json: pg };
       return triageCmd(sql, { since: o.since, agent: o.agent, model: o.model, max: o.max, budget: o.budget, dryRun: !!o['dry-run'], force: !!o.force, actor });
     case 'job': { // cb job <id> is cb job show <id>
       const bare = /^#?\d+$/.test(args[0] ?? '');
-      return jobCmd(sql, bare ? 'show' : args[0], bare ? args[0] : args[1], actor, o.tail, args[2]);
+      return jobCmd(sql, bare ? 'show' : args[0], bare ? args[0] : args[1], actor, o.tail, args[2], machine());
     }
     case 'runner': { // the daemon (node cli/runner.ts), run in a herdr pane on the PC
       if (o.drain) { // #6233: ask the running runner to finish its jobs and exit, so a restart cancels none

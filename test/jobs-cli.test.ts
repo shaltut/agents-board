@@ -136,6 +136,39 @@ test('cb job log fetches only plain http://<tailscale ip>/ addresses', async () 
   }
 });
 
+// #6326: a runner that is not on the tailnet (dev-vps) serves its log on 127.0.0.1. A seat on that same machine may read it; the
+// board row is writable by anyone with a database connection, so a loopback address on any OTHER runner's row is still refused
+test('cb job log reads a loopback log address only for a job that ran on this machine\'s own runner (#6326)', async () => {
+  const srv = createServer((_req, res) => res.end('1 failed\nAssertionError: expected 1 to equal 2\n'));
+  await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', ok));
+  const loop = `http://127.0.0.1:${(srv.address() as any).port}/`;
+  const { sql, runner } = await setup();
+  const mine = (extra: Record<string, string> = {}) => ({ CB_MACHINE: 'dev-vps', CB_ACTOR: 'B1@mac', CB_LOG_URL_ALLOW_LOOPBACK: '', ...extra });
+  try {
+    await runner`select cb.runner_hello('dev-vps', ${loop}, ${runner.json(RECIPES as any)})`;
+    cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
+    await runner`select cb.job_claim('dev-vps', false)`;
+    const ok = await cba(['job', 'log', '1'], mine());
+    assert.equal(ok.code, 0, ok.err);
+    assert.match(ok.out, /AssertionError: expected 1 to equal 2/);
+    assert.match((await cba(['job', 'log', '1', '--tail', '5'], mine())).out, /AssertionError/);
+    // the same address on the row of a runner that is not this machine's: refused, with the dev-vps case named
+    const other = await cba(['job', 'log', '1'], mine({ CB_MACHINE: 'mac' }));
+    assert.match(other.err, /not a Tailscale address: not fetching/);
+    assert.match(other.err, /loopback.*own machine/);
+    // forged row: the dev-vps runner's row holds a loopback address, but the job ran on the pc runner
+    await runner`select cb.runner_hello('pc', ${loop}, ${runner.json(RECIPES as any)})`;
+    await runner`update cb.jobs set runner = 'pc' where id = 1`;
+    assert.match((await cba(['job', 'log', '1'], mine())).err, /not a Tailscale address: not fetching/);
+    // the path, scheme and host checks stay, loopback or not
+    await runner`update cb.jobs set runner = 'dev-vps' where id = 1`;
+    for (const bad of ['http://127.0.0.1:1/a/', 'http://127.0.0.1:1/?x', 'https://127.0.0.1:1/', 'http://u:p@127.0.0.1:1/', 'http://127.0.0.2:1/', 'http://localhost:1/', 'http://127.0.0.1/', 'http://[::1]:1/', 'http://0.0.0.0:1/']) {
+      await sql`update cb.runners set log_url = ${bad} where name = 'dev-vps'`;
+      assert.match((await cba(['job', 'log', '1'], mine())).err, /not a Tailscale address: not fetching/, bad);
+    }
+  } finally { srv.close(); }
+});
+
 test('cb job log cuts a huge log to the last 1 MB, and does not follow redirects', async () => {
   let mode = 'big';
   const srv = createServer((req, res) => {
