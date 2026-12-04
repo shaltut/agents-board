@@ -342,11 +342,11 @@ test('#5230 review: signal shutdown waits for its owned job and never reaps its 
 
 test('bad parameters end the job before any git work', async () => {
   // #6208: job_add now refuses a value the published pattern rejects, naming it (the runner's own check is for a row written around it)
-  await assert.rejects(add('pick', MAIN, { files: ['ok.mjs', 'fail.mjs'] }), /takes these parameters \(files: fail\.mjs does not match its pattern \^ok\\\.mjs\$\)/);
+  await assert.rejects(add('pick', MAIN, { files: ['ok.mjs', 'fail.mjs'] }), /takes these parameters \(files: fail\.mjs does not match \^ok\\\.mjs\$\)/);
   const id = await raw('demo', 'pick', MAIN, { files: ['ok.mjs', 'fail.mjs'] });
   await poke();
   const j = await ended(id);
-  assert.equal(j.summary, 'error: bad parameter files: fail.mjs');
+  assert.equal(j.summary, 'error: bad parameter files: fail.mjs does not match ^ok\\.mjs$');
   assert.doesNotMatch(logOf(id), /git/);
 });
 

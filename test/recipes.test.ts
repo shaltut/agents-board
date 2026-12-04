@@ -76,6 +76,19 @@ test('checkParams refuses flag- and path-shaped values and the pattern', () => {
   assert.equal(checkParams(test_, { app: ['claims-api'] }), 'error: bad parameter files: needs at least 1');
 });
 
+// #6208: iHop builders guessed wrong four times in 30 minutes from "bad parameter ws: claims-api": the words now say what the
+// recipe expects, and the same ones come from the board at submit time
+test('checkParams names the pattern a value does not match, and the plain-path rule a value breaks', () => {
+  const r = example().projects.iris!.repos.main!.recipes.check!;
+  const pattern = r.params.ws!.pattern;
+  assert.equal(pattern, '^@iris/[a-z0-9-]+$');
+  assert.equal(checkParams(r, { ws: ['claims-api'] }), 'error: bad parameter ws: claims-api does not match ^@iris/[a-z0-9-]+$');
+  assert.equal(checkParams(r, { ws: ['@iris/a', '@iris/B'] }), 'error: bad parameter ws: @iris/B does not match ^@iris/[a-z0-9-]+$');
+  for (const v of ['-r', '/etc', '../x', '@iris/../x', 'a b'])
+    assert.equal(checkParams(r, { ws: [v] }), `error: bad parameter ws: ${v} is not a plain path (letters, digits, @ . _ / - only, no leading - or /, no .. segment)`, v);
+  assert.equal(checkParams(r, { ws: ['@iris/a'] }), null);
+});
+
 // #4338: a file named in --files that is not there at the sha was dropped by the test tool and the job still passed,
 // so a green job did not prove the named tests ran. A path parameter (files, unless the recipe says paths: false) is
 // checked against the job's folder; a repo-relative path is taken too, as the folder-relative one.
@@ -85,7 +98,7 @@ test('relPaths takes a repo-relative path as relative to the job folder; other p
   assert.equal(test_.params.app!.paths, false);
   const out = relPaths(test_, { app: ['claims-api'], files: ['apps/claims-api/tests/a.test.ts', 'tests/b.test.ts', 'apps/other/tests/c.test.ts'] });
   assert.deepEqual(out, { app: ['claims-api'], files: ['tests/a.test.ts', 'tests/b.test.ts', 'apps/other/tests/c.test.ts'] });
-  assert.equal(checkParams(test_, out), 'error: bad parameter files: apps/other/tests/c.test.ts', 'another app stays wrong');
+  assert.match(checkParams(test_, out)!, /^error: bad parameter files: apps\/other\/tests\/c\.test\.ts does not match /, 'another app stays wrong');
   // no cwd parameter yet (a bad row): nothing is rewritten, checkParams names it
   assert.deepEqual(relPaths(test_, { files: ['apps/claims-api/tests/a.test.ts'] }), { files: ['apps/claims-api/tests/a.test.ts'] });
 });

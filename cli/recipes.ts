@@ -216,8 +216,10 @@ export function checkParams(recipe: Recipe, params: Record<string, string[]>): s
     if (vals.length > spec.max) return bad(n, `at most ${spec.max}`);
     const re = new RegExp(spec.pattern);
     for (const v of vals) {
-      const ok = VALUE.test(v) && !v.startsWith('-') && !v.startsWith('/') && !v.split('/').includes('..') && re.test(v);
-      if (!ok) return bad(n, v);
+      // #6208: say what was expected (the same words cb.job_add uses at submit time): the plain-path rule, else the pattern
+      if (!(VALUE.test(v) && !v.startsWith('-') && !v.startsWith('/') && !v.split('/').includes('..')))
+        return bad(n, `${v} is not a plain path (letters, digits, @ . _ / - only, no leading - or /, no .. segment)`);
+      if (!re.test(v)) return bad(n, `${v} does not match ${spec.pattern}`);
     }
   }
   for (const n of Object.keys(params)) if (!Object.hasOwn(recipe.params, n)) return bad(n, 'unknown');

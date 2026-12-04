@@ -6898,7 +6898,7 @@ begin
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)
                     and cb._recipe_takes(rr.params, params)) then
     -- #6208: a value a live runner's pattern refuses is named, so the filer sees which one to change
-    select format(' (%s: %s does not match its pattern %s)', e.key, x.m, e.value ->> 'pattern') into why
+    select format(' (%s: %s does not match %s)', e.key, x.m, e.value ->> 'pattern') into why
       from cb.runner_recipes rr join cb.runners r on r.name = rr.runner, jsonb_each(rr.params) e,
            lateral (select cb._recipe_miss(e.value ->> 'pattern', coalesce(params -> e.key, '[]'::jsonb)) as m) x
      where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and x.m is not null

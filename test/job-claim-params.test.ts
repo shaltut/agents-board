@@ -124,7 +124,7 @@ test('a job whose values only one runner\'s pattern accepts goes to that runner,
   const claim = (who: string) => runner`select cb.job_claim(${who}, true) as j`.then((r: any) => r[0].j);
   const spec = await add(['e2e/a.spec.ts']), unit = await add(['a-b.test.ts']);
   // job_add refuses a list no runner's pattern takes, naming the value: such a row exists only written around it
-  await assert.rejects(add(['e2e/a.spec.ts', 'a.test.ts']), /takes these parameters \(files: a\.test\.ts does not match its pattern \^e2e\/\.\*\\\.spec\\\.ts\$\)|takes these parameters \(files: e2e\/a\.spec\.ts does not match its pattern/);
+  await assert.rejects(add(['e2e/a.spec.ts', 'a.test.ts']), /takes these parameters \(files: a\.test\.ts does not match \^e2e\/\.\*\\\.spec\\\.ts\$\)|takes these parameters \(files: e2e\/a\.spec\.ts does not match/);
   assert.equal((await claim('unit'))?.id, unit.id, 'unit takes the file its pattern accepts, and skips the e2e job ahead of it');
   assert.equal(await claim('unit'), null, 'the e2e job is not unit\'s');
   assert.equal((await claim('e2e'))?.id, spec.id);
@@ -135,7 +135,11 @@ test('a job whose values only one runner\'s pattern accepts goes to that runner,
   // queue time: with only the unit runner live, an e2e file is refused, naming the parameters
   await sql`delete from cb.jobs`;
   await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'e2e'`;
-  await assert.rejects(add(['e2e/a.spec.ts']), /no live runner for demo has a recipe itest that takes these parameters/);
+  // and the refusal says what the live runner expects, so the filer does not guess (#6208)
+  await assert.rejects(add(['e2e/a.spec.ts']), (e: any) => {
+    assert.match(e.message, /no live runner for demo has a recipe itest that takes these parameters \(files: e2e\/a\.spec\.ts does not match \^\[a-z-\]\+\\\.test\\\.ts\$\)/);
+    return true;
+  });
   assert.ok((await add(['a-b.test.ts'])).id);
 });
 
