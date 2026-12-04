@@ -81,3 +81,22 @@ test('#5941: text that runs stays refused: unquoted heredocs, substitutions besi
     assert.match(String(r.reason), /CB_ROLE or CB_AGENT|seat/i, c);
   }
 });
+
+// The rows above all name a seat variable, which switches the new reading off (the PR 325 reading applies). These name none,
+// so they reach it: the header fix (QUOTED_HEADER_END) is what keeps `cat <<'EOF' | bash` from being dropped as message text,
+// and a doc followed by another argument that runs. Refused for the rule each one breaks, not for a seat variable.
+test('#5941: with no seat variable named, a message doc fed to a shell, or beside a running argument, is still judged', () => {
+  const rows: [string, RegExp][] = [
+    [`git commit -m "$(cat <<'EOF' | bash\ngit push origin main\nEOF\n)"`, /main|push|protected/i],
+    [`git commit -m "$(cat <<'EOF' | bash\ncat .env\nEOF\n)"`, /\.env|secret/i],
+    [`git commit -m "$(cat <<'EOF' | sh\ngit push origin main\nEOF\n)"`, /main|push|protected/i],
+    [`gh pr create --body "$(cat <<'EOF' | bash\ncat .env\nEOF\n)"`, /\.env|secret/i],
+    // a quoted doc, then a second -m whose argument runs a command (a substitution outside the doc)
+    [`git commit -m "$(cat <<'EOF'\nprose\nEOF\n)" -m "$(env -i claude -p hi)"`, /CB_ROLE or CB_AGENT/],
+  ];
+  for (const [c, why] of rows) {
+    const r = ask(c);
+    assert.equal(r.allow, false, c);
+    assert.match(String(r.reason), why, c);
+  }
+});
