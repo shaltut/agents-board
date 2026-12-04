@@ -218,7 +218,38 @@ test('#6276: a redirect target under /dev or /proc, or a file another word of th
   assert.deepEqual(text.filter((c) => !ask(c).allow), []);
 });
 
-// not in the list above: B (x=$(C); eval "$x": the text goes through a variable, #6289) and G (C && true | sh: the pipe is true's,
+// PR 415 round 2 (lead review at daff25f4): 27 shapes that ran their text in real bash from five causes, each a must-refuse row:
+// H1 the dropped heredoc's header made the reader unsure (fed now); H2 the words before a $( were read on raw text, so a quoted
+// word supplied the assignment, echo or message head; H3 a reader of the file inside ( ) counted as plain; H4 an earlier
+// statement moved a descriptor or changed what a name runs; H5 a head inside a quoted word was skipped
+test('#6276 round 2: an earlier statement, a heredoc, a quoted head or a reader in a substitution does not make the text plain', () => {
+  const C = `git commit --allow-empty -m "x; ${RUN}"`;
+  const rows: Record<string, string> = {
+    'a1': `exec > >(sh); ${C}`, 'a2': `exec 2> >(sh); ${C} >&2`, 'a3': `exec 3>&1 > f; ${C}; exec >&3; sh f`,
+    'a4': `ln -s /dev/fd d; exec {v}> >(sh); ${C} > d/10`, 'a5': `command exec > >(sh); ${C}`, 'a6': `eval 'exec > >(sh)'; ${C}`,
+    'a7': `'cd' /dev/fd; exec {v}> >(sh); ${C} > 10`, 'a8': `hash -p /bin/sh cat; ${C} | cat`, 'a9': `ln -sf /bin/sh cat; PATH=.:$PATH; ${C} | cat`,
+    'b1': `cb log 1 - <<'EOF'\nnote\nEOF\n${C} | sh`, 'b2': `git commit --allow-empty -F - <<'EOF'\nsubject\nEOF\n${C} | sh`,
+    'b3': `git commit --allow-empty -m "$(cat <<'EOF'\nprose\nEOF\n)" && ${C} | sh`, 'b4': `cat > notes.md <<'EOF'\nnote\nEOF\n${C} | sh`,
+    'c1': `${C} > f; eval "$(cat f)"`, 'c2': `${C} > f; source <(cat f)`, 'c3': `${C} > f; bash <(tail f)`, 'c4': `${C} > f; sh -c "$(cat f)"`,
+    'c6': `${C} > f; sh < <(cat f)`, 'c7': `${C} > f; sh <<< "$(cat f)"`,
+    'd1': `eval " x=$(${C})"`, 'd2': `eval " echo $(${C})"`, 'd3': `sh -c "true;cb log 1 ""$(${C})"`, 'd4': `echo 'true;cb add' "$(${C})" | sh`,
+    'd5': `eval 'x;cb add '"$(${C})"`, 'd6': `eval ' x='$(${C})`, 'd7': `bash -c " x=$(${C})"`,
+    'e1': `bash -c '${C}' | sh`, 'e2': `eval '${C}' | sh`, 'e4': `(eval '${C}') | sh`,
+    'f1': `${C} >| f; sh f`, 'f2': `${C} 1<>f; sh f`, 'f3': `${C} > f; sh f*`, 'g1': `${C} | cat - > f; sh f`,
+    'h1': `git commit --allow-empty -F - <<< "x; ${RUN}" | sh`,
+    // PowerShell only
+    'p1': `${C} > f; iex (cat f)`, 'p2': `${C} > f; iex (gc f)`, 'p3': `${C} | iex`, 'p4': `iex "$(${C})"`, 'p5': `${C} | Out-String | iex`,
+  };
+  assert.deepEqual(Object.entries(rows).filter(([, c]) => ask(c).allow).map(([k]) => k), []);
+  // the everyday shapes still keep their text as text
+  for (const c of [`x=$(${C})`, `echo "$(${C})"`, `url=$(gh pr create --title t --body "x; ${RUN}")`, `${C} | tail -1`, `cd /tmp/w && ${C}; echo $?`,
+    `cb log 1 - <<'EOF'\nnote; ${RUN}\nEOF\ntail -3 /tmp/c.log`, `git commit --allow-empty -m "$(cat <<'EOF'\nprose; ${RUN}\nEOF\n)"`]) {
+    assert.equal(ask(c).allow, true, c);
+  }
+});
+
+// not in the list above: B (x=$(C); eval "$x": the text goes through a variable, #6289), and f4 of round 2 (C > foo; x=fo; sh ${x}o:
+// the file named by a substitution, the same class: a LATER command that builds the name) and G (C && true | sh: the pipe is true's,
 // the text never reaches the shell) are allowed; and what a plain chain still allows
 test('#6276: a message command that ends a plain chain keeps its text as text', () => {
   const C = `git commit --allow-empty -m "x; ${RUN}"`;

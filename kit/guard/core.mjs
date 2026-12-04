@@ -356,7 +356,14 @@ export function stripMessages(cmd, inner = false) {
   stripLast = { in: cmd, inner, out };
   return out;
 }
+let fedWhole = false; // F5
+function fedOf(cmd) { // F5: the whole command's verdict
+  const docs = [];
+  const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (writesText(line, startsAt) ? `${line}\n${id}` : all), docs);
+  return messageFed(stripMessageArgs(text, docs, false));
+}
 function stripMessagesOnce(cmd, inner) {
+  if (fedWhole) return cmd; // F5
   const docs = [];
   const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) ? `${line}\n${id}` : all), docs);
@@ -513,12 +520,14 @@ function fileNamedAgain(text, targets, budget) {
     while (j >= lim && !';&|\n('.includes(text[j])) j--;
     if (j < lim && lim > 0) return true;
     if (j >= 0 && text[j - 1] === '\\') return true;
+    if (j >= 0 && text[j] === '(') return true; // F3
     if (!READER_PREFIX.test(text.slice(j + 1, m.index))) return true;
     for (let from = m.index + m[0].length; ;) {
       const s = afterArgs(text, from, true, null, false);
       if (s.sep === 'open') return true;
       budget.left -= s.at - from;
       if (budget.left < 0) return true;
+      if (s.sep === 'close') return true; // F3
       if (s.sep !== 'pipe') break;
       PIPE_WORD.lastIndex = s.after;
       const w = PIPE_WORD.exec(text);
@@ -528,6 +537,8 @@ function fileNamedAgain(text, targets, budget) {
   }
   return false;
 }
+const PRE_WORD = /(?:[A-Za-z_]\w*=\S*[ \t]+)*([^\s;&|()<>=]*)/y; // F1
+const PRE_DENY = /^(?:exec|eval|command|builtin|source|\.|hash|enable)$/; // F1
 function messageFed(text) {
   const heads = new RegExp(MESSAGE_HEAD, 'g');
   if (!heads.test(text)) return false;
@@ -540,10 +551,28 @@ function messageFed(text) {
   let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0;
   const cap = 8 * text.length + 4096;
   const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
+  const pathAt = text.search(/(?:^|[\s;&|(])PATH=/); // F1
   for (let m; (m = heads.exec(text));) {
     bash.read(m.index);
-    if (bash.unsure) return false; // from here nothing is dropped as text by the arguments' reader either
-    if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) continue; // not a command: the words of one
+    if (bash.unsure) return true; // F2 (was false) from here nothing is dropped as text by the arguments' reader either
+    if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) { // F5: a head in a quoted word: where the statement holding it sends its output
+      let s0 = Math.min(m.index, bash.at());
+      while (s0 > 0 && !bash.starts[s0]) s0--;
+      if (bash.open.length === (inQuotes(bash.open.at(-1)) ? 1 : 0)) {
+        for (let from = s0, strict = false; ;) {
+          const st = afterArgs(text, from, strict, sink);
+          if (st.sep === 'open' || st.sep === 'close') return true;
+          used += st.at - from;
+          if (used > cap) return true;
+          if (st.sep !== 'pipe') break;
+          PIPE_WORD.lastIndex = st.after;
+          if (!SHOWS_ONLY.test(PIPE_WORD.exec(text)[1])) return true;
+          from = PIPE_WORD.lastIndex;
+          strict = true;
+        }
+      }
+      continue;
+    }
     // where statements start, up to the head: any compound word there puts it in a group or loop (fail closed)
     for (let i = seen; i <= m.index; i++) {
       if (!bash.starts[i]) continue;
@@ -552,6 +581,12 @@ function messageFed(text) {
       BLANKS.test(text);
       COMPOUND_WORD.lastIndex = BLANKS.lastIndex;
       if (BLANKS.lastIndex < m.index && COMPOUND_WORD.test(text)) return true;
+      if (BLANKS.lastIndex < m.index) { // F1
+        PRE_WORD.lastIndex = BLANKS.lastIndex;
+        const w = PRE_WORD.exec(text)[1];
+        if (/[$\x60]/.test(w) || PRE_DENY.test(w.replace(/['"\\]/g, ''))) return true;
+      }
+      if (pathAt >= 0 && pathAt < m.index) return true; // F1
     }
     seen = m.index + 1;
     const depth = bash.open.length;
@@ -586,10 +621,22 @@ function messageFed(text) {
       // the ) at closeAt ends the substitution the command is in: its output goes to whatever reads it
       const at = bash.openAt[lv - 1];
       if (text[at] !== '$') return true; // a ( ) group, <( ) or >( ): its output goes on
-      const before = text.slice(Math.max(0, at - 200), at);
-      if (OUTPUT_KEPT[2].test(before)) break; // an argument of another message command, which is read for itself
-      const assigned = OUTPUT_KEPT[0].test(before);
-      if (!assigned && !OUTPUT_KEPT[1].test(before)) return true; // eval, sh -c, source, a command word: it runs
+      const enc = lv >= 2 ? bash.open[lv - 2] : null; // F4
+      if ((enc === '"' || enc === 'g') && bash.openAt[lv - 2] !== at - 1) return true; // F4
+      const from0 = Math.max(0, at - 200);
+      const before = text.slice(from0, at);
+      const atStatement = (re) => { // F4: the word the window names starts a statement
+        const w = re.exec(before);
+        if (!w) return false;
+        let p = from0 + w.index;
+        while (p < at && /[\s;&|(]/.test(text[p])) p++;
+        let k = p;
+        while (k > 0 && !bash.starts[k] && /[ \t]/.test(text[k - 1])) k--;
+        return bash.starts[k] === 1;
+      };
+      if (atStatement(OUTPUT_KEPT[2])) break; // an argument of another message command, which is read for itself
+      const assigned = atStatement(OUTPUT_KEPT[0]);
+      if (!assigned && !atStatement(OUTPUT_KEPT[1])) return true; // eval, sh -c, source, a command word: it runs
       lv--;
       let next = closeAt + 1;
       if (lv && (bash.open[lv - 1] === '"' || bash.open[lv - 1] === 'g')) { // "$( )": the quote ends right after
@@ -8333,7 +8380,10 @@ function revealedByLine(text, shell) {
   return text.split('\n').map((line) => (/["'`\\]|\$[({]/.test(line) ? revealed(line, shell) : line)).join('\n');
 }
 
-export function evaluate(req) {
+export function evaluate(req) { // F5: the verdict lasts one evaluate
+  try { return evaluateOne(req); } finally { fedWhole = false; stripLast = null; }
+}
+function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
   try {
     const { tool, command, role = null, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false, shell, cwd, searched } = req ?? {};
@@ -8347,6 +8397,7 @@ export function evaluate(req) {
     }
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
+      stripLast = null; fedWhole = false; fedWhole = fedOf(command); // F5
       // #4849: the shell rules a typed command gets (danger, protected push, role rules, an unplaceable redirect). A command
       // fed to a shell on its stdin (printf '...' | bash, bash <<< '...') is judged by all of them as the text it hands over,
       // as if typed; a payload the guard cannot read refuses. Each payload goes through this again, a few levels down and a
