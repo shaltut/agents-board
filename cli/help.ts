@@ -116,7 +116,7 @@ Inspect the latest report with cb show <id> --json (or cb next / cb resume for t
       does: 'Change status: backlog next in_progress blocked review done cancelled. review = needs Ahmed\'s eyes. To finish, prefer cb done (summary + links).',
       eg: 'cb move 42 review "PR #2808 ready, tests green"' },
     done: { use: 'cb done <id> "<summary>" [--commit <sha>] [--pr <url>] [--branch <b>] [--link k=v]', topic: 'work',
-      does: 'Finish a task with a one-line summary and links. When code changed, always give --commit or --pr.',
+      does: 'Finish a task with a one-line summary and links. When code changed, always give --commit or --pr. A card whose pull request is not merged yet is not finished: it stays in review (cb move <id> review "<PR url>", then cb tell the lead the PR and its head sha) and gets cb done after the merge. Without pipeline stages cb pass and cb fail refuse and say the same.',
       eg: 'cb done 42 "Date parse fixed; 3 B64 pends clear" --commit ab12cd3 --pr https://github.com/org/repo/pull/2808' },
     block: { use: 'cb block <task> --by <task>', topic: 'work',
       does: 'Say a task waits on another task of your project. If that one is open, the task moves to Blocked; when it is done or cancelled, the task goes back to Next by itself and its holder is told.',

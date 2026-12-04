@@ -4261,6 +4261,7 @@ drop function if exists cb._squad_lacks cascade;
 drop function if exists cb._for_agents cascade;
 drop function if exists cb._for_skipped cascade;
 drop function if exists cb._review_words cascade;
+drop function if exists cb._builder_words cascade;
 drop function if exists cb._no_stage_next_words cascade;
 drop function if exists cb._agents_words cascade;
 drop function if exists cb._kept cascade;
@@ -4373,6 +4374,14 @@ create function cb._review_words(project text, a text) returns text language sql
     then format('%s has no pipeline stages, so the board hands out no review there: builders take unassigned Next cards, and the lead hands you pull requests (cb tell). '
                 || 'Put your GO or findings in cb log <card> "..." and in a PR comment, and tell the builder. Never cb done a card you reviewed', $1)
   end
+$$;
+
+-- #6176: what cb pass and cb fail tell any other role (a builder) in a project without stages. The old words, "finish it
+-- with cb done", read as "close the card now" and closed a card whose pull request was still open. A card with a PR
+-- stays in review until the PR merges; cb done comes after the merge, or at once for a card with no code.
+create function cb._builder_words(project text, tid bigint) returns text language sql immutable as $$
+  select format('pipeline is off for %s: a card with a pull request stays in review until the PR merges. Move it with cb move %s review "<PR url>", '
+                || 'then cb tell the lead the PR and its head sha. cb done %s only once the PR is merged, or now if the card has no code', $1, $2, $2)
 $$;
 
 -- #4972: in a project without stages, reviewer, qa and investigator seats never claim unassigned Next cards (builders
@@ -4678,7 +4687,7 @@ begin
   select * into t from cb.tasks x where x.id = tid for update;
   if not found then raise exception 'task #% not found', tid; end if;
   if not cb._pipeline(t.project) then
-    raise exception '%', coalesce(cb._review_words(t.project, a), format('pipeline is off for %s: finish it with cb done %s', t.project, tid));
+    raise exception '%', coalesce(cb._review_words(t.project, a), cb._builder_words(t.project, tid));
   end if;
   if t.stage is null then raise exception '#% is not in the pipeline', tid; end if;
   if t.stage = 'approval' then
@@ -4808,7 +4817,7 @@ begin
   select * into t from cb.tasks x where x.id = tid for update;
   if not found then raise exception 'task #% not found', tid; end if;
   if not cb._pipeline(t.project) then
-    raise exception '%', coalesce(cb._review_words(t.project, a), format('pipeline is off for %s: finish it with cb done %s', t.project, tid));
+    raise exception '%', coalesce(cb._review_words(t.project, a), cb._builder_words(t.project, tid));
   end if;
   if coalesce(trim(why), '') = '' then raise exception 'why is required: say in one line what is wrong'; end if;
   if s is not null and s not in ('design', 'build') then raise exception 'to is design (default: build)'; end if;
