@@ -412,6 +412,7 @@ drop function if exists cb.guest_text cascade;
 drop function if exists cb.task_claim cascade;
 drop function if exists cb.mine cascade;
 drop function if exists cb._seat_name cascade;
+drop function if exists cb._agent_word cascade;
 drop function if exists cb.iam cascade;
 drop function if exists cb.seat_model cascade;
 drop function if exists cb.relay_exit cascade;
@@ -1883,6 +1884,12 @@ create function cb._seat_name(m text, pane text) returns text language sql stabl
   select case when cb.ahmed_like($2 || '@' || $1) then 'session-' || left(md5($2 || '@' || $1), 8) else $2 || '@' || $1 end
 $$;
 
+-- #6247: is this text the name of an agent (claude, codex, ...)? Hand-started Codex seats typed --model codex: the agent,
+-- not a model. cb.iam refuses it; the digest and the squad drift read do not judge a row that already holds one.
+create function cb._agent_word(m text) returns boolean language sql immutable as $$
+  select lower(trim(m)) in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi')
+$$;
+
 -- Bind a session (machine + herdr pane) to an actor. Machine names compare case-insensitively.
 create function cb.iam(machine text, pane text, actor text, project text default null, role text default null, area text default null, model text default null, repo text default null, agent text default null) returns text language plpgsql as $$
 #variable_conflict use_variable
@@ -1893,6 +1900,9 @@ declare p text := cb.read_project(project);  -- unknown project raises; null kee
         ag text := nullif(trim(agent), '');  -- the CLI the session runs (#4002); null: claude, or what it said before
         pp text; held record; eff text;
 begin
+  if cb._agent_word(mo) then
+    raise exception '--model takes a model id, and % is an agent: give the model (cb iam % ... --model <model id>) and the agent with --agent %', lower(trim(mo)), actor, lower(trim(mo));
+  end if;
   if ag is not null and ag not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
     raise exception 'agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', ag;
   end if;
@@ -5362,7 +5372,7 @@ begin
              where s2.project = p and s2.role is not null and s2.model is not null and s2.last_seen > now() - interval '10 minutes'
              order by s2.actor, s2.last_seen desc) s
       cross join lateral (select cb._expected_model(p, s.actor, s.role, s.area, s.repo, s.agent) as want) w
-     where w.want is not null and s.model not ilike '%' || w.want || '%'
+     where w.want is not null and s.model not ilike '%' || w.want || '%' and not cb._agent_word(s.model) -- #6247: an agent name is no model
     union all
     -- 11: cards no session can ever take, named instead of left silent
     select 11, bool_or(n.p0), min(n.id), 'nobody can take: ' || string_agg(n.what, ', ' order by n.id)
@@ -6461,7 +6471,7 @@ begin
         'effort', s.effort, 'want_effort', w.want->>'effort',  -- #4766
         -- a seat bound without --model is not judged on its model, one that said no effort not on its effort
         'same', case when w.want is null then null
-                     else s.agent = w.want->>'agent' and (s.model is null or s.model = w.want->>'model')
+                     else s.agent = w.want->>'agent' and (s.model is null or s.model = w.want->>'model' or cb._agent_word(s.model))
                           and (s.effort is null or s.effort = coalesce(w.want->>'effort', 'default')) end,
         'holds', (select count(*) from cb.tasks t where t.assignee = s.actor and t.status not in ('done', 'cancelled')),
         'last_seen', s.last_seen) order by s.role nulls last, s.actor)
