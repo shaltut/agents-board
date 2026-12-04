@@ -60,3 +60,16 @@ test('a slot that comes later reuses the cache: no second clone from origin', { 
     assert.equal(fromOrigin(), before, 'cloned from the cache, not from origin');
   } finally { delete process.env.GIT_TRACE; }
 });
+
+test('a cache a dead clone left half-made (no note of its origin) is removed and made again, never cloned from', { timeout: 120_000 }, async () => {
+  const cache = join(HOME, 'state', 'demo.cache');
+  rmSync(cache, { recursive: true, force: true });
+  mkdirSync(cache, { recursive: true });
+  writeFileSync(join(cache, 'HEAD'), 'ref: refs/heads/main\n'); // what git writes first; no objects, no cb-origin
+  writeFileSync(join(cache, 'junk'), 'half');
+  const base = join(TMP, 'r3');
+  const r = await one(cfg(base), 910020, 1);
+  assert.equal(r?.state, 'passed', r?.summary);
+  assert.ok(existsSync(join(cache, 'cb-origin')), 'made again, and noted');
+  assert.ok(!existsSync(join(cache, 'junk')), 'the half-made one is gone');
+});
