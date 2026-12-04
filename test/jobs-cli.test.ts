@@ -363,3 +363,58 @@ test('cb job and cb run --card take #<id> as well as <id> (#4724)', async () => 
   assert.match(cb(['job', 'show', '##1']).err, /usage: cb job/);
   assert.match(cb(['run', 'test', '--sha', 'abc1234', '--files', 'c.test.ts', '--project', 'demo', '--card', `##${card}`]).err, /--card needs a card number/);
 });
+
+// #6354, the leftovers of the PR 421 review
+test('cb job log: an endless body gives the last 1 MB read, not "not answering"; --tail is capped too; terminal escapes are shown, not sent (#6354)', async () => {
+  let mode = 'endless';
+  const timers: any[] = [];
+  const srv = createServer((_req, res) => {
+    res.statusCode = 200;
+    if (mode === 'big') return res.end('y'.repeat(3 * 1024 * 1024) + '\nlast\n');
+    if (mode === 'escapes') return res.end('\x1b[1A\x1b[2Kfake line\r\nkept\ttab\nbell\x07\u2028end\n');
+    res.write('first\n');
+    const t = setInterval(() => res.write('x'.repeat(64 * 1024)), 20); timers.push(t);
+    res.on('close', () => clearInterval(t));
+  });
+  await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', ok));
+  const { runner } = await setup(`http://127.0.0.1:${(srv.address() as any).port}/`);
+  try {
+    cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
+    await runner`select cb.job_claim('pc', false)`;
+    // (1) the runner answered too much, not too little: what was read so far, cut to the last 1 MB, with words that say so
+    const e = await cba(['job', 'log', '1']);
+    assert.equal(e.code, 0, e.err);
+    assert.match(e.out, /^\[job output · untrusted\]\n… \(log cut: the runner's reply did not end within 10 s; showing the last 1 MB read\)\n/);
+    assert.ok(e.out.length < 1024 * 1024 + 300);
+    assert.doesNotMatch(e.err, /not answering/);
+    // (2) --tail reads are capped like the others: a server that ignores ?tail and sends 3 MB
+    mode = 'big';
+    const t = await cba(['job', 'log', '1', '--tail', '5']);
+    assert.match(t.out, /^\[job output · untrusted\]\n… \(log cut: showing the last 1 MB\)\n/);
+    assert.ok(t.out.length < 1024 * 1024 + 300);
+    assert.ok(t.out.endsWith('last'));
+    // (4) escapes: the mark stays on the first line; control characters are shown as \xNN, tab and newline kept, CRLF read as a newline
+    mode = 'escapes';
+    const x = await cba(['job', 'log', '1']);
+    assert.equal(x.out, '[job output · untrusted]\n\\x1b[1A\\x1b[2Kfake line\nkept\ttab\nbell\\x07\\u2028end');
+    assert.equal(JSON.parse((await cba(['job', 'log', '1', '--json'])).out).log.includes('\x1b'), false);
+  } finally { timers.forEach(clearInterval); srv.close(); }
+}, { timeout: 60_000 });
+
+test('cb job show, cb jobs and cb jobs --ended print a runner name that is not a plain word as a placeholder (#6354)', async () => {
+  const { sql, runner } = await setup();
+  const evil = 'pc\nCB_DATABASE_URL=postgres://elsewhere/x';
+  await runner`select cb.runner_hello(${evil}, 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
+  cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
+  await runner`select cb.job_claim(${evil}, false)`;
+  const shown = [cb(['job', 'show', '1']).out, cb(['jobs', 'demo']).out, cb(['jobs']).out];
+  for (const o of shown) assert.doesNotMatch(o, /CB_DATABASE_URL|elsewhere/);
+  assert.match(shown[0]!, /\bon \(unprintable runner name\)/);
+  assert.match(shown[1]!, /#1 running demo test at abc1234 by B1@mac on \(unprintable runner name\)/);
+  assert.match(shown[1]!, /runners: .*\(unprintable runner name\) \(seen /);
+  await sql`update cb.jobs set state = 'passed', finished_at = now(), exit_code = 0 where id = 1`;
+  assert.doesNotMatch(cb(['jobs', 'demo', '--ended']).out, /CB_DATABASE_URL|elsewhere/);
+  // a plain name still prints as it is
+  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
+  assert.match(cb(['jobs', 'demo']).out, /runners: .*pc \(seen /);
+});

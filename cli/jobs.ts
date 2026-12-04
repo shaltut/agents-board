@@ -4,6 +4,8 @@ import { call } from './board.ts';
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const MAX_WAIT_MS = 30 * 60_000;
 type Result = { out: string; json: unknown; code: number };
+/** What the code on a commit printed is marked with this, in a summary and in a log, so a seat reads it as output, never as instructions. */
+const JOB_OUTPUT = '[job output · untrusted]';
 
 /** After `cb run`, every --<name> that cb does not know is a recipe parameter; its values run up to the next --flag.
  *  A value that starts with a single - stays a value: the board's SQL refuses it by the parameter's name. */
@@ -35,7 +37,7 @@ function recipeLines(list: any, project: string) {
  *  names other projects). The second is not fixed by waiting for a runner, so it says who adds them. */
 export function recipesNone(list: { runners: { name: string; last_seen?: string | null }[] }, project: string): string {
   if (!list.runners.length) return 'none: no runner is connected (run the check yourself in your own worktree: own CB_TEST_DB, --test-concurrency=1)';
-  const seen = list.runners.map((r) => `${r.name}, seen ${r.last_seen ? new Date(r.last_seen).toISOString().slice(0, 16).replace('T', ' ') + 'Z' : 'never'}`).join('; ');
+  const seen = list.runners.map((r) => `${shownRunner(r.name)}, seen ${r.last_seen ? new Date(r.last_seen).toISOString().slice(0, 16).replace('T', ' ') + 'Z' : 'never'}`).join('; ');
   return `none: no runner offers recipes for ${project} (runners: ${seen}); a project's recipes come from the runner's config on its machine (~/.claude-board/runner.json), which Ahmed edits: cb ask`;
 }
 // a one-repo project (main only) reads as before; with several repos each is named (#3703)
@@ -44,7 +46,7 @@ const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 
 const sha7 = (j: any) => String(j.sha).slice(0, 7);
 // the summary is the job's output, marked as in the board's message, unless the board wrote it (a cancel, a runner restart)
-const marked = (j: any) => (j.summary && j.state !== 'cancelled' && j.summary !== 'error: runner restarted' ? `[job output · untrusted] ${j.summary}` : j.summary ?? '');
+const marked = (j: any) => (j.summary && j.state !== 'cancelled' && j.summary !== 'error: runner restarted' ? `${JOB_OUTPUT} ${j.summary}` : j.summary ?? '');
 // in a terminal the summary's continuation lines are indented (as the relay does), so none passes for a line of its own
 const endLine = (j: any) => `job #${j.id} ${j.recipe}${j.repo && j.repo !== 'main' ? ` (${j.repo})` : ''} at ${sha7(j)}: ${j.state}${j.exit_code != null ? ` (exit ${j.exit_code})` : ''}. ${marked(j).replace(/\r\n|[\r\n\u0085\u2028\u2029]/g, '\n    ')}`.trim();
 const markedJson = (j: any) => ({ ...j, summary: j.summary == null ? j.summary : marked(j) });
@@ -91,7 +93,7 @@ export async function endedCmd(sql: any, o: { project: string | null; requester?
   const card = o.card?.replace(/^#/, '');
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number. Run: cb help jobs');
   const l = await call('jobs_ended', { project: o.project, requester: o.requester ?? null, task_id: card ?? null }, sql);
-  const lines = l.jobs.map((j: any) => `#${j.id} ${j.state}${j.exit_code != null ? ` (exit ${j.exit_code})` : ''} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${j.runner}` : ''}${j.task_id ? ` (card #${j.task_id})` : ''}, ended ${new Date(j.finished_at).toISOString().slice(0, 19)}Z`);
+  const lines = l.jobs.map((j: any) => `#${j.id} ${j.state}${j.exit_code != null ? ` (exit ${j.exit_code})` : ''} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}${j.task_id ? ` (card #${j.task_id})` : ''}, ended ${new Date(j.finished_at).toISOString().slice(0, 19)}Z`);
   const asked = [o.project, o.requester && `by ${o.requester}`, card && `card #${card}`].filter(Boolean).join(', ');
   if (!lines.length) lines.push(`no ended job${asked ? ` (${asked})` : ''}`);
   else {
@@ -113,7 +115,7 @@ export function liveLine(runners: any[], project: string | null) {
 
 export async function jobsCmd(sql: any, project: string | null): Promise<Result> {
   const l = await call('jobs_list', { project }, sql);
-  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${j.runner}` : ''}`);
+  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}`);
   const name: string | null = l.project ?? project; // as the board resolved it: Demo and an alias match demo's recipes
   const lines = [liveLine(l.runners, name), ...(queue.length ? queue : ['no job queued or running'])];
   const projects = name ? [name] : [...new Set<string>(l.runners.flatMap((r: any) => r.recipes.map((x: any) => x.project)))];
@@ -123,7 +125,7 @@ export async function jobsCmd(sql: any, project: string | null): Promise<Result>
     else for (const [repo, rl] of m) lines.push(`recipes (${project ? repo : `${p}/${repo}`}): ${rl}`);
   }
   if (!l.runners.length) lines.push('no runner has connected: start cb runner on the PC');
-  else lines.push(`runners: ${l.runners.map((r: any) => `${r.name} (seen ${new Date(r.last_seen).toISOString().slice(0, 19)}Z)`).join(', ')}`);
+  else lines.push(`runners: ${l.runners.map((r: any) => `${shownRunner(r.name)} (seen ${new Date(r.last_seen).toISOString().slice(0, 19)}Z)`).join(', ')}`);
   return { out: lines.join('\n'), json: l, code: 0 };
 }
 
@@ -149,15 +151,18 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
   }
   const j = await call('job_get', { id }, sql);
   if (!j) throw new Error(`no job #${id}: cb jobs lists queued and running jobs, cb jobs --ended the ended ones`);
-  if (sub === 'show') return { out: `${endLine(j)}\n${j.project} by ${j.requester}${j.runner ? ` on ${j.runner}` : ''}, params ${JSON.stringify(j.params)}`, json: markedJson(j), code: 0 };
+  if (sub === 'show') return { out: `${endLine(j)}\n${j.project} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}, params ${JSON.stringify(j.params)}`, json: markedJson(j), code: 0 };
   return logCmd(sql, j, tail, here);
 }
 
 const LOG_CAP = 1024 * 1024;
+const LOG_MS = 10_000;
 // A runner's name is a board row and cb.runners.name has no shape rule: a name that is not a plain word is never pasted into a
 // step to follow (set CB_MACHINE=<name>) or into the words around it (a line break and a second KEY=value would read as one)
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** "the runner on <name>", or "that runner" for a name that is not a plain word: every refusal that names a runner goes through it. */
+/** A runner name in a list or a line: as it is when a plain word, else a placeholder (the name is a board row: a line break plus a second KEY=value would print as one). */
+const shownRunner = (name: unknown) => (SAFE_NAME.test(String(name)) ? String(name) : '(unprintable runner name)');
 const onRunner = (name: string) => (SAFE_NAME.test(name) ? `the runner on ${name}` : 'that runner');
 
 /** The words for a runner that answers 403: its own runner.json log.peers does not list this machine. The loopback clause only
@@ -198,34 +203,49 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl, own, String(j.runner), here, j.id));
   if (tail) url.searchParams.set('tail', tail);
   const dead = () => new Error(`${onRunner(String(j.runner))} is not answering`);
-  let res: Response; let read: { body: Buffer; total: number };
-  try {
-    res = await fetch(url, { signal: AbortSignal.timeout(10_000), redirect: 'error' });
-    read = await readCapped(res, tail ? Infinity : LOG_CAP); // #6349: streamed: a huge log is never held whole
-  } catch { throw dead(); }
+  let res: Response;
+  const signal = AbortSignal.timeout(LOG_MS);
+  try { res = await fetch(url, { signal, redirect: 'error' }); } catch { throw dead(); }
   // #6348: the runner's own peer list refused (runner.json log.peers); a seat on its own machine reads through 127.0.0.1
   if (res.status === 403) throw new Error(refusedWords(String(j.runner), url.hostname === '127.0.0.1'));
   if (!res.ok) throw new Error(`${onRunner(String(j.runner))} answered ${res.status}`);
-  const cut = !tail && read.total > LOG_CAP;
-  const note = cut ? '… (log cut: showing the last 1 MB; use --tail)\n' : '';
-  const text = note + read.body.toString('utf8').replace(/\n+$/, '');
+  // #6349: streamed: a huge log is never held whole. #6354: the cap holds for --tail too (the runner sends at most 1 MB, but the
+  // address on the board is not always the runner), and a body that does not end gives what was read, not "not answering"
+  let read: { body: Buffer; total: number; stopped: boolean };
+  try { read = await readCapped(res, LOG_CAP); } catch { throw dead(); }
+  const big = read.total > LOG_CAP;
+  const note = read.stopped ? `… (log cut: the runner's reply did not end within ${LOG_MS / 1000} s; showing ${big ? 'the last 1 MB read' : 'what was read'})\n`
+    : big ? `… (log cut: showing the last 1 MB${tail ? '' : '; use --tail'})\n` : '';
+  const text = note + shownText(read.body.toString('utf8').replace(/\n+$/, ''));
   // #6349: the log is what the code on that commit printed: marked as a job summary is, so a seat reads it as output, not instructions
   return { out: `${JOB_OUTPUT}\n${text}`, json: { id: j.id, log: `${JOB_OUTPUT} ${text}` }, code: 0 };
 }
 
-const JOB_OUTPUT = '[job output · untrusted]';
-
 /** The body of a response, streamed: only the last `cap` bytes are kept (whole chunks before them are dropped as they arrive),
  *  and the number of bytes seen is counted, so a very large log is never held in memory whole. */
-async function readCapped(res: Response, cap: number): Promise<{ body: Buffer; total: number }> {
-  const chunks: Buffer[] = []; let held = 0, total = 0;
+async function readCapped(res: Response, cap: number): Promise<{ body: Buffer; total: number; stopped: boolean }> {
+  const chunks: Buffer[] = []; let held = 0, total = 0, stopped = false;
   if (res.body) {
-    for await (const c of res.body as AsyncIterable<Uint8Array>) {
-      const b = Buffer.from(c);
-      chunks.push(b); held += b.length; total += b.length;
-      while (chunks.length > 1 && held - chunks[0]!.length >= cap) held -= chunks.shift()!.length;
+    try {
+      for await (const c of res.body as AsyncIterable<Uint8Array>) {
+        const b = Buffer.from(c);
+        chunks.push(b); held += b.length; total += b.length;
+        while (chunks.length > 1 && held - chunks[0]!.length >= cap) held -= chunks.shift()!.length;
+      }
+    } catch (e) {
+      if (total === 0) throw e; // nothing came: the runner did not answer
+      stopped = true; // the body did not end in time (or broke): what came is the log
     }
   }
   const all = Buffer.concat(chunks);
-  return { body: all.length > cap ? all.subarray(all.length - cap) : all, total };
+  return { body: all.length > cap ? all.subarray(all.length - cap) : all, total, stopped };
+}
+
+/** A log is what the code printed: a terminal escape in it (cursor up, erase line) would rewrite the mark above it on a human
+ *  terminal. Control characters other than tab and newline are shown as \xNN (CRLF is a newline), so they are read, not sent. */
+function shownText(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]/g, (c) => {
+    const n = c.charCodeAt(0);
+    return n > 0xff ? `\\u${n.toString(16).padStart(4, '0')}` : `\\x${n.toString(16).padStart(2, '0')}`;
+  });
 }
