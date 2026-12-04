@@ -25,6 +25,11 @@ const GIT_MS = 600_000, FINALLY_MS = 300_000, DOCKER_MS = 60_000, TAIL = 1_048_5
 // moment: the clones starved one another, every job ended "could not fetch from origin", and each freed slot started another.
 // In memory: a runner is one process, and its slots are this process's callers.
 const cacheLocks = new Map<string, Promise<unknown>>();
+// #6210: the one-time clone of a big repo may take longer than any other git call (GIT_MS), and a slot that finds it has just
+// failed is told so at once: each slot trying the same cold clone again under the lock made slot k wait ~k x GIT_MS for the
+// same failure. A stop (a cancel, a drain's second signal) is not a failure of origin and is never held against the next slot.
+const CACHE_CLONE_MS = 3_600_000, CACHE_RETRY_MS = 180_000;
+const cacheFailed = new Map<string, { at: number; git: string; ran: Ran }>(); // by origin too: a runner.json fixed after a failure is tried at once
 async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const mine = (cacheLocks.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
   cacheLocks.set(key, mine);
@@ -308,7 +313,9 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 }
 
 /** Runs one claimed job. Returns its result, or null when it was cancelled (the board already holds its end). */
-export async function runJob(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn }): Promise<Result | null> {
+// cacheCloneMs / cacheRetryMs: the limits below, for a test to shorten
+type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number };
+export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
   const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: new Set() };
   try {
@@ -328,7 +335,7 @@ export async function runJob(j: JobRow, o: { cfg: RunnerConfig; home: string; sl
   }
 }
 
-async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn }, io: Io, log: string): Promise<Draft> {
+async function steps(j: JobRow, o: RunOpts, io: Io, log: string): Promise<Draft> {
   const { cfg, home, slot, stop } = o;
   // 1. trust nothing in the row: sha shape, project, repo and recipe from this PC's own config, params a map of string
   // lists. A row without a repo (a board before #3703) is main.
@@ -393,9 +400,19 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
     const notedUrl = () => { try { return readFileSync(noted, 'utf8').trim(); } catch { return ''; } };
     let have = existsSync(join(cache, 'HEAD')) && notedUrl() === p.git;
     if (!have) {
+      const failed = cacheFailed.get(cache), retryMs = o.cacheRetryMs ?? CACHE_RETRY_MS;
+      if (failed && failed.git === p.git && Date.now() - failed.at < retryMs) {
+        writeSync(io.fd, `runner: the cache clone failed ${Math.round((Date.now() - failed.at) / 1000)} s ago: not tried again for ${Math.round(retryMs / 1000)} s\n`);
+        return failed.ran;
+      }
       rmSync(cache, { recursive: true, force: true });
-      const m = await run([...G, ...cloneFlags, '--bare', p.git, cache], { cwd: p.base, env: genv, io, ms: GIT_MS, stop, show: 'git clone --bare --no-local --no-tags <origin> <cache>' });
-      if (stop.aborted || m.code !== 0) { rmSync(cache, { recursive: true, force: true }); return m; }
+      const m = await run([...G, ...cloneFlags, '--bare', p.git, cache], { cwd: p.base, env: genv, io, ms: o.cacheCloneMs ?? CACHE_CLONE_MS, stop, show: 'git clone --bare --no-local --no-tags <origin> <cache>' });
+      if (stop.aborted || m.timedOut || m.code !== 0) { // timed out counts though git raced the kill to a clean exit: the cache is cut off
+        rmSync(cache, { recursive: true, force: true });
+        if (!stop.aborted) cacheFailed.set(cache, { at: Date.now(), git: p.git, ran: m });
+        return m;
+      }
+      cacheFailed.delete(cache);
       writeFileSync(noted, `${p.git}\n`);
       have = true;
     } else {
@@ -428,7 +445,7 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
       // --no-tags: branches only, never a tag-only commit
       const c = await cloneSlot();
       if (stop.aborted) return null;
-      if (c.code !== 0) {
+      if (c.timedOut || c.code !== 0) {
         rmSync(dir, { recursive: true, force: true });
         return err('error: could not fetch from origin');
       }

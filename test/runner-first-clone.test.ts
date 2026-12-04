@@ -73,3 +73,82 @@ test('a cache a dead clone left half-made (no note of its origin) is removed and
   assert.ok(existsSync(join(cache, 'cb-origin')), 'made again, and noted');
   assert.ok(!existsSync(join(cache, 'junk')), 'the half-made one is gone');
 });
+
+// #6210 (the #6186 follow-up) and the PR 409 review: the cache clone's own limit, no retry of a failed one for a while, and the
+// removals and fallbacks pinned.
+const cacheOf = () => join(HOME, 'state', 'demo.cache');
+const jobLog = (id: number) => readFileSync(join(HOME, 'logs', id + '.log'), 'utf8');
+const withOpts = (c: ReturnType<typeof cfg>, id: number, slot: number, opts: object, stop = new AbortController().signal) =>
+  runJob({ id, project: 'demo', recipe: 'ok', sha: SHA, params: {} }, { cfg: c, home: HOME, slot, stop, ...opts } as any);
+
+test('a cache clone that runs past its limit is killed and removed, and a slot that comes next is told so at once, not after a clone of its own', { timeout: 180_000 }, async () => {
+  process.env.GIT_TRACE = TRACE;
+  try {
+    rmSync(cacheOf(), { recursive: true, force: true });
+    const base = join(TMP, 'r4');
+    const c = cfg(base);
+    const first = await withOpts(c, 910030, 1, { cacheCloneMs: 1 }); // git cannot finish in a millisecond
+    assert.equal(first?.state, 'error');
+    assert.match(first!.summary, /could not fetch from origin/, jobLog(910030));
+    assert.ok(!existsSync(cacheOf()), 'the timed-out cache is removed');
+    const tried = fromOrigin();
+    const t = Date.now();
+    const second = await withOpts(c, 910031, 2, {}); // default limit, but the failure is minutes old at most
+    assert.equal(second?.state, 'error');
+    assert.match(second!.summary, /could not fetch from origin/);
+    assert.equal(fromOrigin(), tried, 'no second clone of origin:\n' + clones().join('\n'));
+    assert.match(jobLog(910031), /cache clone failed .* not tried again for/, 'the log says why');
+    assert.ok(Date.now() - t < 20_000, 'and it did not wait for a clone');
+    // once the wait is over the next slot tries again, and a good clone clears the failure
+    const third = await withOpts(c, 910032, 3, { cacheRetryMs: 0 });
+    assert.equal(third?.state, 'passed', third?.summary);
+    assert.ok(existsSync(join(cacheOf(), 'cb-origin')));
+    const fourth = await withOpts(c, 910033, 4, {});
+    assert.equal(fourth?.state, 'passed', fourth?.summary);
+  } finally { delete process.env.GIT_TRACE; }
+});
+
+test('a cache clone cut short by a stop is removed and is not held against the next slot', { timeout: 120_000 }, async () => {
+  rmSync(cacheOf(), { recursive: true, force: true });
+  const base = join(TMP, 'r5');
+  const c = cfg(base);
+  const ac = new AbortController();
+  const running = withOpts(c, 910040, 1, {}, ac.signal);
+  for (let i = 0; i < 400 && !existsSync(cacheOf()); i++) await new Promise((ok) => setTimeout(ok, 5)); // git has made the folder: the clone is running
+  ac.abort();
+  assert.equal(await running, null, 'a stopped job reports nothing');
+  assert.ok(!existsSync(join(cacheOf(), 'cb-origin')), 'no cache is kept from it');
+  const next = await withOpts(c, 910041, 2, {});
+  assert.equal(next?.state, 'passed', next?.summary); // no wait: a stop is not a failure of origin
+});
+
+test('a cache noted with another origin (runner.json moved it) is rebuilt from the new one', { timeout: 120_000 }, async () => {
+  const moved = join(TMP, 'moved.git');
+  execFileSync('git', ['clone', '-q', '--bare', ORIGIN, moved], { env });
+  rmSync(cacheOf(), { recursive: true, force: true });
+  const mk = (git: string) => loadConfig(JSON.stringify({ slots: 4, log: { host: '127.0.0.1', port: 1, peers: [] },
+    projects: { demo: { git, base: join(TMP, 'r6'), lockfile: 'lock.txt', install: node('-e', "console.log('installed')"), installTimeout: 60, recipes: { ok: { steps: [node('ok.mjs')], timeout: 60 } } } } }));
+  const a = await one(mk(ORIGIN), 910050, 1);
+  assert.equal(a?.state, 'passed', a?.summary);
+  assert.equal(readFileSync(join(cacheOf(), 'cb-origin'), 'utf8').trim(), ORIGIN);
+  const b = await one(mk(moved), 910051, 2); // a new slot, runner.json now names the moved origin
+  assert.equal(b?.state, 'passed', b?.summary);
+  assert.equal(readFileSync(join(cacheOf(), 'cb-origin'), 'utf8').trim(), moved, 'the cache was made again from the new origin');
+});
+
+test('a cache that cannot be cloned from is dropped and the slot clones from origin, as before the cache', { timeout: 120_000 }, async () => {
+  process.env.GIT_TRACE = TRACE;
+  try {
+    const base = join(TMP, 'r7');
+    const c = cfg(base);
+    const a = await one(c, 910060, 1);
+    assert.equal(a?.state, 'passed', a?.summary);
+    rmSync(join(cacheOf(), 'objects'), { recursive: true, force: true }); // HEAD and the note stay: it looks whole, and is not
+    const before = fromOrigin();
+    const b = await one(c, 910061, 2);
+    assert.equal(b?.state, 'passed', b?.summary);
+    assert.ok(fromOrigin() > before, 'the slot cloned from origin:\n' + clones().join('\n'));
+    assert.ok(!existsSync(cacheOf()), 'and the broken cache is gone');
+    assert.ok(existsSync(join(base, 'demo-2', '.git')));
+  } finally { delete process.env.GIT_TRACE; }
+});
