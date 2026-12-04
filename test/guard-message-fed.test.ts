@@ -93,3 +93,16 @@ test('#6276: a head in a crossed segment, or inside a group, is still judged for
   ];
   for (const c of rows) assert.equal(ask(c).allow, false, c);
 });
+
+// #5941 review (lead): the narrowed reading leaves the heredoc body out, but an inner substitution in ANOTHER argument is still
+// read: a quoted-heredoc cat substitution holding plain prose as the first -m, and a nested substitution as the second.
+test('#6276: a second -m with a nested substitution beside a prose heredoc -m is still read', () => {
+  const nested = `$(echo "$(${RUN})")`;
+  const rows = [
+    `git commit -m "$(cat <<'EOF'\nplain prose\nEOF\n)" -m "${nested}"`,
+    `git commit -m "$(cat <<'EOF'\nplain prose\nEOF\n)" -m "${nested}" | tail -1`,
+  ];
+  for (const c of rows) assert.equal(ask(c).allow, false, c);
+  // the same commit with the prose alone is text
+  assert.equal(ask(`git commit -m "$(cat <<'EOF'\nplain prose\nEOF\n)" -m "second paragraph"`).allow, true);
+});
