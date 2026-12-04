@@ -157,11 +157,13 @@ const LOG_CAP = 1024 * 1024;
 // A runner's name is a board row and cb.runners.name has no shape rule: a name that is not a plain word is never pasted into a
 // step to follow (set CB_MACHINE=<name>) or into the words around it (a line break and a second KEY=value would read as one)
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** "the runner on <name>", or "that runner" for a name that is not a plain word: every refusal that names a runner goes through it. */
+const onRunner = (name: string) => (SAFE_NAME.test(name) ? `the runner on ${name}` : 'that runner');
 
 /** The words for a runner that answers 403: its own runner.json log.peers does not list this machine. The loopback clause only
  *  for a loopback address (a seat on the runner's own machine reads through 127.0.0.1); otherwise this machine's Tailscale address. */
 export function refusedWords(runner: string, loopback: boolean): string {
-  const on = SAFE_NAME.test(runner) ? `the runner on ${runner}` : 'that runner';
+  const on = onRunner(runner);
   return `${on} refused this machine (403): its runner.json log.peers does not list ${loopback ? "127.0.0.1, which a seat on the runner's own machine reads through" : "this machine's Tailscale address"}`;
 }
 const NOT_TAILSCALE = "the runner's log address on the board is not a Tailscale address: not fetching (it must be http://<tailscale ip>:<port>/, or http://127.0.0.1:<port>/ for a runner on this machine)";
@@ -191,11 +193,11 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   if (!j.runner) throw new Error(`job #${j.id} has not started: no log yet`);
   if (tail !== undefined && !/^\d+$/.test(tail)) throw new Error('--tail takes a number of lines');
   const logUrl = await call('job_log_url', { runner: j.runner }, sql);
-  if (!logUrl) throw new Error(`the runner on ${j.runner} has no log address`);
+  if (!logUrl) throw new Error(`${onRunner(String(j.runner))} has no log address`);
   const own = here !== '' && here.toLowerCase() === String(j.runner).toLowerCase();
   const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl, own, String(j.runner), here, j.id));
   if (tail) url.searchParams.set('tail', tail);
-  const dead = () => new Error(`the runner on ${j.runner} is not answering`);
+  const dead = () => new Error(`${onRunner(String(j.runner))} is not answering`);
   let res: Response; let read: { body: Buffer; total: number };
   try {
     res = await fetch(url, { signal: AbortSignal.timeout(10_000), redirect: 'error' });
@@ -203,7 +205,7 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   } catch { throw dead(); }
   // #6348: the runner's own peer list refused (runner.json log.peers); a seat on its own machine reads through 127.0.0.1
   if (res.status === 403) throw new Error(refusedWords(String(j.runner), url.hostname === '127.0.0.1'));
-  if (!res.ok) throw new Error(`the runner on ${j.runner} answered ${res.status}`);
+  if (!res.ok) throw new Error(`${onRunner(String(j.runner))} answered ${res.status}`);
   const cut = !tail && read.total > LOG_CAP;
   const note = cut ? '… (log cut: showing the last 1 MB; use --tail)\n' : '';
   const text = note + read.body.toString('utf8').replace(/\n+$/, '');

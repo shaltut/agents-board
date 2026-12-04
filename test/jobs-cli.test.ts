@@ -149,7 +149,7 @@ test('cb job log fetches only plain http://<tailscale ip>/ addresses', async () 
   for (const odd of ['a'.repeat(65), 'my runner', '-pc', 'pc;x', 'pc\nx=1']) assert.ok(!refusedWords(odd, true).includes(odd), odd);
 });
 
-// #6326: a runner that is not on the tailnet (dev-vps) serves its log on 127.0.0.1. A seat on that same machine may read it; the
+// #6326: a runner that serves its log on 127.0.0.1 (dev-vps did, before it joined the tailnet). A seat on that same machine may read it; the
 // board row is writable by anyone with a database connection, so a loopback address on any OTHER runner's row is still refused
 test('cb job log reads a loopback log address only for a job that ran on this machine\'s own runner (#6326)', async () => {
   const srv = createServer((_req, res) => res.end('1 failed\nAssertionError: expected 1 to equal 2\n'));
@@ -247,7 +247,7 @@ test('cb job log reads from the runner, 403 and a dead runner say why', async ()
   let status = 200; let seen = '';
   const srv = createServer((req, res) => { seen = req.url ?? ''; res.statusCode = status; res.end(status === 200 ? 'line one\nline two\n' : 'no'); });
   await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', ok));
-  const { runner } = await setup(`http://127.0.0.1:${(srv.address() as any).port}/`);
+  const { sql, runner } = await setup(`http://127.0.0.1:${(srv.address() as any).port}/`);
   try {
     cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
     assert.match(cb(['job', 'log', '1']).err, /not started/);
@@ -264,6 +264,24 @@ test('cb job log reads from the runner, 403 and a dead runner say why', async ()
     assert.equal(refusedWords('pc', false), "the runner on pc refused this machine (403): its runner.json log.peers does not list this machine's Tailscale address");
     assert.equal(refusedWords('pc', true), "the runner on pc refused this machine (403): its runner.json log.peers does not list 127.0.0.1, which a seat on the runner's own machine reads through");
     assert.equal(refusedWords('p\nc=1', false), "that runner refused this machine (403): its runner.json log.peers does not list this machine's Tailscale address");
+    // #6349 (lead, PR 420 review): the other refusals name the runner as the 403 does: a name that is not a plain word is not printed
+    assert.match((await (async () => { status = 500; return cba(['job', 'log', '1']); })()).err, /the runner on pc answered 500/);
+    const evil = 'pc\nCB_DATABASE_URL=postgres://elsewhere/x';
+    const loop = `http://127.0.0.1:${(srv.address() as any).port}/`;
+    await runner`select cb.runner_hello(${evil}, ${loop}, ${runner.json(RECIPES as any)})`;
+    await sql`update cb.jobs set runner = ${evil} where id = 1`;
+    const named = (e: string) => assert.doesNotMatch(e, /CB_DATABASE_URL|elsewhere/);
+    const five = (await cba(['job', 'log', '1'])).err; // status is still 500
+    assert.match(five, /that runner answered 500/); named(five);
+    const ghost = 'gone\nCB_DATABASE_URL=postgres://elsewhere/x'; // a job row naming a runner that has no row: no log address
+    await sql`update cb.jobs set runner = ${ghost} where id = 1`;
+    const none = (await cba(['job', 'log', '1'])).err;
+    assert.match(none, /that runner has no log address/); named(none);
+    await sql`update cb.jobs set runner = ${evil} where id = 1`;
+    await runner`select cb.runner_hello(${evil}, 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
+    const dead = (await cba(['job', 'log', '1'])).err;
+    assert.match(dead, /that runner is not answering/); named(dead);
+    await sql`update cb.jobs set runner = 'pc' where id = 1`;
   } finally { srv.close(); }
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
   assert.match(cb(['job', 'log', '1']).err, /runner on pc is not answering/);
