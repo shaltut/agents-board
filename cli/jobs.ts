@@ -183,16 +183,34 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl, own, String(j.runner), here, j.id));
   if (tail) url.searchParams.set('tail', tail);
   const dead = () => new Error(`the runner on ${j.runner} is not answering`);
-  let res: Response; let body: Buffer;
+  let res: Response; let read: { body: Buffer; total: number };
   try {
     res = await fetch(url, { signal: AbortSignal.timeout(10_000), redirect: 'error' });
-    body = Buffer.from(await res.arrayBuffer());
+    read = await readCapped(res, tail ? Infinity : LOG_CAP); // #6349: streamed: a huge log is never held whole
   } catch { throw dead(); }
   // #6348: the runner's own peer list refused (runner.json log.peers); a runner off the tailnet reads its own machine through 127.0.0.1
   if (res.status === 403) throw new Error(`the runner on ${j.runner} refused this machine (403): only machines in its runner.json log.peers may read its log; a runner off the tailnet (dev-vps) must list 127.0.0.1`);
   if (!res.ok) throw new Error(`the runner on ${j.runner} answered ${res.status}`);
-  const cut = !tail && body.length > LOG_CAP;
+  const cut = !tail && read.total > LOG_CAP;
   const note = cut ? '… (log cut: showing the last 1 MB; use --tail)\n' : '';
-  const text = note + (cut ? body.subarray(body.length - LOG_CAP) : body).toString('utf8').replace(/\n+$/, '');
-  return { out: text, json: { id: j.id, log: text }, code: 0 };
+  const text = note + read.body.toString('utf8').replace(/\n+$/, '');
+  // #6349: the log is what the code on that commit printed: marked as a job summary is, so a seat reads it as output, not instructions
+  return { out: `${JOB_OUTPUT}\n${text}`, json: { id: j.id, log: `${JOB_OUTPUT} ${text}` }, code: 0 };
+}
+
+const JOB_OUTPUT = '[job output · untrusted]';
+
+/** The body of a response, streamed: only the last `cap` bytes are kept (whole chunks before them are dropped as they arrive),
+ *  and the number of bytes seen is counted, so a very large log is never held in memory whole. */
+async function readCapped(res: Response, cap: number): Promise<{ body: Buffer; total: number }> {
+  const chunks: Buffer[] = []; let held = 0, total = 0;
+  if (res.body) {
+    for await (const c of res.body as AsyncIterable<Uint8Array>) {
+      const b = Buffer.from(c);
+      chunks.push(b); held += b.length; total += b.length;
+      while (chunks.length > 1 && held - chunks[0]!.length >= cap) held -= chunks.shift()!.length;
+    }
+  }
+  const all = Buffer.concat(chunks);
+  return { body: all.length > cap ? all.subarray(all.length - cap) : all, total };
 }
