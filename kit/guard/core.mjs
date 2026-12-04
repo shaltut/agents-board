@@ -372,6 +372,32 @@ function stripMessagesOnce(cmd, inner) {
 const DQ = /"(?:[^"\\]|\\[\s\S])*"/y;
 const SQ = /'[^']*'/y;
 const ARG_STOP = /["'\x60;&|\n)]|\$\(|[<>]\(/g;
+const GROUP_STOP = /["'\x60()]/g;
+// where the group opened just before `from` ends (after its ")"), stepping over quoted words, backtick pairs and inner
+// groups; -1 when it is not closed. One pass.
+function groupEnd(text, from) {
+  let depth = 1;
+  for (let i = from; ;) {
+    GROUP_STOP.lastIndex = i;
+    const m = GROUP_STOP.exec(text);
+    if (!m) return -1;
+    const k = m.index, c = m[0];
+    if (c === '"' || c === "'") {
+      const re = c === '"' ? DQ : SQ;
+      re.lastIndex = k;
+      if (!re.test(text)) return -1;
+      i = re.lastIndex;
+    } else if (c === '`') {
+      const end = text.indexOf('`', k + 1);
+      if (end < 0) return -1;
+      i = end + 1;
+    } else {
+      depth += c === '(' ? 1 : -1;
+      i = k + 1;
+      if (!depth) return i;
+    }
+  }
+}
 function afterArgs(text, from) {
   for (let i = from; ;) {
     ARG_STOP.lastIndex = i;
@@ -383,8 +409,15 @@ function afterArgs(text, from) {
       re.lastIndex = k;
       if (!re.test(text)) return { sep: 'open' };
       i = re.lastIndex;
-    } else if (c === '`' || c.length === 2) return { sep: 'open' }; // a substitution among the unquoted words: it runs
-    else if (c === ';' || c === '\n') return { sep: 'end' };
+    } else if (c === '`') { // a substitution among the unquoted words is one of the command's arguments, not its output
+      const end = text.indexOf('`', k + 1);
+      if (end < 0) return { sep: 'open' };
+      i = end + 1;
+    } else if (c.length === 2) { // $( <( >(: stepped over to its matching )
+      const end = groupEnd(text, k + 2);
+      if (end < 0) return { sep: 'open' };
+      i = end;
+    } else if (c === ';' || c === '\n') return { sep: 'end' };
     else if (c === '&') {
       if (text[k - 1] === '>' && /^(?:\d+|-)(?![\w])/.test(text.slice(k + 1, k + 4))) { i = k + 1; continue; } // 2>&1, >&2: no command ends
       return { sep: 'end' }; // && and a lone & start another command
