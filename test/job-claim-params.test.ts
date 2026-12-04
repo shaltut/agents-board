@@ -170,6 +170,9 @@ test('a pattern the board cannot read, a value that is no string and a runner th
   assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^[^[:digit:]]*$' } }, { files: ['1'] }), true, 'a POSIX class not at a bracket start: JS reads [:digit:] as plain characters');
   assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^(a)?\\1b$' } }, { files: ['b'] }), true, 'a back-reference to a group that did not match: JS matches empty');
   assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^[^]x]?$' } }, { files: ['ax'] }), true, '[^] is any character in JS, a literal ] in Postgres');
+  // PR 414 re-read 2: \c before a non-letter is a backslash then c in JS, a control character plus the next character in Postgres
+  assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^[\\c.]+$' } }, { files: ['c'] }), true, '\\c in a bracket: the characters \\ and c in JS');
+  assert.equal(await takes({ files: { min: 1, max: 20, pattern: '\\c|x' } }, { files: ['x'] }), true, '\\c|x takes x');
   // the escapes both flavours read alike are still judged, and an escaped backslash does not hide a plain letter after it
   for (const pattern of ['^\\d+$', '^\\w+\\.ts$', '^a\\sb$', '^\\u0061', '^a\\tb', '^\\\\bfoo$']) {
     assert.equal(await takes({ files: { min: 1, max: 20, pattern } }, { files: ['ZZ'] }), false, `${pattern} is judged`);

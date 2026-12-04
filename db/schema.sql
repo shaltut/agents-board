@@ -6818,11 +6818,12 @@ begin
   -- (PR 414 review) a pattern Postgres may read differently from the runner's JS RegExp is not judged here: taken, as on main, and
   -- the runner's own check judges it. Broad on purpose (a miss refuses a value the runner would run; a catch costs only the early
   -- refusal): a backslash before a digit 1-9 (a back-reference: JS matches empty when its group did not match, Postgres fails) or a
-  -- letter other than d D s S w W t n r f v u c (\b is a backspace here, \B a backslash, \a a BEL, \x takes more hex digits; an
+  -- letter other than d D s S w W t n r f v u (\b is a backspace here, \B a backslash, \a a BEL, \x takes more hex digits, \c a
+  -- control character plus the next character where JS reads a backslash then c, which no plain-path value holds; an
   -- escaped backslash pair is taken out first), a [ followed by : . or = (a POSIX class, collating element or equivalence class:
   -- plain characters to JS wherever they stand in a bracket), and [] or [^] (the ] is a literal here, the end of an empty or any-
   -- character class in JS)
-  if replace(pattern, '\\', '') ~ '\\[1-9abeghijklmopqxyzABCEFGHIJKLMNOPQRTUVXYZ]' or pattern ~ '\[[:.=]|\[\^?\]' then return null; end if;
+  if replace(pattern, '\\', '') ~ '\\[1-9abceghijklmopqxyzABCEFGHIJKLMNOPQRTUVXYZ]' or pattern ~ '\[[:.=]|\[\^?\]' then return null; end if;
   return (select v #>> '{}' from jsonb_array_elements(vals) v where jsonb_typeof(v) = 'string' and (v #>> '{}') !~ pattern limit 1);
 exception when others then return null;
 end $$;
