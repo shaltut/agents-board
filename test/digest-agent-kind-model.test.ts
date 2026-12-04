@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { freshDb, runCb } from './cb-run.ts';
+import { applySchema } from '../db/apply.ts';
 
 let sql: Awaited<ReturnType<typeof freshDb>>;
 after(async () => { await sql?.end(); });
@@ -66,4 +67,17 @@ test('the squad drift read (cb squad show) does not call a row holding an agent 
   assert.equal(byName['W1@dv'].same, true, 'W1 holds an agent name, not another model');
   assert.equal(byName['W3@dv'].same, true);
   assert.equal(byName['W4@dv'].same, false, 'W4 holds a really other model');
+});
+
+// review (NO-GO at dae67eae): the rows already on the live board (W1-W4 hold codex) are never rewritten by cb.iam, and two more
+// readers judge them (the supervisor's restart check, the squad page's started-on line). The schema clears them, once and again.
+test('applying the schema again nulls an agent-name model, with any blanks around it, and leaves a real model alone', async () => {
+  const old = [['W20@dv', 'codex'], ['W21@dv', ' Codex\t'], ['W22@dv', 'OPENCODE2\n'], ['W23@dv', 'pi'], ['W24@dv', 'gpt-6.1-sol'], ['W25@dv', 'codex-mini'], ['W26@dv', null]] as const;
+  for (const [actor, model] of old)
+    await sql`insert into cb.sessions (machine, pane, actor, project, role, model, agent) values ('dv', ${actor}, ${actor}, 'demo', 'builder', ${model}, 'codex')`;
+  await applySchema(sql, resolve('db/schema.sql'));
+  const now = Object.fromEntries((await sql`select actor, model from cb.sessions where actor like 'W2_@dv'`).map((r: any) => [r.actor, r.model]));
+  assert.deepEqual(now, { 'W20@dv': null, 'W21@dv': null, 'W22@dv': null, 'W23@dv': null, 'W24@dv': 'gpt-6.1-sol', 'W25@dv': 'codex-mini', 'W26@dv': null });
+  await applySchema(sql, resolve('db/schema.sql')); // and a second time changes nothing
+  assert.equal((await sql`select model from cb.sessions where actor = 'W24@dv'`)[0]!.model, 'gpt-6.1-sol');
 });
