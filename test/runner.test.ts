@@ -399,9 +399,12 @@ test('#5230 review: a second signal stops the owned job, waits for it and never 
 });
 
 test('bad parameters end the job before any git work', async () => {
-  const id = await add('pick', MAIN, { files: ['ok.mjs', 'fail.mjs'] });
+  // #6208: job_add now refuses a value the published pattern rejects, naming it (the runner's own check is for a row written around it)
+  await assert.rejects(add('pick', MAIN, { files: ['ok.mjs', 'fail.mjs'] }), /takes these parameters \(files: fail\.mjs does not match \^ok\\\.mjs\$\)/);
+  const id = await raw('demo', 'pick', MAIN, { files: ['ok.mjs', 'fail.mjs'] });
+  await poke();
   const j = await ended(id);
-  assert.equal(j.summary, 'error: bad parameter files: fail.mjs');
+  assert.equal(j.summary, 'error: bad parameter files: fail.mjs does not match ^ok\\.mjs$');
   assert.doesNotMatch(logOf(id), /git/);
 });
 

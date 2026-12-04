@@ -6767,6 +6767,7 @@ drop function if exists cb.runner_beat cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
 drop function if exists cb._job_check cascade;
+drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
 drop function if exists cb._job_reply cascade;
 drop function if exists cb._lead_by_role cascade;
@@ -6814,13 +6815,34 @@ begin
 exception when others then null;
 end $$;
 
--- #6179: can a runner's recipe run a job with these parameters? rp is the recipe's {name: {min, max}} as the runner said it in
--- cb.runner_hello. The key and count rules of cb._job_check (the runner's own value rule stays its own): no parameter the
--- recipe lacks, and each of its parameters inside its min and max. Two runners may offer one recipe name with different
--- parameters, so the name alone says nothing about who can run a job.
+-- #6179: can a runner's recipe run a job with these parameters? rp is the recipe's {name: {min, max, pattern, paths}} as the
+-- runner said it in cb.runner_hello. The key and count rules of cb._job_check: no parameter the recipe lacks, and each of
+-- its parameters inside its min and max. Two runners may offer one recipe name with different parameters, so the name
+-- alone says nothing about who can run a job.
+-- #6208: and every value matches the parameter's pattern when the runner published one (Postgres regex, unanchored as the
+-- runner's own RegExp test is). A runner on older code published min and max only: any value fits, as before. A pattern
+-- Postgres cannot compile, and a value that is no string (the runner's own "bad job row"), are the runner's own check: taken.
+-- paths is published for the board's reads only: whether a path exists at the sha is the runner's check (it needs git).
 -- Params that are no JSON object (an array, null, a string, a number: a row written around job_add) count as taken: the
 -- runner's own check ends such a row "bad job row", and a claim must never throw on it (jsonb_object_keys does). plpgsql, so
 -- the test below is run first and nothing after it sees a non-object.
+-- #6208: the first string in the list vals that misses the pattern, else null. No pattern (older runner code) or an
+-- uncompilable one: null, never a miss.
+create function cb._recipe_miss(pattern text, vals jsonb) returns text language plpgsql immutable as $$
+begin
+  if pattern is null then return null; end if;
+  -- (PR 414 review) a pattern Postgres may read differently from the runner's JS RegExp is not judged here: taken, as on main, and
+  -- the runner's own check judges it. Broad on purpose (a miss refuses a value the runner would run; a catch costs only the early
+  -- refusal): a backslash before a digit 1-9 (a back-reference: JS matches empty when its group did not match, Postgres fails) or a
+  -- letter other than d D s S w W t n r f v u (\b is a backspace here, \B a backslash, \a a BEL, \x takes more hex digits, \c a
+  -- control character plus the next character where JS reads a backslash then c, which no plain-path value holds; an
+  -- escaped backslash pair is taken out first), a [ followed by : . or = (a POSIX class, collating element or equivalence class:
+  -- plain characters to JS wherever they stand in a bracket), and [] or [^] (the ] is a literal here, the end of an empty or any-
+  -- character class in JS)
+  if replace(pattern, '\\', '') ~ '\\[1-9abceghijklmopqxyzABCEFGHIJKLMNOPQRTUVXYZ]' or pattern ~ '\[[:.=]|\[\^?\]' then return null; end if;
+  return (select v #>> '{}' from jsonb_array_elements(vals) v where jsonb_typeof(v) = 'string' and (v #>> '{}') !~ pattern limit 1);
+exception when others then return null;
+end $$;
 create function cb._recipe_takes(rp jsonb, params jsonb) returns boolean language plpgsql immutable as $$
 begin
   if jsonb_typeof(params) is distinct from 'object' then return true; end if;
@@ -6829,7 +6851,8 @@ begin
                       -- a value that is no list is the runner's own "bad job row" (a row written around job_add): claimed as before
                       where case when jsonb_typeof(coalesce(params -> e.key, '[]'::jsonb)) is distinct from 'array' then false
                                  else jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) < coalesce((e.value ->> 'min')::int, 0)
-                                   or jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) > least(coalesce((e.value ->> 'max')::int, 20), 20) end);
+                                   or jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) > least(coalesce((e.value ->> 'max')::int, 20), 20)
+                                   or cb._recipe_miss(e.value ->> 'pattern', coalesce(params -> e.key, '[]'::jsonb)) is not null end);
 end $$;
 
 -- The recipe and parameter checks a new job passes (job_add, and job_retry against the recipe as it is now).
@@ -6888,6 +6911,7 @@ begin
 end $$;
 create function cb._need_runner(p text, repo text, recipe text, params jsonb default '{}') returns void language plpgsql stable as $$
 #variable_conflict use_variable
+declare why text;
 begin
   if not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)) then
@@ -6898,7 +6922,13 @@ begin
   if not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)
                     and cb._recipe_takes(rr.params, params)) then
-    raise exception 'no live runner for % has a recipe % that takes these parameters: cb jobs shows each runner''s; run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1) or change the parameters', p, recipe;
+    -- #6208: a value a live runner's pattern refuses is named, so the filer sees which one to change
+    select format(' (%s: %s does not match %s)', e.key, x.m, e.value ->> 'pattern') into why
+      from cb.runner_recipes rr join cb.runners r on r.name = rr.runner, jsonb_each(rr.params) e,
+           lateral (select cb._recipe_miss(e.value ->> 'pattern', coalesce(params -> e.key, '[]'::jsonb)) as m) x
+     where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and x.m is not null
+     order by rr.runner, e.key limit 1;
+    raise exception 'no live runner for % has a recipe % that takes these parameters%: cb jobs shows each runner''s; run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1) or change the parameters', p, recipe, coalesce(why, '');
   end if;
 end $$;
 
