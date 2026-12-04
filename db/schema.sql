@@ -6751,7 +6751,7 @@ drop function if exists cb.runner_beat cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
 drop function if exists cb._job_check cascade;
-drop function if exists cb._recipe_misses cascade;
+drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
 drop function if exists cb._job_reply cascade;
 drop function if exists cb._lead_by_role cascade;
@@ -6810,12 +6810,13 @@ end $$;
 -- Params that are no JSON object (an array, null, a string, a number: a row written around job_add) count as taken: the
 -- runner's own check ends such a row "bad job row", and a claim must never throw on it (jsonb_object_keys does). plpgsql, so
 -- the test below is run first and nothing after it sees a non-object.
--- #6208: does any string in the list vals miss the pattern? No pattern (older runner code) or an uncompilable one: never.
-create function cb._recipe_misses(pattern text, vals jsonb) returns boolean language plpgsql immutable as $$
+-- #6208: the first string in the list vals that misses the pattern, else null. No pattern (older runner code) or an
+-- uncompilable one: null, never a miss.
+create function cb._recipe_miss(pattern text, vals jsonb) returns text language plpgsql immutable as $$
 begin
-  if pattern is null then return false; end if;
-  return exists (select 1 from jsonb_array_elements(vals) v where jsonb_typeof(v) = 'string' and (v #>> '{}') !~ pattern);
-exception when others then return false;
+  if pattern is null then return null; end if;
+  return (select v #>> '{}' from jsonb_array_elements(vals) v where jsonb_typeof(v) = 'string' and (v #>> '{}') !~ pattern limit 1);
+exception when others then return null;
 end $$;
 create function cb._recipe_takes(rp jsonb, params jsonb) returns boolean language plpgsql immutable as $$
 begin
@@ -6826,7 +6827,7 @@ begin
                       where case when jsonb_typeof(coalesce(params -> e.key, '[]'::jsonb)) is distinct from 'array' then false
                                  else jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) < coalesce((e.value ->> 'min')::int, 0)
                                    or jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) > least(coalesce((e.value ->> 'max')::int, 20), 20)
-                                   or cb._recipe_misses(e.value ->> 'pattern', coalesce(params -> e.key, '[]'::jsonb)) end);
+                                   or cb._recipe_miss(e.value ->> 'pattern', coalesce(params -> e.key, '[]'::jsonb)) is not null end);
 end $$;
 
 -- The recipe and parameter checks a new job passes (job_add, and job_retry against the recipe as it is now).
@@ -6885,6 +6886,7 @@ begin
 end $$;
 create function cb._need_runner(p text, repo text, recipe text, params jsonb default '{}') returns void language plpgsql stable as $$
 #variable_conflict use_variable
+declare why text;
 begin
   if not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)) then
@@ -6895,7 +6897,13 @@ begin
   if not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)
                     and cb._recipe_takes(rr.params, params)) then
-    raise exception 'no live runner for % has a recipe % that takes these parameters: cb jobs shows each runner''s; run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1) or change the parameters', p, recipe;
+    -- #6208: a value a live runner's pattern refuses is named, so the filer sees which one to change
+    select format(' (%s: %s does not match its pattern %s)', e.key, x.m, e.value ->> 'pattern') into why
+      from cb.runner_recipes rr join cb.runners r on r.name = rr.runner, jsonb_each(rr.params) e,
+           lateral (select cb._recipe_miss(e.value ->> 'pattern', coalesce(params -> e.key, '[]'::jsonb)) as m) x
+     where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and x.m is not null
+     order by rr.runner, e.key limit 1;
+    raise exception 'no live runner for % has a recipe % that takes these parameters%: cb jobs shows each runner''s; run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1) or change the parameters', p, recipe, coalesce(why, '');
   end if;
 end $$;
 

@@ -122,13 +122,16 @@ test('a job whose values only one runner\'s pattern accepts goes to that runner,
   const session = conn('claude-session');
   const add = (files: string[]) => session`select cb.job_add('demo', 'itest', 'abcdef1234', ${session.json({ files })}, null, 'B1@mac') as r`.then((r: any) => r[0].r);
   const claim = (who: string) => runner`select cb.job_claim(${who}, true) as j`.then((r: any) => r[0].j);
-  const spec = await add(['e2e/a.spec.ts']), unit = await add(['a-b.test.ts']), both = await add(['e2e/a.spec.ts', 'a.test.ts']);
+  const spec = await add(['e2e/a.spec.ts']), unit = await add(['a-b.test.ts']);
+  // job_add refuses a list no runner's pattern takes, naming the value: such a row exists only written around it
+  await assert.rejects(add(['e2e/a.spec.ts', 'a.test.ts']), /takes these parameters \(files: a\.test\.ts does not match its pattern \^e2e\/\.\*\\\.spec\\\.ts\$\)|takes these parameters \(files: e2e\/a\.spec\.ts does not match its pattern/);
   assert.equal((await claim('unit'))?.id, unit.id, 'unit takes the file its pattern accepts, and skips the e2e job ahead of it');
-  assert.equal(await claim('unit'), null, 'a job with one value of each kind fits neither pattern for all of its values, and the e2e one is not unit\'s');
+  assert.equal(await claim('unit'), null, 'the e2e job is not unit\'s');
   assert.equal((await claim('e2e'))?.id, spec.id);
   assert.equal(await claim('e2e'), null);
-  // the mixed job no runner takes is what a hand-written row looks like: still claimed (by whoever asks), so its own check ends it
-  assert.equal((await claim('e2e'))?.id ?? both.id, both.id);
+  // the mixed list no runner takes is what a hand-written row looks like: still claimed (by whoever asks), so its own check ends it
+  const [both] = await sql`insert into cb.jobs (project, repo, recipe, params, sha, requester) values ('demo', 'main', 'itest', ${sql.json({ files: ['e2e/a.spec.ts', 'a.test.ts'] })}, 'abcdef1', 'forged') returning id`;
+  assert.equal((await claim('e2e'))?.id, Number(both!.id));
   // queue time: with only the unit runner live, an e2e file is refused, naming the parameters
   await sql`delete from cb.jobs`;
   await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'e2e'`;
