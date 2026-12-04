@@ -366,13 +366,20 @@ function stripMessagesOnce(cmd, inner) {
   return messageFed(out) ? cmd : out;
 }
 
-// #6276: where the output of a message command (read from `from`, the end of its head) goes. Quoted words are stepped over
-// whole; scanning stops at the first ; & | newline or ) that no quote holds. 'pipe' / 'close' / 'end' say which, and 'open'
-// that a quote or a substitution among the words cannot be followed (read as: it feeds a shell).
+// #6276: where the output of a message command goes. The text of a message command is dropped only when its output goes
+// nowhere a shell reads: the command ends a plain chain. Anything else counts as fed and keeps the text read as code. Plain is
+// an allowlist: the command starts its statement, it is in no group or compound command, its words redirect nowhere but
+// 2>&1 >&2 and /dev/null, it is followed by nothing but ; && || & or a pipe into tail head wc cat grep cut with plain words
+// only. A $( ) it ends is plain only as an assignment, an echo or printf (whose own chain is then read on) or an argument of
+// another message command. What cannot be told is fed. Quoted words are stepped over whole.
 const DQ = /"(?:[^"\\]|\\[\s\S])*"/y;
 const SQ = /'[^']*'/y;
-const ARG_STOP = /["'\x60;&|\n)]|\$\(|[<>]\(/g;
-const GROUP_STOP = /["'\x60()]/g;
+const ARG_STOP = /\$\(|\$'|[<>]\(|["'\x60;&|>\n)\\]/g;
+const GROUP_STOP = /["'\x60()\\]/g;
+// a \ before one of these means one thing to bash (the character is a word) and another to PowerShell (a literal \ and then the
+// character as itself: a | pipes): it cannot be told which shell reads it, so what follows is read as fed. Before any other
+// character it is a path separator or an escaped letter in both, and both are stepped over.
+const BACKSLASH_AMBIGUOUS = /[;&|<>()\r\n"'\x60$# ]/;
 // where the group opened just before `from` ends (after its ")"), stepping over quoted words, backtick pairs and inner
 // groups; -1 when it is not closed. One pass.
 function groupEnd(text, from) {
@@ -382,7 +389,10 @@ function groupEnd(text, from) {
     const m = GROUP_STOP.exec(text);
     if (!m) return -1;
     const k = m.index, c = m[0];
-    if (c === '"' || c === "'") {
+    if (c === '\\') {
+      if (BACKSLASH_AMBIGUOUS.test(text[k + 1] ?? '\n')) return -1;
+      i = k + 2;
+    } else if (c === '"' || c === "'") {
       const re = c === '"' ? DQ : SQ;
       re.lastIndex = k;
       if (!re.test(text)) return -1;
@@ -398,28 +408,48 @@ function groupEnd(text, from) {
     }
   }
 }
-function afterArgs(text, from) {
+// the redirections a message command may carry: onto the other standard stream, or away
+const REDIR_OK = /(?:\d?>&[12]|\d?>>?[ \t]*\/dev\/null|&>>?[ \t]*\/dev\/null)(?![\w./-])/y;
+// strict: a later stage of a pipe, where nothing may run (no substitution, process substitution or backtick, unquoted or in
+// double quotes); false: the command's own words, among which a substitution is an argument, not its output
+function afterArgs(text, from, strict) {
   for (let i = from; ;) {
     ARG_STOP.lastIndex = i;
     const m = ARG_STOP.exec(text);
     if (!m) return { sep: 'end', at: text.length };
     const k = m.index, c = m[0];
-    if (c === '"' || c === "'") {
+    if (c === '\\') {
+      if (BACKSLASH_AMBIGUOUS.test(text[k + 1] ?? '\n')) return { sep: 'open' };
+      i = k + 2;
+    } else if (c === "$'") return { sep: 'open' }; // $'...' may hold an escaped quote: not followed
+    else if (c === '"' || c === "'") {
       const re = c === '"' ? DQ : SQ;
       re.lastIndex = k;
       if (!re.test(text)) return { sep: 'open' };
+      if (strict && c === '"' && /\$\(|\x60/.test(text.slice(k, re.lastIndex))) return { sep: 'open' };
       i = re.lastIndex;
     } else if (c === '`') { // a substitution among the unquoted words is one of the command's arguments, not its output
+      if (strict) return { sep: 'open' };
       const end = text.indexOf('`', k + 1);
       if (end < 0) return { sep: 'open' };
       i = end + 1;
-    } else if (c.length === 2) { // $( <( >(: stepped over to its matching )
+    } else if (c === '$(' || c === '<(' || c === '>(') { // stepped over to its matching )
+      if (strict || c === '>(') return { sep: 'open' };
       const end = groupEnd(text, k + 2);
       if (end < 0) return { sep: 'open' };
       i = end;
+    } else if (c === '>') { // a redirection: only the ones above
+      REDIR_OK.lastIndex = /\d/.test(text[k - 1] ?? '') && (k - 1 === from || /\s/.test(text[k - 2])) ? k - 1 : k;
+      if (!REDIR_OK.test(text)) return { sep: 'open' };
+      i = REDIR_OK.lastIndex;
     } else if (c === ';' || c === '\n') return { sep: 'end', at: k };
     else if (c === '&') {
-      if (text[k - 1] === '>' && /^(?:\d+|-)(?![\w])/.test(text.slice(k + 1, k + 4))) { i = k + 1; continue; } // 2>&1, >&2: no command ends
+      if (text[k + 1] === '>') { // &> : only away
+        REDIR_OK.lastIndex = k;
+        if (!REDIR_OK.test(text)) return { sep: 'open' };
+        i = REDIR_OK.lastIndex;
+        continue;
+      }
       return { sep: 'end', at: k }; // && and a lone & start another command
     } else if (c === '|') {
       if (text[k + 1] === '|') return { sep: 'end', at: k };
@@ -428,48 +458,97 @@ function afterArgs(text, from) {
   }
 }
 // what a message command's output may be piped to: commands that only show it. Anything else (a shell, xargs, tee into a
-// script, awk or sed that can run it) is read as feeding a shell. An allowlist: a new name is a decision, not a gap.
-const SHOWS_ONLY = /^(?:tail|head|wc|cat|grep|cut|sort|uniq)$/;
+// script, awk or sed that can run it, sort and uniq with their output and program options) is read as feeding a shell. An
+// allowlist: a new name is a decision, not a gap.
+const SHOWS_ONLY = /^(?:tail|head|wc|cat|grep|cut)$/;
 const PIPE_WORD = /[ \t]*([^\s;&|()<>"'\x60]*)/y;
 // what may read a $( ) that ends with a message command, by the text before the $(: an assignment, echo or printf, or the
 // text of another message command (cb add p "$(cb add ...)")
 const OUTPUT_KEPT = [/(?:^|[\s;&|(])[A-Za-z_]\w*=["']?$/, /(?:^|[\s;&|(])(?:echo|printf)[ \t]+(?:-\w+[ \t]+)*["']?$/, MESSAGE_ARG];
+// what may stand between the start of a statement and the message command: assignments, or node and its path before cb.ts
+const STATEMENT_PREFIX = /^(?:(?:[ \t]*[A-Za-z_]\w*=(?:[\w.\/:@+,%-]*|'[^']*'|"[^"$\x60\\]*"))*[ \t]*|[ \t]*node(?:[ \t]+--?[\w=.\/:-]+)*[ \t]+[\w.\/\\:-]*)$/;
+// the words that open a group or compound command, and so put the head inside one: a loop, a brace group, a coproc
+const COMPOUND_WORD = /(?:\{|\}|if|then|elif|else|fi|for|while|until|do|done|select|case|esac|function|coproc|time)(?![\w.\/-])/y;
+const BLANKS = /[ \t]*/y;
+// a function or alias that can stand in for an allowed stage, or any compound command
+const STAND_IN = /[\w.-][ \t]*\([ \t]*\)|\bfunction\b|\balias\b/;
 function messageFed(text) {
   const heads = new RegExp(MESSAGE_HEAD, 'g');
   if (!heads.test(text)) return false;
+  if (STAND_IN.test(text)) return true;
   heads.lastIndex = 0;
   const bash = bashReader(text);
   // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
   // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
   // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
-  let doneTo = 0, doneDepth = -1, used = 0;
+  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0;
   const cap = 8 * text.length + 4096;
   for (let m; (m = heads.exec(text));) {
     bash.read(m.index);
     if (bash.unsure) return false; // from here nothing is dropped as text by the arguments' reader either
     if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) continue; // not a command: the words of one
-    if (m.index < doneTo && bash.open.length === doneDepth) continue;
+    // where statements start, up to the head: any compound word there puts it in a group or loop (fail closed)
+    for (let i = seen; i <= m.index; i++) {
+      if (!bash.starts[i]) continue;
+      lastStart = i;
+      BLANKS.lastIndex = i;
+      BLANKS.test(text);
+      COMPOUND_WORD.lastIndex = BLANKS.lastIndex;
+      if (BLANKS.lastIndex < m.index && COMPOUND_WORD.test(text)) return true;
+    }
+    seen = m.index + 1;
+    const depth = bash.open.length;
+    if (m.index < doneTo && depth === doneDepth) continue;
+    if (!STATEMENT_PREFIX.test(text.slice(lastStart, m.index))) return true; // nohup, time, !, then, do, {, a redirect: not a plain statement
+    let lv = depth, strict = false, own = true;
     for (let from = m.index + m[0].length; ;) {
-      const s = afterArgs(text, from);
+      const s = afterArgs(text, from, strict);
       if (s.sep === 'open') return true;
       used += s.at - from;
       if (used > cap) return true;
-      doneTo = s.at; doneDepth = bash.open.length;
-      if (s.sep === 'end') break;
+      if (own) { doneTo = s.at; doneDepth = depth; }
+      let closeAt;
       if (s.sep === 'pipe') {
         PIPE_WORD.lastIndex = s.after;
         const w = PIPE_WORD.exec(text);
         if (!SHOWS_ONLY.test(w[1])) return true;
         from = PIPE_WORD.lastIndex;
+        strict = true;
         continue;
       }
-      // a ) ends the group or substitution the command is in
-      if (!bash.open.length) break;
-      const at = bash.openAt.at(-1);
-      if (text[at] === '(' && text[at - 1] !== '<' && text[at - 1] !== '>') { from = s.at + 1; continue; } // ( ) group: its output goes on
+      if (s.sep === 'end') {
+        if (!lv) break;
+        const e = groupEnd(text, s.at); // inside a group: what follows in it is its output too, up to its close
+        if (e < 0) return true;
+        used += e - s.at;
+        closeAt = e - 1;
+      } else {
+        if (!lv) break; // a ) that closes nothing here
+        closeAt = s.at;
+      }
+      // the ) at closeAt ends the substitution the command is in: its output goes to whatever reads it
+      const at = bash.openAt[lv - 1];
+      if (text[at] !== '$') return true; // a ( ) group, <( ) or >( ): its output goes on
       const before = text.slice(Math.max(0, at - 200), at);
-      if (OUTPUT_KEPT.some((re) => re.test(before))) break;
-      return true;
+      if (OUTPUT_KEPT[2].test(before)) break; // an argument of another message command, which is read for itself
+      const assigned = OUTPUT_KEPT[0].test(before);
+      if (!assigned && !OUTPUT_KEPT[1].test(before)) return true; // eval, sh -c, source, a command word: it runs
+      lv--;
+      let next = closeAt + 1;
+      if (lv && (bash.open[lv - 1] === '"' || bash.open[lv - 1] === 'g')) { // "$( )": the quote ends right after
+        if (text[next] !== '"') return true;
+        next++;
+        lv--;
+      }
+      if (assigned) { // x=$( ) alone ends it; a command word after it runs with x in its environment
+        BLANKS.lastIndex = next;
+        BLANKS.test(text);
+        if (!/[;&|\n)]|^$/.test(text[BLANKS.lastIndex] ?? '')) return true;
+        break;
+      }
+      from = next; // echo "$( )": its own words and what it is piped to are read on, as if it were the head
+      strict = false;
+      own = own && lv === depth;
     }
   }
   return false;

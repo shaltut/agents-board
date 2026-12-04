@@ -106,3 +106,106 @@ test('#6276: a second -m with a nested substitution beside a prose heredoc -m is
   // the same commit with the prose alone is text
   assert.equal(ask(`git commit -m "$(cat <<'EOF'\nplain prose\nEOF\n)" -m "second paragraph"`).allow, true);
 });
+
+// PR 415 review (NO-GO at db385865): the first rule listed what feeds a shell and 26 shapes in real bash 5.2 still ran the text
+// (a redirection into a process substitution, a later stage's options or substitutions, a list or a group around the head, a
+// function named cat, echo of the substitution). The rule is now the other way round: the text is dropped only where the
+// message command ends a plain chain. Every shape of the review that runs text, with a payload the guard refuses when it reads it.
+test('#6276: every shape of the PR 415 review that runs the text is refused', () => {
+  const C = `git commit --allow-empty -m "x; ${RUN}"`;
+  const shapes: Record<string, string> = {
+    'a | cat | sh': `${C} | cat | sh`,
+    'b | grep x | sort | sh': `${C} | grep x | sort | sh`,
+    'c | tee >(sh)': `${C} | tee >(sh) >/dev/null`,
+    'd > >(sh)': `${C} > >(sh)`,
+    'e 1> >(sh)': `${C} 1> >(sh)`,
+    'f &> >(sh)': `${C} &> >(sh)`,
+    'g >& >(sh)': `${C} >& >(sh)`,
+    'h sh <<< "$(C)"': `sh <<< "$(${C})"`,
+    'i unquoted heredoc to sh': `sh <<EOF\n$(${C})\nEOF`,
+    'j backticks as command word': `\`${C}\``,
+    'k "$(C)" as command word': `"$(${C})"`,
+    'l command $(C)': `command $(${C})`,
+    'm exec $(C)': `exec $(${C})`,
+    'n env $(C)': `env $(${C})`,
+    'o nohup C | sh': `nohup ${C} | sh`,
+    'p time C | sh': `time ${C} | sh`,
+    'q coproc sh; C >&fd': `coproc S { sh; }; ${C} >&"\${S[1]}"; eval "exec \${S[1]}>&-"; wait "$S_PID"`,
+    'r |& sh': `${C} |& sh`,
+    's 2>&1 | sh': `${C} 2>&1 | sh`,
+    't | cat > >(sh)': `${C} | cat > >(sh)`,
+    'u | sort -o >(sh)': `${C} | sort -o >(sh)`,
+    'v | uniq - >(sh)': `${C} | uniq - >(sh)`,
+    'w | cat <(sh)': `${C} | cat <(sh) >/dev/null`,
+    'x | grep "$(sh)"': `${C} | grep "$(sh)"`,
+    'y echo "$(C)" | sh': `echo "$(${C})" | sh`,
+    'z printf "$(C)" | bash': `printf '%s\\n' "$(${C})" | bash`,
+    'A eval "$(echo "$(C)")"': `eval "$(echo "$(${C})")"`,
+    'C | head -1 | xargs sh -c': `${C} | head -1 | xargs -0 sh -c`,
+    'D | cat | tee f | sh': `${C} | cat | tee f | sh`,
+    'E ( C ) | sh': `( ${C} ) | sh`,
+    'F { C; } | sh': `{ ${C}; } | sh`,
+    'H | tail -1 > >(sh)': `${C} | tail -n 1 > >(sh)`,
+    'I exec 3> >(sh); C >&3': `exec 3> >(sh); ${C} >&3`,
+    'J C 3> >(sh) >&3': `${C} 3> >(sh) >&3`,
+    'K if C; then :; fi | sh': `if ${C}; then :; fi | sh`,
+    'L for ..; do C; done | sh': `for i in 1; do ${C}; done | sh`,
+    'M eval "$(C; :)"': `eval "$(${C}; :)"`,
+    'N sh <<< "$(C && :)"': `sh <<< "$(${C} && :)"`,
+    'O cat() { sh; }; C | cat': `cat() { sh; }; ${C} | cat`,
+    'P | sort --compress-program=sh': `${C} | sort -S 1b --compress-program=sh >/dev/null`,
+    'Q bash <(C)': `bash <(${C})`,
+    'R sh < <(C)': `sh < <(${C})`,
+    'S | cat >> >(sh)': `${C} | cat >> >(sh)`,
+    'T C >/dev/fd/3 3> >(sh)': `${C} 3> >(sh) >/dev/fd/3`,
+    'U { C; } > >(sh)': `{ ${C}; } > >(sh)`,
+    'V while C; do break; done | sh': `while ${C}; do break; done | sh`,
+    'W eval $( (C) )': `eval $( (${C}) )`,
+    'X bash <( (C) )': `bash <( (${C}) )`,
+    'Y sh -c "$( (C) ) "': `sh -c "$( (${C}) ) "`,
+    'Z x=$(C) sh -c \'eval "$x"\'': `x=$(${C}) sh -c 'eval "$x"'`,
+  };
+  const allowed = Object.entries(shapes).filter(([, c]) => ask(c).allow).map(([n]) => n);
+  assert.deepEqual(allowed, [], 'these shapes run the text and the guard allows them');
+});
+
+// found writing the rule: an escaped ; or a line continuation hid the pipe behind it from the scan
+test('#6276: an escaped separator, a line continuation or $\'..\' before the pipe does not end the scan', () => {
+  const C = `git commit --allow-empty -m "x; ${RUN}"`;
+  const rows = [
+    `${C} \\; | sh`,
+    `${C} \\\n| sh`,
+    `${C} \\| sh`,
+    `${C} $'a\\'' | sh`,
+    `${C} |\nsh`,
+    `${C} | tail -1 \\\n| sh`,
+    `x=$(${C} \\) | sh`,
+  ];
+  for (const c of rows) assert.equal(ask(c).allow, false, c);
+  assert.equal(ask(`${C} C:\\w\\x\\file.txt | tail -1`).allow, true, 'a Windows path is stepped over');
+});
+
+// not in the list above: B (x=$(C); eval "$x": the text goes through a variable, #6289) and G (C && true | sh: the pipe is true's,
+// the text never reaches the shell) are allowed; and what a plain chain still allows
+test('#6276: a message command that ends a plain chain keeps its text as text', () => {
+  const C = `git commit --allow-empty -m "x; ${RUN}"`;
+  const rows = [
+    `${C} && true | sh`,
+    `${C} 2>&1 | tail -1`,
+    `${C} >/dev/null 2>&1`,
+    `${C} &>/dev/null`,
+    `${C} 2>/dev/null | head -1`,
+    `${C} >&2`,
+    `${C} | grep -v x | cut -d: -f1 | wc -l`,
+    `GIT_AUTHOR_NAME=x ${C}`,
+    `cd /tmp && ${C} | wc -l`,
+    `${C}; echo done`,
+    `${C}\ngit push origin fix/x`,
+    `node cli/cb.ts tell x "a; ${RUN}"`,
+    `x=$(${C}) && echo "$x"`,
+    `echo "$(${C})"`,
+    `echo "$(${C})" | tail -1`,
+    `echo "$(${C})" 2>&1 | head -2`,
+  ];
+  for (const c of rows) assert.equal(ask(c).allow, true, `${c}: ${ask(c).reason}`);
+});
