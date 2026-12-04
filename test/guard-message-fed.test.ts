@@ -243,7 +243,9 @@ test('#6276 round 2: an earlier statement, a heredoc, a quoted head or a reader 
   assert.deepEqual(Object.entries(rows).filter(([, c]) => ask(c).allow).map(([k]) => k), []);
   // the everyday shapes still keep their text as text
   for (const c of [`x=$(${C})`, `echo "$(${C})"`, `url=$(gh pr create --title t --body "x; ${RUN}")`, `${C} | tail -1`, `cd /tmp/w && ${C}; echo $?`,
-    `cb log 1 - <<'EOF'\nnote; ${RUN}\nEOF\ntail -3 /tmp/c.log`, `git commit --allow-empty -m "$(cat <<'EOF'\nprose; ${RUN}\nEOF\n)"`]) {
+    `cb log 1 - <<'EOF'\nnote; ${RUN}\nEOF\ntail -3 /tmp/c.log`,
+    // a heredoc the reader stepped over (a body written to a file) is not an unsure reader: the message after it is still text
+    `cat > a.txt <<'EOF'\nfirst\nEOF\ncb log 1 "${RUN}"`, `cat > a.txt <<'EOF'\nfirst\nEOF\ncb log 1 - <<'EOF'\nnote; ${RUN}\nEOF`, `git commit --allow-empty -m "$(cat <<'EOF'\nprose; ${RUN}\nEOF\n)"`]) {
     assert.equal(ask(c).allow, true, c);
   }
 });

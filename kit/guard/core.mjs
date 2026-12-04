@@ -360,17 +360,19 @@ let fedWhole = false; // F5
 function fedOf(cmd) { // F5: the whole command's verdict
   const docs = [];
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (writesText(line, startsAt) ? `${line}\n${id}` : all), docs);
-  return messageFed(stripMessageArgs(text, docs, false));
+  const shifts = [];
+  return messageFed(stripMessageArgs(text, docs, false, shifts), strippedDocs(docs, shifts));
 }
 function stripMessagesOnce(cmd, inner) {
   if (fedWhole) return cmd; // F5
   const docs = [];
   const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) ? `${line}\n${id}` : all), docs);
-  const out = stripMessageArgs(text, docs, inner);
+  const shifts = [];
+  const out = stripMessageArgs(text, docs, inner, shifts);
   // #6276: a message command's output is not always text: git commit prints its subject line, which a shell it is piped to
   // (or eval, sh -c, source, xargs) runs. Then none of the text is dropped: it is read as the code it may be.
-  return messageFed(out) ? cmd : out;
+  return messageFed(out, strippedDocs(docs, shifts)) ? cmd : out;
 }
 
 // #6276: where the output of a message command goes. The text of a message command is dropped only when its output goes
@@ -539,12 +541,35 @@ function fileNamedAgain(text, targets, budget) {
 }
 const PRE_WORD = /(?:[A-Za-z_]\w*=\S*[ \t]+)*([^\s;&|()<>=]*)/y; // F1
 const PRE_DENY = /^(?:exec|eval|command|builtin|source|\.|hash|enable)$/; // F1
-function messageFed(text) {
+// #6276: where the heredocs read before stripMessageArgs sit in the text it returned (it replaced message words with "", so
+// every position after one moved): the reader there steps over them as it did, instead of going unsure at their <<.
+function strippedDocs(docs, shifts) {
+  let k = 0, delta = 0;
+  const to = (p) => { while (k < shifts.length && shifts[k][0] <= p) delta = shifts[k++][1]; return p + delta; };
+  return docs.map((d) => ({ ...d, at: to(d.at), nl: to(d.nl), end: to(d.end) }));
+}
+// Read to the position at, stepping over the heredocs before it (cursor.k is the next one): a body the guard already read as text or as
+// code, whose header, body and delimiter line the reader cannot follow itself. A heredoc it could not follow ends unsure.
+function readTo(bash, docs, cursor, at) {
+  for (; cursor.k < docs.length && docs[cursor.k].at < at && !bash.unsure; cursor.k++) {
+    const d = docs[cursor.k];
+    bash.read(d.at);
+    if (bash.unsure) break;
+    bash.skip(d.at + d.header);
+    bash.read(d.nl);
+    if (bash.unsure) break;
+    bash.skip(d.end);
+    bash.unsure = d.lost;
+  }
+  bash.read(at);
+}
+function messageFed(text, docs) {
   const heads = new RegExp(MESSAGE_HEAD, 'g');
   if (!heads.test(text)) return false;
   if (STAND_IN.test(text)) return true;
   heads.lastIndex = 0;
   const bash = bashReader(text);
+  const cur = { k: 0 };
   // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
   // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
   // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
@@ -553,7 +578,7 @@ function messageFed(text) {
   const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
   const pathAt = text.search(/(?:^|[\s;&|(])PATH=/); // F1
   for (let m; (m = heads.exec(text));) {
-    bash.read(m.index);
+    readTo(bash, docs, cur, m.index);
     if (bash.unsure) return true; // F2 (was false) from here nothing is dropped as text by the arguments' reader either
     if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) { // F5: a head in a quoted word: where the statement holding it sends its output
       let s0 = Math.min(m.index, bash.at());
@@ -691,21 +716,11 @@ function substitutionsOf(q) {
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
 // its text, must be code to bashReader: not in a comment, not inside a quoted word, and not past something the reader
 // cannot follow (from there the text is judged as commands). docs: the heredocs already read, which it steps over.
-function stripMessageArgs(text, docs, inner) {
+function stripMessageArgs(text, docs, inner, shifts = []) {
   const bash = bashReader(text);
-  let k = 0;
+  const cur = { k: 0 };
   const isCode = (at) => {
-    for (; k < docs.length && docs[k].at < at && !bash.unsure; k++) {
-      const d = docs[k];
-      bash.read(d.at);
-      if (bash.unsure) break;
-      bash.skip(d.at + d.header);
-      bash.read(d.nl);
-      if (bash.unsure) break;
-      bash.skip(d.end);
-      bash.unsure = d.lost;
-    }
-    bash.read(at);
+    readTo(bash, docs, cur, at);
     return !bash.unsure && bash.at() === at && !inQuotes(bash.open.at(-1));
   };
   let out = '', done = 0;
@@ -738,6 +753,7 @@ function stripMessageArgs(text, docs, inner) {
         }
         out += text.slice(done, i) + shown;
         done = i + q.length;
+        shifts.push([done, out.length - done]); // strippedDocs: from here a text position is this far from its place in out
         bash.skip(done);
       }
       if (i === from) break;
