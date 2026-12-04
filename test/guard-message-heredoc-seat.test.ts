@@ -20,19 +20,28 @@ test('#5941: a PR body written through a quoted heredoc is text, whatever its pr
     '- Old relays read `i.answer_copies ?? []`, so the missing key is safe. Deploy: schema first (container start applies it), then code.',
   ].join('\n');
   assert.equal(ask(doc(pr404)).allow, true, ask(doc(pr404)).reason);
-  // a body that names a seat variable next to words that remove or set (a PR about this very rule)
-  for (const prose of [
-    'unset CB_AGENT in that seat\'s shell, or run cb relay --agent <kind>',
-    "- a lead's env holding CB_AGENT: remove it; env CB_ROLE is read first",
-    '`CB_AGENT=claude` is a kind, and CB_ROLE=lead is a role: both are only named here',
-    'export CB_ROLE=lead would change the seat (prose); so would unset CB_AGENT',
-  ]) {
+  // prose with words that remove or set, and the other message commands that take a heredoc this way
+  for (const prose of ['- removed the env copy; unset values stay; `export` is a word here', "- Ahmed's `x ?? []`, dropped and deleted: del, rm, mv, set"]) {
     assert.equal(ask(doc(`## What\n${prose}\n\nRan: 12 passed.`)).allow, true, prose);
+    assert.equal(ask(doc(prose, 'git commit -m')).allow, true, prose);
+    assert.equal(ask(doc(prose, 'cb tell lead@pc')).allow, true, prose);
+    assert.equal(ask(doc(prose, 'cd /c/w/x && gh pr create --base main --title "t" --body')).allow, true, prose);
   }
-  // the same text through the other message commands that take a heredoc this way
-  assert.equal(ask(doc('- unset CB_ROLE, dropped the env copy', 'git commit -m')).allow, true);
-  assert.equal(ask(doc("- Ahmed's `x ?? []` and unset CB_AGENT", 'cb tell lead@pc')).allow, true);
-  assert.equal(ask(doc('- unset CB_AGENT', 'cd /c/w/x && gh pr create --base main --title "t" --body')).allow, true);
+});
+
+test('#5941: a command that names a seat variable keeps every body read as code (PR 325 ruling): write that text with the editor tool', () => {
+  for (const prose of [
+    "unset CB_AGENT in that seat's shell, or run cb relay --agent <kind>",
+    '- a lead\'s env holding CB_AGENT: remove it',
+    'CB_ROLE=lead is a role',
+  ]) {
+    const r = ask(doc(`## What\n${prose}`));
+    assert.equal(r.allow, false, prose);
+    assert.match(String(r.reason), /CB_ROLE or CB_AGENT/);
+  }
+  // naming a variable elsewhere in the command only brings back the old reading of the bodies: this one has nothing to refuse
+  assert.equal(ask(`${doc('- dropped the env copy')} # CB_ROLE`).allow, true, 'a comment that only names it is no change');
+  assert.equal(ask(doc('- dropped the env copy', 'git commit -m') + '; export CB_ROLE=x').allow, false);
 });
 
 test('#5941: text that runs stays refused: unquoted heredocs, substitutions beside the body, text after it, another reader', () => {

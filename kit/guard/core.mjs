@@ -5826,14 +5826,18 @@ function bodyEnd(text, at, ps) {
 }
 // A here-document body inside a substitution is read as code (PR 325's ruling: a body is not told from commands), except the
 // message text the first reading already dropped (#5941): a typed command's `gh pr create --body "$(cat <<'EOF' ... EOF)"`,
-// whose prose ('s, backticks, words like unset) was read as a substitution of its own and refused. Only what stripMessages
-// drops is left out (its text-writer rule, linear): a quoted heredoc whose cat feeds a message command's argument. A script
-// file's text (typed false) is left whole, as before (#4758).
+// whose prose ('s, backticks) was read as a substitution of its own and refused. Only what stripMessages drops is left out
+// (its text-writer rule, linear): a quoted heredoc whose cat feeds a message command's argument. Kept as the ruling has it:
+// a command that names a seat variable anywhere (a body that talks of unset CB_ROLE) still has every body read as code, a
+// script file's text (typed false) stays whole (#4758), and a command over MESSAGE_DOC_MAX is read as before, so the extra
+// reading is bounded and the linear-time pins stay as they are.
+const MESSAGE_DOC = /"\$\([ \t]*cat[ \t]*<<-?[ \t]*['"]/;
+const MESSAGE_DOC_MAX = 32768;
 function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false) {
   const outside = cut(command), joined = joinLines(command);
   const own = seatVarChangeOne(command, outside, typed, ps) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed, ps));
   if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
-  const scanned = typed ? seatText(outside) : outside;
+  const scanned = typed && command.length <= MESSAGE_DOC_MAX && MESSAGE_DOC.test(outside) && !SEAT_VARS.test(command) ? seatText(outside) : outside;
   // a body left unread at the depth limit is refused, not passed
   if (depth >= SUBSTITUTION_DEPTH) return substitutionBodies(scanned, ps).length > 0 ? SEAT_VARS_CHANGE : null;
   for (const body of substitutionBodies(scanned, ps)) {
