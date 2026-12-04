@@ -1168,6 +1168,26 @@ export function protectedPush(cmd, list) {
   if (!list.length) return null;
   const hit = (b) => list.some((e) => (e.includes('*') ? globRe(e).test(b) : e === b));
   const text = unbrace(cmd); // #4661: once, for both scans
+  // #6303: the word reader above pairs a quote inside a $( ) with the one outside it, so bash -c "$(echo "git push origin main")"
+  // reads as the word $(echo git and no git. Each $( ) body (quotes inside start afresh, as substitutionBodies reads them) is
+  // read as a command of its own, nested ones in turn, to the depth and the size the seat-variable rule reads (below)
+  const budget = { left: 8 * text.length + 4000 };
+  const walk = (t, depth) => {
+    const found = pushIn(t, hit, list);
+    if (found) return found;
+    const bodies = /\$\(|`/.test(t) ? substitutionBodies(stripMessages(t)) : [];
+    if (depth >= SUBSTITUTION_DEPTH) return bodies.length ? '$' : null; // left unread: the branch is unknown, refused
+    for (const body of bodies) {
+      budget.left -= body.length;
+      if (budget.left < 0) return '$';
+      const inner = walk(body, depth + 1);
+      if (inner) return inner;
+    }
+    return null;
+  };
+  return walk(text, 0);
+}
+function pushIn(text, hit, list) {
   const pushed = (w, j) => {
     const { words, del } = pushArgs(w, j);
     // the shell fills in a $ word: the branch is unknown here. The remote too: an unquoted $R can split into two words
