@@ -90,6 +90,7 @@ function bashReader(text) {
   let plainTo = 0; // the line already checked for a #, so many of them on one line are checked once
   const r = {
     open: [],
+    openAt: [], // #6276: where each open one starts, as open: the text before it says what reads its output
     low: 0, // the fewest open since the caller last set it
     unchecked: 0,
     unsure: false,
@@ -100,8 +101,8 @@ function bashReader(text) {
     skip(to) { i = to; },
     read(to) {
       const { open } = r;
-      const push = (e) => { open.push(e); if (e === 'g' || e === 'x') r.unchecked++; };
-      const close = () => { const e = open.pop(); if (e === 'g' || e === 'x') r.unchecked--; r.low = Math.min(r.low, open.length); };
+      const push = (e) => { open.push(e); r.openAt.push(i); if (e === 'g' || e === 'x') r.unchecked++; };
+      const close = () => { const e = open.pop(); r.openAt.pop(); if (e === 'g' || e === 'x') r.unchecked--; r.low = Math.min(r.low, open.length); };
       const lost = () => { r.unsure = true; };
       const startsWord = () => i === 0 || WORD_START.test(text[i - 1]);
       while (i < to && !r.unsure) {
@@ -359,7 +360,77 @@ function stripMessagesOnce(cmd, inner) {
   const docs = [];
   const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) ? `${line}\n${id}` : all), docs);
-  return stripMessageArgs(text, docs, inner);
+  const out = stripMessageArgs(text, docs, inner);
+  // #6276: a message command's output is not always text: git commit prints its subject line, which a shell it is piped to
+  // (or eval, sh -c, source, xargs) runs. Then none of the text is dropped: it is read as the code it may be.
+  return messageFed(out) ? cmd : out;
+}
+
+// #6276: where the output of a message command (read from `from`, the end of its head) goes. Quoted words are stepped over
+// whole; scanning stops at the first ; & | newline or ) that no quote holds. 'pipe' / 'close' / 'end' say which, and 'open'
+// that a quote or a substitution among the words cannot be followed (read as: it feeds a shell).
+const DQ = /"(?:[^"\\]|\\[\s\S])*"/y;
+const SQ = /'[^']*'/y;
+const ARG_STOP = /["'\x60;&|\n)]|\$\(|[<>]\(/g;
+function afterArgs(text, from) {
+  for (let i = from; ;) {
+    ARG_STOP.lastIndex = i;
+    const m = ARG_STOP.exec(text);
+    if (!m) return { sep: 'end' };
+    const k = m.index, c = m[0];
+    if (c === '"' || c === "'") {
+      const re = c === '"' ? DQ : SQ;
+      re.lastIndex = k;
+      if (!re.test(text)) return { sep: 'open' };
+      i = re.lastIndex;
+    } else if (c === '`' || c.length === 2) return { sep: 'open' }; // a substitution among the unquoted words: it runs
+    else if (c === ';' || c === '\n') return { sep: 'end' };
+    else if (c === '&') {
+      if (text[k - 1] === '>' && /^(?:\d+|-)(?![\w])/.test(text.slice(k + 1, k + 4))) { i = k + 1; continue; } // 2>&1, >&2: no command ends
+      return { sep: 'end' }; // && and a lone & start another command
+    } else if (c === '|') {
+      if (text[k + 1] === '|') return { sep: 'end' };
+      return { sep: 'pipe', after: text[k + 1] === '&' ? k + 2 : k + 1 };
+    } else return { sep: 'close', at: k }; // )
+  }
+}
+// what a message command's output may be piped to: commands that only show it. Anything else (a shell, xargs, tee into a
+// script, awk or sed that can run it) is read as feeding a shell. An allowlist: a new name is a decision, not a gap.
+const SHOWS_ONLY = /^(?:tail|head|wc|cat|grep|cut|sort|uniq)$/;
+const PIPE_WORD = /[ \t]*([^\s;&|()<>"'\x60]*)/y;
+// what may read a $( ) that ends with a message command, by the text before the $(: an assignment, echo or printf, or the
+// text of another message command (cb add p "$(cb add ...)")
+const OUTPUT_KEPT = [/(?:^|[\s;&|(])[A-Za-z_]\w*=["']?$/, /(?:^|[\s;&|(])(?:echo|printf)[ \t]+(?:-\w+[ \t]+)*["']?$/, MESSAGE_ARG];
+function messageFed(text) {
+  const heads = new RegExp(MESSAGE_HEAD, 'g');
+  if (!heads.test(text)) return false;
+  heads.lastIndex = 0;
+  const bash = bashReader(text);
+  for (let m; (m = heads.exec(text));) {
+    bash.read(m.index);
+    if (bash.unsure) return false; // from here nothing is dropped as text by the arguments' reader either
+    if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) continue; // not a command: the words of one
+    for (let from = m.index + m[0].length; ;) {
+      const s = afterArgs(text, from);
+      if (s.sep === 'open') return true;
+      if (s.sep === 'end') break;
+      if (s.sep === 'pipe') {
+        PIPE_WORD.lastIndex = s.after;
+        const w = PIPE_WORD.exec(text);
+        if (!SHOWS_ONLY.test(w[1])) return true;
+        from = PIPE_WORD.lastIndex;
+        continue;
+      }
+      // a ) ends the group or substitution the command is in
+      if (!bash.open.length) break;
+      const at = bash.openAt.at(-1);
+      if (text[at] === '(' && text[at - 1] !== '<' && text[at - 1] !== '>') { from = s.at + 1; continue; } // ( ) group: its output goes on
+      const before = text.slice(Math.max(0, at - 200), at);
+      if (OUTPUT_KEPT.some((re) => re.test(before))) break;
+      return true;
+    }
+  }
+  return false;
 }
 
 // the $( ) and backtick parts of a double-quoted word, alone in quotes; null when they cannot be told apart from its words
