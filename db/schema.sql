@@ -7144,14 +7144,16 @@ create table if not exists cb.leases (
 );
 
 -- {"token"} when taken; else {"holder", "left_s"}: who has it and for how long unless renewed
-create function cb.lease_take(name text, holder text) returns jsonb language plpgsql as $$
+-- gone (#6356): the holder the caller has found no longer running on its own machine (cli/lease.ts holderGone): that holder's lease
+-- is taken over now, not after its 180 s. Only a holder named exactly; any other is refused as before.
+create function cb.lease_take(name text, holder text, gone text default null) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare t uuid := gen_random_uuid(); l cb.leases;
 begin
   perform cb._supervisor_only();
   insert into cb.leases as x (name, holder, token, expires_at) values (name, holder, t, now() + interval '180 seconds')
   on conflict on constraint leases_pkey do update set holder = excluded.holder, token = excluded.token, expires_at = excluded.expires_at
-   where x.expires_at <= now() or x.holder = excluded.holder;
+   where x.expires_at <= now() or x.holder = excluded.holder or (gone is not null and x.holder = gone);
   if found then return jsonb_build_object('token', t); end if;
   select * into l from cb.leases x where x.name = name;
   return jsonb_build_object('holder', l.holder, 'left_s', ceil(extract(epoch from l.expires_at - now()))::int);

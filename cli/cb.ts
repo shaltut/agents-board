@@ -3,6 +3,7 @@
 import { parseArgs } from 'node:util';
 import { homedir, tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { runDaemon } from './daemon.ts';
 import { dirname, join, resolve } from 'node:path';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -1058,8 +1059,7 @@ ${body}`, json: pg };
     }
     case 'supervise': { // the supervisor daemon (node cli/supervise.ts), run in herdr tab `supervisor` on the PC
       const flags = [...(o['dry-run'] ? ['--dry-run'] : []), ...(o.once ? ['--once'] : [])];
-      const r = spawnSync(process.execPath, [...process.execArgv, join(import.meta.dirname, 'supervise.ts'), ...flags], { stdio: 'inherit' });
-      return { code: r.status ?? 1 };
+      return { code: await runDaemon(join(import.meta.dirname, 'supervise.ts'), flags) }; // #6356: it stays until the child has given the lease back
     }
     case 'doctor':
       return doctorCmd({ root: o.root, manifest: o.manifest });

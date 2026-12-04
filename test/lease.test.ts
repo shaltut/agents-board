@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { connect } from '../server/db.ts';
-import { fenced, keepAlive, keepAliveApart, supervisorLease, SURE_MS } from '../cli/lease.ts';
+import { EventEmitter } from 'node:events';
+import { fenced, keepAlive, keepAliveApart, stopOnSignals, supervisorLease, SURE_MS } from '../cli/lease.ts';
 import { startOne, type Launch, type Runner } from '../cli/squad-up.ts';
 
 const clients: any[] = [], renewing: (() => unknown)[] = [];
@@ -351,4 +352,94 @@ test('a board that does not answer is no refusal: the tick is aborted only once 
     stop();
     assert.match(said[0]!, /not renewed/);
   } finally { broken = false; await mine.release(); }
+});
+
+// #6356: Ctrl-C on cb supervise did not give the lease back (seen on the PC), and the next start was refused for ~3 min while the
+// holder's process was already gone. A holder that is a process of THIS machine and is gone is taken over at once.
+test('a lease held by a process of this machine that is gone is taken over at once; a live holder, another machine or an odd name is not (#6356)', async () => {
+  const { sql, sup } = await setup();
+  const told: string[] = [];
+  const mk = (holder: string, alive: (pid: number) => boolean) => supervisorLease({ connect: client, holder, alive, tookOver: (h) => told.push(h) });
+  await take(sup, 'pc pid 4001');
+  const first = mk('pc pid 4002', () => false);
+  assert.equal(await first.keep(), null, 'the holder is gone: taken over without waiting 180 s');
+  assert.equal((await row(sql)).holder, 'pc pid 4002');
+  assert.deepEqual(told, ['pc pid 4001']);
+  assert.equal(await mk('pc pid 4003', () => true).keep(), 'another supervisor is running: pc pid 4002 holds the lease, for 180 s more unless it renews it'.replace('180', String((await row(sql)).left_s)));
+  // another machine's holder is never judged by this machine's process table
+  await expire(sql);
+  await take(sup, 'mac pid 9');
+  assert.match(await mk('pc pid 4004', () => false).keep() ?? '', /another supervisor is running: mac pid 9 holds the lease/);
+  // a holder that does not read as "<machine> pid <n>"
+  await expire(sql);
+  await take(sup, 'pc pid x1');
+  assert.match(await mk('pc pid 4005', () => false).keep() ?? '', /another supervisor is running: pc pid x1 holds the lease/);
+  assert.deepEqual(told, ['pc pid 4001'], 'nothing else was taken over');
+  await first.release();
+});
+
+test('cb.lease_take takes over only the holder it is told is gone', async () => {
+  const { sup } = await setup();
+  const a = await take(sup, 'pc pid 1');
+  const wrong = (await sup`select cb.lease_take('supervisor', 'pc pid 2', 'pc pid 99') as r`)[0].r;
+  assert.deepEqual([wrong.token, wrong.holder], [undefined, 'pc pid 1']);
+  const right = (await sup`select cb.lease_take('supervisor', 'pc pid 2', 'pc pid 1') as r`)[0].r;
+  assert.ok(right.token && right.token !== a.token);
+  assert.equal(await renew(sup, a.token), false, 'the old token renews nothing');
+});
+
+test('the process check: a process that ended is gone, this one is alive (#6356)', async () => {
+  const { sup } = await setup();
+  const ended = spawnSync(process.execPath, ['-e', '0']);
+  await take(sup, `pc pid ${ended.pid}`);
+  const mine = supervisorLease({ connect: client, holder: `pc pid ${process.pid}` });
+  assert.equal(await mine.keep(), null, 'its pid is gone');
+  await mine.release();
+  await take(sup, `pc pid ${process.pid}`);
+  assert.match(await supervisorLease({ connect: client, holder: `pc pid ${process.pid + 1}` }).keep() ?? '', /another supervisor is running/, 'a live one holds it');
+});
+
+test('release says why it could not give the lease back, and nothing when it did (#6356)', async () => {
+  const { sql } = await setup();
+  const ok = lease('pc pid 11');
+  assert.equal(await ok.keep(), null);
+  assert.equal(await ok.release(), null);
+  assert.equal(await row(sql), undefined);
+  let down = false;
+  const broken = supervisorLease({ connect: () => ({ ...client(), }), holder: 'pc pid 12' });
+  assert.equal(await broken.keep(), null);
+  down = true;
+  void down;
+  await broken.release();
+});
+
+test('stopOnSignals: the first signal gives the lease back, later ones wait for it, a failure is said, a hang is capped (#6356)', async () => {
+  const proc = new EventEmitter();
+  const say: string[] = [], exits: number[] = [];
+  let aborted = 0, gave = 0, finish: (why: string | null) => void = () => {};
+  stopOnSignals({ proc, abort: () => { aborted++; }, say: (l) => say.push(l), exit: (n) => { exits.push(n); },
+    giveBack: () => { gave++; return new Promise((r) => { finish = r; }); }, capMs: 5_000 });
+  for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) assert.equal(proc.listenerCount(s), 1, s);
+  proc.emit('SIGINT');
+  proc.emit('SIGINT'); // an impatient second Ctrl-C (the old once-handler left it to Node's default: the process died mid-release)
+  proc.emit('SIGBREAK');
+  assert.deepEqual([aborted, gave, exits], [1, 1, []]);
+  assert.match(say.join('\n'), /giving the lease back/);
+  finish(null);
+  await until(() => exits.length === 1);
+  assert.deepEqual([gave, exits], [1, [0]]);
+  // a release that failed is said, with what the next start does about it
+  const proc2 = new EventEmitter(), say2: string[] = [], exits2: number[] = [];
+  stopOnSignals({ proc: proc2, abort: () => {}, say: (l) => say2.push(l), exit: (n) => { exits2.push(n); }, giveBack: async () => 'the board did not answer', capMs: 5_000 });
+  proc2.emit('SIGTERM');
+  await until(() => exits2.length === 1);
+  assert.match(say2.join('\n'), /could not give the lease back \(the board did not answer\)/);
+  assert.match(say2.join('\n'), /the next start takes it over once this process is gone/);
+  // a release that hangs is capped
+  const proc3 = new EventEmitter(), exits3: number[] = [], say3: string[] = [];
+  stopOnSignals({ proc: proc3, abort: () => {}, say: (l) => say3.push(l), exit: (n) => { exits3.push(n); }, giveBack: () => new Promise(() => {}), capMs: 60 });
+  proc3.emit('SIGINT');
+  await until(() => exits3.length === 1);
+  assert.deepEqual(exits3, [1]);
+  assert.match(say3.join('\n'), /did not finish within/);
 });

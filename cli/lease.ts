@@ -23,6 +23,19 @@ const ANSWER_MS = 20_000;
 export const UNTIL = 0, REFUSED = 1;
 const msg = (e: unknown) => ((e as Error)?.message ?? String(e)).trim();
 
+/** A process of this machine is running: signal 0 only asks. EPERM is a process that exists but is not ours. */
+export const pidAlive = (pid: number): boolean => {
+  try { process.kill(pid, 0); return true; } catch (e: any) { return e?.code === 'EPERM'; }
+};
+
+/** The holder a refused take names ("<machine> pid <n>") is a process of THIS machine (the one that holds mine) and is gone: its lease
+ *  is of no use to anyone, and waiting out its 180 s only keeps the next start refused (#6356). Any other shape, or another machine's
+ *  holder, is never judged here: a process table says nothing about them. A pid that was reused reads as alive: it waits, as before. */
+export function holderGone(theirs: string, mine: string, alive: (pid: number) => boolean): boolean {
+  const t = /^(.+) pid (\d+)$/.exec(theirs), m = /^(.+) pid \d+$/.exec(mine);
+  return !!t && !!m && t[1] === m[1] && !alive(Number(t[2]));
+}
+
 export type Lease = {
   /** null: held now (taken or renewed); else why it is not ours. Throws when the board does not answer. */
   keep: () => Promise<string | null>;
@@ -33,11 +46,13 @@ export type Lease = {
   sure: () => boolean;
   /** until when that holds, ms since 1970 */
   sureUntil: () => number;
-  release: () => Promise<void>;
+  /** null: given back (or not ours any more); else why the board could not be asked: the lease then runs out by itself */
+  release: () => Promise<string | null>;
 };
 
 /** token: a lease just taken elsewhere (the renewal thread is given the main thread's). */
-export function supervisorLease(o: { connect: () => any; holder: string; clock?: () => number; token?: string; sureMs?: number }): Lease {
+export function supervisorLease(o: { connect: () => any; holder: string; clock?: () => number; token?: string; sureMs?: number;
+  alive?: (pid: number) => boolean; tookOver?: (from: string) => void }): Lease {
   const clock = o.clock ?? Date.now, sureMs = o.sureMs ?? SURE_MS;
   let sql = o.connect(), token: string | null = o.token ?? null, sureFrom = o.token ? clock() : -Infinity, givenBack = false;
   const ask = async (query: (s: any) => PromiseLike<any>) => {
@@ -55,7 +70,12 @@ export function supervisorLease(o: { connect: () => any; holder: string; clock?:
         if (token) {
           if (!await ask((s) => call('lease_renew', { name: 'supervisor', token }, s))) return "the supervisor lease is no longer this supervisor's: another took it";
         } else {
-          const r = await ask((s) => call('lease_take', { name: 'supervisor', holder: o.holder }, s));
+          let r = await ask((s) => call('lease_take', { name: 'supervisor', holder: o.holder }, s));
+          if (!r.token && holderGone(String(r.holder), o.holder, o.alive ?? pidAlive)) { // #6356: the holder's process is gone: take over
+            const gone = String(r.holder);
+            const again = await ask((s) => call('lease_take', { name: 'supervisor', holder: o.holder, gone }, s));
+            if (again.token) { r = again; o.tookOver?.(gone); }
+          }
           if (!r.token) return `another supervisor is running: ${r.holder} holds the lease, for ${r.left_s} s more unless it renews it`;
           token = r.token;
         }
@@ -74,8 +94,10 @@ export function supervisorLease(o: { connect: () => any; holder: string; clock?:
     async release() { // at exit: the next start need not wait the lease out. A board that is away: it runs out by itself
       const mine = token;
       givenBack = true; token = null; // at once: neither the timer nor the loop asks for it while it goes
-      if (mine) await ask((s) => call('lease_release', { name: 'supervisor', token: mine }, s)).catch(() => {});
+      let why: string | null = null;
+      if (mine) await ask((s) => call('lease_release', { name: 'supervisor', token: mine }, s)).catch((e) => { why = msg(e); });
       await sql.end({ timeout: 5 }).catch(() => {});
+      return why;
     },
   };
 }
@@ -151,4 +173,27 @@ export function fenced(run: Runner, renewal: () => { beat(): void; sure(): boole
     }
     return run(m, args, timeout);
   };
+}
+
+/** Stopped by hand (Ctrl-C, SIGTERM, a closed pane): the tick is aborted and the lease given back, so the next start need not wait it
+ *  out. The handler stays: a second Ctrl-C while the lease is going back (the pane's prompt may already be back) used to meet a
+ *  once-handler that was spent, and Node's default ended the process before the release landed (#6356). A release that fails is said,
+ *  and one that hangs is cut at capMs: the process ends either way. */
+export function stopOnSignals(o: { proc: { on: (sig: any, fn: () => void) => unknown }; giveBack: () => Promise<string | null>; abort: () => void;
+  say: (line: string) => void; exit: (code: number) => void; capMs?: number; signals?: string[] }) {
+  let stopping = false;
+  const onStop = () => {
+    if (stopping) { o.say('still giving the lease back: one moment'); return; }
+    stopping = true;
+    o.say('stopping: giving the lease back');
+    o.abort();
+    const cap = o.capMs ?? 25_000;
+    const timer = setTimeout(() => { o.say(`giving the lease back did not finish within ${Math.round(cap / 1000)} s: it runs out by itself`); o.exit(1); }, cap);
+    timer.unref?.();
+    o.giveBack().then((why) => {
+      if (why) o.say(`could not give the lease back (${why}): the next start takes it over once this process is gone, or when it runs out`);
+    }, (e) => o.say(`could not give the lease back (${msg(e)}): the next start takes it over once this process is gone, or when it runs out`))
+      .finally(() => { clearTimeout(timer); o.exit(0); });
+  };
+  for (const sig of o.signals ?? ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) o.proc.on(sig, onStop);
 }
