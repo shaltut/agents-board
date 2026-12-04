@@ -25,7 +25,7 @@ import { getAdapter } from './agents/index.ts';
 import { HERDR_NAMED, herdrNameForPane, nameForUnnamed, namelessDead, readRunningModel, unnamedAgentInPane, watchdogStep, type Watch } from './relay-seat.ts';
 import { locateSeat, paneNow, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
 import { herdrName, realRun } from './squad-up.ts';
-import { clearRefusal, refusalWords, tellRefusal, type AgentSource } from './relay-refusal.ts';
+import { asAgentSource, clearRefusal, refusalWords, tellRefusal, type AgentSource } from './relay-refusal.ts';
 import { watchCrashes } from './relay-crash.ts';
 import { clearClaudeEndpoint, probeSocket, readClaudeEndpoint, relaunchEnv, socketExists, writeClaudeEndpoint } from './agents/claude.ts';
 import type { SeatHandle } from './agents/types.ts';
@@ -65,8 +65,12 @@ const log = (m: string) => { try { appendFileSync(LOG, `${new Date().toISOString
 
 const AGENT = flag('--agent') || process.env.CB_AGENT || 'claude';
 // #6212: which input gave it, for the refusal's words; the detached child that tells the board is passed it
-const SOURCE = (flag('--agent-source') as AgentSource | undefined) ?? (flag('--agent') ? '--agent' : process.env.CB_AGENT ? 'CB_AGENT' : undefined);
-const SOURCE_ARGS = SOURCE ? ['--agent-source', SOURCE] : [];
+// --agent-source comes from the launcher's argv: only the two known sources count, anything else is no source (old words)
+const GIVEN_SOURCE = flag('--agent-source');
+const SOURCE: AgentSource | undefined = GIVEN_SOURCE !== undefined ? asAgentSource(GIVEN_SOURCE)
+  : flag('--agent') ? '--agent' : process.env.CB_AGENT ? 'CB_AGENT' : undefined;
+// always passed on: a child told nothing would read the --agent the launcher gives it as the source
+const SOURCE_ARGS = ['--agent-source', SOURCE ?? 'none'];
 // an agent this relay cannot serve (no adapter, not installed, its MCP gate shut here): never served as Claude. #4429: the
 // seat's project hears it on the board once (relay-refusal.ts), from a detached --child: the installed SessionStart hook
 // runs this file itself as the launcher, and a hook never waits on the board or fails its session. So the launcher

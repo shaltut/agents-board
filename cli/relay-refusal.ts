@@ -6,6 +6,9 @@ import { call } from './board.ts';
 
 /** Which input gave the agent name (#6212): the --agent flag or the variable named CB_AGENT; none = the pane's binding. */
 export type AgentSource = '--agent' | 'CB_AGENT';
+/** The two known sources, or undefined for anything else: a value a launcher or a process argument carries is text, and
+ *  this text goes to the project's leads in the refusal's words (#6212 review). */
+export const asAgentSource = (v: unknown): AgentSource | undefined => (v === '--agent' || v === 'CB_AGENT' ? v : undefined);
 type Opts = { env?: NodeJS.ProcessEnv; installed?: ReadonlySet<AgentKind>; source?: AgentSource };
 
 /** Why the relay refuses `kind`, in plain words for the board, or null when it may start. Never the adapter's own
@@ -13,12 +16,13 @@ type Opts = { env?: NodeJS.ProcessEnv; installed?: ReadonlySet<AgentKind>; sourc
 export function refusalWords(kind: string, o: Opts = {}): string | null {
   try { getAdapter(kind, o); return null; } catch {}
   if (!isAgentKind(kind)) {
-    if (!o.source) return 'the pane names an agent the board does not know';
+    const source = asAgentSource(o.source); // never the caller's text itself
+    if (!source) return 'the pane names an agent the board does not know';
     // #6212: a lead's env holding its own seat name read as a broken pane and sent seats to fix it. The name is not echoed
     // (it is whatever the input said); an @ is the sign of a seat name
     const what = kind.includes('@') ? 'holds a seat name (it has an @), not an agent kind' : 'names no agent kind the board knows';
-    const fix = o.source === 'CB_AGENT' ? "unset CB_AGENT in that seat's shell, or run cb relay --agent <kind>" : 'run cb relay --agent <kind>';
-    return `${o.source} ${what} (${AGENT_KINDS.join(', ')}); ${fix}`;
+    const fix = source === 'CB_AGENT' ? "unset CB_AGENT in that seat's shell, or run cb relay --agent <kind>" : 'run cb relay --agent <kind>';
+    return `${source} ${what} (${AGENT_KINDS.join(', ')}); ${fix}`;
   }
   // refused with this env but served once the gate names it: the gate is the reason
   const gateOnly = (() => { try { getAdapter(kind, { ...o, env: { CB_MCP_GATE_OK: kind } }); return true; } catch { return false; } })();
