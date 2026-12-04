@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { herdrNameForPane, namelessDead, watchdogStep, START_GRACE_MS } from '../cli/relay-seat.ts';
+import { herdrNameForPane, nameForUnnamed, namelessDead, unnamedAgentInPane, watchdogStep, START_GRACE_MS } from '../cli/relay-seat.ts';
 import { seatKey } from '../cli/bridge.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { main } from '../cli/agents/seat-prestart.ts';
@@ -97,4 +97,24 @@ test('relay.ts: an agy relay whose agent never registers leaves after the start 
     if (relay.exitCode === null) relay.kill();
     for (const f of files) fs.rmSync(f, { force: true });
   }
+});
+
+// #6177: a codex typed by hand has no herdr name; the relay names it instead of reading the name an earlier relay kept
+test('unnamedAgentInPane and nameForUnnamed (#6177)', () => {
+  const list = { result: { agents: [{ pane_id: 'w7:pJ', agent: 'codex' }, { name: 'w1', pane_id: 'w7:pG', agent: 'codex' },
+    { pane_id: 'w7:pK', agent: 'claude' }, { name: '', pane_id: 'w7:pL', agent: 'codex' }] } };
+  assert.equal(unnamedAgentInPane(list, 'w7:pJ', 'codex'), true);
+  assert.equal(unnamedAgentInPane(list, 'w7:pL', 'codex'), true, 'an empty name is no name');
+  assert.equal(unnamedAgentInPane(list, 'w7:pG', 'codex'), false, 'a named agent');
+  assert.equal(unnamedAgentInPane(list, 'w7:pJ', 'agy'), false, 'another kind');
+  assert.equal(unnamedAgentInPane(list, 'w7:pK', 'codex'), false, 'a Claude agent is not a codex seat');
+  assert.equal(unnamedAgentInPane(list, 'w9:p9', 'codex'), false);
+  assert.equal(unnamedAgentInPane(null, 'w7:pJ', 'codex'), false);
+  assert.equal(nameForUnnamed(list, 'w3', 'W3@dev-vps'), 'w3', 'the name an earlier relay kept');
+  assert.equal(nameForUnnamed(list, undefined, 'W3@dev-vps'), 'w3', 'else the seat name before the @');
+  assert.equal(nameForUnnamed(list, undefined, 'Ihop B1.x@dev-vps'), 'ihop-b1-x', 'in herdr\'s alphabet');
+  assert.equal(nameForUnnamed(list, 'w1', 'W3@dev-vps'), 'w3', 'a kept name a live agent holds is skipped');
+  assert.equal(nameForUnnamed(list, 'w1', 'W1@dev-vps'), null, 'nothing free: the relay cannot name it');
+  assert.equal(nameForUnnamed(list, '9bad', '9@x'), null, 'a name must start with a letter');
+  assert.equal(nameForUnnamed(list, undefined, undefined), null);
 });
