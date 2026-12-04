@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { herdrNameForPane, nameForUnnamed, namelessDead, unnamedAgentInPane, watchdogStep, START_GRACE_MS } from '../cli/relay-seat.ts';
 import { seatKey } from '../cli/bridge.ts';
+import { herdrName } from '../cli/squad-up.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { main } from '../cli/agents/seat-prestart.ts';
 
@@ -110,11 +111,11 @@ test('unnamedAgentInPane and nameForUnnamed (#6177)', () => {
   assert.equal(unnamedAgentInPane(list, 'w7:pK', 'codex'), false, 'a Claude agent is not a codex seat');
   assert.equal(unnamedAgentInPane(list, 'w9:p9', 'codex'), false);
   assert.equal(unnamedAgentInPane(null, 'w7:pJ', 'codex'), false);
-  assert.equal(nameForUnnamed(list, 'w3', 'W3@dev-vps'), 'w3', 'the name an earlier relay kept');
-  assert.equal(nameForUnnamed(list, undefined, 'W3@dev-vps'), 'w3', 'else the seat name before the @');
-  assert.equal(nameForUnnamed(list, undefined, 'Ihop B1.x@dev-vps'), 'ihop-b1-x', 'in herdr\'s alphabet');
-  assert.equal(nameForUnnamed(list, 'w1', 'W3@dev-vps'), 'w3', 'a kept name a live agent holds is skipped');
-  assert.equal(nameForUnnamed(list, 'w1', 'W1@dev-vps'), null, 'nothing free: the relay cannot name it');
-  assert.equal(nameForUnnamed(list, '9bad', '9@x'), null, 'a name must start with a letter');
+  assert.equal(nameForUnnamed(list, 'w3', herdrName('W3@dev-vps')), 'w3', 'the name an earlier relay kept');
+  assert.equal(nameForUnnamed(list, undefined, herdrName('W3@dev-vps')), 'w3-dev-vps', 'else the name squad-up gives the seat: the supervisor finds it by that');
+  assert.equal(nameForUnnamed(list, undefined, herdrName('Ihop B1.x@dev-vps')), 'ihop-b1-x-dev-vps', 'in herdr\'s alphabet');
+  assert.equal(nameForUnnamed(list, 'w1', herdrName('W3@dev-vps')), 'w3-dev-vps', 'a kept name a live agent holds is skipped');
+  assert.equal(nameForUnnamed(list, 'w1', 'w1'), null, 'nothing free: the relay cannot name it');
+  assert.equal(nameForUnnamed(list, '9bad', herdrName('9@x')), null, 'a name must start with a letter');
   assert.equal(nameForUnnamed(list, undefined, undefined), null);
 });

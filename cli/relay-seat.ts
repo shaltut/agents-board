@@ -57,12 +57,12 @@ export function unnamedAgentInPane(list: unknown, pane: string, agent: string): 
 
 const HERDR_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 
-/** #6177: the name to give such an agent: the one this seat's earlier relay kept (the one the squad's supervisor and the
- *  lead address it by), else the seat's name before the @ in herdr's alphabet (squad-up's herdrName). Null when neither is
- *  a valid herdr name, or a live agent already holds it: the relay then cannot name the agent and says so. */
-export function nameForUnnamed(list: unknown, kept: string | undefined, actor: string | undefined): string | null {
+/** #6177: the name to give such an agent: the one this seat's earlier relay kept (what its pane was called, as W1, W2 and W4
+ *  on dev-vps still are), else derived (squad-up's herdrName of the seat's name, which the supervisor addresses it by; the
+ *  caller passes it, so there is one rule). Null when neither is a valid herdr name or a live agent already holds it: the
+ *  relay then cannot name the agent and says so. */
+export function nameForUnnamed(list: unknown, kept: string | undefined, derived: string | undefined): string | null {
   const agents = (list as any)?.result?.agents ?? (list as any)?.agents;
   const held = new Set(Array.isArray(agents) ? agents.map((x: any) => x?.name).filter((n: unknown) => typeof n === 'string') : []);
-  const fromActor = actor ? actor.split('@')[0]!.toLowerCase().replace(/[^a-z0-9_-]/g, '-') : undefined;
-  return [kept, fromActor].find((n) => n && HERDR_NAME.test(n) && !held.has(n)) ?? null;
+  return [kept, derived].find((n) => n && HERDR_NAME.test(n) && !held.has(n)) ?? null;
 }

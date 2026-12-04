@@ -27,15 +27,18 @@ after(async () => {
   await sql?.end();
 });
 
-test('#6177: a relay started by hand for an unnamed codex agent names it after the seat and stays up', { timeout: 120_000 }, async () => {
-  sql = await freshDb();
+// kept: the name the seat's earlier relay left in its .where file (that agent is gone). None: the relay reads the pane's binding
+// from the board and names the agent as squad-up would (review of PR 406: no heartbeat has told it the seat's name yet).
+const CASES: [string, string | null, string][] = [['with the name an earlier relay kept', 'w3', 'w3'], ['with no name kept: after the seat, as squad-up names it', null, 'w3-testbox']];
+for (const [what, kept, expected] of CASES) test(`#6177: a relay started by hand for an unnamed codex agent names it and stays up, ${what}`, { timeout: 120_000 }, async () => {
+  sql ??= await freshDb();
   const dir = mkdtempSync(join(tmpdir(), 'cb-unnamed-')); files.push(dir);
-  const pane = `un-a-${process.pid}`, key = seatKey('testbox', pane);
+  const pane = `un-${kept ?? 'x'}-${process.pid}`, key = seatKey('testbox', pane);
   const paneFile = join(dir, 'pane'), nameFile = join(dir, 'name'), calls = join(dir, 'calls');
   files.push(...['pid', 'log', 'held', 'refused', 'receipt', 'restart'].map((e) => join(tmpdir(), `cb-relay-${key}.${e}`)), whereFile('testbox', pane), bridgeFiles(key).info);
   const log = join(tmpdir(), `cb-relay-${key}.log`), lock = join(tmpdir(), `cb-relay-${key}.pid`);
   writeFileSync(paneFile, pane); // the agent is in the pane, with no herdr name
-  writeWhere('testbox', pane, { name: 'w3' }); // what the seat's earlier relay kept: that agent is gone
+  if (kept) writeWhere('testbox', pane, { name: kept }); // what the seat's earlier relay kept: that agent is gone
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.iam('testbox', ${pane}, 'W3@testbox', 'demo', 'builder', null, null, null, 'codex')`;
   const relay = spawn(process.execPath, ['cli/relay.ts', '--child', '--pane', pane, '--agent', 'codex'], { stdio: 'ignore',
@@ -46,8 +49,8 @@ test('#6177: a relay started by hand for an unnamed codex agent names it after t
   relays.push(relay);
   const logText = () => existsSync(log) ? readFileSync(log, 'utf8') : '';
   assert.ok(await until(() => existsSync(nameFile)), `the relay names the agent: ${logText()}`);
-  assert.equal(readFileSync(nameFile, 'utf8'), 'w3', 'after the seat (the name its earlier relay kept)');
-  assert.equal(readWhere('testbox', pane).name, 'w3');
+  assert.equal(readFileSync(nameFile, 'utf8'), expected);
+  assert.equal(readWhere('testbox', pane).name, expected);
   // past the start grace and two dead readings (3 s + 2 x 2 s, with room): the old relay was gone by now
   await wait(12_000);
   assert.equal(relay.exitCode, null, `the relay stays up: ${logText()}`);
@@ -58,5 +61,5 @@ test('#6177: a relay started by hand for an unnamed codex agent names it after t
   const seen = async () => Number((await sql!`select broadcast_seen from cb.sessions where pane = ${pane}`)[0]?.broadcast_seen ?? 0);
   assert.ok(await until(async () => await seen() >= id), logText());
   const prompts = readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((a) => a[1] === 'prompt');
-  assert.ok(prompts.some((p) => p[2] === 'w3' && /Synthetic line for the renamed agent/.test(p[3])), 'delivered by the new name');
+  assert.ok(prompts.some((p) => p[2] === expected && /Synthetic line for the renamed agent/.test(p[3])), 'delivered by the new name');
 });

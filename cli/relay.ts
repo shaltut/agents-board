@@ -24,7 +24,7 @@ import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
 import { HERDR_NAMED, herdrNameForPane, nameForUnnamed, namelessDead, readRunningModel, unnamedAgentInPane, watchdogStep, type Watch } from './relay-seat.ts';
 import { locateSeat, paneNow, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
-import { realRun } from './squad-up.ts';
+import { herdrName, realRun } from './squad-up.ts';
 import { clearRefusal, refusalWords, tellRefusal } from './relay-refusal.ts';
 import { watchCrashes } from './relay-crash.ts';
 import { clearClaudeEndpoint, probeSocket, readClaudeEndpoint, relaunchEnv, socketExists, writeClaudeEndpoint } from './agents/claude.ts';
@@ -105,7 +105,7 @@ const touch = () => { if (lockPid() !== process.pid) return; const now = new Dat
 /** The adapter's answer; an unknown one counts as alive (it never stops a relay, never takes a seat). */
 // #4610: codex and agy read liveness and deliver through herdr by the seat's agent name, which this relay learns from this
 // machine's herdr by its pane (the relay runs where the seat runs). Until herdr lists an agent in the pane, it stays unset.
-let unnamedFound = false, unnamedSaid = false; // #6177: herdr lists the seat's agent with no name
+let unnamedFound = false, unnamedSaid = false, actorTried = false; // #6177: herdr lists the seat's agent with no name
 const learnHerdrName = () => {
   if (!HERDR_NAMED.has(adapter.kind) || seat.herdrName) return;
   try {
@@ -122,12 +122,13 @@ const learnHerdrName = () => {
       if (!seat.herdrName) {
         const at = [PANE, now].find((p) => p && unnamedAgentInPane(list, p, adapter.kind));
         unnamedFound = !!at;
-        const want = at ? nameForUnnamed(list, readWhere(M, PANE).name, seat.actor) : null;
+        const want = at ? nameForUnnamed(list, readWhere(M, PANE).name, seat.actor ? herdrName(seat.actor) : undefined) : null;
         if (at && want) {
+          touch(); // the rename is a herdr call too: the lock stays fresh
           const r = realRun(null, ['agent', 'rename', at, want], 10_000);
           if (r.status === 0) { seat.herdrName = want; log(`named the unnamed ${adapter.kind} agent in this pane ${want}`); }
           else if (!unnamedSaid) { unnamedSaid = true; log(`unnamed ${adapter.kind} agent in this pane: herdr agent rename ${want} failed (exit ${r.status})`); }
-        } else if (at && !unnamedSaid) { unnamedSaid = true; log(`unnamed ${adapter.kind} agent in this pane: no free herdr name for it (the seat's name is not known or is taken): herdr agent rename <pane> <name>`); }
+        } else if (at && !unnamedSaid && (seat.actor || actorTried)) { unnamedSaid = true; log(`unnamed ${adapter.kind} agent in this pane: no free herdr name for it (the seat's name is not known or is taken): herdr agent rename <pane> <name>`); }
       }
     }
   } catch {}
@@ -141,6 +142,14 @@ const learnHerdrName = () => {
 };
 const aliveNow = async () => {
   learnHerdrName();
+  // #6177 (review): an unnamed agent reads dead before any heartbeat tells the relay the seat's name (seat.actor comes from
+  // cb.inbox), so with no kept name the relay could not name it. The board knows the pane's binding (cb iam): read it, a read
+  // with no heartbeat, and try again.
+  if (!seat.herdrName && unnamedFound && !seat.actor && !actorTried) {
+    actorTried = true;
+    try { const [b] = await call('session_binding', { machine: M, pane: PANE }, board); if (b?.actor) seat.actor = b.actor; } catch {}
+    if (seat.actor) learnHerdrName();
+  }
   if (namelessDead(adapter.kind, seat.herdrName)) return false; // review 98 I1: no name, no agent to reach
   try { return await adapter.isAlive(seat); } catch { return true; }
 };
