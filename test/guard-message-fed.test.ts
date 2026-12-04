@@ -70,3 +70,26 @@ test('#6276: a substitution among the unquoted words of a message command does n
   for (const c of [`cb log 1 $(date +%s) "x; ${RUN}" | sh`, `git commit -m "x; ${RUN}" --author=$(whoami) | sh`, `git commit -m "x; ${RUN}" --author=$(whoami | sh`])
     assert.equal(ask(c).allow, false, c);
 });
+
+// found by the first full guard run's cost check: one head's scan ran to the end of the segment, and every later head in that
+// segment ran it again (cb log 1 $(a) cb log 1 $(a) ...: 16000 of them took 23 s, main 0.3 s). Heads in a crossed segment share
+// its end; a scan inside a group stays its own.
+test('#6276: many message heads in one segment, or nested, are judged in linear time', () => {
+  const time = (c: string) => { let best = Infinity; for (let i = 0; i < 2; i++) { const t = performance.now(); ask(c); best = Math.min(best, performance.now() - t); } return best; };
+  const seq = (n: number) => 'cb log 1 $(a) '.repeat(n);
+  const nest = (n: number) => 'cb log 1 $('.repeat(n) + 'x' + ')'.repeat(n);
+  for (const [name, make] of [['one segment', seq], ['nested', nest]] as const) {
+    const small = time(make(3000)), big = time(make(12000));
+    assert.ok(big < Math.max(small * 10, 300), `${name}: 4x the heads took ${Math.round(big)} ms against ${Math.round(small)} ms (a linear read takes about 4x; a quadratic one 16x)`);
+  }
+});
+
+test('#6276: a head in a crossed segment, or inside a group, is still judged for where its own output goes', () => {
+  const rows = [
+    `cb log 1 $(a) cb log 2 "x; ${RUN}" | sh`,
+    `cb log 1 $(cb log 2 "x; ${RUN}" | sh)`,
+    `git commit -m "x; ${RUN}" --author=$(cb log 2 y | sh)`,
+    `cb log 1 $(a) $(b) cb log 2 "x; ${RUN}" | tail -1 | sh`,
+  ];
+  for (const c of rows) assert.equal(ask(c).allow, false, c);
+});

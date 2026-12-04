@@ -402,7 +402,7 @@ function afterArgs(text, from) {
   for (let i = from; ;) {
     ARG_STOP.lastIndex = i;
     const m = ARG_STOP.exec(text);
-    if (!m) return { sep: 'end' };
+    if (!m) return { sep: 'end', at: text.length };
     const k = m.index, c = m[0];
     if (c === '"' || c === "'") {
       const re = c === '"' ? DQ : SQ;
@@ -417,13 +417,13 @@ function afterArgs(text, from) {
       const end = groupEnd(text, k + 2);
       if (end < 0) return { sep: 'open' };
       i = end;
-    } else if (c === ';' || c === '\n') return { sep: 'end' };
+    } else if (c === ';' || c === '\n') return { sep: 'end', at: k };
     else if (c === '&') {
       if (text[k - 1] === '>' && /^(?:\d+|-)(?![\w])/.test(text.slice(k + 1, k + 4))) { i = k + 1; continue; } // 2>&1, >&2: no command ends
-      return { sep: 'end' }; // && and a lone & start another command
+      return { sep: 'end', at: k }; // && and a lone & start another command
     } else if (c === '|') {
-      if (text[k + 1] === '|') return { sep: 'end' };
-      return { sep: 'pipe', after: text[k + 1] === '&' ? k + 2 : k + 1 };
+      if (text[k + 1] === '|') return { sep: 'end', at: k };
+      return { sep: 'pipe', at: k, after: text[k + 1] === '&' ? k + 2 : k + 1 };
     } else return { sep: 'close', at: k }; // )
   }
 }
@@ -439,13 +439,22 @@ function messageFed(text) {
   if (!heads.test(text)) return false;
   heads.lastIndex = 0;
   const bash = bashReader(text);
+  // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
+  // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
+  // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
+  let doneTo = 0, doneDepth = -1, used = 0;
+  const cap = 8 * text.length + 4096;
   for (let m; (m = heads.exec(text));) {
     bash.read(m.index);
     if (bash.unsure) return false; // from here nothing is dropped as text by the arguments' reader either
     if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) continue; // not a command: the words of one
+    if (m.index < doneTo && bash.open.length === doneDepth) continue;
     for (let from = m.index + m[0].length; ;) {
       const s = afterArgs(text, from);
       if (s.sep === 'open') return true;
+      used += s.at - from;
+      if (used > cap) return true;
+      doneTo = s.at; doneDepth = bash.open.length;
       if (s.sep === 'end') break;
       if (s.sep === 'pipe') {
         PIPE_WORD.lastIndex = s.after;
