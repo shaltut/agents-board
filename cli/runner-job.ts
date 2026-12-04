@@ -29,7 +29,7 @@ const cacheLocks = new Map<string, Promise<unknown>>();
 // failed is told so at once: each slot trying the same cold clone again under the lock made slot k wait ~k x GIT_MS for the
 // same failure. A stop (a cancel, a drain's second signal) is not a failure of origin and is never held against the next slot.
 const CACHE_CLONE_MS = 3_600_000, CACHE_RETRY_MS = 180_000;
-const cacheFailed = new Map<string, { at: number; git: string; ran: Ran }>(); // by origin too: a runner.json fixed after a failure is tried at once
+const cacheFailed = new Map<string, { at: number; git: string; ran: Ran; limit: string }>(); // at: performance.now() (monotonic) // by origin too: a runner.json fixed after a failure is tried at once
 async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const mine = (cacheLocks.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
   cacheLocks.set(key, mine);
@@ -400,16 +400,22 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string): Promise<Draft>
     const notedUrl = () => { try { return readFileSync(noted, 'utf8').trim(); } catch { return ''; } };
     let have = existsSync(join(cache, 'HEAD')) && notedUrl() === p.git;
     if (!have) {
-      const failed = cacheFailed.get(cache), retryMs = o.cacheRetryMs ?? CACHE_RETRY_MS;
-      if (failed && failed.git === p.git && Date.now() - failed.at < retryMs) {
-        writeSync(io.fd, `runner: the cache clone failed ${Math.round((Date.now() - failed.at) / 1000)} s ago: not tried again for ${Math.round(retryMs / 1000)} s\n`);
+      // (#6312) performance.now(), not Date.now(): a clock stepped back must not stretch the no-retry window
+      const failed = cacheFailed.get(cache), retryMs = o.cacheRetryMs ?? CACHE_RETRY_MS, cloneMs = o.cacheCloneMs ?? CACHE_CLONE_MS;
+      const limit = cloneMs >= 60_000 ? `${Math.round(cloneMs / 60_000)} min` : `${cloneMs} ms`;
+      if (failed && failed.git === p.git && performance.now() - failed.at < retryMs) {
+        writeSync(io.fd, `runner: the cache clone failed ${Math.round((performance.now() - failed.at) / 1000)} s ago${failed.ran.timedOut ? ` (stopped at its limit of ${failed.limit})` : ''}: not tried again for ${Math.round(retryMs / 1000)} s\n`);
         return failed.ran;
       }
       rmSync(cache, { recursive: true, force: true });
-      const m = await run([...G, ...cloneFlags, '--bare', p.git, cache], { cwd: p.base, env: genv, io, ms: o.cacheCloneMs ?? CACHE_CLONE_MS, stop, show: 'git clone --bare --no-local --no-tags <origin> <cache>' });
+      const m = await run([...G, ...cloneFlags, '--bare', p.git, cache], { cwd: p.base, env: genv, io, ms: cloneMs, stop, show: 'git clone --bare --no-local --no-tags <origin> <cache>' });
       if (stop.aborted || m.timedOut || m.code !== 0) { // timed out counts though git raced the kill to a clean exit: the cache is cut off
         rmSync(cache, { recursive: true, force: true });
-        if (!stop.aborted) cacheFailed.set(cache, { at: Date.now(), git: p.git, ran: m });
+        if (!stop.aborted) {
+          cacheFailed.set(cache, { at: performance.now(), git: p.git, ran: m, limit });
+          // the job's own words stay "could not fetch from origin" (the slots waiting on this clone get them too): say here what stopped it
+          if (m.timedOut) writeSync(io.fd, `runner: the cache clone was stopped at its limit of ${limit} (CACHE_CLONE_MS): origin is slow or the repo is large; the slots waiting on it fail too, and it is not tried again for ${Math.round(retryMs / 1000)} s\n`);
+        }
         return m;
       }
       cacheFailed.delete(cache);
