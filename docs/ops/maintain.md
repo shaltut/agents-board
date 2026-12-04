@@ -877,6 +877,9 @@ Set up, once, on the PC:
    - Slot clones are named `<project>-<slot>` for `main` and `<project>-<repo>-<slot>` for any other repo (`iris-1`
      becomes `iris-<repo>-1`). The old `<project>-<slot>` folders under `base` and their files in
      `~/.claude-board/runner/state` are orphaned: delete them by hand. The first job in each slot clones and installs again.
+     The clone comes from the runner's cache of that project and repo (`state/<project>.cache` or `<project>-<repo>.cache`, a bare
+     clone made once from origin while other new slots wait, #6186), not from origin: a runner that starts many fresh slots
+     makes one network clone. Delete a cache to have it made again; a moved origin in runner.json does that by itself.
    - Jobs still queued as `main` at the switch are never claimed by the new runner: cancel them (`cb job cancel <id>`)
      and queue them again.
 

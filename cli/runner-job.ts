@@ -20,6 +20,17 @@ const WIN = process.platform === 'win32';
 const SHA = /^[0-9a-f]{7,40}$/;
 const GIT_MS = 600_000, FINALLY_MS = 300_000, DOCKER_MS = 60_000, TAIL = 1_048_576;
 
+// #6186: one lock per project/repo cache, so slots that start together on a runner with no clone of the repo make ONE network
+// clone (the cache) and the rest wait, then clone from it locally. Before, each full-cloned a big repo from origin at the same
+// moment: the clones starved one another, every job ended "could not fetch from origin", and each freed slot started another.
+// In memory: a runner is one process, and its slots are this process's callers.
+const cacheLocks = new Map<string, Promise<unknown>>();
+async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const mine = (cacheLocks.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
+  cacheLocks.set(key, mine);
+  try { return await mine; } finally { if (cacheLocks.get(key) === mine) cacheLocks.delete(key); }
+}
+
 export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown };
 export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string };
 type Ran = { code: number | null; out: string; timedOut: boolean; startFailed: boolean; stopped: boolean };
@@ -370,6 +381,34 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
     }
     if (WIN) rmSync('\\\\?\\' + resolve(dir, 'NUL'), { recursive: true, force: true }); // core.hooksPath=NUL is relative: a job's NUL folder would break every git call
   };
+  // #6186: the slot's clone comes from the runner's cache of this project and repo (a bare clone in the runner's own state
+  // folder, where no job runs), made once from origin under a lock per project and repo; slots that start together wait for it.
+  // Same flags as before (--no-local: only what branches reach; --no-tags). The cache notes the URL it came from: a moved origin
+  // (runner.json) starts it over. A cache that cannot be cloned from is dropped and the slot clones from origin, as it always did.
+  const cache = join(home, 'state', `${repo === 'main' ? j.project : `${j.project}-${repo}`}.cache`);
+  const cloneSlot = (): Promise<Ran> => underLock(cache, async (): Promise<Ran> => {
+    const cloneFlags = ['clone', '--no-local', '--no-tags'];
+    const origin = () => run([...G, ...cloneFlags, '--no-checkout', p.git, dir], { cwd: p.base, env: genv, io, ms: GIT_MS, stop, show: 'git clone --no-checkout --no-local --no-tags <origin>' });
+    const noted = join(cache, 'cb-origin');
+    const notedUrl = () => { try { return readFileSync(noted, 'utf8').trim(); } catch { return ''; } };
+    let have = existsSync(join(cache, 'HEAD')) && notedUrl() === p.git;
+    if (!have) {
+      rmSync(cache, { recursive: true, force: true });
+      const m = await run([...G, ...cloneFlags, '--bare', p.git, cache], { cwd: p.base, env: genv, io, ms: GIT_MS, stop, show: 'git clone --bare --no-local --no-tags <origin> <cache>' });
+      if (stop.aborted || m.code !== 0) { rmSync(cache, { recursive: true, force: true }); return m; }
+      writeFileSync(noted, `${p.git}\n`);
+      have = true;
+    } else {
+      // brings the cache up to date, so a new slot's own fetch is small; a failure leaves the cache as it was
+      await run([...G, 'fetch', '--prune', '--no-tags', p.git, '+refs/heads/*:refs/heads/*'], { cwd: cache, env: genv, io, ms: GIT_MS, stop, show: 'git fetch <origin> into <cache>' });
+      if (stop.aborted) return { code: null, out: '', timedOut: false, startFailed: false, stopped: true };
+    }
+    const s = await run([...G, ...cloneFlags, '--no-checkout', cache, dir], { cwd: p.base, env: genv, io, ms: GIT_MS, stop, show: 'git clone --no-checkout --no-local --no-tags <cache>' });
+    if (stop.aborted || s.code === 0) return s;
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(cache, { recursive: true, force: true });
+    return origin();
+  });
   // A fetch that fails in an existing clone while origin answers (a job may have left garbage under .git, e.g. a non-ref
   // file in refs) starts the slot over once: a fresh clone, then the fetch again. rmSync removes links, never what they point at.
   for (let again = false; ; again = true) {
@@ -387,7 +426,7 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
       mkdirSync(p.base, { recursive: true });
       // --no-local: a local-path origin would otherwise hand over every object it holds, not only what branches reach;
       // --no-tags: branches only, never a tag-only commit
-      const c = await run([...G, 'clone', '--no-checkout', '--no-local', '--no-tags', p.git, dir], { cwd: p.base, env: genv, io, ms: GIT_MS, stop, show: 'git clone --no-checkout --no-local --no-tags <origin>' });
+      const c = await cloneSlot();
       if (stop.aborted) return null;
       if (c.code !== 0) {
         rmSync(dir, { recursive: true, force: true });
