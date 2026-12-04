@@ -580,24 +580,6 @@ function messageFed(text, docs) {
   for (let m; (m = heads.exec(text));) {
     readTo(bash, docs, cur, m.index);
     if (bash.unsure) return true; // F2 (was false) from here nothing is dropped as text by the arguments' reader either
-    if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) { // F5: a head in a quoted word: where the statement holding it sends its output
-      let s0 = Math.min(m.index, bash.at());
-      while (s0 > 0 && !bash.starts[s0]) s0--;
-      if (bash.open.length === (inQuotes(bash.open.at(-1)) ? 1 : 0)) {
-        for (let from = s0, strict = false; ;) {
-          const st = afterArgs(text, from, strict, sink);
-          if (st.sep === 'open' || st.sep === 'close') return true;
-          used += st.at - from;
-          if (used > cap) return true;
-          if (st.sep !== 'pipe') break;
-          PIPE_WORD.lastIndex = st.after;
-          if (!SHOWS_ONLY.test(PIPE_WORD.exec(text)[1])) return true;
-          from = PIPE_WORD.lastIndex;
-          strict = true;
-        }
-      }
-      continue;
-    }
     // where statements start, up to the head: any compound word there puts it in a group or loop (fail closed)
     for (let i = seen; i <= m.index; i++) {
       if (!bash.starts[i]) continue;
@@ -614,6 +596,25 @@ function messageFed(text, docs) {
       if (pathAt >= 0 && pathAt < m.index) return true; // F1
     }
     seen = m.index + 1;
+    if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) {
+      // F5: a head in a quoted word (eval '..', bash -c '..', trap '..'): judged by the statement holding the word. Inside a group
+      // (a subshell, { }, if/for, $( )) where that statement sends its output is not read here: fed (round 4: eleven shapes ran)
+      if (bash.open.length !== (inQuotes(bash.open.at(-1)) ? 1 : 0)) return true;
+      let s0 = Math.min(m.index, bash.at());
+      while (s0 > 0 && !bash.starts[s0]) s0--;
+      for (let from = s0, strict = false; ;) {
+        const st = afterArgs(text, from, strict, sink);
+        if (st.sep === 'open' || st.sep === 'close') return true;
+        used += st.at - from;
+        if (used > cap) return true;
+        if (st.sep !== 'pipe') break;
+        PIPE_WORD.lastIndex = st.after;
+        if (!SHOWS_ONLY.test(PIPE_WORD.exec(text)[1])) return true;
+        from = PIPE_WORD.lastIndex;
+        strict = true;
+      }
+      continue;
+    }
     const depth = bash.open.length;
     if (m.index < doneTo && depth === doneDepth) continue;
     if (!STATEMENT_PREFIX.test(text.slice(lastStart, m.index))) return true; // nohup, time, !, then, do, {, a redirect: not a plain statement

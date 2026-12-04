@@ -275,3 +275,29 @@ test('#6276: a message command that ends a plain chain keeps its text as text', 
   ];
   for (const c of rows) assert.equal(ask(c).allow, true, `${c}: ${ask(c).reason}`);
 });
+
+// PR 415 round 4 (lead review at b03cb937): a quoted head (eval '..', bash -c '..', trap '..') inside a group (a subshell, a brace
+// group, if/for, $( )) was skipped, and its output went to sh: the text ran. The payloads are ones only this rule refuses (a push
+// to main, a kill of node by name): the env -i of the earlier rows is refused by a check that ignores where the message goes.
+test('#6276 round 4: a quoted message head in a group, its output piped to a shell, is fed (every wrapper x every group)', () => {
+  const payloads = ['git push origin main', 'git push --force origin main', 'pkill node', 'taskkill /IM node.exe'];
+  const wrappers = [(c: string) => `eval '${c}'`, (c: string) => `bash -c '${c}'`, (c: string) => `trap '${c}' EXIT`];
+  const groups = [(w: string) => `( ${w} ) | sh`, (w: string) => `{ ${w}; } | sh`, (w: string) => `if true; then ${w}; fi | sh`,
+    (w: string) => `for i in 1; do ${w}; done | sh`, (w: string) => `echo "$( ${w} )" | sh`];
+  const rows: string[] = [];
+  for (const p of payloads) for (const w of wrappers) for (const g of groups) {
+    rows.push(g(w(`cb log 1 "${p}"`)), g(w(`git commit --allow-empty -m "${p}"`)));
+  }
+  // e4 of round 2, with a payload only the message-fed rule refuses
+  rows.push(`(eval 'git commit --allow-empty -m "x; git push origin main"') | sh`, `(eval 'cb log 1 "pkill node"') | sh`);
+  assert.deepEqual(rows.filter((c) => ask(c).allow), []);
+  // the forms with nothing piped to a shell keep their text (a $( ) among them, bash -c piped to tail, trap)
+  for (const c of [`echo "$( cb log 1 "pkill node" )"`, `bash -c 'cb log 1 "pkill node"' | tail -1`, `trap 'cb log 1 "pkill node"' EXIT`]) {
+    assert.equal(ask(c).allow, true, c);
+  }
+  // accepted cost (the lead's, round 4): a quoted head the shell evaluates, in a group or alone, is judged as the code it may be
+  // even with no shell pipe: the three rare shapes below are refused where b03cb937 allowed them
+  for (const c of [`( eval 'cb log 1 "git push origin main"' )`, `{ bash -c 'cb log 1 "pkill node"'; }`, `eval 'cb log 1 "pkill node"'`]) {
+    assert.equal(ask(c).allow, false, c);
+  }
+});
