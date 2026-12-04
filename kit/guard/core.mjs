@@ -297,6 +297,7 @@ const withUncommented = (text) => { const bare = uncommented(text); return bare 
 
 const TEXT_WRITER = /^[ \t]*(?:cb[ \t]|cat[ \t]*>>?[ \t]*\S|git[ \t]+commit\b.*-F[ \t]+-)/;
 const SUBST_CAT = /\$\([ \t]*cat[ \t]*$/;
+const QUOTED_HEADER_END = /^<<-?[ \t]*(?:\x27[\w.-]{1,64}\x27|\x22[\w.-]{1,64}\x22)[ \t]*\r?$/;
 const MESSAGE_ARG = new RegExp(String.raw`(?:^|[;&|(][ \t]*)(?:${MESSAGE_HEAD})[^;&|\n]*"$`);
 
 // #4824: the & of an fd duplication (2>&1, >&2, >&-) ends no command, in any shell. Only cb and git commit get this
@@ -326,6 +327,9 @@ function writesText(line, startsAt) {
   const at = line.indexOf('<<');
   const before = line.slice(0, at);
   if (SUBST_CAT.test(before)) { // "$(cat <<'EOF' in a message arg
+    // #5941: the header ends at the quoted delimiter: a pipe, redirect or another word after it (| bash) hands the body to
+    // something that may run it
+    if (!QUOTED_HEADER_END.test(line.slice(at))) return false;
     const m = MESSAGE_ARG.exec(before.replace(SUBST_CAT, ''));
     return m !== null && startsAt(m.index + (/^[;&|(]/.test(m[0]) ? 1 : 0));
   }
@@ -5820,15 +5824,23 @@ function bodyEnd(text, at, ps) {
   // no close: to the end of the text
   return { end: text.length, cased: true };
 }
-// No here-document body inside a substitution is skipped: the guard reads every body as code (the accepted cost, with PR 325's ruling:
-// a commit or board message written through a heredoc that names a seat change is refused; write it with the editor tool)
+// A here-document body inside a substitution is read as code (PR 325's ruling: a body is not told from commands), except the
+// message text the first reading already dropped (#5941): a typed command's `gh pr create --body "$(cat <<'EOF' ... EOF)"`,
+// whose prose ('s, backticks) was read as a substitution of its own and refused. Only what stripMessages drops is left out
+// (its text-writer rule, linear): a quoted heredoc whose cat feeds a message command's argument. Kept as the ruling has it:
+// a command that names a seat variable anywhere (a body that talks of unset CB_ROLE) still has every body read as code, a
+// script file's text (typed false) stays whole (#4758), and a command over MESSAGE_DOC_MAX is read as before, so the extra
+// reading is bounded and the linear-time pins stay as they are.
+const MESSAGE_DOC = /"\$\([ \t]*cat[ \t]*<<-?[ \t]*['"]/;
+const MESSAGE_DOC_MAX = 32768;
 function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false) {
   const outside = cut(command), joined = joinLines(command);
   const own = seatVarChangeOne(command, outside, typed, ps) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed, ps));
   if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
+  const scanned = typed && command.length <= MESSAGE_DOC_MAX && MESSAGE_DOC.test(outside) && !SEAT_VARS.test(command) ? seatText(outside) : outside;
   // a body left unread at the depth limit is refused, not passed
-  if (depth >= SUBSTITUTION_DEPTH) return substitutionBodies(outside, ps).length > 0 ? SEAT_VARS_CHANGE : null;
-  for (const body of substitutionBodies(outside, ps)) {
+  if (depth >= SUBSTITUTION_DEPTH) return substitutionBodies(scanned, ps).length > 0 ? SEAT_VARS_CHANGE : null;
+  for (const body of substitutionBodies(scanned, ps)) {
     budget.left -= body.length;
     if (budget.left < 0) return SEAT_VARS_CHANGE;
     const why = judgeSeatVars(body, cut, typed, depth + 1, budget, ps);
