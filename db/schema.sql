@@ -3103,9 +3103,10 @@ begin
       from cb.tasks t cross join lateral (select e.actor, e.kind from cb.events e where e.task_id = t.id
                                            and (e.kind = 'updated' and e.data ? 'assignee'
                                                 -- #6360: a reviewer, qa or investigator seat never holds a build card, so its note or move
-                                                -- (WORDS: APPROVED at <sha>) is not a worker on it, and does not hide one
+                                                -- (WORDS: APPROVED at <sha>) is not a worker on it, and does not hide one. Unless it holds the card:
+                                                -- those roles claim cards assigned to them (#4972), so the holder's own events count
                                                 or (e.kind in ('moved', 'note', 'done')
-                                                    and coalesce(cb._role(e.actor) not in ('reviewer', 'qa', 'investigator'), true)))
+                                                    and (e.actor = t.assignee or coalesce(cb._role(e.actor) not in ('reviewer', 'qa', 'investigator'), true))))
                                            order by e.id desc limit 1) l
      where t.status = 'in_progress' and (p is null or t.project = p) and not off and cb._live(t.project) and t.assignee is not null
        and l.kind <> 'updated' and l.actor <> t.assignee
