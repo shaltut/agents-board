@@ -154,17 +154,23 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
 }
 
 const LOG_CAP = 1024 * 1024;
-const NOT_TAILSCALE = "the runner's log address on the board is not a Tailscale address: not fetching (a loopback address http://127.0.0.1:<port>/ is read only on the runner's own machine, as on dev-vps, which is not on the tailnet: a seat elsewhere cannot read that runner's log)";
+const NOT_TAILSCALE = "the runner's log address on the board is not a Tailscale address: not fetching (it must be http://<tailscale ip>:<port>/, or http://127.0.0.1:<port>/ for a runner on this machine)";
 
 /** The board row is writable by anyone with a database connection: fetch only a plain http://<tailscale ip>:<port>/ . A loopback
  *  address (http://127.0.0.1:<port>/) is a runner that is not on the tailnet, like dev-vps's, serving its log to its own machine:
  *  taken only when `own`, the job ran on the runner of the machine this cb runs on (#6326). Any other runner's row keeps the rule. */
-function logBase(raw: string, own = false): URL {
+function logBase(raw: string, own = false, runner = '', here = '', id: string | number = '<id>'): URL {
   const u = URL.parse(raw);
-  // CB_LOG_URL_ALLOW_LOOPBACK=1 is test-only: it lets the tests' stand-in runner on 127.0.0.1 through
-  const ok = (h: string) => { const m = /^100\.(\d+)\.\d+\.\d+$/.exec(h); return (m && +m[1]! >= 64 && +m[1]! <= 127) || (h === '127.0.0.1' && (own || process.env.CB_LOG_URL_ALLOW_LOOPBACK === '1')); };
-  if (!u || u.protocol !== 'http:' || u.pathname !== '/' || u.search || u.hash || u.username || u.password || !ok(u.hostname)) throw new Error(NOT_TAILSCALE);
-  if (u.hostname === '127.0.0.1' && !/^[1-9]\d{0,4}$/.test(u.port)) throw new Error(NOT_TAILSCALE); // a loopback address names its port
+  const tailscale = (h: string) => { const m = /^100\.(\d+)\.\d+\.\d+$/.exec(h); return !!m && +m[1]! >= 64 && +m[1]! <= 127; };
+  if (!u || u.protocol !== 'http:' || u.pathname !== '/' || u.search || u.hash || u.username || u.password) throw new Error(NOT_TAILSCALE);
+  if (u.hostname === '127.0.0.1') {
+    if (!/^[1-9]\d{0,4}$/.test(u.port)) throw new Error(NOT_TAILSCALE); // a loopback address names its port
+    // CB_LOG_URL_ALLOW_LOOPBACK=1 is test-only: it lets the tests' stand-in runner on 127.0.0.1 through
+    if (!own && process.env.CB_LOG_URL_ALLOW_LOOPBACK !== '1') {
+      // #6348: a runner off the tailnet serves its log to its own machine only: say where to read it from
+      throw new Error(`the runner on ${runner} is not on the tailnet: its log is read only from a seat on ${runner} (this machine calls itself ${here || 'unknown'}; on ${runner}, set CB_MACHINE=${runner} in .env); cb job ${id} shows the result`);
+    }
+  } else if (!tailscale(u.hostname)) throw new Error(NOT_TAILSCALE);
   return u;
 }
 
@@ -174,7 +180,7 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   const logUrl = await call('job_log_url', { runner: j.runner }, sql);
   if (!logUrl) throw new Error(`the runner on ${j.runner} has no log address`);
   const own = here !== '' && here.toLowerCase() === String(j.runner).toLowerCase();
-  const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl, own));
+  const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl, own, String(j.runner), here, j.id));
   if (tail) url.searchParams.set('tail', tail);
   const dead = () => new Error(`the runner on ${j.runner} is not answering`);
   let res: Response; let body: Buffer;
@@ -182,7 +188,8 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
     res = await fetch(url, { signal: AbortSignal.timeout(10_000), redirect: 'error' });
     body = Buffer.from(await res.arrayBuffer());
   } catch { throw dead(); }
-  if (res.status === 403) throw new Error('this machine may not read job logs: they stay on the PC and the MacBook');
+  // #6348: the runner's own peer list refused (runner.json log.peers); a runner off the tailnet reads its own machine through 127.0.0.1
+  if (res.status === 403) throw new Error(`the runner on ${j.runner} refused this machine (403): only machines in its runner.json log.peers may read its log; a runner off the tailnet (dev-vps) must list 127.0.0.1`);
   if (!res.ok) throw new Error(`the runner on ${j.runner} answered ${res.status}`);
   const cut = !tail && body.length > LOG_CAP;
   const note = cut ? '… (log cut: showing the last 1 MB; use --tail)\n' : '';
