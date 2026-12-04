@@ -660,11 +660,7 @@ async function run(): Promise<unknown> {
     }
     case 'tell': {
       need(2, 'tell <session> "<message>"   e.g. cb tell W2@macbook "take #19 next"');
-      if (sessionProject) {
-        const theirs = await call('session_project_of', { who: args[0] });
-        if (theirs && theirs !== sessionProject)
-          throw new Error(`${args[0]} works in ${theirs}; this session works in ${sessionProject}. Sessions only talk inside their project: tell one of yours (cb sessions), or ask your orchestrator to pass it on.`);
-      }
+      // the project fence is cb.tell's (#6178): the board refuses, with the words that tell you what to do
       const id = await call('tell', { to_actor: args[0], message: args.slice(1).join(' '), actor });
       // relay not live: a session still writing to the board only lost its relay (#4341); say which, and that it waits.
       // A name with no session row (a pane re-bound to another name, or a session that never started a relay) is not

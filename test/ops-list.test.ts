@@ -79,6 +79,10 @@ test('only the supervisor\'s two writes about another session take any actor, an
   for (const fn of flagged) assert.deepEqual(OPS[fn]!.kinds, ['supervisor'], fn);
 });
 
+// kept for cb older than #6178: it calls session_project_of before every bound tell, and a missing operation would fail those
+// tells (no 42883 fallback); the project fence itself is cb.tell's now. Remove it when no such cb is left.
+const KEPT_FOR_OLDER_CB = ['session_project_of'];
 test('OPS holds nothing cb does not call', () => {
-  assert.deepEqual(Object.keys(OPS).filter((fn) => !CALLED.includes(fn)), []);
+  assert.deepEqual(Object.keys(OPS).filter((fn) => !CALLED.includes(fn) && !KEPT_FOR_OLDER_CB.includes(fn)), []);
+  for (const fn of KEPT_FOR_OLDER_CB) assert.ok(Object.hasOwn(OPS, fn), `${fn} is kept for older cb: do not drop it before they are gone`);
 });
