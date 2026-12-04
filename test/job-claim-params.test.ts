@@ -105,3 +105,52 @@ test('a forged row whose params are no JSON object does not stop a runner claimi
   for (let i = 0; i < 6; i++) { const j = await claim('pc'); if (!j) break; got.push(j.id); }
   assert.deepEqual(got.sort((a, b) => a - b), [...ids, good.id].sort((a, b) => a - b), 'every row is claimed, none throws');
 });
+
+// #6208: the board also judges each parameter's pattern (and is told its paths rule): two runners may offer one recipe name
+// with the same keys and counts but another pattern, and the one whose pattern refuses a value used to claim the job and
+// end it "bad parameter". A runner that published only min and max (older code) takes any value, as before.
+test('a job whose values only one runner\'s pattern accepts goes to that runner, and is queued only while one is live', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
+  const runner = conn('cb-runner/test');
+  const offer = (pattern: string, extra: object = {}) =>
+    [{ project: 'demo', recipe: 'itest', params: { files: { min: 1, max: 20, pattern, paths: true, ...extra } }, db: false }];
+  await runner`select cb.runner_hello('unit', 'http://127.0.0.1:1', ${runner.json(offer('^[a-z-]+\\.test\\.ts$') as any)})`;
+  await runner`select cb.runner_hello('e2e', 'http://127.0.0.1:1', ${runner.json(offer('^e2e/.*\\.spec\\.ts$') as any)})`;
+  const session = conn('claude-session');
+  const add = (files: string[]) => session`select cb.job_add('demo', 'itest', 'abcdef1234', ${session.json({ files })}, null, 'B1@mac') as r`.then((r: any) => r[0].r);
+  const claim = (who: string) => runner`select cb.job_claim(${who}, true) as j`.then((r: any) => r[0].j);
+  const spec = await add(['e2e/a.spec.ts']), unit = await add(['a-b.test.ts']), both = await add(['e2e/a.spec.ts', 'a.test.ts']);
+  assert.equal((await claim('unit'))?.id, unit.id, 'unit takes the file its pattern accepts, and skips the e2e job ahead of it');
+  assert.equal(await claim('unit'), null, 'a job with one value of each kind fits neither pattern for all of its values, and the e2e one is not unit\'s');
+  assert.equal((await claim('e2e'))?.id, spec.id);
+  assert.equal(await claim('e2e'), null);
+  // the mixed job no runner takes is what a hand-written row looks like: still claimed (by whoever asks), so its own check ends it
+  assert.equal((await claim('e2e'))?.id ?? both.id, both.id);
+  // queue time: with only the unit runner live, an e2e file is refused, naming the parameters
+  await sql`delete from cb.jobs`;
+  await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'e2e'`;
+  await assert.rejects(add(['e2e/a.spec.ts']), /no live runner for demo has a recipe itest that takes these parameters/);
+  assert.ok((await add(['a-b.test.ts'])).id);
+});
+
+test('a pattern the board cannot read, a value that is no string and a runner that published no pattern never keep a job from being claimed', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
+  const runner = conn('cb-runner/test');
+  const hello = (name: string, spec: object) =>
+    runner`select cb.runner_hello(${name}, 'http://127.0.0.1:1', ${runner.json([{ project: 'demo', recipe: 'itest', params: { files: spec }, db: false }] as any)})`;
+  await hello('old', { min: 1, max: 20 });          // code from before: min and max only
+  await hello('broken', { min: 1, max: 20, pattern: '(' }); // does not compile in Postgres (nor in JS: the runner never loads it)
+  const takes = (rp: object, params: object) => sql`select cb._recipe_takes(${sql.json(rp as any)}, ${sql.json(params as any)}) as t`.then((r: any) => r[0].t);
+  assert.equal(await takes({ files: { min: 1, max: 20 } }, { files: ['anything.at.all'] }), true);
+  assert.equal(await takes({ files: { min: 1, max: 20, pattern: '(' } }, { files: ['x'] }), true, 'a pattern Postgres cannot compile is the runner\'s own check');
+  assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^a' } }, { files: [7, 'a1'] }), true, 'a non-string value is the runner\'s "bad job row", not a pattern miss');
+  assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^a' } }, { files: ['b1'] }), false);
+  assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^a' } }, { files: ['a1', 'b1'] }), false, 'every value must fit');
+  assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^a', paths: false } }, { files: ['a1'] }), true);
+});

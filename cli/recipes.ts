@@ -318,6 +318,7 @@ export function published(cfg: RunnerConfig) {
   return Object.entries(cfg.projects).flatMap(([project, p]) => Object.entries(p.repos).flatMap(([repo, rp]) =>
     Object.entries(rp.recipes).map(([recipe, r]) => ({
       project, repo, recipe, db: r.db,
-      params: Object.fromEntries(Object.entries(r.params).map(([n, s]) => [n, { min: s.min, max: s.max }])),
+      // #6208: the board judges counts and patterns (cb._recipe_takes) and is told the paths rule; no command or step leaves
+      params: Object.fromEntries(Object.entries(r.params).map(([n, s]) => [n, { min: s.min, max: s.max, pattern: s.pattern, paths: s.paths }])),
     }))));
 }

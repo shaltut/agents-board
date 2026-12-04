@@ -6751,6 +6751,7 @@ drop function if exists cb.runner_beat cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
 drop function if exists cb._job_check cascade;
+drop function if exists cb._recipe_misses cascade;
 drop function if exists cb._recipe_takes cascade;
 drop function if exists cb._job_reply cascade;
 drop function if exists cb._lead_by_role cascade;
@@ -6798,13 +6799,24 @@ begin
 exception when others then null;
 end $$;
 
--- #6179: can a runner's recipe run a job with these parameters? rp is the recipe's {name: {min, max}} as the runner said it in
--- cb.runner_hello. The key and count rules of cb._job_check (the runner's own value rule stays its own): no parameter the
--- recipe lacks, and each of its parameters inside its min and max. Two runners may offer one recipe name with different
--- parameters, so the name alone says nothing about who can run a job.
+-- #6179: can a runner's recipe run a job with these parameters? rp is the recipe's {name: {min, max, pattern, paths}} as the
+-- runner said it in cb.runner_hello. The key and count rules of cb._job_check: no parameter the recipe lacks, and each of
+-- its parameters inside its min and max. Two runners may offer one recipe name with different parameters, so the name
+-- alone says nothing about who can run a job.
+-- #6208: and every value matches the parameter's pattern when the runner published one (Postgres regex, unanchored as the
+-- runner's own RegExp test is). A runner on older code published min and max only: any value fits, as before. A pattern
+-- Postgres cannot compile, and a value that is no string (the runner's own "bad job row"), are the runner's own check: taken.
+-- paths is published for the board's reads only: whether a path exists at the sha is the runner's check (it needs git).
 -- Params that are no JSON object (an array, null, a string, a number: a row written around job_add) count as taken: the
 -- runner's own check ends such a row "bad job row", and a claim must never throw on it (jsonb_object_keys does). plpgsql, so
 -- the test below is run first and nothing after it sees a non-object.
+-- #6208: does any string in the list vals miss the pattern? No pattern (older runner code) or an uncompilable one: never.
+create function cb._recipe_misses(pattern text, vals jsonb) returns boolean language plpgsql immutable as $$
+begin
+  if pattern is null then return false; end if;
+  return exists (select 1 from jsonb_array_elements(vals) v where jsonb_typeof(v) = 'string' and (v #>> '{}') !~ pattern);
+exception when others then return false;
+end $$;
 create function cb._recipe_takes(rp jsonb, params jsonb) returns boolean language plpgsql immutable as $$
 begin
   if jsonb_typeof(params) is distinct from 'object' then return true; end if;
@@ -6813,7 +6825,8 @@ begin
                       -- a value that is no list is the runner's own "bad job row" (a row written around job_add): claimed as before
                       where case when jsonb_typeof(coalesce(params -> e.key, '[]'::jsonb)) is distinct from 'array' then false
                                  else jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) < coalesce((e.value ->> 'min')::int, 0)
-                                   or jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) > least(coalesce((e.value ->> 'max')::int, 20), 20) end);
+                                   or jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) > least(coalesce((e.value ->> 'max')::int, 20), 20)
+                                   or cb._recipe_misses(e.value ->> 'pattern', coalesce(params -> e.key, '[]'::jsonb)) end);
 end $$;
 
 -- The recipe and parameter checks a new job passes (job_add, and job_retry against the recipe as it is now).

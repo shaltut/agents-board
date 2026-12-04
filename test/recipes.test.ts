@@ -15,18 +15,19 @@ const cfgWith = (recipe: object, extra: object = {}) =>
     ...extra,
   });
 
-test('the Iris example loads and publishes names only', () => {
+test('the Iris example loads and publishes names, counts, patterns and the paths rule, never a command (#6208)', () => {
   const cfg = example();
   const all = published(cfg);
   const pub = all.filter((p) => p.project === 'iris');
   assert.deepEqual(pub.map((p) => p.recipe).sort(), ['build', 'check', 'guards', 'install', 'itest', 'kbtest', 'lint', 'test', 'vitest']);
   assert.ok(pub.every((p) => p.repo === 'main'));
-  assert.deepEqual(pub.find((p) => p.recipe === 'check'), { project: 'iris', repo: 'main', recipe: 'check', params: { ws: { min: 1, max: 6 } }, db: false });
+  assert.deepEqual(pub.find((p) => p.recipe === 'check'), { project: 'iris', repo: 'main', recipe: 'check', params: { ws: { min: 1, max: 6, pattern: cfg.projects.iris!.repos.main!.recipes.check!.params.ws!.pattern, paths: false } }, db: false });
+  assert.ok(pub.every((p) => Object.values(p.params).every((spec: any) => typeof spec.pattern === 'string' && typeof spec.paths === 'boolean')));
   // the second project is in the repos shape (#3703)
   assert.deepEqual(all.filter((p) => p.project === 'zed').map((p) => `${p.repo}/${p.recipe}`), ['api/test', 'dashboard/build']);
   assert.equal(pub.find((p) => p.recipe === 'itest')!.db, true);
   const s = JSON.stringify(all);
-  for (const bad of ['pnpm', 'node', 'pattern', 'TEST_STACK']) assert.ok(!s.includes(bad), bad);
+  for (const bad of ['pnpm', 'node', 'TEST_STACK']) assert.ok(!s.includes(bad), bad);
 });
 
 // #4014 (Q2790, every pull request): guards runs the repo's script tests as its pre-push hook does
