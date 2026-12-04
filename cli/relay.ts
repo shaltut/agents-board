@@ -25,7 +25,7 @@ import { getAdapter } from './agents/index.ts';
 import { HERDR_NAMED, herdrNameForPane, nameForUnnamed, namelessDead, readRunningModel, unnamedAgentInPane, watchdogStep, type Watch } from './relay-seat.ts';
 import { locateSeat, paneNow, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
 import { herdrName, realRun } from './squad-up.ts';
-import { clearRefusal, refusalWords, tellRefusal } from './relay-refusal.ts';
+import { asAgentSource, clearRefusal, refusalWords, tellRefusal, type AgentSource } from './relay-refusal.ts';
 import { watchCrashes } from './relay-crash.ts';
 import { clearClaudeEndpoint, probeSocket, readClaudeEndpoint, relaunchEnv, socketExists, writeClaudeEndpoint } from './agents/claude.ts';
 import type { SeatHandle } from './agents/types.ts';
@@ -64,20 +64,36 @@ const STARTED_AT = Date.now();
 const log = (m: string) => { try { appendFileSync(LOG, `${new Date().toISOString()} ${m}\n`); } catch {} };
 
 const AGENT = flag('--agent') || process.env.CB_AGENT || 'claude';
+// #6212: which input gave it, for the refusal's words; the detached child that tells the board is passed it
+// --agent-source comes from the launcher's argv: only the two known sources count, anything else is no source (old words)
+const GIVEN_SOURCE = flag('--agent-source');
+const SOURCE: AgentSource | undefined = GIVEN_SOURCE !== undefined ? asAgentSource(GIVEN_SOURCE)
+  : flag('--agent') ? '--agent' : process.env.CB_AGENT ? 'CB_AGENT' : undefined;
+// always passed on: a child told nothing would read the --agent the launcher gives it as the source
+const SOURCE_ARGS = ['--agent-source', SOURCE ?? 'none'];
 // an agent this relay cannot serve (no adapter, not installed, its MCP gate shut here): never served as Claude. #4429: the
 // seat's project hears it on the board once (relay-refusal.ts), from a detached --child: the installed SessionStart hook
 // runs this file itself as the launcher, and a hook never waits on the board or fails its session. So the launcher
 // returns at once: exit 0 when no --agent was given (the hook), 1 for an explicit --agent (cb relay waits on it).
 const MEMO = join(tmpdir(), `cb-relay-${key}.refused`);
-const refused = refusalWords(AGENT);
+const refused = refusalWords(AGENT, { source: SOURCE });
+// #6212: a relay already serves this pane (a second start from the seat's own shell, a hook): the seat is reachable, so the
+// project is not told it is not, no child is started for it, and no memo is taken: the seat's next real refusal is still news
+const serving = refused ? seatLockHolder(LOCK) : 0;
+const servedWords = `nobody told: a relay already serves this pane (pid ${serving})`;
+if (refused && serving && !process.argv.includes('--child')) {
+  log(`not started: ${refused}`);
+  log(servedWords);
+  process.exit(flag('--agent') ? 1 : 0);
+}
 if (refused && !process.argv.includes('--child')) {
   // #5799: cb relay may run inside an agent tool's job that would end this child with the command: start it outside
   if (flag('--agent')) {
     // #5846: the child that tells the board did not start (or may end with the command): the log cb relay names says so
-    const r = startDetached(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', AGENT], relaunchEnv(process.env));
+    const r = startDetached(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', AGENT, ...SOURCE_ARGS], relaunchEnv(process.env));
     const why = r.refused ?? r.failed ?? (r.unchecked && `it may end with this command: ${r.unchecked}`);
     if (why) log(`not started: ${refused}; the board was not told: ${why}`);
-  } else spawn(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', AGENT],
+  } else spawn(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', AGENT, ...SOURCE_ARGS],
     { detached: true, stdio: 'ignore', windowsHide: true, env: relaunchEnv(process.env) }).unref();
   process.exit(flag('--agent') ? 1 : 0);
 }
@@ -86,6 +102,7 @@ if (refused) { // the detached child: at most about 9.5 s, waited on by nobody
   log(`not started: ${refused}${(() => { try { getAdapter(AGENT); return ''; } catch (e: any) { return ` (${e?.message})`; } })()}`);
   let own: ReturnType<typeof openRelayBoard> | undefined;
   const telling = async () => {
+    if (serving) return servedWords; // one started alone as a child (no launcher checked), or a relay that came up meanwhile
     own = openRelayBoard(chooseTransport('machine'), { app: 'cb-relay/refused', code: 'relay-refused' });
     return tellRefusal(own.board, { machine: M, pane: PANE }, refused, MEMO);
   };

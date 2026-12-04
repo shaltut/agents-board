@@ -14,7 +14,8 @@ import { sql as direct, databaseUrl, machine, dotenv } from '../server/db.ts';
 import { openBridge, seatKey } from './bridge.ts';
 import { keyCmd } from './key.ts';
 import { withConnectRetry, neverSent, ranWords, checkFirst, onlyReads } from './connect-retry.ts';
-import { getAdapter } from './agents/index.ts';
+import { getAdapter, isAgentKind } from './agents/index.ts';
+import { refusalWords } from './relay-refusal.ts';
 import { readClaudeEndpoint, socketExists } from './agents/claude.ts';
 import { realRun, squadUp } from './squad-up.ts';
 import { currentPane, recordMove, seatPane } from './pane-follow.ts';
@@ -713,7 +714,11 @@ async function run(): Promise<unknown> {
       // --agent, then $CB_AGENT, then the agent this pane is bound with, else claude
       const agent: string = o.agent || process.env.CB_AGENT ||
         (await call('session_binding', { machine: machine(), pane }).catch(() => []))[0]?.agent || 'claude';
-      getAdapter(agent); // an agent cb cannot serve yet fails here, by name
+      // an agent cb cannot serve yet fails here, by name; an unknown name also says which input gave it (#6212)
+      try { getAdapter(agent); } catch (e: any) {
+        if (isAgentKind(agent)) throw e;
+        throw new Error(`${e.message}: ${refusalWords(agent, { source: o.agent ? '--agent' : process.env.CB_AGENT ? 'CB_AGENT' : undefined })}`);
+      }
       if (agent === 'claude' && !claudeInbox()) throw new Error('no session inbox here (needs a Claude Code session, 2.1.234+). Without a relay, run cb mine and cb pending between steps');
       const here = await herePane(agent);
       // through the path cb was started with, not its real one: a release flip then restarts the relay (started-as.ts)
