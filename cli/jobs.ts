@@ -154,17 +154,36 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
 }
 
 const LOG_CAP = 1024 * 1024;
-const NOT_TAILSCALE = "the runner's log address on the board is not a Tailscale address: not fetching (a loopback address http://127.0.0.1:<port>/ is read only on the runner's own machine, as on dev-vps, which is not on the tailnet: a seat elsewhere cannot read that runner's log)";
+// A runner's name is a board row and cb.runners.name has no shape rule: a name that is not a plain word is never pasted into a
+// step to follow (set CB_MACHINE=<name>) or into the words around it (a line break and a second KEY=value would read as one)
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** The words for a runner that answers 403: its own runner.json log.peers does not list this machine. The loopback clause only
+ *  for a loopback address (a seat on the runner's own machine reads through 127.0.0.1); otherwise this machine's Tailscale address. */
+export function refusedWords(runner: string, loopback: boolean): string {
+  const on = SAFE_NAME.test(runner) ? `the runner on ${runner}` : 'that runner';
+  return `${on} refused this machine (403): its runner.json log.peers does not list ${loopback ? "127.0.0.1, which a seat on the runner's own machine reads through" : "this machine's Tailscale address"}`;
+}
+const NOT_TAILSCALE = "the runner's log address on the board is not a Tailscale address: not fetching (it must be http://<tailscale ip>:<port>/, or http://127.0.0.1:<port>/ for a runner on this machine)";
 
 /** The board row is writable by anyone with a database connection: fetch only a plain http://<tailscale ip>:<port>/ . A loopback
- *  address (http://127.0.0.1:<port>/) is a runner that is not on the tailnet, like dev-vps's, serving its log to its own machine:
+ *  address (http://127.0.0.1:<port>/) is a runner serving its log to its own machine only:
  *  taken only when `own`, the job ran on the runner of the machine this cb runs on (#6326). Any other runner's row keeps the rule. */
-function logBase(raw: string, own = false): URL {
+function logBase(raw: string, own = false, runner = '', here = '', id: string | number = '<id>'): URL {
   const u = URL.parse(raw);
-  // CB_LOG_URL_ALLOW_LOOPBACK=1 is test-only: it lets the tests' stand-in runner on 127.0.0.1 through
-  const ok = (h: string) => { const m = /^100\.(\d+)\.\d+\.\d+$/.exec(h); return (m && +m[1]! >= 64 && +m[1]! <= 127) || (h === '127.0.0.1' && (own || process.env.CB_LOG_URL_ALLOW_LOOPBACK === '1')); };
-  if (!u || u.protocol !== 'http:' || u.pathname !== '/' || u.search || u.hash || u.username || u.password || !ok(u.hostname)) throw new Error(NOT_TAILSCALE);
-  if (u.hostname === '127.0.0.1' && !/^[1-9]\d{0,4}$/.test(u.port)) throw new Error(NOT_TAILSCALE); // a loopback address names its port
+  const tailscale = (h: string) => { const m = /^100\.(\d+)\.\d+\.\d+$/.exec(h); return !!m && +m[1]! >= 64 && +m[1]! <= 127; };
+  if (!u || u.protocol !== 'http:' || u.pathname !== '/' || u.search || u.hash || u.username || u.password) throw new Error(NOT_TAILSCALE);
+  if (u.hostname === '127.0.0.1') {
+    if (!/^[1-9]\d{0,4}$/.test(u.port)) throw new Error(NOT_TAILSCALE); // a loopback address names its port
+    // CB_LOG_URL_ALLOW_LOOPBACK=1 is test-only: it lets the tests' stand-in runner on 127.0.0.1 through
+    if (!own && process.env.CB_LOG_URL_ALLOW_LOOPBACK !== '1') {
+      // #6348: a runner whose row holds a loopback address serves its log to its own machine only: say where to read it from.
+      // Only what the row holds is said (not why: the runner may well be on the tailnet).
+      const plain = SAFE_NAME.test(runner);
+      const step = plain ? `; on ${runner}, set CB_MACHINE=${runner} in .env` : '';
+      throw new Error(`${plain ? `the runner on ${runner}` : 'that runner'} serves its log on 127.0.0.1 only: its log is read only from a seat on ${plain ? runner : 'its machine'} (this machine calls itself ${here || 'unknown'}${step}); cb job ${id} shows the result`);
+    }
+  } else if (!tailscale(u.hostname)) throw new Error(NOT_TAILSCALE);
   return u;
 }
 
@@ -174,7 +193,7 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   const logUrl = await call('job_log_url', { runner: j.runner }, sql);
   if (!logUrl) throw new Error(`the runner on ${j.runner} has no log address`);
   const own = here !== '' && here.toLowerCase() === String(j.runner).toLowerCase();
-  const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl, own));
+  const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl, own, String(j.runner), here, j.id));
   if (tail) url.searchParams.set('tail', tail);
   const dead = () => new Error(`the runner on ${j.runner} is not answering`);
   let res: Response; let body: Buffer;
@@ -182,7 +201,8 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
     res = await fetch(url, { signal: AbortSignal.timeout(10_000), redirect: 'error' });
     body = Buffer.from(await res.arrayBuffer());
   } catch { throw dead(); }
-  if (res.status === 403) throw new Error('this machine may not read job logs: they stay on the PC and the MacBook');
+  // #6348: the runner's own peer list refused (runner.json log.peers); a seat on its own machine reads through 127.0.0.1
+  if (res.status === 403) throw new Error(refusedWords(String(j.runner), url.hostname === '127.0.0.1'));
   if (!res.ok) throw new Error(`the runner on ${j.runner} answered ${res.status}`);
   const cut = !tail && body.length > LOG_CAP;
   const note = cut ? '… (log cut: showing the last 1 MB; use --tail)\n' : '';
