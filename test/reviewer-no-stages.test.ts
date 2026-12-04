@@ -26,6 +26,10 @@ const cb = (args: string[], actor: string, env: Record<string, string> = {}) => 
   const r = runCb(args, { CB_ACTOR: actor, ...env });
   return { status: r.code, stdout: r.out, stderr: r.err };
 };
+// #6176: what a builder (any role but reviewer) is told by cb pass and cb fail there: a card with a pull request stays in
+// review until the PR merges; cb done only then, or at once when there is no code. Never "finish it with cb done" alone.
+const BUILDER_WORDS = (id: number) => new RegExp(`pipeline is off for demo: a card with a pull request stays in review until the PR merges.*`
+  + `cb move ${id} review.*cb tell the lead the PR and its head sha.*cb done ${id} only once the PR is merged, or now if the card has no code`);
 const WORDS = /demo has no pipeline stages.*the lead hands you pull requests \(cb tell\).*cb log <card>.*PR comment.*tell the builder.*Never cb done/;
 
 test('cb next tells a reviewer in a project without stages how review reaches it, and claims nothing', async () => {
@@ -67,7 +71,8 @@ test('cb pass and cb fail send a reviewer there to the card log and the PR, neve
     assert.match(r.stderr, WORDS, verb);
     assert.doesNotMatch(r.stderr, /finish it with cb done/, verb);
     const b = cb([verb, String(id), 'x'], 'B1@pc');
-    assert.match(b.stderr, new RegExp(`pipeline is off for demo: finish it with cb done ${id}`), `${verb} for a builder`);
+    assert.match(b.stderr, BUILDER_WORDS(id), `${verb} for a builder`);
+    assert.doesNotMatch(b.stderr, /finish it with cb done/, `${verb} for a builder never says to close the card alone`);
   }
 });
 
@@ -138,6 +143,7 @@ test('#4972: without stages, qa and investigator still get the normal pipeline-o
   for (const actor of ['Q1@pc', 'I1@pc']) {
     const r = cb(['pass', String(id), 'done'], actor);
     assert.notEqual(r.status, 0);
-    assert.match(r.stderr, new RegExp(`pipeline is off for demo: finish it with cb done ${id}`));
+    assert.match(r.stderr, BUILDER_WORDS(id));
+    assert.doesNotMatch(r.stderr, /finish it with cb done/);
   }
 });
