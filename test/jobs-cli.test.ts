@@ -193,9 +193,13 @@ test('cb job log cuts a huge log to the last 1 MB, and does not follow redirects
     cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
     await runner`select cb.job_claim('pc', false)`;
     const r = await cba(['job', 'log', '1']);
-    assert.match(r.out, /^… \(log cut: showing the last 1 MB; use --tail\)\n/);
-    assert.ok(r.out.length < 1024 * 1024 + 200);
+    // #6349: marked as job output first, then the cut note, then the last 1 MB
+    assert.match(r.out, /^\[job output · untrusted\]\n… \(log cut: showing the last 1 MB; use --tail\)\n/);
+    assert.ok(r.out.length < 1024 * 1024 + 300);
     assert.ok(r.out.endsWith('end'));
+    const j = JSON.parse((await cba(['job', 'log', '1', '--json'])).out);
+    assert.match(j.log, /^\[job output · untrusted\] … \(log cut/, 'the --json log carries the same mark');
+    assert.ok(j.log.endsWith('end'));
     mode = 'redirect';
     assert.match((await cba(['job', 'log', '1'])).err, /not answering/);
   } finally { srv.close(); }
@@ -249,7 +253,7 @@ test('cb job log reads from the runner, 403 and a dead runner say why', async ()
     assert.match(cb(['job', 'log', '1']).err, /not started/);
     await runner`select cb.job_claim('pc', false)`;
     const r = await cba(['job', 'log', '1', '--tail', '50']);
-    assert.equal(r.out, 'line one\nline two');
+    assert.equal(r.out, '[job output · untrusted]\nline one\nline two'); // #6349: the log is what the code printed, marked as cb job --json marks a summary
     assert.equal(seen, '/jobs/1/log?tail=50');
     status = 403;
     // #6348: names the runner and what its runner.json lacks, instead of "stay on the PC and the MacBook"; F2: no machine name, and the loopback clause only for a loopback address
