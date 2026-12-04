@@ -380,6 +380,9 @@ const GROUP_STOP = /["'\x60()\\]/g;
 // character as itself: a | pipes): it cannot be told which shell reads it, so what follows is read as fed. Before any other
 // character it is a path separator or an escaped letter in both, and both are stepped over.
 const BACKSLASH_AMBIGUOUS = /[;&|<>()\r\n"'\x60$# ]/;
+// the one ambiguous escape stepped over: 'it'\''s', an apostrophe between two single-quoted pieces (the usual way to put one in a
+// single-quoted message). Read on what stripMessageArgs leaves, where the first piece is already blank ("" then \'' ...)
+const SQ_IDIOM = (text, k) => (text[k - 1] === "'" || text[k - 1] === '"') && text[k + 1] === "'" && text[k + 2] === "'";
 // where the group opened just before `from` ends (after its ")"), stepping over quoted words, backtick pairs and inner
 // groups; -1 when it is not closed. One pass.
 function groupEnd(text, from) {
@@ -390,7 +393,7 @@ function groupEnd(text, from) {
     if (!m) return -1;
     const k = m.index, c = m[0];
     if (c === '\\') {
-      if (BACKSLASH_AMBIGUOUS.test(text[k + 1] ?? '\n')) return -1;
+      if (BACKSLASH_AMBIGUOUS.test(text[k + 1] ?? '\n') && !SQ_IDIOM(text, k)) return -1;
       i = k + 2;
     } else if (c === '"' || c === "'") {
       const re = c === '"' ? DQ : SQ;
@@ -409,7 +412,9 @@ function groupEnd(text, from) {
   }
 }
 // the redirections a message command may carry: onto the other standard stream, or away
-const REDIR_OK = /(?:\d?>&[12]|\d?>>?[ \t]*\/dev\/null|&>>?[ \t]*\/dev\/null)(?![\w./-])/y;
+// (or into a file named by one plain word, or a closed stream: the text is then a file's content, and a shell reading that file
+// is the #6289 gap; a process substitution >( ) and a word the shell fills in are not plain)
+const REDIR_OK = /(?:\d?>&[12-]|\d?>>?[ \t]*\/dev\/null|&>>?[ \t]*\/dev\/null|\d?>>?[ \t]*[\w.\/~:@+,%-]+)(?![\w./$-])/y;
 // strict: a later stage of a pipe, where nothing may run (no substitution, process substitution or backtick, unquoted or in
 // double quotes); false: the command's own words, among which a substitution is an argument, not its output
 function afterArgs(text, from, strict) {
@@ -419,7 +424,7 @@ function afterArgs(text, from, strict) {
     if (!m) return { sep: 'end', at: text.length };
     const k = m.index, c = m[0];
     if (c === '\\') {
-      if (BACKSLASH_AMBIGUOUS.test(text[k + 1] ?? '\n')) return { sep: 'open' };
+      if (BACKSLASH_AMBIGUOUS.test(text[k + 1] ?? '\n') && !SQ_IDIOM(text, k)) return { sep: 'open' };
       i = k + 2;
     } else if (c === "$'") return { sep: 'open' }; // $'...' may hold an escaped quote: not followed
     else if (c === '"' || c === "'") {

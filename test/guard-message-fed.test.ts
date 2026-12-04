@@ -185,6 +185,16 @@ test('#6276: an escaped separator, a line continuation or $\'..\' before the pip
   assert.equal(ask(`${C} C:\\w\\x\\file.txt | tail -1`).allow, true, 'a Windows path is stepped over');
 });
 
+// found by the guard files: tests pinned from earlier fixes need a redirect into a plain file, a closed stream (2>&-) and the
+// 'it'\''s' apostrophe idiom to stay text. A file's content read by a shell later is the #6289 gap, like a variable
+test('#6276: a redirect into a plain file or a closed stream and the apostrophe idiom keep the text as text; a pipe or a process substitution after them does not', () => {
+  const C = `git commit --allow-empty -m "x; ${RUN}"`;
+  for (const c of [`${C} > /tmp/c.log 2>&1`, `${C} >> out.log`, `${C} 2>&-`, `${C} 2> err.log; echo $?`, `cb log 1 'it'\\''s; ok'`]) assert.equal(ask(c).allow, true, c);
+  for (const c of [`${C} > out.log | sh`, `${C} > >(sh)`, `${C} > $OUT | sh`, `${C} > "$(echo f)" | sh`, `${C} 2>&- | sh`, `${C} > f\\; | sh`]) {
+    assert.equal(ask(c).allow, false, c);
+  }
+});
+
 // not in the list above: B (x=$(C); eval "$x": the text goes through a variable, #6289) and G (C && true | sh: the pipe is true's,
 // the text never reaches the shell) are allowed; and what a plain chain still allows
 test('#6276: a message command that ends a plain chain keeps its text as text', () => {
