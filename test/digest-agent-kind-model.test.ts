@@ -1,10 +1,12 @@
 // #6247: cb digest told the lead to "restart it with --model gpt-6.1-sol" for four Codex seats that already ran it. Their
 // session rows held model 'codex': the agent's name, typed after --model by hand-started seats (cb iam W1@host p --model
-// codex --agent codex). An agent name is not a model: cb.iam refuses it and says what to type, and group 10 of the digest
+// codex --agent codex). An agent name is not a model: cb.iam stores no model for it and says what to type, and group 10 of the digest
 // (and the squad drift read) does not judge a row that already holds one.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { freshDb } from './cb-run.ts';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { freshDb, runCb } from './cb-run.ts';
 
 let sql: Awaited<ReturnType<typeof freshDb>>;
 after(async () => { await sql?.end(); });
@@ -27,19 +29,35 @@ test('a Codex seat whose row holds the agent name as its model is not told to re
   assert.deepEqual(await wrong(), ['W4@dv is a builder on gpt-5-old; the role runs gpt-6.1-sol: restart it with --model gpt-6.1-sol']);
 });
 
-test('cb.iam refuses an agent name after --model, saying to give the model and --agent; a model and no model pass', async () => {
+test('cb.iam with an agent name as --model binds, stores no model, and a bind later heals a row that held one', async () => {
   for (const m of ['codex', 'Codex', ' claude ', 'opencode', 'opencode2', 'agy', 'pi']) {
-    await assert.rejects(bind('p9', 'W9@dv', m), (e: any) => {
-      assert.match(e.message, new RegExp(`--model takes a model id, and ${m.trim()} is an agent`, 'i'));
-      assert.match(e.message, new RegExp(`--agent ${m.trim().toLowerCase()}`), 'names the flag that says the agent');
-      return true;
-    }, m);
+    await bind('p9', 'W9@dv', m);
+    const [row] = await sql`select model, agent from cb.sessions where actor = 'W9@dv'`;
+    assert.equal(row!.model, null, `'${m}' is no model`);
   }
-  assert.deepEqual((await sql`select actor from cb.sessions where actor = 'W9@dv'`).length, 0, 'nothing was bound');
   await bind('p9', 'W9@dv', 'gpt-6.1-sol');
+  await bind('p9', 'W9@dv', 'codex'); // an agent name never replaces a model the seat said
+  assert.equal((await sql`select model from cb.sessions where actor = 'W9@dv'`)[0]!.model, 'gpt-6.1-sol');
   await bind('p9', 'W9@dv', null);
-  const [row] = await sql`select model from cb.sessions where actor = 'W9@dv'`;
-  assert.equal(row!.model, 'gpt-6.1-sol', 'a bind with no model keeps the one it said');
+  assert.equal((await sql`select model from cb.sessions where actor = 'W9@dv'`)[0]!.model, 'gpt-6.1-sol', 'a bind with no model keeps the one it said');
+  // a row written before: the same seat binding again clears the agent name instead of keeping it
+  await sql`insert into cb.sessions (machine, pane, actor, project, role, model, agent) values ('dv', 'p8', 'W8@dv', 'demo', 'builder', 'codex', 'codex')`;
+  await bind('p8', 'W8@dv', null);
+  assert.equal((await sql`select model from cb.sessions where actor = 'W8@dv'`)[0]!.model, null);
+});
+
+test('cb iam --model codex says it stored no model and what to run, in one line; a real model says nothing extra', async () => {
+  const noHerdr = `--import ${pathToFileURL(resolve('test/fixtures/no-herdr.mjs')).href}`;
+  const env = { HERDR_PANE_ID: 'wD:p1', CB_MACHINE: 'dvbox', CB_ACTOR: '', CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', NODE_OPTIONS: noHerdr };
+  const r = runCb(['iam', 'W7@dvbox', 'demo', '--role', 'builder', '--model', 'codex'], env);
+  assert.equal(r.code, 0, r.err);
+  const note = r.out.split(/\r?\n/).filter((l) => /not the agent name/.test(l));
+  assert.deepEqual(note, ['--model takes a model such as gpt-6.1-sol, not the agent name codex: stored no model; cb iam W7@dvbox --model <model> to set it']);
+  assert.equal((await sql`select model from cb.sessions where actor = 'W7@dvbox'`)[0]!.model, null);
+  const ok = runCb(['iam', 'W7@dvbox', 'demo', '--model', 'gpt-6.1-sol'], env);
+  assert.equal(ok.code, 0, ok.err);
+  assert.doesNotMatch(ok.out, /not the agent name/);
+  assert.equal((await sql`select model from cb.sessions where actor = 'W7@dvbox'`)[0]!.model, 'gpt-6.1-sol');
 });
 
 test('the squad drift read (cb squad show) does not call a row holding an agent name different from its seat', async () => {

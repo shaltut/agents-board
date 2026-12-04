@@ -1885,7 +1885,8 @@ create function cb._seat_name(m text, pane text) returns text language sql stabl
 $$;
 
 -- #6247: is this text the name of an agent (claude, codex, ...)? Hand-started Codex seats typed --model codex: the agent,
--- not a model. cb.iam refuses it; the digest and the squad drift read do not judge a row that already holds one.
+-- not a model. cb.iam stores no model for it (the CLI says so); the digest and the squad drift read do not judge a row
+-- that already holds one.
 create function cb._agent_word(m text) returns boolean language sql immutable as $$
   select lower(trim(m)) in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi')
 $$;
@@ -1900,9 +1901,8 @@ declare p text := cb.read_project(project);  -- unknown project raises; null kee
         ag text := nullif(trim(agent), '');  -- the CLI the session runs (#4002); null: claude, or what it said before
         pp text; held record; eff text;
 begin
-  if cb._agent_word(mo) then
-    raise exception '--model takes a model id, and % is an agent: give the model (cb iam % ... --model <model id>) and the agent with --agent %', lower(trim(mo)), actor, lower(trim(mo));
-  end if;
+  -- #6247: an agent name is no model: stored as none (a refusal could leave a hand-started seat unbound at its next launch)
+  if cb._agent_word(mo) then mo := null; end if;
   if ag is not null and ag not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
     raise exception 'agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', ag;
   end if;
@@ -1933,7 +1933,9 @@ begin
         -- the same name re-binding keeps what it said before; a pane taken over by another actor starts clean
         role = case when excluded.actor = cb.sessions.actor then coalesce(excluded.role, cb.sessions.role) else excluded.role end,
         area = case when excluded.actor = cb.sessions.actor then coalesce(excluded.area, cb.sessions.area) else excluded.area end,
-        model = case when excluded.actor = cb.sessions.actor then coalesce(excluded.model, cb.sessions.model) else excluded.model end,
+        model = case when excluded.actor = cb.sessions.actor
+                     then coalesce(excluded.model, case when cb._agent_word(cb.sessions.model) then null else cb.sessions.model end) -- #6247
+                     else excluded.model end,
         -- ag, not excluded.agent: the insert filled claude in, so excluded cannot say "not given"
         agent = case when excluded.actor = cb.sessions.actor then coalesce(ag, cb.sessions.agent) else coalesce(ag, 'claude') end,
         -- a repo belongs to its project: moving to another project drops it

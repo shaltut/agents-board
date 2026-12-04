@@ -743,8 +743,12 @@ async function run(): Promise<unknown> {
         if (e.code !== '42883' && !/^unknown board function iam_check:/.test(String(e.message))) throw e;
       });
       // a Claude cb iam sends no agent: the 8 arguments a rolled-back cb.iam still takes (cli/iam-args.ts)
+      // #6247: an agent name is no model. cb.iam stores none; say so here, in one line, with the right call
+      const agentName = o.model?.trim().toLowerCase();
+      const modelNote = agentName && isAgentKind(agentName)
+        ? `--model takes a model such as gpt-6.1-sol, not the agent name ${agentName}: stored no model; cb iam ${args[0]} --model <model> to set it\n` : '';
       const p = await call('iam', iamArgs({ machine: machine(), pane: at, actor: args[0]!, project: args[1], role: o.role, area: o.area,
-        model: o.model, repo: o.repo, agent: o.agent }, process.env.CB_AGENT));
+        model: modelNote ? undefined : o.model, repo: o.repo, agent: o.agent }, process.env.CB_AGENT));
       // #4766: after the bind, on its own: a board rolled back past it has no cb.seat_effort (42883) and still binds
       if (o.effort !== undefined) {
         await call('seat_effort', { machine: machine(), pane: at, effort: o.effort }).catch((e: any) => { if (e.code !== '42883') throw e; });
@@ -754,8 +758,8 @@ async function run(): Promise<unknown> {
       const [b] = await call('session_binding', { machine: machine(), pane: at });
       const pack = b?.project ? packText(await call('mem_pack', { project: b.project, machine: machine(), area: b.area, role: b.role })) : '';
       const goals = b?.project ? goalsText(await call('goals_list', { project: b.project }) as any[]) : '';
-      return { json: { actor: p, machine: machine(), pane: at, project: b?.project ?? null, role: b?.role ?? null, area: b?.area ?? null },
-        out: `${here.note}this pane (${at}@${machine()}) is ${p}${b?.role ? ` as ${b.role}${b.area ? ` (area ${b.area})` : ''}` : ''}${b?.project ? `, working on ${b.project}` : ' (no project: add one, cb iam <name> <project>)'}${pack ? `\n\n${pack}` : ''}${goals ? `\n\n${goals}` : ''}${b?.role ? `\n\nYour role: cb role ${b.role}` : ''}` };
+      return { json: { actor: p, machine: machine(), pane: at, project: b?.project ?? null, role: b?.role ?? null, area: b?.area ?? null, ...(modelNote ? { note: modelNote.trim() } : {}) },
+        out: `${modelNote}${here.note}this pane (${at}@${machine()}) is ${p}${b?.role ? ` as ${b.role}${b.area ? ` (area ${b.area})` : ''}` : ''}${b?.project ? `, working on ${b.project}` : ' (no project: add one, cb iam <name> <project>)'}${pack ? `\n\n${pack}` : ''}${goals ? `\n\n${goals}` : ''}${b?.role ? `\n\nYour role: cb role ${b.role}` : ''}` };
     }
     case 'mem':
       return await mem();
