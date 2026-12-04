@@ -1888,7 +1888,7 @@ $$;
 -- not a model. cb.iam stores no model for it (the CLI says so); the digest and the squad drift read do not judge a row
 -- that already holds one.
 create function cb._agent_word(m text) returns boolean language sql immutable as $$
-  select lower(trim(m)) in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi')
+  select lower(btrim(m, E' \t\r\n')) in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi')
 $$;
 
 -- Bind a session (machine + herdr pane) to an actor. Machine names compare case-insensitively.
@@ -4340,6 +4340,10 @@ alter table cb.sessions add column if not exists role text;
 select cb._ensure_check('cb.sessions', 'sessions_role_check', $c$role is null or role in ('lead','architect','owner','builder','reviewer','qa','investigator')$c$);
 alter table cb.sessions add column if not exists area text;
 alter table cb.sessions add column if not exists model text;
+-- #6247: one-time, re-runnable: a seat bound before cb.iam dropped an agent name held that name (codex) as its model, and every
+-- reader that judges the model (the digest, the squad page's drift, the supervisor's restart check) read it as a wrong model.
+-- A real model row is never touched, so a re-run changes nothing.
+update cb.sessions set model = null where model is not null and cb._agent_word(model);
 -- the supervisor marks a session it is about to close: no card may land on it for 5 minutes (#3601)
 alter table cb.sessions add column if not exists closing_at timestamptz;
 -- several repos in one project (#3703): the repo a session works in (null: the project's home repo), and the repos a
