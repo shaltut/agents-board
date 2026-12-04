@@ -127,7 +127,7 @@ export async function jobsCmd(sql: any, project: string | null): Promise<Result>
   return { out: lines.join('\n'), json: l, code: 0 };
 }
 
-export async function jobCmd(sql: any, sub: string | undefined, id: string | undefined, actor: string, tail?: string, place?: string): Promise<Result> {
+export async function jobCmd(sql: any, sub: string | undefined, id: string | undefined, actor: string, tail?: string, place?: string, here = ''): Promise<Result> {
   const usage = 'usage: cb job show|cancel|log|retry <id> [--tail <lines>] · cb job move <id> next|up|down|back · cb job hold|release <project>';
   // #4527: a project's lead (or Ahmed) holds and releases its project's waiting jobs
   if (sub === 'hold' || sub === 'release') {
@@ -150,27 +150,31 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
   const j = await call('job_get', { id }, sql);
   if (!j) throw new Error(`no job #${id}: cb jobs lists queued and running jobs, cb jobs --ended the ended ones`);
   if (sub === 'show') return { out: `${endLine(j)}\n${j.project} by ${j.requester}${j.runner ? ` on ${j.runner}` : ''}, params ${JSON.stringify(j.params)}`, json: markedJson(j), code: 0 };
-  return logCmd(sql, j, tail);
+  return logCmd(sql, j, tail, here);
 }
 
 const LOG_CAP = 1024 * 1024;
-const NOT_TAILSCALE = "the runner's log address on the board is not a Tailscale address: not fetching";
+const NOT_TAILSCALE = "the runner's log address on the board is not a Tailscale address: not fetching (a loopback address http://127.0.0.1:<port>/ is read only on the runner's own machine, as on dev-vps, which is not on the tailnet: a seat elsewhere cannot read that runner's log)";
 
-/** The board row is writable by anyone with a database connection: fetch only a plain http://<tailscale ip>:<port>/ . */
-function logBase(raw: string): URL {
+/** The board row is writable by anyone with a database connection: fetch only a plain http://<tailscale ip>:<port>/ . A loopback
+ *  address (http://127.0.0.1:<port>/) is a runner that is not on the tailnet, like dev-vps's, serving its log to its own machine:
+ *  taken only when `own`, the job ran on the runner of the machine this cb runs on (#6326). Any other runner's row keeps the rule. */
+function logBase(raw: string, own = false): URL {
   const u = URL.parse(raw);
   // CB_LOG_URL_ALLOW_LOOPBACK=1 is test-only: it lets the tests' stand-in runner on 127.0.0.1 through
-  const ok = (h: string) => { const m = /^100\.(\d+)\.\d+\.\d+$/.exec(h); return (m && +m[1]! >= 64 && +m[1]! <= 127) || (process.env.CB_LOG_URL_ALLOW_LOOPBACK === '1' && h === '127.0.0.1'); };
+  const ok = (h: string) => { const m = /^100\.(\d+)\.\d+\.\d+$/.exec(h); return (m && +m[1]! >= 64 && +m[1]! <= 127) || (h === '127.0.0.1' && (own || process.env.CB_LOG_URL_ALLOW_LOOPBACK === '1')); };
   if (!u || u.protocol !== 'http:' || u.pathname !== '/' || u.search || u.hash || u.username || u.password || !ok(u.hostname)) throw new Error(NOT_TAILSCALE);
+  if (u.hostname === '127.0.0.1' && !/^[1-9]\d{0,4}$/.test(u.port)) throw new Error(NOT_TAILSCALE); // a loopback address names its port
   return u;
 }
 
-async function logCmd(sql: any, j: any, tail?: string): Promise<Result> {
+async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Result> {
   if (!j.runner) throw new Error(`job #${j.id} has not started: no log yet`);
   if (tail !== undefined && !/^\d+$/.test(tail)) throw new Error('--tail takes a number of lines');
   const logUrl = await call('job_log_url', { runner: j.runner }, sql);
   if (!logUrl) throw new Error(`the runner on ${j.runner} has no log address`);
-  const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl));
+  const own = here !== '' && here.toLowerCase() === String(j.runner).toLowerCase();
+  const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl, own));
   if (tail) url.searchParams.set('tail', tail);
   const dead = () => new Error(`the runner on ${j.runner} is not answering`);
   let res: Response; let body: Buffer;
