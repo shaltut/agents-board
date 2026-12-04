@@ -160,6 +160,16 @@ test('a pattern the board cannot read, a value that is no string and a runner th
   assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^a' } }, { files: ['b1'] }), false);
   assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^a' } }, { files: ['a1', 'b1'] }), false, 'every value must fit');
   assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^a', paths: false } }, { files: ['a1'] }), true);
+  // PR 414 review: Postgres reads \b (backspace), \B (a backslash), \a (BEL) and \x (more digits) other than JS does, and its POSIX
+  // brackets are not JS's: such a pattern is not judged here (taken, as before this card), so a value the runner would run is not refused
+  assert.equal(await takes({ files: { min: 1, max: 20, pattern: '\\bfoo\\b' } }, { files: ['foo-bar'] }), true, '\\bfoo\\b takes foo-bar');
+  for (const pattern of ['^a\\Bb', '^\\a', '^\\x41', '^[[:alpha:]]+$', '^[[.a.]]', '^[[=a=]]', '^[]a]', '^\\e', '^\\y']) {
+    assert.equal(await takes({ files: { min: 1, max: 20, pattern } }, { files: ['ZZ'] }), true, `${pattern} is not judged`);
+  }
+  // the escapes both flavours read alike are still judged, and an escaped backslash does not hide a plain letter after it
+  for (const pattern of ['^\\d+$', '^\\w+\\.ts$', '^a\\sb$', '^\\u0061', '^a\\tb', '^\\\\bfoo$']) {
+    assert.equal(await takes({ files: { min: 1, max: 20, pattern } }, { files: ['ZZ'] }), false, `${pattern} is judged`);
+  }
 });
 
 // #6208 (lead): runners still on min and max only code (the dev-vps runner, the Mac) keep saying hello and claiming while another

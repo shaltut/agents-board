@@ -6815,6 +6815,10 @@ end $$;
 create function cb._recipe_miss(pattern text, vals jsonb) returns text language plpgsql immutable as $$
 begin
   if pattern is null then return null; end if;
+  -- (PR 414 review) a pattern Postgres reads differently from the runner's JS RegExp is not judged: a backslash before a letter other
+  -- than d D s S w W t n r f v u c (\b is a backspace here, \B a backslash, \a a BEL, \x takes more hex digits; an escaped backslash
+  -- pair is taken out first), or a POSIX bracket ([[: [[. [[= or []). The runner's own check stays the judge
+  if replace(pattern, '\\', '') ~ '\\[abeghijklmopqxyzABCEFGHIJKLMNOPQRTUVXYZ]' or pattern ~ '\[\[:|\[\[\.|\[\[=|\[\]' then return null; end if;
   return (select v #>> '{}' from jsonb_array_elements(vals) v where jsonb_typeof(v) = 'string' and (v #>> '{}') !~ pattern limit 1);
 exception when others then return null;
 end $$;
