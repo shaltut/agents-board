@@ -14,6 +14,8 @@ import { chooseTransport, type Transport } from './transport.ts';
 import { logTail } from './summary.ts';
 import { finish, reap, runJob, stackGate } from './runner-job.ts';
 import { isNetworkError, survive } from './survive.ts';
+import { createDrain, drainFile } from './runner-drain.ts';
+import { settleOrphans } from './runner-settle.ts';
 
 const say = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
 // #3902: once up, a dropped board connection is logged and outlived, not an exit (anything else still exits); before
@@ -75,19 +77,27 @@ const STATE = join(HOME, 'state');
 let stopping = false;
 // slot number → job; a DB job also holds one of this runner's private lanes.
 const slots = new Map<number, { id: number; lane?: number; stop: AbortController }>();
-const runningJobs = new Set<Promise<unknown>>();
-const reaped = await reap(STATE, say);
-if (reaped) say(`killed ${reaped} process(es) the last run left behind`);
-if (readdirSync(STATE).some((name) => name.endsWith('.pids'))) {
-  say('orphan cleanup unconfirmed; records kept and no jobs started. Retry: cb runner');
+// #6233: the processes of jobs a stop aborted may still be dying at the first start after it, so look again for a while
+const unreaped = () => readdirSync(STATE).some((name) => name.endsWith('.pids'));
+const settled = await settleOrphans({ reap: () => reap(STATE, say), left: unreaped, say, waitMs: 30_000, everyMs: 3_000 });
+if (settled.reaped) say(`killed ${settled.reaped} process(es) the last run left behind`);
+if (settled.unsettled) {
+  say('orphan cleanup unconfirmed after 30 s; records kept and no jobs started. Retry: cb runner');
   process.exit(1);
 }
-for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => {
-  if (stopping) return;
-  stopping = true;
-  for (const slot of slots.values()) slot.stop.abort();
-  void Promise.allSettled([...runningJobs]).then(() => process.exit(0));
+// #6233: a first signal, or a drain request (cb runner --drain), stops claiming and lets the running jobs finish; a second
+// signal stops them, as the first one used to. No job is cut by a restart for a runner.json change or a release.
+const DRAIN = drainFile(HOME);
+rmSync(DRAIN, { force: true }); // a request left from before this start is not for it
+const drain = createDrain({
+  running: () => slots.size + (claiming ? 1 : 0), // a claim in flight may hold a job: not an exit under it
+  abortAll: () => { for (const slot of slots.values()) slot.stop.abort(); },
+  exit: (code) => process.exit(code),
+  say,
+  begin: () => { stopping = true; },
 });
+for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => drain.ask(s));
+setInterval(() => { if (existsSync(DRAIN)) drain.request('drain requested'); }, 2_000);
 
 // the version covers all of the runner's own code
 const VERSION = createHash('sha1')
@@ -137,8 +147,6 @@ function start(slot: number, j: any, lane: number | undefined) {
   slots.set(slot, { id: Number(j.id), lane, stop });
   say(`job #${j.id} started in slot ${slot}${lane === undefined ? '' : `, DB lane ${lane}`}`);
   const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn });
-  runningJobs.add(work);
-  void work.then(() => runningJobs.delete(work), () => runningJobs.delete(work));
   work
     .then(async (r) => {
       if (!r) return say(`job #${j.id} cancelled`);
@@ -147,7 +155,7 @@ function start(slot: number, j: any, lane: number | undefined) {
       say(`job #${j.id} ${r.state}${r.exit_code === null ? '' : ` (exit ${r.exit_code})`}${done === 'gone' ? '; the job had already ended on the board' : done === 'gave-up' ? '; the board did not take its end, the next start ends it' : ''}`);
     })
     .catch((e) => say(`job #${j.id}: ${e?.message ?? e}`))
-    .finally(() => { slots.delete(slot); claim(); });
+    .finally(() => { slots.delete(slot); drain.ended(); claim(); });
 }
 
 // One claim loop at a time: a notice, the beat and a job's end can all ask at once.
@@ -170,8 +178,8 @@ async function claim() {
         if (free === undefined) break;
         const lane = freeLane([...slots.values()].flatMap((s) => s.lane === undefined ? [] : [s.lane]), cfg.dbLanes);
         const j = await board('job_claim', { runner: NAME, allow_db: lane !== undefined });
-        if (!j || stopping) break;
-        start(free, j, j.db === true ? lane : undefined);
+        if (!j) break;
+        start(free, j, j.db === true ? lane : undefined); // a job claimed as a drain began still runs: the drain waits for it
       }
     } while (again);
   } catch (e: any) {
@@ -179,6 +187,7 @@ async function claim() {
     if (isNetworkError(e)) lostClaim = true;
   } finally {
     claiming = false;
+    drain.ended();
   }
 }
 

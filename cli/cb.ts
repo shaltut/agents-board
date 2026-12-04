@@ -1,13 +1,14 @@
 // cb — Agents Board CLI. Reaches the board through named functions only (cli/board.ts, #3222): on its database (no web
 // server needed), or over the server's worker API with this machine's key (cli/transport.ts).
 import { parseArgs } from 'node:util';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { apiBoard, call, useBoard } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
+import { drainFile, portHeld } from './runner-drain.ts';
 import { releaseOf } from '../kit/fault-line.mjs';
 import { tick, dur, noRelayWhy, NO_RELAY_FIX } from './tick.ts';
 import { sql as direct, databaseUrl, machine, dotenv } from '../server/db.ts';
@@ -56,7 +57,7 @@ const OPTIONS = {
   epic: { type: 'string' }, by: { type: 'string' }, after: { type: 'string' }, if: { type: 'string' },
   area: { type: 'string' }, role: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, file: { type: 'string', short: 'f' },
   budget: { type: 'string' }, max: { type: 'string' },
-  kind: { type: 'string', short: 'k' }, review: { type: 'string' }, machine: { type: 'string' }, all: { type: 'boolean' }, propose: { type: 'boolean' }, done: { type: 'boolean' }, approved: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, admin: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
+  kind: { type: 'string', short: 'k' }, review: { type: 'string' }, machine: { type: 'string' }, all: { type: 'boolean' }, propose: { type: 'boolean' }, done: { type: 'boolean' }, approved: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, admin: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, drain: { type: 'boolean' },
   sha: { type: 'string' }, card: { type: 'string' }, wait: { type: 'boolean' }, tail: { type: 'string' }, once: { type: 'boolean' },
   repo: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
   ended: { type: 'boolean' }, mine: { type: 'boolean' },
@@ -116,7 +117,7 @@ let sql: any = direct;
 // stale worker and while the database is down (cb update reads the board's schema once, directly, before installing)
 // The manual (cb, cb help) too: it is compiled in, so it never asks who this pane is (#4755)
 const manual = cmd === undefined || cmd === 'help';
-const offline = manual || cmd === 'doctor' || cmd === 'update' || cmd === 'faults' || cmd === 'key';
+const offline = manual || cmd === 'doctor' || cmd === 'update' || cmd === 'faults' || cmd === 'key' || cmd === 'runner'; // the runner daemon opens its own board connection (--drain only writes a file, #6233)
 // #3222 S3 (page 3222 3.8): the database, or the board's worker API with this machine's key. A board address with no key
 // stops a command where it first asks the board, so cb key install, the manual and cb doctor still run.
 let target: Transport = { mode: 'db' }, noTransport: Error | null = null;
@@ -1030,6 +1031,24 @@ ${body}`, json: pg };
       return jobCmd(sql, bare ? 'show' : args[0], bare ? args[0] : args[1], actor, o.tail, args[2]);
     }
     case 'runner': { // the daemon (node cli/runner.ts), run in a herdr pane on the PC
+      if (o.drain) { // #6233: ask the running runner to finish its jobs and exit, so a restart cancels none
+        // The runner serves every project, so like the board's pause and drain this is for the lead and the owner (no CB_ROLE) only.
+        const role = process.env.CB_ROLE?.trim();
+        if (role && role !== 'lead') throw new Error(`cb runner --drain is for the lead and the owner only: the runner serves every project, and this seat is the ${role}. Ask the lead (cb sessions names it; cb tell <name> "drain the runner: <why>").`);
+        // The log port, as the supervisor probes it: a drain file nobody reads would make the next start drain at once.
+        const configPath = process.env.CB_RUNNER_CONFIG || join(homedir(), '.claude-board', 'runner.json');
+        let log: any;
+        try { log = JSON.parse(readFileSync(configPath, 'utf8')).log; } catch (e) { throw new Error(`cannot tell whether a runner runs here: ${configPath} is not readable (${e instanceof Error ? e.message : e}). Start it with cb runner.`); }
+        if (typeof log?.host !== 'string' || !Number.isInteger(log?.port)) throw new Error(`cannot tell whether a runner runs here: ${configPath} has no log host and port.`);
+        if (!(await portHeld(log.host, log.port))) throw new Error(`no runner runs here: nothing answers on its log port ${log.host}:${log.port}, so no drain was requested. Start it with cb runner.`);
+        const home = process.env.CB_RUNNER_HOME || join(homedir(), '.claude-board', 'runner');
+        mkdirSync(home, { recursive: true });
+        writeFileSync(drainFile(home), `${new Date().toISOString()}\n`);
+        return { out: 'drain requested: the runner stops taking jobs, finishes the running ones and exits (within 2 s it says so in its pane). Then start it again: cb runner' };
+      }
+      // The runner gets the console's Ctrl+C itself and drains. Without a handler here the same Ctrl+C kills this parent at once,
+      // and on Windows spawnSync's child goes with it: no drain. The parent must outlive the drain.
+      for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => {});
       const r = spawnSync(process.execPath, [...process.execArgv, join(import.meta.dirname, 'runner.ts')], { stdio: 'inherit' });
       return { code: r.status ?? 1 };
     }

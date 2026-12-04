@@ -5,7 +5,6 @@
 // then it restarts the PC runner if it stopped beating. One supervisor anywhere: a lease on the board (lease.ts).
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, existsSync } from 'node:fs';
-import net from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +12,7 @@ import { machine } from '../server/db.ts';
 import { call } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { loadConfig } from './recipes.ts';
+import { portHeld } from './runner-drain.ts';
 import { classifyAgentGet, find, herdrJson, herdrName, launchSpec, promptCommand, realRun, runsOn, seatSpec, startOne, wantList, START_MAX_MS, type Launch, type Runner } from './squad-up.ts';
 import { mayBeLeaving, nextBackup, onBackups, pastSeatNames, planTick, quotaChecks, quotaWatched, windDownQuiet, type Leaving, type Session, type State, type TickPlan } from './supervise-plan.ts';
 import { getAdapter } from './agents/index.ts';
@@ -522,12 +522,7 @@ async function runnerCheck(d: Deps, out: string[], log: Log, leads: string[]) {
   } catch (e) { out.push(`could not start the runner: ${msg(e)}`); }
 }
 
-const probe = (host: string, port: number) => new Promise<boolean>((ok) => {
-  const s = net.connect({ host, port, timeout: 3_000 });
-  s.once('connect', () => { s.destroy(); ok(true); });
-  s.once('timeout', () => { s.destroy(); ok(false); });
-  s.once('error', () => ok(false));
-});
+const probe = portHeld;
 
 if (import.meta.main) {
   const dryRun = process.argv.includes('--dry-run'), once = process.argv.includes('--once');
