@@ -426,6 +426,7 @@ drop function if exists cb._unreachable cascade;
 drop function if exists cb._quota_noted cascade;
 drop function if exists cb.sessions_overview cascade;
 drop function if exists cb.tell cascade;
+drop function if exists cb.tell_across_ok cascade;
 drop function if exists cb.type_to cascade;
 drop function if exists cb.task_ping_set cascade;
 drop function if exists cb.task_ping_bulk cascade;
@@ -2334,11 +2335,24 @@ begin
   ) x), '[]');
 end $$;
 
+-- #6178 (Q3951): may this sender tell a session of another project? Only the lead of its own project (cb._is_lead), and only
+-- a lead or architect seat of the target's project. Everything else across projects stays refused (cb.tell).
+-- plpgsql: cb._is_lead is defined further down, and a sql function checks its body when it is created
+create function cb.tell_across_ok(sender text, target text) returns boolean language plpgsql stable as $$
+begin
+  return coalesce((select cb._is_lead(sender, me.project) from (select s.project from cb.sessions s where s.actor = sender
+                                                                 order by s.last_seen desc limit 1) me where me.project is not null), false)
+     and coalesce(cb._role(target) in ('lead', 'architect'), false);
+end $$;
+
 -- A direct message to one session (orchestrator → worker, or back). The relay pushes it like a
 -- broadcast and broadcast_seen marks both read; held 24h for a session whose relay is down.
+-- A seat bound to a project tells only that project's sessions (#6178: a lead may also tell another project's lead or
+-- architect, and the line then says who sent it: "[from <project> lead <name>]", so it is weighed as a peer lead's).
+-- Ahmed, the board and a name with no session are not fenced.
 create function cb.tell(to_actor text, message text, actor text default null) returns bigint language plpgsql as $$
 #variable_conflict use_variable
-declare a text := cb.set_actor(actor); p text; new_id bigint;
+declare a text := cb.set_actor(actor); p text; sp text; new_id bigint; body text := trim(message); extra jsonb := '{}';
 begin
   if coalesce(trim(message), '') = '' then raise exception 'message is required'; end if;
   select s.project into p from cb.sessions s where s.actor = to_actor order by s.last_seen desc limit 1;
@@ -2346,7 +2360,15 @@ begin
                 and not exists (select 1 from cb.tasks t where t.assignee = to_actor) then
     raise exception 'unknown session %: see cb sessions for names', to_actor;
   end if;
-  insert into cb.events (actor, project, kind, summary, data) values (a, p, 'message', trim(message), jsonb_build_object('to', to_actor))
+  select s.project into sp from cb.sessions s where s.actor = a order by s.last_seen desc limit 1;
+  if sp is not null and p is not null and p <> sp then
+    if not cb.tell_across_ok(a, to_actor) then
+      raise exception '% works in %; this session works in %. Sessions only talk inside their project: tell one of yours (cb sessions), or ask your orchestrator to pass it on.', to_actor, p, sp;
+    end if;
+    body := format('[from %s lead %s] %s', sp, a, body);
+    extra := jsonb_build_object('from_project', sp);
+  end if;
+  insert into cb.events (actor, project, kind, summary, data) values (a, p, 'message', body, jsonb_build_object('to', to_actor) || extra)
   returning cb.events.id into new_id;
   return new_id;
 end $$;
