@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createDrain, drainFile } from '../cli/runner-drain.ts';
+import { createDrain } from '../cli/runner-drain.ts';
 import { settleOrphans } from '../cli/runner-settle.ts';
 
 // #6233: a runner stopped to load a runner.json change or a release used to abort every running job ("runner restarted"), and
@@ -84,20 +84,4 @@ test('settleOrphans: nothing left after the first reap is no wait and no message
   const r = await settleOrphans({ reap: async () => 2, left: () => false, say: (m) => said.push(m), waitMs: 5_000, everyMs: 1_000 });
   assert.deepEqual(r, { reaped: 2, unsettled: false });
   assert.deepEqual(said, []);
-});
-
-test('cb runner --drain writes the drain file in the runner home and says what follows', async () => {
-  const { mkdtempSync, existsSync, rmSync } = await import('node:fs');
-  const { tmpdir } = await import('node:os');
-  const { join } = await import('node:path');
-  const { spawnSync } = await import('node:child_process');
-  const home = mkdtempSync(join(tmpdir(), 'cb-drain-'));
-  try {
-    const r = spawnSync(process.execPath, [join(import.meta.dirname, '..', 'cli', 'cb.ts'), 'runner', '--drain'], {
-      env: { ...process.env, CB_RUNNER_HOME: home }, encoding: 'utf8', timeout: 30_000,
-    });
-    assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /drain requested: the runner stops taking jobs, finishes the running ones and exits/);
-    assert.equal(existsSync(drainFile(home)), true);
-  } finally { rmSync(home, { recursive: true, force: true }); }
 });

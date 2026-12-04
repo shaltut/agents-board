@@ -2,7 +2,17 @@
 // then ended "runner restarted". A first signal, or a request (cb runner --drain), now drains: no new job is claimed, the
 // running ones finish and report, and the runner exits when none runs. A second signal stops them, as the first one did.
 // Pure state, so a test reaches it: runner.ts runs on import.
+import net from 'node:net';
 import { join } from 'node:path';
+
+/** Whether something answers on host:port within 3 s: a runner's log server, for the supervisor (is the port still held?) and
+ *  for `cb runner --drain` (does a runner run here at all?). */
+export const portHeld = (host: string, port: number) => new Promise<boolean>((ok) => {
+  const s = net.connect({ host, port, timeout: 3_000 });
+  s.once('connect', () => { s.destroy(); ok(true); });
+  s.once('timeout', () => { s.destroy(); ok(false); });
+  s.once('error', () => ok(false));
+});
 
 /** The file `cb runner --drain` writes in the runner's home: the running runner drains when it sees it. */
 export const drainFile = (home: string) => join(home, 'drain');

@@ -127,8 +127,8 @@ Then the workers, right away, because their `cb` must match the schema:
   **Never copy `kit/hooks/block-dangerous.mjs` into `~/.claude/hooks/`.** It is now a thin wrapper that imports
   `../guard/core.mjs`; copied alone it cannot find it, and it blocks EVERY shell command on that machine.
 - **Restart the supervisor** (`cb supervise`, see [Supervisor](#supervisor)) after the PC has the new code.
-  After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise` (rule 3 under
-  [PC job runner](#pc-job-runner)).
+  After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` (drain it first: `cb runner --drain`, wait for its
+  exit; rule 3 under [PC job runner](#pc-job-runner)) and `cb supervise`.
   Relays restart themselves once when their code changes.
 - **Claude seats need no `~/.claude` change for the relay.** The live SessionStart hook already runs
   `node <checkout>/cli/relay.ts` (the launcher). It now hands Claude's messaging socket and token to the seat relay
@@ -863,7 +863,10 @@ Set up, once, on the PC:
      whose command line names that slot's `.pgdata` is stopped.
 3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise`: the supervisor
    validates runner.json with the code it loaded at start.
-   Restarting the runner is safe: a job that was running ends `error: runner restarted`, the requester is told, queued jobs go on.
+   Restart the runner by draining it, not by stopping it: `cb runner --drain` (the lead or the owner; it refuses any other seat, and says
+   `no runner runs here` when nothing answers on the log port) stops it taking jobs, lets the running ones finish and report, then it exits;
+   start it again with `cb runner`. Ctrl+C in its pane drains the same way (a second one stops the running jobs now). A plain kill, or
+   the second Ctrl+C, ends the running jobs `error: runner restarted`: the requester is told, queued jobs go on.
 4. runner.json must follow a project merge (`cb.project_alias`): rename that project's key to the target and restart
    `cb runner` straight after. The merge moves the jobs and the published recipes on the board, but until then the
    runner has no config for the new name (a claimed job ends `error: bad job row`), and a restart under the old name
@@ -964,7 +967,7 @@ another kind of key in its place, it says so and exits. The board serves a super
 this paragraph (#4958): **upgrade the board before you start the supervisor on a key.**
 
 Start it by hand on the PC, in a herdr tab named `supervisor`, and leave it: `cb supervise`. After any change to
-`cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise` (it validates runner.json with the code
+`cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` (`cb runner --drain` first, so no job is cut) and `cb supervise` (it validates runner.json with the code
 it loaded at start). Only one runs at a time,
 on any machine: it holds the supervisor lease on the board (`cb.leases`, #3222 S5), taken for 180 s and renewed every
 30 s. A second says `another supervisor is running`, who holds the lease and for how long, and exits. Stopping it

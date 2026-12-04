@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { createHash } from 'node:crypto';
 import { apiBoard, call, useBoard } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
-import { drainFile } from './runner-drain.ts';
+import { drainFile, portHeld } from './runner-drain.ts';
 import { releaseOf } from '../kit/fault-line.mjs';
 import { tick, dur, noRelayWhy, NO_RELAY_FIX } from './tick.ts';
 import { sql as direct, databaseUrl, machine, dotenv } from '../server/db.ts';
@@ -1032,12 +1032,23 @@ ${body}`, json: pg };
     }
     case 'runner': { // the daemon (node cli/runner.ts), run in a herdr pane on the PC
       if (o.drain) { // #6233: ask the running runner to finish its jobs and exit, so a restart cancels none
+        // The runner serves every project, so like the board's pause and drain this is for the lead and the owner (no CB_ROLE) only.
+        const role = process.env.CB_ROLE?.trim();
+        if (role && role !== 'lead') throw new Error(`cb runner --drain is for the lead and the owner only: the runner serves every project, and this seat is the ${role}. Ask the lead (cb sessions names it; cb tell <name> "drain the runner: <why>").`);
+        // The log port, as the supervisor probes it: a drain file nobody reads would make the next start drain at once.
+        const configPath = process.env.CB_RUNNER_CONFIG || join(homedir(), '.claude-board', 'runner.json');
+        let log: any;
+        try { log = JSON.parse(readFileSync(configPath, 'utf8')).log; } catch (e) { throw new Error(`cannot tell whether a runner runs here: ${configPath} is not readable (${e instanceof Error ? e.message : e}). Start it with cb runner.`); }
+        if (typeof log?.host !== 'string' || !Number.isInteger(log?.port)) throw new Error(`cannot tell whether a runner runs here: ${configPath} has no log host and port.`);
+        if (!(await portHeld(log.host, log.port))) throw new Error(`no runner runs here: nothing answers on its log port ${log.host}:${log.port}, so no drain was requested. Start it with cb runner.`);
         const home = process.env.CB_RUNNER_HOME || join(homedir(), '.claude-board', 'runner');
         mkdirSync(home, { recursive: true });
-        writeFileSync(drainFile(home), `${new Date().toISOString()}
-`);
+        writeFileSync(drainFile(home), `${new Date().toISOString()}\n`);
         return { out: 'drain requested: the runner stops taking jobs, finishes the running ones and exits (within 2 s it says so in its pane). Then start it again: cb runner' };
       }
+      // The runner gets the console's Ctrl+C itself and drains. Without a handler here the same Ctrl+C kills this parent at once,
+      // and on Windows spawnSync's child goes with it: no drain. The parent must outlive the drain.
+      for (const s of ['SIGINT', 'SIGTERM'] as const) process.on(s, () => {});
       const r = spawnSync(process.execPath, [...process.execArgv, join(import.meta.dirname, 'runner.ts')], { stdio: 'inherit' });
       return { code: r.status ?? 1 };
     }
