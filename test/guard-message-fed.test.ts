@@ -195,6 +195,29 @@ test('#6276: a redirect into a plain file or a closed stream and the apostrophe 
   }
 });
 
+// lead's ruling on the plain-file redirect (PR 415): a target under /dev or /proc (other than /dev/null) is fed; so is a file
+// named again in the same command by anything but a plain reader of it. A text read in a LATER command stays the #6289 gap.
+test('#6276: a redirect target under /dev or /proc, or a file another word of the command reads as code, keeps the text read as code', () => {
+  const C = `git commit --allow-empty -m "x; ${RUN}"`;
+  const fed = [
+    `exec 3> >(sh); ${C} >/dev/fd/3`, `${C} > /dev/stdout | sh`, `${C} > /dev/stderr`, `${C} > /proc/self/fd/1`, `${C} > /proc/self/fd/3`,
+    `${C} > /dev/tcp/127.0.0.1/9`, `${C} > /dev/udp/127.0.0.1/9`, `${C} > //dev/fd/3`, `${C} > /./dev/fd/3`, `${C} > /tmp/../dev/fd/3`,
+    `${C} > /dev/null2`, `cd /dev && ${C} > fd/3`, `${C} 3> /dev/fd/4`,
+    // the file named again
+    `${C} > f.sh; sh f.sh`, `${C} > f.sh && bash f.sh`, `${C} > f; source f`, `${C} > f; . f`, `mkfifo p; sh p & ${C} > p`,
+    `${C} > f; cat f | sh`, `${C} > f; tail f | sh`, `${C} > f; cat f > g; sh g`, `${C} > /tmp/c.sh; sh /tmp/c.sh`, `${C} > c.sh; sh ./c.sh`,
+    `cd /tmp; ${C} > c.sh; sh c.sh`, `sh f & ${C} > f`, `${C} > f; echo hi >> f; sh f`, `${C} > f; tail "f"`, `${C} > f; sh -c 'tail' f`,
+    `${C} > f \\; tail f`,
+  ];
+  assert.deepEqual(fed.filter((c) => ask(c).allow), []);
+  const text = [
+    `${C} > /tmp/c.log 2>&1; tail -3 /tmp/c.log`, `${C} > c.log; cat c.log | wc -l`, `${C} >> c.log; grep ok c.log | head -2`,
+    `${C} > c.log; tail c.log`, `${C} > /dev/null; tail /tmp/c.log`, `${C} > /devices/x`,
+    `cd /tmp/w && git add -A && git commit -q -F - <<'EOF' > /tmp/c.log 2>&1\nmsg\nEOF\ntail -3 /tmp/c.log`,
+  ];
+  assert.deepEqual(text.filter((c) => !ask(c).allow), []);
+});
+
 // not in the list above: B (x=$(C); eval "$x": the text goes through a variable, #6289) and G (C && true | sh: the pipe is true's,
 // the text never reaches the shell) are allowed; and what a plain chain still allows
 test('#6276: a message command that ends a plain chain keeps its text as text', () => {

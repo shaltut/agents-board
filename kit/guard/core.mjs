@@ -413,11 +413,29 @@ function groupEnd(text, from) {
 }
 // the redirections a message command may carry: onto the other standard stream, or away
 // (or into a file named by one plain word, or a closed stream: the text is then a file's content, and a shell reading that file
-// is the #6289 gap; a process substitution >( ) and a word the shell fills in are not plain)
-const REDIR_OK = /(?:\d?>&[12-]|\d?>>?[ \t]*\/dev\/null|&>>?[ \t]*\/dev\/null|\d?>>?[ \t]*[\w.\/~:@+,%-]+)(?![\w./$-])/y;
+// in a LATER command is the #6289 gap; a process substitution >( ) and a word the shell fills in are not plain). Not plain either:
+// a target under /dev or /proc other than /dev/null (/dev/fd/3 may be a process substitution running sh, /dev/stdout the pipe,
+// /dev/tcp a socket) and one with a .. segment; fileNamedAgain below judges a plain file's other uses in the same command
+const REDIR_OK = /(?:\d?>&[12-]|\d?>>?[ \t]*\/dev\/null|&>>?[ \t]*\/dev\/null|\d?>>?[ \t]*(?!\/+(?:\.\/+)*(?:dev|proc)(?![\w.-])|[^\s;&|()]*\.\.)[\w.\/~:@+,%-]+)(?![\w./$-])/y;
+const FILE_TARGET = /^(?:\d?>>?|&>>?)[ \t]*([\w.\/~:@+,%-]+)$/;
+// a relative target is under whatever folder the command is in: after a cd it may be /dev
+const CWD_MOVES = /(?:^|[\s;&|(])(?:cd|pushd|popd|chdir|sl|Set-Location)(?![\w.\/-])/;
+// the redirection at `start` (its end, or -1 when it is not one a message command may carry); a plain file target is recorded in
+// sink.list (the file names are judged once the whole command is scanned), and is not taken where files is false
+function redirectAt(text, start, files, sink) {
+  REDIR_OK.lastIndex = start;
+  if (!REDIR_OK.test(text)) return -1;
+  const end = REDIR_OK.lastIndex;
+  const t = FILE_TARGET.exec(text.slice(start, end));
+  if (t && t[1] !== '/dev/null') {
+    if (!files || (!/^[\/~]/.test(t[1]) && sink?.cwdMoves)) return -1;
+    sink?.list.push({ at: end - t[1].length, name: t[1] });
+  }
+  return end;
+}
 // strict: a later stage of a pipe, where nothing may run (no substitution, process substitution or backtick, unquoted or in
 // double quotes); false: the command's own words, among which a substitution is an argument, not its output
-function afterArgs(text, from, strict) {
+function afterArgs(text, from, strict, sink, files = true) {
   for (let i = from; ;) {
     ARG_STOP.lastIndex = i;
     const m = ARG_STOP.exec(text);
@@ -444,15 +462,15 @@ function afterArgs(text, from, strict) {
       if (end < 0) return { sep: 'open' };
       i = end;
     } else if (c === '>') { // a redirection: only the ones above
-      REDIR_OK.lastIndex = /\d/.test(text[k - 1] ?? '') && (k - 1 === from || /\s/.test(text[k - 2])) ? k - 1 : k;
-      if (!REDIR_OK.test(text)) return { sep: 'open' };
-      i = REDIR_OK.lastIndex;
+      const end = redirectAt(text, /\d/.test(text[k - 1] ?? '') && (k - 1 === from || /\s/.test(text[k - 2])) ? k - 1 : k, files, sink);
+      if (end < 0) return { sep: 'open' };
+      i = end;
     } else if (c === ';' || c === '\n') return { sep: 'end', at: k };
     else if (c === '&') {
       if (text[k + 1] === '>') { // &> : only away
-        REDIR_OK.lastIndex = k;
-        if (!REDIR_OK.test(text)) return { sep: 'open' };
-        i = REDIR_OK.lastIndex;
+        const end = redirectAt(text, k, files, sink);
+        if (end < 0) return { sep: 'open' };
+        i = end;
         continue;
       }
       return { sep: 'end', at: k }; // && and a lone & start another command
@@ -477,6 +495,39 @@ const COMPOUND_WORD = /(?:\{|\}|if|then|elif|else|fi|for|while|until|do|done|sel
 const BLANKS = /[ \t]*/y;
 // a function or alias that can stand in for an allowed stage, or any compound command
 const STAND_IN = /[\w.-][ \t]*\([ \t]*\)|\bfunction\b|\balias\b/;
+// A file a message command's output was redirected into, named again in the same command: it may be read by a shell, sourced, or
+// made a fifo a shell reads in the background (C > f; sh f; mkfifo p; sh p & C > p). Every other word of the command with the
+// same file name must be a plain reader of it: the statement is tail head wc cat grep cut with plain words, alone or piped on
+// only to such names, with no redirect into a file. A text read in a LATER command is the #6289 gap. true: fed.
+const NAME_TOKEN = /[\w.\/~:@+,%-]+/g;
+const READER_PREFIX = /^[ \t]*(?:tail|head|wc|cat|grep|cut)(?:[ \t]+[\w.=\/~:@+,%-]+)*[ \t]+$/;
+const baseName = (w) => w.slice(w.lastIndexOf('/') + 1);
+function fileNamedAgain(text, targets, budget) {
+  const own = new Set(targets.map((t) => t.at));
+  const names = new Set(targets.map((t) => baseName(t.name)));
+  for (const m of text.matchAll(NAME_TOKEN)) {
+    if (own.has(m.index) || !names.has(baseName(m[0]))) continue;
+    // the statement this word is in: back to the last ; & | newline or ( (not past 200 characters), and not an escaped one
+    let j = m.index - 1;
+    const lim = Math.max(0, m.index - 200);
+    while (j >= lim && !';&|\n('.includes(text[j])) j--;
+    if (j < lim && lim > 0) return true;
+    if (j >= 0 && text[j - 1] === '\\') return true;
+    if (!READER_PREFIX.test(text.slice(j + 1, m.index))) return true;
+    for (let from = m.index + m[0].length; ;) {
+      const s = afterArgs(text, from, true, null, false);
+      if (s.sep === 'open') return true;
+      budget.left -= s.at - from;
+      if (budget.left < 0) return true;
+      if (s.sep !== 'pipe') break;
+      PIPE_WORD.lastIndex = s.after;
+      const w = PIPE_WORD.exec(text);
+      if (!SHOWS_ONLY.test(w[1])) return true;
+      from = PIPE_WORD.lastIndex;
+    }
+  }
+  return false;
+}
 function messageFed(text) {
   const heads = new RegExp(MESSAGE_HEAD, 'g');
   if (!heads.test(text)) return false;
@@ -488,6 +539,7 @@ function messageFed(text) {
   // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
   let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0;
   const cap = 8 * text.length + 4096;
+  const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
   for (let m; (m = heads.exec(text));) {
     bash.read(m.index);
     if (bash.unsure) return false; // from here nothing is dropped as text by the arguments' reader either
@@ -507,7 +559,7 @@ function messageFed(text) {
     if (!STATEMENT_PREFIX.test(text.slice(lastStart, m.index))) return true; // nohup, time, !, then, do, {, a redirect: not a plain statement
     let lv = depth, strict = false, own = true;
     for (let from = m.index + m[0].length; ;) {
-      const s = afterArgs(text, from, strict);
+      const s = afterArgs(text, from, strict, sink);
       if (s.sep === 'open') return true;
       used += s.at - from;
       if (used > cap) return true;
@@ -556,7 +608,7 @@ function messageFed(text) {
       own = own && lv === depth;
     }
   }
-  return false;
+  return sink.list.length > 0 && fileNamedAgain(text, sink.list, { left: cap - used });
 }
 
 // the $( ) and backtick parts of a double-quoted word, alone in quotes; null when they cannot be told apart from its words
