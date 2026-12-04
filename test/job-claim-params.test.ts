@@ -50,9 +50,20 @@ test('a files-only job is not claimed by the runner whose recipe needs an app, a
 test('a new job needs a live runner whose recipe takes its parameters', async () => {
   const { sql, add } = await setup();
   await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'vps'`;
-  await assert.rejects(add({ app: ['claims-api'], files: ['a.test.ts'] }), /no runner is live for demo/, 'only pc is live, and its itest has no app');
+  // a live runner offers the recipe but none of its recipes takes the parameters: said so, not "no runner is live"
+  await assert.rejects(add({ app: ['claims-api'], files: ['a.test.ts'] }), /no live runner for demo has a recipe itest that takes these parameters/, 'only pc is live, and its itest has no app');
   const ok = await add({ files: ['a.test.ts'] });
   assert.ok(ok.id, 'pc takes a files-only job');
+  // no live runner offers the recipe at all: the old words
+  await sql`update cb.runners set last_seen = now() - interval '5 minutes'`;
+  await assert.rejects(add({ files: ['a.test.ts'] }), /no runner is live for demo/);
+});
+
+test('a job only a down runner takes is claimed by a live one and ended with its reason, not left waiting silently', async () => {
+  const { sql, add, claim } = await setup();
+  const { id } = await add({ app: ['claims-api'], files: ['a.test.ts'] });
+  await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'vps'`; // vps goes down with the job queued
+  assert.equal((await claim('pc'))?.id, id, 'only a down runner takes it: pc claims it, and its own check says bad parameter app');
 });
 
 test('parameters no runner offers are still refused with the old words, and a plain recipe is unchanged', async () => {
@@ -68,4 +79,17 @@ test('a row no runner\'s recipe takes (written around job_add) is still claimed,
   const { sql, claim } = await setup();
   const [{ id }] = await sql`insert into cb.jobs (project, repo, recipe, params, sha, requester) values ('demo', 'main', 'itest', '{}', 'abcdef1', 'forged') returning id`;
   assert.equal((await claim('pc'))?.id, Number(id), 'neither runner takes it: the first to ask gets it and its own fence says bad job row');
+});
+
+// params that are no object (an array, null, a string, a number) make jsonb_object_keys throw: that claim failed every tick and
+// claimed nothing, good jobs included. They count as taken, so the runner claims the row and its own check ends it.
+test('a forged row whose params are no JSON object does not stop a runner claiming (and is claimed itself)', async () => {
+  const { sql, add, claim } = await setup();
+  const ids: number[] = [];
+  for (const forged of ['[]', 'null', '"x"', '7'])
+    ids.push(Number((await sql`insert into cb.jobs (project, repo, recipe, params, sha, requester) values ('demo', 'main', 'itest', ${forged}::jsonb, 'abcdef1', 'forged') returning id`)[0]!.id));
+  const good = await add({ files: ['a.test.ts'] });
+  const got: number[] = [];
+  for (let i = 0; i < 6; i++) { const j = await claim('pc'); if (!j) break; got.push(j.id); }
+  assert.deepEqual(got.sort((a, b) => a - b), [...ids, good.id].sort((a, b) => a - b), 'every row is claimed, none throws');
 });

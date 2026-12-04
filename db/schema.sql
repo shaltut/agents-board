@@ -6779,14 +6779,19 @@ end $$;
 -- cb.runner_hello. The key and count rules of cb._job_check (the runner's own value rule stays its own): no parameter the
 -- recipe lacks, and each of its parameters inside its min and max. Two runners may offer one recipe name with different
 -- parameters, so the name alone says nothing about who can run a job.
-create function cb._recipe_takes(rp jsonb, params jsonb) returns boolean language sql immutable as $$
-  select not exists (select 1 from jsonb_object_keys(coalesce(params, '{}'::jsonb)) k where not (rp ? k))
+-- Params that are no JSON object (an array, null, a string, a number: a row written around job_add) count as taken: the
+-- runner's own check ends such a row "bad job row", and a claim must never throw on it (jsonb_object_keys does). plpgsql, so
+-- the test below is run first and nothing after it sees a non-object.
+create function cb._recipe_takes(rp jsonb, params jsonb) returns boolean language plpgsql immutable as $$
+begin
+  if jsonb_typeof(params) is distinct from 'object' then return true; end if;
+  return not exists (select 1 from jsonb_object_keys(params) k where not (rp ? k))
      and not exists (select 1 from jsonb_each(rp) e
                       -- a value that is no list is the runner's own "bad job row" (a row written around job_add): claimed as before
                       where case when jsonb_typeof(coalesce(params -> e.key, '[]'::jsonb)) is distinct from 'array' then false
                                  else jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) < coalesce((e.value ->> 'min')::int, 0)
-                                   or jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) > least(coalesce((e.value ->> 'max')::int, 20), 20) end)
-$$;
+                                   or jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) > least(coalesce((e.value ->> 'max')::int, 20), 20) end);
+end $$;
 
 -- The recipe and parameter checks a new job passes (job_add, and job_retry against the recipe as it is now).
 -- A repo no runner offers for the project is refused, naming the ones they have: no fallback to another repo (#3703).
@@ -6846,9 +6851,15 @@ create function cb._need_runner(p text, repo text, recipe text, params jsonb def
 #variable_conflict use_variable
 begin
   if not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
-                  where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)
-                    and cb._recipe_takes(rr.params, params)) then  -- #6179: a live runner that can run THESE parameters
+                  where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)) then
     raise exception 'no runner is live for %: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', p;
+  end if;
+  -- #6179: a live runner offers the recipe, but none of those takes THESE parameters (two runners may offer one name with
+  -- different parameters): say so, not "no runner is live"
+  if not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
+                  where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)
+                    and cb._recipe_takes(rr.params, params)) then
+    raise exception 'no live runner for % has a recipe % that takes these parameters: cb jobs shows each runner''s; run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1) or change the parameters', p, recipe;
   end if;
 end $$;
 
@@ -7009,11 +7020,13 @@ begin
   select x.id, rr.db into jid, d from cb.jobs x
   join cb.runner_recipes rr on rr.runner = job_claim.runner and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe
   where x.state = 'queued' and (allow_db or not rr.db) and not exists (select 1 from cb.job_holds h where h.project = x.project)
-    -- #6179: a job another runner's recipe can run, and this one's cannot, is left to that runner (the name alone says
-    -- nothing). A row no runner takes (written around job_add) is still claimed, so the runner's own check ends it "bad job row".
+    -- #6179: a job a LIVE runner's recipe can run, and this one's cannot, is left to that runner (the name alone says
+    -- nothing). A job only a down or retired runner takes, or no runner (a row written around job_add), is claimed here, so
+    -- the runner's own check ends it with its reason ("bad parameter ...", "bad job row") instead of it waiting silently.
     and (cb._recipe_takes(rr.params, x.params)
-         or not exists (select 1 from cb.runner_recipes o where o.project = x.project and o.repo = x.repo and o.recipe = x.recipe
-                           and o.runner <> job_claim.runner and cb._recipe_takes(o.params, x.params)))
+         or not exists (select 1 from cb.runner_recipes o join cb.runners orr on orr.name = o.runner
+                         where o.project = x.project and o.repo = x.repo and o.recipe = x.recipe
+                           and o.runner <> job_claim.runner and cb._runner_live(orr) and cb._recipe_takes(o.params, x.params)))
     -- #4559: a project that gets no work keeps its jobs waiting. Its own condition, not a job_holds row a lead could release
     and not exists (select 1 from cb.projects pr where pr.slug = x.project and pr.state <> 'enabled')
   order by coalesce(x.pos, x.id), x.id limit 1 for update of x skip locked;
