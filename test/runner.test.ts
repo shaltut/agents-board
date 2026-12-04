@@ -316,7 +316,63 @@ test('the pid record holds only live roots and goes with the job', async () => {
   assert.deepEqual(records(), []);
 });
 
-test('#5230 review: signal shutdown waits for its owned job and never reaps its aborted records', async () => {
+test('#6233: a first signal drains: the running job finishes and passes, nothing new is claimed, then the runner exits 0', async () => {
+  const action = join(TMP, 'drain-action'), trace = join(TMP, 'drain-trace');
+  runner.child.kill('SIGKILL'); await runner.exited;
+  runner = startRunner(CFG, HOME, NAME, {
+    NODE_OPTIONS: `--import ${pathToFileURL(join(process.cwd(), 'test/fixtures/runner-signal.mjs')).href}`,
+    CB_TEST_RUNNER_SIGNAL_ACTION: action, CB_TEST_RUNNER_SIGNAL_TRACE: trace,
+  });
+  try {
+    await up(runner);
+    const id = await add('multi');
+    await pidOf(id);
+    writeFileSync(trace, '');
+    writeFileSync(action, 'SIGTERM');
+    await until('the runner to say it drains', () => /SIGTERM: draining: no new jobs; 1 running job/.test(runner.out) || undefined, 20_000);
+    const later = await add('ok'); // queued while draining: a claim would start it
+    await sleep(1_500);
+    assert.equal(runner.child.exitCode, null, 'the runner waits for the running job');
+    assert.equal((await get(id)).state, 'running', 'the running job was not cut');
+    assert.equal((await get(later)).state, 'queued', 'nothing new is claimed while draining');
+    writeFileSync(STOP, '');
+    assert.equal(await runner.exited, 0);
+    const done = await get(id);
+    assert.equal(done.state, 'passed', done.summary);
+    assert.equal(readFileSync(trace, 'utf8'), '', 'no process tree was stopped');
+    assert.doesNotMatch(runner.out, /cancelled/);
+    await session`select cb.job_cancel(${later}, 'B1@mac')`;
+  } finally {
+    rmSync(STOP, { force: true });
+    if (runner.child.exitCode === null && runner.child.signalCode === null) runner.child.kill('SIGKILL');
+    await runner.exited;
+    runner = startRunner(); await up(runner);
+  }
+});
+
+test('#6233: the drain file drains as a signal does, once', async () => {
+  runner.child.kill('SIGKILL'); await runner.exited;
+  runner = startRunner(); await up(runner);
+  try {
+    const id = await add('multi');
+    await pidOf(id);
+    writeFileSync(join(HOME, 'drain'), '');
+    await until('the runner to say it drains', () => /drain requested: draining: no new jobs; 1 running job/.test(runner.out) || undefined, 20_000);
+    await sleep(3_000);
+    assert.equal(runner.out.split('drain requested').length - 1, 1, 'said once, though the file stays until the exit');
+    assert.equal((await get(id)).state, 'running');
+    writeFileSync(STOP, '');
+    assert.equal(await runner.exited, 0);
+    assert.equal((await get(id)).state, 'passed');
+  } finally {
+    rmSync(STOP, { force: true });
+    if (runner.child.exitCode === null && runner.child.signalCode === null) runner.child.kill('SIGKILL');
+    await runner.exited;
+    runner = startRunner(); await up(runner);
+  }
+});
+
+test('#5230 review: a second signal stops the owned job, waits for it and never reaps its aborted records', async () => {
   const action = join(TMP, 'signal-action'), trace = join(TMP, 'signal-trace');
   runner.child.kill('SIGKILL'); await runner.exited;
   runner = startRunner(CFG, HOME, NAME, {
@@ -328,6 +384,8 @@ test('#5230 review: signal shutdown waits for its owned job and never reaps its 
     const id = await add('multi');
     await pidOf(id);
     writeFileSync(trace, '');
+    writeFileSync(action, 'SIGTERM');
+    await until('the runner to drain', () => /draining/.test(runner.out) || undefined, 20_000);
     writeFileSync(action, 'SIGTERM');
     await runner.exited;
     assert.equal(readFileSync(trace, 'utf8'), 'owned-stop\n', 'only the owned job ends its tree; no orphan reap runs');
