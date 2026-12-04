@@ -359,7 +359,8 @@ test('a board that does not answer is no refusal: the tick is aborted only once 
 test('a lease held by a process of this machine that is gone is taken over at once; a live holder, another machine or an odd name is not (#6356)', async () => {
   const { sql, sup } = await setup();
   const told: string[] = [];
-  const mk = (holder: string, alive: (pid: number) => boolean) => supervisorLease({ connect: client, holder, alive, tookOver: (h) => told.push(h) });
+  const made: ReturnType<typeof supervisorLease>[] = []; // every one is released at the end: an open connection keeps the file's process alive
+  const mk = (holder: string, alive: (pid: number) => boolean) => { const l = supervisorLease({ connect: client, holder, alive, tookOver: (h) => told.push(h) }); made.push(l); return l; };
   await take(sup, 'pc pid 4001');
   const first = mk('pc pid 4002', () => false);
   assert.equal(await first.keep(), null, 'the holder is gone: taken over without waiting 180 s');
@@ -375,7 +376,7 @@ test('a lease held by a process of this machine that is gone is taken over at on
   await take(sup, 'pc pid x1');
   assert.match(await mk('pc pid 4005', () => false).keep() ?? '', /another supervisor is running: pc pid x1 holds the lease/);
   assert.deepEqual(told, ['pc pid 4001'], 'nothing else was taken over');
-  await first.release();
+  await Promise.all(made.map((l) => l.release()));
 });
 
 test('cb.lease_take takes over only the holder it is told is gone', async () => {
@@ -396,7 +397,9 @@ test('the process check: a process that ended is gone, this one is alive (#6356)
   assert.equal(await mine.keep(), null, 'its pid is gone');
   await mine.release();
   await take(sup, `pc pid ${process.pid}`);
-  assert.match(await supervisorLease({ connect: client, holder: `pc pid ${process.pid + 1}` }).keep() ?? '', /another supervisor is running/, 'a live one holds it');
+  const other = supervisorLease({ connect: client, holder: `pc pid ${process.pid + 1}` });
+  assert.match(await other.keep() ?? '', /another supervisor is running/, 'a live one holds it');
+  await other.release();
 });
 
 test('release says why it could not give the lease back, and nothing when it did (#6356)', async () => {
