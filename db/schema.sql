@@ -7020,13 +7020,15 @@ begin
   select x.id, rr.db into jid, d from cb.jobs x
   join cb.runner_recipes rr on rr.runner = job_claim.runner and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe
   where x.state = 'queued' and (allow_db or not rr.db) and not exists (select 1 from cb.job_holds h where h.project = x.project)
-    -- #6179: a job a LIVE runner's recipe can run, and this one's cannot, is left to that runner (the name alone says
-    -- nothing). A job only a down or retired runner takes, or no runner (a row written around job_add), is claimed here, so
-    -- the runner's own check ends it with its reason ("bad parameter ...", "bad job row") instead of it waiting silently.
+    -- #6179: a job another runner's recipe can run, and this one's cannot, is left to that runner while it still beats (the
+    -- name alone says nothing). Paused and draining runners beat and keep their queue: only one that STOPPED beating (or was
+    -- retired) loses it, as does a job no runner takes (a row written around job_add): that is claimed here, so the runner's
+    -- own check ends it with its reason ("bad parameter ...", "bad job row") instead of it waiting silently.
     and (cb._recipe_takes(rr.params, x.params)
          or not exists (select 1 from cb.runner_recipes o join cb.runners orr on orr.name = o.runner
                          where o.project = x.project and o.repo = x.repo and o.recipe = x.recipe
-                           and o.runner <> job_claim.runner and cb._runner_live(orr) and cb._recipe_takes(o.params, x.params)))
+                           and o.runner <> job_claim.runner and coalesce(orr.last_seen > now() - interval '90 seconds', false)
+                           and cb._recipe_takes(o.params, x.params)))
     -- #4559: a project that gets no work keeps its jobs waiting. Its own condition, not a job_holds row a lead could release
     and not exists (select 1 from cb.projects pr where pr.slug = x.project and pr.state <> 'enabled')
   order by coalesce(x.pos, x.id), x.id limit 1 for update of x skip locked;

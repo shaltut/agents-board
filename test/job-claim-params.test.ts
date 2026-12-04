@@ -63,7 +63,19 @@ test('a job only a down runner takes is claimed by a live one and ended with its
   const { sql, add, claim } = await setup();
   const { id } = await add({ app: ['claims-api'], files: ['a.test.ts'] });
   await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'vps'`; // vps goes down with the job queued
-  assert.equal((await claim('pc'))?.id, id, 'only a down runner takes it: pc claims it, and its own check says bad parameter app');
+  assert.equal((await claim('pc'))?.id, id, 'only a runner that stopped beating takes it: pc claims it, and its own check says bad parameter app');
+});
+
+// "down" is a runner that stopped beating, not one that is paused or draining: those still own their queue (the dashboard says so)
+test('a job only a paused or draining runner takes stays for it while it beats; once it stops beating, a live runner claims it', async () => {
+  const { sql, add, claim } = await setup();
+  const { id } = await add({ app: ['claims-api'], files: ['a.test.ts'] });
+  for (const mode of ['paused', 'draining']) {
+    await sql`update cb.runners set mode = ${mode}, last_seen = now() where name = 'vps'`;
+    assert.equal(await claim('pc'), null, `vps is ${mode} but beating: pc leaves its app job`);
+  }
+  await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'vps'`;
+  assert.equal((await claim('pc'))?.id, id, 'vps stopped beating: pc claims it');
 });
 
 test('parameters no runner offers are still refused with the old words, and a plain recipe is unchanged', async () => {
@@ -87,7 +99,7 @@ test('a forged row whose params are no JSON object does not stop a runner claimi
   const { sql, add, claim } = await setup();
   const ids: number[] = [];
   for (const forged of ['[]', 'null', '"x"', '7'])
-    ids.push(Number((await sql`insert into cb.jobs (project, repo, recipe, params, sha, requester) values ('demo', 'main', 'itest', ${forged}::jsonb, 'abcdef1', 'forged') returning id`)[0]!.id));
+    ids.push(Number((await sql`insert into cb.jobs (project, repo, recipe, params, sha, requester) values ('demo', 'main', 'itest', ${forged}::text::jsonb, 'abcdef1', 'forged') returning id`)[0]!.id));
   const good = await add({ files: ['a.test.ts'] });
   const got: number[] = [];
   for (let i = 0; i < 6; i++) { const j = await claim('pc'); if (!j) break; got.push(j.id); }
