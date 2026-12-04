@@ -172,7 +172,7 @@ test('a runner still on min/max-only code takes any value beside a runner that p
   const runner = conn('cb-runner/test');
   const offer = (spec: object) => [{ project: 'demo', recipe: 'itest', params: { files: spec }, db: false }];
   await runner`select cb.runner_hello('old', 'http://127.0.0.1:1', ${runner.json(offer({ min: 1, max: 20 }) as any)})`;
-  await runner`select cb.runner_hello('new', 'http://127.0.0.1:1', ${runner.json(offer({ min: 1, max: 20, pattern: '^[a-z]+\.test\.ts$', paths: true }) as any)})`;
+  await runner`select cb.runner_hello('new', 'http://127.0.0.1:1', ${runner.json(offer({ min: 1, max: 20, pattern: '^[a-z]+\\.test\\.ts$', paths: true }) as any)})`;
   assert.deepEqual((await sql`select runner, params from cb.runner_recipes order by runner`).map((r: any) => [r.runner, Object.keys(r.params.files).sort().join()]),
     [['new', 'max,min,paths,pattern'], ['old', 'max,min']], 'each stored as published');
   const session = conn('claude-session');
