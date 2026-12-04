@@ -8182,11 +8182,20 @@ export function evaluate(req) {
 // Set, one huge split) and abort the whole process. The child gets this process's real environment (a copy made here
 // would be case-sensitive on Windows: cb_role is CB_ROLE there). `file` is the shim's path; makeBlock(reason) shapes the
 // block in the shim's own CLI format. CB_GUARD_BOUND_MS may only make the bound shorter.
+// #5300: a loaded machine can take seconds just to start the child node and load core.mjs, and that start is not the judging that
+// might run away. A shim that sends the start mark (opts.marker: the child writes one byte to its stderr once it has loaded core and
+// is about to judge) gets two bounds: GUARD_START_MS to reach the mark, and GUARD_BOUND_MS to judge from it. A shim without the
+// mark keeps the single bound from the spawn. The hook's timeout (15 s at the shortest: agy, the OpenCode and Pi plugins, the least
+// doctor accepts for Claude) runs from the start of the shim's own process, which a loaded machine slows too, so with the mark both
+// bounds are also cut at GUARD_DEADLINE_MS of this process's life (performance.now() counts from its start).
 const GUARD_BOUND_MS = 8000;
-export async function runGuarded(file, raw, makeBlock, env = process.env) {
+const GUARD_START_MS = 6000;
+const GUARD_DEADLINE_MS = 13000;
+export async function runGuarded(file, raw, makeBlock, env = process.env, opts = {}) {
   const { spawn } = await import('node:child_process');
   const asked = Number(env.CB_GUARD_BOUND_MS);
   const bound = Number.isFinite(asked) && asked > 0 ? Math.min(asked, GUARD_BOUND_MS) : GUARD_BOUND_MS;
+  const startBound = opts.marker === true ? Math.min(bound, GUARD_START_MS) : bound;
   return new Promise((done) => {
     let child = null, over = false, timer = null, out = '';
     const finish = (answer) => {
@@ -8197,10 +8206,26 @@ export async function runGuarded(file, raw, makeBlock, env = process.env) {
       done(answer);
     };
     const fail = (why) => finish(makeBlock(`Blocked: guard ${why}`));
-    timer = setTimeout(() => fail(`did not answer within ${bound} ms, so the command is refused (a hook that overruns would be skipped)`), bound);
+    // one timer at a time: `ms` from now, or what is left before the deadline when that is less
+    const arm = (ms, why) => {
+      clearTimeout(timer);
+      const left = opts.marker === true ? GUARD_DEADLINE_MS - performance.now() : Infinity;
+      const said = left < ms ? `did not answer within ${GUARD_DEADLINE_MS} ms of the hook's start` : why;
+      timer = setTimeout(() => fail(`${said}, so the command is refused (a hook that overruns would be skipped)`), Math.max(0, Math.min(ms, left)));
+    };
+    arm(startBound, opts.marker === true ? `did not start judging within ${startBound} ms` : `did not answer within ${bound} ms`);
     try {
-      child = spawn(process.execPath, ['--max-old-space-size=512', file, '--cb-guard-child'], { env: process.env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+      child = spawn(process.execPath, ['--max-old-space-size=512', file, '--cb-guard-child'], { env: process.env, stdio: ['pipe', 'pipe', opts.marker === true ? 'pipe' : 'ignore'], windowsHide: true });
       child.stdout.setEncoding('utf8');
+      // the start mark: judging begins, so the judging bound runs from here, in place of the start bound
+      if (opts.marker === true) {
+        let marked = false;
+        child.stderr.on('data', () => {
+          if (marked || over) return;
+          marked = true;
+          arm(bound, `did not answer within ${bound} ms of starting to judge`);
+        });
+      }
       child.stdout.on('data', (d) => { out += d; if (out.length > 1_000_000) fail('gave an answer too long to be one'); });
       child.stdin.on('error', () => {}); // a child that died first: its exit says so
       child.on('error', (e) => fail(`could not start its judge (${String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 120)})`));
