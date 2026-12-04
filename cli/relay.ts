@@ -33,6 +33,7 @@ import { offerSettled, type Work } from './settle.ts';
 import { HOLD_MS, SETTLE_WINDOW_MS, holdStep, keepLines, type HoldClock } from './notice-hold.ts';
 import { noticeForProject, noticeWake } from './notice-wake.ts';
 import { copyCount, readCopies, sortOrphans, sweepHeld, writeCopies, type HeldCopy } from './held-copy.ts';
+import { replyHint } from './reply-hint.ts';
 import { startedAs } from './started-as.ts';
 import { codeSha } from './release.ts';
 import { writeFault } from '../kit/fault-line.mjs';
@@ -490,7 +491,7 @@ function format(raw: any): string {
   }
   for (const b of i.broadcasts) lines.push(`Broadcast from ${b.actor}${b.project ? ` to ${b.project}` : ' to everyone'}: ${b.summary}`);
   // the GitHub watch (#1207), the board, the job runner (#3600) and the supervisor (#3601) are not sessions: nobody to reply to
-  for (const m of i.messages) lines.push(`Message from ${m.actor}: ${m.summary}`, ...(['github', 'board', 'runner', 'supervisor'].includes(m.actor) ? [] : [`  (reply: cb tell ${m.actor} "...")`]));
+  for (const m of i.messages) lines.push(`Message from ${m.actor}: ${m.summary}`, ...(['github', 'board', 'runner', 'supervisor'].includes(m.actor) ? [] : [replyHint(m)]));
   // Ahmed talks in huddles from the dashboard: his lines must read as him, not as a teammate.
   const huddles: any[] = i.huddles ?? [];
   const fromAhmed = huddles.filter((h) => h.actor === 'ahmed' && (h.action === 'open' || h.action === 'say'));

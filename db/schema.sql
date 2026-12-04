@@ -2018,6 +2018,7 @@ begin
     -- a sentence (a ? inside a URL is followed by text and does not count)
     'messages', coalesce((select jsonb_agg(jsonb_build_object('id', e.id, 'actor', e.actor, 'summary', e.summary,
                                                               'raw', e.actor = 'ahmed' and e.data ->> 'raw' = 'true',
+                                                              'from_project', e.data ->> 'from_project', -- #6178: a lead's line from another project (cb.tell)
                                                               'notice', case when e.data ->> 'urgent' = 'true' then null
                                                                              when e.data ? 'digest' then 'digest'
                                                                              when e.data ? 'nudge' then 'nudge' end,

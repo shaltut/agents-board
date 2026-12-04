@@ -4,6 +4,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { freshDb, runCb } from './cb-run.ts';
+import { replyHint } from '../cli/reply-hint.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -84,4 +85,18 @@ test('cb tell from the CLI: the refusal has today\'s words, a lead gets through 
   assert.equal(good.code, 0, good.err);
   assert.match(good.out, /^message #\d+ to LB@m/);
   assert.match((await s`select summary from cb.events where kind = 'message' order by id desc limit 1`)[0].summary, /^\[from a lead LA@m\] from the CLI$/);
+});
+
+test('the inbox says which project a line came from, and the reply hint sends a non-lead to its own lead (review of PR 407)', async () => {
+  const s = await db();
+  await lineFor(s, 'AB@m', 'b2');
+  await tell(s, 'AB@m', 'architect, please look', 'LA@m');
+  await tell(s, 'AB@m', 'same project line', 'LB@m');
+  const msgs = await lineFor(s, 'AB@m', 'b2');
+  const across = msgs.find((x: any) => /^\[from a lead/.test(x.summary)), same = msgs.find((x: any) => x.summary === 'same project line');
+  assert.equal(across.from_project, 'a');
+  assert.equal(same.from_project, null);
+  assert.equal(replyHint(same), '  (reply: cb tell LB@m "...")', 'a same-project line keeps its hint');
+  const hint = replyHint(across);
+  assert.match(hint, /lead of a\. Reply if you lead your project: cb tell LA@m "\.\.\."; any other seat tells its own lead/);
 });
