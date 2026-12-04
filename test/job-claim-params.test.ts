@@ -161,3 +161,29 @@ test('a pattern the board cannot read, a value that is no string and a runner th
   assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^a' } }, { files: ['a1', 'b1'] }), false, 'every value must fit');
   assert.equal(await takes({ files: { min: 1, max: 20, pattern: '^a', paths: false } }, { files: ['a1'] }), true);
 });
+
+// #6208 (lead): runners still on min and max only code (the dev-vps runner, the Mac) keep saying hello and claiming while another
+// runner already publishes patterns: a recipe row with no pattern counts as any value, beside one that has one.
+test('a runner still on min/max-only code takes any value beside a runner that publishes patterns, through hello, queue and claim', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
+  const runner = conn('cb-runner/test');
+  const offer = (spec: object) => [{ project: 'demo', recipe: 'itest', params: { files: spec }, db: false }];
+  await runner`select cb.runner_hello('old', 'http://127.0.0.1:1', ${runner.json(offer({ min: 1, max: 20 }) as any)})`;
+  await runner`select cb.runner_hello('new', 'http://127.0.0.1:1', ${runner.json(offer({ min: 1, max: 20, pattern: '^[a-z]+\.test\.ts$', paths: true }) as any)})`;
+  assert.deepEqual((await sql`select runner, params from cb.runner_recipes order by runner`).map((r: any) => [r.runner, Object.keys(r.params.files).sort().join()]),
+    [['new', 'max,min,paths,pattern'], ['old', 'max,min']], 'each stored as published');
+  const session = conn('claude-session');
+  const add = (files: string[]) => session`select cb.job_add('demo', 'itest', 'abcdef1234', ${session.json({ files })}, null, 'B1@mac') as r`.then((r: any) => r[0].r);
+  const claim = (who: string) => runner`select cb.job_claim(${who}, true) as j`.then((r: any) => r[0].j);
+  const odd = await add(['Odd_Name.spec.ts']); // the new runner's pattern refuses it, the old one's recipe has none: queued, and only old takes it
+  assert.equal(await claim('new'), null, 'new leaves it');
+  assert.equal((await claim('old'))?.id, odd.id);
+  const plain = await add(['a.test.ts']);
+  assert.equal((await claim('new'))?.id, plain.id, 'a value both take goes to whoever asks');
+  // with only the old runner live, anything is queued (no pattern to judge)
+  await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'new'`;
+  assert.ok((await add(['Odd_Name.spec.ts'])).id);
+});
