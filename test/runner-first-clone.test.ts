@@ -91,6 +91,8 @@ test('a cache clone that runs past its limit is killed and removed, and a slot t
     assert.equal(first?.state, 'error');
     assert.match(first!.summary, /could not fetch from origin/, jobLog(910030));
     assert.ok(!existsSync(cacheOf()), 'the timed-out cache is removed');
+    // #6312: the log says the limit stopped it (the job's own words stay "could not fetch from origin")
+    assert.match(jobLog(910030), /cache clone was stopped at its limit of 1 ms \(CACHE_CLONE_MS\).*not tried again for/, 'the log names the limit');
     const tried = fromOrigin();
     const t = Date.now();
     const second = await withOpts(c, 910031, 2, {}); // default limit, but the failure is minutes old at most
@@ -98,6 +100,7 @@ test('a cache clone that runs past its limit is killed and removed, and a slot t
     assert.match(second!.summary, /could not fetch from origin/);
     assert.equal(fromOrigin(), tried, 'no second clone of origin:\n' + clones().join('\n'));
     assert.match(jobLog(910031), /cache clone failed .* not tried again for/, 'the log says why');
+    assert.match(jobLog(910031), /cache clone failed [^\n]*\(stopped at its limit of 1 ms\)/, 'and that it was the limit that stopped it');
     assert.ok(Date.now() - t < 20_000, 'and it did not wait for a clone');
     // once the wait is over the next slot tries again, and a good clone clears the failure
     const third = await withOpts(c, 910032, 3, { cacheRetryMs: 0 });

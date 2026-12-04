@@ -880,6 +880,12 @@ Set up, once, on the PC:
      The clone comes from the runner's cache of that project and repo (`state/<project>.cache` or `<project>-<repo>.cache`, a bare
      clone made once from origin while other new slots wait, #6186), not from origin: a runner that starts many fresh slots
      makes one network clone. Delete a cache to have it made again; a moved origin in runner.json does that by itself.
+     The cache clone has its own limit of 60 minutes (`CACHE_CLONE_MS`). A clone that runs past it is stopped and removed, and
+     every slot waiting on it ends `error: could not fetch from origin` (the job log says `the cache clone was stopped at its
+     limit of 60 min`). A failed cache clone is not tried again for 3 minutes (the window is measured on a monotonic clock): jobs
+     that start in it end the same way at once, with `the cache clone failed <n> s ago (stopped at its limit of 60 min)`, instead
+     of each starting a clone of its own. A clone git finishes just as the limit fires is discarded too, and so is held against
+     the next 3 minutes: safe, and rare. A repo that cannot be cloned in an hour needs a faster route to origin, not a longer limit.
    - Jobs still queued as `main` at the switch are never claimed by the new runner: cancel them (`cb job cancel <id>`)
      and queue them again.
 
@@ -915,7 +921,7 @@ What each result means:
 | `error: could not start <cmd>` | the program is missing or is a `.cmd` file | fix `runner.json` or the PC's PATH |
 | `error: bad parameter <name>: <value>` | the runner's own check refused a value | fix the value; if it looks right, the recipe's pattern is too tight |
 | `error: not in the repo at <sha>: <paths>` | a path parameter (`files`, or one with `"paths": true`) is no file or folder tracked at that commit, read from the recipe's folder or from a package folder under it (one with a tracked `package.json`, where `pnpm --filter … exec` runs the tool), never as the tail of a deeper path (#4338) | fix the name; a path from the repo root that starts with the recipe's folder is taken too. It proves the names are real. A `node --test` recipe is fully covered when its names are paths from its folder: one whose folder holds packages could pass a package-relative name that `node --test` then drops, so give it its own `cwd`. vitest filters by substring, so it may run more. `"paths": false` on a parameter turns the check off |
-| `error: could not fetch from origin` | no network, or no access to the repo | check git credentials on the PC |
+| `error: could not fetch from origin` | no network, or no access to the repo; or the cache clone ran past its 60-minute limit (the job log then says `the cache clone was stopped at its limit of 60 min`) | check git credentials on the PC; for the limit see the cache note under the repos list above |
 | `error: bad job row` | the job row is malformed | `cb job show <id>`; report it |
 | `error: runner fault: see cb job log <id>` | the runner itself failed | read the log, then the runner's pane |
 | `no tests ran: <summary>` | the command exited 0 but ran nothing | the file list or app is wrong |
