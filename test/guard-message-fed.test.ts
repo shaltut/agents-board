@@ -56,3 +56,17 @@ test('#6276: a message command whose output only shows, or is kept in a variable
   ];
   for (const c of rows) assert.equal(ask(c).allow, true, `${c}: ${ask(c).reason}`);
 });
+
+// found by test/guard.test.ts (#4827) at the first head: a substitution among a message command's unquoted words is an
+// argument of it, not its output: the quoted words after it are still its text
+test('#6276: a substitution among the unquoted words of a message command does not make its output a shell\'s', () => {
+  const rows = [
+    `cb log 1 $(date +%s) "git reset --hard is blocked"`,
+    `git commit -m "x; ${RUN}" --author=$(whoami)`,
+    `gh pr create --title "x; ${RUN}" --assignee $(echo me) --body "b (c) 'd'"`,
+  ];
+  for (const c of rows) assert.equal(ask(c).allow, true, `${c}: ${ask(c).reason}`);
+  // the same words, with the output piped to a shell: still judged
+  for (const c of [`cb log 1 $(date +%s) "x; ${RUN}" | sh`, `git commit -m "x; ${RUN}" --author=$(whoami) | sh`, `git commit -m "x; ${RUN}" --author=$(whoami | sh`])
+    assert.equal(ask(c).allow, false, c);
+});
