@@ -47,8 +47,9 @@ const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 const sha7 = (j: any) => String(j.sha).slice(0, 7);
 // the summary is the job's output, marked as in the board's message, unless the board wrote it (a cancel, a runner restart)
 const marked = (j: any) => (j.summary && j.state !== 'cancelled' && j.summary !== 'error: runner restarted' ? `${JOB_OUTPUT} ${j.summary}` : j.summary ?? '');
-// in a terminal the summary's continuation lines are indented (as the relay does), so none passes for a line of its own
-const endLine = (j: any) => `job #${j.id} ${j.recipe}${j.repo && j.repo !== 'main' ? ` (${j.repo})` : ''} at ${sha7(j)}: ${j.state}${j.exit_code != null ? ` (exit ${j.exit_code})` : ''}. ${marked(j).replace(/\r\n|[\r\n\u0085\u2028\u2029]/g, '\n    ')}`.trim();
+// in a terminal the summary's continuation lines are indented (as the relay does), so none passes for a line of its own; the
+// other control characters (an ESC M or an OSC title would rewrite the line holding the mark) are shown, not sent (#6355)
+const endLine = (j: any) => `job #${j.id} ${j.recipe}${j.repo && j.repo !== 'main' ? ` (${j.repo})` : ''} at ${sha7(j)}: ${j.state}${j.exit_code != null ? ` (exit ${j.exit_code})` : ''}. ${shownText(marked(j).replace(/\r\n|[\r\n\u0085\u2028\u2029]/g, '\n    '))}`.trim();
 const markedJson = (j: any) => ({ ...j, summary: j.summary == null ? j.summary : marked(j) });
 
 export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number }): Promise<Result> {
@@ -160,9 +161,9 @@ const LOG_MS = 10_000;
 // A runner's name is a board row and cb.runners.name has no shape rule: a name that is not a plain word is never pasted into a
 // step to follow (set CB_MACHINE=<name>) or into the words around it (a line break and a second KEY=value would read as one)
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-/** "the runner on <name>", or "that runner" for a name that is not a plain word: every refusal that names a runner goes through it. */
 /** A runner name in a list or a line: as it is when a plain word, else a placeholder (the name is a board row: a line break plus a second KEY=value would print as one). */
 const shownRunner = (name: unknown) => (SAFE_NAME.test(String(name)) ? String(name) : '(unprintable runner name)');
+/** "the runner on <name>", or "that runner" for a name that is not a plain word: every refusal that names a runner goes through it. */
 const onRunner = (name: string) => (SAFE_NAME.test(name) ? `the runner on ${name}` : 'that runner');
 
 /** The words for a runner that answers 403: its own runner.json log.peers does not list this machine. The loopback clause only
@@ -214,7 +215,8 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   let read: { body: Buffer; total: number; stopped: boolean };
   try { read = await readCapped(res, LOG_CAP); } catch { throw dead(); }
   const big = read.total > LOG_CAP;
-  const note = read.stopped ? `… (log cut: the runner's reply did not end within ${LOG_MS / 1000} s; showing ${big ? 'the last 1 MB read' : 'what was read'})\n`
+  const why = signal.aborted ? `did not end within ${LOG_MS / 1000} s` : 'broke off';
+  const note = read.stopped ? `… (log cut: the runner's reply ${why}; showing ${big ? 'the last 1 MB read' : 'what was read'})\n`
     : big ? `… (log cut: showing the last 1 MB${tail ? '' : '; use --tail'})\n` : '';
   const text = note + shownText(read.body.toString('utf8').replace(/\n+$/, ''));
   // #6349: the log is what the code on that commit printed: marked as a job summary is, so a seat reads it as output, not instructions
@@ -234,7 +236,7 @@ async function readCapped(res: Response, cap: number): Promise<{ body: Buffer; t
       }
     } catch (e) {
       if (total === 0) throw e; // nothing came: the runner did not answer
-      stopped = true; // the body did not end in time (or broke): what came is the log
+      stopped = true; // the body did not end in time, or the connection broke: what came is the log (logCmd says which)
     }
   }
   const all = Buffer.concat(chunks);
@@ -242,9 +244,10 @@ async function readCapped(res: Response, cap: number): Promise<{ body: Buffer; t
 }
 
 /** A log is what the code printed: a terminal escape in it (cursor up, erase line) would rewrite the mark above it on a human
- *  terminal. Control characters other than tab and newline are shown as \xNN (CRLF is a newline), so they are read, not sent. */
+ *  terminal. Control characters other than tab and newline, and the bidi controls (they reorder their own line), are shown as \xNN or \uNNNN
+ *  (CRLF is a newline), so they are read, not sent. */
 function shownText(text: string): string {
-  return text.replace(/\r\n/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]/g, (c) => {
+  return text.replace(/\r\n/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (c) => {
     const n = c.charCodeAt(0);
     return n > 0xff ? `\\u${n.toString(16).padStart(4, '0')}` : `\\x${n.toString(16).padStart(2, '0')}`;
   });

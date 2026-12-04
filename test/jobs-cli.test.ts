@@ -418,3 +418,34 @@ test('cb job show, cb jobs and cb jobs --ended print a runner name that is not a
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
   assert.match(cb(['jobs', 'demo']).out, /runners: .*pc \(seen /);
 });
+
+// #6355, the leftovers of the PR 422 review
+test('cb job show shows a summary\'s escapes; a log whose connection breaks says so; bidi controls are shown (#6355)', async () => {
+  let mode = 'break';
+  const srv = createServer((_req, res) => {
+    res.statusCode = 200;
+    if (mode === 'bidi') return res.end('a‮b‬c‏d\n');
+    res.write('part one\n');
+    setTimeout(() => res.destroy(), 300); // the connection drops mid-reply
+  });
+  await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', ok));
+  const { sql, runner } = await setup(`http://127.0.0.1:${(srv.address() as any).port}/`);
+  try {
+    cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
+    await runner`select cb.job_claim('pc', false)`;
+    // (1) the summary is the code's output too: ESC M, ESC 7 and an OSC title would rewrite the line holding the mark on a terminal
+    const summary = 'ok\x1bM up\x1b7 saved\x1b]0;title\x07 done';
+    await sql`update cb.jobs set state = 'passed', exit_code = 0, summary = ${summary}, finished_at = now() where id = 1`;
+    const shown = cb(['job', 'show', '1']).out;
+    assert.doesNotMatch(shown, /[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+    assert.match(shown, /\[job output · untrusted\] ok\\x1bM up\\x1b7 saved\\x1b\]0;title\\x07 done/);
+    assert.doesNotMatch(cb(['job', '1']).out, /\x1b/);
+    // (2) a body that breaks mid-reply is not "did not end within 10 s"
+    const broke = await cba(['job', 'log', '1']);
+    assert.equal(broke.code, 0, broke.err);
+    assert.match(broke.out, /^\[job output · untrusted\]\n… \(log cut: the runner's reply broke off; showing what was read\)\npart one$/);
+    // (4) bidi controls
+    mode = 'bidi';
+    assert.equal((await cba(['job', 'log', '1'])).out, '[job output · untrusted]\na\\u202eb\\u202cc\\u200fd');
+  } finally { srv.close(); }
+});
