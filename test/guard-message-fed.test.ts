@@ -1,0 +1,58 @@
+// #6276 (found reviewing PR 411, present on main): a message command's quoted text is dropped as text, but its OUTPUT may be
+// run: git commit prints the subject line, so `git commit -m 'x; <cmd>' | sh` ran <cmd> unseen (env -i claude -p ... starts an
+// agent without its seat variables; a push to main or a read of .env ran the same way). A message command whose output goes to
+// a shell, eval, sh -c, source, xargs or any command not known to only show it keeps its text read as code. Linear time,
+// fail closed: what cannot be told is read as code.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const ask = (command: string, role = 'builder') => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+const RUN = 'env -i claude -p hi';
+
+test('#6276: a message command whose output feeds a shell runs its text, so the text is judged', () => {
+  const rows = [
+    `git commit --allow-empty -m 'x; ${RUN}' | sh`,
+    `git commit --allow-empty -m 'x; ${RUN}' |& bash`,
+    `git commit --allow-empty -m "x; ${RUN}" | bash -s`,
+    `git commit --allow-empty -m 'x; ${RUN}' | /bin/sh`,
+    `git commit --allow-empty -m 'x; ${RUN}' | xargs sh -c`,
+    `git commit --allow-empty -m 'x; ${RUN}' 2>&1 | sh`,
+    `git commit --allow-empty -m 'x; ${RUN}' | tail -1 | sh`,
+    `(git commit --allow-empty -m 'x; ${RUN}') | sh`,
+    `eval "$(git commit --allow-empty -m 'x; ${RUN}')"`,
+    `eval $(git commit --allow-empty -m 'x; ${RUN}')`,
+    `sh -c "$(git commit --allow-empty -m 'x; ${RUN}')"`,
+    `bash -c "$(git commit --allow-empty -m 'x; ${RUN}')"`,
+    `source <(git commit --allow-empty -m 'x; ${RUN}')`,
+    `. <(git commit --allow-empty -m 'x; ${RUN}')`,
+    `bash <(git commit --allow-empty -m 'x; ${RUN}')`,
+    `$(git commit --allow-empty -m 'x; ${RUN}')`,
+    `cb tell x 'a; ${RUN}' | sh`,
+    `gh pr create --title 'x; ${RUN}' --body b | sh`,
+    // the text of a doc, and a -F - doc: the same
+    `git commit -m "$(cat <<'EOF'\nx; ${RUN}\nEOF\n)" | sh`,
+    `git commit -F - <<'EOF' | sh\nx; ${RUN}\nEOF`,
+    // the other rules read the text too: a push to main and a secret file
+    `git commit --allow-empty -m 'x; git push origin main' | sh`,
+    `git commit --allow-empty -m 'x; cat .env' | sh`,
+  ];
+  for (const c of rows) assert.equal(ask(c).allow, false, c);
+});
+
+test('#6276: a message command whose output only shows, or is kept in a variable, keeps its text as text', () => {
+  const rows = [
+    `git commit --allow-empty -m 'x; ${RUN}'`,
+    `git commit --allow-empty -m 'x; ${RUN}' | tail -1`,
+    `git commit --allow-empty -m 'x; ${RUN}' 2>&1 | head -3`,
+    `git commit --allow-empty -m 'x; ${RUN}' | grep -c x | wc -l`,
+    `git commit --allow-empty -m 'x; ${RUN}' && git push origin fix/x`,
+    `git commit --allow-empty -m 'x; ${RUN}' || echo failed`,
+    `url=$(gh pr create --title 'x; ${RUN}' --body b) && echo done`,
+    `echo "$(cb add demo 'x; ${RUN}')"`,
+    `gh pr create --title t --body "| a | b |\n|---|---|\n| c | d |"`,
+    `git commit -m "$(cat <<'EOF'\nx; ${RUN}\nEOF\n)" | tail -1`,
+    `git commit -m "$(cat <<'EOF'\nx; ${RUN}\nEOF\n)"`,
+  ];
+  for (const c of rows) assert.equal(ask(c).allow, true, `${c}: ${ask(c).reason}`);
+});
