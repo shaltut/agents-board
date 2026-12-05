@@ -972,6 +972,33 @@ test('#6689: a quota note without a reset is a plain stop; the reset is checked 
   await assert.rejects(call('supervise_log', { project: 'sv', what: 'start', session: 'R5@devbox', note: null, retry_s: 60 }, sup), /retry_s/);
 });
 
+test('#6689 review: a seat on a machine no squad file names, seen stopped at two checks in a row in a supervised squad with automatic backup on, is only told: no close, start or switch', async () => {
+  const { sql, sup } = await setup(); // SQUAD: supervise true
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles, builder: { ...SQUAD.roles.builder, fallback: [HAIKU] } } })}, 'ahmed')`;
+  await sql`select cb.project_auto_backup('sv', true, 'ahmed')`;
+  await session(sql, 'orch@macbook', 'lead');
+  await handSession(sql, 'R5@devbox', 'devbox', 'w5:p1N');
+  await card(sql, { assignee: 'R5@devbox', status: 'in_progress' });
+  const h = handHerdr({ macbook: [{ name: 'orch-macbook', pane_id: 'orch@macbook', agent: 'claude', agent_status: 'idle' }],
+    devbox: [{ name: 'r5', pane_id: 'w5:p1N', agent: 'agy', agent_status: 'done' }] }, ['devbox/w5:p1N']);
+  const d = deps(sup, h.run);
+  const first = await agyTick(d);
+  assert.equal(d.memory.sighted.get('R5@devbox'), 'w5:p1N', `the banner stands where agy prints it: ${first.join('\n')}`);
+  const second = await agyTick(d);
+  assert.equal(d.memory.sighted.get('R5@devbox'), 'w5:p1N', 'seen again at the next check, in the same pane');
+  const out = [...first, ...second].join('\n');
+  assert.deepEqual((await events(sql, 'quota')).map((e: any) => e.data.session), ['R5@devbox'], out);
+  assert.equal((await tells(sql)).length, 1, 'the lead is told once');
+  assert.deepEqual([exits(h.calls), starts(h.calls).length], [[], 0], out);
+  // not even tried: a close begins with herdr's agent get, and says what it did or skipped
+  assert.deepEqual(h.calls.filter((c) => c.args[0] === 'agent' && c.args[1] === 'get'), [], out);
+  assert.ok(![...first, ...second].some((l) => /\b(clos\w*|switch\w*)\b/i.test(l)), out);
+  assert.ok(!h.calls.some((c) => c.args[0] === 'pane' && c.args[1] === 'close'), 'no pane is closed');
+  assert.deepEqual([(await events(sql, 'switch')).length, (await events(sql, 'close')).length, (await events(sql, 'start')).length], [0, 0, 0], out);
+  assert.equal((await sql`select count(*)::int as n from cb.seat_backups`)[0].n, 0);
+  assert.equal((await sql`select count(*)::int as n from cb.sessions where closing_at is not null`)[0].n, 0, 'never marked closing');
+});
+
 // ---------------- #4787 (Q3157): the switch to a backup, where Ahmed turned it on
 const HAIKU = { agent: 'claude', model: 'haiku' }, OPUS = { agent: 'claude', model: 'opus' };
 async function switchSetup(fallback: object[] = [HAIKU], on = true) {
