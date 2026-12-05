@@ -52,7 +52,18 @@ const marked = (j: any) => (j.summary && j.state !== 'cancelled' && j.summary !=
 const endLine = (j: any) => `job #${j.id} ${j.recipe}${j.repo && j.repo !== 'main' ? ` (${j.repo})` : ''} at ${sha7(j)}: ${j.state}${j.exit_code != null ? ` (exit ${j.exit_code})` : ''}. ${shownText(marked(j).replace(/\r\n|[\r\n\u0085\u2028\u2029]/g, '\n    '))}`.trim();
 const markedJson = (j: any) => ({ ...j, summary: j.summary == null ? j.summary : marked(j) });
 
-export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number }): Promise<Result> {
+/** #6388: why a queued job's pinned runner cannot take it now ("is not live", "no longer offers <recipe>"), or null. Only the runner
+ *  the pin names counts, so a live runner of the project hides nothing. */
+export function pinProblem(j: any, runners: any[]): string | null {
+  if (!j.pin) return null;
+  const r = runners.find((x) => x.name === j.pin);
+  if (!r) return 'is no longer a runner of this board';
+  if (!r.live) return 'is not live';
+  if (!r.recipes.some((x: any) => x.project === j.project && x.repo === j.repo && x.recipe === j.recipe)) return `no longer offers ${j.recipe}`;
+  return null;
+}
+
+export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number }): Promise<Result> {
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
     const l = await call('jobs_list', { project: o.project }, sql);
@@ -68,14 +79,14 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number');
   let added: any;
   try {
-    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null }, sql);
+    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null }, sql);
   } catch (e: any) {
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;
   }
   // #4527: nothing starts it for now: say so, or cb run --wait sits silent for its 30 minutes. A paused runner queues
   // nothing at all (#4943)
-  const queued = `job #${added.id} queued (${added.ahead} ahead)${added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
+  const queued = `job #${added.id} queued (${added.ahead} ahead)${added.pin ? `, pinned to ${shownRunner(added.pin)}` : ''}${added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
   if (!o.wait) return { out: queued, json: added, code: 0 };
   if (!o.json) console.log(queued);
   // cb.job_finish sends no notice, so poll: LISTEN alone would miss the end
@@ -84,6 +95,11 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
     const j = await call('job_get', { id: added.id }, sql);
     if (!j) throw new Error(`no job #${added.id}`);
     if (!['queued', 'running'].includes(j.state)) return { out: endLine(j), json: markedJson(j), code: j.state === 'passed' ? 0 : 1 };
+    // #6388: a pinned job waits for that runner alone: say so when it cannot come, or this sits silent for the 30 minutes
+    if (j.state === 'queued' && j.pin) {
+      const why = pinProblem(j, (await call('jobs_list', { project: o.project }, sql)).runners);
+      if (why) return { out: `job #${added.id} is pinned to ${shownRunner(j.pin)}, which ${why}: cb job cancel ${added.id} and queue again (without --runner or on a live runner)`, json: j, code: 1 };
+    }
     if (Date.now() > until) return { out: `still running: cb job ${added.id}`, json: j, code: 1 };
     await sleep(o.pollMs ?? 3000);
   }
@@ -114,9 +130,12 @@ export function liveLine(runners: any[], project: string | null) {
   return `runner: not live (last seen ${last ? `${new Date(last.last_seen).toISOString().slice(0, 19)}Z${last.mode && last.mode !== 'on' ? `, ${last.mode}` : ''}` : 'never'})`;
 }
 
+// a queued pinned job whose runner cannot take it says so on its line (the first line's "runner: live" is any runner)
+const pinWhy = (j: any, runners: any[]) => { const w = j.state === 'queued' ? pinProblem(j, runners) : null; return w ? `: ${w.replace(/^is /, '')}` : ''; };
+
 export async function jobsCmd(sql: any, project: string | null): Promise<Result> {
   const l = await call('jobs_list', { project }, sql);
-  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}`);
+  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}${j.pin && !j.runner ? `, pinned to ${shownRunner(j.pin)}${pinWhy(j, l.runners)}` : ''}`);
   const name: string | null = l.project ?? project; // as the board resolved it: Demo and an alias match demo's recipes
   const lines = [liveLine(l.runners, name), ...(queue.length ? queue : ['no job queued or running'])];
   const projects = name ? [name] : [...new Set<string>(l.runners.flatMap((r: any) => r.recipes.map((x: any) => x.project)))];
