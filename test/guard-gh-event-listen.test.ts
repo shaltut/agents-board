@@ -32,3 +32,14 @@ test('#6567: another gh event word, or an unknown gh command, is still refused f
     }
   }
 });
+
+// round 2: listen must be the word right after event. An unknown option before it swallows the next word (cobra), so
+// gh event -t listen subscription create ... reaches another subcommand
+test('#6567 round 2: an option or -- between event and listen does not make a different gh event subcommand pass', () => {
+  for (const role of ROLES.filter((r) => r !== 'lead')) {
+    for (const c of ['gh event -t listen subscription create --resource x --event e', 'gh event --template listen subscription create --resource x --event e',
+      'gh event --jq listen subscription list', 'gh event -- listen', 'gh event --foo listen', 'timeout 5 gh event -t listen subscription create --resource x']) {
+      assert.equal(ask(c, role).allow, false, `${role}: ${c}`);
+    }
+  }
+});

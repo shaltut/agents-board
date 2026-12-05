@@ -2216,7 +2216,8 @@ function ghRuns(w, i, j) {
     return `gh repo sync <repo> moves a branch on GitHub: sync your local checkout with plain gh repo sync, and ${LEAD_MERGES}`;
   }
   // #6567 (Ahmed, Q3998): gh event listen waits for a pull request event and prints it (a read-only preview built-in); no other word under gh event is known
-  if (s === 'event' && isCommandWord(w, i) && next !== 'listen') {
+  // (listen is the word right after event: an unknown option before it swallows the next word, so gh event -t listen subscription create reaches another subcommand)
+  if (s === 'event' && isCommandWord(w, i) && (next !== 'listen' || at !== j + 1)) {
     return `gh event ${next} is not a command the guard knows (gh event listen is allowed): use gh's own commands; a new one is Ahmed's (cb ask)`;
   }
   if (isCommandWord(w, i) && !GH_COMMANDS.has(s)) {
