@@ -4921,8 +4921,9 @@ const freshEnv = (raw, hosts, role = null, deployHost) => {
 // #6375: the body of a quoted heredoc a script interpreter reads (#4949's header) is that language's text: `batch = 15` or a
 // TypeScript string holding delete process.env[X] there is data, no scheduler and no child. Only a body that can start no process
 // is skipped; any other is read as before, so a string the script runs is still judged. Python: every import is of a module
-// below, and no word reaches another module or code (os, also as pathlib.os; sys.modules; a dunder; getattr; eval ...). Node,
-// deno, bun: no require, import, process or global at all. Ruby and perl run a backtick or open("|x"): always read.
+// below, and no word reaches another module or code (os, also as pathlib.os; sys.modules; a dunder; getattr; eval; a frame's
+// f_builtins ...). Node, deno, bun, ruby and perl bodies are always read (review N2: JS reaches Function by too many spellings,
+// computed destructuring keys and property descriptors among them, for a list of words to hold).
 // Words are cut at _ too (asyncio.create_subprocess_exec names subprocess); db.execute is no exec
 // (modules that run code or commands of their own are left out: uuid, string's Formatter, operator, typing, dataclasses). sys only
 // as a plain import sys, and only its argv, exit and standard streams: sys._getframe() reaches the builtins and sys.path decides
@@ -4930,14 +4931,10 @@ const freshEnv = (raw, hosts, role = null, deployHost) => {
 // (from pathlib import os as q). Every import comes before any other statement: a module the script writes
 // (open("json.py", "w")) and then imports would run that text
 const PY_SAFE_MODULE = /^(?:pathlib|sys|re|json|textwrap|collections|itertools|functools|datetime|math|difflib|glob|fnmatch|csv|hashlib|base64|io|unicodedata|random|time|decimal|copy|pprint|enum|tomllib)$/;
-const PY_REACH = /(?<![A-Za-z0-9])(?:os|posix|nt|sys(?!\.(?:argv|exit|stdout|stderr|stdin)(?![A-Za-z0-9]))|subprocess|pty|ctypes|importlib|builtins|modules|getattr|setattr|globals|locals|vars|eval|exec|compile|breakpoint|help|license|credits|copyright|system|popen|spawn\w*|fork\w*|multiprocessing|pydoc|webbrowser|runpy|pickle|marshal|code|codeop|types|platform|shutil)(?![A-Za-z0-9])|__/i;
-// JS: no word that reaches a module, the process or code (arguments[1] is require in CommonJS; getBuiltinModule), and no member
-// read by a computed name (x["constr" + "uctor"], x[k]): any name can be built that way. Strings and arrays are fine
-const JS_REACH = /(?<![\w$])(?:require|import|process|module|exports|arguments|child_process|getBuiltinModule|constructor|Function|eval|setTimeout|setInterval|globalThis|global|self|window|Reflect|Deno|Bun|WebAssembly|Worker)(?![\w$])|[\w$)\]][ \t]*\??\.?\[/;
+const PY_REACH = /(?<![A-Za-z0-9])(?:os|posix|nt|sys(?!\.(?:argv|exit|stdout|stderr|stdin)(?![A-Za-z0-9]))|subprocess|pty|ctypes|importlib|builtins|modules|getattr|setattr|globals|locals|vars|eval|exec|compile|breakpoint|help|license|credits|copyright|gi_frame|f_builtins|f_globals|f_locals|tb_frame|cr_frame|ag_frame|system|popen|spawn\w*|fork\w*|multiprocessing|pydoc|webbrowser|runpy|pickle|marshal|code|codeop|types|platform|shutil)(?![A-Za-z0-9])|__/i;
 const PY_IMPORT_LINE = /^[ \t]*(?:from[ \t]+([\w.]+)[ \t]+)?import(?![\w.])(.*)$/;
 const PY_IMPORT_WORD = /(?<![\w.])import(?![\w.])/;
 const PY_HEADER = new RegExp(String.raw`(?:^|&&)[ \t]*${PYTHON_SCRIPT}(?![\w.-])`);
-const JS_HEADER = /(?:^|&&)[ \t]*(?:node|deno|bun)(?:\.exe)?(?![\w.-])/;
 // python code that can start no process: the statements (cut at ; and line ends) that import come before every other one
 // (an import word anywhere else, if x: import y or inside a string, counts as a late import). The reach words are looked for in
 // every statement but the imports, whose names are checked as modules
@@ -4959,10 +4956,7 @@ function pyRunsNothing(code) {
   }
   return true;
 }
-function scriptRunsNothing(split) {
-  if (PY_HEADER.test(split.header)) return pyRunsNothing(split.body);
-  return JS_HEADER.test(split.header) && !JS_REACH.test(split.body);
-}
+const scriptRunsNothing = (split) => PY_HEADER.test(split.header) && pyRunsNothing(split.body);
 const freshEnvOutsideScript = (raw, hosts, role, deployHost) => {
   const split = scriptBody(raw, false, true);
   return freshEnv(split && scriptRunsNothing(split) ? split.outside : raw, hosts, role, deployHost);
@@ -7000,6 +6994,8 @@ const namesSearcher = (word) => {
 // flags that take the next word as their value (a wrong guess only blanks a file name, which a read-only search never writes)
 const SEARCH_VALUE_SHORT = { grep: new Set('ABCmdDfe'.split('')), rg: new Set('ABCmgtTEjMrfed'.split('')) };
 const SEARCH_VALUE_LONG = /^--(?:after-context|before-context|context|max-count|file|include|exclude|exclude-dir|exclude-from|directories|devices|label|binary-files|glob|iglob|type|type-not|type-add|encoding|threads|max-columns|max-depth|replace|sort|sortr|ignore-file|colors?)$/i;
+// long options that take no value, by their exact names (grep and rg)
+const SEARCH_SWITCH_LONG = /^--(?:recursive|dereference-recursive|line-number|no-line-number|ignore-case|no-ignore-case|smart-case|case-sensitive|count|count-matches|files-with-matches|files-without-match|only-matching|invert-match|word-regexp|line-regexp|fixed-strings|extended-regexp|basic-regexp|perl-regexp|pcre2|no-filename|with-filename|quiet|silent|no-messages|null|null-data|text|binary|byte-offset|initial-tab|line-buffered|no-ignore|hidden|follow|multiline|json|vimgrep|heading|no-heading|column|stats|files|sort-files|trim|passthru|unrestricted|crlf|no-config|version|help)$/;
 const SELECT_VALUE = /^-(?:path|literalpath|include|exclude|context|encoding|culture)$/i;
 const SELECT_SWITCH = /^-(?:casesensitive|simplematch|list|quiet|notmatch|allmatches|raw|nomatches)$/i;
 function searchSpans(words) {
@@ -7053,7 +7049,10 @@ function searchSpans(words) {
         if (/^--regexp$/i.test(long)) { if (eq >= 0) given(w, eq + 1); else given(words[++i]); }
         else { given(null); if (eq < 0) i++; }
         // (grep's --color and --colour take a value only after =: the next word is the pattern, which the secret rule relies on)
-      } else if (eq < 0 && SEARCH_VALUE_LONG.test(long) && (name === 'rg' || !/^--colou?r$/i.test(long))) i++;
+      } else if (SEARCH_VALUE_LONG.test(long)) { if (eq < 0 && (name === 'rg' || !/^--colou?r$/i.test(long))) i++; }
+      // #6375 review N1: grep takes any unique prefix of a long option (--reg=KEY is --regexp, --inc is --include): a long option
+      // not known here by its exact name leaves the whole command judged as written
+      else if (!SEARCH_SWITCH_LONG.test(long)) return null;
       continue;
     }
     for (let k = 1; k < t.length; k++) {

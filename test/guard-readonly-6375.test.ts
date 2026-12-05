@@ -59,10 +59,12 @@ test('#6375 (2): the read builtin and the seat-variable changes beside the herdr
 test('#6375 (3): a quoted heredoc a script interpreter reads is that language: ${a} ${b} there is no command a shell fills in', () => {
   const allowed = [
     `python3 - <<${Q}E${Q}\nprint("\`\${words} \${checkWords(rest)}\`")\nE`,
-    `node - <<${Q}E${Q}\nconst s = \`\${words} \${checkWords(rest)}\`;\nE`,
     `python3 - <<${Q}E${Q}\nx = \`\${a} \${b}\`\nE`,
   ];
   const refused = [
+    // review N2 (the lead's decision): a node body is read as main reads it, whatever it holds. JS reaches Function by too many
+    // spellings for a word list to hold, so the node form of this shape stays refused; the reported blocks were python
+    `node - <<${Q}E${Q}\nconst s = \`\${words} \${checkWords(rest)}\`;\nE`,
     // a shell reads the body: it fills the words in
     `bash <<${Q}E${Q}\n$G $H\nE`, `bash <<${Q}E${Q}\necho "\`$G $H\`"\nE`, `sh -s <<${Q}E${Q}\n$G $H\nE`,
     // unquoted: the outer shell runs the substitutions before python sees the text
@@ -182,10 +184,11 @@ test('#6375 (14): a python heredoc that writes TypeScript setting and deleting p
   const allowed = [
     `cd /w/b/apps/x/tests && git branch --show-current && python3 -I - <<${Q}EOF${Q}\n${body}EOF\n${after}`,
     `python3 -I - <<${Q}EOF${Q}\n${body}EOF`, `cd tests && pwd && ls && python3 - <<${Q}EOF${Q}\n${body}EOF`,
-    `python3 - <<${Q}EOF${Q}\nfrom pathlib import Path\nimport json, re as r  # x\nbatch = 15\nEOF`, `node - <<${Q}EOF${Q}\nconst s = \`\${a} b\`; batch = 15\nEOF`,
+    `python3 - <<${Q}EOF${Q}\nfrom pathlib import Path\nimport json, re as r  # x\nbatch = 15\nEOF`,
   ];
   const refused = [
-    // the same code run by node itself, or by a python that can start a process
+    // the same code run by node itself (every node body is read, review N2), or by a python that can start a process
+    `node - <<${Q}EOF${Q}\nconst s = \`\${a} b\`; batch = 15\nEOF`,
     `node - <<${Q}EOF${Q}\nconst k = process.argv[2]; delete process.env[k]; require('child_process').execSync('x')\nEOF`,
     `python3 - <<${Q}EOF${Q}\nimport subprocess; subprocess.run(['x'], env={})\nEOF`,
     `python3 - <<${Q}EOF${Q}\nimport os\nk = input()\ndel os.environ[k]\nos.execvp('x', ['x'])\nEOF`,
@@ -283,6 +286,22 @@ test('#6375 review B5: the expands cut is only for a printed argument; a code st
     'echo "$r: `at now`"', 'echo "$r: `sudo x`"', 'echo "$r: `tmux new -d x`"', 'echo "$r: `batch`"'];
   assert.deepEqual(letThrough(refused, [undefined, 'bash'], ['builder', 'reviewer']), []);
   assert.deepEqual(misjudged(['echo "git $(echo push) -f origin feat"', 'echo "$r: $(gh pr view 1)"', 'cb log 1 "$r: $(gh pr view 1 -q .state)"'], []), []);
+});
+
+// The second review of PR 435
+test('#6375 review N1: a long option the search parser does not know exactly spares no pattern (grep takes any unique prefix)', () => {
+  assert.deepEqual(letThrough(['grep --reg=KEY .env', 'grep --rege=KEY .env', 'grep --regex=KEY .env', 'grep -r --inc .env KEY .', 'grep -r --incl .env KEY .',
+    'grep --fil=pats .env', 'grep --regexp=KEY --inc .env x .', 'rg --reg=KEY .env']), []);
+  // the exact names still work
+  assert.deepEqual(misjudged(['grep -rn --include=*.ts -e KEY src', 'grep --regexp=.env a.ts', `grep -rn --color=never '\\.env' src`], []), []);
+});
+
+test('#6375 review N2: a node body is read as main reads it; python reaches no frame', () => {
+  const node = [`node - <<${Q}E${Q}\nconst k = 'constr' + 'uctor'\nconst { [k]: A } = []\nconst s = 'x'\nbatch <<< x\nE`,
+    `node - <<${Q}E${Q}\nconst d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(() => 1), 'call').value\nbatch <<< x\nE`,
+    `node - <<${Q}E${Q}\nconst batch = 15\nbatch <<< x\nE`];
+  const py = ['gi_frame', 'f_builtins', 'f_globals', 'f_locals', 'tb_frame', 'cr_frame', 'ag_frame'].map((w) => `python3 - <<${Q}E${Q}\ng = (x for x in [1])\ny = g.${w}\nbatch <<< x\nE`);
+  assert.deepEqual(letThrough([...node, ...py], ['bash']), []);
 });
 
 test('#6375: shapes from the same night that already pass stay allowed', () => {
