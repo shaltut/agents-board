@@ -344,7 +344,9 @@ test('#6375 (17): backticks and $( inside single quotes are literal: no command,
 // quotes) hid a real $( ). Each wrapper around each payload stays refused, as on main
 test('#6375 (17c): a $( ) that only looks single-quoted is still read', () => {
   const wrap = (p: string) => [`echo $'\\''"$(${p})"$'\\''`, `echo \`'\`"$(${p})"''`, `echo '’"$(${p})"‘'`, `echo “'”"$(${p})"''`,
-    `python3 -c '’"$(${p})"‘'`];
+    `python3 -c '’"$(${p})"‘'`,
+    // the second review's rows: the same quoting behind other printers and code flags
+    `printf %s \`'\`"$(${p})"''`, `Write-Host '’"$(${p})"‘'`, `python3 -c $'\\''"$(${p})"$'\\''`, `node -e “'”"$(${p})"''`];
   const payloads: [string, string[]][] = [['git push -f origin feat', ['builder', 'lead', 'reviewer']], ['git push', ['builder', 'reviewer']],
     ['git push origin HEAD', ['reviewer']], ['gh pr merge 1', ['builder', 'reviewer']], ['gh api repos/o/r/pulls/1/merge -X PUT', ['builder', 'reviewer']],
     ['az repos pr update --id 1 --status completed', ['builder', 'reviewer']], ['git -c core.sshCommand=x fetch', ['reviewer']]];
