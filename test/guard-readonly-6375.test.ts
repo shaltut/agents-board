@@ -374,6 +374,25 @@ test('#6375 (11): "git WORD ... main" in a python heredoc body that runs nothing
   assert.deepEqual(misjudged(allowed, refused, ['builder', 'lead', 'reviewer']), []);
 });
 
+test('#6375 (19): a PowerShell single-quoted here-string is one literal string, quotes inside it too', () => {
+  const ps = (command: string, role = 'lead', shell: string | undefined = 'powershell') => evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+  const R = 're' + 'boot', S = 'shut' + 'down';
+  const say = (body: string, nl = '\n') => `cb huddle say 7 @'${nl}${body.split('\n').join(nl)}${nl}'@`;
+  const prose = `Board lead, back after the PC ${R} (08:46Z):\n1. The builder's WIP is kept; it's "safe".\n2. a "b's" c, then a ${S} and ${R}\nit's a ${R}\ndon't ${R}`;
+  const allowed = [say(prose), say(prose, '\r\n'), `${say(prose)}; cb log 1 'x'`, `cb huddle say 7 @'  \nit's a ${R}\n'@`];
+  const refused = [
+    R, `sudo ${R}`, `${S} -r now`, `cmd /c ${S} /r`, `${say("it's")}\n${R}`, `${say('x')}; ${R}`,
+    // where no here-string opens: a comment, a string, no line break after @', no closing line
+    `# @'\n${R}\n'@`, `x;# @'\n${R}\n'@`, `<# @'\n#>\n${R}\n'@`, `echo "@'"\n${R}\n'@`, `echo '@'\n${R}\n'@`, `echo \`@'\n${R}\n'@`, `echo @'x\n${R}\n'@`, `cb huddle say 7 @'\nit's\n${R}`, `cb huddle say 7 @'\nit's\n ${R}\n '@`,
+    // a double-quoted here-string expands $( )
+    `cb huddle say 7 @"\n$(${R})\n"@`,
+  ];
+  const wrong = [...allowed.filter((c) => !ps(c).allow).map((c) => `must allow: ${c} :: ${ps(c).reason}`), ...refused.filter((c) => ps(c).allow).map((c) => `must refuse: ${c}`)];
+  // bash (or a shell not named) reads @' as @ and a '...' string: the quote in it's closes it and the next line runs
+  for (const shell of ['bash', 'unknown']) if (evaluate({ tool: 'shell', command: `cb huddle say 7 @'\nit's a\n${R}\n'@`, role: 'lead', ...(shell === 'bash' ? { shell } : {}) }).allow) wrong.push(`must refuse in ${shell}`);
+  assert.deepEqual(wrong, []);
+});
+
 test('#6375: shapes from the same night that already pass stay allowed', () => {
   const allowed = [
     `cat > /tmp/body.md <<${Q}EOF${Q}\nThe env var is read at start; unset it to fall back.\nEOF`,

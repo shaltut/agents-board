@@ -8607,7 +8607,49 @@ function revealedByLine(text, shell) {
 }
 
 export function evaluate(req) { // F5: the verdict lasts one evaluate
-  try { return evaluateOne(req); } finally { fedWhole = false; stripLast = null; }
+  // #6375: where the hook says PowerShell, a single-quoted here-string is written as the '...' string it is
+  const ps = req?.tool === 'shell' && req.shell === 'powershell' && typeof req.command === 'string';
+  try { return evaluateOne(ps ? { ...req, command: psHereStrings(req.command) } : req); } finally { fedWhole = false; stripLast = null; }
+}
+// #6375: PowerShell's @'<line end>...<line end>'@ holds every character as written, a ' too ("it's"), and the readers took its
+// first inner ' for the close (cb huddle say 7 @' ... it's a reboot ... '@ was read as a reboot). Each one is rewritten as the same
+// string in '...' form, an inner ' doubled (PowerShell's own escape), so every reader sees one literal word. Only where PowerShell
+// opens one: outside quotes and comments, @' followed by blanks and a line end, closed by a line that starts with '@. A @"..."@
+// here-string expands $( ) and is left as written, only stepped over. One pass
+const HERE_HEAD = /[ \t]*\r?\n/y;
+function psHereStrings(text) {
+  if (!text.includes("@'")) return text;
+  let out = '', from = 0;
+  const lineEnd = (k) => { const n = text.indexOf('\n', k); return n < 0 ? text.length : n; };
+  const closing = (k, q) => { // the index of the \n before a line that starts with q@, at or after k
+    for (let n = text.indexOf('\n', k); n >= 0; n = text.indexOf('\n', n + 1)) if (text[n + 1] === q && text[n + 2] === '@') return n;
+    return -1;
+  };
+  for (let k = 0; k < text.length; k++) {
+    const c = text[k];
+    if (c === '`') { k++; continue; }
+    if (c === '#' && (k === 0 || /[\s;|&(){}]/.test(text[k - 1]))) { k = lineEnd(k); continue; }
+    if (c === '<' && text[k + 1] === '#') { const e = text.indexOf('#>', k + 2); if (e < 0) break; k = e + 1; continue; }
+    if (c === '@' && (text[k + 1] === "'" || text[k + 1] === '"')) {
+      const q = text[k + 1];
+      HERE_HEAD.lastIndex = k + 2;
+      if (HERE_HEAD.test(text)) {
+        const start = HERE_HEAD.lastIndex;
+        const end = closing(start - 1, q);
+        if (end < 0) break; // never closed: PowerShell runs none of it, and the text stays as written
+        if (q === "'") {
+          const body = text.slice(start, end).replace(/\r$/, '');
+          out += `${text.slice(from, k)}'${body.replace(/'/g, "''")}'`;
+          from = end + 3;
+        }
+        k = end + 2;
+        continue;
+      }
+    }
+    if (c === "'") { const e = text.indexOf("'", k + 1); if (e < 0) break; k = e; continue; } // '' is a close and an open: the same
+    if (c === '"') { let e = k + 1; while (e < text.length && text[e] !== '"') e += text[e] === '`' ? 2 : 1; k = e; continue; }
+  }
+  return out + text.slice(from);
 }
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
