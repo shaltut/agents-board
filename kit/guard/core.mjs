@@ -7148,10 +7148,14 @@ export function sparePatterns(command, shell) {
 // merge), and at a line end it joins the lines. Where the shell is PowerShell, or is not named on a Windows machine, the gh and az rules read
 // the command once more with those taken out: a backtick inside a gh word is never trusted (a special one, `n or `t, is read as its
 // letter too: gh would fail on what it really spells). null: nothing to read again
-const PS_TICK = /\x60(?:\r?\n|(?=[A-Za-z0-9_-]))/g;
+// a character built from its code (backtick, u, braces, 1-6 hex digits: in a double-quoted word or after the call operator), then a
+// backtick before anything but a blank, a quote, a dollar or another backtick, which is that character itself
+const PS_CODED = /\x60u\{([0-9A-Fa-f]{1,6})\}/g;
+const PS_TICK = /\x60(?:\r?\n|(?=[^\s\x22\x27$\x60]))/g;
 function psUnticked(command, shell) {
   if (shell === 'bash' || (shell !== 'powershell' && process.platform !== 'win32') || !command.includes('\x60')) return null;
-  const text = command.replace(PS_TICK, (m) => (m.length > 1 ? ' ' : ''));
+  const text = command.replace(PS_CODED, (m, hex) => (parseInt(hex, 16) <= 0x10ffff ? String.fromCodePoint(parseInt(hex, 16)) : m))
+    .replace(PS_TICK, (m) => (m.length > 1 ? ' ' : ''));
   // a command that names neither gh nor az (quotes and escapes taken out) holds nothing the second scan reads
   return text === command || !/gh|az/i.test(text.replace(/[\x22\x27\\^]/g, '')) ? null : text;
 }

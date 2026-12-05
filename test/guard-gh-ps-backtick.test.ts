@@ -62,3 +62,28 @@ test('#6678: az reads spelled with PowerShell backticks stay allowed', () => {
     assert.equal(ask(c, role, 'powershell').allow, true, `${role}: ${c}: ${ask(c, role, 'powershell').reason}`);
   }
 });
+
+// PR 452 review (rv452): PowerShell also builds a character from its code, `u{67} in a double-quoted word or after the call operator, and
+// a backtick before a character that is not a letter is still just that character (--status`=completed)
+const CODED = ['gh pr "m|u{65}rge" 5', 'gh pr "mer|u{67}e" 5', '& "g|u{68}" pr merge 5', 'az repos pr "|u{75}pdate" --id 5 --status completed',
+  'az repos pr update --id 5 --status "|u{63}ompleted"', 'az repos pr update --id 5 "--auto-|u{63}omplete" true', '& "a|u{7a}" repos pr update --id 5 --status completed',
+  'az repos pr update --id 5 --status|=completed'].map(row);
+
+test('#6655 (PR 452 review): a coded character or a backtick before a sign spells no merge past the guard, under PowerShell', () => {
+  const open: string[] = [];
+  const more = ['gh pr "m|u{000065}rge" 5', 'gh pr "|u{6D}erge" 5', 'gh pr "|u{006d}erge" 5', '$r = & "g|u{0068}" pr merge 5', 'az repos pr update --id 5 --auto-complete|=true'].map(row);
+  for (const role of NON_LEAD) for (const c of [...CODED, ...more]) if (ask(c, role, 'powershell').allow) open.push(`${role}: ${c}`);
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
+test('#6655 (PR 452 review): with no shell named on a Windows machine, the coded gh rows and the sign row are refused too', { skip: process.platform !== 'win32' }, () => {
+  const open: string[] = [];
+  for (const role of NON_LEAD) for (const c of [CODED[0]!, CODED[2]!, CODED[7]!]) if (ask(c, role).allow) open.push(`${role}: ${c}`);
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
+test('#6655 (PR 452 review): coded characters and escapes that spell nothing refused stay allowed', () => {
+  const ok = ['gh pr view 5 --json title -q "|u{2713}"', 'gh pr comment 5 -b "done |u{1F600}"', 'Write-Host "|u{67}ood"; gh pr view 5', 'gh pr comment 5 -b "cost |$5 and a |" quote"',
+    'az repos pr show --id 5 --query "title|u{3F}"', 'gh pr view "|u{110000}"'].map(row);
+  for (const role of ['builder', 'architect', 'owner']) for (const c of ok) assert.equal(ask(c, role, 'powershell').allow, true, `${role}: ${c}: ${ask(c, role, 'powershell').reason}`);
+});
