@@ -7,12 +7,12 @@ import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmS
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { connect, machine } from '../server/db.ts';
-import { freeLane, loadConfig, type RunnerConfig } from './recipes.ts';
+import { allAsideNote, freeLane, LaneBench, loadConfig, type RunnerConfig } from './recipes.ts';
 import { boardHello, boardStackGap, type Board } from './runner-board.ts';
 import { apiBoard, call } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { logTail } from './summary.ts';
-import { finish, reap, runJob, stackGate } from './runner-job.ts';
+import { finish, handBack, reap, runJob, stackGate } from './runner-job.ts';
 import { isNetworkError, survive } from './survive.ts';
 import { createDrain, drainFile } from './runner-drain.ts';
 import { settleOrphans } from './runner-settle.ts';
@@ -142,24 +142,45 @@ const prune = () => {
 prune();
 setInterval(prune, 86_400_000);
 
+// #6368: a DB lane whose host port another process holds is not given a job for this long (in memory: a restart forgets it)
+const LANE_ASIDE_MS = 10 * 60_000;
+const bench = new LaneBench(LANE_ASIDE_MS);
+
 function start(slot: number, j: any, lane: number | undefined) {
   const stop = new AbortController();
   slots.set(slot, { id: Number(j.id), lane, stop });
   say(`job #${j.id} started in slot ${slot}${lane === undefined ? '' : `, DB lane ${lane}`}`);
-  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn });
+  // #6430: the board decides whether a newer job covers a job whose branch moved on. Any failure (a board from before job_supersede
+  // answers 42883, a refusal, the network) runs the job as it always did: never a lost claim or a misleading end
+  const supersede = async (branch: string, tip: string): Promise<'superseded' | 'run' | 'gone'> => {
+    try {
+      const a = await board('job_supersede', { id: Number(j.id), runner: NAME, branch, tip });
+      return a === 'superseded' || a === 'gone' ? a : 'run'; // gone: the board already ended or moved the job: nothing to start
+    } catch (e: any) {
+      say(`job #${j.id}: could not ask the board whether a newer job covers it (${e?.message ?? e}); running it`);
+      return 'run';
+    }
+  };
+  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede });
   work
     .then(async (r) => {
       if (!r) return say(`job #${j.id} cancelled`);
+      if (r.superseded) return say(`job #${j.id} superseded: ${r.summary}; the board ended it, nothing was run`); // #6430: the board holds its end
+      if (r.requeue) { // #6368: its lane's host port is taken: set the lane aside, and queue the job again for another lane
+        bench.add(r.requeue.lane);
+        setTimeout(claim, LANE_ASIDE_MS + 1000); // the lane is offered again then, even when no notice, beat or job end asks before
+        if (await handBack(board, NAME, Number(j.id), r, say)) return;
+      }
       const done = await finish(board, NAME, Number(j.id), r, say);
       if (done === 'gave-up') lostClaim = true; // its end did not reach the board: the next claim loop ends it (I1)
-      say(`job #${j.id} ${r.state}${r.exit_code === null ? '' : ` (exit ${r.exit_code})`}${done === 'gone' ? '; the job had already ended on the board' : done === 'gave-up' ? '; the board did not take its end, the next start ends it' : ''}`);
+      say(`job #${j.id} ${r.superseded ? 'superseded' : r.state}${r.exit_code === null ? '' : ` (exit ${r.exit_code})`}${done === 'gone' ? '; the job had already ended on the board' : done === 'gave-up' ? '; the board did not take its end, the next start ends it' : ''}`);
     })
     .catch((e) => say(`job #${j.id}: ${e?.message ?? e}`))
     .finally(() => { slots.delete(slot); drain.ended(); claim(); });
 }
 
 // One claim loop at a time: a notice, the beat and a job's end can all ask at once.
-let claiming = false, again = false, lostClaim = false;
+let claiming = false, again = false, lostClaim = false, asideSaid = false;
 async function claim() {
   if (stopping) return;
   if (claiming) { again = true; return; }
@@ -176,7 +197,11 @@ async function claim() {
       for (; !stopping;) {
         const free = Array.from({ length: cfg.slots }, (_, i) => i + 1).find((s) => !slots.has(s));
         if (free === undefined) break;
-        const lane = freeLane([...slots.values()].flatMap((s) => s.lane === undefined ? [] : [s.lane]), cfg.dbLanes);
+        const aside = bench.lanes();
+        const lane = freeLane([...slots.values()].flatMap((s) => s.lane === undefined ? [] : [s.lane]), cfg.dbLanes, aside);
+        const why = allAsideNote(aside, cfg.dbLanes, LANE_ASIDE_MS / 60_000);
+        if (why && !asideSaid) say(why);
+        asideSaid = why !== null; // once per stretch of every lane being set aside, not on every claim
         const j = await board('job_claim', { runner: NAME, allow_db: lane !== undefined });
         if (!j) break;
         start(free, j, j.db === true ? lane : undefined); // a job claimed as a drain began still runs: the drain waits for it
