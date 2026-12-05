@@ -6747,6 +6747,8 @@ end $$;
 alter table cb.jobs add column if not exists pos bigint;
 -- #6388: the one runner that may take this job (cb run --runner); null = any runner that offers the recipe
 alter table cb.jobs add column if not exists pin text;
+-- #6368: how many times a runner handed the job back to the queue (a DB lane's host port was taken)
+alter table cb.jobs add column if not exists requeues int not null default 0;
 -- #6388: a pull request number: the runner runs GitHub's merge ref of it (refs/pull/<n>/merge). sha then holds the head the requester
 -- saw, or all zeros when it gave none
 alter table cb.jobs add column if not exists pr int;
@@ -6801,6 +6803,7 @@ drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
+drop function if exists cb.job_requeue cascade;
 drop function if exists cb._job_check cascade;
 drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
@@ -7264,6 +7267,27 @@ begin
   if not found then return false; end if;
   perform cb._job_tell(j, true);
   return true;
+end $$;
+
+-- #6368: the runner that claimed a DB job found its lane's host port taken (docker could not bind it) and hands the job back:
+-- queued again with no runner and no start, at its old place (pos and id are untouched), so another lane or runner takes it. Only
+-- from running, by the runner that holds it: 'queued'; else 'gone' (it ended or moved meanwhile). The 4th hand-back answers 'cap'
+-- and leaves the job running: the runner then ends it as an error, so a job that no lane can start does not circle for ever.
+-- reason is kept as the summary until the job ends, for cb job show.
+create function cb.job_requeue(id bigint, runner text, reason text) returns text language plpgsql as $$
+#variable_conflict use_variable
+declare j cb.jobs; hit text;
+begin
+  perform cb._runner_only();
+  if length(coalesce(reason, '')) > 1000 then raise exception 'reason is over 1000 characters'; end if;
+  hit := cb._sensitive(reason);
+  if hit is not null then raise exception 'the reason looks like %; the board keeps no such text', hit; end if;
+  select * into j from cb.jobs x where x.id = job_requeue.id and x.state = 'running' and x.runner = job_requeue.runner for update;
+  if not found then return 'gone'; end if;
+  if j.requeues >= 3 then return 'cap'; end if;
+  update cb.jobs x set state = 'queued', runner = null, started_at = null, requeues = x.requeues + 1, summary = job_requeue.reason where x.id = j.id;
+  perform pg_notify('cb_jobs', j.id::text);
+  return 'queued';
 end $$;
 
 -- The runner queue page (#4527). Who manages the queue (Q2982): Ahmed, from his dashboard, and each project's lead for
