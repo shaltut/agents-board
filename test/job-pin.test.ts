@@ -116,6 +116,8 @@ test('cb run --pr and --ref queue a PR job; a bad ref or no commit at all is ref
   assert.match(runCb(['run', 'test', '--pr', 'abc'], env).err, /--pr needs a pull request number/);
   assert.match(runCb(['run', 'test'], env).err, /give the commit: --sha <sha>.*or a pull request: --pr <number>/);
   assert.match(JSON.stringify(help('run')), /--pr <number>/);
+});
+
 // round 2 (PR 427 review): a pinned job whose runner stops, or stops offering the recipe, must not wait for it unseen
 test('cb run --wait on a pinned job ends with words when the runner stops beating mid-wait', { timeout: 20_000 }, async () => {
   const { sql, session } = await setup();
