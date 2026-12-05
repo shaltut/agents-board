@@ -7,7 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { runJob, trainOverlap } from '../cli/runner-job.ts';
+import { runJob } from '../cli/runner-job.ts';
+import { trainOverlap } from '../cli/runner-merge.ts';
 import { loadConfig } from '../cli/recipes.ts';
 import { boardHello } from '../cli/runner-board.ts';
 
