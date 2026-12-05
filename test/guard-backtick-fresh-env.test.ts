@@ -47,3 +47,31 @@ test('#6622: a $( ) with no space in its word is read too ("$(batch)" runs batch
     for (const c of ['echo "$(atq)"', 'echo "$(date)"', 'x="$(pwd)"', `echo "${TICK}pwd${TICK}"`]) assert.equal(ask(c, role, 'bash').allow, true, `${role}: ${c}: ${ask(c, role, 'bash').reason}`);
   }
 });
+
+// what a quoted heredoc holds is the reader's text: a Python script or a note with markdown backticks in double quotes runs nothing in bash
+const NL = '\n';
+test('#6622: backticks in a quoted heredoc body that no shell reads are text, as before', () => {
+  const ok = [`python3 - <<'EOF'${NL}s = "serves it at ${TICK}https://x/mcp${TICK}"${NL}EOF`, `python3 - <<'EOF'${NL}s = "- ${TICK}batch${TICK} jobs, then ${TICK}herdr pane run${TICK}"${NL}EOF`,
+    `cat > notes.md <<'EOF'${NL}"look at ${TICK}wsl${TICK} and ${TICK}at${TICK}"${NL}EOF`, `python3 - <<-"PY"${NL}\tx = "at ${TICK}at now${TICK}"${NL}\tPY${NL}echo done`];
+  for (const role of ROLES) for (const c of ok) assert.equal(ask(c, role, 'bash').allow, true, `${role}: ${c}: ${ask(c, role, 'bash').reason}`);
+});
+
+test('#6622: a comment, a heredoc body or a shift does not hide a later substitution, and a heredoc a shell reads is read', () => {
+  const sub = `echo "x ${TICK}at now${TICK}"`;
+  const forms = [`# it's fine${NL}${sub}`, `ls # don't${NL}${sub}`, `cat <<'EOF'${NL}it's${NL}EOF${NL}${sub}`, `cat <<EOF${NL}say "hi${NL}EOF${NL}${sub}`, `echo $((1<<2))${NL}${sub}`,
+    `bash <<'EOF'${NL}${sub}${NL}EOF`, `cat <<'EOF' | sh${NL}${sub}${NL}EOF`, `/bin/bash -s <<'EOF'${NL}${sub}${NL}EOF`, `echo a#b "${TICK}at now${TICK}"`];
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of forms) if (ask(c, role, 'bash').allow) open.push(`${role}: ${c}`);
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
+test('#6622: many heredocs, on one line or nested in shell heredocs, are judged in time', () => {
+  const many = Array.from({ length: 4000 }, (_, i) => `<<D${i}`).join(' ');
+  const lines = Array.from({ length: 4000 }, (_, i) => `cat <<D${i}${NL}x${NL}D${i}`).join(NL);
+  const nested = `${Array.from({ length: 300 }, (_, i) => `sh <<'N${i}'`).join(NL)}${NL}echo "${TICK}date${TICK}"${NL}${Array.from({ length: 300 }, (_, i) => `N${299 - i}`).join(NL)}`;
+  for (const c of [`cat ${many}${NL}echo "${TICK}date${TICK}"`, `${lines}${NL}echo "${TICK}date${TICK}"`, nested]) {
+    const t = Date.now();
+    ask(c, 'builder', 'bash');
+    assert.ok(Date.now() - t < 8000, `took ${Date.now() - t} ms`);
+  }
+});

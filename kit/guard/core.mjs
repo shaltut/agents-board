@@ -4866,13 +4866,36 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
 }
 // #6622: in bash a backtick substitution inside double quotes runs, like $( ). The fresh-environment rules follow a double-quoted word that
 // holds $( ) but not one that holds a backtick pair, so echo "x `at now`" started the scheduler unseen. This writes each such pair
-// as $( ) before they read the command (the body's escaped backtick, backslash, $ and " unescaped, as bash does); single quotes stay literal, and a pair that is
-// not closed is left alone (bash does not run it). PowerShell, where the backtick is the escape character, is read as before: only where
-// the hook says so (any other shell, or none, is bash here: refusing a PowerShell escape costs less than starting the scheduler). One pass.
-function bashTicks(text, shell) {
+// as $( ) before they read the command (the body's escaped backtick, backslash, $ and " unescaped, as bash does); single quotes stay
+// literal, and a pair that is not closed is left alone (bash does not run it). Comments and heredoc bodies are stepped over, so an
+// apostrophe in one hides nothing after it and a script's markdown backticks are not taken for the shell's; a quoted heredoc that a
+// shell reads (bash <<'EOF') is that shell's script, read the same way. PowerShell, where the backtick is the escape character, is
+// read as before: only where the hook says so (any other shell, or none, is bash here: refusing a PowerShell escape costs less than
+// starting the scheduler). One pass; a heredoc whose end line is missing is not one (a shift: $((1<<2))).
+const TICK_HEREDOC = /<<(-?)[ \t]*(?:(["'])([\w.-]+)\2|(\\?)([\w.-]+))(?=[ \t\r\n;&|<>()]|$)/y;
+const TICK_SHELL = /(?:^|[\s;&|(/])(?:(?:ba|z|da|k)?sh|ssh|source|eval|su)(?:\.exe)?(?=$|[\s;&|<>()'"])/;
+function bashTicks(text, shell, depth = 0) {
   if (shell === 'powershell' || !text.includes('\x60')) return text;
   let out = '', from = 0;
   const modes = []; // 'q': inside double quotes; a number: the open ( ) of a $( ) still to close; nothing: plain code
+  let docs = []; // the heredocs whose bodies start at the next line end
+  let lines = null; // the lines of the text by what they hold (as is, and without leading tabs): read once, when first needed
+  const endOf = (doc, at) => {
+    if (!lines) {
+      lines = [new Map(), new Map()];
+      let pos = 0;
+      for (const l of text.split('\n')) {
+        const bare = l.endsWith('\r') ? l.slice(0, -1) : l, span = [pos, pos + bare.length];
+        [bare, bare.replace(/^\t+/, '')].forEach((key, tabs) => { if (!lines[tabs].has(key)) lines[tabs].set(key, []); lines[tabs].get(key).push(span); });
+        pos += l.length + 1;
+      }
+    }
+    const list = lines[doc.tabs ? 1 : 0].get(doc.word) ?? [];
+    let lo = 0, hi = list.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid][0] < at) lo = mid + 1; else hi = mid; }
+    return list[lo];
+  };
+  const put = (start, end, value) => { out += text.slice(from, start) + value; from = end; };
   for (let i = 0; i < text.length; i++) {
     const c = text[i], top = modes[modes.length - 1];
     if (c === '\\') i++;
@@ -4887,8 +4910,7 @@ function bashTicks(text, shell) {
           else if (text[end] === '\x60') break;
         }
         if (end >= text.length) break; // no closing one: none later either (it would have closed this)
-        out += text.slice(from, i) + '$(' + text.slice(i + 1, end).replace(/\\([\x60\\$"])/g, '$1') + ')';
-        from = end + 1;
+        put(i, end + 1, `$(${text.slice(i + 1, end).replace(/\\([\x60\\$"])/g, '$1')})`);
         i = end;
       }
     } else if (c === "'") {
@@ -4897,7 +4919,31 @@ function bashTicks(text, shell) {
       i = end;
     } else if (c === '"') modes.push('q');
     else if (c === '$' && text[i + 1] === '(') { modes.push(1); i++; }
-    else if (typeof top === 'number') {
+    else if (c === '#' && (i === 0 || ' \t\n;&|('.includes(text[i - 1]))) {
+      const nl = text.indexOf('\n', i);
+      if (nl < 0) break;
+      i = nl - 1;
+    } else if (c === '<' && text[i + 1] === '<') {
+      if (text[i + 2] === '<') { i += 2; continue; }
+      TICK_HEREDOC.lastIndex = i;
+      const h = TICK_HEREDOC.exec(text);
+      if (h) docs.push({ tabs: h[1], word: h[3] ?? h[5], quoted: Boolean(h[2] || h[4]), at: i });
+      i = h ? TICK_HEREDOC.lastIndex - 1 : i + 1;
+    } else if (c === '\n' && docs.length) {
+      let at = i + 1;
+      const toShell = docs.some((d) => d.quoted) && TICK_SHELL.test(text.slice(text.lastIndexOf('\n', docs[0].at) + 1, i)); // the header line
+      for (const doc of docs) {
+        const end = endOf(doc, at);
+        if (!end) continue;
+        if (doc.quoted && toShell && depth < 8) {
+          const body = text.slice(at, end[0]), read = bashTicks(body, shell, depth + 1);
+          if (read !== body) put(at, end[0], read);
+        }
+        at = end[1] + (text[end[1]] === '\r' ? 2 : 1);
+      }
+      docs = [];
+      if (at > i + 1) i = at - 2; // on the line end of the last end line, so the next line is read as code
+    } else if (typeof top === 'number') {
       if (c === '(') modes[modes.length - 1] = top + 1;
       else if (c === ')') { if (top === 1) modes.pop(); else modes[modes.length - 1] = top - 1; }
     }
