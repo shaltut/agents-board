@@ -1103,7 +1103,24 @@ const PAST_PUSH = new Set(['push', 'send-pack', 'http-push', 'subtree']);
 const filledPart = (x) => isFilled(x) || /[$`%]/.test(x);
 // the program's name is what the shell fills in: not a path that ends in a literal name ($HOME/bin/tool); a default in
 // braces (${GIT:-/x/y}) says nothing about what the variable holds
-const filledName = (x) => isFilled(x) && !x.endsWith(',') && cmdName(x) !== 'git' && (/[$%]/.test(cmdName(x)) || x.includes(':-'));
+const filledName = (x) => isFilled(x) && !x.endsWith(',') && cmdName(x) !== 'git' && (/[$%]/.test(cmdName(x)) || x.includes(':-')) && !cannotBeGit(cmdName(x));
+// #6375: a word whose last expansion is followed by plain text that git does not end in ("$r:" in echo "$r: $(...)", "$a-") cannot
+// name git, whatever the variable holds. Read once from the last $, so a long word costs one pass; a glob, a backtick, a %var% or an
+// expansion this does not work out ($( ), $1) is not judged here: it may be git
+function cannotBeGit(name) {
+  const p = name.lastIndexOf('$');
+  if (p < 0 || /[`%*?[\]\\]/.test(name)) return false;
+  let q = p + 1;
+  if (name[q] === '{') {
+    q = name.indexOf('}', q);
+    if (q < 0) return false;
+    q++;
+  } else if (/[a-z_]/.test(name[q] ?? '')) {
+    while (q < name.length && /\w/.test(name[q])) q++;
+  } else return false;
+  const tail = name.slice(q);
+  return tail !== '' && /^[\w.:@+=,-]+$/.test(tail) && !'git'.endsWith(tail);
+}
 function filledOptions(w, i) {
   let j = i + 1;
   let aliased = false;
@@ -3467,10 +3484,17 @@ const TAKER_WORD = /read|mapfile|printf|getopts/i;
 const TAKER_ARG = { read: new Set(['-d', '-i', '-n', '-N', '-p', '-t', '-u']), mapfile: new Set(['-d', '-n', '-O', '-s', '-u', '-C', '-c']) };
 TAKER_ARG.readarray = TAKER_ARG.mapfile;
 const takenName = (t) => /[$`]/.test(t) || SEAT_VAR.test(unquote(t).split(/[<>[]/)[0]);
-function nameTakers(seg) {
+// #6375: herdr pane read <id> (also tab, agent, workspace) is herdr's own subcommand, not the shell's read. Only where nothing in the
+// command could make the word herdr run the builtin: no alias, function, eval, source, substitution or command/builtin wrapper
+// (quotes and backslashes taken off first, so a spelled-out word counts)
+const HERDR_READ_NOUN = /^(?:pane|tab|agent|workspace)$/;
+const NO_HERDR_BUILTIN = /alias|function|eval|\bsource\b|(?:^|[\s;&|])\.[ \t]|\(\s*\)|\$\(|\x60|[<>]\(|\bcommand\b|\bbuiltin\b|\benable\b/i;
+const herdrReads = (w, i, canSkip) => canSkip && w[i] === 'read' && HERDR_READ_NOUN.test(w[i - 1] ?? '') && cmdName(w[i - 2] ?? '') === 'herdr';
+function nameTakers(seg, canSkip = false) {
   const w = seg.match(WORD) ?? [];
   for (let i = 0; i < w.length; i++) {
     const name = cmdName(w[i]);
+    if (herdrReads(w, i, canSkip)) continue;
     if (TAKER_ARG[name]) {
       for (let j = i + 1; j < w.length && j <= i + 64 && !/^\d*[<>]/.test(w[j]); j++) { // a 64-word window: linear
         if (w[j] === '-a') { if (w[j + 1] && takenName(w[++j])) return true; continue; }
@@ -3518,6 +3542,10 @@ const PIPELINE_END = /$|;|&&|\|\||\r?\n(?!(?:\s|#[^\n]*(?![^\n]))*\|)/y;
 const OPEN_PIPE = /[ \t]*(?![^\r\n#])/y; // a | with its next command not on its line
 // only a command that may hold such text is read for it
 const MAY_HOLD_TEXT = /\bgh[ \t]+(?:pr|issue)[ \t]|\bcat[ \t]*<</; // cat > file <<W is already read by stripMessages
+// #6375: the typed command with its first line's text heredoc taken out (isTextDoc: gh stdin or a .md/.txt note, a quoted delimiter), for
+// the readers that take a backtick in it for a substitution. Not when the command names a seat variable (judged whole, as for
+// MESSAGE_DOC), and not over MESSAGE_DOC_MAX
+const withoutTextDoc = (command) => command.length <= MESSAGE_DOC_MAX && isTextDoc(/^\s*([^\n]*)/.exec(command)[1]) && !SEAT_VARS.test(command) ? withoutCallText(command) : command;
 // the command with the first call's text taken out; as typed when that call holds none, or is not plain
 function withoutCallText(command) {
   const opening = /^\s*([^\n]*)/.exec(command)[1];
@@ -3789,8 +3817,9 @@ function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   if (envCleared(raw)) return SEAT_VARS_CHANGE;
   const takers = takerText === command ? raw : stripMessages(takerText);
   // #4952: and cut quote-aware too, as a quoted ; | & in an earlier value (x="a;b" read "$n") cuts the plain split inside its string
+  const herdrSkip = !NO_HERDR_BUILTIN.test(takers.replace(/["'\\]/g, '')); // #6375
   for (const seg of [...(takers.match(SEGMENTS) ?? []), ...(TAKER_WORD.test(takers) ? quotedSegments(takers) : [])]) {
-    if (TAKER_WORD.test(seg) && nameTakers(seg)) return SEAT_VARS_CHANGE;
+    if (TAKER_WORD.test(seg) && nameTakers(seg, herdrSkip)) return SEAT_VARS_CHANGE;
   }
   // the Env: drive and .NET take the name as text: judged unblanked (Remove-Item ("Env:" + $n), Env:CB_*)
   for (const seg of raw.match(SEGMENTS) ?? []) {
@@ -5837,7 +5866,9 @@ function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0
   const outside = cut(command), joined = joinLines(command);
   const own = seatVarChangeOne(command, outside, typed, ps) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed, ps));
   if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
-  const scanned = typed && command.length <= MESSAGE_DOC_MAX && MESSAGE_DOC.test(outside) && !SEAT_VARS.test(command) ? seatText(outside) : outside;
+  // #6375: also a command whose first line is a text heredoc (gh pr comment ... --body-file - <<'EOF', cat > note.md <<'EOF': isTextDoc),
+  // whose body is text for stdin or a file: a backtick in it is no substitution (the delimiter is quoted)
+  const scanned = typed && command.length <= MESSAGE_DOC_MAX && (MESSAGE_DOC.test(outside) || isTextDoc(/^\s*([^\n]*)/.exec(outside)[1])) && !SEAT_VARS.test(command) ? seatText(outside) : outside;
   // a body left unread at the depth limit is refused, not passed
   if (depth >= SUBSTITUTION_DEPTH) return substitutionBodies(scanned, ps).length > 0 ? SEAT_VARS_CHANGE : null;
   for (const body of substitutionBodies(scanned, ps)) {
@@ -6653,7 +6684,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
-  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(spared, hostList, role, deployHost);
+  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(withoutTextDoc(spared), hostList, role, deployHost);
   if (seatVars) return seatVars;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
