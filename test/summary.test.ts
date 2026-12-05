@@ -190,3 +190,16 @@ test('the words for a run where nothing ran (#6697)', () => {
   assert.equal(summary.nothingRan({ ran: 2, skipped: 3, none: false }), null);
   assert.equal(summary.nothingRan({ ran: null, skipped: 0, none: false }), null, 'no counts: not a test run');
 });
+// #6697 (lead): a workspace run (pnpm -r) where one package ran tests and another found no test file is a pass
+test('one package with counts and another with no test file is not "nothing ran" (#6697)', () => {
+  const plain = ' RUN  v3.2.4 packages/a\n ✓ a.test.ts (5 tests)\n Test Files  1 passed (1)\n      Tests  5 passed (5)\n\n RUN  v3.2.4 packages/b\nNo test files found, exiting with code 0';
+  assert.equal(summary.nothingRan(summarize(plain)), null);
+  assert.equal(summarize(plain).text, '5 passed, 0 failed, 0 skipped.');
+  const noneFirst = 'No test files found, exiting with code 0\n Test Files  1 passed (1)\n      Tests  5 passed (5)';
+  assert.equal(summary.nothingRan(summarize(noneFirst)), null);
+  // pnpm -r prefixes each line with the package and script: no count line is read, and neither is the no-files line
+  const prefixed = 'packages/a test:       Tests  5 passed (5)\npackages/b test: No test files found, exiting with code 0\npackages/b test: Done';
+  assert.equal(summary.nothingRan(summarize(prefixed)), null);
+  const node = 'ℹ tests 5\nℹ pass 5\nℹ fail 0\nNo test files found, exiting with code 0';
+  assert.equal(summary.nothingRan(summarize(node)), null);
+});
