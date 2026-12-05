@@ -1,5 +1,6 @@
-// #6701: a role whose every seat runs on one quota pool stops squad-wide when that quota runs out (5 Dec: all 12 iHop
-// reviewers on agy stopped at once). cb squad show, set and up print a warning with a suggested mix; nothing refuses.
+// #6701: a role whose every seat runs on one quota pool, with no fallback on another, stops squad-wide when that quota
+// runs out (5 Dec: all 12 iHop reviewers on agy stopped at once). cb squad show, set and up print a warning with a
+// suggested mix; nothing refuses.
 // Pure, so it is tested without a board.
 import { seatSpec, wantList, type Squad } from './squad-up.ts';
 
@@ -15,9 +16,8 @@ export function quotaPool(p: Pick): string {
   const model = String(p.model ?? ''), slash = model.indexOf('/'); // a role with no model yet: its agent alone
   return PROVIDER_AGENTS.has(p.agent) && slash > 0 ? `provider ${model.slice(0, slash)}` : p.agent;
 }
-const named = (p: Pick) => (p.agent === 'claude' ? p.model : `${p.agent}/${p.model}`);
-
-/** One line per role with two or more seats that all spend one quota pool, reviewer first; [] when every such role mixes. */
+/** One line per role with two or more seats that all spend one quota pool and none of which has a fallback on another
+ *  pool, reviewer first; [] when every such role mixes or has a way out. */
 export function mixWarnings(squad: Squad): string[] {
   let seats: { w: ReturnType<typeof wantList>[number]; spec: ReturnType<typeof seatSpec> }[];
   // a squad this cannot read (no machines, a role without its fields: never one cb.squad_set saved) gets no warning,
@@ -30,19 +30,10 @@ export function mixWarnings(squad: Squad): string[] {
     const pools = new Set(mine.map((s) => quotaPool(s.spec)));
     if (pools.size > 1) continue;
     const pool = [...pools][0]!;
-    // each seat's first fallback on another pool; the most common one is the suggestion
-    const alt = mine.map((s) => ({ key: s.w.seatKey, pick: s.spec.fallback?.find((f) => quotaPool(f) !== pool) }));
-    const tally = new Map<string, number>();
-    for (const a of alt) if (a.pick) tally.set(named(a.pick), (tally.get(named(a.pick)) ?? 0) + 1);
-    const best = [...tally.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
-    const head = `⚠ ${role}: all ${mine.length} seats run on ${pool}, so one ${pool} quota stops every ${role} at once.`;
-    if (!best) {
-      out.push(`${head} Mix: put about half of them on another agent or provider (a seat override: roles.${role}.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.`);
-      continue;
-    }
-    const can = alt.filter((a) => a.pick && named(a.pick) === best).map((a) => a.key);
-    const move = can.slice(-Math.max(1, Math.floor(mine.length / 2)));
-    out.push(`${head} Mix: move ${move.length} of them (seat${move.length > 1 ? 's' : ''} ${move.join(', ')}) to ${best}, the first other-provider pick in their fallback (a seat override: roles.${role}.seats.<seat> agent and model, or Project settings).`);
+    // a seat with a fallback on another pool is a way out: the supervisor moves it there when the quota stops it (#4787,
+    // PR 458), so the role is not stopped squad-wide. Only a role with no way out at all is warned about.
+    if (mine.some((s) => s.spec.fallback?.some((f) => quotaPool(f) !== pool))) continue;
+    out.push(`⚠ ${role}: all ${mine.length} seats run on ${pool}, so one ${pool} quota stops every ${role} at once. Mix: put about half of them on another agent or provider (a seat override: roles.${role}.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.`);
   }
   return out;
 }
