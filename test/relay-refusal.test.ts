@@ -117,7 +117,7 @@ test('a relay that refuses its agent tells the bound seat\'s project lead once a
     // an unknown agent name never reaches the board text
     assert.equal(relay(junk, "it's;rm -rf ~").status, 1);
     await outcome(junk);
-    assert.equal((await messages(sql)).at(-1).summary, text('W6@testbox', '--agent names no agent kind the board knows (claude, codex, opencode, opencode2, agy, pi); run cb relay --agent <kind>'));
+    assert.equal((await messages(sql)).at(-1).summary, text('W6@testbox', '--agent names no agent kind the board knows (claude, codex, opencode, opencode2, agy, pi, cursor); run cb relay --agent <kind>'));
 
     // M2: two refusals at the same moment tell once
     const both = [0, 1].map(() => new Promise((res) => spawn('node', ['cli/relay.ts', '--pane', race, '--agent', 'codex'], { stdio: 'ignore', env: envFor(race) }).on('exit', res)));
@@ -135,7 +135,7 @@ test('a relay that refuses its agent tells the bound seat\'s project lead once a
 });
 
 // #6212: the words name which input gave the unknown name, and a refused start while a relay already serves the pane stays quiet
-const KINDS = 'claude, codex, opencode, opencode2, agy, pi';
+const KINDS = 'claude, codex, opencode, opencode2, agy, pi, cursor';
 
 test('refusalWords (#6212): an unknown name says whether --agent or the env gave it, the kinds, the fix, and that an @ is a seat name; the name is never echoed', () => {
   assert.equal(refusalWords('BLEAD@dev-vps', { source: 'CB_AGENT' }),

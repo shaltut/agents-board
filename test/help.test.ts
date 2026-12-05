@@ -394,7 +394,7 @@ test('cb help and cb help json say which results exit 1 or 3 on stdout', () => {
 
 test('cb help relay covers every agent, how its relay starts, and the held routine notices', () => {
   const page = help('relay')!;
-  for (const w of ['Claude Code', 'codex', 'opencode', 'agy', 'pi', '--agent', 'prestart', 'CB_MCP_GATE_OK', '10 minutes'])
+  for (const w of ['Claude Code', 'codex', 'opencode', 'agy', 'pi', 'cursor', 'grok', '--agent', 'prestart', 'CB_MCP_GATE_OK', '10 minutes'])
     assert.ok(page.includes(w), w);
 });
 
@@ -537,9 +537,9 @@ test('#660 batch 2: memory help explains terse retirement notices and the on-dem
   assert.match(page, /replacement id when one exists/);
 });
 
-test('#660: the relay introduction names all six installed agent adapters', () => {
+test('#660: the relay introduction names all seven installed agent adapters', () => {
   const intro = cb(['help', 'relay']).out.split('It listens to the board')[0];
-  for (const agent of ['Claude Code', 'codex', 'opencode', 'opencode2', 'agy', 'pi'])
+  for (const agent of ['Claude Code', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor'])
     assert.match(intro, new RegExp(`\\b${agent}\\b`), `relay introduction omits ${agent}`);
 });
 

@@ -293,7 +293,7 @@ alter table cb.sessions add column if not exists broadcast_seen bigint not null 
 alter table cb.sessions add column if not exists role text;
 -- the agent CLI the session runs (#4002); every session before it was claude
 alter table cb.sessions add column if not exists agent text not null default 'claude';
-select cb._ensure_check('cb.sessions', 'sessions_agent_check', $c$agent in ('claude','codex','opencode','opencode2','agy','pi')$c$);
+select cb._ensure_check('cb.sessions', 'sessions_agent_check', $c$agent in ('claude','codex','opencode','opencode2','agy','pi','cursor')$c$);
 -- the agent session in this pane (#4379), as its relay last saw it (Claude: the session id its SessionStart hook wrote
 -- with the endpoint). Another id in the same pane is another session: cb.inbox resets the row. Null (a row from before
 -- it, or one a cb iam just bound) takes the next id as it is
@@ -1889,7 +1889,7 @@ $$;
 -- not a model. cb.iam stores no model for it (the CLI says so); the digest and the squad drift read do not judge a row
 -- that already holds one.
 create function cb._agent_word(m text) returns boolean language sql immutable as $$
-  select lower(btrim(m, E' \t\r\n')) in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi')
+  select lower(btrim(m, E' \t\r\n')) in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor')
 $$;
 
 -- Bind a session (machine + herdr pane) to an actor. Machine names compare case-insensitively.
@@ -1904,8 +1904,8 @@ declare p text := cb.read_project(project);  -- unknown project raises; null kee
 begin
   -- #6247: an agent name is no model: stored as none (a refusal could leave a hand-started seat unbound at its next launch)
   if cb._agent_word(mo) then mo := null; end if;
-  if ag is not null and ag not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
-    raise exception 'agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', ag;
+  if ag is not null and ag not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor') then
+    raise exception 'agent must be one of claude, codex, opencode, opencode2, agy, pi, cursor (got %)', ag;
   end if;
   -- the repo is one of the project's (a one-repo project: main)
   if rp is not null then
@@ -5044,13 +5044,13 @@ $$;
 -- out: cb._agents_main is made further down, and a sql function is checked when it is made.
 create function cb._for_agents(labels text[]) returns text[] language sql immutable as $$
   select coalesce(array(select distinct substr(lower(l), 5) from unnest(labels) l
-                         where lower(l) like 'for:%' and substr(lower(l), 5) = any(array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']) order by 1), '{}')
+                         where lower(l) like 'for:%' and substr(lower(l), 5) = any(array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor']) order by 1), '{}')
 $$;
 
 -- #4593 review 100 F3: the seat a kept card waits for, in plain words: "a Codex seat", "an agy or Codex seat".
 create function cb._agents_words(ag text[]) returns text language sql immutable as $$
   select case when left(w, 1) in ('a', 'e', 'i', 'o', 'u') then 'an ' else 'a ' end || w || ' seat'
-    from (select string_agg(case x when 'claude' then 'Claude' when 'codex' then 'Codex' when 'opencode' then 'OpenCode' when 'opencode2' then 'OpenCode 2' when 'pi' then 'Pi' else x end, ' or ' order by n) w
+    from (select string_agg(case x when 'claude' then 'Claude' when 'codex' then 'Codex' when 'opencode' then 'OpenCode' when 'opencode2' then 'OpenCode 2' when 'pi' then 'Pi' when 'cursor' then 'Cursor' else x end, ' or ' order by n) w
             from unnest(ag) with ordinality u(x, n)) z
 $$;
 
@@ -6023,21 +6023,27 @@ begin
       if model is null or model !~ '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$' then
         raise exception '% model for pi must be provider/model, like anthropic/claude-sonnet-4-5', label;
       end if;
+    when 'cursor' then
+      -- #6639: the Grok build of the Cursor CLI takes its own and other vendors' ids (grok models): grok-4.7, claude-opus-5-5
+      if model is null or model !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' or lower(model) in ('opus', 'sonnet', 'haiku', 'fable') then
+        raise exception '% model for cursor must be a Grok model id like grok-4.7 (grok models lists them): letters, digits, . _ -, at most 64 characters, not opus, sonnet, haiku or fable', label;
+      end if;
     else
-      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', label, to_jsonb(agent);
+      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi, cursor (got %)', label, to_jsonb(agent);
   end case;
 end $$;
 
 -- The agents a seat may run as its main agent (#4332): the save gate's one list (_check_seat), read by the settings page
 -- (cb.squad_options). The launch gate is INSTALLED in cli/agents/index.ts; test/settings.test.ts fails when the two differ.
--- All six in every project (#4585 Q3024, #4817, #4964 Q3272).
-create function cb._agents_main() returns text[] language sql immutable as $$ select array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']::text[] $$;
+-- All seven in every project (#4585 Q3024, #4817, #4964 Q3272, #6639).
+create function cb._agents_main() returns text[] language sql immutable as $$ select array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor']::text[] $$;
 
 -- #4763: the effort levels each agent takes when a seat starts (cli/agents/effort.ts is the same list); none: no effort.
 create function cb._efforts() returns jsonb language sql immutable as $$
   select '{"claude": ["low", "medium", "high", "xhigh", "max"], "codex": ["low", "medium", "high", "xhigh", "max", "ultra"],
            "opencode": [], "opencode2": [], "agy": ["low", "medium", "high", "xhigh", "max"],
-           "pi": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]}'::jsonb
+           "pi": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+           "cursor": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]}'::jsonb
 $$;
 
 -- One effort of a role, seat or backup, for the agent it runs. effort is the value as given: a JSON null is refused too.
@@ -6060,8 +6066,8 @@ create function cb._check_seat(spec jsonb, ag text, mo text, label text) returns
 declare a text := ag; m text := mo; fb jsonb := '[]'; cnt int; x record; k text; pair text; pairs text[] := '{}';
 begin
   if spec ? 'agent' then
-    if jsonb_typeof(spec->'agent') is distinct from 'string' or spec->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
-      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', label, spec->'agent';
+    if jsonb_typeof(spec->'agent') is distinct from 'string' or spec->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor') then
+      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi, cursor (got %)', label, spec->'agent';
     end if;
     a := spec->>'agent';
     -- only an agent cb can start: a seat saved for another would be refused by squad up and retried by the supervisor
@@ -6088,8 +6094,8 @@ begin
       if exists (select 1 from jsonb_object_keys(x.v) j where j not in ('agent', 'model', 'effort')) then
         raise exception '% has an unknown key: only agent, model and effort', k;
       end if;
-      if jsonb_typeof(x.v->'agent') is distinct from 'string' or x.v->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
-        raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', k, coalesce(x.v->'agent', 'null');
+      if jsonb_typeof(x.v->'agent') is distinct from 'string' or x.v->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor') then
+        raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi, cursor (got %)', k, coalesce(x.v->'agent', 'null');
       end if;
       perform cb._check_model(x.v->>'agent', case when jsonb_typeof(x.v->'model') = 'string' then x.v->>'model' end, k);
       if x.v ? 'effort' then perform cb._check_effort(x.v->>'agent', x.v->'effort', k); end if;
@@ -6462,7 +6468,7 @@ create function cb.squad_options() returns jsonb language sql stable as $$
     'roles', to_jsonb(array['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator']),
     'repo_bound_roles', to_jsonb(array['builder', 'reviewer']),
     'agents', (select jsonb_agg(jsonb_build_object('agent', g, 'main', g = any(cb._agents_main())) order by n)
-                 from unnest(array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']) with ordinality u(g, n)),
+                 from unnest(array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor']) with ordinality u(g, n)),
     'claude_models', to_jsonb(array['opus', 'sonnet', 'haiku', 'fable']),
     'efforts', cb._efforts(),
     'machine_models', coalesce((select jsonb_object_agg(z.machine, z.agents) from
@@ -6477,7 +6483,8 @@ create function cb.squad_options() returns jsonb language sql stable as $$
                                    'opencode_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$',
                                    'opencode2_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$',
                                    'agy_model', '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$',
-                                   'pi_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$'),
+                                   'pi_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$',
+                                   'cursor_model', '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'),
     'models_used', cb._models_used(),
     'machines_used', coalesce((select jsonb_agg(distinct jsonb_build_object('key', m.key) || m.value)
                                  from sq cross join lateral jsonb_each(case when jsonb_typeof(sq.squad->'machines') = 'object' then sq.squad->'machines' else '{}' end) m), '[]'))

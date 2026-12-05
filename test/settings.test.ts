@@ -49,7 +49,7 @@ test('the save gate and the launch gate name the same main agents: cb._agents_ma
   assert.equal(s.roles.reviewer.agent, 'opencode2');
   // the page offers each as a main agent
   const [{ o }] = await sql`select cb.squad_options() as o`;
-  assert.deepEqual(o.agents.filter((x: any) => x.main).map((x: any) => x.agent), ['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']);
+  assert.deepEqual(o.agents.filter((x: any) => x.main).map((x: any) => x.agent), ['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor']);
 });
 
 test('squad_set: each real change raises the version once, a no-op writes nothing, a stale base is refused in plain words', async () => {

@@ -203,6 +203,7 @@ the seat prestart, so until this runs those seats do not start.
 node kit/guard/install.mjs --agents codex,opencode                         # per machine
 node kit/guard/install.mjs --agents agy --seat <seat folder> [--seat ...]   # per agy seat folder
 node kit/guard/install.mjs --check --agents codex,agy,opencode --seat <seat folder>
+node kit/guard/install.mjs --agents cursor && node kit/guard/install.mjs --check --agents cursor   # Grok seats
 ```
 
 Each agent's shim is copied into the installed guard folder beside `core.mjs` and probed there (ls passes;
@@ -281,6 +282,30 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   harmless: a shell search for the words `.pi/agent`, and a recursive shell search of a repo's `.pi/`. Live Pi seats
   have run on Pi `1.7.0` since 30 Nov 2026 (e.g. `claude-board` builders B5, B6 and B8 on `anthropic/claude-sonnet-5-5`);
   see [Pi seats in use](#pi-seats-in-use-4964) for squad config, keys, launch flags, moving a busy seat, and quirks.
+- **Cursor, Grok build** (`--agents cursor`, #6639): the Cursor CLI's `grok` 2.0.13 build (the same program is
+  installed as `grok`, `agent` and sometimes `cursor-agent`; seats run `grok`, herdr `--kind grok`). The installer
+  writes a file of its own, `$GROK_HOME/hooks/cb-guard.json` (else `~/.grok/hooks/cb-guard.json`): one `PreToolUse`
+  entry, matcher `.*`, `command` the absolute node and `args` the installed `shim-cursor.mjs` (Grok then starts it with
+  no shell), `timeout` 30 and `failClosed: true`. **Grok's hooks fail open by default** (a crash, a timeout or bad
+  output lets the call run, and the default timeout is 5 s), so the seat prestart refuses a hook without `failClosed`
+  or with a timeout under 15 s. `--check --agents cursor` reads the file back and runs the probes through the hook's own
+  command and arguments. Grok runs user hooks only in a folder it trusts: `cb squad trust` writes the seat folder into
+  `~/.grok/trusted_folders.toml` (create the file empty first if Grok never wrote it), and the prestart refuses an
+  untrusted folder. It also refuses the hook named in `~/.grok/disabled-hooks`, an `allow_managed_hooks_only` in
+  `~/.grok` or `/etc/grok` `requirements.toml` / `managed_config.toml`, a `.grok` folder in the seat's repo (a project's
+  hooks and plugins load in a trusted folder and may rewrite a call after the guard judged it), and any other `grok`
+  version. A seat starts with `--always-approve --no-subagents --no-plan --no-memory`, `GROK_DISABLE_AUTOUPDATER=1`, and
+  Grok's reading of Claude's and Cursor's hook and MCP files off (`GROK_CLAUDE_HOOKS_ENABLED=0` and the three like it).
+  The shim takes Grok's input in both spellings (`toolName`/`tool_name`, `toolInput`/`tool_input`), refuses a cut input
+  (`toolInputTruncated`), and in a seat refuses any tool it does not judge, MCP tools and subagents included. No seat
+  writes into any `.grok` folder, `$GROK_HOME`, `.cursor/hooks.json` or `.cursor/mcp.json`, or reads Grok's
+  `auth.json` (shell fence, and `kit/permissions` for Claude's own tools). MCP: Grok has no per-run off for servers in
+  `~/.grok/config.toml` or a plugin, so a seat starts only with `CB_MCP_GATE_OK` naming `cursor`, once `grok mcp list`
+  from the seat folder lists none. Not yet seen on a running seat: herdr's status for a Grok pane, delivery of a long
+  message, and Grok's usage-limit wording (no automatic backup switch for it yet).
+  **A hand-run Grok on a machine with the Claude guard**: Grok also reads `~/.claude/settings.json` hooks, and the
+  Claude shim reads Grok's shell tool as unknown; seats turn that off, a person's own Grok can set
+  `GROK_CLAUDE_HOOKS_ENABLED=0` too.
 
 **These hooks are machine-wide** (agy's excepted: it is per seat folder), so they also run in the owner's own Codex and
 OpenCode. There, with neither `CB_ROLE` nor `CB_AGENT` set, Codex and OpenCode get exactly what Claude gets outside a

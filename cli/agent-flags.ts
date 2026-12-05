@@ -19,7 +19,10 @@ const SAMPLE: Record<AgentKind, { model: string; effort?: string; env?: Record<s
   opencode2: { model: 'anthropic/claude-opus-5-5', env: { CB_OPENCODE_PORT: '4999' } },
   agy: { model: 'gemini-3-pro', effort: 'high' },
   pi: { model: 'anthropic/claude-sonnet-4-5', effort: 'high' },
+  cursor: { model: 'grok-4.7', effort: 'high' },
 };
+/** #6639: an agent whose program is not named after its kind (the Cursor CLI's Grok build runs as grok). */
+export const CLI_NAME: Partial<Record<AgentKind, string>> = { cursor: 'grok' };
 const ROLES = ['builder', 'reviewer'];
 const FLAG = /^-{1,2}[A-Za-z]/;
 export const BOARD = resolve(import.meta.dirname, '..');
@@ -154,7 +157,7 @@ export function runCli(file: string, args: (string | string[])[], timeoutMs: num
 export function makeProbe(o: { timeoutMs?: number; env?: NodeJS.ProcessEnv; spawn?: SpawnSyncFn } = {}): AgentProbe {
   const timeoutMs = o.timeoutMs ?? 15_000, base = o.env ?? process.env, spawn = o.spawn ?? (spawnSync as unknown as SpawnSyncFn);
   return (kind) => {
-    const path = findOnPath(kind, base);
+    const path = findOnPath(CLI_NAME[kind] ?? kind, base);
     if (!path) return { path: null };
     const updateOff = Object.fromEntries(Object.entries(launchFlags(kind, BOARD, BOARD).env).filter(([k]) => /AUTO_?UPDATE|PI_OFFLINE/i.test(k)));
     const env = { ...base, ...updateOff };

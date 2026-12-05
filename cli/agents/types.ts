@@ -1,8 +1,8 @@
-// The contract every agent CLI (Claude, Codex, OpenCode, Antigravity, Pi) meets. Pure types: no runtime code.
+// The contract every agent CLI (Claude, Codex, OpenCode, Antigravity, Pi, Cursor's Grok build) meets. Pure types: no runtime code.
 import type { Runner } from '../squad-up.ts';
 
 export type { Runner };
-export type AgentKind = 'claude' | 'codex' | 'opencode' | 'opencode2' | 'agy' | 'pi';
+export type AgentKind = 'claude' | 'codex' | 'opencode' | 'opencode2' | 'agy' | 'pi' | 'cursor';
 export type AgentState = 'idle' | 'working' | 'blocked' | 'done' | 'refused' | 'unknown';
 export type SeatHandle = { machine: string; pane: string; actor?: string; herdr?: string | null; herdrName?: string; agent: AgentKind };
 /** Input was submitted, but activity was not confirmed. The relay records a fault and acknowledges it without retrying. */
