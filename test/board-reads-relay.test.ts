@@ -36,7 +36,7 @@ test('inbox_ping returns what inbox returns and sends the pane\'s ping, built on
 // would let any key write for any seat, so it must not be served
 test('every function of this slice that writes and that a key may call names a machine or an actor', async () => {
   const sql = await board();
-  const mine = ['ask_delivered', 'broadcast_seen', 'inbox_ping', 'job_add', 'job_cancel', 'job_get', 'job_hold', 'job_log_url',
+  const mine = ['ask_delivered', 'broadcast_seen', 'inbox_ping', 'job_add', 'job_cancel', 'job_cancel_many', 'job_get', 'job_hold', 'job_log_url',
     'job_move', 'job_retry', 'jobs_ended', 'jobs_list', 'refusal_targets', 'relay_hold', 'resume_for_pane', 'schema_check',
     'seat_code', 'seat_model', 'stage_words_for', 'usage_report', 'usage_summary', 'work_still_open'];
   const writes = await sql`select p.proname, coalesce(p.proargnames, '{}') as args from pg_proc p
