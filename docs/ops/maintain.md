@@ -835,9 +835,12 @@ Set up, once, on the PC:
      claims no DB job (plain jobs go on), so another runner takes them; `cb jobs` names it on the runner line ("no DB
      job starts there: 9.6 GB of memory free, it keeps 16 GB free") and the Runners page on its waiting DB jobs. Absent:
      16384 (16 GB), or a quarter of the machine's memory when that is less; 0 turns the check off; a runner with no DB
-     recipe never checks. Memory is read again in each DB job's stack turn, as jobs claimed together all saw the same
-     number: under the minimum there, the job goes back to the queue for another runner (its lane is not set aside).
-     That counts as one of the job's 3 hand-backs, after which it ends as an error. Free memory is the OS's own measure:
+     recipe never checks. While the check is on, a claim round takes one DB job at most, and memory is read again in each
+     DB job's stack turn, as jobs claimed together all saw the same number: under the minimum there, the job goes back to
+     the queue for another runner (its lane is not set aside). Such a hand-back is not one of the job's 3 hand-backs, so
+     low memory never ends a job as an error. Once DB jobs are held, they start again only 1 GB over the minimum, so memory
+     sitting at it does not start and hand back a job every round. A DB job that has waited 30 minutes while its runner
+     held DB jobs that long, with no other live runner for it, tells its requester once. Free memory is the OS's own measure:
      MemAvailable on Linux, the total less Activity Monitor's used memory on macOS (`vm_stat`), the available physical
      memory on Windows. Containers' memory is already counted there (on Windows and macOS, Docker Desktop's VM holds it),
      but a Docker Desktop VM's own memory limit is a separate ceiling the runner does not read. Add the key only once the

@@ -51,9 +51,18 @@ export function freeMemoryMb(src: MemSources = real): number {
 /** 16384 → "16", 9830 → "9.6": GB with one decimal, none when whole. */
 export const gb = (mb: number) => (mb / 1024).toFixed(1).replace(/\.0$/, '');
 
-/** Why no DB job starts now, or null: free memory is at or above the minimum, or the minimum is 0 (off). */
-export function memoryHeld(freeMb: number, minMb: number): string | null {
-  return minMb > 0 && freeMb < minMb ? `free memory ${gb(freeMb)} GB is under the ${gb(minMb)} GB this runner keeps free (runner.json minFreeMb)` : null;
+/** The free memory a DB job needs now: the minimum, or 1 GB more once DB jobs are held (held), so memory sitting at the minimum
+ *  does not start a job and hand it back every round (rv455). 0: no check. */
+export const RESUME_MARGIN_MB = 1024;
+export const needMb = (minMb: number, held = false) => (minMb > 0 && held ? minMb + RESUME_MARGIN_MB : minMb);
+
+/** Why no DB job starts now, or null: free memory is at or above what is needed (needMb), or the minimum is 0 (off). */
+export function memoryHeld(freeMb: number, minMb: number, held = false): string | null {
+  const need = needMb(minMb, held);
+  if (minMb <= 0 || freeMb >= need) return null;
+  return freeMb >= minMb
+    ? `free memory ${gb(freeMb)} GB is under the ${gb(need)} GB this runner waits for before it starts DB jobs again (runner.json minFreeMb, plus 1 GB once it held them)`
+    : `free memory ${gb(freeMb)} GB is under the ${gb(minMb)} GB this runner keeps free (runner.json minFreeMb)`;
 }
 
 /** The minimum: runner.json's minFreeMb, else 16 GB, or a quarter of the machine's memory when that is less (a 32 GB Mac

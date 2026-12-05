@@ -788,12 +788,13 @@ export function staleBase(base: string, onBase: string[], onHead: string[], tips
   return tip === undefined ? null : { branch: cands[0]!, tip };
 }
 
-/** #6368: hands a job whose lane's port is taken back to the queue (#6673: or one that met too little free memory). True when the board queued it again; false when the caller
+/** #6368: hands a job whose lane's port is taken back to the queue (#6673: or one that met too little free memory, which is not counted). True when the board queued it again; false when the caller
  *  ends it as an error (the 4th hand-back, a job that ended meanwhile, a refusal, a board from before job_requeue). */
 export async function handBack(board: Board, runner: string, id: number, r: Result, say: (m: string) => void): Promise<boolean> {
   const lane = r.requeue?.lane;
   try {
-    const answer = await board('job_requeue', { id, runner, reason: r.summary });
+    // #6673: a memory hand-back is not counted toward the cap (rv455); a port hand-back sends the 3 arguments an older board takes
+    const answer = await board('job_requeue', { id, runner, reason: r.summary, ...(r.requeue?.memory ? { counted: false } : {}) });
     if (answer === 'queued') { say(`job #${id}: ${r.summary}; back in the queue, ${r.requeue?.memory ? 'for a runner with free memory' : `DB lane ${lane} set aside for a while`}`); return true; }
     if (answer === 'cap') say(`job #${id}: handed back 3 times already (cap): ending it as an error`);
     else say(`job #${id}: not handed back (it is no longer this runner's running job)`);

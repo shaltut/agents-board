@@ -3,7 +3,8 @@
 // each OS, the runner's note, the default and the config key. Pure: no database, Docker or spawn.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { freeMemoryMb, gb, linuxAvailableMb, macAvailableMb, memoryHeld, minFreeMbFor } from '../cli/free-memory.ts';
+import { freeMemoryMb, gb, linuxAvailableMb, macAvailableMb, memoryHeld, minFreeMbFor, needMb } from '../cli/free-memory.ts';
+import { fillSlots } from '../cli/runner-claim.ts';
 import { loadConfig } from '../cli/recipes.ts';
 import { help } from '../cli/help.ts';
 
@@ -77,4 +78,34 @@ test('runner.json minFreeMb: optional, a whole number of MB 0-1048576', () => {
 
 test('cb jobs help says a runner line names a memory hold', () => {
   assert.match(help('jobs')!, /why it starts no DB job when its free memory is under its minimum/);
+});
+// #6673 review (rv455): with no margin, memory sitting at the minimum started a job and handed it back every round
+test('once DB jobs are held, they start again only 1 GB over the minimum', () => {
+  assert.equal(memoryHeld(16500, 16384), null);
+  assert.equal(memoryHeld(16500, 16384, true), 'free memory 16.1 GB is under the 17 GB this runner waits for before it starts DB jobs again (runner.json minFreeMb, plus 1 GB once it held them)');
+  assert.equal(memoryHeld(9830, 16384, true), 'free memory 9.6 GB is under the 16 GB this runner keeps free (runner.json minFreeMb)');
+  assert.equal(memoryHeld(17408, 16384, true), null);
+  assert.deepEqual([needMb(16384, false), needMb(16384, true), needMb(0, true)], [16384, 17408, 0]);
+});
+
+// #6673 review (rv455): with N free lanes one round took N DB jobs on one memory reading, and their stacks then pushed memory under
+// the minimum. While the memory check is on, a round takes one DB job; the next round reads memory again
+test('a claim round takes at most one DB job while the memory check is on; plain jobs still fill the slots', async () => {
+  const run = async (o: { onePerRound: boolean; dbOk?: boolean; round?: { db: boolean } }) => {
+    const queue = [{ id: 1, db: true }, { id: 2, db: true }, { id: 3, db: true }, { id: 4, db: false }];
+    const asked: boolean[] = [], started: [number, number, number | undefined][] = [];
+    const slots = new Set<number>(), lanes = new Set<number>();
+    await fillSlots({
+      freeSlot: () => [1, 2, 3].find((s) => !slots.has(s)),
+      freeLane: () => [1, 2, 3].find((l) => !lanes.has(l)),
+      dbOk: o.dbOk ?? true, onePerRound: o.onePerRound, stopping: () => false,
+      claim: async (allowDb) => { asked.push(allowDb); const i = queue.findIndex((j) => allowDb || !j.db); return i < 0 ? null : queue.splice(i, 1)[0]; },
+      start: (slot, j, lane) => { slots.add(slot); if (lane !== undefined) lanes.add(lane); started.push([slot, j.id, lane]); },
+    }, o.round ?? { db: false });
+    return { asked, started };
+  };
+  assert.deepEqual(await run({ onePerRound: true }), { asked: [true, false, false], started: [[1, 1, 1], [2, 4, undefined]] });
+  assert.deepEqual(await run({ onePerRound: false }), { asked: [true, true, true], started: [[1, 1, 1], [2, 2, 2], [3, 3, 3]] }, 'check off: as before');
+  assert.deepEqual((await run({ onePerRound: true, dbOk: false })).asked, [false, false]);
+  assert.deepEqual((await run({ onePerRound: true, round: { db: true } })).asked, [false, false], 'the round already took one');
 });

@@ -349,3 +349,29 @@ test('a runner short of free memory: its DB jobs wait for memory, plain jobs do 
   await assert.rejects(runner`select cb.runner_memory('pc', -1, 2)`, /free_mb and min_mb are whole MB, 0 or more/);
   await assert.rejects(runner`select cb.runner_memory('pc', 1, null)`, /free_mb and min_mb are whole MB, 0 or more/);
 });
+// #6673 review (rv455): a machine that stays under its minimum, and is the only live runner for a DB job, would leave it waiting with no
+// word to the session that queued it: after 30 minutes held, the requester is told once
+test('a DB job waiting 30 minutes on a runner short of memory, with no other live runner for it, tells its requester once', async () => {
+  const { sql, runner, add } = await setup();
+  const it = await add('B1@mac', 'itest');
+  await add('B1@mac', 'test', 'demo', 'b.ts');
+  const told = async () => [...await sql`select actor, summary from cb.events where kind = 'message' and data->>'to' = 'B1@mac'`];
+  await runner`select cb.runner_memory('pc', 9830, 16384)`;
+  await runner`select cb.runner_beat('pc')`;
+  assert.deepEqual(await told(), [], 'not before 30 minutes');
+  await sql`update cb.runners set db_held_since = now() - interval '31 minutes'`;
+  await sql`update cb.jobs set created_at = now() - interval '31 minutes'`;
+  await runner`select cb.runner_beat('pc')`;
+  await runner`select cb.runner_beat('pc')`;
+  const msgs = await told();
+  assert.equal(msgs.length, 1, 'once, and only for the DB job');
+  assert.equal(msgs[0].actor, 'runner');
+  assert.equal(msgs[0].summary, `job #${it.id} itest is still waiting: pc has had too little free memory to start a DB job for over 30 min (9.6 GB free, it keeps 16 GB free), and no other live runner offers it. It starts when memory frees; or cb job cancel ${it.id} and run it yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)`);
+  // memory freed: the stretch ends, and a new one starts its own 30 minutes
+  await runner`select cb.runner_memory('pc', null, null)`;
+  assert.equal((await sql`select db_held_since from cb.runners where name = 'pc'`)[0].db_held_since, null);
+  await runner`select cb.runner_memory('pc', 9000, 16384)`;
+  await runner`select cb.runner_memory('pc', 9500, 16384)`;
+  const [r] = await sql`select db_held_since > now() - interval '1 minute' as fresh from cb.runners where name = 'pc'`;
+  assert.equal(r.fresh, true, 'a new stretch; a new number within it keeps its start');
+});
