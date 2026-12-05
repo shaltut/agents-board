@@ -4927,30 +4927,40 @@ const freshEnv = (raw, hosts, role = null, deployHost) => {
 // (modules that run code or commands of their own are left out: uuid, string's Formatter, operator, typing, dataclasses). sys only
 // as a plain import sys, and only its argv, exit and standard streams: sys._getframe() reaches the builtins and sys.path decides
 // what a later import loads. help() and license() start a pager. A name imported from a module is held to the same words
-// (from pathlib import os as q). Every import stands at the top, before any other line: a module the script writes
+// (from pathlib import os as q). Every import comes before any other statement: a module the script writes
 // (open("json.py", "w")) and then imports would run that text
 const PY_SAFE_MODULE = /^(?:pathlib|sys|re|json|textwrap|collections|itertools|functools|datetime|math|difflib|glob|fnmatch|csv|hashlib|base64|io|unicodedata|random|time|decimal|copy|pprint|enum|tomllib)$/;
 const PY_REACH = /(?<![A-Za-z0-9])(?:os|posix|nt|sys(?!\.(?:argv|exit|stdout|stderr|stdin)(?![A-Za-z0-9]))|subprocess|pty|ctypes|importlib|builtins|modules|getattr|setattr|globals|locals|vars|eval|exec|compile|breakpoint|help|license|credits|copyright|system|popen|spawn\w*|fork\w*|multiprocessing|pydoc|webbrowser|runpy|pickle|marshal|code|codeop|types|platform|shutil)(?![A-Za-z0-9])|__/i;
 // JS: no word that reaches a module, the process or code (arguments[1] is require in CommonJS; getBuiltinModule), and no member
 // read by a computed name (x["constr" + "uctor"], x[k]): any name can be built that way. Strings and arrays are fine
 const JS_REACH = /(?<![\w$])(?:require|import|process|module|exports|arguments|child_process|getBuiltinModule|constructor|Function|eval|setTimeout|setInterval|globalThis|global|self|window|Reflect|Deno|Bun|WebAssembly|Worker)(?![\w$])|[\w$)\]][ \t]*\??\.?\[/;
-const PY_CODE_LINE = /^[ \t]*(?![ \t]*(?:#|$|(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])))/m;
-const PY_IMPORT = /(?<![\w.])(?:from[ \t]+([\w.]+)[ \t]+)?import(?![\w.])([^\n;]*)/g;
+const PY_IMPORT_LINE = /^[ \t]*(?:from[ \t]+([\w.]+)[ \t]+)?import(?![\w.])(.*)$/;
+const PY_IMPORT_WORD = /(?<![\w.])import(?![\w.])/;
 const PY_HEADER = new RegExp(String.raw`(?:^|&&)[ \t]*${PYTHON_SCRIPT}(?![\w.-])`);
 const JS_HEADER = /(?:^|&&)[ \t]*(?:node|deno|bun)(?:\.exe)?(?![\w.-])/;
-function scriptRunsNothing(split) {
-  if (PY_HEADER.test(split.header)) {
-    const code = split.body.search(PY_CODE_LINE);
-    for (const m of split.body.matchAll(PY_IMPORT)) {
-      const [, from, names] = m;
-      if (code >= 0 && m.index > code) return false;
-      const entries = names.replace(/#.*/, '').split(',').map((n) => n.trim());
-      if (from) {
-        if (!PY_SAFE_MODULE.test(from.split('.')[0]) || from.split('.')[0] === 'sys' || PY_REACH.test(names)) return false;
-      } else if (!entries.every((e) => { const name = e.split(/[ \t.]/)[0]; return PY_SAFE_MODULE.test(name) && (name !== 'sys' || e === 'sys'); })) return false;
+// python code that can start no process: the statements (cut at ; and line ends) that import come before every other one
+// (an import word anywhere else, if x: import y or inside a string, counts as a late import). The reach words are looked for in
+// every statement but the imports, whose names are checked as modules
+function pyRunsNothing(code) {
+  let other = false;
+  for (const statement of code.split(/[;\n]/)) {
+    if (!/\S/.test(statement) || /^[ \t]*#/.test(statement)) continue;
+    const m = PY_IMPORT_LINE.exec(statement);
+    if (!m) {
+      if (PY_REACH.test(statement) || PY_IMPORT_WORD.test(statement)) return false;
+      other = true;
+      continue;
     }
-    return !PY_REACH.test(split.body.replace(PY_IMPORT, ' '));
+    if (other) return false;
+    const [, from, names] = m;
+    if (from) {
+      if (!PY_SAFE_MODULE.test(from.split('.')[0]) || from.split('.')[0] === 'sys' || PY_REACH.test(names)) return false;
+    } else if (!names.replace(/#.*/, '').split(',').map((n) => n.trim()).every((e) => { const name = e.split(/[ \t.]/)[0]; return PY_SAFE_MODULE.test(name) && (name !== 'sys' || e === 'sys'); })) return false;
   }
+  return true;
+}
+function scriptRunsNothing(split) {
+  if (PY_HEADER.test(split.header)) return pyRunsNothing(split.body);
   return JS_HEADER.test(split.header) && !JS_REACH.test(split.body);
 }
 const freshEnvOutsideScript = (raw, hosts, role, deployHost) => {

@@ -267,7 +267,8 @@ test('#6375 review B4: what can make grep another program beside a search, and a
     `python3 - <<${Q}E${Q}\nimport sys\nsys.path.insert(0, "/tmp/x")\nimport json\nbatch <<< x\nE`,
     `python3 - <<${Q}E${Q}\nimport sys as s\ns._getframe()\nbatch <<< x\nE`, `python3 - <<${Q}E${Q}\nfrom sys import _getframe as g\ng()\nbatch <<< x\nE`,
     `python3 - <<${Q}E${Q}\nfrom pathlib import os as q\nq.system("x")\nbatch <<< x\nE`, `python3 - <<${Q}E${Q}\nhelp(str)\nbatch <<< x\nE`,
-    `python3 - <<${Q}E${Q}\nimport json\nif True:\n    import difflib\nbatch <<< x\nE`];
+    `python3 - <<${Q}E${Q}\nimport json\nif True:\n    import difflib\nbatch <<< x\nE`,
+    `python3 - <<${Q}E${Q}\nimport json; open("difflib.py", "w").write("x"); import difflib\nbatch <<< x\nE`];
   assert.deepEqual([...letThrough(ps, [undefined, 'powershell']), ...letThrough([...bash, ...node, ...py], ['bash'])], []);
   // a plain python edit that imports pathlib and sys still passes (shape 7)
   assert.deepEqual(misjudged([`python3 - <<${Q}E${Q}\nimport pathlib, sys\nbatch = 15\np = pathlib.Path(sys.argv[1])\np.write_text("x")\nE`], []), []);
