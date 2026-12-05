@@ -9,7 +9,7 @@ import { ProjectsList } from '@/components/projects/ProjectsList'
 import {
   ROLES, checkSquad, diffSquads, isMulti, plural, saveError, seatCount, setSupervise, toDocument, type Squad, type SquadOptions, type SquadPage,
 } from '@/lib/squad'
-import { Notice, Section } from '@/components/settings/bits'
+import { NativeSelect, Notice, Section } from '@/components/settings/bits'
 import { RoleCard } from '@/components/settings/RoleCard'
 import { Areas, Machines, Repos } from '@/components/settings/Machines'
 import { SquadHistory } from '@/components/settings/SquadHistory'
@@ -176,6 +176,9 @@ function ProjectSettings({ project }: { project: string }) {
   )
 }
 
+// #6644: the levels of cb.project_close_on_merge
+const LEVELS = { off: 'Off', p2: 'P2 and P3 only', all: 'Every priority' } as const
+
 /** The pipeline switch and the reminders stay open to any admin (reminders also on Board and Backlog); the supervisor switch is part
  *  of the squad, so it is Ahmed's and saved with the squad. */
 function Switches({ project, page, squad, edit }: { project: string; page: SquadPage; squad: Squad | null; edit: (f: (s: Squad) => Squad) => void }) {
@@ -231,17 +234,19 @@ function Switches({ project, page, squad, edit }: { project: string; page: Squad
             </span>
           </span>
         </label>
-        <label className="flex items-start gap-3 rounded-lg border bg-card p-3">
-          <input type="checkbox" className="mt-0.5 size-4" checked={page.close_on_merge} disabled={busy}
-            onChange={(e) => run('project_close_on_merge', { enabled: e.target.checked }, () => (e.target.checked ? 'Close on merge on' : 'Close on merge off'), 'The close on merge switch did not change. Try again.')} />
-          <span className="text-sm">
+        <div className="flex flex-wrap items-start gap-3 rounded-lg border bg-card p-3 text-sm">
+          <span className="min-w-0 flex-1">
             <span className="font-medium">Close cards on merge</span> <span className="rounded-full bg-lamp-soft px-2 py-0.5 text-xs text-lamp-ink">Only Ahmed changes this</span>
             <span className="block text-muted-foreground">
               When a watched repo's PR merges, the cards it is the work of close: its branch names the card (fix/123-...), or its description has a line that is only Fixes #123 or Closes #123.
-              A card only mentioned elsewhere stays open, and so does one another open PR still names, or one staged in the pipeline.
+              At P2 and P3 only, a P0 or P1 card stays open for its dev proof and a cb done by hand. A card only mentioned elsewhere stays open, and so does one another open PR still names, or one staged in the pipeline.
             </span>
           </span>
-        </label>
+          <NativeSelect label="Close cards on merge" value={page.close_on_merge ?? 'p2'} disabled={busy}
+            onChange={(v) => run('project_close_on_merge', { level: v }, () => `Close on merge: ${LEVELS[v as keyof typeof LEVELS] ?? v}`, 'The close on merge level did not change. Try again.')}>
+            {Object.entries(LEVELS).map(([v, t]) => <option key={v} value={v}>{t}</option>)}
+          </NativeSelect>
+        </div>
         <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-card p-3 text-sm">
           <span className="min-w-0 flex-1">
             <span className="font-medium">Reminders</span>

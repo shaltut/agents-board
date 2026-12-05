@@ -39,8 +39,8 @@ async function board(o: { cardProjects?: string[] } = {}) {
   const watch = Number((await sql`select cb.task_add(project => 'claude-board', title => 'GitHub repo events to orch', actor => 'W1@pc') as id`)[0].id);
   await sql`insert into cb.settings (key, value) values (${'github:' + R},
     ${sql.json({ since: T0, to: 'orch@shaltoot', project: 'iris', card_projects: o.cardProjects ?? ['iris-squad'], last_ok: null, last_error: null, prs: {} })})`;
-  const add = async (title: string, project = 'iris') =>
-    Number((await sql`select cb.task_add(project => ${project}, title => ${title}, status => 'next', actor => 'W1@pc') as id`)[0].id);
+  const add = async (title: string, project = 'iris', priority = 'P2') =>
+    Number((await sql`select cb.task_add(project => ${project}, title => ${title}, status => 'next', priority => ${priority}, actor => 'W1@pc') as id`)[0].id);
   return { sql, watch, add };
 }
 const status = async (sql: any, id: number) => (await sql`select status from cb.tasks where id = ${id}`)[0].status;
@@ -69,18 +69,42 @@ test('_pr_own_cards: the branch <prefix>/<card>-word, or a body line that is onl
   assert.ok(performance.now() - t0 < 1000, `took ${Math.round(performance.now() - t0)} ms`);
 });
 
-test('the switch: on by default; only Ahmed turns it off or on, from the dashboard; the settings page shows it', async () => {
+test('the level: p2 by default (off | p2 | all); only Ahmed changes it, from the dashboard; the settings page shows it', async () => {
   const { sql } = await board();
-  assert.equal((await sql`select cb.squad_page('iris') as r`)[0].r.close_on_merge, true);
+  assert.equal((await sql`select cb.squad_page('iris') as r`)[0].r.close_on_merge, 'p2');
   const seat = conn('cb-test/session');
-  await assert.rejects(seat`select cb.project_close_on_merge('iris', false, 'orch@pc')`, /only Ahmed can do this/);
-  await assert.rejects(sql`select cb.project_close_on_merge('iris', false, 'cai')`, /only Ahmed/);
-  await assert.rejects(sql`select cb.project_close_on_merge('iris', null, 'ahmed')`, /on or off/);
-  await assert.rejects(sql`select cb.project_close_on_merge('nope', false, 'ahmed')`, /unknown project "nope"/);
-  assert.equal((await sql`select cb.project_close_on_merge('iris', false, 'ahmed') as r`)[0].r, false);
-  assert.equal((await sql`select cb.squad_page('iris') as r`)[0].r.close_on_merge, false);
+  await assert.rejects(seat`select cb.project_close_on_merge('iris', 'off', 'orch@pc')`, /only Ahmed can do this/);
+  await assert.rejects(sql`select cb.project_close_on_merge('iris', 'off', 'cai')`, /only Ahmed/);
+  for (const bad of [null, 'on', 'p1', ''])
+    await assert.rejects(sql`select cb.project_close_on_merge('iris', ${bad}, 'ahmed')`, /one of off, p2 or all/, String(bad));
+  await assert.rejects(sql`select cb.project_close_on_merge('nope', 'off', 'ahmed')`, /unknown project "nope"/);
+  assert.equal((await sql`select cb.project_close_on_merge('iris', ' ALL ', 'ahmed') as r`)[0].r, 'all');
+  assert.equal((await sql`select cb.project_close_on_merge('iris', 'off', 'ahmed') as r`)[0].r, 'off');
+  assert.equal((await sql`select cb.squad_page('iris') as r`)[0].r.close_on_merge, 'off');
   assert.match((await sql`select summary from cb.events where project = 'iris' and kind = 'note' order by id desc limit 1`)[0].summary,
-    /closing cards on their own PR's merge off for iris/);
+    /^closing cards on their own PR's merge: off for iris$/);
+});
+
+test('by priority: at the default P2 and P3 close, P0 and P1 stay open for a dev proof; at all a P1 closes; at off nothing does', async () => {
+  const { sql, watch, add } = await board();
+  const p0 = await add('P0', 'iris', 'P0'), p1 = await add('P1', 'iris', 'P1'), p2 = await add('P2', 'iris', 'P2'), p3 = await add('P3', 'iris', 'P3');
+  let pulls = [merged(30, { body: `Fixes #${p0}\nFixes #${p1}\nFixes #${p2}` }), merged(31, { head: { ref: `fix/${p3}-x`, repo: { full_name: R } } })];
+  const f = fakeGh(() => pulls);
+  await poll(f, watch);
+  assert.deepEqual([await status(sql, p0), await status(sql, p1), await status(sql, p2), await status(sql, p3)], ['next', 'next', 'done', 'done']);
+  for (const [id, p] of [[p0, 'P0'], [p1, 'P1']] as const)
+    assert.match((await notes(sql, id)).at(-1)!, new RegExp(`^\\[GitHub\\] widgets PR #30 merged; #${id} is ${p}: its priority needs a dev proof first, then cb done ${id} --pr \\S+/pull/30$`));
+  // at all, a P1 closes; at off, a P3 does not
+  await sql`select cb.project_close_on_merge('iris', 'all', 'ahmed')`;
+  const q1 = await add('P1 again', 'iris', 'P1'), q3 = await add('P3 again', 'iris', 'P3');
+  pulls = [merged(32, { body: `Fixes #${q1}`, merged_at: at(185), closed_at: at(185), updated_at: at(185) })];
+  await poll(f, watch, new Date(+NOW + 10 * 60_000));
+  assert.equal(await status(sql, q1), 'done');
+  await sql`select cb.project_close_on_merge('iris', 'off', 'ahmed')`;
+  pulls = [merged(33, { body: `Fixes #${q3}`, merged_at: at(195), closed_at: at(195), updated_at: at(195) })];
+  await poll(f, watch, new Date(+NOW + 20 * 60_000));
+  assert.equal(await status(sql, q3), 'next');
+  assert.match((await notes(sql, q3)).at(-1)!, /^\[GitHub\] widgets PR #33 merged; closing cards on their own PR's merge is off for iris$/);
 });
 
 test('only the GitHub watch closes a card on a merge', async () => {
@@ -153,7 +177,7 @@ test('a card in a project the repo is not watched for is not touched; nor by a f
 test('switched off, the card stays open with a note; a staged card in a pipeline project is left to its pipeline', async () => {
   const { sql, watch, add } = await board();
   const off = await add('Off', 'iris'), staged = await add('Staged', 'iris-squad');
-  await sql`select cb.project_close_on_merge('iris', false, 'ahmed')`;
+  await sql`select cb.project_close_on_merge('iris', 'off', 'ahmed')`;
   await sql`select cb.project_pipeline('iris-squad', true, 'ahmed')`;
   await sql`update cb.tasks set stage = 'review' where id = ${staged}`;
   const f = fakeGh(() => [merged(90, { body: `Fixes #${off}` }), merged(91, { body: `Fixes #${staged}` })]);
