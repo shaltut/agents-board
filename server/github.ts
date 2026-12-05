@@ -7,7 +7,7 @@
 import { execFile } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { sql } from './db.ts';
-import { callFn } from './rpc.ts';
+import { callFn, selectFn } from './rpc.ts';
 
 /** Runs `gh <args>` and returns its stdout; throws on failure. Injectable: tests never run the real gh. */
 export type Run = (args: string[]) => Promise<string>;
@@ -88,6 +88,16 @@ async function fetchEvents(repo: string, since: number, until: number, run: Run,
   const reviews: [any, any[]][] = [];
   for (const p of byAge.slice(0, MAX_REVIEWS)) reviews.push([p, await api(`pulls/${p.number}/reviews?per_page=100`)]);
   const unread = byAge.slice(MAX_REVIEWS).map((p) => p.number);
+  // #6644: the trusted PRs that merged in this slice, for cb.github_pr_merged; then, only if there is one, the repo's open
+  // PRs (paged by hand: an open PR not updated since the checkpoint can still own the merged PR's card)
+  const merges = [...pulls.values()].filter((p) => p.merged_at && Date.parse(p.merged_at) >= since && Date.parse(p.merged_at) < until
+    && trusted(p, repo) && !isBot(p.user?.login));
+  const open: any[] = [];
+  for (let page = 1; merges.length; page++) {
+    const got = await api(`pulls?state=open&per_page=100&page=${page}`, false);
+    open.push(...got.filter((p) => p.state === 'open' && trusted(p, repo) && !isBot(p.user?.login)));
+    if (got.length < 100) break;
+  }
   const comments = await api(`issues/comments?since=${s}&per_page=100`);
   const reviewComments = await api(`pulls/comments?since=${s}&per_page=100`);
   // a run created before the checkpoint can fail after it: window on its completion (updated_at), not its start
@@ -137,7 +147,7 @@ async function fetchEvents(repo: string, since: number, until: number, run: Run,
       for (const x of evs) if (x.pr === n) x.pr = null;
     }
   }
-  return { evs, pulls, unread };
+  return { evs, pulls, unread, merges, open };
 }
 
 /** The board cards a PR names (#4334), as candidate lists in order: an explicit "(card 4263)" / "(cards 4201, 4205)" in
@@ -282,6 +292,11 @@ async function write(tx: any, f: Fetched, until: number, now: Date, task: number
       : card ? ` → card #${card}${closed ? ' (closed)' : ''}` : '';
     lines.push(short(g, pulls, tail));
   }
+  // #6644: each merge closes the cards it owns; which, and every refusal (a note on the card), is the SQL's to decide
+  const open = f.open.map((p) => ({ number: p.number, head: p.head?.ref ?? null, body: p.body ?? null }));
+  for (const p of f.merges)
+    await selectFn(tx, 'github_pr_merged', { repo: f.repo, pr: p.number, head: p.head?.ref ?? null, body: p.body ?? null,
+      url: clean(p.html_url, 300), sha: clean(p.merge_commit_sha, 40) || null, open_prs: open, actor: ACTOR }, false);
   if (cur.value.last_error) await note(tx, `${f.repo}: polling GitHub works again; caught up from ${cur.value.since}`, task);
   if (f.unread.length) await note(tx, `${f.repo}: ${f.unread.length + MAX_REVIEWS} PRs updated since ${f.since}, over ${MAX_REVIEWS} a poll: ` +
     `reviews not read for ${f.unread.length}: PR #${f.unread.join(', #')}`, task);

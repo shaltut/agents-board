@@ -6497,6 +6497,7 @@ begin
     'pipeline', cb._pipeline(p),
     'supervise', coalesce(sq->>'supervise' = 'true', false),
     'auto_backup', coalesce((select pr.auto_backup from cb.projects pr where pr.slug = p), false), -- #4787
+    'close_on_merge', coalesce((select pr.close_on_merge from cb.projects pr where pr.slug = p), true), -- #6644
     -- #4806: one supervisor serves every project, so starting it acts on all of these
     'acts_on', coalesce((select jsonb_agg(jsonb_build_object('project', pr.slug, 'winding_down', not cb._live(pr.slug)) order by pr.slug)
       from cb.projects pr where pr.squad ->> 'supervise' = 'true'), '[]'),
@@ -8695,3 +8696,91 @@ create function cb.squad_history(project text) returns table(squad jsonb) langua
    where e.project = squad_history.project and e.kind = 'updated' and e.summary = 'squad updated'
    order by e.id desc limit 20
 $$;
+
+
+-- ---------------------------------------------------------------- A card closes on its own PR's merge (#6644)
+-- The GitHub watch (server/github.ts) hands every merge of a trusted PR (a branch of the watched repo, or a member's)
+-- to cb.github_pr_merged; the rules are here. Own means the PR's branch or a line of its body names the card; a PR
+-- that only mentions a card (its title, a "card N" line, a #N in a sentence) never closes it (the #6566 slip). On by
+-- default: Ahmed asked for an opt-out (the pipeline and automatic backup are opt-in, off by default).
+alter table cb.projects add column if not exists close_on_merge boolean not null default true;
+drop function if exists cb._pr_own_cards cascade;
+drop function if exists cb.github_pr_merged cascade;
+drop function if exists cb.project_close_on_merge cascade;
+
+-- The cards a PR is the work of: its head branch <prefix>/<card>, alone or then -word (one number: fix/4201-4205-x and
+-- dates name nothing), and each body line that is only "Fixes #<card>" or "Closes #<card>" (any case, a period allowed).
+-- More than 3: none, as a PR naming many cards names none (#4334).
+create function cb._pr_own_cards(head text, body text) returns bigint[] language sql immutable as $$
+  select case when count(*) between 1 and 3 then array_agg(n order by n) else '{}'::bigint[] end
+    from (select distinct n::bigint as n from (
+      select (regexp_match(coalesce(head, ''), '^(?:fix|feat|chore|docs|test|refactor|perf|hotfix|ci|build|style|revert)/([0-9]{1,9})(?:-(?![0-9])|$)', 'i'))[1] as n
+      union all
+      select m[1] from regexp_matches(coalesce(body, ''), '^[ \t]*(?:fixes|closes)[ \t]+#([0-9]{1,9})[ \t]*\.?[ \t\r]*$', 'gin') m
+    ) x where n is not null) y
+$$;
+
+-- One merged PR: each card it owns that is open in the watch's project or card projects goes to done with the PR url
+-- and merge sha, as github. It stays open, with a note on it saying why, when the project has the switch off, when another open PR (open_prs: [{number, head, body}], the repo's trusted open PRs) also owns it,
+-- or when it is staged in a pipeline project (its stages finish it). Never raises for a card: a raise would roll back
+-- the watch's whole slice and hold the repo there; a refused close is a note. Returns [{card, outcome}].
+create function cb.github_pr_merged(repo text, pr int, head text, body text, url text, sha text,
+                                    open_prs jsonb default '[]', actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(coalesce(actor, 'github')); w jsonb; projs text[]; name text := split_part(repo, '/', 2);
+        t record; held int; out jsonb := '[]'; lead text; outcome text;
+        link jsonb := jsonb_strip_nulls(jsonb_build_object(
+          'pr', case when url ~ '^https://github\.com/[^\s]+$' then url end,
+          'commit', case when sha ~ '^[0-9a-f]{7,40}$' then sha end));
+begin
+  if a <> 'github' then raise exception 'only the GitHub watch closes a card on a merge; close yours with cb done <card> "<summary>" --pr <url>'; end if;
+  select s.value into w from cb.settings s where s.key = 'github:' || repo;
+  if w is null then return out; end if;
+  projs := array[w ->> 'project'] || coalesce(array(select jsonb_array_elements_text(case when jsonb_typeof(w -> 'card_projects') = 'array'
+                                                                                           then w -> 'card_projects' else '[]' end)), '{}');
+  lead := format('[GitHub] %s PR #%s merged', name, pr);
+  for t in select k.id, k.project, k.stage from cb.tasks k
+            where k.id = any(cb._pr_own_cards(head, body)) and k.project = any(projs)
+              and k.status not in ('done', 'cancelled')
+            order by k.id for update loop
+    select min((o ->> 'number')::int) into held from jsonb_array_elements(coalesce(open_prs, '[]')) o
+     where (o ->> 'number') ~ '^[0-9]{1,9}$' and (o ->> 'number')::int <> pr and t.id = any(cb._pr_own_cards(o ->> 'head', o ->> 'body'));
+    if not coalesce((select p.close_on_merge from cb.projects p where p.slug = t.project), true) then
+      outcome := 'off';
+      perform cb.log(t.project, format('%s; closing cards on their own PR''s merge is off for %s', lead, t.project), t.id::text, '{}', a);
+    elsif held is not null then
+      outcome := 'held';
+      perform cb.log(t.project, format('%s; #%s stays open: PR #%s of its own is still open', lead, t.id, held), t.id::text, '{}', a);
+    elsif t.stage is not null and cb._pipeline(t.project) then
+      outcome := 'staged';
+      perform cb.log(t.project, format('%s; #%s is at %s: its pipeline finishes it', lead, t.id, t.stage), t.id::text, '{}', a);
+    else
+      begin
+        perform cb.task_done(t.id::text, format('%s%s: its %s names this card', lead, coalesce(' at ' || (link ->> 'commit'), ''),
+          case when t.id = any(cb._pr_own_cards(head, null)) then 'branch' else 'Fixes line' end), link, a);
+        outcome := 'done';
+      exception when others then
+        outcome := 'refused';
+        perform cb.log(t.project, format('%s; closing #%s was refused: %s', lead, t.id, sqlerrm), t.id::text, '{}', a);
+      end;
+    end if;
+    out := out || jsonb_build_object('card', t.id, 'outcome', outcome);
+  end loop;
+  return out;
+end $$;
+
+-- #6644: Ahmed turns closing on merge off or on for a project, from its settings page (a project setting, as automatic backup).
+create function cb.project_close_on_merge(project text, enabled boolean, actor text default null) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare a text; p text := cb.read_project(project);
+begin
+  perform cb.dashboard_only('Project settings');
+  a := cb.set_actor(coalesce(actor, 'ahmed'));
+  if not cb._is_owner(a) then raise exception 'only Ahmed turns closing on merge on or off'; end if;
+  if enabled is null then raise exception 'say whether closing on merge is on or off'; end if;
+  update cb.projects pr set close_on_merge = enabled where pr.slug = p;
+  if not found then raise exception 'no project %', p; end if;
+  insert into cb.events (actor, project, kind, summary)
+  values (a, p, 'note', format('closing cards on their own PR''s merge %s for %s', case when enabled then 'on' else 'off' end, p));
+  return enabled;
+end $$;

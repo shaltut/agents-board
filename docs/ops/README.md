@@ -42,7 +42,8 @@ his PC and MacBook and the people he shares it with all use one board.
   `/healthz`. It also runs two pollers, on whichever server holds the poller lock (one per board):
   - the **Telegram bot** (`server/telegram.ts`): pushes Ahmed's open questions, takes his answers;
   - the **GitHub watch** (`server/github.ts`): every 3 minutes, `gh api` for each repo `cb github` lists; one card per
-    PR, one short message per poll to orch. GitHub text is always marked untrusted.
+    PR, one short message per poll to orch. GitHub text is always marked untrusted. A merge closes the cards the PR is the
+    work of (its branch or a Fixes line names them, #6644; `cb.github_pr_merged` decides).
 - **The worker API** (`server/worker.ts`, `/w/v1` on the same server, #3222): what workers call instead of Postgres;
   of them, the job runner ([maintain.md](maintain.md#the-job-runner-on-the-worker-api-3222)), the seat relay
   ([maintain.md](maintain.md#the-seat-relay-on-the-worker-api-3222)), `cb` and the hooks can so far. `GET /w/v1/hello`; `POST /w/v1/call/<function>` with `{"args": {...}}`, for the functions

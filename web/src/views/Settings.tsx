@@ -231,6 +231,17 @@ function Switches({ project, page, squad, edit }: { project: string; page: Squad
             </span>
           </span>
         </label>
+        <label className="flex items-start gap-3 rounded-lg border bg-card p-3">
+          <input type="checkbox" className="mt-0.5 size-4" checked={page.close_on_merge} disabled={busy}
+            onChange={(e) => run('project_close_on_merge', { enabled: e.target.checked }, () => (e.target.checked ? 'Close on merge on' : 'Close on merge off'), 'The close on merge switch did not change. Try again.')} />
+          <span className="text-sm">
+            <span className="font-medium">Close cards on merge</span> <span className="rounded-full bg-lamp-soft px-2 py-0.5 text-xs text-lamp-ink">Only Ahmed changes this</span>
+            <span className="block text-muted-foreground">
+              When a watched repo's PR merges, the cards it is the work of close: its branch names the card (fix/123-...), or its description has a line that is only Fixes #123 or Closes #123.
+              A card only mentioned elsewhere stays open, and so does one another open PR still names, or one staged in the pipeline.
+            </span>
+          </span>
+        </label>
         <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-card p-3 text-sm">
           <span className="min-w-0 flex-1">
             <span className="font-medium">Reminders</span>
