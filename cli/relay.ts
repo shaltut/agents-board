@@ -543,7 +543,10 @@ function format(raw: any): string {
     if (h.actor === 'ahmed' && h.action === 'open')
       lines.push(`Ahmed opened a discussion with you about ${quote(h.topic, 120)} and is waiting for your reply in huddle #${h.huddle}.`);
     else if (h.actor === 'ahmed' && h.action === 'say') lines.push(`${topic} — Ahmed: ${h.summary}`);
-    else lines.push(`${topic}: ${h.action === 'say' ? `${h.actor}: ${h.summary}` : h.action === 'open' ? `${h.actor} opened it and added you` : `${h.actor} ${h.summary}`}`);
+    else {
+      const by = h.guest_project ? `${h.actor} (guest from ${h.guest_project})` : h.actor; // #6367: a lead of another project
+      lines.push(`${topic}: ${h.action === 'say' ? `${by}: ${h.summary}` : h.action === 'open' ? `${by} opened it and added you` : `${by} ${h.summary}`}`);
+    }
   }
   if (ahmedIds.length) {
     const id = ahmedIds[0], where = ahmedIds.map((h) => `#${h}`).join(', #');
