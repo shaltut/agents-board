@@ -3172,7 +3172,11 @@ begin
       left join lateral (select e.summary from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
                           order by e.id desc limit 1) v on true
      where (p is null or t.project = p) and not off and cb._live(t.project) and cb._pr_no(t.links) is not null
-       and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')), '[]'));
+       and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')), '[]'),
+    -- #6643: the project's verdict rows of the last week; the CLI counts one only at the head GitHub reports now
+    'verdicts', coalesce((select jsonb_agg(jsonb_build_object('id', v.id, 'kind', v.kind, 'repo', v.repo, 'pr', v.pr, 'sha', v.sha,
+        'actor', v.actor, 'task_id', v.task_id, 'at', v.at) order by v.id)
+      from cb.verdicts v where (p is null or v.project = p) and not off and v.at > now() - interval '7 days'), '[]'));
 end $$;
 
 -- ---------------------------------------------------------------- epics and blockers (#341)
@@ -8694,4 +8698,104 @@ create function cb.squad_history(project text) returns table(squad jsonb) langua
   select e.data -> 'squad' from cb.events e
    where e.project = squad_history.project and e.kind = 'updated' and e.summary = 'squad updated'
    order by e.id desc limit 20
+$$;
+
+-- ---------------------------------------------------------------- Verdicts as data (#6643)
+-- A reviewer's GO, QA's PASS and the words seat's WORDS on a pull request, each naming the full head sha it was given
+-- at. Merge readers (cb tick, cb verdicts) count a row only while its sha is the PR's head now; the board stores no head,
+-- so the reader passes the one GitHub reports (cli/tick.ts github()), and an unknown head counts nothing.
+create table if not exists cb.verdicts (
+  id      bigint generated always as identity primary key,
+  kind    text not null check (kind in ('GO', 'PASS', 'WORDS')),
+  repo    text not null check (repo ~ '^[a-z0-9_.-]+/[a-z0-9_.-]+$'),  -- owner/name, lower case (GitHub ignores case)
+  pr      int not null check (pr > 0),
+  sha     text not null check (sha ~ '^[0-9a-f]{40}$'),
+  actor   text not null,
+  task_id bigint references cb.tasks(id) on delete set null,
+  project text references cb.projects(slug) on update cascade on delete set null,
+  at      timestamptz not null default now()
+);
+create index if not exists verdicts_pr on cb.verdicts (repo, pr);
+create index if not exists verdicts_project_at on cb.verdicts (project, at desc);
+
+drop function if exists cb._is_pr_link cascade;
+drop function if exists cb._pr_builders cascade;
+drop function if exists cb.verdict_add cascade;
+drop function if exists cb.verdict_list cascade;
+
+-- link is that PR: a GitHub URL of repo (any case), or a bare "#12"/"12" on a card of the verdict's project
+create function cb._is_pr_link(link text, repo text, pr int, proj text, link_project text) returns boolean language sql immutable as $$
+  select coalesce(
+    (lower(substring(link from '^(?:https?://)?(?:www\.)?github\.com/([^/]+/[^/]+)/pull/[0-9]+/?$')) = repo
+     and substring(link from '/pull/([0-9]+)/?$') = pr::text)
+    or (substring(link from '^#?([0-9]+)/?$') = pr::text and link_project = proj), false)
+$$;
+
+-- Who built a PR: the holder of a card linked to it (not a review card: its holder is the reviewer), the card's crew
+-- build and design, and a part's builder (crew build, or its holder at build). The card the verdict names counts too.
+create function cb._pr_builders(repo text, pr int, proj text, card bigint) returns text[] language sql stable as $$
+  select coalesce(array_agg(distinct b) filter (where b is not null), '{}') from (
+    select unnest(array[case when not cb._is_review(t.labels, t.title) then t.assignee end, t.crew ->> 'build', t.crew ->> 'design']) b
+      from cb.tasks t
+     where t.id = _pr_builders.card or cb._is_pr_link(t.links ->> 'pr', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
+    union all
+    -- qualified: a part's own repo and pr columns would win over the arguments of the same names
+    select unnest(array[p.crew ->> 'build', case when p.stage = 'build' then p.assignee end])
+      from cb.task_parts p join cb.tasks t on t.id = p.task_id
+     where cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)) x
+$$;
+
+-- Record a verdict. The owner (his dashboard) records any kind; every other actor is a seat of the verdict's project
+-- (the card's, else the seat's own) and: GO a reviewer seat that did not build the PR, PASS a qa seat, WORDS the
+-- project's words seat (area words, or named WORDS@<machine>: there is no words role). repo null: the card's PR link.
+create function cb.verdict_add(kind text, repo text, pr int, sha text, task_id bigint default null, actor text default null)
+returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); k text := upper(trim(coalesce(kind, ''))); r text := lower(trim(coalesce(repo, '')));
+        s text := lower(trim(coalesce(sha, ''))); t cb.tasks; proj text; seat text; rl text; built text[]; v cb.verdicts;
+begin
+  if k not in ('GO', 'PASS', 'WORDS') then raise exception 'kind is GO, PASS or WORDS, not "%"', kind; end if;
+  if pr is null or pr <= 0 then raise exception 'give the PR number (cb verdict % <pr> --sha <full sha>)', k; end if;
+  if s !~ '^[0-9a-f]{40}$' then
+    raise exception 'give the full 40-character head sha you reviewed (gh pr view % --json headRefOid), not "%"', pr, sha;
+  end if;
+  if task_id is not null then
+    select * into t from cb.tasks x where x.id = task_id;
+    if not found then raise exception 'no card #%: cb search finds it', task_id; end if;
+  end if;
+  if r = '' then r := coalesce(lower(substring(t.links ->> 'pr' from 'github\.com/([^/]+/[^/]+)/pull/[0-9]+')), ''); end if;
+  if r = '' then raise exception 'which repo is PR #% in? give --repo <owner/name>, or -t <card> whose PR link names it', pr; end if;
+  if r !~ '^[a-z0-9_.-]+/[a-z0-9_.-]+$' then raise exception 'repo is owner/name (acme/app), not "%"', repo; end if;
+  seat := cb.session_project_of(a);
+  proj := coalesce(t.project, seat);
+  if not cb._is_owner(a) then
+    rl := cb._role(a);
+    if k = 'GO' and rl is distinct from 'reviewer' then
+      raise exception 'GO is a reviewer seat''s; % is %', a, coalesce('a ' || rl || ' seat', 'no seat with a role');
+    elsif k = 'PASS' and rl is distinct from 'qa' then
+      raise exception 'PASS is a qa seat''s; % is %', a, coalesce('a ' || rl || ' seat', 'no seat with a role');
+    elsif k = 'WORDS' and not (coalesce(cb._area(a), '') = 'words' or lower(split_part(a, '@', 1)) = 'words') then
+      raise exception 'WORDS is the words seat''s (bound with --area words, or named WORDS@<machine>); % is not it', a;
+    end if;
+    if proj is not null and seat is distinct from proj then
+      raise exception '% is a seat of %, not of %: a verdict comes from a seat of the card''s project', a, coalesce(seat, 'no project'), proj;
+    end if;
+    if k = 'GO' then
+      built := cb._pr_builders(r, pr, proj, t.id);
+      if a = any(built) then raise exception '% built %#%: its GO comes from another reviewer', a, r, pr; end if;
+    end if;
+  end if;
+  insert into cb.verdicts (kind, repo, pr, sha, actor, task_id, project) values (k, r, pr, s, a, t.id, proj) returning * into v;
+  return to_jsonb(v);
+end $$;
+
+-- A PR's verdicts against its head now (as GitHub reported it to the reader): current (sha = head), stale (the head moved
+-- past it) or unknown (no head, or not a full sha). counted: the kinds with a current row. Fail closed: no head, none.
+create function cb.verdict_list(repo text, pr int, head text default null) returns jsonb language sql stable as $$
+  with h as (select case when lower(trim(coalesce(head, ''))) ~ '^[0-9a-f]{40}$' then lower(trim(head)) end as head),
+       vs as (select v.*, case when h.head is null then 'unknown' when v.sha = h.head then 'current' else 'stale' end as state
+                from cb.verdicts v, h where v.repo = lower(trim(verdict_list.repo)) and v.pr = verdict_list.pr)
+  select jsonb_build_object('repo', lower(trim(verdict_list.repo)), 'pr', verdict_list.pr, 'head', (select h.head from h),
+    'rows', coalesce((select jsonb_agg(to_jsonb(x) order by x.id) from vs x), '[]'),
+    'counted', coalesce((select jsonb_agg(distinct x.kind order by x.kind) from vs x where x.state = 'current'), '[]'))
 $$;

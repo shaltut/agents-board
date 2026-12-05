@@ -12,6 +12,7 @@ import { chooseTransport, type Transport } from './transport.ts';
 import { drainFile, portHeld } from './runner-drain.ts';
 import { releaseOf } from '../kit/fault-line.mjs';
 import { tick, dur, noRelayWhy, NO_RELAY_FIX } from './tick.ts';
+import { verdictCmd, verdictsCmd } from './verdict.ts';
 import { sql as direct, databaseUrl, machine, dotenv } from '../server/db.ts';
 import { openBridge, seatKey } from './bridge.ts';
 import { keyCmd } from './key.ts';
@@ -1232,6 +1233,12 @@ ${body}`, json: pg };
       if (!project) throw new Error('no project: say which (cb tick iris) or bind this session once (cb iam <name> <project>)');
       return await tick(project, actor);
     }
+    case 'verdict':
+      need(2, 'verdict GO|PASS|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]   e.g. cb verdict GO 433 --sha <full head sha> -t 6643');
+      return await verdictCmd(args[0], args[1], o, sessionProject, actor);
+    case 'verdicts':
+      need(1, 'verdicts <pr> [-t <card>] [--repo <owner/name>]   e.g. cb verdicts 433');
+      return await verdictsCmd(args[0], o, sessionProject);
     case 'lock': {
       const [sub, name] = args;
       const show = (l: any) => `lock ${l.name}: ${l.holder ?? 'nobody'} holds it ${dur((Date.now() - +new Date(l.held_at)) / 60000)}${l.queue.length ? `, queue ${l.queue.join(', ')}` : ''}`;

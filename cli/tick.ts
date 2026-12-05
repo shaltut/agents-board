@@ -54,7 +54,7 @@ export function prRef(link: string, project: string) {
 
 /** State of each PR ("owner/repo#n" → Pr): one gh graphql call per repo for what the cache doesn't hold fresh
  *  (ttl per PR). A repo gh can't read is skipped, and its failure cached a minute. */
-function github(refs: { repo: string; n: string }[], ttl: (key: string) => number) {
+export function github(refs: { repo: string; n: string }[], ttl: (key: string) => number) {
   const file = process.env.CB_GH_CACHE || join(tmpdir(), 'cb-gh-cache.json');
   let cache: Record<string, any> = {};
   try { const c = JSON.parse(readFileSync(file, 'utf8')); if (c && typeof c === 'object' && !Array.isArray(c)) cache = c; } catch {}
@@ -129,9 +129,17 @@ export async function tick(project: string, actor: string) {
   const link = (t: any) => `--link ${q(`pr=${t.pr}`)}`;
   const R = (t: any) => `-R ${q(t.ref.repo)}`;
 
+  // #6643: verdict rows (cb verdict). A PR with a GO row is decided by its rows, never by review cards' notes.
+  const vKey = (repo: string, n: any) => `${String(repo).toLowerCase()}#${n}`;
+  const verdicts = new Map<string, any[]>();
+  for (const v of b.verdicts ?? []) (verdicts.get(vKey(v.repo, v.pr)) ?? verdicts.set(vKey(v.repo, v.pr), []).get(vKey(v.repo, v.pr))!).push(v);
+  const goPrs = [...verdicts].filter(([, vs]) => vs.some((v) => v.kind === 'GO'));
+  const byRows = new Set(goPrs.map(([k]) => k));
+  const rowsDecide = (t: any) => !!t.ref && byRows.has(vKey(t.ref.repo, t.ref.n));
+
   // Ready to merge (board side): per PR, the latest finished review decides; skipped while another review of it is open.
   const byPr = new Map<string, any[]>();
-  for (const t of prs.filter((t: any) => t.review && t.ref)) (byPr.get(prKey(t)) ?? byPr.set(prKey(t), []).get(prKey(t))!).push(t);
+  for (const t of prs.filter((t: any) => t.review && t.ref && !rowsDecide(t))) (byPr.get(prKey(t)) ?? byPr.set(prKey(t), []).get(prKey(t))!).push(t);
   const ready = [...byPr.values()].flatMap((reviews) => {
     if (reviews.some((t: any) => !['done', 'cancelled'].includes(t.status))) return [];
     const last = reviews.filter((t: any) => t.status === 'done').sort((x: any, y: any) => +new Date(y.done_at) - +new Date(x.done_at))[0];
@@ -139,12 +147,14 @@ export async function tick(project: string, actor: string) {
   });
 
   // GitHub: one lookup for every PR the board mentions; a PR about to be merged is re-checked if over a minute old
-  const refs = prs.filter((t: any) => t.ref).map((t: any) => t.ref);
-  const soon = new Set(ready.map(prKey));
+  const rowRefs = goPrs.map(([, vs]) => ({ repo: String(vs[0].repo), n: String(vs[0].pr) }));
+  const refs = [...prs.filter((t: any) => t.ref).map((t: any) => t.ref), ...rowRefs];
+  const soon = new Set([...ready.map(prKey), ...goPrs.map(([k]) => k)]);
   const gh = refs.length ? github(refs, (k) => (soon.has(k) ? 60_000 : 5 * 60_000)) : { prs: {} as Record<string, Pr>, skipped: [] };
   const stateOf = (t: any) => (t.ref ? gh.prs[prKey(t)] : undefined);
   // A merge candidate GitHub hasn't computed mergeability for: our query just triggered it, so ask once more shortly.
-  const unknown = ready.filter((t: any) => stateOf(t)?.state === 'OPEN' && stateOf(t)?.mergeable === 'UNKNOWN').map((t: any) => t.ref);
+  const unknown = [...ready.filter((t: any) => stateOf(t)?.state === 'OPEN' && stateOf(t)?.mergeable === 'UNKNOWN').map((t: any) => t.ref),
+    ...rowRefs.filter((r) => gh.prs[vKey(r.repo, r.n)]?.state === 'OPEN' && gh.prs[vKey(r.repo, r.n)]?.mergeable === 'UNKNOWN')];
   if (unknown.length) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
     Object.assign(gh.prs, github(unknown, () => 0).prs);
@@ -173,6 +183,30 @@ export async function tick(project: string, actor: string) {
       add('ready', actor, `#${n} GO@${last.commit} = head (review #${last.id}): ${said}`, merge);
   }
 
+  // #6643: a GO row counts only at the head GitHub reports now; the PASS and WORDS rows at that head are named with it
+  for (const [k, vs] of goPrs) {
+    const pr = gh.prs[k];
+    if (pr?.state !== 'OPEN') continue;
+    const repo = String(vs[0].repo), n = String(vs[0].pr), short = (s: string) => s.slice(0, 10);
+    const gos = vs.filter((v) => v.kind === 'GO'), go = gos.filter((v) => v.sha === pr.head).pop();
+    if (!go) {
+      const last = gos[gos.length - 1];
+      add('stuck', actor, `#${n} GO@${short(last.sha)} by ${last.actor}, HEAD MOVED to ${short(pr.head)}`,
+        `cb add ${P} ${q(`Delta review #${n} ${short(last.sha)}..${short(pr.head)}`)} -s next -l review --link ${q(`pr=https://github.com/${repo}/pull/${n}`)}`);
+      continue;
+    }
+    const also = [...new Set(vs.filter((v) => v.kind !== 'GO' && v.sha === pr.head).map((v) => v.kind))].sort();
+    const said = `GO@${short(go.sha)} = head (verdict by ${go.actor}${also.length ? `; ${also.join(', ')}` : ''})`;
+    const merge = `gh pr merge ${n} -R ${q(repo)} --match-head-commit ${pr.head}`;
+    const author = prs.filter((t: any) => !t.review && t.ref && vKey(t.ref.repo, t.ref.n) === k && t.assignee).pop()?.assignee;
+    if (pr.mergeable === 'CONFLICTING')
+      add('stuck', author ?? actor, `#${n} ${said}, CONFLICTING`,
+        author ? `cb tell ${q(author)} ${q(`#${n} conflicts with its base: rebase it, then ask for a delta review`)}`
+          : `cb add ${P} ${q(`Rebase #${n} (conflicts with its base)`)} -s next --link ${q(`pr=https://github.com/${repo}/pull/${n}`)}`);
+    else if (pr.mergeable === 'UNKNOWN') add('conditional', actor, `#${n} ${said}, GitHub has not computed mergeability yet`, `check, then ${merge}`);
+    else add('ready', actor, `#${n} ${said}`, merge);
+  }
+
   for (const t of b.silent)
     add('stuck', t.assignee, `#${t.id} ${t.assignee} silent ${ago(t.last_at)} (in progress)`,
       `cb tell ${q(t.assignee)} ${q(`#${t.id} ${cut(t.title, 60)}: still on it? cb log, or cb move it`)}`);
@@ -186,7 +220,7 @@ export async function tick(project: string, actor: string) {
   for (const t of b.unreviewed)
     add('stuck', actor, `#${t.id} in review, no reviewer task (${t.assignee ?? 'unassigned'})`,
       `cb add ${P} ${q(`Review #${t.id} (${t.assignee ?? 'unassigned'}): ${cut(t.title, 60)}`)} -s next -l review${t.pr ? ` ${link(t)}` : ''}`);
-  for (const t of prs.filter((t: any) => !t.review && !t.reviewed && t.status === 'done' && stateOf(t)?.state === 'OPEN'))
+  for (const t of prs.filter((t: any) => !t.review && !t.reviewed && !rowsDecide(t) && t.status === 'done' && stateOf(t)?.state === 'OPEN'))
     add('stuck', actor, `#${t.id} done, PR #${t.ref.n} open, no reviewer task (${t.assignee ?? 'unassigned'})`,
       `cb add ${P} ${q(`Review #${t.ref.n} (${t.assignee ?? 'unassigned'}, #${t.id}): ${cut(t.title, 60)}`)} -s next -l review ${link(t)}`);
   for (const t of b.misheld)
