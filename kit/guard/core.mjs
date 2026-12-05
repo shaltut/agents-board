@@ -1279,10 +1279,14 @@ const byName = (names) => (_w, name, i) => names.has(name[i]);
 // what it prints runs: its quoted words are read as code, as they are where a message command stands bare before the pipe
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
   const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
-  const segs = [...text.matchAll(SEGMENT)].map((m) => {
+  const matches = [...text.matchAll(SEGMENT)];
+  const segs = matches.map((m) => {
     const raw = m[0].match(WORD) ?? [];
     return { start: m.index, end: m.index + m[0].length, raw, name: raw.map((x) => scannedName(x, names)) };
   });
+  // #6353 round 2: every statement before a stage that a shell runs on a pipe is fed to it, whatever group, loop or branch holds it
+  // ({ eval '..';} | sh, if .. fi | sh, a CRLF), so no spelling of a closer decides it; the same reading the bare message command gets
+  const feeds = text.includes('|') || text.includes('<<<') ? stdinFed(text, matches) : () => false;
   // piped[k]: segment k's output goes on, through | or |& (not ||), to a stage a shell or iex runs.
   // into[k]: what is piped into segment k reaches one: ANY word of k names one (so env bash, command bash, sudo -u x bash,
   // exec, nohup and xargs bash -c all count, with no wrapper list; one pass over the words), or k is blank and a newline carries the pipeline on
@@ -1298,10 +1302,6 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     if (gap === null) continue;
     if (/^\|&?\n*$/.test(gap)) piped[k] = into[k + 1] || piped[k + 1];
     else if (gap === '&' && /[<>]$/.test(text.slice(segs[k].start, segs[k].end))) piped[k] = piped[k + 1];
-    // #6353: a group that is piped on (`{ eval '..'; } | sh`, `{ a; b; } | sh`). Braces end no segment's words, so the group's closer
-    // is a blank segment between the last statement and the pipe: it carries the pipe back to the statements before it
-    else if (segs[k].raw.length === 0 && /^[})]+$/.test(gap)) piped[k] = piped[k + 1];
-    else if (/^[;\n]$/.test(gap) && segs[k + 1].raw.length === 0) piped[k] = piped[k + 1];
   }
   for (const [k, { raw, name }] of segs.entries()) {
     const w = raw.map(unquote);
@@ -1310,11 +1310,11 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     if (hits > MAX_COMMANDS_PER_SEGMENT) {
       throw new Error(`${hits} ${[...names].join('/')} commands in one command segment are more than the guard reads (${MAX_COMMANDS_PER_SEGMENT}): split the command`);
     }
-    const isCommand = quoted(raw, w, name, piped[k] || fed);
+    const isCommand = quoted(raw, w, name, piped[k] || fed || feeds(k));
     for (let i = 0; i < w.length; i++) {
       if (/["'\\]/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i)) {
         // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
-        const inner = scanCommands(w[i].slice(gluedLength(raw[i], w[i])), names, fn, quoted, isHit, true, piped[k] || fed);
+        const inner = scanCommands(w[i].slice(gluedLength(raw[i], w[i])), names, fn, quoted, isHit, true, piped[k] || fed || feeds(k));
         if (inner) return inner;
       }
     }

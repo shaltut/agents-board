@@ -62,3 +62,48 @@ test('#6353: a long fed quoted head is judged in time', () => {
   assert.equal(b.allow, false);
   assert.ok(Number(process.hrtime.bigint() - t) / 1e9 < 5, 'under 5 s');
 });
+
+// round 2: the pipe's group is carried by what it holds, not by one spelling of its closer
+const GROUPS: ((c: string) => string)[] = [
+  (c) => `{ eval '${c}';} | sh`,
+  (c) => `{ { eval '${c}'; }; } | sh`,
+  (c) => `{ eval '${c}'\n} | sh`,
+  (c) => `{ eval '${c}'\r\n} | sh`,
+  (c) => `{\neval '${c}'; } | sh`,
+  (c) => `{\r\neval '${c}'; } | sh`,
+  (c) => `{ eval '${c}'; true; } | sh`,
+  (c) => `( eval '${c}'; true ) | sh`,
+  (c) => `if true; then eval '${c}'; fi | sh`,
+  (c) => `for i in 1; do eval '${c}'; done | sh`,
+  (c) => `while true; do eval '${c}'; done | sh`,
+  (c) => `until false; do eval '${c}'; done | sh`,
+  (c) => `case x in x) eval '${c}';; esac | sh`,
+  (c) => `select i in 1; do eval '${c}'; done | sh`,
+  (c) => `{ bash -c '${c}'; true; } | bash`,
+];
+
+test('#6353 round 2: a force push in message text that a quoted head hands to a piped shell from inside a group, loop or branch is refused', () => {
+  const open: string[] = [];
+  for (const wrap of GROUPS) for (const head of HEADS) for (const push of FORCED) {
+    const c = wrap(head(push));
+    if (ask(c).allow) open.push(JSON.stringify(c));
+  }
+  assert.deepEqual(open, [], 'these force pushes are allowed');
+});
+
+test('#6353 round 2: the same groups not piped to a shell, or piped with nothing refused in them, stay allowed', () => {
+  const allowed: string[] = [];
+  for (const wrap of GROUPS) {
+    allowed.push(wrap(`git commit -m "x; git push origin feat/x"`), wrap(`git log -1`));
+    allowed.push(wrap(`git commit -m "x; git push -f"`).replace(/\| (?:sh|bash)$/, '| cat'));
+    allowed.push(wrap(`git commit -m "x; git push -f"`).replace(/ \| (?:sh|bash)$/, ''));
+  }
+  for (const c of allowed) assert.equal(ask(c).allow, true, `${JSON.stringify(c)}: ${ask(c).reason}`);
+});
+
+test('#6353 round 2: the group forms are judged in time', () => {
+  const body = `git commit -m "${'a; '.repeat(1500)}git push -f origin feat/x"`;
+  const t = process.hrtime.bigint();
+  for (const wrap of GROUPS.slice(0, 8)) assert.equal(ask(wrap(body)).allow, false);
+  assert.ok(Number(process.hrtime.bigint() - t) / 1e9 < 8, 'under 8 s');
+});
