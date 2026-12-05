@@ -34,6 +34,20 @@ function cb(args: string[], env: Record<string, string> = {}) {
   return runCb(args, { CB_ACTOR: 'W1@test', CB_MACHINE: machineFor(args, env.CB_ACTOR ?? 'W1@test', 'test'), CB_AGENT: '', CLAUDE_CODE_MESSAGING_SOCKET: '', ...env });
 }
 
+test('#6643: verdict help names the kinds, who records each, the full sha and that a stale one never counts', () => {
+  const v = help('verdict')!;
+  assert.match(v, /cb verdict GO\|NO-GO\|PASS\|WORDS <pr> --sha <full sha> \[-t <card>\] \[--repo <owner\/name>\]/);
+  assert.match(v, /cb verdict withdraw <id>/);
+  assert.match(v, /NO-GO: a reviewer seat; it cancels every GO at the same sha/);
+  assert.match(v, /withdraw: the one who recorded it, or Ahmed/);
+  assert.match(v, /GO: a reviewer seat that did not build it/);
+  assert.match(v, /PASS: a qa seat/);
+  assert.match(v, /WORDS: the project's words seat/);
+  assert.match(v, /never counted/);
+  assert.match(help('verdicts')!, /counted/);
+  assert.match(help('json')!, /verdict +\{id, kind, repo, pr, sha/);
+});
+
 test('#5212: squad and supervisor help name the machine-wide Mac cap of twelve', () => {
   assert.match(help('squad'), /Mac[^.]*12[^.]*all projects/);
   assert.match(help('supervise'), /12 on the Mac[^.]*all projects/);
