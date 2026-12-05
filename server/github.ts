@@ -7,7 +7,7 @@
 import { execFile } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { sql } from './db.ts';
-import { callFn } from './rpc.ts';
+import { callFn, selectFn } from './rpc.ts';
 
 /** Runs `gh <args>` and returns its stdout; throws on failure. Injectable: tests never run the real gh. */
 export type Run = (args: string[]) => Promise<string>;
@@ -69,7 +69,7 @@ const cut = (v: string, n: number) => v.length > n ? v.slice(0, n - 1).replace(/
 const isBot = (login: unknown) => /\[bot\]$/i.test(String(login ?? ''));
 
 /** Everything GitHub has in [since, until), read into memory first: a failure here writes nothing. */
-async function fetchEvents(repo: string, since: number, until: number, run: Run, muted: Set<string>) {
+async function fetchEvents(repo: string, since: number, until: number, run: Run, muted: Set<string>, siblings: string[] = []) {
   const api = async (path: string, all = true) => pages(await run(['api', ...(all ? ['--paginate', '--slurp'] : []), `repos/${repo}/${path}`]));
   // whole seconds, as GitHub writes them, rounded down: the window above does the exact cut
   const iso = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace('.000Z', 'Z');
@@ -88,6 +88,30 @@ async function fetchEvents(repo: string, since: number, until: number, run: Run,
   const reviews: [any, any[]][] = [];
   for (const p of byAge.slice(0, MAX_REVIEWS)) reviews.push([p, await api(`pulls/${p.number}/reviews?per_page=100`)]);
   const unread = byAge.slice(MAX_REVIEWS).map((p) => p.number);
+  // #6644: the trusted PRs that merged in this slice, for cb.github_pr_merged; then, only if there is one, the open PRs
+  // of this repo and of every watched repo feeding the same card projects (one card can have a PR in each), paged by
+  // hand: an open PR not updated since the checkpoint can still own the merged PR's card
+  const merges = [...pulls.values()].filter((p) => p.merged_at && Date.parse(p.merged_at) >= since && Date.parse(p.merged_at) < until
+    && trusted(p, repo) && !isBot(p.user?.login));
+  const open: any[] = [];
+  for (const r of merges.length ? [repo, ...siblings] : []) {
+    const got: any[] = [];
+    try {
+      for (let page = 1; ; page++) {
+        const one = pages(await run(['api', `repos/${r}/pulls?state=open&per_page=100&page=${page}`]));
+        got.push(...one);
+        if (one.length < 100) break;
+      }
+    } catch (e) {
+      // this repo failing fails the poll (its checkpoint holds), as every other read; a sibling failing must not wedge
+      // this watch: its cards are held instead, with a note naming the sibling (cb.github_pr_merged)
+      if (r === repo) throw e;
+      console.error(`github: ${repo}: reading the open PRs of ${r}: ${clean((e as any)?.message ?? e, 300)}`);
+      open.push({ repo: r, unread: true });
+      continue;
+    }
+    open.push(...got.filter((p) => p.state === 'open' && trusted(p, r) && !isBot(p.user?.login)).map((p) => ({ ...p, repo: r })));
+  }
   const comments = await api(`issues/comments?since=${s}&per_page=100`);
   const reviewComments = await api(`pulls/comments?since=${s}&per_page=100`);
   // a run created before the checkpoint can fail after it: window on its completion (updated_at), not its start
@@ -137,7 +161,7 @@ async function fetchEvents(repo: string, since: number, until: number, run: Run,
       for (const x of evs) if (x.pr === n) x.pr = null;
     }
   }
-  return { evs, pulls, unread };
+  return { evs, pulls, unread, merges, open };
 }
 
 /** The board cards a PR names (#4334), as candidate lists in order: an explicit "(card 4263)" / "(cards 4201, 4205)" in
@@ -255,8 +279,9 @@ async function write(tx: any, f: Fetched, until: number, now: Date, task: number
     const cards = g.pr !== null ? named.get(g.pr) ?? [] : [];
     if (g.pr !== null) {
       const p = pulls.get(g.pr), ends = g.evs.find((e) => e.kind === 'merged' || e.kind === 'closed');
-      // the cards the PR names (#4334) get every event and a note of its merge or close; never moved or closed here (a
-      // PR can name several cards and a card several PRs; a refused move would roll back the slice and wedge the repo)
+      // the cards the PR names (#4334) get every event and a note of its merge or close, and are never moved here (a PR
+      // can name several cards and a card several PRs). A merge closes only the cards the PR owns, in cb.github_pr_merged
+      // below (#6644), which notes a refusal instead of raising: a raise would roll back the slice and wedge the repo
       for (const c of cards) {
         const log = (summary: string) => callFn('log', { project: c.project, summary, task_id: String(c.id), data: { github: f.repo, pr: g.pr }, actor: ACTOR }, tx);
         for (const e of g.evs) if (e.kind !== 'merged' && e.kind !== 'closed') await log(evLine(name, g, e));
@@ -282,6 +307,11 @@ async function write(tx: any, f: Fetched, until: number, now: Date, task: number
       : card ? ` → card #${card}${closed ? ' (closed)' : ''}` : '';
     lines.push(short(g, pulls, tail));
   }
+  // #6644: each merge closes the cards it owns; which, and every refusal (a note on the card), is the SQL's to decide
+  const open = f.open.map((p) => p.unread ? { repo: p.repo, unread: true } : { repo: p.repo, number: p.number, head: p.head?.ref ?? null, body: p.body ?? null });
+  for (const p of f.merges) // polled_at: the poll's own now (injected in tests), from which a merge's age is measured
+    await selectFn(tx, 'github_pr_merged', { repo: f.repo, pr: p.number, head: p.head?.ref ?? null, body: p.body ?? null,
+      sha: clean(p.merge_commit_sha, 40) || null, merged_at: p.merged_at, open_prs: open, actor: ACTOR, polled_at: now.toISOString() }, false);
   if (cur.value.last_error) await note(tx, `${f.repo}: polling GitHub works again; caught up from ${cur.value.since}`, task);
   if (f.unread.length) await note(tx, `${f.repo}: ${f.unread.length + MAX_REVIEWS} PRs updated since ${f.since}, over ${MAX_REVIEWS} a poll: ` +
     `reviews not read for ${f.unread.length}: PR #${f.unread.join(', #')}`, task);
@@ -349,12 +379,18 @@ async function poll(o: Opts, only?: string): Promise<Map<string, Result>> {
   const muted = new Set<string>((m?.value ?? []).map((x: string) => String(x).toLowerCase()));
   const [ow] = await sql`select value from cb.settings where key = ${OWNER}`;
   const owner = typeof ow?.value === 'string' && ow.value.trim() ? ow.value.trim().toLowerCase() : null;
+  // #6644: every watch (live or not) and the projects its cards go in, so a merge sees the open PRs of each repo that
+  // feeds the same projects
+  const fed = (v: any) => [v?.project, ...(Array.isArray(v?.card_projects) ? v.card_projects : [])].filter((x) => typeof x === 'string');
+  const watches = (await sql`select key, value from cb.settings where key like ${KEY + '%'} and key not like ${OUTBOX + '%'}`)
+    .map((w: any) => ({ repo: w.key.slice(KEY.length), projects: fed(w.value) }));
   for (const r of rows) {
     const repo = r.key.slice(KEY.length), since = Date.parse(r.value.since), slice = Math.min(until, since + SLICE);
+    const mine = fed(r.value), siblings = watches.filter((w: any) => w.repo !== repo && w.projects.some((x: string) => mine.includes(x))).map((w: any) => w.repo);
     results.set(repo, { ok: true, events: 0 });
     if (!(slice > since)) continue; // just added: nothing to ask for yet
     try {
-      const f: Fetched = { repo, since: r.value.since, ...(await fetchEvents(repo, since, slice, o.run ?? ghRun, muted)) };
+      const f: Fetched = { repo, since: r.value.since, ...(await fetchEvents(repo, since, slice, o.run ?? ghRun, muted, siblings)) };
       await sql.begin((tx: any) => write(tx, f, slice, now, task, owner));
       results.set(repo, { ok: true, events: f.evs.length });
     } catch (e) { results.set(repo, await failed(repo, e, now, task)); }

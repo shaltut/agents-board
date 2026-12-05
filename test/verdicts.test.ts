@@ -81,10 +81,10 @@ test('GO is a reviewer\'s, never the builder\'s: the card holder is refused even
   // a reviewer that holds the build card of the PR built it: refused, with the card named or found from its PR link
   await sql`update cb.tasks set assignee = 'R2@m' where id = ${card}`;
   await assert.rejects(add(sql, 'GO', 'R2@m', { task: card }), /R2@m built acme\/app#12/);
-  await assert.rejects(add(sql, 'GO', 'R2@m'), /R2@m built acme\/app#12/);
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: card }), /R2@m built acme\/app#12/);
   // the builder named in a card's crew or a part's crew counts too
   await sql`update cb.tasks set assignee = 'B1@m', crew = ${sql.json({ build: 'R2@m' })} where id = ${card}`;
-  await assert.rejects(add(sql, 'GO', 'R2@m'), /R2@m built/);
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: card }), /R2@m built/);
   // a review card the reviewer holds is not building it
   const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
     assignee => 'R1@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R1@m') as id`;
@@ -113,13 +113,13 @@ test('a verdict names a full sha and a repo; the repo comes from the card\'s PR 
   const sql = await db();
   const card = await seed(sql);
   await assert.rejects(add(sql, 'GO', 'R1@m', { sha: 'aaaaaaa' }), /full 40-character head sha/);
-  assert.equal((await add(sql, 'GO', 'R1@m', { sha: 'A'.repeat(40) })).sha, A);
-  await assert.rejects(add(sql, 'GO', 'R1@m', { repo: 'not a repo' }), /owner\/name/);
+  assert.equal((await add(sql, 'GO', 'R1@m', { sha: 'A'.repeat(40), task: card })).sha, A);
+  await assert.rejects(add(sql, 'GO', 'R1@m', { repo: 'not a repo', task: card }), /owner\/name/);
   await assert.rejects(add(sql, 'GO', 'R1@m', { pr: 0 }), /PR number/);
   // no repo given: the card's PR link names it; neither: refused with what to give
   assert.equal((await add(sql, 'GO', 'R1@m', { repo: null, task: card })).repo, 'acme/app');
-  await assert.rejects(add(sql, 'GO', 'R1@m', { repo: null }), /--repo <owner\/name>/);
-  assert.equal((await add(sql, 'GO', 'R1@m', { repo: 'Acme/App' })).repo, 'acme/app');
+  await assert.rejects(add(sql, 'PASS', 'Q1@m', { repo: null }), /--repo <owner\/name>/);
+  assert.equal((await add(sql, 'GO', 'R1@m', { repo: 'Acme/App', task: card })).repo, 'acme/app');
   await assert.rejects(add(sql, 'GO', 'R1@m', { task: 99999 }), /no card #99999/);
   await sql`select cb.ensure_project('other')`;
   await sql`select cb.iam('m', 'r9', 'R9@m', 'other', role => 'reviewer')`;
@@ -200,9 +200,9 @@ test('cb verdict NO-GO and cb verdict withdraw <id>; cb verdicts shows both; cb 
 
 test('kinds are read exactly: GO, NO-GO, NOGO, NO GO, PASS, WORDS in any case; G-O, No_Go and the like are refused', async () => {
   const sql = await db();
-  await seed(sql);
+  const card = await seed(sql);
   for (const k of ['NOGO', 'no go', 'No-Go']) assert.equal((await add(sql, k, 'R1@m')).kind, 'NO-GO', k);
-  assert.equal((await add(sql, ' go ', 'R1@m')).kind, 'GO');
+  assert.equal((await add(sql, ' go ', 'R1@m', { task: card })).kind, 'GO');
   for (const k of ['G-O', 'No_Go', 'NO  GO', 'N-O-G-O', 'GO!']) await assert.rejects(add(sql, k, 'R1@m'), /kind is GO, NO-GO, PASS or WORDS/, k);
   const at = fakeGh({ 12: open(A) });
   const bad = runCb(['verdict', 'No_Go', '12', '--repo', 'acme/app', '--sha', A], { CB_ACTOR: 'R1@m', ...at });
@@ -285,7 +285,9 @@ test('cb tick reads GO rows: READY at the head, STUCK when the head moved; rows 
   await add(sql, 'GO', 'R1@m', { task: card });
   await add(sql, 'PASS', 'Q1@m', { task: card });
   // PR 20: a GO row, then a push. A review card's GO note on PR 12 at another commit loses to the row
-  await add(sql, 'GO', 'R2@m', { pr: 20, sha: A });
+  const [{ id: c20 }] = await sql`select cb.task_add(project => 'demo', title => 'fix rounding', status => 'review', assignee => 'B1@m',
+    links => ${sql.json({ pr: URL + '20' })}, actor => 'B1@m') as id`;
+  await add(sql, 'GO', 'R2@m', { pr: 20, sha: A, task: Number(c20) });
   const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
     assignee => 'R2@m', links => ${sql.json({ pr: URL + '12', commit: 'ccc3333' })}, actor => 'R2@m') as id`;
   await sql`select cb.task_done(${String(rv)}, 'GO @ ccc3333', ${sql.json({ pr: URL + '12', commit: 'ccc3333' })}, 'R2@m')`;
@@ -295,4 +297,46 @@ test('cb tick reads GO rows: READY at the head, STUCK when the head moved; rows 
   assert.match(group('READY TO MERGE'), new RegExp(`#12 GO@aaaaaaaaaa = head \\(verdict by R1@m; PASS\\) → gh pr merge 12 -R acme/app --match-head-commit ${A}`));
   assert.doesNotMatch(r.out, /ccc3333/);
   assert.match(group('STUCK'), /#20 GO@aaaaaaaaaa by R2@m, HEAD MOVED to bbbbbbbbbb → cb add demo 'Delta review #20 aaaaaaaaaa\.\.bbbbbbbbbb' -s next -l review --link pr=https:\/\/github\.com\/acme\/app\/pull\/20/);
+});
+
+// ---------------------------------------------------------------- #6670 (PR 442 review follow-ups)
+test('#6670: a GO names its card (-t); the card must link that PR (or none); NO-GO, PASS and WORDS may go without one', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  await assert.rejects(add(sql, 'GO', 'R1@m'), /a GO names its card: -t <card>/);
+  // another project's reviewer with no card: refused, so its own project's tick never counts it
+  await sql`select cb.ensure_project('other')`;
+  await sql`select cb.iam('m', 'r9', 'R9@m', 'other', role => 'reviewer')`;
+  await assert.rejects(add(sql, 'GO', 'R9@m'), /a GO names its card/);
+  assert.equal((await sql`select count(*)::int as n from cb.verdicts`)[0].n, 0);
+  // a card linked to another PR is refused for every kind
+  const [{ id: c13 }] = await sql`select cb.task_add(project => 'demo', title => 'fix rounding', status => 'review', assignee => 'B1@m',
+    links => ${sql.json({ pr: URL + '13' })}, actor => 'B1@m') as id`;
+  for (const [k, who] of [['GO', 'R1@m'], ['NO-GO', 'R1@m'], ['PASS', 'Q1@m']] as const)
+    await assert.rejects(add(sql, k, who, { task: Number(c13) }), new RegExp(`card #${c13} links .*/pull/13, not acme/app#12`), k);
+  // a card that links no PR is accepted; so is the PR's own card
+  const [{ id: none }] = await sql`select cb.task_add(project => 'demo', title => 'review the totals', status => 'review', actor => 'R1@m') as id`;
+  assert.equal((await add(sql, 'GO', 'R1@m', { task: Number(none) })).task_id, Number(none));
+  assert.equal((await add(sql, 'GO', 'R2@m', { task: card })).task_id, card);
+  assert.equal((await add(sql, 'NO-GO', 'R2@m')).kind, 'NO-GO');
+  assert.equal((await add(sql, 'PASS', 'Q1@m')).kind, 'PASS');
+});
+
+test('#6670: a builder who held the PR\'s card before (released, reassigned, or the card unlinked since) cannot GO it', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
+    assignee => 'R1@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R1@m') as id`;
+  // R2 held the build card, then released it
+  await sql`update cb.tasks set assignee = 'R2@m' where id = ${card}`;
+  await sql`update cb.tasks set assignee = null where id = ${card}`;
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: Number(rv) }), /R2@m built acme\/app#12/);
+  // the card's PR link removed afterwards: its holders past and present still built it
+  await sql`update cb.tasks set assignee = 'R2@m' where id = ${card}`;
+  await sql`update cb.tasks set links = '{}' where id = ${card}`;
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: Number(rv) }), /R2@m built acme\/app#12/);
+  const [ev] = await sql`select data from cb.events where task_id = ${card} and data ? 'pr_link' order by id desc limit 1`;
+  assert.deepEqual(ev.data.pr_link, { from: URL + '12', to: null });
+  // a reviewer who only ever held the review card is not a builder
+  assert.equal((await add(sql, 'GO', 'R1@m', { task: Number(rv) })).actor, 'R1@m');
 });

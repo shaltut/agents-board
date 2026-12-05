@@ -30,9 +30,18 @@ const TAIL_LINES = 6;
 const QUOTA = /exhausted your quota on this model|third-party\s+quota\s+reached\.\s+please\s+switch\s+to\s+gemini\s+models|^\W*(?:AI:\s*)?out of credits\b|prepaid balance is insufficient|spend(?:ing)? cap (?:reached|exceeded|hit)/im;
 const RATE = /rate limit active for [^\s;.,]+|^\W*(?:error:?\s*)?(?:429\b|RESOURCE_EXHAUSTED\b)/im;
 // #4787: the limit message as agy prints it, at the start of its line; the third-party one may follow its transport
-// error and wrap over lines
-const BANNER = /^[ \t]*(?:AI:[ \t]*)?(?:(?:you have |you['’]ve )?exhausted your quota on this model|(?:(?:generating and executing:[ \t]*)?(?:transport error[ \t]*)?\(ResourceExhausted[^)\n]*\):\s*)?third-party\s+quota\s+reached\.\s+please\s+switch\s+to\s+gemini\s+models|out of credits\b|(?:your organization['’]s )?prepaid balance is insufficient|spend(?:ing)? cap (?:reached|exceeded|hit))/i;
+// error and wrap over lines. #6689: agy 1.5.x puts a warning glyph before it
+const BANNER = /^[ \t]*(?:⚠️?[ \t]*)?(?:AI:[ \t]*)?(?:(?:you have |you['’]ve )?exhausted your quota on this model|(?:(?:generating and executing:[ \t]*)?(?:transport error[ \t]*)?\(ResourceExhausted[^)\n]*\):\s*)?third-party\s+quota\s+reached\.\s+please\s+switch\s+to\s+gemini\s+models|out of credits\b|(?:your organization['’]s )?prepaid balance is insufficient|spend(?:ing)? cap (?:reached|exceeded|hit))/i;
 const RETRY = /retry in (\d+)\s*s/i;
+// #6689: "Resets in 3h15m3s." after the third-party quota words, on the banner's line or the next (any part may be absent)
+const RESETS = /\bresets in (?=\d)(?:(\d{1,3})h)?[ \t]*(?:(\d{1,4})m)?[ \t]*(?:(\d{1,6})s)?(?![a-z\d])/i;
+/** The seconds a quota banner says it resets in, read from the banner's own words onward; undefined when it says none. */
+function resetsIn(fromBanner: string): number | undefined {
+  const m = RESETS.exec(fromBanner.split('\n').slice(0, 2).join('\n'));
+  if (!m || (!m[1] && !m[2] && !m[3])) return undefined;
+  const s = Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0);
+  return s > 0 ? s : undefined;
+}
 
 // The footer: "<mode> · <model's display name> · <effort>", the whole line (reported from a seat on agy 1.5.19)
 const FOOTER_LINES = 3;
@@ -104,7 +113,10 @@ export function createAgyAdapter(run: Runner): AgentAdapter {
       if (!paneTail) return null;
       paneTail = paneTail.split(/\r?\n/).filter((l) => l.trim()).slice(-TAIL_LINES).join('\n');
       const q = QUOTA.exec(paneTail);
-      if (q) return { kind: 'quota', raw: q[0] };
+      if (q) {
+        const reset = resetsIn(paneTail.slice(q.index));
+        return { kind: 'quota', raw: q[0], ...(reset ? { retryAfterSec: reset } : {}) };
+      }
       const m = RATE.exec(paneTail);
       if (!m) return null;
       const retry = RETRY.exec(paneTail);
