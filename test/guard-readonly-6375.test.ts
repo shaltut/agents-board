@@ -304,6 +304,24 @@ test('#6375 review N2: a node body is read as main reads it; python reaches no f
   assert.deepEqual(letThrough([...node, ...py], ['bash']), []);
 });
 
+// The third review of PR 435: python decodes its source by a coding cookie (# coding: utf-7, also for a stdin body), and UTF-7
+// writes a line as +<base64 of UTF-16BE>-, so import os and os.system carry no word the check sees. A cookie on any comment line
+// (the vim fileencoding= form too) leaves the body read as main reads it
+test('#6375 review C1: a coding cookie keeps a python body read as written', () => {
+  const utf7 = (s: string) => '+' + Buffer.from(s, 'utf16le').swap16().toString('base64').replace(/=+$/, '') + '-';
+  const body = (cookie: string, lines: string[]) => `python3 - <<${Q}E${Q}\n${cookie}\n${lines.join('\n')}\nE`;
+  const secret = ['x = "cat${IFS}.env"', utf7('import os'), utf7('os.system(x)')];
+  const fresh = ['batch = 15', utf7('import os'), utf7('os.system("batch <<< y")')];
+  assert.equal(utf7('import os'), '+AGkAbQBwAG8AcgB0ACAAbwBz-');
+  const refused = ['# coding: utf-7', '# -*- coding: utf-7 -*-', '# vim: set fileencoding=utf-7 :', '#!/usr/bin/env python3\n# coding=utf-7', '\t# coding: utf-7']
+    .flatMap((c) => [body(c, secret), body(c, fresh), body(c, fresh).replace('python3 -', 'python3 -I -')]);
+  // a byte order mark, then the cookie
+  refused.push(body('﻿# coding: utf-7', fresh));
+  assert.deepEqual(letThrough(refused, [undefined, 'bash'], ['builder', 'reviewer']), []);
+  // an encoding= argument is no cookie
+  assert.deepEqual(misjudged([body('import pathlib', ['batch = 15', 'p = pathlib.Path("a.txt")', 'p.write_text(p.read_text(encoding="utf-8"), encoding="utf-8")'])], []), []);
+});
+
 test('#6375: shapes from the same night that already pass stay allowed', () => {
   const allowed = [
     `cat > /tmp/body.md <<${Q}EOF${Q}\nThe env var is read at start; unset it to fall back.\nEOF`,

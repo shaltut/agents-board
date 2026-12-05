@@ -4938,7 +4938,12 @@ const PY_HEADER = new RegExp(String.raw`(?:^|&&)[ \t]*${PYTHON_SCRIPT}(?![\w.-])
 // python code that can start no process: the statements (cut at ; and line ends) that import come before every other one
 // (an import word anywhere else, if x: import y or inside a string, counts as a late import). The reach words are looked for in
 // every statement but the imports, whose names are checked as modules
+// A coding cookie on any comment line (# coding: utf-7, -*- coding: x -*-, vim's fileencoding=) or a byte order mark: python
+// decodes the source by it, and UTF-7 writes import os as +AGkAbQBwAG8AcgB0ACAAbwBz-, so no word would be seen (review C1).
+// Python reads a cookie on lines 1 and 2 only; any line is simpler and costs nothing real. encoding="utf-8" in code is no comment
+const PY_COOKIE = /^[ \t\f\v]*#[^\n\r]*coding[:=]|﻿/m;
 function pyRunsNothing(code) {
+  if (PY_COOKIE.test(code)) return false;
   let other = false;
   for (const statement of code.split(/[;\n]/)) {
     if (!/\S/.test(statement) || /^[ \t]*#/.test(statement)) continue;
