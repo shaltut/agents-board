@@ -60,11 +60,11 @@ const mergeSha = git('rev-parse', 'HEAD');
 git('push', '-q', 'origin', 'HEAD:refs/pull/5/merge');
 git('checkout', '-q', 'pr5-head');
 const h2 = commit('h2');
-git('push', '-q', 'origin', 'HEAD:refs/heads/pr5');
+git('push', '-q', 'origin', 'HEAD:refs/heads/pr5', 'HEAD:refs/pull/5/head'); // #6652: the runner merges the PR head itself
 git('checkout', '-q', 'main');
 
 let seq = 0;
-async function runAt(sha: string, answer: 'superseded' | 'run' | 'gone' | null, pr: number | null = null) {
+async function runAt(sha: string, answer: 'superseded' | 'run' | 'gone' | null, pr: number | null = null, recorded: string[][] = []) {
   const id = ++seq, project = `sup-${id}`;
   const cfg = loadConfig(JSON.stringify({ slots: 1, log: { host: '127.0.0.1', port: 1, peers: [] }, projects: {
     [project]: { base: join(root, 'slots'), git: origin, lockfile: 'lock.txt', install: ['node', '-e', 'void 0'], installTimeout: 60,
@@ -72,7 +72,8 @@ async function runAt(sha: string, answer: 'superseded' | 'run' | 'gone' | null, 
   } }));
   const asked: [string, string][] = [];
   const supersede = answer === null ? undefined : async (branch: string, tip: string) => { asked.push([branch, tip]); return answer; };
-  const result = await runJob({ id, project, recipe: 't', sha, params: {}, pr }, { cfg, home, slot: 1, stop: new AbortController().signal, supersede });
+  const recordMerge = async (base: string, head: string, merge: string) => { recorded.push([base, head, merge]); };
+  const result = await runJob({ id, project, recipe: 't', sha, params: {}, pr }, { cfg, home, slot: 1, stop: new AbortController().signal, supersede, recordMerge });
   return { result: result!, asked, log: readFileSync(join(home, 'logs', `${id}.log`), 'utf8') };
 }
 
@@ -121,13 +122,18 @@ test('a main commit that a feature branch grew from runs, even when a branch sor
 });
 
 test('a PR job is never superseded, even when the head moved after it was queued', async () => {
-  const { result, asked, log } = await runAt(h0, 'superseded', 5);
+  const recorded: string[][] = [];
+  const { result, asked, log } = await runAt(h0, 'superseded', 5, recorded);
   assert.equal(asked.length, 0);
   assert.equal(result.superseded, undefined);
   assert.equal(result.state, 'passed', result.summary);
-  assert.ok(result.summary.startsWith(`PR #5 merge ${mergeSha.slice(0, 12)}`), result.summary);
-  assert.ok(result.summary.includes('the PR head moved since it was queued'), result.summary); // h1 queued, the merge ref holds h2
-  void h1; void h2;
+  // #6652: the head as it is now (h2), merged on main by the runner, not GitHub's merge ref (which holds h1)
+  const m = /^PR #5 merge ([0-9a-f]{40}) = base ([0-9a-f]{40}) \+ head ([0-9a-f]{40}) /.exec(result.summary);
+  assert.deepEqual([m?.[2], m?.[3]], [mainTip, h2], result.summary);
+  assert.notEqual(m?.[1], mergeSha);
+  assert.ok(result.summary.includes(`the PR head moved since it was queued at ${h0}`), result.summary);
+  assert.deepEqual(recorded, [[mainTip, h2, m?.[1]]], 'the merge\'s base, head and sha are handed to the board before the recipe');
+  void h1;
   assert.ok(log.includes('ℹ pass 1'));
 });
 
