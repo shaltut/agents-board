@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  actionError, capacity, duration, logCommand, modeWords, paramsLine, recipeLabel, result, STATE_WORDS, waitWords, who, type JobState, type Runner, type Why,
+  actionError, capacity, dockerWords, duration, logCommand, modeWords, paramsLine, recipeLabel, result, STATE_WORDS, waitWords, who, type JobState, type Runner, type Why,
 } from '../web/src/lib/runners.ts';
 import { PAGES, visiblePages } from '../web/src/lib/route.ts';
 import { NO_ACTOR } from '../web/src/lib/api.ts';
@@ -37,11 +37,12 @@ test('every action the page calls takes an actor in db/schema.sql (rpc() adds it
 
 test('every reason cb.runner_queue gives reads as words, with no key, state name or number code', () => {
   const reasons = [...schema.matchAll(/jsonb_build_object\('reason', '(\w+)'/g)].map((m) => m[1]!);
-  for (const r of ['next', 'no_runner', 'held', 'down', 'lane', 'slot', 'project']) assert.ok(reasons.includes(r), `the schema gives ${r}`);
+  for (const r of ['next', 'no_runner', 'held', 'down', 'lane', 'slot', 'project', 'docker']) assert.ok(reasons.includes(r), `the schema gives ${r}`);
   const whys: Why[] = [
     { reason: 'next' }, { reason: 'no_runner' }, { reason: 'held', by: 'L1@pc', at: '2026-01-01T10:12:00Z' },
     { reason: 'down', runner: 'pc', since: null }, { reason: 'paused', runner: 'pc', by: 'ahmed', at: '2026-01-01T10:12:00Z' },
     { reason: 'draining', runner: 'pc', by: 'ahmed', at: null }, { reason: 'lane', busy: 4, of: 4 }, { reason: 'slot', busy: 7, of: 10 },
+    { reason: 'docker', runner: 'pc', since: '2026-01-01T10:12:00Z' }, { reason: 'docker', runner: 'pc', since: null },
   ];
   for (const w of whys) {
     const s = waitWords(w, at);
@@ -49,6 +50,7 @@ test('every reason cb.runner_queue gives reads as words, with no key, state name
   }
   assert.equal(waitWords({ reason: 'lane', busy: 4, of: 4 }), 'Waiting for a database lane (4 of 4 busy)');
   assert.equal(waitWords({ reason: 'paused', runner: 'pc', by: 'ahmed', at: 'x' }, at), 'The runner is paused by Ahmed since 10:12');
+  assert.equal(waitWords({ reason: 'docker', runner: 'pc', since: 'x' }, at), 'Waiting for Docker on the runner machine (not answering since 10:12)')
   assert.equal(waitWords({ reason: 'mystery' } as any), 'Waiting', 'an unknown reason is never shown as its key');
   // #4559 slice 4: the board's own sentence for a project that gets no work, as cb._state_words gives it
   const words = 'Cedar is disabled by Ahmed since 28 Nov 10:00 UTC: no work is handed out there';
@@ -68,6 +70,8 @@ test('every state and every summary the board or runner writes itself maps to pl
     ['error', 'error: runner restarted', /runner restarted/],
     ['error', 'error: timed out after 20 min', /longer than 20 minutes/],
     ['error', 'error: Docker is not running', /Docker was not running/],
+    // #6745: the runner's words now say what to do
+    ['error', 'error: Docker is not running on the runner machine. Start Docker there, then run the job again', /^Docker was not running on the runner machine\. Start it there, then run the job again\.$/],
     ['error', "error: not in the repo at abcdef123456: a.ts, b.ts (paths are relative to the recipe's folder, apps/x)", /^A file it was asked to run is not in that commit: a\.ts, b\.ts$/],
     ['error', 'error: bad parameter files: no', /value given for files/],
     ['error', 'error: could not start pnpm', /Could not start pnpm/],
@@ -145,4 +149,14 @@ test('a refused action shows the board\'s own refusal or plain words, never a ra
     assert.equal(actionError(new Error(raw)), 'That did not go through. Try again in a moment.', raw);
   }
   assert.equal(actionError('x'), 'That did not go through. Try again in a moment.');
+});
+
+// #6745: a runner whose Docker engine is down claims no database job; its card says so, and that other jobs still run
+test('the runner card says when database jobs are paused because Docker is not answering', () => {
+  assert.equal(dockerWords(runner({}), at), null);
+  assert.equal(dockerWords(runner({ docker_down_at: '2026-01-01T10:12:00Z' }), at),
+    'Database jobs paused: Docker is not answering on this machine since 10:12. Other jobs still run; database jobs start again when Docker answers');
+  assert.equal(dockerWords(runner({ docker_down_at: 'x', alive: false }), at), null, 'a runner that is not answering says that instead');
+  const s = dockerWords(runner({ docker_down_at: 'x' }), at)!;
+  assert.ok(!RAW.test(s), s);
 });
