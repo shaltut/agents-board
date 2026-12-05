@@ -61,7 +61,8 @@ export function treeKill(child: ChildProcess, mark: string, at?: number) {
     try { child.kill('SIGKILL'); } catch {} // last resort through the original ChildProcess handle
   };
   if (!Number.isFinite(at)) { void fallback(); return; }
-  void reapWindows([{ index: 0, pid: child.pid, at: at!, mark }]).then(fallback, fallback);
+  // 'killed' is a settled answer (#6434): the exit event may still be on its way, and the fallback would stop a gone process again
+  void reapWindows([{ index: 0, pid: child.pid, at: at!, mark }]).then((s) => s.get(0) === 'killed' ? undefined : fallback(), fallback);
 }
 
 const image = (cmd: string) => { const b = basename(cmd); return WIN && !extname(b) ? `${b}.exe` : b; };
