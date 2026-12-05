@@ -7148,7 +7148,8 @@ const PS_TICK = /\x60(?:\r?\n|(?=[A-Za-z0-9_-]))/g;
 function psUnticked(command, shell) {
   if (shell === 'bash' || (shell !== 'powershell' && process.platform !== 'win32') || !command.includes('\x60')) return null;
   const text = command.replace(PS_TICK, (m) => (m.length > 1 ? ' ' : ''));
-  return text === command ? null : text;
+  // a command that names neither gh nor az (quotes and escapes taken out) holds nothing the second scan reads
+  return text === command || !/gh|az/i.test(text.replace(/[\x22\x27\\^]/g, '')) ? null : text;
 }
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
   if (!role) return null;
