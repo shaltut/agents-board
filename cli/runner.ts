@@ -163,9 +163,9 @@ function start(slot: number, j: any, lane: number | undefined) {
   };
   // #6652: the base and head a PR job's merge was built from, for merge-on-green. A failure (a board from before job_set_merge, the
   // network) is said and the job runs on: a job with none recorded is simply no proof of a merge
-  const recordMerge = async (base: string, head: string, merge: string) => {
+  const recordMerge = async (base: string, head: string) => {
     try {
-      if (await board('job_set_merge', { id: Number(j.id), runner: NAME, base, head, merge }) !== true) say(`job #${j.id}: the board did not record its merge (the job is no longer running here)`);
+      if (await board('job_set_merge', { id: Number(j.id), runner: NAME, base, head }) !== true) say(`job #${j.id}: the board did not record its merge (the job is no longer running here)`);
     } catch (e: any) { say(`job #${j.id}: could not record its merge on the board (${e?.message ?? e}); running it`); }
   };
   const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede, recordMerge });

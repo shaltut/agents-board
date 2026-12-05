@@ -345,10 +345,10 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 // dockerInfo: the Docker-is-running probe, for a test with no Docker
 // supersede (#6430): asks the board to end a job whose branch moved on: 'superseded' when it did (a newer job covers the sha), else
 // the job runs. Absent (a test, a runner without a board call): the job runs.
-// recordMerge (#6652): tells the board the main tip, the PR head and the merge a PR job runs on, before the recipe runs. It never
+// recordMerge (#6652): tells the board the default branch's tip and the PR head a PR job's merge was built from, before the recipe runs. It never
 // throws (the caller logs a failure): the job runs on, and a job with none recorded is no proof for merge-on-green
 type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number; dockerInfo?: string[];
-  supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'>; recordMerge?: (base: string, head: string, merge: string) => Promise<void> };
+  supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'>; recordMerge?: (base: string, head: string) => Promise<void> };
 export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
   const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: new Set() };
@@ -568,7 +568,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     // all three in full (#6438): a result cites them, and 12 characters name no commit a reader can check out
     const asked = SHA.test(j.sha) && !/^0+$/.test(j.sha) && !head.startsWith(j.sha.toLowerCase());
     note.text = `PR #${pr} merge ${full} = base ${t.base} + head ${head} (the head merged on origin/${t.branch} by the runner)${asked ? ` (the PR head moved since it was queued at ${j.sha})` : ''}. `;
-    await o.recordMerge?.(t.base, head, full);
+    await o.recordMerge?.(t.base, head);
     if (stop.aborted) return null;
   }
   // #3776: a link a job left in the worktree (a junction over a tracked folder survives checkout --force on Windows) would

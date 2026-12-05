@@ -72,7 +72,7 @@ async function runAt(sha: string, answer: 'superseded' | 'run' | 'gone' | null, 
   } }));
   const asked: [string, string][] = [];
   const supersede = answer === null ? undefined : async (branch: string, tip: string) => { asked.push([branch, tip]); return answer; };
-  const recordMerge = async (base: string, head: string, merge: string) => { recorded.push([base, head, merge]); };
+  const recordMerge = async (base: string, head: string) => { recorded.push([base, head]); };
   const result = await runJob({ id, project, recipe: 't', sha, params: {}, pr }, { cfg, home, slot: 1, stop: new AbortController().signal, supersede, recordMerge });
   return { result: result!, asked, log: readFileSync(join(home, 'logs', `${id}.log`), 'utf8') };
 }
@@ -132,7 +132,7 @@ test('a PR job is never superseded, even when the head moved after it was queued
   assert.deepEqual([m?.[2], m?.[3]], [mainTip, h2], result.summary);
   assert.notEqual(m?.[1], mergeSha);
   assert.ok(result.summary.includes(`the PR head moved since it was queued at ${h0}`), result.summary);
-  assert.deepEqual(recorded, [[mainTip, h2, m?.[1]]], 'the merge\'s base, head and sha are handed to the board before the recipe');
+  assert.deepEqual(recorded, [[mainTip, h2]], 'the merge\'s base and head are handed to the board before the recipe');
   void h1;
   assert.ok(log.includes('ℹ pass 1'));
 });

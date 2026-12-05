@@ -7404,26 +7404,28 @@ begin
   if j.requeues >= 3 then return 'cap'; end if;
   -- #6652: the next run builds its own merge (main may have moved): the one this run recorded is no longer the job's
   update cb.jobs x set state = 'queued', runner = null, started_at = null, requeues = x.requeues + 1, summary = job_requeue.reason,
-    merge_base = null, merge_head = null, merge_sha = null where x.id = j.id;
+    merge_base = null, merge_head = null where x.id = j.id;
   perform pg_notify('cb_jobs', j.id::text);
   return 'queued';
 end $$;
 
--- #6652: the runner built a PR job's merge (the head merged on the current origin main) and records it: the main tip, the head and
--- the merge commit, full shas, before the recipe runs. Only on its own running PR job: true; false when the job is no longer that (it
--- ended or moved meanwhile). Only the runner calls it.
-create function cb.job_set_merge(id bigint, runner text, base text, head text, merge text) returns boolean language plpgsql as $$
+-- #6652: the runner built a PR job's merge (the head merged on the tip of the default branch it fetched) and records what it merged: that
+-- tip and the head, full shas, before the recipe runs. Only on its own running PR job (as job_finish): true; false when the job is no longer
+-- that (it ended or moved meanwhile). Once per run: a second write is refused until a hand-back (job_requeue) clears them. Only the runner calls it.
+create function cb.job_set_merge(id bigint, runner text, base text, head text) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs;
 begin
   perform cb._runner_only();
-  if coalesce(base, '') !~ '^[0-9a-f]{40}$' or coalesce(head, '') !~ '^[0-9a-f]{40}$' or coalesce(merge, '') !~ '^[0-9a-f]{40}$' then
-    raise exception 'base, head and merge must each be a full commit sha (40 lowercase hex characters)';
+  if coalesce(base, '') !~ '^[0-9a-f]{40}$' or coalesce(head, '') !~ '^[0-9a-f]{40}$' then
+    raise exception 'base and head must each be a full commit sha (40 lowercase hex characters)';
   end if;
   select * into j from cb.jobs x where x.id = job_set_merge.id and x.state = 'running' and x.runner = job_set_merge.runner for update;
   if not found then return false; end if;
   if j.pr is null then raise exception 'job #% is not a PR job: it has no merge to record', j.id; end if;
-  update cb.jobs x set merge_base = base, merge_head = head, merge_sha = merge where x.id = j.id;
+  -- write-once: what a passed job says it tested is the merge it built, never a later rewrite
+  if j.merge_base is not null or j.merge_head is not null then raise exception 'job #% already has its merge recorded (base %): a run records it once', j.id, j.merge_base; end if;
+  update cb.jobs x set merge_base = base, merge_head = head where x.id = j.id;
   return true;
 end $$;
 
