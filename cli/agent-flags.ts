@@ -189,7 +189,7 @@ export function agentFlagsReport(o: { root: string; probe: AgentProbe }) {
     if (p.error || !p.help) {
       problems++;
       json[kind] = { installed: true, path: p.path, error: p.error };
-      lines.push(`agents: ${kind}: launch flags not checked: ${p.error ?? 'no help text'}. Run \`${kind} --help\` by hand`);
+      lines.push(`agents: ${kind}: launch flags not checked: ${p.error ?? 'no help text'}. Run \`${CLI_NAME[kind] ?? kind} --help\` by hand`);
       continue;
     }
     const missing = lf.flags.filter((f) => !helpLists(p.help!, f));
@@ -200,7 +200,7 @@ export function agentFlagsReport(o: { root: string; probe: AgentProbe }) {
     problems++;
     const what = [missing.length ? `--help does not list ${missing.join(', ')}` : '', badValues.length ? `--help does not offer ${badValues.join(', ')}` : ''].filter(Boolean).join('; ');
     lines.push(`agents: ${name}: ${what}: a seat started with ${missing.length + badValues.length === 1 ? 'it' : 'them'} may exit at start (#4576). `
-      + `Check \`${kind} --help\` (a hidden flag reads as missing); if it is gone, update cli/agents/${kind}.ts or pin ${kind} to a version that has it`);
+      + `Check \`${CLI_NAME[kind] ?? kind} --help\` (a hidden flag reads as missing); if it is gone, update cli/agents/${kind}.ts or pin ${CLI_NAME[kind] ?? kind} to a version that has it`);
   }
   return { ok: problems === 0, problems, lines, json };
 }

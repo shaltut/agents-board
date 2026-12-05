@@ -171,7 +171,7 @@ test('cb help iam documents --agent; cb help squad documents agent, seats and fa
   assert.match(iam.out, /\$CB_AGENT/);
   const squad = cb(['help', 'squad']).out;
   for (const k of ['"agent"', '"fallback"', '"seats"', 'CB_ROLE', 'CB_AGENT']) assert.ok(squad.includes(k), k);
-  assert.match(squad, /"agent" \(claude, the default; pi starts with MCP off per run; codex, opencode, opencode2 or agy start only where CB_MCP_GATE_OK names them\)/);
+  assert.match(squad, /"agent" \(claude, the default; pi starts with MCP off per run; codex, opencode, opencode2, agy or cursor start only where CB_MCP_GATE_OK names them\)/);
   assert.match(squad, /--dry-run only prints the plan, with a would fail line under a seat this machine could not start/);
 });
 
@@ -438,7 +438,7 @@ test('#660: OpenCode 2 is named in agent choices, model reporting and its MCP/ef
   }
   assert.match(cb(['help', 'models']).out, /opencode2 models/);
   assert.match(cb(['help', 'squad']).out, /opencode and opencode2 take none/);
-  assert.match(cb(['help', 'relay']).out, /codex, opencode, opencode2 and agy also need CB_MCP_GATE_OK/);
+  assert.match(cb(['help', 'relay']).out, /codex, opencode, opencode2, agy and cursor also need CB_MCP_GATE_OK/);
 });
 
 test('#660: memory help documents both project forms and tag relevance without changing scope precedence', () => {
