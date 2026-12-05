@@ -109,16 +109,16 @@ test('a board from before --fresh: cb run (no --fresh) still works, since fresh 
   // (the swap is undone below: a test database is reused, and applying the schema again neither drops job_add_new nor lets this
   // rename run twice; one a killed run left is dropped first)
   await sql.unsafe('drop function if exists cb.job_add_new');
-  await sql.unsafe('alter function cb.job_add(text, text, text, jsonb, bigint, text, text, text, int, boolean) rename to job_add_new');
+  await sql.unsafe('alter function cb.job_add(text, text, text, jsonb, bigint, text, text, text, int, boolean, jsonb, jsonb) rename to job_add_new');
   try {
     await sql.unsafe(`create function cb.job_add(project text, recipe text, sha text, params jsonb default '{}', task_id bigint default null, actor text default null,
       repo text default null, pin text default null, pr int default null) returns jsonb language sql as
-      $$ select cb.job_add_new(project, recipe, sha, params, task_id, actor, repo, pin, pr, false) $$`);
+      $$ select cb.job_add_new(project, recipe, sha, params, task_id, actor, repo, pin, pr, false, null, null) $$`);
     const plain = runCb(['run', 'test', '--pr', '12', '--json'], env);
     assert.equal(plain.code, 0, plain.err);
     assert.notEqual(runCb(['run', 'test', '--pr', '12', '--fresh'], env).code, 0, '--fresh is what an old board cannot do');
   } finally {
     await sql.unsafe('drop function if exists cb.job_add(text, text, text, jsonb, bigint, text, text, text, int)');
-    await sql.unsafe('alter function cb.job_add_new(text, text, text, jsonb, bigint, text, text, text, int, boolean) rename to job_add');
+    await sql.unsafe('alter function cb.job_add_new(text, text, text, jsonb, bigint, text, text, text, int, boolean, jsonb, jsonb) rename to job_add');
   }
 });

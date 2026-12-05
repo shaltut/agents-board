@@ -15,6 +15,7 @@ import { afterCounts, cut, logTail, mask, summarize } from './summary.ts';
 import { retryEbusy } from './test-retry.ts';
 import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
 import { reapWindows, stopOwnedWindows, type ReapRoot } from './runner-reap.ts';
+import { mergeOnMain } from './runner-merge.ts';
 
 const WIN = process.platform === 'win32';
 const SHA = /^[0-9a-f]{7,40}$/;
@@ -36,7 +37,7 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   try { return await mine; } finally { if (cacheLocks.get(key) === mine) cacheLocks.delete(key); }
 }
 
-export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; fresh?: unknown };
+export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; fresh?: unknown; train?: unknown };
 // requeue (#6368): the job's DB lane could not start its test stack because a host port is taken; the runner hands the job back
 // to the queue (job_requeue) and sets the lane aside. state and summary are what an older board would be told (an error).
 // superseded (#6430): the board already ended the job (cb.job_supersede answered 'superseded': a newer job covers its sha) and it was
@@ -380,6 +381,11 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   if (typeof j.sha !== 'string' || !SHA.test(j.sha) || !p || !recipe || !isLists(j.params)) return err('error: bad job row');
   const pr = j.pr === undefined || j.pr === null ? null : Number.isSafeInteger(j.pr) && (j.pr as number) > 0 ? (j.pr as number) : undefined;
   if (pr === undefined) return err('error: bad job row');
+  // #6647: a train is 2 to 10 distinct PR numbers and no single pr (the board's own rule, checked again: the row is not trusted)
+  const train = j.train === undefined || j.train === null ? null
+    : Array.isArray(j.train) && j.train.length >= 2 && j.train.length <= 10 && j.train.every((n) => Number.isSafeInteger(n) && n > 0)
+      && new Set(j.train).size === j.train.length && pr === null ? (j.train as number[]) : undefined;
+  if (train === undefined) return err('error: bad job row');
   // #4338: a path given from the repo root counts as the same path from the recipe's folder
   const params = relPaths(recipe, j.params);
   const bad = checkParams(recipe, params);
@@ -514,7 +520,13 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     if (ls.code !== 0 && ls.code !== 2) return err('error: could not fetch from origin');
   }
   let full: string;
-  if (pr === null) {
+  if (train) {
+    const t = await mergeOnMain(git, train, stop);
+    if (t === null) return null;
+    if ('error' in t) return err(t.error);
+    full = t.merge;
+    note.text = t.note;
+  } else if (pr === null) {
     const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
     if (stop.aborted) return null;
     if (rv.code !== 0) return err('error: push it first');
@@ -750,13 +762,13 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
 
 /** #6430, #6438: the branches of origin as the superseded check and the stale-base check both read them: every branch's tip by name
  *  (without refs/remotes/origin/; refs/remotes/origin/ alone, so a ref an earlier job planted under another remote's name never counts),
- *  and the default branch (origin/HEAD, else main or master; null: unknown). null when the branches cannot be listed. */
+ *  and the default branch (main, else master; null: neither). Never origin/HEAD: a job's code owns the slot's .git between the runner's
+ *  calls and the fetch never rewrites that symref, so a job could repoint it. null when the branches cannot be listed. */
 export async function originBranches(git: (args: string[], capture?: boolean) => Promise<{ code: number | null; out: string }>): Promise<{ tips: Map<string, string>; dflt: string | null } | null> {
   const list = await git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=3)', 'refs/remotes/origin/'], true);
   if (list.code !== 0) return null;
   const tips = new Map(list.out.split('\n').map((l) => l.trim().split(' ')).filter((w) => w.length === 2 && w[1] !== 'HEAD').map(([sha, name]) => [name!, sha!] as [string, string]));
-  const head = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
-  const dflt = head.code === 0 && head.out.trim() ? head.out.trim().replace(/^origin\//, '') : ['main', 'master'].find((n) => tips.has(n)) ?? null;
+  const dflt = ['main', 'master'].find((n) => tips.has(n)) ?? null;
   return { tips, dflt };
 }
 
