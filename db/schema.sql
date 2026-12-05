@@ -2544,8 +2544,8 @@ create or replace trigger huddles_notify after insert or update or delete on cb.
 -- another project, added by Ahmed or the huddle's lead). Null for a seat of the huddle's own project, for Ahmed and for a
 -- name with no session. A guest reads and says in the huddle and does nothing else there (cb._huddle_post).
 create function cb._huddle_guest(h cb.huddles, who text) returns text language sql stable as $$
-  select s.project from cb.sessions s where s.actor = who and who <> 'ahmed' and s.project is distinct from h.project
-   order by s.last_seen desc limit 1
+  select s.project from (select s2.project from cb.sessions s2 where s2.actor = who order by s2.last_seen desc limit 1) s
+   where who <> 'ahmed' and s.project is distinct from h.project
 $$;
 
 -- admin = Ahmed or the huddle project's lead (cb._is_lead: the lead role, whatever the name; #3746).
@@ -2563,7 +2563,7 @@ begin
   end if;
   insert into cb.events (actor, project, task_id, kind, summary, data)
   values (a, h.project, h.task_id, 'huddle', message,
-          jsonb_build_object('huddle', h.id, 'action', action) || coalesce(jsonb_build_object('guest_project', gp), '{}'))
+          jsonb_build_object('huddle', h.id, 'action', action) || case when gp is null then '{}'::jsonb else jsonb_build_object('guest_project', gp) end)
   returning id into new_id;
   return new_id;
 end $$;

@@ -94,3 +94,31 @@ test('#6367: the guest cannot cb tell a seat of the huddle project, in the huddl
   assert.equal(s.code, 0, s.err);
   assert.match(runCb(['huddle', 'show', id]).out, /BL@m \(guest from bd\): hello from the board lead/);
 });
+
+// round 2 (PR 426 review): the guest is the latest session's project, not any older row of another project
+test('#6367: a member with an older pane row in another project is no guest: unmarked, and it still closes', async () => {
+  const sql = await db();
+  const id = await seats(sql);
+  await sql`select cb.iam('m', 'w9:p9', 'IL@m', 'bd', 'builder')`;
+  await sql`update cb.sessions set last_seen = now() - interval '2 days' where machine = 'm' and pane = 'w9:p9'`;
+  await sql`select cb.huddle_say(${id}, 'from the lead', 'IL@m')`;
+  const lines = await sql`select actor, guest_project from cb.huddle_lines(${id}::bigint) where actor = 'IL@m'`;
+  assert.ok(lines.length > 0);
+  assert.deepEqual(lines.map((l: any) => l.guest_project), lines.map(() => null), 'no line of the lead is marked');
+  await sql`select cb.huddle_close(${id}, 'done', 'IL@m')`;
+});
+
+// a huddle event of a member carries no guest_project key at all (a json null would still be the key)
+test('#6367: a member\'s huddle line has no guest_project key, and a member whose only event is a huddle line is still listed', async () => {
+  const sql = await db();
+  const id = await seats(sql);
+  await sql`select cb.huddle_say(${id}, 'hello', 'IW@m')`;
+  const ev = await sql`select data from cb.events where kind = 'huddle' and actor = 'IW@m'`;
+  assert.ok(ev.length > 0);
+  for (const e of ev) assert.equal('guest_project' in e.data, false, 'no guest_project key on a member line');
+  // its pane row is gone and it has no other event this week: the huddle line keeps it listed
+  await sql`delete from cb.sessions where actor = 'IW@m'`;
+  await sql`delete from cb.events where actor = 'IW@m' and kind <> 'huddle'`;
+  const [{ o }] = await sql`select cb.sessions_overview('ih') as o`;
+  assert.equal(o.some((r: any) => r.actor === 'IW@m'), true, 'IW@m is listed');
+});
