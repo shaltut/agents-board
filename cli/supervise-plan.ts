@@ -104,15 +104,32 @@ export function mayBeLeaving(state: State, herdrLive: Set<string>): boolean {
 export const quotaWatched = (state: Pick<State, 'state'>) => (state.state ?? 'enabled') === 'enabled';
 
 /** #4787: the seats whose screen is read for a quota stop: this squad's seats and the lead, bound to this project, that
- *  herdr runs and does not show working (a quota stop ends the turn; a working seat's screen holds its own output). */
-export function quotaChecks(state: State, herdrStatus: Record<string, string>, herdrDown: Set<string>): Session[] {
+ *  herdr runs and does not show working (a quota stop ends the turn; a working seat's screen holds its own output).
+ *  #6689: and any live session bound to it, on any machine (a seat a lead started by hand, where the squad file names no
+ *  such machine). statusOf: herdr's status for the agent a session runs as (by its generated name, or the agent herdr
+ *  shows in its pane); omitted: by its generated name in herdrStatus. */
+export function quotaChecks(state: State, herdrStatus: Record<string, string>, herdrDown: Set<string>,
+  statusOf: (s: Session) => string | undefined = (s) => herdrStatus[herdrName(s.actor)]): Session[] {
   if (!quotaWatched(state)) return [];
   const mine = new Set(wantList(state.project, state.squad).map((w) => w.name));
   return state.sessions.filter((s) => {
-    const status = herdrStatus[herdrName(s.actor)] ?? '';
-    return (mine.has(s.actor) || s.role === 'lead') && (!s.bound || s.bound === state.project) && !s.closing
-      && !herdrDown.has(s.actor.split('@')[1]!) && (READY.has(status) || status === 'blocked');
+    const status = statusOf(s) ?? '';
+    return (mine.has(s.actor) || s.role === 'lead' || s.live) && (!s.bound || s.bound === state.project) && !s.closing
+      && !herdrDown.has(seatMachine(s)) && (READY.has(status) || status === 'blocked');
   });
+}
+
+/** The machine key a session is on: its name's, as the squad file keys machines. */
+export const seatMachine = (s: Pick<Session, 'actor' | 'machine'>) => s.actor.split('@')[1] || s.machine || '';
+
+/** #6689: the herdr a session's pane is on: its squad machine's; a machine the squad file does not name is this one when
+ *  it is (here: this machine's name), else the herdr machine of the same name (herdr labels are the board's machine
+ *  names, as macbook is). Undefined: a name that cannot be a herdr machine (it goes on herdr's command line). */
+export function herdrLabel(state: Pick<State, 'squad'>, s: Pick<Session, 'actor' | 'machine'>, here: string): string | null | undefined {
+  const key = seatMachine(s);
+  if (Object.hasOwn(state.squad.machines, key)) return state.squad.machines[key]!.herdr;
+  if (key.toLowerCase() === here.toLowerCase()) return null;
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(key) ? key : undefined;
 }
 
 type Runs = { agent: AgentKind; model: string; effort?: string };

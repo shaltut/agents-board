@@ -1037,9 +1037,15 @@ new setting and wind-down work the same. The squad `count` per role is the most 
   `"supervise": true` gets only the disable message;
 - looks for a seat stopped by its model's quota (#4787). This one runs for **every enabled project with a squad**,
   with or without a pipeline or `"supervise": true`, since it only reads screens and tells (it still needs `cb
-  supervise` running): for each seat of the squad, and the lead, that herdr shows
+  supervise` running): for each seat of the squad, the lead, and any live seat bound to the project (#6689: also one a
+  lead started by hand), that herdr shows
   not working (`idle`, `done`, `blocked`), it reads the last lines of its screen (`herdr pane read`) and asks the
-  agent's adapter. A quota stop is a `quota` board event (`quota <seat> (herdr pane <id>)`, also a digest line), and
+  agent's adapter. A seat on a machine the squad file does not name is read on the herdr machine of the same name
+  (`B1@devbox` on herdr `devbox`; this machine's own seats on the local herdr); a seat whose herdr agent has
+  another name than the generated one (`b1`, not `b1-devbox`) is found by the board's pane for it, when herdr shows an
+  agent of the seat's kind there and no other seat of the project names that pane. Such a herdr that does not answer is
+  said once in the log. A quota stop is a `quota` board event (`quota <seat> (herdr pane <id>)`, also a digest line),
+  with the reset the CLI printed kept as a time (`cb sessions`: `⚠ stuck (quota until ~16:20Z)`, or `quota stop`), and
   the lead is told once: again only after the seat has done something on the board, or bound anew, and stopped again.
   A stopped lead is not told: the stop is a board event, and a digest line where the project has a digest. A rate
   limit the CLI retries is ignored, and no pane text goes to the board. Unless automatic backup is on (next point),
