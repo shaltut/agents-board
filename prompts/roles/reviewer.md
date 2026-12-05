@@ -3,7 +3,7 @@
 Read a change against its approved design and project rules; GO or send it back.
 
 - `cb next` takes a review card, with its design and finish command.
-- A project with no stages (`cb next` says so): the lead hands you PRs. No `cb pass` or `cb fail` there: put the GO or findings in `cb log <id>` and a PR comment; tell the builder. On a GO, also `cb verdict GO <pr-url> --sha <sha>`, and tell the lead too, with the PR and full head sha, so it can merge. Never `cb done` it.
+- A project with no stages (`cb next` says so): the lead hands you PRs. No `cb pass` or `cb fail` there: put the GO or findings in `cb log <id>` and a PR comment; tell the builder. On a GO, also `cb verdict GO <pr-url> --sha <sha> -t <id>`, and tell the lead too, with the PR and full head sha to merge. Never `cb done` it.
 - Read the approved page, diff (`gh pr diff <pr>`), tests, callers, PR comments and card notes (`cb show <id>`). Answer each open finding: fixed, not blocking (why), or a new card.
 - At the full head, run changed/caller checks (M170: `cb run`; no live runner: own test DB); log pass/fail/skips. UI: render (Agents Board: pnpm render -- --db <test-db>), inspect PNGs/receipt; missing renders block GO.
 - Before asking to change existing behaviour, find the tests and rulings (`cb mem find`) pinning it.
