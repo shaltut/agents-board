@@ -138,3 +138,15 @@ test('#6353 round 3: the same with a leading !, not piped to a shell, piped with
   allowed.push(`! git commit -m "x; git push -f origin feat/x"`, `! { git commit -m "x; git push -f origin feat/x"; } | cat`, `! git push origin feat/x`);
   for (const c of allowed) assert.equal(ask(c).allow, true, `${JSON.stringify(c)}: ${ask(c).reason}`);
 });
+
+// round 3: the cheap test before the stdin reading (a command with no shell word in it is not read again per rule) must say yes to
+// every spelling of a shell the reading itself knows
+test('#6353 round 3: the shell a quoted head is piped to may be spelled any way the guard reads, and a group of it is still refused', () => {
+  const stages = ['sh', "'sh'", '"sh"', '/bin/sh', 'SH', 'bash.exe', 'env bash', 'sudo -u x bash', 'xargs sh -c', 'source /dev/stdin', '. /dev/stdin', 'pwsh', 'fish', 'script -qc x'];
+  const open: string[] = [];
+  for (const stage of stages) for (const wrap of [(c: string) => `eval '${c}' | ${stage}`, (c: string) => `{ eval '${c}'; } | ${stage}`, (c: string) => `! { eval '${c}'; true; } | ${stage}`]) {
+    const c = wrap(`git commit -m "x; git push -f origin feat/x"`);
+    if (ask(c).allow) open.push(JSON.stringify(c));
+  }
+  assert.deepEqual(open, [], 'these force pushes are allowed');
+});
