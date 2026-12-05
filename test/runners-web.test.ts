@@ -73,10 +73,14 @@ test('every state and every summary the board or runner writes itself maps to pl
     ['error', 'error: could not start pnpm', /Could not start pnpm/],
     ['error', 'error: the runner lost the board connection while claiming it', /lost its link/],
     ['error', 'error: runner fault: see cb job log 9', /log on the PC/],
+    // #6697: the runner's words for a run that ran nothing, without the counts after them
+    ['failed', 'nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?). 0 passed, 0 failed, 3 skipped.', /^Nothing ran: all 3 skipped \(.*provide it\?\)\.$/],
+    ['failed', 'nothing ran: no test file was found (check the file names and the recipe\'s folder). No test files found, exiting with code 0', /^Nothing ran: no test file was found \(check the file names and the recipe's folder\)\.$/],
   ];
   // the summaries cli/runner-job.ts and the schema write: each one above is still written somewhere
-  const sources = schema + readFileSync(join(root, 'cli', 'runner-job.ts'), 'utf8') + readFileSync(join(root, 'cli', 'recipes.ts'), 'utf8');
-  for (const s of ['error: push it first', 'error: could not fetch from origin', 'error: runner restarted', 'error: Docker is not running', 'error: not in the repo at', 'error: bad parameter', 'error: the runner lost the board connection', 'cancelled by ']) {
+  const sources = schema + readFileSync(join(root, 'cli', 'runner-job.ts'), 'utf8') + readFileSync(join(root, 'cli', 'recipes.ts'), 'utf8')
+    + readFileSync(join(root, 'cli', 'summary.ts'), 'utf8');
+  for (const s of ['nothing ran: ',  'error: could not fetch from origin', 'error: runner restarted', 'error: Docker is not running', 'error: not in the repo at', 'error: bad parameter', 'error: the runner lost the board connection', 'cancelled by ']) {
     assert.ok(sources.includes(s), `"${s}" is still written by the board or the runner`);
   }
   for (const [state, summary, want] of board) {

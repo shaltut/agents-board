@@ -809,7 +809,7 @@ a new volume and a restore, never just a new image tag.
 While the runner is live, squad seats run their heavy checks (type checks, test suites, builds, DB tests) on the PC:
 they queue them with `cb run` and get the result as a message. One runner serves all projects. Live: not paused or
 draining, and a beat in the last 90 s (`cb jobs` says it on its first line). The board queues nothing when no live
-runner offers the recipe, or for a session whose role the project's squad does not list (the lead always counts; Ahmed's
+runner offers the recipe, or for a session whose role the project's squad does not list (the lead and an architect of the project always count, #6674; Ahmed's
 "Run again" needs no seat): that session runs the check itself, in its own worktree (own `CB_TEST_DB`,
 `--test-concurrency=1`).
 
@@ -861,6 +861,12 @@ Set up, once, on the PC:
      `finally` step `node db/setup.ts --test --stop` stops it. A cluster left running anyway (a runner crash, a commit
      older than #4756) is stopped before the slot's next `git clean`, which cannot delete its open log; only a postmaster
      whose command line names that slot's `.pgdata` is stopped.
+   - A test job that ran nothing ends failed with exit 0 (#6697): every test skipped (a DB test that skips without
+     `DATABASE_URL`), no test file found (vitest's `passWithNoTests`, jest's `--passWithNoTests`), or no test at all.
+     The summary starts `nothing ran: all <n> skipped (...)`, `nothing ran: no test file was found (...)` or
+     `nothing ran: no test ran.`, then the counts. The runner reads counts from node:test, vitest and jest output; a
+     recipe whose output holds no counts (lint, build) is not judged. A recipe that may rightly skip everything (a smoke
+     that skips off its platform) sets `"passIfNothingRan": true`.
 3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise`: the supervisor
    validates runner.json with the code it loaded at start.
    Restart the runner by draining it, not by stopping it: `cb runner --drain` (the lead or the owner; it refuses any other seat, and says
@@ -927,7 +933,7 @@ What each result means:
 | `error: could not fetch from origin` | no network, or no access to the repo; or the cache clone ran past its 60-minute limit (the job log then says `the cache clone was stopped at its limit of 60 min`) | check git credentials on the PC; for the limit see the cache note under the repos list above |
 | `error: bad job row` | the job row is malformed | `cb job show <id>`; report it |
 | `error: runner fault: see cb job log <id>` | the runner itself failed | read the log, then the runner's pane |
-| `no tests ran: <summary>` | the command exited 0 but ran nothing | the file list or app is wrong |
+| `nothing ran: <why>. <summary>` | the command exited 0 but every test skipped, no test file was found, or no test ran | the file list or app is wrong, or the tests need a database or a setting the recipe does not give (use the project's DB recipe) |
 | `step <n> of <m> (<program>) exited <code>, but no test failed. Its last lines: ...` | the step's test counts show no failure, yet it exited non-zero (a crash after the run, a hook runner's own failure); the lines are that step's last output (stdout and stderr share the log) | read them, then `cb job log <id>`; queue again if it looks like a flake |
 | `summary withheld: see cb job log <id>` | the output looked sensitive, so none of it went to the board | read the log from the PC or the MacBook |
 

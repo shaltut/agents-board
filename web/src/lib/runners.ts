@@ -55,6 +55,7 @@ const KNOWN: [RegExp, (m: RegExpExecArray) => string][] = [
   [/^cancelled: the project was archived$/, () => 'Stopped because the project was archived.'],
   [/^error: push it first$|^error: not on a branch of origin$/, () => 'The commit is not on GitHub yet. Push it, then run again.'],
   [/^error: could not fetch from origin$/, () => 'Could not download the code.'],
+  [/^nothing ran: (.+?\.)(?= |$)/, (m) => `Nothing ran: ${m[1]}`], // #6697: every test skipped, no test file, or no test
   [/^error: runner restarted$/, () => 'Stopped because the runner restarted. Run it again.'],
   [/^error: timed out after (\d+) min$/, (m) => `Took longer than ${m[1]} minutes and was stopped.`],
   [/^error: Docker is not running$/, () => 'Docker was not running on the runner machine.'],

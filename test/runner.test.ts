@@ -96,6 +96,12 @@ const recipes = {
   // through an intermediary that is not libuv (as the pnpm shim, git.exe, docker.exe are): its child outlives it
   wrapped: { steps: [WIN ? ['cmd.exe', '/c', 'node', 'slow.mjs'] : ['sh', '-c', 'node slow.mjs']], timeout: 60 },
   zero: { steps: [node('-e', "console.log('ℹ pass 0'); console.log('ℹ fail 0')")], timeout: 60 },
+  // #6697: vitest that skipped every test (no DATABASE_URL), vitest with passWithNoTests that found no file, and a recipe that may
+  allskip: { steps: [node('-e', "console.log(' Test Files  1 skipped (1)'); console.log('      Tests  3 skipped (3)')")], timeout: 60 },
+  nofile: { steps: [node('-e', "console.log('No test files found, exiting with code 0')")], timeout: 60 },
+  nofile1: { steps: [node('-e', "console.log('No test files found, exiting with code 1'); process.exit(1)")], timeout: 60 },
+  mayskip: { steps: [node('-e', "console.log('      Tests  3 skipped (3)')")], timeout: 60, passIfNothingRan: true },
+  mixed: { steps: [node('-e', "console.log('      Tests  5 passed (5)'); console.log('No test files found, exiting with code 0')")], timeout: 60 },
   // #4922: the teardown says the test database was lost; printing it is all a recipe has to do
   lost: { steps: [node('fail.mjs')], timeout: 60, finally: [node('-e', "console.log('database lost: the test Postgres crashed (made up)')")] },
   // #4417: counts with nothing failing, then a non-zero exit (lefthook's program-script-tests: 542 passed, 0 failed, exit 1)
@@ -572,7 +578,26 @@ test('a row written around job_add is refused', async () => {
 test('zero tests is not a pass', async () => {
   const j = await ended(await add('zero'));
   assert.equal(j.state, 'failed');
-  assert.match(j.summary, /^no tests ran/);
+  assert.equal(j.summary, 'nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.');
+});
+
+test('every test skipped, or no test file found, is not a pass; a recipe may say it is (#6697)', async () => {
+  const all = await ended(await add('allskip'));
+  assert.equal(all.state, 'failed');
+  assert.equal(all.exit_code, 0);
+  assert.equal(all.summary, 'nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?). 0 passed, 0 failed, 3 skipped.');
+  const none = await ended(await add('nofile'));
+  assert.equal(none.state, 'failed');
+  assert.match(none.summary, /^nothing ran: no test file was found \(check the file names and the recipe's folder\)\. No test files found/);
+  const none1 = await ended(await add('nofile1'));
+  assert.equal(none1.state, 'failed');
+  assert.match(none1.summary, /^nothing ran: no test file was found/, 'a non-zero exit with no file found says so too');
+  const may = await ended(await add('mayskip'));
+  assert.equal(may.state, 'passed', may.summary);
+  assert.equal(may.summary, '0 passed, 0 failed, 3 skipped.');
+  const mixed = await ended(await add('mixed'));
+  assert.equal(mixed.state, 'passed', 'one package ran tests, another found no file: a pass');
+  assert.equal(mixed.summary, '5 passed, 0 failed, 0 skipped.');
 });
 
 test('an unreachable origin is an error, not a hang', async () => {
