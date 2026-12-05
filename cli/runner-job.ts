@@ -36,7 +36,7 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   try { return await mine; } finally { if (cacheLocks.get(key) === mine) cacheLocks.delete(key); }
 }
 
-export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown };
+export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown };
 export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string };
 type Ran = { code: number | null; out: string; timedOut: boolean; startFailed: boolean; stopped: boolean };
 // a job's log fd, its slot's pid record (<home>/state/slot-<n>.pids: the commands running now, pid → program) and the
@@ -322,9 +322,10 @@ export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
     mkdirSync(join(o.home, 'logs'), { recursive: true });
     mkdirSync(join(o.home, 'state'), { recursive: true });
     io.fd = openSync(log, 'a+');
-    const d = await steps(j, o, io, log);
+    const note = { text: '' }; // #6388: a PR job's merge and parents, first in whatever the job says
+    const d = await steps(j, o, io, log, note);
     // mask can lengthen the text and the board refuses over 1000: cut last
-    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask(d.text.replaceAll('\0', ''))) }; // Postgres text refuses NUL
+    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask((note.text + d.text).replaceAll('\0', ''))) }; // Postgres text refuses NUL
   } catch (e: any) {
     if (io.fd >= 0) try { writeSync(io.fd, `runner: ${e?.message ?? e}\n`); } catch {}
     return { state: 'error', exit_code: null, summary: `error: runner fault: see cb job log ${j.id}` };
@@ -335,7 +336,7 @@ export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   }
 }
 
-async function steps(j: JobRow, o: RunOpts, io: Io, log: string): Promise<Draft> {
+async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: string }): Promise<Draft> {
   const { cfg, home, slot, stop } = o;
   // 1. trust nothing in the row: sha shape, project, repo and recipe from this PC's own config, params a map of string
   // lists. A row without a repo (a board before #3703) is main.
@@ -346,6 +347,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string): Promise<Draft>
   if (proj && !p && typeof repo === 'string' && /^[a-z][a-z0-9-]{0,39}$/.test(repo)) return err(`error: bad job row: no repo ${repo} for ${j.project} on this PC`);
   const recipe = p && typeof j.recipe === 'string' && Object.hasOwn(p.recipes, j.recipe) ? p.recipes[j.recipe]! : undefined;
   if (typeof j.sha !== 'string' || !SHA.test(j.sha) || !p || !recipe || !isLists(j.params)) return err('error: bad job row');
+  const pr = j.pr === undefined || j.pr === null ? null : Number.isSafeInteger(j.pr) && (j.pr as number) > 0 ? (j.pr as number) : undefined;
+  if (pr === undefined) return err('error: bad job row');
   // #4338: a path given from the repo root counts as the same path from the recipe's folder
   const params = relPaths(recipe, j.params);
   const bad = checkParams(recipe, params);
@@ -479,13 +482,39 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string): Promise<Draft>
     if (stop.aborted) return null;
     if (ls.code !== 0 && ls.code !== 2) return err('error: could not fetch from origin');
   }
-  const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
-  if (stop.aborted) return null;
-  if (rv.code !== 0) return err('error: push it first');
-  const full = rv.out.trim();
-  const br = await git(['branch', '-r', '--contains', full], true);
-  if (stop.aborted) return null;
-  if (br.code !== 0 || !br.out.trim()) return err('error: not on a branch of origin');
+  let full: string;
+  if (pr === null) {
+    const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
+    if (stop.aborted) return null;
+    if (rv.code !== 0) return err('error: push it first');
+    full = rv.out.trim();
+    // refs/remotes/origin/ alone (#6388): the fetch prunes only origin, so a ref an earlier job's code planted under another remote's
+    // name in this clone must not count as a branch of origin
+    const br = await git(['for-each-ref', '--count=1', '--contains', full, '--format=%(refname)', 'refs/remotes/origin/'], true);
+    if (stop.aborted) return null;
+    if (br.code !== 0 || !br.out.trim()) return err('error: not on a branch of origin');
+  } else {
+    // #6388: GitHub's merge ref of the pull request (refs/pull/<n>/merge: the base tip merged with the head). Kept outside
+    // refs/remotes, so the merge commit itself never counts as "on a branch". The trust gate is on its two parents: each must
+    // be on a branch of origin (a fork's head is on none), so the job runs only code this repo's branches already hold
+    const pf = await git(['fetch', '--no-tags', 'origin', `+refs/pull/${pr}/merge:refs/cb-pr/${pr}`]);
+    if (stop.aborted) return null;
+    if (pf.code !== 0) return err(`error: PR #${pr} has no merge ref on origin (it conflicts with its base, or GitHub has not computed it yet): rebase it or try again in a minute`);
+    const ps = await git(['rev-list', '--parents', '-n', '1', `refs/cb-pr/${pr}`], true);
+    if (stop.aborted) return null;
+    const [merge, ...parents] = ps.out.trim().split(/\s+/);
+    if (ps.code !== 0 || !merge || parents.length !== 2 || ![merge, ...parents].every((x) => /^[0-9a-f]{40}$/.test(x))) {
+      return err(`error: the merge ref of PR #${pr} is not a merge of two commits: it is not run`);
+    }
+    for (const x of parents) {
+      const on = await git(['for-each-ref', '--count=1', '--contains', x, '--format=%(refname)', 'refs/remotes/origin/'], true);
+      if (stop.aborted) return null;
+      if (on.code !== 0 || !on.out.trim()) return err(`error: PR #${pr} is not from a branch of this repo (its head or base is on no branch of origin: a fork, or a deleted branch): its merge ref is not run`);
+    }
+    full = merge;
+    const asked = SHA.test(j.sha) && !/^0+$/.test(j.sha) && !parents[1]!.startsWith(j.sha.toLowerCase());
+    note.text = `PR #${pr} merge ${merge.slice(0, 12)} = base ${parents[0]!.slice(0, 12)} + head ${parents[1]!.slice(0, 12)}${asked ? ` (the PR head moved since it was queued at ${j.sha.slice(0, 12)})` : ''}. `;
+  }
   // #3776: a link a job left in the worktree (a junction over a tracked folder survives checkout --force on Windows) would
   // let the clean delete what it points at, outside the slot. Every link goes first; the checkout puts tracked ones back.
   const links = dropLinks(dir);
