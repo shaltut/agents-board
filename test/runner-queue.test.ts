@@ -74,17 +74,44 @@ test('a lead moves only its own project\'s jobs, and only among them: other proj
   const d1 = await add('B1@mac'), o1 = await add('B2@mac', 'test', 'other'), d2 = await add('B1@mac', 'test', 'demo', 'b.ts');
   await session`select cb.job_move(${d2.id}, 'next', 'L1@pc')`;
   assert.deepEqual(await order(), [d2.id, o1.id, d1.id], 'd2 takes d1\'s place; the other project\'s job stays second');
-  await assert.rejects(session`select cb.job_move(${o1.id}, 'next', 'L1@pc')`, /only Ahmed or the lead of other/);
-  await assert.rejects(session`select cb.job_move(${d1.id}, 'next', 'L2@pc')`, /only Ahmed or the lead of demo/);
+  await assert.rejects(session`select cb.job_move(${o1.id}, 'next', 'L1@pc')`, /only Ahmed, the lead or an architect of other/);
+  await assert.rejects(session`select cb.job_move(${d1.id}, 'next', 'L2@pc')`, /only Ahmed, the lead or an architect of demo/);
   // review I1: a role-less orch session bound to the project is its lead (cb._is_lead), as job_cancel has it
   await session`select cb.job_move(${d1.id}, 'next', 'orch@x')`;
   assert.deepEqual(await order(), [d1.id, o1.id, d2.id], 'orch@x swapped its project\'s two jobs; the other project\'s stays second');
-  await assert.rejects(session`select cb.job_move(${d1.id}, 'next', 'B1@mac')`, /only Ahmed or the lead/, 'the asker is not a manager');
+  await assert.rejects(session`select cb.job_move(${d1.id}, 'next', 'B1@mac')`, /only Ahmed, the lead or an architect/, 'the asker is not a manager');
   await assert.rejects(session`select cb.job_move(${d1.id}, 'next', 'ahmed')`, /only Ahmed's dashboard/);
-  await assert.rejects(sql`select cb.job_move(${d1.id}, 'next', 'cai')`, /only Ahmed or the lead/, 'another admin on the dashboard');
+  await assert.rejects(sql`select cb.job_move(${d1.id}, 'next', 'cai')`, /only Ahmed, the lead or an architect/, 'another admin on the dashboard');
   await assert.rejects(sql`select cb.job_move(${d1.id}, 'sideways', 'ahmed')`, /next, up, down or back/);
   await sql`select cb.job_move(${o1.id}, 'next', 'ahmed')`; // Ahmed moves over the whole queue
   assert.equal((await order())[0], o1.id);
+});
+
+// Q4027 (Ahmed, 5 Dec: Allow architects): an architect seat of the project moves that project's waiting jobs, as its lead does
+test('an architect of the project moves its jobs (next, up, down, back), never another project; a builder, reviewer or qa cannot; the lead and Ahmed still can', async () => {
+  const { sql, session, add, order } = await setup();
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values
+    ('pc','p8','A1@pc','demo','architect'), ('pc','p9','A2@pc','other','architect'), ('mac','p10','R1@mac','demo','reviewer'), ('mac','p11','Q1@mac','demo','qa')`;
+  const d1 = await add('B1@mac'), d2 = await add('B1@mac', 'test', 'demo', 'b.ts'), d3 = await add('B1@mac', 'test', 'demo', 'c.ts'), o1 = await add('B2@mac', 'test', 'other');
+  const move = (id: number, place: string, who: string) => session`select cb.job_move(${id}, ${place}, ${who}) as r`.then((r: any) => r[0].r);
+  assert.deepEqual(await order(), [d1.id, d2.id, d3.id, o1.id].sort((x, y) => x - y));
+  await move(d3.id, 'next', 'A1@pc');
+  assert.equal((await order())[0], d3.id, 'next');
+  await move(d3.id, 'down', 'A1@pc');
+  assert.equal((await order()).indexOf(d3.id), 1, 'down');
+  await move(d3.id, 'up', 'A1@pc');
+  assert.equal((await order())[0], d3.id, 'up');
+  await move(d3.id, 'back', 'A1@pc');
+  assert.equal((await order()).filter((id: number) => id !== o1.id).at(-1), d3.id, 'back: last among its own project\'s jobs');
+  const before = await order();
+  // another project's job, and another project's architect
+  await assert.rejects(move(o1.id, 'next', 'A1@pc'), /only Ahmed, the lead or an architect of other/);
+  await assert.rejects(move(d1.id, 'next', 'A2@pc'), /only Ahmed, the lead or an architect of demo/);
+  for (const who of ['B1@mac', 'R1@mac', 'Q1@mac']) await assert.rejects(move(d1.id, 'next', who), /only Ahmed, the lead or an architect of demo/, who);
+  assert.deepEqual(await order(), before, 'the refused moves changed nothing');
+  await move(d1.id, 'next', 'L1@pc');
+  await sql`select cb.job_move(${d2.id}, 'next', 'ahmed')`;
+  assert.equal((await order())[0], d2.id);
 });
 
 test('a moved job no longer waiting is refused; a DB job moved to the front waits for a lane while plain jobs start', async () => {
