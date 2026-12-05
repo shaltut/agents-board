@@ -3916,18 +3916,21 @@ const OTHER_SCRIPT = String.raw`node(?:\.exe)?(?:[ \t]+--input-type=\w+)?|(?:den
 const SCRIPT_CALL = String.raw`(?:${PYTHON_SCRIPT}|${OTHER_SCRIPT})(?:[ \t]+-(?=[ \t<])(?:[ \t]+${PLAIN_ARG})*)?`;
 // The word read in such a script's text is not the shell's builtin: a child process cannot set its parent's variables.
 // So the taker walk (read, mapfile, printf -v, getopts) skips that body, and only that: every other rule still reads it.
-// The header must be the command's first line, after at most a few commands joined by && that can rename nothing (cd, pwd,
-// ls, git, echo, true, date) with literal words (#6375: cd x && git branch --show-current && python3 - <<'E'): anything else
-// before it could give the interpreter's name to a function, an alias or a file on PATH, or hold the line inside a string
+// The header must be the command's first line, after at most a cd to a literal path: anything else before it could give
+// the interpreter's name to a function or an alias, or hold the line inside a string
 const LITERAL_PATH = String.raw`(?:[A-Za-z0-9_./:=,@%+~-]+|\x27[^\x27\n]*\x27|\x22[^\x22$\x60\x5c\n]*\x22)`;
-const HEADER_LEAD = String.raw`(?:(?:cd|pwd|ls|git|echo|true|date)(?:[ \t]+${LITERAL_PATH})*[ \t]*&&[ \t]*)*`;
-const BODY_HEADER = new RegExp(String.raw`^[ \t]*${HEADER_LEAD}${SCRIPT_CALL}[ \t]*<<-?[ \t]*([\x22\x27])(\w+)\1[ \t]*$`);
+const BODY_HEADER = new RegExp(String.raw`^[ \t]*(?:cd[ \t]+${LITERAL_PATH}[ \t]*&&[ \t]*)?${SCRIPT_CALL}[ \t]*<<-?[ \t]*([\x22\x27])(\w+)\1[ \t]*$`);
 const BODY_HEADER_ANY = new RegExp(BODY_HEADER.source.replace(String.raw`([\x22\x27])(\w+)\1`, String.raw`([\x22\x27]?)(\w+)\1`));
+// #6375: for the fresh-environment and git readers (not #4949's taker walk, whose test pins true && python3 as read), a few
+// commands joined by && that can rename nothing (cd, pwd, ls, git, echo, true, date) with literal words may stand before the
+// header (cd x && git branch --show-current && python3 - <<'E')
+const HEADER_LEAD = String.raw`(?:(?:cd|pwd|ls|git|echo|true|date)(?:[ \t]+${LITERAL_PATH})*[ \t]*&&[ \t]*)*`;
+const BODY_HEADER_LED = new RegExp(String.raw`^[ \t]*${HEADER_LEAD}${SCRIPT_CALL}[ \t]*<<-?[ \t]*([\x22\x27])(\w+)\1[ \t]*$`);
 // the body of such a heredoc and the command without it, or null. unquoted (#6375): an unquoted delimiter counts too when the body
-// holds no $( or backtick, so the shell runs nothing of it
-function scriptBody(command, unquoted = false) {
+// holds no $( or backtick, so the shell runs nothing of it. led: the header may follow HEADER_LEAD
+function scriptBody(command, unquoted = false, led = false) {
   const nl = command.indexOf('\n');
-  const header = nl < 0 ? null : (unquoted ? BODY_HEADER_ANY : BODY_HEADER).exec(command.slice(0, nl));
+  const header = nl < 0 ? null : (led ? BODY_HEADER_LED : unquoted ? BODY_HEADER_ANY : BODY_HEADER).exec(command.slice(0, nl));
   if (!header) return null;
   for (let at = nl + 1, end; at < command.length; at = end + 1) {
     end = command.indexOf('\n', at);
@@ -4914,7 +4917,7 @@ function scriptRunsNothing(split) {
   return JS_HEADER.test(split.header) && !JS_REACH.test(split.body);
 }
 const freshEnvOutsideScript = (raw, hosts, role, deployHost) => {
-  const split = scriptBody(raw);
+  const split = scriptBody(raw, false, true);
   return freshEnv(split && scriptRunsNothing(split) ? split.outside : raw, hosts, role, deployHost);
 };
 const FRESH_ENV = (what) => `starting a process with a fresh environment (${what}): another user (sudo, su), a login to this machine, a scheduler (at, cron, systemd-run, schtasks, launchctl), WSL, WMI, or a pane that tmux, screen or herdr starts or types into gives it an environment without CB_ROLE and CB_AGENT, so it runs outside the seat with the dangerous-command rules only. Run the command in this pane itself; for a change to how your seat runs: cb ask`;
@@ -7116,7 +7119,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   // #6375: the body of a quoted heredoc that a script interpreter reads (python3 - <<'E', as #4949 places it) is that language's
   // text, which no shell fills in, so `${a} ${b}` there is no program and argument, when the script can start no process (one
   // that can, os.system("$G $H"), hands such words to a shell). Every other git rule still reads the body
-  const split = scriptBody(String(command ?? ''));
+  const split = scriptBody(String(command ?? ''), false, true);
   const git = split && scriptRunsNothing(split) ? gitScan(command, false) ?? gitScan(split.outside, true) : gitScan(command, true);
   if (git) return git;
   // #5251: the same programs run by their own name or path (git-remote-https, /usr/lib/git-core/git-receive-pack, git-http-push.exe),
