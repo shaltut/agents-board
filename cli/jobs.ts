@@ -1,5 +1,6 @@
 // cb run / jobs / job: queue checks on the PC runner, read the queue and the logs. Logic lives here, cb.ts only dispatches.
 import { call } from './board.ts';
+import { gb } from './free-memory.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const MAX_WAIT_MS = 30 * 60_000;
@@ -155,6 +156,10 @@ export function liveLine(runners: any[], project: string | null) {
 // a queued pinned job whose runner cannot take it says so on its line (the first line's "runner: live" is any runner)
 const pinWhy = (j: any, runners: any[]) => { const w = j.state === 'queued' ? pinProblem(j, runners) : null; return w ? `: ${w.replace(/^is /, '')}` : ''; };
 
+// #6673: a runner that starts no DB job for want of free memory says so on its runner line (cli/runner.ts, cb.runner_memory)
+const heldWords = (h: { free_mb: number; min_mb: number } | null | undefined) =>
+  h ? `; no DB job starts there: ${gb(h.free_mb)} GB of memory free, it keeps ${gb(h.min_mb)} GB free` : '';
+
 export async function jobsCmd(sql: any, project: string | null): Promise<Result> {
   const l = await call('jobs_list', { project }, sql);
   const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}${j.pin && !j.runner ? `, pinned to ${shownRunner(j.pin)}${pinWhy(j, l.runners)}` : ''}`);
@@ -167,7 +172,7 @@ export async function jobsCmd(sql: any, project: string | null): Promise<Result>
     else for (const [repo, rl] of m) lines.push(`recipes (${project ? repo : `${p}/${repo}`}): ${rl}`);
   }
   if (!l.runners.length) lines.push('no runner has connected: start cb runner on the PC');
-  else lines.push(`runners: ${l.runners.map((r: any) => `${shownRunner(r.name)} (seen ${new Date(r.last_seen).toISOString().slice(0, 19)}Z)`).join(', ')}`);
+  else lines.push(`runners: ${l.runners.map((r: any) => `${shownRunner(r.name)} (seen ${new Date(r.last_seen).toISOString().slice(0, 19)}Z${heldWords(r.db_held)})`).join(', ')}`);
   return { out: lines.join('\n'), json: l, code: 0 };
 }
 

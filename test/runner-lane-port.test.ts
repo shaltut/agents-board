@@ -40,7 +40,7 @@ git('commit', '-qm', 'fixtures');
 git('push', '-q', 'origin', 'main');
 const sha = git('rev-parse', 'HEAD');
 let seq = 0;
-async function dbJob(mode: string, lane: number | undefined = 2, step = 0) {
+async function dbJob(mode: string, lane: number | undefined = 2, step = 0, memHeld?: () => string | null) {
   const id = ++seq, project = `lane-${id}`;
   const cfg = loadConfig(JSON.stringify({ slots: 2, dbLanes: 2, laneEnv: ['TEST_STACK_PROJECT', 'TEST_STACK_PG_PORT'], log: { host: '127.0.0.1', port: 1, peers: [] }, projects: {
     [project]: { base: join(root, 'slots'), git: origin, lockfile: 'lock.txt', install: ['node', '-e', 'void 0'], installTimeout: 60,
@@ -48,7 +48,7 @@ async function dbJob(mode: string, lane: number | undefined = 2, step = 0) {
         env: { MODE: mode, TEST_STACK_PROJECT: 'it-{lane}', TEST_STACK_PG_PORT: '5544{lane}' } } } },
   } }));
   const result = await runJob({ id, project, recipe: 'itest', sha, params: {} },
-    { cfg, home, slot: 1, lane, stop: new AbortController().signal, dockerInfo: ['node', '-e', 'void 0'] });
+    { cfg, home, slot: 1, lane, stop: new AbortController().signal, dockerInfo: ['node', '-e', 'void 0'], memHeld });
   return { result, log: readFileSync(join(home, 'logs', `${id}.log`), 'utf8') };
 }
 
@@ -95,4 +95,20 @@ test('a taken port that is not one of its own lane ports fails the job as before
 test('docker 28 wording of a taken lane port is handed back too', async () => {
   const { result } = await dbJob('bind28', 1);
   assert.deepEqual(result!.requeue, { lane: 1, port: '55441' });
+});
+
+// #6673: memory is read again just before a DB job's stack comes up (its stack turn), as jobs claimed together all saw the same
+// free memory at claim time: under the minimum, the job is handed back for another runner and its lane is not set aside
+test('a DB job whose stack would start while free memory is under the minimum is handed back before its stack-up', async () => {
+  const note = 'free memory 9.6 GB is under the 16 GB this runner keeps free (runner.json minFreeMb)';
+  const { result, log } = await dbJob('ok', 2, 0, () => note);
+  assert.ok(result);
+  assert.deepEqual(result.requeue, { lane: 2, port: null, memory: true });
+  assert.equal(result.state, 'error', 'a runner that does not know requeue ends it as an error, as before');
+  assert.equal(result.summary, `DB lane 2 did not start its test stack: ${note}`);
+  assert.match(log, /runner: DB lane 2 did not start its test stack: free memory 9\.6 GB is under the 16 GB/);
+  assert.doesNotMatch(log, /ℹ pass 1/, 'the stack-up step never ran');
+  const ok = await dbJob('ok', 2, 0, () => null);
+  assert.equal(ok.result!.state, 'passed');
+  assert.equal(ok.result!.requeue, undefined);
 });

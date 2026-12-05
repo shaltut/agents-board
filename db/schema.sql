@@ -6772,6 +6772,8 @@ alter table cb.jobs add column if not exists pos bigint;
 alter table cb.jobs add column if not exists pin text;
 -- #6368: how many times a runner handed the job back to the queue (a DB lane's host port was taken)
 alter table cb.jobs add column if not exists requeues int not null default 0;
+-- #6673: when the requester was told its DB job waits on a runner short of free memory (once a job; cb.runner_beat)
+alter table cb.jobs add column if not exists memory_told_at timestamptz;
 -- #6388: a pull request number: the runner runs GitHub's merge ref of it (refs/pull/<n>/merge). sha then holds the head the requester
 -- saw, or all zeros when it gave none
 alter table cb.jobs add column if not exists pr int;
@@ -6805,6 +6807,12 @@ alter table cb.runners add column if not exists caps text[] not null default '{}
 -- Postgres containers that initialise together miss their health deadline
 alter table cb.runners add column if not exists stack_gap_set int;
 select cb._ensure_check('cb.runners', 'runners_stack_gap_set_check', $c$stack_gap_set between 0 and 300$c$);
+-- #6673: the runner starts no DB-lane job while its machine's free memory is under its minimum (runner.json minFreeMb); it says
+-- so here (cb.runner_memory) with both numbers in MB, so the page and cb jobs give the reason. Null: it is not holding DB jobs.
+alter table cb.runners add column if not exists db_held_free_mb int;
+alter table cb.runners add column if not exists db_held_min_mb int;
+-- when this stretch of holding DB jobs began (a new number within it keeps it): after 30 minutes the requesters are told
+alter table cb.runners add column if not exists db_held_since timestamptz;
 -- A project's lead (or Ahmed) holds that project's waiting jobs; the shared runner keeps serving every other project.
 create table if not exists cb.job_holds (
   project text primary key references cb.projects(slug) on update cascade on delete cascade,
@@ -6827,6 +6835,7 @@ drop function if exists cb.job_supersede cascade;
 drop function if exists cb.runner_hello cascade;
 drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
+drop function if exists cb.runner_memory cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
 drop function if exists cb.job_requeue cascade;
@@ -7084,7 +7093,8 @@ begin
     'jobs', coalesce((select jsonb_agg(to_jsonb(j) order by coalesce(j.pos, j.id), j.id) from cb.jobs j -- claim order (#4527)
                       where j.state in ('queued','running') and (p is null or j.project = p)), '[]'::jsonb),
     -- live, by the board's clock (#4943): cb jobs says it first
-    'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen, 'mode', r.mode, 'live', cb._runner_live(r), 'caps', r.caps, 'recipes',
+    'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen, 'mode', r.mode, 'live', cb._runner_live(r), 'caps', r.caps,
+                  'db_held', case when r.db_held_free_mb is not null then jsonb_build_object('free_mb', r.db_held_free_mb, 'min_mb', r.db_held_min_mb) end, 'recipes',
                   coalesce((select jsonb_agg(jsonb_build_object('project', rr.project, 'repo', rr.repo, 'recipe', rr.recipe, 'params', rr.params, 'db', rr.db)
                             order by rr.project, rr.repo, rr.recipe) from cb.runner_recipes rr where rr.runner = r.name), '[]'::jsonb))
                   order by r.name) from cb.runners r), '[]'::jsonb));
@@ -7210,6 +7220,7 @@ begin
   values (runner, log_url, now(), now(), slots, db_lanes, left(setting_refused, 300), coalesce(case when jsonb_typeof(runner_hello.caps) = 'array' then array(select jsonb_array_elements_text(runner_hello.caps)) end, '{}'))
   on conflict (name) do update set log_url = excluded.log_url, started_at = now(), last_seen = now(),
     slots = excluded.slots, db_lanes = excluded.db_lanes, setting_refused = excluded.setting_refused, caps = excluded.caps,
+    db_held_free_mb = null, db_held_min_mb = null, db_held_since = null, -- #6673: a new start reads its memory afresh
     mode = case when cb.runners.mode = 'draining' then 'on' else cb.runners.mode end,
     mode_by = case when cb.runners.mode = 'draining' then null else cb.runners.mode_by end,
     mode_at = case when cb.runners.mode = 'draining' then now() else cb.runners.mode_at end;
@@ -7243,9 +7254,41 @@ begin
 end $$;
 
 create function cb.runner_beat(runner text) returns void language plpgsql as $$
+declare j cb.jobs; rn cb.runners;
 begin
   perform cb._runner_only();
-  update cb.runners r set last_seen = now() where r.name = runner_beat.runner;
+  update cb.runners r set last_seen = now() where r.name = runner_beat.runner returning r.* into rn;
+  -- #6673: this runner has held DB jobs for want of free memory for 30 minutes: a DB job it offers that has waited as long, and that
+  -- no other live runner not holding them offers, may never start here. Its requester is told once, so a waiting session decides.
+  if rn.db_held_since is null or rn.db_held_since > now() - interval '30 minutes' then return; end if;
+  for j in update cb.jobs x set memory_told_at = now()
+           where x.state = 'queued' and x.memory_told_at is null and x.created_at <= now() - interval '30 minutes'
+             and exists (select 1 from cb.runner_recipes rr where rr.runner = rn.name and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe and rr.db)
+             and not exists (select 1 from cb.runner_recipes rr join cb.runners o on o.name = rr.runner
+                              where rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe and o.name <> rn.name
+                                and cb._runner_live(o) and o.db_held_free_mb is null)
+           returning x.* loop
+    begin
+      perform cb.tell(j.requester, format('job #%s %s%s is still waiting: %s has had too little free memory to start a DB job for over 30 min (%s GB free, it keeps %s GB free), and no other live runner offers it. It starts when memory frees; or cb job cancel %s and run it yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)',
+        j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end, rn.name,
+        regexp_replace(to_char(rn.db_held_free_mb / 1024.0, 'FM9999990.0'), '\.0$', ''), regexp_replace(to_char(rn.db_held_min_mb / 1024.0, 'FM9999990.0'), '\.0$', ''), j.id), 'runner');
+    exception when others then null; -- a tell that fails never takes the beat with it
+    end;
+  end loop;
+end $$;
+
+-- #6673: the runner holds its DB jobs back for want of free memory (free_mb under min_mb), or no longer does (both null). Written
+-- only when it changes: the page's channel fires on any update of these columns, even one that changes no row.
+create function cb.runner_memory(runner text, free_mb int, min_mb int) returns void language plpgsql as $$
+begin
+  perform cb._runner_only();
+  if (free_mb is null) <> (min_mb is null) or free_mb < 0 or min_mb < 0 then raise exception 'free_mb and min_mb are whole MB, 0 or more, or both null'; end if;
+  if exists (select 1 from cb.runners r where r.name = runner_memory.runner
+               and (r.db_held_free_mb, r.db_held_min_mb) is distinct from (free_mb, min_mb)) then
+    update cb.runners r set db_held_free_mb = free_mb, db_held_min_mb = min_mb,
+      db_held_since = case when free_mb is null then null when r.db_held_free_mb is null then now() else r.db_held_since end
+     where r.name = runner_memory.runner;
+  end if;
 end $$;
 
 -- #4527: nothing while the runner is paused or draining; nothing past Ahmed's slot setting, and no DB job past his lane
@@ -7312,8 +7355,9 @@ end $$;
 -- queued again with no runner and no start, at its old place (pos and id are untouched), so another lane or runner takes it. Only
 -- from running, by the runner that holds it: 'queued'; else 'gone' (it ended or moved meanwhile). The 4th hand-back answers 'cap'
 -- and leaves the job running: the runner then ends it as an error, so a job that no lane can start does not circle for ever.
--- reason is kept as the summary until the job ends, for cb job show.
-create function cb.job_requeue(id bigint, runner text, reason text) returns text language plpgsql as $$
+-- reason is kept as the summary until the job ends, for cb job show. counted false (#6673): handed back for too little free memory,
+-- the machine's state and no fault of the job: it neither counts toward the cap nor answers 'cap', so it never ends a job as an error.
+create function cb.job_requeue(id bigint, runner text, reason text, counted boolean default true) returns text language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; hit text;
 begin
@@ -7323,8 +7367,9 @@ begin
   if hit is not null then raise exception 'the reason looks like %; the board keeps no such text', hit; end if;
   select * into j from cb.jobs x where x.id = job_requeue.id and x.state = 'running' and x.runner = job_requeue.runner for update;
   if not found then return 'gone'; end if;
-  if j.requeues >= 3 then return 'cap'; end if;
-  update cb.jobs x set state = 'queued', runner = null, started_at = null, requeues = x.requeues + 1, summary = job_requeue.reason where x.id = j.id;
+  if coalesce(counted, true) and j.requeues >= 3 then return 'cap'; end if;
+  update cb.jobs x set state = 'queued', runner = null, started_at = null, requeues = x.requeues + case when coalesce(counted, true) then 1 else 0 end,
+    summary = job_requeue.reason where x.id = j.id;
   perform pg_notify('cb_jobs', j.id::text);
   return 'queued';
 end $$;
@@ -7394,7 +7439,8 @@ create function cb.board_now() returns timestamptz language sql stable as $$ sel
 -- whole queue and every place number stay the machine's, so a wait still makes sense. why: the first reason that stops
 -- the job: its project gets no work (#4559: no hold release or runner state would start it), else, over the runners
 -- that offer it, the least stopped one counted: held, no runner, not answering (3 minutes
--- without a beat, the supervisor's threshold), paused or draining, no DB lane free, no slot free; else it starts next.
+-- without a beat, the supervisor's threshold), paused or draining, no DB lane free, too little free memory for a DB job (#6673),
+-- no slot free; else it starts next.
 -- A slot or lane count is the lower of what the runner reported and Ahmed's setting (either may be unknown).
 create function cb.runner_queue(project text default null, hours int default 24) returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
@@ -7407,6 +7453,7 @@ begin
       where x.state = 'running' group by x.runner
     ), rs as (
       select r.name, r.last_seen, r.started_at, r.mode, r.mode_by, r.mode_at, r.slots, r.db_lanes, r.slots_set, r.lanes_set, r.set_by, r.set_at,
+        r.db_held_free_mb, r.db_held_min_mb,
         coalesce(r.setting_refused is not null and r.started_at >= r.set_at, false) as setting_refused,
         r.last_seen > now() - interval '3 minutes' as alive, coalesce(run.busy, 0) as busy, coalesce(run.busy_db, 0) as busy_db,
         least(r.slots, r.slots_set) as cap, least(r.db_lanes, r.lanes_set) as lanes
@@ -7421,11 +7468,12 @@ begin
            from cb.projects pr where pr.slug = q.project and pr.state <> 'enabled'),
         (select jsonb_build_object('reason', 'held', 'by', hd.held_by, 'at', hd.held_at) from cb.job_holds hd where hd.project = q.project),
         (select why from (
-           select case when not rs.alive then 5 when rs.mode <> 'on' then 4 when q.db and rs.busy_db >= rs.lanes then 3
+           select case when not rs.alive then 5 when rs.mode <> 'on' then 4 when q.db and (rs.busy_db >= rs.lanes or rs.db_held_free_mb is not null) then 3
                        when rs.busy >= rs.cap then 2 else 1 end as rank,
                   case when not rs.alive then jsonb_build_object('reason', 'down', 'runner', rs.name, 'since', rs.last_seen)
                        when rs.mode <> 'on' then jsonb_build_object('reason', rs.mode, 'runner', rs.name, 'by', rs.mode_by, 'at', rs.mode_at)
                        when q.db and rs.busy_db >= rs.lanes then jsonb_build_object('reason', 'lane', 'busy', rs.busy_db, 'of', rs.lanes)
+                       when q.db and rs.db_held_free_mb is not null then jsonb_build_object('reason', 'memory', 'runner', rs.name, 'free_mb', rs.db_held_free_mb, 'min_mb', rs.db_held_min_mb)
                        when rs.busy >= rs.cap then jsonb_build_object('reason', 'slot', 'busy', rs.busy, 'of', rs.cap)
                        else jsonb_build_object('reason', 'next') end as why
            from rs join cb.runner_recipes rr on rr.runner = rs.name and rr.project = q.project and rr.repo = q.repo and rr.recipe = q.recipe
@@ -7583,7 +7631,7 @@ begin
 end $$;
 create or replace trigger jobs_queue_notify after insert or update or delete on cb.jobs
   for each statement execute function cb.queue_notify();
-create or replace trigger runners_queue_notify after insert or delete or update of mode, slots, db_lanes, slots_set, lanes_set, setting_refused on cb.runners
+create or replace trigger runners_queue_notify after insert or delete or update of mode, slots, db_lanes, slots_set, lanes_set, setting_refused, db_held_free_mb, db_held_min_mb on cb.runners
   for each statement execute function cb.queue_notify();
 create or replace trigger job_holds_queue_notify after insert or update or delete on cb.job_holds
   for each statement execute function cb.queue_notify();

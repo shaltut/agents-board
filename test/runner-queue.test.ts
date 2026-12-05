@@ -4,6 +4,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { postgres } from './helpers.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
+import { jobsCmd } from '../cli/jobs.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -313,4 +314,64 @@ test('the page\'s channel: adding, claiming and finishing a job notify cb_queue;
   await runner`select cb.job_finish(${j.id}, 'pc', 'passed', 0, 'ok')`;
   await settle();
   assert.ok(heard.length >= 2);
+});
+
+// #6673: a runner short of free memory claims no DB job (cli/runner.ts) and tells the board, so the page and cb jobs say why a DB job waits
+test('a runner short of free memory: its DB jobs wait for memory, plain jobs do not; cb jobs names it; cleared, and a restart clears it', async () => {
+  const { sql, runner, session, add, queue } = await setup();
+  const it = await add('B1@mac', 'itest'), t = await add('B1@mac', 'test', 'demo', 'b.ts');
+  const why = async (id: number) => (await queue()).waiting.find((w: any) => w.id === id).why;
+  const heard: string[] = [];
+  const listener = conn('listener');
+  await listener.listen('cb_queue', (x: string) => heard.push(x));
+  const settle = () => new Promise((r) => setTimeout(r, 150));
+  await runner`select cb.runner_memory('pc', 9830, 16384)`;
+  await settle();
+  assert.deepEqual(heard, ['runners'], 'the page refreshes');
+  assert.deepEqual(await why(it.id), { reason: 'memory', runner: 'pc', free_mb: 9830, min_mb: 16384 });
+  assert.equal((await why(t.id)).reason, 'next', 'a plain job is not held by memory');
+  const pc = (await queue()).runners.find((r: any) => r.name === 'pc');
+  assert.deepEqual([pc.db_held_free_mb, pc.db_held_min_mb], [9830, 16384]);
+  const listed = (await sql`select cb.jobs_list('demo') as l`)[0].l.runners.find((r: any) => r.name === 'pc');
+  assert.deepEqual(listed.db_held, { free_mb: 9830, min_mb: 16384 });
+  assert.match((await jobsCmd(sql, 'demo')).out, /^runners: pc \(seen [^)]*; no DB job starts there: 9\.6 GB of memory free, it keeps 16 GB free\)$/m);
+  heard.length = 0;
+  await runner`select cb.runner_memory('pc', 9830, 16384)`;
+  await settle();
+  assert.deepEqual(heard, [], 'the same report again changes nothing');
+  await runner`select cb.runner_memory('pc', null, null)`;
+  assert.equal((await why(it.id)).reason, 'next');
+  assert.doesNotMatch((await jobsCmd(sql, 'demo')).out, /no DB job starts/);
+  await runner`select cb.runner_memory('pc', 100, 16384)`;
+  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json(RECIPES as any)}, 4, 2)`;
+  assert.equal((await why(it.id)).reason, 'next', 'a restarted runner reads its memory afresh');
+  await assert.rejects(session`select cb.runner_memory('pc', 1, 2)`, /only the runner can do this/);
+  await assert.rejects(runner`select cb.runner_memory('pc', -1, 2)`, /free_mb and min_mb are whole MB, 0 or more/);
+  await assert.rejects(runner`select cb.runner_memory('pc', 1, null)`, /free_mb and min_mb are whole MB, 0 or more/);
+});
+// #6673 review (rv455): a machine that stays under its minimum, and is the only live runner for a DB job, would leave it waiting with no
+// word to the session that queued it: after 30 minutes held, the requester is told once
+test('a DB job waiting 30 minutes on a runner short of memory, with no other live runner for it, tells its requester once', async () => {
+  const { sql, runner, add } = await setup();
+  const it = await add('B1@mac', 'itest');
+  await add('B1@mac', 'test', 'demo', 'b.ts');
+  const told = async () => [...await sql`select actor, summary from cb.events where kind = 'message' and data->>'to' = 'B1@mac'`];
+  await runner`select cb.runner_memory('pc', 9830, 16384)`;
+  await runner`select cb.runner_beat('pc')`;
+  assert.deepEqual(await told(), [], 'not before 30 minutes');
+  await sql`update cb.runners set db_held_since = now() - interval '31 minutes'`;
+  await sql`update cb.jobs set created_at = now() - interval '31 minutes'`;
+  await runner`select cb.runner_beat('pc')`;
+  await runner`select cb.runner_beat('pc')`;
+  const msgs = await told();
+  assert.equal(msgs.length, 1, 'once, and only for the DB job');
+  assert.equal(msgs[0].actor, 'runner');
+  assert.equal(msgs[0].summary, `job #${it.id} itest is still waiting: pc has had too little free memory to start a DB job for over 30 min (9.6 GB free, it keeps 16 GB free), and no other live runner offers it. It starts when memory frees; or cb job cancel ${it.id} and run it yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)`);
+  // memory freed: the stretch ends, and a new one starts its own 30 minutes
+  await runner`select cb.runner_memory('pc', null, null)`;
+  assert.equal((await sql`select db_held_since from cb.runners where name = 'pc'`)[0].db_held_since, null);
+  await runner`select cb.runner_memory('pc', 9000, 16384)`;
+  await runner`select cb.runner_memory('pc', 9500, 16384)`;
+  const [r] = await sql`select db_held_since > now() - interval '1 minute' as fresh from cb.runners where name = 'pc'`;
+  assert.equal(r.fresh, true, 'a new stretch; a new number within it keeps its start');
 });
