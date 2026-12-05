@@ -2213,22 +2213,34 @@ const GH_COMMANDS = new Set(['auth', 'browse', 'codespace', 'discussion', 'gist'
 const GH_SYNC_VALUE = /^(?:-b|--branch|-s|--source)$/;
 // #6602: gh (cobra) reads the next word after an option it does not know as that option's value, so gh pr -t x merge 5 runs gh pr
 // merge while the merge rule looks for merge right after pr. Before the subcommand, and before the second word of the commands whose
-// second word is read, only -R/--repo/--hostname (with their value), -h/--help and --version are known: the first other option is returned
+// second word is read, only -R/--repo/--hostname (with their value), -h/--help and --version are known: where the first other option
+// stands is returned (-1: none)
 const GH_PLAIN_OPT = /^(?:-h|--help|--version|--repo=.+|--hostname=.+|-R.+)$/;
 function ghStrayOpt(w, j) {
   while (j < w.length && w[j].startsWith('-')) {
     if (GH_OPT_ARG.test(w[j])) j += 2;
     else if (GH_PLAIN_OPT.test(w[j])) j += 1;
-    else return w[j];
+    else return j;
   }
-  return null;
+  return -1;
 }
 const GH_TWO_WORDS = /^(?:pr|alias|extensions?|ext|workflow|repo)$/i;
+// the words the gh rules read as a command or its second word
+const GH_RULE_WORD = /^(?:pr|merge|api|alias|extensions?|ext|workflow|repo|event|run|set|import|install|upgrade|exec|sync)$/i;
+// does the stray option at k matter? Wherever gh stands (an assignment, a call shape, a case arm, a wrapper the guard does not know:
+// the merge and api reads apply there too) when one of those words follows it; and where gh is a command, also when a value and
+// then another word follow (an alias or extension gh finds past it). gh as a program or package name (which gh -a, grep gh -i
+// docs, apt install gh -y, find . -name gh -type f) has neither
+function ghStrayMatters(w, i, k) {
+  const after = w.slice(k + 1);
+  return after.some((x) => GH_RULE_WORD.test(x)) || (isCommandWord(w, i) && after.filter((x) => !/^-|[<>]/.test(x)).length >= 2);
+}
 // gh's words w, gh at i, its command at j: why a non-lead role may not run it, or null
 function ghRuns(w, i, j) {
   const sub = w[j];
-  const stray = isCommandWord(w, i) ? ghStrayOpt(w, i + 1) ?? (sub !== undefined && GH_TWO_WORDS.test(sub) ? ghStrayOpt(w, j + 1) : null) : null;
-  if (stray) return `gh ${stray} is an option gh does not know before the subcommand: gh reads the next word as its value, so the command it runs is not the one it looks like (past the merge rule); put options after the subcommand (-R and --repo may stand before it)`;
+  let k = ghStrayOpt(w, i + 1);
+  if (k < 0 && sub !== undefined && GH_TWO_WORDS.test(sub)) k = ghStrayOpt(w, j + 1);
+  if (k >= 0 && ghStrayMatters(w, i, k)) return `gh ${w[k]} is an option gh does not know before the subcommand: gh reads the next word as its value, so the command it runs is not the one it looks like (past the merge rule); put options after the subcommand (-R and --repo may stand before it)`;
   if (sub === undefined) return null;
   const s = sub.toLowerCase();
   const at = pastOpts(w, j + 1, GH_OPT_ARG), next = w[at] ?? '';
@@ -2242,7 +2254,7 @@ function ghRuns(w, i, j) {
   }
   // #6567 (Ahmed, Q3998): gh event listen waits for a pull request event and prints it (a read-only preview built-in); no other word under gh event is known
   // (listen is the word right after event: an unknown option before it swallows the next word, so gh event -t listen subscription create reaches another subcommand)
-  if (s === 'event' && isCommandWord(w, i) && (next !== 'listen' || at !== j + 1)) {
+  if (s === 'event' && (next !== 'listen' || at !== j + 1)) {
     return `gh event ${next} is not a command the guard knows (gh event listen is allowed): use gh's own commands; a new one is Ahmed's (cb ask)`;
   }
   if (isCommandWord(w, i) && !GH_COMMANDS.has(s)) {
