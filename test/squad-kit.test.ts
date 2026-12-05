@@ -300,7 +300,7 @@ test('squad_set saves complete: areas [] and models filled; show prints', async 
   assert.deepEqual((await sql`select data from cb.events where summary = 'squad updated'`)[0].data, { squad: saved, version: 1, via: 'page' });
   const show = cb(['squad', 'show', 'demo']);
   assert.equal(show.code, 0, show.err);
-  assert.equal(show.out, 'lead  1 × opus on shaltoot\nbuilder  2 × sonnet on macbook\nreviewer  1 × opus on macbook\nareas: none\n⚠ builder: all 2 seats run on claude, so one claude quota stops every builder at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.'); // #6701
+  assert.equal(show.out, 'lead  1 × opus on shaltoot\nbuilder  2 × sonnet on macbook\nreviewer  1 × opus on macbook\nareas: none\n⚠ builder: 2 of 2 seats run on claude with no fallback off it, so one claude quota stops 2 builders at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.'); // #6701
 });
 
 test('cb squad set reads stdin', async () => {

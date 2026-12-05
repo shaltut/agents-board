@@ -16,38 +16,51 @@ test('the quota pool: a CLI login for claude, codex and agy; the provider for pr
   assert.equal(quotaPool({ agent: 'opencode2', model: 'openai/gpt-z' }), 'provider openai');
 });
 
-test('12 reviewers on agy with no fallback: one warning naming the role, the count and the pool, and how to mix', () => {
+test('12 reviewers on agy with no fallback: one warning naming the role, how many seats of how many, the pool, and how to mix', () => {
   const w = mixWarnings(sq({ reviewer: { count: 12, agent: 'agy', model: 'gemini-3-pro', machine: 'shaltoot' } }));
   assert.equal(w.length, 1);
-  assert.match(w[0], /^⚠ reviewer: all 12 seats run on agy, so one agy quota stops every reviewer at once\. Mix: put about half of them on another agent or provider \(a seat override: roles\.reviewer\.seats\.<seat> agent and model, or Project settings\), and give the rest a fallback there/);
+  assert.match(w[0], /^⚠ reviewer: 12 of 12 seats run on agy with no fallback off it, so one agy quota stops 12 reviewers at once\. Mix: put about half of them on another agent or provider \(a seat override: roles\.reviewer\.seats\.<seat> agent and model, or Project settings\), and give the rest a fallback there/);
 });
 
-test('a fallback on another pool is a way out (the supervisor moves a quota-stopped seat to it): no warning; one on the same pool is none', () => {
+test('one seat with a way out does not silence the others: 12 agy reviewers, 1 with a codex fallback, warn 11 of 12', () => {
+  const w = mixWarnings(sq({ reviewer: { count: 12, agent: 'agy', model: 'gemini-3-pro', machine: 'shaltoot', seats: { 12: { fallback: [{ agent: 'codex', model: 'gpt-5.5' }] } } } }));
+  assert.equal(w.length, 1);
+  assert.match(w[0], /^⚠ reviewer: 11 of 12 seats run on agy with no fallback off it, so one agy quota stops 11 reviewers at once\. Mix:/);
+  // a seat already on another agent does not count either: 3 of 4 agy seats have no way out
+  assert.match(mixWarnings(sq({ reviewer: { count: 4, agent: 'agy', model: 'g', machine: 'shaltoot', seats: { 4: { agent: 'codex', model: 'gpt-5.5' } } } }))[0],
+    /^⚠ reviewer: 3 of 4 seats run on agy with no fallback off it, so one agy quota stops 3 reviewers at once\./);
+});
+
+test('a fallback on another pool is a way out (the supervisor moves a quota-stopped seat to it); one on the same pool is none', () => {
   // all-claude builders whose seats fall back to codex: quiet
   assert.deepEqual(mixWarnings(sq({ builder: { count: 3, model: 'sonnet', machine: 'shaltoot', fallback: [{ agent: 'codex', model: 'gpt-5.5' }] } })), []);
-  // a seat's own fallback counts as well as the role's
+  // 12 agy reviewers, every one with a codex fallback: quiet
+  assert.deepEqual(mixWarnings(sq({ reviewer: { count: 12, agent: 'agy', model: 'g', machine: 'shaltoot', fallback: [{ agent: 'codex', model: 'gpt-5.5' }] } })), []);
+  // of 2 builders one has its own fallback off claude: one seat left without a way out is not two
   assert.deepEqual(mixWarnings(sq({ builder: { count: 2, model: 'sonnet', machine: 'shaltoot', seats: { 2: { fallback: [{ agent: 'opencode', model: 'openai/gpt-4' }] } } } })), []);
   // all-agy reviewers whose only fallback is another agy model: the same quota, so still no way out
   const w = mixWarnings(sq({ reviewer: { count: 12, agent: 'agy', model: 'gemini-3-pro', machine: 'shaltoot', fallback: [{ agent: 'agy', model: 'gemini-3-flash' }] } }));
   assert.equal(w.length, 1);
-  assert.match(w[0], /^⚠ reviewer: all 12 seats run on agy, so one agy quota stops every reviewer at once\. Mix: put about half of them on another agent or provider/);
+  assert.match(w[0], /^⚠ reviewer: 12 of 12 seats run on agy with no fallback off it/);
 });
 
-test('a role already mixed, by a seat override or by provider, and a one-seat role get no warning; reviewers come first', () => {
-  assert.deepEqual(mixWarnings(sq({ reviewer: { count: 4, agent: 'agy', model: 'g', machine: 'shaltoot', seats: { 4: { agent: 'codex', model: 'gpt-5.5' } } } })), []);
+test('seats split over pools with one each, and a one-seat role, get no warning; each shared pool warns, reviewers first', () => {
   assert.deepEqual(mixWarnings(sq({ reviewer: { count: 2, agent: 'opencode', model: 'anthropic/a', machine: 'shaltoot', seats: { 2: { model: 'openai/b' } } } })), []);
   assert.deepEqual(mixWarnings(sq({ qa: { count: 1, model: 'opus', machine: 'shaltoot' } })), [], 'one seat, and the lead, are not a role to mix');
   const two = mixWarnings(sq({ builder: { count: 2, model: 'sonnet', machine: 'shaltoot' }, reviewer: { count: 2, agent: 'agy', model: 'g', machine: 'shaltoot' } }));
   assert.deepEqual(two.map((l) => l.split(':')[0]), ['⚠ reviewer', '⚠ builder']);
+  // 6 on agy and 2 on codex, none with a fallback: both pools stop their seats, the bigger first
+  assert.deepEqual(mixWarnings(sq({ reviewer: { count: 8, agent: 'agy', model: 'g', machine: 'shaltoot', seats: { 7: { agent: 'codex', model: 'c' }, 8: { agent: 'codex', model: 'c' } } } }))
+    .map((l) => l.split(', so')[0]), ['⚠ reviewer: 6 of 8 seats run on agy with no fallback off it', '⚠ reviewer: 2 of 8 seats run on codex with no fallback off it']);
   // opencode on anthropic everywhere is one pool too
-  assert.match(mixWarnings(sq({ reviewer: { count: 2, agent: 'opencode', model: 'anthropic/a', machine: 'shaltoot', seats: { 2: { model: 'anthropic/b' } } } }))[0], /all 2 seats run on provider anthropic/);
+  assert.match(mixWarnings(sq({ reviewer: { count: 2, agent: 'opencode', model: 'anthropic/a', machine: 'shaltoot', seats: { 2: { model: 'anthropic/b' } } } }))[0], /2 of 2 seats run on provider anthropic with no fallback off it/);
 });
 
-test('squads with repos count every repo\'s seats of the role, named by their seat keys', () => {
+test('squads with repos count every repo\'s seats of the role', () => {
   const repos = { api: { home: true, paths: { shaltoot: 'C:/a' } }, web: { home: false, paths: { shaltoot: 'C:/w' } } };
   const w = mixWarnings({ ...sq({ reviewer: { count: { api: 1, web: 1 }, agent: 'agy', model: 'g', machine: 'shaltoot' } }), repos });
-  assert.match(w[0], /^⚠ reviewer: all 2 seats run on agy/);
-  // a fallback on the web seat alone is a way out for the role
+  assert.match(w[0], /^⚠ reviewer: 2 of 2 seats run on agy/);
+  // a fallback on the web seat leaves one seat without a way out: not two
   assert.deepEqual(mixWarnings({ ...sq({ reviewer: { count: { api: 1, web: 1 }, agent: 'agy', model: 'g', machine: 'shaltoot',
     seats: { 'web:1': { fallback: [{ agent: 'claude', model: 'opus' }] } } } }), repos }), []);
 });
@@ -55,10 +68,10 @@ test('squads with repos count every repo\'s seats of the role, named by their se
 test('cb squad show ends with the warning; cb squad up prints it first and still plans every start (a warning, never a refusal)', async () => {
   const s = sq({ reviewer: { count: 2, agent: 'agy', model: 'g', machine: 'shaltoot' } });
   const shown = squadShow(s).split('\n');
-  assert.match(shown.at(-1)!, /^⚠ reviewer: all 2 seats run on agy/);
+  assert.match(shown.at(-1)!, /^⚠ reviewer: 2 of 2 seats run on agy/);
   const run: Runner = (_m, args) => (args[1] === 'get' ? { status: 1, stdout: '', stderr: 'agent_not_found' } : { status: 0, stdout: '{}', stderr: '' });
   const call = async (fn: string) => (fn === 'squad_get' ? s : fn === 'project_state_preview' ? { state: 'enabled' } : []);
   const out = (await squadUp('demo', true, call, run, null)).split('\n');
-  assert.match(out[0], /^⚠ reviewer: all 2 seats run on agy/);
+  assert.match(out[0], /^⚠ reviewer: 2 of 2 seats run on agy/);
   assert.ok(out.some((l) => /^start demo-R1@shaltoot \(reviewer, agy\/g\)/.test(l)) && out.some((l) => /^start demo-R2@shaltoot/.test(l)));
 });
