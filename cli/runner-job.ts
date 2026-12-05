@@ -762,13 +762,13 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
 
 /** #6430, #6438: the branches of origin as the superseded check and the stale-base check both read them: every branch's tip by name
  *  (without refs/remotes/origin/; refs/remotes/origin/ alone, so a ref an earlier job planted under another remote's name never counts),
- *  and the default branch (origin/HEAD, else main or master; null: unknown). null when the branches cannot be listed. */
+ *  and the default branch (main, else master; null: neither). Never origin/HEAD: a job's code owns the slot's .git between the runner's
+ *  calls and the fetch never rewrites that symref, so a job could repoint it. null when the branches cannot be listed. */
 export async function originBranches(git: (args: string[], capture?: boolean) => Promise<{ code: number | null; out: string }>): Promise<{ tips: Map<string, string>; dflt: string | null } | null> {
   const list = await git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=3)', 'refs/remotes/origin/'], true);
   if (list.code !== 0) return null;
   const tips = new Map(list.out.split('\n').map((l) => l.trim().split(' ')).filter((w) => w.length === 2 && w[1] !== 'HEAD').map(([sha, name]) => [name!, sha!] as [string, string]));
-  const head = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
-  const dflt = head.code === 0 && head.out.trim() ? head.out.trim().replace(/^origin\//, '') : ['main', 'master'].find((n) => tips.has(n)) ?? null;
+  const dflt = ['main', 'master'].find((n) => tips.has(n)) ?? null;
   return { tips, dflt };
 }
 
