@@ -57,6 +57,22 @@ test('#6670: verdict help says only what the SQL enforces: GO names its card, th
   assert.doesNotMatch(v, /A seat records only on its own project's cards/);
 });
 
+test('#6646: merge-green help: dry run unless --go, the lead only, the runner\'s own merge, the exclusions, Ahmed\'s switch', () => {
+  const m = help('merge-green')!;
+  assert.match(m, /cb merge-green \[project\] \[--pr <n>\] \[--go\]/);
+  assert.match(m, /A dry run unless --go/);
+  assert.match(m, /the project's lead only/);
+  assert.match(m, /never GitHub's merge ref/);
+  assert.match(m, /an unlinked PR never merges/);
+  assert.match(m, /P0 or tagged money or schema/);
+  assert.match(m, /--match-head-commit/);
+  assert.match(m, /Off per project until Ahmed turns it on/);
+  // rv448 S5: the window between the last check and the merge, and what closes it
+  assert.match(m, /between the last check and the merge/);
+  assert.match(m, /Require branches to be up to date before merging/);
+  assert.match(help('json')!, /merge-green +\{project, go, prs\}/);
+});
+
 test('#5212: squad and supervisor help name the machine-wide Mac cap of twelve', () => {
   assert.match(help('squad'), /Mac[^.]*12[^.]*all projects/);
   assert.match(help('supervise'), /12 on the Mac[^.]*all projects/);
