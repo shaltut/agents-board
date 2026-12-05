@@ -293,7 +293,7 @@ test('boardHello: a board older than the runner keeps runner.json and the 3-argu
   let r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
   assert.deepEqual([r.cfg.slots, r.cfg.dbLanes, r.ended, r.fromBoard], [12, 2, 3, true]);
   const sent = f.calls[1]!.args;
-  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused, sent.caps], [12, 2, null, ['pr', 'fresh', 'train']]);
+  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused, sent.caps], [12, 2, null, ['pr', 'localmerge', 'fresh', 'train']]);
   assert.equal(f.calls.length, 2, 'one hello on a board that takes it');
   // a setting runner.json cannot take (9 lanes on a file with one shared stack): runner.json's counts, and the reason
   // in the hello for the page
