@@ -5024,7 +5024,7 @@ function bashTicks(text, shell, depth = 0) {
 // the quotes and backslashes taken out as the walk does. A long note of backticks that names none costs no second walk (#4932)
 function ticksWorth(read, written) {
   if (read === written) return false;
-  return [read, unhide(read.replace(/[\x22\x27]/g, ''))].some((t) => FRESH_NAME.test(t) || CODE_CARRIER.test(t) || FRESH_FIND_WORD.test(t) || /env|win32|wmic/i.test(t));
+  return [read, unhide(read.replace(/[\x22\x27]/g, ''))].some((t) => FRESH_NAME.test(t) || CODE_CARRIER.test(t) || FRESH_FIND_WORD.test(t) || /(?<![\w.-])env(?![\w.-])|win32|wmic/i.test(t));
 }
 const freshEnv = (raw, hosts, role = null, deployHost) => {
   const joined = joinLines(raw);

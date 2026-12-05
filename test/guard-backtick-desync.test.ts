@@ -42,3 +42,7 @@ test('#6622: nested pairs and long runs are judged in time', () => {
   for (const c of ['echo ' + '|a "b" |'.repeat(5000), 'echo "' + '|a|'.repeat(20000) + '"', 'cat <<EOF\n' + '|a| '.repeat(20000) + '\nEOF'].map(row)) ask(c, 'builder', 'bash');
   assert.ok(Date.now() - t < 10000, `took ${Date.now() - t} ms`);
 });
+
+test('#6622: the second reading is still walked for env in a backtick pair, by name or by path', () => {
+  refusedAll(['echo "|env -i claude|"', 'echo "|/usr/bin/env -i claude|"', 'echo "|nohup env -u CB_ROLE claude|"'].map(row));
+});
