@@ -209,7 +209,7 @@ The body is required: -b "...", or a second quoted phrase after a quoted title (
       does: 'What needs the lead in a pipeline project (the 15-minute digest, now), each line with the command that acts on it, plus counts of passes with and without a structured pass report since the last digest. The digest caps each group at 5 lines; --all shows every line. Read-only.',
       eg: 'cb digest iris --all' },
     sessions: { reads: true, use: 'cb sessions [project]', topic: 'orchestrate',
-      does: 'Every session: relay live or not, what it holds, idle time, questions to Ahmed. "holds work, gone quiet" = reassign or close. A "⚠ messages to it wait" line = a seat with no relay that wrote to the board in the last 30 minutes past its binding\'s last relay check-in, or that has messages waiting (a name never bound: only while it writes and holds work); it gives the pane the name is still on. A seat that now runs another model than it was started with gets a "⚠ model" line: a Claude seat is read from its usage hook (as of its last finished turn), an agy seat from its screen footer (once a minute). Other agents report no running model yet. A Codex seat marked stuck on a provider refusal is never automatically resent, rephrased, switched or closed: the lead must move any held card and restart the seat fresh. A seat whose relay reported a crash is listed even without recent writes or waiting messages, until a relay checks in again.',
+      does: 'Every session: relay live or not, what it holds, idle time, questions to Ahmed. "holds work, gone quiet" = reassign or close. A "⚠ messages to it wait" line = a seat with no relay that wrote to the board in the last 30 minutes past its binding\'s last relay check-in, or that has messages waiting (a name never bound: only while it writes and holds work); it gives the pane the name is still on. A seat that now runs another model than it was started with gets a "⚠ model" line: a Claude seat is read from its usage hook (as of its last finished turn), an agy seat from its screen footer (once a minute). Other agents report no running model yet. A Codex seat marked stuck on a provider refusal is never automatically resent, rephrased, switched or closed: the lead must move any held card and restart the seat fresh. A seat marked "stuck (delivery fails: ...)" has a live relay that cannot get what waits for it into the agent (herdr refused it as too big, even in parts); the relay does not try the same lines again, and new lines try once more. Its relay log says why. A seat whose relay reported a crash is listed even without recent writes or waiting messages, until a relay checks in again.',
       eg: 'cb sessions' },
     session: { reads: true, use: 'cb session <name>', topic: 'orchestrate',
       does: 'One session: open tasks, questions, last 10 actions. Check it before handing out work.',
@@ -709,7 +709,9 @@ READS: the rows or the record the text is made from
   resume, brief, search, sessions, session, pending, asks, users, goals, epics, huddles, digest, jobs (--ended: {jobs, more}), lock queue, mem
   find|list|show, github (list), squad show, role, page show, job show|log, tick, usage: their rows or record
                 (squad show: the squad with its version)
-                sessions: stuck is "provider refusal" or "quota" while that supervisor notice stands, otherwise null
+                sessions: stuck is "provider refusal" or "quota" while that supervisor notice stands, otherwise null.
+                Ahead of both: "delivery fails: <why>" while its live relay cannot deliver what waits for it (a push
+                too big for herdr; cleared once one goes through)
   huddle show   {huddle, lines}: the huddle row and its lines
   next          the claimed task, with its stage when staged. Nothing to claim: null, or {claimed: null, skipped} (an
                 object, so test claimed, not the value) when for:<agent> cards were skipped; skipped says which
