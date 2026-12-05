@@ -861,12 +861,16 @@ Set up, once, on the PC:
      `finally` step `node db/setup.ts --test --stop` stops it. A cluster left running anyway (a runner crash, a commit
      older than #4756) is stopped before the slot's next `git clean`, which cannot delete its open log; only a postmaster
      whose command line names that slot's `.pgdata` is stopped.
-   - A test job that ran nothing ends failed with exit 0 (#6697): every test skipped (a DB test that skips without
+   - A test job that ran nothing ends failed (#6697), with exit 0 or the tool's own code (vitest without
+     `passWithNoTests` exits 1 when it finds no file): every test skipped (a DB test that skips without
      `DATABASE_URL`), no test file found (vitest's `passWithNoTests`, jest's `--passWithNoTests`), or no test at all.
      The summary starts `nothing ran: all <n> skipped (...)`, `nothing ran: no test file was found (...)` or
      `nothing ran: no test ran.`, then the counts. The runner reads counts from node:test, vitest and jest output; a
      recipe whose output holds no counts (lint, build) is not judged. A recipe that may rightly skip everything (a smoke
      that skips off its platform) sets `"passIfNothingRan": true`.
+     Counts add up across every block in the output (each vitest or jest run, each node:test block; #6730), so a run where one
+     package passed and another skipped everything is not "nothing ran". The Runners page shows the phrase in its own words only
+     on a failed job; the rest of the summary stays job output.
 3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise`: the supervisor
    validates runner.json with the code it loaded at start.
    Restart the runner by draining it, not by stopping it: `cb runner --drain` (the lead or the owner; it refuses any other seat, and says

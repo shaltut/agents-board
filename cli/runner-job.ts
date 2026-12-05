@@ -724,8 +724,10 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
         // of the counts, so the board's 1000-char cut takes the counts first. No failing name anywhere either: counts
         // are last-wins, so an earlier block that failed shows only in its names
         const s = summarize(view ?? tail(from));
-        // #6697: vitest without passWithNoTests exits 1 when no file matched: say that, not "no test failed"
-        const text = s.none ? `${nothingRan(s)} ${s.text}` : s.failed === 0 && s.named === 0
+        // #6697: vitest without passWithNoTests exits 1 when no file matched: say that, not "no test failed". #6730: only when THIS
+        // step found no file and the job ran no test at all; an earlier step's "no test files found" never hides this step's failure
+        const none = !s.ran && summarize(tests.out).none ? nothingRan({ ran: 0, skipped: 0, none: true }) : null;
+        const text = none ? `${none} ${s.text}` : s.failed === 0 && s.named === 0
           ? `step ${i + 1} of ${recipe.steps.length} (${basename(a[0]!)}) exited ${r.code}, but no test failed. Its last lines:\n${afterCounts(tail(at)) || '(no output)'}\n${s.text}`
           : s.text;
         out = { state: 'failed', exit_code: r.code, text };

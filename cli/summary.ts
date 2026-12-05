@@ -56,38 +56,50 @@ export type Summary = { text: string; ran: number | null; failed: number | null;
 // #6697: vitest (passWithNoTests) and jest (--passWithNoTests) say this and exit 0 when no file matched
 const NO_FILES = /^\s*No test files found, exiting with code \d+|^\s*No tests found, exiting with code \d+/;
 
+type Counts = { passed: number; failed: number; skipped: number; cancelled: number; todo: number };
+const zero = (): Counts => ({ passed: 0, failed: 0, skipped: 0, cancelled: 0, todo: 0 });
+const add = (a: Counts, b: Partial<Counts>) => { for (const k of Object.keys(a) as (keyof Counts)[]) a[k] += b[k] ?? 0; };
+// "3 passed", "2 skipped" in a vitest or jest count line
+const word = (line: string, w: string) => Number(new RegExp(`(\\d+) ${w}\\b`).exec(line)?.[1] ?? 0);
+const byWords = (line: string): Partial<Counts> => ({ passed: word(line, 'passed'), failed: word(line, 'failed'), skipped: word(line, 'skipped'), todo: word(line, 'todo') });
+// jest's warning headers use the same bullet as a failing test
+const JEST_WARNING = /^(?:Validation|Deprecation) Warning:/;
+
 /** The board summary for a log: counts and failing names for node:test / TAP / vitest / jest, else the last 5 lines that are not
- *  code frames or pnpm trailer lines. none: the tool said it found no test file (ran is then 0). */
+ *  code frames or pnpm trailer lines. none: the tool said it found no test file (ran is then 0).
+ *  #6730: every count block adds up (each vitest or jest run's line, each node:test block, across tools), so output where one run
+ *  passed and another skipped everything never reads as nothing ran. A block is node:test's run of count lines: a key seen again
+ *  starts the next one (the EBUSY retry leaves only its totals block, cli/test-retry.ts). */
 export function summarize(output: string): Summary {
   const lines = split(output);
-
-  const vt = lines.map((l) => /^\s*Tests\s+(\d+ (?:failed|passed|skipped|todo)\b.*|no tests)\s*$/.exec(l)?.[1]).filter((v): v is string => v !== undefined).at(-1);
-  if (vt !== undefined) {
-    const n = (w: string) => Number(new RegExp(`(\\d+) ${w}\\b`).exec(vt)?.[1] ?? 0);
-    const names = lines.flatMap((l) => /^\s*FAIL\s+(.+?)\s*$/.exec(l)?.[1] ?? []);
-    return shape({ passed: n('passed'), failed: n('failed'), skipped: n('skipped'), todo: n('todo') }, names);
-  }
-
-  // jest: "Tests:       1 failed, 2 skipped, 4 passed, 7 total"
-  const jt = lines.map((l) => /^\s*Tests:\s+(.*\d+ total)\s*$/.exec(l)?.[1]).filter((v): v is string => v !== undefined).at(-1);
-  if (jt !== undefined) {
-    const n = (w: string) => Number(new RegExp(`(\\d+) ${w}\\b`).exec(jt)?.[1] ?? 0);
-    const names = lines.flatMap((l) => /^\s*●\s+(.+?)\s*$/.exec(l)?.[1] ?? []);
-    return shape({ passed: n('passed'), failed: n('failed'), skipped: n('skipped'), todo: n('todo') }, names);
-  }
-
-  const c: Record<string, number> = {};
-  const names: string[] = [];
+  const total = zero(), names: string[] = [];
+  let found = false, block: Record<string, number> = {};
+  const endBlock = () => {
+    if (block.pass !== undefined || block.fail !== undefined || block.skipped !== undefined) {
+      add(total, { passed: block.pass, failed: block.fail, skipped: block.skipped, cancelled: block.cancelled, todo: block.todo });
+      found = true;
+    }
+    block = {};
+  };
+  const vitestRan = lines.some((l) => /^\s*Tests\s+(?:\d+ (?:failed|passed|skipped|todo)\b|no tests\s*$)/.test(l));
+  const jestRan = lines.some((l) => /^\s*Tests:\s+.*\d+ total\s*$/.test(l));
   for (const l of lines) {
+    const vt = /^\s*Tests\s+(\d+ (?:failed|passed|skipped|todo)\b.*|no tests)\s*$/.exec(l)?.[1];
+    if (vt !== undefined) { add(total, byWords(vt)); found = true; }
+    const jt = /^\s*Tests:\s+(.*\d+ total)\s*$/.exec(l)?.[1];
+    if (jt !== undefined) { add(total, byWords(jt)); found = true; }
     const m = COUNT.exec(l);
-    if (m) c[m[1]!] = Number(m[2]); // last occurrence wins
-    const name = /^\s*✖ (.+?) \(\d+(?:\.\d+)?ms\)\s*$/.exec(l)?.[1] ?? /^\s*not ok \d+ - (.+?)(?:\s+#.*)?\s*$/.exec(l)?.[1];
-    if (name) names.push(name);
+    if (m) {
+      if (block[m[1]!] !== undefined) endBlock();
+      block[m[1]!] = Number(m[2]);
+    }
+    const name = /^\s*✖ (.+?) \(\d+(?:\.\d+)?ms\)\s*$/.exec(l)?.[1] ?? /^\s*not ok \d+ - (.+?)(?:\s+#.*)?\s*$/.exec(l)?.[1]
+      ?? (vitestRan ? /^\s*FAIL\s+(.+?)\s*$/.exec(l)?.[1] : undefined)
+      ?? (jestRan ? /^\s*●\s+(.+?)\s*$/.exec(l)?.[1] : undefined);
+    if (name && !JEST_WARNING.test(name)) names.push(name);
   }
-  if (c.pass !== undefined || c.fail !== undefined || c.skipped !== undefined) {
-    return shape({ passed: c.pass ?? 0, failed: c.fail ?? 0, skipped: c.skipped ?? 0, cancelled: c.cancelled, todo: c.todo }, names);
-  }
-
+  endBlock();
+  if (found) return shape({ ...total, cancelled: total.cancelled || undefined, todo: total.todo || undefined }, names);
   const text = cut(lastLines(lines) || '(no output)'); // never an empty summary
   if (lines.some((l) => NO_FILES.test(l))) return { text, ran: 0, failed: 0, named: 0, skipped: 0, none: true };
   return { text, ran: null, failed: null, named: null, skipped: 0, none: false };
