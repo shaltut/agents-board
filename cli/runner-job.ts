@@ -347,7 +347,9 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 // supersede (#6430): asks the board to end a job whose branch moved on: 'superseded' when it did (a newer job covers the sha), else
 // the job runs. Absent (a test, a runner without a board call): the job runs.
 type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number; dockerInfo?: string[];
-  supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'> };
+  supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'>;
+  // #6676: records on the board the commit a ref job resolved to (best effort)
+  resolved?: (sha: string) => Promise<void> };
 export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
   const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: new Set() };
@@ -526,6 +528,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     if (rv.code !== 0 || !/^[0-9a-f]{40}$/.test(rv.out.trim())) return err(`error: no branch ${ref} on origin`);
     full = rv.out.trim();
     note.text = `${ref} at ${full.slice(0, 12)}. `;
+    await o.resolved?.(full);
+    if (stop.aborted) return null;
   } else if (pr === null) {
     const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
     if (stop.aborted) return null;

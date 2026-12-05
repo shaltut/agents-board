@@ -6813,6 +6813,7 @@ drop function if exists cb.runner_beat cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
 drop function if exists cb.job_requeue cascade;
+drop function if exists cb.job_resolved cascade;
 drop function if exists cb._job_check cascade;
 drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
@@ -6850,7 +6851,9 @@ declare new_id bigint;
 begin
   new_id := cb.tell(j.requester,
     format('job #%s %s%s at %s: %s%s. %s%s', j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
-           case when j.pr is not null then format('PR #%s', j.pr) when j.ref is not null then j.ref else left(j.sha, 7) end, j.state,
+           case when j.pr is not null then format('PR #%s', j.pr)
+                when j.ref is not null and j.sha !~ '^0+$' then format('%s (%s)', j.ref, left(j.sha, 7)) -- #6676: the commit it ran
+                when j.ref is not null then j.ref else left(j.sha, 7) end, j.state,
            case when j.exit_code is not null then format(' (exit %s)', j.exit_code) else '' end,
            case when untrusted and coalesce(j.summary, '') <> '' then '[job output · untrusted] ' else '' end, coalesce(j.summary, ''))
     || case when j.started_at is not null then E'\nLog: cb job log ' || j.id else '' end, 'runner');
@@ -7301,6 +7304,19 @@ begin
   return 'queued';
 end $$;
 
+-- #6676: the commit a ref job (scheduled, #6648) resolved to when its runner started it, kept as its sha so the page, cb jobs
+-- and the result say what ran. Once (only over the zeros), by the runner that holds it running. false: not this runner's
+-- running ref job, or already recorded.
+create function cb.job_resolved(id bigint, runner text, sha text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+begin
+  perform cb._runner_only();
+  if coalesce(sha, '') !~ '^[0-9a-f]{40}$' then raise exception 'sha must be a full commit sha (40 hex characters)'; end if;
+  update cb.jobs x set sha = job_resolved.sha
+   where x.id = job_resolved.id and x.state = 'running' and x.runner = job_resolved.runner and x.ref is not null and x.sha ~ '^0+$';
+  return found;
+end $$;
+
 -- The runner queue page (#4527). Who manages the queue (Q2982): Ahmed, from his dashboard, and each project's lead for
 -- that project's jobs only, by the board's one rule for a lead (cb._is_lead: the lead role, or a role-less orch session
 -- bound to the project, as job_cancel always had it). Runner-wide state (pause, drain, slots) is Ahmed's alone: the
@@ -7409,6 +7425,8 @@ begin
       'now', now(), 'project', p, 'hours', h, 'supervisor', cb._supervisor_up(),
       'runners', coalesce((select jsonb_agg(to_jsonb(rs) order by rs.name) from rs), '[]'::jsonb),
       'holds', coalesce((select jsonb_agg(to_jsonb(hd) order by hd.project) from cb.job_holds hd), '[]'::jsonb),
+      -- #6676: the schedules (#6648), the project's only when one is named, as cb schedule list shows them
+      'schedules', coalesce((select jsonb_agg(cb._schedule_json(s) order by s.id) from cb.schedules s where p is null or s.project = p), '[]'::jsonb),
       'counts', jsonb_build_object(
         'waiting', (select count(*)::int from q), 'running', (select coalesce(sum(busy), 0)::int from run),
         'waiting_here', (select count(*)::int from q where p is null or q.project = p),
@@ -7442,7 +7460,7 @@ begin
   if not cb._live(j.project) then raise exception '%: no new job is queued until Ahmed enables it', cb._state_words(j.project); end if;  -- #4559, as job_add
   perform pg_advisory_xact_lock(hashtext('cb-job-queue'));
   select x.id into dup from cb.jobs x where x.state in ('queued', 'running') and x.project = j.project and x.repo = j.repo
-    and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params and x.pin is not distinct from j.pin and x.pr is not distinct from j.pr
+    and x.recipe = j.recipe and (x.sha = j.sha or j.ref is not null) and x.params = j.params and x.pin is not distinct from j.pin and x.pr is not distinct from j.pr
     and x.ref is not distinct from j.ref order by x.id limit 1;
   if found then raise exception 'the same check is already waiting or running as job #%', dup; end if;
   perform cb._job_check(j.project, j.repo, j.recipe, j.params);
@@ -7454,7 +7472,8 @@ begin
     raise exception 'job #% was pinned to %, which cannot take it now (%): cb run it again without --runner, or on a live runner', j.id, j.pin, sqlerrm;
   end;
   insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr, ref)
-  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr, j.ref) returning * into n;
+  -- #6676: a ref job runs the branch as it is then: its sha goes back to the zeros until the runner records the new commit
+  values (j.project, j.repo, j.recipe, j.params, case when j.ref is not null then repeat('0', 40) else j.sha end, j.requester, j.task_id, j.id, j.pin, j.pr, j.ref) returning * into n;
   perform pg_notify('cb_jobs', n.id::text);
   return cb._job_reply(n);
 end $$;

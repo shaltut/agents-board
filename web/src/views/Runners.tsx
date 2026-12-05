@@ -5,7 +5,7 @@ import { isOwner, type Route } from '@/lib/route'
 import { who, type Queue } from '@/lib/runners'
 import { Button } from '@/components/ui/button'
 import { RunnerCard } from '@/components/runners/RunnerCard'
-import { FinishedList, Running, Waiting } from '@/components/runners/JobLists'
+import { FinishedList, Running, Schedules, Waiting } from '@/components/runners/JobLists'
 import { useAct, useNow } from '@/components/runners/bits'
 
 /** The queue changes with every job: the live stream's queue event re-reads it (invalidate.ts: jobs → runners); the
@@ -51,6 +51,7 @@ export function Runners({ route }: { route: Route }) {
       <Running jobs={q.running} owner={owner} now={now} />
       <Waiting jobs={q.waiting} owner={owner} now={now} aside={owner && route.project && !hold ? <HoldButton project={route.project} /> : null} />
       <FinishedList jobs={q.finished} hours={q.hours} owner={owner} />
+      {q.schedules && <Schedules schedules={q.schedules} owner={owner} />}
     </div>
   )
 }

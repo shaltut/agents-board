@@ -45,7 +45,9 @@ const oneRepo = (m: Map<string, string>) => m.size === 1 && m.has('main');
 const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 
 // #6648: a scheduled job holds a branch the runner resolves when it runs it (its sha is zeros until then)
-const sha7 = (j: any) => (j.pr ? `PR #${j.pr}` : j.ref ? String(j.ref) : String(j.sha).slice(0, 7));
+const sha7 = (j: any) => (j.pr ? `PR #${j.pr}`
+  : j.ref ? (/^0+$/.test(String(j.sha)) ? String(j.ref) : `${j.ref} (${String(j.sha).slice(0, 7)})`) // #6676: and the commit it ran
+  : String(j.sha).slice(0, 7));
 // the summary is the job's output, marked as in the board's message, unless the board wrote it (a cancel, a runner restart)
 const marked = (j: any) => (j.summary && j.state !== 'cancelled' && j.summary !== 'error: runner restarted' ? `${JOB_OUTPUT} ${j.summary}` : j.summary ?? '');
 // in a terminal the summary's continuation lines are indented (as the relay does), so none passes for a line of its own; the
