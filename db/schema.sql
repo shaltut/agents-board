@@ -307,6 +307,9 @@ alter table cb.sessions add column if not exists effort text;
 -- #4942: what the seat's relay said as it left, and when (cb.relay_exit)
 alter table cb.sessions add column if not exists relay_exit text;
 alter table cb.sessions add column if not exists relay_exit_at timestamptz;
+-- #6667: why the seat's relay cannot deliver what waits for it (cb.relay_fault), and since when; null once a push goes through
+alter table cb.sessions add column if not exists delivery_fault text;
+alter table cb.sessions add column if not exists delivery_fault_at timestamptz;
 -- #3221: a relay holding low-priority notices (runner results, GitHub, digests, nudges, card edits, broadcasts, memory)
 -- marks it here: hold_from is the card-event cursor (`after`) the held read used, hold_at when the hold began. A relay
 -- that restarts mid-hold reads from hold_from again and keeps the window's clock, so nothing held is lost or doubled.
@@ -416,6 +419,7 @@ drop function if exists cb._agent_word cascade;
 drop function if exists cb.iam cascade;
 drop function if exists cb.seat_model cascade;
 drop function if exists cb.relay_exit cascade;
+drop function if exists cb.relay_fault cascade;
 drop function if exists cb.seat_effort cascade;
 drop function if exists cb._running_model cascade;
 drop function if exists cb._model_differs cascade;
@@ -2213,6 +2217,18 @@ begin
   return found;
 end $$;
 
+-- #6667: the seat's relay cannot deliver what waits for it, in its own words (a system code, never the text), cut to one
+-- short line; why null or blank: a push went through, the fault is gone. cb.sessions_overview shows it as stuck while
+-- the relay is live. true: the pane has a row
+create function cb.relay_fault(machine text, pane text, why text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare w text := nullif(left(trim(regexp_replace(coalesce(why, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 120), '');
+begin
+  update cb.sessions s set delivery_fault = w, delivery_fault_at = case when w is null then null else now() end
+   where s.machine = lower(trim(machine)) and s.pane = trim(pane);
+  return found;
+end $$;
+
 -- #4766: what the session says it was started with (cb iam --effort, from its first prompt). A function of its own, not
 -- an argument of cb.iam, so a board rolled back past it still binds (the CLI skips a missing function)
 create function cb.seat_effort(machine text, pane text, effort text) returns void language plpgsql as $$
@@ -2329,6 +2345,8 @@ begin
       'live', coalesce(s.last_seen > now() - interval '90 seconds', false),
       'unreachable', cb._unreachable(a.actor),  -- #4860
       'stuck', case
+        -- #6667: its relay is live but cannot deliver (a push too big for herdr): messages wait, unseen
+        when s.delivery_fault is not null and s.last_seen > now() - interval '90 seconds' then 'delivery fails: ' || s.delivery_fault
         when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal'
         when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota'
       end,  -- #5008
