@@ -316,6 +316,13 @@ alter table cb.sessions add column if not exists hold_at timestamptz;
 -- #5017: a seat's working folder (recorded by cb iam from inside it; never by the relay), so cb worktree remove
 -- refuses another live seat's recorded worktree. Forward only; older rows stay null.
 alter table cb.sessions add column if not exists cwd text;
+-- #6729: the binding cb.inbox cleared when another session id started the row again (#4379): the seat's name, project, role
+-- and area. The same name binding back to this pane and project (a restarted agent's cb iam <name> <project>, no --role) gets
+-- its role and area again; any bind uses it up.
+alter table cb.sessions add column if not exists prev_actor text;
+alter table cb.sessions add column if not exists prev_project text;
+alter table cb.sessions add column if not exists prev_role text;
+alter table cb.sessions add column if not exists prev_area text;
 
 create table if not exists cb.settings (
   key   text primary key,
@@ -1926,8 +1933,8 @@ begin
   -- #4559: no new seat binds to a project that gets no work; the same name on a pane already bound to it keeps its
   -- binding (a re-bind after a compaction included), and a call that names no project keeps the pane's. Another name
   -- there is a new seat (#4621)
-  select s.project, s.actor into held from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane);
-  eff := coalesce(p, held.project);
+  select s.project, s.actor, s.prev_actor, s.prev_project into held from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane);
+  eff := coalesce(p, held.project, case when held.prev_actor = trim(actor) then held.prev_project end);  -- #6729: the project it gets back
   if not cb._live(eff) and (held.project is distinct from eff or held.actor is distinct from trim(actor)) then
     raise exception '%: no new seat binds to it until Ahmed enables it', cb._state_words(eff);
   end if;
@@ -1935,10 +1942,23 @@ begin
   insert into cb.sessions (machine, pane, actor, project, broadcast_seen, role, area, model, repo, agent)
   values (lower(trim(machine)), trim(pane), trim(actor), p, coalesce((select max(e.id) from cb.events e), 0), role, ar, mo, rp, coalesce(ag, 'claude'))
   on conflict on constraint sessions_pkey do update
-    set actor = excluded.actor, project = coalesce(excluded.project, cb.sessions.project), started_at = now(), last_seen = now(),
+    set actor = excluded.actor, started_at = now(), last_seen = now(),
+        -- #6729: the name whose binding a reset by another session id cleared (cb.inbox) binds back, to that project or naming
+        -- none: it gets its project, role and area again, as the same name re-binding keeps them
+        project = coalesce(excluded.project, cb.sessions.project,
+                           case when excluded.actor = cb.sessions.prev_actor and excluded.actor <> cb.sessions.actor then cb.sessions.prev_project end),
         -- the same name re-binding keeps what it said before; a pane taken over by another actor starts clean
-        role = case when excluded.actor = cb.sessions.actor then coalesce(excluded.role, cb.sessions.role) else excluded.role end,
-        area = case when excluded.actor = cb.sessions.actor then coalesce(excluded.area, cb.sessions.area) else excluded.area end,
+        role = case when excluded.actor = cb.sessions.actor then coalesce(excluded.role, cb.sessions.role)
+                    when excluded.actor = cb.sessions.prev_actor
+                         and coalesce(excluded.project, cb.sessions.project, cb.sessions.prev_project) is not distinct from cb.sessions.prev_project
+                      then coalesce(excluded.role, cb.sessions.prev_role)
+                    else excluded.role end,
+        area = case when excluded.actor = cb.sessions.actor then coalesce(excluded.area, cb.sessions.area)
+                    when excluded.actor = cb.sessions.prev_actor
+                         and coalesce(excluded.project, cb.sessions.project, cb.sessions.prev_project) is not distinct from cb.sessions.prev_project
+                      then coalesce(excluded.area, cb.sessions.prev_area)
+                    else excluded.area end,
+        prev_actor = null, prev_project = null, prev_role = null, prev_area = null,
         model = case when excluded.actor = cb.sessions.actor
                      then coalesce(excluded.model, case when cb._agent_word(cb.sessions.model) then null else cb.sessions.model end) -- #6247
                      else excluded.model end,
@@ -2004,7 +2024,12 @@ begin
         hold_from = case when sid <> cb.sessions.session_id then null else cb.sessions.hold_from end,
         hold_at = case when sid <> cb.sessions.session_id then null else cb.sessions.hold_at end,
         started_at = case when sid <> cb.sessions.session_id then now() else cb.sessions.started_at end,
-        closing_at = case when sid <> cb.sessions.session_id then null else cb.sessions.closing_at end
+        closing_at = case when sid <> cb.sessions.session_id then null else cb.sessions.closing_at end,
+        -- #6729: the seat's binding is remembered across the reset (a relay's own row, reset again, keeps the seat's)
+        prev_actor = case when sid <> cb.sessions.session_id and cb.sessions.actor <> excluded.actor then cb.sessions.actor else cb.sessions.prev_actor end,
+        prev_project = case when sid <> cb.sessions.session_id and cb.sessions.actor <> excluded.actor then cb.sessions.project else cb.sessions.prev_project end,
+        prev_role = case when sid <> cb.sessions.session_id and cb.sessions.actor <> excluded.actor then cb.sessions.role else cb.sessions.prev_role end,
+        prev_area = case when sid <> cb.sessions.session_id and cb.sessions.actor <> excluded.actor then cb.sessions.area else cb.sessions.prev_area end
   returning cb.sessions.actor, cb.sessions.project, cb.sessions.broadcast_seen, cb.sessions.agent, cb.sessions.hold_from, cb.sessions.hold_at
        into me, proj, seen, ag, hf, ha;
   myrepo := cb._repo(me);  -- once, not per event row (next_work)
