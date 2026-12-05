@@ -28,6 +28,9 @@ writeFileSync(join(work, 'lock.txt'), 'v1');
 // the stack-up step: prints what docker prints for a taken port, or fails some other way, as MODE says
 writeFileSync(join(work, 'up.mjs'), `const m = process.env.MODE, port = process.env.TEST_STACK_PG_PORT;
 if (m === 'bind') { console.error('Error response from daemon: driver failed programming external connectivity on endpoint x: Bind for 0.0.0.0:' + port + ' failed: port is already allocated'); process.exit(1); }
+if (m === 'fixed') { console.error('Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint x: failed to bind host port 0.0.0.0:6379/tcp: address already in use'); process.exit(1); }
+if (m === 'bind28') { console.error('Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint x: failed to bind host port 0.0.0.0:' + port + '/tcp: address already in use'); process.exit(1); }
+if (m === 'bare') { console.error('port is already allocated'); process.exit(1); }
 if (m === 'unhealthy') { console.error('dependency failed to start: container cb-runner-it-1-postgres-1 is unhealthy'); process.exit(1); }
 if (m === 'tests') { console.log('ℹ pass 1'); console.log('ℹ fail 1'); console.error('address already in use is a word a test may print'); process.exit(1); }
 console.log('ℹ pass 1'); console.log('ℹ fail 0');
@@ -76,4 +79,20 @@ test('any other stack-up failure is as before: no hand-back for a test failure, 
   const ok = await dbJob('ok', 2);
   assert.equal(ok.result!.state, 'passed');
   assert.equal(ok.result!.requeue, undefined);
+});
+
+// a taken port is the lane's own only when it is one of the lane's laneEnv values; a fixed port in the compose file (a redis on 6379)
+// is the recipe's, and benching every lane for it costs the runner its whole DB capacity
+test('a taken port that is not one of its own lane ports fails the job as before, and so does a bare "port is already allocated"', async () => {
+  const f = await dbJob('fixed', 2);
+  assert.equal(f.result!.requeue, undefined);
+  assert.equal(f.result!.state, 'failed');
+  const b = await dbJob('bare', 2);
+  assert.equal(b.result!.requeue, undefined);
+  assert.equal(b.result!.state, 'failed');
+});
+
+test('docker 28 wording of a taken lane port is handed back too', async () => {
+  const { result } = await dbJob('bind28', 1);
+  assert.deepEqual(result!.requeue, { lane: 1, port: '55441' });
 });

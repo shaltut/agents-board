@@ -331,6 +331,13 @@ export class LaneBench {
   }
 }
 
+/** What the runner log says once every DB lane is set aside (null: some lane is still offered), so a DB job that waits has a reason. */
+export function allAsideNote(aside: number[], lanes: number, minutes: number): string | null {
+  return lanes > 0 && aside.length >= lanes
+    ? `every DB lane is set aside because a host port is taken (lane${lanes > 1 ? 's' : ''} ${aside.join(', ')}): DB jobs wait, a lane is offered again within about ${minutes} min`
+    : null;
+}
+
 export function published(cfg: RunnerConfig) {
   return Object.entries(cfg.projects).flatMap(([project, p]) => Object.entries(p.repos).flatMap(([repo, rp]) =>
     Object.entries(rp.recipes).map(([recipe, r]) => ({

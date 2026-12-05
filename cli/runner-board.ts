@@ -27,6 +27,9 @@ export async function boardStackGap(board: Board, name: string, say: (m: string)
 /** Reads the board's setting, fits it to runner.json (a setting the file cannot take keeps the file's counts, and the
  *  reason goes back to the board for the page, review M3), then says hello with the counts it runs. Returns the config
  *  to run, how many jobs the last run left running (now ended), and whether the board's setting is in use. */
+/** #6388: what this runner can do, said in its hello: 'pr' runs a pull request's merge ref (cb run --pr). A board takes only a runner that says so. */
+const RUNNER_CAPS = ['pr'];
+
 export async function boardHello(board: Board, name: string, logUrl: string, text: string, file: RunnerConfig,
   say: (m: string) => void): Promise<{ cfg: RunnerConfig; ended: number; fromBoard: boolean }> {
   let set: { slots_set?: number | null; lanes_set?: number | null } | null = null, old = false;
@@ -39,7 +42,7 @@ export async function boardHello(board: Board, name: string, logUrl: string, tex
     const cfg = withBoard(text, file, { slots: set?.slots_set, dbLanes: set?.lanes_set }, (m) => { refused = m; say(m); });
     try {
       const n = await board('runner_hello', { runner: name, log_url: logUrl, recipes: published(cfg), slots: cfg.slots,
-        db_lanes: cfg.dbLanes, setting_refused: refused });
+        db_lanes: cfg.dbLanes, setting_refused: refused, caps: RUNNER_CAPS });
       return { cfg, ended: Number(n ?? 0), fromBoard: refused === null && (set?.slots_set != null || set?.lanes_set != null) };
     } catch (e) { if (!older(e)) throw e; }
   }

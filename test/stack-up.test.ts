@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { STACK_UNHEALTHY, stackGate, stackUp, takenPort } from '../cli/runner-job.ts';
-import { freeLane, LaneBench } from '../cli/recipes.ts';
+import { allAsideNote, freeLane, LaneBench } from '../cli/recipes.ts';
 import { boardStackGap, STACK_GAP_S } from '../cli/runner-board.ts';
 
 const never = new AbortController().signal;
@@ -112,6 +112,10 @@ test('takenPort: docker\'s bind errors name the port; nothing else matches', () 
   assert.deepEqual(takenPort('Error response from daemon: driver failed programming external connectivity on endpoint cb-runner-it-2-postgres-1: Bind for 0.0.0.0:55442 failed: port is already allocated'), { port: '55442' });
   assert.deepEqual(takenPort('Error response from daemon: Ports are not available: exposing port TCP 0.0.0.0:55442 -> 127.0.0.1:0: listen tcp 0.0.0.0:55442: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted.'), { port: '55442' });
   assert.deepEqual(takenPort('Error: listen tcp4 0.0.0.0:2545: bind: address already in use'), { port: '2545' });
+  // Docker 28+ on Linux words a host process holding the port this way
+  assert.deepEqual(takenPort('Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint x: failed to bind host port 0.0.0.0:55442/tcp: address already in use'), { port: '55442' });
+  assert.deepEqual(takenPort('failed to bind host port [::]:6379/tcp: address already in use'), { port: '6379' });
+  assert.deepEqual(takenPort('listen tcp 0.0.0.0:55442: bind: An attempt was made to access a socket in a way forbidden by its access permissions.'), { port: '55442' });
   assert.deepEqual(takenPort('port is already allocated'), { port: null });
   for (const quiet of ['', 'dependency failed to start: container cb-runner-it-3-postgres-1 is unhealthy', '3 passed, 1 failed', 'connect ECONNREFUSED 127.0.0.1:55442']) assert.equal(takenPort(quiet), null, quiet);
 });
@@ -136,4 +140,12 @@ test('LaneBench: a lane stays set aside for its time, then comes back; setting i
   assert.deepEqual(b.lanes(), []);
   b.add(2); t += 500_000; b.add(2); t += 500_000;
   assert.deepEqual(b.lanes(), [2], 'the second time restarted the clock');
+});
+
+test('allAsideNote: says why DB jobs wait only when every lane is set aside', () => {
+  assert.equal(allAsideNote([], 2, 10), null);
+  assert.equal(allAsideNote([1], 2, 10), null);
+  assert.equal(allAsideNote([1, 2], 2, 10), 'every DB lane is set aside because a host port is taken (lanes 1, 2): DB jobs wait, a lane is offered again within about 10 min');
+  assert.match(allAsideNote([1], 1, 10)!, /\(lane 1\)/);
+  assert.equal(allAsideNote([], 0, 10), null);
 });
