@@ -36,7 +36,9 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   try { return await mine; } finally { if (cacheLocks.get(key) === mine) cacheLocks.delete(key); }
 }
 
-export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown };
+export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; ref?: unknown };
+// #6648: a branch name as the board checks it (cb.schedule_add): the runner reads it as refs/remotes/origin/<ref> only
+const REF = /^(?![-/])(?!.*(?:^|\/)\.)(?!.*\/\/)(?!.*\/$)(?!.*\.lock$)[A-Za-z0-9._/-]{1,200}$/;
 // requeue (#6368): the job's DB lane could not start its test stack because a host port is taken; the runner hands the job back
 // to the queue (job_requeue) and sets the lane aside. state and summary are what an older board would be told (an error).
 // superseded (#6430): the board already ended the job (cb.job_supersede answered 'superseded': a newer job covers its sha) and it was
@@ -380,6 +382,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   if (typeof j.sha !== 'string' || !SHA.test(j.sha) || !p || !recipe || !isLists(j.params)) return err('error: bad job row');
   const pr = j.pr === undefined || j.pr === null ? null : Number.isSafeInteger(j.pr) && (j.pr as number) > 0 ? (j.pr as number) : undefined;
   if (pr === undefined) return err('error: bad job row');
+  const ref = j.ref === undefined || j.ref === null ? null : typeof j.ref === 'string' && REF.test(j.ref) && pr === null ? j.ref : undefined;
+  if (ref === undefined) return err('error: bad job row');
   // #4338: a path given from the repo root counts as the same path from the recipe's folder
   const params = relPaths(recipe, j.params);
   const bad = checkParams(recipe, params);
@@ -514,7 +518,15 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     if (ls.code !== 0 && ls.code !== 2) return err('error: could not fetch from origin');
   }
   let full: string;
-  if (pr === null) {
+  if (ref !== null) {
+    // #6648: a scheduled job runs the branch's commit as it is now (the fetch above brought every branch of origin, and only
+    // refs/remotes/origin/ counts, as below). It is on that branch by construction, and is the tip: nothing supersedes it
+    const rv = await git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${ref}^{commit}`], true);
+    if (stop.aborted) return null;
+    if (rv.code !== 0 || !/^[0-9a-f]{40}$/.test(rv.out.trim())) return err(`error: no branch ${ref} on origin`);
+    full = rv.out.trim();
+    note.text = `${ref} at ${full.slice(0, 12)}. `;
+  } else if (pr === null) {
     const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
     if (stop.aborted) return null;
     if (rv.code !== 0) return err('error: push it first');
