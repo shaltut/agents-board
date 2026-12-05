@@ -4872,8 +4872,8 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
 // shell reads (bash <<'EOF') is that shell's script, read the same way. PowerShell, where the backtick is the escape character, is
 // read as before: only where the hook says so (any other shell, or none, is bash here: refusing a PowerShell escape costs less than
 // starting the scheduler). One pass; a heredoc whose end line is missing is not one (a shift: $((1<<2))).
-const TICK_HEREDOC = /<<(-?)[ \t]*(?:(["'])([\w.-]+)\2|(\\?)([\w.-]+))(?=[ \t\r\n;&|<>()]|$)/y;
-const TICK_SHELL = /(?:^|[\s;&|(/])(?:(?:ba|z|da|k)?sh|ssh|source|eval|su)(?:\.exe)?(?=$|[\s;&|<>()'"])/;
+const TICK_HEREDOC = /<<(-?)[ \t]*(?:([\x22\x27])([\w.-]+)\2|(\\?)([\w.-]+))(?=[ \t\r\n;&|<>()]|$)/y;
+const TICK_SHELL = /(?:^|[\s;&|(/])(?:(?:ba|z|da|k)?sh|ssh|source|eval|su)(?:\.exe)?(?=$|[\s;&|<>()\x27\x22])/;
 function bashTicks(text, shell, depth = 0) {
   if (shell === 'powershell' || !text.includes('\x60')) return text;
   let out = '', from = 0;
@@ -4910,7 +4910,7 @@ function bashTicks(text, shell, depth = 0) {
           else if (text[end] === '\x60') break;
         }
         if (end >= text.length) break; // no closing one: none later either (it would have closed this)
-        put(i, end + 1, `$(${text.slice(i + 1, end).replace(/\\([\x60\\$"])/g, '$1')})`);
+        put(i, end + 1, `$(${text.slice(i + 1, end).replace(/\\([\x60\\$\x22])/g, '$1')})`);
         i = end;
       }
     } else if (c === "'") {
