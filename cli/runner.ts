@@ -146,10 +146,21 @@ function start(slot: number, j: any, lane: number | undefined) {
   const stop = new AbortController();
   slots.set(slot, { id: Number(j.id), lane, stop });
   say(`job #${j.id} started in slot ${slot}${lane === undefined ? '' : `, DB lane ${lane}`}`);
-  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn });
+  // #6430: the board decides whether a newer job covers a job whose branch moved on. Any failure (a board from before job_supersede
+  // answers 42883, a refusal, the network) runs the job as it always did: never a lost claim or a misleading end
+  const supersede = async (branch: string, tip: string): Promise<'superseded' | 'run'> => {
+    try {
+      return await board('job_supersede', { id: Number(j.id), runner: NAME, branch, tip }) === 'superseded' ? 'superseded' : 'run';
+    } catch (e: any) {
+      say(`job #${j.id}: could not ask the board whether a newer job covers it (${e?.message ?? e}); running it`);
+      return 'run';
+    }
+  };
+  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede });
   work
     .then(async (r) => {
       if (!r) return say(`job #${j.id} cancelled`);
+      if (r.superseded) return say(`job #${j.id} superseded: ${r.summary}; the board ended it, nothing was run`); // #6430: the board holds its end
       const done = await finish(board, NAME, Number(j.id), r, say);
       if (done === 'gave-up') lostClaim = true; // its end did not reach the board: the next claim loop ends it (I1)
       say(`job #${j.id} ${r.superseded ? 'superseded' : r.state}${r.exit_code === null ? '' : ` (exit ${r.exit_code})`}${done === 'gone' ? '; the job had already ended on the board' : done === 'gave-up' ? '; the board did not take its end, the next start ends it' : ''}`);

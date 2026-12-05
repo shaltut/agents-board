@@ -60,15 +60,3 @@ test('a POSIX root matches on the program or, behind a shebang, the script', () 
   assert.equal(rootMatches('node x.js', 'pnpm'), false);
   assert.equal(rootMatches('less /x/pnpm', 'pnpm'), false);
 });
-
-// #6430: a job the runner did not run because its branch moved on ends through job_supersede, with the reason; the same retry rules
-test('a superseded job ends through job_supersede with its reason, and a looks-like refusal withholds it as for job_finish', async () => {
-  const seen: [string, Record<string, unknown>][] = [];
-  const script: (Error | boolean)[] = [pgError('P0001', 'the reason looks like an email; the board keeps no such text'), true];
-  const board = async (fn: string, a: Record<string, unknown>) => { seen.push([fn, a]); const n = script.shift(); if (n instanceof Error) throw n; return n; };
-  const sup: Result = { state: 'error', exit_code: null, summary: 'superseded: branch feat is now at abc1234', superseded: true };
-  assert.equal(await finish(board, 'pc', 9, sup, () => {}, 0), 'done');
-  assert.deepEqual(seen.map(([fn]) => fn), ['job_supersede', 'job_supersede']);
-  assert.deepEqual(seen[0]![1], { id: 9, runner: 'pc', reason: 'superseded: branch feat is now at abc1234' });
-  assert.equal(seen[1]![1].reason, 'summary withheld: see cb job log 9');
-});

@@ -120,21 +120,92 @@ test('cb job cancel --sha / --card / --mine-stale prints what it cancelled and w
   for (const w of ['--sha <sha>', '--card <id>', '--mine-stale']) assert.ok(text.includes(w), w);
 });
 
-test('job_supersede: the runner holding a running job ends it cancelled with the reason, and tells the requester; no one else can', async () => {
-  const { sql, runner, session, add, state } = await setup();
-  const id = await add('B1@mac', 'abcdef1111');
-  assert.equal((await runner`select cb.job_supersede(${id}, 'pc', 'superseded: branch feat is now at abc1234') as ok`)[0].ok, false, 'queued, not running');
-  await runner`select cb.job_claim('pc', false)`;
-  await assert.rejects(session`select cb.job_supersede(${id}, 'pc', 'x')`, /only the runner/);
-  assert.equal((await runner`select cb.job_supersede(${id}, 'other-pc', 'x') as ok`)[0].ok, false, 'not this runner\'s job');
-  await assert.rejects(runner`select cb.job_supersede(${id}, 'pc', 'mail user@example.org now')`, /looks like/);
+// job_supersede (the runner's question once it has claimed a job whose branch moved on): the board ends it only when it holds a
+// newer job that covers it: same project, repo, recipe and params, no PR, another sha, created later, and queued, running or
+// passed/failed/errored within the last hour
+const TIP = 'f'.repeat(40);
+async function claimed() {
+  const t = await setup();
+  const id = await t.add('B1@mac', 'abcdef1111');
+  await t.runner`select cb.job_claim('pc', true)`;
+  const ask = (n = id, runnerName = 'pc', branch = 'feat', tip = TIP) =>
+    t.runner`select cb.job_supersede(${n}, ${runnerName}, ${branch}, ${tip}) as r`.then((r: any) => r[0].r);
+  return { ...t, id, ask };
+}
+
+test('job_supersede: with no newer job covering it the answer is run and the job stays running', async () => {
+  const { id, ask, state } = await claimed();
+  assert.equal(await ask(), 'run');
   assert.equal(await state(id), 'running');
-  assert.equal((await runner`select cb.job_supersede(${id}, 'pc', 'superseded: branch feat is now at abc1234') as ok`)[0].ok, true);
+});
+
+test('job_supersede: a newer job of the same series ends it cancelled, naming the branch, the full tip and that job, and the requester is told as untrusted', async () => {
+  const { sql, id, ask, add, state } = await claimed();
+  const newer = await add('B1@mac', 'abcdef2222');
+  assert.equal(await ask(), 'superseded');
   const [j] = await sql`select state, summary, finished_at from cb.jobs where id = ${id}`;
   assert.equal(j.state, 'cancelled');
-  assert.equal(j.summary, 'superseded: branch feat is now at abc1234');
+  assert.equal(j.summary, `superseded: branch feat is now at ${TIP}; job #${newer} covers it`);
   assert.ok(j.finished_at);
   const told = await sql`select summary from cb.events where summary like ${`%job #${id}%`} order by id desc limit 3`;
-  assert.ok(told.some((e: any) => /cancelled/.test(e.summary) && /superseded: branch feat/.test(e.summary)), JSON.stringify(told));
-  assert.equal((await runner`select cb.job_supersede(${id}, 'pc', 'again') as ok`)[0].ok, false, 'already ended');
+  assert.ok(told.some((e: any) => /untrusted/.test(e.summary) && /superseded: branch feat/.test(e.summary)), JSON.stringify(told));
+  assert.equal(await state(newer), 'queued');
+  assert.equal(await ask(), 'gone', 'already ended');
+});
+
+test('job_supersede: what does not cover it: the same sha, another recipe, other params, a PR job, an older job, a cancelled one, one ended over an hour ago', async () => {
+  const { sql, id, ask, add } = await claimed();
+  await add('B1@mac', 'abcdef1111'); // the same sha
+  // rows written around job_add: another recipe, other params
+  await sql`insert into cb.jobs (project, repo, recipe, params, sha, requester) values ('demo', 'main', 'itest', '{}', 'abcdef3333', 'B1@mac'), ('demo', 'main', 'test', '{"files": ["a.test.ts"]}', 'abcdef4444', 'B1@mac')`;
+  await sql`insert into cb.jobs (project, repo, recipe, params, sha, requester, pr) values ('demo', 'main', 'test', '{}', ${'0'.repeat(40)}, 'B1@mac', 7)`; // a PR job
+  const dead = await add('B1@mac', 'abcdef5555');
+  await sql`update cb.jobs set state = 'cancelled', finished_at = now() where id = ${dead}`;
+  const old = await add('B1@mac', 'abcdef6666');
+  await sql`update cb.jobs set state = 'passed', finished_at = now() - interval '2 hours' where id = ${old}`;
+  assert.equal(await ask(), 'run');
+  // a newer one that passed within the hour does cover it
+  const recent = await add('B1@mac', 'abcdef7777');
+  await sql`update cb.jobs set state = 'passed', finished_at = now() - interval '10 minutes' where id = ${recent}`;
+  assert.equal(await ask(), 'superseded');
+  void id;
+});
+
+test('job_supersede: an older job of the series does not cover a newer one; not held by this runner, queued or ended answers gone; a bad tip is refused', async () => {
+  const { sql, runner, session, add, claim, ask, state } = await (async () => {
+    const t = await setup();
+    const older = await t.add('B1@mac', 'abcdef0001');
+    const mine = await t.add('B1@mac', 'abcdef0002');
+    return { ...t, older, mine, claim: () => t.runner`select cb.job_claim('pc', true) as j`.then((r: any) => r[0].j),
+      ask: (n: number, runnerName = 'pc', branch = 'feat', tip = TIP) => t.runner`select cb.job_supersede(${n}, ${runnerName}, ${branch}, ${tip}) as r`.then((r: any) => r[0].r) };
+  })();
+  const first = Number((await claim()).id), second = Number((await claim()).id);
+  assert.equal(await ask(second), 'run', 'the only newer job is none: the older one is first');
+  assert.equal(await ask(second, 'other-pc'), 'gone', 'not this runner\'s');
+  await assert.rejects(session`select cb.job_supersede(${second}, 'pc', 'feat', ${TIP})`, /only the runner/);
+  await assert.rejects(ask(second, 'pc', 'feat', 'abc'), /tip must be/);
+  await assert.rejects(ask(second, 'pc', 'x'.repeat(300)), /branch is over/);
+  assert.equal(await state(second), 'running');
+  assert.equal(await ask(first), 'superseded', 'the older job is covered by the newer one');
+  await sql`update cb.jobs set state = 'queued', runner = null where id = ${second}`;
+  assert.equal(await ask(second), 'gone', 'queued');
+  void runner;
+});
+
+test('--mine-stale: jobs with different pr values are different series; --card with nothing or 0 is refused; the CLI says when the board has no bulk cancel', async () => {
+  const { sql, many, add, state } = await setup();
+  const j1 = await add('B1@mac', 'aaaaaaa1');
+  await add('B1@mac', 'bbbbbbb2');
+  const prJob = (await sql`insert into cb.jobs (project, repo, recipe, params, sha, requester, pr) values ('demo', 'main', 'test', '{}', ${'0'.repeat(40)}, 'B1@mac', 9) returning id`)[0].id;
+  const r = await many('B1@mac', { stale: true });
+  assert.deepEqual(ids(r.cancelled), [j1], 'the PR job is its own series: nothing supersedes it, and it supersedes nothing');
+  assert.equal(await state(Number(prJob)), 'queued');
+  await assert.rejects(sql`select cb.job_cancel_many(null, 0, false, 'B1@mac')`, /card/);
+});
+
+test('cb job cancel --card with nothing or 0 is refused with words, and a board without the bulk function says to update it', async () => {
+  const { add } = await setup();
+  await add('B1@mac', 'abcdef1111');
+  const env = { HERDR_PANE_ID: 'p2', CB_MACHINE: 'mac', CB_ACTOR: '' };
+  for (const bad of ['0', '', '#0', 'x']) assert.match(runCb(['job', 'cancel', '--card', bad], env).err, /--card takes a card number \(1 or more\)/, JSON.stringify(bad));
 });

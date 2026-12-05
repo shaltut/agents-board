@@ -44,7 +44,7 @@ export function recipesNone(list: { runners: { name: string; last_seen?: string 
 const oneRepo = (m: Map<string, string>) => m.size === 1 && m.has('main');
 const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 
-const sha7 = (j: any) => String(j.sha).slice(0, 7);
+const sha7 = (j: any) => (j.pr ? `PR #${j.pr}` : String(j.sha).slice(0, 7));
 // the summary is the job's output, marked as in the board's message, unless the board wrote it (a cancel, a runner restart)
 const marked = (j: any) => (j.summary && j.state !== 'cancelled' && j.summary !== 'error: runner restarted' ? `${JOB_OUTPUT} ${j.summary}` : j.summary ?? '');
 // in a terminal the summary's continuation lines are indented (as the relay does), so none passes for a line of its own; the
@@ -63,7 +63,7 @@ export function pinProblem(j: any, runners: any[]): string | null {
   return null;
 }
 
-export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number }): Promise<Result> {
+export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number }): Promise<Result> {
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
     const l = await call('jobs_list', { project: o.project }, sql);
@@ -74,12 +74,19 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
     return oneRepo(m) ? m.get('main')! : [...m].map(([repo, line]) => `${repo}: ${line}`).join('; ');
   };
   if (!o.recipe) throw new Error(`usage: cb run <recipe> --sha <sha> [--<param> <value>...] [--wait]. Recipes: ${await known()}`);
-  if (!o.sha) throw new Error('give the commit: --sha <sha> (git rev-parse HEAD; push it first)');
+  // #6388: a pull request's merge ref instead of a commit: --pr 12, or --ref refs/pull/12/merge (only that form)
+  const fromRef = o.ref === undefined ? undefined : /^refs\/pull\/(\d{1,9})\/merge$/.exec(o.ref.trim())?.[1];
+  if (o.ref !== undefined && fromRef === undefined) throw new Error('--ref takes a pull request merge ref, refs/pull/<number>/merge: for a commit, give --sha');
+  if (o.pr !== undefined && fromRef !== undefined && o.pr.replace(/^#/, '') !== fromRef) throw new Error(`--pr ${o.pr} and --ref ${o.ref} name different pull requests`);
+  const prText = o.pr?.replace(/^#/, '') ?? fromRef;
+  if (prText !== undefined && !/^[1-9]\d{0,8}$/.test(prText)) throw new Error('--pr needs a pull request number, e.g. cb run test --pr 12');
+  if (o.sha && prText !== undefined) throw new Error('a PR job runs the merge GitHub made, not a commit: leave --sha out (cb run <recipe> --pr <number>)');
+  if (!o.sha && prText === undefined) throw new Error('give the commit: --sha <sha> (git rev-parse HEAD; push it first), or a pull request: --pr <number>');
   const card = o.card?.replace(/^#/, ''); // #4724: cb prints ids as #42
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number');
   let added: any;
   try {
-    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null }, sql);
+    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText) }, sql);
   } catch (e: any) {
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;
@@ -151,9 +158,17 @@ export async function jobsCmd(sql: any, project: string | null): Promise<Result>
 
 /** #6430: cb job cancel --sha | --card | --mine-stale: what went, and what the caller may not cancel (named, not refused). */
 async function cancelMany(sql: any, bulk: { sha?: string; card?: string; stale?: boolean }, actor: string): Promise<Result> {
-  const card = bulk.card !== undefined ? Number(String(bulk.card).replace(/^#/, '')) : null;
-  if (card !== null && !Number.isInteger(card)) throw new Error('--card takes a card id: cb job cancel --card <id>');
-  const r = await call('job_cancel_many', { sha: bulk.sha ?? null, task_id: card, stale: !!bulk.stale, actor }, sql);
+  const cardText = bulk.card === undefined ? undefined : String(bulk.card).replace(/^#/, '').trim();
+  if (cardText !== undefined && !/^[1-9]\d{0,17}$/.test(cardText)) throw new Error('--card takes a card number (1 or more): cb job cancel --card <id>');
+  const card = cardText === undefined ? null : Number(cardText);
+  let r: any;
+  try {
+    r = await call('job_cancel_many', { sha: bulk.sha ?? null, task_id: card, stale: !!bulk.stale, actor }, sql);
+  } catch (e: any) {
+    // a board from before #6430 has no such function (42883, whether through the database or the API)
+    if (e?.code === '42883') throw new Error('the board has no bulk cancel yet (cb.job_cancel_many is missing): update the board, or cancel one job at a time: cb job cancel <id>');
+    throw e;
+  }
   const line = (verb: string, j: any) => `${verb} #${j.id} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.task_id ? ` (card #${j.task_id})` : ''}`;
   const lines = [...r.cancelled.map((j: any) => line('cancelled', j)), ...r.left.map((j: any) => line('left', j))];
   if (!lines.length) return { out: 'no queued job matches: nothing cancelled (cb jobs lists the queue)', json: r, code: 0 };
