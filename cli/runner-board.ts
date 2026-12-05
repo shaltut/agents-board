@@ -27,9 +27,10 @@ export async function boardStackGap(board: Board, name: string, say: (m: string)
 /** Reads the board's setting, fits it to runner.json (a setting the file cannot take keeps the file's counts, and the
  *  reason goes back to the board for the page, review M3), then says hello with the counts it runs. Returns the config
  *  to run, how many jobs the last run left running (now ended), and whether the board's setting is in use. */
-/** #6388: what this runner can do, said in its hello: 'pr' runs a pull request's merge ref (cb run --pr). A board takes only a runner that says so. */
-const RUNNER_CAPS = ['pr', 'fresh'];
-
+/** #6388: what this runner can do, said in its hello: 'pr' runs a pull request's merge ref (cb run --pr). A board takes only a runner that says so.
+ *  #6438: 'fresh' fails a stale merge ref (cb run --pr --fresh). #6647: 'train' merges several PR heads onto main and runs the recipe
+ *  once (cb run --train; a runner whose git is below 2.38 ends such a job saying so). */
+const RUNNER_CAPS = ['pr', 'fresh', 'train'];
 export async function boardHello(board: Board, name: string, logUrl: string, text: string, file: RunnerConfig,
   say: (m: string) => void): Promise<{ cfg: RunnerConfig; ended: number; fromBoard: boolean }> {
   let set: { slots_set?: number | null; lanes_set?: number | null } | null = null, old = false;
