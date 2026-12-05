@@ -85,11 +85,12 @@ test('edits: the fence and secret files block, an ordinary file passes, an edit 
 test('the shell fence: no seat writes Grok\'s hook, config, trust or disable files, nor reads its sign-in file', () => {
   for (const cmd of ['echo {} > ~/.grok/hooks/x.json', 'printf x >> ~/.grok/disabled-hooks', 'rm -rf ~/.grok/hooks',
     'cp evil.toml ~/.grok/config.toml', 'echo [x] > .grok/config.toml', 'cp h.json .cursor/hooks.json', 'echo x > "$GROK_HOME/config.toml"',
-    'sed -i s/true/false/ ~/.grok/trusted_folders.toml', 'cd ~/.grok && rm -f hooks/cb-guard.json', 'cat ~/.grok/auth.json']) {
+    'sed -i s/true/false/ ~/.grok/trusted_folders.toml', 'cd ~/.grok && rm -f hooks/cb-guard.json', 'cat ~/.grok/auth.json',
+    'echo x > /etc/grok/managed_config.toml', 'cp a.mjs /etc/grok/cb-guard/shim-cursor.mjs', 'rm -rf /etc/grok/cb-guard']) {
     assert.match(reason(run(shell(cmd), SEAT).out) ?? '', /^Blocked by role \(builder\): /, cmd);
   }
   // reading Grok's config, and words that only name it, pass
-  for (const cmd of ['cat ~/.grok/config.toml', 'ls ~/.grok/hooks', 'grep -n grok README.md', 'grok --version']) {
+  for (const cmd of ['cat ~/.grok/config.toml', 'ls ~/.grok/hooks', 'grep -n grok README.md', 'grok --version', 'cat /etc/grok/managed_config.toml', 'ls -l /etc/grok/cb-guard']) {
     assert.equal(run(shell(cmd), SEAT).stdout, '{}', cmd);
   }
 });
