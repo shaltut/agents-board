@@ -112,7 +112,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (train && (train.length < 2 || train.length > 10 || !train.every((x) => /^[1-9]\d{0,8}$/.test(x)))) throw new Error('--train takes 2 to 10 pull request numbers, comma separated: cb run <recipe> --train 12,13');
   if (train && prText !== undefined) throw new Error('--train and --pr do not go together: put the PR in the train (cb run <recipe> --train 12,13)');
   if (train && o.sha) throw new Error('a train runs PR heads merged onto main, not a commit: leave --sha out (cb run <recipe> --train 12,13)');
-  if (o.sha && prText !== undefined) throw new Error('a PR job runs the merge GitHub made, not a commit: leave --sha out (cb run <recipe> --pr <number>)');
+  if (o.sha && prText !== undefined) throw new Error('a PR job runs its head merged on the current main, not a commit: leave --sha out (cb run <recipe> --pr <number>)');
   if (!o.sha && prText === undefined && !train) throw new Error('give the commit: --sha <sha> (git rev-parse HEAD; push it first), or a pull request: --pr <number> (several file-disjoint ones together: --train <pr,pr,...>)');
   if (o.fresh && prText === undefined) throw new Error('--fresh goes with --pr: a commit has no merge ref to be stale (cb run <recipe> --pr <number> --fresh)');
   const card = o.card?.replace(/^#/, ''); // #4724: cb prints ids as #42

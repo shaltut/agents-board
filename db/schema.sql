@@ -6796,11 +6796,17 @@ alter table cb.jobs add column if not exists pos bigint;
 alter table cb.jobs add column if not exists pin text;
 -- #6368: how many times a runner handed the job back to the queue (a DB lane's host port was taken)
 alter table cb.jobs add column if not exists requeues int not null default 0;
--- #6388: a pull request number: the runner runs GitHub's merge ref of it (refs/pull/<n>/merge). sha then holds the head the requester
--- saw, or all zeros when it gave none
+-- #6388: a pull request number: the runner runs it merged (#6652: refs/pull/<n>/head merged on the current origin main, built by the
+-- runner; GitHub's merge ref is no longer read). sha then holds the head the requester saw, or all zeros when it gave none
 alter table cb.jobs add column if not exists pr int;
--- #6438: a PR job that fails when its merge ref is stale (its base is behind the base branch's tip); a retry keeps it
+-- #6438: a PR job that fails when its merge ref is stale (its base is behind the base branch's tip); a retry keeps it. #6652: a localmerge
+-- runner always builds a PR job on the current main, so nothing is stale and the flag changes nothing; it is kept so --fresh still queues
 alter table cb.jobs add column if not exists fresh boolean not null default false;
+-- #6652: a PR job as the runner built it: the tip of the default branch (main, else master) it fetched and merged the head on, and the
+-- PR head, both full shas (cb.job_set_merge, once per run). Null until the runner has built the merge (and again after a hand-back);
+-- merge-on-green (#6646) reads them
+alter table cb.jobs add column if not exists merge_base text;
+alter table cb.jobs add column if not exists merge_head text;
 alter table cb.jobs add column if not exists retry_of bigint references cb.jobs(id) on delete set null;
 -- #6647: a train: the pull requests whose heads the runner merges onto the default branch's tip, in this order, before it runs the
 -- recipe once. null = not a train. sha then holds all zeros and pr is null
@@ -6825,8 +6831,9 @@ select cb._ensure_check('cb.runners', 'runners_mode_check', $c$mode in ('on', 'p
 select cb._ensure_check('cb.runners', 'runners_slots_set_check', $c$slots_set between 1 and 64$c$);
 select cb._ensure_check('cb.runners', 'runners_lanes_set_check', $c$lanes_set between 1 and 9$c$);
 alter table cb.runners add column if not exists setting_refused text;
--- #6388: what the runner says it can do in its hello ('pr': it runs a pull request's merge ref; 'fresh', #6438: it fails a stale one when
--- asked to; 'train', #6647: it merges several PR heads onto main and runs them once); an older runner says nothing
+-- #6388: what the runner says it can do in its hello ('pr': it runs a pull request; 'localmerge', #6652: it builds the PR head merged on
+-- the current main itself, the only kind of runner that now takes a PR job; 'fresh', #6438: it takes --fresh, a no-op on a localmerge
+-- runner; 'train', #6647: it merges several PR heads onto main and runs them once); an older runner says nothing
 alter table cb.runners add column if not exists caps text[] not null default '{}';
 -- #4710: seconds between two of the runner's DB test stack starts (null: the runner's default, 30), read at its start:
 -- Postgres containers that initialise together miss their health deadline
@@ -6858,6 +6865,7 @@ drop function if exists cb.runner_beat cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
 drop function if exists cb.job_requeue cascade;
+drop function if exists cb.job_set_merge cascade;
 drop function if exists cb._job_check cascade;
 drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
@@ -7017,8 +7025,9 @@ begin
     if not exists (select 1 from cb.runner_recipes rr where rr.runner = pin and rr.project = p and rr.repo = repo and rr.recipe = recipe) then
       raise exception '% does not offer % for %: cb jobs lists each runner''s recipes', pin, recipe, p;
     end if;
-    -- #6388: a runner from before PR jobs reads the sha and ignores the PR: it would pass code that was never merged
-    if pr is not null and not ('pr' = any(coalesce(rn.caps, '{}'))) then
+    -- #6388: a runner from before PR jobs reads the sha and ignores the PR: it would pass code that was never merged. #6652: and one
+    -- from before localmerge runs GitHub's merge ref, which may sit on a main long gone
+    if pr is not null and not ('localmerge' = any(coalesce(rn.caps, '{}'))) then
       raise exception '% does not run PR jobs yet (it is on an older runner version): restart it on the new code, or pin a runner that does (cb jobs)', pin;
     end if;
     -- #6438: a runner from before --fresh runs the job and reports a pass on a stale merge ref
@@ -7039,9 +7048,10 @@ begin
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)) then
     raise exception 'no runner is live for %: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', p;
   end if;
-  -- #6388: only a runner that says it runs PR jobs may take one; an older runner would run the head alone and report a pass
+  -- #6388: only a runner that says it runs PR jobs may take one; an older runner would run the head alone and report a pass.
+  -- #6652: 'localmerge': it merges the head on the current main itself (GitHub's merge ref may be on an old main)
   if pr is not null and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
-                  where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'pr' = any(coalesce(r.caps, '{}'))) then
+                  where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'localmerge' = any(coalesce(r.caps, '{}'))) then
     raise exception 'no live runner of % runs PR jobs yet (the runners are being updated): queue it with --sha of the PR head, or try again once they are restarted', p;
   end if;
   -- #6438: --fresh fails a stale merge ref: a runner from before it would run the job and pass it
@@ -7113,8 +7123,9 @@ begin
   if not cb._is_dashboard() then perform cb._need_seat(a, p); end if;
   sha := lower(trim(coalesce(sha, '')));
   if pr is not null and pr < 1 then raise exception 'pr must be a pull request number (1 or more)'; end if;
-  -- #6388: a PR job runs the merge GitHub made, so its sha is always the zeros: a sha beside a PR would read as a tested merge of it
-  if pr is not null and sha <> '' then raise exception 'a PR job runs the merge GitHub made, not a commit: leave --sha out (pr %)', pr; end if;
+  -- #6388: a PR job runs a merge (#6652: its head on the current main, built by the runner), so its sha is always the zeros: a sha
+  -- beside a PR would read as a tested merge of it
+  if pr is not null and sha <> '' then raise exception 'a PR job runs its head merged on the current main, not a commit: leave --sha out (pr %)', pr; end if;
   if pr is not null then sha := repeat('0', 40); end if;
   -- #6647: a train runs PR heads merged onto the default branch: no sha, no single pr
   if train is not null then
@@ -7342,8 +7353,9 @@ begin
   where x.state = 'queued' and (allow_db or not rr.db) and not exists (select 1 from cb.job_holds h where h.project = x.project)
     -- #6388: a pinned job is only this runner's, whoever else could run it
     and (x.pin is null or x.pin = job_claim.runner)
-    -- #6388: a runner from before PR jobs reads the sha and ignores the PR: only one that says it runs them takes one
-    and (x.pr is null or 'pr' = any(coalesce(rn.caps, '{}')))
+    -- #6388: a runner from before PR jobs reads the sha and ignores the PR: only one that says it runs them takes one. #6652: one that
+    -- builds the merge on the current main itself (localmerge); an older one would run GitHub's merge ref
+    and (x.pr is null or 'localmerge' = any(coalesce(rn.caps, '{}')))
     -- #6438: the same for --fresh: a runner that does not know it would pass a stale merge ref
     and (not x.fresh or 'fresh' = any(coalesce(rn.caps, '{}')))
     -- #6647: the same for a train: an older runner would run the zeros sha, or fail it, never the merged PRs
@@ -7409,9 +7421,31 @@ begin
   select * into j from cb.jobs x where x.id = job_requeue.id and x.state = 'running' and x.runner = job_requeue.runner for update;
   if not found then return 'gone'; end if;
   if j.requeues >= 3 then return 'cap'; end if;
-  update cb.jobs x set state = 'queued', runner = null, started_at = null, requeues = x.requeues + 1, summary = job_requeue.reason where x.id = j.id;
+  -- #6652: the next run builds its own merge (main may have moved): the one this run recorded is no longer the job's
+  update cb.jobs x set state = 'queued', runner = null, started_at = null, requeues = x.requeues + 1, summary = job_requeue.reason,
+    merge_base = null, merge_head = null where x.id = j.id;
   perform pg_notify('cb_jobs', j.id::text);
   return 'queued';
+end $$;
+
+-- #6652: the runner built a PR job's merge (the head merged on the tip of the default branch it fetched) and records what it merged: that
+-- tip and the head, full shas, before the recipe runs. Only on its own running PR job (as job_finish): true; false when the job is no longer
+-- that (it ended or moved meanwhile). Once per run: a second write is refused until a hand-back (job_requeue) clears them. Only the runner calls it.
+create function cb.job_set_merge(id bigint, runner text, base text, head text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare j cb.jobs;
+begin
+  perform cb._runner_only();
+  if coalesce(base, '') !~ '^[0-9a-f]{40}$' or coalesce(head, '') !~ '^[0-9a-f]{40}$' then
+    raise exception 'base and head must each be a full commit sha (40 lowercase hex characters)';
+  end if;
+  select * into j from cb.jobs x where x.id = job_set_merge.id and x.state = 'running' and x.runner = job_set_merge.runner for update;
+  if not found then return false; end if;
+  if j.pr is null then raise exception 'job #% is not a PR job: it has no merge to record', j.id; end if;
+  -- write-once: what a passed job says it tested is the merge it built, never a later rewrite
+  if j.merge_base is not null or j.merge_head is not null then raise exception 'job #% already has its merge recorded (base %): a run records it once', j.id, j.merge_base; end if;
+  update cb.jobs x set merge_base = base, merge_head = head where x.id = j.id;
+  return true;
 end $$;
 
 -- The runner queue page (#4527). Who manages the queue (Q2982): Ahmed, from his dashboard, and each project's lead for
