@@ -6811,6 +6811,8 @@ drop function if exists cb.runner_beat cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
 drop function if exists cb.job_requeue cascade;
+drop function if exists cb.job_note cascade;
+drop function if exists cb._review_check cascade;
 drop function if exists cb._job_check cascade;
 drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
@@ -6973,6 +6975,10 @@ begin
     if pr is not null and not ('pr' = any(coalesce(rn.caps, '{}'))) then
       raise exception '% does not run PR jobs yet (it is on an older runner version): restart it on the new code, or pin a runner that does (cb jobs)', pin;
     end if;
+    -- #6654: an older runner would run a recipe called review as plain steps, not the reviewer agent
+    if recipe = 'review' and not ('review' = any(coalesce(rn.caps, '{}'))) then
+      raise exception '% does not run review jobs yet (it is on an older runner version): pin a runner that does (cb jobs)', pin;
+    end if;
     if not exists (select 1 from cb.runner_recipes rr where rr.runner = pin and rr.project = p and rr.repo = repo and rr.recipe = recipe
                       and cb._recipe_takes(rr.params, params)) then
       raise exception '% offers % for %, but not with these parameters: cb jobs shows what it takes', pin, recipe, p;
@@ -6987,6 +6993,11 @@ begin
   if pr is not null and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'pr' = any(coalesce(r.caps, '{}'))) then
     raise exception 'no live runner of % runs PR jobs yet (the runners are being updated): queue it with --sha of the PR head, or try again once they are restarted', p;
+  end if;
+  -- #6654: only a runner that says it runs review jobs (the review cap) runs the reviewer agent
+  if recipe = 'review' and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
+                  where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'review' = any(coalesce(r.caps, '{}'))) then
+    raise exception 'no live runner of % runs review jobs yet (the runners are being updated): try again once they are restarted', p;
   end if;
   -- #6179: a live runner offers the recipe, but none of those takes THESE parameters (two runners may offer one name with
   -- different parameters): say so, not "no runner is live"
@@ -7013,6 +7024,25 @@ create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
 
+-- #6654: a review job (the built-in recipe review: a read-only reviewer agent on a pull request, its findings posted on the card)
+-- needs a PR and a card, and a project runs at most 30 in 24 hours (Ahmed's Q4045: each one is a paid model run). Every review
+-- queued in that time counts, retries too, except one cancelled before a runner started it. job_add and job_retry.
+create function cb._review_check(p text, recipe text, pr int, task_id bigint) returns void language plpgsql as $$
+#variable_conflict use_variable
+declare n int; cap constant int := 30;
+begin
+  if recipe <> 'review' then return; end if;
+  if pr is null then raise exception 'a review runs on a pull request: cb run review --pr <number> --agent <name> --card <id>'; end if;
+  if task_id is null then raise exception 'a review posts its findings on a card: give --card <id>'; end if;
+  perform pg_advisory_xact_lock(hashtext('cb-review-cap:' || p));  -- two at once cannot both take the last place
+  select count(*)::int into n from cb.jobs x
+   where x.project = p and x.recipe = 'review' and x.created_at > now() - interval '24 hours'
+     and not (x.state = 'cancelled' and x.started_at is null);
+  if n >= cap then
+    raise exception '% has had % review jobs in the last 24 hours (the cap is %): try again later, or ask the lead', p, n, cap;
+  end if;
+end $$;
+
 -- repo null: cb._repo of the actor in this project (its latest session there, else the project's home repo).
 create function cb.job_add(project text, recipe text, sha text, params jsonb default '{}', task_id bigint default null, actor text default null,
                            repo text default null, pin text default null, pr int default null)
@@ -7024,6 +7054,7 @@ begin
   -- #4559: refused with words, so cb run --wait never sits silent on a job no runner will take
   if not cb._live(p) then raise exception '%: its runner jobs wait, and no new one is queued until Ahmed enables it', cb._state_words(p); end if;
   if not cb._is_dashboard() then perform cb._need_seat(a, p); end if;
+  perform cb._review_check(p, recipe, pr, task_id);
   sha := lower(trim(coalesce(sha, '')));
   if pr is not null and pr < 1 then raise exception 'pr must be a pull request number (1 or more)'; end if;
   -- #6388: a PR job runs the merge GitHub made, so its sha is always the zeros: a sha beside a PR would read as a tested merge of it
@@ -7243,6 +7274,8 @@ begin
     and (x.pin is null or x.pin = job_claim.runner)
     -- #6388: a runner from before PR jobs reads the sha and ignores the PR: only one that says it runs them takes one
     and (x.pr is null or 'pr' = any(coalesce(rn.caps, '{}')))
+    -- #6654: an older runner would run a recipe called review as plain steps: only one with the review cap takes a review
+    and (x.recipe <> 'review' or 'review' = any(coalesce(rn.caps, '{}')))
     -- #6179: a job another runner's recipe can run, and this one's cannot, is left to that runner while it still beats (the
     -- name alone says nothing). Paused and draining runners beat and keep their queue: only one that STOPPED beating (or was
     -- retired) loses it, as does a job no runner takes (a row written around job_add): that is claimed here, so the runner's
@@ -7273,6 +7306,25 @@ begin
   where x.id = job_finish.id and x.state = 'running' and x.runner = job_finish.runner returning x.* into j;
   if not found then return false; end if;
   perform cb._job_tell(j, true);
+  return true;
+end $$;
+
+-- #6654: a running review job's findings, as one note on its card. Only the runner that holds the job, before it ends it. The
+-- text is the reviewer agent's output (a model reading a PR's code): labelled untrusted, marked so in data, masked by the runner,
+-- capped at 4000 characters and checked as job summaries are. False: not this runner's running review with a card.
+create function cb.job_note(id bigint, runner text, note text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare j cb.jobs; hit text;
+begin
+  perform cb._runner_only();
+  if length(coalesce(note, '')) > 4000 then raise exception 'note is over 4000 characters'; end if;
+  if left(coalesce(note, ''), 27) <> '[review output · untrusted]' then raise exception 'a review note must start with [review output · untrusted]'; end if;
+  hit := cb._sensitive(note);
+  if hit is not null then raise exception 'the note looks like %; the board keeps no such text', hit; end if;
+  select * into j from cb.jobs x where x.id = job_note.id and x.state = 'running' and x.runner = job_note.runner and x.recipe = 'review';
+  if not found or j.task_id is null then return false; end if;
+  insert into cb.events (actor, project, task_id, kind, summary, data)
+  values ('runner', j.project, j.task_id, 'note', note, jsonb_build_object('job', j.id, 'untrusted', true));
   return true;
 end $$;
 
@@ -7441,6 +7493,7 @@ begin
     and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params and x.pin is not distinct from j.pin and x.pr is not distinct from j.pr order by x.id limit 1;
   if found then raise exception 'the same check is already waiting or running as job #%', dup; end if;
   perform cb._job_check(j.project, j.repo, j.recipe, j.params);
+  perform cb._review_check(j.project, j.recipe, j.pr, j.task_id);  -- #6654: a retried review counts against the daily cap
   -- #4943: a new job, so it needs a live runner as job_add's does. #6388: a retry has no --runner, so a pin that cannot take it says what to do
   begin
     perform cb._need_runner(j.project, j.repo, j.recipe, j.params, j.pin, j.pr);

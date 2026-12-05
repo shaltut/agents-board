@@ -28,7 +28,7 @@ export function claudeArgs(o: { model: string; budget: number; schema: object; b
 
 // What the judge may read: the code and its docs, never deploy/ (env templates) or anything outside these.
 export const JUDGE_PATHS = ['bin', 'cli', 'db', 'prompts', 'server', 'hooks', 'kit', 'docs', 'CLAUDE.md', 'README.md'];
-const SECRET = /(?:^|[\\/])(?:\.env[^\\/]*|[^\\/]*\.(?:pem|key|p12|pfx|keystore|jks)|id_[a-z0-9]+|[^\\/]*(?:credential|secret|token|passw|apikey|api[-_]key)[^\\/]*|\.npmrc|\.netrc|\.pgpass)$/i;
+export const SECRET = /(?:^|[\\/])(?:\.env[^\\/]*|[^\\/]*\.(?:pem|key|p12|pfx|keystore|jks)|id_[a-z0-9]+|[^\\/]*(?:credential|secret|token|passw|apikey|api[-_]key)[^\\/]*|\.npmrc|\.netrc|\.pgpass)$/i;
 
 /** A temporary copy of the tracked code for the judge to run in (#4535 review I2). A checkout's root holds the board's
  *  .env, and Read needs no approval inside the working folder, while the prompt carries untrusted card titles. In a
