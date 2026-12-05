@@ -17,7 +17,7 @@ const CHANGES = ['gh release create v1', 'gh release delete v1 -y', 'gh release 
   'gh project item-add 1 --url u', 'gh project edit 1', 'gh project delete 1', 'gh codespace create', 'gh codespace delete --all', 'gh cs ssh', 'gh auth login', 'gh auth logout',
   'gh auth refresh', 'gh auth token', 'gh config set editor vim', 'gh workflow enable ci', 'gh workflow disable ci', 'gh ssh-key add k.pub', 'gh gpg-key add k', 'gh agent-task create x',
   'gh browse', 'gh browse 5'];
-const READS = ['gh pr view 5', 'gh pr view 5 --json state,headRefOid -q .state', 'gh pr list --state all -L 5', 'gh pr ls', 'gh pr diff 5 --name-only', 'gh pr checks 5 --watch', 'gh pr status',
+const READS = ['gh pr view 5', 'gh pr view 5 --json state,headRefOid -q .state', 'gh pr list --state all -L 5', 'gh pr ls', 'gh pr diff 5 --name-only', 'gh pr checks 5 --watch', 'gh pr status', 'gh pr checkout 5', 'gh co 5', 'gh alias list', 'gh extension list', 'gh ext search x',
   'gh issue view 5 --comments', 'gh issue list -s open', 'gh issue status', 'gh run view 5 --log', 'gh run list -w ci', 'gh run watch 5 --exit-status', 'gh run download 5 -n a', 'gh workflow list --all',
   'gh workflow view ci', 'gh release list', 'gh release view v1', 'gh release download v1 -p x', 'gh repo view o/r --json name', 'gh repo clone o/r', 'gh label list', 'gh search prs x', 'gh search code y',
   'gh api repos/o/r/pulls/5', 'gh api repos/o/r/pulls/5/comments --paginate -q .[].body', 'gh api graphql -f query=\'query { viewer { login } }\'', 'gh auth status', 'gh event listen --pr 5',
