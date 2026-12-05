@@ -208,7 +208,13 @@ export function readFaults(sinceMs, env = process.env) {
 
 export const WORD_SOURCES = ['cli', 'hooks', 'kit', 'db/schema.sql'];
 
-/** The text of every string literal in a JS/TS (or, with sql, SQL) source: comments skipped, template parts kept. */
+// the words after which a / starts a regex literal, not a division (#6659)
+const REGEX_AFTER = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
+// a longer "word" is never vocabulary: a hash, a base64 run or code glued together (#6659)
+const MAX_WORD = 32;
+
+/** The text of every string literal in a JS/TS (or, with sql, SQL) source: comments and regex literals skipped,
+ *  template parts kept. */
 export function literals(src, sql = false) {
   const out = [];
   let i = 0, depth = [];
@@ -225,9 +231,36 @@ export function literals(src, sql = false) {
       out.push(s); i = j + 1; continue;
     }
     if (!sql && c === '`') { i = tpl(i + 1); continue; }
+    // #6659: a regex literal is skipped whole, so a quote or backtick inside it opens no string
+    if (!sql && c === '/' && regexStarts(i)) { const e = regexEnd(i + 1); if (e > 0) { i = e; continue; } }
     i++;
   }
   return out;
+  // a / opens a regex where an expression can start: after an operator or opening punctuation, a keyword such as
+  // return, or at the start; after a name, a number, a closing quote, ) or ] it divides
+  function regexStarts(k) {
+    let b = k - 1;
+    while (b >= 0 && /\s/.test(src[b])) b--;
+    if (b < 0) return true;
+    if (/[(,=:[!&|?{};+\-*%<>~^]/.test(src[b])) return true;
+    if (!/[A-Za-z_$]/.test(src[b])) return false;
+    let a = b;
+    while (a > 0 && /[A-Za-z0-9_$]/.test(src[a - 1])) a--;
+    return REGEX_AFTER.has(src.slice(a, b + 1)) && !/[.\w$]/.test(src[a - 1] ?? '');
+  }
+  // the index after the regex body and its flags, or -1 when the line ends first (then it was a division after all)
+  function regexEnd(j) {
+    let cls = false;
+    for (; j < n; j++) {
+      const ch = src[j];
+      if (ch === '\n' || ch === '\r') return -1;
+      if (ch === '\\') { j++; continue; }
+      if (cls) { if (ch === ']') cls = false; continue; }
+      if (ch === '[') cls = true;
+      else if (ch === '/') { j++; while (j < n && /[a-z]/i.test(src[j])) j++; return j; }
+    }
+    return -1;
+  }
   function tpl(j) { // inside a template literal: up to its end, or into a ${ … } part
     let s = '';
     while (j < n && src[j] !== '`') {
@@ -260,7 +293,7 @@ export function buildWords(root = ROOT) {
   for (const f of sourceFiles(root)) {
     let src = '';
     try { src = readFileSync(f, 'utf8'); } catch { continue; }
-    for (const s of literals(src, f.endsWith('.sql'))) for (const w of s.match(/[A-Za-z]{2,}/g) ?? []) set.add(w.toLowerCase());
+    for (const s of literals(src, f.endsWith('.sql'))) for (const w of s.match(/[A-Za-z]{2,}/g) ?? []) if (w.length <= MAX_WORD) set.add(w.toLowerCase());
   }
   return [...set].sort();
 }
