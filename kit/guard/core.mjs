@@ -7064,6 +7064,16 @@ export function sparePatterns(command, shell) {
   for (const [a, b] of spans) { out += command.slice(at, a) + 'P'; at = b; }
   return out + command.slice(at);
 }
+// #6655: in PowerShell the backtick is the escape character, and before an ordinary letter it is just that letter (gh pr mer`ge runs gh pr
+// merge), and at a line end it joins the lines. Where the shell is PowerShell, or is not named on a Windows machine, the gh rules read
+// the command once more with those taken out: a backtick inside a gh word is never trusted (a special one, `n or `t, is read as its
+// letter too: gh would fail on what it really spells). null: nothing to read again
+const PS_TICK = /\x60(?:\r?\n|(?=[A-Za-z0-9_-]))/g;
+function psUnticked(command, shell) {
+  if (shell === 'bash' || (shell !== 'powershell' && process.platform !== 'win32') || !command.includes('\x60')) return null;
+  const text = command.replace(PS_TICK, (m) => (m.length > 1 ? ' ' : ''));
+  return text === command ? null : text;
+}
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
@@ -7155,7 +7165,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
   // repos/{owner}/{repo}/pulls/5/merge -X PUT)
-  const gh = scanCommands(unbrace(command), GH, (w, i) => {
+  const ghRule = (w, i) => {
     let j = pastOpts(w, i + 1, GH_OPT_ARG);
     const runs = ghRuns(w, i, j); // #4661 L2
     if (runs) return runs;
@@ -7164,7 +7174,9 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     if (w[j] !== 'pr') return null;
     j = pastOpts(w, j + 1, GH_OPT_ARG);
     return w[j] === 'merge' ? `gh pr merge: ${LEAD_MERGES}` : null;
-  }, runnerArg);
+  };
+  const unticked = psUnticked(String(command ?? ''), shell); // #6655: a second reading, which only adds refusals
+  const gh = scanCommands(unbrace(command), GH, ghRule, runnerArg) ?? (unticked === null ? null : scanCommands(unbrace(unticked), GH, ghRule, runnerArg));
   if (gh) return gh;
   return scanCommands(command, AZ, (w, i) => {
     let j = pastOpts(w, i + 1, AZ_OPT_ARG);
