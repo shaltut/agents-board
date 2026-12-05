@@ -9037,6 +9037,7 @@ drop function if exists cb.merge_green_set cascade;
 drop function if exists cb.merge_green_candidates cascade;
 drop function if exists cb.merge_check cascade;
 drop function if exists cb.merge_green_note cascade;
+drop function if exists cb.merge_green_lock cascade;
 
 -- a path glob as an anchored regex: ** any depth, * and ? inside one folder
 create function cb._glob_re(g text) returns text language sql immutable as $$
@@ -9109,15 +9110,18 @@ begin
            where v.project = p and v.kind = 'GO' and v.withdrawn_at is null and v.at > now() - interval '7 days' and s -> 'repos' ? v.repo) d), '[]'));
 end $$;
 
--- May this PR merge now? facts: what GitHub says now ({state, draft, head, base_tip, mergeable, labels, files,
--- files_total}). Every reason it may not is in why ({code, text}); ok when there is none. Fail closed: an unknown head or
--- main tip, an unlinked PR, a repo the settings do not name. act: the caller merges, so it must be the project's lead.
+-- May this PR merge now? facts: what GitHub says now ({state, draft, head, base_tip, base_ref, default_branch, mergeable,
+-- labels, files, files_total}). Every reason it may not is in why ({code, text}); ok when there is none. Fail closed: an
+-- unknown head or main tip, a base that is not the default branch (the runner merges onto that tip), an unlinked PR, a
+-- repo the settings do not name. GO, PASS and WORDS count from the project's rows only; a NO-GO from any. Holds and
+-- exclusions read every live card that links the PR by URL, in any project, review cards too. act: the caller merges,
+-- so it must be the project's lead.
 create function cb.merge_check(repo text, pr int, facts jsonb, actor text default null, act boolean default false) returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
 declare r text := lower(trim(coalesce(repo, ''))); f jsonb := coalesce(facts, '{}'); p text; s jsonb; n int;
         head text := lower(coalesce(f ->> 'head', '')); main text := lower(coalesce(f ->> 'base_tip', ''));
-        why jsonb := '[]'; cards bigint[] := '{}'; vl jsonb; counted jsonb; go_id bigint; j bigint; waiting bigint; rk text;
-        files text[]; total int;
+        why jsonb := '[]'; cards bigint[] := '{}'; held bigint[] := '{}'; vl jsonb; counted jsonb; go_id bigint; j bigint;
+        waiting bigint; rk text; files text[]; total int;
 begin
   <<checks>> begin
     select count(*) into n from cb.projects x where x.merge_on_green -> 'repos' ? r;
@@ -9135,13 +9139,25 @@ begin
        and (cb._is_pr_link(t.links ->> 'pr', r, pr, p, t.project)
             or exists (select 1 from cb.task_parts tp where tp.task_id = t.id and cb._is_pr_link(tp.pr, r, pr, p, t.project)));
     if cardinality(cards) = 0 then why := why || jsonb_build_object('code', 'no_card', 'text', 'no card links it, so its priority and tags are unknown'); end if;
+    -- a hold or exclusion anywhere on the board stops it: the project's cards, its review cards, another project's card
+    select coalesce(array_agg(distinct t.id order by t.id), '{}') into held from cb.tasks t
+     where t.status <> 'cancelled'
+       and (cb._is_pr_link(t.links ->> 'pr', r, pr, p, t.project)
+            or exists (select 1 from cb.task_parts tp where tp.task_id = t.id and cb._is_pr_link(tp.pr, r, pr, p, t.project)));
+    if coalesce(f ->> 'base_ref', '') = '' or f ->> 'base_ref' is distinct from f ->> 'default_branch' then
+      why := why || jsonb_build_object('code', 'base_not_default', 'text', format('it merges into %s, not the default branch %s (the test run merges onto the default branch)',
+        coalesce(nullif(f ->> 'base_ref', ''), 'an unknown branch'), coalesce(nullif(f ->> 'default_branch', ''), 'unknown')));
+    end if;
     if coalesce((f ->> 'draft')::boolean, false) then why := why || jsonb_build_object('code', 'draft', 'text', 'it is a draft'); end if;
     if exists (select 1 from jsonb_array_elements_text(coalesce(f -> 'labels', '[]')) l where lower(l) = 'hold') then
       why := why || jsonb_build_object('code', 'hold_label', 'text', 'it has the hold label on GitHub');
     end if;
     if f ->> 'mergeable' = 'CONFLICTING' then why := why || jsonb_build_object('code', 'conflicting', 'text', 'it conflicts with its base'); end if;
     vl := cb.verdict_list(r, pr, head);
-    counted := vl -> 'counted';
+    -- verdict_list counts every project's rows; here only this project's seats vouch (a NO-GO from anyone still stops it)
+    counted := coalesce((select jsonb_agg(distinct x ->> 'kind') from jsonb_array_elements(vl -> 'rows') x
+                          where x ->> 'state' = 'current' and x ->> 'project' = p and x ->> 'kind' <> 'NO-GO'
+                            and not (x ->> 'kind' = 'GO' and jsonb_array_length(vl -> 'nogo') > 0)), '[]');
     if not counted ? 'GO' then why := why || jsonb_build_object('code', 'go_missing', 'text', format('no GO counts at head %s', left(head, 10))); end if;
     why := why || coalesce((select jsonb_agg(jsonb_build_object('code', 'missing_' || k, 'text', format('no %s at head %s', k, left(head, 10))))
                               from jsonb_array_elements_text(s -> 'require') k where not counted ? k), '[]');
@@ -9152,20 +9168,21 @@ begin
     if jsonb_array_length(vl -> 'nogo') > 0 then
       why := why || jsonb_build_object('code', 'nogo', 'text', format('NO-GO at the head (verdict %s)', (select string_agg('#' || x, ', ') from jsonb_array_elements_text(vl -> 'nogo') x)));
     end if;
-    select max((x ->> 'id')::bigint) into go_id from jsonb_array_elements(vl -> 'rows') x where x ->> 'kind' = 'GO' and x ->> 'state' = 'current';
-    if exists (select 1 from cb.tasks t where t.id = any(cards) and (t.status = 'blocked' or t.labels && array['hold', 'gated'])) then
+    select max((x ->> 'id')::bigint) into go_id from jsonb_array_elements(vl -> 'rows') x
+     where x ->> 'kind' = 'GO' and x ->> 'state' = 'current' and x ->> 'project' = p and counted ? 'GO';
+    if exists (select 1 from cb.tasks t where t.id = any(held) and (t.status = 'blocked' or t.labels && array['hold', 'gated'])) then
       why := why || jsonb_build_object('code', 'hold', 'text', 'a card of it is on hold (tagged hold or gated, or blocked)');
     end if;
-    if not (s -> 'allow') ? 'P0' and exists (select 1 from cb.tasks t where t.id = any(cards) and t.priority = 'P0') then
+    if not (s -> 'allow') ? 'P0' and exists (select 1 from cb.tasks t where t.id = any(held) and t.priority = 'P0') then
       why := why || jsonb_build_object('code', 'p0', 'text', 'a card of it is P0: a person merges it');
     end if;
-    if not (s -> 'allow') ? 'money' and exists (select 1 from cb.tasks t where t.id = any(cards) and 'money' = any(t.labels)) then
+    if not (s -> 'allow') ? 'money' and exists (select 1 from cb.tasks t where t.id = any(held) and 'money' = any(t.labels)) then
       why := why || jsonb_build_object('code', 'money', 'text', 'a card of it is tagged money: a person merges it');
     end if;
     if not (s -> 'allow') ? 'schema' then
       files := array(select jsonb_array_elements_text(coalesce(f -> 'files', '[]')));
       total := case when f ? 'files' and f ->> 'files_total' ~ '^[0-9]+$' then (f ->> 'files_total')::int end;
-      if exists (select 1 from cb.tasks t where t.id = any(cards) and 'schema' = any(t.labels))
+      if exists (select 1 from cb.tasks t where t.id = any(held) and 'schema' = any(t.labels))
          or exists (select 1 from unnest(files) fl, jsonb_array_elements_text(s -> 'schema_paths') g where fl ~ cb._glob_re(g)) then
         why := why || jsonb_build_object('code', 'schema', 'text', 'it changes the schema (a card tagged schema, or a file under schema_paths): a person merges it');
       elsif jsonb_array_length(s -> 'schema_paths') > 0 and (total is null or total > cardinality(files)) then
@@ -9201,4 +9218,21 @@ begin
     from cb.tasks t where t.project = p and t.id in (select (e #>> '{}')::bigint from jsonb_array_elements(coalesce(cards, '[]')) e);
   get diagnostics n = row_count;
   return n;
+end $$;
+
+-- The lock merge:<repo> for one pass (rv448 S1). lock_take re-enters for its own holder, so a second pass of the same
+-- lead would merge alongside the first; here a lock the caller already holds or waits for is reported, not taken
+-- (fresh false), under lock_take's own advisory lock, with no clocks. A crashed pass leaves it held: cb lock release.
+create function cb.merge_green_lock(repo text, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); r text := lower(trim(coalesce(repo, ''))); n text := 'merge:' || r; p text;
+begin
+  select x.slug into p from cb.projects x where x.merge_on_green -> 'repos' ? r limit 1;
+  if p is null then raise exception 'merge on green is off for %', r; end if;
+  if not (cb._is_lead(a, p) or cb._is_owner(a)) then raise exception 'only the lead of % merges on green', p; end if;
+  perform pg_advisory_xact_lock(hashtext('cb.lock:' || n));
+  if exists (select 1 from cb.locks l where l.name = n and l.actor = a) then
+    return coalesce(cb.lock_queue(n) -> 0, '{}') || jsonb_build_object('name', n, 'fresh', false);
+  end if;
+  return cb.lock_take(n, a) || jsonb_build_object('fresh', true);
 end $$;

@@ -11,19 +11,22 @@ const short = (s: any) => String(s ?? '').slice(0, 10);
 const gh = (args: string[]) => process.env.CB_GH
   ? spawnSync(process.execPath, [process.env.CB_GH, ...args], { encoding: 'utf8', timeout: 60_000 })
   : spawnSync('gh', args, { encoding: 'utf8', timeout: 60_000 });
-const firstLine = (r: any) => (r.error ? `gh not runnable (${r.error.message})` : String(r.stderr ?? '').trim().split('\n')[0] || `exit ${r.status}`);
+// gh's own words never reach the board or the lead (rv448 S4): what a fixed sentence and the exit code can say is enough
+const failed = (r: any) => (r.error ? 'gh did not run' : `exit ${r.status}`);
 
 /** The PR as GitHub reports it now, in merge_check's shape; head and base_tip null when it could not be read. */
 function factsOf(repo: string, n: number | string) {
   const [owner, name] = repo.split('/');
   const query = `query { repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { pullRequest(number: ${Number(n)}) { `
-    + 'state isDraft headRefOid mergeable baseRef { target { oid } } labels(first: 50) { nodes { name } } files(first: 100) { totalCount nodes { path } } } } }';
+    + 'state isDraft headRefOid mergeable baseRefName baseRef { target { oid } } labels(first: 50) { nodes { name } } files(first: 100) { totalCount nodes { path } } } '
+    + 'defaultBranchRef { name } } }';
   const r = gh(['api', 'graphql', '-f', `query=${query}`]);
-  let p: any;
-  try { p = JSON.parse(r.stdout).data?.repository?.pullRequest; } catch {}
-  if (!p || typeof p !== 'object') return { facts: { head: null, base_tip: null }, unread: firstLine(r) };
+  let repoNode: any, p: any;
+  try { repoNode = JSON.parse(r.stdout).data?.repository; p = repoNode?.pullRequest; } catch {}
+  if (!p || typeof p !== 'object') return { facts: { head: null, base_tip: null }, unread: r.status === 0 ? 'no PR in its reply' : failed(r) };
   return { unread: null, facts: {
     state: p.state, draft: !!p.isDraft, head: String(p.headRefOid ?? '').toLowerCase(), base_tip: String(p.baseRef?.target?.oid ?? '').toLowerCase(),
+    base_ref: p.baseRefName ?? null, default_branch: repoNode?.defaultBranchRef?.name ?? null,
     mergeable: p.mergeable, labels: (p.labels?.nodes ?? []).map((x: any) => String(x?.name ?? '')),
     files: (p.files?.nodes ?? []).map((x: any) => String(x?.path ?? '')), files_total: p.files?.totalCount ?? null } };
 }
@@ -60,7 +63,12 @@ export async function mergeGreen(project: string, o: { go?: boolean; pr?: string
       continue;
     }
     const lock = `merge:${p.repo}`;
-    const l: any = await call('lock_take', { name: lock, actor });
+    const l: any = await call('merge_green_lock', { repo: p.repo, actor });
+    if (!l?.fresh) { // this lead already holds or waits for it: another pass of its own, or a crashed one; not ours to release
+      lines.push(`#${p.pr} not merged: lock ${lock} is already held by ${l?.holder ?? actor} (another pass, or a crashed one: cb lock release ${lock})`);
+      out.push({ ...p, outcome: 'locked', check: r });
+      continue;
+    }
     if (l?.holder !== actor) {
       await call('lock_release', { name: lock, actor }).catch(() => null); // leave the queue: the next pass tries again
       lines.push(`#${p.pr} not merged: lock ${lock} is held by ${l?.holder}`);
@@ -80,8 +88,8 @@ export async function mergeGreen(project: string, o: { go?: boolean; pr?: string
       }
       const m = gh(['pr', 'merge', String(p.pr), '-R', p.repo, '--match-head-commit', r2.head, `--${r2.method}`]);
       if (m.status !== 0) {
-        await note(r2, `merge on green: gh pr merge of PR #${p.pr} failed: ${firstLine(m)}`, { outcome: 'failed', head: r2.head, main: r2.main, job: r2.job });
-        lines.push(`#${p.pr} not merged: gh pr merge failed (${firstLine(m)})`);
+        await note(r2, `merge on green: gh pr merge of PR #${p.pr} failed (${failed(m)})`, { outcome: 'failed', head: r2.head, main: r2.main, job: r2.job });
+        lines.push(`#${p.pr} not merged: gh pr merge failed (${failed(m)})`);
         out.push({ ...p, outcome: 'failed', check: r2 });
         continue;
       }

@@ -67,6 +67,9 @@ test('#6646: merge-green help: dry run unless --go, the lead only, the runner\'s
   assert.match(m, /P0 or tagged money or schema/);
   assert.match(m, /--match-head-commit/);
   assert.match(m, /Off per project until Ahmed turns it on/);
+  // rv448 S5: the window between the last check and the merge, and what closes it
+  assert.match(m, /between the last check and the merge/);
+  assert.match(m, /Require branches to be up to date before merging/);
   assert.match(help('json')!, /merge-green +\{project, go, prs\}/);
 });
 
