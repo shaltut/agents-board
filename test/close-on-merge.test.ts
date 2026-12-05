@@ -21,14 +21,16 @@ const pr = (n: number, o: any = {}) => ({ number: n, title: `Change ${n}`, html_
   head: { ref: `topic-${n}`, repo: { full_name: R } }, ...o });
 const merged = (n: number, o: any = {}) => pr(n, { state: 'closed', merged_at: at(20), closed_at: at(20), merge_commit_sha: `${n}abc123def`, ...o });
 
-/** `gh api` stand-in: the PR list (page 1 only, every state: the poller filters), nothing else. Records calls. */
-function fakeGh(pulls: () => any[]) {
+/** `gh api` stand-in: the PR list (page 1 only, every state: the poller filters) of R and of the other repos given,
+ *  nothing else. Records calls. */
+function fakeGh(pulls: () => any[], others: Record<string, () => any[]> = {}) {
   const calls: string[] = [];
+  const lists: Record<string, () => any[]> = { [R]: pulls, ...others };
   return { calls, run: async (args: string[]) => {
     const path = args.find((a) => a.startsWith('repos/'))!;
     calls.push(path);
-    const [p, q] = path.split('?');
-    const out = p === `repos/${R}/pulls` ? (new URLSearchParams(q).get('page') === '1' ? pulls() : []) : [];
+    const [p, q] = path.split('?'), repo = /^repos\/([^/]+\/[^/]+)\/pulls$/.exec(p)?.[1];
+    const out = repo && lists[repo] && new URLSearchParams(q).get('page') === '1' ? lists[repo]() : [];
     return JSON.stringify(args.includes('--slurp') ? [out] : out);
   } };
 }
@@ -39,6 +41,8 @@ async function board(o: { cardProjects?: string[] } = {}) {
   const watch = Number((await sql`select cb.task_add(project => 'claude-board', title => 'GitHub repo events to orch', actor => 'W1@pc') as id`)[0].id);
   await sql`insert into cb.settings (key, value) values (${'github:' + R},
     ${sql.json({ since: T0, to: 'orch@shaltoot', project: 'iris', card_projects: o.cardProjects ?? ['iris-squad'], last_ok: null, last_error: null, prs: {} })})`;
+  // the test's merges are dated before today: closing counts from before them (a real board counts from its deploy)
+  await sql`update cb.projects set merge_close_since = ${OLD}`;
   const add = async (title: string, project = 'iris', priority = 'P2') =>
     Number((await sql`select cb.task_add(project => ${project}, title => ${title}, status => 'next', priority => ${priority}, actor => 'W1@pc') as id`)[0].id);
   return { sql, watch, add };
@@ -107,12 +111,89 @@ test('by priority: at the default P2 and P3 close, P0 and P1 stay open for a dev
   assert.match((await notes(sql, q3)).at(-1)!, /^\[GitHub\] widgets PR #33 merged; closing cards on their own PR's merge is off for iris$/);
 });
 
-test('only the GitHub watch closes a card on a merge', async () => {
+test('only the GitHub watch closes a card on a merge, and it must say so: no default actor', async () => {
   const { sql, add } = await board();
   const c = await add('X');
-  await assert.rejects(sql`select cb.github_pr_merged(${R}, 5, ${`fix/${c}-x`}, '', ${`${WEB}/pull/5`}, 'abc1234', '[]', 'W1@pc')`,
-    /only the GitHub watch/);
+  for (const who of ['W1@pc', null, ''])
+    await assert.rejects(sql`select cb.github_pr_merged(${R}, 5, ${`fix/${c}-x`}, '', 'abc1234', ${at(20)}, '[]', ${who})`,
+      /only the GitHub watch/, String(who));
   assert.equal(await status(sql, c), 'next');
+  // the link is built from the repo and the number, never GitHub's own url field
+  assert.deepEqual((await sql`select cb.github_pr_merged(${R}, 5, ${`fix/${c}-x`}, '', 'abc1234', ${at(20)}, '[]', 'github') as r`)[0].r, [{ card: c, outcome: 'done' }]);
+  assert.deepEqual((await sql`select links from cb.tasks where id = ${c}`)[0].links, { pr: `${WEB}/pull/5`, commit: 'abc1234' });
+});
+
+test('a merge from before merge_close_since (a catch-up replaying old merges) closes nothing and says nothing; off then on moves it', async () => {
+  const { sql, watch, add } = await board();
+  const old = await add('Old merge'), fresh = await add('Fresh merge');
+  await sql`update cb.projects set merge_close_since = ${at(60)} where slug = 'iris'`;
+  const f = fakeGh(() => [merged(40, { body: `Fixes #${old}`, merged_at: at(20) }), merged(41, { body: `Fixes #${fresh}`, merged_at: at(90), closed_at: at(90) })]);
+  await poll(f, watch);
+  assert.deepEqual([await status(sql, old), await status(sql, fresh)], ['next', 'done']);
+  assert.deepEqual(await notes(sql, old), []);
+  // p2 to all keeps the date; off and back on moves it to now, so merges made while off stay as they are
+  const since = async () => +(await sql`select merge_close_since as s from cb.projects where slug = 'iris'`)[0].s;
+  await sql`select cb.project_close_on_merge('iris', 'all', 'ahmed')`;
+  assert.equal(await since(), Date.parse(at(60)));
+  await sql`select cb.project_close_on_merge('iris', 'off', 'ahmed')`;
+  assert.equal(await since(), Date.parse(at(60)));
+  const t0 = Date.now();
+  await sql`select cb.project_close_on_merge('iris', 'p2', 'ahmed')`;
+  assert.ok(await since() >= t0 - 5_000, 'moved to now');
+});
+
+test('tags that pass the priority gate: at p2 a P1 tagged tests-only closes and says which tag; untagged stays; off ignores tags', async () => {
+  const { sql, watch, add } = await board();
+  assert.deepEqual((await sql`select cb.squad_page('iris') as r`)[0].r.close_on_merge_tags, []);
+  await sql`select cb.project_close_on_merge('iris', 'p2', 'ahmed', ${sql.json(['Tests-Only', ' main-red ', ''])})`;
+  assert.deepEqual((await sql`select cb.squad_page('iris') as r`)[0].r.close_on_merge_tags, ['main-red', 'tests-only']);
+  assert.match((await sql`select summary from cb.events where project = 'iris' and kind = 'note' order by id desc limit 1`)[0].summary,
+    /^closing cards on their own PR's merge: p2 for iris; tags that pass the priority gate: main-red, tests-only$/);
+  await assert.rejects(sql`select cb.project_close_on_merge('iris', 'p2', 'ahmed', '"tests-only"'::jsonb)`, /list of card tags/);
+  const tagged = await add('Flaky test', 'iris', 'P1'), plain = await add('Behaviour', 'iris', 'P1');
+  await sql`select cb.task_tag(${String(tagged)}, '["tests-only"]'::jsonb, '[]'::jsonb, 'W1@pc')`;
+  let pulls = [merged(45, { body: `Fixes #${tagged}\nFixes #${plain}` })];
+  const f = fakeGh(() => pulls);
+  await poll(f, watch);
+  assert.deepEqual([await status(sql, tagged), await status(sql, plain)], ['done', 'next']);
+  assert.match((await sql`select summary from cb.events where task_id = ${tagged} and kind = 'done'`)[0].summary,
+    /: its Fixes line names this card; P1, let through by its tag tests-only$/);
+  assert.match((await notes(sql, plain)).at(-1)!, /is P1: its priority needs a dev proof first/);
+  // a null tags argument keeps them; at off a tag changes nothing
+  await sql`select cb.project_close_on_merge('iris', 'off', 'ahmed')`;
+  assert.deepEqual((await sql`select cb.squad_page('iris') as r`)[0].r.close_on_merge_tags, ['main-red', 'tests-only']);
+  await sql`update cb.projects set merge_close_since = ${OLD} where slug = 'iris'`;
+  const off = await add('Off', 'iris', 'P1');
+  await sql`select cb.task_tag(${String(off)}, '["tests-only"]'::jsonb, '[]'::jsonb, 'W1@pc')`;
+  pulls = [merged(46, { body: `Fixes #${off}`, merged_at: at(185), closed_at: at(185), updated_at: at(185) })];
+  await poll(f, watch, new Date(+NOW + 10 * 60_000));
+  assert.equal(await status(sql, off), 'next');
+});
+
+test('another open PR holds the card before the priority gate: a P1 card is told it is held, not to prove and close', async () => {
+  const { sql, watch, add } = await board();
+  const c = await add('P1 in two PRs', 'iris', 'P1');
+  const f = fakeGh(() => [merged(47, { body: `Fixes #${c}` }), pr(48, { body: `Fixes #${c}` })]);
+  await poll(f, watch);
+  assert.equal(await status(sql, c), 'next');
+  assert.match((await notes(sql, c)).at(-1)!, new RegExp(`^\\[GitHub\\] widgets PR #47 merged; #${c} stays open: PR #48 of its own is still open$`));
+});
+
+test('an open PR in another watched repo feeding the same card projects holds the card too; one feeding others does not', async () => {
+  const { sql, watch, add } = await board();
+  const R2 = 'acme/reader', R3 = 'acme/unrelated';
+  await sql`insert into cb.settings (key, value) values (${'github:' + R2}, ${sql.json({ since: T0, to: 'orch@shaltoot', project: 'iris-squad', prs: {} })}),
+    (${'github:' + R3}, ${sql.json({ since: T0, to: 'orch@shaltoot', project: 'elsewhere', prs: {} })})`;
+  const c = await add('Two repos', 'iris-squad'), d = await add('Other', 'iris-squad');
+  const f = fakeGh(() => [merged(49, { body: `Fixes #${c}\nFixes #${d}` })], {
+    [R2]: () => [pr(7, { html_url: `https://github.com/${R2}/pull/7`, body: `Fixes #${c}`, head: { ref: 'x', repo: { full_name: R2 } } })],
+    [R3]: () => [pr(8, { html_url: `https://github.com/${R3}/pull/8`, body: `Fixes #${d}`, head: { ref: 'y', repo: { full_name: R3 } } })],
+  });
+  await poll(f, watch);
+  assert.equal(await status(sql, c), 'next');
+  assert.match((await notes(sql, c)).at(-1)!, new RegExp(`^\\[GitHub\\] widgets PR #49 merged; #${c} stays open: reader PR #7 of its own is still open$`));
+  assert.equal(await status(sql, d), 'done', 'a repo feeding other projects is not asked');
+  assert.ok(!f.calls.some((x) => x.startsWith(`repos/${R3}/`)), f.calls.join(' '));
 });
 
 test('its own branch closes the card: done with the PR url and merge sha, by github; a later poll does nothing again', async () => {

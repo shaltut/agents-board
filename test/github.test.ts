@@ -443,7 +443,9 @@ test('a PR naming a card in a watched project logs on that card: no card of its 
   const [m] = await tells(sql);
   assert.match(m, new RegExp(`^  PR #90 "fix: parse \\(card ${work}\\)" → card #${work}: 1 comment, 1 change request by ana, cai-x$`, 'm'));
 
-  // the muted author merges it: logged on the named card with its commit; its branch names the card, so it closes (#6644)
+  // the muted author merges it: logged on the named card with its commit; its branch names the card, so it closes (#6644;
+  // the test's merge is dated before today, so closing counts from before it)
+  await sql`update cb.projects set merge_close_since = ${OLD}`;
   pulls = [pr(90, { ...W, title: `fix: parse (card ${work})`, head: { ref: `fix/${work}-date-parse` }, state: 'closed',
     merged_at: at(180.5), closed_at: at(180.5), updated_at: at(180.5), merge_commit_sha: 'abc1234def' })];
   issueComments = [];

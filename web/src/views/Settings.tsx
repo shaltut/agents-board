@@ -184,6 +184,8 @@ const LEVELS = { off: 'Off', p2: 'P2 and P3 only', all: 'Every priority' } as co
 function Switches({ project, page, squad, edit }: { project: string; page: SquadPage; squad: Squad | null; edit: (f: (s: Squad) => Squad) => void }) {
   const qc = useQueryClient()
   const [busy, setBusy] = useState(false)
+  const [tags, setTags] = useState((page.close_on_merge_tags ?? []).join(', ')) // #6644
+  const tagList = tags.split(',').map((t) => t.trim()).filter(Boolean)
   const r = page.reminders
   async function run(fn: string, args: Record<string, unknown>, ok: (n: unknown) => string, plain: string) {
     setBusy(true)
@@ -246,6 +248,15 @@ function Switches({ project, page, squad, edit }: { project: string; page: Squad
             onChange={(v) => run('project_close_on_merge', { level: v }, () => `Close on merge: ${LEVELS[v as keyof typeof LEVELS] ?? v}`, 'The close on merge level did not change. Try again.')}>
             {Object.entries(LEVELS).map(([v, t]) => <option key={v} value={v}>{t}</option>)}
           </NativeSelect>
+          <span className="basis-full text-muted-foreground">
+            Tags that pass the priority gate: a P0 or P1 card with one of these closes at P2 and P3 only too (test-only or main-red fixes need no dev proof). Comma separated; empty for none.
+          </span>
+          <input aria-label="Tags that pass the priority gate" value={tags} disabled={busy} onChange={(e) => setTags(e.target.value)}
+            placeholder="tests-only, main-red" className="h-8 min-w-0 flex-1 rounded-md border border-input bg-card px-2 text-sm" />
+          <Button variant="outline" size="sm" disabled={busy || tagList.join(',') === (page.close_on_merge_tags ?? []).join(',')}
+            onClick={() => run('project_close_on_merge', { level: page.close_on_merge ?? 'p2', tags: tagList }, () => (tagList.length ? `Tags that pass: ${tagList.join(', ')}` : 'No tags pass the priority gate'), 'The tags did not change. Try again.')}>
+            Save tags
+          </Button>
         </div>
         <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-card p-3 text-sm">
           <span className="min-w-0 flex-1">

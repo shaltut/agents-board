@@ -6498,6 +6498,7 @@ begin
     'supervise', coalesce(sq->>'supervise' = 'true', false),
     'auto_backup', coalesce((select pr.auto_backup from cb.projects pr where pr.slug = p), false), -- #4787
     'close_on_merge', coalesce((select pr.merge_close from cb.projects pr where pr.slug = p), 'p2'), -- #6644: off | p2 | all
+    'close_on_merge_tags', coalesce((select to_jsonb(pr.merge_close_tags) from cb.projects pr where pr.slug = p), '[]'), -- #6644
     -- #4806: one supervisor serves every project, so starting it acts on all of these
     'acts_on', coalesce((select jsonb_agg(jsonb_build_object('project', pr.slug, 'winding_down', not cb._live(pr.slug)) order by pr.slug)
       from cb.projects pr where pr.squad ->> 'supervise' = 'true'), '[]'),
@@ -8703,8 +8704,13 @@ $$;
 -- to cb.github_pr_merged; the rules are here. Own means the PR's branch or a line of its body names the card; a PR
 -- that only mentions a card (its title, a "card N" line, a #N in a sentence) never closes it (the #6566 slip).
 -- merge_close is the project's level: off (nothing closes), p2 (P2 and P3 cards close; a P0 or P1 behaviour change needs
--- a dev proof first, iHop's rule from Ahmed's huddle: the default) or all.
+-- a dev proof first, iHop's rule from Ahmed's huddle: the default) or all. merge_close_tags: card tags that let a P0/P1
+-- card through at p2 (iHop: test-only and main-red fixes need no dev proof). merge_close_since: merges before it never
+-- close anything, so the watch catching up from an old checkpoint (6 h a poll) does not replay days of merges; it is
+-- the column's own creation for every project, and moves to now() when the level goes from off to on.
 alter table cb.projects add column if not exists merge_close text not null default 'p2';
+alter table cb.projects add column if not exists merge_close_tags text[] not null default '{}';
+alter table cb.projects add column if not exists merge_close_since timestamptz not null default now();
 select cb._ensure_check('cb.projects', 'projects_merge_close_check', $c$merge_close in ('off', 'p2', 'all')$c$);
 drop function if exists cb._pr_own_cards cascade;
 drop function if exists cb.github_pr_merged cascade;
@@ -8722,51 +8728,63 @@ create function cb._pr_own_cards(head text, body text) returns bigint[] language
     ) x where n is not null) y
 $$;
 
--- One merged PR: each card it owns that is open in the watch's project or card projects goes to done with the PR url
--- and merge sha, as github. It stays open, with a note on it saying why, when the project's level is off or below the
--- card's priority (p2: a P0 or P1 card waits for its dev proof and a cb done by hand), when another open PR (open_prs:
--- [{number, head, body}], the repo's trusted open PRs) also owns it, or when it is staged in a pipeline project (its
--- stages finish it). Never raises for a card: a raise would roll back
--- the watch's whole slice and hold the repo there; a refused close is a note. Returns [{card, outcome}].
-create function cb.github_pr_merged(repo text, pr int, head text, body text, url text, sha text,
-                                    open_prs jsonb default '[]', actor text default null) returns jsonb language plpgsql as $$
+-- One merged PR: each card it owns that is open in the watch's project or card projects goes to done with the PR link
+-- and merge sha, as github. In this order: a merge before the project's merge_close_since is passed over without a word;
+-- the card stays open, with a note saying why, when the project's level is off, when another open PR owns it too
+-- (open_prs: [{repo, number, head, body}], the trusted open PRs of every watched repo feeding the same projects; no repo
+-- = this one), when its priority is above the level (p2: a P0/P1 card without one of merge_close_tags waits for its dev
+-- proof and a cb done by hand), or when it is staged in a pipeline project (its stages finish it). Never raises for a
+-- card: a raise would roll back the watch's whole slice and hold the repo there; a refused close is a note.
+-- Returns [{card, outcome}].
+create function cb.github_pr_merged(repo text, pr int, head text, body text, sha text, merged_at timestamptz,
+                                    open_prs jsonb, actor text) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
-declare a text := cb.set_actor(coalesce(actor, 'github')); w jsonb; projs text[]; name text := split_part(repo, '/', 2);
-        t record; held int; out jsonb := '[]'; lead text; outcome text; lvl text;
+declare a text; w jsonb; projs text[]; name text := split_part(repo, '/', 2);
+        t record; held text; out jsonb := '[]'; lead text; outcome text; pj record; tag text;
         link jsonb := jsonb_strip_nulls(jsonb_build_object(
-          'pr', case when url ~ '^https://github\.com/[^\s]+$' then url end,
+          'pr', case when repo ~ '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' and pr > 0 then 'https://github.com/' || repo || '/pull/' || pr end,
           'commit', case when sha ~ '^[0-9a-f]{7,40}$' then sha end));
 begin
-  if a <> 'github' then raise exception 'only the GitHub watch closes a card on a merge; close yours with cb done <card> "<summary>" --pr <url>'; end if;
+  -- the caller names itself: no default actor, so nothing closes cards as github by leaving it out
+  if nullif(trim(actor), '') is null or trim(actor) <> 'github' then
+    raise exception 'only the GitHub watch closes a card on a merge; close yours with cb done <card> "<summary>" --pr <url>';
+  end if;
+  a := cb.set_actor(actor);
   select s.value into w from cb.settings s where s.key = 'github:' || repo;
   if w is null then return out; end if;
   projs := array[w ->> 'project'] || coalesce(array(select jsonb_array_elements_text(case when jsonb_typeof(w -> 'card_projects') = 'array'
                                                                                            then w -> 'card_projects' else '[]' end)), '{}');
   lead := format('[GitHub] %s PR #%s merged', name, pr);
-  for t in select k.id, k.project, k.stage, k.priority from cb.tasks k
+  for t in select k.id, k.project, k.stage, k.priority, k.labels from cb.tasks k
             where k.id = any(cb._pr_own_cards(head, body)) and k.project = any(projs)
               and k.status not in ('done', 'cancelled')
             order by k.id for update loop
-    select min((o ->> 'number')::int) into held from jsonb_array_elements(coalesce(open_prs, '[]')) o
-     where (o ->> 'number') ~ '^[0-9]{1,9}$' and (o ->> 'number')::int <> pr and t.id = any(cb._pr_own_cards(o ->> 'head', o ->> 'body'));
-    lvl := coalesce((select p.merge_close from cb.projects p where p.slug = t.project), 'p2');
-    if lvl = 'off' then
+    select p.merge_close as lvl, p.merge_close_tags as tags, p.merge_close_since as since into pj from cb.projects p where p.slug = t.project;
+    if coalesce(merged_at, now()) < pj.since then continue; end if;  -- an old merge, replayed by a catch-up: not news
+    select case when coalesce(o ->> 'repo', repo) = repo then 'PR #' else split_part(o ->> 'repo', '/', 2) || ' PR #' end || (o ->> 'number')
+      into held from jsonb_array_elements(coalesce(open_prs, '[]')) o
+     where (o ->> 'number') ~ '^[0-9]{1,9}$' and not (coalesce(o ->> 'repo', repo) = repo and (o ->> 'number')::int = pr)
+       and t.id = any(cb._pr_own_cards(o ->> 'head', o ->> 'body'))
+     order by coalesce(o ->> 'repo', repo) <> repo, (o ->> 'number')::int limit 1;
+    tag := (select g from unnest(t.labels) g where g = any(pj.tags) order by g limit 1);
+    if pj.lvl = 'off' then
       outcome := 'off';
       perform cb.log(t.project, format('%s; closing cards on their own PR''s merge is off for %s', lead, t.project), t.id::text, '{}', a);
-    elsif lvl = 'p2' and t.priority in ('P0', 'P1') then
+    elsif held is not null then
+      outcome := 'held';
+      perform cb.log(t.project, format('%s; #%s stays open: %s of its own is still open', lead, t.id, held), t.id::text, '{}', a);
+    elsif pj.lvl = 'p2' and t.priority in ('P0', 'P1') and tag is null then
       outcome := 'priority';
       perform cb.log(t.project, format('%s; #%s is %s: its priority needs a dev proof first, then cb done %s --pr %s', lead, t.id, t.priority,
         t.id, coalesce(link ->> 'pr', 'PR #' || pr)), t.id::text, '{}', a);
-    elsif held is not null then
-      outcome := 'held';
-      perform cb.log(t.project, format('%s; #%s stays open: PR #%s of its own is still open', lead, t.id, held), t.id::text, '{}', a);
     elsif t.stage is not null and cb._pipeline(t.project) then
       outcome := 'staged';
       perform cb.log(t.project, format('%s; #%s is at %s: its pipeline finishes it', lead, t.id, t.stage), t.id::text, '{}', a);
     else
       begin
-        perform cb.task_done(t.id::text, format('%s%s: its %s names this card', lead, coalesce(' at ' || (link ->> 'commit'), ''),
-          case when t.id = any(cb._pr_own_cards(head, null)) then 'branch' else 'Fixes line' end), link, a);
+        perform cb.task_done(t.id::text, format('%s%s: its %s names this card%s', lead, coalesce(' at ' || (link ->> 'commit'), ''),
+          case when t.id = any(cb._pr_own_cards(head, null)) then 'branch' else 'Fixes line' end,
+          case when pj.lvl = 'p2' and t.priority in ('P0', 'P1') then format('; %s, let through by its tag %s', t.priority, tag) else '' end), link, a);
         outcome := 'done';
       exception when others then
         outcome := 'refused';
@@ -8778,10 +8796,13 @@ begin
   return out;
 end $$;
 
--- #6644: Ahmed sets a project's level (off, p2, all) from its settings page (a project setting, as automatic backup).
-create function cb.project_close_on_merge(project text, level text, actor text default null) returns text language plpgsql as $$
+-- #6644: Ahmed sets a project's level (off, p2, all) and, with tags (a JSON array; null keeps them, [] clears them; after
+-- actor, which callers pass third by position), the card tags that let a P0/P1 card through at p2, from its settings
+-- page (a project setting, as automatic backup).
+-- Going from off to on moves merge_close_since to now: merges made while it was off stay as they are.
+create function cb.project_close_on_merge(project text, level text, actor text default null, tags jsonb default null) returns text language plpgsql as $$
 #variable_conflict use_variable
-declare a text; p text := cb.read_project(project); v text := lower(trim(level));
+declare a text; p text := cb.read_project(project); v text := lower(trim(level)); was text; tg text[];
 begin
   perform cb.dashboard_only('Project settings');
   a := cb.set_actor(coalesce(actor, 'ahmed'));
@@ -8789,9 +8810,15 @@ begin
   if v is null or v not in ('off', 'p2', 'all') then
     raise exception 'closing on merge takes one of off, p2 or all (p2: only P2 and P3 cards close), not "%"', level;
   end if;
-  update cb.projects pr set merge_close = v where pr.slug = p;
+  if tags is not null and jsonb_typeof(tags) <> 'array' then raise exception 'tags is a list of card tags, e.g. ["tests-only", "main-red"]'; end if;
+  tg := case when tags is null then null else array(select distinct cb.norm_tag(x) from jsonb_array_elements_text(tags) x where cb.norm_tag(x) <> '' order by 1) end;
+  select pr.merge_close into was from cb.projects pr where pr.slug = p for update;
   if not found then raise exception 'no project %', p; end if;
+  update cb.projects pr set merge_close = v, merge_close_tags = coalesce(tg, pr.merge_close_tags),
+         merge_close_since = case when was = 'off' and v <> 'off' then now() else pr.merge_close_since end
+   where pr.slug = p;
   insert into cb.events (actor, project, kind, summary)
-  values (a, p, 'note', format('closing cards on their own PR''s merge: %s for %s', v, p));
+  values (a, p, 'note', format('closing cards on their own PR''s merge: %s for %s%s', v, p,
+          coalesce('; tags that pass the priority gate: ' || nullif(array_to_string(tg, ', '), ''), case when tg is not null then '; no tags pass the priority gate' else '' end)));
   return v;
 end $$;
