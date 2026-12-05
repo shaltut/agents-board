@@ -2263,6 +2263,31 @@ function ghRuns(w, i, j) {
   return null;
 }
 
+// #6638 (Ahmed, Q4040): a read-only role changes nothing on GitHub through gh, as with git. Its gh is an allowlist of reads, fail
+// closed: gh pr comment and gh pr review stay (that is how a verdict is posted), gh api is judged by ghApiWrites (GET and graphql
+// queries read) and gh event by the rule above (listen only)
+const GH_READ_VERBS = new Map(Object.entries({ pr: /^(?:view|list|ls|diff|checks|status|checkout|comment|review)$/, issue: /^(?:view|list|ls|status)$/,
+  run: /^(?:view|list|ls|watch|download)$/, workflow: /^(?:view|list|ls)$/, release: /^(?:view|list|ls|download)$/, repo: /^(?:view|clone|list|ls)$/,
+  label: /^(?:list|ls)$/, auth: /^status$/, event: /^listen$/, alias: /^(?:list|ls)$/, extension: /^(?:list|ls|search)$/,
+  extensions: /^(?:list|ls|search)$/, ext: /^(?:list|ls|search)$/ })); // alias and extension lists read this machine's own setup
+const GH_READ_COMMANDS = /^(?:search|api|co|status|help|version|completion|accessibility|actions|environment)$/; // co: gh pr checkout, which changes nothing on GitHub
+// gh's commands that have verbs: where gh is not plainly a command (an assignment, a wrapper the guard does not know, a case arm) one of
+// these followed by a verb is judged too; any other word after gh there is a name or a search (which gh, grep gh docs/)
+const GH_WITH_VERBS = /^(?:pr|co|issue|run|workflow|release|repo|label|auth|secret|variable|gist|cache|ruleset|rs|project|codespace|cs|config|extension|extensions|ext|alias|ssh-key|gpg-key|org|attestation|at|agent-task|copilot|preview)$/;
+// gh's words w, gh at i, its command at j: why a read-only role may not run it, or null
+function ghChanges(w, i, j, role) {
+  const sub = w[j];
+  if (sub === undefined || GH_READ_COMMANDS.test(sub)) return null;
+  const args = stopArgs(w.slice(j + 1));
+  const refused = (what) => `${what}: a ${role} session reads GitHub and posts its verdict with gh pr comment or gh pr review; it changes nothing else there (ask the lead for a change)`;
+  // browse changes nothing, but opens a browser on the machine: judged where gh is a command
+  if (sub === 'browse') return !isCommandWord(w, i) || args.some((x) => x === '--no-browser' || x === '-n') ? null : refused('gh browse opens a browser (gh browse --no-browser prints the address)');
+  const at = pastOpts(args, 0, GH_OPT_ARG), verb = args[at];
+  if (verb === undefined || args[at + 1] === '--help' || GH_READ_VERBS.get(sub)?.test(verb)) return null; // no verb: gh prints help
+  if (!isCommandWord(w, i) && !(GH_WITH_VERBS.test(sub) && /^[a-z][a-z-]*$/.test(verb))) return null;
+  return refused(`gh ${sub} ${verb} is not a gh read`);
+}
+
 // Secret files (#4347). What a seat reads goes to the model provider, and the board holds client work, so no role
 // reads a secret file into its context: .env and its real variants (not .env.example/sample/template/dist, nor source
 // files named after it: .env.d.ts, .env.md), private keys and keystores, .pgpass, .netrc, git, npm, cloud and container
@@ -7100,9 +7125,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     if (runs) return runs;
     if (w[j] === 'api') return ghApiWrites(w, j) ? GH_WRITES : null; // #4638
     if (w[j] === 'alias' && /^(?:set|import)$/.test(w[pastOpts(w, j + 1, GH_OPT_ARG)] ?? '')) return `gh alias ${w[pastOpts(w, j + 1, GH_OPT_ARG)]} renames a gh command past the merge rule: ${LEAD_MERGES}`;
-    if (w[j] !== 'pr') return null;
-    j = pastOpts(w, j + 1, GH_OPT_ARG);
-    return w[j] === 'merge' ? `gh pr merge: ${LEAD_MERGES}` : null;
+    if (w[j] === 'pr' && w[pastOpts(w, j + 1, GH_OPT_ARG)] === 'merge') return `gh pr merge: ${LEAD_MERGES}`;
+    return readOnly ? ghChanges(w, i, j, role) : null; // #6638
   }, runnerArg);
   if (gh) return gh;
   return scanCommands(command, AZ, (w, i) => {
