@@ -6724,6 +6724,8 @@ end $$;
 -- the moved jobs already held (cb.job_move), so every key is the id of a job that already exists: a job queued later
 -- always goes after. retry_of: "Run again" makes a new job and never revives the old one.
 alter table cb.jobs add column if not exists pos bigint;
+-- #6388: the one runner that may take this job (cb run --runner); null = any runner that offers the recipe
+alter table cb.jobs add column if not exists pin text;
 alter table cb.jobs add column if not exists retry_of bigint references cb.jobs(id) on delete set null;
 create index if not exists jobs_finished_idx on cb.jobs (finished_at desc) where finished_at is not null;
 -- mode: on, paused (stays until resumed) or draining (a pause before a restart: runner_hello ends it). slots/db_lanes:
@@ -6914,10 +6916,26 @@ begin
     raise exception '% is not a squad seat of % (no bound session in the last day with a role its squad lists): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', a, p;
   end if;
 end $$;
-create function cb._need_runner(p text, repo text, recipe text, params jsonb default '{}') returns void language plpgsql stable as $$
+create function cb._need_runner(p text, repo text, recipe text, params jsonb default '{}', pin text default null) returns void language plpgsql stable as $$
 #variable_conflict use_variable
-declare why text;
+declare why text; rn cb.runners;
 begin
+  -- #6388: a pinned job needs that runner live and offering the recipe with these parameters; no other runner counts
+  if pin is not null then
+    select * into rn from cb.runners r where r.name = pin;
+    if not found then raise exception 'no runner named %: cb jobs lists the runners (their names are the machines they run on)', pin; end if;
+    if not cb._runner_live(rn) then
+      raise exception '% is not live (no beat in 90 s, paused or draining): pin the job to a live runner (cb jobs), or leave --runner out', pin;
+    end if;
+    if not exists (select 1 from cb.runner_recipes rr where rr.runner = pin and rr.project = p and rr.repo = repo and rr.recipe = recipe) then
+      raise exception '% does not offer % for %: cb jobs lists each runner''s recipes', pin, recipe, p;
+    end if;
+    if not exists (select 1 from cb.runner_recipes rr where rr.runner = pin and rr.project = p and rr.repo = repo and rr.recipe = recipe
+                      and cb._recipe_takes(rr.params, params)) then
+      raise exception '% offers % for %, but not with these parameters: cb jobs shows what it takes', pin, recipe, p;
+    end if;
+    return;
+  end if;
   if not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)) then
     raise exception 'no runner is live for %: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', p;
@@ -6940,14 +6958,14 @@ end $$;
 -- What a new job is told about the queue (#4527): how many wait ahead of it in claim order (cb.job_claim: the lowest
 -- coalesce(pos, id), then id), and whether its project's jobs are held.
 create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
-  select jsonb_build_object('id', j.id,
+  select jsonb_build_object('id', j.id, 'pin', j.pin,
     'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued' and (coalesce(x.pos, x.id), x.id) < (coalesce(j.pos, j.id), j.id)),
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
 
 -- repo null: cb._repo of the actor in this project (its latest session there, else the project's home repo).
 create function cb.job_add(project text, recipe text, sha text, params jsonb default '{}', task_id bigint default null, actor text default null,
-                           repo text default null)
+                           repo text default null, pin text default null)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); p text := cb.read_project(project); r text; j cb.jobs;
@@ -6961,8 +6979,9 @@ begin
   params := coalesce(params, '{}'::jsonb);
   r := coalesce(nullif(trim(repo), ''), cb._repo(a, p));
   perform cb._job_check(p, r, recipe, params);
-  perform cb._need_runner(p, r, recipe, params);
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id) values (p, r, recipe, params, sha, a, task_id)
+  pin := nullif(trim(coalesce(pin, '')), '');
+  perform cb._need_runner(p, r, recipe, params, pin);
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin) values (p, r, recipe, params, sha, a, task_id, pin)
   returning * into j;
   perform pg_notify('cb_jobs', j.id::text);
   return cb._job_reply(j);
@@ -7094,6 +7113,8 @@ begin
   select x.id, rr.db into jid, d from cb.jobs x
   join cb.runner_recipes rr on rr.runner = job_claim.runner and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe
   where x.state = 'queued' and (allow_db or not rr.db) and not exists (select 1 from cb.job_holds h where h.project = x.project)
+    -- #6388: a pinned job is only this runner's, whoever else could run it
+    and (x.pin is null or x.pin = job_claim.runner)
     -- #6179: a job another runner's recipe can run, and this one's cannot, is left to that runner while it still beats (the
     -- name alone says nothing). Paused and draining runners beat and keep their queue: only one that STOPPED beating (or was
     -- retired) loses it, as does a job no runner takes (a row written around job_add): that is claimed here, so the runner's
@@ -7268,12 +7289,12 @@ begin
   if not cb._live(j.project) then raise exception '%: no new job is queued until Ahmed enables it', cb._state_words(j.project); end if;  -- #4559, as job_add
   perform pg_advisory_xact_lock(hashtext('cb-job-queue'));
   select x.id into dup from cb.jobs x where x.state in ('queued', 'running') and x.project = j.project and x.repo = j.repo
-    and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params order by x.id limit 1;
+    and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params and x.pin is not distinct from j.pin order by x.id limit 1;
   if found then raise exception 'the same check is already waiting or running as job #%', dup; end if;
   perform cb._job_check(j.project, j.repo, j.recipe, j.params);
-  perform cb._need_runner(j.project, j.repo, j.recipe, j.params);  -- #4943: a new job, so it needs a live runner as job_add's does
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of)
-  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id) returning * into n;
+  perform cb._need_runner(j.project, j.repo, j.recipe, j.params, j.pin);  -- #4943: a new job, so it needs a live runner as job_add's does
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin)
+  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin) returning * into n;
   perform pg_notify('cb_jobs', n.id::text);
   return cb._job_reply(n);
 end $$;

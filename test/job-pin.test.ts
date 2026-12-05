@@ -1,0 +1,86 @@
+// #6388 part 1: cb run --runner <machine> pins a job to one runner. Refused at queue time when that runner is not live or
+// does not offer the recipe; no other runner claims it; a retry keeps the pin.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { postgres, freshDb, TEST_URL } from './helpers.ts';
+import { runCb } from './cb-run.ts';
+import { help } from '../cli/help.ts';
+
+const clients: any[] = [];
+after(() => Promise.all(clients.map((c) => c.end())));
+const conn = (app: string) => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: app } }); clients.push(c); return c; };
+const refusal = (re: RegExp) => (e: any) => { assert.match(String(e.message), re); return true; };
+
+// two runners offering demo's test; the Mac one also offers a recipe the PC one does not
+async function setup() {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
+  const pc = conn('cb-runner/pc'), mac = conn('cb-runner/mac');
+  const test = { project: 'demo', recipe: 'test', params: {}, db: false };
+  await pc`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${pc.json([test] as any)})`;
+  await mac`select cb.runner_hello('mac', 'http://127.0.0.1:1', ${mac.json([test, { project: 'demo', recipe: 'itest', params: {}, db: true }] as any)})`;
+  const session = conn('claude-session');
+  const add = (pin: string | null, recipe = 'test') =>
+    session`select cb.job_add('demo', ${recipe}, 'abcdef1', '{}'::jsonb, null, 'B1@mac', null, ${pin}) as r`.then((r: any) => r[0].r);
+  return { sql, pc, mac, session, add };
+}
+
+test('a pinned job is taken only by its runner; an unpinned one by either', async () => {
+  const { sql, pc, mac, add } = await setup();
+  const r = await add('mac');
+  assert.equal(r.pin, 'mac');
+  assert.equal((await pc`select cb.job_claim('pc', true) as j`)[0].j, null, 'the PC runner leaves it');
+  const [{ j }] = await mac`select cb.job_claim('mac', true) as j`;
+  assert.equal(j.id, r.id);
+  assert.equal(j.runner, 'mac');
+  assert.equal((await sql`select pin from cb.jobs where id = ${r.id}`)[0].pin, 'mac');
+  const free = await add(null);
+  assert.equal(free.pin ?? null, null);
+  assert.equal((await pc`select cb.job_claim('pc', true) as j`)[0].j.id, free.id);
+});
+
+test('a pinned job waits behind nothing it should not: the other runner takes the next unpinned job past it', async () => {
+  const { pc, add } = await setup();
+  const pinned = await add('mac');
+  const free = await add(null);
+  assert.equal((await pc`select cb.job_claim('pc', true) as j`)[0].j.id, free.id, 'the pinned job ahead of it is not taken');
+  assert.ok(pinned.id < free.id);
+});
+
+test('a pin is refused at queue time: unknown runner, not live, paused, or no such recipe', async () => {
+  const { sql, add } = await setup();
+  await assert.rejects(add('nowhere'), refusal(/no runner named nowhere: cb jobs lists the runners/));
+  await assert.rejects(add('pc', 'itest'), refusal(/pc does not offer itest for demo/));
+  await sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'mac'`;
+  await assert.rejects(add('mac'), refusal(/mac is not live \(no beat in 90 s, paused or draining\)/));
+  await sql`update cb.runners set last_seen = now() where name = 'mac'`;
+  await sql`select cb.runner_set('mac', 'paused', 'ahmed')`;
+  await assert.rejects(add('mac'), refusal(/mac is not live/));
+  assert.equal((await sql`select count(*)::int n from cb.jobs`)[0].n, 0);
+});
+
+test('a retry of a pinned job is pinned to the same runner', async () => {
+  const { sql, mac, add } = await setup();
+  const r = await add('mac');
+  await mac`select cb.job_claim('mac', true)`;
+  await sql`update cb.jobs set state = 'failed', finished_at = now() where id = ${r.id}`;
+  const [{ n }] = await sql`select cb.job_retry(${r.id}::bigint, 'ahmed') as n`;
+  assert.equal(n.pin, 'mac');
+  assert.equal((await sql`select pin from cb.jobs where id = ${n.id}`)[0].pin, 'mac');
+});
+
+test('cb run --runner pins the job and says so; cb jobs shows the pin; help names the flag', async () => {
+  const { sql } = await setup();
+  const env = { HERDR_PANE_ID: 'p2', CB_MACHINE: 'mac', CB_ACTOR: '' };
+  const r = runCb(['run', 'test', '--sha', 'abcdef1', '--runner', 'mac'], env);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /job #\d+ queued \(\d+ ahead\), pinned to mac/);
+  assert.match(runCb(['jobs', 'demo'], env).out, /queued demo test at abcdef1 by B1@mac, pinned to mac/);
+  const bad = runCb(['run', 'test', '--sha', 'abcdef1', '--runner', 'nowhere'], env);
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.err, /no runner named nowhere/);
+  assert.equal((await sql`select count(*)::int n from cb.jobs`)[0].n, 1);
+  assert.match(JSON.stringify(help('run')), /--runner <machine>/);
+});
