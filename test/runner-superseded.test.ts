@@ -64,8 +64,8 @@ git('push', '-q', 'origin', 'HEAD:refs/heads/pr5', 'HEAD:refs/pull/5/head'); // 
 git('checkout', '-q', 'main');
 
 let seq = 0;
-async function runAt(sha: string, answer: 'superseded' | 'run' | 'gone' | null, pr: number | null = null, recorded: string[][] = []) {
-  const id = ++seq, project = `sup-${id}`;
+async function runAt(sha: string, answer: 'superseded' | 'run' | 'gone' | null, pr: number | null = null, recorded: string[][] = [], reuse?: string) {
+  const id = ++seq, project = reuse ?? `sup-${id}`;
   const cfg = loadConfig(JSON.stringify({ slots: 1, log: { host: '127.0.0.1', port: 1, peers: [] }, projects: {
     [project]: { base: join(root, 'slots'), git: origin, lockfile: 'lock.txt', install: ['node', '-e', 'void 0'], installTimeout: 60,
       recipes: { t: { steps: [['node', 'ok.mjs']], timeout: 60 } } },
@@ -135,6 +135,20 @@ test('a PR job is never superseded, even when the head moved after it was queued
   assert.deepEqual(recorded, [[mainTip, h2]], 'the merge\'s base and head are handed to the board before the recipe');
   void h1;
   assert.ok(log.includes('ℹ pass 1'));
+});
+
+// #6652 (lead): the superseded check's default branch is main, then master, never the slot clone's origin/HEAD. A job's code owns the
+// slot's .git between the runner's git calls and the fetch never rewrites that symref: pointed at a branch that does not hold an old main
+// commit, it made that commit read as superseded. Last in the file: it moves main on
+test('a job that repoints the slot\'s origin/HEAD does not make an old main commit superseded', async () => {
+  git('checkout', '-q', 'main');
+  commit('m3'); // mainTip is now an old main commit, held by main (and pr5), and by no branch tip
+  git('push', '-q', 'origin', 'main');
+  const first = await runAt(mainTip, 'superseded', null, [], 'sup-head');
+  assert.deepEqual([first.result.state, first.asked.length], ['passed', 0], 'main holds it: not asked');
+  execFileSync('git', ['-C', join(root, 'slots', 'sup-head-1'), 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/feat'], { env }); // what a job could leave
+  const again = await runAt(mainTip, 'superseded', null, [], 'sup-head');
+  assert.deepEqual([again.result.state, again.asked.length], ['passed', 0], 'still main, not origin/HEAD\'s feat: not asked, run');
 });
 
 test('supersededBy: only a sha that no branch tip equals and the default branch does not hold; the first holder by name, never the default', () => {

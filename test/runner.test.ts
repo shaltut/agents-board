@@ -1107,4 +1107,3 @@ test('--fresh on a PR whose GitHub merge ref is on an old main runs on the curre
   assert.doesNotMatch(j.summary, /STALE BASE|stale merge ref/);
   assert.equal((await sql`select fresh from cb.jobs where id = ${id}`)[0]!.fresh, true);
 });
-});

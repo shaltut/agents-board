@@ -16,7 +16,7 @@ async function setup() {
   await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
   const runner = conn('cb-runner/pc');
-  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([{ project: 'demo', recipe: 'test', params: {}, db: false }] as any)}, caps => ${runner.json(['pr', 'fresh'])})`;
+  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([{ project: 'demo', recipe: 'test', params: {}, db: false }] as any)}, caps => ${runner.json(['pr', 'localmerge', 'fresh'])})`;
   return { sql, runner };
 }
 const env = { HERDR_PANE_ID: 'p2', CB_MACHINE: 'mac', CB_ACTOR: '' };
@@ -68,17 +68,17 @@ const hello = (r: any, name: string, caps: string[]) => r`select cb.runner_hello
 
 test('--fresh needs a live runner that says it runs it: refused at queue time (anywhere and pinned), never claimed by an older one', async () => {
   const { sql, runner } = await setup();
-  await hello(runner, 'pc', ['pr']); // the same runner again, now saying only 'pr' (an older one)
+  await hello(runner, 'pc', ['pr', 'localmerge']); // the same runner again, without 'fresh' (an older one; #6652: PR jobs need localmerge)
   assert.match(runCb(['run', 'test', '--pr', '12', '--fresh'], env).err, /no live runner of demo runs --fresh yet/);
   assert.match(runCb(['run', 'test', '--pr', '12', '--fresh', '--runner', 'pc'], env).err, /pc does not run --fresh yet/);
   // a job already queued when the runner went back to an older version: the --fresh job is the only one waiting, so a claim that
   // returns anything took it
-  await hello(runner, 'pc', ['pr', 'fresh']);
+  await hello(runner, 'pc', ['pr', 'localmerge', 'fresh']);
   const id = JSON.parse(runCb(['run', 'test', '--pr', '15', '--fresh', '--json'], env).out).id;
-  await hello(runner, 'pc', ['pr']);
+  await hello(runner, 'pc', ['pr', 'localmerge']);
   assert.equal((await runner`select cb.job_claim('pc', true) as j`)[0].j, null, 'the older runner does not take the --fresh job');
   assert.equal(runCb(['run', 'test', '--pr', '12', '--json'], env).code, 0, 'a PR job without --fresh is still taken');
-  await hello(runner, 'pc', ['pr', 'fresh']);
+  await hello(runner, 'pc', ['pr', 'localmerge', 'fresh']);
   assert.equal((await runner`select cb.job_claim('pc', true) as j`)[0].j?.id, id, 'one that says fresh does');
   void sql;
 });
