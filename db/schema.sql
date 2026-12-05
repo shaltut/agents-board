@@ -438,6 +438,7 @@ drop function if exists cb.huddle_say cascade;
 drop function if exists cb.huddle_close cascade;
 drop function if exists cb.huddles_list cascade;
 drop function if exists cb._huddle_post cascade;
+drop function if exists cb._huddle_guest cascade;
 drop function if exists cb._huddle_join cascade;
 drop function if exists cb.broadcast_seen cascade;
 drop function if exists cb.relay_hold cascade;
@@ -2057,7 +2058,7 @@ begin
                          and cb._live(proj)), '[]'),  -- #4559: no triage offers in a project that gets no work
     -- huddle lines for huddles I'm in; a member added later hears only from its own 'add' on
     'huddles', coalesce((select jsonb_agg(jsonb_build_object('id', e.id, 'huddle', h.id, 'topic', h.topic, 'action', e.data ->> 'action',
-                                                             'actor', e.actor, 'summary', e.summary) order by e.id)
+                                                             'actor', e.actor, 'summary', e.summary, 'guest_project', e.data ->> 'guest_project') order by e.id)
                            from cb.events e
                            join cb.huddles h on h.id = (e.data ->> 'huddle')::bigint
                            join cb.huddle_members hm on hm.huddle_id = h.id and hm.actor = me
@@ -2338,7 +2339,8 @@ begin
                  from cb.events e where e.actor = a.actor and (p is null or e.project = p) order by e.id desc limit 1)) as r
     from (
       select s2.actor from cb.sessions s2 where p is null or s2.project = p
-      union select e.actor from cb.events e where e.at > now() - interval '7 days' and (p is null or e.project = p)
+      -- (#6367: a guest's huddle line is on the huddle project's events, but the guest is not one of its seats)
+      union select e.actor from cb.events e where e.at > now() - interval '7 days' and (p is null or e.project = p) and not e.data ? 'guest_project'
       union select t.assignee from cb.tasks t where t.assignee is not null and t.status not in ('done', 'cancelled') and (p is null or t.project = p)
       union select h.assignee from cb._held_parts() h join cb.tasks t on t.id = h.task_id where p is null or t.project = p
     ) a
@@ -2538,22 +2540,36 @@ create table if not exists cb.huddle_members (
 create or replace trigger huddles_notify after insert or update or delete on cb.huddles
   for each row execute function cb.notify();
 
+-- #6367: the project a guest of this huddle works in: a member whose latest session is bound to another project (a lead of
+-- another project, added by Ahmed or the huddle's lead). Null for a seat of the huddle's own project, for Ahmed and for a
+-- name with no session. A guest reads and says in the huddle and does nothing else there (cb._huddle_post).
+create function cb._huddle_guest(h cb.huddles, who text) returns text language sql stable as $$
+  select s.project from (select s2.project from cb.sessions s2 where s2.actor = who order by s2.last_seen desc limit 1) s
+   where who <> 'ahmed' and s.project is distinct from h.project
+$$;
+
 -- admin = Ahmed or the huddle project's lead (cb._is_lead: the lead role, whatever the name; #3746).
 create function cb._huddle_post(h cb.huddles, action text, message text, a text) returns bigint language plpgsql as $$
-declare new_id bigint;
+declare new_id bigint; gp text := cb._huddle_guest(h, a);
 begin
   if h.status = 'closed' then raise exception 'huddle #% is closed', h.id; end if;
+  -- #6367: a guest only talks; adding people and closing are the huddle project's lead's and Ahmed's
+  if gp is not null and action in ('add', 'close') then
+    raise exception '% is a guest in huddle #% (from %): a guest reads and says; the huddle project''s lead or Ahmed adds people and closes it', a, h.id, gp;
+  end if;
   if not (a = 'ahmed' or cb._is_lead(a, h.project)
           or exists (select 1 from cb.huddle_members m where m.huddle_id = h.id and m.actor = a)) then
     raise exception '% is not in huddle #% (members can talk; cb huddle show %)', a, h.id, h.id;
   end if;
   insert into cb.events (actor, project, task_id, kind, summary, data)
-  values (a, h.project, h.task_id, 'huddle', message, jsonb_build_object('huddle', h.id, 'action', action))
+  values (a, h.project, h.task_id, 'huddle', message,
+          jsonb_build_object('huddle', h.id, 'action', action) || case when gp is null then '{}'::jsonb else jsonb_build_object('guest_project', gp) end)
   returning id into new_id;
   return new_id;
 end $$;
 
--- Add members (must be known sessions of the huddle's project). Returns the names actually added.
+-- Add members (must be known sessions of the huddle's project, or leads of another project as guests, #6367: only Ahmed
+-- or the huddle project's lead adds one). Returns the names actually added.
 create function cb._huddle_join(h cb.huddles, members jsonb, a text, from_event bigint) returns text[] language plpgsql as $$
 declare who text; p text; added text[] := '{}';
 begin
@@ -2563,7 +2579,12 @@ begin
       if not exists (select 1 from cb.events e where e.actor = who) and not exists (select 1 from cb.tasks t where t.assignee = who)
         then raise exception 'unknown session %: see cb sessions for names', who; end if;
     elsif p is distinct from h.project then
-      raise exception '% works in %, not %: huddles stay inside one project', who, coalesce(p, 'no project'), h.project;
+      if p is null or not cb._is_lead(who, p) then
+        raise exception '% works in %, not %: huddles stay inside one project (only a lead of another project can join as a guest)', who, coalesce(p, 'no project'), h.project;
+      end if;
+      if not (a = 'ahmed' or cb._is_lead(a, h.project)) then
+        raise exception '% leads %, not %: only Ahmed or the lead of % adds a guest to its huddle', who, p, h.project, h.project;
+      end if;
     end if;
     insert into cb.huddle_members (huddle_id, actor, added_by, from_event) values (h.id, who, a, from_event)
     on conflict do nothing;
@@ -8128,8 +8149,8 @@ create function cb.huddle_row(id bigint) returns setof cb.huddles language sql s
   select h.* from cb.huddles h where h.id = huddle_row.id
 $$;
 
-create function cb.huddle_lines(id bigint) returns table(at timestamptz, actor text, summary text) language sql stable as $$
-  select e.at, e.actor, e.summary from cb.events e
+create function cb.huddle_lines(id bigint) returns table(at timestamptz, actor text, summary text, guest_project text) language sql stable as $$
+  select e.at, e.actor, e.summary, e.data ->> 'guest_project' from cb.events e
    where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = huddle_lines.id order by e.id
 $$;
 
