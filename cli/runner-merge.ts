@@ -24,21 +24,32 @@ export function trainOverlap(files: [number, string[]][]): { a: number; b: numbe
   return null;
 }
 
+/** The version `git version` printed ("git version 2.53.0.windows.3"), when it is below 2.38 (merge-tree --write-tree came then);
+ *  null when it is new enough, or says no version (the merge itself then fails loudly). */
+export function gitTooOld(out: string): string | null {
+  const m = /git version (\d+)\.(\d+)(?:\.\d+)?/.exec(out);
+  if (!m) return null;
+  return Number(m[1]) < 2 || (Number(m[1]) === 2 && Number(m[2]) < 38) ? m[0].slice('git version '.length) : null;
+}
+
 /** Each PR's head (GitHub's refs/pull/<n>/head) is fetched and must be on a branch of origin (a fork's head is on none); two or more
- *  must change different files (git's own lists, from the default branch's tip); then they are merged onto that tip in order.
- *  { error }: the words the job ends with. null: stopped. A git that cannot (merge-tree before 2.38) throws. */
+ *  must change different files (git's own lists, from main's tip); then they are merged onto that tip in order.
+ *  { error }: the words the job ends with. null: stopped. */
 export async function mergeOnMain(git: Git, prs: number[], stop: AbortSignal): Promise<Merged | { error: string } | null> {
   const train = prs.length > 1;
-  const head = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
+  const v = await git(['version'], true);
   if (stop.aborted) return null;
-  let branch = head.code === 0 ? head.out.trim().replace(/^origin\//, '') : '';
-  let base = '';
-  for (const b of branch ? [branch] : ['main', 'master']) {
+  const old = gitTooOld(v.out);
+  if (old) return { error: `error: git 2.38 or newer needed for trains, this runner has ${old}: update git on the runner's machine` };
+  // main, then master: never origin/HEAD. A job's code owns the slot's .git between the runner's calls, and the fetch rewrites the
+  // branch tips but never that symref, so a job could point it at any branch and every later merge in the slot would go onto it
+  let branch = '', base = '';
+  for (const b of ['main', 'master']) {
     const r = await git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${b}^{commit}`], true);
     if (stop.aborted) return null;
     if (r.code === 0 && FULL.test(r.out.trim())) { branch = b; base = r.out.trim(); break; }
   }
-  if (!base) return { error: 'error: origin has no default branch to merge onto (no origin/HEAD, main or master)' };
+  if (!base) return { error: 'error: origin has no main or master branch to merge onto' };
   const heads: { pr: number; sha: string }[] = [];
   for (const n of prs) {
     const f = await git(['fetch', '--no-tags', 'origin', `+refs/pull/${n}/head:refs/cb-train/${n}`]);

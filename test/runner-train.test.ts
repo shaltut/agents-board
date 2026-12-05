@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { runJob } from '../cli/runner-job.ts';
-import { trainOverlap } from '../cli/runner-merge.ts';
+import { gitTooOld, trainOverlap } from '../cli/runner-merge.ts';
 import { loadConfig } from '../cli/recipes.ts';
 import { boardHello } from '../cli/runner-board.ts';
 
@@ -51,8 +51,8 @@ const mainTip = put({ 'f.txt': 'two from main\n' }, 'main moves');
 git('push', '-q', 'origin', 'main');
 
 let seq = 0;
-async function runTrain(train: unknown, files: string[] = ['a.txt', 'b.txt'], extra: { pr?: unknown } = {}) {
-  const id = ++seq, project = `train-${id}`;
+async function runTrain(train: unknown, files: string[] = ['a.txt', 'b.txt'], extra: { pr?: unknown } = {}, reuse?: string) {
+  const id = ++seq, project = reuse ?? `train-${id}`;
   const cfg = loadConfig(JSON.stringify({ slots: 1, log: { host: '127.0.0.1', port: 1, peers: [] }, projects: {
     [project]: { base: join(root, 'slots'), git: origin, lockfile: 'lock.txt', install: ['node', '-e', 'void 0'], installTimeout: 60,
       recipes: { t: { steps: [['node', 'check.mjs', ...files]], timeout: 60 } } },
@@ -111,6 +111,25 @@ test('the runner says it runs trains in its hello, so the board hands it train j
   let caps: unknown;
   await boardHello(async (fn, args) => { if (fn === 'runner_hello') caps = args.caps; return null; }, 'pc', 'http://127.0.0.1:1', text, loadConfig(text), () => {});
   assert.ok(Array.isArray(caps) && caps.includes('train') && caps.includes('pr'), JSON.stringify(caps));
+});
+
+test("a job that points the slot clone's origin/HEAD at another branch does not move later merges off main", async () => {
+  const first = await runTrain([21, 22]);
+  assert.equal(first.result.state, 'passed', first.result.summary);
+  first.slotGit('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/pr24'); // what a job's code could leave behind
+  const project = `train-${seq}`;
+  const again = await runTrain([21, 22], undefined, {}, project);
+  assert.equal(again.result.state, 'passed', again.result.summary);
+  assert.ok(again.result.summary.startsWith(`train PR #21, #22 on main ${mainTip.slice(0, 12)}: `), again.result.summary);
+});
+
+test('gitTooOld: below 2.38 names the version; 2.38 and newer, or no version, is fine', () => {
+  assert.equal(gitTooOld('git version 2.37.3\n'), '2.37.3');
+  assert.equal(gitTooOld('git version 1.9.1'), '1.9.1');
+  assert.equal(gitTooOld('git version 2.38.0'), null);
+  assert.equal(gitTooOld('git version 2.53.0.windows.3'), null);
+  assert.equal(gitTooOld('git version 3.0.0'), null);
+  assert.equal(gitTooOld(''), null);
 });
 
 test('trainOverlap: the first pair in train order that shares a file, else null', () => {
