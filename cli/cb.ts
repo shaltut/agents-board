@@ -63,6 +63,7 @@ const OPTIONS = {
   repo: { type: 'string' }, runner: { type: 'string' }, ref: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
   ended: { type: 'boolean' }, mine: { type: 'boolean' }, 'mine-stale': { type: 'boolean' },
   unused: { type: 'boolean' },
+  train: { type: 'string' }, // #6647: cb run --train <pr,pr,...>
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
   report: { type: 'string' },
 } as const;
@@ -999,7 +1000,7 @@ ${body}`, json: pg };
       return { out: modelsShow(all), json: all };
     }
     case 'run':
-      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, params: runParams, wait: !!o.wait, json: !!o.json, actor });
+      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, train: o.train, params: runParams, wait: !!o.wait, json: !!o.json, actor });
     case 'jobs': {
       const named = args[0] ?? o.project;
       // a card's jobs are found whatever project this session is bound to

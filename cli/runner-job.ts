@@ -36,7 +36,7 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   try { return await mine; } finally { if (cacheLocks.get(key) === mine) cacheLocks.delete(key); }
 }
 
-export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown };
+export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; train?: unknown };
 // requeue (#6368): the job's DB lane could not start its test stack because a host port is taken; the runner hands the job back
 // to the queue (job_requeue) and sets the lane aside. state and summary are what an older board would be told (an error).
 // superseded (#6430): the board already ended the job (cb.job_supersede answered 'superseded': a newer job covers its sha) and it was
@@ -380,6 +380,11 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   if (typeof j.sha !== 'string' || !SHA.test(j.sha) || !p || !recipe || !isLists(j.params)) return err('error: bad job row');
   const pr = j.pr === undefined || j.pr === null ? null : Number.isSafeInteger(j.pr) && (j.pr as number) > 0 ? (j.pr as number) : undefined;
   if (pr === undefined) return err('error: bad job row');
+  // #6647: a train is 2 to 10 distinct PR numbers and no single pr (the board's own rule, checked again: the row is not trusted)
+  const train = j.train === undefined || j.train === null ? null
+    : Array.isArray(j.train) && j.train.length >= 2 && j.train.length <= 10 && j.train.every((n) => Number.isSafeInteger(n) && n > 0)
+      && new Set(j.train).size === j.train.length && pr === null ? (j.train as number[]) : undefined;
+  if (train === undefined) return err('error: bad job row');
   // #4338: a path given from the repo root counts as the same path from the recipe's folder
   const params = relPaths(recipe, j.params);
   const bad = checkParams(recipe, params);
@@ -514,7 +519,13 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     if (ls.code !== 0 && ls.code !== 2) return err('error: could not fetch from origin');
   }
   let full: string;
-  if (pr === null) {
+  if (train) {
+    const t = await mergeTrain(git, train, stop);
+    if (t === null) return null;
+    if ('error' in t) return err(t.error);
+    full = t.full;
+    note.text = t.note;
+  } else if (pr === null) {
     const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
     if (stop.aborted) return null;
     if (rv.code !== 0) return err('error: push it first');
@@ -726,6 +737,82 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   const lost = /^database lost: .*$/m.exec(tail(from))?.[0];
   if (lost && out) out = { ...out, text: `${lost}\n${out.text}` };
   return stop.aborted ? null : out;
+}
+
+/** #6647: the first pair of PRs (in train order) that change one same file, and the first such file by name; null when they are
+ *  file-disjoint. The board's cb._train_check applies the same rule at queue time to the files gh listed. */
+export function trainOverlap(files: [number, string[]][]): { a: number; b: number; file: string } | null {
+  for (let i = 0; i < files.length; i++) {
+    const mine = new Set(files[i]![1]);
+    for (let k = i + 1; k < files.length; k++) {
+      const shared = files[k]![1].filter((f) => mine.has(f)).sort();
+      if (shared.length) return { a: files[i]![0], b: files[k]![0], file: shared[0]! };
+    }
+  }
+  return null;
+}
+
+/** #6647: a train's tree. Each PR's head (GitHub's refs/pull/<n>/head) is fetched and must be on a branch of origin (a fork's head is on
+ *  none), the PRs must change different files (git's own lists, from the default branch's tip), and they are merged onto that tip
+ *  in train order with merge-tree and commit-tree: commits in the slot clone only, no work tree touched (the usual checkout comes
+ *  after). null: stopped. */
+async function mergeTrain(git: (args: string[], capture?: boolean) => Promise<Ran>, train: number[], stop: AbortSignal):
+  Promise<{ full: string; note: string } | { error: string } | null> {
+  const head = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
+  if (stop.aborted) return null;
+  let branch = head.code === 0 ? head.out.trim().replace(/^origin\//, '') : '';
+  let base = '';
+  for (const b of branch ? [branch] : ['main', 'master']) {
+    const r = await git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${b}^{commit}`], true);
+    if (stop.aborted) return null;
+    if (r.code === 0 && SHA.test(r.out.trim())) { branch = b; base = r.out.trim(); break; }
+  }
+  if (!base) return { error: 'error: origin has no default branch to merge the train onto (no origin/HEAD, main or master)' };
+  const heads: [number, string][] = [];
+  for (const n of train) {
+    const f = await git(['fetch', '--no-tags', 'origin', `+refs/pull/${n}/head:refs/cb-train/${n}`]);
+    if (stop.aborted) return null;
+    if (f.code !== 0) return { error: `error: PR #${n} has no head on origin (no such pull request, or origin could not be reached): check the number` };
+    const h = await git(['rev-parse', '--verify', '--quiet', `refs/cb-train/${n}^{commit}`], true);
+    if (stop.aborted) return null;
+    if (h.code !== 0 || !/^[0-9a-f]{40}$/.test(h.out.trim())) return { error: `error: PR #${n} has no head on origin: check the number` };
+    const on = await git(['for-each-ref', '--count=1', '--contains', h.out.trim(), '--format=%(refname)', 'refs/remotes/origin/'], true);
+    if (stop.aborted) return null;
+    if (on.code !== 0 || !on.out.trim()) return { error: `error: PR #${n} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): a train runs only this repo's branches` };
+    heads.push([n, h.out.trim()]);
+  }
+  // --no-renames: a rename counts as both its paths
+  const files: [number, string[]][] = [];
+  for (const [n, h] of heads) {
+    const d = await git(['diff', '--no-renames', '--name-only', '-z', `${base}...${h}`], true);
+    if (stop.aborted) return null;
+    if (d.code !== 0) throw new Error(`git diff exited ${d.code}`);
+    files.push([n, d.out.split('\0').filter(Boolean)]);
+  }
+  const hit = trainOverlap(files);
+  if (hit) return { error: `error: PR #${hit.a} and PR #${hit.b} both change ${hit.file}: a train takes PRs that change different files` };
+  let cur = base;
+  const done: number[] = [];
+  for (const [n, h] of heads) {
+    // exit 0: merged, the tree first; 1: conflicts, the tree then the conflicted paths; anything else: git could not (before 2.38
+    // merge-tree has no --write-tree)
+    const m = await git(['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', cur, h], true);
+    if (stop.aborted) return null;
+    const [tree, ...conflicted] = m.out.split('\0').filter(Boolean);
+    if (m.code === 1) {
+      const names = [...new Set(conflicted)];
+      const shown = names.slice(0, 5).join(', ') + (names.length > 5 ? ', ...' : '');
+      return { error: `error: merge conflict: PR #${n} does not merge onto ${branch} ${base.slice(0, 12)}${done.length ? ` + ${done.map((x, i) => `${i ? '#' : 'PR #'}${x}`).join(', ')}` : ''}${shown ? ` (${shown})` : ''}: rebase it on ${branch}, or leave it out of the train` };
+    }
+    if (m.code !== 0 || !tree || !/^[0-9a-f]{40}$/.test(tree)) throw new Error(`git merge-tree --write-tree exited ${m.code} (git 2.38 or newer is needed for trains)`);
+    // a throwaway merge in the slot clone, never pushed: a fixed name, and no signing (a key prompt would hang the job)
+    const c = await git(['-c', 'user.name=cb-runner', '-c', 'user.email=cb-runner@localhost', 'commit-tree', '--no-gpg-sign', tree, '-p', cur, '-p', h, '-m', `train: merge PR #${n}`], true);
+    if (stop.aborted) return null;
+    if (c.code !== 0 || !/^[0-9a-f]{40}$/.test(c.out.trim())) throw new Error(`git commit-tree exited ${c.code}`);
+    cur = c.out.trim();
+    done.push(n);
+  }
+  return { full: cur, note: `train ${train.map((n, i) => `${i ? '#' : 'PR #'}${n}`).join(', ')} on ${branch} ${base.slice(0, 12)}: merge ${cur.slice(0, 12)} (heads ${heads.map(([n, h]) => `#${n} ${h.slice(0, 12)}`).join(', ')}). ` };
 }
 
 /** #6368: hands a job whose lane's port is taken back to the queue. True when the board queued it again; false when the caller
