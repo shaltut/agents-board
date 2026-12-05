@@ -93,6 +93,21 @@ test('a role the squad does not list is no seat; the lead always is', async () =
   assert.ok((await add('L1@pc')).id, 'the squad lists no lead role here');
 });
 
+// #6674: an architect of the project queues like its lead (as Q4027 lets it move queued jobs), though the squad lists no
+// architect role; no other unlisted role is widened
+test('an architect session of the project queues though its squad lists no architect; an unlisted builder does not', async () => {
+  const { sql, add, jobs } = await setup();
+  await sql`update cb.projects set squad = '{"roles": {"qa": {}}}'::jsonb where slug = 'demo'`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('vps','p7','QLEAD@vps','demo','architect')`;
+  await assert.rejects(add('B1@mac'), refusal(NOT_SEAT), 'builder is not listed');
+  assert.equal(await jobs(), 0);
+  assert.ok((await add('QLEAD@vps')).id);
+  await sql`select cb.ensure_project('other')`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role, last_seen) values ('vps','p8','A2@vps','other','architect', now()), ('vps','p9','A2@vps','demo','architect', now() - interval '2 days')`;
+  await assert.rejects(add('A2@vps'), refusal(NOT_SEAT), 'an architect of another project, its demo session older than a day');
+  assert.equal(await jobs(), 1);
+});
+
 test('Run again takes the seat check too: not for a caller who is no seat; Ahmed\'s from the dashboard is allowed', async () => {
   const { sql, session, add, jobs } = await setup();
   const { id } = await add();
@@ -119,6 +134,7 @@ test('help and the role texts carry the rule', () => {
   const run = help('run')!, jobs = help('jobs')!;
   assert.match(run, /only from a squad seat of the project, and only while a runner is live/);
   assert.match(run, /run the check yourself in your own worktree \(own CB_TEST_DB, --test-concurrency=1\)/);
+  assert.match(run, /the lead and an architect of the project always count/); // #6674
   assert.doesNotMatch(run, /never run those on the Mac/);
   assert.match(jobs, /first line: runner: live, or runner: not live \(last seen <time>\)/);
   assert.match(help('job')!, /retry[^.]*refused[^.]*no runner is live/);
