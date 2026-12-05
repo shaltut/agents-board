@@ -21,8 +21,6 @@ const facts = (o: Record<string, any> = {}) => ({ state: 'OPEN', draft: false, h
   mergeable: 'MERGEABLE', labels: [], files: ['cli/x.ts'], files_total: 1, ...o });
 
 async function seed(sql: any) {
-  // #6652 (PR 449) adds these two columns, written by the runner's own merge; until it lands they stand in here
-  await sql`alter table cb.jobs add column if not exists merge_base text, add column if not exists merge_head text`;
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.iam('test', 'l1', 'orch@test', 'demo', role => 'lead')`;
   await sql`select cb.iam('m', 'b1', 'B1@m', 'demo', role => 'builder')`;
@@ -34,8 +32,18 @@ async function seed(sql: any) {
   return Number(id);
 }
 const turnOn = (sql: any, s: any = SETTINGS) => sql`select cb.merge_green_set('demo', ${sql.json(s)}, 'ahmed') as v`.then((r: any) => r[0].v);
-const verdict = (sql: any, kind: string, actor: string, sha = A, pr = 12) =>
-  sql`select cb.verdict_add(${kind}, 'acme/app', ${pr}, ${sha}, null, ${actor}) as v`.then((r: any) => r[0].v);
+/** A GO names its card (-t, #6670): the actor's project's card of that PR, else an unlinked card of its project. */
+async function cardFor(sql: any, actor: string, pr: number) {
+  const [{ p }] = await sql`select cb.session_project_of(${actor}) as p`;
+  const [c] = await sql`select id from cb.tasks where project = ${p} and links ->> 'pr' = ${URL + pr} order by id limit 1`;
+  if (c) return Number(c.id);
+  const [{ id }] = await sql`select cb.task_add(project => ${p}, title => ${`review ${pr}`}, actor => ${actor}) as id`;
+  return Number(id);
+}
+const verdict = async (sql: any, kind: string, actor: string, sha = A, pr = 12) => {
+  const task = kind === 'GO' ? await cardFor(sql, actor, pr) : null;
+  return sql`select cb.verdict_add(${kind}, 'acme/app', ${pr}, ${sha}, ${task}, ${actor}) as v`.then((r: any) => r[0].v);
+};
 const job = (sql: any, o: Record<string, any> = {}) => {
   const j = { recipe: 'test', state: 'passed', pr: 12, repo: 'main', merge_base: M, merge_head: A, ...o };
   return sql`insert into cb.jobs (project, recipe, sha, requester, state, pr, repo, merge_base, merge_head, finished_at)
