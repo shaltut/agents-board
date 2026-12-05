@@ -62,7 +62,21 @@ const marked = (j: any) => (j.summary && j.state !== 'cancelled' && j.summary !=
 // in a terminal the summary's continuation lines are indented (as the relay does), so none passes for a line of its own; the
 // other control characters (an ESC M or an OSC title would rewrite the line holding the mark) are shown, not sent (#6355)
 const endLine = (j: any) => `job #${j.id} ${j.recipe}${j.repo && j.repo !== 'main' ? ` (${j.repo})` : ''} at ${sha7(j)}: ${j.state}${j.exit_code != null ? ` (exit ${j.exit_code})` : ''}. ${shownText(marked(j).replace(/\r\n|[\r\n\u0085\u2028\u2029]/g, '\n    '))}`.trim();
-const markedJson = (j: any) => ({ ...j, summary: j.summary == null ? j.summary : marked(j) });
+/** #6438: the runner starts a PR job's summary with the merge, base and head in full (and STALE BASE when the merge ref's base is behind
+ *  its branch): as fields, read from that start only, so a line a job prints later is no fact. */
+const SHA40 = '[0-9a-f]{40}';
+const PR_LINE = new RegExp(`^(?:STALE BASE: base (${SHA40}) is (\\d+) commits? behind origin/(\\S+) (${SHA40})(?: \\(default branch\\))?\\. )?PR #(\\d+) merge (${SHA40}) = base (${SHA40}) \\+ head (${SHA40})(?:[ .(]|$)`);
+export function prMerge(summary: unknown) {
+  const m = typeof summary === 'string' ? PR_LINE.exec(summary) : null;
+  if (!m) return undefined;
+  const base = { pr: Number(m[5]), merge: m[6]!, base: m[7]!, head: m[8]! };
+  return m[2] === undefined ? { ...base, stale: false } : { ...base, stale: true, behind: Number(m[2]), branch: m[3]!, tip: m[4]! };
+}
+const markedJson = (j: any) => {
+  // a PR job only: a --sha job's output may end in a line that looks like the runner's, and it is no fact (the runner's line starts a PR job's summary)
+  const pr = j.pr != null ? prMerge(j.summary) : undefined;
+  return { ...j, summary: j.summary == null ? j.summary : marked(j), ...(pr ? { pr_merge: pr } : {}) };
+};
 
 /** #6388: why a queued job's pinned runner cannot take it now ("is not live", "no longer offers <recipe>"), or null. Only the runner
  *  the pin names counts, so a live runner of the project hides nothing. */
@@ -75,7 +89,7 @@ export function pinProblem(j: any, runners: any[]): string | null {
   return null;
 }
 
-export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; train?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number;
+export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; fresh?: boolean; train?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number;
   prFiles?: (pr: number) => Promise<string[]> }): Promise<Result> {
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
@@ -100,6 +114,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (train && o.sha) throw new Error('a train runs PR heads merged onto main, not a commit: leave --sha out (cb run <recipe> --train 12,13)');
   if (o.sha && prText !== undefined) throw new Error('a PR job runs the merge GitHub made, not a commit: leave --sha out (cb run <recipe> --pr <number>)');
   if (!o.sha && prText === undefined && !train) throw new Error('give the commit: --sha <sha> (git rev-parse HEAD; push it first), or a pull request: --pr <number> (several file-disjoint ones together: --train <pr,pr,...>)');
+  if (o.fresh && prText === undefined) throw new Error('--fresh goes with --pr: a commit has no merge ref to be stale (cb run <recipe> --pr <number> --fresh)');
   const card = o.card?.replace(/^#/, ''); // #4724: cb prints ids as #42
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number');
   // the board refuses two PRs that change the same file: it is given each PR's files (not kept)
@@ -115,7 +130,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   }
   let added: any;
   try {
-    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...trainArgs }, sql);
+    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}), ...trainArgs }, sql); // fresh and train only when asked: a board from before them takes no such names
   } catch (e: any) {
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;

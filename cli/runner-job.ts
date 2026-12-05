@@ -37,7 +37,7 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   try { return await mine; } finally { if (cacheLocks.get(key) === mine) cacheLocks.delete(key); }
 }
 
-export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; train?: unknown };
+export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; fresh?: unknown; train?: unknown };
 // requeue (#6368): the job's DB lane could not start its test stack because a host port is taken; the runner hands the job back
 // to the queue (job_requeue) and sets the lane aside. state and summary are what an older board would be told (an error).
 // superseded (#6430): the board already ended the job (cb.job_supersede answered 'superseded': a newer job covers its sha) and it was
@@ -540,13 +540,10 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     // #6430: the branch that held this sha has moved on: ask the board whether a newer job covers it, and when it does not run this one
     if (o.supersede) {
       const held = br.out.split('\n').map((l) => l.trim()).filter((l) => l && l !== 'HEAD');
-      const tipsOut = await git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=3)', 'refs/remotes/origin/'], true);
-      const headRef = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
+      const known = await originBranches(git);
       if (stop.aborted) return null;
-      if (tipsOut.code === 0) {
-        const tips = new Map(tipsOut.out.split('\n').map((l) => l.trim().split(' ')).filter((w) => w.length === 2 && w[1] !== 'HEAD').map(([sha, name]) => [name!, sha!] as [string, string]));
-        const base = headRef.code === 0 && headRef.out.trim() ? headRef.out.trim().replace(/^origin\//, '') : ['main', 'master'].find((n) => tips.has(n)) ?? null;
-        const sup = supersededBy(full, held, tips, base);
+      if (known) {
+        const sup = supersededBy(full, held, known.tips, known.dflt);
         const answer = sup ? await o.supersede(sup.branch, sup.tip) : 'run';
         if (answer === 'gone') return null; // the board no longer holds this job as running here: start nothing
         if (sup && answer === 'superseded') {
@@ -575,7 +572,30 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     }
     full = merge;
     const asked = SHA.test(j.sha) && !/^0+$/.test(j.sha) && !parents[1]!.startsWith(j.sha.toLowerCase());
-    note.text = `PR #${pr} merge ${merge.slice(0, 12)} = base ${parents[0]!.slice(0, 12)} + head ${parents[1]!.slice(0, 12)}${asked ? ` (the PR head moved since it was queued at ${j.sha.slice(0, 12)})` : ''}. `;
+    // #6438: all three in full: a QA result cites them, and 12 characters name no commit a reader can check out
+    const line = `PR #${pr} merge ${merge} = base ${parents[0]} + head ${parents[1]}${asked ? ` (the PR head moved since it was queued at ${j.sha})` : ''}. `;
+    // #6438: GitHub's merge ref can be stale: its base is a commit the base branch has moved past (the branch just fetched above). The
+    // PR's base branch is not told to the runner: the default branch when it holds the base commit, else another origin branch that does
+    const named = async (args: string[]) => {
+      const r = await git(['for-each-ref', ...args, '--format=%(refname:lstrip=3)', 'refs/remotes/origin/'], true);
+      return r.code === 0 ? r.out.split('\n').map((l) => l.trim()).filter((l) => l && l !== 'HEAD') : [];
+    };
+    const known = await originBranches(git);
+    const onBase = await named(['--contains', parents[0]!]);
+    const onHead = await named(['--contains', parents[1]!]);
+    if (stop.aborted) return null;
+    const stale = known ? staleBase(parents[0]!, onBase, onHead, known.tips, known.dflt) : null;
+    let warn = '';
+    if (stale) {
+      const cnt = await git(['rev-list', '--count', `${parents[0]}..${stale.tip}`], true);
+      if (stop.aborted) return null;
+      const behind = cnt.code === 0 ? Number(cnt.out.trim()) : NaN;
+      // the base branch is a guess (the default one first): a PR into another branch may be current, which the words say
+      warn = `STALE BASE: base ${parents[0]} is ${Number.isInteger(behind) ? `${behind} commit${behind === 1 ? '' : 's'}` : 'some commits'} behind origin/${stale.branch} ${stale.tip}${stale.branch === known!.dflt ? ' (default branch)' : ''}. `;
+    }
+    note.text = warn + line;
+    if (warn) writeSync(io.fd, `runner: ${warn}\n`);
+    if (warn && j.fresh === true) return { state: 'failed', exit_code: null, text: `stale merge ref: re-queue after gh pr view ${pr} --json mergeable` };
   }
   // #3776: a link a job left in the worktree (a junction over a tracked folder survives checkout --force on Windows) would
   // let the clean delete what it points at, outside the slot. Every link goes first; the checkout puts tracked ones back.
@@ -740,6 +760,34 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   return stop.aborted ? null : out;
 }
 
+/** #6430, #6438: the branches of origin as the superseded check and the stale-base check both read them: every branch's tip by name
+ *  (without refs/remotes/origin/; refs/remotes/origin/ alone, so a ref an earlier job planted under another remote's name never counts),
+ *  and the default branch (origin/HEAD, else main or master; null: unknown). null when the branches cannot be listed. */
+export async function originBranches(git: (args: string[], capture?: boolean) => Promise<{ code: number | null; out: string }>): Promise<{ tips: Map<string, string>; dflt: string | null } | null> {
+  const list = await git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=3)', 'refs/remotes/origin/'], true);
+  if (list.code !== 0) return null;
+  const tips = new Map(list.out.split('\n').map((l) => l.trim().split(' ')).filter((w) => w.length === 2 && w[1] !== 'HEAD').map(([sha, name]) => [name!, sha!] as [string, string]));
+  const head = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
+  const dflt = head.code === 0 && head.out.trim() ? head.out.trim().replace(/^origin\//, '') : ['main', 'master'].find((n) => tips.has(n)) ?? null;
+  return { tips, dflt };
+}
+
+/** #6438: is the merge ref's base commit behind its base branch? onBase / onHead are the origin branches (by name) holding the merge
+ *  ref's first / second parent, tips every origin branch's head, dflt the default branch (null: unknown). The PR's own base branch is
+ *  not told to the runner, so the default branch is judged first and alone when it holds the base: a leftover branch or a release
+ *  branch still at the old base must not make a stale ref current, and the default branch counts even when it also holds the head (a
+ *  merged PR). Only when it does not hold the base are the other branches read: not the head's own, current (null) when one's tip
+ *  is the base, else the first by name. Stale: the branch and its tip. */
+export function staleBase(base: string, onBase: string[], onHead: string[], tips: Map<string, string>, dflt: string | null): { branch: string; tip: string } | null {
+  if (dflt !== null && onBase.includes(dflt)) {
+    const tip = tips.get(dflt);
+    return tip === undefined || tip === base ? null : { branch: dflt, tip };
+  }
+  const cands = onBase.filter((n) => n !== 'HEAD' && !onHead.includes(n)).sort();
+  if (!cands.length || cands.some((n) => tips.get(n) === base)) return null;
+  const tip = tips.get(cands[0]!);
+  return tip === undefined ? null : { branch: cands[0]!, tip };
+}
 
 /** #6368: hands a job whose lane's port is taken back to the queue. True when the board queued it again; false when the caller
  *  ends it as an error (the 4th hand-back, a job that ended meanwhile, a refusal, a board from before job_requeue). */
