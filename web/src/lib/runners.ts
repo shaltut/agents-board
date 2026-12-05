@@ -10,6 +10,7 @@ export type Why =
   | { reason: 'held'; by: string; at: string }
   | { reason: 'paused' | 'draining'; runner: string; by: string | null; at: string | null }
   | { reason: 'down'; runner: string; since: string | null }
+  | { reason: 'memory'; runner: string; free_mb: number; min_mb: number } // #6673: the runner starts no DB job under its minimum
 export interface Job {
   id: number; project: string; repo: string; recipe: string; params: Record<string, string[]>; sha: string; requester: string
   task_id: number | null; state: JobState; summary: string | null; runner: string | null; retry_of: number | null
@@ -23,6 +24,7 @@ export interface Runner {
   slots_set: number | null; lanes_set: number | null; set_by: string | null; set_at: string | null // Ahmed's setting
   setting_refused?: boolean // the runner could not use that setting at its last start and kept its own file's counts
   busy: number; busy_db: number; cap: number | null; lanes: number | null
+  db_held_free_mb?: number | null; db_held_min_mb?: number | null // #6673: no DB job starts while free memory is under the minimum
 }
 export interface Queue {
   now: string; project: string | null; hours: number; supervisor: boolean
@@ -89,9 +91,13 @@ export function waitWords(why: Why | undefined, at: (iso: string) => string = cl
     case 'draining': return 'The runner is finishing its jobs before a restart'
     case 'lane': return `Waiting for a database lane (${why.busy} of ${why.of} busy)`
     case 'slot': return `Starts when a slot frees (${why.busy} of ${why.of} busy)`
+    case 'memory': return `Waiting for free memory on ${why.runner} (${gb(why.free_mb)} GB free; database jobs start there from ${gb(why.min_mb)} GB)`
     default: return 'Waiting'
   }
 }
+
+/** 16384 → "16", 9830 → "9.6" (as cli/free-memory.ts writes it) */
+export const gb = (mb: number) => (mb / 1024).toFixed(1).replace(/\.0$/, '')
 
 export const clockOf = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
 

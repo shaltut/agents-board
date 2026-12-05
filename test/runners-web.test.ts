@@ -37,17 +37,20 @@ test('every action the page calls takes an actor in db/schema.sql (rpc() adds it
 
 test('every reason cb.runner_queue gives reads as words, with no key, state name or number code', () => {
   const reasons = [...schema.matchAll(/jsonb_build_object\('reason', '(\w+)'/g)].map((m) => m[1]!);
-  for (const r of ['next', 'no_runner', 'held', 'down', 'lane', 'slot', 'project']) assert.ok(reasons.includes(r), `the schema gives ${r}`);
+  for (const r of ['next', 'no_runner', 'held', 'down', 'lane', 'memory', 'slot', 'project']) assert.ok(reasons.includes(r), `the schema gives ${r}`);
   const whys: Why[] = [
     { reason: 'next' }, { reason: 'no_runner' }, { reason: 'held', by: 'L1@pc', at: '2026-01-01T10:12:00Z' },
     { reason: 'down', runner: 'pc', since: null }, { reason: 'paused', runner: 'pc', by: 'ahmed', at: '2026-01-01T10:12:00Z' },
     { reason: 'draining', runner: 'pc', by: 'ahmed', at: null }, { reason: 'lane', busy: 4, of: 4 }, { reason: 'slot', busy: 7, of: 10 },
+    { reason: 'memory', runner: 'pc', free_mb: 9830, min_mb: 16384 },
   ];
   for (const w of whys) {
     const s = waitWords(w, at);
     assert.ok(s.length > 5 && !RAW.test(s), `${w.reason}: "${s}"`);
   }
   assert.equal(waitWords({ reason: 'lane', busy: 4, of: 4 }), 'Waiting for a database lane (4 of 4 busy)');
+  // #6673
+  assert.equal(waitWords({ reason: 'memory', runner: 'pc', free_mb: 9830, min_mb: 16384 }), 'Waiting for free memory on pc (9.6 GB free; database jobs start there from 16 GB)');
   assert.equal(waitWords({ reason: 'paused', runner: 'pc', by: 'ahmed', at: 'x' }, at), 'The runner is paused by Ahmed since 10:12');
   assert.equal(waitWords({ reason: 'mystery' } as any), 'Waiting', 'an unknown reason is never shown as its key');
   // #4559 slice 4: the board's own sentence for a project that gets no work, as cb._state_words gives it

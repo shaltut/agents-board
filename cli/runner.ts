@@ -4,7 +4,7 @@
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { connect, machine } from '../server/db.ts';
 import { allAsideNote, freeLane, LaneBench, loadConfig, type RunnerConfig } from './recipes.ts';
@@ -16,6 +16,7 @@ import { finish, handBack, reap, runJob, stackGate } from './runner-job.ts';
 import { isNetworkError, survive } from './survive.ts';
 import { createDrain, drainFile } from './runner-drain.ts';
 import { settleOrphans } from './runner-settle.ts';
+import { freeMemoryMb, gb, memoryHeld, minFreeMbFor } from './free-memory.ts';
 
 const say = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
 // #3902: once up, a dropped board connection is logged and outlived, not an exit (anything else still exits); before
@@ -101,7 +102,7 @@ setInterval(() => { if (existsSync(DRAIN)) drain.request('drain requested'); }, 
 
 // the version covers all of the runner's own code
 const VERSION = createHash('sha1')
-  .update([import.meta.filename, ...['runner-job.ts', 'runner-reap.ts', 'process-output.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
+  .update([import.meta.filename, ...['runner-job.ts', 'runner-reap.ts', 'process-output.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts', 'free-memory.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
   .digest('hex').slice(0, 7);
 // #3222 S4: a board address with this machine's runner key (cli/transport.ts) puts the runner on the worker API, and
 // then it opens no database connection; else it connects to the database as before. The job env never gets either.
@@ -127,6 +128,12 @@ if (api) {
 const hello = await boardHello(board, NAME, `http://${cfg.log.host}:${cfg.log.port}`, configText, cfg, say);
 cfg = hello.cfg;
 const fromBoard = hello.fromBoard;
+// #6673: no DB-lane job starts while free memory is under this (runner.json minFreeMb; else 16 GB, or a quarter of the
+// machine's memory when that is less; 0: no check, as for a runner with no DB recipe). Read at each claim that could take a DB
+// job, and again in its stack turn
+const offersDb = Object.values(cfg.projects).some((p) => Object.values(p.repos).some((r) => Object.values(r.recipes).some((x) => x.db)));
+const MIN_FREE_MB = offersDb ? minFreeMbFor(cfg.minFreeMb, totalmem()) : 0;
+const memHeld = () => memoryHeld(freeMemoryMb(), MIN_FREE_MB);
 if (hello.ended) say(`${hello.ended} job(s) left running by the last run ended as runner restarted`);
 // #4710: this runner's DB test stacks start at least this many seconds apart (the board's stack_gap_set, else 30)
 const stackGap = await boardStackGap(board, NAME, say);
@@ -161,14 +168,16 @@ function start(slot: number, j: any, lane: number | undefined) {
       return 'run';
     }
   };
-  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede });
+  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede, memHeld: MIN_FREE_MB > 0 ? memHeld : undefined });
   work
     .then(async (r) => {
       if (!r) return say(`job #${j.id} cancelled`);
       if (r.superseded) return say(`job #${j.id} superseded: ${r.summary}; the board ended it, nothing was run`); // #6430: the board holds its end
       if (r.requeue) { // #6368: its lane's host port is taken: set the lane aside, and queue the job again for another lane
-        bench.add(r.requeue.lane);
-        setTimeout(claim, LANE_ASIDE_MS + 1000); // the lane is offered again then, even when no notice, beat or job end asks before
+        if (!r.requeue.memory) { // #6673: too little free memory is the machine's, not the lane's: the claim's memory check holds DB jobs
+          bench.add(r.requeue.lane);
+          setTimeout(claim, LANE_ASIDE_MS + 1000); // the lane is offered again then, even when no notice, beat or job end asks before
+        }
         if (await handBack(board, NAME, Number(j.id), r, say)) return;
       }
       const done = await finish(board, NAME, Number(j.id), r, say);
@@ -181,6 +190,21 @@ function start(slot: number, j: any, lane: number | undefined) {
 
 // One claim loop at a time: a notice, the beat and a job's end can all ask at once.
 let claiming = false, again = false, lostClaim = false, asideSaid = false;
+// #6673: whether DB jobs are held for memory (said once per stretch), what the board last took (whole GB, so a few MB up or
+// down is no news) and the last error telling it (said once: a board from before cb.runner_memory refuses every call)
+let memSaid = false, memTold: number | null = null, memErr = '';
+async function tellMemory(free: number | null) {
+  const key = free === null ? null : Math.round(free / 1024);
+  if (key === memTold) return;
+  try {
+    await board('runner_memory', { runner: NAME, free_mb: free, min_mb: free === null ? null : MIN_FREE_MB });
+    memTold = key; memErr = '';
+  } catch (e: any) {
+    const m = String(e?.message ?? e);
+    if (m !== memErr) say(`could not tell the board why DB jobs wait (runner_memory: ${m}); the runner still holds them`);
+    memErr = m;
+  }
+}
 async function claim() {
   if (stopping) return;
   if (claiming) { again = true; return; }
@@ -202,7 +226,15 @@ async function claim() {
         const why = allAsideNote(aside, cfg.dbLanes, LANE_ASIDE_MS / 60_000);
         if (why && !asideSaid) say(why);
         asideSaid = why !== null; // once per stretch of every lane being set aside, not on every claim
-        const j = await board('job_claim', { runner: NAME, allow_db: lane !== undefined });
+        let allowDb = lane !== undefined;
+        if (allowDb && MIN_FREE_MB > 0) { // #6673: a DB job is left for another runner while free memory is under the minimum
+          const freeMb = freeMemoryMb(), held = memoryHeld(freeMb, MIN_FREE_MB);
+          if (!!held !== memSaid) say(held ? `${held}: no DB job starts here until it frees; other runners take them` : 'free memory is back over the minimum: DB jobs start again');
+          memSaid = !!held;
+          await tellMemory(held ? freeMb : null);
+          allowDb = !held;
+        }
+        const j = await board('job_claim', { runner: NAME, allow_db: allowDb });
         if (!j) break;
         start(free, j, j.db === true ? lane : undefined); // a job claimed as a drain began still runs: the drain waits for it
       }
@@ -251,5 +283,5 @@ setInterval(() => {
   board('runner_beat', { runner: NAME }).catch((e: any) => say(`beat failed: ${e?.message ?? e}`));
   tick();
 }, 30_000);
-say(`runner ${NAME} up (cb-runner/${VERSION}${api ? ', on the worker API' : ''}), ${cfg.slots} slots and ${cfg.dbLanes} DB lane(s)${fromBoard ? ' (the board\'s setting)' : ''}, test stacks ${stackGap} s apart, logs on http://${cfg.log.host}:${cfg.log.port}`);
+say(`runner ${NAME} up (cb-runner/${VERSION}${api ? ', on the worker API' : ''}), ${cfg.slots} slots and ${cfg.dbLanes} DB lane(s)${fromBoard ? ' (the board\'s setting)' : ''}, test stacks ${stackGap} s apart, ${MIN_FREE_MB > 0 ? `DB jobs start while ${gb(MIN_FREE_MB)} GB of memory is free` : 'no free-memory check for DB jobs'}, logs on http://${cfg.log.host}:${cfg.log.port}`);
 survival.ready();

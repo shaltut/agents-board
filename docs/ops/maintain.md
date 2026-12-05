@@ -831,6 +831,17 @@ Set up, once, on the PC:
      lane gets its own test stack: `"TEST_STACK_PROJECT": "cb-runner-it-{lane}"`, `"TEST_STACK_PG_PORT": "2544{lane}"`,
      `"TEST_STACK_REDIS_PORT": "2638{lane}"`, `"TEST_STACK_S3_PORT": "2901{lane}"`. Keep lane ports off the old
      single-stack ports (55432, 56379, 59000) and any stack you start by hand.
+   - `minFreeMb` (#6673; whole MB, 0-1048576) is the free memory a DB job's stack needs to start. Below it the runner
+     claims no DB job (plain jobs go on), so another runner takes them; `cb jobs` names it on the runner line ("no DB
+     job starts there: 9.6 GB of memory free, it keeps 16 GB free") and the Runners page on its waiting DB jobs. Absent:
+     16384 (16 GB), or a quarter of the machine's memory when that is less; 0 turns the check off; a runner with no DB
+     recipe never checks. Memory is read again in each DB job's stack turn, as jobs claimed together all saw the same
+     number: under the minimum there, the job goes back to the queue for another runner (its lane is not set aside).
+     That counts as one of the job's 3 hand-backs, after which it ends as an error. Free memory is the OS's own measure:
+     MemAvailable on Linux, the total less Activity Monitor's used memory on macOS (`vm_stat`), the available physical
+     memory on Windows. Containers' memory is already counted there (on Windows and macOS, Docker Desktop's VM holds it),
+     but a Docker Desktop VM's own memory limit is a separate ceiling the runner does not read. Add the key only once the
+     runner and the supervisor run code that knows it: older code refuses an unknown key in runner.json.
    - Keep lane ports below 32768 (#4417). Docker Desktop binds a published port inside its Linux VM, where 32768-60999
      is the range the kernel hands to outgoing connections, so a fixed port in it is sometimes held by a connection at
      the moment a lane's `up` binds it: `failed to bind host port 0.0.0.0:<port>/tcp: address already in use`, and the

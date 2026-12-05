@@ -41,7 +41,8 @@ export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unk
 // to the queue (job_requeue) and sets the lane aside. state and summary are what an older board would be told (an error).
 // superseded (#6430): the board already ended the job (cb.job_supersede answered 'superseded': a newer job covers its sha) and it was
 // not run; there is nothing to finish
-export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; requeue?: { lane: number; port: string | null }; superseded?: true };
+// memory (#6673): handed back because free memory was under runner.json's minFreeMb at its stack turn; its lane is not at fault
+export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; requeue?: { lane: number; port: string | null; memory?: true }; superseded?: true };
 type Ran = { code: number | null; out: string; timedOut: boolean; startFailed: boolean; stopped: boolean };
 // a job's log fd, its slot's pid record (<home>/state/slot-<n>.pids: the commands running now, pid → program) and the
 // `$ argv` lines written to its log; reset puts the slot clone's .git/config back
@@ -344,7 +345,9 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 // dockerInfo: the Docker-is-running probe, for a test with no Docker
 // supersede (#6430): asks the board to end a job whose branch moved on: 'superseded' when it did (a newer job covers the sha), else
 // the job runs. Absent (a test, a runner without a board call): the job runs.
+// memHeld (#6673): why no DB stack may start now (free memory under the minimum), or null; absent: no memory check
 type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number; dockerInfo?: string[];
+  memHeld?: () => string | null;
   supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'> };
 export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
@@ -672,6 +675,14 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     if (stop.aborted) return null;
     if (waited) writeSync(io.fd, `runner: waited ${Math.ceil(waited / 1000)} s so this runner's test stacks do not start together\n`);
   }
+  // #6673: jobs claimed together all saw the same free memory at claim time, and a stack takes its memory only once it is up:
+  // read it again in the job's turn, and hand the job back (its lane is not at fault) when another stack would go under the minimum
+  const held = recipe.db && o.lane !== undefined ? o.memHeld?.() : null;
+  if (held && o.lane !== undefined) {
+    const text = `DB lane ${o.lane} did not start its test stack: ${held}`;
+    writeSync(io.fd, `runner: ${text}; handed back for a runner with free memory\n`);
+    return { state: 'error', exit_code: null, text, requeue: { lane: o.lane, port: null, memory: true } };
+  }
   const down = async () => {
     for (const argv of recipe.finally) {
       try { await run(expand(argv, params), { cwd, env, io, ms: FINALLY_MS }); } catch {}
@@ -777,13 +788,13 @@ export function staleBase(base: string, onBase: string[], onHead: string[], tips
   return tip === undefined ? null : { branch: cands[0]!, tip };
 }
 
-/** #6368: hands a job whose lane's port is taken back to the queue. True when the board queued it again; false when the caller
+/** #6368: hands a job whose lane's port is taken back to the queue (#6673: or one that met too little free memory). True when the board queued it again; false when the caller
  *  ends it as an error (the 4th hand-back, a job that ended meanwhile, a refusal, a board from before job_requeue). */
 export async function handBack(board: Board, runner: string, id: number, r: Result, say: (m: string) => void): Promise<boolean> {
   const lane = r.requeue?.lane;
   try {
     const answer = await board('job_requeue', { id, runner, reason: r.summary });
-    if (answer === 'queued') { say(`job #${id}: ${r.summary}; back in the queue, DB lane ${lane} set aside for a while`); return true; }
+    if (answer === 'queued') { say(`job #${id}: ${r.summary}; back in the queue, ${r.requeue?.memory ? 'for a runner with free memory' : `DB lane ${lane} set aside for a while`}`); return true; }
     if (answer === 'cap') say(`job #${id}: handed back 3 times already (cap): ending it as an error`);
     else say(`job #${id}: not handed back (it is no longer this runner's running job)`);
   } catch (e: any) {
