@@ -319,7 +319,7 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 // supersede (#6430): asks the board to end a job whose branch moved on: 'superseded' when it did (a newer job covers the sha), else
 // the job runs. Absent (a test, a runner without a board call): the job runs.
 type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number;
-  supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run'> };
+  supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'> };
 export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
   const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: new Set() };
@@ -509,7 +509,9 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
         const tips = new Map(tipsOut.out.split('\n').map((l) => l.trim().split(' ')).filter((w) => w.length === 2 && w[1] !== 'HEAD').map(([sha, name]) => [name!, sha!] as [string, string]));
         const base = headRef.code === 0 && headRef.out.trim() ? headRef.out.trim().replace(/^origin\//, '') : ['main', 'master'].find((n) => tips.has(n)) ?? null;
         const sup = supersededBy(full, held, tips, base);
-        if (sup && await o.supersede(sup.branch, sup.tip) === 'superseded') {
+        const answer = sup ? await o.supersede(sup.branch, sup.tip) : 'run';
+        if (answer === 'gone') return null; // the board no longer holds this job as running here: start nothing
+        if (sup && answer === 'superseded') {
           writeSync(io.fd, `runner: superseded: branch ${sup.branch} is now at ${sup.tip.slice(0, 7)} and a newer job covers it; this job at ${full.slice(0, 7)} is not run\n`);
           return { state: 'error', exit_code: null, text: `superseded: branch ${sup.branch} is now at ${sup.tip}`, superseded: true };
         }

@@ -148,9 +148,10 @@ function start(slot: number, j: any, lane: number | undefined) {
   say(`job #${j.id} started in slot ${slot}${lane === undefined ? '' : `, DB lane ${lane}`}`);
   // #6430: the board decides whether a newer job covers a job whose branch moved on. Any failure (a board from before job_supersede
   // answers 42883, a refusal, the network) runs the job as it always did: never a lost claim or a misleading end
-  const supersede = async (branch: string, tip: string): Promise<'superseded' | 'run'> => {
+  const supersede = async (branch: string, tip: string): Promise<'superseded' | 'run' | 'gone'> => {
     try {
-      return await board('job_supersede', { id: Number(j.id), runner: NAME, branch, tip }) === 'superseded' ? 'superseded' : 'run';
+      const a = await board('job_supersede', { id: Number(j.id), runner: NAME, branch, tip });
+      return a === 'superseded' || a === 'gone' ? a : 'run'; // gone: the board already ended or moved the job: nothing to start
     } catch (e: any) {
       say(`job #${j.id}: could not ask the board whether a newer job covers it (${e?.message ?? e}); running it`);
       return 'run';

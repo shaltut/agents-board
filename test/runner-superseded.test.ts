@@ -64,7 +64,7 @@ git('push', '-q', 'origin', 'HEAD:refs/heads/pr5');
 git('checkout', '-q', 'main');
 
 let seq = 0;
-async function runAt(sha: string, answer: 'superseded' | 'run' | null, pr: number | null = null) {
+async function runAt(sha: string, answer: 'superseded' | 'run' | 'gone' | null, pr: number | null = null) {
   const id = ++seq, project = `sup-${id}`;
   const cfg = loadConfig(JSON.stringify({ slots: 1, log: { host: '127.0.0.1', port: 1, peers: [] }, projects: {
     [project]: { base: join(root, 'slots'), git: origin, lockfile: 'lock.txt', install: ['node', '-e', 'void 0'], installTimeout: 60,
@@ -89,6 +89,13 @@ test('when the board says no newer job covers it, the job runs as it always did'
   assert.equal(asked.length, 1);
   assert.equal(result.superseded, undefined);
   assert.equal(result.state, 'passed');
+});
+
+test('when the board says the job is gone (ended or moved meanwhile), nothing is started and no result is sent', async () => {
+  const { result, asked, log } = await runAt(a1, 'gone');
+  assert.equal(result, null);
+  assert.equal(asked.length, 1);
+  assert.ok(!log.includes('ℹ pass 1'), 'the recipe ran');
 });
 
 test('a runner with no board call runs the job (a board from before job_supersede)', async () => {

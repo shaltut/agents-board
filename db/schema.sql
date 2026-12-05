@@ -7142,7 +7142,8 @@ begin
   if not found then return 'gone'; end if;
   select n.id into cover from cb.jobs n
    where n.id > j.id and n.project = j.project and n.repo = j.repo and n.recipe = j.recipe and n.params = j.params and n.pr is null and j.pr is null
-     and n.sha <> j.sha and (n.state in ('queued', 'running') or (n.state in ('passed', 'failed', 'error') and n.finished_at > now() - interval '1 hour'))
+     and n.sha <> j.sha and left(tip, length(n.sha)) = n.sha -- the cover is at the branch's current tip (shas are stored as 7-40 hex prefixes), not any newer job of the series
+     and (n.state in ('queued', 'running') or (n.state in ('passed', 'failed', 'error') and n.finished_at > now() - interval '1 hour'))
    order by n.id desc limit 1;
   if cover is null then return 'run'; end if;
   why := format('superseded: branch %s is now at %s; job #%s covers it', branch, tip, cover);

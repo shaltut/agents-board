@@ -141,7 +141,7 @@ test('job_supersede: with no newer job covering it the answer is run and the job
 
 test('job_supersede: a newer job of the same series ends it cancelled, naming the branch, the full tip and that job, and the requester is told as untrusted', async () => {
   const { sql, id, ask, add, state } = await claimed();
-  const newer = await add('B1@mac', 'abcdef2222');
+  const newer = await add('B1@mac', 'f'.repeat(10)); // at the branch's tip (a prefix of it)
   assert.equal(await ask(), 'superseded');
   const [j] = await sql`select state, summary, finished_at from cb.jobs where id = ${id}`;
   assert.equal(j.state, 'cancelled');
@@ -156,6 +156,7 @@ test('job_supersede: a newer job of the same series ends it cancelled, naming th
 test('job_supersede: what does not cover it: the same sha, another recipe, other params, a PR job, an older job, a cancelled one, one ended over an hour ago', async () => {
   const { sql, id, ask, add } = await claimed();
   await add('B1@mac', 'abcdef1111'); // the same sha
+  await add('B1@mac', 'abcdef8888'); // a newer job of the series at a sha that is not the branch's tip: another branch's, another seat's
   // rows written around job_add: another recipe, other params
   await sql`insert into cb.jobs (project, repo, recipe, params, sha, requester) values ('demo', 'main', 'itest', '{}', 'abcdef3333', 'B1@mac'), ('demo', 'main', 'test', '{"files": ["a.test.ts"]}', 'abcdef4444', 'B1@mac')`;
   await sql`insert into cb.jobs (project, repo, recipe, params, sha, requester, pr) values ('demo', 'main', 'test', '{}', ${'0'.repeat(40)}, 'B1@mac', 7)`; // a PR job
@@ -165,7 +166,7 @@ test('job_supersede: what does not cover it: the same sha, another recipe, other
   await sql`update cb.jobs set state = 'passed', finished_at = now() - interval '2 hours' where id = ${old}`;
   assert.equal(await ask(), 'run');
   // a newer one that passed within the hour does cover it
-  const recent = await add('B1@mac', 'abcdef7777');
+  const recent = await add('B1@mac', 'f'.repeat(9));
   await sql`update cb.jobs set state = 'passed', finished_at = now() - interval '10 minutes' where id = ${recent}`;
   assert.equal(await ask(), 'superseded');
   void id;
@@ -175,7 +176,7 @@ test('job_supersede: an older job of the series does not cover a newer one; not 
   const { sql, runner, session, add, claim, ask, state } = await (async () => {
     const t = await setup();
     const older = await t.add('B1@mac', 'abcdef0001');
-    const mine = await t.add('B1@mac', 'abcdef0002');
+    const mine = await t.add('B1@mac', 'f'.repeat(11));
     return { ...t, older, mine, claim: () => t.runner`select cb.job_claim('pc', true) as j`.then((r: any) => r[0].j),
       ask: (n: number, runnerName = 'pc', branch = 'feat', tip = TIP) => t.runner`select cb.job_supersede(${n}, ${runnerName}, ${branch}, ${tip}) as r`.then((r: any) => r[0].r) };
   })();
