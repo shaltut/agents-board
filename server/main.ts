@@ -486,6 +486,8 @@ export async function start() {
     startGithub(); // #1207: polls the repos `cb github` lists (none: nothing is called)
     // "why is this card not moving": the cards Ahmed pinged (cb.pings_due); one board sends them, like the pollers
     setInterval(() => { void sql`select cb.pings_due()`.catch((e) => console.error(`pings: ${e?.message}`)) }, 60_000).unref()
+    // #6648: scheduled runner jobs come due; the (schedule, period) key keeps a second server or a repeated tick from queuing twice
+    setInterval(() => { void sql`select cb.schedules_due()`.catch((e) => console.error(`schedules: ${e?.message}`)) }, 60_000).unref()
     // the digest runs after the stalls resolve: a freed card committed on this tick is in the same tick's digest
     setInterval(() => { void sql`select cb.stage_stalls_due()`.catch((e) => console.error(`stalls: ${e?.message}`)).then(() => sql`select cb.digests_due()`).catch((e) => console.error(`digest: ${e?.message}`)) }, 60_000).unref()
   });
