@@ -1275,7 +1275,9 @@ const dotTargets = (text) => (!text.includes('`.') ? text : text.replace(SHELL_P
 // MAX_COMMANDS_PER_SEGMENT (evaluate turns that into a block). isHit(w, name, i) says whether word i is one: by its name,
 // unless the caller reads more words as the command (gitOrFilled, #4815). nested: cmd is the inside of a quoted word.
 const byName = (names) => (_w, name, i) => names.has(name[i]);
-function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false) {
+// fed (#6353): the string is the inside of a word whose command's output goes to a shell (eval '..' | sh, { bash -c '..'; } | sh), so
+// what it prints runs: its quoted words are read as code, as they are where a message command stands bare before the pipe
+function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
   const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
   const segs = [...text.matchAll(SEGMENT)].map((m) => {
     const raw = m[0].match(WORD) ?? [];
@@ -1296,6 +1298,10 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     if (gap === null) continue;
     if (/^\|&?\n*$/.test(gap)) piped[k] = into[k + 1] || piped[k + 1];
     else if (gap === '&' && /[<>]$/.test(text.slice(segs[k].start, segs[k].end))) piped[k] = piped[k + 1];
+    // #6353: a group that is piped on (`{ eval '..'; } | sh`, `{ a; b; } | sh`). Braces end no segment's words, so the group's closer
+    // is a blank segment between the last statement and the pipe: it carries the pipe back to the statements before it
+    else if (segs[k].raw.length === 0 && /^[})]+$/.test(gap)) piped[k] = piped[k + 1];
+    else if (/^[;\n]$/.test(gap) && segs[k + 1].raw.length === 0) piped[k] = piped[k + 1];
   }
   for (const [k, { raw, name }] of segs.entries()) {
     const w = raw.map(unquote);
@@ -1304,11 +1310,11 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     if (hits > MAX_COMMANDS_PER_SEGMENT) {
       throw new Error(`${hits} ${[...names].join('/')} commands in one command segment are more than the guard reads (${MAX_COMMANDS_PER_SEGMENT}): split the command`);
     }
-    const isCommand = quoted(raw, w, name, piped[k]);
+    const isCommand = quoted(raw, w, name, piped[k] || fed);
     for (let i = 0; i < w.length; i++) {
       if (/["'\\]/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i)) {
         // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
-        const inner = scanCommands(w[i].slice(gluedLength(raw[i], w[i])), names, fn, quoted, isHit, true);
+        const inner = scanCommands(w[i].slice(gluedLength(raw[i], w[i])), names, fn, quoted, isHit, true, piped[k] || fed);
         if (inner) return inner;
       }
     }
