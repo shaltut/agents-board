@@ -1,0 +1,64 @@
+// #6438: cb run --pr --fresh: a stale merge ref ends the job failed. The flag is stored on the job (a retry keeps it), is refused
+// without --pr, is in the help; and a job's JSON carries the PR line's shas and stale/behind as fields.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { postgres, freshDb, TEST_URL } from './helpers.ts';
+import { runCb } from './cb-run.ts';
+import { help } from '../cli/help.ts';
+
+const clients: any[] = [];
+after(() => Promise.all(clients.map((c) => c.end())));
+const conn = (app: string) => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: app } }); clients.push(c); return c; };
+
+async function setup() {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
+  const runner = conn('cb-runner/pc');
+  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([{ project: 'demo', recipe: 'test', params: {}, db: false }] as any)}, caps => ${runner.json(['pr'])})`;
+  return { sql, runner };
+}
+const env = { HERDR_PANE_ID: 'p2', CB_MACHINE: 'mac', CB_ACTOR: '' };
+const B = 'b'.repeat(40), H = 'c'.repeat(40), M = 'a'.repeat(40), T = 'd'.repeat(40);
+
+test('--fresh is stored on the job, handed to the runner, and kept by a retry', async () => {
+  const { sql, runner } = await setup();
+  const r = runCb(['run', 'test', '--pr', '12', '--fresh', '--json'], env);
+  assert.equal(r.code, 0, r.err);
+  const id = JSON.parse(r.out).id;
+  assert.equal((await sql`select fresh from cb.jobs where id = ${id}`)[0].fresh, true);
+  const plain = JSON.parse(runCb(['run', 'test', '--pr', '13', '--json'], env).out).id;
+  assert.equal((await sql`select fresh from cb.jobs where id = ${plain}`)[0].fresh, false);
+  const claimed = (await runner`select cb.job_claim('pc', true) as j`)[0].j;
+  assert.equal(claimed.fresh, true);
+  await runner`select cb.job_finish(${id}, 'pc', 'failed', null, 'stale merge ref: x')`;
+  const again = (await sql`select cb.job_retry(${id}, 'B1@mac') as r`)[0].r;
+  assert.equal((await sql`select fresh from cb.jobs where id = ${again.id}`)[0].fresh, true);
+});
+
+test('--fresh without --pr is refused, and help names it', async () => {
+  await setup();
+  assert.match(runCb(['run', 'test', '--sha', 'abcdef1', '--fresh'], env).err, /--fresh goes with --pr/);
+  assert.ok(JSON.stringify(help('run')).includes('--fresh'));
+});
+
+test('cb job show --json carries the PR line as fields: shas in full, stale and behind', async () => {
+  const { sql, runner } = await setup();
+  const id = JSON.parse(runCb(['run', 'test', '--pr', '12', '--json'], env).out).id;
+  await runner`select cb.job_claim('pc', true)`;
+  await runner`select cb.job_finish(${id}, 'pc', 'passed', 0, ${`STALE BASE: base ${B} is 4 commits behind origin/main ${T}. PR #12 merge ${M} = base ${B} + head ${H}. 3 passed, 0 failed`})`;
+  const j = JSON.parse(runCb(['job', 'show', String(id), '--json'], env).out);
+  assert.deepEqual(j.pr_merge, { pr: 12, merge: M, base: B, head: H, stale: true, behind: 4, branch: 'main', tip: T });
+  // a fresh one: stale false, no behind
+  const id2 = JSON.parse(runCb(['run', 'test', '--pr', '14', '--json'], env).out).id;
+  await runner`select cb.job_claim('pc', true)`;
+  await runner`select cb.job_finish(${id2}, 'pc', 'passed', 0, ${`PR #14 merge ${M} = base ${B} + head ${H}. 3 passed, 0 failed`})`;
+  assert.deepEqual(JSON.parse(runCb(['job', 'show', String(id2), '--json'], env).out).pr_merge, { pr: 14, merge: M, base: B, head: H, stale: false });
+  // a job that only prints such a line later is not one (the runner's line is the start of the summary)
+  const id3 = JSON.parse(runCb(['run', 'test', '--sha', 'abcdef1', '--json'], env).out).id;
+  await runner`select cb.job_claim('pc', true)`;
+  await runner`select cb.job_finish(${id3}, 'pc', 'passed', 0, ${`ok\nPR #14 merge ${M} = base ${B} + head ${H}. x`})`;
+  assert.equal(JSON.parse(runCb(['job', 'show', String(id3), '--json'], env).out).pr_merge, undefined);
+  void sql;
+});

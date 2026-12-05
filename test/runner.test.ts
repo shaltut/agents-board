@@ -1044,6 +1044,7 @@ test('a slot reset drops each package\'s node_modules/.cache, keeps the install'
 
 // #6438: a PR job's line carries the merge, base and head in full (40 characters each), and a result keeps them past the board's cut
 test('a PR job names the merge, base and head sha in full, and the queued sha too when the head moved (#6438)', async () => {
+  git('push', '-q', 'origin', 'main'); // the base branch on origin is where the merge ref's base is (else it would read as stale)
   const m = mergeRef(21, 'pr21');
   const j = await ended(await addPr(21));
   assert.equal(j.state, 'passed', j.summary);
@@ -1051,4 +1052,46 @@ test('a PR job names the merge, base and head sha in full, and the queued sha to
   assert.ok(found, j.summary);
   assert.deepEqual(found.slice(1), [m.merge, m.base, m.head]);
   for (const x of found.slice(1)) assert.equal(x.length, 40);
+});
+
+// #6438: GitHub's merge ref can be stale (its base is not the base branch's tip any more). The result says STALE BASE first, the job
+// still runs; with --fresh a stale one ends failed so it can never read as a pass.
+const addPrFresh = async (pr: number, fresh: boolean) =>
+  Number((await session`select cb.job_add('demo', 'ok', null, '{}'::jsonb, null, 'B1@mac', null, null, ${pr}::int, ${fresh}) as r`)[0]!.r.id);
+const advanceMain = (n: number) => {
+  git('checkout', '-q', 'main');
+  for (let i = 1; i <= n; i++) commit(`main moves ${i}`, { [`main-move-${Date.now()}-${i}.txt`]: 'x\n' });
+  git('push', '-q', 'origin', 'main');
+  return git('rev-parse', 'HEAD');
+};
+
+test('a PR job whose merge ref has an older base says STALE BASE first, with both full shas and how far behind, and still runs (#6438)', async () => {
+  const m = mergeRef(31, 'pr31');
+  const tip = advanceMain(2);
+  const j = await ended(await addPr(31));
+  assert.equal(j.state, 'passed', j.summary);
+  assert.ok(j.summary.startsWith(`STALE BASE: base ${m.base} is 2 commits behind origin/main ${tip}. PR #31 merge ${m.merge} = base ${m.base} + head ${m.head}. `), j.summary);
+});
+
+test('a merge ref whose base is the base branch tip carries no stale line (#6438)', async () => {
+  const m = mergeRef(32, 'pr32');
+  const j = await ended(await addPr(32));
+  assert.equal(j.state, 'passed', j.summary);
+  assert.ok(j.summary.startsWith(`PR #32 merge ${m.merge} = base ${m.base} + head ${m.head}. `), j.summary);
+});
+
+test('--fresh: a stale merge ref ends failed with the re-queue words and runs nothing; a fresh one runs (#6438)', async () => {
+  const m = mergeRef(33, 'pr33');
+  const ok = await ended(await addPrFresh(33, true));
+  assert.equal(ok.state, 'passed', ok.summary);
+  assert.ok(ok.summary.startsWith(`PR #33 merge ${m.merge}`), ok.summary);
+  const tip = advanceMain(1);
+  const id = await addPrFresh(33, true);
+  const j = await ended(id);
+  assert.equal(j.state, 'failed', j.summary);
+  assert.ok(j.summary.startsWith(`STALE BASE: base ${m.base} is 1 commit behind origin/main ${tip}. PR #33 merge ${m.merge}`), j.summary);
+  assert.match(j.summary, /stale merge ref: re-queue after gh pr view 33 --json mergeable/);
+  assert.doesNotMatch(logOf(id), /^CB=none$/m, 'the recipe ran');
+  // without --fresh the same stale ref is only warned about
+  assert.equal((await ended(await addPr(33))).state, 'passed');
 });
