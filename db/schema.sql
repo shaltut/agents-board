@@ -9029,10 +9029,8 @@ end $$;
 -- that exact head onto that exact main tip, nothing holds it and no exclusion applies. Off per project until Ahmed sets
 -- projects.merge_on_green. Never GitHub's merge ref (it can be built on an old main while GitHub says MERGEABLE): the job's
 -- merge_base and merge_head are what the runner itself merged (#6652, cb.job_set_merge); a job without them matches nothing.
+-- Those two columns are #6652's (PR 449): its schema adds them, and it is applied before this one runs.
 alter table cb.projects add column if not exists merge_on_green jsonb;
-alter table cb.jobs add column if not exists merge_base text;
-alter table cb.jobs add column if not exists merge_head text;
-alter table cb.jobs add column if not exists merge_sha text;
 
 drop function if exists cb._glob_re cascade;
 drop function if exists cb.merge_green_set cascade;

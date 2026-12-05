@@ -20,6 +20,8 @@ const SETTINGS = { recipe: 'test', repos: { 'acme/app': 'main' }, schema_paths: 
 const facts = (o: Record<string, any> = {}) => ({ state: 'OPEN', draft: false, head: A, base_tip: M, mergeable: 'MERGEABLE', labels: [], files: ['cli/x.ts'], files_total: 1, ...o });
 
 async function seed(sql: any) {
+  // #6652 (PR 449) adds these two columns, written by the runner's own merge; until it lands they stand in here
+  await sql`alter table cb.jobs add column if not exists merge_base text, add column if not exists merge_head text`;
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.iam('test', 'l1', 'orch@test', 'demo', role => 'lead')`;
   await sql`select cb.iam('m', 'b1', 'B1@m', 'demo', role => 'builder')`;
@@ -35,8 +37,8 @@ const verdict = (sql: any, kind: string, actor: string, sha = A, pr = 12) =>
   sql`select cb.verdict_add(${kind}, 'acme/app', ${pr}, ${sha}, null, ${actor}) as v`.then((r: any) => r[0].v);
 const job = (sql: any, o: Record<string, any> = {}) => {
   const j = { recipe: 'test', state: 'passed', pr: 12, repo: 'main', merge_base: M, merge_head: A, ...o };
-  return sql`insert into cb.jobs (project, recipe, sha, requester, state, pr, repo, merge_base, merge_head, merge_sha, finished_at)
-    values ('demo', ${j.recipe}, ${Z}, 'orch@test', ${j.state}, ${j.pr}, ${j.repo}, ${j.merge_base}, ${j.merge_head}, ${'e'.repeat(40)}, now()) returning id`
+  return sql`insert into cb.jobs (project, recipe, sha, requester, state, pr, repo, merge_base, merge_head, finished_at)
+    values ('demo', ${j.recipe}, ${Z}, 'orch@test', ${j.state}, ${j.pr}, ${j.repo}, ${j.merge_base}, ${j.merge_head}, now()) returning id`
     .then((r: any) => Number(r[0].id));
 };
 const check = (sql: any, f: any = facts(), o: { pr?: number; actor?: string | null; act?: boolean } = {}) =>

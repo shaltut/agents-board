@@ -63,11 +63,11 @@ test('cb.role_text refuses an unknown role', async () => {
 
 test('every command a role file names exists', async () => {
   const help = readFileSync('cli/help.ts', 'utf8');
-  const known = new Set([...help.matchAll(/^    ([a-z-]+): \{/gm)].map((m) => m[1]));
+  const known = new Set([...help.matchAll(/^    '?([a-z-]+)'?: \{/gm)].map((m) => m[1])); // a hyphenated command's key is quoted ('merge-green')
   for (const f of readdirSync('prompts/roles')) {
     const text = readFileSync(join('prompts/roles', f), 'utf8');
     assert.ok(text.split('\n').length <= 60, `${f} is over 60 lines`);
-    for (const m of text.matchAll(/\bcb ([a-z]+)(?: ([a-z]+))?/g)) {
+    for (const m of text.matchAll(/\bcb ([a-z]+(?:-[a-z]+)*)(?: ([a-z]+))?/g)) {
       assert.ok(known.has(m[1]), `${f}: cb ${m[1]} is not a command`);
       // commands whose help lists subcommands: the second word must be one of them
       const subs = ({ page: ['show', 'set'], huddle: ['open', 'say', 'add', 'show', 'close'], lock: ['take', 'release', 'queue'] } as Record<string, string[]>)[m[1]];

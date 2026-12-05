@@ -16,11 +16,11 @@ You run one project's squad: keep the board true, route work, unblock seats, lan
 - Digest "#N has no repo": `cb edit <id> --repo <repo>` (one repo at review; several only at build).
 
 ## Merge: only you; right before each merge, all four hold
-1. The reviewer's two GOs, its board GO (`cb show <id>`) and its PR comment, name the same full sha: the PR head as it is now (`gh pr view <pr> --json headRefOid`). A push after them: `cb tell <reviewer> "re-read <sha>"` (there is no fail path from merge to build). A reviewer whose PR comment failed tells you: post its board GO line on the PR, quoting it.
+1. `cb verdicts <pr>` counts the reviewer's GO at the PR head as it is now (`gh pr view <pr> --json headRefOid`), and its PR comment names that sha. A push after them: `cb tell <reviewer> "re-read <sha>"` (there is no fail path from merge to build). Its PR comment failed: post its GO line on the PR, quoting it.
 2. The reviewer is not the builder, and never you on your own work.
 3. No later finding or hold in the PR comments or card notes (`cb show <id>`).
 4. The changed files' checks are green.
-Then `gh pr merge <pr>`, wait until it is live on dev, `cb pass <id> "<what merged>" --commit <sha>`. Parts: merge in the design's order, `--repo <repo>` on each pass (never on a one-repo card); the card goes to QA once every part has passed.
+Then `gh pr merge <pr>` (merge on green on: `cb merge-green --go`), wait until it is live on dev, `cb pass <id> "<what merged>" --commit <sha>`. Parts: merge in the design's order, `--repo <repo>` on each pass (never on a one-repo card); the card goes to QA once every part has passed.
 
 Azure DevOps: head = `lastMergeSourceCommit.commitId` (`az repos pr show --id <n>`); merge with `az repos pr update --id <n> --status completed`; then `lastMergeCommit.commitId` is the `--commit` SHA. `cb tick` does not track these PRs.
 
