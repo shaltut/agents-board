@@ -2,7 +2,8 @@
 // taken down and run once more. A fake clock and fake steps: no board, no docker.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { STACK_UNHEALTHY, stackGate, stackUp } from '../cli/runner-job.ts';
+import { STACK_UNHEALTHY, stackGate, stackUp, takenPort } from '../cli/runner-job.ts';
+import { freeLane, LaneBench } from '../cli/recipes.ts';
 import { boardStackGap, STACK_GAP_S } from '../cli/runner-board.ts';
 
 const never = new AbortController().signal;
@@ -104,4 +105,35 @@ test('boardStackGap: the board\'s setting when set, else 30 s; a board without t
   assert.equal(said.length, 0);
   assert.equal(await gap(undefined, '08006'), 30);
   assert.match(said[0]!, /could not read the board's stack gap.*30 s/);
+});
+
+// #6368: a host port another stack holds fails the stack-up for a reason no retry in the same lane mends
+test('takenPort: docker\'s bind errors name the port; nothing else matches', () => {
+  assert.deepEqual(takenPort('Error response from daemon: driver failed programming external connectivity on endpoint cb-runner-it-2-postgres-1: Bind for 0.0.0.0:55442 failed: port is already allocated'), { port: '55442' });
+  assert.deepEqual(takenPort('Error response from daemon: Ports are not available: exposing port TCP 0.0.0.0:55442 -> 127.0.0.1:0: listen tcp 0.0.0.0:55442: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted.'), { port: '55442' });
+  assert.deepEqual(takenPort('Error: listen tcp4 0.0.0.0:2545: bind: address already in use'), { port: '2545' });
+  assert.deepEqual(takenPort('port is already allocated'), { port: null });
+  for (const quiet of ['', 'dependency failed to start: container cb-runner-it-3-postgres-1 is unhealthy', '3 passed, 1 failed', 'connect ECONNREFUSED 127.0.0.1:55442']) assert.equal(takenPort(quiet), null, quiet);
+});
+
+test('freeLane: a lane set aside is skipped while others are free, and none is free when all are held or set aside', () => {
+  assert.equal(freeLane([], 3), 1);
+  assert.equal(freeLane([], 3, [1]), 2);
+  assert.equal(freeLane([2], 3, [1]), 3);
+  assert.equal(freeLane([2], 3, [1, 3]), undefined);
+  assert.equal(freeLane([], 1, [1]), undefined);
+});
+
+test('LaneBench: a lane stays set aside for its time, then comes back; setting it aside again extends it', () => {
+  let t = 1_000;
+  const b = new LaneBench(600_000, () => t);
+  assert.deepEqual(b.lanes(), []);
+  b.add(2);
+  assert.deepEqual(b.lanes(), [2]);
+  t += 599_999;
+  assert.deepEqual(b.lanes(), [2]);
+  t += 1;
+  assert.deepEqual(b.lanes(), []);
+  b.add(2); t += 500_000; b.add(2); t += 500_000;
+  assert.deepEqual(b.lanes(), [2], 'the second time restarted the clock');
 });

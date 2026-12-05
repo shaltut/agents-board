@@ -7,12 +7,12 @@ import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmS
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { connect, machine } from '../server/db.ts';
-import { freeLane, loadConfig, type RunnerConfig } from './recipes.ts';
+import { freeLane, LaneBench, loadConfig, type RunnerConfig } from './recipes.ts';
 import { boardHello, boardStackGap, type Board } from './runner-board.ts';
 import { apiBoard, call } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { logTail } from './summary.ts';
-import { finish, reap, runJob, stackGate } from './runner-job.ts';
+import { finish, handBack, reap, runJob, stackGate } from './runner-job.ts';
 import { isNetworkError, survive } from './survive.ts';
 import { createDrain, drainFile } from './runner-drain.ts';
 import { settleOrphans } from './runner-settle.ts';
@@ -142,6 +142,10 @@ const prune = () => {
 prune();
 setInterval(prune, 86_400_000);
 
+// #6368: a DB lane whose host port another process holds is not given a job for this long (in memory: a restart forgets it)
+const LANE_ASIDE_MS = 10 * 60_000;
+const bench = new LaneBench(LANE_ASIDE_MS);
+
 function start(slot: number, j: any, lane: number | undefined) {
   const stop = new AbortController();
   slots.set(slot, { id: Number(j.id), lane, stop });
@@ -150,6 +154,11 @@ function start(slot: number, j: any, lane: number | undefined) {
   work
     .then(async (r) => {
       if (!r) return say(`job #${j.id} cancelled`);
+      if (r.requeue) { // #6368: its lane's host port is taken: set the lane aside, and queue the job again for another lane
+        bench.add(r.requeue.lane);
+        setTimeout(claim, LANE_ASIDE_MS + 1000); // the lane is offered again then; nothing else may wake the claim loop
+        if (await handBack(board, NAME, Number(j.id), r, say)) return;
+      }
       const done = await finish(board, NAME, Number(j.id), r, say);
       if (done === 'gave-up') lostClaim = true; // its end did not reach the board: the next claim loop ends it (I1)
       say(`job #${j.id} ${r.state}${r.exit_code === null ? '' : ` (exit ${r.exit_code})`}${done === 'gone' ? '; the job had already ended on the board' : done === 'gave-up' ? '; the board did not take its end, the next start ends it' : ''}`);
@@ -176,7 +185,7 @@ async function claim() {
       for (; !stopping;) {
         const free = Array.from({ length: cfg.slots }, (_, i) => i + 1).find((s) => !slots.has(s));
         if (free === undefined) break;
-        const lane = freeLane([...slots.values()].flatMap((s) => s.lane === undefined ? [] : [s.lane]), cfg.dbLanes);
+        const lane = freeLane([...slots.values()].flatMap((s) => s.lane === undefined ? [] : [s.lane]), cfg.dbLanes, bench.lanes());
         const j = await board('job_claim', { runner: NAME, allow_db: lane !== undefined });
         if (!j) break;
         start(free, j, j.db === true ? lane : undefined); // a job claimed as a drain began still runs: the drain waits for it

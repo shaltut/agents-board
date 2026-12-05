@@ -37,7 +37,9 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
 }
 
 export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown };
-export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string };
+// requeue (#6368): the job's DB lane could not start its test stack because a host port is taken; the runner hands the job back
+// to the queue (job_requeue) and sets the lane aside. state and summary are what an older board would be told (an error).
+export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; requeue?: { lane: number; port: string | null } };
 type Ran = { code: number | null; out: string; timedOut: boolean; startFailed: boolean; stopped: boolean };
 // a job's log fd, its slot's pid record (<home>/state/slot-<n>.pids: the commands running now, pid → program) and the
 // `$ argv` lines written to its log; reset puts the slot clone's .git/config back
@@ -267,7 +269,7 @@ const linkedGit = (gitDir: string) => { try { return dropLinks(gitDir, new Set()
 const isLists = (v: unknown): v is Record<string, string[]> =>
   typeof v === 'object' && v !== null && !Array.isArray(v) && Object.values(v).every((a) => Array.isArray(a) && a.every((x) => typeof x === 'string'));
 
-type Draft = { state: Result['state']; exit_code: number | null; text: string } | null; // null: cancelled
+type Draft = { state: Result['state']; exit_code: number | null; text: string; requeue?: Result['requeue'] } | null; // null: cancelled
 const err = (text: string): Draft => ({ state: 'error', exit_code: null, text });
 
 /** #4710: a DB recipe's first step brings its test stack up (claims-integration.mjs up: compose up --wait, then
@@ -296,6 +298,17 @@ const pause = (ms: number, stop: AbortSignal) => new Promise<void>((ok) => {
 /** A stack-up step that failed only because a container stayed unhealthy (the stack, not the tests). */
 export const STACK_UNHEALTHY = /container \S+ is unhealthy/;
 export const STACK_RETRIED = 'The test stack was slow to start and was retried once.';
+
+/** #6368: a stack-up that failed because docker could not bind a host port another process holds (the port a lane's stack
+ *  publishes, e.g. 5544<lane>): the lane, not the job, is at fault, and no retry in the same lane mends it. Reads docker's own
+ *  words (Linux "Bind for 0.0.0.0:P failed: port is already allocated", Windows "listen tcp 0.0.0.0:P: bind: Only one usage of
+ *  each socket address"); a bare "address already in use" is not one (a test prints it too). The port when the text names it. */
+export function takenPort(out: string): { port: string | null } | null {
+  const named = /Bind for \S*?:(\d+) failed: port is already allocated/.exec(out)
+    ?? /listen tcp[46]? \S*?:(\d+): bind: (?:address already in use|Only one usage of each socket address)/i.exec(out);
+  if (named) return { port: named[1]! };
+  return /port is already allocated/.test(out) ? { port: null } : null;
+}
 type Step = { code: number | null; stopped: boolean; timedOut: boolean; startFailed: boolean };
 
 /** Runs the stack-up step; when it fails with an unhealthy container, takes the stack down (the recipe's finally
@@ -314,7 +327,8 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 
 /** Runs one claimed job. Returns its result, or null when it was cancelled (the board already holds its end). */
 // cacheCloneMs / cacheRetryMs: the limits below, for a test to shorten
-type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number };
+// dockerInfo: the Docker-is-running probe, for a test with no Docker
+type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number; dockerInfo?: string[] };
 export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
   const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: new Set() };
@@ -324,7 +338,7 @@ export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
     io.fd = openSync(log, 'a+');
     const d = await steps(j, o, io, log);
     // mask can lengthen the text and the board refuses over 1000: cut last
-    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask(d.text.replaceAll('\0', ''))) }; // Postgres text refuses NUL
+    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask(d.text.replaceAll('\0', ''))), ...(d.requeue ? { requeue: d.requeue } : {}) }; // Postgres text refuses NUL
   } catch (e: any) {
     if (io.fd >= 0) try { writeSync(io.fd, `runner: ${e?.message ?? e}\n`); } catch {}
     return { state: 'error', exit_code: null, summary: `error: runner fault: see cb job log ${j.id}` };
@@ -560,7 +574,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string): Promise<Draft>
 
   // 4. DB recipes need Docker
   if (recipe.db) {
-    const d = await run(['docker', 'info'], { cwd: dir, env: genv, io, ms: DOCKER_MS, stop });
+    const d = await run(o.dockerInfo ?? ['docker', 'info'], { cwd: dir, env: genv, io, ms: DOCKER_MS, stop });
     if (stop.aborted) return null;
     if (d.startFailed || d.code !== 0) return err('error: Docker is not running');
   }
@@ -594,6 +608,15 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string): Promise<Draft>
           () => o.stackTurn?.(stop) ?? Promise.resolve(), () => stop.aborted);
         r = s.r;
         retried = s.retried;
+        // #6368: a taken host port is this lane's fault: hand the job back instead of failing it
+        const taken = r.code !== 0 && r.code !== null && !r.stopped && !r.timedOut && !r.startFailed && o.lane !== undefined ? takenPort(tail(at)) : null;
+        if (taken && o.lane !== undefined) {
+          const what = taken.port ? `host port ${taken.port} is already in use` : 'a host port is already in use';
+          const text = `DB lane ${o.lane} cannot start its test stack: ${what}`;
+          writeSync(io.fd, `\nrunner: ${text}\n`);
+          out = { state: 'error', exit_code: null, text, requeue: { lane: o.lane, port: taken.port } };
+          break;
+        }
       } else r = await step();
       const ownOutput = tail(at);
       const tests = await retryEbusy({ r, out: ownOutput }, a, params.files ?? [], cwd, logLines(io.fd, at), async (args, file) => {
@@ -628,6 +651,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string): Promise<Draft>
   } finally {
     await down();
   }
+  if (out?.requeue) return stop.aborted ? null : out; // handed back untouched: the board's reason is its own text
   if (retried && out) out = { ...out, text: `${STACK_RETRIED} ${out.text}` }; // first: the board's 1000-char cut keeps it
   if (testRetries && out) out = { ...out, text: `Retried ${testRetries} test file(s) once after a load-time EBUSY. ${out.text}` };
   // #4922: a teardown that read a crash out of the test database's log prints this line; it explains the failures, so it
@@ -635,6 +659,21 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string): Promise<Draft>
   const lost = /^database lost: .*$/m.exec(tail(from))?.[0];
   if (lost && out) out = { ...out, text: `${lost}\n${out.text}` };
   return stop.aborted ? null : out;
+}
+
+/** #6368: hands a job whose lane's port is taken back to the queue. True when the board queued it again; false when the caller
+ *  ends it as an error (the 4th hand-back, a job that ended meanwhile, a refusal, a board from before job_requeue). */
+export async function handBack(board: Board, runner: string, id: number, r: Result, say: (m: string) => void): Promise<boolean> {
+  const lane = r.requeue?.lane;
+  try {
+    const answer = await board('job_requeue', { id, runner, reason: r.summary });
+    if (answer === 'queued') { say(`job #${id}: ${r.summary}; back in the queue, DB lane ${lane} set aside for a while`); return true; }
+    if (answer === 'cap') say(`job #${id}: handed back 3 times already (cap): ending it as an error`);
+    else say(`job #${id}: not handed back (it is no longer this runner's running job)`);
+  } catch (e: any) {
+    say(`job #${id}: the board did not take it back (job_requeue: ${e?.message ?? e}); ending it as an error`);
+  }
+  return false;
 }
 
 /** job_finish. A board that cannot be reached, or answers with anything but a refusal (too many connections, a

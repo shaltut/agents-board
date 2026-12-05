@@ -310,10 +310,25 @@ export function jobEnv(from: NodeJS.ProcessEnv, cfg: RunnerConfig, recipe: Pick<
 }
 
 /** The lowest DB lane (1..lanes) no running job holds, or undefined when all are taken. */
-export function freeLane(used: Iterable<number>, lanes: number): number | undefined {
-  const held = new Set(used);
+export function freeLane(used: Iterable<number>, lanes: number, setAside: Iterable<number> = []): number | undefined {
+  const held = new Set([...used, ...setAside]);
   for (let l = 1; l <= lanes; l++) if (!held.has(l)) return l;
   return undefined;
+}
+
+/** #6368: DB lanes set aside for a while because their host port is taken (another process holds it, so every stack-up there
+ *  fails the same way). In memory: a runner restart forgets it, and the first job to hit the port sets the lane aside again.
+ *  Setting a lane aside again restarts its time. */
+export class LaneBench {
+  private until = new Map<number, number>();
+  private ms: number;
+  private now: () => number;
+  constructor(ms: number, now: () => number = Date.now) { this.ms = ms; this.now = now; }
+  add(lane: number) { this.until.set(lane, this.now() + this.ms); }
+  lanes(): number[] {
+    for (const [l, t] of this.until) if (t <= this.now()) this.until.delete(l);
+    return [...this.until.keys()].sort((a, b) => a - b);
+  }
 }
 
 export function published(cfg: RunnerConfig) {
