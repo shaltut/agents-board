@@ -1,6 +1,8 @@
 // cb squad show's text: one line per role, then the repos (home first) and the areas. Pure, so it is tested without a
 // board. #4002: a Claude role prints exactly as before; another agent shows in brackets after its model, and a fallback
 // and the seat overrides only when the squad has them (one indented line per seat).
+import { mixWarnings } from './squad-mix.ts';
+
 type Pick = { agent?: string; model: string; effort?: string };
 type Spec = { agent?: string; model?: string; effort?: string; fallback?: Pick[] };
 const ROLES = ['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator'];
@@ -29,5 +31,6 @@ export function squadShow(sq: any): string {
   const repos = sq.repos ? [`repos: ${Object.entries(sq.repos).sort(([a, x]: any, [b, y]: any) => (y.home - x.home) || a.localeCompare(b))
     .map(([k, v]: any) => v.home ? `${k} (home)` : k).join(', ')}`] : [];
   const prot = sq.protected?.length ? [`protected: ${sq.protected.join(', ')}`] : []; // #3779: not only with --json
-  return [...lines, ...repos, `areas: ${sq.areas.length ? sq.areas.map((a: any) => a.name ?? a).join(', ') : 'none'}`, ...prot].join('\n');
+  // #6701: a role whose seats all spend one quota pool, with a suggested mix
+  return [...lines, ...repos, `areas: ${sq.areas.length ? sq.areas.map((a: any) => a.name ?? a).join(', ') : 'none'}`, ...prot, ...mixWarnings(sq)].join('\n');
 }

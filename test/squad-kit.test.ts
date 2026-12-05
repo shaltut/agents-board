@@ -300,7 +300,7 @@ test('squad_set saves complete: areas [] and models filled; show prints', async 
   assert.deepEqual((await sql`select data from cb.events where summary = 'squad updated'`)[0].data, { squad: saved, version: 1, via: 'page' });
   const show = cb(['squad', 'show', 'demo']);
   assert.equal(show.code, 0, show.err);
-  assert.equal(show.out, 'lead  1 × opus on shaltoot\nbuilder  2 × sonnet on macbook\nreviewer  1 × opus on macbook\nareas: none');
+  assert.equal(show.out, 'lead  1 × opus on shaltoot\nbuilder  2 × sonnet on macbook\nreviewer  1 × opus on macbook\nareas: none\n⚠ builder: all 2 seats run on claude, so one claude quota stops every builder at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.'); // #6701
 });
 
 test('cb squad set reads stdin', async () => {
@@ -343,7 +343,8 @@ test('cb squad show prints Claude roles unchanged and prints seats and fallback 
     '  seat 2: opus',
     'reviewer  1 × opus on macbook',
     '  seat 1: opus; fallback anthropic/claude-opus-5-5 (opencode)',
-    'areas: none'].join('\n'));
+    'areas: none',
+    '⚠ builder: all 2 seats run on claude, so one claude quota stops every builder at once. Mix: move 1 of them (seat 2) to codex/gpt-6.1-sol, the first other-provider pick in their fallback (a seat override: roles.builder.seats.<seat> agent and model, or Project settings).'].join('\n')); // #6701
 });
 
 // ---- agent-neutral core (#4002): a session and a squad seat carry an agent; claude is the default and never written ----

@@ -120,7 +120,8 @@ test('cb squad show --json carries the version and cb squad set takes it back as
     // no version yet (a new squad, or one saved before #4332): a file without one is fine
     const first = cb(['squad', 'set', 'demo', '-f', file('a.json', SQUAD)]);
     assert.equal(first.code, 0, first.err);
-    assert.equal(first.out, 'squad saved for demo (version 1)');
+    // #6701: three builders all on claude: the save goes through, with the warning after it
+    assert.equal(first.out, 'squad saved for demo (version 1)\n⚠ builder: all 3 seats run on claude, so one claude quota stops every builder at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.');
     const shown = JSON.parse(cb(['squad', 'show', 'demo', '--json']).out);
     assert.equal(shown.version, 1);
     assert.match(cb(['squad', 'show', 'demo']).out, /^lead {2}1 × opus on shaltoot$/m, 'the text view prints no version line');
@@ -134,7 +135,7 @@ test('cb squad show --json carries the version and cb squad set takes it back as
     // edited: saved as version 2
     const edited = cb(['squad', 'set', 'demo', '-f', file('c.json', { ...shown, roles: MORE.roles })]);
     assert.equal(edited.code, 0, edited.err);
-    assert.equal(edited.out, 'squad saved for demo (version 2)');
+    assert.equal(edited.out, 'squad saved for demo (version 2)\n⚠ builder: all 4 seats run on claude, so one claude quota stops every builder at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.');
 
     // the old copy (version 1) is refused: it would undo version 2
     const stale = cb(['squad', 'set', 'demo', '-f', file('b.json', shown)]);

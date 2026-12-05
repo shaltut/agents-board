@@ -24,6 +24,7 @@ import { realRun, squadUp } from './squad-up.ts';
 import { currentPane, recordMove, seatPane } from './pane-follow.ts';
 import { squadTrust } from './squad-trust.ts';
 import { modelDrift, squadShow } from './squad-show.ts';
+import { mixWarnings } from './squad-mix.ts';
 import { makeLister, modelsShow, reportModels } from './models.ts';
 import { iamArgs } from './iam-args.ts';
 import { SETTLE_WINDOW_MS } from './notice-hold.ts';
@@ -979,8 +980,10 @@ ${body}`, json: pg };
         if (!hasVersion && now > 0 && !o.overwrite)
           throw new Error(`${args[1]}'s squad was saved as version ${now}, and this file has no version, so it could undo a newer change. Take the current squad with cb squad show ${args[1]} --json, edit that and set it again. (--overwrite replaces the current squad with this file, including any change made on the settings page.)`);
         const saved: any = await call('squad_set', { project: args[1], squad: doc, actor, base: o.overwrite || !hasVersion ? now : base, with_version: true });
-        return { out: saved.changed ? `squad saved for ${args[1]} (version ${saved.version})`
-          : `nothing changed for ${args[1]}: the squad is already this (version ${saved.version})`, json: saved };
+        // #6701: a changed squad's one-pool roles, as cb squad show prints them (a warning: the squad is saved)
+        const mix = saved.changed ? mixWarnings(doc) : [];
+        return { out: [saved.changed ? `squad saved for ${args[1]} (version ${saved.version})`
+          : `nothing changed for ${args[1]}: the squad is already this (version ${saved.version})`, ...mix].join('\n'), json: saved };
       }
       const sq = await call('squad_get', { project: args[1], with_version: true }) as any;
       if (!sq) throw new Error(`${args[1]} has no squad yet: write one with cb squad set ${args[1]} -f <file>`);
