@@ -6989,7 +6989,8 @@ create function cb._runner_live(r cb.runners) returns boolean language sql stabl
 $$;
 -- Who may queue a job (#4943): a squad seat of the project. Its latest session there in the last day has a role that the
 -- project's squad lists, as the role is only what the session's own cb iam said. The lead of a project with a squad
--- always is one (an orch with no role is its lead, as cb._is_lead has it).
+-- always is one (an orch with no role is its lead, as cb._is_lead has it), and so is an architect (#6674: as Q4027 lets
+-- it move the project's queued jobs, cb.job_move), though the squad lists no architect role. No other role is widened.
 create function cb._need_seat(a text, p text) returns void language plpgsql stable as $$
 #variable_conflict use_variable
 begin
@@ -6998,8 +6999,8 @@ begin
                         from cb.sessions s where s.actor = a and s.project = p and s.last_seen > now() - interval '1 day'
                        order by s.last_seen desc limit 1) s
          join cb.projects pr on pr.slug = p and pr.squad is not null
-        where s.role = 'lead' or (pr.squad -> 'roles') ? s.role) then
-    raise exception '% is not a squad seat of % (no bound session in the last day with a role its squad lists): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', a, p;
+        where s.role in ('lead', 'architect') or (pr.squad -> 'roles') ? s.role) then
+    raise exception '% is not a squad seat of % (no bound session in the last day as its lead, an architect, or a role its squad lists): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', a, p;
   end if;
 end $$;
 create function cb._need_runner(p text, repo text, recipe text, params jsonb default '{}', pin text default null, pr int default null, fresh boolean default false, train boolean default false) returns void language plpgsql stable as $$
