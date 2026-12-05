@@ -4304,6 +4304,7 @@ create table if not exists cb.telegram_messages (
 drop function if exists cb._pipeline cascade;
 drop function if exists cb._role cascade;
 drop function if exists cb._is_lead cascade;
+drop function if exists cb._is_architect cascade;
 drop function if exists cb._area cascade;
 drop function if exists cb.project_pipeline cascade;
 drop function if exists cb.page_set cascade;
@@ -4465,6 +4466,12 @@ $$;
 create function cb._is_lead(a text, proj text) returns boolean language sql stable as $$
   select exists (select 1 from (select s.project, s.role from cb.sessions s where s.actor = a order by s.last_seen desc limit 1) s
                   where s.project = proj and coalesce(s.role, case when a = 'orch' or a like 'orch@%' then 'lead' end) = 'lead')
+$$;
+
+-- Q4027 (Ahmed): an architect seat of the project, by the same membership as its lead (the session's latest row), no role-less fallback
+create function cb._is_architect(a text, proj text) returns boolean language sql stable as $$
+  select exists (select 1 from (select s.project, s.role from cb.sessions s where s.actor = a order by s.last_seen desc limit 1) s
+                  where s.project = proj and s.role = 'architect')
 $$;
 
 create function cb._area(a text) returns text language sql stable as $$
@@ -7460,8 +7467,8 @@ begin
   select * into j from cb.jobs x where x.id = id;
   if not found then raise exception 'no job #%: cb jobs lists queued and running jobs, cb jobs --ended the ended ones', id; end if;
   own := cb._is_owner(a);
-  if not own and not cb._is_lead(a, j.project) then
-    raise exception 'only Ahmed or the lead of % can move its jobs in the queue', j.project;
+  if not own and not cb._is_lead(a, j.project) and not cb._is_architect(a, j.project) then
+    raise exception 'only Ahmed, the lead or an architect of % can move its jobs in the queue', j.project;
   end if;
   if j.state <> 'queued' then raise exception 'job #% is not waiting any more: it started or ended', id; end if;
   select array_agg(x.id order by coalesce(x.pos, x.id), x.id), array_agg(coalesce(x.pos, x.id) order by coalesce(x.pos, x.id), x.id)
