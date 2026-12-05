@@ -7,7 +7,7 @@
 // from: the panes it came from }. A relay that follows its seat writes moved on the old pane's file and from on the new
 // one's; cb in a shell that still has the old id follows that only to a live relay that names the old pane in from, so a
 // pane id herdr hands out again after a restart never inherits a dead seat.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { seatKey, seatLockHolder } from './bridge.ts';
@@ -89,10 +89,110 @@ export function locateSeat(list: unknown, s: { kind: string; name?: string; cwd?
 export const PANE_GONE_WHY = (kind: string, pane: string) =>
   `herdr pane ${pane} is gone (moved?) and no ${kind} agent matches: HERDR_PANE_ID=<new pane>, cb relay --restart`;
 
+/** #6651: who this process's agent is (AgentAdapter.selfInPane): its process id and its agent session id. */
+export type Self = { pid?: number; session?: string };
+/** The whole herdr check's time, well under a SessionStart hook's 10 s (process-info takes 0.2 s to seconds on Windows). */
+const BUDGET_MS = 6000;
+
+/** #6651: the pane this agent is in, checked against herdr: a shell may hold another pane's HERDR_PANE_ID (seats swapped on a
+ *  machine inherited one), and herdr's own "current pane" is read from that same variable. Its Claude SessionStart hook also
+ *  reports the session onto $HERDR_PANE_ID, so a swapped seat's session shows on the stale pane: the session is a hint, never
+ *  proof. With the process id, pane process-info decides: the env pane when it runs this process or does not answer; else the
+ *  pane that does (looked at in order: panes showing this session, panes of this kind, the rest; a pane showing another session
+ *  is still looked at, as a swapped seat's own pane may show its previous occupant's); stale names the env pane. Refused, saying
+ *  what to do, only when every pane answered and none runs it. With the session only: the one other pane showing it, else the
+ *  env pane. herdr not answering, no identity, an env pane herdr no longer lists, or the deadline: the env pane, as before (a
+ *  hiccup never refuses a bind; a gone pane is the moved-pane rules'). */
+export function ownPane(o: { pane: string; kind: string; self: Self | null; run: Run; budget?: number; clock?: () => number }): { pane: string; stale?: string } {
+  const { pane, self } = o;
+  if (!pane || !self || (!self.pid && !self.session)) return { pane };
+  const clock = o.clock ?? Date.now, end = clock() + (o.budget ?? BUDGET_MS);
+  const left = () => end - clock();
+  let panes: any[];
+  try {
+    const r = o.run(null, ['pane', 'list'], Math.max(1, left()));
+    if (r.error || r.status !== 0) return { pane };
+    panes = JSON.parse(String(r.stdout ?? ''))?.result?.panes;
+  } catch { return { pane }; }
+  if (!Array.isArray(panes)) return { pane };
+  const sess = (p: any): string | undefined => (typeof p?.agent_session?.value === 'string' && p.agent_session.value) || undefined;
+  if (!panes.some((p) => p?.pane_id === pane)) return { pane };
+  const ids = (f: (p: any) => boolean) => panes.filter((p) => typeof p?.pane_id === 'string' && p.pane_id !== pane && f(p)).map((p) => p.pane_id as string);
+  const showing = self.session ? ids((p) => sess(p) === self.session) : [];
+  if (!self.pid) return showing.length === 1 ? { pane: showing[0], stale: pane } : { pane };
+  // true runs this agent's process, false does not, null herdr did not say (or no time was left to ask)
+  const holds = (id: string): boolean | null => {
+    if (left() <= 0) return null;
+    try {
+      const r = o.run(null, ['pane', 'process-info', '--pane', id], Math.max(1, left()));
+      if (r.error || r.status !== 0) return null;
+      const info = JSON.parse(String(r.stdout ?? ''))?.result?.process_info;
+      if (!info || !Array.isArray(info.foreground_processes)) return null;
+      return info.shell_pid === self.pid || info.foreground_processes.some((x: any) => x?.pid === self.pid);
+    } catch { return null; }
+  };
+  if (holds(pane) !== false) return { pane };
+  const order = [...new Set([...showing, ...ids((p) => p.agent === o.kind), ...ids(() => true)])];
+  let sure = true;
+  for (const id of order) {
+    const h = holds(id);
+    if (h === true) return { pane: id, stale: pane };
+    if (h === null) sure = false;
+  }
+  if (!sure) return { pane };
+  throw new Error(`this shell's HERDR_PANE_ID ${pane} is another agent's pane (herdr shows other processes there), and no pane runs this agent's process. ` +
+    `Find this session's pane in herdr pane list${self.session ? ` (its agent_session may be ${self.session.slice(0, 8)}...)` : ''}, then run this again as HERDR_PANE_ID=<pane> cb ...`);
+}
+
+/** #6651: the file that maps a stale env pane to the pane cb iam / cb relay found, for this agent process (by its pid). */
+export const selfFile = (pid: number) => join(tmpdir(), `cb-pane-${pid}.json`);
+const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch (e: any) { return e?.code !== 'EPERM'; } };
+/** Remembers that this agent process and session, whose env says `env`, is in `pane`; later cb commands read it with
+ *  rememberedPane. Written whole (a new file, then renamed over), readable by this user only; files of gone processes are swept. */
+export function rememberPane(self: Self | null, env: string, pane: string) {
+  if (!self?.pid || !self.session) return;
+  try {
+    for (const f of readdirSync(tmpdir())) {
+      const m = /^cb-pane-(\d{1,10})\.json$/.exec(f);
+      if (m && Number(m[1]) !== self.pid && gone(Number(m[1]))) rmSync(join(tmpdir(), f), { force: true });
+    }
+  } catch {}
+  const file = selfFile(self.pid), tmp = `${file}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify({ env, pane, session: self.session }), { flag: 'wx', mode: 0o600 });
+    renameSync(tmp, file);
+  } catch (e) { rmSync(tmp, { force: true }); throw e; }
+}
+/** The pane for this cb command: the one remembered for this agent process and session when its env still says the same stale
+ *  pane, else the env pane. Files only (no herdr call), so every cb command can afford it. On POSIX a file another user owns is
+ *  not read. */
+export function rememberedPane(self: Self | null, env: string): string {
+  if (!env || !self?.pid || !self.session) return env;
+  try {
+    const file = selfFile(self.pid);
+    if (process.getuid && statSync(file).uid !== process.getuid()) return env;
+    const m = JSON.parse(readFileSync(file, 'utf8'));
+    return m?.env === env && m?.session === self.session && typeof m?.pane === 'string' && m.pane ? m.pane : env;
+  } catch { return env; }
+}
+/** #6651: for a relay launcher a SessionStart hook runs (cli/relay.ts with no --pane, hooks/claude-endpoint.mjs): the pane to
+ *  serve, or null when the env pane is plainly another agent's and this one's was not found (nothing is taken then; a hook
+ *  never fails its session). A found pane is remembered for this agent's later cb commands. */
+export function launcherPane(o: { pane: string; kind: string; self: Self | null; run: Run }): string | null {
+  try {
+    const own = ownPane(o);
+    if (own.stale) try { rememberPane(o.self, o.pane, own.pane); } catch {}
+    return own.pane;
+  } catch { return null; }
+}
+
 /** For cb iam and cb relay: the pane to bind. A live env pane as it is; a gone one, the seat's agent found by its name or
- *  folder; none found, refused with what to do. Claude and OpenCode seats keep the env pane, and so does a herdr that
- *  cannot answer (a hiccup never refuses a bind). */
-export function currentPane(o: { machine: string; pane: string; kind: string; cwd: string; run: Run }): { pane: string; moved?: string } {
+ *  folder; none found, refused with what to do. With `self` (#6651) the env pane is first checked against herdr (ownPane):
+ *  stale names a pane that was another agent's. Claude and OpenCode seats keep the env pane otherwise, and so does a herdr
+ *  that cannot answer (a hiccup never refuses a bind). */
+export function currentPane(o: { machine: string; pane: string; kind: string; cwd: string; run: Run; self?: Self | null }): { pane: string; moved?: string; stale?: string } {
+  const own = ownPane({ pane: o.pane, kind: o.kind, self: o.self ?? null, run: o.run });
+  if (own.stale) return own;
   if (!HERDR_NAMED.has(o.kind)) return { pane: o.pane };
   let at = seatPane(o.machine, o.pane);
   const now = paneNow(o.run(null, ['pane', 'get', at], 10_000));
