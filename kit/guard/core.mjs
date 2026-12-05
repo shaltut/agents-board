@@ -7092,7 +7092,7 @@ export function sparePatterns(command, shell) {
   return out + command.slice(at);
 }
 // #6655: in PowerShell the backtick is the escape character, and before an ordinary letter it is just that letter (gh pr mer`ge runs gh pr
-// merge), and at a line end it joins the lines. Where the shell is PowerShell, or is not named on a Windows machine, the gh rules read
+// merge), and at a line end it joins the lines. Where the shell is PowerShell, or is not named on a Windows machine, the gh and az rules read
 // the command once more with those taken out: a backtick inside a gh word is never trusted (a special one, `n or `t, is read as its
 // letter too: gh would fail on what it really spells). null: nothing to read again
 const PS_TICK = /\x60(?:\r?\n|(?=[A-Za-z0-9_-]))/g;
@@ -7205,7 +7205,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const unticked = psUnticked(String(command ?? ''), shell); // #6655: a second reading, which only adds refusals
   const gh = scanCommands(unbrace(command), GH, ghRule, runnerArg) ?? (unticked === null ? null : scanCommands(unbrace(unticked), GH, ghRule, runnerArg));
   if (gh) return gh;
-  return scanCommands(command, AZ, (w, i) => {
+  const azRule = (w, i) => {
     let j = pastOpts(w, i + 1, AZ_OPT_ARG);
     if (w[j] !== 'repos') return null;
     j = pastOpts(w, j + 1, AZ_OPT_ARG);
@@ -7214,7 +7214,9 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     if (w[j] !== 'update' && w[j] !== 'create') return null;
     return w.slice(j + 1).some(MERGES_PR)
       ? `az repos pr ${w[j]} with complete, auto-complete or bypass-policy merges the pull request: ${LEAD_MERGES}` : null;
-  }, runnerArg);
+  };
+  // #6678: az is read again the same way, without PowerShell's backticks
+  return scanCommands(command, AZ, azRule, runnerArg) ?? (unticked === null ? null : scanCommands(unticked, AZ, azRule, runnerArg));
 }
 
 const ASK = `interactive ask-user tools (AskUserQuestion and the like) are disabled here: they stop this session until Ahmed answers, and he is often away.

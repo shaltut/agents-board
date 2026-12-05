@@ -42,3 +42,23 @@ test('#6655: a long run of backticks is judged in time', () => {
   ask(`gh pr view ${row('|a').repeat(20000)}`, 'builder', 'powershell');
   assert.ok(Date.now() - t < 8000, `took ${Date.now() - t} ms`);
 });
+
+// #6678: the same for az: a backtick inside a word of az repos pr spells the completion the merge rule looks for
+const COMPLETES = ['az repos pr up|date --id 5 --status completed', 'az repos pr |update --id 5 --status completed', 'az repos pr update --id 5 --status comp|leted',
+  'az repos pr cre|ate --auto-complete', 'az re|pos pr update --id 5 --bypass-policy true', 'az repos p|r update --id 5 --auto-co|mplete true', 'az repos pr |\nupdate --id 5 --status completed',
+  '$r = az repos pr up|date --id 5 --status completed'].map(row);
+
+test('#6678: an Azure PR completion spelled with a backtick is refused for every non-lead role under PowerShell', () => {
+  const open: string[] = [];
+  for (const role of NON_LEAD) for (const c of COMPLETES) {
+    if (ask(c, role, 'powershell').allow) open.push(`${role}: ${c}`);
+    if (process.platform === 'win32' && ask(c, role).allow) open.push(`${role}/none: ${c}`);
+  }
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
+test('#6678: az reads spelled with PowerShell backticks stay allowed', () => {
+  for (const role of NON_LEAD) for (const c of ['az repos pr show --id 5', 'az repos pr list |\n--status completed', 'az repos pr update --id 5 --title "a|tb"'].map(row)) {
+    assert.equal(ask(c, role, 'powershell').allow, true, `${role}: ${c}: ${ask(c, role, 'powershell').reason}`);
+  }
+});
