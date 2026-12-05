@@ -39,7 +39,9 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
 export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown };
 // requeue (#6368): the job's DB lane could not start its test stack because a host port is taken; the runner hands the job back
 // to the queue (job_requeue) and sets the lane aside. state and summary are what an older board would be told (an error).
-export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; requeue?: { lane: number; port: string | null } };
+// superseded (#6430): the board already ended the job (cb.job_supersede answered 'superseded': a newer job covers its sha) and it was
+// not run; there is nothing to finish
+export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; requeue?: { lane: number; port: string | null }; superseded?: true };
 type Ran = { code: number | null; out: string; timedOut: boolean; startFailed: boolean; stopped: boolean };
 // a job's log fd, its slot's pid record (<home>/state/slot-<n>.pids: the commands running now, pid → program) and the
 // `$ argv` lines written to its log; reset puts the slot clone's .git/config back
@@ -269,7 +271,7 @@ const linkedGit = (gitDir: string) => { try { return dropLinks(gitDir, new Set()
 const isLists = (v: unknown): v is Record<string, string[]> =>
   typeof v === 'object' && v !== null && !Array.isArray(v) && Object.values(v).every((a) => Array.isArray(a) && a.every((x) => typeof x === 'string'));
 
-type Draft = { state: Result['state']; exit_code: number | null; text: string; requeue?: Result['requeue'] } | null; // null: cancelled
+type Draft = { state: Result['state']; exit_code: number | null; text: string; requeue?: Result['requeue']; superseded?: true } | null; // null: cancelled
 const err = (text: string): Draft => ({ state: 'error', exit_code: null, text });
 
 /** #4710: a DB recipe's first step brings its test stack up (claims-integration.mjs up: compose up --wait, then
@@ -332,7 +334,10 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 /** Runs one claimed job. Returns its result, or null when it was cancelled (the board already holds its end). */
 // cacheCloneMs / cacheRetryMs: the limits below, for a test to shorten
 // dockerInfo: the Docker-is-running probe, for a test with no Docker
-type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number; dockerInfo?: string[] };
+// supersede (#6430): asks the board to end a job whose branch moved on: 'superseded' when it did (a newer job covers the sha), else
+// the job runs. Absent (a test, a runner without a board call): the job runs.
+type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number; dockerInfo?: string[];
+  supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'> };
 export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
   const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: new Set() };
@@ -343,7 +348,7 @@ export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
     const note = { text: '' }; // #6388: a PR job's merge and parents, first in whatever the job says
     const d = await steps(j, o, io, log, note);
     // mask can lengthen the text and the board refuses over 1000: cut last
-    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask((note.text + d.text).replaceAll('\0', ''))), ...(d.requeue ? { requeue: d.requeue } : {}) }; // Postgres text refuses NUL
+    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask((note.text + d.text).replaceAll(' ', ''))), ...(d.requeue ? { requeue: d.requeue } : {}), ...(d.superseded ? { superseded: true as const } : {}) }; // Postgres text refuses NUL
   } catch (e: any) {
     if (io.fd >= 0) try { writeSync(io.fd, `runner: ${e?.message ?? e}\n`); } catch {}
     return { state: 'error', exit_code: null, summary: `error: runner fault: see cb job log ${j.id}` };
@@ -508,9 +513,28 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     full = rv.out.trim();
     // refs/remotes/origin/ alone (#6388): the fetch prunes only origin, so a ref an earlier job's code planted under another remote's
     // name in this clone must not count as a branch of origin
-    const br = await git(['for-each-ref', '--count=1', '--contains', full, '--format=%(refname)', 'refs/remotes/origin/'], true);
+    // (#6430: every branch holding it, named without refs/remotes/origin/, as the superseded check below reads them)
+    const br = await git(['for-each-ref', '--contains', full, '--format=%(refname:lstrip=3)', 'refs/remotes/origin/'], true);
     if (stop.aborted) return null;
     if (br.code !== 0 || !br.out.trim()) return err('error: not on a branch of origin');
+    // #6430: the branch that held this sha has moved on: ask the board whether a newer job covers it, and when it does not run this one
+    if (o.supersede) {
+      const held = br.out.split('\n').map((l) => l.trim()).filter((l) => l && l !== 'HEAD');
+      const tipsOut = await git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=3)', 'refs/remotes/origin/'], true);
+      const headRef = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
+      if (stop.aborted) return null;
+      if (tipsOut.code === 0) {
+        const tips = new Map(tipsOut.out.split('\n').map((l) => l.trim().split(' ')).filter((w) => w.length === 2 && w[1] !== 'HEAD').map(([sha, name]) => [name!, sha!] as [string, string]));
+        const base = headRef.code === 0 && headRef.out.trim() ? headRef.out.trim().replace(/^origin\//, '') : ['main', 'master'].find((n) => tips.has(n)) ?? null;
+        const sup = supersededBy(full, held, tips, base);
+        const answer = sup ? await o.supersede(sup.branch, sup.tip) : 'run';
+        if (answer === 'gone') return null; // the board no longer holds this job as running here: start nothing
+        if (sup && answer === 'superseded') {
+          writeSync(io.fd, `runner: superseded: branch ${sup.branch} is now at ${sup.tip.slice(0, 7)} and a newer job covers it; this job at ${full.slice(0, 7)} is not run\n`);
+          return { state: 'error', exit_code: null, text: `superseded: branch ${sup.branch} is now at ${sup.tip}`, superseded: true };
+        }
+      }
+    }
   } else {
     // #6388: GitHub's merge ref of the pull request (refs/pull/<n>/merge: the base tip merged with the head). Kept outside
     // refs/remotes, so the merge commit itself never counts as "on a branch". The trust gate is on its two parents: each must
@@ -709,6 +733,18 @@ export async function handBack(board: Board, runner: string, id: number, r: Resu
     say(`job #${id}: the board did not take it back (job_requeue: ${e?.message ?? e}); ending it as an error`);
   }
   return false;
+}
+
+/** #6430: is the sha one a branch has moved past? `held` is every origin branch holding it, tips every origin branch's head (both
+ *  by branch name, without refs/remotes/origin/), base the default branch (null: unknown). Not superseded when any branch tip is
+ *  the sha (it is current somewhere), or when the default branch holds it (a main commit, or a merged one, is run on purpose: main
+ *  always moves and every feature branch holds the main commits it grew from). Else the first holder by name, with its tip. */
+export function supersededBy(sha: string, held: string[], tips: Map<string, string>, base: string | null): { branch: string; tip: string } | null {
+  for (const t of tips.values()) if (t === sha) return null;
+  if (base !== null && held.includes(base)) return null;
+  const n = [...held].sort()[0];
+  const tip = n === undefined ? undefined : tips.get(n);
+  return n !== undefined && tip !== undefined ? { branch: n, tip } : null;
 }
 
 /** job_finish. A board that cannot be reached, or answers with anything but a refusal (too many connections, a
