@@ -107,12 +107,16 @@ test('cb run --train lists each PR\'s files, queues the train and says so; an ov
   assert.match(list.out, /#\d+ queued demo test at train 12,13 by B1@mac/);
 });
 
-test('cb run --train refuses a bad list, --sha and --pr beside it before asking GitHub; help names the flag', async () => {
-  await setup();
+test('cb run --train refuses a bad list, --sha, --pr and --fresh beside it before asking GitHub; help names the flag', async () => {
+  const { sql } = await setup();
   assert.match(runCb(['run', 'test', '--train', '12'], env).err, /--train takes 2 to 10 pull request numbers/);
   assert.match(runCb(['run', 'test', '--train', '12,x'], env).err, /--train takes 2 to 10 pull request numbers/);
   assert.match(runCb(['run', 'test', '--train', '12,13', '--sha', 'abcdef1'], env).err, /leave --sha out/);
   assert.match(runCb(['run', 'test', '--train', '12,13', '--pr', '12'], env).err, /--train and --pr do not go together/);
+  // --fresh judges a merge ref GitHub made; a train makes its own merge: refused by cb, and by the board for any other caller
+  assert.match(runCb(['run', 'test', '--train', '12,13', '--fresh'], env).err, /--fresh goes with --pr/);
+  await assert.rejects(sql`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, null, fresh => true, train => '[12,13]'::jsonb, train_files => '{"12":["a"],"13":["b"]}'::jsonb)`, /--fresh goes with --pr/);
   const h = JSON.stringify(help('run'));
   assert.ok(h.includes('--train'));
+  assert.ok(h.includes('trains merge onto main (else master)'));
 });
