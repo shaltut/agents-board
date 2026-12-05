@@ -1218,13 +1218,15 @@ function runnerArg(raw, w, name, piped) {
   let s = { shellC: false, cmd: false, herdr: false, rest: false, string: false, watch: false };
   let lead = true, launched = false; // where a command may stand, as isCommandWord reads it, in one pass
   const prints = []; // prints[k]: word k is an argument of a command that only prints its words (#6375)
-  let printer = false;
+  let printer = false, head = null;
+  const heads = []; // heads[k]: the command word k is an argument of, where the guard knows it (no launcher before it)
   for (const [k, n] of name.entries()) {
     seen.push(s);
     const placed = lead || launched;
-    if (lead && !SHELL_KEYWORD.has(n) && !ASSIGNMENT.test(raw[k]) && raw[k] !== '!') printer = PRINTERS.has(n) && !launched;
-    else if (launched) printer = false;
+    if (lead && !SHELL_KEYWORD.has(n) && !ASSIGNMENT.test(raw[k]) && raw[k] !== '!') { printer = PRINTERS.has(n) && !launched; head = launched ? null : n; }
+    else if (launched) { printer = false; head = null; }
     prints.push(printer && !lead);
+    heads.push(lead ? null : head);
     const bare = raw[k].includes('\\') ? cmdName(w[k]) : n; // bash drops the backslash of w\atch (a Windows path keeps n)
     const runner = STRING_RUNNERS.has(n) || STRING_RUNNERS.has(bare), watch = n === 'watch' || bare === 'watch';
     s = { shellC: s.shellC || SHELL_C.has(n), cmd: s.cmd || n === 'cmd', herdr: s.herdr || n === 'herdr', rest: s.rest || RUNS_REST.has(n),
@@ -1249,9 +1251,50 @@ function runnerArg(raw, w, name, piped) {
     // substitutions alone, so 'expands' tells scanCommands the text before the first is no command ("$r: $(gh ...)" holds no
     // program $r:). Never for a code string (python3 -c, node -e), a program the guard does not know, or a backtick, which the
     // reading here cannot pair: those are read whole, as before
-    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return runsAll || (prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true);
+    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i]) && !runsAll) {
+      if (expandsIn(raw[i], true) || expandsIn(raw[i], false)) return prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true;
+      // only inside '...', which the shell keeps as written: a printer prints it, and code that can start no process keeps it as
+      // text (python3 -c 'x="```"'). Any other program may hand it to a shell (os.system("git $(echo push) ...")): read whole
+      return !(prints[i] || codeRunsNothing(heads[i], flag, w[i]));
+    }
     return runsAll;
   };
+}
+// #6375: whether a $( or a backtick (" $ " by now) in a raw word stands where a shell expands it: not inside '...', which
+// bash and PowerShell both keep as written (python3 -c 'x="```"+y'). Read once with \ as bash's escape and once without
+// (PowerShell's): either reading that finds one says so. One pass each
+function expandsIn(word, escapes) {
+  let quote = '';
+  for (let k = 0; k < word.length; k++) {
+    const c = word[k];
+    if (quote === "'") { if (c === "'") quote = ''; continue; }
+    if (escapes && c === '\\') { k++; continue; }
+    if (c === '"') quote = quote ? '' : '"';
+    else if (c === "'" && !quote) quote = "'";
+    else if ((c === '$' && word[k + 1] === '(') || (c === ' ' && word[k + 1] === '$' && word[k + 2] === ' ')) return true;
+  }
+  return false;
+}
+// #6375: a backtick pair with only blanks inside (`` in "```text") runs nothing and leaves no text, so it is dropped before
+// backticks are read as substitutions. Pairs are taken as bash takes them: outside '...', from an opening backtick to the next one
+// not after a \. One pass
+function dropEmptyTicks(text) {
+  if (!text.includes('``') && !/`\s+`/.test(text)) return text;
+  let out = '', from = 0, quote = '';
+  for (let k = 0; k < text.length; k++) {
+    const c = text[k];
+    if (quote === "'") { if (c === "'") quote = ''; continue; }
+    if (c === '\\') { k++; continue; }
+    if (c === '"') { quote = quote ? '' : '"'; continue; }
+    if (c === "'" && !quote) { quote = "'"; continue; }
+    if (c !== '`') continue;
+    let end = k + 1;
+    while (end < text.length && (text[end] !== '`' || text[end - 1] === '\\')) end++;
+    if (end >= text.length) break;
+    if (!/\S/.test(text.slice(k + 1, end))) { out += text.slice(from, k); from = end + 1; }
+    k = end;
+  }
+  return out + text.slice(from);
 }
 
 // A segment with more than this many words naming the scanned command (git, gh, az) is blocked, not read: each one's
@@ -1289,7 +1332,7 @@ const byName = (names) => (_w, name, i) => names.has(name[i]);
 // what it prints runs: its quoted words are read as code, as they are where a message command stands bare before the pipe
 const COULD_RUN_STDIN = /sh|ksh|zsh|pwsh|powershell|cmd|iex|invoke-expression|script|source|(?:^|[\s;&|(){}])\.(?=\s|$)/i;
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
-  const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
+  const text = dropEmptyTicks(dotTargets(stripMessages(String(cmd ?? ''), nested))).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
   const matches = [...text.matchAll(SEGMENT)];
   const segs = matches.map((m) => {
     const raw = m[0].match(WORD) ?? [];
@@ -1537,8 +1580,11 @@ export function protectedPush(cmd, list) {
       branch = named && `${ALIAS_MARK}${w[j]}${ALIAS_MARK}${named}`;
     } else branch = aliasPush(w, i, j, hit); // an alias set for the call
     return branch ? `${FILLED_MARK}${w[i]}${FILLED_MARK}${branch}` : null;
-  }, EVERY_QUOTED, gitOrFilled) ?? hiddenPushes(text, hit, list); // #4661 S1: git $S / an alias naming the branch; B1: a setting's command
+  }, EVERY_QUOTED, gitOrFilled) ?? hiddenPushes(runsBody(text), hit, list); // #4661 S1: git $S / an alias naming the branch; B1: a setting's command
 }
+// #6375: the command without the body of its quoted script heredoc when that script can start no process (scriptRunsNothing),
+// else the command: a git word in such a body (markdown's `git lg` ... main) is text no shell or git ever runs
+const runsBody = (command) => { const split = scriptBody(command, false, true); return split && scriptRunsNothing(split) ? split.outside : command; };
 
 // The block reason for a protectedPush hit.
 function pushReason(branch) {
@@ -4962,6 +5008,10 @@ function pyRunsNothing(code) {
   return true;
 }
 const scriptRunsNothing = (split) => PY_HEADER.test(split.header) && pyRunsNothing(split.body);
+// #6375: a code string python is given (python3 -c '...') that can start no process, by the same rules as a script heredoc's
+// body. Any other program, flag or language (node -e too, review N2): false
+const PY_NAME = /^(?:python[\d.]*|py|pypy3?)$/;
+const codeRunsNothing = (head, flag, code) => PY_NAME.test(head ?? '') && /^-[A-Za-z]*c$/.test(flag) && pyRunsNothing(code);
 const freshEnvOutsideScript = (raw, hosts, role, deployHost) => {
   const split = scriptBody(raw, false, true);
   return freshEnv(split && scriptRunsNothing(split) ? split.outside : raw, hosts, role, deployHost);
@@ -7189,10 +7239,9 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     return why && filled >= 0 ? why + filledNote(w[i]) : why;
   }, runnerArg, gitOrFilled);
   // #6375: the body of a quoted heredoc that a script interpreter reads (python3 - <<'E', as #4949 places it) is that language's
-  // text, which no shell fills in, so `${a} ${b}` there is no program and argument, when the script can start no process (one
-  // that can, os.system("$G $H"), hands such words to a shell). Every other git rule still reads the body
-  const split = scriptBody(String(command ?? ''), false, true);
-  const git = split && scriptRunsNothing(split) ? gitScan(command, false) ?? gitScan(split.outside, true) : gitScan(command, true);
+  // text, which no shell fills in and no git runs when the script can start no process: `${a} ${b}` there is no program and
+  // argument, `git PREPR` no alias. A script that can (os.system("$G $H")) hands such words to a shell: its body is read
+  const git = gitScan(runsBody(String(command ?? '')), true);
   if (git) return git;
   // #5251: the same programs run by their own name or path (git-remote-https, /usr/lib/git-core/git-receive-pack, git-http-push.exe),
   // where a command starts

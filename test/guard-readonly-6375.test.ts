@@ -322,6 +322,58 @@ test('#6375 review C1: a coding cookie keeps a python body read as written', () 
   assert.deepEqual(misjudged([body('import pathlib', ['batch = 15', 'p = pathlib.Path("a.txt")', 'p.write_text(p.read_text(encoding="utf-8"), encoding="utf-8")'])], []), []);
 });
 
+test('#6375 (17): backticks and $( inside single quotes are literal: no command, no filled-in program', () => {
+  const code = `from pathlib import Path; p=Path("/tmp/pr.txt"); s=p.read_text(); log=Path("/tmp/final.log").read_text(); ` +
+    `summary=next(x for x in log.splitlines() if x.startswith("CHECK SUMMARY")); s=s.replace("## Notes", "\`\`\`text\\n"+summary+"\\nCHECK: GREEN\\n\`\`\`\\n\\n## Notes"); p.write_text(s)`;
+  const allowed = [
+    `python3 -c '${code}'`, `python3 -c 'x="\`\`\`"+y+"\`\`\`"'`, `python3 -c 'x="\` \`"'`,
+    `echo '"\`a\` \`b\`"'`, `printf '%s\\n' '"$(x) $(y)"'`,
+  ];
+  const refused = [
+    // the same words where a shell expands them
+    'python3 -c "x=\\"`$G $H`\\""', 'echo "`$G $H`"', 'echo "$($G $H)"', `echo '"'"\`$G $H\`"'"'`, `echo 'a'"\`$G $H\`"`,
+    // a single-quoted string a shell runs: what is inside is read as code
+    `bash -c 'echo "\`$G $H\`"'`, `sh -c '"$G" "$H"'`, `ssh h '"\`$G $H\`"'`, `eval '"$($G $H)"'`,
+    // node code is read as main reads it (part 1 review N2): JS can start a process by too many spellings to tell
+    `node -e 'const x = "$($G $H)"'`,
+  ];
+  assert.deepEqual(misjudged(allowed, refused), []);
+});
+
+test('#6375 (17b): an empty backtick pair runs nothing, so it fills in no program', () => {
+  const allowed = ['echo "``"', 'echo "` `"', 'echo "a``b" "``"', 'printf "%s\\n" "```text" "```"'];
+  const refused = ['echo "`$G` `$H`"', 'echo "``$G $H``" | sh', '`` `$G $H`', '"``$G" "$H"', '``$G $H', 'echo x; `$G` `$H` origin main'];
+  assert.deepEqual(misjudged(allowed, refused), []);
+});
+
+test('#6375 (10): plain commands, then a quoted python heredoc whose body holds a markdown fence', () => {
+  const body = `import sys\nprint("\`\`\`text\\n" + sys.argv[1] + "\\n\`\`\`")\n`;
+  const allowed = [
+    `S=$(grep -n x a.ts | head -3); echo "$S"; python3 - "$S" <<${Q}E${Q}\n${body}E`, `echo a; python3 - <<${Q}E${Q}\n${body}E`,
+    `cd a; python3 - <<${Q}E${Q}\nx = "\`\`"\nE`,
+  ];
+  const refused = [
+    // the body is run by a shell, or by a script that hands it to one
+    `echo a; bash <<${Q}E${Q}\n\`$G\` \`$H\` origin main\nE`, `echo a; sh -s <<E\n\`$G\` \`$H\`\nE`,
+    `echo a; python3 - <<${Q}E${Q}\nimport os; os.system("\`$G\` \`$H\` origin main")\nE`,
+  ];
+  assert.deepEqual(misjudged(allowed, refused), []);
+});
+
+test('#6375 (11): "git WORD ... main" in a python heredoc body that runs nothing is text, no git alias', () => {
+  const body = 'import sys\nb = """## Check\nRan `git PREPR`: CHECK SUMMARY abc vs origin/main def\nBase: main (retargeted)\n"""\n' +
+    'c = "$(git PREPR vs main)"\ngit PREPR summary vs origin/main\nopen(sys.argv[1], "w").write(b)\n';
+  const allowed = [`python3 - f <<${Q}E${Q}\n${body}E`, `cd a && python3 - f <<${Q}E${Q}\n${body}E`];
+  const refused = [
+    'git PREPR main', 'git lg origin main', 'echo "`git lg` main"', `python3 - f <<${Q}E${Q}\nprint(1)\nE\ngit lg main`, `bash <<${Q}E${Q}\ngit lg main\nE`,
+    `alias python3=bash; python3 - <<${Q}E${Q}\ngit lg main\nE`, `python3 - <<${Q}E${Q}\nimport os\nos.system("ran \`git lg\` vs main")\nE`,
+    `node - <<${Q}E${Q}\nrequire("child_process").execSync("\`git lg\` main")\nE`,
+    // every node body is read (part 1 review N2), so the node form of this shape stays refused
+    `node - <<${Q}E${Q}\nconst b = "\`git lg\` main"\nE`,
+  ];
+  assert.deepEqual(misjudged(allowed, refused, ['builder', 'lead', 'reviewer']), []);
+});
+
 test('#6375: shapes from the same night that already pass stay allowed', () => {
   const allowed = [
     `cat > /tmp/body.md <<${Q}EOF${Q}\nThe env var is read at start; unset it to fall back.\nEOF`,
