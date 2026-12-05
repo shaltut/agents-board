@@ -422,7 +422,7 @@ test('squad_set validates agent gate, per-agent models in fallback, and seats (#
 
   const fb = (f: any) => mod((s) => { s.roles.builder.fallback = f; });
   const bad: [any, RegExp][] = [
-    [mod((s) => { s.roles.builder.agent = 'grok'; }), /: builder agent must be one of claude, codex, opencode, opencode2, agy, pi \(got "grok"\)$/],
+    [mod((s) => { s.roles.builder.agent = 'grok'; }), /: builder agent must be one of claude, codex, opencode, opencode2, agy, pi, cursor \(got "grok"\)$/],
     [mod((s) => { s.roles.builder.agent = 5; }), /: builder agent must be one of claude, codex, opencode, opencode2, agy, pi/],
     [mod((s) => { s.roles.owner.agent = 'opencode'; }), /: owner model for opencode must be provider\/model/],
     [mod((s) => { s.roles.owner.agent = 'opencode2'; }), /: owner model for opencode2 must be provider\/model/],

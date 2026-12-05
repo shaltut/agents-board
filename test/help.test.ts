@@ -171,7 +171,7 @@ test('cb help iam documents --agent; cb help squad documents agent, seats and fa
   assert.match(iam.out, /\$CB_AGENT/);
   const squad = cb(['help', 'squad']).out;
   for (const k of ['"agent"', '"fallback"', '"seats"', 'CB_ROLE', 'CB_AGENT']) assert.ok(squad.includes(k), k);
-  assert.match(squad, /"agent" \(claude, the default; pi starts with MCP off per run; codex, opencode, opencode2 or agy start only where CB_MCP_GATE_OK names them\)/);
+  assert.match(squad, /"agent" \(claude, the default; pi starts with MCP off per run; codex, opencode, opencode2, agy or cursor start only where CB_MCP_GATE_OK names them\)/);
   assert.match(squad, /--dry-run only prints the plan, with a would fail line under a seat this machine could not start/);
 });
 
@@ -394,7 +394,7 @@ test('cb help and cb help json say which results exit 1 or 3 on stdout', () => {
 
 test('cb help relay covers every agent, how its relay starts, and the held routine notices', () => {
   const page = help('relay')!;
-  for (const w of ['Claude Code', 'codex', 'opencode', 'agy', 'pi', '--agent', 'prestart', 'CB_MCP_GATE_OK', '10 minutes'])
+  for (const w of ['Claude Code', 'codex', 'opencode', 'agy', 'pi', 'cursor', 'grok', '--agent', 'prestart', 'CB_MCP_GATE_OK', '10 minutes'])
     assert.ok(page.includes(w), w);
 });
 
@@ -438,7 +438,7 @@ test('#660: OpenCode 2 is named in agent choices, model reporting and its MCP/ef
   }
   assert.match(cb(['help', 'models']).out, /opencode2 models/);
   assert.match(cb(['help', 'squad']).out, /opencode and opencode2 take none/);
-  assert.match(cb(['help', 'relay']).out, /codex, opencode, opencode2 and agy also need CB_MCP_GATE_OK/);
+  assert.match(cb(['help', 'relay']).out, /codex, opencode, opencode2, agy and cursor also need CB_MCP_GATE_OK/);
 });
 
 test('#660: memory help documents both project forms and tag relevance without changing scope precedence', () => {
@@ -537,9 +537,9 @@ test('#660 batch 2: memory help explains terse retirement notices and the on-dem
   assert.match(page, /replacement id when one exists/);
 });
 
-test('#660: the relay introduction names all six installed agent adapters', () => {
+test('#660: the relay introduction names all seven installed agent adapters', () => {
   const intro = cb(['help', 'relay']).out.split('It listens to the board')[0];
-  for (const agent of ['Claude Code', 'codex', 'opencode', 'opencode2', 'agy', 'pi'])
+  for (const agent of ['Claude Code', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor'])
     assert.match(intro, new RegExp(`\\b${agent}\\b`), `relay introduction omits ${agent}`);
 });
 
