@@ -301,13 +301,20 @@ const pause = (ms: number, stop: AbortSignal) => new Promise<void>((ok) => {
 export const STACK_UNHEALTHY = /container \S+ is unhealthy/;
 export const STACK_RETRIED = 'The test stack was slow to start and was retried once.';
 
+/** Whether a lane env value publishes the host port taken. A value is the port (25451), host:container (25451:5432), addr:host
+ *  (127.0.0.1:25451) or addr:host:container (127.0.0.1:25451:5432), each with an optional /proto: only the host segment counts, so a
+ *  container port of 5432 does not make a lane the owner of a taken host 5432. */
+export function laneOwns(value: string | undefined, port: string): boolean {
+  const parts = (value ?? '').replace(/\/\w+$/, '').split(':');
+  const host = parts.length === 3 ? parts[1] : parts.length === 2 ? (/^\d+$/.test(parts[0]!) ? parts[0] : parts[1]) : parts[0];
+  return host === port;
+}
+
 /** #6368: a stack-up that failed because docker could not bind a host port another process holds (the port a lane's stack
  *  publishes, e.g. 5544<lane>): the lane, not the job, is at fault, and no retry in the same lane mends it. Reads docker's own
- *  words (Linux "Bind for 0.0.0.0:P failed: port is already allocated", Windows "listen tcp 0.0.0.0:P: bind: Only one usage of
- *  each socket address"); a bare "address already in use" is not one (a test prints it too). The port when the text names it. */
-/** Whether a lane env value is the host port taken: the bare number, or a host:port address. */
-export const laneOwns = (value: string | undefined, port: string) => value === port || (value?.endsWith(`:${port}`) ?? false);
-
+ *  words (Linux "Bind for 0.0.0.0:P failed: port is already allocated", Docker 28+ on Linux "failed to bind host port 0.0.0.0:P/tcp:
+ *  address already in use", Windows "listen tcp 0.0.0.0:P: bind: Only one usage of each socket address" or "An attempt was made to
+ *  access a socket in a way forbidden"); a bare "address already in use" is not one (a test prints it too). The port when the text names it. */
 export function takenPort(out: string): { port: string | null } | null {
   const named = /Bind for \S*?:(\d+) failed: port is already allocated/.exec(out)
     ?? /listen tcp[46]? \S*?:(\d+): bind: (?:address already in use|Only one usage of each socket address|An attempt was made to access a socket in a way forbidden)/i.exec(out)
@@ -348,7 +355,7 @@ export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
     const note = { text: '' }; // #6388: a PR job's merge and parents, first in whatever the job says
     const d = await steps(j, o, io, log, note);
     // mask can lengthen the text and the board refuses over 1000: cut last
-    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask((note.text + d.text).replaceAll(' ', ''))), ...(d.requeue ? { requeue: d.requeue } : {}), ...(d.superseded ? { superseded: true as const } : {}) }; // Postgres text refuses NUL
+    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask((note.text + d.text).replaceAll('\0', ''))), ...(d.requeue ? { requeue: d.requeue } : {}), ...(d.superseded ? { superseded: true as const } : {}) }; // Postgres text refuses NUL
   } catch (e: any) {
     if (io.fd >= 0) try { writeSync(io.fd, `runner: ${e?.message ?? e}\n`); } catch {}
     return { state: 'error', exit_code: null, summary: `error: runner fault: see cb job log ${j.id}` };

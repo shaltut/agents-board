@@ -2,7 +2,7 @@
 // taken down and run once more. A fake clock and fake steps: no board, no docker.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { STACK_UNHEALTHY, stackGate, stackUp, takenPort } from '../cli/runner-job.ts';
+import { laneOwns, STACK_UNHEALTHY, stackGate, stackUp, takenPort } from '../cli/runner-job.ts';
 import { allAsideNote, freeLane, LaneBench } from '../cli/recipes.ts';
 import { boardStackGap, STACK_GAP_S } from '../cli/runner-board.ts';
 
@@ -148,4 +148,10 @@ test('allAsideNote: says why DB jobs wait only when every lane is set aside', ()
   assert.equal(allAsideNote([1, 2], 2, 10), 'every DB lane is set aside because a host port is taken (lanes 1, 2): DB jobs wait, a lane is offered again within about 10 min');
   assert.match(allAsideNote([1], 1, 10)!, /\(lane 1\)/);
   assert.equal(allAsideNote([], 0, 10), null);
+});
+
+test('laneOwns: only the host segment of a lane value is its port, not the container port', () => {
+  for (const v of ['25451', '25451/tcp', '127.0.0.1:25451', '25451:5432', '127.0.0.1:25451:5432', '0.0.0.0:25451:5432/tcp']) assert.equal(laneOwns(v, '25451'), true, v);
+  for (const v of ['127.0.0.1:25451:5432', '25451:5432', '127.0.0.1:25451:5432/tcp']) assert.equal(laneOwns(v, '5432'), false, v);
+  for (const v of [undefined, '', 'it-2', '2545', '125451']) assert.equal(laneOwns(v, '25451'), false, String(v));
 });
