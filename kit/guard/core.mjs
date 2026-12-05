@@ -6429,7 +6429,7 @@ function squadTrustRun(command) {
 // text is no merge). One pass over the words after each cb.
 const MERGE_GREEN = `cb merge-green --go merges pull requests (cb runs gh pr merge itself): ${LEAD_MERGES}. Without --go it is a dry run that shows what it would merge`;
 function mergeGreenRun(command) {
-  return scanCommands(String(command ?? '').replace(/`(?=\w)/g, ''), CB_NAMES, (w, i) => {
+  return scanCommands(String(command ?? '').replace(/\x60(?=\w)/g, ''), CB_NAMES, (w, i) => {
     let sub = false, go = false, filled = false;
     for (let j = i + 1; j < w.length; j++) {
       const x = w[j].toLowerCase();
