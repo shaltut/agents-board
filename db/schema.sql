@@ -1919,7 +1919,7 @@ declare p text := cb.read_project(project);  -- unknown project raises; null kee
         mo text := nullif(trim(model), '');
         rp text := nullif(trim(repo), '');
         ag text := nullif(trim(agent), '');  -- the CLI the session runs (#4002); null: claude, or what it said before
-        pp text; held record; eff text; rb boolean;
+        pp text; held record; eff text; rb boolean; kr text; ka text;
 begin
   -- #6247: an agent name is no model: stored as none (a refusal could leave a hand-started seat unbound at its next launch)
   if cb._agent_word(mo) then mo := null; end if;
@@ -1948,22 +1948,30 @@ begin
                  and coalesce(p, held.project, held.prev_project) is not distinct from held.prev_project
                  and (held.prev_project is null or exists (select 1 from cb.projects x where x.slug = held.prev_project)), false);
   eff := coalesce(p, held.project, case when rb then held.prev_project end);
+  -- #6777: a name binding a pane keeps the role and area of its own latest other row in that project, seen in the last 6
+  -- hours: a seat whose shell held a stale HERDR_PANE_ID was bound there, then bound its real pane with no --role, and cb run
+  -- (the latest row) refused it. Never another name's role, nor another project's; a role or area given wins
+  select s.role, s.area into kr, ka from cb.sessions s
+   where s.actor = trim(actor) and s.project = eff and not (s.machine = lower(trim(machine)) and s.pane = trim(pane))
+     and s.last_seen > now() - interval '6 hours'
+   order by s.last_seen desc limit 1;
   if not cb._live(eff) and (held.project is distinct from eff or held.actor is distinct from trim(actor)) then
     raise exception '%: no new seat binds to it until Ahmed enables it', cb._state_words(eff);
   end if;
   -- a new session starts from now: it never gets broadcasts or messages sent before it existed
   insert into cb.sessions (machine, pane, actor, project, broadcast_seen, role, area, model, repo, agent)
-  values (lower(trim(machine)), trim(pane), trim(actor), p, coalesce((select max(e.id) from cb.events e), 0), role, ar, mo, rp, coalesce(ag, 'claude'))
+  values (lower(trim(machine)), trim(pane), trim(actor), p, coalesce((select max(e.id) from cb.events e), 0), coalesce(role, kr), coalesce(ar, ka), mo, rp, coalesce(ag, 'claude'))
   on conflict on constraint sessions_pkey do update
     set actor = excluded.actor, started_at = now(), last_seen = now(),
         -- #6729: the binding a reset cleared, restored (rb): its project, role and area, as the same name re-binding keeps them
         project = coalesce(excluded.project, cb.sessions.project, case when rb then cb.sessions.prev_project end),
         -- the same name re-binding keeps what it said before; a pane taken over by another actor starts clean
-        role = case when excluded.actor = cb.sessions.actor then coalesce(excluded.role, cb.sessions.role)
-                    when rb then coalesce(excluded.role, cb.sessions.prev_role)
+        -- (excluded.role and excluded.area already carry #6777's kept role and area, so they come after this row's own)
+        role = case when excluded.actor = cb.sessions.actor then coalesce(role, cb.sessions.role, kr)
+                    when rb then coalesce(role, cb.sessions.prev_role, kr)
                     else excluded.role end,
-        area = case when excluded.actor = cb.sessions.actor then coalesce(excluded.area, cb.sessions.area)
-                    when rb then coalesce(excluded.area, cb.sessions.prev_area)
+        area = case when excluded.actor = cb.sessions.actor then coalesce(ar, cb.sessions.area, ka)
+                    when rb then coalesce(ar, cb.sessions.prev_area, ka)
                     else excluded.area end,
         prev_actor = null, prev_project = null, prev_role = null, prev_area = null, prev_at = null,
         model = case when excluded.actor = cb.sessions.actor
@@ -7030,6 +7038,7 @@ $$;
 -- it move the project's queued jobs, cb.job_move), though the squad lists no architect role. No other role is widened.
 create function cb._need_seat(a text, p text) returns void language plpgsql stable as $$
 #variable_conflict use_variable
+declare l cb.sessions;
 begin
   if not exists (
        select 1 from (select coalesce(s.role, case when a = 'orch' or a like 'orch@%' then 'lead' end) as role
@@ -7037,7 +7046,11 @@ begin
                        order by s.last_seen desc limit 1) s
          join cb.projects pr on pr.slug = p and pr.squad is not null
         where s.role in ('lead', 'architect') or (pr.squad -> 'roles') ? s.role) then
-    raise exception '% is not a squad seat of % (no bound session in the last day as its lead, an architect, or a role its squad lists): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', a, p;
+    -- #6777: which row was read, and how a seat binds again (a seat bound under a stale pane has a newer row with no role)
+    select * into l from cb.sessions s where s.actor = a and s.project = p and s.last_seen > now() - interval '1 day'
+     order by s.last_seen desc limit 1;
+    raise exception '% is not a squad seat of % (no bound session in the last day as its lead, an architect, or a role its squad lists%): if you are one, bind again from your own pane: cb iam % % (with --role <role> if it then shows none). Anyone else: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)',
+      a, p, case when l.pane is not null then format('; its latest session there, pane %s@%s, has %s', l.pane, l.machine, coalesce('role ' || l.role, 'no role')) else '' end, a, p;
   end if;
 end $$;
 create function cb._need_runner(p text, repo text, recipe text, params jsonb default '{}', pin text default null, pr int default null, fresh boolean default false, train boolean default false) returns void language plpgsql stable as $$
