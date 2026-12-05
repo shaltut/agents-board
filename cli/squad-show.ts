@@ -25,7 +25,8 @@ export function quotaWords(until: string | null | undefined, now = Date.now()): 
   return t > now ? `quota until ~${day}${iso.slice(11, 16)}Z` : `quota stop, its reset was due ~${day}${iso.slice(11, 16)}Z`;
 }
 
-export function squadShow(sq: any): string {
+// backup: cb.squad_backup_on, so a fallback counts as a way out in the warning (cli/squad-mix.ts)
+export function squadShow(sq: any, backup = false): string {
   // with repos, builder and reviewer counts are per repo ({"api": 2}) and areas are {name, repo}
   const count = (c: any) => (typeof c === 'object' ? Object.entries(c).map(([k, n]) => `${k} ${n}`).join(', ') : c);
   const lines = ROLES.filter((r) => sq.roles[r]).flatMap((r) => {
@@ -41,5 +42,5 @@ export function squadShow(sq: any): string {
     .map(([k, v]: any) => v.home ? `${k} (home)` : k).join(', ')}`] : [];
   const prot = sq.protected?.length ? [`protected: ${sq.protected.join(', ')}`] : []; // #3779: not only with --json
   // #6701: a role whose seats all spend one quota pool, with a suggested mix
-  return [...lines, ...repos, `areas: ${sq.areas.length ? sq.areas.map((a: any) => a.name ?? a).join(', ') : 'none'}`, ...prot, ...mixWarnings(sq)].join('\n');
+  return [...lines, ...repos, `areas: ${sq.areas.length ? sq.areas.map((a: any) => a.name ?? a).join(', ') : 'none'}`, ...prot, ...mixWarnings(sq, backup)].join('\n');
 }

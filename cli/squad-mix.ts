@@ -1,6 +1,6 @@
-// #6701: seats of a role that run on one quota pool, with no fallback off it, stop together when that quota runs out
-// (5 Dec: all 12 iHop reviewers on agy stopped at once). cb squad show, set and up print a warning with how many and a
-// suggested mix; nothing refuses.
+// #6701: seats of a role that run on one quota pool, with no fallback off it in use, stop together when that quota runs
+// out (5 Dec: all 12 agy reviewers of one project stopped at once). cb squad show, set and up print a warning with how
+// many and a suggested mix; nothing refuses.
 // Pure, so it is tested without a board.
 import { seatSpec, wantList, type Squad } from './squad-up.ts';
 
@@ -16,9 +16,12 @@ export function quotaPool(p: Pick): string {
   const model = String(p.model ?? ''), slash = model.indexOf('/'); // a role with no model yet: its agent alone
   return PROVIDER_AGENTS.has(p.agent) && slash > 0 ? `provider ${model.slice(0, slash)}` : p.agent;
 }
+
 /** One line per pool and role where two or more of the role's seats spend that pool and none of them has a fallback off
- *  it, reviewer first, then the bigger group; [] when no two seats of a role would stop on one quota. */
-export function mixWarnings(squad: Squad): string[] {
+ *  it in use, reviewer first, then the bigger group; [] when no two seats of a role would stop on one quota. backup: the
+ *  project's automatic backup is on in a supervised squad (cb.squad_backup_on), the only time the supervisor moves a
+ *  quota-stopped seat to its fallback (cli/supervise.ts); otherwise a fallback is no way out. */
+export function mixWarnings(squad: Squad, backup = false): string[] {
   let seats: { w: ReturnType<typeof wantList>[number]; spec: ReturnType<typeof seatSpec> }[];
   // a squad this cannot read (no machines, a role without its fields: never one cb.squad_set saved) gets no warning,
   // rather than failing the show, set or up it is printed by
@@ -26,16 +29,26 @@ export function mixWarnings(squad: Squad): string[] {
   const out: string[] = [];
   for (const role of ORDER) {
     const mine = seats.filter((s) => s.w.role === role);
-    // a seat with a fallback on another pool has a way out: the supervisor moves it there when the quota stops it (#4787,
-    // PR 458). The others are stuck together, by pool: one seat's way out does not save the rest.
-    const stuck = new Map<string, number>();
+    // a seat with a fallback on another pool, with backup on, has a way out. The others are stuck together, by pool:
+    // one seat's way out does not save the rest. unused: stuck seats whose fallback off the pool waits on backup
+    const stuck = new Map<string, { n: number; unused: number }>();
     for (const s of mine) {
-      const pool = quotaPool(s.spec);
-      if (!s.spec.fallback?.some((f) => quotaPool(f) !== pool)) stuck.set(pool, (stuck.get(pool) ?? 0) + 1);
+      const pool = quotaPool(s.spec), off = !!s.spec.fallback?.some((f) => quotaPool(f) !== pool);
+      if (off && backup) continue;
+      const g = stuck.get(pool) ?? { n: 0, unused: 0 };
+      g.n++; if (off) g.unused++;
+      stuck.set(pool, g);
     }
     const many = role === 'qa' ? 'QA seats' : `${role}s`;
-    for (const [pool, n] of [...stuck.entries()].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1]))
-      out.push(`⚠ ${role}: ${n} of ${mine.length} seats run on ${pool} with no fallback off it, so one ${pool} quota stops ${n} ${many} at once. Mix: put about half of them on another agent or provider (a seat override: roles.${role}.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.`);
+    for (const [pool, g] of [...stuck.entries()].filter(([, g]) => g.n >= 2).sort((a, b) => b[1].n - a[1].n)) {
+      const why = g.unused ? ' in use' : '', note = g.unused
+        ? ' Their fallback is used only with automatic backup on in a supervised squad (Project settings), and it is off here.' : '';
+      out.push(`⚠ ${role}: ${g.n} of ${mine.length} seats run on ${pool} with no fallback off it${why}, so one ${pool} quota stops ${g.n} ${many} at once.${note} Mix: put about half of them on another agent or provider (a seat override: roles.${role}.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.`);
+    }
   }
   return out;
 }
+
+/** How squad show, set and up read cb.squad_backup_on: only a true counts; a board without the function yet, or any
+ *  other answer, is off, so fallbacks are not counted (the warning shows more, never less). */
+export const backupOn = (asked: Promise<unknown>): Promise<boolean> => asked.then((v) => v === true, () => false);
