@@ -500,6 +500,11 @@ test('prRef: an Azure DevOps link is never looked up on GitHub, even with GITHUB
     assert.deepEqual(prRef('https://github.com/acme/app/pull/9', 'zed'), { repo: 'acme/app', n: '9' });
     assert.deepEqual(prRef('#15', 'zed'), { repo: 'o/r', n: '15' });
     assert.deepEqual(prRef('15/', 'zed'), { repo: 'o/r', n: '15' });
+    // #6714: the spellings cb._pr_ref reads, so the board and the CLI name the same PR
+    for (const s of ['https://github.com/acme/app/pull/9/files', 'acme/app#9', 'https://github.com/acme/app/pull/9#issuecomment-1',
+      'https://github.com/acme/app/pull/9?w=1', ' https://github.com/acme/app/pull/9', 'https://github.com/acme/app/pulls/9',
+      'https://github.com/ACME/App/pull/9', 'HTTPS://GITHUB.COM/acme/app/pull/9/'])
+      assert.deepEqual(prRef(s, 'zed'), { repo: 'acme/app', n: '9' }, s);
     // #3778: Azure DevOps links as a browser shows them: a trailing slash, a %20 project name, a tab's query
     for (const link of ['https://dev.azure.com/o/p/_git/r/pullrequest/7/', 'https://dev.azure.com/o/my%20project/_git/r/pullrequest/7',
       'https://dev.azure.com/o/p/_git/r/pullrequest/7?_a=files']) assert.equal(prRef(link, 'zed'), null, link);
