@@ -24,6 +24,7 @@ import { realRun, squadUp } from './squad-up.ts';
 import { currentPane, recordMove, seatPane } from './pane-follow.ts';
 import { squadTrust } from './squad-trust.ts';
 import { modelDrift, squadShow } from './squad-show.ts';
+import { supervisorDownWords } from './supervisor-words.ts';
 import { makeLister, modelsShow, reportModels } from './models.ts';
 import { iamArgs } from './iam-args.ts';
 import { SETTLE_WINDOW_MS } from './notice-hold.ts';
@@ -681,6 +682,7 @@ async function run(): Promise<unknown> {
     }
     case 'sessions': {
       const rows: any = await call('sessions_overview', { project: args[0] ?? sessionProject ?? null });
+      const down: any = await call('supervisor_down', { project: args[0] ?? sessionProject ?? null }); // #6704
       const idle = (r: any) => (r.last ? (Date.now() - +new Date(r.last.at)) / 60000 : Infinity);
       const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable || r.stuck);
       const out = open.map((r: any) => {
@@ -694,7 +696,7 @@ async function run(): Promise<unknown> {
         return [head, ...deaf, ...(drift ? [drift] : []),...(r.doing.length ? r.doing.map((t: any) => `  #${t.id} ${t.title} [${t.part ? `part ${t.part}: ` : ''}${t.status}]`) : ['  (nothing in progress)'])].join('\n');
       });
       const quiet = rows.length - open.length;
-      return { out: (out.join('\n') || 'no sessions') + (quiet ? `\n(${quiet} quiet sessions hidden: no relay, nothing open)` : ''), json: rows };
+      return { out: (down ? supervisorDownWords(down) + '\n' : '') + (out.join('\n') || 'no sessions') + (quiet ? `\n(${quiet} quiet sessions hidden: no relay, nothing open)` : ''), json: rows };
     }
     case 'session': {
       need(1, 'session <name>   e.g. cb session W6@macbook');
@@ -1177,16 +1179,19 @@ ${body}`, json: pg };
     }
     case 'pending': {
       const rows: any = await call('answers_pending', { project: args[0] ?? sessionProject });
+      // #6704: a lead or the owner is told first when no supervisor runs for a project of theirs with a squad
+      const down: any = await call('supervisor_down', { project: args[0] ?? sessionProject ?? null, actor });
+      const head = down ? supervisorDownWords(down) + '\n' : '';
       const ids = rows.map((q: any) => q.parent_id).filter(Boolean);
       const parents = new Map((ids.length ? await call('questions_brief', { ids }) : []).map((p: any) => [p.id, p]));
-      return { out: rows.length ? rows.map((q: any) => { const p: any = parents.get(q.parent_id);
+      return { out: head + (rows.length ? rows.map((q: any) => { const p: any = parents.get(q.parent_id);
         if (q.status === 'sent_back') { const by = q.sent_back.by === 'ahmed' ? 'Ahmed' : `${q.sent_back.by} (not Ahmed)`;
           return `Q${q.id} sent back by ${by} to ${q.asked_by}: ${flat(backWhy(q.sent_back.reason, q.sent_back.note?.slice(0, 500)))}` +
             `\n  asked: ${flat(q.body)}\n  rewrite it: ${reaskHint(q.id, q.sent_back.reason)}`; }
         return `Q${q.id} → ${q.asked_by}${q.reply_to?.pane ? ` (pane ${q.reply_to.pane}@${q.reply_to.machine})` : ''}` +
           `${p ? `\n  follow-up to Q${p.id} (answered ${flat(p.answer)}): ${flat(p.body)}` : ''}\n  asked: ${flat(q.body)}\n  answer: ${flat(q.answer)}` +
           (q.answer_history?.length ? `\n  CHANGED: was "${flat(q.answer_history.at(-1).answer)}". Undo or redo what you did based on the old answer.` : ''); }).join('\n')
-        : 'no answers waiting', json: rows };
+        : 'no answers waiting'), json: rows };
     }
     case 'reask': {
       need(1, 'reask Q<id> ["<new question>"] [-o "<Label>=<why>" ... | --free] [--multi] [-c "<context>"] [-i "<Caption>=<picture>" ...]');

@@ -1,0 +1,101 @@
+// #6704: when no supervisor runs, nothing starts, restores or closes a seat, no quota stop is told and a stopped runner is
+// not restarted, and until now only the Runners page said so. cb.supervisor_down says it where leads read: cb sessions,
+// cb pending (leads and the owner), and once per outage in the digest.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { postgres, freshDb, TEST_URL } from './helpers.ts';
+import { supervisorDownWords } from '../cli/supervisor-words.ts';
+
+const clients: any[] = [];
+after(() => Promise.all(clients.map((c) => c.end())));
+const SQUAD = { machines: { box: { herdr: 'box', repo: '/w/sv', board: '/w/board' } }, roles: { lead: { count: 1, model: 'opus', machine: 'box' } }, areas: [] };
+async function setup() {
+  const sql = await freshDb(); clients.push(sql);
+  const sup = postgres(TEST_URL, { max: 1, onnotice: () => {}, connection: { application_name: 'cb-supervisor/test' } }); clients.push(sup);
+  for (const p of ['sv', 'plain']) { await sql`select cb.ensure_project(${p})`; await sql`select cb.project_pipeline(${p}, true, 'ahmed')`; }
+  return { sql, sup };
+}
+const withSquad = (sql: any, p = 'sv') => sql`select cb.squad_set(${p}, ${sql.json(SQUAD)}, 'ahmed')`;
+const down = async (sql: any, project: string | null = null, actor: string | null = null) =>
+  (await sql`select cb.supervisor_down(${project}, ${actor}) as d`)[0].d;
+const take = async (sup: any) => (await sup`select cb.lease_take('supervisor', 'box pid 7') as r`)[0].r.token as string;
+const bind = (sql: any, actor: string, role: string, project = 'sv') =>
+  sql`insert into cb.sessions (machine, pane, actor, project, role, started_at, last_seen) values ('box', ${actor}, ${actor}, ${project}, ${role}, now(), now())`;
+const near = (at: string, ms: number, slack = 5_000) => Math.abs(Date.parse(at) - ms) < slack;
+
+test('#6704: no project with a squad: nothing to say, whether a supervisor runs or not', async () => {
+  const { sql } = await setup();
+  assert.equal(await down(sql), null);
+  assert.equal(await down(sql, 'plain'), null);
+});
+
+test('#6704: a project with a squad and no supervisor: never run (no since), stopped (since its release), dead (since its lease ran out)', async () => {
+  const { sql, sup } = await setup();
+  await withSquad(sql);
+  assert.deepEqual(await down(sql), { since: null, holder: null, projects: ['sv'] }, 'never ran on this board');
+  const token = await take(sup);
+  assert.equal(await down(sql), null, 'running');
+  // a clean stop gives the lease back: the row stays, run out now, under a token nobody holds
+  assert.equal((await sup`select cb.lease_release('supervisor', ${token}) as ok`)[0].ok, true);
+  let d = await down(sql);
+  assert.ok(near(d.since, Date.now()), d.since);
+  assert.deepEqual([d.holder, d.projects], ['box pid 7', ['sv']]);
+  assert.equal((await sup`select cb.lease_renew('supervisor', ${token}) as ok`)[0].ok, false, 'a released token renews nothing');
+  assert.equal((await sup`select cb.lease_release('supervisor', ${token}) as ok`)[0].ok, false, 'nor releases again');
+  await take(sup);
+  assert.equal(await down(sql), null, 'a new start takes it at once');
+  // a supervisor that died: down since its lease ran out
+  await sql`update cb.leases set expires_at = now() - interval '2 hours'`;
+  d = await down(sql);
+  assert.ok(near(d.since, Date.now() - 7_200_000), d.since);
+});
+
+test('#6704: only enabled projects with a squad count; a project named counts only itself', async () => {
+  const { sql } = await setup();
+  await withSquad(sql);
+  assert.equal(await down(sql, 'plain'), null, 'the named project has no squad');
+  assert.deepEqual((await down(sql, 'sv')).projects, ['sv']);
+  await sql`update cb.projects set state = 'disabled' where slug = 'sv'`;
+  assert.equal(await down(sql), null, 'a disabled project gets no work: nothing waits on the supervisor');
+});
+
+test('#6704: with an actor, only the owner and a lead of a project with a squad are told', async () => {
+  const { sql } = await setup();
+  await withSquad(sql);
+  await bind(sql, 'orch@box', 'lead');
+  await bind(sql, 'B1@box', 'builder');
+  await bind(sql, 'L2@box', 'lead', 'plain');
+  assert.deepEqual((await down(sql, null, 'orch@box'))?.projects, ['sv']);
+  assert.deepEqual((await down(sql, null, 'ahmed'))?.projects, ['sv']);
+  assert.equal(await down(sql, null, 'B1@box'), null, 'a builder is not told');
+  assert.equal(await down(sql, null, 'L2@box'), null, 'the lead of a project with no squad is not told');
+});
+
+test('#6704: the digest says it once per outage, as urgent; a project without a squad never', async () => {
+  const { sql, sup } = await setup();
+  await withSquad(sql);
+  await take(sup);
+  await sql`update cb.leases set expires_at = now() - interval '20 minutes'`;
+  const lines = async (p: string, sinceMin: number) =>
+    (await sql`select cb.digest(${p}, now() - make_interval(mins => ${sinceMin})) as d`)[0].d as string[];
+  const said = (l: string[]) => l.filter((x) => /^supervisor not running since \d\d:\d\dZ/.test(x));
+  assert.equal(said(await lines('sv', 30)).length, 1, 'the outage began in this window');
+  assert.match(said(await lines('sv', 30))[0]!, /no seat is started, restored or closed, no quota stop is told and a stopped runner is not restarted.*cb supervise/);
+  assert.equal(said(await lines('sv', 10)).length, 0, 'said in an earlier digest: not again');
+  assert.equal(said(await lines('plain', 30)).length, 0);
+  // the 60 s tick: the lead gets it, urgent (a relay never holds it)
+  await bind(sql, 'orch@box', 'lead');
+  await sql`insert into cb.settings (key, value) values ('digest:sv', ${sql.json({ at: new Date(Date.now() - 30 * 60_000).toISOString(), hash: '' })})`;
+  await sql`select cb.digests_due()`;
+  const [m] = await sql`select summary, data from cb.events where kind = 'message' and data ->> 'to' = 'orch@box'`;
+  assert.match(m.summary, /supervisor not running since/);
+  assert.equal(m.data.urgent, true);
+});
+
+test('#6704: the words: since when, how long, who ran last; never ran', () => {
+  const now = Date.parse('2026-01-10T15:15:00Z');
+  assert.equal(supervisorDownWords({ since: '2026-01-10T13:05:00Z', holder: 'box pid 7', projects: ['sv'] }, now),
+    '⚠ supervisor not running since 13:05Z (2h 10m; last run: box pid 7): no seat is started, restored or closed, no quota stop is told and a stopped runner is not restarted for sv until Ahmed starts it (cb supervise)');
+  assert.match(supervisorDownWords({ since: '2026-01-09T23:00:00Z', holder: 'box pid 7', projects: ['sv', 'qa'] }, now), /since 01-09 23:00Z \(16h 15m;.*for sv, qa until/);
+  assert.match(supervisorDownWords({ since: null, holder: null, projects: ['sv'] }, now), /^⚠ supervisor not running \(it has never run on this board\): no seat/);
+});

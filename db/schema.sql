@@ -5324,6 +5324,12 @@ begin
                 count(*) filter (where t.stage = 'merge'), count(*) filter (where t.stage = 'qa'))
     into head from cb.tasks t where t.project = p and t.status not in ('done', 'cancelled');
   with items(grp, p0, id, line) as (
+    -- 0 (#6704): no supervisor runs and this project has a squad: said in the digest whose window the outage began in
+    select 0, false, 0::bigint,
+           format('supervisor not running since %s (last run: %s): no seat is started, restored or closed, no quota stop is told and a stopped runner is not restarted until Ahmed starts it (cb supervise)',
+                  to_char((d.x ->> 'since')::timestamptz at time zone 'UTC', 'HH24:MI"Z"'), coalesce(d.x ->> 'holder', 'unknown'))
+      from (select cb.supervisor_down(p) as x) d where (d.x ->> 'since')::timestamptz > since
+    union all
     -- 1: a P0 card created since the last digest, or raised to P0 since (#3221 review), named so the "at once" digest
     -- says what it is about
     select 1, true, t.id, format('#%s is P0: "%s": cb show %s', t.id, left(t.title, 80), t.id)
@@ -5526,7 +5532,9 @@ begin
     -- #3221: a digest with a new P0 or a session the supervisor could not keep up is never held by the lead's relay
     urgent := newp0 or exists (select 1 from cb.events e where e.project = r.slug and e.kind = 'supervisor'
                                   and e.at > coalesce(last_at, now() - interval '15 minutes')
-                                  and e.data ->> 'what' in ('down_again', 'blocked', 'failed', 'quota', 'switch', 'no_backup', 'refused'));
+                                  and e.data ->> 'what' in ('down_again', 'blocked', 'failed', 'quota', 'switch', 'no_backup', 'refused'))
+              -- #6704: and one whose window a supervisor outage began in
+              or (cb.supervisor_down(r.slug) ->> 'since')::timestamptz > coalesce(last_at, now() - interval '15 minutes');
     -- the body without its stage line: a byte-identical one is not sent again (a new P0 always is)
     select string_agg(x.v, E'\n' order by x.n) into txt from jsonb_array_elements_text(lines) with ordinality x(v, n) where x.n > 1;
     h := md5(coalesce(txt, ''));
@@ -6827,6 +6835,7 @@ drop function if exists cb._lead_by_role cascade;
 drop function if exists cb._is_owner cascade;
 drop function if exists cb._queue_manager cascade;
 drop function if exists cb._supervisor_up cascade;
+drop function if exists cb.supervisor_down cascade;
 drop function if exists cb.lease_take cascade;
 drop function if exists cb.lease_renew cascade;
 drop function if exists cb.lease_release cascade;
@@ -7368,13 +7377,33 @@ create function cb.lease_release(name text, token uuid) returns boolean language
 #variable_conflict use_variable
 begin
   perform cb._supervisor_only();
-  delete from cb.leases x where x.name = name and x.token = token;
+  -- #6704: the row stays, run out now under a token nobody holds, so cb.supervisor_down can say since when it is down
+  -- (a take finds it run out, as before; the released token renews and releases nothing)
+  update cb.leases x set expires_at = now(), token = gen_random_uuid() where x.name = name and x.token = token;
   return found;
 end $$;
 
 create function cb._supervisor_up() returns boolean language sql stable as $$
   select exists (select 1 from cb.leases l where l.name = 'supervisor' and l.expires_at > now())
 $$;
+
+-- #6704: whether leads should hear that no supervisor runs: null while one runs, or when no enabled project (or not the
+-- one named) has a squad, since nothing waits on it then. Else {since, holder, projects}: since is when its lease ran out
+-- or was given back (null: it never ran on this board), holder the one that held it last, projects those with a squad.
+-- With an actor (cb pending), only the owner and a project's lead are told, of their projects; without (cb sessions,
+-- the digest), anyone
+create function cb.supervisor_down(project text default null, actor text default null) returns jsonb language plpgsql stable as $$
+#variable_conflict use_variable
+declare p text := case when project is null then null else cb.read_project(project) end; ps jsonb; l cb.leases;
+begin
+  if cb._supervisor_up() then return null; end if;
+  select jsonb_agg(pr.slug order by pr.slug) into ps from cb.projects pr
+   where pr.squad is not null and pr.state = 'enabled' and (p is null or pr.slug = p)
+     and (actor is null or cb.ahmed_like(actor) or cb._is_lead(actor, pr.slug));
+  if ps is null then return null; end if;
+  select * into l from cb.leases x where x.name = 'supervisor';
+  return jsonb_build_object('since', l.expires_at, 'holder', l.holder, 'projects', ps);
+end $$;
 
 -- the board's clock: the supervisor compares its times with the board's
 create function cb.board_now() returns timestamptz language sql stable as $$ select now() $$;
