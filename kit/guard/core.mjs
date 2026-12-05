@@ -6422,6 +6422,25 @@ function squadTrustRun(command) {
   }, runnerArg);
 }
 
+// #6681: cb merge-green --go merges pull requests, and cb runs gh pr merge itself, so the merge rule below never sees it: every
+// role but the lead is refused it (the caller checks the role), and --as a lead's name changes nothing here. A dry run (no --go)
+// stays allowed. Fail closed, as squad trust: cb takes its options anywhere and is compared in any case; a word a shell fills in
+// ($x, ${x}, "$@", a PowerShell @splat) may be either word, so it counts as both, but one of the two must stand written (cb log $id
+// text is no merge). One pass over the words after each cb.
+const MERGE_GREEN = `cb merge-green --go merges pull requests (cb runs gh pr merge itself): ${LEAD_MERGES}. Without --go it is a dry run that shows what it would merge`;
+function mergeGreenRun(command) {
+  return scanCommands(String(command ?? '').replace(/\x60(?=\w)/g, ''), CB_NAMES, (w, i) => {
+    let sub = false, go = false, filled = false;
+    for (let j = i + 1; j < w.length; j++) {
+      const x = w[j].toLowerCase();
+      sub ||= x === 'merge-green';
+      go ||= x === '--go' || x.startsWith('--go=');
+      filled ||= x.startsWith('@') || x.includes('$');
+    }
+    return (sub && (go || filled)) || (go && filled) ? MERGE_GREEN : null;
+  }, runnerArg);
+}
+
 // #4964: the board's Pi extension is loaded only by the command line cb squad up starts a seat with, so a Pi a seat starts
 // itself has no guard (and pi auth prints keys): no role starts one. Read where a shell runs it (runnerArg) and only where
 // the word is the program, so the word in an argument, a path or a message is text. A heredoc counts only where its command
@@ -7091,6 +7110,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const branch = protectedPush(command, ['main', 'master']);
   if (branch) return pushReason(branch);
   if (role === 'lead') return null;
+  const green = mergeGreenRun(command); // #6681
+  if (green) return green;
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
   // repos/{owner}/{repo}/pulls/5/merge -X PUT)
