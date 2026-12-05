@@ -198,6 +198,43 @@ test('cb verdict NO-GO and cb verdict withdraw <id>; cb verdicts shows both; cb 
   assert.match(runCb(['tick', 'demo'], { CB_ACTOR: 'orch@test', ...at }).out, /READY TO MERGE\n\s+#12 GO@aaaaaaaaaa = head/);
 });
 
+test('kinds are read exactly: GO, NO-GO, NOGO, NO GO, PASS, WORDS in any case; G-O, No_Go and the like are refused', async () => {
+  const sql = await db();
+  await seed(sql);
+  for (const k of ['NOGO', 'no go', 'No-Go']) assert.equal((await add(sql, k, 'R1@m')).kind, 'NO-GO', k);
+  assert.equal((await add(sql, ' go ', 'R1@m')).kind, 'GO');
+  for (const k of ['G-O', 'No_Go', 'NO  GO', 'N-O-G-O', 'GO!']) await assert.rejects(add(sql, k, 'R1@m'), /kind is GO, NO-GO, PASS or WORDS/, k);
+  const at = fakeGh({ 12: open(A) });
+  const bad = runCb(['verdict', 'No_Go', '12', '--repo', 'acme/app', '--sha', A], { CB_ACTOR: 'R1@m', ...at });
+  assert.equal(bad.code, 1);
+  assert.match(bad.err, /"No_Go" is not a kind/);
+  assert.equal(runCb(['verdict', 'no go', '12', '--repo', 'acme/app', '--sha', A], { CB_ACTOR: 'R1@m', ...at }).code, 0);
+});
+
+test('cb tick: a withdrawn GO keeps the PR on the rows path (no READY from a review card note); an old NO-GO with the head moved is STUCK', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  // a review card finished with a GO note at the head, and a GO row at the head
+  const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
+    assignee => 'R1@m', links => ${sql.json({ pr: URL + '12', commit: 'aaaaaaa' })}, actor => 'R1@m') as id`;
+  await sql`select cb.task_done(${String(rv)}, 'GO @ aaaaaaa', ${sql.json({ pr: URL + '12', commit: 'aaaaaaa' })}, 'R1@m')`;
+  const go = await add(sql, 'GO', 'R1@m', { task: card });
+  const tick = () => runCb(['tick', 'demo'], { CB_ACTOR: 'orch@test', ...fakeGh({ 12: open(A), 20: open(B) }) });
+  let t = tick();
+  assert.equal(t.code, 0, t.err);
+  assert.match(t.out, /READY TO MERGE\n\s+#12 GO@aaaaaaaaaa = head \(verdict by R1@m\)/);
+  await withdraw(sql, go.id, 'R1@m');
+  t = tick();
+  assert.equal(t.code, 0, t.err);
+  assert.doesNotMatch(t.out, /READY TO MERGE/);
+  assert.doesNotMatch(t.out, /GO WITH CONDITIONS/);
+  assert.match(t.out, /#12 GO withdrawn \(verdict #\d+ by R1@m\), needs review → cb add demo 'Review #12 \(GO withdrawn\)' -s next -l review --link pr=https:\/\/github\.com\/acme\/app\/pull\/12/);
+  // PR 20: only a NO-GO at an older sha, the head moved on: STUCK with a delta review, not gone
+  await add(sql, 'NO-GO', 'R2@m', { pr: 20, sha: A });
+  t = tick();
+  assert.match(t.out, /#20 NO-GO@aaaaaaaaaa by R2@m at an old sha, HEAD MOVED to bbbbbbbbbb → cb add demo 'Delta review #20 aaaaaaaaaa\.\.bbbbbbbbbb' -s next -l review --link pr=https:\/\/github\.com\/acme\/app\/pull\/20/);
+});
+
 test('cb verdict records at the head GitHub reports and refuses another sha; cb verdicts lists and counts', async () => {
   const sql = await db();
   const card = await seed(sql);

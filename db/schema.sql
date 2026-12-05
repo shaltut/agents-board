@@ -3175,8 +3175,9 @@ begin
        and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')), '[]'),
     -- #6643: the project's verdict rows of the last week; the CLI counts one only at the head GitHub reports now
     'verdicts', coalesce((select jsonb_agg(jsonb_build_object('id', v.id, 'kind', v.kind, 'repo', v.repo, 'pr', v.pr, 'sha', v.sha,
-        'actor', v.actor, 'task_id', v.task_id, 'at', v.at) order by v.id)
-      from cb.verdicts v where (p is null or v.project = p) and not off and v.at > now() - interval '7 days' and v.withdrawn_at is null), '[]'));
+        'actor', v.actor, 'task_id', v.task_id, 'at', v.at, 'withdrawn_at', v.withdrawn_at) order by v.id)
+      -- withdrawn rows too: a PR whose rows are all withdrawn stays on the rows path (STUCK), never back on review-card notes
+      from cb.verdicts v where (p is null or v.project = p) and not off and v.at > now() - interval '7 days'), '[]'));
 end $$;
 
 -- ---------------------------------------------------------------- epics and blockers (#341)
@@ -8758,10 +8759,11 @@ $$;
 create function cb.verdict_add(kind text, repo text, pr int, sha text, task_id bigint default null, actor text default null)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
-declare a text := cb.set_actor(actor); k text := upper(regexp_replace(coalesce(kind, ''), '[\s_-]', '', 'g')); r text := lower(trim(coalesce(repo, '')));
+declare a text := cb.set_actor(actor); k text := upper(trim(coalesce(kind, ''))); r text := lower(trim(coalesce(repo, '')));
         s text := lower(trim(coalesce(sha, ''))); t cb.tasks; proj text; seat text; rl text; built text[]; v cb.verdicts;
 begin
-  if k = 'NOGO' then k := 'NO-GO'; end if;
+  -- read exactly: NO-GO also as NOGO or NO GO (any case); a G-O or No_Go is refused, never guessed at
+  if k in ('NOGO', 'NO GO') then k := 'NO-GO'; end if;
   if k not in ('GO', 'NO-GO', 'PASS', 'WORDS') then raise exception 'kind is GO, NO-GO, PASS or WORDS, not "%"', kind; end if;
   if pr is null or pr <= 0 then raise exception 'give the PR number (cb verdict % <pr> --sha <full sha>)', k; end if;
   if s !~ '^[0-9a-f]{40}$' then

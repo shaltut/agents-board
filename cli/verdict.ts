@@ -41,7 +41,8 @@ export async function verdictCmd(kindArg: string | undefined, prArg: string | un
     const v: any = await call('verdict_withdraw', { id, actor });
     return { out: `verdict #${v.id} (${v.kind} on ${v.repo}#${v.pr} at ${v.sha.slice(0, 10)}) withdrawn`, json: v };
   }
-  const kind = String(kindArg ?? '').toUpperCase().replace(/[\s_-]/g, '').replace(/^NOGO$/, 'NO-GO');
+  // read exactly (as cb.verdict_add): NO-GO also as NOGO or NO GO, any case; a G-O or No_Go is refused
+  const typed = String(kindArg ?? '').trim().toUpperCase(), kind = typed === 'NOGO' || typed === 'NO GO' ? 'NO-GO' : typed;
   if (!KINDS.includes(kind)) throw new Error(`usage: cb verdict GO|NO-GO|PASS|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]; "${kindArg ?? ''}" is not a kind`);
   const sha = String(o.sha ?? '').trim().toLowerCase();
   if (!SHA.test(sha)) throw new Error('give --sha <the full 40-character head sha you reviewed> (gh pr view <pr> --json headRefOid)');

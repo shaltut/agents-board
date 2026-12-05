@@ -129,11 +129,12 @@ export async function tick(project: string, actor: string) {
   const link = (t: any) => `--link ${q(`pr=${t.pr}`)}`;
   const R = (t: any) => `-R ${q(t.ref.repo)}`;
 
-  // #6643: verdict rows (cb verdict). A PR with a GO or NO-GO row is decided by its rows, never by review cards' notes.
+  // #6643: verdict rows (cb verdict). A PR with any row, a withdrawn one included, is decided by its rows, never by review
+  // cards' notes: withdrawing the only GO must not hand the PR back to an old note's GO.
   const vKey = (repo: string, n: any) => `${String(repo).toLowerCase()}#${n}`;
   const verdicts = new Map<string, any[]>();
   for (const v of b.verdicts ?? []) (verdicts.get(vKey(v.repo, v.pr)) ?? verdicts.set(vKey(v.repo, v.pr), []).get(vKey(v.repo, v.pr))!).push(v);
-  const rowPrs = [...verdicts].filter(([, vs]) => vs.some((v) => v.kind === 'GO' || v.kind === 'NO-GO'));
+  const rowPrs = [...verdicts];
   const byRows = new Set(rowPrs.map(([k]) => k));
   const rowsDecide = (t: any) => !!t.ref && byRows.has(vKey(t.ref.repo, t.ref.n));
 
@@ -189,28 +190,40 @@ export async function tick(project: string, actor: string) {
     const pr = gh.prs[k];
     if (pr?.state !== 'OPEN') continue;
     const repo = String(vs[0].repo), n = String(vs[0].pr), short = (s: string) => s.slice(0, 10);
-    const gos = vs.filter((v) => v.kind === 'GO'), go = gos.filter((v) => v.sha === pr.head).pop();
+    const live = vs.filter((v) => !v.withdrawn_at); // withdrawn rows keep the PR here but never decide it
+    const gos = live.filter((v) => v.kind === 'GO'), go = gos.filter((v) => v.sha === pr.head).pop();
     const author = prs.filter((t: any) => !t.review && t.ref && vKey(t.ref.repo, t.ref.n) === k && t.assignee).pop()?.assignee;
-    const nogo = vs.filter((v) => v.kind === 'NO-GO' && v.sha === pr.head).pop();
+    const nogos = live.filter((v) => v.kind === 'NO-GO'), nogo = nogos.filter((v) => v.sha === pr.head).pop();
+    const prLink = `--link ${q(`pr=https://github.com/${repo}/pull/${n}`)}`;
     if (nogo) {
       add('stuck', author ?? actor, `#${n} NO-GO@${short(nogo.sha)} = head by ${nogo.actor}`,
         author ? `cb tell ${q(author)} ${q(`#${n} has a NO-GO at its head (verdict #${nogo.id}): fix it, then ask for a new review`)}` : null);
       continue;
     }
     if (!go) {
-      if (!gos.length) continue; // only NO-GOs at older shas: the new head waits for its review
+      const old = nogos[nogos.length - 1], gone = vs.filter((v) => v.kind === 'GO' && v.withdrawn_at).pop();
+      if (!gos.length && old) {
+        add('stuck', actor, `#${n} NO-GO@${short(old.sha)} by ${old.actor} at an old sha, HEAD MOVED to ${short(pr.head)}`,
+          `cb add ${P} ${q(`Delta review #${n} ${short(old.sha)}..${short(pr.head)}`)} -s next -l review ${prLink}`);
+        continue;
+      }
+      if (!gos.length) {
+        add('stuck', actor, gone ? `#${n} GO withdrawn (verdict #${gone.id} by ${gone.actor}), needs review` : `#${n} has verdict rows but no GO, needs review`,
+          `cb add ${P} ${q(`Review #${n}${gone ? ' (GO withdrawn)' : ''}`)} -s next -l review ${prLink}`);
+        continue;
+      }
       const last = gos[gos.length - 1];
       add('stuck', actor, `#${n} GO@${short(last.sha)} by ${last.actor}, HEAD MOVED to ${short(pr.head)}`,
-        `cb add ${P} ${q(`Delta review #${n} ${short(last.sha)}..${short(pr.head)}`)} -s next -l review --link ${q(`pr=https://github.com/${repo}/pull/${n}`)}`);
+        `cb add ${P} ${q(`Delta review #${n} ${short(last.sha)}..${short(pr.head)}`)} -s next -l review ${prLink}`);
       continue;
     }
-    const also = [...new Set(vs.filter((v) => v.kind !== 'GO' && v.sha === pr.head).map((v) => v.kind))].sort();
+    const also = [...new Set(live.filter((v) => v.kind !== 'GO' && v.sha === pr.head).map((v) => v.kind))].sort();
     const said = `GO@${short(go.sha)} = head (verdict by ${go.actor}${also.length ? `; ${also.join(', ')}` : ''})`;
     const merge = `gh pr merge ${n} -R ${q(repo)} --match-head-commit ${pr.head}`;
     if (pr.mergeable === 'CONFLICTING')
       add('stuck', author ?? actor, `#${n} ${said}, CONFLICTING`,
         author ? `cb tell ${q(author)} ${q(`#${n} conflicts with its base: rebase it, then ask for a delta review`)}`
-          : `cb add ${P} ${q(`Rebase #${n} (conflicts with its base)`)} -s next --link ${q(`pr=https://github.com/${repo}/pull/${n}`)}`);
+          : `cb add ${P} ${q(`Rebase #${n} (conflicts with its base)`)} -s next ${prLink}`);
     else if (pr.mergeable === 'UNKNOWN') add('conditional', actor, `#${n} ${said}, GitHub has not computed mergeability yet`, `check, then ${merge}`);
     else add('ready', actor, `#${n} ${said}`, merge);
   }
