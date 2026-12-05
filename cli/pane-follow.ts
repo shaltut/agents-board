@@ -89,10 +89,80 @@ export function locateSeat(list: unknown, s: { kind: string; name?: string; cwd?
 export const PANE_GONE_WHY = (kind: string, pane: string) =>
   `herdr pane ${pane} is gone (moved?) and no ${kind} agent matches: HERDR_PANE_ID=<new pane>, cb relay --restart`;
 
+/** #6651: who this process's agent is (AgentAdapter.selfInPane): its process id and its agent session id. */
+export type Self = { pid?: number; session?: string };
+/** How many other panes' processes are looked into for this agent's process (process-info takes seconds on Windows). */
+const PID_LOOKS = 6;
+
+/** #6651: the pane this agent session is in, checked against herdr: a shell may hold another pane's HERDR_PANE_ID (seats swapped
+ *  on a machine inherited one), and herdr's own "current pane" is read from that same variable. The env pane is kept when herdr
+ *  shows this session there (pane list's agent_session) or this agent's process in it (pane process-info). Else the one pane
+ *  that shows this session, else one of this kind whose processes hold this agent's, is this seat's (stale: the env pane). None
+ *  found while the env pane is plainly another agent's: refused, saying what to do. herdr not answering, no identity, or an env
+ *  pane herdr no longer lists: the env pane, as before (a hiccup never refuses a bind; a gone pane is the moved-pane rules'). */
+export function ownPane(o: { pane: string; kind: string; self: Self | null; run: Run }): { pane: string; stale?: string } {
+  const { pane, self } = o;
+  if (!pane || !self || (!self.pid && !self.session)) return { pane };
+  let panes: any[];
+  try {
+    const r = o.run(null, ['pane', 'list'], 10_000);
+    if (r.error || r.status !== 0) return { pane };
+    panes = JSON.parse(String(r.stdout ?? ''))?.result?.panes;
+  } catch { return { pane }; }
+  if (!Array.isArray(panes)) return { pane };
+  const sess = (p: any): string | undefined => (typeof p?.agent_session?.value === 'string' && p.agent_session.value) || undefined;
+  const env = panes.find((p) => p?.pane_id === pane);
+  if (!env) return { pane };
+  if (self.session && sess(env) === self.session) return { pane };
+  const showing = self.session ? panes.filter((p) => typeof p?.pane_id === 'string' && sess(p) === self.session) : [];
+  if (showing.length === 1) return { pane: showing[0].pane_id, stale: pane };
+  // process ids: true holds this agent's process, false does not, null herdr did not say
+  const holds = (id: string): boolean | null => {
+    if (!self.pid) return null;
+    try {
+      const r = o.run(null, ['pane', 'process-info', '--pane', id], 10_000);
+      if (r.error || r.status !== 0) return null;
+      const info = JSON.parse(String(r.stdout ?? ''))?.result?.process_info;
+      if (!info || !Array.isArray(info.foreground_processes)) return null;
+      return info.shell_pid === self.pid || info.foreground_processes.some((x: any) => x?.pid === self.pid);
+    } catch { return null; }
+  };
+  const here = holds(pane);
+  if (here === true) return { pane };
+  if (self.pid) {
+    // two panes showing this session (one resumed twice): those first; then panes of this kind showing no other session
+    const others = showing.length > 1 ? showing : panes.filter((p) => p?.pane_id !== pane && p?.agent === o.kind && !(self.session && sess(p) && sess(p) !== self.session));
+    for (const p of others.slice(0, PID_LOOKS)) if (typeof p.pane_id === 'string' && holds(p.pane_id) === true) return { pane: p.pane_id, stale: pane };
+  }
+  const anothers = (self.session && sess(env) && sess(env) !== self.session) || here === false;
+  if (!anothers) return { pane };
+  throw new Error(`this shell's HERDR_PANE_ID ${pane} is another agent's pane (herdr shows ${here === false ? 'other processes' : 'another session'} there), and no pane of this session was found. ` +
+    `Find this session's pane in herdr pane list (its agent_session${self.session ? ` is ${self.session.slice(0, 8)}...` : ''}), then run this again as HERDR_PANE_ID=<pane> cb ...`);
+}
+
+/** #6651: the file that maps a stale env pane to the pane cb iam / cb relay found, for this agent process (by its pid). */
+export const selfFile = (pid: number) => join(tmpdir(), `cb-pane-${pid}.json`);
+/** Remembers that this agent process, whose env says `env`, is in `pane`; later cb commands read it with rememberedPane. */
+export function rememberPane(self: Self | null, env: string, pane: string) {
+  if (self?.pid) writeFileSync(selfFile(self.pid), JSON.stringify({ env, pane }));
+}
+/** The pane for this cb command: the one remembered for this agent process when its env still says the same stale pane, else
+ *  the env pane. Files only (no herdr call), so every cb command can afford it. */
+export function rememberedPane(self: Self | null, env: string): string {
+  if (!env || !self?.pid) return env;
+  try {
+    const m = JSON.parse(readFileSync(selfFile(self.pid), 'utf8'));
+    return m?.env === env && typeof m?.pane === 'string' && m.pane ? m.pane : env;
+  } catch { return env; }
+}
+
 /** For cb iam and cb relay: the pane to bind. A live env pane as it is; a gone one, the seat's agent found by its name or
- *  folder; none found, refused with what to do. Claude and OpenCode seats keep the env pane, and so does a herdr that
- *  cannot answer (a hiccup never refuses a bind). */
-export function currentPane(o: { machine: string; pane: string; kind: string; cwd: string; run: Run }): { pane: string; moved?: string } {
+ *  folder; none found, refused with what to do. With `self` (#6651) the env pane is first checked against herdr (ownPane):
+ *  stale names a pane that was another agent's. Claude and OpenCode seats keep the env pane otherwise, and so does a herdr
+ *  that cannot answer (a hiccup never refuses a bind). */
+export function currentPane(o: { machine: string; pane: string; kind: string; cwd: string; run: Run; self?: Self | null }): { pane: string; moved?: string; stale?: string } {
+  const own = ownPane({ pane: o.pane, kind: o.kind, self: o.self ?? null, run: o.run });
+  if (own.stale) return own;
   if (!HERDR_NAMED.has(o.kind)) return { pane: o.pane };
   let at = seatPane(o.machine, o.pane);
   const now = paneNow(o.run(null, ['pane', 'get', at], 10_000));
