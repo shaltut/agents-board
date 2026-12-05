@@ -3,10 +3,18 @@
 // relay (cli/relay.ts) needs no Claude in its own env, and a new Claude in the same pane is served by the same relay.
 // A nested session (a `claude -p` run inside this pane) never takes the seat from a live session on another socket.
 // Prints nothing and always exits 0: a hook must never fail its session. The token goes into that file only.
-const { CLAUDE_CODE_MESSAGING_SOCKET: socket, CLAUDE_CODE_MESSAGING_TOKEN: token, HERDR_PANE_ID: pane } = process.env;
-if (socket && token && pane) {
+const { CLAUDE_CODE_MESSAGING_SOCKET: socket, CLAUDE_CODE_MESSAGING_TOKEN: token, HERDR_PANE_ID: envPane } = process.env;
+if (socket && token && envPane) {
   try {
-    const { spawn } = await import('node:child_process');
+    const { spawn, spawnSync } = await import('node:child_process');
+    // #6651: the env pane may be another agent's (a shell that inherited its id): the pane this Claude's process runs in, or
+    // none when the env pane is plainly another's and this one's is not found (nothing is taken then). The identity is Claude's
+    // own (CLAUDE_PID, CLAUDE_CODE_SESSION_ID), never this hook's parent: on Windows that is a shell, not Claude.
+    const { launcherPane } = await import('../cli/pane-follow.ts');
+    const { claudeAdapter: ca } = await import('../cli/agents/claude.ts');
+    const run = (m, args, timeout) => spawnSync('herdr', [...(m ? ['--machine', m] : []), ...args], { encoding: 'utf8', timeout, windowsHide: true });
+    const pane = launcherPane({ pane: envPane, kind: 'claude', self: ca.selfInPane(process.env), run });
+    if (!pane) process.exit(0);
     const { tmpdir } = await import('node:os');
     const { basename, dirname, join, resolve } = await import('node:path');
     const { machine } = await import('../server/db.ts');

@@ -307,6 +307,9 @@ alter table cb.sessions add column if not exists effort text;
 -- #4942: what the seat's relay said as it left, and when (cb.relay_exit)
 alter table cb.sessions add column if not exists relay_exit text;
 alter table cb.sessions add column if not exists relay_exit_at timestamptz;
+-- #6667: why the seat's relay cannot deliver what waits for it (cb.relay_fault), and since when; null once a push goes through
+alter table cb.sessions add column if not exists delivery_fault text;
+alter table cb.sessions add column if not exists delivery_fault_at timestamptz;
 -- #3221: a relay holding low-priority notices (runner results, GitHub, digests, nudges, card edits, broadcasts, memory)
 -- marks it here: hold_from is the card-event cursor (`after`) the held read used, hold_at when the hold began. A relay
 -- that restarts mid-hold reads from hold_from again and keeps the window's clock, so nothing held is lost or doubled.
@@ -416,6 +419,7 @@ drop function if exists cb._agent_word cascade;
 drop function if exists cb.iam cascade;
 drop function if exists cb.seat_model cascade;
 drop function if exists cb.relay_exit cascade;
+drop function if exists cb.relay_fault cascade;
 drop function if exists cb.seat_effort cascade;
 drop function if exists cb._running_model cascade;
 drop function if exists cb._model_differs cascade;
@@ -425,6 +429,7 @@ drop function if exists cb._person cascade;
 drop function if exists cb.broadcast cascade;
 drop function if exists cb._unreachable cascade;
 drop function if exists cb._quota_noted cascade;
+drop function if exists cb._quota_until cascade;
 drop function if exists cb.sessions_overview cascade;
 drop function if exists cb.tell cascade;
 drop function if exists cb.tell_across_ok cascade;
@@ -818,6 +823,10 @@ begin
   -- Who had it before: lets cb.mine show a task taken from you.
   if new.assignee is distinct from old.assignee then
     extra := jsonb_build_object('assignee', jsonb_build_object('from', old.assignee, 'to', new.assignee)) || extra;
+  end if;
+  -- #6670: the PR link it had, so a builder of a PR stays one after its card is unlinked (cb._pr_builders)
+  if old.links ->> 'pr' is not null and new.links ->> 'pr' is distinct from old.links ->> 'pr' then
+    extra := jsonb_build_object('pr_link', jsonb_build_object('from', old.links ->> 'pr', 'to', new.links ->> 'pr')) || extra;
   end if;
   if new.status is distinct from old.status then
     insert into cb.events (actor, project, task_id, kind, summary, data)
@@ -2208,6 +2217,18 @@ begin
   return found;
 end $$;
 
+-- #6667: the seat's relay cannot deliver what waits for it, in its own words (a system code, never the text), cut to one
+-- short line; why null or blank: a push went through, the fault is gone. cb.sessions_overview shows it as stuck while
+-- the relay is live. true: the pane has a row
+create function cb.relay_fault(machine text, pane text, why text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare w text := nullif(left(trim(regexp_replace(coalesce(why, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 120), '');
+begin
+  update cb.sessions s set delivery_fault = w, delivery_fault_at = case when w is null then null else now() end
+   where s.machine = lower(trim(machine)) and s.pane = trim(pane);
+  return found;
+end $$;
+
 -- #4766: what the session says it was started with (cb iam --effort, from its first prompt). A function of its own, not
 -- an argument of cb.iam, so a board rolled back past it still binds (the CLI skips a missing function)
 create function cb.seat_effort(machine text, pane text, effort text) returns void language plpgsql as $$
@@ -2301,6 +2322,15 @@ create function cb._quota_noted(who text, what text, bound timestamptz) returns 
                                      and x.data ->> 'session' = who), '-infinity')))
 $$;
 
+-- #6689: when the standing quota note on a session says its quota resets (the latest note's until, from the reset the
+-- CLI printed); null when no note stands or it read no reset
+create function cb._quota_until(who text, bound timestamptz) returns timestamptz language sql stable as $$
+  select case when cb._quota_noted(who, 'quota', bound) then
+    (select (e.data ->> 'until')::timestamptz from cb.events e
+      where e.actor = 'supervisor' and e.data ->> 'what' = 'quota' and e.data ->> 'session' = who order by e.at desc, e.id desc limit 1)
+  end
+$$;
+
 -- One row per session/worker: bound sessions (cb iam), plus anyone who acted or holds open work in
 -- the last week. live = its relay checked in within 90s (relays poll every 30s).
 -- jit off: the many per-actor subplans push the estimate past jit_above_cost, and LLVM compiling the plan took 2.2 of
@@ -2315,9 +2345,12 @@ begin
       'live', coalesce(s.last_seen > now() - interval '90 seconds', false),
       'unreachable', cb._unreachable(a.actor),  -- #4860
       'stuck', case
+        -- #6667: its relay is live but cannot deliver (a push too big for herdr): messages wait, unseen
+        when s.delivery_fault is not null and s.last_seen > now() - interval '90 seconds' then 'delivery fails: ' || s.delivery_fault
         when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal'
         when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota'
       end,  -- #5008
+      'quota_until', cb._quota_until(a.actor, s.started_at),  -- #6689
       'role', case when cb._pipeline(s.project) then cb._role(a.actor) else s.role end, 'area', s.area, 'model', s.model,
       'running_model', cb._running_model(s.machine, s.pane),  -- #4786
       'model_differs', cb._model_differs(s.model, cb._running_model(s.machine, s.pane)),
@@ -3172,7 +3205,12 @@ begin
       left join lateral (select e.summary from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
                           order by e.id desc limit 1) v on true
      where (p is null or t.project = p) and not off and cb._live(t.project) and cb._pr_no(t.links) is not null
-       and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')), '[]'));
+       and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')), '[]'),
+    -- #6643: the project's verdict rows of the last week; the CLI counts one only at the head GitHub reports now
+    'verdicts', coalesce((select jsonb_agg(jsonb_build_object('id', v.id, 'kind', v.kind, 'repo', v.repo, 'pr', v.pr, 'sha', v.sha,
+        'actor', v.actor, 'task_id', v.task_id, 'at', v.at, 'withdrawn_at', v.withdrawn_at) order by v.id)
+      -- withdrawn rows too: a PR whose rows are all withdrawn stays on the rows path (STUCK), never back on review-card notes
+      from cb.verdicts v where (p is null or v.project = p) and not off and v.at > now() - interval '7 days'), '[]'));
 end $$;
 
 -- ---------------------------------------------------------------- epics and blockers (#341)
@@ -6497,6 +6535,8 @@ begin
     'pipeline', cb._pipeline(p),
     'supervise', coalesce(sq->>'supervise' = 'true', false),
     'auto_backup', coalesce((select pr.auto_backup from cb.projects pr where pr.slug = p), false), -- #4787
+    'close_on_merge', coalesce((select pr.merge_close from cb.projects pr where pr.slug = p), 'p2'), -- #6644: off | p2 | all
+    'close_on_merge_tags', coalesce((select to_jsonb(pr.merge_close_tags) from cb.projects pr where pr.slug = p), '[]'), -- #6644
     -- #4806: one supervisor serves every project, so starting it acts on all of these
     'acts_on', coalesce((select jsonb_agg(jsonb_build_object('project', pr.slug, 'winding_down', not cb._live(pr.slug)) order by pr.slug)
       from cb.projects pr where pr.squad ->> 'supervise' = 'true'), '[]'),
@@ -6759,6 +6799,8 @@ alter table cb.jobs add column if not exists requeues int not null default 0;
 -- #6388: a pull request number: the runner runs GitHub's merge ref of it (refs/pull/<n>/merge). sha then holds the head the requester
 -- saw, or all zeros when it gave none
 alter table cb.jobs add column if not exists pr int;
+-- #6438: a PR job that fails when its merge ref is stale (its base is behind the base branch's tip); a retry keeps it
+alter table cb.jobs add column if not exists fresh boolean not null default false;
 alter table cb.jobs add column if not exists retry_of bigint references cb.jobs(id) on delete set null;
 create index if not exists jobs_finished_idx on cb.jobs (finished_at desc) where finished_at is not null;
 -- mode: on, paused (stays until resumed) or draining (a pause before a restart: runner_hello ends it). slots/db_lanes:
@@ -6780,7 +6822,8 @@ select cb._ensure_check('cb.runners', 'runners_mode_check', $c$mode in ('on', 'p
 select cb._ensure_check('cb.runners', 'runners_slots_set_check', $c$slots_set between 1 and 64$c$);
 select cb._ensure_check('cb.runners', 'runners_lanes_set_check', $c$lanes_set between 1 and 9$c$);
 alter table cb.runners add column if not exists setting_refused text;
--- #6388: what the runner says it can do in its hello ('pr': it runs a pull request's merge ref); an older runner says nothing
+-- #6388: what the runner says it can do in its hello ('pr': it runs a pull request's merge ref; 'fresh', #6438: it fails a stale one when
+-- asked to); an older runner says nothing
 alter table cb.runners add column if not exists caps text[] not null default '{}';
 -- #4710: seconds between two of the runner's DB test stack starts (null: the runner's default, 30), read at its start:
 -- Postgres containers that initialise together miss their health deadline
@@ -6956,7 +6999,7 @@ begin
     raise exception '% is not a squad seat of % (no bound session in the last day as its lead, an architect, or a role its squad lists): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', a, p;
   end if;
 end $$;
-create function cb._need_runner(p text, repo text, recipe text, params jsonb default '{}', pin text default null, pr int default null) returns void language plpgsql stable as $$
+create function cb._need_runner(p text, repo text, recipe text, params jsonb default '{}', pin text default null, pr int default null, fresh boolean default false) returns void language plpgsql stable as $$
 #variable_conflict use_variable
 declare why text; rn cb.runners;
 begin
@@ -6974,6 +7017,10 @@ begin
     if pr is not null and not ('pr' = any(coalesce(rn.caps, '{}'))) then
       raise exception '% does not run PR jobs yet (it is on an older runner version): restart it on the new code, or pin a runner that does (cb jobs)', pin;
     end if;
+    -- #6438: a runner from before --fresh runs the job and reports a pass on a stale merge ref
+    if coalesce(fresh, false) and not ('fresh' = any(coalesce(rn.caps, '{}'))) then
+      raise exception '% does not run --fresh yet (it is on an older runner version): restart it on the new code, or pin a runner that does (cb jobs)', pin;
+    end if;
     if not exists (select 1 from cb.runner_recipes rr where rr.runner = pin and rr.project = p and rr.repo = repo and rr.recipe = recipe
                       and cb._recipe_takes(rr.params, params)) then
       raise exception '% offers % for %, but not with these parameters: cb jobs shows what it takes', pin, recipe, p;
@@ -6988,6 +7035,11 @@ begin
   if pr is not null and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'pr' = any(coalesce(r.caps, '{}'))) then
     raise exception 'no live runner of % runs PR jobs yet (the runners are being updated): queue it with --sha of the PR head, or try again once they are restarted', p;
+  end if;
+  -- #6438: --fresh fails a stale merge ref: a runner from before it would run the job and pass it
+  if coalesce(fresh, false) and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
+                  where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'fresh' = any(coalesce(r.caps, '{}'))) then
+    raise exception 'no live runner of % runs --fresh yet (the runners are being updated): queue it without --fresh and read the STALE BASE line, or try again once they are restarted', p;
   end if;
   -- #6179: a live runner offers the recipe, but none of those takes THESE parameters (two runners may offer one name with
   -- different parameters): say so, not "no runner is live"
@@ -7016,7 +7068,7 @@ $$;
 
 -- repo null: cb._repo of the actor in this project (its latest session there, else the project's home repo).
 create function cb.job_add(project text, recipe text, sha text, params jsonb default '{}', task_id bigint default null, actor text default null,
-                           repo text default null, pin text default null, pr int default null)
+                           repo text default null, pin text default null, pr int default null, fresh boolean default false)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); p text := cb.read_project(project); r text; j cb.jobs;
@@ -7035,8 +7087,10 @@ begin
   r := coalesce(nullif(trim(repo), ''), cb._repo(a, p));
   perform cb._job_check(p, r, recipe, params);
   pin := nullif(trim(coalesce(pin, '')), '');
-  perform cb._need_runner(p, r, recipe, params, pin, pr);
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr) values (p, r, recipe, params, sha, a, task_id, pin, pr)
+  perform cb._need_runner(p, r, recipe, params, pin, pr, fresh);
+  -- #6438: --fresh is for a PR job: a stale merge ref ends it failed
+  if coalesce(fresh, false) and pr is null then raise exception '--fresh goes with --pr: a commit has no merge ref to be stale'; end if;
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh) values (p, r, recipe, params, sha, a, task_id, pin, pr, coalesce(fresh, false))
   returning * into j;
   perform pg_notify('cb_jobs', j.id::text);
   return cb._job_reply(j);
@@ -7244,6 +7298,8 @@ begin
     and (x.pin is null or x.pin = job_claim.runner)
     -- #6388: a runner from before PR jobs reads the sha and ignores the PR: only one that says it runs them takes one
     and (x.pr is null or 'pr' = any(coalesce(rn.caps, '{}')))
+    -- #6438: the same for --fresh: a runner that does not know it would pass a stale merge ref
+    and (not x.fresh or 'fresh' = any(coalesce(rn.caps, '{}')))
     -- #6179: a job another runner's recipe can run, and this one's cannot, is left to that runner while it still beats (the
     -- name alone says nothing). Paused and draining runners beat and keep their queue: only one that STOPPED beating (or was
     -- retired) loses it, as does a job no runner takes (a row written around job_add): that is claimed here, so the runner's
@@ -7444,13 +7500,13 @@ begin
   perform cb._job_check(j.project, j.repo, j.recipe, j.params);
   -- #4943: a new job, so it needs a live runner as job_add's does. #6388: a retry has no --runner, so a pin that cannot take it says what to do
   begin
-    perform cb._need_runner(j.project, j.repo, j.recipe, j.params, j.pin, j.pr);
+    perform cb._need_runner(j.project, j.repo, j.recipe, j.params, j.pin, j.pr, j.fresh);
   exception when others then
     if j.pin is null then raise; end if;
     raise exception 'job #% was pinned to %, which cannot take it now (%): cb run it again without --runner, or on a live runner', j.id, j.pin, sqlerrm;
   end;
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr)
-  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr) returning * into n;
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr, fresh)
+  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr, j.fresh) returning * into n;
   perform pg_notify('cb_jobs', n.id::text);
   return cb._job_reply(n);
 end $$;
@@ -7732,7 +7788,8 @@ begin
 end $$;
 
 -- One board event per start, close, restore and the like (project null for runner events). Names sessions and counts only.
-create function cb.supervise_log(project text, what text, session text, note text default null) returns bigint language plpgsql as $$
+-- retry_s (#6689): on a quota note only, the seconds the CLI said its quota resets in; kept as until, on the board's clock
+create function cb.supervise_log(project text, what text, session text, note text default null, retry_s int default null) returns bigint language plpgsql as $$
 #variable_conflict use_variable
 declare id bigint; hit text;
 begin
@@ -7745,9 +7802,14 @@ begin
   if what is null or what not in ('start', 'close', 'restore', 'blocked', 'failed', 'runner', 'down_again', 'restart', 'quota', 'switch', 'no_backup', 'refused') then
     raise exception 'what must be one of start, close, restore, blocked, failed, runner, down_again, restart, quota, switch, no_backup, refused';
   end if;
+  if retry_s is not null and (what <> 'quota' or retry_s < 1 or retry_s > 7 * 86400) then
+    raise exception 'retry_s is for a quota note only: 1 to 604800 seconds (the reset the CLI printed), or none';
+  end if;
   insert into cb.events (actor, project, kind, summary, data)
   values ('supervisor', case when project is null then null else cb.read_project(project) end, 'supervisor',
-          what || ' ' || session || coalesce(' (' || note || ')', ''), jsonb_build_object('what', what, 'session', session) || case when note is null then '{}'::jsonb else jsonb_build_object('note', note) end)
+          what || ' ' || session || coalesce(' (' || note || ')', ''), jsonb_build_object('what', what, 'session', session)
+            || case when note is null then '{}'::jsonb else jsonb_build_object('note', note) end
+            || case when retry_s is null then '{}'::jsonb else jsonb_build_object('until', now() + make_interval(secs => retry_s)) end)
   returning events.id into id;
   return id;
 end $$;
@@ -8696,3 +8758,287 @@ create function cb.squad_history(project text) returns table(squad jsonb) langua
    where e.project = squad_history.project and e.kind = 'updated' and e.summary = 'squad updated'
    order by e.id desc limit 20
 $$;
+
+-- ---------------------------------------------------------------- Verdicts as data (#6643)
+-- A reviewer's GO or NO-GO, QA's PASS and the words seat's WORDS on a pull request, each naming the full head sha it was
+-- given at. Merge readers (cb tick, cb verdicts) count a row only while its sha is the PR's head now; the board stores no head,
+-- so the reader passes the one GitHub reports (cli/tick.ts github()), and an unknown head counts nothing.
+create table if not exists cb.verdicts (
+  id      bigint generated always as identity primary key,
+  kind    text not null,  -- GO, NO-GO, PASS or WORDS: verdicts_kind_check below
+  repo    text not null check (repo ~ '^[a-z0-9_.-]+/[a-z0-9_.-]+$'),  -- owner/name, lower case (GitHub ignores case)
+  pr      int not null check (pr > 0),
+  sha     text not null check (sha ~ '^[0-9a-f]{40}$'),
+  actor   text not null,
+  task_id bigint references cb.tasks(id) on delete set null,
+  project text references cb.projects(slug) on update cascade on delete set null,
+  at      timestamptz not null default now()
+);
+create index if not exists verdicts_pr on cb.verdicts (repo, pr);
+create index if not exists verdicts_project_at on cb.verdicts (project, at desc);
+-- NO-GO: a reviewer's verdict that cancels every GO at the same sha. withdrawn: its author or the owner took it back; the
+-- row stays, listed and never counted.
+select cb._ensure_check('cb.verdicts', 'verdicts_kind_check', $c$kind in ('GO', 'NO-GO', 'PASS', 'WORDS')$c$);
+alter table cb.verdicts add column if not exists withdrawn_at timestamptz;
+alter table cb.verdicts add column if not exists withdrawn_by text;
+
+drop function if exists cb._is_pr_link cascade;
+drop function if exists cb._pr_builders cascade;
+drop function if exists cb.verdict_add cascade;
+drop function if exists cb.verdict_list cascade;
+drop function if exists cb.verdict_withdraw cascade;
+
+-- link is that PR: a GitHub URL of repo (any case), or a bare "#12"/"12" on a card of the verdict's project
+create function cb._is_pr_link(link text, repo text, pr int, proj text, link_project text) returns boolean language sql immutable as $$
+  select coalesce(
+    (lower(substring(link from '^(?:https?://)?(?:www\.)?github\.com/([^/]+/[^/]+)/pull/[0-9]+/?$')) = repo
+     and substring(link from '/pull/([0-9]+)/?$') = pr::text)
+    or (substring(link from '^#?([0-9]+)/?$') = pr::text and link_project = proj), false)
+$$;
+
+-- #6670: the cards that once linked a PR, found from the history (tasks_history writes pr_link when a link changes)
+create index if not exists events_pr_link on cb.events (task_id) where data ? 'pr_link';
+
+-- Who built a PR: whoever held a card linked to it, now or before (from the history), and the card's crew build and
+-- design; not a review card's holders (they review it). A card counts if it links the PR now, linked it before (#6670),
+-- or is the card the verdict names. Also a part's builder (crew build, or its holder at build).
+create function cb._pr_builders(repo text, pr int, proj text, card bigint) returns text[] language sql stable as $$
+  with c as (
+    select t.id, t.assignee, t.crew, cb._is_review(t.labels, t.title) as review from cb.tasks t
+     where t.id = _pr_builders.card or cb._is_pr_link(t.links ->> 'pr', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
+        or t.id in (select e.task_id from cb.events e join cb.tasks x on x.id = e.task_id
+                     where e.data ? 'pr_link'
+                       and cb._is_pr_link(e.data -> 'pr_link' ->> 'from', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, x.project)))
+  select coalesce(array_agg(distinct b) filter (where b is not null), '{}') from (
+    select unnest(array[case when not c.review then c.assignee end, c.crew ->> 'build', c.crew ->> 'design']) b from c
+    union all
+    select e.data -> 'assignee' ->> 'from' from cb.events e join c on c.id = e.task_id where not c.review and e.data ? 'assignee'
+    union all
+    -- qualified: a part's own repo and pr columns would win over the arguments of the same names
+    select unnest(array[p.crew ->> 'build', case when p.stage = 'build' then p.assignee end])
+      from cb.task_parts p join cb.tasks t on t.id = p.task_id
+     where cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)) x
+$$;
+
+-- Record a verdict. The owner (his dashboard) records any kind; every other actor is a seat of the verdict's project
+-- (the card's, else the seat's own) and: GO a reviewer seat that did not build the PR and names its card (-t), NO-GO a
+-- reviewer seat, PASS a qa seat, WORDS the
+-- project's words seat (area words, or named WORDS@<machine>: there is no words role). repo null: the card's PR link.
+create function cb.verdict_add(kind text, repo text, pr int, sha text, task_id bigint default null, actor text default null)
+returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); k text := upper(trim(coalesce(kind, ''))); r text := lower(trim(coalesce(repo, '')));
+        s text := lower(trim(coalesce(sha, ''))); t cb.tasks; proj text; seat text; rl text; built text[]; v cb.verdicts;
+begin
+  -- read exactly: NO-GO also as NOGO or NO GO (any case); a G-O or No_Go is refused, never guessed at
+  if k in ('NOGO', 'NO GO') then k := 'NO-GO'; end if;
+  if k not in ('GO', 'NO-GO', 'PASS', 'WORDS') then raise exception 'kind is GO, NO-GO, PASS or WORDS, not "%"', kind; end if;
+  if pr is null or pr <= 0 then raise exception 'give the PR number (cb verdict % <pr> --sha <full sha>)', k; end if;
+  if s !~ '^[0-9a-f]{40}$' then
+    raise exception 'give the full 40-character head sha you reviewed (gh pr view % --json headRefOid), not "%"', pr, sha;
+  end if;
+  if task_id is not null then
+    select * into t from cb.tasks x where x.id = task_id;
+    if not found then raise exception 'no card #%: cb search finds it', task_id; end if;
+  end if;
+  if r = '' then r := coalesce(lower(substring(t.links ->> 'pr' from 'github\.com/([^/]+/[^/]+)/pull/[0-9]+')), ''); end if;
+  if r = '' then raise exception 'which repo is PR #% in? give --repo <owner/name>, or -t <card> whose PR link names it', pr; end if;
+  if r !~ '^[a-z0-9_.-]+/[a-z0-9_.-]+$' then raise exception 'repo is owner/name (acme/app), not "%"', repo; end if;
+  -- #6670: the card named links this PR, or no PR at all (a review card not linked yet)
+  if t.id is not null
+     and (nullif(t.links ->> 'pr', '') is not null or exists (select 1 from cb.task_parts p where p.task_id = t.id and nullif(p.pr, '') is not null))
+     and not (cb._is_pr_link(t.links ->> 'pr', r, pr, t.project, t.project)
+              or exists (select 1 from cb.task_parts p where p.task_id = t.id and cb._is_pr_link(p.pr, r, pr, t.project, t.project))) then
+    raise exception 'card #% links %, not %#%: name the card of that PR (or its review card) with -t',
+      t.id, coalesce(nullif(t.links ->> 'pr', ''), (select string_agg(p.pr, ', ') from cb.task_parts p where p.task_id = t.id and nullif(p.pr, '') is not null)), r, pr;
+  end if;
+  seat := cb.session_project_of(a);
+  proj := coalesce(t.project, seat);
+  if not cb._is_owner(a) then
+    rl := cb._role(a);
+    if k in ('GO', 'NO-GO') and rl is distinct from 'reviewer' then
+      raise exception '% is a reviewer seat''s; % is %', k, a, coalesce('a ' || rl || ' seat', 'no seat with a role');
+    elsif k = 'PASS' and rl is distinct from 'qa' then
+      raise exception 'PASS is a qa seat''s; % is %', a, coalesce('a ' || rl || ' seat', 'no seat with a role');
+    elsif k = 'WORDS' and not (coalesce(cb._area(a), '') = 'words' or lower(split_part(a, '@', 1)) = 'words') then
+      raise exception 'WORDS is the words seat''s (bound with --area words, or named WORDS@<machine>); % is not it', a;
+    end if;
+    -- #6670: a GO counts toward a merge, so it is tied to a card: its project is the card's, and the card's holders are known
+    if k = 'GO' and t.id is null then
+      raise exception 'a GO names its card: -t <card> (the PR''s card or its review card)';
+    end if;
+    if proj is not null and seat is distinct from proj then
+      raise exception '% is a seat of %, not of %: a verdict comes from a seat of the card''s project', a, coalesce(seat, 'no project'), proj;
+    end if;
+    if k = 'GO' then
+      built := cb._pr_builders(r, pr, proj, t.id);
+      if a = any(built) then raise exception '% built %#%: its GO comes from another reviewer', a, r, pr; end if;
+    end if;
+  end if;
+  insert into cb.verdicts (kind, repo, pr, sha, actor, task_id, project) values (k, r, pr, s, a, t.id, proj) returning * into v;
+  return to_jsonb(v);
+end $$;
+
+-- A PR's verdicts against its head now (as GitHub reported it to the reader): withdrawn, else current (sha = head), stale
+-- (the head moved past it) or unknown (no head, or not a full sha). counted: the kinds with a current row, never NO-GO, and
+-- GO only while no current NO-GO stands (nogo: their ids). Fail closed: no head, none.
+create function cb.verdict_list(repo text, pr int, head text default null) returns jsonb language sql stable as $$
+  with h as (select case when lower(trim(coalesce(head, ''))) ~ '^[0-9a-f]{40}$' then lower(trim(head)) end as head),
+       vs as (select v.*, case when v.withdrawn_at is not null then 'withdrawn' when h.head is null then 'unknown'
+                               when v.sha = h.head then 'current' else 'stale' end as state
+                from cb.verdicts v, h where v.repo = lower(trim(verdict_list.repo)) and v.pr = verdict_list.pr),
+       ng as (select x.id from vs x where x.state = 'current' and x.kind = 'NO-GO')
+  select jsonb_build_object('repo', lower(trim(verdict_list.repo)), 'pr', verdict_list.pr, 'head', (select h.head from h),
+    'rows', coalesce((select jsonb_agg(to_jsonb(x) order by x.id) from vs x), '[]'),
+    'counted', coalesce((select jsonb_agg(distinct x.kind order by x.kind) from vs x
+                          where x.state = 'current' and x.kind <> 'NO-GO' and not (x.kind = 'GO' and exists (select 1 from ng))), '[]'),
+    'nogo', coalesce((select jsonb_agg(ng.id order by ng.id) from ng), '[]'))
+$$;
+
+-- Take a verdict back: its author, or the owner. The row stays (listed as withdrawn, never counted).
+create function cb.verdict_withdraw(id bigint, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); v cb.verdicts;
+begin
+  select * into v from cb.verdicts x where x.id = id for update;
+  if not found then raise exception 'no verdict #%: cb verdicts <pr> lists them', id; end if;
+  if v.actor <> a and not cb._is_owner(a) then
+    raise exception 'only %, who recorded it, or Ahmed can withdraw verdict #%', v.actor, id;
+  end if;
+  if v.withdrawn_at is not null then raise exception 'verdict #% is already withdrawn (by %)', id, v.withdrawn_by; end if;
+  update cb.verdicts x set withdrawn_at = now(), withdrawn_by = a where x.id = id returning * into v;
+  return to_jsonb(v);
+end $$;
+
+-- ---------------------------------------------------------------- A card closes on its own PR's merge (#6644)
+-- The GitHub watch (server/github.ts) hands every merge of a trusted PR (a branch of the watched repo, or a member's)
+-- to cb.github_pr_merged; the rules are here. Own means the PR's branch or a line of its body names the card; a PR
+-- that only mentions a card (its title, a "card N" line, a #N in a sentence) never closes it (the #6566 slip).
+-- merge_close is the project's level: off (nothing closes), p2 (P2 and P3 cards close; a P0 or P1 behaviour change needs
+-- a dev proof first, iHop's rule from Ahmed's huddle: the default) or all. merge_close_tags: card tags that let a P0/P1
+-- card through at p2 (iHop: test-only and main-red fixes need no dev proof). merge_close_since: merges before it never
+-- close anything, so the watch catching up from an old checkpoint (6 h a poll) does not replay days of merges; it is
+-- the column's own creation for every project, and moves to now() when the level goes from off to on.
+alter table cb.projects add column if not exists merge_close text not null default 'p2';
+alter table cb.projects add column if not exists merge_close_tags text[] not null default '{}';
+alter table cb.projects add column if not exists merge_close_since timestamptz not null default now();
+select cb._ensure_check('cb.projects', 'projects_merge_close_check', $c$merge_close in ('off', 'p2', 'all')$c$);
+drop function if exists cb._pr_own_cards cascade;
+drop function if exists cb.github_pr_merged cascade;
+drop function if exists cb.project_close_on_merge cascade;
+
+-- The cards a PR is the work of: its head branch <prefix>/<card>, alone or then -word (one number: fix/4201-4205-x and
+-- dates name nothing), and each body line that is only "Fixes #<card>" or "Closes #<card>" (any case, a period allowed).
+-- More than 3: none, as a PR naming many cards names none (#4334).
+create function cb._pr_own_cards(head text, body text) returns bigint[] language sql immutable as $$
+  select case when count(*) between 1 and 3 then array_agg(n order by n) else '{}'::bigint[] end
+    from (select distinct n::bigint as n from (
+      select (regexp_match(coalesce(head, ''), '^(?:fix|feat|chore|docs|test|refactor|perf|hotfix|ci|build|style|revert)/([0-9]{1,9})(?:-(?![0-9])|$)', 'i'))[1] as n
+      union all
+      select m[1] from regexp_matches(coalesce(body, ''), '^[ \t]*(?:fixes|closes)[ \t]+#([0-9]{1,9})[ \t]*\.?[ \t\r]*$', 'gin') m
+    ) x where n is not null) y
+$$;
+
+-- One merged PR: each card it owns that is open in the watch's project or card projects goes to done with the PR link
+-- and merge sha, as github. In this order: a merge before the project's merge_close_since, or more than 24 hours before
+-- polled_at (the poll's own now: a live watch handles a merge within minutes, so only a catch-up after a stop, an
+-- outage or a disabled project meets it), is passed over without a word; the card stays open, with a note saying why,
+-- when the project's level is off, when another open PR owns it too (open_prs: [{repo, number, head, body}], the trusted
+-- open PRs of every watched repo feeding the same projects; no repo = this one), or might (an entry {repo, unread: true}:
+-- that repo's open PRs could not be read), when its priority is above the level (p2: a P0/P1 card without one of merge_close_tags waits for its dev
+-- proof and a cb done by hand), or when it is staged in a pipeline project (its stages finish it). Never raises for a
+-- card: a raise would roll back the watch's whole slice and hold the repo there; a refused close is a note.
+-- Returns [{card, outcome}].
+create function cb.github_pr_merged(repo text, pr int, head text, body text, sha text, merged_at timestamptz,
+                                    open_prs jsonb, actor text, polled_at timestamptz default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text; w jsonb; projs text[]; name text := split_part(repo, '/', 2);
+        t record; held text; out jsonb := '[]'; lead text; outcome text; pj record; tag text; unread text;
+        link jsonb := jsonb_strip_nulls(jsonb_build_object(
+          'pr', case when repo ~ '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' and pr > 0 then 'https://github.com/' || repo || '/pull/' || pr end,
+          'commit', case when sha ~ '^[0-9a-f]{7,40}$' then sha end));
+begin
+  -- the caller names itself: no default actor, so nothing closes cards as github by leaving it out
+  if nullif(trim(actor), '') is null or trim(actor) <> 'github' then
+    raise exception 'only the GitHub watch closes a card on a merge; close yours with cb done <card> "<summary>" --pr <url>';
+  end if;
+  a := cb.set_actor(actor);
+  select s.value into w from cb.settings s where s.key = 'github:' || repo;
+  if w is null then return out; end if;
+  projs := array[w ->> 'project'] || coalesce(array(select jsonb_array_elements_text(case when jsonb_typeof(w -> 'card_projects') = 'array'
+                                                                                           then w -> 'card_projects' else '[]' end)), '{}');
+  lead := format('[GitHub] %s PR #%s merged', name, pr);
+  unread := (select string_agg(distinct split_part(o ->> 'repo', '/', 2), ', ') from jsonb_array_elements(coalesce(open_prs, '[]')) o
+              where o ->> 'unread' = 'true');
+  for t in select k.id, k.project, k.stage, k.priority, k.labels from cb.tasks k
+            where k.id = any(cb._pr_own_cards(head, body)) and k.project = any(projs)
+              and k.status not in ('done', 'cancelled')
+            order by k.id for update loop
+    select p.merge_close as lvl, p.merge_close_tags as tags, p.merge_close_since as since into pj from cb.projects p where p.slug = t.project;
+    -- an old merge, replayed by a catch-up: not news
+    if coalesce(merged_at, now()) < greatest(pj.since, coalesce(polled_at, now()) - interval '24 hours') then continue; end if;
+    select case when coalesce(o ->> 'repo', repo) = repo then 'PR #' else split_part(o ->> 'repo', '/', 2) || ' PR #' end || (o ->> 'number')
+      into held from jsonb_array_elements(coalesce(open_prs, '[]')) o
+     where (o ->> 'number') ~ '^[0-9]{1,9}$' and not (coalesce(o ->> 'repo', repo) = repo and (o ->> 'number')::int = pr)
+       and t.id = any(cb._pr_own_cards(o ->> 'head', o ->> 'body'))
+     order by coalesce(o ->> 'repo', repo) <> repo, (o ->> 'number')::int limit 1;
+    tag := (select g from unnest(t.labels) g where g = any(pj.tags) order by g limit 1);
+    if pj.lvl = 'off' then
+      outcome := 'off';
+      perform cb.log(t.project, format('%s; closing cards on their own PR''s merge is off for %s', lead, t.project), t.id::text, '{}', a);
+    elsif held is not null then
+      outcome := 'held';
+      perform cb.log(t.project, format('%s; #%s stays open: %s of its own is still open', lead, t.id, held), t.id::text, '{}', a);
+    elsif unread is not null then
+      outcome := 'unread';
+      perform cb.log(t.project, format('%s; #%s stays open: the open PRs of %s could not be read, so another PR of its own may be open there. Check (and, for a P0/P1, its dev proof), then cb done %s --pr %s',
+        lead, t.id, unread, t.id, coalesce(link ->> 'pr', 'PR #' || pr)), t.id::text, '{}', a);
+    elsif pj.lvl = 'p2' and t.priority in ('P0', 'P1') and tag is null then
+      outcome := 'priority';
+      perform cb.log(t.project, format('%s; #%s is %s: its priority needs a dev proof first, then cb done %s --pr %s', lead, t.id, t.priority,
+        t.id, coalesce(link ->> 'pr', 'PR #' || pr)), t.id::text, '{}', a);
+    elsif t.stage is not null and cb._pipeline(t.project) then
+      outcome := 'staged';
+      perform cb.log(t.project, format('%s; #%s is at %s: its pipeline finishes it', lead, t.id, t.stage), t.id::text, '{}', a);
+    else
+      begin
+        perform cb.task_done(t.id::text, format('%s%s: its %s names this card%s', lead, coalesce(' at ' || (link ->> 'commit'), ''),
+          case when t.id = any(cb._pr_own_cards(head, null)) then 'branch' else 'Fixes line' end,
+          case when pj.lvl = 'p2' and t.priority in ('P0', 'P1') then format('; %s, let through by its tag %s', t.priority, tag) else '' end), link, a);
+        outcome := 'done';
+      exception when others then
+        outcome := 'refused';
+        perform cb.log(t.project, format('%s; closing #%s was refused: %s', lead, t.id, sqlerrm), t.id::text, '{}', a);
+      end;
+    end if;
+    out := out || jsonb_build_object('card', t.id, 'outcome', outcome);
+  end loop;
+  return out;
+end $$;
+
+-- #6644: Ahmed sets a project's level (off, p2, all) and, with tags (a JSON array; null keeps them, [] clears them; after
+-- actor, which callers pass third by position), the card tags that let a P0/P1 card through at p2, from its settings
+-- page (a project setting, as automatic backup).
+-- Going from off to on moves merge_close_since to now: merges made while it was off stay as they are.
+create function cb.project_close_on_merge(project text, level text, actor text default null, tags jsonb default null) returns text language plpgsql as $$
+#variable_conflict use_variable
+declare a text; p text := cb.read_project(project); v text := lower(trim(level)); was text; tg text[];
+begin
+  perform cb.dashboard_only('Project settings');
+  a := cb.set_actor(coalesce(actor, 'ahmed'));
+  if not cb._is_owner(a) then raise exception 'only Ahmed sets which cards close on merge'; end if;
+  if v is null or v not in ('off', 'p2', 'all') then
+    raise exception 'closing on merge takes one of off, p2 or all (p2: only P2 and P3 cards close), not "%"', level;
+  end if;
+  if tags is not null and jsonb_typeof(tags) <> 'array' then raise exception 'tags is a list of card tags, e.g. ["tests-only", "main-red"]'; end if;
+  tg := case when tags is null then null else array(select distinct cb.norm_tag(x) from jsonb_array_elements_text(tags) x where cb.norm_tag(x) <> '' order by 1) end;
+  select pr.merge_close into was from cb.projects pr where pr.slug = p for update;
+  if not found then raise exception 'no project %', p; end if;
+  update cb.projects pr set merge_close = v, merge_close_tags = coalesce(tg, pr.merge_close_tags),
+         merge_close_since = case when was = 'off' and v <> 'off' then now() else pr.merge_close_since end
+   where pr.slug = p;
+  insert into cb.events (actor, project, kind, summary)
+  values (a, p, 'note', format('closing cards on their own PR''s merge: %s for %s%s', v, p,
+          coalesce('; tags that pass the priority gate: ' || nullif(array_to_string(tg, ', '), ''), case when tg is not null then '; no tags pass the priority gate' else '' end)));
+  return v;
+end $$;

@@ -11,6 +11,7 @@ import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import { codexPreseed } from './trust.ts';
 import { join } from 'node:path';
 import { checkedEffort } from './effort.ts';
+import { refuseTooBig, sendInParts } from './herdr-prompt.ts';
 
 /** Never a Claude model name: spec section 3 (catches a copy-paste when `agent` changes but `model` does not). */
 export const CLAUDE_MODEL_NAMES = ['opus', 'sonnet', 'haiku', 'fable'] as const;
@@ -105,11 +106,16 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
     promptText: codexPromptText,
 
     // herdr types the text and submits it; it refuses with agent_blocked before sending a byte while a dialog is open, and a
-    // busy turn takes it as a steer. Any failure throws, so the relay does not advance and the message retries.
-    async deliver(seat, text) {
+    // busy turn takes it as a steer. Any failure throws, so the relay does not advance and the message retries. #6667: a
+    // long text goes in parts (one herdr argument has a size limit), each submitted on its own.
+    async deliver(seat, text, opts) {
       if (!seat.herdrName) throw new Error('no herdr name for this codex seat');
-      const r = run(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, codexPromptText(text)], 15_000);
-      if (r.error || r.status !== 0) throw new Error(`herdr agent prompt failed (exit ${r.status}): ${String(r.error?.message ?? r.stderr ?? '').replace(/\s+/g, ' ').slice(0, 120)}`);
+      const name = seat.herdrName;
+      return sendInParts(text, opts?.raw, (part) => {
+        const r = run(seat.herdr ?? null, ['agent', 'prompt', name, codexPromptText(part)], 15_000);
+        refuseTooBig(r);
+        if (r.error || r.status !== 0) throw new Error(`herdr agent prompt failed (exit ${r.status}): ${String(r.error?.message ?? r.stderr ?? '').replace(/\s+/g, ' ').slice(0, 120)}`);
+      });
     },
 
     // The pane's agent is the only liveness signal Codex gives. Unknown outcomes count as alive (as for Claude), so a
