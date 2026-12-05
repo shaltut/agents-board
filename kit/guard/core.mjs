@@ -1223,7 +1223,26 @@ function shellStrings(w, name) {
   return at;
 }
 const PRINTERS = new Set(['echo', 'printf', 'write-host', 'write-output']);
+// #6375 review: whether no $( ) and no backtick in the whole text can expand: each stands inside '...', read as bash and
+// PowerShell both read it. Anything this plain scan cannot read for both shells answers false (read as on main): a backslash,
+// $' or a # outside '...', a backtick or $( outside '...', a curly quote (PowerShell's quote too), a heredoc or here-string (<<,
+// whose body quotes nothing), or a quote left open. One pass. subsQuiet carries the answer into the one runnerArg that
+// scanCommands builds next (set and cleared around that call)
+let subsQuiet = false;
+function substitutionsQuoted(text) {
+  if (/[\u2018-\u201F]|<</.test(text)) return false;
+  let single = false, double = false;
+  for (let k = 0; k < text.length; k++) {
+    const c = text[k];
+    if (single) { if (c === "'") single = false; continue; }
+    if (c === '\\' || c === '`' || c === '#' || (c === '$' && /['(\s]/.test(text[k + 1] ?? ' '))) return false;
+    if (c === '"') double = !double;
+    else if (c === "'" && !double) single = true;
+  }
+  return !single && !double;
+}
 function runnerArg(raw, w, name, piped) {
+  const quiet = subsQuiet;
   const stringAt = shellStrings(w, name);
   const seen = []; // seen[k]: which runners are among the names of words 0 .. k-1
   let s = { shellC: false, cmd: false, herdr: false, rest: false, string: false, watch: false };
@@ -1266,7 +1285,7 @@ function runnerArg(raw, w, name, piped) {
       if (expandsIn(raw[i], true) || expandsIn(raw[i], false)) return prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true;
       // only inside '...', which the shell keeps as written: a printer prints it, and code that can start no process keeps it as
       // text (python3 -c 'x="```"'). Any other program may hand it to a shell (os.system("git $(echo push) ...")): read whole
-      return !(prints[i] || codeRunsNothing(heads[i], flag, w[i]));
+      return !(quiet && (prints[i] || codeRunsNothing(heads[i], flag, w[i])));
     }
     return runsAll;
   };
@@ -1343,7 +1362,9 @@ const byName = (names) => (_w, name, i) => names.has(name[i]);
 // what it prints runs: its quoted words are read as code, as they are where a message command stands bare before the pipe
 const COULD_RUN_STDIN = /sh|ksh|zsh|pwsh|powershell|cmd|iex|invoke-expression|script|source|(?:^|[\s;&|(){}])\.(?=\s|$)/i;
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
-  const text = dropEmptyTicks(dotTargets(stripMessages(String(cmd ?? ''), nested))).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
+  const typed = dropEmptyTicks(dotTargets(stripMessages(String(cmd ?? ''), nested)));
+  const quiet = substitutionsQuoted(typed); // #6375 review: read before backticks become $
+  const text = typed.replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
   const matches = [...text.matchAll(SEGMENT)];
   const segs = matches.map((m) => {
     const raw = m[0].match(WORD) ?? [];
@@ -1378,7 +1399,9 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     if (hits > MAX_COMMANDS_PER_SEGMENT) {
       throw new Error(`${hits} ${[...names].join('/')} commands in one command segment are more than the guard reads (${MAX_COMMANDS_PER_SEGMENT}): split the command`);
     }
+    subsQuiet = quiet;
     const isCommand = quoted(raw, w, name, piped[k] || fed || feeds(k));
+    subsQuiet = false;
     for (let i = 0; i < w.length; i++) {
       const kind = /["'\\]/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i);
       if (kind) {
@@ -8618,18 +8641,24 @@ function revealedByLine(text, shell) {
 }
 
 export function evaluate(req) { // F5: the verdict lasts one evaluate
-  // #6375: where the hook says PowerShell, a single-quoted here-string is written as the '...' string it is
-  const ps = req?.tool === 'shell' && req.shell === 'powershell' && typeof req.command === 'string';
+  // #6375: where the tool itself is PowerShell (psTool: the Claude PowerShell tool, OpenCode's powershell tool; never a shim's
+  // guess from the platform, whose command may run under bash), a single-quoted here-string is written as the '...' string it is
+  const ps = req?.tool === 'shell' && req.shell === 'powershell' && req.psTool === true && typeof req.command === 'string';
   try { return evaluateOne(ps ? { ...req, command: psHereStrings(req.command) } : req); } finally { fedWhole = false; stripLast = null; }
 }
 // #6375: PowerShell's @'<line end>...<line end>'@ holds every character as written, a ' too ("it's"), and the readers took its
 // first inner ' for the close (cb huddle say 7 @' ... it's a reboot ... '@ was read as a reboot). Each one is rewritten as the same
 // string in '...' form, an inner ' doubled (PowerShell's own escape), so every reader sees one literal word. Only where PowerShell
 // opens one: outside quotes and comments, @' followed by blanks and a line end, closed by a line that starts with '@. A @"..."@
-// here-string expands $( ) and is left as written, only stepped over. One pass
+// here-string expands $( ) and is left as written, only stepped over. One pass.
+// Fail closed (review): where PowerShell may read the text another way than this scan, nothing is rewritten and the text is
+// judged as written, as on main: a lone carriage return (a line end to PowerShell), a curly quote (‘ ’ ‚ ‛ “ ” „ are quotes to
+// PowerShell, and ’@ closes a here-string), a # that may start a comment where the scan cannot tell (after = or , or inside a
+// word), a @' that does not start a token, or a $( inside "..." (whose own quotes nest)
 const HERE_HEAD = /[ \t]*\r?\n/y;
+const PS_UNSURE = /\r(?!\n)|[‘-„]/;
 function psHereStrings(text) {
-  if (!text.includes("@'")) return text;
+  if (!text.includes("@'") || PS_UNSURE.test(text)) return text;
   let out = '', from = 0;
   const lineEnd = (k) => { const n = text.indexOf('\n', k); return n < 0 ? text.length : n; };
   const closing = (k, q) => { // the index of the \n before a line that starts with q@, at or after k
@@ -8639,10 +8668,14 @@ function psHereStrings(text) {
   for (let k = 0; k < text.length; k++) {
     const c = text[k];
     if (c === '`') { k++; continue; }
-    if (c === '#' && (k === 0 || /[\s;|&(){}]/.test(text[k - 1]))) { k = lineEnd(k); continue; }
+    if (c === '#') {
+      if (k === 0 || /[\s;|&(){}]/.test(text[k - 1])) { k = lineEnd(k); continue; }
+      return text;
+    }
     if (c === '<' && text[k + 1] === '#') { const e = text.indexOf('#>', k + 2); if (e < 0) break; k = e + 1; continue; }
     if (c === '@' && (text[k + 1] === "'" || text[k + 1] === '"')) {
       const q = text[k + 1];
+      if (k > 0 && !/[\s(=,;|&{]/.test(text[k - 1])) return text;
       HERE_HEAD.lastIndex = k + 2;
       if (HERE_HEAD.test(text)) {
         const start = HERE_HEAD.lastIndex;
@@ -8658,7 +8691,12 @@ function psHereStrings(text) {
       }
     }
     if (c === "'") { const e = text.indexOf("'", k + 1); if (e < 0) break; k = e; continue; } // '' is a close and an open: the same
-    if (c === '"') { let e = k + 1; while (e < text.length && text[e] !== '"') e += text[e] === '`' ? 2 : 1; k = e; continue; }
+    if (c === '"') {
+      let e = k + 1;
+      while (e < text.length && text[e] !== '"') { if (text[e] === '$' && text[e + 1] === '(') return text; e += text[e] === '`' ? 2 : 1; }
+      k = e;
+      continue;
+    }
   }
   return out + text.slice(from);
 }

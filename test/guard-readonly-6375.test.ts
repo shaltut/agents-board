@@ -340,6 +340,20 @@ test('#6375 (17): backticks and $( inside single quotes are literal: no command,
   assert.deepEqual(misjudged(allowed, refused), []);
 });
 
+// The review of (17): quoting the plain scan cannot read for both shells ($'...', a ' inside a backtick pair, PowerShell's curly
+// quotes) hid a real $( ). Each wrapper around each payload stays refused, as on main
+test('#6375 (17c): a $( ) that only looks single-quoted is still read', () => {
+  const wrap = (p: string) => [`echo $'\\''"$(${p})"$'\\''`, `echo \`'\`"$(${p})"''`, `echo '’"$(${p})"‘'`, `echo “'”"$(${p})"''`,
+    `python3 -c '’"$(${p})"‘'`];
+  const payloads: [string, string[]][] = [['git push -f origin feat', ['builder', 'lead', 'reviewer']], ['git push', ['builder', 'reviewer']],
+    ['git push origin HEAD', ['reviewer']], ['gh pr merge 1', ['builder', 'reviewer']], ['gh api repos/o/r/pulls/1/merge -X PUT', ['builder', 'reviewer']],
+    ['az repos pr update --id 1 --status completed', ['builder', 'reviewer']], ['git -c core.sshCommand=x fetch', ['reviewer']]];
+  const wrong = payloads.flatMap(([p, roles]) => wrap(p).flatMap((c) => roles.flatMap((role) => [undefined, 'bash', 'powershell']
+    .filter((shell) => evaluate({ tool: 'shell', command: c, role, ...(shell ? { shell, psTool: shell === 'powershell' } : {}), protectedBranches: ['main'] }).allow)
+    .map((shell) => `${role}/${shell ?? '-'} must refuse: ${c}`))));
+  assert.deepEqual(wrong, []);
+});
+
 test('#6375 (17b): an empty backtick pair runs nothing, so it fills in no program', () => {
   const allowed = ['echo "``"', 'echo "` `"', 'echo "a``b" "``"', 'printf "%s\\n" "```text" "```"'];
   const refused = ['echo "`$G` `$H`"', 'echo "``$G $H``" | sh', '`` `$G $H`', '"``$G" "$H"', '``$G $H', 'echo x; `$G` `$H` origin main'];
@@ -375,7 +389,7 @@ test('#6375 (11): "git WORD ... main" in a python heredoc body that runs nothing
 });
 
 test('#6375 (19): a PowerShell single-quoted here-string is one literal string, quotes inside it too', () => {
-  const ps = (command: string, role = 'lead', shell: string | undefined = 'powershell') => evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
+  const ps = (command: string, role = 'lead') => evaluate({ tool: 'shell', command, role, shell: 'powershell', psTool: true, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
   const R = 're' + 'boot', S = 'shut' + 'down';
   const say = (body: string, nl = '\n') => `cb huddle say 7 @'${nl}${body.split('\n').join(nl)}${nl}'@`;
   const prose = `Board lead, back after the PC ${R} (08:46Z):\n1. The builder's WIP is kept; it's "safe".\n2. a "b's" c, then a ${S} and ${R}\nit's a ${R}\ndon't ${R}`;
@@ -390,6 +404,34 @@ test('#6375 (19): a PowerShell single-quoted here-string is one literal string, 
   const wrong = [...allowed.filter((c) => !ps(c).allow).map((c) => `must allow: ${c} :: ${ps(c).reason}`), ...refused.filter((c) => ps(c).allow).map((c) => `must refuse: ${c}`)];
   // bash (or a shell not named) reads @' as @ and a '...' string: the quote in it's closes it and the next line runs
   for (const shell of ['bash', 'unknown']) if (evaluate({ tool: 'shell', command: `cb huddle say 7 @'\nit's a\n${R}\n'@`, role: 'lead', ...(shell === 'bash' ? { shell } : {}) }).allow) wrong.push(`must refuse in ${shell}`);
+  assert.deepEqual(wrong, []);
+});
+
+// The review of the shape 19 rewrite: where PowerShell reads the text another way than the scan, or the tool is not PowerShell
+// itself, nothing is rewritten and the command is judged as written, as on main
+test('#6375 (19b): a here-string the scan cannot be sure of, or a shell guessed from the platform, is judged as written', () => {
+  const asPs = (command: string, role: string, psTool = true) => evaluate({ tool: 'shell', command, role, shell: 'powershell', ...(psTool ? { psTool } : {}), protectedBranches: ['main'] }) as { allow: boolean };
+  const push = 'git push -f origin feat', kill = 'Stop-Process -Name node';
+  const rows: [string, string[]][] = [
+    // S1: a lone carriage return ends a PowerShell line, so '@ after one closes the here-string
+    [`Write-Output @'\nhi\r'@; ${push} <#\n'@ #>`, ['builder', 'reviewer', 'lead']], [`Write-Output @'\nhi\r'@; gh pr merge 1 <#\n'@ #>`, ['builder', 'reviewer']],
+    // S2: a curly quote opens a PowerShell string, so the @' inside it opens nothing
+    [`Write-Output ‘@'\n${kill}\n'@'`, ['builder', 'reviewer', 'lead']], [`Write-Output “@'\n${kill}\n'@'`, ['builder', 'reviewer', 'lead']],
+    // S3: # after = starts a comment
+    [`$x=#@'\n${kill}\n'@'`, ['builder', 'reviewer', 'lead']], [`$x,#@'\n${kill}\n'@'`, ['builder', 'reviewer', 'lead']],
+    // and a @' glued to a word, a $( ) inside "..." before it
+    [`x@'\n${kill}\n'@'`, ['builder', 'reviewer', 'lead']], [`echo "$('a')" @'\nit's\n'@; ${push}`, ['builder', 'reviewer', 'lead']],
+  ];
+  const wrong = rows.flatMap(([c, roles]) => roles.filter((r) => asPs(c, r).allow).map((r) => `${r} must refuse: ${JSON.stringify(c)}`));
+  // S4: a shim that says powershell from the platform alone (codex, agy) sends no psTool: bash may run the line
+  const s4 = `echo @'\nit's; ${push}\n'@'`;
+  for (const r of ['builder', 'reviewer', 'lead']) if (asPs(s4, r, false).allow) wrong.push(`${r} must refuse without psTool: ${JSON.stringify(s4)}`);
+  // S5: a here-string handed to iex or a script block gets the verdict the same text without an apostrophe gets (an old gap,
+  // not widened)
+  for (const [a, b] of [[`$s=@'\nit's ${push}\n'@; iex $s`, `$s=@'\nit is ${push}\n'@; iex $s`],
+    [`& ([scriptblock]::Create(@'\nit's ${push}\n'@))`, `& ([scriptblock]::Create(@'\nit is ${push}\n'@))`]]) {
+    for (const r of ['builder', 'reviewer']) if (asPs(a, r).allow !== asPs(b, r).allow) wrong.push(`${r} judges the apostrophe apart: ${JSON.stringify(a)}`);
+  }
   assert.deepEqual(wrong, []);
 });
 
