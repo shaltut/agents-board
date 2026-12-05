@@ -172,7 +172,7 @@ test('a sibling repo whose open PRs cannot be read holds each own card with a no
   const f = fakeGh(() => [merged(44, { body: `Fixes #${c}` })], { [R2]: () => new Error(`gh repos/${R2}/pulls: HTTP 404: Not Found`) });
   assert.equal((await poll(f, watch)).ok, true);
   assert.equal(await status(sql, c), 'next');
-  assert.match((await notes(sql, c)).at(-1)!, new RegExp(`^\\[GitHub\\] widgets PR #44 merged; #${c} stays open: the open PRs of reader could not be read, so another PR of its own may be open there\\. Check, then cb done ${c} --pr ${WEB}/pull/44$`));
+  assert.match((await notes(sql, c)).at(-1)!, new RegExp(`^\\[GitHub\\] widgets PR #44 merged; #${c} stays open: the open PRs of reader could not be read, so another PR of its own may be open there\\. Check \\(and, for a P0/P1, its dev proof\\), then cb done ${c} --pr ${WEB}/pull/44$`));
   assert.notEqual((await sql`select value from cb.settings where key = ${'github:' + R}`)[0].value.since, T0, 'the checkpoint moved');
 });
 

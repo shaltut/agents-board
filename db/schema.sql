@@ -8929,7 +8929,7 @@ begin
       perform cb.log(t.project, format('%s; #%s stays open: %s of its own is still open', lead, t.id, held), t.id::text, '{}', a);
     elsif unread is not null then
       outcome := 'unread';
-      perform cb.log(t.project, format('%s; #%s stays open: the open PRs of %s could not be read, so another PR of its own may be open there. Check, then cb done %s --pr %s',
+      perform cb.log(t.project, format('%s; #%s stays open: the open PRs of %s could not be read, so another PR of its own may be open there. Check (and, for a P0/P1, its dev proof), then cb done %s --pr %s',
         lead, t.id, unread, t.id, coalesce(link ->> 'pr', 'PR #' || pr)), t.id::text, '{}', a);
     elsif pj.lvl = 'p2' and t.priority in ('P0', 'P1') and tag is null then
       outcome := 'priority';
