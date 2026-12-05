@@ -271,24 +271,30 @@ test('freeLane: the lowest lane no running job holds, none when all are taken', 
 test('boardHello: a board older than the runner keeps runner.json and the 3-argument hello; a refused setting goes back to the board', async () => {
   const text = cfgWith({ steps: [['a']], db: true, env: dbEnv }, lanes(2, { slots: 4 }));
   const file = loadConfig(text);
-  // a stand-in for the board: records each call, answers cb.runner_hello with 3 ended jobs and cb.runner_settings with row
-  const fake = (row: object | undefined, fail: { read?: string; hello6?: string } = {}) => {
+  // a stand-in for the board: records each call, answers cb.runner_hello with 3 ended jobs and cb.runner_settings with row.
+  // #6698: hello is the parameters the board's cb.runner_hello takes, by name: a call naming one it does not take is
+  // refused as Postgres refuses it (42883, undefined function), whatever the count. Default: today's board
+  const HELLO_NOW = ['runner', 'log_url', 'recipes', 'slots', 'db_lanes', 'setting_refused', 'caps'];
+  const fake = (row: object | undefined, fail: { read?: string; hello?: string[] } = {}) => {
     const calls: { fn: string; args: Record<string, unknown> }[] = [];
+    const takes = new Set(fail.hello ?? HELLO_NOW);
     const board = async (fn: string, args: Record<string, unknown>) => {
       calls.push({ fn, args });
       if (fn === 'runner_settings' && fail.read) throw Object.assign(new Error('x'), { code: fail.read });
-      if (fn === 'runner_hello' && Object.keys(args).length === 6 && fail.hello6) throw Object.assign(new Error('x'), { code: fail.hello6 });
+      if (fn === 'runner_hello' && Object.keys(args).some((k) => !takes.has(k))) throw Object.assign(new Error('x'), { code: '42883' });
       return fn === 'runner_hello' ? 3 : row ?? null;
     };
     return { board, calls };
   };
+  const helloArgs = (f: ReturnType<typeof fake>) => f.calls.filter((c) => c.fn === 'runner_hello').map((c) => Object.keys(c.args).sort().join(','));
   const said: string[] = [], say = (m: string) => said.push(m);
   // the board's setting fits: run it, report it, no refusal
   let f = fake({ slots_set: 12, lanes_set: null });
   let r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
   assert.deepEqual([r.cfg.slots, r.cfg.dbLanes, r.ended, r.fromBoard], [12, 2, 3, true]);
   const sent = f.calls[1]!.args;
-  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused], [12, 2, null]);
+  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused, sent.caps], [12, 2, null, ['pr', 'fresh']]);
+  assert.equal(f.calls.length, 2, 'one hello on a board that takes it');
   // a setting runner.json cannot take (9 lanes on a file with one shared stack): runner.json's counts, and the reason
   // in the hello for the page
   const shared = cfgWith({ steps: [['a']], db: true, env: { TEST_STACK_PROJECT: 'it', TEST_STACK_PG_PORT: '55432' } }, { slots: 4 });
@@ -304,9 +310,15 @@ test('boardHello: a board older than the runner keeps runner.json and the 3-argu
   assert.equal(said.length, 1);
   assert.match(said[0]!, /board is older than this runner.*4 slots and 2 DB lane/);
   // the read there but the hello still the old one (undefined function): the same
-  f = fake({ slots_set: 12, lanes_set: null }, { hello6: '42883' });
-  r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
-  assert.deepEqual([r.cfg.slots, f.calls.length, Object.keys(f.calls[2]!.args).length], [4, 3, 3]);
+  const OLD = 'log_url,recipes,runner';
+  for (const hello of [['runner', 'log_url', 'recipes'], HELLO_NOW.filter((p) => p !== 'caps')]) { // 3 parameters; before caps (#6388)
+    said.length = 0;
+    f = fake({ slots_set: 12, lanes_set: null }, { hello });
+    r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
+    assert.deepEqual([r.cfg, r.ended, r.fromBoard], [file, 3, false], hello.join(','));
+    assert.deepEqual(helloArgs(f), [[...HELLO_NOW].sort().join(','), OLD], 'today\'s hello refused, then the old one taken');
+    assert.match(said.join('\n'), /board is older than this runner.*4 slots and 2 DB lane/);
+  }
   // anything else still stops the start
   f = fake(undefined, { read: '28P01' });
   await assert.rejects(boardHello(f.board, 'pc', 'http://h:1', text, file, say));
