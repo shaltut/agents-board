@@ -42,6 +42,11 @@ test('#6704: a project with a squad and no supervisor: never run (no since), sto
   assert.deepEqual([d.holder, d.projects], ['box pid 7', ['sv']]);
   assert.equal((await sup`select cb.lease_renew('supervisor', ${token}) as ok`)[0].ok, false, 'a released token renews nothing');
   assert.equal((await sup`select cb.lease_release('supervisor', ${token}) as ok`)[0].ok, false, 'nor releases again');
+  // a supervisor that stalled past its lease and then stopped cleanly: down since its lease ran out, not since the stop
+  const late = await take(sup);
+  await sql`update cb.leases set expires_at = now() - interval '1 hour'`;
+  assert.equal((await sup`select cb.lease_release('supervisor', ${late}) as ok`)[0].ok, true);
+  assert.ok(near((await down(sql)).since, Date.now() - 3_600_000), 'the outage began when the lease ran out');
   await take(sup);
   assert.equal(await down(sql), null, 'a new start takes it at once');
   // a supervisor that died: down since its lease ran out

@@ -253,6 +253,20 @@ test('#6704: with no supervisor running, cb sessions says so first, and cb pendi
   assert.doesNotMatch(cb(['sessions', 'plain']).out, /supervisor/);
 });
 
+test('#6704: a board without cb.supervisor_down (older than this cb): cb sessions and cb pending work as before', dbOnly('drops a function'), async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('iris')`;
+  const [{ def }] = await sql`select pg_get_functiondef('cb.supervisor_down(text, text)'::regprocedure) as def`;
+  await sql`drop function cb.supervisor_down(text, text)`;
+  try {
+    for (const args of [['sessions', 'iris'], ['pending', 'iris']]) {
+      const r = cb(args);
+      assert.equal(r.code, 0, `${args[0]}: ${r.err}`);
+      assert.doesNotMatch(r.out, /supervisor/);
+    }
+  } finally { await sql.unsafe(def); }
+});
+
 test('cb tell sends to one session and says whether it is live', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;

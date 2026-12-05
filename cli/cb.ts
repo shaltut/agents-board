@@ -682,7 +682,7 @@ async function run(): Promise<unknown> {
     }
     case 'sessions': {
       const rows: any = await call('sessions_overview', { project: args[0] ?? sessionProject ?? null });
-      const down: any = await call('supervisor_down', { project: args[0] ?? sessionProject ?? null }); // #6704
+      const down: any = await supervisorDown({ project: args[0] ?? sessionProject ?? null }); // #6704
       const idle = (r: any) => (r.last ? (Date.now() - +new Date(r.last.at)) / 60000 : Infinity);
       const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable || r.stuck);
       const out = open.map((r: any) => {
@@ -1180,7 +1180,7 @@ ${body}`, json: pg };
     case 'pending': {
       const rows: any = await call('answers_pending', { project: args[0] ?? sessionProject });
       // #6704: a lead or the owner is told first when no supervisor runs for a project of theirs with a squad
-      const down: any = await call('supervisor_down', { project: args[0] ?? sessionProject ?? null, actor });
+      const down: any = await supervisorDown({ project: args[0] ?? sessionProject ?? null, actor });
       const head = down ? supervisorDownWords(down) + '\n' : '';
       const ids = rows.map((q: any) => q.parent_id).filter(Boolean);
       const parents = new Map((ids.length ? await call('questions_brief', { ids }) : []).map((p: any) => [p.id, p]));
@@ -1294,6 +1294,13 @@ ${body}`, json: pg };
       throw new Error(unknownCommand(cmd!));
   }
 }
+
+/** #6704: cb.supervisor_down; null on a board older than it (42883 on the database, its bridge refuses the unknown
+ *  name), so cb sessions and cb pending work there as before. */
+const supervisorDown = (args: { project: string | null; actor?: string }) => call('supervisor_down', args).catch((e: any) => {
+  if (e?.code !== '42883' && !/^unknown board function supervisor_down\b/.test(String(e?.message))) throw e;
+  return null;
+});
 
 // The schema's errors name the problem; these add the command that fixes it.
 const HINTS: [RegExp, string][] = [

@@ -7378,8 +7378,9 @@ create function cb.lease_release(name text, token uuid) returns boolean language
 begin
   perform cb._supervisor_only();
   -- #6704: the row stays, run out now under a token nobody holds, so cb.supervisor_down can say since when it is down
-  -- (a take finds it run out, as before; the released token renews and releases nothing)
-  update cb.leases x set expires_at = now(), token = gen_random_uuid() where x.name = name and x.token = token;
+  -- (a take finds it run out, as before; the released token renews and releases nothing). One that had already run out
+  -- keeps that time: the outage began then
+  update cb.leases x set expires_at = least(x.expires_at, now()), token = gen_random_uuid() where x.name = name and x.token = token;
   return found;
 end $$;
 
