@@ -4781,7 +4781,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   // #6622: what a bash -c or eval string runs holds backtick pairs bash runs too: read as written, then with them as $( )
   const followWith = (text, kind = 'code') => {
     const ticked = bashTicks(text);
-    return followText(text, kind) ?? (ticked === text ? null : followText(ticked, kind));
+    return followText(text, kind) ?? (ticksWorth(ticked, text) ? followText(ticked, kind) : null);
   };
   const followText = (text, kind) => {
     // #4844: the seat-variable walk of env reads the words as typed, where a command string is one word
@@ -4918,7 +4918,8 @@ function tickEnd(text, i) {
 // the pair from i to end as $( ): the body unescaped as bash does (a double quote only where the pair stands in double quotes), and
 // read the same way itself
 function tickPair(text, i, end, quoted, shell, depth) {
-  const body = text.slice(i + 1, end).replace(quoted ? /\\([\x60\\$\x22])/g : /\\([\x60\\$])/g, '$1');
+  const raw = text.slice(i + 1, end); // most pairs hold no backslash: an 800 KB note of them is read in time (#4932)
+  const body = !raw.includes('\\') ? raw : raw.replace(quoted ? /\\([\x60\\$\x22])/g : /\\([\x60\\$])/g, '$1');
   return '$(' + (depth < TICK_DEEPEST ? bashTicks(body, shell, depth + 1) : body) + ')';
 }
 // an unquoted heredoc body: the outer shell expands its pairs wherever they stand, quotes being plain text there
@@ -5018,6 +5019,12 @@ function bashTicks(text, shell, depth = 0) {
     }
   }
   return from ? out + text.slice(from) : text;
+}
+// the second reading is walked only where it could find something the first did not: a launcher, a carrier or env named in it, with
+// the quotes and backslashes taken out as the walk does. A long note of backticks that names none costs no second walk (#4932)
+function ticksWorth(read, written) {
+  if (read === written) return false;
+  return [read, unhide(read.replace(/[\x22\x27]/g, ''))].some((t) => FRESH_NAME.test(t) || CODE_CARRIER.test(t) || FRESH_FIND_WORD.test(t) || /env|win32|wmic/i.test(t));
 }
 const freshEnv = (raw, hosts, role = null, deployHost) => {
   const joined = joinLines(raw);
@@ -7150,7 +7157,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
   const ticked = bashTicks(spared, shell); // #6622: a second reading, which only adds refusals
   const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(spared, hostList, role, deployHost)
-    ?? (ticked === spared ? null : freshEnv(ticked, hostList, role, deployHost));
+    ?? (ticksWorth(ticked, spared) ? freshEnv(ticked, hostList, role, deployHost) : null);
   if (seatVars) return seatVars;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
