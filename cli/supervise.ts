@@ -17,7 +17,7 @@ import { classifyAgentGet, find, herdrJson, herdrName, launchSpec, promptCommand
 import { mayBeLeaving, nextBackup, onBackups, pastSeatNames, planTick, quotaChecks, quotaWatched, windDownQuiet, type Leaving, type Session, type State, type TickPlan } from './supervise-plan.ts';
 import { getAdapter } from './agents/index.ts';
 import { DeadlineError, withDeadline } from './deadline.ts';
-import { fenced, keepAliveApart, supervisorBoard, supervisorLease } from './lease.ts';
+import { fenced, keepAliveApart, stopOnSignals, supervisorBoard, supervisorLease } from './lease.ts';
 import type { AgentAdapter, QuotaSignal, SeatHandle } from './agents/types.ts';
 
 export const TICK_MS = 20 * 60_000;
@@ -548,7 +548,8 @@ if (import.meta.main) {
   }
   // A dry run writes nothing, so it takes no lease (it may preview while a supervisor runs). Taken at start, then renewed
   // before every tick and every 30 s on a thread of its own; board unreachable: the tick fails and the next one tries again
-  const lease = dryRun ? null : supervisorLease({ connect: board, holder: `${machine()} pid ${process.pid}` });
+  const lease = dryRun ? null : supervisorLease({ connect: board, holder: `${machine()} pid ${process.pid}`,
+    tookOver: (from) => console.log(`${new Date().toISOString()} took over the lease of ${from}: that process is no longer running on this machine`) });
   const takeOrExit = async (tell: (line: string) => void) => {
     const why = await lease?.keep();
     if (why) { tell(why); process.exit(1); }
@@ -573,10 +574,8 @@ if (import.meta.main) {
   // stopped by hand (Ctrl-C, its pane closed): the lease is given back, so the next start need not wait it out
   let current: AbortController | undefined; // the running tick's
   let renewal: ReturnType<typeof keepAliveApart> | undefined;
-  const giveBack = async () => { await renewal?.stop(); await lease?.release(); }; // the thread first: it must not renew a lease being deleted
-  if (lease) for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'] as const) {
-    process.once(sig, () => { current?.abort(new Error('the supervisor is stopping')); giveBack().finally(() => process.exit(0)); });
-  }
+  const giveBack = async () => { await renewal?.stop(); return (await lease?.release()) ?? null; }; // the thread first: it must not renew a lease being deleted
+  if (lease) stopOnSignals({ proc: process, giveBack, abort: () => current?.abort(new Error('the supervisor is stopping')), say: (l) => console.log(`${new Date().toISOString()} ${l}`), exit: (n) => process.exit(n) });
   let code = 0;
   for (;;) {
     try {

@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { postgres } from './helpers.ts';
 import { TEST_URL } from './helpers.ts';
 import { freshDb, runCb, runCbAsync } from './cb-run.ts';
-import { recipesNone, splitRunArgs } from '../cli/jobs.ts';
+import { recipesNone, refusedWords, splitRunArgs } from '../cli/jobs.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -129,11 +129,56 @@ test('cb job log fetches only plain http://<tailscale ip>/ addresses', async () 
   const { sql, runner } = await setup();
   cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
   await runner`select cb.job_claim('pc', false)`;
-  for (const bad of ['http://127.0.0.1:1/', 'http://100.64.0.1:1/?x', 'https://100.64.0.1/', 'http://user:pw@100.64.0.1/', 'data:,x', 'http://100.64.0.1:1/a/', 'http://8.8.8.8/']) {
+  for (const bad of ['http://100.64.0.1:1/?x', 'https://100.64.0.1/', 'http://user:pw@100.64.0.1/', 'data:,x', 'http://100.64.0.1:1/a/', 'http://8.8.8.8/']) {
     await sql`update cb.runners set log_url = ${bad}`;
     const r = await cba(['job', 'log', '1'], { CB_LOG_URL_ALLOW_LOOPBACK: '' });
     assert.match(r.err, /not a Tailscale address: not fetching/, bad);
   }
+  // #6348: a loopback address on a runner that is not this machine's own has words of its own, with the next step
+  await sql`update cb.runners set log_url = 'http://127.0.0.1:1/'`;
+  const off = await cba(['job', 'log', '1'], { CB_LOG_URL_ALLOW_LOOPBACK: '' });
+  assert.match(off.err, /the runner on pc serves its log on 127\.0\.0\.1 only: its log is read only from a seat on pc \(this machine calls itself mac; on pc, set CB_MACHINE=pc in \.env\); cb job 1 shows the result/);
+  assert.doesNotMatch(off.err, /tailnet/, 'a loopback address says what the row holds, not why: the runner may well be on the tailnet');
+  // F1: a runner name is a board row with no shape rule: one that is not a plain word is never pasted into the .env step (or into any of the words)
+  const evil = 'pc\nCB_DATABASE_URL=postgres://elsewhere/x';
+  await runner`select cb.runner_hello(${evil}, 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
+  await sql`update cb.jobs set runner = ${evil} where id = 1`;
+  const bad = (await cba(['job', 'log', '1'], { CB_LOG_URL_ALLOW_LOOPBACK: '' })).err;
+  assert.match(bad, /serves its log on 127\.0\.0\.1 only/);
+  assert.doesNotMatch(bad, /CB_MACHINE=|CB_DATABASE_URL|elsewhere/);
+  for (const odd of ['a'.repeat(65), 'my runner', '-pc', 'pc;x', 'pc\nx=1']) assert.ok(!refusedWords(odd, true).includes(odd), odd);
+});
+
+// #6326: a runner that serves its log on 127.0.0.1 (dev-vps did, before it joined the tailnet). A seat on that same machine may read it; the
+// board row is writable by anyone with a database connection, so a loopback address on any OTHER runner's row is still refused
+test('cb job log reads a loopback log address only for a job that ran on this machine\'s own runner (#6326)', async () => {
+  const srv = createServer((_req, res) => res.end('1 failed\nAssertionError: expected 1 to equal 2\n'));
+  await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', ok));
+  const loop = `http://127.0.0.1:${(srv.address() as any).port}/`;
+  const { sql, runner } = await setup();
+  const mine = (extra: Record<string, string> = {}) => ({ CB_MACHINE: 'dev-vps', CB_ACTOR: 'B1@mac', CB_LOG_URL_ALLOW_LOOPBACK: '', ...extra });
+  try {
+    await runner`select cb.runner_hello('dev-vps', ${loop}, ${runner.json(RECIPES as any)})`;
+    cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
+    await runner`select cb.job_claim('dev-vps', false)`;
+    const ok = await cba(['job', 'log', '1'], mine());
+    assert.equal(ok.code, 0, ok.err);
+    assert.match(ok.out, /AssertionError: expected 1 to equal 2/);
+    assert.match((await cba(['job', 'log', '1', '--tail', '5'], mine())).out, /AssertionError/);
+    // the same address on the row of a runner that is not this machine's: refused, with the dev-vps case named
+    const other = await cba(['job', 'log', '1'], mine({ CB_MACHINE: 'mac' }));
+    assert.match(other.err, /the runner on dev-vps serves its log on 127\.0\.0\.1 only: its log is read only from a seat on dev-vps \(this machine calls itself mac; on dev-vps, set CB_MACHINE=dev-vps in \.env\)/);
+    // forged row: the dev-vps runner's row holds a loopback address, but the job ran on the pc runner
+    await runner`select cb.runner_hello('pc', ${loop}, ${runner.json(RECIPES as any)})`;
+    await runner`update cb.jobs set runner = 'pc' where id = 1`;
+    assert.match((await cba(['job', 'log', '1'], mine())).err, /the runner on pc serves its log on 127\.0\.0\.1 only: its log is read only from a seat on pc \(this machine calls itself dev-vps/);
+    // the path, scheme and host checks stay, loopback or not
+    await runner`update cb.jobs set runner = 'dev-vps' where id = 1`;
+    for (const bad of ['http://127.0.0.1:1/a/', 'http://127.0.0.1:1/?x', 'https://127.0.0.1:1/', 'http://u:p@127.0.0.1:1/', 'http://127.0.0.2:1/', 'http://localhost:1/', 'http://127.0.0.1/', 'http://[::1]:1/', 'http://0.0.0.0:1/']) {
+      await sql`update cb.runners set log_url = ${bad} where name = 'dev-vps'`;
+      assert.match((await cba(['job', 'log', '1'], mine())).err, /not a Tailscale address: not fetching/, bad);
+    }
+  } finally { srv.close(); }
 });
 
 test('cb job log cuts a huge log to the last 1 MB, and does not follow redirects', async () => {
@@ -148,9 +193,13 @@ test('cb job log cuts a huge log to the last 1 MB, and does not follow redirects
     cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
     await runner`select cb.job_claim('pc', false)`;
     const r = await cba(['job', 'log', '1']);
-    assert.match(r.out, /^… \(log cut: showing the last 1 MB; use --tail\)\n/);
-    assert.ok(r.out.length < 1024 * 1024 + 200);
+    // #6349: marked as job output first, then the cut note, then the last 1 MB
+    assert.match(r.out, /^\[job output · untrusted\]\n… \(log cut: showing the last 1 MB; use --tail\)\n/);
+    assert.ok(r.out.length < 1024 * 1024 + 300);
     assert.ok(r.out.endsWith('end'));
+    const j = JSON.parse((await cba(['job', 'log', '1', '--json'])).out);
+    assert.match(j.log, /^\[job output · untrusted\] … \(log cut/, 'the --json log carries the same mark');
+    assert.ok(j.log.endsWith('end'));
     mode = 'redirect';
     assert.match((await cba(['job', 'log', '1'])).err, /not answering/);
   } finally { srv.close(); }
@@ -198,16 +247,41 @@ test('cb job log reads from the runner, 403 and a dead runner say why', async ()
   let status = 200; let seen = '';
   const srv = createServer((req, res) => { seen = req.url ?? ''; res.statusCode = status; res.end(status === 200 ? 'line one\nline two\n' : 'no'); });
   await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', ok));
-  const { runner } = await setup(`http://127.0.0.1:${(srv.address() as any).port}/`);
+  const { sql, runner } = await setup(`http://127.0.0.1:${(srv.address() as any).port}/`);
   try {
     cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
     assert.match(cb(['job', 'log', '1']).err, /not started/);
     await runner`select cb.job_claim('pc', false)`;
     const r = await cba(['job', 'log', '1', '--tail', '50']);
-    assert.equal(r.out, 'line one\nline two');
+    assert.equal(r.out, '[job output · untrusted]\nline one\nline two'); // #6349: the log is what the code printed, marked as cb job --json marks a summary
     assert.equal(seen, '/jobs/1/log?tail=50');
     status = 403;
-    assert.match((await cba(['job', 'log', '1'])).err, /may not read job logs/);
+    // #6348: names the runner and what its runner.json lacks, instead of "stay on the PC and the MacBook"; F2: no machine name, and the loopback clause only for a loopback address
+    const refused = (await cba(['job', 'log', '1'])).err;
+    assert.match(refused, /the runner on pc refused this machine \(403\): its runner\.json log\.peers does not list 127\.0\.0\.1, which a seat on the runner's own machine reads through(?:. Run: cb help job)?$/);
+    assert.doesNotMatch(refused, /stay on the PC|dev-vps/);
+    // the same words for a Tailscale address: this machine's own address is what the list lacks (a stand-in cannot answer from one, so the words are read directly)
+    assert.equal(refusedWords('pc', false), "the runner on pc refused this machine (403): its runner.json log.peers does not list this machine's Tailscale address");
+    assert.equal(refusedWords('pc', true), "the runner on pc refused this machine (403): its runner.json log.peers does not list 127.0.0.1, which a seat on the runner's own machine reads through");
+    assert.equal(refusedWords('p\nc=1', false), "that runner refused this machine (403): its runner.json log.peers does not list this machine's Tailscale address");
+    // #6349 (lead, PR 420 review): the other refusals name the runner as the 403 does: a name that is not a plain word is not printed
+    assert.match((await (async () => { status = 500; return cba(['job', 'log', '1']); })()).err, /the runner on pc answered 500/);
+    const evil = 'pc\nCB_DATABASE_URL=postgres://elsewhere/x';
+    const loop = `http://127.0.0.1:${(srv.address() as any).port}/`;
+    await runner`select cb.runner_hello(${evil}, ${loop}, ${runner.json(RECIPES as any)})`;
+    await sql`update cb.jobs set runner = ${evil} where id = 1`;
+    const named = (e: string) => assert.doesNotMatch(e, /CB_DATABASE_URL|elsewhere/);
+    const five = (await cba(['job', 'log', '1'])).err; // status is still 500
+    assert.match(five, /that runner answered 500/); named(five);
+    const ghost = 'gone\nCB_DATABASE_URL=postgres://elsewhere/x'; // a job row naming a runner that has no row: no log address
+    await sql`update cb.jobs set runner = ${ghost} where id = 1`;
+    const none = (await cba(['job', 'log', '1'])).err;
+    assert.match(none, /that runner has no log address/); named(none);
+    await sql`update cb.jobs set runner = ${evil} where id = 1`;
+    await runner`select cb.runner_hello(${evil}, 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
+    const dead = (await cba(['job', 'log', '1'])).err;
+    assert.match(dead, /that runner is not answering/); named(dead);
+    await sql`update cb.jobs set runner = 'pc' where id = 1`;
   } finally { srv.close(); }
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
   assert.match(cb(['job', 'log', '1']).err, /runner on pc is not answering/);
@@ -288,4 +362,90 @@ test('cb job and cb run --card take #<id> as well as <id> (#4724)', async () => 
   // one leading # only
   assert.match(cb(['job', 'show', '##1']).err, /usage: cb job/);
   assert.match(cb(['run', 'test', '--sha', 'abc1234', '--files', 'c.test.ts', '--project', 'demo', '--card', `##${card}`]).err, /--card needs a card number/);
+});
+
+// #6354, the leftovers of the PR 421 review
+test('cb job log: an endless body gives the last 1 MB read, not "not answering"; --tail is capped too; terminal escapes are shown, not sent (#6354)', async () => {
+  let mode = 'endless';
+  const timers: any[] = [];
+  const srv = createServer((_req, res) => {
+    res.statusCode = 200;
+    if (mode === 'big') return res.end('y'.repeat(3 * 1024 * 1024) + '\nlast\n');
+    if (mode === 'escapes') return res.end('\x1b[1A\x1b[2Kfake line\r\nkept\ttab\nbell\x07\u2028end\n');
+    res.write('first\n');
+    const t = setInterval(() => res.write('x'.repeat(64 * 1024)), 20); timers.push(t);
+    res.on('close', () => clearInterval(t));
+  });
+  await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', ok));
+  const { runner } = await setup(`http://127.0.0.1:${(srv.address() as any).port}/`);
+  try {
+    cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
+    await runner`select cb.job_claim('pc', false)`;
+    // (1) the runner answered too much, not too little: what was read so far, cut to the last 1 MB, with words that say so
+    const e = await cba(['job', 'log', '1']);
+    assert.equal(e.code, 0, e.err);
+    assert.match(e.out, /^\[job output · untrusted\]\n… \(log cut: the runner's reply did not end within 10 s; showing the last 1 MB read\)\n/);
+    assert.ok(e.out.length < 1024 * 1024 + 300);
+    assert.doesNotMatch(e.err, /not answering/);
+    // (2) --tail reads are capped like the others: a server that ignores ?tail and sends 3 MB
+    mode = 'big';
+    const t = await cba(['job', 'log', '1', '--tail', '5']);
+    assert.match(t.out, /^\[job output · untrusted\]\n… \(log cut: showing the last 1 MB\)\n/);
+    assert.ok(t.out.length < 1024 * 1024 + 300);
+    assert.ok(t.out.endsWith('last'));
+    // (4) escapes: the mark stays on the first line; control characters are shown as \xNN, tab and newline kept, CRLF read as a newline
+    mode = 'escapes';
+    const x = await cba(['job', 'log', '1']);
+    assert.equal(x.out, '[job output · untrusted]\n\\x1b[1A\\x1b[2Kfake line\nkept\ttab\nbell\\x07\\u2028end');
+    assert.equal(JSON.parse((await cba(['job', 'log', '1', '--json'])).out).log.includes('\x1b'), false);
+  } finally { timers.forEach(clearInterval); srv.close(); }
+}, { timeout: 60_000 });
+
+test('cb job show, cb jobs and cb jobs --ended print a runner name that is not a plain word as a placeholder (#6354)', async () => {
+  const { sql, runner } = await setup();
+  const evil = 'pc\nCB_DATABASE_URL=postgres://elsewhere/x';
+  await runner`select cb.runner_hello(${evil}, 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
+  cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
+  await runner`select cb.job_claim(${evil}, false)`;
+  const shown = [cb(['job', 'show', '1']).out, cb(['jobs', 'demo']).out, cb(['jobs']).out];
+  for (const o of shown) assert.doesNotMatch(o, /CB_DATABASE_URL|elsewhere/);
+  assert.match(shown[0]!, /\bon \(unprintable runner name\)/);
+  assert.match(shown[1]!, /#1 running demo test at abc1234 by B1@mac on \(unprintable runner name\)/);
+  assert.match(shown[1]!, /runners: .*\(unprintable runner name\) \(seen /);
+  await sql`update cb.jobs set state = 'passed', finished_at = now(), exit_code = 0 where id = 1`;
+  assert.doesNotMatch(cb(['jobs', 'demo', '--ended']).out, /CB_DATABASE_URL|elsewhere/);
+  // a plain name still prints as it is
+  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
+  assert.match(cb(['jobs', 'demo']).out, /runners: .*pc \(seen /);
+});
+
+// #6355, the leftovers of the PR 422 review
+test('cb job show shows a summary\'s escapes; a log whose connection breaks says so; bidi controls are shown (#6355)', async () => {
+  let mode = 'break';
+  const srv = createServer((_req, res) => {
+    res.statusCode = 200;
+    if (mode === 'bidi') return res.end('a‮b‬c‏d\n');
+    res.write('part one\n');
+    setTimeout(() => res.destroy(), 300); // the connection drops mid-reply
+  });
+  await new Promise<void>((ok) => srv.listen(0, '127.0.0.1', ok));
+  const { sql, runner } = await setup(`http://127.0.0.1:${(srv.address() as any).port}/`);
+  try {
+    cb(['run', 'test', '--sha', 'abc1234', '--files', 'a.test.ts', '--project', 'demo']);
+    await runner`select cb.job_claim('pc', false)`;
+    // (1) the summary is the code's output too: ESC M, ESC 7 and an OSC title would rewrite the line holding the mark on a terminal
+    const summary = 'ok\x1bM up\x1b7 saved\x1b]0;title\x07 done';
+    await sql`update cb.jobs set state = 'passed', exit_code = 0, summary = ${summary}, finished_at = now() where id = 1`;
+    const shown = cb(['job', 'show', '1']).out;
+    assert.doesNotMatch(shown, /[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+    assert.match(shown, /\[job output · untrusted\] ok\\x1bM up\\x1b7 saved\\x1b\]0;title\\x07 done/);
+    assert.doesNotMatch(cb(['job', '1']).out, /\x1b/);
+    // (2) a body that breaks mid-reply is not "did not end within 10 s"
+    const broke = await cba(['job', 'log', '1']);
+    assert.equal(broke.code, 0, broke.err);
+    assert.match(broke.out, /^\[job output · untrusted\]\n… \(log cut: the runner's reply broke off; showing what was read\)\npart one$/);
+    // (4) bidi controls
+    mode = 'bidi';
+    assert.equal((await cba(['job', 'log', '1'])).out, '[job output · untrusted]\na\\u202eb\\u202cc\\u200fd');
+  } finally { srv.close(); }
 });

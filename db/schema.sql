@@ -438,6 +438,7 @@ drop function if exists cb.huddle_say cascade;
 drop function if exists cb.huddle_close cascade;
 drop function if exists cb.huddles_list cascade;
 drop function if exists cb._huddle_post cascade;
+drop function if exists cb._huddle_guest cascade;
 drop function if exists cb._huddle_join cascade;
 drop function if exists cb.broadcast_seen cascade;
 drop function if exists cb.relay_hold cascade;
@@ -2057,7 +2058,7 @@ begin
                          and cb._live(proj)), '[]'),  -- #4559: no triage offers in a project that gets no work
     -- huddle lines for huddles I'm in; a member added later hears only from its own 'add' on
     'huddles', coalesce((select jsonb_agg(jsonb_build_object('id', e.id, 'huddle', h.id, 'topic', h.topic, 'action', e.data ->> 'action',
-                                                             'actor', e.actor, 'summary', e.summary) order by e.id)
+                                                             'actor', e.actor, 'summary', e.summary, 'guest_project', e.data ->> 'guest_project') order by e.id)
                            from cb.events e
                            join cb.huddles h on h.id = (e.data ->> 'huddle')::bigint
                            join cb.huddle_members hm on hm.huddle_id = h.id and hm.actor = me
@@ -2338,7 +2339,8 @@ begin
                  from cb.events e where e.actor = a.actor and (p is null or e.project = p) order by e.id desc limit 1)) as r
     from (
       select s2.actor from cb.sessions s2 where p is null or s2.project = p
-      union select e.actor from cb.events e where e.at > now() - interval '7 days' and (p is null or e.project = p)
+      -- (#6367: a guest's huddle line is on the huddle project's events, but the guest is not one of its seats)
+      union select e.actor from cb.events e where e.at > now() - interval '7 days' and (p is null or e.project = p) and not e.data ? 'guest_project'
       union select t.assignee from cb.tasks t where t.assignee is not null and t.status not in ('done', 'cancelled') and (p is null or t.project = p)
       union select h.assignee from cb._held_parts() h join cb.tasks t on t.id = h.task_id where p is null or t.project = p
     ) a
@@ -2538,22 +2540,36 @@ create table if not exists cb.huddle_members (
 create or replace trigger huddles_notify after insert or update or delete on cb.huddles
   for each row execute function cb.notify();
 
+-- #6367: the project a guest of this huddle works in: a member whose latest session is bound to another project (a lead of
+-- another project, added by Ahmed or the huddle's lead). Null for a seat of the huddle's own project, for Ahmed and for a
+-- name with no session. A guest reads and says in the huddle and does nothing else there (cb._huddle_post).
+create function cb._huddle_guest(h cb.huddles, who text) returns text language sql stable as $$
+  select s.project from (select s2.project from cb.sessions s2 where s2.actor = who order by s2.last_seen desc limit 1) s
+   where who <> 'ahmed' and s.project is distinct from h.project
+$$;
+
 -- admin = Ahmed or the huddle project's lead (cb._is_lead: the lead role, whatever the name; #3746).
 create function cb._huddle_post(h cb.huddles, action text, message text, a text) returns bigint language plpgsql as $$
-declare new_id bigint;
+declare new_id bigint; gp text := cb._huddle_guest(h, a);
 begin
   if h.status = 'closed' then raise exception 'huddle #% is closed', h.id; end if;
+  -- #6367: a guest only talks; adding people and closing are the huddle project's lead's and Ahmed's
+  if gp is not null and action in ('add', 'close') then
+    raise exception '% is a guest in huddle #% (from %): a guest reads and says; the huddle project''s lead or Ahmed adds people and closes it', a, h.id, gp;
+  end if;
   if not (a = 'ahmed' or cb._is_lead(a, h.project)
           or exists (select 1 from cb.huddle_members m where m.huddle_id = h.id and m.actor = a)) then
     raise exception '% is not in huddle #% (members can talk; cb huddle show %)', a, h.id, h.id;
   end if;
   insert into cb.events (actor, project, task_id, kind, summary, data)
-  values (a, h.project, h.task_id, 'huddle', message, jsonb_build_object('huddle', h.id, 'action', action))
+  values (a, h.project, h.task_id, 'huddle', message,
+          jsonb_build_object('huddle', h.id, 'action', action) || case when gp is null then '{}'::jsonb else jsonb_build_object('guest_project', gp) end)
   returning id into new_id;
   return new_id;
 end $$;
 
--- Add members (must be known sessions of the huddle's project). Returns the names actually added.
+-- Add members (must be known sessions of the huddle's project, or leads of another project as guests, #6367: only Ahmed
+-- or the huddle project's lead adds one). Returns the names actually added.
 create function cb._huddle_join(h cb.huddles, members jsonb, a text, from_event bigint) returns text[] language plpgsql as $$
 declare who text; p text; added text[] := '{}';
 begin
@@ -2563,7 +2579,12 @@ begin
       if not exists (select 1 from cb.events e where e.actor = who) and not exists (select 1 from cb.tasks t where t.assignee = who)
         then raise exception 'unknown session %: see cb sessions for names', who; end if;
     elsif p is distinct from h.project then
-      raise exception '% works in %, not %: huddles stay inside one project', who, coalesce(p, 'no project'), h.project;
+      if p is null or not cb._is_lead(who, p) then
+        raise exception '% works in %, not %: huddles stay inside one project (only a lead of another project can join as a guest)', who, coalesce(p, 'no project'), h.project;
+      end if;
+      if not (a = 'ahmed' or cb._is_lead(a, h.project)) then
+        raise exception '% leads %, not %: only Ahmed or the lead of % adds a guest to its huddle', who, p, h.project, h.project;
+      end if;
     end if;
     insert into cb.huddle_members (huddle_id, actor, added_by, from_event) values (h.id, who, a, from_event)
     on conflict do nothing;
@@ -3101,7 +3122,12 @@ begin
     -- session whose role is lead, whichever project it leads, #3746). A later assignee change ends that claim (#5149).
     'misheld', coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'title', t.title, 'assignee', t.assignee, 'by', l.actor) order by t.id)
       from cb.tasks t cross join lateral (select e.actor, e.kind from cb.events e where e.task_id = t.id
-                                           and (e.kind in ('moved', 'note', 'done') or (e.kind = 'updated' and e.data ? 'assignee'))
+                                           and (e.kind = 'updated' and e.data ? 'assignee'
+                                                -- #6360: a reviewer, qa or investigator seat never holds a build card, so its note or move
+                                                -- (WORDS: APPROVED at <sha>) is not a worker on it, and does not hide one. Unless it holds the card:
+                                                -- those roles claim cards assigned to them (#4972), so the holder's own events count
+                                                or (e.kind in ('moved', 'note', 'done')
+                                                    and (e.actor = t.assignee or coalesce(cb._role(e.actor) not in ('reviewer', 'qa', 'investigator'), true))))
                                            order by e.id desc limit 1) l
      where t.status = 'in_progress' and (p is null or t.project = p) and not off and cb._live(t.project) and t.assignee is not null
        and l.kind <> 'updated' and l.actor <> t.assignee
@@ -6719,6 +6745,11 @@ end $$;
 -- the moved jobs already held (cb.job_move), so every key is the id of a job that already exists: a job queued later
 -- always goes after. retry_of: "Run again" makes a new job and never revives the old one.
 alter table cb.jobs add column if not exists pos bigint;
+-- #6388: the one runner that may take this job (cb run --runner); null = any runner that offers the recipe
+alter table cb.jobs add column if not exists pin text;
+-- #6388: a pull request number: the runner runs GitHub's merge ref of it (refs/pull/<n>/merge). sha then holds the head the requester
+-- saw, or all zeros when it gave none
+alter table cb.jobs add column if not exists pr int;
 alter table cb.jobs add column if not exists retry_of bigint references cb.jobs(id) on delete set null;
 create index if not exists jobs_finished_idx on cb.jobs (finished_at desc) where finished_at is not null;
 -- mode: on, paused (stays until resumed) or draining (a pause before a restart: runner_hello ends it). slots/db_lanes:
@@ -6740,6 +6771,8 @@ select cb._ensure_check('cb.runners', 'runners_mode_check', $c$mode in ('on', 'p
 select cb._ensure_check('cb.runners', 'runners_slots_set_check', $c$slots_set between 1 and 64$c$);
 select cb._ensure_check('cb.runners', 'runners_lanes_set_check', $c$lanes_set between 1 and 9$c$);
 alter table cb.runners add column if not exists setting_refused text;
+-- #6388: what the runner says it can do in its hello ('pr': it runs a pull request's merge ref); an older runner says nothing
+alter table cb.runners add column if not exists caps text[] not null default '{}';
 -- #4710: seconds between two of the runner's DB test stack starts (null: the runner's default, 30), read at its start:
 -- Postgres containers that initialise together miss their health deadline
 alter table cb.runners add column if not exists stack_gap_set int;
@@ -6767,6 +6800,7 @@ drop function if exists cb.runner_beat cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
 drop function if exists cb._job_check cascade;
+drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
 drop function if exists cb._job_reply cascade;
 drop function if exists cb._lead_by_role cascade;
@@ -6801,7 +6835,8 @@ create function cb._job_tell(j cb.jobs, untrusted boolean default false) returns
 declare new_id bigint;
 begin
   new_id := cb.tell(j.requester,
-    format('job #%s %s%s at %s: %s%s. %s%s', j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end, left(j.sha, 7), j.state,
+    format('job #%s %s%s at %s: %s%s. %s%s', j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
+           case when j.pr is not null then format('PR #%s', j.pr) else left(j.sha, 7) end, j.state,
            case when j.exit_code is not null then format(' (exit %s)', j.exit_code) else '' end,
            case when untrusted and coalesce(j.summary, '') <> '' then '[job output · untrusted] ' else '' end, coalesce(j.summary, ''))
     || case when j.started_at is not null then E'\nLog: cb job log ' || j.id else '' end, 'runner');
@@ -6814,13 +6849,34 @@ begin
 exception when others then null;
 end $$;
 
--- #6179: can a runner's recipe run a job with these parameters? rp is the recipe's {name: {min, max}} as the runner said it in
--- cb.runner_hello. The key and count rules of cb._job_check (the runner's own value rule stays its own): no parameter the
--- recipe lacks, and each of its parameters inside its min and max. Two runners may offer one recipe name with different
--- parameters, so the name alone says nothing about who can run a job.
+-- #6179: can a runner's recipe run a job with these parameters? rp is the recipe's {name: {min, max, pattern, paths}} as the
+-- runner said it in cb.runner_hello. The key and count rules of cb._job_check: no parameter the recipe lacks, and each of
+-- its parameters inside its min and max. Two runners may offer one recipe name with different parameters, so the name
+-- alone says nothing about who can run a job.
+-- #6208: and every value matches the parameter's pattern when the runner published one (Postgres regex, unanchored as the
+-- runner's own RegExp test is). A runner on older code published min and max only: any value fits, as before. A pattern
+-- Postgres cannot compile, and a value that is no string (the runner's own "bad job row"), are the runner's own check: taken.
+-- paths is published for the board's reads only: whether a path exists at the sha is the runner's check (it needs git).
 -- Params that are no JSON object (an array, null, a string, a number: a row written around job_add) count as taken: the
 -- runner's own check ends such a row "bad job row", and a claim must never throw on it (jsonb_object_keys does). plpgsql, so
 -- the test below is run first and nothing after it sees a non-object.
+-- #6208: the first string in the list vals that misses the pattern, else null. No pattern (older runner code) or an
+-- uncompilable one: null, never a miss.
+create function cb._recipe_miss(pattern text, vals jsonb) returns text language plpgsql immutable as $$
+begin
+  if pattern is null then return null; end if;
+  -- (PR 414 review) a pattern Postgres may read differently from the runner's JS RegExp is not judged here: taken, as on main, and
+  -- the runner's own check judges it. Broad on purpose (a miss refuses a value the runner would run; a catch costs only the early
+  -- refusal): a backslash before a digit 1-9 (a back-reference: JS matches empty when its group did not match, Postgres fails) or a
+  -- letter other than d D s S w W t n r f v u (\b is a backspace here, \B a backslash, \a a BEL, \x takes more hex digits, \c a
+  -- control character plus the next character where JS reads a backslash then c, which no plain-path value holds; an
+  -- escaped backslash pair is taken out first), a [ followed by : . or = (a POSIX class, collating element or equivalence class:
+  -- plain characters to JS wherever they stand in a bracket), and [] or [^] (the ] is a literal here, the end of an empty or any-
+  -- character class in JS)
+  if replace(pattern, '\\', '') ~ '\\[1-9abceghijklmopqxyzABCEFGHIJKLMNOPQRTUVXYZ]' or pattern ~ '\[[:.=]|\[\^?\]' then return null; end if;
+  return (select v #>> '{}' from jsonb_array_elements(vals) v where jsonb_typeof(v) = 'string' and (v #>> '{}') !~ pattern limit 1);
+exception when others then return null;
+end $$;
 create function cb._recipe_takes(rp jsonb, params jsonb) returns boolean language plpgsql immutable as $$
 begin
   if jsonb_typeof(params) is distinct from 'object' then return true; end if;
@@ -6829,7 +6885,8 @@ begin
                       -- a value that is no list is the runner's own "bad job row" (a row written around job_add): claimed as before
                       where case when jsonb_typeof(coalesce(params -> e.key, '[]'::jsonb)) is distinct from 'array' then false
                                  else jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) < coalesce((e.value ->> 'min')::int, 0)
-                                   or jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) > least(coalesce((e.value ->> 'max')::int, 20), 20) end);
+                                   or jsonb_array_length(coalesce(params -> e.key, '[]'::jsonb)) > least(coalesce((e.value ->> 'max')::int, 20), 20)
+                                   or cb._recipe_miss(e.value ->> 'pattern', coalesce(params -> e.key, '[]'::jsonb)) is not null end);
 end $$;
 
 -- The recipe and parameter checks a new job passes (job_add, and job_retry against the recipe as it is now).
@@ -6886,33 +6943,67 @@ begin
     raise exception '% is not a squad seat of % (no bound session in the last day with a role its squad lists): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', a, p;
   end if;
 end $$;
-create function cb._need_runner(p text, repo text, recipe text, params jsonb default '{}') returns void language plpgsql stable as $$
+create function cb._need_runner(p text, repo text, recipe text, params jsonb default '{}', pin text default null, pr int default null) returns void language plpgsql stable as $$
 #variable_conflict use_variable
+declare why text; rn cb.runners;
 begin
+  -- #6388: a pinned job needs that runner live and offering the recipe with these parameters; no other runner counts
+  if pin is not null then
+    select * into rn from cb.runners r where r.name = pin;
+    if not found then raise exception 'no runner named %: cb jobs lists the runners (their names are the machines they run on)', pin; end if;
+    if not cb._runner_live(rn) then
+      raise exception '% is not live (no beat in 90 s, paused or draining): pin the job to a live runner (cb jobs), or leave --runner out', pin;
+    end if;
+    if not exists (select 1 from cb.runner_recipes rr where rr.runner = pin and rr.project = p and rr.repo = repo and rr.recipe = recipe) then
+      raise exception '% does not offer % for %: cb jobs lists each runner''s recipes', pin, recipe, p;
+    end if;
+    -- #6388: a runner from before PR jobs reads the sha and ignores the PR: it would pass code that was never merged
+    if pr is not null and not ('pr' = any(coalesce(rn.caps, '{}'))) then
+      raise exception '% does not run PR jobs yet (it is on an older runner version): restart it on the new code, or pin a runner that does (cb jobs)', pin;
+    end if;
+    if not exists (select 1 from cb.runner_recipes rr where rr.runner = pin and rr.project = p and rr.repo = repo and rr.recipe = recipe
+                      and cb._recipe_takes(rr.params, params)) then
+      raise exception '% offers % for %, but not with these parameters: cb jobs shows what it takes', pin, recipe, p;
+    end if;
+    return;
+  end if;
   if not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)) then
     raise exception 'no runner is live for %: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', p;
+  end if;
+  -- #6388: only a runner that says it runs PR jobs may take one; an older runner would run the head alone and report a pass
+  if pr is not null and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
+                  where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'pr' = any(coalesce(r.caps, '{}'))) then
+    raise exception 'no live runner of % runs PR jobs yet (the runners are being updated): queue it with --sha of the PR head, or try again once they are restarted', p;
   end if;
   -- #6179: a live runner offers the recipe, but none of those takes THESE parameters (two runners may offer one name with
   -- different parameters): say so, not "no runner is live"
   if not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)
                     and cb._recipe_takes(rr.params, params)) then
-    raise exception 'no live runner for % has a recipe % that takes these parameters: cb jobs shows each runner''s; run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1) or change the parameters', p, recipe;
+    -- #6208: a value a live runner's pattern refuses is named, so the filer sees which one to change
+    select format(' (%s: %s does not match %s)', e.key, x.m, e.value ->> 'pattern') into why
+      from cb.runner_recipes rr join cb.runners r on r.name = rr.runner, jsonb_each(rr.params) e,
+           lateral (select cb._recipe_miss(e.value ->> 'pattern', coalesce(params -> e.key, '[]'::jsonb)) as m) x
+     where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and x.m is not null
+     order by rr.runner, e.key limit 1;
+    raise exception 'no live runner for % has a recipe % that takes these parameters%: cb jobs shows each runner''s; run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1) or change the parameters', p, recipe, coalesce(why, '');
   end if;
 end $$;
 
 -- What a new job is told about the queue (#4527): how many wait ahead of it in claim order (cb.job_claim: the lowest
 -- coalesce(pos, id), then id), and whether its project's jobs are held.
 create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
-  select jsonb_build_object('id', j.id,
-    'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued' and (coalesce(x.pos, x.id), x.id) < (coalesce(j.pos, j.id), j.id)),
+  select jsonb_build_object('id', j.id, 'pin', j.pin, 'pr', j.pr,
+    -- #6388: a job pinned to another runner goes before a pinned job on its own runner, not on this one
+    'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued' and (coalesce(x.pos, x.id), x.id) < (coalesce(j.pos, j.id), j.id)
+                 and (j.pin is null or x.pin is null or x.pin = j.pin)),
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
 
 -- repo null: cb._repo of the actor in this project (its latest session there, else the project's home repo).
 create function cb.job_add(project text, recipe text, sha text, params jsonb default '{}', task_id bigint default null, actor text default null,
-                           repo text default null)
+                           repo text default null, pin text default null, pr int default null)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); p text := cb.read_project(project); r text; j cb.jobs;
@@ -6922,12 +7013,17 @@ begin
   if not cb._live(p) then raise exception '%: its runner jobs wait, and no new one is queued until Ahmed enables it', cb._state_words(p); end if;
   if not cb._is_dashboard() then perform cb._need_seat(a, p); end if;
   sha := lower(trim(coalesce(sha, '')));
+  if pr is not null and pr < 1 then raise exception 'pr must be a pull request number (1 or more)'; end if;
+  -- #6388: a PR job runs the merge GitHub made, so its sha is always the zeros: a sha beside a PR would read as a tested merge of it
+  if pr is not null and sha <> '' then raise exception 'a PR job runs the merge GitHub made, not a commit: leave --sha out (pr %)', pr; end if;
+  if pr is not null then sha := repeat('0', 40); end if;
   if sha !~ '^[0-9a-f]{7,40}$' then raise exception 'sha must be 7 to 40 hex characters'; end if;
   params := coalesce(params, '{}'::jsonb);
   r := coalesce(nullif(trim(repo), ''), cb._repo(a, p));
   perform cb._job_check(p, r, recipe, params);
-  perform cb._need_runner(p, r, recipe, params);
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id) values (p, r, recipe, params, sha, a, task_id)
+  pin := nullif(trim(coalesce(pin, '')), '');
+  perform cb._need_runner(p, r, recipe, params, pin, pr);
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr) values (p, r, recipe, params, sha, a, task_id, pin, pr)
   returning * into j;
   perform pg_notify('cb_jobs', j.id::text);
   return cb._job_reply(j);
@@ -6946,7 +7042,7 @@ begin
     'jobs', coalesce((select jsonb_agg(to_jsonb(j) order by coalesce(j.pos, j.id), j.id) from cb.jobs j -- claim order (#4527)
                       where j.state in ('queued','running') and (p is null or j.project = p)), '[]'::jsonb),
     -- live, by the board's clock (#4943): cb jobs says it first
-    'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen, 'mode', r.mode, 'live', cb._runner_live(r), 'recipes',
+    'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen, 'mode', r.mode, 'live', cb._runner_live(r), 'caps', r.caps, 'recipes',
                   coalesce((select jsonb_agg(jsonb_build_object('project', rr.project, 'repo', rr.repo, 'recipe', rr.recipe, 'params', rr.params, 'db', rr.db)
                             order by rr.project, rr.repo, rr.recipe) from cb.runner_recipes rr where rr.runner = r.name), '[]'::jsonb))
                   order by r.name) from cb.runners r), '[]'::jsonb));
@@ -6989,17 +7085,17 @@ end $$;
 -- from before passes neither and the page says "not reported yet". setting_refused: why it could not run the board's
 -- setting (null: it ran it). A restart ends a drain; a pause stays (Q2983).
 create function cb.runner_hello(runner text, log_url text, recipes jsonb, slots int default null, db_lanes int default null,
-                                setting_refused text default null)
+                                setting_refused text default null, caps jsonb default null)
 returns int language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; n int := 0; r jsonb;
 begin
   perform cb._runner_only();
   if jsonb_typeof(coalesce(recipes, '[]'::jsonb)) is distinct from 'array' then raise exception 'recipes must be a list'; end if;
-  insert into cb.runners (name, log_url, started_at, last_seen, slots, db_lanes, setting_refused)
-  values (runner, log_url, now(), now(), slots, db_lanes, left(setting_refused, 300))
+  insert into cb.runners (name, log_url, started_at, last_seen, slots, db_lanes, setting_refused, caps)
+  values (runner, log_url, now(), now(), slots, db_lanes, left(setting_refused, 300), coalesce(case when jsonb_typeof(runner_hello.caps) = 'array' then array(select jsonb_array_elements_text(runner_hello.caps)) end, '{}'))
   on conflict (name) do update set log_url = excluded.log_url, started_at = now(), last_seen = now(),
-    slots = excluded.slots, db_lanes = excluded.db_lanes, setting_refused = excluded.setting_refused,
+    slots = excluded.slots, db_lanes = excluded.db_lanes, setting_refused = excluded.setting_refused, caps = excluded.caps,
     mode = case when cb.runners.mode = 'draining' then 'on' else cb.runners.mode end,
     mode_by = case when cb.runners.mode = 'draining' then null else cb.runners.mode_by end,
     mode_at = case when cb.runners.mode = 'draining' then now() else cb.runners.mode_at end;
@@ -7059,6 +7155,10 @@ begin
   select x.id, rr.db into jid, d from cb.jobs x
   join cb.runner_recipes rr on rr.runner = job_claim.runner and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe
   where x.state = 'queued' and (allow_db or not rr.db) and not exists (select 1 from cb.job_holds h where h.project = x.project)
+    -- #6388: a pinned job is only this runner's, whoever else could run it
+    and (x.pin is null or x.pin = job_claim.runner)
+    -- #6388: a runner from before PR jobs reads the sha and ignores the PR: only one that says it runs them takes one
+    and (x.pr is null or 'pr' = any(coalesce(rn.caps, '{}')))
     -- #6179: a job another runner's recipe can run, and this one's cannot, is left to that runner while it still beats (the
     -- name alone says nothing). Paused and draining runners beat and keep their queue: only one that STOPPED beating (or was
     -- retired) loses it, as does a job no runner takes (a row written around job_add): that is claimed here, so the runner's
@@ -7114,14 +7214,16 @@ create table if not exists cb.leases (
 );
 
 -- {"token"} when taken; else {"holder", "left_s"}: who has it and for how long unless renewed
-create function cb.lease_take(name text, holder text) returns jsonb language plpgsql as $$
+-- gone (#6356): the holder the caller has found no longer running on its own machine (cli/lease.ts holderGone): that holder's lease
+-- is taken over now, not after its 180 s. Only a holder named exactly; any other is refused as before.
+create function cb.lease_take(name text, holder text, gone text default null) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare t uuid := gen_random_uuid(); l cb.leases;
 begin
   perform cb._supervisor_only();
   insert into cb.leases as x (name, holder, token, expires_at) values (name, holder, t, now() + interval '180 seconds')
   on conflict on constraint leases_pkey do update set holder = excluded.holder, token = excluded.token, expires_at = excluded.expires_at
-   where x.expires_at <= now() or x.holder = excluded.holder;
+   where x.expires_at <= now() or x.holder = excluded.holder or (gone is not null and x.holder = gone);
   if found then return jsonb_build_object('token', t); end if;
   select * into l from cb.leases x where x.name = name;
   return jsonb_build_object('holder', l.holder, 'left_s', ceil(extract(epoch from l.expires_at - now()))::int);
@@ -7231,12 +7333,18 @@ begin
   if not cb._live(j.project) then raise exception '%: no new job is queued until Ahmed enables it', cb._state_words(j.project); end if;  -- #4559, as job_add
   perform pg_advisory_xact_lock(hashtext('cb-job-queue'));
   select x.id into dup from cb.jobs x where x.state in ('queued', 'running') and x.project = j.project and x.repo = j.repo
-    and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params order by x.id limit 1;
+    and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params and x.pin is not distinct from j.pin and x.pr is not distinct from j.pr order by x.id limit 1;
   if found then raise exception 'the same check is already waiting or running as job #%', dup; end if;
   perform cb._job_check(j.project, j.repo, j.recipe, j.params);
-  perform cb._need_runner(j.project, j.repo, j.recipe, j.params);  -- #4943: a new job, so it needs a live runner as job_add's does
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of)
-  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id) returning * into n;
+  -- #4943: a new job, so it needs a live runner as job_add's does. #6388: a retry has no --runner, so a pin that cannot take it says what to do
+  begin
+    perform cb._need_runner(j.project, j.repo, j.recipe, j.params, j.pin, j.pr);
+  exception when others then
+    if j.pin is null then raise; end if;
+    raise exception 'job #% was pinned to %, which cannot take it now (%): cb run it again without --runner, or on a live runner', j.id, j.pin, sqlerrm;
+  end;
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr)
+  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr) returning * into n;
   perform pg_notify('cb_jobs', n.id::text);
   return cb._job_reply(n);
 end $$;
@@ -8091,8 +8199,8 @@ create function cb.huddle_row(id bigint) returns setof cb.huddles language sql s
   select h.* from cb.huddles h where h.id = huddle_row.id
 $$;
 
-create function cb.huddle_lines(id bigint) returns table(at timestamptz, actor text, summary text) language sql stable as $$
-  select e.at, e.actor, e.summary from cb.events e
+create function cb.huddle_lines(id bigint) returns table(at timestamptz, actor text, summary text, guest_project text) language sql stable as $$
+  select e.at, e.actor, e.summary, e.data ->> 'guest_project' from cb.events e
    where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = huddle_lines.id order by e.id
 $$;
 

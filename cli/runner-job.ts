@@ -25,13 +25,18 @@ const GIT_MS = 600_000, FINALLY_MS = 300_000, DOCKER_MS = 60_000, TAIL = 1_048_5
 // moment: the clones starved one another, every job ended "could not fetch from origin", and each freed slot started another.
 // In memory: a runner is one process, and its slots are this process's callers.
 const cacheLocks = new Map<string, Promise<unknown>>();
+// #6210: the one-time clone of a big repo may take longer than any other git call (GIT_MS), and a slot that finds it has just
+// failed is told so at once: each slot trying the same cold clone again under the lock made slot k wait ~k x GIT_MS for the
+// same failure. A stop (a cancel, a drain's second signal) is not a failure of origin and is never held against the next slot.
+const CACHE_CLONE_MS = 3_600_000, CACHE_RETRY_MS = 180_000;
+const cacheFailed = new Map<string, { at: number; git: string; ran: Ran; limit: string }>(); // at: performance.now() (monotonic) // by origin too: a runner.json fixed after a failure is tried at once
 async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const mine = (cacheLocks.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
   cacheLocks.set(key, mine);
   try { return await mine; } finally { if (cacheLocks.get(key) === mine) cacheLocks.delete(key); }
 }
 
-export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown };
+export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown };
 export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string };
 type Ran = { code: number | null; out: string; timedOut: boolean; startFailed: boolean; stopped: boolean };
 // a job's log fd, its slot's pid record (<home>/state/slot-<n>.pids: the commands running now, pid → program) and the
@@ -308,16 +313,19 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 }
 
 /** Runs one claimed job. Returns its result, or null when it was cancelled (the board already holds its end). */
-export async function runJob(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn }): Promise<Result | null> {
+// cacheCloneMs / cacheRetryMs: the limits below, for a test to shorten
+type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number };
+export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
   const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: new Set() };
   try {
     mkdirSync(join(o.home, 'logs'), { recursive: true });
     mkdirSync(join(o.home, 'state'), { recursive: true });
     io.fd = openSync(log, 'a+');
-    const d = await steps(j, o, io, log);
+    const note = { text: '' }; // #6388: a PR job's merge and parents, first in whatever the job says
+    const d = await steps(j, o, io, log, note);
     // mask can lengthen the text and the board refuses over 1000: cut last
-    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask(d.text.replaceAll('\0', ''))) }; // Postgres text refuses NUL
+    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask((note.text + d.text).replaceAll('\0', ''))) }; // Postgres text refuses NUL
   } catch (e: any) {
     if (io.fd >= 0) try { writeSync(io.fd, `runner: ${e?.message ?? e}\n`); } catch {}
     return { state: 'error', exit_code: null, summary: `error: runner fault: see cb job log ${j.id}` };
@@ -328,7 +336,7 @@ export async function runJob(j: JobRow, o: { cfg: RunnerConfig; home: string; sl
   }
 }
 
-async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn }, io: Io, log: string): Promise<Draft> {
+async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: string }): Promise<Draft> {
   const { cfg, home, slot, stop } = o;
   // 1. trust nothing in the row: sha shape, project, repo and recipe from this PC's own config, params a map of string
   // lists. A row without a repo (a board before #3703) is main.
@@ -339,6 +347,8 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
   if (proj && !p && typeof repo === 'string' && /^[a-z][a-z0-9-]{0,39}$/.test(repo)) return err(`error: bad job row: no repo ${repo} for ${j.project} on this PC`);
   const recipe = p && typeof j.recipe === 'string' && Object.hasOwn(p.recipes, j.recipe) ? p.recipes[j.recipe]! : undefined;
   if (typeof j.sha !== 'string' || !SHA.test(j.sha) || !p || !recipe || !isLists(j.params)) return err('error: bad job row');
+  const pr = j.pr === undefined || j.pr === null ? null : Number.isSafeInteger(j.pr) && (j.pr as number) > 0 ? (j.pr as number) : undefined;
+  if (pr === undefined) return err('error: bad job row');
   // #4338: a path given from the repo root counts as the same path from the recipe's folder
   const params = relPaths(recipe, j.params);
   const bad = checkParams(recipe, params);
@@ -393,9 +403,25 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
     const notedUrl = () => { try { return readFileSync(noted, 'utf8').trim(); } catch { return ''; } };
     let have = existsSync(join(cache, 'HEAD')) && notedUrl() === p.git;
     if (!have) {
+      // (#6312) performance.now(), not Date.now(): a clock stepped back must not stretch the no-retry window
+      const failed = cacheFailed.get(cache), retryMs = o.cacheRetryMs ?? CACHE_RETRY_MS, cloneMs = o.cacheCloneMs ?? CACHE_CLONE_MS;
+      const limit = cloneMs >= 60_000 ? `${Math.round(cloneMs / 60_000)} min` : `${cloneMs} ms`;
+      if (failed && failed.git === p.git && performance.now() - failed.at < retryMs) {
+        writeSync(io.fd, `runner: the cache clone failed ${Math.round((performance.now() - failed.at) / 1000)} s ago${failed.ran.timedOut ? ` (stopped at its limit of ${failed.limit})` : ''}: not tried again for ${Math.round(retryMs / 1000)} s\n`);
+        return failed.ran;
+      }
       rmSync(cache, { recursive: true, force: true });
-      const m = await run([...G, ...cloneFlags, '--bare', p.git, cache], { cwd: p.base, env: genv, io, ms: GIT_MS, stop, show: 'git clone --bare --no-local --no-tags <origin> <cache>' });
-      if (stop.aborted || m.code !== 0) { rmSync(cache, { recursive: true, force: true }); return m; }
+      const m = await run([...G, ...cloneFlags, '--bare', p.git, cache], { cwd: p.base, env: genv, io, ms: cloneMs, stop, show: 'git clone --bare --no-local --no-tags <origin> <cache>' });
+      if (stop.aborted || m.timedOut || m.code !== 0) { // timed out counts though git raced the kill to a clean exit: the cache is cut off
+        rmSync(cache, { recursive: true, force: true });
+        if (!stop.aborted) {
+          cacheFailed.set(cache, { at: performance.now(), git: p.git, ran: m, limit });
+          // the job's own words stay "could not fetch from origin" (the slots waiting on this clone get them too): say here what stopped it
+          if (m.timedOut) writeSync(io.fd, `runner: the cache clone was stopped at its limit of ${limit} (CACHE_CLONE_MS): origin is slow or the repo is large; the slots waiting on it fail too, and it is not tried again for ${Math.round(retryMs / 1000)} s\n`);
+        }
+        return m;
+      }
+      cacheFailed.delete(cache);
       writeFileSync(noted, `${p.git}\n`);
       have = true;
     } else {
@@ -428,7 +454,7 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
       // --no-tags: branches only, never a tag-only commit
       const c = await cloneSlot();
       if (stop.aborted) return null;
-      if (c.code !== 0) {
+      if (c.timedOut || c.code !== 0) {
         rmSync(dir, { recursive: true, force: true });
         return err('error: could not fetch from origin');
       }
@@ -456,13 +482,39 @@ async function steps(j: JobRow, o: { cfg: RunnerConfig; home: string; slot: numb
     if (stop.aborted) return null;
     if (ls.code !== 0 && ls.code !== 2) return err('error: could not fetch from origin');
   }
-  const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
-  if (stop.aborted) return null;
-  if (rv.code !== 0) return err('error: push it first');
-  const full = rv.out.trim();
-  const br = await git(['branch', '-r', '--contains', full], true);
-  if (stop.aborted) return null;
-  if (br.code !== 0 || !br.out.trim()) return err('error: not on a branch of origin');
+  let full: string;
+  if (pr === null) {
+    const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
+    if (stop.aborted) return null;
+    if (rv.code !== 0) return err('error: push it first');
+    full = rv.out.trim();
+    // refs/remotes/origin/ alone (#6388): the fetch prunes only origin, so a ref an earlier job's code planted under another remote's
+    // name in this clone must not count as a branch of origin
+    const br = await git(['for-each-ref', '--count=1', '--contains', full, '--format=%(refname)', 'refs/remotes/origin/'], true);
+    if (stop.aborted) return null;
+    if (br.code !== 0 || !br.out.trim()) return err('error: not on a branch of origin');
+  } else {
+    // #6388: GitHub's merge ref of the pull request (refs/pull/<n>/merge: the base tip merged with the head). Kept outside
+    // refs/remotes, so the merge commit itself never counts as "on a branch". The trust gate is on its two parents: each must
+    // be on a branch of origin (a fork's head is on none), so the job runs only code this repo's branches already hold
+    const pf = await git(['fetch', '--no-tags', 'origin', `+refs/pull/${pr}/merge:refs/cb-pr/${pr}`]);
+    if (stop.aborted) return null;
+    if (pf.code !== 0) return err(`error: PR #${pr} has no merge ref on origin (it conflicts with its base, or GitHub has not computed it yet): rebase it or try again in a minute`);
+    const ps = await git(['rev-list', '--parents', '-n', '1', `refs/cb-pr/${pr}`], true);
+    if (stop.aborted) return null;
+    const [merge, ...parents] = ps.out.trim().split(/\s+/);
+    if (ps.code !== 0 || !merge || parents.length !== 2 || ![merge, ...parents].every((x) => /^[0-9a-f]{40}$/.test(x))) {
+      return err(`error: the merge ref of PR #${pr} is not a merge of two commits: it is not run`);
+    }
+    for (const x of parents) {
+      const on = await git(['for-each-ref', '--count=1', '--contains', x, '--format=%(refname)', 'refs/remotes/origin/'], true);
+      if (stop.aborted) return null;
+      if (on.code !== 0 || !on.out.trim()) return err(`error: PR #${pr} is not from a branch of this repo (its head or base is on no branch of origin: a fork, or a deleted branch): its merge ref is not run`);
+    }
+    full = merge;
+    const asked = SHA.test(j.sha) && !/^0+$/.test(j.sha) && !parents[1]!.startsWith(j.sha.toLowerCase());
+    note.text = `PR #${pr} merge ${merge.slice(0, 12)} = base ${parents[0]!.slice(0, 12)} + head ${parents[1]!.slice(0, 12)}${asked ? ` (the PR head moved since it was queued at ${j.sha.slice(0, 12)})` : ''}. `;
+  }
   // #3776: a link a job left in the worktree (a junction over a tracked folder survives checkout --force on Windows) would
   // let the clean delete what it points at, outside the slot. Every link goes first; the checkout puts tracked ones back.
   const links = dropLinks(dir);
