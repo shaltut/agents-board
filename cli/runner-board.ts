@@ -28,7 +28,7 @@ export async function boardStackGap(board: Board, name: string, say: (m: string)
  *  reason goes back to the board for the page, review M3), then says hello with the counts it runs. Returns the config
  *  to run, how many jobs the last run left running (now ended), and whether the board's setting is in use. */
 /** #6388: what this runner can do, said in its hello: 'pr' runs a pull request's merge ref (cb run --pr). A board takes only a runner that says so. */
-const RUNNER_CAPS = ['pr'];
+const RUNNER_CAPS = ['pr', 'fresh'];
 
 export async function boardHello(board: Board, name: string, logUrl: string, text: string, file: RunnerConfig,
   say: (m: string) => void): Promise<{ cfg: RunnerConfig; ended: number; fromBoard: boolean }> {
