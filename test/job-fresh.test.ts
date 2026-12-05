@@ -68,21 +68,19 @@ const hello = (r: any, name: string, caps: string[]) => r`select cb.runner_hello
 
 test('--fresh needs a live runner that says it runs it: refused at queue time (anywhere and pinned), never claimed by an older one', async () => {
   const { sql, runner } = await setup();
-  const old = conn('cb-runner/old');
   await hello(runner, 'pc', ['pr']); // the same runner again, now saying only 'pr' (an older one)
   assert.match(runCb(['run', 'test', '--pr', '12', '--fresh'], env).err, /no live runner of demo runs --fresh yet/);
   assert.match(runCb(['run', 'test', '--pr', '12', '--fresh', '--runner', 'pc'], env).err, /pc does not run --fresh yet/);
-  assert.equal(runCb(['run', 'test', '--pr', '12', '--json'], env).code, 0, 'a PR job without --fresh is still taken');
-  // a job queued around the check (a row written with fresh set, or a runner that went back to an older version after it was queued)
+  // a job already queued when the runner went back to an older version: the --fresh job is the only one waiting, so a claim that
+  // returns anything took it
   await hello(runner, 'pc', ['pr', 'fresh']);
   const id = JSON.parse(runCb(['run', 'test', '--pr', '15', '--fresh', '--json'], env).out).id;
   await hello(runner, 'pc', ['pr']);
-  const first = (await runner`select cb.job_claim('pc', true) as j`)[0].j;
-  assert.notEqual(first?.id, id, 'the older runner does not take the --fresh job');
+  assert.equal((await runner`select cb.job_claim('pc', true) as j`)[0].j, null, 'the older runner does not take the --fresh job');
+  assert.equal(runCb(['run', 'test', '--pr', '12', '--json'], env).code, 0, 'a PR job without --fresh is still taken');
   await hello(runner, 'pc', ['pr', 'fresh']);
-  await runner`select cb.job_finish(${first?.id ?? 0}, 'pc', 'passed', 0, 'x')`.catch(() => {});
   assert.equal((await runner`select cb.job_claim('pc', true) as j`)[0].j?.id, id, 'one that says fresh does');
-  void sql; void old;
+  void sql;
 });
 
 test('a job whose output starts with a line that looks like the runner\'s is no PR merge unless it is a PR job', async () => {
@@ -108,10 +106,19 @@ test('the STALE line may name the default branch: it still reads as fields', asy
 test('a board from before --fresh: cb run (no --fresh) still works, since fresh is sent only when asked', async () => {
   const { sql } = await setup();
   // an old board's job_add has no fresh parameter: the real one is renamed and an old-shaped one stands in its place
+  // (the swap is undone below: a test database is reused, and applying the schema again neither drops job_add_new nor lets this
+  // rename run twice; one a killed run left is dropped first)
+  await sql.unsafe('drop function if exists cb.job_add_new');
   await sql.unsafe('alter function cb.job_add(text, text, text, jsonb, bigint, text, text, text, int, boolean) rename to job_add_new');
-  await sql.unsafe(`create function cb.job_add(project text, recipe text, sha text, params jsonb default '{}', task_id bigint default null, actor text default null,
-    repo text default null, pin text default null, pr int default null) returns jsonb language sql as
-    $$ select cb.job_add_new(project, recipe, sha, params, task_id, actor, repo, pin, pr, false) $$`);
-  assert.equal(runCb(['run', 'test', '--pr', '12', '--json'], env).code, 0, runCb(['run', 'test', '--pr', '12', '--json'], env).err);
-  assert.notEqual(runCb(['run', 'test', '--pr', '12', '--fresh'], env).code, 0, '--fresh is what an old board cannot do');
+  try {
+    await sql.unsafe(`create function cb.job_add(project text, recipe text, sha text, params jsonb default '{}', task_id bigint default null, actor text default null,
+      repo text default null, pin text default null, pr int default null) returns jsonb language sql as
+      $$ select cb.job_add_new(project, recipe, sha, params, task_id, actor, repo, pin, pr, false) $$`);
+    const plain = runCb(['run', 'test', '--pr', '12', '--json'], env);
+    assert.equal(plain.code, 0, plain.err);
+    assert.notEqual(runCb(['run', 'test', '--pr', '12', '--fresh'], env).code, 0, '--fresh is what an old board cannot do');
+  } finally {
+    await sql.unsafe('drop function if exists cb.job_add(text, text, text, jsonb, bigint, text, text, text, int)');
+    await sql.unsafe('alter function cb.job_add_new(text, text, text, jsonb, bigint, text, text, text, int, boolean) rename to job_add');
+  }
 });
