@@ -1,0 +1,92 @@
+// #6639, Ahmed's Q4041: a Grok seat's guard is a root-owned hook in /etc/grok/managed_config.toml (an enforced layer: no
+// /hooks toggle, no disabled-hooks entry and no allow_managed_hooks_only skips it), running a root-owned copy of the guard
+// and of node beside it, so nothing the seat's user can write sits between Grok and the shim. The installer needs root:
+// otherwise it prints the one sudo line and writes nothing. --check proves ownership, modes, bytes and the probes. Tests
+// use a temp folder for /etc/grok and a stand-in for file ownership (tests do not run as root, and Windows has no uid).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { checkGrokSystem, grokSudoCommand, grokSystemPaths, grokSystemToml, installGrokSystem } from '../kit/guard/install.mjs';
+
+const SRC = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+const fwd = (p: string) => p.replace(/\\/g, '/');
+const rootOwned = () => ({ uid: 0, mode: 0o755 });
+
+function etcDir(t: { after: (fn: () => void) => void }) {
+  const root = mkdtempSync(join(tmpdir(), 'cb-grok-etc-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return join(root, 'etc', 'grok');
+}
+
+test('not root: the installer writes nothing and gives the one sudo line to run', (t) => {
+  const etc = etcDir(t);
+  const r = installGrokSystem(SRC, { etc, isRoot: false, platform: 'linux' });
+  assert.equal(r.ok, false);
+  assert.equal(r.needsRoot, true);
+  assert.equal(r.command, grokSudoCommand(process.execPath, join(SRC, 'install.mjs')));
+  assert.match(r.command, /^sudo ".+" ".+install\.mjs" --agents cursor$/);
+  assert.equal(existsSync(etc), false);
+});
+
+test('as root: a root-owned guard copy, a node copy and managed_config.toml that runs them, fail-closed; --check passes', (t) => {
+  const etc = etcDir(t);
+  const r = installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' });
+  assert.ok(r.ok, r.problems.join('\n'));
+  const p = grokSystemPaths(etc);
+  for (const f of [p.node, p.shim, join(p.dir, 'core.mjs'), p.config]) assert.ok(existsSync(f), f);
+  const toml = readFileSync(p.config, 'utf8');
+  assert.equal(toml, grokSystemToml(etc));
+  assert.match(toml, /^# Agents Board guard/);
+  assert.match(toml, /\[\[hooks\.PreToolUse\]\]\nmatcher = "\.\*"\n/);
+  assert.ok(toml.includes(`command = ${JSON.stringify(fwd(p.node))}, args = [${JSON.stringify(fwd(p.shim))}], timeout = 30, failClosed = true`), toml);
+  const c = checkGrokSystem(SRC, { etc, owner: rootOwned, platform: 'linux' });
+  assert.ok(c.ok, c.problems.join('\n'));
+  assert.ok(c.probes >= 7, String(c.probes));
+  // a second run changes nothing
+  assert.deepEqual(installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' }).changed, []);
+});
+
+test('a managed_config.toml the installer did not write is left alone and refused', (t) => {
+  const etc = etcDir(t);
+  mkdirSync(etc, { recursive: true });
+  writeFileSync(join(etc, 'managed_config.toml'), 'model = "x"\n');
+  const r = installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' });
+  assert.equal(r.ok, false);
+  assert.match(r.problems.join('\n'), /managed_config\.toml.*not written by this installer/);
+  assert.equal(readFileSync(join(etc, 'managed_config.toml'), 'utf8'), 'model = "x"\n');
+});
+
+test('--check refuses what a seat\'s user could change, a drifted copy, an edited hook and a missing install', (t) => {
+  const etc = etcDir(t);
+  assert.ok(installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' }).ok);
+  const p = grokSystemPaths(etc);
+  const check = (owner: (f: string) => { uid: number; mode: number }) => checkGrokSystem(SRC, { etc, owner, probes: false, platform: 'linux' });
+  const only = (path: string, v: { uid: number; mode: number }) => (f: string) => (fwd(f) === fwd(path) ? v : rootOwned());
+  assert.match(check(only(p.config, { uid: 1000, mode: 0o644 })).problems.join('\n'), /managed_config\.toml.*not owned by root/);
+  assert.match(check(only(p.shim, { uid: 0, mode: 0o666 })).problems.join('\n'), /shim-cursor\.mjs.*writable/);
+  assert.match(check(only(p.node, { uid: 1000, mode: 0o755 })).problems.join('\n'), /node.*not owned by root/);
+  assert.match(check(only(p.dir, { uid: 0, mode: 0o777 })).problems.join('\n'), /cb-guard.*writable/);
+  assert.match(check(only(etc, { uid: 1000, mode: 0o755 })).problems.join('\n'), /not owned by root/, 'a folder above the hook counts');
+  assert.ok(check(rootOwned).ok);
+
+  writeFileSync(p.shim, readFileSync(p.shim, 'utf8') + '\n// changed\n');
+  assert.match(check(rootOwned).problems.join('\n'), /shim-cursor\.mjs.*differs from this checkout/);
+  assert.ok(installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' }).ok);
+
+  writeFileSync(p.config, readFileSync(p.config, 'utf8').replace(', failClosed = true', ''));
+  assert.match(check(rootOwned).problems.join('\n'), /managed_config\.toml.*not what this checkout writes/);
+  rmSync(etc, { recursive: true, force: true });
+  const gone = check(rootOwned);
+  assert.equal(gone.ok, false);
+  assert.match(gone.problems.join('\n'), /sudo ".+" ".+install\.mjs" --agents cursor/);
+});
+
+test('Windows has no root-owned Grok layer: --check fails there by name', () => {
+  const c = checkGrokSystem(SRC, { etc: 'C:/nowhere', platform: 'win32', owner: rootOwned });
+  assert.equal(c.ok, false);
+  assert.match(c.problems.join('\n'), /Windows/);
+  assert.match(installGrokSystem(SRC, { etc: 'C:/nowhere', platform: 'win32', isRoot: true }).problems.join('\n'), /Windows/);
+});

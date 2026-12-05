@@ -203,7 +203,7 @@ the seat prestart, so until this runs those seats do not start.
 node kit/guard/install.mjs --agents codex,opencode                         # per machine
 node kit/guard/install.mjs --agents agy --seat <seat folder> [--seat ...]   # per agy seat folder
 node kit/guard/install.mjs --check --agents codex,agy,opencode --seat <seat folder>
-node kit/guard/install.mjs --agents cursor && node kit/guard/install.mjs --check --agents cursor   # Grok seats
+sudo "$(command -v node)" kit/guard/install.mjs --agents cursor && node kit/guard/install.mjs --check --agents cursor   # Grok seats, root-owned
 ```
 
 Each agent's shim is copied into the installed guard folder beside `core.mjs` and probed there (ls passes;
@@ -283,26 +283,42 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   have run on Pi `1.7.0` since 30 Nov 2026 (e.g. `claude-board` builders B5, B6 and B8 on `anthropic/claude-sonnet-5-5`);
   see [Pi seats in use](#pi-seats-in-use-4964) for squad config, keys, launch flags, moving a busy seat, and quirks.
 - **Cursor, Grok build** (`--agents cursor`, #6639): the Cursor CLI's `grok` 2.0.13 build (the same program is
-  installed as `grok`, `agent` and sometimes `cursor-agent`; seats run `grok`, herdr `--kind grok`). The installer
-  writes a file of its own, `$GROK_HOME/hooks/cb-guard.json` (else `~/.grok/hooks/cb-guard.json`): one `PreToolUse`
-  entry, matcher `.*`, `command` the absolute node and `args` the installed `shim-cursor.mjs` (Grok then starts it with
-  no shell), `timeout` 30 and `failClosed: true`. **Grok's hooks fail open by default** (a crash, a timeout or bad
-  output lets the call run, and the default timeout is 5 s), so the seat prestart refuses a hook without `failClosed`
-  or with a timeout under 15 s. `--check --agents cursor` reads the file back and runs the probes through the hook's own
-  command and arguments. Grok runs user hooks only in a folder it trusts: `cb squad trust` writes the seat folder into
-  `~/.grok/trusted_folders.toml` (create the file empty first if Grok never wrote it), and the prestart refuses an
-  untrusted folder. It also refuses the hook named in `~/.grok/disabled-hooks`, an `allow_managed_hooks_only` in
-  `~/.grok` or `/etc/grok` `requirements.toml` / `managed_config.toml`, a `.grok` folder in the seat's repo (a project's
-  hooks and plugins load in a trusted folder and may rewrite a call after the guard judged it), and any other `grok`
-  version. A seat starts with `--always-approve --no-subagents --no-plan --no-memory`, `GROK_DISABLE_AUTOUPDATER=1`, and
-  Grok's reading of Claude's and Cursor's hook and MCP files off (`GROK_CLAUDE_HOOKS_ENABLED=0` and the three like it).
-  The shim takes Grok's input in both spellings (`toolName`/`tool_name`, `toolInput`/`tool_input`), refuses a cut input
-  (`toolInputTruncated`), and in a seat refuses any tool it does not judge, MCP tools and subagents included. No seat
-  writes into any `.grok` folder, `$GROK_HOME`, `.cursor/hooks.json` or `.cursor/mcp.json`, or reads Grok's
-  `auth.json` (shell fence, and `kit/permissions` for Claude's own tools). MCP: Grok has no per-run off for servers in
-  `~/.grok/config.toml` or a plugin, so a seat starts only with `CB_MCP_GATE_OK` naming `cursor`, once `grok mcp list`
-  from the seat folder lists none. Not yet seen on a running seat: herdr's status for a Grok pane, delivery of a long
-  message, and Grok's usage-limit wording (no automatic backup switch for it yet).
+  installed as `grok`, `agent` and sometimes `cursor-agent`; seats run `grok`, herdr `--kind grok`).
+  **A seat's guard is root-owned** (Ahmed, Q4041). Run once per machine, with sudo (the installer never calls sudo; run
+  as yourself it prints this exact line and writes nothing): `sudo "<node>" "<checkout>/kit/guard/install.mjs" --agents
+  cursor`. It writes:
+  - `/etc/grok/cb-guard/`: copies of `core.mjs`, `shim-cursor.mjs` and of the node that ran the installer, probed before
+    the swap, root-owned, mode 0644/0755. The hook runs these copies, never the checkout or a node in the user's home,
+    so nothing the seat's user can write sits between Grok and the shim.
+  - `/etc/grok/managed_config.toml`: one `[[hooks.PreToolUse]]` group, matcher `.*`, `command` the node copy, `args` the
+    shim copy (no shell), `timeout = 30`, `failClosed = true`. Grok enforces the hooks of this root-owned file: `/hooks`
+    cannot switch them off, `~/.grok/disabled-hooks` and `allow_managed_hooks_only` do not skip them, and they run before
+    folder trust. The installer owns the whole file and refuses one it did not write.
+  `node kit/guard/install.mjs --check --agents cursor` (no sudo) checks that every file and every folder above it is
+  owned by root and not writable by group or others, that the copies match this checkout byte for byte, that the TOML is
+  exactly what this checkout writes, and runs the probes through the hook's own command. **The seat prestart runs the
+  same check and refuses to start a Grok seat when it fails**, naming the sudo line; so squad up and the supervisor never
+  start one on such a machine. It also refuses an untrusted seat folder (Grok's trust dialog would stop the seat, and the
+  repo's `AGENTS.md` is read only once trusted: `cb squad trust`, after creating `~/.grok/trusted_folders.toml` empty if
+  Grok never wrote it), a `.grok` folder in the seat's repo (a project hook may rewrite a call after the guard judged it),
+  and any `grok` but 2.0.13. Windows has no root-owned Grok layer: no Grok seats there.
+  After a guard change, run the sudo line again on each machine (the check fails on drift, so seats stop until then).
+  A Homebrew node on macOS links libraries from a folder its user owns: use the official node package for the copy.
+  **`--user`** writes the old user-level hook (`$GROK_HOME` or `~/.grok/hooks/cb-guard.json`, same shape, as JSON) for a
+  hand-run Grok only; a seat is never started on it, since its user could switch it off.
+  A seat starts with `--always-approve --no-subagents --no-plan --no-memory`, `GROK_DISABLE_AUTOUPDATER=1`, and Grok's
+  reading of Claude's and Cursor's hook and MCP files off (`GROK_CLAUDE_HOOKS_ENABLED=0` and the three like it). The
+  shim takes Grok's input in both spellings (`toolName`/`tool_name`, `toolInput`/`tool_input`), refuses a cut input
+  (`toolInputTruncated`), and in a seat refuses any tool it does not judge, MCP tools and subagents included. Captured
+  from a real 2.0.13 run: `run_terminal_command {command, description}`, `read_file {target_file}`, `search_replace
+  {file_path, old_string, new_string}`. No seat writes into any `.grok` folder, `$GROK_HOME`, `.cursor/hooks.json` or
+  `.cursor/mcp.json`, or reads Grok's `auth.json`. MCP: Grok has no per-run off for servers in `~/.grok/config.toml` or a
+  plugin, so a seat starts only with `CB_MCP_GATE_OK` naming `cursor`, once `grok mcp list` from the seat folder lists
+  none. Not yet seen on a running seat: herdr's status for a Grok pane, delivery into the TUI, and Grok's usage-limit
+  wording (no automatic backup switch for it yet). Residual: a user or project hook's `updatedInput` is applied after
+  every handler ran, so it could rewrite a call the guard allowed; the fence keeps seats out of every `.grok` folder, and
+  `allow_managed_hooks_only = true` in `/etc/grok/requirements.toml` closes it fully (it also stops the owner's own
+  user hooks on that machine).
   **A hand-run Grok on a machine with the Claude guard**: Grok also reads `~/.claude/settings.json` hooks, and the
   Claude shim reads Grok's shell tool as unknown; seats turn that off, a person's own Grok can set
   `GROK_CLAUDE_HOOKS_ENABLED=0` too.

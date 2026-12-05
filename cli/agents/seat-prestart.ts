@@ -22,10 +22,9 @@ import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'no
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { GROK_MIN_TIMEOUT_S, codexHooksFeature, duplicateJsonKey, hookPath, readCodexToml, words } from '../../kit/guard/install.mjs';
+import { checkGrokSystem, codexHooksFeature, duplicateJsonKey, hookPath, readCodexToml, words } from '../../kit/guard/install.mjs';
 import { HANDLED_TOOLS } from '../../kit/guard/shim-codex.mjs';
 import { ASK_TOOLS, EDIT_TOOLS, READ_TOOLS, SHELL_TOOLS } from '../../kit/guard/shim-agy.mjs';
-import { HANDLED_TOOLS as CURSOR_TOOLS } from '../../kit/guard/shim-cursor.mjs';
 import { CURSOR_BIN, CURSOR_VERSION, grokPreseed } from './cursor.ts';
 import { findOnPath, runCli, type SpawnSyncFn } from '../agent-flags.ts';
 import { isClaudeOnly } from './env.ts';
@@ -373,50 +372,23 @@ function defaultCursorVersion(env: NodeJS.ProcessEnv, platform: NodeJS.Platform)
   const version = `${r!.out}\n${r!.err}`.split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? '';
   return version ? { ok: true, version } : { ok: false, error: 'printed no version' };
 }
-// Every tool shim-cursor judges, plus a name it has never seen: its hook is a catch-all, since it denies what it does not list
-const CURSOR_PROBE = [...CURSOR_TOOLS, 'cb_unlisted_tool_probe', 'github__search_repositories'];
-const MANAGED_ONLY = /allow_?managed_?hooks_?only/i;
 
-/** #6639: a Cursor (Grok build) seat refuses to start unless the board's hook in <GROK_HOME or ~/.grok>/hooks/cb-guard.json
- *  runs this board's shim-cursor.mjs (same bytes, with its core.mjs) as the one argument of an absolute node, with a
- *  catch-all matcher, failClosed true and a timeout of at least 15 s (Grok's hooks fail open otherwise, and its default
- *  timeout is 5 s); the hook is not disabled in ~/.grok/disabled-hooks; no policy file pins allow_managed_hooks_only
- *  (which skips user hooks); Grok trusts the seat folder (it holds user hooks back until then); the seat folder and the
- *  folders above it, below the home folder, hold no .grok folder (project hooks run in a trusted folder and may rewrite a
- *  call after the guard judged it); and the pinned grok version is installed. Fails closed by name. */
+/** #6639, Ahmed's Q4041: a Cursor (Grok build) seat starts only on the root-owned guard: /etc/grok/managed_config.toml
+ *  running the root-owned copy of this board's shim-cursor.mjs (and of node) in /etc/grok/cb-guard, every file and folder
+ *  above it owned by root and not writable by group or others, failClosed, and the probes passing through it
+ *  (checkGrokSystem, the same check as install.mjs --check --agents cursor). Grok enforces that layer: no /hooks toggle,
+ *  disabled-hooks entry or allow_managed_hooks_only skips it, and it runs before folder trust. A user hook in ~/.grok/hooks
+ *  (--user) is never enough: the seat's user could switch it off. Then: Grok trusts the seat folder (else its trust dialog
+ *  stops the seat, and the repo's AGENTS.md is not read); the repo holds no .grok folder (a project hook may rewrite a call
+ *  after the guard judged it); and the pinned grok version is installed. Fails closed by name. Linux and macOS only. */
 export function cursorRefusal(env: NodeJS.ProcessEnv, cwd: string, home: string, platform: NodeJS.Platform,
-  o: { probeVersion?: CursorVersionProbe; etc?: string } = {}): string | null {
+  o: { probeVersion?: CursorVersionProbe; etc?: string; owner?: (f: string) => { uid: number; mode: number } } = {}): string | null {
   const grokHome = env.GROK_HOME || join(home, '.grok');
-  const file = join(grokHome, 'hooks', 'cb-guard.json');
-  if (read(file) === null) return `no Grok guard hook at ${file}: install the guard first (node kit/guard/install.mjs --agents cursor)`;
-  const { doc, refusal } = hookFile(file, 'the Grok guard hook file');
-  if (refusal) return refusal;
-  const win = platform === 'win32';
-  const entries = isObject(doc) && isObject(doc.hooks) ? hookEntries(doc.hooks.PreToolUse) : [];
-  const handlers = entries.filter((e) => coversAll(e.matcher, CURSOR_PROBE)).flatMap((e) => hookEntries(e.hooks));
-  if (!handlers.length) return `no PreToolUse entry in ${file} with a catch-all matcher (.*): reinstall the guard (node kit/guard/install.mjs --agents cursor)`;
-  const runsGuard = (h: Record<string, unknown>) => {
-    if ((h.type ?? 'command') !== 'command' || typeof h.command !== 'string' || !Array.isArray(h.args) || h.args.length !== 1 || typeof h.args[0] !== 'string') return false;
-    const exe = hookPath(h.command, win, home) as string, shim = hookPath(h.args[0], win, home) as string;
-    return isAbs(exe) && /^node(?:\.exe)?$/i.test(basename(exe)) && isFile(exe)
-      && isAbs(shim) && basename(shim).toLowerCase() === 'shim-cursor.mjs' && isFile(shim) && sameAsKitGuard(shim, 'shim-cursor.mjs');
-  };
-  const guards = handlers.filter(runsGuard);
-  if (!guards.length) return `the Grok guard hook in ${file} does not run this board's kit/guard/shim-cursor.mjs (the same bytes, with its core.mjs) as the one argument of an absolute node: reinstall the guard (node kit/guard/install.mjs --agents cursor)`;
-  if (!guards.some((h) => h.failClosed === true)) return `the Grok guard hook in ${file} does not set failClosed: true, so a crash or a timeout would let the call run: reinstall the guard`;
-  if (!guards.some((h) => h.failClosed === true && typeof h.timeout === 'number' && h.timeout >= GROK_MIN_TIMEOUT_S)) {
-    return `the Grok guard hook in ${file} has no timeout of at least ${GROK_MIN_TIMEOUT_S} s (Grok's default is 5): reinstall the guard`;
-  }
-  const disabled = read(join(grokHome, 'disabled-hooks'));
-  if (disabled !== null && /cb-guard/i.test(disabled)) return `the Grok guard hook is disabled in ${join(grokHome, 'disabled-hooks')} (the /hooks list): enable it there before starting a seat`;
-  const etc = o.etc ?? (win ? null : '/etc/grok');
-  for (const f of [join(grokHome, 'requirements.toml'), join(grokHome, 'managed_config.toml'), ...(etc ? [join(etc, 'requirements.toml'), join(etc, 'managed_config.toml')] : [])]) {
-    const text = read(f);
-    if (text !== null && MANAGED_ONLY.test(text)) return `${f} names allow_managed_hooks_only, which keeps Grok from running the guard (a user hook): remove it, or put the guard in a managed file by hand`;
-  }
+  const sys = checkGrokSystem(KIT_GUARD, { platform, ...(o.etc ? { etc: o.etc } : {}), ...(o.owner ? { owner: o.owner } : {}) });
+  if (!sys.ok) return `the root-owned Grok seat guard is not in place (a user hook in ~/.grok/hooks is never enough for a seat): ${sys.problems.slice(0, 3).join('; ')}`;
   const trusted = read(join(grokHome, 'trusted_folders.toml'));
   if (trusted === null || grokPreseed(platform).state(trusted, cwd) !== 'trusted') {
-    return 'Grok has not trusted this folder (its exact path, trusted = true, in trusted_folders.toml), and Grok holds user hooks back until it does: the guard would not run. Run cb squad trust for the squad, or trust it in Grok by hand';
+    return 'Grok has not trusted this folder (its exact path, trusted = true, in trusted_folders.toml): its folder-trust dialog would stop the seat, and the repo\'s AGENTS.md would not be read. Run cb squad trust for the squad, or trust it in Grok by hand';
   }
   // Grok's project folders: the repository root and each folder down to the launch folder (outside a repository, the
   // launch folder alone); the home folder's .grok is the user's own, never a project's

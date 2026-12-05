@@ -2,8 +2,8 @@
 // installed as grok, agent and (on some machines) cursor-agent; grok is the one name that is this build everywhere (a Mac
 // may still hold an old 2025 cursor-agent), and herdr 0.9.5 starts it as --kind grok. Delivery and liveness go through
 // herdr (`herdr agent prompt` / `herdr agent get`), like Codex, agy and Pi; the relay is started by the pane prestart.
-// The guard is the board's PreToolUse hook in ~/.grok/hooks/cb-guard.json (kit/guard/shim-cursor.mjs) with "failClosed":
-// true: Grok's hooks fail open by default, and the prestart refuses a hook file without it. Every flag and variable below
+// The guard is the board's root-owned PreToolUse hook in /etc/grok/managed_config.toml (a copy of kit/guard/shim-cursor.mjs in
+// /etc/grok/cb-guard) with failClosed: Grok's hooks fail open by default, and the prestart refuses a seat without it. Every flag and variable below
 // was read from `grok --help` and Grok's bundled user guide (~/.grok/docs/user-guide) on 5 Dec 2026, not from a running
 // seat. Message text is never logged or put in an error.
 import { classifyAgentGet, realRun } from '../squad-up.ts';
@@ -144,14 +144,14 @@ export function createCursorAdapter(run: Runner = (m, a, t) => realRun(m, a, t))
     atQuotaBanner: () => false,
     detectQuotaStop: (): QuotaSignal | null => null,
 
-    // node kit/guard/install.mjs --agents cursor writes this file (AGENT_MATCHERS there): a catch-all matcher, so a tool
+    // sudo node kit/guard/install.mjs --agents cursor writes this file (AGENT_MATCHERS there): a catch-all matcher, so a tool
     // Grok adds later still reaches the shim, which denies a tool it does not know in a seat.
     guardInstallSpec(boardDir) {
       return {
-        targetPath: '~/.grok/hooks/cb-guard.json',
+        targetPath: '/etc/grok/managed_config.toml',
         shimFile: `${boardDir.replace(/[\/\\]+$/, '')}/kit/guard/shim-cursor.mjs`,
         matchers: { win32: '.*', darwin: '.*', linux: '.*' },
-        notes: 'A Grok hook file of its own (GROK_HOME or ~/.grok/hooks/cb-guard.json): PreToolUse, matcher .*, node with the installed shim as its one argument (no shell), timeout 30, failClosed true. Grok runs user hooks only in a trusted folder and fails open without failClosed; the seat prestart refuses either.',
+        notes: 'Root-owned (Ahmed\'s Q4041): sudo node kit/guard/install.mjs --agents cursor writes /etc/grok/managed_config.toml, a hook Grok enforces (no /hooks toggle or disabled-hooks entry skips it), running root-owned copies of node and the shim in /etc/grok/cb-guard: PreToolUse, matcher .*, no shell, timeout 30, failClosed true. The seat prestart refuses a seat unless install.mjs --check --agents cursor passes; a user hook (--user) is for a hand-run Grok only.',
       };
     },
 
@@ -167,11 +167,11 @@ export function createCursorAdapter(run: Runner = (m, a, t) => realRun(m, a, t))
       };
     },
 
-    // An interactive Grok asks folder trust in every folder but home while any user hook exists (the guard is one), and holds
-    // user hooks back until the folder is trusted. cb squad trust writes the entry; the prestart refuses an untrusted folder.
+    // An interactive Grok asks folder trust in an untrusted folder and reads the repo's AGENTS.md only once trusted (the
+    // root-owned guard runs either way). cb squad trust writes the entry; the prestart refuses an untrusted folder.
     trustSpec(_paths, platform) {
       return {
-        dialogHint: 'the folder trust dialog for a folder with no trusted = true entry in ~/.grok/trusted_folders.toml (the guard hook runs only after trust)',
+        dialogHint: 'the folder trust dialog for a folder with no trusted = true entry in ~/.grok/trusted_folders.toml',
         preseedPath: '~/.grok/trusted_folders.toml',
         preseed: grokPreseed(platform),
         extraArgs: [],

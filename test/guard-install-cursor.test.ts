@@ -1,13 +1,13 @@
-// #6639: the guard installer wires the Cursor CLI's Grok build (~/.grok/hooks/cb-guard.json), --check reads it back, and
-// the seat prestart refuses every way the hook would not run or would fail open. Temp HOME and seat only: never the real
-// ~/.grok or a real seat.
+// #6639: a Grok seat starts only on the root-owned /etc/grok hook (Ahmed's Q4041); the user-level hook in ~/.grok/hooks
+// (--user) is for a hand-run Grok and is never accepted for a seat. The installer's --user wiring and its --check, and the
+// seat prestart's refusals. Temp HOME, temp /etc/grok, a stand-in for root ownership: never the real ~/.grok or /etc.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AGENT_MATCHERS, AGENT_SHIMS, checkAgentWiring, installGuard, wireAgents } from '../kit/guard/install.mjs';
+import { AGENT_MATCHERS, AGENT_SHIMS, checkAgentWiring, grokSystemPaths, installGrokSystem, installGuard, wireAgents } from '../kit/guard/install.mjs';
 import { cursorRefusal, seatRefusal } from '../cli/agents/seat-prestart.ts';
 import { ADAPTERS } from '../cli/agents/index.ts';
 import { CURSOR_VERSION, grokPreseed } from '../cli/agents/cursor.ts';
@@ -15,97 +15,96 @@ import { isClaudeOnly } from '../cli/agents/env.ts';
 
 const SRC = fileURLToPath(new URL('../kit/guard/', import.meta.url));
 const fwd = (p: string) => p.replace(/\\/g, '/');
+const PLATFORM = 'linux' as const; // the platform a Grok seat runs on; the tests themselves may run on Windows
+const rootOwned = () => ({ uid: 0, mode: 0o755 });
 
 function world(t: { after: (fn: () => void) => void }) {
   const root = mkdtempSync(join(tmpdir(), 'cb-guard-cursor-'));
-  const home = join(root, 'home'), target = join(home, '.claude-board', 'guard'), seat = join(root, 'seat');
+  const home = join(root, 'home'), target = join(home, '.claude-board', 'guard'), seat = join(root, 'seat'), etc = join(root, 'etc', 'grok');
   for (const d of [home, seat]) mkdirSync(d, { recursive: true });
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const env: Record<string, string | undefined> = { ...process.env, HOME: home, USERPROFILE: home };
   for (const k of Object.keys(env)) if (isClaudeOnly(k) || /^CB_|^GROK_/i.test(k)) delete env[k];
-  return { root, home, target, seat, env: env as NodeJS.ProcessEnv };
+  return { root, home, target, seat, etc, env: env as NodeJS.ProcessEnv };
 }
 type World = ReturnType<typeof world>;
-const hookFile = (w: World) => join(w.home, '.grok', 'hooks', 'cb-guard.json');
+const userHook = (w: World) => join(w.home, '.grok', 'hooks', 'cb-guard.json');
 const trust = (w: World, path = w.seat) => {
   mkdirSync(join(w.home, '.grok'), { recursive: true });
-  writeFileSync(join(w.home, '.grok', 'trusted_folders.toml'), grokPreseed(process.platform).add('', path));
+  writeFileSync(join(w.home, '.grok', 'trusted_folders.toml'), grokPreseed(PLATFORM).add('', path));
 };
 const goodVersion = () => ({ ok: true as const, version: `grok ${CURSOR_VERSION} (c886b8920efa, public 1.0.104) [unified]` });
-const refusal = (w: World, o: Parameters<typeof cursorRefusal>[4] = {}) =>
-  cursorRefusal({ ...w.env, CB_ROLE: 'builder', CB_AGENT: 'cursor' }, w.seat, w.home, process.platform, { probeVersion: goodVersion, etc: join(w.root, 'etc-grok'), ...o });
-function ready(t: { after: (fn: () => void) => void }) {
+const refusal = (w: World, o: Parameters<typeof cursorRefusal>[4] = {}, platform: NodeJS.Platform = PLATFORM) =>
+  cursorRefusal({ ...w.env, CB_ROLE: 'builder', CB_AGENT: 'cursor' }, w.seat, w.home, platform, { probeVersion: goodVersion, etc: w.etc, owner: rootOwned, ...o });
+function userWired(t: { after: (fn: () => void) => void }) {
   const w = world(t);
-  const g = installGuard(SRC, w.target, { agents: ['cursor'] });
-  assert.ok(g.ok, JSON.stringify(g));
+  assert.ok(installGuard(SRC, w.target, { agents: ['cursor'] }).ok);
   const r = wireAgents(w.target, { agents: ['cursor'], env: w.env, home: w.home });
+  assert.ok(r.ok, r.problems.join('\n'));
+  return w;
+}
+function seatReady(t: { after: (fn: () => void) => void }) {
+  const w = world(t);
+  const r = installGrokSystem(SRC, { etc: w.etc, isRoot: true, platform: PLATFORM });
   assert.ok(r.ok, r.problems.join('\n'));
   trust(w);
   return w;
 }
 
-test('install and wire: the hook file runs the installed shim with node and no shell, fails closed, and the prestart accepts it', (t) => {
-  const w = ready(t);
+test('--user: the hand-run hook file runs the installed shim with node and no shell, fails closed; --check reads it back', (t) => {
+  const w = userWired(t);
   assert.equal(AGENT_SHIMS.cursor, 'shim-cursor.mjs');
-  const doc = JSON.parse(readFileSync(hookFile(w), 'utf8'));
+  const doc = JSON.parse(readFileSync(userHook(w), 'utf8'));
   assert.deepEqual(doc, { hooks: { PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: fwd(process.execPath), args: [fwd(join(w.target, 'shim-cursor.mjs'))], timeout: 30, failClosed: true }] }] } });
-  assert.ok(!readFileSync(hookFile(w), 'utf8').includes(fwd(SRC)), 'never the checkout');
-  assert.equal(refusal(w), null);
+  assert.ok(!readFileSync(userHook(w), 'utf8').includes(fwd(SRC)), 'never the checkout');
   assert.equal(AGENT_MATCHERS.cursor, ADAPTERS.cursor.guardInstallSpec('/b', process.platform).matchers[process.platform as 'linux']);
-  // a second run changes nothing; --check passes through the hook's own command and arguments
   assert.deepEqual(wireAgents(w.target, { agents: ['cursor'], env: w.env, home: w.home }).changed, []);
   const c = checkAgentWiring(w.target, { agents: ['cursor'], env: w.env, home: w.home });
   assert.ok(c.ok, c.problems.join('\n'));
   assert.ok(c.probes >= 6, String(c.probes));
 });
 
-test('GROK_HOME moves the hook folder, for the installer and the prestart alike', (t) => {
+test('--user: GROK_HOME moves the hand-run hook folder', (t) => {
   const w = world(t);
   assert.ok(installGuard(SRC, w.target, { agents: ['cursor'] }).ok);
-  const gh = join(w.root, 'grok-home');
-  const env = { ...w.env, GROK_HOME: gh };
+  const gh = join(w.root, 'grok-home'), env = { ...w.env, GROK_HOME: gh };
   assert.ok(wireAgents(w.target, { agents: ['cursor'], env, home: w.home }).ok);
   JSON.parse(readFileSync(join(gh, 'hooks', 'cb-guard.json'), 'utf8'));
-  mkdirSync(gh, { recursive: true });
-  writeFileSync(join(gh, 'trusted_folders.toml'), grokPreseed(process.platform).add('', w.seat));
-  assert.equal(cursorRefusal({ ...env, CB_ROLE: 'builder', CB_AGENT: 'cursor' }, w.seat, w.home, process.platform, { probeVersion: goodVersion, etc: join(w.root, 'etc-grok') }), null);
   assert.ok(checkAgentWiring(w.target, { agents: ['cursor'], env, home: w.home }).ok);
 });
 
-test('the prestart refuses a hook that would not run or would fail open', (t) => {
-  const w = ready(t);
-  const good = readFileSync(hookFile(w), 'utf8');
-  const edit = (f: (d: any) => void) => { const d = JSON.parse(good); f(d); writeFileSync(hookFile(w), JSON.stringify(d)); };
-  const cases: [string, () => void, RegExp][] = [
-    ['no failClosed', () => edit((d) => { delete d.hooks.PreToolUse[0].hooks[0].failClosed; }), /failClosed/],
-    ['failClosed false', () => edit((d) => { d.hooks.PreToolUse[0].hooks[0].failClosed = false; }), /failClosed/],
-    ['a short timeout', () => edit((d) => { d.hooks.PreToolUse[0].hooks[0].timeout = 5; }), /timeout/],
-    ['no timeout (Grok\'s default is 5 s)', () => edit((d) => { delete d.hooks.PreToolUse[0].hooks[0].timeout; }), /timeout/],
-    ['a narrow matcher', () => edit((d) => { d.hooks.PreToolUse[0].matcher = 'Bash'; }), /matcher/],
-    ['a shell command line', () => edit((d) => { const h = d.hooks.PreToolUse[0].hooks[0]; h.command = `${h.command} ${h.args[0]}`; delete h.args; }), /node/],
-    ['another shim', () => edit((d) => { d.hooks.PreToolUse[0].hooks[0].args = [fwd(join(w.target, 'shim-codex.mjs'))]; }), /shim-cursor/],
-    ['a repeated key', () => writeFileSync(hookFile(w), good.replace('"hooks": {', '"hooks": {}, "hooks": {')), /repeats the key/],
-    ['no file', () => rmSync(hookFile(w)), /install/],
-  ];
-  for (const [name, change, want] of cases) {
-    change();
-    assert.match(refusal(w) ?? 'none', want, name);
-    writeFileSync(hookFile(w), good);
-  }
-  assert.equal(refusal(w), null);
+test('--user --check names what is wrong with the hand-run wiring', (t) => {
+  const w = userWired(t);
+  const d = JSON.parse(readFileSync(userHook(w), 'utf8'));
+  d.hooks.PreToolUse[0].hooks[0].failClosed = false;
+  writeFileSync(userHook(w), JSON.stringify(d));
+  const c = checkAgentWiring(w.target, { agents: ['cursor'], env: w.env, home: w.home });
+  assert.equal(c.ok, false);
+  assert.ok(c.problems.some((p: string) => /cursor: .*failClosed/.test(p)), c.problems.join('\n'));
 });
 
-test('the prestart refuses a disabled guard, a managed-only pin, an untrusted folder, project Grok files and another version', (t) => {
-  const w = ready(t);
-  writeFileSync(join(w.home, '.grok', 'disabled-hooks'), 'user/cb-guard:pre_tool_use[0].hooks[0]\n');
-  assert.match(refusal(w) ?? '', /disabled/);
-  rmSync(join(w.home, '.grok', 'disabled-hooks'));
-  for (const f of [join(w.home, '.grok', 'requirements.toml'), join(w.home, '.grok', 'managed_config.toml'), join(w.root, 'etc-grok', 'requirements.toml')]) {
-    mkdirSync(join(f, '..'), { recursive: true });
-    writeFileSync(f, 'allow_managed_hooks_only = true\n');
-    assert.match(refusal(w) ?? '', /managed/, f);
-    rmSync(f);
-  }
+test('a seat starts on the root-owned hook, and never on the user hook alone', (t) => {
+  const w = seatReady(t);
+  assert.equal(refusal(w), null);
+  const u = userWired(t);
+  trust(u);
+  assert.match(refusal(u) ?? '', /root-owned.*sudo ".+" ".+install\.mjs" --agents cursor/);
+});
+
+test('the prestart refuses a root hook a seat\'s user could change, an edited one, or none on Windows', (t) => {
+  const w = seatReady(t);
+  const p = grokSystemPaths(w.etc);
+  assert.match(refusal(w, { owner: (f: string) => (fwd(f) === fwd(p.shim) ? { uid: 1000, mode: 0o644 } : rootOwned()) }) ?? '', /not owned by root/);
+  const good = readFileSync(p.config, 'utf8');
+  writeFileSync(p.config, good.replace(', failClosed = true', ''));
+  assert.match(refusal(w) ?? '', /not what this checkout writes/);
+  writeFileSync(p.config, good);
+  assert.equal(refusal(w), null);
+  assert.match(refusal(w, {}, 'win32') ?? '', /Windows/);
+});
+
+test('the prestart refuses an untrusted folder, a project Grok folder and another grok version', (t) => {
+  const w = seatReady(t);
   trust(w, join(w.root, 'elsewhere'));
   assert.match(refusal(w) ?? '', /trust/);
   writeFileSync(join(w.home, '.grok', 'trusted_folders.toml'), `[folders.${JSON.stringify(w.seat)}]\ntrusted = false\n`);
@@ -120,18 +119,8 @@ test('the prestart refuses a disabled guard, a managed-only pin, an untrusted fo
 });
 
 test('seatRefusal knows cursor: a pane without CB_ROLE or with another CB_AGENT is refused first', (t) => {
-  const w = ready(t);
+  const w = seatReady(t);
   assert.match(seatRefusal('cursor', 'm', 'p1', { ...w.env, CB_AGENT: 'cursor' }, w.seat, w.home) ?? '', /CB_ROLE/);
   assert.match(seatRefusal('cursor', 'm', 'p1', { ...w.env, CB_ROLE: 'builder', CB_AGENT: 'codex' }, w.seat, w.home) ?? '', /CB_AGENT/);
   assert.doesNotMatch(seatRefusal('cursor', 'm', 'p1', { ...w.env, CB_ROLE: 'builder', CB_AGENT: 'cursor' }, w.seat, w.home) ?? '', /no prestart rule/);
-});
-
-test('--check names what is wrong with the wiring', (t) => {
-  const w = ready(t);
-  const d = JSON.parse(readFileSync(hookFile(w), 'utf8'));
-  d.hooks.PreToolUse[0].hooks[0].failClosed = false;
-  writeFileSync(hookFile(w), JSON.stringify(d));
-  const c = checkAgentWiring(w.target, { agents: ['cursor'], env: w.env, home: w.home });
-  assert.equal(c.ok, false);
-  assert.ok(c.problems.some((p: string) => /cursor: .*failClosed/.test(p)), c.problems.join('\n'));
 });

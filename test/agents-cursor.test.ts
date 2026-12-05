@@ -79,7 +79,7 @@ test('deliver, isAlive, readStatus, close: through herdr; close sends /quit; the
 
 test('guard spec, rules file, instructions, trust and ask: the hook file the installer writes, Claude\'s user rules read natively', () => {
   const g = cursorAdapter.guardInstallSpec('/w/board/', 'linux');
-  assert.equal(g.targetPath, '~/.grok/hooks/cb-guard.json');
+  assert.equal(g.targetPath, '/etc/grok/managed_config.toml'); // root-owned, enforced (Ahmed's Q4041)
   assert.equal(g.shimFile, '/w/board/kit/guard/shim-cursor.mjs');
   assert.deepEqual(g.matchers, { win32: '.*', darwin: '.*', linux: '.*' });
   assert.equal(cursorAdapter.userRulesFile('/home/u', {}), null);

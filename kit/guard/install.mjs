@@ -14,7 +14,7 @@
 // second run changes nothing. Seats never write these files (the fence keeps them out); a person runs this.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -421,6 +421,83 @@ export const GROK_MIN_TIMEOUT_S = 15;
 // no shell quoting or PATH lookup stands between Grok and node
 const cursorHookDoc = (node, shim) => ({ hooks: { PreToolUse: [{ matcher: AGENT_MATCHERS.cursor,
   hooks: [{ type: 'command', command: fwd(node), args: [fwd(shim)], timeout: 30, failClosed: true }] }] } });
+// #6639, Ahmed's Q4041: a Grok seat's guard is root-owned. Grok enforces the hooks of /etc/grok/managed_config.toml: no
+// /hooks toggle, ~/.grok/disabled-hooks entry or allow_managed_hooks_only pin skips them, and they run before folder
+// trust. The hook runs a copy of the guard and of node in /etc/grok/cb-guard, so no file the seat's user can write (a
+// guard folder in their home, a node under ~/.local) stands between Grok and the shim. Linux and macOS only: Windows has
+// no root-owned Grok layer. A Homebrew node links libraries from a folder its user owns: install the official node there.
+export const GROK_SYSTEM_DIR = '/etc/grok';
+const GROK_MARK = '# Agents Board guard for Grok seats (#6639): written by kit/guard/install.mjs --agents cursor, run as root.';
+export const grokSystemPaths = (etc = GROK_SYSTEM_DIR) => {
+  const dir = join(etc, 'cb-guard');
+  return { etc, dir, node: join(dir, process.platform === 'win32' ? 'node.exe' : 'node'), shim: join(dir, AGENT_SHIMS.cursor), config: join(etc, 'managed_config.toml') };
+};
+/** The whole managed_config.toml: one catch-all PreToolUse group, node with the shim as its one argument (no shell). */
+export function grokSystemToml(etc = GROK_SYSTEM_DIR) {
+  const p = grokSystemPaths(etc), q = (s) => JSON.stringify(fwd(s));
+  return `${GROK_MARK}\n# Do not edit: --check compares every byte. Grok's hooks fail open without failClosed.\n`
+    + `[[hooks.PreToolUse]]\nmatcher = ${JSON.stringify(AGENT_MATCHERS.cursor)}\nhooks = [\n`
+    + `  { type = "command", command = ${q(p.node)}, args = [${q(p.shim)}], timeout = 30, failClosed = true },\n]\n`;
+}
+/** The one line a person runs to install it (the installer never calls sudo itself). */
+export const grokSudoCommand = (node, installer, check = false) => `sudo "${node}" "${installer}"${check ? ' --check' : ''} --agents cursor`;
+const INSTALLER = fileURLToPath(import.meta.url);
+const isRootNow = () => typeof process.getuid === 'function' && process.getuid() === 0;
+
+/** As root: the guard copy (probed before the swap, as installGuard does), node beside it, then managed_config.toml.
+ *  Not root: { needsRoot, command } and nothing written. Returns { ok, changed, problems }. */
+export function installGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, node = process.execPath, isRoot = isRootNow(), platform = process.platform } = {}) {
+  if (platform === 'win32') return { ok: false, changed: [], problems: ['Windows has no root-owned Grok hook layer (/etc/grok): Grok seats run on Linux and macOS; a hand-run Grok here can use --user'] };
+  if (!isRoot) return { ok: false, needsRoot: true, command: grokSudoCommand(node, join(resolve(srcDir), 'install.mjs')), changed: [], problems: [] };
+  const p = grokSystemPaths(etc), changed = [], problems = [];
+  const have = readText(p.config);
+  if (have !== null && !have.startsWith(GROK_MARK)) {
+    return { ok: false, changed, problems: [`${p.config} holds settings not written by this installer: left as it is. Add the hook block from grokSystemToml by hand, or move the file away and run again`] };
+  }
+  mkdirSync(etc, { recursive: true, mode: 0o755 });
+  const g = installGuard(srcDir, p.dir, { agents: ['cursor'] });
+  if (!g.ok) return { ok: false, changed, problems: g.failures.map((f) => `probe failed: ${f}`) };
+  if (!existsSync(p.node) || sha(p.node) !== sha(node)) { copyFileSync(node, `${p.node}.new`); chmodSync(`${p.node}.new`, 0o755); renameSync(`${p.node}.new`, p.node); changed.push(p.node); }
+  for (const f of [...GUARD_FILES, AGENT_SHIMS.cursor]) chmodSync(join(p.dir, f), 0o644);
+  for (const d of [etc, p.dir]) chmodSync(d, 0o755);
+  writeIfChanged(p.config, grokSystemToml(etc), changed);
+  chmodSync(p.config, 0o644);
+  return { ok: true, changed, problems };
+}
+
+// Ownership as the check reads it: uid and mode of the path itself (never through a link)
+const lstatOwner = (f) => { const s = lstatSync(f); return { uid: s.uid, mode: s.mode }; };
+/** --check of the root-owned install: every file and every folder above it owned by root and not writable by group or
+ *  others; the guard copy byte for byte this checkout's; managed_config.toml exactly what this checkout writes; and the
+ *  probes through the node copy and shim the hook names. `owner` is for tests. Returns { ok, problems, probes }. */
+export function checkGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, platform = process.platform, owner = lstatOwner, probes = true, node = process.execPath } = {}) {
+  const fix = grokSudoCommand(node, join(resolve(srcDir), 'install.mjs'));
+  if (platform === 'win32') return { ok: false, probes: 0, problems: ['Windows has no root-owned Grok hook layer (/etc/grok): Grok seats run on Linux and macOS'] };
+  const p = grokSystemPaths(etc), problems = [];
+  for (const f of [p.config, p.node, p.shim, join(p.dir, 'core.mjs')]) if (!existsSync(f)) problems.push(`${f} is missing: run ${fix}`);
+  if (problems.length) return { ok: false, probes: 0, problems };
+  let real = etc;
+  try { real = realpathSync(etc); } catch {}
+  const safe = (f, what) => {
+    let o;
+    try { o = owner(f); } catch (e) { problems.push(`${what} ${f} cannot be read (${e?.code ?? e}): run ${fix}`); return; }
+    if (o.uid !== 0) problems.push(`${what} ${f} is not owned by root, so the seat's user may change it: run ${fix}`);
+    else if (o.mode & 0o022) problems.push(`${what} ${f} is writable by group or others: run ${fix}`);
+  };
+  for (const f of [p.config, p.node, p.shim, join(p.dir, 'core.mjs')]) safe(f, 'file');
+  safe(p.dir, 'folder');
+  for (let d = real; ; d = dirname(d)) { safe(d, 'folder'); if (dirname(d) === d) break; }
+  const drift = installGuard(srcDir, p.dir, { checkOnly: true, agents: ['cursor'] }).drift;
+  for (const f of drift) problems.push(`${join(p.dir, f)} differs from this checkout: run ${fix}`);
+  if (readText(p.config) !== grokSystemToml(etc)) problems.push(`${p.config} is not what this checkout writes (one catch-all hook, failClosed, timeout 30): run ${fix}`);
+  let n = 0;
+  if (probes && !problems.length) {
+    const failures = agentProbeFailures('cursor', { argv: [p.node, p.shim] });
+    n = AGENT_PROBES.cursor.cases.length - failures.length;
+    problems.push(...failures.map((f) => `probe through ${p.config}'s command: ${f}`));
+  }
+  return { ok: problems.length === 0, problems, probes: n };
+}
 const codexCommand = (node, shim) => `${quoteIfSpaced(fwd(node))} ${quoteIfSpaced(fwd(shim))}`;
 // agy runs hooks through cmd /c on Windows: forward slashes, no quotes, and node from PATH (a missing node is a deny there)
 const agyCommand = (shim) => `node ${fwd(shim)}`;
@@ -587,7 +664,7 @@ if (process.argv[1]) {
   }
 }
 if (main) {
-  const usage = 'usage: node kit/guard/install.mjs [--target <dir>] [--agents codex,agy,opencode,pi,cursor [--seat <folder>]...] [--check [--settings <file> | --no-wiring]]';
+  const usage = 'usage: node kit/guard/install.mjs [--target <dir>] [--agents codex,agy,opencode,pi [--seat <folder>]...] [--check [--settings <file> | --no-wiring]]\n       sudo node kit/guard/install.mjs --agents cursor   (Grok seats: the root-owned /etc/grok hook; --check it without sudo)\n       node kit/guard/install.mjs [--check] --agents cursor --user   (a hand-run Grok only: ~/.grok/hooks, never accepted for a seat)';
   const args = process.argv.slice(2);
   const defaultTarget = join(homedir(), '.claude-board', 'guard');
   let target = defaultTarget;
@@ -596,9 +673,11 @@ if (main) {
   let noWiring = false;
   let bad = false;
   let agents = [];
+  let userGrok = false;
   const seats = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--check') checkOnly = true;
+    else if (args[i] === '--user') userGrok = true;
     else if (args[i] === '--no-wiring') noWiring = true;
     else if (args[i] === '--target' && args[i + 1] && !args[i + 1].startsWith('-')) target = args[++i];
     else if (args[i] === '--settings' && args[i + 1] && !args[i + 1].startsWith('-')) settingsFile = args[++i];
@@ -608,6 +687,9 @@ if (main) {
   }
   // #4609: only known agents; agy's hook is per seat folder, and a seat folder means nothing without agy
   if (agents.some((a) => !Object.hasOwn(AGENT_SHIMS, a)) || (agents.includes('agy') !== (seats.length > 0))) bad = true;
+  // #6639: cursor's seat guard is the root-owned /etc/grok hook, installed on its own under sudo; --user is the hand-run hook
+  const grokSystem = agents.includes('cursor') && !userGrok;
+  if ((userGrok && !agents.includes('cursor')) || (grokSystem && agents.length > 1)) bad = true;
   // the wiring is this machine's ~/.claude/settings.json for the default target; for another target only when named
   // --no-wiring: the Claude settings file is not checked (CI, a machine with no ~/.claude); named agents always are
   if (checkOnly && !noWiring && !settingsFile && resolve(target) === resolve(defaultTarget)) settingsFile = join(homedir(), '.claude', 'settings.json');
@@ -622,7 +704,25 @@ if (main) {
     if (agents.some((a) => !Object.hasOwn(AGENT_SHIMS, a))) console.error(`known agents: ${Object.keys(AGENT_SHIMS).join(', ')}`);
     if (agents.includes('agy') && !seats.length) console.error('agy needs --seat <folder> for each seat folder (its hook lives in <folder>/.agents/hooks.json)');
     if (seats.length && !agents.includes('agy')) console.error('--seat is for agy: add agy to --agents');
+    if (grokSystem && agents.length > 1) console.error('cursor\'s seat hook is root-owned: run sudo node kit/guard/install.mjs --agents cursor on its own, and the other agents without sudo');
+    if (userGrok && !agents.includes('cursor')) console.error('--user is for cursor: the hand-run Grok hook in ~/.grok/hooks');
     process.exitCode = 2;
+  } else if (grokSystem) {
+    const src = dirname(fileURLToPath(import.meta.url));
+    if (checkOnly) {
+      const c = checkGrokSystem(src);
+      if (c.ok) console.log(`Grok seat guard: ${GROK_SYSTEM_DIR}/managed_config.toml runs root-owned ${grokSystemPaths().shim}, failClosed; ${c.probes} probes passed`);
+      else for (const p of c.problems) console.log(`Grok seat guard: ${p}`);
+      process.exitCode = c.ok ? 0 : 1;
+    } else {
+      const r = installGrokSystem(src);
+      if (r.needsRoot) console.error(`the Grok seat guard is a root-owned file in ${GROK_SYSTEM_DIR}: run this once (nothing was written):\n${r.command}`);
+      for (const f of r.changed) console.log(`wrote: ${f}`);
+      if (r.ok && !r.changed.length) console.log('Grok seat guard: already installed, nothing changed');
+      if (r.ok) console.log(`then check it as yourself: node ${INSTALLER} --check --agents cursor`);
+      for (const p of r.problems) console.error(`NOT installed: ${p}`);
+      process.exitCode = r.ok ? 0 : 1;
+    }
   } else {
     try {
       const r = installGuard(dirname(fileURLToPath(import.meta.url)), target, { checkOnly, agents });

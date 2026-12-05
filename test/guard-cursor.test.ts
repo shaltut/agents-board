@@ -39,6 +39,18 @@ test('allow prints exactly {}; deny is {"decision":"deny","reason":...} and noth
   assert.deepEqual(deny('x'), { decision: 'deny', reason: 'x' });
 });
 
+// The three events captured from a real grok 2.0.13 run (#6639, a throwaway folder): the input shapes exactly as sent,
+// a shell call with its description field included, transcriptPath and the rest of the keys beside them
+test('the captured grok 2.0.13 payloads: shell, read and edit are judged as the shim reads them', () => {
+  const live = (toolName: string, toolInput: unknown) => call(toolName, toolInput, { transcriptPath: '/tmp/t.jsonl', transcript_path: '/tmp/t.jsonl' });
+  assert.equal(run(live('run_terminal_command', { command: 'echo hi > hello.txt', description: 'Write hi to hello.txt' }), SEAT).stdout, '{}');
+  assert.match(reason(run(live('run_terminal_command', { command: 'git reset --hard', description: 'x' }), SEAT).out) ?? '', /^Blocked dangerous command: /);
+  assert.equal(run(live('read_file', { target_file: join(process.cwd(), 'hello.txt') }), SEAT).stdout, '{}');
+  assert.match(reason(run(live('read_file', { target_file: join(process.cwd(), '.env') }), SEAT).out) ?? '', /secret|\.env/i);
+  assert.equal(run(live('search_replace', { new_string: 'bye', old_string: 'hi', file_path: join(process.cwd(), 'hello.txt') }), SEAT).stdout, '{}');
+  assert.match(reason(run(live('search_replace', { new_string: '{}', old_string: 'x', file_path: '~/.grok/hooks/x.json' }), SEAT).out) ?? '', /^Blocked/);
+});
+
 test('every shell spelling Grok uses is judged as shell (shell route, daemon route, the Cursor preset, Claude alias)', () => {
   for (const name of ['run_terminal_command', 'run_terminal_cmd', 'Shell', 'Bash']) {
     assert.match(reason(run(call(name, { command: 'git reset --hard' })).out) ?? '', /^Blocked dangerous command: /, name);

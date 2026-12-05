@@ -108,8 +108,8 @@ flowchart LR
   naming them where they start, and their guard installed (`docs/ops/maintain.md`). A Pi seat does not need
   `CB_MCP_GATE_OK` (it starts with `--no-mcp`), and needs the pinned Pi CLI (`1.7.0`), its guard installed
   (`node kit/guard/install.mjs --agents pi`), and its key files under `~/.pi/agent`
-  ([Pi seats in use](docs/ops/maintain.md#pi-seats-in-use-4964)). A Cursor seat needs `grok` 2.0.13, its guard installed
-  (`node kit/guard/install.mjs --agents cursor`) and its folder trusted (`cb squad trust`). An unknown agent throws
+  ([Pi seats in use](docs/ops/maintain.md#pi-seats-in-use-4964)). A Cursor seat needs `grok` 2.0.13 (Linux or macOS), its root-owned guard
+  (`sudo node kit/guard/install.mjs --agents cursor`, then `--check` without sudo) and its folder trusted (`cb squad trust`). An unknown agent throws
   rather than silently starting Claude.
 - **Squads need herdr.** `cb squad up` and the supervisor start panes through the `herdr` CLI.
 - **The guard is a fence for agent mistakes, not a security boundary.** It matches command text and fails closed on
