@@ -393,6 +393,27 @@ test('#6375 (19): a PowerShell single-quoted here-string is one literal string, 
   assert.deepEqual(wrong, []);
 });
 
+test('#6375 (20b): a review comment a quoted heredoc writes after a head check is text, lines that start with at too', () => {
+  const head = '[ "$(gh pr view 7 --json headRefOid -q .headRefOid 2>/dev/null|tail -1)" = abc123 ] && echo head-ok || { echo HEAD-MOVED; exit 1; }; ';
+  const tail = '\ngh pr comment 7 --body-file $S/go.md 2>&1 | grep -o "https://[^ ]*" | head -1';
+  const go = (q: string, lines: string[], lead = head) => `S=/tmp/s; ${lead}cat > $S/go.md <<${q}EOF${q}\n${lines.join('\n')}\nEOF${tail}`;
+  const plain = ['GO on PR 7 at abc123', '', '- Runner #2 at abc123, the four files: 6 passed, 0 failed (3 + 3), matching the body.',
+    'the table | col | col | is fine, and a wrapped line that ends PR 7', 'at abc123, all four files', 'at :24 the other gap'];
+  const marked = [...plain, '**Gap.** `A sentence names ${subject}.` is the gap in both parts: one `gapName` at :24, the other at :12.'];
+  const inLine = plain.filter((l) => !l.startsWith('at '));
+  const allowed = [go(Q, marked), go(Q, plain), go('', inLine), go('', inLine, ''), go(Q, marked, ''),
+    go(Q, plain, 'for p in 1 2; do echo $p; done; '), go(Q, plain, 'if true; then echo ok; fi; ')];
+  const refused = [
+    // an unquoted body that expands runs what it expands; a body piped to a shell runs; a group still open holds the comment
+    `cat > f <<EOF\n$(at now)\nEOF`, `cat > f <<EOF\n\`at now\`\nEOF`, `cat > f <<EOF\nx\\\nEOF\nat now\nEOF`, `cat <<EOF | sh\nat now\nEOF`,
+    `${head}cat <<${Q}EOF${Q} | sh\nat now\nEOF`, `{ cat > f <<${Q}EOF${Q}\nat now\nEOF\ngh pr comment 7 --body-file f; } | sh`,
+    `x || { echo a; cat > f <<${Q}EOF${Q}\nat now\nEOF\ngh pr comment 7 --body-file f | sh; }`, `bash <<EOF\nat now\nEOF`,
+    // an unquoted body is read as commands, as test/guard.test.ts #4861 pins (cat > x.py <<EOF ... then python3 x.py): a line
+    // that starts with at there stays refused; write the comment with <<'EOF'
+    go('', plain), go('', plain, '')];
+  assert.deepEqual(misjudged(allowed, refused, ['builder', 'lead', 'reviewer']), []);
+});
+
 test('#6375: shapes from the same night that already pass stay allowed', () => {
   const allowed = [
     `cat > /tmp/body.md <<${Q}EOF${Q}\nThe env var is read at start; unset it to fall back.\nEOF`,

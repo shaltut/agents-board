@@ -219,7 +219,7 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
       HEADER_AT.lastIndex = at;
       const h = HEADER_AT.exec(line);
       const end = h && ends(h[2], nl); // from the header line's own \n: the very next line may end it
-      if (end) found = { id: h[2], before: end[0], end: end[1], at: s + at, header: h[0].length, dash: h[0][2] === '-' };
+      if (end) found ={ id: h[2], before: end[0], end: end[1], at: s + at, header: h[0].length, dash: h[0][2] === '-' };
     }
     if (found && !isHeredoc(found.at, nl, found)) found = null;
     // no match from here: a later ^ on this line (after \r) only reaches some of the same <<, so none matches either
@@ -502,6 +502,9 @@ const STATEMENT_PREFIX = /^(?:(?:[ \t]*[A-Za-z_]\w*=(?:[\w.\/:@+,%-]*|'[^']*'|"[
 // the words that open a group or compound command, and so put the head inside one: a loop, a brace group, a coproc
 const COMPOUND_WORD = /(?:\{|\}|if|then|elif|else|fi|for|while|until|do|done|select|case|esac|function|coproc|time)(?![\w.\/-])/y;
 const BLANKS = /[ \t]*/y;
+const GROUP_OPENS = new Set(['{', 'if', 'for', 'while', 'until', 'case', 'select']);
+const GROUP_CLOSES = new Set(['}', 'fi', 'done', 'esac']);
+const GROUP_MIDDLES = new Set(['then', 'elif', 'else', 'do']);
 // a function or alias that can stand in for an allowed stage, or any compound command
 const STAND_IN = /[\w.-][ \t]*\([ \t]*\)|\bfunction\b|\balias\b/;
 // A file a message command's output was redirected into, named again in the same command: it may be read by a shell, sourced, or
@@ -573,7 +576,7 @@ function messageFed(text, docs) {
   // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
   // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
   // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
-  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0;
+  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, groups = 0;
   const cap = 8 * text.length + 4096;
   const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
   const pathAt = text.search(/(?:^|[\s;&|(])PATH=/); // F1
@@ -587,7 +590,14 @@ function messageFed(text, docs) {
       BLANKS.lastIndex = i;
       BLANKS.test(text);
       COMPOUND_WORD.lastIndex = BLANKS.lastIndex;
-      if (BLANKS.lastIndex < m.index && COMPOUND_WORD.test(text)) return true;
+      // #6375: a group closed before the head (ok || { echo moved; exit 1; }; gh pr comment ...) holds it no more: each opener
+      // counts up and its close down; a middle word outside one, a close of none or a word with no close is fed, as before
+      const cw = BLANKS.lastIndex < m.index ? COMPOUND_WORD.exec(text)?.[0] : undefined;
+      if (cw !== undefined) {
+        if (GROUP_OPENS.has(cw)) groups++;
+        else if (GROUP_CLOSES.has(cw)) { if (!groups--) return true; }
+        else if (!GROUP_MIDDLES.has(cw) || !groups) return true;
+      }
       if (BLANKS.lastIndex < m.index) { // F1
         PRE_WORD.lastIndex = BLANKS.lastIndex;
         const w = PRE_WORD.exec(text)[1];
@@ -596,6 +606,7 @@ function messageFed(text, docs) {
       if (pathAt >= 0 && pathAt < m.index) return true; // F1
     }
     seen = m.index + 1;
+    if (groups) return true; // the head is inside a group or loop that is still open
     if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) {
       // F5: a head in a quoted word (eval '..', bash -c '..', trap '..'): judged by the statement holding the word. Inside a group
       // (a subshell, { }, if/for, $( )) where that statement sends its output is not read here: fed (round 4: eleven shapes ran)
