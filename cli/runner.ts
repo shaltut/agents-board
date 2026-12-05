@@ -161,7 +161,13 @@ function start(slot: number, j: any, lane: number | undefined) {
       return 'run';
     }
   };
-  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede });
+  // #6676: a ref job's commit, recorded for the page and the result. Best effort: a board from before job_resolved, or a refusal,
+  // only leaves the zeros showing; the job runs either way
+  const resolved = async (sha: string) => {
+    try { await board('job_resolved', { id: Number(j.id), runner: NAME, sha }); }
+    catch (e: any) { if (e?.code !== '42883') say(`job #${j.id}: could not record the commit it runs (${e?.message ?? e})`); }
+  };
+  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede, resolved });
   work
     .then(async (r) => {
       if (!r) return say(`job #${j.id} cancelled`);
