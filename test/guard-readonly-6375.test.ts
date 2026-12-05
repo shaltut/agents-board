@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
+import { runClaudeShim } from '../kit/guard/shim-claude.mjs';
 
 const ask = (command: string, role = 'builder') => evaluate({ tool: 'shell', command, role, protectedBranches: ['main', 'master', 'develop'] }) as { allow: boolean; reason?: string };
 const Q = "'";
@@ -433,6 +434,32 @@ test('#6375 (19b): a here-string the scan cannot be sure of, or a shell guessed 
   for (const [a, b] of [[`$s=@'\nit's ${push}\n'@; iex $s`, `$s=@'\nit is ${push}\n'@; iex $s`],
     [`& ([scriptblock]::Create(@'\nit's ${push}\n'@))`, `& ([scriptblock]::Create(@'\nit is ${push}\n'@))`]]) {
     for (const r of ['builder', 'reviewer']) if (asPs(a, r).allow !== asPs(b, r).allow) wrong.push(`${r} judges the apostrophe apart: ${JSON.stringify(a)}`);
+  }
+  assert.deepEqual(wrong, []);
+});
+
+// The third review of part 2. B1: bash nests a "..." inside a double-quoted ${ }, so the ' there is literal and the $( ) runs.
+// B2 and #6675: a PowerShell braced variable ${...} ends at its first }, so a @' or ' inside one opens nothing. Every row is
+// refused on main and in real shells runs the push; all seven roles, every shell mode, and the Claude hook's Bash and
+// PowerShell tools
+test('#6375 (19c): a nested quote inside ${ } and a here-string opener inside a braced variable are judged as written', () => {
+  const push = 'git push -f origin feat';
+  const b1 = [`echo "\${x:-"'$(${push})'"}"`, `printf %s "\${x:-"'$(${push})'"}"`, `node -e "\${x:-"'$(${push})'"}"`,
+    `python3 -c "\${x:-"'$(${push})'"}"`, `echo "\${x-"'$(${push})'"}"`, `echo "\${x:="'$(${push})'"}"`, `echo "\${x/"a"/"'$(${push})'"}"`];
+  const b2 = [`echo \${x @'\n}; echo \${it's}; ${push}; echo \${\n'@}`, `echo \${x @'\n}; <# ' #> ${push}; echo \${\n'@}`,
+    `echo \${x @'\n}; echo "'"; ${push}; echo \${\n'@}`,
+    // #6675, the same gap on main
+    `echo \${@'\n}; ${push}; echo \${\n'@}`, `Write-Output \${@'\n}; ${push}; Write-Output \${\n'@}`];
+  const roles = ['architect', 'builder', 'investigator', 'lead', 'owner', 'qa', 'reviewer'];
+  const wrong: string[] = [];
+  for (const c of [...b1, ...b2]) for (const role of roles) {
+    for (const shell of [undefined, 'bash', 'powershell']) {
+      if (evaluate({ tool: 'shell', command: c, role, ...(shell ? { shell, psTool: shell === 'powershell' } : {}), protectedBranches: ['main'] }).allow) wrong.push(`${role}/${shell ?? '-'} must refuse: ${JSON.stringify(c)}`);
+    }
+    for (const tool of ['Bash', 'PowerShell']) {
+      const out = runClaudeShim(JSON.stringify({ tool_name: tool, tool_input: { command: c } }), { CB_ROLE: role, CB_PROTECTED_BRANCHES: 'main' }) as { decision?: string };
+      if (out.decision !== 'block') wrong.push(`${role}/hook ${tool} must refuse: ${JSON.stringify(c)}`);
+    }
   }
   assert.deepEqual(wrong, []);
 });

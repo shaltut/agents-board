@@ -219,7 +219,7 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
       HEADER_AT.lastIndex = at;
       const h = HEADER_AT.exec(line);
       const end = h && ends(h[2], nl); // from the header line's own \n: the very next line may end it
-      if (end) found ={ id: h[2], before: end[0], end: end[1], at: s + at, header: h[0].length, dash: h[0][2] === '-' };
+      if (end) found = { id: h[2], before: end[0], end: end[1], at: s + at, header: h[0].length, dash: h[0][2] === '-' };
     }
     if (found && !isHeredoc(found.at, nl, found)) found = null;
     // no match from here: a later ^ on this line (after \r) only reaches some of the same <<, so none matches either
@@ -1225,9 +1225,10 @@ function shellStrings(w, name) {
 const PRINTERS = new Set(['echo', 'printf', 'write-host', 'write-output']);
 // #6375 review: whether no $( ) and no backtick in the whole text can expand: each stands inside '...', read as bash and
 // PowerShell both read it. Anything this plain scan cannot read for both shells answers false (read as on main): a backslash,
-// $' or a # outside '...', a backtick or $( outside '...', a curly quote (PowerShell's quote too), a heredoc or here-string (<<,
-// whose body quotes nothing), or a quote left open. One pass. subsQuiet carries the answer into the one runnerArg that
-// scanCommands builds next (set and cleared around that call)
+// $' or a # outside '...', a backtick, $( or ${ outside '...' (inside "${...}" bash opens a new "..." whose ' is literal:
+// "${x:-"'$(y)'"}" runs y), a curly quote (PowerShell's quote too), a heredoc or here-string (<<, whose body quotes nothing),
+// or a quote left open. One pass. subsQuiet carries the answer into the one runnerArg that scanCommands builds next (set and
+// cleared around that call)
 let subsQuiet = false;
 function substitutionsQuoted(text) {
   if (/[\u2018-\u201F]|<</.test(text)) return false;
@@ -1235,7 +1236,7 @@ function substitutionsQuoted(text) {
   for (let k = 0; k < text.length; k++) {
     const c = text[k];
     if (single) { if (c === "'") single = false; continue; }
-    if (c === '\\' || c === '`' || c === '#' || (c === '$' && /['(\s]/.test(text[k + 1] ?? ' '))) return false;
+    if (c === '\\' || c === '`' || c === '#' || (c === '$' && /['({\s]/.test(text[k + 1] ?? ' '))) return false;
     if (c === '"') double = !double;
     else if (c === "'" && !double) single = true;
   }
@@ -8644,7 +8645,33 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
   // #6375: where the tool itself is PowerShell (psTool: the Claude PowerShell tool, OpenCode's powershell tool; never a shim's
   // guess from the platform, whose command may run under bash), a single-quoted here-string is written as the '...' string it is
   const ps = req?.tool === 'shell' && req.shell === 'powershell' && req.psTool === true && typeof req.command === 'string';
-  try { return evaluateOne(ps ? { ...req, command: psHereStrings(req.command) } : req); } finally { fedWhole = false; stripLast = null; }
+  const once = (r) => { try { return evaluateOne(ps ? { ...r, command: psHereStrings(r.command) } : r); } finally { fedWhole = false; stripLast = null; } };
+  const first = once(req);
+  const plain = first?.allow && req?.tool === 'shell' && typeof req.command === 'string' ? psBracedPlain(req.command) : null;
+  if (plain === null) return first;
+  const second = once({ ...req, command: plain });
+  return second?.allow ? first : second;
+}
+// #6675: PowerShell ends a braced variable ${...} at its first } (a backtick escapes one), so a quote inside one opens nothing
+// there. The readers paired it with a later quote, as bash would, and the commands between went unread (echo ${@'<LF>}; x;
+// echo ${<LF>'@} runs x in pwsh). Where a braced variable holds a quote, the text is judged a second time with each braced
+// variable written as a plain $v, and a refusal of either reading stands. null: no braced variable holds a quote. One pass
+// (a ${ with no } after it ends the scan: no later one can close either)
+function psBracedPlain(text) {
+  if (!text.includes('${')) return null;
+  let out = '', from = 0, quoted = false;
+  for (let k = text.indexOf('${'); k >= 0; k = text.indexOf('${', k)) {
+    let j = k + 2, q = false;
+    for (; j < text.length && text[j] !== '}'; j++) {
+      if (text[j] === '`') j++;
+      else if (/['"‘-„]/.test(text[j])) q = true;
+    }
+    if (j >= text.length) break;
+    quoted ||= q;
+    out += text.slice(from, k) + '$v';
+    from = k = j + 1;
+  }
+  return quoted ? out + text.slice(from) : null;
 }
 // #6375: PowerShell's @'<line end>...<line end>'@ holds every character as written, a ' too ("it's"), and the readers took its
 // first inner ' for the close (cb huddle say 7 @' ... it's a reboot ... '@ was read as a reboot). Each one is rewritten as the same
@@ -8654,9 +8681,10 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
 // Fail closed (review): where PowerShell may read the text another way than this scan, nothing is rewritten and the text is
 // judged as written, as on main: a lone carriage return (a line end to PowerShell), a curly quote (‘ ’ ‚ ‛ “ ” „ are quotes to
 // PowerShell, and ’@ closes a here-string), a # that may start a comment where the scan cannot tell (after = or , or inside a
-// word), a @' that does not start a token, or a $( inside "..." (whose own quotes nest)
+// word), a @' that does not start a token, a $( inside "..." (whose own quotes nest), or a braced variable ${...} anywhere (its
+// name runs to the first }, so a @' or ' inside one opens nothing: review B2)
 const HERE_HEAD = /[ \t]*\r?\n/y;
-const PS_UNSURE = /\r(?!\n)|[‘-„]/;
+const PS_UNSURE = /\r(?!\n)|[‘-„]|\$\{/;
 function psHereStrings(text) {
   if (!text.includes("@'") || PS_UNSURE.test(text)) return text;
   let out = '', from = 0;
