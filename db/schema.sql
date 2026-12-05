@@ -3181,10 +3181,10 @@ begin
         'pr_part', coalesce(t.links ->> 'pr_part' = t.links ->> 'pr', false),
         'stage', case when cb._pipeline(t.project) then t.stage end, 'finish', case when cb._pipeline(t.project) and t.stage is not null then cb._finish_line(t) end,
         'review', cb._is_review(t.labels, t.title), 'reviewed', cb._has_reviewer(t),
-        'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO', 'verdict', v.summary)
+        'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO', 'verdict', v.summary, 'verdict_by', v.actor)
         order by t.id)
       from cb.tasks t
-      left join lateral (select e.summary from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
+      left join lateral (select e.summary, e.actor from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
                           order by e.id desc limit 1) v on true
      where (p is null or t.project = p) and not off and cb._live(t.project) and cb._pr_no(t.links) is not null
        and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')), '[]'),
@@ -3192,7 +3192,10 @@ begin
     'verdicts', coalesce((select jsonb_agg(jsonb_build_object('id', v.id, 'kind', v.kind, 'repo', v.repo, 'pr', v.pr, 'sha', v.sha,
         'actor', v.actor, 'task_id', v.task_id, 'at', v.at, 'withdrawn_at', v.withdrawn_at) order by v.id)
       -- withdrawn rows too: a PR whose rows are all withdrawn stays on the rows path (STUCK), never back on review-card notes
-      from cb.verdicts v where (p is null or v.project = p) and not off and v.at > now() - interval '7 days'), '[]'));
+      from cb.verdicts v where (p is null or v.project = p) and not off and v.at > now() - interval '7 days'), '[]'),
+    -- #6671 (rv462): who built each of those PRs, so a review card held by one of them is not taken for a review
+    'pr_builders', coalesce((select jsonb_agg(jsonb_build_object('repo', d.repo, 'pr', d.pr, 'builders', cb._pr_builders(d.repo, d.pr, d.project, null)))
+      from (select distinct v.repo, v.pr, v.project from cb.verdicts v where (p is null or v.project = p) and not off and v.at > now() - interval '7 days') d), '[]'));
 end $$;
 
 -- ---------------------------------------------------------------- epics and blockers (#341)
@@ -8801,7 +8804,7 @@ create function cb._pr_builders(repo text, pr int, proj text, card bigint) retur
      where cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)) x
 $$;
 
--- Record a verdict. The owner (his dashboard) records any kind; every other actor is a seat of the verdict's project
+-- Record a verdict. The actor is a seat of the verdict's project
 -- (the card's, else the seat's own) and: GO a reviewer seat that did not build the PR and names its card (-t), NO-GO a
 -- reviewer seat, PASS a qa seat, WORDS the
 -- project's words seat (area words, or named WORDS@<machine>: there is no words role). repo null: the card's PR link.
@@ -8841,7 +8844,8 @@ begin
       raise exception '% is a reviewer seat''s; % is %', k, a, coalesce('a ' || rl || ' seat', 'no seat with a role');
     elsif k = 'PASS' and rl is distinct from 'qa' then
       raise exception 'PASS is a qa seat''s; % is %', a, coalesce('a ' || rl || ' seat', 'no seat with a role');
-    elsif k = 'WORDS' and not (coalesce(cb._area(a), '') = 'words' or lower(split_part(a, '@', 1)) = 'words') then
+    -- #6671: exactly a seat (a session row) bound with --area words, or one named WORDS@<machine> (one @, upper case)
+    elsif k = 'WORDS' and not (cb.session_project_of(a) is not null and (coalesce(cb._area(a), '') = 'words' or a ~ '^WORDS@[^@]+$')) then
       raise exception 'WORDS is the words seat''s (bound with --area words, or named WORDS@<machine>); % is not it', a;
     end if;
     -- #6670: a GO counts toward a merge, so it is tied to a card: its project is the card's, and the card's holders are known

@@ -57,6 +57,12 @@ test('#6670: verdict help says only what the SQL enforces: GO names its card, th
   assert.doesNotMatch(v, /A seat records only on its own project's cards/);
 });
 
+test('#6671: verdict help claims no owner verdict (no dashboard path records one) and names the words seat exactly', () => {
+  const v = help('verdict')!;
+  assert.doesNotMatch(v, /Ahmed may record any/);
+  assert.match(v, /WORDS: the project's words seat \(bound with --area words, or a seat named exactly WORDS@<machine>\)/);
+});
+
 test('#5212: squad and supervisor help name the machine-wide Mac cap of twelve', () => {
   assert.match(help('squad'), /Mac[^.]*12[^.]*all projects/);
   assert.match(help('supervise'), /12 on the Mac[^.]*all projects/);

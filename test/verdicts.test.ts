@@ -340,3 +340,83 @@ test('#6670: a builder who held the PR\'s card before (released, reassigned, or 
   // a reviewer who only ever held the review card is not a builder
   assert.equal((await add(sql, 'GO', 'R1@m', { task: Number(rv) })).actor, 'R1@m');
 });
+
+// ---------------------------------------------------------------- #6671 (PR 442 review follow-ups)
+test('#6671: after a push, an open delta review is named instead of another cb add; a GO note at the head asks for the row', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  await add(sql, 'GO', 'R1@m', { task: card });
+  const tick = () => runCb(['tick', 'demo'], { CB_ACTOR: 'orch@test', ...fakeGh({ 12: open(B) }) });
+  let t = tick();
+  assert.equal(t.code, 0, t.err);
+  assert.match(t.out, /#12 GO@aaaaaaaaaa by R1@m, HEAD MOVED to bbbbbbbbbb → cb add demo 'Delta review #12/);
+  // the lead adds the delta review; the next tick names it and suggests no second one
+  const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Delta review #12 aaaaaaaaaa..bbbbbbbbbb', status => 'in_progress',
+    labels => '["review"]', assignee => 'R2@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R2@m') as id`;
+  t = tick();
+  assert.match(t.out, new RegExp(`#12 GO@aaaaaaaaaa by R1@m, HEAD MOVED to bbbbbbbbbb; review #${rv} is open \\(R2@m\\)`));
+  assert.doesNotMatch(t.out, /cb add demo 'Delta review #12/);
+  // it ends with a GO note at the head, not a row: STUCK, with the command that records the row
+  await sql`select cb.task_done(${String(rv)}, 'GO @ bbbbbbb', ${sql.json({ pr: URL + '12', commit: 'bbbbbbb' })}, 'R2@m')`;
+  t = tick();
+  assert.doesNotMatch(t.out, /READY TO MERGE/);
+  assert.match(t.out, new RegExp(`#12 review #${rv} GO@bbbbbbb by R2@m = head is a note, not a verdict row → cb tell R2@m '#12: if you gave GO at bbbbbbbbbb, record it: cb verdict GO https://github.com/acme/app/pull/12 --sha ${B} -t ${rv}'`));
+  assert.doesNotMatch(t.out, /cb add demo 'Delta review #12/);
+  // once the row is there, it is READY
+  await add(sql, 'GO', 'R2@m', { task: Number(rv), sha: B });
+  assert.match(tick().out, /READY TO MERGE\n\s+#12 GO@bbbbbbbbbb = head \(verdict by R2@m\)/);
+});
+
+test('#6671: WORDS is the words seat\'s exactly: area words, or a seat (any session row, however old) named WORDS@<machine>', async () => {
+  const sql = await db();
+  await seed(sql);
+  await sql`select cb.iam('m', 'w3', 'words@m2', 'demo', role => 'reviewer')`;
+  await sql`select cb.iam('m', 'w4', 'WORDS@m@n', 'demo', role => 'reviewer')`;
+  for (const who of ['words@m2', 'WORDS@m@n', 'WORDS@nosession', 'Words@m'])
+    await assert.rejects(add(sql, 'WORDS', who), /WORDS is the words seat's/, who);
+  assert.equal((await add(sql, 'WORDS', 'WORDS@m')).actor, 'WORDS@m');
+  assert.equal((await add(sql, 'WORDS', 'W1@m')).actor, 'W1@m');
+  // rv462: a session row is enough, however long ago it was last seen (the check is a seat, not a live one)
+  await sql`update cb.sessions set last_seen = now() - interval '30 days' where actor = 'WORDS@m'`;
+  assert.equal((await add(sql, 'WORDS', 'WORDS@m')).actor, 'WORDS@m');
+});
+
+test('rv462: a GO note counts as a reason to ask only when its holder wrote it: a NO-GO reviewer, a builder\'s note, a builder\'s review card handed on', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  await add(sql, 'GO', 'R1@m', { task: card });
+  const tick = () => runCb(['tick', 'demo'], { CB_ACTOR: 'orch@test', ...fakeGh({ 12: open(B) }) });
+  // (a) R2 ends the delta review with a NO-GO note and no row; the builder then logs a GO note on that card
+  const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Delta review #12', status => 'in_progress',
+    labels => '["review"]', assignee => 'R2@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R2@m') as id`;
+  await sql`select cb.task_done(${String(rv)}, 'NO-GO @ bbbbbbb: totals off by one', ${sql.json({ pr: URL + '12', commit: 'bbbbbbb' })}, 'R2@m')`;
+  await sql`select cb.log('demo', 'GO @ bbbbbbb', ${String(rv)}, actor => 'B1@m')`;
+  let t = tick();
+  assert.equal(t.code, 0, t.err);
+  assert.doesNotMatch(t.out, /record it: cb verdict GO/, '(a)');
+  assert.match(t.out, /#12 GO@aaaaaaaaaa by R1@m, HEAD MOVED to bbbbbbbbbb → cb add demo 'Delta review #12/, '(a)');
+  // (b) a review card the builder held, closed with a GO, then handed to R2, who never reviewed it
+  await sql`update cb.tasks set status = 'cancelled' where id = ${rv}`;
+  await sql`select cb.iam('m', 'r4', 'R4@m', 'demo', role => 'reviewer')`;
+  const [{ id: own }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12 again', status => 'in_progress',
+    labels => '["review"]', assignee => 'R4@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R4@m') as id`;
+  await sql`select cb.task_done(${String(own)}, 'GO @ bbbbbbb', ${sql.json({ pr: URL + '12', commit: 'bbbbbbb' })}, 'R4@m')`;
+  await sql`update cb.tasks set assignee = 'R2@m' where id = ${own}`;
+  t = tick();
+  assert.doesNotMatch(t.out, /record it: cb verdict GO/, '(b)');
+});
+
+test('rv462: an open review card held by one of the PR\'s builders does not stand for a review', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  await add(sql, 'GO', 'R1@m', { task: card });
+  // R2 built PR 12 (it held the build card), then opens a review card on it
+  await sql`update cb.tasks set assignee = 'R2@m' where id = ${card}`;
+  await sql`update cb.tasks set assignee = 'B1@m' where id = ${card}`;
+  const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Delta review #12', status => 'in_progress',
+    labels => '["review"]', assignee => 'R2@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R2@m') as id`;
+  const t = runCb(['tick', 'demo'], { CB_ACTOR: 'orch@test', ...fakeGh({ 12: open(B) }) });
+  assert.equal(t.code, 0, t.err);
+  assert.doesNotMatch(t.out, new RegExp(`review #${rv} is open`));
+  assert.match(t.out, new RegExp(`#12 GO@aaaaaaaaaa by R1@m, HEAD MOVED to bbbbbbbbbb; review #${rv} is held by R2@m, who built it → cb add demo 'Delta review #12`));
+});
