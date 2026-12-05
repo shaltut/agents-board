@@ -2199,7 +2199,7 @@ function segmentsWriteGit(text, named, target, judge) {
 const GH_COMMANDS = new Set(['auth', 'browse', 'codespace', 'discussion', 'gist', 'issue', 'org', 'pr', 'project', 'release', 'repo',
   'skill', 'cache', 'run', 'workflow', 'co', 'agent-task', 'alias', 'api', 'attestation', 'completion', 'config', 'copilot',
   'extension', 'extensions', 'ext', 'gpg-key', 'label', 'licenses', 'preview', 'ruleset', 'search', 'secret', 'ssh-key', 'status',
-  'variable', 'help', 'version', 'accessibility', 'actions', 'environment']);
+  'variable', 'help', 'version', 'accessibility', 'actions', 'environment', 'event']);
 const GH_SYNC_VALUE = /^(?:-b|--branch|-s|--source)$/;
 // gh's words w, gh at i, its command at j: why a non-lead role may not run it, or null
 function ghRuns(w, i, j) {
@@ -2214,6 +2214,10 @@ function ghRuns(w, i, j) {
   const rest = stopArgs(w.slice(at + 1));
   if (s === 'repo' && next === 'sync' && pastOpts(rest, 0, GH_SYNC_VALUE) < rest.length) {
     return `gh repo sync <repo> moves a branch on GitHub: sync your local checkout with plain gh repo sync, and ${LEAD_MERGES}`;
+  }
+  // #6567 (Ahmed, Q3998): gh event listen waits for a pull request event and prints it (a read-only preview built-in); no other word under gh event is known
+  if (s === 'event' && isCommandWord(w, i) && next !== 'listen') {
+    return `gh event ${next} is not a command the guard knows (gh event listen is allowed): use gh's own commands; a new one is Ahmed's (cb ask)`;
   }
   if (isCommandWord(w, i) && !GH_COMMANDS.has(s)) {
     return `gh ${sub} is not a gh command (an extension or an alias runs its own code, past the merge rule): use gh's own commands; a new one is Ahmed's (cb ask)`;
