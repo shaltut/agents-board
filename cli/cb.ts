@@ -31,7 +31,7 @@ import { faultHook, commandIndex } from './fault-hook.ts';
 import { faultsCmd } from './faults.ts';
 import { triageCmd } from './triage.ts';
 import { stageWordsFor } from './stage-words.ts';
-import { splitRunArgs, runCmd, jobsCmd, endedCmd, jobCmd } from './jobs.ts';
+import { splitRunArgs, runCmd, jobsCmd, endedCmd, jobCmd, scheduleCmd } from './jobs.ts';
 import { usageCmd } from './usage.ts';
 import { cardBlock, formatPassReport, resumeText } from './resume-text.ts';
 import { help, unknownHelp, unknownCommand, COMMANDS, flagsOf, backWhy, reaskHint, flat, namesCommand } from './help.ts';
@@ -65,6 +65,7 @@ const OPTIONS = {
   unused: { type: 'boolean' },
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
   report: { type: 'string' },
+  at: { type: 'string' }, tz: { type: 'string' }, every: { type: 'string' }, // cb schedule add (#6648)
 } as const;
 
 // Text like "-5% latency" is text, not a flag: only --name, --name=x and -x look like options.
@@ -76,9 +77,10 @@ const unmark = (v: any): any => typeof v === 'string' ? v.replace(TEXT, '') : Ar
 const fault = faultHook(process.argv.slice(2), () => OPTIONS, () => sql);
 
 // cb run <recipe> --<param> <value>...: the free --<param> flags are split out before parseArgs, which would refuse them
+// (cb schedule add takes them too, #6648)
 const argv = process.argv.slice(2);
 const cmdPos = commandIndex(argv, OPTIONS);
-const split = argv[cmdPos] === 'run' ? splitRunArgs(argv.slice(cmdPos + 1), new Set(Object.keys(OPTIONS))) : null;
+const split = argv[cmdPos] === 'run' || (argv[cmdPos] === 'schedule' && argv[cmdPos + 1] === 'add') ? splitRunArgs(argv.slice(cmdPos + 1), new Set(Object.keys(OPTIONS))) : null;
 const runParams = split?.params ?? {};
 let parsed;
 try {
@@ -1000,6 +1002,8 @@ ${body}`, json: pg };
     }
     case 'run':
       return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, params: runParams, wait: !!o.wait, json: !!o.json, actor });
+    case 'schedule': // #6648: nightly recipe runs the board queues
+      return scheduleCmd(sql, args[0], args.slice(1), { at: o.at, tz: o.tz, ref: o.ref, every: o.every, repo: o.repo?.trim() || undefined, params: runParams, actor });
     case 'jobs': {
       const named = args[0] ?? o.project;
       // a card's jobs are found whatever project this session is bound to
