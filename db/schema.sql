@@ -3190,7 +3190,12 @@ begin
       left join lateral (select e.summary from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
                           order by e.id desc limit 1) v on true
      where (p is null or t.project = p) and not off and cb._live(t.project) and cb._pr_no(t.links) is not null
-       and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')), '[]'));
+       and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')), '[]'),
+    -- #6643: the project's verdict rows of the last week; the CLI counts one only at the head GitHub reports now
+    'verdicts', coalesce((select jsonb_agg(jsonb_build_object('id', v.id, 'kind', v.kind, 'repo', v.repo, 'pr', v.pr, 'sha', v.sha,
+        'actor', v.actor, 'task_id', v.task_id, 'at', v.at, 'withdrawn_at', v.withdrawn_at) order by v.id)
+      -- withdrawn rows too: a PR whose rows are all withdrawn stays on the rows path (STUCK), never back on review-card notes
+      from cb.verdicts v where (p is null or v.project = p) and not off and v.at > now() - interval '7 days'), '[]'));
 end $$;
 
 -- ---------------------------------------------------------------- epics and blockers (#341)
@@ -6777,6 +6782,8 @@ alter table cb.jobs add column if not exists requeues int not null default 0;
 -- #6388: a pull request number: the runner runs GitHub's merge ref of it (refs/pull/<n>/merge). sha then holds the head the requester
 -- saw, or all zeros when it gave none
 alter table cb.jobs add column if not exists pr int;
+-- #6438: a PR job that fails when its merge ref is stale (its base is behind the base branch's tip); a retry keeps it
+alter table cb.jobs add column if not exists fresh boolean not null default false;
 alter table cb.jobs add column if not exists retry_of bigint references cb.jobs(id) on delete set null;
 create index if not exists jobs_finished_idx on cb.jobs (finished_at desc) where finished_at is not null;
 -- mode: on, paused (stays until resumed) or draining (a pause before a restart: runner_hello ends it). slots/db_lanes:
@@ -6798,7 +6805,8 @@ select cb._ensure_check('cb.runners', 'runners_mode_check', $c$mode in ('on', 'p
 select cb._ensure_check('cb.runners', 'runners_slots_set_check', $c$slots_set between 1 and 64$c$);
 select cb._ensure_check('cb.runners', 'runners_lanes_set_check', $c$lanes_set between 1 and 9$c$);
 alter table cb.runners add column if not exists setting_refused text;
--- #6388: what the runner says it can do in its hello ('pr': it runs a pull request's merge ref); an older runner says nothing
+-- #6388: what the runner says it can do in its hello ('pr': it runs a pull request's merge ref; 'fresh', #6438: it fails a stale one when
+-- asked to); an older runner says nothing
 alter table cb.runners add column if not exists caps text[] not null default '{}';
 -- #4710: seconds between two of the runner's DB test stack starts (null: the runner's default, 30), read at its start:
 -- Postgres containers that initialise together miss their health deadline
@@ -6973,7 +6981,7 @@ begin
     raise exception '% is not a squad seat of % (no bound session in the last day with a role its squad lists): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', a, p;
   end if;
 end $$;
-create function cb._need_runner(p text, repo text, recipe text, params jsonb default '{}', pin text default null, pr int default null) returns void language plpgsql stable as $$
+create function cb._need_runner(p text, repo text, recipe text, params jsonb default '{}', pin text default null, pr int default null, fresh boolean default false) returns void language plpgsql stable as $$
 #variable_conflict use_variable
 declare why text; rn cb.runners;
 begin
@@ -6991,6 +6999,10 @@ begin
     if pr is not null and not ('pr' = any(coalesce(rn.caps, '{}'))) then
       raise exception '% does not run PR jobs yet (it is on an older runner version): restart it on the new code, or pin a runner that does (cb jobs)', pin;
     end if;
+    -- #6438: a runner from before --fresh runs the job and reports a pass on a stale merge ref
+    if coalesce(fresh, false) and not ('fresh' = any(coalesce(rn.caps, '{}'))) then
+      raise exception '% does not run --fresh yet (it is on an older runner version): restart it on the new code, or pin a runner that does (cb jobs)', pin;
+    end if;
     if not exists (select 1 from cb.runner_recipes rr where rr.runner = pin and rr.project = p and rr.repo = repo and rr.recipe = recipe
                       and cb._recipe_takes(rr.params, params)) then
       raise exception '% offers % for %, but not with these parameters: cb jobs shows what it takes', pin, recipe, p;
@@ -7005,6 +7017,11 @@ begin
   if pr is not null and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'pr' = any(coalesce(r.caps, '{}'))) then
     raise exception 'no live runner of % runs PR jobs yet (the runners are being updated): queue it with --sha of the PR head, or try again once they are restarted', p;
+  end if;
+  -- #6438: --fresh fails a stale merge ref: a runner from before it would run the job and pass it
+  if coalesce(fresh, false) and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
+                  where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'fresh' = any(coalesce(r.caps, '{}'))) then
+    raise exception 'no live runner of % runs --fresh yet (the runners are being updated): queue it without --fresh and read the STALE BASE line, or try again once they are restarted', p;
   end if;
   -- #6179: a live runner offers the recipe, but none of those takes THESE parameters (two runners may offer one name with
   -- different parameters): say so, not "no runner is live"
@@ -7033,7 +7050,7 @@ $$;
 
 -- repo null: cb._repo of the actor in this project (its latest session there, else the project's home repo).
 create function cb.job_add(project text, recipe text, sha text, params jsonb default '{}', task_id bigint default null, actor text default null,
-                           repo text default null, pin text default null, pr int default null)
+                           repo text default null, pin text default null, pr int default null, fresh boolean default false)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); p text := cb.read_project(project); r text; j cb.jobs;
@@ -7052,8 +7069,10 @@ begin
   r := coalesce(nullif(trim(repo), ''), cb._repo(a, p));
   perform cb._job_check(p, r, recipe, params);
   pin := nullif(trim(coalesce(pin, '')), '');
-  perform cb._need_runner(p, r, recipe, params, pin, pr);
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr) values (p, r, recipe, params, sha, a, task_id, pin, pr)
+  perform cb._need_runner(p, r, recipe, params, pin, pr, fresh);
+  -- #6438: --fresh is for a PR job: a stale merge ref ends it failed
+  if coalesce(fresh, false) and pr is null then raise exception '--fresh goes with --pr: a commit has no merge ref to be stale'; end if;
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh) values (p, r, recipe, params, sha, a, task_id, pin, pr, coalesce(fresh, false))
   returning * into j;
   perform pg_notify('cb_jobs', j.id::text);
   return cb._job_reply(j);
@@ -7261,6 +7280,8 @@ begin
     and (x.pin is null or x.pin = job_claim.runner)
     -- #6388: a runner from before PR jobs reads the sha and ignores the PR: only one that says it runs them takes one
     and (x.pr is null or 'pr' = any(coalesce(rn.caps, '{}')))
+    -- #6438: the same for --fresh: a runner that does not know it would pass a stale merge ref
+    and (not x.fresh or 'fresh' = any(coalesce(rn.caps, '{}')))
     -- #6179: a job another runner's recipe can run, and this one's cannot, is left to that runner while it still beats (the
     -- name alone says nothing). Paused and draining runners beat and keep their queue: only one that STOPPED beating (or was
     -- retired) loses it, as does a job no runner takes (a row written around job_add): that is claimed here, so the runner's
@@ -7461,13 +7482,13 @@ begin
   perform cb._job_check(j.project, j.repo, j.recipe, j.params);
   -- #4943: a new job, so it needs a live runner as job_add's does. #6388: a retry has no --runner, so a pin that cannot take it says what to do
   begin
-    perform cb._need_runner(j.project, j.repo, j.recipe, j.params, j.pin, j.pr);
+    perform cb._need_runner(j.project, j.repo, j.recipe, j.params, j.pin, j.pr, j.fresh);
   exception when others then
     if j.pin is null then raise; end if;
     raise exception 'job #% was pinned to %, which cannot take it now (%): cb run it again without --runner, or on a live runner', j.id, j.pin, sqlerrm;
   end;
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr)
-  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr) returning * into n;
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr, fresh)
+  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr, j.fresh) returning * into n;
   perform pg_notify('cb_jobs', n.id::text);
   return cb._job_reply(n);
 end $$;
@@ -8713,3 +8734,132 @@ create function cb.squad_history(project text) returns table(squad jsonb) langua
    where e.project = squad_history.project and e.kind = 'updated' and e.summary = 'squad updated'
    order by e.id desc limit 20
 $$;
+
+-- ---------------------------------------------------------------- Verdicts as data (#6643)
+-- A reviewer's GO or NO-GO, QA's PASS and the words seat's WORDS on a pull request, each naming the full head sha it was
+-- given at. Merge readers (cb tick, cb verdicts) count a row only while its sha is the PR's head now; the board stores no head,
+-- so the reader passes the one GitHub reports (cli/tick.ts github()), and an unknown head counts nothing.
+create table if not exists cb.verdicts (
+  id      bigint generated always as identity primary key,
+  kind    text not null,  -- GO, NO-GO, PASS or WORDS: verdicts_kind_check below
+  repo    text not null check (repo ~ '^[a-z0-9_.-]+/[a-z0-9_.-]+$'),  -- owner/name, lower case (GitHub ignores case)
+  pr      int not null check (pr > 0),
+  sha     text not null check (sha ~ '^[0-9a-f]{40}$'),
+  actor   text not null,
+  task_id bigint references cb.tasks(id) on delete set null,
+  project text references cb.projects(slug) on update cascade on delete set null,
+  at      timestamptz not null default now()
+);
+create index if not exists verdicts_pr on cb.verdicts (repo, pr);
+create index if not exists verdicts_project_at on cb.verdicts (project, at desc);
+-- NO-GO: a reviewer's verdict that cancels every GO at the same sha. withdrawn: its author or the owner took it back; the
+-- row stays, listed and never counted.
+select cb._ensure_check('cb.verdicts', 'verdicts_kind_check', $c$kind in ('GO', 'NO-GO', 'PASS', 'WORDS')$c$);
+alter table cb.verdicts add column if not exists withdrawn_at timestamptz;
+alter table cb.verdicts add column if not exists withdrawn_by text;
+
+drop function if exists cb._is_pr_link cascade;
+drop function if exists cb._pr_builders cascade;
+drop function if exists cb.verdict_add cascade;
+drop function if exists cb.verdict_list cascade;
+drop function if exists cb.verdict_withdraw cascade;
+
+-- link is that PR: a GitHub URL of repo (any case), or a bare "#12"/"12" on a card of the verdict's project
+create function cb._is_pr_link(link text, repo text, pr int, proj text, link_project text) returns boolean language sql immutable as $$
+  select coalesce(
+    (lower(substring(link from '^(?:https?://)?(?:www\.)?github\.com/([^/]+/[^/]+)/pull/[0-9]+/?$')) = repo
+     and substring(link from '/pull/([0-9]+)/?$') = pr::text)
+    or (substring(link from '^#?([0-9]+)/?$') = pr::text and link_project = proj), false)
+$$;
+
+-- Who built a PR: the holder of a card linked to it (not a review card: its holder is the reviewer), the card's crew
+-- build and design, and a part's builder (crew build, or its holder at build). The card the verdict names counts too.
+create function cb._pr_builders(repo text, pr int, proj text, card bigint) returns text[] language sql stable as $$
+  select coalesce(array_agg(distinct b) filter (where b is not null), '{}') from (
+    select unnest(array[case when not cb._is_review(t.labels, t.title) then t.assignee end, t.crew ->> 'build', t.crew ->> 'design']) b
+      from cb.tasks t
+     where t.id = _pr_builders.card or cb._is_pr_link(t.links ->> 'pr', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
+    union all
+    -- qualified: a part's own repo and pr columns would win over the arguments of the same names
+    select unnest(array[p.crew ->> 'build', case when p.stage = 'build' then p.assignee end])
+      from cb.task_parts p join cb.tasks t on t.id = p.task_id
+     where cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)) x
+$$;
+
+-- Record a verdict. The owner (his dashboard) records any kind; every other actor is a seat of the verdict's project
+-- (the card's, else the seat's own) and: GO a reviewer seat that did not build the PR, NO-GO a reviewer seat, PASS a qa
+-- seat, WORDS the
+-- project's words seat (area words, or named WORDS@<machine>: there is no words role). repo null: the card's PR link.
+create function cb.verdict_add(kind text, repo text, pr int, sha text, task_id bigint default null, actor text default null)
+returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); k text := upper(trim(coalesce(kind, ''))); r text := lower(trim(coalesce(repo, '')));
+        s text := lower(trim(coalesce(sha, ''))); t cb.tasks; proj text; seat text; rl text; built text[]; v cb.verdicts;
+begin
+  -- read exactly: NO-GO also as NOGO or NO GO (any case); a G-O or No_Go is refused, never guessed at
+  if k in ('NOGO', 'NO GO') then k := 'NO-GO'; end if;
+  if k not in ('GO', 'NO-GO', 'PASS', 'WORDS') then raise exception 'kind is GO, NO-GO, PASS or WORDS, not "%"', kind; end if;
+  if pr is null or pr <= 0 then raise exception 'give the PR number (cb verdict % <pr> --sha <full sha>)', k; end if;
+  if s !~ '^[0-9a-f]{40}$' then
+    raise exception 'give the full 40-character head sha you reviewed (gh pr view % --json headRefOid), not "%"', pr, sha;
+  end if;
+  if task_id is not null then
+    select * into t from cb.tasks x where x.id = task_id;
+    if not found then raise exception 'no card #%: cb search finds it', task_id; end if;
+  end if;
+  if r = '' then r := coalesce(lower(substring(t.links ->> 'pr' from 'github\.com/([^/]+/[^/]+)/pull/[0-9]+')), ''); end if;
+  if r = '' then raise exception 'which repo is PR #% in? give --repo <owner/name>, or -t <card> whose PR link names it', pr; end if;
+  if r !~ '^[a-z0-9_.-]+/[a-z0-9_.-]+$' then raise exception 'repo is owner/name (acme/app), not "%"', repo; end if;
+  seat := cb.session_project_of(a);
+  proj := coalesce(t.project, seat);
+  if not cb._is_owner(a) then
+    rl := cb._role(a);
+    if k in ('GO', 'NO-GO') and rl is distinct from 'reviewer' then
+      raise exception '% is a reviewer seat''s; % is %', k, a, coalesce('a ' || rl || ' seat', 'no seat with a role');
+    elsif k = 'PASS' and rl is distinct from 'qa' then
+      raise exception 'PASS is a qa seat''s; % is %', a, coalesce('a ' || rl || ' seat', 'no seat with a role');
+    elsif k = 'WORDS' and not (coalesce(cb._area(a), '') = 'words' or lower(split_part(a, '@', 1)) = 'words') then
+      raise exception 'WORDS is the words seat''s (bound with --area words, or named WORDS@<machine>); % is not it', a;
+    end if;
+    if proj is not null and seat is distinct from proj then
+      raise exception '% is a seat of %, not of %: a verdict comes from a seat of the card''s project', a, coalesce(seat, 'no project'), proj;
+    end if;
+    if k = 'GO' then
+      built := cb._pr_builders(r, pr, proj, t.id);
+      if a = any(built) then raise exception '% built %#%: its GO comes from another reviewer', a, r, pr; end if;
+    end if;
+  end if;
+  insert into cb.verdicts (kind, repo, pr, sha, actor, task_id, project) values (k, r, pr, s, a, t.id, proj) returning * into v;
+  return to_jsonb(v);
+end $$;
+
+-- A PR's verdicts against its head now (as GitHub reported it to the reader): withdrawn, else current (sha = head), stale
+-- (the head moved past it) or unknown (no head, or not a full sha). counted: the kinds with a current row, never NO-GO, and
+-- GO only while no current NO-GO stands (nogo: their ids). Fail closed: no head, none.
+create function cb.verdict_list(repo text, pr int, head text default null) returns jsonb language sql stable as $$
+  with h as (select case when lower(trim(coalesce(head, ''))) ~ '^[0-9a-f]{40}$' then lower(trim(head)) end as head),
+       vs as (select v.*, case when v.withdrawn_at is not null then 'withdrawn' when h.head is null then 'unknown'
+                               when v.sha = h.head then 'current' else 'stale' end as state
+                from cb.verdicts v, h where v.repo = lower(trim(verdict_list.repo)) and v.pr = verdict_list.pr),
+       ng as (select x.id from vs x where x.state = 'current' and x.kind = 'NO-GO')
+  select jsonb_build_object('repo', lower(trim(verdict_list.repo)), 'pr', verdict_list.pr, 'head', (select h.head from h),
+    'rows', coalesce((select jsonb_agg(to_jsonb(x) order by x.id) from vs x), '[]'),
+    'counted', coalesce((select jsonb_agg(distinct x.kind order by x.kind) from vs x
+                          where x.state = 'current' and x.kind <> 'NO-GO' and not (x.kind = 'GO' and exists (select 1 from ng))), '[]'),
+    'nogo', coalesce((select jsonb_agg(ng.id order by ng.id) from ng), '[]'))
+$$;
+
+-- Take a verdict back: its author, or the owner. The row stays (listed as withdrawn, never counted).
+create function cb.verdict_withdraw(id bigint, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); v cb.verdicts;
+begin
+  select * into v from cb.verdicts x where x.id = id for update;
+  if not found then raise exception 'no verdict #%: cb verdicts <pr> lists them', id; end if;
+  if v.actor <> a and not cb._is_owner(a) then
+    raise exception 'only %, who recorded it, or Ahmed can withdraw verdict #%', v.actor, id;
+  end if;
+  if v.withdrawn_at is not null then raise exception 'verdict #% is already withdrawn (by %)', id, v.withdrawn_by; end if;
+  update cb.verdicts x set withdrawn_at = now(), withdrawn_by = a where x.id = id returning * into v;
+  return to_jsonb(v);
+end $$;

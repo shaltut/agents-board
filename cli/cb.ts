@@ -12,6 +12,7 @@ import { chooseTransport, type Transport } from './transport.ts';
 import { drainFile, portHeld } from './runner-drain.ts';
 import { releaseOf } from '../kit/fault-line.mjs';
 import { tick, dur, noRelayWhy, NO_RELAY_FIX } from './tick.ts';
+import { verdictCmd, verdictsCmd } from './verdict.ts';
 import { sql as direct, databaseUrl, machine, dotenv } from '../server/db.ts';
 import { openBridge, seatKey } from './bridge.ts';
 import { keyCmd } from './key.ts';
@@ -61,7 +62,7 @@ const OPTIONS = {
   kind: { type: 'string', short: 'k' }, review: { type: 'string' }, machine: { type: 'string' }, all: { type: 'boolean' }, propose: { type: 'boolean' }, done: { type: 'boolean' }, approved: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, admin: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, drain: { type: 'boolean' },
   sha: { type: 'string' }, card: { type: 'string' }, wait: { type: 'boolean' }, tail: { type: 'string' }, once: { type: 'boolean' },
   repo: { type: 'string' }, runner: { type: 'string' }, ref: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
-  ended: { type: 'boolean' }, mine: { type: 'boolean' }, 'mine-stale': { type: 'boolean' },
+  ended: { type: 'boolean' }, mine: { type: 'boolean' }, 'mine-stale': { type: 'boolean' }, fresh: { type: 'boolean' },
   unused: { type: 'boolean' },
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
   report: { type: 'string' },
@@ -999,7 +1000,7 @@ ${body}`, json: pg };
       return { out: modelsShow(all), json: all };
     }
     case 'run':
-      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, params: runParams, wait: !!o.wait, json: !!o.json, actor });
+      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, params: runParams, wait: !!o.wait, json: !!o.json, actor });
     case 'jobs': {
       const named = args[0] ?? o.project;
       // a card's jobs are found whatever project this session is bound to
@@ -1232,6 +1233,12 @@ ${body}`, json: pg };
       if (!project) throw new Error('no project: say which (cb tick iris) or bind this session once (cb iam <name> <project>)');
       return await tick(project, actor);
     }
+    case 'verdict':
+      need(2, 'verdict GO|NO-GO|PASS|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]  |  cb verdict withdraw <id>   e.g. cb verdict GO 433 --sha <full head sha> -t 6643');
+      return await verdictCmd(args[0], args[1], o, sessionProject, actor);
+    case 'verdicts':
+      need(1, 'verdicts <pr> [-t <card>] [--repo <owner/name>]   e.g. cb verdicts 433');
+      return await verdictsCmd(args[0], o, sessionProject);
     case 'lock': {
       const [sub, name] = args;
       const show = (l: any) => `lock ${l.name}: ${l.holder ?? 'nobody'} holds it ${dur((Date.now() - +new Date(l.held_at)) / 60000)}${l.queue.length ? `, queue ${l.queue.join(', ')}` : ''}`;
