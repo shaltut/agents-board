@@ -7144,18 +7144,23 @@ export function sparePatterns(command, shell) {
   for (const [a, b] of spans) { out += command.slice(at, a) + 'P'; at = b; }
   return out + command.slice(at);
 }
-// #6655: in PowerShell the backtick is the escape character, and before an ordinary letter it is just that letter (gh pr mer`ge runs gh pr
-// merge), and at a line end it joins the lines. Where the shell is PowerShell, or is not named on a Windows machine, the gh and az rules read
-// the command once more with those taken out: a backtick inside a gh word is never trusted (a special one, `n or `t, is read as its
-// letter too: gh would fail on what it really spells). null: nothing to read again
-// a character built from its code (backtick, u, braces, 1-6 hex digits: in a double-quoted word or after the call operator), then a
-// backtick before anything but a blank, a quote, a dollar or another backtick, which is that character itself
-const PS_CODED = /\x60u\{([0-9A-Fa-f]{1,6})\}/g;
-const PS_TICK = /\x60(?:\r?\n|(?=[^\s\x22\x27$\x60]))/g;
+// #6655: in PowerShell the backtick is the escape character, so gh pr mer`ge runs gh pr merge, and at a line end it joins the lines.
+// Where the shell is PowerShell, or is not named on a Windows machine, the gh and az rules read the command once more with the escapes
+// taken out: an escaped character, or one built from its code (backtick, u, braces, 1-6 hex digits), stands for itself where it can be
+// part of a gh or az word, and is the letter x everywhere else. The second reading never gains a quote, a backslash or any other sign the
+// reader takes as syntax, which would hide what follows (PR 452 review). A special escape, `n or `t, is read as its letter: gh would
+// fail on what it really spells. An escaped blank or apostrophe stays as written. null: nothing to read again
+const PS_ESCAPE = /\x60(?:u\{([0-9A-Fa-f]{1,6})\}|(\r?\n)|([^\s\x27]))/g;
+const PS_WORDLY = /^[A-Za-z0-9_.:=\/-]$/;
+function psPlain(_all, hex, lineEnd, ch) {
+  if (lineEnd !== undefined) return ' ';
+  const code = hex === undefined ? -1 : parseInt(hex, 16);
+  const c = hex === undefined ? ch : code <= 0x10ffff ? String.fromCodePoint(code) : '';
+  return PS_WORDLY.test(c) ? c : 'x';
+}
 function psUnticked(command, shell) {
   if (shell === 'bash' || (shell !== 'powershell' && process.platform !== 'win32') || !command.includes('\x60')) return null;
-  const text = command.replace(PS_CODED, (m, hex) => (parseInt(hex, 16) <= 0x10ffff ? String.fromCodePoint(parseInt(hex, 16)) : m))
-    .replace(PS_TICK, (m) => (m.length > 1 ? ' ' : ''));
+  const text = command.replace(PS_ESCAPE, psPlain);
   // a command that names neither gh nor az (quotes and escapes taken out) holds nothing the second scan reads
   return text === command || !/gh|az/i.test(text.replace(/[\x22\x27\\^]/g, '')) ? null : text;
 }

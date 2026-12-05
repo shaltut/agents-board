@@ -87,3 +87,27 @@ test('#6655 (PR 452 review): coded characters and escapes that spell nothing ref
     'az repos pr show --id 5 --query "title|u{3F}"', 'gh pr view "|u{110000}"'].map(row);
   for (const role of ['builder', 'architect', 'owner']) for (const c of ok) assert.equal(ask(c, role, 'powershell').allow, true, `${role}: ${c}: ${ask(c, role, 'powershell').reason}`);
 });
+
+// PR 452 round 2 review: an escape must never turn into a character the reader takes as syntax. A coded double quote or backslash that
+// was decoded opened a quote in the second reading and hid the rest of the line
+const HIDERS = ['"|u{22}"; gh pr "|u{6d}erge" 5', '"|u{22}"; gh pr |u{6d}erge 5', '"|u{5C}"; gh pr "|u{6d}erge" 5', 'echo "|u{22}"; gh pr "|u{6d}erge" 5',
+  '"|u{22}"; az repos pr update --id 5 --status "|u{63}ompleted"', '"|""; gh pr "mer|ge" 5', '"|\\"; gh pr "mer|ge" 5'].map(row);
+
+test('#6655 (PR 452 round 2): a coded quote or backslash hides nothing after it', () => {
+  const open: string[] = [];
+  for (const role of NON_LEAD) for (const c of HIDERS) if (ask(c, role, 'powershell').allow) open.push(`${role}: ${c}`);
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
+test('#6655 (PR 452 round 2): no coded or escaped ASCII character, in a string or bare, hides a later merge', () => {
+  const open: string[] = [];
+  const laters = [row('gh pr mer|ge 5'), row('gh pr "mer|ge" 5')], later = laters[0]!;
+  for (let n = 0; n < 128; n++) {
+    const code = row(`|u{${n.toString(16)}}`), ch = String.fromCharCode(n);
+    const rows = [`"${code}"; ${later}`, `echo ${code}; ${later}`];
+    // an escaped apostrophe is left to #6720, an escaped blank or line end joins words
+    if (n > 32 && n < 127 && ch !== "'") rows.push(`"${row('|')}${ch}"; ${later}`, `echo ${row('|')}${ch}; ${later}`);
+    for (const c of rows.flatMap((r) => laters.map((l) => r.slice(0, r.lastIndexOf('; ') + 2) + l))) if (ask(c, 'builder', 'powershell').allow) open.push(JSON.stringify(c));
+  }
+  assert.deepEqual(open, [], 'these are allowed');
+});
