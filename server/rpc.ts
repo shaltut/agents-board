@@ -20,6 +20,8 @@ export const RPC_FUNCTIONS = [
   'project_state', 'project_state_preview',
   // closing a card on its own PR's merge (#6644): Ahmed's switch (OWNER_ONLY); the closing itself is the GitHub watch's, never the web's
   'project_close_on_merge',
+  // merge on green (#6646): Ahmed's switch (OWNER_ONLY in server/main.ts; the SQL checks it is him)
+  'merge_green_set',
 ];
 const SETOF = new Set(['task_claim', 'mine', 'answers_pending', 'task_queue']);
 

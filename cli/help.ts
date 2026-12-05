@@ -211,6 +211,9 @@ The body is required: -b "...", or a second quoted phrase after a quoted title (
     verdicts: { reads: true, use: 'cb verdicts <pr> [-t <card>] [--repo <owner/name>]', topic: 'orchestrate',
       does: 'A pull request\'s verdicts against its head now (from GitHub, cached a minute): each row (with its id) current (it names the head), stale (the head moved past it), unknown (GitHub could not be read: nothing counts) or withdrawn, then counted: the kinds with a current row, without GO while a NO-GO stands at the head. What cb tick reads to put a PR in READY TO MERGE: a GO row at the head (it names the PASS and WORDS rows at that head too); a PR with any verdict row (a withdrawn one included) is decided by its rows, not by review cards\' notes: a withdrawn GO, or a NO-GO left at an old sha, shows as STUCK until a new review. Read-only.',
       eg: 'cb verdicts 433' },
+    'merge-green': { use: 'cb merge-green [project] [--pr <n>] [--go]', topic: 'orchestrate',
+      does: 'Merge on green, the lead\'s: for each PR with a GO row of the project (last week), whether it may merge now, and why not. It may when every rule holds at the head GitHub reports now: a GO counts there (cb verdicts) and no NO-GO; each kind the project requires (PASS, WORDS; WORDS also when a card carries the project\'s words tag); a passed job of the project\'s recipe whose recorded merge is exactly that head onto the current tip of its base branch (the runner\'s own merge, never GitHub\'s merge ref: a job without one matches nothing); a card links the PR (an unlinked PR never merges); no card tagged hold or gated or blocked, no hold label, not a draft, no conflict; and no card P0 or tagged money or schema and no file under the project\'s schema paths, unless the project lifts that exclusion. A dry run unless --go. With --go (the project\'s lead only): a lock per repo, GitHub read and every rule checked again right before gh pr merge --match-head-commit, at most one merge per repo per pass (main moves: the next PR needs a test run on it), each merge or last-moment refusal noted on the PR\'s cards. Off per project until Ahmed turns it on from his dashboard (cb.merge_green_set: recipe, repos {"owner/name": "<runner repo>"}, require, words_tag, allow, schema_paths, method).',
+      eg: 'cb merge-green claude-board --go' },
     digest: { reads: true, use: 'cb digest [project] [--all]', topic: 'orchestrate',
       does: 'What needs the lead in a pipeline project (the 15-minute digest, now), each line with the command that acts on it, plus counts of passes with and without a structured pass report since the last digest. The digest caps each group at 5 lines; --all shows every line. Read-only.',
       eg: 'cb digest iris --all' },
@@ -783,6 +786,8 @@ WRITES: an object naming what changed
   job cancel    {id, state}                                      job retry   the new job, as run prints it
   job move      {id, moved}                                      job hold|release {project, held}
   verdict       {id, kind, repo, pr, sha, actor, task_id, project, at, withdrawn_at, withdrawn_by}; withdraw: the same row
+  merge-green   {project, go, prs}: each {repo, pr, outcome, check}; outcome ready, not_ready, merged, changed, failed,
+                locked or waits; check is cb.merge_check's {ok, why, head, main, job, verdict, cards, ...}. Off: {project, off}
   lock take     {name, holder, held_at, queue} (exit 2 = queued, not held)
 LISTS AND NAMES, not objects (kept as they were)
   tag           the card's tags after the change                 huddle add  the names added
