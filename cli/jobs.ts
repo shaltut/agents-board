@@ -53,7 +53,7 @@ const endLine = (j: any) => `job #${j.id} ${j.recipe}${j.repo && j.repo !== 'mai
 /** #6438: the runner starts a PR job's summary with the merge, base and head in full (and STALE BASE when the merge ref's base is behind
  *  its branch): as fields, read from that start only, so a line a job prints later is no fact. */
 const SHA40 = '[0-9a-f]{40}';
-const PR_LINE = new RegExp(`^(?:STALE BASE: base (${SHA40}) is (\\d+) commits? behind origin/(\\S+) (${SHA40})\\. )?PR #(\\d+) merge (${SHA40}) = base (${SHA40}) \\+ head (${SHA40})(?:[ .(]|$)`);
+const PR_LINE = new RegExp(`^(?:STALE BASE: base (${SHA40}) is (\\d+) commits? behind origin/(\\S+) (${SHA40})(?: \\(default branch\\))?\\. )?PR #(\\d+) merge (${SHA40}) = base (${SHA40}) \\+ head (${SHA40})(?:[ .(]|$)`);
 export function prMerge(summary: unknown) {
   const m = typeof summary === 'string' ? PR_LINE.exec(summary) : null;
   if (!m) return undefined;
@@ -61,7 +61,8 @@ export function prMerge(summary: unknown) {
   return m[2] === undefined ? { ...base, stale: false } : { ...base, stale: true, behind: Number(m[2]), branch: m[3]!, tip: m[4]! };
 }
 const markedJson = (j: any) => {
-  const pr = prMerge(j.summary);
+  // a PR job only: a --sha job's output may end in a line that looks like the runner's, and it is no fact (the runner's line starts a PR job's summary)
+  const pr = j.pr != null ? prMerge(j.summary) : undefined;
   return { ...j, summary: j.summary == null ? j.summary : marked(j), ...(pr ? { pr_merge: pr } : {}) };
 };
 
@@ -100,7 +101,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number');
   let added: any;
   try {
-    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), fresh: !!o.fresh }, sql);
+    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}) }, sql); // fresh only when asked: a board from before it takes no such name
   } catch (e: any) {
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;

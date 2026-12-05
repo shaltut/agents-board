@@ -1074,7 +1074,7 @@ test('a PR job whose merge ref has an older base says STALE BASE first, with bot
   const tip = advanceMain(2);
   const j = await ended(await addPr(31));
   assert.equal(j.state, 'passed', j.summary);
-  assert.ok(j.summary.startsWith(`STALE BASE: base ${m.base} is 2 commits behind origin/main ${tip}. PR #31 merge ${m.merge} = base ${m.base} + head ${m.head}. `), j.summary);
+  assert.ok(j.summary.startsWith(`STALE BASE: base ${m.base} is 2 commits behind origin/main ${tip} (default branch). PR #31 merge ${m.merge} = base ${m.base} + head ${m.head}. `), j.summary);
 });
 
 test('a merge ref whose base is the base branch tip carries no stale line (#6438)', async () => {
@@ -1093,9 +1093,22 @@ test('--fresh: a stale merge ref ends failed with the re-queue words and runs no
   const id = await addPrFresh(33, true);
   const j = await ended(id);
   assert.equal(j.state, 'failed', j.summary);
-  assert.ok(j.summary.startsWith(`STALE BASE: base ${m.base} is 1 commit behind origin/main ${tip}. PR #33 merge ${m.merge}`), j.summary);
+  assert.ok(j.summary.startsWith(`STALE BASE: base ${m.base} is 1 commit behind origin/main ${tip} (default branch). PR #33 merge ${m.merge}`), j.summary);
   assert.match(j.summary, /stale merge ref: re-queue after gh pr view 33 --json mergeable/);
   assert.doesNotMatch(logOf(id), /^CB=none$/m, 'the recipe ran');
   // without --fresh the same stale ref is only warned about
   assert.equal((await ended(await addPr(33))).state, 'passed');
+});
+
+// #6438 (PR 431 review): a branch left at the old base (a fast-forward-merged PR branch, a release branch) must not make a stale merge
+// ref current: the default branch holds the base, so it alone is judged
+test('a branch left at the old base does not hide a stale merge ref, and --fresh still fails it (#6438)', async () => {
+  const m = mergeRef(34, 'pr34');
+  git('push', '-q', 'origin', 'main:refs/heads/left-at-old-base');
+  const tip = advanceMain(1);
+  const id = await addPrFresh(34, true);
+  const j = await ended(id);
+  assert.equal(j.state, 'failed', j.summary);
+  assert.ok(j.summary.startsWith(`STALE BASE: base ${m.base} is 1 commit behind origin/main ${tip} (default branch). PR #34 merge ${m.merge}`), j.summary);
+  git('push', '-q', 'origin', '--delete', 'left-at-old-base');
 });

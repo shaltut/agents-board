@@ -528,13 +528,10 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     // #6430: the branch that held this sha has moved on: ask the board whether a newer job covers it, and when it does not run this one
     if (o.supersede) {
       const held = br.out.split('\n').map((l) => l.trim()).filter((l) => l && l !== 'HEAD');
-      const tipsOut = await git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=3)', 'refs/remotes/origin/'], true);
-      const headRef = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
+      const known = await originBranches(git);
       if (stop.aborted) return null;
-      if (tipsOut.code === 0) {
-        const tips = new Map(tipsOut.out.split('\n').map((l) => l.trim().split(' ')).filter((w) => w.length === 2 && w[1] !== 'HEAD').map(([sha, name]) => [name!, sha!] as [string, string]));
-        const base = headRef.code === 0 && headRef.out.trim() ? headRef.out.trim().replace(/^origin\//, '') : ['main', 'master'].find((n) => tips.has(n)) ?? null;
-        const sup = supersededBy(full, held, tips, base);
+      if (known) {
+        const sup = supersededBy(full, held, known.tips, known.dflt);
         const answer = sup ? await o.supersede(sup.branch, sup.tip) : 'run';
         if (answer === 'gone') return null; // the board no longer holds this job as running here: start nothing
         if (sup && answer === 'superseded') {
@@ -566,25 +563,23 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     // #6438: all three in full: a QA result cites them, and 12 characters name no commit a reader can check out
     const line = `PR #${pr} merge ${merge} = base ${parents[0]} + head ${parents[1]}${asked ? ` (the PR head moved since it was queued at ${j.sha})` : ''}. `;
     // #6438: GitHub's merge ref can be stale: its base is a commit the base branch has moved past (the branch just fetched above). The
-    // PR's base branch is not told to the runner: it is the origin branch that holds the base commit (the default one first)
-    const refs = async (args: string[]) => {
-      const r = await git(['for-each-ref', ...args, 'refs/remotes/origin/'], true);
-      return r.code === 0 ? r.out.split('\n').map((l) => l.trim()).filter((l) => l && l !== 'origin' && l !== 'origin/HEAD') : [];
+    // PR's base branch is not told to the runner: the default branch when it holds the base commit, else another origin branch that does
+    const named = async (args: string[]) => {
+      const r = await git(['for-each-ref', ...args, '--format=%(refname:lstrip=3)', 'refs/remotes/origin/'], true);
+      return r.code === 0 ? r.out.split('\n').map((l) => l.trim()).filter((l) => l && l !== 'HEAD') : [];
     };
-    const tipsList = await refs(['--format=%(objectname) %(refname:short)']);
-    const onBase = await refs(['--contains', parents[0]!, '--format=%(refname:short)']);
-    const onHead = await refs(['--contains', parents[1]!, '--format=%(refname:short)']);
-    const hd = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
+    const known = await originBranches(git);
+    const onBase = await named(['--contains', parents[0]!]);
+    const onHead = await named(['--contains', parents[1]!]);
     if (stop.aborted) return null;
-    const tips = new Map(tipsList.map((l) => l.split(' ')).filter((w) => w.length === 2).map(([sha, name]) => [name!, sha!] as [string, string]));
-    const dflt = hd.code === 0 && hd.out.trim() ? hd.out.trim() : ['origin/main', 'origin/master'].find((n) => tips.has(n)) ?? null;
-    const stale = staleBase(parents[0]!, onBase, onHead, tips, dflt);
+    const stale = known ? staleBase(parents[0]!, onBase, onHead, known.tips, known.dflt) : null;
     let warn = '';
     if (stale) {
       const cnt = await git(['rev-list', '--count', `${parents[0]}..${stale.tip}`], true);
       if (stop.aborted) return null;
       const behind = cnt.code === 0 ? Number(cnt.out.trim()) : NaN;
-      warn = `STALE BASE: base ${parents[0]} is ${Number.isInteger(behind) ? `${behind} commit${behind === 1 ? '' : 's'}` : 'some commits'} behind origin/${stale.branch} ${stale.tip}. `;
+      // the base branch is a guess (the default one first): a PR into another branch may be current, which the words say
+      warn = `STALE BASE: base ${parents[0]} is ${Number.isInteger(behind) ? `${behind} commit${behind === 1 ? '' : 's'}` : 'some commits'} behind origin/${stale.branch} ${stale.tip}${stale.branch === known!.dflt ? ' (default branch)' : ''}. `;
     }
     note.text = warn + line;
     if (warn) writeSync(io.fd, `runner: ${warn}\n`);
@@ -753,16 +748,33 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   return stop.aborted ? null : out;
 }
 
-/** #6438: is the merge ref's base commit behind its base branch? onBase / onHead are the origin branches (origin/x) holding the merge
- *  ref's first / second parent, tips every origin branch's head, dflt the default branch (null: unknown). The head's own branches
- *  are not the base branch. Current (null) when a base branch's tip is the base commit, or nothing but the head holds it; else
- *  the base branch the base is behind: the default one when it holds the base, else the first by name, with its tip. */
+/** #6430, #6438: the branches of origin as the superseded check and the stale-base check both read them: every branch's tip by name
+ *  (without refs/remotes/origin/; refs/remotes/origin/ alone, so a ref an earlier job planted under another remote's name never counts),
+ *  and the default branch (origin/HEAD, else main or master; null: unknown). null when the branches cannot be listed. */
+export async function originBranches(git: (args: string[], capture?: boolean) => Promise<{ code: number | null; out: string }>): Promise<{ tips: Map<string, string>; dflt: string | null } | null> {
+  const list = await git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=3)', 'refs/remotes/origin/'], true);
+  if (list.code !== 0) return null;
+  const tips = new Map(list.out.split('\n').map((l) => l.trim().split(' ')).filter((w) => w.length === 2 && w[1] !== 'HEAD').map(([sha, name]) => [name!, sha!] as [string, string]));
+  const head = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
+  const dflt = head.code === 0 && head.out.trim() ? head.out.trim().replace(/^origin\//, '') : ['main', 'master'].find((n) => tips.has(n)) ?? null;
+  return { tips, dflt };
+}
+
+/** #6438: is the merge ref's base commit behind its base branch? onBase / onHead are the origin branches (by name) holding the merge
+ *  ref's first / second parent, tips every origin branch's head, dflt the default branch (null: unknown). The PR's own base branch is
+ *  not told to the runner, so the default branch is judged first and alone when it holds the base: a leftover branch or a release
+ *  branch still at the old base must not make a stale ref current, and the default branch counts even when it also holds the head (a
+ *  merged PR). Only when it does not hold the base are the other branches read: not the head's own, current (null) when one's tip
+ *  is the base, else the first by name. Stale: the branch and its tip. */
 export function staleBase(base: string, onBase: string[], onHead: string[], tips: Map<string, string>, dflt: string | null): { branch: string; tip: string } | null {
-  const cands = onBase.filter((n) => !n.includes(' -> ') && !onHead.includes(n)).sort();
+  if (dflt !== null && onBase.includes(dflt)) {
+    const tip = tips.get(dflt);
+    return tip === undefined || tip === base ? null : { branch: dflt, tip };
+  }
+  const cands = onBase.filter((n) => n !== 'HEAD' && !onHead.includes(n)).sort();
   if (!cands.length || cands.some((n) => tips.get(n) === base)) return null;
-  const n = dflt !== null && cands.includes(dflt) ? dflt : cands[0]!;
-  const tip = tips.get(n);
-  return tip === undefined ? null : { branch: n.replace(/^origin\//, ''), tip };
+  const tip = tips.get(cands[0]!);
+  return tip === undefined ? null : { branch: cands[0]!, tip };
 }
 
 /** #6368: hands a job whose lane's port is taken back to the queue. True when the board queued it again; false when the caller
