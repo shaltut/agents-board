@@ -540,7 +540,7 @@ function fileNamedAgain(text, targets, budget) {
   return false;
 }
 const PRE_WORD = /(?:[A-Za-z_]\w*=\S*[ \t]+)*([^\s;&|()<>=]*)/y; // F1
-const PRE_DENY = /^(?:exec|eval|command|builtin|source|\.|hash|enable)$/; // F1
+const PRE_DENY = /^(?:exec|eval|command|builtin|source|\.|hash|enable|!)$/; // F1 (! negates a pipeline: the group or head after it is not read as plain, #6353 round 3)
 // #6276: where the heredocs read before stripMessageArgs sit in the text it returned (it replaced message words with "", so
 // every position after one moved): the reader there steps over them as it did, instead of going unsure at their <<.
 function strippedDocs(docs, shifts) {

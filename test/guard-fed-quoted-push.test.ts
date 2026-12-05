@@ -107,3 +107,34 @@ test('#6353 round 2: the group forms are judged in time', () => {
   for (const wrap of GROUPS.slice(0, 8)) assert.equal(ask(wrap(body)).allow, false);
   assert.ok(Number(process.hrtime.bigint() - t) / 1e9 < 8, 'under 8 s');
 });
+
+// round 3: a leading ! (pipeline negation) before the group or the head does not hide it
+const BANG: ((c: string) => string)[] = [
+  (c) => `! { eval '${c}'; } | sh`,
+  (c) => `! { eval '${c}'; true; } | sh`,
+  (c) => `cd . && ! { eval '${c}'; } | sh`,
+  (c) => `! eval '${c}' | sh`,
+  (c) => `! { bash -c '${c}'; } | bash`,
+  (c) => `!  { eval '${c}';} | sh`,
+  (c) => `true; ! { eval '${c}'; } |& sh`,
+];
+
+test('#6353 round 3: a force push in message text that a quoted head hands to a piped shell after a leading ! is refused', () => {
+  const open: string[] = [];
+  for (const wrap of BANG) for (const head of HEADS) for (const push of FORCED) {
+    const c = wrap(head(push));
+    if (ask(c).allow) open.push(JSON.stringify(c));
+  }
+  assert.deepEqual(open, [], 'these force pushes are allowed');
+});
+
+test('#6353 round 3: the same with a leading !, not piped to a shell, piped with nothing refused, or a named push, stay allowed', () => {
+  const allowed: string[] = [];
+  for (const wrap of BANG) {
+    allowed.push(wrap(`git commit -m "x; git push origin feat/x"`), wrap(`git log -1`));
+    allowed.push(wrap(`git commit -m "x; git push -f"`).replace(/\|&? (?:sh|bash)$/, '| cat'));
+    allowed.push(wrap(`git commit -m "x; git push -f"`).replace(/ \|&? (?:sh|bash)$/, ''));
+  }
+  allowed.push(`! git commit -m "x; git push -f origin feat/x"`, `! { git commit -m "x; git push -f origin feat/x"; } | cat`, `! git push origin feat/x`);
+  for (const c of allowed) assert.equal(ask(c).allow, true, `${JSON.stringify(c)}: ${ask(c).reason}`);
+});
