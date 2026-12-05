@@ -4304,6 +4304,7 @@ create table if not exists cb.telegram_messages (
 drop function if exists cb._pipeline cascade;
 drop function if exists cb._role cascade;
 drop function if exists cb._is_lead cascade;
+drop function if exists cb._is_architect cascade;
 drop function if exists cb._area cascade;
 drop function if exists cb.project_pipeline cascade;
 drop function if exists cb.page_set cascade;
@@ -4465,6 +4466,12 @@ $$;
 create function cb._is_lead(a text, proj text) returns boolean language sql stable as $$
   select exists (select 1 from (select s.project, s.role from cb.sessions s where s.actor = a order by s.last_seen desc limit 1) s
                   where s.project = proj and coalesce(s.role, case when a = 'orch' or a like 'orch@%' then 'lead' end) = 'lead')
+$$;
+
+-- Q4027 (Ahmed): an architect seat of the project, by the same membership as its lead (the session's latest row), no role-less fallback
+create function cb._is_architect(a text, proj text) returns boolean language sql stable as $$
+  select exists (select 1 from (select s.project, s.role from cb.sessions s where s.actor = a order by s.last_seen desc limit 1) s
+                  where s.project = proj and s.role = 'architect')
 $$;
 
 create function cb._area(a text) returns text language sql stable as $$
@@ -6747,6 +6754,8 @@ end $$;
 alter table cb.jobs add column if not exists pos bigint;
 -- #6388: the one runner that may take this job (cb run --runner); null = any runner that offers the recipe
 alter table cb.jobs add column if not exists pin text;
+-- #6368: how many times a runner handed the job back to the queue (a DB lane's host port was taken)
+alter table cb.jobs add column if not exists requeues int not null default 0;
 -- #6388: a pull request number: the runner runs GitHub's merge ref of it (refs/pull/<n>/merge). sha then holds the head the requester
 -- saw, or all zeros when it gave none
 alter table cb.jobs add column if not exists pr int;
@@ -6796,11 +6805,14 @@ drop function if exists cb.job_get cascade;
 drop function if exists cb.jobs_list cascade;
 drop function if exists cb.jobs_ended cascade;
 drop function if exists cb.job_cancel cascade;
+drop function if exists cb.job_cancel_many cascade;
+drop function if exists cb.job_supersede cascade;
 drop function if exists cb.runner_hello cascade;
 drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
+drop function if exists cb.job_requeue cascade;
 drop function if exists cb._job_check cascade;
 drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
@@ -7085,6 +7097,78 @@ begin
   if j.requester is distinct from a then perform cb._job_tell(j); end if;
 end $$;
 
+-- #6430: cancel queued jobs in bulk, with job_cancel's permissions per job (the requester, the project's lead, Ahmed from the
+-- dashboard). One of: sha (a prefix of 7 to 40 hex), a card, or stale = the caller's own queued jobs that a newer job of its own
+-- has superseded (same project, repo, recipe, parameters and card, another sha, not itself cancelled). Queued jobs only: a running
+-- one is cb job cancel <id>. A job the caller may not cancel is returned in left, not refused. Each requester is told once.
+create function cb.job_cancel_many(sha text default null, task_id bigint default null, stale boolean default false, actor text default null)
+returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); j cb.jobs; gone jsonb := '[]'::jsonb; kept jsonb := '[]'::jsonb; who text; ids text; one jsonb;
+        asked boolean := coalesce(stale, false);
+begin
+  if (sha is not null)::int + (task_id is not null)::int + asked::int <> 1 then raise exception 'give one of --sha, --card or --mine-stale'; end if;
+  if task_id is not null and task_id < 1 then raise exception 'card must be a card number (1 or more)'; end if;
+  if sha is not null then
+    sha := lower(trim(sha));
+    if sha !~ '^[0-9a-f]{7,40}$' then raise exception 'sha must be 7 to 40 hex characters'; end if;
+  end if;
+  for j in select x.* from cb.jobs x
+            where x.state = 'queued' and (sha is null or x.sha like sha || '%') and (task_id is null or x.task_id = task_id)
+              and (not asked or (x.requester = a and exists (
+                    select 1 from cb.jobs n where n.requester = a and n.project = x.project and n.repo = x.repo and n.recipe = x.recipe
+                       and n.params = x.params and n.pr is not distinct from x.pr and n.task_id is not distinct from x.task_id and n.id > x.id and n.sha <> x.sha and n.state <> 'cancelled')))
+            order by x.id for update of x loop
+    one := jsonb_build_object('id', j.id, 'project', j.project, 'repo', j.repo, 'recipe', j.recipe, 'sha', j.sha, 'requester', j.requester, 'task_id', j.task_id);
+    if (cb._is_dashboard() and a = 'ahmed') or j.requester = a or cb._is_lead(a, j.project) then
+      update cb.jobs x set state = 'cancelled', summary = 'cancelled by ' || a, finished_at = now() where x.id = j.id;
+      perform pg_notify('cb_jobs', j.id::text);
+      gone := gone || one;
+    else
+      kept := kept || one;
+    end if;
+  end loop;
+  -- last: cb.tell sets the actor to runner. One message to each requester that did not cancel its own
+  for who, ids in select g ->> 'requester', string_agg('#' || (g ->> 'id'), ', ' order by (g ->> 'id')::bigint)
+                    from jsonb_array_elements(gone) g where g ->> 'requester' is distinct from a group by 1 loop
+    begin
+      perform cb.tell(who, format('%s cancelled your queued job(s) %s', a, ids), 'runner');
+    exception when others then null;
+    end;
+  end loop;
+  return jsonb_build_object('cancelled', gone, 'left', kept);
+end $$;
+
+-- #6430: a runner that claimed a job and found that the branch holding its sha has moved on (no origin branch tip is the sha any more)
+-- asks the board before it runs it. The board ends the job only when it holds a newer job that covers it: the same project, repo,
+-- recipe and params, no PR, another sha, created after it, and queued, running, or passed, failed or errored within the last hour (a
+-- test queued, then a docs commit pushed, is not covered by anything: it runs). Then: cancelled, the summary names the branch, its
+-- full tip and the covering job, the requester is told (the branch name is GitHub text: marked untrusted), and the answer is
+-- 'superseded'. 'run': no such job, the runner runs it. 'gone': it is no longer this runner's running job. Only the runner calls it.
+create function cb.job_supersede(id bigint, runner text, branch text, tip text) returns text language plpgsql as $$
+#variable_conflict use_variable
+declare j cb.jobs; cover bigint; why text; hit text;
+begin
+  perform cb._runner_only();
+  if length(coalesce(branch, '')) > 200 then raise exception 'branch is over 200 characters'; end if;
+  if tip !~ '^[0-9a-f]{40}$' then raise exception 'tip must be a full commit sha (40 hex characters)'; end if;
+  select * into j from cb.jobs x where x.id = job_supersede.id and x.state = 'running' and x.runner = job_supersede.runner for update;
+  if not found then return 'gone'; end if;
+  select n.id into cover from cb.jobs n
+   where n.id > j.id and n.project = j.project and n.repo = j.repo and n.recipe = j.recipe and n.params = j.params and n.pr is null and j.pr is null
+     and n.sha <> j.sha and left(tip, length(n.sha)) = n.sha -- the cover is at the branch's current tip (shas are stored as 7-40 hex prefixes), not any newer job of the series
+     and (n.state in ('queued', 'running') or (n.state in ('passed', 'failed', 'error') and n.finished_at > now() - interval '1 hour'))
+   order by n.id desc limit 1;
+  if cover is null then return 'run'; end if;
+  why := format('superseded: branch %s is now at %s; job #%s covers it', branch, tip, cover);
+  hit := cb._sensitive(why);
+  if hit is not null then return 'run'; end if; -- text the board would not keep: leave the job to run
+  update cb.jobs x set state = 'cancelled', summary = why, finished_at = now() where x.id = j.id returning x.* into j;
+  perform pg_notify('cb_jobs', j.id::text);
+  perform cb._job_tell(j, true);
+  return 'superseded';
+end $$;
+
 -- slots, db_lanes (#4527): what this runner runs at once, as it started (the board setting, else runner.json); a runner
 -- from before passes neither and the page says "not reported yet". setting_refused: why it could not run the board's
 -- setting (null: it ran it). A restart ends a drain; a pause stays (Q2983).
@@ -7194,6 +7278,27 @@ begin
   if not found then return false; end if;
   perform cb._job_tell(j, true);
   return true;
+end $$;
+
+-- #6368: the runner that claimed a DB job found its lane's host port taken (docker could not bind it) and hands the job back:
+-- queued again with no runner and no start, at its old place (pos and id are untouched), so another lane or runner takes it. Only
+-- from running, by the runner that holds it: 'queued'; else 'gone' (it ended or moved meanwhile). The 4th hand-back answers 'cap'
+-- and leaves the job running: the runner then ends it as an error, so a job that no lane can start does not circle for ever.
+-- reason is kept as the summary until the job ends, for cb job show.
+create function cb.job_requeue(id bigint, runner text, reason text) returns text language plpgsql as $$
+#variable_conflict use_variable
+declare j cb.jobs; hit text;
+begin
+  perform cb._runner_only();
+  if length(coalesce(reason, '')) > 1000 then raise exception 'reason is over 1000 characters'; end if;
+  hit := cb._sensitive(reason);
+  if hit is not null then raise exception 'the reason looks like %; the board keeps no such text', hit; end if;
+  select * into j from cb.jobs x where x.id = job_requeue.id and x.state = 'running' and x.runner = job_requeue.runner for update;
+  if not found then return 'gone'; end if;
+  if j.requeues >= 3 then return 'cap'; end if;
+  update cb.jobs x set state = 'queued', runner = null, started_at = null, requeues = x.requeues + 1, summary = job_requeue.reason where x.id = j.id;
+  perform pg_notify('cb_jobs', j.id::text);
+  return 'queued';
 end $$;
 
 -- The runner queue page (#4527). Who manages the queue (Q2982): Ahmed, from his dashboard, and each project's lead for
@@ -7366,8 +7471,8 @@ begin
   select * into j from cb.jobs x where x.id = id;
   if not found then raise exception 'no job #%: cb jobs lists queued and running jobs, cb jobs --ended the ended ones', id; end if;
   own := cb._is_owner(a);
-  if not own and not cb._is_lead(a, j.project) then
-    raise exception 'only Ahmed or the lead of % can move its jobs in the queue', j.project;
+  if not own and not cb._is_lead(a, j.project) and not cb._is_architect(a, j.project) then
+    raise exception 'only Ahmed, the lead or an architect of % can move its jobs in the queue', j.project;
   end if;
   if j.state <> 'queued' then raise exception 'job #% is not waiting any more: it started or ended', id; end if;
   select array_agg(x.id order by coalesce(x.pos, x.id), x.id), array_agg(coalesce(x.pos, x.id) order by coalesce(x.pos, x.id), x.id)

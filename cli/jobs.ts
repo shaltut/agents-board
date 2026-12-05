@@ -170,7 +170,28 @@ export async function jobsCmd(sql: any, project: string | null): Promise<Result>
   return { out: lines.join('\n'), json: l, code: 0 };
 }
 
-export async function jobCmd(sql: any, sub: string | undefined, id: string | undefined, actor: string, tail?: string, place?: string, here = ''): Promise<Result> {
+/** #6430: cb job cancel --sha | --card | --mine-stale: what went, and what the caller may not cancel (named, not refused). */
+async function cancelMany(sql: any, bulk: { sha?: string; card?: string; stale?: boolean }, actor: string): Promise<Result> {
+  const cardText = bulk.card === undefined ? undefined : String(bulk.card).replace(/^#/, '').trim();
+  if (cardText !== undefined && !/^[1-9]\d{0,17}$/.test(cardText)) throw new Error('--card takes a card number (1 or more): cb job cancel --card <id>');
+  const card = cardText === undefined ? null : Number(cardText);
+  let r: any;
+  try {
+    r = await call('job_cancel_many', { sha: bulk.sha ?? null, task_id: card, stale: !!bulk.stale, actor }, sql);
+  } catch (e: any) {
+    // a board from before #6430 has no such function (42883, whether through the database or the API)
+    if (e?.code === '42883') throw new Error('the board has no bulk cancel yet (cb.job_cancel_many is missing): update the board, or cancel one job at a time: cb job cancel <id>');
+    throw e;
+  }
+  const line = (verb: string, j: any) => `${verb} #${j.id} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.task_id ? ` (card #${j.task_id})` : ''}`;
+  const lines = [...r.cancelled.map((j: any) => line('cancelled', j)), ...r.left.map((j: any) => line('left', j))];
+  if (!lines.length) return { out: 'no queued job matches: nothing cancelled (cb jobs lists the queue)', json: r, code: 0 };
+  lines.push(`${r.cancelled.length} cancelled, ${r.left.length} left${r.left.length ? " (only the requester, the project's lead or Ahmed cancels a job)" : ''}`);
+  return { out: lines.join('\n'), json: r, code: 0 };
+}
+
+export async function jobCmd(sql: any, sub: string | undefined, id: string | undefined, actor: string, tail?: string, place?: string, here = '',
+                             bulk: { sha?: string; card?: string; stale?: boolean } = {}): Promise<Result> {
   const usage = 'usage: cb job show|cancel|log|retry <id> [--tail <lines>] · cb job move <id> next|up|down|back · cb job hold|release <project>';
   // #4527: a project's lead (or Ahmed) holds and releases its project's waiting jobs
   if (sub === 'hold' || sub === 'release') {
@@ -178,7 +199,14 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
     await call('job_hold', { project: id, held: sub === 'hold', actor }, sql);
     return { out: sub === 'hold' ? `${id}'s waiting jobs are held: running ones carry on (cb job release ${id})` : `${id}'s jobs start again`, json: { project: id, held: sub === 'hold' }, code: 0 };
   }
+  const selected = [bulk.sha !== undefined, bulk.card !== undefined, !!bulk.stale].filter(Boolean).length;
+  if (sub === 'cancel' && selected) { // #6430: queued jobs in bulk
+    if (id !== undefined || selected > 1) throw new Error('usage: cb job cancel <id> | --sha <sha> | --card <id> | --mine-stale (one of them)');
+    return cancelMany(sql, bulk, actor);
+  }
+  if (selected) throw new Error('usage: cb job cancel <id> | --sha <sha> | --card <id> | --mine-stale (the bulk flags go with cancel only)');
   id = id?.replace(/^#/, ''); // after hold and release, whose id is a project
+  if (sub === 'cancel' && !id) throw new Error('usage: cb job cancel <id> | --sha <sha> | --card <id> | --mine-stale');
   if (!/^\d+$/.test(id ?? '') || !['show', 'cancel', 'log', 'retry', 'move'].includes(sub ?? '')) throw new Error(usage);
   if (sub === 'cancel') { await call('job_cancel', { id, actor }, sql); return { out: `job #${id} cancelled`, json: { id: Number(id), state: 'cancelled' }, code: 0 }; }
   if (sub === 'retry') {

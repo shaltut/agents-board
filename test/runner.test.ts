@@ -710,11 +710,15 @@ test('hooks, config and git locks a job plants in the slot clone never run or st
   ].join('\n');
   git('checkout', '-q', '-b', 'plant', 'main');
   const P = commit('plant', { 'plant.mjs': plant, 'x.txt': 'a\n' });
-  const Q = commit('next', { 'x.txt': 'b\n' }); // checking it out rewrites x.txt: the filter would run
   git('push', '-q', 'origin', 'plant');
   git('checkout', '-q', 'main');
   const jp = await ended(await add('plant', P));
   assert.equal(jp.state, 'passed', jp.summary);
+  // pushed after the first job: a job at a commit its branch has moved past is superseded (#6430) and would not run
+  git('checkout', '-q', 'plant');
+  const Q = commit('next', { 'x.txt': 'b\n' }); // checking it out rewrites x.txt: the filter would run
+  git('push', '-q', 'origin', 'plant');
+  git('checkout', '-q', 'main');
   const jq = await ended(await add('ok', Q));
   assert.equal(jq.state, 'passed', jq.summary);
   assert.equal(existsSync(hookMark), false, 'the planted hook ran');
