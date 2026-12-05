@@ -217,6 +217,11 @@ test('#6375 (18): a search pattern holding .env or process.env over source files
   assert.deepEqual(misjudged(allowed, refused), []);
 });
 
+test('#6375 (20): "at <sha>" in a heredoc body written by cat is prose', () => {
+  const go = (q: string) => `cat > /tmp/go.md <<${q}EOF${q}\nR9 GO on PR 1 at abc123.\nRunner #2 at abc123: 7 passed.\nEOF\ngh pr comment 1 --body-file /tmp/go.md`;
+  assert.deepEqual(misjudged([go(Q), go('')], [`cat <<EOF\n$(at now)\nEOF`, `cat <<${Q}EOF${Q} | sh\nat now\nEOF`], ['builder', 'lead', 'reviewer']), []);
+});
+
 test('#6375: shapes from the same night that already pass stay allowed', () => {
   const allowed = [
     `cat > /tmp/body.md <<${Q}EOF${Q}\nThe env var is read at start; unset it to fall back.\nEOF`,
