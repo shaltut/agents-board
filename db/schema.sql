@@ -6963,7 +6963,9 @@ end $$;
 -- coalesce(pos, id), then id), and whether its project's jobs are held.
 create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
   select jsonb_build_object('id', j.id, 'pin', j.pin, 'pr', j.pr,
-    'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued' and (coalesce(x.pos, x.id), x.id) < (coalesce(j.pos, j.id), j.id)),
+    -- #6388: a job pinned to another runner goes before a pinned job on its own runner, not on this one
+    'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued' and (coalesce(x.pos, x.id), x.id) < (coalesce(j.pos, j.id), j.id)
+                 and (j.pin is null or x.pin is null or x.pin = j.pin)),
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
 
@@ -7298,7 +7300,13 @@ begin
     and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params and x.pin is not distinct from j.pin and x.pr is not distinct from j.pr order by x.id limit 1;
   if found then raise exception 'the same check is already waiting or running as job #%', dup; end if;
   perform cb._job_check(j.project, j.repo, j.recipe, j.params);
-  perform cb._need_runner(j.project, j.repo, j.recipe, j.params, j.pin);  -- #4943: a new job, so it needs a live runner as job_add's does
+  -- #4943: a new job, so it needs a live runner as job_add's does. #6388: a retry has no --runner, so a pin that cannot take it says what to do
+  begin
+    perform cb._need_runner(j.project, j.repo, j.recipe, j.params, j.pin);
+  exception when others then
+    if j.pin is null then raise; end if;
+    raise exception 'job #% was pinned to %, which cannot take it now (%): cb run it again without --runner, or on a live runner', j.id, j.pin, sqlerrm;
+  end;
   insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr)
   values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr) returning * into n;
   perform pg_notify('cb_jobs', n.id::text);

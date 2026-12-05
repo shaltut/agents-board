@@ -116,4 +116,58 @@ test('cb run --pr and --ref queue a PR job; a bad ref or no commit at all is ref
   assert.match(runCb(['run', 'test', '--pr', 'abc'], env).err, /--pr needs a pull request number/);
   assert.match(runCb(['run', 'test'], env).err, /give the commit: --sha <sha>.*or a pull request: --pr <number>/);
   assert.match(JSON.stringify(help('run')), /--pr <number>/);
+// round 2 (PR 427 review): a pinned job whose runner stops, or stops offering the recipe, must not wait for it unseen
+test('cb run --wait on a pinned job ends with words when the runner stops beating mid-wait', { timeout: 20_000 }, async () => {
+  const { sql, session } = await setup();
+  const { runCmd } = await import('../cli/jobs.ts');
+  const waiting = runCmd(session, { recipe: 'test', sha: 'abcdef1', project: 'demo', pin: 'mac', params: {}, wait: true, actor: 'B1@mac', pollMs: 40 });
+  await new Promise((r) => setTimeout(r, 250));
+  await sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'mac'`;
+  const r = await waiting;
+  assert.equal(r.code, 1);
+  assert.match(r.out, /job #\d+ is pinned to mac, which is not live: cb job cancel \d+ and queue again \(without --runner or on a live runner\)/);
+});
+
+test('cb run --wait on a pinned job ends with words when the runner no longer offers the recipe', { timeout: 20_000 }, async () => {
+  const { sql, session } = await setup();
+  const { runCmd } = await import('../cli/jobs.ts');
+  const waiting = runCmd(session, { recipe: 'test', sha: 'abcdef1', project: 'demo', pin: 'mac', params: {}, wait: true, actor: 'B1@mac', pollMs: 40 });
+  await new Promise((r) => setTimeout(r, 250));
+  await sql`delete from cb.runner_recipes where runner = 'mac' and recipe = 'test'`;
+  const r = await waiting;
+  assert.equal(r.code, 1);
+  assert.match(r.out, /job #\d+ is pinned to mac, which no longer offers test: cb job cancel \d+ and queue again \(without --runner or on a live runner\)/);
+});
+
+test('cb jobs says on a queued pinned job that its runner is not live, or lacks the recipe; a live pin is as before', async () => {
+  const { sql, add, session } = await setup();
+  const { jobsCmd } = await import('../cli/jobs.ts');
+  await add('mac');
+  assert.match((await jobsCmd(session, 'demo')).out, /queued demo test at abcdef1 by B1@mac, pinned to mac(?!:)/);
+  await sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'mac'`;
+  const down = (await jobsCmd(session, 'demo')).out;
+  assert.match(down, /pinned to mac: not live/);
+  await sql`update cb.runners set last_seen = now() where name = 'mac'`;
+  await sql`delete from cb.runner_recipes where runner = 'mac' and recipe = 'test'`;
+  assert.match((await jobsCmd(session, 'demo')).out, /pinned to mac: no longer offers test/);
+});
+
+test('a retry of a pinned job whose runner is down says what the seat can do', async () => {
+  const { sql, mac, add } = await setup();
+  const r = await add('mac');
+  await mac`select cb.job_claim('mac', true)`;
+  await sql`update cb.jobs set state = 'failed', finished_at = now() where id = ${r.id}`;
+  await sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'mac'`;
+  await assert.rejects(sql`select cb.job_retry(${r.id}::bigint, 'ahmed')`,
+    refusal(new RegExp(`job #${r.id} was pinned to mac, which cannot take it now .*mac is not live.*: cb run it again without --runner, or on a live runner`)));
+});
+
+test('the ahead count of a pinned job leaves out jobs pinned to another runner', async () => {
+  const { add } = await setup();
+  await add('pc');
+  await add('pc');
+  const m = await add('mac');
+  assert.equal(m.ahead, 0, 'two jobs pinned to pc are not ahead of a job pinned to mac');
+  const u = await add(null);
+  assert.equal(u.ahead, 3, 'an unpinned job counts every job before it');
 });
