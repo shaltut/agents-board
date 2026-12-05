@@ -1211,14 +1211,20 @@ function shellStrings(w, name) {
   }
   return at;
 }
+const PRINTERS = new Set(['echo', 'printf', 'write-host', 'write-output']);
 function runnerArg(raw, w, name, piped) {
   const stringAt = shellStrings(w, name);
   const seen = []; // seen[k]: which runners are among the names of words 0 .. k-1
   let s = { shellC: false, cmd: false, herdr: false, rest: false, string: false, watch: false };
   let lead = true, launched = false; // where a command may stand, as isCommandWord reads it, in one pass
+  const prints = []; // prints[k]: word k is an argument of a command that only prints its words (#6375)
+  let printer = false;
   for (const [k, n] of name.entries()) {
     seen.push(s);
     const placed = lead || launched;
+    if (lead && !SHELL_KEYWORD.has(n) && !ASSIGNMENT.test(raw[k]) && raw[k] !== '!') printer = PRINTERS.has(n) && !launched;
+    else if (launched) printer = false;
+    prints.push(printer && !lead);
     const bare = raw[k].includes('\\') ? cmdName(w[k]) : n; // bash drops the backslash of w\atch (a Windows path keeps n)
     const runner = STRING_RUNNERS.has(n) || STRING_RUNNERS.has(bare), watch = n === 'watch' || bare === 'watch';
     s = { shellC: s.shellC || SHELL_C.has(n), cmd: s.cmd || n === 'cmd', herdr: s.herdr || n === 'herdr', rest: s.rest || RUNS_REST.has(n),
@@ -1239,9 +1245,11 @@ function runnerArg(raw, w, name, piped) {
     // 'shell' (#5116): a string handed to a shell that no walk of the whole command reads
     if ((STRING_FLAG.test(flag) && before.string) || (seen[i].string && gluedLength(raw[i], w[i]) > 0) || seen[i].watch) return 'shell';
     const runsAll = seen[i].rest || (/^["']!/.test(raw[i]) && seen[i].herdr);
-    // " $ " is a backtick substitution (scanCommands). #6375: a string that only expands runs its substitutions alone, so
-    // 'expands' tells scanCommands the text before the first is no command ("$r: $(gh ...)" holds no program $r:)
-    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return runsAll || 'expands';
+    // " $ " is a backtick substitution (scanCommands). #6375: a string printed by echo or printf only expands: it runs its $( )
+    // substitutions alone, so 'expands' tells scanCommands the text before the first is no command ("$r: $(gh ...)" holds no
+    // program $r:). Never for a code string (python3 -c, node -e), a program the guard does not know, or a backtick, which the
+    // reading here cannot pair: those are read whole, as before
+    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return runsAll || (prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true);
     return runsAll;
   };
 }
@@ -2568,13 +2576,14 @@ function secretReadOne(command, shell) {
   if (!named) return null;
   // #6375: a program that loads its own env file (node --env-file-if-exists=.env.test) uses it where it lives, also when a quoted
   // $( ) puts a reader of its output in the same piece ("$(node --env-file=.env x | tail -1)"): its flag's value names no read
-  const used = (seg) => (ENV_FILE_USER.test(seg) ? seg.replace(ENV_FILE, ' ') : seg);
+  const used = (seg) => (ENV_FILE_USER.test(seg) ? seg.replace(ENV_FILE_LITERAL, ' ') : seg);
   const reads = (s) => { const seg = used(s); return !TEMPLATE_COPY.test(seg) && SECRET_NAME.test(seg) && (SECRET_READER.test(seg) || filtersSecret(seg)); };
   // #6375: the body of a heredoc a script interpreter reads is that language: a reader there is a word that stands as a command
   // would (cat .env, "cat", ".env"), not one written against = or ( (type="button", sort(x)), and a < is a redirect only of the
   // secret itself (<Row key={row.key}> is markup). The code's own reads are codeSecretOne's
+  // A body that can start a process (os.system("cat${IFS}.env")) is read as main reads it: as shell text
   const split = scriptBody(stripped, true);
-  if (split) {
+  if (split && scriptRunsNothing(split)) {
     const inBody = (line) => !TEMPLATE_COPY.test(line) && SECRET_NAME.test(line) && (BODY_READER.test(line) || BODY_REDIRECT.test(line) || filtersSecret(line));
     return split.body.split('\n').some(inBody) || cutsOf(split.outside, shell).some((cut) => cut.some(reads)) ? SECRET : null;
   }
@@ -2582,6 +2591,8 @@ function secretReadOne(command, shell) {
   // aside, as #4923 does: the files it searches, a -f/--file list and every other command stay as written
   return cutsOf(sparePatterns(stripped, shell), shell).some((cut) => cut.some(reads)) ? SECRET : null;
 }
+// only a value written out plainly: one that runs something ($(cat .env), `cat .env`, $(<.env), a quote) is left to be read
+const ENV_FILE_LITERAL = /--env-file(?:-if-exists)?(?:=|[ \t]+)[\w.\/~:@+,%-]*/g;
 const ENV_FILE_USER = /(?<![\w.$\\/-])(?:node|deno|bun|tsx|docker|podman|docker-compose|uv)(?:\.exe)?(?![\w.\\/-])/i;
 const BODY_READER = new RegExp(String.raw`(?:(?<![\w.$\\/-])|(?<=^|[\s;&|("'\x60])[^\s;&|"'()\x60]*[\\/])(?:${[...SECRET_READERS, ...LINK_MAKERS].join('|')})(?:\.(?:exe|com|bat|cmd))?(?=[\s"'\x60;&|)]|$)|(?:^|[\s;&|("'\x60])\.(?=[ \t])`, 'i');
 const BODY_REDIRECT = new RegExp(String.raw`(?<![<\d])<(?![<(])[ \t]*["']?(?:[^\s"';&|<>()]*[\\/~=:@,{$])?` + SECRET_NAME_BODY, 'i');
@@ -4898,21 +4909,32 @@ const freshEnv = (raw, hosts, role = null, deployHost) => {
 // below, and no word reaches another module or code (os, also as pathlib.os; sys.modules; a dunder; getattr; eval ...). Node,
 // deno, bun: no require, import, process or global at all. Ruby and perl run a backtick or open("|x"): always read.
 // Words are cut at _ too (asyncio.create_subprocess_exec names subprocess); db.execute is no exec
-// (modules that run code or commands of their own are left out: uuid, string's Formatter, operator, typing, dataclasses)
+// (modules that run code or commands of their own are left out: uuid, string's Formatter, operator, typing, dataclasses). sys only
+// as a plain import sys, and only its argv, exit and standard streams: sys._getframe() reaches the builtins and sys.path decides
+// what a later import loads. help() and license() start a pager. A name imported from a module is held to the same words
+// (from pathlib import os as q). Every import stands at the top, before any other line: a module the script writes
+// (open("json.py", "w")) and then imports would run that text
 const PY_SAFE_MODULE = /^(?:pathlib|sys|re|json|textwrap|collections|itertools|functools|datetime|math|difflib|glob|fnmatch|csv|hashlib|base64|io|unicodedata|random|time|decimal|copy|pprint|enum|tomllib)$/;
-const PY_REACH = /(?<![A-Za-z0-9])(?:os|posix|nt|subprocess|pty|ctypes|importlib|builtins|modules|getattr|setattr|globals|locals|vars|eval|exec|compile|breakpoint|system|popen|spawn\w*|fork\w*|multiprocessing|pydoc|webbrowser|runpy|pickle|marshal|code|codeop|types|platform|shutil)(?![A-Za-z0-9])|__/i;
-const JS_REACH = /(?<![\w$])(?:require|import|process|module|exports|constructor|Function|eval|globalThis|global|self|window|Reflect|Deno|Bun|WebAssembly|Worker)(?![\w$])/;
+const PY_REACH = /(?<![A-Za-z0-9])(?:os|posix|nt|sys(?!\.(?:argv|exit|stdout|stderr|stdin)(?![A-Za-z0-9]))|subprocess|pty|ctypes|importlib|builtins|modules|getattr|setattr|globals|locals|vars|eval|exec|compile|breakpoint|help|license|credits|copyright|system|popen|spawn\w*|fork\w*|multiprocessing|pydoc|webbrowser|runpy|pickle|marshal|code|codeop|types|platform|shutil)(?![A-Za-z0-9])|__/i;
+// JS: no word that reaches a module, the process or code (arguments[1] is require in CommonJS; getBuiltinModule), and no member
+// read by a computed name (x["constr" + "uctor"], x[k]): any name can be built that way. Strings and arrays are fine
+const JS_REACH = /(?<![\w$])(?:require|import|process|module|exports|arguments|child_process|getBuiltinModule|constructor|Function|eval|setTimeout|setInterval|globalThis|global|self|window|Reflect|Deno|Bun|WebAssembly|Worker)(?![\w$])|[\w$)\]][ \t]*\??\.?\[/;
+const PY_CODE_LINE = /^[ \t]*(?![ \t]*(?:#|$|(?:from[ \t]+[\w.]+[ \t]+)?import(?![\w.])))/m;
 const PY_IMPORT = /(?<![\w.])(?:from[ \t]+([\w.]+)[ \t]+)?import(?![\w.])([^\n;]*)/g;
 const PY_HEADER = new RegExp(String.raw`(?:^|&&)[ \t]*${PYTHON_SCRIPT}(?![\w.-])`);
 const JS_HEADER = /(?:^|&&)[ \t]*(?:node|deno|bun)(?:\.exe)?(?![\w.-])/;
 function scriptRunsNothing(split) {
   if (PY_HEADER.test(split.header)) {
-    if (PY_REACH.test(split.body)) return false;
-    for (const [, from, names] of split.body.matchAll(PY_IMPORT)) {
-      const modules = from ? [from] : names.replace(/#.*/, '').split(',').map((n) => n.trim().replace(/[ \t]+as[ \t]+\w+$/, ''));
-      if (!modules.every((m) => PY_SAFE_MODULE.test(m.split('.')[0]))) return false;
+    const code = split.body.search(PY_CODE_LINE);
+    for (const m of split.body.matchAll(PY_IMPORT)) {
+      const [, from, names] = m;
+      if (code >= 0 && m.index > code) return false;
+      const entries = names.replace(/#.*/, '').split(',').map((n) => n.trim());
+      if (from) {
+        if (!PY_SAFE_MODULE.test(from.split('.')[0]) || from.split('.')[0] === 'sys' || PY_REACH.test(names)) return false;
+      } else if (!entries.every((e) => { const name = e.split(/[ \t.]/)[0]; return PY_SAFE_MODULE.test(name) && (name !== 'sys' || e === 'sys'); })) return false;
     }
-    return true;
+    return !PY_REACH.test(split.body.replace(PY_IMPORT, ' '));
   }
   return JS_HEADER.test(split.header) && !JS_REACH.test(split.body);
 }
@@ -6932,7 +6954,24 @@ const SEARCH_TOKEN = {
 const SEARCHER = /^(?:grep|egrep|fgrep|rg|findstr|select-string|sls)$/i;
 const SEARCH_FEED = /^(?:cat|type|get-content|gc|ls|dir|gci|get-childitem|head|tail|wc|cut|uniq|select-object|measure-object)$/i;
 const SEARCH_BAD_FLAG = /^--(?:pre|hostname)/i; // rg --pre runs a program on each file
-const SEARCH_RENAMES = /^(?:alias|unalias|set-alias|new-alias|sal|nal|function|filter|eval|source|\.|enable|hash|iex|invoke-expression|export|declare|typeset|set|shopt|setopt|trap|local|readonly|builtin|command)$/i;
+const SEARCH_RENAMES = /^(?:alias|unalias|set-alias|new-alias|sal|nal|function|filter|eval|source|\.|enable|hash|iex|invoke-expression|export|declare|typeset|set|shopt|setopt|trap|local|readonly|builtin|command|import-module|ipmo)$/i;
+// #6375 review: whether a word beside a search may name a file or command grep, rg ... as the shell reads it: its quotes and
+// backslashes off (gr\ep, 'gr'ep), cut at / \ : (~/bin/grep, alias:grep, function:grep) and at [ ] = (BASH_CMDS[grep]); a piece
+// with a glob (g?ep, g*p, g[r]ep) counts when it can match one of the names, and a long one or one with more than three * counts
+// outright: each name is at most 17 characters, so a match stays cheap. A \ is read both ways: bash's escape, PowerShell's folder
+const SEARCH_NAMES = ['grep', 'egrep', 'fgrep', 'rg', 'findstr', 'select-string', 'sls', 'grep.exe', 'rg.exe', 'findstr.exe'];
+const globNames = (piece) => {
+  if (piece.length > 40 || (piece.match(/\*+/g) ?? []).length > 3) return true;
+  try {
+    const re = new RegExp(`^${piece.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*+/g, '.*').replace(/\?/g, '.')}$`, 'i');
+    return SEARCH_NAMES.some((n) => re.test(n));
+  } catch { return true; }
+};
+const pieceNames = (piece) => (/[*?[]/.test(piece) && globNames(piece)) || piece.split(/[[\]=]/).some((p) => SEARCHER.test(p.replace(/\.exe$/i, '')));
+const namesSearcher = (word) => {
+  const bare = word.replace(/["']/g, '');
+  return bare.split(/[\\/:]/).some(pieceNames) || (bare.includes('\\') && bare.replace(/\\/g, '').split(/[/:]/).some(pieceNames));
+};
 // flags that take the next word as their value (a wrong guess only blanks a file name, which a read-only search never writes)
 const SEARCH_VALUE_SHORT = { grep: new Set('ABCmdDfe'.split('')), rg: new Set('ABCmgtTEjMrfed'.split('')) };
 const SEARCH_VALUE_LONG = /^--(?:after-context|before-context|context|max-count|file|include|exclude|exclude-dir|exclude-from|directories|devices|label|binary-files|glob|iglob|type|type-not|type-add|encoding|threads|max-columns|max-depth|replace|sort|sortr|ignore-file|colors?)$/i;
@@ -6942,23 +6981,27 @@ function searchSpans(words) {
   const name = words[0].text.toLowerCase(), spans = [];
   // a quote or backslash in a word that is a flag once unquoted (rg --p""re, -\-pre): judged as written
   if (words.some((w) => /["'\\]/.test(w.text) && w.text.replace(/["'\\]/g, '').startsWith('-'))) return null;
-  let have = false;
-  const take = (w, from = 0) => { if (!have) { spans.push([w.start + from, w.end]); have = true; } };
+  // #6375 review: a pattern given by a flag (-e, -f, --regexp, --file, -Pattern, /c:, /g:) makes every bare word a file searched
+  // (grep .env -e KEY reads .env). So bare words wait: only the first, and only when no flag gave one, is the pattern
+  let bare = null, flagged = false;
+  const take = (w, from = 0) => { if (!bare) bare = [w.start + from, w.end]; };
+  const given = (w, from = 0) => { flagged = true; if (w) spans.push([w.start + from, w.end]); };
+  const done = () => (flagged ? spans : bare ? [bare] : []);
   if (name === 'findstr') {
     for (const w of words.slice(1)) {
-      if (/^\/c:/i.test(w.text)) take(w, 3);
-      else if (/^\/g:/i.test(w.text)) have = true;
+      if (/^\/c:/i.test(w.text)) given(w, 3);
+      else if (/^\/g:/i.test(w.text)) given(null);
       else if (!/^\/[a-z]/i.test(w.text)) take(w);
     }
-    return spans;
+    return done();
   }
   if (name === 'select-string' || name === 'sls') {
     let after = false;
     for (let i = 1; i < words.length; i++) {
       const w = words[i];
-      if (!after && /^-pattern$/i.test(w.text) && words[i + 1]) { take(words[++i]); continue; }
+      if (!after && /^-pattern$/i.test(w.text) && words[i + 1]) { given(words[++i]); continue; }
       const attached = /^-pattern:/i.exec(w.text);
-      if (!after && attached) { take(w, attached[0].length); continue; }
+      if (!after && attached) { given(w, attached[0].length); continue; }
       if (w.text.startsWith('-') && w.text.length > 1 && !after) {
         if (SELECT_VALUE.test(w.text)) i++;
         else if (!SELECT_SWITCH.test(w.text)) return null; // a parameter this does not know: judged as written
@@ -6966,7 +7009,7 @@ function searchSpans(words) {
       }
       take(w);
     }
-    return spans;
+    return done();
   }
   const valued = SEARCH_VALUE_SHORT[name === 'rg' ? 'rg' : 'grep'];
   let after = false;
@@ -6982,8 +7025,8 @@ function searchSpans(words) {
       const eq = t.indexOf('=');
       const long = eq < 0 ? t : t.slice(0, eq);
       if (/^--(?:regexp|file)$/i.test(long)) {
-        if (/^--regexp$/i.test(long)) { if (eq >= 0) take(w, eq + 1); else if (words[i + 1]) take(words[++i]); }
-        else { have = true; if (eq < 0) i++; }
+        if (/^--regexp$/i.test(long)) { if (eq >= 0) given(w, eq + 1); else given(words[++i]); }
+        else { given(null); if (eq < 0) i++; }
         // (grep's --color and --colour take a value only after =: the next word is the pattern, which the secret rule relies on)
       } else if (eq < 0 && SEARCH_VALUE_LONG.test(long) && (name === 'rg' || !/^--colou?r$/i.test(long))) i++;
       continue;
@@ -6991,13 +7034,13 @@ function searchSpans(words) {
     for (let k = 1; k < t.length; k++) {
       if (!valued.has(t[k])) continue;
       const attached = k + 1 < t.length;
-      if (t[k] === 'e') { if (attached) take(w, k + 1); else if (words[i + 1]) take(words[++i]); }
-      else if (t[k] === 'f') { have = true; if (!attached) i++; }
+      if (t[k] === 'e') { if (attached) given(w, k + 1); else given(words[++i]); }
+      else if (t[k] === 'f') { given(null); if (!attached) i++; }
       else if (!attached) i++;
       break;
     }
   }
-  return spans;
+  return done();
 }
 export function sparePatterns(command, shell) {
   if (command.length > 1024 * 1024) return command;
@@ -7031,7 +7074,7 @@ export function sparePatterns(command, shell) {
     // shell, and a word that can make grep another program (alias, eval, source, hash, trap, an assignment) leaves all as written
     // (so does a word that names a file grep, rg ... beside it: ln -s /usr/bin/at ~/bin/grep)
     if (!SEARCHER.test(head)) {
-      if (fed || SEARCH_RENAMES.test(head) || head.includes('=') || seg.some((x) => SEARCHER.test(x.text.replace(/["']/g, '').split(/[\\/]/).pop().replace(/\.exe$/i, '')))) return command;
+      if (fed || SEARCH_RENAMES.test(head) || head.includes('=') || seg.some((x) => namesSearcher(x.text))) return command;
       continue;
     }
     const found = searchSpans(seg);

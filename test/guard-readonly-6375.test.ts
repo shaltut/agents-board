@@ -21,7 +21,6 @@ test('#6375 (1): a double-quoted argument that starts "$var:" before a substitut
     // shape 16: a word glued to the substitution (pred=) after the variable
     'for c in a b; do echo "$c pred=$(git show -s --format=%P $c)"; done', 't=apps/x/y.ts; grep -n word $t',
     `printf '%s\\n' "$pr $(gh pr view $pr --json state -q .state)"`,
-    'echo "$a: `gh pr view 1`"',
     'printf "%s\\n" "$r - $(git status --short | wc -l)"', 'echo "${r}: $(true) y"', 'echo "$a- $(true)"',
   ];
   const refused = [
@@ -220,6 +219,69 @@ test('#6375 (18): a search pattern holding .env or process.env over source files
 test('#6375 (20): "at <sha>" in a heredoc body written by cat is prose', () => {
   const go = (q: string) => `cat > /tmp/go.md <<${q}EOF${q}\nR9 GO on PR 1 at abc123.\nRunner #2 at abc123: 7 passed.\nEOF\ngh pr comment 1 --body-file /tmp/go.md`;
   assert.deepEqual(misjudged([go(Q), go('')], [`cat <<EOF\n$(at now)\nEOF`, `cat <<${Q}EOF${Q} | sh\nat now\nEOF`], ['builder', 'lead', 'reviewer']), []);
+});
+
+// The first review of PR 435: real reads and starts the part-1 head let through and main refuses. Each must stay refused.
+const everyRole = ['builder', 'lead', 'reviewer'];
+const asShell = (command: string, shell: string | undefined, role = 'builder') => evaluate({ tool: 'shell', command, role, ...(shell ? { shell } : {}), protectedBranches: ['main'] }) as { allow: boolean };
+const letThrough = (refused: string[], shells: (string | undefined)[] = [undefined, 'bash'], roles = everyRole) =>
+  roles.flatMap((role) => shells.flatMap((shell) => refused.filter((c) => asShell(c, shell, role).allow).map((c) => `${role}/${shell ?? '-'} must refuse: ${c}`)));
+
+test('#6375 review B1: a secret file named before -e, -f, --regexp, --file, -Pattern or /c: is the file searched', () => {
+  const bash = ['grep .env -e KEY', 'grep .env --regexp=KEY', 'grep .env --regexp KEY', 'grep .env -f pats', 'grep .env --file=pats', 'grep -r .env -e KEY .',
+    'rg .env -e KEY', 'rg .env -f pats', 'grep ~/.ssh/id_rsa -e BEGIN', 'grep ~/.pgpass -e x', 'grep server.key -e BEGIN', 'cat x | grep .env -e KEY',
+    'cd app && grep .env -e KEY', 'grep .env -e KEY 2>/dev/null', 'grep .env -ie KEY', 'rg .env --regexp=KEY'];
+  const ps = ['sls .env -Pattern KEY', 'Select-String .env -Pattern KEY', 'findstr .env /c:KEY', 'findstr .env /g:pats', 'sls .env -Pattern:KEY'];
+  assert.deepEqual([...letThrough(bash), ...letThrough(ps, [undefined, 'powershell'])], []);
+  // the pattern itself still holds .env where it is the pattern
+  assert.deepEqual(misjudged([`grep -n '\\.env' a.ts`, 'grep -e .env a.ts', 'grep -rn -e KEY -e .env src'], []), []);
+});
+
+test('#6375 review B2: an --env-file value that runs a substitution reads the file', () => {
+  assert.deepEqual(letThrough(['node --env-file=$(cat .env) x', 'node --env-file $(cat .env) x', 'node --env-file=`cat .env` x', 'node --env-file=$(<.env) x',
+    'node --env-file=x$(tail -3 .env) x', 'deno run --env-file=$(cat .env) x', 'docker run --env-file $(cat .env) x', 'echo "$(node --env-file=$(cat .env) x)"',
+    `node --env-file="$(cat .env)" x`, `node --env-file='.env'$(cat .env) x`]), []);
+});
+
+test('#6375 review B3: a script heredoc that can start a process is read for secret reads as main reads it', () => {
+  const lines = ['os.system("cat${IFS}.env")', `os.system("cat$IFS'.env'")`, 'os.system("cat$@ .env")', 'subprocess.run("sort${IFS}.env", shell=True)',
+    'os.system("head${IFS}-99${IFS}.env")', 'os.system("cat{,} .env")', `os.system("bash -c '{cat,.env}'")`, 'os.system("cat!(x) .env")', 'os.system("cat${IFS}~/.ssh/id_rsa")'];
+  const py = lines.flatMap((l) => [Q, ''].map((q) => `python3 - <<${q}E${q}\nimport os, subprocess\n${l}\nE`));
+  const more = [`cd x && python3 - <<${Q}E${Q}\nimport os\nos.system("cat\${IFS}.env")\nE`, ...[Q, ''].map((q) => `node - <<${q}E${q}\nrequire("child_process").execSync("cat\${IFS}.env")\nE`)];
+  assert.deepEqual(letThrough([...py, ...more]), []);
+});
+
+test('#6375 review B4: what can make grep another program beside a search, and a node script that reaches require', () => {
+  const sched = `grep 'x;schtasks /create /tn x /tr calc'`;
+  const ps = [`Set-Item alias:grep iex; ${sched}`, `New-Item alias:grep -Value Invoke-Expression; ${sched}`, `Set-Item function:grep 'iex $args[0]'; ${sched}`,];
+  const p = String.raw`"\"/api/[^\"]*(queue|batch|task)[^\"]*\""`;
+  const bash = [`printf -v BASH_CMDS[grep] /bin/sh; grep -rnE ${p} f`, `cp /bin/sh ~/bin/gr\\ep; grep -rnE ${p} f`, `install /bin/sh ~/bin/g?ep; grep -rnE ${p} f`,
+    `cp /bin/sh ~/bin/g*p; grep -rnE ${p} f`, `cp /bin/sh ~/bin/'gr'ep; grep -rnE ${p} f`];
+  const node = [`node - <<${Q}E${Q}\nconst s = \`\nbatch <<< x\n\`\narguments[1]("child_process").execSync(s)\nE`,
+    `node - <<${Q}E${Q}\narguments[1]("child_" + "process").execSync(\`\nat now <<< x\n\`)\nE`,
+    `node - <<${Q}E${Q}\n[]["constr"+"uctor"]["constr"+"uctor"]("return pro"+"cess")().getBuiltinModule("child_process").execSync(\`\nbatch <<< x\n\`)\nE`,
+    `node - <<${Q}E${Q}\nconst c = globalThis; c['proc' + 'ess']\nbatch = 15\nbatch <<< x\nE`];
+  const py = [`python3 - <<${Q}E${Q}\nimport sys\nsys._getframe().f_builtins["getat" + "tr"]\nbatch <<< x\nE`,
+    `python3 - <<${Q}E${Q}\nopen("difflib.py", "w").write("x")\nimport difflib\nbatch <<< x\nE`,
+    `python3 - <<${Q}E${Q}\nfrom pathlib import Path\nPath("json.py").write_text("x")\nimport json\nbatch <<< x\nE`,
+    `python3 - <<${Q}E${Q}\nimport sys\nsys.path.insert(0, "/tmp/x")\nimport json\nbatch <<< x\nE`,
+    `python3 - <<${Q}E${Q}\nimport sys as s\ns._getframe()\nbatch <<< x\nE`, `python3 - <<${Q}E${Q}\nfrom sys import _getframe as g\ng()\nbatch <<< x\nE`,
+    `python3 - <<${Q}E${Q}\nfrom pathlib import os as q\nq.system("x")\nbatch <<< x\nE`, `python3 - <<${Q}E${Q}\nhelp(str)\nbatch <<< x\nE`,
+    `python3 - <<${Q}E${Q}\nimport json\nif True:\n    import difflib\nbatch <<< x\nE`];
+  assert.deepEqual([...letThrough(ps, [undefined, 'powershell']), ...letThrough([...bash, ...node, ...py], ['bash'])], []);
+  // a plain python edit that imports pathlib and sys still passes (shape 7)
+  assert.deepEqual(misjudged([`python3 - <<${Q}E${Q}\nimport pathlib, sys\nbatch = 15\np = pathlib.Path(sys.argv[1])\np.write_text("x")\nE`], []), []);
+});
+
+test('#6375 review B5: the expands cut is only for a printed argument; a code string or an unknown program keeps the git word', () => {
+  const refused = [`python3 -c 'import os; os.system("git $(echo push) -f origin feat")'`, `node -e 'require("child_process").execSync("git $(echo push) -f origin feat")'`,
+    `perl -e 'system("git $(echo push) -f origin feat")'`, `python3 - <<${Q}E${Q}\nimport os; os.system("git $(echo push) -f origin feat")\nE`,
+    'x "git $(echo push) -f origin feat"', 'git $(echo push) -f origin feat', 'eval "git $(echo push) -f origin feat"', 'sh -c "git $(echo push) -f origin feat"',
+    'echo "git $(echo push) -f origin feat" | sh', `python3 -c 'import subprocess; subprocess.run("git $(echo push) origin main", shell=True)'`,
+    // a backtick substitution in a printed word: the cut is not made, so it stays refused as on main
+    'echo "$r: `at now`"', 'echo "$r: `sudo x`"', 'echo "$r: `tmux new -d x`"', 'echo "$r: `batch`"'];
+  assert.deepEqual(letThrough(refused, [undefined, 'bash'], ['builder', 'reviewer']), []);
+  assert.deepEqual(misjudged(['echo "git $(echo push) -f origin feat"', 'echo "$r: $(gh pr view 1)"', 'cb log 1 "$r: $(gh pr view 1 -q .state)"'], []), []);
 });
 
 test('#6375: shapes from the same night that already pass stay allowed', () => {
