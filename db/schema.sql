@@ -7034,6 +7034,9 @@ begin
   if recipe <> 'review' then return; end if;
   if pr is null then raise exception 'a review runs on a pull request: cb run review --pr <number> --agent <name> --card <id>'; end if;
   if task_id is null then raise exception 'a review posts its findings on a card: give --card <id>'; end if;
+  if not exists (select 1 from cb.tasks t where t.id = task_id and t.project = p) then
+    raise exception 'card #% is not a card of %: a review posts on a card of its own project', task_id, p;
+  end if;
   perform pg_advisory_xact_lock(hashtext('cb-review-cap:' || p));  -- two at once cannot both take the last place
   select count(*)::int into n from cb.jobs x
    where x.project = p and x.recipe = 'review' and x.created_at > now() - interval '24 hours'
@@ -7323,6 +7326,8 @@ begin
   if hit is not null then raise exception 'the note looks like %; the board keeps no such text', hit; end if;
   select * into j from cb.jobs x where x.id = job_note.id and x.state = 'running' and x.runner = job_note.runner and x.recipe = 'review';
   if not found or j.task_id is null then return false; end if;
+  -- the card may have gone or moved since the job was queued: never a note nobody sees, or on another project's card
+  if not exists (select 1 from cb.tasks t where t.id = j.task_id and t.project = j.project) then return false; end if;
   insert into cb.events (actor, project, task_id, kind, summary, data)
   values ('runner', j.project, j.task_id, 'note', note, jsonb_build_object('job', j.id, 'untrusted', true));
   return true;

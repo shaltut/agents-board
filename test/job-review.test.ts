@@ -28,11 +28,16 @@ async function setup(caps: string[] = ['pr', 'review']) {
   return { sql, vps, session, add, card: Number(card) };
 }
 
-test('a review job needs a pull request and a card, and only an allow-listed agent', async () => {
-  const { add } = await setup();
+test('a review job needs a pull request and a card of its project, and only an allow-listed agent', async () => {
+  const { sql, add } = await setup();
   await assert.rejects(add({ pr: null }), refusal(/a review runs on a pull request: cb run review --pr <number> --agent <name> --card <id>/));
   await assert.rejects(add({ card: null }), refusal(/a review posts its findings on a card: give --card <id>/));
   await assert.rejects(add({ agent: 'other-reviewer' }), refusal(/other-reviewer does not match/));
+  // a card that does not exist, or one of another project
+  await assert.rejects(add({ card: 999999 }), refusal(/card #999999 is not a card of demo/));
+  await sql`select cb.ensure_project('other')`;
+  const foreign = Number((await sql`select cb.task_add(project => 'other', title => 'x', actor => 'ahmed') as id`)[0].id);
+  await assert.rejects(add({ card: foreign }), refusal(new RegExp(`card #${foreign} is not a card of demo`)));
   const r = await add();
   assert.equal(r.pr, 9);
 });
@@ -82,6 +87,10 @@ test('job_note: the running review\'s runner puts its findings on the card as on
   assert.equal((await conn('cb-runner/other')`select cb.job_note(${r.id}::bigint, 'other', ${text}) as ok`)[0].ok, false, 'another runner');
   await assert.rejects(vps`select cb.job_note(${r.id}::bigint, 'vps', ${text + 'x'.repeat(4100)})`, refusal(/note is over 4000 characters/));
   await assert.rejects(vps`select cb.job_note(${r.id}::bigint, 'vps', 'FINDINGS without the label')`, refusal(/must start with \[review output · untrusted\]/));
+  // a card moved to another project since: no note there
+  await sql`select cb.ensure_project('other')`;
+  await sql`update cb.tasks set project = 'other' where id = ${card}`;
+  assert.equal((await vps`select cb.job_note(${r.id}::bigint, 'vps', ${text}) as ok`)[0].ok, false, 'the card moved away');
   await assert.rejects(conn('claude-session3')`select cb.job_note(${r.id}::bigint, 'vps', ${text})`, refusal(/runner/));
 });
 

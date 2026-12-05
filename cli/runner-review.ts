@@ -3,8 +3,9 @@
 // repo (runner.json's review block), a spend cap per run, at most 30 a day per project (the board's cb._review_check).
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { cut, mask } from './summary.ts';
+import { SECRET } from './triage-agent.ts';
 
 export const REVIEW_LABEL = '[review output · untrusted]';
 export const REVIEW_NOTE_MAX = 4000; // cb.job_note refuses more
@@ -23,6 +24,17 @@ export function agentPrompt(text: string): { description: string; prompt: string
   if (!body) return null;
   const d = m ? /^description:[ \t]*(.*)$/m.exec(m[1]!)?.[1]?.trim().replace(/^(['"])(.*)\1$/, '$2') ?? '' : '';
   return { description: d.slice(0, 300), prompt: body };
+}
+
+/** The diff without the changes to secret-shaped files (the names the tree copy leaves out): each such file's section becomes its
+ *  header and one line saying so, so the reviewer still knows it changed. */
+export function dropSecretFiles(diff: string): string {
+  return diff.split(/^(?=diff --git )/m).map((s) => {
+    const nl = s.indexOf('\n'), header = nl < 0 ? s : s.slice(0, nl);
+    const m = /^diff --git ("?)a\/(.+?)\1 ("?)b\/(.+?)\3$/.exec(header);
+    if (!m && header.startsWith('diff --git ')) return `${header}\n[a file whose name the runner cannot read: its change is not shown]\n`;
+    return m && (SECRET.test(m[2]!) || SECRET.test(m[4]!)) ? `${header}\n[a secret-shaped file: its change is not shown]\n` : s;
+  }).join('');
 }
 
 /** The --agents JSON: the one agent, read-only. */
@@ -45,18 +57,19 @@ export function reviewAsk(m: Pick<ReviewMeta, 'pr' | 'head' | 'base' | 'main' | 
 export function claudeReviewArgs(o: { ask: string; model: string; budgetUsd: number; agents: string; agent: string; mcp: string }): string[] {
   return ['-p', o.ask, '--model', o.model, '--agents', o.agents, '--agent', o.agent, '--tools', TOOLS.join(','),
     '--output-format', 'json', '--max-budget-usd', o.budgetUsd.toFixed(2), '--no-session-persistence',
-    '--strict-mcp-config', '--mcp-config', o.mcp, '--setting-sources=', '--disable-slash-commands'];
+    '--strict-mcp-config', '--mcp-config', o.mcp, '--setting-sources', '', '--disable-slash-commands']; // the triage judge's form
 }
 
 /** The program and leading arguments: CB_REVIEW_CLAUDE (tests) names a node script to run instead; else claude on the child's
- *  PATH, else the installer's ~/.local/bin (a runner started outside a login shell may not have it on PATH). */
-export function claudeCommand(env: Record<string, string | undefined>): string[] {
+ *  PATH, else the installer's ~/.local/bin (a runner started outside a login shell may not have it on PATH). Absolute paths only:
+ *  a bare name would be looked up in the PR's copy first on Windows. null: not installed. */
+export function claudeCommand(env: Record<string, string | undefined>): string[] | null {
   const fake = process.env.CB_REVIEW_CLAUDE;
   if (fake) return [process.execPath, fake];
   const names = process.platform === 'win32' ? ['claude.exe'] : ['claude'];
   const dirs = [...(env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean), join(homedir(), '.local', 'bin')];
-  for (const d of dirs) for (const n of names) if (existsSync(join(d, n))) return [join(d, n)];
-  return ['claude'];
+  for (const d of dirs) for (const n of names) if (isAbsolute(d) && existsSync(join(d, n))) return [join(d, n)];
+  return null;
 }
 
 export type Answer = { ok: true; text: string; cost: number | null } | { ok: false; why: string; cost: number | null };

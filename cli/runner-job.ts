@@ -10,7 +10,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { pgCtl } from '../db/pg.ts';
 import type { Board } from './runner-board.ts';
 import { checkParams, expand, jobCwd, jobEnv, missingPaths, recipeFolder, relPaths, REVIEW, type Review, type RunnerConfig } from './recipes.ts';
-import { agentPrompt, agentsJson, AGENT_MAX, claudeCommand, claudeReviewArgs, DIFF_FILE, DIFF_MAX, FILE_MAX, readAnswer, reviewAsk, reviewNote } from './runner-review.ts';
+import { agentPrompt, agentsJson, AGENT_MAX, dropSecretFiles, claudeCommand, claudeReviewArgs, DIFF_FILE, DIFF_MAX, FILE_MAX, readAnswer, reviewAsk, reviewNote } from './runner-review.ts';
 import { childEnv, SECRET } from './triage-agent.ts';
 import { dropLinks } from './slot-links.ts';
 import { afterCounts, cut, logTail, mask, summarize } from './summary.ts';
@@ -761,9 +761,12 @@ async function reviewTarget(git: Git, stop: AbortSignal, pr: number, agent: stri
   const on = await out(['for-each-ref', '--count=1', '--contains', head, '--format=%(refname)', 'refs/remotes/origin/']);
   if (on === null) return null;
   if (!on.trim()) return { error: `error: PR #${pr} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): it is not reviewed` };
-  const sym = await out(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
+  // the default branch as origin says it now: the slot's own refs/remotes/origin/HEAD is never refreshed, and an earlier job's
+  // code could point it at its branch, whose agent text would then be "main's". The branch ref itself the fetch above forced
+  const sym = await out(['ls-remote', '--symref', 'origin', 'HEAD']);
   if (sym === null) return null;
-  let main = sym.trim().replace(/^origin\//, ''), tip = '';
+  let main = /^ref: refs\/heads\/([A-Za-z0-9._/-]{1,200})\tHEAD$/m.exec(sym)?.[1] ?? '', tip = '';
+  if (main.split('/').includes('..')) main = '';
   for (const n of main ? [main] : ['main', 'master']) {
     const t = await out(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${n}^{commit}`]);
     if (t === null) return null;
@@ -780,8 +783,9 @@ async function reviewTarget(git: Git, stop: AbortSignal, pr: number, agent: stri
   const text = af.out.length <= AGENT_MAX ? agentPrompt(af.out) : null;
   if (!text) return { error: `error: ${file} on ${main} at ${tip.slice(0, 12)} is empty or too large to be a prompt` };
   // no external diff or textconv: a repo's .gitattributes must not run a program here
-  const diff = await out(['diff', '--no-color', '--no-ext-diff', '--no-textconv', base, head]);
-  if (diff === null) return null;
+  const whole = await out(['diff', '--no-color', '--no-ext-diff', '--no-textconv', base, head]);
+  if (whole === null) return null;
+  const diff = dropSecretFiles(whole); // the copy leaves those files out: their changes stay out of the diff too
   const cutAt = diff.length > DIFF_MAX ? DIFF_MAX : null;
   return { agent, head, base, main, tip, text, cutAt, diff: cutAt ? `${diff.slice(0, DIFF_MAX)}\n[the diff is cut here at ${DIFF_MAX} characters]\n` : diff };
 }
@@ -822,8 +826,10 @@ async function reviewRun(t: Target, o: { dir: string; git: Git; io: Io; stop: Ab
     writeFileSync(mcp, '{ "mcpServers": {} }\n');
     if (skipped) writeSync(o.io.fd, `runner: ${skipped} file(s) not copied for the reviewer (secret-shaped names, agent setup, or over ${FILE_MAX} bytes)\n`);
     const env = childEnv();
+    const claude = claudeCommand(env);
+    if (!claude) return err('error: claude is not installed for the runner\'s user (not on its PATH, nor in ~/.local/bin): install Claude Code there, signed in');
     const args = claudeReviewArgs({ ask: reviewAsk(t, t.cutAt), model: o.review.model, budgetUsd: o.review.budgetUsd, agents, agent: t.agent, mcp });
-    const r = await run([...claudeCommand(env), ...args], { cwd: tree, env, io: o.io, ms: o.review.timeout * 1000, stop: o.stop, capture: true,
+    const r = await run([...claude, ...args], { cwd: tree, env, io: o.io, ms: o.review.timeout * 1000, stop: o.stop, capture: true,
       show: `claude -p <review of PR #${o.pr}> --agent ${t.agent} --model ${o.review.model} --max-budget-usd ${o.review.budgetUsd.toFixed(2)} --tools Read,Grep,Glob` });
     if (r.stopped || o.stop.aborted) return null;
     if (r.startFailed) return err('error: could not start claude: install Claude Code for the runner\'s user, signed in');
@@ -836,7 +842,7 @@ async function reviewRun(t: Target, o: { dir: string; git: Git; io: Io; stop: Ab
     const note = reviewNote({ agent: t.agent, pr: o.pr, head: t.head, base: t.base, main: t.main, tip: t.tip, job: o.job, cost: a.cost }, a.text);
     return { state: 'passed', exit_code: 0, text: `${t.agent} reviewed PR #${o.pr}: ${findings.replace(/\s+/g, ' ').trim().slice(0, 600)}`, note };
   } finally {
-    rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
+    try { rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }); } catch (e: any) { writeSync(o.io.fd, `runner: could not remove the reviewer's copy ${tmp} (${e?.code ?? e})\n`); }
   }
 }
 
@@ -876,10 +882,18 @@ export async function finish(board: Board, runner: string, id: number, r: Result
   const withheld = `summary withheld: see cb job log ${id}`;
   let { exit_code, summary } = r;
   // #6654: a review's findings go on its card first, while the job is still this runner's running job (job_note checks that).
-  // Once: a refusal (a sensitive-looking text) or a board error is said in the summary and the log, never retried
+  // A refusal (a sensitive-looking text, P0001) is final; a connection or load error is tried 3 times, as the run is paid for.
+  // What does not land is said in the summary and the runner log
   if (r.note) {
     let why: string | null = null;
-    try { if (await board('job_note', { id, runner, note: r.note }) !== true) why = 'the board no longer holds the job'; } catch (e: any) { why = e?.message ?? String(e); }
+    for (let k = 1; ; k++) {
+      try { why = await board('job_note', { id, runner, note: r.note }) === true ? null : 'the board no longer holds the job'; break; } catch (e: any) {
+        why = e?.message ?? String(e);
+        const transient = e?.name !== 'PostgresError' || /^(08|40|53|57|25)/.test(e.code ?? ''); // as the finish loop below reads them
+        if (!transient || k >= 3) break;
+        await new Promise((ok) => setTimeout(ok, wait));
+      }
+    }
     if (why) {
       say(`job #${id}: the review note did not reach the card (${why})`);
       summary = cut(`The findings did not reach the card (see cb job log ${id}). ${summary}`, 1000);
