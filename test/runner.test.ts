@@ -231,6 +231,53 @@ test('a sha nobody pushed, or only on a pull-request ref, is refused', async () 
   assert.equal(j.summary, 'error: not on a branch of origin');
 });
 
+// #6388 part 2: cb run --pr <N> runs GitHub's merge ref of a pull request; both parents must be on branches of origin
+const addPr = async (pr: number, sha: string | null = null) =>
+  Number((await session`select cb.job_add('demo', 'ok', ${sha}, '{}'::jsonb, null, 'B1@mac', null, null, ${pr}::int) as r`)[0]!.r.id);
+// a pull request as GitHub keeps it: a merge commit of the base tip and the head at refs/pull/<n>/merge
+const mergeRef = (pr: number, headBranch: string | null) => {
+  const base = git('rev-parse', 'main');
+  git('checkout', '-q', '-b', `pr${pr}-head`, 'main');
+  const head = commit(`pr ${pr} head`, { [`pr${pr}.txt`]: 'x\n' });
+  if (headBranch) git('push', '-q', 'origin', `HEAD:refs/heads/${headBranch}`); // a PR of this repo; a fork's head is on no branch here
+  git('push', '-q', 'origin', `HEAD:refs/pull/${pr}/head`);
+  git('checkout', '-q', '-b', `pr${pr}-merge`, 'main');
+  git('merge', '-q', '--no-ff', '-m', `merge ${pr}`, `pr${pr}-head`);
+  const merge = git('rev-parse', 'HEAD');
+  git('push', '-q', '-f', 'origin', `HEAD:refs/pull/${pr}/merge`);
+  git('checkout', '-q', 'main');
+  return { base, head, merge };
+};
+test('a PR job runs the merge ref and its result names the merge, the base and the head (#6388)', async () => {
+  const m = mergeRef(7, 'pr7');
+  const j = await ended(await addPr(7));
+  assert.equal(j.state, 'passed', j.summary);
+  assert.ok(j.summary.startsWith(`PR #7 merge ${m.merge.slice(0, 12)} = base ${m.base.slice(0, 12)} + head ${m.head.slice(0, 12)}. `), j.summary);
+  // a moved PR (its merge ref changed since): the next job records the merge it ran, not the old one
+  git('checkout', '-q', '-b', 'pr7-head2', 'pr7-head');
+  const head2 = commit('pr 7 moved', { 'pr7b.txt': 'y\n' });
+  git('push', '-q', 'origin', 'HEAD:refs/heads/pr7');
+  git('checkout', '-q', '-B', 'pr7-merge2', 'main');
+  git('merge', '-q', '--no-ff', '-m', 'merge 7 again', 'pr7-head2');
+  const merge2 = git('rev-parse', 'HEAD');
+  git('push', '-q', '-f', 'origin', 'HEAD:refs/pull/7/merge');
+  git('checkout', '-q', 'main');
+  const k = await ended(await addPr(7));
+  assert.equal(k.state, 'passed', k.summary);
+  assert.ok(k.summary.startsWith(`PR #7 merge ${merge2.slice(0, 12)} = base ${m.base.slice(0, 12)} + head ${head2.slice(0, 12)}. `), k.summary);
+  assert.notEqual(merge2, m.merge);
+});
+
+test('a PR whose head is on no branch of origin (a fork) is refused, and one with no merge ref says so (#6388)', async () => {
+  mergeRef(8, null);
+  const f = await ended(await addPr(8));
+  assert.equal(f.state, 'error');
+  assert.match(f.summary, /^error: PR #8 is not from a branch of this repo/);
+  const n = await ended(await addPr(9));
+  assert.equal(n.state, 'error');
+  assert.match(n.summary, /^error: PR #9 has no merge ref on origin/);
+});
+
 test('a job over its timeout is killed', async () => {
   const id = await add('slow');
   const pid = await pidOf(id);

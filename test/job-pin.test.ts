@@ -84,3 +84,36 @@ test('cb run --runner pins the job and says so; cb jobs shows the pin; help name
   assert.equal((await sql`select count(*)::int n from cb.jobs`)[0].n, 1);
   assert.match(JSON.stringify(help('run')), /--runner <machine>/);
 });
+
+// #6388 part 2 (the board's and the CLI's side; the runner's fetch and trust gate are in test/runner.test.ts)
+test('a PR job needs no sha, shows as the PR, and a retry keeps its number', async () => {
+  const { sql, mac, session } = await setup();
+  const r = (await session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, 12) as r`)[0].r;
+  assert.equal(r.pr, 12);
+  const row = (await sql`select sha, pr from cb.jobs where id = ${r.id}`)[0];
+  assert.equal(row.pr, 12);
+  assert.match(row.sha, /^0{40}$/);
+  await assert.rejects(session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, 0)`, refusal(/pr must be a pull request number/));
+  await assert.rejects(session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac')`, refusal(/sha must be 7 to 40 hex characters/));
+  await mac`select cb.job_claim('mac', true)`;
+  await sql`update cb.jobs set state = 'failed', finished_at = now() where id = ${r.id}`;
+  const [{ n }] = await sql`select cb.job_retry(${r.id}::bigint, 'ahmed') as n`;
+  assert.equal(n.pr, 12);
+});
+
+test('cb run --pr and --ref queue a PR job; a bad ref or no commit at all is refused in words', async () => {
+  const { sql } = await setup();
+  const env = { HERDR_PANE_ID: 'p2', CB_MACHINE: 'mac', CB_ACTOR: '' };
+  const a = runCb(['run', 'test', '--pr', '12'], env);
+  assert.equal(a.code, 0, a.err);
+  assert.match(a.out, /^job #\d+ queued \(\d+ ahead\)/);
+  const b = runCb(['run', 'test', '--ref', 'refs/pull/13/merge'], env);
+  assert.equal(b.code, 0, b.err);
+  assert.deepEqual((await sql`select pr from cb.jobs order by id`).map((x: any) => x.pr), [12, 13]);
+  assert.match(runCb(['jobs', 'demo'], env).out, /queued demo test at PR #12 by B1@mac/);
+  assert.match(runCb(['run', 'test', '--ref', 'refs/heads/main'], env).err, /--ref takes a pull request merge ref, refs\/pull\/<number>\/merge/);
+  assert.match(runCb(['run', 'test', '--pr', '12', '--ref', 'refs/pull/13/merge'], env).err, /name different pull requests/);
+  assert.match(runCb(['run', 'test', '--pr', 'abc'], env).err, /--pr needs a pull request number/);
+  assert.match(runCb(['run', 'test'], env).err, /give the commit: --sha <sha>.*or a pull request: --pr <number>/);
+  assert.match(JSON.stringify(help('run')), /--pr <number>/);
+});
