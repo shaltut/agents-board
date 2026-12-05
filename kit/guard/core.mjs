@@ -4752,6 +4752,7 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   // kind: as runnerArg answers. 'code' and 'shell' are strings a shell runs for certain; true is one it may run (a word
   // after ssh or xargs may be data, as in xargs grep "env -i")
   const followWith = (text, kind = 'code') => {
+    text = bashTicks(text); // #6622: what a bash -c or eval string runs holds its backtick pairs in double quotes as $( ) too
     // #4844: the seat-variable walk of env reads the words as typed, where a command string is one word
     if (kind === 'code' && envCleared(stripMessages(text, true))) return SEAT_VARS_CHANGE;
     const key = `${flat}\0${kind === 'shell'}\0${vars.get('VPS')}\0${text}`; // the reading and the deploy host change the verdict
@@ -4803,7 +4804,8 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
         continue;
       }
       if (ends(i)) open = 0;
-      const runs = /["'\\]/.test(w[i]) && /[\s;&|]/.test(u[i]) && runsQuote(i);
+      // #6622: a $( ) in the word counts too, with no space in it: "$(batch)" runs batch
+      const runs = /["'\\]/.test(w[i]) && (/[\s;&|]/.test(u[i]) || u[i].includes('$(')) && runsQuote(i);
       if (runs) {
         const why = follow(u[i].slice(gluedLength(w[i], u[i])), runs);
         if (why) return why;
@@ -4861,6 +4863,46 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
     if (OS_EXEC_E.test(raw) && !/os\.environ/.test(raw)) return FRESH_ENV('os.exec*e or os.spawn*e with an environment of its own');
   }
   return null;
+}
+// #6622: in bash a backtick substitution inside double quotes runs, like $( ). The fresh-environment rules follow a double-quoted word that
+// holds $( ) but not one that holds a backtick pair, so echo "x `at now`" started the scheduler unseen. This writes each such pair
+// as $( ) before they read the command (the body's escaped backtick, backslash, $ and " unescaped, as bash does); single quotes stay literal, and a pair that is
+// not closed is left alone (bash does not run it). PowerShell, where the backtick is the escape character, is read as before: only where
+// the hook says so (any other shell, or none, is bash here: refusing a PowerShell escape costs less than starting the scheduler). One pass.
+function bashTicks(text, shell) {
+  if (shell === 'powershell' || !text.includes('\x60')) return text;
+  let out = '', from = 0;
+  const modes = []; // 'q': inside double quotes; a number: the open ( ) of a $( ) still to close; nothing: plain code
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i], top = modes[modes.length - 1];
+    if (c === '\\') i++;
+    else if (top === 'q') {
+      if (c === '"') modes.pop();
+      else if (c === '$' && text[i + 1] === '(') { modes.push(1); i++; }
+      else if (c === '\x60') {
+        // the closing backtick: the next one with no backslash in front of it (an even run of them before it)
+        let end = i + 1;
+        for (; end < text.length; end++) {
+          if (text[end] === '\\') end++;
+          else if (text[end] === '\x60') break;
+        }
+        if (end >= text.length) break; // no closing one: none later either (it would have closed this)
+        out += text.slice(from, i) + '$(' + text.slice(i + 1, end).replace(/\\([\x60\\$"])/g, '$1') + ')';
+        from = end + 1;
+        i = end;
+      }
+    } else if (c === "'") {
+      const end = text.indexOf("'", i + 1);
+      if (end < 0) break;
+      i = end;
+    } else if (c === '"') modes.push('q');
+    else if (c === '$' && text[i + 1] === '(') { modes.push(1); i++; }
+    else if (typeof top === 'number') {
+      if (c === '(') modes[modes.length - 1] = top + 1;
+      else if (c === ')') { if (top === 1) modes.pop(); else modes[modes.length - 1] = top - 1; }
+    }
+  }
+  return from ? out + text.slice(from) : text;
 }
 const freshEnv = (raw, hosts, role = null, deployHost) => {
   const joined = joinLines(raw);
@@ -6981,7 +7023,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
-  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(spared, hostList, role, deployHost);
+  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(bashTicks(spared, shell), hostList, role, deployHost);
   if (seatVars) return seatVars;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
