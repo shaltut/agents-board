@@ -305,11 +305,16 @@ const clip = (s: unknown, n = 100) => {
   return c.length > n ? `${c.slice(0, n - 1).join('').trimEnd()}…` : c.join('');
 };
 
+/** #6650: "review 27/35" (cb.wip), or "review 27" with no limit; over it, what that holds. */
+const wipLine = (w: any) => `review ${w.review}${w.limit === null || w.limit === undefined ? ''
+  : `/${w.limit}${w.over ? ': over the WIP limit, P2/P3 cards wait; P0/P1 still come' : ''}`}`;
+
 function printBrief(b: any) {
   const sec = (name: string, rows: any[], fmt: (r: any) => string) => {
     console.log(`${name} (${rows.length})`);
     for (const r of rows) console.log('  ' + fmt(r));
   };
+  if (b.wip) console.log(wipLine(b.wip)); // #6650: the review count against the WIP limit, first
   if (b.disabled) console.log(`PROJECT DISABLED: ${b.disabled}.`); // #4559: first, before its cards and questions
   sec('GOALS (their cards come right after P0)', b.goals ?? [], goalText);
   sec('IN PROGRESS', b.in_progress, withStage);
@@ -937,6 +942,9 @@ ${body}`, json: pg };
         if (why?.wait) return { out: why.wait, json: null };
         // #4744: a reviewer in a project without stages: the lead hands out its reviews, so say that, not "nothing"
         if (why?.review) return { out: why.review, json: null };
+        // #6650: Next has work, but the WIP limit holds it: say so, with the count, the limit and the cards
+        if (why?.wip) return { out: `nothing to claim: review ${why.wip.review}/${why.wip.limit} is over the WIP limit, so P2/P3 cards wait (#${why.wip.held.join(', #')}); P0/P1 still come. Help clear review${why.skipped ? ` (also skipped ${why.skipped})` : ''}`,
+          json: { claimed: null, wip: why.wip, ...(why.skipped ? { skipped: why.skipped } : {}) } };
         // #4593: name the cards kept for another agent, so a seat sees why the queue looks empty to it
         return { out: why?.skipped ? `nothing to claim (skipped ${why.skipped})` : 'nothing to claim', json: why?.skipped ? { claimed: null, skipped: why.skipped } : null }; // review 100 F3: --json says it too
       }
@@ -944,7 +952,21 @@ ${body}`, json: pg };
       const staged = t.stage ? (await call('resume', { actor }) as any).cards.find((c: any) => c.id === t.id) : null; // stage null here = pipeline off: cb done
       // a part claim (#3703) leaves the card in Next: show the part taken and its status instead
       const shown = staged?.part ? { ...t, status: `part ${staged.part.repo}: ${staged.status}` } : t;
-      return { out: `${line(shown)}${t.body ? '\n\n' + t.body : ''}${staged ? '\n\n' + cardBlock(staged, false) : ''}`, json: staged ? { ...t, ...staged } : t };
+      const w: any = await call('wip', { project }).catch(() => null); // #6650: the review count under the card line
+      return { out: `${line(shown)}${w ? '\n' + wipLine(w) : ''}${t.body ? '\n\n' + t.body : ''}${staged ? '\n\n' + cardBlock(staged, false) : ''}`, json: staged ? { ...t, ...staged } : t };
+    }
+    case 'wip': { // #6650: a project's review count against its WIP limit; the lead (or Ahmed) sets the limit
+      const usage = 'usage: cb wip [<project>] [<n>|off]   e.g. cb wip iris 35 (off: no limit)';
+      const project = args[0] ?? sessionProject;
+      if (!project) throw new Error(`no project: say which (cb wip iris) or bind this session once (cb iam <name> <project>). ${usage}`);
+      if (args.length > 2) throw new Error(usage);
+      if (args[1] !== undefined) {
+        const v = args[1].trim().toLowerCase();
+        if (v !== 'off' && !/^\d{1,6}$/.test(v)) throw new Error(usage);
+        await call('project_wip_set', { project, wip_limit: v === 'off' ? null : Number(v), actor });
+      }
+      const w: any = await call('wip', { project });
+      return { out: `${w.project}: ${wipLine(w)}${w.limit === null ? `, no WIP limit (the lead sets one: cb wip ${w.project} <n>)` : ''}`, json: w };
     }
     case 'resume': {
       const r: any = await call('resume', { actor });
