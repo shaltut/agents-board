@@ -579,6 +579,54 @@ for (const [who, role, bound, leads] of [['QO@m', 'lead', 'p', true], ['QO@m', '
   });
 }
 
+// #6360: a note by a reviewer, qa or investigator seat (roles that never hold build cards) is not another worker holding
+// the card: tick must not suggest handing the builder's card to it. A second builder's note still shows, also after a
+// reviewer's later note (the reviewer's note does not hide it).
+for (const role of ['reviewer', 'qa', 'investigator']) {
+  test(`#6360: a ${role} seat's note on a builder's card is not misheld; a second builder's still is`, async () => {
+    const sql = await db();
+    await sql`select cb.ensure_project('p')`;
+    await sql`select cb.iam('m', 'p2', 'R1@m', 'p', ${role})`;
+    await sql`select cb.iam('m', 'p3', 'B2@m', 'p', 'builder')`;
+    await sql`select cb.task_add(project => 'p', title => 'job', status => 'in_progress', assignee => 'B1@m', actor => 'B1@m')`;
+    const misheld = async () => (await sql`select cb.tick('p') as t`)[0].t.misheld.map((x: any) => ({ id: x.id, by: x.by }));
+    await sql`select cb.log('p', 'APPROVED at abc1234', '1', '{}', 'R1@m')`;
+    assert.deepEqual(await misheld(), [], 'the reviewer note alone');
+    await sql`select cb.log('p', 'working on it', '1', '{}', 'B2@m')`;
+    assert.deepEqual(await misheld(), [{ id: 1, by: 'B2@m' }], 'a second builder');
+    await sql`select cb.log('p', 'APPROVED at def5678', '1', '{}', 'R1@m')`;
+    assert.deepEqual(await misheld(), [{ id: 1, by: 'B2@m' }], 'a later reviewer note does not hide the builder');
+  });
+}
+
+// #6360 round 2: reviewer, qa and investigator seats do hold in-progress cards (#4972: they claim cards assigned to them), so
+// their own events are the holder's: a builder's earlier note must not read as "the worker" once the holder wrote last
+for (const role of ['reviewer', 'qa', 'investigator']) {
+  test(`#6360: a ${role} seat holding the card is never misheld by its own events (probes A, B, E)`, async () => {
+    const sql = await db();
+    await sql`select cb.ensure_project('p')`;
+    await sql`select cb.iam('m', 'p2', 'I1@m', 'p', ${role})`;
+    await sql`select cb.iam('m', 'p3', 'B2@m', 'p', 'builder')`;
+    const misheld = async () => (await sql`select cb.tick('p') as t`)[0].t.misheld.map((x: any) => ({ id: x.id, by: x.by }));
+    // E: the card waits in Next for the holder; a builder writes on it; the holder claims it (a 'moved' event) and writes
+    await sql`select cb.task_add(project => 'p', title => 'held', status => 'next', assignee => 'I1@m', actor => 'orch@m')`;
+    await sql`select cb.log('p', 'context for you', '1', '{}', 'B2@m')`;
+    await sql`select cb.task_claim('p', 'I1@m')`;
+    assert.deepEqual(await misheld(), [], 'E: the claim by the holder is the last event');
+    await sql`select cb.log('p', 'looking at it', '1', '{}', 'I1@m')`;
+    assert.deepEqual(await misheld(), [], 'E: a note by the holder');
+    // A: a builder's note, then the holder writes last
+    await sql`select cb.task_add(project => 'p', title => 'held 2', status => 'in_progress', assignee => 'I1@m', actor => 'I1@m')`;
+    await sql`select cb.log('p', 'builder note', '2', '{}', 'B2@m')`;
+    await sql`select cb.log('p', 'holder note', '2', '{}', 'I1@m')`;
+    assert.deepEqual(await misheld(), [], 'A: the holder wrote last');
+    // B: a builder moves the holder's card into In Progress: that builder is the one working it, still shown
+    await sql`select cb.task_add(project => 'p', title => 'held 3', status => 'next', assignee => 'I1@m', actor => 'orch@m')`;
+    await sql`select cb.task_move('3', 'in_progress', 'taking over', 'B2@m')`;
+    assert.deepEqual(await misheld(), [{ id: 3, by: 'B2@m' }], 'B: a builder moving it in still shows');
+  });
+}
+
 test('#5149: a later assignee change ends the previous worker\'s claim, whoever records the handoff', async () => {
   const sql = await db();
   for (const [i, actor] of ['W3@m', 'W5@m', 'orch@test'].entries()) {
