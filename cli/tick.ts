@@ -129,12 +129,12 @@ export async function tick(project: string, actor: string) {
   const link = (t: any) => `--link ${q(`pr=${t.pr}`)}`;
   const R = (t: any) => `-R ${q(t.ref.repo)}`;
 
-  // #6643: verdict rows (cb verdict). A PR with a GO row is decided by its rows, never by review cards' notes.
+  // #6643: verdict rows (cb verdict). A PR with a GO or NO-GO row is decided by its rows, never by review cards' notes.
   const vKey = (repo: string, n: any) => `${String(repo).toLowerCase()}#${n}`;
   const verdicts = new Map<string, any[]>();
   for (const v of b.verdicts ?? []) (verdicts.get(vKey(v.repo, v.pr)) ?? verdicts.set(vKey(v.repo, v.pr), []).get(vKey(v.repo, v.pr))!).push(v);
-  const goPrs = [...verdicts].filter(([, vs]) => vs.some((v) => v.kind === 'GO'));
-  const byRows = new Set(goPrs.map(([k]) => k));
+  const rowPrs = [...verdicts].filter(([, vs]) => vs.some((v) => v.kind === 'GO' || v.kind === 'NO-GO'));
+  const byRows = new Set(rowPrs.map(([k]) => k));
   const rowsDecide = (t: any) => !!t.ref && byRows.has(vKey(t.ref.repo, t.ref.n));
 
   // Ready to merge (board side): per PR, the latest finished review decides; skipped while another review of it is open.
@@ -147,9 +147,9 @@ export async function tick(project: string, actor: string) {
   });
 
   // GitHub: one lookup for every PR the board mentions; a PR about to be merged is re-checked if over a minute old
-  const rowRefs = goPrs.map(([, vs]) => ({ repo: String(vs[0].repo), n: String(vs[0].pr) }));
+  const rowRefs = rowPrs.map(([, vs]) => ({ repo: String(vs[0].repo), n: String(vs[0].pr) }));
   const refs = [...prs.filter((t: any) => t.ref).map((t: any) => t.ref), ...rowRefs];
-  const soon = new Set([...ready.map(prKey), ...goPrs.map(([k]) => k)]);
+  const soon = new Set([...ready.map(prKey), ...rowPrs.map(([k]) => k)]);
   const gh = refs.length ? github(refs, (k) => (soon.has(k) ? 60_000 : 5 * 60_000)) : { prs: {} as Record<string, Pr>, skipped: [] };
   const stateOf = (t: any) => (t.ref ? gh.prs[prKey(t)] : undefined);
   // A merge candidate GitHub hasn't computed mergeability for: our query just triggered it, so ask once more shortly.
@@ -183,13 +183,22 @@ export async function tick(project: string, actor: string) {
       add('ready', actor, `#${n} GO@${last.commit} = head (review #${last.id}): ${said}`, merge);
   }
 
-  // #6643: a GO row counts only at the head GitHub reports now; the PASS and WORDS rows at that head are named with it
-  for (const [k, vs] of goPrs) {
+  // #6643: a GO row counts only at the head GitHub reports now, and not while a NO-GO stands at that head; the PASS and
+  // WORDS rows at that head are named with it
+  for (const [k, vs] of rowPrs) {
     const pr = gh.prs[k];
     if (pr?.state !== 'OPEN') continue;
     const repo = String(vs[0].repo), n = String(vs[0].pr), short = (s: string) => s.slice(0, 10);
     const gos = vs.filter((v) => v.kind === 'GO'), go = gos.filter((v) => v.sha === pr.head).pop();
+    const author = prs.filter((t: any) => !t.review && t.ref && vKey(t.ref.repo, t.ref.n) === k && t.assignee).pop()?.assignee;
+    const nogo = vs.filter((v) => v.kind === 'NO-GO' && v.sha === pr.head).pop();
+    if (nogo) {
+      add('stuck', author ?? actor, `#${n} NO-GO@${short(nogo.sha)} = head by ${nogo.actor}`,
+        author ? `cb tell ${q(author)} ${q(`#${n} has a NO-GO at its head (verdict #${nogo.id}): fix it, then ask for a new review`)}` : null);
+      continue;
+    }
     if (!go) {
+      if (!gos.length) continue; // only NO-GOs at older shas: the new head waits for its review
       const last = gos[gos.length - 1];
       add('stuck', actor, `#${n} GO@${short(last.sha)} by ${last.actor}, HEAD MOVED to ${short(pr.head)}`,
         `cb add ${P} ${q(`Delta review #${n} ${short(last.sha)}..${short(pr.head)}`)} -s next -l review --link ${q(`pr=https://github.com/${repo}/pull/${n}`)}`);
@@ -198,7 +207,6 @@ export async function tick(project: string, actor: string) {
     const also = [...new Set(vs.filter((v) => v.kind !== 'GO' && v.sha === pr.head).map((v) => v.kind))].sort();
     const said = `GO@${short(go.sha)} = head (verdict by ${go.actor}${also.length ? `; ${also.join(', ')}` : ''})`;
     const merge = `gh pr merge ${n} -R ${q(repo)} --match-head-commit ${pr.head}`;
-    const author = prs.filter((t: any) => !t.review && t.ref && vKey(t.ref.repo, t.ref.n) === k && t.assignee).pop()?.assignee;
     if (pr.mergeable === 'CONFLICTING')
       add('stuck', author ?? actor, `#${n} ${said}, CONFLICTING`,
         author ? `cb tell ${q(author)} ${q(`#${n} conflicts with its base: rebase it, then ask for a delta review`)}`

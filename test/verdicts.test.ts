@@ -105,7 +105,8 @@ test('PASS is QA\'s; WORDS is the words seat\'s (area words, or named WORDS@); t
   for (const k of ['GO', 'PASS', 'WORDS']) assert.equal((await add(sql, k, 'ahmed')).actor, 'ahmed');
   const all = await list(sql, A);
   assert.deepEqual(all.counted, ['GO', 'PASS', 'WORDS']);
-  await assert.rejects(add(sql, 'NOGO', 'R1@m'), /kind is GO, PASS or WORDS/);
+  await assert.rejects(add(sql, 'MAYBE', 'R1@m'), /kind is GO, NO-GO, PASS or WORDS/);
+  assert.equal((await add(sql, 'nogo', 'R1@m')).kind, 'NO-GO');
 });
 
 test('a verdict names a full sha and a repo; the repo comes from the card\'s PR link; another project\'s seat is refused', async () => {
@@ -124,6 +125,77 @@ test('a verdict names a full sha and a repo; the repo comes from the card\'s PR 
   await sql`select cb.iam('m', 'r9', 'R9@m', 'other', role => 'reviewer')`;
   await assert.rejects(add(sql, 'GO', 'R9@m', { task: card }), /R9@m is a seat of other, not of demo/);
   await assert.rejects(add(sql, 'GO', 'nobody@m', { task: card }), /GO is a reviewer seat's/);
+});
+
+const withdraw = (sql: any, id: number, actor: string) =>
+  sql`select cb.verdict_withdraw(id => ${id}, actor => ${actor}) as v`.then((r: any) => r[0].v);
+
+test('a NO-GO at the head cancels every GO at that head; one at an older sha does not; it is a reviewer seat\'s', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  await add(sql, 'GO', 'R1@m', { task: card });
+  await add(sql, 'PASS', 'Q1@m', { task: card });
+  await assert.rejects(add(sql, 'NO-GO', 'Q1@m'), /NO-GO is a reviewer seat's/);
+  const ng = await add(sql, 'no-go', 'R2@m', { task: card });
+  assert.equal(ng.kind, 'NO-GO');
+  const now = await list(sql, A);
+  assert.deepEqual(now.counted, ['PASS'], 'the GO at A no longer counts; NO-GO itself is never a counted kind');
+  assert.deepEqual(now.nogo, [ng.id]);
+  // the builder pushes B: the NO-GO at A is stale, a GO at B counts
+  await add(sql, 'GO', 'R2@m', { task: card, sha: B });
+  const next = await list(sql, B);
+  assert.deepEqual(next.counted, ['GO']);
+  assert.deepEqual(next.nogo, []);
+});
+
+test('cb.verdict_withdraw: by its author or the owner; a withdrawn row is listed and never counted, a withdrawn NO-GO cancels nothing', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  const go = await add(sql, 'GO', 'R1@m', { task: card });
+  const ng = await add(sql, 'NO-GO', 'R2@m', { task: card });
+  await assert.rejects(withdraw(sql, ng.id, 'R1@m'), /only R2@m, who recorded it, or Ahmed can withdraw verdict #\d+/);
+  const w = await withdraw(sql, ng.id, 'R2@m');
+  assert.equal(w.withdrawn_by, 'R2@m');
+  assert.ok(w.withdrawn_at);
+  await assert.rejects(withdraw(sql, ng.id, 'R2@m'), /already withdrawn/);
+  await assert.rejects(withdraw(sql, 99999, 'R2@m'), /no verdict #99999/);
+  let now = await list(sql, A);
+  assert.deepEqual(now.counted, ['GO']);
+  assert.deepEqual(now.rows.map((r: any) => [r.kind, r.state]), [['GO', 'current'], ['NO-GO', 'withdrawn']]);
+  // the owner withdraws anyone's; then nothing counts
+  await withdraw(sql, go.id, 'ahmed');
+  now = await list(sql, A);
+  assert.deepEqual(now.counted, []);
+  assert.equal(now.rows[0].state, 'withdrawn');
+  // withdrawn reads the same with no head
+  assert.equal((await list(sql, null)).rows[0].state, 'withdrawn');
+});
+
+test('cb verdict NO-GO and cb verdict withdraw <id>; cb verdicts shows both; cb tick: a NO-GO at the head is STUCK, never READY', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  const at = fakeGh({ 12: open(A) });
+  assert.equal(runCb(['verdict', 'GO', '12', '--sha', A, '-t', String(card)], { CB_ACTOR: 'R1@m', ...at }).code, 0);
+  const ng = runCb(['verdict', 'NO-GO', '12', '--sha', A, '-t', String(card)], { CB_ACTOR: 'R2@m', ...at });
+  assert.equal(ng.code, 0, ng.err);
+  assert.match(ng.out, /NO-GO recorded for acme\/app#12 at a{40} \(verdict #2\), the head now: every GO at this sha stops counting/);
+  const ls = runCb(['verdicts', '12', '--repo', 'acme/app'], { CB_ACTOR: 'R1@m', ...at });
+  assert.match(ls.out, /NO-GO a{10} R2@m .* current/);
+  assert.match(ls.out, /counted: none \(NO-GO #2 at the head cancels the GO\)/);
+  const t = runCb(['tick', 'demo'], { CB_ACTOR: 'orch@test', ...at });
+  assert.equal(t.code, 0, t.err);
+  assert.doesNotMatch(t.out, /READY TO MERGE/);
+  assert.match(t.out, /#12 NO-GO@aaaaaaaaaa = head by R2@m → cb tell B1@m '#12 has a NO-GO at its head \(verdict #2\): fix it, then ask for a new review'/);
+  const not = runCb(['verdict', 'withdraw', '2'], { CB_ACTOR: 'R1@m', ...at });
+  assert.equal(not.code, 1);
+  assert.match(not.err, /only R2@m, who recorded it, or Ahmed/);
+  const wd = runCb(['verdict', 'withdraw', '#2'], { CB_ACTOR: 'R2@m', ...at });
+  assert.equal(wd.code, 0, wd.err);
+  assert.match(wd.out, /verdict #2 \(NO-GO on acme\/app#12 at aaaaaaaaaa\) withdrawn/);
+  const ls2 = runCb(['verdicts', '12', '--repo', 'acme/app'], { CB_ACTOR: 'R1@m', ...at });
+  assert.match(ls2.out, /NO-GO a{10} R2@m .* withdrawn by R2@m/);
+  assert.match(ls2.out, /counted: GO$/m);
+  assert.match(runCb(['tick', 'demo'], { CB_ACTOR: 'orch@test', ...at }).out, /READY TO MERGE\n\s+#12 GO@aaaaaaaaaa = head/);
 });
 
 test('cb verdict records at the head GitHub reports and refuses another sha; cb verdicts lists and counts', async () => {
