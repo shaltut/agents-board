@@ -820,6 +820,10 @@ begin
   if new.assignee is distinct from old.assignee then
     extra := jsonb_build_object('assignee', jsonb_build_object('from', old.assignee, 'to', new.assignee)) || extra;
   end if;
+  -- #6670: the PR link it had, so a builder of a PR stays one after its card is unlinked (cb._pr_builders)
+  if old.links ->> 'pr' is not null and new.links ->> 'pr' is distinct from old.links ->> 'pr' then
+    extra := jsonb_build_object('pr_link', jsonb_build_object('from', old.links ->> 'pr', 'to', new.links ->> 'pr')) || extra;
+  end if;
   if new.status is distinct from old.status then
     insert into cb.events (actor, project, task_id, kind, summary, data)
     values (a, new.project, new.id, case when new.status = 'done' then 'done' else 'moved' end,
@@ -8773,13 +8777,23 @@ create function cb._is_pr_link(link text, repo text, pr int, proj text, link_pro
     or (substring(link from '^#?([0-9]+)/?$') = pr::text and link_project = proj), false)
 $$;
 
--- Who built a PR: the holder of a card linked to it (not a review card: its holder is the reviewer), the card's crew
--- build and design, and a part's builder (crew build, or its holder at build). The card the verdict names counts too.
+-- #6670: the cards that once linked a PR, found from the history (tasks_history writes pr_link when a link changes)
+create index if not exists events_pr_link on cb.events (task_id) where data ? 'pr_link';
+
+-- Who built a PR: whoever held a card linked to it, now or before (from the history), and the card's crew build and
+-- design; not a review card's holders (they review it). A card counts if it links the PR now, linked it before (#6670),
+-- or is the card the verdict names. Also a part's builder (crew build, or its holder at build).
 create function cb._pr_builders(repo text, pr int, proj text, card bigint) returns text[] language sql stable as $$
-  select coalesce(array_agg(distinct b) filter (where b is not null), '{}') from (
-    select unnest(array[case when not cb._is_review(t.labels, t.title) then t.assignee end, t.crew ->> 'build', t.crew ->> 'design']) b
-      from cb.tasks t
+  with c as (
+    select t.id, t.assignee, t.crew, cb._is_review(t.labels, t.title) as review from cb.tasks t
      where t.id = _pr_builders.card or cb._is_pr_link(t.links ->> 'pr', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
+        or t.id in (select e.task_id from cb.events e join cb.tasks x on x.id = e.task_id
+                     where e.data ? 'pr_link'
+                       and cb._is_pr_link(e.data -> 'pr_link' ->> 'from', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, x.project)))
+  select coalesce(array_agg(distinct b) filter (where b is not null), '{}') from (
+    select unnest(array[case when not c.review then c.assignee end, c.crew ->> 'build', c.crew ->> 'design']) b from c
+    union all
+    select e.data -> 'assignee' ->> 'from' from cb.events e join c on c.id = e.task_id where not c.review and e.data ? 'assignee'
     union all
     -- qualified: a part's own repo and pr columns would win over the arguments of the same names
     select unnest(array[p.crew ->> 'build', case when p.stage = 'build' then p.assignee end])
@@ -8788,8 +8802,8 @@ create function cb._pr_builders(repo text, pr int, proj text, card bigint) retur
 $$;
 
 -- Record a verdict. The owner (his dashboard) records any kind; every other actor is a seat of the verdict's project
--- (the card's, else the seat's own) and: GO a reviewer seat that did not build the PR, NO-GO a reviewer seat, PASS a qa
--- seat, WORDS the
+-- (the card's, else the seat's own) and: GO a reviewer seat that did not build the PR and names its card (-t), NO-GO a
+-- reviewer seat, PASS a qa seat, WORDS the
 -- project's words seat (area words, or named WORDS@<machine>: there is no words role). repo null: the card's PR link.
 create function cb.verdict_add(kind text, repo text, pr int, sha text, task_id bigint default null, actor text default null)
 returns jsonb language plpgsql as $$
@@ -8811,6 +8825,14 @@ begin
   if r = '' then r := coalesce(lower(substring(t.links ->> 'pr' from 'github\.com/([^/]+/[^/]+)/pull/[0-9]+')), ''); end if;
   if r = '' then raise exception 'which repo is PR #% in? give --repo <owner/name>, or -t <card> whose PR link names it', pr; end if;
   if r !~ '^[a-z0-9_.-]+/[a-z0-9_.-]+$' then raise exception 'repo is owner/name (acme/app), not "%"', repo; end if;
+  -- #6670: the card named links this PR, or no PR at all (a review card not linked yet)
+  if t.id is not null
+     and (nullif(t.links ->> 'pr', '') is not null or exists (select 1 from cb.task_parts p where p.task_id = t.id and nullif(p.pr, '') is not null))
+     and not (cb._is_pr_link(t.links ->> 'pr', r, pr, t.project, t.project)
+              or exists (select 1 from cb.task_parts p where p.task_id = t.id and cb._is_pr_link(p.pr, r, pr, t.project, t.project))) then
+    raise exception 'card #% links %, not %#%: name the card of that PR (or its review card) with -t',
+      t.id, coalesce(nullif(t.links ->> 'pr', ''), (select string_agg(p.pr, ', ') from cb.task_parts p where p.task_id = t.id and nullif(p.pr, '') is not null)), r, pr;
+  end if;
   seat := cb.session_project_of(a);
   proj := coalesce(t.project, seat);
   if not cb._is_owner(a) then
@@ -8821,6 +8843,10 @@ begin
       raise exception 'PASS is a qa seat''s; % is %', a, coalesce('a ' || rl || ' seat', 'no seat with a role');
     elsif k = 'WORDS' and not (coalesce(cb._area(a), '') = 'words' or lower(split_part(a, '@', 1)) = 'words') then
       raise exception 'WORDS is the words seat''s (bound with --area words, or named WORDS@<machine>); % is not it', a;
+    end if;
+    -- #6670: a GO counts toward a merge, so it is tied to a card: its project is the card's, and the card's holders are known
+    if k = 'GO' and t.id is null then
+      raise exception 'a GO names its card: -t <card> (the PR''s card or its review card)';
     end if;
     if proj is not null and seat is distinct from proj then
       raise exception '% is a seat of %, not of %: a verdict comes from a seat of the card''s project', a, coalesce(seat, 'no project'), proj;
