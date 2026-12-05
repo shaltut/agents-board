@@ -488,7 +488,9 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     if (stop.aborted) return null;
     if (rv.code !== 0) return err('error: push it first');
     full = rv.out.trim();
-    const br = await git(['branch', '-r', '--contains', full], true);
+    // refs/remotes/origin/ alone (#6388): the fetch prunes only origin, so a ref an earlier job's code planted under another remote's
+    // name in this clone must not count as a branch of origin
+    const br = await git(['for-each-ref', '--count=1', '--contains', full, '--format=%(refname)', 'refs/remotes/origin/'], true);
     if (stop.aborted) return null;
     if (br.code !== 0 || !br.out.trim()) return err('error: not on a branch of origin');
   } else {
@@ -505,7 +507,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       return err(`error: the merge ref of PR #${pr} is not a merge of two commits: it is not run`);
     }
     for (const x of parents) {
-      const on = await git(['branch', '-r', '--contains', x], true);
+      const on = await git(['for-each-ref', '--count=1', '--contains', x, '--format=%(refname)', 'refs/remotes/origin/'], true);
       if (stop.aborted) return null;
       if (on.code !== 0 || !on.out.trim()) return err(`error: PR #${pr} is not from a branch of this repo (its head or base is on no branch of origin: a fork, or a deleted branch): its merge ref is not run`);
     }

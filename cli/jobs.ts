@@ -80,6 +80,7 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (o.pr !== undefined && fromRef !== undefined && o.pr.replace(/^#/, '') !== fromRef) throw new Error(`--pr ${o.pr} and --ref ${o.ref} name different pull requests`);
   const prText = o.pr?.replace(/^#/, '') ?? fromRef;
   if (prText !== undefined && !/^[1-9]\d{0,8}$/.test(prText)) throw new Error('--pr needs a pull request number, e.g. cb run test --pr 12');
+  if (o.sha && prText !== undefined) throw new Error('a PR job runs the merge GitHub made, not a commit: leave --sha out (cb run <recipe> --pr <number>)');
   if (!o.sha && prText === undefined) throw new Error('give the commit: --sha <sha> (git rev-parse HEAD; push it first), or a pull request: --pr <number>');
   const card = o.card?.replace(/^#/, ''); // #4724: cb prints ids as #42
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number');

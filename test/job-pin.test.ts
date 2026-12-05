@@ -12,15 +12,17 @@ const conn = (app: string) => { const c = postgres(TEST_URL, { onnotice: () => {
 const refusal = (re: RegExp) => (e: any) => { assert.match(String(e.message), re); return true; };
 
 // two runners offering demo's test; the Mac one also offers a recipe the PC one does not
-async function setup() {
+// prRunners: the runners that say in their hello that they run PR jobs (#6388 part 2); the others are old-style
+async function setup(prRunners: string[] = ['pc', 'mac']) {
   const sql = await freshDb(); clients.push(sql);
   await sql`select cb.ensure_project('demo')`;
   await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
   const pc = conn('cb-runner/pc'), mac = conn('cb-runner/mac');
   const test = { project: 'demo', recipe: 'test', params: {}, db: false };
-  await pc`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${pc.json([test] as any)})`;
-  await mac`select cb.runner_hello('mac', 'http://127.0.0.1:1', ${mac.json([test, { project: 'demo', recipe: 'itest', params: {}, db: true }] as any)})`;
+  const caps = (c: any, name: string) => (prRunners.includes(name) ? c.json(['pr']) : null);
+  await pc`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${pc.json([test] as any)}, caps => ${caps(pc, 'pc')})`;
+  await mac`select cb.runner_hello('mac', 'http://127.0.0.1:1', ${mac.json([test, { project: 'demo', recipe: 'itest', params: {}, db: true }] as any)}, caps => ${caps(mac, 'mac')})`;
   const session = conn('claude-session');
   const add = (pin: string | null, recipe = 'test') =>
     session`select cb.job_add('demo', ${recipe}, 'abcdef1', '{}'::jsonb, null, 'B1@mac', null, ${pin}) as r`.then((r: any) => r[0].r);
@@ -172,4 +174,42 @@ test('the ahead count of a pinned job leaves out jobs pinned to another runner',
   assert.equal(m.ahead, 0, 'two jobs pinned to pc are not ahead of a job pinned to mac');
   const u = await add(null);
   assert.equal(u.ahead, 3, 'an unpinned job counts every job before it');
+});
+
+// round 2 (PR 428 review): the schema is ahead of the runners for a while, and an old runner reads the sha and ignores the PR
+test('a PR job refuses a sha, in the board and in the CLI, saying it runs the merge GitHub made', async () => {
+  const { session } = await setup();
+  await assert.rejects(session`select cb.job_add('demo', 'test', 'abcdef1', '{}'::jsonb, null, 'B1@mac', null, null, 12)`,
+    refusal(/a PR job runs the merge GitHub made, not a commit: leave --sha out/));
+  const env = { HERDR_PANE_ID: 'p2', CB_MACHINE: 'mac', CB_ACTOR: '' };
+  for (const args of [['--pr', '12'], ['--ref', 'refs/pull/12/merge']]) {
+    const r = runCb(['run', 'test', '--sha', 'abcdef1', ...args], env);
+    assert.notEqual(r.code, 0);
+    assert.match(r.err, /a PR job runs the merge GitHub made, not a commit: leave --sha out/);
+  }
+});
+
+test('an old-style runner (no capability in its hello) never claims a PR job, and still claims an ordinary one', async () => {
+  const { sql, pc, mac, add, session } = await setup(['pc']);
+  const pr = (await session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, 12) as r`)[0].r;
+  assert.equal((await mac`select cb.job_claim('mac', true) as c`)[0].c, null, 'mac is old: the PR job is not its');
+  const o = await add(null);
+  assert.equal((await mac`select cb.job_claim('mac', true) as c`)[0].c?.id, o.id, 'an ordinary job is still its');
+  assert.equal((await pc`select cb.job_claim('pc', true) as c`)[0].c?.id, pr.id, 'the capable runner takes the PR job');
+  assert.equal((await sql`select count(*)::int n from cb.jobs where state = 'running'`)[0].n, 2);
+});
+
+test('a PR job with no live runner that runs PR jobs is refused at queue time; a pinned one needs that runner capable', async () => {
+  const none = await setup([]);
+  await assert.rejects(none.session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, 12)`,
+    refusal(/no live runner of demo runs PR jobs yet .*queue it with --sha/));
+  assert.equal((await none.sql`select count(*)::int n from cb.jobs`)[0].n, 0);
+  const some = await setup(['pc']);
+  await assert.rejects(some.session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, 'mac', 12)`,
+    refusal(/mac does not run PR jobs yet/));
+  const ok = (await some.session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, 'pc', 12) as r`)[0].r;
+  assert.equal(ok.pin, 'pc');
+  // a capable runner that stopped beating does not count
+  await some.sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'pc'`;
+  await assert.rejects(some.session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, 13)`, refusal(/no runner is live|runs PR jobs yet/));
 });

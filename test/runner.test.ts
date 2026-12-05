@@ -278,6 +278,40 @@ test('a PR whose head is on no branch of origin (a fork) is refused, and one wit
   assert.match(n.summary, /^error: PR #9 has no merge ref on origin/);
 });
 
+// round 2 (PR 428 review): "on a branch of origin" is refs/remotes/origin/ alone; a ref an earlier job's code planted under another
+// remote's name in the slot clone (git fetch --prune cleans origin only) must not count, on the sha path or the PR path
+const plant = (sha: string) => {
+  let n = 0;
+  for (const s of [1, 2, 3]) {
+    const dir = join(TMP, 'r', `demo-${s}`);
+    try { execFileSync('git', ['-C', dir, 'cat-file', '-e', `${sha}^{commit}`], { env: gitEnv, stdio: 'ignore' }); } catch { continue; }
+    execFileSync('git', ['-C', dir, 'update-ref', 'refs/remotes/x/y', sha], { env: gitEnv });
+    n++;
+  }
+  return n;
+};
+test('a ref planted under another remote name does not put a commit on a branch of origin (#6388)', async () => {
+  git('checkout', '-q', '-b', 'plant', 'main');
+  const P = commit('planted', { 'plant.txt': 'x\n' });
+  git('push', '-q', 'origin', 'plant');
+  git('checkout', '-q', 'main');
+  assert.equal((await ended(await add('ok', P))).state, 'passed'); // the slot clone now holds the commit
+  git('push', '-q', 'origin', '--delete', 'plant');
+  assert.ok(plant(P) > 0, 'the commit is in a slot clone to plant a ref at');
+  const j = await ended(await add('ok', P));
+  assert.equal(j.state, 'error');
+  assert.equal(j.summary, 'error: not on a branch of origin');
+});
+
+test('a ref planted under another remote name does not make a PR head one of this repo (#6388)', async () => {
+  const m = mergeRef(10, null);
+  assert.match((await ended(await addPr(10))).summary, /^error: PR #10 is not from a branch of this repo/);
+  assert.ok(plant(m.head) > 0, 'the PR head is in a slot clone to plant a ref at');
+  const j = await ended(await addPr(10));
+  assert.equal(j.state, 'error');
+  assert.match(j.summary, /^error: PR #10 is not from a branch of this repo/);
+});
+
 test('a job over its timeout is killed', async () => {
   const id = await add('slow');
   const pid = await pidOf(id);
