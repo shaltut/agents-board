@@ -23,7 +23,7 @@ import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
 import { HERDR_NAMED, herdrNameForPane, nameForUnnamed, namelessDead, readRunningModel, unnamedAgentInPane, watchdogStep, type Watch } from './relay-seat.ts';
-import { locateSeat, paneNow, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
+import { launcherPane, locateSeat, paneNow, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
 import { herdrName, realRun } from './squad-up.ts';
 import { asAgentSource, clearRefusal, refusalWords, tellRefusal, type AgentSource } from './relay-refusal.ts';
 import { watchCrashes } from './relay-crash.ts';
@@ -50,8 +50,17 @@ const flag = (name: string) => { const i = process.argv.indexOf(name); return i 
 const SOCKET = process.env.CLAUDE_CODE_MESSAGING_SOCKET || '';
 const TOKEN = process.env.CLAUDE_CODE_MESSAGING_TOKEN || '';
 // --pane/--agent from a launcher or a restart; a Stage A relay restarting into this code passes --child alone
-const PANE = flag('--pane') || process.env.HERDR_PANE_ID || '';
-if (!PANE) process.exit(0); // not a herdr pane: no seat to push to
+const ENV_PANE = flag('--pane') || process.env.HERDR_PANE_ID || '';
+if (!ENV_PANE) process.exit(0); // not a herdr pane: no seat to push to
+// #6651: the installed SessionStart hook runs this file with no --pane, and HERDR_PANE_ID may be another agent's pane (a shell
+// that inherited it): the pane this agent's process runs in (launcherPane), or nothing served when the env pane is plainly
+// another's. A launcher (cb relay, a prestart) and every relaunch pass --pane: already decided.
+const PANE = flag('--pane') || process.argv.includes('--child') ? ENV_PANE : (() => {
+  const kind = flag('--agent') || process.env.CB_AGENT || 'claude';
+  let self = null;
+  try { self = getAdapter(kind).selfInPane?.(process.env) ?? null; } catch {} // an unknown agent: refused below, by name
+  return launcherPane({ pane: ENV_PANE, kind, self, run: realRun }) ?? process.exit(0);
+})();
 
 const M = machine();
 const key = seatKey(M, PANE);

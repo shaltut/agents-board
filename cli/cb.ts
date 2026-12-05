@@ -17,11 +17,11 @@ import { sql as direct, databaseUrl, machine, dotenv } from '../server/db.ts';
 import { openBridge, seatKey } from './bridge.ts';
 import { keyCmd } from './key.ts';
 import { withConnectRetry, neverSent, ranWords, checkFirst, onlyReads } from './connect-retry.ts';
-import { getAdapter, isAgentKind } from './agents/index.ts';
+import { ADAPTERS, getAdapter, isAgentKind } from './agents/index.ts';
 import { refusalWords } from './relay-refusal.ts';
 import { readClaudeEndpoint, socketExists } from './agents/claude.ts';
 import { realRun, squadUp } from './squad-up.ts';
-import { currentPane, recordMove, seatPane } from './pane-follow.ts';
+import { currentPane, recordMove, rememberedPane, rememberPane, seatPane, type Self } from './pane-follow.ts';
 import { squadTrust } from './squad-trust.ts';
 import { modelDrift, quotaWords, squadShow } from './squad-show.ts';
 import { makeLister, modelsShow, reportModels } from './models.ts';
@@ -94,8 +94,12 @@ try {
 const o: any = Object.fromEntries(Object.entries(parsed.values).map(([k, v]) => [k, unmark(v)]));
 const pos: string[] = parsed.positionals.map(unmark);
 
-// #5612: a seat whose herdr pane moved keeps the old id in its env; its relay leaves a pointer to the new one
-const pane = seatPane(machine(), process.env.HERDR_PANE_ID || '');
+// #6651: who this process's agent is (Claude: its pid and session), to check the env's HERDR_PANE_ID against herdr in cb iam and cb relay
+const self: Self | null = Object.values(ADAPTERS).map((a) => a.selfInPane?.(process.env) ?? null).find(Boolean) ?? null;
+// #5612: a seat whose herdr pane moved keeps the old id in its env; its relay leaves a pointer to the new one. #6651: a shell holding
+// another pane's id uses the pane cb iam or cb relay found for this agent process
+const envPane = process.env.HERDR_PANE_ID || '';
+const pane = seatPane(machine(), rememberedPane(self, envPane));
 // --as, then $CB_ACTOR, then the name this pane gave itself with `cb iam`, then <pane>@<machine>: the board's name for
 // this machine (page 3222 3.3). A worker key writes only as a name of its own machine, so the hostname will not do.
 let actor = o.as || process.env.CB_ACTOR || `${pane || 'session'}@${machine()}`;
@@ -150,8 +154,15 @@ let sessionProject: string | null = null;
 /** #5612: the pane cb iam and cb relay bind: this one, or, when herdr no longer has it (herdr pane move), the seat's agent
  *  found again (pane-follow.ts); none found refuses with what to do. The seat's row goes with it. */
 async function herePane(kind: string): Promise<{ pane: string; note: string }> {
-  const here = currentPane({ machine: machine(), pane, kind, cwd: process.cwd(), run: realRun });
+  const mine = isAgentKind(kind) ? ADAPTERS[kind].selfInPane?.(process.env) ?? null : null; // the identity of the agent being bound
+  const here = currentPane({ machine: machine(), pane, kind, cwd: process.cwd(), run: realRun, self: mine });
   if (here.pane === pane) return { pane, note: '' };
+  // #6651: the env pane was another agent's: bind the pane herdr shows this session in. Never move that pane's row or files:
+  // they are the other seat's. Later cb commands in this process map the env pane to it (rememberedPane)
+  if (here.stale) {
+    try { rememberPane(self, envPane, here.pane); } catch {}
+    return { pane: here.pane, note: `this shell's HERDR_PANE_ID (${envPane}) is another agent's pane: this session is in ${here.pane}, which cb uses from now on\n` };
+  }
   const [b] = await call('session_binding', { machine: machine(), pane });
   // another seat bound at the new pane: never take its row over. Any other refusal (an older board without cb.seat_move,
   // this pane bound under another name) leaves the old row, and the bind that follows binds the new pane
