@@ -4778,8 +4778,12 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   const fed = raw.includes('|') || raw.includes('<<<') ? stdinFed(raw, segments) : () => false;
   // kind: as runnerArg answers. 'code' and 'shell' are strings a shell runs for certain; true is one it may run (a word
   // after ssh or xargs may be data, as in xargs grep "env -i")
+  // #6622: what a bash -c or eval string runs holds backtick pairs bash runs too: read as written, then with them as $( )
   const followWith = (text, kind = 'code') => {
-    text = bashTicks(text); // #6622: what a bash -c or eval string runs holds its backtick pairs in double quotes as $( ) too
+    const ticked = bashTicks(text);
+    return followText(text, kind) ?? (ticked === text ? null : followText(ticked, kind));
+  };
+  const followText = (text, kind) => {
     // #4844: the seat-variable walk of env reads the words as typed, where a command string is one word
     if (kind === 'code' && envCleared(stripMessages(text, true))) return SEAT_VARS_CHANGE;
     const key = `${flat}\0${kind === 'shell'}\0${vars.get('VPS')}\0${text}`; // the reading and the deploy host change the verdict
@@ -4892,18 +4896,49 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   return null;
 }
 // #6622: in bash a backtick substitution inside double quotes runs, like $( ). The fresh-environment rules follow a double-quoted word that
-// holds $( ) but not one that holds a backtick pair, so echo "x `at now`" started the scheduler unseen. This writes each such pair
-// as $( ) before they read the command (the body's escaped backtick, backslash, $ and " unescaped, as bash does); single quotes stay
-// literal, and a pair that is not closed is left alone (bash does not run it). Comments and heredoc bodies are stepped over, so an
-// apostrophe in one hides nothing after it and a script's markdown backticks are not taken for the shell's; a quoted heredoc that a
-// shell reads (bash <<'EOF') is that shell's script, read the same way. PowerShell, where the backtick is the escape character, is
-// read as before: only where the hook says so (any other shell, or none, is bash here: refusing a PowerShell escape costs less than
+// holds $( ) but not one that holds a backtick pair, so echo "x `at now`" started the scheduler unseen. This writes the pairs bash runs
+// as $( ). It is a SECOND reading, beside the command as written, never instead of it (PR 441 review): a shape it follows wrongly can
+// then only add a refusal. Single quotes stay literal; a pair outside quotes is read on its own, so a quote inside it ends nothing
+// outside; comments and heredoc bodies are stepped over, except that the outer shell expands the pairs of an unquoted heredoc body, and
+// a quoted body that a shell reads (bash <<'EOF') is that shell's script. PowerShell, where the backtick is the escape character, is
+// not read so: only where the hook says so (any other shell, or none, is bash here: refusing a PowerShell escape costs less than
 // starting the scheduler). One pass; a heredoc whose end line is missing is not one (a shift: $((1<<2))).
 const TICK_HEREDOC = /<<(-?)[ \t]*(?:([\x22\x27])([\w.-]+)\2|(\\?)([\w.-]+))(?=[ \t\r\n;&|<>()]|$)/y;
-const TICK_SHELL = /(?:^|[\s;&|(/])(?:(?:ba|z|da|k)?sh|ssh|source|eval|su)(?:\.exe)?(?=$|[\s;&|<>()\x27\x22])/;
+const TICK_SHELL = /(?:^|[\s;&|(/])(?:(?:ba|z|da|k)?sh|ssh|source|eval|su)(?:\.exe)?(?=$|[\s;&|<>()\x27\x22])|\/dev\/stdin|\/proc\/self\/fd\/0/;
+const TICK_GOES_ON = /(?:\||\\)[ \t\r]*$/;
+const TICK_DEEPEST = 8;
+// the closing backtick of the pair opened at i (the next one with no backslash in front of it), or -1
+function tickEnd(text, i) {
+  for (let end = i + 1; end < text.length; end++) {
+    if (text[end] === '\\') end++;
+    else if (text[end] === '\x60') return end;
+  }
+  return -1;
+}
+// the pair from i to end as $( ): the body unescaped as bash does (a double quote only where the pair stands in double quotes), and
+// read the same way itself
+function tickPair(text, i, end, quoted, shell, depth) {
+  const body = text.slice(i + 1, end).replace(quoted ? /\\([\x60\\$\x22])/g : /\\([\x60\\$])/g, '$1');
+  return '$(' + (depth < TICK_DEEPEST ? bashTicks(body, shell, depth + 1) : body) + ')';
+}
+// an unquoted heredoc body: the outer shell expands its pairs wherever they stand, quotes being plain text there
+function tickBody(body, shell, depth) {
+  let out = '', from = 0;
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === '\\') i++;
+    else if (body[i] === '\x60') {
+      const end = tickEnd(body, i);
+      if (end < 0) break;
+      out += body.slice(from, i) + tickPair(body, i, end, false, shell, depth);
+      from = end + 1;
+      i = end;
+    }
+  }
+  return from ? out + body.slice(from) : body;
+}
 function bashTicks(text, shell, depth = 0) {
   if (shell === 'powershell' || !text.includes('\x60')) return text;
-  let out = '', from = 0;
+  let out = '', from = 0, escaped = -1; // escaped: where the last character a backslash holds stands
   const modes = []; // 'q': inside double quotes; a number: the open ( ) of a $( ) still to close; nothing: plain code
   let docs = []; // the heredocs whose bodies start at the next line end
   let lines = null; // the lines of the text by what they hold (as is, and without leading tabs): read once, when first needed
@@ -4925,28 +4960,26 @@ function bashTicks(text, shell, depth = 0) {
   const put = (start, end, value) => { out += text.slice(from, start) + value; from = end; };
   for (let i = 0; i < text.length; i++) {
     const c = text[i], top = modes[modes.length - 1];
-    if (c === '\\') i++;
-    else if (top === 'q') {
+    if (c === '\\') escaped = ++i;
+    else if (c === '\x60') {
+      const end = tickEnd(text, i);
+      if (end < 0) break; // no closing one: none later either (it would have closed this)
+      const pair = tickPair(text, i, end, top === 'q', shell, depth);
+      // outside quotes the rules read the pair as it stands: it is rewritten only where something inside it was
+      if (top === 'q' || pair !== '$(' + text.slice(i + 1, end) + ')') put(i, end + 1, pair);
+      i = end;
+    } else if (top === 'q') {
       if (c === '"') modes.pop();
       else if (c === '$' && text[i + 1] === '(') { modes.push(1); i++; }
-      else if (c === '\x60') {
-        // the closing backtick: the next one with no backslash in front of it (an even run of them before it)
-        let end = i + 1;
-        for (; end < text.length; end++) {
-          if (text[end] === '\\') end++;
-          else if (text[end] === '\x60') break;
-        }
-        if (end >= text.length) break; // no closing one: none later either (it would have closed this)
-        put(i, end + 1, `$(${text.slice(i + 1, end).replace(/\\([\x60\\$\x22])/g, '$1')})`);
-        i = end;
-      }
     } else if (c === "'") {
       const end = text.indexOf("'", i + 1);
       if (end < 0) break;
       i = end;
+    } else if (c === '$' && text[i + 1] === "'") { // $'...': a backslash holds the next character, a quote too
+      for (i += 2; i < text.length && text[i] !== "'"; i++) if (text[i] === '\\') i++;
     } else if (c === '"') modes.push('q');
     else if (c === '$' && text[i + 1] === '(') { modes.push(1); i++; }
-    else if (c === '#' && (i === 0 || ' \t\n;&|('.includes(text[i - 1]))) {
+    else if (c === '#' && (i === 0 || (' \t\n;&|('.includes(text[i - 1]) && escaped !== i - 1))) {
       const nl = text.indexOf('\n', i);
       if (nl < 0) break;
       i = nl - 1;
@@ -4958,15 +4991,24 @@ function bashTicks(text, shell, depth = 0) {
       i = h ? TICK_HEREDOC.lastIndex - 1 : i + 1;
     } else if (c === '\n' && docs.length) {
       let at = i + 1;
-      const toShell = docs.some((d) => d.quoted) && TICK_SHELL.test(text.slice(text.lastIndexOf('\n', docs[0].at) + 1, i)); // the header line
+      const bodies = [];
       for (const doc of docs) {
         const end = endOf(doc, at);
         if (!end) continue;
-        if (doc.quoted && toShell && depth < 8) {
-          const body = text.slice(at, end[0]), read = bashTicks(body, shell, depth + 1);
-          if (read !== body) put(at, end[0], read);
-        }
+        bodies.push({ doc, start: at, end: end[0] });
         at = end[1] + (text[end[1]] === '\r' ? 2 : 1);
+      }
+      if (bodies.some((b) => b.doc.quoted)) {
+        const header = text.slice(text.lastIndexOf('\n', docs[0].at) + 1, i);
+        // a pipe or a joined line goes on after the bodies: the shell may stand there
+        const next = TICK_GOES_ON.test(header) ? text.slice(at, (text.indexOf('\n', at) + 1 || text.length + 1) - 1) : '';
+        const toShell = TICK_SHELL.test(header) || TICK_SHELL.test(next);
+        for (const b of bodies) b.shellReads = b.doc.quoted && toShell;
+      }
+      for (const { doc, start, end, shellReads } of bodies) {
+        const body = text.slice(start, end);
+        const read = !doc.quoted ? tickBody(body, shell, depth) : shellReads && depth < TICK_DEEPEST ? bashTicks(body, shell, depth + 1) : body;
+        if (read !== body) put(start, end, read);
       }
       docs = [];
       if (at > i + 1) i = at - 2; // on the line end of the last end line, so the next line is read as code
@@ -7096,7 +7138,9 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
-  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(bashTicks(spared, shell), hostList, role, deployHost);
+  const ticked = bashTicks(spared, shell); // #6622: a second reading, which only adds refusals
+  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(spared, hostList, role, deployHost)
+    ?? (ticked === spared ? null : freshEnv(ticked, hostList, role, deployHost));
   if (seatVars) return seatVars;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
