@@ -3,7 +3,9 @@ import { resolve, sep } from 'node:path';
 
 // paths: each value names a file or folder in the job's folder at the sha, checked before the steps run (#4338)
 export type Param = { pattern: string; min: number; max: number; paths: boolean };
-export type Recipe = { steps: string[][]; finally: string[][]; cwd: string; env: Record<string, string>; timeout: number; db: boolean; params: Record<string, Param> };
+// passIfNothingRan (#6697): a run whose tests all skip, or that finds no test file, passes (a smoke that skips off its platform);
+// otherwise the runner ends it failed, "nothing ran"
+export type Recipe = { steps: string[][]; finally: string[][]; cwd: string; env: Record<string, string>; timeout: number; db: boolean; params: Record<string, Param>; passIfNothingRan: boolean };
 export type Repo = { git: string; lockfile: string; install: string[]; installTimeout: number; recipes: Record<string, Recipe> };
 // a flat project in runner.json (git, lockfile, ... at its top) is one repo, main (#3703)
 export type Project = { base: string; repos: Record<string, Repo> };
@@ -69,7 +71,7 @@ function argvList(v: unknown, path: string, params: Record<string, Param>, requi
 
 function loadRecipe(raw: unknown, path: string, dbLanes: number, laneEnv: string[]): Recipe {
   if (!isObj(raw)) fail(path, 'must be an object');
-  only(raw, path, ['params', 'cwd', 'steps', 'finally', 'env', 'timeout', 'db']);
+  only(raw, path, ['params', 'cwd', 'steps', 'finally', 'env', 'timeout', 'db', 'passIfNothingRan']);
   const params: Record<string, Param> = {};
   if (raw.params !== undefined && !isObj(raw.params)) fail(`${path}.params`, 'must be an object');
   for (const [n, pr] of Object.entries(raw.params ?? {})) {
@@ -96,6 +98,7 @@ function loadRecipe(raw: unknown, path: string, dbLanes: number, laneEnv: string
   const env = raw.env ?? {};
   if (!isObj(env) || Object.values(env).some((x) => typeof x !== 'string')) fail(`${path}.env`, 'must be an object of strings');
   if (raw.db !== undefined && typeof raw.db !== 'boolean') fail(`${path}.db`, 'must be true or false');
+  if (raw.passIfNothingRan !== undefined && typeof raw.passIfNothingRan !== 'boolean') fail(`${path}.passIfNothingRan`, 'must be true or false');
   const lane = Object.values(env).some((x) => (x as string).includes(LANE));
   if (lane && raw.db !== true) fail(`${path}.env`, `${LANE} is for DB recipes only`);
   // with lanes, every laneEnv value (the test stack's name and ports) holds {lane}: one shared value is enough for
@@ -109,7 +112,7 @@ function loadRecipe(raw: unknown, path: string, dbLanes: number, laneEnv: string
     finally: argvList(raw.finally, `${path}.finally`, params, false),
     cwd, env: env as Record<string, string>,
     timeout: int(raw.timeout, `${path}.timeout`, 1, 7200),
-    db: raw.db === true, params,
+    db: raw.db === true, params, passIfNothingRan: raw.passIfNothingRan === true,
   };
 }
 
