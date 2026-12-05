@@ -94,12 +94,24 @@ async function fetchEvents(repo: string, since: number, until: number, run: Run,
   const merges = [...pulls.values()].filter((p) => p.merged_at && Date.parse(p.merged_at) >= since && Date.parse(p.merged_at) < until
     && trusted(p, repo) && !isBot(p.user?.login));
   const open: any[] = [];
-  for (const r of merges.length ? [repo, ...siblings] : [])
-    for (let page = 1; ; page++) {
-      const got = pages(await run(['api', `repos/${r}/pulls?state=open&per_page=100&page=${page}`]));
-      open.push(...got.filter((p) => p.state === 'open' && trusted(p, r) && !isBot(p.user?.login)).map((p) => ({ ...p, repo: r })));
-      if (got.length < 100) break;
+  for (const r of merges.length ? [repo, ...siblings] : []) {
+    const got: any[] = [];
+    try {
+      for (let page = 1; ; page++) {
+        const one = pages(await run(['api', `repos/${r}/pulls?state=open&per_page=100&page=${page}`]));
+        got.push(...one);
+        if (one.length < 100) break;
+      }
+    } catch (e) {
+      // this repo failing fails the poll (its checkpoint holds), as every other read; a sibling failing must not wedge
+      // this watch: its cards are held instead, with a note naming the sibling (cb.github_pr_merged)
+      if (r === repo) throw e;
+      console.error(`github: ${repo}: reading the open PRs of ${r}: ${clean((e as any)?.message ?? e, 300)}`);
+      open.push({ repo: r, unread: true });
+      continue;
     }
+    open.push(...got.filter((p) => p.state === 'open' && trusted(p, r) && !isBot(p.user?.login)).map((p) => ({ ...p, repo: r })));
+  }
   const comments = await api(`issues/comments?since=${s}&per_page=100`);
   const reviewComments = await api(`pulls/comments?since=${s}&per_page=100`);
   // a run created before the checkpoint can fail after it: window on its completion (updated_at), not its start
@@ -296,10 +308,10 @@ async function write(tx: any, f: Fetched, until: number, now: Date, task: number
     lines.push(short(g, pulls, tail));
   }
   // #6644: each merge closes the cards it owns; which, and every refusal (a note on the card), is the SQL's to decide
-  const open = f.open.map((p) => ({ repo: p.repo, number: p.number, head: p.head?.ref ?? null, body: p.body ?? null }));
-  for (const p of f.merges)
+  const open = f.open.map((p) => p.unread ? { repo: p.repo, unread: true } : { repo: p.repo, number: p.number, head: p.head?.ref ?? null, body: p.body ?? null });
+  for (const p of f.merges) // polled_at: the poll's own now (injected in tests), from which a merge's age is measured
     await selectFn(tx, 'github_pr_merged', { repo: f.repo, pr: p.number, head: p.head?.ref ?? null, body: p.body ?? null,
-      sha: clean(p.merge_commit_sha, 40) || null, merged_at: p.merged_at, open_prs: open, actor: ACTOR }, false);
+      sha: clean(p.merge_commit_sha, 40) || null, merged_at: p.merged_at, open_prs: open, actor: ACTOR, polled_at: now.toISOString() }, false);
   if (cur.value.last_error) await note(tx, `${f.repo}: polling GitHub works again; caught up from ${cur.value.since}`, task);
   if (f.unread.length) await note(tx, `${f.repo}: ${f.unread.length + MAX_REVIEWS} PRs updated since ${f.since}, over ${MAX_REVIEWS} a poll: ` +
     `reviews not read for ${f.unread.length}: PR #${f.unread.join(', #')}`, task);

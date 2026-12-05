@@ -31,6 +31,7 @@ function fakeGh(pulls: () => any[], others: Record<string, () => any[]> = {}) {
     calls.push(path);
     const [p, q] = path.split('?'), repo = /^repos\/([^/]+\/[^/]+)\/pulls$/.exec(p)?.[1];
     const out = repo && lists[repo] && new URLSearchParams(q).get('page') === '1' ? lists[repo]() : [];
+    if (out instanceof Error) throw out; // a list may stand for GitHub failing
     return JSON.stringify(args.includes('--slurp') ? [out] : out);
   } };
 }
@@ -119,7 +120,8 @@ test('only the GitHub watch closes a card on a merge, and it must say so: no def
       /only the GitHub watch/, String(who));
   assert.equal(await status(sql, c), 'next');
   // the link is built from the repo and the number, never GitHub's own url field
-  assert.deepEqual((await sql`select cb.github_pr_merged(${R}, 5, ${`fix/${c}-x`}, '', 'abc1234', ${at(20)}, '[]', 'github') as r`)[0].r, [{ card: c, outcome: 'done' }]);
+  // (merged now: with no polled_at the age is measured from the database's now)
+  assert.deepEqual((await sql`select cb.github_pr_merged(${R}, 5, ${`fix/${c}-x`}, '', 'abc1234', now(), '[]', 'github') as r`)[0].r, [{ card: c, outcome: 'done' }]);
   assert.deepEqual((await sql`select links from cb.tasks where id = ${c}`)[0].links, { pr: `${WEB}/pull/5`, commit: 'abc1234' });
 });
 
@@ -140,6 +142,38 @@ test('a merge from before merge_close_since (a catch-up replaying old merges) cl
   const t0 = Date.now();
   await sql`select cb.project_close_on_merge('iris', 'p2', 'ahmed')`;
   assert.ok(await since() >= t0 - 5_000, 'moved to now');
+});
+
+test('a catch-up after a stop closes nothing for merges over 24 h old, merge_close_since or not; a merge 30 min old closes', async () => {
+  const { sql, watch, add } = await board();
+  // deployed long ago (since OLD), the watch stopped 7 days ago: its first slice replays merges a week old
+  const week = new Date(+NOW - 7 * 86_400_000).toISOString();
+  await sql`update cb.settings set value = value || ${sql.json({ since: week })} where key = ${'github:' + R}`;
+  const old = await add('Week-old merge');
+  const ago = (min: number) => new Date(Date.parse(week) + min * 60_000).toISOString().replace('.000', '');
+  const f = fakeGh(() => [merged(42, { body: `Fixes #${old}`, merged_at: ago(60), closed_at: ago(60), updated_at: ago(60) })]);
+  assert.equal((await poll(f, watch)).ok, true);
+  assert.equal(await status(sql, old), 'next');
+  assert.deepEqual(await notes(sql, old), [], 'passed over without a word');
+  // a live watch: a merge 30 minutes before the poll closes its card
+  await sql`update cb.settings set value = value || ${sql.json({ since: new Date(+NOW - 3_600_000).toISOString() })} where key = ${'github:' + R}`;
+  const fresh = await add('Fresh merge');
+  const m30 = new Date(+NOW - 30 * 60_000).toISOString().replace('.000', '');
+  const g = fakeGh(() => [merged(43, { body: `Fixes #${fresh}`, merged_at: m30, closed_at: m30, updated_at: m30 })]);
+  await poll(g, watch);
+  assert.equal(await status(sql, fresh), 'done');
+});
+
+test('a sibling repo whose open PRs cannot be read holds each own card with a note naming it; the slice still commits', async () => {
+  const { sql, watch, add } = await board();
+  const R2 = 'acme/reader';
+  await sql`insert into cb.settings (key, value) values (${'github:' + R2}, ${sql.json({ since: T0, to: 'orch@shaltoot', project: 'iris-squad', prs: {} })})`;
+  const c = await add('Card', 'iris-squad');
+  const f = fakeGh(() => [merged(44, { body: `Fixes #${c}` })], { [R2]: () => new Error(`gh repos/${R2}/pulls: HTTP 404: Not Found`) });
+  assert.equal((await poll(f, watch)).ok, true);
+  assert.equal(await status(sql, c), 'next');
+  assert.match((await notes(sql, c)).at(-1)!, new RegExp(`^\\[GitHub\\] widgets PR #44 merged; #${c} stays open: the open PRs of reader could not be read, so another PR of its own may be open there\\. Check, then cb done ${c} --pr ${WEB}/pull/44$`));
+  assert.notEqual((await sql`select value from cb.settings where key = ${'github:' + R}`)[0].value.since, T0, 'the checkpoint moved');
 });
 
 test('tags that pass the priority gate: at p2 a P1 tagged tests-only closes and says which tag; untagged stays; off ignores tags', async () => {

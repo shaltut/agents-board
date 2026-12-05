@@ -46,7 +46,9 @@ his PC and MacBook and the people he shares it with all use one board.
     work of (its branch or a Fixes line names them, #6644; `cb.github_pr_merged` decides), up to the project's level:
     `off`, `p2` (the default: P0 and P1 cards wait for a dev proof and a `cb done` by hand, unless tagged with one of
     the project's `merge_close_tags`) or `all`. Merges before `merge_close_since` (the deploy, or the switch's last
-    off-to-on) never close anything, so a catch-up after an outage does not replay them.
+    off-to-on), or more than 24 hours before the poll, never close anything, so a catch-up after an outage or a stopped
+    watch does not replay them. A watched repo feeding the same projects whose open PRs cannot be read holds each card
+    with a note naming it, and the slice still commits.
 - **The worker API** (`server/worker.ts`, `/w/v1` on the same server, #3222): what workers call instead of Postgres;
   of them, the job runner ([maintain.md](maintain.md#the-job-runner-on-the-worker-api-3222)), the seat relay
   ([maintain.md](maintain.md#the-seat-relay-on-the-worker-api-3222)), `cb` and the hooks can so far. `GET /w/v1/hello`; `POST /w/v1/call/<function>` with `{"args": {...}}`, for the functions

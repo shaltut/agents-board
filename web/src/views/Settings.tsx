@@ -185,7 +185,10 @@ function Switches({ project, page, squad, edit }: { project: string; page: Squad
   const qc = useQueryClient()
   const [busy, setBusy] = useState(false)
   const [tags, setTags] = useState((page.close_on_merge_tags ?? []).join(', ')) // #6644
-  const tagList = tags.split(',').map((t) => t.trim()).filter(Boolean)
+  // as cb.norm_tag stores them (trimmed, lower case, blanks to one dash, once each), so Save wakes only on a real change;
+  // both sides sorted here, not by the database's collation
+  const tagList = [...new Set(tags.split(',').map((t) => t.trim().toLowerCase().replace(/\s+/g, '-')).filter(Boolean))].sort()
+  const tagsSame = tagList.join(',') === [...(page.close_on_merge_tags ?? [])].sort().join(',')
   const r = page.reminders
   async function run(fn: string, args: Record<string, unknown>, ok: (n: unknown) => string, plain: string) {
     setBusy(true)
@@ -253,7 +256,7 @@ function Switches({ project, page, squad, edit }: { project: string; page: Squad
           </span>
           <input aria-label="Tags that pass the priority gate" value={tags} disabled={busy} onChange={(e) => setTags(e.target.value)}
             placeholder="tests-only, main-red" className="h-8 min-w-0 flex-1 rounded-md border border-input bg-card px-2 text-sm" />
-          <Button variant="outline" size="sm" disabled={busy || tagList.join(',') === (page.close_on_merge_tags ?? []).join(',')}
+          <Button variant="outline" size="sm" disabled={busy || tagsSame}
             onClick={() => run('project_close_on_merge', { level: page.close_on_merge ?? 'p2', tags: tagList }, () => (tagList.length ? `Tags that pass: ${tagList.join(', ')}` : 'No tags pass the priority gate'), 'The tags did not change. Try again.')}>
             Save tags
           </Button>

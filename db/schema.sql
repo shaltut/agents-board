@@ -8729,18 +8729,20 @@ create function cb._pr_own_cards(head text, body text) returns bigint[] language
 $$;
 
 -- One merged PR: each card it owns that is open in the watch's project or card projects goes to done with the PR link
--- and merge sha, as github. In this order: a merge before the project's merge_close_since is passed over without a word;
--- the card stays open, with a note saying why, when the project's level is off, when another open PR owns it too
--- (open_prs: [{repo, number, head, body}], the trusted open PRs of every watched repo feeding the same projects; no repo
--- = this one), when its priority is above the level (p2: a P0/P1 card without one of merge_close_tags waits for its dev
+-- and merge sha, as github. In this order: a merge before the project's merge_close_since, or more than 24 hours before
+-- polled_at (the poll's own now: a live watch handles a merge within minutes, so only a catch-up after a stop, an
+-- outage or a disabled project meets it), is passed over without a word; the card stays open, with a note saying why,
+-- when the project's level is off, when another open PR owns it too (open_prs: [{repo, number, head, body}], the trusted
+-- open PRs of every watched repo feeding the same projects; no repo = this one), or might (an entry {repo, unread: true}:
+-- that repo's open PRs could not be read), when its priority is above the level (p2: a P0/P1 card without one of merge_close_tags waits for its dev
 -- proof and a cb done by hand), or when it is staged in a pipeline project (its stages finish it). Never raises for a
 -- card: a raise would roll back the watch's whole slice and hold the repo there; a refused close is a note.
 -- Returns [{card, outcome}].
 create function cb.github_pr_merged(repo text, pr int, head text, body text, sha text, merged_at timestamptz,
-                                    open_prs jsonb, actor text) returns jsonb language plpgsql as $$
+                                    open_prs jsonb, actor text, polled_at timestamptz default null) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text; w jsonb; projs text[]; name text := split_part(repo, '/', 2);
-        t record; held text; out jsonb := '[]'; lead text; outcome text; pj record; tag text;
+        t record; held text; out jsonb := '[]'; lead text; outcome text; pj record; tag text; unread text;
         link jsonb := jsonb_strip_nulls(jsonb_build_object(
           'pr', case when repo ~ '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' and pr > 0 then 'https://github.com/' || repo || '/pull/' || pr end,
           'commit', case when sha ~ '^[0-9a-f]{7,40}$' then sha end));
@@ -8755,12 +8757,15 @@ begin
   projs := array[w ->> 'project'] || coalesce(array(select jsonb_array_elements_text(case when jsonb_typeof(w -> 'card_projects') = 'array'
                                                                                            then w -> 'card_projects' else '[]' end)), '{}');
   lead := format('[GitHub] %s PR #%s merged', name, pr);
+  unread := (select string_agg(distinct split_part(o ->> 'repo', '/', 2), ', ') from jsonb_array_elements(coalesce(open_prs, '[]')) o
+              where o ->> 'unread' = 'true');
   for t in select k.id, k.project, k.stage, k.priority, k.labels from cb.tasks k
             where k.id = any(cb._pr_own_cards(head, body)) and k.project = any(projs)
               and k.status not in ('done', 'cancelled')
             order by k.id for update loop
     select p.merge_close as lvl, p.merge_close_tags as tags, p.merge_close_since as since into pj from cb.projects p where p.slug = t.project;
-    if coalesce(merged_at, now()) < pj.since then continue; end if;  -- an old merge, replayed by a catch-up: not news
+    -- an old merge, replayed by a catch-up: not news
+    if coalesce(merged_at, now()) < greatest(pj.since, coalesce(polled_at, now()) - interval '24 hours') then continue; end if;
     select case when coalesce(o ->> 'repo', repo) = repo then 'PR #' else split_part(o ->> 'repo', '/', 2) || ' PR #' end || (o ->> 'number')
       into held from jsonb_array_elements(coalesce(open_prs, '[]')) o
      where (o ->> 'number') ~ '^[0-9]{1,9}$' and not (coalesce(o ->> 'repo', repo) = repo and (o ->> 'number')::int = pr)
@@ -8773,6 +8778,10 @@ begin
     elsif held is not null then
       outcome := 'held';
       perform cb.log(t.project, format('%s; #%s stays open: %s of its own is still open', lead, t.id, held), t.id::text, '{}', a);
+    elsif unread is not null then
+      outcome := 'unread';
+      perform cb.log(t.project, format('%s; #%s stays open: the open PRs of %s could not be read, so another PR of its own may be open there. Check, then cb done %s --pr %s',
+        lead, t.id, unread, t.id, coalesce(link ->> 'pr', 'PR #' || pr)), t.id::text, '{}', a);
     elsif pj.lvl = 'p2' and t.priority in ('P0', 'P1') and tag is null then
       outcome := 'priority';
       perform cb.log(t.project, format('%s; #%s is %s: its priority needs a dev proof first, then cb done %s --pr %s', lead, t.id, t.priority,
