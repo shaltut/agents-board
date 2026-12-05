@@ -425,6 +425,7 @@ drop function if exists cb._person cascade;
 drop function if exists cb.broadcast cascade;
 drop function if exists cb._unreachable cascade;
 drop function if exists cb._quota_noted cascade;
+drop function if exists cb._quota_until cascade;
 drop function if exists cb.sessions_overview cascade;
 drop function if exists cb.tell cascade;
 drop function if exists cb.tell_across_ok cascade;
@@ -2301,6 +2302,15 @@ create function cb._quota_noted(who text, what text, bound timestamptz) returns 
                                      and x.data ->> 'session' = who), '-infinity')))
 $$;
 
+-- #6689: when the standing quota note on a session says its quota resets (the latest note's until, from the reset the
+-- CLI printed); null when no note stands or it read no reset
+create function cb._quota_until(who text, bound timestamptz) returns timestamptz language sql stable as $$
+  select case when cb._quota_noted(who, 'quota', bound) then
+    (select (e.data ->> 'until')::timestamptz from cb.events e
+      where e.actor = 'supervisor' and e.data ->> 'what' = 'quota' and e.data ->> 'session' = who order by e.at desc, e.id desc limit 1)
+  end
+$$;
+
 -- One row per session/worker: bound sessions (cb iam), plus anyone who acted or holds open work in
 -- the last week. live = its relay checked in within 90s (relays poll every 30s).
 -- jit off: the many per-actor subplans push the estimate past jit_above_cost, and LLVM compiling the plan took 2.2 of
@@ -2318,6 +2328,7 @@ begin
         when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal'
         when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota'
       end,  -- #5008
+      'quota_until', cb._quota_until(a.actor, s.started_at),  -- #6689
       'role', case when cb._pipeline(s.project) then cb._role(a.actor) else s.role end, 'area', s.area, 'model', s.model,
       'running_model', cb._running_model(s.machine, s.pane),  -- #4786
       'model_differs', cb._model_differs(s.model, cb._running_model(s.machine, s.pane)),
@@ -7752,7 +7763,8 @@ begin
 end $$;
 
 -- One board event per start, close, restore and the like (project null for runner events). Names sessions and counts only.
-create function cb.supervise_log(project text, what text, session text, note text default null) returns bigint language plpgsql as $$
+-- retry_s (#6689): on a quota note only, the seconds the CLI said its quota resets in; kept as until, on the board's clock
+create function cb.supervise_log(project text, what text, session text, note text default null, retry_s int default null) returns bigint language plpgsql as $$
 #variable_conflict use_variable
 declare id bigint; hit text;
 begin
@@ -7765,9 +7777,14 @@ begin
   if what is null or what not in ('start', 'close', 'restore', 'blocked', 'failed', 'runner', 'down_again', 'restart', 'quota', 'switch', 'no_backup', 'refused') then
     raise exception 'what must be one of start, close, restore, blocked, failed, runner, down_again, restart, quota, switch, no_backup, refused';
   end if;
+  if retry_s is not null and (what <> 'quota' or retry_s < 1 or retry_s > 7 * 86400) then
+    raise exception 'retry_s is for a quota note only: 1 to 604800 seconds (the reset the CLI printed), or none';
+  end if;
   insert into cb.events (actor, project, kind, summary, data)
   values ('supervisor', case when project is null then null else cb.read_project(project) end, 'supervisor',
-          what || ' ' || session || coalesce(' (' || note || ')', ''), jsonb_build_object('what', what, 'session', session) || case when note is null then '{}'::jsonb else jsonb_build_object('note', note) end)
+          what || ' ' || session || coalesce(' (' || note || ')', ''), jsonb_build_object('what', what, 'session', session)
+            || case when note is null then '{}'::jsonb else jsonb_build_object('note', note) end
+            || case when retry_s is null then '{}'::jsonb else jsonb_build_object('until', now() + make_interval(secs => retry_s)) end)
   returning events.id into id;
   return id;
 end $$;

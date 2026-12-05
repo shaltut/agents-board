@@ -23,7 +23,7 @@ import { readClaudeEndpoint, socketExists } from './agents/claude.ts';
 import { realRun, squadUp } from './squad-up.ts';
 import { currentPane, recordMove, seatPane } from './pane-follow.ts';
 import { squadTrust } from './squad-trust.ts';
-import { modelDrift, squadShow } from './squad-show.ts';
+import { modelDrift, quotaWords, squadShow } from './squad-show.ts';
 import { makeLister, modelsShow, reportModels } from './models.ts';
 import { iamArgs } from './iam-args.ts';
 import { SETTLE_WINDOW_MS } from './notice-hold.ts';
@@ -686,7 +686,7 @@ async function run(): Promise<unknown> {
       const out = open.map((r: any) => {
         const head = `${r.actor}${r.role ? ` (${r.role})` : ''} ${r.live ? 'relay live' : 'no relay'}${r.pane ? ` · ${r.pane}` : ''} · idle ${dur(idle(r))}` +
           ` · ${r.queued} queued · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
-          (r.stuck ? `  ⚠ stuck (${r.stuck})` : '') +
+          (r.stuck ? `  ⚠ stuck (${r.stuck === 'quota' ? quotaWords(r.quota_until) : r.stuck})` : '') +
           (!r.live && r.doing.length && idle(r) > 60 ? '  ⚠ holds work, gone quiet' : '');
         const drift = modelDrift(r); // #4786
         const u = r.unreachable; // #4860
