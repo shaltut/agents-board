@@ -11,7 +11,7 @@ import { pgCtl } from '../db/pg.ts';
 import type { Board } from './runner-board.ts';
 import { checkParams, expand, jobCwd, jobEnv, missingPaths, recipeFolder, relPaths, type RunnerConfig } from './recipes.ts';
 import { dropLinks } from './slot-links.ts';
-import { afterCounts, cut, logTail, mask, summarize } from './summary.ts';
+import { afterCounts, cut, logTail, mask, nothingRan, summarize } from './summary.ts';
 import { retryEbusy } from './test-retry.ts';
 import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
 import { reapWindows, stopOwnedWindows, type ReapRoot } from './runner-reap.ts';
@@ -736,7 +736,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
         // of the counts, so the board's 1000-char cut takes the counts first. No failing name anywhere either: counts
         // are last-wins, so an earlier block that failed shows only in its names
         const s = summarize(view ?? tail(from));
-        const text = s.failed === 0 && s.named === 0
+        // #6697: vitest without passWithNoTests exits 1 when no file matched: say that, not "no test failed"
+        const text = s.none ? `${nothingRan(s)} ${s.text}` : s.failed === 0 && s.named === 0
           ? `step ${i + 1} of ${recipe.steps.length} (${basename(a[0]!)}) exited ${r.code}, but no test failed. Its last lines:\n${afterCounts(tail(at)) || '(no output)'}\n${s.text}`
           : s.text;
         out = { state: 'failed', exit_code: r.code, text };
@@ -745,7 +746,10 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     }
     if (out === undefined) {
       const s = summarize(view ?? tail(from));
-      out = s.ran === 0 ? { state: 'failed', exit_code: 0, text: `no tests ran: ${s.text}` } : { state: 'passed', exit_code: 0, text: s.text };
+      // #6697: every test skipped (a DB test without DATABASE_URL), no test file found, or no test at all is not a pass, unless the
+      // recipe says such a run is fine (runner.json passIfNothingRan)
+      const none = recipe.passIfNothingRan ? null : nothingRan(s);
+      out = none ? { state: 'failed', exit_code: 0, text: `${none} ${s.text}` } : { state: 'passed', exit_code: 0, text: s.text };
     }
   } finally {
     await down();
