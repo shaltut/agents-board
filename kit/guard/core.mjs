@@ -4780,8 +4780,8 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
   // after ssh or xargs may be data, as in xargs grep "env -i")
   // #6622: what a bash -c or eval string runs holds backtick pairs bash runs too: read as written, then with them as $( )
   const followWith = (text, kind = 'code') => {
-    const ticked = bashTicks(text);
-    return followText(text, kind) ?? (ticksWorth(ticked, text) ? followText(ticked, kind) : null);
+    const ticked = ticksRead(text);
+    return followText(text, kind) ?? (ticked === null ? null : followText(ticked, kind));
   };
   const followText = (text, kind) => {
     // #4844: the seat-variable walk of env reads the words as typed, where a command string is one word
@@ -5020,11 +5020,15 @@ function bashTicks(text, shell, depth = 0) {
   }
   return from ? out + text.slice(from) : text;
 }
-// the second reading is walked only where it could find something the first did not: a launcher, a carrier or env named in it, with
-// the quotes and backslashes taken out as the walk does. A long note of backticks that names none costs no second walk (#4932)
-function ticksWorth(read, written) {
-  if (read === written) return false;
-  return [read, unhide(read.replace(/[\x22\x27]/g, ''))].some((t) => FRESH_NAME.test(t) || CODE_CARRIER.test(t) || FRESH_FIND_WORD.test(t) || /(?<![\w.-])env(?![\w.-])|win32|wmic/i.test(t));
+// the second reading is made only where it could find something the first did not: a command that names a launcher, a carrier or env,
+// with the quotes and backslashes taken out as the walk does. The rewrite adds no name, so a long note of backticks that names none
+// costs nothing (#4932). Returns the second text, or null where there is none to walk
+function ticksRead(written, shell) {
+  if (!written.includes('\x60')) return null;
+  const named = [written, unhide(written.replace(/[\x22\x27]/g, ''))].some((t) => FRESH_NAME.test(t) || CODE_CARRIER.test(t) || FRESH_FIND_WORD.test(t) || /(?<![\w.-])env(?![\w.-])|win32|wmic/i.test(t));
+  if (!named) return null;
+  const read = bashTicks(written, shell);
+  return read === written ? null : read;
 }
 const freshEnv = (raw, hosts, role = null, deployHost) => {
   const joined = joinLines(raw);
@@ -7156,9 +7160,9 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
-  const ticked = bashTicks(spared, shell); // #6622: a second reading, which only adds refusals
+  const ticked = ticksRead(spared, shell); // #6622: a second reading, which only adds refusals
   const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(spared, hostList, role, deployHost)
-    ?? (ticksWorth(ticked, spared) ? freshEnv(ticked, hostList, role, deployHost) : null);
+    ?? (ticked === null ? null : freshEnv(ticked, hostList, role, deployHost));
   if (seatVars) return seatVars;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
