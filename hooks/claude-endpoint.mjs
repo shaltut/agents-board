@@ -7,17 +7,14 @@ const { CLAUDE_CODE_MESSAGING_SOCKET: socket, CLAUDE_CODE_MESSAGING_TOKEN: token
 if (socket && token && envPane) {
   try {
     const { spawn, spawnSync } = await import('node:child_process');
-    // #6651: the env pane may be another agent's (a shell that inherited its id): the pane herdr shows this session in, or none
-    // when the env pane is plainly another's and this session's is not found (nothing is taken then). This Claude is the parent.
-    const { ownPane, rememberPane } = await import('../cli/pane-follow.ts');
+    // #6651: the env pane may be another agent's (a shell that inherited its id): the pane this Claude's process runs in, or
+    // none when the env pane is plainly another's and this one's is not found (nothing is taken then). The identity is Claude's
+    // own (CLAUDE_PID, CLAUDE_CODE_SESSION_ID), never this hook's parent: on Windows that is a shell, not Claude.
+    const { launcherPane } = await import('../cli/pane-follow.ts');
     const { claudeAdapter: ca } = await import('../cli/agents/claude.ts');
-    const self = { pid: process.ppid, ...(ca.selfInPane(process.env) ?? {}) };
     const run = (m, args, timeout) => spawnSync('herdr', [...(m ? ['--machine', m] : []), ...args], { encoding: 'utf8', timeout, windowsHide: true });
-    let pane = envPane;
-    try {
-      const own = ownPane({ pane, kind: 'claude', self, run });
-      if (own.stale) { pane = own.pane; try { rememberPane(self, envPane, pane); } catch {} }
-    } catch { process.exit(0); }
+    const pane = launcherPane({ pane: envPane, kind: 'claude', self: ca.selfInPane(process.env), run });
+    if (!pane) process.exit(0);
     const { tmpdir } = await import('node:os');
     const { basename, dirname, join, resolve } = await import('node:path');
     const { machine } = await import('../server/db.ts');
