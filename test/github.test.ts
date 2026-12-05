@@ -413,7 +413,7 @@ test('who and how many: a fork PR by an outsider, or a PR naming more than 3 car
   assert.equal((await notes(sql, c)).length, 1, 'only the same-repo PR reached card C');
 });
 
-test('a PR naming a card in a watched project logs on that card: no card of its own, the merge noted there, the card never moved (#4334)', async () => {
+test('a PR naming a card in a watched project logs on that card: no card of its own, the merge noted there; its branch closes it (#4334, #6644)', async () => {
   const { sql, watch } = await board();
   await sql`select cb.ensure_project('iris-squad'), cb.ensure_project('elsewhere')`;
   await sql`update cb.settings set value = value || ${sql.json({ card_projects: ['iris-squad'] })} where key = ${'github:' + R}`;
@@ -443,7 +443,9 @@ test('a PR naming a card in a watched project logs on that card: no card of its 
   const [m] = await tells(sql);
   assert.match(m, new RegExp(`^  PR #90 "fix: parse \\(card ${work}\\)" → card #${work}: 1 comment, 1 change request by ana, cai-x$`, 'm'));
 
-  // the muted author merges it: logged on the named card with its commit; the card stays where its squad put it
+  // the muted author merges it: logged on the named card with its commit; its branch names the card, so it closes (#6644;
+  // the test's merge is dated before today, so closing counts from before it)
+  await sql`update cb.projects set merge_close_since = ${OLD}`;
   pulls = [pr(90, { ...W, title: `fix: parse (card ${work})`, head: { ref: `fix/${work}-date-parse` }, state: 'closed',
     merged_at: at(180.5), closed_at: at(180.5), updated_at: at(180.5), merge_commit_sha: 'abc1234def' })];
   issueComments = [];
@@ -452,7 +454,8 @@ test('a PR naming a card in a watched project logs on that card: no card of its 
   assert.equal((await notes(sql, work)).length, 3, 'two events and the merge, each once');
   await poll(f, watch, new Date(+NOW + 120_000));
   assert.equal((await notes(sql, work)).length, 3, 'a later poll writes nothing again');
-  assert.equal((await sql`select status from cb.tasks where id = ${work}`)[0].status, 'next', 'never moved or closed by the watch');
+  assert.equal((await sql`select status from cb.tasks where id = ${work}`)[0].status, 'done', 'its own PR merged (#6644)');
+  assert.equal((await sql`select count(*)::int as n from cb.events where task_id = ${work} and kind = 'done'`)[0].n, 1, 'closed once');
   assert.match((await tells(sql))[1], new RegExp(`^  PR #90 .* → card #${work}: merged$`, 'm'));
   assert.equal((await sql`select count(*)::int as n from cb.tasks where project = 'iris'`)[0].n, 1, 'still no card of its own');
 });
