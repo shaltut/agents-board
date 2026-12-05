@@ -290,7 +290,8 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
 }
 /** #6689: what herdr shows for each session, on its own machine's herdr: the agent of its generated name, else the agent of
  *  its kind in the pane the board has for it (a seat started by hand under a short name, as its relay finds it:
- *  relay-seat.ts herdrNameForPane), unless another session of the project names that pane too. Undefined: not seen. */
+ *  relay-seat.ts herdrNameForPane), only while its relay is live there (the board's pane of a seat gone may run another
+ *  agent now) and no other session of the project names that pane. Undefined: not seen. */
 function seenIn(state: State, herdr: { status: Record<string, string>; pane: Record<string, string>; agents?: Map<string | null, any[]> }) {
   const here = machine(), at = (s: Session) => `${seatMachine(s)}\0${s.pane}`, panes = new Map<string, number>();
   for (const s of state.sessions) if (s.pane) panes.set(at(s), (panes.get(at(s)) ?? 0) + 1);
@@ -300,7 +301,7 @@ function seenIn(state: State, herdr: { status: Record<string, string>; pane: Rec
     if (!herdr.agents) return Object.hasOwn(herdr.status, own) ? { name: own, pane: herdr.pane[own], status: herdr.status[own]! } : undefined;
     const list = herdr.agents.get(label) ?? [];
     const x = list.find((a) => a?.name === own)
-      ?? (s.pane && panes.get(at(s)) === 1 ? list.find((a) => a?.pane_id === s.pane && a?.agent === (s.agent ?? 'claude') && typeof a?.name === 'string' && a.name) : undefined);
+      ?? (s.live && s.pane && panes.get(at(s)) === 1 ? list.find((a) => a?.pane_id === s.pane && a?.agent === (s.agent ?? 'claude') && typeof a?.name === 'string' && a.name) : undefined);
     return x ? { name: String(x.name), pane: typeof x.pane_id === 'string' ? x.pane_id : undefined, status: String(x.agent_status) } : undefined;
   };
 }

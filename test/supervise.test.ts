@@ -949,6 +949,17 @@ test('#6689: a seat on an unnamed machine is read only while live, and never thr
   assert.equal((await events(sql, 'quota')).length, 0);
 });
 
+test("#6689: a squad seat that is not live is never matched by its old pane: another agent may run there now", async () => {
+  const { sql, sup } = await handSetup();
+  await session(sql, 'sv-B1@macbook', 'builder', { agent: 'agy', live: false });
+  await sql`update cb.sessions set pane = 'w5:p9' where actor = 'sv-B1@macbook'`;
+  const h = handHerdr({ macbook: [{ name: 'orch-macbook', pane_id: 'orch@macbook', agent: 'claude', agent_status: 'idle' },
+    { name: 'someone-else', pane_id: 'w5:p9', agent: 'agy', agent_status: 'done' }] }, ['macbook/w5:p9']);
+  const out = await agyTick(deps(sup, h.run));
+  assert.deepEqual(paneReads(h.calls).filter((c) => c.args[2] === 'w5:p9'), [], out.join('\n'));
+  assert.equal((await events(sql, 'quota')).length, 0);
+});
+
 test('#6689: a quota note without a reset is a plain stop; the reset is checked by the board', async () => {
   const { sql, sup } = await handSetup();
   await handSession(sql, 'R5@devbox', 'devbox', 'w5:p1N');
