@@ -643,8 +643,8 @@ supervisor reach the board through its API with a per-machine key. **Every step 
   (card #4931) has reported: with the relay reading at most about once a second under a steady stream of changes
   (#4935), eight relays with a steady change every 300 ms peaked at **657 calls a minute with no rate-limit refusal**,
   so the limits stayed at 1200 a minute and 8 at once (raised to 3600 a minute by #6669, below). That was on one machine's loopback with a nearly empty test
-  database, so real reads will take longer. Reads grow with seats, up to about 60 a minute each: about 20 busy seats
-  could use the whole limit (computed, not measured). **Run its long scenarios once on the release before the
+  database, so real reads will take longer. Reads grow with seats, up to about 60 a minute each: at 3600 a minute, about 60
+  busy seats could use the whole limit on reads alone, about 40 once their commands are counted too (computed, not measured). **Run its long scenarios once on the release before the
   cut-over** (`cb run test --sha <release sha> --files test/load-key.test.ts`, and read the `LOAD` lines: the run
   fails only if a line never arrives), and watch the board's log for 429s afterwards.
 

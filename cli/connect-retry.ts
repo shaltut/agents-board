@@ -107,10 +107,16 @@ export function withConnectRetry(db: any, o: RetryOpts = {}): any {
       catch (e: any) {
         if (!neverSent(e) || !safe()) throw e;
         // #6669: a 429 that says when (Retry-After) is waited out, spread; anything else backs off from 0.5 s
-        const delay = e?.retryAfter > 0 ? afterRefusal(e.retryAfter, o.random) : backoff;
-        if (now() - t0 + delay > budget) {
-          if (tries > 1 && typeof e === 'object') Object.assign(e, { tries, triedMs: now() - t0 });
-          throw e;
+        let delay = e?.retryAfter > 0 ? afterRefusal(e.retryAfter, o.random) : backoff;
+        const left = budget - (now() - t0);
+        if (delay > left) {
+          // review S1 of PR 450: the board's own wait fits and only the spread runs past the budget: wait what is left and try once
+          // more (a give-up there lost the second try main's backoff always made)
+          if (e?.retryAfter > 0 && e.retryAfter * 1000 <= left) delay = left;
+          else {
+            if (tries > 1 && typeof e === 'object') Object.assign(e, { tries, triedMs: now() - t0 });
+            throw e;
+          }
         }
         wrapped.retries++; // #4535: a success that needed a retry is a fault line too (retried)
         await sleep(delay);
