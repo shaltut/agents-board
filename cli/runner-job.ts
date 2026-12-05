@@ -37,7 +37,9 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
 }
 
 export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown };
-export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string };
+// superseded (#6430): the job was not run because the branch holding its sha moved on; the board ends it cancelled (job_supersede),
+// and the state is only what an older board would read
+export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; superseded?: true };
 type Ran = { code: number | null; out: string; timedOut: boolean; startFailed: boolean; stopped: boolean };
 // a job's log fd, its slot's pid record (<home>/state/slot-<n>.pids: the commands running now, pid → program) and the
 // `$ argv` lines written to its log; reset puts the slot clone's .git/config back
@@ -267,7 +269,7 @@ const linkedGit = (gitDir: string) => { try { return dropLinks(gitDir, new Set()
 const isLists = (v: unknown): v is Record<string, string[]> =>
   typeof v === 'object' && v !== null && !Array.isArray(v) && Object.values(v).every((a) => Array.isArray(a) && a.every((x) => typeof x === 'string'));
 
-type Draft = { state: Result['state']; exit_code: number | null; text: string } | null; // null: cancelled
+type Draft = { state: Result['state']; exit_code: number | null; text: string; superseded?: true } | null; // null: cancelled
 const err = (text: string): Draft => ({ state: 'error', exit_code: null, text });
 
 /** #4710: a DB recipe's first step brings its test stack up (claims-integration.mjs up: compose up --wait, then
@@ -324,7 +326,7 @@ export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
     io.fd = openSync(log, 'a+');
     const d = await steps(j, o, io, log);
     // mask can lengthen the text and the board refuses over 1000: cut last
-    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask(d.text.replaceAll('\0', ''))) }; // Postgres text refuses NUL
+    return d && { state: d.state, exit_code: d.exit_code, summary: cut(mask(d.text.replaceAll('\0', ''))), ...(d.superseded ? { superseded: true as const } : {}) }; // Postgres text refuses NUL
   } catch (e: any) {
     if (io.fd >= 0) try { writeSync(io.fd, `runner: ${e?.message ?? e}\n`); } catch {}
     return { state: 'error', exit_code: null, summary: `error: runner fault: see cb job log ${j.id}` };
@@ -486,6 +488,20 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string): Promise<Draft>
   const br = await git(['branch', '-r', '--contains', full], true);
   if (stop.aborted) return null;
   if (br.code !== 0 || !br.out.trim()) return err('error: not on a branch of origin');
+  // #6430: the branch that held this sha has moved on, so a newer job for its tip is (or will be) queued: do not run this one
+  const tipsOut = await git(['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/remotes/origin'], true);
+  const headRef = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
+  if (stop.aborted) return null;
+  if (tipsOut.code === 0) {
+    const tips = new Map(tipsOut.out.split('\n').map((l) => l.trim().split(' ')).filter((w) => w.length === 2).map(([sha, name]) => [name!, sha!] as [string, string]));
+    const base = headRef.code === 0 && headRef.out.trim() ? headRef.out.trim() : ['origin/main', 'origin/master'].find((n) => tips.has(n)) ?? null;
+    const sup = supersededBy(full, br.out.split('\n').map((l) => l.trim()).filter(Boolean), tips, base);
+    if (sup) {
+      const why = `superseded: branch ${sup.branch} is now at ${sup.tip.slice(0, 7)}`;
+      writeSync(io.fd, `runner: ${why}; this job at ${full.slice(0, 7)} is not run\n`);
+      return { state: 'error', exit_code: null, text: why, superseded: true };
+    }
+  }
   // #3776: a link a job left in the worktree (a junction over a tracked folder survives checkout --force on Windows) would
   // let the clean delete what it points at, outside the slot. Every link goes first; the checkout puts tracked ones back.
   const links = dropLinks(dir);
@@ -637,6 +653,18 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string): Promise<Draft>
   return stop.aborted ? null : out;
 }
 
+/** #6430: is the sha one a branch has moved past? `held` is `git branch -r --contains` (origin/x lines), tips every origin
+ *  branch's head, base the default branch (null: unknown). Not superseded when any branch tip is the sha (it is current
+ *  somewhere), or when the default branch holds it (a main commit, or a merged one, is run on purpose: main always moves and
+ *  every feature branch holds the main commits it grew from). Else the first holder by name, with its tip. */
+export function supersededBy(sha: string, held: string[], tips: Map<string, string>, base: string | null): { branch: string; tip: string } | null {
+  for (const t of tips.values()) if (t === sha) return null;
+  if (base !== null && held.includes(base)) return null;
+  const n = held.filter((h) => !h.includes(' -> ') && h !== base).sort()[0];
+  const tip = n === undefined ? undefined : tips.get(n);
+  return n !== undefined && tip !== undefined ? { branch: n.replace(/^origin\//, ''), tip } : null;
+}
+
 /** job_finish. A board that cannot be reached, or answers with anything but a refusal (too many connections, a
  *  restart: a connection, serialization, resource, operator or transaction-state SQLSTATE: classes 08 40 53 57 25), is retried every 30 s until the finish lands or the job is no longer this runner's
  *  running job ('gone': it ended on the board, e.g. cancelled just before). A refusal (a `raise`, P0001) gets one resend: the summary becomes a pointer to the log (and the
@@ -647,7 +675,8 @@ export async function finish(board: Board, runner: string, id: number, r: Result
   let { exit_code, summary } = r;
   for (;;) {
     try {
-      return await board('job_finish', { id, runner, state: r.state, exit_code, summary }) === true ? 'done' : 'gone';
+      // #6430: a superseded job never ran: job_supersede ends it cancelled (a board from before it lacks the function and the end is given up)
+      return await (r.superseded ? board('job_supersede', { id, runner, reason: summary }) : board('job_finish', { id, runner, state: r.state, exit_code, summary })) === true ? 'done' : 'gone';
     } catch (e: any) {
       if (e?.name === 'PostgresError' && e.code !== 'P0001' && !/^(08|40|53|57|25)/.test(e.code ?? '')) {
         say(`job #${id}: the board cannot take its end (${e.message}); giving up, it stays running until the next runner start`);

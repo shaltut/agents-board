@@ -6789,6 +6789,8 @@ drop function if exists cb.job_get cascade;
 drop function if exists cb.jobs_list cascade;
 drop function if exists cb.jobs_ended cascade;
 drop function if exists cb.job_cancel cascade;
+drop function if exists cb.job_cancel_many cascade;
+drop function if exists cb.job_supersede cascade;
 drop function if exists cb.runner_hello cascade;
 drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
@@ -7060,6 +7062,65 @@ begin
   perform pg_notify('cb_jobs', id::text);
   -- a lead or Ahmed cancelled it: the requester may be waiting on its end. Last: cb.tell sets the actor to runner.
   if j.requester is distinct from a then perform cb._job_tell(j); end if;
+end $$;
+
+-- #6430: cancel queued jobs in bulk, with job_cancel's permissions per job (the requester, the project's lead, Ahmed from the
+-- dashboard). One of: sha (a prefix of 7 to 40 hex), a card, or stale = the caller's own queued jobs that a newer job of its own
+-- has superseded (same project, repo, recipe, parameters and card, another sha, not itself cancelled). Queued jobs only: a running
+-- one is cb job cancel <id>. A job the caller may not cancel is returned in left, not refused. Each requester is told once.
+create function cb.job_cancel_many(sha text default null, task_id bigint default null, stale boolean default false, actor text default null)
+returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); j cb.jobs; gone jsonb := '[]'::jsonb; kept jsonb := '[]'::jsonb; who text; ids text; one jsonb;
+        asked boolean := coalesce(stale, false);
+begin
+  if (sha is not null)::int + (task_id is not null)::int + asked::int <> 1 then raise exception 'give one of --sha, --card or --mine-stale'; end if;
+  if sha is not null then
+    sha := lower(trim(sha));
+    if sha !~ '^[0-9a-f]{7,40}$' then raise exception 'sha must be 7 to 40 hex characters'; end if;
+  end if;
+  for j in select x.* from cb.jobs x
+            where x.state = 'queued' and (sha is null or x.sha like sha || '%') and (task_id is null or x.task_id = task_id)
+              and (not asked or (x.requester = a and exists (
+                    select 1 from cb.jobs n where n.requester = a and n.project = x.project and n.repo = x.repo and n.recipe = x.recipe
+                       and n.params = x.params and n.task_id is not distinct from x.task_id and n.id > x.id and n.sha <> x.sha and n.state <> 'cancelled')))
+            order by x.id for update of x loop
+    one := jsonb_build_object('id', j.id, 'project', j.project, 'repo', j.repo, 'recipe', j.recipe, 'sha', j.sha, 'requester', j.requester, 'task_id', j.task_id);
+    if (cb._is_dashboard() and a = 'ahmed') or j.requester = a or cb._is_lead(a, j.project) then
+      update cb.jobs x set state = 'cancelled', summary = 'cancelled by ' || a, finished_at = now() where x.id = j.id;
+      perform pg_notify('cb_jobs', j.id::text);
+      gone := gone || one;
+    else
+      kept := kept || one;
+    end if;
+  end loop;
+  -- last: cb.tell sets the actor to runner. One message to each requester that did not cancel its own
+  for who, ids in select g ->> 'requester', string_agg('#' || (g ->> 'id'), ', ' order by (g ->> 'id')::bigint)
+                    from jsonb_array_elements(gone) g where g ->> 'requester' is distinct from a group by 1 loop
+    begin
+      perform cb.tell(who, format('%s cancelled your queued job(s) %s', a, ids), 'runner');
+    exception when others then null;
+    end;
+  end loop;
+  return jsonb_build_object('cancelled', gone, 'left', kept);
+end $$;
+
+-- #6430: a runner that claimed a job and found its sha superseded (the branch it was queued on has moved past it) ends it without
+-- running it: cancelled, the reason as its summary, and the requester told. Only from running, and only by the runner that holds it.
+create function cb.job_supersede(id bigint, runner text, reason text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare j cb.jobs; hit text;
+begin
+  perform cb._runner_only();
+  if length(coalesce(reason, '')) > 1000 then raise exception 'reason is over 1000 characters'; end if;
+  hit := cb._sensitive(reason);
+  if hit is not null then raise exception 'the reason looks like %; the board keeps no such text', hit; end if;
+  update cb.jobs x set state = 'cancelled', summary = job_supersede.reason, finished_at = now()
+   where x.id = job_supersede.id and x.state = 'running' and x.runner = job_supersede.runner returning x.* into j;
+  if not found then return false; end if;
+  perform pg_notify('cb_jobs', j.id::text);
+  perform cb._job_tell(j);
+  return true;
 end $$;
 
 -- slots, db_lanes (#4527): what this runner runs at once, as it started (the board setting, else runner.json); a runner
