@@ -101,8 +101,9 @@ const BUDGET_MS = 6000;
  *  pane that does (looked at in order: panes showing this session, panes of this kind, the rest; a pane showing another session
  *  is still looked at, as a swapped seat's own pane may show its previous occupant's); stale names the env pane. Refused, saying
  *  what to do, only when every pane answered and none runs it. With the session only: the one other pane showing it, else the
- *  env pane. herdr not answering, no identity, an env pane herdr no longer lists, or the deadline: the env pane, as before (a
- *  hiccup never refuses a bind; a gone pane is the moved-pane rules'). */
+ *  env pane. herdr not answering, no identity, or the deadline: the env pane, as before (a hiccup never refuses a bind). #6777: an
+ *  env pane herdr no longer lists is searched the same way (a Claude seat has no moved-pane rules to find it again), and is
+ *  never refused: no pane found keeps it, for the moved-pane rules of agents herdr reaches by name. */
 export function ownPane(o: { pane: string; kind: string; self: Self | null; run: Run; budget?: number; clock?: () => number }): { pane: string; stale?: string } {
   const { pane, self } = o;
   if (!pane || !self || (!self.pid && !self.session)) return { pane };
@@ -116,7 +117,7 @@ export function ownPane(o: { pane: string; kind: string; self: Self | null; run:
   } catch { return { pane }; }
   if (!Array.isArray(panes)) return { pane };
   const sess = (p: any): string | undefined => (typeof p?.agent_session?.value === 'string' && p.agent_session.value) || undefined;
-  if (!panes.some((p) => p?.pane_id === pane)) return { pane };
+  const listed = panes.some((p) => p?.pane_id === pane);
   const ids = (f: (p: any) => boolean) => panes.filter((p) => typeof p?.pane_id === 'string' && p.pane_id !== pane && f(p)).map((p) => p.pane_id as string);
   const showing = self.session ? ids((p) => sess(p) === self.session) : [];
   if (!self.pid) return showing.length === 1 ? { pane: showing[0], stale: pane } : { pane };
@@ -131,7 +132,7 @@ export function ownPane(o: { pane: string; kind: string; self: Self | null; run:
       return info.shell_pid === self.pid || info.foreground_processes.some((x: any) => x?.pid === self.pid);
     } catch { return null; }
   };
-  if (holds(pane) !== false) return { pane };
+  if (listed && holds(pane) !== false) return { pane };
   const order = [...new Set([...showing, ...ids((p) => p.agent === o.kind), ...ids(() => true)])];
   let sure = true;
   for (const id of order) {
@@ -139,7 +140,7 @@ export function ownPane(o: { pane: string; kind: string; self: Self | null; run:
     if (h === true) return { pane: id, stale: pane };
     if (h === null) sure = false;
   }
-  if (!sure) return { pane };
+  if (!sure || !listed) return { pane };
   throw new Error(`this shell's HERDR_PANE_ID ${pane} is another agent's pane (herdr shows other processes there), and no pane runs this agent's process. ` +
     `Find this session's pane in herdr pane list${self.session ? ` (its agent_session may be ${self.session.slice(0, 8)}...)` : ''}, then run this again as HERDR_PANE_ID=<pane> cb ...`);
 }
