@@ -32,6 +32,15 @@ const MERGES = [
   'npx tsx cli/cb.ts merge-green claude-board --go',
   '& cb merge-green claude-board --go',
   'cd C:\\w\\x; cb merge-green claude-board --go',
+  // the seat's own role decides, never what the command says about who it is (rv448: the board's reads take the actor as given,
+  // and cb's CB_ROLE check reads the env)
+  'CB_ACTOR= cb merge-green claude-board --go',
+  'env -u CB_ACTOR cb merge-green claude-board --go',
+  'env CB_ACTOR=orch@pc cb merge-green claude-board --go',
+  "$env:CB_ACTOR='orch@pc'; cb merge-green claude-board --go=true",
+  'cb.exe merge-green claude-board --go',
+  'bin/cb merge-green claude-board --go',
+  'C:\\w\\x\\bin\\cb.cmd merge-green claude-board --go',
   'bash -c "cb merge-green claude-board --go"',
   'pwsh -Command "cb merge-green claude-board --go"',
 ];
@@ -43,6 +52,18 @@ test('cb merge-green with --go is refused for every role but the lead, as gh pr 
     if (r.allow || !/cb merge-green --go merges pull requests/.test(String(r.reason))) wrong.push(`${role}: ${c} -> ${r.allow ? 'allowed' : r.reason}`);
   }
   assert.deepEqual(wrong.slice(0, 5), []);
+});
+
+// changing CB_ROLE is refused by its own rule for every role, the lead too (it is what makes the pane a seat)
+const ROLE_CHANGES = [
+  'CB_ROLE= cb merge-green claude-board --go --as orch@pc',
+  'CB_ROLE=lead CB_ACTOR=orch@pc cb merge-green claude-board --go',
+  'env -u CB_ROLE cb merge-green claude-board --go',
+  'env CB_ROLE=lead cb merge-green claude-board --go',
+  "$env:CB_ROLE='lead'; cb merge-green claude-board --go",
+];
+test('a cb merge-green --go that changes CB_ROLE on its way is refused for all 7 roles', () => {
+  for (const c of ROLE_CHANGES) for (const role of [...NOT_LEAD, 'lead']) assert.equal(run(role, c).allow, false, `${role}: ${c}`);
 });
 
 test('the lead may merge on green', () => {
