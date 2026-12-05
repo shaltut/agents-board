@@ -54,6 +54,20 @@ test('withConnectRetry: a refused statement is sent again with backoff until it 
   assert.equal(sql.end(), 'ended'); assert.deepEqual(sql.binding, { actor: 'W1' });
 });
 
+// #6669: a 429 says when to come back (Retry-After). Every seat of a machine was refused at once, so each waits that and a
+// random spread on top (up to half of it again plus 1 s), not 0.5/1/2/4 s in lockstep; a wait past the budget is not slept
+test('withConnectRetry: a refusal with Retry-After waits that plus a random spread; one past the budget gives up at once', async () => {
+  const busy = (s: number) => Object.assign(new Error(`the board did not take the call (429: try again in ${s} s)`), { code: 'CB_NOT_RUN', retryAfter: s });
+  for (const [r, want] of [[0, 2000], [0.5, 2000 + 1000], [0.9999, 2000 + Math.floor(0.9999 * 2001)]] as const) {
+    const c = clock(), { db } = fake([busy(2), [{ ok: 1 }]]);
+    assert.deepEqual(await withConnectRetry(db, { ...c, random: () => r })`select 1`, [{ ok: 1 }]);
+    assert.deepEqual(c.slept, [want]);
+  }
+  const c = clock(), { db, calls } = fake([busy(11), ['late']]);
+  await assert.rejects(withConnectRetry(db, { ...c, random: () => 0 })`select 1`, (e: any) => e.retryAfter === 11);
+  assert.deepEqual([c.slept, calls.length], [[], 1]);
+});
+
 test('withConnectRetry: a statement that may have been sent is never sent again', async () => {
   for (const e of [err('ECONNRESET'), err('ETIMEDOUT', 'read'), err('CONNECTION_CLOSED'), err('RELAY_LOST')]) {
     const c = clock(), { db, calls } = fake([e, ['twice']]);
