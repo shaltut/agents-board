@@ -1312,9 +1312,10 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
       if (kind) {
         // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
         let runs = w[i].slice(gluedLength(raw[i], w[i]));
-        // (one plain word stands for that text, so what follows keeps the place it had: PowerShell's "e`$x" is no command $x).
-        // A string that starts its segment is the command word itself: read whole, as before
-        // A word glued to the substitution ("$name`.txt", "$p-$(x)") stays, so the cut is at the start of that word
+        // #6375: an argument that only expands ('expands') runs its substitutions alone: the text before the first is cut and a plain
+        // word _ stands in its place, so the substitution keeps its place as an argument ("$r: $(gh ...)" holds no program $r:).
+        // A word glued to the substitution ("$name`.txt", "$p-$(x)") stays, so the cut is at the start of that word. A string
+        // that starts its segment is the command word itself: read whole, as before
         let at = kind === 'expands' && i > 0 ? runs.search(/\$\(| \$ /) : -1;
         if (at > 0 && /\S/.test(runs[at - 1])) at = Math.max(runs.lastIndexOf(' ', at - 1), runs.lastIndexOf('\t', at - 1)) + 1;
         if (at > 0) runs = `_ ${runs.slice(at)}`;
