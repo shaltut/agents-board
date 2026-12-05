@@ -513,7 +513,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     }
     full = merge;
     const asked = SHA.test(j.sha) && !/^0+$/.test(j.sha) && !parents[1]!.startsWith(j.sha.toLowerCase());
-    note.text = `PR #${pr} merge ${merge.slice(0, 12)} = base ${parents[0]!.slice(0, 12)} + head ${parents[1]!.slice(0, 12)}${asked ? ` (the PR head moved since it was queued at ${j.sha.slice(0, 12)})` : ''}. `;
+    // #6438: all three in full: a QA result cites them, and 12 characters name no commit a reader can check out
+    note.text = `PR #${pr} merge ${merge} = base ${parents[0]} + head ${parents[1]}${asked ? ` (the PR head moved since it was queued at ${j.sha})` : ''}. `;
   }
   // #3776: a link a job left in the worktree (a junction over a tracked folder survives checkout --force on Windows) would
   // let the clean delete what it points at, outside the slot. Every link goes first; the checkout puts tracked ones back.
