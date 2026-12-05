@@ -65,6 +65,15 @@ test('loadConfig refuses a misspelled key, an empty install and an optional cwd 
   assert.ok(example());
 });
 
+// #6697: a recipe whose run may skip every test, or find none (a smoke that skips off its platform), says so in runner.json
+test('passIfNothingRan is a boolean, false unless given', () => {
+  const base = JSON.parse(cfgWith({ steps: [['a']] }));
+  const withRecipe = (r: object) => { const c = structuredClone(base); Object.assign(c.projects.p.recipes.r, r); return JSON.stringify(c); };
+  assert.equal(loadConfig(withRecipe({})).projects.p!.repos.main!.recipes.r!.passIfNothingRan, false);
+  assert.equal(loadConfig(withRecipe({ passIfNothingRan: true })).projects.p!.repos.main!.recipes.r!.passIfNothingRan, true);
+  assert.throws(() => loadConfig(withRecipe({ passIfNothingRan: 'yes' })), /projects\.p\.recipes\.r\.passIfNothingRan: must be true or false/);
+});
+
 test('checkParams refuses flag- and path-shaped values and the pattern', () => {
   const test_ = example().projects.iris!.repos.main!.recipes.test!;
   const bad = (files: string[]) => checkParams(test_, { app: ['claims-api'], files });
@@ -293,7 +302,7 @@ test('boardHello: a board older than the runner keeps runner.json and the 3-argu
   let r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
   assert.deepEqual([r.cfg.slots, r.cfg.dbLanes, r.ended, r.fromBoard], [12, 2, 3, true]);
   const sent = f.calls[1]!.args;
-  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused, sent.caps], [12, 2, null, ['pr', 'fresh']]);
+  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused, sent.caps], [12, 2, null, ['pr', 'localmerge', 'fresh', 'train']]);
   assert.equal(f.calls.length, 2, 'one hello on a board that takes it');
   // a setting runner.json cannot take (9 lanes on a file with one shared stack): runner.json's counts, and the reason
   // in the hello for the page

@@ -9,6 +9,7 @@ import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import { agyPreseed } from './trust.ts';
 import { join } from 'node:path';
 import { checkedEffort } from './effort.ts';
+import { refuseTooBig, sendInParts } from './herdr-prompt.ts';
 
 const STATES = new Set<string>(['idle', 'working', 'blocked', 'done']);
 const CLAUDE_ALIASES = new Set(['opus', 'sonnet', 'haiku', 'fable']);
@@ -81,10 +82,15 @@ export function createAgyAdapter(run: Runner): AgentAdapter {
     // relay keeps the message. A leading "-" is safe: herdr takes it as the text (run against a missing agent, which
     // answered agent_not_found, not a usage error). A leading "/" opening slash autocomplete was fixed in agy 1.1.9
     // (report E); not re-checked on a live 1.5.17.
-    async deliver(seat, text) {
+    // #6667: a long text goes in parts (one herdr argument has a size limit), each queued on its own, in order.
+    async deliver(seat, text, opts) {
       if (!seat.herdrName) throw new Error('no herdr agent name for this seat');
-      const r = run(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, text], 30_000);
-      if (!ok(r)) throw new Error(`herdr agent prompt failed: ${String(r.error?.message ?? r.stderr ?? r.stdout ?? '').trim().slice(0, 200)}`);
+      const name = seat.herdrName;
+      return sendInParts(text, opts?.raw, (part) => {
+        const r = run(seat.herdr ?? null, ['agent', 'prompt', name, part], 30_000);
+        refuseTooBig(r);
+        if (!ok(r)) throw new Error(`herdr agent prompt failed: ${String(r.error?.message ?? r.stderr ?? r.stdout ?? '').trim().slice(0, 200)}`);
+      });
     },
 
     // `herdr agent get`: exit 0 running, agent_not_found gone, anything else unknown (counts as alive: never kill a healthy relay).

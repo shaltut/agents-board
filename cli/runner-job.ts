@@ -11,10 +11,11 @@ import { pgCtl } from '../db/pg.ts';
 import type { Board } from './runner-board.ts';
 import { checkParams, expand, jobCwd, jobEnv, missingPaths, recipeFolder, relPaths, type RunnerConfig } from './recipes.ts';
 import { dropLinks } from './slot-links.ts';
-import { afterCounts, cut, logTail, mask, summarize } from './summary.ts';
+import { afterCounts, cut, logTail, mask, nothingRan, summarize } from './summary.ts';
 import { retryEbusy } from './test-retry.ts';
 import { processOutput, PROCESS_INSPECT_MS } from './process-output.ts';
 import { reapWindows, stopOwnedWindows, type ReapRoot } from './runner-reap.ts';
+import { mergeOnMain } from './runner-merge.ts';
 
 const WIN = process.platform === 'win32';
 const SHA = /^[0-9a-f]{7,40}$/;
@@ -36,7 +37,7 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   try { return await mine; } finally { if (cacheLocks.get(key) === mine) cacheLocks.delete(key); }
 }
 
-export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; fresh?: unknown };
+export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; fresh?: unknown; train?: unknown };
 // requeue (#6368): the job's DB lane could not start its test stack because a host port is taken; the runner hands the job back
 // to the queue (job_requeue) and sets the lane aside. state and summary are what an older board would be told (an error).
 // superseded (#6430): the board already ended the job (cb.job_supersede answered 'superseded': a newer job covers its sha) and it was
@@ -344,8 +345,10 @@ export async function stackUp<R extends Step>(up: () => Promise<{ r: R; out: str
 // dockerInfo: the Docker-is-running probe, for a test with no Docker
 // supersede (#6430): asks the board to end a job whose branch moved on: 'superseded' when it did (a newer job covers the sha), else
 // the job runs. Absent (a test, a runner without a board call): the job runs.
+// recordMerge (#6652): tells the board the default branch's tip and the PR head a PR job's merge was built from, before the recipe runs. It never
+// throws (the caller logs a failure): the job runs on, and a job with none recorded is no proof for merge-on-green
 type RunOpts = { cfg: RunnerConfig; home: string; slot: number; lane?: number; stop: AbortSignal; stackTurn?: StackTurn; cacheCloneMs?: number; cacheRetryMs?: number; dockerInfo?: string[];
-  supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'> };
+  supersede?: (branch: string, tip: string) => Promise<'superseded' | 'run' | 'gone'>; recordMerge?: (base: string, head: string) => Promise<void> };
 export async function runJob(j: JobRow, o: RunOpts): Promise<Result | null> {
   const log = join(o.home, 'logs', `${j.id}.log`);
   const io: Io = { fd: -1, pids: join(o.home, 'state', `slot-${o.slot}.pids`), nostart: join(o.home, 'state', `slot-${o.slot}.nostart`), live: new Map(), headers: new Set() };
@@ -380,6 +383,11 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   if (typeof j.sha !== 'string' || !SHA.test(j.sha) || !p || !recipe || !isLists(j.params)) return err('error: bad job row');
   const pr = j.pr === undefined || j.pr === null ? null : Number.isSafeInteger(j.pr) && (j.pr as number) > 0 ? (j.pr as number) : undefined;
   if (pr === undefined) return err('error: bad job row');
+  // #6647: a train is 2 to 10 distinct PR numbers and no single pr (the board's own rule, checked again: the row is not trusted)
+  const train = j.train === undefined || j.train === null ? null
+    : Array.isArray(j.train) && j.train.length >= 2 && j.train.length <= 10 && j.train.every((n) => Number.isSafeInteger(n) && n > 0)
+      && new Set(j.train).size === j.train.length && pr === null ? (j.train as number[]) : undefined;
+  if (train === undefined) return err('error: bad job row');
   // #4338: a path given from the repo root counts as the same path from the recipe's folder
   const params = relPaths(recipe, j.params);
   const bad = checkParams(recipe, params);
@@ -514,7 +522,13 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     if (ls.code !== 0 && ls.code !== 2) return err('error: could not fetch from origin');
   }
   let full: string;
-  if (pr === null) {
+  if (train) {
+    const t = await mergeOnMain(git, train, stop);
+    if (t === null) return null;
+    if ('error' in t) return err(t.error);
+    full = t.merge;
+    note.text = t.note;
+  } else if (pr === null) {
     const rv = await git(['rev-parse', '--verify', '--quiet', `${j.sha}^{commit}`], true);
     if (stop.aborted) return null;
     if (rv.code !== 0) return err('error: push it first');
@@ -541,49 +555,21 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       }
     }
   } else {
-    // #6388: GitHub's merge ref of the pull request (refs/pull/<n>/merge: the base tip merged with the head). Kept outside
-    // refs/remotes, so the merge commit itself never counts as "on a branch". The trust gate is on its two parents: each must
-    // be on a branch of origin (a fork's head is on none), so the job runs only code this repo's branches already hold
-    const pf = await git(['fetch', '--no-tags', 'origin', `+refs/pull/${pr}/merge:refs/cb-pr/${pr}`]);
+    // #6652: the PR head merged on the current origin main, built in the runner (mergeOnMain, a train of one, #6647). GitHub's
+    // refs/pull/<n>/merge is never read: GitHub makes it when it gets to it, and one sat on a main 234 files behind while gh still said
+    // MERGEABLE. The head must be on a branch of origin (#6388: a fork's is on none); main was fetched just above. Commits only: the
+    // link drop, checkout and clean below then bring the slot to the merge
+    const t = await mergeOnMain(git, [pr], stop);
+    if (t === null) return null;
+    if ('error' in t) return err(t.error);
+    full = t.merge;
+    const head = t.heads[0]!.sha;
+    writeSync(io.fd, `runner: PR #${pr}: head ${head}, origin/${t.branch} ${t.base}, merge ${full}\n`);
+    // all three in full (#6438): a result cites them, and 12 characters name no commit a reader can check out
+    const asked = SHA.test(j.sha) && !/^0+$/.test(j.sha) && !head.startsWith(j.sha.toLowerCase());
+    note.text = `PR #${pr} merge ${full} = base ${t.base} + head ${head} (the head merged on origin/${t.branch} by the runner)${asked ? ` (the PR head moved since it was queued at ${j.sha})` : ''}. `;
+    await o.recordMerge?.(t.base, head);
     if (stop.aborted) return null;
-    if (pf.code !== 0) return err(`error: PR #${pr} has no merge ref on origin (it conflicts with its base, or GitHub has not computed it yet): rebase it or try again in a minute`);
-    const ps = await git(['rev-list', '--parents', '-n', '1', `refs/cb-pr/${pr}`], true);
-    if (stop.aborted) return null;
-    const [merge, ...parents] = ps.out.trim().split(/\s+/);
-    if (ps.code !== 0 || !merge || parents.length !== 2 || ![merge, ...parents].every((x) => /^[0-9a-f]{40}$/.test(x))) {
-      return err(`error: the merge ref of PR #${pr} is not a merge of two commits: it is not run`);
-    }
-    for (const x of parents) {
-      const on = await git(['for-each-ref', '--count=1', '--contains', x, '--format=%(refname)', 'refs/remotes/origin/'], true);
-      if (stop.aborted) return null;
-      if (on.code !== 0 || !on.out.trim()) return err(`error: PR #${pr} is not from a branch of this repo (its head or base is on no branch of origin: a fork, or a deleted branch): its merge ref is not run`);
-    }
-    full = merge;
-    const asked = SHA.test(j.sha) && !/^0+$/.test(j.sha) && !parents[1]!.startsWith(j.sha.toLowerCase());
-    // #6438: all three in full: a QA result cites them, and 12 characters name no commit a reader can check out
-    const line = `PR #${pr} merge ${merge} = base ${parents[0]} + head ${parents[1]}${asked ? ` (the PR head moved since it was queued at ${j.sha})` : ''}. `;
-    // #6438: GitHub's merge ref can be stale: its base is a commit the base branch has moved past (the branch just fetched above). The
-    // PR's base branch is not told to the runner: the default branch when it holds the base commit, else another origin branch that does
-    const named = async (args: string[]) => {
-      const r = await git(['for-each-ref', ...args, '--format=%(refname:lstrip=3)', 'refs/remotes/origin/'], true);
-      return r.code === 0 ? r.out.split('\n').map((l) => l.trim()).filter((l) => l && l !== 'HEAD') : [];
-    };
-    const known = await originBranches(git);
-    const onBase = await named(['--contains', parents[0]!]);
-    const onHead = await named(['--contains', parents[1]!]);
-    if (stop.aborted) return null;
-    const stale = known ? staleBase(parents[0]!, onBase, onHead, known.tips, known.dflt) : null;
-    let warn = '';
-    if (stale) {
-      const cnt = await git(['rev-list', '--count', `${parents[0]}..${stale.tip}`], true);
-      if (stop.aborted) return null;
-      const behind = cnt.code === 0 ? Number(cnt.out.trim()) : NaN;
-      // the base branch is a guess (the default one first): a PR into another branch may be current, which the words say
-      warn = `STALE BASE: base ${parents[0]} is ${Number.isInteger(behind) ? `${behind} commit${behind === 1 ? '' : 's'}` : 'some commits'} behind origin/${stale.branch} ${stale.tip}${stale.branch === known!.dflt ? ' (default branch)' : ''}. `;
-    }
-    note.text = warn + line;
-    if (warn) writeSync(io.fd, `runner: ${warn}\n`);
-    if (warn && j.fresh === true) return { state: 'failed', exit_code: null, text: `stale merge ref: re-queue after gh pr view ${pr} --json mergeable` };
   }
   // #3776: a link a job left in the worktree (a junction over a tracked folder survives checkout --force on Windows) would
   // let the clean delete what it points at, outside the slot. Every link goes first; the checkout puts tracked ones back.
@@ -724,7 +710,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
         // of the counts, so the board's 1000-char cut takes the counts first. No failing name anywhere either: counts
         // are last-wins, so an earlier block that failed shows only in its names
         const s = summarize(view ?? tail(from));
-        const text = s.failed === 0 && s.named === 0
+        // #6697: vitest without passWithNoTests exits 1 when no file matched: say that, not "no test failed"
+        const text = s.none ? `${nothingRan(s)} ${s.text}` : s.failed === 0 && s.named === 0
           ? `step ${i + 1} of ${recipe.steps.length} (${basename(a[0]!)}) exited ${r.code}, but no test failed. Its last lines:\n${afterCounts(tail(at)) || '(no output)'}\n${s.text}`
           : s.text;
         out = { state: 'failed', exit_code: r.code, text };
@@ -733,7 +720,10 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     }
     if (out === undefined) {
       const s = summarize(view ?? tail(from));
-      out = s.ran === 0 ? { state: 'failed', exit_code: 0, text: `no tests ran: ${s.text}` } : { state: 'passed', exit_code: 0, text: s.text };
+      // #6697: every test skipped (a DB test without DATABASE_URL), no test file found, or no test at all is not a pass, unless the
+      // recipe says such a run is fine (runner.json passIfNothingRan)
+      const none = recipe.passIfNothingRan ? null : nothingRan(s);
+      out = none ? { state: 'failed', exit_code: 0, text: `${none} ${s.text}` } : { state: 'passed', exit_code: 0, text: s.text };
     }
   } finally {
     await down();
@@ -748,33 +738,16 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
   return stop.aborted ? null : out;
 }
 
-/** #6430, #6438: the branches of origin as the superseded check and the stale-base check both read them: every branch's tip by name
+/** #6430: the branches of origin as the superseded check reads them: every branch's tip by name
  *  (without refs/remotes/origin/; refs/remotes/origin/ alone, so a ref an earlier job planted under another remote's name never counts),
- *  and the default branch (origin/HEAD, else main or master; null: unknown). null when the branches cannot be listed. */
+ *  and the default branch (main, else master; null: neither). Never origin/HEAD: a job's code owns the slot's .git between the runner's
+ *  calls and the fetch never rewrites that symref, so a job could repoint it. null when the branches cannot be listed. */
 export async function originBranches(git: (args: string[], capture?: boolean) => Promise<{ code: number | null; out: string }>): Promise<{ tips: Map<string, string>; dflt: string | null } | null> {
   const list = await git(['for-each-ref', '--format=%(objectname) %(refname:lstrip=3)', 'refs/remotes/origin/'], true);
   if (list.code !== 0) return null;
   const tips = new Map(list.out.split('\n').map((l) => l.trim().split(' ')).filter((w) => w.length === 2 && w[1] !== 'HEAD').map(([sha, name]) => [name!, sha!] as [string, string]));
-  const head = await git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], true);
-  const dflt = head.code === 0 && head.out.trim() ? head.out.trim().replace(/^origin\//, '') : ['main', 'master'].find((n) => tips.has(n)) ?? null;
+  const dflt = ['main', 'master'].find((n) => tips.has(n)) ?? null;
   return { tips, dflt };
-}
-
-/** #6438: is the merge ref's base commit behind its base branch? onBase / onHead are the origin branches (by name) holding the merge
- *  ref's first / second parent, tips every origin branch's head, dflt the default branch (null: unknown). The PR's own base branch is
- *  not told to the runner, so the default branch is judged first and alone when it holds the base: a leftover branch or a release
- *  branch still at the old base must not make a stale ref current, and the default branch counts even when it also holds the head (a
- *  merged PR). Only when it does not hold the base are the other branches read: not the head's own, current (null) when one's tip
- *  is the base, else the first by name. Stale: the branch and its tip. */
-export function staleBase(base: string, onBase: string[], onHead: string[], tips: Map<string, string>, dflt: string | null): { branch: string; tip: string } | null {
-  if (dflt !== null && onBase.includes(dflt)) {
-    const tip = tips.get(dflt);
-    return tip === undefined || tip === base ? null : { branch: dflt, tip };
-  }
-  const cands = onBase.filter((n) => n !== 'HEAD' && !onHead.includes(n)).sort();
-  if (!cands.length || cands.some((n) => tips.get(n) === base)) return null;
-  const tip = tips.get(cands[0]!);
-  return tip === undefined ? null : { branch: cands[0]!, tip };
 }
 
 /** #6368: hands a job whose lane's port is taken back to the queue. True when the board queued it again; false when the caller

@@ -20,7 +20,8 @@ async function setup(prRunners: string[] = ['pc', 'mac']) {
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
   const pc = conn('cb-runner/pc'), mac = conn('cb-runner/mac');
   const test = { project: 'demo', recipe: 'test', params: {}, db: false };
-  const caps = (c: any, name: string) => (prRunners.includes(name) ? c.json(['pr']) : null);
+  // #6652: a runner runs PR jobs when it builds the merge itself (localmerge)
+  const caps = (c: any, name: string) => (prRunners.includes(name) ? c.json(['pr', 'localmerge']) : null);
   await pc`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${pc.json([test] as any)}, caps => ${caps(pc, 'pc')})`;
   await mac`select cb.runner_hello('mac', 'http://127.0.0.1:1', ${mac.json([test, { project: 'demo', recipe: 'itest', params: {}, db: true }] as any)}, caps => ${caps(mac, 'mac')})`;
   const session = conn('claude-session');
@@ -182,15 +183,15 @@ test('the ahead count of a pinned job leaves out jobs pinned to another runner',
 });
 
 // round 2 (PR 428 review): the schema is ahead of the runners for a while, and an old runner reads the sha and ignores the PR
-test('a PR job refuses a sha, in the board and in the CLI, saying it runs the merge GitHub made', async () => {
+test('a PR job refuses a sha, in the board and in the CLI, saying it runs its head merged on the current main', async () => {
   const { session } = await setup();
   await assert.rejects(session`select cb.job_add('demo', 'test', 'abcdef1', '{}'::jsonb, null, 'B1@mac', null, null, 12)`,
-    refusal(/a PR job runs the merge GitHub made, not a commit: leave --sha out/));
+    refusal(/a PR job runs its head merged on the current main, not a commit: leave --sha out/));
   const env = { HERDR_PANE_ID: 'p2', CB_MACHINE: 'mac', CB_ACTOR: '' };
   for (const args of [['--pr', '12'], ['--ref', 'refs/pull/12/merge']]) {
     const r = runCb(['run', 'test', '--sha', 'abcdef1', ...args], env);
     assert.notEqual(r.code, 0);
-    assert.match(r.err, /a PR job runs the merge GitHub made, not a commit: leave --sha out/);
+    assert.match(r.err, /a PR job runs its head merged on the current main, not a commit: leave --sha out/);
   }
 });
 

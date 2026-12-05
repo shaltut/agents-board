@@ -1,4 +1,5 @@
 // cb run / jobs / job: queue checks on the PC runner, read the queue and the logs. Logic lives here, cb.ts only dispatches.
+import { execFile } from 'node:child_process';
 import { call } from './board.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -44,7 +45,18 @@ export function recipesNone(list: { runners: { name: string; last_seen?: string 
 const oneRepo = (m: Map<string, string>) => m.size === 1 && m.has('main');
 const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 
-const sha7 = (j: any) => (j.pr ? `PR #${j.pr}` : String(j.sha).slice(0, 7));
+const sha7 = (j: any) => (Array.isArray(j.train) ? `train ${j.train.join(',')}` : j.pr ? `PR #${j.pr}` : String(j.sha).slice(0, 7));
+
+/** #6647: the files a pull request changes, as GitHub lists them (gh, in the repo of the current folder). The board refuses a train
+ *  whose PRs share one; the runner checks again from git, so a list GitHub cuts short is caught there. */
+function ghPrFiles(n: number): Promise<string[]> {
+  return new Promise((ok, fail) => {
+    execFile('gh', ['pr', 'view', String(n), '--json', 'files', '--jq', '.files[].path'], { timeout: 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (e, out, err) => {
+      if (e) fail(new Error(String(err || e.message).trim().split('\n')[0] || 'gh failed'));
+      else ok(String(out).split('\n').map((l) => l.trim()).filter(Boolean));
+    });
+  });
+}
 // the summary is the job's output, marked as in the board's message, unless the board wrote it (a cancel, a runner restart)
 const marked = (j: any) => (j.summary && j.state !== 'cancelled' && j.summary !== 'error: runner restarted' ? `${JOB_OUTPUT} ${j.summary}` : j.summary ?? '');
 // in a terminal the summary's continuation lines are indented (as the relay does), so none passes for a line of its own; the
@@ -77,7 +89,8 @@ export function pinProblem(j: any, runners: any[]): string | null {
   return null;
 }
 
-export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; fresh?: boolean; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number }): Promise<Result> {
+export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; fresh?: boolean; train?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number;
+  prFiles?: (pr: number) => Promise<string[]> }): Promise<Result> {
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
     const l = await call('jobs_list', { project: o.project }, sql);
@@ -94,21 +107,37 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (o.pr !== undefined && fromRef !== undefined && o.pr.replace(/^#/, '') !== fromRef) throw new Error(`--pr ${o.pr} and --ref ${o.ref} name different pull requests`);
   const prText = o.pr?.replace(/^#/, '') ?? fromRef;
   if (prText !== undefined && !/^[1-9]\d{0,8}$/.test(prText)) throw new Error('--pr needs a pull request number, e.g. cb run test --pr 12');
-  if (o.sha && prText !== undefined) throw new Error('a PR job runs the merge GitHub made, not a commit: leave --sha out (cb run <recipe> --pr <number>)');
-  if (!o.sha && prText === undefined) throw new Error('give the commit: --sha <sha> (git rev-parse HEAD; push it first), or a pull request: --pr <number>');
+  // #6647: a train of PRs merged onto main in the runner: 2 to 10 numbers, no --sha and no single --pr beside it
+  const train = o.train === undefined ? undefined : o.train.split(',').map((x) => x.trim().replace(/^#/, ''));
+  if (train && (train.length < 2 || train.length > 10 || !train.every((x) => /^[1-9]\d{0,8}$/.test(x)))) throw new Error('--train takes 2 to 10 pull request numbers, comma separated: cb run <recipe> --train 12,13');
+  if (train && prText !== undefined) throw new Error('--train and --pr do not go together: put the PR in the train (cb run <recipe> --train 12,13)');
+  if (train && o.sha) throw new Error('a train runs PR heads merged onto main, not a commit: leave --sha out (cb run <recipe> --train 12,13)');
+  if (o.sha && prText !== undefined) throw new Error('a PR job runs its head merged on the current main, not a commit: leave --sha out (cb run <recipe> --pr <number>)');
+  if (!o.sha && prText === undefined && !train) throw new Error('give the commit: --sha <sha> (git rev-parse HEAD; push it first), or a pull request: --pr <number> (several file-disjoint ones together: --train <pr,pr,...>)');
   if (o.fresh && prText === undefined) throw new Error('--fresh goes with --pr: a commit has no merge ref to be stale (cb run <recipe> --pr <number> --fresh)');
   const card = o.card?.replace(/^#/, ''); // #4724: cb prints ids as #42
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number');
+  // the board refuses two PRs that change the same file: it is given each PR's files (not kept)
+  let trainArgs = {};
+  if (train) {
+    const files: Record<string, string[]> = {};
+    for (const n of train) {
+      try { files[n] = await (o.prFiles ?? ghPrFiles)(Number(n)); } catch (e: any) {
+        throw new Error(`could not list the files of PR #${n} (${e?.message ?? e}): run cb run --train from a checkout of the repo, with gh signed in`);
+      }
+    }
+    trainArgs = { train: train.map(Number), train_files: files }; // only for a train: a board from before trains takes no such names
+  }
   let added: any;
   try {
-    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}) }, sql); // fresh only when asked: a board from before it takes no such name
+    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}), ...trainArgs }, sql); // fresh and train only when asked: a board from before them takes no such names
   } catch (e: any) {
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;
   }
   // #4527: nothing starts it for now: say so, or cb run --wait sits silent for its 30 minutes. A paused runner queues
   // nothing at all (#4943)
-  const queued = `job #${added.id} queued (${added.ahead} ahead)${added.pin ? `, pinned to ${shownRunner(added.pin)}` : ''}${added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
+  const queued = `job #${added.id} queued (${added.ahead} ahead)${added.pin ? `, pinned to ${shownRunner(added.pin)}` : ''}${Array.isArray(added.train) ? `, train ${added.train.join(',')}` : ''}${added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
   if (!o.wait) return { out: queued, json: added, code: 0 };
   if (!o.json) console.log(queued);
   // cb.job_finish sends no notice, so poll: LISTEN alone would miss the end

@@ -240,6 +240,7 @@ const keepFresh = setInterval(touch, 2000); // from the start: setting up can ou
 // rollout is one query: select application_name, count(*) from pg_stat_activity group by 1
 const CODE = [SELF, join(HERE, 'bridge.ts'), join(HERE, '..', 'server', 'db.ts'),
   join(HERE, 'agents', 'index.ts'), join(HERE, 'agents', 'claude.ts'), join(HERE, 'agents', 'opencode.ts'), join(HERE, 'agents', 'opencode2.ts'), join(HERE, 'agents', 'pi.ts'), join(HERE, 'relay-seat.ts'),
+  join(HERE, 'agents', 'codex.ts'), join(HERE, 'agents', 'agy.ts'), join(HERE, 'agents', 'herdr-prompt.ts'), // #6667: a delivery fix reaches running relays
   join(HERE, 'notice-hold.ts'), join(HERE, 'held-copy.ts'), // review 98 L4; #3221: HOLD_MS lives there; #4630
   join(HERE, 'board.ts'), join(HERE, '..', 'server', 'ops.ts'), join(HERE, '..', 'server', 'rpc.ts'), // #3222: every board call
   join(HERE, 'relay-board.ts'), join(HERE, 'transport.ts'), join(HERE, 'connect-retry.ts'), join(HERE, 'notice-wake.ts'),
@@ -360,11 +361,30 @@ async function effect<T>(run: () => Promise<T>): Promise<T> {
   try { return await p; } finally { effects.delete(p); }
 }
 const mark = (fn: string, args: Record<string, unknown>, db = board) => effect(() => call(fn, args, db));
+// #6667: a push that can never be delivered as it is (herdr could not even start: E2BIG). Its text's hash, so the same
+// lines are not tried again on every read (they were, 858 times in 6 h on one seat, with nothing to show for it); lines
+// that change are tried once more. faultOnBoard: cb.relay_fault may hold a fault (one this relay set, or an earlier relay
+// in this pane) that the next whole check clears.
+let undeliverable: string | undefined, faultOnBoard = true;
+const UNDELIVERABLE = new Error('the same lines that could not be delivered');
+async function cannotDeliver(text: string, e: Error) {
+  undeliverable = createHash('sha1').update(text).digest('hex');
+  faultOnBoard = true;
+  const why = e.message.slice(0, 120); // a system code and a size, never the text (cli/agents/herdr-prompt.ts)
+  log(`delivery can never succeed: ${why}; these lines are not tried again until they change; cb sessions shows the seat stuck`);
+  writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'DELIVERY_UNDELIVERABLE',
+    msg: 'agent delivery can never succeed as it is; not tried again until the lines change',
+    machine: M, pane: PANE, actor: seat.actor ?? null, agent: adapter.kind, release: codeNow()?.slice(0, 10), exit: 0 });
+  await call('relay_fault', { machine: M, pane: PANE, why }, board).catch((x: any) => log(`the board was not told: ${x?.code ?? x?.message}`));
+}
 const deliver = (...args: Parameters<typeof adapter.deliver>) => effect(async () => {
   if (stopping && !checkPushing) throw STOPPED;
+  if (undeliverable && createHash('sha1').update(args[1]).digest('hex') === undeliverable) throw UNDELIVERABLE;
   checkPushing = true;
   const started = Date.now();
-  const result = await adapter.deliver(...args);
+  let result: Awaited<ReturnType<typeof adapter.deliver>>;
+  try { result = await adapter.deliver(...args); }
+  catch (e: any) { if (e?.permanent === true) await cannotDeliver(args[1], e); throw e; }
   if (!result?.unconfirmed) return;
   // #5158: submission may already be in the input box. Acknowledge it once, keep serving later lines, and expose the
   // missing activity confirmation without logging the body or herdr's output (either may contain private text).
@@ -806,6 +826,11 @@ async function check(repairReceipt = false) {
       requireSeat();
       after = Number(i.last_event);
       if (!receipt) clearPasted();
+      // #6667: a whole check: whatever waited went through, so the seat is not stuck (a board without relay_fault: no fault)
+      if (faultOnBoard) {
+        faultOnBoard = false; undeliverable = undefined;
+        await call('relay_fault', { machine: M, pane: PANE, why: null }, board).catch(() => {});
+      }
       await sendCode();
     } while (again && !restarting && !stopping);
     // said once: without this line a log whose last words are a failure reads as a relay that died there (#4942)
@@ -816,6 +841,8 @@ async function check(repairReceipt = false) {
     }
   } catch (e: any) {
     if (e === STOPPED || leaving || lockPid() !== process.pid) { log('check stopped: relay leaving or seat lock taken'); return; }
+    // #6667: said once when it failed (cannotDeliver), and no early retry: the same lines would fail the same way
+    if (e === UNDELIVERABLE || e?.permanent === true) return;
     // board asleep or inbox busy: the next notify or poll retries. 42883: the board has no such function yet
     log(`check failed: ${e?.message}${e?.code === '42883' ? ' (the board is older than this code: deploy the board first)' : ''}`);
     // #4942: and sooner than the 30 s poll, after 2, 4, 8 and 16 s. Never once a push began: each retry would send it again
