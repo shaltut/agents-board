@@ -8841,7 +8841,8 @@ begin
       raise exception '% is a reviewer seat''s; % is %', k, a, coalesce('a ' || rl || ' seat', 'no seat with a role');
     elsif k = 'PASS' and rl is distinct from 'qa' then
       raise exception 'PASS is a qa seat''s; % is %', a, coalesce('a ' || rl || ' seat', 'no seat with a role');
-    elsif k = 'WORDS' and not (coalesce(cb._area(a), '') = 'words' or lower(split_part(a, '@', 1)) = 'words') then
+    -- #6671: exactly a live seat bound with --area words, or one named WORDS@<machine> (one @, upper case)
+    elsif k = 'WORDS' and not (cb.session_project_of(a) is not null and (coalesce(cb._area(a), '') = 'words' or a ~ '^WORDS@[^@]+$')) then
       raise exception 'WORDS is the words seat''s (bound with --area words, or named WORDS@<machine>); % is not it', a;
     end if;
     -- #6670: a GO counts toward a merge, so it is tied to a card: its project is the card's, and the card's holders are known
