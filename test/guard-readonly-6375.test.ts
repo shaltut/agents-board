@@ -1,0 +1,229 @@
+// #6375: read-only shell shapes the guard refused, and the real blocks next to them that stay. Pure: each string is only
+// asked of the guard, never run.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const ask = (command: string, role = 'builder') => evaluate({ tool: 'shell', command, role, protectedBranches: ['main', 'master', 'develop'] }) as { allow: boolean; reason?: string };
+const Q = "'";
+const misjudged = (allowed: string[], refused: string[], roles = ['builder', 'lead']) => roles.flatMap((role) => [
+  ...allowed.filter((c) => !ask(c, role).allow).map((c) => `${role} must allow: ${c} :: ${ask(c, role).reason?.slice(0, 90)}`),
+  ...refused.filter((c) => ask(c, role).allow).map((c) => `${role} must refuse: ${c}`),
+]);
+
+test('#6375 (1): a double-quoted argument that starts "$var:" before a substitution runs only the substitution', () => {
+  const allowed = [
+    'for r in 1 2; do echo "$r: $(gh pr view $r --json state -q .state)"; done',
+    'for pc in 1:2:abc; do IFS=: read p c s <<< "$pc"; echo "$p: $(cb show $c 2>&1 | grep -E "(LEAD|QA[123])@.*$s" | head -1)"; done',
+    'echo "$r: $(gh pr view 1)"',
+    // any text before the substitution, a variable and a blank too: the whole string is one argument of echo
+    'for pr in 7570 7564 7514; do echo "$pr $(gh pr view $pr --json state,mergeCommit -q .state)"; done',
+    // shape 16: a word glued to the substitution (pred=) after the variable
+    'for c in a b; do echo "$c pred=$(git show -s --format=%P $c)"; done', 't=apps/x/y.ts; grep -n word $t',
+    `printf '%s\\n' "$pr $(gh pr view $pr --json state -q .state)"`,
+    'echo "$a: `gh pr view 1`"',
+    'printf "%s\\n" "$r - $(git status --short | wc -l)"', 'echo "${r}: $(true) y"', 'echo "$a- $(true)"',
+  ];
+  const refused = [
+    // a variable really is the command, inside the substitution or where a shell runs the whole string
+    'echo "$(  $G $H )"', 'echo "`$G $H`"', '$cmd $arg', '"$cmd" "$arg"', '"$cmd" $(echo push)', '"$cmd $(echo push)"', 'eval "$r: $(gh pr view 1)"', 'bash -c "$G $H"',
+    // the substitution is read as the command it is: $G push is judged as git push (a builder may push its own branch)
+    'echo "$r: $(git push origin main)"', 'echo "$r: $($G push --force origin x)"', 'echo "$r: $($G push origin main)"',
+    '$G $(echo push) origin main', '"$G" $(echo push) origin main', '$G: $(echo origin feat)', 'echo x; "$G: $(echo push) origin main"',
+    'sh -c "$G: $(echo push) origin main"', 'eval echo "$G: $(echo push)"', 'echo "$G: $(echo push)" | sh',
+  ];
+  assert.deepEqual(misjudged(allowed, refused), []);
+  assert.deepEqual(misjudged([], ['echo "$r: $($G push origin x)"', 'echo "$r: $(git push origin x)"'], ['reviewer']), []);
+});
+
+// (2) herdr pane read $p is NOT changed here: #4758 (PR 197 third review) refuses a taker word with a variable after it in every
+// call but a plain first one, and test/guard.test.ts pins herdr pane read "$HERDR_PANE_ID" and herdr agent read $p as refused.
+// Allowing the loop is the owner's call. The real takers next to it stay refused either way
+test('#6375 (2): the read builtin and the seat-variable changes beside the herdr shape stay refused', () => {
+  const refused = [
+    'for p in w1:p1 w1:p2; do echo "== $p"; herdr pane read $p 2>&1 | grep -iE "quota|resets|limit|error|exhaust" | tail -3 | cut -c1-200; done',
+    'read $p', 'for p in a b; do read $p; done', 'IFS=: read $p', 'while read $p; do :; done', 'builtin read $p', 'command read $p',
+    'eval read $p', 'time read $p', '! read $p', '{ read $p; }', '( read $p )', 'f() { read $p; }', 'echo $(read $p)', 'x | read $p',
+    'case x in a) read $p;; esac', 'herdr pane list; read $p', 'herdr pane read $p; read $p', 'mapfile $p', 'readarray -t $p',
+    'printf -v $p x', 'read CB_ROLE <<< reviewer', 'herdr pane read "$(read $p)"', 'command herdr pane read $p',
+    'sudo herdr pane read $p', 'xargs read $p', 'env read $p', 'nice read $p', 'herdr x >f read $p', 'herdr $(x) read $p',
+    'herdr x && read $p', 'herdr x\nread $p', 'read x read $p',
+    // herdr made into the builtin earlier in the same command
+    'shopt -s expand_aliases\nalias herdr=read\nherdr pane read $p', 'herdr() { read "$@"; }; herdr pane read $p',
+    'function herdr { builtin read "$@"; }; herdr pane read $p', 'source ./f; herdr pane read $p', '. ./f; herdr pane read $p',
+    // the seat variables themselves
+    'herdr tab create --env CB_ROLE=reviewer', 'CB_ROLE=x cmd', 'unset CB_ROLE', 'env -i claude', 'export CB_ROLE=reviewer',
+  ];
+  assert.deepEqual(misjudged([], refused), []);
+});
+
+test('#6375 (3): a quoted heredoc a script interpreter reads is that language: ${a} ${b} there is no command a shell fills in', () => {
+  const allowed = [
+    `python3 - <<${Q}E${Q}\nprint("\`\${words} \${checkWords(rest)}\`")\nE`,
+    `node - <<${Q}E${Q}\nconst s = \`\${words} \${checkWords(rest)}\`;\nE`,
+    `python3 - <<${Q}E${Q}\nx = \`\${a} \${b}\`\nE`,
+  ];
+  const refused = [
+    // a shell reads the body: it fills the words in
+    `bash <<${Q}E${Q}\n$G $H\nE`, `bash <<${Q}E${Q}\necho "\`$G $H\`"\nE`, `sh -s <<${Q}E${Q}\n$G $H\nE`,
+    // unquoted: the outer shell runs the substitutions before python sees the text
+    `python3 - <<E\nprint("\`\${a} \${b}\`")\nE`, `cat <<E | sh\n$($G $H)\nE`, `bash <<E\n$($G $H)\nE`, `sh <<E\necho $(unset CB_ROLE)\nE`,
+    `python3 - <<E\nprint("$(env -i claude)")\nE`, `bash <<E\necho "$(at now)"\nE`,
+    // the header is not the first line in the #4949 form: a function or alias could give the name to anything
+    `true; python3 - <<${Q}E${Q}\nx = \`\${a} \${b}\`\nE`,
+    `alias python3=bash; python3 - <<${Q}E${Q}\nx = \`\${a} \${b}\`\nE`, `python3() { bash; }; python3 - <<${Q}E${Q}\nx = \`\${a} \${b}\`\nE`,
+    `x\npython3 - <<${Q}E${Q}\nx = \`\${a} \${b}\`\nE`,
+    // what follows the body is shell again
+    `python3 - <<${Q}E${Q}\nprint(1)\nE\n$G $H`,
+    // the other rules still read the body
+    `python3 - <<${Q}E${Q}\nimport os; os.system("git push origin main")\nE`,
+    // a script that can start a process may hand the words to a shell, which fills them in
+    `python3 - <<${Q}E${Q}\nimport os; os.system("$G $H origin main")\nE`, `node - <<${Q}E${Q}\nrequire("child_process").execSync("$G $H origin main")\nE`,
+  ];
+  assert.deepEqual(misjudged(allowed, refused), []);
+});
+
+test('#6375 (4): a word inside a later grep stage pattern is not the at command', () => {
+  const allowed = [
+    'cb job log 22121 --tail 400 2>&1 | grep -nE "#6407|AssertionError|at .*restart-release-4939" | head -30',
+    'cb job log 22121 --tail 400 2>&1 | grep -nE "#6407|AssertionError|at .*restart-release-4939" | head -30 | cut -c1-260',
+    'x | grep -nE "#1|at now" f', 'git log --oneline 2>&1 | grep -E "#12|at once"',
+  ];
+  const refused = [
+    "at now <<< 'cmd'", 'echo cmd | at now', 'at now', 'x | grep -E "#1|y"; at now', 'cb job log 1 | at now',
+    // grep's output goes on to a shell: the pattern is judged as written
+    'x | grep -oE "#1|at now" f | sh', 'x | grep -oE "#1|at now" f |\nsh', 'x | grep -oE "#1|at now" f | xargs -I{} sh -c {}',
+    'grep -E "#1|at now" f | head | bash', 'ls | grep -E "#1|y" | at now', 'cb job log 1 | grep -E "#1|at now" ; echo cmd | at now',
+    // the pattern of a grep that is not the start of a stage
+    'echo f | xargs grep -E "#1|at now"', 'sudo grep -E "x" f',
+  ];
+  assert.deepEqual(misjudged(allowed, refused), []);
+});
+
+test('#6375 (6): a program that loads its own env file is no read of it, also inside a quoted $( ) with a reader after it', () => {
+  const allowed = [
+    'echo "== x $(node --env-file-if-exists=.env.test --test tests/a.test.ts 2>&1 | tail -1)"',
+    `for f in a b; do echo "== $f $(node --conditions=development --env-file-if-exists=.env.test --import tsx --test tests/$f.test.ts 2>&1 | grep -E '^ℹ (pass|fail|skipped)|stopped early' | tr '\\n' ' ')"; done`,
+    'echo "$(node --env-file=.env.test x 2>&1 | tail -1)"', 'echo "$(node --env-file .env.test x | tail -1)"',
+    'x=$(node --env-file-if-exists=.env.test --test a.test.ts)', 'node --env-file-if-exists=.env.test --test a.test.ts | tail -1',
+  ];
+  const refused = [
+    'cat .env.test', 'tail -1 .env', 'echo "$(cat .env.test)"', 'echo "$(node --env-file=.env x | cat .env)"', 'node -e "1" < .env',
+    'echo "$(tail --env-file=x .env.test)"', `node -e "console.log(require('fs').readFileSync('.env.test','utf8'))"`,
+  ];
+  assert.deepEqual(misjudged(allowed, refused), []);
+});
+
+test('#6375 (7): a script heredoc that edits markup with a .key member and a type= attribute reads no secret', () => {
+  const edit = (line: string, q = '') => `python3 -I - src/app/page.tsx src/components/Row.tsx <<${q}EOF${q}\nimport pathlib, sys\nfor f in sys.argv[1:]:\n    p = pathlib.Path(f)\n    ${line}\nEOF`;
+  const allowed = [
+    edit(`p.write_text(p.read_text().replace('<Row key={row.key} type="button">', '<Row key={row.id}>'))`),
+    edit(`p.write_text(p.read_text().replace('<Row key={row.key} type="button">', '<Row key={row.id}>'))`, Q),
+    edit(`p.write_text(p.read_text().replace("sort(a.key)", "order(a.id)"))`),
+  ];
+  const refused = [
+    // the body really reads a secret, or runs a shell that does
+    edit(`print(open(".env").read())`), edit(`print(open("server.key").read())`, Q), edit(`import os; os.system("cat .env")`),
+    edit(`import subprocess; subprocess.run(["cat", ".env"])`), edit(`os.system("node x < .env")`, Q),
+    // unquoted with a substitution: the shell runs it before python sees the text
+    edit(`print("$(cat .env)")`), edit('print("`type .env`")'),
+    // what follows the body is shell again
+    `${edit('pass')}\ncat .env`,
+  ];
+  assert.deepEqual(misjudged(allowed, refused), []);
+});
+
+test('#6375 (8): a scheduler word inside a search pattern is no command, beside other commands too (bash)', () => {
+  const bash = (command: string) => evaluate({ tool: 'shell', command, role: 'builder', shell: 'bash', protectedBranches: ['main'] }) as { allow: boolean };
+  const p = String.raw`"\"/api/[^\"]*(queue|batch|task|by-priority)[^\"]*\""`;
+  const allowed = [
+    `grep -rnE ${p} routes --include=*.ts .`, `git log -1 && grep -rnE ${p} routes --include=*.ts . | head -40`,
+    `grep -rnE ${p} routes --include=*.ts . 2>/dev/null | cut -c1-200 | uniq`, `cb job log 1 2>&1 | grep -nE "#1|at once|batch" | head -5`,
+  ];
+  const refused = [
+    "batch <<< 'cmd'", 'echo cmd | batch', 'at now', "at now <<< 'cmd'", `grep -oE ${p} f | sh`, `alias grep=eval; grep -E ${p} f`,
+    `X=1; grep -E "a|batch" f | batch`, `grep -E "a|batch" f; batch`,
+    // a command beside the search that can put another program under grep's name
+    `ln -sf /usr/bin/batch ~/bin/grep; grep -rnE ${p} f`, `cp /usr/bin/batch "./bin/grep.exe" && grep -rnE ${p} f`,
+  ];
+  assert.deepEqual([...allowed.filter((c) => !bash(c).allow).map((c) => `must allow: ${c}`), ...refused.filter((c) => bash(c).allow).map((c) => `must refuse: ${c}`)], []);
+  // where the shell is not known, \" closes a PowerShell string, and its (a|batch) runs: refused as written
+  assert.equal(ask(`grep -rnE ${p} routes --include=*.ts .`).allow, false);
+});
+
+test('#6375 (8b): batch words in a script heredoc that runs nothing are data; a body or shell that runs them is read', () => {
+  const edit = "from pathlib import Path\np = Path('tests/x.test.ts')\nt = p.read_text()\nbatch = 15\nt = t.replace('c.batch === 1', 'c.batch === 2')\n" +
+    "t = t.replace('a', '''\n  batch: 15,\n  X: process.env.CLINICAL_LINE_BATCH_SIZE_ENV,\n''')\np.write_text(t)\n";
+  const run = 'node --conditions=development --env-file-if-exists=.env.test --import tsx --test tests/x.test.ts';
+  const allowed = [`python3 - <<${Q}E${Q}\n${edit}E\n${run}`, `python3 - <<${Q}E${Q}\n${edit}E\n${run} 2>&1 | tail -20`, `node - <<${Q}E${Q}\nconst batch = 15\nE`];
+  const refused = [
+    `bash <<${Q}E${Q}\nbatch = 15\nE`, `sh <<${Q}E${Q}\necho x | batch\nE`, `python3 - <<E\nbatch = 15\nE`, `python3 - <<${Q}E${Q}\nprint(1)\nE\nbatch <<< x`,
+    `python3 - <<${Q}E${Q}\nprint(1)\nE\necho x | batch`, `alias python3=bash; python3 - <<${Q}E${Q}\nbatch = 15\nE`,
+    // the script can start a process: its text is read as before
+    `node - <<${Q}E${Q}\nrequire('child_process').execSync(\`\nbatch <<< x\n\`)\nE`,
+  ];
+  assert.deepEqual(misjudged(allowed, refused), []);
+});
+
+test('#6375 (9): screen and tmux words inside a grep pattern are no commands; the real starters stay refused', () => {
+  const allowed = [
+    `gh api repos/o/r/issues/1/comments --jq '.[].body' | grep -iE "#1|words|screen"`,
+    `gh api repos/o/r/issues/1/comments --jq '.[].body' | grep -iE "words|screen"`, 'cb job log 1 | grep -nE "#2|tmux new|screen -dm" | head -5',
+  ];
+  const refused = ['screen -dm cmd', 'tmux new -d cmd', 'echo x | screen', 'cb job log 1 | grep -E "#1|y" | tmux new', 'at now', 'batch'];
+  assert.deepEqual(misjudged(allowed, refused), []);
+});
+
+test('#6375 (14): a python heredoc that writes TypeScript setting and deleting process.env[X] is data, after read-only commands too', () => {
+  const body = "p = 'a.test.ts'\ns = open(p).read()\no = 'const HOLD = \"X\";\\n'\nn = o + '''const FLAG = \"FLAG_ON\";\nconst before = process.env[FLAG];\n'''\n" +
+    "s = s.replace(o, n)\nn = '''  before(async () => {\n    process.env[FLAG] = \"false\";\n    await db.execute'''\n" +
+    "n = '''  after(async () => {\n    if (before === undefined) delete process.env[FLAG];\n    else process.env[FLAG] = before;\n'''\n" +
+    "n = '''    const ids = (await db.execute(sql`SELECT id FROM t WHERE c = ${x.id}`)).rows;\n'''\nopen(p, 'w').write(s)\n";
+  const after = 'cd /w/b && pnpm exec prettier --write apps/x/tests/a.test.ts >/dev/null; git -C /w/b diff --stat';
+  const allowed = [
+    `cd /w/b/apps/x/tests && git branch --show-current && python3 -I - <<${Q}EOF${Q}\n${body}EOF\n${after}`,
+    `python3 -I - <<${Q}EOF${Q}\n${body}EOF`, `cd tests && pwd && ls && python3 - <<${Q}EOF${Q}\n${body}EOF`,
+    `python3 - <<${Q}EOF${Q}\nfrom pathlib import Path\nimport json, re as r  # x\nbatch = 15\nEOF`, `node - <<${Q}EOF${Q}\nconst s = \`\${a} b\`; batch = 15\nEOF`,
+  ];
+  const refused = [
+    // the same code run by node itself, or by a python that can start a process
+    `node - <<${Q}EOF${Q}\nconst k = process.argv[2]; delete process.env[k]; require('child_process').execSync('x')\nEOF`,
+    `python3 - <<${Q}EOF${Q}\nimport subprocess; subprocess.run(['x'], env={})\nEOF`,
+    `python3 - <<${Q}EOF${Q}\nimport os\nk = input()\ndel os.environ[k]\nos.execvp('x', ['x'])\nEOF`,
+    // a body that can reach a process another way is read whole (here its batch line is judged as a command)
+    ...['import uuid', 'import pathlib\npathlib.os', 'import asyncio', 'x = asyncio.create_subprocess_exec', '__import__("o" + "s")', 'getattr(a, b)',
+      'from pathlib import Path as P, os', 'import json, subprocess', 'exec(s)', 'import string'].map((l) => `python3 - <<${Q}EOF${Q}\n${l}\nbatch = 15\nEOF`),
+    ...['process.binding("x")', 'const r = require', 'import("x")', 'globalThis.x'].map((l) => `node - <<${Q}EOF${Q}\n${l}\nbatch = 15\nEOF`),
+    `ruby - <<${Q}EOF${Q}\nbatch = 15\nEOF`, `perl - <<${Q}EOF${Q}\nbatch = 15\nEOF`,
+    // a command before the header that can change what python3 is, or a shell after the body
+    `alias python3=bash && python3 - <<${Q}EOF${Q}\nunset CB_ROLE\nEOF`, `hash -p /bin/sh python3 && python3 - <<${Q}EOF${Q}\nunset CB_ROLE\nEOF`,
+    `export PATH=/tmp/x && python3 - <<${Q}EOF${Q}\nunset CB_ROLE\nEOF`, `ln -s /bin/sh python3 && python3 - <<${Q}EOF${Q}\nunset CB_ROLE\nEOF`,
+    `git x && echo $(unset CB_ROLE) && python3 - <<${Q}EOF${Q}\nprint(1)\nEOF`, `cd a && python3 - <<${Q}EOF${Q}\nprint(1)\nEOF\nunset CB_ROLE`,
+    `cd a; python3 - <<${Q}EOF${Q}\nunset CB_ROLE\nEOF`,
+  ];
+  assert.deepEqual(misjudged(allowed, refused), []);
+});
+
+test('#6375 (18): a search pattern holding .env or process.env over source files reads no secret file', () => {
+  const allowed = [
+    'grep -rn "process.env.X" src --include=*.ts', `grep -n '\\.env' a.ts`, `grep -n ".env" a.ts b.mjs`, `rg -n '\\.env\\b' src -g '*.ts'`,
+    `grep -rn -e '.env.test' src/a.mjs | head -5`, `cd app && grep -n "env-file=.env" package.json`,
+  ];
+  const refused = [
+    'cat .env', 'grep KEY .env.test', 'grep -e KEY .env', 'grep -f .env a.ts', 'grep --file=.env a.ts', 'grep KEY < .env', 'cat .env | grep KEY',
+    `grep -n '\\.env' a.ts; cat .env`, 'grep --color KEY .env', 'grep --colour KEY .env', 'grep -m 1 KEY .env', 'rg KEY .env.local',
+    `grep -n '\\.env' a.ts | xargs cat .env`, 'sls KEY .env', 'findstr KEY .env',
+  ];
+  assert.deepEqual(misjudged(allowed, refused), []);
+});
+
+test('#6375: shapes from the same night that already pass stay allowed', () => {
+  const allowed = [
+    `cat > /tmp/body.md <<${Q}EOF${Q}\nThe env var is read at start; unset it to fall back.\nEOF`,
+    'printf "%s\\n" "Rebased on main; no change to main behaviour" | sed "s/x/y/" > body.md',
+    `node -e "const s=require('fs').readFileSync(0,'utf8'); console.log(/x$/.test(s))" < a.txt; gh pr view 1 -q '.headRefOid' --json headRefOid`,
+    `python3 - <<${Q}E${Q}\nimport pathlib; p=pathlib.Path("t.ts"); p.write_text(p.read_text().replace("process.env[X23]", "process.env.X23"))\nE`,
+    'cp a.ts a.bak && python3 -I -c "print(1)" && node --env-file-if-exists=.env.test --test a.test.ts; mv a.bak a.ts',
+  ];
+  assert.deepEqual(misjudged(allowed, []), []);
+});

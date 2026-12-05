@@ -1238,9 +1238,11 @@ function runnerArg(raw, w, name, piped) {
     if (/^\/\/?[ck]$/.test(flag) && before.cmd) return 'code';
     // 'shell' (#5116): a string handed to a shell that no walk of the whole command reads
     if ((STRING_FLAG.test(flag) && before.string) || (seen[i].string && gluedLength(raw[i], w[i]) > 0) || seen[i].watch) return 'shell';
-    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return true; // " $ " is a backtick substitution (scanCommands)
-    if (/^["']!/.test(raw[i]) && seen[i].herdr) return true;
-    return seen[i].rest;
+    const runsAll = seen[i].rest || (/^["']!/.test(raw[i]) && seen[i].herdr);
+    // " $ " is a backtick substitution (scanCommands). #6375: a string that only expands runs its substitutions alone, so
+    // 'expands' tells scanCommands the text before the first is no command ("$r: $(gh ...)" holds no program $r:)
+    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return runsAll || 'expands';
+    return runsAll;
   };
 }
 
@@ -1306,9 +1308,17 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     }
     const isCommand = quoted(raw, w, name, piped[k]);
     for (let i = 0; i < w.length; i++) {
-      if (/["'\\]/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i)) {
+      const kind = /["'\\]/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i);
+      if (kind) {
         // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
-        const inner = scanCommands(w[i].slice(gluedLength(raw[i], w[i])), names, fn, quoted, isHit, true);
+        let runs = w[i].slice(gluedLength(raw[i], w[i]));
+        // (one plain word stands for that text, so what follows keeps the place it had: PowerShell's "e`$x" is no command $x).
+        // A string that starts its segment is the command word itself: read whole, as before
+        // A word glued to the substitution ("$name`.txt", "$p-$(x)") stays, so the cut is at the start of that word
+        let at = kind === 'expands' && i > 0 ? runs.search(/\$\(| \$ /) : -1;
+        if (at > 0 && /\S/.test(runs[at - 1])) at = Math.max(runs.lastIndexOf(' ', at - 1), runs.lastIndexOf('\t', at - 1)) + 1;
+        if (at > 0) runs = `_ ${runs.slice(at)}`;
+        const inner = scanCommands(runs, names, fn, quoted, isHit, true);
         if (inner) return inner;
       }
     }
@@ -2273,7 +2283,8 @@ const BRIDGE_NAME = String.raw`cb-relay${NAME_REST}(?:\.bridge|(?<!${OTHER_RELAY
 // a glob that starts before either name is spelled out (cb*, cb-*, cb-r*): what stands before it must be able to start
 // cb-relay or cb-seat, so cbor* and cb-job-7* are other files (PR 203 second review)
 const SHORT_NAME = String.raw`cb(?:-(?:r(?:e(?:la?)?)?|s(?:ea?)?)?)?(?=[*?[])${NAME_REST}(?:\.json|\.bridge|(?<!${OTHER_RELAY_FILE})${ENDING_STAR})`;
-const SECRET_NAME = new RegExp(SECRET_LEAD + String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END, 'i');
+const SECRET_NAME_BODY = String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END;
+const SECRET_NAME = new RegExp(SECRET_LEAD + SECRET_NAME_BODY, 'i');
 const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'grep', 'egrep',
   'fgrep', 'rg', 'ag', 'ack', 'findstr', 'select-string', 'sls', 'awk', 'gawk', 'sed', 'cut', 'sort', 'uniq', 'paste', 'strings',
   'xxd', 'od', 'hexdump', 'base64', 'diff', 'cp', 'copy', 'copy-item', 'cpi', 'scp', 'rsync', 'curl', 'wget', 'nc', 'tar', 'zip',
@@ -2554,9 +2565,25 @@ function secretReadOne(command, shell) {
   const stripped = command.includes('`') ? command : stripMessages(command);
   if (asks && passwordRead(stripped, shell)) return SERVER_PASSWORD;
   if (!named) return null;
-  const reads = (seg) => !TEMPLATE_COPY.test(seg) && SECRET_NAME.test(seg) && (SECRET_READER.test(seg) || filtersSecret(seg));
-  return cutsOf(stripped, shell).some((cut) => cut.some(reads)) ? SECRET : null;
+  // #6375: a program that loads its own env file (node --env-file-if-exists=.env.test) uses it where it lives, also when a quoted
+  // $( ) puts a reader of its output in the same piece ("$(node --env-file=.env x | tail -1)"): its flag's value names no read
+  const used = (seg) => (ENV_FILE_USER.test(seg) ? seg.replace(ENV_FILE, ' ') : seg);
+  const reads = (s) => { const seg = used(s); return !TEMPLATE_COPY.test(seg) && SECRET_NAME.test(seg) && (SECRET_READER.test(seg) || filtersSecret(seg)); };
+  // #6375: the body of a heredoc a script interpreter reads is that language: a reader there is a word that stands as a command
+  // would (cat .env, "cat", ".env"), not one written against = or ( (type="button", sort(x)), and a < is a redirect only of the
+  // secret itself (<Row key={row.key}> is markup). The code's own reads are codeSecretOne's
+  const split = scriptBody(stripped, true);
+  if (split) {
+    const inBody = (line) => !TEMPLATE_COPY.test(line) && SECRET_NAME.test(line) && (BODY_READER.test(line) || BODY_REDIRECT.test(line) || filtersSecret(line));
+    return split.body.split('\n').some(inBody) || cutsOf(split.outside, shell).some((cut) => cut.some(reads)) ? SECRET : null;
+  }
+  // #6375: the pattern of a read-only search names text to find, not a file (grep -n '\.env' a.ts). Only the pattern is set
+  // aside, as #4923 does: the files it searches, a -f/--file list and every other command stay as written
+  return cutsOf(sparePatterns(stripped, shell), shell).some((cut) => cut.some(reads)) ? SECRET : null;
 }
+const ENV_FILE_USER = /(?<![\w.$\\/-])(?:node|deno|bun|tsx|docker|podman|docker-compose|uv)(?:\.exe)?(?![\w.\\/-])/i;
+const BODY_READER = new RegExp(String.raw`(?:(?<![\w.$\\/-])|(?<=^|[\s;&|("'\x60])[^\s;&|"'()\x60]*[\\/])(?:${[...SECRET_READERS, ...LINK_MAKERS].join('|')})(?:\.(?:exe|com|bat|cmd))?(?=[\s"'\x60;&|)]|$)|(?:^|[\s;&|("'\x60])\.(?=[ \t])`, 'i');
+const BODY_REDIRECT = new RegExp(String.raw`(?<![<\d])<(?![<(])[ \t]*["']?(?:[^\s"';&|<>()]*[\\/~=:@,{$])?` + SECRET_NAME_BODY, 'i');
 // #4921: perl and ruby with -n or -p read the files named after their code
 const FILTER_RUNNER = /(?<![\w.$-])(?:perl|ruby)[\d.]{0,12}(?:\.exe)?(?=[ \t])/;
 const FILTER_FLAG = /[ \t]-[0acFilnpswWX]{0,8}[np][0-9acFilnpsweEW]{0,8}(?![\w-])/;
@@ -3888,22 +3915,32 @@ const OTHER_SCRIPT = String.raw`node(?:\.exe)?(?:[ \t]+--input-type=\w+)?|(?:den
 const SCRIPT_CALL = String.raw`(?:${PYTHON_SCRIPT}|${OTHER_SCRIPT})(?:[ \t]+-(?=[ \t<])(?:[ \t]+${PLAIN_ARG})*)?`;
 // The word read in such a script's text is not the shell's builtin: a child process cannot set its parent's variables.
 // So the taker walk (read, mapfile, printf -v, getopts) skips that body, and only that: every other rule still reads it.
-// The header must be the command's first line, after at most a cd to a literal path: anything else before it could give
-// the interpreter's name to a function or an alias, or hold the line inside a string
+// The header must be the command's first line, after at most a few commands joined by && that can rename nothing (cd, pwd,
+// ls, git, echo, true, date) with literal words (#6375: cd x && git branch --show-current && python3 - <<'E'): anything else
+// before it could give the interpreter's name to a function, an alias or a file on PATH, or hold the line inside a string
 const LITERAL_PATH = String.raw`(?:[A-Za-z0-9_./:=,@%+~-]+|\x27[^\x27\n]*\x27|\x22[^\x22$\x60\x5c\n]*\x22)`;
-const BODY_HEADER = new RegExp(String.raw`^[ \t]*(?:cd[ \t]+${LITERAL_PATH}[ \t]*&&[ \t]*)?${SCRIPT_CALL}[ \t]*<<-?[ \t]*([\x22\x27])(\w+)\1[ \t]*$`);
-function withoutScriptBody(command) {
+const HEADER_LEAD = String.raw`(?:(?:cd|pwd|ls|git|echo|true|date)(?:[ \t]+${LITERAL_PATH})*[ \t]*&&[ \t]*)*`;
+const BODY_HEADER = new RegExp(String.raw`^[ \t]*${HEADER_LEAD}${SCRIPT_CALL}[ \t]*<<-?[ \t]*([\x22\x27])(\w+)\1[ \t]*$`);
+const BODY_HEADER_ANY = new RegExp(BODY_HEADER.source.replace(String.raw`([\x22\x27])(\w+)\1`, String.raw`([\x22\x27]?)(\w+)\1`));
+// the body of such a heredoc and the command without it, or null. unquoted (#6375): an unquoted delimiter counts too when the body
+// holds no $( or backtick, so the shell runs nothing of it
+function scriptBody(command, unquoted = false) {
   const nl = command.indexOf('\n');
-  const header = nl < 0 ? null : BODY_HEADER.exec(command.slice(0, nl));
-  if (!header) return command;
+  const header = nl < 0 ? null : (unquoted ? BODY_HEADER_ANY : BODY_HEADER).exec(command.slice(0, nl));
+  if (!header) return null;
   for (let at = nl + 1, end; at < command.length; at = end + 1) {
     end = command.indexOf('\n', at);
     if (end < 0) end = command.length;
     // ended as early as any shell could end it (Git Bash drops carriage returns, bash NUL bytes): what follows is shell
-    if (command.slice(at, end).replace(/[\r\0]/g, '').trim() === header[2]) return command.slice(0, nl + 1) + command.slice(at);
+    if (command.slice(at, end).replace(/[\r\0]/g, '').trim() === header[2]) {
+      const body = command.slice(nl + 1, at);
+      if (!header[1] && /\$\(|\x60/.test(body)) return null;
+      return { body, outside: command.slice(0, nl + 1) + command.slice(at), header: header[0] };
+    }
   }
-  return command; // no closing line: nothing is skipped
+  return null; // no closing line: nothing is skipped
 }
+const withoutScriptBody = (command) => scriptBody(command)?.outside ?? command;
 // #5161: a builtin that sets or removes variables, given a seat variable with quotes or a backslash in it (export "CB_ROLE=x",
 // export -n "CB_ROLE", unset 'CB_AGENT', setx "CB_ROLE" x, declare -n r="CB_ROLE"): the shell takes them off. The quoted text is blanked
 // in the reading above, so the words are read with theirs off here, one command at a time (an unescaped ; & | or newline ends
@@ -4850,6 +4887,34 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
 const freshEnv = (raw, hosts, role = null, deployHost) => {
   const joined = joinLines(raw);
   return freshRead(raw, hosts, role, deployHost) ?? (joined === raw ? null : freshRead(joined, hosts, role, deployHost));
+};
+// #6375: the body of a quoted heredoc a script interpreter reads (#4949's header) is that language's text: `batch = 15` or a
+// TypeScript string holding delete process.env[X] there is data, no scheduler and no child. Only a body that can start no process
+// is skipped; any other is read as before, so a string the script runs is still judged. Python: every import is of a module
+// below, and no word reaches another module or code (os, also as pathlib.os; sys.modules; a dunder; getattr; eval ...). Node,
+// deno, bun: no require, import, process or global at all. Ruby and perl run a backtick or open("|x"): always read.
+// Words are cut at _ too (asyncio.create_subprocess_exec names subprocess); db.execute is no exec
+// (modules that run code or commands of their own are left out: uuid, string's Formatter, operator, typing, dataclasses)
+const PY_SAFE_MODULE = /^(?:pathlib|sys|re|json|textwrap|collections|itertools|functools|datetime|math|difflib|glob|fnmatch|csv|hashlib|base64|io|unicodedata|random|time|decimal|copy|pprint|enum|tomllib)$/;
+const PY_REACH = /(?<![A-Za-z0-9])(?:os|posix|nt|subprocess|pty|ctypes|importlib|builtins|modules|getattr|setattr|globals|locals|vars|eval|exec|compile|breakpoint|system|popen|spawn\w*|fork\w*|multiprocessing|pydoc|webbrowser|runpy|pickle|marshal|code|codeop|types|platform|shutil)(?![A-Za-z0-9])|__/i;
+const JS_REACH = /(?<![\w$])(?:require|import|process|module|exports|constructor|Function|eval|globalThis|global|self|window|Reflect|Deno|Bun|WebAssembly|Worker)(?![\w$])/;
+const PY_IMPORT = /(?<![\w.])(?:from[ \t]+([\w.]+)[ \t]+)?import(?![\w.])([^\n;]*)/g;
+const PY_HEADER = new RegExp(String.raw`(?:^|&&)[ \t]*${PYTHON_SCRIPT}(?![\w.-])`);
+const JS_HEADER = /(?:^|&&)[ \t]*(?:node|deno|bun)(?:\.exe)?(?![\w.-])/;
+function scriptRunsNothing(split) {
+  if (PY_HEADER.test(split.header)) {
+    if (PY_REACH.test(split.body)) return false;
+    for (const [, from, names] of split.body.matchAll(PY_IMPORT)) {
+      const modules = from ? [from] : names.replace(/#.*/, '').split(',').map((n) => n.trim().replace(/[ \t]+as[ \t]+\w+$/, ''));
+      if (!modules.every((m) => PY_SAFE_MODULE.test(m.split('.')[0]))) return false;
+    }
+    return true;
+  }
+  return JS_HEADER.test(split.header) && !JS_REACH.test(split.body);
+}
+const freshEnvOutsideScript = (raw, hosts, role, deployHost) => {
+  const split = scriptBody(raw);
+  return freshEnv(split && scriptRunsNothing(split) ? split.outside : raw, hosts, role, deployHost);
 };
 const FRESH_ENV = (what) => `starting a process with a fresh environment (${what}): another user (sudo, su), a login to this machine, a scheduler (at, cron, systemd-run, schtasks, launchctl), WSL, WMI, or a pane that tmux, screen or herdr starts or types into gives it an environment without CB_ROLE and CB_AGENT, so it runs outside the seat with the dangerous-command rules only. Run the command in this pane itself; for a change to how your seat runs: cb ask`;
 
@@ -6849,7 +6914,8 @@ function aboveRead(command, cwd, shell) {
 export const aboveProtected = (path) => typeof path === 'string' && path !== '' && isAbove(path, null);
 
 // #4923, #5061: text inside a search pattern is not a command. When the whole command is a read-only search (grep, rg,
-// findstr, Select-String, perhaps after a cd, fed by cat or ls, cut by head, tail or wc, joined by ; && || | or a new
+// findstr, Select-String, perhaps after a cd, fed by cat or ls or by any command that starts its pipeline (#6375: that command
+// is still judged as written), cut by head, tail, wc or cut, joined by ; && || | or a new
 // line, its only redirects to /dev/null, nul, $null or 2>&1), the pattern argument is read as a bare word P by the two
 // rules that took its text for a command: the fresh-environment start (#4669) and the fence write (#4345). Anything
 // else, even one word outside the list (a substitution, a here-document, <, a file redirect, & alone, a flag that runs
@@ -6860,8 +6926,9 @@ const SEARCH_TOKEN = {
   strict: /[ \t]+|(\r?\n|;|&&|\|\||\|)|((?:[12]?>[ \t]*(?:\/dev\/null|nul|\$null)|2>&1)(?=[ \t;&|\r\n]|$))|((?:[\w.\/:=,+@~*?[\]-]|\x5c[\w.*\x5c\/-]|\x27[^\x27\u2018-\u201f]*\x27|\x22(?:[^\x22\x5c$\x60\u2018-\u201f]|\$(?![\w({[!@#*?$-]))*\x22)+)/y,
 };
 const SEARCHER = /^(?:grep|egrep|fgrep|rg|findstr|select-string|sls)$/i;
-const SEARCH_FEED = /^(?:cat|type|get-content|gc|ls|dir|gci|get-childitem|head|tail|wc|select-object|measure-object)$/i;
+const SEARCH_FEED = /^(?:cat|type|get-content|gc|ls|dir|gci|get-childitem|head|tail|wc|cut|uniq|select-object|measure-object)$/i;
 const SEARCH_BAD_FLAG = /^--(?:pre|hostname)/i; // rg --pre runs a program on each file
+const SEARCH_RENAMES = /^(?:alias|unalias|set-alias|new-alias|sal|nal|function|filter|eval|source|\.|enable|hash|iex|invoke-expression|export|declare|typeset|set|shopt|setopt|trap|local|readonly|builtin|command)$/i;
 // flags that take the next word as their value (a wrong guess only blanks a file name, which a read-only search never writes)
 const SEARCH_VALUE_SHORT = { grep: new Set('ABCmdDfe'.split('')), rg: new Set('ABCmgtTEjMrfed'.split('')) };
 const SEARCH_VALUE_LONG = /^--(?:after-context|before-context|context|max-count|file|include|exclude|exclude-dir|exclude-from|directories|devices|label|binary-files|glob|iglob|type|type-not|type-add|encoding|threads|max-columns|max-depth|replace|sort|sortr|ignore-file|colors?)$/i;
@@ -6913,7 +6980,8 @@ function searchSpans(words) {
       if (/^--(?:regexp|file)$/i.test(long)) {
         if (/^--regexp$/i.test(long)) { if (eq >= 0) take(w, eq + 1); else if (words[i + 1]) take(words[++i]); }
         else { have = true; if (eq < 0) i++; }
-      } else if (eq < 0 && SEARCH_VALUE_LONG.test(long)) i++;
+        // (grep's --color and --colour take a value only after =: the next word is the pattern, which the secret rule relies on)
+      } else if (eq < 0 && SEARCH_VALUE_LONG.test(long) && (name === 'rg' || !/^--colou?r$/i.test(long))) i++;
       continue;
     }
     for (let k = 1; k < t.length; k++) {
@@ -6931,26 +6999,37 @@ export function sparePatterns(command, shell) {
   if (command.length > 1024 * 1024) return command;
   const token = SEARCH_TOKEN[shell === 'bash' ? 'bash' : 'strict'];
   const segments = [];
-  let words = [], pos = 0;
+  // piped: the piece follows a | (a newline right after one carries the pipeline on)
+  let words = [], pos = 0, piped = false;
   while (pos < command.length) {
     token.lastIndex = pos;
     const m = token.exec(command);
     if (!m) return command;
     const [text, sep, redirect, word] = m;
-    if (sep !== undefined) { segments.push(words); words = []; }
-    else if (word !== undefined) words.push({ text, start: pos, end: pos + text.length });
+    if (sep !== undefined) {
+      segments.push({ words, piped });
+      piped = sep === '|' || (piped && !words.length && /\n/.test(sep));
+      words = [];
+    } else if (word !== undefined) words.push({ text, start: pos, end: pos + text.length });
     else if (redirect === undefined && !/^[ \t]+$/.test(text)) return command;
     pos += text.length;
   }
-  segments.push(words);
+  segments.push({ words, piped });
   const spans = [];
   let searches = 0;
-  for (const seg of segments) {
+  for (const { words: seg, piped: fed } of segments) {
     if (!seg.length) continue; // an empty piece (a trailing ; or a blank line)
     const head = seg[0].text;
     if (head === 'cd' && seg.length === 2) continue;
     if (SEARCH_FEED.test(head)) continue;
-    if (!SEARCHER.test(head)) return command;
+    // #6375: another command may stand beside a search or start its pipeline (cb job log 1 2>&1 | grep -E "#1|at x"): it is judged
+    // as written, only the patterns are spared. A later stage must still be a search or a feed, so the matches never go on to a
+    // shell, and a word that can make grep another program (alias, eval, source, hash, trap, an assignment) leaves all as written
+    // (so does a word that names a file grep, rg ... beside it: ln -s /usr/bin/at ~/bin/grep)
+    if (!SEARCHER.test(head)) {
+      if (fed || SEARCH_RENAMES.test(head) || head.includes('=') || seg.some((x) => SEARCHER.test(x.text.replace(/["']/g, '').split(/[\\/]/).pop().replace(/\.exe$/i, '')))) return command;
+      continue;
+    }
     const found = searchSpans(seg);
     if (!found) return command;
     spans.push(...found);
@@ -6966,7 +7045,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
-  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(spared, hostList, role, deployHost);
+  const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnvOutsideScript(spared, hostList, role, deployHost);
   if (seatVars) return seatVars;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
@@ -7025,14 +7104,19 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     if (head) return `git push to ${head} writes the current branch under its own name, maybe main: name the destination, e.g. git push origin HEAD:feat/my-card`;
     return null;
   };
-  const git = scanCommands(unbrace(command), GIT, (w, i) => {
+  const gitScan = (text, both) => scanCommands(unbrace(text), GIT, (w, i) => {
     const filled = filledGit(w, i); // #4815: a command the shell fills in, read as git
     const j = filled < 0 ? gitSub(w, i) : filled;
-    if (filled >= 0 && filledPart(w[j] ?? '')) return isProgram(w, i) ? bothFilled(w[i], w[j]) : null;
+    if (filled >= 0 && filledPart(w[j] ?? '')) return both && isProgram(w, i) ? bothFilled(w[i], w[j]) : null;
     const why = gitHides(w, i, j, role, command) // #4638: aliases, push and commit plumbing, a read-only role's git ci
       ?? (w[j] === 'push' ? pushRules(w, j) : null);
     return why && filled >= 0 ? why + filledNote(w[i]) : why;
   }, runnerArg, gitOrFilled);
+  // #6375: the body of a quoted heredoc that a script interpreter reads (python3 - <<'E', as #4949 places it) is that language's
+  // text, which no shell fills in, so `${a} ${b}` there is no program and argument, when the script can start no process (one
+  // that can, os.system("$G $H"), hands such words to a shell). Every other git rule still reads the body
+  const split = scriptBody(String(command ?? ''));
+  const git = split && scriptRunsNothing(split) ? gitScan(command, false) ?? gitScan(split.outside, true) : gitScan(command, true);
   if (git) return git;
   // #5251: the same programs run by their own name or path (git-remote-https, /usr/lib/git-core/git-receive-pack, git-http-push.exe),
   // where a command starts
