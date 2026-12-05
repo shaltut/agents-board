@@ -44,7 +44,7 @@ export function recipesNone(list: { runners: { name: string; last_seen?: string 
 const oneRepo = (m: Map<string, string>) => m.size === 1 && m.has('main');
 const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 
-const sha7 = (j: any) => String(j.sha).slice(0, 7);
+const sha7 = (j: any) => (j.pr ? `PR #${j.pr}` : String(j.sha).slice(0, 7));
 // the summary is the job's output, marked as in the board's message, unless the board wrote it (a cancel, a runner restart)
 const marked = (j: any) => (j.summary && j.state !== 'cancelled' && j.summary !== 'error: runner restarted' ? `${JOB_OUTPUT} ${j.summary}` : j.summary ?? '');
 // in a terminal the summary's continuation lines are indented (as the relay does), so none passes for a line of its own; the
@@ -52,7 +52,18 @@ const marked = (j: any) => (j.summary && j.state !== 'cancelled' && j.summary !=
 const endLine = (j: any) => `job #${j.id} ${j.recipe}${j.repo && j.repo !== 'main' ? ` (${j.repo})` : ''} at ${sha7(j)}: ${j.state}${j.exit_code != null ? ` (exit ${j.exit_code})` : ''}. ${shownText(marked(j).replace(/\r\n|[\r\n\u0085\u2028\u2029]/g, '\n    '))}`.trim();
 const markedJson = (j: any) => ({ ...j, summary: j.summary == null ? j.summary : marked(j) });
 
-export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number }): Promise<Result> {
+/** #6388: why a queued job's pinned runner cannot take it now ("is not live", "no longer offers <recipe>"), or null. Only the runner
+ *  the pin names counts, so a live runner of the project hides nothing. */
+export function pinProblem(j: any, runners: any[]): string | null {
+  if (!j.pin) return null;
+  const r = runners.find((x) => x.name === j.pin);
+  if (!r) return 'is no longer a runner of this board';
+  if (!r.live) return 'is not live';
+  if (!r.recipes.some((x: any) => x.project === j.project && x.repo === j.repo && x.recipe === j.recipe)) return `no longer offers ${j.recipe}`;
+  return null;
+}
+
+export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number }): Promise<Result> {
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
     const l = await call('jobs_list', { project: o.project }, sql);
@@ -63,19 +74,26 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
     return oneRepo(m) ? m.get('main')! : [...m].map(([repo, line]) => `${repo}: ${line}`).join('; ');
   };
   if (!o.recipe) throw new Error(`usage: cb run <recipe> --sha <sha> [--<param> <value>...] [--wait]. Recipes: ${await known()}`);
-  if (!o.sha) throw new Error('give the commit: --sha <sha> (git rev-parse HEAD; push it first)');
+  // #6388: a pull request's merge ref instead of a commit: --pr 12, or --ref refs/pull/12/merge (only that form)
+  const fromRef = o.ref === undefined ? undefined : /^refs\/pull\/(\d{1,9})\/merge$/.exec(o.ref.trim())?.[1];
+  if (o.ref !== undefined && fromRef === undefined) throw new Error('--ref takes a pull request merge ref, refs/pull/<number>/merge: for a commit, give --sha');
+  if (o.pr !== undefined && fromRef !== undefined && o.pr.replace(/^#/, '') !== fromRef) throw new Error(`--pr ${o.pr} and --ref ${o.ref} name different pull requests`);
+  const prText = o.pr?.replace(/^#/, '') ?? fromRef;
+  if (prText !== undefined && !/^[1-9]\d{0,8}$/.test(prText)) throw new Error('--pr needs a pull request number, e.g. cb run test --pr 12');
+  if (o.sha && prText !== undefined) throw new Error('a PR job runs the merge GitHub made, not a commit: leave --sha out (cb run <recipe> --pr <number>)');
+  if (!o.sha && prText === undefined) throw new Error('give the commit: --sha <sha> (git rev-parse HEAD; push it first), or a pull request: --pr <number>');
   const card = o.card?.replace(/^#/, ''); // #4724: cb prints ids as #42
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number');
   let added: any;
   try {
-    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null }, sql);
+    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText) }, sql);
   } catch (e: any) {
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;
   }
   // #4527: nothing starts it for now: say so, or cb run --wait sits silent for its 30 minutes. A paused runner queues
   // nothing at all (#4943)
-  const queued = `job #${added.id} queued (${added.ahead} ahead)${added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
+  const queued = `job #${added.id} queued (${added.ahead} ahead)${added.pin ? `, pinned to ${shownRunner(added.pin)}` : ''}${added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
   if (!o.wait) return { out: queued, json: added, code: 0 };
   if (!o.json) console.log(queued);
   // cb.job_finish sends no notice, so poll: LISTEN alone would miss the end
@@ -84,6 +102,11 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
     const j = await call('job_get', { id: added.id }, sql);
     if (!j) throw new Error(`no job #${added.id}`);
     if (!['queued', 'running'].includes(j.state)) return { out: endLine(j), json: markedJson(j), code: j.state === 'passed' ? 0 : 1 };
+    // #6388: a pinned job waits for that runner alone: say so when it cannot come, or this sits silent for the 30 minutes
+    if (j.state === 'queued' && j.pin) {
+      const why = pinProblem(j, (await call('jobs_list', { project: o.project }, sql)).runners);
+      if (why) return { out: `job #${added.id} is pinned to ${shownRunner(j.pin)}, which ${why}: cb job cancel ${added.id} and queue again (without --runner or on a live runner)`, json: j, code: 1 };
+    }
     if (Date.now() > until) return { out: `still running: cb job ${added.id}`, json: j, code: 1 };
     await sleep(o.pollMs ?? 3000);
   }
@@ -114,9 +137,12 @@ export function liveLine(runners: any[], project: string | null) {
   return `runner: not live (last seen ${last ? `${new Date(last.last_seen).toISOString().slice(0, 19)}Z${last.mode && last.mode !== 'on' ? `, ${last.mode}` : ''}` : 'never'})`;
 }
 
+// a queued pinned job whose runner cannot take it says so on its line (the first line's "runner: live" is any runner)
+const pinWhy = (j: any, runners: any[]) => { const w = j.state === 'queued' ? pinProblem(j, runners) : null; return w ? `: ${w.replace(/^is /, '')}` : ''; };
+
 export async function jobsCmd(sql: any, project: string | null): Promise<Result> {
   const l = await call('jobs_list', { project }, sql);
-  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}`);
+  const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}${j.pin && !j.runner ? `, pinned to ${shownRunner(j.pin)}${pinWhy(j, l.runners)}` : ''}`);
   const name: string | null = l.project ?? project; // as the board resolved it: Demo and an alias match demo's recipes
   const lines = [liveLine(l.runners, name), ...(queue.length ? queue : ['no job queued or running'])];
   const projects = name ? [name] : [...new Set<string>(l.runners.flatMap((r: any) => r.recipes.map((x: any) => x.project)))];
@@ -130,7 +156,28 @@ export async function jobsCmd(sql: any, project: string | null): Promise<Result>
   return { out: lines.join('\n'), json: l, code: 0 };
 }
 
-export async function jobCmd(sql: any, sub: string | undefined, id: string | undefined, actor: string, tail?: string, place?: string, here = ''): Promise<Result> {
+/** #6430: cb job cancel --sha | --card | --mine-stale: what went, and what the caller may not cancel (named, not refused). */
+async function cancelMany(sql: any, bulk: { sha?: string; card?: string; stale?: boolean }, actor: string): Promise<Result> {
+  const cardText = bulk.card === undefined ? undefined : String(bulk.card).replace(/^#/, '').trim();
+  if (cardText !== undefined && !/^[1-9]\d{0,17}$/.test(cardText)) throw new Error('--card takes a card number (1 or more): cb job cancel --card <id>');
+  const card = cardText === undefined ? null : Number(cardText);
+  let r: any;
+  try {
+    r = await call('job_cancel_many', { sha: bulk.sha ?? null, task_id: card, stale: !!bulk.stale, actor }, sql);
+  } catch (e: any) {
+    // a board from before #6430 has no such function (42883, whether through the database or the API)
+    if (e?.code === '42883') throw new Error('the board has no bulk cancel yet (cb.job_cancel_many is missing): update the board, or cancel one job at a time: cb job cancel <id>');
+    throw e;
+  }
+  const line = (verb: string, j: any) => `${verb} #${j.id} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.task_id ? ` (card #${j.task_id})` : ''}`;
+  const lines = [...r.cancelled.map((j: any) => line('cancelled', j)), ...r.left.map((j: any) => line('left', j))];
+  if (!lines.length) return { out: 'no queued job matches: nothing cancelled (cb jobs lists the queue)', json: r, code: 0 };
+  lines.push(`${r.cancelled.length} cancelled, ${r.left.length} left${r.left.length ? " (only the requester, the project's lead or Ahmed cancels a job)" : ''}`);
+  return { out: lines.join('\n'), json: r, code: 0 };
+}
+
+export async function jobCmd(sql: any, sub: string | undefined, id: string | undefined, actor: string, tail?: string, place?: string, here = '',
+                             bulk: { sha?: string; card?: string; stale?: boolean } = {}): Promise<Result> {
   const usage = 'usage: cb job show|cancel|log|retry <id> [--tail <lines>] · cb job move <id> next|up|down|back · cb job hold|release <project>';
   // #4527: a project's lead (or Ahmed) holds and releases its project's waiting jobs
   if (sub === 'hold' || sub === 'release') {
@@ -138,7 +185,14 @@ export async function jobCmd(sql: any, sub: string | undefined, id: string | und
     await call('job_hold', { project: id, held: sub === 'hold', actor }, sql);
     return { out: sub === 'hold' ? `${id}'s waiting jobs are held: running ones carry on (cb job release ${id})` : `${id}'s jobs start again`, json: { project: id, held: sub === 'hold' }, code: 0 };
   }
+  const selected = [bulk.sha !== undefined, bulk.card !== undefined, !!bulk.stale].filter(Boolean).length;
+  if (sub === 'cancel' && selected) { // #6430: queued jobs in bulk
+    if (id !== undefined || selected > 1) throw new Error('usage: cb job cancel <id> | --sha <sha> | --card <id> | --mine-stale (one of them)');
+    return cancelMany(sql, bulk, actor);
+  }
+  if (selected) throw new Error('usage: cb job cancel <id> | --sha <sha> | --card <id> | --mine-stale (the bulk flags go with cancel only)');
   id = id?.replace(/^#/, ''); // after hold and release, whose id is a project
+  if (sub === 'cancel' && !id) throw new Error('usage: cb job cancel <id> | --sha <sha> | --card <id> | --mine-stale');
   if (!/^\d+$/.test(id ?? '') || !['show', 'cancel', 'log', 'retry', 'move'].includes(sub ?? '')) throw new Error(usage);
   if (sub === 'cancel') { await call('job_cancel', { id, actor }, sql); return { out: `job #${id} cancelled`, json: { id: Number(id), state: 'cancelled' }, code: 0 }; }
   if (sub === 'retry') {
