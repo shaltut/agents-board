@@ -90,6 +90,7 @@ function bashReader(text) {
   let plainTo = 0; // the line already checked for a #, so many of them on one line are checked once
   const r = {
     open: [],
+    openAt: [], // #6276: where each open one starts, as open: the text before it says what reads its output
     low: 0, // the fewest open since the caller last set it
     unchecked: 0,
     unsure: false,
@@ -100,8 +101,8 @@ function bashReader(text) {
     skip(to) { i = to; },
     read(to) {
       const { open } = r;
-      const push = (e) => { open.push(e); if (e === 'g' || e === 'x') r.unchecked++; };
-      const close = () => { const e = open.pop(); if (e === 'g' || e === 'x') r.unchecked--; r.low = Math.min(r.low, open.length); };
+      const push = (e) => { open.push(e); r.openAt.push(i); if (e === 'g' || e === 'x') r.unchecked++; };
+      const close = () => { const e = open.pop(); r.openAt.pop(); if (e === 'g' || e === 'x') r.unchecked--; r.low = Math.min(r.low, open.length); };
       const lost = () => { r.unsure = true; };
       const startsWord = () => i === 0 || WORD_START.test(text[i - 1]);
       while (i < to && !r.unsure) {
@@ -355,11 +356,332 @@ export function stripMessages(cmd, inner = false) {
   stripLast = { in: cmd, inner, out };
   return out;
 }
+let fedWhole = false; // F5
+function fedOf(cmd) { // F5: the whole command's verdict
+  const docs = [];
+  const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (writesText(line, startsAt) ? `${line}\n${id}` : all), docs);
+  const shifts = [];
+  return messageFed(stripMessageArgs(text, docs, false, shifts), strippedDocs(docs, shifts));
+}
 function stripMessagesOnce(cmd, inner) {
+  if (fedWhole) return cmd; // F5
   const docs = [];
   const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) ? `${line}\n${id}` : all), docs);
-  return stripMessageArgs(text, docs, inner);
+  const shifts = [];
+  const out = stripMessageArgs(text, docs, inner, shifts);
+  // #6276: a message command's output is not always text: git commit prints its subject line, which a shell it is piped to
+  // (or eval, sh -c, source, xargs) runs. Then none of the text is dropped: it is read as the code it may be.
+  return messageFed(out, strippedDocs(docs, shifts)) ? cmd : out;
+}
+
+// #6276: where the output of a message command goes. The text of a message command is dropped only when its output goes
+// nowhere a shell reads: the command ends a plain chain. Anything else counts as fed and keeps the text read as code. Plain is
+// an allowlist: the command starts its statement, it is in no group or compound command, its words redirect nowhere but
+// 2>&1 >&2 and /dev/null, it is followed by nothing but ; && || & or a pipe into tail head wc cat grep cut with plain words
+// only. A $( ) it ends is plain only as an assignment, an echo or printf (whose own chain is then read on) or an argument of
+// another message command. What cannot be told is fed. Quoted words are stepped over whole.
+const DQ = /"(?:[^"\\]|\\[\s\S])*"/y;
+const SQ = /'[^']*'/y;
+const ARG_STOP = /\$\(|\$'|[<>]\(|["'\x60;&|>\n)\\]/g;
+const GROUP_STOP = /["'\x60()\\]/g;
+// a \ before one of these means one thing to bash (the character is a word) and another to PowerShell (a literal \ and then the
+// character as itself: a | pipes): it cannot be told which shell reads it, so what follows is read as fed. Before any other
+// character it is a path separator or an escaped letter in both, and both are stepped over.
+const BACKSLASH_AMBIGUOUS = /[;&|<>()\r\n"'\x60$# ]/;
+// the one ambiguous escape stepped over: 'it'\''s', an apostrophe between two single-quoted pieces (the usual way to put one in a
+// single-quoted message). Read on what stripMessageArgs leaves, where the first piece is already blank ("" then \'' ...)
+const SQ_IDIOM = (text, k) => (text[k - 1] === "'" || text[k - 1] === '"') && text[k + 1] === "'" && text[k + 2] === "'";
+// where the group opened just before `from` ends (after its ")"), stepping over quoted words, backtick pairs and inner
+// groups; -1 when it is not closed. One pass.
+function groupEnd(text, from) {
+  let depth = 1;
+  for (let i = from; ;) {
+    GROUP_STOP.lastIndex = i;
+    const m = GROUP_STOP.exec(text);
+    if (!m) return -1;
+    const k = m.index, c = m[0];
+    if (c === '\\') {
+      if (BACKSLASH_AMBIGUOUS.test(text[k + 1] ?? '\n') && !SQ_IDIOM(text, k)) return -1;
+      i = k + 2;
+    } else if (c === '"' || c === "'") {
+      const re = c === '"' ? DQ : SQ;
+      re.lastIndex = k;
+      if (!re.test(text)) return -1;
+      i = re.lastIndex;
+    } else if (c === '`') {
+      const end = text.indexOf('`', k + 1);
+      if (end < 0) return -1;
+      i = end + 1;
+    } else {
+      depth += c === '(' ? 1 : -1;
+      i = k + 1;
+      if (!depth) return i;
+    }
+  }
+}
+// the redirections a message command may carry: onto the other standard stream, or away
+// (or into a file named by one plain word, or a closed stream: the text is then a file's content, and a shell reading that file
+// in a LATER command is the #6289 gap; a process substitution >( ) and a word the shell fills in are not plain). Not plain either:
+// a target under /dev or /proc other than /dev/null (/dev/fd/3 may be a process substitution running sh, /dev/stdout the pipe,
+// /dev/tcp a socket) and one with a .. segment; fileNamedAgain below judges a plain file's other uses in the same command
+const REDIR_OK = /(?:\d?>&[12-]|\d?>>?[ \t]*\/dev\/null|&>>?[ \t]*\/dev\/null|\d?>>?[ \t]*(?!\/+(?:\.\/+)*(?:dev|proc)(?![\w.-])|[^\s;&|()]*\.\.)[\w.\/~:@+,%-]+)(?![\w./$-])/y;
+const FILE_TARGET = /^(?:\d?>>?|&>>?)[ \t]*([\w.\/~:@+,%-]+)$/;
+// a relative target is under whatever folder the command is in: after a cd it may be /dev
+const CWD_MOVES = /(?:^|[\s;&|(])(?:cd|pushd|popd|chdir|sl|Set-Location)(?![\w.\/-])/;
+// the redirection at `start` (its end, or -1 when it is not one a message command may carry); a plain file target is recorded in
+// sink.list (the file names are judged once the whole command is scanned), and is not taken where files is false
+function redirectAt(text, start, files, sink) {
+  REDIR_OK.lastIndex = start;
+  if (!REDIR_OK.test(text)) return -1;
+  const end = REDIR_OK.lastIndex;
+  const t = FILE_TARGET.exec(text.slice(start, end));
+  if (t && t[1] !== '/dev/null') {
+    if (!files || (!/^[\/~]/.test(t[1]) && sink?.cwdMoves)) return -1;
+    sink?.list.push({ at: end - t[1].length, name: t[1] });
+  }
+  return end;
+}
+// strict: a later stage of a pipe, where nothing may run (no substitution, process substitution or backtick, unquoted or in
+// double quotes); false: the command's own words, among which a substitution is an argument, not its output
+function afterArgs(text, from, strict, sink, files = true) {
+  for (let i = from; ;) {
+    ARG_STOP.lastIndex = i;
+    const m = ARG_STOP.exec(text);
+    if (!m) return { sep: 'end', at: text.length };
+    const k = m.index, c = m[0];
+    if (c === '\\') {
+      if (BACKSLASH_AMBIGUOUS.test(text[k + 1] ?? '\n') && !SQ_IDIOM(text, k)) return { sep: 'open' };
+      i = k + 2;
+    } else if (c === "$'") return { sep: 'open' }; // $'...' may hold an escaped quote: not followed
+    else if (c === '"' || c === "'") {
+      const re = c === '"' ? DQ : SQ;
+      re.lastIndex = k;
+      if (!re.test(text)) return { sep: 'open' };
+      if (strict && c === '"' && /\$\(|\x60/.test(text.slice(k, re.lastIndex))) return { sep: 'open' };
+      i = re.lastIndex;
+    } else if (c === '`') { // a substitution among the unquoted words is one of the command's arguments, not its output
+      if (strict) return { sep: 'open' };
+      const end = text.indexOf('`', k + 1);
+      if (end < 0) return { sep: 'open' };
+      i = end + 1;
+    } else if (c === '$(' || c === '<(' || c === '>(') { // stepped over to its matching )
+      if (strict || c === '>(') return { sep: 'open' };
+      const end = groupEnd(text, k + 2);
+      if (end < 0) return { sep: 'open' };
+      i = end;
+    } else if (c === '>') { // a redirection: only the ones above
+      const end = redirectAt(text, /\d/.test(text[k - 1] ?? '') && (k - 1 === from || /\s/.test(text[k - 2])) ? k - 1 : k, files, sink);
+      if (end < 0) return { sep: 'open' };
+      i = end;
+    } else if (c === ';' || c === '\n') return { sep: 'end', at: k };
+    else if (c === '&') {
+      if (text[k + 1] === '>') { // &> : only away
+        const end = redirectAt(text, k, files, sink);
+        if (end < 0) return { sep: 'open' };
+        i = end;
+        continue;
+      }
+      return { sep: 'end', at: k }; // && and a lone & start another command
+    } else if (c === '|') {
+      if (text[k + 1] === '|') return { sep: 'end', at: k };
+      return { sep: 'pipe', at: k, after: text[k + 1] === '&' ? k + 2 : k + 1 };
+    } else return { sep: 'close', at: k }; // )
+  }
+}
+// what a message command's output may be piped to: commands that only show it. Anything else (a shell, xargs, tee into a
+// script, awk or sed that can run it, sort and uniq with their output and program options) is read as feeding a shell. An
+// allowlist: a new name is a decision, not a gap.
+const SHOWS_ONLY = /^(?:tail|head|wc|cat|grep|cut)$/;
+const PIPE_WORD = /[ \t]*([^\s;&|()<>"'\x60]*)/y;
+// what may read a $( ) that ends with a message command, by the text before the $(: an assignment, echo or printf, or the
+// text of another message command (cb add p "$(cb add ...)")
+const OUTPUT_KEPT = [/(?:^|[\s;&|(])[A-Za-z_]\w*=["']?$/, /(?:^|[\s;&|(])(?:echo|printf)[ \t]+(?:-\w+[ \t]+)*["']?$/, MESSAGE_ARG];
+// what may stand between the start of a statement and the message command: assignments, or node and its path before cb.ts
+const STATEMENT_PREFIX = /^(?:(?:[ \t]*[A-Za-z_]\w*=(?:[\w.\/:@+,%-]*|'[^']*'|"[^"$\x60\\]*"))*[ \t]*|[ \t]*node(?:[ \t]+--?[\w=.\/:-]+)*[ \t]+[\w.\/\\:-]*)$/;
+// the words that open a group or compound command, and so put the head inside one: a loop, a brace group, a coproc
+const COMPOUND_WORD = /(?:\{|\}|if|then|elif|else|fi|for|while|until|do|done|select|case|esac|function|coproc|time)(?![\w.\/-])/y;
+const BLANKS = /[ \t]*/y;
+// a function or alias that can stand in for an allowed stage, or any compound command
+const STAND_IN = /[\w.-][ \t]*\([ \t]*\)|\bfunction\b|\balias\b/;
+// A file a message command's output was redirected into, named again in the same command: it may be read by a shell, sourced, or
+// made a fifo a shell reads in the background (C > f; sh f; mkfifo p; sh p & C > p). Every other word of the command with the
+// same file name must be a plain reader of it: the statement is tail head wc cat grep cut with plain words, alone or piped on
+// only to such names, with no redirect into a file. A text read in a LATER command is the #6289 gap. true: fed.
+const NAME_TOKEN = /[\w.\/~:@+,%-]+/g;
+const READER_PREFIX = /^[ \t]*(?:tail|head|wc|cat|grep|cut)(?:[ \t]+[\w.=\/~:@+,%-]+)*[ \t]+$/;
+const baseName = (w) => w.slice(w.lastIndexOf('/') + 1);
+function fileNamedAgain(text, targets, budget) {
+  const own = new Set(targets.map((t) => t.at));
+  const names = new Set(targets.map((t) => baseName(t.name)));
+  for (const m of text.matchAll(NAME_TOKEN)) {
+    if (own.has(m.index) || !names.has(baseName(m[0]))) continue;
+    // the statement this word is in: back to the last ; & | newline or ( (not past 200 characters), and not an escaped one
+    let j = m.index - 1;
+    const lim = Math.max(0, m.index - 200);
+    while (j >= lim && !';&|\n('.includes(text[j])) j--;
+    if (j < lim && lim > 0) return true;
+    if (j >= 0 && text[j - 1] === '\\') return true;
+    if (j >= 0 && text[j] === '(') return true; // F3
+    if (!READER_PREFIX.test(text.slice(j + 1, m.index))) return true;
+    for (let from = m.index + m[0].length; ;) {
+      const s = afterArgs(text, from, true, null, false);
+      if (s.sep === 'open') return true;
+      budget.left -= s.at - from;
+      if (budget.left < 0) return true;
+      if (s.sep === 'close') return true; // F3
+      if (s.sep !== 'pipe') break;
+      PIPE_WORD.lastIndex = s.after;
+      const w = PIPE_WORD.exec(text);
+      if (!SHOWS_ONLY.test(w[1])) return true;
+      from = PIPE_WORD.lastIndex;
+    }
+  }
+  return false;
+}
+const PRE_WORD = /(?:[A-Za-z_]\w*=\S*[ \t]+)*([^\s;&|()<>=]*)/y; // F1
+const PRE_DENY = /^(?:exec|eval|command|builtin|source|\.|hash|enable)$/; // F1
+// #6276: where the heredocs read before stripMessageArgs sit in the text it returned (it replaced message words with "", so
+// every position after one moved): the reader there steps over them as it did, instead of going unsure at their <<.
+function strippedDocs(docs, shifts) {
+  let k = 0, delta = 0;
+  const to = (p) => { while (k < shifts.length && shifts[k][0] <= p) delta = shifts[k++][1]; return p + delta; };
+  return docs.map((d) => ({ ...d, at: to(d.at), nl: to(d.nl), end: to(d.end) }));
+}
+// Read to the position at, stepping over the heredocs before it (cursor.k is the next one): a body the guard already read as text or as
+// code, whose header, body and delimiter line the reader cannot follow itself. A heredoc it could not follow ends unsure.
+function readTo(bash, docs, cursor, at) {
+  for (; cursor.k < docs.length && docs[cursor.k].at < at && !bash.unsure; cursor.k++) {
+    const d = docs[cursor.k];
+    bash.read(d.at);
+    if (bash.unsure) break;
+    bash.skip(d.at + d.header);
+    bash.read(d.nl);
+    if (bash.unsure) break;
+    bash.skip(d.end);
+    bash.unsure = d.lost;
+  }
+  bash.read(at);
+}
+function messageFed(text, docs) {
+  const heads = new RegExp(MESSAGE_HEAD, 'g');
+  if (!heads.test(text)) return false;
+  if (STAND_IN.test(text)) return true;
+  heads.lastIndex = 0;
+  const bash = bashReader(text);
+  const cur = { k: 0 };
+  // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
+  // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
+  // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
+  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0;
+  const cap = 8 * text.length + 4096;
+  const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
+  const pathAt = text.search(/(?:^|[\s;&|(])PATH=/); // F1
+  for (let m; (m = heads.exec(text));) {
+    readTo(bash, docs, cur, m.index);
+    if (bash.unsure) return true; // F2 (was false) from here nothing is dropped as text by the arguments' reader either
+    // where statements start, up to the head: any compound word there puts it in a group or loop (fail closed)
+    for (let i = seen; i <= m.index; i++) {
+      if (!bash.starts[i]) continue;
+      lastStart = i;
+      BLANKS.lastIndex = i;
+      BLANKS.test(text);
+      COMPOUND_WORD.lastIndex = BLANKS.lastIndex;
+      if (BLANKS.lastIndex < m.index && COMPOUND_WORD.test(text)) return true;
+      if (BLANKS.lastIndex < m.index) { // F1
+        PRE_WORD.lastIndex = BLANKS.lastIndex;
+        const w = PRE_WORD.exec(text)[1];
+        if (/[$\x60]/.test(w) || PRE_DENY.test(w.replace(/['"\\]/g, ''))) return true;
+      }
+      if (pathAt >= 0 && pathAt < m.index) return true; // F1
+    }
+    seen = m.index + 1;
+    if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) {
+      // F5: a head in a quoted word (eval '..', bash -c '..', trap '..'): judged by the statement holding the word. Inside a group
+      // (a subshell, { }, if/for, $( )) where that statement sends its output is not read here: fed (round 4: eleven shapes ran)
+      if (bash.open.length !== (inQuotes(bash.open.at(-1)) ? 1 : 0)) return true;
+      let s0 = Math.min(m.index, bash.at());
+      while (s0 > 0 && !bash.starts[s0]) s0--;
+      for (let from = s0, strict = false; ;) {
+        const st = afterArgs(text, from, strict, sink);
+        if (st.sep === 'open' || st.sep === 'close') return true;
+        used += st.at - from;
+        if (used > cap) return true;
+        if (st.sep !== 'pipe') break;
+        PIPE_WORD.lastIndex = st.after;
+        if (!SHOWS_ONLY.test(PIPE_WORD.exec(text)[1])) return true;
+        from = PIPE_WORD.lastIndex;
+        strict = true;
+      }
+      continue;
+    }
+    const depth = bash.open.length;
+    if (m.index < doneTo && depth === doneDepth) continue;
+    if (!STATEMENT_PREFIX.test(text.slice(lastStart, m.index))) return true; // nohup, time, !, then, do, {, a redirect: not a plain statement
+    let lv = depth, strict = false, own = true;
+    for (let from = m.index + m[0].length; ;) {
+      const s = afterArgs(text, from, strict, sink);
+      if (s.sep === 'open') return true;
+      used += s.at - from;
+      if (used > cap) return true;
+      if (own) { doneTo = s.at; doneDepth = depth; }
+      let closeAt;
+      if (s.sep === 'pipe') {
+        PIPE_WORD.lastIndex = s.after;
+        const w = PIPE_WORD.exec(text);
+        if (!SHOWS_ONLY.test(w[1])) return true;
+        from = PIPE_WORD.lastIndex;
+        strict = true;
+        continue;
+      }
+      if (s.sep === 'end') {
+        if (!lv) break;
+        const e = groupEnd(text, s.at); // inside a group: what follows in it is its output too, up to its close
+        if (e < 0) return true;
+        used += e - s.at;
+        closeAt = e - 1;
+      } else {
+        if (!lv) break; // a ) that closes nothing here
+        closeAt = s.at;
+      }
+      // the ) at closeAt ends the substitution the command is in: its output goes to whatever reads it
+      const at = bash.openAt[lv - 1];
+      if (text[at] !== '$') return true; // a ( ) group, <( ) or >( ): its output goes on
+      const enc = lv >= 2 ? bash.open[lv - 2] : null; // F4
+      if ((enc === '"' || enc === 'g') && bash.openAt[lv - 2] !== at - 1) return true; // F4
+      const from0 = Math.max(0, at - 200);
+      const before = text.slice(from0, at);
+      const atStatement = (re) => { // F4: the word the window names starts a statement
+        const w = re.exec(before);
+        if (!w) return false;
+        let p = from0 + w.index;
+        while (p < at && /[\s;&|(]/.test(text[p])) p++;
+        let k = p;
+        while (k > 0 && !bash.starts[k] && /[ \t]/.test(text[k - 1])) k--;
+        return bash.starts[k] === 1;
+      };
+      if (atStatement(OUTPUT_KEPT[2])) break; // an argument of another message command, which is read for itself
+      const assigned = atStatement(OUTPUT_KEPT[0]);
+      if (!assigned && !atStatement(OUTPUT_KEPT[1])) return true; // eval, sh -c, source, a command word: it runs
+      lv--;
+      let next = closeAt + 1;
+      if (lv && (bash.open[lv - 1] === '"' || bash.open[lv - 1] === 'g')) { // "$( )": the quote ends right after
+        if (text[next] !== '"') return true;
+        next++;
+        lv--;
+      }
+      if (assigned) { // x=$( ) alone ends it; a command word after it runs with x in its environment
+        BLANKS.lastIndex = next;
+        BLANKS.test(text);
+        if (!/[;&|\n)]|^$/.test(text[BLANKS.lastIndex] ?? '')) return true;
+        break;
+      }
+      from = next; // echo "$( )": its own words and what it is piped to are read on, as if it were the head
+      strict = false;
+      own = own && lv === depth;
+    }
+  }
+  return sink.list.length > 0 && fileNamedAgain(text, sink.list, { left: cap - used });
 }
 
 // the $( ) and backtick parts of a double-quoted word, alone in quotes; null when they cannot be told apart from its words
@@ -395,21 +717,11 @@ function substitutionsOf(q) {
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
 // its text, must be code to bashReader: not in a comment, not inside a quoted word, and not past something the reader
 // cannot follow (from there the text is judged as commands). docs: the heredocs already read, which it steps over.
-function stripMessageArgs(text, docs, inner) {
+function stripMessageArgs(text, docs, inner, shifts = []) {
   const bash = bashReader(text);
-  let k = 0;
+  const cur = { k: 0 };
   const isCode = (at) => {
-    for (; k < docs.length && docs[k].at < at && !bash.unsure; k++) {
-      const d = docs[k];
-      bash.read(d.at);
-      if (bash.unsure) break;
-      bash.skip(d.at + d.header);
-      bash.read(d.nl);
-      if (bash.unsure) break;
-      bash.skip(d.end);
-      bash.unsure = d.lost;
-    }
-    bash.read(at);
+    readTo(bash, docs, cur, at);
     return !bash.unsure && bash.at() === at && !inQuotes(bash.open.at(-1));
   };
   let out = '', done = 0;
@@ -442,6 +754,7 @@ function stripMessageArgs(text, docs, inner) {
         }
         out += text.slice(done, i) + shown;
         done = i + q.length;
+        shifts.push([done, out.length - done]); // strippedDocs: from here a text position is this far from its place in out
         bash.skip(done);
       }
       if (i === from) break;
@@ -8084,7 +8397,10 @@ function revealedByLine(text, shell) {
   return text.split('\n').map((line) => (/["'`\\]|\$[({]/.test(line) ? revealed(line, shell) : line)).join('\n');
 }
 
-export function evaluate(req) {
+export function evaluate(req) { // F5: the verdict lasts one evaluate
+  try { return evaluateOne(req); } finally { fedWhole = false; stripLast = null; }
+}
+function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
   try {
     const { tool, command, role = null, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false, shell, cwd, searched } = req ?? {};
@@ -8098,6 +8414,7 @@ export function evaluate(req) {
     }
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
+      stripLast = null; fedWhole = false; fedWhole = fedOf(command); // F5
       // #4849: the shell rules a typed command gets (danger, protected push, role rules, an unplaceable redirect). A command
       // fed to a shell on its stdin (printf '...' | bash, bash <<< '...') is judged by all of them as the text it hands over,
       // as if typed; a payload the guard cannot read refuses. Each payload goes through this again, a few levels down and a
