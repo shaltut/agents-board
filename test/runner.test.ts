@@ -291,12 +291,12 @@ const plant = (sha: string) => {
   return n;
 };
 test('a ref planted under another remote name does not put a commit on a branch of origin (#6388)', async () => {
-  git('checkout', '-q', '-b', 'plant', 'main');
+  git('checkout', '-q', '-b', 'planted-ref', 'main');
   const P = commit('planted', { 'plant.txt': 'x\n' });
-  git('push', '-q', 'origin', 'plant');
+  git('push', '-q', 'origin', 'planted-ref');
   git('checkout', '-q', 'main');
   assert.equal((await ended(await add('ok', P))).state, 'passed'); // the slot clone now holds the commit
-  git('push', '-q', 'origin', '--delete', 'plant');
+  git('push', '-q', 'origin', '--delete', 'planted-ref');
   assert.ok(plant(P) > 0, 'the commit is in a slot clone to plant a ref at');
   const j = await ended(await add('ok', P));
   assert.equal(j.state, 'error');
