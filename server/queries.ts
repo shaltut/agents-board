@@ -157,13 +157,17 @@ export async function huddles(project?: string) {
   return l;
 }
 
-export async function huddle(id: number) {
+/** A huddle and one page of its lines (#6851): the newest `limit` below line `before` (or the newest at all), oldest to
+ *  newest; `more` says whether older lines remain. */
+export async function huddle(id: number, before: number | null = null, limit = 20) {
   const [h] = await sql`select h.*, (select coalesce(json_agg(m.actor order by m.added_at), '[]') from cb.huddle_members m where m.huddle_id = h.id) as members
                          from cb.huddles h where h.id = ${id}`;
   if (!h) return null;
-  const lines = await sql`select id, at, actor, summary, data ->> 'action' as action from cb.events
-                           where kind = 'huddle' and (data ->> 'huddle')::bigint = ${id} order by id`;
-  return { ...h, lines };
+  const rows = await sql`select id, at, actor, summary, data ->> 'action' as action from cb.events
+                          where kind = 'huddle' and (data ->> 'huddle')::bigint = ${id} and (${before}::bigint is null or id < ${before})
+                          order by id desc limit ${limit + 1}`;
+  const more = rows.length > limit;
+  return { ...h, lines: rows.slice(0, limit).reverse(), more };
 }
 
 const waiting = (q: any) => q.status === 'open' || q.status === 'sent_back';

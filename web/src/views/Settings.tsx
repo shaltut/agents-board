@@ -280,6 +280,8 @@ const LEVELS = { off: 'Off', p2: 'P2 and P3 only', all: 'Every priority' } as co
 function Switches({ project, page }: { project: string; page: SquadPage }) {
   const qc = useQueryClient()
   const [busy, setBusy] = useState(false)
+  const [wip, setWip] = useState(page.wip_limit === null || page.wip_limit === undefined ? '' : String(page.wip_limit)) // #6650
+  const wipValue = wip.trim() === '' ? null : Number(wip)
   const [tags, setTags] = useState((page.close_on_merge_tags ?? []).join(', ')) // #6644
   // as cb.norm_tag stores them (trimmed, lower case, blanks to one dash, once each), so Save wakes only on a real change;
   // both sides sorted here, not by the database's collation
@@ -334,6 +336,17 @@ function Switches({ project, page }: { project: string; page: SquadPage }) {
             </Button>
           </div>
         </SwitchRow>
+        <SwitchRow title="WIP limit" owner
+          control={<>
+            <input type="number" min={0} aria-label="WIP limit" value={wip} disabled={busy} onChange={(e) => setWip(e.target.value)}
+              className="h-8 w-20 rounded-md border border-input bg-card px-2 text-sm" />
+            <Button variant="outline" size="sm" disabled={busy || wipValue === (page.wip_limit ?? null) || (wipValue !== null && !(Number.isInteger(wipValue) && wipValue >= 0))}
+              onClick={() => run('project_wip_set', { wip_limit: wipValue }, (n) => (n === null ? 'WIP limit off' : `WIP limit ${n}`), 'The WIP limit did not change. Try again.')}>
+              Save
+            </Button>
+          </>}
+          line={`Review now: ${page.review_count ?? 0}${page.wip_limit != null ? ` of ${page.wip_limit}` : ', no limit'}. While more cards wait in review than the limit, seats get no new P2/P3 work; P0/P1 still come.`}
+          more="Empty means no limit. The project's lead can also set it (cb wip)." />
         <SwitchRow title="Reminders" owner={false}
           control={<>
             <Button variant="outline" size="sm" disabled={busy || r.open === 0 || r.on === r.open}

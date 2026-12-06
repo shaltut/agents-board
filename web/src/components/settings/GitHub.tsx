@@ -117,7 +117,8 @@ function WatchRow({ w, project, pname, busy, onRemove }: {
         {w.since && <> · watching since {new Date(w.since).toLocaleDateString([], { day: 'numeric', month: 'short' })}</>}
       </div>
       <div className="text-[13px]">
-        {w.last_error ? <span className="text-destructive">The last check had a problem; the board keeps trying.</span>
+        {w.paused ? <span className="text-destructive">Paused: {w.paused}. Add it again from a live project's GitHub settings to resume; it catches up from {w.since ? new Date(w.since).toLocaleDateString([], { day: 'numeric', month: 'short' }) : 'where it stopped'}.</span>
+          : w.last_error ? <span className="text-destructive">The last check had a problem; the board keeps trying.</span>
           : w.last_ok ? <span className="text-muted-foreground">Last checked {ago(w.last_ok)}.</span>
             : <span className="text-muted-foreground">Not checked yet.</span>}
       </div>
