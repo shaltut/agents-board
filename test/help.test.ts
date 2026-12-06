@@ -571,3 +571,10 @@ test('#660 batch 2: iam help tells a seat to refresh its recorded folder after c
   assert.match(page, /records the current working folder/);
   assert.match(page, /After changing worktrees, run cb iam <name> again from inside the new worktree/);
 });
+
+test('#6711: run help shows that one --files takes a list, so a seat queues one job for many files', () => {
+  const page = cb(['help', 'run']).out;
+  assert.match(page, /--files tests\/a\.test\.ts tests\/b\.test\.ts tests\/c\.test\.ts --wait/);
+  assert.match(page, /One parameter takes a list: every value up to the next --flag/);
+  assert.match(page, /queue one job for them all, not one job per file/);
+});
