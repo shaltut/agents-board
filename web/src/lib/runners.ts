@@ -10,6 +10,7 @@ export type Why =
   | { reason: 'held'; by: string; at: string }
   | { reason: 'paused' | 'draining'; runner: string; by: string | null; at: string | null }
   | { reason: 'down'; runner: string; since: string | null }
+  | { reason: 'docker'; runner: string; since: string | null } // #6745: the runner's Docker engine is not answering
 export interface Job {
   id: number; project: string; repo: string; recipe: string; params: Record<string, string[]>; sha: string; requester: string
   task_id: number | null; state: JobState; summary: string | null; runner: string | null; retry_of: number | null
@@ -23,6 +24,7 @@ export interface Runner {
   slots_set: number | null; lanes_set: number | null; set_by: string | null; set_at: string | null // Ahmed's setting
   setting_refused?: boolean // the runner could not use that setting at its last start and kept its own file's counts
   busy: number; busy_db: number; cap: number | null; lanes: number | null
+  docker_down_at?: string | null // #6745: since when its Docker engine has not answered; it claims no database job meanwhile
 }
 export interface Queue {
   now: string; project: string | null; hours: number; supervisor: boolean
@@ -55,8 +57,10 @@ const KNOWN: [RegExp, (m: RegExpExecArray) => string][] = [
   [/^cancelled: the project was archived$/, () => 'Stopped because the project was archived.'],
   [/^error: push it first$|^error: not on a branch of origin$/, () => 'The commit is not on GitHub yet. Push it, then run again.'],
   [/^error: could not fetch from origin$/, () => 'Could not download the code.'],
+  [/^nothing ran: (.+?\.)(?= |$)/, (m) => `Nothing ran: ${m[1]}`], // #6697: every test skipped, no test file, or no test
   [/^error: runner restarted$/, () => 'Stopped because the runner restarted. Run it again.'],
   [/^error: timed out after (\d+) min$/, (m) => `Took longer than ${m[1]} minutes and was stopped.`],
+  [/^error: Docker is not running on the runner machine\./, () => 'Docker was not running on the runner machine. Start it there, then run the job again.'], // #6745
   [/^error: Docker is not running$/, () => 'Docker was not running on the runner machine.'],
   [/^error: not in the repo at \S+: (.+?)(?: \(paths are relative.*)?$/s, (m) => `A file it was asked to run is not in that commit: ${m[1]}`],
   [/^error: bad parameter (\S+): /, (m) => `A value given for ${m[1]} is not allowed.`],
@@ -85,6 +89,7 @@ export function waitWords(why: Why | undefined, at: (iso: string) => string = cl
     case 'no_runner': return 'No runner offers this check now'
     case 'held': return `This project's jobs are held by ${who(why.by)}`
     case 'down': return 'The runner is not answering'
+    case 'docker': return `Waiting for Docker on the runner machine${why.since ? ` (not answering since ${at(why.since)})` : ''}`
     case 'paused': return `The runner is paused${why.by ? ` by ${who(why.by)}` : ''}${why.at ? ` since ${at(why.at)}` : ''}`
     case 'draining': return 'The runner is finishing its jobs before a restart'
     case 'lane': return `Waiting for a database lane (${why.busy} of ${why.of} busy)`
@@ -103,6 +108,12 @@ export function modeWords(r: Runner, at: (iso: string) => string = clockOf): { t
     ? { text: `Finishing ${r.busy} ${r.busy === 1 ? 'job' : 'jobs'} before a restart: takes no new jobs`, tone: 'warn' }
     : { text: 'Ready to restart: nothing is running', tone: 'ok' }
   return { text: 'Taking jobs', tone: 'ok' }
+}
+
+/** #6745: the card's line while the runner's Docker engine is not answering (null: it answers, or the runner itself is not answering). */
+export function dockerWords(r: Runner, at: (iso: string) => string = clockOf): string | null {
+  if (!r.alive || !r.docker_down_at) return null
+  return `Database jobs paused: Docker is not answering on this machine since ${at(r.docker_down_at)}. Other jobs still run; database jobs start again when Docker answers`
 }
 
 /** "7 of 10 in use", and what Ahmed's setting changes: a lower one applies now, a higher one when the runner restarts.

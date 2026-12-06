@@ -14,6 +14,15 @@ export function modelDrift(r: { model?: string | null; running_model?: string | 
   return r.model_differs ? `  ⚠ model: started on ${r.model}, now runs ${r.running_model}` : null;
 }
 
+/** #6689: cb sessions' words for a standing quota stop: when it resets (UTC, from the board's parsed time; the date too
+ *  when not today), or a plain stop when no reset was read. */
+export function quotaWords(until: string | null | undefined, now = Date.now()): string {
+  const t = until ? Date.parse(until) : NaN;
+  if (!Number.isFinite(t)) return 'quota stop';
+  const iso = new Date(t).toISOString(), day = iso.slice(0, 10) === new Date(now).toISOString().slice(0, 10) ? '' : `${iso.slice(5, 10)} `;
+  return t > now ? `quota until ~${day}${iso.slice(11, 16)}Z` : `quota stop, its reset was due ~${day}${iso.slice(11, 16)}Z`;
+}
+
 export function squadShow(sq: any): string {
   // with repos, builder and reviewer counts are per repo ({"api": 2}) and areas are {name, repo}
   const count = (c: any) => (typeof c === 'object' ? Object.entries(c).map(([k, n]) => `${k} ${n}`).join(', ') : c);
