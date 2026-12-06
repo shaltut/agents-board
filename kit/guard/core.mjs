@@ -6427,6 +6427,7 @@ function squadTrustRun(command) {
 // where a shell runs cb, both words anywhere (options may sit between them), any case, a PowerShell backtick dropped.
 function ckptRestoreRun(command, role) {
   if (!READ_ONLY_ROLES.includes(role)) return null;
+  // the inner loop is bounded: scanCommands reads at most 16 cb words a segment and refuses more (fails closed)
   return scanCommands(String(command ?? '').replace(/`(?=\w)/g, ''), CB_NAMES, (w, i) => {
     let ckpt = false, restore = false;
     for (let j = i + 1; j < w.length; j++) { const x = w[j].toLowerCase(); ckpt ||= x === 'ckpt'; restore ||= x === 'restore'; }
