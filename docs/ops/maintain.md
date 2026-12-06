@@ -821,6 +821,16 @@ Set up, once, on the PC:
    and recipes. Logs live in `~/.claude-board/runner/logs` (override with `CB_RUNNER_HOME`), kept 7 days.
 2. Start `cb runner` in a herdr pane on the PC and leave it. It connects to the board, publishes its recipes
    (`cb jobs` shows them) and serves job logs. `itest` and `kbtest` need Docker running.
+   - Docker down (#6745): before a claim that may take a DB job, the runner asks the engine (`docker version`; the answer is kept 10 s,
+     so a busy queue costs no probe per claim). While Docker does not answer it claims only non-DB jobs, says
+     `DB lanes paused: Docker is not running` once in its pane, marks the runner on the board (`cb.runner_docker`, shown
+     on the Runners page and as the reason a waiting DB job waits), and asks Docker again after 5, 10, 20 and 40 s, then
+     every 60 s; a timer wakes a claim then, so queued DB jobs start without waiting for a notice. When Docker answers it
+     says `Docker answers again` and clears the mark. A DB job that finds Docker down itself (the check before its
+     recipe, or a failed step after which `docker info` fails) is handed back to the queue (`cb.job_requeue`, the same
+     cap of 3 as a taken lane port) and closes the gate at once. One the board does not take back ends
+     `error: Docker is not running on the runner machine. Start Docker there, then run the job again`. A restart clears
+     the mark (`runner_hello`) and asks Docker before its first DB claim.
    - Ahmed's slot and lane numbers on the board's Runners page (#4527) win over these two when set: the runner reads
      them at start (a higher number takes the next restart, and a new slot's first job clones fresh; a lower one applies
      at the next claim; slots 1-64, lanes 1-9). Clearing them there falls back to this file. A setting this file cannot

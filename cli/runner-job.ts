@@ -40,9 +40,16 @@ async function underLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
 export type JobRow = { id: number; project: unknown; repo?: unknown; recipe: unknown; sha: unknown; params: unknown; pr?: unknown; fresh?: unknown; train?: unknown };
 // requeue (#6368): the job's DB lane could not start its test stack because a host port is taken; the runner hands the job back
 // to the queue (job_requeue) and sets the lane aside. state and summary are what an older board would be told (an error).
+// requeue.docker (#6745): the Docker engine did not answer, before the recipe ran or after a step failed: the machine's fault, not the
+// job's. The runner hands the job back and claims no DB job until Docker answers (cli/runner-docker.ts); no lane is set aside.
 // superseded (#6430): the board already ended the job (cb.job_supersede answered 'superseded': a newer job covers its sha) and it was
 // not run; there is nothing to finish
-export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; requeue?: { lane: number; port: string | null }; superseded?: true };
+export type Requeue = { lane: number; port: string | null } | { docker: true };
+export type Result = { state: 'passed' | 'failed' | 'error'; exit_code: number | null; summary: string; requeue?: Requeue; superseded?: true };
+// #6745: what a Docker hand-back says. The summary is the end an older board, or the 4th hand-back, gives the job; the reason is what
+// the queued job shows meanwhile
+export const DOCKER_DOWN = 'error: Docker is not running on the runner machine. Start Docker there, then run the job again';
+export const DOCKER_REQUEUED = 'Docker was not running on the runner machine: the job waits in the queue until Docker answers';
 type Ran = { code: number | null; out: string; timedOut: boolean; startFailed: boolean; stopped: boolean };
 // a job's log fd, its slot's pid record (<home>/state/slot-<n>.pids: the commands running now, pid → program) and the
 // `$ argv` lines written to its log; reset puts the slot clone's .git/config back
@@ -643,11 +650,19 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     writeFileSync(lockState, blob);
   }
 
-  // 4. DB recipes need Docker
+  // 4. DB recipes need Docker. #6745: down is handed back (requeue.docker), never the job's failure: the runner stops claiming DB jobs
+  const dockerUp = async (capture = false) => { // capture: keep its report out of the job log
+    const d = await run(o.dockerInfo ?? ['docker', 'info'], { cwd: dir, env: genv, io, ms: DOCKER_MS, stop, capture });
+    return !d.startFailed && d.code === 0;
+  };
+  const dockerDown = (): Draft => {
+    writeSync(io.fd, '\nrunner: Docker is not running: handing the job back to the queue\n');
+    return { state: 'error', exit_code: null, text: DOCKER_DOWN, requeue: { docker: true } };
+  };
   if (recipe.db) {
-    const d = await run(o.dockerInfo ?? ['docker', 'info'], { cwd: dir, env: genv, io, ms: DOCKER_MS, stop });
+    const up = await dockerUp();
     if (stop.aborted) return null;
-    if (d.startFailed || d.code !== 0) return err('error: Docker is not running');
+    if (!up) return dockerDown();
   }
 
   // 5. steps under one deadline; 6. finally steps always run once steps have started, even after a throw
@@ -715,6 +730,9 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
           ? `step ${i + 1} of ${recipe.steps.length} (${basename(a[0]!)}) exited ${r.code}, but no test failed. Its last lines:\n${afterCounts(tail(at)) || '(no output)'}\n${s.text}`
           : s.text;
         out = { state: 'failed', exit_code: r.code, text };
+        // #6745: a DB step that failed because Docker died under it is handed back, not failed. One probe, on a failed DB step only,
+        // after the summary is read: its own lines must not become the step's "last lines"
+        if (recipe.db && !(await dockerUp(true))) out = stop.aborted ? null : dockerDown();
         break;
       }
     }
@@ -750,13 +768,17 @@ export async function originBranches(git: (args: string[], capture?: boolean) =>
   return { tips, dflt };
 }
 
-/** #6368: hands a job whose lane's port is taken back to the queue. True when the board queued it again; false when the caller
+/** #6368: hands a job whose lane's port is taken (#6745: or that found Docker down) back to the queue. True when the board queued it again; false when the caller
  *  ends it as an error (the 4th hand-back, a job that ended meanwhile, a refusal, a board from before job_requeue). */
 export async function handBack(board: Board, runner: string, id: number, r: Result, say: (m: string) => void): Promise<boolean> {
-  const lane = r.requeue?.lane;
+  const q = r.requeue;
+  const docker = !!q && 'docker' in q;
   try {
-    const answer = await board('job_requeue', { id, runner, reason: r.summary });
-    if (answer === 'queued') { say(`job #${id}: ${r.summary}; back in the queue, DB lane ${lane} set aside for a while`); return true; }
+    const answer = await board('job_requeue', { id, runner, reason: docker ? DOCKER_REQUEUED : r.summary });
+    if (answer === 'queued') {
+      say(`job #${id}: ${docker ? 'Docker is not running; back in the queue until it answers' :`${r.summary}; back in the queue, DB lane ${q && 'lane' in q ? q.lane : '?'} set aside for a while`}`);
+      return true;
+    }
     if (answer === 'cap') say(`job #${id}: handed back 3 times already (cap): ending it as an error`);
     else say(`job #${id}: not handed back (it is no longer this runner's running job)`);
   } catch (e: any) {

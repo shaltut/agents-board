@@ -6875,6 +6875,9 @@ alter table cb.runners add column if not exists caps text[] not null default '{}
 -- #4710: seconds between two of the runner's DB test stack starts (null: the runner's default, 30), read at its start:
 -- Postgres containers that initialise together miss their health deadline
 alter table cb.runners add column if not exists stack_gap_set int;
+-- #6745: since when the runner's Docker engine has not answered (null: it answers, or the runner has not said otherwise since its
+-- start). The runner claims no DB job meanwhile and says so here once (cb.runner_docker); the Runners page shows it
+alter table cb.runners add column if not exists docker_down_at timestamptz;
 select cb._ensure_check('cb.runners', 'runners_stack_gap_set_check', $c$stack_gap_set between 0 and 300$c$);
 -- A project's lead (or Ahmed) holds that project's waiting jobs; the shared runner keeps serving every other project.
 create table if not exists cb.job_holds (
@@ -6899,6 +6902,7 @@ drop function if exists cb.job_supersede cascade;
 drop function if exists cb.runner_hello cascade;
 drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
+drop function if exists cb.runner_docker cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
 drop function if exists cb.job_requeue cascade;
@@ -7334,6 +7338,7 @@ begin
   values (runner, log_url, now(), now(), slots, db_lanes, left(setting_refused, 300), coalesce(case when jsonb_typeof(runner_hello.caps) = 'array' then array(select jsonb_array_elements_text(runner_hello.caps)) end, '{}'))
   on conflict (name) do update set log_url = excluded.log_url, started_at = now(), last_seen = now(),
     slots = excluded.slots, db_lanes = excluded.db_lanes, setting_refused = excluded.setting_refused, caps = excluded.caps,
+    docker_down_at = null, -- #6745: a fresh start asks Docker again before its first DB claim
     mode = case when cb.runners.mode = 'draining' then 'on' else cb.runners.mode end,
     mode_by = case when cb.runners.mode = 'draining' then null else cb.runners.mode_by end,
     mode_at = case when cb.runners.mode = 'draining' then now() else cb.runners.mode_at end;
@@ -7370,6 +7375,15 @@ create function cb.runner_beat(runner text) returns void language plpgsql as $$
 begin
   perform cb._runner_only();
   update cb.runners r set last_seen = now() where r.name = runner_beat.runner;
+end $$;
+
+-- #6745: the runner's Docker engine stopped answering (up false: its DB jobs wait, plain jobs run on) or answers again (true). Said
+-- once per change; a second false keeps the first time. Only the runner calls it.
+create function cb.runner_docker(runner text, up boolean) returns void language plpgsql as $$
+begin
+  perform cb._runner_only();
+  update cb.runners r set docker_down_at = case when runner_docker.up then null else coalesce(r.docker_down_at, now()) end
+  where r.name = runner_docker.runner and r.docker_down_at is distinct from case when runner_docker.up then null else coalesce(r.docker_down_at, now()) end;
 end $$;
 
 -- #4527: nothing while the runner is paused or draining; nothing past Ahmed's slot setting, and no DB job past his lane
@@ -7555,7 +7569,8 @@ create function cb.board_now() returns timestamptz language sql stable as $$ sel
 -- whole queue and every place number stay the machine's, so a wait still makes sense. why: the first reason that stops
 -- the job: its project gets no work (#4559: no hold release or runner state would start it), else, over the runners
 -- that offer it, the least stopped one counted: held, no runner, not answering (3 minutes
--- without a beat, the supervisor's threshold), paused or draining, no DB lane free, no slot free; else it starts next.
+-- without a beat, the supervisor's threshold), paused or draining, Docker down on it (#6745) or no DB lane free, no slot free;
+-- else it starts next.
 -- A slot or lane count is the lower of what the runner reported and Ahmed's setting (either may be unknown).
 create function cb.runner_queue(project text default null, hours int default 24) returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
@@ -7567,7 +7582,7 @@ begin
       left join cb.runner_recipes rr on rr.runner = x.runner and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe
       where x.state = 'running' group by x.runner
     ), rs as (
-      select r.name, r.last_seen, r.started_at, r.mode, r.mode_by, r.mode_at, r.slots, r.db_lanes, r.slots_set, r.lanes_set, r.set_by, r.set_at,
+      select r.name, r.last_seen, r.started_at, r.mode, r.mode_by, r.mode_at, r.slots, r.db_lanes, r.slots_set, r.lanes_set, r.set_by, r.set_at, r.docker_down_at,
         coalesce(r.setting_refused is not null and r.started_at >= r.set_at, false) as setting_refused,
         r.last_seen > now() - interval '3 minutes' as alive, coalesce(run.busy, 0) as busy, coalesce(run.busy_db, 0) as busy_db,
         least(r.slots, r.slots_set) as cap, least(r.db_lanes, r.lanes_set) as lanes
@@ -7582,10 +7597,11 @@ begin
            from cb.projects pr where pr.slug = q.project and pr.state <> 'enabled'),
         (select jsonb_build_object('reason', 'held', 'by', hd.held_by, 'at', hd.held_at) from cb.job_holds hd where hd.project = q.project),
         (select why from (
-           select case when not rs.alive then 5 when rs.mode <> 'on' then 4 when q.db and rs.busy_db >= rs.lanes then 3
+           select case when not rs.alive then 5 when rs.mode <> 'on' then 4 when q.db and (rs.docker_down_at is not null or rs.busy_db >= rs.lanes) then 3
                        when rs.busy >= rs.cap then 2 else 1 end as rank,
                   case when not rs.alive then jsonb_build_object('reason', 'down', 'runner', rs.name, 'since', rs.last_seen)
                        when rs.mode <> 'on' then jsonb_build_object('reason', rs.mode, 'runner', rs.name, 'by', rs.mode_by, 'at', rs.mode_at)
+                       when q.db and rs.docker_down_at is not null then jsonb_build_object('reason', 'docker', 'runner', rs.name, 'since', rs.docker_down_at)
                        when q.db and rs.busy_db >= rs.lanes then jsonb_build_object('reason', 'lane', 'busy', rs.busy_db, 'of', rs.lanes)
                        when rs.busy >= rs.cap then jsonb_build_object('reason', 'slot', 'busy', rs.busy, 'of', rs.cap)
                        else jsonb_build_object('reason', 'next') end as why
@@ -7744,7 +7760,7 @@ begin
 end $$;
 create or replace trigger jobs_queue_notify after insert or update or delete on cb.jobs
   for each statement execute function cb.queue_notify();
-create or replace trigger runners_queue_notify after insert or delete or update of mode, slots, db_lanes, slots_set, lanes_set, setting_refused on cb.runners
+create or replace trigger runners_queue_notify after insert or delete or update of mode, slots, db_lanes, slots_set, lanes_set, setting_refused, docker_down_at on cb.runners
   for each statement execute function cb.queue_notify();
 create or replace trigger job_holds_queue_notify after insert or update or delete on cb.job_holds
   for each statement execute function cb.queue_notify();

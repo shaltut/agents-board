@@ -30,6 +30,7 @@ writeFileSync(join(work, 'up.mjs'), `const m = process.env.MODE, port = process.
 if (m === 'bind') { console.error('Error response from daemon: driver failed programming external connectivity on endpoint x: Bind for 0.0.0.0:' + port + ' failed: port is already allocated'); process.exit(1); }
 if (m === 'fixed') { console.error('Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint x: failed to bind host port 0.0.0.0:6379/tcp: address already in use'); process.exit(1); }
 if (m === 'bind28') { console.error('Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint x: failed to bind host port 0.0.0.0:' + port + '/tcp: address already in use'); process.exit(1); }
+if (m === 'exit') { console.error('last words of the step'); process.exit(1); }
 if (m === 'bare') { console.error('port is already allocated'); process.exit(1); }
 if (m === 'unhealthy') { console.error('dependency failed to start: container cb-runner-it-1-postgres-1 is unhealthy'); process.exit(1); }
 if (m === 'tests') { console.log('ℹ pass 1'); console.log('ℹ fail 1'); console.error('address already in use is a word a test may print'); process.exit(1); }
@@ -40,7 +41,7 @@ git('commit', '-qm', 'fixtures');
 git('push', '-q', 'origin', 'main');
 const sha = git('rev-parse', 'HEAD');
 let seq = 0;
-async function dbJob(mode: string, lane: number | undefined = 2, step = 0) {
+async function dbJob(mode: string, lane: number | undefined = 2, step = 0, dockerInfo = ['node', '-e', 'void 0']) {
   const id = ++seq, project = `lane-${id}`;
   const cfg = loadConfig(JSON.stringify({ slots: 2, dbLanes: 2, laneEnv: ['TEST_STACK_PROJECT', 'TEST_STACK_PG_PORT'], log: { host: '127.0.0.1', port: 1, peers: [] }, projects: {
     [project]: { base: join(root, 'slots'), git: origin, lockfile: 'lock.txt', install: ['node', '-e', 'void 0'], installTimeout: 60,
@@ -48,7 +49,7 @@ async function dbJob(mode: string, lane: number | undefined = 2, step = 0) {
         env: { MODE: mode, TEST_STACK_PROJECT: 'it-{lane}', TEST_STACK_PG_PORT: '5544{lane}' } } } },
   } }));
   const result = await runJob({ id, project, recipe: 'itest', sha, params: {} },
-    { cfg, home, slot: 1, lane, stop: new AbortController().signal, dockerInfo: ['node', '-e', 'void 0'] });
+    { cfg, home, slot: 1, lane, stop: new AbortController().signal, dockerInfo });
   return { result, log: readFileSync(join(home, 'logs', `${id}.log`), 'utf8') };
 }
 
@@ -95,4 +96,42 @@ test('a taken port that is not one of its own lane ports fails the job as before
 test('docker 28 wording of a taken lane port is handed back too', async () => {
   const { result } = await dbJob('bind28', 1);
   assert.deepEqual(result!.requeue, { lane: 1, port: '55441' });
+});
+
+// #6745: Docker down is the machine's fault, not the job's: the job is handed back (requeue.docker) with words that say what to do,
+// whether Docker was already down when the job started or died while it ran. The runner then claims no DB job until Docker answers.
+// a stand-in for `docker info` that answers up `ups` times, then down
+const flaky = (ups: number) => {
+  const f = join(root, `docker-${++seq}-${process.pid}.count`);
+  return ['node', '-e', `const fs = require('fs'), f = ${JSON.stringify(f)}; const n = fs.existsSync(f) ? +fs.readFileSync(f, 'utf8') : 0; fs.writeFileSync(f, String(n + 1)); process.exit(n < ${ups} ? 0 : 1)`];
+};
+
+test('Docker not running when a DB job starts: handed back, nothing run, words that say what to do', async () => {
+  const { result, log } = await dbJob('ok', 2, 0, flaky(0));
+  assert.ok(result);
+  assert.deepEqual(result.requeue, { docker: true });
+  assert.equal(result.state, 'error', 'a board that cannot take it back ends it as an error');
+  assert.match(result.summary, /^error: Docker is not running on the runner machine/);
+  assert.match(result.summary, /start Docker/i);
+  assert.doesNotMatch(log, /pass 1/, 'the recipe never ran');
+  assert.match(log, /runner: Docker is not running/);
+});
+
+test('Docker that dies while a DB job runs: the failed step is handed back, not failed', async () => {
+  const { result, log } = await dbJob('tests', 2, 0, flaky(1));
+  assert.deepEqual(result!.requeue, { docker: true });
+  assert.match(result!.summary, /^error: Docker is not running on the runner machine/);
+  assert.match(log, /runner: Docker is not running/);
+});
+
+test('a DB job that fails while Docker still answers fails as before', async () => {
+  const { result } = await dbJob('tests', 2, 0, flaky(5));
+  assert.equal(result!.requeue, undefined);
+  assert.equal(result!.state, 'failed');
+});
+test('the Docker check after a failed step never shows in the step\'s last lines', async () => {
+  const { result } = await dbJob('exit', 2, 0, ['node', '-e', "console.log('DOCKER-REPORT'); console.error('DOCKER-WARNING')"]);
+  assert.equal(result!.state, 'failed');
+  assert.match(result!.summary, /last words of the step/);
+  assert.doesNotMatch(result!.summary, /DOCKER-/);
 });
