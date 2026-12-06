@@ -1955,10 +1955,12 @@ begin
    where s.actor = trim(actor) and s.project = eff and not (s.machine = lower(trim(machine)) and s.pane = trim(pane))
      and s.last_seen > now() - interval '6 hours'
    order by s.last_seen desc limit 1;
-  -- #6744: the name's delivered cursor on its other rows (a takeover or move to this pane): what reached it there is not
-  -- pushed again here, what did not (sent after it) still is. Null for a name with no row anywhere
+  -- #6744: the name's delivered cursor on its other rows seen in the last 6 hours (a takeover or move to this pane): what
+  -- reached it there is not pushed again here, what did not (sent after it) still is. Null for a name with no such row: a
+  -- row days old would hand it a day of lines it never saw, day-old "go" lines included (review of PR 473)
   select max(s.broadcast_seen) into bs from cb.sessions s
-   where s.actor = trim(actor) and not (s.machine = lower(trim(machine)) and s.pane = trim(pane));
+   where s.actor = trim(actor) and not (s.machine = lower(trim(machine)) and s.pane = trim(pane))
+     and s.last_seen > now() - interval '6 hours';
   if not cb._live(eff) and (held.project is distinct from eff or held.actor is distinct from trim(actor)) then
     raise exception '%: no new seat binds to it until Ahmed enables it', cb._state_words(eff);
   end if;
@@ -1988,11 +1990,13 @@ begin
                     then coalesce(excluded.repo, cb.sessions.repo) else excluded.repo end,
         -- a pane taken over by another name starts from now, as a new row does (#4379); the first bind after the
         -- relay's own row (still its pane@machine name) keeps that row's mark, set when the relay started. #6744: a name
-        -- with a row elsewhere brings its own cursor instead (excluded, bs): that relay mark never moves while unbound, so a
-        -- takeover there pushed the seat's whole day of messages again
+        -- with a row elsewhere brings its own cursor (excluded, bs): that relay mark never moves while unbound, so a takeover
+        -- there pushed the seat's whole day of messages again. Never below the relay row's own mark: a seat restarted in its
+        -- pane (#4379 reset it to the relay's, from now) must not take an older cursor from a row it left (review of PR 473)
         broadcast_seen = case when excluded.actor = cb.sessions.actor then cb.sessions.broadcast_seen
+                              when cb.sessions.actor = cb._seat_name(lower(trim(machine)), trim(pane))
+                                then greatest(cb.sessions.broadcast_seen, coalesce(bs, 0))
                               when bs is not null then bs
-                              when cb.sessions.actor = cb._seat_name(lower(trim(machine)), trim(pane)) then cb.sessions.broadcast_seen
                               else excluded.broadcast_seen end,
         -- #3221: a held window belongs to the mark above: it starts clean with it
         hold_from = case when excluded.actor = cb.sessions.actor or cb.sessions.actor = cb._seat_name(lower(trim(machine)), trim(pane))
