@@ -128,6 +128,7 @@ const RETRY_MIN = 1000, RETRY_MAX = 5 * 60_000, HOLD_MAX = 3600; // HOLD_MAX in 
 type Try = { gap: number; due: number; sent?: number; refused?: number };
 const tries = new Map<string, Try>(); // by question, the asking it is (asked_at) and the chat
 let hold = 0;
+let notesDue = Infinity; // #6867: when host notes that failed to send are tried again
 let retry: ReturnType<typeof setTimeout> | null = null, failWait = RETRY_MIN; // failWait: for a pass that throws
 let refusedLogged = 0;
 const clearRetry = () => { if (retry) clearTimeout(retry); retry = null; };
@@ -155,6 +156,7 @@ function run(timer: boolean): Promise<void> {
       at = Math.min(at, t.sent === undefined ? Math.max(t.due, hold) : t.due);
     }
     // a pass that threw (the database, say) left its tries untouched, some past due: its own doubling gap, never a spin
+    at = Math.min(at, notesDue);
     if (threw) at = Date.now() + failWait;
     failWait = threw ? Math.min(failWait * 2, RETRY_MAX) : RETRY_MIN;
     const wait = Math.max(at - Date.now(), 100);
@@ -251,6 +253,28 @@ async function pass(all: boolean): Promise<void> {
     }
   }
   for (const key of tries.keys()) if (!seen.has(key)) tries.delete(key); // answered, withdrawn, handed on, disabled: done
+  await sendNotes(chat);
+}
+
+/** #6867: plain notes for Ahmed (host health), each sent once with nothing to answer. One older than 6 hours is dropped
+ *  unsent, so a bot that was down or a new pairing never floods the chat with old news. A 4xx other than 429 drops the
+ *  note (the same send would get the same answer); anything else waits a minute, or the 429's hold. */
+async function sendNotes(chat: number) {
+  notesDue = Infinity;
+  await sql`update cb.telegram_notes set sent_at = now() where sent_at is null and created_at < now() - interval '6 hours'`;
+  for (const n of await sql`select id, text from cb.telegram_notes where sent_at is null order by id`) {
+    if (hold > Date.now()) { notesDue = hold; return; }
+    try { await tg('sendMessage', { chat_id: chat, text: String(n.text).slice(0, 4096) }); }
+    catch (e: any) {
+      const status = e instanceof TgError ? e.status : 0;
+      console.error(`telegram: host note ${n.id}: ${e.message}`);
+      if (status === 429) hold = Math.max(hold, Date.now() + Math.min(e.retryAfter, HOLD_MAX) * 1000);
+      if (status >= 400 && status < 500 && status !== 429) { await sql`update cb.telegram_notes set sent_at = now() where id = ${n.id}`; continue; }
+      notesDue = Math.max(hold, Date.now() + 60_000);
+      return;
+    }
+    await sql`update cb.telegram_notes set sent_at = now() where id = ${n.id}`;
+  }
 }
 
 /** Answer or send back as Ahmed's dashboard, once: refused if it is no longer open for him. */

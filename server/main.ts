@@ -457,7 +457,7 @@ app.get('*', (c) =>
  *  sends one too: a project's questions leave or come back, #4559). */
 export async function startBot(token: string, api: string) {
   startTelegram({ token, api });
-  clients.add((table) => { if (table === 'questions' || table === 'listen') reconcile(); });
+  clients.add((table) => { if (table === 'questions' || table === 'telegram_notes' || table === 'listen') reconcile(); });
   await ensureListen();
 }
 
