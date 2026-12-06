@@ -2,12 +2,13 @@
 // port is the guard). It publishes this PC's recipe names to the board, claims queued jobs into its slots, runs them
 // (cli/runner-job.ts), finishes them on the board and serves their logs to the peers in runner.json.
 import http from 'node:http';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { connect, machine } from '../server/db.ts';
-import { allAsideNote, freeLane, LaneBench, loadConfig, type RunnerConfig } from './recipes.ts';
+import { allAsideNote, excludedLanes, freeLane, LaneBench, loadConfig, type RunnerConfig } from './recipes.ts';
 import { boardHello, boardStackGap, type Board } from './runner-board.ts';
 import { apiBoard, call } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
@@ -132,6 +133,12 @@ if (hello.ended) say(`${hello.ended} job(s) left running by the last run ended a
 // #4710: this runner's DB test stacks start at least this many seconds apart (the board's stack_gap_set, else 30)
 const stackGap = await boardStackGap(board, NAME, say);
 const stackTurn = stackGate(stackGap * 1000);
+// #6424: a DB lane whose host port Windows keeps out of reach (an excluded port range, often reserved by Hyper-V at boot) gets
+// no job in this run: docker could never bind it. Read once; a range that appears later is #6368's taken port (set aside a while)
+const shut = process.platform !== 'win32' ? [] : excludedLanes(cfg, (() => {
+  try { return spawnSync('netsh', ['int', 'ipv4', 'show', 'excludedportrange', 'protocol=tcp'], { encoding: 'utf8', timeout: 10_000, windowsHide: true }).stdout ?? ''; } catch { return ''; }
+})());
+for (const x of shut) say(`DB lane ${x.lane} is set aside for this run: its port ${x.port} is in a Windows excluded port range (${x.range}; netsh int ipv4 show excludedportrange protocol=tcp)`);
 
 const prune = () => {
   try {
@@ -217,7 +224,7 @@ async function claim() {
       for (; !stopping;) {
         const free = Array.from({ length: cfg.slots }, (_, i) => i + 1).find((s) => !slots.has(s));
         if (free === undefined) break;
-        const aside = bench.lanes();
+        const aside = [...new Set([...bench.lanes(), ...shut.map((x) => x.lane)])];
         const lane = freeLane([...slots.values()].flatMap((s) => s.lane === undefined ? [] : [s.lane]), cfg.dbLanes, aside);
         const why = allAsideNote(aside, cfg.dbLanes, LANE_ASIDE_MS / 60_000);
         if (why && !asideSaid) say(why);

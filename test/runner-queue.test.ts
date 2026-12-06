@@ -223,7 +223,9 @@ test('slot and lane settings: Ahmed only, a range, a lower number applies at the
   const got = [await claim(), await claim(), await claim()];
   assert.deepEqual(got.map((j: any) => j?.recipe ?? null), ['test', 'itest', null], 'one lane set: the second DB job waits; then the slots are full');
   await assert.rejects(sql`select cb.runner_limits_set('pc', 0, null, 'ahmed')`, /slots must be 1 to 64/);
-  await assert.rejects(sql`select cb.runner_limits_set('pc', 4, 10, 'ahmed')`, /lanes must be 1 to 9/);
+  await assert.rejects(sql`select cb.runner_limits_set('pc', 64, 65, 'ahmed')`, /lanes must be 1 to 64/); // #6424: past one digit
+  await assert.rejects(sql`select cb.runner_limits_set('pc', 4, 10, 'ahmed')`, /cannot be more than slots/);
+  await sql`select cb.runner_limits_set('pc', 16, 16, 'ahmed')`; // #6424: a lane a slot
   await assert.rejects(sql`select cb.runner_limits_set('pc', 2, 3, 'ahmed')`, /cannot be more than slots/);
   await sql`select cb.runner_limits_set('pc', 20, 6, 'ahmed')`; // beyond the old code cap of 10
   assert.deepEqual({ ...(await sql`select slots_set, lanes_set, set_by from cb.runners`)[0] }, { slots_set: 20, lanes_set: 6, set_by: 'ahmed' });
@@ -236,6 +238,7 @@ test('slot and lane settings: Ahmed only, a range, a lower number applies at the
   // review M1: the range holds on the row itself, whatever writes it
   await assert.rejects(sql`update cb.runners set slots_set = 1000`, /runners_slots_set_check/);
   await assert.rejects(sql`update cb.runners set lanes_set = 0`, /runners_lanes_set_check/);
+  await assert.rejects(sql`update cb.runners set lanes_set = 65`, /runners_lanes_set_check/);
   await assert.rejects(sql`select cb.runner_limits_set('pc', 65, null, 'ahmed')`, /slots must be 1 to 64/);
   await assert.rejects(session`select cb.runner_limits_set('pc', 2, 1, 'L1@pc')`, /only Ahmed/);
   await assert.rejects(sql`select cb.runner_limits_set('pc', 2, 1, 'cai')`, /only Ahmed/);

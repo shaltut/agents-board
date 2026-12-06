@@ -83,7 +83,7 @@ function Limits({ r }: { r: Runner }) {
       <label className="grid gap-0.5 text-xs text-muted-foreground">Slots
         <input className={cn(fieldClass, 'w-20 tabular-nums')} inputMode="numeric" value={slots} onChange={(e) => setSlots(e.target.value)} aria-label="Slots" />
       </label>
-      <label className="grid gap-0.5 text-xs text-muted-foreground">Database lanes (1-9)
+      <label className="grid gap-0.5 text-xs text-muted-foreground">Database lanes (1-64, at most the slots)
         <input className={cn(fieldClass, 'w-20 tabular-nums')} inputMode="numeric" value={lanes} onChange={(e) => setLanes(e.target.value)} aria-label="Database lanes" />
       </label>
       <Button size="sm" type="submit" disabled={busy || bad}>Save</Button>
