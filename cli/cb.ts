@@ -615,7 +615,8 @@ async function run(): Promise<unknown> {
       const out = watches.map((v: any) => {
         const cards = Object.entries(v.prs ?? {});
         return [`${v.repo} → ${v.to} (${v.project}${v.card_projects?.length ? `; named cards also in ${v.card_projects.join(', ')}` : ''}) · last poll ${v.last_ok ? `${dur((Date.now() - Date.parse(v.last_ok)) / 60000)} ago` : 'never'} · since ${v.since}` +
-          (v.last_error ? ` · last error: ${flat(v.last_error.message)} (since ${v.last_error.at})` : ''),
+          (v.last_error ? ` · last error: ${flat(v.last_error.message)} (since ${v.last_error.at})` : '') +
+          (v.paused ? ` · paused: ${v.paused}: not polled until it is enabled or the watch points at a live project (Ahmed adds it again from a live project's GitHub settings on the dashboard)` : ''),
           ...(cards.length ? [`  open PR cards: ${cards.map(([n, id]) => `PR #${n} → card #${id}`).join(', ')}`] : [])].join('\n');
       });
       if (muted?.length) out.push(`muted (their events are dropped): ${muted.join(', ')}`);

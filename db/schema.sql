@@ -2755,7 +2755,8 @@ begin
       'messages', (select count(*) from cb.events e where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = h.id),
       'last', (select jsonb_build_object('actor', e.actor, 'summary', e.summary, 'at', e.at) from cb.events e
                 where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = h.id order by e.id desc limit 1))
-    order by h.status desc, h.opened_at desc)
+    -- #6851: last activity first, open or closed: a huddle's newest line, or its opening
+    order by coalesce((select max(e.at) from cb.events e where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = h.id), h.opened_at) desc, h.id desc)
     from cb.huddles h
    where (p is null or h.project = p) and (h.status = 'open' or h.closed_at > now() - interval '7 days')), '[]');
 end $$;
@@ -4214,6 +4215,8 @@ create table if not exists cb.asks (
 alter table cb.asks add column if not exists from_terminal boolean not null default false;
 create index if not exists asks_open_to on cb.asks (to_actor) where status = 'open';
 create index if not exists events_ask on cb.events (((data ->> 'ask')::bigint)) where kind = 'ask';
+-- #6851: a huddle's lines, newest first: the list's count and last line, and the paged thread read
+create index if not exists events_huddle on cb.events (((data ->> 'huddle')::bigint), id desc) where kind = 'huddle';
 create or replace trigger asks_notify after insert or update or delete on cb.asks
   for each statement execute function cb.notify();
 
@@ -6767,12 +6770,14 @@ end $$;
 
 -- The watches (the repo plus its stored state: to, project, card_projects, since, last_ok, last_error, prs) and the muted
 -- logins. project: only the watches whose cards go in it or that log on its cards (cards_in); null: all. Anyone reads.
+-- paused (#6855): why the poller skips it (its cards project is disabled or archived, #4559), null while it polls.
 create function cb.github_watches(project text default null) returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
 declare p text := case when nullif(trim(project), '') is not null then cb.read_project(project) end;
 begin
   return jsonb_build_object(
-    'watches', coalesce((select jsonb_agg(jsonb_build_object('repo', substr(s.key, 8)) || s.value order by s.key)
+    'watches', coalesce((select jsonb_agg(jsonb_build_object('repo', substr(s.key, 8)) || s.value
+                                          || jsonb_build_object('paused', cb._state_words(s.value->>'project')) order by s.key)
                            from cb.settings s
                           where s.key like 'github:%' and s.key not like 'github:outbox:%'
                             and (p is null or s.value->>'project' = p or coalesce(s.value->'card_projects', '[]') ? p)), '[]'),
