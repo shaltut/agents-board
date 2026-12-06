@@ -22,7 +22,7 @@ const supervisor: { kinds: readonly Kind[] } = { kinds: ['supervisor'] };
 
 export const OPS: Record<string, Op> = Object.fromEntries([
   ...list(one, `
-    ask_record ask_reply asks_list brief broadcast digest epics_list fault_file github_watches
+    ask_record ask_reply asks_list brief broadcast digest epics_list fault_file github_link github_watches
     goals_list huddle_add huddle_close huddle_open huddle_say huddles_list iam lock_queue lock_release lock_take log
     machine_models_set mem_find mem_list mem_pack mem_retire mem_rule mem_show mem_supersede next_empty_words next_step
     page_get page_set project_state_preview question_assign read_project resolve resume role_text seat_backup_clear

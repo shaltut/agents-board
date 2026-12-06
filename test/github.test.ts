@@ -822,7 +822,7 @@ test('cb github mute/unmute: only Ahmed; logins kept lowercase, once; cb github 
   assert.equal(cb(['github', 'mute', 'shaltut'], AHMED).code, 0, 'twice: no error');
   assert.match(cb(['github', 'mute', 'not a login'], AHMED).err, /is not a GitHub login/);
   assert.deepEqual(await muted(), ['shaltut']);
-  assert.match(cb(['github']).out, /^muted \(their events are dropped\): shaltut$/m);
+  assert.match(cb(['github']).out, /^muted \(noted on cards, never told\): shaltut$/m);
   assert.match(cb(['github', 'unmute', 'shaltut']).err, /only Ahmed mutes or unmutes/);
   assert.equal(cb(['github', 'unmute', 'SHALTUT'], AHMED).code, 0);
   assert.deepEqual(await muted(), []);
@@ -971,6 +971,10 @@ test('github_watch_add from_now restarts a watch at now and keeps its PR cards; 
   const cleared = (await asAhmed(sql, (tx) => tx`select cb.github_watch_add(${R}, notify => '[]', watcher => '') as v`))[0].v;
   assert.deepEqual([cleared.notify, cleared.watcher ?? null], [[], null], '[] and "" clear them');
   await assert.rejects(asSession(sql, (tx) => tx`select cb.github_watch_add(${R}, from_now => true)`), /only Ahmed adds or removes watched repos/);
+  const add = cb(['github', 'add', R, '--from-now', '--watcher', 'watch@pc', '--notify', 'dev-lead@pc'], { PGAPPNAME: 'cb-web' });
+  assert.equal(add.code, 0, add.err);
+  assert.match(add.out, /watch@pc gets the summary \(no card per PR\).*, dev-lead@pc told of actionable events, events from /);
+  assert.match(cb(['github']).out, /^acme\/widgets → watcher watch@pc; notify dev-lead@pc \(iris\) · /m);
 });
 
 test('a watch with a watcher: no card per PR, the summary goes to the watcher (no card marked), not to the lead it used to tell (#6855)', async () => {
@@ -1053,5 +1057,11 @@ test('cb github link: the watch\'s watcher (or Ahmed) links a PR to a card in it
   assert.match((await notes(sql, work)).join('\n'), /PR #60: comment by AlexMorgan16/);
   assert.match((await toOf(sql, 'watch@pc'))[0], new RegExp(`PR #60 "No card named" → card #${work}:`));
   await asSession(sql, (tx) => tx`select cb.github_link(${R}, 60, null, 'watch@pc')`);
+  const ln = cb(['github', 'link', R, '#61', String(work)], { CB_ACTOR: 'watch@pc' });
+  assert.equal(ln.code, 0, ln.err);
+  assert.match(ln.out, new RegExp(`PR #61 → card #${work}: its events log there from the next poll`));
+  assert.match(cb(['github']).out, new RegExp(`^  linked: PR #61 → card #${work}$`, 'm'));
+  assert.match(cb(['github', 'link', R, '61', 'none'], { CB_ACTOR: 'other@pc' }).err, /only the watch's watcher session or Ahmed links/);
+  assert.equal(cb(['github', 'link', R, '61', 'none'], { CB_ACTOR: 'watch@pc' }).code, 0);
   assert.deepEqual((await state(sql)).links, {}, 'null unlinks');
 });
