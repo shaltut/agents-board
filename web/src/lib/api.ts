@@ -13,6 +13,8 @@ export interface Task {
   rank: number; assignee: string | null; labels: string[]; links: Record<string, string | string[]>
   blocked_on: number | null; created_by: string; created_at: string; updated_at: string; done_at: string | null
   epic_id: number | null; epic_rank: number
+  parent_id: number | null // the card it is a subtask of (#6848)
+  kids_total?: number; kids_finished?: number // its subtasks, from /api/tasks (#6848)
   stage: Stage | null; crew: Record<string, string>; approved_version: number | null // the squad pipeline (#3598)
   ping?: boolean // Ahmed asked the board to chase it (task_pings), from /api/tasks
   goal_rank?: number | null; goal_id?: number | null // the active goal that lifts it in Next (#663), from /api/tasks
@@ -126,7 +128,7 @@ export const useQuestions = (project?: string, status?: string) =>
 export const useTask = (id: number | null) =>
   useQuery({
     queryKey: ['task', id], enabled: id != null,
-    queryFn: () => get<{ task: Task; events: CbEvent[]; questions: Question[]; blockers: TaskRef[]; blocks: TaskRef[]; epic: { id: number; title: string } | null; ping: boolean }>(`/api/tasks/${id}`),
+    queryFn: () => get<{ task: Task; events: CbEvent[]; questions: Question[]; blockers: TaskRef[]; blocks: TaskRef[]; epic: { id: number; title: string } | null; ping: boolean; parent: TaskRef | null; children: TaskRef[] }>(`/api/tasks/${id}`),
   })
 export const useEpics = (project?: string) =>
   useQuery({ queryKey: ['epics', project], queryFn: () => get<Epic[]>(`/api/epics${qs({ project })}`) })
