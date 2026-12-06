@@ -372,7 +372,12 @@ app.get('/api/goals/:id', async (c) => {
 // Ahmed's asks (#936): open threads and those closed in the last day. Guests never reach it (default-deny above).
 app.get('/api/asks', async (c) => c.json(await callFn('asks_list', { project: opt(c.req.query('project')) ?? null })));
 app.get('/api/huddles/:id', async (c) => {
-  const r = await q.huddle(Number(c.req.param('id')));
+  // #6851: ?before=<line id>&limit=<n> page the thread; the newest 20 by default, at most 200
+  const whole = (k: string) => { const v = c.req.query(k); return v === undefined ? null : /^[1-9]\d{0,15}$/.test(v) ? Number(v) : NaN; };
+  const before = whole('before'), limit = whole('limit');
+  if (Number.isNaN(before) || Number.isNaN(limit))
+    return c.json({ ok: false, error: 'before and limit must each be a positive whole number, e.g. ?before=120&limit=20' }, 400);
+  const r = await q.huddle(Number(c.req.param('id')), before, Math.min(limit ?? 20, 200));
   return r ? c.json(r) : c.json({ ok: false, error: 'not found' }, 404);
 });
 
