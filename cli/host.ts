@@ -2,8 +2,9 @@
 // after 15 s, so nothing here blocks), and no path or command line ever leaves it: disks are labelled, processes named.
 import os from 'node:os';
 import { execFile } from 'node:child_process';
-import { readFileSync, statfsSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, statSync, statfsSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { join, parse } from 'node:path';
 
 export type Cpu = { idle: number; all: number };
 export type Proc = { name: string; kb: number };
@@ -105,6 +106,66 @@ export async function takeReading(o: ReadingInput) {
       test_clusters: trees.filter(clusterRuns).length,
     },
   };
+}
+
+const GAP_MS = 5 * 60_000;
+
+/** A volume's label: the drive on Windows, else what the folder is for. Never the path itself (it can name a person). */
+function volumes(folders: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {}, seen = new Set<number>();
+  for (const [what, dir] of Object.entries(folders)) {
+    let dev: number;
+    try { dev = statSync(dir).dev; } catch { continue; }
+    if (seen.has(dev)) continue; // the same volume twice
+    seen.add(dev);
+    out[process.platform === 'win32' ? parse(dir).root.replace(/[\\/]+$/, '') || what : what] = dir;
+  }
+  return out;
+}
+
+/** #6867: a relay's turn at its machine's reading. A state file per machine (temp folder) keeps it to one every 5 minutes
+ *  whichever relay asks, and holds the CPU times, so the busy share is since the machine's last reading. Never throws. */
+export async function reportHost(o: {
+  machine: string; cwd: string; send: (reading: object) => Promise<unknown>; stateDir?: string; now?: number;
+  processes?: () => Promise<Proc[]>; worktrees?: () => Promise<string[]>;
+}): Promise<string> {
+  const now = o.now ?? Date.now(), dir = o.stateDir ?? join(os.tmpdir(), 'cb-host');
+  const file = join(dir, `${createHash('sha1').update(o.machine.trim().toLowerCase()).digest('hex').slice(0, 16)}.json`);
+  let last: { at?: number; cpu?: Cpu } = {};
+  try { last = JSON.parse(readFileSync(file, 'utf8')); } catch {}
+  if (last.at && now - last.at < GAP_MS && now >= last.at) return 'too soon';
+  try { mkdirSync(dir, { recursive: true }); writeFileSync(file, JSON.stringify({ ...last, at: now })); } catch {} // claimed first: the others wait
+  const prev = last.at && last.cpu && now - last.at < 6 * GAP_MS ? last.cpu : null;
+  const r = await takeReading({ prev, disks: volumes({ home: os.homedir(), work: o.cwd }),
+    processes: o.processes, worktrees: o.worktrees ?? (() => worktreesOf(o.cwd)) });
+  try { writeFileSync(file, JSON.stringify({ at: now, cpu: r.cpu })); } catch {}
+  try { await o.send(r.reading); return 'sent'; } catch (e: any) { return `not sent: ${e?.message ?? e}`; }
+}
+
+type HostRow = { machine: string; state: string; stale: boolean; at: string | Date | null; pending?: string | null; reading: any };
+
+/** One line per machine (cb sessions, cb hosts): memory, the fullest disk, CPU, and the board's state. */
+export function hostLine(h: HostRow): string {
+  const r = h.reading ?? {}, parts: string[] = [];
+  if (typeof r.mem_free_pct === 'number') parts.push(`mem ${r.mem_free_pct}% free`);
+  const disks = (Array.isArray(r.disks) ? r.disks : []).filter((d: any) => typeof d.free_pct === 'number');
+  const low = disks.sort((a: any, b: any) => a.free_pct - b.free_pct)[0];
+  if (low) parts.push(`disk ${low.free_pct}% free (${low.label})`);
+  if (typeof r.cpu_busy_pct === 'number') parts.push(`cpu ${r.cpu_busy_pct}% busy`);
+  parts.push(h.state === 'ok' ? 'ok' : h.state.toUpperCase());
+  if (h.stale) parts.push(h.at ? `no reading for ${Math.round((Date.now() - +new Date(h.at)) / 60_000)} min` : 'no reading yet');
+  return `${h.machine}  ${parts.join(' · ')}`;
+}
+
+/** cb hosts: the line, then every disk, the largest processes and the running test clusters. */
+export function hostDetail(h: HostRow): string {
+  const r = h.reading ?? {}, out = [hostLine(h)];
+  const disks = Array.isArray(r.disks) ? r.disks : [];
+  if (disks.length) out.push(`  disks: ${disks.map((d: any) => (d.error ? `${d.label} unreadable (${d.error})` : `${d.label} ${d.free_pct}% free (${d.free_gb} GB)`)).join(', ')}`);
+  if (Array.isArray(r.top) && r.top.length) out.push(`  largest: ${r.top.map((p: any) => `${p.name} ×${p.count} ${p.mb} MB`).join(', ')}`);
+  if (typeof r.test_clusters === 'number') out.push(`  test clusters running: ${r.test_clusters}`);
+  if (h.pending) out.push(`  reading ${h.pending} lately: the state changes after enough readings in a row agree`);
+  return out.join('\n');
 }
 
 /** #6867: a Linux agent starts at nice 5 with OOM score 500, so under memory pressure the kernel takes an agent before the

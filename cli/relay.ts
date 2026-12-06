@@ -18,6 +18,7 @@ import { dirname, join, resolve } from 'node:path';
 import { machine } from '../server/db.ts';
 import { seatKey, seatLockHolder, serveBridge } from './bridge.ts';
 import { call } from './board.ts';
+import { reportHost } from './host.ts';
 import { followStream, openRelayBoard, ownSeatName, pingVouch, restartFor } from './relay-board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
@@ -949,6 +950,14 @@ setInterval(() => {
   if (leaving || restarting || stopping || !watch.seenAlive) return;
   readRunningModel({ adapter, pane: PANE, read: (args) => realRun(null, args, 10_000), save: (model) => mark('seat_model', { machine: M, pane: PANE, model }) })
     .catch((e: any) => log(`running model not saved: ${e?.message ?? e}`));
+}, 60_000);
+
+// #6867: this machine's health (cli/host.ts), at most one reading every 5 minutes whichever of its relays asks. Async with
+// timeouts: nothing here holds the relay. A board without cb.host_report (an older schema) only gets a log line.
+setInterval(() => {
+  if (leaving || restarting || stopping) return;
+  void reportHost({ machine: M, cwd: process.cwd(), send: (reading) => call('host_report', { machine: M, reading }, board) })
+    .then((r) => { if (r.startsWith('not sent')) log(`host reading ${r}`); });
 }, 60_000);
 
 // #5612: herdr pane move gives the seat's pane a new id. A relay that reaches its agent by herdr name looks for it every

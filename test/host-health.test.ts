@@ -111,3 +111,18 @@ test('hosts_list says each machine with its state and whether the reading is sta
   const rows = await relay`select machine, state, stale from cb.hosts_list() order by machine`;
   assert.deepEqual(rows.map((r: any) => ({ ...r })), [{ machine: 'box', state: 'ok', stale: false }, { machine: 'far', state: 'ok', stale: true }]);
 });
+
+test('cb hosts prints each machine in full; cb sessions puts a line above the seats for their machines', async () => {
+  const { runCb } = await import('./cb-run.ts');
+  const { sql, relay } = await setup();
+  await sql`insert into cb.hosts (machine, at, reading, state) values ('box', now(), ${sql.json(DISK_WARN)}, 'warn'), ('far', now(), ${sql.json(OK)}, 'ok')`;
+  const h = runCb(['hosts']);
+  assert.equal(h.code, 0, h.err);
+  assert.match(h.out, /^box {2}mem 50% free · disk 4% free \(C:\) · cpu 20% busy · WARN\n {2}disks: C: 4% free \(29 GB\)\n {2}largest: node ×3 900 MB/m);
+  assert.match(h.out, /^far {2}.* · ok$/m);
+  const s = runCb(['sessions', 'p1']);
+  assert.equal(s.code, 0, s.err);
+  assert.match(s.out, /^box {2}mem 50% free .* WARN\np1-(lead|b1)@box/, 'the seats on box, under their machine');
+  assert.doesNotMatch(s.out, /^far /m, 'no seat of p1 on far');
+  void relay;
+});

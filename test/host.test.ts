@@ -79,3 +79,35 @@ test('Linux launch line: nice 5 and a higher OOM score, the same pid (exec), the
   const l = linuxLaunch("claude --name 'a b'", 'linux');
   assert.equal(l, "echo 500 > /proc/self/oom_score_adj 2>/dev/null; exec nice -n 5 claude --name 'a b'");
 });
+
+test('reportHost: one reading per machine every 5 minutes whichever relay asks, CPU since the last one, never throws', async () => {
+  const { reportHost } = await import('../cli/host.ts');
+  const stateDir = mkdtempSync(join(tmpdir(), 'cb-host-state-'));
+  try {
+    const sent: any[] = [];
+    const o = { machine: 'Box', cwd: tmpdir(), stateDir, send: async (r: any) => { sent.push(r); }, processes: async () => [], worktrees: async () => [] };
+    assert.equal(await reportHost({ ...o, now: 1_000_000 }), 'sent');
+    assert.equal(sent[0].cpu_busy_pct, null, 'the first reading on a machine has no CPU share yet');
+    assert.equal(await reportHost({ ...o, machine: 'box', now: 1_000_000 + 60_000 }), 'too soon', 'another relay, same machine');
+    assert.equal(sent.length, 1);
+    assert.equal(await reportHost({ ...o, now: 1_000_000 + 5 * 60_000 }), 'sent');
+    assert.equal(typeof sent[1].cpu_busy_pct, 'number', 'the second has the change since the first');
+    assert.ok(sent[1].disks.length >= 1 && sent[1].disks.every((d: any) => d.label && !/[\\/]/.test(d.label)), 'a label, never a path');
+    assert.equal(await reportHost({ ...o, now: 1_000_000 + 10 * 60_000, send: async () => { throw new Error('board down'); } }), 'not sent: board down');
+  } finally { rmSync(stateDir, { recursive: true, force: true }); }
+});
+
+test('host lines: one short line per machine, its state in capitals when not ok, stale said; details for cb hosts', async () => {
+  const { hostLine, hostDetail } = await import('../cli/host.ts');
+  const h = { machine: 'box', state: 'warn', stale: false, at: new Date().toISOString(),
+    reading: { mem_free_pct: 41, cpu_busy_pct: 95, disks: [{ label: 'C:', free_pct: 3, free_gb: 29 }, { label: 'D:', free_pct: 60, free_gb: 900 }],
+      top: [{ name: 'node', count: 215, mb: 24314 }], test_clusters: 12 } };
+  assert.equal(hostLine(h), 'box  mem 41% free · disk 3% free (C:) · cpu 95% busy · WARN');
+  assert.equal(hostLine({ ...h, state: 'ok', reading: { mem_free_pct: 50, cpu_busy_pct: null, disks: [] } }), 'box  mem 50% free · ok');
+  assert.match(hostLine({ ...h, state: 'ok', stale: true, at: new Date(Date.now() - 30 * 60_000).toISOString() }), / · ok · no reading for 30 min$/);
+  const d = hostDetail(h);
+  assert.match(d, /^box {2}mem 41% free/);
+  assert.match(d, /\n {2}disks: C: 3% free \(29 GB\), D: 60% free \(900 GB\)/);
+  assert.match(d, /\n {2}largest: node ×215 24314 MB/);
+  assert.match(d, /\n {2}test clusters running: 12/);
+});
