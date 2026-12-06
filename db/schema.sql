@@ -2753,7 +2753,8 @@ begin
       'messages', (select count(*) from cb.events e where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = h.id),
       'last', (select jsonb_build_object('actor', e.actor, 'summary', e.summary, 'at', e.at) from cb.events e
                 where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = h.id order by e.id desc limit 1))
-    order by h.status desc, h.opened_at desc)
+    -- #6851: last activity first, open or closed: a huddle's newest line, or its opening
+    order by coalesce((select max(e.at) from cb.events e where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = h.id), h.opened_at) desc, h.id desc)
     from cb.huddles h
    where (p is null or h.project = p) and (h.status = 'open' or h.closed_at > now() - interval '7 days')), '[]');
 end $$;
@@ -4175,6 +4176,8 @@ create table if not exists cb.asks (
 alter table cb.asks add column if not exists from_terminal boolean not null default false;
 create index if not exists asks_open_to on cb.asks (to_actor) where status = 'open';
 create index if not exists events_ask on cb.events (((data ->> 'ask')::bigint)) where kind = 'ask';
+-- #6851: a huddle's lines, newest first: the list's count and last line, and the paged thread read
+create index if not exists events_huddle on cb.events (((data ->> 'huddle')::bigint), id desc) where kind = 'huddle';
 create or replace trigger asks_notify after insert or update or delete on cb.asks
   for each statement execute function cb.notify();
 
