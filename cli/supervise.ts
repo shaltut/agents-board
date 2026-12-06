@@ -40,7 +40,8 @@ const BOARD = join(import.meta.dirname, '..'); // the board checkout on this PC:
 // (and a new supervisor) starts over. The board's quota note is said once and is no sighting
 export type Memory = { failedAt: Map<string, number>; blockedTold: Set<string>; launched: Set<string>; runnerToldAt: number; runnerStartedAt: number;
   closeSkipAt: Map<string, number>; elsewhereToldAt: Map<string, number>; leavingTold: Map<string, string>; restartTried: Map<string, string>;
-  unreadTold: Set<string>; sighted: Map<string, string>; capacityTold?: Map<string, string>; actsOnTold?: string; runnerPane?: { pane: string; terminal?: string } };
+  unreadTold: Set<string>; sighted: Map<string, string>; capacityTold?: Map<string, string>; actsOnTold?: string; runnerPane?: { pane: string; terminal?: string };
+  pausedTold?: Map<string, string> }; // #6857: per paused project, the would-do lines last printed
 export type Deps = {
   sql: any; run: Runner; dryRun: boolean; now: number; memory: Memory; runnerConfig: string | null;
   probe: (host: string, port: number) => Promise<boolean>; sleep?: (ms: number) => Promise<void>; clock?: () => number;
@@ -157,6 +158,24 @@ export async function tick(d: Deps): Promise<string[]> {
       plan.restart = plan.restart.filter((x) => !moving.has(x.launch.name));
       plan.restore = plan.restore.filter((l) => !moving.has(l.name));
       plan.start = plan.start.filter((l) => !moving.has(l.name));
+      // #6857: what this tick means to do, and what it holds back and why, on the board for the project's settings page
+      const planned = [...plan.restore.map((l) => `restore ${l.name}`), ...plan.start.map((l) => `start ${l.name}`),
+        ...plan.close.map((n) => `close ${n}`), ...plan.restart.map((x) => `restart ${x.launch.name} (${x.from} to ${x.to})`),
+        ...switches.map((x) => `switch ${x.launch.name} to its backup ${x.n}`)];
+      const paused = state.rules?.paused === true;
+      if (!dryRun) {
+        const view = { paused, planned, groups: plan.groups, why: plan.why, leaving: plan.leaving, capacity: plan.capacity ?? null };
+        try { await call('supervise_view_set', { project: state.project, view }, sql); }
+        catch (e) { if (keyRefused(e)) throw e; out.push(`${state.project}: could not write its view: ${msg(e)}`); }
+      }
+      // #6857: paused: planned and shown, acted on not at all (a dry run of a rule change); the lines when they change
+      if (paused) {
+        const lines = planned.map((p) => `${state.project}: paused: would ${p}`), told = memory.pausedTold ??= new Map<string, string>();
+        if (dryRun || told.get(state.project) !== lines.join('\n')) out.push(...lines);
+        if (!dryRun) told.set(state.project, lines.join('\n'));
+        continue;
+      }
+      memory.pausedTold?.delete(state.project);
       const launches = [...plan.restore, ...plan.start];
       startsLeft -= launches.length + plan.restart.length; // a restart's close frees its own Mac slot: macLive stays
       macLive += launches.filter((l) => l.herdr === MAC || l.machine === MAC).length;

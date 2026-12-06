@@ -4423,6 +4423,7 @@ create function cb._supervisor_rule_defs() returns jsonb language sql immutable 
                                                               -- disabled project winds down on his disable, not by this
     'restore', jsonb_build_object('default', true),           -- start a down seat that still holds cards again
     'restart', jsonb_build_object('default', true),           -- restart an idle seat on a changed agent, model or effort
+    'paused', jsonb_build_object('default', false),           -- plan and show, act on nothing (a dry run of a rule change)
     'close_after_min', jsonb_build_object('default', 20, 'min', 5, 'max', 240),
     'restore_every_min', jsonb_build_object('default', 30, 'min', 10, 'max', 240),
     'restart_after_min', jsonb_build_object('default', 5, 'min', 1, 'max', 120),
@@ -7919,6 +7920,16 @@ drop function if exists cb.seat_switch cascade;
 drop function if exists cb.seat_backup_clear cascade;
 drop function if exists cb.supervisor_rules_of cascade;
 drop function if exists cb.supervisor_rule_set cascade;
+drop function if exists cb.supervise_view_set cascade;
+drop function if exists cb.supervisor_view_of cascade;
+
+-- #6857: what the supervisor saw, did and did not do for a project at its last tick, and why: one row per project,
+-- replaced every tick (no event per tick, and no notify: the settings page polls it)
+create table if not exists cb.supervisor_view (
+  project text primary key references cb.projects(slug) on delete cascade,
+  at timestamptz not null default now(),
+  view jsonb not null
+);
 
 -- #6857: a project's rules: each with its value, default, whether Ahmed set it, by whom and when
 create function cb.supervisor_rules_of(project text) returns jsonb language sql stable as $$
@@ -8101,6 +8112,27 @@ begin
   into res;
   return res;
 end $$;
+
+-- #6857: the supervisor writes its view of a project once a tick
+create function cb.supervise_view_set(project text, view jsonb) returns void language plpgsql as $$
+#variable_conflict use_variable
+declare p text := cb.read_project(project);
+begin
+  perform cb._supervisor_only();
+  if p is null then raise exception 'name the project'; end if;
+  if jsonb_typeof(view) is distinct from 'object' then raise exception 'the view is an object'; end if;
+  if octet_length(view::text) > 65536 then raise exception 'the view is at most 64 KB'; end if;
+  insert into cb.supervisor_view as v (project, at, view) values (p, now(), view)
+  on conflict on constraint supervisor_view_pkey do update set at = now(), view = excluded.view;
+end $$;
+
+-- #6857: the settings page's read: the last view, when it was written, whether it is old (no tick for 3 minutes), and
+-- whether a supervisor holds its lease now
+create function cb.supervisor_view_of(project text) returns jsonb language sql stable as $$
+  select jsonb_build_object('view', v.view, 'at', v.at, 'stale', coalesce(v.at < now() - interval '3 minutes', true),
+                            'supervisor', cb._supervisor_up())
+    from (select 1) one left join cb.supervisor_view v on v.project = cb.read_project($1)
+$$;
 
 -- Mark a session closing (or clear it). A mark loses to a card the session holds: a claim that won the race
 -- clears the mark and the close is skipped. True when the mark stands. #4559 (Q3017): a seat of a project that gets no

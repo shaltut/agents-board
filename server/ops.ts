@@ -55,7 +55,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
   ...list(runner, 'job_claim job_finish job_requeue job_set_merge job_supersede runner_beat runner_docker runner_hello runner_reconcile_held runner_settings'),
   ...list({ ...runner, ...rows }, 'jobs_cancelled'),
   // the supervisor's own (#4958); in two of its writes the actor is the session acted on
-  ...list(supervisor, 'board_now lease_release lease_renew lease_take supervise_log supervise_state'),
+  ...list(supervisor, 'board_now lease_release lease_renew lease_take supervise_log supervise_state supervise_view_set'),
   ...list({ ...supervisor, actorTarget: true }, 'seat_switch supervise_mark'),
   ...list({ ...supervisor, ...rows }, 'sessions_live squad_history supervised_projects'),
 ]);
