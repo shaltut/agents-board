@@ -20,7 +20,8 @@ const set = (c: any, rule: string, value: unknown, actor = 'ahmed') =>
   c`select cb.supervisor_rule_set('sv', ${rule}, ${value === null ? null : JSON.stringify(value)}::text::jsonb, ${actor}) as r`;
 
 const DEFAULTS = { start: true, close: true, restore: true, restart: true,
-  close_after_min: 20, restore_every_min: 30, restart_after_min: 5, wind_down_after_min: 10 };
+  close_after_min: 20, restore_every_min: 30, restart_after_min: 5, wind_down_after_min: 10,
+  nudge_after_min: 30, release_after_min: 90, pr_grace_min: 1440, architect_after_min: 15 };
 
 test('every rule has today\'s value until Ahmed changes it, and supervise_state carries them', async () => {
   const { sql, sup } = await setup();
