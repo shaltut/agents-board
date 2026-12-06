@@ -76,6 +76,8 @@ export async function freshDb() {
   // role texts as the files say (#4332): setup only seeds a missing role, so a test database kept from an older checkout
   // would otherwise hold old texts forever, and a test that edits one would leak it into the next
   await loadRoleTexts(sql, join(import.meta.dirname, '..', 'prompts', 'roles'));
+  // #6854: the role library's built-ins, which the wipe took with every other table
+  await sql`select cb._seed_roles()`;
   return sql;
 }
 

@@ -291,6 +291,65 @@ alter table cb.sessions add column if not exists broadcast_seen bigint not null 
 -- the session's squad role (its check is with the squad pipeline below); here because cb.triagers, a sql function whose
 -- body is checked when created, reads it (#3746)
 alter table cb.sessions add column if not exists role text;
+-- #6854: roles are a board-wide library Ahmed defines. What the board and the guard enforce reads a role's capabilities,
+-- never its name: lead (runs the squad), steer (moves queued jobs, reached across projects, a seat without a squad
+-- entry), merge, design, build, review, qa, research (take and pass that stage or card type), write (edit files, commit,
+-- push a feature branch). A role with none reads and reports (Q4107). scope says how a squad counts its seats: single
+-- (one), project (1-8), repo (a count per repo), area (one per area). The built-ins are rows like any other (Q4105:
+-- editable, capabilities too); cb._seed_roles inserts a missing one and never overwrites an edited row.
+create table if not exists cb.roles (
+  name       text primary key,
+  caps       text[] not null default '{}',
+  scope      text not null default 'project',
+  letter     text,
+  model      text,
+  builtin    boolean not null default false,
+  updated_at timestamptz not null default now(),
+  updated_by text
+);
+select cb._ensure_check('cb.roles', 'roles_name_check', $c$name ~ '^[a-z][a-z0-9-]{0,23}$'$c$);
+select cb._ensure_check('cb.roles', 'roles_caps_check', $c$caps <@ array['lead','steer','merge','design','build','review','qa','research','write']$c$);
+select cb._ensure_check('cb.roles', 'roles_scope_check', $c$scope in ('single','project','repo','area')$c$);
+select cb._ensure_check('cb.roles', 'roles_letter_check', $c$letter is null or letter ~ '^[A-Z]$'$c$);
+create unique index if not exists roles_letter on cb.roles (letter) where letter is not null;
+drop function if exists cb._seed_roles cascade;
+create function cb._seed_roles() returns void language sql as $$
+  insert into cb.roles (name, caps, scope, letter, model, builtin) values
+    ('lead', '{lead,merge,write}', 'single', null, 'opus', true),
+    ('architect', '{design,steer,write}', 'project', 'A', 'opus', true),
+    ('owner', '{design,write}', 'area', 'O', 'opus', true),
+    ('builder', '{build,write}', 'repo', 'B', 'sonnet', true),
+    ('reviewer', '{review}', 'repo', 'R', 'opus', true),
+    ('qa', '{qa}', 'project', 'Q', 'sonnet', true),
+    ('investigator', '{research}', 'project', 'I', 'opus', true)
+  on conflict (name) do nothing
+$$;
+select cb._seed_roles();
+-- a session's role is a library row: an unknown one is refused, and a role a session holds cannot be dropped
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'sessions_role_fk') then
+    alter table cb.sessions drop constraint if exists sessions_role_check;
+    alter table cb.sessions add constraint sessions_role_fk foreign key (role) references cb.roles (name);
+  end if;
+end $$;
+-- May this role do this? A role not in the library, or none, may nothing.
+drop function if exists cb._role_can cascade;
+create function cb._role_can(role text, cap text) returns boolean language sql stable as $$
+  select coalesce((select $2 = any (r.caps) from cb.roles r where r.name = $1), false)
+$$;
+-- May this actor do this? Its role as cb._role reads it (the latest session's; an orch@ name with none is the lead;
+-- cb._role is defined further down, and a sql body is checked when it is created) and that role's capabilities.
+drop function if exists cb._can cascade;
+create function cb._can(a text, cap text) returns boolean language sql stable as $$
+  select cb._role_can(coalesce((select s.role from cb.sessions s where s.actor = a order by s.last_seen desc limit 1),
+                               case when a = 'orch' or a like 'orch@%' then 'lead' end), cap)
+$$;
+-- the library's names, built-ins first in their usual order, for messages
+drop function if exists cb._role_names cascade;
+create function cb._role_names() returns text language sql stable as $$
+  select string_agg(r.name, ', ' order by array_position(array['lead','architect','owner','builder','reviewer','qa','investigator'], r.name), r.name)
+    from cb.roles r
+$$;
 -- the agent CLI the session runs (#4002); every session before it was claude
 alter table cb.sessions add column if not exists agent text not null default 'claude';
 select cb._ensure_check('cb.sessions', 'sessions_agent_check', $c$agent in ('claude','codex','opencode','opencode2','agy','pi')$c$);
@@ -595,7 +654,7 @@ create function cb.triagers(project text) returns text[] language sql stable as 
   with s as (select distinct on (x.actor) x.actor, x.project, x.role, x.last_seen from cb.sessions x order by x.actor, x.last_seen desc)
   select coalesce(
     nullif(array(select s.actor from s
-                  where s.project = $1 and coalesce(s.role, case when s.actor = 'orch' or s.actor like 'orch@%' then 'lead' end) = 'lead'
+                  where s.project = $1 and cb._role_can(coalesce(s.role, case when s.actor = 'orch' or s.actor like 'orch@%' then 'lead' end), 'lead')
                     and s.last_seen > now() - interval '1 day' order by s.actor), '{}'),
     array(select s.actor from s where s.project = $1 and s.last_seen > now() - interval '1 day' order by s.actor))
 $$;
@@ -748,7 +807,7 @@ begin
   if tg_op = 'UPDATE' and old.stage is not null and cb._pipeline(old.project) and current_setting('cb.stage_ok', true) is distinct from 'on' then
     if new.status in ('done', 'cancelled') and new.status is distinct from old.status then
       ac := current_setting('cb.actor', true);
-      if not (cb._is_dashboard() or (cb._role(ac) = 'lead' and nullif(trim(coalesce(current_setting('cb.note', true), '')), '') is not null)) then
+      if not (cb._is_dashboard() or (cb._can(ac, 'lead') and nullif(trim(coalesce(current_setting('cb.note', true), '')), '') is not null)) then
         raise exception '#% is at %: % (only Ahmed, or the lead with a note, closes it outside the pipeline)', old.id, old.stage,
           case when old.stage = 'approval' then cb._finish_line(old) else 'finish it with ' || cb._finish_line(old, ac) end;
       end if;
@@ -1932,8 +1991,8 @@ begin
     if pp is null then raise exception 'a repo needs a project: cb iam <name> <project> --repo %', rp; end if;
     perform cb._check_repos(pp, array[rp]);
   end if;
-  if role is not null and role not in ('lead','architect','owner','builder','reviewer','qa','investigator') then
-    raise exception 'role must be one of lead, architect, owner, builder, reviewer, qa, investigator (got %)', role;
+  if role is not null and not exists (select 1 from cb.roles lr where lr.name = role) then
+    raise exception 'unknown role "%": one of %', role, cb._role_names();
   end if;
   if coalesce(trim(actor), '') = '' or coalesce(trim(pane), '') = '' then raise exception 'pane and actor are required'; end if;
   perform cb.not_ahmed(actor);
@@ -2454,7 +2513,7 @@ create function cb.tell_across_ok(sender text, target text) returns boolean lang
 begin
   return coalesce((select cb._is_lead(sender, me.project) from (select s.project from cb.sessions s where s.actor = sender
                                                                  order by s.last_seen desc limit 1) me where me.project is not null), false)
-     and coalesce(cb._role(target) in ('lead', 'architect'), false);
+     and (cb._can(target, 'lead') or cb._can(target, 'steer'));
 end $$;
 
 -- A direct message to one session (orchestrator → worker, or back). The relay pushes it like a
@@ -3213,7 +3272,7 @@ begin
        -- held by Ahmed, a user or a lead, "review" means waiting on a person, not on a code review. Any lead (cb._role, as
        -- misheld below, #3746 C10): a lead holds cards of the projects it led before it was bound to another one. "is
        -- distinct from": cb._role is null for a worker with no role, and that row must stay
-       and coalesce(t.assignee, '') <> 'ahmed' and cb._role(t.assignee) is distinct from 'lead'
+       and coalesce(t.assignee, '') <> 'ahmed' and not cb._can(t.assignee, 'lead')
        and coalesce(t.assignee, '') not in (select u.name from cb.users u)), '[]'),
     -- in progress, but the last one to move it or write on it is another worker (not Ahmed, the relay or a lead: any
     -- session whose role is lead, whichever project it leads, #3746). A later assignee change ends that claim (#5149).
@@ -3224,11 +3283,11 @@ begin
                                                 -- (WORDS: APPROVED at <sha>) is not a worker on it, and does not hide one. Unless it holds the card:
                                                 -- those roles claim cards assigned to them (#4972), so the holder's own events count
                                                 or (e.kind in ('moved', 'note', 'done')
-                                                    and (e.actor = t.assignee or coalesce(cb._role(e.actor) not in ('reviewer', 'qa', 'investigator'), true))))
+                                                    and (e.actor = t.assignee or cb._role(e.actor) is null or cb._can(e.actor, 'write'))))
                                            order by e.id desc limit 1) l
      where t.status = 'in_progress' and (p is null or t.project = p) and not off and cb._live(t.project) and t.assignee is not null
        and l.kind <> 'updated' and l.actor <> t.assignee
-       and l.actor not in ('ahmed', 'relay', 'unknown') and cb._role(l.actor) is distinct from 'lead'
+       and l.actor not in ('ahmed', 'relay', 'unknown') and not cb._can(l.actor, 'lead')
        and l.actor not in (select u.name from cb.users u)), '[]'),
     -- live sessions (relay within 90s) holding nothing in progress; tags = what they worked on this week
     'idle', coalesce((select jsonb_agg(jsonb_build_object('actor', s.actor, 'tags',
@@ -3472,7 +3531,7 @@ begin
          jsonb_build_object('to', s.actor, 'task', f.id)
     from freed f
     join (select distinct s2.actor, s2.project from cb.sessions s2
-           where coalesce(s2.role, case when s2.actor = 'orch' or s2.actor like 'orch@%' then 'lead' end) = 'lead'
+           where cb._role_can(coalesce(s2.role, case when s2.actor = 'orch' or s2.actor like 'orch@%' then 'lead' end), 'lead')
              and s2.last_seen > now() - interval '1 day') s on s.project = f.project
    where f.assignee is null and not cb._pipeline(f.project);  -- a pipeline lead hears of it in the digest
   perform set_config('cb.note', coalesce(note, ''), true);
@@ -4466,7 +4525,7 @@ alter table cb.tasks add column if not exists stage_since timestamptz;
 alter table cb.tasks add column if not exists approved_version int;
 
 alter table cb.sessions add column if not exists role text;
-select cb._ensure_check('cb.sessions', 'sessions_role_check', $c$role is null or role in ('lead','architect','owner','builder','reviewer','qa','investigator')$c$);
+-- #6854: the role check is the foreign key to cb.roles (above)
 alter table cb.sessions add column if not exists area text;
 alter table cb.sessions add column if not exists model text;
 -- #6247: one-time, re-runnable: a seat bound before cb.iam dropped an agent name held that name (codex) as its model, and every
@@ -4538,7 +4597,7 @@ $$;
 -- cb pass and cb fail have no stage to move. What a reviewer there does instead (cb next, cb start, cb pass, cb fail); null
 -- for any other role, and for a project with stages or one that gets no work (cb._wait_words says that).
 create function cb._review_words(project text, a text) returns text language sql stable as $$
-  select case when cb._role(a) = 'reviewer' and cb._live($1) and not cb._pipeline($1)
+  select case when cb._can(a, 'review') and cb._live($1) and not cb._pipeline($1)
     then format('%s has no pipeline stages, so the board hands out no review there: builders take unassigned Next cards, and the lead hands you pull requests (cb tell). '
                 || 'Put your GO or findings in cb log <card> "..." and in a PR comment, and tell the builder. Never cb done a card you reviewed', $1)
   end
@@ -4557,7 +4616,7 @@ $$;
 -- projects with stages, or for projects that get no work (cb._wait_words says that).
 create function cb._no_stage_next_words(project text, a text) returns text language sql stable as $$
   select coalesce(cb._review_words($1, a),
-    case when cb._role(a) in ('qa', 'investigator') and cb._live($1) and not cb._pipeline($1)
+    case when cb._role(a) is not null and not cb._can(a, 'write') and cb._live($1) and not cb._pipeline($1)
       then format('%s has no pipeline stages: builders take unassigned Next cards; a %s seat only claims cards assigned to it (the lead hands out work via cb tell)', $1, cb._role(a))
     end)
 $$;
@@ -4567,13 +4626,13 @@ $$;
 -- that one, not this; an actor with no session leads nothing. Never null: callers negate it.
 create function cb._is_lead(a text, proj text) returns boolean language sql stable as $$
   select exists (select 1 from (select s.project, s.role from cb.sessions s where s.actor = a order by s.last_seen desc limit 1) s
-                  where s.project = proj and coalesce(s.role, case when a = 'orch' or a like 'orch@%' then 'lead' end) = 'lead')
+                  where s.project = proj and cb._role_can(coalesce(s.role, case when a = 'orch' or a like 'orch@%' then 'lead' end), 'lead'))
 $$;
 
 -- Q4027 (Ahmed): an architect seat of the project, by the same membership as its lead (the session's latest row), no role-less fallback
 create function cb._is_architect(a text, proj text) returns boolean language sql stable as $$
   select exists (select 1 from (select s.project, s.role from cb.sessions s where s.actor = a order by s.last_seen desc limit 1) s
-                  where s.project = proj and s.role = 'architect')
+                  where s.project = proj and cb._role_can(s.role, 'steer'))
 $$;
 
 create function cb._area(a text) returns text language sql stable as $$
@@ -4669,7 +4728,7 @@ begin
   select * into t from cb.tasks x where x.id = tid for update;
   if not found then raise exception 'task #% not found', tid; end if;
   if not cb._pipeline(t.project) then raise exception '% has no pipeline', t.project; end if;
-  if cb._role(a) is distinct from 'lead' then raise exception 'only the lead restages a card'; end if;
+  if not cb._can(a, 'lead') then raise exception 'only the lead restages a card'; end if;
   if s not in ('build', 'none') then raise exception 'stage is build or none'; end if;
   if s = 'none' and t.stage is null then raise exception '#% is not in the pipeline', tid; end if;
   if coalesce(trim(why), '') = '' then raise exception 'why is required: say in one line why this card skips the pipeline'; end if;
@@ -4872,9 +4931,9 @@ begin
     raise exception '#% has no parts: drop --repo', tid;
   end if;
   if t.stage in ('build', 'review', 'merge') and exists (select 1 from cb.task_parts p where p.task_id = tid) then
-    if t.stage <> 'merge' and r = 'lead' then raise exception '#% is at %, not merging yet', tid, cb._stage_words(t.stage); end if;
+    if t.stage <> 'merge' and cb._role_can(r, 'merge') and not cb._role_can(r, t.stage) then raise exception '#% is at %, not merging yet', tid, cb._stage_words(t.stage); end if;
     if t.stage = 'merge' then
-      if r is distinct from 'lead' then raise exception 'merging is the lead''s'; end if;
+      if not cb._role_can(r, 'merge') then raise exception 'merging is the lead''s'; end if;
       if rp is null then
         raise exception 'give the repo: --repo <repo> (parts: %)',
           (select string_agg(p.repo, ', ' order by array_position(t.repos, p.repo), p.repo) from cb.task_parts p where p.task_id = tid);
@@ -4886,8 +4945,8 @@ begin
       select * into pt from cb.task_parts p
        where p.task_id = tid and p.assignee = a and p.stage in ('build', 'review') and (rp is null or p.repo = rp) order by p.repo limit 1;
       if not found then raise exception 'you hold no part of #%: claim it first (cb next)', tid; end if;
-      if pt.stage = 'build' and r is distinct from 'builder' then raise exception 'build is passed by a builder session'; end if;
-      if pt.stage = 'review' and r is distinct from 'reviewer' then raise exception 'review is passed by a reviewer session'; end if;
+      if pt.stage = 'build' and not cb._role_can(r, 'build') then raise exception 'build is passed by a builder session'; end if;
+      if pt.stage = 'review' and not cb._role_can(r, 'review') then raise exception 'review is passed by a reviewer session'; end if;
     end if;
     if coalesce(trim(summary), '') = '' then raise exception 'summary is required: say in one line what you did'; end if;
     if pt.stage = 'build' then
@@ -4921,11 +4980,11 @@ begin
     select x.stage into nxt from cb.tasks x where x.id = tid;
     return nxt;
   end if;
-  if t.stage = 'design' and (r is null or r not in ('owner', 'architect')) then raise exception 'design is passed by an owner or architect session'; end if;
-  if t.stage = 'build' and r is distinct from 'builder' then raise exception 'build is passed by a builder session'; end if;
-  if t.stage = 'review' and r is distinct from 'reviewer' then raise exception 'review is passed by a reviewer session'; end if;
-  if t.stage = 'merge' and r is distinct from 'lead' then raise exception 'merging is the lead''s'; end if;
-  if t.stage = 'qa' and r is distinct from 'qa' then raise exception 'checking on dev is a qa session''s'; end if;
+  if t.stage = 'design' and not cb._role_can(r, 'design') then raise exception 'design is passed by an owner or architect session'; end if;
+  if t.stage = 'build' and not cb._role_can(r, 'build') then raise exception 'build is passed by a builder session'; end if;
+  if t.stage = 'review' and not cb._role_can(r, 'review') then raise exception 'review is passed by a reviewer session'; end if;
+  if t.stage = 'merge' and not cb._role_can(r, 'merge') then raise exception 'merging is the lead''s'; end if;
+  if t.stage = 'qa' and not cb._role_can(r, 'qa') then raise exception 'checking on dev is a qa session''s'; end if;
   -- merging is the lead's stage: the lead passes it without claiming it first
   if t.stage <> 'merge' and t.assignee is distinct from a then raise exception '#% is not held by you: claim it first', tid; end if;
   if coalesce(trim(summary), '') = '' then raise exception 'summary is required: say in one line what you did'; end if;
@@ -5197,22 +5256,22 @@ create function cb._claimable_role(t cb.tasks, a text) returns boolean language 
     when not cb._live(t.project) then false
     -- #4972: in a project without stages, reviewer/qa/investigator seats only claim cards assigned to them (builders take unassigned Next cards)
     when not cb._pipeline(t.project) then
-      coalesce(t.assignee = a, false) or coalesce(cb._role(a) not in ('reviewer', 'qa', 'investigator'), true)
+      coalesce(t.assignee = a, false) or cb._role(a) is null or cb._can(a, 'write')
     when t.stage is null then
-      case when t.type = 'research' then cb._role(a) = 'investigator' or t.assignee = a
-           else cb._role(a) is null or cb._role(a) = 'lead' or t.assignee = a end
+      case when t.type = 'research' then cb._can(a, 'research') or t.assignee = a
+           else cb._role(a) is null or cb._can(a, 'lead') or t.assignee = a end
     else coalesce(case t.stage
       when 'design' then
-        (cb._role(a) = 'owner' and cb._area(a) = any(t.labels))
-        or (cb._role(a) in ('architect', 'owner') and (t.assignee = a
+        (cb._can(a, 'design') and cb._area(a) = any(t.labels))
+        or (cb._can(a, 'design') and (t.assignee = a
               or (cb._area(a) is null and (t.stage_since < now() - interval '15 minutes'
-                  or not exists (select 1 from cb.sessions s where s.role = 'owner' and s.project = t.project and s.area = any(t.labels)
+                  or not exists (select 1 from cb.sessions s where cb._role_can(s.role, 'design') and s.area is not null and s.project = t.project and s.area = any(t.labels)
                                     and s.last_seen > now() - interval '10 minutes')))))
-      when 'build' then cb._role(a) = 'builder' and cb._repo_fits(t, a)
-      when 'review' then cb._role(a) = 'reviewer' and a is distinct from t.crew ->> 'build' and a is distinct from t.crew ->> 'design'
+      when 'build' then cb._can(a, 'build') and cb._repo_fits(t, a)
+      when 'review' then cb._can(a, 'review') and a is distinct from t.crew ->> 'build' and a is distinct from t.crew ->> 'design'
                          and cb._repo_fits(t, a)
-      when 'merge' then cb._role(a) = 'lead'
-      when 'qa' then cb._role(a) = 'qa' and a is distinct from t.crew ->> 'build'
+      when 'merge' then cb._can(a, 'merge')
+      when 'qa' then cb._can(a, 'qa') and a is distinct from t.crew ->> 'build'
                      -- a parts card keeps its builders on the parts (#3703)
                      and not exists (select 1 from cb.task_parts p where p.task_id = t.id and p.crew ->> 'build' = a)
       else false end, false)
@@ -5258,7 +5317,7 @@ begin
   delete from cb.stage_nudges d where not exists (select 1 from cb.tasks t where t.id = d.task_id and t.stage is not null);
   for r in
     select t.id, t.project, left(t.title, 80) as title, t.assignee, t.status, t.stage, q.quiet_since, nd.nudged_at,
-           (t.stage = 'build' and cb._role(t.assignee) = 'builder' and cb._pr_no(t.links) is not null) as has_pr,
+           (t.stage = 'build' and cb._can(t.assignee, 'build') and cb._pr_no(t.links) is not null) as has_pr,
            cb._pr_no(t.links) as pr_no
       from cb.tasks t
       cross join lateral (select greatest(t.updated_at,
@@ -5317,7 +5376,7 @@ begin
   -- excluded), no event by the holder anywhere, no fresh bind of its session.
   for r in
     select h.task_id as id, h.repo, h.assignee, h.status, h.stage, h.nudged_at, t.project, left(t.title, 80) as title, q.quiet_since,
-           (h.stage = 'build' and cb._role(h.assignee) = 'builder' and substring(h.pr from '([0-9]+)/?$') is not null) as has_pr,
+           (h.stage = 'build' and cb._can(h.assignee, 'build') and substring(h.pr from '([0-9]+)/?$') is not null) as has_pr,
            substring(h.pr from '([0-9]+)/?$') as pr_no
       from cb._held_parts() h join cb.tasks t on t.id = h.task_id
       cross join lateral (select greatest(h.since,
@@ -5369,8 +5428,8 @@ end $$;
 -- One message to the lead every 15 minutes (at once on a new P0) replaces the per-event copies in pipeline projects.
 -- ponytail: fixed defaults until the per-project model map lands (piece 2). Claude's only (#4002): another agent has
 -- no default model (its squad seat names one), so null. A null agent is claude.
-create function cb._role_model(role text, agent text default 'claude') returns text language sql immutable as $$
-  select case when coalesce(agent, 'claude') <> 'claude' then null when role in ('builder', 'qa') then 'sonnet' else 'opus' end
+create function cb._role_model(role text, agent text default 'claude') returns text language sql stable as $$
+  select case when coalesce(agent, 'claude') <> 'claude' then null else coalesce((select lr.model from cb.roles lr where lr.name = role), 'opus') end
 $$;
 
 -- The model a session should run (#4002): its squad seat's, else its squad role's, else the role default. The seat key is
@@ -5454,11 +5513,11 @@ begin
     union all
     -- 5: answers nobody collected: the lead asked, or the asker's relay has been gone for 10 minutes
     select 5, false, q.id, format('Q%s answered for %s (%s): cb pending', q.id, q.asked_by,
-                                  case when cb._role(q.asked_by) = 'lead' then 'asked by the lead' else 'its relay has been down 10 minutes' end)
+                                  case when cb._can(q.asked_by, 'lead') then 'asked by the lead' else 'its relay has been down 10 minutes' end)
       from cb.questions q
      where q.project = p and q.status = 'answered' and q.approval_for is null and q.asked_by not in ('ahmed', 'board')
        and q.answered_at > now() - interval '24 hours'  -- as the old copies: older answers are history
-       and (cb._role(q.asked_by) = 'lead'
+       and (cb._can(q.asked_by, 'lead')
             or not exists (select 1 from cb.sessions s where s.actor = q.asked_by and s.last_seen > now() - interval '10 minutes'))
     union all
     -- 6: design cards no live owner of their area will take
@@ -5466,7 +5525,7 @@ begin
            format('#%s has no area owner (tags: %s): an architect takes it after 15 min, or cb tag %s <area>', t.id, array_to_string(t.labels, ', '), t.id)
       from cb.tasks t
      where t.project = p and t.stage = 'design' and t.status = 'next' and nullif(trim(t.assignee), '') is null and cardinality(t.labels) > 0
-       and not exists (select 1 from cb.sessions s where s.role = 'owner' and s.project = p and s.area = any(t.labels)
+       and not exists (select 1 from cb.sessions s where cb._role_can(s.role, 'design') and s.area is not null and s.project = p and s.area = any(t.labels)
                           and s.last_seen > now() - interval '10 minutes')
     union all
     -- 7: notes the lead should see (small work, taken out of the pipeline, other digest notes)
@@ -5544,7 +5603,7 @@ begin
         select t.id, t.priority = 'P0', format('#%s (research, no investigator)', t.id)
           from cb.tasks t
          where t.project = p and t.type = 'research' and t.status = 'next' and nullif(trim(t.assignee), '') is null
-           and not exists (select 1 from cb.sessions s where s.project = p and s.role = 'investigator' and s.last_seen > now() - interval '10 minutes')
+           and not exists (select 1 from cb.sessions s where s.project = p and cb._role_can(s.role, 'research') and s.last_seen > now() - interval '10 minutes')
       ) n having count(*) > 0
     union all
     -- 12: what the supervisor did since the last digest, and the sessions it could not keep up (#3601)
@@ -5610,7 +5669,7 @@ begin
   -- #4559: only enabled projects; after an enable the digest covers the time since then, never the time disabled
   for r in select pr.slug, pr.state_at from cb.projects pr where pr.pipeline and pr.state = 'enabled' loop
     select array_agg(distinct s.actor) into leads from cb.sessions s
-     where s.project = r.slug and cb._role(s.actor) = 'lead' and s.last_seen > now() - interval '1 day';
+     where s.project = r.slug and cb._can(s.actor, 'lead') and s.last_seen > now() - interval '1 day';
     continue when leads is null;
     select (st.value ->> 'at')::timestamptz, st.value ->> 'hash' into last_at, last_hash from cb.settings st where st.key = 'digest:' || r.slug;
     last_at := greatest(last_at, r.state_at);  -- greatest skips a null: no digest yet, or a state never changed
@@ -5749,7 +5808,7 @@ declare pg jsonb;
 begin
   pg := cb.page_get(task => t.id::text);
   if pg is null then return null; end if;
-  if cb._role(a) in ('builder', 'reviewer', 'qa') and pg ->> 'approved_version' is not null then
+  if (cb._can(a, 'build') or cb._can(a, 'review') or cb._can(a, 'qa')) and pg ->> 'approved_version' is not null then
     return jsonb_build_object('version', pg -> 'approved_version', 'body', pg -> 'approved_body', 'approved', true);
   end if;
   return jsonb_build_object('version', pg -> 'version', 'body', pg -> 'body', 'approved', false);
@@ -5870,8 +5929,12 @@ create function cb.role_text(role text, project text default null, actor text de
 declare t text;
 begin
   select r.body into t from cb.role_texts r where r.role = role and r.role <> '_common';
+  -- #6854: a library role with no text yet still gets the rules every role follows
+  if t is null and exists (select 1 from cb.roles lr where lr.name = role) then
+    t := format(E'# %s\n\nThis role has no text of its own yet: ask who your project names below what it does.', role);
+  end if;
   if t is null then
-    raise exception 'unknown role %: one of lead, architect, owner, builder, reviewer, qa, investigator', role;
+    raise exception 'unknown role %: one of %', role, cb._role_names();
   end if;
   return coalesce((select c.body || E'\n\n' from cb.role_texts c where c.role = '_common'), '') || t
     || coalesce(cb._role_project_block(role, project, actor), '');
@@ -5888,8 +5951,8 @@ declare a text; b text := btrim(coalesce(body, ''), E' \t\r\n'); old text; r cb.
 begin
   perform cb.dashboard_only('Project settings');
   a := cb.set_actor(actor);
-  if role is null or role not in ('_common', 'lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator') then
-    raise exception 'unknown role %: one of lead, architect, owner, builder, reviewer, qa, investigator, or _common for the rules every role follows', coalesce(role, 'null');
+  if role is null or (role <> '_common' and not exists (select 1 from cb.roles lr where lr.name = role)) then
+    raise exception 'unknown role %: one of %, or _common for the rules every role follows', coalesce(role, 'null'), cb._role_names();
   end if;
   if b = '' then raise exception 'the text for % is empty: write what this role does', role; end if;
   if length(b) > 8000 then
@@ -6267,7 +6330,7 @@ declare
   rv jsonb; st jsonb; sk text[]; se record; sv jsonb;
   cur jsonb; ver int;  -- #4332: the squad and version saved now
 begin
-  if not cb._is_dashboard() and cb._role(a) is distinct from 'lead' then raise exception 'only Ahmed or the lead sets the squad'; end if;
+  if not cb._is_dashboard() and not cb._can(a, 'lead') then raise exception 'only Ahmed or the lead sets the squad'; end if;
   if p is null then raise exception 'project is required'; end if;
   if jsonb_typeof(squad) is distinct from 'object' or jsonb_typeof(squad->'machines') is distinct from 'object'
      or jsonb_typeof(squad->'roles') is distinct from 'object' then
@@ -7090,7 +7153,7 @@ begin
                         from cb.sessions s where s.actor = a and s.project = p and s.last_seen > now() - interval '1 day'
                        order by s.last_seen desc limit 1) s
          join cb.projects pr on pr.slug = p and pr.squad is not null
-        where s.role in ('lead', 'architect') or (pr.squad -> 'roles') ? s.role) then
+        where cb._role_can(s.role, 'lead') or cb._role_can(s.role, 'steer') or (pr.squad -> 'roles') ? s.role) then
     -- #6777: which row was read, and how a seat binds again (a seat bound under a stale pane has a newer row with no role)
     select * into l from cb.sessions s where s.actor = a and s.project = p and s.last_seen > now() - interval '1 day'
      order by s.last_seen desc limit 1;
@@ -8075,7 +8138,7 @@ begin
   end if;
   select x.role, x.area, x.repo into s from cb.sessions x where x.actor = actor and x.project = p order by x.last_seen desc limit 1;
   if not found then raise exception 'no session % in %', actor, p; end if;
-  if cb._role(actor) = 'lead' then raise exception 'the lead is never switched: restart it by hand'; end if;
+  if cb._can(actor, 'lead') then raise exception 'the lead is never switched: restart it by hand'; end if;
   k := cb._seat_want(p, actor, s.role, s.area, s.repo) ->> 'seat';
   list := coalesce(sq -> 'roles' -> s.role -> 'seats' -> k -> 'fallback', sq -> 'roles' -> s.role -> 'fallback');
   if n >= 1 then b := list -> (n - 1); end if; -- below 1: -> would count from the end
@@ -9097,9 +9160,9 @@ begin
   proj := coalesce(t.project, seat);
   if not cb._is_owner(a) then
     rl := cb._role(a);
-    if k in ('GO', 'NO-GO') and rl is distinct from 'reviewer' then
+    if k in ('GO', 'NO-GO') and not cb._role_can(rl, 'review') then
       raise exception '% is a reviewer seat''s; % is %', k, a, coalesce('a ' || rl || ' seat', 'no seat with a role');
-    elsif k = 'PASS' and rl is distinct from 'qa' then
+    elsif k = 'PASS' and not cb._role_can(rl, 'qa') then
       raise exception 'PASS is a qa seat''s; % is %', a, coalesce('a ' || rl || ' seat', 'no seat with a role');
     elsif k = 'WORDS' and not (coalesce(cb._area(a), '') = 'words' or lower(split_part(a, '@', 1)) = 'words') then
       raise exception 'WORDS is the words seat''s (bound with --area words, or named WORDS@<machine>); % is not it', a;
