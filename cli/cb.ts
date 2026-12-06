@@ -318,11 +318,16 @@ const clip = (s: unknown, n = 100) => {
   return c.length > n ? `${c.slice(0, n - 1).join('').trimEnd()}…` : c.join('');
 };
 
+/** #6650: "review 27/35" (cb.wip), or "review 27" with no limit; over it, what that holds. */
+const wipLine = (w: any) => `review ${w.review}${w.limit === null || w.limit === undefined ? ''
+  : `/${w.limit}${w.over ? ': over the WIP limit, P2/P3 cards wait; P0/P1 still come' : ''}`}`;
+
 function printBrief(b: any) {
   const sec = (name: string, rows: any[], fmt: (r: any) => string) => {
     console.log(`${name} (${rows.length})`);
     for (const r of rows) console.log('  ' + fmt(r));
   };
+  if (b.wip) console.log(wipLine(b.wip)); // #6650: the review count against the WIP limit, first
   if (b.disabled) console.log(`PROJECT DISABLED: ${b.disabled}.`); // #4559: first, before its cards and questions
   sec('GOALS (their cards come right after P0)', b.goals ?? [], goalText);
   sec('IN PROGRESS', b.in_progress, withStage);
@@ -615,7 +620,8 @@ async function run(): Promise<unknown> {
       const out = watches.map((v: any) => {
         const cards = Object.entries(v.prs ?? {});
         return [`${v.repo} → ${v.to} (${v.project}${v.card_projects?.length ? `; named cards also in ${v.card_projects.join(', ')}` : ''}) · last poll ${v.last_ok ? `${dur((Date.now() - Date.parse(v.last_ok)) / 60000)} ago` : 'never'} · since ${v.since}` +
-          (v.last_error ? ` · last error: ${flat(v.last_error.message)} (since ${v.last_error.at})` : ''),
+          (v.last_error ? ` · last error: ${flat(v.last_error.message)} (since ${v.last_error.at})` : '') +
+          (v.paused ? ` · paused: ${v.paused}: not polled until it is enabled or the watch points at a live project (Ahmed adds it again from a live project's GitHub settings on the dashboard)` : ''),
           ...(cards.length ? [`  open PR cards: ${cards.map(([n, id]) => `PR #${n} → card #${id}`).join(', ')}`] : [])].join('\n');
       });
       if (muted?.length) out.push(`muted (their events are dropped): ${muted.join(', ')}`);
@@ -751,6 +757,12 @@ async function run(): Promise<unknown> {
     case 'iam': {
       need(1, 'iam <name> [project] [--role <role>] [--area <area>] [--model <model>] [--effort <effort>] [--repo <repo>] [--agent <agent>] [--takeover]   e.g. cb iam W1@macbook iris --role builder');
       if (!pane) throw new Error('cb iam needs a herdr pane ($HERDR_PANE_ID); use --as <name> on each command instead');
+      // #6817: the command guard reads the pane's role from CB_ROLE, set when the seat started: a board role that differs would
+      // pass the board's role checks (cb verdict GO) while the guard still gives the pane its old rights. No --role binds CB_ROLE
+      // (#6777: a name with a recent row would otherwise take that row's role)
+      const paneRole = process.env.CB_ROLE?.trim().toLowerCase() || undefined;
+      if (o.role && paneRole && String(o.role).trim().toLowerCase() !== paneRole)
+        throw new Error(`CB_ROLE is ${paneRole} (this pane's command guard role), so cb iam cannot bind it as ${o.role}: the guard would still give it ${paneRole} rights. Restart the seat with that role (cb squad up), or bind it with --role ${paneRole}`);
       const here = await herePane(o.agent || process.env.CB_AGENT || 'claude'), at = here.pane;
       // #5858: never rename a seat that is using this pane by accident. Older code binds as before: a board rolled back
       // past cb.iam_check (42883), or this seat's relay on code from before it (its bridge refuses the unknown name)
@@ -767,7 +779,7 @@ async function run(): Promise<unknown> {
       const envAgent = process.env.CB_AGENT?.trim();
       const badEnv = !o.agent && envAgent && !isAgentKind(envAgent);
       const agentNote = badEnv ? `warning: ${refusalWords(envAgent, { source: 'CB_AGENT' })}; until then this seat's relay does not start\n` : '';
-      const p = await call('iam', iamArgs({ machine: machine(), pane: at, actor: args[0]!, project: args[1], role: o.role, area: o.area,
+      const p = await call('iam', iamArgs({ machine: machine(), pane: at, actor: args[0]!, project: args[1], role: o.role ?? paneRole, area: o.area,
         model: modelNote ? undefined : o.model, repo: o.repo, agent: o.agent }, badEnv ? undefined : process.env.CB_AGENT));
       // #4766: after the bind, on its own: a board rolled back past it has no cb.seat_effort (42883) and still binds
       if (o.effort !== undefined) {
@@ -955,6 +967,9 @@ ${body}`, json: pg };
         if (why?.wait) return { out: why.wait, json: null };
         // #4744: a reviewer in a project without stages: the lead hands out its reviews, so say that, not "nothing"
         if (why?.review) return { out: why.review, json: null };
+        // #6650: Next has work, but the WIP limit holds it: say so, with the count, the limit and the cards
+        if (why?.wip) return { out: `nothing to claim: review ${why.wip.review}/${why.wip.limit} is over the WIP limit, so P2/P3 cards wait (#${why.wip.held.join(', #')}); P0/P1 still come. Help clear review${why.skipped ? ` (also skipped ${why.skipped})` : ''}`,
+          json: { claimed: null, wip: why.wip, ...(why.skipped ? { skipped: why.skipped } : {}) } };
         // #4593: name the cards kept for another agent, so a seat sees why the queue looks empty to it
         return { out: why?.skipped ? `nothing to claim (skipped ${why.skipped})` : 'nothing to claim', json: why?.skipped ? { claimed: null, skipped: why.skipped } : null }; // review 100 F3: --json says it too
       }
@@ -962,7 +977,21 @@ ${body}`, json: pg };
       const staged = t.stage ? (await call('resume', { actor }) as any).cards.find((c: any) => c.id === t.id) : null; // stage null here = pipeline off: cb done
       // a part claim (#3703) leaves the card in Next: show the part taken and its status instead
       const shown = staged?.part ? { ...t, status: `part ${staged.part.repo}: ${staged.status}` } : t;
-      return { out: `${line(shown)}${t.body ? '\n\n' + t.body : ''}${staged ? '\n\n' + cardBlock(staged, false) : ''}`, json: staged ? { ...t, ...staged } : t };
+      const w: any = await call('wip', { project }).catch(() => null); // #6650: the review count under the card line
+      return { out: `${line(shown)}${w ? '\n' + wipLine(w) : ''}${t.body ? '\n\n' + t.body : ''}${staged ? '\n\n' + cardBlock(staged, false) : ''}`, json: staged ? { ...t, ...staged } : t };
+    }
+    case 'wip': { // #6650: a project's review count against its WIP limit; the lead (or Ahmed) sets the limit
+      const usage = 'usage: cb wip [<project>] [<n>|off]   e.g. cb wip iris 35 (off: no limit)';
+      const project = args[0] ?? sessionProject;
+      if (!project) throw new Error(`no project: say which (cb wip iris) or bind this session once (cb iam <name> <project>). ${usage}`);
+      if (args.length > 2) throw new Error(usage);
+      if (args[1] !== undefined) {
+        const v = args[1].trim().toLowerCase();
+        if (v !== 'off' && !/^\d{1,6}$/.test(v)) throw new Error(usage);
+        await call('project_wip_set', { project, wip_limit: v === 'off' ? null : Number(v), actor });
+      }
+      const w: any = await call('wip', { project });
+      return { out: `${w.project}: ${wipLine(w)}${w.limit === null ? `, no WIP limit (the lead sets one: cb wip ${w.project} <n>)` : ''}`, json: w };
     }
     case 'resume': {
       const r: any = await call('resume', { actor });

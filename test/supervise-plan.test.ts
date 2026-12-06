@@ -457,3 +457,50 @@ test('#4806: with no stages a configured seat stays open when idle; restores, le
   const old = tick(plain([{ ...idle, model: 'haiku' }]), { herdrStatus: status });
   assert.deepEqual(old.restart.map((r) => r.launch.name), ['sv-B1@macbook']);
 });
+
+// ---------------- #6857 slice 1: the supervisor's rules, as Ahmed sets them per project (absent: today's constants)
+test('#6857: rules change the close, restore, restart and wind-down times', () => {
+  const withRules = (st: State, rules: State['rules']): State => ({ ...st, rules });
+  const quiet = (min: number) => sess(B1, 'builder', { last_event: ago(min) });
+  // close after: default 20; set to 45
+  assert.deepEqual(tick(withRules(state({ sessions: [quiet(21)] }), { close_after_min: 45 }), ready(B1)).close, []);
+  assert.deepEqual(tick(withRules(state({ sessions: [quiet(46)] }), { close_after_min: 45 }), ready(B1)).close, [B1]);
+  assert.deepEqual(tick(withRules(state({ sessions: [quiet(6)] }), { close_after_min: 5 }), ready(B1)).close, [B1]);
+  // restore every: default 30; set to 60
+  const down = sess(B1, 'builder', { live: false, holds: 1, last_restore: ago(31) });
+  assert.equal(tick(withRules(state({ sessions: [down] }), { restore_every_min: 60 })).restore.length, 0);
+  assert.equal(tick(withRules(state({ sessions: [{ ...down, last_restore: ago(61) }] }), { restore_every_min: 60 })).restore.length, 1);
+  // restart after: default 5; set to 15
+  const old = sess(B1, 'builder', { model: 'opus', last_event: ago(6) });
+  assert.equal(tick(withRules(state({ sessions: [old] }), { restart_after_min: 15 }), ready(B1)).restart.length, 0);
+  assert.equal(tick(withRules(state({ sessions: [{ ...old, last_event: ago(16) }] }), { restart_after_min: 15 }), ready(B1)).restart.length, 1);
+  // wind down after: default 10; set to 30
+  const w = sess(B1, 'builder', { last_event: ago(11) });
+  assert.deepEqual(tick(winding([w], { rules: { wind_down_after_min: 30 } }), ready(B1)).close, []);
+  assert.deepEqual(tick(winding([{ ...w, last_event: ago(31) }], { rules: { wind_down_after_min: 30 } }), ready(B1)).close, [B1]);
+});
+
+test('#6857: start, close, restore and restart switched off do nothing of that kind; the rest goes on', () => {
+  const off = (k: string, st: State, t: Partial<TickInput> = {}) => tick({ ...st, rules: { [k]: false } }, t);
+  assert.equal(off('start', state({ waiting: { builder: { main: 2 } } })).start.length, 0);
+  assert.equal(off('close', state({ sessions: [sess(B1, 'builder', { last_event: ago(30) })] }), ready(B1)).close.length, 0);
+  const down = sess(B1, 'builder', { live: false, holds: 1 });
+  assert.equal(off('restore', state({ sessions: [down] })).restore.length, 0);
+  assert.equal(off('restart', state({ sessions: [sess(B1, 'builder', { model: 'opus', last_event: ago(30) })] }), ready(B1)).restart.length, 0);
+  // start off: a down seat holding cards is still restored; close off: a start still happens
+  assert.equal(off('start', state({ sessions: [down] })).restore.length, 1);
+  assert.equal(off('close', state({ waiting: { builder: { main: 1 } } })).start.length, 1);
+  // leaving seats are closes too
+  const leavingSquad = { ...squad, roles: { ...squad.roles, builder: { count: 1, model: 'sonnet', machine: 'macbook' } } };
+  const st = { ...state({ sessions: [sess(B2, 'builder', { last_event: ago(30) })] }), squad: leavingSquad };
+  assert.deepEqual(tick(st, { ...ready(B2), pastSeats: new Set([B2]) }).close, [B2]);
+  assert.deepEqual(tick({ ...st, rules: { close: false } }, { ...ready(B2), pastSeats: new Set([B2]) }).close, []);
+});
+
+test('#6857: restart off still forgets a settled seat; a rule of 0 or less runs the constant', () => {
+  const now = sess(B1, 'builder', { model: 'sonnet', last_event: ago(30) });
+  const p = tick({ ...state({ sessions: [now] }), rules: { restart: false } }, { ...ready(B1), restartTried: new Map([[B1, 'claude sonnet']]) });
+  assert.deepEqual(p.settled, [B1]);
+  assert.deepEqual(tick({ ...state({ sessions: [sess(B1, 'builder', { last_event: ago(19) })] }), rules: { close_after_min: 0 } }, ready(B1)).close, []);
+  assert.deepEqual(tick({ ...state({ sessions: [sess(B1, 'builder', { last_event: ago(19) })] }), rules: { close_after_min: -5 } }, ready(B1)).close, []);
+});
