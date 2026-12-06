@@ -58,3 +58,23 @@ test('tick: with merged PRs cached the output is the same as on a cold cache, an
   const got = (await import('node:fs')).readFileSync(asked, 'utf8').split(',').filter(Boolean);
   assert.deepEqual(got, [], 'the merged ones are cached for good, the closed one for 5 minutes');
 });
+
+// R1 on #6872: a CLI that sends merged to a board whose cb.tick has no such argument (the CLI is installed first) asks again without it
+test('tick: a board whose cb.tick has no merged argument is asked again without it', async () => {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.task_add(project => 'demo', title => 'in progress, merged', status => 'in_progress', assignee => 'W6@m', links => ${sql.json({ pr: 'https://github.com/acme/app/pull/14' })}, actor => 'W6@m')`;
+  // the old board: cb.tick takes two arguments
+  await sql`drop function if exists cb.tick3`;
+  await sql`alter function cb.tick(text, text, jsonb) rename to tick3`;
+  await sql`create function cb.tick(project text default null, actor text default null) returns jsonb language sql stable as 'select cb.tick3($1, $2, null)'`;
+  const gh = join(dir, 'gh-old.mjs'), cache = join(dir, 'cache-old.json');
+  writeFileSync(gh, 'process.stdout.write(JSON.stringify({ data: { repository: { p14: { state: "MERGED", headRefOid: "' + '1'.repeat(40) + '", mergeable: "UNKNOWN" } } } }));');
+  writeFileSync(cache, JSON.stringify({ 'acme/app#99': { state: 'MERGED', head: SHA, mergeable: 'UNKNOWN', at: Date.now() } }));
+  const r = runCb(['tick', 'demo'], { CB_ACTOR: 'orch@test', CB_GH: gh, CB_GH_CACHE: cache, GITHUB_REPO_DEMO: 'acme/app' });
+  // the schema is only applied again at the next setup: put the board back
+  await sql`drop function cb.tick(text, text)`;
+  await sql`alter function cb.tick3(text, text, jsonb) rename to tick`;
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /#1 in_progress but PR #14 merged/);
+});

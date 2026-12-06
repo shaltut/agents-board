@@ -119,7 +119,9 @@ export function github(refs: { repo: string; n: string }[], ttl: (key: string) =
 export async function tick(project: string, actor: string) {
   // merged: what the cache knows is merged, so the board need not send its cards (null for none: an old board answers all)
   const merged = mergedKeys();
-  const b: any = await call('tick', { project, actor, ...(merged.length ? { merged } : {}) });
+  // a board from before #6872 has no merged argument (42883, function does not exist): ask it as before
+  const b: any = await call('tick', { project, actor, ...(merged.length ? { merged } : {}) })
+    .catch((e: any) => { if (!merged.length || e?.code !== '42883') throw e; return call('tick', { project, actor }); });
   const items: Item[] = [];
   const add = (section: string, who: string, text: string, cmd: string | null, detail?: string) => items.push({ section, who, text, cmd, ...(detail ? { detail } : {}) });
   const P = q(project);
