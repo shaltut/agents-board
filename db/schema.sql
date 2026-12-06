@@ -9514,6 +9514,8 @@ drop function if exists cb._host_judge cascade;
 drop function if exists cb.host_report cascade;
 drop function if exists cb.host_health_set cascade;
 drop function if exists cb.hosts_list cascade;
+drop function if exists cb._host_num cascade;
+drop function if exists cb._host_text cascade;
 create table if not exists cb.hosts (
   machine       text primary key,
   at            timestamptz,
@@ -9542,6 +9544,15 @@ create function cb.host_health() returns jsonb language sql stable as $$
          || coalesce((select s.value from cb.settings s where s.key = 'host_health'), '{}')
 $$;
 
+-- A reading comes from any machine key: only a JSON number prints as a number, and a name or label loses its control
+-- characters (no newline, no terminal escape) and is cut to 40, so a reading can never write its own line to a lead.
+create function cb._host_num(j jsonb) returns text language sql immutable as $$
+  select case when jsonb_typeof(j) = 'number' then j::text else '?' end
+$$;
+create function cb._host_text(t text) returns text language sql immutable as $$
+  select left(regexp_replace(coalesce(t, '?'), '[[:cntrl:]]', '', 'g'), 40)
+$$;
+
 -- One reading against the thresholds: {level, why: [...]}. A missing or non-number value is no evidence either way.
 create function cb._host_judge(r jsonb, t jsonb) returns jsonb language plpgsql stable as $$
 declare crit text[] := '{}'; warn text[] := '{}'; d jsonb; pct numeric; g numeric; what text;
@@ -9549,14 +9560,14 @@ declare crit text[] := '{}'; warn text[] := '{}'; d jsonb; pct numeric; g numeri
 begin
   if jsonb_typeof(r -> 'mem_free_pct') = num then
     pct := (r ->> 'mem_free_pct')::numeric;
-    what := format('memory %s%% free (%s GB)', pct, coalesce(r ->> 'mem_free_gb', '?'));
+    what := format('memory %s%% free (%s GB)', pct, cb._host_num(r -> 'mem_free_gb'));
     if pct < (t ->> 'mem_crit_pct')::numeric then crit := crit || what;
     elsif pct < (t ->> 'mem_warn_pct')::numeric then warn := warn || what; end if;
   end if;
   for d in select x from jsonb_array_elements(case when jsonb_typeof(r -> 'disks') = 'array' then r -> 'disks' else '[]' end) x loop
     continue when jsonb_typeof(d -> 'free_pct') is distinct from num or jsonb_typeof(d -> 'free_gb') is distinct from num;
     pct := (d ->> 'free_pct')::numeric; g := (d ->> 'free_gb')::numeric;
-    what := format('disk %s %s%% free (%s GB)', left(coalesce(d ->> 'label', '?'), 40), pct, g);
+    what := format('disk %s %s%% free (%s GB)', cb._host_text(d ->> 'label'), pct, g);
     if pct < (t ->> 'disk_crit_pct')::numeric or g < (t ->> 'disk_crit_gb')::numeric then crit := crit || what;
     elsif pct < (t ->> 'disk_warn_pct')::numeric and g < (t ->> 'disk_warn_gb')::numeric then warn := warn || what; end if;
   end loop;
@@ -9586,19 +9597,19 @@ begin
   elsif lvl = h.pending then pend := lvl; cnt := h.pending_count + 1;
   else pend := lvl; cnt := 1; end if;
   st := h.state;
-  if cnt >= greatest((t ->> 'readings')::int, 1) then st := lvl; pend := null; cnt := 0; end if;
+  if cnt >= greatest((t ->> 'readings')::numeric::int, 1) then st := lvl; pend := null; cnt := 0; end if;
   update cb.hosts x set at = now(), reading = host_report.reading, level = lvl, pending = pend, pending_count = cnt, state = st,
          state_since = case when st <> h.state then now() else x.state_since end
    where x.machine = m;
   if st = h.state then return st; end if;
   select string_agg(v, '; ') into why from jsonb_array_elements_text(j -> 'why') v;
-  select string_agg(format('%s ×%s %s MB', left(p ->> 'name', 40), p ->> 'count', p ->> 'mb'), ', ') into top
+  select string_agg(format('%s ×%s %s MB', cb._host_text(p ->> 'name'), cb._host_num(p -> 'count'), cb._host_num(p -> 'mb')), ', ') into top
     from jsonb_array_elements(case when jsonb_typeof(reading -> 'top') = 'array' then reading -> 'top' else '[]' end) p;
   txt := case when st = 'ok' then format('Host %s: back to ok (was %s). Readings: cb hosts.', m, h.state)
     else format('Host %s: %s (was %s), %s readings in a row: %s. Largest processes: %s. Test clusters running: %s. '
                 || 'To do: stop test clusters you no longer need (node db/setup.ts --test --stop, in that worktree), '
                 || 'close idle seats (cb sessions), free disk space. Never stop node by image name. Readings: cb hosts.',
-                m, st, h.state, greatest((t ->> 'readings')::int, 1), why, coalesce(top, 'none read'), coalesce(reading ->> 'test_clusters', '?')) end;
+                m, st, h.state, greatest((t ->> 'readings')::numeric::int, 1), why, coalesce(top, 'none read'), cb._host_num(reading -> 'test_clusters')) end;
   -- the leads of every project with a live seat on this machine
   for l in select distinct s.actor, s.project from cb.sessions s
             where s.last_seen > now() - interval '1 day' and cb._is_lead(s.actor, s.project)
@@ -9623,6 +9634,9 @@ begin
   for k, v in select * from jsonb_each(settings) loop
     if not known ? k then raise exception 'unknown host health setting %: one of %', k, (select string_agg(x, ', ') from jsonb_object_keys(known) x); end if;
     if jsonb_typeof(v) <> 'number' or v::text::numeric < 0 then raise exception 'host health setting % takes a number at or above 0, not %', k, v; end if;
+    if k = 'readings' and (v::text::numeric <> trunc(v::text::numeric) or v::text::numeric not between 1 and 100) then
+      raise exception 'host health setting readings takes a whole number from 1 to 100 (readings in a row before the state changes), not %', v;
+    end if;
   end loop;
   insert into cb.settings (key, value) values ('host_health', settings)
   on conflict (key) do update set value = cb.settings.value || excluded.value;

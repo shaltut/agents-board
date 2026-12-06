@@ -13,7 +13,7 @@
 import { spawn } from 'node:child_process';
 import { appendFileSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { machine } from '../server/db.ts';
 import { seatKey, seatLockHolder, serveBridge } from './bridge.ts';
@@ -954,10 +954,12 @@ setInterval(() => {
 
 // #6867: this machine's health (cli/host.ts), at most one reading every 5 minutes whichever of its relays asks. Async with
 // timeouts: nothing here holds the relay. A board without cb.host_report (an older schema) only gets a log line.
+// The folder once, at start: process.cwd() throws once a removed worktree was it, and an uncaught throw ends the relay.
+const HOST_CWD = (() => { try { return process.cwd(); } catch { return homedir(); } })();
 setInterval(() => {
   if (leaving || restarting || stopping) return;
-  void reportHost({ machine: M, cwd: process.cwd(), send: (reading) => call('host_report', { machine: M, reading }, board) })
-    .then((r) => { if (r.startsWith('not sent')) log(`host reading ${r}`); });
+  void reportHost({ machine: M, cwd: HOST_CWD, send: (reading) => call('host_report', { machine: M, reading }, board) })
+    .then((r) => { if (r.startsWith('not sent')) log(`host reading ${r}`); }).catch(() => {});
 }, 60_000);
 
 // #5612: herdr pane move gives the seat's pane a new id. A relay that reaches its agent by herdr name looks for it every

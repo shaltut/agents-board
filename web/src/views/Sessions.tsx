@@ -37,7 +37,7 @@ const useHosts = () => useQuery({ queryKey: ['hosts'], queryFn: () => get<HostRo
 /** One machine as cb sessions prints it: memory, the fullest disk, CPU, and the board's state. */
 function HostChip({ h }: { h: HostRow }) {
   const r = h.reading ?? {}
-  const low = (r.disks ?? []).filter((d) => typeof d.free_pct === 'number').sort((a, b) => a.free_pct! - b.free_pct!)[0]
+  const low = (Array.isArray(r.disks) ? r.disks : []).filter((d) => typeof d.free_pct === 'number').sort((a, b) => a.free_pct! - b.free_pct!)[0]
   const parts = [typeof r.mem_free_pct === 'number' && `mem ${r.mem_free_pct}% free`, low && `disk ${low.free_pct}% free (${low.label})`,
     typeof r.cpu_busy_pct === 'number' && `cpu ${r.cpu_busy_pct}% busy`].filter(Boolean)
   return (

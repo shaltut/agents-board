@@ -118,7 +118,8 @@ function volumes(folders: Record<string, string>): Record<string, string> {
     try { dev = statSync(dir).dev; } catch { continue; }
     if (seen.has(dev)) continue; // the same volume twice
     seen.add(dev);
-    out[process.platform === 'win32' ? parse(dir).root.replace(/[\\/]+$/, '') || what : what] = dir;
+    const root = parse(dir).root.replace(/[\\/]+$/, '');
+    out[process.platform === 'win32' && /^[A-Za-z]:$/.test(root) ? root : what] = dir; // a share (\\server\share) is named by purpose
   }
   return out;
 }
@@ -150,19 +151,23 @@ export function hostLine(h: HostRow): string {
   if (typeof r.mem_free_pct === 'number') parts.push(`mem ${r.mem_free_pct}% free`);
   const disks = (Array.isArray(r.disks) ? r.disks : []).filter((d: any) => typeof d.free_pct === 'number');
   const low = disks.sort((a: any, b: any) => a.free_pct - b.free_pct)[0];
-  if (low) parts.push(`disk ${low.free_pct}% free (${low.label})`);
+  if (low) parts.push(`disk ${low.free_pct}% free (${text(low.label)})`);
   if (typeof r.cpu_busy_pct === 'number') parts.push(`cpu ${r.cpu_busy_pct}% busy`);
   parts.push(h.state === 'ok' ? 'ok' : h.state.toUpperCase());
   if (h.stale) parts.push(h.at ? `no reading for ${Math.round((Date.now() - +new Date(h.at)) / 60_000)} min` : 'no reading yet');
-  return `${h.machine}  ${parts.join(' · ')}`;
+  return `${text(h.machine)}  ${parts.join(' · ')}`;
 }
+
+// a reading comes from any machine: numbers print only when they are numbers, names lose control characters (as SQL's cb._host_text)
+const num = (x: unknown) => (typeof x === 'number' ? String(x) : '?');
+const text = (x: unknown) => String(x ?? '?').replace(/[\u0000-\u001f\u007f-\u009f]/g, '').slice(0, 40);
 
 /** cb hosts: the line, then every disk, the largest processes and the running test clusters. */
 export function hostDetail(h: HostRow): string {
   const r = h.reading ?? {}, out = [hostLine(h)];
   const disks = Array.isArray(r.disks) ? r.disks : [];
-  if (disks.length) out.push(`  disks: ${disks.map((d: any) => (d.error ? `${d.label} unreadable (${d.error})` : `${d.label} ${d.free_pct}% free (${d.free_gb} GB)`)).join(', ')}`);
-  if (Array.isArray(r.top) && r.top.length) out.push(`  largest: ${r.top.map((p: any) => `${p.name} ×${p.count} ${p.mb} MB`).join(', ')}`);
+  if (disks.length) out.push(`  disks: ${disks.map((d: any) => (d.error ? `${text(d.label)} unreadable (${text(d.error)})` : `${text(d.label)} ${num(d.free_pct)}% free (${num(d.free_gb)} GB)`)).join(', ')}`);
+  if (Array.isArray(r.top) && r.top.length) out.push(`  largest: ${r.top.map((p: any) => `${text(p.name)} ×${num(p.count)} ${num(p.mb)} MB`).join(', ')}`);
   if (typeof r.test_clusters === 'number') out.push(`  test clusters running: ${r.test_clusters}`);
   if (h.pending) out.push(`  reading ${h.pending} lately: the state changes after enough readings in a row agree`);
   return out.join('\n');

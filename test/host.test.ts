@@ -104,3 +104,13 @@ test('host lines: one short line per machine, its state in capitals when not ok,
   assert.match(d, /\n {2}largest: node ×215 24314 MB/);
   assert.match(d, /\n {2}test clusters running: 12/);
 });
+
+test('review: host lines print numbers only where numbers belong, and no control characters', async () => {
+  const { hostLine, hostDetail } = await import('../cli/host.ts');
+  const h = { machine: 'box', state: 'ok', stale: false, at: null, reading: { mem_free_pct: 'x', disks: { not: 'a list' },
+    top: [{ name: 'a\n\u001b[31mb', count: 'lots', mb: 1 }], test_clusters: 'many' } };
+  assert.equal(hostLine(h), 'box  ok');
+  const d = hostDetail(h);
+  assert.doesNotMatch(d, /\u001b|lots|many/);
+  assert.match(d, /largest: a\[31mb ×\? 1 MB/);
+});

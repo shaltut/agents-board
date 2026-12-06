@@ -269,7 +269,8 @@ async function sendNotes(chat: number) {
       const status = e instanceof TgError ? e.status : 0;
       console.error(`telegram: host note ${n.id}: ${e.message}`);
       if (status === 429) hold = Math.max(hold, Date.now() + Math.min(e.retryAfter, HOLD_MAX) * 1000);
-      if (status >= 400 && status < 500 && status !== 429) { await sql`update cb.telegram_notes set sent_at = now() where id = ${n.id}`; continue; }
+      // 401/403/404 (bot blocked, chat gone) may clear: the note waits (a minute, then each pass) until its 6 hours are up
+      if (status >= 400 && status < 500 && ![401, 403, 404, 429].includes(status)) { await sql`update cb.telegram_notes set sent_at = now() where id = ${n.id}`; continue; }
       notesDue = Math.max(hold, Date.now() + 60_000);
       return;
     }
