@@ -1,5 +1,5 @@
 // cb tick: the actions due now in one project, most urgent first, one person and one command per line.
-// Board data from cb.tick (read-only); PR state from GitHub through gh, cached 5 minutes (1 for a PR about to be merged).
+// Board data from cb.tick (read-only); PR state from GitHub through gh, cached 5 minutes (1 for a PR about to be merged, for good once merged).
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -57,7 +57,7 @@ export function prRef(link: string, project: string) {
 }
 
 /** State of each PR ("owner/repo#n" → Pr): one gh graphql call per repo for what the cache doesn't hold fresh
- *  (ttl per PR). A repo gh can't read is skipped, and its failure cached a minute. */
+ *  (ttl per PR; a merged PR never expires). A repo gh can't read is skipped, and its failure cached a minute. */
 export function github(refs: { repo: string; n: string }[], ttl: (key: string) => number) {
   const file = process.env.CB_GH_CACHE || join(tmpdir(), 'cb-gh-cache.json');
   let cache: Record<string, any> = {};
@@ -67,7 +67,9 @@ export function github(refs: { repo: string; n: string }[], ttl: (key: string) =
   const prs: Record<string, Pr> = {}, skipped: string[] = [], want = new Map<string, Set<string>>();
   for (const { repo, n } of refs) {
     const k = `${repo}#${n}`;
-    if (isPr(cache[k]) && age(cache[k]) < ttl(k)) prs[k] = cache[k];
+    // #6379: a merged PR never changes again (head, merge commit, state), so it is asked once, however long ago
+    // (a bad timestamp is Infinity old: Infinity < Infinity is false, so an entry nobody stamped is asked again)
+    if (isPr(cache[k]) && age(cache[k]) < (cache[k].state === 'MERGED' ? Infinity : ttl(k))) prs[k] = cache[k];
     else (want.get(repo) ?? want.set(repo, new Set()).get(repo)!).add(n);
   }
   for (const [repo, ns] of want) {
