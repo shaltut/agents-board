@@ -6,6 +6,7 @@ import { get, qs, rpc, useDigest, useProjects, useQuestions, useTasks, type CbEv
 import { ago, splitActor, STATUS } from '@/lib/format'
 import { go, type Route } from '@/lib/route'
 import { liveRows } from '@/lib/projects'
+import { relayWords } from '@/lib/relay'
 import { cn } from '@/lib/utils'
 import { ActorChip, Priority, ProjectChip, StatusDot, TaskId } from '@/components/Chips'
 import { Timeline } from '@/components/Timeline'
@@ -15,6 +16,7 @@ import { Textarea } from '@/components/ui/textarea'
 
 export interface SessionRow {
   actor: string; project: string | null; machine: string | null; pane: string | null; last_seen: string | null; live: boolean
+  relay_down?: string | null // #6798: why its relay is not there (refused: ..., or the words it left with)
   lead?: boolean // leads its project (by role, #3746, #3771)
   doing: { id: number; title: string; priority: Task['priority']; status: Task['status'] }[]
   queued: number; done_24h: number; open_questions: number
@@ -93,11 +95,13 @@ export function Sessions({ route }: { route: Route }) {
 /** Relay state: a steady green light when answers reach the session by themselves. */
 export function LiveDot({ s }: { s: SessionRow }) {
   const title = s.live ? 'Relay live: answers and changes reach this session by themselves'
+    : s.relay_down ? `Relay not running: ${s.relay_down}`
     : s.last_seen ? `Relay last checked in ${ago(s.last_seen)}` : 'No relay: this session only sees the board when it runs cb'
   return (
-    <span title={title} className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+    <span title={title} className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-xs text-muted-foreground">
       <span className={cn('size-2 shrink-0 rounded-full', s.live ? 'bg-clear shadow-[0_0_8px_var(--clear)]' : 'border border-muted-foreground/60')} />
-      {s.live ? 'relay live' : s.last_seen ? `relay seen ${ago(s.last_seen)}` : 'no relay'}
+      {/* #6798: a refusal's words can be long: one line here, whole in the title */}
+      <span className="truncate">{s.live || s.relay_down ? relayWords(s) : s.last_seen ? `relay seen ${ago(s.last_seen)}` : 'no relay'}</span>
     </span>
   )
 }

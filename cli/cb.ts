@@ -11,7 +11,7 @@ import { apiBoard, call, useBoard } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { drainFile, portHeld } from './runner-drain.ts';
 import { releaseOf } from '../kit/fault-line.mjs';
-import { tick, dur, noRelayWhy, NO_RELAY_FIX } from './tick.ts';
+import { tick, dur, noRelayWhy, NO_RELAY_FIX, relayHead } from './tick.ts';
 import { verdictCmd, verdictsCmd } from './verdict.ts';
 import { sql as direct, databaseUrl, machine, dotenv } from '../server/db.ts';
 import { openBridge, seatKey } from './bridge.ts';
@@ -696,7 +696,7 @@ async function run(): Promise<unknown> {
       const idle = (r: any) => (r.last ? (Date.now() - +new Date(r.last.at)) / 60000 : Infinity);
       const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable || r.stuck);
       const out = open.map((r: any) => {
-        const head = `${r.actor}${r.role ? ` (${r.role})` : ''} ${r.live ? 'relay live' : 'no relay'}${r.pane ? ` · ${r.pane}` : ''} · idle ${dur(idle(r))}` +
+        const head = `${r.actor}${r.role ? ` (${r.role})` : ''} ${relayHead(r)}${r.pane ? ` · ${r.pane}` : ''} · idle ${dur(idle(r))}` +
           ` · ${r.queued} queued · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
           (r.stuck ? `  ⚠ stuck (${r.stuck === 'quota' ? quotaWords(r.quota_until) : r.stuck})` : '') +
           (!r.live && r.doing.length && idle(r) > 60 ? '  ⚠ holds work, gone quiet' : '');
@@ -762,8 +762,13 @@ async function run(): Promise<unknown> {
       const agentName = o.model?.trim().toLowerCase();
       const modelNote = agentName && isAgentKind(agentName)
         ? `--model takes a model such as gpt-6.1-sol, not the agent name ${agentName}: stored no model; cb iam ${args[0]} --model <model> to set it\n` : '';
+      // #6798: CB_AGENT naming no agent kind (a seat name pasted there) makes this seat's relay refuse to start. The bind
+      // goes ahead without it, as if unset, and says so with the fix; the value itself is never echoed. --agent stays checked
+      const envAgent = process.env.CB_AGENT?.trim();
+      const badEnv = !o.agent && envAgent && !isAgentKind(envAgent);
+      const agentNote = badEnv ? `warning: ${refusalWords(envAgent, { source: 'CB_AGENT' })}; until then this seat's relay does not start\n` : '';
       const p = await call('iam', iamArgs({ machine: machine(), pane: at, actor: args[0]!, project: args[1], role: o.role, area: o.area,
-        model: modelNote ? undefined : o.model, repo: o.repo, agent: o.agent }, process.env.CB_AGENT));
+        model: modelNote ? undefined : o.model, repo: o.repo, agent: o.agent }, badEnv ? undefined : process.env.CB_AGENT));
       // #4766: after the bind, on its own: a board rolled back past it has no cb.seat_effort (42883) and still binds
       if (o.effort !== undefined) {
         await call('seat_effort', { machine: machine(), pane: at, effort: o.effort }).catch((e: any) => { if (e.code !== '42883') throw e; });
@@ -773,8 +778,8 @@ async function run(): Promise<unknown> {
       const [b] = await call('session_binding', { machine: machine(), pane: at });
       const pack = b?.project ? packText(await call('mem_pack', { project: b.project, machine: machine(), area: b.area, role: b.role })) : '';
       const goals = b?.project ? goalsText(await call('goals_list', { project: b.project }) as any[]) : '';
-      return { json: { actor: p, machine: machine(), pane: at, project: b?.project ?? null, role: b?.role ?? null, area: b?.area ?? null, ...(modelNote ? { note: modelNote.trim() } : {}) },
-        out: `${modelNote}${here.note}this pane (${at}@${machine()}) is ${p}${b?.role ? ` as ${b.role}${b.area ? ` (area ${b.area})` : ''}` : ''}${b?.project ? `, working on ${b.project}` : ' (no project: add one, cb iam <name> <project>)'}${pack ? `\n\n${pack}` : ''}${goals ? `\n\n${goals}` : ''}${b?.role ? `\n\nYour role: cb role ${b.role}` : ''}` };
+      return { json: { actor: p, machine: machine(), pane: at, project: b?.project ?? null, role: b?.role ?? null, area: b?.area ?? null, ...(modelNote ? { note: modelNote.trim() } : {}), ...(agentNote ? { warning: agentNote.trim() } : {}) },
+        out: `${agentNote}${modelNote}${here.note}this pane (${at}@${machine()}) is ${p}${b?.role ? ` as ${b.role}${b.area ? ` (area ${b.area})` : ''}` : ''}${b?.project ? `, working on ${b.project}` : ' (no project: add one, cb iam <name> <project>)'}${pack ? `\n\n${pack}` : ''}${goals ? `\n\n${goals}` : ''}${b?.role ? `\n\nYour role: cb role ${b.role}` : ''}` };
     }
     case 'mem':
       return await mem();
