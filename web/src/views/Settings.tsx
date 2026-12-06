@@ -16,6 +16,7 @@ import { SquadHistory } from '@/components/settings/SquadHistory'
 import { RoleTexts } from '@/components/settings/RoleTexts'
 import { ProjectRoleText } from '@/components/settings/ProjectRoleText'
 import { GitHub } from '@/components/settings/GitHub'
+import { Supervisor } from '@/components/settings/Supervisor'
 
 /** Project settings (#4332): one project's squad, switches, reminders and GitHub watches, and the board-wide role texts.
  *  With no project chosen: the Projects list (#4559), where Ahmed enables, disables and archives them.
@@ -54,7 +55,7 @@ function ProjectSettings({ project }: { project: string }) {
         and the role texts every project's seats read.
       </p>
       <nav aria-label="Sections" className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-sm">
-        {[['squad', 'Squad'], ['switches', 'Switches and reminders'], ['role-text', 'Role text'], ['github', 'GitHub watches']].map(([id, l]) => (
+        {[['squad', 'Squad'], ['switches', 'Switches and reminders'], ['supervisor', 'Supervisor'], ['role-text', 'Role text'], ['github', 'GitHub watches']].map(([id, l]) => (
           <a key={id} href={`#${id}`} onClick={(e) => { e.preventDefault(); document.getElementById(id!)?.scrollIntoView({ behavior: 'smooth' }) }}
             className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">{l}</a>
         ))}
@@ -162,6 +163,7 @@ function ProjectSettings({ project }: { project: string }) {
         )}
       </Section>
       <Switches project={project} page={data} squad={squad} edit={edit} />
+      <Supervisor project={project} on={!!data.supervise} />
       <Section id="role-text" title="Role text" who="owner"
         intro="What each role is told when its seat starts: this project's own rules and who its seats ask first, then the texts every project shares. Seats already running read a change the next time they read their role.">
         <div className="space-y-6">

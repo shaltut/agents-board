@@ -7952,6 +7952,9 @@ begin
   if d is null then
     raise exception 'no supervisor rule %; the rules: %', rule, (select string_agg(k, ', ' order by k) from jsonb_object_keys(cb._supervisor_rule_defs()) k);
   end if;
+  -- the web sends a value as text (server/rpc.ts passes a bare boolean as bool, which no jsonb parameter takes): a
+  -- jsonb string holding true, false or a number is read as that value
+  if jsonb_typeof(value) = 'string' and value #>> '{}' ~ '^(true|false|-?[0-9]+(\.[0-9]+)?)$' then value := (value #>> '{}')::jsonb; end if;
   if value is not null and value <> 'null'::jsonb then
     if jsonb_typeof(d -> 'default') = 'boolean' then
       if jsonb_typeof(value) <> 'boolean' then raise exception '% is on or off (true or false)', rule; end if;
