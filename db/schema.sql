@@ -6720,7 +6720,7 @@ begin
   a := cb.set_actor(actor);
   select s.value into w from cb.settings s where s.key = k for update;
   if not found then raise exception '% is not watched: cb github lists the repos', coalesce(repo, ''); end if;
-  if a is distinct from w->>'watcher' then
+  if a is null or w->>'watcher' is null or a <> w->>'watcher' then
     perform cb._github_guard('only the watch''s watcher session or Ahmed links a PR to a card: tell the watcher (cb github names it)');
   end if;
   if pr is null or pr < 1 then raise exception 'give the PR number: cb github link % <pr> <card>', repo; end if;

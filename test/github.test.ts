@@ -1041,6 +1041,10 @@ test('cb github link: the watch\'s watcher (or Ahmed) links a PR to a card in it
   const { sql, watch } = await board();
   await sql`select cb.iam('shaltoot', 'p7', 'watch@pc', 'iris'), cb.iam('shaltoot', 'p9', 'other@pc', 'iris')`;
   await sql`select cb.ensure_project('elsewhere')`;
+  // a watch with no watcher: only Ahmed links, whoever asks (an unnamed actor too)
+  const pre = Number((await sql`select cb.task_add(project => 'iris', title => 'Pre', actor => 'W1@pc') as id`)[0].id);
+  for (const who of ['watch@pc', null])
+    await assert.rejects(asSession(sql, (tx) => tx`select cb.github_link(${R}, 59, ${pre}, ${who})`), /only the watch's watcher session or Ahmed links/, String(who));
   await watchSet(sql, { watcher: 'watch@pc' });
   const work = Number((await sql`select cb.task_add(project => 'iris', title => 'Work', status => 'in_progress', actor => 'W1@pc') as id`)[0].id);
   const away = Number((await sql`select cb.task_add(project => 'elsewhere', title => 'Away', actor => 'W1@pc') as id`)[0].id);

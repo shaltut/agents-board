@@ -47,6 +47,7 @@ export function GitHub({ project }: { project: string }) {
       {data.watches.length === 0 ? <p className="text-sm text-muted-foreground">No repo is watched for this project.</p> : (
         <ul className="grid gap-3 lg:grid-cols-2">
           {data.watches.map((w) => <WatchRow key={w.repo} w={w} project={project} pname={pname} busy={busy}
+            canResume={liveOnly(projects).some((p) => p.slug === project)}
             onRemove={() => act('github_watch_remove', { repo: w.repo }, `Stopped watching ${w.repo}`, 'The watch was not removed. Try again.')}
             onSet={(args, ok) => act('github_watch_add', { repo: w.repo, ...args }, ok, 'The watch was not changed. Try again.')} />)}
         </ul>
@@ -61,8 +62,8 @@ export function GitHub({ project }: { project: string }) {
   )
 }
 
-function WatchRow({ w, project, pname, busy, onRemove, onSet }: {
-  w: Watch; project: string; pname: (s: string | null) => string; busy: boolean; onRemove: () => void
+function WatchRow({ w, project, pname, busy, canResume, onRemove, onSet }: {
+  w: Watch; project: string; pname: (s: string | null) => string; busy: boolean; canResume: boolean; onRemove: () => void
   onSet: (args: Record<string, unknown>, ok: string) => Promise<boolean>
 }) {
   const [sure, setSure] = useState(false)
@@ -95,12 +96,13 @@ function WatchRow({ w, project, pname, busy, onRemove, onSet }: {
         {w.since && <> · watching since {new Date(w.since).toLocaleDateString([], { day: 'numeric', month: 'short' })}</>}
       </div>
       <div className="text-[13px]">
-        {w.paused ? <span className="text-destructive">Paused: {w.paused}. Add it again from a live project's GitHub settings to resume; it catches up from {w.since ? new Date(w.since).toLocaleDateString([], { day: 'numeric', month: 'short' }) : 'where it stopped'}, or resume here from now.</span>
+        {w.paused ? <span className="text-destructive">Paused: {w.paused}. Add it again from a live project's GitHub settings to resume; it catches up from {w.since ? new Date(w.since).toLocaleDateString([], { day: 'numeric', month: 'short' }) : 'where it stopped'}{canResume ? ', or resume here from now' : ''}.</span>
           : w.last_error ? <span className="text-destructive">The last check had a problem; the board keeps trying.</span>
           : w.last_ok ? <span className="text-muted-foreground">Last checked {ago(w.last_ok)}.</span>
             : <span className="text-muted-foreground">Not checked yet.</span>}
       </div>
-      {w.paused && (
+      {/* only from a live project: on a paused one's page it would reset the checkpoint and stay paused */}
+      {w.paused && canResume && (
         <div><Button variant="outline" size="xs" disabled={busy}
           onClick={() => onSet({ project, from_now: true }, `${w.repo} resumes here from now`)}>Resume here from now, skipping the backlog</Button></div>
       )}
