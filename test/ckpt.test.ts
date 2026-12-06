@@ -222,3 +222,28 @@ test('cb ckpt through the CLI: take, list, diff and an unknown word, with no boa
   assert.match(bad.stderr, /unknown ckpt command "bogus": list, diff, take, restore/);
   assert.match(cb('diff', 'x').stderr, /a checkpoint number from cb ckpt list/);
 });
+
+test('review: an untracked secret never reaches the object store, not even as a loose blob', () => {
+  const root = repo();
+  put(root, '.env', 'TOKEN=not-a-real-one-6866\n');
+  put(root, 'deep/server.pem', 'pem-6866\n');
+  take(root, SEAT);
+  for (const f of ['.env', 'deep/server.pem']) {
+    const hash = git(root, 'hash-object', f); // no -w: computes only
+    const r = spawnSync('git', ['cat-file', '-e', hash], { cwd: root, env: ENV, windowsHide: true });
+    assert.notEqual(r.status, 0, `${f} is in the object store`);
+  }
+});
+
+test('review: restore refuses to overwrite a file the current snapshot cannot see (now ignored), before any change', async () => {
+  const root = repo();
+  put(root, 'notes.txt', 'v1\n');
+  const t = take(root, SEAT);
+  writeFileSync(join(root, '.git', 'info', 'exclude'), 'notes.txt\n');
+  put(root, 'notes.txt', 'my new notes\n');
+  put(root, 'a.txt', 'edited\n');
+  await assert.rejects(restore(root, SEAT, t.n!, { ...owner, yes: true }), /notes\.txt.*not in a checkpoint/s);
+  assert.equal(read(root, 'notes.txt'), 'my new notes\n');
+  assert.equal(read(root, 'a.txt'), 'edited\n', 'nothing changed');
+  assert.equal(git(root, 'for-each-ref', 'refs/cb/ckpt/abc123def456/pre-*'), '', 'no pre-restore ref either');
+});

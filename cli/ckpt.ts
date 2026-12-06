@@ -5,7 +5,8 @@
 // No LFS, sparse or submodule handling. Plain git plumbing: no hook runs, and HEAD, the branch, the real index and the
 // working files are never touched by taking one.
 import { spawnSync } from 'node:child_process';
-import { closeSync, mkdtempSync, openSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, lstatSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isSameOrInside, type SessionRow } from './worktree.ts';
@@ -13,7 +14,7 @@ import { isSameOrInside, type SessionRow } from './worktree.ts';
 /** Numbered checkpoints kept per seat; pre-restore ones are kept PRE_KEEP_MS. */
 export const KEEP = 30;
 const PRE_KEEP_MS = 7 * 24 * 3600_000;
-const LOCK_STALE_MS = 2 * 60_000;
+const LOCK_STALE_MS = 10 * 60_000;
 const NS = 'refs/cb/ckpt';
 const READ_ONLY = ['reviewer', 'qa', 'investigator'];
 // Never in a checkpoint even when a repo forgets to ignore them: the guard's secret-file family (#4347).
@@ -27,6 +28,7 @@ function git(cwd: string, args: string[], env: Env = {}, input?: string): string
   if (r.status !== 0) throw new Error(`git ${args[0]} failed in ${cwd}: ${(r.stderr || r.error?.message || '').trim()}`);
   return r.stdout;
 }
+const lstatOrNull = (p: string) => { try { return lstatSync(p); } catch { return null; } };
 const tryGit = (cwd: string, args: string[]) => { try { return git(cwd, args).trim(); } catch { return null; } };
 
 const seatOk = (seat: string) => { if (!/^[0-9a-f]{12}$/.test(seat)) throw new Error(`bad seat key "${seat}": 12 hex characters (cli/bridge.ts seatKey)`); return seat; };
@@ -45,7 +47,8 @@ function snapshotTree(root: string): string {
   try {
     const head = tryGit(root, ['rev-parse', '--verify', '-q', 'HEAD^{commit}']);
     git(root, head ? ['read-tree', head] : ['read-tree', '--empty'], env);
-    git(root, ['add', '-A', '--', '.'], env);
+    // excluded from the add itself: git add writes a blob for every file it reads, even one dropped from the index after
+    git(root, ['add', '-A', '--', '.', ...SECRETS.map((s) => `:(exclude,glob)**/${s}`)], env);
     git(root, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...SECRETS.map((s) => `:(glob)**/${s}`)], env);
     // a nested checkout (git add records it as a gitlink) is not ours to keep; submodules HEAD has stay as HEAD has them
     const kept = new Set(head ? git(root, ['ls-tree', '-r', '-z', head]).split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.split('\t')[1]) : []);
@@ -83,9 +86,11 @@ function commit(root: string, tree: string, msg: string): string {
 function withLock<T>(root: string, fn: () => T): T {
   const lock = join(git(root, ['rev-parse', '--absolute-git-dir']).trim(), 'cb-ckpt.lock');
   try { if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) unlinkSync(lock); } catch {}
-  let fd: number;
-  try { fd = openSync(lock, 'wx'); } catch { throw new Error(`another checkpoint of ${root} is running (${lock}): try again in a moment`); }
-  try { return fn(); } finally { closeSync(fd); try { unlinkSync(lock); } catch {} }
+  const mine = randomUUID();
+  try { const fd = openSync(lock, 'wx'); writeFileSync(fd, mine); closeSync(fd); }
+  catch { throw new Error(`another checkpoint of ${root} is running (${lock}): try again in a moment`); }
+  // a lock taken over as stale belongs to its new holder: only remove our own
+  try { return fn(); } finally { try { if (readFileSync(lock, 'utf8') === mine) unlinkSync(lock); } catch {} }
 }
 
 function prune(root: string, seat: string, keep: number) {
@@ -184,6 +189,11 @@ export async function restore(cwd: string, seat: string, n: number, o: RestoreOp
     const now = snapshotTree(root);
     const changes = git(root, ['diff-tree', '-r', '--name-status', '--no-renames', now, target.tree]).trim();
     if (!o.yes) return { applied: false, pre: '', out: changes ? `restoring checkpoint ${n} would change:\n${changes}\nRun again with --yes to restore` : `the files already match checkpoint ${n}` };
+    // a path the checkpoint adds that is already on disk is a file the snapshot cannot see (ignored now): writing it
+    // would lose its content, which no checkpoint holds. Refused before anything changes.
+    const unseen = git(root, ['diff-tree', '-r', '-z', '--name-only', '--no-renames', '--diff-filter=A', now, target.tree])
+      .split('\0').filter((p) => p && lstatOrNull(join(root, p)));
+    if (unseen.length) throw new Error(`restoring checkpoint ${n} would write over ${unseen.slice(0, 5).join(', ')}${unseen.length > 5 ? ` and ${unseen.length - 5} more` : ''}, which exist now but are not in a checkpoint (ignored now): nothing was changed. Move them aside, or stop ignoring them so they are kept, then restore again`);
     const pre = `${NS}/${seat}/pre-${pad(n)}-${Date.now()}`;
     git(root, ['update-ref', pre, commit(root, now, `cb ckpt pre-restore of ${n}`), '']);
     let ok = false;
