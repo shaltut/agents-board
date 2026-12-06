@@ -598,7 +598,8 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
     await run([pgCtl, '-D', pgdata, 'stop', '-m', 'immediate', '-w'], { cwd: dir, env: genv, io, ms: DOCKER_MS, stop });
     if (stop.aborted) return null;
   }
-  for (const args of [['checkout', '--force', '--detach', full], ['clean', '-ffdx', '-e', 'node_modules']]) {
+  // #6862: .turbo is turbo's cache (root and per package); cleaned, every job of a turbo project rebuilt everything. A link there went with dropLinks
+  for (const args of [['checkout', '--force', '--detach', full], ['clean', '-ffdx', '-e', 'node_modules', '-e', '.turbo']]) {
     const r = await git(args);
     if (stop.aborted) return null;
     if (r.code !== 0) throw new Error(`git ${args[0]} exited ${r.code}`);

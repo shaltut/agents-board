@@ -56,12 +56,12 @@ const OPTIONS = {
   task: { type: 'string', short: 't' }, option: { type: 'string', short: 'o', multiple: true }, image: { type: 'string', short: 'i', multiple: true },
   multi: { type: 'boolean' }, blocking: { type: 'boolean' }, free: { type: 'boolean' }, to: { type: 'string' }, context: { type: 'string', short: 'c' },
   'reply-to': { type: 'string' }, restart: { type: 'boolean' }, takeover: { type: 'boolean' }, tag: { type: 'string' }, type: { type: 'string' }, force: { type: 'boolean' },
-  epic: { type: 'string' }, by: { type: 'string' }, after: { type: 'string' }, if: { type: 'string' },
+  epic: { type: 'string' }, parent: { type: 'string' }, by: { type: 'string' }, after: { type: 'string' }, if: { type: 'string' },
   area: { type: 'string' }, role: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, file: { type: 'string', short: 'f' },
   budget: { type: 'string' }, max: { type: 'string' },
   kind: { type: 'string', short: 'k' }, review: { type: 'string' }, machine: { type: 'string' }, all: { type: 'boolean' }, propose: { type: 'boolean' }, done: { type: 'boolean' }, approved: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, admin: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, drain: { type: 'boolean' },
   sha: { type: 'string' }, card: { type: 'string' }, wait: { type: 'boolean' }, tail: { type: 'string' }, once: { type: 'boolean' },
-  repo: { type: 'string' }, runner: { type: 'string' }, ref: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
+  repo: { type: 'string' }, runner: { type: 'string' }, ref: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notify: { type: 'string' }, watcher: { type: 'string' }, 'from-now': { type: 'boolean' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
   ended: { type: 'boolean' }, mine: { type: 'boolean' }, 'mine-stale': { type: 'boolean' }, fresh: { type: 'boolean' },
   unused: { type: 'boolean' },
   train: { type: 'string' }, // #6647: cb run --train <pr,pr,...>
@@ -318,11 +318,16 @@ const clip = (s: unknown, n = 100) => {
   return c.length > n ? `${c.slice(0, n - 1).join('').trimEnd()}…` : c.join('');
 };
 
+/** #6650: "review 27/35" (cb.wip), or "review 27" with no limit; over it, what that holds. */
+const wipLine = (w: any) => `review ${w.review}${w.limit === null || w.limit === undefined ? ''
+  : `/${w.limit}${w.over ? ': over the WIP limit, P2/P3 cards wait; P0/P1 still come' : ''}`}`;
+
 function printBrief(b: any) {
   const sec = (name: string, rows: any[], fmt: (r: any) => string) => {
     console.log(`${name} (${rows.length})`);
     for (const r of rows) console.log('  ' + fmt(r));
   };
+  if (b.wip) console.log(wipLine(b.wip)); // #6650: the review count against the WIP limit, first
   if (b.disabled) console.log(`PROJECT DISABLED: ${b.disabled}.`); // #4559: first, before its cards and questions
   sec('GOALS (their cards come right after P0)', b.goals ?? [], goalText);
   sec('IN PROGRESS', b.in_progress, withStage);
@@ -452,12 +457,16 @@ async function start(): Promise<{ out: string; json: unknown }> {
 /** After a task finishes: the tasks it held, and where each stands now (the DB released the free ones), as text and
  *  as --json (#4513) with the card's own status read back (cb.task_move normalises the word given). That read runs only
  *  under --json: a text move or done keeps its one query (a round trip each from a remote machine). */
-async function released(id: string) {
+async function released(id: string, closing: boolean) {
   const n = Number(id.replace(/^#/, ''));
   const status = o.json ? await call('task_status', { id: n }) : null;
   const rows: any[] = await call('released_by', { blocker: n });
+  // #6848 (Q4103): a parent closed with open subtasks closes; say which stay open
+  const open = closing ? (await call('task_children', { task: n }) as any[]).filter((k) => k.status !== 'done' && k.status !== 'cancelled') : [];
+  const closed = open.length > 0;
   return { text: rows.map((t: any) => t.status !== 'blocked' ? `\n#${t.id} unblocked: now ${t.status}`
-    : `\n#${t.id} still blocked${t.waits.length ? `: waits on #${t.waits.join(', #')}` : t.blocked_on ? `: on Q${t.blocked_on}` : ''}`).join(''),
+    : `\n#${t.id} still blocked${t.waits.length ? `: waits on #${t.waits.join(', #')}` : t.blocked_on ? `: on Q${t.blocked_on}` : ''}`).join('')
+    + (closed ? `\n#${n} closed with open subtasks #${open.map((k) => k.id).join(', #')}: they stay open under it` : ''),
     json: { id: n, status, released: rows.map((t: any) => ({ id: Number(t.id), status: t.status,
       blocked_on: t.blocked_on == null ? null : Number(t.blocked_on), waits_on: t.waits.map(Number) })) } };
 }
@@ -588,7 +597,7 @@ async function run(): Promise<unknown> {
       // (Ahmed only, the defaults, the checkpoint) are SQL, shared with the project settings page (#4523, #4332).
       const sub = args[0];
       if (sub === 'add' || sub === 'remove') {
-        need(2, 'github add <owner/repo> [--project <project>] [--to <session>] [--cards-in <project,...>]   or   cb github remove <owner/repo>');
+        need(2, 'github add <owner/repo> [--project <project>] [--to <session>] [--cards-in <project,...>] [--notify <session,...>] [--watcher <session>] [--from-now]   or   cb github remove <owner/repo>');
         const repo = args[1];
         if (sub === 'remove') {
           await call('github_watch_remove', { repo, actor });
@@ -597,29 +606,39 @@ async function run(): Promise<unknown> {
         // --cards-in (#4334): more projects whose cards a PR may name (fix/<card>-..., "(card <n>)"); "" clears them
         const cardsIn = o['cards-in'] === undefined ? null : String(o['cards-in']).split(',').map((x) => x.trim()).filter(Boolean);
         // the pane's project is the default only for a repo not watched yet (SQL decides): a bare re-add changes nothing
+        // #6855: --notify (sessions told of actionable events; "" clears), --watcher (gets the summary; "" clears), --from-now
+        const notify = o.notify === undefined ? null : String(o.notify).split(',').map((x) => x.trim()).filter(Boolean);
         const v: any = await call('github_watch_add', { repo, project: o.project ?? null, tell: o.to ?? null, cards_in: cardsIn,
-          default_project: sessionProject, actor });
-        return { out: `watching ${repo}: ${v.to} is told, PR cards go in ${v.project}${v.card_projects?.length
-          ? ` (a PR naming a card in ${[v.project, ...v.card_projects].join(', ')} logs on that card)` : ''}, events from ${v.since} on`, json: v };
+          default_project: sessionProject, actor, notify, watcher: o.watcher ?? null, from_now: !!o['from-now'] });
+        return { out: `watching ${repo}: ${v.watcher ? `${v.watcher} gets the summary (no card per PR)` : `${v.to} is told`}, PR cards go in ${v.project}${v.card_projects?.length
+          ? ` (a PR naming a card in ${[v.project, ...v.card_projects].join(', ')} logs on that card)` : ''}${v.notify?.length ? `, ${v.notify.join(', ')} told of actionable events` : ''}, events from ${v.since} on`, json: v };
+      }
+      if (sub === 'link') {
+        // #6855: the watch's watcher (or Ahmed) points a PR that names no card at one; none unlinks
+        need(4, 'github link <owner/repo> <pr> <card|none>   e.g. cb github link acme/widgets 812 4263');
+        const card = /^none$/i.test(args[3]) ? null : args[3].replace(/^#/, '');
+        const v: any = await call('github_link', { repo: args[1], pr: args[2].replace(/^#/, ''), card, actor });
+        return { out: card ? `${args[1]} PR #${args[2].replace(/^#/, '')} → card #${card}: its events log there from the next poll` : `${args[1]} PR #${args[2].replace(/^#/, '')} unlinked`, json: v.links ?? {} };
       }
       if (sub === 'mute' || sub === 'unmute') {
         // a login whose PRs, comments, reviews and commits the watch drops (Ahmed's own workers post as one): his call
         need(2, 'github mute <login>   or   cb github unmute <login>');
         const login = args[1].toLowerCase();
         const next = await call('github_mute', { login: args[1], mute: sub === 'mute', actor });
-        return { out: sub === 'mute' ? `muted ${login}: its PRs, comments, reviews and commits no longer reach the watch (failed CI runs still do)`
+        return { out: sub === 'mute' ? `muted ${login}: its PRs, comments, reviews and commits are only noted on the cards their PRs have, never told (failed CI runs still are)`
           : `unmuted ${login}`, json: next };
       }
-      if (sub) throw new Error(`unknown github command "${sub}": cb github lists, cb github add <owner/repo>, cb github remove <owner/repo>, cb github mute <login>`);
+      if (sub) throw new Error(`unknown github command "${sub}": cb github lists, cb github add <owner/repo>, cb github remove <owner/repo>, cb github link <owner/repo> <pr> <card>, cb github mute <login>`);
       const { watches, muted }: any = await call('github_watches', {});
       const out = watches.map((v: any) => {
         const cards = Object.entries(v.prs ?? {});
-        return [`${v.repo} → ${v.to} (${v.project}${v.card_projects?.length ? `; named cards also in ${v.card_projects.join(', ')}` : ''}) · last poll ${v.last_ok ? `${dur((Date.now() - Date.parse(v.last_ok)) / 60000)} ago` : 'never'} · since ${v.since}` +
+        return [`${v.repo} → ${v.watcher ? `watcher ${v.watcher}` : v.to}${v.notify?.length ? `; notify ${v.notify.join(', ')}` : ''} (${v.project}${v.card_projects?.length ? `; named cards also in ${v.card_projects.join(', ')}` : ''}) · last poll ${v.last_ok ? `${dur((Date.now() - Date.parse(v.last_ok)) / 60000)} ago` : 'never'} · since ${v.since}` +
           (v.last_error ? ` · last error: ${flat(v.last_error.message)} (since ${v.last_error.at})` : '') +
           (v.paused ? ` · paused: ${v.paused}: not polled until it is enabled or the watch points at a live project (Ahmed adds it again from a live project's GitHub settings on the dashboard)` : ''),
-          ...(cards.length ? [`  open PR cards: ${cards.map(([n, id]) => `PR #${n} → card #${id}`).join(', ')}`] : [])].join('\n');
+          ...(cards.length ? [`  open PR cards: ${cards.map(([n, id]) => `PR #${n} → card #${id}`).join(', ')}`] : []),
+          ...(Object.keys(v.links ?? {}).length ? [`  linked: ${Object.entries(v.links).map(([n, id]) => `PR #${n} → card #${id}`).join(', ')}`] : [])].join('\n');
       });
-      if (muted?.length) out.push(`muted (their events are dropped): ${muted.join(', ')}`);
+      if (muted?.length) out.push(`muted (noted on cards, never told): ${muted.join(', ')}`);
       return { out: out.join('\n') || 'no repos watched (Ahmed adds them: cb github add <owner/repo>)', json: watches };
     }
     case 'assign': {
@@ -752,6 +771,12 @@ async function run(): Promise<unknown> {
     case 'iam': {
       need(1, 'iam <name> [project] [--role <role>] [--area <area>] [--model <model>] [--effort <effort>] [--repo <repo>] [--agent <agent>] [--takeover]   e.g. cb iam W1@macbook iris --role builder');
       if (!pane) throw new Error('cb iam needs a herdr pane ($HERDR_PANE_ID); use --as <name> on each command instead');
+      // #6817: the command guard reads the pane's role from CB_ROLE, set when the seat started: a board role that differs would
+      // pass the board's role checks (cb verdict GO) while the guard still gives the pane its old rights. No --role binds CB_ROLE
+      // (#6777: a name with a recent row would otherwise take that row's role)
+      const paneRole = process.env.CB_ROLE?.trim().toLowerCase() || undefined;
+      if (o.role && paneRole && String(o.role).trim().toLowerCase() !== paneRole)
+        throw new Error(`CB_ROLE is ${paneRole} (this pane's command guard role), so cb iam cannot bind it as ${o.role}: the guard would still give it ${paneRole} rights. Restart the seat with that role (cb squad up), or bind it with --role ${paneRole}`);
       const here = await herePane(o.agent || process.env.CB_AGENT || 'claude'), at = here.pane;
       // #5858: never rename a seat that is using this pane by accident. Older code binds as before: a board rolled back
       // past cb.iam_check (42883), or this seat's relay on code from before it (its bridge refuses the unknown name)
@@ -768,7 +793,7 @@ async function run(): Promise<unknown> {
       const envAgent = process.env.CB_AGENT?.trim();
       const badEnv = !o.agent && envAgent && !isAgentKind(envAgent);
       const agentNote = badEnv ? `warning: ${refusalWords(envAgent, { source: 'CB_AGENT' })}; until then this seat's relay does not start\n` : '';
-      const p = await call('iam', iamArgs({ machine: machine(), pane: at, actor: args[0]!, project: args[1], role: o.role, area: o.area,
+      const p = await call('iam', iamArgs({ machine: machine(), pane: at, actor: args[0]!, project: args[1], role: o.role ?? paneRole, area: o.area,
         model: modelNote ? undefined : o.model, repo: o.repo, agent: o.agent }, badEnv ? undefined : process.env.CB_AGENT));
       // #4766: after the bind, on its own: a board rolled back past it has no cb.seat_effort (42883) and still binds
       if (o.effort !== undefined) {
@@ -788,16 +813,25 @@ async function run(): Promise<unknown> {
       need(2, 'add <project> "<title>" ["<body>"] [-s next] [-p P1]   e.g. cb add iris "Fix month parse" "row 8812 reads 1900" -s next');
       if (o.why && !o.stage) throw new Error('--why goes with --stage build: cb add <project> "<title>" --stage build --why "<why>"');
       const tb = titleBody('add', args.slice(1), o.body);
+      // #6848 (Q4102): with no --parent, the new card goes under the one card this seat holds in that project
+      if (o.parent !== undefined && !/^\s*(none|#?\d{1,15})\s*$/i.test(o.parent)) throw new Error(`--parent takes a card number or none, not "${o.parent}": cb add <project> "<title>" --parent 12`);
+      const auto: any = o.parent === undefined ? await call('auto_parent', { actor: actor ?? null, project: args[0] }) : null;
+      const parent = auto ? (auto.parent == null ? null : String(auto.parent)) : o.parent!;
+      const pid = parent && !/^\s*none\s*$/i.test(parent) ? Number(parent.trim().replace(/^#/, '')) : null;
       const id = await call('task_add', { project: args[0], title: tb.title, body: tb.body ?? '',
         status: o.status ?? null, priority: o.priority ?? 'P2', labels: o.labels ? o.labels.split(',') : [],
         links: links(), assignee: o.assignee ?? null, actor, ...(o.type ? { type: o.type } : {}), ...(o.epic ? { epic: o.epic } : {}),
-        ...(o.stage ? { stage: o.stage, why: o.why ?? null } : {}), ...(o.repo ? { repos: repoList(o.repo) } : {}) });
+        ...(o.stage ? { stage: o.stage, why: o.why ?? null } : {}), ...(o.repo ? { repos: repoList(o.repo) } : {}),
+        ...(pid ? { parent: String(pid) } : {}) });
       // --json (#4513): what was stored (a project alias resolved, the default status). #4559: and whether its project gets
       // work (a disabled one parks the card in its Backlog), so the filer is told
       const [t] = await call('task_filed', { id: Number(id) });
       const parked = t.words ? `#${id} filed in ${t.project}'s Backlog: ${t.words}; nobody picks it up until Ahmed enables it` : null;
-      if (!o.json) return { out: parked ?? `#${id}` };
-      return { json: { id: Number(id), project: t.project, status: t.status, stage: t.stage, ...(parked ? { disabled: t.words } : {}) } };
+      const held: number[] = auto?.held ?? [];
+      const filed = pid ? `#${id} (subtask of #${pid}${auto ? '; --parent none files it alone' : ''})`
+        : held.length > 1 ? `#${id} filed alone: you hold #${held.join(', #')} in ${t.project}; cb edit ${id} --parent <id> files it under one` : `#${id}`;
+      if (!o.json) return { out: parked ?? filed };
+      return { json: { id: Number(id), project: t.project, status: t.status, stage: t.stage, parent: pid, ...(parked ? { disabled: t.words } : {}) } };
     }
     case 'bug': {
       need(2, 'bug <project> "<title>" -b "what happened, how to reproduce, expected vs actual" [--stage build --why "<why>"] [--repo <repo,repo>]');
@@ -864,12 +898,12 @@ async function run(): Promise<unknown> {
       need(2, 'move <id> <status> ["<note>"]');
       await guard(args[0]);
       await call('task_move', { id: args[0], status: args[1], note: args.slice(2).join(' ') || null, actor });
-      return released(args[0]).then((r) => ({ out: `#${args[0].replace('#', '')} → ${args[1]}${r.text}`, json: r.json }));
+      return released(args[0], /^(done|complete|completed|closed|finished|cancel|cancel+ed|dropped)$/i.test(args[1].trim())).then((r) => ({ out: `#${args[0].replace('#', '')} → ${args[1]}${r.text}`, json: r.json }));
     case 'done':
       need(2, 'done <id> "<summary>" [--commit <sha>] [--pr <url>]   e.g. cb done 42 "Date parse fixed" --commit ab12cd3');
       await guard(args[0]);
       await call('task_done', { id: args[0], summary: args.slice(1).join(' '), links: links(), actor });
-      return released(args[0]).then((r) => ({ out: `#${args[0].replace('#', '')} done${r.text}`, json: r.json }));
+      return released(args[0], true).then((r) => ({ out: `#${args[0].replace('#', '')} done${r.text}`, json: r.json }));
     case 'block':
     case 'unblock': {
       need(1, `${cmd} <task> --by <task>   e.g. cb ${cmd} 13 --by 12`);
@@ -892,10 +926,10 @@ async function run(): Promise<unknown> {
         || 'no epics yet: Ahmed creates them on the Epics page (key 8)', json: rows };
     }
     case 'edit': {
-      need(1, 'edit <id> --title/--body/--priority/--assignee/--project/--type/--epic   e.g. cb edit 42 --priority P1');
+      need(1, 'edit <id> --title/--body/--priority/--assignee/--project/--type/--epic/--parent   e.g. cb edit 42 --priority P1');
       await guard(args[0]);
       const fields: Record<string, unknown> = {};
-      for (const k of ['title', 'body', 'priority', 'assignee', 'project', 'type', 'epic'] as const) if (o[k] !== undefined) fields[k] = o[k];
+      for (const k of ['title', 'body', 'priority', 'assignee', 'project', 'type', 'epic', 'parent'] as const) if (o[k] !== undefined) fields[k] = o[k];
       if (o.labels) fields.labels = o.labels.split(',');
       if (o.repo !== undefined) fields.repos = repoList(o.repo);
       const l = links(); if (Object.keys(l).length) fields.links = l;
@@ -956,6 +990,9 @@ ${body}`, json: pg };
         if (why?.wait) return { out: why.wait, json: null };
         // #4744: a reviewer in a project without stages: the lead hands out its reviews, so say that, not "nothing"
         if (why?.review) return { out: why.review, json: null };
+        // #6650: Next has work, but the WIP limit holds it: say so, with the count, the limit and the cards
+        if (why?.wip) return { out: `nothing to claim: review ${why.wip.review}/${why.wip.limit} is over the WIP limit, so P2/P3 cards wait (#${why.wip.held.join(', #')}); P0/P1 still come. Help clear review${why.skipped ? ` (also skipped ${why.skipped})` : ''}`,
+          json: { claimed: null, wip: why.wip, ...(why.skipped ? { skipped: why.skipped } : {}) } };
         // #4593: name the cards kept for another agent, so a seat sees why the queue looks empty to it
         return { out: why?.skipped ? `nothing to claim (skipped ${why.skipped})` : 'nothing to claim', json: why?.skipped ? { claimed: null, skipped: why.skipped } : null }; // review 100 F3: --json says it too
       }
@@ -963,7 +1000,21 @@ ${body}`, json: pg };
       const staged = t.stage ? (await call('resume', { actor }) as any).cards.find((c: any) => c.id === t.id) : null; // stage null here = pipeline off: cb done
       // a part claim (#3703) leaves the card in Next: show the part taken and its status instead
       const shown = staged?.part ? { ...t, status: `part ${staged.part.repo}: ${staged.status}` } : t;
-      return { out: `${line(shown)}${t.body ? '\n\n' + t.body : ''}${staged ? '\n\n' + cardBlock(staged, false) : ''}`, json: staged ? { ...t, ...staged } : t };
+      const w: any = await call('wip', { project }).catch(() => null); // #6650: the review count under the card line
+      return { out: `${line(shown)}${w ? '\n' + wipLine(w) : ''}${t.body ? '\n\n' + t.body : ''}${staged ? '\n\n' + cardBlock(staged, false) : ''}`, json: staged ? { ...t, ...staged } : t };
+    }
+    case 'wip': { // #6650: a project's review count against its WIP limit; the lead (or Ahmed) sets the limit
+      const usage = 'usage: cb wip [<project>] [<n>|off]   e.g. cb wip iris 35 (off: no limit)';
+      const project = args[0] ?? sessionProject;
+      if (!project) throw new Error(`no project: say which (cb wip iris) or bind this session once (cb iam <name> <project>). ${usage}`);
+      if (args.length > 2) throw new Error(usage);
+      if (args[1] !== undefined) {
+        const v = args[1].trim().toLowerCase();
+        if (v !== 'off' && !/^\d{1,6}$/.test(v)) throw new Error(usage);
+        await call('project_wip_set', { project, wip_limit: v === 'off' ? null : Number(v), actor });
+      }
+      const w: any = await call('wip', { project });
+      return { out: `${w.project}: ${wipLine(w)}${w.limit === null ? `, no WIP limit (the lead sets one: cb wip ${w.project} <n>)` : ''}`, json: w };
     }
     case 'resume': {
       const r: any = await call('resume', { actor });
@@ -1119,11 +1170,17 @@ ${body}`, json: pg };
       const notes_total = await call('task_notes_total', { id: n });
       const hidden = notes_total > notes.length ? `, ${notes.length} of ${notes_total} shown: cb show ${n} --all for every note` : '';
       const goals: any[] = await call('task_goals', { task: n });
-      return { out: [withStage(t), parts && `parts: ${parts}`, ...goals.map((g: any) => `in goal G${g.id} ${flat(g.title)}${g.status === 'paused' ? ' [paused]' : ': comes right after P0'}`),
+      // #6848: the card it is a subtask of, and its own subtasks
+      const [up] = row.parent_id == null ? [] : await call('task_row', { id: Number(row.parent_id) });
+      const kids: any[] = await call('task_children', { task: n });
+      const fin = kids.filter((k) => k.status === 'done' || k.status === 'cancelled').length;
+      return { out: [withStage(t), up && `subtask of #${up.id} [${up.status}] ${flat(up.title)}`,
+        kids.length && [`subtasks: ${fin} of ${kids.length} finished`, ...kids.map((k) => `  #${k.id} [${k.status}] ${flat(k.title)}${k.assignee ? ` · ${k.assignee}` : ''}`)].join('\n'),
+        parts && `parts: ${parts}`, ...goals.map((g: any) => `in goal G${g.id} ${flat(g.title)}${g.status === 'paused' ? ' [paused]' : ': comes right after P0'}`),
         t.body && `\n${flat(t.body)}`, pass_report && `\n${formatPassReport(pass_report, { heading: 'PASS REPORT' })}`,
         notes.length && `\nNOTES (newest first${hidden})`,
         ...notes.map((e: any) => `  ${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')} ${e.actor}: ${flat(e.summary)}`)]
-        .filter(Boolean).join('\n'), json: { ...t, pass_report: pass_report ?? null, notes, notes_total } };
+        .filter(Boolean).join('\n'), json: { ...t, pass_report: pass_report ?? null, notes, notes_total, subtasks: kids } };
     }
     case 'search': { // #4339: is it filed already? Run before a cb bug or cb add.
       need(1, 'search [project] "<words>" [--notes] [--all]   e.g. cb search claude-board "relay drops"');
