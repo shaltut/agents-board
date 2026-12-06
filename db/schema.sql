@@ -7210,24 +7210,33 @@ begin
   perform cb._need_runner(p, r, recipe, params, pin, pr, fresh => fresh and pr is not null, train => train is not null); -- named: both are booleans after pr
   perform pg_advisory_xact_lock(hashtext('cb-job-queue'));
   if not fresh then
-    -- two reads, so each uses its index (jobs_open_idx, jobs_finished_idx) on a long job history
-    select * into j from cb.jobs x
-     where x.state in ('queued', 'running') and (x.state = 'queued' or (pr is null and t is null))
-       and x.project = p and x.repo = r and x.recipe = recipe and x.sha = sha and x.params = params
-       and x.pr is not distinct from pr and x.train is not distinct from t
-     order by x.id desc limit 1;
-    if not found and pr is null and t is null then
+    -- a second round only when the job read in the first ended before the follower write (below)
+    for round in 1..2 loop
+      -- two reads, so each uses its index (jobs_open_idx, jobs_finished_idx) on a long job history. A pin (cb run --runner) asks
+      -- for that machine (its own runner.json and OS): only a job queued with the same pin, or running on or passed by that
+      -- runner, serves it; an unpinned caller takes any. A --fresh PR job (stored fresh) is never followed by a plain one
       select * into j from cb.jobs x
-       where x.finished_at > now() - interval '3 hours' and x.state = 'passed'
-         and x.project = p and x.repo = r and x.recipe = recipe and x.sha = sha and x.params = params and x.pr is null and x.train is null
-       order by x.finished_at desc, x.id desc limit 1;
-    end if;
-    if found then
+       where x.state in ('queued', 'running') and (x.state = 'queued' or (pr is null and t is null))
+         and x.project = p and x.repo = r and x.recipe = recipe and x.sha = sha and x.params = params
+         and x.pr is not distinct from pr and x.train is not distinct from t and not x.fresh
+         and (pin is null or (x.state = 'queued' and x.pin = pin) or (x.state = 'running' and x.runner = pin))
+       order by x.id desc limit 1;
+      if not found and pr is null and t is null then
+        select * into j from cb.jobs x
+         where x.finished_at > now() - interval '3 hours' and x.state = 'passed'
+           and x.project = p and x.repo = r and x.recipe = recipe and x.sha = sha and x.params = params and x.pr is null and x.train is null
+           and (pin is null or x.runner = pin)
+         order by x.finished_at desc, x.id desc limit 1;
+      end if;
+      exit when not found;
       if j.state in ('queued', 'running') and j.requester <> a and not (a = any(j.followers)) then -- an ended one tells no one again
-        update cb.jobs x set followers = x.followers || a where x.id = j.id returning * into j;
+        -- job_finish takes no queue lock: the job may have ended since the read. Then nobody follows it: read again (a pass
+        -- may still serve), else a new job below
+        update cb.jobs x set followers = x.followers || a where x.id = j.id and x.state in ('queued', 'running') returning * into j;
+        continue when not found;
       end if;
       return cb._job_reply(j) || jsonb_build_object('same', true, 'state', j.state);
-    end if;
+    end loop;
   end if;
   insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh, train) values (p, r, recipe, params, sha, a, task_id, pin, pr, fresh and pr is not null, t)
   returning * into j;

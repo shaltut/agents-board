@@ -814,9 +814,13 @@ runner offers the recipe, or for a session whose role the project's squad does n
 `--test-concurrency=1`).
 
 The board never queues the same check twice (#6802): `cb.job_add` returns the job already waiting or running with the same
-project, repo, recipe, sha, parameters and train (any requester, any pin), or one that passed at that sha in the last 3 hours,
-and adds the caller to its `followers` (told its end). A `--pr` or `--train` job is reused only while it waits; failed and
-cancelled jobs never are; `--fresh` always queues a new run.
+project, repo, recipe, sha, parameters and train (any requester), or one that passed at that sha in the last 3 hours,
+and adds the caller to its `followers` (told its end). A pin (`--runner`) asks for that machine, with its own
+`runner.json` and OS: a pinned caller is served only by a job waiting with the same pin, or running on or passed by
+that runner; an unpinned caller takes any. A `--pr` or `--train` job is reused only while it waits, and a plain PR
+caller never follows a `--fresh` one; failed and cancelled jobs never are; `--fresh` always queues a new run. A job
+that ends between the read and the follower write (`job_finish` takes no queue lock) is never followed: a pass still
+serves, else a new job is queued.
 
 Set up, once, on the PC:
 

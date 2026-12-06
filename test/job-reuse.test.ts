@@ -6,6 +6,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { postgres, freshDb, TEST_URL } from './helpers.ts';
 import { runCb } from './cb-run.ts';
+import { COMMANDS } from '../cli/help.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -59,13 +60,80 @@ test('a running job is reused; another file list (or the same files in another o
   assert.equal(await count(), 4);
 });
 
-test('a pin to another runner is still the same check', async () => {
-  const { add } = await setup();
+// #6802 review: each runner has its own runner.json and OS, and --runner asks for that machine: a pinned caller is served only
+// by a job queued with the same pin, or one running on or passed by that runner. An unpinned caller takes any of them
+test('a pin to another runner is not the same check: a pass on pc does not serve a pin to pc2', async () => {
+  const { add, claim, finish } = await setup();
+  const a = await add('B1@mac');
+  await claim('pc'); await finish(a.id, 'passed', 'pc');
+  const b = await add('R1@mac', { pin: 'pc2' });
+  assert.notEqual(b.id, a.id, 'nothing ran on pc2');
+  assert.equal(b.same, undefined);
+  const c = await add('Q1@mac', { pin: 'pc' });
+  assert.deepEqual([c.id, c.same, c.state], [a.id, true, 'passed'], 'it passed on pc');
+});
+
+test('a pinned caller follows a queued job with the same pin, or one running on that runner; an unpinned caller follows any', async () => {
+  const { add, claim, count } = await setup();
   const a = await add('B1@mac', { pin: 'pc' });
-  assert.equal((await add('R1@mac', { pin: 'pc2' })).id, a.id);
-  assert.equal((await add('R1@mac')).id, a.id);
-  const b = await add('B1@mac', { files: ['z.test.ts'] });
-  assert.equal((await add('R1@mac', { files: ['z.test.ts'], pin: 'pc' })).id, b.id);
+  assert.notEqual((await add('R1@mac', { pin: 'pc2' })).id, a.id, 'queued for another runner');
+  assert.equal((await add('Q1@mac', { pin: 'pc' })).id, a.id, 'queued for the same runner');
+  assert.equal((await add('Q1@mac')).same, true, 'unpinned: any queued one');
+  const z = await add('B1@mac', { files: ['z.test.ts'] });
+  assert.notEqual((await add('R1@mac', { files: ['z.test.ts'], pin: 'pc' })).id, z.id, 'an unpinned queued job may go to any runner');
+  const n = await count();
+  const u = await add('B1@mac', { files: ['u.test.ts'], pin: 'pc' }); // a running one: by the runner that took it
+  await (async () => { for (let i = 0; i < 6; i++) { const j = await claim('pc'); if (!j || j.id === u.id) return; } })();
+  assert.equal((await add('R1@mac', { files: ['u.test.ts'], pin: 'pc' })).id, u.id, 'running on pc');
+  const v = await add('R1@mac', { files: ['u.test.ts'], pin: 'pc2' });
+  assert.notEqual(v.id, u.id, 'running on pc, not pc2');
+  const w = await add('Q1@mac', { files: ['u.test.ts'] });
+  assert.ok(w.same && [u.id, v.id].includes(w.id), 'unpinned: any of them (the newest)');
+  assert.ok(await count() > n);
+});
+
+test('a PR caller without --fresh never follows a --fresh PR job', async () => {
+  const { add } = await setup();
+  const a = await add('B1@mac', { sha: null, pr: 21, fresh: true });
+  const b = await add('R1@mac', { sha: null, pr: 21 });
+  assert.notEqual(b.id, a.id);
+  assert.equal(b.same, undefined);
+  assert.equal((await add('Q1@mac', { sha: null, pr: 21 })).id, b.id, 'the plain one is reused');
+});
+
+// job_finish takes no queue lock: a job can end between job_add's read and its follower write. Here the end is held open in a
+// transaction that locks the row, so the follower write waits on it and sees it ended
+async function endWhileAdding(state: 'passed' | 'failed') {
+  const { sql, add, claim } = await setup();
+  const a = await add('B1@mac', { files: [`end-${state}.test.ts`] });
+  await claim('pc');
+  let adding: Promise<any> | undefined;
+  await sql.begin(async (tx: any) => {
+    await tx`update cb.jobs set state = ${state}, finished_at = now(), exit_code = ${state === 'passed' ? 0 : 1} where id = ${a.id}`;
+    adding = add('R1@mac', { files: [`end-${state}.test.ts`] });
+    for (let i = 0; i < 100; i++) {
+      const [w] = await sql`select count(*)::int as n from pg_stat_activity where application_name = 'claude-session' and wait_event_type = 'Lock'`;
+      if (w.n > 0) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error('job_add never waited on the ending job');
+  });
+  const r = await adding!;
+  const [row] = await sql`select followers from cb.jobs where id = ${a.id}`;
+  return { a, r, followers: row.followers };
+}
+
+test('a job that passes while it is being followed: the pass is reused, nobody is left following an ended job', async () => {
+  const { a, r, followers } = await endWhileAdding('passed');
+  assert.deepEqual([r.id, r.same, r.state], [a.id, true, 'passed']);
+  assert.deepEqual(followers, []);
+});
+
+test('a job that fails while it is being followed: a new job is queued, nobody is left following the failed one', async () => {
+  const { a, r, followers } = await endWhileAdding('failed');
+  assert.notEqual(r.id, a.id);
+  assert.equal(r.same, undefined);
+  assert.deepEqual(followers, []);
 });
 
 test('a pass at the same sha within 3 hours is reused; an older one, a failed or a cancelled one is not', async () => {
@@ -171,4 +239,10 @@ test('cb run says it follows the same check, and --wait follows it to its end', 
   assert.match(plain.out, new RegExp(`job #${a.id} test at abcdef1: passed`), 'a reused pass prints its result: no message will come');
   const fresh = runCb(['run', 'test', '--sha', 'abcdef1234', '--files', 'cli.test.ts', '--fresh'], env('p4'));
   assert.match(fresh.out, /^job #\d+ queued/, '--fresh on a commit is taken now and queues a new run');
+});
+
+test('help: every cb run usage line takes --fresh, the train one too (it forces a new run there as well)', () => {
+  const lines = COMMANDS.run!.use.split('\n');
+  assert.ok(lines.some((l) => l.includes('--train')), 'a train line');
+  for (const l of lines) assert.match(l, /\[--fresh\]/, l);
 });
