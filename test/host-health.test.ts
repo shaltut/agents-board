@@ -95,6 +95,8 @@ test('thresholds come from settings over defaults; only the dashboard changes th
   const { sql, relay } = await setup();
   await assert.rejects(relay`select cb.host_health_set(${sql.json({ cpu_warn_pct: 99 })})`, /only Ahmed/);
   await assert.rejects(sql`select cb.host_health_set(${sql.json({ cpu_warn_pct: 'high' })})`, /number/);
+  await sql`select cb.user_add('cai', 'Cai', 'ahmed')`;
+  await assert.rejects(sql`select cb.host_health_set(${sql.json({ cpu_warn_pct: 99 })}, 'cai')`, /only Ahmed/, 'another admin on the dashboard');
   await assert.rejects(sql`select cb.host_health_set(${sql.json({ nonsense: 1 })})`, /unknown/);
   await sql`select cb.host_health_set(${sql.json({ cpu_warn_pct: 99 })})`;
   for (let i = 0; i < 3; i++) await report(sql, relay, { ...OK, cpu_busy_pct: 97 });

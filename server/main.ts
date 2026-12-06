@@ -250,7 +250,7 @@ async function signInRule(admin: Who, fn: string, args: Record<string, unknown>)
 // call them. The pipeline switch and the reminders keep their guard (any admin, as on Board and Backlog).
 // #4559: a project's state (enabled, disabled, archived) is Ahmed's alone too
 const OWNER_ONLY = new Set(['squad_set', 'role_text_set', 'role_text_import', 'project_role_set', 'github_watch_add', 'github_watch_remove', 'github_mute',
-  'project_state', 'project_auto_backup', 'project_wip_set', 'project_close_on_merge']);
+  'project_state', 'project_auto_backup', 'project_wip_set', 'project_close_on_merge', 'host_health_set']);
 // The Runners page (#4527) is for every admin to read (Q2978); managing the queue is Ahmed's and each project's lead's
 // (Q2982), and a lead is a session (cb job ...), never a signed-in admin. The SQL checks the same (cb._is_owner: exactly
 // ahmed on the dashboard; cb._is_lead); this refuses another admin before the database is asked.
@@ -339,6 +339,7 @@ app.post('/api/telegram/connect', async (c) => {
 });
 app.post('/api/telegram/disconnect', async (c) => pageOnly(c) ?? (await telegramDisconnect(), c.json({ ok: true })));
 app.get('/api/sessions', async (c) => c.json(await q.sessions(opt(c.req.query('project')))));
+app.get('/api/hosts', async (c) => c.json(await q.hosts())); // #6867
 // The Runners page (#4527): every admin and the PC's own screen (guests never get here: default-deny above).
 app.get('/api/runners', async (c) => c.json(await q.runners(opt(c.req.query('project')))));
 app.get('/api/huddles', async (c) => c.json(await q.huddles(opt(c.req.query('project')))));

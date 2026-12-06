@@ -9612,10 +9612,12 @@ begin
 end $$;
 
 -- Ahmed changes thresholds from the dashboard: only the known keys, numbers at or above 0; the rest stay as they are.
-create function cb.host_health_set(settings jsonb) returns jsonb language plpgsql as $$
-declare k text; v jsonb; known jsonb;
+create function cb.host_health_set(settings jsonb, actor text default null) returns jsonb language plpgsql as $$
+declare k text; v jsonb; known jsonb; a text;
 begin
   perform cb.dashboard_only('Sessions');
+  a := cb.set_actor(coalesce(actor, 'ahmed'));
+  if not cb._is_owner(a) then raise exception 'only Ahmed sets the host health thresholds'; end if;
   known := '{"mem_warn_pct": 0, "mem_crit_pct": 0, "disk_warn_pct": 0, "disk_warn_gb": 0, "disk_crit_pct": 0, "disk_crit_gb": 0, "cpu_warn_pct": 0, "readings": 0}';
   if jsonb_typeof(settings) is distinct from 'object' then raise exception 'host health settings are an object, e.g. {"cpu_warn_pct": 95}'; end if;
   for k, v in select * from jsonb_each(settings) loop
