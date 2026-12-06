@@ -751,6 +751,11 @@ async function run(): Promise<unknown> {
     case 'iam': {
       need(1, 'iam <name> [project] [--role <role>] [--area <area>] [--model <model>] [--effort <effort>] [--repo <repo>] [--agent <agent>] [--takeover]   e.g. cb iam W1@macbook iris --role builder');
       if (!pane) throw new Error('cb iam needs a herdr pane ($HERDR_PANE_ID); use --as <name> on each command instead');
+      // #6817: the command guard reads the pane's role from CB_ROLE, set when the seat started: a board role that differs would
+      // pass the board's role checks (cb verdict GO) while the guard still gives the pane its old rights
+      const paneRole = process.env.CB_ROLE?.trim().toLowerCase();
+      if (o.role && paneRole && String(o.role).trim().toLowerCase() !== paneRole)
+        throw new Error(`CB_ROLE is ${paneRole} (this pane's command guard role), so cb iam cannot bind it as ${o.role}: the guard would still give it ${paneRole} rights. Restart the seat with that role (cb squad up), or bind it with --role ${paneRole}`);
       const here = await herePane(o.agent || process.env.CB_AGENT || 'claude'), at = here.pane;
       // #5858: never rename a seat that is using this pane by accident. Older code binds as before: a board rolled back
       // past cb.iam_check (42883), or this seat's relay on code from before it (its bridge refuses the unknown name)
