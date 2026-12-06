@@ -7867,6 +7867,75 @@ drop function if exists cb._may_switch cascade;
 drop function if exists cb.project_auto_backup cascade;
 drop function if exists cb.seat_switch cascade;
 drop function if exists cb.seat_backup_clear cascade;
+drop function if exists cb._supervisor_rule_defs cascade;
+drop function if exists cb.supervisor_rules_of cascade;
+drop function if exists cb.supervisor_rule_set cascade;
+
+-- #6857: the supervisor's rules, per project, as Ahmed sets them. A rule with no row runs its default (today's value)
+create table if not exists cb.supervisor_rules (
+  project text not null references cb.projects(slug) on delete cascade,
+  rule text not null,
+  value jsonb not null,
+  updated_by text not null,
+  updated_at timestamptz not null default now(),
+  primary key (project, rule)
+);
+
+-- #6857: every rule Ahmed may set: its default (today's constant in cli/supervise-plan.ts) and, for minutes, its bounds.
+-- A rule's meaning lives in the supervisor; a supervisor older than a rule ignores it and keeps its constant
+create function cb._supervisor_rule_defs() returns jsonb language sql immutable as $$
+  select jsonb_build_object(
+    'start', jsonb_build_object('default', true),             -- start seats for waiting work
+    'close', jsonb_build_object('default', true),             -- close idle seats (and seats a newer squad dropped); a
+                                                              -- disabled project winds down on his disable, not by this
+    'restore', jsonb_build_object('default', true),           -- start a down seat that still holds cards again
+    'restart', jsonb_build_object('default', true),           -- restart an idle seat on a changed agent, model or effort
+    'close_after_min', jsonb_build_object('default', 20, 'min', 5, 'max', 240),
+    'restore_every_min', jsonb_build_object('default', 30, 'min', 10, 'max', 240),
+    'restart_after_min', jsonb_build_object('default', 5, 'min', 1, 'max', 120),
+    'wind_down_after_min', jsonb_build_object('default', 10, 'min', 1, 'max', 240))
+$$;
+
+-- #6857: a project's rules: each with its value, default, whether Ahmed set it, by whom and when
+create function cb.supervisor_rules_of(project text) returns jsonb language sql stable as $$
+  select jsonb_object_agg(d.key, d.value || jsonb_build_object('value', coalesce(r.value, d.value -> 'default'), 'set', r.value is not null,
+           'by', r.updated_by, 'at', r.updated_at))
+    from jsonb_each(cb._supervisor_rule_defs()) d
+    left join cb.supervisor_rules r on r.project = cb.read_project($1) and r.rule = d.key
+   where cb.read_project($1) is not null
+$$;
+
+-- #6857: Ahmed sets one rule for a project from its settings page; a null value puts it back to its default
+create function cb.supervisor_rule_set(project text, rule text, value jsonb, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text; p text := cb.read_project(project); d jsonb := cb._supervisor_rule_defs() -> rule; old jsonb;
+begin
+  perform cb.dashboard_only('Project settings');
+  a := cb.set_actor(coalesce(actor, 'ahmed'));
+  if not cb._is_owner(a) then raise exception 'only Ahmed changes the supervisor''s rules'; end if;
+  if p is null then raise exception 'name the project'; end if;
+  if d is null then
+    raise exception 'no supervisor rule %; the rules: %', rule, (select string_agg(k, ', ' order by k) from jsonb_object_keys(cb._supervisor_rule_defs()) k);
+  end if;
+  if value is not null and value <> 'null'::jsonb then
+    if jsonb_typeof(d -> 'default') = 'boolean' then
+      if jsonb_typeof(value) <> 'boolean' then raise exception '% is on or off (true or false)', rule; end if;
+    elsif jsonb_typeof(value) <> 'number' then
+      raise exception '% is a number of minutes from % to %', rule, d ->> 'min', d ->> 'max';
+    elsif value::numeric <> trunc(value::numeric) or value::numeric not between (d ->> 'min')::numeric and (d ->> 'max')::numeric then
+      raise exception '% is a number of minutes from % to %', rule, d ->> 'min', d ->> 'max';
+    end if;
+    insert into cb.supervisor_rules (project, rule, value, updated_by) values (p, rule, value, a)
+    on conflict on constraint supervisor_rules_pkey do update set value = excluded.value, updated_by = excluded.updated_by, updated_at = now();
+    insert into cb.events (actor, project, kind, summary) values (a, p, 'note', format('supervisor rule %s = %s for %s', rule, value, p));
+  else
+    delete from cb.supervisor_rules r where r.project = p and r.rule = rule returning r.value into old;
+    if old is not null then
+      insert into cb.events (actor, project, kind, summary) values (a, p, 'note', format('supervisor rule %s back to %s for %s', rule, d -> 'default', p));
+    end if;
+  end if;
+  return cb.supervisor_rules_of(p) -> rule;
+end $$;
 
 -- #4787: whether a project's stopped seats are moved to their backups: Ahmed's switch on, in a squad the supervisor
 -- runs, with stages or without (#4877, Q3232)
@@ -7940,6 +8009,8 @@ begin
     'state', (select pr.state from cb.projects pr where pr.slug = p),
     'state_at', (select pr.state_at from cb.projects pr where pr.slug = p),
     'auto_backup', coalesce((select pr.auto_backup from cb.projects pr where pr.slug = p), false), -- #4787
+    -- #6857: the rules as values, Ahmed's or the defaults
+    'rules', (select jsonb_object_agg(k, v -> 'value') from jsonb_each(cb.supervisor_rules_of(p)) x(k, v)),
     'waiting', jsonb_build_object(
       'builder', (select jsonb_object_agg(r, (select count(*) from repo_work w where w.stage = 'build' and w.repo = r)) from unnest(rs) r),
       'reviewer', (select jsonb_object_agg(r, (select count(*) from repo_work w where w.stage = 'review' and w.repo = r)) from unnest(rs) r),
