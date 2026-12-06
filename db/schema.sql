@@ -466,6 +466,7 @@ drop function if exists cb._is_review cascade;
 drop function if exists cb._pr_no cascade;
 drop function if exists cb._has_reviewer cascade;
 drop function if exists cb._reviewed_ids cascade;
+drop function if exists cb._pr_key cascade;
 drop function if exists cb.lock_take cascade;
 drop function if exists cb.lock_release cascade;
 drop function if exists cb.lock_queue cascade;
@@ -3206,9 +3207,19 @@ $$;
 -- cb tick, board side (read-only): what needs someone now. The CLI adds GitHub's view and one command per line.
 -- GO rule: a reviewer task's verdict is its latest done/note summary that says GO; "NO-GO"/"NO GO" is not GO.
 -- The reviewed commit is links.commit (cb done --commit), the PR links.pr.
-create function cb.tick(project text default null, actor text default null) returns jsonb language plpgsql stable as $$
+-- "owner/repo#n" (lower case) of a card's GitHub PR link; null for a bare "#n" (no repo) or any other link.
+create function cb._pr_key(links jsonb) returns text language sql immutable as $$
+  select lower(m[1]) || '#' || m[2]
+    from regexp_match($1 ->> 'pr', '^(?:https?://)?(?:www\.)?github\.com/([^/]+/[^/]+)/pull/([0-9]+)(?=$|[/?#])', 'i') m
+$$;
+
+-- merged (#6872): a jsonb array of "owner/repo#n" (lower case) the caller knows are merged, which never changes. With it, prs and
+-- verdicts leave out what the CLI can do nothing with: a finished or cancelled card of such a PR, and its verdict rows. null (an
+-- old CLI, or one with nothing cached yet) leaves everything in.
+create function cb.tick(project text default null, actor text default null, merged jsonb default null) returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
 declare p text := cb.read_project(project); me text := coalesce(nullif(trim(actor), ''), 'unknown');
+        done_prs text[] := case when jsonb_typeof(merged) = 'array' then array(select lower(x) from jsonb_array_elements_text(merged) x) end;
         -- #4559: a project that gets no work: one line (disabled), plus the answers and my questions (answers already
         -- given still matter). With no project given, such projects' cards, seats and huddles are left out
         off boolean := p is not null and not cb._live(p);
@@ -3329,12 +3340,14 @@ begin
       left join lateral (select e.summary from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
                           order by e.id desc limit 1) v on true
      where (p is null or t.project = p) and not off and cb._live(t.project) and cb._pr_no(t.links) is not null
-       and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')), '[]'),
+       and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')
+       and (done_prs is null or t.status not in ('done', 'cancelled') or cb._pr_key(t.links) is null or cb._pr_key(t.links) <> all(done_prs))), '[]'),
     -- #6643: the project's verdict rows of the last week; the CLI counts one only at the head GitHub reports now
     'verdicts', coalesce((select jsonb_agg(jsonb_build_object('id', v.id, 'kind', v.kind, 'repo', v.repo, 'pr', v.pr, 'sha', v.sha,
         'actor', v.actor, 'task_id', v.task_id, 'at', v.at, 'withdrawn_at', v.withdrawn_at) order by v.id)
       -- withdrawn rows too: a PR whose rows are all withdrawn stays on the rows path (STUCK), never back on review-card notes
-      from cb.verdicts v where (p is null or v.project = p) and not off and v.at > now() - interval '7 days'), '[]'));
+      from cb.verdicts v where (p is null or v.project = p) and not off and v.at > now() - interval '7 days'
+       and (done_prs is null or v.repo || '#' || v.pr <> all(done_prs))), '[]'));
 end $$;
 
 -- ---------------------------------------------------------------- epics and blockers (#341)
