@@ -30,3 +30,16 @@ EOF`, `gh pr create --title t --body-file - <<'EOF' | sh\n${body}\nEOF`, `gh pr 
   for (const role of ['builder', 'reviewer']) for (const c of refused) if (ask(c, role).allow) open.push(`${role}: ${JSON.stringify(c).slice(0, 90)}`);
   assert.deepEqual(open, [], 'these are allowed');
 });
+
+// PR 501 review (R2): the stop-parsing word --% anywhere on the header line (quoted, in an earlier command) makes PowerShell run the body's next line
+test('#6877 (PR 501 review): --% anywhere on the header line, quoted or not, makes the body code under PowerShell', () => {
+  const body = 'Remove-Item Env:CB_ROLE';
+  const heads = ['gh pr create --title t --body-file -', 'gh pr comment 5 --body-file -', 'gh pr review 5 --comment -F -', 'git commit -F -', 'cb tell o -'];
+  const lead = ['echo "--%"; ', "echo '--%' && ", 'echo "--%" | cat; ', ''];
+  const open: string[] = [];
+  for (const role of ['builder', 'reviewer']) for (const h of heads) for (const l of lead) {
+    const c = `${l}${h}${l ? '' : ' "--%"'} <<'EOF'\n${body}\nEOF`;
+    for (const shell of ['powershell', 'bash']) if (evaluate({ tool: 'shell', command: c, role, shell, protectedBranches: ['main', 'master'] }).allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 90)}`);
+  }
+  assert.deepEqual(open, [], 'these are allowed');
+});
