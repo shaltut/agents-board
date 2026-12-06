@@ -1118,6 +1118,24 @@ test('a slot reset drops each package\'s node_modules/.cache, keeps the install'
   assert.doesNotMatch(dlog(900032), /^installed$/m, 'no reinstall');
 });
 
+// #6862: the slot's git clean -ffdx removed turbo's cache (.turbo/cache at the root, .turbo/ beside each package), so every job
+// of a turbo project rebuilt everything ("Cached: 0 cached"). The slot reset keeps every .turbo folder; other untracked files still go.
+test('a slot reset keeps turbo\'s .turbo cache folders and still removes other untracked files', async () => {
+  git('checkout', '-q', '-b', 'turbo-cache', 'main');
+  mkdirSync(join(WORK, 'pkg', 'a'), { recursive: true });
+  const C = commit('turbo', { 'package.json': '{"name":"root"}\n', 'pkg/a/package.json': '{"name":"a"}\n' });
+  git('push', '-q', 'origin', 'turbo-cache');
+  git('checkout', '-q', 'main');
+  assert.equal((await direct('turbo-cache', ORIGIN, 900040, C))?.state, 'passed');
+  const slot = join(TMP, 'direct', 'turbo-cache-1');
+  const plant = (rel: string) => { mkdirSync(join(slot, rel, '..'), { recursive: true }); writeFileSync(join(slot, rel), '1'); };
+  for (const f of ['.turbo/cache/abc.tar.zst', 'pkg/a/.turbo/turbo-build.log', 'stray.txt', 'pkg/a/dist/out.js']) plant(f);
+  assert.equal((await direct('turbo-cache', ORIGIN, 900041, C))?.state, 'passed');
+  assert.ok(existsSync(join(slot, '.turbo', 'cache', 'abc.tar.zst')), 'the root turbo cache stays');
+  assert.ok(existsSync(join(slot, 'pkg', 'a', '.turbo', 'turbo-build.log')), 'a package\'s .turbo stays');
+  assert.ok(!existsSync(join(slot, 'stray.txt')) && !existsSync(join(slot, 'pkg', 'a', 'dist')), 'other untracked files and build output are cleaned');
+});
+
 // #6438, #6652: --fresh failed a PR job whose GitHub merge ref was stale. A localmerge runner builds every PR job on the main it just
 // fetched, so nothing is stale: --fresh is taken and changes nothing, and no STALE BASE line is written
 const addPrFresh = async (pr: number) =>
