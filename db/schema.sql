@@ -1919,7 +1919,7 @@ declare p text := cb.read_project(project);  -- unknown project raises; null kee
         mo text := nullif(trim(model), '');
         rp text := nullif(trim(repo), '');
         ag text := nullif(trim(agent), '');  -- the CLI the session runs (#4002); null: claude, or what it said before
-        pp text; held record; eff text; rb boolean; kr text; ka text;
+        pp text; held record; eff text; rb boolean; kr text; ka text; bs bigint;
 begin
   -- #6247: an agent name is no model: stored as none (a refusal could leave a hand-started seat unbound at its next launch)
   if cb._agent_word(mo) then mo := null; end if;
@@ -1955,12 +1955,18 @@ begin
    where s.actor = trim(actor) and s.project = eff and not (s.machine = lower(trim(machine)) and s.pane = trim(pane))
      and s.last_seen > now() - interval '6 hours'
    order by s.last_seen desc limit 1;
+  -- #6744: the name's delivered cursor on its other rows seen in the last 6 hours (a takeover or move to this pane): what
+  -- reached it there is not pushed again here, what did not (sent after it) still is. Null for a name with no such row: a
+  -- row days old would hand it a day of lines it never saw, day-old "go" lines included (review of PR 473)
+  select max(s.broadcast_seen) into bs from cb.sessions s
+   where s.actor = trim(actor) and not (s.machine = lower(trim(machine)) and s.pane = trim(pane))
+     and s.last_seen > now() - interval '6 hours';
   if not cb._live(eff) and (held.project is distinct from eff or held.actor is distinct from trim(actor)) then
     raise exception '%: no new seat binds to it until Ahmed enables it', cb._state_words(eff);
   end if;
   -- a new session starts from now: it never gets broadcasts or messages sent before it existed
   insert into cb.sessions (machine, pane, actor, project, broadcast_seen, role, area, model, repo, agent)
-  values (lower(trim(machine)), trim(pane), trim(actor), p, coalesce((select max(e.id) from cb.events e), 0), coalesce(role, kr), coalesce(ar, ka), mo, rp, coalesce(ag, 'claude'))
+  values (lower(trim(machine)), trim(pane), trim(actor), p, coalesce(bs, (select max(e.id) from cb.events e), 0), coalesce(role, kr), coalesce(ar, ka), mo, rp, coalesce(ag, 'claude'))
   on conflict on constraint sessions_pkey do update
     set actor = excluded.actor, started_at = now(), last_seen = now(),
         -- #6729: the binding a reset cleared, restored (rb): its project, role and area, as the same name re-binding keeps them
@@ -1983,9 +1989,15 @@ begin
         repo = case when excluded.actor = cb.sessions.actor and coalesce(excluded.project, cb.sessions.project) is not distinct from cb.sessions.project
                     then coalesce(excluded.repo, cb.sessions.repo) else excluded.repo end,
         -- a pane taken over by another name starts from now, as a new row does (#4379); the first bind after the
-        -- relay's own row (still its pane@machine name) keeps that row's mark, set when the relay started
-        broadcast_seen = case when excluded.actor = cb.sessions.actor or cb.sessions.actor = cb._seat_name(lower(trim(machine)), trim(pane))
-                              then cb.sessions.broadcast_seen else excluded.broadcast_seen end,
+        -- relay's own row (still its pane@machine name) keeps that row's mark, set when the relay started. #6744: a name
+        -- with a row elsewhere brings its own cursor (excluded, bs): that relay mark never moves while unbound, so a takeover
+        -- there pushed the seat's whole day of messages again. Never below the relay row's own mark: a seat restarted in its
+        -- pane (#4379 reset it to the relay's, from now) must not take an older cursor from a row it left (review of PR 473)
+        broadcast_seen = case when excluded.actor = cb.sessions.actor then cb.sessions.broadcast_seen
+                              when cb.sessions.actor = cb._seat_name(lower(trim(machine)), trim(pane))
+                                then greatest(cb.sessions.broadcast_seen, coalesce(bs, 0))
+                              when bs is not null then bs
+                              else excluded.broadcast_seen end,
         -- #3221: a held window belongs to the mark above: it starts clean with it
         hold_from = case when excluded.actor = cb.sessions.actor or cb.sessions.actor = cb._seat_name(lower(trim(machine)), trim(pane))
                          then cb.sessions.hold_from end,
