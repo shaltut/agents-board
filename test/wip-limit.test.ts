@@ -135,3 +135,17 @@ test('the settings page reads the limit and the count', async () => {
   const r = (await sql`select cb.squad_page('demo') as r`)[0].r;
   assert.deepEqual([r.wip_limit, r.review_count], [9, 1]);
 });
+
+test('a staged pipeline card is never held, over the limit or not: its stages decide when it moves', async () => {
+  const sql = await db();
+  await reviews(sql, 3);
+  await setWip(seat(), 1);
+  const plain = await add(sql, 'p2 work', 'P2'), staged = await add(sql, 'p2 staged work', 'P2');
+  await sql`update cb.tasks set stage = 'build' where id = ${staged}`;
+  const held = async (id: number) => (await sql`select cb._wip_held(t) as h from cb.tasks t where t.id = ${id}`)[0].h;
+  assert.equal(await held(plain), true, 'the same card with no stage is held');
+  assert.equal(await held(staged), false);
+  // by hand, too: moving it to in_progress is not refused for the limit
+  const r = cb(['move', String(staged), 'in_progress'], 'orch@pc');
+  assert.doesNotMatch(r.err, /WIP limit/, r.err);
+});
