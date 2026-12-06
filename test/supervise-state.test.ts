@@ -423,3 +423,16 @@ test('#5008: refused log marks a seat stuck in supervise_state, sessions_overvie
   assert.equal((await b1Overview()).stuck, null);
   assert.doesNotMatch(cbSessions(), /stuck \(provider refusal\)/);
 });
+
+test('#6857: the architect waits as long as Ahmed sets (architect_after_min)', async () => {
+  const { sql, sup } = await setup();
+  const id = await card(sql, { stage: 'design', labels: ['claims'] });
+  await sql`update cb.tasks set stage_since = now() - interval '16 minutes' where id = ${id}`;
+  await sql`select cb.supervisor_rule_set('sv', 'architect_after_min', '60'::jsonb, 'ahmed')`;
+  let s = await state(sup);
+  assert.deepEqual([s.waiting.architect, s.waiting.owner.claims], [0, 1]);
+  await sql`select cb.supervisor_rule_set('sv', 'architect_after_min', '0'::jsonb, 'ahmed')`;
+  await sql`update cb.tasks set stage_since = now() - interval '1 second' where id = ${id}`;
+  s = await state(sup);
+  assert.deepEqual([s.waiting.architect, s.waiting.owner.claims], [1, 0]);
+});

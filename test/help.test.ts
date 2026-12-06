@@ -571,3 +571,11 @@ test('#660 batch 2: iam help tells a seat to refresh its recorded folder after c
   assert.match(page, /records the current working folder/);
   assert.match(page, /After changing worktrees, run cb iam <name> again from inside the new worktree/);
 });
+
+test('#6848: help documents subtasks: --parent on add and edit, the show lines, and the Subtasks rules', () => {
+  assert.match(help('add'), /--parent <id>\|none/);
+  assert.match(help('add'), /filed under the one card you hold/);
+  assert.match(help('edit'), /--parent <id>\|none/);
+  assert.match(help('show'), /its subtasks \(n of m finished/);
+  assert.match(help('work'), /Subtasks  Work that comes out of a card is its subtask/);
+});

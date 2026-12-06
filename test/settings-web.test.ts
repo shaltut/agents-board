@@ -134,7 +134,10 @@ test('Load the new texts lists the roles whose saved text differs from the relea
   assert.match(page, /rpc<\{ changed: string\[\] \}>\('role_text_import', \{ texts: seeds\.data \}\)/, 'one call: every text or none');
   assert.match(page, /get<Record<string, string>>\('\/api\/role-text-seeds'\)/);
   const settings = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
-  assert.match(settings, /<ProjectRoleText project=\{project\} name=\{name\} \/>\s*<RoleTexts \/>/, 'the project part sits in the Role text section, first');
+  assert.match(settings, /<ProjectRoleText project=\{project\} name=\{name\} \/>/, 'the project part sits in the Role text tab');
+  // #6853: the texts every project shares are board-wide, so they sit on the Projects list, not on one project's page
+  assert.doesNotMatch(settings, /<RoleTexts \/>/);
+  assert.match(readFileSync(join(root, 'web', 'src', 'components', 'projects', 'ProjectsList.tsx'), 'utf8'), /<RoleTexts \/>/);
 });
 
 test('Project settings is owner-only: registered as a screen, hidden from another admin, shown to the owner', () => {
