@@ -452,13 +452,13 @@ async function start(): Promise<{ out: string; json: unknown }> {
 /** After a task finishes: the tasks it held, and where each stands now (the DB released the free ones), as text and
  *  as --json (#4513) with the card's own status read back (cb.task_move normalises the word given). That read runs only
  *  under --json: a text move or done keeps its one query (a round trip each from a remote machine). */
-async function released(id: string) {
+async function released(id: string, closing: boolean) {
   const n = Number(id.replace(/^#/, ''));
   const status = o.json ? await call('task_status', { id: n }) : null;
   const rows: any[] = await call('released_by', { blocker: n });
   // #6848 (Q4103): a parent closed with open subtasks closes; say which stay open
-  const open = (await call('task_children', { task: n }) as any[]).filter((k) => k.status !== 'done' && k.status !== 'cancelled');
-  const closed = open.length && ['done', 'cancelled'].includes(status ?? await call('task_status', { id: n }));
+  const open = closing ? (await call('task_children', { task: n }) as any[]).filter((k) => k.status !== 'done' && k.status !== 'cancelled') : [];
+  const closed = open.length > 0;
   return { text: rows.map((t: any) => t.status !== 'blocked' ? `\n#${t.id} unblocked: now ${t.status}`
     : `\n#${t.id} still blocked${t.waits.length ? `: waits on #${t.waits.join(', #')}` : t.blocked_on ? `: on Q${t.blocked_on}` : ''}`).join('')
     + (closed ? `\n#${n} closed with open subtasks #${open.map((k) => k.id).join(', #')}: they stay open under it` : ''),
@@ -792,6 +792,7 @@ async function run(): Promise<unknown> {
       if (o.why && !o.stage) throw new Error('--why goes with --stage build: cb add <project> "<title>" --stage build --why "<why>"');
       const tb = titleBody('add', args.slice(1), o.body);
       // #6848 (Q4102): with no --parent, the new card goes under the one card this seat holds in that project
+      if (o.parent !== undefined && !/^\s*(none|#?\d{1,15})\s*$/i.test(o.parent)) throw new Error(`--parent takes a card number or none, not "${o.parent}": cb add <project> "<title>" --parent 12`);
       const auto: any = o.parent === undefined ? await call('auto_parent', { actor: actor ?? null, project: args[0] }) : null;
       const parent = auto ? (auto.parent == null ? null : String(auto.parent)) : o.parent!;
       const pid = parent && !/^\s*none\s*$/i.test(parent) ? Number(parent.trim().replace(/^#/, '')) : null;
@@ -875,12 +876,12 @@ async function run(): Promise<unknown> {
       need(2, 'move <id> <status> ["<note>"]');
       await guard(args[0]);
       await call('task_move', { id: args[0], status: args[1], note: args.slice(2).join(' ') || null, actor });
-      return released(args[0]).then((r) => ({ out: `#${args[0].replace('#', '')} → ${args[1]}${r.text}`, json: r.json }));
+      return released(args[0], /^(done|complete|completed|closed|finished|cancel|cancel+ed|dropped)$/i.test(args[1].trim())).then((r) => ({ out: `#${args[0].replace('#', '')} → ${args[1]}${r.text}`, json: r.json }));
     case 'done':
       need(2, 'done <id> "<summary>" [--commit <sha>] [--pr <url>]   e.g. cb done 42 "Date parse fixed" --commit ab12cd3');
       await guard(args[0]);
       await call('task_done', { id: args[0], summary: args.slice(1).join(' '), links: links(), actor });
-      return released(args[0]).then((r) => ({ out: `#${args[0].replace('#', '')} done${r.text}`, json: r.json }));
+      return released(args[0], true).then((r) => ({ out: `#${args[0].replace('#', '')} done${r.text}`, json: r.json }));
     case 'block':
     case 'unblock': {
       need(1, `${cmd} <task> --by <task>   e.g. cb ${cmd} 13 --by 12`);

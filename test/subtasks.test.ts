@@ -62,6 +62,17 @@ test('subtasks: one level, one project, an open parent, never itself', dbOnly('r
   await assert.rejects(sql`update cb.tasks set parent_id = case id when ${a} then ${b}::bigint else ${z}::bigint end where id in (${a}, ${b})`,
     /subtasks go one level deep/);
 
+  // valid at the end, invalid half-way: x under y becomes y under x in one statement (row order must not matter)
+  const x = await add(sql, 'x'), y = await add(sql, 'y');
+  await setParent(sql, x, String(y));
+  await sql`update cb.tasks set parent_id = case id when ${y} then ${x}::bigint else null end where id in (${x}, ${y})`;
+  assert.equal(Number((await task(sql, y)).parent_id), x);
+  assert.equal((await task(sql, x)).parent_id, null);
+
+  // a parent that does not exist is named, not a foreign-key error
+  await assert.rejects(add(sql, 'orphan', { parent: '999999' }), /task #999999 not found/);
+  await assert.rejects(setParent(sql, q, '999999'), /task #999999 not found/);
+
   // a project move takes neither a parent nor a child along
   await assert.rejects(sql`select cb.task_update(${String(c)}, ${sql.json({ project: 'other' })}, 'W1@test')`,
     new RegExp(`#${c} is a subtask of #${p}: take it out first \\(cb edit ${c} --parent none\\)`));
@@ -141,6 +152,9 @@ test('cli: cb add files under the held card, --parent none opts out, cb bug neve
   assert.equal(r.code, 0, r.err);
   r = cb(['show', '4', '--json']);
   assert.equal(JSON.parse(r.out).parent_id, null, 'cb bug never takes a parent');
+  r = cb(['add', 'demo', 'typo', '--parent', '1a']);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /--parent takes a card number or none/);
   r = cb(['add', 'demo', 'explicit', '--parent', '1', '-s', 'next']);
   assert.equal(r.out, '#5 (subtask of #1)');
   r = cb(['edit', '3', '--parent', '#1']);

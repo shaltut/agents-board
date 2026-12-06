@@ -997,6 +997,7 @@ declare a text := cb.set_actor(actor); p text := cb.ensure_project(project); new
   pid bigint := case when lower(trim(coalesce(parent, ''))) in ('', 'none') then null else cb.norm_id(parent) end;
 begin
   if coalesce(trim(title), '') = '' then raise exception 'title is required'; end if;
+  if pid is not null and not exists (select 1 from cb.tasks t where t.id = pid) then raise exception 'task #% not found', pid; end if;
   -- #4559 (Q3020): an archived project takes nothing new, from anyone. A disabled one takes the card but parks it in its
   -- Backlog with no holder and no stage jump, so a filer in another project (cb bug, cb triage) is never broken; Ahmed's
   -- dashboard files as he chooses. The CLI tells the filer (cb._state_words).
@@ -1113,6 +1114,9 @@ begin
   ep := case when fields ? 'epic' then cb.norm_epic(fields ->> 'epic') else cur.epic_id end;
   pa := case when not fields ? 'parent' then cur.parent_id
              when lower(trim(coalesce(fields ->> 'parent', ''))) in ('', 'none') then null else cb.norm_id(fields ->> 'parent') end;
+  if pa is distinct from cur.parent_id and pa is not null and not exists (select 1 from cb.tasks t where t.id = pa) then
+    raise exception 'task #% not found', pa;
+  end if;
   -- an epic and its blockers stay in one project: moving the task alone would split them
   if fields ? 'project' and cb.resolve(fields ->> 'project') <> cur.project then
     if ep is not null then
@@ -3532,7 +3536,8 @@ begin
     if r.newp is not null then
       -- one writer per project at a time, so two sessions cannot each make half of a two-level chain
       perform pg_advisory_xact_lock(hashtext('cb.parents:' || me.project));
-      select * into pt from cb.tasks t where t.id = r.newp;
+      -- for share: a concurrent close of the parent waits for this link, so its own check then sees the new child
+      select * into pt from cb.tasks t where t.id = r.newp for share;
       if r.newp = r.id then raise exception '#% cannot be its own subtask', r.id; end if;
       if pt.project <> me.project then
         raise exception '#% is in %, #% in %: a subtask stays in its parent''s project', pt.id, pt.project, me.id, me.project;
