@@ -461,6 +461,7 @@ drop function if exists cb.tick cascade;
 drop function if exists cb._is_review cascade;
 drop function if exists cb._pr_no cascade;
 drop function if exists cb._has_reviewer cascade;
+drop function if exists cb._reviewed_ids cascade;
 drop function if exists cb.lock_take cascade;
 drop function if exists cb.lock_release cascade;
 drop function if exists cb.lock_queue cascade;
@@ -3154,6 +3155,21 @@ create function cb._has_reviewer(t cb.tasks) returns boolean language sql stable
                              and (cb._pr_no(r.links) = cb._pr_no(t.links) or r.title ~ ('#' || cb._pr_no(t.links) || '([^0-9]|$)')))))
 $$;
 
+-- #6860: the cards of project p (every project when null) that cb._has_reviewer says have a reviewer, in one pass: that function
+-- scans the project's cards once per card, which cb.tick paid for every card with a PR (seconds on a big project). A review names
+-- a card by its "#<id>" or "#<pr>" in the title (a whole digit run, as the regex there ends it) or links the same PR. test/
+-- tick-payload.test.ts holds the two to the same answer.
+create function cb._reviewed_ids(p text) returns setof bigint language sql stable as $$
+  with rv as (select r.id, r.project, r.title, cb._pr_no(r.links) as pr from cb.tasks r
+               where (p is null or r.project = p) and r.status <> 'cancelled' and cb._is_review(r.labels, r.title)),
+       named as (select rv.id, rv.project, m[1] as n from rv, regexp_matches(rv.title, '#([0-9]+)', 'g') m)
+  select t.id from cb.tasks t join named on named.project = t.project and named.id <> t.id and named.n = t.id::text
+  union
+  select t.id from cb.tasks t join rv on rv.project = t.project and rv.id <> t.id and rv.pr = cb._pr_no(t.links)
+  union
+  select t.id from cb.tasks t join named on named.project = t.project and named.id <> t.id and named.n = cb._pr_no(t.links)
+$$;
+
 -- cb tick, board side (read-only): what needs someone now. The CLI adds GitHub's view and one command per line.
 -- GO rule: a reviewer task's verdict is its latest done/note summary that says GO; "NO-GO"/"NO GO" is not GO.
 -- The reviewed commit is links.commit (cb done --commit), the PR links.pr.
@@ -3256,17 +3272,27 @@ begin
     -- Ahmed's asks to me (#936) still without a reply 15 minutes after delivery
     'late_asks', coalesce((select jsonb_agg(jsonb_build_object('id', a.id, 'body', a.body, 'delivered_at', a.delivered_at, 'from_terminal', a.from_terminal) order by a.id)
       from cb.asks a cross join lateral cb._ask_info(a.id) i where a.to_actor = me and i.late), '[]'),
-    -- tasks with a PR, open or touched this week: the CLI asks GitHub about these
+    -- tasks with a PR, open or touched this week: the CLI asks GitHub about these. #6860: the verdict text goes only with the
+    -- card the CLI reads it from, the newest finished review of its PR link (it was 444 KB of a 542 KB reply), and "reviewed"
+    -- (which scans the project's cards once per row) only for a finished card that is no review: all the CLI reads
     'prs', coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'title', t.title, 'status', t.status, 'assignee', t.assignee, 'labels', t.labels,
         'pr', t.links ->> 'pr', 'commit', t.links ->> 'commit', 'done_at', t.done_at,
         -- #5127: a disposition belongs to this exact PR, never to the next PR linked to the card.
         'pr_closed', coalesce(t.links ->> 'pr_closed' = t.links ->> 'pr', false),
         'pr_part', coalesce(t.links ->> 'pr_part' = t.links ->> 'pr', false),
         'stage', case when cb._pipeline(t.project) then t.stage end, 'finish', case when cb._pipeline(t.project) and t.stage is not null then cb._finish_line(t) end,
-        'review', cb._is_review(t.labels, t.title), 'reviewed', cb._has_reviewer(t),
-        'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO', 'verdict', v.summary)
+        'review', cb._is_review(t.labels, t.title),
+        'reviewed', case when t.status = 'done' and not cb._is_review(t.labels, t.title) then rd.id is not null end,
+        'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO', 'verdict', case when nw.newest then v.summary end)
         order by t.id)
       from cb.tasks t
+      -- the newest finished review of each PR link, by done_at to the millisecond (a tie keeps every tied one)
+      left join (select x.id, rank() over (partition by x.project, x.links ->> 'pr' order by date_trunc('milliseconds', x.done_at) desc nulls last) = 1 as newest
+                   from cb.tasks x
+                  where (p is null or x.project = p) and not off and cb._live(x.project) and cb._pr_no(x.links) is not null
+                    and x.status = 'done' and cb._is_review(x.labels, x.title)
+                    and x.updated_at > now() - interval '7 days') nw on nw.id = t.id
+      left join (select i.id from cb._reviewed_ids(p) i(id)) rd on rd.id = t.id
       left join lateral (select e.summary from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
                           order by e.id desc limit 1) v on true
      where (p is null or t.project = p) and not off and cb._live(t.project) and cb._pr_no(t.links) is not null

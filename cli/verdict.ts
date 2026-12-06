@@ -28,7 +28,7 @@ async function target(prArg: string | undefined, o: { repo?: string; task?: stri
   return { repo, n, task, at: `${repo}#${n}` };
 }
 
-/** The PR as GitHub reports it now (ttl 0: asked again), or why GitHub could not be read. */
+/** The PR as GitHub reports it now (ttl 0: asked again, but a merged PR is answered from the cache: it never changes), or why GitHub could not be read. */
 function lookup(repo: string, n: string, ttl: number) {
   const gh = github([{ repo, n }], () => ttl);
   return { pr: gh.prs[`${repo}#${n}`], unread: gh.skipped[0] ?? null };
