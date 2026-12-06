@@ -85,7 +85,7 @@ export function locateSeat(list: unknown, s: { kind: string; name?: string; cwd?
   return here.length === 1 ? here[0].pane_id : null;
 }
 
-/** What a relay that cannot find its pane leaves on the board (cb.relay_exit keeps 120 characters). */
+/** What a relay that cannot find its pane leaves on the board (cb.relay_exit keeps 300 characters). */
 export const PANE_GONE_WHY = (kind: string, pane: string) =>
   `herdr pane ${pane} is gone (moved?) and no ${kind} agent matches: HERDR_PANE_ID=<new pane>, cb relay --restart`;
 

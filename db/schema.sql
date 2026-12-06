@@ -1968,7 +1968,9 @@ begin
   insert into cb.sessions (machine, pane, actor, project, broadcast_seen, role, area, model, repo, agent)
   values (lower(trim(machine)), trim(pane), trim(actor), p, coalesce(bs, (select max(e.id) from cb.events e), 0), coalesce(role, kr), coalesce(ar, ka), mo, rp, coalesce(ag, 'claude'))
   on conflict on constraint sessions_pkey do update
-    set actor = excluded.actor, started_at = now(), last_seen = now(),
+    set actor = excluded.actor, started_at = now(),
+        -- #6798: a bind is no relay: while the pane's relay exit stands (no check-in since), it stays not live
+        last_seen = case when cb.sessions.relay_exit_at >= cb.sessions.last_seen then cb.sessions.last_seen else now() end,
         -- #6729: the binding a reset cleared, restored (rb): its project, role and area, as the same name re-binding keeps them
         project = coalesce(excluded.project, cb.sessions.project, case when rb then cb.sessions.prev_project end),
         -- the same name re-binding keeps what it said before; a pane taken over by another actor starts clean
@@ -2255,15 +2257,23 @@ begin
    where s.machine = lower(trim(machine)) and s.pane = trim(pane) and s.running_model is distinct from mo;
 end $$;
 
--- #4942: why the seat's relay left, in its own words (an error's name and code, cli/relay-crash.ts), cut to one short
--- line. It counts only while no relay has checked in since (cb._unreachable). true: the pane has a row
+-- #4942: why the seat's relay left, in its own words (an error's name and code, cli/relay-crash.ts), cut to one line. It
+-- counts only while no relay has checked in since (cb._unreachable). #6798: also a relay refused at start ("refused: <why>",
+-- cli/relay.ts), and one that left with no words (why blank: kept as null). The seat stops reading as live at once: its
+-- check-in time goes back to the edge of the 90 s window (a write just before still reads as before it), and cb.iam
+-- leaves it there while this stands, so only a relay checking in (cb.inbox) makes it live again. A pane with no row yet
+-- (a refusal before any relay or bind) gets one, under the pane's own name, so the bind that follows keeps the mark.
+-- true: always (the row is there now)
 create function cb.relay_exit(machine text, pane text, why text) returns boolean language plpgsql as $$
 #variable_conflict use_variable
+declare m text := lower(trim(machine)); pn text := trim(pane);
+        w text := nullif(left(trim(regexp_replace(coalesce(why, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 300), '');
 begin
-  update cb.sessions s set relay_exit_at = now(),
-         relay_exit = nullif(left(trim(regexp_replace(why, '[[:space:][:cntrl:]]+', ' ', 'g')), 120), '')
-   where s.machine = lower(trim(machine)) and s.pane = trim(pane);
-  return found;
+  insert into cb.sessions (machine, pane, actor, broadcast_seen, last_seen, relay_exit, relay_exit_at)
+  values (m, pn, cb._seat_name(m, pn), coalesce((select max(e.id) from cb.events e), 0), now() - interval '90 seconds', w, now())
+  on conflict on constraint sessions_pkey do update
+    set relay_exit_at = now(), relay_exit = w, last_seen = least(cb.sessions.last_seen, now() - interval '90 seconds');
+  return true;
 end $$;
 
 -- #6667: the seat's relay cannot deliver what waits for it, in its own words (a system code, never the text), cut to one
@@ -2392,6 +2402,8 @@ begin
     select jsonb_build_object(
       'actor', a.actor, 'project', s.project, 'machine', s.machine, 'pane', s.pane, 'cwd', s.cwd, 'last_seen', s.last_seen,
       'live', coalesce(s.last_seen > now() - interval '90 seconds', false),
+      -- #6798: why the relay is not there, in its own words ("refused: ..." for a refusal), while no relay has checked in since
+      'relay_down', case when s.relay_exit_at >= s.last_seen and s.relay_exit_at > now() - interval '24 hours' then s.relay_exit end,
       'unreachable', cb._unreachable(a.actor),  -- #4860
       'stuck', case
         -- #6667: its relay is live but cannot deliver (a push too big for herdr): messages wait, unseen

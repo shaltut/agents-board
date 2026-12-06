@@ -22,6 +22,10 @@ export const noRelayWhy = (u: any) => [
   u.waiting ? `${u.waiting} message${u.waiting === 1 ? '' : 's'} waiting` : '',
   u.wrote_mins === null ? '' : `wrote to the board ${dur(u.wrote_mins)} ago`,
 ].filter(Boolean).join(', ') + (u.pane ? `; last bound to ${u.pane}@${u.machine} (relay last seen ${dur(u.relay_mins)} ago)` : '; never bound to a pane');
+/** #6798: a seat's relay state for cb sessions (web/src/lib/relay.ts says the same): live, refused or down with the relay's own
+ *  reason (cb.relay_exit, kept until a relay checks in), else no relay. */
+export const relayHead = (r: { live: boolean; relay_down?: string | null }) =>
+  r.live ? 'relay live' : !r.relay_down ? 'no relay' : /^refused: /.test(r.relay_down) ? `relay ${r.relay_down}` : `relay down: ${r.relay_down}`;
 export const NO_RELAY_FIX = 'if its agent was started by hand, first close the pane its agent runs in now (find it with herdr agent list; it is not the pane the board last had)';
 
 type Item = { section: string; who: string; text: string; cmd: string | null; detail?: string };

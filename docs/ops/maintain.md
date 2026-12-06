@@ -1129,6 +1129,13 @@ checks in or 24 h pass. A lost connection that nothing awaited is logged and sur
 the relay tries again after 2, 4, 8 and 16 s, then at its 30 s poll, and logs **reading the board again** once it works:
 a log that ends in `check failed` with no such line after it is a relay that never read the board again. A relay killed
 from outside (Windows `process.kill`, a closed process tree) can say nothing: only the rule above lists its seat.
+
+A relay that is refused at start (an unknown or unready agent kind, such as a seat name in `CB_AGENT`) or that leaves
+(its agent gone, a signal) marks its seat at once (#6798): `cb.relay_exit` sets the seat's check-in back to the edge of
+the 90 s window, so every live check reads it as down, and `cb iam` leaves it there; only a relay checking in
+(`cb.inbox`) makes it live again. `cb sessions` and the Sessions page then say **relay refused: <why>** or
+**relay down: <why>** instead of relay live. A refused start while a relay already serves the pane marks nothing.
+`cb iam` with a `CB_AGENT` that names no agent kind binds without it and prints a warning with the fix.
 Crash cleanup fences new reads, pushes and marks. An inbox call, push or mark already in flight keeps the seat lock
 fresh until it settles; only then is the seat freed and the exit reported, so a replacement cannot overlap that work.
 An inbox call counts as a write: a late session id could otherwise reset the replacement's binding.
@@ -1330,7 +1337,7 @@ takes priority over preventing repeats when the marks cannot settle.
      edit keeping `"version"`, `cb squad set <project> -f <file>`, or on the Project settings page).
   2. Have the busy seat log a handoff note on its held card (`cb log <id> "..."`) and reach a clean stopping point.
   3. Close its current pane (`herdr agent list`, then `herdr pane close <pane>`).
-  4. Wait until `cb sessions` no longer shows its relay live (up to ~90 s; `cb squad up` skips any seat still live on
+  4. Wait until `cb sessions` no longer shows its relay live (at once when its relay saw the agent go, else up to ~90 s; `cb squad up` skips any seat still live on
      the board or still running in `herdr`).
   5. Verify with `cb squad up <project> --dry-run`, then run `cb squad up <project>` so the seat starts on Pi and
      resumes its held card from the handoff (`cb resume`).
