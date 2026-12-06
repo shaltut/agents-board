@@ -38,6 +38,7 @@ import { cardBlock, formatPassReport, resumeText } from './resume-text.ts';
 import { help, unknownHelp, unknownCommand, COMMANDS, flagsOf, backWhy, reaskHint, flat, namesCommand } from './help.ts';
 import { doctorCmd } from './doctor.ts';
 import { worktreeCmd } from './worktree.ts';
+import { ckptCmd } from './ckpt.ts';
 import { startedAs } from './started-as.ts';
 import { needAddress, updateCheck } from './update.ts';
 import { askSchema, install, rollback } from './update-install.ts';
@@ -59,7 +60,7 @@ const OPTIONS = {
   epic: { type: 'string' }, by: { type: 'string' }, after: { type: 'string' }, if: { type: 'string' },
   area: { type: 'string' }, role: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, file: { type: 'string', short: 'f' },
   budget: { type: 'string' }, max: { type: 'string' },
-  kind: { type: 'string', short: 'k' }, review: { type: 'string' }, machine: { type: 'string' }, all: { type: 'boolean' }, propose: { type: 'boolean' }, done: { type: 'boolean' }, approved: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, admin: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, drain: { type: 'boolean' },
+  kind: { type: 'string', short: 'k' }, review: { type: 'string' }, machine: { type: 'string' }, all: { type: 'boolean' }, propose: { type: 'boolean' }, done: { type: 'boolean' }, approved: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, admin: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, drain: { type: 'boolean' }, yes: { type: 'boolean' },
   sha: { type: 'string' }, card: { type: 'string' }, wait: { type: 'boolean' }, tail: { type: 'string' }, once: { type: 'boolean' },
   repo: { type: 'string' }, runner: { type: 'string' }, ref: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
   ended: { type: 'boolean' }, mine: { type: 'boolean' }, 'mine-stale': { type: 'boolean' }, fresh: { type: 'boolean' },
@@ -539,7 +540,7 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
 }
 
 async function run(): Promise<unknown> {
-  if (!offline && cmd !== 'worktree') await resolveActor();
+  if (!offline && cmd !== 'worktree' && cmd !== 'ckpt') await resolveActor(); // ckpt: the seat is this pane
   // #5466: any text flag given as "-" reads stdin, the way to send several lines from PowerShell or cmd
   for (const k of ['body', 'why', 'title'] as const) o[k] = await fromStdin(o[k], k === 'body' ? 'body' : `--${k}`);
   if ('answered' in sql) sql.answered = 0; // who this pane is was only read: the command's own steps count (ranWords)
@@ -1035,6 +1036,10 @@ ${body}`, json: pg };
       callerPane: pane,
       readSessions: () => call('machine_sessions', { machine: machine() }) as Promise<any[]>,
     }); // #5007, #5017: remove a registered linked worktree after live-seat owner check
+    case 'ckpt': return ckptCmd(args, { // #6866: checkpoints of this pane's worktree
+      all: !!o.all, yes: !!o.yes, machine: machine(), pane, role: process.env.CB_ROLE,
+      readSessions: () => call('machine_sessions', { machine: machine() }) as Promise<any[]>,
+    });
     case 'keys': { // #3222 S3: the board's worker keys; no worker key may list them, so this needs the database
       if (args.length) throw new Error('cb keys takes no arguments (to install or check this machine\'s key, run: cb key install <kind> or cb key check). Run: cb help keys');
       const rows: any[] = await call('keys_list');

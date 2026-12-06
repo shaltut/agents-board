@@ -382,6 +382,31 @@ board's schema must already have `cb.session_usage` (the board applies it on sta
    and its numbers grow at each Stop.
 4. **Switch it off.** Remove that entry, or set `CB_USAGE_OFF=1` in the session's environment.
 
+## Checkpoints
+
+`hooks/ckpt-stop.mjs` (#6866) is a Claude Code **Stop** hook. At most once every 2 minutes per worktree it starts
+`node cli/ckpt.ts take`, which stores the seat's worktree as a hidden git ref, `refs/cb/ckpt/<seat>/<n>`. `cb ckpt`
+lists, diffs and restores them (`cb help ckpt`).
+
+- **What a checkpoint holds:** tracked and untracked files. It never holds ignored files, secret names (`.env`,
+  `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.pgpass`, `.netrc`, even when a repo forgets to ignore them) or
+  a nested checkout. Taking one never changes HEAD, the branch, the index or the files.
+- **Where it lives:** in the repo's own object store, on refs under `refs/cb/ckpt/` that a plain push never sends.
+  Commits use a fixed identity (`cb-ckpt`) and are never signed (Ahmed, Q4143). The last 30 per seat are kept.
+  Pre-restore ones are kept 7 days.
+- **Cost to a session:** none. git never runs in the hook. The take runs as a detached child with no pipe of Claude's
+  and its working folder in the OS temp folder, so it holds no worktree open. The hook prints nothing and always
+  exits 0.
+- **Restore:** `cb ckpt restore <n> --yes`. It takes a pre-restore checkpoint, verifies the result and rolls back on a
+  mismatch. It is refused for reviewer, qa and investigator seats (the guard and cb both refuse it), and when another
+  live seat's recorded folder overlaps the worktree.
+- **Where it runs:** only in herdr panes. `CB_CKPT_OFF=1` switches it off for one session.
+
+Switching it on changes `~/.claude`, which every Claude session on the machine reads: **only with Ahmed's yes**. It
+needs no schema change. Wire it the way the usage ledger is wired above: the same node, a second `Stop` entry beside it,
+`hooks/ckpt-stop.mjs` instead of `hooks/usage-stop.mjs`, timeout 5. To check it, after a session's next reply run
+`cb ckpt list` in that seat's worktree from its pane: checkpoint 1 is listed. To switch it off, remove that entry.
+
 ## Fault log and triage (#4535)
 
 Every `cb` run that fails, needed a connect retry, started this machine's own board, or took over 5 s

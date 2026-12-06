@@ -6422,6 +6422,18 @@ function squadTrustRun(command) {
   }, runnerArg);
 }
 
+// #6866: cb ckpt restore rewrites a worktree's files from a checkpoint; a seat that only reads (reviewer, qa,
+// investigator) never runs it. cb itself refuses it too; this is the fail-closed half. Same reading as squadTrustRun:
+// where a shell runs cb, both words anywhere (options may sit between them), any case, a PowerShell backtick dropped.
+function ckptRestoreRun(command, role) {
+  if (!READ_ONLY_ROLES.includes(role)) return null;
+  return scanCommands(String(command ?? '').replace(/`(?=\w)/g, ''), CB_NAMES, (w, i) => {
+    let ckpt = false, restore = false;
+    for (let j = i + 1; j < w.length; j++) { const x = w[j].toLowerCase(); ckpt ||= x === 'ckpt'; restore ||= x === 'restore'; }
+    return ckpt && restore ? `cb ckpt restore rewrites a worktree's files: ${readsOnly(role)}` : null;
+  }, runnerArg);
+}
+
 // #4964: the board's Pi extension is loaded only by the command line cb squad up starts a seat with, so a Pi a seat starts
 // itself has no guard (and pi auth prints keys): no role starts one. Read where a shell runs it (runnerArg) and only where
 // the word is the program, so the word in an argument, a path or a message is text. A heredoc counts only where its command
@@ -7052,6 +7064,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (gitSettings) return gitSettings;
   const trust = squadTrustRun(command);
   if (trust) return trust;
+  const ckpt = ckptRestoreRun(command, role); // #6866
+  if (ckpt) return ckpt;
   const pi = piRun(command);
   if (pi) return pi;
   const readOnly = READ_ONLY_ROLES.includes(role);

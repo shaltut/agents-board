@@ -4109,3 +4109,19 @@ test('#4923, #5061: long runs of search words, quotes and separators are read in
     withinBudget(`${name}, judged`, (again) => evaluate({ tool: 'shell', command: small + ' '.repeat(again), role: 'builder', shell: 'bash' }), budget);
   }
 });
+
+// #6866: cb ckpt restore rewrites a worktree's files; a seat that only reads never runs it. list, diff and take stay open.
+test('#6866: reviewer, qa and investigator never run cb ckpt restore; a builder may; text naming it is fine', () => {
+  const runs = ['cb ckpt restore 3 --yes', 'cd x && cb --as me ckpt restore 3', 'bash -c "cb ckpt restore 3 --yes"',
+    'cb ckpt --yes restore 3', 'cb --json ckpt restore 3', 'cb CKPT Restore 3', 'cb ckp`t restore 3', 'FOO=1 cb ckpt restore 3'];
+  for (const role of ['reviewer', 'qa', 'investigator']) {
+    for (const cmd of runs) {
+      const r = evaluate({ tool: 'shell', command: cmd, role });
+      assert.equal(r.allow, false, `${role}: ${cmd}`);
+      assert.match(r.reason, /cb ckpt restore/, `${role}: ${cmd}`);
+    }
+    for (const cmd of ['cb ckpt list', 'cb ckpt diff 3', 'cb ckpt take', 'cb log 1 "ran cb ckpt restore 3 for the builder"'])
+      assert.deepEqual(evaluate({ tool: 'shell', command: cmd, role }), { allow: true }, `${role}: ${cmd}`);
+  }
+  for (const role of ['builder', 'lead']) assert.deepEqual(evaluate({ tool: 'shell', command: 'cb ckpt restore 3 --yes', role }), { allow: true });
+});
