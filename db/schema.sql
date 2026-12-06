@@ -7671,7 +7671,7 @@ begin
       left join cb.runner_recipes rr on rr.runner = x.runner and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe
       where x.state = 'running' group by x.runner
     ), rs as (
-      select r.name, r.last_seen, r.started_at, r.mode, r.mode_by, r.mode_at, r.slots, r.db_lanes, r.slots_set, r.lanes_set, r.set_by, r.set_at, r.docker_down_at,
+      select r.name, r.last_seen, r.started_at, r.mode, r.mode_by, r.mode_at, r.slots, r.db_lanes, r.slots_set, r.lanes_set, r.stack_gap_set, r.set_by, r.set_at, r.docker_down_at,
         coalesce(r.setting_refused is not null and r.started_at >= r.set_at, false) as setting_refused,
         r.last_seen > now() - interval '3 minutes' as alive, coalesce(run.busy, 0) as busy, coalesce(run.busy_db, 0) as busy_db,
         least(r.slots, r.slots_set) as cap, least(r.db_lanes, r.lanes_set) as lanes
@@ -7818,9 +7818,11 @@ end $$;
 -- or down, beyond the old code cap of 10 (1-64). The runner reads it at start (cli/runner.ts): a lower number applies at
 -- the next claim (cb.job_claim), a higher one when the runner restarts and reports it. A lane is one digit in its test
 -- stack's ports (docs/ops/maintain.md), so 1-9 lanes, never more than the slots. A value left out (null) keeps what is
--- set; clear_slots / clear_lanes go back to the runner's runner.json.
+-- set; clear_slots / clear_lanes go back to the runner's runner.json. #6881: and the seconds between two of its DB test stack
+-- starts (stack_gap, 0-300; clear_stack_gap goes back to the runner's 30), which the runner reads at start only.
 create function cb.runner_limits_set(runner text, slots int default null, db_lanes int default null, actor text default null,
-                                     clear_slots boolean default false, clear_lanes boolean default false)
+                                     clear_slots boolean default false, clear_lanes boolean default false,
+                                     stack_gap int default null, clear_stack_gap boolean default false)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); r cb.runners;
@@ -7828,6 +7830,7 @@ begin
   if not cb._is_owner(a) then raise exception 'only Ahmed can change how many jobs a runner runs at once'; end if;
   if slots is not null and (slots < 1 or slots > 64) then raise exception 'slots must be 1 to 64'; end if;
   if db_lanes is not null and (db_lanes < 1 or db_lanes > 64) then raise exception 'database lanes must be 1 to 64'; end if;  -- #6424
+  if stack_gap is not null and (stack_gap < 0 or stack_gap > 300) then raise exception 'stack gap must be 0 to 300 seconds'; end if;
   select * into r from cb.runners x where x.name = runner for update;
   if not found then raise exception 'no runner %: see cb jobs', runner; end if;
   slots := case when clear_slots then null else coalesce(slots, r.slots_set) end;
@@ -7835,9 +7838,10 @@ begin
   if db_lanes is not null and db_lanes > coalesce(slots, r.slots, db_lanes) then
     raise exception 'database lanes (%) cannot be more than slots (%)', db_lanes, coalesce(slots, r.slots);
   end if;
-  update cb.runners x set slots_set = slots, lanes_set = db_lanes, set_by = a, set_at = now() where x.name = runner returning x.* into r;
+  stack_gap := case when clear_stack_gap then null else coalesce(stack_gap, r.stack_gap_set) end;
+  update cb.runners x set slots_set = slots, lanes_set = db_lanes, stack_gap_set = stack_gap, set_by = a, set_at = now() where x.name = runner returning x.* into r;
   perform pg_notify('cb_jobs', '0');
-  return jsonb_build_object('name', r.name, 'slots_set', r.slots_set, 'lanes_set', r.lanes_set);
+  return jsonb_build_object('name', r.name, 'slots_set', r.slots_set, 'lanes_set', r.lanes_set, 'stack_gap_set', r.stack_gap_set);
 end $$;
 
 -- The page's live refresh (#4527): its own channel, so a job's start or end neither wakes every open page (channel cb)
@@ -7849,7 +7853,7 @@ begin
 end $$;
 create or replace trigger jobs_queue_notify after insert or update or delete on cb.jobs
   for each statement execute function cb.queue_notify();
-create or replace trigger runners_queue_notify after insert or delete or update of mode, slots, db_lanes, slots_set, lanes_set, setting_refused, docker_down_at on cb.runners
+create or replace trigger runners_queue_notify after insert or delete or update of mode, slots, db_lanes, slots_set, lanes_set, stack_gap_set, setting_refused, docker_down_at on cb.runners
   for each statement execute function cb.queue_notify();
 create or replace trigger job_holds_queue_notify after insert or update or delete on cb.job_holds
   for each statement execute function cb.queue_notify();
