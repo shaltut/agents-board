@@ -114,7 +114,6 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (train && o.sha) throw new Error('a train runs PR heads merged onto main, not a commit: leave --sha out (cb run <recipe> --train 12,13)');
   if (o.sha && prText !== undefined) throw new Error('a PR job runs its head merged on the current main, not a commit: leave --sha out (cb run <recipe> --pr <number>)');
   if (!o.sha && prText === undefined && !train) throw new Error('give the commit: --sha <sha> (git rev-parse HEAD; push it first), or a pull request: --pr <number> (several file-disjoint ones together: --train <pr,pr,...>)');
-  if (o.fresh && prText === undefined) throw new Error('--fresh goes with --pr: a commit has no merge ref to be stale (cb run <recipe> --pr <number> --fresh)');
   const card = o.card?.replace(/^#/, ''); // #4724: cb prints ids as #42
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number');
   // the board refuses two PRs that change the same file: it is given each PR's files (not kept)
@@ -135,17 +134,20 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;
   }
+  // #6802: the board returned the same check already queued, running or passed (whoever asked): follow that job
+  const same = added.same === true ? `same check as job #${added.id} (${added.state}): following it` : null;
   // #4527: nothing starts it for now: say so, or cb run --wait sits silent for its 30 minutes. A paused runner queues
   // nothing at all (#4943)
-  const queued = `job #${added.id} queued (${added.ahead} ahead)${added.pin ? `, pinned to ${shownRunner(added.pin)}` : ''}${Array.isArray(added.train) ? `, train ${added.train.join(',')}` : ''}${added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
-  if (!o.wait) return { out: queued, json: added, code: 0 };
+  const queued = same ?? `job #${added.id} queued (${added.ahead} ahead)${added.pin ? `, pinned to ${shownRunner(added.pin)}` : ''}${Array.isArray(added.train) ? `, train ${added.train.join(',')}` : ''}${added.held ? `; ${o.project}'s jobs are held: it starts when its lead or Ahmed releases them (cb job release ${o.project})` : ''}`;
+  // a reused pass has its result now, and no message will come: show it as --wait would
+  if (!o.wait && added.state !== 'passed') return { out: queued, json: added, code: 0 };
   if (!o.json) console.log(queued);
   // cb.job_finish sends no notice, so poll: LISTEN alone would miss the end
   const until = Date.now() + MAX_WAIT_MS;
   for (;;) {
     const j = await call('job_get', { id: added.id }, sql);
     if (!j) throw new Error(`no job #${added.id}`);
-    if (!['queued', 'running'].includes(j.state)) return { out: endLine(j), json: markedJson(j), code: j.state === 'passed' ? 0 : 1 };
+    if (!['queued', 'running'].includes(j.state)) return { out: endLine(j), json: same ? { ...markedJson(j), same: true } : markedJson(j), code: j.state === 'passed' ? 0 : 1 };
     // #6388: a pinned job waits for that runner alone: say so when it cannot come, or this sits silent for the 30 minutes
     if (j.state === 'queued' && j.pin) {
       const why = pinProblem(j, (await call('jobs_list', { project: o.project }, sql)).runners);
