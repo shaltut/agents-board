@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Server } from 'lucide-react'
 import { ago } from '@/lib/format'
-import { capacity, modeWords, type Queue, type Runner } from '@/lib/runners'
+import { capacity, dockerWords, modeWords, type Queue, type Runner } from '@/lib/runners'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { fieldClass } from '@/components/settings/bits'
@@ -15,6 +15,7 @@ export function RunnerCard({ r, q, owner, now }: { r: Runner; q: Queue; owner: b
   const slots = capacity(r.busy, r.slots, r.slots_set, 'slot', r.setting_refused)
   const lanes = capacity(r.busy_db, r.db_lanes, r.lanes_set, 'lane', r.setting_refused)
   const dbWaiting = q.waiting.filter((w) => w.why?.reason === 'lane').length
+  const docker = dockerWords(r)
   const { act, busy } = useAct()
   return (
     <section aria-label={`Runner ${r.name}`} className="rounded-lg border bg-card p-4">
@@ -37,6 +38,7 @@ export function RunnerCard({ r, q, owner, now }: { r: Runner; q: Queue; owner: b
           <Meter used={r.busy_db} of={lanes.of} label={lanes.used} /><span className="tabular-nums">{lanes.used}</span>
           {dbWaiting > 0 && <span className="text-xs text-muted-foreground">({dbWaiting} database {dbWaiting === 1 ? 'job is' : 'jobs are'} waiting for a lane)</span>}
           {lanes.plan && <span className="text-xs text-lamp-ink">{lanes.plan}</span>}
+          {docker && <span className="basis-full text-xs text-lamp-ink">{docker}</span>}
         </dd>
       </dl>
       {owner && (
@@ -81,7 +83,7 @@ function Limits({ r }: { r: Runner }) {
       <label className="grid gap-0.5 text-xs text-muted-foreground">Slots
         <input className={cn(fieldClass, 'w-20 tabular-nums')} inputMode="numeric" value={slots} onChange={(e) => setSlots(e.target.value)} aria-label="Slots" />
       </label>
-      <label className="grid gap-0.5 text-xs text-muted-foreground">Database lanes (1-9)
+      <label className="grid gap-0.5 text-xs text-muted-foreground">Database lanes (1-64, at most the slots)
         <input className={cn(fieldClass, 'w-20 tabular-nums')} inputMode="numeric" value={lanes} onChange={(e) => setLanes(e.target.value)} aria-label="Database lanes" />
       </label>
       <Button size="sm" type="submit" disabled={busy || bad}>Save</Button>

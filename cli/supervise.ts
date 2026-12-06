@@ -14,7 +14,7 @@ import { chooseTransport, type Transport } from './transport.ts';
 import { loadConfig } from './recipes.ts';
 import { portHeld } from './runner-drain.ts';
 import { classifyAgentGet, find, herdrJson, herdrName, launchSpec, promptCommand, realRun, runsOn, seatSpec, startOne, wantList, START_MAX_MS, type Launch, type Runner } from './squad-up.ts';
-import { mayBeLeaving, nextBackup, onBackups, pastSeatNames, planTick, quotaChecks, quotaWatched, windDownQuiet, type Leaving, type Session, type State, type TickPlan } from './supervise-plan.ts';
+import { herdrLabel, mayBeLeaving, nextBackup, onBackups, pastSeatNames, planTick, quotaChecks, quotaWatched, seatMachine, windDownQuiet, type Leaving, type Session, type State, type TickPlan } from './supervise-plan.ts';
 import { getAdapter } from './agents/index.ts';
 import { DeadlineError, withDeadline } from './deadline.ts';
 import { fenced, keepAliveApart, stopOnSignals, supervisorBoard, supervisorLease } from './lease.ts';
@@ -86,18 +86,31 @@ export async function tick(d: Deps): Promise<string[]> {
 
   // herdr: one agent list per herdr label (null = this PC) used by any of those squads
   const keysOf = new Map<string | null, Set<string>>();
-  for (const s of states) for (const [k, m] of Object.entries(s.squad.machines)) (keysOf.get(m.herdr) ?? keysOf.set(m.herdr, new Set()).get(m.herdr)!).add(k);
+  const add = (label: string | null, k: string) => (keysOf.get(label) ?? keysOf.set(label, new Set()).get(label)!).add(k);
+  for (const s of states) for (const [k, m] of Object.entries(s.squad.machines)) add(m.herdr, k);
+  // #6689: and the herdr of each live seat a squad file does not place (started by hand on a machine it does not name),
+  // only for the quota check. Such a herdr that does not answer is said once until it answers again
+  const squadLabels = new Set(keysOf.keys());
+  for (const s of states) if (quotaWatched(s)) for (const x of s.sessions) {
+    if (!x.live || (x.bound && x.bound !== s.project) || Object.hasOwn(s.squad.machines, seatMachine(x))) continue;
+    const label = herdrLabel(s, x, machine());
+    if (label !== undefined) add(label, seatMachine(x));
+  }
   const herdrLive = new Set<string>(), herdrDown = new Set<string>(), mac = new Set<string>(), herdrStatus: Record<string, string> = {};
-  const herdrPane: Record<string, string> = {};
+  const herdrPane: Record<string, string> = {}, herdrAgents = new Map<string | null, any[]>();
   let macAgents = 0;
   for (const [label, keys] of keysOf) {
     let agents: any;
     try { agents = find(herdrJson(run, label, ['agent', 'list'], 30_000), 'agents'); } catch {}
+    const once = squadLabels.has(label) ? null : `herdr ${label ?? 'on this PC'}`;
     if (!Array.isArray(agents)) {
       for (const k of keys) herdrDown.add(k);
-      out.push(`herdr ${label ?? 'on this PC'} did not answer: nothing starts there this tick`);
+      if (!once) out.push(`herdr ${label ?? 'on this PC'} did not answer: nothing starts there this tick`);
+      else if (!memory.unreadTold.has(once)) { memory.unreadTold.add(once); out.push(`${once} did not answer: its seats cannot be checked for a quota stop`); }
       continue;
     }
+    if (once) memory.unreadTold.delete(once);
+    herdrAgents.set(label, agents);
     for (const a of agents) if (typeof a?.name === 'string') {
       herdrLive.add(a.name); herdrStatus[a.name] = String(a.agent_status);
       if (typeof a.pane_id === 'string') herdrPane[a.name] = a.pane_id;
@@ -126,7 +139,7 @@ export async function tick(d: Deps): Promise<string[]> {
       // before act: a start can take minutes. The switches it returns are carried out by act; tails carries the screens
       // read so safeToCloseOf passes them to adapter.readStatus (#5008: a refused seat is not safe to close)
       const tails = new Map<string, string>();
-      const switches = await quotaStops(d, state, { status: herdrStatus, pane: herdrPane, down: herdrDown }, sightedBefore, startsLeft, out, tails);
+      const switches = await quotaStops(d, state, { status: herdrStatus, pane: herdrPane, down: herdrDown, agents: herdrAgents }, sightedBefore, startsLeft, out, tails);
       if (!state.supervised && !state.winding_down) continue; // nothing below is for a squad the supervisor does not run
       const asRun = onBackups(state); // #4787: a seat on a backup is started, restored and restarted on it
       const safeToClose = await safeToCloseOf(state, herdrStatus, tails);
@@ -196,12 +209,13 @@ export const paneTail = (text: string) => text.split(/\r?\n/).filter((l) => l.tr
  *  automatic backup is on (a supervised squad, never the lead), two checks in a row that see the quota banner in the
  *  same pane, with the stop standing on the board (nothing done there in between), make a switch, at most SWITCHES and
  *  no more than the tick has starts for; with no backup left that is said once instead. No pane text reaches the board. */
-async function quotaStops(d: Deps, state: State, herdr: { status: Record<string, string>; pane: Record<string, string>; down: Set<string> },
+async function quotaStops(d: Deps, state: State, herdr: { status: Record<string, string>; pane: Record<string, string>; down: Set<string>; agents?: Map<string | null, any[]> },
   sightedBefore: Memory['sighted'], room: number, out: string[], tails?: Map<string, string>) {
   const switches: Switch[] = [];
-  for (const s of quotaChecks(state, herdr.status, herdr.down)) {
+  const seen = seenIn(state, herdr);
+  for (const s of quotaChecks(state, herdr.status, herdr.down, (x) => seen(x)?.status)) {
     d.signal?.throwIfAborted();
-    const m = state.squad.machines[s.actor.split('@')[1]!]?.herdr ?? null, hn = herdrName(s.actor), pane = herdr.pane[hn];
+    const m = herdrLabel(state, s, machine()) ?? null, got = seen(s)!, hn = got.name, pane = got.pane;
     try {
       const a = getAdapter(s.agent ?? 'claude');
       if (!pane) throw new Error('herdr lists it with no pane');
@@ -209,8 +223,8 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
       if (r.status !== 0) throw new Error((r.error?.message || r.stderr || 'herdr failed').trim().slice(0, 200));
       const tail = paneTail(r.stdout ?? '');
       tails?.set(s.actor, tail);
-      const seatHandle = seatOf(state, s.actor, a.kind, pane, s.machine);
-      const herdrAgent = { agent_status: herdr.status[hn] };
+      const seatHandle = { ...seatOf(state, s.actor, a.kind, pane, s.machine), herdr: m, herdrName: hn };
+      const herdrAgent = { agent_status: got.status };
       const status = await a.readStatus(seatHandle, herdrAgent, tail);
       const stop: QuotaSignal | null = a.detectQuotaStop(seatHandle, herdrAgent, tail);
       d.memory.unreadTold.delete(s.actor);
@@ -248,7 +262,9 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
       const found = what === 'quota' ? 'looks stopped by its quota' : 'has no backup that can start';
       if (d.dryRun) { out.push(`would say ${s.actor} ${found}`); continue; }
       // on the board first: if that fails nothing is said, and the next tick tries again; if the tell fails, the board has it
-      await call('supervise_log', { project: state.project, what, session: s.actor, note: `herdr pane ${pane}` }, d.sql);
+      // #6689: the reset the CLI printed, as a number of seconds: the board keeps when that is (cb sessions shows it)
+      const retry = what === 'quota' && stop.retryAfterSec && stop.retryAfterSec <= 7 * 86_400 ? { retry_s: Math.ceil(stop.retryAfterSec) } : {};
+      await call('supervise_log', { project: state.project, what, session: s.actor, note: `herdr pane ${pane}`, ...retry }, d.sql);
       const where = `herdr pane ${pane}${m ? ` on ${m}` : ''}`;
       out.push(`${s.actor} ${found} (${where})${toTell ? '' : ': no other live lead to tell; it is on the board'}`);
       if (!toTell) continue;
@@ -271,6 +287,23 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
     }
   }
   return switches;
+}
+/** #6689: what herdr shows for each session, on its own machine's herdr: the agent of its generated name, else the agent of
+ *  its kind in the pane the board has for it (a seat started by hand under a short name, as its relay finds it:
+ *  relay-seat.ts herdrNameForPane), only while its relay is live there (the board's pane of a seat gone may run another
+ *  agent now) and no other session of the project names that pane. Undefined: not seen. */
+function seenIn(state: State, herdr: { status: Record<string, string>; pane: Record<string, string>; agents?: Map<string | null, any[]> }) {
+  const here = machine(), at = (s: Session) => `${seatMachine(s)}\0${s.pane}`, panes = new Map<string, number>();
+  for (const s of state.sessions) if (s.pane) panes.set(at(s), (panes.get(at(s)) ?? 0) + 1);
+  return (s: Session): { name: string; pane?: string; status: string } | undefined => {
+    const own = herdrName(s.actor), label = herdrLabel(state, s, here);
+    if (label === undefined) return undefined;
+    if (!herdr.agents) return Object.hasOwn(herdr.status, own) ? { name: own, pane: herdr.pane[own], status: herdr.status[own]! } : undefined;
+    const list = herdr.agents.get(label) ?? [];
+    const x = list.find((a) => a?.name === own)
+      ?? (s.live && s.pane && panes.get(at(s)) === 1 ? list.find((a) => a?.pane_id === s.pane && a?.agent === (s.agent ?? 'claude') && typeof a?.name === 'string' && a.name) : undefined);
+    return x ? { name: String(x.name), pane: typeof x.pane_id === 'string' ? x.pane_id : undefined, status: String(x.agent_status) } : undefined;
+  };
 }
 // #4332: why this machine cannot start a launch, as startOne would refuse it before any pane; null when it can
 const startProblem = (l: Launch) => { try { launchSpec(l); return null; } catch (e) { return msg(e); } };
@@ -338,7 +371,7 @@ async function act(d: Deps, state: State, plan: TickPlan, switches: Switch[], ou
     if (state.winding_down && exits >= WIND_DOWN_CLOSES) break;
     if (now - (memory.closeSkipAt.get(name) ?? -Infinity) < CLOSE_RETRY) continue;
     if (dryRun) { out.push(`would close ${name}`); continue; }
-    const c = await closeOne(d, state, name, log);
+    const c = await closeOne(d, state, name, log, undefined, true);
     out.push(c.line);
     if (c.sent) exits++;
   }
@@ -418,7 +451,7 @@ async function tell(d: Deps, to: string, text: string, out: string[]) {
 
 // Mark closing, find its pane, re-check on a fresh statement, /exit (its agent adapter's close), wait for herdr to drop
 // the agent, close its pane. gone: the agent left herdr (#4332: only then does a restart start it again)
-async function closeOne(d: Deps, state: State, name: string, log: Log, switching?: Switch['squad']): Promise<{ line: string; gone?: true; sent?: true }> {
+async function closeOne(d: Deps, state: State, name: string, log: Log, switching?: Switch['squad'], idle = false): Promise<{ line: string; gone?: true; sent?: true }> {
   const { sql, run } = d, sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))), clock = d.clock ?? Date.now;
   const unmark = () => call('supervise_mark', { actor: name, closing: false }, sql).catch(() => {});
   const windDown = !!state.winding_down;
@@ -437,12 +470,13 @@ async function closeOne(d: Deps, state: State, name: string, log: Log, switching
     if (s?.refused_told) { await unmark(); return { line: `skip closing ${name}: it is stuck on a provider refusal` }; }
     if (windDown) { // #4559: it may keep cards, but only while the project still gets no work and it is still quiet
       if (!fresh.winding_down) { await unmark(); return { line: `skip closing ${name}: ${state.project} is enabled again` }; }
-      if (!s || s.jobs_running || (s.bound && s.bound !== fresh.project) || !windDownQuiet(s, fresh.state_at, d.now)) { await unmark(); return { line: `skip closing ${name}: it is working again` }; }
+      if (!s || s.jobs_running || (s.bound && s.bound !== fresh.project) || !windDownQuiet(s, fresh.state_at, d.now, fresh.rules)) { await unmark(); return { line: `skip closing ${name}: it is working again` }; }
     } else if (switching) { // #4787: it keeps its cards, but only while the switch is on and the same stop still stands
       // fresh is as the board sends it: a squad with no stages says so under its own key (#4806)
       if (!s || !(fresh.supervised || fresh.supervised_unstaged) || !fresh.auto_backup || !s.quota_told) { await unmark(); return { line: `skip closing ${name}: it acted since its quota stop, or automatic backup is off` }; }
       if (!isDeepStrictEqual(fresh.squad, switching)) { await unmark(); return { line: `skip closing ${name}: the squad was saved since the switch was planned` }; }
     } else if (!s || s.holds || s.questions || s.jobs || s.asks) { await unmark(); return { line: `skip closing ${name}: it took work` }; }
+    else if (idle && fresh.rules?.close === false) { await unmark(); return { line: `skip closing ${name}: Ahmed turned closing off for ${state.project}` }; } // #6857: an idle close only; a restart closes through here too
     // the agent running there now judges and closes it (#4002); one with no adapter yet is never closed
     let adapter: AgentAdapter;
     try { adapter = getAdapter(s.agent ?? 'claude'); } catch (e) { await unmark(); return { line: `skip closing ${name}: ${msg(e)}` }; }

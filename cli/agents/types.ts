@@ -40,6 +40,10 @@ export interface AgentAdapter {
   /** The agent session serving the seat now (#4379), handed to cb.inbox: another id than the pane's row has means a new
    *  session in a reused pane, and the row starts again. Optional: an agent without one keeps the row as it is. */
   sessionId?(seat: SeatHandle): string | null;
+  /** #6651: who this process's agent is, from the env it gave its own commands: its process id and its session id as herdr
+   *  reports them for its pane (pane process-info, pane list agent_session). cb iam and cb relay check the env's HERDR_PANE_ID
+   *  against them. Null or absent: the agent says neither, and the env pane is taken as it is. */
+  selfInPane?(env: NodeJS.ProcessEnv): { pid?: number; session?: string } | null;
   readStatus(seat: SeatHandle, herdrAgent: { agent_status?: string } | null, paneTail?: string): Promise<AgentStatus>;
   close(seat: SeatHandle, run: Runner): Promise<'sent' | 'failed'>;
   detectQuotaStop(seat: SeatHandle, herdrAgent: { agent_status?: string } | null, paneTail?: string): QuotaSignal | null;

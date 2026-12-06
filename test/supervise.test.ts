@@ -872,6 +872,106 @@ test('#4787: a dry run reads panes, says what it would say and writes nothing', 
   assert.equal((await events(sql, 'quota')).length, 0);
 });
 
+// ---------------- #6689: seats the squad file did not start: a short herdr name, a machine it does not name
+// agy's third-party quota stop as it stands after a delivered message (the glyph, the reset, the error id, the input box)
+const AGY_RULE = '─'.repeat(60);
+const AGY_STOP = ['⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 3h15m3s.',
+  'Error ID: 00000000-0000-0000-0000-000000000000-1', '', AGY_RULE, '>', AGY_RULE,
+  '? for shortcuts                                                   Claude Opus 5.5 · high'].join('\n');
+/** A herdr that lists, per machine label, the agents given (name, pane, kind, status) and shows AGY_STOP in the stopped panes. */
+function handHerdr(agents: Record<string, { name: string; pane_id: string; agent: string; agent_status: string }[]>, stopped: string[]) {
+  const calls: Call[] = [];
+  const run: Runner = (m, args) => {
+    calls.push({ m, args });
+    const [a, b, x] = args;
+    if (a === 'agent' && b === 'list') return json({ result: { agents: agents[m ?? 'local'] ?? [] } });
+    if (a === 'pane' && b === 'read') return { status: 0, stdout: stopped.includes(`${m}/${x}`) ? AGY_STOP : '> ', stderr: '' };
+    return OK;
+  };
+  return { calls, run };
+}
+// agy seats are read here: the MCP gate (#4392) is set where the supervisor runs, as on a machine that runs them
+const agyTick = async (d: Parameters<typeof tick>[0]) => {
+  process.env.CB_MCP_GATE_OK = 'agy';
+  try { return await tick(d); } finally { delete process.env.CB_MCP_GATE_OK; }
+};
+// a project whose squad the supervisor does not run (as a pipeline lead's own squad): its seats are only read and told of
+async function handSetup() {
+  const { sql, sup } = await setup();
+  await sql`select cb.squad_set('sv', ${sql.json({ ...SQUAD, supervise: false })}, 'ahmed')`;
+  await session(sql, 'orch@macbook', 'lead');
+  return { sql, sup };
+}
+const handSession = (sql: any, actor: string, machine: string, pane: string, o: { live?: boolean; agent?: string } = {}) =>
+  sql`insert into cb.sessions (machine, pane, actor, project, role, started_at, last_seen, agent)
+      values (${machine}, ${pane}, ${actor}, 'sv', 'reviewer', now(), now() - make_interval(mins => ${o.live === false ? 10 : 0}), ${o.agent ?? 'agy'})`;
+
+test('#6689: a squad seat started by hand under a short herdr name is found by its pane: its quota stop is told, with its reset', async () => {
+  const { sql, sup } = await handSetup();
+  await session(sql, 'sv-B1@macbook', 'builder', { agent: 'agy' });
+  await sql`update cb.sessions set pane = 'w5:p9' where actor = 'sv-B1@macbook'`;
+  await card(sql, { assignee: 'sv-B1@macbook', status: 'in_progress' });
+  const h = handHerdr({ macbook: [{ name: 'orch-macbook', pane_id: 'orch@macbook', agent: 'claude', agent_status: 'idle' },
+    { name: 'b1', pane_id: 'w5:p9', agent: 'agy', agent_status: 'done' }] }, ['macbook/w5:p9']);
+  const out = await agyTick(deps(sup, h.run));
+  const [told] = await tells(sql);
+  assert.match(told?.summary ?? '', /sv-B1@macbook looks stopped by its model's quota: herdr pane w5:p9 on macbook/, out.join('\n'));
+  const [ev] = await events(sql, 'quota');
+  assert.equal(ev?.data.session, 'sv-B1@macbook');
+  const left = (Date.parse(ev.data.until) - Date.now()) / 1000;
+  assert.ok(Math.abs(left - (3 * 3600 + 15 * 60 + 3)) < 120, `until is the parsed reset from now: ${ev.data.until}`);
+});
+
+test('#6689: a live seat bound to the project on a machine the squad file does not name is read on that herdr: told, and shown in cb sessions', async () => {
+  const { sql, sup } = await handSetup();
+  await handSession(sql, 'R5@devbox', 'devbox', 'w5:p1N');
+  const h = handHerdr({ macbook: [{ name: 'orch-macbook', pane_id: 'orch@macbook', agent: 'claude', agent_status: 'idle' }],
+    devbox: [{ name: 'r5', pane_id: 'w5:p1N', agent: 'agy', agent_status: 'done' }] }, ['devbox/w5:p1N']);
+  const out = await agyTick(deps(sup, h.run));
+  assert.ok(paneReads(h.calls).some((c) => c.m === 'devbox' && c.args[2] === 'w5:p1N'), out.join('\n'));
+  const [told] = await tells(sql);
+  assert.match(told?.summary ?? '', /R5@devbox looks stopped by its model's quota: herdr pane w5:p1N on devbox/, out.join('\n'));
+  assert.ok(!told.summary.includes('Third-party'), 'no pane text on the board');
+  const [row] = (await sql`select cb.sessions_overview('sv') as j`)[0].j.filter((r: any) => r.actor === 'R5@devbox');
+  assert.equal(row.stuck, 'quota');
+  assert.ok(Math.abs((Date.parse(row.quota_until) - Date.now()) / 1000 - 11703) < 120, row.quota_until);
+});
+
+test('#6689: a seat on an unnamed machine is read only while live, and never through an agent of another kind in its pane', async () => {
+  const { sql, sup } = await handSetup();
+  await handSession(sql, 'R6@devbox', 'devbox', 'w5:p2', { live: false });
+  await handSession(sql, 'R7@devbox', 'devbox', 'w5:p3');
+  const h = handHerdr({ macbook: [{ name: 'orch-macbook', pane_id: 'orch@macbook', agent: 'claude', agent_status: 'idle' }],
+    devbox: [{ name: 'r6', pane_id: 'w5:p2', agent: 'agy', agent_status: 'done' }, { name: 'x7', pane_id: 'w5:p3', agent: 'claude', agent_status: 'done' }] },
+  ['devbox/w5:p2', 'devbox/w5:p3']);
+  const out = await agyTick(deps(sup, h.run));
+  assert.deepEqual(paneReads(h.calls).filter((c) => c.m === 'devbox'), [], out.join('\n'));
+  assert.equal((await events(sql, 'quota')).length, 0);
+});
+
+test("#6689: a squad seat that is not live is never matched by its old pane: another agent may run there now", async () => {
+  const { sql, sup } = await handSetup();
+  await session(sql, 'sv-B1@macbook', 'builder', { agent: 'agy', live: false });
+  await sql`update cb.sessions set pane = 'w5:p9' where actor = 'sv-B1@macbook'`;
+  const h = handHerdr({ macbook: [{ name: 'orch-macbook', pane_id: 'orch@macbook', agent: 'claude', agent_status: 'idle' },
+    { name: 'someone-else', pane_id: 'w5:p9', agent: 'agy', agent_status: 'done' }] }, ['macbook/w5:p9']);
+  const out = await agyTick(deps(sup, h.run));
+  assert.deepEqual(paneReads(h.calls).filter((c) => c.args[2] === 'w5:p9'), [], out.join('\n'));
+  assert.equal((await events(sql, 'quota')).length, 0);
+});
+
+test('#6689: a quota note without a reset is a plain stop; the reset is checked by the board', async () => {
+  const { sql, sup } = await handSetup();
+  await handSession(sql, 'R5@devbox', 'devbox', 'w5:p1N');
+  await call('supervise_log', { project: 'sv', what: 'quota', session: 'R5@devbox', note: 'herdr pane w5:p1N' }, sup);
+  const [row] = (await sql`select cb.sessions_overview('sv') as j`)[0].j.filter((r: any) => r.actor === 'R5@devbox');
+  assert.deepEqual([row.stuck, row.quota_until], ['quota', null]);
+  for (const retry_s of [0, -5, 8 * 86400]) {
+    await assert.rejects(call('supervise_log', { project: 'sv', what: 'quota', session: 'R5@devbox', note: null, retry_s }, sup), /retry_s/);
+  }
+  await assert.rejects(call('supervise_log', { project: 'sv', what: 'start', session: 'R5@devbox', note: null, retry_s: 60 }, sup), /retry_s/);
+});
+
 // ---------------- #4787 (Q3157): the switch to a backup, where Ahmed turned it on
 const HAIKU = { agent: 'claude', model: 'haiku' }, OPUS = { agent: 'claude', model: 'opus' };
 async function switchSetup(fallback: object[] = [HAIKU], on = true) {
@@ -1479,4 +1579,36 @@ test('#5008: a known refused Codex seat is not closed or restarted when a later 
     assert.equal((await events(sql, 'restart')).length, 0);
     assert.equal((await events(sql, 'switch')).length, 0);
   } finally { delete process.env.CB_MCP_GATE_OK; }
+});
+
+test('#6857: closing turned off between the plan and the close keeps the seat open', async () => {
+  const { sql, sup } = await setup();
+  const B1 = 'sv-B1@macbook';
+  await session(sql, B1, 'builder', { startedMin: 21 });
+  const h = fakeHerdr();
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  let marked = false;
+  const gated = gate(sup, (text, send) => {
+    if (marked || !text.includes('supervise_mark')) return send();
+    marked = true;
+    return send().then(async (rows: any) => { await sql`select cb.supervisor_rule_set('sv', 'close', 'false'::jsonb, 'ahmed')`; return rows; });
+  });
+  const out = await tick(deps(gated, h.run));
+  assert.ok(marked, out.join('\n'));
+  assert.ok(!has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
+  assert.ok(out.includes(`skip closing ${B1}: Ahmed turned closing off for sv`), out.join('\n'));
+  // and the next tick plans no close at all
+  const next = await tick(deps(sup, h.run));
+  assert.ok(!next.some((l) => l.includes(B1)), next.join('\n'));
+});
+
+test('#6857 review: closing off still lets a seat on an old model restart (a restart closes through the same path)', async () => {
+  const { sql, sup } = await setup();
+  await sql`select cb.supervisor_rule_set('sv', 'close', 'false'::jsonb, 'ahmed')`;
+  await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 6, model: 'opus' });
+  const h = fakeHerdr();
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  const out = await tick(deps(sup, h.run));
+  assert.ok(has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
+  assert.deepEqual((await events(sql, 'restart')).map((e) => e.summary), ['restart sv-B1@macbook (opus to sonnet)']);
 });
