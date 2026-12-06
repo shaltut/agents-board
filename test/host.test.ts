@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { busyPct, diskOf, linuxLaunch, parsePs, parseTasklist, takeReading, topProcesses } from '../cli/host.ts';
+import { busyPct, diskOf, parsePs, parseTasklist, takeReading, topProcesses } from '../cli/host.ts';
 
 test('busy share is the change in CPU times since the previous reading; no previous or no change is null', () => {
   assert.equal(busyPct(null, { idle: 100, all: 200 }), null);
@@ -71,13 +71,6 @@ test('a process list that fails is an empty top, never a failed reading', async 
   const r = await takeReading({ prev: null, disks: {}, worktrees: async () => [], processes: async () => { throw new Error('tasklist timed out'); } });
   assert.deepEqual(r.reading.top, []);
   assert.equal(r.reading.cpu_busy_pct, null);
-});
-
-test('Linux launch line: nice 5 and a higher OOM score, the same pid (exec), the line itself kept', () => {
-  assert.equal(linuxLaunch("claude --name 'a b'", 'darwin'), "claude --name 'a b'");
-  assert.equal(linuxLaunch("claude --name 'a b'", 'win32'), "claude --name 'a b'");
-  const l = linuxLaunch("claude --name 'a b'", 'linux');
-  assert.equal(l, "echo 500 > /proc/self/oom_score_adj 2>/dev/null; exec nice -n 5 claude --name 'a b'");
 });
 
 test('reportHost: one reading per machine every 5 minutes whichever relay asks, CPU since the last one, never throws', async () => {

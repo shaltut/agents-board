@@ -167,9 +167,3 @@ export function hostDetail(h: HostRow): string {
   if (h.pending) out.push(`  reading ${h.pending} lately: the state changes after enough readings in a row agree`);
   return out.join('\n');
 }
-
-/** #6867: a Linux agent starts at nice 5 with OOM score 500, so under memory pressure the kernel takes an agent before the
- *  relay, runner or supervisor (score 0). Raising one's own score needs no privilege; exec keeps the pid the pane knows. */
-export function linuxLaunch(line: string, platform = process.platform): string {
-  return platform === 'linux' ? `echo 500 > /proc/self/oom_score_adj 2>/dev/null; exec nice -n 5 ${line}` : line;
-}
