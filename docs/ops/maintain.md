@@ -1132,7 +1132,7 @@ from outside (Windows `process.kill`, a closed process tree) can say nothing: on
 
 A relay that is refused at start (an unknown or unready agent kind, such as a seat name in `CB_AGENT`) or that leaves
 (its agent gone, a signal) marks its seat at once (#6798): `cb.relay_exit` sets the seat's check-in back to the edge of
-the 90 s window, so every live check reads it as down, and `cb iam` leaves it there; only a relay checking in
+the 90 s window, so every live check reads it as down, and `cb iam` keeps it at that edge (still the name's newest row); only a relay checking in
 (`cb.inbox`) makes it live again. `cb sessions` and the Sessions page then say **relay refused: <why>** or
 **relay down: <why>** instead of relay live. A refused start while a relay already serves the pane marks nothing.
 `cb iam` with a `CB_AGENT` that names no agent kind binds without it and prints a warning with the fix.

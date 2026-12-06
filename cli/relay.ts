@@ -114,9 +114,12 @@ if (refused) { // the detached child: at most about 9.5 s, waited on by nobody
     if (serving) return servedWords; // one started alone as a child (no launcher checked), or a relay that came up meanwhile
     own = openRelayBoard(chooseTransport('machine'), { app: 'cb-relay/refused', code: 'relay-refused' });
     // #6798: the seat stops reading as live at once, and cb sessions says why (the same plain words, never the input's text).
-    // Every refusal, not once a day as the tell below: it is the seat's state, not news
-    const marked = await call('relay_exit', { machine: M, pane: PANE, why: `refused: ${refused}` }, own.board)
-      .then(() => '', (e: any) => `; the seat was not marked down (${e?.code ?? 'error'})`);
+    // Every refusal, not once a day as the tell below: it is the seat's state, not news. The lock is read again just before:
+    // a relay started by hand while the board connected serves the seat, and is not marked down
+    const late = seatLockHolder(LOCK);
+    const marked = late ? `; the seat was not marked down: a relay serves it now (pid ${late})`
+      : await call('relay_exit', { machine: M, pane: PANE, why: `refused: ${refused}` }, own.board)
+        .then(() => '', (e: any) => `; the seat was not marked down (${e?.code ?? 'error'})`);
     return (await tellRefusal(own.board, { machine: M, pane: PANE }, refused, MEMO)) + marked;
   };
   const told = await Promise.race([telling().catch((e: any) => `nobody told: ${e?.code ?? 'error'}`),

@@ -1969,8 +1969,11 @@ begin
   values (lower(trim(machine)), trim(pane), trim(actor), p, coalesce(bs, (select max(e.id) from cb.events e), 0), coalesce(role, kr), coalesce(ar, ka), mo, rp, coalesce(ag, 'claude'))
   on conflict on constraint sessions_pkey do update
     set actor = excluded.actor, started_at = now(),
-        -- #6798: a bind is no relay: while the pane's relay exit stands (no check-in since), it stays not live
-        last_seen = case when cb.sessions.relay_exit_at >= cb.sessions.last_seen then cb.sessions.last_seen else now() end,
+        -- #6798: a bind is no relay: while the pane's relay exit stands (no check-in since), it stays not live and down, at the
+        -- edge of the 90 s window: so still newer than any of the name's rows that is not live, as readers take its latest row
+        last_seen = case when cb.sessions.relay_exit_at >= cb.sessions.last_seen then now() - interval '90 seconds' else now() end,
+        relay_exit_at = case when cb.sessions.relay_exit_at >= cb.sessions.last_seen
+                             then greatest(cb.sessions.relay_exit_at, now() - interval '90 seconds') else cb.sessions.relay_exit_at end,
         -- #6729: the binding a reset cleared, restored (rb): its project, role and area, as the same name re-binding keeps them
         project = coalesce(excluded.project, cb.sessions.project, case when rb then cb.sessions.prev_project end),
         -- the same name re-binding keeps what it said before; a pane taken over by another actor starts clean
@@ -2261,7 +2264,7 @@ end $$;
 -- counts only while no relay has checked in since (cb._unreachable). #6798: also a relay refused at start ("refused: <why>",
 -- cli/relay.ts), and one that left with no words (why blank: kept as null). The seat stops reading as live at once: its
 -- check-in time goes back to the edge of the 90 s window (a write just before still reads as before it), and cb.iam
--- leaves it there while this stands, so only a relay checking in (cb.inbox) makes it live again. A pane with no row yet
+-- keeps it at that edge while this stands, so only a relay checking in (cb.inbox) makes it live again. A pane with no row yet
 -- (a refusal before any relay or bind) gets one, under the pane's own name, so the bind that follows keeps the mark.
 -- true: always (the row is there now)
 create function cb.relay_exit(machine text, pane text, why text) returns boolean language plpgsql as $$

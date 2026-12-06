@@ -108,3 +108,22 @@ test('cb iam with CB_AGENT holding no agent kind binds, and warns that the relay
   const bad = runCb(['iam', 'W6@testbox', 'demo', '--agent', 'nope'], { HERDR_PANE_ID: pane, CB_MACHINE: M });
   assert.notEqual(bad.code, 0);
 });
+// #6798 review: 28 readers take a name's row by its latest last_seen. A bind in a pane whose relay exit stands must still be
+// the name's newest row: not live and down, but newer than any row that is not live
+test('a bind in a pane a relay was refused in long ago is the name\'s newest row: its project, tells across it work, still down', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('demo2')`;
+  const [pA1, pA2] = [paneOf('a1'), paneOf('a2')];
+  await sql`insert into cb.sessions (machine, pane, actor, project, role, last_seen) values
+    (${M}, ${pA1}, 'W3@testbox', 'demo', 'builder', now() - interval '5 minutes'),
+    ('mac', 'p-lead2', 'L2@mac', 'demo2', 'lead', now())`;
+  await sql`select cb.relay_exit(${M}, ${pA2}, ${REFUSED})`;
+  await sql`update cb.sessions set relay_exit_at = relay_exit_at - interval '1 hour', last_seen = last_seen - interval '1 hour' where pane = ${pA2}`;
+  await sql`select cb.iam(${M}, ${pA2}, 'W3@testbox', 'demo2', 'reviewer')`;
+  const o = (await sql`select cb.sessions_overview('demo2') as o`)[0].o.find((r: any) => r.actor === 'W3@testbox');
+  assert.deepEqual([o?.pane, o?.project, o?.live, o?.relay_down], [pA2, 'demo2', false, REFUSED]);
+  await sql`select cb.tell('W3@testbox', 'from the lead', 'L2@mac')`;
+  await sql`select cb.tell('L2@mac', 'from the reviewer', 'W3@testbox')`;
+  const sent = await sql`select actor, data ->> 'to' as to from cb.events where kind = 'message' order by id`;
+  assert.deepEqual(sent.map((m: any) => [m.actor, m.to]), [['L2@mac', 'W3@testbox'], ['W3@testbox', 'L2@mac']]);
+});
