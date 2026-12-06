@@ -16,7 +16,8 @@ async function setup() {
   const runner = conn('cb-runner/test');
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([{ project: 'demo', recipe: 'itest', params: {}, db: true }] as any)})`;
   const session = conn('claude-session');
-  const add = () => session`select cb.job_add('demo', 'itest', 'abcdef1234', '{}'::jsonb, null, 'B1@mac') as r`.then((r: any) => Number(r[0].r.id));
+  let n = 0; // #6802: each a check of its own (its own sha), or the board returns the queued one
+  const add = () => session`select cb.job_add('demo', 'itest', ${'abcdef' + (++n).toString(16).padStart(4, '0')}, '{}'::jsonb, null, 'B1@mac') as r`.then((r: any) => Number(r[0].r.id));
   const claim = () => runner`select cb.job_claim('pc', true) as j`.then((r: any) => r[0].j);
   const requeue = (id: number, runnerName = 'pc', why = 'DB lane 2 cannot start its test stack: host port 55442 is already in use') =>
     runner`select cb.job_requeue(${id}, ${runnerName}, ${why}) as r`.then((r: any) => r[0].r);
