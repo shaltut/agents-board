@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parse, resolve } from 'node:path';
-import { loadConfig, checkParams, expand, freeLane, jobCwd, jobEnv, missingPaths, published, relPaths, withBoard } from '../cli/recipes.ts';
+import { loadConfig, checkParams, excludedLanes, expand, freeLane, jobCwd, jobEnv, missingPaths, published, relPaths, withBoard } from '../cli/recipes.ts';
 import { boardHello } from '../cli/runner-board.ts';
 
 const example = () => loadConfig(readFileSync('docs/ops/runner.example.json', 'utf8'));
@@ -63,6 +63,15 @@ test('loadConfig refuses a misspelled key, an empty install and an optional cwd 
   assert.throws(() => loadConfig(withRecipe({ cwd: '{x}', params: { x: { pattern: '.', min: 0 } } })), /cwd.*min 1/);
   assert.ok(loadConfig(withRecipe({ cwd: '{x}', params: { x: { pattern: '.' } } })));
   assert.ok(example());
+});
+
+// #6697: a recipe whose run may skip every test, or find none (a smoke that skips off its platform), says so in runner.json
+test('passIfNothingRan is a boolean, false unless given', () => {
+  const base = JSON.parse(cfgWith({ steps: [['a']] }));
+  const withRecipe = (r: object) => { const c = structuredClone(base); Object.assign(c.projects.p.recipes.r, r); return JSON.stringify(c); };
+  assert.equal(loadConfig(withRecipe({})).projects.p!.repos.main!.recipes.r!.passIfNothingRan, false);
+  assert.equal(loadConfig(withRecipe({ passIfNothingRan: true })).projects.p!.repos.main!.recipes.r!.passIfNothingRan, true);
+  assert.throws(() => loadConfig(withRecipe({ passIfNothingRan: 'yes' })), /projects\.p\.recipes\.r\.passIfNothingRan: must be true or false/);
 });
 
 test('checkParams refuses flag- and path-shaped values and the pattern', () => {
@@ -203,14 +212,14 @@ test('the example keeps every lane port, lanes 1-9, below 32768: out of the rang
     for (const p of ports) assert.ok(Number.isInteger(p) && p >= 1024 && p < 32768, `lane ${lane}: port ${p}`);
   }
 });
-test('dbLanes: 1 by default, 1-9, never above slots', () => {
+test('dbLanes: 1 by default, 1-64, never above slots', () => {
   assert.equal(loadConfig(cfgWith({ steps: [['a']] })).dbLanes, 1);
   assert.equal(example().dbLanes, 2);
   assert.equal(loadConfig(cfgWith({ steps: [['a']], db: true, env: dbEnv }, lanes(9, { slots: 10 }))).dbLanes, 9);
-  for (const dbLanes of [0, 10, 1.5, '2']) assert.throws(() => loadConfig(cfgWith({ steps: [['a']] }, { slots: 10, dbLanes, laneEnv })), /dbLanes/);
+  for (const dbLanes of [0, 65, 1.5, '2']) assert.throws(() => loadConfig(cfgWith({ steps: [['a']] }, { slots: 10, dbLanes, laneEnv })), /dbLanes/);
   assert.throws(() => loadConfig(cfgWith({ steps: [['a']] }, lanes(3, { slots: 2 }))), /dbLanes: is above slots/);
 });
-test('the board\'s slot setting (#4527): over runner.json, past the old cap of 10; lanes 1-9; a setting the file cannot take keeps the file\'s', () => {
+test('the board\'s slot setting (#4527): over runner.json, past the old cap of 10; lanes 1-64; a setting the file cannot take keeps the file\'s', () => {
   const text = cfgWith({ steps: [['a']], db: true, env: dbEnv }, lanes(2, { slots: 4 }));
   const file = loadConfig(text), said: string[] = [], say = (m: string) => said.push(m);
   assert.equal(withBoard(text, file, {}, say), file, 'no setting: runner.json as it is');
@@ -221,8 +230,8 @@ test('the board\'s slot setting (#4527): over runner.json, past the old cap of 1
   assert.equal(withBoard(text, file, { slots: 64 }, say).slots, 64);
   assert.equal(withBoard(text, file, { slots: 65 }, say), file, 'review M1: the board\'s columns cap at 64, and so does the runner');
   assert.match(said.pop()!, /the board's slots: must be an integer 1-64/);
-  assert.equal(withBoard(text, file, { slots: 4, dbLanes: 10 }, say), file);
-  assert.match(said.pop()!, /DB lanes: must be an integer 1-9.*running 4 slots and 2 DB lane\(s\) from runner\.json/);
+  assert.equal(withBoard(text, file, { slots: 64, dbLanes: 65 }, say), file);
+  assert.match(said.pop()!, /DB lanes: must be an integer 1-64.*running 4 slots and 2 DB lane\(s\) from runner\.json/);
   // more lanes on a file written for one shared stack: two DB jobs would share it, so the file's count is kept
   const shared = cfgWith({ steps: [['a']], db: true, env: { TEST_STACK_PROJECT: 'it', TEST_STACK_PG_PORT: '55432' } }, { slots: 4 });
   assert.equal(withBoard(shared, loadConfig(shared), { dbLanes: 2 }, say).dbLanes, 1);
@@ -271,24 +280,30 @@ test('freeLane: the lowest lane no running job holds, none when all are taken', 
 test('boardHello: a board older than the runner keeps runner.json and the 3-argument hello; a refused setting goes back to the board', async () => {
   const text = cfgWith({ steps: [['a']], db: true, env: dbEnv }, lanes(2, { slots: 4 }));
   const file = loadConfig(text);
-  // a stand-in for the board: records each call, answers cb.runner_hello with 3 ended jobs and cb.runner_settings with row
-  const fake = (row: object | undefined, fail: { read?: string; hello6?: string } = {}) => {
+  // a stand-in for the board: records each call, answers cb.runner_hello with 3 ended jobs and cb.runner_settings with row.
+  // #6698: hello is the parameters the board's cb.runner_hello takes, by name: a call naming one it does not take is
+  // refused as Postgres refuses it (42883, undefined function), whatever the count. Default: today's board
+  const HELLO_NOW = ['runner', 'log_url', 'recipes', 'slots', 'db_lanes', 'setting_refused', 'caps'];
+  const fake = (row: object | undefined, fail: { read?: string; hello?: string[] } = {}) => {
     const calls: { fn: string; args: Record<string, unknown> }[] = [];
+    const takes = new Set(fail.hello ?? HELLO_NOW);
     const board = async (fn: string, args: Record<string, unknown>) => {
       calls.push({ fn, args });
       if (fn === 'runner_settings' && fail.read) throw Object.assign(new Error('x'), { code: fail.read });
-      if (fn === 'runner_hello' && Object.keys(args).length === 6 && fail.hello6) throw Object.assign(new Error('x'), { code: fail.hello6 });
+      if (fn === 'runner_hello' && Object.keys(args).some((k) => !takes.has(k))) throw Object.assign(new Error('x'), { code: '42883' });
       return fn === 'runner_hello' ? 3 : row ?? null;
     };
     return { board, calls };
   };
+  const helloArgs = (f: ReturnType<typeof fake>) => f.calls.filter((c) => c.fn === 'runner_hello').map((c) => Object.keys(c.args).sort().join(','));
   const said: string[] = [], say = (m: string) => said.push(m);
   // the board's setting fits: run it, report it, no refusal
   let f = fake({ slots_set: 12, lanes_set: null });
   let r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
   assert.deepEqual([r.cfg.slots, r.cfg.dbLanes, r.ended, r.fromBoard], [12, 2, 3, true]);
   const sent = f.calls[1]!.args;
-  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused], [12, 2, null]);
+  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused, sent.caps], [12, 2, null, ['pr', 'localmerge', 'fresh', 'train']]);
+  assert.equal(f.calls.length, 2, 'one hello on a board that takes it');
   // a setting runner.json cannot take (9 lanes on a file with one shared stack): runner.json's counts, and the reason
   // in the hello for the page
   const shared = cfgWith({ steps: [['a']], db: true, env: { TEST_STACK_PROJECT: 'it', TEST_STACK_PG_PORT: '55432' } }, { slots: 4 });
@@ -304,10 +319,61 @@ test('boardHello: a board older than the runner keeps runner.json and the 3-argu
   assert.equal(said.length, 1);
   assert.match(said[0]!, /board is older than this runner.*4 slots and 2 DB lane/);
   // the read there but the hello still the old one (undefined function): the same
-  f = fake({ slots_set: 12, lanes_set: null }, { hello6: '42883' });
-  r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
-  assert.deepEqual([r.cfg.slots, f.calls.length, Object.keys(f.calls[2]!.args).length], [4, 3, 3]);
+  const OLD = 'log_url,recipes,runner';
+  for (const hello of [['runner', 'log_url', 'recipes'], HELLO_NOW.filter((p) => p !== 'caps')]) { // 3 parameters; before caps (#6388)
+    said.length = 0;
+    f = fake({ slots_set: 12, lanes_set: null }, { hello });
+    r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
+    assert.deepEqual([r.cfg, r.ended, r.fromBoard], [file, 3, false], hello.join(','));
+    assert.deepEqual(helloArgs(f), [[...HELLO_NOW].sort().join(','), OLD], 'today\'s hello refused, then the old one taken');
+    assert.match(said.join('\n'), /board is older than this runner.*4 slots and 2 DB lane/);
+  }
   // anything else still stops the start
   f = fake(undefined, { read: '28P01' });
   await assert.rejects(boardHello(f.board, 'pc', 'http://h:1', text, file, say));
+});
+
+// #6424: lanes were capped at 9 because a lane was one digit glued onto a port ("2545{lane}": lane 10 is 254510). A port can
+// now be written {lane+N} (N plus the lane), lanes go to 64 (never above the slots), and the load refuses any lane whose value
+// is not its own: a port above 65535, two lanes or two values on one port, or (on Windows) a port in the range the test
+// clusters of other worktrees take (db/pg.ts, 15435-16453)
+const wide = { TEST_STACK_PROJECT: 'cb-runner-it-{lane}', TEST_STACK_PG_PORT: '{lane+25450}', TEST_STACK_REDIS_PORT: '{lane+26450}' };
+const wideLanes = (dbLanes: number, env: object = wide) => cfgWith({ steps: [['a']], db: true, env }, { slots: 10, dbLanes: Math.min(dbLanes, 10), laneEnv: Object.keys(env) });
+test('#6424: a glued lane port that lane 10 would make 6 digits is refused at load, with the form to write instead', () => {
+  const glued = { ...wide, TEST_STACK_PG_PORT: '2545{lane}' };
+  assert.throws(() => loadConfig(wideLanes(10, glued)), /TEST_STACK_PG_PORT: lane 10 makes it 254510, above 65535: write the port as \{lane\+25450\}/);
+  const text = wideLanes(9, glued), said: string[] = [];
+  assert.equal(loadConfig(text).dbLanes, 9, 'nine lanes of it still load');
+  assert.equal(withBoard(text, loadConfig(text), { slots: 16, dbLanes: 16 }, (m) => said.push(m)).dbLanes, 9, 'the board\'s 16 is refused; the file\'s 9 kept');
+  assert.match(said[0]!, /lane 10 makes it 254510/);
+});
+test('#6424: {lane+N} gives every lane, two digits included, its own port; 16 lanes on the board load', () => {
+  const text = wideLanes(2), cfg = withBoard(text, loadConfig(text), { slots: 16, dbLanes: 16 }, () => assert.fail('refused'));
+  assert.equal(cfg.dbLanes, 16);
+  const r = cfg.projects.p!.repos.main!.recipes.r!;
+  assert.deepEqual([1, 9, 10, 16].map((l) => { const e = jobEnv({}, cfg, r, l); return [e.TEST_STACK_PROJECT, e.TEST_STACK_PG_PORT, e.TEST_STACK_REDIS_PORT]; }),
+    [['cb-runner-it-1', '25451', '26451'], ['cb-runner-it-9', '25459', '26459'], ['cb-runner-it-10', '25460', '26460'], ['cb-runner-it-16', '25466', '26466']]);
+  assert.ok(loadConfig(wideLanes(10)), 'runner.json itself may name up to its slots');
+  assert.throws(() => loadConfig(wideLanes(2, { ...wide, TEST_STACK_PG_PORT: '{lane+65535}' })), /TEST_STACK_PG_PORT: lane 1 makes it 65536, above 65535/);
+  assert.throws(() => loadConfig(wideLanes(2, { ...wide, TEST_STACK_PG_PORT: '{lane+x}' })), /TEST_STACK_PG_PORT: needs \{lane\}/);
+});
+test('#6424: two lanes or two values on one port are refused, naming both', () => {
+  const close = { ...wide, TEST_STACK_REDIS_PORT: '{lane+25460}' };  // PG lane 11 is REDIS lane 1
+  const text = wideLanes(2, close);
+  assert.ok(loadConfig(text), 'ten lanes apart is enough for two');
+  const said: string[] = [];
+  withBoard(text, loadConfig(text), { slots: 16, dbLanes: 16 }, (m) => said.push(m));
+  assert.match(said[0]!, /TEST_STACK_REDIS_PORT: lane 1 is 25461, as TEST_STACK_PG_PORT is in lane 11/);
+});
+test('#6424: on Windows a lane port in the test clusters\' range (15435-16453) is refused; elsewhere it loads', () => {
+  const text = wideLanes(2, { ...wide, TEST_STACK_PG_PORT: '{lane+15440}' });
+  assert.throws(() => loadConfig(text, {}, 'win32'), /TEST_STACK_PG_PORT: lane 1 makes it 15441, in 15435-16453, the range the test clusters of other worktrees take/);
+  assert.ok(loadConfig(text, {}, 'linux'));
+});
+test('#6424: the lanes whose ports fall in a Windows excluded port range (netsh) are named, to be set aside', () => {
+  const cfg = withBoard(wideLanes(2), loadConfig(wideLanes(2)), { slots: 16, dbLanes: 16 }, () => {});
+  const netsh = 'Protocol tcp Port Exclusion Ranges\r\n\r\nStart Port    End Port\r\n----------    --------\r\n      5357        5357\r\n     25463       25464\r\n     26466       26466     *\r\n\r\n* - Administered port exclusions.\r\n';
+  assert.deepEqual(excludedLanes(cfg, netsh), [{ lane: 13, port: 25463, range: '25463-25464' }, { lane: 14, port: 25464, range: '25463-25464' }, { lane: 16, port: 26466, range: '26466-26466' }]);
+  assert.deepEqual(excludedLanes(cfg, 'not netsh'), []);
+  assert.deepEqual(excludedLanes(loadConfig(cfgWith({ steps: [['a']] })), netsh), [], 'no DB lanes: none');
 });

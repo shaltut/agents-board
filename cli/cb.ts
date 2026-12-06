@@ -11,18 +11,19 @@ import { apiBoard, call, useBoard } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { drainFile, portHeld } from './runner-drain.ts';
 import { releaseOf } from '../kit/fault-line.mjs';
-import { tick, dur, noRelayWhy, NO_RELAY_FIX } from './tick.ts';
+import { tick, dur, noRelayWhy, NO_RELAY_FIX, relayHead } from './tick.ts';
+import { verdictCmd, verdictsCmd } from './verdict.ts';
 import { sql as direct, databaseUrl, machine, dotenv } from '../server/db.ts';
 import { openBridge, seatKey } from './bridge.ts';
 import { keyCmd } from './key.ts';
 import { withConnectRetry, neverSent, ranWords, checkFirst, onlyReads } from './connect-retry.ts';
-import { getAdapter, isAgentKind } from './agents/index.ts';
+import { ADAPTERS, getAdapter, isAgentKind } from './agents/index.ts';
 import { refusalWords } from './relay-refusal.ts';
 import { readClaudeEndpoint, socketExists } from './agents/claude.ts';
 import { realRun, squadUp } from './squad-up.ts';
-import { currentPane, recordMove, seatPane } from './pane-follow.ts';
+import { currentPane, recordMove, rememberedPane, rememberPane, seatPane, type Self } from './pane-follow.ts';
 import { squadTrust } from './squad-trust.ts';
-import { modelDrift, squadShow } from './squad-show.ts';
+import { modelDrift, quotaWords, squadShow } from './squad-show.ts';
 import { makeLister, modelsShow, reportModels } from './models.ts';
 import { iamArgs } from './iam-args.ts';
 import { SETTLE_WINDOW_MS } from './notice-hold.ts';
@@ -61,8 +62,9 @@ const OPTIONS = {
   kind: { type: 'string', short: 'k' }, review: { type: 'string' }, machine: { type: 'string' }, all: { type: 'boolean' }, propose: { type: 'boolean' }, done: { type: 'boolean' }, approved: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, admin: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, drain: { type: 'boolean' },
   sha: { type: 'string' }, card: { type: 'string' }, wait: { type: 'boolean' }, tail: { type: 'string' }, once: { type: 'boolean' },
   repo: { type: 'string' }, runner: { type: 'string' }, ref: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
-  ended: { type: 'boolean' }, mine: { type: 'boolean' }, 'mine-stale': { type: 'boolean' },
+  ended: { type: 'boolean' }, mine: { type: 'boolean' }, 'mine-stale': { type: 'boolean' }, fresh: { type: 'boolean' },
   unused: { type: 'boolean' },
+  train: { type: 'string' }, // #6647: cb run --train <pr,pr,...>
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
   report: { type: 'string' },
 } as const;
@@ -93,8 +95,12 @@ try {
 const o: any = Object.fromEntries(Object.entries(parsed.values).map(([k, v]) => [k, unmark(v)]));
 const pos: string[] = parsed.positionals.map(unmark);
 
-// #5612: a seat whose herdr pane moved keeps the old id in its env; its relay leaves a pointer to the new one
-const pane = seatPane(machine(), process.env.HERDR_PANE_ID || '');
+// #6651: who this process's agent is (Claude: its pid and session), to check the env's HERDR_PANE_ID against herdr in cb iam and cb relay
+const self: Self | null = Object.values(ADAPTERS).map((a) => a.selfInPane?.(process.env) ?? null).find(Boolean) ?? null;
+// #5612: a seat whose herdr pane moved keeps the old id in its env; its relay leaves a pointer to the new one. #6651: a shell holding
+// another pane's id uses the pane cb iam or cb relay found for this agent process
+const envPane = process.env.HERDR_PANE_ID || '';
+const pane = seatPane(machine(), rememberedPane(self, envPane));
 // --as, then $CB_ACTOR, then the name this pane gave itself with `cb iam`, then <pane>@<machine>: the board's name for
 // this machine (page 3222 3.3). A worker key writes only as a name of its own machine, so the hostname will not do.
 let actor = o.as || process.env.CB_ACTOR || `${pane || 'session'}@${machine()}`;
@@ -149,8 +155,15 @@ let sessionProject: string | null = null;
 /** #5612: the pane cb iam and cb relay bind: this one, or, when herdr no longer has it (herdr pane move), the seat's agent
  *  found again (pane-follow.ts); none found refuses with what to do. The seat's row goes with it. */
 async function herePane(kind: string): Promise<{ pane: string; note: string }> {
-  const here = currentPane({ machine: machine(), pane, kind, cwd: process.cwd(), run: realRun });
+  const mine = isAgentKind(kind) ? ADAPTERS[kind].selfInPane?.(process.env) ?? null : null; // the identity of the agent being bound
+  const here = currentPane({ machine: machine(), pane, kind, cwd: process.cwd(), run: realRun, self: mine });
   if (here.pane === pane) return { pane, note: '' };
+  // #6651: the env pane was another agent's: bind the pane herdr shows this session in. Never move that pane's row or files:
+  // they are the other seat's. Later cb commands in this process map the env pane to it (rememberedPane)
+  if (here.stale) {
+    try { rememberPane(self, envPane, here.pane); } catch {}
+    return { pane: here.pane, note: `this shell's HERDR_PANE_ID (${envPane}) is another agent's pane: this session is in ${here.pane}, which cb uses from now on\n` };
+  }
   const [b] = await call('session_binding', { machine: machine(), pane });
   // another seat bound at the new pane: never take its row over. Any other refusal (an older board without cb.seat_move,
   // this pane bound under another name) leaves the old row, and the bind that follows binds the new pane
@@ -688,9 +701,9 @@ async function run(): Promise<unknown> {
       const idle = (r: any) => (r.last ? (Date.now() - +new Date(r.last.at)) / 60000 : Infinity);
       const open = rows.filter((r: any) => r.live || r.doing.length || r.queued || r.open_questions || r.unreachable || r.stuck);
       const out = open.map((r: any) => {
-        const head = `${r.actor}${r.role ? ` (${r.role})` : ''} ${r.live ? 'relay live' : 'no relay'}${r.pane ? ` · ${r.pane}` : ''} · idle ${dur(idle(r))}` +
+        const head = `${r.actor}${r.role ? ` (${r.role})` : ''} ${relayHead(r)}${r.pane ? ` · ${r.pane}` : ''} · idle ${dur(idle(r))}` +
           ` · ${r.queued} queued · ${r.done_24h} done 24h${r.open_questions ? ` · ${r.open_questions} asking Ahmed` : ''}` +
-          (r.stuck ? `  ⚠ stuck (${r.stuck})` : '') +
+          (r.stuck ? `  ⚠ stuck (${r.stuck === 'quota' ? quotaWords(r.quota_until) : r.stuck})` : '') +
           (!r.live && r.doing.length && idle(r) > 60 ? '  ⚠ holds work, gone quiet' : '');
         const drift = modelDrift(r); // #4786
         const u = r.unreachable; // #4860
@@ -754,8 +767,13 @@ async function run(): Promise<unknown> {
       const agentName = o.model?.trim().toLowerCase();
       const modelNote = agentName && isAgentKind(agentName)
         ? `--model takes a model such as gpt-6.1-sol, not the agent name ${agentName}: stored no model; cb iam ${args[0]} --model <model> to set it\n` : '';
+      // #6798: CB_AGENT naming no agent kind (a seat name pasted there) makes this seat's relay refuse to start. The bind
+      // goes ahead without it, as if unset, and says so with the fix; the value itself is never echoed. --agent stays checked
+      const envAgent = process.env.CB_AGENT?.trim();
+      const badEnv = !o.agent && envAgent && !isAgentKind(envAgent);
+      const agentNote = badEnv ? `warning: ${refusalWords(envAgent, { source: 'CB_AGENT' })}; until then this seat's relay does not start\n` : '';
       const p = await call('iam', iamArgs({ machine: machine(), pane: at, actor: args[0]!, project: args[1], role: o.role, area: o.area,
-        model: modelNote ? undefined : o.model, repo: o.repo, agent: o.agent }, process.env.CB_AGENT));
+        model: modelNote ? undefined : o.model, repo: o.repo, agent: o.agent }, badEnv ? undefined : process.env.CB_AGENT));
       // #4766: after the bind, on its own: a board rolled back past it has no cb.seat_effort (42883) and still binds
       if (o.effort !== undefined) {
         await call('seat_effort', { machine: machine(), pane: at, effort: o.effort }).catch((e: any) => { if (e.code !== '42883') throw e; });
@@ -765,8 +783,8 @@ async function run(): Promise<unknown> {
       const [b] = await call('session_binding', { machine: machine(), pane: at });
       const pack = b?.project ? packText(await call('mem_pack', { project: b.project, machine: machine(), area: b.area, role: b.role })) : '';
       const goals = b?.project ? goalsText(await call('goals_list', { project: b.project }) as any[]) : '';
-      return { json: { actor: p, machine: machine(), pane: at, project: b?.project ?? null, role: b?.role ?? null, area: b?.area ?? null, ...(modelNote ? { note: modelNote.trim() } : {}) },
-        out: `${modelNote}${here.note}this pane (${at}@${machine()}) is ${p}${b?.role ? ` as ${b.role}${b.area ? ` (area ${b.area})` : ''}` : ''}${b?.project ? `, working on ${b.project}` : ' (no project: add one, cb iam <name> <project>)'}${pack ? `\n\n${pack}` : ''}${goals ? `\n\n${goals}` : ''}${b?.role ? `\n\nYour role: cb role ${b.role}` : ''}` };
+      return { json: { actor: p, machine: machine(), pane: at, project: b?.project ?? null, role: b?.role ?? null, area: b?.area ?? null, ...(modelNote ? { note: modelNote.trim() } : {}), ...(agentNote ? { warning: agentNote.trim() } : {}) },
+        out: `${agentNote}${modelNote}${here.note}this pane (${at}@${machine()}) is ${p}${b?.role ? ` as ${b.role}${b.area ? ` (area ${b.area})` : ''}` : ''}${b?.project ? `, working on ${b.project}` : ' (no project: add one, cb iam <name> <project>)'}${pack ? `\n\n${pack}` : ''}${goals ? `\n\n${goals}` : ''}${b?.role ? `\n\nYour role: cb role ${b.role}` : ''}` };
     }
     case 'mem':
       return await mem();
@@ -1021,7 +1039,7 @@ ${body}`, json: pg };
       return { out: modelsShow(all), json: all };
     }
     case 'run':
-      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, params: runParams, wait: !!o.wait, json: !!o.json, actor });
+      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, train: o.train, params: runParams, wait: !!o.wait, json: !!o.json, actor });
     case 'jobs': {
       const named = args[0] ?? o.project;
       // a card's jobs are found whatever project this session is bound to
@@ -1254,6 +1272,12 @@ ${body}`, json: pg };
       if (!project) throw new Error('no project: say which (cb tick iris) or bind this session once (cb iam <name> <project>)');
       return await tick(project, actor);
     }
+    case 'verdict':
+      need(2, 'verdict GO|NO-GO|PASS|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]  |  cb verdict withdraw <id>   e.g. cb verdict GO 433 --sha <full head sha> -t 6643');
+      return await verdictCmd(args[0], args[1], o, sessionProject, actor);
+    case 'verdicts':
+      need(1, 'verdicts <pr> [-t <card>] [--repo <owner/name>]   e.g. cb verdicts 433');
+      return await verdictsCmd(args[0], o, sessionProject);
     case 'lock': {
       const [sub, name] = args;
       const show = (l: any) => `lock ${l.name}: ${l.holder ?? 'nobody'} holds it ${dur((Date.now() - +new Date(l.held_at)) / 60000)}${l.queue.length ? `, queue ${l.queue.join(', ')}` : ''}`;
