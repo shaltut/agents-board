@@ -1,0 +1,114 @@
+// #6867: one reading of this machine's health, for cb.host_report. Stdlib only, async (a relay's lock reads abandoned
+// after 15 s, so nothing here blocks), and no path or command line ever leaves it: disks are labelled, processes named.
+import os from 'node:os';
+import { execFile } from 'node:child_process';
+import { readFileSync, statfsSync } from 'node:fs';
+import { join } from 'node:path';
+
+export type Cpu = { idle: number; all: number };
+export type Proc = { name: string; kb: number };
+export type Disk = { label: string; free_gb?: number; total_gb?: number; free_pct?: number; error?: string };
+
+const QUICK = 5_000;
+const gb = (bytes: number) => +(bytes / 2 ** 30).toFixed(1);
+
+export function cpuTotals(): Cpu {
+  return os.cpus().reduce((a, c) => { const t = c.times; a.idle += t.idle; a.all += t.idle + t.user + t.nice + t.sys + t.irq; return a; }, { idle: 0, all: 0 });
+}
+
+/** CPU busy % since the previous reading on this machine; null with none, no time passed, or counters reset (a reboot). */
+export function busyPct(prev: Cpu | null, cur: Cpu): number | null {
+  if (!prev) return null;
+  const all = cur.all - prev.all, idle = cur.idle - prev.idle;
+  if (all <= 0 || idle < 0) return null;
+  return Math.round(100 * (1 - idle / all));
+}
+
+/** `tasklist /fo csv /nh`: the memory column's thousands separator follows the locale, so every non-digit goes. */
+export function parseTasklist(csv: string): Proc[] {
+  const out: Proc[] = [];
+  for (const line of csv.split(/\r?\n/)) {
+    const f = [...line.matchAll(/"((?:[^"]|"")*)"/g)].map((m) => m[1]!.replace(/""/g, '"'));
+    if (f.length < 5) continue;
+    out.push({ name: f[0]!.replace(/\.exe$/i, '').toLowerCase(), kb: Number(f[f.length - 1]!.replace(/\D/g, '')) || 0 });
+  }
+  return out;
+}
+
+/** `ps -eo comm=,rss=`: macOS gives the executable's full path, which can name a person; only its base name is kept. */
+export function parsePs(text: string): Proc[] {
+  const out: Proc[] = [];
+  for (const line of text.split('\n')) {
+    const m = /^\s*(.+?)\s+(\d+)\s*$/.exec(line);
+    if (m) out.push({ name: m[1]!.split('/').pop()!, kb: Number(m[2]) });
+  }
+  return out;
+}
+
+export function topProcesses(rows: Proc[], n = 5): { name: string; count: number; mb: number }[] {
+  const by = new Map<string, { name: string; count: number; kb: number }>();
+  for (const r of rows) { const g = by.get(r.name) ?? { name: r.name, count: 0, kb: 0 }; g.count++; g.kb += r.kb; by.set(r.name, g); }
+  return [...by.values()].sort((a, b) => b.kb - a.kb).slice(0, n).map((g) => ({ name: g.name, count: g.count, mb: Math.round(g.kb / 1024) }));
+}
+
+export function diskOf(label: string, path: string): Disk {
+  try {
+    const s = statfsSync(path), total = s.blocks * s.bsize, free = s.bavail * s.bsize;
+    return { label, free_gb: gb(free), total_gb: gb(total), free_pct: total ? Math.round(100 * free / total) : 0 };
+  } catch (e: any) { return { label, error: e?.code ?? 'unreadable' }; }
+}
+
+const run = (cmd: string, args: string[]) => new Promise<string>((res, rej) =>
+  execFile(cmd, args, { timeout: QUICK, windowsHide: true, maxBuffer: 8 << 20, encoding: 'utf8' }, (e, out) => (e ? rej(e) : res(out))));
+
+export async function processes(platform = process.platform): Promise<Proc[]> {
+  return platform === 'win32' ? parseTasklist(await run('tasklist', ['/fo', 'csv', '/nh'])) : parsePs(await run('ps', ['-eo', 'comm=,rss=']));
+}
+
+export async function worktreesOf(root: string): Promise<string[]> {
+  const out = await run('git', ['-C', root, 'worktree', 'list', '--porcelain']);
+  return [...out.matchAll(/^worktree (.+?)\r?$/gm)].map((m) => m[1]!);
+}
+
+/** A worktree's test cluster runs when its postmaster.pid names a live process (a crash leaves a stale file). */
+function clusterRuns(tree: string): boolean {
+  let pid: number;
+  try { pid = Number(readFileSync(join(tree, '.pgdata', 'postmaster.pid'), 'utf8').split(/\r?\n/)[0]); } catch { return false; }
+  if (!(pid > 0)) return false;
+  try { process.kill(pid, 0); return true; } catch (e: any) { return e?.code === 'EPERM'; }
+}
+
+export type ReadingInput = {
+  prev: Cpu | null;
+  disks: Record<string, string>; // label -> a folder on that volume
+  worktrees?: () => Promise<string[]>;
+  processes?: () => Promise<Proc[]>;
+};
+
+export async function takeReading(o: ReadingInput) {
+  const cpu = cpuTotals();
+  const [procs, trees] = await Promise.all([
+    (o.processes ?? (() => processes()))().catch(() => [] as Proc[]),
+    (o.worktrees ?? (async () => []))().catch(() => [] as string[]),
+  ]);
+  const total = os.totalmem(), free = os.freemem();
+  return {
+    cpu,
+    reading: {
+      platform: process.platform,
+      cpus: os.cpus().length,
+      mem_free_gb: gb(free), mem_total_gb: gb(total), mem_free_pct: Math.round(100 * free / total),
+      cpu_busy_pct: busyPct(o.prev, cpu),
+      loadavg: process.platform === 'win32' ? null : os.loadavg().map((x) => +x.toFixed(2)),
+      disks: Object.entries(o.disks).map(([label, path]) => diskOf(label, path)),
+      top: topProcesses(procs),
+      test_clusters: trees.filter(clusterRuns).length,
+    },
+  };
+}
+
+/** #6867: a Linux agent starts at nice 5 with OOM score 500, so under memory pressure the kernel takes an agent before the
+ *  relay, runner or supervisor (score 0). Raising one's own score needs no privilege; exec keeps the pid the pane knows. */
+export function linuxLaunch(line: string, platform = process.platform): string {
+  return platform === 'linux' ? `echo 500 > /proc/self/oom_score_adj 2>/dev/null; exec nice -n 5 ${line}` : line;
+}
