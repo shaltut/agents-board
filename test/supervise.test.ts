@@ -1601,3 +1601,14 @@ test('#6857: closing turned off between the plan and the close keeps the seat op
   const next = await tick(deps(sup, h.run));
   assert.ok(!next.some((l) => l.includes(B1)), next.join('\n'));
 });
+
+test('#6857 review: closing off still lets a seat on an old model restart (a restart closes through the same path)', async () => {
+  const { sql, sup } = await setup();
+  await sql`select cb.supervisor_rule_set('sv', 'close', 'false'::jsonb, 'ahmed')`;
+  await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 6, model: 'opus' });
+  const h = fakeHerdr();
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  const out = await tick(deps(sup, h.run));
+  assert.ok(has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
+  assert.deepEqual((await events(sql, 'restart')).map((e) => e.summary), ['restart sv-B1@macbook (opus to sonnet)']);
+});
