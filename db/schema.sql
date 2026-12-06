@@ -6866,7 +6866,8 @@ select cb._ensure_check('cb.runners', 'runners_mode_check', $c$mode in ('on', 'p
 -- digit in its stack's ports). setting_refused: why the runner could not run the board's setting at its last start
 -- (null = it ran it, or there is none); the page says so in words.
 select cb._ensure_check('cb.runners', 'runners_slots_set_check', $c$slots_set between 1 and 64$c$);
-select cb._ensure_check('cb.runners', 'runners_lanes_set_check', $c$lanes_set between 1 and 9$c$);
+-- #6424: a lane is no longer one digit of a port ({lane+N}): lanes go to the same 64 as slots (never above them, runner_limits_set)
+select cb._ensure_check('cb.runners', 'runners_lanes_set_check', $c$lanes_set between 1 and 64$c$);
 alter table cb.runners add column if not exists setting_refused text;
 -- #6388: what the runner says it can do in its hello ('pr': it runs a pull request; 'localmerge', #6652: it builds the PR head merged on
 -- the current main itself, the only kind of runner that now takes a PR job; 'fresh', #6438: it takes --fresh, a no-op on a localmerge
@@ -7738,7 +7739,7 @@ declare a text := cb.set_actor(actor); r cb.runners;
 begin
   if not cb._is_owner(a) then raise exception 'only Ahmed can change how many jobs a runner runs at once'; end if;
   if slots is not null and (slots < 1 or slots > 64) then raise exception 'slots must be 1 to 64'; end if;
-  if db_lanes is not null and (db_lanes < 1 or db_lanes > 9) then raise exception 'database lanes must be 1 to 9'; end if;
+  if db_lanes is not null and (db_lanes < 1 or db_lanes > 64) then raise exception 'database lanes must be 1 to 64'; end if;  -- #6424
   select * into r from cb.runners x where x.name = runner for update;
   if not found then raise exception 'no runner %: see cb jobs', runner; end if;
   slots := case when clear_slots then null else coalesce(slots, r.slots_set) end;

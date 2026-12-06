@@ -833,14 +833,19 @@ Set up, once, on the PC:
      the mark (`runner_hello`) and asks Docker before its first DB claim.
    - Ahmed's slot and lane numbers on the board's Runners page (#4527) win over these two when set: the runner reads
      them at start (a higher number takes the next restart, and a new slot's first job clones fresh; a lower one applies
-     at the next claim; slots 1-64, lanes 1-9). Clearing them there falls back to this file. A setting this file cannot
+     at the next claim; slots 1-64, lanes 1-64 and never above the slots). Clearing them there falls back to this file. A setting this file cannot
      take (more lanes than its `laneEnv` allows) keeps the file's counts; the runner's pane logs why and the page shows
      that it was refused. A board older than the runner has no setting: the runner runs this file's counts.
-   - `slots` (1-10) is how many jobs run at once; `dbLanes` (1-9, default 1, at most `slots`) is how many of them may
+   - `slots` (1-10) is how many jobs run at once; `dbLanes` (1-64, default 1, at most `slots`) is how many of them may
      be DB jobs. Each DB job holds a lane, and `{lane}` in its recipe's env values becomes that lane's number, so every
-     lane gets its own test stack: `"TEST_STACK_PROJECT": "cb-runner-it-{lane}"`, `"TEST_STACK_PG_PORT": "2544{lane}"`,
-     `"TEST_STACK_REDIS_PORT": "2638{lane}"`, `"TEST_STACK_S3_PORT": "2901{lane}"`. Keep lane ports off the old
-     single-stack ports (55432, 56379, 59000) and any stack you start by hand.
+     lane gets its own test stack: `"TEST_STACK_PROJECT": "cb-runner-it-{lane}"`. Write a port as `{lane+N}`, N plus
+     the lane (#6424): `"TEST_STACK_PG_PORT": "{lane+25440}"` gives lanes 1-16 the ports 25441-25456. A port glued as
+     `"2544{lane}"` works for lanes 1-9 only (lane 10 makes it 254410), and the runner refuses it past 9 lanes. The
+     runner checks every lane at start: each port 1-65535, no two lanes or two values on one port, and on Windows none
+     in 15435-16453 (the test clusters of other worktrees, `db/pg.ts`). A setting from the board that fails this keeps
+     runner.json's counts. On Windows it also reads the excluded port ranges (`netsh int ipv4 show excludedportrange
+     protocol=tcp`) once at start and gives no job to a lane with a port in one, saying so in its pane. Keep lane ports
+     off the old single-stack ports (55432, 56379, 59000) and any stack you start by hand.
    - Keep lane ports below 32768 (#4417). Docker Desktop binds a published port inside its Linux VM, where 32768-60999
      is the range the kernel hands to outgoing connections, so a fixed port in it is sometimes held by a connection at
      the moment a lane's `up` binds it: `failed to bind host port 0.0.0.0:<port>/tcp: address already in use`, and the
