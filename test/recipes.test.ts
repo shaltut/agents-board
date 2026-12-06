@@ -271,6 +271,10 @@ test('dbLanes above 1: a second DB recipe may write its own laneEnv values when 
     /projects.p.recipes.r2.env.TEST_STACK_PROJECT: lane 1 is "cb-runner-it-2", as lane 2 is in projects.p.recipes.r: two lanes would share a test stack/);
   // the other recipe's own {lane} rule still holds
   assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PROJECT: 'ihop-itest2' })), /recipes.r2.env.TEST_STACK_PROJECT: needs {lane}/);
+  // R1 on PR 497: another stack name on the same port of the same lane is two compose stacks up at once on one port (a template
+  // lane stays up while a job holds the lane); the same name and port is one stack and stays legal (checked at the top)
+  assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PG_PORT: '5544{lane}' })),
+    /projects.p.recipes.r2.env.TEST_STACK_PG_PORT: lane 1 is 55441, as it is in projects.p.recipes.r under another stack name: two stacks would share a port/);
   // and a recipe's value that is no lane's own: its range is checked as the first recipe's is
   assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PG_PORT: '{lane+65535}' })), /recipes.r2.env.TEST_STACK_PG_PORT: lane 1 makes it 65536, above 65535/);
   assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PG_PORT: '{lane+15440}' }), {}, 'win32'), /recipes.r2.env.TEST_STACK_PG_PORT: lane 1 makes it 15441, in 15435-16453/);

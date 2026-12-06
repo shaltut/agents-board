@@ -225,8 +225,10 @@ function checkLanePorts(projects: Record<string, Project>, laneEnv: string[], la
   const dbs = dbRecipes(projects);
   // #6883: a value (a stack name or a host port) belongs to one lane number only. Two DB recipes writing the same value for the
   // same lane is fine: one job holds a lane. A host port is also never two keys' (names are told apart by their key)
-  const taken = new Map<number, { n: string; lane: number; at: string }>(), names = new Map<string, { lane: number; at: string }>();
+  const taken = new Map<number, { n: string; lane: number; at: string; sig: string }>(), names = new Map<string, { lane: number; at: string }>();
   const who = (at: string, here: string) => (at === here ? '' : ` of ${at}`);
+  // the stack names a recipe writes in a lane: two recipes on one port of one lane are one stack only when these are the same
+  const sigOf = (env: Record<string, string>, l: number) => laneEnv.map((k) => fillLane(env[k]!, l)).filter((v) => hostPort(v) === null).join('|');
   for (const { at, env } of dbs) for (const n of laneEnv) {
     const tmpl = env[n]!, where = `${at}.env.${n}`;
     for (let l = 1; l <= lanes; l++) {
@@ -245,7 +247,8 @@ function checkLanePorts(projects: Record<string, Project>, laneEnv: string[], la
         fail(where, `lane ${l} makes it ${port}, in ${CLUSTERS[0]}-${CLUSTERS[1]}, the range the test clusters of other worktrees take (db/pg.ts): pick ports outside it`);
       const other = taken.get(port);
       if (other && (other.n !== n || other.lane !== l)) fail(where, `lane ${l} is ${port}, as ${other.n} is in lane ${other.lane}${who(other.at, at)}: two lanes would share a port`);
-      taken.set(port, { n, lane: l, at });
+      if (other && other.at !== at && other.sig !== sigOf(env, l)) fail(where, `lane ${l} is ${port}, as it is in ${other.at} under another stack name: two stacks would share a port`);
+      taken.set(port, { n, lane: l, at, sig: sigOf(env, l) });
     }
   }
 }
