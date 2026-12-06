@@ -92,7 +92,7 @@ function Limits({ r }: { r: Runner }) {
         <input className={cn(fieldClass, 'w-20 tabular-nums')} inputMode="numeric" value={gap} onChange={(e) => setGap(e.target.value)} aria-label="Seconds between database stack starts" />
       </label>
       <Button size="sm" type="submit" disabled={busy || bad}>Save</Button>
-      <Button size="sm" variant="ghost" type="button" disabled={busy} onClick={() => void save(null, null, null)}>Use the runner's own file</Button>
+      <Button size="sm" variant="ghost" type="button" disabled={busy} onClick={() => void save(null, null, null)}>Clear all three: use the runner's own file and 30 s</Button>
       <Button size="sm" variant="ghost" type="button" onClick={() => setOpen(false)}>Cancel</Button>
       <p className="basis-full text-xs text-muted-foreground">
         A lower number applies at once. A higher one takes effect when the runner restarts; a new slot's first job downloads the code fresh, and
