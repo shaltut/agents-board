@@ -114,7 +114,7 @@ function ProjectSettings({ project }: { project: string }) {
         <Stat label="Automatic backup" value={data.auto_backup ? 'On' : 'Off'} />
         <Stat label="For you" value={proj?.question_count ? plural(proj.question_count, 'question') : 'Nothing'} warn={!!proj?.question_count} />
       </dl>
-      <div role="tablist" aria-label="Settings" className="mb-6 flex flex-wrap gap-1 border-b">
+      <div role="tablist" aria-label="Settings" className="flex flex-wrap gap-1">
         {TABS.map(([id, l]) => (
           <button key={id} type="button" role="tab" id={`tab-${id}`} aria-selected={tab === id} aria-controls={`panel-${id}`} onClick={() => setTab(id)}
             className={cn('-mb-px border-b-2 px-3 py-2 text-sm', tab === id ? 'border-foreground font-medium' : 'border-transparent text-muted-foreground hover:text-foreground')}>
