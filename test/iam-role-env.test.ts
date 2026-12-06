@@ -71,3 +71,15 @@ test('cb verdict: a pane whose CB_ROLE may not record the kind is refused before
   assert.equal(run('NO-GO', 'R1@m', '').code, 0);
   assert.equal((await sql`select id from cb.verdicts`).length, 3);
 });
+
+// #6777: a name with a recent row keeps its old role when cb iam names none; with CB_ROLE set that would be another role's
+test('cb iam: no --role binds the pane\'s CB_ROLE, not the role a recent row of that name had', async () => {
+  await sql`select cb.iam('testbox', 'wR:pOld', 'PR9@testbox', 'demo', role => 'reviewer')`;
+  const r = cb(['iam', 'PR9@testbox', 'demo'], pane('wR:p9', { CB_ROLE: 'builder' }));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(await role('wR:p9'), 'builder');
+  // no CB_ROLE (the owner's terminal, a hand-started pane): the old behaviour, the recent row's role comes back
+  await sql`select cb.iam('testbox', 'wR:pOld2', 'PR10@testbox', 'demo', role => 'reviewer')`;
+  assert.equal(cb(['iam', 'PR10@testbox', 'demo'], pane('wR:p10')).code, 0);
+  assert.equal(await role('wR:p10'), 'reviewer');
+});
