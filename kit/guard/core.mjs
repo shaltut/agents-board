@@ -4922,12 +4922,19 @@ function tickPair(text, i, end, quoted, shell, depth) {
   const body = !raw.includes('\\') ? raw : raw.replace(quoted ? /\\([\x60\\$\x22])/g : /\\([\x60\\$])/g, '$1');
   return '$(' + (depth < TICK_DEEPEST ? bashTicks(body, shell, depth + 1) : body) + ')';
 }
-// an unquoted heredoc body: the outer shell expands its pairs wherever they stand, quotes being plain text there
-function tickBody(body, shell, depth) {
+// an unquoted heredoc body: the outer shell expands its pairs wherever they stand, quotes being plain text there. Where a shell reads the
+// body as its script, what the outer shell leaves (an escaped backtick, dollar or backslash, a joined line) is then that script's text
+// and is read as such (PR 441 round 2)
+function tickBody(body, shell, depth, shellReads) {
   let out = '', from = 0;
   for (let i = 0; i < body.length; i++) {
-    if (body[i] === '\\') i++;
-    else if (body[i] === '\x60') {
+    if (body[i] === '\\') {
+      if (shellReads && (body[i + 1] === '\x60' || body[i + 1] === '$' || body[i + 1] === '\\' || body[i + 1] === '\n')) {
+        out += body.slice(from, i) + (body[i + 1] === '\n' ? '' : body[i + 1]);
+        from = i + 2;
+      }
+      i++;
+    } else if (body[i] === '\x60') {
       const end = tickEnd(body, i);
       if (end < 0) break;
       out += body.slice(from, i) + tickPair(body, i, end, false, shell, depth);
@@ -4935,7 +4942,8 @@ function tickBody(body, shell, depth) {
       i = end;
     }
   }
-  return from ? out + body.slice(from) : body;
+  const left = from ? out + body.slice(from) : body;
+  return shellReads && depth < TICK_DEEPEST ? bashTicks(left, shell, depth + 1) : left;
 }
 function bashTicks(text, shell, depth = 0) {
   if (shell === 'powershell' || !text.includes('\x60')) return text;
@@ -4999,16 +5007,16 @@ function bashTicks(text, shell, depth = 0) {
         bodies.push({ doc, start: at, end: end[0] });
         at = end[1] + (text[end[1]] === '\r' ? 2 : 1);
       }
-      if (bodies.some((b) => b.doc.quoted)) {
+      if (bodies.length) {
         const header = text.slice(text.lastIndexOf('\n', docs[0].at) + 1, i);
         // a pipe or a joined line goes on after the bodies: the shell may stand there
         const next = TICK_GOES_ON.test(header) ? text.slice(at, (text.indexOf('\n', at) + 1 || text.length + 1) - 1) : '';
         const toShell = TICK_SHELL.test(header) || TICK_SHELL.test(next);
-        for (const b of bodies) b.shellReads = b.doc.quoted && toShell;
+        for (const b of bodies) b.shellReads = toShell;
       }
       for (const { doc, start, end, shellReads } of bodies) {
         const body = text.slice(start, end);
-        const read = !doc.quoted ? tickBody(body, shell, depth) : shellReads && depth < TICK_DEEPEST ? bashTicks(body, shell, depth + 1) : body;
+        const read = !doc.quoted ? tickBody(body, shell, depth, shellReads) : shellReads && depth < TICK_DEEPEST ? bashTicks(body, shell, depth + 1) : body;
         if (read !== body) put(start, end, read);
       }
       docs = [];
@@ -5025,10 +5033,14 @@ function bashTicks(text, shell, depth = 0) {
 // costs nothing (#4932). Returns the second text, or null where there is none to walk
 function ticksRead(written, shell) {
   if (!written.includes('\x60')) return null;
-  const named = [written, unhide(written.replace(/[\x22\x27]/g, ''))].some((t) => FRESH_NAME.test(t) || CODE_CARRIER.test(t) || FRESH_FIND_WORD.test(t) || /(?<![\w.-])env(?![\w.-])|win32|wmic/i.test(t));
-  if (!named) return null;
   const read = bashTicks(written, shell);
-  return read === written ? null : read;
+  if (read === written) return null;
+  // a name may stand only once bash has taken the escapes off a pair (a\<newline>t, b\\atch, ba\x22\x22tch): the gate looks at the second text too,
+  // with its line joins taken out, as the rules read it (PR 441 round 2)
+  const joined = joinLines(read);
+  const named = [written, unhide(written.replace(/[\x22\x27]/g, '')), read, joined, unhide(joined.replace(/[\x22\x27]/g, ''))]
+    .some((t) => FRESH_NAME.test(t) || CODE_CARRIER.test(t) || FRESH_FIND_WORD.test(t) || /(?<![\w.-])env(?![\w.-])|win32|wmic/i.test(t));
+  return named ? read : null;
 }
 const freshEnv = (raw, hosts, role = null, deployHost) => {
   const joined = joinLines(raw);

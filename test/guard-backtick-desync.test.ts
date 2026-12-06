@@ -46,3 +46,20 @@ test('#6622: nested pairs and long runs are judged in time', () => {
 test('#6622: the second reading is still walked for env in a backtick pair, by name or by path', () => {
   refusedAll(['echo "|env -i claude|"', 'echo "|/usr/bin/env -i claude|"', 'echo "|nohup env -u CB_ROLE claude|"'].map(row));
 });
+
+// PR 441 round 2: a launcher name that only appears once bash has taken the escapes off (a line join, a doubled backslash, an escaped quote
+// inside the pair) must still be read, and so must escaped pairs in an unquoted heredoc that a shell reads as its script
+test('#6622 round 2 B1: a name that appears only after bash unescapes the pair is still refused', () => {
+  refusedAll(['echo "|a\\\nt now|"', 'echo "|b\\\\atch|"', 'echo "|ba\\"\\"tch|"', 'echo "|a\\\nt now|" done', 'x=|b\\\\atch|; echo ok', 'echo |a\\\nt now|',
+    'cat <<EOF\n|a\\\nt now|\nEOF', 'cat <<EOF\n|b\\\\atch|\nEOF', 'echo "|su\\\ndo ls|"'].map(row));
+});
+
+test('#6622 round 2 B2: escaped pairs in an unquoted heredoc that a shell reads run in that shell', () => {
+  refusedAll(['bash <<EOF\n\\|batch\\|\nEOF', 'bash <<EOF\n\\|at now\\|\nEOF', 'cat <<EOF ¦ sh\n\\|batch\\|\nEOF', 'sh <<EOF\n\\$(batch)\nEOF', 'bash <<-EOF\n\t\\|at now\\|\n\tEOF',
+    'bash <<EOF\necho "\\|at now\\|"\nEOF', 'cat <<EOF ¦\n\\|batch\\|\nEOF\nbash'].map((s) => row(s).replaceAll('¦', '|'))); // ¦ stands for a pipe
+});
+
+test('#6622 round 2: escaped pairs in a heredoc no shell reads, and the same words unescaped, stay allowed', () => {
+  const ok = ['cat <<EOF\n\\|batch\\|\nEOF', 'cat <<EOF\n\\|at now\\|\nEOF', 'echo "|a\\\nb|"', 'echo "|b\\\\ar|"', 'bash <<EOF\n\\|date\\|\nEOF', 'cat <<EOF > notes.md\nrun \\|batch\\| later\nEOF'].map(row);
+  for (const role of ROLES) for (const c of ok) assert.equal(ask(c, role, 'bash').allow, true, `${role}: ${c}: ${ask(c, role, 'bash').reason}`);
+});
