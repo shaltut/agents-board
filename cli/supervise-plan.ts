@@ -34,7 +34,7 @@ export type State = { project: string; squad: Squad; supervised: boolean;
   sessions: Session[] };
 export type Kept = Record<string, number>;
 /** #6857: the supervisor's rules a project may set (cb._supervisor_rule_defs): on/off switches and minutes. */
-export type Rules = Partial<{ start: boolean; close: boolean; restore: boolean; restart: boolean;
+export type Rules = Partial<{ start: boolean; close: boolean; restore: boolean; restart: boolean; paused: boolean;
   close_after_min: number; restore_every_min: number; restart_after_min: number; wind_down_after_min: number }>;
 // launched: names this supervisor run started or restored that the board has not yet seen live
 // herdrStatus: herdr's agent_status per herdr name (idle, working, blocked, done, unknown); only READY may be closed
