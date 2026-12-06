@@ -44,6 +44,10 @@ export async function verdictCmd(kindArg: string | undefined, prArg: string | un
   // read exactly (as cb.verdict_add): NO-GO also as NOGO or NO GO, any case; a G-O or No_Go is refused
   const typed = String(kindArg ?? '').trim().toUpperCase(), kind = typed === 'NOGO' || typed === 'NO GO' ? 'NO-GO' : typed;
   if (!KINDS.includes(kind)) throw new Error(`usage: cb verdict GO|NO-GO|PASS|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]; "${kindArg ?? ''}" is not a kind`);
+  // #6817: the pane's guard role (CB_ROLE) must be the kind's role too: a seat re-bound with cb iam is still its old role to the guard
+  const need = kind === 'GO' || kind === 'NO-GO' ? 'reviewer' : kind === 'PASS' ? 'qa' : null, paneRole = process.env.CB_ROLE?.trim().toLowerCase();
+  if (need && paneRole && paneRole !== need)
+    throw new Error(`CB_ROLE is ${paneRole} (this pane's command guard role), but a ${kind} is a ${need} seat's: restart the seat with that role (cb squad up); cb iam --role does not change the guard`);
   const sha = String(o.sha ?? '').trim().toLowerCase();
   if (!SHA.test(sha)) throw new Error('give --sha <the full 40-character head sha you reviewed> (gh pr view <pr> --json headRefOid)');
   const t = await target(prArg, o, project);
