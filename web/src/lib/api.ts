@@ -85,7 +85,7 @@ export async function get<T>(path: string): Promise<T> {
 
 /** Functions without an actor argument: rpc() must not add one (Postgres then finds no function by that name and
  *  arguments). test/settings-web.test.ts checks the list against db/schema.sql. */
-export const NO_ACTOR = new Set(['page_get', 'digest', 'seen', 'goal_opened', 'goal_preview', 'goal_propose',
+export const NO_ACTOR = new Set(['page_get', 'page_list', 'digest', 'seen', 'goal_opened', 'goal_preview', 'goal_propose',
   'squad_page', 'squad_options', 'role_text_page', 'github_watches', 'project_role_page', 'project_state_preview'])
 
 /** Every write goes through the same cb.* SQL functions the agents use. The UI acts as "ahmed". */
@@ -151,8 +151,25 @@ export const useAsks = (project?: string) =>
 export { qs }
 
 /** A card's design page (cb.page_get): null until someone writes it. approved_* is what Ahmed approved. */
-export interface DesignPage { version: number; body: string; updated_by: string; updated_at: string; approved_version: number | null; approved_body: string | null; approved_by: string | null; approved_at: string | null }
+export interface DesignPage { version: number; body: string; updated_by: string; updated_at: string; approved_version: number | null; approved_body: string | null; approved_by: string | null; approved_at: string | null
+  project: string; task_id: number | null; area: string | null
+  /** who approved approved_version, when, and in which question (#6858); null for an approval from before #6858 */
+  approval: { by: string; at: string; q: number | null } | null
+  versions: PageVersion[] }
+export interface PageVersion { version: number; updated_by: string; updated_at: string; approved_by: string | null; approved_at: string | null; approved_q: number | null }
 export const usePage = (task: number, on: boolean) =>
   useQuery({ queryKey: ['page', task], enabled: on, queryFn: () => rpc<DesignPage | null>('page_get', { task: String(task) }) })
+/** One version of a card page or an area page (the Pages library, #6858). */
+export type PageRef = { task: number } | { area: string; project: string }
+export const usePageAt = (ref: PageRef | null, version?: number) =>
+  useQuery({ queryKey: ['page', ref, version ?? null], enabled: !!ref,
+    queryFn: () => rpc<DesignPage | null>('page_get', { ...(ref && 'task' in ref ? { task: String(ref.task) } : ref), version }) })
+export type PageState = 'draft' | 'waiting' | 'approved' | 'changed'
+export interface PageRow { project: string; task_id: number | null; title: string | null; status: string | null; stage: string | null; area: string | null
+  version: number; updated_by: string; updated_at: string; approved_version: number | null; approved_at: string | null; approved_q: number | null
+  question: number | null; state: PageState }
+export const usePageList = (project?: string, q?: string, state?: PageState) =>
+  useQuery({ queryKey: ['pages', project, q, state], placeholderData: (d) => d,
+    queryFn: () => rpc<PageRow[]>('page_list', { project, q: q || undefined, state }) })
 export const useDigest = (project: string | undefined, on: boolean) =>
   useQuery({ queryKey: ['digest', project], enabled: on && !!project, refetchInterval: 60_000, queryFn: () => rpc<string[]>('digest', { project }) })
