@@ -131,7 +131,9 @@ function Reader({ at, row }: { at: PageRef; row?: PageRow }) {
   const [mode, setMode] = useState<'read' | 'compare' | 'edit' | 'approve'>('read')
   if (isLoading) return <p className="text-sm text-muted-foreground">Loading the page…</p>
   if (isError || !page) return <p className="text-sm text-muted-foreground">{isError ? 'The page could not be loaded. Reload to try again.' : 'This page does not exist.'}</p>
+  // the state comes from the list row; a page outside the current filter has none, so Edit and Approve wait for it
   const waiting = row?.state === 'waiting'
+  const locked = !row || waiting
   const view: DesignPage = shown != null && shown !== page.version && old ? old : page
   const refresh = () => Promise.all([qc.invalidateQueries({ queryKey: ['page'] }), qc.invalidateQueries({ queryKey: ['pages'] })])
   const target = 'task' in at ? { task: String(at.task) } : at
@@ -158,9 +160,9 @@ function Reader({ at, row }: { at: PageRef; row?: PageRow }) {
 
       {mode === 'read' && (
         <div className="mb-4 flex flex-wrap gap-2">
-          {!waiting && view.version === page.version && <Button size="sm" variant="outline" onClick={() => setMode('edit')}>Edit</Button>}
+          {!locked && view.version === page.version && <Button size="sm" variant="outline" onClick={() => setMode('edit')}>Edit</Button>}
           {page.versions.length > 1 && <Button size="sm" variant="outline" onClick={() => setMode('compare')}>Compare versions</Button>}
-          {owner && !waiting && page.approved_version !== view.version && <Button size="sm" onClick={() => setMode('approve')}>Approve v{view.version}</Button>}
+          {owner && !locked && page.approved_version !== view.version && <Button size="sm" onClick={() => setMode('approve')}>Approve v{view.version}</Button>}
         </div>
       )}
       {mode === 'approve' && <Approve target={target} version={view.version} done={async () => { setMode('read'); await refresh() }} />}
