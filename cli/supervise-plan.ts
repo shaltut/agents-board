@@ -25,6 +25,7 @@ export type State = { project: string; squad: Squad; supervised: boolean;
   // #4559 slice 3: a supervised squad's project that gets no work (disabled, archived), and since when
   winding_down?: boolean; state_at?: string | null;
   state?: string; // the project's own: enabled, disabled or archived; absent (an older board): enabled
+  rules?: Rules; // #6857: Ahmed's rules for this project; absent (an older board) or a rule missing: today's constant
   // builder and reviewer: per repo (#3703); owner: per area
   waiting: { builder: Record<string, number>; reviewer: Record<string, number>; qa: number; investigator: number; architect: number; owner: Record<string, number> };
   // #4593 review 100 F1: of the waiting cards, those kept for an agent (for: labels), by the agents named ("codex",
@@ -32,6 +33,9 @@ export type State = { project: string; squad: Squad; supervised: boolean;
   kept?: { builder?: Record<string, Kept>; reviewer?: Record<string, Kept>; qa?: Kept; investigator?: Kept; architect?: Kept; owner?: Record<string, Kept> };
   sessions: Session[] };
 export type Kept = Record<string, number>;
+/** #6857: the supervisor's rules a project may set (cb._supervisor_rule_defs): on/off switches and minutes. */
+export type Rules = Partial<{ start: boolean; close: boolean; restore: boolean; restart: boolean;
+  close_after_min: number; restore_every_min: number; restart_after_min: number; wind_down_after_min: number }>;
 // launched: names this supervisor run started or restored that the board has not yet seen live
 // herdrStatus: herdr's agent_status per herdr name (idle, working, blocked, done, unknown); only READY may be closed
 // safeToClose (#4002): per session (actor), its agent adapter's answer, which then decides instead of herdrStatus; a
@@ -60,8 +64,10 @@ export type TickPlan = { restore: Launch[]; start: Launch[]; close: string[]; no
 export const WIND_DOWN_AFTER = 10 * 60_000;
 /** Whether a seat has been quiet that long, counted from the project's state change at the earliest: every seat has
  *  that long after a disable to reach a safe point. */
-export const windDownQuiet = (s: Pick<Session, 'last_event'>, stateAt: string | null | undefined, now: number) =>
-  !!s.last_event && now - Math.max(Date.parse(s.last_event), stateAt ? Date.parse(stateAt) : 0) >= WIND_DOWN_AFTER;
+export const windDownQuiet = (s: Pick<Session, 'last_event'>, stateAt: string | null | undefined, now: number, rules?: Rules) =>
+  !!s.last_event && now - Math.max(Date.parse(s.last_event), stateAt ? Date.parse(stateAt) : 0) >= minutes(rules?.wind_down_after_min, WIND_DOWN_AFTER);
+/** #6857: a rule's minutes in ms; a rule not set (or not a number, from a board that sends something else) is the constant. */
+const minutes = (min: number | undefined, otherwise: number) => typeof min === 'number' && min > 0 ? min * 60_000 : otherwise;
 
 /** herdr agent_status values that mean ready for input; an unfocused pane stays `done` after its turn, never `idle`. */
 export const READY = new Set(['idle', 'done']);
@@ -165,6 +171,9 @@ export function planTick(i: TickInput): TickPlan {
   const plan: TickPlan = { restore: [], start: [], close: [], notes: [], leaving: [], restart: [], refused: [], settled: [] };
   if (!state.supervised && !state.winding_down) return plan;
   const { squad, project } = state;
+  const r = state.rules ?? {}, on = (k: 'start' | 'close' | 'restore' | 'restart') => r[k] !== false;
+  const closeAfter = minutes(r.close_after_min, CLOSE_AFTER), restoreEvery = minutes(r.restore_every_min, RESTORE_EVERY);
+  const restartAfter = minutes(r.restart_after_min, RESTART_AFTER);
   const by = new Map(state.sessions.map((s) => [s.actor, s]));
   const machineOf = (n: string) => n.split('@')[1];
   const isMac = (n: string) => machineOf(n) === MAC || squad.machines[machineOf(n)]?.herdr === MAC;
@@ -194,7 +203,7 @@ export function planTick(i: TickInput): TickPlan {
       if (s.role === 'lead' || !(mine.has(s.actor) || i.pastSeats?.has(s.actor))) continue;
       if (s.bound && s.bound !== project) continue; // it moved to another project and only holds a card here
       if (isLive(s.actor) && !s.closing && !s.jobs_running && !herdrDown.has(machineOf(s.actor)) && safe(s.actor)
-        && windDownQuiet(s, state.state_at, now)) plan.close.push(s.actor);
+        && windDownQuiet(s, state.state_at, now, r)) plan.close.push(s.actor);
     }
     return plan;
   }
@@ -208,13 +217,13 @@ export function planTick(i: TickInput): TickPlan {
   const leaving = new Set(state.sessions.filter((s) => s.role !== 'lead' && !wantedNames.has(s.actor) && !!i.pastSeats?.has(s.actor)
     && (isLive(s.actor) || s.holds > 0)).map((s) => s.actor));
 
-  for (const w of wanted) {
+  for (const w of on('restore') ? wanted : []) {
     const s = by.get(w.name);
     if (!s || !s.holds || isLive(w.name) || herdrDown.has(machineOf(w.name))) continue;
     if (s.down_again_since_bind) continue; // down again after a restore: a person restores it; no loop until it binds again
     const since = s.last_restore ? now - Date.parse(s.last_restore) : Infinity;
     if (s.last_restore_failed) { if (since < RETRY_AFTER) continue; } // it never started: tried again after 10 minutes
-    else if (since < RESTORE_EVERY) {
+    else if (since < restoreEvery) {
       if (!s.down_again_logged) plan.notes.push({ what: 'down_again', session: w.name });
       continue;
     }
@@ -259,7 +268,7 @@ export function planTick(i: TickInput): TickPlan {
     for (const s of mine.filter(idle)) cover(s.agent ?? 'claude');
     for (const w of pending) cover(wantAgent(w));
     let n = g.names.length - liveCount;
-    const startable = (w: (typeof wanted)[number]) => !isLive(w.name) && !restored.has(w.name) && !by.get(w.name)?.holds && ok(w.name) && room(w.name)
+    const startable = (w: (typeof wanted)[number]) => on('start') && !isLive(w.name) && !restored.has(w.name) && !by.get(w.name)?.holds && ok(w.name) && room(w.name)
       && !plan.start.some((l) => l.name === w.name);
     const start = (w: (typeof wanted)[number]) => { plan.start.push(launchFor(project, squad, w)); take(w.name); n--; };
     for (const k of Object.keys(left)) for (const w of g.names) {
@@ -271,23 +280,23 @@ export function planTick(i: TickInput): TickPlan {
       if (startable(w)) { start(w); anyLeft--; }
     }
     // #4806: with no stages the board cannot say what waits for a seat, and nothing would start it again: it stays open
-    if (state.pipeline === false) continue;
+    if (state.pipeline === false || !on('close')) continue;
     // a seat stays open while work it could take waits; kept work for another agent does not keep it
     const wanted4 = (agent: string) => anyWait || Object.keys(keptWait).some((k) => fits(agent, k));
     for (const w of g.names) {
       const s = by.get(w.name);
       if (s && !wanted4(s.agent ?? 'claude') && !herdrDown.has(machineOf(w.name)) && idle(s) && safe(w.name)
-        && s.last_event && now - Date.parse(s.last_event) >= CLOSE_AFTER) plan.close.push(w.name);
+        && s.last_event && now - Date.parse(s.last_event) >= closeAfter) plan.close.push(w.name);
     }
   }
-  let closesLeft = LEAVING_CLOSES;
+  let closesLeft = on('close') ? LEAVING_CLOSES : 0;
   for (const n of leaving) {
     const s = by.get(n)!;
     if (!wanted.length) plan.leaving.push({ session: n, why: 'empty' }); // a squad with no seats besides the lead: likely a bad save
     else if (!Object.hasOwn(squad.machines, machineOf(n))) plan.leaving.push({ session: n, why: 'machine' }); // its herdr is unknown
     else if (!isLive(n)) plan.leaving.push({ session: n, why: 'down' });
     else if (!idle(s)) { if (!s.closing) plan.leaving.push({ session: n, why: 'busy' }); } // closing: a close is under way
-    else if (closesLeft > 0 && !herdrDown.has(machineOf(n)) && safe(n) && s.last_event && now - Date.parse(s.last_event) >= CLOSE_AFTER) { plan.close.push(n); closesLeft--; }
+    else if (closesLeft > 0 && !herdrDown.has(machineOf(n)) && safe(n) && s.last_event && now - Date.parse(s.last_event) >= closeAfter) { plan.close.push(n); closesLeft--; }
   }
   // #4332 (Q2970): a squad seat running another agent or model than its seat names now is closed and started on the new
   // one, once idle (holding nothing, ready in herdr) and quiet 5 minutes; busy, it waits. Squad seats only: never the
@@ -304,11 +313,12 @@ export function planTick(i: TickInput): TickPlan {
     // the setting's words, also what restartTried keys on: a later effort is another setting
     const to = runsOn(spec) + (spec.effort || moved ? ` effort ${spec.effort ?? 'default'}` : '');
     if (!onOldSetting(s, spec)) { if (i.restartTried?.has(w.name)) plan.settled.push(w.name); continue; }
+    if (!on('restart')) continue; // #6857: off: no restart and no refusal said; a seat seen settled is still forgotten
     if (closing.has(w.name) || i.restartTried?.get(w.name) === to) continue;
     const l = launchFor(project, squad, w), why = i.startProblem?.(l) ?? null;
     if (why) { plan.refused.push({ session: w.name, to, why }); continue; }
     if (restartsLeft <= 0 || startsLeft <= 0 || !idle(s) || !safe(w.name) || !ok(w.name) || i.launched.has(w.name)
-      || !s.last_event || now - Date.parse(s.last_event) < RESTART_AFTER) continue;
+      || !s.last_event || now - Date.parse(s.last_event) < restartAfter) continue;
     const agent = s.agent ?? 'claude';
     const from = (s.model ? runsOn({ agent, model: s.model }) : agent) + (moved ? ` effort ${s.effort}` : '');
     plan.restart.push({ launch: l, from, to });
