@@ -813,6 +813,11 @@ runner offers the recipe, or for a session whose role the project's squad does n
 "Run again" needs no seat): that session runs the check itself, in its own worktree (own `CB_TEST_DB`,
 `--test-concurrency=1`).
 
+The board never queues the same check twice (#6802): `cb.job_add` returns the job already waiting or running with the same
+project, repo, recipe, sha, parameters and train (any requester, any pin), or one that passed at that sha in the last 3 hours,
+and adds the caller to its `followers` (told its end). A `--pr` or `--train` job is reused only while it waits; failed and
+cancelled jobs never are; `--fresh` always queues a new run.
+
 Set up, once, on the PC:
 
 1. Copy `docs/ops/runner.example.json` to `~/.claude-board/runner.json` (or point `CB_RUNNER_CONFIG` at it). Set

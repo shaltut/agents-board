@@ -6848,6 +6848,9 @@ alter table cb.jobs add column if not exists retry_of bigint references cb.jobs(
 -- #6647: a train: the pull requests whose heads the runner merges onto the default branch's tip, in this order, before it runs the
 -- recipe once. null = not a train. sha then holds all zeros and pr is null
 alter table cb.jobs add column if not exists train int[];
+-- #6802: the sessions that asked for this same check while it waited or ran (cb.job_add returned this job instead of a duplicate):
+-- each is told its end, as the requester is. Never the requester itself
+alter table cb.jobs add column if not exists followers text[] not null default '{}';
 create index if not exists jobs_finished_idx on cb.jobs (finished_at desc) where finished_at is not null;
 -- mode: on, paused (stays until resumed) or draining (a pause before a restart: runner_hello ends it). slots/db_lanes:
 -- what the runner reported at start (null: a runner from before #4527). slots_set/lanes_set: Ahmed's board setting, the
@@ -6885,6 +6888,7 @@ create table if not exists cb.job_holds (
 drop function if exists cb._is_runner cascade;
 drop function if exists cb._runner_only cascade;
 drop function if exists cb._job_tell cascade;
+drop function if exists cb._job_tell_one cascade;
 drop function if exists cb.job_add cascade;
 drop function if exists cb._runner_live cascade;
 drop function if exists cb._need_runner cascade;
@@ -6935,10 +6939,19 @@ end $$;
 -- Best effort: an unknown requester (session gone, no events) must not stop the job from ending.
 -- data.task (#3221 review M3): the job's card, so the relay never holds a P0 card's result (data, not task_id: a job
 -- result is no activity on the card for the stall and ping clocks).
-create function cb._job_tell(j cb.jobs, untrusted boolean default false) returns void language plpgsql as $$
+-- #6802: the requester and each follower get the same message; quiet (who ended it, e.g. a cancel) is not told.
+create function cb._job_tell(j cb.jobs, untrusted boolean default false, quiet text default null) returns void language plpgsql as $$
+declare who text;
+begin
+  for who in select w from unnest(array[j.requester] || j.followers) with ordinality u(w, i) where w is distinct from quiet group by w order by min(i) loop
+    perform cb._job_tell_one(j, who, untrusted);
+  end loop;
+end $$;
+
+create function cb._job_tell_one(j cb.jobs, who text, untrusted boolean) returns void language plpgsql as $$
 declare new_id bigint;
 begin
-  new_id := cb.tell(j.requester,
+  new_id := cb.tell(who,
     format('job #%s %s%s at %s: %s%s. %s%s', j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
            case when j.train is not null then 'train ' || array_to_string(j.train, ',') when j.pr is not null then format('PR #%s', j.pr) else left(j.sha, 7) end, j.state,
            case when j.exit_code is not null then format(' (exit %s)', j.exit_code) else '' end,
@@ -7153,6 +7166,12 @@ begin
 end $$;
 
 -- repo null: cb._repo of the actor in this project (its latest session there, else the project's home repo).
+-- #6802: the same check already queued or running (project, repo, recipe, sha, params and train; a pin to another runner is still the
+-- same check), whoever asked, is returned instead of a new job, and so is one that passed at the same sha in the last 3 hours: the
+-- caller is added to its followers (told its end) and the reply says same and its state. A PR or train job is reused only while
+-- queued: the runner reads the heads when the job starts, so a running or ended one may have tested heads the caller has moved past
+-- (the board does not know the heads). Never a failed, errored or cancelled job. --fresh always queues a new run (on a commit it means
+-- only that; the runner's fresh flag stays a PR job's). Decided under the queue lock, so two calls at once make one job.
 create function cb.job_add(project text, recipe text, sha text, params jsonb default '{}', task_id bigint default null, actor text default null,
                            repo text default null, pin text default null, pr int default null, fresh boolean default false, train jsonb default null, train_files jsonb default null)
 returns jsonb language plpgsql as $$
@@ -7186,10 +7205,31 @@ begin
   r := coalesce(nullif(trim(repo), ''), cb._repo(a, p));
   perform cb._job_check(p, r, recipe, params);
   pin := nullif(trim(coalesce(pin, '')), '');
-  -- #6438: --fresh is for a PR job: a stale merge ref ends it failed
-  if coalesce(fresh, false) and pr is null then raise exception '--fresh goes with --pr: a commit has no merge ref to be stale'; end if;
-  perform cb._need_runner(p, r, recipe, params, pin, pr, fresh => coalesce(fresh, false), train => train is not null); -- named: both are booleans after pr
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh, train) values (p, r, recipe, params, sha, a, task_id, pin, pr, coalesce(fresh, false), t)
+  -- #6438: --fresh on a PR job: a stale merge ref ends it failed (the runner's flag). #6802: on a commit it only forces a new run
+  fresh := coalesce(fresh, false);
+  perform cb._need_runner(p, r, recipe, params, pin, pr, fresh => fresh and pr is not null, train => train is not null); -- named: both are booleans after pr
+  perform pg_advisory_xact_lock(hashtext('cb-job-queue'));
+  if not fresh then
+    -- two reads, so each uses its index (jobs_open_idx, jobs_finished_idx) on a long job history
+    select * into j from cb.jobs x
+     where x.state in ('queued', 'running') and (x.state = 'queued' or (pr is null and t is null))
+       and x.project = p and x.repo = r and x.recipe = recipe and x.sha = sha and x.params = params
+       and x.pr is not distinct from pr and x.train is not distinct from t
+     order by x.id desc limit 1;
+    if not found and pr is null and t is null then
+      select * into j from cb.jobs x
+       where x.finished_at > now() - interval '3 hours' and x.state = 'passed'
+         and x.project = p and x.repo = r and x.recipe = recipe and x.sha = sha and x.params = params and x.pr is null and x.train is null
+       order by x.finished_at desc, x.id desc limit 1;
+    end if;
+    if found then
+      if j.state in ('queued', 'running') and j.requester <> a and not (a = any(j.followers)) then -- an ended one tells no one again
+        update cb.jobs x set followers = x.followers || a where x.id = j.id returning * into j;
+      end if;
+      return cb._job_reply(j) || jsonb_build_object('same', true, 'state', j.state);
+    end if;
+  end if;
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh, train) values (p, r, recipe, params, sha, a, task_id, pin, pr, fresh and pr is not null, t)
   returning * into j;
   perform pg_notify('cb_jobs', j.id::text);
   return cb._job_reply(j);
@@ -7244,7 +7284,8 @@ begin
   update cb.jobs x set state = 'cancelled', summary = 'cancelled by ' || a, finished_at = now() where x.id = id returning x.* into j;
   perform pg_notify('cb_jobs', id::text);
   -- a lead or Ahmed cancelled it: the requester may be waiting on its end. Last: cb.tell sets the actor to runner.
-  if j.requester is distinct from a then perform cb._job_tell(j); end if;
+  -- #6802: and whoever followed it, whoever cancelled it (that one is not told)
+  perform cb._job_tell(j, false, a);
 end $$;
 
 -- #6430: cancel queued jobs in bulk, with job_cancel's permissions per job (the requester, the project's lead, Ahmed from the
@@ -7254,7 +7295,7 @@ end $$;
 create function cb.job_cancel_many(sha text default null, task_id bigint default null, stale boolean default false, actor text default null)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
-declare a text := cb.set_actor(actor); j cb.jobs; gone jsonb := '[]'::jsonb; kept jsonb := '[]'::jsonb; who text; ids text; one jsonb;
+declare a text := cb.set_actor(actor); j cb.jobs; gone jsonb := '[]'::jsonb; kept jsonb := '[]'::jsonb; who text; ids text; one jsonb; fol jsonb := '[]'::jsonb;
         asked boolean := coalesce(stale, false);
 begin
   if (sha is not null)::int + (task_id is not null)::int + asked::int <> 1 then raise exception 'give one of --sha, --card or --mine-stale'; end if;
@@ -7274,6 +7315,7 @@ begin
       update cb.jobs x set state = 'cancelled', summary = 'cancelled by ' || a, finished_at = now() where x.id = j.id;
       perform pg_notify('cb_jobs', j.id::text);
       gone := gone || one;
+      fol := fol || (select coalesce(jsonb_agg(jsonb_build_object('who', w, 'id', j.id)), '[]'::jsonb) from unnest(j.followers) w); -- #6802
     else
       kept := kept || one;
     end if;
@@ -7283,6 +7325,14 @@ begin
                     from jsonb_array_elements(gone) g where g ->> 'requester' is distinct from a group by 1 loop
     begin
       perform cb.tell(who, format('%s cancelled your queued job(s) %s', a, ids), 'runner');
+    exception when others then null;
+    end;
+  end loop;
+  -- #6802: and each session that followed one of them (cb.job_add gave it that job instead of a duplicate)
+  for who, ids in select f ->> 'who', string_agg('#' || (f ->> 'id'), ', ' order by (f ->> 'id')::bigint)
+                    from jsonb_array_elements(fol) f where f ->> 'who' is distinct from a group by 1 loop
+    begin
+      perform cb.tell(who, format('%s cancelled queued job(s) %s that you followed: queue the check again if you still need it', a, ids), 'runner');
     exception when others then null;
     end;
   end loop;

@@ -1,0 +1,174 @@
+// #6802: cb.job_add returns the job already queued or running for the same check (project, repo, recipe, sha, parameters, train),
+// whoever asked, and one that passed at the same sha within 3 hours, instead of queueing a duplicate. A PR or train job is reused
+// only while queued (its heads are read when it starts). Never a failed or cancelled one; --fresh always queues a new run. Whoever
+// followed a job is told its end, as its requester is.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { postgres, freshDb, TEST_URL } from './helpers.ts';
+import { runCb } from './cb-run.ts';
+
+const clients: any[] = [];
+after(() => Promise.all(clients.map((c) => c.end())));
+const conn = (app: string) => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: app } }); clients.push(c); return c; };
+const RECIPES = [{ project: 'demo', recipe: 'test', params: { files: { min: 0, max: 20 } }, db: false }];
+
+async function setup() {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}, "reviewer": {}, "qa": {}}}'::jsonb where slug = 'demo'`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values
+    ('mac','p2','B1@mac','demo','builder'), ('mac','p3','R1@mac','demo','reviewer'), ('mac','p4','Q1@mac','demo','qa')`;
+  const runner = conn('cb-runner/pc');
+  const hello = (name: string) => runner`select cb.runner_hello(${name}, 'http://127.0.0.1:1', ${runner.json(RECIPES as any)}, caps => ${runner.json(['pr', 'localmerge', 'fresh', 'train'])})`;
+  await hello('pc'); await hello('pc2');
+  const session = conn('claude-session');
+  type Add = { sha?: string | null; files?: string[]; pr?: number | null; pin?: string | null; fresh?: boolean; train?: number[] | null; recipe?: string; repo?: string | null };
+  const add = (actor: string, o: Add = {}) => {
+    const train = o.train ? session.json(o.train) : null;
+    const files = o.train ? session.json(Object.fromEntries(o.train.map((n) => [String(n), [`f${n}.ts`]]))) : null;
+    return session`select cb.job_add('demo', ${o.recipe ?? 'test'}, ${o.sha === undefined ? 'abcdef1234' : o.sha}, ${session.json({ files: o.files ?? ['a.test.ts'] })}, null, ${actor},
+      ${o.repo ?? null}, ${o.pin ?? null}, ${o.pr ?? null}::int, ${o.fresh ?? false}, ${train}, ${files}) as r`.then((r: any) => r[0].r);
+  };
+  const claim = (name = 'pc') => runner`select cb.job_claim(${name}, true) as j`.then((r: any) => r[0].j);
+  const finish = (id: number, state: string, name = 'pc') => runner`select cb.job_finish(${id}, ${name}, ${state}, ${state === 'passed' ? 0 : 1}, 'x')`;
+  const count = async () => Number((await sql`select count(*) from cb.jobs`)[0].count);
+  return { sql, session, runner, add, claim, finish, count };
+}
+
+test('the same check queued by another seat is that job: no second row, the reply says so', async () => {
+  const { add, count } = await setup();
+  const a = await add('B1@mac');
+  assert.equal(a.same, undefined, 'a new job is no reuse');
+  const b = await add('R1@mac');
+  assert.equal(b.id, a.id);
+  assert.equal(b.same, true);
+  assert.equal(b.state, 'queued');
+  assert.equal((await add('B1@mac')).id, a.id, 'the requester again too');
+  assert.equal(await count(), 1);
+});
+
+test('a running job is reused; another file list (or the same files in another order) or another sha is not', async () => {
+  const { add, claim, count } = await setup();
+  const a = await add('B1@mac', { files: ['a.test.ts', 'b.test.ts'] });
+  await claim();
+  const b = await add('Q1@mac', { files: ['a.test.ts', 'b.test.ts'] });
+  assert.deepEqual([b.id, b.same, b.state], [a.id, true, 'running']);
+  assert.notEqual((await add('Q1@mac', { files: ['b.test.ts', 'a.test.ts'] })).id, a.id, 'a list in another order is another run of the tool');
+  assert.notEqual((await add('Q1@mac', { files: ['c.test.ts'] })).id, a.id);
+  assert.notEqual((await add('Q1@mac', { files: ['a.test.ts', 'b.test.ts'], sha: 'abcdef9999' })).id, a.id);
+  assert.equal(await count(), 4);
+});
+
+test('a pin to another runner is still the same check', async () => {
+  const { add } = await setup();
+  const a = await add('B1@mac', { pin: 'pc' });
+  assert.equal((await add('R1@mac', { pin: 'pc2' })).id, a.id);
+  assert.equal((await add('R1@mac')).id, a.id);
+  const b = await add('B1@mac', { files: ['z.test.ts'] });
+  assert.equal((await add('R1@mac', { files: ['z.test.ts'], pin: 'pc' })).id, b.id);
+});
+
+test('a pass at the same sha within 3 hours is reused; an older one, a failed or a cancelled one is not', async () => {
+  const { sql, add, claim, finish } = await setup();
+  const a = await add('B1@mac');
+  await claim(); await finish(a.id, 'passed');
+  const b = await add('R1@mac');
+  assert.deepEqual([b.id, b.same, b.state], [a.id, true, 'passed']);
+  await sql`update cb.jobs set finished_at = now() - interval '3 hours 1 minute' where id = ${a.id}`;
+  const c = await add('R1@mac');
+  assert.notEqual(c.id, a.id, 'over 3 hours old');
+  await claim(); await finish(c.id, 'failed');
+  const d = await add('Q1@mac');
+  assert.notEqual(d.id, c.id, 'never a failed one');
+  await sql`select cb.job_cancel(${d.id}, 'Q1@mac')`;
+  const e = await add('Q1@mac');
+  assert.notEqual(e.id, d.id, 'never a cancelled one');
+  assert.equal(e.same, undefined);
+});
+
+test('--fresh always queues a new run, on a commit too', async () => {
+  const { add, claim, finish, count } = await setup();
+  const a = await add('B1@mac');
+  assert.notEqual((await add('R1@mac', { fresh: true })).id, a.id, 'not even the queued one');
+  await claim(); await finish(a.id, 'passed');
+  const b = await add('R1@mac', { fresh: true, files: ['q.test.ts'] });
+  assert.equal(b.same, undefined);
+  assert.equal(await count(), 3);
+});
+
+test('a PR job is reused only while queued: once it runs, or after it passed, the head may have moved', async () => {
+  const { add, claim, finish } = await setup();
+  const a = await add('B1@mac', { sha: null, pr: 12 });
+  const b = await add('R1@mac', { sha: null, pr: 12 });
+  assert.deepEqual([b.id, b.same], [a.id, true]);
+  assert.notEqual((await add('R1@mac', { sha: null, pr: 13 })).id, a.id, 'another PR');
+  await claim(); // takes PR 12 (the lowest)
+  const c = await add('Q1@mac', { sha: null, pr: 12 });
+  assert.notEqual(c.id, a.id, 'running: it may be testing an older head');
+  await finish(a.id, 'passed');
+  const d = await add('Q1@mac', { sha: null, pr: 12 });
+  assert.equal(d.id, c.id, 'the queued one queued just now is reused');
+});
+
+test('a train is reused only while queued, and only the same PRs in the same order', async () => {
+  const { add, claim } = await setup();
+  const a = await add('B1@mac', { sha: null, train: [12, 13] });
+  assert.equal((await add('R1@mac', { sha: null, train: [12, 13] })).id, a.id);
+  assert.notEqual((await add('R1@mac', { sha: null, train: [13, 12] })).id, a.id, 'another merge order');
+  await claim();
+  assert.notEqual((await add('Q1@mac', { sha: null, train: [12, 13] })).id, a.id);
+});
+
+test('whoever followed a job is told its end, once, as the requester is', async () => {
+  const { sql, add, claim, finish } = await setup();
+  const a = await add('B1@mac');
+  await add('R1@mac'); await add('R1@mac'); await add('Q1@mac'); await add('B1@mac');
+  await claim(); await finish(a.id, 'passed');
+  const told = await sql`select data->>'to' as who from cb.events where kind = 'message' and summary like ${`job #${a.id} %`} order by 1`;
+  assert.deepEqual(told.map((t: any) => t.who), ['B1@mac', 'Q1@mac', 'R1@mac']);
+});
+
+test('a cancel by the requester still tells those who followed it', async () => {
+  const { sql, add } = await setup();
+  const a = await add('B1@mac');
+  await add('R1@mac');
+  await sql`select cb.job_cancel(${a.id}, 'B1@mac')`;
+  const told = await sql`select data->>'to' as who from cb.events where kind = 'message' and summary like ${`job #${a.id} %`} order by 1`;
+  assert.deepEqual(told.map((t: any) => t.who), ['R1@mac'], 'not the one who cancelled it');
+});
+
+test('a bulk cancel tells those who followed a cancelled job too', async () => {
+  const { sql, add } = await setup();
+  const a = await add('B1@mac', { files: ['bulk.test.ts'] });
+  await add('R1@mac', { files: ['bulk.test.ts'] });
+  await sql`select cb.job_cancel_many(${'abcdef1234'}, null, false, 'B1@mac')`;
+  const told = await sql`select data->>'to' as who, summary from cb.events where kind = 'message' and summary like ${`%#${a.id}%`}`;
+  assert.deepEqual(told.map((t: any) => t.who), ['R1@mac']);
+  assert.match(told[0].summary, /that you followed/);
+});
+
+test('two adds at once make one job (the queue lock)', async () => {
+  const { add, count } = await setup();
+  const [a, b] = await Promise.all([add('B1@mac', { files: ['race.test.ts'] }), add('R1@mac', { files: ['race.test.ts'] })]);
+  assert.equal(a.id, b.id);
+  assert.equal(await count(), 1);
+});
+
+// the CLI: "same check as job #N (<state>): following it"; --wait follows that job; a reused pass prints its result
+const env = (pane: string) => ({ HERDR_PANE_ID: pane, CB_MACHINE: 'mac', CB_ACTOR: '' });
+test('cb run says it follows the same check, and --wait follows it to its end', async () => {
+  const { add, claim, finish } = await setup();
+  const a = await add('B1@mac', { files: ['cli.test.ts'] });
+  const r = runCb(['run', 'test', '--sha', 'abcdef1234', '--files', 'cli.test.ts'], env('p3'));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.out.trim(), `same check as job #${a.id} (queued): following it`);
+  await claim(); await finish(a.id, 'passed');
+  const w = runCb(['run', 'test', '--sha', 'abcdef1234', '--files', 'cli.test.ts', '--wait'], env('p4'));
+  assert.equal(w.code, 0, w.err);
+  assert.match(w.out, new RegExp(`^same check as job #${a.id} \\(passed\\): following it\\n`));
+  assert.match(w.out, new RegExp(`job #${a.id} test at abcdef1: passed`));
+  const plain = runCb(['run', 'test', '--sha', 'abcdef1234', '--files', 'cli.test.ts'], env('p4'));
+  assert.match(plain.out, new RegExp(`job #${a.id} test at abcdef1: passed`), 'a reused pass prints its result: no message will come');
+  const fresh = runCb(['run', 'test', '--sha', 'abcdef1234', '--files', 'cli.test.ts', '--fresh'], env('p4'));
+  assert.match(fresh.out, /^job #\d+ queued/, '--fresh on a commit is taken now and queues a new run');
+});

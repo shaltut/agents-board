@@ -170,7 +170,8 @@ let runner = startRunner();
 await up(runner);
 
 const add = async (recipe: string, sha = MAIN, params: object = {}) =>
-  Number((await session`select cb.job_add('demo', ${recipe}, ${sha}, ${session.json(params as any)}, null, 'B1@mac') as r`)[0]!.r.id);
+  // #6802: fresh, so each add is a run of its own (the board would return a pass at the same sha from an earlier test)
+  Number((await session`select cb.job_add('demo', ${recipe}, ${sha}, ${session.json(params as any)}, null, 'B1@mac', fresh => true) as r`)[0]!.r.id);
 const get = async (id: number) => (await sql`select cb.job_get(${id}) as j`)[0]!.j;
 const ended = (id: number, ms = 60_000) => until(`job #${id} to end`, async () => {
   const j = await get(id);

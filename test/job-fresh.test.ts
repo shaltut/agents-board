@@ -37,9 +37,15 @@ test('--fresh is stored on the job, handed to the runner, and kept by a retry', 
   assert.equal((await sql`select fresh from cb.jobs where id = ${again.id}`)[0].fresh, true);
 });
 
-test('--fresh without --pr is refused, and help names it', async () => {
-  await setup();
-  assert.match(runCb(['run', 'test', '--sha', 'abcdef1', '--fresh'], env).err, /--fresh goes with --pr/);
+// #6802: --fresh on a commit forces a new run (the board returns the same check otherwise); the runner's fresh flag stays a PR job's
+test('--fresh on a commit queues a new run, not marked fresh for the runner, and help names it', async () => {
+  const { sql } = await setup();
+  const a = JSON.parse(runCb(['run', 'test', '--sha', 'abcdef1', '--json'], env).out).id;
+  const r = runCb(['run', 'test', '--sha', 'abcdef1', '--fresh', '--json'], env);
+  assert.equal(r.code, 0, r.err);
+  const b = JSON.parse(r.out).id;
+  assert.notEqual(b, a);
+  assert.equal((await sql`select fresh from cb.jobs where id = ${b}`)[0].fresh, false);
   assert.ok(JSON.stringify(help('run')).includes('--fresh'));
 });
 
