@@ -4400,6 +4400,45 @@ create table if not exists cb.telegram_messages (
   awaiting    text,
   prompt_id   bigint
 );
+-- #6857: the supervisor's and the board timers' rules (before the pipeline section: its SQL functions read them)
+drop function if exists cb._supervisor_rule_defs cascade;
+drop function if exists cb._rule_min cascade;
+
+-- #6857: the supervisor's rules, per project, as Ahmed sets them. A rule with no row runs its default (today's value)
+create table if not exists cb.supervisor_rules (
+  project text not null references cb.projects(slug) on delete cascade,
+  rule text not null,
+  value jsonb not null,
+  updated_by text not null,
+  updated_at timestamptz not null default now(),
+  primary key (project, rule)
+);
+
+-- #6857: every rule Ahmed may set: its default (today's constant in cli/supervise-plan.ts) and, for minutes, its bounds.
+-- A rule's meaning lives in the supervisor; a supervisor older than a rule ignores it and keeps its constant
+create function cb._supervisor_rule_defs() returns jsonb language sql immutable as $$
+  select jsonb_build_object(
+    'start', jsonb_build_object('default', true),             -- start seats for waiting work
+    'close', jsonb_build_object('default', true),             -- close idle seats (and seats a newer squad dropped); a
+                                                              -- disabled project winds down on his disable, not by this
+    'restore', jsonb_build_object('default', true),           -- start a down seat that still holds cards again
+    'restart', jsonb_build_object('default', true),           -- restart an idle seat on a changed agent, model or effort
+    'close_after_min', jsonb_build_object('default', 20, 'min', 5, 'max', 240),
+    'restore_every_min', jsonb_build_object('default', 30, 'min', 10, 'max', 240),
+    'restart_after_min', jsonb_build_object('default', 5, 'min', 1, 'max', 120),
+    'wind_down_after_min', jsonb_build_object('default', 10, 'min', 1, 'max', 240),
+    -- the board server's timers (cb.stage_stalls_due, cb._claimable_role), not the supervisor's
+    'nudge_after_min', jsonb_build_object('default', 30, 'min', 10, 'max', 480, 'by', 'board'),       -- nudge a quiet holder
+    'release_after_min', jsonb_build_object('default', 90, 'min', 30, 'max', 1440, 'by', 'board'),    -- free its card
+    'pr_grace_min', jsonb_build_object('default', 1440, 'min', 60, 'max', 10080, 'by', 'board'),      -- a build with a PR
+    'architect_after_min', jsonb_build_object('default', 15, 'min', 0, 'max', 240, 'by', 'board'))   -- design with no owner
+$$;
+-- #6857: one rule's minutes for a project (its default when unset); for the board's own timers
+create function cb._rule_min(project text, rule text) returns int language sql stable as $$
+  select coalesce((select (r.value)::int from cb.supervisor_rules r where r.project = $1 and r.rule = $2),
+                  (cb._supervisor_rule_defs() -> $2 ->> 'default')::int)
+$$;
+
 -- ---------------------------------------------------------------- Squad pipeline (#3598)
 -- Cards move through stages (design, approval, build, review, merge, qa) and sessions have roles. Everything here is
 -- gated on cb._pipeline(project): a project with pipeline = false behaves exactly as before.
@@ -5205,7 +5244,7 @@ create function cb._claimable_role(t cb.tasks, a text) returns boolean language 
       when 'design' then
         (cb._role(a) = 'owner' and cb._area(a) = any(t.labels))
         or (cb._role(a) in ('architect', 'owner') and (t.assignee = a
-              or (cb._area(a) is null and (t.stage_since < now() - interval '15 minutes'
+              or (cb._area(a) is null and (t.stage_since < now() - make_interval(mins => cb._rule_min(t.project, 'architect_after_min')) -- #6857
                   or not exists (select 1 from cb.sessions s where s.role = 'owner' and s.project = t.project and s.area = any(t.labels)
                                     and s.last_seen > now() - interval '10 minutes')))))
       when 'build' then cb._role(a) = 'builder' and cb._repo_fits(t, a)
@@ -5252,14 +5291,17 @@ $$;
 -- usual rules. (Not the PR's state: the poller lists only PRs that have its card, which a squad's own PRs mostly lack;
 -- #17's second review. A merged or closed PR is held at most the 24 h.)
 create function cb.stage_stalls_due() returns int language plpgsql as $$
-declare r record; n int := 0; mins int; idle text; why text; moved int; grace interval;
+declare r record; n int := 0; mins int; idle text; why text; moved int; grace interval; wait int; back text;
 begin
   -- the close path leaves a card's nudge row behind: drop rows of cards that have no stage any more
   delete from cb.stage_nudges d where not exists (select 1 from cb.tasks t where t.id = d.task_id and t.stage is not null);
   for r in
     select t.id, t.project, left(t.title, 80) as title, t.assignee, t.status, t.stage, q.quiet_since, nd.nudged_at,
            (t.stage = 'build' and cb._role(t.assignee) = 'builder' and cb._pr_no(t.links) is not null) as has_pr,
-           cb._pr_no(t.links) as pr_no
+           cb._pr_no(t.links) as pr_no,
+           -- #6857: the project's minutes (defaults 30, 90, 24 h)
+           cb._rule_min(t.project, 'nudge_after_min') as nudge_m, cb._rule_min(t.project, 'release_after_min') as release_m,
+           cb._rule_min(t.project, 'pr_grace_min') as grace_m
       from cb.tasks t
       cross join lateral (select greatest(t.updated_at,
                                           coalesce((select max(e.at) from cb.events e where e.task_id = t.id and not (e.data ? 'nudge')), t.updated_at),
@@ -5272,15 +5314,18 @@ begin
      where t.stage is not null and t.stage <> 'approval' and nullif(trim(t.assignee), '') is not null
        and t.status in ('in_progress', 'next') and cb._pipeline(t.project)
        and cb._live(t.project)  -- #4559 (Q3017): a disabled project's held cards keep their holders: no nudge, no freeing
-       and q.quiet_since <= now() - interval '30 minutes'
+       and q.quiet_since <= now() - make_interval(mins => cb._rule_min(t.project, 'nudge_after_min'))
        and exists (select 1 from cb.sessions s where s.actor = t.assignee and s.last_seen > now() - interval '10 minutes')
        and not exists (select 1 from cb.questions qq where qq.task_id = t.id and qq.status = 'open')  -- waiting on a person (Q2357)
   loop
     mins := floor(extract(epoch from now() - r.quiet_since) / 60);
     idle := (mins / 60) || 'h ' || (mins % 60) || 'm';
     -- a PR hold's own nudge is no warning (review M1): past 24 h only a nudge sent after the exemption ended counts
-    grace := case when r.has_pr then interval '24 hours' else interval '0' end;
-    if not (r.has_pr and mins < 24 * 60) and mins >= 90 and (r.status = 'next' or (r.nudged_at > r.quiet_since + grace and r.nudged_at <= now() - interval '60 minutes')) then
+    grace := case when r.has_pr then make_interval(mins => r.grace_m) else interval '0' end;
+    -- the nudge waits release - nudge minutes (default 60) for an answer, at least 10
+    wait := greatest(r.release_m - r.nudge_m, 10);
+    back := case when wait = 60 then 'an hour' when wait % 60 = 0 then (wait / 60) || ' hours' else wait || ' minutes' end;
+    if not (r.has_pr and mins < r.grace_m) and mins >= r.release_m and (r.status = 'next' or (r.nudged_at > r.quiet_since + grace and r.nudged_at <= now() - make_interval(mins => wait))) then
       why := case when r.status = 'next' then format('held for %s with no activity', idle)
                   else format('no update for %s and the nudge went unanswered', idle) end;
       perform set_config('cb.actor', 'board', true);
@@ -5299,14 +5344,14 @@ begin
       values ('board', r.project, r.id, 'message', format('#%s went back to the queue: %s', r.id, why),
               jsonb_build_object('to', r.assignee, 'nudge', true, 'stall', true, 'urgent', true));
       n := n + 2;
-    elsif r.status = 'in_progress' and mins >= 30 and (r.nudged_at is null or r.nudged_at <= r.quiet_since + case when mins >= 24 * 60 then grace else interval '0' end) then
+    elsif r.status = 'in_progress' and mins >= r.nudge_m and (r.nudged_at is null or r.nudged_at <= r.quiet_since + case when mins >= r.grace_m then grace else interval '0' end) then
       insert into cb.events (actor, project, task_id, kind, summary, data)
       values ('board', r.project, r.id, 'message',
-              case when r.has_pr and mins < 24 * 60
+              case when r.has_pr and mins < r.grace_m
                 then format('#%s "%s" has PR #%s linked, with no update for %s at %s. Say where it stands (cb log %s "...").',
                             r.id, r.title, r.pr_no, idle, cb._stage_words(r.stage), r.id)
-                else format('#%s "%s" has had no update for %s at %s. Say where it stands (cb log %s "...") or it goes back to the queue in an hour.',
-                            r.id, r.title, idle, cb._stage_words(r.stage), r.id) end,
+                else format('#%s "%s" has had no update for %s at %s. Say where it stands (cb log %s "...") or it goes back to the queue in %s.',
+                            r.id, r.title, idle, cb._stage_words(r.stage), r.id, back) end,
               jsonb_build_object('to', r.assignee, 'nudge', true, 'stall', true));
       insert into cb.stage_nudges (task_id, nudged_at) values (r.id, now())
       on conflict (task_id) do update set nudged_at = excluded.nudged_at;
@@ -5318,7 +5363,9 @@ begin
   for r in
     select h.task_id as id, h.repo, h.assignee, h.status, h.stage, h.nudged_at, t.project, left(t.title, 80) as title, q.quiet_since,
            (h.stage = 'build' and cb._role(h.assignee) = 'builder' and substring(h.pr from '([0-9]+)/?$') is not null) as has_pr,
-           substring(h.pr from '([0-9]+)/?$') as pr_no
+           substring(h.pr from '([0-9]+)/?$') as pr_no,
+           cb._rule_min(t.project, 'nudge_after_min') as nudge_m, cb._rule_min(t.project, 'release_after_min') as release_m,
+           cb._rule_min(t.project, 'pr_grace_min') as grace_m
       from cb._held_parts() h join cb.tasks t on t.id = h.task_id
       cross join lateral (select greatest(h.since,
                                           -- a sibling part's free note (stall) is not this part's activity
@@ -5326,7 +5373,7 @@ begin
                                           (select max(e.at) from cb.events e where e.actor = h.assignee),
                                           (select max(s.started_at) from cb.sessions s where s.actor = h.assignee),
                                           (select pr.state_at from cb.projects pr where pr.slug = t.project)) as quiet_since) q  -- #4559
-     where t.status in ('in_progress', 'next') and cb._pipeline(t.project) and cb._live(t.project) and q.quiet_since <= now() - interval '30 minutes'
+     where t.status in ('in_progress', 'next') and cb._pipeline(t.project) and cb._live(t.project) and q.quiet_since <= now() - make_interval(mins => cb._rule_min(t.project, 'nudge_after_min'))
        and exists (select 1 from cb.sessions s where s.actor = h.assignee and s.last_seen > now() - interval '10 minutes')
        and not exists (select 1 from cb.questions qq where qq.task_id = t.id and qq.status = 'open')
   loop
@@ -5334,8 +5381,11 @@ begin
     idle := (mins / 60) || 'h ' || (mins % 60) || 'm';
     perform 1 from cb.tasks t where t.id = r.id for update;  -- part rows change only under the card's row lock
     -- a PR hold's own nudge is no warning (review M1): past 24 h only a nudge sent after the exemption ended counts
-    grace := case when r.has_pr then interval '24 hours' else interval '0' end;
-    if not (r.has_pr and mins < 24 * 60) and mins >= 90 and (r.status = 'next' or (r.nudged_at > r.quiet_since + grace and r.nudged_at <= now() - interval '60 minutes')) then
+    grace := case when r.has_pr then make_interval(mins => r.grace_m) else interval '0' end;
+    -- the nudge waits release - nudge minutes (default 60) for an answer, at least 10
+    wait := greatest(r.release_m - r.nudge_m, 10);
+    back := case when wait = 60 then 'an hour' when wait % 60 = 0 then (wait / 60) || ' hours' else wait || ' minutes' end;
+    if not (r.has_pr and mins < r.grace_m) and mins >= r.release_m and (r.status = 'next' or (r.nudged_at > r.quiet_since + grace and r.nudged_at <= now() - make_interval(mins => wait))) then
       why := case when r.status = 'next' then format('held for %s with no activity', idle)
                   else format('no update for %s and the nudge went unanswered', idle) end;
       update cb.task_parts p set assignee = null, status = 'next', nudged_at = null
@@ -5349,14 +5399,14 @@ begin
       values ('board', r.project, r.id, 'message', format('#%s part %s went back to the queue: %s', r.id, r.repo, why),
               jsonb_build_object('to', r.assignee, 'nudge', true, 'stall', true, 'repo', r.repo, 'urgent', true));  -- as above (M2)
       n := n + 2;
-    elsif r.status = 'in_progress' and mins >= 30 and (r.nudged_at is null or r.nudged_at <= r.quiet_since + case when mins >= 24 * 60 then grace else interval '0' end) then
+    elsif r.status = 'in_progress' and mins >= r.nudge_m and (r.nudged_at is null or r.nudged_at <= r.quiet_since + case when mins >= r.grace_m then grace else interval '0' end) then
       insert into cb.events (actor, project, task_id, kind, summary, data)
       values ('board', r.project, r.id, 'message',
-              case when r.has_pr and mins < 24 * 60
+              case when r.has_pr and mins < r.grace_m
                 then format('#%s "%s" (part %s) has PR #%s linked, with no update for %s at %s. Say where it stands (cb log %s "...").',
                             r.id, r.title, r.repo, r.pr_no, idle, cb._stage_words(r.stage), r.id)
-                else format('#%s "%s" (part %s) has had no update for %s at %s. Say where it stands (cb log %s "...") or it goes back to the queue in an hour.',
-                            r.id, r.title, r.repo, idle, cb._stage_words(r.stage), r.id) end,
+                else format('#%s "%s" (part %s) has had no update for %s at %s. Say where it stands (cb log %s "...") or it goes back to the queue in %s.',
+                            r.id, r.title, r.repo, idle, cb._stage_words(r.stage), r.id, back) end,
               jsonb_build_object('to', r.assignee, 'nudge', true, 'stall', true, 'repo', r.repo));
       update cb.task_parts p set nudged_at = now() where p.task_id = r.id and p.repo = r.repo;
       n := n + 1;
@@ -7867,34 +7917,8 @@ drop function if exists cb._may_switch cascade;
 drop function if exists cb.project_auto_backup cascade;
 drop function if exists cb.seat_switch cascade;
 drop function if exists cb.seat_backup_clear cascade;
-drop function if exists cb._supervisor_rule_defs cascade;
 drop function if exists cb.supervisor_rules_of cascade;
 drop function if exists cb.supervisor_rule_set cascade;
-
--- #6857: the supervisor's rules, per project, as Ahmed sets them. A rule with no row runs its default (today's value)
-create table if not exists cb.supervisor_rules (
-  project text not null references cb.projects(slug) on delete cascade,
-  rule text not null,
-  value jsonb not null,
-  updated_by text not null,
-  updated_at timestamptz not null default now(),
-  primary key (project, rule)
-);
-
--- #6857: every rule Ahmed may set: its default (today's constant in cli/supervise-plan.ts) and, for minutes, its bounds.
--- A rule's meaning lives in the supervisor; a supervisor older than a rule ignores it and keeps its constant
-create function cb._supervisor_rule_defs() returns jsonb language sql immutable as $$
-  select jsonb_build_object(
-    'start', jsonb_build_object('default', true),             -- start seats for waiting work
-    'close', jsonb_build_object('default', true),             -- close idle seats (and seats a newer squad dropped); a
-                                                              -- disabled project winds down on his disable, not by this
-    'restore', jsonb_build_object('default', true),           -- start a down seat that still holds cards again
-    'restart', jsonb_build_object('default', true),           -- restart an idle seat on a changed agent, model or effort
-    'close_after_min', jsonb_build_object('default', 20, 'min', 5, 'max', 240),
-    'restore_every_min', jsonb_build_object('default', 30, 'min', 10, 'max', 240),
-    'restart_after_min', jsonb_build_object('default', 5, 'min', 1, 'max', 120),
-    'wind_down_after_min', jsonb_build_object('default', 10, 'min', 1, 'max', 240))
-$$;
 
 -- #6857: a project's rules: each with its value, default, whether Ahmed set it, by whom and when
 create function cb.supervisor_rules_of(project text) returns jsonb language sql stable as $$
@@ -8016,8 +8040,8 @@ begin
       'reviewer', (select jsonb_object_agg(r, (select count(*) from repo_work w where w.stage = 'review' and w.repo = r)) from unnest(rs) r),
       'qa', (select count(*) from free f where f.stage = 'qa'),
       'investigator', (select count(*) from free f where f.type = 'research'),
-      'architect', (select count(*) from design d where not d.covered or coalesce(d.stage_since, d.updated_at) < now() - interval '15 minutes'),
-      'owner', coalesce((select jsonb_object_agg(ar, (select count(*) from design d where ar = any(d.labels) and coalesce(d.stage_since, d.updated_at) >= now() - interval '15 minutes')) from unnest(areas) ar), '{}')),
+      'architect', (select count(*) from design d where not d.covered or coalesce(d.stage_since, d.updated_at) < now() - make_interval(mins => cb._rule_min(p, 'architect_after_min'))),
+      'owner', coalesce((select jsonb_object_agg(ar, (select count(*) from design d where ar = any(d.labels) and coalesce(d.stage_since, d.updated_at) >= now() - make_interval(mins => cb._rule_min(p, 'architect_after_min')))) from unnest(areas) ar), '{}')),
     -- #4593 review 100 F1: of those, the cards kept for an agent (for: labels), by the agents named: only a seat of one of
     -- them can take such a card, so the planner starts or keeps one of those
     'kept', jsonb_build_object(
@@ -8025,8 +8049,8 @@ begin
       'reviewer', (select coalesce(jsonb_object_agg(r, cb._kept((select jsonb_agg(to_jsonb(w.labels)) from repo_work w where w.stage = 'review' and w.repo = r))), '{}') from unnest(rs) r),
       'qa', cb._kept((select jsonb_agg(to_jsonb(f.labels)) from free f where f.stage = 'qa')),
       'investigator', cb._kept((select jsonb_agg(to_jsonb(f.labels)) from free f where f.type = 'research')),
-      'architect', cb._kept((select jsonb_agg(to_jsonb(d.labels)) from design d where not d.covered or coalesce(d.stage_since, d.updated_at) < now() - interval '15 minutes')),
-      'owner', coalesce((select jsonb_object_agg(ar, cb._kept((select jsonb_agg(to_jsonb(d.labels)) from design d where ar = any(d.labels) and coalesce(d.stage_since, d.updated_at) >= now() - interval '15 minutes'))) from unnest(areas) ar), '{}')),
+      'architect', cb._kept((select jsonb_agg(to_jsonb(d.labels)) from design d where not d.covered or coalesce(d.stage_since, d.updated_at) < now() - make_interval(mins => cb._rule_min(p, 'architect_after_min')))),
+      'owner', coalesce((select jsonb_object_agg(ar, cb._kept((select jsonb_agg(to_jsonb(d.labels)) from design d where ar = any(d.labels) and coalesce(d.stage_since, d.updated_at) >= now() - make_interval(mins => cb._rule_min(p, 'architect_after_min'))))) from unnest(areas) ar), '{}')),
     'sessions', coalesce((select jsonb_agg(jsonb_build_object(
         'actor', a.actor, 'role', cb._role(a.actor), 'area', s.area, 'repo', cb._repo(a.actor), 'machine', s.machine, 'pane', s.pane,
         -- the session's agent (#4002), the model it bound with (#4332) and the effort it said (#4766); null for a holder
