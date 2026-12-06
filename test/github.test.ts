@@ -919,6 +919,27 @@ test('a disabled project\'s repo is not polled and keeps its checkpoint; enabled
   await sql`select cb.project_state('iris', 'enabled', 'ahmed')`;
   assert.equal(await paused(), null);
   assert.doesNotMatch(cb(['github']).out, /paused/);
+});
+
+test('a watch re-pointed from an archived project still logs on and closes its open PR cards there (#6855)', async () => {
+  const { sql, watch } = await board();
+  const card = Number((await sql`select cb.task_add(project => 'iris', title => 'GitHub PR #4: Change 4', status => 'review', actor => 'github') as id`)[0].id);
+  await sql`update cb.settings set value = value || ${sql.json({ prs: { 4: card } })} where key = ${'github:' + R}`;
+  await sql`select cb.project_state('iris', 'disabled', 'ahmed')`;
+  await sql`select cb.project_state('iris', 'archived', 'ahmed')`;
+  await sql`select cb.ensure_project('iris-squad')`;
+  await sql`update cb.settings set value = value || '{"project": "iris-squad"}' where key = ${'github:' + R}`;
+  const f = fakeGh({
+    [`repos/${R}/pulls`]: (q) => q.get('page') === '1' ? [pr(4, { state: 'closed', updated_at: at(20), merged_at: at(20), closed_at: at(20) })] : [],
+    [`repos/${R}/issues/comments`]: () => [comment(4, at(11), 'looks good')],
+  });
+  const r = await poll(f, watch);
+  assert.equal(r.ok, true, r.error);
+  const s = await state(sql);
+  assert.equal(s.since, NEXT, 'the checkpoint moves: the repo is not wedged');
+  assert.deepEqual(s.prs, {});
+  assert.match((await notes(sql, card)).join('\n'), /comment by AlexMorgan16 \(MEMBER\): "looks good"/);
+  assert.equal((await sql`select status from cb.tasks where id = ${card}`)[0].status, 'done');
   assert.equal((await poll(f, watch)).ok, true);
   assert.ok(f.calls.length > 0);
   assert.equal((await state(sql)).since, NEXT, 'caught up from the checkpoint');
