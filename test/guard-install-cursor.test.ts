@@ -124,3 +124,15 @@ test('seatRefusal knows cursor: a pane without CB_ROLE or with another CB_AGENT 
   assert.match(seatRefusal('cursor', 'm', 'p1', { ...w.env, CB_ROLE: 'builder', CB_AGENT: 'codex' }, w.seat, w.home) ?? '', /CB_AGENT/);
   assert.doesNotMatch(seatRefusal('cursor', 'm', 'p1', { ...w.env, CB_ROLE: 'builder', CB_AGENT: 'cursor' }, w.seat, w.home) ?? '', /no prestart rule/);
 });
+
+// #6639 review: a link in the root-owned folder is no proof of anything (a root-owned link can point at a file a seat's user owns,
+// and lstat of a link reports mode 0777): every file and folder of the install is a plain one
+test('the prestart refuses a link where the root install has a file or a folder', (t) => {
+  const w = seatReady(t);
+  const p = grokSystemPaths(w.etc);
+  for (const [what, link] of [['file', p.shim], ['file', p.config], ['file', p.node], ['file', join(p.dir, 'core.mjs')], ['folder', p.dir]] as const) {
+    const r = refusal(w, { owner: (f: string) => (fwd(f) === fwd(link) ? { uid: 0, mode: 0o777, link: true } : rootOwned()) }) ?? '';
+    assert.match(r, new RegExp(`${what} .* is a link`), link);
+  }
+  assert.equal(refusal(w), null);
+});

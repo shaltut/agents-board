@@ -8,8 +8,10 @@
 // --agents (#4609) also copies each named agent's shim beside core.mjs, probes it there before the swap, and wires it:
 // Codex's hooks.json + [features] hooks = true (CODEX_HOME or ~/.codex), agy's .agents/hooks.json in each --seat folder
 // (kept out of git), OpenCode's plugins/cb-guard.js for 1.x and cb-guard-v2.js for 2.x (XDG_CONFIG_HOME or ~/.config),
-// Pi's pi-extension.js in <target> itself (nothing in ~/.pi: only a Pi started with -e <that file> loads it), the Cursor CLI's
-// Grok build's hooks/cb-guard.json (GROK_HOME or ~/.grok: a file of its own, failClosed). Every hook runs the installed copy,
+// Pi's pi-extension.js in <target> itself (nothing in ~/.pi: only a Pi started with -e <that file> loads it). The Cursor CLI's
+// Grok build is the exception (Ahmed's Q4041): a seat's guard is the root-owned /etc/grok/managed_config.toml hook, so
+// sudo node kit/guard/install.mjs --agents cursor writes /etc/grok (the script never calls sudo) and --check verifies it;
+// --user writes the hand-run hooks/cb-guard.json in GROK_HOME or ~/.grok, which a seat never starts on. Every hook runs the installed copy,
 // never the checkout, so a git pull cannot change a live guard unprobed. Other hook entries are never touched, and a
 // second run changes nothing. Seats never write these files (the fence keeps them out); a person runs this.
 import { spawnSync } from 'node:child_process';
@@ -141,7 +143,7 @@ const AGENT_PROBES = {
     ],
   },
   cursor: {
-    // the hook is machine-wide (~/.grok/hooks), so as for Codex an unknown tool blocks in a seat and passes outside one
+    // the hook is machine-wide (/etc/grok, and a hand-run ~/.grok/hooks one), so as for Codex an unknown tool blocks in a seat and passes outside one
     env: {},
     answer: (o) => (o && typeof o === 'object' && Object.keys(o).length === 0 ? { allow: true } : o?.decision === 'deny' ? { reason: String(o.reason ?? '') } : null),
     cases: [
@@ -436,6 +438,8 @@ export const grokSystemPaths = (etc = GROK_SYSTEM_DIR) => {
 export function grokSystemToml(etc = GROK_SYSTEM_DIR) {
   const p = grokSystemPaths(etc), q = (s) => JSON.stringify(fwd(s));
   return `${GROK_MARK}\n# Do not edit: --check compares every byte. Grok's hooks fail open without failClosed.\n`
+    + `# Only the hooks of this layer run: a nested Grok, a project or a user hook cannot rewrite a call after the guard judged it.\n`
+    + `allow_managed_hooks_only = true\n`
     + `[[hooks.PreToolUse]]\nmatcher = ${JSON.stringify(AGENT_MATCHERS.cursor)}\nhooks = [\n`
     + `  { type = "command", command = ${q(p.node)}, args = [${q(p.shim)}], timeout = 30, failClosed = true },\n]\n`;
 }
@@ -465,8 +469,8 @@ export function installGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, node = proces
   return { ok: true, changed, problems };
 }
 
-// Ownership as the check reads it: uid and mode of the path itself (never through a link)
-const lstatOwner = (f) => { const s = lstatSync(f); return { uid: s.uid, mode: s.mode }; };
+// Ownership as the check reads it: uid and mode of the path itself (never through a link), and whether it is one (a link is refused)
+const lstatOwner = (f) => { const s = lstatSync(f); return { uid: s.uid, mode: s.mode, link: s.isSymbolicLink() }; };
 /** --check of the root-owned install: every file and every folder above it owned by root and not writable by group or
  *  others; the guard copy byte for byte this checkout's; managed_config.toml exactly what this checkout writes; and the
  *  probes through the node copy and shim the hook names. `owner` is for tests. Returns { ok, problems, probes }. */
@@ -481,7 +485,8 @@ export function checkGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, platform = proc
   const safe = (f, what) => {
     let o;
     try { o = owner(f); } catch (e) { problems.push(`${what} ${f} cannot be read (${e?.code ?? e}): run ${fix}`); return; }
-    if (o.uid !== 0) problems.push(`${what} ${f} is not owned by root, so the seat's user may change it: run ${fix}`);
+    if (o.link) problems.push(`${what} ${f} is a link, not the plain ${what} the install writes: run ${fix}`);
+    else if (o.uid !== 0) problems.push(`${what} ${f} is not owned by root, so the seat's user may change it: run ${fix}`);
     else if (o.mode & 0o022) problems.push(`${what} ${f} is writable by group or others: run ${fix}`);
   };
   for (const f of [p.config, p.node, p.shim, join(p.dir, 'core.mjs')]) safe(f, 'file');
@@ -489,7 +494,7 @@ export function checkGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, platform = proc
   for (let d = real; ; d = dirname(d)) { safe(d, 'folder'); if (dirname(d) === d) break; }
   const drift = installGuard(srcDir, p.dir, { checkOnly: true, agents: ['cursor'] }).drift;
   for (const f of drift) problems.push(`${join(p.dir, f)} differs from this checkout: run ${fix}`);
-  if (readText(p.config) !== grokSystemToml(etc)) problems.push(`${p.config} is not what this checkout writes (one catch-all hook, failClosed, timeout 30): run ${fix}`);
+  if (readText(p.config) !== grokSystemToml(etc)) problems.push(`${p.config} is not what this checkout writes (allow_managed_hooks_only, one catch-all hook, failClosed, timeout 30): run ${fix}`);
   let n = 0;
   if (probes && !problems.length) {
     const failures = agentProbeFailures('cursor', { argv: [p.node, p.shim] });

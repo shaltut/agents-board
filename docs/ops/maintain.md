@@ -290,10 +290,12 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   - `/etc/grok/cb-guard/`: copies of `core.mjs`, `shim-cursor.mjs` and of the node that ran the installer, probed before
     the swap, root-owned, mode 0644/0755. The hook runs these copies, never the checkout or a node in the user's home,
     so nothing the seat's user can write sits between Grok and the shim.
-  - `/etc/grok/managed_config.toml`: one `[[hooks.PreToolUse]]` group, matcher `.*`, `command` the node copy, `args` the
-    shim copy (no shell), `timeout = 30`, `failClosed = true`. Grok enforces the hooks of this root-owned file: `/hooks`
-    cannot switch them off, `~/.grok/disabled-hooks` and `allow_managed_hooks_only` do not skip them, and they run before
-    folder trust. The installer owns the whole file and refuses one it did not write.
+  - `/etc/grok/managed_config.toml`: `allow_managed_hooks_only = true` at the top (only this layer's hooks run: a nested
+    Grok, a project or a user hook cannot rewrite a call after the guard judged it), then one `[[hooks.PreToolUse]]`
+    group, matcher `.*`, `command` the node copy, `args` the shim copy (no shell), `timeout = 30`, `failClosed = true`.
+    Grok enforces the hooks of this root-owned file: `/hooks` cannot switch them off, `~/.grok/disabled-hooks` does not
+    skip them, and they run before folder trust. The installer owns the whole file and refuses one it did not write.
+    Every file and folder of the install must be a plain one: a link is refused by `--check`.
   `node kit/guard/install.mjs --check --agents cursor` (no sudo) checks that every file and every folder above it is
   owned by root and not writable by group or others, that the copies match this checkout byte for byte, that the TOML is
   exactly what this checkout writes, and runs the probes through the hook's own command. **The seat prestart runs the

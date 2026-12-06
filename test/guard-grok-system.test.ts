@@ -90,3 +90,19 @@ test('Windows has no root-owned Grok layer: --check fails there by name', () => 
   assert.match(c.problems.join('\n'), /Windows/);
   assert.match(installGrokSystem(SRC, { etc: 'C:/nowhere', platform: 'win32', isRoot: true }).problems.join('\n'), /Windows/);
 });
+
+// #6639 review: a nested Grok (or a hook a project or the user adds) could rewrite a call after the guard judged it. Grok's
+// allow_managed_hooks_only (26-config-reference.md, accepted in managed_config.toml; it only ever tightens) leaves only the
+// managed hooks running. Top level, before the first table; --check names it when it is gone
+test('managed_config.toml sets allow_managed_hooks_only = true above its hook table, and --check refuses a file without it', (t) => {
+  const etc = etcDir(t);
+  assert.ok(installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' }).ok);
+  const p = grokSystemPaths(etc);
+  const toml = readFileSync(p.config, 'utf8');
+  const at = toml.indexOf('\nallow_managed_hooks_only = true\n');
+  assert.ok(at > 0 && at < toml.indexOf('[[hooks.PreToolUse]]'), toml);
+  writeFileSync(p.config, toml.replace('allow_managed_hooks_only = true\n', ''));
+  const c = checkGrokSystem(SRC, { etc, owner: rootOwned, platform: 'linux' });
+  assert.equal(c.ok, false);
+  assert.match(c.problems.join('\n'), /allow_managed_hooks_only/);
+});

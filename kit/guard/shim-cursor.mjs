@@ -1,5 +1,6 @@
-// Cursor CLI (Grok build, `grok` 2.0.13) PreToolUse hook (#6639), wired in ~/.grok/hooks/cb-guard.json by
-// node kit/guard/install.mjs --agents cursor with a catch-all matcher, "failClosed": true and a 30 s timeout. Grok's hooks
+// Cursor CLI (Grok build, `grok` 2.0.13) PreToolUse hook (#6639), run from the root-owned /etc/grok/managed_config.toml that
+// sudo node kit/guard/install.mjs --agents cursor writes (catch-all matcher, failClosed = true, 30 s timeout; --user writes the
+// same hook as ~/.grok/hooks/cb-guard.json for a hand-run Grok only). Grok's hooks
 // fail OPEN by default (a crash, a timeout or a reply it cannot read lets the call run): failClosed is what makes each of
 // those a deny, and the seat prestart refuses a hook file without it. Reads the hook input on stdin and CB_ROLE, CB_AGENT,
 // CB_PROTECTED_BRANCHES and CB_ALLOW_ASK from its pane's env, asks core.mjs, and prints {} (allow) or
@@ -14,8 +15,9 @@
 // Fails closed like shim-claude.mjs otherwise. No static local imports: core.mjs loads dynamically, so a shim copied
 // without it still blocks.
 // The tool names below are the ones the guide names for the shell route (run_terminal_command, read_file, search_replace,
-// ...), the daemon route (run_terminal_cmd, Write, StrReplace, Delete ...) and the Cursor preset (Shell, AskQuestion ...);
-// a live capture against a running Grok has not been made yet (#6639).
+// ...), the daemon route (run_terminal_cmd, Write, StrReplace, Delete ...) and the Cursor preset (Shell, AskQuestion ...).
+// A live headless capture (grok 2.0.13, 5 Dec) pinned run_terminal_command {command, description}, read_file {target_file}
+// and search_replace {file_path, old_string, new_string}; the TUI route and the other names are still the guide's.
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -49,6 +51,11 @@ const AGENT_TOOLS = new Set(['spawn_subagent', 'task', 'Task', 'Agent', 'send_su
 const AGENT_REFUSAL = (name) => `Blocked: ${name} starts or steers another Grok agent, and the guard has not been shown that a child's own tool calls reach it with this seat's role (#6639). Do the work in this seat, or ask the lead`;
 /** Every tool name this shim judges; in a board seat any other tool is denied (the installer's matcher is a catch-all). */
 export const HANDLED_TOOLS = [...SHELL_TOOLS, ...EDIT_TOOLS, ...READ_TOOLS, ...SEARCH_TOOLS, ...LIST_TOOLS, ...ASK_TOOLS, ...PLAN_TOOLS];
+// #6639 review B1: where a shell call runs, as its own input says (Shell's working_directory, run_terminal_command's cwd): a cd the
+// hook's top-level cwd does not show. Judged as a cd to it first (as OpenCode's workdir, #4817). Any other key that names a
+// location or an environment is not read, so a seat's call with one is refused
+const DIR_KEYS = ['cwd', 'working_directory', 'workdir', 'workingDirectory'];
+const LOCATION_KEY = /dir|cwd|path|env|shell|root/i;
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const detail = (e) => String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 200);
 const unreadable = (why) => ({ ok: false, reason: `guard could not read hook input (${why})` });
@@ -86,7 +93,9 @@ export function parseCursorInput(raw) {
   const whole = cut.value === false ? true : cut.value === true ? false : null;
   if (SHELL_TOOLS.has(name)) {
     if (typeof input.command !== 'string') return unreadable(`tool_input.command is ${input.command === undefined ? 'missing' : 'not a string'}`);
-    return { ok: true, tool: 'shell', command: input.command, cwd, whole };
+    const dirs = DIR_KEYS.filter((k) => input[k] !== undefined && input[k] !== null && input[k] !== '').map((k) => [k, input[k]]);
+    const unread = Object.keys(input).filter((k) => k !== 'command' && !DIR_KEYS.includes(k) && LOCATION_KEY.test(k));
+    return { ok: true, tool: 'shell', command: input.command, cwd, whole, dirs, unread };
   }
   if (EDIT_TOOLS.has(name)) return { ok: true, tool: 'edit', name, input, cwd, whole };
   if (READ_TOOLS.has(name) || SEARCH_TOOLS.has(name) || LIST_TOOLS.has(name)) {
@@ -115,6 +124,8 @@ function editPaths(input, cwd) {
   const targets = core.editTargets(input);
   // EditNotebook names its notebook in target_notebook, a key core does not read
   if (typeof input.target_notebook === 'string' && input.target_notebook.trim()) targets.push(input.target_notebook.trim());
+  // delete_file names its file in target_file, a key core does not read either (without it every delete_file had no target)
+  if (typeof input.target_file === 'string' && input.target_file.trim()) targets.push(input.target_file.trim());
   return [...new Set(targets.flatMap((t) => [t, home(t)]).flatMap((t) => core.editPathForms(t, cwd, FS)))];
 }
 
@@ -130,7 +141,16 @@ export function runCursorShim(raw, env = process.env, platform = process.platfor
     if (p.whole === false || (seat && p.whole !== true)) return deny(CUT);
     if (p.tool === 'agent') return !seat ? {} : deny(AGENT_REFUSAL(p.name));
     const protectedBranches = String(env.CB_PROTECTED_BRANCHES ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-    const cwd = p.cwd ?? process.cwd();
+    let cwd = p.cwd ?? process.cwd(), command = p.command;
+    if (p.tool === 'shell' && seat && p.unread.length) return deny(`Blocked: the shell input has a key this guard does not read (${p.unread.slice(0, 3).join(', ')}): a key that names a folder or an environment changes where or how the command runs. Leave it out and cd in the command`);
+    if (p.tool === 'shell' && p.dirs.length) {
+      const named = [...new Set(p.dirs.map(([, v]) => v))];
+      const d = named.length === 1 ? named[0] : null;
+      if (typeof d === 'string' && !/["$`\r\n]/.test(d)) {
+        command = `cd "${home(d).replace(/\\/g, '/')}"\n${command}`;
+        cwd = resolve(cwd, home(d));
+      } else if (seat) return deny('Blocked: the shell working directory cannot be read safely (two different ones, not text, or one that holds a quote, $, backtick or line break): leave it out and cd in the command');
+    }
     let paths;
     if (p.tool === 'edit') paths = editPaths(p.input, cwd);
     if (p.tool === 'read') {
@@ -144,7 +164,7 @@ export function runCursorShim(raw, env = process.env, platform = process.platfor
         }
       }
     }
-    const v = core.evaluate({ tool: p.tool, command: p.command, shell: platform === 'win32' ? 'powershell' : 'bash', role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths, cwd: p.cwd ?? undefined,
+    const v = core.evaluate({ tool: p.tool, command, shell: platform === 'win32' ? 'powershell' : 'bash', role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths, cwd: p.tool === 'shell' ? cwd : p.cwd ?? undefined,
       readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS, listing: p.listing === true });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';

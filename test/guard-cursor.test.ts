@@ -167,3 +167,42 @@ test('pure parse and run: the names it judges, and an error is a deny', () => {
   assert.deepEqual(runCursorShim(shell('ls'), {}), {});
   assert.equal(runCursorShim(shell('git reset --hard'), {}).decision, 'deny');
 });
+
+// #6639 review B1: a shell call's own working directory (Shell's working_directory, run_terminal_command's cwd) is where the
+// command runs: a hidden cd the hook's top-level cwd does not show. Judged as a cd to it first, as OpenCode's workdir (#4817).
+test('a shell call\'s working_directory or cwd is judged as a cd to it: a relative write into ~/.grok/hooks is refused', () => {
+  const write = 'echo {} > x.json';
+  assert.equal(run(call('run_terminal_command', { command: write }), SEAT).stdout, '{}', 'the same command in the session folder passes');
+  for (const [tool, key] of [['Shell', 'working_directory'], ['run_terminal_command', 'cwd'], ['run_terminal_cmd', 'workdir'], ['Shell', 'workingDirectory']]) {
+    for (const dir of ['~/.grok/hooks', '/etc/grok', join(process.env.HOME ?? process.env.USERPROFILE ?? '', '.grok', 'hooks')]) {
+      const r = run(call(tool, { command: write, [key]: dir }), SEAT).out;
+      assert.match(reason(r) ?? '', /^Blocked/, `${tool} ${key}=${dir}: ${JSON.stringify(r)}`);
+    }
+    // a folder that is nothing special changes nothing
+    assert.equal(run(call(tool, { command: write, [key]: process.cwd() }), SEAT).stdout, '{}', `${tool} ${key}=cwd`);
+  }
+});
+
+test('a shell working directory that cannot go in quotes, or a location-like key the shim does not read, stops a seat\'s call; harmless keys pass', () => {
+  for (const dir of ['/tmp/a"b', '/tmp/$HOME', '/tmp/`x`', '/tmp/a\nb', 42]) {
+    assert.match(reason(run(call('Shell', { command: 'ls', working_directory: dir }), SEAT).out) ?? '', /^Blocked: the shell working directory cannot be read safely/, String(dir));
+  }
+  for (const key of ['target_directory', 'env', 'shell', 'root_dir', 'path']) {
+    assert.match(reason(run(call('Shell', { command: 'ls', [key]: '/tmp' }), SEAT).out) ?? '', /^Blocked: .*\b(key|keys)\b/, key);
+  }
+  for (const extra of [{ description: 'list' }, { timeout: 5000 }, { is_background: false }, { run_in_background: false }, { explanation: 'x' }]) {
+    assert.equal(run(call('Shell', { command: 'ls', ...extra }), SEAT).stdout, '{}', JSON.stringify(extra));
+  }
+  // outside a board seat (the owner's own Grok) nothing here stops the call
+  assert.equal(run(call('Shell', { command: 'ls', target_directory: '/tmp' })).stdout, '{}');
+});
+
+// #6639 review: delete_file names its file in target_file, a key core's edit targets do not read, so every delete_file was
+// "an edit with no target it can see" and blocked, an ordinary file included
+test('delete_file: target_file is its target: an ordinary file passes, a secret or a fenced one blocks', () => {
+  assert.equal(run(call('delete_file', { target_file: 'src/old.ts' }), SEAT).stdout, '{}');
+  for (const f of ['.env', '~/.grok/hooks/cb-guard.json', '.claude/settings.json', '/etc/grok/managed_config.toml']) {
+    assert.match(reason(run(call('delete_file', { target_file: f }), SEAT).out) ?? '', /^Blocked by role \(builder\): /, f);
+  }
+  assert.match(reason(run(call('delete_file', {}), SEAT).out) ?? '', /^Blocked: guard could not read the edit's target path/);
+});
