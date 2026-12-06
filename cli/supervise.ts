@@ -371,7 +371,7 @@ async function act(d: Deps, state: State, plan: TickPlan, switches: Switch[], ou
     if (state.winding_down && exits >= WIND_DOWN_CLOSES) break;
     if (now - (memory.closeSkipAt.get(name) ?? -Infinity) < CLOSE_RETRY) continue;
     if (dryRun) { out.push(`would close ${name}`); continue; }
-    const c = await closeOne(d, state, name, log);
+    const c = await closeOne(d, state, name, log, undefined, true);
     out.push(c.line);
     if (c.sent) exits++;
   }
@@ -451,7 +451,7 @@ async function tell(d: Deps, to: string, text: string, out: string[]) {
 
 // Mark closing, find its pane, re-check on a fresh statement, /exit (its agent adapter's close), wait for herdr to drop
 // the agent, close its pane. gone: the agent left herdr (#4332: only then does a restart start it again)
-async function closeOne(d: Deps, state: State, name: string, log: Log, switching?: Switch['squad']): Promise<{ line: string; gone?: true; sent?: true }> {
+async function closeOne(d: Deps, state: State, name: string, log: Log, switching?: Switch['squad'], idle = false): Promise<{ line: string; gone?: true; sent?: true }> {
   const { sql, run } = d, sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))), clock = d.clock ?? Date.now;
   const unmark = () => call('supervise_mark', { actor: name, closing: false }, sql).catch(() => {});
   const windDown = !!state.winding_down;
@@ -470,12 +470,13 @@ async function closeOne(d: Deps, state: State, name: string, log: Log, switching
     if (s?.refused_told) { await unmark(); return { line: `skip closing ${name}: it is stuck on a provider refusal` }; }
     if (windDown) { // #4559: it may keep cards, but only while the project still gets no work and it is still quiet
       if (!fresh.winding_down) { await unmark(); return { line: `skip closing ${name}: ${state.project} is enabled again` }; }
-      if (!s || s.jobs_running || (s.bound && s.bound !== fresh.project) || !windDownQuiet(s, fresh.state_at, d.now)) { await unmark(); return { line: `skip closing ${name}: it is working again` }; }
+      if (!s || s.jobs_running || (s.bound && s.bound !== fresh.project) || !windDownQuiet(s, fresh.state_at, d.now, fresh.rules)) { await unmark(); return { line: `skip closing ${name}: it is working again` }; }
     } else if (switching) { // #4787: it keeps its cards, but only while the switch is on and the same stop still stands
       // fresh is as the board sends it: a squad with no stages says so under its own key (#4806)
       if (!s || !(fresh.supervised || fresh.supervised_unstaged) || !fresh.auto_backup || !s.quota_told) { await unmark(); return { line: `skip closing ${name}: it acted since its quota stop, or automatic backup is off` }; }
       if (!isDeepStrictEqual(fresh.squad, switching)) { await unmark(); return { line: `skip closing ${name}: the squad was saved since the switch was planned` }; }
     } else if (!s || s.holds || s.questions || s.jobs || s.asks) { await unmark(); return { line: `skip closing ${name}: it took work` }; }
+    else if (idle && fresh.rules?.close === false) { await unmark(); return { line: `skip closing ${name}: Ahmed turned closing off for ${state.project}` }; } // #6857: an idle close only; a restart closes through here too
     // the agent running there now judges and closes it (#4002); one with no adapter yet is never closed
     let adapter: AgentAdapter;
     try { adapter = getAdapter(s.agent ?? 'claude'); } catch (e) { await unmark(); return { line: `skip closing ${name}: ${msg(e)}` }; }

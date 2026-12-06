@@ -53,7 +53,7 @@ const runCb = (args: string[], cwd: string, env: Record<string, string> = {}) =>
     cwd,
     encoding: 'utf8',
     timeout: 60_000,
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'pc', CB_ACTOR: '', HERDR_PANE_ID: '', ...env },
+    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'pc', CB_ACTOR: '', CB_ROLE: '', HERDR_PANE_ID: '', ...env },
   });
 
 const apiCall = (key: string, fn: string, args: object = {}) =>

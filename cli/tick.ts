@@ -1,5 +1,5 @@
 // cb tick: the actions due now in one project, most urgent first, one person and one command per line.
-// Board data from cb.tick (read-only); PR state from GitHub through gh, cached 5 minutes (1 for a PR about to be merged).
+// Board data from cb.tick (read-only); PR state from GitHub through gh, cached 5 minutes (1 for a PR about to be merged, for good once merged).
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -56,18 +56,32 @@ export function prRef(link: string, project: string) {
   return n && repo && REPO.test(repo) ? { repo, n } : null;  // a repo that isn't owner/name never reaches gh
 }
 
+const cacheFile = () => process.env.CB_GH_CACHE || join(tmpdir(), 'cb-gh-cache.json');
+const age = (e: any) => (e && typeof e === 'object' && typeof e.at === 'number' && e.at <= Date.now() ? Date.now() - e.at : Infinity);
+const isPr = (e: any) => typeof e?.state === 'string' && typeof e?.head === 'string' && SHA.test(e.head);
+function loadCache(file: string) {
+  try { const c = JSON.parse(readFileSync(file, 'utf8')); if (c && typeof c === 'object' && !Array.isArray(c)) return c as Record<string, any>; } catch {}
+  return {};
+}
+
+/** #6872: the merged PRs the cache holds ("owner/repo#n", lower case), newest first, at most max (the call's body is
+ *  small, a cache lives for months). cb.tick leaves out the cards and verdicts of these: a merged PR never changes. */
+export function mergedKeys(file = cacheFile(), max = 5000) {
+  const c = loadCache(file);
+  return Object.entries(c).filter(([k, e]) => isPr(e) && e.state === 'MERGED' && age(e) !== Infinity)
+    .sort((x, y) => y[1].at - x[1].at).slice(0, max).map(([k]) => k.toLowerCase());
+}
+
 /** State of each PR ("owner/repo#n" → Pr): one gh graphql call per repo for what the cache doesn't hold fresh
- *  (ttl per PR). A repo gh can't read is skipped, and its failure cached a minute. */
+ *  (ttl per PR; a merged PR never expires). A repo gh can't read is skipped, and its failure cached a minute. */
 export function github(refs: { repo: string; n: string }[], ttl: (key: string) => number) {
-  const file = process.env.CB_GH_CACHE || join(tmpdir(), 'cb-gh-cache.json');
-  let cache: Record<string, any> = {};
-  try { const c = JSON.parse(readFileSync(file, 'utf8')); if (c && typeof c === 'object' && !Array.isArray(c)) cache = c; } catch {}
-  const age = (e: any) => (e && typeof e === 'object' && typeof e.at === 'number' && e.at <= Date.now() ? Date.now() - e.at : Infinity);
-  const isPr = (e: any) => typeof e?.state === 'string' && typeof e?.head === 'string' && SHA.test(e.head);
+  const file = cacheFile(), cache = loadCache(file);
   const prs: Record<string, Pr> = {}, skipped: string[] = [], want = new Map<string, Set<string>>();
   for (const { repo, n } of refs) {
     const k = `${repo}#${n}`;
-    if (isPr(cache[k]) && age(cache[k]) < ttl(k)) prs[k] = cache[k];
+    // #6379: a merged PR never changes again (head, merge commit, state), so it is asked once, however long ago
+    // (a bad timestamp is Infinity old: Infinity < Infinity is false, so an entry nobody stamped is asked again)
+    if (isPr(cache[k]) && age(cache[k]) < (cache[k].state === 'MERGED' ? Infinity : ttl(k))) prs[k] = cache[k];
     else (want.get(repo) ?? want.set(repo, new Set()).get(repo)!).add(n);
   }
   for (const [repo, ns] of want) {
@@ -103,7 +117,11 @@ export function github(refs: { repo: string; n: string }[], ttl: (key: string) =
 }
 
 export async function tick(project: string, actor: string) {
-  const b: any = await call('tick', { project, actor });
+  // merged: what the cache knows is merged, so the board need not send its cards (null for none: an old board answers all)
+  const merged = mergedKeys();
+  // a board from before #6872 has no merged argument (42883, function does not exist): ask it as before
+  const b: any = await call('tick', { project, actor, ...(merged.length ? { merged } : {}) })
+    .catch((e: any) => { if (!merged.length || e?.code !== '42883') throw e; return call('tick', { project, actor }); });
   const items: Item[] = [];
   const add = (section: string, who: string, text: string, cmd: string | null, detail?: string) => items.push({ section, who, text, cmd, ...(detail ? { detail } : {}) });
   const P = q(project);
