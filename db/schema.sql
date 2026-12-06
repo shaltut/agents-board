@@ -4414,6 +4414,9 @@ drop function if exists cb._area cascade;
 drop function if exists cb.project_pipeline cascade;
 drop function if exists cb.page_set cascade;
 drop function if exists cb.page_get cascade;
+drop function if exists cb._page_approved cascade;
+drop function if exists cb.page_approve cascade;
+drop function if exists cb.page_list cascade;
 drop function if exists cb.stage_set cascade;
 drop function if exists cb._stage_move cascade;
 drop function if exists cb._check_pass_report cascade;
@@ -4507,6 +4510,12 @@ create table if not exists cb.page_versions (
   updated_at timestamptz,
   primary key (page_id, version)
 );
+-- #6858: who approved a version, when, and the question that approved it (null: approved directly on the Pages page).
+-- A card's approved version stays cb.tasks.approved_version (builders read it); an area page's is cb.pages.approved_version.
+alter table cb.page_versions add column if not exists approved_by text;
+alter table cb.page_versions add column if not exists approved_at timestamptz;
+alter table cb.page_versions add column if not exists approved_q bigint;
+alter table cb.pages add column if not exists approved_version int;
 -- the last stall nudge sent for a card in a stage
 create table if not exists cb.stage_nudges (
   task_id   bigint primary key references cb.tasks(id) on delete cascade,
@@ -4639,11 +4648,17 @@ begin
   return pg.version;
 end $$;
 
--- A page as jsonb (null: none). version picks an older one; approved_* is the version Ahmed approved (task pages).
+-- The version Ahmed approved: a card's lives on the card, an area page's on the page (#6858).
+create function cb._page_approved(pg cb.pages) returns int language sql stable as $$
+  select case when pg.task_id is not null then (select t.approved_version from cb.tasks t where t.id = pg.task_id) else pg.approved_version end
+$$;
+
+-- A page as jsonb (null: none). version picks an older one; approved_* is the version Ahmed approved, with its author and
+-- save time (approved_by/at); approval is who approved it, when, and the Q (#6858); versions lists every save, no bodies.
 create function cb.page_get(task text default null, area text default null, project text default null, version int default null)
 returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
-declare pg cb.pages%rowtype; v cb.page_versions%rowtype; av int; ab text; aby text; aat timestamptz;
+declare pg cb.pages%rowtype; v cb.page_versions%rowtype; av int; ap cb.page_versions%rowtype;
 begin
   if (task is null) = (area is null) then raise exception 'give exactly one of task or area'; end if;
   if task is not null then
@@ -4654,12 +4669,91 @@ begin
   if pg.id is null then return null; end if;
   select * into v from cb.page_versions pv where pv.page_id = pg.id and pv.version = coalesce(page_get.version, pg.version);
   if v.page_id is null then return null; end if;
-  if pg.task_id is not null then
-    select t.approved_version into av from cb.tasks t where t.id = pg.task_id;
-    select pv.body, pv.updated_by, pv.updated_at into ab, aby, aat from cb.page_versions pv where pv.page_id = pg.id and pv.version = av;
-  end if;
+  av := cb._page_approved(pg);
+  select * into ap from cb.page_versions pv where pv.page_id = pg.id and pv.version = av;
   return jsonb_build_object('project', pg.project, 'task_id', pg.task_id, 'area', pg.area, 'version', v.version, 'body', v.body,
-    'updated_by', v.updated_by, 'updated_at', v.updated_at, 'approved_version', av, 'approved_body', ab, 'approved_by', aby, 'approved_at', aat);
+    'updated_by', v.updated_by, 'updated_at', v.updated_at, 'approved_version', av, 'approved_body', ap.body, 'approved_by', ap.updated_by,
+    'approved_at', ap.updated_at,
+    'approval', case when ap.approved_at is not null then jsonb_build_object('by', ap.approved_by, 'at', ap.approved_at, 'q', ap.approved_q) end,
+    'versions', (select jsonb_agg(jsonb_build_object('version', x.version, 'updated_by', x.updated_by, 'updated_at', x.updated_at,
+                   'approved_by', x.approved_by, 'approved_at', x.approved_at, 'approved_q', x.approved_q) order by x.version desc)
+                   from cb.page_versions x where x.page_id = pg.id));
+end $$;
+
+-- Ahmed approves one version of a page from the Pages page (#6858): it marks the version and never moves a stage. A card
+-- waiting at the approval stage is approved by answering its question, which also sends it to build. question: the Q in
+-- which he approved it (a plain cb ask), shown with the approval.
+create function cb.page_approve(task text default null, area text default null, project text default null, version int default null,
+                                question bigint default null, actor text default null)
+returns int language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(coalesce(actor, 'ahmed')); pg cb.pages%rowtype; t cb.tasks%rowtype; v int; qs text; wq bigint;
+begin
+  if not cb._is_owner(a) then raise exception 'only Ahmed approves a page, on the Pages page of the dashboard'; end if;
+  if (task is null) = (area is null) then raise exception 'give exactly one of task or area'; end if;
+  if task is not null then
+    select * into pg from cb.pages g where g.task_id = cb.norm_id(task) for update;
+    if pg.id is null then raise exception '#% has no page', cb.norm_id(task); end if;
+    select * into t from cb.tasks x where x.id = pg.task_id for update;
+    if t.stage = 'approval' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project) then
+      select max(q.id) into wq from cb.questions q where q.approval_for = t.id and q.status <> 'withdrawn';
+      raise exception '#% waits for your approval: answer %, which also sends it to build', t.id,
+        coalesce('Q' || wq, 'its approval question');
+    end if;
+  else
+    if project is null then raise exception 'an area page needs a project'; end if;
+    select * into pg from cb.pages g where g.project = cb.read_project(project) and g.area = page_approve.area for update;
+    if pg.id is null then raise exception 'no % page in %', area, project; end if;
+  end if;
+  v := coalesce(version, pg.version);
+  if not exists (select 1 from cb.page_versions pv where pv.page_id = pg.id and pv.version = v) then
+    raise exception 'the page has no v%: it is at v%', v, pg.version;
+  end if;
+  if question is not null then
+    select q.status into qs from cb.questions q where q.id = question;
+    if qs is null then raise exception 'no question Q%', question; end if;
+    if qs not in ('answered', 'delivered') then raise exception 'Q% is not answered (%): approve once you have answered it', question, qs; end if;
+  end if;
+  update cb.page_versions pv set approved_by = a, approved_at = now(), approved_q = question where pv.page_id = pg.id and pv.version = v;
+  if pg.task_id is not null then
+    update cb.tasks x set approved_version = v where x.id = pg.task_id;
+  else
+    update cb.pages g set approved_version = v where g.id = pg.id;
+  end if;
+  insert into cb.events (actor, project, task_id, kind, summary)
+  values (a, pg.project, pg.task_id, 'note', format('%s v%s approved%s', coalesce(pg.area || ' page', 'page'), v,
+          case when question is not null then format(' (Q%s)', question) else '' end));
+  return v;
+end $$;
+
+-- Every page for the Pages page (#6858), newest change first, without bodies. state: waiting (the card is at the approval
+-- stage), approved (the current version), changed (approved, then edited), draft (nothing approved). q: a card id
+-- (#12 or 12), or words in the title, area or body.
+-- shortcut: q scans every body (no index); fine for hundreds of pages, add a trigram index past thousands.
+create function cb.page_list(project text default null, q text default null, state text default null) returns jsonb language plpgsql stable as $$
+#variable_conflict use_variable
+declare p text := case when nullif(trim(project), '') is not null then cb.read_project(project) end;
+        w text := lower(nullif(trim(q), '')); st text := nullif(lower(trim(state)), '');
+begin
+  if st is not null and st not in ('draft', 'waiting', 'approved', 'changed') then
+    raise exception 'state is draft, waiting, approved or changed';
+  end if;
+  return coalesce((select jsonb_agg(x.r order by x.at desc, x.id desc) from (
+    select jsonb_build_object('project', g.project, 'task_id', g.task_id, 'title', t.title, 'status', t.status, 'stage', t.stage,
+             'area', g.area, 'version', g.version, 'updated_by', g.updated_by, 'updated_at', g.updated_at,
+             'approved_version', s.av, 'approved_at', ap.approved_at, 'approved_q', ap.approved_q, 'question', s.wq, 'state', s.state) r, g.updated_at at, g.id
+      from cb.pages g
+      left join cb.tasks t on t.id = g.task_id
+      cross join lateral (select cb._page_approved(g) av) a
+      left join cb.page_versions ap on ap.page_id = g.id and ap.version = a.av
+      cross join lateral (select a.av, case when waiting.w8 then waiting.wq end wq,
+          case when waiting.w8 then 'waiting' when a.av is null then 'draft' when a.av = g.version then 'approved' else 'changed' end state
+        from (select coalesce(t.stage = 'approval' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project), false) w8,
+                     (select max(x.id) from cb.questions x where x.approval_for = t.id and x.status <> 'withdrawn') wq) waiting) s
+     where (p is null or g.project = p)
+       and (st is null or s.state = st)
+       and (w is null or (w ~ '^#?\d+$' and g.task_id = ltrim(w, '#')::bigint)
+            or position(w in lower(coalesce(t.title, '') || ' ' || coalesce(g.area, '') || ' ' || g.body)) > 0)) x), '[]');
 end $$;
 
 -- The lead restages an unclaimed card. build: small found work (a bug or chore) skips design (Q2315); none: work with
@@ -5106,6 +5200,9 @@ begin
         case when cardinality(coalesce(t.repos, '{}')) > 1 or exists (select 1 from cb.task_parts p where p.task_id = t.id) then null
              else t.crew ->> 'build' end, 'design approved');
       update cb.tasks x set approved_version = q.page_version where x.id = t.id;
+      -- the Pages library shows who approved the version and in which Q (#6858)
+      update cb.page_versions pv set approved_by = coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'), approved_at = now(), approved_q = q.id
+        from cb.pages g where g.task_id = t.id and pv.page_id = g.id and pv.version = q.page_version;
       perform cb._parts_open(t.id);
     else  -- Changes needed, or any typed answer: never approve on an ambiguous one, never leave the card waiting
       perform cb._stage_move(t.id, 'design', t.crew ->> 'design', q.answer);
