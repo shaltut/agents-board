@@ -34,9 +34,9 @@ EOF`, `gh pr create --title t --body-file - <<'EOF' | sh\n${body}\nEOF`, `gh pr 
 // PR 501 review (R2): the stop-parsing word --% anywhere on the header line (quoted, in an earlier command) makes PowerShell run the body's next line
 test('#6877 (PR 501 review): --% anywhere on the header line, quoted or not, makes the body code under PowerShell', () => {
   const body = 'Remove-Item Env:CB_ROLE';
-  const heads = ['gh pr create --title t --body-file -', 'gh pr comment 5 --body-file -', 'gh pr review 5 --comment -F -', 'git commit -F -', 'cb tell o -'];
+  const heads = ['gh pr create --title t --body-file -', 'gh pr comment 5 --body-file -', 'gh pr review 5 --comment -F -', 'git commit -F -', 'cb tell o -', "gh pr create --title t -'-%' --body-file -", 'gh pr create --title t --"%" --body-file -'];
   // PowerShell's own parser also reads the word spelled with quotes or a backtick inside it (R2, pwsh 7.6 parse only)
-  const lead = ['echo "--%"; ', "echo '--%' && ", 'echo "--%" | cat; ', "echo -'-%'; ", "echo --'%'; ", 'echo --"%"; ', "echo -'-'%; ", 'echo --\x60%; ', 'echo --‘%’; ', 'echo -“-%”; ', ''];
+  const lead = ['echo "--%"; ', "echo '--%' && ", 'echo "--%" | cat; ', "echo -'-%'; ", "echo --'%'; ", 'echo --"%"; ', "echo -'-'%; ", 'echo --\x60%; ', 'echo --‘%’; ', 'echo -“-%”; ', 'echo -"-%"; ', 'echo -‘-%’; ', "gh pr list -'-%'; ", ''];
   const open: string[] = [];
   for (const role of ['builder', 'reviewer']) for (const h of heads) for (const l of lead) {
     const c = `${l}${h}${l ? '' : ' "--%"'} <<'EOF'\n${body}\nEOF`;
