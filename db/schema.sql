@@ -7252,7 +7252,9 @@ begin
          and x.project = p and x.repo = r and x.recipe = recipe and x.sha = sha and x.params = params
          and x.pr is not distinct from pr and x.train is not distinct from t and not x.fresh
          and (pin is null or (x.state = 'queued' and x.pin = pin) or (x.state = 'running' and x.runner = pin))
-       order by x.id desc limit 1;
+       -- an unpinned caller: a running job first (its answer is coming), then an unpinned queued one, then the newest pinned
+       -- one (a pin to a paused runner may wait hours). A pinned caller matches only its own pin or runner: unchanged
+       order by (x.state = 'running') desc, (x.pin is null) desc, x.id desc limit 1;
       if not found and pr is null and t is null then
         select * into j from cb.jobs x
          where x.finished_at > now() - interval '3 hours' and x.state = 'passed'
