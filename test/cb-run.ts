@@ -116,7 +116,7 @@ export function machineFor(args: string[], name: string | undefined, pane: strin
  *  its machine (CB_MACHINE, else machineFor). */
 function envOf(args: string[], env: Record<string, string>) {
   // #6651: no agent identity from the session running the tests, or cb iam would check a test's pane against this machine's herdr
-  const asked = { CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', CLAUDE_PID: '', CLAUDE_CODE_SESSION_ID: '', ...env };
+  const asked = { CB_ACTOR: 'W1@test', HERDR_PANE_ID: '', CLAUDE_PID: '', CLAUDE_CODE_SESSION_ID: '', CB_ROLE: '', ...env };
   if (!api) return { ...process.env, CB_DATABASE_URL: TEST_URL, ...asked };
   return toBoard(args, asked);
 }

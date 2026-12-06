@@ -44,8 +44,8 @@ export function Today({ route }: { route: Route }) {
   return <Briefing route={route} anchorState={anchorState} />
 }
 
-/** Same order as the API: blocking first, then oldest first. */
-const byWaiting = (a: Question, b: Question) => Number(b.blocking) - Number(a.blocking) || a.created_at.localeCompare(b.created_at)
+/** Blocking first, then newest first (#6851, Ahmed Q4099). The API keeps oldest first: the CLI and Telegram read it. */
+const byWaiting = (a: Question, b: Question) => Number(b.blocking) - Number(a.blocking) || b.created_at.localeCompare(a.created_at)
 
 /**
  * Answered strips stay on screen until their clearance animation ends, even though the live
@@ -63,9 +63,10 @@ function Briefing({ route, anchorState }: { route: Route; anchorState: ReturnTyp
   const qc = useQueryClient()
   const [anchor, setAnchor] = anchorState
   const [editing, setEditing] = useState<number | null>(null)
+  const [showAnswered, setShowAnswered] = useState(false) // closed on arrival (#6851); a Change opens it, see below
   const { data: allOpen = [], isLoading } = useQuestions(route.project, 'open')
   const open = allOpen.filter((q) => !q.assigned_to)
-  const others = allOpen.filter((q) => q.assigned_to)
+  const others = allOpen.filter((q) => q.assigned_to).sort(byWaiting)
   const { data: users = [] } = useUsers()
   const { data: recent = [] } = useQuestions(route.project, 'answered_today')
   const answered = [...recent].sort((a, b) => +new Date(b.answered_at ?? 0) - +new Date(a.answered_at ?? 0))
@@ -143,15 +144,22 @@ function Briefing({ route, anchorState }: { route: Route; anchorState: ReturnTyp
         )}
 
         {answered.length > 0 && (
-          <section className="mt-10" aria-labelledby="pickup">
-            <h2 id="pickup" className="text-sm font-semibold">Answered today</h2>
+          // Open while a row is being changed: the answer toast's Change sets `editing` and scrolls to the row.
+          <details className="group mt-10" open={showAnswered || editing != null}
+            onToggle={(e) => { const o = e.currentTarget.open; setShowAnswered(o); if (!o) setEditing(null) }}>
+            <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden">
+              <h2 id="pickup" className="inline text-sm font-semibold">
+                <span className="mr-1 inline-block transition-transform group-open:rotate-90">›</span>
+                Answered today <span className="font-normal text-muted-foreground tabular-nums">({answered.length})</span>
+              </h2>
+            </summary>
             <p className="text-xs text-muted-foreground">Change any of them. A delivered one reaches its session again, as a correction.</p>
             <ul className="mt-1 divide-y">
               {answered.map((q) => (
                 <AnsweredRow key={q.id} q={q} editing={editing === q.id} onEdit={(on) => setEditing(on ? q.id : null)} />
               ))}
             </ul>
-          </section>
+          </details>
         )}
 
         <Asks project={route.project} />
