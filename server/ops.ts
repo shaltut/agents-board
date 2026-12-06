@@ -22,7 +22,7 @@ const supervisor: { kinds: readonly Kind[] } = { kinds: ['supervisor'] };
 
 export const OPS: Record<string, Op> = Object.fromEntries([
   ...list(one, `
-    ask_record ask_reply asks_list brief broadcast digest epics_list fault_file github_watches
+    ask_record ask_reply asks_list auto_parent brief broadcast digest epics_list fault_file github_link github_watches
     goals_list huddle_add huddle_close huddle_open huddle_say huddles_list iam lock_queue lock_release lock_take log
     machine_models_set mem_find mem_list mem_pack mem_retire mem_rule mem_show mem_supersede next_empty_words next_step
     page_get page_set project_state_preview question_assign read_project resolve resume role_text seat_backup_clear
@@ -32,6 +32,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
     broadcast_seen iam_check inbox_ping job_add job_cancel job_cancel_many job_get job_hold job_log_url job_move job_retry jobs_ended
     refusal_targets relay_exit relay_fault relay_hold resume_for_pane schema_check seat_code seat_cwd seat_model seat_move stage_words_for usage_report
     usage_summary verdict_add verdict_list verdict_withdraw work_still_open
+    wip project_wip_set
   `),
   // a seat's, which the supervisor calls too
   ...list({ kinds: ['machine', 'supervisor'] }, 'jobs_list tell'),
@@ -44,7 +45,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
   ...list(rows, `
     answers_pending ask_parent ask_relay bug_filed held_parts_of huddle_lines huddle_member_names huddle_row mine
     my_questions question_state questions_brief released_by session_binding session_events session_questions
-    session_tasks start_projects task_claim task_filed task_goals task_notes task_queue task_row task_words
+    session_tasks start_projects task_claim task_filed task_goals task_notes task_children task_queue task_row task_words
     tell_delivery users_overview
   `),
   // users, sign-ins and the GitHub watch are the owner's: never over the worker API

@@ -10,6 +10,8 @@ const projLive = (p?: string) => (p ? proj(p) : sql`and cb._live(project)`);
  *  link to a disabled project still finds its name. Pickers keep only the enabled ones. */
 export const projects = () => sql`
   select p.slug, p.name, p.color, p.repo_path, p.pipeline, p.state, p.state_by, p.state_at,
+    -- #6853: the Projects list's Supervisor column and a project's settings strip (as saved, not a draft)
+    coalesce(p.squad ->> 'supervise' = 'true', false) as supervised, p.auto_backup,
     (select count(*)::int from cb.tasks t where t.project = p.slug and t.status not in ('done','cancelled','backlog')) as open_count,
     -- the Projects page's row counts (#4559 slice 2): cards held in progress, every card (an archived row), and seats seen
     -- in the last 90 seconds
@@ -34,6 +36,9 @@ function taskRows(project?: string, status?: string, live = false) {
   // goal_rank / goal_id (#663): the active goal that lifts a card; the order is cb.task_claim's (web/src/lib/rank.ts byQueue)
   return sql`select *, cb._waits_on(id) as waits_on, cb._goal_rank(id) as goal_rank,
       exists (select 1 from cb.task_pings p where p.task_id = t.id) as ping,
+      -- #6848: a parent's subtasks, counted as epics count steps (finished = done + cancelled)
+      (select count(*)::int from cb.tasks k where k.parent_id = t.id) as kids_total,
+      (select count(*)::int from cb.tasks k where k.parent_id = t.id and k.status in ('done', 'cancelled')) as kids_finished,
       (select gt.goal_id from cb.goal_tasks gt join cb.goals g on g.id = gt.goal_id
         where gt.task_id = t.id and gt.state = 'in' and g.status = 'active' order by g.rank, g.id limit 1) as goal_id
     from cb.tasks t where ${filter} ${live ? projLive(project) : proj(project)}
@@ -43,15 +48,17 @@ function taskRows(project?: string, status?: string, live = false) {
 export async function task(id: number) {
   const [t] = await sql`select *, cb._waits_on(id) as waits_on from cb.tasks where id = ${id}`;
   if (!t) return null;
-  const [events, questions, blockers, blocks, [epic], [{ ping }]] = await Promise.all([
+  const [events, questions, blockers, blocks, [epic], [{ ping }], [parent], children] = await Promise.all([
     sql`select * from cb.events where task_id = ${id} order by at desc, id desc`,
     sql`select * from cb.questions where task_id = ${id} order by id desc`,
     sql`select t.id, t.title, t.status, t.assignee from cb.task_blockers b join cb.tasks t on t.id = b.blocker where b.task = ${id} order by t.id`,
     sql`select t.id, t.title, t.status, t.assignee from cb.task_blockers b join cb.tasks t on t.id = b.task where b.blocker = ${id} order by t.id`,
     sql`select id, title from cb.epics where id = ${t.epic_id ?? 0}`,
     sql`select exists (select 1 from cb.task_pings where task_id = ${id}) as ping`,
+    sql`select id, title, status, assignee from cb.tasks where id = ${t.parent_id ?? 0}`,
+    sql`select id, title, status, assignee from cb.task_children(${id})`,
   ]);
-  return { task: t, events, questions, blockers, blocks, epic: epic ?? null, ping };
+  return { task: t, events, questions, blockers, blocks, epic: epic ?? null, ping, parent: parent ?? null, children };
 }
 
 export async function epics(project?: string) {
