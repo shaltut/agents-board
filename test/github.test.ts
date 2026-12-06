@@ -1065,3 +1065,20 @@ test('cb github link: the watch\'s watcher (or Ahmed) links a PR to a card in it
   assert.equal(cb(['github', 'link', R, '61', 'none'], { CB_ACTOR: 'watch@pc' }).code, 0);
   assert.deepEqual((await state(sql)).links, {}, 'null unlinks');
 });
+
+test('without a watcher a PR still gets its own card; that card is the watch\'s: its notify sessions hear, the lead rule does not fire (#6855)', async () => {
+  const { sql, watch } = await board();
+  await sql`select cb.iam('shaltoot', 'p8', 'dev-lead@pc', 'iris', 'lead'), cb.iam('shaltoot', 'p9', 'pick@pc', 'iris')`;
+  await watchSet(sql, { notify: ['pick@pc'] });
+  const f = fakeGh({
+    [`repos/${R}/pulls`]: (q) => q.get('page') === '1' ? [pr(70, { title: 'Own card' })] : [],
+    [`repos/${R}/issues/comments`]: () => [comment(70, at(5), 'hm', 'outsider')],
+    [`repos/${R}/pulls/70/reviews`]: () => [review('CHANGES_REQUESTED', at(7), 'no', 'outsider')],
+  });
+  await poll(f, watch);
+  const own = Number((await state(sql)).prs[70]);
+  assert.ok(own > 0, 'its own card, as before');
+  assert.equal((await tells(sql)).length, 1, 'the summary to the lead it tells');
+  assert.deepEqual(await toOf(sql, 'dev-lead@pc'), [], 'its own card in review does not fire the lead rule');
+  assert.match((await toOf(sql, 'pick@pc'))[0], new RegExp(`^  PR #70 "Own card" → card #${own}: 1 change request by outsider$`, 'm'));
+});

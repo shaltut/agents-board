@@ -282,7 +282,7 @@ async function write(tx: any, f: Fetched, until: number, now: Date, task: number
   const notify: string[] = Array.isArray(cur.value.notify) ? cur.value.notify.filter((x: unknown) => typeof x === 'string') : [];
   const links: Record<string, number> = { ...cur.value.links }, summaryTo: string = watcher ?? to;
   const named = await namedCards(tx, pulls, [project, ...also], f.repo, links);
-  const hits: { g: Group; ids: number[] }[] = [];
+  const hits: { g: Group; ids: number[]; mirror?: number }[] = [];
   const loud = (g: Group) => g.evs.filter((e) => !e.muted);
   // closed only if it closed inside this slice or before: a merge GitHub already shows but after the slice's end is
   // the next slice's event, and closing now would make that slice open a second card for it
@@ -324,8 +324,8 @@ async function write(tx: any, f: Fetched, until: number, now: Date, task: number
     const tail = cards.length ? ` → card #${cards.map((c) => c.id).join(', #')}${card ? ` (mirror #${card}${closed ? ' closed' : ''})` : ''}`
       : card ? ` → card #${card}${closed ? ' (closed)' : ''}` : watcher && g.pr !== null ? ' (no card)' : '';
     if (loud(g).length) lines.push(short({ ...g, evs: loud(g) }, pulls, tail));
-    const ids = [...cards.map((c) => c.id), ...(card ? [card] : [])];
-    if (ids.length) hits.push({ g, ids });
+    // a PR's own card (no watcher) is the watch's, not work: its notify sessions hear, its assignee and lead get the summary
+    if (cards.length || card) hits.push({ g, ids: cards.map((c) => c.id), mirror: card });
   }
   // #6855: per card a PR is on, before a merge below closes it: its actionable events to the watch's notify sessions and
   // the card's assignee; any activity to its project's lead while it is in progress, blocked or in review. A muted
@@ -334,15 +334,16 @@ async function write(tx: any, f: Fetched, until: number, now: Date, task: number
     if (who && who !== summaryTo && who !== ACTOR) (told.get(who) ?? told.set(who, new Set()).get(who)!).add(l);
   };
   if (hits.length) {
-    const ids = [...new Set(hits.flatMap((h) => h.ids))];
+    const ids = [...new Set(hits.flatMap((h) => [...h.ids, ...(h.mirror ? [h.mirror] : [])]))];
     const cs = new Map<number, any>((await tx`select id, status, assignee, project from cb.tasks where id = any(${ids}::bigint[])`)
       .map((c: any) => [Number(c.id), c] as const));
     const leads = new Map<string, string[]>();
     for (const r of await tx`select distinct s.project, s.actor from cb.sessions s
                              where s.project = any(${[...new Set([...cs.values()].map((c) => c.project))]}::text[]) and cb._is_lead(s.actor, s.project)`)
       leads.set(r.project, [...(leads.get(r.project) ?? []), r.actor]);
-    for (const { g, ids: on } of hits) {
+    for (const { g, ids: on, mirror } of hits) {
       const heard = loud(g), act = heard.filter((e) => ACTIONABLE.includes(e.kind));
+      if (mirror && act.length) for (const who of notify) tell(who, short({ ...g, evs: act }, pulls, ` → card #${mirror}`));
       for (const c of on.map((id) => cs.get(id)).filter(Boolean)) {
         if (act.length) for (const who of [...notify, c.assignee]) tell(who, short({ ...g, evs: act }, pulls, ` → card #${c.id}`));
         if (heard.length && WATCHED_STATUS.includes(c.status))
