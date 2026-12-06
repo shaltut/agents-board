@@ -56,7 +56,7 @@ const OPTIONS = {
   task: { type: 'string', short: 't' }, option: { type: 'string', short: 'o', multiple: true }, image: { type: 'string', short: 'i', multiple: true },
   multi: { type: 'boolean' }, blocking: { type: 'boolean' }, free: { type: 'boolean' }, to: { type: 'string' }, context: { type: 'string', short: 'c' },
   'reply-to': { type: 'string' }, restart: { type: 'boolean' }, takeover: { type: 'boolean' }, tag: { type: 'string' }, type: { type: 'string' }, force: { type: 'boolean' },
-  epic: { type: 'string' }, by: { type: 'string' }, after: { type: 'string' }, if: { type: 'string' },
+  epic: { type: 'string' }, parent: { type: 'string' }, by: { type: 'string' }, after: { type: 'string' }, if: { type: 'string' },
   area: { type: 'string' }, role: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, file: { type: 'string', short: 'f' },
   budget: { type: 'string' }, max: { type: 'string' },
   kind: { type: 'string', short: 'k' }, review: { type: 'string' }, machine: { type: 'string' }, all: { type: 'boolean' }, propose: { type: 'boolean' }, done: { type: 'boolean' }, approved: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, admin: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, drain: { type: 'boolean' },
@@ -456,8 +456,12 @@ async function released(id: string) {
   const n = Number(id.replace(/^#/, ''));
   const status = o.json ? await call('task_status', { id: n }) : null;
   const rows: any[] = await call('released_by', { blocker: n });
+  // #6848 (Q4103): a parent closed with open subtasks closes; say which stay open
+  const open = (await call('task_children', { task: n }) as any[]).filter((k) => k.status !== 'done' && k.status !== 'cancelled');
+  const closed = open.length && ['done', 'cancelled'].includes(status ?? await call('task_status', { id: n }));
   return { text: rows.map((t: any) => t.status !== 'blocked' ? `\n#${t.id} unblocked: now ${t.status}`
-    : `\n#${t.id} still blocked${t.waits.length ? `: waits on #${t.waits.join(', #')}` : t.blocked_on ? `: on Q${t.blocked_on}` : ''}`).join(''),
+    : `\n#${t.id} still blocked${t.waits.length ? `: waits on #${t.waits.join(', #')}` : t.blocked_on ? `: on Q${t.blocked_on}` : ''}`).join('')
+    + (closed ? `\n#${n} closed with open subtasks #${open.map((k) => k.id).join(', #')}: they stay open under it` : ''),
     json: { id: n, status, released: rows.map((t: any) => ({ id: Number(t.id), status: t.status,
       blocked_on: t.blocked_on == null ? null : Number(t.blocked_on), waits_on: t.waits.map(Number) })) } };
 }
@@ -787,16 +791,24 @@ async function run(): Promise<unknown> {
       need(2, 'add <project> "<title>" ["<body>"] [-s next] [-p P1]   e.g. cb add iris "Fix month parse" "row 8812 reads 1900" -s next');
       if (o.why && !o.stage) throw new Error('--why goes with --stage build: cb add <project> "<title>" --stage build --why "<why>"');
       const tb = titleBody('add', args.slice(1), o.body);
+      // #6848 (Q4102): with no --parent, the new card goes under the one card this seat holds in that project
+      const auto: any = o.parent === undefined ? await call('auto_parent', { actor: actor ?? null, project: args[0] }) : null;
+      const parent = auto ? (auto.parent == null ? null : String(auto.parent)) : o.parent!;
+      const pid = parent && !/^\s*none\s*$/i.test(parent) ? Number(parent.trim().replace(/^#/, '')) : null;
       const id = await call('task_add', { project: args[0], title: tb.title, body: tb.body ?? '',
         status: o.status ?? null, priority: o.priority ?? 'P2', labels: o.labels ? o.labels.split(',') : [],
         links: links(), assignee: o.assignee ?? null, actor, ...(o.type ? { type: o.type } : {}), ...(o.epic ? { epic: o.epic } : {}),
-        ...(o.stage ? { stage: o.stage, why: o.why ?? null } : {}), ...(o.repo ? { repos: repoList(o.repo) } : {}) });
+        ...(o.stage ? { stage: o.stage, why: o.why ?? null } : {}), ...(o.repo ? { repos: repoList(o.repo) } : {}),
+        ...(pid ? { parent: String(pid) } : {}) });
       // --json (#4513): what was stored (a project alias resolved, the default status). #4559: and whether its project gets
       // work (a disabled one parks the card in its Backlog), so the filer is told
       const [t] = await call('task_filed', { id: Number(id) });
       const parked = t.words ? `#${id} filed in ${t.project}'s Backlog: ${t.words}; nobody picks it up until Ahmed enables it` : null;
-      if (!o.json) return { out: parked ?? `#${id}` };
-      return { json: { id: Number(id), project: t.project, status: t.status, stage: t.stage, ...(parked ? { disabled: t.words } : {}) } };
+      const held: number[] = auto?.held ?? [];
+      const filed = pid ? `#${id} (subtask of #${pid}${auto ? '; --parent none files it alone' : ''})`
+        : held.length > 1 ? `#${id} filed alone: you hold #${held.join(', #')} in ${t.project}; cb edit ${id} --parent <id> files it under one` : `#${id}`;
+      if (!o.json) return { out: parked ?? filed };
+      return { json: { id: Number(id), project: t.project, status: t.status, stage: t.stage, parent: pid, ...(parked ? { disabled: t.words } : {}) } };
     }
     case 'bug': {
       need(2, 'bug <project> "<title>" -b "what happened, how to reproduce, expected vs actual" [--stage build --why "<why>"] [--repo <repo,repo>]');
@@ -891,10 +903,10 @@ async function run(): Promise<unknown> {
         || 'no epics yet: Ahmed creates them on the Epics page (key 8)', json: rows };
     }
     case 'edit': {
-      need(1, 'edit <id> --title/--body/--priority/--assignee/--project/--type/--epic   e.g. cb edit 42 --priority P1');
+      need(1, 'edit <id> --title/--body/--priority/--assignee/--project/--type/--epic/--parent   e.g. cb edit 42 --priority P1');
       await guard(args[0]);
       const fields: Record<string, unknown> = {};
-      for (const k of ['title', 'body', 'priority', 'assignee', 'project', 'type', 'epic'] as const) if (o[k] !== undefined) fields[k] = o[k];
+      for (const k of ['title', 'body', 'priority', 'assignee', 'project', 'type', 'epic', 'parent'] as const) if (o[k] !== undefined) fields[k] = o[k];
       if (o.labels) fields.labels = o.labels.split(',');
       if (o.repo !== undefined) fields.repos = repoList(o.repo);
       const l = links(); if (Object.keys(l).length) fields.links = l;
@@ -1118,11 +1130,17 @@ ${body}`, json: pg };
       const notes_total = await call('task_notes_total', { id: n });
       const hidden = notes_total > notes.length ? `, ${notes.length} of ${notes_total} shown: cb show ${n} --all for every note` : '';
       const goals: any[] = await call('task_goals', { task: n });
-      return { out: [withStage(t), parts && `parts: ${parts}`, ...goals.map((g: any) => `in goal G${g.id} ${flat(g.title)}${g.status === 'paused' ? ' [paused]' : ': comes right after P0'}`),
+      // #6848: the card it is a subtask of, and its own subtasks
+      const [up] = row.parent_id == null ? [] : await call('task_row', { id: Number(row.parent_id) });
+      const kids: any[] = await call('task_children', { task: n });
+      const fin = kids.filter((k) => k.status === 'done' || k.status === 'cancelled').length;
+      return { out: [withStage(t), up && `subtask of #${up.id} [${up.status}] ${flat(up.title)}`,
+        kids.length && [`subtasks: ${fin} of ${kids.length} finished`, ...kids.map((k) => `  #${k.id} [${k.status}] ${flat(k.title)}${k.assignee ? ` · ${k.assignee}` : ''}`)].join('\n'),
+        parts && `parts: ${parts}`, ...goals.map((g: any) => `in goal G${g.id} ${flat(g.title)}${g.status === 'paused' ? ' [paused]' : ': comes right after P0'}`),
         t.body && `\n${flat(t.body)}`, pass_report && `\n${formatPassReport(pass_report, { heading: 'PASS REPORT' })}`,
         notes.length && `\nNOTES (newest first${hidden})`,
         ...notes.map((e: any) => `  ${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')} ${e.actor}: ${flat(e.summary)}`)]
-        .filter(Boolean).join('\n'), json: { ...t, pass_report: pass_report ?? null, notes, notes_total } };
+        .filter(Boolean).join('\n'), json: { ...t, pass_report: pass_report ?? null, notes, notes_total, subtasks: kids } };
     }
     case 'search': { // #4339: is it filed already? Run before a cb bug or cb add.
       need(1, 'search [project] "<words>" [--notes] [--all]   e.g. cb search claude-board "relay drops"');

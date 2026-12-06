@@ -228,6 +228,10 @@ create table if not exists cb.epics (
 alter table cb.tasks add column if not exists epic_id bigint references cb.epics(id) on delete set null;
 alter table cb.tasks add column if not exists epic_rank double precision not null default 0;
 create index if not exists tasks_epic on cb.tasks (epic_id, epic_rank) where epic_id is not null;
+-- Subtasks (#6848): a card's child cards. One level, one project; the rules are cb.tasks_parents (a statement trigger).
+-- A deleted parent leaves its children as cards of their own.
+alter table cb.tasks add column if not exists parent_id bigint references cb.tasks(id) on delete set null;
+create index if not exists tasks_parent on cb.tasks (parent_id) where parent_id is not null;
 
 -- Goals (#663): what matters now, as a description plus match rules {labels, words, epics} (plain SQL, no LLM).
 -- Every card that matches an active goal joins it, including cards filed later, and is handed out right after P0,
@@ -978,7 +982,7 @@ $$;
 create function cb.task_add(project text, title text, body text default '', status text default null,
                             priority text default 'P2', labels jsonb default '[]', links jsonb default '{}',
                             assignee text default null, actor text default null, type text default null, epic text default null,
-                            stage text default null, why text default null, repos jsonb default null)
+                            stage text default null, why text default null, repos jsonb default null, parent text default null)
 returns bigint language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); p text := cb.ensure_project(project); new_id bigint;
@@ -989,6 +993,8 @@ declare a text := cb.set_actor(actor); p text := cb.ensure_project(project); new
   -- a staged card waits in Next (or Backlog if asked): any other status would be a self-claim past the role-aware claim
   st text := case when staged then (case when cb.norm_status(coalesce(status, 'next')) = 'backlog' then 'backlog' else 'next' end)
                   else cb.norm_status(coalesce(status, 'backlog')) end;
+  -- #6848: the card it is a subtask of (none: no parent); cb.tasks_parents checks the link
+  pid bigint := case when lower(trim(coalesce(parent, ''))) in ('', 'none') then null else cb.norm_id(parent) end;
 begin
   if coalesce(trim(title), '') = '' then raise exception 'title is required'; end if;
   -- #4559 (Q3020): an archived project takes nothing new, from anyone. A disabled one takes the card but parks it in its
@@ -1008,11 +1014,11 @@ begin
   end if;
   -- work added through an alias ("tamarind") keeps that stream's tags
   l := l || array(select g from cb.project_aliases pa, unnest(pa.tags) g where pa.alias = cb.slug(project) and g <> all(l));
-  insert into cb.tasks (project, title, body, status, priority, labels, links, assignee, created_by, type, epic_id, stage, stage_since, repos)
+  insert into cb.tasks (project, title, body, status, priority, labels, links, assignee, created_by, type, epic_id, stage, stage_since, repos, parent_id)
   values (p, trim(title), coalesce(body, ''), st, cb.norm_priority(priority),
           l, coalesce(links, '{}'),
           coalesce(cb._norm_assignee(assignee), case when st = 'in_progress' then a end), a, ty, cb.norm_epic(epic),
-          case when staged then 'design' end, case when staged then now() end, cb._check_repos(p, cb._repo_list(repos)))
+          case when staged then 'design' end, case when staged then now() end, cb._check_repos(p, cb._repo_list(repos)), pid)
   returning cb.tasks.id into new_id;
   -- stage => build is the lead's restage, with the same checks (and the note) as cb.stage_set; it reads the repos just stored
   if sg = 'build' then perform cb.stage_set(new_id::text, 'build', why, a); end if;
@@ -1046,13 +1052,14 @@ end $$;
 create function cb.task_update(id text, fields jsonb, actor text default null)
 returns void language plpgsql as $$
 #variable_conflict use_variable
-declare tid bigint := cb.norm_id(id); bad text; cur cb.tasks; ep bigint; rs text[]; opn boolean := false;
+declare tid bigint := cb.norm_id(id); bad text; cur cb.tasks; ep bigint; rs text[]; opn boolean := false; pa bigint; kids text;
+  why text[] := '{}';
 begin
   perform cb.set_actor(actor);
   select string_agg(k, ', ') into bad from jsonb_object_keys(coalesce(fields, '{}')) k
-   where k not in ('title','body','priority','assignee','labels','links','project','rank','type','epic','epic_rank','repos');
+   where k not in ('title','body','priority','assignee','labels','links','project','rank','type','epic','epic_rank','repos','parent');
   if bad is not null then
-    raise exception 'unknown field(s) %; allowed: title, body, priority, assignee, labels, links, project, rank, type, epic, epic_rank, repos', bad;
+    raise exception 'unknown field(s) %; allowed: title, body, priority, assignee, labels, links, project, rank, type, epic, epic_rank, repos, parent', bad;
   end if;
   -- a cleared holder is null, never a string (#3762): cb edit --assignee none or '' (the dashboard sends a JSON null)
   if fields ? 'assignee' then
@@ -1104,6 +1111,8 @@ begin
     raise exception '#% is built one part per repo: parts are claimed by each repo''s sessions', tid;
   end if;
   ep := case when fields ? 'epic' then cb.norm_epic(fields ->> 'epic') else cur.epic_id end;
+  pa := case when not fields ? 'parent' then cur.parent_id
+             when lower(trim(coalesce(fields ->> 'parent', ''))) in ('', 'none') then null else cb.norm_id(fields ->> 'parent') end;
   -- an epic and its blockers stay in one project: moving the task alone would split them
   if fields ? 'project' and cb.resolve(fields ->> 'project') <> cur.project then
     if ep is not null then
@@ -1112,15 +1121,28 @@ begin
     if exists (select 1 from cb.task_blockers b where b.task = tid or b.blocker = tid) then
       raise exception '#% has blockers or blocks other tasks in %: cb unblock them first', tid, cur.project;
     end if;
+    -- #6848: subtasks stay in their parent's project (Q4104), so neither end of a link moves alone
+    if pa is not null then
+      raise exception '#% is a subtask of #%: take it out first (cb edit % --parent none)', tid, pa, tid;
+    end if;
+    select string_agg('#' || k.id, ', ' order by k.id) into kids from cb.tasks k where k.parent_id = tid;
+    if kids is not null then raise exception '#% has subtasks %: move or detach them first', tid, kids; end if;
   end if;
   if ep is distinct from cur.epic_id then
-    perform set_config('cb.note', case when ep is null then 'removed from epic E' || cur.epic_id
-                                       when cur.epic_id is null then 'added to epic E' || ep
-                                       else 'moved from epic E' || cur.epic_id || ' to E' || ep end, true);
+    why := why || case when ep is null then 'removed from epic E' || cur.epic_id
+                       when cur.epic_id is null then 'added to epic E' || ep
+                       else 'moved from epic E' || cur.epic_id || ' to E' || ep end;
   end if;
+  if pa is distinct from cur.parent_id then
+    why := why || case when pa is null then 'no longer a subtask of #' || cur.parent_id
+                       when cur.parent_id is null then 'now a subtask of #' || pa
+                       else 'moved from subtask of #' || cur.parent_id || ' to #' || pa end;
+  end if;
+  if cardinality(why) > 0 then perform set_config('cb.note', array_to_string(why, '; '), true); end if;
   update cb.tasks t set
     epic_id   = case when fields ? 'epic' then ep else t.epic_id end,
     epic_rank = case when fields ? 'epic_rank' then (fields ->> 'epic_rank')::double precision else t.epic_rank end,
+    parent_id = pa,
     type     = case when fields ? 'type' then cb.norm_type(fields ->> 'type') else t.type end,
     title    = case when fields ? 'title' then fields ->> 'title' else t.title end,
     body     = case when fields ? 'body' then coalesce(fields ->> 'body', '') else t.body end,
@@ -3485,6 +3507,120 @@ create or replace trigger tasks_unblock after update of status on cb.tasks
   execute function cb.tasks_unblock();
 
 -- ===========================================================================
+-- Subtasks (#6848): a card holds child cards (cb.tasks.parent_id), so work a card spawns stays inside it on the board.
+-- One level and one project (Q4104), like epics and blockers. A child starts at design like any card (Q4101). cb add files
+-- under the one card the seat holds (Q4102: cb.auto_parent). A parent closed with open subtasks closes; one note on it
+-- names them (Q4103). Rules and notes are a statement trigger: a bulk update (a dashboard multi-select, a bulk cancel)
+-- is judged on its end state, never on the order its rows were written in.
+drop function if exists cb.tasks_parents cascade;
+drop function if exists cb.auto_parent cascade;
+drop function if exists cb.task_children cascade;
+
+create function cb.tasks_parents() returns trigger language plpgsql as $$
+declare a text := coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown');
+        quiet boolean := coalesce(current_setting('cb.quiet', true), '') = 'on'; r record; pt cb.tasks; me cb.tasks; open text; links jsonb;
+begin
+  -- the links this statement made or changed (old_rows exists only on update), read against the end state
+  if tg_op = 'INSERT' then
+    select jsonb_agg(jsonb_build_object('id', n.id, 'title', n.title, 'newp', n.parent_id)) into links from new_rows n where n.parent_id is not null;
+  else
+    select jsonb_agg(jsonb_build_object('id', n.id, 'title', n.title, 'newp', n.parent_id, 'oldp', o.parent_id)) into links
+      from new_rows n join old_rows o on o.id = n.id where n.parent_id is distinct from o.parent_id;
+  end if;
+  for r in select * from jsonb_to_recordset(coalesce(links, '[]')) as x(id bigint, title text, newp bigint, oldp bigint) order by x.id loop
+    select * into me from cb.tasks t where t.id = r.id;
+    if r.newp is not null then
+      -- one writer per project at a time, so two sessions cannot each make half of a two-level chain
+      perform pg_advisory_xact_lock(hashtext('cb.parents:' || me.project));
+      select * into pt from cb.tasks t where t.id = r.newp;
+      if r.newp = r.id then raise exception '#% cannot be its own subtask', r.id; end if;
+      if pt.project <> me.project then
+        raise exception '#% is in %, #% in %: a subtask stays in its parent''s project', pt.id, pt.project, me.id, me.project;
+      end if;
+      if pt.parent_id is not null then
+        raise exception '#% is itself a subtask of #%: subtasks go one level deep; file it under #%', pt.id, pt.parent_id, pt.parent_id;
+      end if;
+      if exists (select 1 from cb.tasks k where k.parent_id = r.id) then
+        raise exception '#% has subtasks of its own: subtasks go one level deep', r.id;
+      end if;
+      if pt.status in ('done', 'cancelled') then
+        raise exception '#% is %: reopen it, or file the card alone (--parent none)', pt.id, pt.status;
+      end if;
+      if not quiet then
+        insert into cb.events (actor, project, task_id, kind, summary, data)
+        values (a, pt.project, pt.id, 'note', format('subtask #%s %s: %s', r.id, case when tg_op = 'INSERT' then 'filed' else 'added' end, r.title),
+                jsonb_build_object('subtask', r.id, 'action', 'add'));
+      end if;
+    end if;
+    if r.oldp is not null and not quiet then
+      insert into cb.events (actor, project, task_id, kind, summary, data)
+      select a, x.project, x.id, 'note', format('subtask #%s removed', r.id), jsonb_build_object('subtask', r.id, 'action', 'remove')
+        from cb.tasks x where x.id = r.oldp;  -- none when the parent itself was deleted
+    end if;
+  end loop;
+  if tg_op <> 'UPDATE' then return null; end if;
+  -- a subtask finished or reopened: its parent's history counts it
+  if not quiet then
+    for r in select n.id, n.status, n.parent_id from new_rows n join old_rows o on o.id = n.id
+              where n.parent_id is not null and (n.status in ('done', 'cancelled')) <> (o.status in ('done', 'cancelled'))
+              order by n.id loop
+      select * into pt from cb.tasks t where t.id = r.parent_id;
+      insert into cb.events (actor, project, task_id, kind, summary, data)
+      select a, pt.project, pt.id, 'note',
+             case when r.status in ('done', 'cancelled')
+                  then format('subtask #%s %s (%s of %s finished)', r.id, r.status, c.fin, c.total)
+                  else format('subtask #%s reopened', r.id) || case when pt.status in ('done', 'cancelled') then format(' (the parent is %s)', pt.status) else '' end end,
+             jsonb_build_object('subtask', r.id, 'action', r.status)
+        from (select count(*) filter (where k.status in ('done', 'cancelled')) as fin, count(*) as total
+                from cb.tasks k where k.parent_id = r.parent_id) c;
+    end loop;
+  end if;
+  -- Q4103: a parent closed with open subtasks closes; it says which stay open (never quiet: it is a warning)
+  for r in select n.id from new_rows n join old_rows o on o.id = n.id
+            where n.status in ('done', 'cancelled') and o.status not in ('done', 'cancelled') order by n.id loop
+    select string_agg('#' || k.id, ', ' order by k.id) into open from cb.tasks k where k.parent_id = r.id and k.status not in ('done', 'cancelled');
+    if open is not null then
+      insert into cb.events (actor, project, task_id, kind, summary, data)
+      select a, x.project, x.id, 'note', format('closed with open subtasks %s: they stay open under it', open), jsonb_build_object('action', 'closed_open')
+        from cb.tasks x where x.id = r.id;
+    end if;
+  end loop;
+  return null;
+end $$;
+
+-- Transition tables allow one event per trigger: one function, two triggers.
+create or replace trigger tasks_parents_insert after insert on cb.tasks
+  referencing new table as new_rows for each statement execute function cb.tasks_parents();
+create or replace trigger tasks_parents_update after update on cb.tasks
+  referencing old table as old_rows new table as new_rows for each statement execute function cb.tasks_parents();
+
+-- Q4102: the card a seat files new work under: the one card it holds in that project (as cb.resume reads holding: the
+-- assignee, or the holder of one of its repo parts), or that card's parent when it is itself a subtask. Several held, or
+-- a closed parent: none. Never raises, so it never makes cb add fail; held says why none was chosen.
+create function cb.auto_parent(actor text, project text) returns jsonb language plpgsql stable as $$
+#variable_conflict use_variable
+declare a text := coalesce(nullif(trim(actor), ''), nullif(current_setting('cb.actor', true), ''), 'unknown');
+        p text := cb.resolve(project); held bigint[]; c cb.tasks; pt cb.tasks;
+begin
+  held := array(select t.id from cb.tasks t
+                 where t.project = p and t.status not in ('done', 'cancelled')
+                   and (t.assignee = a or exists (select 1 from cb._held_parts() h where h.task_id = t.id and h.assignee = a))
+                 order by t.id);
+  if cardinality(held) <> 1 then return jsonb_build_object('parent', null, 'held', to_jsonb(held)); end if;
+  select * into c from cb.tasks t where t.id = held[1];
+  select * into pt from cb.tasks t where t.id = coalesce(c.parent_id, c.id);
+  return jsonb_build_object('parent', case when pt.status not in ('done', 'cancelled') then pt.id end, 'held', to_jsonb(held));
+end $$;
+
+-- A card's subtasks, lowest id first. plpgsql, not sql: tasks.stage is added further down (#3703: schema-fresh)
+create function cb.task_children(task bigint) returns table(id bigint, title text, status text, stage text, assignee text)
+language plpgsql stable as $$
+#variable_conflict use_column
+begin
+  return query select k.id, k.title, k.status, k.stage, k.assignee from cb.tasks k where k.parent_id = task_children.task order by k.id;
+end $$;
+
+-- ===========================================================================
 -- Shared memory (#167): short operational knowledge every session on every machine reads through cb.
 -- Kinds: rule (standing practice), ruling (Ahmed's decision, usually from an answered question), fact (system or
 -- environment state), gotcha (a known trap), runbook (a long procedure: listed by title, never pushed whole).
@@ -5771,6 +5907,9 @@ begin
         -- a parts card (#3703): the part this actor holds, and every part in words
         'part', case when hp.repo is not null then jsonb_build_object('repo', hp.repo, 'stage', hp.stage, 'pr', hp.pr) end,
         'parts', cb._parts_words(t.id),
+        -- #6848: the card it is a subtask of, and its own subtasks
+        'parent', (select jsonb_build_object('id', x.id, 'title', x.title, 'status', x.status, 'stage', x.stage) from cb.tasks x where x.id = t.parent_id),
+        'kids', coalesce((select jsonb_agg(jsonb_build_object('id', k.id, 'status', k.status) order by k.id) from cb.tasks k where k.parent_id = t.id), '[]'),
         'pass_report', cb._pass_report_for(t.id, hp.repo),
         'notes', coalesce((select jsonb_agg(jsonb_build_object('at', n.at, 'actor', n.actor, 'summary', n.summary) order by n.id desc)
                              from (select e.id, e.at, e.actor, e.summary from cb.events e
