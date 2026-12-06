@@ -912,7 +912,13 @@ test('a disabled project\'s repo is not polled and keeps its checkpoint; enabled
   const s = await state(sql);
   assert.equal(s.since, T0, 'the checkpoint stays');
   assert.equal(s.last_error, null);
+  // #6855: a paused watch says so and why, in every view (it stayed silent for 9 days on the live board)
+  const paused = async () => (await sql`select cb.github_watches() as w`)[0].w.watches[0].paused;
+  assert.match(await paused(), /disabled by Ahmed/);
+  assert.match(cb(['github']).out, /· paused: \S+ is disabled by Ahmed.*: not polled until it is enabled or the watch points at a live project/);
   await sql`select cb.project_state('iris', 'enabled', 'ahmed')`;
+  assert.equal(await paused(), null);
+  assert.doesNotMatch(cb(['github']).out, /paused/);
   assert.equal((await poll(f, watch)).ok, true);
   assert.ok(f.calls.length > 0);
   assert.equal((await state(sql)).since, NEXT, 'caught up from the checkpoint');

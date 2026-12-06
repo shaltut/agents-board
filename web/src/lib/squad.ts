@@ -60,6 +60,8 @@ export interface ProjectRolePage {
 export interface Watch {
   repo: string; to: string | null; project: string | null; card_projects?: string[]; since: string | null
   last_ok: string | null; last_error: string | null
+  /** #6855: why the board does not poll it (its project is disabled or archived); null while it polls */
+  paused?: string | null
 }
 
 // ---------------------------------------------------------------- plain words (design section 13)
