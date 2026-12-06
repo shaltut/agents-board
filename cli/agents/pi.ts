@@ -10,7 +10,8 @@ import { execFile } from 'node:child_process';
 import { classifyAgentGet, type Runner } from '../squad-up.ts';
 import { checkedEffort } from './effort.ts';
 import { stripClaudeOnly, withNoPrompt } from './env.ts';
-import type { AgentAdapter, AgentState, DisableAskSpec, LaunchInput, QuotaSignal, SeatHandle } from './types.ts';
+import type { AgentAdapter, AgentState, DeliveryResult, DisableAskSpec, LaunchInput, QuotaSignal, SeatHandle } from './types.ts';
+import { refuseTooBig, sendInParts } from './herdr-prompt.ts';
 
 /** Pinned Pi CLI version: prestart refuses any other until live guard cases are re-verified on an upgrade. */
 export const PI_VERSION = '1.7.0';
@@ -52,6 +53,25 @@ const runHerdr: PiRunner = (machine, args, timeout = 15_000) => new Promise<Retu
 });
 
 export function createPiAdapter(run: PiRunner = runHerdr): AgentAdapter {
+  // One submission, waited for until the turn starts (or blocks).
+  const submit = async (seat: SeatHandle, name: string, text: string): Promise<DeliveryResult> => {
+    const r = await run(seat.herdr ?? null, ['agent', 'prompt', name, text,
+      '--wait', '--until', 'working', '--until', 'blocked', '--timeout', '10000'], 15_000);
+    refuseTooBig(r);
+    if (!ok(r)) {
+      const codes = [r.stderr, r.stdout].flatMap((output) => {
+        const text = String(output ?? '');
+        // Herdr can print a log line before/after its JSON, or pretty-print it. Only match a code field or a bare
+        // code line: prose such as "invalid option: timeout" is still a real refusal, not an uncertain submission.
+        return [...text.split(/\r?\n/).map((line) => line.trim()),
+          ...Array.from(text.matchAll(/"code"\s*:\s*"(agent_prompt_stalled|timeout)"/g), (m) => m[1])];
+      });
+      if (codes.includes('agent_prompt_stalled')) return { unconfirmed: 'stalled' } as const;
+      if ((r.error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT' || codes.includes('timeout'))
+        return { unconfirmed: 'timeout' } as const;
+    }
+    if (!ok(r)) throw new Error(`herdr agent prompt failed (exit ${r.status}): ${String(r.error?.message ?? r.stderr ?? '').replace(/\s+/g, ' ').slice(0, 120)}`);
+  };
   const adapter: AgentAdapter = {
     kind: 'pi',
     relayStart: 'pane-prestart',
@@ -86,23 +106,11 @@ export function createPiAdapter(run: PiRunner = runHerdr): AgentAdapter {
     // #5158: a plain prompt confirms only the write. Wait briefly for working/blocked, not the end of a turn (a busy
     // seat takes a steer). A stall/timeout may have left text in the editor: report it without a second paste.
     // Message text is never logged or included in the error.
-    async deliver(seat: SeatHandle, text: string) {
+    // #6667: a long text goes in parts (one herdr argument has a size limit), each waited for on its own.
+    async deliver(seat: SeatHandle, text: string, opts?: { raw?: boolean }) {
       if (!seat.herdrName) throw new Error('no herdr name for this pi seat');
-      const r = await run(seat.herdr ?? null, ['agent', 'prompt', seat.herdrName, text,
-        '--wait', '--until', 'working', '--until', 'blocked', '--timeout', '10000'], 15_000);
-      if (!ok(r)) {
-        const codes = [r.stderr, r.stdout].flatMap((output) => {
-          const text = String(output ?? '');
-          // Herdr can print a log line before/after its JSON, or pretty-print it. Only match a code field or a bare
-          // code line: prose such as "invalid option: timeout" is still a real refusal, not an uncertain submission.
-          return [...text.split(/\r?\n/).map((line) => line.trim()),
-            ...Array.from(text.matchAll(/"code"\s*:\s*"(agent_prompt_stalled|timeout)"/g), (m) => m[1])];
-        });
-        if (codes.includes('agent_prompt_stalled')) return { unconfirmed: 'stalled' } as const;
-        if ((r.error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT' || codes.includes('timeout'))
-          return { unconfirmed: 'timeout' } as const;
-      }
-      if (!ok(r)) throw new Error(`herdr agent prompt failed (exit ${r.status}): ${String(r.error?.message ?? r.stderr ?? '').replace(/\s+/g, ' ').slice(0, 120)}`);
+      const name = seat.herdrName;
+      return sendInParts(text, opts?.raw, (part) => submit(seat, name, part));
     },
 
     // `herdr agent get`: exit 0 running, agent_not_found gone, anything else counts as alive.
