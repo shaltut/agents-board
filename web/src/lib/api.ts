@@ -5,7 +5,8 @@ export type Status = 'backlog' | 'next' | 'in_progress' | 'blocked' | 'review' |
 
 export interface Project { slug: string; name: string; color: string | null; repo_path: string | null; pipeline: boolean; open_count: number; question_count: number
   state: 'enabled' | 'disabled' | 'archived'; state_by: string | null; state_at: string | null // #4559
-  in_progress_count: number; seats_live: number; cards_count: number } // the Projects page's row counts (#4559 slice 2)
+  in_progress_count: number; seats_live: number; cards_count: number // the Projects page's row counts (#4559 slice 2)
+  supervised: boolean; auto_backup: boolean } // #6853: the squad's supervisor switch as saved, and automatic backup
 export type Stage = 'design' | 'approval' | 'build' | 'review' | 'merge' | 'qa'
 export const TASK_TYPES = ['task', 'bug', 'feature', 'change', 'chore', 'research'] as const
 export interface Task {

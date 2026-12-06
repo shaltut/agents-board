@@ -10,7 +10,8 @@ import { RX, actorLabel, saveError, type Watch } from '@/lib/squad'
 import { useLeads } from '@/views/Sessions'
 import { Notice } from './bits'
 
-/** GitHub watches (#4523, Q2971): the repos whose pull requests come to this project, and the muted logins (board-wide).
+/** GitHub watches (#4523, Q2971): the repos whose pull requests come to this project. The muted logins are board-wide:
+ *  MutedLogins, on the Projects list (#6853).
  *  The settings table has no live trigger, so every write here re-reads the list itself. */
 export function GitHub({ project }: { project: string }) {
   const qc = useQueryClient()
@@ -53,9 +54,39 @@ export function GitHub({ project }: { project: string }) {
       <AddWatch busy={busy} others={liveOnly(projects).filter((p) => p.slug !== project).map((p) => ({ slug: p.slug, name: p.name }))}
         onAdd={(repo, tell, cardsIn) => act('github_watch_add', { repo, project, tell: tell || null, cards_in: cardsIn.length ? cardsIn : null },
           `Watching ${repo}`, 'The watch was not added. Check the repo name, or name the session it tells, and try again.')} />
-      <Muted muted={data.muted} busy={busy}
-        onMute={(login, mute) => act('github_mute', { login, mute }, mute ? `Muted ${login}` : `Unmuted ${login}`,
-          mute ? 'That login was not muted. Try again.' : 'That login was not unmuted. Try again.')} />
+    </div>
+  )
+}
+
+/** The muted logins (board-wide, #6853): on the Projects list, since a change here reaches every project. */
+export function MutedLogins() {
+  const qc = useQueryClient()
+  const { data, isLoading, isError, error } = useQuery({
+    queryKey: ['github-watches', ''],
+    queryFn: () => rpc<{ watches: Watch[]; muted: string[] }>('github_watches', {}),
+  })
+  const [failed, setFailed] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  async function mute(login: string, on: boolean) {
+    setBusy(true); setFailed(null)
+    try {
+      await rpc('github_mute', { login, mute: on })
+      await qc.invalidateQueries({ queryKey: ['github-watches'] })
+      toast.success(on ? `Muted ${login}` : `Unmuted ${login}`)
+      return true
+    } catch (e) {
+      console.error('github_mute failed', e)
+      setFailed(saveError(e, on ? 'That login was not muted. Try again.' : 'That login was not unmuted. Try again.').text)
+      return false
+    } finally { setBusy(false) }
+  }
+  if (isError) console.error('GitHub muted logins did not load', error)
+  if (isLoading) return <p className="text-sm text-muted-foreground">Loading the muted logins…</p>
+  if (!data) return <Notice tone="error">The muted logins did not load. Reload the page to try again.</Notice>
+  return (
+    <div>
+      {failed && <Notice tone="error">{failed}</Notice>}
+      <Muted muted={data.muted} busy={busy} onMute={mute} />
     </div>
   )
 }
@@ -137,7 +168,6 @@ function Muted({ muted, busy, onMute }: { muted: string[]; busy: boolean; onMute
   const ok = RX.login.test(login) && !muted.includes(login)
   return (
     <div className="space-y-2">
-      <h3 className="text-sm font-medium">Muted GitHub logins <span className="font-normal text-muted-foreground">(for every project)</span></h3>
       <p className="max-w-[80ch] text-[13px] text-muted-foreground">Pull requests, comments and reviews from these logins don't reach the board (failed checks still do). Mute the logins your own agents post as.</p>
       <div className="flex flex-wrap gap-2">
         {muted.length === 0 && <span className="text-sm text-muted-foreground">Nobody is muted.</span>}
