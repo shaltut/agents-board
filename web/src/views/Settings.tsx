@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { rpc, useProjects } from '@/lib/api'
@@ -116,9 +116,9 @@ function ProjectSettings({ project }: { project: string }) {
       </dl>
       <div role="tablist" aria-label="Settings" className="flex flex-wrap gap-1">
         {TABS.map(([id, l]) => (
-          <button key={id} type="button" role="tab" id={`tab-${id}`} aria-selected={tab === id} aria-controls={`panel-${id}`} onClick={() => setTab(id)}
+          <button key={id} type="button" role="tab" id={`tab-${id}`} aria-selected={tab === id} aria-controls={tab === id ? `panel-${id}` : undefined} onClick={() => setTab(id)}
             className={cn('-mb-px border-b-2 px-3 py-2 text-sm', tab === id ? 'border-foreground font-medium' : 'border-transparent text-muted-foreground hover:text-foreground')}>
-            {l}{id === 'squad' && dirty && <span className="ml-1 text-lamp-ink dark:text-lamp" aria-label="unsaved changes">●</span>}
+            {l}{id === 'squad' && dirty && <><span aria-hidden className="ml-1 text-lamp-ink dark:text-lamp">●</span><span className="sr-only"> (unsaved changes)</span></>}
             {badTabs.has(id) && <span className="sr-only"> (has a problem)</span>}
           </button>
         ))}
@@ -216,8 +216,11 @@ function Stat({ label, value, warn }: { label: string; value: string; warn?: boo
 
 /** A folded part of the squad; it opens by itself while it has a problem the save would refuse. */
 function Fold({ title, open, children }: { title: string; open: boolean; children: ReactNode }) {
+  // opened by a problem, never closed by its fix: the fold stays where the user is typing
+  const [shown, setShown] = useState(open)
+  useEffect(() => { if (open) setShown(true) }, [open])
   return (
-    <details className="rounded-lg border" open={open || undefined}>
+    <details className="rounded-lg border" open={shown} onToggle={(e) => setShown(e.currentTarget.open)}>
       <summary className="cursor-pointer px-3 py-2 text-sm font-medium">{title}</summary>
       <div className="border-t p-3">{children}</div>
     </details>

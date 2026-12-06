@@ -15,6 +15,9 @@ export function SquadTable({ squad, options, seats, supervised, problemsFor, edi
   const on = ROLES.filter((r) => squad.roles[r])
   const off = ROLES.filter((r) => !squad.roles[r])
   const toggle = (r: Role) => setOpen(open === r ? null : r)
+  // an off role stays in sight while the save would refuse it (checkSquad can name one, e.g. a repo with builders and no
+  // reviewers) or while its seats still run (the supervisor has not closed them yet), as the old always-open cards were
+  const offShown = off.filter((r) => open === r || problemsFor(r).length > 0 || seats.some((s) => s.role === r))
   const editor = (r: Role) => (
     <ul className="py-2">
       <RoleCard role={r} squad={squad} options={options} seats={seats} supervised={supervised} problems={problemsFor(r)} edit={edit} />
@@ -74,14 +77,15 @@ export function SquadTable({ squad, options, seats, supervised, problemsFor, edi
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <span className="text-muted-foreground">Off:</span>
           {off.map((r) => (
-            <button key={r} type="button" aria-expanded={open === r} onClick={() => toggle(r)}
-              className={cn('rounded-full border px-2.5 py-0.5 text-[13px] hover:bg-raised', open === r && 'bg-raised')}>
+            <button key={r} type="button" aria-expanded={offShown.includes(r)} onClick={() => toggle(r)}
+              className={cn('inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[13px] hover:bg-raised', offShown.includes(r) && 'bg-raised')}>
               {roleLabel(r)}
+              {problemsFor(r).length > 0 && <TriangleAlert className="size-3.5 text-destructive" aria-label="Has a problem" />}
             </button>
           ))}
         </div>
       )}
-      {open && !squad.roles[open] && editor(open)}
+      {offShown.map((r) => <div key={r}>{editor(r)}</div>)}
     </div>
   )
 }
