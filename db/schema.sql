@@ -1001,6 +1001,10 @@ begin
     end if;
     if not cb._is_dashboard() then st := 'backlog'; assignee := null; sg := null; end if;
   end if;
+  -- #6650: a P2/P3 card filed straight into In progress is new work started: refused while review is over the WIP limit
+  if st = 'in_progress' and not cb._is_dashboard() then
+    perform cb._wip_refuse(jsonb_populate_record(null::cb.tasks, jsonb_build_object('project', p, 'priority', cb.norm_priority(priority))));
+  end if;
   if sg is not null and not piped then raise exception 'stage is only for projects with the pipeline on'; end if;
   if sg is not null and sg <> 'build' then raise exception 'a new card starts at design; the lead can send small work to build: stage => build'; end if;
   -- said here, not by stage_set: its hint would name a card id that the refusal rolls back
@@ -1033,6 +1037,8 @@ begin
     if found and cur.status <> 'in_progress' and not cb._live(cur.project) then
       raise exception '%', cb._wait_words(cur.project);
     end if;
+    -- #6650: nor start a P2/P3 card while review is over the project's WIP limit; one sent back from review lowers it
+    if found and cur.status not in ('in_progress', 'review') then perform cb._wip_refuse(cur); end if;
   end if;
   perform set_config('cb.note', coalesce(note, ''), true);
   -- #4454: the status asked for rides on the event, so a move to the status a card already has (its history writes a
@@ -1857,7 +1863,8 @@ begin
       from cb.events e where e.kind = 'broadcast' and e.at > now() - interval '24 hours'
                          and (p is null or e.project is null or e.project = p)), '[]'),
     'goals', cb.goals_list(p),  -- active goals for this project and every-project ones, in order
-    'memory', cb.mem_pack(p));  -- no project: the global entries only
+    'memory', cb.mem_pack(p))  -- no project: the global entries only
+   || case when p is not null then jsonb_build_object('wip', cb._wip(p)) else '{}'::jsonb end; -- #6650: review count / limit
 end $$;
 
 drop function if exists cb._brief_tasks cascade;
@@ -4461,6 +4468,11 @@ drop function if exists cb._kept cascade;
 drop function if exists cb._for_fits cascade;
 drop function if exists cb._claimable_any cascade;
 drop function if exists cb._gated cascade;
+drop function if exists cb._wip cascade;
+drop function if exists cb._wip_held cascade;
+drop function if exists cb._wip_refuse cascade;
+drop function if exists cb.wip cascade;
+drop function if exists cb.project_wip_set cascade;
 drop function if exists cb._claimable_role cascade;
 drop function if exists cb.work_still_open cascade;
 drop function if exists cb._offerable cascade;
@@ -5211,6 +5223,59 @@ create function cb._for_fits(t cb.tasks, a text) returns boolean language sql st
       or cardinality(cb._for_agents(t.labels)) = 0 or cb._agent(a) = any(cb._for_agents(t.labels))
 $$;
 
+-- #6650: a project's WIP limit (leads huddle #7): while more of its cards wait in review than wip_limit, no new P2/P3
+-- work starts there. Null (the default) is no limit. Over means review > limit, as the card says: at the limit work flows.
+alter table cb.projects add column if not exists wip_limit int;
+select cb._ensure_check('cb.projects', 'projects_wip_limit_check', $c$wip_limit is null or wip_limit >= 0$c$);
+
+-- The project's review count against its limit: {project, review, limit, over}.
+create function cb._wip(p text) returns jsonb language sql stable as $$
+  select jsonb_build_object('project', p, 'review', r.n, 'limit', l.lim, 'over', coalesce(r.n > l.lim, false))
+    from (select pr.wip_limit as lim from cb.projects pr where pr.slug = p) l,
+         (select count(*)::int as n from cb.tasks t where t.project = p and t.status = 'review') r
+$$;
+
+-- A card the limit holds back: P2 or P3, unstaged (a staged card follows its pipeline), in a project over its limit.
+-- P0 and P1 are never held. Every claim check asks (cb._claimable_any): the review count is read only for a P2/P3
+-- unstaged card of a project that has a limit (case and the inner where keep that order; most projects have none).
+create function cb._wip_held(t cb.tasks) returns boolean language sql stable as $$
+  select case when t.priority not in ('P2', 'P3') or t.stage is not null then false
+    else coalesce((select pr.wip_limit < (select count(*) from cb.tasks r where r.project = t.project and r.status = 'review')
+                     from cb.projects pr where pr.slug = t.project and pr.wip_limit is not null), false) end
+$$;
+
+-- The refusal for starting a held card by hand (cb add -s in_progress, cb move <id> in_progress).
+create function cb._wip_refuse(t cb.tasks) returns void language plpgsql stable as $$
+declare w jsonb;
+begin
+  if cb._wip_held(t) then
+    w := cb._wip(t.project);
+    raise exception 'review %/% is over %''s WIP limit: a % card does not start now. Help clear review, take P0/P1 work (cb next), or ask the lead to raise the limit (cb wip % <n>)',
+      w ->> 'review', w ->> 'limit', t.project, t.priority, t.project;
+  end if;
+end $$;
+
+-- cb wip, cb next and cb brief read this.
+create function cb.wip(project text) returns jsonb language sql stable as $$
+  select cb._wip(cb.read_project(project))
+$$;
+
+-- The project's lead seat or Ahmed (as cb job hold) sets the limit; null takes it away.
+create function cb.project_wip_set(project text, wip_limit int, actor text default null) returns int language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); p text := cb.read_project(project); was int;
+begin
+  if p is null then raise exception 'project is required'; end if;
+  if not cb._queue_manager(a, p) then raise exception 'only Ahmed or the lead of % sets its WIP limit', p; end if;
+  if wip_limit < 0 then raise exception 'a WIP limit is 0 or more (or off: no limit), not %', wip_limit; end if;
+  select pr.wip_limit into was from cb.projects pr where pr.slug = p for update;
+  update cb.projects pr set wip_limit = project_wip_set.wip_limit where pr.slug = p;
+  insert into cb.events (actor, project, kind, summary, data)
+  values (a, p, 'note', format('WIP limit for %s: %s (was %s), by %s', p, coalesce(wip_limit::text, 'none'), coalesce(was::text, 'none'), a),
+          jsonb_build_object('wip_limit', wip_limit, 'was', was));
+  return wip_limit;
+end $$;
+
 -- #5235: a card the lead parked: tagged gated, or a title that starts with [GATED]. Never handed out by cb next, cb start,
 -- the relay's offers or cb tick; its assignee keeps it. A card that only mentions the word in its title is no parked card.
 create function cb._gated(t cb.tasks) returns boolean language sql immutable as $$
@@ -5250,7 +5315,7 @@ $$;
 
 -- #5235: a parked card is never handed out, not even to its assignee (a card already held stays held: only a new claim asks)
 create function cb._claimable_any(t cb.tasks, a text) returns boolean language sql stable as $$
-  select not cb._gated(t) and cb._claimable_role(t, a)
+  select not cb._gated(t) and not cb._wip_held(t) and cb._claimable_role(t, a) -- #6650: and not held by the WIP limit
 $$;
 
 create function cb._claimable(t cb.tasks, a text) returns boolean language sql stable as $$
@@ -6628,6 +6693,7 @@ begin
     'pipeline', cb._pipeline(p),
     'supervise', coalesce(sq->>'supervise' = 'true', false),
     'auto_backup', coalesce((select pr.auto_backup from cb.projects pr where pr.slug = p), false), -- #4787
+    'wip_limit', cb._wip(p) -> 'limit', 'review_count', cb._wip(p) -> 'review', -- #6650
     'close_on_merge', coalesce((select pr.merge_close from cb.projects pr where pr.slug = p), 'p2'), -- #6644: off | p2 | all
     'close_on_merge_tags', coalesce((select to_jsonb(pr.merge_close_tags) from cb.projects pr where pr.slug = p), '[]'), -- #6644
     -- #4806: one supervisor serves every project, so starting it acts on all of these
@@ -8721,6 +8787,14 @@ create function cb.next_empty_words(project text, actor text) returns jsonb lang
   select jsonb_build_object('wait', cb._wait_words(cb.resolve(next_empty_words.project)),
                             'review', cb._no_stage_next_words(cb.resolve(next_empty_words.project), next_empty_words.actor),
                             'skipped', cb._for_skipped(cb.resolve(next_empty_words.project), next_empty_words.actor))
+      -- #6650: the Next cards a could take but for the WIP limit (5 at most), with the count and the limit; absent when none
+      || coalesce((select jsonb_build_object('wip', cb._wip(cb.resolve(next_empty_words.project)) || jsonb_build_object('held', jsonb_agg(h.id order by h.id)))
+                     from (select t.id from cb.tasks t
+                            where t.status = 'next' and t.project = cb.resolve(next_empty_words.project)
+                              and (t.assignee is null or t.assignee = next_empty_words.actor) and cb._wip_held(t)
+                              and cb._for_fits(t, next_empty_words.actor) and not cb._gated(t) and cb._claimable_role(t, next_empty_words.actor)
+                            order by t.id limit 5) h
+                   having count(*) > 0), '{}')
 $$;
 
 -- pictures: [{caption, data: base64}], added in the order given (cb.question_image_add checks each)
