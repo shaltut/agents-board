@@ -2272,10 +2272,11 @@ function ghRuns(w, i, j) {
 // Quote pairs inside a word (.e""nv) count. kit/permissions/<role>.json denies the same files to Read (a closed list:
 // it can only name files). Linear: every name starts at a path boundary, so a long word is read once.
 // } closes a braced variable written against the name, ${TMPDIR}cb-seat-x (#4903)
-const SECRET_LEAD = String.raw`(?:^|[\s"'=:(\\/~@<,{};|&>$` + '`' + String.raw`])`;
+// (a curly quote ends a string in PowerShell, so it starts and ends a name there: PR 495 review)
+const SECRET_LEAD = String.raw`(?:^|[\s"'‘-‟=:(\\/~@<,{};|&>$` + '`' + String.raw`])`;
 // #5135: and an escaped quote (a name inside a quoted command line: bash -c "cat \".env\""); its backslashes are read from the
 // first of their run, so a long run stays linear
-const SECRET_END = String.raw`(?=[\s"';&|)<>*?[{},:` + '`' + String.raw`]|(?<!\\)\\+(?=["'\s;&|)<>]|$)|$)`;
+const SECRET_END = String.raw`(?=[\s"'‘-‟;&|)<>*?[{},:` + '`' + String.raw`]|(?<!\\)\\+(?=["'\s;&|)<>]|$)|$)`;
 const SOURCE_EXT = String.raw`(?:md|mdx|ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|cs|txt|html|css)`;
 // #3222 S6: the worker keys, ~/.claude-board/keys/<kind>.key: a key lets its holder act as every seat of the machine on
 // the board. The folder and all in it, however the home folder is spelled, a glob that reaches it, and the folder the
@@ -2590,32 +2591,46 @@ function workerKeyOne(command) {
   return keyRead(text.match(SEGMENTS) ?? []) || keyRead(quotedSegments(text)) || fedKeyCode(text) || pipedOn(text, namesKeys) ? WORKER_KEY : null;
 }
 // #6861: the plain quoted pattern of a search (grep -n "substr(s.key, 8)" db/schema.sql) is text to look for, not a file, so a name in it
-// is no read. Only that word is let off: it must follow the search command and flags that take no value (none of -e -f -m -A -B -C, nor
-// -r of rg, which takes one), hold no $, backtick or backslash, and end at a blank. A name anywhere else in the segment is judged as before.
-// One pass: each token is read once
-const GREP_HEAD = /\s*(?:[\w.:~-]*[\\/])*(?:(?:e|f)?grep|rg)(?:\.exe)?(?=\s)/iy;
-const GREP_FLAG = /\s+(?:-[A-Za-z]+|--[a-z-]+)(?=\s)/y;
-const GREP_PATTERN = /\s+(?:\x22[^\x22\\$\x60]*\x22|\x27[^\x27]*\x27)(?=\s|$)/y;
+// is no read. The whole segment must be one the guard can read: the search command, flags that take no value (none of -e -f -m -A -B -C
+// spelled apart, nor -r of rg, which takes one), then a quoted word that does not start with - and holds no $, backtick, backslash, quote of
+// the other kind or curly quote (PowerShell closes a string at those), then only plain flags, -A -B -C -m with their digits attached, a
+// plain path list, -- or a redirect away. Anything else (-e, -f, --regexp, --file in any spelling, a quoted path) turns the quoted word into
+// a file or leaves it unread: the segment is judged as before (PR 495 review). One pass: each token is read once
+const GREP_HEAD = /\s*(?:[\w.:~-]*[\/])*(?:(?:e|f)?grep|rg)(?:\.exe)?(?=\s)/iy;
+const GREP_WORD = /\s+(\S+)/y;
+const GREP_PATTERN = /\s+(?:\x22(?!-)[^\x22\$\x60\u2018-\u201f]*\x22|\x27(?!-)[^\x22\x27\u2018-\u201f]*\x27)(?=\s|$)/y;
 const GREP_SHORT = /^-[nilcvHhosqwFEPIaLRzr]+$/;
 const GREP_SHORT_RG = /^-[nilcvHhosqwFEPIaLRz]+$/;
+const GREP_AFTER = /^(?:-[ABCm]\d+|--|[\w.\/~:@%+,=][\w.\/~:@%+,=-]*|\d?>>?\/dev\/null|\d>&\d)$/;
 const GREP_PLAIN = new Set(['--line-number', '--ignore-case', '--recursive', '--extended-regexp', '--fixed-strings', '--word-regexp', '--files-with-matches', '--count',
   '--invert-match', '--no-filename', '--with-filename', '--only-matching', '--quiet']);
 function patternOff(seg) {
   GREP_HEAD.lastIndex = 0;
   const head = GREP_HEAD.exec(seg);
   if (!head) return seg;
-  const rg = /rg(?:\.exe)?$/i.test(head[0]);
+  const short = /rg(?:\.exe)?$/i.test(head[0]) ? GREP_SHORT_RG : GREP_SHORT;
   let at = GREP_HEAD.lastIndex;
-  for (;;) {
-    GREP_FLAG.lastIndex = at;
-    const flag = GREP_FLAG.exec(seg);
-    if (!flag) break;
-    const word = flag[0].trim();
-    if (!(word.startsWith('--') ? GREP_PLAIN.has(word) : (rg ? GREP_SHORT_RG : GREP_SHORT).test(word))) return seg;
-    at = GREP_FLAG.lastIndex;
+  for (;;) { // flags before the pattern
+    GREP_WORD.lastIndex = at;
+    const w = GREP_WORD.exec(seg);
+    if (!w || !w[1].startsWith('-')) break;
+    if (w[1] === '--') { at = GREP_WORD.lastIndex; break; }
+    if (!(w[1].startsWith('--') ? GREP_PLAIN.has(w[1]) : short.test(w[1]))) return seg;
+    at = GREP_WORD.lastIndex;
   }
   GREP_PATTERN.lastIndex = at;
-  return GREP_PATTERN.exec(seg) ? `${seg.slice(0, at)} ""${seg.slice(GREP_PATTERN.lastIndex)}` : seg;
+  if (!GREP_PATTERN.exec(seg)) return seg;
+  const end = GREP_PATTERN.lastIndex;
+  for (let k = end; ;) { // everything after it
+    GREP_WORD.lastIndex = k;
+    const w = GREP_WORD.exec(seg);
+    if (!w) break;
+    if (w[1].startsWith('-') && w[1] !== '--' && !/^-[ABCm]\d+$/.test(w[1])) { // a flag: plain ones only
+      if (!(w[1].startsWith('--') ? GREP_PLAIN.has(w[1]) : short.test(w[1]))) return seg;
+    } else if (!GREP_AFTER.test(w[1])) return seg;
+    k = GREP_WORD.lastIndex;
+  }
+  return `${seg.slice(0, at)} ""${seg.slice(end)}`;
 }
 function secretReadOne(command, shell) {
   const named = SECRET_NAME.test(command) || SECRET_NAME.test(dequote(command));

@@ -26,6 +26,31 @@ test('#6861: a name anywhere but the plain pattern is still a secret-file read',
   assert.deepEqual(open, [], 'these are allowed');
 });
 
+// PR 495 review (R2): an option after the pattern can turn the quoted word into a file, and the pattern may itself be an option
+test('#6861 (PR 495 review): an option after the quoted word makes it a file or leaves it unread', () => {
+  const refused = ['grep "s.key" -e x', 'grep "s.key" -f x', 'grep "s.key" --regexp=x', 'grep "s.key" --regexp x', 'grep "s.key" --file=x', 'grep "s.key" --file x', 'grep "s.key" --reg=x',
+    'grep "s.key" --fil=x', 'grep "s.key" -ie x', 'grep "s.key" -nf x', 'grep "s.key" -e. x', 'grep -n "s.key" db -e x', 'grep "s.key" db -f x', "grep 's.key' -e x db", 'rg "s.key" -e x', 'rg "s.key" -f x',
+    'rg "s.key" --regexp x', 'grep "--file=s.key" db', "grep '--file=s.key' db", 'grep "-fs.key" db', 'grep -n "s.key" db --exclude=x -f y', 'grep "s.key" -n -e x db', 'grep "s.key" -A2 -e x db',
+    'grep "s.key" -m1 --file=y db', 'grep "s.key" -x -e y db'];
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of refused) if (ask(c, role).allow) open.push(`${role}: ${c}`);
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
+test('#6861 (PR 495 review): a quote inside the pattern, or a curly quote, ends the let-off (PowerShell and Windows PowerShell 5.1 read them as more words)', () => {
+  const refused = ["grep 's.key\" x' db", "grep 'a\" s.key' db", 'grep "s.key\u201d x" db', "grep 's.key\u2019 x' db", "grep 's.key\u201e x' db", 'grep "\u2018s.key" db', "rg 's.key\" -f x' db"];
+  const open: string[] = [];
+  for (const role of ROLES) for (const shell of ['powershell', 'bash']) for (const c of refused) if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${c}`);
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
+test('#6861 (PR 495 review): the allowed shapes stay allowed under PowerShell, with counts attached to the context flags and a plain path list', () => {
+  const ok = ['grep -n "s.key" -B4 -A2 db/schema.sql', 'grep -rn "s.key" db docs', 'grep -c "s.key" db/schema.sql 2>/dev/null', 'grep -n "s.key" -m5 db/schema.sql', 'rg -n "s.key" -g x db'.replace(' -g x', ''), 'grep -n -- "s.key" db'];
+  const open: string[] = [];
+  for (const role of ROLES) for (const shell of ['powershell', 'bash']) for (const c of ok) if (!ask(c, role, shell).allow) open.push(`${role}/${shell}: ${c}`);
+  assert.deepEqual(open, [], 'these are refused');
+});
+
 test('#6861: a long run of patterns and flags is judged in time', () => {
   const t = Date.now();
   ask(`grep ${'-n '.repeat(20000)}"s.key" db`, 'builder');
