@@ -224,8 +224,8 @@ function Switches({ project, page, squad, edit }: { project: string; page: Squad
           <span className="text-sm">
             <span className="font-medium">Supervisor</span> <span className="rounded-full bg-lamp-soft px-2 py-0.5 text-xs text-lamp-ink">Only Ahmed changes this</span>
             <span className="block text-muted-foreground">
-              Restores down seats that hold cards and restarts idle seats on an old setting. With the pipeline on it also starts seats for waiting
-              cards and closes idle ones; with it off, it closes only idle seats the squad no longer names.
+              Starts seats for waiting cards, closes idle ones, restores down seats that hold cards and restarts idle seats on an old setting.
+              With the pipeline off, every free Next card is work for a builder. Its rules and what it did are in the Supervisor section below.
               {' '}One supervisor serves every project, so starting it acts on: {page.acts_on?.map((a) => (a.winding_down ? `${a.project} (winding down)` : a.project)).join(', ') || 'no project yet'}.
               {squad && !!squad.supervise !== page.supervise && ' Changed here: press Save the squad above to keep it.'}
               {!squad && ' This project has no squad yet.'}

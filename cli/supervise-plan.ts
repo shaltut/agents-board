@@ -312,15 +312,14 @@ export function planTick(i: TickInput): TickPlan {
         else if (isMac(w.name) && macRoom <= 0) say('start', group, `the Mac is at its cap of ${MAC_CAP} sessions`);
       }
     }
-    // #4806: with no stages the board cannot say what waits for a seat, and nothing would start it again: it stays open
+    // #6857 (Q4113): with no stages the board counts free Next cards as builder work, so idle seats close as in a pipeline
     // a seat stays open while work it could take waits; kept work for another agent does not keep it
     const wanted4 = (agent: string) => anyWait || Object.keys(keptWait).some((k) => fits(agent, k));
     for (const w of g.names) {
       const s = by.get(w.name);
       if (!s || !idle(s)) continue;
       const seat = { seat: w.name };
-      if (state.pipeline === false) say('close', seat, 'the project has no stages: idle seats stay open');
-      else if (!on('close')) say('close', seat, off('closing'));
+      if (!on('close')) say('close', seat, off('closing'));
       else if (wanted4(s.agent ?? 'claude')) say('close', seat, 'work for its role waits');
       else if (herdrDown.has(machineOf(w.name))) say('close', seat, `herdr on ${machineOf(w.name)} did not answer`);
       else if (!safe(w.name)) say('close', seat, notSafe(w.name));
