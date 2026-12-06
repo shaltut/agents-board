@@ -6424,21 +6424,63 @@ function squadTrustRun(command) {
 
 // #6681: cb merge-green --go merges pull requests, and cb runs gh pr merge itself, so the merge rule below never sees it: every
 // role but the lead is refused it (the caller checks the role), and --as a lead's name changes nothing here. A dry run (no --go)
-// stays allowed. Fail closed, as squad trust: cb takes its options anywhere and is compared in any case; a word a shell fills in
-// ($x, ${x}, "$@", a PowerShell @splat) may be either word, so it counts as both, but one of the two must stand written (cb log $id
-// text is no merge). One pass over the words after each cb.
+// stays allowed. rv453: the subcommand is read as cli/cb.ts reads it (commandIndex): the first word that does not start with -,
+// past each option in CB_VALUE_OPTIONS and its value (pinned to cb's OPTIONS by test/guard-merge-green.test.ts). Fail closed:
+// a word the shell fills in ($x, ${x}, "$@", $(...), a backtick, %X%, a PowerShell @splat) before the subcommand, or as it, may
+// be merge-green and --go both; with merge-green, a filled word that is no option's value may be --go. Words are compared in
+// any case and split at blanks and commas (a PowerShell list, one quoted argument string). After Start-Process (start, saps),
+// whose own options take values, the subcommand is not placed: any merge-green or filled word counts. The program counts as
+// cb too when the shell fills it in (x=cb; $x ...; & $x) where a program stands and merge-green is written after it, or its
+// first argument is filled in as well (& $x @a). Linear: one pass per cb, one suffix scan per segment.
+export const CB_VALUE_OPTIONS = new Set(['--as', '--status', '-s', '--priority', '-p', '--body', '-b', '--labels', '-l', '--link', '--pr',
+  '--commit', '--branch', '--title', '--assignee', '--project', '--task', '-t', '--option', '-o', '--image', '-i', '--to', '--context', '-c',
+  '--reply-to', '--tag', '--type', '--epic', '--by', '--after', '--if', '--area', '--role', '--model', '--effort', '--file', '-f', '--budget',
+  '--max', '--kind', '-k', '--review', '--machine', '--stage', '--why', '--sha', '--card', '--tail', '--repo', '--runner', '--ref', '--agent',
+  '--cards-in', '--notify', '--watcher', '--since', '--root', '--manifest', '--from', '--report', '--train']);
 const MERGE_GREEN = `cb merge-green --go merges pull requests (cb runs gh pr merge itself): ${LEAD_MERGES}. Without --go it is a dry run that shows what it would merge`;
-function mergeGreenRun(command) {
-  return scanCommands(String(command ?? '').replace(/\x60(?=\w)/g, ''), CB_NAMES, (w, i) => {
-    let sub = false, go = false, filled = false;
-    for (let j = i + 1; j < w.length; j++) {
-      const x = w[j].toLowerCase();
-      sub ||= x === 'merge-green';
-      go ||= x === '--go' || x.startsWith('--go=');
-      filled ||= x.startsWith('@') || x.includes('$');
+const cbFilled = (x) => filledPart(x) || x.startsWith('@');
+const STARTS = new Set(['start-process', 'start', 'saps']);
+const isMergeGreen = (x) => x.toLowerCase() === 'merge-green';
+// per segment, from each word on: some word (split at blanks and commas) is merge-green [0], is --go or filled in [1], is filled in [2]
+const LATER = new WeakMap();
+function later(w) {
+  let r = LATER.get(w);
+  if (!r) {
+    r = [new Uint8Array(w.length + 1), new Uint8Array(w.length + 1), new Uint8Array(w.length + 1)];
+    for (let k = w.length - 1; k >= 0; k--) {
+      const xs = w[k].split(/[\s,]+/);
+      r[0][k] = r[0][k + 1] || xs.some(isMergeGreen) ? 1 : 0;
+      r[2][k] = r[2][k + 1] || xs.some(cbFilled) ? 1 : 0;
+      r[1][k] = r[2][k] || r[1][k + 1] || xs.some((x) => /^--go(?:=|$)/i.test(x)) ? 1 : 0;
     }
-    return (sub && (go || filled)) || (go && filled) ? MERGE_GREEN : null;
-  }, runnerArg);
+    LATER.set(w, r);
+  }
+  return r;
+}
+// the program the shell fills in (filledName: not a path ending in a literal name, not $x, in a list), where a program
+// stands (after & or . in PowerShell too)
+const filledCb = (w, i) => filledName(w[i]) && (i < FILLED_REACH ? isProgram(w, i) || /^[&.]$/.test(w[i - 1] ?? '') : true)
+  && (later(w)[0][i + 1] === 1 || (i < FILLED_REACH && cbFilled(w[i + 1] ?? '')));
+function mergeGreenRun(command) {
+  // (a PowerShell escape inside a word is the word without it)
+  return scanCommands(String(command ?? '').replace(/\x60(?=\w)/g, ''), CB_NAMES, (w, i) => {
+    const [green, goes, filled] = later(w);
+    // after Start-Process the subcommand is not placed (past FILLED_REACH words, fail closed, the same)
+    if (i >= FILLED_REACH || w.slice(0, i).some((x) => STARTS.has(cmdName(x)))) return (green[i + 1] || filled[i + 1]) && goes[i + 1] ? MERGE_GREEN : null;
+    // the subcommand, past the options before it and their values; past FILLED_REACH such words, fail closed as filled
+    let go = false, value = false, n = 0;
+    for (let j = i + 1; j < w.length; j++) {
+      for (const x of w[j].split(/[\s,]+/)) {
+        if (!x) continue;
+        if (/^--go(?:=|$)/i.test(x)) go = true;
+        if (value) { value = false; continue; } // (a filled value of --as cannot be --go: cb takes it as the value)
+        if (cbFilled(x) || ++n > FILLED_REACH) return goes[j] ? MERGE_GREEN : null; // may be merge-green, and --go after it
+        if (x.startsWith('-')) { value = CB_VALUE_OPTIONS.has(x); continue; }
+        return isMergeGreen(x) && (go || goes[j + 1]) ? MERGE_GREEN : null;
+      }
+    }
+    return null;
+  }, runnerArg, (w, name, i) => CB_NAMES.has(name[i]) || filledCb(w, i));
 }
 
 // #4964: the board's Pi extension is loaded only by the command line cb squad up starts a seat with, so a Pi a seat starts

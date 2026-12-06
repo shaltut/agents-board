@@ -43,6 +43,32 @@ const MERGES = [
   'C:\\w\\x\\bin\\cb.cmd merge-green claude-board --go',
   'bash -c "cb merge-green claude-board --go"',
   'pwsh -Command "cb merge-green claude-board --go"',
+  // rv453: the subcommand and --go both filled in (a splat, an array, a wrapper, a substitution): the subcommand is read as
+  // cli/cb.ts reads it (commandIndex), and one the shell fills in may be merge-green
+  "$a = 'merge-green','--go'; cb @a",
+  'cb @a',
+  'a=(merge-green --go); cb "${a[@]}"',
+  'f() { cb "$@"; }; f merge-green claude-board --go',
+  'function f { cb @args }; f merge-green claude-board --go',
+  'cb $(echo merge-green --go)',
+  'cb `echo merge-green` claude-board --go',
+  'cb --as orch@pc --project claude-board merge-green --go', // value-taking options are passed over, as cb does
+  'cb -t 5 merge-green --go',
+  'cb --as $me merge-green --go',
+  'cb -- merge-green --go',
+  // the program filled in (x=cb), with merge-green written, or with a filled first argument
+  'x=cb; $x merge-green claude-board --go',
+  "$x='cb'; & $x merge-green claude-board --go",
+  "$x='cb'; . $x merge-green claude-board --go",
+  '$(echo cb) merge-green claude-board --go',
+  '& $x @a',
+  // Start-Process (its own options take values, and -ArgumentList is a list): any merge-green and --go after the program
+  "Start-Process cb -ArgumentList 'merge-green','--go'",
+  "Start-Process -FilePath cb -ArgumentList 'merge-green --go' -Wait",
+  'Start-Process cb -WorkingDirectory . -ArgumentList merge-green,--go',
+  "saps cb 'merge-green','--go'",
+  'start cb merge-green claude-board --go',
+  'Start-Process cb -ArgumentList $list',
 ];
 
 test('cb merge-green with --go is refused for every role but the lead, as gh pr merge is', () => {
@@ -82,6 +108,15 @@ test('a dry run (no --go), and text that only names the command, stay allowed fo
     'gh pr comment 448 --body "the lead runs cb merge-green claude-board --go"',
     'cb jobs --go', // --go on another cb command merges nothing
     'cb run test --sha abcdef1 --wait',
+    // rv453: a filled word that is not where the subcommand is read, or the value of a value-taking option, is no merge
+    'cb log 6681 $note',
+    'cb --as $me log 6681 "done"',
+    'cb --as $me merge-green claude-board', // a filled value of --as cannot be --go
+    'cb run test --sha $(git rev-parse HEAD) --wait',
+    'cb tell orch@pc "merge-green --go"',
+    "Start-Process cb -ArgumentList 'log','1','x'",
+    '& $exe --version',
+    'x=cb; $x log 6681 done',
   ];
   for (const role of [...NOT_LEAD, 'lead']) for (const c of rows) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
   // a role that commits may name it in a commit message
@@ -89,9 +124,24 @@ test('a dry run (no --go), and text that only names the command, stay allowed fo
 });
 
 test('a long cb command is judged in time', () => {
-  for (const c of [`cb merge-green ${'x '.repeat(100000)}`, `cb ${'merge-green '.repeat(30000)}`, `cb merge-green ${'$a '.repeat(50000)}`]) {
+  for (const c of [`cb merge-green ${'x '.repeat(100000)}`, `cb ${'merge-green '.repeat(30000)}`, `cb merge-green ${'$a '.repeat(50000)}`,
+    // rv453: many cb words, each read for its subcommand; long option runs; Start-Process; a filled program
+    'cb merge-green '.repeat(30000), 'cb '.repeat(100000), `cb ${'--as x '.repeat(50000)}merge-green --go`, `Start-Process ${'cb '.repeat(50000)}`,
+    '$x merge-green '.repeat(30000), `${'cb --as '.repeat(50000)}`]) {
     const t = process.hrtime.bigint();
     run('builder', c);
     assert.ok(Number(process.hrtime.bigint() - t) / 1e6 < 5000, c.slice(0, 40));
   }
+});
+
+// rv453: the value-taking options the guard passes over to find the subcommand are pinned to cli/cb.ts's OPTIONS
+import { readFileSync } from 'node:fs';
+import { CB_VALUE_OPTIONS } from '../kit/guard/core.mjs';
+test('the guard\'s list of cb options that take a value is cli/cb.ts\'s', () => {
+  const src = readFileSync(new URL('../cli/cb.ts', import.meta.url), 'utf8');
+  const block = src.slice(src.indexOf('const OPTIONS = {'), src.indexOf('} as const;', src.indexOf('const OPTIONS = {')));
+  const want = new Set<string>();
+  for (const m of block.matchAll(/'?([\w-]+)'?:\s*\{\s*type:\s*'string'(?:,\s*short:\s*'(\w)')?/g)) { want.add(`--${m[1]}`); if (m[2]) want.add(`-${m[2]}`); }
+  assert.ok(want.size > 40, `read ${want.size} options from cli/cb.ts`);
+  assert.deepEqual([...CB_VALUE_OPTIONS].sort(), [...want].sort());
 });
