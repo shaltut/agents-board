@@ -341,7 +341,9 @@ function heredocSegment(line, at) {
 // where the shell starts a command (startsAt, #4834): the words after a quoted ; are part of some other command
 function writesText(line, startsAt) {
   if (line.split('<<').length !== 2) return false; // two heredocs on one line: strip neither
-  if (line.includes('--%')) return false; // PowerShell stops reading at --% (quoted or not, in any command of the line): the mark opens nothing
+  // PowerShell stops reading at --% in any command of the line and takes it spelled with quotes or a backtick inside (--'%', -"-%", --`%, curly
+  // quotes): with those marks gone the word is --%, and the heredoc mark opens nothing
+  if (line.replace(/[\x22\x27\x60\u2018-\u201f]/g, '').includes('--%')) return false;
   const at = line.indexOf('<<');
   const before = line.slice(0, at);
   if (SUBST_CAT.test(before)) { // "$(cat <<'EOF' in a message arg
