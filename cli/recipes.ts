@@ -205,16 +205,6 @@ export function loadConfig(text: string, board: BoardLimits = {}, platform: stri
       stems.set(stem, who);
     }
   }
-  // lane n is one stack whatever the recipe: every DB recipe writes each laneEnv value the same way
-  if (dbLanes > 1) for (const n of laneEnv) {
-    let first: [string, string] | undefined;
-    for (const [pn, pr] of Object.entries(projects)) for (const [rn, rp] of Object.entries(pr.repos)) for (const [cn, rc] of Object.entries(rp.recipes)) {
-      if (!rc.db) continue;
-      const at = rn === 'main' ? `projects.${pn}.recipes.${cn}` : `projects.${pn}.repos.${rn}.recipes.${cn}`;
-      if (!first) first = [at, rc.env[n]!];
-      else if (rc.env[n] !== first[1]) fail(`${at}.env.${n}`, `is "${rc.env[n]}" but ${first[0]} has "${first[1]}": every DB recipe writes it the same way`);
-    }
-  }
   if (dbLanes > 1) checkLanePorts(projects, laneEnv, dbLanes, platform);
   return {
     ...(raw.name === undefined ? {} : { name: str(raw.name, 'name') }),
@@ -222,26 +212,29 @@ export function loadConfig(text: string, board: BoardLimits = {}, platform: stri
   };
 }
 
-// The first DB recipe and where it is: every DB recipe writes each laneEnv value the same way (loadConfig), so it speaks for all
-function firstDb(projects: Record<string, Project>): { at: string; env: Record<string, string> } | null {
+// Every DB recipe and where it is (#6883: each may write its own laneEnv values, so each is checked and none speaks for the others)
+function dbRecipes(projects: Record<string, Project>): { at: string; env: Record<string, string> }[] {
+  const out: { at: string; env: Record<string, string> }[] = [];
   for (const [pn, pr] of Object.entries(projects)) for (const [rn, rp] of Object.entries(pr.repos)) for (const [cn, rc] of Object.entries(rp.recipes))
-    if (rc.db) return { at: rn === 'main' ? `projects.${pn}.recipes.${cn}` : `projects.${pn}.repos.${rn}.recipes.${cn}`, env: rc.env };
-  return null;
+    if (rc.db) out.push({ at: rn === 'main' ? `projects.${pn}.recipes.${cn}` : `projects.${pn}.repos.${rn}.recipes.${cn}`, env: rc.env });
+  return out;
 }
 /** #6424: every lane's values are its own: each port 1-65535, no two lanes or two values on one port, and (Windows) none in the
  *  range the test clusters of other worktrees take. A glued "2545{lane}" is named with the form to write instead. */
 function checkLanePorts(projects: Record<string, Project>, laneEnv: string[], lanes: number, platform: string) {
-  const db = firstDb(projects);
-  if (!db) return;
-  const taken = new Map<number, string>(), names = new Map<string, number>();
-  for (const n of laneEnv) {
-    const tmpl = db.env[n]!, where = `${db.at}.env.${n}`;
+  const dbs = dbRecipes(projects);
+  // #6883: a value (a stack name or a host port) belongs to one lane number only. Two DB recipes writing the same value for the
+  // same lane is fine: one job holds a lane. A host port is also never two keys' (names are told apart by their key)
+  const taken = new Map<number, { n: string; lane: number; at: string }>(), names = new Map<string, { lane: number; at: string }>();
+  const who = (at: string, here: string) => (at === here ? '' : ` of ${at}`);
+  for (const { at, env } of dbs) for (const n of laneEnv) {
+    const tmpl = env[n]!, where = `${at}.env.${n}`;
     for (let l = 1; l <= lanes; l++) {
       const v = fillLane(tmpl, l), port = hostPort(v);
       if (port === null) { // a stack name: no two lanes the same
-        const k = `${n}=${v}`;
-        if (names.has(k)) fail(where, `lane ${l} is "${v}", as lane ${names.get(k)} is: two lanes would share a test stack`);
-        names.set(k, l);
+        const k = `${n}=${v}`, was = names.get(k);
+        if (was && was.lane !== l) fail(where, `lane ${l} is "${v}", as lane ${was.lane} is${was.at === at ? '' : ` in ${was.at}`}: two lanes would share a test stack`);
+        names.set(k, { lane: l, at });
         continue;
       }
       if (port < 1 || port > 65535) {
@@ -251,8 +244,8 @@ function checkLanePorts(projects: Record<string, Project>, laneEnv: string[], la
       if (platform === 'win32' && port >= CLUSTERS[0] && port <= CLUSTERS[1])
         fail(where, `lane ${l} makes it ${port}, in ${CLUSTERS[0]}-${CLUSTERS[1]}, the range the test clusters of other worktrees take (db/pg.ts): pick ports outside it`);
       const other = taken.get(port);
-      if (other) fail(where, `lane ${l} is ${port}, as ${other}: two lanes would share a port`);
-      taken.set(port, `${n} is in lane ${l}`);
+      if (other && (other.n !== n || other.lane !== l)) fail(where, `lane ${l} is ${port}, as ${other.n} is in lane ${other.lane}${who(other.at, at)}: two lanes would share a port`);
+      taken.set(port, { n, lane: l, at });
     }
   }
 }
@@ -261,14 +254,15 @@ function checkLanePorts(projects: Record<string, Project>, laneEnv: string[], la
  *  protocol=tcp`): docker cannot bind it there, so the runner sets the lane aside. One entry a lane, its first such port. */
 export function excludedLanes(cfg: RunnerConfig, netsh: string): { lane: number; port: number; range: string }[] {
   const ranges = [...netsh.matchAll(/^\s*(\d{1,5})\s+(\d{1,5})\b/gm)].map((m) => [Number(m[1]), Number(m[2])] as const);
-  const db = firstDb(cfg.projects);
-  if (!db || !ranges.length) return [];
+  const dbs = dbRecipes(cfg.projects);
+  if (!dbs.length || !ranges.length) return [];
   const out: { lane: number; port: number; range: string }[] = [];
   for (let l = 1; l <= cfg.dbLanes; l++) {
-    for (const n of cfg.laneEnv) {
-      const port = db.env[n] === undefined ? null : hostPort(fillLane(db.env[n]!, l));
+    // #6883: a lane that any DB recipe cannot bind is set aside for all of them: the first such port names it
+    found: for (const { env } of dbs) for (const n of cfg.laneEnv) {
+      const port = env[n] === undefined ? null : hostPort(fillLane(env[n]!, l));
       const r = port === null ? undefined : ranges.find(([a, b]) => port >= a && port <= b);
-      if (r) { out.push({ lane: l, port: port!, range: `${r[0]}-${r[1]}` }); break; }
+      if (r) { out.push({ lane: l, port: port!, range: `${r[0]}-${r[1]}` }); break found; }
     }
   }
   return out;
