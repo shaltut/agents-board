@@ -104,3 +104,10 @@ test('page_list: every page with its state, filtered by project, state and words
   assert.deepEqual((await list(sql, { q: 'ui' })).map((r: any) => r.area), ['ui']);         // area name
   await assert.rejects(() => list(sql, { state: 'nope' }), /state is draft, waiting, approved or changed/);
 });
+
+test('page_list: a card number too big for an id finds nothing instead of failing (#6898)', async () => {
+  const sql = await seed();
+  await sql`select cb.page_set('words', task => '1', actor => 'W1@mac')`;
+  assert.deepEqual(await list(sql, { q: '#99999999999999999999' }), []);
+  assert.deepEqual(await list(sql, { q: '99999999999999999999' }), []);
+});
