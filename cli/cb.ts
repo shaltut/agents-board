@@ -61,7 +61,7 @@ const OPTIONS = {
   budget: { type: 'string' }, max: { type: 'string' },
   kind: { type: 'string', short: 'k' }, review: { type: 'string' }, machine: { type: 'string' }, all: { type: 'boolean' }, propose: { type: 'boolean' }, done: { type: 'boolean' }, approved: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, admin: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, drain: { type: 'boolean' },
   sha: { type: 'string' }, card: { type: 'string' }, wait: { type: 'boolean' }, tail: { type: 'string' }, once: { type: 'boolean' },
-  repo: { type: 'string' }, runner: { type: 'string' }, ref: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
+  repo: { type: 'string' }, runner: { type: 'string' }, ref: { type: 'string' }, agent: { type: 'string' }, 'cards-in': { type: 'string' }, notify: { type: 'string' }, watcher: { type: 'string' }, 'from-now': { type: 'boolean' }, notes: { type: 'boolean' }, since: { type: 'string' }, overwrite: { type: 'boolean' },
   ended: { type: 'boolean' }, mine: { type: 'boolean' }, 'mine-stale': { type: 'boolean' }, fresh: { type: 'boolean' },
   unused: { type: 'boolean' },
   train: { type: 'string' }, // #6647: cb run --train <pr,pr,...>
@@ -593,7 +593,7 @@ async function run(): Promise<unknown> {
       // (Ahmed only, the defaults, the checkpoint) are SQL, shared with the project settings page (#4523, #4332).
       const sub = args[0];
       if (sub === 'add' || sub === 'remove') {
-        need(2, 'github add <owner/repo> [--project <project>] [--to <session>] [--cards-in <project,...>]   or   cb github remove <owner/repo>');
+        need(2, 'github add <owner/repo> [--project <project>] [--to <session>] [--cards-in <project,...>] [--notify <session,...>] [--watcher <session>] [--from-now]   or   cb github remove <owner/repo>');
         const repo = args[1];
         if (sub === 'remove') {
           await call('github_watch_remove', { repo, actor });
@@ -602,29 +602,39 @@ async function run(): Promise<unknown> {
         // --cards-in (#4334): more projects whose cards a PR may name (fix/<card>-..., "(card <n>)"); "" clears them
         const cardsIn = o['cards-in'] === undefined ? null : String(o['cards-in']).split(',').map((x) => x.trim()).filter(Boolean);
         // the pane's project is the default only for a repo not watched yet (SQL decides): a bare re-add changes nothing
+        // #6855: --notify (sessions told of actionable events; "" clears), --watcher (gets the summary; "" clears), --from-now
+        const notify = o.notify === undefined ? null : String(o.notify).split(',').map((x) => x.trim()).filter(Boolean);
         const v: any = await call('github_watch_add', { repo, project: o.project ?? null, tell: o.to ?? null, cards_in: cardsIn,
-          default_project: sessionProject, actor });
-        return { out: `watching ${repo}: ${v.to} is told, PR cards go in ${v.project}${v.card_projects?.length
-          ? ` (a PR naming a card in ${[v.project, ...v.card_projects].join(', ')} logs on that card)` : ''}, events from ${v.since} on`, json: v };
+          default_project: sessionProject, actor, notify, watcher: o.watcher ?? null, from_now: !!o['from-now'] });
+        return { out: `watching ${repo}: ${v.watcher ? `${v.watcher} gets the summary (no card per PR)` : `${v.to} is told`}, PR cards go in ${v.project}${v.card_projects?.length
+          ? ` (a PR naming a card in ${[v.project, ...v.card_projects].join(', ')} logs on that card)` : ''}${v.notify?.length ? `, ${v.notify.join(', ')} told of actionable events` : ''}, events from ${v.since} on`, json: v };
+      }
+      if (sub === 'link') {
+        // #6855: the watch's watcher (or Ahmed) points a PR that names no card at one; none unlinks
+        need(4, 'github link <owner/repo> <pr> <card|none>   e.g. cb github link acme/widgets 812 4263');
+        const card = /^none$/i.test(args[3]) ? null : args[3].replace(/^#/, '');
+        const v: any = await call('github_link', { repo: args[1], pr: args[2].replace(/^#/, ''), card, actor });
+        return { out: card ? `${args[1]} PR #${args[2].replace(/^#/, '')} → card #${card}: its events log there from the next poll` : `${args[1]} PR #${args[2].replace(/^#/, '')} unlinked`, json: v.links ?? {} };
       }
       if (sub === 'mute' || sub === 'unmute') {
         // a login whose PRs, comments, reviews and commits the watch drops (Ahmed's own workers post as one): his call
         need(2, 'github mute <login>   or   cb github unmute <login>');
         const login = args[1].toLowerCase();
         const next = await call('github_mute', { login: args[1], mute: sub === 'mute', actor });
-        return { out: sub === 'mute' ? `muted ${login}: its PRs, comments, reviews and commits no longer reach the watch (failed CI runs still do)`
+        return { out: sub === 'mute' ? `muted ${login}: its PRs, comments, reviews and commits are only noted on the cards their PRs have, never told (failed CI runs still are)`
           : `unmuted ${login}`, json: next };
       }
-      if (sub) throw new Error(`unknown github command "${sub}": cb github lists, cb github add <owner/repo>, cb github remove <owner/repo>, cb github mute <login>`);
+      if (sub) throw new Error(`unknown github command "${sub}": cb github lists, cb github add <owner/repo>, cb github remove <owner/repo>, cb github link <owner/repo> <pr> <card>, cb github mute <login>`);
       const { watches, muted }: any = await call('github_watches', {});
       const out = watches.map((v: any) => {
         const cards = Object.entries(v.prs ?? {});
-        return [`${v.repo} → ${v.to} (${v.project}${v.card_projects?.length ? `; named cards also in ${v.card_projects.join(', ')}` : ''}) · last poll ${v.last_ok ? `${dur((Date.now() - Date.parse(v.last_ok)) / 60000)} ago` : 'never'} · since ${v.since}` +
+        return [`${v.repo} → ${v.watcher ? `watcher ${v.watcher}` : v.to}${v.notify?.length ? `; notify ${v.notify.join(', ')}` : ''} (${v.project}${v.card_projects?.length ? `; named cards also in ${v.card_projects.join(', ')}` : ''}) · last poll ${v.last_ok ? `${dur((Date.now() - Date.parse(v.last_ok)) / 60000)} ago` : 'never'} · since ${v.since}` +
           (v.last_error ? ` · last error: ${flat(v.last_error.message)} (since ${v.last_error.at})` : '') +
           (v.paused ? ` · paused: ${v.paused}: not polled until it is enabled or the watch points at a live project (Ahmed adds it again from a live project's GitHub settings on the dashboard)` : ''),
-          ...(cards.length ? [`  open PR cards: ${cards.map(([n, id]) => `PR #${n} → card #${id}`).join(', ')}`] : [])].join('\n');
+          ...(cards.length ? [`  open PR cards: ${cards.map(([n, id]) => `PR #${n} → card #${id}`).join(', ')}`] : []),
+          ...(Object.keys(v.links ?? {}).length ? [`  linked: ${Object.entries(v.links).map(([n, id]) => `PR #${n} → card #${id}`).join(', ')}`] : [])].join('\n');
       });
-      if (muted?.length) out.push(`muted (their events are dropped): ${muted.join(', ')}`);
+      if (muted?.length) out.push(`muted (noted on cards, never told): ${muted.join(', ')}`);
       return { out: out.join('\n') || 'no repos watched (Ahmed adds them: cb github add <owner/repo>)', json: watches };
     }
     case 'assign': {
