@@ -219,3 +219,35 @@ test('a refused start while a live relay already serves the pane tells nobody an
     assert.equal((await messages(sql)).length, 1);
   } finally { rmSeat(pane); }
 });
+
+// #6798: the refused relay's child marks the seat on the board, so cb sessions stops saying relay live at once and says why
+test('a refused relay marks its seat: not live, relay_down holds the refusal; a relay already serving the pane leaves it alone', { timeout: 60_000 }, async () => {
+  const sql = await db();
+  const [pane, served] = [paneOf('mark'), paneOf('served')];
+  for (const p of [pane, served]) rmSeat(p);
+  const lock = seatFiles(served)[0]!;
+  try {
+    await sql`select cb.task_add(project => 'demo', title => 'seed')`;
+    await sql`select cb.iam('pc', 'w9:p1', 'orch', 'demo', 'lead')`;
+    for (const [p, who] of [[pane, 'W4@testbox'], [served, 'W2@testbox']]) {
+      await sql`select cb.iam(${M}, ${p}, ${who}, 'demo', 'builder')`;
+      await sql`select cb.inbox(${M}, ${p})`; // its old relay checked in a moment ago: live
+    }
+    const seat = async (who: string) => (await sql`select cb.sessions_overview('demo') as o`)[0].o.find((r: any) => r.actor === who);
+    assert.equal((await seat('W4@testbox')).live, true);
+    const r = spawnSync('node', ['cli/relay.ts', '--pane', pane], { encoding: 'utf8', timeout: 20_000, env: envFor(pane, { CB_AGENT: 'BLEAD@dev-vps' }) });
+    assert.equal(r.status, 0, r.stderr);
+    await outcome(pane);
+    const s = await seat('W4@testbox');
+    assert.equal(s.live, false, 'no relay serves it: not live, at once');
+    assert.match(s.relay_down, /^refused: CB_AGENT holds a seat name \(it has an @\), not an agent kind/);
+    assert.doesNotMatch(s.relay_down, /BLEAD/);
+    // a refused start while a live relay holds the pane: the seat is served, so it stays live
+    fs.writeFileSync(lock, String(process.pid));
+    assert.equal(relay(served, 'BLEAD@dev-vps').status, 1);
+    await outcome(served);
+    const t = await seat('W2@testbox');
+    assert.equal(t.live, true);
+    assert.equal(t.relay_down, null);
+  } finally { for (const p of [pane, served]) rmSeat(p); }
+});

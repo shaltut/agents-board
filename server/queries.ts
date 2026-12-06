@@ -34,6 +34,9 @@ function taskRows(project?: string, status?: string, live = false) {
   // goal_rank / goal_id (#663): the active goal that lifts a card; the order is cb.task_claim's (web/src/lib/rank.ts byQueue)
   return sql`select *, cb._waits_on(id) as waits_on, cb._goal_rank(id) as goal_rank,
       exists (select 1 from cb.task_pings p where p.task_id = t.id) as ping,
+      -- #6848: a parent's subtasks, counted as epics count steps (finished = done + cancelled)
+      (select count(*)::int from cb.tasks k where k.parent_id = t.id) as kids_total,
+      (select count(*)::int from cb.tasks k where k.parent_id = t.id and k.status in ('done', 'cancelled')) as kids_finished,
       (select gt.goal_id from cb.goal_tasks gt join cb.goals g on g.id = gt.goal_id
         where gt.task_id = t.id and gt.state = 'in' and g.status = 'active' order by g.rank, g.id limit 1) as goal_id
     from cb.tasks t where ${filter} ${live ? projLive(project) : proj(project)}
@@ -43,15 +46,17 @@ function taskRows(project?: string, status?: string, live = false) {
 export async function task(id: number) {
   const [t] = await sql`select *, cb._waits_on(id) as waits_on from cb.tasks where id = ${id}`;
   if (!t) return null;
-  const [events, questions, blockers, blocks, [epic], [{ ping }]] = await Promise.all([
+  const [events, questions, blockers, blocks, [epic], [{ ping }], [parent], children] = await Promise.all([
     sql`select * from cb.events where task_id = ${id} order by at desc, id desc`,
     sql`select * from cb.questions where task_id = ${id} order by id desc`,
     sql`select t.id, t.title, t.status, t.assignee from cb.task_blockers b join cb.tasks t on t.id = b.blocker where b.task = ${id} order by t.id`,
     sql`select t.id, t.title, t.status, t.assignee from cb.task_blockers b join cb.tasks t on t.id = b.task where b.blocker = ${id} order by t.id`,
     sql`select id, title from cb.epics where id = ${t.epic_id ?? 0}`,
     sql`select exists (select 1 from cb.task_pings where task_id = ${id}) as ping`,
+    sql`select id, title, status, assignee from cb.tasks where id = ${t.parent_id ?? 0}`,
+    sql`select id, title, status, assignee from cb.task_children(${id})`,
   ]);
-  return { task: t, events, questions, blockers, blocks, epic: epic ?? null, ping };
+  return { task: t, events, questions, blockers, blocks, epic: epic ?? null, ping, parent: parent ?? null, children };
 }
 
 export async function epics(project?: string) {
@@ -155,13 +160,17 @@ export async function huddles(project?: string) {
   return l;
 }
 
-export async function huddle(id: number) {
+/** A huddle and one page of its lines (#6851): the newest `limit` below line `before` (or the newest at all), oldest to
+ *  newest; `more` says whether older lines remain. */
+export async function huddle(id: number, before: number | null = null, limit = 20) {
   const [h] = await sql`select h.*, (select coalesce(json_agg(m.actor order by m.added_at), '[]') from cb.huddle_members m where m.huddle_id = h.id) as members
                          from cb.huddles h where h.id = ${id}`;
   if (!h) return null;
-  const lines = await sql`select id, at, actor, summary, data ->> 'action' as action from cb.events
-                           where kind = 'huddle' and (data ->> 'huddle')::bigint = ${id} order by id`;
-  return { ...h, lines };
+  const rows = await sql`select id, at, actor, summary, data ->> 'action' as action from cb.events
+                          where kind = 'huddle' and (data ->> 'huddle')::bigint = ${id} and (${before}::bigint is null or id < ${before})
+                          order by id desc limit ${limit + 1}`;
+  const more = rows.length > limit;
+  return { ...h, lines: rows.slice(0, limit).reverse(), more };
 }
 
 const waiting = (q: any) => q.status === 'open' || q.status === 'sent_back';

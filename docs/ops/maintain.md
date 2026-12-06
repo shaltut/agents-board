@@ -809,9 +809,18 @@ a new volume and a restore, never just a new image tag.
 While the runner is live, squad seats run their heavy checks (type checks, test suites, builds, DB tests) on the PC:
 they queue them with `cb run` and get the result as a message. One runner serves all projects. Live: not paused or
 draining, and a beat in the last 90 s (`cb jobs` says it on its first line). The board queues nothing when no live
-runner offers the recipe, or for a session whose role the project's squad does not list (the lead always counts; Ahmed's
+runner offers the recipe, or for a session whose role the project's squad does not list (the lead and an architect of the project always count, #6674; Ahmed's
 "Run again" needs no seat): that session runs the check itself, in its own worktree (own `CB_TEST_DB`,
 `--test-concurrency=1`).
+
+The board never queues the same check twice (#6802): `cb.job_add` returns the job already waiting or running with the same
+project, repo, recipe, sha, parameters and train (any requester), or one that passed at that sha in the last 3 hours,
+and adds the caller to its `followers` (told its end). A pin (`--runner`) asks for that machine, with its own
+`runner.json` and OS: a pinned caller is served only by a job waiting with the same pin, or running on or passed by
+that runner; an unpinned caller takes any. A `--pr` or `--train` job is reused only while it waits, and a plain PR
+caller never follows a `--fresh` one; failed and cancelled jobs never are; `--fresh` always queues a new run. A job
+that ends between the read and the follower write (`job_finish` takes no queue lock) is never followed: a pass still
+serves, else a new job is queued.
 
 Set up, once, on the PC:
 
@@ -821,16 +830,31 @@ Set up, once, on the PC:
    and recipes. Logs live in `~/.claude-board/runner/logs` (override with `CB_RUNNER_HOME`), kept 7 days.
 2. Start `cb runner` in a herdr pane on the PC and leave it. It connects to the board, publishes its recipes
    (`cb jobs` shows them) and serves job logs. `itest` and `kbtest` need Docker running.
+   - Docker down (#6745): before a claim that may take a DB job, the runner asks the engine (`docker version`; the answer is kept 10 s,
+     so a busy queue costs no probe per claim). While Docker does not answer it claims only non-DB jobs, says
+     `DB lanes paused: Docker is not running` once in its pane, marks the runner on the board (`cb.runner_docker`, shown
+     on the Runners page and as the reason a waiting DB job waits), and asks Docker again after 5, 10, 20 and 40 s, then
+     every 60 s; a timer wakes a claim then, so queued DB jobs start without waiting for a notice. When Docker answers it
+     says `Docker answers again` and clears the mark. A DB job that finds Docker down itself (the check before its
+     recipe, or a failed step after which `docker info` fails) is handed back to the queue (`cb.job_requeue`, the same
+     cap of 3 as a taken lane port) and closes the gate at once. One the board does not take back ends
+     `error: Docker is not running on the runner machine. Start Docker there, then run the job again`. A restart clears
+     the mark (`runner_hello`) and asks Docker before its first DB claim.
    - Ahmed's slot and lane numbers on the board's Runners page (#4527) win over these two when set: the runner reads
      them at start (a higher number takes the next restart, and a new slot's first job clones fresh; a lower one applies
-     at the next claim; slots 1-64, lanes 1-9). Clearing them there falls back to this file. A setting this file cannot
+     at the next claim; slots 1-64, lanes 1-64 and never above the slots). Clearing them there falls back to this file. A setting this file cannot
      take (more lanes than its `laneEnv` allows) keeps the file's counts; the runner's pane logs why and the page shows
      that it was refused. A board older than the runner has no setting: the runner runs this file's counts.
-   - `slots` (1-10) is how many jobs run at once; `dbLanes` (1-9, default 1, at most `slots`) is how many of them may
+   - `slots` (1-10) is how many jobs run at once; `dbLanes` (1-64, default 1, at most `slots`) is how many of them may
      be DB jobs. Each DB job holds a lane, and `{lane}` in its recipe's env values becomes that lane's number, so every
-     lane gets its own test stack: `"TEST_STACK_PROJECT": "cb-runner-it-{lane}"`, `"TEST_STACK_PG_PORT": "2544{lane}"`,
-     `"TEST_STACK_REDIS_PORT": "2638{lane}"`, `"TEST_STACK_S3_PORT": "2901{lane}"`. Keep lane ports off the old
-     single-stack ports (55432, 56379, 59000) and any stack you start by hand.
+     lane gets its own test stack: `"TEST_STACK_PROJECT": "cb-runner-it-{lane}"`. Write a port as `{lane+N}`, N plus
+     the lane (#6424): `"TEST_STACK_PG_PORT": "{lane+25440}"` gives lanes 1-16 the ports 25441-25456. A port glued as
+     `"2544{lane}"` works for lanes 1-9 only (lane 10 makes it 254410), and the runner refuses it past 9 lanes. The
+     runner checks every lane at start: each port 1-65535, no two lanes or two values on one port, and on Windows none
+     in 15435-16453 (the test clusters of other worktrees, `db/pg.ts`). A setting from the board that fails this keeps
+     runner.json's counts. On Windows it also reads the excluded port ranges (`netsh int ipv4 show excludedportrange
+     protocol=tcp`) once at start and gives no job to a lane with a port in one, saying so in its pane. Keep lane ports
+     off the old single-stack ports (55432, 56379, 59000) and any stack you start by hand.
    - `minFreeMb` (#6673; whole MB, 0-1048576) is the free memory a DB job's stack needs to start. Below it the runner
      claims no DB job (plain jobs go on), so another runner takes them; `cb jobs` names it on the runner line ("no DB
      job starts there: 9.6 GB of memory free, it keeps 16 GB free") and the Runners page on its waiting DB jobs. Absent:
@@ -875,6 +899,12 @@ Set up, once, on the PC:
      `finally` step `node db/setup.ts --test --stop` stops it. A cluster left running anyway (a runner crash, a commit
      older than #4756) is stopped before the slot's next `git clean`, which cannot delete its open log; only a postmaster
      whose command line names that slot's `.pgdata` is stopped.
+   - A test job that ran nothing ends failed with exit 0 (#6697): every test skipped (a DB test that skips without
+     `DATABASE_URL`), no test file found (vitest's `passWithNoTests`, jest's `--passWithNoTests`), or no test at all.
+     The summary starts `nothing ran: all <n> skipped (...)`, `nothing ran: no test file was found (...)` or
+     `nothing ran: no test ran.`, then the counts. The runner reads counts from node:test, vitest and jest output; a
+     recipe whose output holds no counts (lint, build) is not judged. A recipe that may rightly skip everything (a smoke
+     that skips off its platform) sets `"passIfNothingRan": true`.
 3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise`: the supervisor
    validates runner.json with the code it loaded at start.
    Restart the runner by draining it, not by stopping it: `cb runner --drain` (the lead or the owner; it refuses any other seat, and says
@@ -941,7 +971,7 @@ What each result means:
 | `error: could not fetch from origin` | no network, or no access to the repo; or the cache clone ran past its 60-minute limit (the job log then says `the cache clone was stopped at its limit of 60 min`) | check git credentials on the PC; for the limit see the cache note under the repos list above |
 | `error: bad job row` | the job row is malformed | `cb job show <id>`; report it |
 | `error: runner fault: see cb job log <id>` | the runner itself failed | read the log, then the runner's pane |
-| `no tests ran: <summary>` | the command exited 0 but ran nothing | the file list or app is wrong |
+| `nothing ran: <why>. <summary>` | the command exited 0 but every test skipped, no test file was found, or no test ran | the file list or app is wrong, or the tests need a database or a setting the recipe does not give (use the project's DB recipe) |
 | `step <n> of <m> (<program>) exited <code>, but no test failed. Its last lines: ...` | the step's test counts show no failure, yet it exited non-zero (a crash after the run, a hook runner's own failure); the lines are that step's last output (stdout and stderr share the log) | read them, then `cb job log <id>`; queue again if it looks like a flake |
 | `summary withheld: see cb job log <id>` | the output looked sensitive, so none of it went to the board | read the log from the PC or the MacBook |
 
@@ -1051,9 +1081,15 @@ new setting and wind-down work the same. The squad `count` per role is the most 
   `"supervise": true` gets only the disable message;
 - looks for a seat stopped by its model's quota (#4787). This one runs for **every enabled project with a squad**,
   with or without a pipeline or `"supervise": true`, since it only reads screens and tells (it still needs `cb
-  supervise` running): for each seat of the squad, and the lead, that herdr shows
+  supervise` running): for each seat of the squad, the lead, and any live seat bound to the project (#6689: also one a
+  lead started by hand), that herdr shows
   not working (`idle`, `done`, `blocked`), it reads the last lines of its screen (`herdr pane read`) and asks the
-  agent's adapter. A quota stop is a `quota` board event (`quota <seat> (herdr pane <id>)`, also a digest line), and
+  agent's adapter. A seat on a machine the squad file does not name is read on the herdr machine of the same name
+  (`B1@devbox` on herdr `devbox`; this machine's own seats on the local herdr); a seat whose herdr agent has
+  another name than the generated one (`b1`, not `b1-devbox`) is found by the board's pane for it, when herdr shows an
+  agent of the seat's kind there and no other seat of the project names that pane. Such a herdr that does not answer is
+  said once in the log. A quota stop is a `quota` board event (`quota <seat> (herdr pane <id>)`, also a digest line),
+  with the reset the CLI printed kept as a time (`cb sessions`: `⚠ stuck (quota until ~16:20Z)`, or `quota stop`), and
   the lead is told once: again only after the seat has done something on the board, or bound anew, and stopped again.
   A stopped lead is not told: the stop is a board event, and a digest line where the project has a digest. A rate
   limit the CLI retries is ignored, and no pane text goes to the board. Unless automatic backup is on (next point),
@@ -1116,6 +1152,13 @@ checks in or 24 h pass. A lost connection that nothing awaited is logged and sur
 the relay tries again after 2, 4, 8 and 16 s, then at its 30 s poll, and logs **reading the board again** once it works:
 a log that ends in `check failed` with no such line after it is a relay that never read the board again. A relay killed
 from outside (Windows `process.kill`, a closed process tree) can say nothing: only the rule above lists its seat.
+
+A relay that is refused at start (an unknown or unready agent kind, such as a seat name in `CB_AGENT`) or that leaves
+(its agent gone, a signal) marks its seat at once (#6798): `cb.relay_exit` sets the seat's check-in back to the edge of
+the 90 s window, so every live check reads it as down, and `cb iam` keeps it at that edge (still the name's newest row); only a relay checking in
+(`cb.inbox`) makes it live again. `cb sessions` and the Sessions page then say **relay refused: <why>** or
+**relay down: <why>** instead of relay live. A refused start while a relay already serves the pane marks nothing.
+`cb iam` with a `CB_AGENT` that names no agent kind binds without it and prints a warning with the fix.
 Crash cleanup fences new reads, pushes and marks. An inbox call, push or mark already in flight keeps the seat lock
 fresh until it settles; only then is the seat freed and the exit reported, so a replacement cannot overlap that work.
 An inbox call counts as a write: a late session id could otherwise reset the replacement's binding.
@@ -1317,7 +1360,7 @@ takes priority over preventing repeats when the marks cannot settle.
      edit keeping `"version"`, `cb squad set <project> -f <file>`, or on the Project settings page).
   2. Have the busy seat log a handoff note on its held card (`cb log <id> "..."`) and reach a clean stopping point.
   3. Close its current pane (`herdr agent list`, then `herdr pane close <pane>`).
-  4. Wait until `cb sessions` no longer shows its relay live (up to ~90 s; `cb squad up` skips any seat still live on
+  4. Wait until `cb sessions` no longer shows its relay live (at once when its relay saw the agent go, else up to ~90 s; `cb squad up` skips any seat still live on
      the board or still running in `herdr`).
   5. Verify with `cb squad up <project> --dry-run`, then run `cb squad up <project>` so the seat starts on Pi and
      resumes its held card from the handoff (`cb resume`).

@@ -173,6 +173,14 @@ export const claudeAdapter: AgentAdapter = {
     return readClaudeEndpoint(seat.machine, seat.pane)?.sessionId ?? null;
   },
 
+  // #6651: Claude Code gives its commands CLAUDE_PID (its own process, the one herdr lists in its pane) and
+  // CLAUDE_CODE_SESSION_ID (the session herdr reports for the pane). A value of another shape is not used.
+  selfInPane(env) {
+    const pid = /^[1-9]\d{0,9}$/.test(env.CLAUDE_PID ?? '') ? Number(env.CLAUDE_PID) : undefined;
+    const session = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(env.CLAUDE_CODE_SESSION_ID ?? '') ? env.CLAUDE_CODE_SESSION_ID : undefined;
+    return pid || session ? { ...(pid ? { pid } : {}), ...(session ? { session } : {}) } : null;
+  },
+
   async isAlive(seat) {
     const ep = readClaudeEndpoint(seat.machine, seat.pane);
     if (!ep || !socketExists(ep.socket)) return false;

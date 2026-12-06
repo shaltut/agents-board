@@ -18,6 +18,10 @@ export const RPC_FUNCTIONS = [
   'project_role_set', 'project_role_page', 'role_text_import',
   // project states (#4559): the change is Ahmed's (OWNER_ONLY in server/main.ts); the preview is the confirm dialog's read
   'project_state', 'project_state_preview',
+  // a project's WIP limit (#6650): Ahmed from the web (OWNER_ONLY), the project's lead with cb wip
+  'project_wip_set',
+  // closing a card on its own PR's merge (#6644): Ahmed's switch (OWNER_ONLY); the closing itself is the GitHub watch's, never the web's
+  'project_close_on_merge',
 ];
 const SETOF = new Set(['task_claim', 'mine', 'answers_pending', 'task_queue']);
 
