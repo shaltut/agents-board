@@ -88,10 +88,31 @@ test('a pinned caller follows a queued job with the same pin, or one running on 
   const v = await add('R1@mac', { files: ['u.test.ts'], pin: 'pc2' });
   assert.notEqual(v.id, u.id, 'running on pc, not pc2');
   const w = await add('Q1@mac', { files: ['u.test.ts'] });
-  assert.ok(w.same && [u.id, v.id].includes(w.id), 'unpinned: any of them (the newest)');
+  assert.deepEqual([w.same, w.id], [true, u.id], 'unpinned: the running one first');
   assert.ok(await count() > n);
 });
 
+// #6802 review (should-fix): an unpinned caller followed the newest match, so a job queued pinned to pc2 (a runner that may be
+// paused for hours) won over the same check already running on pc. It now follows a running job first, then an unpinned
+// queued one, then the newest pinned one; a pinned caller's rule is unchanged
+test('an unpinned caller follows the running job, then an unpinned queued one, before a newer job pinned to another runner', async () => {
+  const { add, claim } = await setup();
+  const u = await add('B1@mac', { files: ['u.test.ts'] });
+  assert.equal((await claim('pc')).id, u.id);
+  const v = await add('R1@mac', { files: ['u.test.ts'], pin: 'pc2' });
+  assert.notEqual(v.id, u.id, 'a pin to pc2 is not served by pc');
+  const w = await add('Q1@mac', { files: ['u.test.ts'] });
+  assert.deepEqual([w.id, w.same, w.state], [u.id, true, 'running'], 'the run already under way, not the job waiting for pc2');
+  // nothing running: an unpinned queued job before a newer pinned one; only pinned ones: the newest
+  const q = await add('B1@mac', { files: ['q.test.ts'] });
+  const q2 = await add('R1@mac', { files: ['q.test.ts'], pin: 'pc2' });
+  assert.equal((await add('Q1@mac', { files: ['q.test.ts'] })).id, q.id);
+  const p1 = await add('B1@mac', { files: ['p.test.ts'], pin: 'pc' });
+  const p2 = await add('R1@mac', { files: ['p.test.ts'], pin: 'pc2' });
+  assert.equal((await add('Q1@mac', { files: ['p.test.ts'] })).id, p2.id, 'the newest pinned one');
+  assert.equal((await add('Q1@mac', { files: ['p.test.ts'], pin: 'pc' })).id, p1.id, 'a pinned caller: its own pin, as before');
+  void q2;
+});
 test('a PR caller without --fresh never follows a --fresh PR job', async () => {
   const { add } = await setup();
   const a = await add('B1@mac', { sha: null, pr: 21, fresh: true });
