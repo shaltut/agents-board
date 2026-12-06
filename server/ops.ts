@@ -22,7 +22,7 @@ const supervisor: { kinds: readonly Kind[] } = { kinds: ['supervisor'] };
 
 export const OPS: Record<string, Op> = Object.fromEntries([
   ...list(one, `
-    ask_record ask_reply asks_list brief broadcast digest epics_list fault_file github_link github_watches
+    ask_record ask_reply asks_list auto_parent brief broadcast digest epics_list fault_file github_link github_watches
     goals_list huddle_add huddle_close huddle_open huddle_say huddles_list iam lock_queue lock_release lock_take log
     machine_models_set mem_find mem_list mem_pack mem_retire mem_rule mem_show mem_supersede next_empty_words next_step
     page_get page_set project_state_preview question_assign read_project resolve resume role_text seat_backup_clear
@@ -45,7 +45,7 @@ export const OPS: Record<string, Op> = Object.fromEntries([
   ...list(rows, `
     answers_pending ask_parent ask_relay bug_filed held_parts_of huddle_lines huddle_member_names huddle_row mine
     my_questions question_state questions_brief released_by session_binding session_events session_questions
-    session_tasks start_projects task_claim task_filed task_goals task_notes task_queue task_row task_words
+    session_tasks start_projects task_claim task_filed task_goals task_notes task_children task_queue task_row task_words
     tell_delivery users_overview
   `),
   // users, sign-ins and the GitHub watch are the owner's: never over the worker API
