@@ -2589,6 +2589,34 @@ function workerKeyOne(command) {
   const text = dequote(command.includes('`') ? command : stripMessages(command)).replace(EXCLUDE, ' ');
   return keyRead(text.match(SEGMENTS) ?? []) || keyRead(quotedSegments(text)) || fedKeyCode(text) || pipedOn(text, namesKeys) ? WORKER_KEY : null;
 }
+// #6861: the plain quoted pattern of a search (grep -n "substr(s.key, 8)" db/schema.sql) is text to look for, not a file, so a name in it
+// is no read. Only that word is let off: it must follow the search command and flags that take no value (none of -e -f -m -A -B -C, nor
+// -r of rg, which takes one), hold no $, backtick or backslash, and end at a blank. A name anywhere else in the segment is judged as before.
+// One pass: each token is read once
+const GREP_HEAD = /\s*(?:[\w.:~-]*[\\/])*(?:(?:e|f)?grep|rg)(?:\.exe)?(?=\s)/iy;
+const GREP_FLAG = /\s+(?:-[A-Za-z]+|--[a-z-]+)(?=\s)/y;
+const GREP_PATTERN = /\s+(?:\x22[^\x22\\$\x60]*\x22|\x27[^\x27]*\x27)(?=\s|$)/y;
+const GREP_SHORT = /^-[nilcvHhosqwFEPIaLRzr]+$/;
+const GREP_SHORT_RG = /^-[nilcvHhosqwFEPIaLRz]+$/;
+const GREP_PLAIN = new Set(['--line-number', '--ignore-case', '--recursive', '--extended-regexp', '--fixed-strings', '--word-regexp', '--files-with-matches', '--count',
+  '--invert-match', '--no-filename', '--with-filename', '--only-matching', '--quiet']);
+function patternOff(seg) {
+  GREP_HEAD.lastIndex = 0;
+  const head = GREP_HEAD.exec(seg);
+  if (!head) return seg;
+  const rg = /rg(?:\.exe)?$/i.test(head[0]);
+  let at = GREP_HEAD.lastIndex;
+  for (;;) {
+    GREP_FLAG.lastIndex = at;
+    const flag = GREP_FLAG.exec(seg);
+    if (!flag) break;
+    const word = flag[0].trim();
+    if (!(word.startsWith('--') ? GREP_PLAIN.has(word) : (rg ? GREP_SHORT_RG : GREP_SHORT).test(word))) return seg;
+    at = GREP_FLAG.lastIndex;
+  }
+  GREP_PATTERN.lastIndex = at;
+  return GREP_PATTERN.exec(seg) ? `${seg.slice(0, at)} ""${seg.slice(GREP_PATTERN.lastIndex)}` : seg;
+}
 function secretReadOne(command, shell) {
   const named = SECRET_NAME.test(command) || SECRET_NAME.test(dequote(command));
   const asks = PASSWORD_HINT.test(dequote(command));
@@ -2596,7 +2624,7 @@ function secretReadOne(command, shell) {
   const stripped = command.includes('`') ? command : stripMessages(command);
   if (asks && passwordRead(stripped, shell)) return SERVER_PASSWORD;
   if (!named) return null;
-  const reads = (seg) => !TEMPLATE_COPY.test(seg) && SECRET_NAME.test(seg) && (SECRET_READER.test(seg) || filtersSecret(seg));
+  const reads = (seg) => !TEMPLATE_COPY.test(seg) && SECRET_NAME.test(patternOff(seg)) && (SECRET_READER.test(seg) || filtersSecret(seg));
   return cutsOf(stripped, shell).some((cut) => cut.some(reads)) ? SECRET : null;
 }
 // #4921: perl and ruby with -n or -p read the files named after their code

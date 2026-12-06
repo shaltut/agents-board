@@ -1,0 +1,34 @@
+// #6861: a quoted search pattern is text to look for, not a file: grep -n "substr(s.key, 8)" db/schema.sql reads db/schema.sql only, yet the
+// secret-file rule read s.key in the pattern as a private-key file. Only a plain quoted pattern right after the search command and its
+// value-less flags is let off; a name anywhere else (a file, a -f or -e value, a substitution) is still judged. Pure: every string is only
+// asked of the guard.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+const ask = (command: string, role: string, shell = 'bash') => evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main', 'master'] }) as { allow: boolean; reason?: string };
+const ROLES = ['builder', 'reviewer', 'qa', 'investigator', 'architect'];
+
+test('#6861: a quoted pattern that holds a column reference like s.key is not a secret-file read', () => {
+  const ok = ['grep -n "jsonb_build_object(\'repo\', substr(s.key, 8))" -B4 -A2 db/schema.sql', 'cd /c/w/x && grep -n "jsonb_build_object(\'repo\', substr(s.key, 8))" -B4 -A2 db/schema.sql',
+    'grep -rn "s.key" db', "grep -n 's.key' db/schema.sql", 'egrep -n "(a.pem, b.key)" docs/ops/README.md', 'fgrep -i "x.pfx" README.md', 'rg -n "s.key" db', 'rg "cfg.tfvars" docs',
+    'grep -n "s.key" db/schema.sql | head -5', 'grep -c "t.key" db/schema.sql; grep -c "u.key" db/schema.sql', '/usr/bin/grep -n "s.key" db/schema.sql'];
+  for (const role of ROLES) for (const c of ok) assert.equal(ask(c, role).allow, true, `${role}: ${c}: ${ask(c, role).reason}`);
+});
+
+test('#6861: a name anywhere but the plain pattern is still a secret-file read', () => {
+  const refused = ['grep -n "x" server.key', 'grep -n "s.key" server.key', 'grep -n "x" "s.key"', 'grep -f "s.key" db/schema.sql', 'grep -nf s.key db/schema.sql', 'grep -e "p" .env',
+    'grep -n "x" id_rsa', 'grep -rn "x" .env', 'grep -n "$(cat s.key)" db/schema.sql', 'grep -n "`cat s.key`" db/schema.sql', 'grep -n "x" db/schema.sql s.key', 'rg -f s.key db', 'rg "x" s.key',
+    'grep "a.key" "b.key"', 'cat "s.key"', 'sed -n "1p" s.key', 'grep -n "s.key" --file=s.key db/schema.sql', 'grep --file s.key "x" db/schema.sql', 'grep -n "x" < s.key', 'cat s.key | grep -n "s.key"',
+    'grep -n "s.key" db/schema.sql > s.key', 'grep -e "s.key" s.key', 'grep -n "x" db/schema.sql s.pem'];
+  const open: string[] = [];
+  for (const role of ROLES) for (const c of refused) if (ask(c, role).allow) open.push(`${role}: ${c}`);
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
+test('#6861: a long run of patterns and flags is judged in time', () => {
+  const t = Date.now();
+  ask(`grep ${'-n '.repeat(20000)}"s.key" db`, 'builder');
+  ask(`grep -n ${'"s.key" '.repeat(5000)}db`, 'builder');
+  assert.ok(Date.now() - t < 8000, `took ${Date.now() - t} ms`);
+});
