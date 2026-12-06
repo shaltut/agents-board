@@ -1580,3 +1580,35 @@ test('#5008: a known refused Codex seat is not closed or restarted when a later 
     assert.equal((await events(sql, 'switch')).length, 0);
   } finally { delete process.env.CB_MCP_GATE_OK; }
 });
+
+test('#6857: closing turned off between the plan and the close keeps the seat open', async () => {
+  const { sql, sup } = await setup();
+  const B1 = 'sv-B1@macbook';
+  await session(sql, B1, 'builder', { startedMin: 21 });
+  const h = fakeHerdr();
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  let marked = false;
+  const gated = gate(sup, (text, send) => {
+    if (marked || !text.includes('supervise_mark')) return send();
+    marked = true;
+    return send().then(async (rows: any) => { await sql`select cb.supervisor_rule_set('sv', 'close', 'false'::jsonb, 'ahmed')`; return rows; });
+  });
+  const out = await tick(deps(gated, h.run));
+  assert.ok(marked, out.join('\n'));
+  assert.ok(!has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
+  assert.ok(out.includes(`skip closing ${B1}: Ahmed turned closing off for sv`), out.join('\n'));
+  // and the next tick plans no close at all
+  const next = await tick(deps(sup, h.run));
+  assert.ok(!next.some((l) => l.includes(B1)), next.join('\n'));
+});
+
+test('#6857 review: closing off still lets a seat on an old model restart (a restart closes through the same path)', async () => {
+  const { sql, sup } = await setup();
+  await sql`select cb.supervisor_rule_set('sv', 'close', 'false'::jsonb, 'ahmed')`;
+  await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 6, model: 'opus' });
+  const h = fakeHerdr();
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  const out = await tick(deps(sup, h.run));
+  assert.ok(has(h.calls, 'agent', 'prompt', 'sv-b1-macbook', '/exit'), out.join('\n'));
+  assert.deepEqual((await events(sql, 'restart')).map((e) => e.summary), ['restart sv-B1@macbook (opus to sonnet)']);
+});
