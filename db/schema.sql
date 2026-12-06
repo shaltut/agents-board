@@ -6521,6 +6521,7 @@ drop function if exists cb.squad_page cascade;
 drop function if exists cb._github_guard cascade;
 drop function if exists cb.github_watch_add cascade;
 drop function if exists cb.github_watch_remove cascade;
+drop function if exists cb.github_link cascade;
 drop function if exists cb.github_mute cascade;
 drop function if exists cb.github_watches cascade;
 
@@ -6646,11 +6647,15 @@ end $$;
 -- default_project, the project of the pane cb github ran in); tell: the session told (default: the project's one lead);
 -- cards_in: more projects whose cards a PR may name (null leaves them, [] clears them). Adding a watched repo again
 -- changes only what is given and keeps its checkpoint. A new repo starts now (no backfill). Returns the stored watch.
+-- #6855: notify: the sessions told of actionable events (a change request, a failed run, a merge or close on a PR linked to a
+-- card; [] clears them); watcher: the session given the per-poll summary instead of tell, after which a PR naming no card
+-- gets none of its own ('' clears it); from_now: restart the checkpoint at now, skipping a stopped watch's backlog.
 create function cb.github_watch_add(repo text, project text default null, tell text default null, cards_in jsonb default null,
-                                    default_project text default null, actor text default null) returns jsonb language plpgsql as $$
+                                    default_project text default null, actor text default null, notify jsonb default null,
+                                    watcher text default null, from_now boolean default false) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare k text := 'github:' || coalesce(repo, ''); had boolean; proj text; p text; t text := nullif(trim(tell), '');
-        leads text[]; also jsonb; patch jsonb; v jsonb; known text;
+        leads text[]; also jsonb; patch jsonb; v jsonb; known text; who text; picked jsonb;
 begin
   -- no part starting with a dot: ../.., .github/x and owner/.. never reach gh as a path
   if repo is null or repo !~ '^[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$' then
@@ -6681,15 +6686,54 @@ begin
     select coalesce(jsonb_agg(cb.read_project(trim(x.v)) order by x.n), '[]') into also
       from jsonb_array_elements_text(cards_in) with ordinality x(v, n) where trim(x.v) <> '';
   end if;
+  if notify is not null then
+    if jsonb_typeof(notify) is distinct from 'array' then raise exception 'notify is a list of sessions, like ["lead@pc"]'; end if;
+    select coalesce(jsonb_agg(distinct trim(x.v)), '[]') into picked from jsonb_array_elements_text(notify) x(v) where trim(x.v) <> '';
+  end if;
+  for who in select jsonb_array_elements_text(coalesce(picked, '[]')) union all select nullif(trim(watcher), '') loop
+    if who is not null and not exists (select 1 from cb.sessions s where s.actor = who) then
+      raise exception 'unknown session %: pick one cb sessions lists', who;
+    end if;
+  end loop;
   patch := case when nullif(trim(tell), '') is not null then jsonb_build_object('to', t) else '{}' end
+        || case when picked is not null then jsonb_build_object('notify', picked) else '{}' end
+        || case when watcher is not null then jsonb_build_object('watcher', nullif(trim(watcher), '')) else '{}' end
+        || case when from_now then jsonb_build_object('since', to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 'last_error', null) else '{}' end
         || case when nullif(trim(project), '') is not null then jsonb_build_object('project', p) else '{}' end
         || case when also is not null then jsonb_build_object('card_projects', also) else '{}' end;
   insert into cb.settings as st (key, value)
     values (k, jsonb_build_object('since', to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 'to', t, 'project', p)
                || case when also is not null then jsonb_build_object('card_projects', also) else '{}' end
-               || jsonb_build_object('last_ok', null, 'last_error', null, 'prs', '{}'::jsonb))
+               || jsonb_build_object('last_ok', null, 'last_error', null, 'prs', '{}'::jsonb)
+               || (patch - 'to' - 'project' - 'card_projects'))
     on conflict on constraint settings_pkey do update set value = st.value || patch
     returning st.value into v;
+  return v;
+end $$;
+
+-- #6855: link a PR that names no card to a card of the watch's projects (card null unlinks): its events log there from the
+-- next poll on, and its actionable ones reach the card's assignee. The watch's watcher session or Ahmed links.
+create function cb.github_link(repo text, pr integer, card bigint, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare k text := 'github:' || coalesce(repo, ''); a text; w jsonb; cp text; v jsonb;
+begin
+  a := cb.set_actor(actor);
+  select s.value into w from cb.settings s where s.key = k for update;
+  if not found then raise exception '% is not watched: cb github lists the repos', coalesce(repo, ''); end if;
+  if a is distinct from w->>'watcher' then
+    perform cb._github_guard('only the watch''s watcher session or Ahmed links a PR to a card: tell the watcher (cb github names it)');
+  end if;
+  if pr is null or pr < 1 then raise exception 'give the PR number: cb github link % <pr> <card>', repo; end if;
+  if card is not null then
+    select t.project into cp from cb.tasks t where t.id = card;
+    if not found then raise exception 'card #% does not exist', card; end if;
+    if cp is distinct from w->>'project' and not coalesce(w->'card_projects', '[]') ? cp then
+      raise exception 'card #% is in %, not in % (the projects % logs on)', card, cp, concat_ws(', ', w->>'project', nullif(array_to_string(array(select jsonb_array_elements_text(coalesce(w->'card_projects', '[]'))), ', '), '')), repo;
+    end if;
+  end if;
+  update cb.settings s set value = s.value || jsonb_build_object('links', case when card is null then coalesce(s.value->'links', '{}') - pr::text
+                                                                         else coalesce(s.value->'links', '{}') || jsonb_build_object(pr::text, card) end)
+   where s.key = k returning s.value into v;
   return v;
 end $$;
 

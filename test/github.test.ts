@@ -260,7 +260,7 @@ test('bots, successful CI and the default branch: bot authors dropped, only fail
   assert.deepEqual(Object.keys((await state(sql)).prs), ['14'], 'no card for the bot PR or the branch');
 });
 
-test('muted logins (Ahmed: shaltut, his own workers): what they open, say or commit is dropped; others on their PRs still reach orch', async () => {
+test('muted logins (Ahmed: shaltut, his own workers): what they open, say or commit is never told, only noted on a card the PR has (#6855, Q4118); others on their PRs still reach orch', async () => {
   const { sql, watch } = await board();
   await sql`insert into cb.settings (key, value) values ('github-muted', ${sql.json(['shaltut'])})`;
   const W = { user: { login: 'shaltut' } };
@@ -284,7 +284,8 @@ test('muted logins (Ahmed: shaltut, his own workers): what they open, say or com
     '  branch "main": 1 CI failure by shaltut', FOOTER], 'a failed run is GitHub saying so, whoever pushed: kept');
   assert.deepEqual((await state(sql)).prs, { 21: 2 });
   const log = (await notes(sql, 2)).join('\n');
-  assert.doesNotMatch(log, /shaltut/i, 'nor on the card');
+  assert.match(log, /comment by shaltut \(MEMBER\): "done"/, 'noted on the card it has (Q4118)');
+  assert.match(log, /approval by shaltut/);
 
   // shaltut merges PR 21 later: the card it has closes (a merge carries no login of its own)
   const t1 = new Date(+NOW + 60_000);
@@ -944,4 +945,113 @@ test('a watch re-pointed from an archived project still logs on and closes its o
   assert.ok(f.calls.length > 0);
   assert.equal((await state(sql)).since, NEXT, 'caught up from the checkpoint');
   assert.equal((await tells(sql)).length, 1);
+});
+
+// #6855: the GitHub Watcher. A watch with a watcher session sends it the summary and makes no card per PR; the sessions
+// picked (notify) and a linked card's assignee get only actionable events; a card in progress, blocked or in review has
+// its project's lead told of any activity; a muted login is noted on cards, never told.
+const asAhmed = (sql: any, q: (tx: any) => Promise<any>) => sql.begin(async (tx: any) => { await tx`set local application_name = 'cb-web'`; return q(tx); });
+// the test pool connects as the dashboard does; a session's connection does not
+const asSession = (sql: any, q: (tx: any) => Promise<any>) => sql.begin(async (tx: any) => { await tx`set local application_name = 'cb'`; return q(tx); });
+const watchSet = (sql: any, v: any) => sql`update cb.settings set value = value || ${sql.json(v)} where key = ${'github:' + R}`;
+const toOf = async (sql: any, who: string) =>
+  (await sql`select summary from cb.events where kind = 'message' and actor = 'github' and data ->> 'to' = ${who} order by id`).map((e: any) => e.summary as string);
+
+test('github_watch_add from_now restarts a watch at now and keeps its PR cards; notify and watcher are stored and checked (#6855)', async () => {
+  const { sql } = await board({ prs: { 5: 77 } });
+  await sql`select cb.iam('shaltoot', 'p7', 'watch@pc', 'iris'), cb.iam('shaltoot', 'p8', 'dev-lead@pc', 'iris', 'lead')`;
+  const v = await asAhmed(sql, (tx) => tx`select cb.github_watch_add(${R}, from_now => true, notify => ${tx.json(['dev-lead@pc'])}, watcher => 'watch@pc') as v`);
+  const w = v[0].v;
+  assert.ok(Date.parse(w.since) > Date.parse(T0) + 86_400_000, `restarted at now: ${w.since}`);
+  assert.deepEqual(w.prs, { 5: 77 }, 'its PR cards kept');
+  assert.deepEqual([w.notify, w.watcher, w.last_error], [['dev-lead@pc'], 'watch@pc', null]);
+  await assert.rejects(asAhmed(sql, (tx) => tx`select cb.github_watch_add(${R}, notify => ${tx.json(['ghost@pc'])})`), /unknown session ghost@pc/);
+  await assert.rejects(asAhmed(sql, (tx) => tx`select cb.github_watch_add(${R}, watcher => 'ghost@pc')`), /unknown session ghost@pc/);
+  await assert.rejects(asAhmed(sql, (tx) => tx`select cb.github_watch_add(${R}, notify => '"x"')`), /notify is a list of sessions/);
+  const cleared = (await asAhmed(sql, (tx) => tx`select cb.github_watch_add(${R}, notify => '[]', watcher => '') as v`))[0].v;
+  assert.deepEqual([cleared.notify, cleared.watcher ?? null], [[], null], '[] and "" clear them');
+  await assert.rejects(asSession(sql, (tx) => tx`select cb.github_watch_add(${R}, from_now => true)`), /only Ahmed adds or removes watched repos/);
+});
+
+test('a watch with a watcher: no card per PR, the summary goes to the watcher (no card marked), not to the lead it used to tell (#6855)', async () => {
+  const { sql, watch } = await board();
+  await sql`select cb.iam('shaltoot', 'p7', 'watch@pc', 'iris')`;
+  await watchSet(sql, { watcher: 'watch@pc' });
+  const f = fakeGh({
+    [`repos/${R}/pulls`]: (q) => q.get('page') === '1' ? [pr(7, { title: 'Date parse' })] : [],
+    [`repos/${R}/issues/comments`]: () => [comment(7, at(5), 'is the month 0-based?')],
+  });
+  await poll(f, watch);
+  assert.equal((await sql`select count(*)::int as n from cb.tasks where project = 'iris'`)[0].n, 0, 'no card of its own');
+  assert.deepEqual((await state(sql)).prs, {});
+  assert.deepEqual(await tells(sql), [], 'the lead is not told');
+  const [m] = await toOf(sql, 'watch@pc');
+  assert.match(m, /^  PR #7 "Date parse" \(no card\): 1 comment by AlexMorgan16$/m);
+  assert.match(m, /cb github link acme\/widgets <pr> <card>/, 'the watcher is told how to link one');
+});
+
+test('notify and the card assignee get only actionable events; a blocked, in-progress or review card tells its lead of any activity (#6855)', async () => {
+  const { sql, watch } = await board();
+  await sql`select cb.iam('shaltoot', 'p7', 'watch@pc', 'iris'), cb.iam('shaltoot', 'p8', 'dev-lead@pc', 'iris', 'lead'),
+                   cb.iam('shaltoot', 'p9', 'pick@pc', 'iris'), cb.iam('shaltoot', 'p10', 'B2@pc', 'iris', 'builder')`;
+  await watchSet(sql, { watcher: 'watch@pc', notify: ['pick@pc'] });
+  const card = async (title: string, status: string) =>
+    Number((await sql`select cb.task_add(project => 'iris', title => ${title}, status => ${status}, assignee => 'B2@pc', actor => 'W1@pc') as id`)[0].id);
+  const blocked = await card('Waits on outside review', 'blocked'), parked = await card('Parked', 'backlog'), rev = await card('In review', 'review');
+  const f = fakeGh({
+    [`repos/${R}/pulls`]: (q) => q.get('page') === '1' ? [pr(40, { title: `A (card ${blocked})` }), pr(41, { title: `B (card ${parked})` }),
+      pr(42, { title: `C (card ${rev})` })] : [],
+    [`repos/${R}/issues/comments`]: () => [comment(40, at(5), 'some feedback', 'outsider'), comment(41, at(6), 'hm', 'outsider')],
+    [`repos/${R}/pulls/42/reviews`]: () => [review('CHANGES_REQUESTED', at(7), 'wrong month', 'outsider')],
+  });
+  await poll(f, watch);
+  const lead = (await toOf(sql, 'dev-lead@pc')).join('\n');
+  assert.match(lead, new RegExp(`^  PR #40 "A \\(card ${blocked}\\)" → card #${blocked} \\(blocked\\): 1 comment by outsider$`, 'm'), lead);
+  assert.match(lead, new RegExp(`^  PR #42 .* → card #${rev} \\(review\\): 1 change request by outsider$`, 'm'));
+  assert.doesNotMatch(lead, /PR #41/, 'a backlog card: notes only');
+  for (const who of ['pick@pc', 'B2@pc']) {
+    const m = (await toOf(sql, who)).join('\n');
+    assert.match(m, new RegExp(`^  PR #42 .* → card #${rev}: 1 change request by outsider$`, 'm'), `${who}: ${m}`);
+    assert.doesNotMatch(m, /PR #4[01]/, `${who}: a comment is not actionable`);
+  }
+  assert.equal((await toOf(sql, 'B2@pc')).length, 1, 'one message per poll per session');
+  assert.match((await notes(sql, parked)).join('\n'), /comment by outsider/, 'every event still on its card');
+});
+
+test('a muted login is noted on the card, never told, not even to a blocked card\'s lead; a failed run it pushed still is (#6855, Q4118)', async () => {
+  const { sql, watch } = await board();
+  await sql`select cb.iam('shaltoot', 'p8', 'dev-lead@pc', 'iris', 'lead')`;
+  await sql`insert into cb.settings (key, value) values ('github-muted', ${sql.json(['shaltut'])})`;
+  const blocked = Number((await sql`select cb.task_add(project => 'iris', title => 'Blocked', status => 'blocked', actor => 'W1@pc') as id`)[0].id);
+  const f = fakeGh({
+    [`repos/${R}/pulls`]: (q) => q.get('page') === '1' ? [pr(50, { title: `A (card ${blocked})`, user: { login: 'shaltut' }, created_at: at(2) })] : [],
+    [`repos/${R}/issues/comments`]: () => [comment(50, at(5), 'rebased on main', 'shaltut')],
+  });
+  await poll(f, watch);
+  assert.match((await notes(sql, blocked)).join('\n'), /comment by shaltut \(MEMBER\): "rebased on main"/);
+  assert.deepEqual(await toOf(sql, 'dev-lead@pc'), []);
+  assert.deepEqual(await tells(sql), []);
+});
+
+test('cb github link: the watch\'s watcher (or Ahmed) links a PR to a card in its projects; later events log there (#6855)', async () => {
+  const { sql, watch } = await board();
+  await sql`select cb.iam('shaltoot', 'p7', 'watch@pc', 'iris'), cb.iam('shaltoot', 'p9', 'other@pc', 'iris')`;
+  await sql`select cb.ensure_project('elsewhere')`;
+  await watchSet(sql, { watcher: 'watch@pc' });
+  const work = Number((await sql`select cb.task_add(project => 'iris', title => 'Work', status => 'in_progress', actor => 'W1@pc') as id`)[0].id);
+  const away = Number((await sql`select cb.task_add(project => 'elsewhere', title => 'Away', actor => 'W1@pc') as id`)[0].id);
+  await assert.rejects(asSession(sql, (tx) => tx`select cb.github_link(${R}, 60, ${work}, 'other@pc')`), /only the watch's watcher session or Ahmed links/);
+  await assert.rejects(sql`select cb.github_link(${R}, 60, ${away}, 'watch@pc')`, /not in iris/);
+  await assert.rejects(sql`select cb.github_link('acme/nope', 60, ${work}, 'watch@pc')`, /not watched/);
+  await asSession(sql, (tx) => tx`select cb.github_link(${R}, 60, ${work}, 'watch@pc')`);
+  assert.deepEqual((await state(sql)).links, { 60: work });
+  const f = fakeGh({
+    [`repos/${R}/pulls`]: (q) => q.get('page') === '1' ? [pr(60, { title: 'No card named' })] : [],
+    [`repos/${R}/issues/comments`]: () => [comment(60, at(5), 'looks fine')],
+  });
+  await poll(f, watch);
+  assert.match((await notes(sql, work)).join('\n'), /PR #60: comment by AlexMorgan16/);
+  assert.match((await toOf(sql, 'watch@pc'))[0], new RegExp(`PR #60 "No card named" → card #${work}:`));
+  await asSession(sql, (tx) => tx`select cb.github_link(${R}, 60, null, 'watch@pc')`);
+  assert.deepEqual((await state(sql)).links, {}, 'null unlinks');
 });
