@@ -9424,7 +9424,9 @@ create index if not exists verdicts_pr on cb.verdicts (repo, pr);
 create index if not exists verdicts_project_at on cb.verdicts (project, at desc);
 -- NO-GO: a reviewer's verdict that cancels every GO at the same sha. withdrawn: its author or the owner took it back; the
 -- row stays, listed and never counted.
-select cb._ensure_check('cb.verdicts', 'verdicts_kind_check', $c$kind in ('GO', 'NO-GO', 'PASS', 'WORDS')$c$);
+-- #6738: FAIL is QA's no, cancelling every PASS at the same sha; LEAD is the project lead's (or an architect's) say, cancelled
+-- by a NO-GO as a GO is.
+select cb._ensure_check('cb.verdicts', 'verdicts_kind_check', $c$kind in ('GO', 'NO-GO', 'PASS', 'WORDS', 'FAIL', 'LEAD')$c$);
 alter table cb.verdicts add column if not exists withdrawn_at timestamptz;
 alter table cb.verdicts add column if not exists withdrawn_by text;
 
@@ -9478,7 +9480,7 @@ declare a text := cb.set_actor(actor); k text := upper(trim(coalesce(kind, '')))
 begin
   -- read exactly: NO-GO also as NOGO or NO GO (any case); a G-O or No_Go is refused, never guessed at
   if k in ('NOGO', 'NO GO') then k := 'NO-GO'; end if;
-  if k not in ('GO', 'NO-GO', 'PASS', 'WORDS') then raise exception 'kind is GO, NO-GO, PASS or WORDS, not "%"', kind; end if;
+  if k not in ('GO', 'NO-GO', 'PASS', 'FAIL', 'LEAD', 'WORDS') then raise exception 'kind is GO, NO-GO, PASS, FAIL, LEAD or WORDS, not "%"', kind; end if;
   if pr is null or pr <= 0 then raise exception 'give the PR number (cb verdict % <pr> --sha <full sha>)', k; end if;
   if s !~ '^[0-9a-f]{40}$' then
     raise exception 'give the full 40-character head sha you reviewed (gh pr view % --json headRefOid), not "%"', pr, sha;
@@ -9504,21 +9506,23 @@ begin
     rl := cb._role(a);
     if k in ('GO', 'NO-GO') and rl is distinct from 'reviewer' then
       raise exception '% is a reviewer seat''s; % is %', k, a, coalesce('a ' || rl || ' seat', 'no seat with a role');
-    elsif k = 'PASS' and rl is distinct from 'qa' then
-      raise exception 'PASS is a qa seat''s; % is %', a, coalesce('a ' || rl || ' seat', 'no seat with a role');
+    elsif k in ('PASS', 'FAIL') and not (coalesce(rl, '') = 'qa' or (coalesce(rl, '') = 'architect' and coalesce(cb._area(a), '') = 'qa')) then
+      raise exception '% is a qa seat''s or the QA architect''s (an architect seat bound with --area qa); % is %', k, a, coalesce('a ' || rl || ' seat', 'no seat with a role');
+    elsif k = 'LEAD' and rl is distinct from 'lead' and rl is distinct from 'architect' then
+      raise exception 'LEAD is the project lead''s or an architect seat''s; % is %', a, coalesce('a ' || rl || ' seat', 'no seat with a role');
     elsif k = 'WORDS' and not (coalesce(cb._area(a), '') = 'words' or lower(split_part(a, '@', 1)) = 'words') then
       raise exception 'WORDS is the words seat''s (bound with --area words, or named WORDS@<machine>); % is not it', a;
     end if;
     -- #6670: a GO counts toward a merge, so it is tied to a card: its project is the card's, and the card's holders are known
-    if k = 'GO' and t.id is null then
-      raise exception 'a GO names its card: -t <card> (the PR''s card or its review card)';
+    if k in ('GO', 'LEAD') and t.id is null then
+      raise exception 'a % names its card: -t <card> (the PR''s card or its review card)', k;
     end if;
     if proj is not null and seat is distinct from proj then
       raise exception '% is a seat of %, not of %: a verdict comes from a seat of the card''s project', a, coalesce(seat, 'no project'), proj;
     end if;
-    if k = 'GO' then
+    if k in ('GO', 'LEAD') then
       built := cb._pr_builders(r, pr, proj, t.id);
-      if a = any(built) then raise exception '% built %#%: its GO comes from another reviewer', a, r, pr; end if;
+      if a = any(built) then raise exception '% built %#%: its % comes from another %', a, r, pr, k, case when k = 'GO' then 'reviewer' else 'seat' end; end if;
     end if;
   end if;
   insert into cb.verdicts (kind, repo, pr, sha, actor, task_id, project) values (k, r, pr, s, a, t.id, proj) returning * into v;
@@ -9533,12 +9537,17 @@ create function cb.verdict_list(repo text, pr int, head text default null) retur
        vs as (select v.*, case when v.withdrawn_at is not null then 'withdrawn' when h.head is null then 'unknown'
                                when v.sha = h.head then 'current' else 'stale' end as state
                 from cb.verdicts v, h where v.repo = lower(trim(verdict_list.repo)) and v.pr = verdict_list.pr),
-       ng as (select x.id from vs x where x.state = 'current' and x.kind = 'NO-GO')
+       ng as (select x.id from vs x where x.state = 'current' and x.kind = 'NO-GO'),
+       fl as (select x.id from vs x where x.state = 'current' and x.kind = 'FAIL')
   select jsonb_build_object('repo', lower(trim(verdict_list.repo)), 'pr', verdict_list.pr, 'head', (select h.head from h),
     'rows', coalesce((select jsonb_agg(to_jsonb(x) order by x.id) from vs x), '[]'),
+    -- #6738: a NO-GO cancels GO and LEAD, a FAIL cancels PASS; neither is itself counted
     'counted', coalesce((select jsonb_agg(distinct x.kind order by x.kind) from vs x
-                          where x.state = 'current' and x.kind <> 'NO-GO' and not (x.kind = 'GO' and exists (select 1 from ng))), '[]'),
-    'nogo', coalesce((select jsonb_agg(ng.id order by ng.id) from ng), '[]'))
+                          where x.state = 'current' and x.kind not in ('NO-GO', 'FAIL')
+                            and not (x.kind in ('GO', 'LEAD') and exists (select 1 from ng))
+                            and not (x.kind = 'PASS' and exists (select 1 from fl))), '[]'),
+    'nogo', coalesce((select jsonb_agg(ng.id order by ng.id) from ng), '[]'),
+    'fail', coalesce((select jsonb_agg(fl.id order by fl.id) from fl), '[]'))
 $$;
 
 -- Take a verdict back: its author, or the owner. The row stays (listed as withdrawn, never counted).
