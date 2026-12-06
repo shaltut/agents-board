@@ -44,6 +44,15 @@ test('#6861 (PR 495 review): a quote inside the pattern, or a curly quote, ends 
   assert.deepEqual(open, [], 'these are allowed');
 });
 
+// PR 495 review round 2 (R2): PowerShell splats @word into separate arguments (an array holding -e and . reaches the program as two words), and
+// a comma makes an array; neither is a plain path word
+test('#6861 (PR 495 review round 2): a splat or a comma list after the quoted word ends the let-off', () => {
+  const refused = ['grep "s.key" @a', 'grep "s.key" @args db', 'grep -n "s.key" db @a', 'rg "s.key" @a', 'grep "s.key" a,b', 'grep "s.key" db,-e', 'grep "s.key" @a,b', 'grep "s.key\\" db'];
+  const open: string[] = [];
+  for (const role of ROLES) for (const shell of ['powershell', 'bash']) for (const c of refused) if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${c}`);
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
 test('#6861 (PR 495 review): the allowed shapes stay allowed under PowerShell, with counts attached to the context flags and a plain path list', () => {
   const ok = ['grep -n "s.key" -B4 -A2 db/schema.sql', 'grep -rn "s.key" db docs', 'grep -c "s.key" db/schema.sql 2>/dev/null', 'grep -n "s.key" -m5 db/schema.sql', 'rg -n "s.key" -g x db'.replace(' -g x', ''), 'grep -n -- "s.key" db'];
   const open: string[] = [];

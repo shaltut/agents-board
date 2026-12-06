@@ -2598,10 +2598,10 @@ function workerKeyOne(command) {
 // a file or leaves it unread: the segment is judged as before (PR 495 review). One pass: each token is read once
 const GREP_HEAD = /\s*(?:[\w.:~-]*[\/])*(?:(?:e|f)?grep|rg)(?:\.exe)?(?=\s)/iy;
 const GREP_WORD = /\s+(\S+)/y;
-const GREP_PATTERN = /\s+(?:\x22(?!-)[^\x22\$\x60\u2018-\u201f]*\x22|\x27(?!-)[^\x22\x27\u2018-\u201f]*\x27)(?=\s|$)/y;
+const GREP_PATTERN = /\s+(?:\x22(?!-)[^\x22\\$\x60\u2018-\u201f]*\x22|\x27(?!-)[^\x22\x27\u2018-\u201f]*\x27)(?=\s|$)/y;
 const GREP_SHORT = /^-[nilcvHhosqwFEPIaLRzr]+$/;
 const GREP_SHORT_RG = /^-[nilcvHhosqwFEPIaLRz]+$/;
-const GREP_AFTER = /^(?:-[ABCm]\d+|--|[\w.\/~:@%+,=][\w.\/~:@%+,=-]*|\d?>>?\/dev\/null|\d>&\d)$/;
+const GREP_AFTER = /^(?:-[ABCm]\d+|--|[\w.\/~:%+=][\w.\/~:%+=-]*|\d?>>?\/dev\/null)$/;
 const GREP_PLAIN = new Set(['--line-number', '--ignore-case', '--recursive', '--extended-regexp', '--fixed-strings', '--word-regexp', '--files-with-matches', '--count',
   '--invert-match', '--no-filename', '--with-filename', '--only-matching', '--quiet']);
 function patternOff(seg) {
