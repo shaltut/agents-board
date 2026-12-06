@@ -461,6 +461,7 @@ drop function if exists cb.tick cascade;
 drop function if exists cb._is_review cascade;
 drop function if exists cb._pr_no cascade;
 drop function if exists cb._has_reviewer cascade;
+drop function if exists cb._reviewed_ids cascade;
 drop function if exists cb.lock_take cascade;
 drop function if exists cb.lock_release cascade;
 drop function if exists cb.lock_queue cascade;
@@ -1000,6 +1001,10 @@ begin
     end if;
     if not cb._is_dashboard() then st := 'backlog'; assignee := null; sg := null; end if;
   end if;
+  -- #6650: a P2/P3 card filed straight into In progress is new work started: refused while review is over the WIP limit
+  if st = 'in_progress' and not cb._is_dashboard() then
+    perform cb._wip_refuse(jsonb_populate_record(null::cb.tasks, jsonb_build_object('project', p, 'priority', cb.norm_priority(priority))));
+  end if;
   if sg is not null and not piped then raise exception 'stage is only for projects with the pipeline on'; end if;
   if sg is not null and sg <> 'build' then raise exception 'a new card starts at design; the lead can send small work to build: stage => build'; end if;
   -- said here, not by stage_set: its hint would name a card id that the refusal rolls back
@@ -1032,6 +1037,8 @@ begin
     if found and cur.status <> 'in_progress' and not cb._live(cur.project) then
       raise exception '%', cb._wait_words(cur.project);
     end if;
+    -- #6650: nor start a P2/P3 card while review is over the project's WIP limit; one sent back from review lowers it
+    if found and cur.status not in ('in_progress', 'review') then perform cb._wip_refuse(cur); end if;
   end if;
   perform set_config('cb.note', coalesce(note, ''), true);
   -- #4454: the status asked for rides on the event, so a move to the status a card already has (its history writes a
@@ -1856,7 +1863,8 @@ begin
       from cb.events e where e.kind = 'broadcast' and e.at > now() - interval '24 hours'
                          and (p is null or e.project is null or e.project = p)), '[]'),
     'goals', cb.goals_list(p),  -- active goals for this project and every-project ones, in order
-    'memory', cb.mem_pack(p));  -- no project: the global entries only
+    'memory', cb.mem_pack(p))  -- no project: the global entries only
+   || case when p is not null then jsonb_build_object('wip', cb._wip(p)) else '{}'::jsonb end; -- #6650: review count / limit
 end $$;
 
 drop function if exists cb._brief_tasks cascade;
@@ -2753,7 +2761,8 @@ begin
       'messages', (select count(*) from cb.events e where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = h.id),
       'last', (select jsonb_build_object('actor', e.actor, 'summary', e.summary, 'at', e.at) from cb.events e
                 where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = h.id order by e.id desc limit 1))
-    order by h.status desc, h.opened_at desc)
+    -- #6851: last activity first, open or closed: a huddle's newest line, or its opening
+    order by coalesce((select max(e.at) from cb.events e where e.kind = 'huddle' and (e.data ->> 'huddle')::bigint = h.id), h.opened_at) desc, h.id desc)
     from cb.huddles h
    where (p is null or h.project = p) and (h.status = 'open' or h.closed_at > now() - interval '7 days')), '[]');
 end $$;
@@ -3153,6 +3162,21 @@ create function cb._has_reviewer(t cb.tasks) returns boolean language sql stable
                              and (cb._pr_no(r.links) = cb._pr_no(t.links) or r.title ~ ('#' || cb._pr_no(t.links) || '([^0-9]|$)')))))
 $$;
 
+-- #6860: the cards of project p (every project when null) that cb._has_reviewer says have a reviewer, in one pass: that function
+-- scans the project's cards once per card, which cb.tick paid for every card with a PR (seconds on a big project). A review names
+-- a card by its "#<id>" or "#<pr>" in the title (a whole digit run, as the regex there ends it) or links the same PR. test/
+-- tick-payload.test.ts holds the two to the same answer.
+create function cb._reviewed_ids(p text) returns setof bigint language sql stable as $$
+  with rv as (select r.id, r.project, r.title, cb._pr_no(r.links) as pr from cb.tasks r
+               where (p is null or r.project = p) and r.status <> 'cancelled' and cb._is_review(r.labels, r.title)),
+       named as (select rv.id, rv.project, m[1] as n from rv, regexp_matches(rv.title, '#([0-9]+)', 'g') m)
+  select t.id from cb.tasks t join named on named.project = t.project and named.id <> t.id and named.n = t.id::text
+  union
+  select t.id from cb.tasks t join rv on rv.project = t.project and rv.id <> t.id and rv.pr = cb._pr_no(t.links)
+  union
+  select t.id from cb.tasks t join named on named.project = t.project and named.id <> t.id and named.n = cb._pr_no(t.links)
+$$;
+
 -- cb tick, board side (read-only): what needs someone now. The CLI adds GitHub's view and one command per line.
 -- GO rule: a reviewer task's verdict is its latest done/note summary that says GO; "NO-GO"/"NO GO" is not GO.
 -- The reviewed commit is links.commit (cb done --commit), the PR links.pr.
@@ -3255,17 +3279,27 @@ begin
     -- Ahmed's asks to me (#936) still without a reply 15 minutes after delivery
     'late_asks', coalesce((select jsonb_agg(jsonb_build_object('id', a.id, 'body', a.body, 'delivered_at', a.delivered_at, 'from_terminal', a.from_terminal) order by a.id)
       from cb.asks a cross join lateral cb._ask_info(a.id) i where a.to_actor = me and i.late), '[]'),
-    -- tasks with a PR, open or touched this week: the CLI asks GitHub about these
+    -- tasks with a PR, open or touched this week: the CLI asks GitHub about these. #6860: the verdict text goes only with the
+    -- card the CLI reads it from, the newest finished review of its PR link (it was 444 KB of a 542 KB reply), and "reviewed"
+    -- (which scans the project's cards once per row) only for a finished card that is no review: all the CLI reads
     'prs', coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'title', t.title, 'status', t.status, 'assignee', t.assignee, 'labels', t.labels,
         'pr', t.links ->> 'pr', 'commit', t.links ->> 'commit', 'done_at', t.done_at,
         -- #5127: a disposition belongs to this exact PR, never to the next PR linked to the card.
         'pr_closed', coalesce(t.links ->> 'pr_closed' = t.links ->> 'pr', false),
         'pr_part', coalesce(t.links ->> 'pr_part' = t.links ->> 'pr', false),
         'stage', case when cb._pipeline(t.project) then t.stage end, 'finish', case when cb._pipeline(t.project) and t.stage is not null then cb._finish_line(t) end,
-        'review', cb._is_review(t.labels, t.title), 'reviewed', cb._has_reviewer(t),
-        'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO', 'verdict', v.summary)
+        'review', cb._is_review(t.labels, t.title),
+        'reviewed', case when t.status = 'done' and not cb._is_review(t.labels, t.title) then rd.id is not null end,
+        'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO', 'verdict', case when nw.newest then v.summary end)
         order by t.id)
       from cb.tasks t
+      -- the newest finished review of each PR link, by done_at to the millisecond (a tie keeps every tied one)
+      left join (select x.id, rank() over (partition by x.project, x.links ->> 'pr' order by date_trunc('milliseconds', x.done_at) desc nulls last) = 1 as newest
+                   from cb.tasks x
+                  where (p is null or x.project = p) and not off and cb._live(x.project) and cb._pr_no(x.links) is not null
+                    and x.status = 'done' and cb._is_review(x.labels, x.title)
+                    and x.updated_at > now() - interval '7 days') nw on nw.id = t.id
+      left join (select i.id from cb._reviewed_ids(p) i(id)) rd on rd.id = t.id
       left join lateral (select e.summary from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
                           order by e.id desc limit 1) v on true
      where (p is null or t.project = p) and not off and cb._live(t.project) and cb._pr_no(t.links) is not null
@@ -4175,6 +4209,8 @@ create table if not exists cb.asks (
 alter table cb.asks add column if not exists from_terminal boolean not null default false;
 create index if not exists asks_open_to on cb.asks (to_actor) where status = 'open';
 create index if not exists events_ask on cb.events (((data ->> 'ask')::bigint)) where kind = 'ask';
+-- #6851: a huddle's lines, newest first: the list's count and last line, and the paged thread read
+create index if not exists events_huddle on cb.events (((data ->> 'huddle')::bigint), id desc) where kind = 'huddle';
 create or replace trigger asks_notify after insert or update or delete on cb.asks
   for each statement execute function cb.notify();
 
@@ -4472,6 +4508,11 @@ drop function if exists cb._kept cascade;
 drop function if exists cb._for_fits cascade;
 drop function if exists cb._claimable_any cascade;
 drop function if exists cb._gated cascade;
+drop function if exists cb._wip cascade;
+drop function if exists cb._wip_held cascade;
+drop function if exists cb._wip_refuse cascade;
+drop function if exists cb.wip cascade;
+drop function if exists cb.project_wip_set cascade;
 drop function if exists cb._claimable_role cascade;
 drop function if exists cb.work_still_open cascade;
 drop function if exists cb._offerable cascade;
@@ -5222,6 +5263,59 @@ create function cb._for_fits(t cb.tasks, a text) returns boolean language sql st
       or cardinality(cb._for_agents(t.labels)) = 0 or cb._agent(a) = any(cb._for_agents(t.labels))
 $$;
 
+-- #6650: a project's WIP limit (leads huddle #7): while more of its cards wait in review than wip_limit, no new P2/P3
+-- work starts there. Null (the default) is no limit. Over means review > limit, as the card says: at the limit work flows.
+alter table cb.projects add column if not exists wip_limit int;
+select cb._ensure_check('cb.projects', 'projects_wip_limit_check', $c$wip_limit is null or wip_limit >= 0$c$);
+
+-- The project's review count against its limit: {project, review, limit, over}.
+create function cb._wip(p text) returns jsonb language sql stable as $$
+  select jsonb_build_object('project', p, 'review', r.n, 'limit', l.lim, 'over', coalesce(r.n > l.lim, false))
+    from (select pr.wip_limit as lim from cb.projects pr where pr.slug = p) l,
+         (select count(*)::int as n from cb.tasks t where t.project = p and t.status = 'review') r
+$$;
+
+-- A card the limit holds back: P2 or P3, unstaged (a staged card follows its pipeline), in a project over its limit.
+-- P0 and P1 are never held. Every claim check asks (cb._claimable_any): the review count is read only for a P2/P3
+-- unstaged card of a project that has a limit (case and the inner where keep that order; most projects have none).
+create function cb._wip_held(t cb.tasks) returns boolean language sql stable as $$
+  select case when t.priority not in ('P2', 'P3') or t.stage is not null then false
+    else coalesce((select pr.wip_limit < (select count(*) from cb.tasks r where r.project = t.project and r.status = 'review')
+                     from cb.projects pr where pr.slug = t.project and pr.wip_limit is not null), false) end
+$$;
+
+-- The refusal for starting a held card by hand (cb add -s in_progress, cb move <id> in_progress).
+create function cb._wip_refuse(t cb.tasks) returns void language plpgsql stable as $$
+declare w jsonb;
+begin
+  if cb._wip_held(t) then
+    w := cb._wip(t.project);
+    raise exception 'review %/% is over %''s WIP limit: a % card does not start now. Help clear review, take P0/P1 work (cb next), or ask the lead to raise the limit (cb wip % <n>)',
+      w ->> 'review', w ->> 'limit', t.project, t.priority, t.project;
+  end if;
+end $$;
+
+-- cb wip, cb next and cb brief read this.
+create function cb.wip(project text) returns jsonb language sql stable as $$
+  select cb._wip(cb.read_project(project))
+$$;
+
+-- The project's lead seat or Ahmed (as cb job hold) sets the limit; null takes it away.
+create function cb.project_wip_set(project text, wip_limit int, actor text default null) returns int language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); p text := cb.read_project(project); was int;
+begin
+  if p is null then raise exception 'project is required'; end if;
+  if not cb._queue_manager(a, p) then raise exception 'only Ahmed or the lead of % sets its WIP limit', p; end if;
+  if wip_limit < 0 then raise exception 'a WIP limit is 0 or more (or off: no limit), not %', wip_limit; end if;
+  select pr.wip_limit into was from cb.projects pr where pr.slug = p for update;
+  update cb.projects pr set wip_limit = project_wip_set.wip_limit where pr.slug = p;
+  insert into cb.events (actor, project, kind, summary, data)
+  values (a, p, 'note', format('WIP limit for %s: %s (was %s), by %s', p, coalesce(wip_limit::text, 'none'), coalesce(was::text, 'none'), a),
+          jsonb_build_object('wip_limit', wip_limit, 'was', was));
+  return wip_limit;
+end $$;
+
 -- #5235: a card the lead parked: tagged gated, or a title that starts with [GATED]. Never handed out by cb next, cb start,
 -- the relay's offers or cb tick; its assignee keeps it. A card that only mentions the word in its title is no parked card.
 create function cb._gated(t cb.tasks) returns boolean language sql immutable as $$
@@ -5261,7 +5355,7 @@ $$;
 
 -- #5235: a parked card is never handed out, not even to its assignee (a card already held stays held: only a new claim asks)
 create function cb._claimable_any(t cb.tasks, a text) returns boolean language sql stable as $$
-  select not cb._gated(t) and cb._claimable_role(t, a)
+  select not cb._gated(t) and not cb._wip_held(t) and cb._claimable_role(t, a) -- #6650: and not held by the WIP limit
 $$;
 
 create function cb._claimable(t cb.tasks, a text) returns boolean language sql stable as $$
@@ -6572,6 +6666,7 @@ drop function if exists cb.squad_page cascade;
 drop function if exists cb._github_guard cascade;
 drop function if exists cb.github_watch_add cascade;
 drop function if exists cb.github_watch_remove cascade;
+drop function if exists cb.github_link cascade;
 drop function if exists cb.github_mute cascade;
 drop function if exists cb.github_watches cascade;
 
@@ -6650,6 +6745,7 @@ begin
     'pipeline', cb._pipeline(p),
     'supervise', coalesce(sq->>'supervise' = 'true', false),
     'auto_backup', coalesce((select pr.auto_backup from cb.projects pr where pr.slug = p), false), -- #4787
+    'wip_limit', cb._wip(p) -> 'limit', 'review_count', cb._wip(p) -> 'review', -- #6650
     'close_on_merge', coalesce((select pr.merge_close from cb.projects pr where pr.slug = p), 'p2'), -- #6644: off | p2 | all
     'close_on_merge_tags', coalesce((select to_jsonb(pr.merge_close_tags) from cb.projects pr where pr.slug = p), '[]'), -- #6644
     -- #4806: one supervisor serves every project, so starting it acts on all of these
@@ -6697,11 +6793,15 @@ end $$;
 -- default_project, the project of the pane cb github ran in); tell: the session told (default: the project's one lead);
 -- cards_in: more projects whose cards a PR may name (null leaves them, [] clears them). Adding a watched repo again
 -- changes only what is given and keeps its checkpoint. A new repo starts now (no backfill). Returns the stored watch.
+-- #6855: notify: the sessions told of actionable events (a change request, a failed run, a merge or close on a PR linked to a
+-- card; [] clears them); watcher: the session given the per-poll summary instead of tell, after which a PR naming no card
+-- gets none of its own ('' clears it); from_now: restart the checkpoint at now, skipping a stopped watch's backlog.
 create function cb.github_watch_add(repo text, project text default null, tell text default null, cards_in jsonb default null,
-                                    default_project text default null, actor text default null) returns jsonb language plpgsql as $$
+                                    default_project text default null, actor text default null, notify jsonb default null,
+                                    watcher text default null, from_now boolean default false) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare k text := 'github:' || coalesce(repo, ''); had boolean; proj text; p text; t text := nullif(trim(tell), '');
-        leads text[]; also jsonb; patch jsonb; v jsonb; known text;
+        leads text[]; also jsonb; patch jsonb; v jsonb; known text; who text; picked jsonb;
 begin
   -- no part starting with a dot: ../.., .github/x and owner/.. never reach gh as a path
   if repo is null or repo !~ '^[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$' then
@@ -6732,15 +6832,54 @@ begin
     select coalesce(jsonb_agg(cb.read_project(trim(x.v)) order by x.n), '[]') into also
       from jsonb_array_elements_text(cards_in) with ordinality x(v, n) where trim(x.v) <> '';
   end if;
+  if notify is not null then
+    if jsonb_typeof(notify) is distinct from 'array' then raise exception 'notify is a list of sessions, like ["lead@pc"]'; end if;
+    select coalesce(jsonb_agg(distinct trim(x.v)), '[]') into picked from jsonb_array_elements_text(notify) x(v) where trim(x.v) <> '';
+  end if;
+  for who in select jsonb_array_elements_text(coalesce(picked, '[]')) union all select nullif(trim(watcher), '') loop
+    if who is not null and not exists (select 1 from cb.sessions s where s.actor = who) then
+      raise exception 'unknown session %: pick one cb sessions lists', who;
+    end if;
+  end loop;
   patch := case when nullif(trim(tell), '') is not null then jsonb_build_object('to', t) else '{}' end
+        || case when picked is not null then jsonb_build_object('notify', picked) else '{}' end
+        || case when watcher is not null then jsonb_build_object('watcher', nullif(trim(watcher), '')) else '{}' end
+        || case when from_now then jsonb_build_object('since', to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 'last_error', null) else '{}' end
         || case when nullif(trim(project), '') is not null then jsonb_build_object('project', p) else '{}' end
         || case when also is not null then jsonb_build_object('card_projects', also) else '{}' end;
   insert into cb.settings as st (key, value)
     values (k, jsonb_build_object('since', to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 'to', t, 'project', p)
                || case when also is not null then jsonb_build_object('card_projects', also) else '{}' end
-               || jsonb_build_object('last_ok', null, 'last_error', null, 'prs', '{}'::jsonb))
+               || jsonb_build_object('last_ok', null, 'last_error', null, 'prs', '{}'::jsonb)
+               || (patch - 'to' - 'project' - 'card_projects'))
     on conflict on constraint settings_pkey do update set value = st.value || patch
     returning st.value into v;
+  return v;
+end $$;
+
+-- #6855: link a PR that names no card to a card of the watch's projects (card null unlinks): its events log there from the
+-- next poll on, and its actionable ones reach the card's assignee. The watch's watcher session or Ahmed links.
+create function cb.github_link(repo text, pr integer, card bigint, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare k text := 'github:' || coalesce(repo, ''); a text; w jsonb; cp text; v jsonb;
+begin
+  a := cb.set_actor(actor);
+  select s.value into w from cb.settings s where s.key = k for update;
+  if not found then raise exception '% is not watched: cb github lists the repos', coalesce(repo, ''); end if;
+  if a is null or w->>'watcher' is null or a <> w->>'watcher' then
+    perform cb._github_guard('only the watch''s watcher session or Ahmed links a PR to a card: tell the watcher (cb github names it)');
+  end if;
+  if pr is null or pr < 1 then raise exception 'give the PR number: cb github link % <pr> <card>', repo; end if;
+  if card is not null then
+    select t.project into cp from cb.tasks t where t.id = card;
+    if not found then raise exception 'card #% does not exist', card; end if;
+    if cp is distinct from w->>'project' and not coalesce(w->'card_projects', '[]') ? cp then
+      raise exception 'card #% is in %, not in % (the projects % logs on)', card, cp, concat_ws(', ', w->>'project', nullif(array_to_string(array(select jsonb_array_elements_text(coalesce(w->'card_projects', '[]'))), ', '), '')), repo;
+    end if;
+  end if;
+  update cb.settings s set value = s.value || jsonb_build_object('links', case when card is null then coalesce(s.value->'links', '{}') - pr::text
+                                                                         else coalesce(s.value->'links', '{}') || jsonb_build_object(pr::text, card) end)
+   where s.key = k returning s.value into v;
   return v;
 end $$;
 
@@ -6779,12 +6918,14 @@ end $$;
 
 -- The watches (the repo plus its stored state: to, project, card_projects, since, last_ok, last_error, prs) and the muted
 -- logins. project: only the watches whose cards go in it or that log on its cards (cards_in); null: all. Anyone reads.
+-- paused (#6855): why the poller skips it (its cards project is disabled or archived, #4559), null while it polls.
 create function cb.github_watches(project text default null) returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
 declare p text := case when nullif(trim(project), '') is not null then cb.read_project(project) end;
 begin
   return jsonb_build_object(
-    'watches', coalesce((select jsonb_agg(jsonb_build_object('repo', substr(s.key, 8)) || s.value order by s.key)
+    'watches', coalesce((select jsonb_agg(jsonb_build_object('repo', substr(s.key, 8)) || s.value
+                                          || jsonb_build_object('paused', cb._state_words(s.value->>'project')) order by s.key)
                            from cb.settings s
                           where s.key like 'github:%' and s.key not like 'github:outbox:%'
                             and (p is null or s.value->>'project' = p or coalesce(s.value->'card_projects', '[]') ? p)), '[]'),
@@ -8820,6 +8961,14 @@ create function cb.next_empty_words(project text, actor text) returns jsonb lang
   select jsonb_build_object('wait', cb._wait_words(cb.resolve(next_empty_words.project)),
                             'review', cb._no_stage_next_words(cb.resolve(next_empty_words.project), next_empty_words.actor),
                             'skipped', cb._for_skipped(cb.resolve(next_empty_words.project), next_empty_words.actor))
+      -- #6650: the Next cards a could take but for the WIP limit (5 at most), with the count and the limit; absent when none
+      || coalesce((select jsonb_build_object('wip', cb._wip(cb.resolve(next_empty_words.project)) || jsonb_build_object('held', jsonb_agg(h.id order by h.id)))
+                     from (select t.id from cb.tasks t
+                            where t.status = 'next' and t.project = cb.resolve(next_empty_words.project)
+                              and (t.assignee is null or t.assignee = next_empty_words.actor) and cb._wip_held(t)
+                              and cb._for_fits(t, next_empty_words.actor) and not cb._gated(t) and cb._claimable_role(t, next_empty_words.actor)
+                            order by t.id limit 5) h
+                   having count(*) > 0), '{}')
 $$;
 
 -- pictures: [{caption, data: base64}], added in the order given (cb.question_image_add checks each)
