@@ -432,8 +432,12 @@ export const GROK_SYSTEM_DIR = '/etc/grok';
 const GROK_MARK = '# Agents Board guard for Grok seats (#6639): written by kit/guard/install.mjs --agents cursor, run as root.';
 export const grokSystemPaths = (etc = GROK_SYSTEM_DIR) => {
   const dir = join(etc, 'cb-guard');
-  return { etc, dir, node: join(dir, process.platform === 'win32' ? 'node.exe' : 'node'), shim: join(dir, AGENT_SHIMS.cursor), config: join(etc, 'managed_config.toml') };
+  return { etc, dir, node: join(dir, process.platform === 'win32' ? 'node.exe' : 'node'), shim: join(dir, AGENT_SHIMS.cursor), config: join(etc, 'managed_config.toml'), requirements: join(etc, 'requirements.toml') };
 };
+/** #6899: the whole requirements.toml. Grok's features.writeback syncs a session's history to the vendor, and a seat's session
+ *  carries board messages: off. Grok accepts the key only in this file (the lead's read of 26-config-reference.md), not in
+ *  managed_config.toml; like it, the file is root-owned and --check compares every byte. */
+export const grokRequirementsToml = () => `${GROK_MARK}\n# Do not edit: --check compares every byte. Session history stays on this machine.\n[features]\nwriteback = false\n`;
 /** The whole managed_config.toml: one catch-all PreToolUse group, node with the shim as its one argument (no shell). */
 export function grokSystemToml(etc = GROK_SYSTEM_DIR) {
   const p = grokSystemPaths(etc), q = (s) => JSON.stringify(fwd(s));
@@ -458,6 +462,10 @@ export function installGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, node = proces
   if (have !== null && !have.startsWith(GROK_MARK)) {
     return { ok: false, changed, problems: [`${p.config} holds settings not written by this installer: left as it is. Add the hook block from grokSystemToml by hand, or move the file away and run again`] };
   }
+  const haveReq = readText(p.requirements);
+  if (haveReq !== null && !haveReq.startsWith(GROK_MARK)) {
+    return { ok: false, changed, problems: [`${p.requirements} holds settings not written by this installer: left as it is. Add the [features] writeback = false block from grokRequirementsToml by hand, or move the file away and run again`] };
+  }
   mkdirSync(etc, { recursive: true, mode: 0o755 });
   const g = installGuard(srcDir, p.dir, { agents: ['cursor'] });
   if (!g.ok) return { ok: false, changed, problems: g.failures.map((f) => `probe failed: ${f}`) };
@@ -466,6 +474,8 @@ export function installGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, node = proces
   for (const d of [etc, p.dir]) chmodSync(d, 0o755);
   writeIfChanged(p.config, grokSystemToml(etc), changed);
   chmodSync(p.config, 0o644);
+  writeIfChanged(p.requirements, grokRequirementsToml(), changed);
+  chmodSync(p.requirements, 0o644);
   return { ok: true, changed, problems };
 }
 
@@ -478,7 +488,7 @@ export function checkGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, platform = proc
   const fix = grokSudoCommand(node, join(resolve(srcDir), 'install.mjs'));
   if (platform === 'win32') return { ok: false, probes: 0, problems: ['Windows has no root-owned Grok hook layer (/etc/grok): Grok seats run on Linux and macOS'] };
   const p = grokSystemPaths(etc), problems = [];
-  for (const f of [p.config, p.node, p.shim, join(p.dir, 'core.mjs')]) if (!existsSync(f)) problems.push(`${f} is missing: run ${fix}`);
+  for (const f of [p.config, p.requirements, p.node, p.shim, join(p.dir, 'core.mjs')]) if (!existsSync(f)) problems.push(`${f} is missing: run ${fix}`);
   if (problems.length) return { ok: false, probes: 0, problems };
   let real = etc;
   try { real = realpathSync(etc); } catch {}
@@ -489,12 +499,13 @@ export function checkGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, platform = proc
     else if (o.uid !== 0) problems.push(`${what} ${f} is not owned by root, so the seat's user may change it: run ${fix}`);
     else if (o.mode & 0o022) problems.push(`${what} ${f} is writable by group or others: run ${fix}`);
   };
-  for (const f of [p.config, p.node, p.shim, join(p.dir, 'core.mjs')]) safe(f, 'file');
+  for (const f of [p.config, p.requirements, p.node, p.shim, join(p.dir, 'core.mjs')]) safe(f, 'file');
   safe(p.dir, 'folder');
   for (let d = real; ; d = dirname(d)) { safe(d, 'folder'); if (dirname(d) === d) break; }
   const drift = installGuard(srcDir, p.dir, { checkOnly: true, agents: ['cursor'] }).drift;
   for (const f of drift) problems.push(`${join(p.dir, f)} differs from this checkout: run ${fix}`);
   if (readText(p.config) !== grokSystemToml(etc)) problems.push(`${p.config} is not what this checkout writes (allow_managed_hooks_only, one catch-all hook, failClosed, timeout 30): run ${fix}`);
+  if (readText(p.requirements) !== grokRequirementsToml()) problems.push(`${p.requirements} is not what this checkout writes (features.writeback = false): run ${fix}`);
   let n = 0;
   if (probes && !problems.length) {
     const failures = agentProbeFailures('cursor', { argv: [p.node, p.shim] });
