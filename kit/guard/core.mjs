@@ -2082,12 +2082,18 @@ function renamedProgram(w, i, vars = new Set()) {
   if (maker && cmdName(w[i]) !== 'mklink' && !ops.some((k) => RENAME_LINK_TYPE.test(w[k]))) return null; // New-Item makes files and folders too
   const names = new Set(), rest = [];
   const copier = /^(?:cp|rsync|ditto|copy|copy-item|cpi)$/.test(cmdName(w[i]));
-  if (copier && w.slice(i + 1).some((x) => (/^(?:cp|rsync|ditto)$/.test(cmdName(w[i])) ? RECURSIVE : RECURSIVE_PS).test(x))) return null; // a folder's copy: it keeps its name
+  // a folder's copy keeps its name, but -r, -R and -a copy a plain file too (PR 586 review, R2): only an operand that is a relative
+  // path, with no lookup, glob or program variable, is taken for a folder; an absolute or ~ path is the program itself
+  const recursive = copier && w.slice(i + 1).some((x) => (/^(?:cp|rsync|ditto)$/.test(cmdName(w[i])) ? RECURSIVE : RECURSIVE_PS).test(x));
+  // an unquoted substitution is split into words ($ command -v ...): what follows its $ is a lookup's, never a folder
+  const afterSub = (k) => w.slice(i + 1, k).some((_, j) => (w.raw?.[i + 1 + j] ?? w[i + 1 + j]) === '$');
+  const relative = (x, k) => !afterSub(k) && !/^[/~\\]|^[A-Za-z]:|[\x60*?[]|\$\(/.test(x) && ![...vars].some((v) => new RegExp(`\\$\\{?${v}\\b`).test(x));
   // cp x src/*: the last operand of a POSIX copy, move or link is the new name, never the program copied
   const dest = !folder && ops.length > 1 && /^(?:ln|cp|mv|install|rsync|ditto)$/.test(cmdName(w[i])) ? ops.at(-1) : -1;
   for (const k of maker ? ops.filter((o) => !RENAME_LINK_TYPE.test(w[o])) : ops) {
     for (const alt of expandBraces(w[k])) {
       const x = alt, base = cmdName(alt === w[k] ? w.raw?.[k] ?? x : x), bare = cmdName(x); // g\h is gh to bash, C:\t\gh.exe a path
+      if (recursive && k !== dest && relative(x, k)) continue; // cp -r infra/az backup: the folder keeps its name
       if (k === dest) { if (!names.has(base)) rest.push(base); } // cp /usr/bin/git /tmp/git keeps the name
       // the splitter writes $(git ls-files) as $ git ls-files: the word after an unquoted $ is run there, not copied
       else if ((w.raw?.[k - 1] ?? w[k - 1]) === '$') continue;

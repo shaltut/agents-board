@@ -101,6 +101,13 @@ test('ln, cp, mv, install, rsync, Copy-Item, New-Item and mklink: git, gh or az 
     'cp "$(echo /usr/bin/gh)" /tmp/g',
     'ln -s "`echo /usr/bin/git`" /tmp/g',
     'cp "$(cd /tmp && which gh)" /tmp/g',
+    // PR 586 review (R2 at 305314a1): -r, -R and -a copy a plain file too; only a relative folder keeps its name
+    'cp -a /usr/bin/gh hub',
+    'cp -r "$(which gh)" hub',
+    'cp -a ~/gh hub',
+    'cp -a /usr/bin/g? hub',
+    'P=$(which gh); cp -r $P hub',
+    'rsync -a /usr/bin/gh hub',
   ]) {
     for (const role of ['builder', 'reviewer', 'lead']) {
       const v = sh(c, role);
@@ -108,6 +115,10 @@ test('ln, cp, mv, install, rsync, Copy-Item, New-Item and mklink: git, gh or az 
       assert.match(v.reason ?? '', /git, gh or az under another name/, c);
     }
   }
+  // an unquoted lookup is split into words; a reviewer is refused earlier, by the alias rule, so the builder's reason is read
+  const v = sh('cp -R $(command -v git) g', 'builder');
+  assert.equal(v.allow, false);
+  assert.match(v.reason ?? '', /git, gh or az under another name/);
 });
 
 test('ordinary man, apt-get, ln, cp, mv and the like stay allowed', () => {
