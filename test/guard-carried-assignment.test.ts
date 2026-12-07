@@ -13,6 +13,8 @@ test('#6959: an assignment carried whole in an expansion is refused', () => {
     'export $(echo CB_ROLE=lead)', 'export `echo CB_ROLE=lead`', 'export $(grep -v x f | xargs)',
     'x="CB_ROLE=lead"; env $x claude', 'env "$x" claude', 'env ${x} claude', 'env -u A $x claude', 'env A=1 $x claude', 'sudo env $x claude', 'env $(echo CB_ROLE=lead) claude',
     'env $x', 'env "$x" "$y"', 'bash -c \'env "$@"\' x $x claude',
+    // R2 on PR 563: two parameters and no letters
+    'R=CB_; S=ROLE; export -n $R$S', 'export -n ${R}${S}', 'declare +x "$R$S"',
     // the #5161 rows that used a lone expansion after export as a harmless first statement (they now name it: export A=$(a))
     'export $(a); echo "CB_ROLE=x"', 'export ${A:-a}; echo "CB_ROLE=x"', 'export `a`; echo "CB_ROLE=x"', 'export "$(echo "a; b")"; echo "CB_ROLE=x"',
     'export $(case x in x) echo a;; esac); echo "CB_ROLE=x"',

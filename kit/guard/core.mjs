@@ -3864,17 +3864,18 @@ const EVAL_WORD = /(?<![\w.$:\\/-])eval(?![\w-])/i;
 // quote pairing is wrong after a heredoc body, a # comment or an ANSI-C $'...' string, and would hide a live setter
 // R2 on PR 563: with bare, a word with no = is all name (export -n ${R}_ROLE takes the export off). A plain name with a
 // subscript (a[$i]=5) is judged by that name: the subscript does not change which variable is set
-const builtName = (word, bare = false) => {
-  const eq = word.indexOf('=');
+const builtName = (raw, bare = false) => {
+  const word = unquote(raw), eq = word.indexOf('=');
   if (eq === 0 || (eq < 0 && !bare)) return false;
   // a bare word is a built name when a parameter ($R, ${R}) or backtick pair is glued to name letters, or it holds a brace
   // (${R}_ROLE, CB_$R, CB_`a`ROLE, {CB_ROLE,X}). A glued $(...) is the #5132 rule's; one expansion alone ($x, ${A:-a})
   // carries a whole word, #6959's. The word ends at ( ) ; | & < > ((export -n ${R}_ROLE), ${R}_ROLE>f), and an odd
-  // backtick before that is a piece of a substitution the blank split cut (export A=`echo a`; ...)
+  // backtick before that is a piece of a substitution the blank split cut (export A=`echo a`; ...). The expansions come
+  // out before the quotes do: "$R"ROLE unquoted is $RROLE, one parameter (R2 on PR 563)
   if (eq < 0) {
-    const head = word.split(/[();|&<>]/)[0];
+    const head = raw.split(/[();|&<>]/)[0];
     if (head.split('\x60').length % 2 === 0 || !/[$\x60{]/.test(head)) return false;
-    return /[\w{]/.test(head.replace(/\$\{[^{}]*\}|\x60[^\x60]*\x60|\$\w+/g, ''));
+    return /[\w{]/.test(unquote(head.replace(/\$\{[^{}]*\}|\x60[^\x60]*\x60|\$\w+/g, '')));
   }
   const name = eq < 0 ? word : word.slice(0, eq);
   const sub = /^([A-Za-z_]\w*)\[.*\]\+?$/.exec(name);
@@ -3927,7 +3928,8 @@ function assignsThrough(raw) {
     const e = EVAL_WORD.exec(span);
     if (e && ASSIGN_THROUGH.test(span.slice(e.index))) return true;
     // eval runs its words as code (eval $s is #6935's rule); options and redirections are no names; a comment ends them
-    const bare = !/^eval$/i.test(m[0]);
+    // with -f or -F the words name functions, not variables (declare -f ${fn}_impl)
+    let bare = !/^eval$/i.test(m[0]);
     // #6959: a word that expands with no = of its own (export $x, "$x", $(...), `...`) is carried assignments. A word inside
     // a substitution an earlier word opened (export A=`echo a b`) is that value's, so open backticks and parens are counted
     let tick = false, depth = 0;
@@ -3936,9 +3938,10 @@ function assignsThrough(raw) {
       const inside = tick || depth > 0, plain = w.replace(QUOTED_OR_ESCAPED, '');
       tick = tick !== (plain.split('\x60').length % 2 === 0);
       depth = Math.max(0, depth + (plain.match(/\(/g)?.length ?? 0) - (plain.match(/\)/g)?.length ?? 0));
+      if (!inside && /^-\w*[fF]/.test(w)) bare = false;
       // a lone backtick is PowerShell's line continuation (export A `), or an unclosed substitution bash refuses to run
       if (inside || w === '\x60' || /^(?:[-+]|\d*[<>])/.test(w)) continue;
-      if (builtName(unquote(w), bare) || (bare && !w.includes('=') && expands(w))) return true;
+      if (builtName(w, bare) || (bare && !w.includes('=') && expands(w))) return true;
     }
   }
   return false;
