@@ -56,6 +56,21 @@ test('the third hand-back queues it, the fourth answers cap and leaves it runnin
   assert.deepEqual([j.state, j.runner, j.requeues], ['running', 'pc', 3]);
 });
 
+// #6673 review (rv455): a hand-back for too little free memory is the machine's state, not the job's fault: it neither counts toward the
+// cap nor answers cap, so a DB job never ends as an error only because memory was low
+test('memory hand-backs (counted false) never count: after 4 the job is still queued with no requeues, and a port hand-back still counts', async () => {
+  const { sql, runner, add, claim, requeue } = await setup();
+  const id = await add();
+  const memory = () => runner`select cb.job_requeue(${id}, 'pc', 'DB lane 1 did not start its test stack: free memory 9.6 GB is under the 16 GB this runner keeps free', counted => false) as r`.then((r: any) => r[0].r);
+  for (let n = 1; n <= 4; n++) { await claim(); assert.equal(await memory(), 'queued', `memory hand-back ${n}`); }
+  let [j] = await sql`select state, runner, requeues from cb.jobs where id = ${id}`;
+  assert.deepEqual([j.state, j.runner, j.requeues], ['queued', null, 0]);
+  await claim();
+  assert.equal(await requeue(id), 'queued');
+  [j] = await sql`select requeues from cb.jobs where id = ${id}`;
+  assert.equal(j.requeues, 1, 'the 3-argument call (a port hand-back) still counts');
+});
+
 test('the reason that looks like private text is refused and leaves the job running; a cancelled queued job is never handed back to life', async () => {
   const { sql, runner, add, claim, requeue } = await setup();
   const id = await add();

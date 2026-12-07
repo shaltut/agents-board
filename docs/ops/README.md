@@ -146,7 +146,7 @@ process of the same user on that machine can read the key file, a seat there inc
     seen to work are not even looked up from it. Such keys are looked up four at a time in all, so strangers never hold
     the database pool. A key that has worked since the server started is unaffected. Behind a shared address (a
     Cloudflare edge with `CB_BEHIND_CLOUDFLARE=0`), a flood can keep a worker's first sign-in after a restart waiting.
-  - *One key, a leaked one included:* 1200 requests a minute (`CB_API_RATE`), 8 calls in flight, 64 open event streams,
+  - *One key, a leaked one included:* 3600 requests a minute (`CB_API_RATE`), 8 calls in flight, 64 open event streams,
     and 2 bodies over 1 MB at once. All keys together: 64 calls, 512 streams, 4 large bodies.
   - *A request:* 1 MB at most (16 MB for a question with pictures, which is about 11 MB of picture files; over the
     database a question takes 6 of 5 MB), and its body must arrive within 60 s.

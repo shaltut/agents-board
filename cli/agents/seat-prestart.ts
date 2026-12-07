@@ -22,9 +22,10 @@ import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'no
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { codexHooksFeature, duplicateJsonKey, hookPath, readCodexToml, words } from '../../kit/guard/install.mjs';
+import { checkGrokSystem, codexHooksFeature, duplicateJsonKey, hookPath, readCodexToml, words } from '../../kit/guard/install.mjs';
 import { HANDLED_TOOLS } from '../../kit/guard/shim-codex.mjs';
 import { ASK_TOOLS, EDIT_TOOLS, READ_TOOLS, SHELL_TOOLS } from '../../kit/guard/shim-agy.mjs';
+import { CURSOR_BIN, CURSOR_VERSION, grokPreseed } from './cursor.ts';
 import { findOnPath, runCli, type SpawnSyncFn } from '../agent-flags.ts';
 import { isClaudeOnly } from './env.ts';
 import { readOpencodeEndpoint, writeOpencodeEndpoint } from './opencode.ts';
@@ -361,6 +362,54 @@ export function piRefusal(
   return null;
 }
 
+type CursorVersionProbe = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => { ok: true; version: string } | { ok: false; error: string };
+function defaultCursorVersion(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): { ok: true; version: string } | { ok: false; error: string } {
+  const file = findOnPath(CURSOR_BIN, env, platform);
+  if (!file) return { ok: false, error: 'not found on PATH' };
+  const [r] = runCli(file, ['--version'], 10_000, { ...env, GROK_DISABLE_AUTOUPDATER: '1' }, spawnSync as unknown as SpawnSyncFn);
+  if (r!.error) return { ok: false, error: r!.error };
+  if (r!.status !== 0) return { ok: false, error: `exit ${r!.status}` };
+  const version = `${r!.out}\n${r!.err}`.split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? '';
+  return version ? { ok: true, version } : { ok: false, error: 'printed no version' };
+}
+
+/** #6639, Ahmed's Q4041: a Cursor (Grok build) seat starts only on the root-owned guard: /etc/grok/managed_config.toml
+ *  running the root-owned copy of this board's shim-cursor.mjs (and of node) in /etc/grok/cb-guard, every file and folder
+ *  above it owned by root and not writable by group or others, failClosed, and the probes passing through it
+ *  (checkGrokSystem, the same check as install.mjs --check --agents cursor). Grok enforces that layer: no /hooks toggle,
+ *  disabled-hooks entry or allow_managed_hooks_only skips it, and it runs before folder trust. A user hook in ~/.grok/hooks
+ *  (--user) is never enough: the seat's user could switch it off. Then: Grok trusts the seat folder (else its trust dialog
+ *  stops the seat, and the repo's AGENTS.md is not read); the repo holds no .grok folder (a project hook may rewrite a call
+ *  after the guard judged it); and the pinned grok version is installed. Fails closed by name. Linux and macOS only. */
+export function cursorRefusal(env: NodeJS.ProcessEnv, cwd: string, home: string, platform: NodeJS.Platform,
+  o: { probeVersion?: CursorVersionProbe; etc?: string; owner?: (f: string) => { uid: number; mode: number } } = {}): string | null {
+  const grokHome = env.GROK_HOME || join(home, '.grok');
+  const sys = checkGrokSystem(KIT_GUARD, { platform, ...(o.etc ? { etc: o.etc } : {}), ...(o.owner ? { owner: o.owner } : {}) });
+  if (!sys.ok) return `the root-owned Grok seat guard is not in place (a user hook in ~/.grok/hooks is never enough for a seat): ${sys.problems.slice(0, 3).join('; ')}`;
+  const trusted = read(join(grokHome, 'trusted_folders.toml'));
+  if (trusted === null || grokPreseed(platform).state(trusted, cwd) !== 'trusted') {
+    return 'Grok has not trusted this folder (its exact path, trusted = true, in trusted_folders.toml): its folder-trust dialog would stop the seat, and the repo\'s AGENTS.md would not be read. Run cb squad trust for the squad, or trust it in Grok by hand';
+  }
+  // Grok's project folders: the repository root and each folder down to the launch folder (outside a repository, the
+  // launch folder alone); the home folder's .grok is the user's own, never a project's
+  const dirs: string[] = [];
+  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
+    dirs.push(dir);
+    if (probePath(join(dir, '.git'), (x) => lstatSync(x)).state === 'present') break;
+    if (dirname(dir) === dir) { dirs.splice(1); break; }
+  }
+  for (const dir of dirs) {
+    if (samePath(dir, home, platform) || samePath(join(dir, '.grok'), grokHome, platform)) continue;
+    const p = probePath(join(dir, '.grok'), (x) => lstatSync(x));
+    if (p.state === 'error') return `cannot check ${join(dir, '.grok')} (${p.code}): fix its permissions or start the seat elsewhere`;
+    if (p.state === 'present') return `${join(dir, '.grok')} is a project Grok folder: its hooks, config and plugins load in a trusted folder and a hook there may rewrite a call after the guard judged it. Remove it or start the seat in a clean worktree`;
+  }
+  const v = (o.probeVersion ?? defaultCursorVersion)(env, platform);
+  if (!v.ok) return `${CURSOR_BIN} could not be checked (${v.error}): install the Cursor CLI's Grok build ${CURSOR_VERSION}`;
+  if (!v.version.startsWith(`grok ${CURSOR_VERSION} `)) return `${CURSOR_BIN} reports ${JSON.stringify(v.version.slice(0, 80))}, expected grok ${CURSOR_VERSION}: its hook contract is checked per version, so pin ${CURSOR_VERSION} (and GROK_DISABLE_AUTOUPDATER=1) before starting a seat`;
+  return null;
+}
+
 /** The same folder (case-insensitive on Windows, where agy stores native paths). Exact, never a parent: whether agy's trust
  *  of a folder covers the folders under it is not verified, and assuming it would fail open. */
 export function samePath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
@@ -400,6 +449,7 @@ export function seatRefusal(agent: string, machine: string, pane: string, env: N
     return opencode2PluginRefusal(env, cwd, home, machine, pane, platform);
   }
   if (agent === 'pi') return piRefusal(env, cwd, home, platform);
+  if (agent === 'cursor') return cursorRefusal(env, cwd, home, platform);
   return `no prestart rule for agent "${agent}"`;
 }
 

@@ -610,9 +610,10 @@ test('an unreachable origin is an error, not a hang', async () => {
 test('the log server answers peers only', async () => {
   const id = await add('ok');
   assert.equal((await ended(id)).state, 'passed');
-  const r = await fetch(`http://127.0.0.1:${PORT}/jobs/${id}/log?tail=1`);
+  const r = await fetch(`http://127.0.0.1:${PORT}/jobs/${id}/log?tail=2`);
   assert.equal(r.status, 200);
-  assert.equal((await r.text()).trim(), 'ok');
+  // the step's own last line, then the step times (#6913)
+  assert.deepEqual((await r.text()).trim().split(/\r?\n/).map((l) => l.replace(/[0-9.]+ s$/, 'N s')), ['ok', 'runner: step times: 1 (node) N s']);
   assert.equal((await fetch(`http://127.0.0.1:${PORT}/jobs/${id}/x`)).status, 404);
   assert.equal((await fetch(`http://127.0.0.1:${PORT}/jobs/999999/log`)).status, 404);
   // a malformed absolute-form target must not take the runner down
@@ -1134,6 +1135,29 @@ test('a slot reset keeps turbo\'s .turbo cache folders and still removes other u
   assert.ok(existsSync(join(slot, '.turbo', 'cache', 'abc.tar.zst')), 'the root turbo cache stays');
   assert.ok(existsSync(join(slot, 'pkg', 'a', '.turbo', 'turbo-build.log')), 'a package\'s .turbo stays');
   assert.ok(!existsSync(join(slot, 'stray.txt')) && !existsSync(join(slot, 'pkg', 'a', 'dist')), 'other untracked files and build output are cleaned');
+});
+
+// #6882: the kept .turbo/cache grew without bound. The slot reset drops cache entries not written in 14 days (turbo's entries are
+// <hash>.tar.zst and <hash>-meta.json at the root's .turbo/cache); newer ones and every package's .turbo stay.
+test('a slot reset prunes .turbo/cache entries older than 14 days and keeps newer ones', async () => {
+  git('checkout', '-q', '-b', 'turbo-prune', 'main');
+  mkdirSync(join(WORK, 'pkg', 'a'), { recursive: true });
+  const C = commit('turbo prune', { 'package.json': '{"name":"root"}\n', 'pkg/a/package.json': '{"name":"a"}\n' });
+  git('push', '-q', 'origin', 'turbo-prune');
+  git('checkout', '-q', 'main');
+  assert.equal((await direct('turbo-prune', ORIGIN, 900050, C))?.state, 'passed');
+  const slot = join(TMP, 'direct', 'turbo-prune-1');
+  const plant = (rel: string, daysOld: number) => {
+    mkdirSync(join(slot, rel, '..'), { recursive: true }); writeFileSync(join(slot, rel), '1');
+    const t = new Date(Date.now() - daysOld * 86_400_000); utimesSync(join(slot, rel), t, t);
+  };
+  plant('.turbo/cache/old.tar.zst', 15); plant('.turbo/cache/old-meta.json', 15);
+  plant('.turbo/cache/new.tar.zst', 13); plant('.turbo/cache/new-meta.json', 1);
+  plant('pkg/a/.turbo/turbo-build.log', 40);
+  assert.equal((await direct('turbo-prune', ORIGIN, 900051, C))?.state, 'passed');
+  assert.ok(!existsSync(join(slot, '.turbo', 'cache', 'old.tar.zst')) && !existsSync(join(slot, '.turbo', 'cache', 'old-meta.json')), 'entries older than 14 days are dropped');
+  assert.ok(existsSync(join(slot, '.turbo', 'cache', 'new.tar.zst')) && existsSync(join(slot, '.turbo', 'cache', 'new-meta.json')), 'newer entries stay');
+  assert.ok(existsSync(join(slot, 'pkg', 'a', '.turbo', 'turbo-build.log')), 'a package\'s .turbo is not the cache and stays');
 });
 
 // #6438, #6652: --fresh failed a PR job whose GitHub merge ref was stale. A localmerge runner builds every PR job on the main it just
