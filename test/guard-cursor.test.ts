@@ -31,6 +31,29 @@ const call = (toolName: string, toolInput: unknown, extra: Record<string, unknow
 const shell = (command: string) => call('run_terminal_command', { command });
 const reason = (o: any) => (o?.decision === 'deny' ? String(o.reason) : null);
 
+test('#7065: builder can submit the reported commit and pull request with quoted bodies', () => {
+  const command = [
+    "git add test/guard-review-body-6969.test.ts && git commit -q -m \"$(cat <<'EOF'",
+    "test(guard): a reviewer's gh issue create is refused by the gh allowlist (#7064)",
+    "",
+    "Main was red since PR 454 (#6638, Ahmed's Q4040): the 6969 data-reader row expected a reviewer to create an issue. Move it to its own row: refused for a reviewer, still allowed for a builder, so the quoted select body stays data.",
+    "",
+    "EOF",
+    ")\" && git push -q origin HEAD:fix/7064-review-body-row && N=$(git rev-parse HEAD) && echo $N && gh pr create --base main --head fix/7064-review-body-row --title \"Main is red: a reviewer's gh issue create is refused by the allowlist (#7064)\" --body \"$(cat <<'EOF'",
+    "## Summary",
+    "- Main has been red since PR 454 (#6638, Ahmed's Q4040). In `test/guard-review-body-6969.test.ts`, the data-reader row expected a reviewer's `gh issue create` with a quoted heredoc body to pass. Q4040 is the later ruling: a reviewer runs gh by an allowlist of reads plus its verdict.",
+    "- Test only, no guard change. The row moves to its own test: refused for a reviewer (\"not a gh read\"), still allowed for a builder, so #6969's point stands: a quoted `select` body is data, not bash's select loop. Every other data-reader row stays allowed.",
+    "",
+    "## Test plan",
+    "- [x] `node --test --test-concurrency=1 test/guard-review-body-6969.test.ts`: 5 passed",
+    "- [ ] the full guard set on the PR merged with main (cb run guard --pr)",
+    "",
+    "EOF",
+    ")\" 2>&1 | rg '^https'",
+  ].join('\n');
+  assert.deepEqual(run(shell(command), { ...SEAT, CB_PROTECTED_BRANCHES: 'main' }).out, {});
+});
+
 test('allow prints exactly {}; deny is {"decision":"deny","reason":...} and nothing else', () => {
   assert.equal(run(shell('ls -la')).stdout, '{}');
   assert.equal(run(shell('git push origin feat/x'), SEAT).stdout, '{}');
