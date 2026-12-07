@@ -14,8 +14,8 @@ import { runAgyShim } from '../kit/guard/shim-agy.mjs';
 import { installGuard, checkWiring, hookPath } from '../kit/guard/install.mjs';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
-test('#6985: empty quote pairs before a root target are ignored', () => {
-  for (const prefix of ["''", '""', "''".repeat(4)]) {
+test('#6985: leading quote and escape marks before a root target are ignored', () => {
+  for (const prefix of ["''", '""', "''".repeat(4), '\\', "''\\"]) {
     assert.equal(rootTargetAt('x ' + prefix + '/', 2), true);
     assert.equal(rootTargetAt('x ' + prefix + '/tmp/example', 2), false);
   }
