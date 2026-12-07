@@ -79,7 +79,7 @@ test('off until Ahmed sets it; only Ahmed sets it; the settings are checked', as
   await assert.rejects(sql`select cb.merge_green_set('demo', ${sql.json(SETTINGS)}, 'orch@test')`, /only Ahmed turns merge on green on or changes it/);
   for (const [bad, msg] of [
     [{ ...SETTINGS, recipe: '' }, /recipe/], [{ ...SETTINGS, repos: {} }, /repos/], [{ ...SETTINGS, repos: { 'not a repo': 'main' } }, /owner\/name/],
-    [{ ...SETTINGS, require: ['GO'] }, /require is a list of PASS and WORDS/], [{ ...SETTINGS, allow: ['all'] }, /allow is a list of P0, money and schema/],
+    [{ ...SETTINGS, require: ['GO'] }, /require is a list of PASS, WORDS and LEAD/], [{ ...SETTINGS, allow: ['all'] }, /allow is a list of P0, money and schema/],
     [{ ...SETTINGS, method: 'octopus' }, /method is merge, squash or rebase/], [{ ...SETTINGS, colour: 'red' }, /unknown setting colour/],
   ] as const) await assert.rejects(turnOn(sql, bad), msg);
   assert.deepEqual((await turnOn(sql)).repos, { 'acme/app': 'main' });
@@ -363,4 +363,40 @@ test('#6714: a GO whose author became a builder of the PR after recording it no 
   await sql`select cb.iam('m', 'r2', 'R2@m', 'demo', role => 'reviewer')`;
   await verdict(sql, 'GO', 'R2@m');
   assert.deepEqual(codes(await check(sql)), []);
+});
+
+// #6738 (LEAD and FAIL kinds, merged): merge on green counts them as verdict_list does
+test('#6738: a FAIL at the head stops it and cancels a PASS, whichever project\'s QA recorded it; withdrawn, it counts again', async () => {
+  const sql = await db();
+  await seed(sql);
+  await turnOn(sql, { ...SETTINGS, require: ['PASS'] });
+  await verdict(sql, 'GO', 'R1@m');
+  await verdict(sql, 'PASS', 'Q1@m');
+  await job(sql);
+  assert.equal((await check(sql)).ok, true);
+  const f = await verdict(sql, 'FAIL', 'Q1@m');
+  const c = await check(sql);
+  assert.equal(c.ok, false);
+  assert.deepEqual(codes(c), ['missing_PASS', 'qa_fail']);
+  assert.equal(c.why.find((w: any) => w.code === 'qa_fail').text, `FAIL at the head (verdict #${f.id})`);
+  await sql`select cb.verdict_withdraw(${f.id}, 'Q1@m')`;
+  assert.equal((await check(sql)).ok, true);
+});
+
+test('#6738: LEAD can be required; withdrawn and recorded again it counts; a NO-GO at the head cancels it', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  await turnOn(sql, { ...SETTINGS, require: ['LEAD'] });
+  await verdict(sql, 'GO', 'R1@m');
+  await job(sql);
+  assert.deepEqual(codes(await check(sql)), ['missing_LEAD']);
+  const lead = async (actor = 'orch@test') => sql`select cb.verdict_add('LEAD', 'acme/app', 12, ${A}, ${card}, ${actor}) as v`.then((r: any) => r[0].v);
+  await lead();
+  assert.equal((await check(sql)).ok, true);
+  await sql`select cb.verdict_withdraw(id, 'orch@test') from cb.verdicts where kind = 'LEAD'`;
+  await lead();
+  assert.equal((await check(sql)).ok, true);
+  // a NO-GO at the head cancels the LEAD as it does the GO
+  await sql`select cb.verdict_add('NO-GO', 'acme/app', 12, ${A}, null, 'R1@m')`;
+  assert.ok(codes(await check(sql)).includes('nogo'));
 });

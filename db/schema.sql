@@ -9944,8 +9944,8 @@ begin
     if coalesce(x, '') = '' then raise exception 'repos["%"] is the runner repo its jobs run in (main for a one-repo project)', k; end if;
   end loop;
   if s ? 'require' and (jsonb_typeof(s -> 'require') <> 'array'
-      or exists (select 1 from jsonb_array_elements(s -> 'require') e where jsonb_typeof(e) <> 'string' or e #>> '{}' not in ('PASS', 'WORDS'))) then
-    raise exception 'require is a list of PASS and WORDS (a GO is always needed)';
+      or exists (select 1 from jsonb_array_elements(s -> 'require') e where jsonb_typeof(e) <> 'string' or e #>> '{}' not in ('PASS', 'WORDS', 'LEAD'))) then
+    raise exception 'require is a list of PASS, WORDS and LEAD (a GO is always needed)';
   end if;
   if s ? 'allow' and (jsonb_typeof(s -> 'allow') <> 'array'
       or exists (select 1 from jsonb_array_elements(s -> 'allow') e where jsonb_typeof(e) <> 'string' or e #>> '{}' not in ('P0', 'money', 'schema'))) then
@@ -10033,7 +10033,9 @@ begin
                        where x ->> 'kind' = 'GO' and x ->> 'state' = 'current' and x ->> 'project' = p and (x ->> 'actor') = any(builders)), '{}');
     counted := coalesce((select jsonb_agg(distinct x ->> 'kind') from jsonb_array_elements(vl -> 'rows') x
                           where x ->> 'state' = 'current' and x ->> 'project' = p and x ->> 'kind' <> 'NO-GO'
-                            and not (x ->> 'kind' = 'GO' and (jsonb_array_length(vl -> 'nogo') > 0 or (x ->> 'actor') = any(builders)))), '[]');
+                            and x ->> 'kind' <> 'FAIL'
+                            and not (x ->> 'kind' in ('GO', 'LEAD') and (jsonb_array_length(vl -> 'nogo') > 0 or (x ->> 'actor') = any(builders)))
+                            and not (x ->> 'kind' = 'PASS' and jsonb_array_length(vl -> 'fail') > 0)), '[]');
     if not counted ? 'GO' then why := why || jsonb_build_object('code', 'go_missing', 'text', format('no GO counts at head %s', left(head, 10))); end if;
     if cardinality(gone) > 0 and not counted ? 'GO' then -- a builder's GO is said only when no other GO stands
       why := why || jsonb_build_object('code', 'go_builder', 'text', format('%s built it, so its GO does not count', array_to_string(gone, ', ')));
@@ -10043,6 +10045,10 @@ begin
     if coalesce(s ->> 'words_tag', '') <> '' and not (s -> 'require') ? 'WORDS' and not counted ? 'WORDS'
        and exists (select 1 from cb.tasks t where t.id = any(cards) and (s ->> 'words_tag') = any(t.labels)) then
       why := why || jsonb_build_object('code', 'missing_WORDS', 'text', format('its card is tagged %s: no WORDS at head %s', s ->> 'words_tag', left(head, 10)));
+    end if;
+    -- #6738: QA's FAIL at the head, from any project's QA, stops it as a NO-GO does (and cancels the PASS above)
+    if jsonb_array_length(vl -> 'fail') > 0 then
+      why := why || jsonb_build_object('code', 'qa_fail', 'text', format('FAIL at the head (verdict %s)', (select string_agg('#' || x, ', ') from jsonb_array_elements_text(vl -> 'fail') x)));
     end if;
     if jsonb_array_length(vl -> 'nogo') > 0 then
       why := why || jsonb_build_object('code', 'nogo', 'text', format('NO-GO at the head (verdict %s)', (select string_agg('#' || x, ', ') from jsonb_array_elements_text(vl -> 'nogo') x)));
