@@ -8745,6 +8745,9 @@ function readings(text, shell) {
   // #6919: PowerShell takes a smart quote for a plain one of its kind, to open and to close, so its line is also judged with
   // them spelled plain: every rule (the lead-only ones, the seat variables) then sees where its quotes really end
   if (shell === 'powershell' && PS_QUOTE.test(text)) read.push(...read.map((r) => r.replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"')));
+  // #6951: nor does PowerShell read a backslash as an escape: in "a\" ; cmd ; echo \"b" the string ends at the first \", and cmd runs.
+  // Where the line is PowerShell or no shell is named, it is also judged with each \" spelled _", so every rule sees where the quote ends
+  if (shell !== 'bash' && text.includes('\\"')) read.push(...read.map((r) => r.replaceAll('\\"', '_"')));
   if (shell === 'powershell' || !/\\\r?\n/.test(text)) return read;
   return [...new Set([...read, ...read.map((r) => r.replace(LINE_JOIN, '$1'))])];
 }

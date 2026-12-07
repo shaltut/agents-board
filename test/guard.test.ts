@@ -2774,8 +2774,9 @@ const card4734Fine = [
   "git grep -E 'tmux new|crontab' -- docs",
   "git -C ../x grep \"a|batch|b\"",
   "cd cli && LC_ALL=C grep -E \"a|batch|b\" relay.ts | head -5",
-  "cb bug \"guard: blocked\" -b \"the search was grep -E \\\"a|batch|b\\\" cli/relay.ts\" -l guard",
 ];
+// #6951: a \" in a message is bash's escape only: PowerShell ends the string there and runs | batch (and so may a line whose shell is not named)
+const card4734BashOnly = "cb bug \"guard: blocked\" -b \"the search was grep -E \\\"a|batch|b\\\" cli/relay.ts\" -l guard";
 const card4734Runs = [
   "at now",
   "at now+1min",
@@ -2853,6 +2854,8 @@ const card4734Runs = [
 ];
 test('#4734: the reported script and search commands pass; a real launch by that word, however spelled, stays blocked', () => {
   for (const c of card4734Fine) assert.deepEqual(evaluate({ tool: 'shell', command: c, role: 'builder' }), { allow: true }, c);
+  assert.deepEqual(evaluate({ tool: 'shell', command: card4734BashOnly, role: 'builder', shell: 'bash' }), { allow: true }, card4734BashOnly);
+  assert.equal(evaluate({ tool: 'shell', command: card4734BashOnly, role: 'builder', shell: 'powershell' }).kind, 'role', card4734BashOnly);
   for (const c of card4734Runs) assert.equal(evaluate({ tool: 'shell', command: c, role: 'builder' }).kind, 'role', c);
 });
 
