@@ -53,7 +53,8 @@ test('#7049: literal printer output is checked when consumed as program text', (
   assert.equal(refusal.allow, false);
   for (const command of [
     `sh -c "$(echo '${marker}')"`, `eval "$(printf '%s' '${marker}')"`,
-    ...['eval', 'sh -c', 'bash -c'].map(value => `alias print_run='${value}'; print_run '${marker}'`),
+    `sh -c ":; $(echo '${marker}')"`, 'sh -c "`echo \'' + marker + '\'`"',
+    ...['eval', 'sh -c', 'bash -c', 'eval ', 'bash -lc', 'zsh -c', 'command eval'].map(value => `alias print_run='${value}'; print_run '${marker}'`),
   ]) assert.deepEqual(checkText(command), refusal, command);
   for (const command of [`echo '${marker}'`, `printf '%s' '${marker}'`, `echo "$(echo '${marker}')"`,
     'sh -c "$(printf %s pwd)"', "alias show=eval; show 'pwd'"])
