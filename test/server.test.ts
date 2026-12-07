@@ -156,6 +156,42 @@ test('GET /api/huddles lists huddles; /api/huddles/:id has the thread; Today lea
   assert.equal(today.events.filter((e: any) => e.kind === 'huddle').length, 0);
 });
 
+test('#6851: GET /api/huddles/:id pages the thread: newest 20 first, then before a line id, oldest to newest', async () => {
+  const sql = await db();
+  await sql`select cb.task_add(project => 'iris', title => 'seed')`;
+  await sql`select cb.iam('pc', 'w2:p2', 'orch', 'iris')`;
+  await sql`select cb.huddle_open('Long talk', ${sql.json([])}, null, 'orch', 'iris')`; // line 1: open
+  for (let i = 1; i <= 24; i++) await sql`select cb.huddle_say('1', ${'m' + i}, 'orch')`; // 25 lines in all
+  const page = async (q: string) => (await app.request(`/api/huddles/1${q}`)).json();
+  const first = await page('');
+  assert.equal(first.topic, 'Long talk');
+  assert.deepEqual(first.lines.map((l: any) => l.summary), Array.from({ length: 20 }, (_, i) => 'm' + (i + 5)));
+  assert.equal(first.more, true);
+  const older = await page(`?before=${first.lines[0].id}`);
+  assert.deepEqual(older.lines.map((l: any) => l.summary), ['opened: Long talk', 'm1', 'm2', 'm3', 'm4']);
+  assert.equal(older.more, false);
+  const three = await page('?limit=3');
+  assert.deepEqual([three.lines.map((l: any) => l.summary), three.more], [['m22', 'm23', 'm24'], true]);
+  assert.equal((await page('?limit=500')).lines.length, 25, 'capped at 200, all 25 fit');
+  for (const bad of ['?before=x', '?limit=0', '?limit=-3', '?before=1.5']) {
+    const r = await app.request(`/api/huddles/1${bad}`);
+    assert.equal(r.status, 400, bad);
+    assert.match((await r.json()).error, /positive whole number/);
+  }
+});
+
+test('#6851: the huddle list is sorted by last activity, newest first, open or closed', async () => {
+  const sql = await db();
+  await sql`select cb.task_add(project => 'iris', title => 'seed')`;
+  await sql`select cb.iam('pc', 'w2:p2', 'orch', 'iris')`;
+  for (const t of ['A', 'B', 'C']) await sql`select cb.huddle_open(${t}, ${sql.json([])}, null, 'orch', 'iris')`;
+  await sql`select cb.huddle_say('1', 'late word on A', 'orch')`; // A is the most recent
+  await sql`select cb.huddle_close('3', 'done', 'orch')`; // then C closes: C is newest
+  await sql`update cb.events set at = now() - (interval '1 minute' * (1000 - id)) where kind = 'huddle'`; // lines in id order, a minute apart
+  const list = await (await app.request('/api/huddles?project=iris')).json();
+  assert.deepEqual(list.map((h: any) => h.topic), ['C', 'A', 'B']);
+});
+
 test('the dashboard huddle flow over rpc: Ahmed opens, talks, turns a line into a linked task, closes', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'iris', title => 'seed')`;

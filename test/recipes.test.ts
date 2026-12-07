@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parse, resolve } from 'node:path';
-import { loadConfig, checkParams, expand, freeLane, jobCwd, jobEnv, missingPaths, published, relPaths, withBoard } from '../cli/recipes.ts';
+import { loadConfig, checkParams, excludedLanes, expand, freeLane, jobCwd, jobEnv, missingPaths, published, relPaths, withBoard } from '../cli/recipes.ts';
 import { boardHello } from '../cli/runner-board.ts';
 
 const example = () => loadConfig(readFileSync('docs/ops/runner.example.json', 'utf8'));
@@ -63,6 +63,15 @@ test('loadConfig refuses a misspelled key, an empty install and an optional cwd 
   assert.throws(() => loadConfig(withRecipe({ cwd: '{x}', params: { x: { pattern: '.', min: 0 } } })), /cwd.*min 1/);
   assert.ok(loadConfig(withRecipe({ cwd: '{x}', params: { x: { pattern: '.' } } })));
   assert.ok(example());
+});
+
+// #6697: a recipe whose run may skip every test, or find none (a smoke that skips off its platform), says so in runner.json
+test('passIfNothingRan is a boolean, false unless given', () => {
+  const base = JSON.parse(cfgWith({ steps: [['a']] }));
+  const withRecipe = (r: object) => { const c = structuredClone(base); Object.assign(c.projects.p.recipes.r, r); return JSON.stringify(c); };
+  assert.equal(loadConfig(withRecipe({})).projects.p!.repos.main!.recipes.r!.passIfNothingRan, false);
+  assert.equal(loadConfig(withRecipe({ passIfNothingRan: true })).projects.p!.repos.main!.recipes.r!.passIfNothingRan, true);
+  assert.throws(() => loadConfig(withRecipe({ passIfNothingRan: 'yes' })), /projects\.p\.recipes\.r\.passIfNothingRan: must be true or false/);
 });
 
 test('checkParams refuses flag- and path-shaped values and the pattern', () => {
@@ -203,14 +212,14 @@ test('the example keeps every lane port, lanes 1-9, below 32768: out of the rang
     for (const p of ports) assert.ok(Number.isInteger(p) && p >= 1024 && p < 32768, `lane ${lane}: port ${p}`);
   }
 });
-test('dbLanes: 1 by default, 1-9, never above slots', () => {
+test('dbLanes: 1 by default, 1-64, never above slots', () => {
   assert.equal(loadConfig(cfgWith({ steps: [['a']] })).dbLanes, 1);
   assert.equal(example().dbLanes, 2);
   assert.equal(loadConfig(cfgWith({ steps: [['a']], db: true, env: dbEnv }, lanes(9, { slots: 10 }))).dbLanes, 9);
-  for (const dbLanes of [0, 10, 1.5, '2']) assert.throws(() => loadConfig(cfgWith({ steps: [['a']] }, { slots: 10, dbLanes, laneEnv })), /dbLanes/);
+  for (const dbLanes of [0, 65, 1.5, '2']) assert.throws(() => loadConfig(cfgWith({ steps: [['a']] }, { slots: 10, dbLanes, laneEnv })), /dbLanes/);
   assert.throws(() => loadConfig(cfgWith({ steps: [['a']] }, lanes(3, { slots: 2 }))), /dbLanes: is above slots/);
 });
-test('the board\'s slot setting (#4527): over runner.json, past the old cap of 10; lanes 1-9; a setting the file cannot take keeps the file\'s', () => {
+test('the board\'s slot setting (#4527): over runner.json, past the old cap of 10; lanes 1-64; a setting the file cannot take keeps the file\'s', () => {
   const text = cfgWith({ steps: [['a']], db: true, env: dbEnv }, lanes(2, { slots: 4 }));
   const file = loadConfig(text), said: string[] = [], say = (m: string) => said.push(m);
   assert.equal(withBoard(text, file, {}, say), file, 'no setting: runner.json as it is');
@@ -221,8 +230,8 @@ test('the board\'s slot setting (#4527): over runner.json, past the old cap of 1
   assert.equal(withBoard(text, file, { slots: 64 }, say).slots, 64);
   assert.equal(withBoard(text, file, { slots: 65 }, say), file, 'review M1: the board\'s columns cap at 64, and so does the runner');
   assert.match(said.pop()!, /the board's slots: must be an integer 1-64/);
-  assert.equal(withBoard(text, file, { slots: 4, dbLanes: 10 }, say), file);
-  assert.match(said.pop()!, /DB lanes: must be an integer 1-9.*running 4 slots and 2 DB lane\(s\) from runner\.json/);
+  assert.equal(withBoard(text, file, { slots: 64, dbLanes: 65 }, say), file);
+  assert.match(said.pop()!, /DB lanes: must be an integer 1-64.*running 4 slots and 2 DB lane\(s\) from runner\.json/);
   // more lanes on a file written for one shared stack: two DB jobs would share it, so the file's count is kept
   const shared = cfgWith({ steps: [['a']], db: true, env: { TEST_STACK_PROJECT: 'it', TEST_STACK_PG_PORT: '55432' } }, { slots: 4 });
   assert.equal(withBoard(shared, loadConfig(shared), { dbLanes: 2 }, say).dbLanes, 1);
@@ -240,16 +249,42 @@ test('dbLanes above 1 needs laneEnv, and each DB recipe holds {lane} in every la
   assert.ok(loadConfig(cfgWith({ steps: [['a']], db: true, env: dbEnv }, lanes(2))));
   assert.throws(() => loadConfig(cfgWith({ steps: [['a']], env: { PORT: '300{lane}' } })), /recipes\.r\.env: \{lane\} is for DB recipes only/);
 });
-test('dbLanes above 1: every DB recipe writes each laneEnv value the same way (lane n is one stack)', () => {
-  const two = (env2: object) => {
-    const raw = JSON.parse(cfgWith({ steps: [['a']], db: true, env: dbEnv }, lanes(2)));
+// #6883: a DB recipe may write its own lane values (a template lane beside the per-job compose lanes), as long as every value is
+// its own: a stack name or host port belongs to one lane number only (two recipes writing the same value for the SAME lane is the
+// old case and stays legal: only one job holds a lane), and one host port is never two keys' or two lanes'
+test('dbLanes above 1: a second DB recipe may write its own laneEnv values when none of them is another lane is (#6883)', () => {
+  const two = (env2: object, extra: object = lanes(2)) => {
+    const raw = JSON.parse(cfgWith({ steps: [['a']], db: true, env: dbEnv }, extra));
     raw.projects.p.recipes.r2 = { steps: [['b']], timeout: 10, db: true, env: env2 };
     return JSON.stringify(raw);
   };
-  assert.ok(loadConfig(two(dbEnv)));
-  assert.throws(() => loadConfig(two({ ...dbEnv, TEST_STACK_PG_PORT: '5545{lane}' })),
-    /projects\.p\.recipes\.r2\.env\.TEST_STACK_PG_PORT: is "5545\{lane\}" but projects\.p\.recipes\.r has "5544\{lane\}"/);
-  assert.ok(loadConfig(two({ ...dbEnv, DB_SSL_DISABLE: 'false' }))); // a value outside laneEnv may differ
+  assert.ok(loadConfig(two(dbEnv)), 'the same values, as before');
+  assert.ok(loadConfig(two({ ...dbEnv, DB_SSL_DISABLE: 'false' })), 'a value outside laneEnv may differ');
+  const own = { TEST_STACK_PROJECT: 'ihop-itest2-{lane}', TEST_STACK_PG_PORT: '{lane+30000}' };
+  const cfg = loadConfig(two(own));
+  assert.deepEqual([1, 2].map((l) => jobEnv({}, cfg, cfg.projects.p!.repos.main!.recipes.r2!, l).TEST_STACK_PG_PORT), ['30001', '30002']);
+  // lane 2 of r2 is lane 1 of r: two jobs at once would share a port
+  assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PG_PORT: '{lane+55439}' })),
+    /projects.p.recipes.r2.env.TEST_STACK_PG_PORT: lane 2 is 55441, as TEST_STACK_PG_PORT is in lane 1 of projects.p.recipes.r/);
+  // the same for a stack name
+  assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PROJECT: 'cb-runner-it-{lane+1}' })),
+    /projects.p.recipes.r2.env.TEST_STACK_PROJECT: lane 1 is "cb-runner-it-2", as lane 2 is in projects.p.recipes.r: two lanes would share a test stack/);
+  // the other recipe's own {lane} rule still holds
+  assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PROJECT: 'ihop-itest2' })), /recipes.r2.env.TEST_STACK_PROJECT: needs {lane}/);
+  // R1 on PR 497: another stack name on the same port of the same lane is two compose stacks up at once on one port (a template
+  // lane stays up while a job holds the lane); the same name and port is one stack and stays legal (checked at the top)
+  assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PG_PORT: '5544{lane}' })),
+    /projects.p.recipes.r2.env.TEST_STACK_PG_PORT: lane 1 is 55441, as it is in projects.p.recipes.r under another stack name: two stacks would share a port/);
+  // and a recipe's value that is no lane's own: its range is checked as the first recipe's is
+  assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PG_PORT: '{lane+65535}' })), /recipes.r2.env.TEST_STACK_PG_PORT: lane 1 makes it 65536, above 65535/);
+  assert.throws(() => loadConfig(two({ ...own, TEST_STACK_PG_PORT: '{lane+15440}' }), {}, 'win32'), /recipes.r2.env.TEST_STACK_PG_PORT: lane 1 makes it 15441, in 15435-16453/);
+});
+test('#6883: a lane any DB recipe cannot bind (a Windows excluded port range) is set aside, whichever recipe it is', () => {
+  const raw = JSON.parse(cfgWith({ steps: [['a']], db: true, env: dbEnv }, lanes(2)));
+  raw.projects.p.recipes.r2 = { steps: [['b']], timeout: 10, db: true, env: { TEST_STACK_PROJECT: 'ihop-itest2-{lane}', TEST_STACK_PG_PORT: '{lane+30000}' } };
+  const cfg = loadConfig(JSON.stringify(raw));
+  const netsh = 'Protocol tcp Port Exclusion Ranges\r\n\r\nStart Port    End Port\r\n----------    --------\r\n     30002       30002\r\n';
+  assert.deepEqual(excludedLanes(cfg, netsh), [{ lane: 2, port: 30002, range: '30002-30002' }]);
 });
 test("jobEnv fills every {lane} with the job's lane; no lane leaves the env as written", () => {
   const cfg = loadConfig(cfgWith({ steps: [['a']], db: true, env: { ...dbEnv, BOTH: '{lane}-{lane}' } }, lanes(2)));
@@ -293,7 +328,7 @@ test('boardHello: a board older than the runner keeps runner.json and the 3-argu
   let r = await boardHello(f.board, 'pc', 'http://h:1', text, file, say);
   assert.deepEqual([r.cfg.slots, r.cfg.dbLanes, r.ended, r.fromBoard], [12, 2, 3, true]);
   const sent = f.calls[1]!.args;
-  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused, sent.caps], [12, 2, null, ['pr', 'fresh']]);
+  assert.deepEqual([sent.slots, sent.db_lanes, sent.setting_refused, sent.caps], [12, 2, null, ['pr', 'localmerge', 'fresh', 'train']]);
   assert.equal(f.calls.length, 2, 'one hello on a board that takes it');
   // a setting runner.json cannot take (9 lanes on a file with one shared stack): runner.json's counts, and the reason
   // in the hello for the page
@@ -322,4 +357,49 @@ test('boardHello: a board older than the runner keeps runner.json and the 3-argu
   // anything else still stops the start
   f = fake(undefined, { read: '28P01' });
   await assert.rejects(boardHello(f.board, 'pc', 'http://h:1', text, file, say));
+});
+
+// #6424: lanes were capped at 9 because a lane was one digit glued onto a port ("2545{lane}": lane 10 is 254510). A port can
+// now be written {lane+N} (N plus the lane), lanes go to 64 (never above the slots), and the load refuses any lane whose value
+// is not its own: a port above 65535, two lanes or two values on one port, or (on Windows) a port in the range the test
+// clusters of other worktrees take (db/pg.ts, 15435-16453)
+const wide = { TEST_STACK_PROJECT: 'cb-runner-it-{lane}', TEST_STACK_PG_PORT: '{lane+25450}', TEST_STACK_REDIS_PORT: '{lane+26450}' };
+const wideLanes = (dbLanes: number, env: object = wide) => cfgWith({ steps: [['a']], db: true, env }, { slots: 10, dbLanes: Math.min(dbLanes, 10), laneEnv: Object.keys(env) });
+test('#6424: a glued lane port that lane 10 would make 6 digits is refused at load, with the form to write instead', () => {
+  const glued = { ...wide, TEST_STACK_PG_PORT: '2545{lane}' };
+  assert.throws(() => loadConfig(wideLanes(10, glued)), /TEST_STACK_PG_PORT: lane 10 makes it 254510, above 65535: write the port as \{lane\+25450\}/);
+  const text = wideLanes(9, glued), said: string[] = [];
+  assert.equal(loadConfig(text).dbLanes, 9, 'nine lanes of it still load');
+  assert.equal(withBoard(text, loadConfig(text), { slots: 16, dbLanes: 16 }, (m) => said.push(m)).dbLanes, 9, 'the board\'s 16 is refused; the file\'s 9 kept');
+  assert.match(said[0]!, /lane 10 makes it 254510/);
+});
+test('#6424: {lane+N} gives every lane, two digits included, its own port; 16 lanes on the board load', () => {
+  const text = wideLanes(2), cfg = withBoard(text, loadConfig(text), { slots: 16, dbLanes: 16 }, () => assert.fail('refused'));
+  assert.equal(cfg.dbLanes, 16);
+  const r = cfg.projects.p!.repos.main!.recipes.r!;
+  assert.deepEqual([1, 9, 10, 16].map((l) => { const e = jobEnv({}, cfg, r, l); return [e.TEST_STACK_PROJECT, e.TEST_STACK_PG_PORT, e.TEST_STACK_REDIS_PORT]; }),
+    [['cb-runner-it-1', '25451', '26451'], ['cb-runner-it-9', '25459', '26459'], ['cb-runner-it-10', '25460', '26460'], ['cb-runner-it-16', '25466', '26466']]);
+  assert.ok(loadConfig(wideLanes(10)), 'runner.json itself may name up to its slots');
+  assert.throws(() => loadConfig(wideLanes(2, { ...wide, TEST_STACK_PG_PORT: '{lane+65535}' })), /TEST_STACK_PG_PORT: lane 1 makes it 65536, above 65535/);
+  assert.throws(() => loadConfig(wideLanes(2, { ...wide, TEST_STACK_PG_PORT: '{lane+x}' })), /TEST_STACK_PG_PORT: needs \{lane\}/);
+});
+test('#6424: two lanes or two values on one port are refused, naming both', () => {
+  const close = { ...wide, TEST_STACK_REDIS_PORT: '{lane+25460}' };  // PG lane 11 is REDIS lane 1
+  const text = wideLanes(2, close);
+  assert.ok(loadConfig(text), 'ten lanes apart is enough for two');
+  const said: string[] = [];
+  withBoard(text, loadConfig(text), { slots: 16, dbLanes: 16 }, (m) => said.push(m));
+  assert.match(said[0]!, /TEST_STACK_REDIS_PORT: lane 1 is 25461, as TEST_STACK_PG_PORT is in lane 11/);
+});
+test('#6424: on Windows a lane port in the test clusters\' range (15435-16453) is refused; elsewhere it loads', () => {
+  const text = wideLanes(2, { ...wide, TEST_STACK_PG_PORT: '{lane+15440}' });
+  assert.throws(() => loadConfig(text, {}, 'win32'), /TEST_STACK_PG_PORT: lane 1 makes it 15441, in 15435-16453, the range the test clusters of other worktrees take/);
+  assert.ok(loadConfig(text, {}, 'linux'));
+});
+test('#6424: the lanes whose ports fall in a Windows excluded port range (netsh) are named, to be set aside', () => {
+  const cfg = withBoard(wideLanes(2), loadConfig(wideLanes(2)), { slots: 16, dbLanes: 16 }, () => {});
+  const netsh = 'Protocol tcp Port Exclusion Ranges\r\n\r\nStart Port    End Port\r\n----------    --------\r\n      5357        5357\r\n     25463       25464\r\n     26466       26466     *\r\n\r\n* - Administered port exclusions.\r\n';
+  assert.deepEqual(excludedLanes(cfg, netsh), [{ lane: 13, port: 25463, range: '25463-25464' }, { lane: 14, port: 25464, range: '25463-25464' }, { lane: 16, port: 26466, range: '26466-26466' }]);
+  assert.deepEqual(excludedLanes(cfg, 'not netsh'), []);
+  assert.deepEqual(excludedLanes(loadConfig(cfgWith({ steps: [['a']] })), netsh), [], 'no DB lanes: none');
 });

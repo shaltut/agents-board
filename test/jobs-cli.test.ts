@@ -292,7 +292,8 @@ test('cb jobs --ended lists ended jobs newest first, by --mine and --card, cappe
   const { sql, runner } = await setup();
   await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p3','B2@mac','demo','builder')`;
   const [{ id: card }] = await sql`select cb.task_add('demo', 'a card', actor => 'B1@mac') as id`;
-  const add = async (actor: string, task: number | null) => Number((await sql`select cb.job_add('demo', 'test', 'abc1234', '{"files":["a.test.ts"]}'::jsonb, ${task}::bigint, ${actor}) as r`)[0].r.id);
+  let n = 0; // #6802: each a check of its own (distinct files), or the board would return the queued one
+  const add = async (actor: string, task: number | null) => Number((await sql`select cb.job_add('demo', 'test', 'abc1234', ${sql.json({ files: [`a${++n}.test.ts`] })}, ${task}::bigint, ${actor}) as r`)[0].r.id);
   assert.equal(cb(['jobs', 'demo', '--ended']).out, 'no ended job (demo)');
   const first = await add('B1@mac', card); const second = await add('B2@mac', null); const waiting = await add('B1@mac', null);
   await runner`select cb.job_claim('pc', false)`;
