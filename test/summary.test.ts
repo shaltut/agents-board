@@ -197,12 +197,23 @@ test('one package with counts and another with no test file is not "nothing ran"
   assert.equal(summarize(plain).text, '5 passed, 0 failed, 0 skipped.');
   const noneFirst = 'No test files found, exiting with code 0\n Test Files  1 passed (1)\n      Tests  5 passed (5)';
   assert.equal(summary.nothingRan(summarize(noneFirst)), null);
-  // pnpm -r prefixes each line with the package and script: no count line is read, and neither is the no-files line
+  // The counted package takes precedence over a workspace package with no files.
   const prefixed = 'packages/a test:       Tests  5 passed (5)\npackages/b test: No test files found, exiting with code 0\npackages/b test: Done';
   assert.equal(summary.nothingRan(summarize(prefixed)), null);
   const node = 'ℹ tests 5\nℹ pass 5\nℹ fail 0\nNo test files found, exiting with code 0';
   assert.equal(summary.nothingRan(summarize(node)), null);
 });
+
+// Reporter lines captured from pnpm 10.32.1 -r run test and Turbo 2.5.8 run test --ui=stream.
+for (const [runner, lines] of Object.entries({
+  pnpm: ['packages/a test:       Tests  2 passed (2)', 'packages/b test:       Tests  3 skipped (3)', 'packages/c test: No test files found, exiting with code 0'],
+  turbo: ['@fixture/c:test: No test files found, exiting with code 0', '@fixture/b:test:       Tests  3 skipped (3)', '@fixture/a:test:       Tests  2 passed (2)'],
+})) {
+  test(`#6737: ${runner} counts packages and recognizes a standalone no-files result`, () => {
+    assert.equal(summarize(lines.join('\n')).text, '2 passed, 0 failed, 3 skipped.');
+    assert.equal(summarize(lines.find(l => l.includes('No test files'))!).none, true);
+  });
+}
 // #6730: the count blocks add up, within a tool and across tools, so mixed output never reads as "nothing ran"
 test('count blocks add up: two node:test blocks, two vitest runs, node:test then vitest, vitest then jest (#6730)', () => {
   const node2 = 'ℹ pass 2\nℹ fail 0\nℹ skipped 0\nok\nℹ pass 0\nℹ fail 0\nℹ skipped 3';
