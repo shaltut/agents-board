@@ -4183,7 +4183,7 @@ end $$;
 
 -- #6795: Q12 (or q12) is a question: it, its answer, the options the answer picked, who answered and when, and the memory the
 -- answer made. Only a seat of the question's project reads it (a question may hold anything) or the dashboard; a session
--- cannot read as ahmed (cb.not_ahmed). A plain number is a memory id as before. Read-only.
+-- cannot read as ahmed (cb.not_ahmed); a name with no session reads nothing (the coalesce: a null must not pass). A plain number is a memory id as before. Read-only.
 create function cb.mem_show(id text, actor text default null) returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
 declare m cb.memories; q cb.questions; a text := nullif(trim(actor), '');
@@ -4191,7 +4191,7 @@ begin
   if trim(coalesce(id, '')) ~* '^q[0-9]+$' then
     select * into q from cb.questions x where x.id = substr(trim(id), 2)::bigint;
     if q.id is null then raise exception 'question Q% not found', substr(trim(id), 2)::bigint; end if;
-    if not (cb._is_dashboard() or (a is not null and not cb.ahmed_like(a) and cb.session_project_of(a) = q.project)) then
+    if not (cb._is_dashboard() or (a is not null and not cb.ahmed_like(a) and coalesce(cb.session_project_of(a) = q.project, false))) then
       raise exception 'question Q% is not in your project: cb mem show Q<n> reads the questions of the project your session is bound to', q.id;
     end if;
     return jsonb_build_object('id', q.id, 'project', q.project, 'task_id', q.task_id, 'asked_by', q.asked_by, 'body', q.body,

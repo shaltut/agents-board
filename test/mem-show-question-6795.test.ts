@@ -50,7 +50,7 @@ test('#6795: an answered question shows its answer, the picked option, who answe
     assert.equal(r.memories[0].status, 'proposed');
   }
   // a plain number is still a memory id, not a question
-  await assert.rejects(s`select cb.mem_show(${String(q)}, 'B1@pc')`, /memory M\d+ not found/);
+  await assert.rejects(s`select cb.mem_show('99999999', 'B1@pc')`, /memory M99999999 not found/);
 });
 
 test('#6795: a seat of another project is refused; the dashboard reads any; an unknown question is named', async () => {
