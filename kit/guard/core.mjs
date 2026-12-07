@@ -569,6 +569,11 @@ const COMPOUND_WORD = /(?:\{|\}|if|then|elif|else|fi|for|while|until|do|done|sel
 const BLANKS = /[ \t]*/y;
 // a function or alias that can stand in for an allowed stage, or any compound command
 const STAND_IN = /[\w.-][ \t]*\([ \t]*\)|\bfunction\b|\balias\b/;
+// A replacement for a message program controls how its arguments are used.
+const MESSAGE_NAME = String.raw`(?:cb(?:\.ts)?|git|gh|herdr)`;
+const MESSAGE_FUNCTION = new RegExp(String.raw`(?:^|[\s;&|({])(?:function\s+${MESSAGE_NAME}(?=[\s({]|$)|${MESSAGE_NAME}[ \t]*\([ \t]*\))`, 'i');
+const MESSAGE_ALIAS = new RegExp(`^${MESSAGE_NAME}=`, 'i');
+const MESSAGE_SHADOW = 'a function or alias replaces a message command: use the original program to send message text';
 // A file a message command's output was redirected into, named again in the same command: it may be read by a shell, sourced, or
 // made a fifo a shell reads in the background (C > f; sh f; mkfifo p; sh p & C > p). Every other word of the command with the
 // same file name must be a plain reader of it: the statement is tail head wc cat grep cut with plain words, alone or piped on
@@ -8022,6 +8027,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (branch) return pushReason(branch);
   // #6635: an alias for git (every role: the branch rules hold the lead too), gh or az (every role but the lead)
   const aliased = scanCommands(unbrace(command), ALIAS_MAKERS, (w, i) => {
+    if (w.names[i] === 'alias' && w.slice(i + 1).some((arg) => MESSAGE_ALIAS.test(arg))) return MESSAGE_SHADOW;
     const target = aliasedProgram(w, w.names, i);
     if (!target || (target !== 'git' && target !== ALIAS_FILLED && target !== DRIVE_WRITE && can(role, 'merge'))) return null;
     if (target === DRIVE_WRITE) return `${w[i].slice(0, 30)} writes ${target}, which makes a name run git or gh past the role rules: run the program by its own name`;
@@ -8029,6 +8035,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     return `${w[i].slice(0, 20)} makes an alias for ${target}, which runs ${target} under another name past the role rules (they read ${target} by its name): run ${target} by its own name`;
   }, runnerArg, aliasMaker);
   if (aliased) return aliased;
+  if (MESSAGE_FUNCTION.test(command) && MESSAGE_FUNCTION.test(blankQuoted(stripMessages(command)))) return MESSAGE_SHADOW;
   if (can(role, 'merge')) return null;
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api

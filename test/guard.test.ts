@@ -24,6 +24,19 @@ const SHIM = join(GUARD, 'shim-claude.mjs');
 const WRAPPER = fileURLToPath(new URL('../kit/hooks/block-dangerous.mjs', import.meta.url));
 const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK'];
 
+test('#7002: shell definitions cannot replace a message program', () => {
+  const allowed = (command: string) => evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command }).allow;
+  for (const command of [
+    'cb() { :; }; cb log 1 "hello"',
+    'function gh { :; }\ngh pr comment 1 --body "hello"',
+    'git () { :; }',
+    'function herdr() { :; }',
+    'shopt -s expand_aliases\nalias cb=printf\ncb log 1 "hello"',
+  ]) assert.equal(allowed(command), false, command);
+  for (const command of ['helper() { :; }; cb log 1 "hello"', 'cb log 1 "example: cb() { :; }"'])
+    assert.equal(allowed(command), true, command);
+});
+
 // A squad pane running this file would pass its own CB_* down to every hook: strip them, then add the test's own.
 function cleanEnv(extra: Record<string, string> = {}) {
   const env: Record<string, string | undefined> = { ...process.env };
