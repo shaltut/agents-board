@@ -2399,13 +2399,19 @@ const BRIDGE_NAME = String.raw`cb-relay${NAME_REST}(?:\.bridge|(?<!${OTHER_RELAY
 // a glob that starts before either name is spelled out (cb*, cb-*, cb-r*): what stands before it must be able to start
 // cb-relay or cb-seat, so cbor* and cb-job-7* are other files (PR 203 second review)
 const SHORT_NAME = String.raw`cb(?:-(?:r(?:e(?:la?)?)?|s(?:ea?)?)?)?(?=[*?[])${NAME_REST}(?:\.json|\.bridge|(?<!${OTHER_RELAY_FILE})${ENDING_STAR})`;
-const SECRET_NAME_BODY = String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END;
+const SECRET_NAME_BODY = String.raw`(?:\.env(?!\.(?:example|sample|template|dist)(?![\w.-]))(?![\w.-]*\.${SOURCE_EXT}(?![\w.-]))(?:\.[\w.-]*)?|[\w.-]+\.(?:pem|key|p12|pfx|jks|keystore|tfvars)|id_(?:rsa|ed25519|ecdsa|dsa)|\.pgpass|\.netrc|\.git-credentials|\.npmrc|\.pypirc|\.htpasswd|\.credentials\.json|\.grok\.*[\\/]+(?:auth\.json|unified-install-secret)|\.aws[\\/]+credentials|\.kube[\\/]+config|\.docker[\\/]+config\.json|service-account[\w.-]*\.json|` + SEAT_NAME + '|' + BRIDGE_NAME + '|' + SHORT_NAME + ')' + SECRET_END;
 const SECRET_NAME = new RegExp(SECRET_LEAD + SECRET_NAME_BODY, 'i');
 const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'grep', 'egrep',
   'fgrep', 'rg', 'ag', 'ack', 'findstr', 'select-string', 'sls', 'awk', 'gawk', 'sed', 'cut', 'sort', 'uniq', 'paste', 'strings',
   'xxd', 'od', 'hexdump', 'base64', 'diff', 'cp', 'copy', 'copy-item', 'cpi', 'scp', 'rsync', 'curl', 'wget', 'nc', 'tar', 'zip',
   '7z', 'jq', 'yq', 'source', 'readallbytes', 'readalltext', 'readalllines', 'show', 'xargs', 'openssl', 'ssh-add', 'import-csv',
-  'ipcsv', 'tee', 'compress-archive'];
+  'ipcsv', 'tee', 'compress-archive',
+  // #6917: the compressed-file readers read a plain file as it is too (zgrep and kin fall back to it; zcat -f, zless, zdiff)
+  'zgrep', 'zegrep', 'zfgrep', 'bzgrep', 'bzegrep', 'bzfgrep', 'xzgrep', 'xzegrep', 'xzfgrep', 'lzgrep', 'lzegrep', 'lzfgrep',
+  'zstdgrep', 'zipgrep', 'zcat', 'gzcat', 'bzcat', 'xzcat', 'lzcat', 'zstdcat', 'zless', 'zmore', 'bzless', 'bzmore', 'xzless',
+  'xzmore', 'zstdless', 'zdiff', 'zcmp', 'bzdiff', 'bzcmp', 'xzdiff', 'xzcmp',
+  // and the tools they wrap: -d -c -f (or -c) puts a plain file on stdout
+  'gzip', 'gunzip', 'pigz', 'unpigz', 'xz', 'unxz', 'zstd', 'unzstd', 'bzip2', 'bunzip2', 'lz4', 'unlz4', 'lz4cat', 'lzma', 'unlzma'];
 // a reader word (not $type, not part of a path), a dot-source (. ./.env), or an input redirect (< .env, $(<.env))
 // #5120: .exe is part of the name, and a program path (/usr/bin/cat, C:\Git\usr\bin\cat.exe) may stand before it; the path
 // is taken only from the start of a word, in one pass, so a long word of slashes stays linear
@@ -2809,10 +2815,10 @@ const FENCE_PATH = new RegExp(FENCE_LEAD + String.raw`(?:\.claude-board\.*(?=[\\
 // whole, whatever follows: any use of the value, read by its opening alone ($X, ${X...}, $env:X, ${env:X}, %X...% and
 // !X...!), so no fallback, trim or rewrite form needs listing
 // #5076: the folder PI_CODING_AGENT_DIR names (Pi's settings, extensions and keys) is held the same way
-const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])(?:XDG_CONFIG_HOME|PI_CODING_AGENT_DIR)(?!\w)/i;
+const XDG_VALUE = /(?:\$\{?(?:env:)?|[%!])(?:XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|GROK_HOME)(?!\w)/i;
 const OPENCODE_FOLDER_AT = String.raw`(?:\$\{?(?:env:)?(?:APPDATA|PROGRAMDATA)\}?|%(?:APPDATA|PROGRAMDATA)%|AppData[\\/]+Roaming|ProgramData|Application Support|[\\/]etc)[\\/]+opencode\.*`;
 const OPENCODE_UI = String.raw`tui\.jsonc?\.*|(?:\.?opencode\.*|openco~\d)[\\/]+(?:cli|config)\.jsonc?\.*|` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]+[^\s"';&|)>]*)?`;
-const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|(?:\.agents\.*|agents~\d)(?:[\\/]+(?:hooks\.json\.*|skills?\.*(?:[\\/]+[^\s"';&|)>]*)?)|[\\/]*)|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode|skill)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
+const AGENT_FENCE = new RegExp(FENCE_LEAD + '(?:' + OPENCODE_UI + String.raw`|(?:\.pi\.*|pi~\d|\.grok\.*|grok~\d)(?:[\\/]+[^\s"';&|)>]*)?|(?:\.cursor\.*|cursor~\d)[\\/]+(?:hooks|mcp)\.json\.*|(?:\.codex\.*|codex~\d)(?:[\\/]+(?:hooks\.json|[\w.-]*\.toml|agents(?:\.override)?\.md)\.*|[\\/]*)|(?:\.agents\.*|agents~\d)(?:[\\/]+(?:hooks\.json\.*|skills?\.*(?:[\\/]+[^\s"';&|)>]*)?)|[\\/]*)|opencode\.jsonc?\.*|(?:\.opencode\.*|openco~\d)(?:[\\/]+(?:plugin|tool|agent|command|mode|skill)s?\.*(?:[\\/]+[^\s"';&|)>]*)?|[\\/]*))` + FENCE_END, 'i');
 // #4551 (review 68-m3): bash's $USERPROFILE (Git Bash has it) and PowerShell's ${env:USERPROFILE} too
 const HOME = String.raw`(?:~|\$\{?(?:HOME|USERPROFILE)\}?|\$\{?env:(?:USERPROFILE|HOME)\}?|%USERPROFILE%|[\\/](?:Users|home)[\\/]+[^\\/\s"';&|)>]+|[\\/]root)[\\/]+`;
 // #4964: a hidden-folder glob under a home folder that hides Pi's name (~/.?i, ~/.[p]i, ~/.*) with agent behind it
@@ -2940,7 +2946,8 @@ const claudeListedOne = (command) => (/\.claude/i.test(command) && pipedOn(dequo
 const DATA_VAR = String.raw`(?:\$\{?(?:env:)?(?:ProgramData|ALLUSERSPROFILE)\}?|%(?:ProgramData|ALLUSERSPROFILE)%|!(?:ProgramData|ALLUSERSPROFILE)!)`;
 // by name: ProgramData, its short name, its All Users link, the macOS folder; /etc only where a path starts
 const DATA_NAMED = String.raw`(?:(?<![\w-])(?:programdata|progra~\d|all\\? users)\.*|library[\\/]+application\\? support\.*|(?<![^\s"'=:(>\x60])[\\/]+etc\.*)`;
-const SYSTEM_OPENCODE = String.raw`(?:opencode\.*|openco~\d)`;
+// #6639: Grok's root-owned folder (/etc/grok: the enforced hook and its guard copy) by the same names
+const SYSTEM_OPENCODE = String.raw`(?:opencode\.*|openco~\d|grok\.*)`;
 // the folder and all in it; after a variable also as the next word (Join-Path $env:ProgramData opencode, New-Item -Name)
 const SYSTEM_FENCE = new RegExp(String.raw`(?:${DATA_VAR}["')]{0,3}(?:[\\/]+|\s+(?:-(?:ChildPath|Name)\s+)?)|${DATA_NAMED}["']?[\\/]+)["']?${SYSTEM_OPENCODE}(?:[\\/]+[^\s"';&|)>]*)?` + FENCE_END, 'i');
 const SYSTEM_ABOVE = new RegExp(String.raw`(?:${DATA_VAR}|${DATA_NAMED})`, 'i');
@@ -3099,7 +3106,7 @@ const renamesToOpencode = (seg, here) => {
 const IN_BOARD_DIR = /(?:^|[\\/~])\.claude-board\.*(?:[\\/]|$)/i;
 const IS_CLAUDE_DIR = /(?:^|[\\/~])(?:\.claude\.*|claude~\d)[\\/]*$/i;
 // or another agent's config folder: a .codex or .opencode folder, ~/.gemini, ~/.config/opencode
-const IS_AGENT_DIR = /(?:^|[\\/~])(?:(?:\.codex\.*|codex~\d|\.opencode\.*|openco~\d|\.pi\.*|pi~\d)(?:[\\/]|$)|(?:\.agents\.*|agents~\d)(?:[\\/]*$|[\\/]+skills?\.*(?:[\\/]|$)))/i;
+const IS_AGENT_DIR = /(?:^|[\\/~])(?:(?:\.codex\.*|codex~\d|\.opencode\.*|openco~\d|\.pi\.*|pi~\d|\.grok\.*|grok~\d)(?:[\\/]|$)|(?:\.agents\.*|agents~\d)(?:[\\/]*$|[\\/]+skills?\.*(?:[\\/]|$)))/i;
 const IS_HOME_AGENT_DIR = new RegExp(HOME + String.raw`(?:\.gemini\.*|gemini~\d|\.config\.*[\\/]+opencode\.*)(?:[\\/]|$)`, 'i');
 const IS_OPENCODE_DIR = new RegExp(String.raw`(?:^|[\\/\s=:(])` + OPENCODE_FOLDER_AT + String.raw`(?:[\\/]|$)|^[\\/]etc[\\/]+opencode\.*(?:[\\/]|$)`, 'i');
 // #4590: the cd's redirects go first (cd ~/.claude 2>/dev/null still enters the fence)
@@ -5465,7 +5472,7 @@ export function scriptReader(cwd, fs) {
 
 const SEAT_VARS_CHANGE = 'changing CB_ROLE or CB_AGENT (assigning, unsetting or removing either, or clearing the environment with env -i or the like): those two variables are what make this pane a seat, so a command or a child CLI (codex exec, opencode run, claude -p, agy) started without them runs with the dangerous-command rules only, and the guard installer would run. Reading them is fine (echo $CB_ROLE). CB_CAPS (the seat\'s capabilities, #6854) and CB_OPENCODE2_ACTIVE, the mark of a running OpenCode 2.x seat, are held the same way. A test that needs other values sets them in its own child\'s env inside the test file. Only changing the text of a file? Use your file editing tool: a script run from the shell is judged as code, its quoted strings too, so an ordinary word there (unset, env:) can read as this. A change to your seat: cb ask';
 const SEAT_VARS_IN_SCRIPT = 'a script body was read as shell: the guard judges an inline script (a python or node heredoc, -c or -e) as commands, its quoted strings too, and words in this one (unset, export, set, del, env: and the like) read as changing the variables that make this pane a seat, though the command names neither. Nothing ran. Only changing the text of a file? Use your file editing tool. A script that must change its environment: cb ask';
-const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
+const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder, any .grok folder, the one $GROK_HOME names and /etc/grok, .cursor/hooks.json and .cursor/mcp.json) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
 // a hidden spelling as plain text: quote pairs and a backslash between letters go (only ever an extra test: the
 // original is tested too, so a Windows path keeps its separators)
 const unhide = (t) => t.replace(/""|''/g, '').replace(/(?<=[a-z])\\(?=[a-z])/gi, '');
@@ -5539,7 +5546,7 @@ function redirects(seg, anyTarget, also = null) {
 // ($ before a quote is bash's locale quoting and a backtick is PowerShell's escape: both sit inside a name too)
 const HINT_GAP = String.raw`[\x22\x27\\$\x60]*`; // any number: linear, since a letter or a ~ follows every gap
 const splitName = (name) => [...name].join(HINT_GAP);
-const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d`, 'i');
+const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d|\.${HINT_GAP}g${HINT_GAP}r|grok~\d|GROK_HOME|${splitName('grok')}`, 'i');
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
 // A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening
@@ -8958,44 +8965,128 @@ function revealedByLine(text, shell) {
 // read $( ) for every command and ${ } for some, so a second reading writes each such group as $( ): judged beside the first, it only adds
 // refusals. One pass over the text with a stack of what is open (a double quote, a group, a brace, a parenthesis, a $( )): a quote that does
 // not close, or a brace that does not match, leaves the rest of that group's openers changed and its closers as they are, which is still read
+// #6938: a $( ) or ${ } group in double quotes that holds both a double quote and an apostrophe (echo "$(echo "it's"; gh pr merge 5)") is
+// written with the outer word closed round it (""$( ... )""): its inner quotes then pair as they do for the shell, and what it runs stands in
+// plain code. The rules that read the segments with the outer word open ended it at the first inner quote and took the apostrophe for an open one
 const FUNSUB = /\$\{[ \t\n|]/;
 const FUNSUB_OPEN = /\$\{(?=[ \t\n|])/g;
+const funsubGate = (text) => FUNSUB.test(text) || (text.includes('$(') && text.includes("'") && text.includes('"'));
+const FUNSUB_HEREDOC = /<<(-?)[ \t]*(?:([\x22\x27])([\w.-]+)\2|\\?([\w.-]+))/y;
 function funsubRead(text) {
-  if (!FUNSUB.test(text)) return text;
-  let out = '', from = 0, lost = false;
-  const stack = []; // 'q' double quote, 'f' ${ cmd; } group, 'g' a brace, 'p' a parenthesis or $( )
-  const put = (a, b, value) => { out += text.slice(from, a) + value; from = b; };
+  if (!funsubGate(text)) return text;
+  const edits = []; // { at, del, ins }: text[at, at + del) becomes ins
+  let lost = false, at = text.length, dq = 0, sq = 0, esc = -1;
+  const stack = []; // 'q' double quote, 'f' ${ cmd; } group, 'g' a brace, 'b' a bracket ($[ ], a subscript), 'p' a parenthesis or $( )
+  const inQ = []; // by stack index: is the quote context there a double quote (a brace group keeps its parent's: ${x:-$( )} inside "...")
+  const marks = []; // by stack index: where a group opened inside double quotes starts, and the quotes seen before it
+  // Only a plain $( ) or ( ) group is read for a # comment or a << here-document (and a << there only when a blank leads it). In any other
+  // group (${ }, { }, [ ], (( ), $(( ))) a # or << may be no comment or here-document, so the walk is lost there (R2, PR 545; lead's ruling).
+  const ar = []; // by stack index: an arithmetic (( )) or $(( ))
+  const odd = []; // by stack index: not a plain $( ) or ( ) group, and no quote
+  let docs = [], oddN = 0, groupN = 0; // here-documents whose bodies start at the next line end; how many open groups are odd; how many are no quote
+  const open = (kind, i, len) => {
+    const here = stack.length ? inQ[stack.length - 1] : false;
+    ar[stack.length] = kind === 'p' && ((len === 2 && text[i + 2] === '(') || (len === 1 && (text[i + 1] === '(' || (text[i - 1] === '(' && ar[stack.length - 1]))));
+    odd[stack.length] = kind !== 'q' && !(kind === 'p' && !ar[stack.length]);
+    if (odd[stack.length]) oddN++;
+    if (kind !== 'q') groupN++;
+    marks[stack.length] = here && kind !== 'g' && kind !== 'b' && kind !== 'k' ? { at: i, dq, sq } : null;
+    inQ[stack.length] = kind === 'q' || ((kind === 'g' || kind === 'b' || kind === 'k') && here);
+    stack.push(kind);
+    if (kind === 'f') edits.push({ at: i, del: len, ins: '$(' });
+  };
+  const close = (i, last, ins) => {
+    const mark = marks[stack.length - 1], kind = stack.pop();
+    if (odd[stack.length]) oddN--;
+    groupN--;
+    if (ins !== null) edits.push({ at: i, del: 1, ins });
+    if (mark && kind !== 'g' && dq > mark.dq && sq > mark.sq) { edits.push({ at: mark.at, del: 0, ins: '"' }); edits.push({ at: last, del: 0, ins: '"' }); }
+  };
+  // the end of the body of a here-document that starts at `from`: the index of the delimiter line's end, or -1 when it has none or the body
+  // can run something (an unquoted delimiter and a $ or backtick in it)
+  const bodyEnd = (doc, from) => {
+    for (let pos = from; pos <= text.length;) {
+      const nl = text.indexOf('\n', pos), end = nl < 0 ? text.length : nl;
+      let line = text.slice(pos, end);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if ((doc.tabs ? line.replace(/^\t+/, '') : line) === doc.word) {
+        return !doc.quoted && /[$\x60]/.test(text.slice(from, pos)) ? -1 : end;
+      }
+      if (nl < 0) return -1;
+      pos = nl + 1;
+    }
+    return -1;
+  };
   for (let i = 0; i < text.length; i++) {
-    const c = text[i], top = stack[stack.length - 1];
-    if (c === '\\') i++;
-    else if (top === 'q' && c === '"') stack.pop();
-    else if (c === '"') stack.push('q');
-    else if (top !== 'q' && ((c === '$' && text[i + 1] === "'") || (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') || (c === '#' && (i === 0 || ' \t\n;&|('.includes(text[i - 1]))))) {
-      lost = true; // an ANSI-C string, a here-document or a comment: the quotes after it may pair otherwise than this walk reads them
-      break;
+    const c = text[i];
+    let top = stack[stack.length - 1];
+    // a [ with no ] is a plain word to the shell: the ) or } that closes an outer group ends it
+    if ((top === 'b' || top === 'k') && (c === ')' || c === '}')) { while (stack[stack.length - 1] === 'b' || stack[stack.length - 1] === 'k') close(i, i, null); top = stack[stack.length - 1]; }
+    if (c === '\\') { i++; esc = i; }
+    else if (top === 'q' && c === '"') { dq++; stack.pop(); }
+    else if (c === '"') { dq++; open('q', i, 1); }
+    else if (top !== 'q' && c === '$' && text[i + 1] === "'") { // $'...': a backslash holds the next character, a quote too
+      let j = i + 2;
+      for (; j < text.length && text[j] !== "'"; j++) if (text[j] === '\\') j++;
+      if (j >= text.length) { lost = true; at = i; break; }
+      sq++;
+      i = j;
+    } else if (top !== 'q' && c === '#' && (i === 0 || (' \t\n;&|('.includes(text[i - 1]) && esc !== i - 1))) {
+      const nl = text.indexOf('\n', i);
+      if (nl < 0 || oddN) { lost = true; at = i; break; } // no line end, or inside ${ } or (( )): not read as a comment, so the rest is read quote-free
+      i = nl - 1;
+    } else if (top !== 'q' && c === '<' && text[i + 1] === '<') {
+      if (text[i + 2] === '<') { i += 2; continue; }
+      if (oddN || (groupN && i > 0 && !' \t\n'.includes(text[i - 1]))) { lost = true; at = i; break; }
+      FUNSUB_HEREDOC.lastIndex = i;
+      const h = FUNSUB_HEREDOC.exec(text);
+      // the delimiter is the whole word after quote removal: one that goes on past the part read (<<"E"X is EX) or is no plain word is not read
+      if (!h || !' \t\r\n;&|()<>'.includes(text[FUNSUB_HEREDOC.lastIndex] ?? ' ')) { lost = true; at = i; break; }
+      if (h) { docs.push({ tabs: h[1] === '-', word: h[3] ?? h[4], quoted: Boolean(h[2]) || text[i + 2 + (h[1] ? 1 : 0)] === '\\' }); i = FUNSUB_HEREDOC.lastIndex - 1; } else i++;
+    } else if (c === '\n' && docs.length && top !== 'q') {
+      let from = i + 1, end = i;
+      for (const doc of docs) {
+        end = bodyEnd(doc, from);
+        if (end < 0) break;
+        from = end + 1;
+      }
+      docs = [];
+      if (end < 0) { lost = true; at = i; break; }
+      i = end - 1 < i ? i : end - 1;
     } else if (top !== 'q' && c === "'") {
       const e = text.indexOf("'", i + 1);
-      if (e < 0) { lost = true; break; }
+      if (e < 0) { lost = true; at = i; break; }
+      sq++;
       i = e;
     } else if (c === '$' && text[i + 1] === '{') {
-      if (' \t\n|'.includes(text[i + 2] ?? 'x')) { put(i, i + 2, '$('); stack.push('f'); } else stack.push('g');
+      if (' \t\n|'.includes(text[i + 2] ?? 'x')) open('f', i, 2); else open('g', i, 2);
       i++;
-    } else if (c === '$' && text[i + 1] === '(') { stack.push('p'); i++; }
-    else if (top === 'q') continue;
-    else if (c === '{') stack.push('g');
-    else if (c === '(') stack.push('p');
-    else if (c === '}' && top === 'f') { put(i, i + 1, ')'); stack.pop(); }
-    else if (c === '}' && top === 'g') stack.pop();
-    else if (c === ')' && top === 'p') stack.pop();
+    } else if (c === '$' && text[i + 1] === '(') { open('p', i, 2); i++; }
+    else if (top === 'q') { if (c === "'") sq++; }
+    else if (c === '{') open('g', i, 1);
+    else if (c === '[') open('b', i, 1);
+    else if (c === '\x60') { if (top === 'k') close(i, i + 1, null); else open('k', i, 1); } // a backtick pair: a # in it ends at the closing backtick
+    else if (c === '(') open('p', i, 1);
+    else if (c === '}' && top === 'f') close(i, i + 1, ')');
+    else if (c === '}' && top === 'g') close(i, i + 1, null);
+    else if (c === ']' && top === 'b') close(i, i + 1, null);
+    else if (c === ')' && top === 'p') close(i, i + 1, null);
   }
+  if (!edits.length && !lost) return text;
+  edits.sort((x, y) => x.at - y.at || x.del - y.del);
+  let out = '', from = 0;
+  for (const e of edits) { out += text.slice(from, e.at) + e.ins; from = e.at + e.del; }
   // where the walk lost step, every later opener is a $( (R2, PR 542): fail closed, as the backtick walk does
-  return out + (lost ? text.slice(from).replace(FUNSUB_OPEN, '$(') : text.slice(from));
+  if (!lost) return out + text.slice(from);
+  const cut = Math.max(from, at);
+  // and its quotes are dropped (R2, PR 545), so what a group there runs stands in plain code whatever the quotes round it pair as
+  return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   try {
     const first = evaluateOne(req);
     const command = req?.command;
-    if (!first.allow || typeof command !== 'string' || !FUNSUB.test(command)) return first;
+    if (!first.allow || typeof command !== 'string' || !funsubGate(command)) return first;
     const read = funsubRead(command);
     if (read === command) return first;
     const second = evaluateOne({ ...req, command: read });
