@@ -28,7 +28,12 @@ test('#6474: text sent into >(sh) is judged as a command the shell runs', () => 
 test('#6474: exec > >(sh) feeds the rest of the text to that shell', () => {
   const refused = [`exec > >(sh); echo ${Q}git push -f origin x${Q}`, `exec > >(sh)\necho ${Q}git push -f origin x${Q}`,
     `exec 3> >(sh); echo ${Q}git push -f origin x${Q} >&3`, `exec 1> >(bash -s)\nprintf "%s\\n" ${Q}git push -f origin x${Q}`,
-    `cd x && exec &> >(sh); echo ${Q}git push -f origin x${Q}`];
+    `cd x && exec &> >(sh); echo ${Q}git push -f origin x${Q}`,
+    // round 2: other redirects before the one into >( (R2)
+    `exec 2>&1 > >(sh); echo ${Q}git push -f origin x${Q}`, `exec </dev/null > >(sh); echo ${Q}git push -f origin x${Q}`,
+    `exec 1>&- 1> >(sh); echo ${Q}git push -f origin x${Q}`, `exec {fd}> >(sh); echo ${Q}git push -f origin x${Q} >&$fd`,
+    `exec 3>log.txt 4< in.txt 5>> >(bash); echo ${Q}git push -f origin x${Q} >&5`, `exec </dev/null >(sh); echo ${Q}git push -f origin x${Q}`,
+    `exec${' '.repeat(100)}>${' '.repeat(100)}>(sh); echo ${Q}git push -f origin x${Q}`, `exec 3>${'d/'.repeat(3000)}x > >(sh); echo ${Q}git push -f origin x${Q}`];
   const allowed = [`exec > >(tee log.txt); echo ${Q}git push -f origin x${Q}`, `exec > >(sh); echo ${Q}git status${Q}`];
   const wrong = ['builder', 'reviewer', 'lead'].flatMap((r) => [...refused.filter((c) => ask(c, r).allow).map((c) => `${r} must refuse: ${c}`),
     ...allowed.filter((c) => !ask(c, r).allow).map((c) => `${r} must allow: ${c} :: ${ask(c, r).reason}`)]);
@@ -52,7 +57,8 @@ test('#6474: long runs of digits, blanks or substitutions are read in linear tim
   const time = (c: string) => { const t = performance.now(); ask(c, 'builder'); return performance.now() - t; };
   for (const make of [(k: number) => `echo ${'1'.repeat(40000 * k)}>(cat)`, (k: number) => `echo ${' '.repeat(40000 * k)}>(cat)`,
     (k: number) => `echo ${'1 '.repeat(20000 * k)}> >(cat)`, (k: number) => `echo "${'<('.repeat(20000 * k)}"`,
-    (k: number) => `exec ${' '.repeat(40000 * k)}> >(cat)`]) {
+    (k: number) => `exec ${' '.repeat(40000 * k)}> >(cat)`, (k: number) => `exec 1>${'exec1>'.repeat(10000 * k)} >(cat)`,
+    (k: number) => `${'exec 1>a '.repeat(5000 * k)}`, (k: number) => `exec ${'1>a '.repeat(7)}${'exec 2>b '.repeat(5000 * k)}`]) {
     let t1 = time(make(1)), t2 = time(make(2));
     if (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2) { t1 = Math.min(t1, time(make(1) + ' ')); t2 = Math.min(t2, time(make(2) + ' ')); }
     assert.ok(t2 < 300 || t2 / Math.max(t1, 20) <= 3.2, `${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);

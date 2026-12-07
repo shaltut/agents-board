@@ -4748,11 +4748,40 @@ const PROC_SUB_OUT = /(?:&>>?|\d{0,9}>>?|>\|)?[ \t]{0,64}>\(/g;
 const procSubPiped = (text) => text.replace(PROC_SUB_OUT, ' | (');
 // PR 522 review: exec with no command (exec > >(sh), exec 3> >(sh)) sends what the shell prints from then on into the
 // substitution: also read as { the rest } | ( ... ). The first such exec; one in the rest is read when that text is judged
-const EXEC_PROC_SUB = /(?<![\w.-])exec[ \t]{1,64}(?:\d{0,9}|&)?>{1,2}\|?[ \t]{0,64}(?=>\()/;
+// Round 2: other redirects may come first (exec 2>&1 > >(sh), exec {fd}> >(sh), exec </dev/null >(sh)): an exec whose words
+// are all redirects (at most EXEC_WORDS_MAX read) is read up to the first >( among them. Every run is bounded (linear time)
+const EXEC_WORD = /(?<![\w.-])exec(?=[ \t])/g;
+// (a > just before ( is the substitution's own, never an operator: exec </dev/null >(sh), exec 5>> >(sh))
+// (sticky: each is tried at one place only, so its runs need no bound)
+const EXEC_REDIRECT = /[ \t]+(?:\d*|\{[A-Za-z_]\w*\}|&)?(?:>(?!\()(?:>(?!\())?\|?|<>?|<&)?[ \t]*/y;
+const EXEC_TARGET = /&[-\w$]+|[^\s;&|<>()]+/y;
+const EXEC_WORDS_MAX = 8;
+function execProcSubAt(text) {
+  EXEC_WORD.lastIndex = 0;
+  // an exec inside the words an earlier one read is a file name there: skipped, so no text is read twice (linear time)
+  for (let m, until = 0; (m = EXEC_WORD.exec(text));) {
+    if (m.index < until) continue;
+    let at = m.index + 4;
+    for (let w = 0; w < EXEC_WORDS_MAX; w++) {
+      EXEC_REDIRECT.lastIndex = at;
+      const r = EXEC_REDIRECT.exec(text);
+      if (!r) break;
+      const op = /[<>]/.test(r[0]);
+      if (text.startsWith('>(', r.index + r[0].length)) return { index: m.index, open: r.index + r[0].length };
+      if (!op) break; // a word that is no redirect: exec runs a command, read by the other rules
+      EXEC_TARGET.lastIndex = r.index + r[0].length;
+      const t = EXEC_TARGET.exec(text);
+      if (!t) break;
+      at = t.index + t[0].length;
+    }
+    until = at;
+  }
+  return null;
+}
 function execPiped(text) {
-  const m = EXEC_PROC_SUB.exec(text);
+  const m = execProcSubAt(text);
   if (!m) return null;
-  const open = m.index + m[0].length;
+  const open = m.open;
   let end = wordEnd(text, open, false);
   if (end < 0) { const close = text.indexOf(')', open); end = close < 0 ? text.length : close + 1; } // as far as the first ) then
   const inner = text.slice(open + 2, Math.max(open + 2, end - 1)), rest = text.slice(end).replace(/^[\s;&]*/, '');
