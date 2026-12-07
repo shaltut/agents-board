@@ -1505,7 +1505,11 @@ Never on the VPS. The suite truncates whatever database it is given and expects 
 run it on the PC or the Mac against their own test databases (`CB_TEST_DB=claude_board_test`). On the PC each worktree
 tests on its own cluster and port (#4413); stop it (`node db/setup.ts --test --stop` in the worktree) before removing
 the worktree, or its Postgres keeps running and holds the folder (a forced delete under it crashes that cluster). Put
-that step in any worktree clean-up a squad or brief runs. Changing the code is
+that step in any worktree clean-up a squad or brief runs. A cluster nobody uses is also stopped (#6897): every test
+run's setup, at most once in 10 minutes per PC, stops the other worktrees' clusters with no client connected and no test
+run for 30 minutes (`CB_TEST_PG_IDLE_MIN` changes the 30); the next run there starts it again. `node db/setup.ts --test
+--list` shows every running worktree cluster with its idle time; `--reap [minutes] [--dry]` stops the unused ones now.
+The main checkout's 5434 cluster and a runner job's are never touched. Changing the code is
 in [CLAUDE.md](../../CLAUDE.md).
 
 ### The password of the PC's clusters (#4946)
