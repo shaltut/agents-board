@@ -84,3 +84,27 @@ test('the skipped line keeps role eligibility: a reviewer in a staged project is
 test('cb help next says how to park a card', () => {
   assert.match(cb(['help', 'next']).stdout, /gated/i);
 });
+
+test('#6888: cb next skips cards tagged parked, umbrella or plan, and a card with open subtasks; it names why', async () => {
+  const sql = await db();
+  const ids: Record<string, number> = {};
+  for (const tag of ['parked', 'umbrella', 'plan']) ids[tag] = await add(sql, `${tag} card`, [tag]);
+  const parent = await add(sql, 'parent card');
+  const child = Number((await sql`select cb.task_add(project => 'demo', title => 'child', status => 'backlog', parent => ${String(parent)}) as id`)[0].id);
+  const r = cb(['next', 'demo']);
+  assert.match(r.stdout, /nothing to claim/, r.stdout + r.stderr);
+  for (const tag of ['parked', 'umbrella', 'plan']) assert.match(r.stdout, new RegExp(`#${ids[tag]}: parked \(${tag}\)`), r.stdout);
+  assert.match(r.stdout, new RegExp(`#${parent}: parked \(open subtasks\)`), r.stdout);
+  for (const id of [...Object.values(ids), parent]) assert.deepEqual(Object.values(await status(sql, id)), ['next', null]);
+  // once its subtasks are closed the parent is ordinary work again
+  await sql`update cb.tasks set status = 'done' where id = ${child}`;
+  assert.match(cb(['next', 'demo']).stdout, new RegExp(`^#${parent}(?![0-9])`));
+});
+
+test('#6888: cb start offers none of them either', async () => {
+  const sql = await db();
+  const u = await add(sql, 'umbrella card', ['umbrella']);
+  const r = cb(['start'], { HERDR_PANE_ID: 'p1', CB_MACHINE: 'pc' });
+  assert.doesNotMatch(r.stdout, /cb next\s+claim/, r.stdout);
+  assert.match(r.stdout, new RegExp(`#${u}: parked \(umbrella\)`), r.stdout);
+});
