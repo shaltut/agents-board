@@ -1466,10 +1466,13 @@ function expandsOutsideSingle(raw) {
     if (q === "'") { if (c === '\\' && ansi) k++; else if (c === "'") q = ''; continue; }
     if (c === '\\') { escaped = ++k; continue; }
     if (q === '"') { if (c === '"') { q = ''; continue; } }
-    else if (c === "'" || c === '"') { ansi = c === "'" && raw[k - 1] === '$' && escaped !== k - 1; q = c; continue; }
+    else if (c === "'" || c === '"') {
+      if (c === "'" && q === '' && /\w/.test(raw[k - 1] ?? '') && escaped !== k - 1) return true; // it's: an apostrophe in a bare word, not a quote that opens text (#6938)
+      ansi = c === "'" && raw[k - 1] === '$' && escaped !== k - 1; q = c; continue;
+    }
     if (c === '$' && (raw[k + 1] === '(' || (raw[k - 1] === ' ' && raw[k + 1] === ' '))) return true;
   }
-  return false;
+  return q !== ''; // a quote left open (it's) pairs the next one wrongly: the word is not read as text (fail closed, #6938)
 }
 
 // A segment with more than this many words naming the scanned command (git, gh, az) is blocked, not read: each one's

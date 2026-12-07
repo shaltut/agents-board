@@ -86,6 +86,10 @@ test('an expansion outside the single quotes of such a word is still judged as c
       `foo '${BT}gh pr merge 5${BT} "x"'`,
       `FOO='${BT}gh pr merge 5${BT} "x"' foo`,
       `FOO='${BT}gh pr merge 5${BT} "x"' trap x EXIT`,
+      // a quote left open (the apostrophe of it's) is no single-quoted text: the word is read as code, as on main (#6938 rows, runner #43878)
+      `echo it's\necho "$(echo "it's"; gh pr merge 5)"`,
+      `echo it's "$(gh pr merge 5)"`,
+      `echo "x" it's "${BT}gh pr merge 5${BT}"`,
       // a variable that holds such text and is run is still judged
       `M='$(gh pr merge 5) "x"'; eval "$M"`,
       `M='${BT}gh pr merge 5${BT} "x"'; sh -c "$M"`,
