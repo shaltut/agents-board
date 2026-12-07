@@ -1508,7 +1508,37 @@ test('hooks/claude-endpoint.mjs writes the endpoint file, prints nothing and exi
   } finally { rmSeat(pane); }
 });
 
-test('hooks/claude-endpoint.mjs starts the seat relay when none runs; it serves that seat', { timeout: 40_000 }, async () => {
+// #6979 (PR 590 review): the hook starts the launcher with an explicit --agent, so on Windows the relay is started by cli/detach.ts,
+// which breaks it away from a job that ends what it started (a plain detached spawn stays in it). Kept, though it is slower.
+test('#6979: hooks/claude-endpoint.mjs starts the relay through the launcher with --agent claude (the Windows breakaway start)', { timeout: 20_000 }, async (t) => {
+  const pane = `p-hook-child-${process.pid}`, path = sockPath('hook-child');
+  rmSeat(pane);
+  const d = fs.mkdtempSync(join(tmpdir(), 'cb-hook-'));
+  try {
+    fs.mkdirSync(join(d, 'hooks')); fs.mkdirSync(join(d, 'cli'));
+    // the hook starts the relay.ts beside the path it was started as (a release flip), so a link to it starts this stand-in
+    try { fs.symlinkSync(resolve('hooks/claude-endpoint.mjs'), join(d, 'hooks', 'claude-endpoint.mjs'), 'file'); } catch { return t.skip('this machine does not allow file links'); }
+    const out = join(d, 'cli', 'started.json');
+    fs.writeFileSync(join(d, 'cli', 'relay.ts'), `import { renameSync, writeFileSync } from 'node:fs';
+const out = ${JSON.stringify(out)};
+writeFileSync(out + '.tmp', JSON.stringify({ args: process.argv.slice(2), inbox: !!(process.env.CLAUDE_CODE_MESSAGING_SOCKET || process.env.CLAUDE_CODE_MESSAGING_TOKEN) }));
+renameSync(out + '.tmp', out);
+`);
+    const r = spawnSync('node', [join(d, 'hooks', 'claude-endpoint.mjs')], { encoding: 'utf8', timeout: 15_000, input: '{"hook_event_name":"SessionStart"}', env: seatEnv(pane, path) });
+    assert.equal(r.status, 0);
+    assert.ok(await until(() => fs.existsSync(out), 10_000), 'the hook started the relay beside it');
+    const started = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.deepEqual(started.args, ['--pane', pane, '--agent', 'claude'], 'the launcher, with an explicit agent');
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+    rmSeat(pane);
+  }
+});
+
+// #6979: on Windows the launcher's start (cli/detach.ts) compiles PowerShell before the relay starts: on a loaded PC that alone
+// outlasted the 10 s this test gave the relay to come up
+const HOOK_RELAY_MS = process.platform === 'win32' ? 45_000 : 10_000;
+test('hooks/claude-endpoint.mjs starts the seat relay when none runs; it serves that seat', { timeout: HOOK_RELAY_MS + 30_000 }, async () => {
   const sql = await db();
   const pane = `p-hook-up-${process.pid}`, path = sockPath('hook-up'), f = seatFiles(pane);
   rmSeat(pane);
@@ -1519,7 +1549,7 @@ test('hooks/claude-endpoint.mjs starts the seat relay when none runs; it serves 
     const r = spawnSync('node', ['hooks/claude-endpoint.mjs'], { encoding: 'utf8', timeout: 15_000, input: '{"hook_event_name":"SessionStart"}', env: seatEnv(pane, path) });
     assert.equal(r.status, 0);
     assert.equal(r.stdout + r.stderr, '');
-    assert.ok(await until(() => fs.existsSync(f.bridge), 10_000), 'the hook started a relay for the seat');
+    assert.ok(await until(() => fs.existsSync(f.bridge), HOOK_RELAY_MS), 'the hook started a relay for the seat');
     assert.ok(running(lockHolder(pane)));
     await sql`select cb.answer('1', 'Hooked up')`;
     assert.ok(await until(() => inbox.got.length > 0, 5000));
