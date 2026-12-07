@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
-import { Bug, Milestone, Target } from 'lucide-react'
+import { Bug, CornerLeftUp, ListChecks, Milestone, Target } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { splitActor, STATUS } from '@/lib/format'
 import { rpc, useEpics, useGoals, type Stage, type Status, type Task } from '@/lib/api'
@@ -187,6 +187,29 @@ export function GoalChip({ id, className }: { id: number; className?: string }) 
 }
 
 /** "waits on #12": the open tasks this one is blocked by. Each number opens that task. */
+/** #6848: on a subtask, the card it belongs to; click opens it. */
+export function ParentChip({ id, className }: { id: number; className?: string }) {
+  return (
+    <button type="button" title={`Subtask of #${id}`} aria-label={`Open parent card #${id}`}
+      onPointerDown={(ev) => ev.stopPropagation()} onClick={(ev) => { ev.stopPropagation(); go({ task: id }) }}
+      className={cn('inline-flex h-5 items-center gap-1 rounded-[4px] bg-raised px-1.5 text-[11.5px] leading-none text-muted-foreground transition-colors hover:text-foreground', className)}>
+      <CornerLeftUp className="size-3 shrink-0" aria-hidden />
+      <span className="callsign text-[12px] text-foreground/85">#{id}</span>
+    </button>
+  )
+}
+
+/** #6848: on a parent, how many of its subtasks are finished (done or cancelled). */
+export function SubtasksChip({ finished, total, className }: { finished: number; total: number; className?: string }) {
+  if (!total) return null
+  return (
+    <span title={`${finished} of ${total} subtasks finished`} aria-label={`${finished} of ${total} subtasks finished`}
+      className={cn('inline-flex h-5 items-center gap-1 rounded-[4px] bg-raised px-1.5 text-[11.5px] leading-none text-muted-foreground tabular-nums', className)}>
+      <ListChecks className="size-3 shrink-0" aria-hidden />{finished}/{total}
+    </span>
+  )
+}
+
 export function WaitsOn({ ids, className }: { ids: number[]; className?: string }) {
   if (!ids.length) return null
   return (

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Server } from 'lucide-react'
 import { ago } from '@/lib/format'
-import { capacity, dockerWords, modeWords, type Queue, type Runner } from '@/lib/runners'
+import { capacity, dockerWords, gb, modeWords, type Queue, type Runner } from '@/lib/runners'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { fieldClass } from '@/components/settings/bits'
@@ -39,6 +39,9 @@ export function RunnerCard({ r, q, owner, now }: { r: Runner; q: Queue; owner: b
           {dbWaiting > 0 && <span className="text-xs text-muted-foreground">({dbWaiting} database {dbWaiting === 1 ? 'job is' : 'jobs are'} waiting for a lane)</span>}
           {lanes.plan && <span className="text-xs text-lamp-ink">{lanes.plan}</span>}
           {docker && <span className="basis-full text-xs text-lamp-ink">{docker}</span>}
+          {r.db_held_free_mb != null && r.db_held_min_mb != null && (
+            <span className="text-xs text-lamp-ink">No new database job starts: {gb(r.db_held_free_mb)} GB of memory free, it keeps {gb(r.db_held_min_mb)} GB free</span>
+          )}
         </dd>
       </dl>
       {owner && (
@@ -61,37 +64,43 @@ export function RunnerCard({ r, q, owner, now }: { r: Runner; q: Queue; owner: b
   )
 }
 
-/** Ahmed's slot and lane numbers (Q2984): any number, up or down. Empty = the runner's own file. */
+/** Ahmed's slot and lane numbers (Q2984): any number, up or down. Empty = the runner's own file. #6881: and the seconds
+ *  between two database stack starts (0-300), empty = 30. */
 function Limits({ r }: { r: Runner }) {
   const [open, setOpen] = useState(false)
   const [slots, setSlots] = useState('')
   const [lanes, setLanes] = useState('')
+  const [gap, setGap] = useState('')
   const { act, busy } = useAct()
   if (!open) return (
-    <Button size="xs" variant="outline" onClick={() => { setSlots(String(r.slots_set ?? r.slots ?? '')); setLanes(String(r.lanes_set ?? r.db_lanes ?? '')); setOpen(true) }}>
+    <Button size="xs" variant="outline" onClick={() => { setSlots(String(r.slots_set ?? r.slots ?? '')); setLanes(String(r.lanes_set ?? r.db_lanes ?? '')); setGap(String(r.stack_gap_set ?? '')); setOpen(true) }}>
       Slots and lanes…
     </Button>
   )
   const n = (v: string) => (v.trim() === '' ? null : Number(v))
-  const bad = [n(slots), n(lanes)].some((v) => v !== null && !Number.isInteger(v))
+  const bad = [n(slots), n(lanes), n(gap)].some((v) => v !== null && !Number.isInteger(v)) || (n(gap) !== null && (n(gap)! < 0 || n(gap)! > 300))
   // an empty field goes back to the runner's own file for that number (clear_*); a number replaces it
-  const save = (s: number | null, l: number | null) =>
-    act('runner_limits_set', { runner: r.name, slots: s, db_lanes: l, clear_slots: s === null, clear_lanes: l === null }, 'Saved').then(() => setOpen(false))
+  const save = (s: number | null, l: number | null, g: number | null) =>
+    act('runner_limits_set', { runner: r.name, slots: s, db_lanes: l, stack_gap: g, clear_slots: s === null, clear_lanes: l === null, clear_stack_gap: g === null }, 'Saved').then(() => setOpen(false))
   return (
     <form className="flex w-full flex-wrap items-end gap-2 rounded-md bg-raised p-2 text-sm sm:w-auto"
-      onSubmit={(e) => { e.preventDefault(); if (!bad) void save(n(slots), n(lanes)) }}>
+      onSubmit={(e) => { e.preventDefault(); if (!bad) void save(n(slots), n(lanes), n(gap)) }}>
       <label className="grid gap-0.5 text-xs text-muted-foreground">Slots
         <input className={cn(fieldClass, 'w-20 tabular-nums')} inputMode="numeric" value={slots} onChange={(e) => setSlots(e.target.value)} aria-label="Slots" />
       </label>
       <label className="grid gap-0.5 text-xs text-muted-foreground">Database lanes (1-64, at most the slots)
         <input className={cn(fieldClass, 'w-20 tabular-nums')} inputMode="numeric" value={lanes} onChange={(e) => setLanes(e.target.value)} aria-label="Database lanes" />
       </label>
+      <label className="grid gap-0.5 text-xs text-muted-foreground">Seconds between database stack starts (0-300, empty: 30)
+        <input className={cn(fieldClass, 'w-20 tabular-nums')} inputMode="numeric" value={gap} onChange={(e) => setGap(e.target.value)} aria-label="Seconds between database stack starts" />
+      </label>
       <Button size="sm" type="submit" disabled={busy || bad}>Save</Button>
-      <Button size="sm" variant="ghost" type="button" disabled={busy} onClick={() => void save(null, null)}>Use the runner's own file</Button>
+      <Button size="sm" variant="ghost" type="button" disabled={busy} onClick={() => void save(null, null, null)}>Clear all three: use the runner's own file and 30 s</Button>
       <Button size="sm" variant="ghost" type="button" onClick={() => setOpen(false)}>Cancel</Button>
       <p className="basis-full text-xs text-muted-foreground">
         A lower number applies at once. A higher one takes effect when the runner restarts; a new slot's first job downloads the code fresh, and
-        more slots use more memory on that machine.
+        more slots use more memory on that machine. The seconds between stack starts are read once, when the runner starts: a change takes
+        effect at its next restart.
       </p>
     </form>
   )
