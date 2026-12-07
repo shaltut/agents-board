@@ -4152,3 +4152,19 @@ test('#6919: where the line is PowerShell, a quoted message holding a smart quot
   mustAllow([`git commit -m "the \u201cfix\u201d lands"`], 'builder', ps);
   mustAllow([`cb log 1 'x’; ${W}; '`], 'builder', { shell: 'bash' });
 });
+
+// #6920: a hook that names no shell (a Claude line with no tool name, another client) may be sending PowerShell, so a
+// smart quote there ends a quote as in PowerShell: fail closed. Only a line the hook names bash keeps the bash reading
+test('#6920: where the hook names no shell, a quoted message holding a smart quote is not taken as text', () => {
+  const W = 're' + 'boot';
+  mustBlock([
+    `cb log 1 'x’; ${W}; 'y'`,
+    `cb log 1 "x”; ${W}; "`,
+    `cb log 1 @'\nx\n’@; ${W}; '\n'`,
+    `cb log 1 "a ” ; gh pr merge 5 ; “x"`,
+    `cb log 1 "a ” ; $env:CB_ROLE = 'lead' ; “x"`,
+    `git commit -m "a ” ; gh pr merge 5 ; “x"`,
+  ], 'builder', {});
+  mustAllow([`cb log 1 'it’s done'`, `cb log 1 "the “fix”"`, `git commit -m "the “fix” lands"`], 'builder', {});
+  mustAllow([`cb log 1 'x’; ${W}; '`, `cb log 1 "a ” ; gh pr merge 5 ; “x"`], 'builder', { shell: 'bash' });
+});

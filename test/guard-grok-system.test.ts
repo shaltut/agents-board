@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkGrokSystem, grokSudoCommand, grokSystemPaths, grokSystemToml, installGrokSystem } from '../kit/guard/install.mjs';
+import { checkGrokSystem, grokSudoCommand, grokRequirementsToml, grokSystemPaths, grokSystemToml, installGrokSystem } from '../kit/guard/install.mjs';
 
 const SRC = fileURLToPath(new URL('../kit/guard/', import.meta.url));
 const fwd = (p: string) => p.replace(/\\/g, '/');
@@ -35,6 +35,8 @@ test('as root: a root-owned guard copy, a node copy and managed_config.toml that
   const etc = etcDir(t);
   const r = installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' });
   assert.ok(r.ok, r.problems.join('\n'));
+  // #6899 R2: the pin is machine-wide, so the installer says what it costs: the owner's own Grok hooks stop too
+  assert.match(r.note, /user and project hooks of every Grok on this machine stop/);
   const p = grokSystemPaths(etc);
   for (const f of [p.node, p.shim, join(p.dir, 'core.mjs'), p.config]) assert.ok(existsSync(f), f);
   const toml = readFileSync(p.config, 'utf8');
@@ -105,4 +107,39 @@ test('managed_config.toml sets allow_managed_hooks_only = true above its hook ta
   const c = checkGrokSystem(SRC, { etc, owner: rootOwned, platform: 'linux' });
   assert.equal(c.ok, false);
   assert.match(c.problems.join('\n'), /allow_managed_hooks_only/);
+});
+
+// #6899: Grok's features.writeback syncs a session's history to the vendor, and a seat's session carries board messages. The
+// key is accepted only in /etc/grok/requirements.toml (not managed_config.toml), so the same sudo install writes that file too.
+test('the installer also writes requirements.toml with features.writeback = false, left alone when foreign, byte-checked by --check', (t) => {
+  const etc = etcDir(t);
+  assert.ok(installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' }).ok);
+  const p = grokSystemPaths(etc);
+  assert.equal(p.requirements, join(etc, 'requirements.toml'));
+  const toml = readFileSync(p.requirements, 'utf8');
+  assert.equal(toml, grokRequirementsToml());
+  assert.match(toml, /^# Agents Board guard for Grok seats/);
+  assert.match(toml, /\n\[features\]\nwriteback = false\n$/);
+  // both files carry allow_managed_hooks_only (Grok's docs disagree which one holds it; it only tightens), top level
+  const at = toml.indexOf('\nallow_managed_hooks_only = true\n');
+  assert.ok(at > 0 && at < toml.indexOf('[features]'), toml);
+  assert.deepEqual(installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' }).changed, [], 'a second run changes nothing');
+  type Own = { uid: number; mode: number; link?: boolean };
+  const check = (owner: (f: string) => Own = rootOwned) => checkGrokSystem(SRC, { etc, owner, probes: false, platform: 'linux' });
+  assert.ok(check().ok, check().problems.join('\n'));
+  // not root's, writable, a link, edited, missing: each is a problem naming the file
+  const only = (path: string, v: Own) => (f: string) => (fwd(f) === fwd(path) ? v : rootOwned());
+  assert.match(check(only(p.requirements, { uid: 1000, mode: 0o644 })).problems.join('\n'), /requirements\.toml.*not owned by root/);
+  assert.match(check(only(p.requirements, { uid: 0, mode: 0o666 })).problems.join('\n'), /requirements\.toml.*writable/);
+  assert.match(check(only(p.requirements, { uid: 0, mode: 0o777, link: true })).problems.join('\n'), /requirements\.toml.*is a link/);
+  writeFileSync(p.requirements, toml.replace('writeback = false', 'writeback = true'));
+  assert.match(check().problems.join('\n'), /requirements\.toml is not what this checkout writes \(allow_managed_hooks_only, features\.writeback = false\)/);
+  rmSync(p.requirements);
+  assert.match(check().problems.join('\n'), /requirements\.toml is missing: run sudo/);
+  // a requirements.toml the installer did not write is left as it is
+  writeFileSync(p.requirements, '[features]\nfoo = 1\n');
+  const r = installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' });
+  assert.equal(r.ok, false);
+  assert.match(r.problems.join('\n'), /requirements\.toml.*not written by this installer/);
+  assert.equal(readFileSync(p.requirements, 'utf8'), '[features]\nfoo = 1\n');
 });

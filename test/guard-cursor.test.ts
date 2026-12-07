@@ -86,7 +86,7 @@ test('the shell fence: no seat writes Grok\'s hook, config, trust or disable fil
   for (const cmd of ['echo {} > ~/.grok/hooks/x.json', 'printf x >> ~/.grok/disabled-hooks', 'rm -rf ~/.grok/hooks',
     'cp evil.toml ~/.grok/config.toml', 'echo [x] > .grok/config.toml', 'cp h.json .cursor/hooks.json', 'echo x > "$GROK_HOME/config.toml"',
     'sed -i s/true/false/ ~/.grok/trusted_folders.toml', 'cd ~/.grok && rm -f hooks/cb-guard.json', 'cat ~/.grok/auth.json',
-    'echo x > /etc/grok/managed_config.toml', 'cp a.mjs /etc/grok/cb-guard/shim-cursor.mjs', 'rm -rf /etc/grok/cb-guard']) {
+    'echo x > /etc/grok/managed_config.toml', 'echo x > /etc/grok/requirements.toml', 'cp a.mjs /etc/grok/cb-guard/shim-cursor.mjs', 'rm -rf /etc/grok/cb-guard']) {
     assert.match(reason(run(shell(cmd), SEAT).out) ?? '', /^Blocked by role \(builder\): /, cmd);
   }
   // reading Grok's config, and words that only name it, pass
