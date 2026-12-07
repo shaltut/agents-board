@@ -82,6 +82,27 @@ test('#6841: a low job waits only for normal jobs of its own project', async () 
   assert.ok(JSON.stringify(help('run')).includes('--low'));
 });
 
+// R4 NO-GO #996: once its project's last normal job is claimed, an older low job is next: the queue and "ahead" say so
+test('#6841: the queue, ahead and job_move agree with the order one runner claims in', async () => {
+  const { sql, runner } = await setup();
+  const order = async () => (await sql`select cb.runner_queue() as q`)[0].q.waiting.map((w: any) => Number(w.id));
+  const claimAll = async () => { const got = []; for (let j; (j = (await runner`select cb.job_claim('pc', true) as j`)[0].j);) got.push(Number(j.id)); return got; };
+  const aLow = idOf(runCb(['run', 'test', '--sha', 'aaaaaaa', '--low', '--json'], demo));
+  const aNormal = idOf(runCb(['run', 'test', '--sha', 'bbbbbbb', '--json'], demo));
+  const bNormal = idOf(runCb(['run', 'test', '--sha', 'ccccccc', '--json'], other));
+  assert.deepEqual(await order(), [aNormal.id, aLow.id, bNormal.id]);
+  assert.equal(bNormal.ahead, 2);
+  assert.deepEqual(await claimAll(), [aNormal.id, aLow.id, bNormal.id]);
+
+  // an up among normal jobs moves it past the normal job before it, not past a low one it already goes before
+  const n1 = idOf(runCb(['run', 'test', '--sha', '1111111', '--json'], demo));
+  const low = idOf(runCb(['run', 'test', '--sha', '2222222', '--low', '--json'], demo));
+  const n2 = idOf(runCb(['run', 'test', '--sha', '3333333', '--json'], demo));
+  assert.equal((await sql`select cb.job_move(${n2.id}, 'up', 'ahmed') as r`)[0].r.moved, true);
+  assert.deepEqual(await order(), [n2.id, n1.id, low.id]);
+  assert.deepEqual(await claimAll(), [n2.id, n1.id, low.id]);
+});
+
 // R4 NO-GO #989: a normal job this runner cannot take (pinned to another) still holds the project's low job back
 test('#6841: a normal job pinned to another runner keeps a low job of its project waiting on every runner', async () => {
   const { runner, mac } = await setup();

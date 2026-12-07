@@ -7856,6 +7856,7 @@ drop function if exists cb._job_check cascade;
 drop function if exists cb._recipe_miss cascade;
 drop function if exists cb._recipe_takes cascade;
 drop function if exists cb._job_deferred cascade;
+drop function if exists cb._job_place cascade;
 drop function if exists cb._job_reply cascade;
 drop function if exists cb._lead_by_role cascade;
 drop function if exists cb._is_owner cascade;
@@ -8103,21 +8104,28 @@ begin
   end if;
 end $$;
 
--- #6841: a queued low job waits while a normal job of the same project is still queued. One predicate, so claim,
--- the queue page and "N ahead" agree. A running job is not waiting.
+-- #6841: a queued low job waits while a normal job of the same project is still queued (cb.job_claim). A running job is not waiting.
 create function cb._job_deferred(j cb.jobs) returns boolean language sql stable as $$
   select j.state = 'queued' and j.low and exists (
     select 1 from cb.jobs n where n.state = 'queued' and n.project = j.project and not n.low)
 $$;
+-- #6841: where a job comes in claim order: its key, but a low job not before its project's last queued normal job. Claiming
+-- that normal one frees the low job at its own older key, so it goes right after it. Order by (_job_place, low, key, id):
+-- the queue page, cb jobs and "N ahead" then list jobs as one runner claims them (R4 NO-GO #996).
+create function cb._job_place(j cb.jobs) returns bigint language sql stable as $$
+  select case when j.state = 'queued' and j.low then greatest(coalesce(j.pos, j.id), (
+    select max(coalesce(n.pos, n.id)) from cb.jobs n where n.state = 'queued' and n.project = j.project and not n.low))
+  else coalesce(j.pos, j.id) end
+$$;
 
--- What a new job is told about the queue (#4527): how many wait ahead of it in claim order (cb.job_claim: a low job
--- after the normal jobs of its project, then the lowest coalesce(pos, id), then id), and whether its project's jobs are held.
+-- What a new job is told about the queue (#4527): how many wait ahead of it in claim order (cb.job_claim: the lowest
+-- coalesce(pos, id), then id; #6841 a low job after its project's normal jobs, cb._job_place), and whether its project's jobs are held.
 create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
   select jsonb_build_object('id', j.id, 'pin', j.pin, 'pr', j.pr, 'train', j.train,
     -- #6388: a job pinned to another runner goes before a pinned job on its own runner, not on this one.
     -- #6841: except a normal job of a low job's project, wherever it is pinned: it is what the low job waits for
     'ahead', (select count(*)::int from cb.jobs x where x.state = 'queued'
-                 and (cb._job_deferred(x), coalesce(x.pos, x.id), x.id) < (cb._job_deferred(j), coalesce(j.pos, j.id), j.id)
+                 and (cb._job_place(x), x.low, coalesce(x.pos, x.id), x.id) < (cb._job_place(j), j.low, coalesce(j.pos, j.id), j.id)
                  and (j.pin is null or x.pin is null or x.pin = j.pin or (j.low and not x.low and x.project = j.project))),
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
@@ -8270,7 +8278,7 @@ declare p text := cb.read_project(project);
 begin
   return jsonb_build_object(
     'project', p, -- the name as the board resolved it (an alias, another case): cb matches recipes and runners by it (#4943)
-    'jobs', coalesce((select jsonb_agg(to_jsonb(j) order by cb._job_deferred(j), coalesce(j.pos, j.id), j.id) from cb.jobs j -- claim order (#4527, #6841)
+    'jobs', coalesce((select jsonb_agg(to_jsonb(j) order by cb._job_place(j), j.low, coalesce(j.pos, j.id), j.id) from cb.jobs j -- claim order (#4527, #6841)
                       where j.state in ('queued','running') and (p is null or j.project = p)), '[]'::jsonb),
     -- live, by the board's clock (#4943): cb jobs says it first
     'runners', coalesce((select jsonb_agg(jsonb_build_object('name', r.name, 'last_seen', r.last_seen, 'mode', r.mode, 'live', cb._runner_live(r), 'caps', r.caps,
@@ -8812,7 +8820,7 @@ begin
         least(r.slots, r.slots_set) as cap, least(r.db_lanes, r.lanes_set) as lanes
       from cb.runners r left join run on run.runner = r.name
     ), q as (
-      select x.*, row_number() over (order by cb._job_deferred(x), coalesce(x.pos, x.id), x.id)::int as place,
+      select x.*, row_number() over (order by cb._job_place(x), x.low, coalesce(x.pos, x.id), x.id)::int as place,
         exists (select 1 from cb.runner_recipes rr where rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe and rr.db) as db
       from cb.jobs x where x.state = 'queued'
     ), w as (
@@ -8907,8 +8915,9 @@ begin
     raise exception 'only Ahmed, the lead or an architect of % can move its jobs in the queue', j.project;
   end if;
   if j.state <> 'queued' then raise exception 'job #% is not waiting any more: it started or ended', id; end if;
+  -- #6841: a low job moves among low jobs and a normal one among normal ones: swapping keys across them moves nothing a runner sees
   select array_agg(x.id order by coalesce(x.pos, x.id), x.id), array_agg(coalesce(x.pos, x.id) order by coalesce(x.pos, x.id), x.id)
-    into ids, ks from cb.jobs x where x.state = 'queued' and (own or x.project = j.project);
+    into ids, ks from cb.jobs x where x.state = 'queued' and (own or x.project = j.project) and x.low = j.low;
   n := cardinality(ids); i := array_position(ids, j.id);
   k := case place when 'next' then 1 when 'back' then n when 'up' then greatest(i - 1, 1) else least(i + 1, n) end;
   if k <> i then
