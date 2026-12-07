@@ -437,7 +437,7 @@ export const grokSystemPaths = (etc = GROK_SYSTEM_DIR) => {
 /** #6899: the whole requirements.toml. Grok's features.writeback syncs a session's history to the vendor, and a seat's session
  *  carries board messages: off. Grok accepts the key only in this file (the lead's read of 26-config-reference.md), not in
  *  managed_config.toml; like it, the file is root-owned and --check compares every byte. */
-export const grokRequirementsToml = () => `${GROK_MARK}\n# Do not edit: --check compares every byte. Session history stays on this machine.\n[features]\nwriteback = false\n`;
+export const grokRequirementsToml = () => `${GROK_MARK}\n# Do not edit: --check compares every byte. Session history stays on this machine.\nallow_managed_hooks_only = true\n[features]\nwriteback = false\n`;
 /** The whole managed_config.toml: one catch-all PreToolUse group, node with the shim as its one argument (no shell). */
 export function grokSystemToml(etc = GROK_SYSTEM_DIR) {
   const p = grokSystemPaths(etc), q = (s) => JSON.stringify(fwd(s));
@@ -505,7 +505,7 @@ export function checkGrokSystem(srcDir, { etc = GROK_SYSTEM_DIR, platform = proc
   const drift = installGuard(srcDir, p.dir, { checkOnly: true, agents: ['cursor'] }).drift;
   for (const f of drift) problems.push(`${join(p.dir, f)} differs from this checkout: run ${fix}`);
   if (readText(p.config) !== grokSystemToml(etc)) problems.push(`${p.config} is not what this checkout writes (allow_managed_hooks_only, one catch-all hook, failClosed, timeout 30): run ${fix}`);
-  if (readText(p.requirements) !== grokRequirementsToml()) problems.push(`${p.requirements} is not what this checkout writes (features.writeback = false): run ${fix}`);
+  if (readText(p.requirements) !== grokRequirementsToml()) problems.push(`${p.requirements} is not what this checkout writes (allow_managed_hooks_only, features.writeback = false): run ${fix}`);
   let n = 0;
   if (probes && !problems.length) {
     const failures = agentProbeFailures('cursor', { argv: [p.node, p.shim] });

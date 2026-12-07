@@ -118,6 +118,9 @@ test('the installer also writes requirements.toml with features.writeback = fals
   assert.equal(toml, grokRequirementsToml());
   assert.match(toml, /^# Agents Board guard for Grok seats/);
   assert.match(toml, /\n\[features\]\nwriteback = false\n$/);
+  // both files carry allow_managed_hooks_only (Grok's docs disagree which one holds it; it only tightens), top level
+  const at = toml.indexOf('\nallow_managed_hooks_only = true\n');
+  assert.ok(at > 0 && at < toml.indexOf('[features]'), toml);
   assert.deepEqual(installGrokSystem(SRC, { etc, isRoot: true, platform: 'linux' }).changed, [], 'a second run changes nothing');
   type Own = { uid: number; mode: number; link?: boolean };
   const check = (owner: (f: string) => Own = rootOwned) => checkGrokSystem(SRC, { etc, owner, probes: false, platform: 'linux' });
@@ -128,7 +131,7 @@ test('the installer also writes requirements.toml with features.writeback = fals
   assert.match(check(only(p.requirements, { uid: 0, mode: 0o666 })).problems.join('\n'), /requirements\.toml.*writable/);
   assert.match(check(only(p.requirements, { uid: 0, mode: 0o777, link: true })).problems.join('\n'), /requirements\.toml.*is a link/);
   writeFileSync(p.requirements, toml.replace('writeback = false', 'writeback = true'));
-  assert.match(check().problems.join('\n'), /requirements\.toml is not what this checkout writes \(features\.writeback = false\)/);
+  assert.match(check().problems.join('\n'), /requirements\.toml is not what this checkout writes \(allow_managed_hooks_only, features\.writeback = false\)/);
   rmSync(p.requirements);
   assert.match(check().problems.join('\n'), /requirements\.toml is missing: run sudo/);
   // a requirements.toml the installer did not write is left as it is

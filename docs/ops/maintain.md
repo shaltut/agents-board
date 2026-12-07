@@ -296,7 +296,8 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
     Grok enforces the hooks of this root-owned file: `/hooks` cannot switch them off, `~/.grok/disabled-hooks` does not
     skip them, and they run before folder trust. The installer owns the whole file and refuses one it did not write.
     Every file and folder of the install must be a plain one: a link is refused by `--check`.
-  - `/etc/grok/requirements.toml` (#6899): `[features]` `writeback = false`. Grok's `features.writeback` syncs a session's
+  - `/etc/grok/requirements.toml` (#6899): `allow_managed_hooks_only = true` (also here: Grok's docs name both files for it,
+    and it only tightens) and `[features]` `writeback = false`. Grok's `features.writeback` syncs a session's
     history to the vendor, and a seat's session carries board messages; Grok accepts the key only in this file. Same
     rules as `managed_config.toml`: root-owned, written only if absent or written by this installer, byte-checked.
   `node kit/guard/install.mjs --check --agents cursor` (no sudo) checks that every file and every folder above it is
