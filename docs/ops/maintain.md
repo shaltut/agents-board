@@ -290,8 +290,11 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   - `/etc/grok/cb-guard/`: copies of `core.mjs`, `shim-cursor.mjs` and of the node that ran the installer, probed before
     the swap, root-owned, mode 0644/0755. The hook runs these copies, never the checkout or a node in the user's home,
     so nothing the seat's user can write sits between Grok and the shim.
-  - `/etc/grok/managed_config.toml`: `allow_managed_hooks_only = true` at the top (only this layer's hooks run: a nested
-    Grok, a project or a user hook cannot rewrite a call after the guard judged it), then one `[[hooks.PreToolUse]]`
+  - `/etc/grok/managed_config.toml`: `allow_managed_hooks_only = true` at the top (meant to make only this layer's hooks
+    run, so a nested Grok, a project or a user hook cannot rewrite a call after the guard judged it. The key is in the
+    config reference that ships with Grok (`26-config-reference.md`), not in the public docs.x.ai pages, which put
+    `managed_config.toml` at the lowest layer and let `requirements.toml` pin over it: until one Grok start on a
+    machine shows the user hooks stop, treat it as not yet proven), then one `[[hooks.PreToolUse]]`
     group, matcher `.*`, `command` the node copy, `args` the shim copy (no shell), `timeout = 30`, `failClosed = true`.
     Grok enforces the hooks of this root-owned file: `/hooks` cannot switch them off, `~/.grok/disabled-hooks` does not
     skip them, and they run before folder trust. The installer owns the whole file and refuses one it did not write.
@@ -323,8 +326,8 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   none. Not yet seen on a running seat: herdr's status for a Grok pane, delivery into the TUI, and Grok's usage-limit
   wording (no automatic backup switch for it yet). Residual: a user or project hook's `updatedInput` is applied after
   every handler ran, so it could rewrite a call the guard allowed; the fence keeps seats out of every `.grok` folder, and
-  `allow_managed_hooks_only = true` in `/etc/grok/requirements.toml` closes it fully (it also stops the owner's own
-  user hooks on that machine).
+  `allow_managed_hooks_only = true` is what should close it fully (it also stops the owner's own user hooks on that
+  machine); it is set in `managed_config.toml` and, if Grok's layers need it there, in `requirements.toml` (#6899).
   **A hand-run Grok on a machine with the Claude guard**: Grok also reads `~/.claude/settings.json` hooks, and the
   Claude shim reads Grok's shell tool as unknown; seats turn that off, a person's own Grok can set
   `GROK_CLAUDE_HOOKS_ENABLED=0` too.
