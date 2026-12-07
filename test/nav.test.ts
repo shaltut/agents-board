@@ -27,7 +27,7 @@ test('every page has its own g letter and its own digit; every page is on the he
   assert.deepEqual(inGroup('team'), ['Sessions', 'Huddles', 'Users']);
   assert.deepEqual(inGroup('knowledge'), ['Memory', 'Pages', 'History']); // Pages: every design and area page (#6858)
   assert.deepEqual(inGroup('machines'), ['Runners', 'Usage']);
-  assert.deepEqual(inGroup('settings'), ['Projects']); // the Projects list since #4559; a chosen project opens its settings
+  assert.deepEqual(inGroup('settings'), ['Projects', 'Roles']); // the Projects list since #4559 (a chosen project opens its settings); Roles since #6854
 });
 
 test('owner: the PC screen and the admin ahmed; nobody else', () => {

@@ -359,7 +359,7 @@ create function cb._role_names() returns text language sql stable as $$
 $$;
 -- the agent CLI the session runs (#4002); every session before it was claude
 alter table cb.sessions add column if not exists agent text not null default 'claude';
-select cb._ensure_check('cb.sessions', 'sessions_agent_check', $c$agent in ('claude','codex','opencode','opencode2','agy','pi')$c$);
+select cb._ensure_check('cb.sessions', 'sessions_agent_check', $c$agent in ('claude','codex','opencode','opencode2','agy','pi','cursor')$c$);
 -- the agent session in this pane (#4379), as its relay last saw it (Claude: the session id its SessionStart hook wrote
 -- with the endpoint). Another id in the same pane is another session: cb.inbox resets the row. Null (a row from before
 -- it, or one a cb iam just bound) takes the next id as it is
@@ -2014,7 +2014,7 @@ $$;
 -- not a model. cb.iam stores no model for it (the CLI says so); the digest and the squad drift read do not judge a row
 -- that already holds one.
 create function cb._agent_word(m text) returns boolean language sql immutable as $$
-  select lower(btrim(m, E' \t\r\n')) in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi')
+  select lower(btrim(m, E' \t\r\n')) in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor')
 $$;
 
 -- Bind a session (machine + herdr pane) to an actor. Machine names compare case-insensitively.
@@ -2029,8 +2029,8 @@ declare p text := cb.read_project(project);  -- unknown project raises; null kee
 begin
   -- #6247: an agent name is no model: stored as none (a refusal could leave a hand-started seat unbound at its next launch)
   if cb._agent_word(mo) then mo := null; end if;
-  if ag is not null and ag not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
-    raise exception 'agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', ag;
+  if ag is not null and ag not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor') then
+    raise exception 'agent must be one of claude, codex, opencode, opencode2, agy, pi, cursor (got %)', ag;
   end if;
   -- the repo is one of the project's (a one-repo project: main)
   if rp is not null then
@@ -3419,7 +3419,8 @@ begin
         'stage', case when cb._pipeline(t.project) then t.stage end, 'finish', case when cb._pipeline(t.project) and t.stage is not null then cb._finish_line(t) end,
         'review', cb._is_review(t.labels, t.title),
         'reviewed', case when t.status = 'done' and not cb._is_review(t.labels, t.title) then rd.id is not null end,
-        'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO', 'verdict', case when nw.newest then v.summary end)
+        'go', v.summary ~ '\mGO\M' and v.summary !~ 'NO[- ]?GO' and v.summary !~* 'withdr[ae]w', 'verdict', case when nw.newest then v.summary end,
+        'verdict_by', v.actor, 'verdict_at', v.at)
         order by t.id)
       from cb.tasks t
       -- the newest finished review of each PR link, by done_at to the millisecond (a tie keeps every tied one)
@@ -3429,7 +3430,7 @@ begin
                     and x.status = 'done' and cb._is_review(x.labels, x.title)
                     and x.updated_at > now() - interval '7 days') nw on nw.id = t.id
       left join (select i.id from cb._reviewed_ids(p) i(id)) rd on rd.id = t.id
-      left join lateral (select e.summary from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
+      left join lateral (select e.summary, e.actor, e.at from cb.events e where e.task_id = t.id and e.kind in ('done', 'note') and e.summary ~ '\mGO\M'
                           order by e.id desc limit 1) v on true
      where (p is null or t.project = p) and not off and cb._live(t.project) and cb._pr_no(t.links) is not null
        and (t.status not in ('done', 'cancelled') or t.updated_at > now() - interval '7 days')
@@ -5572,13 +5573,13 @@ $$;
 -- out: cb._agents_main is made further down, and a sql function is checked when it is made.
 create function cb._for_agents(labels text[]) returns text[] language sql immutable as $$
   select coalesce(array(select distinct substr(lower(l), 5) from unnest(labels) l
-                         where lower(l) like 'for:%' and substr(lower(l), 5) = any(array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']) order by 1), '{}')
+                         where lower(l) like 'for:%' and substr(lower(l), 5) = any(array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor']) order by 1), '{}')
 $$;
 
 -- #4593 review 100 F3: the seat a kept card waits for, in plain words: "a Codex seat", "an agy or Codex seat".
 create function cb._agents_words(ag text[]) returns text language sql immutable as $$
   select case when left(w, 1) in ('a', 'e', 'i', 'o', 'u') then 'an ' else 'a ' end || w || ' seat'
-    from (select string_agg(case x when 'claude' then 'Claude' when 'codex' then 'Codex' when 'opencode' then 'OpenCode' when 'opencode2' then 'OpenCode 2' when 'pi' then 'Pi' else x end, ' or ' order by n) w
+    from (select string_agg(case x when 'claude' then 'Claude' when 'codex' then 'Codex' when 'opencode' then 'OpenCode' when 'opencode2' then 'OpenCode 2' when 'pi' then 'Pi' when 'cursor' then 'Cursor' else x end, ' or ' order by n) w
             from unnest(ag) with ordinality u(x, n)) z
 $$;
 
@@ -6648,21 +6649,27 @@ begin
       if model is null or model !~ '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$' then
         raise exception '% model for pi must be provider/model, like anthropic/claude-sonnet-4-5', label;
       end if;
+    when 'cursor' then
+      -- #6639: the Grok build of the Cursor CLI takes its own and other vendors' ids (grok models): grok-4.7, claude-opus-5-5
+      if model is null or model !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' or lower(model) in ('opus', 'sonnet', 'haiku', 'fable') then
+        raise exception '% model for cursor must be a Grok model id like grok-4.7 (grok models lists them): letters, digits, . _ -, at most 64 characters, not opus, sonnet, haiku or fable', label;
+      end if;
     else
-      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', label, to_jsonb(agent);
+      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi, cursor (got %)', label, to_jsonb(agent);
   end case;
 end $$;
 
 -- The agents a seat may run as its main agent (#4332): the save gate's one list (_check_seat), read by the settings page
 -- (cb.squad_options). The launch gate is INSTALLED in cli/agents/index.ts; test/settings.test.ts fails when the two differ.
--- All six in every project (#4585 Q3024, #4817, #4964 Q3272).
-create function cb._agents_main() returns text[] language sql immutable as $$ select array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']::text[] $$;
+-- All seven in every project (#4585 Q3024, #4817, #4964 Q3272, #6639).
+create function cb._agents_main() returns text[] language sql immutable as $$ select array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor']::text[] $$;
 
 -- #4763: the effort levels each agent takes when a seat starts (cli/agents/effort.ts is the same list); none: no effort.
 create function cb._efforts() returns jsonb language sql immutable as $$
   select '{"claude": ["low", "medium", "high", "xhigh", "max"], "codex": ["low", "medium", "high", "xhigh", "max", "ultra"],
            "opencode": [], "opencode2": [], "agy": ["low", "medium", "high", "xhigh", "max"],
-           "pi": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]}'::jsonb
+           "pi": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+           "cursor": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]}'::jsonb
 $$;
 
 -- One effort of a role, seat or backup, for the agent it runs. effort is the value as given: a JSON null is refused too.
@@ -6685,8 +6692,8 @@ create function cb._check_seat(spec jsonb, ag text, mo text, label text) returns
 declare a text := ag; m text := mo; fb jsonb := '[]'; cnt int; x record; k text; pair text; pairs text[] := '{}';
 begin
   if spec ? 'agent' then
-    if jsonb_typeof(spec->'agent') is distinct from 'string' or spec->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
-      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', label, spec->'agent';
+    if jsonb_typeof(spec->'agent') is distinct from 'string' or spec->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor') then
+      raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi, cursor (got %)', label, spec->'agent';
     end if;
     a := spec->>'agent';
     -- only an agent cb can start: a seat saved for another would be refused by squad up and retried by the supervisor
@@ -6713,8 +6720,8 @@ begin
       if exists (select 1 from jsonb_object_keys(x.v) j where j not in ('agent', 'model', 'effort')) then
         raise exception '% has an unknown key: only agent, model and effort', k;
       end if;
-      if jsonb_typeof(x.v->'agent') is distinct from 'string' or x.v->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi') then
-        raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi (got %)', k, coalesce(x.v->'agent', 'null');
+      if jsonb_typeof(x.v->'agent') is distinct from 'string' or x.v->>'agent' not in ('claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor') then
+        raise exception '% agent must be one of claude, codex, opencode, opencode2, agy, pi, cursor (got %)', k, coalesce(x.v->'agent', 'null');
       end if;
       perform cb._check_model(x.v->>'agent', case when jsonb_typeof(x.v->'model') = 'string' then x.v->>'model' end, k);
       if x.v ? 'effort' then perform cb._check_effort(x.v->>'agent', x.v->'effort', k); end if;
@@ -6917,6 +6924,8 @@ begin
     -- #6854: a role the squad names no agent for runs the library's, saved here like an agent given (claude is never written)
     rv := cb._check_seat(case when r.value ? 'agent' then r.value else r.value || jsonb_build_object('agent', coalesce(lr.agent, 'claude')) end,
                          'claude', cb._role_model(r.key, coalesce(r.value->>'agent', lr.agent, 'claude')), r.key);
+    -- claude chosen for a role whose library agent is another is saved as claude, or the next save would put the library's back
+    if coalesce(lr.agent, 'claude') <> 'claude' and not rv ? 'agent' then rv := rv || jsonb_build_object('agent', 'claude'); end if;
     if jsonb_typeof(r.value->'machine') is distinct from 'string' or not (squad->'machines' ? (r.value->>'machine')) then
       raise exception '% machine is not in machines', r.key;
     end if;
@@ -7094,7 +7103,9 @@ end $$;
 -- each role's seats (its scope, letter, capabilities for CB_CAPS, default model)
 drop function if exists cb.role_library cascade;
 create function cb.role_library() returns jsonb language sql stable as $$
-  select coalesce(jsonb_agg(jsonb_build_object('name', r.name, 'caps', to_jsonb(r.caps), 'scope', r.scope, 'letter', r.letter, 'model', r.model, 'agent', r.agent, 'builtin', r.builtin)
+  select coalesce(jsonb_agg(jsonb_build_object('name', r.name, 'caps', to_jsonb(r.caps), 'scope', r.scope, 'letter', r.letter, 'model', r.model, 'agent', r.agent, 'builtin', r.builtin,
+                                               -- the projects whose saved squad lists it (#6854 slice 4: the Roles page)
+                                               'squads', coalesce((select jsonb_agg(pr.slug order by pr.slug) from cb.projects pr where coalesce(pr.squad -> 'roles' ? r.name, false)), '[]'))
                             order by array_position(array['lead','architect','owner','builder','reviewer','qa','investigator'], r.name), r.name), '[]')
     from cb.roles r
 $$;
@@ -7158,9 +7169,19 @@ begin
     if bad is not null then raise exception 'the squad of %: repo % would have builders but no reviewers. Keep a review role counting there first', sq, bad; end if;
   end loop;
   insert into cb.events (actor, project, kind, summary, data)
-    values (a, null, 'updated', 'role ' || n || ' set', jsonb_build_object('role', n, 'before', to_jsonb(old), 'caps', to_jsonb(c), 'scope', sc, 'letter', l, 'model', m, 'agent', ag));
+    values (a, null, 'updated', 'role ' || n || ' set', jsonb_build_object('role', n, 'before', case when old.name is not null then to_jsonb(old) end, 'caps', to_jsonb(c), 'scope', sc, 'letter', l, 'model', m, 'agent', ag));
   return jsonb_build_object('role', n, 'changed', true);
 end $$;
+
+-- #6854: a role's changes, newest first, for the Roles page: role_set and role_drop write each as an event with the row
+-- before (and, on a drop, the role's text), so no separate history table
+drop function if exists cb.role_history cascade;
+create function cb.role_history(name text) returns jsonb language sql stable as $$
+  select coalesce(jsonb_agg(jsonb_build_object('id', e.id, 'at', e.at, 'actor', e.actor, 'summary', e.summary,
+                                               'before', e.data -> 'before', 'after', e.data - 'before' - 'role') order by e.id desc), '[]')
+    from (select * from cb.events x where x.kind = 'updated' and x.data ->> 'role' = name
+             and x.summary in ('role ' || name || ' set', 'role ' || name || ' dropped') order by x.id desc limit 50) e
+$$;
 
 drop function if exists cb.role_drop cascade;
 create function cb.role_drop(name text, actor text default null) returns jsonb language plpgsql as $$
@@ -7192,7 +7213,7 @@ create function cb.squad_options() returns jsonb language sql stable as $$
     'roles', to_jsonb(array['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator']),
     'repo_bound_roles', to_jsonb(array['builder', 'reviewer']),
     'agents', (select jsonb_agg(jsonb_build_object('agent', g, 'main', g = any(cb._agents_main())) order by n)
-                 from unnest(array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']) with ordinality u(g, n)),
+                 from unnest(array['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor']) with ordinality u(g, n)),
     'claude_models', to_jsonb(array['opus', 'sonnet', 'haiku', 'fable']),
     'efforts', cb._efforts(),
     'machine_models', coalesce((select jsonb_object_agg(z.machine, z.agents) from
@@ -7207,7 +7228,8 @@ create function cb.squad_options() returns jsonb language sql stable as $$
                                    'opencode_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$',
                                    'opencode2_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$',
                                    'agy_model', '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$',
-                                   'pi_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$'),
+                                   'pi_model', '^[a-z0-9][a-z0-9._-]{0,31}/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$',
+                                   'cursor_model', '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'),
     'models_used', cb._models_used(),
     'library', cb.role_library(),  -- #6854
     'machines_used', coalesce((select jsonb_agg(distinct jsonb_build_object('key', m.key) || m.value)
@@ -10058,7 +10080,14 @@ create function cb._pr_builders(repo text, pr int, proj text, card bigint) retur
                                     and cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)))) x
 $$;
 
--- Record a verdict. The owner (his dashboard) records any kind; every other actor is a seat of the verdict's project
+-- #6671 (rv462, rv460): the builders of one PR, asked by cb tick only for a PR it is stuck on (cb.tick itself calls cb._pr_builders for none:
+-- at 10k cards it cost about 0.1 s a PR). project: the PR link's bare #N is read in it.
+drop function if exists cb.pr_builders cascade;
+create function cb.pr_builders(repo text, pr int, project text default null) returns text[] language sql stable as $$
+  select coalesce(cb._pr_builders(lower(trim($1)), $2, $3, null), '{}')
+$$;
+
+-- Record a verdict. The actor is a seat of the verdict's project
 -- (the card's, else the seat's own) and: GO a reviewer seat that did not build the PR and names its card (-t), NO-GO a
 -- reviewer seat, PASS a qa seat, WORDS the
 -- project's words seat (area words, or named WORDS@<machine>: there is no words role). repo null: the card's PR link.
@@ -10100,7 +10129,8 @@ begin
       raise exception '% is a qa seat''s or the QA architect''s (an architect seat bound with --area qa); % is %', k, a, coalesce('a ' || rl || ' seat', 'no seat with a role');
     elsif k = 'LEAD' and not cb._role_can(rl, 'lead') and not cb._role_can(rl, 'steer') then
       raise exception 'LEAD is the project lead''s or an architect seat''s; % is %', a, coalesce('a ' || rl || ' seat', 'no seat with a role');
-    elsif k = 'WORDS' and not (coalesce(cb._area(a), '') = 'words' or lower(split_part(a, '@', 1)) = 'words') then
+    -- #6671: exactly a seat (a session row) bound with --area words, or one named WORDS@<machine> (one @, upper case)
+    elsif k = 'WORDS' and not (cb.session_project_of(a) is not null and (coalesce(cb._area(a), '') = 'words' or a ~ '^WORDS@[^@]+$')) then
       raise exception 'WORDS is the words seat''s (bound with --area words, or named WORDS@<machine>); % is not it', a;
     end if;
     -- #6670: a GO counts toward a merge, so it is tied to a card: its project is the card's, and the card's holders are known
@@ -10286,6 +10316,236 @@ begin
   values (a, p, 'note', format('closing cards on their own PR''s merge: %s for %s%s', v, p,
           coalesce('; tags that pass the priority gate: ' || nullif(array_to_string(tg, ', '), ''), case when tg is not null then '; no tags pass the priority gate' else '' end)));
   return v;
+end $$;
+
+-- ---------------------------------------------------------------- Merge on green (#6646)
+-- The lead's cb merge-green merges a PR when its verdicts name the head GitHub reports now, a passed test job merged
+-- that exact head onto that exact main tip, nothing holds it and no exclusion applies. Off per project until Ahmed sets
+-- projects.merge_on_green. Never GitHub's merge ref (it can be built on an old main while GitHub says MERGEABLE): the job's
+-- merge_base and merge_head are what the runner itself merged (#6652, cb.job_set_merge); a job without them matches nothing.
+-- Those two columns are #6652's (PR 449). Added here too, idempotently and with the same type, so this section applies
+-- whichever of the two lands first; until the runner writes them, no job matches and nothing merges.
+alter table cb.projects add column if not exists merge_on_green jsonb;
+alter table cb.jobs add column if not exists merge_base text;
+alter table cb.jobs add column if not exists merge_head text;
+
+drop function if exists cb._glob_re cascade;
+drop function if exists cb.merge_green_set cascade;
+drop function if exists cb.merge_green_candidates cascade;
+drop function if exists cb.merge_check cascade;
+drop function if exists cb.merge_green_note cascade;
+drop function if exists cb.merge_green_lock cascade;
+
+-- a path glob as an anchored regex: ** any depth, * and ? inside one folder
+create function cb._glob_re(g text) returns text language sql immutable as $$
+  select '^' || replace(replace(replace(replace(regexp_replace(g, '([.+^$(){}|\[\]\\])', '\\\1', 'g'),
+           '**', E'\x01'), '*', '[^/]*'), '?', '[^/]'), E'\x01', '.*') || '$'
+$$;
+
+-- Ahmed's switch, from his dashboard. null: off. Otherwise {recipe, repos: {"owner/name": "<runner repo>"}, require: [PASS,
+-- WORDS], words_tag, allow: [P0, money, schema], schema_paths: [globs], method: merge|squash|rebase (squash)}.
+create function cb.merge_green_set(project text, settings jsonb, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); p text := cb.read_project(project); s jsonb := settings; k text; x text;
+begin
+  if p is null then raise exception 'project is required'; end if;
+  if not cb._is_owner(a) then raise exception 'only Ahmed turns merge on green on or changes it, from his dashboard'; end if;
+  if s is null or s = 'null'::jsonb then
+    update cb.projects pr set merge_on_green = null where pr.slug = p;
+    insert into cb.events (actor, project, kind, summary, data) values (a, p, 'updated', 'merge on green off', '{"merge_on_green": null}');
+    return null;
+  end if;
+  if jsonb_typeof(s) <> 'object' then raise exception 'the settings are one JSON object (cb help merge-green)'; end if;
+  for k in select jsonb_object_keys(s) loop
+    if k not in ('recipe', 'repos', 'require', 'words_tag', 'allow', 'schema_paths', 'method') then
+      raise exception 'unknown setting %: the settings are recipe, repos, require, words_tag, allow, schema_paths and method', k;
+    end if;
+  end loop;
+  if coalesce(s ->> 'recipe', '') !~ '^[A-Za-z0-9_.-]+$' then raise exception 'recipe is the runner recipe run with --pr (e.g. test)'; end if;
+  if jsonb_typeof(s -> 'repos') is distinct from 'object' or s -> 'repos' = '{}'::jsonb then
+    raise exception 'repos maps each GitHub repo to its runner repo, e.g. {"acme/app": "main"}';
+  end if;
+  for k, x in select e.key, e.value #>> '{}' from jsonb_each(s -> 'repos') e loop
+    if lower(k) !~ '^[a-z0-9_.-]+/[a-z0-9_.-]+$' then raise exception 'repos keys are GitHub owner/name, not "%"', k; end if;
+    if coalesce(x, '') = '' then raise exception 'repos["%"] is the runner repo its jobs run in (main for a one-repo project)', k; end if;
+  end loop;
+  if s ? 'require' and (jsonb_typeof(s -> 'require') <> 'array'
+      or exists (select 1 from jsonb_array_elements(s -> 'require') e where jsonb_typeof(e) <> 'string' or e #>> '{}' not in ('PASS', 'WORDS', 'LEAD'))) then
+    raise exception 'require is a list of PASS, WORDS and LEAD (a GO is always needed)';
+  end if;
+  if s ? 'allow' and (jsonb_typeof(s -> 'allow') <> 'array'
+      or exists (select 1 from jsonb_array_elements(s -> 'allow') e where jsonb_typeof(e) <> 'string' or e #>> '{}' not in ('P0', 'money', 'schema'))) then
+    raise exception 'allow is a list of P0, money and schema: the exclusions this project lifts';
+  end if;
+  if s ? 'schema_paths' and (jsonb_typeof(s -> 'schema_paths') <> 'array'
+      or exists (select 1 from jsonb_array_elements(s -> 'schema_paths') e where jsonb_typeof(e) <> 'string' or e #>> '{}' = '')) then
+    raise exception 'schema_paths is a list of path globs, e.g. ["db/**", "migrations/*.sql"]';
+  end if;
+  if s ? 'words_tag' and jsonb_typeof(s -> 'words_tag') not in ('string', 'null') then raise exception 'words_tag is one card tag, e.g. words'; end if;
+  if coalesce(s ->> 'method', 'squash') not in ('merge', 'squash', 'rebase') then raise exception 'method is merge, squash or rebase'; end if;
+  s := s || jsonb_build_object('repos', (select jsonb_object_agg(lower(e.key), e.value) from jsonb_each(s -> 'repos') e),
+    'method', coalesce(s ->> 'method', 'squash'), 'require', coalesce(s -> 'require', '[]'), 'allow', coalesce(s -> 'allow', '[]'),
+    'schema_paths', coalesce(s -> 'schema_paths', '[]'));
+  update cb.projects pr set merge_on_green = s where pr.slug = p;
+  insert into cb.events (actor, project, kind, summary, data) values (a, p, 'updated', 'merge on green set', jsonb_build_object('merge_on_green', s));
+  return s;
+end $$;
+
+-- The PRs cb merge-green looks at: those with a GO row of the project (last week, not withdrawn) in a repo the settings
+-- name. act: the caller is about to merge, so only the project's lead (or Ahmed) may.
+create function cb.merge_green_candidates(project text, actor text default null, act boolean default false) returns jsonb language plpgsql stable as $$
+#variable_conflict use_variable
+declare p text := cb.read_project(project); s jsonb;
+begin
+  if p is null then raise exception 'project is required'; end if;
+  if act and not (cb._is_lead(actor, p) or cb._is_owner(actor)) then
+    raise exception 'only the lead of % merges on green (% is not it); cb merge-green % without --go shows what it would do', p, actor, p;
+  end if;
+  select pr.merge_on_green into s from cb.projects pr where pr.slug = p;
+  return jsonb_build_object('project', p, 'settings', s, 'prs', coalesce((select jsonb_agg(jsonb_build_object('repo', d.repo, 'pr', d.pr) order by d.repo, d.pr)
+    from (select distinct v.repo, v.pr from cb.verdicts v
+           where v.project = p and v.kind = 'GO' and v.withdrawn_at is null and v.at > now() - interval '7 days' and s -> 'repos' ? v.repo) d), '[]'));
+end $$;
+
+-- May this PR merge now? facts: what GitHub says now ({state, draft, head, base_tip, base_ref, default_branch, mergeable,
+-- labels, files, files_total}). Every reason it may not is in why ({code, text}); ok when there is none. Fail closed: an
+-- unknown head or main tip, a base that is not the default branch (the runner merges onto that tip), an unlinked PR, a
+-- repo the settings do not name. GO, PASS and WORDS count from the project's rows only; a NO-GO from any. Holds and
+-- exclusions read every live card that links the PR by URL, in any project, review cards too. act: the caller merges,
+-- so it must be the project's lead.
+create function cb.merge_check(repo text, pr int, facts jsonb, actor text default null, act boolean default false) returns jsonb language plpgsql stable as $$
+#variable_conflict use_variable
+declare r text := lower(trim(coalesce(repo, ''))); f jsonb := coalesce(facts, '{}'); p text; s jsonb; n int;
+        head text := lower(coalesce(f ->> 'head', '')); main text := lower(coalesce(f ->> 'base_tip', ''));
+        why jsonb := '[]'; cards bigint[] := '{}'; held bigint[] := '{}'; vl jsonb; counted jsonb; go_id bigint; j bigint;
+        waiting bigint; rk text; files text[]; total int; builders text[]; gone text[];
+begin
+  <<checks>> begin
+    select count(*) into n from cb.projects x where x.merge_on_green -> 'repos' ? r;
+    if n = 0 then why := why || jsonb_build_object('code', 'off', 'text', format('merge on green is off for %s', r)); exit checks; end if;
+    if n > 1 then why := why || jsonb_build_object('code', 'ambiguous', 'text', format('two projects name %s in their merge on green settings', r)); exit checks; end if;
+    select x.slug, x.merge_on_green into p, s from cb.projects x where x.merge_on_green -> 'repos' ? r;
+    rk := s -> 'repos' ->> r;
+    if head !~ '^[0-9a-f]{40}$' then why := why || jsonb_build_object('code', 'unknown_head', 'text', 'GitHub''s head of it is unknown'); exit checks; end if;
+    if main !~ '^[0-9a-f]{40}$' then why := why || jsonb_build_object('code', 'unknown_main', 'text', 'the tip of its base branch is unknown'); exit checks; end if;
+    if f ->> 'state' is distinct from 'OPEN' then
+      why := why || jsonb_build_object('code', 'not_open', 'text', format('it is %s, not open', lower(coalesce(f ->> 'state', 'unknown')))); exit checks;
+    end if;
+    select coalesce(array_agg(distinct t.id order by t.id), '{}') into cards from cb.tasks t
+     where t.project = p and t.status <> 'cancelled' and not cb._is_review(t.labels, t.title)
+       and (cb._is_pr_link(t.links ->> 'pr', r, pr, p, t.project)
+            or exists (select 1 from cb.task_parts tp where tp.task_id = t.id and cb._is_pr_link(tp.pr, r, pr, p, t.project)));
+    if cardinality(cards) = 0 then why := why || jsonb_build_object('code', 'no_card', 'text', 'no card links it, so its priority and tags are unknown'); end if;
+    -- a hold or exclusion anywhere on the board stops it: the project's cards, its review cards, another project's card
+    select coalesce(array_agg(distinct t.id order by t.id), '{}') into held from cb.tasks t
+     where t.status <> 'cancelled'
+       and (cb._is_pr_link(t.links ->> 'pr', r, pr, p, t.project)
+            or exists (select 1 from cb.task_parts tp where tp.task_id = t.id and cb._is_pr_link(tp.pr, r, pr, p, t.project)));
+    if coalesce(f ->> 'base_ref', '') = '' or f ->> 'base_ref' is distinct from f ->> 'default_branch' then
+      why := why || jsonb_build_object('code', 'base_not_default', 'text', format('it merges into %s, not the default branch %s (the test run merges onto the default branch)',
+        coalesce(nullif(f ->> 'base_ref', ''), 'an unknown branch'), coalesce(nullif(f ->> 'default_branch', ''), 'unknown')));
+    end if;
+    if coalesce((f ->> 'draft')::boolean, false) then why := why || jsonb_build_object('code', 'draft', 'text', 'it is a draft'); end if;
+    if exists (select 1 from jsonb_array_elements_text(coalesce(f -> 'labels', '[]')) l where lower(l) = 'hold') then
+      why := why || jsonb_build_object('code', 'hold_label', 'text', 'it has the hold label on GitHub');
+    end if;
+    if f ->> 'mergeable' = 'CONFLICTING' then why := why || jsonb_build_object('code', 'conflicting', 'text', 'it conflicts with its base'); end if;
+    vl := cb.verdict_list(r, pr, head);
+    -- verdict_list counts every project's rows; here only this project's seats vouch (a NO-GO from anyone still stops it)
+    -- #6714: the builder check of cb.verdict_add runs again now: a reviewer who became a builder of the PR after its GO (took the
+    -- build card, was named its crew builder) no longer vouches for it
+    builders := cb._pr_builders(r, pr, p, null);
+    gone := coalesce((select array_agg(distinct x ->> 'actor') from jsonb_array_elements(vl -> 'rows') x
+                       where x ->> 'kind' = 'GO' and x ->> 'state' = 'current' and x ->> 'project' = p and (x ->> 'actor') = any(builders)), '{}');
+    counted := coalesce((select jsonb_agg(distinct x ->> 'kind') from jsonb_array_elements(vl -> 'rows') x
+                          where x ->> 'state' = 'current' and x ->> 'project' = p and x ->> 'kind' <> 'NO-GO'
+                            and x ->> 'kind' <> 'FAIL'
+                            and not (x ->> 'kind' in ('GO', 'LEAD') and (jsonb_array_length(vl -> 'nogo') > 0 or (x ->> 'actor') = any(builders)))
+                            and not (x ->> 'kind' = 'PASS' and jsonb_array_length(vl -> 'fail') > 0)), '[]');
+    if not counted ? 'GO' then why := why || jsonb_build_object('code', 'go_missing', 'text', format('no GO counts at head %s', left(head, 10))); end if;
+    if cardinality(gone) > 0 and not counted ? 'GO' then -- a builder's GO is said only when no other GO stands
+      why := why || jsonb_build_object('code', 'go_builder', 'text', format('%s built it, so its GO does not count', array_to_string(gone, ', ')));
+    end if;
+    why := why || coalesce((select jsonb_agg(jsonb_build_object('code', 'missing_' || k, 'text', format('no %s at head %s', k, left(head, 10))))
+                              from jsonb_array_elements_text(s -> 'require') k where not counted ? k), '[]');
+    if coalesce(s ->> 'words_tag', '') <> '' and not (s -> 'require') ? 'WORDS' and not counted ? 'WORDS'
+       and exists (select 1 from cb.tasks t where t.id = any(cards) and (s ->> 'words_tag') = any(t.labels)) then
+      why := why || jsonb_build_object('code', 'missing_WORDS', 'text', format('its card is tagged %s: no WORDS at head %s', s ->> 'words_tag', left(head, 10)));
+    end if;
+    -- #6738: QA's FAIL at the head, from any project's QA, stops it as a NO-GO does (and cancels the PASS above)
+    if jsonb_array_length(vl -> 'fail') > 0 then
+      why := why || jsonb_build_object('code', 'qa_fail', 'text', format('FAIL at the head (verdict %s)', (select string_agg('#' || x, ', ') from jsonb_array_elements_text(vl -> 'fail') x)));
+    end if;
+    if jsonb_array_length(vl -> 'nogo') > 0 then
+      why := why || jsonb_build_object('code', 'nogo', 'text', format('NO-GO at the head (verdict %s)', (select string_agg('#' || x, ', ') from jsonb_array_elements_text(vl -> 'nogo') x)));
+    end if;
+    select max((x ->> 'id')::bigint) into go_id from jsonb_array_elements(vl -> 'rows') x
+     where x ->> 'kind' = 'GO' and x ->> 'state' = 'current' and x ->> 'project' = p and counted ? 'GO' and not ((x ->> 'actor') = any(builders));
+    if exists (select 1 from cb.tasks t where t.id = any(held) and (t.status = 'blocked' or t.labels && array['hold', 'gated'])) then
+      why := why || jsonb_build_object('code', 'hold', 'text', 'a card of it is on hold (tagged hold or gated, or blocked)');
+    end if;
+    if not (s -> 'allow') ? 'P0' and exists (select 1 from cb.tasks t where t.id = any(held) and t.priority = 'P0') then
+      why := why || jsonb_build_object('code', 'p0', 'text', 'a card of it is P0: a person merges it');
+    end if;
+    if not (s -> 'allow') ? 'money' and exists (select 1 from cb.tasks t where t.id = any(held) and 'money' = any(t.labels)) then
+      why := why || jsonb_build_object('code', 'money', 'text', 'a card of it is tagged money: a person merges it');
+    end if;
+    if not (s -> 'allow') ? 'schema' then
+      files := array(select jsonb_array_elements_text(coalesce(f -> 'files', '[]')));
+      total := case when f ? 'files' and f ->> 'files_total' ~ '^[0-9]+$' then (f ->> 'files_total')::int end;
+      if exists (select 1 from cb.tasks t where t.id = any(held) and 'schema' = any(t.labels))
+         or exists (select 1 from unnest(files) fl, jsonb_array_elements_text(s -> 'schema_paths') g where fl ~ cb._glob_re(g)) then
+        why := why || jsonb_build_object('code', 'schema', 'text', 'it changes the schema (a card tagged schema, or a file under schema_paths): a person merges it');
+      elsif jsonb_array_length(s -> 'schema_paths') > 0 and (total is null or total > cardinality(files)) then
+        why := why || jsonb_build_object('code', 'files_unknown', 'text', 'GitHub did not list all its files, so a schema change cannot be ruled out');
+      end if;
+    end if;
+    select max(x.id) into j from cb.jobs x
+     where x.project = p and x.repo = rk and x.recipe = s ->> 'recipe' and x.pr = pr and x.state = 'passed'
+       and x.merge_base = main and x.merge_head = head;
+    if j is null then
+      why := why || jsonb_build_object('code', 'job_missing',
+        'text', format('no passed test run of %s that merged head %s onto main %s', s ->> 'recipe', left(head, 10), left(main, 10)));
+      select max(x.id) into waiting from cb.jobs x
+       where x.project = p and x.repo = rk and x.recipe = s ->> 'recipe' and x.pr = pr and x.state in ('queued', 'running');
+    end if;
+    if act and not (cb._is_lead(actor, p) or cb._is_owner(actor)) then
+      why := why || jsonb_build_object('code', 'not_lead', 'text', format('only the lead of %s merges on green', p));
+    end if;
+  end checks;
+  return jsonb_build_object('ok', jsonb_array_length(why) = 0, 'project', p, 'repo', r, 'pr', pr, 'head', nullif(head, ''), 'main', nullif(main, ''),
+    'cards', to_jsonb(cards), 'verdict', go_id, 'job', j, 'job_waiting', waiting, 'recipe', s ->> 'recipe', 'repo_key', rk,
+    'method', s ->> 'method', 'why', why);
+end $$;
+
+-- A merge on green, or a refusal at the last check, as a note on each card of the PR (the lead's, or Ahmed's).
+create function cb.merge_green_note(project text, cards jsonb, summary text, data jsonb default '{}', actor text default null) returns int language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); p text := cb.read_project(project); n int;
+begin
+  if not (cb._is_lead(a, p) or cb._is_owner(a)) then raise exception 'only the lead of % merges on green', p; end if;
+  insert into cb.events (actor, project, task_id, kind, summary, data)
+  select a, p, t.id, 'note', summary, jsonb_build_object('merge_green', coalesce(data, '{}'))
+    from cb.tasks t where t.project = p and t.id in (select (e #>> '{}')::bigint from jsonb_array_elements(coalesce(cards, '[]')) e);
+  get diagnostics n = row_count;
+  return n;
+end $$;
+
+-- The lock merge:<repo> for one pass (rv448 S1). lock_take re-enters for its own holder, so a second pass of the same
+-- lead would merge alongside the first; here a lock the caller already holds or waits for is reported, not taken
+-- (fresh false), under lock_take's own advisory lock, with no clocks. A crashed pass leaves it held: cb lock release.
+create function cb.merge_green_lock(repo text, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(actor); r text := lower(trim(coalesce(repo, ''))); n text := 'merge:' || r; p text;
+begin
+  select x.slug into p from cb.projects x where x.merge_on_green -> 'repos' ? r limit 1;
+  if p is null then raise exception 'merge on green is off for %', r; end if;
+  if not (cb._is_lead(a, p) or cb._is_owner(a)) then raise exception 'only the lead of % merges on green', p; end if;
+  perform pg_advisory_xact_lock(hashtext('cb.lock:' || n));
+  if exists (select 1 from cb.locks l where l.name = n and l.actor = a) then
+    return coalesce(cb.lock_queue(n) -> 0, '{}') || jsonb_build_object('name', n, 'fresh', false);
+  end if;
+  return cb.lock_take(n, a) || jsonb_build_object('fresh', true);
 end $$;
 
 -- ---------------------------------------------------------------- Host health (#6867)

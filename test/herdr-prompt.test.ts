@@ -6,6 +6,7 @@ import { PROMPT_MAX_BYTES, promptParts, refuseTooBig, sendInParts, Undeliverable
 import { createCodexAdapter } from '../cli/agents/codex.ts';
 import { createAgyAdapter } from '../cli/agents/agy.ts';
 import { createPiAdapter } from '../cli/agents/pi.ts';
+import { createCursorAdapter } from '../cli/agents/cursor.ts';
 import type { AgentAdapter, SeatHandle } from '../cli/agents/types.ts';
 
 const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
@@ -78,7 +79,7 @@ test('sendInParts: in order, stops at a throw, the first unconfirmed result is r
 type Res = { status: number | null; stdout?: string; stderr?: string; error?: Error };
 const seat = (agent: SeatHandle['agent']): SeatHandle => ({ machine: 'testbox', pane: 'p1', herdrName: 'demo-b1', agent });
 const adapters: [string, (run: (m: string | null, a: string[], t?: number) => Res) => AgentAdapter][] = [
-  ['codex', (run) => createCodexAdapter(run as any)], ['agy', (run) => createAgyAdapter(run as any)], ['pi', (run) => createPiAdapter(run as any)]];
+  ['codex', (run) => createCodexAdapter(run as any)], ['agy', (run) => createAgyAdapter(run as any)], ['pi', (run) => createPiAdapter(run as any)], ['cursor', (run) => createCursorAdapter(run as any)]];
 
 for (const [kind, make] of adapters) {
   test(`${kind} deliver: a 200 KB read goes as parts in order, every herdr argument under the cap`, async () => {
