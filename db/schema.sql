@@ -7827,6 +7827,7 @@ drop function if exists cb._runner_live cascade;
 drop function if exists cb._need_runner cascade;
 drop function if exists cb._need_seat cascade;
 drop function if exists cb._train_check cascade;
+drop function if exists cb._train_link cascade;
 drop function if exists cb.job_get cascade;
 drop function if exists cb.jobs_list cascade;
 drop function if exists cb.jobs_ended cascade;
@@ -8543,6 +8544,19 @@ begin
   return to_jsonb(j) || jsonb_build_object('db', d);
 end $$;
 
+-- #6683: this link is one PR of the train, in the job's repo. A one-repo job (repo main) matches the number in any
+-- spelling cb._pr_ref reads: that project's single GitHub repo is not named main. A job in a named repo matches a link
+-- that names it (owner/<repo>#N or .../<repo>/pull/N). The same number in another repo is a different PR. A bare #N
+-- names no repo: it counts on the card, and on a part only when that part's repo is the job's. A part's pr is read
+-- the same way (it was ignored, so a card whose PR lives only on a part got no note).
+create function cb._train_link(link text, part_repo text, job_repo text, train int[]) returns boolean language sql immutable as $$
+  select ref.n = any(train)
+     and (job_repo = 'main'
+          or split_part(ref.ref, '/', 2) = job_repo || '#' || ref.n
+          or (ref.ref !~ '/' and (part_repo is null or part_repo = job_repo)))
+    from (select cb._pr_ref(link) as ref, substring(cb._pr_ref(link) from '#([0-9]+)$')::int as n) ref
+$$;
+
 create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text) returns boolean language plpgsql as $$
 #variable_conflict use_variable
 declare j cb.jobs; hit text;
@@ -8556,15 +8570,18 @@ begin
   where x.id = job_finish.id and x.state = 'running' and x.runner = job_finish.runner returning x.* into j;
   if not found then return false; end if;
   perform cb._job_tell(j, true);
-  -- #6647: one result for the whole train, linked from the card of every PR in it (a card of the job's project whose PR link is
-  -- #<n>, <n> or .../pull/<n>). The state and where to read it only: the summary is the job's output and stays off the cards.
+  -- #6647: one result for the whole train, linked from the card of every PR in it. #6683: the link's repo too, and a
+  -- part's pr, so the same number in another repo of the project is not this train. The state and where to read it only:
+  -- the summary is the job's output and stays off the cards.
   -- Best effort, like the message: a card that cannot take the note must not take the result back
   if j.train is not null then
     begin
       perform cb.log(j.project, format('train job #%s (train %s) %s: cb job show %s', j.id, array_to_string(j.train, ','), j.state, j.id),
                      t.id::text, jsonb_build_object('job', j.id), 'runner')
          from cb.tasks t
-        where t.project = j.project and substring(t.links ->> 'pr' from '(?:^#?|/pull/)([0-9]{1,9})/?$')::int = any(j.train);
+        where t.project = j.project
+          and (cb._train_link(t.links ->> 'pr', null, j.repo, j.train)
+               or exists (select 1 from cb.task_parts p where p.task_id = t.id and cb._train_link(p.pr, p.repo, j.repo, j.train)));
     exception when others then null;
     end;
   end if;

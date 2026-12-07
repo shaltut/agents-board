@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { postgres, freshDb, TEST_URL } from './helpers.ts';
 import { runCb } from './cb-run.ts';
 import { help } from '../cli/help.ts';
-import { jobsCmd, runCmd } from '../cli/jobs.ts';
+import { ghPrFileArgs, jobsCmd, runCmd } from '../cli/jobs.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -90,6 +90,32 @@ test('a retry keeps the train; the result message and every card linked to a tra
   assert.match(told[0]?.summary ?? '', new RegExp(`job #${r.id} test at train 12,13: passed`));
   const again = (await sql`select cb.job_retry(${r.id}, 'B1@mac') as r`)[0].r;
   assert.deepEqual((await sql`select train from cb.jobs where id = ${again.id}`)[0].train, [12, 13]);
+});
+
+test('#6683: listing a PR\'s files names the project\'s GitHub repo when one is given', () => {
+  assert.deepEqual(ghPrFileArgs(12), ['pr', 'view', '12', '--json', 'files', '--jq', '.files[].path']);
+  assert.deepEqual(ghPrFileArgs(12, 'acme/api'), ['pr', 'view', '12', '--repo', 'acme/api', '--json', 'files', '--jq', '.files[].path']);
+});
+
+test('#6683: a train in one repo notes that repo\'s cards, and a part\'s pr, not the same number in another repo', async () => {
+  const { sql, runner } = await setup();
+  await sql`insert into cb.runner_recipes (runner, project, repo, recipe, params, db) values ('pc', 'demo', 'api', 'test', '{}', false)`;
+  const [{ a }] = await sql`insert into cb.tasks (project, title, links) values ('demo', 'api 12', '{"pr": "https://github.com/acme/api/pull/12"}') returning id as a`;
+  const [{ b }] = await sql`insert into cb.tasks (project, title, links) values ('demo', 'web 12', '{"pr": "https://github.com/acme/web/pull/12"}') returning id as b`;
+  const [{ c }] = await sql`insert into cb.tasks (project, title) values ('demo', 'api part 13') returning id as c`;
+  await sql`insert into cb.task_parts (task_id, repo, stage, pr) values (${c}, 'api', 'build', 'https://github.com/acme/api/pull/13')`;
+  const [{ d }] = await sql`insert into cb.tasks (project, title) values ('demo', 'web part 13') returning id as d`;
+  await sql`insert into cb.task_parts (task_id, repo, stage, pr) values (${d}, 'web', 'build', 'https://github.com/acme/web/pull/13')`;
+  const r = (await sql`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', 'api', null, null,
+                        train => '[12,13]'::jsonb, train_files => ${sql.json(files)}::jsonb) as r`)[0].r;
+  await runner`select cb.job_claim('pc', true)`;
+  await runner`select cb.job_finish(${r.id}, 'pc', 'passed', 0, 'train PR #12, #13 on main abc: 3 passed, 0 failed')`;
+  const notes = async (t: number) => (await sql`select summary from cb.events where task_id = ${t} and kind = 'note'`).map((e: any) => e.summary);
+  const want = `train job #${r.id} (train 12,13) passed: cb job show ${r.id}`;
+  assert.deepEqual(await notes(a), [want], 'the api card');
+  assert.deepEqual(await notes(b), [], 'the same number in web');
+  assert.deepEqual(await notes(c), [want], 'a part pr of this repo');
+  assert.deepEqual(await notes(d), [], 'a part pr of the other repo');
 });
 
 test('cb run --train lists each PR\'s files, queues the train and says so; an overlap never reaches the queue', async () => {

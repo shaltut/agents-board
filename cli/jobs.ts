@@ -2,6 +2,7 @@
 import { execFile } from 'node:child_process';
 import { call } from './board.ts';
 import { gb } from './free-memory.ts';
+import { prRef } from './tick.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const MAX_WAIT_MS = 30 * 60_000;
@@ -48,11 +49,17 @@ const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 
 const sha7 = (j: any) => (Array.isArray(j.train) ? `train ${j.train.join(',')}` : j.pr ? `PR #${j.pr}` : String(j.sha).slice(0, 7));
 
-/** #6647: the files a pull request changes, as GitHub lists them (gh, in the repo of the current folder). The board refuses a train
- *  whose PRs share one; the runner checks again from git, so a list GitHub cuts short is caught there. */
-function ghPrFiles(n: number): Promise<string[]> {
+/** #6647: the files a pull request changes, as GitHub lists them. #6683: --repo when the project names one
+ *  (GITHUB_REPO_<PROJECT>), so a seat whose folder is another checkout does not list that folder's PR. Without it, gh
+ *  uses the current folder, as before. The board refuses a train whose PRs share a file; the runner checks again from git. */
+export function ghPrFileArgs(n: number, repo?: string): string[] {
+  const args = ['pr', 'view', String(n), '--json', 'files', '--jq', '.files[].path'];
+  if (repo) args.splice(3, 0, '--repo', repo);
+  return args;
+}
+function ghPrFiles(n: number, repo?: string): Promise<string[]> {
   return new Promise((ok, fail) => {
-    execFile('gh', ['pr', 'view', String(n), '--json', 'files', '--jq', '.files[].path'], { timeout: 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (e, out, err) => {
+    execFile('gh', ghPrFileArgs(n, repo), { timeout: 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (e, out, err) => {
       if (e) fail(new Error(String(err || e.message).trim().split('\n')[0] || 'gh failed'));
       else ok(String(out).split('\n').map((l) => l.trim()).filter(Boolean));
     });
@@ -121,8 +128,9 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   let trainArgs = {};
   if (train) {
     const files: Record<string, string[]> = {};
+    const repo = prRef('#1', o.project)?.repo; // #6683: the project's GitHub repo, when it is named; else the current folder
     for (const n of train) {
-      try { files[n] = await (o.prFiles ?? ghPrFiles)(Number(n)); } catch (e: any) {
+      try { files[n] = await (o.prFiles ?? ((k: number) => ghPrFiles(k, repo)))(Number(n)); } catch (e: any) {
         throw new Error(`could not list the files of PR #${n} (${e?.message ?? e}): run cb run --train from a checkout of the repo, with gh signed in`);
       }
     }
