@@ -1868,9 +1868,9 @@ function programVariables(command) {
   return vars;
 }
 const RECURSIVE = /^(?:-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive)$/, RECURSIVE_PS = /^-recurse$/i;
-// a substitution's opener and the command it runs: $(git ls-files) runs git and names files, while what is left of
-// $(which gh), $(printf /usr/bin/gh) or $(realpath "$(which gh)") still names the program
-const SUB_COMMAND = /(?:\$\(|[$\x60])\s*[\w./-]*/g;
+// a substitution's opener (or && || ; | inside it) and the command it runs: $(git ls-files) and $(cd sub && git rev-parse ...)
+// run git and name files, while what is left of $(which gh), $(printf /usr/bin/gh) or $(realpath "$(which gh)") names the program
+const SUB_COMMAND = /(?:\$\(|[$\x60;]|&&|\|\|?)\s*[\w./-]*/g;
 function renamedProgram(w, i, vars = new Set()) {
   if (!isCommandWord(w, i)) return null; // apt-get install git gh names packages
   const maker = RENAME_LINKS.has(cmdName(w[i])), install = cmdName(w[i]) === 'install';

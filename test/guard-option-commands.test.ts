@@ -100,6 +100,7 @@ test('ln, cp, mv, install, rsync, Copy-Item, New-Item and mklink: git, gh or az 
     'cp "$(printf /usr/bin/gh)" /tmp/g',
     'cp "$(echo /usr/bin/gh)" /tmp/g',
     'ln -s "`echo /usr/bin/git`" /tmp/g',
+    'cp "$(cd /tmp && which gh)" /tmp/g',
   ]) {
     for (const role of ['builder', 'reviewer', 'lead']) {
       const v = sh(c, role);
@@ -171,6 +172,9 @@ test('ordinary man, apt-get, ln, cp, mv and the like stay allowed', () => {
     'cp x "$(cd sub && git rev-parse --show-toplevel)/src/a.ts"',
     'cp $(git ls-files) /tmp/out/',
     'cp $(git ls-files) out',
+    // PR 587 review (R1 at ed963696, MEDIUM): each command in the substitution is run there, the first or after && || ; |
+    'cp "$(cd sub && git rev-parse --show-toplevel)/src/a.ts" out',
+    'cp "$(cd sub; git ls-files | head -1)" out',
   ]) {
     assert.equal(sh(c).allow, true, `${c}: ${sh(c).reason}`);
   }
