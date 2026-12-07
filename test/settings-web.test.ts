@@ -354,3 +354,11 @@ test('actorLabel: the lead by the sessions\' lead flag, not the orch@ name', () 
   assert.equal(actorLabel('orch@pc'), 'The lead', 'no sessions read yet: the old name rule');
   assert.equal(actorLabel('board', leads), 'board');
 });
+
+// #6875: the Switches panel keeps its drafts (the close-on-merge tags, the WIP limit) when another tab is shown: it stays
+// mounted and is hidden, so its state does not go with an unmount
+test('#6875: the Switches panel stays mounted when another settings tab is shown', () => {
+  const page = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
+  assert.doesNotMatch(page, /tab === 'switches' && <Switches/, 'Switches is unmounted with its tab: its drafts are lost');
+  assert.match(page, /hidden=\{tab !== 'switches'\}[^\n]*>\s*<Switches /, 'Switches sits in a panel hidden when its tab is not shown');
+});

@@ -158,7 +158,8 @@ function ProjectSettings({ project }: { project: string }) {
             )}
           </Section>
         )}
-        {tab === 'switches' && <Switches project={project} page={data} />}
+        {/* #6875: kept mounted and hidden, so a typed tags list or WIP limit survives a switch to another tab */}
+        <div hidden={tab !== 'switches'}><Switches project={project} page={data} /></div>
         {tab === 'role-text' && (
           <Section id="role-text" title="Role text" who="owner"
             intro="What each role is told when its seat starts: this project's own rules and who its seats ask first. Seats already running read a change the next time they read their role.">
