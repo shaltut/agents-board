@@ -8890,13 +8890,13 @@ function psCodeStrings(text) {
   }
   if (!carriers) return null;
   for (const [, , key, kind] of refs) if (kind === 'bare') bump(used, key);
-  const edits = [];
+  const edits = [], setsNames = subexpr || PS_SETS_NAME.test(unmasked); // (once: not per variable)
   for (const [a, b, key, kind] of refs) {
     if (PS_CONSTS.has(key)) continue;
     const value = vars.get(key);
     // known only if every $name outside a string is an assignment of it or a carrier's use: one used any other way (foreach ($s in ..),
     // $s, $t = .., a call's argument) may be written there
-    if (subexpr || PS_SETS_NAME.test(unmasked) || typeof value !== 'string' || (seen.get(key) ?? 0) !== (assigns.get(key) ?? 0) + (used.get(key) ?? 0)
+    if (setsNames || typeof value !== 'string' || (seen.get(key) ?? 0) !== (assigns.get(key) ?? 0) + (used.get(key) ?? 0)
       || (bare.get(key) ?? 0) !== (shAssigns.get(key) ?? 0)) return PS_UNREAD;
     // inside a longer double-quoted string the text goes in as it is, when it holds nothing that string would read
     if (kind === 'inner') { if (/["$`\\]/.test(value)) return PS_UNREAD; edits.push([a, b, value]); continue; }
@@ -8947,7 +8947,7 @@ function evaluateOne(req) {
       // as if typed; a payload the guard cannot read refuses. Each payload goes through this again, a few levels down and a
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
-      let unreadVar = false; // #6628
+      let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
       const judge = (command, depth) => {
       const spellings = readings(command, shell).flatMap((r) => unredirected(r)); // #4776, #4803
       for (const written of spellings) {
@@ -8984,7 +8984,8 @@ function evaluateOne(req) {
         if (role) {
           const ps = psCodeStrings(written);
           if (ps === PS_UNREAD) unreadVar = true;
-          else if (ps !== null) {
+          else if (ps !== null && !psJudged.has(ps)) {
+            psJudged.add(ps);
             if (depth >= 3 || --budget.left < 0) return block('input', FED_TOO_DEEP);
             const why = judge(ps, depth + 1);
             if (why) return why;
