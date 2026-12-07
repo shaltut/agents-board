@@ -107,6 +107,15 @@ test('#6629: a string a script hands to a shell is judged as typed: a force push
   }
 });
 
+test('#6629: an interpreter path gets the same checks as its basename', () => {
+  const rows = ['.venv/bin/python', './venv/bin/python', '/usr/bin/python3', '~/.local/bin/python3',
+    '/usr/bin/env python3', String.raw`C:\Python312\python.exe`].flatMap((path) =>
+    [FORCE[0], FORCE[4]].map((row) => row.replace('python3', path)));
+  const node = FORCE.find((row) => row.startsWith('node -e'))!;
+  for (const path of ['/usr/local/bin/node', String.raw`"C:\Program Files\nodejs\node.exe"`]) rows.push(node.replace('node', path));
+  for (const shell of ['bash', 'powershell']) assert.deepEqual(misjudged([], rows, ['builder', 'reviewer', 'lead'], shell), []);
+});
+
 test('#6629: the role rules read those strings too (a bare push, a merge, a push to main, a filled-in program)', () => {
   assert.deepEqual(misjudged([], ROLE, ['builder', 'reviewer']), []);
   assert.deepEqual(misjudged([], KEPT, ['builder', 'reviewer']), []);
