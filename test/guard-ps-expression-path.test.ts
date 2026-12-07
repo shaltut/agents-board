@@ -35,7 +35,9 @@ test('#6947: ordinary expressions pass, and bash reads quotes and + as it always
 
 test('#6947: long runs of quoted pieces, groups and substitutions are folded in linear time', () => {
   const started = Date.now();
-  for (const c of [`Get-Content ${`(${lit('a')}+`.repeat(20000)}`, `"${`$(${lit('a')})`.repeat(20000)}`, `${lit('a')}+`.repeat(30000), `"$(${Q}`.repeat(30000), `$(`.repeat(30000)])
+  for (const c of [`Get-Content ${`(${lit('a')}+`.repeat(20000)}`, `"${`$(${lit('a')})`.repeat(20000)}`, `${lit('a')}+`.repeat(30000), `"$(${Q}`.repeat(30000), `$(`.repeat(30000),
+    // PR 557 review (R2): a double quote, then $('"') many times with no closing quote: each " inside the single-quoted piece restarted a scan
+    `cb log 1 "${`$(${Q}"${Q})`.repeat(50000)}`, `Get-Content "${`$(${Q}"${Q})`.repeat(50000)}`])
     ask(c, 'powershell');
   assert.ok(Date.now() - started < 6000, `took ${Date.now() - started} ms`);
 });
