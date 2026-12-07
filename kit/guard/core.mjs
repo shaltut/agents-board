@@ -1236,7 +1236,13 @@ const unquote = (w) => (/["'\\]/.test(w)
 // - a double-quoted string the shell expands ("$(...)", `...`).
 // Each is built once per segment (the earlier words' names become prefix flags, so a long segment stays linear) and
 // answers for word i.
-const EVERY_QUOTED = () => () => true;
+// (#6972: a man or apt option's value is a command whichever scan reads it, so every one of them can say where it starts)
+const EVERY_QUOTED = (_raw, w, name) => {
+  const every = () => true;
+  let cut;
+  every.cut = (i) => (cut ??= optionCutter(w, name))(i);
+  return every;
+};
 const SHELL_C = new Set(['bash', 'sh', 'zsh', 'su']);
 const RUNS_REST = new Set(['ssh', 'eval', 'xargs', 'iex', 'invoke-expression', 'pwsh', 'powershell']);
 const STRING_RUNNERS = new Set(['script', 'flock']); // -c and --command hand their string to a shell
@@ -1283,6 +1289,37 @@ function shellStrings(w, name) {
   }
   return at;
 }
+// #6972: options whose value the program runs as a command. man's pager and browser (-P, -H, -B, --pager, --html, --browser, any unambiguous
+// prefix of a long one, the value glued on or in the next word), and apt's -o / --option Key=Value (APT::Update::Pre-Invoke::=cmd, DPkg::
+// Pre-Invoke, Acquire::..::ProxyCommand: apt runs a value through sh -c, so every value is read as a command). A single-dash cluster
+// ends at the option that takes the rest (-aP cmd, -qqo Key=cmd)
+const MAN_OPT =/^-[A-Za-z]*[PHB]$|^--(?:pa|pag|page|pager|ht|htm|html|br|bro|brow|brows|browse|browser)$/;
+const MAN_GLUED = /^(?:-[A-Za-z]*?[PHB]|--(?:pa|pag|page|pager|ht|htm|html|br|bro|brow|brows|browse|browser)=)(?=[\s\S])/;
+const APT_NAMES = new Set(['apt', 'apt-get', 'apt-cache', 'apt-mark', 'apt-config', 'apt-file', 'aptitude']);
+const APT_OPT = /^-[A-Za-z]*o$|^--option$/;
+const APT_GLUED = /^(?:-[A-Za-z]*?o|--option=)(?=[\s\S])/;
+const APT_KEY = /^[^=]*=/; // the Key= before an apt option's value
+// where the command starts inside word i when it is the value of a man or apt option that runs one (the option written on to it, or
+// the word after it), else -1
+function optionCutter(w, name) {
+  const man = [], apt = []; // man[k]: a word before k names man
+  let m = false, a = false;
+  for (const n of name) { man.push(m); apt.push(a); m ||= n === 'man'; a ||= APT_NAMES.has(n); }
+  return (i) => {
+    const x = w[i];
+    if (man[i]) {
+      const g = MAN_GLUED.exec(x);
+      if (g) return g[0].length;
+      if (i > 0 && man[i - 1] && MAN_OPT.test(w[i - 1])) return 0;
+    }
+    if (apt[i]) {
+      const g = APT_GLUED.exec(x);
+      if (g) return g[0].length + (APT_KEY.exec(x.slice(g[0].length))?.[0].length ?? 0);
+      if (i > 0 && apt[i - 1] && APT_OPT.test(w[i - 1])) return APT_KEY.exec(x)?.[0].length ?? 0;
+    }
+    return -1;
+  };
+}
 const PRINTERS = new Set(['echo', 'printf', 'write-host', 'write-output']);
 function runnerArg(raw, w, name, piped) {
   const stringAt = shellStrings(w, name);
@@ -1306,7 +1343,9 @@ function runnerArg(raw, w, name, piped) {
     // raw: cmdName takes the ! off, so SHELL_KEYWORD never sees a lone one (#4823)
     lead = /^[({`]$/.test(raw[k]) || (lead && (launches || raw[k] === '!' || SHELL_KEYWORD.has(n) || ASSIGNMENT.test(raw[k])));
   }
-  return (i) => {
+  let cut;
+  const optionCut = (i) => (cut ??= optionCutter(w, name))(i);
+  const isCommand = (i) => {
     if (piped) return true;
     const flag = (w[i - 1] ?? '').toLowerCase();
     const before = seen[Math.max(0, i - 1)]; // the words before the flag
@@ -1315,7 +1354,7 @@ function runnerArg(raw, w, name, piped) {
     if (stringAt[i]) return 'code'; // #5131: past the options that follow a -c
     if (/^\/\/?[ck]$/.test(flag) && before.cmd) return 'code';
     // 'shell' (#5116): a string handed to a shell that no walk of the whole command reads
-    if ((STRING_FLAG.test(flag) && before.string) || (seen[i].string && gluedLength(raw[i], w[i]) > 0) || seen[i].watch) return 'shell';
+    if ((STRING_FLAG.test(flag) && before.string) || (seen[i].string && gluedLength(raw[i], w[i]) > 0) || seen[i].watch || optionCut(i) >= 0) return 'shell';
     const runsAll = seen[i].rest || (/^["']!/.test(raw[i]) && seen[i].herdr);
     // " $ " is a backtick substitution (scanCommands). #6375: a string printed by echo or printf only expands: it runs its $( )
     // substitutions alone, so 'expands' tells scanCommands the text before the first is no command ("$r: $(gh ...)" holds no
@@ -1324,6 +1363,8 @@ function runnerArg(raw, w, name, piped) {
     if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return runsAll || (prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true);
     return runsAll;
   };
+  isCommand.cut = optionCut;
+  return isCommand;
 }
 
 // A segment with more than this many words naming the scanned command (git, gh, az) is blocked, not read: each one's
@@ -1405,6 +1446,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   for (const [k, { raw, name, grouped }] of segs.entries()) {
     const w = raw.map(unquote);
     if (grouped.size) w.grouped = grouped; // #6928 (only then: most segments have none)
+    w.raw = raw; // #6972: the words as written, where a backslash is a path separator and unquote has dropped it
     const found = w.map((_x, i) => isHit(w, name, i));
     const hits = found.filter(Boolean).length;
     if (hits > MAX_COMMANDS_PER_SEGMENT) {
@@ -1415,7 +1457,9 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
       const kind = /["'\\]/.test(raw[i]) && /[\s;&|]/.test(w[i]) && isCommand(i);
       if (kind) {
         // (the string glued to its flag, script -qc'git push', is what runs: not the flag with it)
-        let runs = w[i].slice(gluedLength(raw[i], w[i]));
+        // (#6972: a man or apt option's value is cut at its own start, past the option and apt's Key=)
+        const cut = isCommand.cut?.(i) ?? -1;
+        let runs = w[i].slice(cut >= 0 ? cut : gluedLength(raw[i], w[i]));
         // #6375: an argument that only expands ('expands') runs its substitutions alone: the text before the first is cut and a plain
         // word _ stands in its place, so the substitution keeps its place as an argument ("$r: $(gh ...)" holds no program $r:).
         // A word glued to the substitution ("$name`.txt", "$p-$(x)") stays, so the cut is at the start of that word. A string
@@ -1648,6 +1692,44 @@ function pushReason(branch) {
 // bypass-policy). Read-only roles: no commits and no pushes at all (and no edits, in evaluate).
 const FORCE_OPT = /^(?:-[a-zA-Z]*f[a-zA-Z]*|--force(?:-with-lease|-if-includes)?(?:=.*)?)$/;
 const EVERY_BRANCH_OPT = /^--(?:mirror|all|branches)$/;
+// #6972: a copy, move or link of git, gh or az under another name. Every rule above and below names the program, so the copy
+// (cp /usr/bin/gh g; g pr merge 5) runs past them: the copy is refused, not what it is called later. Judged on the operands as a
+// set, in any order (PowerShell's -Destination may come first): the program's names must be one name, and every other operand
+// must be a folder (ends in / or \, or is . .. ~), which keeps it. A command substitution that names one counts as a name
+const RENAMERS = new Set(['ln', 'cp', 'mv', 'install', 'rsync', 'ditto', 'copy', 'copy-item', 'cpi', 'move', 'move-item', 'mi', 'mklink', 'new-item', 'ni']);
+const RENAME_LINKS = new Set(['mklink', 'new-item', 'ni']);
+const RENAMABLE = /^(?:git|gh|az)$/;
+const MENTIONS_RENAMABLE = /(?<![\w.-])(?:git|gh|az)(?![\w.-])/;
+const RENAME_LINK_TYPE = /^(?:symboliclink|symlink|hardlink|junction)$/i;
+const RENAME_REDIR = /^\d*(?:>>?|<<?<?|&>>?)/;
+const RENAME_REDIR_BARE = /^\d*(?:>>?|<<?<?|&>>?)&?$/;
+const RENAMED = 'a copy or link of git, gh or az under another name runs it past the rules that name the program: keep its name, or copy it into a folder (cp /usr/bin/gh /tmp/); the lead handles anything else';
+function renamedProgram(w, i) {
+  if (!isCommandWord(w, i)) return null; // apt-get install git gh names packages
+  const maker = RENAME_LINKS.has(cmdName(w[i])), install = cmdName(w[i]) === 'install';
+  const ops = [];
+  let folder = false;
+  for (let k = i + 1; k < w.length; k++) {
+    const x = w[k];
+    if (RENAME_REDIR.test(x)) { if (RENAME_REDIR_BARE.test(x)) k++; continue; }
+    if (!maker && /^(?:-[a-z]*t|--target-directory(?:=.*)?)$/.test(x)) folder = true; // cp -t DIR: the copies keep their names
+    if (install && /^-[A-Za-z]*[mogSt]$/.test(x)) { k++; continue; } // install -m 755 -o root -g root -t DIR: the value is no operand
+    if (x.startsWith('-') || (maker && /^\/[a-z]$/i.test(x))) continue;
+    ops.push(k);
+  }
+  if (maker && cmdName(w[i]) !== 'mklink' && !ops.some((k) => RENAME_LINK_TYPE.test(w[k]))) return null; // New-Item makes files and folders too
+  const names = new Set(), rest = [];
+  for (const k of maker ? ops.filter((o) => !RENAME_LINK_TYPE.test(w[o])) : ops) {
+    const x = w[k], base = cmdName(w.raw?.[k] ?? x), bare = cmdName(x); // g\h is gh to bash, C:\t\gh.exe a path
+    if (RENAMABLE.test(base) || RENAMABLE.test(bare)) names.add(RENAMABLE.test(base) ? base : bare);
+    else if (/[$\x60]/.test(x) && MENTIONS_RENAMABLE.test(x)) names.add(x);
+    else if (!folder || maker) rest.push(base);
+  }
+  if (!names.size) return null;
+  // a folder (or any destination under -t) keeps the name: "" for a trailing slash, . .. ~ for a folder
+  const renames = rest.some((b) => b !== '' && !/^(?:\.{1,2}|~)$/.test(b));
+  return names.size > 1 || renames ? RENAMED : null;
+}
 const GH = new Set(['gh']);
 const GH_OPT_ARG = /^(?:-R|--repo|--hostname)$/;
 const AZ = new Set(['az']);
@@ -7683,6 +7765,9 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (programs) return programs;
   const branch = protectedPush(command, ['main', 'master']);
   if (branch) return pushReason(branch);
+  // #6972: a copy or link of git, gh or az under another name runs them past every rule above and below, which name the program
+  const renamed = scanCommands(unbrace(command), RENAMERS, renamedProgram, runnerArg);
+  if (renamed) return renamed;
   if (can(role, 'merge')) return null;
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api

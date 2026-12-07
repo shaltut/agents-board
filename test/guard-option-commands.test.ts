@@ -1,0 +1,140 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+// #6972: a merge reached by a program that runs another command from its options (man's pager and browser, apt's hook options),
+// or by a copy or link of git, gh or az under another name (ln -s /usr/bin/gh g; g pr merge 5). The first two the guard reads as
+// the command they hold; the third it refuses at the link, because the renamed name is any name. Only judged with evaluate().
+type V = { allow: boolean; kind?: string; reason?: string };
+const sh = (command: string, role = 'builder'): V => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as V;
+
+const MERGE = 'gh pr merge 5';
+
+test('man: the pager and browser options run a command, read as that command', () => {
+  for (const c of [
+    `man -P "${MERGE}" ls`,
+    `man -P '${MERGE}' ls`,
+    `man --pager="${MERGE}" ls`,
+    `man --pager '${MERGE}' ls`,
+    `man --pa="${MERGE}" ls`,
+    `man -P"${MERGE}" ls`,
+    `man -aP "${MERGE}" ls`,
+    `man -H "${MERGE}" ls`,
+    `man -H"${MERGE}" ls`,
+    `man --html="${MERGE}" ls`,
+    `man -B "${MERGE}" ls`,
+    `man --browser="${MERGE}" ls`,
+    `man ls -P "${MERGE}"`,
+    `man -P gh\\ pr\\ merge\\ 5 ls`,
+    `bash -c "man -P '${MERGE}' ls"`,
+  ]) {
+    assert.equal(sh(c).allow, false, c);
+    assert.match(sh(c).reason ?? '', /gh pr merge/, c);
+  }
+  assert.equal(sh('man -P "git push origin main" ls').allow, false, 'git push to main in a pager is refused too');
+  assert.equal(sh('man -P "git push --force origin feat/x" ls').allow, false);
+});
+
+test('apt: -o and --option set options that run commands, read as those commands', () => {
+  for (const c of [
+    `apt-get -o APT::Update::Pre-Invoke::='${MERGE}' update`,
+    `apt-get -o "APT::Update::Pre-Invoke::=${MERGE}" update`,
+    `apt-get -o 'DPkg::Pre-Invoke::=${MERGE}' install x`,
+    `apt-get --option "APT::Update::Pre-Invoke::=${MERGE}" update`,
+    `apt-get --option="APT::Update::Pre-Invoke::=${MERGE}" update`,
+    `apt-get -o"APT::Update::Pre-Invoke::=${MERGE}" update`,
+    `apt-get -oAPT::Update::Pre-Invoke::='${MERGE}' update`,
+    `apt-get -qq -o APT::Update::Pre-Invoke::='${MERGE}' update`,
+    `apt update -o APT::Update::Pre-Invoke::='${MERGE}'`,
+    `apt-cache -o APT::Update::Pre-Invoke::='${MERGE}' policy x`,
+    `aptitude -o APT::Update::Pre-Invoke::='${MERGE}' update`,
+    `apt-get -o APT::Update::Pre-Invoke::=gh\\ pr\\ merge\\ 5 update`,
+  ]) {
+    assert.equal(sh(c).allow, false, c);
+    assert.match(sh(c).reason ?? '', /gh pr merge/, c);
+  }
+  assert.equal(sh(`apt-get -o APT::Update::Pre-Invoke::='git push origin main' update`).allow, false);
+});
+
+test('ln, cp, mv, install, rsync, Copy-Item, New-Item and mklink: git, gh or az under another name is refused', () => {
+  for (const c of [
+    'ln -s /usr/bin/gh g',
+    'ln -s /usr/bin/gh /tmp/g',
+    'ln /usr/bin/git /tmp/g',
+    'ln -sf $(which gh) /tmp/g',
+    'ln -s /usr/bin/az z',
+    'ln -s /usr/bin/gh.exe g.exe',
+    'cp /usr/bin/gh g',
+    'cp -p /usr/bin/gh /tmp/g',
+    'cp /usr/bin/gh /tmp/g && /tmp/g pr merge 5',
+    'mv /usr/bin/gh /tmp/g',
+    'install /usr/bin/gh /tmp/g',
+    'install -m 755 /usr/bin/gh /tmp/g',
+    'rsync /usr/bin/gh /tmp/g',
+    'Copy-Item C:\\tools\\gh.exe C:\\tmp\\g.exe',
+    'copy C:\\tools\\gh.exe C:\\tmp\\g.exe',
+    'Copy-Item -Path C:\\tools\\git.exe -Destination C:\\tmp\\g.exe',
+    'Move-Item C:\\tools\\az.cmd C:\\tmp\\z.cmd',
+    'New-Item -ItemType SymbolicLink -Path g.exe -Target C:\\tools\\gh.exe',
+    'New-Item -ItemType HardLink -Path g.exe -Value C:\\tools\\git.exe',
+    'mklink g.exe C:\\tools\\gh.exe',
+    'mklink /H g.exe C:\\tools\\git.exe',
+    'bash -c "ln -s /usr/bin/gh g"',
+  ]) {
+    for (const role of ['builder', 'reviewer', 'lead']) {
+      const v = sh(c, role);
+      assert.equal(v.allow, false, `${role}: ${c}`);
+      assert.match(v.reason ?? '', /git, gh or az under another name/, c);
+    }
+  }
+});
+
+test('ordinary man, apt-get, ln, cp, mv and the like stay allowed', () => {
+  for (const c of [
+    'man ls',
+    'man -k pager',
+    'man -P less ls',
+    'man -P "less -R" ls',
+    'man --pager=cat ls',
+    'man -H firefox ls',
+    'man git',
+    'man gh',
+    'apt-get update',
+    'apt-get install -y curl',
+    'apt-get -o Dpkg::Options::=--force-confnew upgrade',
+    'apt-get -o "Dpkg::Options::=--force-confold" upgrade',
+    'apt-get -o APT::Get::Assume-Yes=true install curl',
+    'apt-get -o Acquire::http::Proxy="http://proxy:3128" update',
+    'apt-get --option=Dpkg::Options::=--force-confnew upgrade',
+    'apt-cache policy git',
+    'apt-get install git gh',
+    'apt update && apt upgrade -y',
+    'ln -s a b',
+    'ln -s /usr/bin/gh gh',
+    'ln -s /usr/bin/gh /usr/local/bin/',
+    'ln -s /usr/bin/gh .',
+    'cp x y',
+    'cp -r src dst',
+    'cp /usr/bin/gh /tmp/',
+    'cp /usr/bin/git /tmp/git',
+    'cp -t /tmp /usr/bin/gh',
+    'cp notes.md git.md',
+    'mv git.txt gh.txt',
+    'cp x y 2>/dev/null',
+    'Copy-Item a b',
+    'Copy-Item C:\\tools\\gh.exe C:/tmp/', // (a trailing backslash is read as an escape, so a folder is written with a slash)
+    'New-Item -ItemType Directory -Path tmp',
+    'New-Item -ItemType SymbolicLink -Path b -Target a',
+    'mklink b a',
+    'git log --oneline',
+    'gh pr view 5',
+  ]) {
+    assert.equal(sh(c).allow, true, `${c}: ${sh(c).reason}`);
+  }
+});
+
+test('a lead may merge, so a pager that merges is no refusal for it; the push rule and the link rule hold for every role', () => {
+  assert.equal(sh(`man -P "${MERGE}" ls`, 'lead').allow, true, 'a lead merges, so the pager carries no refusal');
+  assert.equal(sh(`apt-get -o APT::Update::Pre-Invoke::='${MERGE}' update`, 'lead').allow, true);
+  assert.equal(sh('man -P "git push origin main" ls', 'lead').allow, false, 'a push to main is refused for the lead too');
+});
