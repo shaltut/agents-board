@@ -7049,6 +7049,71 @@ create function cb.role_library() returns jsonb language sql stable as $$
     from cb.roles r
 $$;
 
+-- #6854 slice 4: Ahmed edits the library on the Roles page. role_set adds or changes a role (built-ins too, Q4105);
+-- role_drop removes one he added. A role a saved squad lists keeps its scope and letter (its seats' names and counts
+-- hang off them) and cannot be dropped, nor can one a seat seen in the last day holds; older rows naming it are cleared,
+-- as the foreign key on cb.sessions.role would otherwise refuse the drop for good. Running seats keep the capabilities
+-- they started with until they restart (CB_CAPS is set at launch).
+drop function if exists cb.role_set cascade;
+create function cb.role_set(name text, caps text[], scope text, letter text, model text, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text; n text := lower(btrim(coalesce(name, ''))); c text[]; sc text := lower(btrim(coalesce(scope, 'project')));
+  l text := nullif(upper(btrim(coalesce(letter, ''))), ''); m text := nullif(btrim(coalesce(model, '')), ''); old cb.roles; bad text; sq text;
+begin
+  perform cb.dashboard_only('Roles');
+  a := cb.set_actor(actor);
+  if n !~ '^[a-z][a-z0-9-]{0,23}$' then
+    raise exception 'role name %: a lowercase letter, then letters, digits or -, at most 24 characters', coalesce(name, 'null');
+  end if;
+  -- as given, each once (the first time it is named)
+  c := coalesce(array(select w from (select lower(btrim(x)) w, min(o) o from unnest(coalesce(caps, '{}')) with ordinality u(x, o)
+                                      where btrim(x) <> '' group by 1) y order by o), '{}');
+  select min(x) into bad from unnest(c) x where x <> all (array['lead','steer','merge','design','build','review','qa','research','write']);
+  if bad is not null then raise exception 'unknown capability %: one of lead, steer, merge, design, build, review, qa, research, write', bad; end if;
+  if sc not in ('single','project','repo','area') then raise exception 'scope %: one of single, project, repo, area', scope; end if;
+  if 'lead' = any(c) and sc <> 'single' then raise exception 'role % leads, so its scope is single (one seat, orch@<machine>)', n; end if;
+  if l is not null and l !~ '^[A-Z]$' then raise exception 'seat letter %: one letter A-Z', letter; end if;
+  if l is null and not ('lead' = any(c)) then raise exception 'role % needs a seat letter: its seats are named <project>-<letter>1@<machine>', n; end if;
+  select x.name into bad from cb.roles x where x.letter = l and x.name <> n;
+  if bad is not null then raise exception 'letter % is %''s: pick another', l, bad; end if;
+  select * into old from cb.roles x where x.name = n for update;
+  if found and (old.scope is distinct from sc or old.letter is distinct from l) then
+    select min(pr.slug) into sq from cb.projects pr where coalesce(pr.squad -> 'roles' ? n, false);
+    if sq is not null then raise exception 'the squad of % lists %: its scope and letter stay while a squad lists it (take it out of the squad first)', sq, n; end if;
+  end if;
+  if found and old.caps = c and old.scope = sc and old.letter is not distinct from l and old.model is not distinct from m then
+    return jsonb_build_object('role', n, 'changed', false);
+  end if;
+  insert into cb.roles as x (name, caps, scope, letter, model, updated_at, updated_by) values (n, c, sc, l, m, now(), a)
+    on conflict on constraint roles_pkey do update set caps = excluded.caps, scope = excluded.scope, letter = excluded.letter,
+      model = excluded.model, updated_at = excluded.updated_at, updated_by = excluded.updated_by;
+  insert into cb.events (actor, project, kind, summary, data)
+    values (a, null, 'updated', 'role ' || n || ' set', jsonb_build_object('role', n, 'before', to_jsonb(old), 'caps', to_jsonb(c), 'scope', sc, 'letter', l, 'model', m));
+  return jsonb_build_object('role', n, 'changed', true);
+end $$;
+
+drop function if exists cb.role_drop cascade;
+create function cb.role_drop(name text, actor text default null) returns jsonb language plpgsql as $$
+#variable_conflict use_variable
+declare a text; r cb.roles; who text; sq text;
+begin
+  perform cb.dashboard_only('Roles');
+  a := cb.set_actor(actor);
+  select * into r from cb.roles x where x.name = name for update;
+  if not found then raise exception 'unknown role %: one of %', coalesce(name, 'null'), cb._role_names(); end if;
+  if r.builtin then raise exception '% is a built-in role: edit it instead (its capabilities, model and letter)', name; end if;
+  select min(s.actor) into who from cb.sessions s where s.role = name and s.last_seen > now() - interval '1 day';
+  if who is not null then raise exception '% holds %: close or rebind that seat first', who, name; end if;
+  select min(pr.slug) into sq from cb.projects pr where coalesce(pr.squad -> 'roles' ? name, false);
+  if sq is not null then raise exception 'the squad of % lists %: take it out of the squad first', sq, name; end if;
+  update cb.sessions s set role = null where s.role = name;
+  delete from cb.role_texts t where t.role = name;
+  delete from cb.roles x where x.name = name;
+  insert into cb.events (actor, project, kind, summary, data)
+    values (a, null, 'updated', 'role ' || name || ' dropped', jsonb_build_object('role', name, 'before', to_jsonb(r)));
+  return jsonb_build_object('role', name, 'dropped', true);
+end $$;
+
 create function cb.squad_options() returns jsonb language sql stable as $$
   with sq as (select pr.squad from cb.projects pr where pr.squad is not null)
   select jsonb_build_object(

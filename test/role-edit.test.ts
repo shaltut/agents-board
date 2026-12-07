@@ -1,0 +1,81 @@
+// #6854 slice 4: Ahmed edits the role library from his dashboard (cb.role_set, cb.role_drop). A role a live seat holds or
+// a saved squad lists cannot be dropped (its seats would lose their rights; the supervisor could not plan that squad); its
+// scope and letter stay while a squad lists it (the squad's seat names and counts hang off them). Old session rows that
+// still name a dropped role are cleared, as the foreign key would otherwise refuse the drop for good (PR 490 review).
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { postgres, TEST_URL } from './helpers.ts';
+import { freshDb } from './cb-run.ts';
+
+const clients: any[] = [];
+after(() => Promise.all(clients.map((c) => c.end())));
+
+async function setup() {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('rq')`;
+  return sql;
+}
+const roleSet = (sql: any, o: any) => sql`select cb.role_set(${o.name}, ${o.caps ?? []}::text[], ${o.scope ?? 'project'}, ${o.letter ?? null}, ${o.model ?? null}, 'ahmed') as r`;
+const lib = async (sql: any) => (await sql`select cb.role_library() as r`)[0].r as any[];
+
+test('role_set adds a role and edits it; the library shows it; an event records each change', async () => {
+  const sql = await setup();
+  const [{ r }] = await roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T', model: 'sonnet' });
+  assert.equal(r.changed, true);
+  assert.deepEqual((await lib(sql)).find((x) => x.name === 'tester'), { name: 'tester', caps: ['qa'], scope: 'project', letter: 'T', model: 'sonnet', builtin: false });
+  await roleSet(sql, { name: 'tester', caps: ['qa', 'write'], letter: 'T', model: 'sonnet' });
+  assert.deepEqual((await lib(sql)).find((x) => x.name === 'tester').caps, ['qa', 'write']);
+  assert.equal((await roleSet(sql, { name: 'tester', caps: ['qa', 'write'], letter: 'T', model: 'sonnet' }))[0].r.changed, false);
+  assert.equal((await sql`select count(*)::int n from cb.events where summary like 'role % set' and data->>'role' = 'tester'`)[0].n, 2);
+});
+
+test('role_set: built-ins are editable, capabilities included; bad input is refused in words', async () => {
+  const sql = await setup();
+  await roleSet(sql, { name: 'reviewer', caps: ['review', 'qa'], scope: 'repo', letter: 'R', model: 'opus' });
+  assert.deepEqual((await lib(sql)).find((x) => x.name === 'reviewer'), { name: 'reviewer', caps: ['review', 'qa'], scope: 'repo', letter: 'R', model: 'opus', builtin: true });
+  await assert.rejects(() => roleSet(sql, { name: 'Bad Name' }), /role name/);
+  await assert.rejects(() => roleSet(sql, { name: 'odd', caps: ['fly'], letter: 'Z' }), /unknown capability fly/);
+  await assert.rejects(() => roleSet(sql, { name: 'odd', scope: 'galaxy', letter: 'Z' }), /scope/);
+  await assert.rejects(() => roleSet(sql, { name: 'odd', letter: 'B' }), /letter B is builder's/);
+  await assert.rejects(() => roleSet(sql, { name: 'odd' }), /needs a seat letter/);
+  await assert.rejects(() => roleSet(sql, { name: 'boss', caps: ['lead'], scope: 'project', letter: 'X' }), /leads, so its scope is single/);
+  await roleSet(sql, { name: 'boss', caps: ['lead', 'merge'], scope: 'single' });
+});
+
+test('only the dashboard edits the library', async () => {
+  await setup();
+  const seat = postgres(TEST_URL, { onnotice: () => {} }); clients.push(seat);
+  await assert.rejects(() => seat`select cb.role_set('tester', '{qa}'::text[], 'project', 'T', null, 'B1@m')`, /only Ahmed can do this, on the Roles page/);
+  await assert.rejects(() => seat`select cb.role_drop('qa', 'B1@m')`, /only Ahmed can do this, on the Roles page/);
+});
+
+test('role_drop: refused while a live seat holds the role or a squad lists it; old rows are cleared; built-ins stay', async () => {
+  const sql = await setup();
+  await roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T' });
+  await sql`select cb.role_text_set('tester', '# Tester', 'ahmed')`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role, last_seen) values ('m', 'p1', 'T1@m', 'rq', 'tester', now())`;
+  await assert.rejects(() => sql`select cb.role_drop('tester', 'ahmed')`, /T1@m holds tester/);
+  await sql`update cb.sessions set last_seen = now() - interval '3 days' where actor = 'T1@m'`;
+  await sql`select cb.squad_set('rq', ${sql.json({ machines: { m: { herdr: null, repo: '/w/x', board: '/w/b' } }, roles: { tester: { count: 1, machine: 'm' } }, areas: [] })}, 'ahmed')`;
+  await assert.rejects(() => sql`select cb.role_drop('tester', 'ahmed')`, /the squad of rq lists tester/);
+  await assert.rejects(() => roleSet(sql, { name: 'tester', caps: ['qa'], scope: 'repo', letter: 'T' }), /the squad of rq lists tester: its scope and letter stay/);
+  await sql`update cb.projects set squad = null where slug = 'rq'`;
+  await sql`select cb.role_drop('tester', 'ahmed')`;
+  assert.equal((await lib(sql)).some((x) => x.name === 'tester'), false);
+  assert.equal((await sql`select role from cb.sessions where actor = 'T1@m'`)[0].role, null);
+  assert.equal((await sql`select count(*)::int n from cb.role_texts where role = 'tester'`)[0].n, 0);
+  await assert.rejects(() => sql`select cb.role_drop('qa', 'ahmed')`, /qa is a built-in role: edit it instead/);
+  await assert.rejects(() => sql`select cb.role_drop('nope', 'ahmed')`, /unknown role nope/);
+});
+
+test('cb roles lists the library, an added role marked and a role with none read-and-report', async () => {
+  const sql = await setup();
+  await roleSet(sql, { name: 'watcher', caps: [], letter: 'W' });
+  const { runCb } = await import('./cb-run.ts');
+  const r = runCb(['roles'], { CB_ACTOR: 'B1@m' });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^lead  lead,merge,write  scope single  model opus$/m);
+  assert.match(r.out, /^watcher \(added\)  none: reads and reports  scope project  letter W  model opus$/m);
+  const j = JSON.parse(runCb(['roles', '--json'], { CB_ACTOR: 'B1@m' }).out);
+  assert.equal(j.find((x: any) => x.name === 'builder').scope, 'repo');
+});
