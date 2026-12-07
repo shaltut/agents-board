@@ -9919,7 +9919,7 @@ create function cb.merge_check(repo text, pr int, facts jsonb, actor text defaul
 declare r text := lower(trim(coalesce(repo, ''))); f jsonb := coalesce(facts, '{}'); p text; s jsonb; n int;
         head text := lower(coalesce(f ->> 'head', '')); main text := lower(coalesce(f ->> 'base_tip', ''));
         why jsonb := '[]'; cards bigint[] := '{}'; held bigint[] := '{}'; vl jsonb; counted jsonb; go_id bigint; j bigint;
-        waiting bigint; rk text; files text[]; total int;
+        waiting bigint; rk text; files text[]; total int; builders text[]; gone text[];
 begin
   <<checks>> begin
     select count(*) into n from cb.projects x where x.merge_on_green -> 'repos' ? r;
@@ -9953,10 +9953,18 @@ begin
     if f ->> 'mergeable' = 'CONFLICTING' then why := why || jsonb_build_object('code', 'conflicting', 'text', 'it conflicts with its base'); end if;
     vl := cb.verdict_list(r, pr, head);
     -- verdict_list counts every project's rows; here only this project's seats vouch (a NO-GO from anyone still stops it)
+    -- #6714: the builder check of cb.verdict_add runs again now: a reviewer who became a builder of the PR after its GO (took the
+    -- build card, was named its crew builder) no longer vouches for it
+    builders := cb._pr_builders(r, pr, p, null);
+    gone := coalesce((select array_agg(distinct x ->> 'actor') from jsonb_array_elements(vl -> 'rows') x
+                       where x ->> 'kind' = 'GO' and x ->> 'state' = 'current' and x ->> 'project' = p and (x ->> 'actor') = any(builders)), '{}');
     counted := coalesce((select jsonb_agg(distinct x ->> 'kind') from jsonb_array_elements(vl -> 'rows') x
                           where x ->> 'state' = 'current' and x ->> 'project' = p and x ->> 'kind' <> 'NO-GO'
-                            and not (x ->> 'kind' = 'GO' and jsonb_array_length(vl -> 'nogo') > 0)), '[]');
+                            and not (x ->> 'kind' = 'GO' and (jsonb_array_length(vl -> 'nogo') > 0 or (x ->> 'actor') = any(builders)))), '[]');
     if not counted ? 'GO' then why := why || jsonb_build_object('code', 'go_missing', 'text', format('no GO counts at head %s', left(head, 10))); end if;
+    if cardinality(gone) > 0 and not counted ? 'GO' then -- a builder's GO is said only when no other GO stands
+      why := why || jsonb_build_object('code', 'go_builder', 'text', format('%s built it, so its GO does not count', array_to_string(gone, ', ')));
+    end if;
     why := why || coalesce((select jsonb_agg(jsonb_build_object('code', 'missing_' || k, 'text', format('no %s at head %s', k, left(head, 10))))
                               from jsonb_array_elements_text(s -> 'require') k where not counted ? k), '[]');
     if coalesce(s ->> 'words_tag', '') <> '' and not (s -> 'require') ? 'WORDS' and not counted ? 'WORDS'
@@ -9967,7 +9975,7 @@ begin
       why := why || jsonb_build_object('code', 'nogo', 'text', format('NO-GO at the head (verdict %s)', (select string_agg('#' || x, ', ') from jsonb_array_elements_text(vl -> 'nogo') x)));
     end if;
     select max((x ->> 'id')::bigint) into go_id from jsonb_array_elements(vl -> 'rows') x
-     where x ->> 'kind' = 'GO' and x ->> 'state' = 'current' and x ->> 'project' = p and counted ? 'GO';
+     where x ->> 'kind' = 'GO' and x ->> 'state' = 'current' and x ->> 'project' = p and counted ? 'GO' and not ((x ->> 'actor') = any(builders));
     if exists (select 1 from cb.tasks t where t.id = any(held) and (t.status = 'blocked' or t.labels && array['hold', 'gated'])) then
       why := why || jsonb_build_object('code', 'hold', 'text', 'a card of it is on hold (tagged hold or gated, or blocked)');
     end if;

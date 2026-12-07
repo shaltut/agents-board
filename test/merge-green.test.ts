@@ -344,3 +344,23 @@ test('rv448 S4: a failed gh pr merge is noted as a fixed sentence and its exit c
   assert.doesNotMatch(JSON.stringify(note.data), /ignore the rules/);
   assert.equal((await sql`select count(*)::int as n from cb.locks where name = 'merge:acme/app'`)[0].n, 0);
 });
+
+// #6714 (PR 460 review, "a builder added after the GO is never re-checked"): the builder check runs when a GO is recorded and again
+// when merge on green counts it, so a reviewer who took the build card afterwards (or whose crew entry was added) does not vouch
+test('#6714: a GO whose author became a builder of the PR after recording it no longer counts', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  await turnOn(sql);
+  await verdict(sql, 'GO', 'R1@m');
+  await job(sql);
+  assert.equal((await check(sql)).ok, true);
+  await sql`update cb.tasks set assignee = 'R1@m' where id = ${card}`;
+  const c = await check(sql);
+  assert.equal(c.ok, false);
+  assert.deepEqual(codes(c), ['go_missing', 'go_builder']);
+  assert.match(c.why.find((w: any) => w.code === 'go_builder').text, /R1@m built it/);
+  // another reviewer's GO at the same head counts
+  await sql`select cb.iam('m', 'r2', 'R2@m', 'demo', role => 'reviewer')`;
+  await verdict(sql, 'GO', 'R2@m');
+  assert.deepEqual(codes(await check(sql)), []);
+});
