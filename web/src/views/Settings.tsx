@@ -160,14 +160,15 @@ function ProjectSettings({ project }: { project: string }) {
             )}
           </Section>
         )}
-        {tab === 'switches' && <Switches project={project} page={data} />}
+        {/* #6875: kept mounted and hidden, so a typed tags list or WIP limit survives a switch to another tab */}
+        <div hidden={tab !== 'switches'}><Switches project={project} page={data} /></div>
         {tab === 'supervisor' && <SupervisorRules project={project} on={!!data.supervise} />}
         {tab === 'role-text' && (
           <Section id="role-text" title="Role text" who="owner"
             intro="What each role is told when its seat starts: this project's own rules and who its seats ask first. Seats already running read a change the next time they read their role.">
             <ProjectRoleText project={project} name={name} />
             <p className="mt-4 text-sm text-muted-foreground">
-              The texts every project shares are on <a href={href({ view: 'settings' })} className="underline underline-offset-4">Projects</a>, under Board-wide.
+              The texts every project shares are on the <a href={href({ view: 'roles' })} className="underline underline-offset-4">Roles</a> page.
             </p>
           </Section>
         )}
@@ -195,7 +196,7 @@ function ProjectSettings({ project }: { project: string }) {
           {problems.length > 0 && <p className="mb-2 text-[13px] text-destructive">Fix {plural(problems.length, 'thing')} marked on the Squad tab before saving.</p>}
           {saveState && saveState.kind !== 'stale' && <p className="mb-2 text-[13px] text-destructive" role="alert">{saveState.text}</p>}
           <p className="mb-2 text-[13px] text-muted-foreground">
-            {supervised ? `${data.pipeline ? 'Seats start and close' : 'With no pipeline, seats the squad no longer names close'} on the next supervisor round; idle seats on an old agent, model or effort restart on the new one.`
+            {supervised ? `Seats start and close on the next supervisor round; idle seats on an old agent, model or effort restart on the new one.`
               : 'The supervisor is not acting on this project, so running seats keep their setting until they next start.'}
           </p>
           <div className="flex flex-wrap justify-end gap-2">
@@ -269,7 +270,7 @@ function Supervisor({ page, squad, edit }: { page: SquadPage; squad: Squad; edit
         {!!squad.supervise !== page.supervise && ' Changed here: press Save the squad to keep it.'}
       </>}
       more={<>
-        With the pipeline on it also starts seats for waiting cards and closes idle ones; with it off, it closes only idle seats the squad no longer names.
+        It also starts seats for waiting cards and closes idle ones; with the pipeline off, every free Next card is work for a builder. Its rules and what it did are on the Supervisor tab.
         {' '}One supervisor serves every project, so starting it acts on: {page.acts_on?.map((a) => (a.winding_down ? `${a.project} (winding down)` : a.project)).join(', ') || 'no project yet'}.
       </>} />
   )
