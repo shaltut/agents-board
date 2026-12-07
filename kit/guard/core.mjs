@@ -5155,6 +5155,10 @@ function scriptStringsOf(text, depth, out, room, line = false) {
   room.left -= text.length;
   if (room.left < 0) return false;
   const groups = []; // a list: { strings: [..] } per comma-separated run
+  const execPaths = new Set();
+  for (const m of text.matchAll(/\b(?:exec[lv]p?e?\s*\(|spawn[lv]p?e?\s*\(\s*[\w.]+\s*,|(?:exec|system)\s*\{)\s*(?=["'])/g)) {
+    execPaths.add(m.index + m[0].length);
+  }
   // each operator's text runs to its closing mark (pairs nest); the next one is looked for after it, so the walk stays linear
   for (let m, after = 0; (QUOTE_OP.lastIndex = after), (m = QUOTE_OP.exec(text)); ) {
     const open = m[1], shut = QUOTE_CLOSE[open] ?? open, from = m.index + m[0].length;
@@ -5205,15 +5209,15 @@ function scriptStringsOf(text, depth, out, room, line = false) {
       close();
       groups.push({ raw, decoded, code: true });
     } else if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
-    else if (run?.execPath && /^\s*,\s*[[(]\s*$/.test(gap) && (decoded === run.decoded || decoded === run.decoded.split('/').pop())) {
-      // execv(path, argv) repeats the program name at argv[0]. Passing it as argv[1] invents a shell script to read.
+    else if (run?.execPath && /^\s*(?:,\s*[[(]?|})\s*$/.test(gap)) {
+      // exec/spawn select the executable separately. argv[0] is its display name, not an argument.
       run.execPath = false;
     }
     else {
       // one comma, with brackets around it: the same argument list (execFileSync("git", ["push", "-f"]))
       if (gap === null || !/^[\s[\]()]*,[\s[\]()]*$/.test(gap)) close();
       else if (run) list.push(run);
-      run = { raw, decoded, execPath: /\bos\.execvp?\(\s*$/.test(text.slice(Math.max(0, m.index - 40), m.index)) };
+      run = { raw, decoded, execPath: execPaths.has(m.index) };
     }
     end = Math.min(text.length, to + quote.length);
     LITERAL_OPEN.lastIndex = end;

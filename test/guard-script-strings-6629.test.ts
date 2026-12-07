@@ -14,6 +14,19 @@ const misjudged = (allowed: string[], refused: string[], roles: string[], shell?
 ]);
 const PUSH_F = 'git push -f origin feat';
 
+test('#6629: exec and spawn judge the actual executable independently of argv zero', () => {
+  for (const [command, allow] of [[PUSH_F, false], ['git status --short', true]] as const) {
+    const [program, ...args] = command.split(' ');
+    const argv = ['display-name', ...args].map((s) => JSON.stringify(s)).join(', ');
+    for (const script of [
+      `python -c 'import os; os.execv("/usr/bin/${program}", [${argv}])'`,
+      `python -c 'import os; os.execl("/usr/bin/${program}", ${argv})'`,
+      `python -c 'import os; os.spawnv(os.P_WAIT, "/usr/bin/${program}", [${argv}])'`,
+      `perl -e 'exec {"/usr/bin/${program}"} ${argv}'`,
+    ]) assert.equal(ask(script).allow, allow, script);
+  }
+});
+
 // each was allowed on main 7f05a8f9, for the lead too: the danger rule never saw the string
 const FORCE = [
   `python3 - <<${Q}E${Q}\nimport os\nos.system("${PUSH_F}")\nE`,
