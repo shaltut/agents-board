@@ -175,6 +175,7 @@ export async function tick(d: Deps): Promise<string[]> {
         const lines = planned.map((p) => `${state.project}: paused: would ${p}`), told = memory.pausedTold ??= new Map<string, string>();
         if (dryRun || told.get(state.project) !== lines.join('\n')) out.push(...lines);
         if (!dryRun) told.set(state.project, lines.join('\n'));
+        startsLeft += switches.length; // its switches are not carried out: their starts go to the next project
         continue;
       }
       memory.pausedTold?.delete(state.project);

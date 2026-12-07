@@ -141,7 +141,7 @@ export function runPiShim(raw, env = process.env) {
       if (why) return block(`Blocked by role (${role}): ${why}`);
     }
     // #4669: a shell script the command runs is read from the folder it runs in and judged too; ssh to this machine's own name counts
-    const v = core.evaluate({ tool: p.tool, command: p.command, role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths,
+    const v = core.evaluate({ tool: p.tool, command: p.command, role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths,
       cwd, readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS,
       listing: p.name === 'ls' || p.name === 'find' });
     if (v?.allow === true) return {};

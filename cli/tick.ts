@@ -48,11 +48,12 @@ const SHA = /^[0-9a-f]{40}$/;
 export function prRef(link: string, project: string) {
   const v = link.trim();
   // GitHub's from the start: another site's path may spell github.com/ too
-  const u = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?=$|[/?#])/.exec(v);
+  // #6714: the spellings cb._pr_ref reads: any case, /pull/ or /pulls/, anything after the number, or owner/repo#N
+  const u = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/\s]+\/[^/\s]+)\/pulls?\/(\d+)(?=$|[/?#])/i.exec(v) ?? /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/.exec(v);
   const bare = u ? undefined : /^#?(\d+)\/?$/.exec(v)?.[1];
   if (!u && !bare) return null;
   const key = `GITHUB_REPO_${project.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
-  const repo = u ? u[1] : process.env[key] || dotenv(key), n = u ? u[2] : bare;
+  const repo = u ? u[1].toLowerCase() : process.env[key] || dotenv(key), n = u ? u[2] : bare;
   return n && repo && REPO.test(repo) ? { repo, n } : null;  // a repo that isn't owner/name never reaches gh
 }
 

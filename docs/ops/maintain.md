@@ -404,7 +404,10 @@ or an environment value.
   plain groups itself (wrong use by fewer than 3 sessions, the board unreachable), searches claude-board for cards that
   may hold the rest, and makes one `claude -p --model opus` call with Read, Grep and Glob only (no shell, no MCP
   servers, no settings or hooks, an allow-listed environment) in a temporary copy of the tracked code (never the
-  checkout's `.env`). The whole card as filed (the judge's text and cb's facts) passes the redaction check, or the
+  checkout's `.env`). It runs with `--permission-mode dontAsk` and `blockReadsOutsideWorkingDirectories`, so it
+  reads only that copy; the runner's review job (`cb run review`, #6654) runs the same way. Both need claude 2.1.302
+  or newer on that machine (`claude --version`): an older one could start a headless run in auto mode, which reads
+  outside the folder unasked. The whole card as filed (the judge's text and cb's facts) passes the redaction check, or the
   group is held. Bugs and misleading messages pass a
   redaction check and are filed as P2 bugs on claude-board ending `fault:ft-…`, or noted on the open card that carries
   that marker, under `pg_advisory_xact_lock` on the template: two machines never file one fault twice. Nothing else is
