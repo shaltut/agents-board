@@ -348,6 +348,14 @@ test('the saved document: lowering a count drops seats that no longer exist; ver
   assert.deepEqual(Object.keys(back).sort(), ['areas', 'machines', 'repos', 'roles', 'supervise'], 'every other key is carried');
 });
 
+test('#7018: a squad edit preserves the workspace prefix and shows changes to it', () => {
+  const before = squad();
+  const after = { ...before, workspace_prefix: 'board' };
+  assert.equal(toDocument(after).workspace_prefix, 'board');
+  assert.ok(summarizeSquad(after).includes('Workspace prefix: board.'));
+  assert.ok(diffSquads(before, after).includes('Workspace prefix changed.'));
+});
+
 // #3779 (PR 113 follow-up): "The lead" is the project's lead by role (sessions_overview's lead), whatever its name; with no
 // sessions to go by, the old orch@ name still reads as the lead
 test('actorLabel: the lead by the sessions\' lead flag, not the orch@ name', () => {

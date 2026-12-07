@@ -156,6 +156,8 @@ test('squad_set refuses each invalid squad with the field named', async () => {
     [mod((s) => { s.areas = ['claims', 'claims']; }), /area claims is listed twice/],
     [mod((s) => { s.roles.builder.count = 8; s.roles.reviewer = { count: 3, machine: 'macbook' }; }), /macbook would run 13 sessions; the cap is 12/],
     [mod((s) => { s.extra = 1; }), /unknown key: only machines, roles, areas and supervise .*protected/],
+    [mod((s) => { s.workspace_prefix = '--focus'; }), /workspace_prefix must be a slug/],
+    [mod((s) => { s.workspace_prefix = null; }), /workspace_prefix must be a slug/],
     [mod((s) => { s.roles.builder.extra = 1; }), /role builder has an unknown key/],
     [mod((s) => { s.machines.macbook.extra = 1; }), /machine macbook has an unknown key/],
     [mod((s) => { s.roles.owner.count = 2; }), /owner takes no count/],
@@ -208,12 +210,16 @@ test('#5212: the cap module used by squad up ships in a worker release', () => {
   assert.ok(releasePath(posix.normalize(posix.join('cli', specifier))), 'the cap dependency must ship to workers');
 });
 
-test('squad_set keeps a machine workspace label (#3719)', async () => {
+test('squad_set round-trips the optional workspace prefix and legacy machine label', async () => {
   const sql = await db();
   await sql`select cb.ensure_project('demo')`;
-  const s = mod((x) => { x.machines.macbook.workspace = 'Iris Squad'; });
+  const s = mod((x) => { x.machines.macbook.workspace = 'Iris Squad'; x.workspace_prefix = 'board'; });
   await sql`select cb.squad_set('demo', ${sql.json(s)}, 'ahmed')`;
-  assert.equal((await sql`select cb.squad_get('demo') as s`)[0].s.machines.macbook.workspace, 'Iris Squad');
+  const saved = (await sql`select cb.squad_get('demo') as s`)[0].s;
+  assert.equal(saved.machines.macbook.workspace, 'Iris Squad');
+  assert.equal(saved.workspace_prefix, 'board');
+  await sql`select cb.squad_set('demo', ${sql.json(SQUAD)}, 'ahmed')`;
+  assert.ok(!('workspace_prefix' in (await sql`select cb.squad_get('demo') as s`)[0].s));
 });
 
 test('squad_set keeps protected branches; a squad without them saves no protected key (#3746)', async () => {

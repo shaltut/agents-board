@@ -15,5 +15,5 @@ export function supervisorDownWords(d: SupervisorDown, now = Date.now()): string
     const iso = new Date(t).toISOString(), day = iso.slice(0, 10) === new Date(now).toISOString().slice(0, 10) ? '' : `${iso.slice(5, 10)} `;
     when = ` since ${day}${iso.slice(11, 16)}Z (${span((now - t) / 60_000)}${d.holder ? `; last run: ${d.holder}` : ''})`;
   }
-  return `⚠ supervisor not running${when}: no seat is started, restored or closed, no quota stop is told and a stopped runner is not restarted for ${d.projects.join(', ')} until Ahmed starts it (cb supervise)`;
+  return `⚠ supervisor not running${when}: no seat is started, restored or closed, no quota stop is told and a stopped runner is not restarted for ${d.projects.join(', ')} until Ahmed starts it (cb supervise start)`;
 }

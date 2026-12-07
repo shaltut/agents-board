@@ -44,5 +44,6 @@ export function squadShow(sq: any, backup = false): string {
     .map(([k, v]: any) => v.home ? `${k} (home)` : k).join(', ')}`] : [];
   const prot = sq.protected?.length ? [`protected: ${sq.protected.join(', ')}`] : []; // #3779: not only with --json
   // #6701: a role whose seats all spend one quota pool, with a suggested mix
+  if (sq.workspace_prefix) lines.push(`workspace prefix: ${sq.workspace_prefix}`);
   return [...lines, ...repos, `areas: ${sq.areas.length ? sq.areas.map((a: any) => a.name ?? a).join(', ') : 'none'}`, ...prot, ...mixWarnings(sq, backup)].join('\n');
 }

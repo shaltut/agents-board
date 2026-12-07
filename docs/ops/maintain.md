@@ -1308,12 +1308,14 @@ show --json` + `cb squad set`, close the Codex lead's pane, and run `cb squad up
 
 ## Squad file: herdr workspace
 
-A machine may name the herdr workspace its squad sessions open in: `"macbook": {"herdr": "macbook", "board": "...",
-"workspace": "Iris Squad"}` (the workspace's label, 1 to 64 characters). `cb squad up` and the supervisor then open each
-new session as a tab there (two per tab, as before), and make the workspace when herdr has none by that label; its first
-pane takes the first session. Without `workspace` a session opens in whichever workspace is focused on that machine.
+`cb squad up` and the supervisor open one tab per seat in `<prefix>-<agent>-<role>-<effort>` on every machine.
+The prefix defaults to the project name. Set the optional top-level field `"workspace_prefix": "board"` to use
+labels such as `board-codex-builder-med` while keeping the seat's full board identity.
+For example, the builder seats in `demo-codex-builder-med` have tabs such as `b1` and `b2`.
+Medium effort is written `med`. An unspecified effort is `default`. The first seat creates the workspace if needed.
+This placement also applies to older squad files with a machine-level `workspace` label.
 Sessions already running stay where they are: move them with `herdr pane move <pane> --new-tab --workspace <id>`.
-Card #3719.
+Card #7018.
 
 ## Model lists (`cb models report`)
 

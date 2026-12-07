@@ -128,7 +128,12 @@ test('cb run --wait on a pinned job ends with words when the runner stops beatin
   const { sql, session } = await setup();
   const { runCmd } = await import('../cli/jobs.ts');
   const waiting = runCmd(session, { recipe: 'test', sha: 'abcdef1', project: 'demo', pin: 'mac', params: {}, wait: true, actor: 'B1@mac', pollMs: 40 });
-  await new Promise((r) => setTimeout(r, 250));
+  // wait until the job is queued, not a fixed delay (#6627): under load the queueing took longer than 250 ms, so the
+  // runner was marked stale first and job_add refused it as not live
+  for (const until = Date.now() + 15_000; (await sql`select 1 from cb.jobs where project = 'demo' and pin = 'mac' and state = 'queued'`).length === 0;) {
+    assert.ok(Date.now() < until, 'the job was never queued');
+    await new Promise((r) => setTimeout(r, 25));
+  }
   await sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'mac'`;
   const r = await waiting;
   assert.equal(r.code, 1);
