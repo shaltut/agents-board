@@ -15,7 +15,7 @@ import { appendFileSync, readFileSync, renameSync, rmSync, statSync, utimesSync,
 import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { databaseUrl, machine } from '../server/db.ts';
+import { machine } from '../server/db.ts';
 import { seatKey, seatLockHolder, serveBridge } from './bridge.ts';
 import { call } from './board.ts';
 import { reportHost } from './host.ts';
@@ -958,7 +958,7 @@ setInterval(() => {
 const HOST_CWD = (() => { try { return process.cwd(); } catch { return homedir(); } })();
 setInterval(() => {
   if (leaving || restarting || stopping) return;
-  void reportHost({ machine: M, board: via.mode === 'api' ? via.url : databaseUrl(), cwd: HOST_CWD, send: (reading) => call('host_report', { machine: M, reading }, board) })
+  void reportHost({ machine: M, board: own.url, cwd: HOST_CWD, send: (reading) => call('host_report', { machine: M, reading }, board) })
     .then((r) => { if (r.startsWith('not sent')) log(`host reading ${r}`); }).catch(() => {});
 }, 60_000);
 

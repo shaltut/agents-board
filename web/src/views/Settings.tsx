@@ -17,6 +17,7 @@ import { Areas, Machines, Repos } from '@/components/settings/Machines'
 import { SquadHistory } from '@/components/settings/SquadHistory'
 import { ProjectRoleText } from '@/components/settings/ProjectRoleText'
 import { GitHub } from '@/components/settings/GitHub'
+import { Supervisor as SupervisorRules } from '@/components/settings/Supervisor'
 
 /** Project settings (#4332, redesigned #6853): one project's squad, switches, reminders, role text and GitHub watches.
  *  With no project chosen: the Projects list (#4559), where Ahmed enables, disables and archives them.
@@ -30,8 +31,8 @@ const useSquadPage = (project: string) =>
   useQuery({ queryKey: ['squad-page', project], refetchInterval: 30_000, queryFn: () => rpc<SquadPage>('squad_page', { project }) })
 const useSquadOptions = () => useQuery({ queryKey: ['squad-options'], queryFn: () => rpc<SquadOptions>('squad_options', {}) })
 
-type Tab = 'squad' | 'switches' | 'role-text' | 'github' | 'history'
-const TABS: readonly [Tab, string][] = [['squad', 'Squad'], ['switches', 'Switches'], ['role-text', 'Role text'], ['github', 'GitHub'], ['history', 'History']]
+type Tab = 'squad' | 'switches' | 'supervisor' | 'role-text' | 'github' | 'history'
+const TABS: readonly [Tab, string][] = [['squad', 'Squad'], ['switches', 'Switches'], ['supervisor', 'Supervisor'], ['role-text', 'Role text'], ['github', 'GitHub'], ['history', 'History']]
 
 /** #6853 (Q4100): the project's name and state, a strip that says how it runs, then tabs. The open tab is page state,
  *  never the route (the router owns the hash, and the component is keyed on the project only), so switching tabs keeps
@@ -47,7 +48,8 @@ function ProjectSettings({ project }: { project: string }) {
   const [draft, setDraft] = useState<{ base: number; squad: Squad } | null>(null)
   const [saveState, setSaveState] = useState<{ kind: 'stale' | 'owner' | 'other'; text: string } | null>(null)
   const [busy, setBusy] = useState(false)
-  const [tab, setTab] = useState<Tab>('squad')
+  // #6857: a link may name the tab to open first (Sessions links to the Supervisor tab); read once, the route never owns it
+  const [tab, setTab] = useState<Tab>(() => TABS.find(([id]) => id === new URLSearchParams(location.hash.split('?')[1]).get('tab'))?.[0] ?? 'squad')
 
   if (page.isError) console.error('settings did not load', page.error)
   if (options.isError) console.error('settings options did not load', options.error)
@@ -159,6 +161,7 @@ function ProjectSettings({ project }: { project: string }) {
           </Section>
         )}
         {tab === 'switches' && <Switches project={project} page={data} />}
+        {tab === 'supervisor' && <SupervisorRules project={project} on={!!data.supervise} />}
         {tab === 'role-text' && (
           <Section id="role-text" title="Role text" who="owner"
             intro="What each role is told when its seat starts: this project's own rules and who its seats ask first. Seats already running read a change the next time they read their role.">

@@ -735,7 +735,7 @@ async function run(): Promise<unknown> {
     }
     case 'roles': { // #6854: the role library, read-only here (Ahmed edits it on the Roles page)
       const lib: any[] = await call('role_library', {});
-      const row = (r: any) => `${r.name}${r.builtin ? '' : ' (added)'}  ${r.caps.length ? r.caps.join(',') : 'none: reads and reports'}  scope ${r.scope}${r.letter ? `  letter ${r.letter}` : ''}  model ${r.model ?? 'opus'}`;
+      const row = (r: any) => `${r.name}${r.builtin ? '' : ' (added)'}  ${r.caps.length ? r.caps.join(',') : 'none: reads and reports'}  scope ${r.scope}${r.letter ? `  letter ${r.letter}` : ''}${r.agent ? `  agent ${r.agent}` : ''}  model ${r.model ?? 'opus'}`;
       return { out: lib.map(row).join('\n'), json: lib };
     }
     case 'hosts': { // #6867
@@ -1083,7 +1083,8 @@ ${body}`, json: pg };
       return { out: modelsShow(all), json: all };
     }
     case 'run':
-      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, train: o.train, params: runParams, wait: !!o.wait, json: !!o.json, actor });
+      // #6654: --agent is a cb option elsewhere (cb iam, cb relay), so the review job's agent parameter is taken from it here
+      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, train: o.train, params: o.agent !== undefined ? { ...runParams, agent: [o.agent] } : runParams, wait: !!o.wait, json: !!o.json, actor });
     case 'jobs': {
       const named = args[0] ?? o.project;
       // a card's jobs are found whatever project this session is bound to

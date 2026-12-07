@@ -311,6 +311,8 @@ create table if not exists cb.roles (
   updated_at timestamptz not null default now(),
   updated_by text
 );
+-- #6854 slice 4: the role's default agent (null: claude), saved into a squad that names none for the role
+alter table cb.roles add column if not exists agent text;
 select cb._ensure_check('cb.roles', 'roles_name_check', $c$name ~ '^[a-z][a-z0-9-]{0,23}$'$c$);
 select cb._ensure_check('cb.roles', 'roles_caps_check', $c$caps <@ array['lead','steer','merge','design','build','review','qa','research','write']$c$);
 select cb._ensure_check('cb.roles', 'roles_scope_check', $c$scope in ('single','project','repo','area')$c$);
@@ -5050,7 +5052,8 @@ begin
                      (select max(x.id) from cb.questions x where x.approval_for = t.id and x.status <> 'withdrawn') wq) waiting) s
      where (p is null or g.project = p)
        and (st is null or s.state = st)
-       and (w is null or (w ~ '^#?\d+$' and g.task_id = ltrim(w, '#')::bigint)
+       -- at most 18 digits: always a bigint, so the cast never fails; a longer number is searched as words (#6898)
+       and (w is null or (w ~ '^#?\d{1,18}$' and g.task_id = ltrim(w, '#')::bigint)
             or position(w in lower(coalesce(t.title, '') || ' ' || coalesce(g.area, '') || ' ' || g.body)) > 0)) x), '[]');
 end $$;
 
@@ -5832,7 +5835,10 @@ end $$;
 -- ponytail: fixed defaults until the per-project model map lands (piece 2). Claude's only (#4002): another agent has
 -- no default model (its squad seat names one), so null. A null agent is claude.
 create function cb._role_model(role text, agent text default 'claude') returns text language sql stable as $$
-  select case when coalesce(agent, 'claude') <> 'claude' then null else coalesce((select lr.model from cb.roles lr where lr.name = role), 'opus') end
+  -- the library model goes with the library agent (#6854); another agent has no default, claude's is opus
+  select case when coalesce(agent, 'claude') = coalesce(lr.agent, 'claude') then coalesce(lr.model, case when coalesce(agent, 'claude') = 'claude' then 'opus' end)
+              when coalesce(agent, 'claude') = 'claude' then 'opus' end
+    from (select 1) one left join cb.roles lr on lr.name = role
 $$;
 
 -- The model a session should run (#4002): its squad seat's, else its squad role's, else the role default. The seat key is
@@ -6866,7 +6872,9 @@ begin
       raise exception 'role % has an unknown key: only count, model, machine, agent, effort, fallback and seats', r.key;
     end if;
     -- the role's agent, model, effort and fallback (#4002); its seats once its count is known
-    rv := cb._check_seat(r.value, 'claude', cb._role_model(r.key), r.key);
+    -- #6854: a role the squad names no agent for runs the library's, saved here like an agent given (claude is never written)
+    rv := cb._check_seat(case when r.value ? 'agent' then r.value else r.value || jsonb_build_object('agent', coalesce(lr.agent, 'claude')) end,
+                         'claude', cb._role_model(r.key, coalesce(r.value->>'agent', lr.agent, 'claude')), r.key);
     if jsonb_typeof(r.value->'machine') is distinct from 'string' or not (squad->'machines' ? (r.value->>'machine')) then
       raise exception '% machine is not in machines', r.key;
     end if;
@@ -6927,7 +6935,7 @@ begin
     end if;
     if squad->'machines'->(r.value->>'machine')->>'herdr' = 'macbook' then mac := mac + c; end if; -- the Mac cap counts by herdr label, whatever the key
     roles := roles || jsonb_build_object(r.key,
-      jsonb_strip_nulls(jsonb_build_object('count', r.value->'count', 'model', coalesce(r.value->>'model', cb._role_model(r.key)), 'machine', r.value->>'machine'))
+      jsonb_strip_nulls(jsonb_build_object('count', r.value->'count', 'model', coalesce(r.value->>'model', cb._role_model(r.key, coalesce(rv->>'agent', 'claude'))), 'machine', r.value->>'machine'))
       || rv || case when st <> '{}' then jsonb_build_object('seats', st) else '{}'::jsonb end);
   end loop;
   if cardinality(leads) > 1 then raise exception 'one lead: % both lead', array_to_string(leads, ' and '); end if;
@@ -7044,7 +7052,7 @@ end $$;
 -- each role's seats (its scope, letter, capabilities for CB_CAPS, default model)
 drop function if exists cb.role_library cascade;
 create function cb.role_library() returns jsonb language sql stable as $$
-  select coalesce(jsonb_agg(jsonb_build_object('name', r.name, 'caps', to_jsonb(r.caps), 'scope', r.scope, 'letter', r.letter, 'model', r.model, 'builtin', r.builtin,
+  select coalesce(jsonb_agg(jsonb_build_object('name', r.name, 'caps', to_jsonb(r.caps), 'scope', r.scope, 'letter', r.letter, 'model', r.model, 'agent', r.agent, 'builtin', r.builtin,
                                                -- the projects whose saved squad lists it (#6854 slice 4: the Roles page)
                                                'squads', coalesce((select jsonb_agg(pr.slug order by pr.slug) from cb.projects pr where coalesce(pr.squad -> 'roles' ? r.name, false)), '[]'))
                             order by array_position(array['lead','architect','owner','builder','reviewer','qa','investigator'], r.name), r.name), '[]')
@@ -7057,10 +7065,11 @@ $$;
 -- as the foreign key on cb.sessions.role would otherwise refuse the drop for good. Running seats keep the capabilities
 -- they started with until they restart (CB_CAPS is set at launch).
 drop function if exists cb.role_set cascade;
-create function cb.role_set(name text, caps text[], scope text, letter text, model text, actor text default null) returns jsonb language plpgsql as $$
+create function cb.role_set(name text, caps text[], scope text, letter text, model text, agent text default null, actor text default null) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text; n text := lower(btrim(coalesce(name, ''))); c text[]; sc text := lower(btrim(coalesce(scope, 'project')));
   l text := nullif(upper(btrim(coalesce(letter, ''))), ''); m text := nullif(btrim(coalesce(model, '')), ''); old cb.roles; bad text; sq text;
+  ag text := nullif(nullif(lower(btrim(coalesce(agent, ''))), ''), 'claude');
 begin
   perform cb.dashboard_only('Roles');
   a := cb.set_actor(actor);
@@ -7076,6 +7085,11 @@ begin
   if 'lead' = any(c) and sc <> 'single' then raise exception 'role % leads, so its scope is single (one seat, orch@<machine>)', n; end if;
   if l is not null and l !~ '^[A-Z]$' then raise exception 'seat letter %: one letter A-Z', letter; end if;
   if l is null and not ('lead' = any(c)) then raise exception 'role % needs a seat letter: its seats are named <project>-<letter>1@<machine>', n; end if;
+  -- only an agent cb can start (the adapter registry, cb._agents_main), with a model that fits it
+  if coalesce(ag, 'claude') <> all(cb._agents_main()) then
+    raise exception 'role % agent "%": the board starts % only', n, ag, array_to_string(cb._agents_main(), ', ');
+  end if;
+  if m is not null or ag is not null then perform cb._check_model(coalesce(ag, 'claude'), m, 'role ' || n); end if;
   select x.name into bad from cb.roles x where x.letter = l and x.name <> n;
   if bad is not null then raise exception 'letter % is %''s: pick another', l, bad; end if;
   select * into old from cb.roles x where x.name = n for update;
@@ -7083,14 +7097,28 @@ begin
     select min(pr.slug) into sq from cb.projects pr where coalesce(pr.squad -> 'roles' ? n, false);
     if sq is not null then raise exception 'the squad of % lists %: its scope and letter stay while a squad lists it (take it out of the squad first)', sq, n; end if;
   end if;
-  if found and old.caps = c and old.scope = sc and old.letter is not distinct from l and old.model is not distinct from m then
+  if found and old.caps = c and old.scope = sc and old.letter is not distinct from l and old.model is not distinct from m
+     and old.agent is not distinct from ag then
     return jsonb_build_object('role', n, 'changed', false);
   end if;
-  insert into cb.roles as x (name, caps, scope, letter, model, updated_at, updated_by) values (n, c, sc, l, m, now(), a)
+  insert into cb.roles as x (name, caps, scope, letter, model, agent, updated_at, updated_by) values (n, c, sc, l, m, ag, now(), a)
     on conflict on constraint roles_pkey do update set caps = excluded.caps, scope = excluded.scope, letter = excluded.letter,
-      model = excluded.model, updated_at = excluded.updated_at, updated_by = excluded.updated_by;
+      model = excluded.model, agent = excluded.agent, updated_at = excluded.updated_at, updated_by = excluded.updated_by;
+  -- a saved squad keeps the role's scope and letter but reads its capabilities live: re-check squad_set's capability
+  -- rules for each squad listing it, with the new row (a refusal rolls the change back)
+  for sq, bad in select pr.slug, (select string_agg(k, ' and ' order by k) from jsonb_object_keys(pr.squad -> 'roles') k
+                                    join cb.roles lx on lx.name = k where 'lead' = any(lx.caps))
+                   from cb.projects pr where coalesce(pr.squad -> 'roles' ? n, false) order by pr.slug loop
+    if bad like '% and %' then raise exception 'the squad of % would have two leads: %. Take % out of that squad first', sq, bad, n; end if;
+    select min(k) into bad from cb.projects pr cross join jsonb_each(pr.squad -> 'roles') b
+      join cb.roles bx on bx.name = b.key and 'build' = any(bx.caps) and bx.scope = 'repo'
+      cross join lateral jsonb_object_keys(case when jsonb_typeof(b.value->'count') = 'object' then b.value->'count' else '{}' end) k
+     where pr.slug = sq and not exists (select 1 from jsonb_each(pr.squad -> 'roles') v join cb.roles vx on vx.name = v.key and 'review' = any(vx.caps) and vx.scope = 'repo'
+                                         where jsonb_typeof(v.value->'count') = 'object' and v.value->'count' ? k);
+    if bad is not null then raise exception 'the squad of %: repo % would have builders but no reviewers. Keep a review role counting there first', sq, bad; end if;
+  end loop;
   insert into cb.events (actor, project, kind, summary, data)
-    values (a, null, 'updated', 'role ' || n || ' set', jsonb_build_object('role', n, 'before', to_jsonb(old), 'caps', to_jsonb(c), 'scope', sc, 'letter', l, 'model', m));
+    values (a, null, 'updated', 'role ' || n || ' set', jsonb_build_object('role', n, 'before', to_jsonb(old), 'caps', to_jsonb(c), 'scope', sc, 'letter', l, 'model', m, 'agent', ag));
   return jsonb_build_object('role', n, 'changed', true);
 end $$;
 
@@ -7108,11 +7136,13 @@ begin
   if who is not null then raise exception '% holds %: close or rebind that seat first', who, name; end if;
   select min(pr.slug) into sq from cb.projects pr where coalesce(pr.squad -> 'roles' ? name, false);
   if sq is not null then raise exception 'the squad of % lists %: take it out of the squad first', sq, name; end if;
+  -- the event keeps the row and its text, so a misclick can be undone by hand (role_set, then role_text_set)
+  insert into cb.events (actor, project, kind, summary, data)
+    values (a, null, 'updated', 'role ' || name || ' dropped', jsonb_build_object('role', name, 'before', to_jsonb(r),
+            'text', (select t.body from cb.role_texts t where t.role = name)));
   update cb.sessions s set role = null where s.role = name;
   delete from cb.role_texts t where t.role = name;
   delete from cb.roles x where x.name = name;
-  insert into cb.events (actor, project, kind, summary, data)
-    values (a, null, 'updated', 'role ' || name || ' dropped', jsonb_build_object('role', name, 'before', to_jsonb(r)));
   return jsonb_build_object('role', name, 'dropped', true);
 end $$;
 
@@ -7463,6 +7493,8 @@ end $$;
 alter table cb.jobs add column if not exists pos bigint;
 -- #6388: the one runner that may take this job (cb run --runner); null = any runner that offers the recipe
 alter table cb.jobs add column if not exists pin text;
+-- #6411: when its requester was told the pinned job is stuck (its runner gone or without the recipe); once per job
+alter table cb.jobs add column if not exists pin_told_at timestamptz;
 -- #6368: how many times a runner handed the job back to the queue (a DB lane's host port was taken)
 alter table cb.jobs add column if not exists requeues int not null default 0;
 -- #6673: when the requester was told its DB job waits on a runner short of free memory (once a job; cb.runner_beat)
@@ -7547,11 +7579,14 @@ drop function if exists cb.job_supersede cascade;
 drop function if exists cb.runner_hello cascade;
 drop function if exists cb.runner_reconcile cascade;
 drop function if exists cb.runner_beat cascade;
+drop function if exists cb.job_pins_due cascade;
 drop function if exists cb.runner_memory cascade;
 drop function if exists cb.runner_docker cascade;
 drop function if exists cb.job_claim cascade;
 drop function if exists cb.job_finish cascade;
 drop function if exists cb.job_requeue cascade;
+drop function if exists cb.job_note cascade;
+drop function if exists cb._review_check cascade;
 drop function if exists cb.job_set_merge cascade;
 drop function if exists cb._job_check cascade;
 drop function if exists cb._recipe_miss cascade;
@@ -7732,6 +7767,10 @@ begin
     if pr is not null and not ('localmerge' = any(coalesce(rn.caps, '{}'))) then
       raise exception '% does not run PR jobs yet (it is on an older runner version): restart it on the new code, or pin a runner that does (cb jobs)', pin;
     end if;
+    -- #6654: an older runner would run a recipe called review as plain steps, not the reviewer agent
+    if recipe = 'review' and not ('review' = any(coalesce(rn.caps, '{}'))) then
+      raise exception '% does not run review jobs yet (it is on an older runner version): pin a runner that does (cb jobs)', pin;
+    end if;
     -- #6438: a runner from before --fresh runs the job and reports a pass on a stale merge ref
     if coalesce(fresh, false) and not ('fresh' = any(coalesce(rn.caps, '{}'))) then
       raise exception '% does not run --fresh yet (it is on an older runner version): restart it on the new code, or pin a runner that does (cb jobs)', pin;
@@ -7755,6 +7794,11 @@ begin
   if pr is not null and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'localmerge' = any(coalesce(r.caps, '{}'))) then
     raise exception 'no live runner of % runs PR jobs yet (the runners are being updated): queue it with --sha of the PR head, or try again once they are restarted', p;
+  end if;
+  -- #6654: only a runner that says it runs review jobs (the review cap) runs the reviewer agent
+  if recipe = 'review' and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
+                  where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r) and 'review' = any(coalesce(r.caps, '{}'))) then
+    raise exception 'no live runner of % runs review jobs yet (the runners are being updated): try again once they are restarted', p;
   end if;
   -- #6438: --fresh fails a stale merge ref: a runner from before it would run the job and pass it
   if coalesce(fresh, false) and not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
@@ -7790,6 +7834,29 @@ create function cb._job_reply(j cb.jobs) returns jsonb language sql stable as $$
                  and (j.pin is null or x.pin is null or x.pin = j.pin)),
     'held', exists (select 1 from cb.job_holds h where h.project = j.project))
 $$;
+
+-- #6654: a review job (the built-in recipe review: a read-only reviewer agent on a pull request, its findings posted on the card)
+-- needs a PR and a card, and a project runs at most 30 in 24 hours (Ahmed's Q4045: each one is a paid model run). Every review
+-- queued in that time counts, retries too, except one cancelled before a runner started it. job_add and job_retry.
+create function cb._review_check(p text, recipe text, pr int, task_id bigint, count boolean default true) returns void language plpgsql as $$
+#variable_conflict use_variable
+declare n int; cap constant int := 30;
+begin
+  if recipe <> 'review' then return; end if;
+  if pr is null then raise exception 'a review runs on a pull request: cb run review --pr <number> --agent <name> --card <id>'; end if;
+  if task_id is null then raise exception 'a review posts its findings on a card: give --card <id>'; end if;
+  if not exists (select 1 from cb.tasks t where t.id = task_id and t.project = p) then
+    raise exception 'card #% is not a card of %: a review posts on a card of its own project', task_id, p;
+  end if;
+  if not count then return; end if; -- job_add checks the PR and card first, the cap only when it adds a run
+  perform pg_advisory_xact_lock(hashtext('cb-review-cap:' || p));  -- two at once cannot both take the last place
+  select count(*)::int into n from cb.jobs x
+   where x.project = p and x.recipe = 'review' and x.created_at > now() - interval '24 hours'
+     and not (x.state = 'cancelled' and x.started_at is null);
+  if n >= cap then
+    raise exception '% has had % review jobs in the last 24 hours (the cap is %): try again later, or ask the lead', p, n, cap;
+  end if;
+end $$;
 
 -- #6647: a train is 2 to 10 distinct pull request numbers, and files ({"<pr>": ["path", ...]}, the files each PR changes as the
 -- caller listed them) holds a list for each. Two PRs that change the same file are refused, naming the pair and the file (the first
@@ -7829,6 +7896,7 @@ begin
   -- #4559: refused with words, so cb run --wait never sits silent on a job no runner will take
   if not cb._live(p) then raise exception '%: its runner jobs wait, and no new one is queued until Ahmed enables it', cb._state_words(p); end if;
   if not cb._is_dashboard() then perform cb._need_seat(a, p); end if;
+  perform cb._review_check(p, recipe, pr, task_id, count => false);
   sha := lower(trim(coalesce(sha, '')));
   if pr is not null and pr < 1 then raise exception 'pr must be a pull request number (1 or more)'; end if;
   -- #6388: a PR job runs a merge (#6652: its head on the current main, built by the runner), so its sha is always the zeros: a sha
@@ -7866,6 +7934,8 @@ begin
        where x.state in ('queued', 'running') and (x.state = 'queued' or (pr is null and t is null))
          and x.project = p and x.repo = r and x.recipe = recipe and x.sha = sha and x.params = params
          and x.pr is not distinct from pr and x.train is not distinct from t and not x.fresh
+         -- #6654: a review's findings go on its own card: another card's review is never the same check
+         and (recipe <> 'review' or x.task_id is not distinct from task_id)
          and (pin is null or (x.state = 'queued' and x.pin = pin) or (x.state = 'running' and x.runner = pin))
        -- an unpinned caller: a running job first (its answer is coming), then an unpinned queued one, then the newest pinned
        -- one (a pin to a paused runner may wait hours). A pinned caller matches only its own pin or runner: unchanged
@@ -7887,6 +7957,8 @@ begin
       return cb._job_reply(j) || jsonb_build_object('same', true, 'state', j.state);
     end loop;
   end if;
+  -- #6654: checked here, not first: following a queued review adds no run, so the daily cap does not refuse it
+  perform cb._review_check(p, recipe, pr, task_id);
   insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh, train) values (p, r, recipe, params, sha, a, task_id, pin, pr, fresh and pr is not null, t)
   returning * into j;
   perform pg_notify('cb_jobs', j.id::text);
@@ -8115,6 +8187,34 @@ begin
   end if;
 end $$;
 
+-- #6411: a pinned job still queued 90 s after it was queued, whose runner is gone (not live: no beat in 90 s, paused or
+-- draining; or no such runner) or no longer offers its recipe for its project and repo: its requester is told once, with
+-- the way out, so a seat that queued without --wait and never looks hears it. The board's minute tick calls it (server/main.ts,
+-- like cb.pings_due): a gone runner beats no more, so its own beat cannot. Returns how many were told.
+create function cb.job_pins_due() returns int language plpgsql as $$
+declare j cb.jobs; rn cb.runners; why text; n int := 0; new_id bigint;
+begin
+  for j in select * from cb.jobs x where x.state = 'queued' and x.pin is not null and x.pin_told_at is null
+                                     and x.created_at < now() - interval '90 seconds' order by x.id for update skip locked loop
+    select * into rn from cb.runners r where r.name = j.pin;
+    why := case when not found or not cb._runner_live(rn) then format('%s is not live (no beat in 90 s, paused or draining)', j.pin)
+                when not exists (select 1 from cb.runner_recipes rr where rr.runner = j.pin and rr.project = j.project and rr.repo = j.repo
+                                    and rr.recipe = j.recipe) then format('%s does not offer %s for %s', j.pin, j.recipe, j.project) end;
+    continue when why is null;
+    update cb.jobs x set pin_told_at = now() where x.id = j.id;
+    n := n + 1;
+    begin  -- best effort, as cb._job_tell_one: an unknown requester must not stop the others
+      new_id := cb.tell(j.requester, format('job #%s %s%s at %s pinned to %s, still queued: %s, so no runner takes it. Cancel it and queue it again without --runner or on a live runner (cb jobs lists them): cb job cancel %s',
+        j.id, j.recipe, case when j.repo <> 'main' then format(' (%s)', j.repo) else '' end,
+        case when j.train is not null then 'train ' || array_to_string(j.train, ',') when j.pr is not null then format('PR #%s', j.pr) else left(j.sha, 7) end,
+        j.pin, why, j.id), 'runner');
+      if j.task_id is not null then update cb.events e set data = e.data || jsonb_build_object('task', j.task_id) where e.id = new_id; end if;
+    exception when others then null;
+    end;
+  end loop;
+  return n;
+end $$;
+
 -- #6745: the runner's Docker engine stopped answering (up false: its DB jobs wait, plain jobs run on) or answers again (true). Said
 -- once per change; a second false keeps the first time. Only the runner calls it.
 create function cb.runner_docker(runner text, up boolean) returns void language plpgsql as $$
@@ -8154,6 +8254,8 @@ begin
     and (not x.fresh or 'fresh' = any(coalesce(rn.caps, '{}')))
     -- #6647: the same for a train: an older runner would run the zeros sha, or fail it, never the merged PRs
     and (x.train is null or 'train' = any(coalesce(rn.caps, '{}')))
+    -- #6654: an older runner would run a recipe called review as plain steps: only one with the review cap takes a review
+    and (x.recipe <> 'review' or 'review' = any(coalesce(rn.caps, '{}')))
     -- #6179: a job another runner's recipe can run, and this one's cannot, is left to that runner while it still beats (the
     -- name alone says nothing). Paused and draining runners beat and keep their queue: only one that STOPPED beating (or was
     -- retired) loses it, as does a job no runner takes (a row written around job_add): that is claimed here, so the runner's
@@ -8196,6 +8298,27 @@ begin
     exception when others then null;
     end;
   end if;
+  return true;
+end $$;
+
+-- #6654: a running review job's findings, as one note on its card. Only the runner that holds the job, before it ends it. The
+-- text is the reviewer agent's output (a model reading a PR's code): labelled untrusted, marked so in data, masked by the runner,
+-- capped at 4000 characters and checked as job summaries are. False: not this runner's running review with a card.
+create function cb.job_note(id bigint, runner text, note text) returns boolean language plpgsql as $$
+#variable_conflict use_variable
+declare j cb.jobs; hit text;
+begin
+  perform cb._runner_only();
+  if length(coalesce(note, '')) > 4000 then raise exception 'note is over 4000 characters'; end if;
+  if left(coalesce(note, ''), 27) <> '[review output · untrusted]' then raise exception 'a review note must start with [review output · untrusted]'; end if;
+  hit := cb._sensitive(note);
+  if hit is not null then raise exception 'the note looks like %; the board keeps no such text', hit; end if;
+  select * into j from cb.jobs x where x.id = job_note.id and x.state = 'running' and x.runner = job_note.runner and x.recipe = 'review';
+  if not found or j.task_id is null then return false; end if;
+  -- the card may have gone or moved since the job was queued: never a note nobody sees, or on another project's card
+  if not exists (select 1 from cb.tasks t where t.id = j.task_id and t.project = j.project) then return false; end if;
+  insert into cb.events (actor, project, task_id, kind, summary, data)
+  values ('runner', j.project, j.task_id, 'note', note, jsonb_build_object('job', j.id, 'untrusted', true));
   return true;
 end $$;
 
@@ -8392,6 +8515,7 @@ begin
     and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params and x.pin is not distinct from j.pin and x.pr is not distinct from j.pr and x.train is not distinct from j.train order by x.id limit 1;
   if found then raise exception 'the same check is already waiting or running as job #%', dup; end if;
   perform cb._job_check(j.project, j.repo, j.recipe, j.params);
+  perform cb._review_check(j.project, j.recipe, j.pr, j.task_id);  -- #6654: a retried review counts against the daily cap
   -- #4943: a new job, so it needs a live runner as job_add's does. #6388: a retry has no --runner, so a pin that cannot take it says what to do
   begin
     perform cb._need_runner(j.project, j.repo, j.recipe, j.params, j.pin, j.pr, fresh => j.fresh, train => j.train is not null); -- named: both are booleans after pr
@@ -8558,6 +8682,9 @@ begin
   if d is null then
     raise exception 'no supervisor rule %; the rules: %', rule, (select string_agg(k, ', ' order by k) from jsonb_object_keys(cb._supervisor_rule_defs()) k);
   end if;
+  -- the web sends a value as text (server/rpc.ts passes a bare boolean as bool, which no jsonb parameter takes): a
+  -- jsonb string holding true, false or a number is read as that value
+  if jsonb_typeof(value) = 'string' and value #>> '{}' ~ '^(true|false|-?[0-9]+(\.[0-9]+)?)$' then value := (value #>> '{}')::jsonb; end if;
   if value is not null and value <> 'null'::jsonb then
     if jsonb_typeof(d -> 'default') = 'boolean' then
       if jsonb_typeof(value) <> 'boolean' then raise exception '% is on or off (true or false)', rule; end if;
