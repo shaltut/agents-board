@@ -4465,12 +4465,12 @@ function assignsThrough(raw, depth = 0) {
     let bare = !/^eval$/i.test(m[0]);
     // #6959: a word that expands with no = of its own (export $x, "$x", $(...), `...`) is carried assignments. A word inside
     // a substitution an earlier word opened (export A=`echo a b`) is that value's, so open backticks and parens are counted
-    let tick = false, depth = 0;
+    let tick = false, parens = 0;
     for (const w of span.slice(m[0].length).match(ASSIGN_WORD) ?? []) {
-      if (w.startsWith('#') && !tick && depth === 0) break;
-      const inside = tick || depth > 0, plain = w.replace(QUOTED_OR_ESCAPED, '');
+      if (w.startsWith('#') && !tick && parens === 0) break;
+      const inside = tick || parens > 0, plain = w.replace(QUOTED_OR_ESCAPED, '');
       tick = tick !== (plain.split('\x60').length % 2 === 0);
-      depth = Math.max(0, depth + (plain.match(/\(/g)?.length ?? 0) - (plain.match(/\)/g)?.length ?? 0));
+      parens = Math.max(0, parens + (plain.match(/\(/g)?.length ?? 0) - (plain.match(/\)/g)?.length ?? 0));
       if (!inside && /^-\w*[fF]/.test(w)) bare = false;
       // a lone backtick is PowerShell's line continuation (export A `), or an unclosed substitution bash refuses to run
       if (inside || w === '\x60' || /^(?:[-+]|\d*[<>])/.test(w)) continue;
