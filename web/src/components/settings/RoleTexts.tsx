@@ -10,7 +10,7 @@ import { useLeads } from '@/views/Sessions'
 import { ROLE_TEXT_CAP, actorLabel, charCount, handEdited, plural, roleTextLabel, roleTextState, saveError, seedChanges, type RoleTextPage } from '@/lib/squad'
 import { Notice } from './bits'
 
-const useRoleTexts = () => useQuery({ queryKey: ['role-texts'], queryFn: () => rpc<RoleTextPage>('role_text_page', {}) })
+export const useRoleTexts = () => useQuery({ queryKey: ['role-texts'], queryFn: () => rpc<RoleTextPage>('role_text_page', {}) })
 const useSeeds = () => useQuery({ queryKey: ['role-text-seeds'], queryFn: () => get<Record<string, string>>('/api/role-text-seeds') })
 
 /** #4525: setup never replaces a stored text (Q2969), so a release's new texts wait here until Ahmed loads them. All at
@@ -74,7 +74,7 @@ export function RoleTexts() {
   )
 }
 
-function RoleText({ row }: { row: RoleTextPage['roles'][number] }) {
+export function RoleText({ row }: { row: RoleTextPage['roles'][number] }) {
   const qc = useQueryClient()
   const leads = useLeads()
   const [body, setBody] = useState<string | null>(null) // null: not editing
@@ -128,7 +128,7 @@ function RoleText({ row }: { row: RoleTextPage['roles'][number] }) {
   )
 }
 
-function Edits({ edits }: { edits: RoleTextPage['edits'] }) {
+export function Edits({ edits }: { edits: RoleTextPage['edits'] }) {
   const [open, setOpen] = useState<number | null>(null)
   const leads = useLeads()
   if (edits.length === 0) return <p className="text-sm text-muted-foreground">No edits yet: every text is as first installed.</p>

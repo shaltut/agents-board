@@ -289,6 +289,20 @@ test('each key has its own rate limit', async () => {
   } finally { delete process.env.CB_API_RATE; }
 });
 
+// #6669: about 40 seats share dev-vps's key. Their relays read up to about 60 times a minute each under steady change, and the
+// seats' own commands were 180-290 calls a minute: 1200 (sized for the 8 relays of #4931) was full, so the default fits 40 seats.
+// The in-flight caps (8 a key, 64 in all) still bound the database; the minute cap only stops a runaway loop.
+test('the default rate fits a squad of 40 seats on one machine key, and the docs say the same number', async () => {
+  const { RATE_DEFAULT } = await import('../server/worker.ts');
+  assert.equal(RATE_DEFAULT, 3600);
+  const { readFileSync } = await import('node:fs');
+  assert.match(readFileSync('deploy/env.example', 'utf8'), /Empty: 3600\./);
+  assert.match(readFileSync('docs/ops/README.md', 'utf8'), /One key, a leaked one included:\* 3600 requests a minute/);
+  const maintain = readFileSync('docs/ops/maintain.md', 'utf8');
+  for (const said of ['changes the limit of 3600 requests a minute', '3600 requests a minute and 8 calls at once', 'one key made over 3600 requests in a minute'])
+    assert.ok(maintain.includes(said), said);
+});
+
 // The contract with the client (S3, #4913)
 test('a time or bytes in the result or in a row\'s own column is tagged; nothing deeper is', () => {
   const at = new Date('2026-01-02T03:04:05.000Z'), bytes = Buffer.from('synthetic');
