@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { API, REFUSED, boardAt, freshDb, inRun } from './cb-run.ts';
-import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, literals, buildWords, faultsOn, CAP_BYTES } from '../kit/fault-line.mjs';
+import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, literals, buildWords, faultsOn, CAP_BYTES, sourceFiles, unterminated } from '../kit/fault-line.mjs';
 import { argvShape, kindOf } from '../cli/fault-hook.ts';
 
 const clients: any[] = [];
@@ -262,6 +262,19 @@ test('literals: a regex literal is no string, whatever quotes it holds; a divisi
   // the whole source: no literal of the words sources is code any more (the longest real ones are help pages, ~6k)
   for (const f of ['kit/guard/core.mjs', 'cli/runner.ts', 'cli/cb.ts'])
     for (const s of literals(readFileSync(f, 'utf8'))) assert.ok(!/\bconst [A-Za-z_]+ = /.test(s), `${f}: a literal holds code: ${s.slice(0, 120)}`);
+});
+
+// rv457's net: a / the scanner reads the wrong way (regex for division, or the reverse) leaves a quote string or a
+// template unterminated where the code has none, so a source with none left is read right, and one with any fails here
+test('no .ts or .mjs words source leaves a quote string or template unterminated; the shapes still mis-read are caught', () => {
+  const bad = sourceFiles().filter((f) => !f.endsWith('.sql')).flatMap((f) => unterminated(readFileSync(f, 'utf8')).map((at) => `${f}:${at.line}: ${at.kind}`));
+  assert.deepEqual(bad, [], 'a words source the scanner mis-reads: teach literals() its shape, then node kit/fault-line.mjs --words');
+  assert.deepEqual(unterminated("a('one'); b(`two ${c('three')} four`);\nd(\"five\")\n"), [], 'well-formed code');
+  // the four shapes literals() still reads the wrong way, each with a quote in its regex: every one is caught
+  for (const src of ["if (x) /'/.test(s)\nf('a')\n", "n = i++ / 2 + '/'\nf('a')\n", "function g() { return /* c */ /'/ }\nf('a')\n", "export default /'/\n"])
+    assert.ok(unterminated(src).length > 0, `not caught: ${JSON.stringify(src)}`);
+  assert.deepEqual(unterminated('x = `open ${y'), [{ line: 1, kind: 'template' }]);
+  assert.deepEqual(unterminated("x = 1\ny = 'open\n"), [{ line: 2, kind: 'string' }]);
 });
 
 test('the vocabulary drops a word longer than 32 letters: none is cb vocabulary, all are noise', () => {

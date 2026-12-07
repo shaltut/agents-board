@@ -214,20 +214,22 @@ const REGEX_AFTER = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new'
 const MAX_WORD = 32;
 
 /** The text of every string literal in a JS/TS (or, with sql, SQL) source: comments and regex literals skipped,
- *  template parts kept. */
-export function literals(src, sql = false) {
+ *  template parts kept. bad, when given, gets the index and kind of each quote string the line or file ends inside
+ *  and each template (or ${ part) the file ends inside: in working code, only a / read the wrong way leaves one. */
+export function literals(src, sql = false, bad = null) {
   const out = [];
-  let i = 0, depth = [];
+  let i = 0, depth = [], opens = [];
   const n = src.length;
   while (i < n) {
     const c = src[i], d = src[i + 1];
     if (sql ? c === '-' && d === '-' : c === '/' && d === '/') { while (i < n && src[i] !== '\n') i++; continue; }
     if (c === '/' && d === '*') { const e = src.indexOf('*/', i + 2); i = e < 0 ? n : e + 2; continue; }
-    if (!sql && c === '}' && depth.length && depth[depth.length - 1] === 0) { depth.pop(); i++; i = tpl(i); continue; }
+    if (!sql && c === '}' && depth.length && depth[depth.length - 1] === 0) { depth.pop(); opens.pop(); i++; i = tpl(i); continue; }
     if (!sql && depth.length && (c === '{' || c === '}')) { depth[depth.length - 1] += c === '{' ? 1 : -1; i++; continue; }
     if (c === "'" || (!sql && c === '"')) {
       let j = i + 1, s = '';
       while (j < n && src[j] !== c && src[j] !== '\n') { if (src[j] === '\\') j++; s += src[j] ?? ''; j++; }
+      if (bad && src[j] !== c) bad.push({ at: i, kind: 'string' });
       out.push(s); i = j + 1; continue;
     }
     if (!sql && c === '`') { i = tpl(i + 1); continue; }
@@ -235,6 +237,7 @@ export function literals(src, sql = false) {
     if (!sql && c === '/' && regexStarts(i)) { const e = regexEnd(i + 1); if (e > 0) { i = e; continue; } }
     i++;
   }
+  if (bad) for (const at of opens) bad.push({ at, kind: 'template' }); // a ${ part the file ends inside
   return out;
   // a / opens a regex where an expression can start: after an operator or opening punctuation, a keyword such as
   // return, or at the start; after a name, a number, a closing quote, ) or ] it divides
@@ -263,17 +266,28 @@ export function literals(src, sql = false) {
   }
   function tpl(j) { // inside a template literal: up to its end, or into a ${ … } part
     let s = '';
+    const from = j;
     while (j < n && src[j] !== '`') {
       if (src[j] === '\\') { s += src[j + 1] ?? ''; j += 2; continue; }
-      if (src[j] === '$' && src[j + 1] === '{') { out.push(s); depth.push(0); return j + 2; }
+      if (src[j] === '$' && src[j + 1] === '{') { out.push(s); depth.push(0); opens.push(j); return j + 2; }
       s += src[j]; j++;
     }
+    if (bad && j >= n) bad.push({ at: Math.max(0, from - 1), kind: 'template' });
     out.push(s);
     return j + 1;
   }
 }
 
-function sourceFiles(root) {
+/** rv457's net (#6659): where literals() leaves a quote string or template unterminated in a JS/TS source, as
+ *  [{line, kind}]; [] for code it reads right. */
+export function unterminated(src) {
+  const bad = [];
+  literals(src, false, bad);
+  return bad.sort((a, b) => a.at - b.at).map((b) => ({ line: src.slice(0, b.at).split('\n').length, kind: b.kind }));
+}
+
+/** The words sources under root: every .ts and .mjs file in WORD_SOURCES' folders (no node_modules), and the schema. */
+export function sourceFiles(root = ROOT) {
   const files = [];
   const walk = (d) => {
     let es = [];
