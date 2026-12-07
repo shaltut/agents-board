@@ -72,7 +72,12 @@ test('#6946: a bound interpreter can take a literal filename', () => {
 
 test('#4949: then in a message does not put its next argument in command position', () => {
   assert.equal(ask('echo first line, then $label', 'builder', 'bash', false).allow, true);
-  assert.equal(ask('if true; then $label; fi', 'builder', 'bash', false).allow, false);
+  for (const command of [
+    'if true; then $label; fi',
+    'if for i in 1; do :; done then $label; fi',
+    'if if true; then true; fi then $label; fi',
+    'if case x in x) :;; esac then $label; fi',
+  ]) assert.equal(ask(command, 'builder', 'bash', false).allow, false, command);
 });
 
 test('#6946: harmless variables, program names from the environment and printed text stay allowed', () => {

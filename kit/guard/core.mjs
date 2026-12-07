@@ -10058,7 +10058,8 @@ function atCommand(u, i, methodParens) {
     if (word === 'then') {
       let prev = w;
       while (prev >= 0 && (u[prev] === ' ' || u[prev] === '\t')) prev--;
-      if (prev >= 0 && /[\w,]/.test(u[prev])) return false;
+      // Bash also accepts then directly after a compound condition's closing keyword.
+      if (prev >= 0 && /[\w,]/.test(u[prev]) && !/\b(?:done|fi|esac)$/.test(u.slice(Math.max(0, prev - 4), prev + 1))) return false;
     }
     if (CMD_WORDS.has(word)) return true;
     if (!/^[A-Za-z_]\w*\+?=/.test(word)) return false;
