@@ -8790,17 +8790,17 @@ function funsubRead(text) {
   if (!funsubGate(text)) return text;
   const edits = []; // { at, del, ins }: text[at, at + del) becomes ins
   let lost = false, at = text.length, dq = 0, sq = 0, esc = -1;
-  const stack = []; // 'q' double quote, 'f' ${ cmd; } group, 'g' a brace, 'p' a parenthesis or $( )
+  const stack = []; // 'q' double quote, 'f' ${ cmd; } group, 'g' a brace, 'b' a bracket ($[ ], a subscript), 'p' a parenthesis or $( )
   const inQ = []; // by stack index: is the quote context there a double quote (a brace group keeps its parent's: ${x:-$( )} inside "...")
   const marks = []; // by stack index: where a group opened inside double quotes starts, and the quotes seen before it
   const odd = []; // by stack index: a ${ } or an arithmetic (( )), where # and << are no comment or here-document (R2, PR 545)
   let docs = [], oddN = 0; // here-documents whose bodies start at the next line end; how many open groups are odd
   const open = (kind, i, len) => {
     const here = stack.length ? inQ[stack.length - 1] : false;
-    odd[stack.length] = (kind === 'g' && len === 2) || (kind === 'p' && ((len === 2 && text[i + 2] === '(') || (len === 1 && (text[i + 1] === '(' || (text[i - 1] === '(' && odd[stack.length - 1])))));
+    odd[stack.length] = kind === 'b' || (kind === 'g' && len === 2) || (kind === 'p' && ((len === 2 && text[i + 2] === '(') || (len === 1 && (text[i + 1] === '(' || (text[i - 1] === '(' && odd[stack.length - 1])))));
     if (odd[stack.length]) oddN++;
-    marks[stack.length] = here && kind !== 'g' ? { at: i, dq, sq } : null;
-    inQ[stack.length] = kind === 'q' || (kind === 'g' && here);
+    marks[stack.length] = here && kind !== 'g' && kind !== 'b' ? { at: i, dq, sq } : null;
+    inQ[stack.length] = kind === 'q' || ((kind === 'g' || kind === 'b') && here);
     stack.push(kind);
     if (kind === 'f') edits.push({ at: i, del: len, ins: '$(' });
   };
@@ -8867,9 +8867,11 @@ function funsubRead(text) {
     } else if (c === '$' && text[i + 1] === '(') { open('p', i, 2); i++; }
     else if (top === 'q') { if (c === "'") sq++; }
     else if (c === '{') open('g', i, 1);
+    else if (c === '[') open('b', i, 1);
     else if (c === '(') open('p', i, 1);
     else if (c === '}' && top === 'f') close(i, i + 1, ')');
     else if (c === '}' && top === 'g') close(i, i + 1, null);
+    else if (c === ']' && top === 'b') close(i, i + 1, null);
     else if (c === ')' && top === 'p') close(i, i + 1, null);
   }
   if (!edits.length && !lost) return text;

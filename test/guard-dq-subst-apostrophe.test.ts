@@ -43,7 +43,8 @@ test('#6938 (PR 545 review 2): # inside ${ } and << inside (( )) do not hide the
   for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) for (const x of RUNS) {
     const g = `"$(echo "it's"; ${x})"`;
     for (const c of [`echo "\${x:- # }" ${g}`, `echo \${x:- # } ${g}`, `echo "\${x/ #/y}" ${g}`, `E=2; echo $(( 1 << "E" ))\necho ${g}\nE`, `x=$(( 1 << "E" ))\necho ${g}\nE`,
-      `E=2; echo $(( 1 << 'E' ))\necho ${g}\nE`, `echo $(( 1 << "E" ))\necho ${g}\nE`, `(( x = 1 << "E" ))\necho ${g}\nE`, `echo a ${g} # it's "x"`]) {
+      `E=2; echo $(( 1 << 'E' ))\necho ${g}\nE`, `echo $(( 1 << "E" ))\necho ${g}\nE`, `(( x = 1 << "E" ))\necho ${g}\nE`, `echo a ${g} # it's "x"`,
+      `E=2; echo $[ 1 << "E" ]\necho ${g}\nE`, `a[1<<"E"]=1\necho ${g}\nE`, `declare -a a; a[1<<'E']=1\necho ${g}\nE`, `x=$[ 1 << "E" ]\necho ${g}\nE`, `echo [ # ]\necho ${g}`]) {
       if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 100)}`);
     }
   }
