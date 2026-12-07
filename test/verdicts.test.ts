@@ -395,6 +395,32 @@ test('#6671 rv462: an old GO note does not ask for a row the reviewer withdrew; 
   assert.doesNotMatch(t.out, /is a note, not a verdict row/);
 });
 
+// R1 on PR 462: only a board without cb.pr_builders (older) may leave the builders unknown; any other failure is the tick's
+test('#6671: tick asks cb.pr_builders for a stuck PR: an older board without it is fine, any other error is shown', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  await add(sql, 'GO', 'R1@m', { task: card });
+  const tick = () => runCb(['tick', 'demo'], { CB_ACTOR: 'orch@test', ...fakeGh({ 12: open(B) }) });
+  let t = tick();
+  assert.equal(t.code, 0, t.err);
+  assert.match(t.out, /#12 GO@aaaaaaaaaa by R1@m, HEAD MOVED to bbbbbbbbbb/);
+  // the database is shared by the tests of this file: put the function back whatever happens
+  const [{ def }] = await sql`select pg_get_functiondef('cb.pr_builders(text, int, text)'::regprocedure) as def`;
+  try {
+  await sql`drop function cb.pr_builders`;
+  t = tick();
+  assert.equal(t.code, 0, t.err);
+  assert.match(t.out, /#12 GO@aaaaaaaaaa by R1@m, HEAD MOVED to bbbbbbbbbb/);
+  await sql.unsafe("create function cb.pr_builders(repo text, pr int, project text default null) returns text[] language plpgsql as $$ begin raise exception 'boom'; end $$");
+  t = tick();
+  assert.notEqual(t.code, 0, t.out);
+  assert.match(t.err, /boom/);
+  } finally {
+    await sql`drop function if exists cb.pr_builders`;
+    await sql.unsafe(def);
+  }
+});
+
 test('#6671: WORDS is the words seat\'s exactly: area words, or a seat (any session row, however old) named WORDS@<machine>', async () => {
   const sql = await db();
   await seed(sql);

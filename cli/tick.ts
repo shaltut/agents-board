@@ -234,8 +234,9 @@ export async function tick(project: string, actor: string) {
       && /^[0-9a-f]{7,40}$/.test(String(t.commit ?? '').toLowerCase()) && pr.head.startsWith(String(t.commit).toLowerCase()))
       .sort((x: any, y: any) => +new Date(x.done_at) - +new Date(y.done_at)).pop();
     const review = async (text: string, cmd: string) => {
-      // a board without cb.pr_builders (older) answers nothing: no builder is known, as before this check
-      const built = new Set<string>(await call('pr_builders', { repo, pr: Number(n), project }).catch(() => []) as string[]);
+      // only a board without cb.pr_builders (older) may leave the builders unknown, as before this check; any other failure is the tick's
+      const built = new Set<string>(await call('pr_builders', { repo, pr: Number(n), project })
+        .catch((e: any) => { if (/pr_builders/.test(String(e?.message)) && /does not exist|unknown function/.test(String(e?.message))) return []; throw e; }) as string[]);
       const rs = reviews(built), byBuilder = byBuilderOf(built), openRv = rs.filter((t: any) => !['done', 'cancelled'].includes(t.status)).pop(), noted = notedOf(rs);
       if (openRv) add('stuck', actor, `${text}; review #${openRv.id} is open (${openRv.assignee ?? 'unassigned'})`, null);
       else if (noted) add('stuck', noted.assignee, `#${n} review #${noted.id} GO@${noted.commit} by ${noted.assignee} = head is a note, not a verdict row`,
