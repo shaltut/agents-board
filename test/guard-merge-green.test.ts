@@ -69,6 +69,21 @@ const MERGES = [
   "saps cb 'merge-green','--go'",
   'start cb merge-green claude-board --go',
   'Start-Process cb -ArgumentList $list',
+  // R2 at 0beab7e8: a PowerShell grouping expression is filled in; xargs appends words from stdin or a file; an alias
+  "cb merge-green x ('--' + 'go')",
+  'cb merge-green x ([char]45 + [char]45 + \'go\')',
+  "cb merge-green x ([string]'--go')",
+  "cb ('merge-' + 'green') x --go",
+  'echo --go | xargs cb merge-green x',
+  "printf '%s\\n' --go | xargs cb merge-green x",
+  'xargs -a args.txt cb merge-green x',
+  'xargs cb merge-green x < args.txt',
+  'echo merge-green x --go | xargs cb',
+  'xargs cb < args.txt',
+  "shopt -s expand_aliases\nalias m='cb merge-green x --go'\nm",
+  'alias m="cb merge-green x --go"; m',
+  'cd x; (cb merge-green x --go)', // a subshell is still read, now that a ( starting a word is a grouping
+  'echo ok && ( cb merge-green x --go )',
 ];
 
 test('cb merge-green with --go is refused for every role but the lead, as gh pr merge is', () => {
@@ -117,6 +132,9 @@ test('a dry run (no --go), and text that only names the command, stay allowed fo
     "Start-Process cb -ArgumentList 'log','1','x'",
     '& $exe --version',
     'x=cb; $x log 6681 done',
+    'echo 6681 | xargs cb show', // xargs into another subcommand
+    "alias m='cb merge-green x'",
+    'cb log 6681 (Get-Date)',
   ];
   for (const role of [...NOT_LEAD, 'lead']) for (const c of rows) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
   // a role that commits may name it in a commit message
@@ -141,7 +159,13 @@ test('the guard\'s list of cb options that take a value is cli/cb.ts\'s', () => 
   const src = readFileSync(new URL('../cli/cb.ts', import.meta.url), 'utf8');
   const block = src.slice(src.indexOf('const OPTIONS = {'), src.indexOf('} as const;', src.indexOf('const OPTIONS = {')));
   const want = new Set<string>();
-  for (const m of block.matchAll(/'?([\w-]+)'?:\s*\{\s*type:\s*'string'(?:,\s*short:\s*'(\w)')?/g)) { want.add(`--${m[1]}`); if (m[2]) want.add(`-${m[2]}`); }
+  // each option's keys in any order (R2: a short written before type must not drop out)
+  for (const m of block.matchAll(/'?([\w-]+)'?:\s*\{([^{}]*)\}/g)) {
+    if (!/\btype:\s*'string'/.test(m[2])) continue;
+    want.add(`--${m[1]}`);
+    const short = /\bshort:\s*'(\w)'/.exec(m[2]);
+    if (short) want.add(`-${short[1]}`);
+  }
   assert.ok(want.size > 40, `read ${want.size} options from cli/cb.ts`);
   assert.deepEqual([...CB_VALUE_OPTIONS].sort(), [...want].sort());
 });

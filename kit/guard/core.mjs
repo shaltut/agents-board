@@ -6438,7 +6438,8 @@ export const CB_VALUE_OPTIONS = new Set(['--as', '--status', '-s', '--priority',
   '--max', '--kind', '-k', '--review', '--machine', '--stage', '--why', '--sha', '--card', '--tail', '--repo', '--runner', '--ref', '--agent',
   '--cards-in', '--notify', '--watcher', '--since', '--root', '--manifest', '--from', '--report', '--train']);
 const MERGE_GREEN = `cb merge-green --go merges pull requests (cb runs gh pr merge itself): ${LEAD_MERGES}. Without --go it is a dry run that shows what it would merge`;
-const cbFilled = (x) => filledPart(x) || x.startsWith('@');
+// (R2: a PowerShell grouping expression, ('--' + 'go') or ([string]'--go'), is filled in too)
+const cbFilled = (x) => filledPart(x) || x.startsWith('@') || x.startsWith('(');
 const STARTS = new Set(['start-process', 'start', 'saps']);
 const isMergeGreen = (x) => x.toLowerCase() === 'merge-green';
 // per segment, from each word on: some word (split at blanks and commas) is merge-green [0], is --go or filled in [1], is filled in [2]
@@ -6461,12 +6462,25 @@ function later(w) {
 // stands (after & or . in PowerShell too)
 const filledCb = (w, i) => filledName(w[i]) && (i < FILLED_REACH ? isProgram(w, i) || /^[&.]$/.test(w[i - 1] ?? '') : true)
   && (later(w)[0][i + 1] === 1 || (i < FILLED_REACH && cbFilled(w[i + 1] ?? '')));
+// R2: an alias carries a whole command (alias m='cb merge-green x --go'; m): the rest of each line after the word alias is
+// read again with its quotes and the alias's name= taken out. Lines do not overlap, so this stays linear
+const ALIAS_LINE = /\balias\b([^\n]*)/g;
+const aliasBodies = (command) => [...command.matchAll(ALIAS_LINE)].map((m) => m[1].replace(/['"]/g, ' ').replace(/(^|\s)[^\s=]+=/g, '$1'));
 function mergeGreenRun(command) {
-  // (a PowerShell escape inside a word is the word without it)
-  return scanCommands(String(command ?? '').replace(/\x60(?=\w)/g, ''), CB_NAMES, (w, i) => {
+  const text = String(command ?? '');
+  for (const body of text.includes('alias') ? aliasBodies(text) : []) { const r = mergeGreenWords(body); if (r) return r; }
+  return mergeGreenWords(text);
+}
+function mergeGreenWords(command) {
+  // (a PowerShell escape inside a word is the word without it; R2: a ( that starts a word is a PowerShell grouping
+  // expression the words split off as its own command: a filled word @G is left in its place, which is no program)
+  return scanCommands(command.replace(/\x60(?=\w)/g, '').replace(/(?<=[ \t])\(/g, '@G ('), CB_NAMES, (w, i) => {
     const [green, goes, filled] = later(w);
     // after Start-Process the subcommand is not placed (past FILLED_REACH words, fail closed, the same)
-    if (i >= FILLED_REACH || w.slice(0, i).some((x) => STARTS.has(cmdName(x)))) return (green[i + 1] || filled[i + 1]) && goes[i + 1] ? MERGE_GREEN : null;
+    const before = i < FILLED_REACH ? w.slice(0, i).map(cmdName) : null;
+    if (!before || before.some((x) => STARTS.has(x))) return (green[i + 1] || filled[i + 1]) && goes[i + 1] ? MERGE_GREEN : null;
+    // R2: xargs appends words from stdin or a file: they may be the subcommand or --go
+    const appended = before.includes('xargs');
     // the subcommand, past the options before it and their values; past FILLED_REACH such words, fail closed as filled
     let go = false, value = false, n = 0;
     for (let j = i + 1; j < w.length; j++) {
@@ -6476,10 +6490,10 @@ function mergeGreenRun(command) {
         if (value) { value = false; continue; } // (a filled value of --as cannot be --go: cb takes it as the value)
         if (cbFilled(x) || ++n > FILLED_REACH) return goes[j] ? MERGE_GREEN : null; // may be merge-green, and --go after it
         if (x.startsWith('-')) { value = CB_VALUE_OPTIONS.has(x); continue; }
-        return isMergeGreen(x) && (go || goes[j + 1]) ? MERGE_GREEN : null;
+        return isMergeGreen(x) && (go || goes[j + 1] || appended) ? MERGE_GREEN : null;
       }
     }
-    return null;
+    return appended ? MERGE_GREEN : null;
   }, runnerArg, (w, name, i) => CB_NAMES.has(name[i]) || filledCb(w, i));
 }
 
