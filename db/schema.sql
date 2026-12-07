@@ -2080,7 +2080,10 @@ begin
   -- #4559: no new seat binds to a project that gets no work; the same name on a pane already bound to it keeps its
   -- binding (a re-bind after a compaction included), and a call that names no project keeps the pane's. Another name
   -- there is a new seat (#4621)
-  select s.project, s.actor, s.prev_actor, s.prev_project, s.prev_at into held from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane);
+  -- #6762: locked, so the restore flag and the upsert below read the same row (a reset by another connection between them
+  -- made the flag read the row before it and the upsert the row after it)
+  select s.project, s.actor, s.prev_actor, s.prev_project, s.prev_at into held from cb.sessions s where s.machine = lower(trim(machine)) and s.pane = trim(pane)
+     for update;
   -- #6729: the binding a reset by another session id cleared (cb.inbox) comes back to the same name binding to that project
   -- or naming none, within 6 hours of the reset, while that project still exists
   rb := coalesce(held.prev_actor = trim(actor) and held.actor is distinct from trim(actor)
