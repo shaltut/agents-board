@@ -1508,6 +1508,34 @@ test('hooks/claude-endpoint.mjs writes the endpoint file, prints nothing and exi
   } finally { rmSeat(pane); }
 });
 
+// #6979: through the launcher, --agent claude took cli/detach.ts's Windows start, which compiles PowerShell first: slower than
+// the test below allows on a loaded PC. The hook has handed the endpoint over already, so it starts the relay child itself.
+test('#6979: hooks/claude-endpoint.mjs starts the relay child itself, with no Claude inbox in its env', { timeout: 20_000 }, async (t) => {
+  const pane = `p-hook-child-${process.pid}`, path = sockPath('hook-child');
+  rmSeat(pane);
+  const d = fs.mkdtempSync(join(tmpdir(), 'cb-hook-'));
+  try {
+    fs.mkdirSync(join(d, 'hooks')); fs.mkdirSync(join(d, 'cli'));
+    // the hook starts the relay.ts beside the path it was started as (a release flip), so a link to it starts this stand-in
+    try { fs.symlinkSync(resolve('hooks/claude-endpoint.mjs'), join(d, 'hooks', 'claude-endpoint.mjs'), 'file'); } catch { return t.skip('this machine does not allow file links'); }
+    const out = join(d, 'cli', 'started.json');
+    fs.writeFileSync(join(d, 'cli', 'relay.ts'), `import { renameSync, writeFileSync } from 'node:fs';
+const out = ${JSON.stringify(out)};
+writeFileSync(out + '.tmp', JSON.stringify({ args: process.argv.slice(2), inbox: !!(process.env.CLAUDE_CODE_MESSAGING_SOCKET || process.env.CLAUDE_CODE_MESSAGING_TOKEN) }));
+renameSync(out + '.tmp', out);
+`);
+    const r = spawnSync('node', [join(d, 'hooks', 'claude-endpoint.mjs')], { encoding: 'utf8', timeout: 15_000, input: '{"hook_event_name":"SessionStart"}', env: seatEnv(pane, path) });
+    assert.equal(r.status, 0);
+    assert.ok(await until(() => fs.existsSync(out), 10_000), 'the hook started the relay beside it');
+    const started = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.deepEqual(started.args, ['--child', '--pane', pane, '--agent', 'claude'], 'the child itself, not the launcher');
+    assert.equal(started.inbox, false, 'the inbox is in the endpoint file, not the child env (relaunchEnv)');
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+    rmSeat(pane);
+  }
+});
+
 test('hooks/claude-endpoint.mjs starts the seat relay when none runs; it serves that seat', { timeout: 40_000 }, async () => {
   const sql = await db();
   const pane = `p-hook-up-${process.pid}`, path = sockPath('hook-up'), f = seatFiles(pane);
