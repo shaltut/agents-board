@@ -19,6 +19,28 @@ const REVIEW = [
   'Fix: parse the word.',
 ].join('\n');
 
+// R1's exact refused text (shape given on the card): refused on main as "gh pr merge: only the lead merges pull requests"
+const R1_EXACT = [
+  'Right: JS_FIELD is U+E000, the scanner reads it as a field.',
+  `const g="gh"; execSync(${BT}\${g} pr merge 5${BT}) and push or merge rows through field stay refused.`,
+  'HIGH, kit/guard/core.mjs evaluateOne, second pass ([strings(filled, "$X"), false]).',
+  'PR names only program-word widening (${g} pr merge 5); wider.',
+  `require("child_process").execSync(${BT}<X>${BT}) and ${BT}. \${f}${BT} and ${BT}echo \${s} | sh${BT}.`,
+].join('\n');
+
+test("R1's exact review text, posted with gh pr comment, cb log and cb tell on one line, is data", () => {
+  const log = 'GO: rows \\$X and . \\${f} stay refused', tell = `GO ${BT}\\${BT}. \\\${f}\\${BT}${BT} ok`;
+  for (const role of ROLES) {
+    for (const c of [
+      `M='${R1_EXACT}'; gh pr comment 648 --body "$M" | tail -1`,
+      `M='${R1_EXACT}'; gh pr comment 648 --body "$M" | tail -1; cb log 7077 "${log}" | tail -1; cb tell seat "${tell}" | tail -1`,
+    ]) {
+      const v = sh(c, role);
+      assert.equal(v.allow, true, `${role}: ${c.slice(0, 60)}: ${v.reason?.slice(0, 120)}`);
+    }
+  }
+});
+
 test('single-quoted text holding a backtick span or $( ) and a double quote is data', () => {
   for (const role of ROLES) {
     for (const c of [
