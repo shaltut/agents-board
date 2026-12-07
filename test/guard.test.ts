@@ -4109,3 +4109,43 @@ test('#4923, #5061: long runs of search words, quotes and separators are read in
     withinBudget(`${name}, judged`, (again) => evaluate({ tool: 'shell', command: small + ' '.repeat(again), role: 'builder', shell: 'bash' }), budget);
   }
 });
+
+// #6615: a PowerShell here-string (@'..'@, @".."@) given to a message command is its text, only where the hook says the
+// line is PowerShell. A quote or a power-off word in it was read as commands
+test('#6615: a PowerShell here-string is message text where the line is PowerShell; anything unclear stays refused', () => {
+  const W = 're' + 'boot', ps = { shell: 'powershell' };
+  const said = [`cb log 6615 @'\nit's a ${W} we need\n'@`, `cb huddle say 3 @"\nsay "${W}" now\n"@`,
+    `cb log 6615 @'\r\nit's a ${W}\r\n'@`, `cb log 6615 @'  \nit's a ${W}\n'@`, `cb tell orch@pc @'\nit's a ${W}\n'@ --as x`];
+  mustAllow(said, 'builder', ps);
+  mustAllow(said, '', ps); // no role: a hand-started session
+  // the same text in bash (or with no shell named) is read as before
+  mustBlock(said.slice(0, 2), 'builder', { shell: 'bash' });
+  mustBlock(said.slice(0, 2), 'builder');
+  mustBlock([
+    `cb log 1 @'\nx\n'@; ${W}`, // after its end the line is commands again
+    `cb log 1 @'\nx\n’@; ${W}; '\n'`, // a smart quote ends it too (allowed on main: the '...' around it was blanked)
+    `cb log 1 'x’; ${W}; 'y'`, // and ends a plain '...' (allowed on main)
+    // found by fuzzing main (allowed there): a left smart quote of its kind ends a here-string as well
+    `cb log 1 @'  \nx\n‘@; ${W}; 'y'`,
+    `cb huddle say 3 @" \nit\n“@;${W}"\n"@`,
+    `cb log 1 "x”; ${W}; "`, // and a "..."
+    `cb log 1 @'\nx\r'@; ${W}; '\n'@`, // so does a carriage return alone
+    `cb log 1 @'\nx\n  '@; ${W}; '\n'@`, // blanks before the end: refused, not read (fail closed)
+    `cb log 1 @'\nit's a ${W}`, // never ended
+    `cb log 1 x@'\nit'; ${W}; '\n'@`, // glued to a word: no here-string
+    `cb log 1 @' y\nit's a ${W}\n'@`, // text after its header
+    `cb log 1 @"\n$(${W})\n"@`, // runs in a double-quoted one
+    `cb log 1 @"\nit\x60's a ${W}\n"@`, // a backtick in a double-quoted one is not read
+    `cb log 1 @'\nit's\n"@; ${W}; '\n'@`, // the other quote's end line: refused (fail closed)
+    `${W} @'\nx\n'@`, // not a message command
+  ], 'builder', ps);
+});
+
+test('#6615: many here-strings, unended headers and end-like lines are read in linear time', () => {
+  const budget = machineBudget();
+  const kb = (s: string, n = 200000) => s.repeat(Math.ceil(n / s.length));
+  for (const [name, command] of [['headers', 'cb log 1 ' + kb("x @'\n")], ['here-strings', kb("cb log 1 @'\nx\n'@; ")],
+    ['end-like lines', 'cb log 1 ' + kb("x @'\ny\n’@ ")], ['smart quotes', 'cb log 1 ' + kb("'x’' ")]] as const) {
+    withinBudget(name, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', shell: 'powershell' }), budget);
+  }
+});

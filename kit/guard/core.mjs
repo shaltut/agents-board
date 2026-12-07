@@ -351,9 +351,9 @@ const SUBSTITUTES = /\$\(|\x60/;
 const SUBSTITUTES_INNER = /[$\x60]/;
 const substitutes = (text, inner) => (inner ? SUBSTITUTES_INNER : SUBSTITUTES).test(text);
 export function stripMessages(cmd, inner = false) {
-  if (stripLast && stripLast.in === cmd && stripLast.inner === inner) return stripLast.out;
+  if (stripLast && stripLast.in === cmd && stripLast.inner === inner && stripLast.shell === stripShell) return stripLast.out;
   const out = stripMessagesOnce(cmd, inner);
-  stripLast = { in: cmd, inner, out };
+  stripLast = { in: cmd, inner, shell: stripShell, out };
   return out;
 }
 let fedWhole = false; // F5
@@ -714,6 +714,36 @@ function substitutionsOf(q) {
   }
   return out + '"';
 }
+// #6615: the shell the hook names for the command being judged ('powershell' or null), set by evaluate for the typed line
+// only; any other caller (a payload fed to another shell, check() alone) reads no here-string
+let stripShell = null;
+// A PowerShell here-string (pwsh 7.6, by its parser): @' or @" that starts a word (a blank before the @) and ends its line
+// (blanks allowed), up to the first line starting with ' then @ (" then @), at its very start. Where it ends, the
+// position after its @; -1 to read the text as before. Fail closed: the first line that starts, after any blanks, with
+// any quote (smart ones too, which PowerShell also takes) and @ must be the right end at the start of a line that a \n
+// opens (a lone carriage return ends a line for PowerShell, not for bash), and an @" body holding $( or a backtick (it
+// runs, or escapes) is not dropped. One pass over the body; a search that found no end is not done again from later on.
+const HS_HEADER = /[ \t]*\r?\n/y;
+const HS_END = /[\r\n][ \t]*[\x27\x22‘-‟]@/g;
+let hsLast = null; // { text, from, at }: the first end-like line at or after `from` is at `at` (-1: none)
+function hereStringEnd(text, i) {
+  if (stripShell !== 'powershell') return -1;
+  const quote = text[i];
+  if ((quote !== "'" && quote !== '"') || text[i - 1] !== '@' || (text[i - 2] !== ' ' && text[i - 2] !== '\t')) return -1;
+  HS_HEADER.lastIndex = i + 1;
+  if (!HS_HEADER.test(text)) return -1;
+  const from = HS_HEADER.lastIndex - 1; // the \n that ends the header: an empty body ends on the next line
+  let at;
+  if (hsLast && hsLast.text === text && from >= hsLast.from && (hsLast.at < 0 || from <= hsLast.at)) at = hsLast.at;
+  else {
+    HS_END.lastIndex = from;
+    at = HS_END.exec(text)?.index ?? -1;
+    hsLast = { text, from, at };
+  }
+  if (at < 0 || text.slice(at, at + 3) !== `\n${quote}@`) return -1;
+  if (quote === '"' && /\$\(|\x60/.test(text.slice(from, at))) return -1;
+  return at + 3;
+}
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
 // its text, must be code to bashReader: not in a comment, not inside a quoted word, and not past something the reader
 // cannot follow (from there the text is judged as commands). docs: the heredocs already read, which it steps over.
@@ -744,6 +774,18 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
         if (!q) continue;
         if (!isCode(i)) break args;
         if (bash.open.length !== depth || bash.low < depth) continue;
+        // #6615: a PowerShell here-string, only where the hook says the line is PowerShell: dropped whole, its @ too
+        const hs = inner ? -1 : hereStringEnd(text, i);
+        if (hs > 0) {
+          out += text.slice(done, i - 1) + '""';
+          done = hs;
+          shifts.push([done, out.length - done]);
+          bash.skip(done);
+          ARG_PIECE.lastIndex = done;
+          continue;
+        }
+        // #6615: PowerShell ends a quote at a smart one ('x’; then commands), so there a piece holding one is not blanked
+        if (stripShell === 'powershell' && PS_QUOTE.test(q)) continue;
         // kept: a "$(...)" or backtick the shell runs, and a herdr prompt starting with ! (it runs as a shell command there)
         if ((/^herdr/.test(head) && /^["']!/.test(q)) || (inner && substitutes(q, inner))) continue;
         // #4932: a note with a substitution among its words keeps the substitution (it runs), not the words around it
@@ -8440,7 +8482,7 @@ function revealedByLine(text, shell) {
 }
 
 export function evaluate(req) { // F5: the verdict lasts one evaluate
-  try { return evaluateOne(req); } finally { fedWhole = false; stripLast = null; }
+  try { return evaluateOne(req); } finally { fedWhole = false; stripLast = null; stripShell = null; hsLast = null; }
 }
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
@@ -8456,13 +8498,15 @@ function evaluateOne(req) {
     }
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
-      stripLast = null; fedWhole = false; fedWhole = fedOf(command); // F5
+      const typedShell = shell === 'powershell' ? 'powershell' : null; // #6615: the typed line's own shell
+      stripLast = null; fedWhole = false; stripShell = typedShell; fedWhole = fedOf(command); // F5
       // #4849: the shell rules a typed command gets (danger, protected push, role rules, an unplaceable redirect). A command
       // fed to a shell on its stdin (printf '...' | bash, bash <<< '...') is judged by all of them as the text it hands over,
       // as if typed; a payload the guard cannot read refuses. Each payload goes through this again, a few levels down and a
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       const judge = (command, depth) => {
+      stripShell = depth ? null : typedShell; // #6615: a payload goes to a shell this hook does not name
       const spellings = readings(command).flatMap((r) => unredirected(r)); // #4776, #4803
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
@@ -8507,6 +8551,7 @@ function evaluateOne(req) {
       };
       const verdict = judge(command, 0);
       if (verdict) return verdict;
+      stripShell = typedShell;
       // #4626: only where the tool keeps a stdin open (Codex's exec_command) and only in a role seat
       const typed = stdin === true && role ? readings(command).flatMap((r) => unredirected(r, outputOnly)) : [];
       const session = typed.map((text) => stdinSession(text, shell)).find(Boolean) ?? null;
