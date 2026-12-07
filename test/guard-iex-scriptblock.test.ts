@@ -131,6 +131,75 @@ test('#6628: harmless strings, a pushed branch, a script block literal and messa
   assert.deepEqual(shut, []);
 });
 
+// R2 round 1, HIGH 1: a decoy assignment and a write the scan does not see. A variable's text is used only when every statement of the
+// command is one plain assignment or a carrier; any other statement may write it
+const DECOYS = [
+  `s=ls; printf -v 's' '%s' '${P}'; eval $s`,
+  `s=ls; declare "s=${P}"; eval $s`,
+  `s=ls; export 's=${P}'; eval $s`,
+  `s=ls; read 's' <<< '${P}'; eval $s`,
+  `: \${s:='${P}'}; eval $s; s=ls`,
+  `$s = 'ls'; (gv -Name 's').Value = '${P}'; iex $s`,
+  `$s = 'ls'; $ExecutionContext.SessionState.PSVariable.Set('s', '${P}'); iex $s`,
+  `$s = 'ls'; $ExecutionContext.SessionState.PSVariable.Set([string][char]115, '${P}'); iex $s`,
+  `$s = 'ls'; set -Name 's' -Value '${P}'; iex $s`,
+  `$s = 'ls'; if ((gv s).Value = '${P}') { iex $s }`,
+  `$s = 'ls'; iex ($t = 'ls'; (gv s).Value = $u; $s)`,
+];
+
+test('#6628: a variable a carrier runs is unread when another statement of the command may write it', () => {
+  const open: string[] = [];
+  for (const role of ROLES) for (const shell of SHELLS) for (const c of DECOYS) {
+    const r = ask(c, role, shell);
+    if (r.allow || !UNREAD.test(r.reason ?? '')) open.push(`${role} ${shell ?? 'bash'}: ${c} -> ${r.allow ? 'allowed' : r.reason}`);
+  }
+  assert.deepEqual(open, []);
+});
+
+// HIGH 2: a carrier's single-quoted text is code to it, NewScriptBlock is Create, and a call operator whose program is an expression
+// or a lookup is a carrier the guard cannot name
+const HIDDEN = [
+  `s='${P}'; eval '$s'`,
+  `s='${P}'; eval 'x; $s'`,
+  `eval 'x; $s'`,
+  `$s = '${P}'; [scriptblock]::Create('iex $s').Invoke()`,
+  `$s = '${P}'; $b = [scriptblock]::Create('iex $s'); & $b`,
+  `$s = '${P}'; $b = $ExecutionContext.InvokeCommand.NewScriptBlock($s); & $b`,
+  `& ($ExecutionContext.InvokeCommand.NewScriptBlock('${P}'))`,
+  `$s = '${P}'; & ('ie'+'x') $s`,
+  `$s = '${P}'; &(gcm i?x) $s`,
+  `& (gcm i?x) '${P}'`,
+  `. ('ie'+'x') ('${P}')`,
+];
+
+test('#6628: carriers hidden in single quotes, NewScriptBlock and a computed call are refused for every role', () => {
+  const open: string[] = [];
+  for (const role of ROLES) for (const shell of SHELLS) for (const c of HIDDEN) {
+    const r = ask(c, role, shell);
+    if (r.allow) open.push(`${role} ${shell ?? 'bash'}: ${c} -> allowed`);
+  }
+  assert.deepEqual(open, []);
+});
+
+// MEDIUM: eval as a path segment, or in a heredoc body that is text, is no carrier
+test('#6628: eval in a path or in message text stays allowed', () => {
+  const allowed = [
+    `cb log 1 <<'EOF'\nthe eval $s rule\nEOF`,
+    'cat src/eval/x $HOME',
+    'pytest tests/eval -k $K',
+    'ls ./eval/ $HOME',
+    'cat src\\eval\\x $HOME',
+    "& (Join-Path $d 'x.ps1')",
+    `$b = [scriptblock]::Create('Get-Date'); & $b`,
+  ];
+  const shut: string[] = [];
+  for (const shell of SHELLS) for (const c of allowed) {
+    const r = ask(c, 'builder', shell);
+    if (!r.allow) shut.push(`${shell ?? 'bash'}: ${c} -> ${r.reason}`);
+  }
+  assert.deepEqual(shut, []);
+});
+
 test('#6628: with no role the guard leaves these to the seat', () => {
   for (const c of [...KNOWN.slice(0, 2), UNKNOWN[0]]) assert.equal((evaluate({ tool: 'shell', command: c } as never) as Verdict).allow, true, c);
 });

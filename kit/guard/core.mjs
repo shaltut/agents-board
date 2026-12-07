@@ -8761,8 +8761,18 @@ function revealedByLine(text, shell) {
 // quoted string (single-quoted, a here-string, or double-quoted with no $ or backtick) and nothing else writes it. Any other variable a
 // carrier runs (set elsewhere, built up, read in) has text the guard cannot read: PS_UNREAD. Each scan is one pass, so the work is
 // linear; the text with the strings put in is capped
-const PS_CREATE = /\[(?:(?:System\.)?Management\.Automation\.)?ScriptBlock\]::Create(?![\w-])/gi;
-const PS_CARRIER = /(?<![\w.$-])(?:iex|invoke-expression|eval)(?![\w.-])/gi; // #6935: and bash's eval
+// (and $ExecutionContext.InvokeCommand.NewScriptBlock, R2 round 1)
+const PS_CREATE = /\[(?:(?:System\.)?Management\.Automation\.)?ScriptBlock\]::Create(?![\w-])|\.NewScriptBlock(?![\w-])/gi;
+// #6935: and bash's eval. Not a path segment (src/eval/x)
+const PS_CARRIER = /(?<![\w.$/\\-])(?:iex|invoke-expression|eval)(?![\w./\\-])/gi;
+// a call operator whose program is an expression or a lookup (& ('ie'+'x') $s, &(gcm i?x) $s): a carrier the guard cannot name
+const PS_CALL_EXPR = /(?<=^|[\s;({|])[&.][ \t]*\$?\(/g;
+// a statement that is one plain assignment (export, local or readonly may stand before a bash one), and what may stand before a carrier
+const PLAIN_ASSIGN = /^[ \t]*(?:(?:export|local|readonly)[ \t]+)?(?:\$(?:\{[^{}\r\n]{1,200}\}|[\w:]{1,200})[ \t]*|[A-Za-z_]\w{0,199})=/;
+const CARRIER_HEAD = /^[ \t]*(?:\$[\w:]{1,200}[ \t]*=[ \t]*)?(?:(?:builtin|command)[ \t]+)?[&.]?[ \t]*\(?[ \t]*$/i;
+// what a carrier's words may hold outside strings: no write (=), no type or method call but .Invoke()
+const CARRIER_WRITES = /=|\[|::|\.(?!invoke(?:returnasis)?\(\))[A-Za-z]/i;
+export const PS_CALLED = 'a call operator (& or .) whose program is an expression or a lookup, given arguments, may be iex: the guard cannot tell what it runs: call the command by its name';
 const PS_ASSIGNED = /\$(?:\{([^{}\r\n]{1,200})\}|([\w:]{1,200}))[ \t]*([+\-*/]?=)(?!=)/g;
 const PS_VAR = /\$(?:\{([^{}\r\n]{1,200})\}|([\w:]{1,200}))/g;
 const PS_VAR_AT = /^\$(?:\{([^{}\r\n]{1,200})\}|([\w:]{1,200}))/;
@@ -8809,8 +8819,9 @@ function psLiteral(t, start, end) {
 }
 // the text the carriers run, with what the command sets put in (null: no carrier, or nothing to put in), or PS_UNREAD
 function psCodeStrings(text) {
-  if (!/iex|invoke-expression|eval|::create/i.test(text)) return null;
-  const t = text.replace(PS_CREATE, ' iex ');
+  if (!/iex|invoke-expression|eval|::create|newscriptblock|[&.][ \t]*\$?\(/i.test(text)) return null;
+  // message text (a quoted heredoc body to cb log, a commit message) is no carrier: R2 round 1, MEDIUM
+  const t = stripMessages(text).replace(PS_CREATE, ' iex ');
   const spans = psSpans(t);
   const quoted = new Uint8Array(t.length + 1);
   let subexpr = false;
@@ -8820,6 +8831,18 @@ function psCodeStrings(text) {
   }
   let unmasked = '';
   for (let i = 0; i < t.length; i++) unmasked += quoted[i] ? ' ' : t[i];
+  // a computed call given arguments (each group scanned once: a call inside one already read is skipped)
+  let calledTo = 0;
+  for (const m of unmasked.matchAll(PS_CALL_EXPR)) {
+    if (m.index < calledTo) continue;
+    let i = m.index + m[0].length, depth = 1;
+    for (; i < unmasked.length && depth; i++) if (unmasked[i] === '(') depth++; else if (unmasked[i] === ')') depth--;
+    calledTo = i;
+    if (depth) return PS_CALLED;
+    let e = i;
+    while (e < unmasked.length && !/[;\r\n|}&]/.test(unmasked[e])) e++;
+    if (t.slice(i, e).trim()) return PS_CALLED;
+  }
   // how each variable is set: key -> its text, or null (written some other way, or to two texts)
   const vars = new Map(), assigns = new Map(), seen = new Map(), used = new Map();
   const bump = (m, key) => m.set(key, (m.get(key) ?? 0) + 1);
@@ -8864,6 +8887,9 @@ function psCodeStrings(text) {
           const whole = /^"\$(?:\{([^{}"]{1,200})\}|([\w:]{1,200}))"$/.exec(t.slice(i, end));
           if (whole) refs.push([i, end, psKey(whole[1] ?? whole[2]), 'whole']);
           else for (let k = t.indexOf('$', i); k >= 0 && k < end; k = t.indexOf('$', k + 1)) k = dollar(k, 'inner');
+        } else {
+          // a single-quoted string is code to the carrier, and its variables are read when it runs (eval 'x; $s'): R2 round 1
+          for (let k = t.indexOf('$', i); k >= 0 && k < end; k = t.indexOf('$', k + 1)) k = dollar(k, 'sq');
         }
         i = end - 1; continue;
       }
@@ -8872,15 +8898,16 @@ function psCodeStrings(text) {
     }
     done = Math.max(done, to);
   };
-  let carriers = 0;
+  const carriers = [], piped = new Set();
   for (const m of unmasked.matchAll(PS_CARRIER)) {
-    carriers++;
+    carriers.push([m.index, m.index + m[0].length]);
     // piped in: $s | iex runs the stage before the pipe
     let p = m.index - 1;
     while (p >= 0 && (unmasked[p] === ' ' || unmasked[p] === '\t')) p--;
     if (p > 0 && unmasked[p] === '|' && unmasked[p - 1] !== '|') {
       let s = p - 1;
       while (s >= done && !/[;\r\n|{]/.test(unmasked[s])) s--;
+      piped.add(s + 1);
       refsIn(s + 1, p);
     }
     // the words it is given: up to the end of its statement or pipeline stage
@@ -8888,11 +8915,37 @@ function psCodeStrings(text) {
     while (end < t.length && !(/[;\r\n|}]/.test(unmasked[end]) || (unmasked[end] === '&' && unmasked[end + 1] === '&'))) end++;
     refsIn(m.index + m[0].length, end);
   }
-  if (!carriers) return null;
+  if (!carriers.length) return null;
   for (const [, , key, kind] of refs) if (kind === 'bare') bump(used, key);
+  // R2 round 1, HIGH 1: a variable's text is used only when every statement of the command is one plain assignment, a carrier with
+  // nothing but its words (no write, no method but .Invoke()), or a variable piped into one: any other statement may write it
+  // (printf -v, declare "s=..", (gv s).Value = .., an API call). One pass over the statements
+  const plainLine = () => {
+    const cuts = /&&|\|\||(?<![<>])&(?!>)|[;\r\n|]/g;
+    let c = 0;
+    for (let from = 0; ;) {
+      const m = cuts.exec(unmasked), to = m ? m.index : unmasked.length, seg = t.slice(from, to);
+      while (c < carriers.length && carriers[c][0] < from) c++;
+      if (seg.trim()) {
+        const a = PLAIN_ASSIGN.exec(seg);
+        if (c < carriers.length && carriers[c][0] < to) {
+          if (!CARRIER_HEAD.test(t.slice(from, carriers[c][0])) || CARRIER_WRITES.test(unmasked.slice(carriers[c][1], to))) return false;
+        } else if (a) {
+          let k = from + a[0].length;
+          while (t[k] === ' ' || t[k] === '\t') k++;
+          const end = spans.get(k) ?? k + /^[\w./:@%+,-]*/.exec(t.slice(k, to))[0].length;
+          if (t.slice(end, to).trim()) return false;
+        } else if (!(piped.has(from) && /^[ \t]*(?:"?\$(?:\{[^{}"]{1,200}\}|[\w:]{1,200})"?[ \t]*)$/.test(seg))) return false;
+      }
+      if (!m) return true;
+      from = to + m[0].length;
+    }
+  };
+  let lineRead = false;
   const edits = [], setsNames = subexpr || PS_SETS_NAME.test(unmasked); // (once: not per variable)
   for (const [a, b, key, kind] of refs) {
     if (PS_CONSTS.has(key)) continue;
+    if (!lineRead) { lineRead = true; if (!plainLine()) return PS_UNREAD; }
     const value = vars.get(key);
     // known only if every $name outside a string is an assignment of it or a carrier's use: one used any other way (foreach ($s in ..),
     // $s, $t = .., a call's argument) may be written there
@@ -8900,6 +8953,7 @@ function psCodeStrings(text) {
       || (bare.get(key) ?? 0) !== (shAssigns.get(key) ?? 0)) return PS_UNREAD;
     // inside a longer double-quoted string the text goes in as it is, when it holds nothing that string would read
     if (kind === 'inner') { if (/["$`\\]/.test(value)) return PS_UNREAD; edits.push([a, b, value]); continue; }
+    if (kind === 'sq') { if (value.includes("'")) return PS_UNREAD; edits.push([a, b, value]); continue; }
     edits.push([a, b, `'${value.split("'").join("''")}'`]);
   }
   if (unread) return PS_UNREAD;
@@ -8983,7 +9037,7 @@ function evaluateOne(req) {
         // refused last, so a rule with more to say about the command (an interactive session, #4626) says it first
         if (role) {
           const ps = psCodeStrings(written);
-          if (ps === PS_UNREAD) unreadVar = true;
+          if (ps === PS_UNREAD || ps === PS_CALLED) unreadVar = ps;
           else if (ps !== null && !psJudged.has(ps)) {
             psJudged.add(ps);
             if (depth >= 3 || --budget.left < 0) return block('input', FED_TOO_DEEP);
@@ -9008,7 +9062,7 @@ function evaluateOne(req) {
       // #4626: only where the tool keeps a stdin open (Codex's exec_command) and only in a role seat
       const typed = stdin === true && role ? readings(command).flatMap((r) => unredirected(r, outputOnly)) : [];
       const session = typed.map((text) => stdinSession(text, shell)).find(Boolean) ?? null;
-      return session ? block('role', SESSION(session)) : unreadVar ? block('role', PS_UNREAD) : { allow: true };
+      return session ? block('role', SESSION(session)) : unreadVar ? block('role', unreadVar) : { allow: true };
     }
     // a plan update (Codex update_plan) changes nothing outside the session, like Claude's own plan tool
     if (tool === 'plan') return { allow: true };
