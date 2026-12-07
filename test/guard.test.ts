@@ -4216,6 +4216,36 @@ test('#6919: where the line is PowerShell, a quoted message holding a smart quot
   mustAllow([`cb log 1 'x’; ${W}; '`], 'builder', { shell: 'bash' });
 });
 
+// #6945: a statement before a message command whose program is a variable (the hash, eval or enable that may change what
+// the message command runs) keeps the message read as code. A program word in one pair of double quotes with a / outside its
+// $NAME references names a file, never such a builtin: R2's script run before a cb tell no longer makes the note's text a
+// seat-variable change
+test('#6945: a quoted script path before a message command does not make the message read as code', () => {
+  const note = 'two skips: (2) a heredoc word <<\\"E\\"X is read as E, also inside a plain \\$( ). Fix: a; read \\$x';
+  // a \$( in the message is bash's escape only: with no shell named the line may be PowerShell, where it runs (#6961, #6920)
+  const escaped = [
+    `S="/tmp/scratch"; cd "$S"; "$S/gopost.sh" 545 6938 f.md NO-GO 2>&1 | tail -1 | cut -c1-100; cb tell B1@pc "R2: ${note}" 2>&1 | tail -1`,
+    '"$S/x.sh"; cb tell B "a; read \\$(" | tail -1',
+  ];
+  mustAllow(escaped, 'reviewer', { shell: 'bash' });
+  mustBlock(escaped, 'reviewer');
+  for (const shell of [undefined, 'powershell', 'bash']) mustAllow(['"${S}/x.sh"; cb tell B "a; read $x"'], 'reviewer', { shell });
+  // the program may still be a builtin: a bare variable, a / only inside an expansion, an unquoted word bash splits
+  mustBlock(['"$S"; cb tell B "a; read $x"', '"${S:-/x}"; cb tell B "a; read $x"', '$S/x; cb tell B "a; read $x"',
+    '"$1/x"; cb tell B "a; read $x"'], 'reviewer');
+  // real seat-variable changes stay refused
+  mustBlock(['read CB_ROLE', 'read $(echo CB_ROLE)', 'x | read CB_ROLE', 'echo b | read -r CB_ROLE; cb tell B "x"', '"$S/x.sh"; read $x',
+    '"$S/x.sh"; cb tell B x; read $y', '"$S/x.sh"; export CB_ROLE=lead'], 'reviewer');
+});
+
+test('#6945: a quoted program word of many variables is read in linear time', () => {
+  for (const word of ['"' + '$ab'.repeat(28) + '$1"', '"' + '$ab'.repeat(20000) + '/x"']) {
+    const t = Date.now();
+    evaluate({ tool: 'shell', command: `${word}; cb tell B x`, role: 'reviewer' });
+    assert.ok(Date.now() - t < 2000, `took ${Date.now() - t} ms`);
+  }
+});
+
 // #6920: a hook that names no shell (a Claude line with no tool name, another client) may be sending PowerShell, so a
 // smart quote there ends a quote as in PowerShell: fail closed. Only a line the hook names bash keeps the bash reading
 test('#6920: where the hook names no shell, a quoted message holding a smart quote is not taken as text', () => {
