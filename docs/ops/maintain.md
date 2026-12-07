@@ -203,6 +203,7 @@ the seat prestart, so until this runs those seats do not start.
 node kit/guard/install.mjs --agents codex,opencode                         # per machine
 node kit/guard/install.mjs --agents agy --seat <seat folder> [--seat ...]   # per agy seat folder
 node kit/guard/install.mjs --check --agents codex,agy,opencode --seat <seat folder>
+sudo "$(command -v node)" kit/guard/install.mjs --agents cursor && node kit/guard/install.mjs --check --agents cursor   # Grok seats, root-owned
 ```
 
 Each agent's shim is copied into the installed guard folder beside `core.mjs` and probed there (ls passes;
@@ -281,6 +282,56 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   harmless: a shell search for the words `.pi/agent`, and a recursive shell search of a repo's `.pi/`. Live Pi seats
   have run on Pi `1.7.0` since 30 Nov 2026 (e.g. `claude-board` builders B5, B6 and B8 on `anthropic/claude-sonnet-5-5`);
   see [Pi seats in use](#pi-seats-in-use-4964) for squad config, keys, launch flags, moving a busy seat, and quirks.
+- **Cursor, Grok build** (`--agents cursor`, #6639): the Cursor CLI's `grok` 2.0.13 build (the same program is
+  installed as `grok`, `agent` and sometimes `cursor-agent`; seats run `grok`, herdr `--kind grok`).
+  **A seat's guard is root-owned** (Ahmed, Q4041). Run once per machine, with sudo (the installer never calls sudo; run
+  as yourself it prints this exact line and writes nothing): `sudo "<node>" "<checkout>/kit/guard/install.mjs" --agents
+  cursor`. It writes:
+  - `/etc/grok/cb-guard/`: copies of `core.mjs`, `shim-cursor.mjs` and of the node that ran the installer, probed before
+    the swap, root-owned, mode 0644/0755. The hook runs these copies, never the checkout or a node in the user's home,
+    so nothing the seat's user can write sits between Grok and the shim.
+  - `/etc/grok/managed_config.toml`: `allow_managed_hooks_only = true` at the top (meant to make only this layer's hooks
+    run, so a nested Grok, a project or a user hook cannot rewrite a call after the guard judged it. The key is in the
+    config reference that ships with Grok (`26-config-reference.md`), not in the public docs.x.ai pages, which put
+    `managed_config.toml` at the lowest layer and let `requirements.toml` pin over it: until one Grok start on a
+    machine shows the user hooks stop, treat it as not yet proven), then one `[[hooks.PreToolUse]]`
+    group, matcher `.*`, `command` the node copy, `args` the shim copy (no shell), `timeout = 30`, `failClosed = true`.
+    Grok enforces the hooks of this root-owned file: `/hooks` cannot switch them off, `~/.grok/disabled-hooks` does not
+    skip them, and they run before folder trust. The installer owns the whole file and refuses one it did not write.
+    Every file and folder of the install must be a plain one: a link is refused by `--check`.
+  - `/etc/grok/requirements.toml` (#6899): `allow_managed_hooks_only = true` (also here: Grok's docs name both files for it,
+    and it only tightens) and `[features]` `writeback = false`. Grok's `features.writeback` syncs a session's
+    history to the vendor, and a seat's session carries board messages; Grok accepts the key only in this file. Same
+    rules as `managed_config.toml`: root-owned, written only if absent or written by this installer, byte-checked.
+  `node kit/guard/install.mjs --check --agents cursor` (no sudo) checks that every file and every folder above it is
+  owned by root and not writable by group or others, that the copies match this checkout byte for byte, that the TOML is
+  exactly what this checkout writes, and runs the probes through the hook's own command. **The seat prestart runs the
+  same check and refuses to start a Grok seat when it fails**, naming the sudo line; so squad up and the supervisor never
+  start one on such a machine. It also refuses an untrusted seat folder (Grok's trust dialog would stop the seat, and the
+  repo's `AGENTS.md` is read only once trusted: `cb squad trust`, after creating `~/.grok/trusted_folders.toml` empty if
+  Grok never wrote it), a `.grok` folder in the seat's repo (a project hook may rewrite a call after the guard judged it),
+  and any `grok` but 2.0.13. Windows has no root-owned Grok layer: no Grok seats there.
+  After a guard change, run the sudo line again on each machine (the check fails on drift, so seats stop until then).
+  A Homebrew node on macOS links libraries from a folder its user owns: use the official node package for the copy.
+  **`--user`** writes the old user-level hook (`$GROK_HOME` or `~/.grok/hooks/cb-guard.json`, same shape, as JSON) for a
+  hand-run Grok only; a seat is never started on it, since its user could switch it off.
+  A seat starts with `--always-approve --no-subagents --no-plan --no-memory`, `GROK_DISABLE_AUTOUPDATER=1`, and Grok's
+  reading of Claude's and Cursor's hook and MCP files off (`GROK_CLAUDE_HOOKS_ENABLED=0` and the three like it). The
+  shim takes Grok's input in both spellings (`toolName`/`tool_name`, `toolInput`/`tool_input`), refuses a cut input
+  (`toolInputTruncated`), and in a seat refuses any tool it does not judge, MCP tools and subagents included. Captured
+  from a real 2.0.13 run: `run_terminal_command {command, description}`, `read_file {target_file}`, `search_replace
+  {file_path, old_string, new_string}`. No seat writes into any `.grok` folder, `$GROK_HOME`, `.cursor/hooks.json` or
+  `.cursor/mcp.json`, or reads Grok's `auth.json`. MCP: Grok has no per-run off for servers in `~/.grok/config.toml` or a
+  plugin, so a seat starts only with `CB_MCP_GATE_OK` naming `cursor`, once `grok mcp list` from the seat folder lists
+  none. Not yet seen on a running seat: herdr's status for a Grok pane, delivery into the TUI, and Grok's usage-limit
+  wording (no automatic backup switch for it yet). Residual: a user or project hook's `updatedInput` is applied after
+  every handler ran, so it could rewrite a call the guard allowed; the fence keeps seats out of every `.grok` folder, and
+  `allow_managed_hooks_only = true` closes it fully once one Grok start shows it works (see the caveat above), and the installer sets it in both `managed_config.toml` and
+  `requirements.toml` (#6899). The cost is machine-wide: the user and project hooks of every Grok on that machine stop,
+  the owner's own included; the installer prints that after every install.
+  **A hand-run Grok on a machine with the Claude guard**: Grok also reads `~/.claude/settings.json` hooks, and the
+  Claude shim reads Grok's shell tool as unknown; seats turn that off, a person's own Grok can set
+  `GROK_CLAUDE_HOOKS_ENABLED=0` too.
 
 **These hooks are machine-wide** (agy's excepted: it is per seat folder), so they also run in the owner's own Codex and
 OpenCode. There, with neither `CB_ROLE` nor `CB_AGENT` set, Codex and OpenCode get exactly what Claude gets outside a
@@ -932,6 +983,11 @@ Set up, once, on the PC:
      `nothing ran: no test ran.`, then the counts. The runner reads counts from node:test, vitest and jest output; a
      recipe whose output holds no counts (lint, build) is not judged. A recipe that may rightly skip everything (a smoke
      that skips off its platform) sets `"passIfNothingRan": true`.
+   - A DB job waits its turn (the stack gap) before its first step, so this runner's test stacks do not start together.
+     A DB recipe whose first step only reuses its lane's running stack (and, say, clones a template database) may name a
+     check, `"stackRunning": ["node", "scripts/lane-up.mjs", "--check"]`, run with the job's environment (the lane's
+     `laneEnv` values filled in): when it exits 0 the job skips the gap and says so in its log; otherwise, or with no
+     check, it waits as before (#6913). The log ends its steps with `runner: step times: 1 (node) 4.2 s, 2 (pnpm) 51.0 s`.
 3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise`: the supervisor
    validates runner.json with the code it loaded at start.
    Restart the runner by draining it, not by stopping it: `cb runner --drain` (the lead or the owner; it refuses any other seat, and says

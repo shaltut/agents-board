@@ -182,7 +182,9 @@ const SECRETS = ['.env', '.env.local', '.env.*.local', '.env.production', '.env.
   // #3222 S6: the worker keys
   '.claude-board/keys/**',
   // #4964: Pi's folder, whole: its key files have any name
-  '.pi/agent/**', '.claude-board/pi-agent/**'];
+  '.pi/agent/**', '.claude-board/pi-agent/**',
+  // #6639: Grok's sign-in and install secret
+  '.grok/auth.json', '.grok/unified-install-secret'];
 test('every role denies reading secret files anywhere, and keeps .env.example readable', () => {
   for (const r of ROLES) {
     const { deny } = load(r).permissions;
@@ -212,6 +214,8 @@ const AGENT_FENCE = [
   ...BARE.flatMap((f) => [`//**/.opencode/${f}`, `//**/opencode/${f}`]),
   '//**/AppData/Roaming/opencode/**', '//**/ProgramData/opencode/**', '//**/All Users/opencode/**', '//**/Application Support/opencode/**', '//etc/opencode/**',
   ...['.gemini', '.config/opencode'].flatMap((d) => [`~/${d}/**`, `//**/Users/*/${d}/**`, `//**/home/*/${d}/**`, `//root/${d}/**`]),
+  // #6639: any .grok folder (hooks, config, plugins, trust), and the Cursor hook and MCP files Grok can read
+  '//**/.grok/**', '//**/.cursor/hooks.json', '//**/.cursor/mcp.json',
 ];
 test('every role fences the hook settings and ~/.claude-board (the guard, the runner config) with Edit rules', () => {
   for (const r of ROLES) {
@@ -239,11 +243,13 @@ test('every role denies editing the other agents’ config files, and leaves the
     '/home/seat/.codex/AGENTS.md', '/c/Users/u/.codex/AGENTS.override.md', '/w/repo/.opencode/tool/x.ts', '/w/repo/.opencode/tools/x.js', '/w/repo/.opencode/agent/a.md',
     '/w/repo/.opencode/agents/a/b.md', '/w/repo/sub/.opencode/command/c.md', '/w/repo/.opencode/commands/c.md', '/w/repo/.opencode/mode/m.md', '/w/repo/.opencode/modes/m.md',
     '/w/repo/.opencode/skill/x.md', '/w/repo/.opencode/skills/x/SKILL.md', '/home/seat/.agents/skills/x/SKILL.md', '/c/Users/u/.agents/skills/x/SKILL.md', '/home/other/.agents/skill/x.md', '/root/.agents/skills/x.md', '/w/repo/.agents/skills/x.md', '/w/repo/sub/.agents/skill/x.md',
+    '/home/seat/.grok/hooks/x.json', '/home/seat/.grok/config.toml', '/w/repo/.grok/hooks/x.json', '/c/Users/u/.grok/trusted_folders.toml', '/w/repo/.cursor/hooks.json', '/home/seat/.cursor/mcp.json',
   ];
   const free = [
     '/w/repo/.gemini/styleguide.md', '/w/repo/src/config.json', '/w/repo/.codex/notes.md', '/w/repo/.opencode/skills.md', '/w/repo/kit/guard/shim-opencode.mjs', '/home/seat/.agents/rules/x.md',
     '/w/repo/.agents/skills-notes/x.md', '/w/repo/docs/pi.md', '/w/repo/.config/other/x.json', '/w/repo/opencode.md',
     '/w/repo/AGENTS.md', '/w/repo/docs/AGENTS.md', '/w/repo/.opencode/tool.md', '/w/repo/opencode/tool/x.ts',
+    '/w/repo/.cursor/rules/x.mdc', '/w/repo/docs/grok.md',
   ];
   for (const r of ROLES) {
     const { deny } = load(r).permissions;
