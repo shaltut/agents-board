@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { API, REFUSED, boardAt, freshDb, inRun } from './cb-run.ts';
-import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, literals, faultsOn, CAP_BYTES } from '../kit/fault-line.mjs';
+import { mask, tmplOf, buildLine, writeFault, readFaults, releaseOf, wordsDrift, wordsText, parseWords, literals, buildWords, faultsOn, CAP_BYTES, sourceFiles, unterminated } from '../kit/fault-line.mjs';
 import { argvShape, kindOf } from '../cli/fault-hook.ts';
 
 const clients: any[] = [];
@@ -241,8 +241,47 @@ test('the vocabulary holds only words still in the source, and no client or pers
   const hashes = new Set(['a2ba597eed6f656e', 'a9a6d86ec5b16639', '5ea83b530ba80969', '6862ed95c7c0bd3d', 'a8a34b63086e2165',
     '046b3f95f318bb19', '2b54971bb79ed11e', '9eeb1a7fdbdb4f72', '654b0ca8f8f44ffb',
     '21297e6e966afbd0', '94e75f5d3b1e2ded', '7314222aaec22193', 'ae9777a110ef32e6', '96a26fc3089e1e70']);
-  for (const w of JSON.parse(file)) assert.ok(!hashes.has(createHash('sha256').update(w).digest('hex').slice(0, 16)), 'a denied name is in kit/fault-words.json');
+  for (const w of parseWords(file)) assert.ok(!hashes.has(createHash('sha256').update(w).digest('hex').slice(0, 16)), 'a denied name is in kit/fault-words.json');
   assert.deepEqual(literals("a('one two'); // it's a comment\nb(`x ${c('three')} four`)"), ['one two', 'x ', 'three', ' four']);
+});
+
+// #6659: a regex literal holding a quote or a backtick opened a string, and code up to the next such quote (13,547
+// characters once, from MISCOUNTS in kit/guard/core.mjs) became vocabulary; a / where an expression starts is a regex
+test('literals: a regex literal is no string, whatever quotes it holds; a division is still a division', () => {
+  const miscounts = "const MISCOUNTS = /#|--%|`|\\$[({[']|@[\"']|\\\\[\"']|[\\u2018-\\u201E]/;\nconst after = 'after';\nf(`tpl`);";
+  assert.deepEqual(literals(miscounts), ['after', 'tpl']);
+  assert.deepEqual(literals("const runnerArg = (a) => /^[({`]$/.test(a) ? 'yes' : 'no';"), ['yes', 'no']);
+  assert.deepEqual(literals("if (/'/.test(s)) f(\"two\"); x = [/\"/g, 'three']; y = !/`/.test(t) && 'four';"), ['two', 'three', 'four']);
+  assert.deepEqual(literals("const re = /[/']x/i, s = 'five'; function g() { return /'/u.test(z) }\nh('six')"), ['five', 'six']);
+  assert.deepEqual(literals("case 1: return typeof /'/ === 'object' ? 'seven' : '';"), ['object', 'seven', '']);
+  // divisions: after a name, a number, ) or ], a / divides; the strings after it are still read
+  assert.deepEqual(literals("const r = n / 2; const s = 'it'; const t = (m) / 3; u = a[0] / b; v('ok'); w = 4 / 2 / 1; x('end')"),
+    ['it', 'ok', 'end']);
+  // a / that would open a regex but meets the line end first is a division after all (or broken code): nothing skipped
+  assert.deepEqual(literals("x = (1,\n  / 2); f('kept')\n"), ['kept']);
+  // the whole source: no literal of the words sources is code any more (the longest real ones are help pages, ~6k)
+  for (const f of ['kit/guard/core.mjs', 'cli/runner.ts', 'cli/cb.ts'])
+    for (const s of literals(readFileSync(f, 'utf8'))) assert.ok(!/\bconst [A-Za-z_]+ = /.test(s), `${f}: a literal holds code: ${s.slice(0, 120)}`);
+});
+
+// rv457's net: a / the scanner reads the wrong way (regex for division, or the reverse) leaves a quote string or a
+// template unterminated where the code has none, so a source with none left is read right, and one with any fails here
+test('no .ts or .mjs words source leaves a quote string or template unterminated; the shapes still mis-read are caught', () => {
+  const bad = sourceFiles().filter((f) => !f.endsWith('.sql')).flatMap((f) => unterminated(readFileSync(f, 'utf8')).map((at) => `${f}:${at.line}: ${at.kind}`));
+  assert.deepEqual(bad, [], 'a words source the scanner mis-reads: teach literals() its shape, then node kit/fault-line.mjs --words');
+  assert.deepEqual(unterminated("a('one'); b(`two ${c('three')} four`);\nd(\"five\")\n"), [], 'well-formed code');
+  // the four shapes literals() still reads the wrong way, each with a quote in its regex: every one is caught
+  for (const src of ["if (x) /'/.test(s)\nf('a')\n", "n = i++ / 2 + '/'\nf('a')\n", "function g() { return /* c */ /'/ }\nf('a')\n", "export default /'/\n"])
+    assert.ok(unterminated(src).length > 0, `not caught: ${JSON.stringify(src)}`);
+  assert.deepEqual(unterminated('x = `open ${y'), [{ line: 1, kind: 'template' }]);
+  assert.deepEqual(unterminated("x = 1\ny = 'open\n"), [{ line: 2, kind: 'string' }]);
+});
+
+test('the vocabulary drops a word longer than 32 letters: none is cb vocabulary, all are noise', () => {
+  const root = temp();
+  mkdirSync(join(root, 'kit'));
+  writeFileSync(join(root, 'kit', 'a.mjs'), `f('short ${'x'.repeat(33)} ${'y'.repeat(32)}')`);
+  assert.deepEqual(buildWords(root), ['short', 'y'.repeat(32)]);
 });
 
 test('release: release.json, a checkout, a worktree .git file with packed refs, and neither', () => {
@@ -307,4 +346,163 @@ test('speed: 200 writes, median under 5 ms and at most 3 over 20 ms', (t) => {
   t.diagnostic(seen);
   assert.ok(median < 5, seen);
   assert.ok(slow <= 3, seen);
+});
+
+// #5260: two branches that add different new words, even into the same gap of the sorted file, merge with no conflict
+// (.gitattributes: merge=union); the control shows the same merge conflicts without it. The drift check above reads the
+// file as a set, so the union's order does not matter, and a stale word still fails it
+test('#5260: kit/fault-words.json merges without a conflict when two branches add different words', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cb-words-'));
+  try {
+    const git = (...args: string[]) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', ...args], { cwd: dir, encoding: 'utf8' }); return r; };
+    const list = (...extra: string[]) => wordsText([...['alpha', 'bravo', 'delta', 'echo', 'foxtrot', 'hotel', 'india', 'kilo'], ...extra].sort());
+    const write = (words: string) => writeFileSync(join(dir, 'kit-words.json'), words);
+    const attrs = readFileSync('.gitattributes', 'utf8').replace(/kit\/fault-words\.json/, 'kit-words.json');
+    for (const [withUnion, expected] of [[true, 0], [false, 1]] as const) {
+      rmSync(join(dir, '.git'), { recursive: true, force: true });
+      git('init', '-q', '-b', 'main');
+      writeFileSync(join(dir, '.gitattributes'), withUnion ? attrs : '* text=auto eol=lf\n');
+      write(list());
+      git('add', '-A'); git('commit', '-qm', 'base');
+      git('checkout', '-q', '-b', 'a'); write(list('charlie', 'golf')); git('commit', '-qam', 'a');
+      git('checkout', '-q', 'main'); git('checkout', '-q', '-b', 'b'); write(list('cobra', 'juliet')); git('commit', '-qam', 'b');
+      const merged = git('merge', '-q', '--no-edit', 'a');
+      assert.equal(merged.status, expected, `${withUnion ? 'union' : 'control'}: ${merged.stdout}${merged.stderr}`);
+      if (withUnion) {
+        const words = parseWords(readFileSync(join(dir, 'kit-words.json'), 'utf8'));
+        for (const w of ['charlie', 'golf', 'cobra', 'juliet', 'alpha', 'kilo']) assert.ok(words.includes(w), w);
+      }
+    }
+    // the ends (review): both branches append after the last word, and one removes the last word while the other adds before it.
+    // Union may leave no comma or a doubled one there, so the reader takes the quoted words and never parses one document
+    const ends = [
+      [(w: string[]) => [...w, 'zzone'], (w: string[]) => [...w, 'zztwo'], ['zzone', 'zztwo', 'alpha']],
+      [(w: string[]) => w.filter((x) => x !== 'kilo'), (w: string[]) => [...w.filter((x) => x !== 'kilo'), 'juliet', 'kilo'].sort(), ['juliet', 'hotel', 'alpha']],
+    ] as const;
+    for (const [one, two, want] of ends) {
+      rmSync(join(dir, '.git'), { recursive: true, force: true });
+      git('init', '-q', '-b', 'main');
+      writeFileSync(join(dir, '.gitattributes'), attrs);
+      const base = ['alpha', 'bravo', 'delta', 'echo', 'foxtrot', 'hotel', 'india', 'kilo'];
+      write(wordsText(base));
+      git('add', '-A'); git('commit', '-qm', 'base');
+      git('checkout', '-q', '-b', 'a'); write(wordsText(one(base))); git('commit', '-qam', 'a');
+      git('checkout', '-q', 'main'); git('checkout', '-q', '-b', 'b'); write(wordsText(two(base))); git('commit', '-qam', 'b');
+      const merged = git('merge', '-q', '--no-edit', 'a');
+      assert.equal(merged.status, 0, `the end-case merge must not conflict: ${merged.stdout}${merged.stderr}`);
+      {
+        const text = readFileSync(join(dir, 'kit-words.json'), 'utf8');
+        const words = parseWords(text);
+        for (const w of want) assert.ok(words.includes(w), `${w} after the merge of ${JSON.stringify(text.slice(-60))}`);
+        // and the drift reader sees the same words however the commas stand
+        assert.deepEqual(new Set(words), new Set(parseWords(text.replace(/,/g, ' '))));
+      }
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  assert.deepEqual(parseWords(['[', '"ab",', '"cd"', '"ef",,', '"gh"', ']'].join(String.fromCharCode(10))), ['ab', 'cd', 'gh']); // a missing comma reads; a line with a doubled one is skipped (only masked more)
+  // the file in the repository is named, and a stale word still fails the drift check
+  assert.match(readFileSync('.gitattributes', 'utf8'), /^kit\/fault-words\.json merge=union$/m);
+});
+
+// #5260 review: a vocabulary file that cannot be read, or holds no words, is said once on stderr, the message is masked
+// whole (no word is known, so none leaks) and the line is still built; the command goes on
+test('#5260: an unreadable or empty vocabulary is reported once, masks the whole message, and writeFault still writes the line', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cb-words-'));
+  const nl = String.fromCharCode(10);
+  try {
+    const mod = new URL('../kit/fault-line.mjs', import.meta.url).href;
+    const faults = join(dir, 'faults');
+    const probe = `import { writeFault } from '${mod}'; const a = writeFault({ src: 'cb', kind: 'usage', msg: 'refused: alice opened billing', exit: 1 }, { CB_FAULTS_HOME: process.env.FH });`
+      + ` const b = writeFault({ src: 'cb', kind: 'usage', msg: 'again: bob closed ledger', exit: 1 }, { CB_FAULTS_HOME: process.env.FH }); console.log(JSON.stringify([a, b]));`;
+    const run = (file: string, fh: string) => spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, CB_FAULT_WORDS_FILE: file, FH: fh } });
+    for (const name of ['missing.json', 'empty.json']) {
+      const file = join(dir, name), fh = join(faults, name);
+      if (name === 'empty.json') writeFileSync(file, ['[', ']', ''].join(nl));
+      const r = run(file, fh);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stderr.trim().split(nl).length, 1, 'said once'); // two lines written, one diagnostic
+      assert.match(r.stderr, /kit\/fault-words\.json holds no words .*node kit\/fault-line\.mjs --words/);
+      assert.deepEqual(JSON.parse(r.stdout), [true, true]);
+      const written = readdirSync(fh).map((n) => readFileSync(join(fh, n), 'utf8')).join('').trim().split(nl);
+      assert.equal(written.length, 2, 'both fault lines are written');
+      for (const l of written) assert.doesNotMatch(l, /alice|bob|billing|ledger|refused|opened|closed/i);
+    }
+    // a damaged but readable file still gives its words, and no diagnostic
+    const damaged = join(dir, 'damaged.json');
+    writeFileSync(damaged, ['[', '"refused"', '"opened",,', '"closed"', ']'].join(nl));
+    const r = run(damaged, join(faults, 'damaged'));
+    assert.equal(r.stderr, '');
+    const line = readdirSync(join(faults, 'damaged')).map((n) => readFileSync(join(faults, 'damaged', n), 'utf8')).join('');
+    assert.match(line, /refused/);
+    assert.doesNotMatch(line, /alice|billing/i);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// PR 386 round two: a word is one whole JSON string. An escaped quote inside an entry cannot open a new word out of its tail
+// (a private name after it would have joined the vocabulary and passed the mask), and an entry that is not letters is none
+test('#5260: an escaped quote inside an entry admits no word', () => {
+  const B = String.fromCharCode(92), nl = String.fromCharCode(10);
+  const text = ['[', '"ab",', `"x${B}"privatesentinel",`, '"cd"', `"ef${B}${B}"`, '"gh1",', '"ij"', ']'].join(nl);
+  assert.deepEqual(parseWords(text), ['ab', 'cd', 'ij']);
+  assert.ok(!parseWords(text).includes('privatesentinel'));
+  const dir = mkdtempSync(join(tmpdir(), 'cb-words-'));
+  try {
+    const file = join(dir, 'w.json');
+    writeFileSync(file, text);
+    const probe = `import { mask } from '${new URL('../kit/fault-line.mjs', import.meta.url).href}'; console.log(mask('ab privatesentinel cd'));`;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, CB_FAULT_WORDS_FILE: file } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stdout, /privatesentinel/);
+    assert.match(r.stdout, /ab/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// PR 386 round three: a raw newline inside an unfinished entry. The file is a JSON array when it parses; else each line alone,
+// so nothing restarts mid-line and no suffix becomes a word
+test('#5260: a raw newline in an entry admits no word', () => {
+  const B = String.fromCharCode(92), nl = String.fromCharCode(10);
+  const broken = ['[', '"ab",', '"unfinished', `${B}"privatesentinel",`, '"cd"', ']'].join(nl);
+  assert.deepEqual(parseWords(broken), ['ab', 'cd']);
+  const dir = mkdtempSync(join(tmpdir(), 'cb-words-'));
+  try {
+    const file = join(dir, 'w.json');
+    writeFileSync(file, broken);
+    const mod = new URL('../kit/fault-line.mjs', import.meta.url).href;
+    const probe = `import { writeFault } from '${mod}'; writeFault({ src: 'cb', kind: 'usage', msg: 'ab privatesentinel cd', exit: 1 }, { CB_FAULTS_HOME: process.env.FH });`;
+    const fh = join(dir, 'faults');
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, CB_FAULT_WORDS_FILE: file, FH: fh } });
+    assert.equal(r.status, 0, r.stderr);
+    const line = readdirSync(fh).map((n) => readFileSync(join(fh, n), 'utf8')).join('');
+    assert.ok(line.length > 0, 'the fault line is written');
+    assert.doesNotMatch(line, /privatesentinel/);
+    assert.match(line, /ab/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// PR 386 round four review: two words on one line are no word (the line is skipped, only masked more)
+test('#5260: two words on one line read as none', () => {
+  assert.deepEqual(parseWords(['[', '"ab" "cd",', '"ef"', ']'].join(String.fromCharCode(10))), ['ef']);
+});
+
+// PR 386 round four review: about 2 MB of damaged file is read in one pass. The read runs in a child with a time limit, so a
+// reader that rescans (hours on the first shape) fails the test here and does not hang the run. `text` is the code that
+// builds the file in the child
+const readsInOnePass = (text: string, words: number) => {
+  const mod = new URL('../kit/fault-line.mjs', import.meta.url).href;
+  const probe = `import { parseWords } from '${mod}'; const B = String.fromCharCode(92), nl = String.fromCharCode(10); const text = ${text};`
+    + ` console.log(JSON.stringify([text.length, parseWords(text).length]));`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(r.status, 0, `not read within 20 s (signal ${r.signal}) ${r.stderr}`);
+  const [length, found] = JSON.parse(r.stdout);
+  assert.ok(length >= 2_000_000, `${length} characters`);
+  assert.equal(found, words);
+};
+
+test('#5260: an unclosed quote followed by 2 MB of escaped quotes is read in one pass', () => {
+  readsInOnePass(`'[' + nl + '"x' + (B + '"a').repeat(700000) + nl + ']'`, 0);
+});
+
+// a growth bound only (the earlier reader was linear here too): the closing bracket is missing, so every line is read alone
+test('#5260: a damaged file of 2 MB of lines is read line by line in one pass', () => {
+  readsInOnePass(`'[' + nl + ('"ab",' + nl + '"w' + B + '"i' + nl).repeat(200000)`, 200000);
 });
