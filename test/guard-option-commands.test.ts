@@ -138,3 +138,35 @@ test('a lead may merge, so a pager that merges is no refusal for it; the push ru
   assert.equal(sh(`apt-get -o APT::Update::Pre-Invoke::='${MERGE}' update`, 'lead').allow, true);
   assert.equal(sh('man -P "git push origin main" ls', 'lead').allow, false, 'a push to main is refused for the lead too');
 });
+
+test('MANPAGER, PAGER, BROWSER, GIT_PAGER set before a command hold a command, read as that command (#6980)', () => {
+  for (const c of [
+    `MANPAGER='${MERGE}' man ls`,
+    `MANPAGER="${MERGE}" man ls`,
+    `PAGER='${MERGE}' man ls`,
+    `BROWSER='${MERGE}' man -H x ls`,
+    `GIT_PAGER='${MERGE}' git log`,
+    `env MANPAGER='${MERGE}' man ls`,
+    `env -u FOO MANPAGER='${MERGE}' man ls`,
+    `FOO=1 MANPAGER='${MERGE}' man ls`,
+    `MANPAGER=gh\\ pr\\ merge\\ 5 man ls`,
+    `bash -c "MANPAGER='${MERGE}' man ls"`,
+  ]) {
+    assert.equal(sh(c).allow, false, c);
+    assert.match(sh(c).reason ?? '', /gh pr merge/, c);
+  }
+  assert.equal(sh(`MANPAGER='git push origin main' man ls`).allow, false);
+  for (const c of [`MANPAGER='less -s' man ls`, `PAGER=cat man ls`, `BROWSER=firefox man -H ls`, `echo MANPAGER='${MERGE}'`]) {
+    assert.equal(sh(c).allow, true, `${c} stays allowed: ${sh(c).reason}`);
+  }
+  assert.equal(sh(`MANPAGER='${MERGE}' man ls`, 'lead').allow, true, 'a lead merges');
+});
+
+test('apt: -c and APT_CONFIG name a config file the guard cannot read, refused for a role that cannot merge (#6980)', () => {
+  for (const c of [`APT_CONFIG=/tmp/a.conf apt-get update`, `env APT_CONFIG=/tmp/a.conf apt update`, `apt-get -c /tmp/a.conf update`, `apt-get --config-file=/tmp/a.conf update`, `apt -c/tmp/a.conf update`]) {
+    assert.equal(sh(c).allow, false, c);
+    assert.match(sh(c).reason ?? '', /APT_CONFIG|config file/i, c);
+  }
+  assert.equal(sh('apt-get update').allow, true);
+  assert.equal(sh('apt-get -c /tmp/a.conf update', 'lead').allow, true, 'a lead merges');
+});

@@ -1298,15 +1298,22 @@ const MAN_GLUED = /^(?:-[A-Za-z]*?[PHB]|--(?:pa|pag|page|pager|ht|htm|html|br|br
 const APT_NAMES = new Set(['apt', 'apt-get', 'apt-cache', 'apt-mark', 'apt-config', 'apt-file', 'aptitude']);
 const APT_OPT = /^-[A-Za-z]*o$|^--option$/;
 const APT_GLUED = /^(?:-[A-Za-z]*?o|--option=)(?=[\s\S])/;
+// #6980: variables a program runs through a shell, set in front of it (also after env): man's pager and browser, git's pager
+const ENV_COMMAND = /^(?:MANPAGER|PAGER|BROWSER|GIT_PAGER)=/i;
 const APT_KEY = /^[^=]*=/; // the Key= before an apt option's value
 // where the command starts inside word i when it is the value of a man or apt option that runs one (the option written on to it, or
 // the word after it), else -1
 function optionCutter(w, name) {
-  const man = [], apt = []; // man[k]: a word before k names man
-  let m = false, a = false;
-  for (const n of name) { man.push(m); apt.push(a); m ||= n === 'man'; a ||= APT_NAMES.has(n); }
+  const man = [], apt = [], lead = []; // man[k]: a word before k names man; lead[k]: only assignments and env come before k
+  let m = false, a = false, l = true;
+  for (let k = 0; k < name.length; k++) {
+    man.push(m); apt.push(a); lead.push(l);
+    m ||= name[k] === 'man'; a ||= APT_NAMES.has(name[k]);
+    l &&= ASSIGNMENT.test(w[k]) || name[k] === 'env' || (k > 0 && name[0] === 'env' && (w[k].startsWith('-') || /^(?:-u|-C|--unset|--chdir)$/.test(w[k - 1])));
+  }
   return (i) => {
     const x = w[i];
+    if (lead[i]) { const e = ENV_COMMAND.exec(x); if (e) return e[0].length; } // #6980: MANPAGER='cmd' man ls
     if (man[i]) {
       const g = MAN_GLUED.exec(x);
       if (g) return g[0].length;
@@ -7769,6 +7776,12 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   const renamed = scanCommands(unbrace(command), RENAMERS, renamedProgram, runnerArg);
   if (renamed) return renamed;
   if (can(role, 'merge')) return null;
+  // #6980: apt reads hook commands (Pre-Invoke, ProxyCommand) from a config file named by -c or APT_CONFIG, which the guard cannot read
+  const apt = scanCommands(unbrace(command), APT_NAMES, (w, i) => {
+    const named = w.slice(0, i).some((x) => /^APT_CONFIG=/i.test(x)) || w.slice(i + 1).some((x) => /^(?:-[A-Za-z]*c$|-c.|--config-file(?:=|$))/.test(x));
+    return named ? `apt with a config file (-c, --config-file, APT_CONFIG) can run any command from its hooks, which the guard cannot read: ${LEAD_MERGES}` : null;
+  }, runnerArg);
+  if (apt) return apt;
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
   // repos/{owner}/{repo}/pulls/5/merge -X PUT)
