@@ -108,6 +108,15 @@ test('ln, cp, mv, install, rsync, Copy-Item, New-Item and mklink: git, gh or az 
     'cp -a /usr/bin/g? hub',
     'P=$(which gh); cp -r $P hub',
     'rsync -a /usr/bin/gh hub',
+    // PR 586 review (R2 at 575025c5): a relative spelling can point at the binary: after a cwd change, through .., or as a bare name
+    'cd /usr/bin && cp -a gh ~/hub',
+    'cd /usr && cp -r bin/gh ~/hub',
+    'cd /usr/bin; cp -R ./gh /tmp/hub',
+    'pushd /usr/bin && cp -a gh /tmp/hub',
+    'cp -a ../../../../../../usr/bin/gh hub',
+    'cp -a gh hub',
+    'cp -r ./git hub',
+    'Set-Location /usr/bin; Copy-Item -Recurse gh hub',
   ]) {
     for (const role of ['builder', 'reviewer', 'lead']) {
       const v = sh(c, role);
