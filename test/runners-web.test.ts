@@ -103,7 +103,7 @@ test('every state and every summary the board or runner writes itself maps to pl
 });
 
 const runner = (o: Partial<Runner>): Runner => ({ name: 'pc', last_seen: '2026-01-01T10:00:00Z', started_at: null, alive: true, mode: 'on', mode_by: null, mode_at: null,
-  slots: 10, db_lanes: 4, slots_set: null, lanes_set: null, set_by: null, set_at: null, busy: 0, busy_db: 0, cap: 10, lanes: 4, ...o });
+  slots: 10, db_lanes: 4, slots_set: null, lanes_set: null, stack_gap_set: null, set_by: null, set_at: null, busy: 0, busy_db: 0, cap: 10, lanes: 4, ...o });
 
 test('the runner card: taking jobs, paused, draining then ready, not answering', () => {
   assert.deepEqual(modeWords(runner({}), at), { text: 'Taking jobs', tone: 'ok' });

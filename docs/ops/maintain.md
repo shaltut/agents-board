@@ -876,9 +876,13 @@ Set up, once, on the PC:
      Docker Desktop starts (it copies them to the VM's reserved ports then), so one added later protects nothing there
      until Docker Desktop restarts. Check the VM's view with
      `docker run --rm --network host redis:7 cat /proc/sys/net/ipv4/ip_local_port_range /proc/sys/net/ipv4/ip_local_reserved_ports`.
-   - With `dbLanes` above 1, `laneEnv` names those env values. Every DB recipe must set each of them with `{lane}`,
-     and all DB recipes must write each one the same way, so lane n is one stack whichever recipe runs in it. The
-     runner refuses to start otherwise.
+   - With `dbLanes` above 1, `laneEnv` names those env values. Every DB recipe must set each of them with `{lane}`.
+     Recipes may write them differently (#6883: a long-lived template-database lane beside the per-job compose lanes),
+     but every value must be its own: a stack name or host port may come from one lane number only (two recipes writing
+     the same value for the same lane is fine: one job holds a lane), and a host port is never two values' or two
+     lanes'. A template lane keeps its ports while another recipe's job runs in the same lane number, so write
+     different ports for it. A lane whose port any DB recipe cannot bind (a Windows excluded port range) is set aside
+     for all of them. The runner refuses to start otherwise, naming both values.
    - A DB recipe's first step brings its test stack up (#4710). The runner starts its stacks 30 s apart (the board's
      `cb.runners.stack_gap_set`, 0-300 s, read at the runner's start; no page control yet), because Postgres containers
      that initialise together miss compose's health deadline (27 Nov: 9 lanes claimed at once after a restart all died
@@ -1515,7 +1519,11 @@ Never on the VPS. The suite truncates whatever database it is given and expects 
 run it on the PC or the Mac against their own test databases (`CB_TEST_DB=claude_board_test`). On the PC each worktree
 tests on its own cluster and port (#4413); stop it (`node db/setup.ts --test --stop` in the worktree) before removing
 the worktree, or its Postgres keeps running and holds the folder (a forced delete under it crashes that cluster). Put
-that step in any worktree clean-up a squad or brief runs. Changing the code is
+that step in any worktree clean-up a squad or brief runs. A cluster nobody uses is also stopped (#6897): every test
+run's setup, at most once in 10 minutes per PC, stops the other worktrees' clusters with no client connected and no test
+run for 30 minutes (`CB_TEST_PG_IDLE_MIN` changes the 30); the next run there starts it again. `node db/setup.ts --test
+--list` shows every running worktree cluster with its idle time; `--reap [minutes] [--dry]` stops the unused ones now.
+The main checkout's 5434 cluster and a runner job's are never touched. Changing the code is
 in [CLAUDE.md](../../CLAUDE.md).
 
 ### The password of the PC's clusters (#4946)
