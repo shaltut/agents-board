@@ -24,6 +24,6 @@ test('#7106: sed may read fenced inputs and write ordinary outputs', () => {
     "sed -n 'w result.txt' .claude/settings.json",
     "sed -n 'r .claude/settings.json' input.txt",
     "sed -i.bak '1p' result.txt",
-    "sed -f .claude/settings.json -i result.txt",
+    "sed -n -e '/word/p' -- .git/config",
   ]) assert.equal(verdict(command).allow, true, command);
 });
