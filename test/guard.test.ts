@@ -4152,3 +4152,15 @@ test('#6919: where the line is PowerShell, a quoted message holding a smart quot
   mustAllow([`git commit -m "the \u201cfix\u201d lands"`], 'builder', ps);
   mustAllow([`cb log 1 'x’; ${W}; '`], 'builder', { shell: 'bash' });
 });
+
+test('#6696: the PR-comment form the reviewer role text gives passes the guard with a body line starting with at; cat piped into gh stays refused (#4834)', () => {
+  const role = readFileSync(join(fileURLToPath(new URL('..', import.meta.url)), 'prompts/roles/reviewer.md'), 'utf8');
+  const form = role.match(/`(gh pr comment <pr> -F - <<'EOF')`/)?.[1];
+  assert.ok(form, 'the reviewer GO bullet names the heredoc form');
+  const body = 'GO at abc123.\nat abc123 the checks pass\nEOF';
+  for (const shell of ['bash', 'powershell']) {
+    const opts = { tool: 'shell', role: 'reviewer', shell, protectedBranches: ['main', 'master'] };
+    assert.equal(evaluate({ ...opts, command: `${form.replace('<pr>', '7')}\n${body}` }).allow, true, shell);
+    assert.equal(evaluate({ ...opts, command: `cat <<'EOF' | gh pr comment 7 -F -\n${body}` }).allow, false, shell);
+  }
+});
