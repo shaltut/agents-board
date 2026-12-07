@@ -79,3 +79,19 @@ test('cb roles lists the library, an added role marked and a role with none read
   const j = JSON.parse(runCb(['roles', '--json'], { CB_ACTOR: 'B1@m' }).out);
   assert.equal(j.find((x: any) => x.name === 'builder').scope, 'repo');
 });
+
+test('role_set refuses a capability change that breaks the rules of a saved squad listing the role, naming the squad', async () => {
+  const sql = await setup();
+  const squad = (s: any) => sql`select cb.squad_set('rq', ${sql.json(s)}, 'ahmed')`;
+  // a second lead: a single-scope role in a squad that has a lead may not take the lead capability
+  await roleSet(sql, { name: 'scribe', caps: ['write'], scope: 'single', letter: 'S' });
+  await squad({ machines: { m: { herdr: null, repo: '/w/x', board: '/w/b' } }, roles: { lead: { count: 1, machine: 'm' }, scribe: { count: 1, machine: 'm' } }, areas: [] });
+  await assert.rejects(() => roleSet(sql, { name: 'scribe', caps: ['lead', 'write'], scope: 'single', letter: 'S' }), /the squad of rq would have two leads: lead and scribe/);
+  // the only review role of a repo with a build role may not lose review
+  const repos = { api: { home: true, paths: { m: '/w/api' } } };
+  await roleSet(sql, { name: 'checker', caps: ['review'], scope: 'repo', letter: 'K' });
+  await squad({ machines: { m: { herdr: null, board: '/w/b' } }, repos, roles: { lead: { count: 1, machine: 'm' }, builder: { count: { api: 1 }, machine: 'm' }, checker: { count: { api: 1 }, machine: 'm' } }, areas: [] });
+  await assert.rejects(() => roleSet(sql, { name: 'checker', caps: ['qa'], scope: 'repo', letter: 'K' }), /the squad of rq: repo api would have builders but no reviewers/);
+  assert.deepEqual((await lib(sql)).find((x) => x.name === 'checker').caps, ['review'], 'the refused change is not saved');
+  await roleSet(sql, { name: 'checker', caps: ['review', 'qa'], scope: 'repo', letter: 'K' }); // keeping review is fine
+});

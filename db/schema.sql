@@ -7088,6 +7088,19 @@ begin
   insert into cb.roles as x (name, caps, scope, letter, model, updated_at, updated_by) values (n, c, sc, l, m, now(), a)
     on conflict on constraint roles_pkey do update set caps = excluded.caps, scope = excluded.scope, letter = excluded.letter,
       model = excluded.model, updated_at = excluded.updated_at, updated_by = excluded.updated_by;
+  -- a saved squad keeps the role's scope and letter but reads its capabilities live: re-check squad_set's capability
+  -- rules for each squad listing it, with the new row (a refusal rolls the change back)
+  for sq, bad in select pr.slug, (select string_agg(k, ' and ' order by k) from jsonb_object_keys(pr.squad -> 'roles') k
+                                    join cb.roles lx on lx.name = k where 'lead' = any(lx.caps))
+                   from cb.projects pr where coalesce(pr.squad -> 'roles' ? n, false) order by pr.slug loop
+    if bad like '% and %' then raise exception 'the squad of % would have two leads: %. Take % out of that squad first', sq, bad, n; end if;
+    select min(k) into bad from cb.projects pr cross join jsonb_each(pr.squad -> 'roles') b
+      join cb.roles bx on bx.name = b.key and 'build' = any(bx.caps) and bx.scope = 'repo'
+      cross join lateral jsonb_object_keys(case when jsonb_typeof(b.value->'count') = 'object' then b.value->'count' else '{}' end) k
+     where pr.slug = sq and not exists (select 1 from jsonb_each(pr.squad -> 'roles') v join cb.roles vx on vx.name = v.key and 'review' = any(vx.caps) and vx.scope = 'repo'
+                                         where jsonb_typeof(v.value->'count') = 'object' and v.value->'count' ? k);
+    if bad is not null then raise exception 'the squad of %: repo % would have builders but no reviewers. Keep a review role counting there first', sq, bad; end if;
+  end loop;
   insert into cb.events (actor, project, kind, summary, data)
     values (a, null, 'updated', 'role ' || n || ' set', jsonb_build_object('role', n, 'before', to_jsonb(old), 'caps', to_jsonb(c), 'scope', sc, 'letter', l, 'model', m));
   return jsonb_build_object('role', n, 'changed', true);
