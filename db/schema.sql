@@ -4673,6 +4673,7 @@ create function cb._supervisor_rule_defs() returns jsonb language sql immutable 
                                                               -- disabled project winds down on his disable, not by this
     'restore', jsonb_build_object('default', true),           -- start a down seat that still holds cards again
     'restart', jsonb_build_object('default', true),           -- restart an idle seat on a changed agent, model or effort
+    'paused', jsonb_build_object('default', false),           -- plan and show, act on nothing (a dry run of a rule change)
     'close_after_min', jsonb_build_object('default', 20, 'min', 5, 'max', 240),
     'restore_every_min', jsonb_build_object('default', 30, 'min', 10, 'max', 240),
     'restart_after_min', jsonb_build_object('default', 5, 'min', 1, 'max', 120),
@@ -4700,6 +4701,9 @@ drop function if exists cb._area cascade;
 drop function if exists cb.project_pipeline cascade;
 drop function if exists cb.page_set cascade;
 drop function if exists cb.page_get cascade;
+drop function if exists cb._page_approved cascade;
+drop function if exists cb.page_approve cascade;
+drop function if exists cb.page_list cascade;
 drop function if exists cb.stage_set cascade;
 drop function if exists cb._stage_move cascade;
 drop function if exists cb._check_pass_report cascade;
@@ -4798,6 +4802,12 @@ create table if not exists cb.page_versions (
   updated_at timestamptz,
   primary key (page_id, version)
 );
+-- #6858: who approved a version, when, and the question that approved it (null: approved directly on the Pages page).
+-- A card's approved version stays cb.tasks.approved_version (builders read it); an area page's is cb.pages.approved_version.
+alter table cb.page_versions add column if not exists approved_by text;
+alter table cb.page_versions add column if not exists approved_at timestamptz;
+alter table cb.page_versions add column if not exists approved_q bigint;
+alter table cb.pages add column if not exists approved_version int;
 -- the last stall nudge sent for a card in a stage
 create table if not exists cb.stage_nudges (
   task_id   bigint primary key references cb.tasks(id) on delete cascade,
@@ -4930,11 +4940,17 @@ begin
   return pg.version;
 end $$;
 
--- A page as jsonb (null: none). version picks an older one; approved_* is the version Ahmed approved (task pages).
+-- The version Ahmed approved: a card's lives on the card, an area page's on the page (#6858).
+create function cb._page_approved(pg cb.pages) returns int language sql stable as $$
+  select case when pg.task_id is not null then (select t.approved_version from cb.tasks t where t.id = pg.task_id) else pg.approved_version end
+$$;
+
+-- A page as jsonb (null: none). version picks an older one; approved_* is the version Ahmed approved, with its author and
+-- save time (approved_by/at); approval is who approved it, when, and the Q (#6858); versions lists every save, no bodies.
 create function cb.page_get(task text default null, area text default null, project text default null, version int default null)
 returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
-declare pg cb.pages%rowtype; v cb.page_versions%rowtype; av int; ab text; aby text; aat timestamptz;
+declare pg cb.pages%rowtype; v cb.page_versions%rowtype; av int; ap cb.page_versions%rowtype;
 begin
   if (task is null) = (area is null) then raise exception 'give exactly one of task or area'; end if;
   if task is not null then
@@ -4945,12 +4961,91 @@ begin
   if pg.id is null then return null; end if;
   select * into v from cb.page_versions pv where pv.page_id = pg.id and pv.version = coalesce(page_get.version, pg.version);
   if v.page_id is null then return null; end if;
-  if pg.task_id is not null then
-    select t.approved_version into av from cb.tasks t where t.id = pg.task_id;
-    select pv.body, pv.updated_by, pv.updated_at into ab, aby, aat from cb.page_versions pv where pv.page_id = pg.id and pv.version = av;
-  end if;
+  av := cb._page_approved(pg);
+  select * into ap from cb.page_versions pv where pv.page_id = pg.id and pv.version = av;
   return jsonb_build_object('project', pg.project, 'task_id', pg.task_id, 'area', pg.area, 'version', v.version, 'body', v.body,
-    'updated_by', v.updated_by, 'updated_at', v.updated_at, 'approved_version', av, 'approved_body', ab, 'approved_by', aby, 'approved_at', aat);
+    'updated_by', v.updated_by, 'updated_at', v.updated_at, 'approved_version', av, 'approved_body', ap.body, 'approved_by', ap.updated_by,
+    'approved_at', ap.updated_at,
+    'approval', case when ap.approved_at is not null then jsonb_build_object('by', ap.approved_by, 'at', ap.approved_at, 'q', ap.approved_q) end,
+    'versions', (select jsonb_agg(jsonb_build_object('version', x.version, 'updated_by', x.updated_by, 'updated_at', x.updated_at,
+                   'approved_by', x.approved_by, 'approved_at', x.approved_at, 'approved_q', x.approved_q) order by x.version desc)
+                   from cb.page_versions x where x.page_id = pg.id));
+end $$;
+
+-- Ahmed approves one version of a page from the Pages page (#6858): it marks the version and never moves a stage. A card
+-- waiting at the approval stage is approved by answering its question, which also sends it to build. question: the Q in
+-- which he approved it (a plain cb ask), shown with the approval.
+create function cb.page_approve(task text default null, area text default null, project text default null, version int default null,
+                                question bigint default null, actor text default null)
+returns int language plpgsql as $$
+#variable_conflict use_variable
+declare a text := cb.set_actor(coalesce(actor, 'ahmed')); pg cb.pages%rowtype; t cb.tasks%rowtype; v int; qs text; wq bigint;
+begin
+  if not cb._is_owner(a) then raise exception 'only Ahmed approves a page, on the Pages page of the dashboard'; end if;
+  if (task is null) = (area is null) then raise exception 'give exactly one of task or area'; end if;
+  if task is not null then
+    select * into pg from cb.pages g where g.task_id = cb.norm_id(task) for update;
+    if pg.id is null then raise exception '#% has no page', cb.norm_id(task); end if;
+    select * into t from cb.tasks x where x.id = pg.task_id for update;
+    if t.stage = 'approval' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project) then
+      select max(q.id) into wq from cb.questions q where q.approval_for = t.id and q.status <> 'withdrawn';
+      raise exception '#% waits for your approval: answer %, which also sends it to build', t.id,
+        coalesce('Q' || wq, 'its approval question');
+    end if;
+  else
+    if project is null then raise exception 'an area page needs a project'; end if;
+    select * into pg from cb.pages g where g.project = cb.read_project(project) and g.area = page_approve.area for update;
+    if pg.id is null then raise exception 'no % page in %', area, project; end if;
+  end if;
+  v := coalesce(version, pg.version);
+  if not exists (select 1 from cb.page_versions pv where pv.page_id = pg.id and pv.version = v) then
+    raise exception 'the page has no v%: it is at v%', v, pg.version;
+  end if;
+  if question is not null then
+    select q.status into qs from cb.questions q where q.id = question;
+    if qs is null then raise exception 'no question Q%', question; end if;
+    if qs not in ('answered', 'delivered') then raise exception 'Q% is not answered (%): approve once you have answered it', question, qs; end if;
+  end if;
+  update cb.page_versions pv set approved_by = a, approved_at = now(), approved_q = question where pv.page_id = pg.id and pv.version = v;
+  if pg.task_id is not null then
+    update cb.tasks x set approved_version = v where x.id = pg.task_id;
+  else
+    update cb.pages g set approved_version = v where g.id = pg.id;
+  end if;
+  insert into cb.events (actor, project, task_id, kind, summary)
+  values (a, pg.project, pg.task_id, 'note', format('%s v%s approved%s', coalesce(pg.area || ' page', 'page'), v,
+          case when question is not null then format(' (Q%s)', question) else '' end));
+  return v;
+end $$;
+
+-- Every page for the Pages page (#6858), newest change first, without bodies. state: waiting (the card is at the approval
+-- stage), approved (the current version), changed (approved, then edited), draft (nothing approved). q: a card id
+-- (#12 or 12), or words in the title, area or body.
+-- shortcut: q scans every body (no index); fine for hundreds of pages, add a trigram index past thousands.
+create function cb.page_list(project text default null, q text default null, state text default null) returns jsonb language plpgsql stable as $$
+#variable_conflict use_variable
+declare p text := case when nullif(trim(project), '') is not null then cb.read_project(project) end;
+        w text := lower(nullif(trim(q), '')); st text := nullif(lower(trim(state)), '');
+begin
+  if st is not null and st not in ('draft', 'waiting', 'approved', 'changed') then
+    raise exception 'state is draft, waiting, approved or changed';
+  end if;
+  return coalesce((select jsonb_agg(x.r order by x.at desc, x.id desc) from (
+    select jsonb_build_object('project', g.project, 'task_id', g.task_id, 'title', t.title, 'status', t.status, 'stage', t.stage,
+             'area', g.area, 'version', g.version, 'updated_by', g.updated_by, 'updated_at', g.updated_at,
+             'approved_version', s.av, 'approved_at', ap.approved_at, 'approved_q', ap.approved_q, 'question', s.wq, 'state', s.state) r, g.updated_at at, g.id
+      from cb.pages g
+      left join cb.tasks t on t.id = g.task_id
+      cross join lateral (select cb._page_approved(g) av) a
+      left join cb.page_versions ap on ap.page_id = g.id and ap.version = a.av
+      cross join lateral (select a.av, case when waiting.w8 then waiting.wq end wq,
+          case when waiting.w8 then 'waiting' when a.av is null then 'draft' when a.av = g.version then 'approved' else 'changed' end state
+        from (select coalesce(t.stage = 'approval' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project), false) w8,
+                     (select max(x.id) from cb.questions x where x.approval_for = t.id and x.status <> 'withdrawn') wq) waiting) s
+     where (p is null or g.project = p)
+       and (st is null or s.state = st)
+       and (w is null or (w ~ '^#?\d+$' and g.task_id = ltrim(w, '#')::bigint)
+            or position(w in lower(coalesce(t.title, '') || ' ' || coalesce(g.area, '') || ' ' || g.body)) > 0)) x), '[]');
 end $$;
 
 -- The lead restages an unclaimed card. build: small found work (a bug or chore) skips design (Q2315); none: work with
@@ -5397,6 +5492,9 @@ begin
         case when cardinality(coalesce(t.repos, '{}')) > 1 or exists (select 1 from cb.task_parts p where p.task_id = t.id) then null
              else t.crew ->> 'build' end, 'design approved');
       update cb.tasks x set approved_version = q.page_version where x.id = t.id;
+      -- the Pages library shows who approved the version and in which Q (#6858)
+      update cb.page_versions pv set approved_by = coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'), approved_at = now(), approved_q = q.id
+        from cb.pages g where g.task_id = t.id and pv.page_id = g.id and pv.version = q.page_version;
       perform cb._parts_open(t.id);
     else  -- Changes needed, or any typed answer: never approve on an ambiguous one, never leave the card waiting
       perform cb._stage_move(t.id, 'design', t.crew ->> 'design', q.answer);
@@ -7492,7 +7590,8 @@ $$;
 -- Who may queue a job (#4943): a squad seat of the project. Its latest session there in the last day has a role that the
 -- project's squad lists, as the role is only what the session's own cb iam said. The lead of a project with a squad
 -- always is one (an orch with no role is its lead, as cb._is_lead has it), and so is an architect (#6674: as Q4027 lets
--- it move the project's queued jobs, cb.job_move), though the squad lists no architect role. No other role is widened.
+-- it move the project's queued jobs, cb.job_move), though the squad lists no architect role. #6907: so is a reviewer, as the lead
+-- starts reviewers by cb iam without a squad entry and a review runs the suites on the runner. No other role is widened.
 create function cb._need_seat(a text, p text) returns void language plpgsql stable as $$
 #variable_conflict use_variable
 declare l cb.sessions;
@@ -7502,11 +7601,11 @@ begin
                         from cb.sessions s where s.actor = a and s.project = p and s.last_seen > now() - interval '1 day'
                        order by s.last_seen desc limit 1) s
          join cb.projects pr on pr.slug = p and pr.squad is not null
-        where cb._role_can(s.role, 'lead') or cb._role_can(s.role, 'steer') or (pr.squad -> 'roles') ? s.role) then
+        where cb._role_can(s.role, 'lead') or cb._role_can(s.role, 'steer') or cb._role_can(s.role, 'review') or (pr.squad -> 'roles') ? s.role) then
     -- #6777: which row was read, and how a seat binds again (a seat bound under a stale pane has a newer row with no role)
     select * into l from cb.sessions s where s.actor = a and s.project = p and s.last_seen > now() - interval '1 day'
      order by s.last_seen desc limit 1;
-    raise exception '% is not a squad seat of % (no bound session in the last day as its lead, an architect, or a role its squad lists%): if you are one, bind again from your own pane: cb iam % % (with --role <role> if it then shows none). Anyone else: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)',
+    raise exception '% is not a squad seat of % (no bound session in the last day as its lead, an architect, a reviewer, or a role its squad lists%): if you are one, bind again from your own pane: cb iam % % (with --role <role> if it then shows none). Anyone else: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)',
       a, p, case when l.pane is not null then format('; its latest session there, pane %s@%s, has %s', l.pane, l.machine, coalesce('role ' || l.role, 'no role')) else '' end, a, p;
   end if;
 end $$;
@@ -8083,7 +8182,7 @@ begin
       left join cb.runner_recipes rr on rr.runner = x.runner and rr.project = x.project and rr.repo = x.repo and rr.recipe = x.recipe
       where x.state = 'running' group by x.runner
     ), rs as (
-      select r.name, r.last_seen, r.started_at, r.mode, r.mode_by, r.mode_at, r.slots, r.db_lanes, r.slots_set, r.lanes_set, r.set_by, r.set_at, r.docker_down_at,
+      select r.name, r.last_seen, r.started_at, r.mode, r.mode_by, r.mode_at, r.slots, r.db_lanes, r.slots_set, r.lanes_set, r.stack_gap_set, r.set_by, r.set_at, r.docker_down_at,
         coalesce(r.setting_refused is not null and r.started_at >= r.set_at, false) as setting_refused,
         r.last_seen > now() - interval '3 minutes' as alive, coalesce(run.busy, 0) as busy, coalesce(run.busy_db, 0) as busy_db,
         least(r.slots, r.slots_set) as cap, least(r.db_lanes, r.lanes_set) as lanes
@@ -8230,9 +8329,11 @@ end $$;
 -- or down, beyond the old code cap of 10 (1-64). The runner reads it at start (cli/runner.ts): a lower number applies at
 -- the next claim (cb.job_claim), a higher one when the runner restarts and reports it. A lane is one digit in its test
 -- stack's ports (docs/ops/maintain.md), so 1-9 lanes, never more than the slots. A value left out (null) keeps what is
--- set; clear_slots / clear_lanes go back to the runner's runner.json.
+-- set; clear_slots / clear_lanes go back to the runner's runner.json. #6881: and the seconds between two of its DB test stack
+-- starts (stack_gap, 0-300; clear_stack_gap goes back to the runner's 30), which the runner reads at start only.
 create function cb.runner_limits_set(runner text, slots int default null, db_lanes int default null, actor text default null,
-                                     clear_slots boolean default false, clear_lanes boolean default false)
+                                     clear_slots boolean default false, clear_lanes boolean default false,
+                                     stack_gap int default null, clear_stack_gap boolean default false)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); r cb.runners;
@@ -8240,6 +8341,7 @@ begin
   if not cb._is_owner(a) then raise exception 'only Ahmed can change how many jobs a runner runs at once'; end if;
   if slots is not null and (slots < 1 or slots > 64) then raise exception 'slots must be 1 to 64'; end if;
   if db_lanes is not null and (db_lanes < 1 or db_lanes > 64) then raise exception 'database lanes must be 1 to 64'; end if;  -- #6424
+  if stack_gap is not null and (stack_gap < 0 or stack_gap > 300) then raise exception 'stack gap must be 0 to 300 seconds'; end if;
   select * into r from cb.runners x where x.name = runner for update;
   if not found then raise exception 'no runner %: see cb jobs', runner; end if;
   slots := case when clear_slots then null else coalesce(slots, r.slots_set) end;
@@ -8247,9 +8349,10 @@ begin
   if db_lanes is not null and db_lanes > coalesce(slots, r.slots, db_lanes) then
     raise exception 'database lanes (%) cannot be more than slots (%)', db_lanes, coalesce(slots, r.slots);
   end if;
-  update cb.runners x set slots_set = slots, lanes_set = db_lanes, set_by = a, set_at = now() where x.name = runner returning x.* into r;
+  stack_gap := case when clear_stack_gap then null else coalesce(stack_gap, r.stack_gap_set) end;
+  update cb.runners x set slots_set = slots, lanes_set = db_lanes, stack_gap_set = stack_gap, set_by = a, set_at = now() where x.name = runner returning x.* into r;
   perform pg_notify('cb_jobs', '0');
-  return jsonb_build_object('name', r.name, 'slots_set', r.slots_set, 'lanes_set', r.lanes_set);
+  return jsonb_build_object('name', r.name, 'slots_set', r.slots_set, 'lanes_set', r.lanes_set, 'stack_gap_set', r.stack_gap_set);
 end $$;
 
 -- The page's live refresh (#4527): its own channel, so a job's start or end neither wakes every open page (channel cb)
@@ -8261,7 +8364,7 @@ begin
 end $$;
 create or replace trigger jobs_queue_notify after insert or update or delete on cb.jobs
   for each statement execute function cb.queue_notify();
-create or replace trigger runners_queue_notify after insert or delete or update of mode, slots, db_lanes, slots_set, lanes_set, setting_refused, docker_down_at on cb.runners
+create or replace trigger runners_queue_notify after insert or delete or update of mode, slots, db_lanes, slots_set, lanes_set, stack_gap_set, setting_refused, docker_down_at on cb.runners
   for each statement execute function cb.queue_notify();
 create or replace trigger job_holds_queue_notify after insert or update or delete on cb.job_holds
   for each statement execute function cb.queue_notify();
@@ -8281,6 +8384,16 @@ drop function if exists cb.seat_switch cascade;
 drop function if exists cb.seat_backup_clear cascade;
 drop function if exists cb.supervisor_rules_of cascade;
 drop function if exists cb.supervisor_rule_set cascade;
+drop function if exists cb.supervise_view_set cascade;
+drop function if exists cb.supervisor_view_of cascade;
+
+-- #6857: what the supervisor saw, did and did not do for a project at its last tick, and why: one row per project,
+-- replaced every tick (no event per tick, and no notify: the settings page polls it)
+create table if not exists cb.supervisor_view (
+  project text primary key references cb.projects(slug) on delete cascade,
+  at timestamptz not null default now(),
+  view jsonb not null
+);
 
 -- #6857: a project's rules: each with its value, default, whether Ahmed set it, by whom and when
 create function cb.supervisor_rules_of(project text) returns jsonb language sql stable as $$
@@ -8463,6 +8576,27 @@ begin
   into res;
   return res;
 end $$;
+
+-- #6857: the supervisor writes its view of a project once a tick
+create function cb.supervise_view_set(project text, view jsonb) returns void language plpgsql as $$
+#variable_conflict use_variable
+declare p text := cb.read_project(project);
+begin
+  perform cb._supervisor_only();
+  if p is null then raise exception 'name the project'; end if;
+  if jsonb_typeof(view) is distinct from 'object' then raise exception 'the view is an object'; end if;
+  if octet_length(view::text) > 65536 then raise exception 'the view is at most 64 KB'; end if;
+  insert into cb.supervisor_view as v (project, at, view) values (p, now(), view)
+  on conflict on constraint supervisor_view_pkey do update set at = now(), view = excluded.view;
+end $$;
+
+-- #6857: the settings page's read: the last view, when it was written, whether it is old (no tick for 3 minutes), and
+-- whether a supervisor holds its lease now
+create function cb.supervisor_view_of(project text) returns jsonb language sql stable as $$
+  select jsonb_build_object('view', v.view, 'at', v.at, 'stale', coalesce(v.at < now() - interval '3 minutes', true),
+                            'supervisor', cb._supervisor_up())
+    from (select 1) one left join cb.supervisor_view v on v.project = cb.read_project($1)
+$$;
 
 -- Mark a session closing (or clear it). A mark loses to a card the session holds: a claim that won the race
 -- clears the mark and the close is skipped. True when the mark stands. #4559 (Q3017): a seat of a project that gets no
