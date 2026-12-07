@@ -9174,6 +9174,7 @@ function atCommand(u, i) {
 const PS_SETS_NAME = /(?<![\w-])(?:set-variable|sv|new-variable|nv|set-item|si|-outvariable|-ov|-pipelinevariable|-pv|-errorvariable|-ev|-warningvariable|-wv|-informationvariable|-iv)(?![\w-])|variable:|\[ref\]/i;
 const PS_CONSTS = new Set(['true', 'false', 'null']);
 const PS_TAIL = /^[ \t]*(?:$|[;\r\n})#])/;
+const SH_TAIL = /^[ \t]*(?:$|&&|[;\r\n})#])/;
 export const PS_UNREAD = 'eval, Invoke-Expression, iex or [scriptblock]::Create runs a string as code, and here that string is a variable the command does not set to one quoted string, so the guard cannot read what it runs: run the command itself, or set the variable to a quoted string in the same command';
 // the quoted spans of t as PowerShell pairs them: [start, end) by start index
 function psSpans(t) {
@@ -9259,8 +9260,8 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     const key = psKey(m[1]), k = m.index + m[0].length, end = spans.get(k);
     // a quoted string, or a plain unquoted word (x=1, d=feat/x)
     const word = end === undefined ? /^[\w./:@%+,-]+/.exec(t.slice(k, k + 4096))?.[0] : undefined;
-    const value = m[2] !== '=' ? null : end !== undefined ? (PS_TAIL.test(t.slice(end, end + 64)) ? psLiteral(t, k, end) : null)
-      : word !== undefined && PS_TAIL.test(t.slice(k + word.length, k + word.length + 64)) ? word : null;
+    const value = m[2] !== '=' ? null : end !== undefined ? (SH_TAIL.test(t.slice(end, end + 64)) ? psLiteral(t, k, end) : null)
+      : word !== undefined && SH_TAIL.test(t.slice(k + word.length, k + word.length + 64)) ? word : null;
     vars.set(key, vars.has(key) && vars.get(key) !== value ? null : value);
     bump(shAssigns, key);
   }
@@ -9427,7 +9428,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     if (inBody[i] || ref[2] === '_' || (/[:.[]/.test(t[ref[1]] ?? '') && !shAssigns.get(ref[2]))) { i = ref[1] - 1; continue; }
     // (a name the line sets PowerShell's way ($s = .., & $s) is PowerShell's, read by the carriers above)
     if (carried.has(i) || assigns.get(ref[2])) { i = ref[1] - 1; continue; }
-    if (atCommand(unmasked, i)) { carriers.push([i, ref[1]]); refs.push([...ref, 'cmd']); }
+    if (atCommand(unmasked, i)) { carriers.push([i, ref[1], true]); refs.push([...ref, 'cmd']); }
     // an unquoted argument splits into words too (--title $t with t='x --status completed' adds a flag): a text set in the line goes in
     // (one word without blanks splits into itself: left as typed, as before)
     else if (end === undefined && !carried.has(i) && /[ \t]/.test(vars.get(ref[2]) ?? '')) { args++; refs.push([...ref, 'arg']); }
@@ -9443,7 +9444,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     refs.sort((x, y) => x[0] - y[0]);
   }
   const heads = progs.length ? [...carriers, ...progs].sort((x, y) => x[0] - y[0]) : carriers;
-  for (const [, , key, kind] of refs) if (kind === 'bare' || kind === 'prog' || kind === 'cmd' || kind === 'arg') bump(used, key);
+  for (const [at, , key, kind] of refs) if (kind === 'bare' || kind === 'prog' || (kind === 'cmd' && !quoted[at]) || kind === 'arg') bump(used, key);
   // R2 round 1, HIGH 1: a variable's text is used only when every statement of the command is one plain assignment, a carrier with
   // nothing but its words (no write, no method but .Invoke()), or a variable piped into one: any other statement may write it
   // (printf -v, declare "s=..", (gv s).Value = .., an API call). One pass over the statements
@@ -9456,7 +9457,11 @@ function psCodeStrings(text, freshShell = false, bash = true) {
       if (seg.trim()) {
         const a = PLAIN_ASSIGN.exec(seg);
         if (c < heads.length && heads[c][0] < to) {
-          if (!CARRIER_HEAD.test(t.slice(from, heads[c][0])) || CARRIER_WRITES.test(unmasked.slice(heads[c][1], to))) return false;
+          const [start, end, commandVariable] = heads[c];
+          if (!CARRIER_HEAD.test(t.slice(from, start))) return false;
+          // A dot inside a literal filename argument is not a member access on the command variable.
+          const plainArgs = commandVariable === true && /^(?:[ \t]+[\w./-]+)+[ \t]*$/.test(t.slice(end, to));
+          if (!plainArgs && CARRIER_WRITES.test(unmasked.slice(end, to))) return false;
         } else if (a) {
           let k = from + a[0].length;
           while (t[k] === ' ' || t[k] === '\t') k++;

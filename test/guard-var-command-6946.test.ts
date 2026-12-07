@@ -61,6 +61,12 @@ test('#6946: a shell -c, a source or a command position of a variable the comman
   assert.deepEqual(wrong, []);
 });
 
+test('#6946: a bound interpreter can take a literal filename', () => {
+  for (const command of ['X=python3; $X x.py', "X='python3' && $X util.py", 'export P="node"; "$P" app.js']) {
+    for (const fresh of [true, false]) assert.equal(ask(command, 'builder', 'bash', fresh).allow, true, command);
+  }
+});
+
 test('#6946: harmless variables, program names from the environment and printed text stay allowed', () => {
   const wrong = ['builder', 'lead'].flatMap((r) => SHELLS.flatMap((sh) => ALLOWED.filter((c) => !ask(c, r, sh).allow)
     .map((c) => `${r}/${sh ?? '-'} must allow: ${c} :: ${ask(c, r, sh).reason}`)));
