@@ -741,7 +741,8 @@ READS: the rows or the record the text is made from
                 (squad show: the squad with its version)
                 sessions: stuck is "provider refusal" or "quota" while that supervisor notice stands, otherwise null.
                 Ahead of both: "delivery fails: <why>" while its live relay cannot deliver what waits for it (a push
-                herdr could not start with; cleared once one goes through);
+                herdr could not start with; cleared once one goes through). stuck is the first cause;
+                stuck_all: every cause that applies, in that order (null when none);
                 quota_until: when a standing quota stop resets (the CLI's reset), otherwise null
   huddle show   {huddle, lines}: the huddle row and its lines
   verdicts      {repo, pr, head, rows, counted, nogo, github}: head null when unknown; each row with state current, stale,

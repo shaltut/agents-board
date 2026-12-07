@@ -2548,12 +2548,8 @@ begin
       -- #6798: why the relay is not there, in its own words ("refused: ..." for a refusal), while no relay has checked in since
       'relay_down', case when s.relay_exit_at >= s.last_seen and s.relay_exit_at > now() - interval '24 hours' then s.relay_exit end,
       'unreachable', cb._unreachable(a.actor),  -- #4860
-      'stuck', case
-        -- #6667: its relay is live but cannot deliver (a push too big for herdr): messages wait, unseen
-        when s.delivery_fault is not null and s.last_seen > now() - interval '90 seconds' then 'delivery fails: ' || s.delivery_fault
-        when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal'
-        when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota'
-      end,  -- #5008
+      'stuck', st.causes[1],  -- #5008: the first cause
+      'stuck_all', to_jsonb(st.causes),  -- #6721: every cause that applies, in that order; null when none
       'quota_until', cb._quota_until(a.actor, s.started_at),  -- #6689
       'role', case when cb._pipeline(s.project) then cb._role(a.actor) else s.role end, 'area', s.area, 'model', s.model,
       'running_model', cb._running_model(s.machine, s.pane),  -- #4786
@@ -2582,6 +2578,12 @@ begin
       union select h.assignee from cb._held_parts() h join cb.tasks t on t.id = h.task_id where p is null or t.project = p
     ) a
     left join lateral (select * from cb.sessions s3 where s3.actor = a.actor order by s3.last_seen desc limit 1) s on true
+    -- why the seat is stuck, each cause once (a live relay that cannot deliver hid a standing refusal or quota stop, #6721)
+    left join lateral (select nullif(array_remove(array[
+        -- #6667: its relay is live but cannot deliver (a push too big for herdr): messages wait, unseen
+        case when s.delivery_fault is not null and s.last_seen > now() - interval '90 seconds' then 'delivery fails: ' || s.delivery_fault end,
+        case when cb._quota_noted(a.actor, 'refused', s.started_at) then 'provider refusal' end,
+        case when cb._quota_noted(a.actor, 'quota', s.started_at) then 'quota' end], null), '{}') as causes) st on true
     where a.actor is not null and a.actor not in ('ahmed', 'relay', 'unknown', 'board', 'supervisor', 'runner') and a.actor not in (select u.name from cb.users u)
     offset 0  -- #4353: a fence. Without it the planner copies r, every subquery above with it, into both sort keys
   ) x), '[]');
