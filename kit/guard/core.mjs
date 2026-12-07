@@ -5464,11 +5464,13 @@ function stdinFed(raw, segments) {
     pending ||= PIPE_END.test(raw.slice(end, m.index));
     end = m.index + m[0].length;
     if (!m[0].trim()) continue;
-    if (pending && runs[k]) lastPiped = k;
+    const receives = pending && runs[k];
+    if (receives) lastPiped = k;
+    runs[k] = receives || (runs[k] && m[0].includes('<<<'));
     // the & of 2>&1 and the braces of xargs -I{} cut a stage in two: its tail is the same stage
     pending &&= /[<>]$/.test(m[0]) || raw[end] === '{' || raw[end] === '}';
   }
-  return (k) => k < lastPiped || (runs[k] && segments[k][0].includes('<<<'));
+  return (k, receiver = false) => receiver ? runs[k] : k < lastPiped || (runs[k] && segments[k][0].includes('<<<'));
 }
 // the command lines a fed segment hands over: each quoted word, each here-string word (quoted or not), and what echo or
 // printf print. null: a printf whose output is too long to work out
@@ -7003,7 +7005,10 @@ function positionalCode(text, script = false, scope = null) {
   const definition = scope ?? (STAND_IN.test(command) || /\bfunction\b/i.test(command));
   if (!script && !generated && !definition) return null;
   const segments = [...command.matchAll(SEGMENT)];
-  if (generated && segments.some(([seg]) => sourcesInput(seg))) return ARG_CODE;
+  if (generated && (command.includes('|') || command.includes('<'))) {
+    const fed = stdinFed(command, segments);
+    if (segments.some(([seg], k) => (fed(k, true) || seg.includes('<')) && sourcesInput(seg))) return ARG_CODE;
+  }
   if (!script && !definition) return null;
   // Every part of a loaded script with a definition inherits its whole-script input rule.
   const input = definition || (script && scope !== null) || CALLER_BINDING.test(command) ? ARG_VALUE : CALLER_ARG;
