@@ -1733,7 +1733,39 @@ const RENAME_LINK_TYPE = /^(?:symboliclink|symlink|hardlink|junction)$/i;
 const RENAME_REDIR = /^\d*(?:>>?|<<?<?|&>>?)/;
 const RENAME_REDIR_BARE = /^\d*(?:>>?|<<?<?|&>>?)&?$/;
 const RENAMED = 'a copy or link of git, gh or az under another name runs it past the rules that name the program: keep its name, or copy it into a folder (cp /usr/bin/gh /tmp/); the lead handles anything else';
-function renamedProgram(w, i) {
+// PR 586 review: the shell makes the name after the guard reads it, so an operand is read as the shell will: a brace group written
+// out (gh{,2}: gh and gh2; at most 16 names), a glob that can match git, gh or az (g?, g[h], *: the pattern names one), and a
+// variable the line sets to a text naming one ($P after P=$(which gh)). A copy or move of a folder (-r, -R, -a, --recursive) is no
+// copy of the program: a folder named az, git or gh (cp -r infra/az backup) keeps its name
+function expandBraces(x, out = [], budget = { n: 16 }) {
+  const m = /^([^{]*)\{([^{}]*)\}([\s\S]*)$/.exec(x);
+  if (!m || !m[2].includes(',')) { if (budget.n-- > 0) out.push(x); return out; }
+  for (const alt of m[2].split(',')) expandBraces(m[1] + alt + m[3], out, budget);
+  return out;
+}
+const GLOB_CHARS = /[*?[]/;
+function globNamesProgram(base) {
+  if (!GLOB_CHARS.test(base) || base.length > 100) return false;
+  let re = '';
+  for (let k = 0; k < base.length; k++) {
+    const c = base[k];
+    if (c === '*') re += '[^/]*';
+    else if (c === '?') re += '[^/]';
+    else if (c === '[') { const e = base.indexOf(']', k + 2); if (e < 0) return true; re += '[' + base.slice(k + 1, e).replace(/^!/, '^').replace(/[\\\]]/g, '\\$&') + ']'; k = e; }
+    else re += c.replace(/[.+^${}()|\\]/g, '\\$&');
+  }
+  try { return ['git', 'gh', 'az', 'git.exe', 'gh.exe', 'az.exe'].some((n) => new RegExp(`^${re}$`).test(n)); } catch { return true; } // an odd class: fail closed
+}
+// the variables a line sets to a text that names git, gh or az (P=$(which gh), P=/usr/bin/gh, P="$(command -v gh)")
+function programVariables(command) {
+  const vars = new Set();
+  for (const m of String(command ?? '').matchAll(/(?:^|[\s;&|(])([A-Za-z_]\w*)=((?:"[^"]*"|'[^']*'|\$\([^)]*\)|`[^`]*`|[^\s;&|"'`()])*)/g)) {
+    if (MENTIONS_RENAMABLE.test(m[2])) vars.add(m[1]);
+  }
+  return vars;
+}
+const RECURSIVE = /^(?:-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive)$/, RECURSIVE_PS = /^-recurse$/i;
+function renamedProgram(w, i, vars = new Set()) {
   if (!isCommandWord(w, i)) return null; // apt-get install git gh names packages
   const maker = RENAME_LINKS.has(cmdName(w[i])), install = cmdName(w[i]) === 'install';
   const ops = [];
@@ -1748,11 +1780,16 @@ function renamedProgram(w, i) {
   }
   if (maker && cmdName(w[i]) !== 'mklink' && !ops.some((k) => RENAME_LINK_TYPE.test(w[k]))) return null; // New-Item makes files and folders too
   const names = new Set(), rest = [];
+  const copier = /^(?:cp|rsync|ditto|copy|copy-item|cpi)$/.test(cmdName(w[i]));
+  if (copier && w.slice(i + 1).some((x) => (/^(?:cp|rsync|ditto)$/.test(cmdName(w[i])) ? RECURSIVE : RECURSIVE_PS).test(x))) return null; // a folder's copy: it keeps its name
   for (const k of maker ? ops.filter((o) => !RENAME_LINK_TYPE.test(w[o])) : ops) {
-    const x = w[k], base = cmdName(w.raw?.[k] ?? x), bare = cmdName(x); // g\h is gh to bash, C:\t\gh.exe a path
-    if (RENAMABLE.test(base) || RENAMABLE.test(bare)) names.add(RENAMABLE.test(base) ? base : bare);
-    else if (/[$\x60]/.test(x) && MENTIONS_RENAMABLE.test(x)) names.add(x);
-    else if (!folder || maker) rest.push(base);
+    for (const alt of expandBraces(w[k])) {
+      const x = alt, base = cmdName(alt === w[k] ? w.raw?.[k] ?? x : x), bare = cmdName(x); // g\h is gh to bash, C:\t\gh.exe a path
+      if (RENAMABLE.test(base) || RENAMABLE.test(bare)) names.add(RENAMABLE.test(base) ? base : bare);
+      else if (/[$\x60]/.test(x) && (MENTIONS_RENAMABLE.test(x) || [...vars].some((v) => new RegExp(`\\$\\{?${v}\\b`).test(x)))) names.add(x);
+      else if (globNamesProgram(bare)) names.add(`glob:${bare}`);
+      else if (!folder || maker) rest.push(base);
+    }
   }
   if (!names.size) return null;
   // a folder (or any destination under -t) keeps the name: "" for a trailing slash, . .. ~ for a folder
@@ -7916,7 +7953,10 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   }, runnerArg, aliasMaker);
   if (aliased) return aliased;
   // #6972: a copy or link of git, gh or az under another name runs them past every rule above and below, which name the program
-  const renamed = scanCommands(unbrace(command), RENAMERS, renamedProgram, runnerArg);
+  // (read on the text with its brace groups too: unbrace drops {,2} and the name it makes)
+  const programVars = programVariables(command);
+  const rename = (w, i) => renamedProgram(w, i, programVars);
+  const renamed = scanCommands(unbrace(command), RENAMERS, rename, runnerArg) ?? scanCommands(command, RENAMERS, rename, runnerArg);
   if (renamed) return renamed;
   if (can(role, 'merge')) return null;
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
