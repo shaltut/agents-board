@@ -111,6 +111,12 @@ const MERGES = [
   'Set-Alias -Name m -Value (Get-Command cb).Source; m merge-green x --go',
   'Set-Item alias:m cb; m merge-green x --go',
   'New-Item -Path alias:m -Value cb; m merge-green x --go',
+  // R2 round 4 at 619ab190: bash's command hash and its alias arrays; an alias file the guard cannot read
+  'hash -p /usr/local/bin/cb m; m merge-green x --go',
+  'BASH_CMDS[m]=/usr/local/bin/cb; m merge-green x --go',
+  'BASH_ALIASES[m]=cb; m merge-green x --go',
+  'Import-Alias a.csv; m merge-green x --go',
+  'ipal a.csv; m @a',
   'cd x; (cb merge-green x --go)', // a subshell is still read, now that a ( starting a word is a grouping
   'echo ok && ( cb merge-green x --go )',
 ];
@@ -168,6 +174,8 @@ test('a dry run (no --go), and text that only names the command, stay allowed fo
     'alias m=cb; m log 6681 done',
     'Set-Alias m cb; m merge-green x',
     'alias ll="ls -l"; ll merge-green --go',
+    'hash -r; git status',
+    'Import-Alias a.csv; m log 6681 done',
   ];
   for (const role of [...NOT_LEAD, 'lead']) for (const c of rows) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
   // a role that commits may name it in a commit message

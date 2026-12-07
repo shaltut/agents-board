@@ -6467,13 +6467,17 @@ const filledCb = (w, i) => filledName(w[i]) && (i < FILLED_REACH ? isProgram(w, 
 // c\b, sal, nal, Set-Item alias:m, Set-Alias -Value (Get-Command cb).Source). Fail closed instead of reading them: a command that
 // makes an alias in any form and names cb anywhere (backslashes and quotes out) is a merge when it also names merge-green and
 // --go, either of them beside a word the shell fills in, or only such words. One linear pass of each pattern over the text.
-const ALIAS_MAKE = /\b(?:alias|set-alias|new-alias|sal|nal)\b|\balias:/i;
+// (round 4: bash's command hash and its alias arrays too; an alias file, Import-Alias or ipal, names no target the guard can read,
+// so for it cb need not be named)
+const ALIAS_MAKE = /\b(?:alias|set-alias|new-alias|sal|nal|hash|BASH_CMDS|BASH_ALIASES)\b|\balias:/i;
+const ALIAS_FILE = /\b(?:import-alias|ipal)\b/i;
 const CB_WORD = /(?:^|[^\w.-])cb(?:\.(?:cmd|ps1|ts|mjs|js|exe|bat))?(?![\w-])/i;
 const aliasMerge = (text) => {
-  if (!ALIAS_MAKE.test(text)) return false;
+  const file = ALIAS_FILE.test(text);
+  if (!file && !ALIAS_MAKE.test(text)) return false;
   const t = text.replace(/[\\\x22\x27\x60]/g, '');
   const filled = /[$@{(%]/.test(t);
-  return CB_WORD.test(t) && (/merge-green/i.test(t) || filled) && (/--go\b/i.test(t) || filled);
+  return (file || CB_WORD.test(t)) && (/merge-green/i.test(t) || filled) && (/--go\b/i.test(t) || filled);
 };
 function mergeGreenRun(command) {
   const text = String(command ?? '');
