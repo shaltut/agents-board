@@ -8355,6 +8355,8 @@ begin
     'auto_backup', coalesce((select pr.auto_backup from cb.projects pr where pr.slug = p), false), -- #4787
     -- #6857: the rules as values, Ahmed's or the defaults
     'rules', (select jsonb_object_agg(k, v -> 'value') from jsonb_each(cb.supervisor_rules_of(p)) x(k, v)),
+    -- #6902: the retry memory the supervisor left in its view, so a restarted one does not retry at once
+    'memory', (select sv.view -> 'memory' from cb.supervisor_view sv where sv.project = p),
     'waiting', jsonb_build_object(
       'builder', (select jsonb_object_agg(r, (select count(*) from repo_work w where w.stage = 'build' and w.repo = r)) from unnest(rs) r),
       'reviewer', (select jsonb_object_agg(r, (select count(*) from repo_work w where w.stage = 'review' and w.repo = r)) from unnest(rs) r),

@@ -1685,3 +1685,27 @@ test('#6857: a switch a paused project plans leaves this tick\'s starts to the n
   assert.deepEqual(exits(h.calls), [], out.join('\n'));
   assert.deepEqual(starts(h.calls).map((c) => c.args[2]).sort(), ['sw-b1-macbook', 'sw-b2-macbook', 'sw-b3-macbook'], out.join('\n'));
 });
+
+// #6902: the retry memory survives a supervisor restart (a new process: a fresh memory), through the project's view
+test('#6902: a restarted supervisor does not retry a start that failed minutes ago', async () => {
+  const { sql, sup } = await setup();
+  await card(sql);
+  const h = fakeHerdr({ start: () => ({ status: 1, stdout: '', stderr: 'model missing' }) });
+  await tick(deps(sup, h.run));
+  h.live.clear();
+  const out = await tick(deps(sup, h.run, { now: Date.now() + 60_000 })); // a fresh memory: a new supervisor process
+  assert.equal(h.calls.filter((c) => c.args[1] === 'start' && c.args[2] === 'sv-b1-macbook').length, 1, out.join('\n'));
+  assert.ok('sv-B1@macbook' in (await viewOf(sql)).view.memory.failedAt); // B2 took the card instead
+});
+
+test('#6902: a restarted supervisor does not refuse the same restart again', async () => {
+  const { sql, sup } = await setup();
+  await sql`update cb.projects set squad = jsonb_set(squad, '{roles,builder,seats}', ${sql.json({ 1: { agent: 'codex', model: 'gpt-6.1-sol' } })}) where slug = 'sv'`;
+  await session(sql, 'sv-B1@macbook', 'builder', { startedMin: 6, model: 'sonnet' });
+  const h = fakeHerdr();
+  h.live.set('sv-b1-macbook', 'w1:p9');
+  await tick(deps(sup, h.run));
+  const again = await tick(deps(sup, h.run)); // a fresh memory
+  assert.ok(!again.some((l) => l.includes('cannot start here')), again.join('\n'));
+  assert.equal((await events(sql, 'restart')).length, 1);
+});

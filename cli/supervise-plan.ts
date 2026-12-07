@@ -25,6 +25,7 @@ export type State = { project: string; squad: Squad; supervised: boolean;
   // #4559 slice 3: a supervised squad's project that gets no work (disabled, archived), and since when
   winding_down?: boolean; state_at?: string | null;
   state?: string; // the project's own: enabled, disabled or archived; absent (an older board): enabled
+  memory?: { failedAt?: Record<string, number>; restartTried?: Record<string, string> } | null; // #6902: the last run's, from its view
   rules?: Rules; // #6857: Ahmed's rules for this project; absent (an older board) or a rule missing: today's constant
   // builder and reviewer: per repo (#3703); owner: per area
   waiting: { builder: Record<string, number>; reviewer: Record<string, number>; qa: number; investigator: number; architect: number; owner: Record<string, number> };
@@ -75,7 +76,7 @@ const minutes = (min: number | undefined, otherwise: number) => typeof min === '
 
 /** herdr agent_status values that mean ready for input; an unfocused pane stays `done` after its turn, never `idle`. */
 export const READY = new Set(['idle', 'done']);
-const MIN = 60_000, CLOSE_AFTER = 20 * MIN, RETRY_AFTER = 10 * MIN, RESTORE_EVERY = 30 * MIN, MAC = 'macbook';
+export const MIN = 60_000, CLOSE_AFTER = 20 * MIN, RETRY_AFTER = 10 * MIN, RESTORE_EVERY = 30 * MIN, MAC = 'macbook';
 const LEAVING_CLOSES = 2; // a bad squad save cannot drain a squad in one tick
 // #4332: a seat restarts on a changed setting only once it has been quiet 5 minutes: past the moment a seat that just
 // passed a card runs cb next and claims the next one, or a fresh one binds (last_event counts from its bind), yet well
