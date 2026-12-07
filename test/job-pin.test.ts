@@ -221,3 +221,39 @@ test('a PR job with no live runner that runs PR jobs is refused at queue time; a
   await some.sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'pc'`;
   await assert.rejects(some.session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, 13)`, refusal(/no runner is live|runs PR jobs yet/));
 });
+
+// #6411: a pinned job still queued past 90 s because its runner is gone (not live) or no longer offers the recipe: its requester
+// is told once, with the cancel-and-requeue step (cb.job_pins_due, on the board's minute tick). A seat that queued without
+// --wait and never looks hears it.
+test('a pinned job stuck past 90 s on a gone runner, or one without the recipe, tells its requester once', async () => {
+  const { sql, add } = await setup();
+  const told = async (id: number) => (await sql`select data->>'to' as who, summary from cb.events
+    where kind = 'message' and actor = 'runner' and summary like ${`job #${id} %`}`) as any[];
+  const gone = await add('mac'), offered = await add('mac'), fresh = await add('pc'), lacks = await add('mac');
+  await sql`update cb.jobs set created_at = now() - interval '2 minutes' where id in (${gone.id}, ${offered.id}, ${lacks.id})`;
+  // within 90 s, or the runner live and offering it: nothing to say
+  assert.equal((await sql`select cb.job_pins_due() as n`)[0].n, 0);
+  // the Mac runner stops beating; the PC one is fine (and its job is young)
+  await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'mac'`;
+  await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'pc'`;
+  assert.equal((await sql`select cb.job_pins_due() as n`)[0].n, 3);
+  const m = await told(gone.id);
+  assert.equal(m.length, 1);
+  assert.equal(m[0].who, 'B1@mac');
+  assert.match(m[0].summary, /pinned to mac, still queued: mac is not live \(no beat in 90 s, paused or draining\)/);
+  assert.match(m[0].summary, new RegExp(`cb job cancel ${gone.id}`));
+  assert.equal((await told(fresh.id)).length, 0, 'a job queued under 90 s ago is not told yet');
+  // once only, also on later ticks
+  assert.equal((await sql`select cb.job_pins_due() as n`)[0].n, 0);
+  assert.equal((await told(gone.id)).length, 1);
+  // a live runner that no longer offers the recipe: said so
+  await sql`update cb.runners set last_seen = now() where name = 'mac'`;
+  const later = await add('mac'), done = await add('mac');
+  await sql`delete from cb.runner_recipes where runner = 'mac' and recipe = 'test'`;
+  await sql`update cb.jobs set created_at = now() - interval '2 minutes' where id = ${later.id}`;
+  assert.equal((await sql`select cb.job_pins_due() as n`)[0].n, 1);
+  assert.match((await told(later.id))[0].summary, /mac does not offer test for demo/);
+  // a job that is no longer queued, or not pinned, is never told
+  await sql`update cb.jobs set state = 'cancelled', created_at = now() - interval '2 minutes' where id = ${done.id}`;
+  assert.equal((await sql`select cb.job_pins_due() as n`)[0].n, 0);
+});
