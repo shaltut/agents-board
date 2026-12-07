@@ -25,7 +25,7 @@ test('#6638 with #6877: a read-only role is refused gh pr create with a heredoc 
   for (const role of READ_ONLY_ROLES) {
     const r = ask(doc('gh pr create --base main --head fix/x --title "t" --body-file -'), role);
     assert.equal(r.allow, false, role);
-    assert.match(r.reason ?? '', /a (?:reviewer|qa|investigator) session reads GitHub/, role);
+    assert.match(r.reason ?? '', /an? (?:reviewer|qa|investigator) session reads GitHub/, role);
   }
 });
 

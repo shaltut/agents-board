@@ -2412,7 +2412,7 @@ function ghChanges(w, i, j, role) {
   const sub = w[j];
   if (sub === undefined || GH_READ_COMMANDS.test(sub)) return null;
   const args = stopArgs(w.slice(j + 1));
-  const refused = (what) => `${what}: a ${role} session reads GitHub and posts its verdict with gh pr comment or gh pr review; it changes nothing else there (ask the lead for a change)`;
+  const refused = (what) => `${what}: ${/^[aeiou]/.test(role) ? 'an' : 'a'} ${role} session reads GitHub and posts its verdict with gh pr comment or gh pr review; it changes nothing else there (ask the lead for a change)`;
   // browse changes nothing, but opens a browser on the machine: judged where gh is a command
   if (sub === 'browse') return !isCommandWord(w, i) || args.some((x) => x === '--no-browser' || x === '-n') ? null : refused('gh browse opens a browser (gh browse --no-browser prints the address)');
   const at = pastOpts(args, 0, GH_OPT_ARG), verb = args[at];
