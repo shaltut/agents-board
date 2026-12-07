@@ -1800,7 +1800,7 @@ export function protectedPush(cmd, list) {
   const walk = (t, depth) => {
     const found = pushIn(t, hit, list);
     if (found) return found;
-    const bodies = /\$\(|\x60/.test(t) ? substitutionBodies(stripMessages(t)) : [];
+    const bodies = /\$\(|\x60/.test(t) ? substitutionBodies(stripMessages(runsBody(t))) : [];
     if (depth >= SUBSTITUTION_DEPTH) return bodies.length ? '$' : null; // left unread: the branch is unknown, refused
     for (const body of bodies) {
       budget.left -= body.length;
