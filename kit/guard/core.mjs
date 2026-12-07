@@ -8826,24 +8826,31 @@ for (const name of GLUE_NAME_WORDS) {
 }
 const GLUE_UNMODELLED_PAREN = /[\\#]|<<|\$\{|(?<![\w-])case(?![\w-])/;
 const GLUE_NAME_BUILT = 'a command or variable name built with a substitution the guard cannot read exactly: write the name out';
-const PARAM_DEFAULT = /\$\{(?:[A-Za-z_]\w*|\d+):?[-=]/g;
-const DEFAULT_MARK = '\x07';
-const DEFAULT_NAMES = new Set(['parameter-built']);
-function defaultBuildsCommand(text, read, closeBrace) {
+const PARAMETER = /\$(?:\{|[A-Za-z_]\w*|[0-9@*?#!$-])/g;
+const PARAM_MARK = '\x07';
+const PARAM_NAMES = new Set(['parameter-built']);
+const WORD_NEIGHBOR = /[^\s"';&|()<>/]/;
+function parameterBuildsCommand(text, read, closeBrace) {
   let marked = '', from = 0;
-  for (const m of read.matchAll(PARAM_DEFAULT)) {
-    const end = closeBrace.get(m.index);
-    if (end === undefined || m.index < from) continue;
-    marked += text.slice(from, m.index) + DEFAULT_MARK;
+  for (const m of read.matchAll(PARAMETER)) {
+    if (m.index < from) continue;
+    const end = m[0] === '${' ? closeBrace.get(m.index) : m.index + m[0].length;
+    if (end === undefined) continue;
+    let left = m.index - 1, right = end;
+    while (text[left] === '"' || text[left] === "'") left--;
+    while (text[right] === '"' || text[right] === "'") right++;
+    // A standalone argument or directory component leaves the basename unchanged.
+    if (!WORD_NEIGHBOR.test(text[left] ?? '') && !WORD_NEIGHBOR.test(text[right] ?? '')) continue;
+    marked += text.slice(from, m.index) + PARAM_MARK;
     from = end;
   }
   if (!from) return false;
   // Keep the expansion in its shell word while the shared scanner locates the program.
-  return scanCommands(marked + text.slice(from), DEFAULT_NAMES, () => true, runnerArg, (w, _names, i) => {
+  return scanCommands(marked + text.slice(from), PARAM_NAMES, () => true, runnerArg, (w, _names, i) => {
     const word = w[i];
-    if (!word.includes(DEFAULT_MARK) || ASSIGNMENT.test(word)) return false;
+    if (!word.includes(PARAM_MARK) || ASSIGNMENT.test(word)) return false;
     const name = word.slice(word.lastIndexOf('/') + 1);
-    return name.includes(DEFAULT_MARK) && /[\w.-]/.test(name) && isProgram(w, i);
+    return name.includes(PARAM_MARK) && name !== PARAM_MARK && isProgram(w, i);
   });
 }
 // the word before the opener at `at`: word characters, with quotes and backslashes taken out, across what was removed just before
@@ -8867,7 +8874,7 @@ function dropGlued(text, ps = false) {
   // at its own length so the offsets still match text: a JS template's ${T} there is no name the shell builds.
   // A cat or tee with no file is not data (ruling B): that body stays read
   const read = maskLiteral(ps ? text : dataBodyBlanked(text), ps), { closeParen, closeBrace } = substitutionEnds(read);
-  if (!ps && closeBrace.size && defaultBuildsCommand(text, read, closeBrace)) throw new Refusal(GLUE_NAME_BUILT);
+  if (!ps && parameterBuildsCommand(text, read, closeBrace)) throw new Refusal(GLUE_NAME_BUILT);
   let out = '', last = 0, removedTo = -1;
   const ranges = new Map();
   for (let i = 0; i < read.length;) {
