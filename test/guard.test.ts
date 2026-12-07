@@ -78,8 +78,11 @@ test('#7009: helpers with runtime input require a fixed program', () => {
     command: 'function Get-Note { param($note) pwsh -Command $note }' }).allow, false);
 });
 test('#7019: a completed helper does not extend its body to later commands', () => {
-  const allowed = (command: string) => evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command }).allow;
-  assert.equal(allowed('note() { printf "%s" "$1"; }; note hello; bash -c "ls $HOME"'), true);
+  const allowed = (command: string, freshShell = true) => evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command, freshShell }).allow;
+  for (const fresh of [true, false]) {
+    assert.equal(allowed('bash -c "ls $HOME"', fresh), fresh);
+    assert.equal(allowed('note() { printf "%s" "$1"; }; note hello; bash -c "ls $HOME"', fresh), fresh);
+  }
   assert.equal(allowed('note() { printf "%s" "$1"; bash -c "ls $HOME"; }; note hello'), false);
   assert.equal(allowed('note() { printf "%s" "$1"; }; other() { bash -c "ls $HOME"; }'), false);
   for (const [body, consumer] of [
