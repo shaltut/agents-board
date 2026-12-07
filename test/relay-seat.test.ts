@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { herdrNameForPane, nameForUnnamed, namelessDead, unnamedAgentInPane, watchdogStep, START_GRACE_MS } from '../cli/relay-seat.ts';
 import { seatKey } from '../cli/bridge.ts';
 import { herdrName } from '../cli/squad-up.ts';
+import { locateSeat } from '../cli/pane-follow.ts';
 import { freshDb, TEST_URL } from './helpers.ts';
 import { main } from '../cli/agents/seat-prestart.ts';
 
@@ -22,6 +23,18 @@ test('herdrNameForPane: the herdr agent of this kind in this pane; another kind 
   assert.equal(herdrNameForPane(list, 'w9:p9', 'codex'), null);
   assert.equal(herdrNameForPane(null, 'w2:p3', 'codex'), null);
   assert.equal(herdrNameForPane({ agents: [{ name: 7, pane_id: 'w2:p3', agent: 'codex' }] }, 'w2:p3', 'codex'), null);
+});
+
+test('#7016: a Cursor relay finds and follows the Grok agent in herdr', () => {
+  const list = { agents: [
+    { agent: 'codex', pane_id: 'p1', name: 'other' },
+    { agent: 'grok', pane_id: 'p1', name: 'seat' },
+    { agent: 'grok', pane_id: 'p2', name: '' },
+  ] };
+  assert.equal(herdrNameForPane(list, 'p1', 'cursor'), 'seat');
+  assert.equal(unnamedAgentInPane(list, 'p2', 'cursor'), true);
+  assert.equal(locateSeat(list, { kind: 'cursor', name: 'seat' }), 'p1');
+  assert.equal(locateSeat(list, { kind: 'cursor', name: 'other' }), null);
 });
 
 test('namelessDead (review 98 I1): a codex or agy relay with no herdr name reads not alive; Claude and OpenCode never', () => {
