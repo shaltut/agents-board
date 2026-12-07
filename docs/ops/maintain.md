@@ -806,6 +806,26 @@ a new volume and a restore, never just a new image tag.
 | Log: "another board server polls Telegram and GitHub" | a second server (the PC's?) holds the poller lock | stop it; this one takes over within a minute |
 | GitHub watch silent | gh signed out, or its token expired or was revoked | `dc exec board gh auth status`; `dc exec board cb github` shows the last error; log in again |
 | The board or db restarted on its own at night | Watchtower, if the opt-out label was lost | `docker inspect -f '{{.Config.Labels}}' claude-board-board-1` shows `watchtower.enable:false` |
+| Every `gh pr view` (and other pull-request calls) in a seat prints an 8-line `hint: ... gh event listen ...` | gh itself (seen from 2.106): it prints the hint on stderr when it sees an AI agent in the environment (`CLAUDECODE`, `AI_AGENT`, `CODEX_CI`, `OPENCODE`, `GEMINI_CLI`). No gh config key or `GH_*` variable turns it off | scripts that match gh's text read stdout only; to silence it on a machine, use [the gh wrapper](#gh-agent-hint-wrapper-6653) |
+
+### gh agent-hint wrapper (#6653)
+
+A machine-wide switch, applied on one worker so far. Changing a machine's gh is the owner's or a lead's call. Put a wrapper ahead of the real gh in `PATH` that runs it with the agent variables unset. Every agent and non-interactive shell gets it, and the guard still reads the command as `gh`:
+
+```sh
+mkdir -p ~/.local/lib/gh-real && mv ~/.local/bin/gh ~/.local/lib/gh-real/gh
+cat > ~/.local/bin/gh <<'EOF'
+#!/bin/sh
+# #6653: gh 2.106+ prints an agent hint on stderr when it sees these; the board's seats do not need it
+unset CLAUDECODE AI_AGENT CODEX_CI OPENCODE GEMINI_CLI
+exec "$HOME/.local/lib/gh-real/gh" "$@"
+EOF
+chmod +x ~/.local/bin/gh
+```
+
+- **Check:** `gh --version` shows the real version. A pull-request call made with `CLAUDECODE=1` set prints no hint.
+- **Undo:** `mv ~/.local/lib/gh-real/gh ~/.local/bin/gh`.
+- **Upgrades:** a gh upgrade that installs into `~/.local/bin` overwrites the wrapper, so apply it again. If gh lives elsewhere (`/usr/bin/gh`), put the wrapper in a folder that comes before it in `PATH` and point `exec` at the real path.
 
 ## PC job runner
 
