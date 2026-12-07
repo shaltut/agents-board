@@ -8969,19 +8969,21 @@ function revealedByLine(text, shell) {
 const PS_CREATE = /\[(?:(?:System\.)?Management\.Automation\.)?ScriptBlock\]::Create(?![\w-])|\.NewScriptBlock(?![\w-])/gi;
 // #6935: and bash's eval. Not a path segment (src/eval/x)
 const PS_CARRIER = /(?<![\w.$/\\-])(?:iex|invoke-expression|eval)(?![\w./\\-])/gi;
-const PS_QUOTED_CALL = /[&.](?<=(?:^|[;\r\n({|&=])[ \t]*[&.])[ \t]*(['"])(?:iex|invoke-expression)\1(?![\w-])/gi;
+// the call operators: & anywhere outside quotes but in && and a redirect (>&, &>, <&: R2 round 6: return & $args[0], ($x in & ..)); a . only
+// where a command starts (also after ) return throw exit in), as jq -s . $HOME/x has a . that is an argument
+const PS_CALL_OP = String.raw`(?:(?<![&<>])&(?![&>])|\.(?<=(?:^|[;\r\n({|&=)]|(?<![\w-])(?:return|throw|exit|in))[ \t]*\.))`;
+const PS_QUOTED_CALL = new RegExp(String.raw`${PS_CALL_OP}[ \t]*(['"])(?:iex|invoke-expression)\1(?![\w-])`, 'gi');
 const PS_MODULE = /(?<![\w.-])microsoft\.powershell\.utility\\(?=iex|invoke-expression)/gi;
 // a call by a variable (& $c args): the lead's rule, shared with #6946's bare $s in bash
-// (& and . call only where a command starts: jq -s . $HOME/x has a . that is an argument)
-const PS_CALL_VAR = /[&.](?<=(?:^|[;\r\n({|&=])[ \t]*[&.])[ \t]*(?=\$(?:\{|[\w:]))/g;
-const PS_CALL_STR = /[&.](?<=(?:^|[;\r\n({|&=])[ \t]*[&.])[ \t]*(?=")/g;
+const PS_CALL_VAR = new RegExp(String.raw`${PS_CALL_OP}[ \t]*(?=\$(?:\{|[\w:]))`, 'g');
+const PS_CALL_STR = new RegExp(String.raw`${PS_CALL_OP}[ \t]*(?=")`, 'g');
 // a variable set through the engine's API, by a name the guard may not see
 const PS_SETS_BY_API = /psvariable|sessionstate|getvariable|setvariable/i;
 // automatic variables the engine fills from what the line passes (pipeline items, arguments, matches, events): as a called program, unread
 const PS_FILLED_AUTO = new Set(['_', 'psitem', 'args', 'input', 'matches', 'this', 'psboundparameters', 'foreach', 'switch', 'myinvocation',
   'event', 'eventargs', 'eventsubscriber', 'sender', 'psdebugcontext', 'pscmdlet']);
 // a call operator whose program is an expression or a lookup (& ('ie'+'x') $s, &(gcm i?x) $s): a carrier the guard cannot name
-const PS_CALL_EXPR = /[&.](?<=(?:^|[;\r\n({|&=])[ \t]*[&.])[ \t]*\$?\(/g;
+const PS_CALL_EXPR = new RegExp(String.raw`${PS_CALL_OP}[ \t]*\$?\(`, 'g');
 // a statement that is one plain assignment (export, local or readonly may stand before a bash one), and what may stand before a carrier
 const PLAIN_ASSIGN = /^[ \t]*(?:(?:export|local|readonly)[ \t]+)?(?:\$(?:\{[^{}\r\n]{1,200}\}|[\w:]{1,200})[ \t]*|[A-Za-z_]\w{0,199})=/;
 const CARRIER_HEAD = /^[ \t]*(?:\$[\w:]{1,200}[ \t]*=[ \t]*)?(?:(?:builtin|command)[ \t]+)?[&.]?[ \t]*\(?[ \t]*$/i;
