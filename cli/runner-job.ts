@@ -772,8 +772,7 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       if (r.code !== 0) {
         // counts that show nothing failing would hide why the step failed (#4417: 542 passed, 0 failed, exit 1): name the
         // step (its place and program's base name only: the command line stays on the PC) and its own last lines, ahead
-        // of the counts, so the board's 1000-char cut takes the counts first. No failing name anywhere either: counts
-        // are last-wins, so an earlier block that failed shows only in its names
+        // of the counts, so the board's 1000-char cut takes the counts first. Also check for named failures without counts.
         const s = summarize(view ?? tail(from));
         // #6697: vitest without passWithNoTests exits 1 when no file matched: say that, not "no test failed". #6730: only when THIS
         // step found no file and the job ran no test at all; an earlier step's "no test files found" never hides this step's failure

@@ -17,14 +17,16 @@ function shape(counts: { passed: number; failed: number; skipped: number; cancel
     const more = unique.length > MAX_NAMES ? `; and ${unique.length - MAX_NAMES} more` : '';
     text += ` Failing: ${shown}${more}`;
   }
-  // failed: what did not pass (failed or cancelled) in the last count block; named: the failing names in the whole
-  // output (counts are last-wins, names add up: an earlier block's failure shows only here). Both 0 = no test failed (#4417)
+  // Both the counts and the failing names cover the whole output (#4417).
   return { text: cut(text), ran: counts.passed + counts.failed, failed: counts.failed + (counts.cancelled ?? 0), named: unique.length, skipped: counts.skipped, none: false };
 }
 
 // each line is cut to 2000 chars so the per-line regexes below cannot backtrack on a megabyte line
 const split = (output: string) => output.replace(ANSI, '').replaceAll('\0', '').split(/\r?\n/).map((l) => l.slice(0, 2000));
 const COUNT = /^\s*(?:\S{1,4}\s+)?(pass|fail|cancelled|skipped|todo)\s+(\d+)\s*$/;
+// pnpm streams "<directory> <script>: "; Turbo streams "<package>:<task>: ".
+const WORKSPACE_PREFIX = /^(?:[\w@./\\-]+ |(?:@[\w.-]+\/)?[\w.-]+:)[\w.:-]+: /;
+const reporterLine = (line: string) => line.replace(WORKSPACE_PREFIX, '');
 // code-frame lines (a linted file's source: oxlint, prettier's `[error] 2 | code`, Babel's `> 12 | code`) stay off the
 // board; so do pnpm's trailer lines, which would push the one real error out of the tail
 const FRAME = /^\s*(?:\[\w+\]\s*)?>?\s*(?:\d+\s*[│|]|[│|·╭╰─])/;
@@ -33,8 +35,8 @@ const DROP = /ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL|^\s*Exit status \d+|^\s*WARN\s|^
 // the last 5 lines that are not code frames or trailer lines; with nothing left but trailer lines, the last line that
 // is not a code frame; '' when there is none
 function lastLines(lines: string[]): string {
-  const kept = lines.filter((l) => l.trim() && !FRAME.test(l));
-  const tail = kept.filter((l) => !DROP.test(l)).slice(-5);
+  const kept = lines.filter((l) => l.trim() && !FRAME.test(reporterLine(l)));
+  const tail = kept.filter((l) => !DROP.test(reporterLine(l))).slice(-5);
   return (tail.length ? tail : kept.slice(-1)).join('\n');
 }
 
@@ -46,7 +48,10 @@ const CLOSING = /^\s*(?:\S{1,4}\s+)?(?:tests|suites|duration_ms)\s+[\d.]+\s*$|^\
  *  count lines (the counts follow in the summary anyway); '' for none. */
 export function afterCounts(output: string): string {
   const lines = split(output);
-  const isCount = (l: string) => COUNT.test(l) || CLOSING.test(l);
+  const isCount = (line: string) => {
+    const text = reporterLine(line);
+    return COUNT.test(text) || CLOSING.test(text);
+  };
   const end = lines.findLastIndex(isCount);
   return lastLines(lines.slice(end + 1)) || lastLines(lines.filter((l) => !isCount(l)));
 }
@@ -68,19 +73,13 @@ const JEST_WARNING = /^(?:Validation|Deprecation) Warning:/;
 /** The board summary for a log: counts and failing names for node:test / TAP / vitest / jest, else the last 5 lines that are not
  *  code frames or pnpm trailer lines. none: the tool said it found no test file (ran is then 0).
  *  #6730: every count block adds up (each vitest or jest run's line, each node:test block, across tools), so output where one run
- *  passed and another skipped everything never reads as nothing ran. A block is node:test's run of count lines: a key seen again
- *  starts the next one (the EBUSY retry leaves only its totals block, cli/test-retry.ts). */
+ *  passed and another skipped everything never reads as nothing ran. The EBUSY retry leaves only its totals block. */
 export function summarize(output: string): Summary {
-  const lines = split(output);
+  const raw = split(output);
+  const lines = raw.map(reporterLine);
   const total = zero(), names: string[] = [];
-  let found = false, block: Record<string, number> = {};
-  const endBlock = () => {
-    if (block.pass !== undefined || block.fail !== undefined || block.skipped !== undefined) {
-      add(total, { passed: block.pass, failed: block.fail, skipped: block.skipped, cancelled: block.cancelled, todo: block.todo });
-      found = true;
-    }
-    block = {};
-  };
+  let found = false;
+  const node: Record<string, number> = {};
   const vitestRan = lines.some((l) => /^\s*Tests\s+(?:\d+ (?:failed|passed|skipped|todo)\b|no tests\s*$)/.test(l));
   const jestRan = lines.some((l) => /^\s*Tests:\s+.*\d+ total\s*$/.test(l));
   for (const l of lines) {
@@ -89,18 +88,18 @@ export function summarize(output: string): Summary {
     const jt = /^\s*Tests:\s+(.*\d+ total)\s*$/.exec(l)?.[1];
     if (jt !== undefined) { add(total, byWords(jt)); found = true; }
     const m = COUNT.exec(l);
-    if (m) {
-      if (block[m[1]!] !== undefined) endBlock();
-      block[m[1]!] = Number(m[2]);
-    }
+    if (m) node[m[1]!] = (node[m[1]!] ?? 0) + Number(m[2]);
     const name = /^\s*✖ (.+?) \(\d+(?:\.\d+)?ms\)\s*$/.exec(l)?.[1] ?? /^\s*not ok \d+ - (.+?)(?:\s+#.*)?\s*$/.exec(l)?.[1]
       ?? (vitestRan ? /^\s*FAIL\s+(.+?)\s*$/.exec(l)?.[1] : undefined)
       ?? (jestRan ? /^\s*●\s+(.+?)\s*$/.exec(l)?.[1] : undefined);
     if (name && !JEST_WARNING.test(name)) names.push(name);
   }
-  endBlock();
+  if (node.pass !== undefined || node.fail !== undefined || node.skipped !== undefined) {
+    add(total, { passed: node.pass, failed: node.fail, skipped: node.skipped, cancelled: node.cancelled, todo: node.todo });
+    found = true;
+  }
   if (found) return shape({ ...total, cancelled: total.cancelled || undefined, todo: total.todo || undefined }, names);
-  const text = cut(lastLines(lines) || '(no output)'); // never an empty summary
+  const text = cut(lastLines(raw) || '(no output)'); // keep the package on diagnostic lines
   if (lines.some((l) => NO_FILES.test(l))) return { text, ran: 0, failed: 0, named: 0, skipped: 0, none: true };
   return { text, ran: null, failed: null, named: null, skipped: 0, none: false };
 }
