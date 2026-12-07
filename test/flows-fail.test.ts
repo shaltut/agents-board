@@ -42,6 +42,26 @@ test('a failed verdict can return an open card to a change step keyed done', asy
     { stage: 'done', status: 'next', assignee: 'B1@mac' });
 });
 
+test('failing back to approval opens a fresh question that advances the card', async () => {
+  const sql = await setup([step('spec', 'page', 'build'), step('ok', 'approve', null, { on_fail: 'spec' }),
+    step('make', 'change', 'build'), step('look', 'verdict', 'review', { on_fail: 'ok' })]);
+  const id = await card(sql, 'spec', 'B1@mac');
+  await sql`select cb.page_set('plan', task => ${String(id)}, actor => 'B1@mac')`;
+  await sql`select cb.stage_pass(${String(id)}, 'ready', '{}', 'B1@mac')`;
+  const approve = async () => {
+    const open = await sql`select id from cb.questions where approval_for = ${id} and status = 'open'`;
+    assert.equal(open.length, 1);
+    await sql`select cb.answer(${String(open[0].id)}, 'Approve', 'ahmed')`;
+    assert.equal((await row(sql, id)).stage, 'make');
+    return open[0].id;
+  };
+  const first = await approve();
+  await sql`select cb.stage_pass(${String(id)}, 'ready', '{"pr":"https://github.com/o/r/pull/1"}', 'B1@mac')`;
+  await sql`update cb.tasks set assignee = 'R1@mac' where id = ${id}`;
+  assert.equal(await fail(sql, id, 'R1@mac'), 'ok');
+  assert.notEqual(await approve(), first);
+});
+
 test('5b-2: a verdict or check step sends the card to its on_fail step, back to whoever did that step', async () => {
   const sql = await setup();
   const a = await card(sql, 'look', 'R1@mac');
