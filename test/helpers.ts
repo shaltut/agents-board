@@ -19,6 +19,14 @@ process.env.CB_DATABASE_URL = TEST_URL;
 delete process.env.HOST;
 delete process.env.CB_TRUST_LOCAL;
 delete process.env.CB_BEHIND_CLOUDFLARE;
+// #6777: the cb and relay children never take the Claude session that runs the suite for their own. With its process id, a
+// test pane herdr does not list is searched for the pane that runs that process (pane-follow.ts ownPane): the tests bound the
+// developer's real pane. A test about it gives its own (pane-own.test.ts).
+delete process.env.CLAUDE_PID;
+// #6817: nor the seat's guard role. cb iam refuses a --role other than CB_ROLE and binds CB_ROLE when none is given, so a test
+// that spreads process.env into its cb or relay child would run it as the developer's seat (a builder's run bound reviewers as builder).
+delete process.env.CB_ROLE;
+delete process.env.CLAUDE_CODE_SESSION_ID;
 
 /** #4946: how every test builds its own database client. This checkout's test cluster takes a password: it is asked for
  *  as the client connects, and only the cluster itself gets it. It is never put in TEST_URL or in PGPASSWORD, where any

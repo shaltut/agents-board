@@ -23,7 +23,7 @@ import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
 import { getAdapter } from './agents/index.ts';
 import { HERDR_NAMED, herdrNameForPane, nameForUnnamed, namelessDead, readRunningModel, unnamedAgentInPane, watchdogStep, type Watch } from './relay-seat.ts';
-import { locateSeat, paneNow, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
+import { launcherPane, locateSeat, paneNow, readWhere, recordMove, writeWhere, PANE_GONE_WHY } from './pane-follow.ts';
 import { herdrName, realRun } from './squad-up.ts';
 import { asAgentSource, clearRefusal, refusalWords, tellRefusal, type AgentSource } from './relay-refusal.ts';
 import { watchCrashes } from './relay-crash.ts';
@@ -50,8 +50,17 @@ const flag = (name: string) => { const i = process.argv.indexOf(name); return i 
 const SOCKET = process.env.CLAUDE_CODE_MESSAGING_SOCKET || '';
 const TOKEN = process.env.CLAUDE_CODE_MESSAGING_TOKEN || '';
 // --pane/--agent from a launcher or a restart; a Stage A relay restarting into this code passes --child alone
-const PANE = flag('--pane') || process.env.HERDR_PANE_ID || '';
-if (!PANE) process.exit(0); // not a herdr pane: no seat to push to
+const ENV_PANE = flag('--pane') || process.env.HERDR_PANE_ID || '';
+if (!ENV_PANE) process.exit(0); // not a herdr pane: no seat to push to
+// #6651: the installed SessionStart hook runs this file with no --pane, and HERDR_PANE_ID may be another agent's pane (a shell
+// that inherited it): the pane this agent's process runs in (launcherPane), or nothing served when the env pane is plainly
+// another's. A launcher (cb relay, a prestart) and every relaunch pass --pane: already decided.
+const PANE = flag('--pane') || process.argv.includes('--child') ? ENV_PANE : (() => {
+  const kind = flag('--agent') || process.env.CB_AGENT || 'claude';
+  let self = null;
+  try { self = getAdapter(kind).selfInPane?.(process.env) ?? null; } catch {} // an unknown agent: refused below, by name
+  return launcherPane({ pane: ENV_PANE, kind, self, run: realRun }) ?? process.exit(0);
+})();
 
 const M = machine();
 const key = seatKey(M, PANE);
@@ -104,7 +113,14 @@ if (refused) { // the detached child: at most about 9.5 s, waited on by nobody
   const telling = async () => {
     if (serving) return servedWords; // one started alone as a child (no launcher checked), or a relay that came up meanwhile
     own = openRelayBoard(chooseTransport('machine'), { app: 'cb-relay/refused', code: 'relay-refused' });
-    return tellRefusal(own.board, { machine: M, pane: PANE }, refused, MEMO);
+    // #6798: the seat stops reading as live at once, and cb sessions says why (the same plain words, never the input's text).
+    // Every refusal, not once a day as the tell below: it is the seat's state, not news. The lock is read again just before:
+    // a relay started by hand while the board connected serves the seat, and is not marked down
+    const late = seatLockHolder(LOCK);
+    const marked = late ? `; the seat was not marked down: a relay serves it now (pid ${late})`
+      : await call('relay_exit', { machine: M, pane: PANE, why: `refused: ${refused}` }, own.board)
+        .then(() => '', (e: any) => `; the seat was not marked down (${e?.code ?? 'error'})`);
+    return (await tellRefusal(own.board, { machine: M, pane: PANE }, refused, MEMO)) + marked;
   };
   const told = await Promise.race([telling().catch((e: any) => `nobody told: ${e?.code ?? 'error'}`),
     new Promise<string>((r) => setTimeout(r, 8000, 'nobody told: the board did not answer in 8 s').unref())]);
@@ -231,6 +247,7 @@ const keepFresh = setInterval(touch, 2000); // from the start: setting up can ou
 // rollout is one query: select application_name, count(*) from pg_stat_activity group by 1
 const CODE = [SELF, join(HERE, 'bridge.ts'), join(HERE, '..', 'server', 'db.ts'),
   join(HERE, 'agents', 'index.ts'), join(HERE, 'agents', 'claude.ts'), join(HERE, 'agents', 'opencode.ts'), join(HERE, 'agents', 'opencode2.ts'), join(HERE, 'agents', 'pi.ts'), join(HERE, 'relay-seat.ts'),
+  join(HERE, 'agents', 'codex.ts'), join(HERE, 'agents', 'agy.ts'), join(HERE, 'agents', 'herdr-prompt.ts'), // #6667: a delivery fix reaches running relays
   join(HERE, 'notice-hold.ts'), join(HERE, 'held-copy.ts'), // review 98 L4; #3221: HOLD_MS lives there; #4630
   join(HERE, 'board.ts'), join(HERE, '..', 'server', 'ops.ts'), join(HERE, '..', 'server', 'rpc.ts'), // #3222: every board call
   join(HERE, 'relay-board.ts'), join(HERE, 'transport.ts'), join(HERE, 'connect-retry.ts'), join(HERE, 'notice-wake.ts'),
@@ -351,11 +368,30 @@ async function effect<T>(run: () => Promise<T>): Promise<T> {
   try { return await p; } finally { effects.delete(p); }
 }
 const mark = (fn: string, args: Record<string, unknown>, db = board) => effect(() => call(fn, args, db));
+// #6667: a push that can never be delivered as it is (herdr could not even start: E2BIG). Its text's hash, so the same
+// lines are not tried again on every read (they were, 858 times in 6 h on one seat, with nothing to show for it); lines
+// that change are tried once more. faultOnBoard: cb.relay_fault may hold a fault (one this relay set, or an earlier relay
+// in this pane) that the next whole check clears.
+let undeliverable: string | undefined, faultOnBoard = true;
+const UNDELIVERABLE = new Error('the same lines that could not be delivered');
+async function cannotDeliver(text: string, e: Error) {
+  undeliverable = createHash('sha1').update(text).digest('hex');
+  faultOnBoard = true;
+  const why = e.message.slice(0, 120); // a system code and a size, never the text (cli/agents/herdr-prompt.ts)
+  log(`delivery can never succeed: ${why}; these lines are not tried again until they change; cb sessions shows the seat stuck`);
+  writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'DELIVERY_UNDELIVERABLE',
+    msg: 'agent delivery can never succeed as it is; not tried again until the lines change',
+    machine: M, pane: PANE, actor: seat.actor ?? null, agent: adapter.kind, release: codeNow()?.slice(0, 10), exit: 0 });
+  await call('relay_fault', { machine: M, pane: PANE, why }, board).catch((x: any) => log(`the board was not told: ${x?.code ?? x?.message}`));
+}
 const deliver = (...args: Parameters<typeof adapter.deliver>) => effect(async () => {
   if (stopping && !checkPushing) throw STOPPED;
+  if (undeliverable && createHash('sha1').update(args[1]).digest('hex') === undeliverable) throw UNDELIVERABLE;
   checkPushing = true;
   const started = Date.now();
-  const result = await adapter.deliver(...args);
+  let result: Awaited<ReturnType<typeof adapter.deliver>>;
+  try { result = await adapter.deliver(...args); }
+  catch (e: any) { if (e?.permanent === true) await cannotDeliver(args[1], e); throw e; }
   if (!result?.unconfirmed) return;
   // #5158: submission may already be in the input box. Acknowledge it once, keep serving later lines, and expose the
   // missing activity confirmation without logging the body or herdr's output (either may contain private text).
@@ -797,6 +833,11 @@ async function check(repairReceipt = false) {
       requireSeat();
       after = Number(i.last_event);
       if (!receipt) clearPasted();
+      // #6667: a whole check: whatever waited went through, so the seat is not stuck (a board without relay_fault: no fault)
+      if (faultOnBoard) {
+        faultOnBoard = false; undeliverable = undefined;
+        await call('relay_fault', { machine: M, pane: PANE, why: null }, board).catch(() => {});
+      }
       await sendCode();
     } while (again && !restarting && !stopping);
     // said once: without this line a log whose last words are a failure reads as a relay that died there (#4942)
@@ -807,6 +848,8 @@ async function check(repairReceipt = false) {
     }
   } catch (e: any) {
     if (e === STOPPED || leaving || lockPid() !== process.pid) { log('check stopped: relay leaving or seat lock taken'); return; }
+    // #6667: said once when it failed (cannotDeliver), and no early retry: the same lines would fail the same way
+    if (e === UNDELIVERABLE || e?.permanent === true) return;
     // #4942: and sooner than the 30 s poll, after 2, 4, 8 and 16 s. Never once a push began: each retry would send it again.
     // #6669: a 429 that said when is read again then, with a random spread, and logged as the board being busy
     if (!failed++) failedSince = Date.now();
@@ -868,6 +911,17 @@ function keepCopies() {
   catch { if (n) log(`leaving: dropped ${n} held notices (the held file could not be written)`); }
 }
 
+/** #6798: a relay that stops serving its seat (its agent gone, a signal) marks it not live at once, with no words, instead of
+ *  letting it read as live for 90 s more. Only while this relay holds the seat; a new relay's first check-in undoes it. At
+ *  most 3 s: an exit never waits on the board. */
+let exitSaid = false; // paneGone said why on the board: markLeft keeps those words
+async function markLeft() {
+  if (exitSaid || lockPid() !== process.pid) return;
+  let limit: NodeJS.Timeout | undefined;
+  await Promise.race([call('relay_exit', { machine: M, pane: PANE, why: '' }, board), new Promise((r) => { limit = setTimeout(r, 3000); })])
+    .catch((e: any) => log(`not marked down on the board: ${e?.code ?? e?.message}`))
+    .finally(() => clearTimeout(limit));
+}
 /** The agent is gone: clear what it handed over, free the seat, and hand it to a new agent in the same pane if one
  *  wrote its endpoint meanwhile (its hook's relay child may have left on this relay's lock).
  *  seatTaken: the lock names another relay (this one's looked stale, or --restart cleared it). The agent may be alive
@@ -881,6 +935,7 @@ function leave(seatTaken = false): Promise<void> {
     try {
       await stopWork();
       if (seatTaken || lockPid() !== process.pid) { await unbridge(); return; }
+      await markLeft();
       keepCopies();
       if (claude && oldSocket) clearClaudeEndpoint(M, PANE, oldSocket);
       release();
@@ -949,7 +1004,7 @@ async function paneGone(): Promise<boolean> {
   try { if (paneNow(realRun(null, ['pane', 'get', PANE], 10_000)).state !== 'gone') return false; } catch { return false; }
   const why = PANE_GONE_WHY(adapter.kind, PANE);
   log(why);
-  await call('relay_exit', { machine: M, pane: PANE, why }, board).catch((e: any) => log(`exit line not sent: ${e?.code ?? e?.message}`));
+  await call('relay_exit', { machine: M, pane: PANE, why }, board).then(() => { exitSaid = true; }, (e: any) => log(`exit line not sent: ${e?.code ?? e?.message}`));
   return true;
 }
 
@@ -1032,6 +1087,7 @@ for (const s of ['SIGTERM', 'SIGINT'] as const) process.on(s, () => {
     process.exit(1);
   }, drainMs);
   const finishSignal = async (code: number) => {
+    await markLeft();
     keepCopies(); release(); await unbridge();
     clearTimeout(limit); // the same overall bound covers bridge cleanup too
     process.exit(code);
