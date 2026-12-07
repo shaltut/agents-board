@@ -1025,9 +1025,11 @@ async function paneGone(): Promise<boolean> {
 let ticking = false; // unbridge() is async: one exit, not one per tick (leaving, above)
 let stayed: string | undefined; // why waiting code is not started, said once
 let watch: Watch = { dead: 0, seenAlive: false, startedAt: claude ? -Infinity : Date.now() };
+let rejectedCode = ''; // the watched files' version whose load check failed (a restart request against it is declined)
 const loadReady = relayLoadGate(SELF, {
   settled: () => queueMicrotask(watchdog),
-  rejected: () => {
+  rejected: (version) => {
+    rejectedCode = version;
     log('relay code changed; load check failed; not restarting, keeping old relay');
     writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'RELAY_CODE_REJECTED',
       msg: 'changed relay code failed its load check; old relay keeps delivering',
@@ -1062,14 +1064,21 @@ async function watchdog() {
     if (!alive && await paneGone()) { void leave(); return; }
     if (stopping) return;
     if (alive && !restarting && !busy && !receipt && await followPane()) return;
-    const v = version(), newCode = v.join() !== born && Date.now() - Math.max(...v) > 3000;
+    const v = version(), differs = v.join() !== born, settled = Date.now() - Math.max(...v) > 3000, newCode = differs && settled;
     // new code, or .env or the key file now naming another way to the board (page 3222 3.8)
     const requested = restartRequested(RESTART, process.pid, STARTED_AT);
     const next = restartFor(via, newCode || requested);
     if (!next || 'stay' in next) { restarting = false; restartDeferred = false; }
     if (next && 'stay' in next && stayed !== next.stay) log(`relay code changed; not restarting: ${stayed = next.stay}`);
     if (next && 'restart' in next) {
-      if (newCode && !loadReady(v.join())) { restarting = false; restartDeferred = false; return; }
+      // #5266 review: whatever asks for it (new code, a restart request, another transport), a restart launches the file on disk:
+      // while that is not this relay's own code, it waits until the edit has settled and that exact version loads
+      if (differs && (!settled || !loadReady(v.join()))) {
+        restarting = false; restartDeferred = false;
+        // declined, not left to expire: cb relay --restart would force the failed file in after its grace
+        if (requested && rejectedCode === v.join()) { clearRestart(RESTART, process.pid); log('relay restart request declined: the changed relay code failed its load check; keeping old relay'); }
+        return;
+      }
       if (!restarting) { log(`${requested ? 'relay restart requested' : next.restart}; restarting`); restartStarted = Date.now(); restarting = true; }
       // #5190: keep the intent sticky, but never await a drain inside this watchdog. Ownership, liveness and session
       // checks continue every tick. The check's finally triggers another tick as soon as its marks finish.

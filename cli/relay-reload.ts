@@ -26,7 +26,7 @@ export function relayLoads(file: string): Promise<boolean> {
 }
 
 /** One attempt and rejection report per observed version. A newer version supersedes an unfinished check. */
-export function relayLoadGate(file: string, o: { rejected: () => void; settled: () => void }) {
+export function relayLoadGate(file: string, o: { rejected: (version: string) => void; settled: () => void }) {
   let version: string | undefined, ready = false;
   return (next: string): boolean => {
     if (version !== next) {
@@ -34,7 +34,7 @@ export function relayLoadGate(file: string, o: { rejected: () => void; settled: 
       void relayLoads(file).then((ok) => {
         if (version !== next) return;
         ready = ok;
-        if (!ok) o.rejected();
+        if (!ok) o.rejected(next);
         o.settled();
       });
     }

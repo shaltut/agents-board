@@ -50,6 +50,8 @@ test('#5266: broken candidate keeps the old relay delivering, tells the board on
     const broken = original.replace(/^    do \{/m, '    do { missingRelayLocal5266 = false;');
     assert.ok(broken !== original, 'an undeclared assignment was injected into the real check loop');
     writeFileSync(entry, broken);
+    // review (R4): a restart request inside the 3 s settling window of that edit must not launch the unchecked file either
+    writeFileSync(join(tmpdir(), `cb-relay-${key}.restart`), JSON.stringify({ pid: child.pid, at: Date.now() }));
     assert.ok(await until(async () => {
       assert.equal(child!.exitCode, null, `the old relay must survive a rejected candidate: ${log()}`);
       return (await faults()).length === 1;
@@ -57,6 +59,12 @@ test('#5266: broken candidate keeps the old relay delivering, tells the board on
     assert.match((await faults())[0].summary, /relay.*(?:code|reload).*(?:reject|fail)|(?:code|reload).*(?:reject|fail).*relay/i);
     await sql`select cb.tell('W1@testbox', 'Synthetic survivor message after broken reload?', 'Lead@testbox')`;
     assert.ok(await until(() => calls().some((args) => String(args[3]).includes('Synthetic survivor message'))), log());
+    // a restart request against code that failed its check is declined (the request is taken back, so cb relay --restart does
+    // not force the unchecked file in after its grace) and the old relay stays
+    const restartFile = join(tmpdir(), `cb-relay-${key}.restart`);
+    writeFileSync(restartFile, JSON.stringify({ pid: child.pid, at: Date.now() }));
+    assert.ok(await until(() => !existsSync(restartFile)), `the request is declined: ${log()}`);
+    assert.match(log(), /restart request declined/);
     await wait(5000); // repeated watchdog ticks must not tell the board again for this candidate
     assert.equal((await faults()).length, 1);
     assert.equal(child.exitCode, null);
@@ -74,7 +82,7 @@ test('#5266: broken candidate keeps the old relay delivering, tells the board on
       child.kill(); await new Promise((done) => child!.once('exit', done));
     }
     await sql.end();
-    for (const ext of ['pid', 'log', 'held', 'receipt', 'refused']) rmSync(join(tmpdir(), `cb-relay-${key}.${ext}`), { force: true });
+    for (const ext of ['pid', 'log', 'held', 'receipt', 'refused', 'restart']) rmSync(join(tmpdir(), `cb-relay-${key}.${ext}`), { force: true });
     rmSync(bridgeFiles(key).info, { force: true });
     assert.ok(resolve(dir).startsWith(resolve(process.cwd()) + '\\') || resolve(dir).startsWith(resolve(process.cwd()) + '/'));
     rmSync(dir, { recursive: true, force: true });
