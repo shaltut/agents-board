@@ -597,7 +597,8 @@ const PRE_WORD = /(?:[A-Za-z_]\w*=\S*[ \t]+)*([^\s;&|()<>=]*)/y; // F1
 const PRE_DENY = /^(?:exec|eval|command|builtin|source|\.|hash|enable|!)$/; // F1 (! negates a pipeline: the group or head after it is not read as plain, #6353 round 3)
 // #6945: a program word in one pair of double quotes with a / outside its $NAME and ${NAME} references: bash runs it as a file, never
 // as a builtin that could change what the head runs ("$S/run.sh" before a cb tell)
-const QUOTED_PATH = /^"(?:[^"$\x60\\]|\$[A-Za-z_]\w*|\$\{[A-Za-z_]\w*\})*"$/;
+// (?!\w) leaves each $NAME one reading, so a word that fails does not try every split of its names (linear)
+const QUOTED_PATH = /^"(?:[^"$\x60\\]|\$[A-Za-z_]\w*(?!\w)|\$\{[A-Za-z_]\w*\})*"$/;
 const namesFile = (w) => QUOTED_PATH.test(w) && w.replace(/\$\{?[A-Za-z_]\w*\}?/g, '').includes('/');
 // #6276: where the heredocs read before stripMessageArgs sit in the text it returned (it replaced message words with "", so
 // every position after one moved): the reader there steps over them as it did, instead of going unsure at their <<.

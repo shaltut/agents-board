@@ -4156,3 +4156,11 @@ test('#6945: a quoted script path before a message command does not make the mes
   mustBlock(['read CB_ROLE', 'read $(echo CB_ROLE)', 'x | read CB_ROLE', 'echo b | read -r CB_ROLE; cb tell B "x"', '"$S/x.sh"; read $x',
     '"$S/x.sh"; cb tell B x; read $y', '"$S/x.sh"; export CB_ROLE=lead'], 'reviewer');
 });
+
+test('#6945: a quoted program word of many variables is read in linear time', () => {
+  for (const word of ['"' + '$ab'.repeat(28) + '$1"', '"' + '$ab'.repeat(20000) + '/x"']) {
+    const t = Date.now();
+    evaluate({ tool: 'shell', command: `${word}; cb tell B x`, role: 'reviewer' });
+    assert.ok(Date.now() - t < 2000, `took ${Date.now() - t} ms`);
+  }
+});
