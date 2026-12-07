@@ -788,9 +788,12 @@ async function run(): Promise<unknown> {
       const outside = `node "${relayFile}" --pane "${here.pane}" --agent ${agent}`;
       if (r.status === 3) throw new Error(`the relay was not started: ${String(r.stderr).trim()}. Start it from a shell outside this agent (another herdr pane on this machine): ${outside}`);
       if (r.status === 4) throw new Error(`the relay started, but cb could not check whether this command's job will end it with the command (${String(r.stderr).trim()}). If this runs from an agent tool (the run_command of agy), start it from a shell outside this agent (another herdr pane on this machine): ${outside}`);
+      // #5266: the running relay kept its own code: the changed relay code on disk failed its load check
+      if (r.status === 6) throw new Error(`the relay was not restarted: ${String(r.stderr).trim()}. It keeps delivering with the code it runs. Fix or restore the change to the relay's files (the relay log, cb-relay-*.log in this machine's temp folder, says the check failed); the next change is checked again`);
       // #4429: a relay that refused this seat exits 1 (and told the project on the board when it could); never "relay on"
       if (r.status !== 0) throw new Error(`the relay did not start (exit ${r.status ?? r.signal}); its reason is in the relay log, cb-relay-*.log in this machine's temp folder. Without a relay, run cb mine and cb pending between steps`);
-      return { out: `${here.note}relay on for ${here.pane}@${machine()}: answers and changes to your tasks now arrive in this session`, json: { machine: machine(), pane: here.pane, agent, relay: 'on' } };
+      const already = /^relay already running \(pid \d+, live\)/.test(String(r.stderr)) ? ` (${String(r.stderr).trim()})` : '';
+      return { out: `${here.note}relay on for ${here.pane}@${machine()}${already}: answers and changes to your tasks now arrive in this session`, json: { machine: machine(), pane: here.pane, agent, relay: 'on' } };
     }
     case 'iam': {
       need(1, 'iam <name> [project] [--role <role>] [--area <area>] [--model <model>] [--effort <effort>] [--repo <repo>] [--agent <agent>] [--takeover]   e.g. cb iam W1@macbook iris --role builder');
