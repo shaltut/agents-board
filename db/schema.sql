@@ -5835,9 +5835,10 @@ end $$;
 -- ponytail: fixed defaults until the per-project model map lands (piece 2). Claude's only (#4002): another agent has
 -- no default model (its squad seat names one), so null. A null agent is claude.
 create function cb._role_model(role text, agent text default 'claude') returns text language sql stable as $$
-  -- the library model goes with the library agent (#6854); another agent has no default, claude's is opus
-  select case when coalesce(agent, 'claude') = coalesce(lr.agent, 'claude') then coalesce(lr.model, case when coalesce(agent, 'claude') = 'claude' then 'opus' end)
-              when coalesce(agent, 'claude') = 'claude' then 'opus' end
+  -- the library model goes with the library agent (#6854); another agent has no default, claude's is opus. The parameter is
+  -- named in full: in a sql function a bare agent would read lr.agent, the column
+  select case when coalesce(_role_model.agent, 'claude') = coalesce(lr.agent, 'claude') then coalesce(lr.model, case when coalesce(_role_model.agent, 'claude') = 'claude' then 'opus' end)
+              when coalesce(_role_model.agent, 'claude') = 'claude' then 'opus' end
     from (select 1) one left join cb.roles lr on lr.name = role
 $$;
 
@@ -6929,7 +6930,7 @@ begin
         if exists (select 1 from jsonb_object_keys(se.value) k where k not in ('agent', 'model', 'effort', 'fallback')) then
           raise exception '% seat % has an unknown key: only agent, model, effort and fallback', r.key, se.key;
         end if;
-        sv := cb._check_seat(se.value, coalesce(rv->>'agent', 'claude'), coalesce(r.value->>'model', cb._role_model(r.key)), r.key || ' seat ' || se.key);
+        sv := cb._check_seat(se.value, coalesce(rv->>'agent', 'claude'), coalesce(r.value->>'model', cb._role_model(r.key, coalesce(rv->>'agent', 'claude'))), r.key || ' seat ' || se.key);
         if sv <> '{}' then st := st || jsonb_build_object(se.key, sv); end if;
       end loop;
     end if;
@@ -7168,7 +7169,7 @@ create function cb.squad_options() returns jsonb language sql stable as $$
     'machine_models', coalesce((select jsonb_object_agg(z.machine, z.agents) from
                         (select mm.machine, jsonb_object_agg(mm.agent, jsonb_build_object('models', mm.models, 'at', mm.reported_at)) as agents
                            from cb.machine_models mm group by mm.machine) z), '{}'),
-    'default_models', (select jsonb_object_agg(x, cb._role_model(x)) from unnest(array['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator']) x),
+    'default_models', (select jsonb_object_agg(x, cb._role_model(x, (select lr.agent from cb.roles lr where lr.name = x))) from unnest(array['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator']) x),
     'limits', jsonb_build_object('count_min', 1, 'count_max', 8, 'lead_count', 1, 'macbook_seats', 8, 'fallbacks', 5,
                                  'session_name', 32, 'protected', 30, 'protected_length', 100, 'workspace_length', 64),
     'patterns', jsonb_build_object('slug', '^[a-z][a-z0-9-]{0,31}$', 'area', '^[a-z][a-z0-9-]*$',

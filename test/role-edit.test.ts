@@ -157,3 +157,16 @@ test('role_history: a role\'s sets and drop from the events, newest first, each 
   assert.equal((await sql`select cb.role_history('tester') as h`)[0].h[0].summary, 'role tester dropped');
   assert.deepEqual((await sql`select cb.role_history('nope') as h`)[0].h, []);
 });
+
+test('a role\'s default model follows its agent: squad_options and a seat that inherits it read the library pair', async () => {
+  const sql = await setup();
+  await roleSet(sql, { name: 'qa', caps: ['qa'], letter: 'Q', agent: 'codex', model: 'gpt-x' });
+  const [{ o }] = await sql`select cb.squad_options() as o`;
+  assert.equal(o.default_models.qa, 'gpt-x');
+  const [{ c, b, q }] = await sql`select cb._role_model('builder', 'codex') c, cb._role_model('builder') b, cb._role_model('qa') q`;
+  assert.deepEqual([c, b, q], [null, 'sonnet', 'opus'], 'another agent has no default; claude for a codex role is opus');
+  // a seat override that names only a fallback inherits the role's codex agent and model: a fallback to that same pair is refused
+  const M = { m: { herdr: null, repo: '/w/x', board: '/w/b' } };
+  await assert.rejects(() => sql`select cb.squad_set('rq', ${sql.json({ machines: M, roles: { lead: { count: 1, machine: 'm' },
+    qa: { count: 1, machine: 'm', seats: { 1: { fallback: [{ agent: 'codex', model: 'gpt-x' }] } } } }, areas: [] })}, 'ahmed')`, /is the same as its own agent and model/);
+});
