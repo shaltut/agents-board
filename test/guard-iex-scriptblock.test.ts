@@ -71,6 +71,44 @@ test('#6628: a scriptblock or iex of a variable the command does not set to one 
   assert.deepEqual(open, []);
 });
 
+// #6935: bash's eval reads the same way
+const EVAL_KNOWN = [
+  `s='${P}'; eval $s`,
+  `s='${P}'; eval "$s"`,
+  `s='${P}'; eval \${s}`,
+  `s="${P}"; eval "\${s}"`,
+  `export s='${P}'; eval $s`,
+  `s='${P}'\neval $s`,
+];
+const EVAL_UNKNOWN = [
+  `eval $s`,
+  `eval "$s"`,
+  `eval "$@"`,
+  `eval $1`,
+  `s='Get-Date'; for s in '${P}'; do eval $s; done`,
+  `s='Get-Date'; read s; eval $s`,
+  `s='Get-Date'; printf -v s '%s' '${P}'; eval $s`,
+  `s="x; $t"; eval $s`,
+  `s=$(cat f); eval $s`,
+  `s='x'; s+='; git push -f origin feat'; eval $s`,
+];
+
+test('#6935: a push in the string bash eval runs from a variable is refused for every role', () => {
+  const open: string[] = [];
+  for (const role of ROLES) for (const shell of SHELLS) {
+    for (const c of EVAL_KNOWN) { const r = ask(c, role, shell); if (r.allow || !FORCE.test(r.reason ?? '')) open.push(`known ${role} ${shell ?? 'bash'}: ${c} -> ${r.allow ? 'allowed' : r.reason}`); }
+    for (const c of EVAL_UNKNOWN) { const r = ask(c, role, shell); if (r.allow || !UNREAD.test(r.reason ?? '')) open.push(`unknown ${role} ${shell ?? 'bash'}: ${c} -> ${r.allow ? 'allowed' : r.reason}`); }
+  }
+  assert.deepEqual(open, []);
+});
+
+test('#6935: eval of a harmless string or of text written out stays allowed', () => {
+  for (const c of [`s='ls -la'; eval $s`, `s="git status"; eval "$s"`, `eval 'echo hi'`, `git commit -m 'eval $s'`]) {
+    const r = ask(c, 'builder');
+    assert.equal(r.allow, true, `${c} -> ${r.reason}`);
+  }
+});
+
 test('#6628: harmless strings, a pushed branch, a script block literal and message text that names the forms stay allowed', () => {
   const allowed = [
     `$s = 'Get-Date'; iex $s`,
