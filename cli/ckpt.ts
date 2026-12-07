@@ -9,6 +9,7 @@ import { closeSync, lstatSync, mkdtempSync, openSync, readFileSync, rmSync, stat
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { can } from './roles.ts';
 import { isSameOrInside, type SessionRow } from './worktree.ts';
 
 /** Numbered checkpoints kept per seat; pre-restore ones are kept PRE_KEEP_MS. */
@@ -16,9 +17,11 @@ export const KEEP = 30;
 const PRE_KEEP_MS = 7 * 24 * 3600_000;
 const LOCK_STALE_MS = 10 * 60_000;
 const NS = 'refs/cb/ckpt';
-const READ_ONLY = ['reviewer', 'qa', 'investigator'];
-// Never in a checkpoint even when a repo forgets to ignore them: the guard's secret-file family (#4347).
-const SECRETS = ['.env', '.env.*', '*.pem', '*.key', 'id_rsa*', 'id_ed25519*', '.pgpass', '.netrc'];
+const READ_ONLY = ['reviewer', 'qa', 'investigator']; // the last fallback: a pane with no CB_CAPS and a role not in the library
+// Never in a checkpoint even when a repo forgets to ignore them, in any letter case: the triage judge's secret-name family
+// (cli/triage-agent.ts SECRET) as pathspec globs. A blob is shared by every worktree of the repo, so none is written.
+const SECRETS = ['.env*', '*.pem', '*.key', '*.p12', '*.pfx', '*.keystore', '*.jks', 'id_rsa*', 'id_dsa*', 'id_ecdsa*', 'id_ed25519*',
+  '.pgpass', '.netrc', '.npmrc', '*credential*', '*secret*', '*token*', '*passw*', '*apikey*', '*api-key*', '*api_key*'];
 // Fixed identity: the machine's git identity and signing never apply (Ahmed Q4143: these private refs are not signed).
 const ID = { GIT_AUTHOR_NAME: 'cb-ckpt', GIT_AUTHOR_EMAIL: 'cb-ckpt@localhost', GIT_COMMITTER_NAME: 'cb-ckpt', GIT_COMMITTER_EMAIL: 'cb-ckpt@localhost' };
 
@@ -48,8 +51,8 @@ function snapshotTree(root: string): string {
     const head = tryGit(root, ['rev-parse', '--verify', '-q', 'HEAD^{commit}']);
     git(root, head ? ['read-tree', head] : ['read-tree', '--empty'], env);
     // excluded from the add itself: git add writes a blob for every file it reads, even one dropped from the index after
-    git(root, ['add', '-A', '--', '.', ...SECRETS.map((s) => `:(exclude,glob)**/${s}`)], env);
-    git(root, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...SECRETS.map((s) => `:(glob)**/${s}`)], env);
+    git(root, ['add', '-A', '--', '.', ...SECRETS.map((s) => `:(exclude,glob,icase)**/${s}`)], env);
+    git(root, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...SECRETS.map((s) => `:(glob,icase)**/${s}`)], env);
     // a nested checkout (git add records it as a gitlink) is not ours to keep; submodules HEAD has stay as HEAD has them
     const kept = new Set(head ? git(root, ['ls-tree', '-r', '-z', head]).split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.split('\t')[1]) : []);
     const links = git(root, ['ls-files', '-s', '-z'], env).split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.split('\t')[1]).filter((p) => !kept.has(p));
@@ -132,6 +135,15 @@ export function diffText(cwd: string, seat: string, n: number, m?: number): stri
   return git(root, ['diff', '--stat', '-p', from, to]);
 }
 
+/** Whether a folder above p (relative to root) is a link: a delete through it could land outside the worktree, which
+ *  git's own checkout-index refuses too. */
+export function underLink(root: string, p: string): boolean {
+  const parts = p.split('/').slice(0, -1);
+  let at = root;
+  for (const part of parts) { at = join(at, part); if (lstatOrNull(at)?.isSymbolicLink()) return true; }
+  return false;
+}
+
 /** Writes `to` over the working files, from what `from` holds: changed and added paths written, removed ones deleted.
  *  Ignored files are in neither tree, so they are never touched. */
 function apply(root: string, from: string, to: string) {
@@ -139,7 +151,7 @@ function apply(root: string, from: string, to: string) {
   const dir = mkdtempSync(join(tmpdir(), 'cb-ckpt-idx-'));
   const env = { GIT_INDEX_FILE: join(dir, 'index') };
   try {
-    for (const p of names('D')) rmSync(join(root, p), { force: true });
+    for (const p of names('D')) if (!underLink(root, p)) rmSync(join(root, p), { force: true }); // left: the verify then fails and rolls back
     const write = names('AMT');
     if (write.length) {
       git(root, ['read-tree', to], env);
@@ -153,6 +165,7 @@ export interface RestoreOpts {
   machine: string;
   pane: string;
   role?: string;
+  caps?: string; // CB_CAPS: the seat's capabilities (#6854), which decide over the role's name
   readSessions: () => Promise<SessionRow[]>;
   platform?: NodeJS.Platform;
   afterApply?: () => void; // tests: change a file between apply and verify
@@ -171,7 +184,7 @@ async function checkRestore(root: string, o: RestoreOpts) {
   }
   const me = rows.find((s) => (s.pane ?? '').trim() === o.pane);
   const role = o.role?.trim() || me?.role?.trim() || '';
-  if (READ_ONLY.includes(role)) throw new Error(`a ${role} seat does not restore files: it reads and reports. Post what you found (cb log, cb tell)`);
+  if (!mayWrite(role, o.caps)) throw new Error(`a ${role || 'read-only'} seat does not restore files: it reads and reports. Post what you found (cb log, cb tell)`);
   const platform = o.platform ?? process.platform;
   for (const s of rows) {
     if (!s.live || s === me || (me && s.actor === me.actor) || typeof s.cwd !== 'string' || !s.cwd.trim()) continue;
@@ -181,6 +194,15 @@ async function checkRestore(root: string, o: RestoreOpts) {
 }
 
 /** Puts the worktree's files back as checkpoint n had them. Without yes: says what would change. */
+/** A restore writes files: the write capability. CB_CAPS when the pane has it; else the role in the library (built-ins in
+ *  the CLI); else the read-only names. No role at all: Ahmed's own terminal. */
+function mayWrite(role: string, caps: string | undefined): boolean {
+  const c = caps?.trim();
+  if (c) return c.split(',').map((x) => x.trim()).includes('write');
+  if (!role) return true;
+  try { return can(role, 'write'); } catch { return !READ_ONLY.includes(role); }
+}
+
 export async function restore(cwd: string, seat: string, n: number, o: RestoreOpts): Promise<{ applied: boolean; out: string; pre: string }> {
   const root = top(cwd);
   const target = find(root, seat, n);
@@ -213,7 +235,7 @@ export async function restore(cwd: string, seat: string, n: number, o: RestoreOp
 const ago = (iso: string) => { const m = Math.round((Date.now() - +new Date(iso)) / 60000); return m < 60 ? `${m}m ago` : m < 2880 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`; };
 
 /** cb ckpt <list|diff|take|restore>. The seat is this pane (seatKey of machine and pane). */
-export async function ckptCmd(args: string[], o: { all: boolean; yes: boolean; machine: string; pane: string | null | undefined; role?: string; readSessions: () => Promise<SessionRow[]> }) {
+export async function ckptCmd(args: string[], o: { all: boolean; yes: boolean; machine: string; pane: string | null | undefined; role?: string; caps?: string; readSessions: () => Promise<SessionRow[]> }) {
   const { seatKey } = await import('./bridge.ts');
   const [sub, a, b] = args;
   const num = (x: string | undefined, what: string) => { if (!/^\d+$/.test(x ?? '')) throw new Error(`${what}: a checkpoint number from cb ckpt list`); return Number(x); };
@@ -231,7 +253,7 @@ export async function ckptCmd(args: string[], o: { all: boolean; yes: boolean; m
     return { out: t.skipped ? 'nothing changed since your last checkpoint: none taken' : `checkpoint ${t.n} (${t.ref})`, json: t };
   }
   if (sub === 'restore') {
-    const r = await restore(cwd, seat, num(a, 'cb ckpt restore <n> [--yes]'), { yes: o.yes, machine: o.machine, pane: o.pane, role: o.role, readSessions: o.readSessions });
+    const r = await restore(cwd, seat, num(a, 'cb ckpt restore <n> [--yes]'), { yes: o.yes, machine: o.machine, pane: o.pane, role: o.role, caps: o.caps, readSessions: o.readSessions });
     return { out: r.out, json: r };
   }
   throw new Error(`unknown ckpt command "${sub ?? ''}": list, diff, take, restore. Details: cb help ckpt`);

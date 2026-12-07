@@ -5,7 +5,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { KEEP, list, restore, take, diffText } from '../cli/ckpt.ts';
+import { symlinkSync } from 'node:fs';
+import { KEEP, list, restore, take, diffText, underLink } from '../cli/ckpt.ts';
 
 const dirs: string[] = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); });
@@ -58,7 +59,8 @@ test('ignored files, secret names and nested checkouts never reach the tree', ()
   const root = repo();
   put(root, 'ignored/big.bin', 'x');
   put(root, 'run.log', 'x');
-  for (const s of ['.env', '.env.local', 'deep/.env', 'server.pem', 'tls.key', 'id_rsa', 'id_ed25519.pub', '.pgpass', '.netrc']) put(root, s, 'secret');
+  for (const s of ['.env', '.env.local', 'deep/.env', 'server.pem', 'tls.key', 'id_rsa', 'id_ed25519.pub', '.pgpass', '.netrc',
+    'credentials.json', 'conf/secrets.yaml', 'api_token.txt', 'cert.p12', 'store.PFX', 'app.jks', '.npmrc', 'DB_PASSWORD.txt', 'my-apikey']) put(root, s, 'secret');
   const nested = join(root, 'other');
   mkdirSync(nested);
   git(nested, 'init', '-q');
@@ -227,8 +229,9 @@ test('review: an untracked secret never reaches the object store, not even as a 
   const root = repo();
   put(root, '.env', 'TOKEN=not-a-real-one-6866\n');
   put(root, 'deep/server.pem', 'pem-6866\n');
+  put(root, 'credentials.json', '{"k": "not-a-real-one-6866"}\n');
   take(root, SEAT);
-  for (const f of ['.env', 'deep/server.pem']) {
+  for (const f of ['.env', 'deep/server.pem', 'credentials.json']) {
     const hash = git(root, 'hash-object', f); // no -w: computes only
     const r = spawnSync('git', ['cat-file', '-e', hash], { cwd: root, env: ENV, windowsHide: true });
     assert.notEqual(r.status, 0, `${f} is in the object store`);
@@ -246,4 +249,26 @@ test('review: restore refuses to overwrite a file the current snapshot cannot se
   assert.equal(read(root, 'notes.txt'), 'my new notes\n');
   assert.equal(read(root, 'a.txt'), 'edited\n', 'nothing changed');
   assert.equal(git(root, 'for-each-ref', 'refs/cb/ckpt/abc123def456/pre-*'), '', 'no pre-restore ref either');
+});
+
+test('R1: restore follows the seat capabilities (CB_CAPS), so a library role without write cannot restore', async () => {
+  const root = repo();
+  const t = take(root, SEAT);
+  for (const caps of ['review', 'qa,research', 'none'])
+    await assert.rejects(restore(root, SEAT, t.n!, { ...owner, yes: true, role: 'auditor', caps }), /a auditor seat does not restore/, caps);
+  await assert.rejects(restore(root, SEAT, t.n!, { ...owner, yes: true, role: undefined, caps: 'review' }), /seat does not restore/);
+  // a library role with write may; so may a built-in that writes, with no CB_CAPS (an older pane)
+  assert.equal((await restore(root, SEAT, t.n!, { ...owner, yes: true, role: 'auditor', caps: 'build,write' })).applied, true);
+  assert.match((await restore(root, SEAT, t.n!, { ...owner, yes: false, role: 'builder' })).out, /already match/);
+  await assert.rejects(restore(root, SEAT, t.n!, { ...owner, yes: true, role: 'qa' }), /a qa seat does not restore/, 'built-in read-only, no CB_CAPS');
+});
+
+test('R1: a path under a linked folder is never deleted by a restore (the link could lead outside the worktree)', () => {
+  const root = repo();
+  const outside = realpathSync(mkdtempSync(join(tmpdir(), 'cb-ckpt-out-')));
+  dirs.push(outside);
+  symlinkSync(outside, join(root, 'linked'), 'junction');
+  assert.equal(underLink(root, 'linked/x.txt'), true);
+  assert.equal(underLink(root, 'sub/b.txt'), false);
+  assert.equal(underLink(root, 'a.txt'), false);
 });

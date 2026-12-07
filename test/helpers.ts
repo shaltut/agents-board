@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import pgClient from 'postgres';
-import { testDbUrl } from '../db/pg.ts';
+import { testDbUrl, touchTestPg } from '../db/pg.ts';
 import { localAuth } from '../db/pg-auth.ts';
 import { loadRoleTexts } from '../db/roles.ts';
 
@@ -23,6 +23,10 @@ delete process.env.CB_BEHIND_CLOUDFLARE;
 // test pane herdr does not list is searched for the pane that runs that process (pane-follow.ts ownPane): the tests bound the
 // developer's real pane. A test about it gives its own (pane-own.test.ts).
 delete process.env.CLAUDE_PID;
+// #6817: nor the seat's guard role. cb iam refuses a --role other than CB_ROLE and binds CB_ROLE when none is given, so a test
+// that spreads process.env into its cb or relay child would run it as the developer's seat (a builder's run bound reviewers as builder).
+delete process.env.CB_ROLE;
+delete process.env.CB_CAPS; // #6854: nor its capabilities, which cb verdict reads the same way
 delete process.env.CLAUDE_CODE_SESSION_ID;
 
 /** #4946: how every test builds its own database client. This checkout's test cluster takes a password: it is asked for
@@ -65,6 +69,7 @@ export async function freshDb() {
     setupTestDb();
     ready = true;
   }
+  touchTestPg(); // #6897: a cluster in use is not stopped as unused
   // tests seed as Ahmed too: they connect as his dashboard does (sessions can't act as ahmed)
   const sql = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'cb-web' } });
   const tables = await sql`select tablename from pg_tables where schemaname = 'cb'`;
@@ -76,6 +81,8 @@ export async function freshDb() {
   // role texts as the files say (#4332): setup only seeds a missing role, so a test database kept from an older checkout
   // would otherwise hold old texts forever, and a test that edits one would leak it into the next
   await loadRoleTexts(sql, join(import.meta.dirname, '..', 'prompts', 'roles'));
+  // #6854: the role library's built-ins, which the wipe took with every other table
+  await sql`select cb._seed_roles()`;
   return sql;
 }
 
