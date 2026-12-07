@@ -183,14 +183,18 @@ test('a shell call\'s working_directory or cwd is judged as a cd to it: a relati
   }
 });
 
-test('a shell working directory that cannot go in quotes, or a location-like key the shim does not read, stops a seat\'s call; harmless keys pass', () => {
+// #6908 (R2 on PR 439): the shell input is an allowlist. A key the shim does not know, whatever its name, stops a seat's call:
+// a Grok build that adds a key changing how the command runs would otherwise reach the shell unjudged
+test('a shell working directory that cannot go in quotes, or any key the shim does not know, stops a seat\'s call; the known keys pass', () => {
   for (const dir of ['/tmp/a"b', '/tmp/$HOME', '/tmp/`x`', '/tmp/a\nb', 42]) {
     assert.match(reason(run(call('Shell', { command: 'ls', working_directory: dir }), SEAT).out) ?? '', /^Blocked: the shell working directory cannot be read safely/, String(dir));
   }
-  for (const key of ['target_directory', 'env', 'shell', 'root_dir', 'path']) {
-    assert.match(reason(run(call('Shell', { command: 'ls', [key]: '/tmp' }), SEAT).out) ?? '', /^Blocked: .*\b(key|keys)\b/, key);
+  for (const key of ['target_directory', 'env', 'shell', 'root_dir', 'path', 'frobnicate', 'sandbox_profile', 'run_as', 'Command']) {
+    const r = reason(run(call('Shell', { command: 'ls', [key]: '/tmp' }), SEAT).out) ?? '';
+    assert.match(r, /^Blocked: the shell input has a key this guard does not know/, key);
+    assert.ok(r.includes(key), `names ${key}: ${r}`);
   }
-  for (const extra of [{ description: 'list' }, { timeout: 5000 }, { is_background: false }, { run_in_background: false }, { explanation: 'x' }]) {
+  for (const extra of [{ description: 'list' }, { timeout: 5000 }, { timeout_ms: 5000 }, { is_background: false }, { run_in_background: false }, { explanation: 'x' }, { block_until_ms: 1000 }]) {
     assert.equal(run(call('Shell', { command: 'ls', ...extra }), SEAT).stdout, '{}', JSON.stringify(extra));
   }
   // outside a board seat (the owner's own Grok) nothing here stops the call
