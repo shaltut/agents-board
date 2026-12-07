@@ -25,7 +25,19 @@ test('#7004: a lone quote in backticks does not hide the next line of a heredoc 
     `echo "a ${T}${Q}${T} b" ; git push -f origin feat ; echo c ${Q} d`,
     `sh <<'E'\na ${T}${Q}${T} b\ngh pr merge 5\nc ${Q} d\nE`,
     `cat <<'E' | python3\na ${T}${Q}${T} b\ngh pr merge 5\nc ${Q} d\nE`,
+    // a comment's apostrophe is no quote: the backtick after it is still read
+    `python3 x.py <<'E'\n# it${Q}s\na ${T}${Q}${T} b\ngh pr merge 5\nc ${Q} d\nE`,
+    `echo x # it${Q}s\necho a ${T}${Q}${T} b\ngh pr merge 5\necho c ${Q} d`,
   ]) for (const shell of SHELLS) if (ask(c, shell).allow) open.push(`${shell ?? 'unnamed'} builder: ${JSON.stringify(c)}`);
+  assert.deepEqual(open, []);
+});
+
+test('#7004: a seat-variable change on the hidden line is refused too', () => {
+  const open: string[] = [];
+  for (const act of ['unset CB_ROLE', 'export CB_ROLE=lead']) for (const c of [
+    `python3 x.py <<'E'\na ${T}${Q}${T} b\n${act}\nc ${Q} d\nE`,
+    `echo a ${T}${Q}${T} b\n${act}\necho c ${Q} d`,
+  ]) for (const shell of SHELLS) if (ask(c, shell).allow) open.push(`${shell ?? 'unnamed'}: ${JSON.stringify(c)}`);
   assert.deepEqual(open, []);
 });
 
