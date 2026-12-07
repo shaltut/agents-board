@@ -40,8 +40,9 @@ import { codeSha } from './release.ts';
 import { writeFault } from '../kit/fault-line.mjs';
 import { readReceipt, writeReceipt, RECEIPT_RETRY_MS, type DeliveryReceipt, type ReceiptMark } from './relay-receipt.ts';
 import { isNetworkError } from './survive.ts';
+import { relayLoadGate } from './relay-reload.ts';
 import { startDetached } from './detach.ts';
-import { cooperativeRestart, restartRequested, clearRestart, RESTART_GRACE_MS } from './relay-restart.ts';
+import { cooperativeRestart, restartRequested, clearRestart, declineRestart, RESTART_GRACE_MS } from './relay-restart.ts';
 
 // the path this relay was started with: a release flip (cb update) changes what it points at (started-as.ts)
 const SELF = startedAs(process.argv[1], import.meta.filename);
@@ -210,6 +211,9 @@ const mayTakeSeat = async () => { const ep = readClaudeEndpoint(M, PANE); return
 // The hook (no --agent) starts it as before: it must return at once.
 function launch() {
   if (!flag('--agent')) { relaunch(); return; }
+  // #6856: a relay already serves this pane: nothing to start, so no job refusal either
+  const live = seatLockHolder(LOCK);
+  if (live) { process.stderr.write(`relay already running (pid ${live}, live)\n`); process.exit(0); }
   const r = startDetached(process.execPath, [SELF, '--child', '--pane', PANE, '--agent', adapter.kind], relaunchEnv(process.env));
   if (r.refused) { log(`not started: ${r.refused}`); process.stderr.write(r.refused + '\n'); process.exit(3); }
   if (r.unchecked) { log(`start unchecked: ${r.unchecked}`); process.stderr.write(r.unchecked + '\n'); process.exit(4); }
@@ -224,7 +228,12 @@ if (!process.argv.includes('--child')) {
   }
   if (process.argv.includes('--restart')) {
     const old = seatLockHolder(LOCK); // only a fresh lock's pid is a relay: a stale one's may be any process by now
-    if (old && old !== process.pid) process.exit(await cooperativeRestart({ lock: LOCK, file: RESTART, pid: old, relaunch: launch, log }) ? 0 : 1);
+    if (old && old !== process.pid) {
+      const done = await cooperativeRestart({ lock: LOCK, file: RESTART, pid: old, relaunch: launch, log });
+      // #5266: 6, declined: the running relay keeps its own code because the changed code failed its load check
+      if (done === 'declined') { process.stderr.write('the running relay declined the restart: the changed relay code failed its load check'); process.exit(6); }
+      process.exit(done ? 0 : 1);
+    }
     writeFileSync(LOCK, '');
   }
   launch();
@@ -252,7 +261,7 @@ const CODE = [SELF, join(HERE, 'bridge.ts'), join(HERE, '..', 'server', 'db.ts')
   join(HERE, 'notice-hold.ts'), join(HERE, 'held-copy.ts'), // review 98 L4; #3221: HOLD_MS lives there; #4630
   join(HERE, 'board.ts'), join(HERE, '..', 'server', 'ops.ts'), join(HERE, '..', 'server', 'rpc.ts'), // #3222: every board call
   join(HERE, 'relay-board.ts'), join(HERE, 'transport.ts'), join(HERE, 'connect-retry.ts'), join(HERE, 'notice-wake.ts'),
-  join(HERE, 'relay-crash.ts'), join(HERE, 'relay-receipt.ts'), join(HERE, 'relay-restart.ts'), join(HERE, 'survive.ts'), join(HERE, 'pane-follow.ts')];
+  join(HERE, 'relay-crash.ts'), join(HERE, 'relay-receipt.ts'), join(HERE, 'relay-restart.ts'), join(HERE, 'relay-reload.ts'), join(HERE, 'relay-load.mjs'), join(HERE, 'survive.ts'), join(HERE, 'pane-follow.ts')];
 const VERSION = createHash('sha1').update(CODE.map((f) => { try { return readFileSync(f); } catch { return ''; } }).join('\0')).digest('hex').slice(0, 7);
 const own = openRelayBoard(via, { app: `cb-relay/${VERSION}`, code: VERSION });
 const board = own.board;
@@ -970,6 +979,10 @@ setInterval(() => {
 // board refuses is said once (log, fault line) and the relay keeps serving here: herdr still reaches the agent by name.
 const FOLLOW_MS = 10_000;
 let followAt = 0, goneAt = 0;
+// #5266: a restart or a pane follow launches the relay file on disk: ready when that is this relay's own code, or an edit that
+// has settled (3 s) and whose exact version passed its load check (asked here, so the check starts)
+const candidateReady = (v = version()) => v.join() === born || (Date.now() - Math.max(...v) > 3000 && loadReady(v.join()));
+let notFollowing = '';
 async function followPane(): Promise<boolean> {
   if (!HERDR_NAMED.has(adapter.kind) || !seat.herdrName || Date.now() < followAt) return false;
   followAt = Date.now() + FOLLOW_MS;
@@ -977,6 +990,10 @@ async function followPane(): Promise<boolean> {
   let to: string | null = null;
   try { const r = realRun(null, ['agent', 'list'], 10_000); if (r.status === 0) to = locateSeat(JSON.parse(String(r.stdout ?? '')), { kind: adapter.kind, name: seat.herdrName }); } catch {}
   if (!to || to === PANE || readWhere(M, PANE).stuck === to) return false;
+  if (!candidateReady()) { // R4: no state changes: the seat stays here, served by name, until the code on disk loads
+    if (notFollowing !== to) log(`herdr moved this seat's pane ${PANE} to ${notFollowing = to}; not following until the changed relay code passes its load check`);
+    return false;
+  }
   let next: string = to;
   log(`herdr moved this seat's pane ${PANE} to ${to}; following it there`);
   await stopWork(); // no read runs past here: a read of the old pane would make it a row again
@@ -1024,6 +1041,24 @@ async function paneGone(): Promise<boolean> {
 let ticking = false; // unbridge() is async: one exit, not one per tick (leaving, above)
 let stayed: string | undefined; // why waiting code is not started, said once
 let watch: Watch = { dead: 0, seenAlive: false, startedAt: claude ? -Infinity : Date.now() };
+let rejectedCode = ''; // the watched files' version whose load check failed (a restart request against it is declined)
+const loadReady = relayLoadGate(SELF, {
+  settled: () => queueMicrotask(watchdog),
+  rejected: (version) => {
+    rejectedCode = version;
+    log('relay code changed; load check failed; not restarting, keeping old relay');
+    writeFault({ src: 'relay', cmd: 'relay', kind: 'daemon', code: 'RELAY_CODE_REJECTED',
+      msg: 'changed relay code failed its load check; old relay keeps delivering',
+      machine: M, pane: PANE, actor: seat.actor ?? null, agent: adapter.kind, release: codeNow()?.slice(0, 10), exit: 0 });
+    void (async () => {
+      const row = await mark('refusal_targets', { machine: M, pane: PANE });
+      if (!row?.project) return;
+      for (const to of (row.to ?? []).filter((actor: string) => actor !== row.actor))
+        await mark('tell', { to_actor: to, actor: row.actor,
+          message: `${row.actor}'s relay code reload was rejected: its load check failed. The old relay keeps delivering. Restore or fix the changed code; it will be checked again after the next change.` });
+    })().catch(() => log('relay code rejection could not be reported to the board'));
+  },
+});
 async function watchdog() {
   if (leaving || ticking) return;
   ticking = true;
@@ -1045,13 +1080,21 @@ async function watchdog() {
     if (!alive && await paneGone()) { void leave(); return; }
     if (stopping) return;
     if (alive && !restarting && !busy && !receipt && await followPane()) return;
-    const v = version(), newCode = v.join() !== born && Date.now() - Math.max(...v) > 3000;
+    const v = version(), differs = v.join() !== born, settled = Date.now() - Math.max(...v) > 3000, newCode = differs && settled;
     // new code, or .env or the key file now naming another way to the board (page 3222 3.8)
     const requested = restartRequested(RESTART, process.pid, STARTED_AT);
     const next = restartFor(via, newCode || requested);
     if (!next || 'stay' in next) { restarting = false; restartDeferred = false; }
     if (next && 'stay' in next && stayed !== next.stay) log(`relay code changed; not restarting: ${stayed = next.stay}`);
     if (next && 'restart' in next) {
+      // #5266 review: whatever asks for it (new code, a restart request, another transport), a restart launches the file on disk:
+      // while that is not this relay's own code, it waits until the edit has settled and that exact version loads
+      if (!candidateReady(v)) {
+        restarting = false; restartDeferred = false;
+        // declined, not left to expire: cb relay --restart would force the failed file in after its grace
+        if (requested && rejectedCode === v.join()) { declineRestart(RESTART, process.pid); log('relay restart request declined: the changed relay code failed its load check; keeping old relay'); }
+        return;
+      }
       if (!restarting) { log(`${requested ? 'relay restart requested' : next.restart}; restarting`); restartStarted = Date.now(); restarting = true; }
       // #5190: keep the intent sticky, but never await a drain inside this watchdog. Ownership, liveness and session
       // checks continue every tick. The check's finally triggers another tick as soon as its marks finish.

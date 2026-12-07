@@ -11,7 +11,7 @@ import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import { codexPreseed } from './trust.ts';
 import { join } from 'node:path';
 import { checkedEffort } from './effort.ts';
-import { refuseTooBig, sendInParts } from './herdr-prompt.ts';
+import { partResume, refuseTooBig, sendInParts } from './herdr-prompt.ts';
 
 /** Never a Claude model name: spec section 3 (catches a copy-paste when `agent` changes but `model` does not). */
 export const CLAUDE_MODEL_NAMES = ['opus', 'sonnet', 'haiku', 'fable'] as const;
@@ -62,6 +62,7 @@ function retryAfterSec(text: string): number | undefined {
 
 // realRun is read when a call is made, never at import: squad-up.ts imports the registry that imports this file.
 export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): AgentAdapter {
+  const resume = partResume(); // #6702: a retry after a failed part goes on from that part
   const adapter: AgentAdapter = {
     kind: 'codex',
     // No SessionStart hook hands the relay anything: the seat's relay is started by the pane before the agent runs.
@@ -115,7 +116,7 @@ export function createCodexAdapter(run: Runner = (m, a, t) => realRun(m, a, t)):
         const r = run(seat.herdr ?? null, ['agent', 'prompt', name, codexPromptText(part)], 15_000);
         refuseTooBig(r);
         if (r.error || r.status !== 0) throw new Error(`herdr agent prompt failed (exit ${r.status}): ${String(r.error?.message ?? r.stderr ?? '').replace(/\s+/g, ' ').slice(0, 120)}`);
-      });
+      }, { state: resume, seat: seat.machine + '/' + name });
     },
 
     // The pane's agent is the only liveness signal Codex gives. Unknown outcomes count as alive (as for Claude), so a
