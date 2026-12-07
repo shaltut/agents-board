@@ -122,3 +122,21 @@ test('#6367: a member\'s huddle line has no guest_project key, and a member whos
   const [{ o }] = await sql`select cb.sessions_overview('ih') as o`;
   assert.equal(o.some((r: any) => r.actor === 'IW@m'), true, 'IW@m is listed');
 });
+
+// #6406: a seat opens a huddle only in its own project; the project of a card (-t) or the project argument does not take
+// it into another one, where it could talk builder to builder although cb tell refuses that. A lead of another project
+// joins only as a guest (#6367); Ahmed opens anywhere
+test('#6406: a seat of another project cannot open a huddle in this one, by card or by project', async () => {
+  const sql = await db();
+  await seats(sql);
+  const [{ id: card }] = await sql`select (cb.task_add(project => 'ih', title => 'ih card', actor => 'IL@m')) as id`;
+  const fence = /works in bd.*huddle in ih|huddles open in your own project/i;
+  await refuses(sql`select cb.huddle_open('x', ${sql.json(['IW@m'])}, ${String(card)}, 'BW@m')`, fence);
+  await refuses(sql`select cb.huddle_open('x', ${sql.json(['IW@m'])}, null, 'BW@m', 'ih')`, fence);
+  // a lead of another project too: it joins as a guest instead
+  await refuses(sql`select cb.huddle_open('x', ${sql.json(['IW@m'])}, ${String(card)}, 'BL@m')`, fence);
+  // its own project, Ahmed, and a seat of the card's project still open one
+  assert.ok((await sql`select cb.huddle_open('x', ${sql.json(['BL@m'])}, null, 'BW@m') as id`)[0].id);
+  assert.ok((await sql`select cb.huddle_open('x', ${sql.json(['IW@m'])}, ${String(card)}, 'ahmed') as id`)[0].id);
+  assert.ok((await sql`select cb.huddle_open('x', ${sql.json(['IL@m'])}, ${String(card)}, 'IW@m') as id`)[0].id);
+});
