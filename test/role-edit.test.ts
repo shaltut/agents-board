@@ -170,3 +170,20 @@ test('a role\'s default model follows its agent: squad_options and a seat that i
   await assert.rejects(() => sql`select cb.squad_set('rq', ${sql.json({ machines: M, roles: { lead: { count: 1, machine: 'm' },
     qa: { count: 1, machine: 'm', seats: { 1: { fallback: [{ agent: 'codex', model: 'gpt-x' }] } } } }, areas: [] })}, 'ahmed')`, /is the same as its own agent and model/);
 });
+
+test('a squad that names claude for a role whose library agent is another keeps claude when saved again unchanged', async () => {
+  const sql = await setup();
+  await roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T', agent: 'codex', model: 'gpt-x' });
+  const M = { m: { herdr: null, repo: '/w/x', board: '/w/b' } };
+  await sql`select cb.squad_set('rq', ${sql.json({ machines: M, roles: { lead: { count: 1, machine: 'm' }, tester: { count: 1, machine: 'm', agent: 'claude', model: 'sonnet' } }, areas: [] })}, 'ahmed')`;
+  const [{ squad }] = await sql`select squad from cb.projects where slug = 'rq'`;
+  assert.equal(squad.roles.tester.agent, 'claude', 'saved explicitly: the library would put codex back');
+  const { version: _v, ...doc } = squad;
+  await sql`select cb.squad_set('rq', ${sql.json(doc)}, 'ahmed')`;
+  const [{ squad: again }] = await sql`select squad from cb.projects where slug = 'rq'`;
+  assert.deepEqual([again.roles.tester.agent, again.roles.tester.model], ['claude', 'sonnet']);
+  // a claude library role still saves no agent key
+  await roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T' });
+  await sql`select cb.squad_set('rq', ${sql.json(doc)}, 'ahmed')`;
+  assert.equal((await sql`select squad from cb.projects where slug = 'rq'`)[0].squad.roles.tester.agent, undefined);
+});
