@@ -5200,9 +5200,10 @@ end $$;
 -- to merge into the card; the history event keeps all of it plus the stage change.
 create function cb._stage_move(tid bigint, to_stage text, hold text, note text, data jsonb default '{}') returns void language plpgsql as $$
 #variable_conflict use_variable
-declare fromst text; p text; to_kind text; kept text[];
+declare fromst text; p text; title text; to_kind text; kept text[];
+        pg cb.pages%rowtype; qid bigint; saved_actor text;
 begin
-  select t.stage, t.project, cb._for_agents(t.labels) into fromst, p, kept from cb.tasks t where t.id = tid for update;
+  select t.stage, t.project, t.title, cb._for_agents(t.labels) into fromst, p, title, kept from cb.tasks t where t.id = tid for update;
   to_kind := cb._flow_step(p, to_stage) ->> 'kind';
   -- #4593 review 100 F2 (lead's ruling): a for: label binds the next claim only: a card that passes its stage loses it,
   -- and the history says so in plain words. Entering its first stage (from none) keeps it. #4679: so does a move into or
@@ -5228,6 +5229,19 @@ begin
   perform set_config('cb.note', '', true);
   perform set_config('cb.data', '', true);
   delete from cb.stage_nudges n where n.task_id = tid;
+  if to_kind = 'approve' then
+    select * into pg from cb.pages g where g.task_id = tid;
+    saved_actor := current_setting('cb.actor', true);
+    -- #4559: an approval question can still be opened while the project wraps up.
+    perform set_config('cb.ask_internal', 'on', true);
+    qid := cb.ask(p, format('Approve the design for #%s "%s"?', tid, title),
+                  jsonb_build_array(jsonb_build_object('label', 'Approve', 'description', 'advance the card'),
+                                    jsonb_build_object('label', 'Changes needed', 'description', 'send it back with your note')),
+                  task_id => tid::text, context => pg.body || E'\n\nv' || pg.version || ', written by ' || pg.updated_by, actor => 'board');
+    perform set_config('cb.ask_internal', '', true);
+    perform set_config('cb.actor', coalesce(saved_actor, ''), true);
+    update cb.questions q set approval_for = tid, page_version = pg.version where q.id = qid;
+  end if;
 end $$;
 
 -- Validate and normalize an optional structured cb pass report (#4355):
@@ -5369,7 +5383,7 @@ create function cb.stage_pass(id text, summary text, links jsonb default '{}', a
 returns text language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); t cb.tasks%rowtype; tid bigint := cb.norm_id(id); r text := cb._role(a);
-        lk jsonb := coalesce(links, '{}'); nxt text; hold text; extra jsonb := '{}'; v int; qid bigint; pgbody text; rs text[];
+        lk jsonb := coalesce(links, '{}'); nxt text; hold text; extra jsonb := '{}'; qid bigint; rs text[];
         pt cb.task_parts%rowtype; rp text := nullif(trim(repo), ''); rep jsonb; st jsonb; kind text; k text;
 begin
   select * into t from cb.tasks x where x.id = tid for update;
@@ -5451,8 +5465,7 @@ begin
     end if;
   end loop;
   if kind = 'page' then
-    select g.version, g.body into v, pgbody from cb.pages g where g.task_id = tid;
-    if v is null then raise exception 'write the design page first: cb page set % -f <file>', tid; end if;
+    if not exists (select 1 from cb.pages g where g.task_id = tid) then raise exception 'write the design page first: cb page set % -f <file>', tid; end if;
     -- several repos (#3703): the card names its repos before approval; unnamed, they come from its area tags, in squad order
     if t.repos is null then
       select array_agg(z.rname order by z.ix) into rs
@@ -5476,17 +5489,6 @@ begin
   perform cb._stage_move(tid, nxt, hold, trim(summary),
     extra || jsonb_build_object('links', lk, 'pass', true, 'pass_stage', t.stage)
     || case when rep is not null then jsonb_build_object('report', rep) else '{}'::jsonb end);
-  if cb._flow_step(t.project, nxt) ->> 'kind' = 'approve' then
-    -- #4559: exempt from the disabled-project ask rule, and only this call (the setting is cleared right after)
-    perform set_config('cb.ask_internal', 'on', true);
-    qid := cb.ask(t.project, format('Approve the design for #%s "%s"?', tid, t.title),
-                  jsonb_build_array(jsonb_build_object('label', 'Approve', 'description', 'it goes to build'),
-                                    jsonb_build_object('label', 'Changes needed', 'description', 'back to ' || a || ' with your note')),
-                  task_id => tid::text, context => pgbody || E'\n\nv' || v || ', written by ' || a, actor => 'board');
-    perform set_config('cb.ask_internal', '', true);
-    perform cb.set_actor(a);
-    update cb.questions q set approval_for = tid, page_version = v where q.id = qid;
-  end if;
   return coalesce(nxt, 'done');
 end $$;
 
