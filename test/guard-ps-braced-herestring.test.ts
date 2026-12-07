@@ -8,7 +8,8 @@ import { evaluate, ROLES } from '../kit/guard/core.mjs';
 const ask = (command: string, role: string, shell?: string) =>
   evaluate({ tool: 'shell', command, role, shell, protectedBranches: ['main', 'master'] }) as { allow: boolean; reason?: string };
 const NON_LEAD = ROLES.filter((r) => r !== 'lead');
-const SHELLS = [undefined, 'bash', 'powershell'];
+// bash reads quotes inside ${ } and curly quotes as letters, so there these shapes hide nothing: PowerShell and no shell named
+const SHELLS = [undefined, 'powershell'];
 const wrap = (middle: string, open = "echo ${@'\n}", close = "echo ${\n'@}") => `${open}\n${middle}\n${close}`;
 
 const PUSHES = ['git push origin main', 'git push -f origin feat'];

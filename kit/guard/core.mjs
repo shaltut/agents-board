@@ -8232,14 +8232,21 @@ function judge(name, args, fed, depth, vars = new Map()) {
 
 // #4776: Git Bash drops every carriage return, quoted ones too, in -c text, a script file and stdin, so a word split by
 // one runs. Text holding any is judged without them as well as as written, never instead: PowerShell ends a line at one
-function readings(text) {
+// shell: as evaluate() was told. The PowerShell readings below are added only under powershell or with no shell named (R2: under bash
+// they refused must-pass bash such as ssh "${VPS}" and "${HOME}/.ssh/k"); callers that judge script text pass nothing: bash
+function readings(text, shell = 'bash') {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
+  if (shell === 'bash') return read;
   // R2 on PR 516: PowerShell reads ‘ ’ ‚ ‛ as ' and “ ” „ ‟ as ", so 'x’ is a closed string there: read that way too, beside
   if (/[‘-‟]/.test(text)) read.push(...read.map((r) => r.replace(/[‘-‛]/g, "'").replace(/[“-‟]/g, '"')));
   // #6675: and with PowerShell's braced variables read out, beside, never instead: once as PowerShell pairs quotes, and once with every
   // ${...} read out wherever it stands (R2: a quote psBraced reads otherwise, a curly one or one inside $( ), must not hide a pair)
   return text.includes('${') ? [...new Set([...read, ...read.map(psBraced), ...read.map(bracedAll)])] : read;
 }
+// the braced variable at..j ($ to }) as these readings write it: a plain name (${HOME}, ${env:PATH}, ${VPS}) as it is, so the rules
+// that know such names (the lead's deploy host, the $HOME/ exemption) read it as they did; any other name, which can hold a quote,
+// a line end or @' (R2: under no shell named they refused must-pass bash), $v
+const bracedName = (text, at, j) => (/^[A-Za-z_][\w:]{0,200}$/.test(text.slice(at + 2, j)) ? text.slice(at, j + 1) : '$v');
 // every ${...} written $v, quotes or not (a } a backtick escapes does not close it); a ${ with no } leaves the rest as it is. One pass
 function bracedAll(text) {
   let out = '', i = 0;
@@ -8247,7 +8254,7 @@ function bracedAll(text) {
     let j = at + 2;
     for (; j < text.length && text[j] !== '}'; j++) if (text[j] === '`') j++;
     if (j >= text.length) break;
-    out += `${text.slice(i, at)}$v`;
+    out += text.slice(i, at) + bracedName(text, at, j);
     i = j + 1;
   }
   return out + text.slice(i);
@@ -8288,7 +8295,7 @@ function psBraced(text) {
     } else if (c === '$' && text[i + 1] === '{') {
       let j = i + 2;
       for (; j < n && text[j] !== '}'; j++) if (text[j] === '`') j++;
-      out += '$v';
+      out += j < n ? bracedName(text, i, j) : '$v';
       i = Math.min(n, j + 1);
     } else {
       out += c;
@@ -8527,7 +8534,7 @@ function evaluateOne(req) {
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       const judge = (command, depth) => {
-      const spellings = readings(command).flatMap((r) => unredirected(r)); // #4776, #4803
+      const spellings = readings(command, shell ?? 'unnamed').flatMap((r) => unredirected(r)); // #4776, #4803
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
         const shown = revealed(written, shell);
