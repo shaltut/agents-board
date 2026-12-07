@@ -45,7 +45,8 @@ test('#6962 (PR 566 review): long and multi-line subscripts, ${x[1]:=b}, increme
 test('#6962: reads and plain words with a subscript that assign nothing stay allowed', () => {
   const ok = ['echo "${CB_ROLE:=x}"', '[ "$CB_ROLE" != x ]', '[[ CB_ROLE >= 1 ]]', 'i=3; ((i-=1)); let j*=2', 'x[1]-=2', 'let "i=1"', 'cb log 1 "uses ${CB_ROLE[1]} in a note"', "cb log 1 'uses ${CB_ROLE[1]:=b} in a note'", 'cb log 1 "uses CB_ROLE[0]=x in a note"', 'cb tell x "${CB_ROLE[0]}"', 'echo "${CB_ROLE:-x}"', 'declare -x FOO', 'declare -a arr; echo $CB_ROLE', 'i=0; ((i++))', 'echo $((i++)) CB_ROLE', 'local -a items', 'echo ${#CB_ROLE[@]}',
 'echo ${CB_ROLE[0]}', 'echo $CB_ROLE', 'echo "${CB_ROLE[@]}"', 'grep "CB_ROLE[0]=" notes.txt', 'echo CB_ROLE[0]', 'ls CB_ROLE[0]', '[[ CB_ROLE[0] == x ]]', 'echo x[0]=1',
-    'MYVAR[0]=x', 'echo $CB_ROLE[0]'];
+    'MYVAR[0]=x', 'echo $CB_ROLE[0]',
+    'cb log 1 "CB_ROLE[0]= and \\${CB_ROLE[1]:=b} are refused now"', 'cb log 1 "the \\${CB_ROLE[1]:=b} shape"'];
   const shut: string[] = [];
   for (const role of ROLES) for (const shell of SHELLS) for (const c of ok) if (!ask(c, role, shell).allow) shut.push(`${role}/${shell}: ${JSON.stringify(c)}: ${ask(c, role, shell).reason?.slice(0, 60)}`);
   assert.deepEqual(shut, [], 'these are refused');
@@ -55,4 +56,8 @@ test('#6962: a long run of subscripts is judged in time', () => {
   const t = Date.now();
   for (const c of ['echo ' + 'CB_ROLE['.repeat(30000), 'echo ' + 'CB_ROLE[0] '.repeat(20000), 'CB_ROLE' + '['.repeat(100000), 'echo ' + 'CB_ROLE[ '.repeat(20000) + '=', 'declare ' + '-a '.repeat(60000), 'declare -a ' + 'CB_ROLE '.repeat(30000), '((' + 'CB_ROLE++ '.repeat(30000), 'echo ' + 'CB_ROLE[x] '.repeat(20000)]) ask(c, 'builder', 'bash');
   assert.ok(Date.now() - t < 12000, `took ${Date.now() - t} ms`);
+});
+
+test('#6962: an escaped backslash before the dollar leaves the expansion live, so it is refused', () => {
+  for (const role of ROLES) assert.equal(ask('cb log 1 "a \\\\${CB_ROLE[1]:=b}"', role, 'bash').allow, false, role);
 });
