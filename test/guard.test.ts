@@ -4164,12 +4164,14 @@ test('#6919: where the line is PowerShell, a quoted message holding a smart quot
 // seat-variable change
 test('#6945: a quoted script path before a message command does not make the message read as code', () => {
   const note = 'two skips: (2) a heredoc word <<\\"E\\"X is read as E, also inside a plain \\$( ). Fix: a; read \\$x';
-  const shapes = [
+  // a \$( in the message is bash's escape only: with no shell named the line may be PowerShell, where it runs (#6961, #6920)
+  const escaped = [
     `S="/tmp/scratch"; cd "$S"; "$S/gopost.sh" 545 6938 f.md NO-GO 2>&1 | tail -1 | cut -c1-100; cb tell B1@pc "R2: ${note}" 2>&1 | tail -1`,
     '"$S/x.sh"; cb tell B "a; read \\$(" | tail -1',
-    '"${S}/x.sh"; cb tell B "a; read $x"',
   ];
-  for (const shell of [undefined, 'powershell']) mustAllow(shapes, 'reviewer', { shell });
+  mustAllow(escaped, 'reviewer', { shell: 'bash' });
+  mustBlock(escaped, 'reviewer');
+  for (const shell of [undefined, 'powershell', 'bash']) mustAllow(['"${S}/x.sh"; cb tell B "a; read $x"'], 'reviewer', { shell });
   // the program may still be a builtin: a bare variable, a / only inside an expansion, an unquoted word bash splits
   mustBlock(['"$S"; cb tell B "a; read $x"', '"${S:-/x}"; cb tell B "a; read $x"', '$S/x; cb tell B "a; read $x"',
     '"$1/x"; cb tell B "a; read $x"'], 'reviewer');
