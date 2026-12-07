@@ -25,6 +25,16 @@ function cleanEnv(extra: Record<string, string> = {}) {
   return { ...env, ...extra };
 }
 type Out = { decision?: string; reason?: string };
+
+test('#7009: an argument cannot supply the program text for a shell', () => {
+  const allowed = (command: string, script?: string, shell = 'bash') =>
+    evaluate({ tool: 'shell', shell, role: 'builder', command, readScript: () => script ?? null }).allow;
+  assert.equal(allowed('source ./helper.sh', 'helper() { sh -c "$1"; }'), false);
+  assert.equal(allowed('helper() { bash -lc "$@"; }'), false);
+  assert.equal(allowed('function Show-Note { pwsh -Command $args }', undefined, 'powershell'), false);
+  assert.equal(allowed('helper() { printf "%s" "$1"; }'), true);
+  assert.equal(allowed('sh -c \'printf "%s" "$1"\' _ hello'), true);
+});
 // One hook run. The bulk of the rows call runClaudeShim in this process: a real run now starts a judge child process
 // (#5208, core.runGuarded), and thousands of those do not fit the runner's deadline. A copied or other file, and real: true,
 // run for real: exit 0 and JSON on stdout (an empty stdout would be an allow, so JSON.parse failing fails the test).
