@@ -151,15 +151,17 @@ test('#6704 review (R4): a digest inside the restart grace does not use the outa
   assert.equal(m.length, 1, 'after the grace: told');
   assert.match(m[0].summary, /supervisor not running since \d\d:\d\dZ/);
   assert.equal(m[0].data.urgent, true);
-  await tick(sql);
-  assert.equal((await told(sql)).length, 1, 'not again');
-  // a new outage is a new one
+  // a later outage is a new one, though its digest reads the same as the first (same minute, same holder): no tick in between, so the digest
+  // hash the first one left is what the second is compared with. Its expiry is the first one's plus ten seconds, not a second rounding of now()
+  const first = (await sql`select expires_at from cb.leases`)[0].expires_at as Date;
   await take(sup);
-  await sql`update cb.leases set expires_at = date_trunc('minute', now()) - interval '1 hour' + interval '20 seconds'`;
+  await sql`update cb.leases set expires_at = ${first}::timestamptz + interval '10 seconds'`;
   await tick(sql);
   m = await told(sql);
-  assert.equal(m.length, 2, 'a later outage is told again, though its digest reads the same as the first (same minute, same holder)');
-  assert.equal(m[1].summary, m[0].summary);
+  assert.equal(m.length, 2, 'the second outage is told too');
+  assert.equal(m[1].summary, m[0].summary, 'and reads the same as the first');
+  await tick(sql);
+  assert.equal((await told(sql)).length, 2, 'not again');
 });
 
 test('#6704 review (R4): a board that never had a supervisor tells it once, after its first 10 minutes', async () => {
