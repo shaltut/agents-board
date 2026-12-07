@@ -69,7 +69,8 @@ test('#7021: a remote command, or ssh that does not run stdin, stays as it was',
   assert.deepEqual(differ, []);
 });
 
-// R3 speed read: the behaviour tests do not grow the input. Twice the words must stay well under twice a quadratic.
+// R3 speed read: twice the words, judged as builder, must stay well under twice a quadratic.
+// Each pair is printed: a pass used to leave no ratio, and the 3.2x check only applies once the larger sample reaches 300 ms.
 test('#7021: a long pipe into ssh grows in linear time', () => {
   const cases: [string, (k: number) => string][] = [
     ['words piped to ssh', (k) => 'echo ' + 'x '.repeat(16000 * k) + '| ssh host'],
@@ -78,13 +79,15 @@ test('#7021: a long pipe into ssh grows in linear time', () => {
   ];
   const time = (command: string) => {
     const from = performance.now();
-    ask(command);
+    ask(command, 'builder');
     return performance.now() - from;
   };
   const slow: string[] = [];
   for (const [name, make] of cases) {
     const t1 = time(make(1)), t2 = time(make(2));
-    if (t2 >= 2000 || (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2)) slow.push(`${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms at twice the size`);
+    const line = `${name}: ${Math.round(t1)} ms, ${Math.round(t2)} ms, ${(t2 / Math.max(t1, 20)).toFixed(2)}x`;
+    console.log(line);
+    if (t2 >= 2000 || (t2 >= 300 && t2 / Math.max(t1, 20) > 3.2)) slow.push(line);
   }
   assert.deepEqual(slow, []);
 });
