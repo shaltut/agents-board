@@ -819,11 +819,11 @@ begin
       ac := current_setting('cb.actor', true);
       if not (cb._is_dashboard() or (cb._can(ac, 'lead') and nullif(trim(coalesce(current_setting('cb.note', true), '')), '') is not null)) then
         raise exception '#% is at %: % (only Ahmed, or the lead with a note, closes it outside the pipeline)', old.id, old.stage,
-          case when old.stage = 'approval' then cb._finish_line(old) else 'finish it with ' || cb._finish_line(old, ac) end;
+          case when cb._flow_step(old.project, old.stage) ->> 'kind' = 'approve' then cb._finish_line(old) else 'finish it with ' || cb._finish_line(old, ac) end;
       end if;
     end if;
     -- review is the status of a card waiting at approval; any other staged card parked there would fall out of every list
-    if new.status = 'review' and new.status is distinct from old.status and new.stage is distinct from 'approval' then
+    if new.status = 'review' and new.status is distinct from old.status and (cb._flow_step(new.project, new.stage) ->> 'kind') is distinct from 'approve' then
       raise exception '#% is at %: finish it with %', old.id, cb._stage_words(old.stage), cb._finish_line(old, current_setting('cb.actor', true));
     end if;
     if new.project is distinct from old.project and not cb._is_dashboard() then
@@ -834,7 +834,7 @@ begin
   -- and one of several repos its parts (#3703: they would count as held work forever)
   if tg_op = 'UPDATE' and old.stage is not null and new.status in ('done', 'cancelled') and new.status is distinct from old.status then
     new.stage := null; new.stage_since := null;
-    if old.stage = 'approval' then
+    if cb._flow_step(old.project, old.stage) ->> 'kind' = 'approve' then
       update cb.questions q set status = 'withdrawn' where q.approval_for = old.id and q.status in ('open', 'sent_back', 'dormant');
     end if;
     -- who built and reviewed each part stays on the card (build:<repo>, review:<repo>: keys no rule reads)
@@ -5011,7 +5011,7 @@ begin
     select t.project, t.stage into p, st from cb.tasks t where t.id = tid;
     if p is null then raise exception 'no task #%', tid; end if;
     select * into pg from cb.pages g where g.task_id = tid for update;
-    if st = 'approval' then
+    if cb._flow_step(p, st) ->> 'kind' = 'approve' then
       raise exception '#% waits for Ahmed''s approval of v%: to change the page, take it back with cb fail % "<why>"', tid, pg.version, tid;
     end if;
   else
@@ -5084,7 +5084,7 @@ begin
     select * into pg from cb.pages g where g.task_id = cb.norm_id(task) for update;
     if pg.id is null then raise exception '#% has no page', cb.norm_id(task); end if;
     select * into t from cb.tasks x where x.id = pg.task_id for update;
-    if t.stage = 'approval' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project) then
+    if cb._flow_step(t.project, t.stage) ->> 'kind' = 'approve' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project) then
       select max(q.id) into wq from cb.questions q where q.approval_for = t.id and q.status <> 'withdrawn';
       raise exception '#% waits for your approval: answer %, which also sends it to build', t.id,
         coalesce('Q' || wq, 'its approval question');
@@ -5137,7 +5137,7 @@ begin
       left join cb.page_versions ap on ap.page_id = g.id and ap.version = a.av
       cross join lateral (select a.av, case when waiting.w8 then waiting.wq end wq,
           case when waiting.w8 then 'waiting' when a.av is null then 'draft' when a.av = g.version then 'approved' else 'changed' end state
-        from (select coalesce(t.stage = 'approval' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project), false) w8,
+        from (select coalesce(cb._flow_step(t.project, t.stage) ->> 'kind' = 'approve' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project), false) w8,
                      (select max(x.id) from cb.questions x where x.approval_for = t.id and x.status <> 'withdrawn') wq) waiting) s
      where (p is null or g.project = p)
        and (st is null or s.state = st)
@@ -5161,7 +5161,7 @@ begin
   if s = 'none' and t.stage is null then raise exception '#% is not in the pipeline', tid; end if;
   if coalesce(trim(why), '') = '' then raise exception 'why is required: say in one line why this card skips the pipeline'; end if;
   -- a design waiting for Ahmed is his: the lead neither restages it nor frees it (#3800 review)
-  if t.stage = 'approval' then
+  if cb._flow_step(t.project, t.stage) ->> 'kind' = 'approve' then
     raise exception '#% waits for Ahmed''s approval: he answers, or the designer takes it back with cb fail % "<why>"', tid, tid;
   end if;
   if t.assignee is not null or t.status not in ('next', 'backlog') then
@@ -5200,14 +5200,15 @@ end $$;
 -- to merge into the card; the history event keeps all of it plus the stage change.
 create function cb._stage_move(tid bigint, to_stage text, hold text, note text, data jsonb default '{}') returns void language plpgsql as $$
 #variable_conflict use_variable
-declare fromst text; kept text[];
+declare fromst text; p text; to_kind text; kept text[];
 begin
-  select t.stage, cb._for_agents(t.labels) into fromst, kept from cb.tasks t where t.id = tid for update;
+  select t.stage, t.project, cb._for_agents(t.labels) into fromst, p, kept from cb.tasks t where t.id = tid for update;
+  to_kind := cb._flow_step(p, to_stage) ->> 'kind';
   -- #4593 review 100 F2 (lead's ruling): a for: label binds the next claim only: a card that passes its stage loses it,
   -- and the history says so in plain words. Entering its first stage (from none) keeps it. #4679: so does a move into or
   -- out of approval, which no seat claims: a label set at design holds through to the build
   -- Nor does cb fail take it off (cb.keep_for, set by cb.stage_fail): the card goes back to the same kind of agent
-  if fromst is null or to_stage = fromst or 'approval' in (fromst, to_stage)
+  if fromst is null or to_stage = fromst or to_kind = 'approve' or cb._flow_step(p, fromst) ->> 'kind' = 'approve'
      or current_setting('cb.keep_for', true) = 'on' then kept := '{}'; end if;
   if cardinality(kept) > 0 then
     note := concat_ws('; ', nullif(note, ''), format('it was kept for %s for one stage only, so any seat may take it now', cb._agents_words(kept)));
@@ -5215,10 +5216,10 @@ begin
   perform set_config('cb.stage_ok', 'on', true);
   perform set_config('cb.note', coalesce(note, ''), true);
   perform set_config('cb.data', (coalesce(data, '{}') || jsonb_build_object('stage', jsonb_build_object('from', fromst, 'to', to_stage)))::text, true);
-  update cb.tasks t set stage = case when to_stage = 'done' then null else to_stage end,
-         stage_since = case when to_stage = 'done' then null else now() end,
+  update cb.tasks t set stage = to_stage,
+         stage_since = case when to_stage is not null then now() end,
          assignee = hold,
-         status = case to_stage when 'approval' then 'review' when 'done' then 'done' else 'next' end,
+         status = case when to_stage is null then 'done' when to_kind = 'approve' then 'review' else 'next' end,
          links = t.links || coalesce(data -> 'links', '{}'),
          crew = t.crew || coalesce(data -> 'crew', '{}'),
          labels = case when cardinality(kept) > 0 then array(select l from unnest(t.labels) with ordinality u(l, o) where lower(l) not like 'for:%' order by o) else t.labels end
@@ -5341,7 +5342,7 @@ drop function if exists cb._flow_step cascade;
 drop function if exists cb._flow_next cascade;
 drop function if exists cb._flow_first cascade;
 drop function if exists cb._flow_kind_first cascade;
-create function cb._flow_step(project text, key text) returns jsonb language sql stable as $$
+create function cb._flow_step(project text, key text) returns jsonb language sql stable strict as $$
   select s from jsonb_array_elements(cb.flow_of(project) -> 'steps') s where s ->> 'key' = key limit 1
 $$;
 create function cb._flow_next(project text, key text) returns text language sql stable as $$
@@ -5475,8 +5476,8 @@ begin
   -- who did a page, change or verdict step, under the step's key: the crew rules of later steps read it
   if kind in ('page', 'change', 'verdict') then extra := jsonb_build_object('crew', jsonb_build_object(t.stage, a)); end if;
   rep := cb._check_pass_report(a, report);
-  nxt := coalesce(cb._flow_next(t.project, t.stage), 'done');
-  hold := case when nxt = 'done' then a end;
+  nxt := cb._flow_next(t.project, t.stage);
+  hold := case when nxt is null then a end;
   perform cb._stage_move(tid, nxt, hold, trim(summary),
     extra || jsonb_build_object('links', lk, 'pass', true, 'pass_stage', t.stage)
     || case when rep is not null then jsonb_build_object('report', rep) else '{}'::jsonb end);
@@ -5491,7 +5492,7 @@ begin
     perform cb.set_actor(a);
     update cb.questions q set approval_for = tid, page_version = v where q.id = qid;
   end if;
-  return nxt;
+  return coalesce(nxt, 'done');
 end $$;
 
 -- A reviewer or qa session sends the card back (to its builder, or to design); the designer takes a card back from approval.
@@ -5603,7 +5604,7 @@ declare tid bigint;
 begin
   select q.approval_for into tid from cb.questions q join cb.tasks t on t.id = q.approval_for
    where q.id = qid and q.status in ('open', 'answered', 'dormant', 'sent_back')
-     and t.stage = 'approval' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project);
+     and cb._flow_step(t.project, t.stage) ->> 'kind' = 'approve' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project);
   if tid is not null and current_setting('cb.stage_ok', true) is distinct from 'on' then
     raise exception 'Q% is the approval for #%: the designer takes it back with cb fail % "<why>"', qid, tid, tid;
   end if;
@@ -5613,7 +5614,7 @@ end $$;
 -- Changes needed back to its designer. Moved on already: a note for the digest, the card is left alone.
 create function cb._approval_answered(qid bigint) returns void language plpgsql as $$
 #variable_conflict use_variable
-declare q cb.questions%rowtype; t cb.tasks%rowtype; picked text[]; latest bigint;
+declare q cb.questions%rowtype; t cb.tasks%rowtype; picked text[]; latest bigint; st jsonb; nxt text;
 begin
   select * into q from cb.questions x where x.id = qid;
   if q.approval_for is null then return; end if;
@@ -5621,21 +5622,25 @@ begin
   if not found then return; end if;
   -- only the card's current approval question moves it: an older one, corrected later, is history
   select max(x.id) into latest from cb.questions x where x.approval_for = t.id and x.status <> 'withdrawn';
-  if t.stage = 'approval' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project) and qid = latest then
+  st := cb._flow_step(t.project, t.stage);
+  if st ->> 'kind' = 'approve' and t.status not in ('done', 'cancelled') and cb._pipeline(t.project) and qid = latest then
     picked := cb._picked(q.options, q.answer, false);
     if 'Approve' = any (picked) then
       -- a first approval leaves the card unassigned; one after a send back to design returns it to its builder. A card of
       -- several repos (or one that has parts) is held by its parts instead: unassigned, each part back with its builder.
-      perform cb._stage_move(t.id, 'build',
-        case when cardinality(coalesce(t.repos, '{}')) > 1 or exists (select 1 from cb.task_parts p where p.task_id = t.id) then null
-             else t.crew ->> 'build' end, 'design approved');
+      nxt := cb._flow_next(t.project, t.stage);
+      perform cb._stage_move(t.id, nxt,
+        case when nxt = 'build' and (cardinality(coalesce(t.repos, '{}')) > 1 or exists (select 1 from cb.task_parts p where p.task_id = t.id)) then null
+             else t.crew ->> nxt end, 'design approved');
       update cb.tasks x set approved_version = q.page_version where x.id = t.id;
       -- the Pages library shows who approved the version and in which Q (#6858)
       update cb.page_versions pv set approved_by = coalesce(nullif(current_setting('cb.actor', true), ''), 'unknown'), approved_at = now(), approved_q = q.id
         from cb.pages g where g.task_id = t.id and pv.page_id = g.id and pv.version = q.page_version;
-      perform cb._parts_open(t.id);
+      if nxt = 'build' then perform cb._parts_open(t.id); end if;
     else  -- Changes needed, or any typed answer: never approve on an ambiguous one, never leave the card waiting
-      perform cb._stage_move(t.id, 'design', t.crew ->> 'design', q.answer);
+      nxt := coalesce(st ->> 'on_fail', cb._flow_kind_first(t.project, 'page'));
+      if nxt is null then raise exception 'approval step % needs an on_fail target', t.stage; end if;
+      perform cb._stage_move(t.id, nxt, t.crew ->> nxt, q.answer);
     end if;
   elsif t.status not in ('done', 'cancelled') and cb._pipeline(t.project) then
     insert into cb.events (actor, project, task_id, kind, summary, data)

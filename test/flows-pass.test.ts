@@ -50,3 +50,29 @@ test('5b-1: a step is passed by its capability and its kind, under its own key; 
   assert.equal(await pass(sql, id, 'R1@mac'), 'done');
   assert.equal((await sql`select crew ->> 'check' as c from cb.tasks where id = ${id}`)[0].c, 'R1@mac', 'crew under the step key');
 });
+
+test('a verdict keyed done stays open until its holder passes it', async () => {
+  const sql = await setup([step('make', 'change', 'build'), step('done', 'verdict', 'review')]);
+  const id = await card(sql, 'make', 'B1@mac');
+  await pass(sql, id, 'B1@mac', PR);
+  assert.deepEqual({ ...(await sql`select stage, status, assignee from cb.tasks where id = ${id}`)[0] },
+    { stage: 'done', status: 'next', assignee: null });
+  await sql`update cb.tasks set assignee = 'R1@mac' where id = ${id}`;
+  await pass(sql, id, 'R1@mac');
+  assert.equal((await sql`select status from cb.tasks where id = ${id}`)[0].status, 'done');
+});
+
+test('named approval protects the page and follows both answers', async () => {
+  const sql = await setup([step('spec', 'page', 'build'), step('signoff', 'approve', null, { on_fail: 'spec' }), step('make', 'change', 'build')]);
+  const id = await card(sql, 'spec', 'B1@mac');
+  await sql`select cb.page_set('plan', task => ${String(id)}, actor => 'B1@mac')`;
+  for (const [answer, target, holder] of [['Changes needed', 'spec', 'B1@mac'], ['Approve', 'make', null]]) {
+    assert.equal(await pass(sql, id, 'B1@mac'), 'signoff');
+    assert.equal((await sql`select status from cb.tasks where id = ${id}`)[0].status, 'review');
+    const q = (await sql`select id from cb.questions where approval_for = ${id} and status = 'open'`)[0].id;
+    await assert.rejects(sql`select cb._approval_guard(${q})`, /is the approval/);
+    await assert.rejects(sql`select cb.page_set('changed', task => ${String(id)}, actor => 'B1@mac')`, /waits for Ahmed/);
+    await sql`select cb.answer(${String(q)}, ${answer}, 'ahmed')`;
+    assert.deepEqual({ ...(await sql`select stage, assignee from cb.tasks where id = ${id}`)[0] }, { stage: target, assignee: holder });
+  }
+});
