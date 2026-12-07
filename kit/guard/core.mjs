@@ -966,6 +966,10 @@ export function check(command) {
 const KILL_BY_NAME = `kill by process name: it stops every process with that name on this machine, other sessions' too (node: the board runner, supervisor and relays). A lookup by name (Get-Process node, pgrep, ps | grep, Win32_Process) feeding a stop counts too. Stop only yours, by PID: note it when you start the process (Start-Process -PassThru, or $! in bash), or list them with their command lines and pick yours (Git Bash: powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"Name='node.exe'\\" | Format-List ProcessId, CommandLine"; in Windows PowerShell the inner command alone; from pwsh wrap it in powershell -NoProfile { ... }; Mac: pgrep -fl node), then stop it in the next command: Stop-Process -Id <pid> (Git Bash: taskkill //PID <pid>; Mac: kill <pid>). Or by the port it listens on: netstat -ano | findstr :<port> (the PID ends the LISTENING line), or on the Mac kill $(lsof -t -iTCP:<port> -sTCP:LISTEN); a port Docker publishes belongs to Docker: stop the container instead`;
 // a command word as a name: no quotes, no path, lower case, no .exe (C:\Windows\System32\taskkill.exe is taskkill)
 // (a leading ! too: herdr agent prompt w1 "!pkill node" runs pkill in that session)
+// #6926: a backslash-newline that continues the line: one with an even run (none included) of backslashes before it, kept as $1.
+// An escaped backslash before a line end (echo x \\<LF>) ends the line there, so the next line is a command of its own, not
+// arguments of this one
+const EOL_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
 const cmdName = (raw) => raw.replace(/["']/g, '').split(/[\\/]/).pop().toLowerCase().replace(/\.(?:exe|com|bat|cmd)$/, '').replace(/^!/, '');
 const KILL_WORDS = new Set(['stop-process', 'spps', 'kill', 'taskkill', 'killall', 'pkill', 'remove-ciminstance', 'terminate',
   'get-process', 'gps', 'ps', 'pgrep', 'pidof', 'tasklist', 'win32_process', 'wmic', 'lsof']);
@@ -1006,7 +1010,7 @@ function literalPids(args) {
 // (kill $PID; ps aux | grep mock). Get-Process -Id and ps -p are not by-name lookups. text has had its messages
 // stripped already (check).
 function killByName(text) {
-  const joined = text.replace(/`\r?\n/g, ' ').replace(/\\\r?\n/g, ' ').replace(/`/g, ' $ ');
+  const joined = text.replace(/`\r?\n/g, ' ').replace(EOL_JOIN, '$1 ').replace(/`/g, ' $ ');
   return scanKills(joined, { lookup: false, stop: false }, false);
 }
 
@@ -1306,7 +1310,7 @@ const byName = (names) => (_w, name, i) => names.has(name[i]);
 // what it prints runs: its quoted words are read as code, as they are where a message command stands bare before the pipe
 const COULD_RUN_STDIN = /sh|ksh|zsh|pwsh|powershell|cmd|iex|invoke-expression|script|source|(?:^|[\s;&|(){}])\.(?=\s|$)/i;
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
-  const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
+  const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(EOL_JOIN, '$1 ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
   const matches = [...text.matchAll(SEGMENT)];
   const segs = matches.map((m) => {
     const raw = m[0].match(WORD) ?? [];
@@ -1372,7 +1376,7 @@ const GIT = new Set(['git']);
 // the text with what a word's spelling can hide taken out, so --exec-pa${e}th, --exec-{path,}, --exec-pa$('th') and --exec-pat`h` read
 // as the words they can be
 function plainWords(command) {
-  let text = command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' '); // ($IFS is a blank)
+  let text = command.replace(EOL_JOIN, '$1').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' '); // ($IFS is a blank)
   // expansions and backticks come out whole (innermost first, a bounded number of times), then quotes, backslashes and braces
   for (let pass = 0; pass < 4 && /\$\(|\$\{|`/.test(text); pass++) {
     text = text.replace(/\$\([^()]*\)|\$\{[^{}]*\}|`[^`]*`/g, '');
@@ -1382,7 +1386,7 @@ function plainWords(command) {
 }
 // the same words with the expansion markers taken out and what they hold kept (the words inside $(git --exec-path) are read too)
 function plainWordsKept(command) {
-  return command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ').replace(/\$[({]|[`)}]/g, ' ').replace(/["'\\{},]/g, '').split(/[\s;&|()<>]+/);
+  return command.replace(EOL_JOIN, '$1').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ').replace(/\$[({]|[`)}]/g, ' ').replace(/["'\\{},]/g, '').split(/[\s;&|()<>]+/);
 }
 // a third reading (round eight): ${...} dropped whole, then the marks of $( ) and backticks, quotes, backslashes, braces and commas REMOVED, not
 // blanked, so a flag spelled inside a substitution (p=$(git -{-,}exec-path), $(git --ex${e}ec-path), pwsh git --e`xec-pat`h) reads as one word
@@ -1390,7 +1394,7 @@ function plainWordsKept(command) {
 // p=$(git --e$(true)xec-path), --e$(:;)xec-path, pwsh $(git --e$(@())xec-path)), then the marks removed. Four readings, each linear
 const GONE_INNER = /\$\((?:[^()$`]|\$(?![({])|\([^()]*\))*\)|\$\{[^{}]*\}|`[^`]*`/g;
 function plainWordsGone(command) {
-  let text = command.replace(/\\\r?\n/g, '').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ');
+  let text = command.replace(EOL_JOIN, '$1').replace(/\$\{IFS\}|\$IFS(?!\w)/g, ' ');
   const words = [];
   for (let k = 0; k < 4; k++) {
     words.push(...text.replace(/\$\(|[)(`"'\\{},]/g, (m) => (m === '(' ? ' ' : '')).split(/[\s;&|<>]+/));
@@ -1417,12 +1421,12 @@ const PLUMBING_NAME = /git-(?:remote-|receive-pack|http-push|send-pack|daemon|sv
 function execPathProgram(command) {
   {
     // (the print is the plain spelling only: git -""-exec-path is the same print, but a quote or a backslash in the flag is how the helper is spelled)
-    const plain = command.replace(/\\\r?\n/g, '');
+    const plain = command.replace(EOL_JOIN, '$1');
     if ((plainWords(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsKept(command).some((w) => w.toLowerCase().startsWith('--exec')) || plainWordsGone(command).some((w) => w.toLowerCase().startsWith('--exec'))) && !isExecPathPrint(plain)) return '--exec-path';
   }
   if (/git-core|libexec[\\/]git|git-/i.test(command)) {
     // one test per word, each over that word alone: linear
-    for (const word of command.replace(/\\\r?\n/g, '').replace(/["']/g, '').split(/[\s;&|()]+/)) {
+    for (const word of command.replace(EOL_JOIN, '$1').replace(/["']/g, '').split(/[\s;&|()]+/)) {
       if (word.length < 5) continue;
       if (/git-core|libexec[\\/]git/i.test(word)) return word.slice(0, 60);
       const last = word.slice(Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\')) + 1);
@@ -6993,7 +6997,7 @@ const endSlashes = (text, shell) => text.replace(/[^\s"';&|()]+/g, (word, at) =>
 // read as written (a bash quoted path, a POSIX one) and with \ as the separator it is to PowerShell and cmd
 function aboveRead(command, cwd, shell) {
   if (!ABOVE_HINT.test(command.replace(/["'\\\x60^]/g, '')) && !ABOVE_HINT.test(command)) return null;
-  const text = stripMessages(command).replace(/\$\{((?:env:)?(?:HOME|USERPROFILE|HOMEPATH))\}/gi, '$$$1').replace(/\\\r?\n/g, ' ').replace(/\x60\r?\n/g, ' ').replace(/\x60/g, ' $ ');
+  const text = stripMessages(command).replace(/\$\{((?:env:)?(?:HOME|USERPROFILE|HOMEPATH))\}/gi, '$$$1').replace(EOL_JOIN, '$1 ').replace(/\x60\r?\n/g, ' ').replace(/\x60/g, ' $ ');
   const base = typeof cwd === 'string' && cwd ? folderOf(cwd) : null;
   // #5115: from the first backslash of a run only, or a run that matches nothing is read again from each of them
   const slashed = endSlashes(text, shell).replace(/(?<!\\)\\+(?=[\w.*~$%?-])/g, (run) => '/'.repeat(run.length));
@@ -7950,7 +7954,7 @@ function sessionIn(cmd, fed, depth, vars = new Map()) {
   // B2: a stdin copy (<&0, exec 3<&0; <&3, < /dev/stdin) goes before the split (its & would cut the segment): removing it
   // only takes a feed away, never adds one
   // #4658: find's {} is a word of its own, not a brace that ends the command (-exec bash {} runs each file as a script)
-  const text = cmd.replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(STDIN_REDIR, ' ').replace(/(?<=[ \t])\{\}(?=[\s;+\\]|$)/g, '__found__');
+  const text = cmd.replace(EOL_JOIN, '$1 ').replace(/`\r?\n/g, ' ').replace(STDIN_REDIR, ' ').replace(/(?<=[ \t])\{\}(?=[\s;+\\]|$)/g, '__found__');
   if (PS_READ.test(replaceQuoted(text.replace(/'[^']*'/g, "''"), (q) => (q[0] === '"' ? '""' : q), PS_STRING_AT, PS_STRING_BODY))) return 'a PowerShell console read (Read-Host, [Console]::ReadLine, $input)';
   const segs = [...text.matchAll(SEGMENT)].map((m) => ({ start: m.index, end: m.index + m[0].length, s: m[0] }));
   const n = segs.length;
