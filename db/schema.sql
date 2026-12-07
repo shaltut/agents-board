@@ -4838,6 +4838,7 @@ begin
 end $$;
 -- a saved flow is a non-empty list of steps with unique non-empty keys, each of the six kinds
 create function cb.flows_before() returns trigger language plpgsql as $$
+declare bad_key text;
 begin
   if jsonb_typeof(new.steps) is distinct from 'array' or jsonb_array_length(new.steps) = 0
      or exists (select 1 from jsonb_array_elements(new.steps) s
@@ -4848,6 +4849,15 @@ begin
      or (select count(distinct s ->> 'key') from jsonb_array_elements(new.steps) s) <> jsonb_array_length(new.steps) then
     raise exception 'flow_steps: a flow is a non-empty list of steps, each with its own key and a kind of page, approve, change, verdict, merge or check'
       using errcode = 'check_violation';
+  end if;
+  with steps as (select * from jsonb_array_elements(new.steps) with ordinality as x(step, pos))
+  select a.step ->> 'key' into bad_key from steps a
+   where a.step ->> 'kind' = 'approve' and not exists (
+     select 1 from steps dest where dest.step -> 'key' = a.step -> 'on_fail'
+        or (a.step ->> 'on_fail' is null and dest.pos < a.pos and dest.step ->> 'kind' = 'page'))
+   order by a.pos limit 1;
+  if found then
+    raise exception 'flow_steps: give approval step % an on_fail target naming a step in this flow', bad_key using errcode = 'check_violation';
   end if;
   return new;
 end $$;
