@@ -1,4 +1,4 @@
-// The supervisor (#3601): `node cli/supervise.ts`, started with `cb supervise` in herdr tab `supervisor` on the PC.
+// The supervisor (#3601): `node cli/supervise.ts`, started with `cb supervise start` in herdr tab `supervisor` on the PC.
 // Every 60 s one tick: per supervised project it starts, restores and closes squad sessions through herdr as planTick
 // says; for every project with a squad that gets work it tells the lead of a seat stopped by its model's quota, and where
 // Ahmed turned automatic backup on it moves a seat still stopped at the next check to its squad's backup (#4787);
@@ -359,12 +359,11 @@ async function act(d: Deps, state: State, plan: TickPlan, switches: Switch[], ou
     const told = memory.capacityTold ??= new Map<string, string>();
     if (plan.capacity) told.set(project, plan.capacity); else told.delete(project);
   }
-  const tabs: Record<string, { pane: string; panes: number }> = {};
   // true: the agent started and has its first prompt
   const launch = async (what: 'restore' | 'start', l: Launch) => {
     const seen = classifyAgentGet(run(l.herdr, ['agent', 'get', herdrName(l.name)], 30_000));
     if (seen !== 'absent') { out.push(`skip ${l.name}: ${seen === 'live' ? 'running in herdr' : `could not check herdr on ${l.machine}`}`); return false; }
-    const r = startOne(l, run, tabs);
+    const r = startOne(l, run);
     out.push(what === 'restore' ? r.line.replace(/^started /, 'restored ') : r.line);
     if (r.ok || r.pane) memory.launched.add(l.name); // the agent exists (up, on a dialog, or its prompt not sent)
     // a startup dialog, or an agent up whose first prompt was not sent: a person finishes it; the lead is told once per block.
@@ -600,7 +599,7 @@ const probe = portHeld;
 
 if (import.meta.main) {
   const dryRun = process.argv.includes('--dry-run'), once = process.argv.includes('--once');
-  const version = createHash('sha256').update(['supervise.ts', 'supervise-plan.ts', 'lease.ts', 'lease-worker.ts', 'board.ts', 'transport.ts', 'squad-up.ts', 'agents/index.ts', 'agents/screen.ts', 'agents/claude.ts', 'agents/codex.ts', 'agents/agy.ts', 'agents/opencode.ts', 'agents/opencode2.ts', 'agents/opencode2-launch.ts', 'agents/pi.ts']
+  const version = createHash('sha256').update(['supervise.ts', 'supervise-plan.ts', 'lease.ts', 'lease-worker.ts', 'board.ts', 'transport.ts', 'squad-up.ts', 'agents/index.ts', 'agents/screen.ts', 'agents/claude.ts', 'agents/codex.ts', 'agents/agy.ts', 'agents/opencode.ts', 'agents/opencode2.ts', 'agents/opencode2-launch.ts', 'agents/pi.ts', 'agents/cursor.ts']
     .map((f) => readFileSync(join(import.meta.dirname, f), 'utf8')).join('\0')).digest('hex').slice(0, 7);
   const app = `cb-supervisor/${version}`;
   // #4958: to the board as every worker goes (transport.ts): the worker API with this machine's supervisor key

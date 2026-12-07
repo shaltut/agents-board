@@ -253,8 +253,9 @@ const OWNER_ONLY = new Set(['squad_set', 'role_text_set', 'role_text_import', 'p
   'project_state', 'project_auto_backup', 'project_wip_set', 'project_close_on_merge', 'merge_green_set', 'host_health_set', 'supervisor_rule_set',
   'role_set', 'role_drop']); // #6854: the role library
 // The Runners page (#4527) is for every admin to read (Q2978); managing the queue is Ahmed's and each project's lead's
-// (Q2982), and a lead is a session (cb job ...), never a signed-in admin. The SQL checks the same (cb._is_owner: exactly
-// ahmed on the dashboard; cb._is_lead); this refuses another admin before the database is asked.
+// (Q2982), and an architect moves that project's waiting jobs (#6674). A lead or architect is a session (cb job ...),
+// never a signed-in admin. The SQL checks the same (cb._is_owner: exactly ahmed on the dashboard; cb._is_lead, and
+// cb._is_architect on a move); this refuses another admin before the database is asked.
 const QUEUE_OWNER = new Set(['job_cancel', 'job_retry', 'job_move', 'job_hold', 'runner_set', 'runner_limits_set']);
 const ownerRule = (admin: Who, fn: string) => admin.name === 'ahmed' ? null
   : OWNER_ONLY.has(fn) ? 'Only Ahmed changes project settings.'

@@ -14,7 +14,7 @@ const useQueue = (project?: string) =>
   useQuery({ queryKey: ['runners', project], refetchInterval: 30_000, queryFn: () => get<Queue>(`/api/runners${qs({ project })}`) })
 
 /** Runners (#4527): every runner's slots and lanes, what runs, what waits and why, and what ended lately. Every admin
- *  reads it (Q2978); Ahmed manages it here, a project's lead with cb job (Q2982). */
+ *  reads it (Q2978); Ahmed manages it here, a project's lead with cb job, an architect with cb job move (Q2982, #6674). */
 export function Runners({ route }: { route: Route }) {
   const { data: q, isLoading, isError } = useQueue(route.project)
   const { data: whoami } = useWho()
@@ -33,7 +33,7 @@ export function Runners({ route }: { route: Route }) {
           Waiting {c.waiting_here} · Running {c.running_here} · Last hour: {c.passed_hour} passed, {c.failed_hour} failed or could not run
           {others && (others.waiting || others.running) ? <> · plus {others.waiting} waiting and {others.running} running for other projects on the same runners</> : null}
         </p>
-        {!owner && <p className="mt-1 text-xs text-muted-foreground">Ahmed manages the queue here; a project's lead uses cb job move, hold and retry.</p>}
+        {!owner && <p className="mt-1 text-xs text-muted-foreground">Ahmed manages the queue here; a project's lead uses cb job move, hold and retry, and an architect uses cb job move.</p>}
       </header>
       {q.holds.length > 0 && (
         <ul className="mb-4 space-y-1">

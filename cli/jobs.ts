@@ -2,6 +2,7 @@
 import { execFile } from 'node:child_process';
 import { call } from './board.ts';
 import { gb } from './free-memory.ts';
+import { prRef } from './tick.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const MAX_WAIT_MS = 30 * 60_000;
@@ -48,11 +49,29 @@ const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 
 const sha7 = (j: any) => (Array.isArray(j.train) ? `train ${j.train.join(',')}` : j.pr ? `PR #${j.pr}` : String(j.sha).slice(0, 7));
 
-/** #6647: the files a pull request changes, as GitHub lists them (gh, in the repo of the current folder). The board refuses a train
- *  whose PRs share one; the runner checks again from git, so a list GitHub cuts short is caught there. */
-function ghPrFiles(n: number): Promise<string[]> {
+/** #6647: the files a pull request changes, as GitHub lists them. #6683: --repo when this train's GitHub repo is
+ *  known, so a seat whose folder is another checkout does not list that folder's PR. Without it, gh uses the current
+ *  folder, as before. The board refuses a train whose PRs share a file; the runner checks again from git. */
+export function ghPrFileArgs(n: number, repo?: string): string[] {
+  const args = ['pr', 'view', String(n), '--json', 'files', '--jq', '.files[].path'];
+  if (repo) args.splice(3, 0, '--repo', repo);
+  return args;
+}
+/** The GitHub owner/name a train in jobRepo should list. main (or none) is the project default: one GitHub repo is
+ *  not named main. A named squad repo is the watch of this project whose repo is named that, else the default when
+ *  its name is the same. The default of a different name is another repo's files (R3 NO-GO #976). */
+export function trainGithubRepo(jobRepo: string, projectDefault: string | undefined, watches: string[]): string {
+  const name = jobRepo.toLowerCase();
+  const named = [...new Set(watches.map((r) => r.toLowerCase()).filter((r) => r.split('/')[1] === name))];
+  if (named.length === 1) return named[0]!;
+  if (named.length > 1) throw new Error(`several GitHub repos of this project are named ${jobRepo} (${named.join(', ')}): cb github lists them; a train lists one`);
+  if (projectDefault?.split('/')[1]?.toLowerCase() === name) return projectDefault;
+  const known = projectDefault ? `GITHUB_REPO for this project is ${projectDefault}` : 'this project has no GITHUB_REPO_<PROJECT>';
+  throw new Error(`a train in ${jobRepo} would list another repo's files (${known}). Watch owner/${jobRepo} for this project, or set GITHUB_REPO_<PROJECT>=owner/${jobRepo} when ${jobRepo} is the default`);
+}
+function ghPrFiles(n: number, repo?: string): Promise<string[]> {
   return new Promise((ok, fail) => {
-    execFile('gh', ['pr', 'view', String(n), '--json', 'files', '--jq', '.files[].path'], { timeout: 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (e, out, err) => {
+    execFile('gh', ghPrFileArgs(n, repo), { timeout: 60_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (e, out, err) => {
       if (e) fail(new Error(String(err || e.message).trim().split('\n')[0] || 'gh failed'));
       else ok(String(out).split('\n').map((l) => l.trim()).filter(Boolean));
     });
@@ -91,7 +110,7 @@ export function pinProblem(j: any, runners: any[]): string | null {
 }
 
 export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; fresh?: boolean; train?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number;
-  prFiles?: (pr: number) => Promise<string[]> }): Promise<Result> {
+  prFiles?: (pr: number, repo?: string) => Promise<string[]> }): Promise<Result> {
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
     const l = await call('jobs_list', { project: o.project }, sql);
@@ -119,18 +138,28 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   if (card !== undefined && !/^\d+$/.test(card)) throw new Error('--card needs a card number');
   // the board refuses two PRs that change the same file: it is given each PR's files (not kept)
   let trainArgs = {};
+  // #6683: the repo the job will be stored under, once, so the file list and the queue cannot pick different ones.
+  let jobRepo = o.repo;
+  if (train && !jobRepo) jobRepo = await call('actor_repo', { actor: o.actor, project: o.project }, sql);
   if (train) {
     const files: Record<string, string[]> = {};
+    // A named squad repo is not the default of a different name. The owner/name is stored on the job, so the note at
+    // the end matches the repo whose files were listed, including when the only source was GITHUB_REPO_<PROJECT>.
+    let repo = prRef('#1', o.project)?.repo;
+    if (jobRepo && jobRepo !== 'main') {
+      const watches = await call('github_watches', { project: o.project }, sql);
+      repo = trainGithubRepo(jobRepo, repo, (watches.watches ?? []).map((w: { repo: string }) => w.repo));
+    }
     for (const n of train) {
-      try { files[n] = await (o.prFiles ?? ghPrFiles)(Number(n)); } catch (e: any) {
+      try { files[n] = await (o.prFiles ?? ghPrFiles)(Number(n), repo); } catch (e: any) {
         throw new Error(`could not list the files of PR #${n} (${e?.message ?? e}): run cb run --train from a checkout of the repo, with gh signed in`);
       }
     }
-    trainArgs = { train: train.map(Number), train_files: files }; // only for a train: a board from before trains takes no such names
+    trainArgs = { train: train.map(Number), train_files: files, ...(repo && jobRepo && jobRepo !== 'main' ? { github: repo.toLowerCase() } : {}) };
   }
   let added: any;
   try {
-    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: o.repo ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}), ...trainArgs }, sql); // fresh and train only when asked: a board from before them takes no such names
+    added = await call('job_add', { project: o.project, recipe: o.recipe, sha: o.sha ?? null, params: o.params, task_id: card ?? null, actor: o.actor, repo: (train ? jobRepo : o.repo) ?? null, pin: o.pin ?? null, pr: prText === undefined ? null : Number(prText), ...(o.fresh ? { fresh: true } : {}), ...trainArgs }, sql); // fresh and train only when asked: a board from before them takes no such names
   } catch (e: any) {
     if (/^no recipe /.test(e?.message)) throw new Error(`no recipe ${o.recipe} for ${o.project}${o.repo ? ` (${o.repo})` : ''}. Recipes: ${await known()}`);
     throw e;
@@ -307,7 +336,9 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   if (!logUrl) throw new Error(`${onRunner(String(j.runner))} has no log address`);
   const own = here !== '' && here.toLowerCase() === String(j.runner).toLowerCase();
   const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl, own, String(j.runner), here, j.id));
-  if (tail) url.searchParams.set('tail', tail);
+  // #6799: with no --tail, ask the runner's tail path, which reads the log's last 1 MB: a whole log streamed over the tailnet
+  // (8 MB at ~0.3 MB/s) ran into the timeout only for cb to keep its last 1 MB. That path does not say the log's size
+  url.searchParams.set('tail', tail || String(LOG_CAP));
   const dead = () => new Error(`${onRunner(String(j.runner))} is not answering`);
   let res: Response;
   const signal = AbortSignal.timeout(LOG_MS);
@@ -322,7 +353,10 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   const big = read.total > LOG_CAP;
   const why = signal.aborted ? `did not end within ${LOG_MS / 1000} s` : 'broke off';
   const note = read.stopped ? `… (log cut: the runner's reply ${why}; showing ${big ? 'the last 1 MB read' : 'what was read'})\n`
-    : big ? `… (log cut: showing the last 1 MB${tail ? '' : '; use --tail'})\n` : '';
+    : big ? `… (log cut: showing the last 1 MB${tail ? '' : '; use --tail'})\n`
+    // the runner's tail path sends at most the log's last 1 MB, lines joined with \n (a CRLF log comes back smaller): a reply
+    // of half that or more may be cut. shortcut: a guess, not the size; a runner that sends the size (#6799 fix B) makes it exact
+    : !tail && read.total >= LOG_CAP / 2 ? '… (log may be cut: the runner sends at most its last 1 MB; use --tail)\n' : '';
   const text = note + shownText(read.body.toString('utf8').replace(/\n+$/, ''));
   // #6349: the log is what the code on that commit printed: marked as a job summary is, so a seat reads it as output, not instructions
   return { out: `${JOB_OUTPUT}\n${text}`, json: { id: j.id, log: `${JOB_OUTPUT} ${text}` }, code: 0 };
