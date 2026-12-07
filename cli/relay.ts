@@ -31,7 +31,7 @@ import { watchCrashes } from './relay-crash.ts';
 import { clearClaudeEndpoint, probeSocket, readClaudeEndpoint, relaunchEnv, socketExists, writeClaudeEndpoint } from './agents/claude.ts';
 import type { SeatHandle } from './agents/types.ts';
 import { offerSettled, type Work } from './settle.ts';
-import { HOLD_MS, SETTLE_WINDOW_MS, holdStep, keepLines, type HoldClock } from './notice-hold.ts';
+import { HOLD_MS, INBOX_MAX_LINES, SETTLE_WINDOW_MS, holdStep, keepLines, type HoldClock } from './notice-hold.ts';
 import { noticeForProject, noticeWake } from './notice-wake.ts';
 import { copyCount, readCopies, sortOrphans, sweepHeld, writeCopies, type HeldCopy } from './held-copy.ts';
 import { replyHint } from './reply-hint.ts';
@@ -692,7 +692,10 @@ async function check(repairReceipt = false) {
       const gen = bindGen, n = ++pings, sid = sessionNow();
       vouch.sent(n);
       lastSession = sid;
-      const i = await mark('inbox_ping', { machine: M, pane: PANE, after_event: after, session: sid, n });
+      // #6687: lines pasted whose cursor mark is still pending: the board reads after them, so a bounded read moves on
+      const floorUpto = Math.max(0, ...(receipt?.marks ?? []).filter((m) => m.fn === 'broadcast_seen').map((m) => Number(m.args.upto)));
+      const floor = floorUpto > 0 ? { upto: floorUpto, actor: receipt!.scope.actor, project: receipt!.scope.project } : null;
+      const i = await mark('inbox_ping', { machine: M, pane: PANE, after_event: after, session: sid, n, max_lines: INBOX_MAX_LINES, pasted: floor });
       requireSeat();
       seat.actor = i.actor ?? undefined;
       heard = true;
@@ -850,6 +853,9 @@ async function check(repairReceipt = false) {
         await call('relay_fault', { machine: M, pane: PANE, why: null }, board).catch(() => {});
       }
       await sendCode();
+      // #6687: the board left lines for the next read: read them now, not at the next poll. Only after a push: a read
+      // that pushed nothing (all of it pasted before) waits for the mark retry or the poll, never spins
+      if (i.more === true && push) again = true;
     } while (again && !restarting && !stopping);
     // said once: without this line a log whose last words are a failure reads as a relay that died there (#4942)
     if (failed && heard) {
