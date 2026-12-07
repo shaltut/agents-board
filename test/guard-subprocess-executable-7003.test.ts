@@ -33,3 +33,34 @@ test('#7003: a harmless list with executable=, and the same lists without it, st
   for (const c of allowed) assert.equal(ask(c).allow, true, `${c}: ${ask(c).reason}`);
   assert.equal(ask(py(`subprocess.run(["x", "pr", "merge", "5"], executable="/usr/bin/gh")`), 'lead').allow, true, 'a lead merges');
 });
+
+// #7003 rework (PR 596): git dispatches on argv[0] when it is git-<command>, so dropping that word leaves `git -f`.
+// executable= also has to be read the way other strings are: a prefix, adjacent literals, a + join. A value that is not a
+// literal (and not sys.executable) beside a list of two or more hides the program.
+test('#7003: a git-<command> argv zero is the subcommand, and executable= is read with prefixes and joins', () => {
+  const refused = [
+    py(`subprocess.run(["git-push", "-f", "origin", "feat"], executable="/usr/bin/git")`),
+    py(`subprocess.run(["x", "push", "-f", "origin", "feat"], executable=f"/usr/bin/git")`),
+    py(`subprocess.run(["x", "push", "-f", "origin", "feat"], executable=rb"/usr/bin/git")`),
+    py(`subprocess.run(["x", "push", "-f", "origin", "feat"], executable="/usr/bin" "/git")`),
+    py(`subprocess.run(["x", "push", "-f", "origin", "feat"], executable="/usr" + "/bin/git")`),
+    py(`subprocess.run(["x", "push", "-f", "origin", "feat"], executable="""/usr/bin/git""")`),
+    py(`g="/usr/bin/git"; subprocess.run(["x", "push", "-f", "origin", "feat"], executable=g)`),
+    py(`name="git"; subprocess.run(["x", "push", "-f", "origin", "feat"], executable=f"/usr/bin/{name}")`),
+    py(`subprocess.run(["x", "status"], executable=g)`),
+    `python3 -c 'import os; os.execv("/usr/bin/git", ["git-push", "-f", "origin", "feat"])'`,
+  ];
+  for (const c of refused) assert.equal(ask(c).allow, false, c);
+  const allowed = [
+    py(`subprocess.run(["git-status", "--short"], executable="/usr/bin/git")`),
+    py(`subprocess.run(["x", "status", "--short"], executable=f"/usr/bin/git")`),
+    py(`subprocess.run(["x", "-la"], executable=rb"/bin/ls")`),
+    py(`subprocess.run(["x", "status"], executable="/usr" + "/bin/git")`),
+    py(`subprocess.run(["x", "-la"], executable=sys.executable)`),
+    py(`subprocess.run(["x", "push", "-f", "origin", "feat"], executable=sys.executable)`),
+    `python3 -c 'import os; os.execv("/usr/bin/git", ["git-status", "--short"])'`,
+  ];
+  for (const c of allowed) assert.equal(ask(c).allow, true, `${c}: ${ask(c).reason}`);
+  const hidden = ask(py(`subprocess.run(["x", "status"], executable=g)`));
+  assert.match(hidden.reason ?? '', /executable=/, hidden.reason);
+});
