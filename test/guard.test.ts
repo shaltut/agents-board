@@ -31,6 +31,9 @@ test('#7009: an argument cannot supply the program text for a shell', () => {
     evaluate({ tool: 'shell', shell, role: 'builder', command, readScript: () => script ?? null }).allow;
   assert.equal(allowed('source ./helper.sh', 'helper() { sh -c "$1"; }'), false);
   assert.equal(allowed('source ./helper.sh', 'note() { echo "$1"; }\nDIR=/tmp\nssh example.invalid "ls $DIR"'), true);
+  const saved = 'note() { label="$1"; }\nnote hello\ncopy="$label"\n';
+  for (const sink of ['sh -c "printf $label"', 'ssh example.invalid "printf $label"', 'ssh example.invalid "printf $copy"'])
+    assert.equal(allowed('source ./helper.sh', saved + sink), false, sink);
   assert.equal(allowed('helper() { bash -lc "$@"; }'), false);
   assert.equal(allowed('function Show-Note { pwsh -Command $args }', undefined, 'powershell'), false);
   assert.equal(allowed('helper() { printf "%s" "$1"; }'), true);
