@@ -28,7 +28,7 @@ const ask = async (s: any, body: string, options: unknown = null) =>
 test('#6795: an answered question shows its answer, the picked option, who answered and the ruling made from it', async () => {
   const { web, s } = await seed();
   const q = await ask(s, 'Merge now and owe the docs?', OPTIONS);
-  const open = (await s`select cb.mem_show(${'Q' + q}, 'B1@pc') as m`)[0].m;
+  const open = (await s`select cb.question_show(${'Q' + q}, 'B1@pc') as m`)[0].m;
   assert.equal(Number(open.id), Number(q));
   assert.equal(open.status, 'open');
   assert.equal(open.answer, null);
@@ -37,7 +37,7 @@ test('#6795: an answered question shows its answer, the picked option, who answe
   await web`select cb.answer(${String(q)}, 'Merge now — owe the docs as a board task', 'ahmed')`;
   const m = (await s`select cb.mem_rule(${'Q' + q}, null, 'orch@pc') as m`)[0].m;
   for (const id of [`Q${q}`, `q${q}`]) {
-    const r = (await s`select cb.mem_show(${id}, 'B1@pc') as m`)[0].m;
+    const r = (await s`select cb.question_show(${id}, 'B1@pc') as m`)[0].m;
     assert.equal(r.project, 'demo');
     assert.equal(r.asked_by, 'B1@pc');
     assert.equal(r.body, 'Merge now and owe the docs?');
@@ -50,21 +50,23 @@ test('#6795: an answered question shows its answer, the picked option, who answe
     assert.equal(r.memories[0].status, 'proposed');
   }
   // a plain number is still a memory id, not a question
-  await assert.rejects(s`select cb.mem_show('99999999', 'B1@pc')`, /memory M99999999 not found/);
+  // a Q is not a memory id, and a plain number is still no question
+  await assert.rejects(s`select cb.mem_show(${'Q' + q})`, /bad memory id/);
+  await assert.rejects(s`select cb.mem_show('99999999')`, /memory M99999999 not found/);
 });
 
 test('#6795: a seat of another project is refused; the dashboard reads any; an unknown question is named', async () => {
   const { web, s } = await seed();
   const q = await ask(s, 'Private to demo?');
-  await assert.rejects(s`select cb.mem_show(${'Q' + q}, 'B2@pc')`, /not in your project/);
-  await assert.rejects(s`select cb.mem_show(${'Q' + q}, null)`, /not in your project/);
-  await assert.rejects(s`select cb.mem_show(${'Q' + q}, 'nobody@pc')`, /not in your project/);
-  await assert.rejects(s`select cb.mem_show(${'Q' + q}, 'ahmed')`, /not in your project/); // a session cannot read as ahmed
-  assert.equal((await web`select cb.mem_show(${'Q' + q}) as m`)[0].m.body, 'Private to demo?');
-  await assert.rejects(s`select cb.mem_show('Q99999999', 'B1@pc')`, /question Q99999999 not found/);
+  await assert.rejects(s`select cb.question_show(${'Q' + q}, 'B2@pc')`, /not in your project/);
+  await assert.rejects(s`select cb.question_show(${'Q' + q}, null)`, /not in your project/);
+  await assert.rejects(s`select cb.question_show(${'Q' + q}, 'nobody@pc')`, /not in your project/);
+  await assert.rejects(s`select cb.question_show(${'Q' + q}, 'ahmed')`, /not in your project/); // a session cannot read as ahmed
+  assert.equal((await web`select cb.question_show(${'Q' + q}) as m`)[0].m.body, 'Private to demo?');
+  await assert.rejects(s`select cb.question_show('Q99999999', 'B1@pc')`, /question Q99999999 not found/);
   // reading writes nothing: no event, no actor row
   const before = (await web`select count(*)::int as n from cb.events`)[0].n;
-  await s`select cb.mem_show(${'Q' + q}, 'B1@pc')`;
+  await s`select cb.question_show(${'Q' + q}, 'B1@pc')`;
   assert.equal((await web`select count(*)::int as n from cb.events`)[0].n, before);
 });
 

@@ -534,7 +534,7 @@ async function mem(): Promise<{ out?: string; json?: unknown }> {
       if (!a.length) throw new Error('usage: cb mem show M<id>  |  cb mem show Q<id>');
       // #6795: a question, with its answer and the memory made from it (the seats of its project)
       if (/^q\d+$/i.test(a[0])) {
-        const q: any = await call('mem_show', { id: a[0], actor });
+        const q: any = await call('question_show', { id: a[0], actor });
         const mems = (q.memories as any[]).map((x) => `M${x.id} ${x.kind} ${x.status}: ${x.title}`);
         return { out: [`Q${q.id} [${q.status}] ${q.project} · asked by ${q.asked_by} ${String(q.created_at).slice(0, 16).replace('T', ' ')}`,
           q.body, q.context && `context: ${q.context}`,
