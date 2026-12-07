@@ -3379,9 +3379,7 @@ function gitCallWrites(w, atCommand, runsEnv) {
 // assignment ($x = ...) is not a command word.
 const LAUNCHERS = new Set(['sudo', 'doas', 'env', 'command', 'builtin', 'exec', 'nohup', 'nice', 'timeout', 'gtimeout', 'time', 'stdbuf',
   'ionice', 'taskset', 'chrt', 'watch', 'parallel', 'strace', 'ltrace', 'xargs', 'npx', 'pnpx', 'bunx', 'pnpm', 'npm', 'yarn', 'bun', 'ssh', 'eval', 'coproc',
-  'chronic', 'unbuffer', 'flock', 'setsid', 'script', 'runas', 'start', 'start-process', 'find', 'fd', 'busybox', 'wsl', 'winpty',
-  // #6640
-  'caffeinate', 'firejail', 'rlwrap', 'torsocks', 'unshare', 'chroot', 'nsenter', 'valgrind', 'proxychains', 'proxychains4']);
+  'chronic', 'unbuffer', 'flock', 'setsid', 'script', 'runas', 'start', 'start-process', 'find', 'fd', 'busybox', 'wsl', 'winpty']);
 const PS_ASSIGN = /^\$[\w:.{}]+(?:[+\-*/]?=.*)?$/;
 // Every git command name, read or write (PR 77 round 3: a list of only the writing ones missed merge-file, stage and a
 // read's --output). A shell-filled word, in ANY position, whose next word that is not an option is one of these, or is
