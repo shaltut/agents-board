@@ -5410,6 +5410,7 @@ $$;
 drop function if exists cb._flow_step cascade;
 drop function if exists cb._flow_next cascade;
 drop function if exists cb._flow_first cascade;
+drop function if exists cb._flow_kind_first cascade;
 create function cb._flow_step(project text, key text) returns jsonb language sql stable strict as $$
   select s from jsonb_array_elements(cb.flow_of(project) -> 'steps') s where s ->> 'key' = key limit 1
 $$;
@@ -5420,6 +5421,10 @@ create function cb._flow_next(project text, key text) returns text language sql 
 $$;
 create function cb._flow_first(project text) returns text language sql stable as $$
   select cb.flow_of(project) -> 'steps' -> 0 ->> 'key'
+$$;
+-- the first step of a kind (the design step a card goes back to, the build step a NO-GO returns to)
+create function cb._flow_kind_first(project text, kind text) returns text language sql stable as $$
+  select s ->> 'key' from jsonb_array_elements(cb.flow_of(project) -> 'steps') with ordinality x(s, n) where s ->> 'kind' = kind order by n limit 1
 $$;
 -- who passes a step, by its capability, in the words the stages always used
 drop function if exists cb._cap_words cascade;
@@ -5555,8 +5560,8 @@ end $$;
 create function cb.stage_fail(id text, why text, to_stage text default null, actor text default null, repo text default null)
 returns text language plpgsql as $$
 #variable_conflict use_variable
-declare a text := cb.set_actor(actor); t cb.tasks%rowtype; tid bigint := cb.norm_id(id); s text := lower(nullif(trim(to_stage), '')); nxt text; qid bigint;
-        pt cb.task_parts%rowtype; rp text := nullif(trim(repo), ''); parts text; lh text;
+declare a text := cb.set_actor(actor); t cb.tasks%rowtype; tid bigint := cb.norm_id(id); s text := nullif(trim(to_stage), ''); nxt text; qid bigint;
+        pt cb.task_parts%rowtype; rp text := nullif(trim(repo), ''); parts text; lh text; st jsonb; kind text; dk text; bk text;
 begin
   select * into t from cb.tasks x where x.id = tid for update;
   if not found then raise exception 'task #% not found', tid; end if;
@@ -5564,15 +5569,24 @@ begin
     raise exception '%', coalesce(cb._review_words(t.project, a), cb._builder_words(t.project, tid));
   end if;
   if coalesce(trim(why), '') = '' then raise exception 'why is required: say in one line what is wrong'; end if;
-  if s is not null and s not in ('design', 'build') then raise exception 'to is design (default: build)'; end if;
+  -- #6857 5b: the card's step in its project's flow, and the flow's design (page) and build (change) steps
+  st := cb._flow_step(t.project, t.stage); kind := st ->> 'kind';
+  dk := coalesce(cb._flow_kind_first(t.project, 'page'), 'design');
+  bk := coalesce(cb._flow_kind_first(t.project, 'change'), 'build');
+  -- R4: --to as the flow spells the key; else any case, as the stage names always were (DESIGN is design)
+  if s is not null then
+    s := coalesce((select x ->> 'key' from jsonb_array_elements(cb.flow_of(t.project) -> 'steps') x where x ->> 'key' = s limit 1),
+                  (select x ->> 'key' from jsonb_array_elements(cb.flow_of(t.project) -> 'steps') x where lower(x ->> 'key') = lower(s) limit 1), s);
+  end if;
+  if s is not null and s not in (dk, bk) then raise exception 'to is % (default: %)', dk, bk; end if;
   select string_agg(p.repo, ', ' order by array_position(t.repos, p.repo), p.repo) into parts from cb.task_parts p where p.task_id = tid;
   if rp is not null and parts is null then raise exception '#% has no parts: drop --repo', tid; end if;
   -- what the lead is told when its cb fail has no other path: at merge, a stale GO wants a fresh one, not a redesign
-  lh := case when t.stage = 'merge'
-             then format('nothing goes back from merge: for a GO on an older head, ask the reviewer for a fresh GO; to change the design, cb fail %s --to design "<why>"', tid)
-             else format('the lead sends #%s back to design: cb fail %s --to design "<why>"', tid, tid) end;
-  if s = 'design' and t.stage in ('build', 'review', 'merge', 'qa') and cb._is_lead(a, t.project) then
-    nxt := 'design';  -- the lead's send back (#3800): parts freed and holders told below
+  lh := case when kind = 'merge'
+             then format('nothing goes back from %s: for a GO on an older head, ask the reviewer for a fresh GO; to change the design, cb fail %s --to %s "<why>"', t.stage, tid, dk)
+             else format('the lead sends #%s back to %s: cb fail %s --to %s "<why>"', tid, dk, tid, dk) end;
+  if s = dk and kind in ('change', 'verdict', 'merge', 'check') and cb._is_lead(a, t.project) then
+    nxt := dk;  -- the lead's send back (#3800): parts freed and holders told below
   elsif parts is not null and t.stage in ('build', 'review', 'merge') then
     -- the reviewer's part, at its own stage (the card may be back at build already)
     select * into pt from cb.task_parts p
@@ -5585,24 +5599,24 @@ begin
       raise exception 'you hold no part of #%: claim it first (cb next)', tid;
     end if;
     nxt := coalesce(s, 'build');
-  elsif t.stage in ('review', 'qa') then
+  elsif kind in ('verdict', 'check') then
     if t.assignee is distinct from a then raise exception '#% is not held by you: claim it first', tid; end if;
-    nxt := coalesce(s, 'build');
+    nxt := coalesce(s, st ->> 'on_fail', bk);
     if parts is not null and nxt = 'build' then
       if rp is null then raise exception 'name the repo that fails: cb fail % --repo <repo> "<why>" (parts: %)', tid, parts; end if;
       select * into pt from cb.task_parts p where p.task_id = tid and p.repo = rp;
       if not found then raise exception '% is not a part of #%: %', rp, tid, parts; end if;
     end if;
-  elsif t.stage = 'approval' and a = t.crew ->> 'design' then
-    nxt := 'design';
+  elsif kind = 'approve' and a = t.crew ->> dk then
+    nxt := coalesce(st ->> 'on_fail', dk);
     select q.id into qid from cb.questions q where q.approval_for = tid and q.status in ('open', 'answered') order by q.id desc limit 1;
     perform set_config('cb.stage_ok', 'on', true);  -- lets cb._approval_guard pass the designer's own withdraw
     if qid is not null then perform cb.withdraw(qid::text, a); end if;
     perform set_config('cb.stage_ok', '', true);
   else
-    if t.stage in ('build', 'merge') and cb._is_lead(a, t.project) then raise exception '%', lh; end if;
-    if t.stage = 'build' and t.assignee = a then
-      raise exception 'you hold #% at build: cb fail sends back a card in review or qa. If it cannot be built as approved, ask the lead to send it back: cb fail % --to design "<why>"', tid, tid;
+    if kind in ('change', 'merge') and cb._is_lead(a, t.project) then raise exception '%', lh; end if;
+    if kind = 'change' and t.assignee = a then
+      raise exception 'you hold #% at %: cb fail sends back a card in review or qa. If it cannot be built as approved, ask the lead to send it back: cb fail % --to % "<why>"', tid, t.stage, tid, dk;
     end if;
     raise exception 'cb fail is for the holder of a card in review or qa, the designer taking a card back from approval, or the project''s lead sending a card back to design';
   end if;
@@ -5621,11 +5635,12 @@ begin
     return 'build';
   end if;
   perform set_config('cb.keep_for', 'on', true);
-  perform cb._stage_move(tid, nxt, case nxt when 'design' then t.crew ->> 'design' else t.crew ->> 'build' end, trim(why));
+  -- back to whoever did that step (crew is kept under the step key)
+  perform cb._stage_move(tid, nxt, t.crew ->> nxt, trim(why));
   perform set_config('cb.keep_for', '', true);
   -- the parts wait for re-approval, held by nobody: cb._parts_open gives each back to its builder. Their holders (but
   -- the one sending it back) are told: nothing else reaches them.
-  if nxt = 'design' then
+  if nxt = dk then
     insert into cb.events (actor, project, task_id, kind, summary, data)
     select 'board', t.project, tid, 'message',
            format('#%s went back to design: %s. Your part %s waits for re-approval', tid, trim(why), p.repo),
@@ -5680,7 +5695,7 @@ begin
         from cb.pages g where g.task_id = t.id and pv.page_id = g.id and pv.version = q.page_version;
       if nxt = 'build' then perform cb._parts_open(t.id); end if;
     else  -- Changes needed, or any typed answer: never approve on an ambiguous one, never leave the card waiting
-      nxt := coalesce(st ->> 'on_fail', (select s ->> 'key' from jsonb_array_elements(cb.flow_of(t.project) -> 'steps') s where s ->> 'kind' = 'page' limit 1));
+      nxt := coalesce(st ->> 'on_fail', cb._flow_kind_first(t.project, 'page'));
       if nxt is null then raise exception 'approval step % needs an on_fail target', t.stage; end if;
       perform cb._stage_move(t.id, nxt, t.crew ->> nxt, q.answer);
     end if;
