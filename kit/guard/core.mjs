@@ -11,6 +11,33 @@
 export const ROLES = Object.freeze(['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator']);
 // read and report: no edits, commits or pushes (Q2799: architect and owner keep Edit/Write)
 export const READ_ONLY_ROLES = Object.freeze(['reviewer', 'qa', 'investigator']);
+// #6854: roles are a library on the board, and the guard judges a seat by its capabilities, which the launcher puts in the
+// pane's env as CB_CAPS (a comma list, or none). The guard reads only write (edit, commit, push a feature branch), merge
+// (merge a pull request) and lead (prompt panes, ssh to the deploy target); the others gate the board. A built-in role
+// launched without CB_CAPS (a seat started before this release) keeps this table, today's rules
+export const CAPS = Object.freeze(['lead', 'steer', 'merge', 'design', 'build', 'review', 'qa', 'research', 'write']);
+export const BUILTIN_CAPS = Object.freeze({
+  lead: ['lead', 'merge', 'write'], architect: ['design', 'steer', 'write'], owner: ['design', 'write'], builder: ['build', 'write'],
+  reviewer: ['review'], qa: ['qa'], investigator: ['research'],
+});
+// a library role's name, as the board takes it (cb.roles): anchored and bounded
+const ROLE_NAME = /^[a-z][a-z0-9-]{0,23}$/;
+/** CB_CAPS read: undefined when not set, [] for none, the words when each is a capability, null when unreadable. */
+export function parseCaps(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return undefined;
+  const text = String(raw).trim();
+  if (text.length > 200) return null;
+  if (text === 'none') return [];
+  const words = text.split(',').map((w) => w.trim());
+  return words.every((w) => CAPS.includes(w)) ? words : null;
+}
+// the capabilities of the seat being judged, for one evaluate (reset in its finally, as fedWhole is); checkRole called on
+// its own reads the built-in table
+let seatCaps = null;
+const capsOf = (role) => seatCaps ?? BUILTIN_CAPS[role] ?? [];
+const can = (role, cap) => capsOf(role).includes(cap);
+// a seat that may not write: a role and no write capability (no role is no seat)
+const readOnlySeat = (role) => !!role && !can(role, 'write');
 
 const QUOTED = String.raw`"(?:\\.|[^"\\])*"|'[^']*'`;
 // #4742: text.replace(<a global QUOTED pattern>, fn) in linear time. A global replace tries a " with no close again from
@@ -1595,7 +1622,7 @@ function pushProgram(name, args, role) {
     const sub = args.find((x) => !x.startsWith('-'))?.toLowerCase();
     if (sub && SVN_WRITES.has(sub)) return `git svn ${sub} writes to the server: ${PUSH_WHY}`;
   }
-  if (name === 'lfs' && READ_ONLY_ROLES.includes(role) && args.find((x) => !x.startsWith('-'))?.toLowerCase() === 'push') return `git lfs push uploads objects: ${readsOnly(role)}`;
+  if (name === 'lfs' && readOnlySeat(role) && args.find((x) => !x.startsWith('-'))?.toLowerCase() === 'push') return `git lfs push uploads objects: ${readsOnly(role)}`;
   return null;
 }
 // git's words w, git at i, its subcommand at j: the reason this call gets past the rules, or null
@@ -1804,7 +1831,7 @@ function gitHides(w, i, j, role, text) {
   if (sub.toLowerCase() === 'http-push') return `git ${sub} pushes past the branch rules: push with git push, ${NAME_IT}`;
   // #4661 S1: a subcommand the shell fills in can be push (S=push; git $S origin $B), for every role
   if ((isFilled(sub) || /[$`%]/.test(sub)) && isCommandWord(w, i)) return `git ${sub}: a subcommand the shell fills in can push past the branch rules: name the subcommand`;
-  if (!READ_ONLY_ROLES.includes(role)) return null;
+  if (!readOnlySeat(role)) return null;
   if (RO_GIT_WRITES.has(sub) || (sub === 'hash-object' && w.slice(j + 1).some((x) => /^-[^-]*w/.test(x)))) return `git ${sub}: ${readsOnly(role)}`;
   // git as the command: first in its segment, or after assignments, launchers (sudo git ci) and $( (x=$(git ci))
   if (isCommandWord(w, i) && !GIT_COMMANDS.has(sub)) { // as written (#4833): git's own names are case-sensitive
@@ -2089,7 +2116,7 @@ function gitRuns(w, i, j, role, text) {
     const why = value && valueRuns(setting, value, role, text);
     if (why) return why;
   }
-  if (!READ_ONLY_ROLES.includes(role)) return null;
+  if (!readOnlySeat(role)) return null;
   if (found.length) return `${found[0][0]} makes git run a command: ${readsOnly(role)}`;
   const write = w[j] === 'subtree' && w.slice(j + 1).find((x) => /^(?:push|add|merge|pull)$/.test(x));
   return write ? `git subtree ${write}: ${readsOnly(role)}` : null;
@@ -3683,7 +3710,7 @@ const CHECK_WORD = (seg) => /(?:^|[ \t])--check(?![\w-])/.test(blankQuoted(seg).
 // blocked even with --check: those variables are what make the installer itself refuse to run in a seat
 // #5004: and CB_OPENCODE2_ACTIVE, the mark of a running OpenCode 2.x seat: with it cleared a nested launch starts and
 // deletes the live seat's config folder. The five patterns below name the same variables
-const SEAT_VARS = /CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)(?![\w])/i;
+const SEAT_VARS = /CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?![\w])/i;
 // PR 96 review r2 (1): CB_ROLE and CB_AGENT are what make a pane a seat: with them the guard applies its seat rules and
 // the installer refuses to run. A seat that assigns, unsets or removes either (CB_ROLE= codex exec, env -u, unset,
 // Remove-Item Env:, SetEnvironmentVariable, $env:CB_ROLE=, a delete in interpreter code) or clears its whole environment
@@ -3691,14 +3718,14 @@ const SEAT_VARS = /CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)(?![\w])/i;
 // dangerous-command rules only. A name the guard cannot read (unset $n, env -u $X, Env:CB_*) counts as one of them.
 // Reading them stays open ($CB_ROLE, ${CB_ROLE:-x}, $env:CB_ROLE, printenv, grep). Quoted text is judged only when
 // the command runs code (bash -c "unset CB_ROLE"), so grep "CB_ROLE=" stays a search. Each test reads a segment once.
-const SEAT_VAR = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
+const SEAT_VAR = /^CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)$/i;
 // a mention that is not a $ read: CB_ROLE, Env:CB_ROLE, process.env.CB_ROLE, 'CB_ROLE'
-const SEAT_VAR_NAMED = /(?<![\w$]|\$\{|\$env:|\$\{env:)CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)(?!\w)/i;
+const SEAT_VAR_NAMED = /(?<![\w$]|\$\{|\$env:|\$\{env:)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)/i;
 // an assignment: CB_ROLE=, CB_ROLE+=, export/set CB_ROLE=, $env:CB_ROLE =, process.env.CB_ROLE=, os.environ['CB_ROLE'] =
 // #4669 [6]: PowerShell's braced ${env:CB_ROLE} = ... too (a closing brace before the =)
-const SEAT_VAR_SET = /(?<![\w$]|\$\{)CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)(?!\w)["'`]?[\]}]?[ \t]*\+?\\?=(?!=)/i;
+const SEAT_VAR_SET = /(?<![\w$]|\$\{)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)["'`]?[\]}]?[ \t]*\+?\\?=(?!=)/i;
 // #4669: for CB_ROLE in ... (or select) assigns it on each pass
-const SEAT_VAR_FOR = /(?<![\w.$:\\/-])(?:for|select)[ \t]+CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)(?!\w)/i;
+const SEAT_VAR_FOR = /(?<![\w.$:\\/-])(?:for|select)[ \t]+CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)/i;
 // #4669 [5]: eval, declare and the like assigning through a name they are given ($x=, ${x}=): a name the guard cannot read
 const NAME_ASSIGNER = /(?<![\w.$:\\/-])(?:eval|declare|typeset|export|local|readonly|let)(?![\w-])/i;
 const ASSIGN_THROUGH = /\$\{?[A-Za-z_]\w*\}?\+?=(?!=)/;
@@ -3956,9 +3983,9 @@ function withoutScriptBody(command) {
 const QUOTED_SET_TOKEN = /[\u0003\u0004\u0005]|[;&|\n]+|(?:[^\s"';&|(){}!\\\u0003-\u0005]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*')+/g;
 const QUOTED_SET_NAME = /^(?:export|declare|typeset|readonly|local|unset|env|setx)$/;
 const QUOTED_PREFIX = /^(?:if|then|else|elif|do|while|until|time|sudo|command|builtin|nohup|[A-Za-z_]\w*\+?=.*)$/i;
-const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)\+?=/i;
-const SEAT_WORD_NAME = /^CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
-const SEAT_WORD_REF = /^[A-Za-z_]\w*\+?=CB_(?:ROLE|AGENT|OPENCODE2_ACTIVE)$/i;
+const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)\+?=/i;
+const SEAT_WORD_NAME = /^CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)$/i;
+const SEAT_WORD_REF = /^[A-Za-z_]\w*\+?=CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)$/i;
 const COMMAND_RESERVED = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', 'time']);
 function flattenSubstitutions(raw, ps = false) {
   if (!/[$`<>]/.test(raw)) return { out: raw, open: false };
@@ -4072,7 +4099,7 @@ function quotedSeatSet(raw, ps = false) {
   if (!/"|'|\\|\$/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
   // (the walk only ever refuses a word that names a seat variable, with its quotes and backslashes off: a command with no such name is not
   // walked, so a big quoted note of open substitutions costs what it cost before the quoted reading, PR 329 batch finding)
-  if (!/cb_(?:role|agent|opencode2_active)/i.test(raw.replace(/["'\\]/g, ''))) return false;
+  if (!/cb_(?:role|agent|caps|opencode2_active)/i.test(raw.replace(/["'\\]/g, ''))) return false;
   const { out, open } = flattenSubstitutions(raw, ps);
   // a level still open at the end: the text is judged as it stands too (fail closed)
   return quotedSeatWalk(out) || (open && quotedSeatWalk(raw));
@@ -4264,7 +4291,7 @@ function freshLaunch(name, a, hosts, role, vars) {
     }
     if (destination === null) return null;
     let host = sshHost(unquote(destination));
-    if (role === 'lead' && name === 'ssh' && LEAD_SSH_HOST.test(host) && !OWN_HOST_VAR.test(host)) {
+    if (can(role, 'lead') && name === 'ssh' && LEAD_SSH_HOST.test(host) && !OWN_HOST_VAR.test(host)) {
       const key = host.replace(/^\$\{?|\}$/g, '');
       host = vars.get(key);
       if (host !== DEPLOY_TARGET || localHost(host, hosts)) return `${name} variable host outside the deploy target`;
@@ -4293,7 +4320,7 @@ function freshLaunch(name, a, hosts, role, vars) {
     let i = 0;
     while (i < a.length && a[i].startsWith('-')) i += HERDR_OPT_ARG.has(a[i]) ? 2 : 1;
     const sub = a.slice(i).filter((x) => !x.startsWith('-')).slice(0, 2).map(unquote);
-    if (role === 'lead' && LEAD_HERDR.has(sub.join(' '))) return null;
+    if (can(role, 'lead') && LEAD_HERDR.has(sub.join(' '))) return null;
     // #5160: --help or -h after the subcommand's own words (at most two), and nothing else, prints a manual and starts nothing:
     // a third word is a target, any other flag may carry text
     // a redirect (2>&1, 2>/dev/null, > file) is not a word of the command; a lone > or 2> takes the next word as its file
@@ -5012,7 +5039,7 @@ export function scriptReader(cwd, fs) {
   };
 }
 
-const SEAT_VARS_CHANGE = 'changing CB_ROLE or CB_AGENT (assigning, unsetting or removing either, or clearing the environment with env -i or the like): those two variables are what make this pane a seat, so a command or a child CLI (codex exec, opencode run, claude -p, agy) started without them runs with the dangerous-command rules only, and the guard installer would run. Reading them is fine (echo $CB_ROLE). CB_OPENCODE2_ACTIVE, the mark of a running OpenCode 2.x seat, is held the same way. A test that needs other values sets them in its own child\'s env inside the test file. Only changing the text of a file? Use your file editing tool: a script run from the shell is judged as code, its quoted strings too, so an ordinary word there (unset, env:) can read as this. A change to your seat: cb ask';
+const SEAT_VARS_CHANGE = 'changing CB_ROLE or CB_AGENT (assigning, unsetting or removing either, or clearing the environment with env -i or the like): those two variables are what make this pane a seat, so a command or a child CLI (codex exec, opencode run, claude -p, agy) started without them runs with the dangerous-command rules only, and the guard installer would run. Reading them is fine (echo $CB_ROLE). CB_CAPS (the seat\'s capabilities, #6854) and CB_OPENCODE2_ACTIVE, the mark of a running OpenCode 2.x seat, are held the same way. A test that needs other values sets them in its own child\'s env inside the test file. Only changing the text of a file? Use your file editing tool: a script run from the shell is judged as code, its quoted strings too, so an ordinary word there (unset, env:) can read as this. A change to your seat: cb ask';
 const SEAT_VARS_IN_SCRIPT = 'a script body was read as shell: the guard judges an inline script (a python or node heredoc, -c or -e) as commands, its quoted strings too, and words in this one (unset, export, set, del, env: and the like) read as changing the variables that make this pane a seat, though the command names neither. Nothing ran. Only changing the text of a file? Use your file editing tool. A script that must change its environment: cb ask';
 const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
 // a hidden spelling as plain text: quote pairs and a backslash between letters go (only ever an extra test: the
@@ -7005,7 +7032,7 @@ export function sparePatterns(command, shell) {
 }
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
   if (!role) return null;
-  if (!ROLES.includes(role)) return `unknown CB_ROLE "${role}"`;
+  if (!ROLES.includes(role) && !seatCaps) return `unknown CB_ROLE "${role}"`;
   const hostList = Array.isArray(hosts) ? hosts : [];
   const spared = sparePatterns(String(command ?? ''), shell); // #4923, #5061
   const seatVars = seatVarChange(String(command ?? ''), shell) ?? freshEnv(spared, hostList, role, deployHost);
@@ -7054,7 +7081,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (trust) return trust;
   const pi = piRun(command);
   if (pi) return pi;
-  const readOnly = READ_ONLY_ROLES.includes(role);
+  const readOnly = readOnlySeat(role);
   const pushRules = (w, j) => {
     if (readOnly) return `git push: ${readsOnly(role)}`;
     const { words, opts, del } = pushArgs(w, j);
@@ -7090,7 +7117,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (programs) return programs;
   const branch = protectedPush(command, ['main', 'master']);
   if (branch) return pushReason(branch);
-  if (role === 'lead') return null;
+  if (can(role, 'merge')) return null;
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
   // repos/{owner}/{repo}/pulls/5/merge -X PUT)
@@ -7164,7 +7191,7 @@ const GAPS = new RegExp(GAP, 'g');
 // (A glued substitution is dropped by dropGlued first; here only the single characters a shell or PowerShell drops: a backtick, a
 // caret, a backslash, a quote, the $ of $"...". One character each, none of them two ways: nothing to backtrack into.)
 const SEAT_GAP = String.raw`(?:\x60|\^|\\|\$(?=[\x22\x27])|[\x22\x27])`;
-const SEAT_NAMES = ['CB_ROLE', 'CB_AGENT', 'CB_OPENCODE2_ACTIVE'];
+const SEAT_NAMES = ['CB_ROLE', 'CB_AGENT', 'CB_CAPS', 'CB_OPENCODE2_ACTIVE'];
 // Only where the shell takes the word as an argument (export, declare, env, unset ...): C""B_ROLE=x at the start of a command is not
 // an assignment in bash (the name must be unquoted), so it stays as it is
 const SEAT_SPLIT = new RegExp(String.raw`(?<=(?<![\w.-])(?:export|declare|typeset|local|readonly|unset|env|set|setx|printenv)(?![\w.-])[^;&|\n]{0,200})(?<![\w{$])(?:${SEAT_NAMES.map((n) => [...n].join(SEAT_GAP + '*')).join('|')})(?!\w)`, 'gi');
@@ -7250,7 +7277,7 @@ function maskLiteral(text, ps = false) {
 // joined on, is looked up among the names the guard fences, and one that is a name or the start of one is refused (the
 // substitution may print the rest). Each opener reads at most a name's length back, so the lookup is linear
 const GLUE_NAME_WORDS = [...new Set([...FENCE_WORDS, ...ADDED_WORDS, ...PLAIN_WORDS, 'git', 'gh', 'az', 'env', 'export', 'declare', 'typeset', 'readonly',
-  'local', 'unset', 'setx', 'taskkill', 'kill', 'sudo', 'bash', 'sh', 'cb_role', 'cb_agent', 'cb_opencode2_active'].map((w) => w.toLowerCase()))];
+  'local', 'unset', 'setx', 'taskkill', 'kill', 'sudo', 'bash', 'sh', 'cb_role', 'cb_agent', 'cb_caps', 'cb_opencode2_active'].map((w) => w.toLowerCase()))];
 const GLUE_PREFIXES = new Set();
 let GLUE_MAX = 0;
 for (const name of GLUE_NAME_WORDS) {
@@ -8447,14 +8474,26 @@ function revealedByLine(text, shell) {
 }
 
 export function evaluate(req) { // F5: the verdict lasts one evaluate
-  try { return evaluateOne(req); } finally { fedWhole = false; stripLast = null; }
+  try { return evaluateOne(req); } finally { fedWhole = false; stripLast = null; seatCaps = null; }
 }
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
   try {
-    const { tool, command, role = null, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false, shell, cwd, searched } = req ?? {};
-    if (role !== null && role !== undefined && role !== '' && !ROLES.includes(role)) {
-      return block('input', `unknown CB_ROLE ${JSON.stringify(role)}: a squad seat's role is one of ${ROLES.join(', ')}`);
+    const { tool, command, role = null, caps, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false, shell, cwd, searched } = req ?? {};
+    seatCaps = null;
+    if (role !== null && role !== undefined && role !== '') {
+      // #6854: the seat's capabilities from CB_CAPS; without it only a built-in role, by today's table
+      const given = parseCaps(caps);
+      if (given === null) {
+        return block('input', `CB_CAPS ${JSON.stringify(String(caps)).slice(0, 80)} is not a capability list (comma-separated words of ${CAPS.join(', ')}, or none): start the session with cb squad up, which sets it from the board`);
+      }
+      if (!ROLE_NAME.test(String(role))) {
+        return block('input', `unknown CB_ROLE ${JSON.stringify(String(role)).slice(0, 40)}: a role name is lower-case letters, digits and dashes (the board's role library)`);
+      }
+      if (given === undefined && !ROLES.includes(role)) {
+        return block('input', `unknown CB_ROLE ${JSON.stringify(role)}: not a built-in role, and this seat has no CB_CAPS, so no capability is known: start the session with cb squad up, which sets both from the board's role library`);
+      }
+      if (given !== undefined) seatCaps = given;
     }
     // #4002 install gate: a pane with CB_AGENT is a board seat (cb squad up sets CB_AGENT and CB_ROLE together), so no
     // role there means a broken launch, never a hand-started session: block rather than skip every role rule.
@@ -8522,7 +8561,7 @@ function evaluateOne(req) {
     // a plan update (Codex update_plan) changes nothing outside the session, like Claude's own plan tool
     if (tool === 'plan') return { allow: true };
     if (tool === 'edit') {
-      if (READ_ONLY_ROLES.includes(role)) return block('role', `editing files: ${readsOnly(role)}`);
+      if (readOnlySeat(role)) return block('role', `editing files: ${readsOnly(role)}`);
       // A shim that passes paths (an adapter's native edit tool, #4002) gets the fence and the secret rule on each, as a
       // shell command does; no target it could read blocks. Like the shell fence, only for a role seat.
       if (role && paths !== undefined) {
