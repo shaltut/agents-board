@@ -2135,10 +2135,13 @@ $$;
 -- What the relay pushes into a session: answers addressed to its pane, and changes other people
 -- made to its actor's tasks (moves, edits, done, notes) after event `after_event`.
 -- session: the agent session the relay serves (#4379; Claude: its session id), or null when its agent names none.
-create function cb.inbox(machine text, pane text, after_event bigint default 0, session text default null) returns jsonb language plpgsql as $$
+-- max_lines (#6687): at most this many of the lines read from broadcast_seen (messages, broadcasts, huddle lines, bugs),
+-- the oldest; more: true when some were left for the next read. Null (an older relay): all of them.
+create function cb.inbox(machine text, pane text, after_event bigint default 0, session text default null, max_lines int default null)
+returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare m text := lower(trim(machine)); sid text := nullif(trim(session), ''); me text; proj text; seen bigint; myrepo text; ag text;
-        hf bigint; ha timestamptz;
+        hf bigint; ha timestamptz; r jsonb; cap bigint; more boolean := false;
 begin
   -- a new session (relay before cb iam) starts from now; until it joins a project it hears no broadcasts.
   -- #4379: so does another session in a reused pane id. A session id other than the row's is not the row's session:
@@ -2172,7 +2175,7 @@ begin
   returning cb.sessions.actor, cb.sessions.project, cb.sessions.broadcast_seen, cb.sessions.agent, cb.sessions.hold_from, cb.sessions.hold_at
        into me, proj, seen, ag, hf, ha;
   myrepo := cb._repo(me);  -- once, not per event row (next_work)
-  return jsonb_build_object(
+  r := jsonb_build_object(
     'actor', me,
     'project', proj, -- with actor: the binding the relay hands to cb (#3256)
     'agent', ag, -- the session's agent (#4002)
@@ -2304,6 +2307,24 @@ begin
                        where me is not null and a.status = 'open' and a.to_actor = me
                          and (not i.delivered or (i.late and a.repushed_at is null))), '[]'),
     'last_event', (select coalesce(max(e.id), 0) from cb.events e));
+  -- #6687: one cap for the four lists, since the relay moves their one cursor to the highest id it pushed: a later
+  -- broadcast must not carry it past an earlier message left out
+  if max_lines > 0 then
+    select x.id into cap from (select (l ->> 'id')::bigint as id from jsonb_array_elements((r -> 'messages') || (r -> 'broadcasts') || (r -> 'huddles')) l
+                               union all select (l ->> 'event_id')::bigint from jsonb_array_elements(r -> 'bugs') l) x
+     order by x.id offset max_lines - 1 limit 1;
+    more := cap is not null and exists (
+      select 1 from jsonb_array_elements((r -> 'messages') || (r -> 'broadcasts') || (r -> 'huddles')) l where (l ->> 'id')::bigint > cap
+      union all select 1 from jsonb_array_elements(r -> 'bugs') l where (l ->> 'event_id')::bigint > cap);
+    if more then
+      r := r || jsonb_build_object(
+        'messages', (select coalesce(jsonb_agg(l order by o), '[]') from jsonb_array_elements(r -> 'messages') with ordinality t(l, o) where (l ->> 'id')::bigint <= cap),
+        'broadcasts', (select coalesce(jsonb_agg(l order by o), '[]') from jsonb_array_elements(r -> 'broadcasts') with ordinality t(l, o) where (l ->> 'id')::bigint <= cap),
+        'huddles', (select coalesce(jsonb_agg(l order by o), '[]') from jsonb_array_elements(r -> 'huddles') with ordinality t(l, o) where (l ->> 'id')::bigint <= cap),
+        'bugs', (select coalesce(jsonb_agg(l order by o), '[]') from jsonb_array_elements(r -> 'bugs') with ordinality t(l, o) where (l ->> 'event_id')::bigint <= cap));
+    end if;
+  end if;
+  return r || jsonb_build_object('more', more);
 end $$;
 
 -- A message to one project's sessions, or (everyone, project null) to every session. Relays push it; cb brief lists
@@ -9764,10 +9785,11 @@ drop function if exists cb.schema_check cascade;
 -- The relay's read: the inbox and, in the same transaction, its ping on cb_bind, built here from the pane it reads. The
 -- notice goes out after any cb_bind notice the read itself sent, and arrives after every change committed before the
 -- read: the relay keeps the binding it read once it hears its ping (cli/relay.ts bindNotice).
-create function cb.inbox_ping(machine text, pane text, after_event bigint default 0, session text default null, n bigint default 0)
+create function cb.inbox_ping(machine text, pane text, after_event bigint default 0, session text default null, n bigint default 0,
+                               max_lines int default null)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
-declare i jsonb := cb.inbox(machine, pane, after_event, session);
+declare i jsonb := cb.inbox(machine, pane, after_event, session, max_lines);
 begin
   perform pg_notify('cb_bind', 'ping:' || trim(machine) || ':' || trim(pane) || '#' || n);
   return i;

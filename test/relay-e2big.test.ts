@@ -86,6 +86,9 @@ test('#6667: a read of 300 messages (~190 KB) reaches a Codex seat in parts unde
       at = next;
     }
     assert.doesNotMatch(s.log(), /E2BIG|check failed/);
+    // #6687: read in batches of INBOX_MAX_LINES, one after another, none held back for the 120 s settle window
+    const pushed = [...s.log().matchAll(/pushed .*?(\d+) messages/g)].map((x) => Number(x[1]));
+    assert.deepEqual(pushed, [50, 50, 50, 50, 50, 50, 1], s.log());
   } finally {
     await s.stop();
     await sql.end();
