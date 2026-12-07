@@ -288,7 +288,11 @@ export function literals(src, sql = false, bad = null) {
     if (last < 0) return true;
     const p = src[last];
     if (p === ')') return last === ctlClose;
-    if ((p === '+' || p === '-') && src[last - 1] === p) return false;
+    if (p === '+' || p === '-') { // a run of ++ pairs ends in a postfix operator (divides); an odd run ends in a plain + or - (i+++ /re/)
+      let run = 1;
+      while (src[last - run] === p) run++;
+      return run % 2 === 1;
+    }
     if (/[(,=:[!&|?{};+\-*%<>~^]/.test(p)) return true;
     return REGEX_AFTER.has(word());
   }
@@ -296,7 +300,7 @@ export function literals(src, sql = false, bad = null) {
   function word() {
     if (last < ws || !/[\w$]/.test(src[last])) return '';
     const t = src.slice(ws, last + 1);
-    return /^[A-Za-z_$][\w$]*$/.test(t) && src[wb] !== '.' ? t : '';
+    return /^[A-Za-z_$][\w$]*$/.test(t) && src[wb] !== '.' && src[wb] !== '#' ? t : ''; // a . or # (this.#if) makes it a name, not a keyword
   }
   // the index after the regex body and its flags, or -1 when the line ends first (then it was a division after all)
   function regexEnd(j) {

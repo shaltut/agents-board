@@ -282,6 +282,12 @@ test('literals: a regex after the ) of if/while/for, after a comment, after expo
   assert.deepEqual(read("a?.default / f('kept') / 2; b = o?.\n if(x) / f('kept2') / 2;\n"), ['kept', 'kept2']);
   assert.deepEqual(read("async function g() { for await (const x of xs) /'/.test(x); f('nine') }\n"), ['nine']);
   assert.deepEqual(read("async function g() { for /* c */ await (const x of xs) /`/.test(x); f('ten') }\n"), ['ten']);
+  // R4's second round: a private name is a name (this.#default, #if), and i+++ / re / is i++ then a binary +, so a regex follows
+  assert.deepEqual(read("class C { #default = 1; m() { return this.#default / f('kept') / 2; } }\n"), ['kept']);
+  assert.deepEqual(read("class C { #if(x) { return 1 } m() { return this.#if(1) / f('kept') / 2; } }\n"), ['kept']);
+  assert.deepEqual(read("n = i+++ /'/.test(s); f('kept');\n"), ['kept']);
+  assert.deepEqual(read("n = i--- /'/.test(s); f('kept');\n"), ['kept']);
+  assert.deepEqual(read("n = a + +/'/.test(s); m = j-- / 3 / 1; f('kept')\n"), ['kept']);
 });
 
 // rv457's net: a / the scanner reads the wrong way (regex for division, or the reverse) leaves a quote string or a
