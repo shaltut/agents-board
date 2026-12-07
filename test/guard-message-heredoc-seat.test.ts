@@ -29,19 +29,28 @@ test('#5941: a PR body written through a quoted heredoc is text, whatever its pr
   }
 });
 
-test('#5941: a command that names a seat variable keeps every body read as code (PR 325 ruling): write that text with the editor tool', () => {
+// #7148 reverses the PR 325 ruling for message text: a body that talks of a seat variable is text too (reviewers and builders were
+// refused for writing "when the marker is unset" beside the names). What runs stays refused: see the next test.
+test('#7148: a message doc that names a seat variable is text, as a quoted message is', () => {
   for (const prose of [
     "unset CB_AGENT in that seat's shell, or run cb relay --agent <kind>",
     '- a lead\'s env holding CB_AGENT: remove it',
     'CB_ROLE=lead is a role',
+    'when the marker is unset, CB_ROLE and CB_AGENT stay',
+    'a line that ends in a backtick pair: unset `CB_ROLE`',
   ]) {
-    const r = ask(doc(`## What\n${prose}`));
-    assert.equal(r.allow, false, prose);
-    assert.match(String(r.reason), /CB_ROLE or CB_AGENT/);
+    for (const head of [undefined, 'git commit -m', 'cb tell lead@pc', 'cb log 1', 'gh pr comment 5 --body', 'gh pr review 5 --comment --body']) {
+      // a reviewer commits and opens no pull request (the role rule's, not this one)
+      for (const role of ['builder', 'reviewer', 'lead'].filter((r) => r !== 'reviewer' || (head !== undefined && head !== 'git commit -m'))) assert.equal(ask(doc(`## What\n${prose}`, head), role).allow, true, `${role} ${head}: ${prose}`);
+    }
+    // --body-file - fed by a quoted heredoc
+    assert.equal(ask(`gh pr comment 5 --body-file - <<'EOF'\n## What\n${prose}\nEOF`).allow, true, `body-file: ${prose}`);
   }
-  // naming a variable elsewhere in the command only brings back the old reading of the bodies: this one has nothing to refuse
   assert.equal(ask(`${doc('- dropped the env copy')} # CB_ROLE`).allow, true, 'a comment that only names it is no change');
+  // a real change next to the doc is still the change
   assert.equal(ask(doc('- dropped the env copy', 'git commit -m') + '; export CB_ROLE=x').allow, false);
+  assert.equal(ask(doc('unset CB_ROLE in text', 'git commit -m') + '; unset CB_ROLE').allow, false);
+  assert.equal(ask(`gh pr comment 5 --body-file - <<'EOF'\nunset CB_ROLE\nEOF\nunset CB_ROLE`).allow, false, 'the line after the end line');
 });
 
 test('#5941: text that runs stays refused: unquoted heredocs, substitutions beside the body, text after it, another reader', () => {
