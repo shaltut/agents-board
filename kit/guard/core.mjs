@@ -5258,12 +5258,26 @@ function bashTicks(text, shell, depth = 0) {
       // outside quotes the rules read the pair as it stands: it is rewritten only where something inside it was
       if (top === 'q' || pair !== '$(' + text.slice(i + 1, end) + ')') put(i, end + 1, pair);
       i = end;
-    } else if (top === 'q') {
+    } else if (top === '{' && c === '}') modes.pop(); // #6925: a ) inside ${ } closes no $( )
+    else if (c === '$' && text[i + 1] === '$') i++; // $$ is the process id, one token: a { after it is plain text, and in $$${ the pairs are $$ and ${ (PR 536 review)
+    else if (c === '$' && text[i + 1] === '{') { modes.push('{'); i++; }
+    else if (top === 'q') {
       if (c === '"') modes.pop();
       else if (c === '$' && text[i + 1] === '(') { modes.push(1); i++; }
     } else if (c === "'") {
       const end = text.indexOf("'", i + 1);
-      if (end < 0) break;
+      if (end < 0) { // bash runs no line with a quote left open: the walk is out of step (a case pattern ) it counted, #6925). Every pair after it is read
+        for (let j = i + 1; j < text.length; j++) {
+          if (text[j] === '\\') j++;
+          else if (text[j] === '\x60') {
+            const e = tickEnd(text, j);
+            if (e < 0) break;
+            put(j, e + 1, tickPair(text, j, e, false, shell, depth)); // as $( ) wherever it stands: the quotes round it are not known
+            j = e;
+          }
+        }
+        break;
+      }
       i = end;
     } else if (c === '$' && text[i + 1] === "'") { // $'...': a backslash holds the next character, a quote too
       for (i += 2; i < text.length && text[i] !== "'"; i++) if (text[i] === '\\') i++;
