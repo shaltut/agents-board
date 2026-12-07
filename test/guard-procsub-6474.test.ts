@@ -6,6 +6,7 @@ import { evaluate } from '../kit/guard/core.mjs';
 
 const ask = (command: string, role: string) => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as { allow: boolean; reason?: string };
 const Q = "'";
+const BS = String.fromCharCode(92), NL = String.fromCharCode(10); // a backslash and a newline, spelled without escapes
 
 test('#6474: text sent into >(sh) is judged as a command the shell runs', () => {
   const rows: [string, string[]][] = [
@@ -33,7 +34,11 @@ test('#6474: exec > >(sh) feeds the rest of the text to that shell', () => {
     `exec 2>&1 > >(sh); echo ${Q}git push -f origin x${Q}`, `exec </dev/null > >(sh); echo ${Q}git push -f origin x${Q}`,
     `exec 1>&- 1> >(sh); echo ${Q}git push -f origin x${Q}`, `exec {fd}> >(sh); echo ${Q}git push -f origin x${Q} >&$fd`,
     `exec 3>log.txt 4< in.txt 5>> >(bash); echo ${Q}git push -f origin x${Q} >&5`, `exec </dev/null >(sh); echo ${Q}git push -f origin x${Q}`,
-    `exec${' '.repeat(100)}>${' '.repeat(100)}>(sh); echo ${Q}git push -f origin x${Q}`, `exec 3>${'d/'.repeat(3000)}x > >(sh); echo ${Q}git push -f origin x${Q}`];
+    `exec${' '.repeat(100)}>${' '.repeat(100)}>(sh); echo ${Q}git push -f origin x${Q}`, `exec 3>${'d/'.repeat(3000)}x > >(sh); echo ${Q}git push -f origin x${Q}`,
+    // round 3: words the guard does not parse (R2): no word is parsed, an exec and a >( after it are enough
+    ...[`${'1>a '.repeat(9)}`, '2>"a b" ', `2>a${BS} b `, '2>$(mktemp) ', `${BS}${NL}`, '-- ', '-l ', '2>$(true; echo) ']
+      .map((w) => `exec ${w}> >(sh); echo ${Q}git push -f origin x${Q}`),
+    `exec >(cat) 3> >(sh); echo ${Q}git push -f origin x${Q} >&3`];
   const allowed = [`exec > >(tee log.txt); echo ${Q}git push -f origin x${Q}`, `exec > >(sh); echo ${Q}git status${Q}`];
   const wrong = ['builder', 'reviewer', 'lead'].flatMap((r) => [...refused.filter((c) => ask(c, r).allow).map((c) => `${r} must refuse: ${c}`),
     ...allowed.filter((c) => !ask(c, r).allow).map((c) => `${r} must allow: ${c} :: ${ask(c, r).reason}`)]);

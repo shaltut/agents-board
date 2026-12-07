@@ -4746,46 +4746,27 @@ const PRINTF_STAGE = /^[\s({]*(?:(?:[A-Za-z_]\w*=\S*|builtin|command)\s+)*printf
 // (each run bounded, so the scan stays linear over a long run of digits or blanks: PR 522 review)
 const PROC_SUB_OUT = /(?:&>>?|\d{0,9}>>?|>\|)?[ \t]{0,64}>\(/g;
 const procSubPiped = (text) => text.replace(PROC_SUB_OUT, ' | (');
-// PR 522 review: exec with no command (exec > >(sh), exec 3> >(sh)) sends what the shell prints from then on into the
-// substitution: also read as { the rest } | ( ... ). The first such exec; one in the rest is read when that text is judged
-// Round 2: other redirects may come first (exec 2>&1 > >(sh), exec {fd}> >(sh), exec </dev/null >(sh)): an exec whose words
-// are all redirects (at most EXEC_WORDS_MAX read) is read up to the first >( among them. Every run is bounded (linear time)
-const EXEC_WORD = /(?<![\w.-])exec(?=[ \t])/g;
-// (a > just before ( is the substitution's own, never an operator: exec </dev/null >(sh), exec 5>> >(sh))
-// (sticky: each is tried at one place only, so its runs need no bound)
-const EXEC_REDIRECT = /[ \t]+(?:\d*|\{[A-Za-z_]\w*\}|&)?(?:>(?!\()(?:>(?!\())?\|?|<>?|<&)?[ \t]*/y;
-const EXEC_TARGET = /&[-\w$]+|[^\s;&|<>()]+/y;
-const EXEC_WORDS_MAX = 8;
-function execProcSubAt(text) {
-  EXEC_WORD.lastIndex = 0;
-  // an exec inside the words an earlier one read is a file name there: skipped, so no text is read twice (linear time)
-  for (let m, until = 0; (m = EXEC_WORD.exec(text));) {
-    if (m.index < until) continue;
-    let at = m.index + 4;
-    for (let w = 0; w < EXEC_WORDS_MAX; w++) {
-      EXEC_REDIRECT.lastIndex = at;
-      const r = EXEC_REDIRECT.exec(text);
-      if (!r) break;
-      const op = /[<>]/.test(r[0]);
-      if (text.startsWith('>(', r.index + r[0].length)) return { index: m.index, open: r.index + r[0].length };
-      if (!op) break; // a word that is no redirect: exec runs a command, read by the other rules
-      EXEC_TARGET.lastIndex = r.index + r[0].length;
-      const t = EXEC_TARGET.exec(text);
-      if (!t) break;
-      at = t.index + t[0].length;
-    }
-    until = at;
+// PR 522 review: exec with no command (exec > >(sh), exec 2>&1 > >(sh), exec {fd}> >(sh)) sends what the shell prints
+// from then on into the substitution. No word of the exec is parsed (round 3: quotes, escapes, $( ), options): an exec
+// word and any >( after it are read as { the rest } | ( ... ), one reading per >(. Over-reading only adds a reading;
+// more than EXEC_SUBS_MAX of them is refused
+const EXEC_WORD = /(?<![\w.-])exec(?![\w.-])/;
+const EXEC_SUBS_MAX = 16;
+function execPipedAll(text) {
+  const m = EXEC_WORD.exec(text);
+  if (!m) return [];
+  const out = [];
+  for (let open = text.indexOf('>(', m.index); open >= 0; open = text.indexOf('>(', open + 2)) {
+    if (out.length >= EXEC_SUBS_MAX) return null;
+    out.push(execPiped(text, m.index, open));
   }
-  return null;
+  return out;
 }
-function execPiped(text) {
-  const m = execProcSubAt(text);
-  if (!m) return null;
-  const open = m.open;
+function execPiped(text, index, open) {
   let end = wordEnd(text, open, false);
   if (end < 0) { const close = text.indexOf(')', open); end = close < 0 ? text.length : close + 1; } // as far as the first ) then
   const inner = text.slice(open + 2, Math.max(open + 2, end - 1)), rest = text.slice(end).replace(/^[\s;&]*/, '');
-  return `${text.slice(0, m.index)}{ ${rest}\n} | (${inner})`;
+  return `${text.slice(0, index)}{ ${rest}\n} | (${inner})`;
 }
 // PR 522 review (HIGH 3): an input substitution is a file the command reads (bash <(X), source <(X)) or its stdin
 // (sh < <(X)), so what X prints may be run as a script. Each is also read as (X) | <the command with /dev/stdin in its place>,
@@ -4812,8 +4793,9 @@ function inSubReadings(text) {
 function procSubReadings(text) {
   const out = [];
   if (text.includes('>(')) {
-    const piped = execPiped(text);
-    out.push(procSubPiped(text), ...(piped === null ? [] : [piped]));
+    const piped = execPipedAll(text);
+    if (piped === null) return null;
+    out.push(procSubPiped(text), ...piped);
   }
   if (text.includes('<(')) {
     const fed = inSubReadings(text);
