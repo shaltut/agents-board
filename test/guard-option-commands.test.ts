@@ -93,6 +93,13 @@ test('ln, cp, mv, install, rsync, Copy-Item, New-Item and mklink: git, gh or az 
     'P=$(command -v gh) && ln -s ${P} /tmp/g',
     'cp "$(command -v gh)" /tmp/g',
     'cp `which gh` /tmp/g',
+    // PR 587 review (R1 at 5745f37b): quoted substitutions that print or resolve the program's path
+    'cp "`which gh`" /tmp/g',
+    'cp "$(realpath "$(which gh)")" /tmp/g',
+    'cp "$(realpath $(which gh))" /tmp/g',
+    'cp "$(printf /usr/bin/gh)" /tmp/g',
+    'cp "$(echo /usr/bin/gh)" /tmp/g',
+    'ln -s "`echo /usr/bin/git`" /tmp/g',
   ]) {
     for (const role of ['builder', 'reviewer', 'lead']) {
       const v = sh(c, role);
