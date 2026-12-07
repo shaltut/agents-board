@@ -892,6 +892,15 @@ test('#7026: interpreter script files protect seat variables, including a copied
   assert.deepEqual(ev('node --test /outside/sample', 'console.log(process.env.CB_ROLE)'), { allow: true });
 });
 
+test('#7026: a seat without its launch repo gets recovery instructions before local Node tests run', () => {
+  const readScript = scriptReader(process.cwd(), { ...fs, ...path });
+  for (const command of ['node --test test/cli.test.ts', 'node --test']) {
+    const result = evaluate({ tool: 'shell', command, role: 'builder', readScript });
+    assert.equal(result.allow, false);
+    assert.match(result.reason, /CB_SEAT_REPO.*cb squad up.*cb run/);
+  }
+});
+
 test('#7026: the test exception uses the resolved file inside the bound worktree', (t) => {
   const tmp = mkdtempSync(join(tmpdir(), 'guard-seat-test-'));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
