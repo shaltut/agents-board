@@ -197,6 +197,9 @@ const END_LINE = /\n[ \t]*(\w+)[ \t]*(?=\n|$)/gm; // a line holding only a word,
 const CLOSING_LINE = /\n[ \t]*(\w+)(?=[ \t]*[)\x60])/g;
 const LONE_CR = /\r(?!\n)/;
 const HEADER_AT = /<<-?[ \t]*(['"])(\w+)\1/y;
+// Bash removes quotes from a delimiter assembled from literal pieces. Recognize these extra spellings
+// only for a standalone cat writing a file; keep every other consumer on its existing reading.
+const NOTE_HEADER = /^([ \t]*cat[ \t]*>>?[ \t]*[\w./-]+[ \t]*)(<<-?[ \t]*((?:\w|\\\w|"\w+"|'\w+')+))[ \t]*\r?$/;
 const LINE_START = /^/gm;
 // word -> its lines as re matches them: (word, from) gives [the \n before the line, the end of the line's word and blanks]
 // for the first one whose \n is at or after `from`; callers ask with a growing `from`, so all asks together are one pass
@@ -248,6 +251,14 @@ function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredoc
     if (nl < 0) break;
     const line = text.slice(s, nl);
     let found = null;
+    const note = bashOnly && s === 0 && NOTE_HEADER.exec(line);
+    if (note && /['"\\]/.test(note[3])) {
+      const id = note[3].replace(/['"\\]/g, '');
+      const end = ends(id, nl);
+      if (end && /^[\r\n]*$/.test(text.slice(end[1]))) {
+        found = { id, before: end[0], end: end[1], at: note[1].length, header: note[2].length, dash: note[2][2] === '-' };
+      }
+    }
     for (let at = line.lastIndexOf('<<'); at >= 0 && !found; at = at > 0 ? line.lastIndexOf('<<', at - 1) : -1) {
       HEADER_AT.lastIndex = at;
       const h = HEADER_AT.exec(line);
