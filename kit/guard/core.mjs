@@ -6466,14 +6466,38 @@ const EVALS = /^(?:eval|iex|invoke-expression)$/i;
 const ARG_CODE_SHELLS = new Set([...SHELL_PLAIN, 'pwsh', 'powershell', 'eval', 'iex', 'invoke-expression', 'ssh']);
 const ARG_VALUE = /[$\x60]/;
 const ARG_CODE = 'a shell argument supplies executable code: use a fixed script and pass the arguments to it as data';
-function positionalCode(text, script = false) {
+const CALLER_ARG = /\$\{?(?:\d|[@*]|args\b)/i;
+// Only separate brace functions with a provable closing command boundary. An ambiguous definition keeps the whole-line check.
+function helperParts(text) {
+  const head = /(?:^|[;\n])[ \t]*(?:function[ \t]+[\w.-]+(?:[ \t]*\([ \t]*\))?|[\w.-]+[ \t]*\([ \t]*\))[ \t\n]*\{(?=[ \t\n])/gi;
+  const boundary = /[ \t]*(?=[;\n]|$)/y;
+  const parts = [];
+  let at = 0;
+  for (let m; (m = head.exec(text));) {
+    const before = text.slice(at, m.index), end = text.indexOf('}', head.lastIndex);
+    if (STAND_IN.test(before) || /\bfunction\b/i.test(before) || end < 0) return null;
+    const body = text.slice(head.lastIndex, end);
+    boundary.lastIndex = end + 1;
+    if (/[{#\x60<>]/.test(body) || !/[;\n][ \t]*$/.test(body) || !boundary.test(text)) return null;
+    const reader = bashReader(body);
+    reader.read(body.length);
+    if (reader.unsure || reader.open.length || reader.at() !== body.length) return null;
+    parts.push([before, false], [text.slice(m.index, end + 1), true]);
+    at = head.lastIndex = end + 1;
+  }
+  const tail = text.slice(at);
+  if (!parts.length || STAND_IN.test(tail) || /\bfunction\b/i.test(tail)) return null;
+  parts.push([tail, false]);
+  return parts;
+}
+function positionalCode(text, script = false, scope = null) {
   if (!ARG_VALUE.test(text)) return null;
   const command = stripMessages(text);
   if (!ARG_VALUE.test(command)) return null;
   // An imported function or generated source carries its own code inside a data word.
   if (/\bBASH_FUNC_[^\s=]+%%=/.test(command)) return ARG_CODE;
   const generated = /(?:\bsource\b|(?:^|\s)\.)\s/i.test(command);
-  const definition = STAND_IN.test(command) || /\bfunction\b/i.test(command);
+  const definition = scope ?? (STAND_IN.test(command) || /\bfunction\b/i.test(command));
   if (!script && !generated && !definition) return null;
   const segments = [...command.matchAll(SEGMENT)];
   if (generated && segments.some(([seg]) => sourcesInput(seg))) return ARG_CODE;
@@ -6488,6 +6512,16 @@ function positionalCode(text, script = false) {
       if (parts.some(([seg], k) => fed(k) && input.test(seg))) return ARG_CODE;
     }
   }
+  if (definition && script && scope === null) {
+    const parts = helperParts(command);
+    if (parts) {
+      for (const [part, inside] of parts) {
+        const why = positionalCode(part, script, inside);
+        if (why) return why;
+      }
+      return null;
+    }
+  }
   // WORD splits unquoted braces. Keep a braced positional in the same word as its dollar.
   const view = command.replace(/\$\{(\d+|[@*]|args)\}/gi, '$$$1');
   return scanCommands(view, ARG_CODE_SHELLS, (w, i) => {
@@ -6496,7 +6530,8 @@ function positionalCode(text, script = false) {
     if (name === 'ssh') {
       let host = i + 1;
       while (host < w.length && w[host].startsWith('-')) host += SSH_ARG.has(w[host]) ? 2 : 1;
-      return raw.slice(host + 1).some((arg) => input.test(arg)) ? ARG_CODE : null;
+      const remoteInput = scope === false ? CALLER_ARG : input;
+      return raw.slice(host + 1).some((arg) => remoteInput.test(arg)) ? ARG_CODE : null;
     }
     if (EVALS.test(name)) return args.some((arg) => input.test(arg)) ? ARG_CODE : null;
     const flag = w.findIndex((word, k) => k > i && (isCFlag(word) || /^-[a-z]*e$|^--eval$/i.test(word)));
