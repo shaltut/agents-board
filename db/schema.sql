@@ -7635,7 +7635,7 @@ $$;
 -- #6654: a review job (the built-in recipe review: a read-only reviewer agent on a pull request, its findings posted on the card)
 -- needs a PR and a card, and a project runs at most 30 in 24 hours (Ahmed's Q4045: each one is a paid model run). Every review
 -- queued in that time counts, retries too, except one cancelled before a runner started it. job_add and job_retry.
-create function cb._review_check(p text, recipe text, pr int, task_id bigint) returns void language plpgsql as $$
+create function cb._review_check(p text, recipe text, pr int, task_id bigint, count boolean default true) returns void language plpgsql as $$
 #variable_conflict use_variable
 declare n int; cap constant int := 30;
 begin
@@ -7645,6 +7645,7 @@ begin
   if not exists (select 1 from cb.tasks t where t.id = task_id and t.project = p) then
     raise exception 'card #% is not a card of %: a review posts on a card of its own project', task_id, p;
   end if;
+  if not count then return; end if; -- job_add checks the PR and card first, the cap only when it adds a run
   perform pg_advisory_xact_lock(hashtext('cb-review-cap:' || p));  -- two at once cannot both take the last place
   select count(*)::int into n from cb.jobs x
    where x.project = p and x.recipe = 'review' and x.created_at > now() - interval '24 hours'
@@ -7692,7 +7693,7 @@ begin
   -- #4559: refused with words, so cb run --wait never sits silent on a job no runner will take
   if not cb._live(p) then raise exception '%: its runner jobs wait, and no new one is queued until Ahmed enables it', cb._state_words(p); end if;
   if not cb._is_dashboard() then perform cb._need_seat(a, p); end if;
-  perform cb._review_check(p, recipe, pr, task_id);
+  perform cb._review_check(p, recipe, pr, task_id, count => false);
   sha := lower(trim(coalesce(sha, '')));
   if pr is not null and pr < 1 then raise exception 'pr must be a pull request number (1 or more)'; end if;
   -- #6388: a PR job runs a merge (#6652: its head on the current main, built by the runner), so its sha is always the zeros: a sha
@@ -7730,6 +7731,8 @@ begin
        where x.state in ('queued', 'running') and (x.state = 'queued' or (pr is null and t is null))
          and x.project = p and x.repo = r and x.recipe = recipe and x.sha = sha and x.params = params
          and x.pr is not distinct from pr and x.train is not distinct from t and not x.fresh
+         -- #6654: a review's findings go on its own card: another card's review is never the same check
+         and (recipe <> 'review' or x.task_id is not distinct from task_id)
          and (pin is null or (x.state = 'queued' and x.pin = pin) or (x.state = 'running' and x.runner = pin))
        -- an unpinned caller: a running job first (its answer is coming), then an unpinned queued one, then the newest pinned
        -- one (a pin to a paused runner may wait hours). A pinned caller matches only its own pin or runner: unchanged
@@ -7751,6 +7754,8 @@ begin
       return cb._job_reply(j) || jsonb_build_object('same', true, 'state', j.state);
     end loop;
   end if;
+  -- #6654: checked here, not first: following a queued review adds no run, so the daily cap does not refuse it
+  perform cb._review_check(p, recipe, pr, task_id);
   insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh, train) values (p, r, recipe, params, sha, a, task_id, pin, pr, fresh and pr is not null, t)
   returning * into j;
   perform pg_notify('cb_jobs', j.id::text);

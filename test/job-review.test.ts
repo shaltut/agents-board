@@ -64,7 +64,8 @@ test('the daily cap: the 31st review of a project in 24 hours is refused; a retr
   await sql`insert into cb.jobs (project, recipe, params, sha, requester, task_id, pr, state, started_at, finished_at, created_at)
             values ('demo', 'review', '{"agent":["ri-claims-reviewer"]}', repeat('0', 40), 'B1@vps', ${card}, 9, 'passed', now(), now(), now() - interval '25 hours')`;
   const last = await add();
-  await assert.rejects(add(), refusal(/demo has had 30 review jobs in the last 24 hours \(the cap is 30\)/));
+  assert.equal((await add()).same, true, 'the same review again follows the queued one: no new run, so no cap');
+  await assert.rejects(add({ agent: 'direct-claims-reviewer' }), refusal(/demo has had 30 review jobs in the last 24 hours \(the cap is 30\)/));
   await sql`update cb.jobs set state = 'passed', finished_at = now() where id = ${last.id}`;
   await assert.rejects(sql`select cb.job_retry(${last.id}::bigint, 'ahmed')`, refusal(/the cap is 30/));
   // other recipes are not counted
@@ -103,4 +104,22 @@ test('cb run review --agent queues it with the agent as its parameter; help name
   const [row] = await sql`select recipe, params, pr, task_id from cb.jobs order by id desc limit 1`;
   assert.deepEqual([row.recipe, row.params, row.pr, Number(row.task_id)], ['review', { agent: ['ri-claims-reviewer'] }, 9, card]);
   assert.match(JSON.stringify(help('run')), /cb run review --pr <n> --agent <name> --card <id>/);
+});
+
+test('#6654 review: a review for another card is its own job (each card gets its note); at the cap, following a queued one still works', async () => {
+  const { sql, add, card } = await setup();
+  const first = await add();
+  const other = Number((await sql`select cb.task_add(project => 'demo', title => 'second claims change', actor => 'B1@vps') as id`)[0].id);
+  const second = await add({ card: other });
+  assert.notEqual(second.id, first.id, 'another card: a new job, never a follower of card ' + card);
+  assert.equal(second.same, undefined);
+  const again = await add();
+  assert.equal(again.id, first.id, 'the same card, PR and agent: the same check');
+  assert.equal(again.same, true);
+  // fill the 24-hour cap with runs that started (they count), then ask for the queued one again
+  await sql`insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pr, state, started_at)
+            select project, repo, recipe, params, sha, requester, task_id, pr, 'cancelled', now() from cb.jobs, generate_series(1, 28) where id = ${first.id}`;
+  const follow = await add();
+  assert.equal(follow.id, first.id, 'following a queued review adds no run: not refused by the cap');
+  await assert.rejects(add({ agent: 'direct-claims-reviewer', card: other }), refusal(/the cap is 30/));
 });
