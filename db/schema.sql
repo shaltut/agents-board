@@ -9891,3 +9891,149 @@ begin
           coalesce('; tags that pass the priority gate: ' || nullif(array_to_string(tg, ', '), ''), case when tg is not null then '; no tags pass the priority gate' else '' end)));
   return v;
 end $$;
+
+-- ---------------------------------------------------------------- Host health (#6867)
+-- Each machine's latest reading (cli/host.ts, sent by its relays at most every 4 minutes): memory, CPU busy, labelled
+-- disks, the largest processes by name, running test clusters. Its state (ok, warn, critical) changes only after
+-- host_health.readings readings in a row agree; a change is told to the leads with live seats there, and critical is
+-- also queued for Ahmed's Telegram (Q4150: a message, nothing to answer).
+drop function if exists cb.host_health cascade;
+drop function if exists cb._host_judge cascade;
+drop function if exists cb.host_report cascade;
+drop function if exists cb.host_health_set cascade;
+drop function if exists cb.hosts_list cascade;
+drop function if exists cb._host_num cascade;
+drop function if exists cb._host_text cascade;
+create table if not exists cb.hosts (
+  machine       text primary key,
+  at            timestamptz,
+  reading       jsonb not null default '{}',
+  level         text not null default 'ok',   -- what the last reading said
+  state         text not null default 'ok',   -- what the board says, after enough readings agree
+  state_since   timestamptz not null default now(),
+  pending       text,                         -- a level other than state, read pending_count times in a row
+  pending_count int not null default 0
+);
+-- Plain notes for Ahmed's Telegram (not questions): the poller sends each once, and drops ones older than 6 hours.
+create table if not exists cb.telegram_notes (
+  id         bigserial primary key,
+  text       text not null,
+  created_at timestamptz not null default now(),
+  sent_at    timestamptz
+);
+create or replace trigger telegram_notes_notify after insert on cb.telegram_notes
+  for each statement execute function cb.notify();
+
+-- The thresholds: defaults here, Ahmed's own values over them (cb.settings 'host_health'). Never seeded, so a schema
+-- re-apply keeps what he set.
+create function cb.host_health() returns jsonb language sql stable as $$
+  select '{"mem_warn_pct": 10, "mem_crit_pct": 5, "disk_warn_pct": 10, "disk_warn_gb": 50, "disk_crit_pct": 3,
+           "disk_crit_gb": 10, "cpu_warn_pct": 90, "readings": 3}'::jsonb
+         || coalesce((select s.value from cb.settings s where s.key = 'host_health'), '{}')
+$$;
+
+-- A reading comes from any machine key: only a JSON number prints as a number, and a name or label loses its control
+-- characters (no newline, no terminal escape) and is cut to 40, so a reading can never write its own line to a lead.
+create function cb._host_num(j jsonb) returns text language sql immutable as $$
+  select case when jsonb_typeof(j) = 'number' then j::text else '?' end
+$$;
+create function cb._host_text(t text) returns text language sql immutable as $$
+  select left(regexp_replace(coalesce(t, '?'), '[[:cntrl:]]', '', 'g'), 40)
+$$;
+
+-- One reading against the thresholds: {level, why: [...]}. A missing or non-number value is no evidence either way.
+create function cb._host_judge(r jsonb, t jsonb) returns jsonb language plpgsql stable as $$
+declare crit text[] := '{}'; warn text[] := '{}'; d jsonb; pct numeric; g numeric; what text;
+  num constant text := 'number';
+begin
+  if jsonb_typeof(r -> 'mem_free_pct') = num then
+    pct := (r ->> 'mem_free_pct')::numeric;
+    what := format('memory %s%% free (%s GB)', pct, cb._host_num(r -> 'mem_free_gb'));
+    if pct < (t ->> 'mem_crit_pct')::numeric then crit := crit || what;
+    elsif pct < (t ->> 'mem_warn_pct')::numeric then warn := warn || what; end if;
+  end if;
+  for d in select x from jsonb_array_elements(case when jsonb_typeof(r -> 'disks') = 'array' then r -> 'disks' else '[]' end) x loop
+    continue when jsonb_typeof(d -> 'free_pct') is distinct from num or jsonb_typeof(d -> 'free_gb') is distinct from num;
+    pct := (d ->> 'free_pct')::numeric; g := (d ->> 'free_gb')::numeric;
+    what := format('disk %s %s%% free (%s GB)', cb._host_text(d ->> 'label'), pct, g);
+    if pct < (t ->> 'disk_crit_pct')::numeric or g < (t ->> 'disk_crit_gb')::numeric then crit := crit || what;
+    elsif pct < (t ->> 'disk_warn_pct')::numeric and g < (t ->> 'disk_warn_gb')::numeric then warn := warn || what; end if;
+  end loop;
+  if jsonb_typeof(r -> 'cpu_busy_pct') = num and (r ->> 'cpu_busy_pct')::numeric > (t ->> 'cpu_warn_pct')::numeric then
+    warn := warn || format('CPU %s%% busy', r ->> 'cpu_busy_pct');
+  end if;
+  return jsonb_build_object('level', case when cardinality(crit) > 0 then 'critical' when cardinality(warn) > 0 then 'warn' else 'ok' end,
+                            'why', to_jsonb(crit || warn));
+end $$;
+
+-- A relay's reading of its machine. Returns the machine's state, or null when another relay reported in the last 4
+-- minutes (then nothing is counted: 20 seats on a machine are still one reading). The row lock makes that check atomic.
+create function cb.host_report(machine text, reading jsonb) returns text language plpgsql as $$
+declare m text := lower(trim(machine)); h cb.hosts; t jsonb := cb.host_health(); j jsonb; lvl text; pend text; cnt int;
+        st text; why text; top text; txt text; l record;
+begin
+  if coalesce(m, '') = '' then raise exception 'host_report needs the machine name'; end if;
+  if jsonb_typeof(reading) is distinct from 'object' then raise exception 'a host reading must be an object (cli/host.ts takeReading)'; end if;
+  if octet_length(reading::text) > 16384 then
+    raise exception 'a host reading is too large (% bytes; at most 16384): send the top processes only', octet_length(reading::text);
+  end if;
+  insert into cb.hosts (machine) values (m) on conflict do nothing;
+  select * into h from cb.hosts x where x.machine = m for update;
+  if h.at > now() - interval '4 minutes' then return null; end if;
+  j := cb._host_judge(reading, t); lvl := j ->> 'level';
+  if lvl = h.state then pend := null; cnt := 0;
+  elsif lvl = h.pending then pend := lvl; cnt := h.pending_count + 1;
+  else pend := lvl; cnt := 1; end if;
+  st := h.state;
+  if cnt >= greatest((t ->> 'readings')::numeric::int, 1) then st := lvl; pend := null; cnt := 0; end if;
+  update cb.hosts x set at = now(), reading = host_report.reading, level = lvl, pending = pend, pending_count = cnt, state = st,
+         state_since = case when st <> h.state then now() else x.state_since end
+   where x.machine = m;
+  if st = h.state then return st; end if;
+  select string_agg(v, '; ') into why from jsonb_array_elements_text(j -> 'why') v;
+  select string_agg(format('%s ×%s %s MB', cb._host_text(p ->> 'name'), cb._host_num(p -> 'count'), cb._host_num(p -> 'mb')), ', ') into top
+    from jsonb_array_elements(case when jsonb_typeof(reading -> 'top') = 'array' then reading -> 'top' else '[]' end) p;
+  txt := case when st = 'ok' then format('Host %s: back to ok (was %s). Readings: cb hosts.', m, h.state)
+    else format('Host %s: %s (was %s), %s readings in a row: %s. Largest processes: %s. Test clusters running: %s. '
+                || 'To do: stop test clusters you no longer need (node db/setup.ts --test --stop, in that worktree), '
+                || 'close idle seats (cb sessions), free disk space. Never stop node by image name. Readings: cb hosts.',
+                m, st, h.state, greatest((t ->> 'readings')::numeric::int, 1), why, coalesce(top, 'none read'), cb._host_num(reading -> 'test_clusters')) end;
+  -- the leads of every project with a live seat on this machine
+  for l in select distinct s.actor, s.project from cb.sessions s
+            where s.last_seen > now() - interval '1 day' and cb._is_lead(s.actor, s.project)
+              and s.project in (select x.project from cb.sessions x where x.machine = m and x.last_seen > now() - interval '90 seconds') loop
+    insert into cb.events (actor, project, kind, summary, data) values ('board', l.project, 'message', txt, jsonb_build_object('to', l.actor));
+  end loop;
+  if st = 'critical' then
+    insert into cb.telegram_notes (text) values (format('Host %s is critical: %s. Largest processes: %s.', m, why, coalesce(top, 'none read')));
+  end if;
+  return st;
+end $$;
+
+-- Ahmed changes thresholds from the dashboard: only the known keys, numbers at or above 0; the rest stay as they are.
+create function cb.host_health_set(settings jsonb, actor text default null) returns jsonb language plpgsql as $$
+declare k text; v jsonb; known jsonb; a text;
+begin
+  perform cb.dashboard_only('Sessions');
+  a := cb.set_actor(coalesce(actor, 'ahmed'));
+  if not cb._is_owner(a) then raise exception 'only Ahmed sets the host health thresholds'; end if;
+  known := '{"mem_warn_pct": 0, "mem_crit_pct": 0, "disk_warn_pct": 0, "disk_warn_gb": 0, "disk_crit_pct": 0, "disk_crit_gb": 0, "cpu_warn_pct": 0, "readings": 0}';
+  if jsonb_typeof(settings) is distinct from 'object' then raise exception 'host health settings are an object, e.g. {"cpu_warn_pct": 95}'; end if;
+  for k, v in select * from jsonb_each(settings) loop
+    if not known ? k then raise exception 'unknown host health setting %: one of %', k, (select string_agg(x, ', ') from jsonb_object_keys(known) x); end if;
+    if jsonb_typeof(v) <> 'number' or v::text::numeric < 0 then raise exception 'host health setting % takes a number at or above 0, not %', k, v; end if;
+    if k = 'readings' and (v::text::numeric <> trunc(v::text::numeric) or v::text::numeric not between 1 and 100) then
+      raise exception 'host health setting readings takes a whole number from 1 to 100 (readings in a row before the state changes), not %', v;
+    end if;
+  end loop;
+  insert into cb.settings (key, value) values ('host_health', settings)
+  on conflict (key) do update set value = cb.settings.value || excluded.value;
+  return cb.host_health();
+end $$;
+
+-- Each machine's latest reading for cb hosts, cb sessions and the Sessions page; stale: none in the last 15 minutes.
+create function cb.hosts_list() returns table(machine text, at timestamptz, state text, state_since timestamptz, level text,
+                                              pending text, reading jsonb, stale boolean) language sql stable as $$
+  select h.machine, h.at, h.state, h.state_since, h.level, h.pending, h.reading, coalesce(h.at < now() - interval '15 minutes', true)
+    from cb.hosts h order by h.machine
+$$;
