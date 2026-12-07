@@ -13,6 +13,7 @@ import { drainFile, portHeld } from './runner-drain.ts';
 import { releaseOf } from '../kit/fault-line.mjs';
 import { tick, dur, noRelayWhy, NO_RELAY_FIX, relayHead } from './tick.ts';
 import { verdictCmd, verdictsCmd } from './verdict.ts';
+import { mergeGreen } from './merge-green.ts';
 import { sql as direct, databaseUrl, machine, dotenv } from '../server/db.ts';
 import { openBridge, seatKey } from './bridge.ts';
 import { keyCmd } from './key.ts';
@@ -24,6 +25,7 @@ import { realRun, squadUp } from './squad-up.ts';
 import { currentPane, recordMove, rememberedPane, rememberPane, seatPane, type Self } from './pane-follow.ts';
 import { squadTrust } from './squad-trust.ts';
 import { modelDrift, quotaWords, squadShow } from './squad-show.ts';
+import { backupOn, mixWarnings } from './squad-mix.ts';
 import { makeLister, modelsShow, reportModels } from './models.ts';
 import { iamArgs } from './iam-args.ts';
 import { SETTLE_WINDOW_MS } from './notice-hold.ts';
@@ -67,7 +69,7 @@ const OPTIONS = {
   unused: { type: 'boolean' },
   train: { type: 'string' }, // #6647: cb run --train <pr,pr,...>
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
-  report: { type: 'string' },
+  report: { type: 'string' }, go: { type: 'boolean' },
 } as const;
 
 // Text like "-5% latency" is text, not a flag: only --name, --name=x and -x look like options.
@@ -1062,13 +1064,17 @@ ${body}`, json: pg };
         if (!hasVersion && now > 0 && !o.overwrite)
           throw new Error(`${args[1]}'s squad was saved as version ${now}, and this file has no version, so it could undo a newer change. Take the current squad with cb squad show ${args[1]} --json, edit that and set it again. (--overwrite replaces the current squad with this file, including any change made on the settings page.)`);
         const saved: any = await call('squad_set', { project: args[1], squad: doc, actor, base: o.overwrite || !hasVersion ? now : base, with_version: true });
-        return { out: saved.changed ? `squad saved for ${args[1]} (version ${saved.version})`
-          : `nothing changed for ${args[1]}: the squad is already this (version ${saved.version})`, json: saved };
+        // #6701: a changed squad's one-pool roles, as cb squad show prints them (a warning: the squad is saved), read from the
+        // squad as saved (models filled in), not the file as sent
+        const { version: _sv, changed: _sc, ...kept } = saved;
+        const mix = saved.changed ? mixWarnings(kept, await backupOn(call('squad_backup_on', { project: args[1] }))) : [];
+        return { out: [saved.changed ? `squad saved for ${args[1]} (version ${saved.version})`
+          : `nothing changed for ${args[1]}: the squad is already this (version ${saved.version})`, ...mix].join('\n'), json: saved };
       }
       const sq = await call('squad_get', { project: args[1], with_version: true }) as any;
       if (!sq) throw new Error(`${args[1]} has no squad yet: write one with cb squad set ${args[1]} -f <file>`);
       const { version: _v, ...plain } = sq;
-      return { out: squadShow(plain), json: sq };
+      return { out: squadShow(plain, await backupOn(call('squad_backup_on', { project: args[1] }))), json: sq };
     }
     case 'models': { // #4763: this machine's agent CLI model lists, sent for the settings page
       if (args.length > 1 || (args[0] !== undefined && args[0] !== 'report')) throw new Error('usage: cb models  |  cb models report [--machine <name>]');
@@ -1330,6 +1336,11 @@ ${body}`, json: pg };
     case 'verdicts':
       need(1, 'verdicts <pr> [-t <card>] [--repo <owner/name>]   e.g. cb verdicts 433');
       return await verdictsCmd(args[0], o, sessionProject);
+    case 'merge-green': {
+      const project = args[0] ?? sessionProject;
+      if (!project) throw new Error('no project: say which (cb merge-green iris) or bind this session once (cb iam <name> <project>)');
+      return await mergeGreen(project, { go: !!o.go, pr: o.pr }, actor);
+    }
     case 'lock': {
       const [sub, name] = args;
       const show = (l: any) => `lock ${l.name}: ${l.holder ?? 'nobody'} holds it ${dur((Date.now() - +new Date(l.held_at)) / 60000)}${l.queue.length ? `, queue ${l.queue.join(', ')}` : ''}`;
