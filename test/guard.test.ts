@@ -61,6 +61,13 @@ test('#7019: a completed helper does not extend its body to later commands', () 
   assert.equal(allowed('note() { printf "%s" "$1"; }; note hello; bash -c "ls $HOME"'), true);
   assert.equal(allowed('note() { printf "%s" "$1"; bash -c "ls $HOME"; }; note hello'), false);
   assert.equal(allowed('note() { printf "%s" "$1"; }; other() { bash -c "ls $HOME"; }'), false);
+  for (const [body, consumer] of [
+    ['printf -v label %s "$1"', 'sh -c "$label"'],
+    ['label="x$1"', 'sh -c "$label"'],
+    ['printf -v label %s "$1"', 'ssh example.invalid "$label"'],
+  ]) {
+    assert.equal(allowed(`note() { ${body}; }; note hello; ${consumer}`), false, body + ' / ' + consumer);
+  }
 });
 
 // One hook run. The bulk of the rows call runClaudeShim in this process: a real run now starts a judge child process
