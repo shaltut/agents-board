@@ -8779,44 +8779,67 @@ function revealedByLine(text, shell) {
 // read $( ) for every command and ${ } for some, so a second reading writes each such group as $( ): judged beside the first, it only adds
 // refusals. One pass over the text with a stack of what is open (a double quote, a group, a brace, a parenthesis, a $( )): a quote that does
 // not close, or a brace that does not match, leaves the rest of that group's openers changed and its closers as they are, which is still read
+// #6938: a $( ) or ${ } group in double quotes that holds both a double quote and an apostrophe (echo "$(echo "it's"; gh pr merge 5)") is
+// written with the outer word closed round it (""$( ... )""): its inner quotes then pair as they do for the shell, and what it runs stands in
+// plain code. The rules that read the segments with the outer word open ended it at the first inner quote and took the apostrophe for an open one
 const FUNSUB = /\$\{[ \t\n|]/;
 const FUNSUB_OPEN = /\$\{(?=[ \t\n|])/g;
+const funsubGate = (text) => FUNSUB.test(text) || (text.includes('$(') && text.includes("'") && text.includes('"'));
 function funsubRead(text) {
-  if (!FUNSUB.test(text)) return text;
-  let out = '', from = 0, lost = false;
+  if (!funsubGate(text)) return text;
+  const edits = []; // { at, del, ins }: text[at, at + del) becomes ins
+  let lost = false, at = text.length, dq = 0, sq = 0;
   const stack = []; // 'q' double quote, 'f' ${ cmd; } group, 'g' a brace, 'p' a parenthesis or $( )
-  const put = (a, b, value) => { out += text.slice(from, a) + value; from = b; };
+  const marks = []; // by stack index: where a group opened inside double quotes starts, and the quotes seen before it
+  const open = (kind, i, len) => {
+    marks[stack.length] = stack[stack.length - 1] === 'q' ? { at: i, dq, sq } : null;
+    stack.push(kind);
+    if (kind === 'f') edits.push({ at: i, del: len, ins: '$(' });
+  };
+  const close = (i, last, ins) => {
+    const mark = marks[stack.length - 1], kind = stack.pop();
+    if (ins !== null) edits.push({ at: i, del: 1, ins });
+    if (mark && kind !== 'g' && dq > mark.dq && sq > mark.sq) { edits.push({ at: mark.at, del: 0, ins: '"' }); edits.push({ at: last, del: 0, ins: '"' }); }
+  };
   for (let i = 0; i < text.length; i++) {
     const c = text[i], top = stack[stack.length - 1];
     if (c === '\\') i++;
-    else if (top === 'q' && c === '"') stack.pop();
-    else if (c === '"') stack.push('q');
+    else if (top === 'q' && c === '"') { dq++; stack.pop(); }
+    else if (c === '"') { dq++; stack.push('q'); }
     else if (top !== 'q' && ((c === '$' && text[i + 1] === "'") || (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') || (c === '#' && (i === 0 || ' \t\n;&|('.includes(text[i - 1]))))) {
       lost = true; // an ANSI-C string, a here-document or a comment: the quotes after it may pair otherwise than this walk reads them
+      at = i;
       break;
     } else if (top !== 'q' && c === "'") {
       const e = text.indexOf("'", i + 1);
-      if (e < 0) { lost = true; break; }
+      if (e < 0) { lost = true; at = i; break; }
+      sq++;
       i = e;
     } else if (c === '$' && text[i + 1] === '{') {
-      if (' \t\n|'.includes(text[i + 2] ?? 'x')) { put(i, i + 2, '$('); stack.push('f'); } else stack.push('g');
+      if (' \t\n|'.includes(text[i + 2] ?? 'x')) open('f', i, 2); else open('g', i, 2);
       i++;
-    } else if (c === '$' && text[i + 1] === '(') { stack.push('p'); i++; }
-    else if (top === 'q') continue;
-    else if (c === '{') stack.push('g');
-    else if (c === '(') stack.push('p');
-    else if (c === '}' && top === 'f') { put(i, i + 1, ')'); stack.pop(); }
-    else if (c === '}' && top === 'g') stack.pop();
-    else if (c === ')' && top === 'p') stack.pop();
+    } else if (c === '$' && text[i + 1] === '(') { open('p', i, 2); i++; }
+    else if (top === 'q') { if (c === "'") sq++; }
+    else if (c === '{') open('g', i, 1);
+    else if (c === '(') open('p', i, 1);
+    else if (c === '}' && top === 'f') close(i, i + 1, ')');
+    else if (c === '}' && top === 'g') close(i, i + 1, null);
+    else if (c === ')' && top === 'p') close(i, i + 1, null);
   }
+  if (!edits.length && !lost) return text;
+  edits.sort((x, y) => x.at - y.at || x.del - y.del);
+  let out = '', from = 0;
+  for (const e of edits) { out += text.slice(from, e.at) + e.ins; from = e.at + e.del; }
   // where the walk lost step, every later opener is a $( (R2, PR 542): fail closed, as the backtick walk does
-  return out + (lost ? text.slice(from).replace(FUNSUB_OPEN, '$(') : text.slice(from));
+  if (!lost) return out + text.slice(from);
+  const cut = Math.max(from, at);
+  return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(');
 }
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   try {
     const first = evaluateOne(req);
     const command = req?.command;
-    if (!first.allow || typeof command !== 'string' || !FUNSUB.test(command)) return first;
+    if (!first.allow || typeof command !== 'string' || !funsubGate(command)) return first;
     const read = funsubRead(command);
     if (read === command) return first;
     const second = evaluateOne({ ...req, command: read });
