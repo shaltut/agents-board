@@ -2,6 +2,8 @@
 // herdr starts the agent there, so it must wait for the agent instead of leaving at once, and it learns the seat's herdr
 // agent name (codex and agy read liveness and deliver through herdr by that name) from herdr itself, by the pane.
 
+import { herdrKind } from './agents/herdr-kind.ts';
+
 /** How long a relay waits for an agent it has never seen alive: herdr's agent start waits up to 120 s, and a startup
  *  dialog keeps the agent registered (alive) anyway. Past it, the relay leaves as for a dead agent. A test may shorten it
  *  (CB_RELAY_START_GRACE_MS); a value that is not a positive number keeps the default. */
@@ -44,7 +46,7 @@ export async function readRunningModel(o: { adapter: { runningModel?(screen: str
 export function herdrNameForPane(list: unknown, pane: string, agent: string): string | null {
   const agents = (list as any)?.result?.agents ?? (list as any)?.agents;
   if (!Array.isArray(agents)) return null;
-  const a = agents.find((x: any) => x && x.pane_id === pane && x.agent === agent && typeof x.name === 'string' && x.name);
+  const a = agents.find((x: any) => x && x.pane_id === pane && x.agent === herdrKind(agent) && typeof x.name === 'string' && x.name);
   return a ? a.name : null;
 }
 
@@ -52,7 +54,7 @@ export function herdrNameForPane(list: unknown, pane: string, agent: string): st
  *  one). Is there an agent of this kind in this pane that has none? */
 export function unnamedAgentInPane(list: unknown, pane: string, agent: string): boolean {
   const agents = (list as any)?.result?.agents ?? (list as any)?.agents;
-  return Array.isArray(agents) && agents.some((x: any) => x && x.pane_id === pane && x.agent === agent && !(typeof x.name === 'string' && x.name));
+  return Array.isArray(agents) && agents.some((x: any) => x && x.pane_id === pane && x.agent === herdrKind(agent) && !(typeof x.name === 'string' && x.name));
 }
 
 const HERDR_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
