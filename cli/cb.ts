@@ -327,8 +327,8 @@ function printBrief(b: any) {
     console.log(`${name} (${rows.length})`);
     for (const r of rows) console.log('  ' + fmt(r));
   };
-  if (b.wip) console.log(wipLine(b.wip)); // #6650: the review count against the WIP limit, first
   if (b.disabled) console.log(`PROJECT DISABLED: ${b.disabled}.`); // #4559: first, before its cards and questions
+  if (b.wip) console.log(wipLine(b.wip)); // #6650: the review count against the WIP limit, right after (#6889)
   sec('GOALS (their cards come right after P0)', b.goals ?? [], goalText);
   sec('IN PROGRESS', b.in_progress, withStage);
   // #4340: a staged card past build waits in Next for the lead (merge) or qa: say so, or it reads as build work
