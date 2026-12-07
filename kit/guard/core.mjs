@@ -1868,8 +1868,9 @@ function programVariables(command) {
   return vars;
 }
 const RECURSIVE = /^(?:-[A-Za-z]*[rRa][A-Za-z]*|--recursive|--archive)$/, RECURSIVE_PS = /^-recurse$/i;
-// a whole operand that looks a program up by name; $(git ls-files) or $(git rev-parse ...)/a names files, not the program
-const LOOKUP_SUB = /^(?:\$\(\s*(?:command\s+-v|which|type\s+-[pP]|whereis)\s[^()]*\)|`\s*(?:command\s+-v|which|type\s+-[pP]|whereis)\s[^`]*`)$/;
+// a substitution's opener and the command it runs: $(git ls-files) runs git and names files, while what is left of
+// $(which gh), $(printf /usr/bin/gh) or $(realpath "$(which gh)") still names the program
+const SUB_COMMAND = /(?:\$\(|[$\x60])\s*[\w./-]*/g;
 function renamedProgram(w, i, vars = new Set()) {
   if (!isCommandWord(w, i)) return null; // apt-get install git gh names packages
   const maker = RENAME_LINKS.has(cmdName(w[i])), install = cmdName(w[i]) === 'install';
@@ -1896,7 +1897,7 @@ function renamedProgram(w, i, vars = new Set()) {
       // the splitter writes $(git ls-files) as $ git ls-files: the word after an unquoted $ is run there, not copied
       else if ((w.raw?.[k - 1] ?? w[k - 1]) === '$') continue;
       else if (RENAMABLE.test(base) || RENAMABLE.test(bare)) names.add(RENAMABLE.test(base) ? base : bare);
-      else if (LOOKUP_SUB.test(x) && MENTIONS_RENAMABLE.test(x)) names.add(x); // $(which gh), `command -v gh`
+      else if (/[$\x60]/.test(x) && MENTIONS_RENAMABLE.test(x.replace(SUB_COMMAND, ' '))) names.add(x); // "$(which gh)", "`echo /usr/bin/gh`"
       else if ([...vars].some((v) => new RegExp(`^\\$\\{?${v}\\}?$`).test(x))) names.add(x); // P=$(which gh); ln -s $P g
       else if (globNamesProgram(bare)) names.add(`glob:${bare}`);
       else if (dest < 0 && (!folder || maker)) rest.push(base);
