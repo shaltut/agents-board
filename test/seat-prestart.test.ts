@@ -20,7 +20,7 @@ import { BASH } from './bash.ts';
 const BOARD = fileURLToPath(new URL('..', import.meta.url)).replace(/\\/g, '/').replace(/\/+$/, '');
 // Plainly fake values: the names are what count, and no value is ever printed by a child.
 const CANARY = { GITHUB_PERSONAL_ACCESS_TOKEN: 'not-a-token', CLAUDE_CODE_FAKE_SOCKET: 'fake', ANTHROPIC_FAKE_KEY: 'fake', anthropic_fake_lower: 'fake', CLAUDECODE: '1', CB_KEEP_ME: 'kept' };
-const ALL: ReadonlySet<AgentKind> = new Set(['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']);
+const ALL: ReadonlySet<AgentKind> = new Set(['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor']);
 const GATE = { installed: ALL, env: { CB_MCP_GATE_OK: 'codex,opencode,opencode2,agy' } };
 const noPause = () => {};
 const exe = (sh: string) => (sh === 'bash' ? BASH : sh);
@@ -104,7 +104,7 @@ function pane(env0: Record<string, string | undefined>, cwd: string, shell = 'ba
   return { run, calls, get agent() { return agent; } };
 }
 const launch = (agent: AgentKind, ws: string, extra: Partial<Launch> = {}): Launch => ({
-  name: 'demo-B1@m', role: 'builder', repo: 'main', seatKey: '1', agent, model: { claude: 'sonnet', codex: 'gpt-5.1-codex', opencode: 'openai/gpt-x', opencode2: 'anthropic/claude-opus-5-5', agy: '', pi: 'anthropic/claude-sonnet-4-5' }[agent],
+  name: 'demo-B1@m', role: 'builder', repo: 'main', seatKey: '1', agent, model: { claude: 'sonnet', codex: 'gpt-5.1-codex', opencode: 'openai/gpt-x', opencode2: 'anthropic/claude-opus-5-5', agy: '', pi: 'anthropic/claude-sonnet-4-5', cursor: 'grok-4.7' }[agent],
   machine: 'm', herdr: null, board: BOARD, cwd: ws, settings: `${BOARD}/kit/permissions/builder.json`, prompt: 'cb iam demo-B1@m demo --role builder, then cb next',
   env: { CB_ROLE: 'builder', CB_AGENT: agent, ...(agent === 'opencode' || agent === 'opencode2' ? { CB_OPENCODE_PORT: '41234' } : {}) }, ...extra,
 });
@@ -112,7 +112,7 @@ const herdrArgv = (calls: string[][]) => calls.map((c) => c.join('\u0000')).join
 
 test('one Claude-only list: every adapter strips it from its launch env, and both prestart scripts carry the same pattern', () => {
   for (const k of Object.keys(CANARY)) assert.equal(isClaudeOnly(k), k !== 'CB_KEEP_ME', k);
-  for (const kind of ['codex', 'opencode', 'opencode2', 'agy', 'pi'] as const) {
+  for (const kind of ['codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor'] as const) {
     const l = { name: 'x@m', role: 'builder', repo: 'main', agent: kind, model: launch(kind, '/w').model, board: '/b', cwd: '/w/x', env: { ...CANARY, CB_OPENCODE_PORT: '41234' } };
     const env = ADAPTERS[kind].buildLaunch(l).env;
     assert.deepEqual(Object.keys(env).filter(isClaudeOnly), [], kind);
@@ -304,7 +304,7 @@ test('prestart for opencode2 (bash and pwsh): strips pane password, prepends PAT
 
 test('startOne, Codex: the agent starts in a pane whose real env has no Claude-only name, after the prestart said ready', { skip: !bashOk && 'no bash' }, (t) => {
   const w = world(t), p = pane(w.env, w.ws);
-  const r = startOne(launch('codex', w.ws), p.run, {}, noPause, GATE);
+  const r = startOne(launch('codex', w.ws), p.run, noPause, GATE);
   assert.ok(r.ok, r.line);
   const order = p.calls.map((c) => c.slice(0, 2).join(' ')).filter((c) => /^(tab create|pane process-info|pane run|pane wait-output|agent start|agent prompt)$/.test(c));
   assert.deepEqual(order, ['tab create', 'pane process-info', 'pane run', 'pane wait-output', 'agent start', 'agent prompt']);
@@ -315,7 +315,7 @@ test('startOne, Codex: the agent starts in a pane whose real env has no Claude-o
 
 test('startOne, OpenCode: the password is made in the pane, reaches the agent, sits in a 0600 file, and is on no herdr argv', { skip: !bashOk && 'no bash' }, (t) => {
   const w = world(t), p = pane(w.env, w.ws);
-  const r = startOne(launch('opencode', w.ws), p.run, {}, noPause, GATE);
+  const r = startOne(launch('opencode', w.ws), p.run, noPause, GATE);
   assert.ok(r.ok, r.line);
   const pw = p.agent!.password;
   assert.ok(pw && pw.length >= 24, 'the agent has a password');
@@ -338,7 +338,7 @@ test('startOne fails closed: no guard, an untrusted agy folder, an unknown shell
   ];
   for (const [what, agent, o, shell, why] of cases) {
     const w = world(t, o), p = pane(w.env, w.ws, shell);
-    const r = startOne(launch(agent, w.ws), p.run, {}, noPause, GATE);
+    const r = startOne(launch(agent, w.ws), p.run, noPause, GATE);
     assert.equal(r.ok, false, what);
     assert.match(r.line, why!, what);
     assert.ok(!p.calls.some((c) => c[0] === 'agent'), `${what}: no agent call`);
@@ -347,7 +347,7 @@ test('startOne fails closed: no guard, an untrusted agy folder, an unknown shell
   // a prestart that never answers (wait-output times out)
   const w = world(t), p = pane(w.env, w.ws);
   const silent: Runner = (m, args, to) => (args[0] === 'pane' && args[1] === 'run' ? ok({}) : p.run(m, args, to));
-  const r = startOne(launch('codex', w.ws), silent, {}, noPause, GATE);
+  const r = startOne(launch('codex', w.ws), silent, noPause, GATE);
   assert.equal(r.ok, false);
   assert.ok(!p.calls.some((c) => c[0] === 'agent'));
 });
@@ -355,7 +355,7 @@ test('startOne fails closed: no guard, an untrusted agy folder, an unknown shell
 test('startOne, Claude: no prestart, the herdr call sequence is as before', () => {
   const calls: string[][] = [];
   const run: Runner = (_m, args) => { calls.push(args); return args[0] === 'tab' ? ok({ result: { pane: { pane_id: 'w9:p2' } } }) : ok({}); };
-  assert.ok(startOne(launch('claude', '/w/x'), run, {}, noPause, GATE).ok);
+  assert.ok(startOne(launch('claude', '/w/x'), run, noPause, GATE).ok);
   assert.deepEqual(calls.map((c) => c.slice(0, 2).join(' ')), ['tab create', 'agent start', 'agent prompt']);
 });
 
@@ -390,7 +390,7 @@ test('Codex input box (#4002): a trailing $word or @word gets a space so Enter s
 
 test('startOne sends the first prompt through the adapter\'s promptText', { skip: !bashOk && 'no bash' }, (t) => {
   const w = world(t), p = pane(w.env, w.ws);
-  assert.ok(startOne(launch('codex', w.ws, { prompt: 'cb iam x, then use $skill' }), p.run, {}, noPause, GATE).ok);
+  assert.ok(startOne(launch('codex', w.ws, { prompt: 'cb iam x, then use $skill' }), p.run, noPause, GATE).ok);
   assert.deepEqual(p.calls.find((c) => c[0] === 'agent' && c[1] === 'prompt')!.slice(3, 4), ['cb iam x, then use $skill ']);
 });
 
@@ -531,7 +531,7 @@ function promptWorld(prompts: ('ok' | 'stall' | 'timeout')[], screen: (string | 
 
 test('startOne (#4687): the first prompt waits for the agent to start working; landed at once, nothing more', () => {
   const w = promptWorld(['ok']);
-  const r = startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE);
+  const r = startOne(launch('claude', '/w/x'), w.run, noPause, GATE);
   assert.equal(r.line, 'started demo-B1@m');
   assert.equal(w.prompts().length, 1);
   const p = w.prompts()[0]!;
@@ -541,7 +541,7 @@ test('startOne (#4687): the first prompt waits for the agent to start working; l
 
 test('startOne (#4687): a dropped first prompt (stalled, not on the screen) is sent once more', () => {
   const w = promptWorld(['stall', 'ok'], ['opencode  > \n  ask anything...']);
-  const r = startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE);
+  const r = startOne(launch('claude', '/w/x'), w.run, noPause, GATE);
   assert.equal(r.line, 'started demo-B1@m');
   assert.equal(w.prompts().length, 2);
   assert.deepEqual(w.prompts()[1], w.prompts()[0]);
@@ -549,13 +549,13 @@ test('startOne (#4687): a dropped first prompt (stalled, not on the screen) is s
 
 test('startOne (#4687): a stalled prompt that is on the screen (it landed, the status lagged) is not sent twice', () => {
   const w = promptWorld(['stall'], ['> cb iam demo-B1@m demo --role\n  builder, then cb next']);
-  assert.equal(startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE).line, 'started demo-B1@m');
+  assert.equal(startOne(launch('claude', '/w/x'), w.run, noPause, GATE).line, 'started demo-B1@m');
   assert.equal(w.prompts().length, 1);
 });
 
 test('startOne (#4687): dropped twice: the seat is up, the line says the prompt may not have landed and how to check and send it', () => {
   const w = promptWorld(['stall', 'stall'], ['opencode  > \n  ask anything...']); // read, and the prompt is not there
-  const r = startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE);
+  const r = startOne(launch('claude', '/w/x'), w.run, noPause, GATE);
   assert.equal(r.ok, false);
   assert.equal(r.unconfirmed, true);
   assert.equal(r.line, UNCONFIRMED);
@@ -569,12 +569,12 @@ test('startOne (#4687): dropped twice: the seat is up, the line says the prompt 
 test('startOne (PR 117 B1, S1): a failed pane read or a herdr timeout never resends; the read is of the visible screen', () => {
   for (const [what, prompts, screen] of [['the read fails', ['stall'], [null]], ['the read is empty', ['stall'], ['']], ['herdr timed out', ['timeout'], []]] as const) {
     const w = promptWorld([...prompts], [...screen]);
-    const r = startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE);
+    const r = startOne(launch('claude', '/w/x'), w.run, noPause, GATE);
     assert.equal(w.prompts().length, 1, what);
     assert.equal(r.line, UNCONFIRMED, what);
   }
   const w = promptWorld(['stall', 'ok'], ['opencode  > \n  ask anything...']);
-  startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE);
+  startOne(launch('claude', '/w/x'), w.run, noPause, GATE);
   const read = w.calls.find((c) => c[0] === 'pane' && c[1] === 'read')!;
   assert.deepEqual(read.slice(3), ['--source', 'visible', '--format', 'text']);
 });
@@ -606,7 +606,7 @@ function inputBoxWorld(o: { draw?: (box: string) => string; status?: string | nu
 
 test('startOne (#4716): a prompt left in the input box gets Enter alone: it is sent once, never twice joined', () => {
   const w = inputBoxWorld();
-  assert.equal(startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE).line, 'started demo-B1@m');
+  assert.equal(startOne(launch('claude', '/w/x'), w.run, noPause, GATE).line, 'started demo-B1@m');
   assert.deepEqual(w.submitted, [TEXT_B1]);
   assert.equal(w.of('prompt').length, 1);
   assert.deepEqual(w.of('send-keys'), [['agent', 'send-keys', 'demo-b1-m', 'enter']]);
@@ -621,7 +621,7 @@ test('startOne (#4716): the input box is found through borders, narrow wrapping,
   ];
   for (const [what, draw] of draws) {
     const w = inputBoxWorld({ draw });
-    assert.equal(startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE).line, 'started demo-B1@m', what);
+    assert.equal(startOne(launch('claude', '/w/x'), w.run, noPause, GATE).line, 'started demo-B1@m', what);
     assert.deepEqual(w.submitted, [TEXT_B1], what);
     assert.equal(w.of('prompt').length, 1, what);
   }
@@ -629,7 +629,7 @@ test('startOne (#4716): the input box is found through borders, narrow wrapping,
 
 test('startOne (#4716): an agent already working gets nothing more, whatever the screen shows', () => {
   const w = inputBoxWorld({ status: 'working', draw: () => 'thinking...' });
-  assert.equal(startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE).line, 'started demo-B1@m');
+  assert.equal(startOne(launch('claude', '/w/x'), w.run, noPause, GATE).line, 'started demo-B1@m');
   assert.equal(w.of('prompt').length, 1);
   assert.equal(w.of('send-keys').length, 0);
 });
@@ -638,22 +638,22 @@ test('startOne (#4716): an agent already working gets nothing more, whatever the
 test('startOne (#4716): no Enter unless herdr says idle or done; blocked gets nothing at all', () => {
   for (const status of ['blocked', 'unknown', null]) {
     const w = inputBoxWorld({ status });
-    assert.equal(startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE).line, UNCONFIRMED, String(status));
+    assert.equal(startOne(launch('claude', '/w/x'), w.run, noPause, GATE).line, UNCONFIRMED, String(status));
     assert.equal(w.of('send-keys').length, 0, String(status));
     assert.equal(w.of('prompt').length, 1, String(status));
   }
   const blocked = inputBoxWorld({ status: 'blocked', draw: () => 'Do you trust this folder?' });
-  assert.equal(startOne(launch('claude', '/w/x'), blocked.run, {}, noPause, GATE).line, UNCONFIRMED);
+  assert.equal(startOne(launch('claude', '/w/x'), blocked.run, noPause, GATE).line, UNCONFIRMED);
   assert.equal(blocked.of('prompt').length, 1);
   const done = inputBoxWorld({ status: 'done' });
-  assert.equal(startOne(launch('claude', '/w/x'), done.run, {}, noPause, GATE).line, 'started demo-B1@m');
+  assert.equal(startOne(launch('claude', '/w/x'), done.run, noPause, GATE).line, 'started demo-B1@m');
   assert.equal(done.of('send-keys').length, 1);
 });
 
 test('startOne (#4716): Enter that fails or starts nothing is unconfirmed, and the text is not sent again', () => {
   for (const o of [{ sendKeys: false }, { takes: false }]) {
     const w = inputBoxWorld(o);
-    assert.equal(startOne(launch('claude', '/w/x'), w.run, {}, noPause, GATE).line, UNCONFIRMED, JSON.stringify(o));
+    assert.equal(startOne(launch('claude', '/w/x'), w.run, noPause, GATE).line, UNCONFIRMED, JSON.stringify(o));
     assert.equal(w.of('prompt').length, 1);
   }
 });
