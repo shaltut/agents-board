@@ -6503,7 +6503,8 @@ function positionalCode(text, script = false, scope = null) {
     if (binding) {
       // Earlier parts contain no caller bindings. From this assignment onward copies and later uses share the broad check.
       const start = command.lastIndexOf('\n', binding.index - 1) + 1;
-      const repeats = /(?:^|[;\n&|(])[ \t]*(?:for|select|while|until)\b/.test(command.slice(0, start));
+      // A shell select takes a variable name. A function call such as SQL's select count(...) cannot start a select loop.
+      const repeats = /(?:^|[;\n&|(])[ \t]*(?:for|select(?![ \t]+\w+\()|while|until)\b/.test(command.slice(0, start));
       const why = positionalCode(repeats ? command : command.slice(start), true, true);
       if (why) return why;
     }
