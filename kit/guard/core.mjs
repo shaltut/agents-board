@@ -5672,6 +5672,8 @@ const CODE_FLAG_BEFORE = /(?<![\w-])-(?:[A-Za-z]*[cerEp]|-eval|-print|-command)[
 // a script language as a program: the word starts a command (after a separator, an opening quote or a wrapper word such as
 // env, sudo or xargs and their options), not a word of a message (cb log 1 "pkill node")
 const SCRIPT_LANG_ALL = new RegExp(SCRIPT_LANG.source, 'gi');
+// The only quoted words here bind or name the executable. The call has one literal filename and no inline script.
+const BOUND_FILE_CALL = /^[ \t]*(?:export[ \t]+)?([A-Za-z_]\w{0,199})=(["']?)[\w./-]+\2[ \t]*(?:;|&&)[ \t]*("?)\$\1\3[ \t]+[\w./][\w./-]*[ \t]*$/;
 const LANG_WRAPPER = /^(?:sudo|exec|env|time|nice|nohup|command|xargs|-\S*|[A-Za-z_]\w*=\S*)$/;
 function scriptLangAt(text) {
   for (const m of text.matchAll(SCRIPT_LANG_ALL)) {
@@ -5790,6 +5792,7 @@ function scriptStringsOf(text, depth, out, room, line = false) {
 function scriptPayloads(command, shell) {
   // no language word anywhere: nothing to do (cheap, before the stripping passes over a long command)
   if (!SCRIPT_LANG.test(command) && !SCRIPT_LANG.test(String(command ?? '').replace(/[\x22\x27\\\x60^]/g, ''))) return [];
+  if (BOUND_FILE_CALL.test(command)) return [];
   const text = sparePatterns(stripMessages(String(command ?? '')), shell); // a search pattern or a message is no script
   if (!(scriptLangAt(text) || scriptLangAt(text.replace(/[\x22\x27\\\x60^]/g, ''))) || !scriptsMayStart(text)) return [];
   const out = new Set(), room = { left: 16 * text.length + 4000 };

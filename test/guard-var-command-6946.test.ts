@@ -63,7 +63,10 @@ test('#6946: a shell -c, a source or a command position of a variable the comman
 
 test('#6946: a bound interpreter can take a literal filename', () => {
   for (const command of ['X=python3; $X x.py', "X='python3' && $X util.py", 'export P="node"; "$P" app.js']) {
-    for (const fresh of [true, false]) assert.equal(ask(command, 'builder', 'bash', fresh).allow, true, command);
+    for (const fresh of [true, false]) {
+      const verdict = ask(command, 'builder', 'bash', fresh);
+      assert.equal(verdict.allow, true, `${command}: ${verdict.reason}`);
+    }
   }
 });
 
