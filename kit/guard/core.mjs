@@ -5199,12 +5199,48 @@ function sourcesInput(seg) {
   return /^\/(?:dev|proc)(?:\/|$)/i.test(parts.join('/'));
 }
 const PIPE_END = /(?<!\|)\|&?[\s{}]*$/;
+// #7021: ssh with a destination and no remote command runs the remote user's shell on its stdin, so a pipe or a
+// here-string into it is judged as that shell. -n and -f read /dev/null, -N runs nothing, -W forwards the stream to a
+// port; a word after the destination is the remote program (ssh host cat, ssh host bash) and is not this.
+const SSH_TAKES = new Set('BbcDEeFIiJLlmOopQRSWw');
+const SSH_PREFIX = new Set(['env', 'command', 'builtin', 'exec', 'nohup', 'time']);
+function sshReadsStdin(segment) {
+  const words = segment.match(WORD) ?? [];
+  let i = 0;
+  while (i < words.length && (ASSIGNMENT.test(words[i]) || SSH_PREFIX.has(cmdName(words[i])))) {
+    const n = cmdName(words[i++]);
+    if (n === 'env') while (i < words.length && words[i].startsWith('-')) i += /^(?:-u|--unset|-C|--chdir)$/.test(words[i]) ? 2 : 1;
+    else if (n === 'command') while (i < words.length && /^-[pvV]$/.test(words[i])) i++;
+  }
+  if (cmdName(words[i] ?? '') !== 'ssh') return false;
+  let host = false, drop = false;
+  for (i++; i < words.length; i++) {
+    const a = words[i].replace(/["']/g, '');
+    if (a === '<' || a === '>' || a === '>>' || a === '<<<' || /^[0-9]*[<>]/.test(a)) break;
+    if (host) return false; // a word after the destination is the remote command
+    if (a === '--') continue;
+    if (a.startsWith('-') && a !== '-') {
+      let flags = '';
+      for (const c of a.slice(1)) {
+        if (!/[A-Za-z]/.test(c)) break;
+        flags += c;
+        if (SSH_TAKES.has(c)) break;
+      }
+      if (/[nfNW]/.test(flags)) drop = true;
+      const last = flags.at(-1);
+      if (last && SSH_TAKES.has(last) && a.length === flags.length + 1) i++;
+      continue;
+    }
+    host = true;
+  }
+  return host && !drop;
+}
 function stdinFed(raw, segments) {
   const runs = segments.map((m) => {
     const names = (m[0].replace(/[<>]+/g, ' ').match(WORD) ?? []).map(cmdName);
     // script runs a shell on its input; further on in a stage the word is only a name (tee script)
     // (and source or . of the stdin device, which runs what it is given)
-    const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(m[0]);
+    const shell = names[0] === 'script' || names.some((n) => PIPE_RUNNERS.has(n) || MORE_STDIN_SHELLS.has(n)) || sourcesInput(m[0]) || sshReadsStdin(m[0]);
     return shell && !SEARCHES.has(names[0]) && !runsOwnCode(m[0].match(GIT_TOKEN) ?? []);
   });
   let lastPiped = 0, pending = false, end = 0;
