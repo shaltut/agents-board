@@ -8969,15 +8969,19 @@ function revealedByLine(text, shell) {
 const PS_CREATE = /\[(?:(?:System\.)?Management\.Automation\.)?ScriptBlock\]::Create(?![\w-])|\.NewScriptBlock(?![\w-])/gi;
 // #6935: and bash's eval. Not a path segment (src/eval/x)
 const PS_CARRIER = /(?<![\w.$/\\-])(?:iex|invoke-expression|eval)(?![\w./\\-])/gi;
-const PS_QUOTED_CALL = /(?<=^|[\s;({|])[&.][ \t]*(['"])(?:iex|invoke-expression)\1(?![\w-])/gi;
+const PS_QUOTED_CALL = /[&.](?<=(?:^|[;\r\n({|&=])[ \t]*[&.])[ \t]*(['"])(?:iex|invoke-expression)\1(?![\w-])/gi;
 const PS_MODULE = /(?<![\w.-])microsoft\.powershell\.utility\\(?=iex|invoke-expression)/gi;
 // a call by a variable (& $c args): the lead's rule, shared with #6946's bare $s in bash
-const PS_CALL_VAR = /(?<=^|[\s;({|])[&.][ \t]*(?=\$(?:\{|[\w:]))/g;
-const PS_CALL_STR = /(?<=^|[\s;({|])[&.][ \t]*(?=")/g;
+// (& and . call only where a command starts: jq -s . $HOME/x has a . that is an argument)
+const PS_CALL_VAR = /[&.](?<=(?:^|[;\r\n({|&=])[ \t]*[&.])[ \t]*(?=\$(?:\{|[\w:]))/g;
+const PS_CALL_STR = /[&.](?<=(?:^|[;\r\n({|&=])[ \t]*[&.])[ \t]*(?=")/g;
 // a variable set through the engine's API, by a name the guard may not see
 const PS_SETS_BY_API = /psvariable|sessionstate|getvariable|setvariable/i;
+// automatic variables the engine fills from what the line passes (pipeline items, arguments, matches, events): as a called program, unread
+const PS_FILLED_AUTO = new Set(['_', 'psitem', 'args', 'input', 'matches', 'this', 'psboundparameters', 'foreach', 'switch', 'myinvocation',
+  'event', 'eventargs', 'eventsubscriber', 'sender', 'psdebugcontext', 'pscmdlet']);
 // a call operator whose program is an expression or a lookup (& ('ie'+'x') $s, &(gcm i?x) $s): a carrier the guard cannot name
-const PS_CALL_EXPR = /(?<=^|[\s;({|])[&.][ \t]*\$?\(/g;
+const PS_CALL_EXPR = /[&.](?<=(?:^|[;\r\n({|&=])[ \t]*[&.])[ \t]*\$?\(/g;
 // a statement that is one plain assignment (export, local or readonly may stand before a bash one), and what may stand before a carrier
 const PLAIN_ASSIGN = /^[ \t]*(?:(?:export|local|readonly)[ \t]+)?(?:\$(?:\{[^{}\r\n]{1,200}\}|[\w:]{1,200})[ \t]*|[A-Za-z_]\w{0,199})=/;
 const CARRIER_HEAD = /^[ \t]*(?:\$[\w:]{1,200}[ \t]*=[ \t]*)?(?:(?:builtin|command)[ \t]+)?[&.]?[ \t]*\(?[ \t]*$/i;
@@ -9333,7 +9337,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     // R2 round 4: only when the name stands nowhere else outside strings (no foreach ($g in ..), $g, $h = .., $g ??= ..), no setter by name
     // or API is in the line, and it is no pipeline item ($_, $PSItem)
     if (kind === 'prog' || kind === 'progq') {
-      if (key === '_' || key === 'psitem') return PS_UNREAD;
+      if (PS_FILLED_AUTO.has(key)) return PS_UNREAD;
       const alone = !setsNames && !(shAssigns.get(key) ?? 0) && !(bare.get(key) ?? 0) && !byApi
         && (seen.get(key) ?? 0) === (assigns.get(key) ?? 0) + (progCount.get(key) ?? 0);
       if (alone && (!assigns.get(key) || blocks.get(key))) continue;
