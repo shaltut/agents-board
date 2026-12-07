@@ -8740,6 +8740,8 @@ function judge(name, args, fed, depth, vars = new Map()) {
 // #6911: bash drops a backslash-newline (one not itself escaped) before it splits words, so gi<backslash-newline>t is git: under bash
 // and with no shell named, the text is judged joined too, never instead. PowerShell keeps a backslash as a plain character
 const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
+// #6951: a quoted run as bash pairs it; one left open runs to the end (the closing quote optional), so no quote restarts a scan
+const DQ_OR_SQ = /'[^']*'?|"(?:\\[\s\S]|[^"\\])*"?/g;
 function readings(text, shell) {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
   // #6919: PowerShell takes a smart quote for a plain one of its kind, to open and to close, so its line is also judged with
@@ -8748,7 +8750,11 @@ function readings(text, shell) {
   // #6951: nor does PowerShell read a backslash as an escape: in "a\" ; cmd ; echo \"b" the string ends at the first \", and cmd runs.
   // Where the line is PowerShell or no shell is named, it is also judged with each \" spelled ", so every rule sees where the quote ends
   // (the backslash dropped, not replaced: a character glued to a name changes what the name is)
-  if (shell !== 'bash' && text.includes('\\"')) read.push(...read.map((r) => r.replaceAll('\\"', '"')));
+  // Only inside a double-quoted run as bash pairs it: a single-quoted one is stepped over whole (one pass, linear; PR 556 review)
+  if (shell !== 'bash' && text.includes('\\"')) {
+    const ended = read.map((r) => r.replace(DQ_OR_SQ, (q) => (q[0] === '"' ? q.replaceAll('\\"', '"') : q))).filter((r, i) => r !== read[i]);
+    read.push(...ended);
+  }
   if (shell === 'powershell' || !/\\\r?\n/.test(text)) return read;
   return [...new Set([...read, ...read.map((r) => r.replace(LINE_JOIN, '$1'))])];
 }
