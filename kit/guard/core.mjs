@@ -10044,7 +10044,7 @@ const SH_SETS_ANY = /(?<![\w.$\/\\-])(?:source(?![ \t]+<\()|declare|typeset|read
 const CMD_WORDS = new Set(['then', 'do', 'else', 'exec', 'command', 'builtin', 'time', 'nohup', 'nice', 'env', 'sudo', 'doas', 'setsid', '!', '{', '(']);
 // is i (in u, the text with its quoted spans blanked) where a command word starts: after an operator or a word that runs the next,
 // with only x=... words between. Looks back over at most 16 words
-function atCommand(u, i, methodParens) {
+function atCommand(u, i, methodParens, source) {
   let j = i - 1;
   for (let n = 0; n < 16; n++) {
     const before = j;
@@ -10054,12 +10054,10 @@ function atCommand(u, i, methodParens) {
     let w = j;
     while (w >= 0 && !/[\s;&|()`]/.test(u[w])) w--;
     const word = u.slice(w + 1, j + 1);
-    // A literal argument before "then" makes it another argument ("first line, then $name").
-    if (word === 'then') {
-      let prev = w;
-      while (prev >= 0 && (u[prev] === ' ' || u[prev] === '\t')) prev--;
-      // Bash also accepts then directly after a compound condition's closing keyword.
-      if (prev >= 0 && /[\w,]/.test(u[prev]) && !/\b(?:done|fi|esac)$/.test(u.slice(Math.max(0, prev - 4), prev + 1))) return false;
+    // Only a short literal prose prefix ("first line, then $name") rules out a command boundary.
+    if (word === 'then' && source && w < 512) {
+      const prefix = source.slice(0, w + 1);
+      if (/^[\w., \t\r\n-]+,[ \t]+$/.test(prefix) && !/\b(?:if|elif|coproc|done|fi|esac)\b/.test(prefix)) return false;
     }
     if (CMD_WORDS.has(word)) return true;
     if (!/^[A-Za-z_]\w*\+?=/.test(word)) return false;
@@ -10339,7 +10337,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     if (inBody[i] || ref[2] === '_' || (/[:.[]/.test(t[ref[1]] ?? '') && !shAssigns.get(ref[2]))) { i = ref[1] - 1; continue; }
     // (a name the line sets PowerShell's way ($s = .., & $s) is PowerShell's, read by the carriers above)
     if (carried.has(i) || assigns.get(ref[2])) { i = ref[1] - 1; continue; }
-    if (atCommand(unmasked, i, methodParens)) { carriers.push([i, ref[1], true]); refs.push([...ref, 'cmd']); }
+    if (atCommand(unmasked, i, methodParens, t)) { carriers.push([i, ref[1], true]); refs.push([...ref, 'cmd']); }
     // an unquoted argument splits into words too (--title $t with t='x --status completed' adds a flag): a text set in the line goes in
     // (one word without blanks splits into itself: left as typed, as before)
     else if (end === undefined && !carried.has(i) && /[ \t]/.test(vars.get(ref[2]) ?? '')) { args++; refs.push([...ref, 'arg']); }
