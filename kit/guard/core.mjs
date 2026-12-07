@@ -8818,7 +8818,18 @@ function psEscapedQuotes(text) {
     if (q === '"') { if (PS_DQ.test(c)) q = null; continue; }
     if (PS_SQ.test(c)) q = "'"; else if (PS_DQ.test(c)) q = '"';
   }
-  return out + text.slice(from);
+  // a quote still open is a PowerShell parse error (nothing runs): closed at the end, so this reading does not read the
+  // tail as an open bash quote ("x `at now`" spelled "x `at now__ ran at). Text added at the end hides nothing before it.
+  // Not after a heredoc (PowerShell has none): the quote would join its last line and leave the heredoc open.
+  if (!out) return text;
+  if (!text.includes('<<')) return out + text.slice(from) + (q ?? '');
+  // each pair keeps its length, so a heredoc bash reads in this spelling has the same offsets in text: its body goes back
+  // as written (a script's own `" stays its own). A << only a backtick-quote hid is in a string here, never a heredoc
+  let read = out + text.slice(from);
+  const docs = [];
+  replaceHeredocs(read, (seg) => seg, docs);
+  for (const d of docs) read = read.slice(0, d.nl + 1) + text.slice(d.nl + 1, d.end) + read.slice(d.end);
+  return read;
 }
 function readings(text, shell, smart = shell === 'powershell') {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];

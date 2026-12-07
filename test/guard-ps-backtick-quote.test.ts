@@ -47,6 +47,13 @@ test('#6968: escaped quotes in plain text and messages stay allowed', () => {
   assert.deepEqual(shut, []);
 });
 
+test('#6968: a heredoc body keeps its own escaped quotes, and a << a backtick-quote hid is no heredoc', () => {
+  const blocked = `cb log 1 "a ${T}" <<'E' b"\ngh pr merge 5\nE`;
+  for (const shell of ['powershell', undefined]) assert.equal(ask(blocked, shell).allow, false, `${shell}: ${blocked}`);
+  const body = `python3 - <<'E'\nprint("${T}x${T}")\nE\necho ${T}' x ; gh pr merge 5 ; echo 'y'`;
+  for (const shell of ['powershell', undefined]) assert.equal(ask(body, shell).allow, false, `${shell}: ${body}`);
+});
+
 test('#6968: a single-quoted string keeps its backtick plain: the quote after it still closes', () => {
   assert.equal(ask(`cb log 1 'a ${T}' ; gh pr merge 5`, 'powershell').allow, false);
 });
