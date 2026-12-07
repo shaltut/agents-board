@@ -7044,7 +7044,9 @@ end $$;
 -- each role's seats (its scope, letter, capabilities for CB_CAPS, default model)
 drop function if exists cb.role_library cascade;
 create function cb.role_library() returns jsonb language sql stable as $$
-  select coalesce(jsonb_agg(jsonb_build_object('name', r.name, 'caps', to_jsonb(r.caps), 'scope', r.scope, 'letter', r.letter, 'model', r.model, 'builtin', r.builtin)
+  select coalesce(jsonb_agg(jsonb_build_object('name', r.name, 'caps', to_jsonb(r.caps), 'scope', r.scope, 'letter', r.letter, 'model', r.model, 'builtin', r.builtin,
+                                               -- the projects whose saved squad lists it (#6854 slice 4: the Roles page)
+                                               'squads', coalesce((select jsonb_agg(pr.slug order by pr.slug) from cb.projects pr where coalesce(pr.squad -> 'roles' ? r.name, false)), '[]'))
                             order by array_position(array['lead','architect','owner','builder','reviewer','qa','investigator'], r.name), r.name), '[]')
     from cb.roles r
 $$;

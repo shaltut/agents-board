@@ -22,7 +22,7 @@ test('role_set adds a role and edits it; the library shows it; an event records 
   const sql = await setup();
   const [{ r }] = await roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T', model: 'sonnet' });
   assert.equal(r.changed, true);
-  assert.deepEqual((await lib(sql)).find((x) => x.name === 'tester'), { name: 'tester', caps: ['qa'], scope: 'project', letter: 'T', model: 'sonnet', builtin: false });
+  assert.deepEqual((await lib(sql)).find((x) => x.name === 'tester'), { name: 'tester', caps: ['qa'], scope: 'project', letter: 'T', model: 'sonnet', builtin: false, squads: [] });
   await roleSet(sql, { name: 'tester', caps: ['qa', 'write'], letter: 'T', model: 'sonnet' });
   assert.deepEqual((await lib(sql)).find((x) => x.name === 'tester').caps, ['qa', 'write']);
   assert.equal((await roleSet(sql, { name: 'tester', caps: ['qa', 'write'], letter: 'T', model: 'sonnet' }))[0].r.changed, false);
@@ -32,7 +32,7 @@ test('role_set adds a role and edits it; the library shows it; an event records 
 test('role_set: built-ins are editable, capabilities included; bad input is refused in words', async () => {
   const sql = await setup();
   await roleSet(sql, { name: 'reviewer', caps: ['review', 'qa'], scope: 'repo', letter: 'R', model: 'opus' });
-  assert.deepEqual((await lib(sql)).find((x) => x.name === 'reviewer'), { name: 'reviewer', caps: ['review', 'qa'], scope: 'repo', letter: 'R', model: 'opus', builtin: true });
+  assert.deepEqual((await lib(sql)).find((x) => x.name === 'reviewer'), { name: 'reviewer', caps: ['review', 'qa'], scope: 'repo', letter: 'R', model: 'opus', builtin: true, squads: [] });
   await assert.rejects(() => roleSet(sql, { name: 'Bad Name' }), /role name/);
   await assert.rejects(() => roleSet(sql, { name: 'odd', caps: ['fly'], letter: 'Z' }), /unknown capability fly/);
   await assert.rejects(() => roleSet(sql, { name: 'odd', scope: 'galaxy', letter: 'Z' }), /scope/);
@@ -78,4 +78,13 @@ test('cb roles lists the library, an added role marked and a role with none read
   assert.match(r.out, /^watcher \(added\)  none: reads and reports  scope project  letter W  model opus$/m);
   const j = JSON.parse(runCb(['roles', '--json'], { CB_ACTOR: 'B1@m' }).out);
   assert.equal(j.find((x: any) => x.name === 'builder').scope, 'repo');
+});
+
+test('role_library names the projects whose squad lists each role (the Roles page shows where a role is used)', async () => {
+  const sql = await setup();
+  await roleSet(sql, { name: 'tester', caps: ['qa'], letter: 'T' });
+  await sql`select cb.squad_set('rq', ${sql.json({ machines: { m: { herdr: null, repo: '/w/x', board: '/w/b' } }, roles: { lead: { count: 1, machine: 'm' }, tester: { count: 1, machine: 'm' } }, areas: [] })}, 'ahmed')`;
+  const l = await lib(sql);
+  assert.deepEqual(l.find((x) => x.name === 'tester').squads, ['rq']);
+  assert.deepEqual(l.find((x) => x.name === 'builder').squads, []);
 });

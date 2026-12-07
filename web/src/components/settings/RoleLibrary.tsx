@@ -7,7 +7,8 @@ import { saveError } from '@/lib/squad'
 import { fieldClass, NativeSelect } from './bits'
 
 /** #6854: one role of the board-wide library (cb.role_library), as squads pick from it. */
-export type LibRole = { name: string; caps: string[]; scope: Scope; letter: string | null; model: string | null; builtin: boolean }
+export type LibRole = { name: string; caps: string[]; scope: Scope; letter: string | null; model: string | null; builtin: boolean
+  squads?: string[] } // the projects whose squad lists it (absent from a board before slice 4)
 type Scope = 'single' | 'project' | 'repo' | 'area'
 
 // what each capability lets a seat do, in the words of the design page (v6)
@@ -21,7 +22,7 @@ const SCOPES: [Scope, string][] = [['single', 'one seat'], ['project', 'a count 
 
 export const useRoleLibrary = () => useQuery({ queryKey: ['role-library'], queryFn: () => rpc<LibRole[]>('role_library', {}) })
 
-const blank: LibRole = { name: '', caps: [], scope: 'project', letter: '', model: null, builtin: false }
+const blank: LibRole = { name: '', caps: [], scope: 'project', letter: '', model: null, builtin: false, squads: [] }
 
 /** One role's editor: its capabilities (none: a seat that reads and reports, Q4107), scope, seat letter and default model.
  *  The board refuses what does not hold (a taken letter, a lead role not single, a scope change while a squad lists it). */
@@ -105,6 +106,7 @@ export function RoleLibrary() {
               {!r.builtin && <span className="text-xs text-muted-foreground">added</span>}
               <span className="text-muted-foreground">{r.caps.length ? r.caps.join(', ') : 'reads and reports'}</span>
               <span className="text-muted-foreground">{r.scope}{r.letter ? ` · ${r.letter}` : ''} · {r.model ?? 'opus'}</span>
+              {!!r.squads?.length && <span className="text-xs text-muted-foreground">in {r.squads.join(', ')}</span>}
             </button>
             {open === r.name && <RoleForm role={r} isNew={false} onDone={() => setOpen(null)} />}
           </li>
