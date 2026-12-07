@@ -8922,26 +8922,15 @@ const NAMED_WORD = /\x22\$(?:([@*\d])|\{([@*]|\d+)\})\x22|\$\{([@*]|\d+)\}|\$([@
 const MOVES_WORDS = /\$\{!|\$\{(?:[@*]|\d+)(?![@*\d}])|(?<![\w-])(?:shift|set[ \t]+--|mapfile|readarray|getopts|read|printf[ \t]+-v)(?![\w-])|=[^;&|\n]{0,300}?\$[@*\d{]|(?<![\w-])(?:for|select)[ \t]+[\w]{1,64}[ \t]{0,4}(?:;|do(?![\w-])|in[ \t][^;\n]{0,400}\$[@*\d{])|<<<[ \t]{0,4}[\x22\x27]?\$[@*\d{]/;
 const UNPLACED_WORDS = 'a split command word in a -c string whose later words the guard cannot put in place: write the command in the string';
 // In program position, a quoted substitution passes the printer's output to the interpreter.
-const PRINTED_PROGRAM = /^\$\([ \t]*(echo|printf)(?=[ \t])/;
+const PRINTED_PROGRAM = /(\$\(|\x60)[ \t]*(echo|printf)(?=[ \t])/g;
+const PRINT_END = /[ \t]*([)\x60])/y;
 const LITERAL_PRINT_WORD = /[ \t]+('[^']*'|"[^"$\\\x60]*"|[^\s'"$\\\x60();|&<>*?\[\]{}~#]+)/y;
-function printedProgram(code) {
-  const head = PRINTED_PROGRAM.exec(code);
-  if (!head) return null;
-  const args = [];
-  let at = head[0].length;
-  for (;;) {
-    LITERAL_PRINT_WORD.lastIndex = at;
-    const word = LITERAL_PRINT_WORD.exec(code);
-    if (!word) break;
-    args.push(word[1]);
-    at = LITERAL_PRINT_WORD.lastIndex;
-  }
-  if (!/^[ \t]*\)$/.test(code.slice(at))) throw new Refusal(FED_UNREADABLE);
+function printerOutput(name, args, size) {
   let output;
-  if (head[1] === 'printf') {
+  if (name === 'printf') {
     const format = handedOn(args[0] ?? '');
     if (format.startsWith('-') || format.replace(/%%|%s/g, '').includes('%') || /\\(?![ntr\\])/.test(format)) throw new Refusal(FED_UNREADABLE);
-    output = printfOutput(args, 4 * code.length + 1000, true);
+    output = printfOutput(args, 4 * size + 1000, true);
     if (output === null) throw new Refusal(FED_UNREADABLE);
   } else {
     const values = args.map(handedOn);
@@ -8952,6 +8941,38 @@ function printedProgram(code) {
   let end = output.length;
   while (end && output[end - 1] === '\n') end--;
   return output.slice(0, end);
+}
+function printedProgram(code) {
+  const chunks = [];
+  let end = 0;
+  PRINTED_PROGRAM.lastIndex = 0;
+  for (let head; (head = PRINTED_PROGRAM.exec(code));) {
+    const args = [];
+    LITERAL_PRINT_WORD.lastIndex = PRINTED_PROGRAM.lastIndex;
+    let at = LITERAL_PRINT_WORD.lastIndex;
+    for (let word; (word = LITERAL_PRINT_WORD.exec(code));) {
+      args.push(word[1]);
+      at = LITERAL_PRINT_WORD.lastIndex;
+    }
+    PRINT_END.lastIndex = at;
+    if (PRINT_END.exec(code)?.[1] !== (head[1] === '$(' ? ')' : '`')) throw new Refusal(FED_UNREADABLE);
+    chunks.push(code.slice(end, head.index), printerOutput(head[2], args, at - head.index));
+    end = PRINTED_PROGRAM.lastIndex = PRINT_END.lastIndex;
+  }
+  return chunks.length ? chunks.join('') + code.slice(end) : null;
+}
+
+function interpreterAlias(value) {
+  const words = value.trim().split(/[ \t]+/);
+  let i = 0;
+  while (words[i] === 'command' || words[i] === 'builtin') i++;
+  const name = cmdName(words[i] ?? '');
+  if (name === 'eval' && i + 1 === words.length) return 'eval';
+  if (SHELL_PLAIN.has(name) && i + 2 === words.length && /^-[A-Za-z]*c[A-Za-z]*$/.test(words[i + 1]) && !/[oO]/.test(words[i + 1])) return name + ' -c';
+  if (/\beval\b/.test(value) || (/\b(?:ba|da|k|z)?sh\b/.test(value) && /[ \t]-[A-Za-z]*c/.test(value))) {
+    throw new Refusal('write the interpreter command directly so its program can be checked');
+  }
+  return null;
 }
 export function innerCommands(text) {
   const found = new Set(), done = new Set(), judged = new Set();
@@ -9035,14 +9056,17 @@ export function innerCommands(text) {
     const first = value(words[0]);
     if (aliases && first === 'alias') {
       for (const word of words.slice(1)) {
-        const def = /^([\w.-]+)=(eval|(?:ba)?sh[ \t]+-c)$/.exec(value(word));
-        if (def) aliases.set(def[1], def[2]);
+        const def = /^([\w.-]+)=([\s\S]*)$/.exec(value(word));
+        if (def) {
+          const target = interpreterAlias(def[2]);
+          if (target) aliases.set(def[1], target);
+        }
       }
     }
     const alias = aliases?.get(first);
     if (alias) words = [...alias.split(/[ \t]+/), ...words.slice(1)];
     const program = (code) => {
-      const printed = code.startsWith('$(') && !PRINTERS.has(cmdName(first)) ? printedProgram(code) : null;
+      const printed = (code.includes('$(') || code.includes('`')) && !PRINTERS.has(cmdName(first)) ? printedProgram(code) : null;
       if (printed !== null || alias) {
         const inner = printed ?? code;
         found.add(inner);
