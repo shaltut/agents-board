@@ -8046,7 +8046,18 @@ begin
   end if;
   if not exists (select 1 from cb.runner_recipes rr join cb.runners r on r.name = rr.runner
                   where rr.project = p and rr.repo = repo and rr.recipe = recipe and cb._runner_live(r)) then
-    raise exception 'no runner is live for %: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', p;
+    -- #6568: a live runner that does not offer this recipe is not "no runner is live". Name the recipe, who is
+    -- live, and who offers it but is not (down, paused or draining). Nobody live at all keeps the old words.
+    if not exists (select 1 from cb.runners r where cb._runner_live(r)) then
+      raise exception 'no runner is live for %: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)', p;
+    end if;
+    raise exception 'no live runner offers % (live: %; offered by: %, not live): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)',
+      recipe,
+      (select coalesce(string_agg(r.name, ', ' order by r.name), '') from cb.runners r where cb._runner_live(r)),
+      (select coalesce(string_agg(s.runner, ', ' order by s.runner), 'none') from (
+         select distinct rr.runner from cb.runner_recipes rr
+          where rr.project = p and rr.repo = repo and rr.recipe = recipe
+            and not exists (select 1 from cb.runners r where r.name = rr.runner and cb._runner_live(r))) s);
   end if;
   -- #6388: only a runner that says it runs PR jobs may take one; an older runner would run the head alone and report a pass.
   -- #6652: 'localmerge': it merges the head on the current main itself (GitHub's merge ref may be on an old main)
