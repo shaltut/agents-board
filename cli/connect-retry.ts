@@ -83,7 +83,13 @@ export function checkFirst(cmd: string | undefined, args: string[], me: string):
   return `check with ${check} before running it again`;
 }
 
-export type RetryOpts = { budgetMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
+export type RetryOpts = { budgetMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number; random?: () => number };
+
+/** #6669: how long to wait after the worker API's 429 said "again in `seconds`": that, plus a random spread of up to half of
+ *  it again and 1 s. A machine's seats share one key and are refused together; without the spread they all come back on
+ *  the same millisecond and fill the next window as one burst. */
+export const afterRefusal = (seconds: number, random: () => number = Math.random) =>
+  seconds * 1000 + Math.floor(random() * (seconds * 500 + 1000 + 1));
 
 const isTemplate = (s: unknown) => Array.isArray(s) && Array.isArray((s as any).raw);
 
@@ -96,13 +102,21 @@ export function withConnectRetry(db: any, o: RetryOpts = {}): any {
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   async function attempt<T>(go: () => PromiseLike<T>, safe: () => boolean = () => true): Promise<T> {
     const t0 = now();
-    for (let tries = 1, delay = 500; ; tries++, delay *= 2) {
+    for (let tries = 1, backoff = 500; ; tries++, backoff *= 2) {
       try { const r = await go(); wrapped.answered++; return r; }
       catch (e: any) {
         if (!neverSent(e) || !safe()) throw e;
-        if (now() - t0 + delay > budget) {
-          if (tries > 1 && typeof e === 'object') Object.assign(e, { tries, triedMs: now() - t0 });
-          throw e;
+        // #6669: a 429 that says when (Retry-After) is waited out, spread; anything else backs off from 0.5 s
+        let delay = e?.retryAfter > 0 ? afterRefusal(e.retryAfter, o.random) : backoff;
+        const left = budget - (now() - t0);
+        if (delay > left) {
+          // review S1 of PR 450: the board's own wait fits and only the spread runs past the budget: wait what is left and try once
+          // more (a give-up there lost the second try main's backoff always made)
+          if (e?.retryAfter > 0 && e.retryAfter * 1000 <= left) delay = left;
+          else {
+            if (tries > 1 && typeof e === 'object') Object.assign(e, { tries, triedMs: now() - t0 });
+            throw e;
+          }
         }
         wrapped.retries++; // #4535: a success that needed a retry is a fault line too (retried)
         await sleep(delay);

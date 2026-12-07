@@ -11,13 +11,12 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { ProjectDot } from '@/components/Chips'
-import { RoleTexts } from '@/components/settings/RoleTexts'
 import { MutedLogins } from '@/components/settings/GitHub'
 import { StatePill } from './StatePill'
 
 /** The Projects page (#4559 slice 2; laid out as a table in #6853, Q4100): every project with its numbers read down
- *  columns, and Ahmed's Enable, Disable, Archive and Unarchive. Under it, folded, what every project shares (role texts,
- *  muted GitHub logins): a change there reaches every project, so it lives here, not on one project's settings. Disable and Archive ask first, with the counts cb.project_state_preview
+ *  columns, and Ahmed's Enable, Disable, Archive and Unarchive. Under it, folded, what every project shares (the muted GitHub
+ *  logins, and a link to the Roles page for the role library and texts, #6854): a change there reaches every project, so it lives here, not on one project's settings. Disable and Archive ask first, with the counts cb.project_state_preview
  *  reads. Owner only: App.tsx keeps other admins off the page, and the server refuses their change (OWNER_ONLY). */
 export function ProjectsList() {
   const { data: projects = [], isLoading } = useProjects()
@@ -82,11 +81,11 @@ export function ProjectsList() {
       )}
       <h2 className="mt-8 mb-1 text-lg font-semibold tracking-[-0.01em]">Board-wide</h2>
       <p className="mb-3 max-w-[80ch] text-sm text-muted-foreground text-pretty">What every project shares: a change here reaches all of them.</p>
+      {/* #6854: the role library and the shared role texts live on the Roles page (page v6, 2.7) */}
+      <p className="mb-3 text-sm">
+        The roles squads pick from and the role texts every project shares are on the <a href={href({ view: 'roles' })} className="underline underline-offset-4">Roles</a> page.
+      </p>
       <details className="rounded-lg border bg-card">
-        <summary className="cursor-pointer px-3 py-2.5 text-sm font-medium">Role texts every project shares</summary>
-        <div className="border-t p-3"><RoleTexts /></div>
-      </details>
-      <details className="mt-3 rounded-lg border bg-card">
         <summary className="cursor-pointer px-3 py-2.5 text-sm font-medium">Muted GitHub logins</summary>
         <div className="border-t p-3"><MutedLogins /></div>
       </details>

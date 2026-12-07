@@ -1,6 +1,7 @@
 // cb run / jobs / job: queue checks on the PC runner, read the queue and the logs. Logic lives here, cb.ts only dispatches.
 import { execFile } from 'node:child_process';
 import { call } from './board.ts';
+import { gb } from './free-memory.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const MAX_WAIT_MS = 30 * 60_000;
@@ -186,6 +187,10 @@ export function liveLine(runners: any[], project: string | null) {
 // a queued pinned job whose runner cannot take it says so on its line (the first line's "runner: live" is any runner)
 const pinWhy = (j: any, runners: any[]) => { const w = j.state === 'queued' ? pinProblem(j, runners) : null; return w ? `: ${w.replace(/^is /, '')}` : ''; };
 
+// #6673: a runner that starts no DB job for want of free memory says so on its runner line (cli/runner.ts, cb.runner_memory)
+const heldWords = (h: { free_mb: number; min_mb: number } | null | undefined) =>
+  h ? `; no DB job starts there: ${gb(h.free_mb)} GB of memory free, it keeps ${gb(h.min_mb)} GB free` : '';
+
 export async function jobsCmd(sql: any, project: string | null): Promise<Result> {
   const l = await call('jobs_list', { project }, sql);
   const queue = l.jobs.map((j: any) => `#${j.id} ${j.state} ${j.project}${repoTag(j)} ${j.recipe} at ${sha7(j)} by ${j.requester}${j.runner ? ` on ${shownRunner(j.runner)}` : ''}${j.pin && !j.runner ? `, pinned to ${shownRunner(j.pin)}${pinWhy(j, l.runners)}` : ''}`);
@@ -198,7 +203,7 @@ export async function jobsCmd(sql: any, project: string | null): Promise<Result>
     else for (const [repo, rl] of m) lines.push(`recipes (${project ? repo : `${p}/${repo}`}): ${rl}`);
   }
   if (!l.runners.length) lines.push('no runner has connected: start cb runner on the PC');
-  else lines.push(`runners: ${l.runners.map((r: any) => `${shownRunner(r.name)} (seen ${new Date(r.last_seen).toISOString().slice(0, 19)}Z)`).join(', ')}`);
+  else lines.push(`runners: ${l.runners.map((r: any) => `${shownRunner(r.name)} (seen ${new Date(r.last_seen).toISOString().slice(0, 19)}Z${heldWords(r.db_held)})`).join(', ')}`);
   return { out: lines.join('\n'), json: l, code: 0 };
 }
 
@@ -302,7 +307,9 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   if (!logUrl) throw new Error(`${onRunner(String(j.runner))} has no log address`);
   const own = here !== '' && here.toLowerCase() === String(j.runner).toLowerCase();
   const url = new URL(`/jobs/${j.id}/log`, logBase(logUrl, own, String(j.runner), here, j.id));
-  if (tail) url.searchParams.set('tail', tail);
+  // #6799: with no --tail, ask the runner's tail path, which reads the log's last 1 MB: a whole log streamed over the tailnet
+  // (8 MB at ~0.3 MB/s) ran into the timeout only for cb to keep its last 1 MB. That path does not say the log's size
+  url.searchParams.set('tail', tail || String(LOG_CAP));
   const dead = () => new Error(`${onRunner(String(j.runner))} is not answering`);
   let res: Response;
   const signal = AbortSignal.timeout(LOG_MS);
@@ -317,7 +324,10 @@ async function logCmd(sql: any, j: any, tail?: string, here = ''): Promise<Resul
   const big = read.total > LOG_CAP;
   const why = signal.aborted ? `did not end within ${LOG_MS / 1000} s` : 'broke off';
   const note = read.stopped ? `… (log cut: the runner's reply ${why}; showing ${big ? 'the last 1 MB read' : 'what was read'})\n`
-    : big ? `… (log cut: showing the last 1 MB${tail ? '' : '; use --tail'})\n` : '';
+    : big ? `… (log cut: showing the last 1 MB${tail ? '' : '; use --tail'})\n`
+    // the runner's tail path sends at most the log's last 1 MB, lines joined with \n (a CRLF log comes back smaller): a reply
+    // of half that or more may be cut. shortcut: a guess, not the size; a runner that sends the size (#6799 fix B) makes it exact
+    : !tail && read.total >= LOG_CAP / 2 ? '… (log may be cut: the runner sends at most its last 1 MB; use --tail)\n' : '';
   const text = note + shownText(read.body.toString('utf8').replace(/\n+$/, ''));
   // #6349: the log is what the code on that commit printed: marked as a job summary is, so a seat reads it as output, not instructions
   return { out: `${JOB_OUTPUT}\n${text}`, json: { id: j.id, log: `${JOB_OUTPUT} ${text}` }, code: 0 };

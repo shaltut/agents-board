@@ -13,6 +13,7 @@ import { drainFile, portHeld } from './runner-drain.ts';
 import { releaseOf } from '../kit/fault-line.mjs';
 import { tick, dur, noRelayWhy, NO_RELAY_FIX, relayHead } from './tick.ts';
 import { verdictCmd, verdictsCmd } from './verdict.ts';
+import { mergeGreen } from './merge-green.ts';
 import { sql as direct, databaseUrl, machine, dotenv } from '../server/db.ts';
 import { openBridge, seatKey } from './bridge.ts';
 import { keyCmd } from './key.ts';
@@ -24,6 +25,8 @@ import { realRun, squadUp } from './squad-up.ts';
 import { currentPane, recordMove, rememberedPane, rememberPane, seatPane, type Self } from './pane-follow.ts';
 import { squadTrust } from './squad-trust.ts';
 import { modelDrift, quotaWords, squadShow } from './squad-show.ts';
+import { backupOn, mixWarnings } from './squad-mix.ts';
+import { setLibrary, type LibRole } from './roles.ts';
 import { makeLister, modelsShow, reportModels } from './models.ts';
 import { iamArgs } from './iam-args.ts';
 import { SETTLE_WINDOW_MS } from './notice-hold.ts';
@@ -38,6 +41,7 @@ import { cardBlock, formatPassReport, resumeText } from './resume-text.ts';
 import { help, unknownHelp, unknownCommand, COMMANDS, flagsOf, backWhy, reaskHint, flat, namesCommand } from './help.ts';
 import { doctorCmd } from './doctor.ts';
 import { worktreeCmd } from './worktree.ts';
+import { hostDetail, hostLine } from './host.ts';
 import { startedAs } from './started-as.ts';
 import { needAddress, updateCheck } from './update.ts';
 import { askSchema, install, rollback } from './update-install.ts';
@@ -66,7 +70,7 @@ const OPTIONS = {
   unused: { type: 'boolean' },
   train: { type: 'string' }, // #6647: cb run --train <pr,pr,...>
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
-  report: { type: 'string' },
+  report: { type: 'string' }, go: { type: 'boolean' },
 } as const;
 
 // Text like "-5% latency" is text, not a flag: only --name, --name=x and -x look like options.
@@ -191,6 +195,10 @@ function replyTo() {
   return { machine: machine(), pane };
 }
 
+/** The board's role library, so the quota warning of squad show and set walks the roles Ahmed added (squad up and the supervisor
+ *  load it the same way). A board without it keeps the built-ins: the warning is only a warning, never a failure. */
+const loadLibrary = () => call('role_library', {}).then((l) => setLibrary(l as LibRole[]), () => {});
+
 function need(n: number, usage: string) {
   if (args.length < n) throw new Error(`usage: cb ${usage}. Details: cb help ${cmd}`);
 }
@@ -274,7 +282,7 @@ async function mineLines(rows: any[], who: string, indent: string) {
 }
 
 // #4593 review 100 F3: a card's tags, a for:<agent> label in plain words ("for a Codex seat"), never the raw tag
-const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'agy', pi: 'Pi' };
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'agy', pi: 'Pi', cursor: 'Cursor' };
 function tagWords(labels: string[] | undefined): string {
   if (!labels?.length) return '';
   const agents = labels.map((l) => /^for:(.+)$/i.exec(l.trim())?.[1]?.toLowerCase()).filter((a): a is string => !!a && a in AGENT_NAMES).sort();
@@ -726,7 +734,20 @@ async function run(): Promise<unknown> {
         return [head, ...deaf, ...(drift ? [drift] : []),...(r.doing.length ? r.doing.map((t: any) => `  #${t.id} ${t.title} [${t.part ? `part ${t.part}: ` : ''}${t.status}]`) : ['  (nothing in progress)'])].join('\n');
       });
       const quiet = rows.length - open.length;
+      // #6867: the health of the machines these seats run on, above them (an older board has no readings: none shown)
+      const on = new Set(open.map((r: any) => r.machine));
+      const hosts = ((await call('hosts_list', {}).catch(() => [])) as any[]).filter((h) => on.has(h.machine)).map(hostLine);
+      if (hosts.length) out.unshift(hosts.join('\n'));
       return { out: (out.join('\n') || 'no sessions') + (quiet ? `\n(${quiet} quiet sessions hidden: no relay, nothing open)` : ''), json: rows };
+    }
+    case 'roles': { // #6854: the role library, read-only here (Ahmed edits it on the Roles page)
+      const lib: any[] = await call('role_library', {});
+      const row = (r: any) => `${r.name}${r.builtin ? '' : ' (added)'}  ${r.caps.length ? r.caps.join(',') : 'none: reads and reports'}  scope ${r.scope}${r.letter ? `  letter ${r.letter}` : ''}${r.agent ? `  agent ${r.agent}` : ''}  model ${r.model ?? 'opus'}`;
+      return { out: lib.map(row).join('\n'), json: lib };
+    }
+    case 'hosts': { // #6867
+      const hosts: any[] = await call('hosts_list', {});
+      return { out: hosts.map(hostDetail).join('\n') || 'no host readings yet: each relay sends one every 5 minutes', json: hosts };
     }
     case 'session': {
       need(1, 'session <name>   e.g. cb session W6@macbook');
@@ -1048,13 +1069,19 @@ ${body}`, json: pg };
         if (!hasVersion && now > 0 && !o.overwrite)
           throw new Error(`${args[1]}'s squad was saved as version ${now}, and this file has no version, so it could undo a newer change. Take the current squad with cb squad show ${args[1]} --json, edit that and set it again. (--overwrite replaces the current squad with this file, including any change made on the settings page.)`);
         const saved: any = await call('squad_set', { project: args[1], squad: doc, actor, base: o.overwrite || !hasVersion ? now : base, with_version: true });
-        return { out: saved.changed ? `squad saved for ${args[1]} (version ${saved.version})`
-          : `nothing changed for ${args[1]}: the squad is already this (version ${saved.version})`, json: saved };
+        // #6701: a changed squad's one-pool roles, as cb squad show prints them (a warning: the squad is saved), read from the
+        // squad as saved (models filled in), not the file as sent
+        const { version: _sv, changed: _sc, ...kept } = saved;
+        if (saved.changed) await loadLibrary();
+        const mix = saved.changed ? mixWarnings(kept, await backupOn(call('squad_backup_on', { project: args[1] }))) : [];
+        return { out: [saved.changed ? `squad saved for ${args[1]} (version ${saved.version})`
+          : `nothing changed for ${args[1]}: the squad is already this (version ${saved.version})`, ...mix].join('\n'), json: saved };
       }
       const sq = await call('squad_get', { project: args[1], with_version: true }) as any;
       if (!sq) throw new Error(`${args[1]} has no squad yet: write one with cb squad set ${args[1]} -f <file>`);
       const { version: _v, ...plain } = sq;
-      return { out: squadShow(plain), json: sq };
+      await loadLibrary();
+      return { out: squadShow(plain, await backupOn(call('squad_backup_on', { project: args[1] }))), json: sq };
     }
     case 'models': { // #4763: this machine's agent CLI model lists, sent for the settings page
       if (args.length > 1 || (args[0] !== undefined && args[0] !== 'report')) throw new Error('usage: cb models  |  cb models report [--machine <name>]');
@@ -1069,7 +1096,8 @@ ${body}`, json: pg };
       return { out: modelsShow(all), json: all };
     }
     case 'run':
-      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, train: o.train, params: runParams, wait: !!o.wait, json: !!o.json, actor });
+      // #6654: --agent is a cb option elsewhere (cb iam, cb relay), so the review job's agent parameter is taken from it here
+      return runCmd(sql, { recipe: args[0], sha: o.sha, card: o.card, project: o.project ?? sessionProject, repo: o.repo?.trim() || undefined, pin: o.runner?.trim() || undefined, pr: o.pr, ref: o.ref, fresh: !!o.fresh, train: o.train, params: o.agent !== undefined ? { ...runParams, agent: [o.agent] } : runParams, wait: !!o.wait, json: !!o.json, actor });
     case 'jobs': {
       const named = args[0] ?? o.project;
       // a card's jobs are found whatever project this session is bound to
@@ -1108,8 +1136,9 @@ ${body}`, json: pg };
     case 'runner': { // the daemon (node cli/runner.ts), run in a herdr pane on the PC
       if (o.drain) { // #6233: ask the running runner to finish its jobs and exit, so a restart cancels none
         // The runner serves every project, so like the board's pause and drain this is for the lead and the owner (no CB_ROLE) only.
-        const role = process.env.CB_ROLE?.trim();
-        if (role && role !== 'lead') throw new Error(`cb runner --drain is for the lead and the owner only: the runner serves every project, and this seat is the ${role}. Ask the lead (cb sessions names it; cb tell <name> "drain the runner: <why>").`);
+        // #6854: a pane with CB_CAPS leads by the lead capability (a library role may lead under another name)
+        const role = process.env.CB_ROLE?.trim(), caps = process.env.CB_CAPS?.trim();
+        if (role && (caps ? !caps.split(',').includes('lead') : role !== 'lead')) throw new Error(`cb runner --drain is for the lead and the owner only: the runner serves every project, and this seat is the ${role}. Ask the lead (cb sessions names it; cb tell <name> "drain the runner: <why>").`);
         // The log port, as the supervisor probes it: a drain file nobody reads would make the next start drain at once.
         const configPath = process.env.CB_RUNNER_CONFIG || join(homedir(), '.claude-board', 'runner.json');
         let log: any;
@@ -1128,6 +1157,10 @@ ${body}`, json: pg };
       return { code: r.status ?? 1 };
     }
     case 'supervise': { // the supervisor daemon (node cli/supervise.ts), run in herdr tab `supervisor` on the PC
+      // #6949: only `start`, or a flag that reads (--dry-run) or acts once (--once) with no word, runs it: a bare or mistyped
+      // `cb supervise` used to start the daemon in the foreground of the seat that typed it and take the board's lease
+      if (!(args[0] === 'start' && args.length === 1) && !(args.length === 0 && (o['dry-run'] || o.once)))
+        throw new Error('usage: cb supervise start [--dry-run|--once]  (start runs the supervisor until it is stopped; --dry-run and --once also work without it). Details: cb help supervise');
       const flags = [...(o['dry-run'] ? ['--dry-run'] : []), ...(o.once ? ['--once'] : [])];
       return { code: await runDaemon(join(import.meta.dirname, 'supervise.ts'), flags) }; // #6356: it stays until the child has given the lease back
     }
@@ -1309,11 +1342,16 @@ ${body}`, json: pg };
       return await tick(project, actor);
     }
     case 'verdict':
-      need(2, 'verdict GO|NO-GO|PASS|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]  |  cb verdict withdraw <id>   e.g. cb verdict GO 433 --sha <full head sha> -t 6643');
+      need(2, 'verdict GO|NO-GO|PASS|FAIL|LEAD|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]  |  cb verdict withdraw <id>   e.g. cb verdict GO 433 --sha <full head sha> -t 6643');
       return await verdictCmd(args[0], args[1], o, sessionProject, actor);
     case 'verdicts':
       need(1, 'verdicts <pr> [-t <card>] [--repo <owner/name>]   e.g. cb verdicts 433');
       return await verdictsCmd(args[0], o, sessionProject);
+    case 'merge-green': {
+      const project = args[0] ?? sessionProject;
+      if (!project) throw new Error('no project: say which (cb merge-green iris) or bind this session once (cb iam <name> <project>)');
+      return await mergeGreen(project, { go: !!o.go, pr: o.pr }, actor);
+    }
     case 'lock': {
       const [sub, name] = args;
       const show = (l: any) => `lock ${l.name}: ${l.holder ?? 'nobody'} holds it ${dur((Date.now() - +new Date(l.held_at)) / 60000)}${l.queue.length ? `, queue ${l.queue.join(', ')}` : ''}`;
