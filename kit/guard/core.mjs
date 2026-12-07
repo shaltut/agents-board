@@ -6466,12 +6466,13 @@ const EVALS = /^(?:eval|iex|invoke-expression)$/i;
 const ARG_CODE_SHELLS = new Set([...SHELL_PLAIN, 'pwsh', 'powershell', 'eval', 'iex', 'invoke-expression']);
 const ARG_VALUE = /\$\{?(?:\d|[@*]|args\b)/i;
 const ARG_CODE = 'a shell argument supplies executable code: use a fixed script and pass the arguments to it as data';
-function positionalCode(text) {
+function positionalCode(text, script = false) {
   if (!ARG_VALUE.test(text) || !HAS_C_FLAG.test(text)) return null;
   const command = stripMessages(text);
   if (!ARG_VALUE.test(command)) return null;
   // An imported function or generated source carries its own code inside a data word.
   if (/\bBASH_FUNC_[^\s=]+%%=/.test(command) || [...command.matchAll(SEGMENT)].some(([seg]) => sourcesInput(seg))) return ARG_CODE;
+  if (!script && !STAND_IN.test(command) && !/\bfunction\b/i.test(command)) return null;
   // WORD splits unquoted braces. Keep a braced positional in the same word as its dollar.
   const view = command.replace(/\$\{(\d+|[@*]|args)\}/gi, '$$$1');
   return scanCommands(view, ARG_CODE_SHELLS, (w, i) => {
@@ -7741,8 +7742,6 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (seatVars) return seatVars;
   const rgConfig = ripgrepConfigSet(String(command ?? '')); // #6956
   if (rgConfig) return rgConfig;
-  const argCode = positionalCode(String(command ?? ''));
-  if (argCode) return argCode;
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
     let bytes = 0;
@@ -7761,7 +7760,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
         const inner = innerCommands(stripMessages(r));
         if (inner.length > MAX_SPLIT_STRINGS) return `running ${p.slice(0, 120)}: ${TOO_MANY_STRINGS}`;
         for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
-          const why = positionalCode(t) ?? judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps);
+          const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps) ?? positionalCode(t, true);
           if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
         }
       }
@@ -7773,6 +7772,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       for (const t of named) pending.push(...calledIn(t, cwd, vps));
     }
   }
+  const argCode = positionalCode(String(command ?? ''));
+  if (argCode) return argCode;
   const secret = secretRead(String(command ?? ''), shell);
   if (secret) return secret;
   const above = rawAndJoined((c) => aboveRead(c, cwd, shell))(String(command ?? '')); // #5012
