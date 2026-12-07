@@ -3379,7 +3379,9 @@ function gitCallWrites(w, atCommand, runsEnv) {
 // assignment ($x = ...) is not a command word.
 const LAUNCHERS = new Set(['sudo', 'doas', 'env', 'command', 'builtin', 'exec', 'nohup', 'nice', 'timeout', 'gtimeout', 'time', 'stdbuf',
   'ionice', 'taskset', 'chrt', 'watch', 'parallel', 'strace', 'ltrace', 'xargs', 'npx', 'pnpx', 'bunx', 'pnpm', 'npm', 'yarn', 'bun', 'ssh', 'eval', 'coproc',
-  'chronic', 'unbuffer', 'flock', 'setsid', 'script', 'runas', 'start', 'start-process', 'find', 'fd', 'busybox', 'wsl', 'winpty']);
+  'chronic', 'unbuffer', 'flock', 'setsid', 'script', 'runas', 'start', 'start-process', 'find', 'fd', 'busybox', 'wsl', 'winpty',
+  // #6640
+  'caffeinate', 'firejail', 'rlwrap', 'torsocks', 'unshare', 'chroot', 'nsenter', 'valgrind', 'proxychains', 'proxychains4']);
 const PS_ASSIGN = /^\$[\w:.{}]+(?:[+\-*/]?=.*)?$/;
 // Every git command name, read or write (PR 77 round 3: a list of only the writing ones missed merge-file, stage and a
 // read's --output). A shell-filled word, in ANY position, whose next word that is not an option is one of these, or is
@@ -4309,6 +4311,21 @@ function freshLaunch(name, a, hosts, role, vars) {
 }
 // a short option that takes a value may close a run of flags that take none (-vs 9, -0n 1, -vS 'cmd')
 const TIMEOUT_OPT_ARG = /^(?:-[fpv]*[sk]|--signal|--kill-after)$/;
+// #6640: launchers that run the command after their options. arg: an option whose value is the next word; flag: one that takes
+// none (a cluster of them too). Any other option may take a value, so the word after it is also read as the command (fail
+// closed). pos: the launcher's own arguments before the command (chroot's new root)
+const WRAP_SPECS = new Map([
+  ['caffeinate', { arg: /^-[dimsu]*[wt]$/, flag: /^-[dimsu]+$/, pos: 0 }],
+  ['firejail', { arg: /^$/, flag: /^--[\w-]+$/, pos: 0 }],
+  ['rlwrap', { arg: /^-[a-zA-Z]*[bCDefgHlOpPqsStwz]$|^--(?:break-chars|command-name|history-no-dupes|extra-char-after-completion|file|forget-matching|histsize|history-filename|logfile|multi-line-ext|prompt-colou?r|pre-given|quote-characters|set-term-name|substitute-prompt|wait-before-prompt|filter)$/, flag: /^-[acimnNrRvAIoUWX]+$|^--(?:always-readline|ansi-colou?r-aware|case-insensitive|complete-filenames|no-children|no-warnings|one-shot|polling|remember|renice|multi-line|version|help)$/, pos: 0 }],
+  ['torsocks', { arg: /^-[a-zA-Z]*[upaP]$|^--(?:user|pass|address|port)$/, flag: /^-[idq6]+$|^--(?:shell|isolate|debug|quiet|version|help)$/, pos: 0 }],
+  ['unshare', { arg: /^-[a-zA-Z]*[SGRw]$|^--(?:setuid|setgid|root|wd|propagation|map-user|map-group|map-users|map-groups|load-interp)$/, flag: /^-[mupnicCUfrTlc]+$|^--(?:mount|uts|ipc|net|pid|user|cgroup|time|fork|map-root-user|map-current-user|map-auto|mount-proc|kill-child|keep-caps)$/, pos: 0 }],
+  ['chroot', { arg: /^--(?:userspec|groups)$/, flag: /^--skip-chdir$/, pos: 1 }],
+  ['nsenter', { arg: /^-[a-zA-Z]*[tSG]$|^--(?:target|setuid|setgid|user-parent)$/, flag: /^-[mutinpCUTFaZ]+$|^--(?:mount|uts|ipc|net|pid|user|cgroup|time|all|preserve-credentials|no-fork|follow-context|root|wd)$/, pos: 0 }],
+  ['valgrind', { arg: /^$/, flag: /^-[qvd]+$|^--[\w-]+$/, pos: 0 }],
+  ['proxychains', { arg: /^-[a-zA-Z]*f$/, flag: /^-q$/, pos: 0 }],
+  ['proxychains4', { arg: /^-[a-zA-Z]*f$/, flag: /^-q$/, pos: 0 }],
+]);
 // for xargs alone: elsewhere the second letter can be the first one's value (stdbuf -oL)
 const XARGS_OPT_ARG = /^-[0oprtx]*[adEIJLnPs]$/;
 // #5131: env takes each long option by any prefix that is not another option's: --c, --ch ... --chdir; --s ... --split-string;
@@ -4869,6 +4886,33 @@ function freshEnvOne(command, hosts, role, deployHost, depth, flat, walked) {
         continue;
       }
       if (name === 'timeout') { while (w[i + 1]?.startsWith('-')) { if (TIMEOUT_OPT_ARG.test(u[++i])) i++; } i++; continue; }
+      const spec = WRAP_SPECS.get(name);
+      if (spec) {
+        // #6640: its options (a value after the ones that take one), then its own arguments (chroot's root), then the command
+        let pos = spec.pos, unsure = 0;
+        while (i + 1 < w.length && !ends(i + 1) && !/^[(){}`]$/.test(w[i + 1])) {
+          const o = u[i + 1];
+          if (o.length > 1 && o.startsWith('-')) {
+            i++;
+            if (o === '--') continue;
+            if (spec.arg.test(o)) { i++; continue; }
+            if (o.includes('=') || spec.flag.test(o)) continue;
+            // an option the guard does not know may take the next word as its value: that word is read as the command too
+            const next = u[i + 1];
+            if (next === undefined || next.startsWith('-') || ends(i + 1)) continue;
+            if (++unsure > 4) return FRESH_ENV('more unknown options of a launcher than the guard reads');
+            let stop = i + 1;
+            while (stop < w.length && !ends(stop) && !/^[(){}`]$/.test(w[stop])) stop++;
+            const why = follow(w.slice(i + 1, stop).join(' '));
+            if (why) return why;
+            i++;
+            continue;
+          }
+          if (pos > 0) { pos--; i++; continue; }
+          break;
+        }
+        continue;
+      }
       const why = freshLaunch(name, u.slice(i + 1, i + 41), hosts, role, vars);
       if (why) return FRESH_ENV(why);
       if (name === 'find') finds = true;
