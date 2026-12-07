@@ -37,9 +37,22 @@ test('#6938 (PR 545 review): the group is read after what the scan skips, and in
   assert.deepEqual(open, [], 'these are allowed');
 });
 
+// PR 545 review round 2 (R2): a # after a blank inside ${ } is no comment, and << inside (( )) is a shift, no here-document
+test('#6938 (PR 545 review 2): # inside ${ } and << inside (( )) do not hide the group after them', () => {
+  const open: string[] = [];
+  for (const role of ['builder', 'reviewer']) for (const shell of SHELLS) for (const x of RUNS) {
+    const g = `"$(echo "it's"; ${x})"`;
+    for (const c of [`echo "\${x:- # }" ${g}`, `echo \${x:- # } ${g}`, `echo "\${x/ #/y}" ${g}`, `E=2; echo $(( 1 << "E" ))\necho ${g}\nE`, `x=$(( 1 << "E" ))\necho ${g}\nE`,
+      `E=2; echo $(( 1 << 'E' ))\necho ${g}\nE`, `echo $(( 1 << "E" ))\necho ${g}\nE`, `(( x = 1 << "E" ))\necho ${g}\nE`, `echo a ${g} # it's "x"`]) {
+      if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 100)}`);
+    }
+  }
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
 test('#6938: quotes with an apostrophe in "$( )" that run nothing stay allowed', () => {
   const ok = [`echo "$(echo "it's"; echo hi)"`, `echo "$(echo "a'b")"`, `cb log 1 "it's $(date)"`, `echo "$(echo 'x'; echo "y")"`, `cb log 1 "$(cat <<'EOF'\nit's done\nEOF\n)"`, `echo "$(echo "it's")" "$(echo "x")"`,
-    `echo "\${ echo "it's"; echo hi; }"`];
+    `echo "\${ echo "it's"; echo hi; }"`, `echo "\${x:- # }"`, `echo a # it's "x"`, `cat <<'E'\nit's "x"\nE`, `cb log 1 "$(cat <<'EOF'\nit's done, mentions gh pr merge 5\nEOF\n)"`];
   const shut: string[] = [];
   for (const role of ROLES) for (const shell of SHELLS) for (const c of ok) if (!ask(c, role, shell).allow) shut.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 90)}: ${ask(c, role, shell).reason?.slice(0, 60)}`);
   assert.deepEqual(shut, [], 'these are refused');

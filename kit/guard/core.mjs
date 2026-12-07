@@ -8793,9 +8793,12 @@ function funsubRead(text) {
   const stack = []; // 'q' double quote, 'f' ${ cmd; } group, 'g' a brace, 'p' a parenthesis or $( )
   const inQ = []; // by stack index: is the quote context there a double quote (a brace group keeps its parent's: ${x:-$( )} inside "...")
   const marks = []; // by stack index: where a group opened inside double quotes starts, and the quotes seen before it
-  let docs = []; // here-documents whose bodies start at the next line end
+  const odd = []; // by stack index: a ${ } or an arithmetic (( )), where # and << are no comment or here-document (R2, PR 545)
+  let docs = [], oddN = 0; // here-documents whose bodies start at the next line end; how many open groups are odd
   const open = (kind, i, len) => {
     const here = stack.length ? inQ[stack.length - 1] : false;
+    odd[stack.length] = (kind === 'g' && len === 2) || (kind === 'p' && ((len === 2 && text[i + 2] === '(') || (len === 1 && (text[i + 1] === '(' || (text[i - 1] === '(' && odd[stack.length - 1])))));
+    if (odd[stack.length]) oddN++;
     marks[stack.length] = here && kind !== 'g' ? { at: i, dq, sq } : null;
     inQ[stack.length] = kind === 'q' || (kind === 'g' && here);
     stack.push(kind);
@@ -8803,6 +8806,7 @@ function funsubRead(text) {
   };
   const close = (i, last, ins) => {
     const mark = marks[stack.length - 1], kind = stack.pop();
+    if (odd[stack.length]) oddN--;
     if (ins !== null) edits.push({ at: i, del: 1, ins });
     if (mark && kind !== 'g' && dq > mark.dq && sq > mark.sq) { edits.push({ at: mark.at, del: 0, ins: '"' }); edits.push({ at: last, del: 0, ins: '"' }); }
   };
@@ -8834,10 +8838,11 @@ function funsubRead(text) {
       i = j;
     } else if (top !== 'q' && c === '#' && (i === 0 || (' \t\n;&|('.includes(text[i - 1]) && esc !== i - 1))) {
       const nl = text.indexOf('\n', i);
-      if (nl < 0) break;
+      if (nl < 0 || oddN) { lost = true; at = i; break; } // no line end, or inside ${ } or (( )): not read as a comment, so the rest is read quote-free
       i = nl - 1;
     } else if (top !== 'q' && c === '<' && text[i + 1] === '<') {
       if (text[i + 2] === '<') { i += 2; continue; }
+      if (oddN) { lost = true; at = i; break; }
       FUNSUB_HEREDOC.lastIndex = i;
       const h = FUNSUB_HEREDOC.exec(text);
       if (h) { docs.push({ tabs: h[1] === '-', word: h[3] ?? h[4], quoted: Boolean(h[2]) || text[i + 2 + (h[1] ? 1 : 0)] === '\\' }); i = FUNSUB_HEREDOC.lastIndex - 1; } else i++;
