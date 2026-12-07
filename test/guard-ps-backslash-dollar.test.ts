@@ -23,6 +23,7 @@ test('#6961: where the line is PowerShell, a backslash before $( in a double-quo
     if (r.allow) open.push(`${c} -> allowed`);
   }
   assert.deepEqual(open, []);
+  assert.equal(ask(`cb tell X "a ${B}$(gh pr merge 5) b"`).allow, false, 'an unspecified shell may be PowerShell');
 });
 
 test('#6961: bash still reads \\$( as text, and plain PowerShell messages stay allowed', () => {
