@@ -153,6 +153,7 @@ test('a card walks every stage', async () => {
   assert.equal((await sql`select status from cb.questions where id = ${qs[0].id}`)[0].status, 'delivered');
   const pg = (await sql`select cb.page_get(${id}::text) as r`)[0].r;
   assert.deepEqual([pg.approved_by, pg.approved_at != null], ['O1@mac', true]);
+  assert.deepEqual([pg.approval.by, Number(pg.approval.q)], ['ahmed', Number(qs[0].id)]); // #6858: who approved, in which Q
   await claim(sql, id, 'B1@mac');
   await assert.rejects(() => pass(sql, id, 'B1@mac'), /--pr/);
   assert.equal((await pass(sql, id, 'B1@mac', 'built', { pr: 'https://x/pull/1' }))[0].r, 'review');

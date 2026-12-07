@@ -89,7 +89,7 @@ export function runOpencodeShim(raw, env = process.env) {
     // #5012: OpenCode's grep reads the files under its path (the cwd without one); read, glob and list name one or show names
     const searched = p.name === 'grep' ? core.editPathForms(String((isObject(p.args) && p.args.path) || '.'), cwd, FS) : undefined;
     // psTool (#6375): only OpenCode's tool named powershell is PowerShell itself
-    const v = core.evaluate({ tool: p.tool, command, shell: dialect, psTool: dialect === 'powershell', role: role || null, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths: forms, cwd, searched,
+    const v = core.evaluate({ tool: p.tool, command, shell: dialect, psTool: dialect === 'powershell', role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', agent, paths: forms, cwd, searched,
       readScript: readerFor(cwd), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';

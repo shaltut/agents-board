@@ -4,7 +4,7 @@ import { useQuestions, usePipeline, type ListTask } from '@/lib/api'
 import { ago } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { CardMenu } from './CardMenu'
-import { ActorChip, EpicChip, GoalChip, PriorityPicker, ProjectChip, StageChip, TagChip, TaskId, TypeChip, WaitsOn } from './Chips'
+import { ActorChip, EpicChip, GoalChip, ParentChip, PriorityPicker, ProjectChip, StageChip, SubtasksChip, TagChip, TaskId, TypeChip, WaitsOn } from './Chips'
 
 type Props = { t: ListTask; showProject?: boolean; dragging?: boolean; overlay?: boolean } & React.HTMLAttributes<HTMLDivElement>
 
@@ -35,10 +35,12 @@ export const TaskCard = forwardRef<HTMLDivElement, Props>(function TaskCard({ t,
       </div>
       <p className={cn('mt-1 text-sm leading-snug font-medium text-pretty', t.status === 'done' && 'text-muted-foreground')}>{t.title}</p>
       {/* A bug's marker sits by the priority, where the eye scans; other types are a quiet word ahead of the tags. */}
-      {(t.labels.length > 0 || t.epic_id != null || t.goal_id != null || (t.type && t.type !== 'task' && t.type !== 'bug')) && (
+      {(t.labels.length > 0 || t.epic_id != null || t.goal_id != null || t.parent_id != null || !!t.kids_total || (t.type && t.type !== 'task' && t.type !== 'bug')) && (
         <div className="mt-2 flex flex-wrap items-center gap-1">
           {t.goal_id != null && <GoalChip id={t.goal_id} className="mr-1" />}
           {t.epic_id != null && <EpicChip id={t.epic_id} className="mr-1" />}
+          {t.parent_id != null && <ParentChip id={t.parent_id} className="mr-1" />}
+          <SubtasksChip finished={t.kids_finished ?? 0} total={t.kids_total ?? 0} className="mr-1" />
           {t.type !== 'bug' && <TypeChip type={t.type} className="mx-0 mr-1 px-0" />}
           {t.labels.map((g) => <TagChip key={g} tag={g} />)}
         </div>
