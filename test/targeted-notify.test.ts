@@ -152,6 +152,7 @@ test('live relay skips other-project notices and never drops any notice meant fo
 
   await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'alpha')`;
   await sql`select cb.iam(${M}, 'p-other', 'W2@testbox', 'beta')`;
+  await sql`select cb.iam(${M}, 'p-alpha2', 'W3@testbox', 'alpha')`; // a same-project sender: the tell fence (#6178) refuses beta's W2
   const inbox = fakeInbox(sock, 'tok');
   await inbox.ready;
 
@@ -182,8 +183,8 @@ test('live relay skips other-project notices and never drops any notice meant fo
     assert.equal(await lastSeen(), seenBeforeBeta, 'alpha relay woke for beta-only writes');
 
     // 2. Same-project message (alpha) -> MUST deliver promptly
-    await sql`select cb.tell('W1@testbox', 'alpha direct ping?', 'W2@testbox')`;
-    // Note: cb.tell resolves W1@testbox's bound project ('alpha')
+    await sql`select cb.tell('W1@testbox', 'alpha direct ping?', 'W3@testbox')`;
+    // Note: cb.tell resolves W1@testbox's bound project ('alpha'); the sender W3 is in alpha too
     assert.ok(await until(() => text().includes('alpha direct ping?'), 4000), `missed same-project tell: ${text()}`);
 
     // 3. Global broadcast (project NULL) -> MUST deliver promptly
@@ -258,6 +259,7 @@ test('worker API mode: relay skips other-project SSE notices (0 inbox_ping calls
 
   await sql`select cb.iam(${M}, ${pane}, 'W1@testbox', 'alpha')`;
   await sql`select cb.iam(${M}, 'p-other', 'W2@testbox', 'beta')`;
+  await sql`select cb.iam(${M}, 'p-alpha2', 'W3@testbox', 'alpha')`; // a same-project sender: the tell fence (#6178) refuses beta's W2
   const issued = (await sql`select cb.key_issue(${M}, 'machine') as key`)[0]!.key as string;
   const apiEnv = worker.env(issued, keysDir, 'machine');
   const inbox = fakeInbox(sock, 'tok');
@@ -288,7 +290,7 @@ test('worker API mode: relay skips other-project SSE notices (0 inbox_ping calls
     assert.equal(pings(), beforeBeta, `API relay called inbox_ping on beta-only writes (${pings() - beforeBeta} extra calls)`);
 
     // Same-project tell + global broadcast + cross-project answer: all deliver promptly
-    await sql`select cb.tell('W1@testbox', 'api alpha ping?', 'W2@testbox')`;
+    await sql`select cb.tell('W1@testbox', 'api alpha ping?', 'W3@testbox')`;
     assert.ok(await until(() => text().includes('api alpha ping?'), 5000), `missed API alpha tell: ${text()}`);
 
     await web`select cb.broadcast('api global notice', null, 'ahmed', true)`;

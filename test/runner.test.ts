@@ -96,6 +96,12 @@ const recipes = {
   // through an intermediary that is not libuv (as the pnpm shim, git.exe, docker.exe are): its child outlives it
   wrapped: { steps: [WIN ? ['cmd.exe', '/c', 'node', 'slow.mjs'] : ['sh', '-c', 'node slow.mjs']], timeout: 60 },
   zero: { steps: [node('-e', "console.log('ℹ pass 0'); console.log('ℹ fail 0')")], timeout: 60 },
+  // #6697: vitest that skipped every test (no DATABASE_URL), vitest with passWithNoTests that found no file, and a recipe that may
+  allskip: { steps: [node('-e', "console.log(' Test Files  1 skipped (1)'); console.log('      Tests  3 skipped (3)')")], timeout: 60 },
+  nofile: { steps: [node('-e', "console.log('No test files found, exiting with code 0')")], timeout: 60 },
+  nofile1: { steps: [node('-e', "console.log('No test files found, exiting with code 1'); process.exit(1)")], timeout: 60 },
+  mayskip: { steps: [node('-e', "console.log('      Tests  3 skipped (3)')")], timeout: 60, passIfNothingRan: true },
+  mixed: { steps: [node('-e', "console.log('      Tests  5 passed (5)'); console.log('No test files found, exiting with code 0')")], timeout: 60 },
   // #4922: the teardown says the test database was lost; printing it is all a recipe has to do
   lost: { steps: [node('fail.mjs')], timeout: 60, finally: [node('-e', "console.log('database lost: the test Postgres crashed (made up)')")] },
   // #4417: counts with nothing failing, then a non-zero exit (lefthook's program-script-tests: 542 passed, 0 failed, exit 1)
@@ -107,6 +113,8 @@ const recipes = {
   junkref: { steps: [node('junk.mjs')], timeout: 60 },
   leavepg: { steps: [node('leavepg.mjs')], timeout: 180 },
   headless: { steps: [node('-e', "require('fs').writeFileSync('.git/HEAD', '')")], timeout: 60 },
+  // #6652: which PR, main-move and GitHub-merge-ref files the tree a PR job ran on holds
+  tree: { steps: [node('-e', "console.log('tree=' + require('fs').readdirSync('.').filter((f) => /^(pr|mainmove|ghmerge)\\d/.test(f)).sort().join(','))")], timeout: 60 },
 };
 const project = (gitUrl: string, rs: object) => ({ git: gitUrl, base: join(TMP, 'r'), lockfile: 'lock.txt', install: node('-e', "console.log('installed')"), installTimeout: 60, recipes: rs });
 const CFG = join(TMP, 'runner.json');
@@ -162,7 +170,8 @@ let runner = startRunner();
 await up(runner);
 
 const add = async (recipe: string, sha = MAIN, params: object = {}) =>
-  Number((await session`select cb.job_add('demo', ${recipe}, ${sha}, ${session.json(params as any)}, null, 'B1@mac') as r`)[0]!.r.id);
+  // #6802: fresh, so each add is a run of its own (the board would return a pass at the same sha from an earlier test)
+  Number((await session`select cb.job_add('demo', ${recipe}, ${sha}, ${session.json(params as any)}, null, 'B1@mac', fresh => true) as r`)[0]!.r.id);
 const get = async (id: number) => (await sql`select cb.job_get(${id}) as j`)[0]!.j;
 const ended = (id: number, ms = 60_000) => until(`job #${id} to end`, async () => {
   const j = await get(id);
@@ -231,53 +240,97 @@ test('a sha nobody pushed, or only on a pull-request ref, is refused', async () 
   assert.equal(j.summary, 'error: not on a branch of origin');
 });
 
-// #6388 part 2: cb run --pr <N> runs GitHub's merge ref of a pull request; both parents must be on branches of origin
-const addPr = async (pr: number, sha: string | null = null) =>
-  Number((await session`select cb.job_add('demo', 'ok', ${sha}, '{}'::jsonb, null, 'B1@mac', null, null, ${pr}::int) as r`)[0]!.r.id);
-// a pull request as GitHub keeps it: a merge commit of the base tip and the head at refs/pull/<n>/merge
-const mergeRef = (pr: number, headBranch: string | null) => {
-  const base = git('rev-parse', 'main');
-  git('checkout', '-q', '-b', `pr${pr}-head`, 'main');
-  const head = commit(`pr ${pr} head`, { [`pr${pr}.txt`]: 'x\n' });
-  if (headBranch) git('push', '-q', 'origin', `HEAD:refs/heads/${headBranch}`); // a PR of this repo; a fork's head is on no branch here
-  git('push', '-q', 'origin', `HEAD:refs/pull/${pr}/head`);
-  git('checkout', '-q', '-b', `pr${pr}-merge`, 'main');
+// #6388 part 2, #6652: cb run --pr <N> runs the PR head merged on the current origin main, built by the runner (GitHub's
+// refs/pull/<n>/merge is never read: it may sit on a main long gone). The head must be on a branch of origin
+const addPr = async (pr: number, sha: string | null = null, recipe = 'ok') =>
+  Number((await session`select cb.job_add('demo', ${recipe}, ${sha}, '{}'::jsonb, null, 'B1@mac', null, null, ${pr}::int) as r`)[0]!.r.id);
+const originMain = () => { git('fetch', '-q', 'origin'); return git('rev-parse', 'origin/main'); };
+// a pull request as GitHub keeps it: the head at refs/pull/<n>/head (and on a branch of this repo unless it is a fork's), grown from
+// origin main; and a merge ref GitHub made of it then, which holds a file of its own so a run on it shows
+const prHead = (pr: number, headBranch: string | null, files: Record<string, string> = { [`pr${pr}.txt`]: 'x\n' }) => {
+  originMain();
+  git('checkout', '-q', '-B', `pr${pr}-head`, 'origin/main');
+  const head = commit(`pr ${pr} head`, files);
+  if (headBranch) git('push', '-q', '-f', 'origin', `HEAD:refs/heads/${headBranch}`); // a PR of this repo; a fork's head is on no branch here
+  git('push', '-q', '-f', 'origin', `HEAD:refs/pull/${pr}/head`);
+  git('checkout', '-q', '-B', `pr${pr}-merge`, 'origin/main');
   git('merge', '-q', '--no-ff', '-m', `merge ${pr}`, `pr${pr}-head`);
-  const merge = git('rev-parse', 'HEAD');
+  commit(`github's merge ${pr}`, { [`ghmerge${pr}.txt`]: 'x\n' });
   git('push', '-q', '-f', 'origin', `HEAD:refs/pull/${pr}/merge`);
   git('checkout', '-q', 'main');
-  return { base, head, merge };
+  return head;
 };
-test('a PR job runs the merge ref and its result names the merge, the base and the head (#6388)', async () => {
-  const m = mergeRef(7, 'pr7');
-  const j = await ended(await addPr(7));
+// origin main moves on (from a side branch: local main is left as it is)
+const advanceMain = (files: Record<string, string>) => {
+  originMain();
+  git('checkout', '-q', '-B', 'main-mover', 'origin/main');
+  const tip = commit('main moves', files);
+  git('push', '-q', 'origin', 'HEAD:refs/heads/main');
+  git('checkout', '-q', 'main');
+  return tip;
+};
+// the merge's parents, read in a slot clone that holds it
+const parentsOf = (sha: string) => {
+  for (const s of [1, 2, 3]) {
+    try { return execFileSync('git', ['-C', join(TMP, 'r', `demo-${s}`), 'rev-list', '--parents', '-n', '1', sha], { env: gitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim().split(' ').slice(1); } catch {}
+  }
+  return null;
+};
+const PR_LINE = /^PR #(\d+) merge ([0-9a-f]{40}) = base ([0-9a-f]{40}) \+ head ([0-9a-f]{40}) \(the head merged on origin\/main by the runner\)\. /;
+
+test('a PR job runs its head merged on the current origin main, never GitHub\'s merge ref; result, log and row name base, head and merge (#6652)', async () => {
+  const head = prHead(7, 'pr7');
+  const tip = advanceMain({ 'mainmove7.txt': 'x\n' }); // GitHub's merge ref is now on an old main
+  const id = await addPr(7, null, 'tree');
+  const j = await ended(id);
   assert.equal(j.state, 'passed', j.summary);
-  assert.ok(j.summary.startsWith(`PR #7 merge ${m.merge} = base ${m.base} + head ${m.head}. `), j.summary);
-  // a moved PR (its merge ref changed since): the next job records the merge it ran, not the old one
-  git('checkout', '-q', '-b', 'pr7-head2', 'pr7-head');
+  const m = PR_LINE.exec(j.summary);
+  assert.ok(m, j.summary);
+  assert.deepEqual([m[1], m[3], m[4]], ['7', tip, head]);
+  const merge = m[2]!;
+  assert.deepEqual(parentsOf(merge), [tip, head], 'the merge is of the current main and the head');
+  const tree = /^tree=(.*)$/m.exec(logOf(id))?.[1] ?? '';
+  assert.match(tree, /\bmainmove7\.txt\b/, 'main\'s newest commit is in the tree');
+  assert.match(tree, /\bpr7\.txt\b/, 'the head is in the tree');
+  assert.doesNotMatch(tree, /ghmerge7/, 'GitHub\'s merge ref is not what ran');
+  assert.match(logOf(id), new RegExp(`^runner: PR #7: head ${head}, origin/main ${tip}, merge ${merge}$`, 'm'));
+  const row = (await sql`select merge_base, merge_head from cb.jobs where id = ${id}`)[0]!;
+  assert.deepEqual({ ...row }, { merge_base: tip, merge_head: head });
+  // a moved PR: the next job merges the new head
+  git('checkout', '-q', `pr7-head`);
   const head2 = commit('pr 7 moved', { 'pr7b.txt': 'y\n' });
-  git('push', '-q', 'origin', 'HEAD:refs/heads/pr7');
-  git('checkout', '-q', '-B', 'pr7-merge2', 'main');
-  git('merge', '-q', '--no-ff', '-m', 'merge 7 again', 'pr7-head2');
-  const merge2 = git('rev-parse', 'HEAD');
-  git('push', '-q', '-f', 'origin', 'HEAD:refs/pull/7/merge');
+  git('push', '-q', 'origin', 'HEAD:refs/heads/pr7', `HEAD:refs/pull/7/head`);
   git('checkout', '-q', 'main');
   const k = await ended(await addPr(7));
   assert.equal(k.state, 'passed', k.summary);
-  assert.ok(k.summary.startsWith(`PR #7 merge ${merge2} = base ${m.base} + head ${head2}. `), k.summary);
-  assert.notEqual(merge2, m.merge);
+  const n = PR_LINE.exec(k.summary);
+  assert.deepEqual([n?.[3], n?.[4]], [tip, head2], k.summary);
 });
 
-test('a PR whose head is on no branch of origin (a fork) is refused, and one with no merge ref says so (#6388)', async () => {
-  mergeRef(8, null);
+test('a PR that conflicts with the current origin main ends in words naming the PR and the files, runs nothing, and the slot runs on (#6652)', async () => {
+  prHead(11, 'pr11', { 'clash11.txt': 'from the pr\n', 'pr11.txt': 'x\n' });
+  const tip = advanceMain({ 'clash11.txt': 'from main\n' });
+  const id = await addPr(11, null, 'tree');
+  const j = await ended(id);
+  assert.equal(j.state, 'error', j.summary);
+  assert.equal(j.exit_code, null);
+  assert.equal(j.summary, `error: merge conflict: PR #11 does not merge onto main ${tip.slice(0, 12)} (clash11.txt): rebase it on main`);
+  assert.doesNotMatch(logOf(id), /^tree=/m, 'the recipe did not run');
+  const row = (await sql`select merge_base, merge_head from cb.jobs where id = ${id}`)[0]!;
+  assert.equal(row.merge_base, null, 'no merge was built, so none is recorded');
+  // both slots still take jobs (a conflicted merge left behind would fail the next checkout)
+  for (let i = 0; i < 3; i++) assert.equal((await ended(await add('ok'))).state, 'passed');
+});
+
+test('a PR whose head is on no branch of origin (a fork) is refused, and one with no head on origin says so (#6388)', async () => {
+  prHead(8, null);
   const f = await ended(await addPr(8));
   assert.equal(f.state, 'error');
   assert.match(f.summary, /^error: PR #8 is not from a branch of this repo/);
   const n = await ended(await addPr(9));
   assert.equal(n.state, 'error');
-  assert.match(n.summary, /^error: PR #9 has no merge ref on origin/);
+  assert.match(n.summary, /^error: PR #9 has no head on origin/);
 });
-
 // round 2 (PR 428 review): "on a branch of origin" is refs/remotes/origin/ alone; a ref an earlier job's code planted under another
 // remote's name in the slot clone (git fetch --prune cleans origin only) must not count, on the sha path or the PR path
 const plant = (sha: string) => {
@@ -304,9 +357,9 @@ test('a ref planted under another remote name does not put a commit on a branch 
 });
 
 test('a ref planted under another remote name does not make a PR head one of this repo (#6388)', async () => {
-  const m = mergeRef(10, null);
+  const head = prHead(10, null);
   assert.match((await ended(await addPr(10))).summary, /^error: PR #10 is not from a branch of this repo/);
-  assert.ok(plant(m.head) > 0, 'the PR head is in a slot clone to plant a ref at');
+  assert.ok(plant(head) > 0, 'the PR head is in a slot clone to plant a ref at');
   const j = await ended(await addPr(10));
   assert.equal(j.state, 'error');
   assert.match(j.summary, /^error: PR #10 is not from a branch of this repo/);
@@ -526,7 +579,26 @@ test('a row written around job_add is refused', async () => {
 test('zero tests is not a pass', async () => {
   const j = await ended(await add('zero'));
   assert.equal(j.state, 'failed');
-  assert.match(j.summary, /^no tests ran/);
+  assert.equal(j.summary, 'nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.');
+});
+
+test('every test skipped, or no test file found, is not a pass; a recipe may say it is (#6697)', async () => {
+  const all = await ended(await add('allskip'));
+  assert.equal(all.state, 'failed');
+  assert.equal(all.exit_code, 0);
+  assert.equal(all.summary, 'nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?). 0 passed, 0 failed, 3 skipped.');
+  const none = await ended(await add('nofile'));
+  assert.equal(none.state, 'failed');
+  assert.match(none.summary, /^nothing ran: no test file was found \(check the file names and the recipe's folder\)\. No test files found/);
+  const none1 = await ended(await add('nofile1'));
+  assert.equal(none1.state, 'failed');
+  assert.match(none1.summary, /^nothing ran: no test file was found/, 'a non-zero exit with no file found says so too');
+  const may = await ended(await add('mayskip'));
+  assert.equal(may.state, 'passed', may.summary);
+  assert.equal(may.summary, '0 passed, 0 failed, 3 skipped.');
+  const mixed = await ended(await add('mixed'));
+  assert.equal(mixed.state, 'passed', 'one package ran tests, another found no file: a pass');
+  assert.equal(mixed.summary, '5 passed, 0 failed, 0 skipped.');
 });
 
 test('an unreachable origin is an error, not a hang', async () => {
@@ -538,9 +610,10 @@ test('an unreachable origin is an error, not a hang', async () => {
 test('the log server answers peers only', async () => {
   const id = await add('ok');
   assert.equal((await ended(id)).state, 'passed');
-  const r = await fetch(`http://127.0.0.1:${PORT}/jobs/${id}/log?tail=1`);
+  const r = await fetch(`http://127.0.0.1:${PORT}/jobs/${id}/log?tail=2`);
   assert.equal(r.status, 200);
-  assert.equal((await r.text()).trim(), 'ok');
+  // the step's own last line, then the step times (#6913)
+  assert.deepEqual((await r.text()).trim().split(/\r?\n/).map((l) => l.replace(/[0-9.]+ s$/, 'N s')), ['ok', 'runner: step times: 1 (node) N s']);
   assert.equal((await fetch(`http://127.0.0.1:${PORT}/jobs/${id}/x`)).status, 404);
   assert.equal((await fetch(`http://127.0.0.1:${PORT}/jobs/999999/log`)).status, 404);
   // a malformed absolute-form target must not take the runner down
@@ -1046,69 +1119,59 @@ test('a slot reset drops each package\'s node_modules/.cache, keeps the install'
   assert.doesNotMatch(dlog(900032), /^installed$/m, 'no reinstall');
 });
 
-// #6438: a PR job's line carries the merge, base and head in full (40 characters each), and a result keeps them past the board's cut
-test('a PR job names the merge, base and head sha in full, and the queued sha too when the head moved (#6438)', async () => {
-  git('push', '-q', 'origin', 'main'); // the base branch on origin is where the merge ref's base is (else it would read as stale)
-  const m = mergeRef(21, 'pr21');
-  const j = await ended(await addPr(21));
-  assert.equal(j.state, 'passed', j.summary);
-  const found = /^PR #21 merge ([0-9a-f]+) = base ([0-9a-f]+) \+ head ([0-9a-f]+)\. /.exec(j.summary);
-  assert.ok(found, j.summary);
-  assert.deepEqual(found.slice(1), [m.merge, m.base, m.head]);
-  for (const x of found.slice(1)) assert.equal(x.length, 40);
-});
-
-// #6438: GitHub's merge ref can be stale (its base is not the base branch's tip any more). The result says STALE BASE first, the job
-// still runs; with --fresh a stale one ends failed so it can never read as a pass.
-const addPrFresh = async (pr: number, fresh: boolean) =>
-  Number((await session`select cb.job_add('demo', 'ok', null, '{}'::jsonb, null, 'B1@mac', null, null, ${pr}::int, ${fresh}) as r`)[0]!.r.id);
-const advanceMain = (n: number) => {
+// #6862: the slot's git clean -ffdx removed turbo's cache (.turbo/cache at the root, .turbo/ beside each package), so every job
+// of a turbo project rebuilt everything ("Cached: 0 cached"). The slot reset keeps every .turbo folder; other untracked files still go.
+test('a slot reset keeps turbo\'s .turbo cache folders and still removes other untracked files', async () => {
+  git('checkout', '-q', '-b', 'turbo-cache', 'main');
+  mkdirSync(join(WORK, 'pkg', 'a'), { recursive: true });
+  const C = commit('turbo', { 'package.json': '{"name":"root"}\n', 'pkg/a/package.json': '{"name":"a"}\n' });
+  git('push', '-q', 'origin', 'turbo-cache');
   git('checkout', '-q', 'main');
-  for (let i = 1; i <= n; i++) commit(`main moves ${i}`, { [`main-move-${Date.now()}-${i}.txt`]: 'x\n' });
-  git('push', '-q', 'origin', 'main');
-  return git('rev-parse', 'HEAD');
-};
-
-test('a PR job whose merge ref has an older base says STALE BASE first, with both full shas and how far behind, and still runs (#6438)', async () => {
-  const m = mergeRef(31, 'pr31');
-  const tip = advanceMain(2);
-  const j = await ended(await addPr(31));
-  assert.equal(j.state, 'passed', j.summary);
-  assert.ok(j.summary.startsWith(`STALE BASE: base ${m.base} is 2 commits behind origin/main ${tip} (default branch). PR #31 merge ${m.merge} = base ${m.base} + head ${m.head}. `), j.summary);
+  assert.equal((await direct('turbo-cache', ORIGIN, 900040, C))?.state, 'passed');
+  const slot = join(TMP, 'direct', 'turbo-cache-1');
+  const plant = (rel: string) => { mkdirSync(join(slot, rel, '..'), { recursive: true }); writeFileSync(join(slot, rel), '1'); };
+  for (const f of ['.turbo/cache/abc.tar.zst', 'pkg/a/.turbo/turbo-build.log', 'stray.txt', 'pkg/a/dist/out.js']) plant(f);
+  assert.equal((await direct('turbo-cache', ORIGIN, 900041, C))?.state, 'passed');
+  assert.ok(existsSync(join(slot, '.turbo', 'cache', 'abc.tar.zst')), 'the root turbo cache stays');
+  assert.ok(existsSync(join(slot, 'pkg', 'a', '.turbo', 'turbo-build.log')), 'a package\'s .turbo stays');
+  assert.ok(!existsSync(join(slot, 'stray.txt')) && !existsSync(join(slot, 'pkg', 'a', 'dist')), 'other untracked files and build output are cleaned');
 });
 
-test('a merge ref whose base is the base branch tip carries no stale line (#6438)', async () => {
-  const m = mergeRef(32, 'pr32');
-  const j = await ended(await addPr(32));
-  assert.equal(j.state, 'passed', j.summary);
-  assert.ok(j.summary.startsWith(`PR #32 merge ${m.merge} = base ${m.base} + head ${m.head}. `), j.summary);
+// #6882: the kept .turbo/cache grew without bound. The slot reset drops cache entries not written in 14 days (turbo's entries are
+// <hash>.tar.zst and <hash>-meta.json at the root's .turbo/cache); newer ones and every package's .turbo stay.
+test('a slot reset prunes .turbo/cache entries older than 14 days and keeps newer ones', async () => {
+  git('checkout', '-q', '-b', 'turbo-prune', 'main');
+  mkdirSync(join(WORK, 'pkg', 'a'), { recursive: true });
+  const C = commit('turbo prune', { 'package.json': '{"name":"root"}\n', 'pkg/a/package.json': '{"name":"a"}\n' });
+  git('push', '-q', 'origin', 'turbo-prune');
+  git('checkout', '-q', 'main');
+  assert.equal((await direct('turbo-prune', ORIGIN, 900050, C))?.state, 'passed');
+  const slot = join(TMP, 'direct', 'turbo-prune-1');
+  const plant = (rel: string, daysOld: number) => {
+    mkdirSync(join(slot, rel, '..'), { recursive: true }); writeFileSync(join(slot, rel), '1');
+    const t = new Date(Date.now() - daysOld * 86_400_000); utimesSync(join(slot, rel), t, t);
+  };
+  plant('.turbo/cache/old.tar.zst', 15); plant('.turbo/cache/old-meta.json', 15);
+  plant('.turbo/cache/new.tar.zst', 13); plant('.turbo/cache/new-meta.json', 1);
+  plant('pkg/a/.turbo/turbo-build.log', 40);
+  assert.equal((await direct('turbo-prune', ORIGIN, 900051, C))?.state, 'passed');
+  assert.ok(!existsSync(join(slot, '.turbo', 'cache', 'old.tar.zst')) && !existsSync(join(slot, '.turbo', 'cache', 'old-meta.json')), 'entries older than 14 days are dropped');
+  assert.ok(existsSync(join(slot, '.turbo', 'cache', 'new.tar.zst')) && existsSync(join(slot, '.turbo', 'cache', 'new-meta.json')), 'newer entries stay');
+  assert.ok(existsSync(join(slot, 'pkg', 'a', '.turbo', 'turbo-build.log')), 'a package\'s .turbo is not the cache and stays');
 });
 
-test('--fresh: a stale merge ref ends failed with the re-queue words and runs nothing; a fresh one runs (#6438)', async () => {
-  const m = mergeRef(33, 'pr33');
-  const ok = await ended(await addPrFresh(33, true));
-  assert.equal(ok.state, 'passed', ok.summary);
-  assert.ok(ok.summary.startsWith(`PR #33 merge ${m.merge}`), ok.summary);
-  const tip = advanceMain(1);
-  const id = await addPrFresh(33, true);
+// #6438, #6652: --fresh failed a PR job whose GitHub merge ref was stale. A localmerge runner builds every PR job on the main it just
+// fetched, so nothing is stale: --fresh is taken and changes nothing, and no STALE BASE line is written
+const addPrFresh = async (pr: number) =>
+  Number((await session`select cb.job_add('demo', 'ok', null, '{}'::jsonb, null, 'B1@mac', null, null, ${pr}::int, true) as r`)[0]!.r.id);
+test('--fresh on a PR whose GitHub merge ref is on an old main runs on the current main and passes: a no-op on a localmerge runner (#6652)', async () => {
+  const head = prHead(33, 'pr33');
+  const tip = advanceMain({ 'mainmove33.txt': 'x\n' }); // GitHub's merge ref of PR 33 is now stale
+  const id = await addPrFresh(33);
   const j = await ended(id);
-  assert.equal(j.state, 'failed', j.summary);
-  assert.ok(j.summary.startsWith(`STALE BASE: base ${m.base} is 1 commit behind origin/main ${tip} (default branch). PR #33 merge ${m.merge}`), j.summary);
-  assert.match(j.summary, /stale merge ref: re-queue after gh pr view 33 --json mergeable/);
-  assert.doesNotMatch(logOf(id), /^CB=none$/m, 'the recipe ran');
-  // without --fresh the same stale ref is only warned about
-  assert.equal((await ended(await addPr(33))).state, 'passed');
-});
-
-// #6438 (PR 431 review): a branch left at the old base (a fast-forward-merged PR branch, a release branch) must not make a stale merge
-// ref current: the default branch holds the base, so it alone is judged
-test('a branch left at the old base does not hide a stale merge ref, and --fresh still fails it (#6438)', async () => {
-  const m = mergeRef(34, 'pr34');
-  git('push', '-q', 'origin', 'main:refs/heads/left-at-old-base');
-  const tip = advanceMain(1);
-  const id = await addPrFresh(34, true);
-  const j = await ended(id);
-  assert.equal(j.state, 'failed', j.summary);
-  assert.ok(j.summary.startsWith(`STALE BASE: base ${m.base} is 1 commit behind origin/main ${tip} (default branch). PR #34 merge ${m.merge}`), j.summary);
-  git('push', '-q', 'origin', '--delete', 'left-at-old-base');
+  assert.equal(j.state, 'passed', j.summary);
+  const m = PR_LINE.exec(j.summary);
+  assert.deepEqual([m?.[3], m?.[4]], [tip, head], j.summary);
+  assert.doesNotMatch(j.summary, /STALE BASE|stale merge ref/);
+  assert.equal((await sql`select fresh from cb.jobs where id = ${id}`)[0]!.fresh, true);
 });

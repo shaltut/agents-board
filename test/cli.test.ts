@@ -267,6 +267,25 @@ test('#6704: a board without cb.supervisor_down (older than this cb): cb session
   } finally { await sql.unsafe(def); }
 });
 
+test('#6689: cb sessions shows a standing quota stop with its reset time, or as a plain stop when none was read', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('iris')`;
+  await sql`select cb.iam('mac', 'w1:p3', 'R5@devbox', 'iris')`;
+  await sql`select cb.iam('mac', 'w1:p4', 'R6@devbox', 'iris')`;
+  const until = new Date(Date.now() + 3 * 3600_000 + 15 * 60_000);
+  const note = (who: string, extra: object) => sql`insert into cb.events (actor, project, kind, summary, data)
+    values ('supervisor', 'iris', 'supervisor', 'quota', ${sql.json({ what: 'quota', session: who, note: 'herdr pane w1:p3', ...extra })})`;
+  await note('R5@devbox', { until: until.toISOString() });
+  await note('R6@devbox', {});
+  const r = cb(['sessions', 'iris']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, new RegExp(`R5@devbox .*⚠ stuck \\(quota until ~(${until.toISOString().slice(5, 10)} )?${until.toISOString().slice(11, 16)}Z\\)`));
+  assert.match(r.out, /R6@devbox .*⚠ stuck \(quota stop\)/);
+  const j = JSON.parse(cb(['sessions', 'iris', '--json']).out);
+  assert.equal(Date.parse(j.find((x: any) => x.actor === 'R5@devbox').quota_until), until.getTime());
+  assert.equal(j.find((x: any) => x.actor === 'R6@devbox').quota_until, null);
+});
+
 test('cb tell sends to one session and says whether it is live', async () => {
   const sql = await db();
   await sql`select cb.task_add(project => 'demo', title => 'seed')`;

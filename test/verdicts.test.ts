@@ -81,10 +81,10 @@ test('GO is a reviewer\'s, never the builder\'s: the card holder is refused even
   // a reviewer that holds the build card of the PR built it: refused, with the card named or found from its PR link
   await sql`update cb.tasks set assignee = 'R2@m' where id = ${card}`;
   await assert.rejects(add(sql, 'GO', 'R2@m', { task: card }), /R2@m built acme\/app#12/);
-  await assert.rejects(add(sql, 'GO', 'R2@m'), /R2@m built acme\/app#12/);
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: card }), /R2@m built acme\/app#12/);
   // the builder named in a card's crew or a part's crew counts too
   await sql`update cb.tasks set assignee = 'B1@m', crew = ${sql.json({ build: 'R2@m' })} where id = ${card}`;
-  await assert.rejects(add(sql, 'GO', 'R2@m'), /R2@m built/);
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: card }), /R2@m built/);
   // a review card the reviewer holds is not building it
   const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
     assignee => 'R1@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R1@m') as id`;
@@ -105,7 +105,7 @@ test('PASS is QA\'s; WORDS is the words seat\'s (area words, or named WORDS@); t
   for (const k of ['GO', 'PASS', 'WORDS']) assert.equal((await add(sql, k, 'ahmed')).actor, 'ahmed');
   const all = await list(sql, A);
   assert.deepEqual(all.counted, ['GO', 'PASS', 'WORDS']);
-  await assert.rejects(add(sql, 'MAYBE', 'R1@m'), /kind is GO, NO-GO, PASS or WORDS/);
+  await assert.rejects(add(sql, 'MAYBE', 'R1@m'), /kind is GO, NO-GO, PASS, FAIL, LEAD or WORDS/);
   assert.equal((await add(sql, 'nogo', 'R1@m')).kind, 'NO-GO');
 });
 
@@ -113,13 +113,13 @@ test('a verdict names a full sha and a repo; the repo comes from the card\'s PR 
   const sql = await db();
   const card = await seed(sql);
   await assert.rejects(add(sql, 'GO', 'R1@m', { sha: 'aaaaaaa' }), /full 40-character head sha/);
-  assert.equal((await add(sql, 'GO', 'R1@m', { sha: 'A'.repeat(40) })).sha, A);
-  await assert.rejects(add(sql, 'GO', 'R1@m', { repo: 'not a repo' }), /owner\/name/);
+  assert.equal((await add(sql, 'GO', 'R1@m', { sha: 'A'.repeat(40), task: card })).sha, A);
+  await assert.rejects(add(sql, 'GO', 'R1@m', { repo: 'not a repo', task: card }), /owner\/name/);
   await assert.rejects(add(sql, 'GO', 'R1@m', { pr: 0 }), /PR number/);
   // no repo given: the card's PR link names it; neither: refused with what to give
   assert.equal((await add(sql, 'GO', 'R1@m', { repo: null, task: card })).repo, 'acme/app');
-  await assert.rejects(add(sql, 'GO', 'R1@m', { repo: null }), /--repo <owner\/name>/);
-  assert.equal((await add(sql, 'GO', 'R1@m', { repo: 'Acme/App' })).repo, 'acme/app');
+  await assert.rejects(add(sql, 'PASS', 'Q1@m', { repo: null }), /--repo <owner\/name>/);
+  assert.equal((await add(sql, 'GO', 'R1@m', { repo: 'Acme/App', task: card })).repo, 'acme/app');
   await assert.rejects(add(sql, 'GO', 'R1@m', { task: 99999 }), /no card #99999/);
   await sql`select cb.ensure_project('other')`;
   await sql`select cb.iam('m', 'r9', 'R9@m', 'other', role => 'reviewer')`;
@@ -200,10 +200,10 @@ test('cb verdict NO-GO and cb verdict withdraw <id>; cb verdicts shows both; cb 
 
 test('kinds are read exactly: GO, NO-GO, NOGO, NO GO, PASS, WORDS in any case; G-O, No_Go and the like are refused', async () => {
   const sql = await db();
-  await seed(sql);
+  const card = await seed(sql);
   for (const k of ['NOGO', 'no go', 'No-Go']) assert.equal((await add(sql, k, 'R1@m')).kind, 'NO-GO', k);
-  assert.equal((await add(sql, ' go ', 'R1@m')).kind, 'GO');
-  for (const k of ['G-O', 'No_Go', 'NO  GO', 'N-O-G-O', 'GO!']) await assert.rejects(add(sql, k, 'R1@m'), /kind is GO, NO-GO, PASS or WORDS/, k);
+  assert.equal((await add(sql, ' go ', 'R1@m', { task: card })).kind, 'GO');
+  for (const k of ['G-O', 'No_Go', 'NO  GO', 'N-O-G-O', 'GO!']) await assert.rejects(add(sql, k, 'R1@m'), /kind is GO, NO-GO, PASS, FAIL, LEAD or WORDS/, k);
   const at = fakeGh({ 12: open(A) });
   const bad = runCb(['verdict', 'No_Go', '12', '--repo', 'acme/app', '--sha', A], { CB_ACTOR: 'R1@m', ...at });
   assert.equal(bad.code, 1);
@@ -285,7 +285,9 @@ test('cb tick reads GO rows: READY at the head, STUCK when the head moved; rows 
   await add(sql, 'GO', 'R1@m', { task: card });
   await add(sql, 'PASS', 'Q1@m', { task: card });
   // PR 20: a GO row, then a push. A review card's GO note on PR 12 at another commit loses to the row
-  await add(sql, 'GO', 'R2@m', { pr: 20, sha: A });
+  const [{ id: c20 }] = await sql`select cb.task_add(project => 'demo', title => 'fix rounding', status => 'review', assignee => 'B1@m',
+    links => ${sql.json({ pr: URL + '20' })}, actor => 'B1@m') as id`;
+  await add(sql, 'GO', 'R2@m', { pr: 20, sha: A, task: Number(c20) });
   const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
     assignee => 'R2@m', links => ${sql.json({ pr: URL + '12', commit: 'ccc3333' })}, actor => 'R2@m') as id`;
   await sql`select cb.task_done(${String(rv)}, 'GO @ ccc3333', ${sql.json({ pr: URL + '12', commit: 'ccc3333' })}, 'R2@m')`;
@@ -295,4 +297,147 @@ test('cb tick reads GO rows: READY at the head, STUCK when the head moved; rows 
   assert.match(group('READY TO MERGE'), new RegExp(`#12 GO@aaaaaaaaaa = head \\(verdict by R1@m; PASS\\) → gh pr merge 12 -R acme/app --match-head-commit ${A}`));
   assert.doesNotMatch(r.out, /ccc3333/);
   assert.match(group('STUCK'), /#20 GO@aaaaaaaaaa by R2@m, HEAD MOVED to bbbbbbbbbb → cb add demo 'Delta review #20 aaaaaaaaaa\.\.bbbbbbbbbb' -s next -l review --link pr=https:\/\/github\.com\/acme\/app\/pull\/20/);
+});
+
+// ---------------------------------------------------------------- #6670 (PR 442 review follow-ups)
+test('#6670: a GO names its card (-t); the card must link that PR (or none); NO-GO, PASS and WORDS may go without one', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  await assert.rejects(add(sql, 'GO', 'R1@m'), /a GO names its card: -t <card>/);
+  // another project's reviewer with no card: refused, so its own project's tick never counts it
+  await sql`select cb.ensure_project('other')`;
+  await sql`select cb.iam('m', 'r9', 'R9@m', 'other', role => 'reviewer')`;
+  await assert.rejects(add(sql, 'GO', 'R9@m'), /a GO names its card/);
+  assert.equal((await sql`select count(*)::int as n from cb.verdicts`)[0].n, 0);
+  // a card linked to another PR is refused for every kind
+  const [{ id: c13 }] = await sql`select cb.task_add(project => 'demo', title => 'fix rounding', status => 'review', assignee => 'B1@m',
+    links => ${sql.json({ pr: URL + '13' })}, actor => 'B1@m') as id`;
+  for (const [k, who] of [['GO', 'R1@m'], ['NO-GO', 'R1@m'], ['PASS', 'Q1@m']] as const)
+    await assert.rejects(add(sql, k, who, { task: Number(c13) }), new RegExp(`card #${c13} links .*/pull/13, not acme/app#12`), k);
+  // a card that links no PR is accepted; so is the PR's own card
+  const [{ id: none }] = await sql`select cb.task_add(project => 'demo', title => 'review the totals', status => 'review', actor => 'R1@m') as id`;
+  assert.equal((await add(sql, 'GO', 'R1@m', { task: Number(none) })).task_id, Number(none));
+  assert.equal((await add(sql, 'GO', 'R2@m', { task: card })).task_id, card);
+  assert.equal((await add(sql, 'NO-GO', 'R2@m')).kind, 'NO-GO');
+  assert.equal((await add(sql, 'PASS', 'Q1@m')).kind, 'PASS');
+});
+
+test('#6670: a builder who held the PR\'s card before (released, reassigned, or the card unlinked since) cannot GO it', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
+    assignee => 'R1@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R1@m') as id`;
+  // R2 held the build card, then released it
+  await sql`update cb.tasks set assignee = 'R2@m' where id = ${card}`;
+  await sql`update cb.tasks set assignee = null where id = ${card}`;
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: Number(rv) }), /R2@m built acme\/app#12/);
+  // the card's PR link removed afterwards: its holders past and present still built it
+  await sql`update cb.tasks set assignee = 'R2@m' where id = ${card}`;
+  await sql`update cb.tasks set links = '{}' where id = ${card}`;
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: Number(rv) }), /R2@m built acme\/app#12/);
+  const [ev] = await sql`select data from cb.events where task_id = ${card} and data ? 'pr_link' order by id desc limit 1`;
+  assert.deepEqual(ev.data.pr_link, { from: URL + '12', to: null });
+  // a reviewer who only ever held the review card is not a builder
+  assert.equal((await add(sql, 'GO', 'R1@m', { task: Number(rv) })).actor, 'R1@m');
+});
+
+// ---------------------------------------------------------------- #6714 (PR 460 review: builder check gaps)
+/** demo's PR 12 card held by reviewer seat R2 (it built the PR), and R1's review card of PR 12. */
+async function built(sql: any) {
+  const card = await seed(sql);
+  await sql`update cb.tasks set assignee = 'R2@m' where id = ${card}`;
+  const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
+    assignee => 'R1@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R1@m') as id`;
+  return { card, rv: Number(rv) };
+}
+
+test('#6714: a build card turned into a review card (relabelled or retitled) still makes its holders builders', async () => {
+  const sql = await db();
+  const { card, rv } = await built(sql);
+  await sql`update cb.tasks set labels = '{review}' where id = ${card}`;
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: rv }), /R2@m built acme\/app#12/, 'relabelled');
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: card }), /R2@m built acme\/app#12/, 'relabelled, named');
+  await sql`update cb.tasks set labels = '{}', title = 'Review the totals' where id = ${card}`;
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: rv }), /R2@m built acme\/app#12/, 'retitled');
+  // a card that was a review card from the start is still the reviewer's
+  assert.equal((await add(sql, 'GO', 'R1@m', { task: rv })).actor, 'R1@m');
+});
+
+test('#6714: a PR link in any of its spellings names the same PR, for the builder check and for _pr_no', async () => {
+  const sql = await db();
+  const { card, rv } = await built(sql);
+  const spellings = [URL + '12/files', 'acme/app#12', URL + '12#issuecomment-99', URL + '12?w=1', ' ' + URL + '12',
+    'https://github.com/acme/app/pulls/12', 'https://github.com/ACME/App/pull/12', 'HTTPS://GITHUB.COM/acme/app/pull/12/'];
+  for (const s of spellings) {
+    await sql`update cb.tasks set links = ${sql.json({ pr: s })} where id = ${card}`;
+    assert.equal((await sql`select cb._pr_no(${sql.json({ pr: s })}) as n`)[0].n, '12', s);
+    // the card's link now, and the -t check: the card still links PR 12
+    await assert.rejects(add(sql, 'GO', 'R2@m', { task: rv }), /R2@m built acme\/app#12/, s);
+    await assert.rejects(add(sql, 'GO', 'R2@m', { task: card }), /R2@m built acme\/app#12/, s);
+  }
+  // other PRs and other repos stay other
+  for (const s of [URL + '120', 'acme/app#120', 'https://github.com/acme/other/pull/12', 'other/app#12'])
+    await assert.rejects(add(sql, 'GO', 'R1@m', { task: (await sql`update cb.tasks set links = ${sql.json({ pr: s })} where id = ${card} returning id`)[0].id }),
+      /links .*, not acme\/app#12/, s);
+  // _pr_no keeps reading what it read before: bare numbers and other hosts' trailing numbers
+  for (const [s, n] of [['#12', '12'], ['12', '12'], ['https://dev.azure.com/o/p/_git/r/pullrequest/7', '7']] as const)
+    assert.equal((await sql`select cb._pr_no(${sql.json({ pr: s })}) as n`)[0].n, n, s);
+});
+
+test('#6714: crew and part history: a cleared crew builder, a part\'s holder at build after it left build', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
+    assignee => 'R1@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R1@m') as id`;
+  await sql`update cb.tasks set crew = ${sql.json({ build: 'R2@m' })} where id = ${card}`;
+  await sql`update cb.tasks set crew = '{}' where id = ${card}`;
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: Number(rv) }), /R2@m built acme\/app#12/, 'crew build cleared');
+  // a part of another card: R1 held it at build, then it moved on with no holder and no crew builder
+  await sql`select cb.iam('m', 'r3', 'R3@m', 'demo', role => 'reviewer')`;
+  const [{ id: other }] = await sql`select cb.task_add(project => 'demo', title => 'two repos', status => 'review', actor => 'B1@m') as id`;
+  await sql`insert into cb.task_parts (task_id, repo, stage, status, assignee, pr) values (${other}, 'api', 'build', 'in_progress', 'R3@m', ${URL + '12'})`;
+  await sql`update cb.task_parts set stage = 'review', status = 'next', assignee = null where task_id = ${other}`;
+  await assert.rejects(add(sql, 'GO', 'R3@m', { task: Number(rv) }), /R3@m built acme\/app#12/, 'part holder at build');
+  // R1 never built it
+  assert.equal((await add(sql, 'GO', 'R1@m', { task: Number(rv) })).actor, 'R1@m');
+});
+
+// ---------------------------------------------------------------- #6714 (PR 467 review follow-ups)
+test('#6714: a part\'s builder stays a builder of the PR the part linked, after the part is relinked or deleted', async () => {
+  const sql = await db();
+  await seed(sql);
+  const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
+    assignee => 'R1@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R1@m') as id`;
+  await sql`select cb.iam('m', 'r3', 'R3@m', 'demo', role => 'reviewer')`;
+  await sql`select cb.iam('m', 'r4', 'R4@m', 'demo', role => 'reviewer')`;
+  const [{ id: other }] = await sql`select cb.task_add(project => 'demo', title => 'two repos', status => 'review', actor => 'B1@m') as id`;
+  await sql`insert into cb.task_parts (task_id, repo, stage, status, assignee, pr) values (${other}, 'api', 'build', 'in_progress', 'R3@m', ${URL + '12'})`;
+  await sql`insert into cb.task_parts (task_id, repo, stage, status, assignee, pr) values (${other}, 'web', 'build', 'in_progress', 'R4@m', ${URL + '12'})`;
+  // the part's PR link moved to another PR, and the other part was deleted: both held PR 12 at build
+  await sql`update cb.task_parts set pr = ${URL + '99'} where task_id = ${other} and repo = 'api'`;
+  await sql`delete from cb.task_parts where task_id = ${other} and repo = 'web'`;
+  await assert.rejects(add(sql, 'GO', 'R3@m', { task: Number(rv) }), /R3@m built acme\/app#12/, 'relinked part');
+  await assert.rejects(add(sql, 'GO', 'R4@m', { task: Number(rv) }), /R4@m built acme\/app#12/, 'deleted part');
+  // and not of PR 99 by the old link: R3 built PR 99 now, R4 never did
+  assert.deepEqual((await sql`select cb._pr_builders('acme/app', 99, 'demo', null) as b`)[0].b, ['R3@m']);
+});
+
+test('#6714: a title that only starts with "review" (Reviewer prompt, Reviews page) is not a review card', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
+    assignee => 'R1@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R1@m') as id`;
+  for (const [title, review] of [['Reviewer prompt: shorter', false], ['Reviews page: filter', false], ['Review #12', true], ['Cross-review #12 (R1)', true],
+    ['Delta review 12', true], ['review: totals', true], ['Re-check #12', true], ['Review', true]] as const)
+    assert.equal((await sql`select cb._is_review('{}', ${title}) as r`)[0].r, review, title);
+  // so a builder whose card is titled like that still built the PR
+  await sql`update cb.tasks set assignee = 'R2@m', title = 'Reviews page: redesign' where id = ${card}`;
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: Number(rv) }), /R2@m built acme\/app#12/);
+});
+
+test('#6714: a PR link names its repo with the characters GitHub allows, nothing else', async () => {
+  const sql = await db();
+  const ref = async (s: string) => (await sql`select cb._pr_ref(${s}) as r`)[0].r;
+  assert.equal(await ref('https://github.com/Acme/my-app.v2_x/pull/12'), 'acme/my-app.v2_x#12');
+  for (const s of ['https://github.com/ac me/app/pull/12', 'https://github.com/acme/app$x/pull/12', 'https://github.com/acme/app/extra/pull/12']) assert.equal(await ref(s), null, s);
 });
