@@ -203,6 +203,7 @@ the seat prestart, so until this runs those seats do not start.
 node kit/guard/install.mjs --agents codex,opencode                         # per machine
 node kit/guard/install.mjs --agents agy --seat <seat folder> [--seat ...]   # per agy seat folder
 node kit/guard/install.mjs --check --agents codex,agy,opencode --seat <seat folder>
+sudo "$(command -v node)" kit/guard/install.mjs --agents cursor && node kit/guard/install.mjs --check --agents cursor   # Grok seats, root-owned
 ```
 
 Each agent's shim is copied into the installed guard folder beside `core.mjs` and probed there (ls passes;
@@ -281,6 +282,56 @@ run that installed copy, never the checkout, so a `git pull` does not change a l
   harmless: a shell search for the words `.pi/agent`, and a recursive shell search of a repo's `.pi/`. Live Pi seats
   have run on Pi `1.7.0` since 30 Nov 2026 (e.g. `claude-board` builders B5, B6 and B8 on `anthropic/claude-sonnet-5-5`);
   see [Pi seats in use](#pi-seats-in-use-4964) for squad config, keys, launch flags, moving a busy seat, and quirks.
+- **Cursor, Grok build** (`--agents cursor`, #6639): the Cursor CLI's `grok` 2.0.13 build (the same program is
+  installed as `grok`, `agent` and sometimes `cursor-agent`; seats run `grok`, herdr `--kind grok`).
+  **A seat's guard is root-owned** (Ahmed, Q4041). Run once per machine, with sudo (the installer never calls sudo; run
+  as yourself it prints this exact line and writes nothing): `sudo "<node>" "<checkout>/kit/guard/install.mjs" --agents
+  cursor`. It writes:
+  - `/etc/grok/cb-guard/`: copies of `core.mjs`, `shim-cursor.mjs` and of the node that ran the installer, probed before
+    the swap, root-owned, mode 0644/0755. The hook runs these copies, never the checkout or a node in the user's home,
+    so nothing the seat's user can write sits between Grok and the shim.
+  - `/etc/grok/managed_config.toml`: `allow_managed_hooks_only = true` at the top (meant to make only this layer's hooks
+    run, so a nested Grok, a project or a user hook cannot rewrite a call after the guard judged it. The key is in the
+    config reference that ships with Grok (`26-config-reference.md`), not in the public docs.x.ai pages, which put
+    `managed_config.toml` at the lowest layer and let `requirements.toml` pin over it: until one Grok start on a
+    machine shows the user hooks stop, treat it as not yet proven), then one `[[hooks.PreToolUse]]`
+    group, matcher `.*`, `command` the node copy, `args` the shim copy (no shell), `timeout = 30`, `failClosed = true`.
+    Grok enforces the hooks of this root-owned file: `/hooks` cannot switch them off, `~/.grok/disabled-hooks` does not
+    skip them, and they run before folder trust. The installer owns the whole file and refuses one it did not write.
+    Every file and folder of the install must be a plain one: a link is refused by `--check`.
+  - `/etc/grok/requirements.toml` (#6899): `allow_managed_hooks_only = true` (also here: Grok's docs name both files for it,
+    and it only tightens) and `[features]` `writeback = false`. Grok's `features.writeback` syncs a session's
+    history to the vendor, and a seat's session carries board messages; Grok accepts the key only in this file. Same
+    rules as `managed_config.toml`: root-owned, written only if absent or written by this installer, byte-checked.
+  `node kit/guard/install.mjs --check --agents cursor` (no sudo) checks that every file and every folder above it is
+  owned by root and not writable by group or others, that the copies match this checkout byte for byte, that the TOML is
+  exactly what this checkout writes, and runs the probes through the hook's own command. **The seat prestart runs the
+  same check and refuses to start a Grok seat when it fails**, naming the sudo line; so squad up and the supervisor never
+  start one on such a machine. It also refuses an untrusted seat folder (Grok's trust dialog would stop the seat, and the
+  repo's `AGENTS.md` is read only once trusted: `cb squad trust`, after creating `~/.grok/trusted_folders.toml` empty if
+  Grok never wrote it), a `.grok` folder in the seat's repo (a project hook may rewrite a call after the guard judged it),
+  and any `grok` but 2.0.13. Windows has no root-owned Grok layer: no Grok seats there.
+  After a guard change, run the sudo line again on each machine (the check fails on drift, so seats stop until then).
+  A Homebrew node on macOS links libraries from a folder its user owns: use the official node package for the copy.
+  **`--user`** writes the old user-level hook (`$GROK_HOME` or `~/.grok/hooks/cb-guard.json`, same shape, as JSON) for a
+  hand-run Grok only; a seat is never started on it, since its user could switch it off.
+  A seat starts with `--always-approve --no-subagents --no-plan --no-memory`, `GROK_DISABLE_AUTOUPDATER=1`, and Grok's
+  reading of Claude's and Cursor's hook and MCP files off (`GROK_CLAUDE_HOOKS_ENABLED=0` and the three like it). The
+  shim takes Grok's input in both spellings (`toolName`/`tool_name`, `toolInput`/`tool_input`), refuses a cut input
+  (`toolInputTruncated`), and in a seat refuses any tool it does not judge, MCP tools and subagents included. Captured
+  from a real 2.0.13 run: `run_terminal_command {command, description}`, `read_file {target_file}`, `search_replace
+  {file_path, old_string, new_string}`. No seat writes into any `.grok` folder, `$GROK_HOME`, `.cursor/hooks.json` or
+  `.cursor/mcp.json`, or reads Grok's `auth.json`. MCP: Grok has no per-run off for servers in `~/.grok/config.toml` or a
+  plugin, so a seat starts only with `CB_MCP_GATE_OK` naming `cursor`, once `grok mcp list` from the seat folder lists
+  none. Not yet seen on a running seat: herdr's status for a Grok pane, delivery into the TUI, and Grok's usage-limit
+  wording (no automatic backup switch for it yet). Residual: a user or project hook's `updatedInput` is applied after
+  every handler ran, so it could rewrite a call the guard allowed; the fence keeps seats out of every `.grok` folder, and
+  `allow_managed_hooks_only = true` closes it fully once one Grok start shows it works (see the caveat above), and the installer sets it in both `managed_config.toml` and
+  `requirements.toml` (#6899). The cost is machine-wide: the user and project hooks of every Grok on that machine stop,
+  the owner's own included; the installer prints that after every install.
+  **A hand-run Grok on a machine with the Claude guard**: Grok also reads `~/.claude/settings.json` hooks, and the
+  Claude shim reads Grok's shell tool as unknown; seats turn that off, a person's own Grok can set
+  `GROK_CLAUDE_HOOKS_ENABLED=0` too.
 
 **These hooks are machine-wide** (agy's excepted: it is per seat folder), so they also run in the owner's own Codex and
 OpenCode. There, with neither `CB_ROLE` nor `CB_AGENT` set, Codex and OpenCode get exactly what Claude gets outside a
@@ -399,6 +450,17 @@ or an environment value.
   and merge it before the release. A word missing from it is only masked, never leaked, so a stale file is a note,
   not a failure. `test/fault-log.test.ts` fails only when the file holds a word no longer in the source (a removed name
   must not survive) or a denied name.
+  Two branches that add different new words merge without a conflict (`.gitattributes`: `kit/fault-words.json
+  merge=union`, git's built-in driver, no setup): both sides' lines are kept, in whatever order. Union can leave a comma
+  missing where two branches both add after the last word, or where one removes the last word while the other adds before
+  it (then with a doubled word); the file may then be out of order, hold a repeat or be no valid JSON until
+  `node kit/fault-line.mjs --words` rewrites it. Run that before the release. A word that left the source still fails the
+  test, so after a merge that removed names, regenerate.
+  How it is read (`parseWords`): the whole file as one JSON array when it parses. Otherwise each line alone (trimmed, one
+  trailing comma removed): a line that is then one JSON string of letters is a word, and any other line (two words on one
+  line, a doubled comma) is skipped, which only masks more. A line is never rescanned from its middle, so no tail of a
+  damaged entry becomes a word.
+  A file that cannot be read or holds no words is said once on stderr (`kit/fault-words.json holds no words`): the fault lines are still written, with every message masked whole, and the command goes on.
 - **Read it:** `cb faults [--since 24h] [--json]`. Local files only; works with the board down.
 - **Triage it, by hand only** (Q3002: no schedule): `cb triage --dry-run` first, then `cb triage`. cb decides the
   plain groups itself (wrong use by fewer than 3 sessions, the board unreachable), searches claude-board for cards that
@@ -522,7 +584,7 @@ dc exec -e PGAPPNAME=cb-web db psql -U cb -d claude_board -c "select cb.key_revo
 never into a card, a message, a file in the repo or a chat. To replace a key, issue the new one, install it, then revoke
 the old one (two may be live). A revoked key is refused from its next request, and its open event streams end within
 25 s. Lost or leaked: revoke it. What a key did: `select * from cb.events where client = '<id>' order by id`, and
-`dc logs board | grep 'worker api: key <id>'`. `CB_API_RATE` in `.env` changes the limit of 1200 requests a minute per
+`dc logs board | grep 'worker api: key <id>'`. `CB_API_RATE` in `.env` changes the limit of 3600 requests a minute per
 key.
 
 From a machine with the database, `cb keys` prints the same list, one line a key. No worker key may list keys.
@@ -645,9 +707,9 @@ supervisor reach the board through its API with a per-machine key. **Every step 
 - **The worker API under one machine key** (all the seats of a machine share it, and so its limits). The load test
   (card #4931) has reported: with the relay reading at most about once a second under a steady stream of changes
   (#4935), eight relays with a steady change every 300 ms peaked at **657 calls a minute with no rate-limit refusal**,
-  so the limits stay at 1200 a minute and 8 at once. That was on one machine's loopback with a nearly empty test
-  database, so real reads will take longer. Reads grow with seats, up to about 60 a minute each: about 20 busy seats
-  could use the whole limit (computed, not measured). **Run its long scenarios once on the release before the
+  so the limits stayed at 1200 a minute and 8 at once (raised to 3600 a minute by #6669, below). That was on one machine's loopback with a nearly empty test
+  database, so real reads will take longer. Reads grow with seats, up to about 60 a minute each: at 3600 a minute, about 60
+  busy seats could use the whole limit on reads alone, about 40 once their commands are counted too (computed, not measured). **Run its long scenarios once on the release before the
   cut-over** (`cb run test --sha <release sha> --files test/load-key.test.ts`, and read the `LOAD` lines: the run
   fails only if a line never arrives), and watch the board's log for 429s afterwards.
 
@@ -792,7 +854,7 @@ a new volume and a restore, never just a new image tag.
 | db won't start: "cannot assign requested address" | Tailscale wasn't up when Docker started, so `CB_PG_BIND` doesn't exist yet | `sudo systemctl enable tailscaled`; `dc up -d db` |
 | A worker's `cb` says "board unreachable at 100.x.y.z" | the VPS, Tailscale or Postgres is down, or the URL/password is wrong | `tailscale ping vps2`; `dc ps`; check the worker's URL |
 | The worker API answers 401 "unknown or revoked worker key" | a mistyped or revoked key | `cb.keys_list()` (Worker keys): issue a new one |
-| The worker API answers 429 "too many requests with this key" or "in flight" or "open streams" | one key made over 1200 requests in a minute, or holds too much at once ([README.md](README.md#security-in-one-place)) | the log names the key id; find what loops, or raise `CB_API_RATE` |
+| The worker API answers 429 "too many requests with this key" or "in flight" or "open streams" | one key made over 3600 requests in a minute, or holds too much at once ([README.md](README.md#security-in-one-place)) | the log names the key id; find what loops, or raise `CB_API_RATE` |
 | The worker API answers 429 "too many failed sign-ins from this address" | something there keeps sending a revoked or mistyped key, so a newly installed one is not looked up | stop it (the log's 401 lines name the key id); it clears within a minute |
 | The worker API answers 413 to `cb ask` with pictures | over 16 MB for the request | fewer or smaller pictures |
 | `cb runner` exits: "this machine's runner key is ... and this runner is ..." | the installed key was issued for another runner name or kind | issue one for this runner's name and install it ([the runner on the worker API](#the-job-runner-on-the-worker-api-3222)) |
@@ -806,6 +868,26 @@ a new volume and a restore, never just a new image tag.
 | Log: "another board server polls Telegram and GitHub" | a second server (the PC's?) holds the poller lock | stop it; this one takes over within a minute |
 | GitHub watch silent | gh signed out, or its token expired or was revoked | `dc exec board gh auth status`; `dc exec board cb github` shows the last error; log in again |
 | The board or db restarted on its own at night | Watchtower, if the opt-out label was lost | `docker inspect -f '{{.Config.Labels}}' claude-board-board-1` shows `watchtower.enable:false` |
+| Every `gh pr view` (and other pull-request calls) in a seat prints an 8-line `hint: ... gh event listen ...` | gh itself (seen from 2.106): it prints the hint on stderr when it sees an AI agent in the environment (`CLAUDECODE`, `AI_AGENT`, `CODEX_CI`, `OPENCODE`, `GEMINI_CLI`). No gh config key or `GH_*` variable turns it off | scripts that match gh's text read stdout only; to silence it on a machine, use [the gh wrapper](#gh-agent-hint-wrapper-6653) |
+
+### gh agent-hint wrapper (#6653)
+
+A machine-wide switch, applied on one worker so far. Changing a machine's gh is the owner's or a lead's call. Put a wrapper ahead of the real gh in `PATH` that runs it with the agent variables unset. Every agent and non-interactive shell gets it, and the guard still reads the command as `gh`:
+
+```sh
+mkdir -p ~/.local/lib/gh-real && mv ~/.local/bin/gh ~/.local/lib/gh-real/gh
+cat > ~/.local/bin/gh <<'EOF'
+#!/bin/sh
+# #6653: gh 2.106+ prints an agent hint on stderr when it sees these; the board's seats do not need it
+unset CLAUDECODE AI_AGENT CODEX_CI OPENCODE GEMINI_CLI
+exec "$HOME/.local/lib/gh-real/gh" "$@"
+EOF
+chmod +x ~/.local/bin/gh
+```
+
+- **Check:** `gh --version` shows the real version. A pull-request call made with `CLAUDECODE=1` set prints no hint.
+- **Undo:** `mv ~/.local/lib/gh-real/gh ~/.local/bin/gh`.
+- **Upgrades:** a gh upgrade that installs into `~/.local/bin` overwrites the wrapper, so apply it again. If gh lives elsewhere (`/usr/bin/gh`), put the wrapper in a folder that comes before it in `PATH` and point `exec` at the real path.
 
 ## PC job runner
 
@@ -912,6 +994,11 @@ Set up, once, on the PC:
      `nothing ran: no test ran.`, then the counts. The runner reads counts from node:test, vitest and jest output; a
      recipe whose output holds no counts (lint, build) is not judged. A recipe that may rightly skip everything (a smoke
      that skips off its platform) sets `"passIfNothingRan": true`.
+   - A DB job waits its turn (the stack gap) before its first step, so this runner's test stacks do not start together.
+     A DB recipe whose first step only reuses its lane's running stack (and, say, clones a template database) may name a
+     check, `"stackRunning": ["node", "scripts/lane-up.mjs", "--check"]`, run with the job's environment (the lane's
+     `laneEnv` values filled in): when it exits 0 the job skips the gap and says so in its log; otherwise, or with no
+     check, it waits as before (#6913). The log ends its steps with `runner: step times: 1 (node) 4.2 s, 2 (pnpm) 51.0 s`.
 3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise`: the supervisor
    validates runner.json with the code it loaded at start.
    Restart the runner by draining it, not by stopping it: `cb runner --drain` (the lead or the owner; it refuses any other seat, and says
@@ -1005,9 +1092,13 @@ session, `cb relay --restart`) exits and its log says `not started:`: that seat 
 the key before the address. A replaced key needs no restart.
 
 **One key per machine, shared by all its seats.** The limits are per key ([README.md](README.md#security-in-one-place)):
-1200 requests a minute and 8 calls at once. Every relay reads its inbox after each board change, so a machine with many
-seats can reach both. A relay sends a refused call again for up to 10 s, then reads again within 30 s, so a refused
-read makes messages late. It sends a refused delivery mark again for up to 75 s, past the per-minute window; a mark
+3600 requests a minute and 8 calls at once. Every relay reads its inbox after each board change, so a machine with many
+seats can reach both. #6669: about 40 seats on dev-vps filled the old 1200 a minute (their commands alone made 180-290 calls
+a minute, and each relay reads up to about 60 times a minute under steady change), so the default is 3600, which fits about
+40 busy seats. A 429 says when to come back (Retry-After): a relay waits that plus a random spread of up to half of it
+again and 1 s, so a machine's relays refused together do not return together, and its log says `board busy (429 ...)`,
+not `check failed`. A refused read is tried again within 10 s, then read again when the 429 said (else within 30 s), so a
+refused read makes messages late. It sends a refused delivery mark again for up to 75 s, past the per-minute window; a mark
 still refused then has the same lines pushed again. What the load test measured, and what it did not, is in the
 [cut-over](#cut-over-workers-off-the-database-3222-s7), "Before the day". If the board's log shows many 429s for a
 machine key, raise `CB_API_RATE` (it moves the per-minute limit only).
