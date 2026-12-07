@@ -76,7 +76,9 @@ function fakeHerdr(o: { down?: string[]; status?: string; start?: (c: Call) => a
     if (a === 'agent' && b === 'list') return o.down?.includes(m ?? 'local') ? { status: 1, stdout: '', stderr: 'machine unreachable' }
       : json({ id: 'cli:agent:list', result: { agents: [...live].map(([name, pane_id]) => ({ name, pane_id, agent: 'claude', agent_status: o.status ?? 'idle' })), type: 'agent_list' } });
     if (a === 'agent' && b === 'get') return live.has(x!) ? json({ result: { agent: { name: x, pane_id: live.get(x!) } } }) : GONE;
-    if (a === 'tab' || (a === 'pane' && b === 'split')) return json({ result: { pane: { pane_id: `p${++panes}` } } });
+    if (a === 'workspace' && b === 'list') return json({ workspaces: [] });
+    if (a === 'workspace' && b === 'create') return json({ tab: { tab_id: 't' + (panes + 1) }, root_pane: { pane_id: 'p' + ++panes } });
+    if (a === 'tab' && b === 'create') return json({ result: { pane: { pane_id: `p${++panes}` } } });
     if (a === 'agent' && b === 'start') { const r = o.start?.(c); live.set(x!, args[args.indexOf('--pane') + 1]!); return r ?? OK; }
     if (a === 'agent' && b === 'prompt' && args[3] === '/exit') live.delete(x!);
     if (a === 'agent' && b === 'prompt') return o.prompt?.(c) ?? OK;
@@ -108,7 +110,10 @@ test('a waiting build card starts a builder', async () => {
   await card(sql);
   const h = fakeHerdr();
   const out = await tick(deps(sup, h.run));
-  assert.ok(has(h.calls, 'tab', 'create'), out.join('\n'));
+  const workspace = h.calls.find((c) => c.args[0] === 'workspace' && c.args[1] === 'create');
+  assert.ok(workspace, out.join('\n'));
+  assert.equal(workspace.args[workspace.args.indexOf('--label') + 1], 'sv-claude-builder-default');
+  assert.ok(has(h.calls, 'tab', 'rename', 't1', 'b1'), out.join('\n'));
   const start = h.calls.find((c) => c.args[0] === 'agent' && c.args[1] === 'start');
   assert.ok(start, out.join('\n'));
   assert.equal(start.m, 'macbook');

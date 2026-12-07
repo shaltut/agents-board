@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { seatKey, seatLockHolder } from './bridge.ts';
 import { HERDR_NAMED } from './relay-seat.ts';
+import { herdrKind } from './agents/herdr-kind.ts';
 
 type Res = { status: number | null; stdout?: unknown; stderr?: unknown; error?: unknown };
 type Run = (m: string | null, args: string[], timeout?: number) => Res;
@@ -77,7 +78,7 @@ const dirKey = (d: string, platform: string) => {
 export function locateSeat(list: unknown, s: { kind: string; name?: string; cwd?: string; platform?: string }): string | null {
   const agents = (list as any)?.result?.agents ?? (list as any)?.agents;
   if (!Array.isArray(agents)) return null;
-  const mine = agents.filter((a: any) => a && a.agent === s.kind && typeof a.pane_id === 'string' && a.pane_id);
+  const mine = agents.filter((a: any) => a && a.agent === herdrKind(s.kind) && typeof a.pane_id === 'string' && a.pane_id);
   if (s.name) return mine.find((a: any) => a.name === s.name)?.pane_id ?? null;
   if (!s.cwd) return null;
   const want = dirKey(s.cwd, s.platform ?? process.platform);
@@ -133,7 +134,7 @@ export function ownPane(o: { pane: string; kind: string; self: Self | null; run:
     } catch { return null; }
   };
   if (listed && holds(pane) !== false) return { pane };
-  const order = [...new Set([...showing, ...ids((p) => p.agent === o.kind), ...ids(() => true)])];
+  const order = [...new Set([...showing, ...ids((p) => p.agent === herdrKind(o.kind)), ...ids(() => true)])];
   let sure = true;
   for (const id of order) {
     const h = holds(id);
