@@ -1082,12 +1082,14 @@ declare a text := cb.set_actor(actor); p text := cb.ensure_project(project); new
 begin
   if coalesce(trim(title), '') = '' then raise exception 'title is required'; end if;
   -- #6756: cb add and cb bug ask (the pollers and the dashboard do not): an open card of the project that names the same
-  -- test file or job is the same failure. Only open cards are read, each first narrowed by a plain strpos of a key
+  -- test file or job is the same failure. Only open cards are read, each card's keys once
   if dup_check then
     keys := cb._dup_keys(title || ' ' || coalesce(body, ''));
     if cardinality(keys) > 0 then
+      -- two seats filing the same failure at once: the second waits for the first to commit, then sees its card (a
+      -- statement of its own, so the lookup's snapshot is taken after the wait)
+      perform pg_advisory_xact_lock(hashtextextended('cb.dup-card:' || p, 0));
       select * into dup from cb.tasks t where t.project = p and t.status not in ('done', 'cancelled')
-        and exists (select 1 from unnest(keys) k where strpos(lower(t.title || ' ' || t.body), regexp_replace(k, '^job ', '')) > 0)
         and cb._dup_keys(t.title || ' ' || t.body) && keys
         order by t.id limit 1;
       if found then

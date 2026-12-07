@@ -47,6 +47,25 @@ test('a runner job an open card names is a duplicate too', async () => {
   assert.equal(cb(['bug', 'demo', 'main red', '-b', 'see job #401000']).status, 0, 'another job number');
 });
 
+test('two filings of the same failure at once: the second waits for the first and names its card', async () => {
+  const sql = await db();
+  const file = (q: any, title: string) => q`select cb.task_add(project => 'demo', title => ${title}, status => 'next', dup_check => true)`;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let firstId = 0;
+  const a = sql.begin(async (tx: any) => { firstId = Number((await file(tx, 'red: test/race.test.ts'))[0].task_add); await gate; });
+  while (!firstId) await new Promise((r) => setTimeout(r, 20));
+  let settled = false;
+  const b = file(sql, 'again test/race.test.ts').then(() => 'filed', (e: any) => String(e.message)).finally(() => { settled = true; });
+  await new Promise((r) => setTimeout(r, 500));
+  const waited = !settled;
+  release(); // before any assert: an open transaction would hold the pool's end forever
+  await a;
+  assert.ok(waited, 'the second filing waits while the first is not committed');
+  assert.match(await b, new RegExp(`looks like #${firstId} `));
+  assert.equal(Number((await sql`select count(*)::int n from cb.tasks where title like '%race.test.ts'`)[0].n), 1);
+});
+
 test('a done or cancelled card, another project, another file and an internal add do not count', async () => {
   const sql = await db();
   await add(sql, 'old test/a.test.ts failure', '', 'demo', 'done');
