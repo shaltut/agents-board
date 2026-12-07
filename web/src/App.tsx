@@ -25,6 +25,7 @@ import { Pages } from '@/views/Pages'
 import { Goals } from '@/views/Goals'
 import { Settings } from '@/views/Settings'
 import { Runners } from '@/views/Runners'
+import { Roles } from '@/views/Roles'
 import { TagChip, TypeChip } from '@/components/Chips'
 import { StateBanner } from '@/components/projects/StateBanner'
 
@@ -58,7 +59,7 @@ function GuestLive({ user }: { user: User }) {
  *  address shows Today. */
 const SCREENS: Partial<Record<View, ComponentType<{ route: Route }>>> = {
   today: Today, questions: Today, board: Board, backlog: Backlog, sessions: Sessions, huddles: Huddles, history: History,
-  people: People, epics: Epics, memory: Memory, goals: Goals, settings: Settings, runners: Runners, pages: Pages,
+  people: People, epics: Epics, memory: Memory, goals: Goals, settings: Settings, runners: Runners, pages: Pages, roles: Roles,
 }
 
 export default function App() {

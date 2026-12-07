@@ -135,9 +135,13 @@ test('Load the new texts lists the roles whose saved text differs from the relea
   assert.match(page, /get<Record<string, string>>\('\/api\/role-text-seeds'\)/);
   const settings = readFileSync(join(root, 'web', 'src', 'views', 'Settings.tsx'), 'utf8');
   assert.match(settings, /<ProjectRoleText project=\{project\} name=\{name\} \/>/, 'the project part sits in the Role text tab');
-  // #6853: the texts every project shares are board-wide, so they sit on the Projects list, not on one project's page
+  // #6853: the texts every project shares are board-wide, not on one project's page; #6854 (page v6, 2.7): they and the
+  // role library sit on the Roles page, which the Projects list links to
   assert.doesNotMatch(settings, /<RoleTexts \/>/);
-  assert.match(readFileSync(join(root, 'web', 'src', 'components', 'projects', 'ProjectsList.tsx'), 'utf8'), /<RoleTexts \/>/);
+  const rolesPage = readFileSync(join(root, 'web', 'src', 'views', 'Roles.tsx'), 'utf8');
+  assert.match(rolesPage, /<RoleTexts \/>/);
+  assert.match(rolesPage, /<RoleLibrary \/>/);
+  assert.match(readFileSync(join(root, 'web', 'src', 'components', 'projects', 'ProjectsList.tsx'), 'utf8'), /href=\{href\(\{ view: 'roles' \}\)\}/);
 });
 
 test('Project settings is owner-only: registered as a screen, hidden from another admin, shown to the owner', () => {
