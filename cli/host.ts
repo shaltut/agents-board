@@ -124,14 +124,20 @@ function volumes(folders: Record<string, string>): Record<string, string> {
   return out;
 }
 
+/** A board by where it is (scheme, host, port, database), never its credentials. */
+function boardId(url = ''): string {
+  try { const u = new URL(url); return `${u.protocol}//${u.host}${u.pathname}`; } catch { return url ? 'unparsed' : ''; }
+}
+
 /** #6867: a relay's turn at its machine's reading. A state file per machine (temp folder) keeps it to one every 5 minutes
  *  whichever relay asks, and holds the CPU times, so the busy share is since the machine's last reading. Never throws. */
 export async function reportHost(o: {
   machine: string; cwd: string; send: (reading: object) => Promise<unknown>; stateDir?: string; now?: number;
+  board?: string; // the board's URL: each board gets its own turn (a test relay on a test database never takes the live one's)
   processes?: () => Promise<Proc[]>; worktrees?: () => Promise<string[]>;
 }): Promise<string> {
   const now = o.now ?? Date.now(), dir = o.stateDir ?? join(os.tmpdir(), 'cb-host');
-  const file = join(dir, `${createHash('sha1').update(o.machine.trim().toLowerCase()).digest('hex').slice(0, 16)}.json`);
+  const file = join(dir, `${createHash('sha1').update(`${o.machine.trim().toLowerCase()}\0${boardId(o.board)}`).digest('hex').slice(0, 16)}.json`);
   let last: { at?: number; cpu?: Cpu } = {};
   try { last = JSON.parse(readFileSync(file, 'utf8')); } catch {}
   if (last.at && now - last.at < GAP_MS && now >= last.at) return 'too soon';

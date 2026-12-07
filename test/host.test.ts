@@ -114,3 +114,15 @@ test('review: host lines print numbers only where numbers belong, and no control
   assert.doesNotMatch(d, /\u001b|lots|many/);
   assert.match(d, /largest: a\[31mb ×\? 1 MB/);
 });
+
+test('review: the 5-minute turn is per machine AND board: a test relay on another database never takes the live board\'s reading', async () => {
+  const { reportHost } = await import('../cli/host.ts');
+  const stateDir = mkdtempSync(join(tmpdir(), 'cb-host-state-'));
+  try {
+    const sent: string[] = [];
+    const o = (board: string) => ({ machine: 'box', board, cwd: tmpdir(), stateDir, now: 2_000_000, send: async () => { sent.push(board); }, processes: async () => [], worktrees: async () => [] });
+    assert.equal(await reportHost(o('postgres://127.0.0.1:5434/claude_board_test_x')), 'sent');
+    assert.equal(await reportHost(o('https://board.example')), 'sent', 'another board: its own turn');
+    assert.equal(await reportHost(o('https://board.example')), 'too soon');
+  } finally { rmSync(stateDir, { recursive: true, force: true }); }
+});
