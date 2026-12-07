@@ -9038,11 +9038,48 @@ function revealedByLine(text, shell) {
   return text.split('\n').map((line) => (/["'`\\]|\$[({]/.test(line) ? revealed(line, shell) : line)).join('\n');
 }
 
+// #6932: bash 5.3 runs ${ cmd; } and ${|cmd;} (an open brace and a space, tab, newline or |) in the current shell, in double quotes too. The rules
+// read $( ) for every command and ${ } for some, so a second reading writes each such group as $( ): judged beside the first, it only adds
+// refusals. One pass over the text with a stack of what is open (a double quote, a group, a brace, a parenthesis, a $( )): a quote that does
+// not close, or a brace that does not match, leaves the rest of that group's openers changed and its closers as they are, which is still read
+const FUNSUB = /\$\{[ \t\n|]/;
+const FUNSUB_OPEN = /\$\{(?=[ \t\n|])/g;
+function funsubRead(text) {
+  if (!FUNSUB.test(text)) return text;
+  let out = '', from = 0, lost = false;
+  const stack = []; // 'q' double quote, 'f' ${ cmd; } group, 'g' a brace, 'p' a parenthesis or $( )
+  const put = (a, b, value) => { out += text.slice(from, a) + value; from = b; };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i], top = stack[stack.length - 1];
+    if (c === '\\') i++;
+    else if (top === 'q' && c === '"') stack.pop();
+    else if (c === '"') stack.push('q');
+    else if (top !== 'q' && ((c === '$' && text[i + 1] === "'") || (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') || (c === '#' && (i === 0 || ' \t\n;&|('.includes(text[i - 1]))))) {
+      lost = true; // an ANSI-C string, a here-document or a comment: the quotes after it may pair otherwise than this walk reads them
+      break;
+    } else if (top !== 'q' && c === "'") {
+      const e = text.indexOf("'", i + 1);
+      if (e < 0) { lost = true; break; }
+      i = e;
+    } else if (c === '$' && text[i + 1] === '{') {
+      if (' \t\n|'.includes(text[i + 2] ?? 'x')) { put(i, i + 2, '$('); stack.push('f'); } else stack.push('g');
+      i++;
+    } else if (c === '$' && text[i + 1] === '(') { stack.push('p'); i++; }
+    else if (top === 'q') continue;
+    else if (c === '{') stack.push('g');
+    else if (c === '(') stack.push('p');
+    else if (c === '}' && top === 'f') { put(i, i + 1, ')'); stack.pop(); }
+    else if (c === '}' && top === 'g') stack.pop();
+    else if (c === ')' && top === 'p') stack.pop();
+  }
+  // where the walk lost step, every later opener is a $( (R2, PR 542): fail closed, as the backtick walk does
+  return out + (lost ? text.slice(from).replace(FUNSUB_OPEN, '$(') : text.slice(from));
+}
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   // #6375: where the tool itself is PowerShell (psTool: the Claude PowerShell tool, OpenCode's powershell tool; never a shim's
   // guess from the platform, whose command may run under bash), a single-quoted here-string is written as the '...' string it is
   const ps = req?.tool === 'shell' && req.shell === 'powershell' && req.psTool === true && typeof req.command === 'string';
-  const once = (r) => { try { return evaluateOne(ps ? { ...r, command: psHereStrings(r.command) } : r); } finally { fedWhole = false; stripLast = null; stripShell = null; seatCaps = null; } };
+  const once = (r) => { try { return evaluateFunsub(ps ? { ...r, command: psHereStrings(r.command) } : r); } finally { fedWhole = false; stripLast = null; stripShell = null; seatCaps = null; } };
   const first = once(req);
   const plain = first?.allow && req?.tool === 'shell' && typeof req.command === 'string' ? psBracedPlain(req.command) : null;
   if (plain === null) return first;
@@ -9132,6 +9169,17 @@ function psHereStrings(text) {
     }
   }
   return out + text.slice(from);
+}
+// #6932: bash 5.3's ${ cmd; } group runs cmd: an allowed text holding one is judged again with each read as $( cmd; ), and a
+// refusal of either reading stands
+function evaluateFunsub(req) {
+  const first = evaluateOne(req);
+  const command = req?.command;
+  if (!first.allow || typeof command !== 'string' || !FUNSUB.test(command)) return first;
+  const read = funsubRead(command);
+  if (read === command) return first;
+  const second = evaluateOne({ ...req, command: read });
+  return second.allow ? first : second;
 }
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
