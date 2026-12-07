@@ -20,3 +20,18 @@ test('#6996: filter shell commands get the same role check as a typed command', 
     }
   }
 });
+
+test('#6996: awk pipes run commands and quoted sed last-line addresses are literal', () => {
+  for (const role of ['builder', 'reviewer']) {
+    const allowed = (command: string) => evaluate({ tool: 'shell', command, role, shell: 'bash' }).allow;
+    for (const command of [
+      `awk 'BEGIN {print "date" | "sh"}'`, `gawk 'BEGIN {printf "date" |& "bash"}'`,
+      `awk '{print $0 | target}'`, `awk '{source | getline x}'`, `sed -n "$p" file`, 'sed $d file',
+    ]) assert.equal(allowed(command), false, command);
+    for (const command of ['git status', 'gh pr merge 5']) {
+      assert.equal(allowed(`awk 'BEGIN {"${command}" | getline line}'`), allowed(command));
+    }
+    for (const command of [`awk '{print "x" > "file"}'`, `awk '{print "x" | "wc -l"}'`,
+      "sed '$d' file", "sed -n '$p' file", "sed --expression='$d' file"]) assert.equal(allowed(command), true, command);
+  }
+});
