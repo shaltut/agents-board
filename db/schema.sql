@@ -4665,6 +4665,7 @@ drop function if exists cb._kept cascade;
 drop function if exists cb._for_fits cascade;
 drop function if exists cb._claimable_any cascade;
 drop function if exists cb._gated cascade;
+drop function if exists cb._gated_why cascade;
 drop function if exists cb._wip cascade;
 drop function if exists cb._wip_held cascade;
 drop function if exists cb._wip_refuse cascade;
@@ -5569,8 +5570,18 @@ end $$;
 
 -- #5235: a card the lead parked: tagged gated, or a title that starts with [GATED]. Never handed out by cb next, cb start,
 -- the relay's offers or cb tick; its assignee keeps it. A card that only mentions the word in its title is no parked card.
-create function cb._gated(t cb.tasks) returns boolean language sql immutable as $$
-  select 'gated' = any(t.labels) or t.title ~* '^\s*\[gated\]'
+-- #6888: and the cards that are no one seat's work: tagged parked, umbrella or plan, or a card whose subtasks are open (#6848).
+-- Why it is parked, as cb next names it ("#3739: parked (gated)"), or null.
+create function cb._gated_why(t cb.tasks) returns text language sql stable as $$
+  select case when 'gated' = any(t.labels) or t.title ~* '^\s*\[gated\]' then 'gated'
+              when 'parked' = any(t.labels) then 'parked'
+              when 'umbrella' = any(t.labels) then 'umbrella'
+              when 'plan' = any(t.labels) then 'plan'
+              when exists (select 1 from cb.tasks c where c.parent_id = t.id and c.status not in ('done', 'cancelled')) then 'open subtasks'
+         end
+$$;
+create function cb._gated(t cb.tasks) returns boolean language sql stable as $$
+  select cb._gated_why(t) is not null
 $$;
 
 -- Everything but the for: labels and the parked mark (#4593 split the labels out: cb._for_skipped names what only a label
@@ -5618,7 +5629,7 @@ $$;
 -- F7: never a card its role could not take anyway), as "#660: waiting for a Codex seat" (at most 5), or null.
 -- #5235: and the parked (gated) cards it passed, as "#3739: parked (gated)"
 create function cb._for_skipped(project text, a text) returns text language sql stable as $$
-  select string_agg(case when cb._gated(t) then format('#%s: parked (gated)', t.id)
+  select string_agg(case when cb._gated(t) then format('#%s: parked (%s)', t.id, cb._gated_why(t))
                          else format('#%s: waiting for %s', t.id, cb._agents_words(cb._for_agents(t.labels))) end, ', ' order by t.id)
     from (select t.* from cb.tasks t where t.status = 'next' and t.project = $1
             and (cb._gated(t) and (t.assignee is null or t.assignee = $2) and cb._claimable_role(t, $2)
