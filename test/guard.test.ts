@@ -2,11 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, rootTargetAt, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
+import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, rootTargetAt, scriptReader, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
 import { parseClaudeInput, runClaudeShim } from '../kit/guard/shim-claude.mjs';
 import { runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { runOpencodeShim } from '../kit/guard/shim-opencode.mjs';
@@ -4306,6 +4306,30 @@ test('#4852: a script the reader cannot open is refused', () => {
   for (const command of bad) assert.equal(evaluate({ tool: 'shell', command, role: 'builder', readScript, protectedBranches: ['main'] }).allow, false, command);
   assert.equal(evaluate({ tool: 'shell', command: 'bash old.sh', role: 'builder', readScript }).allow, true);
   assert.equal(evaluate({ tool: 'shell', command: 'bash ok.sh < /dev/null', role: 'builder', readScript }).allow, true);
+});
+
+// PR 618 review (R1, HIGH): the reader resolved ~ as a folder named ~ under the cwd, so every script under the home folder read as
+// missing and was refused (source ~/.bashrc). A leading ~ is the home folder: a real one is read and judged, a missing one refused.
+// (LOW) bash -n reads a script and runs nothing: a missing one named only there is no script that will run
+test('#4852: the reader reads ~ as the home folder; bash -n of a missing script runs nothing', () => {
+  const home = mkdtempSync(join(tmpdir(), 'cb-4852-home-')), cwd = mkdtempSync(join(tmpdir(), 'cb-4852-cwd-'));
+  try {
+    writeFileSync(join(home, '.bashrc'), 'echo hi\n');
+    writeFileSync(join(home, '.profile'), 'echo hi\n');
+    writeFileSync(join(home, 'x.sh'), 'echo hi\n');
+    writeFileSync(join(home, 'merge.sh'), 'gh pr merge 5\n');
+    const readScript = scriptReader(cwd, { readFileSync, statSync, resolve, homedir: () => home });
+    const ask = (command: string) => evaluate({ tool: 'shell', command, role: 'builder', shell: 'bash', readScript, protectedBranches: ['main'] }).allow;
+    const wrong: string[] = [];
+    for (const c of ['. ~/.bashrc', 'source ~/.bashrc', 'source ~/.profile && echo ok', 'bash ~/x.sh', 'bash -n scripts/missing.sh', 'sh -n ~/nope.sh'])
+      if (!ask(c)) wrong.push(`must allow: ${c}`);
+    for (const c of ['bash ~/nope.sh', 'source ~/nope.sh', 'bash ~/merge.sh', 'bash -n ok.sh; bash scripts/missing.sh', 'bash -n scripts/missing.sh && bash scripts/missing.sh'])
+      if (ask(c)) wrong.push(`must refuse: ${c}`);
+    assert.deepEqual(wrong, []);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
 
 test('#4852: a long run of words, numbers, assignments and options before a run is read in linear time', () => {
