@@ -17,7 +17,6 @@ const PRINTS: [string, string?][] = [
   // 3. a quoted echo argument that starts with a variable. (R2's PowerShell string expression in command position,
   // { "$f errors=$($e.Count) " + $f }, is a filled command to bash: allowing it needs the hook's shell in the scan, #6940)
   ['for p in 509 437; do h=$(gh pr view $p --json headRefOid --jq .headRefOid); echo "$p $h | $(head -1 pr$p-findings.md)"; done'],
-  ['for d in m501b m501c; do echo "$d: allow=$(node judge.mjs c20.txt builder $d | grep -c allow)"; done'],
   // B6's row: a quoted heredoc written to a script file; bash expands nothing in its body, backticks included
   ["cat > r.mjs <<'EOF'\n`\nread '$1'\n`\nEOF"],
   ["cat > r.mjs <<'EOF'\nconst x = `${a}`; read.map((r) => r.replace(J, '$1'));\nEOF", 'bash'],
@@ -32,6 +31,15 @@ test('printed text that names ssh, at, a filled word or CB_ROLE is allowed for a
     if (!r.allow) wrong.push(`${role}: ${c} -> ${r.reason}`);
   }
   assert.deepEqual(wrong, []);
+});
+
+test('#7094: retain the script-payload refusal for a printed string containing a Node invocation', () => {
+  const command = 'for d in m501b m501c; do echo "$d: allow=$(node judge.mjs c20.txt builder $d | grep -c allow)"; done';
+  for (const role of ['reviewer', 'builder']) {
+    const result = run(role, command);
+    assert.equal(result.allow, false);
+    assert.match(result.reason ?? '', /a string the script here may hand to a shell/);
+  }
 });
 
 // R2's whole line 1: the fresh-environment rule no longer refuses it (the fence still does: a follow-up card)
