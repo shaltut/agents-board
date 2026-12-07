@@ -6463,7 +6463,7 @@ const MAX_LAYERS = 8;
 const SHELLISH = /^(?:bash|sh|zsh|dash|ksh|ash|busybox|su|pwsh|powershell|cmd|eval|iex|invoke-expression|xargs|ssh|sudo|env|exec|nohup|time|timeout|stdbuf|watch|script|flock)(?:\.exe|\.cmd)?$/i;
 const PS_SHELL = /^(?:pwsh|powershell)(?:\.exe)?$/i;
 const EVALS = /^(?:eval|iex|invoke-expression)$/i;
-const ARG_CODE_SHELLS = new Set([...SHELL_PLAIN, 'pwsh', 'powershell', 'eval', 'iex', 'invoke-expression']);
+const ARG_CODE_SHELLS = new Set([...SHELL_PLAIN, 'pwsh', 'powershell', 'eval', 'iex', 'invoke-expression', 'ssh']);
 const ARG_VALUE = /[$\x60]/;
 const ARG_CODE = 'a shell argument supplies executable code: use a fixed script and pass the arguments to it as data';
 function positionalCode(text, script = false) {
@@ -6481,14 +6481,23 @@ function positionalCode(text, script = false) {
   // Outside a helper, unrelated setup in a script can use its own variables.
   const input = definition || /\b\w+=["']?\$\{?(?:\d|[@*]|args\b)/i.test(command) ? ARG_VALUE : /\$\{?(?:\d|[@*]|args\b)/i;
   if (command.includes('|') || command.includes('<<<')) {
-    const fed = stdinFed(command, segments);
-    if (segments.some(([seg], k) => fed(k) && input.test(seg))) return ARG_CODE;
+    // The xargs replacement word can contain braces which SEGMENT reads as group boundaries.
+    for (const text of command.includes('{}') ? [command, command.replaceAll('{}', '__item__')] : [command]) {
+      const parts = text === command ? segments : [...text.matchAll(SEGMENT)];
+      const fed = stdinFed(text, parts);
+      if (parts.some(([seg], k) => fed(k) && input.test(seg))) return ARG_CODE;
+    }
   }
   // WORD splits unquoted braces. Keep a braced positional in the same word as its dollar.
   const view = command.replace(/\$\{(\d+|[@*]|args)\}/gi, '$$$1');
   return scanCommands(view, ARG_CODE_SHELLS, (w, i) => {
     const raw = w.seg.match(WORD) ?? [], name = cmdName(w[i]);
     const args = raw.slice(i + 1);
+    if (name === 'ssh') {
+      let host = i + 1;
+      while (host < w.length && w[host].startsWith('-')) host += SSH_ARG.has(w[host]) ? 2 : 1;
+      return raw.slice(host + 1).some((arg) => input.test(arg)) ? ARG_CODE : null;
+    }
     if (EVALS.test(name)) return args.some((arg) => input.test(arg)) ? ARG_CODE : null;
     const flag = w.findIndex((word, k) => k > i && (isCFlag(word) || /^-[a-z]*e$|^--eval$/i.test(word)));
     if (flag < 0) return null;
