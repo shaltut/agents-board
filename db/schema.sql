@@ -4181,10 +4181,26 @@ begin
      and (coalesce(include_old, false) or m.status in ('active', 'proposed'))), '[]');
 end $$;
 
-create function cb.mem_show(id text) returns jsonb language plpgsql stable as $$
+-- #6795: Q12 (or q12) is a question: it, its answer, the options the answer picked, who answered and when, and the memory the
+-- answer made. Only a seat of the question's project reads it (a question may hold anything) or the dashboard; a session
+-- cannot read as ahmed (cb.not_ahmed). A plain number is a memory id as before. Read-only.
+create function cb.mem_show(id text, actor text default null) returns jsonb language plpgsql stable as $$
 #variable_conflict use_variable
-declare m cb.memories;
+declare m cb.memories; q cb.questions; a text := nullif(trim(actor), '');
 begin
+  if trim(coalesce(id, '')) ~* '^q[0-9]+$' then
+    select * into q from cb.questions x where x.id = substr(trim(id), 2)::bigint;
+    if q.id is null then raise exception 'question Q% not found', substr(trim(id), 2)::bigint; end if;
+    if not (cb._is_dashboard() or (a is not null and not cb.ahmed_like(a) and cb.session_project_of(a) = q.project)) then
+      raise exception 'question Q% is not in your project: cb mem show Q<n> reads the questions of the project your session is bound to', q.id;
+    end if;
+    return jsonb_build_object('id', q.id, 'project', q.project, 'task_id', q.task_id, 'asked_by', q.asked_by, 'body', q.body,
+      'context', q.context, 'options', q.options, 'multi', q.multi, 'status', q.status, 'answer', q.answer,
+      'answered_by', q.answered_by, 'answered_at', q.answered_at, 'created_at', q.created_at,
+      'picked', case when q.answer is null then '[]'::jsonb else to_jsonb(cb._picked(q.options, q.answer, q.multi)) end,
+      'memories', coalesce((select jsonb_agg(jsonb_build_object('id', x.id, 'kind', x.kind, 'status', x.status, 'title', x.title) order by x.id)
+                              from cb.memories x where x.source ->> 'question_id' = q.id::text and cb._mem_visible(x)), '[]'));
+  end if;
   select * into m from cb.memories x where x.id = cb.norm_mem(id);
   if not cb._mem_visible(m) then raise exception 'memory M% not found', m.id; end if;
   -- why it was retired: the relay leaves an order-shaped reason out and points here
