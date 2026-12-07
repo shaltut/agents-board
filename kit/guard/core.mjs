@@ -6464,29 +6464,38 @@ const SHELLISH = /^(?:bash|sh|zsh|dash|ksh|ash|busybox|su|pwsh|powershell|cmd|ev
 const PS_SHELL = /^(?:pwsh|powershell)(?:\.exe)?$/i;
 const EVALS = /^(?:eval|iex|invoke-expression)$/i;
 const ARG_CODE_SHELLS = new Set([...SHELL_PLAIN, 'pwsh', 'powershell', 'eval', 'iex', 'invoke-expression']);
-const ARG_VALUE = /\$\{?(?:\d|[@*]|args\b)/i;
+const ARG_VALUE = /[$\x60]/;
 const ARG_CODE = 'a shell argument supplies executable code: use a fixed script and pass the arguments to it as data';
 function positionalCode(text, script = false) {
-  if (!ARG_VALUE.test(text) || !HAS_C_FLAG.test(text)) return null;
+  if (!ARG_VALUE.test(text)) return null;
   const command = stripMessages(text);
   if (!ARG_VALUE.test(command)) return null;
   // An imported function or generated source carries its own code inside a data word.
-  if (/\bBASH_FUNC_[^\s=]+%%=/.test(command) || [...command.matchAll(SEGMENT)].some(([seg]) => sourcesInput(seg))) return ARG_CODE;
+  if (/\bBASH_FUNC_[^\s=]+%%=/.test(command)) return ARG_CODE;
+  const generated = /(?:\bsource\b|(?:^|\s)\.)\s/i.test(command);
+  if (!script && !generated && !STAND_IN.test(command) && !/\bfunction\b/i.test(command)) return null;
+  const segments = [...command.matchAll(SEGMENT)];
+  if (generated && segments.some(([seg]) => sourcesInput(seg))) return ARG_CODE;
   if (!script && !STAND_IN.test(command) && !/\bfunction\b/i.test(command)) return null;
+  if (command.includes('|') || command.includes('<<<')) {
+    const fed = stdinFed(command, segments);
+    if (segments.some(([seg], k) => fed(k) && ARG_VALUE.test(seg))) return ARG_CODE;
+  }
   // WORD splits unquoted braces. Keep a braced positional in the same word as its dollar.
   const view = command.replace(/\$\{(\d+|[@*]|args)\}/gi, '$$$1');
   return scanCommands(view, ARG_CODE_SHELLS, (w, i) => {
     const raw = w.seg.match(WORD) ?? [], name = cmdName(w[i]);
     const args = raw.slice(i + 1);
-    if (!args.some((arg) => ARG_VALUE.test(arg))) return null;
-    if (EVALS.test(name)) return ARG_CODE;
-    const flag = w.findIndex((word, k) => k > i && isCFlag(word));
+    if (EVALS.test(name)) return args.some((arg) => ARG_VALUE.test(arg)) ? ARG_CODE : null;
+    const flag = w.findIndex((word, k) => k > i && (isCFlag(word) || /^-[a-z]*e$|^--eval$/i.test(word)));
     if (flag < 0) return null;
+    if (w.slice(0, i).some((word) => cmdName(word) === 'xargs')) return ARG_CODE;
     if (PS_SHELL.test(name)) return args.slice(flag - i).some((arg) => ARG_VALUE.test(arg)) ? ARG_CODE : null;
     const marked = args.map((arg) => maskLiteral(arg));
+    if (!SHELL_PLAIN.has(name)) return ARG_VALUE.test(marked[flag - i] ?? '') ? ARG_CODE : null;
     const code = shellStrings([name, ...marked.map(unquote)], [name]);
     return marked.some((arg, k) => code[k + 1] && ARG_VALUE.test(arg)) ? ARG_CODE : null;
-  }, runnerArg);
+  }, runnerArg, (_w, names, i) => ARG_CODE_SHELLS.has(names[i]) || INTERPRETER_NAME.test(names[i]));
 }
 const ANSI_CHAR = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', f: '\f', v: '\v', '\\': '\\', '\'': '\'', '"': '"', '?': '?' };
 const WORD_END = new Set([' ', '\t', '\r', '\n', ';', '&', '|', '(', ')', '<', '>']);
