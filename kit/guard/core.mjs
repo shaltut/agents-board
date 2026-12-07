@@ -5644,7 +5644,8 @@ const STARTUP_LOCATION = new RegExp(PATH_START + String.raw`(?:(?:${USER_HOME})$
 const STARTUP_FILE = new RegExp(FENCE_LEAD + `(?:${HOME_STARTUP_NAME}|${PS_PROFILE_NAME})` + FENCE_END, 'ig');
 const STARTUP_HINT = /profile|\.bash|\.z(?:sh|log)/i;
 const CHANGES_PATH = /(?:^|[\s;&|()\\/])(?:cd|chdir|pushd|popd|(?:set|push|pop)-location|sl|ln)(?![\w.-])/i;
-function startupPath(text, relativeUnknown) {
+const DIRECTORY_OPTION = new RegExp(String.raw`(?:^|\s)(?:-[0iv]*C|(?:${ENV_LONG_CHDIR}|--directory)(?=[=\s]|$))`);
+function startupPath(text, relativeUnknown, cwd) {
   if (!STARTUP_HINT.test(text)) return false;
   if (STARTUP_LOCATION.test(text)) return true;
   for (const match of text.matchAll(STARTUP_FILE)) {
@@ -5653,7 +5654,10 @@ function startupPath(text, relativeUnknown) {
     let from = match.index;
     while (from > 0 && !/[\s"'=;&|<>]/.test(text[from - 1])) from--;
     const parent = text.slice(from, match.index);
-    if (relativeUnknown && !/^(?:\/|[a-z]:[\\/]|\\\\)/i.test(parent)) return true;
+    if (!/^(?:\/|[a-z]:[\\/]|\\\\)/i.test(parent)) {
+      if (relativeUnknown) return true;
+      if (cwd && STARTUP_LOCATION.test(canonical((parent + match[0]).replace(/\\/g, '/'), cwd))) return true;
+    }
     if (!parent || /[\x24%!*?\[\]{}`()]|(?:^|[\\/])\.{1,2}$/.test(parent)) return true;
   }
   return false;
@@ -5714,7 +5718,7 @@ const forms = (t) => {
   return out;
 };
 const systemPath = (t) => forms(t).some((f) => SYSTEM_FENCE.test(f));
-const matchesFence = (t, relativeUnknown) => forms(t).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+const matchesFence = (t, relativeUnknown, cwd) => forms(t).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
 const fencePath = (t) => matchesFence(t, false);
 // also: a relative name that is in the fence from where the shell is
 function redirects(seg, anyTarget, guardedPath, also = null) {
@@ -6912,7 +6916,10 @@ function fenceWriteOne(command, statements = false, cwd = null) {
   if (!stands && !RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
   // A directory change or link can change what a relative startup path denotes across segments.
-  const guardedPath = CHANGES_PATH.test(noEscapes(noQuotes(text))) ? (t) => matchesFence(t, true) : fencePath;
+  const plain = noEscapes(noQuotes(text));
+  const relativeUnknown = CHANGES_PATH.test(plain) || DIRECTORY_OPTION.test(plain);
+  const here = standingIn(cwd);
+  const guardedPath = here || relativeUnknown ? (t) => matchesFence(t, relativeUnknown, here) : fencePath;
   if (!statements && GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
   // #5094: before the whole text is asked for a fence path, as a quoted blank can hide one from it
   if (!statements && spelledRedirect(text, spelledAs(RAW_HINT, guardedPath))) return FENCE;
