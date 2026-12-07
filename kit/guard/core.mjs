@@ -75,6 +75,7 @@ const PS_STRING_BODY = /(?:\\.|[^"\\$`])*/y;
 const MESSAGE_HEAD = String.raw`\bcb(?:\.ts)?[ \t]+(?:--as[ \t]+\S+[ \t]+)?(?:(?:tell|ask|log|add|bug|done|move|fail|pass|edit|block|reply|broadcast)|(?:huddle[ \t]+(?:open|say|close)|mem[ \t]+add))\b|\bgit(?:[ \t]+-C[ \t]+(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^\s"']+))?[ \t]+commit\b|\bgh[ \t]+pr[ \t]+(?:create|comment|review)\b|\bherdr(?:[ \t]+--machine[ \t]+\S+)?[ \t]+agent[ \t]+prompt\b`;
 const MESSAGE_AT = new RegExp(MESSAGE_HEAD, 'g');
 const ARG_BLANKS = /[ \t]+/y;
+const ARG_BLANKS_JOINED = /(?:[ \t]|\\\n)+/y; // under bash a backslash and LF between arguments join them (#6859); backslash CR LF does not: GNU bash escapes the CR
 const ARG_PIECE = new RegExp(String.raw`(${QUOTED})|\\.|[^\s;&|"'\\]+`, 'y'); // a quoted run, an escaped pair or bare text
 // Only a quoted-delimiter heredoc is literal; an unquoted <<EOF body is expanded by the shell. A header line holds <<'ID'
 // or <<"ID" (<<- too); its body runs to the first later line holding only ID (blanks around it allowed), which may be the
@@ -173,7 +174,7 @@ function bashReader(text) {
           PLAIN_TAIL.lastIndex = i;
           if (PLAIN_TAIL.test(text)) plainTo = PLAIN_TAIL.lastIndex; else lost();
         }
-        if (c === '\\') { BARE_ESCAPE.lastIndex = i; if (BARE_ESCAPE.test(text)) { i += 2; continue; } }
+        if (c === '\\') { BARE_ESCAPE.lastIndex = i; if (BARE_ESCAPE.test(text)) { i += 2; continue; } const j = joinLen(text, i); if (j) { i += j; continue; } }
         if (c === '(') push(c);
         else if (c === ')') { if (open.length) close(); else lost(); }
         else if (c !== '\r' && !PLAIN_CODE.test(c)) lost();
@@ -408,6 +409,12 @@ export function stripMessages(cmd, inner = false) {
   return out;
 }
 let fedWhole = false; // F5
+// #6859: the hook says the shell is bash: a backslash before a line end is then a line continuation, in the arguments of a message command too.
+// PowerShell (or no shell named) has no such thing: there the next line is a command of its own, so there it stays read as fed. Set by evaluate
+let bashOnly = false;
+// how many characters a backslash at k and the LF after it take, when it is a continuation here: 0 when it is not (a CR before the LF is an
+// escaped CR to GNU bash on Linux, and the next line runs: PR 503 review)
+const joinLen = (text, k) => (!bashOnly || text[k] !== '\\' ? 0 : text[k + 1] === '\n' ? 2 : 0);
 function fedOf(cmd) { // F5: the whole command's verdict
   const docs = [];
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (writesText(line, startsAt) ? `${line}\n${id}` : all), docs);
@@ -456,8 +463,9 @@ function groupEnd(text, from) {
     if (!m) return -1;
     const k = m.index, c = m[0];
     if (c === '\\') {
-      if (BACKSLASH_AMBIGUOUS.test(text[k + 1] ?? '\n') && !SQ_IDIOM(text, k)) return -1;
-      i = k + 2;
+      const j = joinLen(text, k);
+      if (!j && BACKSLASH_AMBIGUOUS.test(text[k + 1] ?? '\n') && !SQ_IDIOM(text, k)) return -1;
+      i = k + (j || 2);
     } else if (c === '"' || c === "'") {
       const re = c === '"' ? DQ : SQ;
       re.lastIndex = k;
@@ -505,8 +513,9 @@ function afterArgs(text, from, strict, sink, files = true) {
     if (!m) return { sep: 'end', at: text.length };
     const k = m.index, c = m[0];
     if (c === '\\') {
-      if (BACKSLASH_AMBIGUOUS.test(text[k + 1] ?? '\n') && !SQ_IDIOM(text, k)) return { sep: 'open' };
-      i = k + 2;
+      const j = joinLen(text, k);
+      if (!j && BACKSLASH_AMBIGUOUS.test(text[k + 1] ?? '\n') && !SQ_IDIOM(text, k)) return { sep: 'open' };
+      i = k + (j || 2);
     } else if (c === "$'") return { sep: 'open' }; // $'...' may hold an escaped quote: not followed
     else if (c === '"' || c === "'") {
       const re = c === '"' ? DQ : SQ;
@@ -792,9 +801,10 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
     const head = m[0];
     let next = MESSAGE_AT.lastIndex; // the end of the args read so far; the next command is looked for from there
     args: for (;;) {
-      ARG_BLANKS.lastIndex = next;
-      if (!ARG_BLANKS.test(text)) break;
-      let i = ARG_BLANKS.lastIndex;
+      const blanks = bashOnly ? ARG_BLANKS_JOINED : ARG_BLANKS;
+      blanks.lastIndex = next;
+      if (!blanks.test(text)) break;
+      let i = blanks.lastIndex;
       const from = i;
       for (let piece; (ARG_PIECE.lastIndex = i, piece = ARG_PIECE.exec(text)); i = next = ARG_PIECE.lastIndex) {
         const q = piece[1];
@@ -9113,6 +9123,7 @@ function funsubRead(text) {
   return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
 export function evaluate(req) { // F5: the verdict lasts one evaluate
+  bashOnly = req?.shell === 'bash'; // #6859
   try {
     const first = evaluateOne(req);
     const command = req?.command;
@@ -9121,7 +9132,7 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
     if (read === command) return first;
     const second = evaluateOne({ ...req, command: read });
     return second.allow ? first : second;
-  } finally { fedWhole = false; stripLast = null; stripShell = null; seatCaps = null; }
+  } finally { fedWhole = false; stripLast = null; stripShell = null; seatCaps = null; bashOnly = false; }
 }
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
