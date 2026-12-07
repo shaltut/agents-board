@@ -5259,8 +5259,11 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     if (run) list.push(run);
     run = null;
     if (list.length > 1) {
-      out.add(list.map((r) => shellWord(r.decoded)).join(' '));
-      for (const path of executables) out.add([path, ...list.slice(1).map((r) => r.decoded)].map(shellWord).join(' '));
+      // #6629: a user function may run every argument, so the full list stays; a distinct argv[0] is also dropped
+      if (!list.some((r) => r.repeatsPath)) out.add(list.map((r) => shellWord(r.decoded)).join(' '));
+      if (list.some((r) => r.argvZero)) out.add(list.filter((r) => !r.argvZero).map((r) => shellWord(r.decoded)).join(' '));
+      // #7003: executable= names the program; the list's first element is only argv[0]
+      else for (const path of executables) out.add([path, ...list.slice(1).map((r) => r.decoded)].map(shellWord).join(' '));
     }
     for (const r of list) groups.push(r);
     list = [];
@@ -5283,8 +5286,9 @@ function scriptStringsOf(text, depth, out, room, line = false) {
       groups.push({ raw, decoded, code: true });
     } else if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
     else if (run?.execPath && /^\s*(?:,\s*[[(]?|})\s*$/.test(gap)) {
-      // exec/spawn select the executable separately. argv[0] is its display name, not an argument.
-      run.execPath = false;
+      // The name can also denote a user function that consumes every argument. Keep both readings for a distinct argv[0].
+      list.push(run);
+      run = { raw, decoded, argvZero: true, repeatsPath: decoded === run.decoded };
     }
     else {
       // one comma, with brackets around it: the same argument list (execFileSync("git", ["push", "-f"]))

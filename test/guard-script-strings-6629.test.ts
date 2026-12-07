@@ -15,6 +15,8 @@ const misjudged = (allowed: string[], refused: string[], roles: string[], shell?
 const PUSH_F = 'git push -f origin feat';
 
 test('#6629: exec and spawn judge the actual executable independently of argv zero', () => {
+  const args = PUSH_F.split(' ').map((s) => JSON.stringify(s)).join(', ');
+  assert.equal(ask(`python -c 'import os; execl = lambda *a: os.system(" ".join(a)); execl(${args})'`).allow, false);
   for (const [command, allow] of [[PUSH_F, false], ['git status --short', true]] as const) {
     const [program, ...args] = command.split(' ');
     const argv = ['display-name', ...args].map((s) => JSON.stringify(s)).join(', ');
