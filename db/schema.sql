@@ -2713,14 +2713,15 @@ begin
        and t.status <> 'review' and not (t.status = 'backlog' and nullif(trim(t.assignee), '') is null)
        -- #4924: nobody holds this blocked card, and its open task dependencies must finish before it can move
        and not (t.status = 'blocked' and nullif(trim(t.assignee), '') is null and cardinality(cb._waits_on(t.id)) > 0)
-       -- #7030: nobody holds it, and the reason it is blocked is the owner (cb move blocked "Waits on Ahmed: ...",
-       -- "blocked on Q<id>", or a postponed question named in that note). No seat can move it, so it is not silence.
-       -- The lead's later "still waits" note must not start another hourly ask. Any other reason is still asked about,
-       -- and a seat that holds the card is still asked.
+       -- #7030: nobody holds it, and the current block reason is itself the owner wait ("Waits on Ahmed: ...", as on
+       -- #4961 and #4963). No seat can move it, so that is not silence, and a later "still waits" note must not start
+       -- another hourly ask. The reason has to start that way: "not waiting on Ahmed" and "No longer blocked on Q3411;
+       -- waiting for CI" are ordinary blockers. A question number in the note is not a blocker; an open question is
+       -- the check below. A seat that holds the card is still asked.
        and not (t.status = 'blocked' and nullif(trim(t.assignee), '') is null and exists (
          select 1 from cb.events e
           where e.task_id = t.id and e.kind in ('moved', 'note') and e.data ->> 'to' = 'blocked'
-            and e.summary ~* '(waits on|waiting on)[[:space:]]+(ahmed|the owner)|blocked on Q[0-9]|postponed[^.]{0,60}Q[0-9]'
+            and e.summary ~* '^[[:space:]]*(waits on ahmed|waiting on (ahmed|the owner))[[:space:]]*:'
             and not exists (select 1 from cb.events n
                              where n.task_id = t.id and n.kind in ('moved', 'note') and n.data ->> 'to' = 'blocked' and n.id > e.id)))
        and cb._live(t.project)  -- #4559: a project that gets no work is not asked about; its reminder rows are kept
