@@ -100,6 +100,7 @@ const ARG_PIECE = new RegExp(String.raw`(${QUOTED})|\\.|[^\s;&|"'\\]+`, 'y'); //
 const PLAIN_CODE = /[A-Za-z0-9_ \t\n./:=@%+,~;&|>*?!^[\]{}#-]/;
 const WORD_START = /[ \t\n;&|(]/;
 const PS_QUOTE = /[\u2018-\u201f]/; // PowerShell reads these as ' and "
+const PS_DQUOTE = /[\u201c-\u201f]/; // and these as "
 const PLAIN_SQ = /\x27[^\x27\u2018-\u201f]*\x27/y;
 // ${name}, ${#name}, ${name:0:7}, ${name:-plain words}: nothing inside that could open a quote, a substitution or a
 // second line
@@ -152,7 +153,8 @@ function bashReader(text) {
         if (c === '\r' && text[i + 1] !== '\n') lost();
         if (quoted) {
           if (c === '"') close();
-          else if (c === '`' || PS_QUOTE.test(c)) lost();
+          // #6930: only a curly double quote ends PowerShell's "...": a curly single one is a letter there, as in bash
+          else if (c === '`' || PS_DQUOTE.test(c)) lost();
           else if (c === '\\') { // PowerShell does not escape with \: the next character is read again on its own
             PLAIN_ESCAPED.lastIndex = i + 1;
             if (!PLAIN_ESCAPED.test(text)) lost();
