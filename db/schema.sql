@@ -5933,9 +5933,10 @@ begin
   with items(grp, p0, id, line) as (
     -- 0 (#6704): no supervisor runs and this project has a squad: said in the digest whose window the outage began in
     select 0, false, 0::bigint,
-           format('supervisor not running since %s (last run: %s): no seat is started, restored or closed, no quota stop is told and a stopped runner is not restarted until Ahmed starts it (cb supervise)',
-                  to_char((d.x ->> 'since')::timestamptz at time zone 'UTC', 'HH24:MI"Z"'), coalesce(d.x ->> 'holder', 'unknown'))
-      from (select cb.supervisor_down(p) as x) d where (d.x ->> 'since')::timestamptz > since
+           format('supervisor not running %s: no seat is started, restored or closed, no quota stop is told and a stopped runner is not restarted until Ahmed starts it (cb supervise)',
+                  case when d.x ->> 'since' is null then '(it has never run on this board)'
+                       else format('since %s (last run: %s)', to_char((d.x ->> 'since')::timestamptz at time zone 'UTC', 'HH24:MI"Z"'), coalesce(d.x ->> 'holder', 'unknown')) end)
+      from (select cb._supervisor_untold(p) as x) d where d.x is not null
     union all
     -- 1: a P0 card created since the last digest, or raised to P0 since (#3221 review), named so the "at once" digest
     -- says what it is about
@@ -6121,7 +6122,7 @@ end $$;
 -- The digest is one message to each lead and writes nothing on any card, so it never counts as card activity.
 create function cb.digests_due() returns int language plpgsql as $$
 declare r record; leads text[]; last_at timestamptz; last_hash text; lines jsonb; txt text; h text; newp0 boolean; l text; n int := 0;
-        urgent boolean;
+        urgent boolean; untold jsonb;
 begin
   -- #4559: only enabled projects; after an enable the digest covers the time since then, never the time disabled
   for r in select pr.slug, pr.state_at from cb.projects pr where pr.pipeline and pr.state = 'enabled' loop
@@ -6135,13 +6136,14 @@ begin
                                                and (t.created_at > last_at or exists (select 1 from cb.events e where e.task_id = t.id and e.at > last_at
                                                                                          and e.data -> 'fields' ? 'priority')));
     continue when last_at is not null and last_at > now() - interval '15 minutes' and not newp0;
+    untold := cb._supervisor_untold(r.slug);  -- #6704: read once, so the line, the urgency and the record agree
     lines := cb.digest(r.slug, coalesce(last_at, now() - interval '15 minutes'));
     -- #3221: a digest with a new P0 or a session the supervisor could not keep up is never held by the lead's relay
     urgent := newp0 or exists (select 1 from cb.events e where e.project = r.slug and e.kind = 'supervisor'
                                   and e.at > coalesce(last_at, now() - interval '15 minutes')
                                   and e.data ->> 'what' in ('down_again', 'blocked', 'failed', 'quota', 'switch', 'no_backup', 'refused'))
               -- #6704: and one whose window a supervisor outage began in
-              or (cb.supervisor_down(r.slug) ->> 'since')::timestamptz > coalesce(last_at, now() - interval '15 minutes');
+              or untold is not null;
     -- the body without its stage line: a byte-identical one is not sent again (a new P0 always is)
     select string_agg(x.v, E'\n' order by x.n) into txt from jsonb_array_elements_text(lines) with ordinality x(v, n) where x.n > 1;
     h := md5(coalesce(txt, ''));
@@ -6153,6 +6155,11 @@ begin
                 jsonb_build_object('to', l, 'digest', true) || case when urgent then '{"urgent": true}'::jsonb else '{}' end);
         n := n + 1;
       end loop;
+      -- the outage is told now: not again, whatever the next windows hold
+      if untold is not null then
+        insert into cb.settings (key, value) values ('supervisor_told:' || r.slug, jsonb_build_object('id', coalesce(untold ->> 'since', 'never'), 'at', now()))
+        on conflict (key) do update set value = excluded.value;
+      end if;
     end if;
     insert into cb.settings (key, value) values ('digest:' || r.slug, jsonb_build_object('at', now(), 'hash', h))
     on conflict (key) do update set value = excluded.value;
@@ -7666,6 +7673,7 @@ drop function if exists cb._is_owner cascade;
 drop function if exists cb._queue_manager cascade;
 drop function if exists cb._supervisor_up cascade;
 drop function if exists cb.supervisor_down cascade;
+drop function if exists cb._supervisor_untold cascade;
 drop function if exists cb.lease_take cascade;
 drop function if exists cb.lease_renew cascade;
 drop function if exists cb.lease_release cascade;
@@ -8519,6 +8527,17 @@ begin
   if up is not null and up > now() - (case when l.name is null then interval '10 minutes' else interval '90 seconds' end) then return null; end if;
   return jsonb_build_object('since', l.expires_at, 'holder', l.holder, 'projects', ps);
 end $$;
+
+-- #6704 review (R4): the outage a digest has not told this project's leads of yet, or null. An outage is told once, whenever it
+-- becomes reportable: the digest records the outage it told (settings supervisor_told:<project>, its since, or 'never' when no
+-- supervisor ever ran), so one that began while the board was down, or inside the restart grace, is still told after the grace,
+-- and a digest that ran inside the grace has not used it up
+create function cb._supervisor_untold(project text) returns jsonb language sql stable as $$
+  select x.d from (select cb.supervisor_down(project) as d) x
+   where x.d is not null
+     and coalesce((select st.value ->> 'id' from cb.settings st where st.key = 'supervisor_told:' || project), '')
+         is distinct from coalesce(x.d ->> 'since', 'never')
+$$;
 
 -- the board's clock: the supervisor compares its times with the board's
 create function cb.board_now() returns timestamptz language sql stable as $$ select now() $$;
