@@ -19,7 +19,7 @@ export function watchdogStep(s: Watch, alive: boolean, now: number): { state: Wa
 
 /** The agents whose relay reads liveness and delivers through herdr by the seat's herdr name. OpenCode goes through its
  *  own endpoint file and Claude through its socket: neither needs the name. */
-export const HERDR_NAMED: ReadonlySet<string> = new Set(['codex', 'agy', 'pi']);
+export const HERDR_NAMED: ReadonlySet<string> = new Set(['codex', 'agy', 'pi', 'cursor']);
 
 /** Review 98 I1: a codex or agy relay with no herdr name yet has no agent it could reach, so it reads as not alive
  *  (no heartbeat, and the start grace ends it when the agent never comes up). agy's own isAlive says alive with no name. */
