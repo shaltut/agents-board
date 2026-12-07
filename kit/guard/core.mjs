@@ -6319,7 +6319,37 @@ export function scriptReader(cwd, fs) {
 
 const SEAT_VARS_CHANGE = 'changing CB_ROLE or CB_AGENT (assigning, unsetting or removing either, or clearing the environment with env -i or the like): those two variables are what make this pane a seat, so a command or a child CLI (codex exec, opencode run, claude -p, agy) started without them runs with the dangerous-command rules only, and the guard installer would run. Reading them is fine (echo $CB_ROLE). CB_CAPS (the seat\'s capabilities, #6854) and CB_OPENCODE2_ACTIVE, the mark of a running OpenCode 2.x seat, are held the same way. A test that needs other values sets them in its own child\'s env inside the test file. Only changing the text of a file? Use your file editing tool: a script run from the shell is judged as code, its quoted strings too, so an ordinary word there (unset, env:) can read as this. A change to your seat: cb ask';
 const SEAT_VARS_IN_SCRIPT = 'a script body was read as shell: the guard judges an inline script (a python or node heredoc, -c or -e) as commands, its quoted strings too, and words in this one (unset, export, set, del, env: and the like) read as changing the variables that make this pane a seat, though the command names neither. Nothing ran. Only changing the text of a file? Use your file editing tool. A script that must change its environment: cb ask';
-const FENCE = 'the fence (#4345): the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder, any .grok folder, the one $GROK_HOME names and /etc/grok, .cursor/hooks.json and .cursor/mcp.json) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
+const STARTUP_NAMES = ['.profile', '.bashrc', '.bash_aliases', '.bash_profile', '.bash_login', '.bash_logout', '.zshenv', '.zprofile', '.zshrc', '.zlogin', '.zlogout'];
+const HOME_STARTUP_NAME = '\\.(?:' + STARTUP_NAMES.map((name) => name.slice(1)).join('|') + ')';
+const PS_PROFILE_NAME = String.raw`(?:[\w.-]{1,128}_)?profile\.ps1`;
+const PATH_START = String.raw`(?:^|[\s"'=:(>,\x60])`;
+const SEP = String.raw`[\\/]+`;
+const USER_PS_DIR = String.raw`(?:Documents${SEP}(?:Windows)?PowerShell|\.config${SEP}powershell)`;
+const SYSTEM_PS_DIR = String.raw`(?:[a-z]:${SEP}(?:Program Files(?: \(x86\))?${SEP}PowerShell${SEP}[\w.-]+|Windows${SEP}(?:System32|SysWOW64)${SEP}WindowsPowerShell${SEP}v1\.0)|${SEP}(?:opt|usr${SEP}local)${SEP}microsoft${SEP}powershell${SEP}[\w.-]+)`;
+const USER_HOME = String.raw`(?:[a-z]:)?${HOME}|~[\w.-]+${SEP}`;
+const STARTUP_LOCATION = new RegExp(PATH_START + String.raw`(?:(?:${USER_HOME})${HOME_STARTUP_NAME}|(?:(?:${USER_HOME})?${USER_PS_DIR}|${SYSTEM_PS_DIR})${SEP}${PS_PROFILE_NAME}|\$\{?profile\}?(?:\.(?:AllUsers|CurrentUser)(?:AllHosts|CurrentHost))?)` + FENCE_END, 'i');
+const STARTUP_FILE = new RegExp(FENCE_LEAD + `(?:${HOME_STARTUP_NAME}|${PS_PROFILE_NAME})` + FENCE_END, 'ig');
+const STARTUP_HINT = /profile|\.bash|\.z(?:sh|log)/i;
+const CHANGES_PATH = /(?:^|[\s;&|()\\/])(?:cd|chdir|pushd|popd|(?:set|push|pop)-location|sl|ln)(?![\w.-])/i;
+const DIRECTORY_OPTION = new RegExp(String.raw`(?:^|\s)(?:-[0iv]*C|(?:${ENV_LONG_CHDIR}|--directory)(?=[=\s]|$))`);
+function startupPath(text, relativeUnknown, cwd) {
+  if (!STARTUP_HINT.test(text)) return false;
+  if (STARTUP_LOCATION.test(text)) return true;
+  for (const match of text.matchAll(STARTUP_FILE)) {
+    // A literal directory distinguishes a fixture from a startup file. A bare name or an unresolved parent cannot.
+    if (!/[\\/]/.test(match[0][0])) return true;
+    let from = match.index;
+    while (from > 0 && !/[\s"'=;&|<>]/.test(text[from - 1])) from--;
+    const parent = text.slice(from, match.index);
+    if (!/^(?:\/|[a-z]:[\\/]|\\\\)/i.test(parent)) {
+      if (relativeUnknown) return true;
+      if (cwd && STARTUP_LOCATION.test(canonical((parent + match[0]).replace(/\\/g, '/'), cwd))) return true;
+    }
+    if (!parent || /[\x24%!*?\[\]{}`()]|(?:^|[\\/])\.{1,2}$/.test(parent)) return true;
+  }
+  return false;
+}
+const FENCE = 'the fence (#4345): shell startup files, the hook settings (.claude/settings*.json), the .claude folder itself, ~/.claude-board (the guard, the runner config) and the other agents\' hook and config files (~/.codex hooks.json and *.toml, .agents/hooks.json, ~/.gemini, opencode.json, tui.json, an OpenCode folder\'s cli.json, OpenCode plugins, its home config folder and machine-wide folder, the folder $XDG_CONFIG_HOME names, any .pi folder, any .grok folder, the one $GROK_HOME names and /etc/grok, .cursor/hooks.json and .cursor/mcp.json) are Ahmed\'s; a squad seat never writes them or runs the guard installer. Reading them is fine. A change there is his: cb ask';
 // a hidden spelling as plain text: quote pairs and a backslash between letters go (only ever an extra test: the
 // original is tested too, so a Windows path keeps its separators)
 const unhide = (t) => t.replace(/""|''/g, '').replace(/(?<=[a-z])\\(?=[a-z])/gi, '');
@@ -6375,14 +6405,15 @@ const forms = (t) => {
   return out;
 };
 const systemPath = (t) => forms(t).some((f) => SYSTEM_FENCE.test(f));
-const fencePath = (t) => forms(t).some((f) => XDG_VALUE.test(f) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+const matchesFence = (t, relativeUnknown, cwd) => forms(t).some((f) => XDG_VALUE.test(f) || startupPath(f, relativeUnknown, cwd) || FENCE_PATH.test(f) || AGENT_FENCE.test(f) || HOME_AGENT_FENCE.test(f) || SYSTEM_FENCE.test(f));
+const fencePath = (t) => matchesFence(t, false);
 // also: a relative name that is in the fence from where the shell is
-function redirects(seg, anyTarget, also = null) {
+function redirects(seg, anyTarget, guardedPath, also = null) {
   for (const re of [REDIRECT_TARGET, ARROW_TARGET]) {
     for (const m of seg.matchAll(re)) {
       const target = m[1] ?? '';
       if (!target || target.startsWith('&') || NULL_DEVICE.test(target)) continue;
-      if (anyTarget || fencePath(` ${target}`) || also?.(target)) return true;
+      if (anyTarget || guardedPath(` ${target}`) || also?.(target)) return true;
     }
   }
   return false;
@@ -6393,7 +6424,7 @@ function redirects(seg, anyTarget, also = null) {
 // ($ before a quote is bash's locale quoting and a backtick is PowerShell's escape: both sit inside a name too)
 const HINT_GAP = String.raw`[\x22\x27\\$\x60]*`; // any number: linear, since a letter or a ~ follows every gap
 const splitName = (name) => [...name].join(HINT_GAP);
-const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d|\.${HINT_GAP}g${HINT_GAP}r|grok~\d|GROK_HOME|${splitName('grok')}`, 'i');
+const RAW_HINT = new RegExp(String.raw`\.${HINT_GAP}c[\w.\\\x22\x27*?[-]*|claude~\d|codex~\d|openco~\d|\.${HINT_GAP}${splitName('agents')}|${splitName('agents')}${HINT_GAP}~\d|${splitName('gemini')}|${splitName('opencode')}|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR|${splitName('tui')}${HINT_GAP}\.${HINT_GAP}${splitName('json')}|${splitName('programdata')}|progra~\d|${splitName('allusersprofile')}|all\\? users|\.${HINT_GAP}p${HINT_GAP}i|pi~\d|\.${HINT_GAP}g${HINT_GAP}r|grok~\d|GROK_HOME|${splitName('grok')}|\.${HINT_GAP}(?:b${HINT_GAP}a|z${HINT_GAP}[slp])|${splitName('profile')}`, 'i');
 // #5094: a redirect's target is one shell word however it is spelled, so a blank or a separator inside its quotes ends
 // nothing, and redirects() above sees only its first piece. These read the word as a shell puts it together.
 // A command inside a single-quoted string gets its own single quotes by closing that string, writing one, and opening
@@ -7023,7 +7054,7 @@ const GLOB_FOLDERS = ['.claude', '.claude/skills', '.claude/agents', '.codex', '
   '.git/info', '.git/worktrees/x', '.git/modules/x', '.git/modules/x/hooks', '.claude-board', '.claude-board/guard', '.claude-board/keys', '.config/opencode', '.config/opencode/plugins', '.config/git'];
 const GLOB_FILES = ['settings.json', 'settings.local.json', 'hooks.json', 'config.toml', 'config', 'config.worktree', 'AGENTS.md', 'AGENTS.override.md', 'pre-commit', 'pre-push', 'commit-msg', 'post-checkout', 'x.js', 'x.ts', 'x.md',
   'core.mjs', 'mcp.json', 'cli.json', 'x.json', 'SKILL.md', 'attributes', 'auth.json', 'models.json', 'a.json'];
-const GLOB_ROOT_FILES = ['opencode.json', 'opencode.jsonc', 'tui.json', 'AGENTS.md', '.claude', '.codex', '.agents', '.pi', '.gemini', '.git', '.opencode', '.claude-board', '.gitconfig'];
+const GLOB_ROOT_FILES = [...STARTUP_NAMES, 'profile.ps1', 'Microsoft.PowerShell_profile.ps1', 'opencode.json', 'opencode.jsonc', 'tui.json', 'AGENTS.md', '.claude', '.codex', '.agents', '.pi', '.gemini', '.git', '.opencode', '.claude-board', '.gitconfig'];
 let fenceSamples = null;
 function fencedSamples() {
   if (fenceSamples) return fenceSamples;
@@ -7571,11 +7602,16 @@ function fenceWriteOne(command, statements = false, cwd = null) {
   const stands = standing(cwd);
   if (!stands && !RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
+  // A directory change or link can change what a relative startup path denotes across segments.
+  const plain = noEscapes(noQuotes(text));
+  const relativeUnknown = CHANGES_PATH.test(plain) || DIRECTORY_OPTION.test(plain);
+  const here = standingIn(cwd);
+  const guardedPath = here || relativeUnknown ? (t) => matchesFence(t, relativeUnknown, here) : fencePath;
   if (!statements && GUARD_INSTALL.test(text) && (SEAT_VARS.test(text) || !(text.match(SEGMENTS) ?? []).every((s) => !INSTALLER.test(s) || CHECK_WORD(s)))) return FENCE;
   // #5094: before the whole text is asked for a fence path, as a quoted blank can hide one from it
-  if (!statements && spelledRedirect(text, spelledAs(RAW_HINT, fencePath))) return FENCE;
+  if (!statements && spelledRedirect(text, spelledAs(RAW_HINT, guardedPath))) return FENCE;
   const views = statements ? [text] : heldViews(text); // #5111
-  const named = views.some(fencePath);
+  const named = views.some(guardedPath);
   // #5058: a parent of the machine-wide OpenCode folder, which the command may cd into, join a name to, or write to,
   // or stand in already (#5106)
   const parent = stands || SYSTEM_ABOVE.test(text);
@@ -7584,18 +7620,18 @@ function fenceWriteOne(command, statements = false, cwd = null) {
   // }; f .claude/settings.json; alias c=cp; c x opencode.json), so a line that names a fence path and defines one writes
   if (!statements && named && (DEFINES_FN.test(blankQuoted(text)) || (text.match(SEGMENTS) ?? []).some(cutsGitCall))) return FENCE;
   const printed = lonePrint(command);
-  return views.some((view) => segmentsWrite(view, printed, parent, statements, cwd, stands)) ? FENCE : null;
+  return views.some((view) => segmentsWrite(view, printed, parent, statements, cwd, stands, guardedPath)) ? FENCE : null;
 }
 // does a segment of this reading write a fence path? parent: the command names a parent of the machine-wide folder
-function segmentsWrite(text, printed, parent, statements, cwd, stands) {
+function segmentsWrite(text, printed, parent, statements, cwd, stands, guardedPath) {
   // here: the folder the shell stands in, followed only when a parent of the machine-wide folder is in play
   let here = parent ? standingIn(cwd) : null, left = null, held = stands ? here : null;
   let inFence = !!here && SYSTEM_FENCE.test(` ${here}`), above = !!here && !inFence && SYSTEM_ABOVE_DIR.test(` ${here}`);
   // a segment named a guarded path; a file object of one was taken (TAKES_OBJECT); the last segment judged named one or
   // was piped from one, and where it ended
-  let guarded = fencePath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
+  let guarded = guardedPath(text), object = false, from = false, afterPipe = false, braces = 0, end = 0;
   const pushed = [];
-  const reads = plainReads(text), judge = statements ? statementJudge(fencePath, guarded) : null;
+  const reads = plainReads(text), judge = statements ? statementJudge(guardedPath, guarded) : null;
   const fromHere = (word) => !!here && !!word && SYSTEM_FENCE.test(` ${canonical(word, here)}`);
   for (const { 0: line, index } of text.matchAll(SEGMENTS)) {
     if (judge && line.startsWith(CODE_MARK)) {
@@ -7609,7 +7645,7 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
     const swaps = !!held && SWAPS.test(seg.replace(REDIRECT_TARGET, ' '));
     // #4590: a cd's own redirect is opened by the shell before cd runs, so it is judged by its own target, never skipped
     if (swaps || CD.test(seg)) {
-      if (redirects(seg, false)) return FENCE;
+      if (redirects(seg, false, guardedPath)) return FENCE;
       const rotates = swaps || ROTATES.test(seg);
       const to = !parent ? null : rotates ? held ?? pushed.at(-1) ?? here : CD_BACK.test(seg) ? left : movedTo(seg, here);
       if (!rotates && PUSHES.test(seg)) pushed.push(here);
@@ -7629,7 +7665,7 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
     const relative = above && (SYSTEM_RELATIVE.test(seg) || (OPENCODE_STEP.test(seg) && pathWords(seg).includes('.')));
     const joined = parent && composed(seg);
     const reaches = !!here && pathWords(seg).some(fromHere);
-    const names = relative || joined || reaches || fencePath(seg);
+    const names = relative || joined || reaches || guardedPath(seg);
     // (a call operator after the pipe, | & Remove-Item, leaves a blank segment between)
     // (and a block opened in a piped stage, % { $n = 1; rm $_ }, stays piped past its ; until it closes)
     const between = text.slice(end, index), stage = between.includes('|');
@@ -7642,7 +7678,7 @@ function segmentsWrite(text, printed, parent, statements, cwd, stands) {
     [from, end] = [names || inFence || piped, index + line.length];
     if (!names && !inFence) continue;
     const also = (target) => (relative && SYSTEM_RELATIVE.test(` ${target}`)) || fromHere(pathWords(target)[0]);
-    if (redirects(seg, inFence && !names, also)) return FENCE;
+    if (redirects(seg, inFence && !names, guardedPath, also)) return FENCE;
     if (writes(seg, printed, () => reads(index))) return FENCE;
     if (makes && (relative || joined || reaches || systemPath(seg))) return FENCE;
   }
