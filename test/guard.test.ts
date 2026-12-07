@@ -4153,6 +4153,22 @@ test('#4923, #5061: long runs of search words, quotes and separators are read in
   }
 });
 
+// #6917: the compressed-file readers read plain files too (zgrep and the rest fall back to the file as it is; zcat -f,
+// zless and zdiff as well), so on a secret file they are refused like grep and cat
+test('#6917: zgrep, zcat, zless and their kin are secret readers', () => {
+  const names = ['zgrep', 'zegrep', 'zfgrep', 'bzgrep', 'bzegrep', 'bzfgrep', 'xzgrep', 'xzegrep', 'xzfgrep', 'lzgrep',
+    'lzegrep', 'lzfgrep', 'zstdgrep', 'zipgrep', 'zcat', 'gzcat', 'bzcat', 'xzcat', 'lzcat', 'zstdcat', 'zless', 'zmore',
+    'bzless', 'bzmore', 'xzless', 'xzmore', 'zdiff', 'zcmp', 'bzdiff', 'bzcmp', 'xzdiff', 'xzcmp', 'zstdless'];
+  for (const shell of ['bash', 'powershell']) {
+    mustBlock(names.map((n) => `${n} KEY .env`), 'builder', { shell });
+    mustBlock([`/usr/bin/zgrep KEY .env`, `zcat -f deploy/.env`, `zgrep.exe KEY .env`, `ls | zgrep x .env`], 'builder', { shell });
+    // R2: the tools they wrap pass a plain file through too (-d -c -f, or -c)
+    const packers = ['gzip', 'gunzip', 'pigz', 'unpigz', 'xz', 'unxz', 'zstd', 'unzstd', 'bzip2', 'bunzip2', 'lz4', 'unlz4', 'lz4cat', 'lzma', 'unlzma'];
+    mustBlock(packers.flatMap((n) => [`${n} -dcf .env`, `${n} -c .env`]), 'builder', { shell });
+  }
+  mustAllow([`zgrep KEY notes.txt`, `zcat logs.gz`, `zless build.log.gz`, `zdiff a.gz b.gz`, `gzip -dc logs.gz`, `xz -d build.tar.xz`], 'builder', { shell: 'bash' });
+});
+
 // #6919: PowerShell ends a quote at a smart quote of its kind (here-strings too). The message stripper blanked the whole
 // '...' or "..." piece, so where the line is PowerShell the words after the smart quote ran unseen
 test('#6919: where the line is PowerShell, a quoted message holding a smart quote is not taken as text', () => {
@@ -4178,4 +4194,20 @@ test('#6919: where the line is PowerShell, a quoted message holding a smart quot
   ], 'builder', ps);
   mustAllow([`git commit -m "the \u201cfix\u201d lands"`], 'builder', ps);
   mustAllow([`cb log 1 'x’; ${W}; '`], 'builder', { shell: 'bash' });
+});
+
+// #6920: a hook that names no shell (a Claude line with no tool name, another client) may be sending PowerShell, so a
+// smart quote there ends a quote as in PowerShell: fail closed. Only a line the hook names bash keeps the bash reading
+test('#6920: where the hook names no shell, a quoted message holding a smart quote is not taken as text', () => {
+  const W = 're' + 'boot';
+  mustBlock([
+    `cb log 1 'x’; ${W}; 'y'`,
+    `cb log 1 "x”; ${W}; "`,
+    `cb log 1 @'\nx\n’@; ${W}; '\n'`,
+    `cb log 1 "a ” ; gh pr merge 5 ; “x"`,
+    `cb log 1 "a ” ; $env:CB_ROLE = 'lead' ; “x"`,
+    `git commit -m "a ” ; gh pr merge 5 ; “x"`,
+  ], 'builder', {});
+  mustAllow([`cb log 1 'it’s done'`, `cb log 1 "the “fix”"`, `git commit -m "the “fix” lands"`], 'builder', {});
+  mustAllow([`cb log 1 'x’; ${W}; '`, `cb log 1 "a ” ; gh pr merge 5 ; “x"`], 'builder', { shell: 'bash' });
 });
