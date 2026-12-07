@@ -2290,25 +2290,30 @@ function ghRuns(w, i, j) {
 // are not parsed as parameters, which can only refuse too often. Set-Item and New-Item make an alias only with an alias: path
 // R2: also bash's hash -p (hash -p /usr/bin/gh g makes g run that file) and an element of BASH_ALIASES (BASH_ALIASES[g]=gh), and a
 // target the shell fills in ($env:X, a grouping expression, a splat) is refused for every role: the guard cannot read what it names
-const ALIAS_MAKERS = new Set(['set-alias', 'new-alias', 'sal', 'nal', 'alias', 'set-item', 'new-item', 'si', 'ni', 'hash']);
-const ITEM_MAKER = new Set(['set-item', 'new-item', 'si', 'ni']);
-const BASH_ALIASES = /^bash_aliases\[/;
+// R2 round 2: any write to PowerShell's alias: or function: drive (the item and content cmdlets with such a path, or the drive as a
+// variable: $alias:g = 'gh', $function:g = 'gh pr merge 5', whose string body is never read) and any word naming bash's BASH_ALIASES
+// or BASH_CMDS (the alias and hash tables as variables) is refused for every role, whatever it names: honest seats do not write them
+const ITEM_MAKER = new Set(['set-item', 'new-item', 'si', 'ni', 'set-content', 'add-content', 'sc', 'ac', 'copy-item', 'cpi', 'copy',
+  'cp', 'move-item', 'mi', 'move', 'mv', 'rename-item', 'rni', 'ren']);
+const ALIAS_MAKERS = new Set(['set-alias', 'new-alias', 'sal', 'nal', 'alias', 'hash', ...ITEM_MAKER]);
+const BASH_TABLE = /^BASH_(?:ALIASES|CMDS)(?!\w)/;
+const DRIVE_VARIABLE = /^\$\{?(?:alias|function):/i;
 const ALIAS_FILLED = 'a name the shell fills in';
-const ALIAS_PATH = /(?:^|[:=])alias:/i;
+const DRIVE_WRITE = 'the alias: or function: drive, or bash\'s alias or command table';
+const ALIAS_PATH = /(?:^|[:=])(?:alias|function):(?=\S)/i;
 const ALIASED = /(?:^|[\s=:'"\\/])(git|gh|az)(?:\.(?:exe|com|bat|cmd))?(?=$|[\s'";])/i;
 const ALIAS_TARGETS = new Set(['git', 'gh', 'az']);
 // names: each word's program name as the scan read it from the word as written (C:\tools\gh.exe is gh, which the shell-unquoted
 // word no longer shows)
 function aliasedProgram(w, names, i) {
+  if (BASH_TABLE.test(w[i]) || DRIVE_VARIABLE.test(w[i])) return DRIVE_WRITE;
   const end = Math.min(w.length, i + 1 + ARGS);
   const args = w.slice(i + 1, end);
-  if (ITEM_MAKER.has(names[i]) && !args.some((x) => ALIAS_PATH.test(x))) return null;
+  if (ITEM_MAKER.has(names[i])) return args.some((x) => ALIAS_PATH.test(x)) ? DRIVE_WRITE : null;
   if (names[i] === 'hash' && !args.some((x) => /^-\w*p/.test(x))) return null;
-  // BASH_ALIASES[g]=gh: the word is the maker and its value the target
-  const from = BASH_ALIASES.test(names[i]) ? i : i + 1;
   if (grouped(w, i + 1, end - 1)) return ALIAS_FILLED;
-  for (let k = from; k < end; k++) {
-    if (k > i && ALIAS_TARGETS.has(names[k])) return names[k];
+  for (let k = i + 1; k < end; k++) {
+    if (ALIAS_TARGETS.has(names[k])) return names[k];
     const m = ALIASED.exec(w[k]);
     if (m) return m[1].toLowerCase();
     if (/[$@(`]/.test(w[k])) return ALIAS_FILLED;
@@ -2316,7 +2321,11 @@ function aliasedProgram(w, names, i) {
   return null;
 }
 // the scan's hit test for the makers, keeping the segment's names on its words for aliasedProgram
-const aliasMaker = (w, names, i) => { w.names = names; return ALIAS_MAKERS.has(names[i]) || BASH_ALIASES.test(names[i]); };
+// (a drive variable only when assigned: $x = $alias:g reads it)
+const aliasMaker = (w, names, i) => {
+  w.names = names;
+  return ALIAS_MAKERS.has(names[i]) || BASH_TABLE.test(w[i]) || (DRIVE_VARIABLE.test(w[i]) && (w[i].includes('=') || /^\+?=/.test(w[i + 1] ?? '')));
+};
 
 // Secret files (#4347). What a seat reads goes to the model provider, and the board holds client work, so no role
 // reads a secret file into its context: .env and its real variants (not .env.example/sample/template/dist, nor source
@@ -7148,7 +7157,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   // #6635: an alias for git (every role: the branch rules hold the lead too), gh or az (every role but the lead)
   const aliased = scanCommands(unbrace(command), ALIAS_MAKERS, (w, i) => {
     const target = aliasedProgram(w, w.names, i);
-    if (!target || (target !== 'git' && target !== ALIAS_FILLED && role === 'lead')) return null;
+    if (!target || (target !== 'git' && target !== ALIAS_FILLED && target !== DRIVE_WRITE && role === 'lead')) return null;
+    if (target === DRIVE_WRITE) return `${w[i].slice(0, 30)} writes ${target}, which makes a name run git or gh past the role rules: run the program by its own name`;
     if (target === ALIAS_FILLED) return `${w[i].slice(0, 20)} makes an alias for ${target}, which can be git or gh run under another name past the role rules: write the alias's program out`;
     return `${w[i].slice(0, 20)} makes an alias for ${target}, which runs ${target} under another name past the role rules (they read ${target} by its name): run ${target} by its own name`;
   }, runnerArg, aliasMaker);
