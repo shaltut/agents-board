@@ -8,6 +8,7 @@ const run = (role: string, command: string, shell?: string) => evaluate({ tool: 
 
 // R2's exact lines (scratch paths shortened), each printing text
 const PRINTS: [string, string?][] = [
+  ['node --version | grep -E "^x #6738|b|at .*z"; echo "exit=$?"'], // #6950
   // 1. the ssh text is a single-quoted printf argument (R2's line without its first argument: that one is #6927's follow-up,
   // the fence's reading of a curly quote inside a quoted grep line, tested below)
   [`printf '%s\\n' 'ssh "\${VPS}" uptime' 'A=1 VPS=vps2; ssh "\${VPS}" uptime' > c55.txt`],
