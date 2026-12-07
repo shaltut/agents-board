@@ -19,7 +19,7 @@ if (socket && token && envPane) {
     const { basename, dirname, join, resolve } = await import('node:path');
     const { machine } = await import('../server/db.ts');
     const { seatKey, seatLockHolder } = await import('../cli/bridge.ts');
-    const { claudeAdapter, readClaudeEndpoint, writeClaudeEndpoint } = await import('../cli/agents/claude.ts');
+    const { claudeAdapter, readClaudeEndpoint, relaunchEnv, writeClaudeEndpoint } = await import('../cli/agents/claude.ts');
     const m = machine();
     const ep = readClaudeEndpoint(m, pane);
     // same socket (a /clear, a resume) or a dead agent: this session takes the seat; an unknown answer counts as alive
@@ -29,8 +29,10 @@ if (socket && token && envPane) {
     if (!seatLockHolder(join(tmpdir(), `cb-relay-${seatKey(m, pane)}.pid`))) {
       // the hook's path as started, not its real one, so a release flip (cb update) restarts the relay into new code
       const here = process.argv[1] && basename(process.argv[1]) === basename(import.meta.filename) ? dirname(resolve(process.argv[1])) : import.meta.dirname;
-      spawn(process.execPath, [join(here, '..', 'cli', 'relay.ts'), '--pane', pane, '--agent', 'claude'],
-        { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      // #6979: the relay itself (--child), as the launcher's plain relaunch starts it: the endpoint is handed over above. Through
+      // the launcher, --agent made it an explicit cb relay, whose Windows start (cli/detach.ts) compiles PowerShell first.
+      spawn(process.execPath, [join(here, '..', 'cli', 'relay.ts'), '--child', '--pane', pane, '--agent', 'claude'],
+        { detached: true, stdio: 'ignore', windowsHide: true, env: relaunchEnv(process.env) }).unref();
     }
   } catch {}
 }
