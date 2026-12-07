@@ -2994,7 +2994,8 @@ function patternOff(seg) {
 function secretReadOne(command, shell) {
   const named = SECRET_NAME.test(command) || SECRET_NAME.test(dequote(command));
   const asks = PASSWORD_HINT.test(dequote(command));
-  if (!named && !asks) return null;
+  // #7001: a stuck -F.env has a letter before the name, so nothing above names it: the message commands are read apart
+  if (!named && !asks) return MESSAGE_CMD.test(command) && cutsOf(command, shell).some((cut) => cut.some((seg) => messageFile(seg, false))) ? SECRET : null;
   const stripped = command.includes('`') ? command : stripMessages(command);
   if (asks && passwordRead(stripped, shell)) return SERVER_PASSWORD;
   if (!named) return null;
@@ -3017,7 +3018,40 @@ function secretReadOne(command, shell) {
   // #6861 (main, PR 495 review): under PowerShell a quote of the other kind or a curly quote splits a word ('s.key" x' passes
   // s.key on its own), and a splat (@a) or a comma list (a,b) spreads into more words: then no pattern is set aside here
   const spreads = (stripped.includes('"') && stripped.includes("'")) || /[‘-‟@,]/.test(stripped);
-  return cutsOf(spreads ? stripped : sparePatterns(stripped, shell), shell).some((cut) => cut.some(reads)) ? SECRET : null;
+  const cuts = cutsOf(spreads ? stripped : sparePatterns(stripped, shell), shell);
+  // #7001: a message command's file argument is a read too; the command names a secret file, so a value the shell fills in may be it
+  return cuts.some((cut) => cut.some(reads)) || cutsOf(command, shell).some((cut) => cut.some((seg) => messageFile(seg, true))) ? SECRET : null;
+}
+// #7001: gh, cb and git (commit, tag, notes, merge) send the content of a file they are given to GitHub, git history or the
+// board (--body-file, --notes-file, -F, --fil by git's prefix rule, -FS stuck, gh gist create S), so a secret file there is a
+// read, as cat is. No list of flags: any word of the command that is a secret path, once its quotes and an option prefix (-F,
+// --opt=) are off, counts. A message that only mentions a name is one word with blanks in it, not a path. Fail closed: a word the
+// shell fills in ($f, `x`, %f%) counts as the secret the whole command names.
+// git's subcommand is one of the next words, not a scan back from the end of the segment (that was quadratic in the number of
+// git-like words). Past this many words it is still read as a message command, so a long option list cannot hide the file
+const MESSAGE_CMD = /(?<![\w.$\\/-])(?:(?:gh|cb|git)(?:\.exe)?(?=[ \t]))/i;
+const GIT_MSG = /^(?:commit-tree|commit|tag|notes|merge)$/i;
+const GIT_MSG_WORDS = 32;
+const WORDS = /"[^"]*"|'[^']*'|[^\s"']+/g;
+const msgWord = (w) => w.replace(/^["']|["']$/g, '');
+function messageFile(seg, named) {
+  if (!MESSAGE_CMD.test(seg)) return false;
+  const words = seg.match(WORDS) ?? [];
+  let send = false;
+  for (let i = 0; i < words.length && !send; i++) {
+    const bare = msgWord(words[i]);
+    if (/^(?:gh|cb)(?:\.exe)?$/i.test(bare)) { send = true; break; }
+    if (!/^git(?:\.exe)?$/i.test(bare)) continue;
+    const end = Math.min(words.length, i + 1 + GIT_MSG_WORDS);
+    for (let j = i + 1; j < end; j++) if (GIT_MSG.test(msgWord(words[j]))) { send = true; break; }
+    if (!send && words.length > i + 1 + GIT_MSG_WORDS) send = true;
+  }
+  if (!send) return false;
+  for (const w of words) {
+    const v = w.replace(/^-{1,2}[\w-]*=?/, '').replace(/^["']|["']$/g, '');
+    if (v && !/\s/.test(v) && (SECRET_NAME.test(v) || (named && /^[$%!\x60]/.test(v)))) return true;
+  }
+  return false;
 }
 // only a value written out plainly: one that runs something ($(cat .env), `cat .env`, $(<.env), a quote) is left to be read
 const ENV_FILE_LITERAL = /--env-file(?:-if-exists)?(?:=|[ \t]+)[\w.\/~:@+,%-]*/g;
