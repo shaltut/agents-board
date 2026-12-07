@@ -4743,12 +4743,40 @@ function sameLinesOnce(text) {
 const PRINTF_STAGE = /^[\s({]*(?:(?:[A-Za-z_]\w*=\S*|builtin|command)\s+)*printf(?![\w-])/;
 // #6474: a redirect into a process substitution (> >(sh), >>(bash), 2> >(sh), &> >(sh), tee >(sh)) hands the output to the
 // command inside it, as a pipe does: read as | ( ... ), so a shell there is fed like | sh. Only adds a reading
-const PROC_SUB_OUT = /(?:&>>?|\d*>>?|>\|)?[ \t]*>\(/g;
+// (each run bounded, so the scan stays linear over a long run of digits or blanks: PR 522 review)
+const PROC_SUB_OUT = /(?:&>>?|\d{0,9}>>?|>\|)?[ \t]{0,64}>\(/g;
 const procSubPiped = (text) => text.replace(PROC_SUB_OUT, ' | (');
+// PR 522 review: exec with no command (exec > >(sh), exec 3> >(sh)) sends what the shell prints from then on into the
+// substitution: also read as { the rest } | ( ... ). The first such exec; one in the rest is read when that text is judged
+const EXEC_PROC_SUB = /(?<![\w.-])exec[ \t]{1,64}(?:\d{0,9}|&)?>{1,2}\|?[ \t]{0,64}(?=>\()/;
+function execPiped(text) {
+  const m = EXEC_PROC_SUB.exec(text);
+  if (!m) return null;
+  const open = m.index + m[0].length;
+  let end = wordEnd(text, open, false);
+  if (end < 0) { const close = text.indexOf(')', open); end = close < 0 ? text.length : close + 1; } // as far as the first ) then
+  const inner = text.slice(open + 2, Math.max(open + 2, end - 1)), rest = text.slice(end).replace(/^[\s;&]*/, '');
+  return `${text.slice(0, m.index)}{ ${rest}\n} | (${inner})`;
+}
+// the texts read beside the command as written: its redirects into process substitutions as pipes
+function procSubReadings(text) {
+  if (!text.includes('>(')) return [];
+  const piped = execPiped(text);
+  return [procSubPiped(text), ...(piped === null ? [] : [piped])];
+}
 function fedPayloads(command) {
-  // (stripping only removes text, so a command with none of these marks has none after it: the strip is the costly step)
+  // #6474: the command as written, and beside it each reading of its process substitutions as pipes
   const given = String(command ?? '');
-  const typed = given.includes('>(') ? procSubPiped(given) : given;
+  const out = [];
+  for (const text of [given, ...procSubReadings(given)]) {
+    const got = fedPayloadsOf(text);
+    if (got === null) return null;
+    for (const p of got) if (!out.includes(p)) out.push(p);
+  }
+  return out;
+}
+function fedPayloadsOf(typed) {
+  // (stripping only removes text, so a command with none of these marks has none after it: the strip is the costly step)
   if (!typed.includes('|') && !typed.includes('<<<')) return [];
   const raw = blankComments(stripMessages(typed));
   if (!raw.includes('|') && !raw.includes('<<<')) return [];
@@ -8240,7 +8268,7 @@ function judge(name, args, fed, depth, vars = new Map()) {
 // #6474: text with a redirect into a process substitution is also read with it as a pipe (procSubPiped)
 function readings(text) {
   const out = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
-  return text.includes('>(') ? [...out, ...out.map(procSubPiped)] : out;
+  return text.includes('>(') ? [...out, ...out.flatMap(procSubReadings)] : out;
 }
 
 // #4803: bash takes a redirect anywhere in a command. One before the command word was read as the command, and the & in
