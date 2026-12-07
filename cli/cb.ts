@@ -71,6 +71,7 @@ const OPTIONS = {
   train: { type: 'string' }, // #6647: cb run --train <pr,pr,...>
   root: { type: 'string' }, manifest: { type: 'string' }, check: { type: 'boolean' }, from: { type: 'string' }, rollback: { type: 'boolean' },
   report: { type: 'string' }, go: { type: 'boolean' },
+  new: { type: 'boolean' }, // #6756: cb add / cb bug file it though an open card names the same test or job
 } as const;
 
 // Text like "-5% latency" is text, not a flag: only --name, --name=x and -x look like options.
@@ -843,7 +844,7 @@ async function run(): Promise<unknown> {
         status: o.status ?? null, priority: o.priority ?? 'P2', labels: o.labels ? o.labels.split(',') : [],
         links: links(), assignee: o.assignee ?? null, actor, ...(o.type ? { type: o.type } : {}), ...(o.epic ? { epic: o.epic } : {}),
         ...(o.stage ? { stage: o.stage, why: o.why ?? null } : {}), ...(o.repo ? { repos: repoList(o.repo) } : {}),
-        ...(pid ? { parent: String(pid) } : {}) });
+        ...(pid ? { parent: String(pid) } : {}), dup_check: !o.new });
       // --json (#4513): what was stored (a project alias resolved, the default status). #4559: and whether its project gets
       // work (a disabled one parks the card in its Backlog), so the filer is told
       const [t] = await call('task_filed', { id: Number(id) });
@@ -862,7 +863,7 @@ async function run(): Promise<unknown> {
       await call('read_project', { project: args[0] }); // a typo errors with the known projects instead of creating one
       const id = await call('task_add', { project: args[0], title: tb.title, body: tb.body, status: 'next',
         priority: o.priority ?? 'P2', labels: o.labels ? o.labels.split(',') : [], links: links(), actor, type: 'bug',
-        ...(o.stage ? { stage: o.stage, why: o.why ?? null } : {}), ...(o.repo ? { repos: repoList(o.repo) } : {}) });
+        ...(o.stage ? { stage: o.stage, why: o.why ?? null } : {}), ...(o.repo ? { repos: repoList(o.repo) } : {}), dup_check: !o.new });
       // orch: one of those told is the project's lead (the lead role, whatever its name; #3746)
       const [{ project, triagers: all, stage, multi, orch, words }] = await call('bug_filed', { id, actor });
       // #4559 (Q3020): a disabled project takes the report but parks it, and nobody triages it there (cb.inbox)
