@@ -9503,8 +9503,43 @@ function funsubRead(text) {
   // and its quotes are dropped (R2, PR 545), so what a group there runs stands in plain code whatever the quotes round it pair as
   return out + text.slice(from, cut) + text.slice(cut).replace(FUNSUB_OPEN, '$(').replace(/[\x22\x27]/g, '');
 }
+// #6995: a note held in a plain double-quoted assignment (msg="...") and passed on only as "$msg" to message commands is data, as the
+// same text typed as their argument is. Without this its words are read as code ("export CB_ROLE is refused": the export reads as a
+// setter, and the quote after it opens a word that runs on into the next line's "$msg"). The value is emptied only when it holds no
+// $, backtick, backslash or quote, and EVERY use of the name is a whole double-quoted argument of a message command on a line with
+// no pipe, chain, redirect (a here-string aside) or substitution. Any other use (eval, sh -c, a bare $msg, a pipe) leaves it read as code.
+// bash only: in PowerShell msg="..." is a command. shortcut: top-level lines only, not after ; or inside a function, when it is needed.
+const NOTE_ASSIGN = /^([ \t]*)([A-Za-z_]\w*)="([^"$\x60\\]*)"[ \t]*$/gm;
+const NOTE_COMMAND = new RegExp(String.raw`^[ \t]*(?!herdr)(?:${MESSAGE_HEAD})`); // herdr agent prompt runs a leading ! as a command: not data
+function noteVarData(rest, name) {
+  const use = new RegExp(String.raw`\$\{?${name}(?!\w)`, 'g');
+  let n = 0;
+  for (const m of rest.matchAll(use)) {
+    n++;
+    const at = m.index, braced = m[0][1] === '{';
+    const after = at + m[0].length + (braced ? 1 : 0);
+    if (braced && rest[after - 1] !== '}') return false;
+    if (rest[at - 1] !== '"' || rest[after] !== '"' || !/[ \t]/.test(rest[at - 2] ?? '')) return false;
+    const ls = rest.lastIndexOf('\n', at) + 1, le = rest.indexOf('\n', after);
+    const line = rest.slice(ls, le < 0 ? rest.length : le).replaceAll(rest.slice(at - 1, after + 1), '""').replace(' <<< ', ' ');
+    if (!NOTE_COMMAND.test(line)) return false;
+    // what is left after the quoted words are blanked must hold no quote, $, backtick, backslash, pipe, chain, redirect or group
+    if (/["'$\x60\\|&;<>()]/.test(line.replace(/"[^"$\x60\\]*"|'[^']*'/g, ''))) return false;
+  }
+  return n > 0;
+}
+function dropNoteVars(cmd) {
+  if (cmd.length > 200000 || !cmd.includes('="')) return cmd;
+  let out = cmd;
+  for (const m of [...cmd.matchAll(NOTE_ASSIGN)].reverse()) {
+    const start = m.index, end = start + m[0].length;
+    if (noteVarData(`${cmd.slice(0, start)}\n${cmd.slice(end)}`, m[2])) out = `${out.slice(0, start)}${m[1]}${m[2]}=""${out.slice(end)}`;
+  }
+  return out;
+}
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   bashOnly = req?.shell === 'bash'; // #6859
+  if (bashOnly && req.tool === 'shell' && typeof req.command === 'string') req = { ...req, command: dropNoteVars(req.command) }; // #6995
   try {
     const first = evaluateOne(req);
     const command = req?.command;
