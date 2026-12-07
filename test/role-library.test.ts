@@ -4,6 +4,8 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { freshDb } from './cb-run.ts';
+import { resolve } from 'node:path';
+import { applySchema } from '../db/apply.ts';
 
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
@@ -112,6 +114,18 @@ test('role texts: a library role takes a text, gets the common rules without one
   assert.match(await text('tester'), /# Tester\n\nYou test\.$/);
   await assert.rejects(() => sql`select cb.role_text_set('boss', 'x', 'ahmed')`, /unknown role boss: one of lead, .*tester/);
   await assert.rejects(() => sql`select cb.role_text('boss')`, /unknown role boss: one of lead, .*tester/);
+});
+
+test('after a rollback put the old role check back, the next schema apply drops it again (PR 490 review)', async () => {
+  const sql = await setup(false);
+  // what an older schema run adds back (its cb._ensure_check of sessions_role_check), with the foreign key still there
+  await sql`alter table cb.sessions add constraint sessions_role_check check (role is null or role in ('lead','architect','owner','builder','reviewer','qa','investigator'))`;
+  await applySchema(sql, resolve('db/schema.sql'));
+  assert.equal((await sql`select count(*)::int n from pg_constraint where conname = 'sessions_role_check'`)[0].n, 0);
+  assert.equal((await sql`select count(*)::int n from pg_constraint where conname = 'sessions_role_fk'`)[0].n, 1);
+  await sql`insert into cb.roles (name, caps, scope, letter) values ('tester', '{qa}', 'project', 'T')`;
+  await sql`select cb.iam('mac', 'p1', 'T1@mac', 'demo', role => 'tester')`;
+  assert.equal((await sql`select cb._role('T1@mac') as r`)[0].r, 'tester');
 });
 
 test('a capability word outside the list is refused', async () => {
