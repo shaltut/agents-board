@@ -5005,6 +5005,50 @@ function fedLines(seg, decode = false) {
 // fedLines reads). null: a printf whose output is too long to work out, which refuses
 const FED_UNREADABLE = 'a printf (or a here-string) fed into a shell makes text the guard cannot work out, so it cannot see the command the shell would run: write the command out, or run it without the pipe';
 const FED_TOO_DEEP = 'commands fed into shells, themselves fed into shells, nested deeper than the guard reads: write the command out';
+const TEXT_FILTERS = new Set(['awk', 'gawk', 'mawk', 'nawk', 'sed']);
+const FILTER_UNREAD = 'awk or sed may run a shell command the guard cannot read: write the literal command out';
+const AWK_ARGS = { val: 'Fv', code: 'ef', lval: ['--assign', '--field-separator'], lcode: ['--source', '--file'] };
+const AWK_LITERAL = /\s*\(\s*"([^"\\\n]*)"\s*\)/y;
+// GNU sed executes the pattern space for a bare e or an e substitution flag. Input may supply any part of it.
+function sedPayload(script, out) {
+  if (!script.includes('e')) return true;
+  const command = /^(?:\d+(?:,\d+)?|\$)?[ \t]*!?[ \t]*e[ \t]+([^\r\n]+)$/.exec(script.trim());
+  if (command) { out.push(command[1]); return true; }
+  const whole = /^s([^\\\s\w])\^\.\*\$\1((?:(?!\1)[^&\\\r\n])+)\1e$/.exec(script);
+  if (whole) { out.push(whole[2]); return true; }
+  // Only skip a whole ordinary substitution or addressed print. An unplaced e stays unread.
+  return /^(?:\d+(?:,\d+)?|\$)?s([^\\\s\w])(?:(?!\1)[^\\\n]|\\[^\n])*\1(?:(?!\1)[^\\\n]|\\[^\n])*\1[0-9gpIiMm]*$/.test(script)
+    || /^\/(?:[^/\\\n]|\\[^\n])*\/[pd]$/.test(script);
+}
+function filterPayloads(command) {
+  if (!/(?:awk|sed)/i.test(command.replace(/["'\\\x60^]/g, ''))) return [];
+  const out = [];
+  const unread = scanCommands(command, TEXT_FILTERS, (words, i) => {
+    if (!isCommandWord(words, i)) return null;
+    const sed = cmdName(words[i]) === 'sed', programs = [], args = words.slice(i + 1);
+    const spec = sed ? PASS_ARGS.sed : AWK_ARGS;
+    // GNU accepts abbreviated long option names. A shortened program selector may carry its script after '='.
+    if (args.some((arg) => arg.startsWith('--') && arg !== '--' && spec.lcode.some((flag) => {
+      const name = arg.split('=', 1)[0];
+      return name !== flag && flag.startsWith(name);
+    }))) return FILTER_UNREAD;
+    const { pos, code } = passOperands(spec, args, (flag, value) =>
+      programs.push(flag === 'f' || flag === '--file' ? null : value));
+    if (!code && pos.length) programs.push(pos[0]);
+    for (const program of programs) {
+      if (program == null || /^\$\{?\w+\}?$/.test(program)) return FILTER_UNREAD;
+      if (sed) { if (!sedPayload(program, out)) return FILTER_UNREAD; continue; }
+      for (const m of program.matchAll(/\bsystem\b/g)) {
+        AWK_LITERAL.lastIndex = m.index + m[0].length;
+        const literal = AWK_LITERAL.exec(program);
+        if (!literal) return FILTER_UNREAD;
+        out.push(literal[1]);
+      }
+    }
+    return null;
+  }, runnerArg);
+  return unread ? null : out;
+}
 // A long payload of plain commands that stand alone (no cd, assignment, group, loop, here-document or the like, which a later
 // line could depend on) is judged one line at a time, so a line that repeats is judged once: printf '%s\n' x x x ... is a hundred
 // thousand copies of one command. Linear; a payload with any such word is judged whole
@@ -8792,7 +8836,7 @@ const PASS_ARGS = {
   cut: { val: 'dfcb', code: '', lval: ['--delimiter', '--fields', '--characters', '--bytes', '--output-delimiter'], lcode: [] },
 };
 PASS_ARGS.egrep = PASS_ARGS.grep; PASS_ARGS.fgrep = PASS_ARGS.grep;
-function passOperands(spec, args) {
+function passOperands(spec, args, onCode) {
   const pos = [];
   let code = false;
   for (let i = 0; i < args.length; i++) {
@@ -8801,7 +8845,10 @@ function passOperands(spec, args) {
     if (spec.count && /^[-+]\d+$/.test(a)) continue; // head -5, tail +5
     if (a.startsWith('--')) {
       const n = a.split('=')[0];
-      if (spec.lcode.includes(n)) code = true;
+      if (spec.lcode.includes(n)) {
+        code = true;
+        onCode?.(n, a.includes('=') ? a.slice(n.length + 1) : args[i + 1]);
+      }
       if ((spec.lval.includes(n) || spec.lcode.includes(n)) && !a.includes('=')) i++;
       continue;
     }
@@ -8809,7 +8856,10 @@ function passOperands(spec, args) {
       for (let c = 1; c < a.length; c++) {
         const ch = a[c];
         if (ch === spec.suffix) break; // sed -i.bak: the rest is the suffix
-        if (spec.code.includes(ch)) code = true;
+        if (spec.code.includes(ch)) {
+          code = true;
+          onCode?.(ch, a.slice(c + 1) || args[i + 1]);
+        }
         if (spec.val.includes(ch) || spec.code.includes(ch)) { if (c === a.length - 1) i++; break; }
       }
       continue;
@@ -9791,6 +9841,9 @@ function evaluateOne(req) {
       if (readings(command).some(unplacedRedirect)) return block('input', UNPLACED);
       const fed = fedPayloads(command);
       if (fed === null) return block('input', FED_UNREADABLE);
+      const filters = filterPayloads(command);
+      if (filters === null) return block('input', FILTER_UNREAD);
+      for (const payload of filters) fed.push(payload);
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
       for (const payload of fed) {
         if (--budget.left < 0) return block('input', FED_TOO_DEEP);

@@ -10,6 +10,7 @@ test('#6996: filter shell commands get the same role check as a typed command', 
         assert.equal(allowed(`${program} 'BEGIN {system("${command}")}'`), allowed(command), program);
       }
       assert.equal(allowed(`sed -n -e '1e ${command}' input`), allowed(command));
+      assert.equal(allowed(`sed 's:^.*$:${command}:e' input`), allowed(command));
     }
     for (const command of ["awk '{system($0)}' input", "sed 'e' input", "sed -e 's:x:y:ge' input"]) {
       assert.equal(allowed(command), false, command);
