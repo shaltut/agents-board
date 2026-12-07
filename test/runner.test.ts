@@ -631,9 +631,10 @@ test('an unreachable origin is an error, not a hang', async () => {
 test('the log server answers peers only', async () => {
   const id = await add('ok');
   assert.equal((await ended(id)).state, 'passed');
-  const r = await fetch(`http://127.0.0.1:${PORT}/jobs/${id}/log?tail=1`);
+  const r = await fetch(`http://127.0.0.1:${PORT}/jobs/${id}/log?tail=2`);
   assert.equal(r.status, 200);
-  assert.equal((await r.text()).trim(), 'ok');
+  // the step's own last line, then the step times (#6913)
+  assert.deepEqual((await r.text()).trim().split(/\r?\n/).map((l) => l.replace(/[0-9.]+ s$/, 'N s')), ['ok', 'runner: step times: 1 (node) N s']);
   assert.equal((await fetch(`http://127.0.0.1:${PORT}/jobs/${id}/x`)).status, 404);
   assert.equal((await fetch(`http://127.0.0.1:${PORT}/jobs/999999/log`)).status, 404);
   // a malformed absolute-form target must not take the runner down
