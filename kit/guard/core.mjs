@@ -8782,6 +8782,36 @@ const PS_VAR_AT = /^\$(?:\{([^{}\r\n]{1,200})\}|([\w:]{1,200}))/;
 // stands anywhere else as a word (for s in .., read s, printf -v s, declare s) may be written there
 const SH_ASSIGNED = /(?<![\w$.:{\\/-])([A-Za-z_]\w{0,199})(\+?=)(?!=)/g;
 const SH_BARE_NAME = /(?<![\w$.:{\\/-])[A-Za-z_]\w{0,199}(?![\w.:\\/-])/g;
+// #6946: bash runs a variable's text in command position ($s, after x=1, then, exec ...), through a shell's -c word, a here-string
+// or a pipe into a shell, and through a source of a <( ). SH_VAR_HINT is a cheap first look
+const SH_VAR_HINT = /\$\{?[A-Za-z_@*?#!$0-9-]/; // (every carrier above reads a variable)
+const SH_SHELL = /(?<![\w.$\/\\-])(?:ba|z|da|k|mk)?sh(?:\.exe)?(?![\w.\/\\-])/g;
+const SH_SOURCE = /(?<![\w.$\/\\-])(?:source|\.)[ \t]+(?=<\()/g;
+// the inside of source <( ) that prints one double-quoted variable and nothing else: echo "$s", printf '%s\n' "$s", printf %s "${s}"
+const SH_DEFAULT_SET = /\$\{[A-Za-z_]\w{0,199}:?=/;
+const SH_PRINTS_ONE =/^[ \t]*(?:echo|printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s(?:\\n)?))[ \t]+"\$(?:\{([A-Za-z_]\w{0,199})\}|([A-Za-z_]\w{0,199}))"[ \t]*$/;
+// what else can bind a name in bash: a declaration, read, printf -v, mapfile, a loop word, getopts, ${s:=}, and a source or . of a file,
+// which can set any name (eval is a carrier: what it runs is read as code). With one of these in the line a variable not set there is not the environment's own
+const SH_SETS_ANY = /(?<![\w.$\/\\-])(?:source(?![ \t]+<\()|declare|typeset|read|mapfile|readarray|getopts|for|select|let|printf[^;\n|&]{0,256}-v)(?![\w.\/\\-])|(?<![\w.$\/\\-])\.[ \t](?![ \t]*<\()|\$\{[A-Za-z_]\w{0,199}:?=/;
+const CMD_WORDS = new Set(['then', 'do', 'else', 'exec', 'command', 'builtin', 'time', 'nohup', 'nice', 'env', 'sudo', 'doas', 'setsid', '!', '{', '(']);
+// is i (in u, the text with its quoted spans blanked) where a command word starts: after an operator or a word that runs the next,
+// with only x=... words between. Looks back over at most 16 words
+function atCommand(u, i) {
+  let j = i - 1;
+  for (let n = 0; n < 16; n++) {
+    const before = j;
+    while (j >= 0 && (u[j] === ' ' || u[j] === '\t')) j--;
+    if (j < 0 || /[;&|\n\r({`]/.test(u[j])) return true;
+    if (before === i - 1 && j === before) return false; // glued to what comes before (x$s, a=$s)
+    let w = j;
+    while (w >= 0 && !/[\s;&|()`]/.test(u[w])) w--;
+    const word = u.slice(w + 1, j + 1);
+    if (CMD_WORDS.has(word)) return true;
+    if (!/^[A-Za-z_]\w*\+?=/.test(word)) return false;
+    j = w;
+  }
+  return true;
+}
 // what else sets a variable: by its bare name (Set-Variable s, -OutVariable s, variable:s, [ref]) or in a $( ) inside a string
 const PS_SETS_NAME = /(?<![\w-])(?:set-variable|sv|new-variable|nv|set-item|si|-outvariable|-ov|-pipelinevariable|-pv|-errorvariable|-ev|-warningvariable|-wv|-informationvariable|-iv)(?![\w-])|variable:|\[ref\]/i;
 const PS_CONSTS = new Set(['true', 'false', 'null']);
@@ -8820,8 +8850,8 @@ function psLiteral(t, start, end) {
   return here ? body : body.split(q + q).join(q);
 }
 // the text the carriers run, with what the command sets put in (null: no carrier, or nothing to put in), or PS_UNREAD
-function psCodeStrings(text) {
-  if (!/iex|invoke-expression|eval|::create|newscriptblock|[&.][ \t]*\$?\(/i.test(text)) return null;
+function psCodeStrings(text, freshShell = false, bash = true) {
+  if (!/iex|invoke-expression|eval|::create|newscriptblock|[&.][ \t]*\$?\(/i.test(text) && !SH_VAR_HINT.test(text)) return null;
   // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
   const base = text.includes('<<') ? stripMessages(text) : text;
   // a call of iex by its quoted or module-qualified name is iex (& 'iex' $s, Microsoft.PowerShell.Utility\iex $s)
@@ -8919,8 +8949,95 @@ function psCodeStrings(text) {
     while (end < t.length && !(/[;\r\n|}]/.test(unmasked[end]) || (unmasked[end] === '&' && unmasked[end + 1] === '&'))) end++;
     refsIn(m.index + m[0].length, end);
   }
-  if (!carriers.length) return null;
-  for (const [, , key, kind] of refs) if (kind === 'bare') bump(used, key);
+  // #6946: bash runs a variable's text as code through a shell's -c word, a here-string or a pipe into a shell, and a source of a <( )
+  const stmtEnd = (from) => {
+    let end = from;
+    while (end < t.length && !(/[;\r\n|}]/.test(unmasked[end]) || (unmasked[end] === '&' && unmasked[end + 1] === '&'))) end++;
+    return end;
+  };
+  // the word at k: [k, its end) (a quoted span is one word; glued pieces are taken up to a blank or an operator)
+  const wordAt = (k) => {
+    let e = k;
+    while (e < t.length) {
+      const q = spans.get(e);
+      if (q !== undefined) { e = q; continue; }
+      if (/[\s;&|<>()]/.test(t[e])) break;
+      e++;
+    }
+    return e;
+  };
+  for (const m of unmasked.matchAll(SH_SHELL)) {
+    if (!atCommand(unmasked, m.index)) continue; // (sh as an argument runs nothing)
+    carriers.push([m.index, m.index + m[0].length]);
+    let p = m.index - 1;
+    while (p >= 0 && (unmasked[p] === ' ' || unmasked[p] === '\t')) p--;
+    if (p > 0 && unmasked[p] === '|' && unmasked[p - 1] !== '|') { // piped in: echo "$s" | bash runs the stage before the pipe
+      let s = p - 1;
+      while (s >= done && !/[;\r\n|{]/.test(unmasked[s])) s--;
+      piped.add(s + 1);
+      refsIn(s + 1, p);
+    }
+    const end = stmtEnd(m.index + m[0].length);
+    for (let k = m.index + m[0].length; k < end;) {
+      while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
+      if (k >= end) break;
+      if (t.startsWith('<<<', k)) { // bash <<< "$s"
+        k += 3;
+        while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
+        refsIn(k, wordAt(k));
+        break;
+      }
+      const e = wordAt(k), w = t.slice(k, e);
+      if (!w.startsWith('-')) break; // the script file and its arguments: no code word
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(w)) { // -c, -lc, -ec: the next word is the code
+        let c = e;
+        while (c < end && (t[c] === ' ' || t[c] === '\t')) c++;
+        refsIn(c, wordAt(c));
+        break;
+      }
+      k = e;
+    }
+  }
+  for (const m of unmasked.matchAll(SH_SOURCE)) { // source <(echo "$s"), . <(printf ...)
+    if (!atCommand(unmasked, m.index)) continue;
+    const open = m.index + m[0].length;
+    carriers.push([m.index, open]);
+    const close = groupEnd(t, open + 2), inner = t.slice(open + 2, close < 0 ? stmtEnd(open) : close - 1);
+    // what it prints is run as a script: one variable echoed or printed whole is that variable's text as code; any other
+    // variable in there is unread
+    const one = close < 0 ? null : SH_PRINTS_ONE.exec(inner);
+    if (one) refs.push([m.index, close, psKey(one[1] ?? one[2]), 'src']);
+    else if (inner.includes('$')) unread = true;
+  }
+  // a variable in command position: bash splits its text into words and runs them ($s, "$s", ${s}, after x=1 or then, do, exec ...)
+  let args = 0;
+  const carried = new Set(refs.map((r) => r[0])); // (a variable a carrier above runs is read there)
+  // (export, local and readonly with a value are plain assignments, read as such: PLAIN_ASSIGN; without one the name's other
+  // word makes it unread)
+  for (let i = 0; bash && i < t.length; i++) { // (PowerShell runs no variable's text in command position, nor splits one)
+    const end = spans.get(i);
+    let ref = null;
+    if (end !== undefined) {
+      if (t[i] === '"') {
+        const whole = /^"\$(?:\{([A-Za-z_]\w{0,199})\}|([A-Za-z_]\w{0,199}))"$/.exec(t.slice(i, Math.min(end, i + 206)));
+        if (whole && i + whole[0].length === end) ref = [i, end, psKey(whole[1] ?? whole[2])];
+      }
+      if (!ref) { i = end - 1; continue; }
+    } else if (t[i] === '$') {
+      const v = /^\$(?:\{([A-Za-z_]\w{0,199})\}|([A-Za-z_]\w{0,199}))/.exec(t.slice(i, i + 204));
+      if (v) ref = [i, i + v[0].length, psKey(v[1] ?? v[2])];
+    }
+    if (!ref) continue;
+    // (a name the line sets PowerShell's way ($s = .., & $s) is PowerShell's, read by the carriers above)
+    if (carried.has(i) || assigns.get(ref[2])) { i = ref[1] - 1; continue; }
+    if (atCommand(unmasked, i)) { carriers.push([i, ref[1]]); refs.push([...ref, 'cmd']); }
+    // an unquoted argument splits into words too (--title $t with t='x --status completed' adds a flag): a text set in the line goes in
+    else if (end === undefined && !carried.has(i) && typeof vars.get(ref[2]) === 'string') { args++; refs.push([...ref, 'arg']); }
+    i = ref[1] - 1;
+  }
+  if (!carriers.length && !args) return null;
+  carriers.sort((x, y) => x[0] - y[0]); // (in the order plainLine walks)
+  for (const [, , key, kind] of refs) if (kind === 'bare' || kind === 'cmd' || kind === 'arg') bump(used, key);
   // R2 round 1, HIGH 1: a variable's text is used only when every statement of the command is one plain assignment, a carrier with
   // nothing but its words (no write, no method but .Invoke()), or a variable piped into one: any other statement may write it
   // (printf -v, declare "s=..", (gv s).Value = .., an API call). One pass over the statements
@@ -8947,24 +9064,36 @@ function psCodeStrings(text) {
   };
   let lineRead = false;
   const edits = [], setsNames = subexpr || PS_SETS_NAME.test(unmasked); // (once: not per variable)
+  const setsAny = SH_SETS_ANY.test(unmasked) || SH_DEFAULT_SET.test(t); // ("${s:=..}" sets s from inside a double-quoted string)
   for (const [a, b, key, kind] of refs) {
     if (PS_CONSTS.has(key)) continue;
     // the text may set the variable itself before it reads it (eval 's=..; eval $s'): never put in, unread
     if (kind === 'sq') return PS_UNREAD;
-    if (!lineRead) { lineRead = true; if (!plainLine()) return PS_UNREAD; }
     const value = vars.get(key);
+    // #6946: a command-position variable the line never binds ($EDITOR, $GIT) is the seat's own environment, where every tool
+    // call starts a fresh shell (freshShell, from the shim); anything in the line that can bind a name makes it unread
+    if (kind === 'cmd' && !vars.has(key) && freshShell && !setsNames && !setsAny && !bare.get(key)) continue;
+    // (an argument's statement runs no text: what may write the variable is any other binding of its name, read below)
+    if (kind !== 'arg' && !lineRead) { lineRead = true; if (!plainLine()) return PS_UNREAD; }
     // known only if every $name outside a string is an assignment of it or a carrier's use: one used any other way (foreach ($s in ..),
     // $s, $t = .., a call's argument) may be written there
-    if (setsNames || typeof value !== 'string' || (seen.get(key) ?? 0) !== (assigns.get(key) ?? 0) + (used.get(key) ?? 0)
+    if (setsNames || setsAny || typeof value !== 'string' || (seen.get(key) ?? 0) !== (assigns.get(key) ?? 0) + (used.get(key) ?? 0)
       || (bare.get(key) ?? 0) !== (shAssigns.get(key) ?? 0)) return PS_UNREAD;
     // inside a longer double-quoted string the text goes in as it is, when it holds nothing that string would read
     if (kind === 'inner') { if (/["$`\\]/.test(value)) return PS_UNREAD; edits.push([a, b, value]); continue; }
+    if (kind === 'src') { edits.push([a, b, value]); continue; } // #6946: the whole source <( ) is the text it runs
+    if (kind === 'cmd' || kind === 'arg') { // (bash reads no quote, escape or operator in the split text: one there is unread)
+      if (/["'`\\$;&|<>()\r\n]/.test(value)) return PS_UNREAD;
+      edits.push([a, b, value]); continue;
+    } // #6946: split into words and run, as typed
     edits.push([a, b, `'${value.split("'").join("''")}'`]);
   }
   if (unread) return PS_UNREAD;
   if (!edits.length) return t === base ? null : t;
+  edits.sort((x, y) => x[0] - y[0]); // (#6946 adds refs after the carriers' own: put in by place)
   let out = '', at = 0;
   for (const [a, b, s] of edits) {
+    if (a < at) continue; // (one place read twice)
     out += t.slice(at, a) + s; at = b;
     if (out.length > 4 * text.length + 65536) return PS_UNREAD;
   }
@@ -8977,7 +9106,7 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
   try {
-    const { tool, command, role = null, caps, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false, shell, cwd, searched } = req ?? {};
+    const { tool, command, role = null, caps, protectedBranches = [], allowAsk = false, agent = null, paths, readScript = null, hosts = [], deployHost, stdin = false, shell, cwd, searched, freshShell = false } = req ?? {};
     seatCaps = null;
     if (role !== null && role !== undefined && role !== '') {
       // #6854: the seat's capabilities from CB_CAPS; without it only a built-in role, by today's table
@@ -9041,7 +9170,7 @@ function evaluateOne(req) {
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
         // refused last, so a rule with more to say about the command (an interactive session, #4626) says it first
         if (role) {
-          const ps = psCodeStrings(written);
+          const ps = psCodeStrings(written, freshShell === true, shell !== 'powershell');
           if (ps === PS_UNREAD || ps === PS_CALLED) unreadVar = ps;
           else if (ps !== null && !psJudged.has(ps)) {
             psJudged.add(ps);
