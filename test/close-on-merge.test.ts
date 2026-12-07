@@ -66,12 +66,35 @@ test('_pr_own_cards: the branch <prefix>/<card>-word, or a body line that is onl
     [null, 'see #6566'], [null, 'card 6566'], [null, 'Card: 6566'], [null, 'Fixes #6566 and #6567'], [null, 'This fixes #6566'],
     [null, 'Fixes 6566'], [null, '- Fixes #6566'], [null, 'Fixes #'], [null, 'Fixes #1234567890'],
     [null, 'Fixes #1\nFixes #2\nFixes #3\nFixes #4'],  // more than 3 cards: none
+    // #6682: a Fixes line inside a fence is a pasted example; a leading zero is not a card id (06644 must not close 6644)
+    [null, '```md\nFixes #6644\n```'], [null, '~~~\nCloses #6644\n~~~'], [null, 'Fixes #06644'], ['fix/06644-x', ''],
   ] as [string | null, string][]) assert.deepEqual(await own(head, body), [], JSON.stringify([head, body]));
+  assert.deepEqual(await own(null, '```\nFixes #1\n```\nFixes #8'), [8], 'a Fixes line after the fence still counts');
+  // #6682, R4 NO-GO #967: a shorter fence, or the other marker, does not close a longer one. The Fixes line stays an example.
+  assert.deepEqual(await own(null, '````\n```\nFixes #1\n```\n````\nFixes #8'), [8], 'a shorter inner fence does not close');
+  assert.deepEqual(await own(null, '```\n~~~\nFixes #1\n~~~\n```\nFixes #8'), [8], 'the other marker does not close');
+  assert.deepEqual(await own(null, '```\nFixes #1\n```md\nFixes #8'), [], 'a marker with trailing text does not close');
+  // #6682, R4 NO-GO #971: the tail is only what follows that same-character run, so ```~ does not close ```.
+  assert.deepEqual(await own(null, '```\n```~\nFixes #123\n```\nFixes #8'), [8], 'a tilde after the backtick run does not close');
+  // #6682, R4 NO-GO #977: an inline span is not a fence, and a tab is four columns so it is not a delimiter.
+  assert.deepEqual(await own(null, '```sample```\n```\nFixes #123\n```\nFixes #8'), [8], 'an inline code span does not open a fence');
+  assert.deepEqual(await own(null, '```\n\t```\nFixes #123\n```\nFixes #8'), [8], 'a tab before a fence does not close it');
+  // a lone CR is a line ending. Deleting it would join the next line on (Fixes #1<CR>2 would close 12).
+  assert.deepEqual(await own(null, 'Fixes #1\r2'), [1], 'a CR-only break does not join the next line');
+  assert.deepEqual(await own(null, 'Fixes #66\r44'), [66], 'digits after a CR are not part of the card');
   // GitHub's longest body (65,536 characters) of lines parses quickly
   const t0 = performance.now();
   assert.deepEqual(await own(null, '\n'.repeat(65_535) + 'x'), []);
   assert.deepEqual(await own(null, ' \n'.repeat(30_000) + 'Fixes #9'), [9]);
   assert.ok(performance.now() - t0 < 1000, `took ${Math.round(performance.now() - t0)} ms`);
+});
+
+test('#6682: a PR that only Fixes a card closes that card and makes no mirror card', async () => {
+  const { sql, watch, add } = await board();
+  const c = await add('the work');
+  await poll(fakeGh(() => [merged(50, { body: `Fixes #${c}` })]), watch);
+  assert.equal(await status(sql, c), 'done');
+  assert.deepEqual((await sql`select title from cb.tasks where created_by = 'github'`).map((t: any) => t.title), []);
 });
 
 test('the level: p2 by default (off | p2 | all); only Ahmed changes it, from the dashboard; the settings page shows it', async () => {

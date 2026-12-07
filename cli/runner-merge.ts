@@ -51,51 +51,66 @@ export async function mergeOnMain(git: Git, prs: number[], stop: AbortSignal): P
   }
   if (!base) return { error: 'error: origin has no main or master branch to merge onto' };
   const heads: { pr: number; sha: string }[] = [];
-  for (const n of prs) {
-    const f = await git(['fetch', '--no-tags', 'origin', `+refs/pull/${n}/head:refs/cb-train/${n}`]);
-    if (stop.aborted) return null;
-    if (f.code !== 0) return { error: `error: PR #${n} has no head on origin (no such pull request, or origin could not be reached): check the number` };
-    const h = await git(['rev-parse', '--verify', '--quiet', `refs/cb-train/${n}^{commit}`], true);
-    if (stop.aborted) return null;
-    if (h.code !== 0 || !FULL.test(h.out.trim())) return { error: `error: PR #${n} has no head on origin: check the number` };
-    const on = await git(['for-each-ref', '--count=1', '--contains', h.out.trim(), '--format=%(refname)', 'refs/remotes/origin/'], true);
-    if (stop.aborted) return null;
-    if (on.code !== 0 || !on.out.trim()) return { error: `error: PR #${n} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): only this repo's branches are run` };
-    heads.push({ pr: n, sha: h.out.trim() });
-  }
-  if (train) {
-    // --no-renames: a rename counts as both its paths
-    const files: [number, string[]][] = [];
-    for (const { pr, sha } of heads) {
-      const d = await git(['diff', '--no-renames', '--name-only', '-z', `${base}...${sha}`], true);
+  let fetched = false;
+  // #6683: the fetch leaves refs/cb-train/<n> (and an older refs/cb-pr/<n>) in the slot clone. Drop them on the way out.
+  const dropRefs = async () => {
+    for (const n of prs) {
+      for (const name of [`refs/cb-train/${n}`, `refs/cb-pr/${n}`]) {
+        const has = await git(['rev-parse', '--verify', '--quiet', `${name}^{commit}`], true);
+        if (has.code === 0) await git(['update-ref', '-d', name], true);
+      }
+    }
+  };
+  try {
+    for (const n of prs) {
+      const f = await git(['fetch', '--no-tags', 'origin', `+refs/pull/${n}/head:refs/cb-train/${n}`]);
+      fetched = true;
       if (stop.aborted) return null;
-      if (d.code !== 0) throw new Error(`git diff exited ${d.code}`);
-      files.push([pr, d.out.split('\0').filter(Boolean)]);
+      if (f.code !== 0) return { error: `error: PR #${n} has no head on origin (no such pull request, or origin could not be reached): check the number` };
+      const h = await git(['rev-parse', '--verify', '--quiet', `refs/cb-train/${n}^{commit}`], true);
+      if (stop.aborted) return null;
+      if (h.code !== 0 || !FULL.test(h.out.trim())) return { error: `error: PR #${n} has no head on origin: check the number` };
+      const on = await git(['for-each-ref', '--count=1', '--contains', h.out.trim(), '--format=%(refname)', 'refs/remotes/origin/'], true);
+      if (stop.aborted) return null;
+      if (on.code !== 0 || !on.out.trim()) return { error: `error: PR #${n} is not from a branch of this repo (its head is on no branch of origin: a fork, or a deleted branch): only this repo's branches are run` };
+      heads.push({ pr: n, sha: h.out.trim() });
     }
-    const hit = trainOverlap(files);
-    if (hit) return { error: `error: PR #${hit.a} and PR #${hit.b} both change ${hit.file}: a train takes PRs that change different files` };
-  }
-  let cur = base;
-  const done: number[] = [];
-  for (const { pr, sha } of heads) {
-    // exit 0: merged, the tree first; 1: conflicts, the tree then the conflicted paths; anything else: git could not (before 2.38
-    // merge-tree has no --write-tree)
-    const m = await git(['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', cur, sha], true);
-    if (stop.aborted) return null;
-    const [tree, ...conflicted] = m.out.split('\0').filter(Boolean);
-    if (m.code === 1) {
-      const names = [...new Set(conflicted)];
-      const shown = names.slice(0, 5).join(', ') + (names.length > 5 ? ', ...' : '');
-      return { error: `error: merge conflict: PR #${pr} does not merge onto ${branch} ${base.slice(0, 12)}${done.length ? ` + ${prList(done)}` : ''}${shown ? ` (${shown})` : ''}: rebase it on ${branch}${train ? ', or leave it out of the train' : ''}` };
+    if (train) {
+      // --no-renames: a rename counts as both its paths
+      const files: [number, string[]][] = [];
+      for (const { pr, sha } of heads) {
+        const d = await git(['diff', '--no-renames', '--name-only', '-z', `${base}...${sha}`], true);
+        if (stop.aborted) return null;
+        if (d.code !== 0) throw new Error(`git diff exited ${d.code}`);
+        files.push([pr, d.out.split('\0').filter(Boolean)]);
+      }
+      const hit = trainOverlap(files);
+      if (hit) return { error: `error: PR #${hit.a} and PR #${hit.b} both change ${hit.file}: a train takes PRs that change different files` };
     }
-    if (m.code !== 0 || !tree || !FULL.test(tree)) throw new Error(`git merge-tree --write-tree exited ${m.code} (git 2.38 or newer is needed)`);
-    // a throwaway merge in the slot clone, never pushed: a fixed name, and no signing (a key prompt would hang the job)
-    const c = await git(['-c', 'user.name=cb-runner', '-c', 'user.email=cb-runner@localhost', 'commit-tree', '--no-gpg-sign', tree, '-p', cur, '-p', sha, '-m', `train: merge PR #${pr}`], true);
-    if (stop.aborted) return null;
-    if (c.code !== 0 || !FULL.test(c.out.trim())) throw new Error(`git commit-tree exited ${c.code}`);
-    cur = c.out.trim();
-    done.push(pr);
+    let cur = base;
+    const done: number[] = [];
+    for (const { pr, sha } of heads) {
+      // exit 0: merged, the tree first; 1: conflicts, the tree then the conflicted paths; anything else: git could not (before 2.38
+      // merge-tree has no --write-tree)
+      const m = await git(['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', cur, sha], true);
+      if (stop.aborted) return null;
+      const [tree, ...conflicted] = m.out.split('\0').filter(Boolean);
+      if (m.code === 1) {
+        const names = [...new Set(conflicted)];
+        const shown = names.slice(0, 5).join(', ') + (names.length > 5 ? ', ...' : '');
+        return { error: `error: merge conflict: PR #${pr} does not merge onto ${branch} ${base.slice(0, 12)}${done.length ? ` + ${prList(done)}` : ''}${shown ? ` (${shown})` : ''}: rebase it on ${branch}${train ? ', or leave it out of the train' : ''}` };
+      }
+      if (m.code !== 0 || !tree || !FULL.test(tree)) throw new Error(`git merge-tree --write-tree exited ${m.code} (git 2.38 or newer is needed)`);
+      // a throwaway merge in the slot clone, never pushed: a fixed name, and no signing (a key prompt would hang the job)
+      const c = await git(['-c', 'user.name=cb-runner', '-c', 'user.email=cb-runner@localhost', 'commit-tree', '--no-gpg-sign', tree, '-p', cur, '-p', sha, '-m', `train: merge PR #${pr}`], true);
+      if (stop.aborted) return null;
+      if (c.code !== 0 || !FULL.test(c.out.trim())) throw new Error(`git commit-tree exited ${c.code}`);
+      cur = c.out.trim();
+      done.push(pr);
+    }
+    const note = `train ${prList(prs)} on ${branch} ${base.slice(0, 12)}: merge ${cur.slice(0, 12)} (heads ${heads.map((h) => `#${h.pr} ${h.sha.slice(0, 12)}`).join(', ')}). `;
+    return { branch, base, heads, merge: cur, note };
+  } finally {
+    if (fetched) await dropRefs();
   }
-  const note = `train ${prList(prs)} on ${branch} ${base.slice(0, 12)}: merge ${cur.slice(0, 12)} (heads ${heads.map((h) => `#${h.pr} ${h.sha.slice(0, 12)}`).join(', ')}). `;
-  return { branch, base, heads, merge: cur, note };
 }

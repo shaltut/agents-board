@@ -31,7 +31,7 @@ test('a Codex seat whose row holds the agent name as its model is not told to re
 });
 
 test('cb.iam with an agent name as --model binds, stores no model, and a bind later heals a row that held one', async () => {
-  for (const m of ['codex', 'Codex', ' claude ', 'opencode', 'opencode2', 'agy', 'pi']) {
+  for (const m of ['codex', 'Codex', ' claude ', 'opencode', 'opencode2', 'agy', 'pi', 'cursor']) {
     await bind('p9', 'W9@dv', m);
     const [row] = await sql`select model, agent from cb.sessions where actor = 'W9@dv'`;
     assert.equal(row!.model, null, `'${m}' is no model`);
