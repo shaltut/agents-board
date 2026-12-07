@@ -78,6 +78,18 @@ test('an expansion outside the single quotes of such a word is still judged as c
       `bash -c 'echo "$(gh pr merge 5)"'`,
       `sh -c 'x "y" ${BT}gh pr merge 5${BT}'`,
       `ssh host 'echo "$(git push origin main)"'`,
+      // R2 on PR 662: a program that runs its argument as shell code is no text command: the word stays read as code there, and an
+      // assignment that hands its value to a program (FOO='...' cmd) is no plain assignment
+      `trap '$(gh pr merge 5)'" " EXIT`,
+      `parallel '$(gh pr merge 5)'" " ::: a`,
+      `trap '${BT}gh pr merge 5${BT} "x"' EXIT`,
+      `foo '${BT}gh pr merge 5${BT} "x"'`,
+      `FOO='${BT}gh pr merge 5${BT} "x"' foo`,
+      `FOO='${BT}gh pr merge 5${BT} "x"' trap x EXIT`,
+      // a variable that holds such text and is run is still judged
+      `M='$(gh pr merge 5) "x"'; eval "$M"`,
+      `M='${BT}gh pr merge 5${BT} "x"'; sh -c "$M"`,
+      `M='${BT}gh pr merge 5${BT} "x"'; $M`,
       // $'...' (ANSI-C): a backslash keeps \' from ending the string, so the $( ) after it is outside the quotes
       `echo $'\\'' $(git push origin main) ''"y"`,
       `echo $'a\\'b' $(git push origin main) "y"`,

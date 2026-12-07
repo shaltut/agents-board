@@ -1433,6 +1433,7 @@ function runnerArg(raw, w, name, piped) {
     // raw: cmdName takes the ! off, so SHELL_KEYWORD never sees a lone one (#4823)
     lead = /^[({`]$/.test(raw[k]) || (lead && (launches || raw[k] === '!' || SHELL_KEYWORD.has(n) || ASSIGNMENT.test(raw[k])));
   }
+  const onlyAssignments = raw.every((x) => ASSIGNMENT.test(x)); // M='text' alone; FOO='text' cmd hands the value to a program
   return (i) => {
     if (piped) return true;
     const flag = (w[i - 1] ?? '').toLowerCase();
@@ -1448,8 +1449,10 @@ function runnerArg(raw, w, name, piped) {
     // substitutions alone, so 'expands' tells scanCommands the text before the first is no command ("$r: $(gh ...)" holds no
     // program $r:). Never for a code string (python3 -c, node -e), a program the guard does not know, or a backtick, which the
     // reading here cannot pair: those are read whole, as before
-    // #7102: only an expansion the shell makes counts: one inside single quotes is text ('`$X` "y"' holds a $ and a " but runs nothing)
-    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i]) && expandsOutsideSingle(raw[i])) return runsAll || (prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true);
+    // #7102: an expansion inside single quotes is text ('`$X` "y"' holds a $ and a " but runs nothing), where the word is only data: the
+    // value of an assignment or an argument that a printing command prints. Any other command may run its argument as a shell (trap, parallel,
+    // an unknown program), so there the word is read as before (PR 662, R2)
+    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i]) && (expandsOutsideSingle(raw[i]) || !(prints[i] || onlyAssignments))) return runsAll || (prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true);
     return runsAll;
   };
 }
