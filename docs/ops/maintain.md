@@ -895,6 +895,11 @@ Set up, once, on the PC:
      `nothing ran: no test ran.`, then the counts. The runner reads counts from node:test, vitest and jest output; a
      recipe whose output holds no counts (lint, build) is not judged. A recipe that may rightly skip everything (a smoke
      that skips off its platform) sets `"passIfNothingRan": true`.
+   - A DB job waits its turn (the stack gap) before its first step, so this runner's test stacks do not start together.
+     A DB recipe whose first step only reuses its lane's running stack (and, say, clones a template database) may name a
+     check, `"stackRunning": ["node", "scripts/lane-up.mjs", "--check"]`, run with the job's environment (the lane's
+     `laneEnv` values filled in): when it exits 0 the job skips the gap and says so in its log; otherwise, or with no
+     check, it waits as before (#6913). The log ends its steps with `runner: step times: 1 (node) 4.2 s, 2 (pnpm) 51.0 s`.
 3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise`: the supervisor
    validates runner.json with the code it loaded at start.
    Restart the runner by draining it, not by stopping it: `cb runner --drain` (the lead or the owner; it refuses any other seat, and says

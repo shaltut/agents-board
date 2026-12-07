@@ -1,66 +1,77 @@
-// #6881: Ahmed's setting for the seconds between two of a runner's DB test stack starts (cb.runners.stack_gap_set, #4710):
-// cb.runner_limits_set takes it with the slots and the lanes. Real database, in the style of test/runner-queue.test.ts.
+// #6913: a DB recipe may name a check that its lane's test stack already runs (stackRunning): when it passes, the job skips
+// the stack gap (it starts no stack); and the job log gives each step's time. Real runJob, a local origin, no board or Docker.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { postgres, freshDb, TEST_URL } from './helpers.ts';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { runJob } from '../cli/runner-job.ts';
+import { loadConfig } from '../cli/recipes.ts';
 
-const clients: any[] = [];
-after(() => Promise.all(clients.map((c) => c.end())));
-
-async function setup() {
-  const sql = await freshDb(); clients.push(sql); // cb-web: the dashboard
-  const runner = postgres(TEST_URL, { onnotice: () => {}, max: 1, connection: { application_name: 'cb-runner/test' } }); clients.push(runner);
-  await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json([])}, 4, 2)`;
-  const row = async () => ({ ...(await sql`select slots_set, lanes_set, stack_gap_set, set_by from cb.runners where name = 'pc'`)[0] });
-  return { sql, runner, row };
+const tempRoot = resolve(tmpdir());
+const root = mkdtempSync(join(tempRoot, 'cb-gap-'));
+after(() => {
+  assert.equal(dirname(resolve(root)), tempRoot);
+  rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+});
+const work = join(root, 'work'), origin = join(root, 'origin.git'), home = join(root, 'home');
+mkdirSync(work);
+const env = { ...process.env, GIT_CONFIG_GLOBAL: join(root, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1',
+  GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@test.invalid', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@test.invalid' };
+writeFileSync(env.GIT_CONFIG_GLOBAL, '');
+const git = (...args: string[]) => execFileSync('git', args, { cwd: work, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+git('init', '-q', '--bare', origin);
+git('init', '-q', '-b', 'main');
+git('remote', 'add', 'origin', origin);
+writeFileSync(join(work, 'lock.txt'), 'v1');
+writeFileSync(join(work, 'ok.mjs'), `console.log('ℹ pass 1'); console.log('ℹ fail 0');\n`);
+// the check: exits 0 when the lane's stack "runs" (WARM=1), and proves it sees the lane's env
+writeFileSync(join(work, 'warm.mjs'), `if (process.env.TEST_STACK_PROJECT !== 'it-2') process.exit(3); process.exit(process.env.WARM === '1' ? 0 : 1);\n`);
+git('add', '.');
+git('commit', '-qm', 'fixtures');
+git('push', '-q', 'origin', 'main');
+const sha = git('rev-parse', 'HEAD');
+let seq = 0;
+const config = (recipe: Record<string, unknown>) => JSON.stringify({ slots: 2, dbLanes: 2, laneEnv: ['TEST_STACK_PROJECT'], log: { host: '127.0.0.1', port: 1, peers: [] }, projects: {
+  gap: { base: join(root, 'slots'), git: origin, lockfile: 'lock.txt', install: ['node', '-e', 'void 0'], installTimeout: 60,
+    recipes: { itest: { db: true, steps: [['node', 'ok.mjs'], ['node', 'ok.mjs']], timeout: 60, env: { TEST_STACK_PROJECT: 'it-{lane}' }, ...recipe } } } } });
+async function dbJob(recipe: Record<string, unknown>) {
+  const id = ++seq;
+  let turns = 0;
+  const result = await runJob({ id, project: 'gap', recipe: 'itest', sha, params: {} },
+    { cfg: loadConfig(config(recipe)), home, slot: 1, lane: 2, stop: new AbortController().signal, dockerInfo: ['node', '-e', 'void 0'],
+      stackTurn: async () => { turns++; return 5000; } });
+  return { result, turns, log: readFileSync(join(home, 'logs', `${id}.log`), 'utf8') };
 }
 
-test('stack gap: Ahmed sets it, the runner reads it, the other settings are left alone', async () => {
-  const { sql, runner, row } = await setup();
-  const [{ s }] = await sql`select cb.runner_limits_set('pc', null, null, 'ahmed', stack_gap => 10) as s`;
-  assert.deepEqual(s, { name: 'pc', slots_set: null, lanes_set: null, stack_gap_set: 10 });
-  assert.deepEqual(await row(), { slots_set: null, lanes_set: null, stack_gap_set: 10, set_by: 'ahmed' });
-  assert.equal((await runner`select cb.runner_settings('pc') as s`)[0].s.stack_gap_set, 10);
-  // slots and lanes set or cleared keep the gap; the gap set keeps them
-  await sql`select cb.runner_limits_set('pc', 6, 2, 'ahmed')`;
-  await sql`select cb.runner_limits_set('pc', null, null, 'ahmed', clear_lanes => true)`;
-  assert.deepEqual(await row(), { slots_set: 6, lanes_set: null, stack_gap_set: 10, set_by: 'ahmed' });
-  await sql`select cb.runner_limits_set('pc', null, null, 'ahmed', stack_gap => 0)`; // 0: no wait at all
-  assert.deepEqual(await row(), { slots_set: 6, lanes_set: null, stack_gap_set: 0, set_by: 'ahmed' });
-  // null keeps it; clear goes back to the runner's 30 s
-  await sql`select cb.runner_limits_set('pc', 8, null, 'ahmed')`;
-  assert.equal((await row()).stack_gap_set, 0);
-  await sql`select cb.runner_limits_set('pc', null, null, 'ahmed', clear_stack_gap => true)`;
-  assert.deepEqual(await row(), { slots_set: 8, lanes_set: null, stack_gap_set: null, set_by: 'ahmed' });
+test('#6913: a lane stack the check finds running skips the stack gap', async () => {
+  const { result, turns, log } = await dbJob({ stackRunning: ['node', 'warm.mjs'], env: { TEST_STACK_PROJECT: 'it-{lane}', WARM: '1' } });
+  assert.equal(result?.state, 'passed', log);
+  assert.equal(turns, 0, log);
+  assert.match(log, /runner: this lane's test stack already runs: no stack gap/);
 });
 
-test('stack gap: 0 to 300 seconds, Ahmed only, on a runner that exists', async () => {
-  const { sql, row } = await setup();
-  await sql`select cb.runner_limits_set('pc', null, null, 'ahmed', stack_gap => 300)`;
-  for (const bad of [-1, 301]) await assert.rejects(sql`select cb.runner_limits_set('pc', null, null, 'ahmed', stack_gap => ${bad})`, /stack gap must be 0 to 300/);
-  assert.equal((await row()).stack_gap_set, 300, 'a refused value changes nothing');
-  await assert.rejects(sql`select cb.runner_limits_set('pc', null, null, 'cai', stack_gap => 10)`, /only Ahmed/);
-  await assert.rejects(sql`select cb.runner_limits_set('ghost', null, null, 'ahmed', stack_gap => 10)`, /no runner ghost/);
-  // the range holds on the row itself, whatever writes it (as the slots' does)
-  await assert.rejects(sql`update cb.runners set stack_gap_set = 301`, /runners_stack_gap_set_check/);
+test('#6913: a stack the check does not find running waits its turn, as a recipe with no check does', async () => {
+  for (const recipe of [{ stackRunning: ['node', 'warm.mjs'] }, {}]) {
+    const { result, turns, log } = await dbJob(recipe);
+    assert.equal(result?.state, 'passed', log);
+    assert.equal(turns, 1, log);
+    assert.match(log, /runner: waited 5 s so this runner's test stacks do not start together/);
+  }
 });
 
-test('stack gap: a change wakes the Runners page (cb_queue), like the slots', async () => {
-  const { sql } = await setup();
-  const listener = postgres(TEST_URL, { onnotice: () => {}, max: 1 }); clients.push(listener);
-  let woke = 0;
-  await listener.listen('cb_queue', () => { woke++; });
-  const before = woke;
-  await sql`select cb.runner_limits_set('pc', null, null, 'ahmed', stack_gap => 10)`;
-  for (let i = 0; i < 50 && woke === before; i++) await new Promise((r) => setTimeout(r, 100));
-  assert.ok(woke > before, 'no cb_queue notice after the change');
+test('#6913: the job log gives each step its time', async () => {
+  const { log } = await dbJob({});
+  assert.match(log, /runner: step times: 1 \(node\) \d+\.\d s, 2 \(node\) \d+\.\d s$/m);
+  // a failing step's own last lines are its output, not the times
+  const failed = await dbJob({ steps: [['node', '-e', 'console.error("last words"); process.exit(1)']] });
+  assert.match(failed.result!.summary, /last words/);
+  assert.doesNotMatch(failed.result!.summary, /step times/);
+  assert.match(failed.log, /runner: step times: 1 \(node\) /);
 });
 
-// the Runners page shows the number it sets
-test('stack gap: cb.runner_queue lists it with the runner', async () => {
-  const { sql } = await setup();
-  const gap = async () => (await sql`select cb.runner_queue(null, 1) as q`)[0].q.runners[0].stack_gap_set;
-  assert.equal(await gap(), null);
-  await sql`select cb.runner_limits_set('pc', null, null, 'ahmed', stack_gap => 10)`;
-  assert.equal(await gap(), 10);
+test('#6913: stackRunning is for DB recipes and is a command', () => {
+  assert.throws(() => loadConfig(config({ db: false, env: {}, stackRunning: ['node', 'warm.mjs'] })), /stackRunning.*DB recipes only/);
+  assert.throws(() => loadConfig(config({ stackRunning: 'node warm.mjs' })), /stackRunning/);
 });
