@@ -5306,9 +5306,22 @@ function shlexWords(value) {
   return words;
 }
 const LIST_PLUS_SPLIT = /^\s*(?:,\s*)?\]\s*\+\s*(?:(shlex)\s*\.\s*split\s*\(\s*)?$/;
-const SPLIT_OPEN = /\s*\.\s*split\s*\(/y;
+const METHOD_DOT = /\s*\./y;
+const SPLIT_METHOD = /\s*(splitlines|rsplit|split)\s*\(/y;
 const SPLIT_ARGUMENT = /\s*(?:(?:None|"([^"\\\r\n]+)"|'([^'\\\r\n]+)')\s*,?\s*)?\)/y;
-const SHLEX_CLOSE = /\s*\)/y;
+const EMPTY_CLOSE = /\s*\)/y;
+function splitWords(value, method, separator) {
+  if (method === 'splitlines') {
+    const lines = value.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/u);
+    if (lines.at(-1) === '') lines.pop();
+    return lines;
+  }
+  if (separator === undefined) return value.split(/[\p{White_Space}\x1c-\x1f]+/u).filter(Boolean);
+  if (method === 'split' || separator.length === 1) return value.split(separator, SCRIPT_STRINGS_MAX + 1);
+  // Overlapping separators match from the right in rsplit.
+  const reverse = (s) => Array.from(s).reverse().join('');
+  return reverse(value).split(reverse(separator), SCRIPT_STRINGS_MAX + 1).reverse().map(reverse);
+}
 // The strings of one reading of the text: each literal as a string (raw and decoded), each run joined by + . .. or nothing, and
 // each comma list of them as a command of quoted words. Calls itself on each string, depth levels down; room bounds the work.
 // line: the reading is one line, whose strings are also read joined by blanks (os.system("git push" + chr(32) + "-f ..."))
@@ -5385,16 +5398,18 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     end = Math.min(text.length, to + quote.length);
     const joined = run && gap && LIST_PLUS_SPLIT.exec(gap);
     if (joined) {
-      SPLIT_OPEN.lastIndex = end;
-      if (joined[1] || SPLIT_OPEN.test(text)) {
-        const suffix = joined[1] ? SHLEX_CLOSE : SPLIT_ARGUMENT;
-        suffix.lastIndex = joined[1] ? end : SPLIT_OPEN.lastIndex;
+      METHOD_DOT.lastIndex = end;
+      if (joined[1] || METHOD_DOT.test(text)) {
+        SPLIT_METHOD.lastIndex = METHOD_DOT.lastIndex;
+        const method = joined[1] || SPLIT_METHOD.exec(text)?.[1];
+        if (!method) return false;
+        const suffix = method === 'shlex' || method === 'splitlines' ? EMPTY_CLOSE : SPLIT_ARGUMENT;
+        suffix.lastIndex = joined[1] ? end : SPLIT_METHOD.lastIndex;
         const argument = suffix.exec(text);
         if (!argument) return false;
         const value = /r/i.test(prefix) ? raw : decoded;
         const separator = argument[1] ?? argument[2];
-        const words = joined[1] ? shlexWords(value) : separator !== undefined ? value.split(separator)
-          : value.split(/[\p{White_Space}\x1c-\x1f]+/u).filter(Boolean);
+        const words = joined[1] ? shlexWords(value) : splitWords(value, method, separator);
         if (!words || words.length > SCRIPT_STRINGS_MAX) return false;
         list.push(run);
         run = { raw, decoded, words };

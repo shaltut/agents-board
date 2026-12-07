@@ -20,6 +20,11 @@ test('#7024: the guard sees the script filename in a joined Python argument list
     ['subprocess.run(["bash"] + "-e layout-reader.sh".split(" "))', 'layout-reader.sh'],
     ['subprocess.run(["bash"] + "-e,layout reader.sh".split(","))', 'layout reader.sh'],
     ['subprocess.run(["bash"] + "-e   layout-reader.sh".split(None))', 'layout-reader.sh'],
+    ['subprocess.run(["bash"] + "-e layout-reader.sh".rsplit())', 'layout-reader.sh'],
+    ['subprocess.run(["bash"] + "-e   layout-reader.sh".rsplit(None))', 'layout-reader.sh'],
+    ['subprocess.run(["bash"] + "-e layout-reader.sh".rsplit(" "))', 'layout-reader.sh'],
+    ['subprocess.run(["bash"] + "layout.shxxxarg".rsplit("xx"))', 'layout.shx'],
+    ['subprocess.run(["bash"] + "-e\\r\\nlayout reader.sh\\n".splitlines())', 'layout reader.sh'],
     ['subprocess.run(["bash",] + "  -e   layout-reader.sh  ".split())', 'layout-reader.sh'],
     ['subprocess.run(["display"] + "-e layout-reader.sh".split(), executable="/bin/bash")', 'layout-reader.sh'],
     ['os.execv("/bin/bash", ["display"] + "-e layout-reader.sh".split())', 'layout-reader.sh'],
@@ -32,6 +37,12 @@ test('#7024: the guard sees the script filename in a joined Python argument list
       readScript(path: string) { reads.push(path); return ''; } });
     assert.equal(result.allow, true, call);
     assert.ok(reads.includes(filename), call);
+  }
+});
+
+test('#7024: unsupported methods on a joined string refuse the list', () => {
+  for (const method of ['partition(" ")', 'rsplit(None, 1)', 'splitlines(True)']) {
+    assert.equal(ask(`python3 -c 'import subprocess; subprocess.run(["echo"] + "hello world".${method})'`).allow, false, method);
   }
 });
 
