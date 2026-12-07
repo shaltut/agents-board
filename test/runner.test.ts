@@ -1136,6 +1136,29 @@ test('a slot reset keeps turbo\'s .turbo cache folders and still removes other u
   assert.ok(!existsSync(join(slot, 'stray.txt')) && !existsSync(join(slot, 'pkg', 'a', 'dist')), 'other untracked files and build output are cleaned');
 });
 
+// #6882: the kept .turbo/cache grew without bound. The slot reset drops cache entries not written in 14 days (turbo's entries are
+// <hash>.tar.zst and <hash>-meta.json at the root's .turbo/cache); newer ones and every package's .turbo stay.
+test('a slot reset prunes .turbo/cache entries older than 14 days and keeps newer ones', async () => {
+  git('checkout', '-q', '-b', 'turbo-prune', 'main');
+  mkdirSync(join(WORK, 'pkg', 'a'), { recursive: true });
+  const C = commit('turbo prune', { 'package.json': '{"name":"root"}\n', 'pkg/a/package.json': '{"name":"a"}\n' });
+  git('push', '-q', 'origin', 'turbo-prune');
+  git('checkout', '-q', 'main');
+  assert.equal((await direct('turbo-prune', ORIGIN, 900050, C))?.state, 'passed');
+  const slot = join(TMP, 'direct', 'turbo-prune-1');
+  const plant = (rel: string, daysOld: number) => {
+    mkdirSync(join(slot, rel, '..'), { recursive: true }); writeFileSync(join(slot, rel), '1');
+    const t = new Date(Date.now() - daysOld * 86_400_000); utimesSync(join(slot, rel), t, t);
+  };
+  plant('.turbo/cache/old.tar.zst', 15); plant('.turbo/cache/old-meta.json', 15);
+  plant('.turbo/cache/new.tar.zst', 13); plant('.turbo/cache/new-meta.json', 1);
+  plant('pkg/a/.turbo/turbo-build.log', 40);
+  assert.equal((await direct('turbo-prune', ORIGIN, 900051, C))?.state, 'passed');
+  assert.ok(!existsSync(join(slot, '.turbo', 'cache', 'old.tar.zst')) && !existsSync(join(slot, '.turbo', 'cache', 'old-meta.json')), 'entries older than 14 days are dropped');
+  assert.ok(existsSync(join(slot, '.turbo', 'cache', 'new.tar.zst')) && existsSync(join(slot, '.turbo', 'cache', 'new-meta.json')), 'newer entries stay');
+  assert.ok(existsSync(join(slot, 'pkg', 'a', '.turbo', 'turbo-build.log')), 'a package\'s .turbo is not the cache and stays');
+});
+
 // #6438, #6652: --fresh failed a PR job whose GitHub merge ref was stale. A localmerge runner builds every PR job on the main it just
 // fetched, so nothing is stale: --fresh is taken and changes nothing, and no STALE BASE line is written
 const addPrFresh = async (pr: number) =>

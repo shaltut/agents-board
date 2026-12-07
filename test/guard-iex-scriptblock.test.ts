@@ -145,6 +145,11 @@ const DECOYS = [
   `$s = 'ls'; set -Name 's' -Value '${P}'; iex $s`,
   `$s = 'ls'; if ((gv s).Value = '${P}') { iex $s }`,
   `$s = 'ls'; iex ($t = 'ls'; (gv s).Value = $u; $s)`,
+  // R2 round 2: IFS splits the value where the command runs, so its text is not what the guard reads
+  `IFS=x; s='gitxpushx-fxoriginxfeat'; eval $s`,
+  `s='gitxpushx-fxoriginxfeat'; IFS=x; eval $s`,
+  `export IFS=x; s='gitxpushx-fxoriginxfeat'; eval $s`,
+  `s='gitxpushx-fxoriginxfeat'; IFS=x eval $s`,
 ];
 
 test('#6628: a variable a carrier runs is unread when another statement of the command may write it', () => {
