@@ -4109,3 +4109,18 @@ test('#4923, #5061: long runs of search words, quotes and separators are read in
     withinBudget(`${name}, judged`, (again) => evaluate({ tool: 'shell', command: small + ' '.repeat(again), role: 'builder', shell: 'bash' }), budget);
   }
 });
+
+// #6919: PowerShell ends a quote at a smart quote of its kind (here-strings too). The message stripper blanked the whole
+// '...' or "..." piece, so where the line is PowerShell the words after the smart quote ran unseen
+test('#6919: where the line is PowerShell, a quoted message holding a smart quote is not taken as text', () => {
+  const W = 're' + 'boot', ps = { shell: 'powershell' };
+  mustBlock([
+    `cb huddle say 3 @" \nit\n“@;${W}"\n"@`, // the shape main allowed: PowerShell parses it with the word as a command
+    `cb log 1 'x’; ${W}; 'y'`,
+    `cb log 1 "x”; ${W}; "`,
+    `cb log 1 @'\nx\n’@; ${W}; '\n'`,
+  ], 'builder', ps);
+  // a smart quote in a message is still fine where nothing after it is refused, and bash reads as before
+  mustAllow([`cb log 1 'it’s done'`, `cb log 1 "the “fix”"`], 'builder', ps);
+  mustAllow([`cb log 1 'x’; ${W}; '`], 'builder', { shell: 'bash' });
+});
