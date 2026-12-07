@@ -71,8 +71,9 @@ const PS_STRING_AT = /"(?:\\.|[^"\\$`])*"/y;
 const PS_STRING_BODY = /(?:\\.|[^"\\$`])*/y;
 // A message command plus its same-line args: quoted runs, escaped pairs or bare words (stops at ; & | newline).
 // #4932: cb by path (node cli/cb.ts), --as before the command, the other commands that carry a note (block, reply,
-// broadcast, huddle open/say/close, mem add), and git -C <dir> commit
-const MESSAGE_HEAD = String.raw`\bcb(?:\.ts)?[ \t]+(?:--as[ \t]+\S+[ \t]+)?(?:(?:tell|ask|log|add|bug|done|move|fail|pass|edit|block|reply|broadcast)|(?:huddle[ \t]+(?:open|say|close)|mem[ \t]+add))\b|\bgit(?:[ \t]+-C[ \t]+(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^\s"']+))?[ \t]+commit\b|\bgh[ \t]+pr[ \t]+(?:create|comment|review)\b|\bherdr(?:[ \t]+--machine[ \t]+\S+)?[ \t]+agent[ \t]+prompt\b`;
+// broadcast, huddle open/say/close, mem add), and git -C <dir> commit. #6657: gh pr edit and gh issue create, comment and edit
+// carry a body as gh pr create does (and MESSAGE_READER reads their stdin body as text, so a pipe on from them is judged here too)
+const MESSAGE_HEAD = String.raw`\bcb(?:\.ts)?[ \t]+(?:--as[ \t]+\S+[ \t]+)?(?:(?:tell|ask|log|add|bug|done|move|fail|pass|edit|block|reply|broadcast)|(?:huddle[ \t]+(?:open|say|close)|mem[ \t]+add))\b|\bgit(?:[ \t]+-C[ \t]+(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^\s"']+))?[ \t]+commit\b|\bgh[ \t]+(?:pr[ \t]+(?:create|comment|review|edit)|issue[ \t]+(?:create|comment|edit))\b|\bherdr(?:[ \t]+--machine[ \t]+\S+)?[ \t]+agent[ \t]+prompt\b`;
 const MESSAGE_AT = new RegExp(MESSAGE_HEAD, 'g');
 const ARG_BLANKS = /[ \t]+/y;
 const ARG_PIECE = new RegExp(String.raw`(${QUOTED})|\\.|[^\s;&|"'\\]+`, 'y'); // a quoted run, an escaped pair or bare text
@@ -339,8 +340,8 @@ const FD_DUP = /(?<=>)&(?=(?:\d+|-)(?:[ \t<>]|$))/g;
 const STOP_WORD = /-[\x22\x27\x60\u2018-\u201f]*-[\x22\x27\x60\u2018-\u201f]*%/;
 const STOP_AT = /-[\x22\x27\x60\u2018-\u201f]*-[\x22\x27\x60\u2018-\u201f]*%/y;
 // #6877: gh pr create, comment and review read their text from stdin with --body-file - (or -F -), as git commit does (a line with the PowerShell
-// stop-parsing word --% is never text: writesText; gh pr edit has its own rule)
-const MESSAGE_READER = /^[ \t]*(?:cb[ \t]|git[ \t]+commit\b.*-F[ \t]+-|gh[ \t]+pr[ \t]+(?:create|comment|review)\b.*(?:-F|--body-file)(?:[ \t]+|=)-(?=[ \t]|$))/;
+// stop-parsing word --% is never text: writesText). #6657: so do gh pr edit and gh issue create, comment and edit
+const MESSAGE_READER = /^[ \t]*(?:cb[ \t]|git[ \t]+commit\b.*-F[ \t]+-|gh[ \t]+(?:pr[ \t]+(?:create|comment|review|edit)|issue[ \t]+(?:create|comment|edit))\b.*(?:-F|--body-file)(?:[ \t]+|=)-(?=[ \t]|$))/;
 
 // #4834: a cat's body is its output: text only when that goes to a file. A device may be the pipe itself (/dev/stdout,
 // /proc/self/fd/1), and a command piped on may hand the body to a shell, whatever the target is called ($OUT)
