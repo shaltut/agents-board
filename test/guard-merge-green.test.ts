@@ -82,6 +82,18 @@ const MERGES = [
   'xargs cb < args.txt',
   "shopt -s expand_aliases\nalias m='cb merge-green x --go'\nm",
   'alias m="cb merge-green x --go"; m',
+  // R2 round 2 at 8c726fe6: a brace word a runner fills in; parallel appends words as xargs does; an alias of cb itself
+  'cb merge-green {} --go',
+  'echo 12 | xargs -I{} cb merge-green {} --go',
+  'find . -name 12 -exec cb merge-green {} --go \\;',
+  'parallel cb merge-green {} --go ::: 12',
+  'parallel cb ::: merge-green ::: 12 ::: --go',
+  'parallel -a f cb',
+  'alias m=cb; m merge-green x --go',
+  "alias m='cb'\nm merge-green x --go",
+  'Set-Alias m cb; m merge-green x --go',
+  'Set-Alias -Name m -Value cb.cmd; m merge-green x --go',
+  'New-Alias m cb; m @a',
   'cd x; (cb merge-green x --go)', // a subshell is still read, now that a ( starting a word is a grouping
   'echo ok && ( cb merge-green x --go )',
 ];
@@ -135,6 +147,10 @@ test('a dry run (no --go), and text that only names the command, stay allowed fo
     'echo 6681 | xargs cb show', // xargs into another subcommand
     "alias m='cb merge-green x'",
     'cb log 6681 (Get-Date)',
+    'parallel cb show ::: 1 2',
+    'alias m=cb; m log 6681 done',
+    'Set-Alias m cb; m merge-green x',
+    'alias ll="ls -l"; ll merge-green --go',
   ];
   for (const role of [...NOT_LEAD, 'lead']) for (const c of rows) assert.equal(run(role, c).allow, true, `${role}: ${c}`);
   // a role that commits may name it in a commit message
