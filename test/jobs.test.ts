@@ -20,7 +20,9 @@ async function setup() {
   const runner = runnerConn();
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${runner.json(RECIPES as any)})`;
   const session = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: 'claude-session' } }); clients.push(session);
-  const add = (actor: string, recipe = 'test', params: any = { files: ['a.test.ts'] }, sha = 'abcdef1234') =>
+  // #6802: each call a check of its own (distinct files): the board returns the job already queued for the same check
+  let n = 0;
+  const add = (actor: string, recipe = 'test', params: any = { files: [`a${++n}.test.ts`] }, sha = 'abcdef1234') =>
     session`select cb.job_add('demo', ${recipe}, ${sha}, ${session.json(params)}, null, ${actor}) as r`.then((r: any) => r[0].r);
   return { sql, runner, session, add };
 }

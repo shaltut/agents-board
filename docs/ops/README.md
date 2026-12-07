@@ -42,7 +42,13 @@ his PC and MacBook and the people he shares it with all use one board.
   `/healthz`. It also runs two pollers, on whichever server holds the poller lock (one per board):
   - the **Telegram bot** (`server/telegram.ts`): pushes Ahmed's open questions, takes his answers;
   - the **GitHub watch** (`server/github.ts`): every 3 minutes, `gh api` for each repo `cb github` lists; one card per
-    PR, one short message per poll to orch. GitHub text is always marked untrusted.
+    PR, one short message per poll to orch. GitHub text is always marked untrusted. A merge closes the cards the PR is the
+    work of (its branch or a Fixes line names them, #6644; `cb.github_pr_merged` decides), up to the project's level:
+    `off`, `p2` (the default: P0 and P1 cards wait for a dev proof and a `cb done` by hand, unless tagged with one of
+    the project's `merge_close_tags`) or `all`. Merges before `merge_close_since` (the deploy, or the switch's last
+    off-to-on), or more than 24 hours before the poll, never close anything, so a catch-up after an outage or a stopped
+    watch does not replay them. A watched repo feeding the same projects whose open PRs cannot be read holds each card
+    with a note naming it, and the slice still commits.
 - **The worker API** (`server/worker.ts`, `/w/v1` on the same server, #3222): what workers call instead of Postgres;
   of them, the job runner ([maintain.md](maintain.md#the-job-runner-on-the-worker-api-3222)), the seat relay
   ([maintain.md](maintain.md#the-seat-relay-on-the-worker-api-3222)), `cb` and the hooks can so far. `GET /w/v1/hello`; `POST /w/v1/call/<function>` with `{"args": {...}}`, for the functions
@@ -140,7 +146,7 @@ process of the same user on that machine can read the key file, a seat there inc
     seen to work are not even looked up from it. Such keys are looked up four at a time in all, so strangers never hold
     the database pool. A key that has worked since the server started is unaffected. Behind a shared address (a
     Cloudflare edge with `CB_BEHIND_CLOUDFLARE=0`), a flood can keep a worker's first sign-in after a restart waiting.
-  - *One key, a leaked one included:* 1200 requests a minute (`CB_API_RATE`), 8 calls in flight, 64 open event streams,
+  - *One key, a leaked one included:* 3600 requests a minute (`CB_API_RATE`), 8 calls in flight, 64 open event streams,
     and 2 bodies over 1 MB at once. All keys together: 64 calls, 512 streams, 4 large bodies.
   - *A request:* 1 MB at most (16 MB for a question with pictures, which is about 11 MB of picture files; over the
     database a question takes 6 of 5 MB), and its body must arrive within 60 s.

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PAGES, GROUPS, digitView, headerPages, isOwner, navGroups, pageOf, parse, visiblePages, type View } from '../web/src/lib/route.ts';
+import { PAGES, GROUPS, digitView, headerPages, href, isOwner, navGroups, pageOf, parse, visiblePages, type View } from '../web/src/lib/route.ts';
 import { CHORD_MS, chord, keyName } from '../web/src/lib/keys.ts';
 
 const all = () => true; // every page treated as built, so the owner filter is what is tested
@@ -25,9 +25,9 @@ test('every page has its own g letter and its own digit; every page is on the he
   const inGroup = (id: string) => PAGES.filter((p) => p.group === id).map((p) => p.label);
   assert.deepEqual(inGroup('work'), ['Backlog', 'Goals', 'Epics']);
   assert.deepEqual(inGroup('team'), ['Sessions', 'Huddles', 'Users']);
-  assert.deepEqual(inGroup('knowledge'), ['Memory', 'History']);
+  assert.deepEqual(inGroup('knowledge'), ['Memory', 'Pages', 'History']); // Pages: every design and area page (#6858)
   assert.deepEqual(inGroup('machines'), ['Runners', 'Usage']);
-  assert.deepEqual(inGroup('settings'), ['Projects']); // the Projects list since #4559; a chosen project opens its settings
+  assert.deepEqual(inGroup('settings'), ['Projects', 'Roles']); // the Projects list since #4559 (a chosen project opens its settings); Roles since #6854
 });
 
 test('owner: the PC screen and the admin ahmed; nobody else', () => {
@@ -99,4 +99,11 @@ test('keyName: on an Arabic layout the physical key decides, for g chords and th
   // a Latin layout keeps its own key: Shift+1 is "!", not Today; Escape stays Escape
   assert.equal(keyName({ key: '!', code: 'Digit1', shiftKey: true }), '!');
   assert.equal(keyName({ key: 'Escape', code: 'Escape' }), 'Escape');
+});
+
+test('the Pages page keeps the open page in the address, apart from the task panel (#6858)', () => {
+  assert.equal(chord(0, 'd', 100, visiblePages(false, all)).view, 'pages');
+  const r = parse('#/pages?p=demo&pg=area%3Ademo%3Aui');
+  assert.deepEqual([r.view, r.project, r.page, r.task], ['pages', 'demo', 'area:demo:ui', undefined]);
+  assert.equal(href({ view: 'pages', page: '12' }), '#/pages?pg=12');
 });

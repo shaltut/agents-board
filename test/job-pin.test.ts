@@ -1,0 +1,259 @@
+// #6388 part 1: cb run --runner <machine> pins a job to one runner. Refused at queue time when that runner is not live or
+// does not offer the recipe; no other runner claims it; a retry keeps the pin.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { postgres, freshDb, TEST_URL } from './helpers.ts';
+import { runCb } from './cb-run.ts';
+import { help } from '../cli/help.ts';
+
+const clients: any[] = [];
+after(() => Promise.all(clients.map((c) => c.end())));
+const conn = (app: string) => { const c = postgres(TEST_URL, { onnotice: () => {}, connection: { application_name: app } }); clients.push(c); return c; };
+const refusal = (re: RegExp) => (e: any) => { assert.match(String(e.message), re); return true; };
+
+// two runners offering demo's test; the Mac one also offers a recipe the PC one does not
+// prRunners: the runners that say in their hello that they run PR jobs (#6388 part 2); the others are old-style
+async function setup(prRunners: string[] = ['pc', 'mac']) {
+  const sql = await freshDb(); clients.push(sql);
+  await sql`select cb.ensure_project('demo')`;
+  await sql`update cb.projects set squad = '{"roles": {"builder": {}}}'::jsonb where slug = 'demo'`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('mac','p2','B1@mac','demo','builder')`;
+  const pc = conn('cb-runner/pc'), mac = conn('cb-runner/mac');
+  const test = { project: 'demo', recipe: 'test', params: {}, db: false };
+  // #6652: a runner runs PR jobs when it builds the merge itself (localmerge)
+  const caps = (c: any, name: string) => (prRunners.includes(name) ? c.json(['pr', 'localmerge']) : null);
+  await pc`select cb.runner_hello('pc', 'http://127.0.0.1:1', ${pc.json([test] as any)}, caps => ${caps(pc, 'pc')})`;
+  await mac`select cb.runner_hello('mac', 'http://127.0.0.1:1', ${mac.json([test, { project: 'demo', recipe: 'itest', params: {}, db: true }] as any)}, caps => ${caps(mac, 'mac')})`;
+  const session = conn('claude-session');
+  // #6802: each call a check of its own (its own sha): the board returns the job already queued for the same check, whatever the pin
+  let n = 0;
+  const add = (pin: string | null, recipe = 'test') =>
+    session`select cb.job_add('demo', ${recipe}, ${'abcdef' + (++n).toString(16).padStart(2, '0')}, '{}'::jsonb, null, 'B1@mac', null, ${pin}) as r`.then((r: any) => r[0].r);
+  return { sql, pc, mac, session, add };
+}
+
+test('a pinned job is taken only by its runner; an unpinned one by either', async () => {
+  const { sql, pc, mac, add } = await setup();
+  const r = await add('mac');
+  assert.equal(r.pin, 'mac');
+  assert.equal((await pc`select cb.job_claim('pc', true) as j`)[0].j, null, 'the PC runner leaves it');
+  const [{ j }] = await mac`select cb.job_claim('mac', true) as j`;
+  assert.equal(j.id, r.id);
+  assert.equal(j.runner, 'mac');
+  assert.equal((await sql`select pin from cb.jobs where id = ${r.id}`)[0].pin, 'mac');
+  const free = await add(null);
+  assert.equal(free.pin ?? null, null);
+  assert.equal((await pc`select cb.job_claim('pc', true) as j`)[0].j.id, free.id);
+});
+
+test('a pinned job waits behind nothing it should not: the other runner takes the next unpinned job past it', async () => {
+  const { pc, add } = await setup();
+  const pinned = await add('mac');
+  const free = await add(null);
+  assert.equal((await pc`select cb.job_claim('pc', true) as j`)[0].j.id, free.id, 'the pinned job ahead of it is not taken');
+  assert.ok(pinned.id < free.id);
+});
+
+test('a pin is refused at queue time: unknown runner, not live, paused, or no such recipe', async () => {
+  const { sql, add } = await setup();
+  await assert.rejects(add('nowhere'), refusal(/no runner named nowhere: cb jobs lists the runners/));
+  await assert.rejects(add('pc', 'itest'), refusal(/pc does not offer itest for demo/));
+  await sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'mac'`;
+  await assert.rejects(add('mac'), refusal(/mac is not live \(no beat in 90 s, paused or draining\)/));
+  await sql`update cb.runners set last_seen = now() where name = 'mac'`;
+  await sql`select cb.runner_set('mac', 'paused', 'ahmed')`;
+  await assert.rejects(add('mac'), refusal(/mac is not live/));
+  assert.equal((await sql`select count(*)::int n from cb.jobs`)[0].n, 0);
+});
+
+test('a retry of a pinned job is pinned to the same runner', async () => {
+  const { sql, mac, add } = await setup();
+  const r = await add('mac');
+  await mac`select cb.job_claim('mac', true)`;
+  await sql`update cb.jobs set state = 'failed', finished_at = now() where id = ${r.id}`;
+  const [{ n }] = await sql`select cb.job_retry(${r.id}::bigint, 'ahmed') as n`;
+  assert.equal(n.pin, 'mac');
+  assert.equal((await sql`select pin from cb.jobs where id = ${n.id}`)[0].pin, 'mac');
+});
+
+test('cb run --runner pins the job and says so; cb jobs shows the pin; help names the flag', async () => {
+  const { sql } = await setup();
+  const env = { HERDR_PANE_ID: 'p2', CB_MACHINE: 'mac', CB_ACTOR: '' };
+  const r = runCb(['run', 'test', '--sha', 'abcdef1', '--runner', 'mac'], env);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /job #\d+ queued \(\d+ ahead\), pinned to mac/);
+  assert.match(runCb(['jobs', 'demo'], env).out, /queued demo test at abcdef1 by B1@mac, pinned to mac/);
+  const bad = runCb(['run', 'test', '--sha', 'abcdef1', '--runner', 'nowhere'], env);
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.err, /no runner named nowhere/);
+  assert.equal((await sql`select count(*)::int n from cb.jobs`)[0].n, 1);
+  assert.match(JSON.stringify(help('run')), /--runner <machine>/);
+});
+
+// #6388 part 2 (the board's and the CLI's side; the runner's fetch and trust gate are in test/runner.test.ts)
+test('a PR job needs no sha, shows as the PR, and a retry keeps its number', async () => {
+  const { sql, mac, session } = await setup();
+  const r = (await session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, 12) as r`)[0].r;
+  assert.equal(r.pr, 12);
+  const row = (await sql`select sha, pr from cb.jobs where id = ${r.id}`)[0];
+  assert.equal(row.pr, 12);
+  assert.match(row.sha, /^0{40}$/);
+  await assert.rejects(session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, 0)`, refusal(/pr must be a pull request number/));
+  await assert.rejects(session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac')`, refusal(/sha must be 7 to 40 hex characters/));
+  await mac`select cb.job_claim('mac', true)`;
+  await sql`update cb.jobs set state = 'failed', finished_at = now() where id = ${r.id}`;
+  const [{ n }] = await sql`select cb.job_retry(${r.id}::bigint, 'ahmed') as n`;
+  assert.equal(n.pr, 12);
+});
+
+test('cb run --pr and --ref queue a PR job; a bad ref or no commit at all is refused in words', async () => {
+  const { sql } = await setup();
+  const env = { HERDR_PANE_ID: 'p2', CB_MACHINE: 'mac', CB_ACTOR: '' };
+  const a = runCb(['run', 'test', '--pr', '12'], env);
+  assert.equal(a.code, 0, a.err);
+  assert.match(a.out, /^job #\d+ queued \(\d+ ahead\)/);
+  const b = runCb(['run', 'test', '--ref', 'refs/pull/13/merge'], env);
+  assert.equal(b.code, 0, b.err);
+  assert.deepEqual((await sql`select pr from cb.jobs order by id`).map((x: any) => x.pr), [12, 13]);
+  assert.match(runCb(['jobs', 'demo'], env).out, /queued demo test at PR #12 by B1@mac/);
+  assert.match(runCb(['run', 'test', '--ref', 'refs/heads/main'], env).err, /--ref takes a pull request merge ref, refs\/pull\/<number>\/merge/);
+  assert.match(runCb(['run', 'test', '--pr', '12', '--ref', 'refs/pull/13/merge'], env).err, /name different pull requests/);
+  assert.match(runCb(['run', 'test', '--pr', 'abc'], env).err, /--pr needs a pull request number/);
+  assert.match(runCb(['run', 'test'], env).err, /give the commit: --sha <sha>.*or a pull request: --pr <number>/);
+  assert.match(JSON.stringify(help('run')), /--pr <number>/);
+});
+
+// round 2 (PR 427 review): a pinned job whose runner stops, or stops offering the recipe, must not wait for it unseen
+test('cb run --wait on a pinned job ends with words when the runner stops beating mid-wait', { timeout: 20_000 }, async () => {
+  const { sql, session } = await setup();
+  const { runCmd } = await import('../cli/jobs.ts');
+  const waiting = runCmd(session, { recipe: 'test', sha: 'abcdef1', project: 'demo', pin: 'mac', params: {}, wait: true, actor: 'B1@mac', pollMs: 40 });
+  await new Promise((r) => setTimeout(r, 250));
+  await sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'mac'`;
+  const r = await waiting;
+  assert.equal(r.code, 1);
+  assert.match(r.out, /job #\d+ is pinned to mac, which is not live: cb job cancel \d+ and queue again \(without --runner or on a live runner\)/);
+});
+
+test('cb run --wait on a pinned job ends with words when the runner no longer offers the recipe', { timeout: 20_000 }, async () => {
+  const { sql, session } = await setup();
+  const { runCmd } = await import('../cli/jobs.ts');
+  const waiting = runCmd(session, { recipe: 'test', sha: 'abcdef1', project: 'demo', pin: 'mac', params: {}, wait: true, actor: 'B1@mac', pollMs: 40 });
+  // wait for the job to be queued, not a fixed delay (#6434): on a loaded PC the queueing took longer than that, and the recipe went
+  // before the job did, so job_add refused it
+  for (const until = Date.now() + 15_000; (await sql`select 1 from cb.jobs where project = 'demo' and pin = 'mac' and state = 'queued'`).length === 0;) {
+    assert.ok(Date.now() < until, 'the job was never queued');
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  await sql`delete from cb.runner_recipes where runner = 'mac' and recipe = 'test'`;
+  const r = await waiting;
+  assert.equal(r.code, 1);
+  assert.match(r.out, /job #\d+ is pinned to mac, which no longer offers test: cb job cancel \d+ and queue again \(without --runner or on a live runner\)/);
+});
+
+test('cb jobs says on a queued pinned job that its runner is not live, or lacks the recipe; a live pin is as before', async () => {
+  const { sql, add, session } = await setup();
+  const { jobsCmd } = await import('../cli/jobs.ts');
+  await add('mac');
+  assert.match((await jobsCmd(session, 'demo')).out, /queued demo test at abcdef0 by B1@mac, pinned to mac(?!:)/); // the helper's sha abcdef01
+  await sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'mac'`;
+  const down = (await jobsCmd(session, 'demo')).out;
+  assert.match(down, /pinned to mac: not live/);
+  await sql`update cb.runners set last_seen = now() where name = 'mac'`;
+  await sql`delete from cb.runner_recipes where runner = 'mac' and recipe = 'test'`;
+  assert.match((await jobsCmd(session, 'demo')).out, /pinned to mac: no longer offers test/);
+});
+
+test('a retry of a pinned job whose runner is down says what the seat can do', async () => {
+  const { sql, mac, add } = await setup();
+  const r = await add('mac');
+  await mac`select cb.job_claim('mac', true)`;
+  await sql`update cb.jobs set state = 'failed', finished_at = now() where id = ${r.id}`;
+  await sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'mac'`;
+  await assert.rejects(sql`select cb.job_retry(${r.id}::bigint, 'ahmed')`,
+    refusal(new RegExp(`job #${r.id} was pinned to mac, which cannot take it now .*mac is not live.*: cb run it again without --runner, or on a live runner`)));
+});
+
+test('the ahead count of a pinned job leaves out jobs pinned to another runner', async () => {
+  const { add } = await setup();
+  await add('pc');
+  await add('pc');
+  const m = await add('mac');
+  assert.equal(m.ahead, 0, 'two jobs pinned to pc are not ahead of a job pinned to mac');
+  const u = await add(null);
+  assert.equal(u.ahead, 3, 'an unpinned job counts every job before it');
+});
+
+// round 2 (PR 428 review): the schema is ahead of the runners for a while, and an old runner reads the sha and ignores the PR
+test('a PR job refuses a sha, in the board and in the CLI, saying it runs its head merged on the current main', async () => {
+  const { session } = await setup();
+  await assert.rejects(session`select cb.job_add('demo', 'test', 'abcdef1', '{}'::jsonb, null, 'B1@mac', null, null, 12)`,
+    refusal(/a PR job runs its head merged on the current main, not a commit: leave --sha out/));
+  const env = { HERDR_PANE_ID: 'p2', CB_MACHINE: 'mac', CB_ACTOR: '' };
+  for (const args of [['--pr', '12'], ['--ref', 'refs/pull/12/merge']]) {
+    const r = runCb(['run', 'test', '--sha', 'abcdef1', ...args], env);
+    assert.notEqual(r.code, 0);
+    assert.match(r.err, /a PR job runs its head merged on the current main, not a commit: leave --sha out/);
+  }
+});
+
+test('an old-style runner (no capability in its hello) never claims a PR job, and still claims an ordinary one', async () => {
+  const { sql, pc, mac, add, session } = await setup(['pc']);
+  const pr = (await session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, 12) as r`)[0].r;
+  assert.equal((await mac`select cb.job_claim('mac', true) as c`)[0].c, null, 'mac is old: the PR job is not its');
+  const o = await add(null);
+  assert.equal((await mac`select cb.job_claim('mac', true) as c`)[0].c?.id, o.id, 'an ordinary job is still its');
+  assert.equal((await pc`select cb.job_claim('pc', true) as c`)[0].c?.id, pr.id, 'the capable runner takes the PR job');
+  assert.equal((await sql`select count(*)::int n from cb.jobs where state = 'running'`)[0].n, 2);
+});
+
+test('a PR job with no live runner that runs PR jobs is refused at queue time; a pinned one needs that runner capable', async () => {
+  const none = await setup([]);
+  await assert.rejects(none.session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, 12)`,
+    refusal(/no live runner of demo runs PR jobs yet .*queue it with --sha/));
+  assert.equal((await none.sql`select count(*)::int n from cb.jobs`)[0].n, 0);
+  const some = await setup(['pc']);
+  await assert.rejects(some.session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, 'mac', 12)`,
+    refusal(/mac does not run PR jobs yet/));
+  const ok = (await some.session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, 'pc', 12) as r`)[0].r;
+  assert.equal(ok.pin, 'pc');
+  // a capable runner that stopped beating does not count
+  await some.sql`update cb.runners set last_seen = now() - interval '2 minutes' where name = 'pc'`;
+  await assert.rejects(some.session`select cb.job_add('demo', 'test', null, '{}'::jsonb, null, 'B1@mac', null, null, 13)`, refusal(/no runner is live|runs PR jobs yet/));
+});
+
+// #6411: a pinned job still queued past 90 s because its runner is gone (not live) or no longer offers the recipe: its requester
+// is told once, with the cancel-and-requeue step (cb.job_pins_due, on the board's minute tick). A seat that queued without
+// --wait and never looks hears it.
+test('a pinned job stuck past 90 s on a gone runner, or one without the recipe, tells its requester once', async () => {
+  const { sql, add } = await setup();
+  const told = async (id: number) => (await sql`select data->>'to' as who, summary from cb.events
+    where kind = 'message' and actor = 'runner' and summary like ${`job #${id} %`}`) as any[];
+  const gone = await add('mac'), offered = await add('mac'), fresh = await add('pc'), lacks = await add('mac');
+  await sql`update cb.jobs set created_at = now() - interval '2 minutes' where id in (${gone.id}, ${offered.id}, ${lacks.id})`;
+  // within 90 s, or the runner live and offering it: nothing to say
+  assert.equal((await sql`select cb.job_pins_due() as n`)[0].n, 0);
+  // the Mac runner stops beating; the PC one is fine (and its job is young)
+  await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'mac'`;
+  await sql`update cb.runners set last_seen = now() - interval '5 minutes' where name = 'pc'`;
+  assert.equal((await sql`select cb.job_pins_due() as n`)[0].n, 3);
+  const m = await told(gone.id);
+  assert.equal(m.length, 1);
+  assert.equal(m[0].who, 'B1@mac');
+  assert.match(m[0].summary, /pinned to mac, still queued: mac is not live \(no beat in 90 s, paused or draining\)/);
+  assert.match(m[0].summary, new RegExp(`cb job cancel ${gone.id}`));
+  assert.equal((await told(fresh.id)).length, 0, 'a job queued under 90 s ago is not told yet');
+  // once only, also on later ticks
+  assert.equal((await sql`select cb.job_pins_due() as n`)[0].n, 0);
+  assert.equal((await told(gone.id)).length, 1);
+  // a live runner that no longer offers the recipe: said so
+  await sql`update cb.runners set last_seen = now() where name = 'mac'`;
+  const later = await add('mac'), done = await add('mac');
+  await sql`delete from cb.runner_recipes where runner = 'mac' and recipe = 'test'`;
+  await sql`update cb.jobs set created_at = now() - interval '2 minutes' where id = ${later.id}`;
+  assert.equal((await sql`select cb.job_pins_due() as n`)[0].n, 1);
+  assert.match((await told(later.id))[0].summary, /mac does not offer test for demo/);
+  // a job that is no longer queued, or not pinned, is never told
+  await sql`update cb.jobs set state = 'cancelled', created_at = now() - interval '2 minutes' where id = ${done.id}`;
+  assert.equal((await sql`select cb.job_pins_due() as n`)[0].n, 0);
+});

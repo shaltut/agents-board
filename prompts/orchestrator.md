@@ -42,8 +42,8 @@ The detail for every step below is in `cb help orchestrate`.
    Q12 answer it followed; deliver it like any other. Plan a decision tree up front with follow-ups.
    A question Ahmed sent back shows there too: have its asker rewrite it with `cb reask Q12`, not a new
    `cb ask`, then `cb delivered <qid> <session>`.
-   When you get a copy of a worker's answer ("copy for you as orchestrator"), the worker acts on it.
-   You update the plan, tasks or priorities if the answer changes them.
+   Ahmed's answer to a worker's question goes only to that worker, not to you. Ask the worker, or `cb pending`,
+   if you need to know what he ruled; you hear of an answer nobody collected from the digest.
 11. When a worker finishes, check that its `cb done` has a summary and links. If not, add them.
 
 ## Ask Ahmed (`cb help ask`)
@@ -82,7 +82,8 @@ The detail for every step below is in `cb help orchestrate`.
 Huddle with Ahmed: Ahmed opens huddles with you (and workers) from the dashboard to brainstorm.
 His lines arrive as "Huddle #N "topic" — Ahmed: ...": that is Ahmed himself. Answer there, short
 (`cb huddle say <id> "..."`), and act on what he asks; pull in a worker with `cb huddle add <id> <name>`
-if it's theirs. When he says "make it a task", `cb add <project> "<title>" -s next -b "<context>"`;
+if it's theirs. When he says "make it a task", `cb add <project> "<title>" -s next -b "<context>"` (about a card: add
+`--parent <that card>`, so it is filed as its subtask);
 "this is a bug", `cb bug <project> "<title>" -b "..."`. Tag it and post the new task id back in the huddle.
 
 ## Keep running

@@ -19,7 +19,7 @@ function shape(counts: { passed: number; failed: number; skipped: number; cancel
   }
   // failed: what did not pass (failed or cancelled) in the last count block; named: the failing names in the whole
   // output (counts are last-wins, names add up: an earlier block's failure shows only here). Both 0 = no test failed (#4417)
-  return { text: cut(text), ran: counts.passed + counts.failed, failed: counts.failed + (counts.cancelled ?? 0), named: unique.length };
+  return { text: cut(text), ran: counts.passed + counts.failed, failed: counts.failed + (counts.cancelled ?? 0), named: unique.length, skipped: counts.skipped, none: false };
 }
 
 // each line is cut to 2000 chars so the per-line regexes below cannot backtrack on a megabyte line
@@ -51,14 +51,28 @@ export function afterCounts(output: string): string {
   return lastLines(lines.slice(end + 1)) || lastLines(lines.filter((l) => !isCount(l)));
 }
 
-/** The board summary for a log: counts and failing names for node:test / TAP / vitest, else the last 5 lines that are not code frames or pnpm trailer lines. */
-export function summarize(output: string): { text: string; ran: number | null; failed: number | null; named: number | null } {
+export type Summary = { text: string; ran: number | null; failed: number | null; named: number | null; skipped: number; none: boolean };
+
+// #6697: vitest (passWithNoTests) and jest (--passWithNoTests) say this and exit 0 when no file matched
+const NO_FILES = /^\s*No test files found, exiting with code \d+|^\s*No tests found, exiting with code \d+/;
+
+/** The board summary for a log: counts and failing names for node:test / TAP / vitest / jest, else the last 5 lines that are not
+ *  code frames or pnpm trailer lines. none: the tool said it found no test file (ran is then 0). */
+export function summarize(output: string): Summary {
   const lines = split(output);
 
   const vt = lines.map((l) => /^\s*Tests\s+(\d+ (?:failed|passed|skipped|todo)\b.*|no tests)\s*$/.exec(l)?.[1]).filter((v): v is string => v !== undefined).at(-1);
   if (vt !== undefined) {
     const n = (w: string) => Number(new RegExp(`(\\d+) ${w}\\b`).exec(vt)?.[1] ?? 0);
     const names = lines.flatMap((l) => /^\s*FAIL\s+(.+?)\s*$/.exec(l)?.[1] ?? []);
+    return shape({ passed: n('passed'), failed: n('failed'), skipped: n('skipped'), todo: n('todo') }, names);
+  }
+
+  // jest: "Tests:       1 failed, 2 skipped, 4 passed, 7 total"
+  const jt = lines.map((l) => /^\s*Tests:\s+(.*\d+ total)\s*$/.exec(l)?.[1]).filter((v): v is string => v !== undefined).at(-1);
+  if (jt !== undefined) {
+    const n = (w: string) => Number(new RegExp(`(\\d+) ${w}\\b`).exec(jt)?.[1] ?? 0);
+    const names = lines.flatMap((l) => /^\s*●\s+(.+?)\s*$/.exec(l)?.[1] ?? []);
     return shape({ passed: n('passed'), failed: n('failed'), skipped: n('skipped'), todo: n('todo') }, names);
   }
 
@@ -74,7 +88,18 @@ export function summarize(output: string): { text: string; ran: number | null; f
     return shape({ passed: c.pass ?? 0, failed: c.fail ?? 0, skipped: c.skipped ?? 0, cancelled: c.cancelled, todo: c.todo }, names);
   }
 
-  return { text: cut(lastLines(lines) || '(no output)'), ran: null, failed: null, named: null }; // never an empty summary
+  const text = cut(lastLines(lines) || '(no output)'); // never an empty summary
+  if (lines.some((l) => NO_FILES.test(l))) return { text, ran: 0, failed: 0, named: 0, skipped: 0, none: true };
+  return { text, ran: null, failed: null, named: null, skipped: 0, none: false };
+}
+
+/** #6697: the words for a test run that ran nothing (every test skipped, no test file found, no test at all); null when tests ran
+ *  or the output held no test counts (lint, build). The runner ends such a job failed unless its recipe says passIfNothingRan. */
+export function nothingRan(s: Pick<Summary, 'ran' | 'skipped' | 'none'>): string | null {
+  if (s.ran !== 0) return null;
+  if (s.none) return 'nothing ran: no test file was found (check the file names and the recipe\'s folder).';
+  if (s.skipped > 0) return `nothing ran: all ${s.skipped} skipped (a test that needs a database or a setting skips without it: does this recipe provide it?).`;
+  return 'nothing ran: no test ran.';
 }
 
 const MASK = '[masked]';

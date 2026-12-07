@@ -39,12 +39,12 @@ test('seatKey: sha1 of lowercased machine and trimmed pane, 12 hex', () => {
 });
 
 test('registry (#4585): every agent kind has an adapter and is installed, behind its MCP gate; anything else is unknown', () => {
-  assert.deepEqual([...AGENT_KINDS], ['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']);
+  assert.deepEqual([...AGENT_KINDS], ['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor']);
   assert.deepEqual([...INSTALLED], [...AGENT_KINDS]);
   for (const k of AGENT_KINDS) assert.equal(ADAPTERS[k].kind, k);
   assert.equal(getAdapter('claude', { env: {} }), claudeAdapter);
   assert.equal(getAdapter('pi', { env: {} }), ADAPTERS.pi);
-  for (const k of ['codex', 'opencode', 'opencode2', 'agy'] as const) {
+  for (const k of ['codex', 'opencode', 'opencode2', 'agy', 'cursor'] as const) {
     assert.throws(() => getAdapter(k, { env: {} }), new RegExp(`: agent "${k}" cannot start a seat with MCP off for one run`), k);
     assert.equal(getAdapter(k, { env: { CB_MCP_GATE_OK: k } }), ADAPTERS[k], k);
     // an installed set without it (a rolled-back cb) still refuses by name
@@ -61,7 +61,7 @@ test('registry (#4585): every agent kind has an adapter and is installed, behind
 test('defaultModelFor agrees with cb._role_model', () => {
   for (const r of ['builder', 'qa']) assert.equal(defaultModelFor('claude', r), 'sonnet');
   for (const r of ['lead', 'architect', 'owner', 'reviewer', 'investigator']) assert.equal(defaultModelFor('claude', r), 'opus');
-  for (const a of ['codex', 'opencode', 'opencode2', 'agy', 'pi'] as const) assert.equal(defaultModelFor(a, 'builder'), null);
+  for (const a of ['codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor'] as const) assert.equal(defaultModelFor(a, 'builder'), null);
 });
 
 test("buildLaunch: today's claude args, trailing slashes stripped", () => {
@@ -81,7 +81,8 @@ test("buildLaunch: today's claude args, trailing slashes stripped", () => {
 // is never started on one. Checked on this checkout's copy (the seat's own path may be on another machine).
 test('buildLaunch refuses a role with no permission file, or one that is malformed or lacks the fence', () => {
   const input: LaunchInput = { name: 'demo-B1@m', role: 'builder', repo: 'main', agent: 'claude', model: 'sonnet', board: '/b', cwd: '/x' };
-  assert.throws(() => claudeAdapter.buildLaunch({ ...input, role: 'no-such-role' }), /refusing to start a no-such-role seat: .*no-such-role\.json/);
+  // #6854: a role not in the role library is refused by name before any settings file is chosen
+  assert.throws(() => claudeAdapter.buildLaunch({ ...input, role: 'no-such-role' }), /role no-such-role is not in the role library/);
   const dir = join(tmpdir(), `cb-perm-${process.pid}`);
   mkdirSync(dir, { recursive: true });
   try {
@@ -108,7 +109,7 @@ test('mcpOff (#4392): every adapter declares one; codex, opencode, opencode2 and
     assert.ok(Array.isArray(m.args) && typeof m.env === 'object' && typeof m.note === 'string' && m.note, k);
   }
   assert.equal(claudeAdapter.mcpGate, null);
-  for (const k of ['codex', 'opencode', 'opencode2', 'agy'] as const) assert.ok((ADAPTERS[k].mcpGate ?? '').length > 20, k);
+  for (const k of ['codex', 'opencode', 'opencode2', 'agy', 'cursor'] as const) assert.ok((ADAPTERS[k].mcpGate ?? '').length > 20, k);
 });
 
 test('getAdapter (#4392): an installed agent with an open MCP gate is refused by name until CB_MCP_GATE_OK names it', () => {
@@ -409,11 +410,11 @@ test('static specs: guard, instructions, trust, disable-ask', () => {
 
 test('import order: the registry and every adapter load whichever module comes first (squad-up.ts imports the registry, the adapters import squad-up.ts)', () => {
   const url = (f: string) => JSON.stringify(new URL(`../${f}`, import.meta.url).href);
-  for (const first of ['cli/squad-up.ts', 'cli/supervise.ts', 'cli/agents/index.ts', 'cli/agents/claude.ts', 'cli/agents/codex.ts', 'cli/agents/opencode.ts', 'cli/agents/opencode2.ts', 'cli/agents/agy.ts', 'cli/agents/pi.ts']) {
+  for (const first of ['cli/squad-up.ts', 'cli/supervise.ts', 'cli/agents/index.ts', 'cli/agents/claude.ts', 'cli/agents/codex.ts', 'cli/agents/opencode.ts', 'cli/agents/opencode2.ts', 'cli/agents/agy.ts', 'cli/agents/pi.ts', 'cli/agents/cursor.ts']) {
     const code = `await import(${url(first)}); const { ADAPTERS, getAdapter } = await import(${url('cli/agents/index.ts')});` +
       ` console.log(Object.values(ADAPTERS).map((a) => a.kind).join(','), getAdapter('claude').kind);`;
     const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
     assert.equal(r.status, 0, `${first} first: ${r.stderr}`);
-    assert.equal(r.stdout.trim(), 'claude,codex,opencode,opencode2,agy,pi claude', `${first} first`);
+    assert.equal(r.stdout.trim(), 'claude,codex,opencode,opencode2,agy,pi,cursor claude', `${first} first`);
   }
 });

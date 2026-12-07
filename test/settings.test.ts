@@ -32,24 +32,24 @@ const MORE = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 4, model: 's
 const events = async (sql: any) => (await sql`select data from cb.events where summary = 'squad updated' order by id`).map((e: any) => e.data);
 const version = async (sql: any) => (await sql`select squad_version as v from cb.projects where slug = 'demo'`)[0].v;
 
-test('the save gate and the launch gate name the same main agents: cb._agents_main() = INSTALLED, all six (#4585, #4817, #4964)', async () => {
+test('the save gate and the launch gate name the same main agents: cb._agents_main() = INSTALLED, all seven (#4585, #4817, #4964, #6639)', async () => {
   const sql = await db();
   const [{ a }] = await sql`select cb._agents_main() as a`;
   assert.deepEqual([...a].sort(), [...INSTALLED].sort());
-  assert.deepEqual([...a].sort(), ['agy', 'claude', 'codex', 'opencode', 'opencode2', 'pi']);
+  assert.deepEqual([...a].sort(), ['agy', 'claude', 'codex', 'cursor', 'opencode', 'opencode2', 'pi']);
   // any project saves a role and seats of each agent
-  const six = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 6, machine: 'macbook', model: 'sonnet', seats: {
+  const six = { ...SQUAD, roles: { ...SQUAD.roles, builder: { count: 7, machine: 'macbook', model: 'sonnet', seats: {
     '2': { agent: 'codex', model: 'gpt-6.1-sol' }, '3': { agent: 'agy', model: 'gemini-4-neon-xhigh' },
     '4': { agent: 'opencode', model: 'anthropic/claude-opus-5-5' }, '5': { agent: 'opencode2', model: 'anthropic/claude-opus-5-5' },
-    '6': { agent: 'pi', model: 'anthropic/claude-sonnet-4-5', effort: 'high' } } },
+    '6': { agent: 'pi', model: 'anthropic/claude-sonnet-4-5', effort: 'high' }, '7': { agent: 'cursor', model: 'grok-4.7', effort: 'none' } } },
     reviewer: { count: 1, machine: 'macbook', agent: 'opencode2', model: 'anthropic/claude-opus-5-5' } } };
   await sql`select cb.ensure_project('demo')`;
   const [{ s }] = await sql`select cb.squad_set('demo', ${sql.json(six)}, 'ahmed') as s`;
-  assert.deepEqual(Object.values(s.roles.builder.seats).map((x: any) => x.agent), ['codex', 'agy', 'opencode', 'opencode2', 'pi']);
+  assert.deepEqual(Object.values(s.roles.builder.seats).map((x: any) => x.agent), ['codex', 'agy', 'opencode', 'opencode2', 'pi', 'cursor']);
   assert.equal(s.roles.reviewer.agent, 'opencode2');
   // the page offers each as a main agent
   const [{ o }] = await sql`select cb.squad_options() as o`;
-  assert.deepEqual(o.agents.filter((x: any) => x.main).map((x: any) => x.agent), ['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi']);
+  assert.deepEqual(o.agents.filter((x: any) => x.main).map((x: any) => x.agent), ['claude', 'codex', 'opencode', 'opencode2', 'agy', 'pi', 'cursor']);
 });
 
 test('squad_set: each real change raises the version once, a no-op writes nothing, a stale base is refused in plain words', async () => {
@@ -120,7 +120,8 @@ test('cb squad show --json carries the version and cb squad set takes it back as
     // no version yet (a new squad, or one saved before #4332): a file without one is fine
     const first = cb(['squad', 'set', 'demo', '-f', file('a.json', SQUAD)]);
     assert.equal(first.code, 0, first.err);
-    assert.equal(first.out, 'squad saved for demo (version 1)');
+    // #6701: three builders all on claude: the save goes through, with the warning after it
+    assert.equal(first.out, 'squad saved for demo (version 1)\n⚠ builder: 3 of 3 seats run on claude with no fallback off it, so one claude quota stops 3 builders at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.');
     const shown = JSON.parse(cb(['squad', 'show', 'demo', '--json']).out);
     assert.equal(shown.version, 1);
     assert.match(cb(['squad', 'show', 'demo']).out, /^lead {2}1 × opus on shaltoot$/m, 'the text view prints no version line');
@@ -134,7 +135,7 @@ test('cb squad show --json carries the version and cb squad set takes it back as
     // edited: saved as version 2
     const edited = cb(['squad', 'set', 'demo', '-f', file('c.json', { ...shown, roles: MORE.roles })]);
     assert.equal(edited.code, 0, edited.err);
-    assert.equal(edited.out, 'squad saved for demo (version 2)');
+    assert.equal(edited.out, 'squad saved for demo (version 2)\n⚠ builder: 4 of 4 seats run on claude with no fallback off it, so one claude quota stops 4 builders at once. Mix: put about half of them on another agent or provider (a seat override: roles.builder.seats.<seat> agent and model, or Project settings), and give the rest a fallback there, which the supervisor moves a quota-stopped seat to.');
 
     // the old copy (version 1) is refused: it would undo version 2
     const stale = cb(['squad', 'set', 'demo', '-f', file('b.json', shown)]);
@@ -161,7 +162,7 @@ test('squad_options: the agents (main or backup only), the limits and the names 
   await sql`select cb.squad_set('demo', ${sql.json({ ...SQUAD, roles: { ...SQUAD.roles,
     builder: { count: 2, machine: 'macbook', fallback: [{ agent: 'codex', model: 'gpt-6.1-sol' }], seats: { '2': { model: 'opus' } } } } })}, 'ahmed')`;
   const [{ o }] = await sql`select cb.squad_options() as o`;
-  assert.deepEqual(o.agents, [{ agent: 'claude', main: true }, { agent: 'codex', main: true }, { agent: 'opencode', main: true }, { agent: 'opencode2', main: true }, { agent: 'agy', main: true }, { agent: 'pi', main: true }]);
+  assert.deepEqual(o.agents, [{ agent: 'claude', main: true }, { agent: 'codex', main: true }, { agent: 'opencode', main: true }, { agent: 'opencode2', main: true }, { agent: 'agy', main: true }, { agent: 'pi', main: true }, { agent: 'cursor', main: true }]);
   assert.deepEqual(o.claude_models, ['opus', 'sonnet', 'haiku', 'fable']);
   assert.deepEqual(o.roles, ['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator']);
   assert.equal(o.default_models.builder, 'sonnet');
@@ -382,6 +383,8 @@ test('the server: only Ahmed saves project settings; another admin reads them an
     ['github_mute', { login: 'someone' }],
     ['github_watch_remove', { repo: 'acme/one' }],
     ['project_auto_backup', { project: 'demo', enabled: true }], // #4787 (Q3157): Ahmed's alone
+    ['project_wip_set', { project: 'demo', wip_limit: 35 }], // #6650: on the web Ahmed's (the lead uses cb wip)
+    ['project_close_on_merge', { project: 'demo', level: 'off' }], // #6644
   ];
   for (const [fn, body] of writes) {
     const r = await web(`/api/rpc/${fn}`, { cookie: cai, body });

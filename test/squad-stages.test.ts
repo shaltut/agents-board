@@ -153,6 +153,7 @@ test('a card walks every stage', async () => {
   assert.equal((await sql`select status from cb.questions where id = ${qs[0].id}`)[0].status, 'delivered');
   const pg = (await sql`select cb.page_get(${id}::text) as r`)[0].r;
   assert.deepEqual([pg.approved_by, pg.approved_at != null], ['O1@mac', true]);
+  assert.deepEqual([pg.approval.by, Number(pg.approval.q)], ['ahmed', Number(qs[0].id)]); // #6858: who approved, in which Q
   await claim(sql, id, 'B1@mac');
   await assert.rejects(() => pass(sql, id, 'B1@mac'), /--pr/);
   assert.equal((await pass(sql, id, 'B1@mac', 'built', { pr: 'https://x/pull/1' }))[0].r, 'review');
@@ -301,7 +302,7 @@ test('pipeline off: staged cards behave as normal cards', async () => {
   await sql`select cb.project_pipeline('demo', false, 'ahmed')`;
   await s`select cb.task_done(${id}::text, 'done', '{}', 'B1@mac')`;
   assert.equal((await row(sql, id)).status, 'done');
-  await assert.rejects(() => pass(sql, id, 'B1@mac'), /pipeline is off/);
+  await assert.rejects(() => pass(sql, id, 'B1@mac'), /pipeline is off for demo: a card with a pull request stays in review/);
   assert.equal((await row(sql, await card(sql))).stage, null);
 });
 
@@ -662,8 +663,12 @@ test('fix 6, 8, 9, 11: role-less pass, review move, close refusal wording, pipel
   const { id: a } = await atApproval(sql);
   await assert.rejects(() => s`select cb.task_move(${a}::text, 'done', 'x', 'B1@mac')`, /waiting for Ahmed/);
   await sql`select cb.project_pipeline('demo', false, 'ahmed')`;
-  await assert.rejects(() => pass(sql, b, 'B1@mac'), /pipeline is off for demo: finish it with cb done \d+/);
-  await assert.rejects(() => sql`select cb.stage_fail(${b}::text, 'x', null, 'B1@mac')`, /pipeline is off for demo: finish it with cb done \d+/);
+  // #6176: a builder is told the card stays in review until its PR merges, not to close it
+  const builderWords = new RegExp(`pipeline is off for demo: a card with a pull request stays in review until the PR merges.*cb move ${b} review.*`
+    + `cb tell the lead the PR and its head sha.*cb done ${b} only once the PR is merged, or now if the card has no code`);
+  await assert.rejects(() => pass(sql, b, 'B1@mac'), builderWords);
+  await assert.rejects(() => sql`select cb.stage_fail(${b}::text, 'x', null, 'B1@mac')`, builderWords);
+  await assert.rejects(() => pass(sql, b, 'B1@mac'), (e: any) => !/finish it with cb done/.test(String(e.message)));
   // #4744: a reviewer is not told to cb done the card it reviews
   await assert.rejects(() => sql`select cb.stage_fail(${b}::text, 'x', null, 'R1@mac')`, /demo has no pipeline stages.*the lead hands you pull requests/);
 });

@@ -13,8 +13,9 @@ async function tellBoard(tell: () => Promise<unknown>, taken: () => boolean): Pr
     if (taken()) return 'another relay holds the seat: the board was not told';
     let limit: NodeJS.Timeout | undefined;
     try {
-      const row = await Promise.race([tell(), new Promise<never>((_, no) => { limit = setTimeout(() => no(new Error('no answer')), 5000); })]);
-      return row ? 'told the board' : 'the board has no seat for this pane: not told';
+      // #6798: cb.relay_exit always has the row (it makes one for a pane with none): an answer is told
+      await Promise.race([tell(), new Promise<never>((_, no) => { limit = setTimeout(() => no(new Error('no answer')), 5000); })]);
+      return 'told the board';
     } catch (e: any) {
       if (e?.code === '42883') return 'the board is older than this code: not told';
       await new Promise((r) => setTimeout(r, 5000));
@@ -31,8 +32,13 @@ export function watchCrashes(o: { log: (m: string) => void; leaving: () => void 
   let dying = false;
   const handle = (e: any) => {
     if (isNetworkError(e)) return o.log(`lost the board connection: ${e?.message} (${e?.code ?? 'network'}); carrying on`);
-    // the frames only: the first lines of a stack are the message
-    const at = String(e?.stack ?? '').split('\n').filter((l) => /^\s+at /.test(l)).slice(0, 12).join('\n');
+    // Remove the complete header first: a multiline message can contain a convincing "    at ..." line.
+    // Unknown/custom stack formats get no frames rather than copying any part of an exception's message.
+    const message = String(e?.message ?? '');
+    const header = String(e?.name ?? 'Error') + (message ? ': ' + message : '');
+    const stack = String(e?.stack ?? '');
+    const at = (stack.startsWith(header + '\n') ? stack.slice(header.length + 1) : '')
+      .split('\n').filter((l) => /^\s+at /.test(l)).slice(0, 12).join('\n');
     o.log(`crashed: ${named(e)}\n${at}`);
     if (dying) return;
     dying = true;

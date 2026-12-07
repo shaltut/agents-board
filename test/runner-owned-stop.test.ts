@@ -48,3 +48,26 @@ for (const failure of ['error', 'timeout', 'unknown']) test(`#5230 round two: ${
     t.mock.restoreAll(); syncBuiltinESMExports(); rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// #6434: a root the reap reports killed is a settled answer. Its exit event may be a moment behind (a loaded PC), and the old code
+// then ran the owned-stop fallback on a process that was already gone: a second PowerShell, and the #5230 signal test saw an orphan
+// inspection it asserts never happens.
+test('#6434: a root the reap reports killed is not stopped a second time while its exit event is still on its way', { skip: process.platform !== 'win32', timeout: 30_000 }, async (t) => {
+  const record = { index: 0, pid: 2147483601, at: Date.now(), mark: join(tmpdir(), 'cb-6434.nostart') };
+  let killed = 0, calls = 0;
+  const child = { pid: record.pid, exitCode: null, signalCode: null, kill: () => { killed++; return true; } } as unknown as ChildProcess;
+  t.mock.method(cp, 'execFile', (_file: string, _args: string[], _options: any, done: Function) => {
+    calls++;
+    setImmediate(() => done(null, '[{"index":0,"status":"killed"}]', ''));
+    return {};
+  });
+  syncBuiltinESMExports();
+  try {
+    treeKill(child, record.mark, record.at);
+    await new Promise((r) => setTimeout(r, 400)); // the fallback, if it were to run, runs right after the answer
+    assert.equal(calls, 1, 'one PowerShell call: the reap');
+    assert.equal(killed, 0, 'no last-resort kill of a root already reported killed');
+  } finally {
+    t.mock.restoreAll(); syncBuiltinESMExports();
+  }
+});

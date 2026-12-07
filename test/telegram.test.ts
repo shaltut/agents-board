@@ -585,3 +585,16 @@ test('a 429 retry_after is capped at an hour, and a huge one never spins the ret
     assert.deepEqual(warnings.filter((w) => w === 'TimeoutOverflowWarning'), []);
   } finally { process.off('warning', onWarn); restore(); fake.hook.send = null; }
 });
+test('#6867: a host note goes to the paired chat once, as plain text; one older than 6 hours is dropped, never sent', async () => {
+  const sql = await paired();
+  await sql`insert into cb.telegram_notes (text, created_at) values ('Host old is critical: from yesterday', now() - interval '7 hours')`;
+  await sql`insert into cb.telegram_notes (text) values ('Host box is critical: memory 3% free (2 GB)')`;
+  const [m] = await until(() => calls('sendMessage').filter((c) => /Host box is critical/.test(c.body.text)).length
+    && calls('sendMessage').filter((c) => /Host box is critical/.test(c.body.text)), 'note sent');
+  assert.equal(m.body.chat_id, AHMED);
+  assert.equal(m.body.reply_markup, undefined, 'nothing to answer');
+  await until(async () => (await sql`select count(*)::int as n from cb.telegram_notes where sent_at is null`)[0].n === 0, 'all marked');
+  await tg.reconcile();
+  assert.equal(calls('sendMessage').filter((c) => /Host box/.test(c.body.text)).length, 1, 'sent once');
+  assert.ok(!calls('sendMessage').some((c) => /from yesterday/.test(c.body.text)), 'a stale note is not sent');
+});
