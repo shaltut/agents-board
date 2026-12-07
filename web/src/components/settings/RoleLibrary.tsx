@@ -4,14 +4,20 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { rpc } from '@/lib/api'
 import { ago } from '@/lib/format'
-import { agentLabel, saveError, type SquadOptions } from '@/lib/squad'
+import { agentLabel, saveError, setRoleLibrary, type LibRole, type SquadOptions } from '@/lib/squad'
 import { fieldClass, NativeSelect } from './bits'
 import { Edits, RoleText, useRoleTexts } from './RoleTexts'
 
-/** #6854: one role of the board-wide library (cb.role_library), as squads pick from it. */
-export type LibRole = { name: string; caps: string[]; scope: Scope; letter: string | null; model: string | null; builtin: boolean
-  agent?: string | null; squads?: string[] } // its default agent (null: claude); the projects whose squad lists it // the projects whose squad lists it (absent from a board before slice 4)
-type Scope = 'single' | 'project' | 'repo' | 'area'
+export type { LibRole }
+type Scope = LibRole['scope']
+
+/** The squad options, the role library in them (#6922): every page that reads them sets the squad editor's library here,
+ *  so whichever page fetched first, the editor lists the library's roles. */
+export const useSquadOptions = () => useQuery({ queryKey: ['squad-options'], queryFn: async () => {
+  const o = await rpc<SquadOptions>('squad_options', {})
+  setRoleLibrary(o.library)
+  return o
+} })
 
 // what each capability lets a seat do, in the words of the design page (v6)
 export const CAPS: [string, string][] = [
@@ -67,7 +73,7 @@ function RoleForm({ role, isNew, onDone }: { role: LibRole; isNew: boolean; onDo
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState<string | null>(null)
   const [dropping, setDropping] = useState(false) // Drop asks first
-  const { data: opts } = useQuery({ queryKey: ['squad-options'], queryFn: () => rpc<SquadOptions>('squad_options', {}) })
+  const { data: opts } = useSquadOptions()
   const agents = opts?.agents.filter((a) => a.main).map((a) => a.agent) ?? ['claude']
   const toggle = (c: string) => setR({ ...r, caps: r.caps.includes(c) ? r.caps.filter((x) => x !== c) : [...r.caps, c] })
   async function act(fn: 'role_set' | 'role_drop') {
@@ -78,6 +84,7 @@ function RoleForm({ role, isNew, onDone }: { role: LibRole; isNew: boolean; onDo
         : { name: r.name })
       await qc.invalidateQueries({ queryKey: ['role-library'] })
       await qc.invalidateQueries({ queryKey: ['role-history', r.name] })
+      await qc.invalidateQueries({ queryKey: ['squad-options'] }) // the squad editor lists the library from them
       toast.success(fn === 'role_set' ? `Saved ${r.name}` : `Dropped ${r.name}`, { description: fn === 'role_set'
         ? 'Running seats keep their old capabilities until they restart; a saved squad takes a new agent or model when it is next saved.'
         : 'Its row and text are kept in its history.' })

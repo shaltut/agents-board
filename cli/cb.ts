@@ -26,6 +26,7 @@ import { currentPane, recordMove, rememberedPane, rememberPane, seatPane, type S
 import { squadTrust } from './squad-trust.ts';
 import { modelDrift, quotaWords, squadShow } from './squad-show.ts';
 import { backupOn, mixWarnings } from './squad-mix.ts';
+import { setLibrary, type LibRole } from './roles.ts';
 import { makeLister, modelsShow, reportModels } from './models.ts';
 import { iamArgs } from './iam-args.ts';
 import { SETTLE_WINDOW_MS } from './notice-hold.ts';
@@ -194,6 +195,10 @@ function replyTo() {
   return { machine: machine(), pane };
 }
 
+/** The board's role library, so the quota warning of squad show and set walks the roles Ahmed added (squad up and the supervisor
+ *  load it the same way). A board without it keeps the built-ins: the warning is only a warning, never a failure. */
+const loadLibrary = () => call('role_library', {}).then((l) => setLibrary(l as LibRole[]), () => {});
+
 function need(n: number, usage: string) {
   if (args.length < n) throw new Error(`usage: cb ${usage}. Details: cb help ${cmd}`);
 }
@@ -277,7 +282,7 @@ async function mineLines(rows: any[], who: string, indent: string) {
 }
 
 // #4593 review 100 F3: a card's tags, a for:<agent> label in plain words ("for a Codex seat"), never the raw tag
-const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'agy', pi: 'Pi' };
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'agy', pi: 'Pi', cursor: 'Cursor' };
 function tagWords(labels: string[] | undefined): string {
   if (!labels?.length) return '';
   const agents = labels.map((l) => /^for:(.+)$/i.exec(l.trim())?.[1]?.toLowerCase()).filter((a): a is string => !!a && a in AGENT_NAMES).sort();
@@ -1067,6 +1072,7 @@ ${body}`, json: pg };
         // #6701: a changed squad's one-pool roles, as cb squad show prints them (a warning: the squad is saved), read from the
         // squad as saved (models filled in), not the file as sent
         const { version: _sv, changed: _sc, ...kept } = saved;
+        if (saved.changed) await loadLibrary();
         const mix = saved.changed ? mixWarnings(kept, await backupOn(call('squad_backup_on', { project: args[1] }))) : [];
         return { out: [saved.changed ? `squad saved for ${args[1]} (version ${saved.version})`
           : `nothing changed for ${args[1]}: the squad is already this (version ${saved.version})`, ...mix].join('\n'), json: saved };
@@ -1074,6 +1080,7 @@ ${body}`, json: pg };
       const sq = await call('squad_get', { project: args[1], with_version: true }) as any;
       if (!sq) throw new Error(`${args[1]} has no squad yet: write one with cb squad set ${args[1]} -f <file>`);
       const { version: _v, ...plain } = sq;
+      await loadLibrary();
       return { out: squadShow(plain, await backupOn(call('squad_backup_on', { project: args[1] }))), json: sq };
     }
     case 'models': { // #4763: this machine's agent CLI model lists, sent for the settings page

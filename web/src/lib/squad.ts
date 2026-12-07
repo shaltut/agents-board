@@ -5,9 +5,43 @@
 // Docker builds only web/. test/settings-web.test.ts pins this value to cli/squad-limits.ts.
 export const MAC_CAP = 12
 
-export const ROLES = ['lead', 'architect', 'owner', 'builder', 'reviewer', 'qa', 'investigator'] as const
-export type Role = (typeof ROLES)[number]
-export const REPO_BOUND: readonly Role[] = ['builder', 'reviewer']
+/** A role's name: a built-in or one Ahmed added to the library (#6922). */
+export type Role = string
+
+// ---------------------------------------------------------------- the role library (#6854, #6922)
+/** One role of the board-wide library (cb.role_library), as squads pick from it: what the squad editor reads instead of
+ *  the built-in names. Set from squad_options.library (setRoleLibrary); until then the built-ins, as cli/roles.ts. */
+export type LibRole = { name: string; caps: string[]; scope: 'single' | 'project' | 'repo' | 'area'; letter: string | null
+  model: string | null; agent?: string | null; builtin: boolean; squads?: string[] }
+const BUILTIN: readonly LibRole[] = [
+  { name: 'lead', caps: ['lead', 'merge', 'write'], scope: 'single', letter: null, model: 'opus', builtin: true },
+  { name: 'architect', caps: ['design', 'steer', 'write'], scope: 'project', letter: 'A', model: 'opus', builtin: true },
+  { name: 'owner', caps: ['design', 'write'], scope: 'area', letter: 'O', model: 'opus', builtin: true },
+  { name: 'builder', caps: ['build', 'write'], scope: 'repo', letter: 'B', model: 'sonnet', builtin: true },
+  { name: 'reviewer', caps: ['review'], scope: 'repo', letter: 'R', model: 'opus', builtin: true },
+  { name: 'qa', caps: ['qa'], scope: 'project', letter: 'Q', model: 'sonnet', builtin: true },
+  { name: 'investigator', caps: ['research'], scope: 'project', letter: 'I', model: 'opus', builtin: true },
+]
+let LIBRARY: readonly LibRole[] = BUILTIN
+/** null or an empty list (a board before #6854 slice 3): back to the built-ins. */
+export const setRoleLibrary = (lib?: readonly LibRole[] | null) => { LIBRARY = lib?.length ? lib : BUILTIN }
+export const libraryRoles = () => LIBRARY
+const libRole = (r: string) => LIBRARY.find((x) => x.name === r)
+export const isArea = (r: string) => libRole(r)?.scope === 'area'
+export const isRepoBound = (r: string) => libRole(r)?.scope === 'repo'
+export const leads = (r: string) => !!libRole(r)?.caps.includes('lead')
+/** The roles a squad lists, the library's order first, then any the library no longer has (an old save in the history). */
+export const squadRoles = (sq: Squad) => {
+  const known = LIBRARY.map((x) => x.name).filter((r) => sq.roles[r])
+  return [...known, ...Object.keys(sq.roles).filter((r) => !known.includes(r)).sort()]
+}
+/** The Claude model a role takes when Claude is picked for it: its default when that is a Claude name; a role whose
+ *  library agent is another has a model for that agent there (squad_options.default_models), so opus, as cb._role_model. */
+const claudeModel = (r: string, defaults: Record<string, string>) => {
+  const d = defaults[r] ?? libRole(r)?.model ?? ''
+  return (CLAUDE_MODELS as readonly string[]).includes(d) ? d : (libRole(r)?.agent ?? 'claude') !== 'claude' ? 'opus' : 'sonnet'
+}
+const cap1 = (r: string) => r.charAt(0).toUpperCase() + r.slice(1)
 export const CLAUDE_MODELS = ['opus', 'sonnet', 'haiku', 'fable'] as const
 
 export interface Fallback { agent: string; model: string; effort?: string }
@@ -40,7 +74,7 @@ export interface SquadPage {
 }
 export interface ModelList { models: { id: string; efforts?: string[] }[]; at: string }
 export interface SquadOptions {
-  roles: Role[]; agents: { agent: string; main: boolean }[]; claude_models: string[]; default_models: Record<string, string>
+  roles: Role[]; library?: LibRole[]; agents: { agent: string; main: boolean }[]; claude_models: string[]; default_models: Record<string, string>
   limits: { count_min: number; count_max: number; macbook_seats: number; fallbacks: number; session_name: number }
   /** per agent, the effort levels a seat can be started with; an empty list: that agent takes none */
   efforts: Record<string, string[]>
@@ -67,17 +101,20 @@ export interface Watch {
 }
 
 // ---------------------------------------------------------------- plain words (design section 13)
-const ROLE_MANY: Record<Role, string> = {
+const ROLE_MANY: Record<string, string> = {
   lead: 'Lead', architect: 'Architects', owner: 'Area owners', builder: 'Builders', reviewer: 'Reviewers', qa: 'QA testers', investigator: 'Investigators',
 }
-const ROLE_ONE: Record<Role, string> = {
+const ROLE_ONE: Record<string, string> = {
   lead: 'Lead', architect: 'Architect', owner: 'Area owner', builder: 'Builder', reviewer: 'Reviewer', qa: 'QA tester', investigator: 'Investigator',
 }
-const AGENT: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'Antigravity', pi: 'Pi' }
+const AGENT: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', opencode2: 'OpenCode 2', agy: 'Antigravity', pi: 'Pi', cursor: 'Cursor (Grok)' }
 
-export const isRole = (r: unknown): r is Role => typeof r === 'string' && (ROLES as readonly string[]).includes(r)
-export const roleLabel = (r: string) => (isRole(r) ? ROLE_MANY[r] : 'Another role')
-export const roleOne = (r: string) => (isRole(r) ? ROLE_ONE[r] : 'A seat')
+export const isRole = (r: unknown): r is Role => typeof r === 'string' && !!libRole(r)
+// a built-in's words; a role Ahmed added reads as its name (one and many alike: "Tester", "Tester 2")
+export const roleLabel = (r: string) => ROLE_MANY[r] ?? (isRole(r) ? cap1(r) : 'Another role')
+export const roleOne = (r: string) => ROLE_ONE[r] ?? (isRole(r) ? cap1(r) : 'A seat')
+/** A role in a history line: a role the library no longer has keeps its name. */
+const roleName = (r: string) => ROLE_MANY[r] ?? (isRole(r) ? cap1(r) : r)
 /** The role texts' names: _common holds the rules every role follows. */
 export const roleTextLabel = (r: string) => (r === '_common' ? 'Rules every role follows' : roleOne(r))
 export const agentLabel = (a?: string | null) => AGENT[a ?? 'claude'] ?? 'Another agent'
@@ -115,7 +152,7 @@ export const homeRepo = (sq: Squad) => {
 export function seatCount(sq: Squad, role: Role): number {
   const spec = sq.roles[role]
   if (!spec) return 0
-  if (role === 'owner') return (sq.areas ?? []).length
+  if (isArea(role)) return (sq.areas ?? []).length
   if (typeof spec.count === 'object') return Object.values(spec.count).reduce((n, c) => n + c, 0)
   return spec.count ?? 0
 }
@@ -123,7 +160,7 @@ export function seatCount(sq: Squad, role: Role): number {
 export function seatKeys(sq: Squad, role: Role): string[] {
   const spec = sq.roles[role]
   if (!spec) return []
-  if (role === 'owner') return (sq.areas ?? []).map(areaName)
+  if (isArea(role)) return (sq.areas ?? []).map(areaName)
   if (typeof spec.count === 'object') {
     return Object.keys(spec.count).sort().flatMap((r) => Array.from({ length: (spec.count as Record<string, number>)[r] ?? 0 }, (_, i) => `${r}:${i + 1}`))
   }
@@ -131,10 +168,10 @@ export function seatKeys(sq: Squad, role: Role): string[] {
 }
 /** A seat key in words: "Builder 2 in platform", "Area owner of payments", "Lead". */
 export function seatKeyLabel(sq: Squad, role: Role, key: string) {
-  if (role === 'lead') return 'Lead'
-  if (role === 'owner') return `Area owner of ${key}`
+  if (leads(role)) return 'Lead'
+  if (isArea(role)) return `${role === 'owner' ? 'Area owner' : roleOne(role)} of ${key}`
   const [repo, n] = key.includes(':') ? key.split(':') as [string, string] : [undefined, key]
-  return `${ROLE_ONE[role]} ${n}${repo && isMulti(sq) ? ` in ${repo}` : ''}`
+  return `${roleOne(role)} ${n}${repo && isMulti(sq) ? ` in ${repo}` : ''}`
 }
 
 const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T
@@ -149,7 +186,7 @@ export function toDocument(sq: Squad): Squad {
  *  them. Returns the labels of the dropped ones, for the note under the save button. */
 export function pruneSeats(sq: Squad): string[] {
   const gone: string[] = []
-  for (const role of ROLES) {
+  for (const role of squadRoles(sq)) {
     const spec = sq.roles[role]
     if (!spec?.seats) continue
     const keep = new Set(seatKeys(sq, role))
@@ -169,11 +206,14 @@ export function setSupervise(sq: Squad, on: boolean, saved: Squad | null): Squad
 
 export function setRoleOn(sq: Squad, role: Role, on: boolean, defaults: Record<string, string>): Squad {
   const next = clone(sq)
-  if (!on) { delete next.roles[role]; if (role === 'owner') next.areas = []; return next }
+  if (!on) { delete next.roles[role]; if (isArea(role) && !squadRoles(next).some(isArea)) next.areas = []; return next }
   const machine = Object.keys(next.machines)[0] ?? ''
   const home = homeRepo(next)
-  const count: RoleSpec['count'] = role === 'owner' ? undefined : isMulti(next) && REPO_BOUND.includes(role) && home ? { [home]: 1 } : 1
-  next.roles[role] = { ...(count !== undefined ? { count } : {}), model: defaults[role] ?? 'sonnet', machine }
+  const count: RoleSpec['count'] = isArea(role) ? undefined : isMulti(next) && isRepoBound(role) && home ? { [home]: 1 } : 1
+  // the library model goes with the library agent, which cb.squad_set saves for a role that names none
+  // its library agent written out, so the editor shows what cb.squad_set would save (it fills a missing one from the library)
+  const agent = libRole(role)?.agent
+  next.roles[role] = { ...(count !== undefined ? { count } : {}), model: defaults[role] ?? libRole(role)?.model ?? 'sonnet', machine, ...(agent && agent !== 'claude' ? { agent } : {}) }
   return next
 }
 
@@ -206,7 +246,11 @@ export function patchRole(sq: Squad, role: Role, patch: Partial<RoleSpec>, defau
     }
     if (spec.seats && Object.keys(spec.seats).length === 0) delete spec.seats
     const claude = (CLAUDE_MODELS as readonly string[]).includes(spec.model ?? '')
-    if ((patch.agent ?? 'claude') === 'claude') { delete spec.agent; if (!claude) spec.model = defaults[role] ?? 'sonnet' }
+    // claude where the library names another agent is saved as claude: a missing key would get the library's back (#6922)
+    if ((patch.agent ?? 'claude') === 'claude') {
+      if ((libRole(role)?.agent ?? 'claude') !== 'claude') spec.agent = 'claude'; else delete spec.agent
+      if (!claude) spec.model = claudeModel(role, defaults)
+    }
     else if (claude) spec.model = '' // a Claude name never fits another agent: the field asks for one
   }
   return next
@@ -226,7 +270,7 @@ export function patchSeat(sq: Squad, role: Role, key: string, patch: SeatSpec, d
     delete seat.effort
     const agent = patch.agent || roleAgent
     if (agent === roleAgent) { delete seat.agent; delete seat.model }
-    else { seat.agent = agent; seat.model = agent === 'claude' ? defaults[role] ?? 'sonnet' : '' }
+    else { seat.agent = agent; seat.model = agent === 'claude' ? claudeModel(role, defaults) : '' }
   }
   if ('model' in patch) { if (patch.model || seat.agent) seat.model = patch.model ?? ''; else delete seat.model }
   if ('effort' in patch) { if (patch.effort) seat.effort = patch.effort; else delete seat.effort }
@@ -249,7 +293,7 @@ export function seatBlank(role: RoleSpec, seat: SeatSpec): { model: string | und
 export function setAreas(sq: Squad, areas: Area[]): Squad {
   const next = clone(sq)
   next.areas = areas
-  if (areas.length === 0) delete next.roles.owner
+  if (areas.length === 0) for (const r of squadRoles(next)) if (isArea(r)) delete next.roles[r]
   pruneSeats(next)
   return next
 }
@@ -265,6 +309,7 @@ export const RX = {
   opencode: /^[a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/,
   agy: /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/,
   pi: /^[a-z0-9][a-z0-9._-]{0,31}\/[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/,
+  cursor: /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/,
   repo: /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\/[A-Za-z0-9_-][A-Za-z0-9_.-]*$/,
   login: /^[a-z0-9][a-z0-9-]{0,38}$/,
 }
@@ -299,6 +344,7 @@ export function modelProblem(agent: string | undefined, model: string | undefine
     case 'opencode2': return RX.opencode.test(m) ? null : 'OpenCode needs the provider and the model, like anthropic/claude-opus-5-5.'
     case 'agy': return RX.agy.test(m) && !claudeName ? null : 'Antigravity needs its own model name, like gemini-4-neon-xhigh.'
     case 'pi': return RX.pi.test(m) ? null : 'Pi needs the provider and the model, like anthropic/claude-sonnet-4-5.'
+    case 'cursor': return RX.cursor.test(m) && !claudeName ? null : 'Cursor needs a Grok model id, like grok-4.7 (grok models lists them).'
     default: return 'Pick an agent from the list.'
   }
 }
@@ -345,22 +391,25 @@ export function checkSquad(sq: Squad, project: string, opts: Pick<SquadOptions, 
     seen.add(n)
     if (multi && (typeof a === 'string' || !sq.repos?.[a.repo])) add('areas', `Area ${n}: pick the repo it belongs to.`)
   }
-  if (sq.roles.owner && areas.length === 0) add('areas', 'Area owners need at least one area.')
-  if (areas.length > 0 && !sq.roles.owner) add('areas', 'Areas need area owners: turn them on, or remove the areas.')
+  const areaRole = squadRoles(sq).some(isArea)
+  if (areaRole && areas.length === 0) add('areas', 'Area owners need at least one area.')
+  if (areas.length > 0 && !areaRole) add('areas', 'Areas need area owners: turn them on, or remove the areas.')
   const home = homeRepo(sq)
   let mac = 0
-  for (const role of ROLES) {
+  const leaders = squadRoles(sq).filter(leads)
+  for (const role of squadRoles(sq)) {
     const spec = sq.roles[role]
     if (!spec) continue
-    const where = `role:${role}`, name = ROLE_MANY[role]
+    const where = `role:${role}`, name = roleLabel(role)
+    if (!isRole(role)) { add(where, `${role} is not in the role library: take it out, or add it on the Roles page.`); continue }
     const agent = spec.agent ?? 'claude'
     if (!sq.machines[spec.machine]) add(where, `${name}: pick a machine.`)
     if (!mains.has(agent)) add(where, `${agentLabel(agent)} is not ready to run a seat yet. You can list it as a backup.`)
     const mp = modelProblem(agent, spec.model, opts.models_used?.[agent])
     if (mp) add(where, `${name}: ${mp}`)
     let need: string[] = []
-    if (role === 'owner') need = multi ? [...new Set(areas.flatMap((a) => (typeof a === 'string' ? [] : [a.repo])))] : []
-    else if (multi && REPO_BOUND.includes(role)) {
+    if (isArea(role)) need = multi ? [...new Set(areas.flatMap((a) => (typeof a === 'string' ? [] : [a.repo])))] : []
+    else if (multi && isRepoBound(role)) {
       const c = typeof spec.count === 'object' ? spec.count : {}
       if (Object.keys(c).length === 0) add(where, `${name}: give at least one repo a seat.`)
       for (const [r, n] of Object.entries(c)) {
@@ -371,7 +420,7 @@ export function checkSquad(sq: Squad, project: string, opts: Pick<SquadOptions, 
     } else {
       const n = spec.count
       if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > 8) add(where, `${name}: from 1 to 8 seats.`)
-      else if (role === 'lead' && n !== 1) add(where, 'A squad has one lead.')
+      else if (leads(role) && (n !== 1 || leaders.length > 1)) add(where, 'A squad has one lead.')
       need = home ? [home] : []
     }
     if (multi) for (const r of need) if (sq.repos?.[r] && !sq.repos[r]!.paths[spec.machine]) add(where, `${name}: repo ${r} has no folder on ${machineLabel(sq.machines[spec.machine], spec.machine)}.`)
@@ -385,9 +434,12 @@ export function checkSquad(sq: Squad, project: string, opts: Pick<SquadOptions, 
     if (sq.machines[spec.machine]?.herdr === 'macbook') mac += seatCount(sq, role)
   }
   if (multi) {
-    const b = sq.roles.builder?.count, r = sq.roles.reviewer?.count
-    for (const k of Object.keys(typeof b === 'object' ? b : {}).sort()) {
-      if (!(typeof r === 'object' && k in r)) add('role:reviewer', `Repo ${k} has builders but no reviewers: add a reviewer there.`)
+    // by capability, as cb.squad_set: a repo a build role counts in needs a review role counting there
+    const counted = (cap: string) => squadRoles(sq).filter((r) => isRepoBound(r) && libRole(r)!.caps.includes(cap))
+      .flatMap((r) => { const c = sq.roles[r]!.count; return typeof c === 'object' ? Object.keys(c) : [] })
+    const reviewed = new Set(counted('review')), at = squadRoles(sq).find((r) => isRepoBound(r) && libRole(r)!.caps.includes('review')) ?? 'reviewer'
+    for (const k of [...new Set(counted('build'))].sort()) {
+      if (!reviewed.has(k)) add(`role:${at}`, `Repo ${k} has builders but no reviewers: add a reviewer there.`)
     }
   }
   if (mac > MAC_CAP) add('squad', `That puts ${mac} seats on the MacBook; it takes ${MAC_CAP}.`)
@@ -416,15 +468,16 @@ function fallbackProblems(fb: Fallback[] | undefined, agent: string, model: stri
 export function longSessionName(sq: Squad, p: string): string | null {
   const names: string[] = []
   const r = sq.roles, multi = isMulti(sq), home = homeRepo(sq)
-  if (r.lead) names.push(`orch@${r.lead.machine}`, `${p}-orch@${r.lead.machine}`)
-  if (r.owner) for (const a of sq.areas ?? []) names.push(`${p}-O-${areaName(a)}@${r.owner.machine}`)
-  const letters: [Role, string][] = [['architect', 'A'], ['builder', 'B'], ['reviewer', 'R'], ['qa', 'Q'], ['investigator', 'I']]
-  for (const [role, letter] of letters) {
-    const spec = r[role]
-    if (!spec) continue
+  // as cb.squad_set and cli/squad-up.ts wantList: a lead orch@, an area role <p>-<letter>-<area>, the rest by letter
+  for (const role of squadRoles(sq)) {
+    const spec = r[role], lr = libRole(role)
+    if (!spec || !lr) continue
+    if (leads(role)) { names.push(`orch@${spec.machine}`, `${p}-orch@${spec.machine}`); continue }
+    if (isArea(role)) { for (const a of sq.areas ?? []) names.push(`${p}-${lr.letter}-${areaName(a)}@${spec.machine}`); continue }
+    const letter = lr.letter ?? ''
     const counts = typeof spec.count === 'object' ? spec.count : { main: spec.count ?? 0 }
     for (const [k, n] of Object.entries(counts)) {
-      const part = !multi || k === home || !REPO_BOUND.includes(role) ? '' : `${k}-`
+      const part = !multi || k === home || !isRepoBound(role) ? '' : `${k}-`
       names.push(`${p}-${part}${letter}${n}@${spec.machine}`)
     }
   }
@@ -434,7 +487,7 @@ export function longSessionName(sq: Squad, p: string): string | null {
 // ---------------------------------------------------------------- summary and history sentences
 function countWords(sq: Squad, role: Role): string {
   const spec = sq.roles[role]!
-  if (role === 'owner') return `one per area (${(sq.areas ?? []).map(areaName).join(', ') || 'none'})`
+  if (isArea(role)) return `one per area (${(sq.areas ?? []).map(areaName).join(', ') || 'none'})`
   if (typeof spec.count === 'object') return Object.entries(spec.count).map(([r, n]) => `${n} in ${r}`).join(', ')
   return plural(spec.count ?? 0, 'seat')
 }
@@ -458,17 +511,17 @@ export const seatEffort = (role: { agent?: string; effort?: string }, seat: { ag
 export function summarizeSquad(sq: Squad | null): string[] {
   if (!sq) return ['No squad.']
   const lines: string[] = []
-  for (const role of ROLES) {
+  for (const role of squadRoles(sq)) {
     const spec = sq.roles[role]
     if (!spec) continue
-    let line = `${ROLE_MANY[role]}: ${countWords(sq, role)} on ${machineLabel(sq.machines[spec.machine], spec.machine)}, ${setupLabel(spec.agent, spec.model, spec.effort)}`
+    let line = `${roleName(role)}: ${countWords(sq, role)} on ${machineLabel(sq.machines[spec.machine], spec.machine)}, ${setupLabel(spec.agent, spec.model, spec.effort)}`
     if (spec.fallback?.length) line += `; backup if it stops: ${fbWords(spec.fallback)}`
     lines.push(line + '.')
     for (const [k, s] of Object.entries(spec.seats ?? {})) {
       lines.push(`${seatKeyLabel(sq, role, k)} runs ${setupLabel(s.agent ?? spec.agent, s.model ?? spec.model, seatEffort(spec, s))}${s.fallback?.length ? `; backup: ${fbWords(s.fallback)}` : ''}.`)
     }
   }
-  const off = ROLES.filter((r) => !sq.roles[r]).map((r) => ROLE_MANY[r])
+  const off = LIBRARY.filter((x) => !sq.roles[x.name]).map((x) => roleName(x.name))
   if (off.length) lines.push(`Off: ${off.join(', ')}.`)
   lines.push(`Supervisor: ${sq.supervise ? 'on' : 'off'}.`)
   for (const [k, m] of Object.entries(sq.machines)) lines.push(`Machine ${k}: ${machineLabel(m, k)}${m.repo ? `, repo folder ${m.repo}` : ''}, board folder ${m.board}.`)
@@ -485,12 +538,12 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stri
 export function diffSquads(a: Squad | null, b: Squad | null): string[] {
   if (!a || !b) return b ? ['First setup.'] : ['Squad removed.']
   const out: string[] = []
-  for (const role of ROLES) {
-    const x = a.roles[role], y = b.roles[role], name = ROLE_MANY[role]
+  for (const role of [...new Set([...squadRoles(a), ...squadRoles(b)])]) {
+    const x = a.roles[role], y = b.roles[role], name = roleName(role)
     if (!x && !y) continue
     if (!x) { out.push(`${name} turned on: ${countWords(b, role)}, ${setupLabel(y!.agent, y!.model, y!.effort)}.`); continue }
     if (!y) { out.push(`${name} turned off.`); continue }
-    if (role !== 'owner' && !same(x.count, y.count)) {
+    if (!isArea(role) && !same(x.count, y.count)) {
       if (typeof x.count === 'object' || typeof y.count === 'object') {
         const xc = typeof x.count === 'object' ? x.count : {}, yc = typeof y.count === 'object' ? y.count : {}
         for (const r of [...new Set([...Object.keys(xc), ...Object.keys(yc)])].sort()) {
@@ -540,9 +593,9 @@ export function seatName(s: Seat, sq: Squad | null): string {
   // a session name whose machine key is not in the squad: the squad machine with that herdr name, never the raw name
   const byHerdr = s.machine ? Object.values(sq?.machines ?? {}).find((x) => x.herdr === s.machine) ?? (s.machine === 'macbook' ? { herdr: s.machine } : null) : null
   const m = key && sq?.machines[key] ? machineLabel(sq.machines[key], key) : byHerdr ? machineLabel(byHerdr) : 'another machine'
-  const n = (s.actor.match(/[ABRQI]([0-9]+)@/) ?? [])[1]
-  if (s.role === 'lead') return `The lead on ${m}`
-  if (s.role === 'owner') return `Area owner${s.area ? ` of ${s.area}` : ''} on ${m}`
+  const n = (s.actor.match(/[A-Z]([0-9]+)@/) ?? [])[1]
+  if (s.role && leads(s.role)) return `The lead on ${m}`
+  if (s.role && isArea(s.role)) return `${s.role === 'owner' ? 'Area owner' : roleOne(s.role)}${s.area ? ` of ${s.area}` : ''} on ${m}`
   const repo = sq && isMulti(sq) && s.repo && s.repo !== homeRepo(sq) ? ` in ${s.repo}` : ''
   return `${roleOne(s.role ?? '')}${n ? ` ${n}` : ''}${repo} on ${m}`
 }
@@ -560,12 +613,14 @@ export function seatNote(s: Seat, sq: Squad | null, supervised: boolean): string
   // #4766: the efforts are named only when they differ
   const wantEffort = s.want_effort ?? 'default', moved = !!s.effort && s.effort !== wantEffort
   const was = `${name} runs ${setupLabel(s.agent, s.model, moved ? s.effort : null)}; the squad says ${setupLabel(s.want_agent, s.want_model, moved ? wantEffort : null)}.`
-  if (!supervised || s.role === 'lead') return `${was} It changes at its next start.`
+  if (!supervised || (s.role && leads(s.role))) return `${was} It changes at its next start.`
   return s.holds > 0 ? `${was} It is busy with ${plural(s.holds, 'card')}: it will restart on the new setting when idle.` : `${was} It will restart on the new setting when idle.`
 }
 
 // ---------------------------------------------------------------- role text and server messages
 export const ROLE_TEXT_CAP = 8000
+// the library's order; a name it does not have goes last
+const libOrder = (r: string) => { const i = LIBRARY.findIndex((x) => x.name === r); return i < 0 ? LIBRARY.length : i }
 /** Characters as the server counts them (code points): the counter and the Last edits lengths agree. */
 export const charCount = (s: string) => [...s].length
 /** The role text as cb.role_text_set will store it (spaces, tabs and line breaks trimmed at both ends) and its length in
@@ -598,7 +653,7 @@ export const askFirstLabel = (v: string) => (v === 'lead' ? 'the lead' : v === '
 export function seedChanges(seeds: Record<string, string>, roles: RoleTextPage['roles']): string[] {
   const stored = new Map(roles.map((r) => [r.role, r.body]))
   return Object.keys(seeds).filter((k) => seeds[k] !== stored.get(k))
-    .sort((a, b) => (a === '_common' ? -1 : b === '_common' ? 1 : ROLES.indexOf(a as Role) - ROLES.indexOf(b as Role)))
+    .sort((a, b) => (a === '_common' ? -1 : b === '_common' ? 1 : libOrder(a) - libOrder(b)))
 }
 
 /** Of those, the ones changed by hand on this page since they were seeded or last loaded: loading would replace an edit

@@ -433,7 +433,7 @@ test('squad_set validates agent gate, per-agent models in fallback, and seats (#
 
   const fb = (f: any) => mod((s) => { s.roles.builder.fallback = f; });
   const bad: [any, RegExp][] = [
-    [mod((s) => { s.roles.builder.agent = 'grok'; }), /: builder agent must be one of claude, codex, opencode, opencode2, agy, pi \(got "grok"\)$/],
+    [mod((s) => { s.roles.builder.agent = 'grok'; }), /: builder agent must be one of claude, codex, opencode, opencode2, agy, pi, cursor \(got "grok"\)$/],
     [mod((s) => { s.roles.builder.agent = 5; }), /: builder agent must be one of claude, codex, opencode, opencode2, agy, pi/],
     [mod((s) => { s.roles.owner.agent = 'opencode'; }), /: owner model for opencode must be provider\/model/],
     [mod((s) => { s.roles.owner.agent = 'opencode2'; }), /: owner model for opencode2 must be provider\/model/],
@@ -637,4 +637,21 @@ test('role texts name the repo rules', () => {
   has('reviewer', 'az rest --method post --resource 499b84ac-1321-427f-aa17-267ca6975798');
   has('reviewer', 'git rev-parse pr/<n>^2');
   has('lead', 'az repos pr update --id <n> --status completed');
+});
+
+// R1 on PR 463: a role Ahmed added to the library (#6854) gets the one-quota warning from cb squad show and cb squad set too,
+// not only from squad up: the CLI reads the library before it prints
+test('#6701: cb squad show and set warn for a library role whose seats all spend one quota', async () => {
+  const sql = await db();
+  await sql`select cb.ensure_project('demo')`;
+  await sql`select cb.role_set('security', '{review}'::text[], 'project', 'S', 'opus', null, 'ahmed')`;
+  await sql`insert into cb.sessions (machine, pane, actor, project, role) values ('pc','p2','orch@pc','demo',null)`;
+  const squad = mod((s) => { s.roles.security = { count: 3, agent: 'agy', model: 'gemini-x', machine: 'shaltoot' }; });
+  const warn = /⚠ security: 3 of 3 seats run on agy with no fallback off it, so one agy quota stops 3 security seats at once\./;
+  const set = runCb(['squad', 'set', 'demo', '-f', '-'], { CB_ACTOR: 'orch@pc' }, JSON.stringify(squad));
+  assert.equal(set.code, 0, set.err);
+  assert.match(set.out, warn);
+  const show = cb(['squad', 'show', 'demo']);
+  assert.equal(show.code, 0, show.err);
+  assert.match(show.out, warn);
 });
