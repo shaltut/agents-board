@@ -416,6 +416,9 @@ function fedOf(cmd) { // F5: the whole command's verdict
 }
 function stripMessagesOnce(cmd, inner) {
   if (fedWhole) return cmd; // F5
+  // #6937: after PowerShell's --% the rest of its line is one argument and a quote on it opens nothing: the lines after it run. What the quotes
+  // seem to hold is then code, so none of it is dropped (a --% that only stands in a message costs the same, read as written)
+  if (STOP_WORD.test(cmd)) return cmd;
   const docs = [];
   const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) ? `${line}\n${id}` : all), docs);
@@ -851,6 +854,8 @@ const DRIVE = String.raw`(?:[a-z]:|\/(?:mnt|cygdrive)\/[a-z]|\/[c-h])`;
 // such a regex rescans the piece from every match of first: 4 s on 40,000 "mv" words, minutes on "git push" repeated,
 // and a hook that runs past its timeout is the one way a fail-closed guard still fails open.
 const SEGMENTS = /[^;&|\n]+/g;
+// #6937: PowerShell ends a line at a lone CR too
+const STOP_SEGMENTS = /[^;&|\r\n]+/g;
 const LINES = /.+/g; // the reach of .* : up to a line terminator
 const thenLater = (pieces, first, then) => {
   const a = new RegExp(first, 'i');
@@ -1337,7 +1342,9 @@ const byName = (names) => (_w, name, i) => names.has(name[i]);
 const COULD_RUN_STDIN = /sh|ksh|zsh|pwsh|powershell|cmd|iex|invoke-expression|script|source|(?:^|[\s;&|(){}])\.(?=\s|$)/i;
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
   const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
-  const matches = [...text.matchAll(SEGMENT)];
+  // #6937: after PowerShell's --% a quote opens nothing, so the lines after it are statements of their own: a text with the word is cut at every
+  // ; & | and newline, quotes or not, as the flat reading of the fresh-environment rules does
+  const matches = [...text.matchAll(STOP_WORD.test(text) ? STOP_SEGMENTS : SEGMENT)];
   const segs = matches.map((m) => {
     const raw = m[0].match(WORD) ?? [];
     return { start: m.index, end: m.index + m[0].length, raw, name: raw.map((x) => scannedName(x, names)) };
@@ -6528,6 +6535,13 @@ const MESSAGE_DOC_MAX = 32768;
 function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false) {
   const outside = cut(command), joined = joinLines(command);
   const own = seatVarChangeOne(command, outside, typed, ps) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed, ps));
+  // #6937: after PowerShell's --% a quote opens nothing, so each later line of the text stands as a statement of its own: read line by line
+  if (!own && typeof command === 'string' && /[\r\n]/.test(command) && STOP_WORD.test(command)) {
+    for (const line of command.split(/\r\n|[\r\n]/)) {
+      const why = judgeSeatVars(line, cut, typed, depth, budget, ps);
+      if (why) return why;
+    }
+  }
   if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
   const scanned = typed && command.length <= MESSAGE_DOC_MAX && MESSAGE_DOC.test(outside) && !SEAT_VARS.test(command) ? seatText(outside) : outside;
   // a body left unread at the depth limit is refused, not passed
