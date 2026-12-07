@@ -18,9 +18,9 @@
 // ...), the daemon route (run_terminal_cmd, Write, StrReplace, Delete ...) and the Cursor preset (Shell, AskQuestion ...).
 // A live headless capture (grok 2.0.13, 5 Dec) pinned run_terminal_command {command, description}, read_file {target_file}
 // and search_replace {file_path, old_string, new_string}; the TUI route and the other names are still the guide's.
-import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir, hostname, networkInterfaces } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 let core = null;
@@ -122,7 +122,7 @@ const FS = { resolve, dirname, basename, join, realpathSync };
 // a leading ~ as the home folder: Grok reads one so in a tool's path (its guide, Input)
 const home = (p) => (p === '~' ? homedir() : /^~[\\/]/.test(p) ? join(homedir(), p.slice(2)) : p);
 // #4669: an older core.mjs beside this shim (a hand copy, or mid-update) has no scriptReader: judge without the script read
-const readerFor = (cwd) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync }) : null);
+const readerFor = (cwd) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync, readdirSync, dirname, join, relative, basename, isAbsolute, realpathSync }, process.env.CB_SEAT_REPO) : null);
 function editPaths(input, cwd) {
   const targets = core.editTargets(input);
   // EditNotebook names its notebook in target_notebook, a key core does not read

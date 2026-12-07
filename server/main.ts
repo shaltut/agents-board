@@ -253,8 +253,9 @@ const OWNER_ONLY = new Set(['squad_set', 'role_text_set', 'role_text_import', 'p
   'project_state', 'project_auto_backup', 'project_wip_set', 'project_close_on_merge', 'merge_green_set', 'host_health_set', 'supervisor_rule_set',
   'role_set', 'role_drop']); // #6854: the role library
 // The Runners page (#4527) is for every admin to read (Q2978); managing the queue is Ahmed's and each project's lead's
-// (Q2982), and a lead is a session (cb job ...), never a signed-in admin. The SQL checks the same (cb._is_owner: exactly
-// ahmed on the dashboard; cb._is_lead); this refuses another admin before the database is asked.
+// (Q2982), and an architect moves that project's waiting jobs (#6674). A lead or architect is a session (cb job ...),
+// never a signed-in admin. The SQL checks the same (cb._is_owner: exactly ahmed on the dashboard; cb._is_lead, and
+// cb._is_architect on a move); this refuses another admin before the database is asked.
 const QUEUE_OWNER = new Set(['job_cancel', 'job_retry', 'job_move', 'job_hold', 'runner_set', 'runner_limits_set']);
 const ownerRule = (admin: Who, fn: string) => admin.name === 'ahmed' ? null
   : OWNER_ONLY.has(fn) ? 'Only Ahmed changes project settings.'
@@ -392,7 +393,7 @@ app.get('/healthz', async (c) => {
 app.route('/', releaseApp);
 
 // Live updates: one LISTEN connection fanned out to every open page.
-type Client = (table: string, event?: 'change' | 'queue') => void;
+type Client = (table: string, event?: 'change' | 'queue' | 'view') => void;
 const clients = new Set<Client>();
 let listening: Promise<unknown> | null = null, retry: ReturnType<typeof setTimeout> | null = null, wait = 1000;
 const fan = (table: string) => clients.forEach((send) => send(table));
@@ -410,6 +411,8 @@ export const fanQueue = (every = 1000) => {
 export function ensureListen(listen = () => Promise.all([
   sql.listen('cb', (payload) => { fan(tableOf(payload)); notify('cb', payload); }, () => { fan('listen'); notify('listen'); }),
   sql.listen('cb_queue', () => fanQueue()),
+  // #6903: a project's supervisor view changed (cb.supervise_view_set): its own event name, as for cb_queue
+  sql.listen('cb_view', () => clients.forEach((send) => send('supervisor_view', 'view'))),
   // the workers' own channels (server/worker.ts): a seat's binding changed ("machine:pane"), a job moved
   sql.listen('cb_bind', (seat) => notify('cb_bind', seat)),
   sql.listen('cb_jobs', (job) => notify('cb_jobs', job)),

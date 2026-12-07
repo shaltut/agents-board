@@ -8,17 +8,37 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, scriptReader, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
+import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, rootTargetAt, scriptReader, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
 import { parseClaudeInput, runClaudeShim } from '../kit/guard/shim-claude.mjs';
 import { runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { runOpencodeShim } from '../kit/guard/shim-opencode.mjs';
 import { runAgyShim } from '../kit/guard/shim-agy.mjs';
 import { installGuard, checkWiring, hookPath } from '../kit/guard/install.mjs';
+import { PAIRS, cpuNow, machineBudget, loadReference, loadBudget, bestRun, withinBudget, GROWTH_BOUND, textLength, sized, MIN_STEPS, steps, clockStep, MAX_REPEATS, bestWindow, grownLike, excused, withinBudgetOrGrowth } from './guard-timing.ts';
 
 const GUARD = fileURLToPath(new URL('../kit/guard/', import.meta.url));
+test('#6985: leading quote and escape marks before a root target are ignored', () => {
+  for (const prefix of ["''", '""', "''".repeat(4), '\\', "''\\"]) {
+    assert.equal(rootTargetAt('x ' + prefix + '/', 2), true);
+    assert.equal(rootTargetAt('x ' + prefix + '/tmp/example', 2), false);
+  }
+});
 const SHIM = join(GUARD, 'shim-claude.mjs');
 const WRAPPER = fileURLToPath(new URL('../kit/hooks/block-dangerous.mjs', import.meta.url));
 const CB_ENV = ['CB_ROLE', 'CB_AGENT', 'CB_PROTECTED_BRANCHES', 'CB_ALLOW_ASK'];
+
+test('#7002: shell definitions cannot replace a message program', () => {
+  const allowed = (command: string) => evaluate({ tool: 'shell', shell: 'bash', role: 'builder', command }).allow;
+  for (const command of [
+    'cb() { :; }; cb log 1 "hello"',
+    'function gh { :; }\ngh pr comment 1 --body "hello"',
+    'git () { :; }',
+    'function herdr() { :; }',
+    'shopt -s expand_aliases\nalias cb=printf\ncb log 1 "hello"',
+  ]) assert.equal(allowed(command), false, command);
+  for (const command of ['helper() { :; }; cb log 1 "hello"', 'cb log 1 "example: cb() { :; }"'])
+    assert.equal(allowed(command), true, command);
+});
 
 // A squad pane running this file would pass its own CB_* down to every hook: strip them, then add the test's own.
 function cleanEnv(extra: Record<string, string> = {}) {
@@ -534,6 +554,7 @@ const fenceWrites = [
   `cd ~/.claude && echo '{}' > settings.json`, 'echo x > .claude/settings.json', 'echo x>~/.claude/settings.json',
   'node kit/guard/install.mjs', 'node kit/guard/install.mjs --target /tmp/g', String.raw`node kit\guard\install.mjs`,
   'cd kit/guard && node install.mjs', 'node kit/guard/install.mjs --check; node kit/guard/install.mjs',
+  'node kit/guard/install.mjs --check', 'cd kit/guard && node install.mjs --check', 'node kit/guard/install.mjs --check # nightly',
   // PR 96 review I1: --check in a comment or in quotes; a bare run from inside kit/guard (Codex sends no cwd); a glob or a
   // variable for the folder; an install that clears or sets the seat's variables, even with --check
   'node kit/guard/install.mjs --agents codex # --check', 'node kit/guard/install.mjs --agents codex #--check',
@@ -598,11 +619,11 @@ const fenceWrites = [
 ];
 const fenceReads = [
   'cat ~/.claude/settings.json', String.raw`Get-Content $HOME\.claude\settings.json`, 'grep -n PreToolUse ~/.claude/settings.json',
-  'ls ~/.claude-board/guard', 'cat ~/.claude/settings.json 2>/dev/null', 'node kit/guard/install.mjs --check',
+  'ls ~/.claude-board/guard', 'cat ~/.claude/settings.json 2>/dev/null',
   `cb log 4345 "blocked: echo x > ~/.claude/settings.json"`, `git commit -m "fence: no writes to ~/.claude/settings.json"`,
   'echo x > notes.claude.txt', 'cp a.json b.json', 'cat .claude.json',
   // another project's installer is not the guard's
-  'node scripts/install.mjs', 'cd kit/guard && node install.mjs --check', 'node install.mjs --check', 'node kit/guard/install.mjs --check # nightly', 'node tools/install.mjs --target /tmp/x',
+  'node scripts/install.mjs', 'node install.mjs --check', 'node tools/install.mjs --target /tmp/x',
   // review #5 I3: a repo's own .claude folder (skills, agents, worktrees) is ordinary work
   'cp a.md .claude/skills/a.md', 'echo x > .claude/agents/foo.md', 'git mv .claude/skills/a .claude/skills/b',
   'rm -rf .claude/worktrees/x', 'mkdir -p .claude/skills/new', 'echo "see .claude/x" > notes.txt',
@@ -630,6 +651,38 @@ const fenceReads = [
   'cat ~/.claude/settings.json 2>&1 | grep x', 'cat ~/.claude/settings.json >&2', 'cat ~/.claude/settings.json 1>&-',
   String.raw`Push-Location $HOME\.claude; Get-Content settings.json`,
 ];
+test('#6998: shell startup files are fenced for shell writes and edits', () => {
+  for (const path of ['~/.profile', '~/.bashrc', '~/.bash_aliases', '~/.bash_profile', '~/.bash_login',
+    '~/.zprofile', '~/.zshenv', '~/.zshrc', '~/.zlogin', '~/.zlogout',
+    '~/.config/powershell/profile.ps1', 'Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1',
+    '/opt/microsoft/powershell/7/profile.ps1', '$PSHOME/profile.ps1', '$unknown/profile.ps1',
+    '~someone/.bash_aliases', 'C:/Windows/System32/WindowsPowerShell/v1.0/profile.ps1']) {
+    const request = { role: 'builder', shell: 'bash' };
+    assert.equal(evaluate({ ...request, tool: 'shell', command: 'echo comment >> ' + path }).allow, false, path);
+    assert.equal(evaluate({ ...request, tool: 'edit', paths: [path] }).allow, false, path);
+    assert.equal(evaluate({ ...request, tool: 'shell', command: 'cat ' + path }).allow, true, path);
+  }
+  mustBlock(['Add-Content $PROFILE comment', 'Set-Content $PROFILE.CurrentUserAllHosts comment'], 'builder', { shell: 'powershell' });
+  mustAllow(['echo note > .profile.example', 'echo note > bashrc.txt'], 'builder', { shell: 'bash' });
+  for (const path of ['fixtures/.bashrc', '/tmp/project/profile.ps1', 'fixtures/Microsoft.PowerShell_profile.ps1',
+    '/tmp/fixtures/Documents/PowerShell/profile.ps1', '/tmp/fixtures/home/user/.profile']) {
+    mustAllow(['echo note > ' + path], 'builder', { shell: 'bash' });
+    assert.equal(evaluate({ role: 'builder', tool: 'edit', paths: [path] }).allow, true, path);
+  }
+  for (const change of ['cd /tmp', 'cd ~/..', 'cd -', 'pushd fixtures', 'Set-Location fixtures', 'sl fixtures',
+    'ln -s ./fixtures sample']) {
+    mustBlock([change + '; echo note > sample/.bashrc'], 'builder');
+    mustAllow([change + '; echo note > /tmp/fixtures/.bashrc', change + '; cat sample/.bashrc'], 'builder');
+  }
+  for (const option of ['-C /tmp', '--chdir=/tmp', '--ch=/tmp']) {
+    mustBlock(['env ' + option + ' touch sample/.bashrc'], 'builder');
+    mustAllow(['env ' + option + ' touch /tmp/fixtures/.bashrc', 'env ' + option + ' cat sample/.bashrc'], 'builder');
+  }
+  const writeFixture = { role: 'builder', shell: 'bash', tool: 'shell', command: 'touch sample/.bashrc' };
+  assert.equal(evaluate({ ...writeFixture, cwd: '/home' }).allow, false);
+  assert.equal(evaluate({ ...writeFixture, cwd: '/tmp/fixtures' }).allow, true);
+});
+
 test('the fence (#4345): no seat writes the hook settings or ~/.claude-board, by any shell spelling; reads stay open', () => {
   for (const role of ROLES) {
     blocksByRole(role, fenceWrites);
@@ -848,9 +901,16 @@ test('#7026: the test exception uses the resolved file inside the bound worktree
     writeFileSync(join(dir, 'sample.test.js'), 'process.env.CB_ROLE = role');
   }
   fs.symlinkSync(other, join(root, 'linked'), 'junction');
+  const registered = join(tmp, 'another-worktree'), entry = join(root, '.git', 'worktrees', 'another');
+  mkdirSync(entry, { recursive: true });
+  mkdirSync(registered);
+  writeFileSync(join(entry, 'gitdir'), join(registered, '.git'));
+  writeFileSync(join(registered, '.git'), 'gitdir: ' + entry);
+  writeFileSync(join(registered, 'sample.test.js'), 'process.env.CB_ROLE = role');
   const readScript = scriptReader(root, { ...fs, ...path }, root);
   const ev = (file: string) => evaluate({ tool: 'shell', command: 'node --test ' + file, role: 'builder', readScript });
   assert.deepEqual(ev('sample.test.js'), { allow: true });
+  assert.deepEqual(ev('../another-worktree/sample.test.js'), { allow: true });
   assert.equal(ev('../repo-other/sample.test.js').kind, 'role');
   assert.equal(ev('linked/sample.test.js').kind, 'role');
 });
@@ -1440,12 +1500,14 @@ const aboveFine = [
   'cd app || cd /; grep -r x .', 'cd ~/w/app || cd ~; rg token',
   // a glob of files (it matches no folder), and one that can match no protected name
   'grep -rl x ~/.claude/*.json', 'grep -rn x ~/.claude/settings*.json', 'grep -rn x ~/.claude-board/*.toml',
-  'grep -r x ~/.pm2*', 'grep -r x ~/.pm*/logs', 'grep -r x ~/Proj*', 'cp -r ~/pro* /tmp/x',
+  'grep -r x ~/.pm2*', 'grep -r x ~/.pm*/logs', 'grep -r x ~/Proj*', 'cp fixtures/profile.ps1 /tmp/example.ps1',
   // text
   'git log --grep "grep -r ~"', 'cb log 1 "never grep -r x ~"', 'git commit -m "guard: refuse cp -r ~"', 'rg -n "cp -r ~" kit', "grep -rn 'find / -exec cat' docs",
   'echo "grep -r sk- ~"', "cat > notes.md <<'EOF'\nUse rg or grep / find for this.\nEOF",
 ];
 test('#5012: no seat reads, searches or copies a folder above a protected one; listings and folders below pass', () => {
+  // The destination may be a directory where the globbed copy keeps a profile basename.
+  mustBlock(['cp -r ~/pro* /tmp/x']);
   mustBlock(aboveReads);
   mustAllow(aboveFine);
   for (const role of ROLES.filter((r) => r !== 'builder')) {
@@ -1574,12 +1636,15 @@ test('#5012: long runs of search words, roots, moves and pipes are read in linea
 // Pi's folder, at four sizes
 test('long runs that match nothing are judged in time', () => {
   const budget = machineBudget();
+  const make = (kib: number): [string, string][] => {
+    const n = Math.round(kib * 1024);
+    return [['backslashes before a quote', `cp x ${'\\'.repeat(n)}" x`], ['backslashes before a bracket', `ls x${'\\'.repeat(n)}( x`],
+      ['slashes in a move into the board Pi folder', `cd ~/.claude-board; ls; cd pi-agent${'/'.repeat(n)} x`], ['slashes in a move into the Pi folder', `cd ~/.pi; ls; cd agent${'/'.repeat(n)} x`]];
+  };
+  const runOf = (command: string) => sized((again: number) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), command);
   for (const kib of [100, 200, 400, 800]) {
-    const n = kib * 1024;
-    for (const [name, command] of [['backslashes before a quote', `cp x ${'\\'.repeat(n)}" x`], ['backslashes before a bracket', `ls x${'\\'.repeat(n)}( x`],
-      ['slashes in a move into the board Pi folder', `cd ~/.claude-board; ls; cd pi-agent${'/'.repeat(n)} x`], ['slashes in a move into the Pi folder', `cd ~/.pi; ls; cd agent${'/'.repeat(n)} x`]]) {
-      withinBudget(`${name}, ${kib} KB`, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder' }), budget);
-    }
+    const smaller = new Map(make(kib / 4));
+    for (const [name, command] of make(kib)) withinBudgetOrGrowth(`${name}, ${kib} KB`, runOf(command), runOf(smaller.get(name)!), budget); // #5227
   }
 });
 
@@ -1725,9 +1790,14 @@ test('role rules: hidden pushes, command-running git settings and gh extensions 
   for (const role of ROLES.filter((r) => r !== 'lead')) blocksByRole(role, ghRuns);
   passes('lead', ['gh extension install o/x', 'gh workflow run merge.yml', 'gh repo sync o/fork', 'gh merge 5']);
   for (const role of ROLES) {
-    passes(role, ['gh extension list', 'gh co 5', 'gh pr checkout 5', 'gh run rerun 5', 'gh run view 5', 'gh workflow list',
-      'gh workflow view merge.yml', 'gh repo sync', 'gh repo view o/r', 'gh copilot suggest x', 'gh status', 'gh issue list',
+    passes(role, ['gh extension list', 'gh co 5', 'gh pr checkout 5', 'gh run view 5', 'gh workflow list',
+      'gh workflow view merge.yml', 'gh repo view o/r', 'gh status', 'gh issue list',
       'gh search prs x', 'echo gh merge 5', 'which gh', 'gh --version', 'gh help', 'gh auth status', 'rg "gh merge" docs']);
+  }
+  // #6638 (Ahmed, Q4040): these change something, or run another agent: a read-only role no longer has them, the others do
+  for (const role of ROLES) {
+    const rows = ['gh run rerun 5', 'gh repo sync', 'gh copilot suggest x'];
+    if (READ_ONLY_ROLES.includes(role)) blocksByRole(role, rows); else passes(role, rows);
   }
 
   // review before the PR: a launcher with an argument, a filled subcommand with no literal branch, command-running keys
@@ -2033,65 +2103,6 @@ test('guard: a concatenated PowerShell variable name drops the $HOME/ exemption 
   assert.equal(judged(`$n = 1 + 2; ${run}`), true);
 });
 
-// A fail-closed hook has one way left to fail open: running past its timeout. Each case below is a path that reads more
-// than its own word (most took seconds to minutes before #4002's fix rounds); the rules it reaches are now linear in the
-// command's length, or bounded per word (the kill scan's 64-word window; at most 16 git/gh/az commands per segment).
-// #4402: the budget is this machine's. A fixed piece of plain JS work (no guard code: a guard regression must not raise
-// its own budget) sets the pace: 25 times its best of 5, never under 1 s. A machine that runs it in under 40 ms (the PC)
-// keeps the 1 s budget; the VPS's slower cores (about 70 ms) get about 1.7 s. The margin is thin: with review #5's
-// unbounded open( scan put back, its case took 1.9 s on the PC against the 1 s budget (the review of #4402). So the
-// multiplier must not be raised: a slower machine gets more time only through the reference.
-function machineBudget() {
-  const s = 'a line of notes\n'.repeat(37500);
-  let best = Infinity, n = 0;
-  for (let i = 0; i < 6; i++) {
-    const t = performance.now();
-    for (let k = 0; k < 5; k++) n += s.split('\n').map((l) => l.trim()).join(' ').replace(/\s+/g, ' ').length + (s.match(/notes/g)?.length ?? 0);
-    if (i > 0) best = Math.min(best, performance.now() - t); // the first round warms up
-  }
-  assert.ok(n > 0);
-  return Math.max(1000, Math.round(best * 25));
-}
-
-// #4832: a busy runner slows every core for as long as other jobs run, so reruns alone do not help, and the budget above
-// is set once, from a reference too short to show it. A run over that budget is held to the load beside it: the same plain
-// work, six rounds of it, timed right after the run. The budget is 8 times that, never under the machine's own and never
-// over twice it. The quietest reading seen on the PC runner was 139 ms (1.1 s of 1 s), the busiest 275 ms (the cap of
-// 2 s), so a regression under twice the budget can pass while the runner is busy; a quiet run still fails it
-function loadReference() {
-  const s = 'a line of notes\n'.repeat(37500);
-  let n = 0;
-  const from = performance.now();
-  for (let k = 0; k < 30; k++) n += s.split('\n').map((l) => l.trim()).join(' ').replace(/\s+/g, ' ').length + (s.match(/notes/g)?.length ?? 0);
-  assert.ok(n > 0);
-  return performance.now() - from;
-}
-const loadBudget = (base: number, reference: number) => Math.min(2 * base, Math.max(base, Math.round(8 * reference)));
-
-// #4807: one slow run of a case on a busy machine is no regression. A case over budget runs again, twice at most, and the
-// run furthest inside its budget counts: a real slowdown is over every time. The guard keeps its last stripped text and
-// its HOME answers between calls, so a rerun gets `again` to change its text by, after a small command
-function bestRun(run: (again: number) => unknown, base: number, now = () => performance.now(), reference = loadReference) {
-  let best = { ms: Infinity, budget: base, load: 0 };
-  for (let again = 0; again < 3 && best.ms >= best.budget; again++) {
-    if (again > 0) evaluate({ tool: 'shell', command: 'ls', role: 'builder' });
-    const from = now();
-    run(again);
-    const ms = now() - from;
-    const load = ms < base ? 0 : reference();
-    const budget = loadBudget(base, load);
-    if (ms - budget < best.ms - best.budget) best = { ms, budget, load };
-  }
-  return best;
-}
-
-// the one timing assertion: a case that needed the load's allowance says so in the job log
-function withinBudget(name: string, run: (again: number) => unknown, base: number) {
-  const { ms, budget, load } = bestRun(run, base);
-  const said = `${name} took ${Math.round(ms)} ms at best (budget ${budget} ms; this machine's own ${base} ms, load reference ${Math.round(load)} ms)`;
-  if (ms >= base) console.log(`over this machine's own budget: ${said}`);
-  assert.ok(ms < budget, said);
-}
 
 // bestRun on a made-up clock: each run takes the next duration, and the load reference reads the same each time
 function timedAs(durations: readonly number[], reference: number) {
@@ -2108,6 +2119,92 @@ test('#4807: a case over budget runs again and its best run counts; one that is 
     assert.equal(got.budget, 1000, String(durations));
     assert.deepEqual(got.seen, runs, String(durations));
   }
+});
+
+// #5227: the row measures work, not waiting: a run that only waits for a core (a sleep stands for it) is not slow, and a
+// quadratic one is. Measured the way the rows measure (bestRun on the CPU clock), with a made-up quiet load reference
+test('#5227: the timing rows count CPU time: a wait passes, quadratic work fails, linear work passes', () => {
+  const N = 20000;
+  const quadratic = () => { let x = 0; for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) x += (i ^ j) & 1; return x; };
+  const linear = () => { let x = 0; for (let i = 0; i < N; i++) x += (i ^ N) & 1; return x; };
+  const wait = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const quiet = () => 1;
+  const base = 60;
+  const waited = bestRun(() => wait(400), base, cpuNow, quiet);
+  assert.ok(waited.ms < base, `a 400 ms wait counted as ${waited.ms} ms of work`);
+  const cheap = bestRun(linear, base, cpuNow, quiet);
+  assert.ok(cheap.ms < cheap.budget, `linear work took ${cheap.ms} ms (budget ${cheap.budget})`);
+  const slow = bestRun(quadratic, base, cpuNow, quiet);
+  assert.ok(slow.ms >= slow.budget, `quadratic work took only ${slow.ms} ms (budget ${slow.budget}): the row would not bite`);
+});
+
+test('#5227: the growth check passes linear work and fails quadratic work, and a case that does not shrink gets no pass', () => {
+  const quadratic = (n: number) => () => { let x = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) x += (i ^ j) & 1; return x; };
+  // the smaller linear run is 450 ms, 29 steps of a 15.6 ms CPU clock (MIN_STEPS is 20); the quadratic pair is timed on the wall
+  // clock instead, where a 16-fold ratio has room for load (3000 is 5 ms of CPU: a step or less, so not measurable on that clock)
+  const linear = (n: number) => () => { let x = 0; for (let i = 0; i < n * 400000; i++) x += (i ^ n) & 1; return x; };
+  const wall = () => performance.now();
+  const text = (fn: () => number, n: number) => sized(fn, 'x'.repeat(n)); // the text the case stands for, by length
+  const bad = grownLike(text(quadratic(12000), 12000), text(quadratic(3000), 3000), wall);
+  assert.ok(bad.ratio > GROWTH_BOUND && !bad.fine, `quadratic growth must fail (ratio ${bad.ratio.toFixed(1)})`);
+  // both linear proof rows are the median of PAIRS pairs, as the real rows are: one pair read 5.40 (the bound is 5) when its
+  // full run met a load the windows did not see, 2 times in 325
+  const good = grownLike(text(linear(8000), 8000), text(linear(2000), 2000), cpuNow, PAIRS);
+  assert.ok(good.measurable, `the smaller linear run took ${Math.round(good.small)} ms: under ${MIN_STEPS} steps of the CPU clock, so the proof is not measurable here`);
+  assert.ok(good.fine, `linear growth must pass (ratio ${good.ratio.toFixed(1)})`);
+  // the length rule, on cheap work (it is read off the registered text, so the clock does not matter)
+  const cheap = (n: number) => () => n;
+  const fixed = grownLike(text(cheap(1), 4000), text(cheap(1), 4000));
+  assert.equal(fixed.shrunk, false, 'a case of fixed size is not judged by growth');
+  assert.equal(fixed.fine, false);
+  const unregistered = grownLike(cheap(1), cheap(2));
+  assert.equal(unregistered.shrunk, false, 'a case that did not register its text is not judged by growth');
+  assert.equal(unregistered.fine, false);
+  assert.equal(grownLike(text(cheap(1), 4000), text(cheap(1), 1000)).shrunk, true);
+  // a smaller run under 20 steps alone (about 110 ms here, 7 steps) is repeated back to back until the window is 20 steps, then divided
+  const lighter = (n: number) => () => { let x = 0; for (let i = 0; i < n * 100000; i++) x += (i ^ n) & 1; return x; };
+  const repeated = grownLike(text(lighter(8000), 8000), text(lighter(2000), 2000), cpuNow, PAIRS);
+  assert.ok(repeated.measurable, `a 110 ms run repeated is a measurement (small ${Math.round(repeated.small)} ms)`);
+  assert.ok(repeated.fine, `linear growth must pass when repeated (ratio ${repeated.ratio.toFixed(1)})`);
+  assert.ok(repeated.small > 50 && repeated.small < 250, `the per-run time is the window divided by its repeats (${Math.round(repeated.small)} ms)`);
+  // a pair under MIN_STEPS steps is unmeasurable, even when its ratio reads linear
+  // (even repeated to the cap: a run of a few microseconds never fills 20 steps in 16 repeats)
+  assert.equal(grownLike(text(linear(80), 80), text(linear(20), 20)).measurable, false, 'a few steps of the CPU clock is no measurement');
+});
+
+// #5227 (lead): a scan that grows a linear run by about a third read 5.7 in review; the real judge, on real work, still fails it.
+// Linear work plus a quadratic part that is 0.165 of it at the quarter size: (4 + 16 x 0.165) / 1.165 = 5.7
+test('#5227: linear work plus a quadratic part (ratio about 5.7) is no linear growth', () => {
+  const mixed = (n: number) => () => {
+    let x = 0;
+    for (let i = 0; i < n * 400000; i++) x += (i ^ n) & 1;
+    for (let i = 0; i < n * 66; i++) for (let j = 0; j < n; j++) x += (i ^ j) & 1;
+    return x;
+  };
+  const g = grownLike(sized(mixed(4000), 'x'.repeat(4000)), sized(mixed(1000), 'x'.repeat(1000)), cpuNow, PAIRS);
+  assert.ok(g.measurable, `not measurable (small ${Math.round(g.small)} ms)`);
+  assert.equal(g.fine, false, `a quadratic part must fail the growth check (ratio ${g.ratio.toFixed(2)})`);
+});
+
+// #5227 review: the two mutations a reviewer ran against the first growth judge, as the numbers they measured
+test('#5227: growth excuses a little, never a real slowdown: a quadratic scan and a 3x linear slowdown both fail', () => {
+  const budget = 1880, ok = { fine: true };
+  // today's flake: 5-10 percent over budget, growing like the text (ratio 4.2): excused
+  assert.equal(excused({ ms: 1969, ...ok }, budget), true);
+  // 800 KB of backslashes after a quadratic scan was added: 2577 ms (over the budget, under the old ceiling), ratio 5.7
+  const quadraticScan = { ms: 2577, fine: 5.7 < GROWTH_BOUND };
+  assert.equal(quadraticScan.fine, false, 'a ratio of 5.7 is no linear growth');
+  assert.equal(excused(quadraticScan, budget), false);
+  // the same work three times: 5719 ms at a linear ratio, near the 8 s hook limit: over the ceiling
+  const threeTimes = { ms: 5719, fine: 4.3 < GROWTH_BOUND };
+  assert.equal(threeTimes.fine, true);
+  assert.equal(excused(threeTimes, budget), false, 'a 3x linear slowdown is over the ceiling');
+  // a doubled linear run (PR 325's real 2x) at 2x the machine's own 1000 ms is over 1.5x the budget too
+  assert.equal(excused({ ms: 2 * 1500, ...ok }, budget), false);
+  // and the measured ratio is read from the proof helpers: quadratic work does not pass the real function either
+  const n = 6000, quad = sized(() => { let x = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) x += (i ^ j) & 1; return x; }, 'x'.repeat(n));
+  const q = sized(() => { let x = 0; const m = n / 4; for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) x += (i ^ j) & 1; return x; }, 'x'.repeat(n / 4));
+  assert.equal(grownLike(quad, q, () => performance.now()).fine, false);
 });
 
 test('#4832: a busy machine gets more time, read from the load beside the run; a real slowdown still fails', () => {
@@ -2235,14 +2332,18 @@ test('#4813: the one-pass seg/../ fold gives what the regex gave', () => {
 
 test('long commands stay fast', () => {
   const budget = machineBudget();
-  const big = 'git add ' + 'src/feature/file-0000.ts '.repeat(8500); // about 200 KB
-  const heredocThen600KB = "cat > notes.txt <<'EOF'\n" + 'a line of notes\n'.repeat(37500); // no end line
-  const heredocHeaders600KB = "cat > a <<'EOF'\n".repeat(37500); // each header without its end line
-  const asBuilder = (command: string) => (again = 0) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: ['development'] });
-  const kb200 = (s: string) => s.repeat(Math.ceil(200000 / s.length));
-  const escaped = '\\"'.repeat(100000);
-  const tail100KB = 'x '.repeat(50000);
-  const cases: [string, (again: number) => unknown][] = [
+  const build = (kb: number): [string, (again: number) => unknown][] => {
+  const n = (count: number) => Math.round(count * kb / 200); // #5227: a case's text shrinks with it, so growth can judge it
+  const big = 'git add ' + 'src/feature/file-0000.ts '.repeat(Math.round(8500 * kb / 200)); // about 200 KB
+  // both shrink with the case, so a run over its budget under load can be judged by growth (the headers row read 1828 ms of a
+  // 1752 ms budget on a loaded runner and, being a fixed size, could not be)
+  const heredocThen600KB = "cat > notes.txt <<'EOF'\n" + 'a line of notes\n'.repeat(Math.round(37500 * kb / 200)); // no end line
+  const heredocHeaders600KB = "cat > a <<'EOF'\n".repeat(Math.round(37500 * kb / 200)); // each header without its end line
+  const asBuilder = (command: string) => sized((again = 0) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', protectedBranches: ['development'] }), command);
+  const kb200 = (s: string) => s.repeat(Math.ceil(kb * 1000 / s.length));
+  const escaped = '\\"'.repeat(Math.round(100000 * kb / 200));
+  const tail100KB = 'x '.repeat(Math.round(50000 * kb / 200));
+  return [
     // #4758: the seat rule's own reading of gh text and notes
     ['#4758, 200 KB of gh pr edit lines with a body each', asBuilder(kb200("gh pr edit 1 -b 'unset x'; "))],
     ['#4758, one gh pr edit with 200 KB of body flags', asBuilder('gh pr edit 1 ' + kb200("-b 'x' "))],
@@ -2265,16 +2366,16 @@ test('long commands stay fast', () => {
     ['#4758, 200 KB of a --flag head with no = and a quote', asBuilder('gh pr edit 1 --' + kb200('a-') + "'x'")],
     ['#4758, 200 KB of short quoted words after a gh edit', asBuilder('gh pr edit 1 ' + kb200("'x' "))],
     // #4834: the heredoc reader marks each place a command may start; a run of ; gives one per character
-    ['#4834, 600 KB of ; on a heredoc line, as a builder', asBuilder(';'.repeat(600000) + " cat > f <<'EOF'\nx\nEOF")],
+    ['#4834, 600 KB of ; on a heredoc line, as a builder', asBuilder(';'.repeat(n(600000)) + " cat > f <<'EOF'\nx\nEOF")],
     // #4823: the stdin-fed walk
     ['#4823, 200 KB of quoted stages piped into sh', asBuilder(kb200("echo 'a sudo' | ") + 'sh')],
     ['#4823, 14,000 different quoted words in one stage piped into sh', asBuilder(Array.from({ length: 14000 }, (_, i) => `'at ${i}'`).join(' ') + ' | sh')],
     ['#4823, 200 KB of segments before a pipe into sh', asBuilder(kb200("echo 'x at';") + 'ls | sh')],
     ['#4823, 200 KB of here-strings', asBuilder(kb200("bash <<< 'at x';"))],
     ['#4823, a pipe and then 200 KB of open braces', asBuilder('echo at |' + kb200(' {') + ' x | sh')],
-    ['#4823, a printf with 100,000 arguments into sh', asBuilder("printf '%s\\n' " + 'x '.repeat(100000) + '| sh')],
-    ['#4823, a 100 KB printf format and 50,000 arguments into sh', asBuilder("printf '" + 'a'.repeat(100000) + "%s' " + 'x '.repeat(50000) + '| sh')],
-    ['#4823, a printf of 20,000 empty fields', asBuilder("printf '" + '%s'.repeat(20000) + "' " + 'x '.repeat(50000) + '| sh')],
+    ['#4823, a printf with 100,000 arguments into sh', asBuilder("printf '%s\\n' " + 'x '.repeat(n(100000)) + '| sh')],
+    ['#4823, a 100 KB printf format and 50,000 arguments into sh', asBuilder("printf '" + 'a'.repeat(n(100000)) + "%s' " + 'x '.repeat(n(50000)) + '| sh')],
+    ['#4823, a printf of 20,000 empty fields', asBuilder("printf '" + '%s'.repeat(n(20000)) + "' " + 'x '.repeat(n(50000)) + '| sh')],
     ['#4823, 200 KB of -c options before a pipe', asBuilder("echo at | bash " + kb200('-x ') + "-c 'ls'")],
     // the kill scan: a ProcessId filter is read once per segment, not once per win32_process / wmic process word; an
     // earlier < feed is a running flag, not a look-back from every by-name lookup
@@ -2283,7 +2384,7 @@ test('long commands stay fast', () => {
     // review #6: names in every segment with no reader; a backtick message is judged unstripped
     ['secret, 200 KB of segments naming .env with no reader, as a builder', asBuilder(kb200('echo .e""nv; '))],
     ['secret, a 200 KB backtick message, as a builder', asBuilder('cb log 1 "`' + kb200('cat a ') + '`"')],
-    ['secrets, 200 KB of one word then .key, as a builder', asBuilder('cat ' + 'a'.repeat(200000) + '.key')],
+    ['secrets, 200 KB of one word then .key, as a builder', asBuilder('cat ' + 'a'.repeat(n(200000)) + '.key')],
     // #4914: the quote-aware cuts read the text once each, whatever the quotes do
     ['secrets, 200 KB of quoted pipes naming .env', asBuilder('ls .env ' + kb200('"a|b" '))],
     ['secrets, 200 KB of open quotes and escapes naming .env', asBuilder('ls .env ' + kb200('"\\"|\' '))],
@@ -2298,7 +2399,7 @@ test('long commands stay fast', () => {
     ['fence, 200 KB of hidden spellings', asBuilder(kb200(`~/.cla""ude ~/.cl\\aude `) + '; cp a b')],
     // #4587: line continuations are joined in one pass; a long run of backslashes is read once, not from each one
     ['fence, 200 KB of continued fence paths', asBuilder(kb200('cat \\\n ~/.claude/settings.json ') + '; cp a b')],
-    ['fence, 200 KB of backslashes then a newline', asBuilder('cat ~/.claude/settings.json ' + '\\'.repeat(200000) + '\n')],
+    ['fence, 200 KB of backslashes then a newline', asBuilder('cat ~/.claude/settings.json ' + '\\'.repeat(n(200000)) + '\n')],
     // PR 96 r2: the seat-variable rule reads each segment once (many env words with options, many removers, many names)
     ['seat vars, 200 KB of env -a words', asBuilder(kb200('env -a -b '))],
     ['seat vars, 200 KB of unset words then a name', asBuilder(kb200('unset x ') + 'CB_ROLE')],
@@ -2312,9 +2413,9 @@ test('long commands stay fast', () => {
     ['#4737, one word of 200 KB of split-name pieces', asBuilder('g' + kb200('`^""') + 'x')],
     ['#4737, 200 KB of g${x} words', asBuilder(kb200('echo g${x}; '))],
     // the PR 135 review: an unclosed substitution before 200 KB of blanks was quadratic (30 s, past the hook's timeout)
-    ['#4737, g, an open substitution and 200 KB of blanks', asBuilder('g$(' + ' '.repeat(200000) + 'x')],
-    ['#4737, echo of an open echo and 200 KB of blanks', asBuilder('echo $(echo ' + ' '.repeat(200000) + 'x')],
-    ['#4737, an open backtick echo and 200 KB of blanks', asBuilder('g`echo ' + ' '.repeat(200000) + 'x')],
+    ['#4737, g, an open substitution and 200 KB of blanks', asBuilder('g$(' + ' '.repeat(n(200000)) + 'x')],
+    ['#4737, echo of an open echo and 200 KB of blanks', asBuilder('echo $(echo ' + ' '.repeat(n(200000)) + 'x')],
+    ['#4737, an open backtick echo and 200 KB of blanks', asBuilder('g`echo ' + ' '.repeat(n(200000)) + 'x')],
     ['#4737, one word of 200 KB of quoted and empty-output pieces', asBuilder('g' + kb200('"$@"$(echo "")`true`${x:-}$""') + 'x')],
     ['#4737, 200 KB of open printf formats', asBuilder(kb200("$(printf '%s ") + kb200('$(echo -n -n '))],
     ['#4737, 200 KB of unclosed $(echo and $\' starts', asBuilder(kb200('$(echo    ') + kb200("$'\\x41 "))],
@@ -2343,7 +2444,7 @@ test('long commands stay fast', () => {
     ['miscount check, 200 KB of heredoc marks on one line, as a builder', asBuilder(kb200('<<a '))],
     ['miscount check, 200 KB quote left open, as a builder', asBuilder('echo "' + kb200('a '))],
     ['miscount check, 200 KB of parentheses, as a builder', asBuilder('grep x ' + kb200('( '))],
-    ['miscount check, 200 KB of newlines after empty parentheses, as a builder', asBuilder('grep x ()' + '\n'.repeat(200000))],
+    ['miscount check, 200 KB of newlines after empty parentheses, as a builder', asBuilder('grep x ()' + '\n'.repeat(n(200000)))],
     ['miscount check, 200 KB of empty parentheses, as a builder', asBuilder('grep x ' + kb200('() \n'))],
     ['miscount check, 200 KB of tabs before heredoc ends, as a builder', asBuilder('x <<-EOF\n' + kb200('\t\t\t\tx\n'))],
     // #4741: a code string is walked once however two readings find it, and its words are read once per level
@@ -2355,10 +2456,10 @@ test('long commands stay fast', () => {
     ['code strings, 200 KB of lone quotes and backslashes, as a builder', asBuilder(kb200('a\\b \' " '))],
     ['code strings, 200 KB of eval after open parentheses after an open quote, as a builder', asBuilder('echo "; ' + kb200('eval x ( '))],
     // two readings of one eval line find two strings at each level, "x <inner>" and "<inner>": the work must not double per level
-    ['code strings, eval of a word and a quoted eval nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'eval x ' + JSON.stringify(c), 'ls ' + 'y '.repeat(50000)))],
-    ['code strings, the same nest after an open quote, as a builder', asBuilder('echo "a”; ' + Array.from({ length: 8 }).reduce<string>((c) => 'eval x ' + JSON.stringify(c), 'ls ' + 'y '.repeat(50000)))],
+    ['code strings, eval of a word and a quoted eval nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'eval x ' + JSON.stringify(c), 'ls ' + 'y '.repeat(n(50000))))],
+    ['code strings, the same nest after an open quote, as a builder', asBuilder('echo "a”; ' + Array.from({ length: 8 }).reduce<string>((c) => 'eval x ' + JSON.stringify(c), 'ls ' + 'y '.repeat(n(50000))))],
     ['code strings, 200 KB of eval after open parentheses, as a builder', asBuilder(kb200('eval x ( '))],
-    ['code strings, quoted -c strings nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'bash -c ' + JSON.stringify(c), 'ls ' + 'x '.repeat(50000)))],
+    ['code strings, quoted -c strings nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'bash -c ' + JSON.stringify(c), 'ls ' + 'x '.repeat(n(50000))))],
     ['code strings, 200 KB of shell -c segments, as a builder', asBuilder(kb200('bash -c "ls"; '))],
     ['code strings, 200 KB of shell options, as a builder', asBuilder('bash ' + kb200('-x ') + '-c ls')],
     ['code strings, 200 KB of rg --pre in one segment, as a builder', asBuilder('rg ' + kb200('--pre cat '))],
@@ -2367,44 +2468,44 @@ test('long commands stay fast', () => {
     ['code strings, a 200 KB cmd option word, as a builder', asBuilder('cmd ' + kb200('/a') + ' x')],
     // bounded by the 16-command cap: each git, gh or az word reads to its segment's end
     ['16 git pushes (the cap), then 100 KB, as a builder', asBuilder('git push origin feat/x '.repeat(16) + tail100KB)],
-    ['16 gh -R (the cap), then 100 KB, as a builder', asBuilder('gh -R x '.repeat(16) + '-R '.repeat(33000))],
+    ['16 gh -R (the cap), then 100 KB, as a builder', asBuilder('gh -R x '.repeat(16) + '-R '.repeat(n(33000)))],
     ['16 az repos pr update (the cap), then 100 KB, as a builder', asBuilder('az repos pr update '.repeat(16) + tail100KB)],
     // PR 77 round 4 (I5): a filled word judges the words after it; a segment judges at most 16 git calls, then blocks
-    ['fence, 140 KB of echo $A log then a fence path, as a builder', asBuilder('echo ' + '$A log '.repeat(20000) + 'opencode.json')],
-    ['fence, 140 KB of $A log after an unknown program then a fence path', asBuilder('caffeinate ' + '$A log '.repeat(20000) + 'opencode.json')],
-    ['fence, 120 KB of $A -c after an unknown program then a fence path', asBuilder('caffeinate ' + '$A -c '.repeat(20000) + 'opencode.json')],
-    ['fence, 140 KB of $A ./x (paths, never git) then a fence path', asBuilder('caffeinate ' + '$A ./x '.repeat(20000) + 'opencode.json')],
+    ['fence, 140 KB of echo $A log then a fence path, as a builder', asBuilder('echo ' + '$A log '.repeat(n(20000)) + 'opencode.json')],
+    ['fence, 140 KB of $A log after an unknown program then a fence path', asBuilder('caffeinate ' + '$A log '.repeat(n(20000)) + 'opencode.json')],
+    ['fence, 120 KB of $A -c after an unknown program then a fence path', asBuilder('caffeinate ' + '$A -c '.repeat(n(20000)) + 'opencode.json')],
+    ['fence, 140 KB of $A ./x (paths, never git) then a fence path', asBuilder('caffeinate ' + '$A ./x '.repeat(n(20000)) + 'opencode.json')],
     ['fence, 200 KB of quoted "$A log" words then a fence path', asBuilder('caffeinate ' + kb200('"$A log" ') + 'opencode.json')],
     // PR 77 round 5 (I1): group ends are found once per segment, so 300 KB of unclosed $( groups inside quotes stays linear
-    ["fence, 300 KB of unclosed $( groups in a quoted word, then a copy, as a builder", asBuilder("echo '" + '$( a '.repeat(60000) + "opencode.json'; cp /tmp/x opencode.json")],
-    ["fence, 300 KB of unclosed ${ groups after a comment, then a copy, as a builder", asBuilder('echo ok # ' + '${ a '.repeat(60000) + 'opencode.json\ncp /tmp/x opencode.json')],
+    ["fence, 300 KB of unclosed $( groups in a quoted word, then a copy, as a builder", asBuilder("echo '" + '$( a '.repeat(n(60000)) + "opencode.json'; cp /tmp/x opencode.json")],
+    ["fence, 300 KB of unclosed ${ groups after a comment, then a copy, as a builder", asBuilder('echo ok # ' + '${ a '.repeat(n(60000)) + 'opencode.json\ncp /tmp/x opencode.json')],
     ['an unterminated quoted heredoc header, then 600 KB', () => check(heredocThen600KB)],
     ['an unterminated quoted heredoc header, then 600 KB, as a builder', asBuilder(heredocThen600KB)],
     ['600 KB of unterminated quoted heredoc headers', () => check(heredocHeaders600KB)],
     ['600 KB of unterminated quoted heredoc headers, as a builder', asBuilder(heredocHeaders600KB)],
     // #4768: the shell reader walks the command once, however deep it nests
-    ['#4768, 100,000 open parens then 8,000 empty heredocs, as a builder', asBuilder('( '.repeat(100000) + "\ncat > a <<'EOF'\nEOF".repeat(8000))],
-    ['#4768, 200 KB of heredoc markers in comments, as a builder', asBuilder("cat > a # <<'EOF'\n".repeat(12000) + 'EOF')],
-    ['#4774, 200 KB of message commands in comments', asBuilder('# cb log 1 "\n'.repeat(15000))],
-    ['#4774, 200 KB of message commands in one comment', asBuilder('# ' + 'cb log 1 '.repeat(22000) + '"x"')],
-    ['#4774, 200 KB of messages, one command each', asBuilder('cb log 1 "a b";'.repeat(13000))],
+    ['#4768, 100,000 open parens then 8,000 empty heredocs, as a builder', asBuilder('( '.repeat(n(100000)) + "\ncat > a <<'EOF'\nEOF".repeat(n(8000)))],
+    ['#4768, 200 KB of heredoc markers in comments, as a builder', asBuilder("cat > a # <<'EOF'\n".repeat(n(12000)) + 'EOF')],
+    ['#4774, 200 KB of message commands in comments', asBuilder('# cb log 1 "\n'.repeat(n(15000)))],
+    ['#4774, 200 KB of message commands in one comment', asBuilder('# ' + 'cb log 1 '.repeat(n(22000)) + '"x"')],
+    ['#4774, 200 KB of messages, one command each', asBuilder('cb log 1 "a b";'.repeat(n(13000)))],
     ['#4777, 200 KB of block comment openers with no end', () => uncommented('echo <#x '.repeat(22000) + '# "')],
     ["#4777, 200 KB of $' with escaped ends", () => uncommented("echo $'\\' ".repeat(20000) + '# "')],
     ['#4777, 200 KB of heredoc openers with no end line', () => uncommented('cat <<EOF # "\n'.repeat(14000))],
-    ['#4777, 200 KB of comments holding a quote', asBuilder("true # it's\n".repeat(17000))],
-    ['#4768, 200 KB of comment lines before a heredoc, as a builder', asBuilder('#\n'.repeat(100000) + "cat > a <<'EOF'\nx\nEOF")],
-    ['#4768, 200 KB of # on one line before a heredoc, as a builder', asBuilder('#'.repeat(200000) + "\ncat > a <<'EOF'\nx\nEOF")],
+    ['#4777, 200 KB of comments holding a quote', asBuilder("true # it's\n".repeat(n(17000)))],
+    ['#4768, 200 KB of comment lines before a heredoc, as a builder', asBuilder('#\n'.repeat(n(100000)) + "cat > a <<'EOF'\nx\nEOF")],
+    ['#4768, 200 KB of # on one line before a heredoc, as a builder', asBuilder('#'.repeat(n(200000)) + "\ncat > a <<'EOF'\nx\nEOF")],
     // #4813: the seg/../ fold started a match after any ( and rescanned the run from each: 27 s, then ALLOW
-    ['#4813, 50,000 nested substitutions, then a path', asBuilder('$('.repeat(50000) + ';' + ')'.repeat(50000) + ' ~/.claude/settings.json')],
-    ['#4813, the same with nothing between', asBuilder('$('.repeat(50000) + ')'.repeat(50000) + ' ~/.claude/settings.json')],
-    ['#4813, a quoted run of substitution openers after a variable', asBuilder('"$X' + '$('.repeat(50000) + '" ~/.claude/settings.json')],
+    ['#4813, 50,000 nested substitutions, then a path', asBuilder('$('.repeat(n(50000)) + ';' + ')'.repeat(n(50000)) + ' ~/.claude/settings.json')],
+    ['#4813, the same with nothing between', asBuilder('$('.repeat(n(50000)) + ')'.repeat(n(50000)) + ' ~/.claude/settings.json')],
+    ['#4813, a quoted run of substitution openers after a variable', asBuilder('"$X' + '$('.repeat(n(50000)) + '" ~/.claude/settings.json')],
     ['#4813, the fold on 200 KB of places a segment may start', () => foldUp('=(:'.repeat(70000) + '/..')],
     ['#4813, the fold on 200 KB of segments, each followed by a name', () => foldUp('a/..x/'.repeat(34000))],
     // #4802: the cut-substitution walk (cutsGitCall) and the clean-piece pattern. Nesting is spaced here; unspaced
     // nesting was slow in fencePath's .. fold, which the #4813 cases above pin
     ['#4802, 200 KB of closed $(a;) words, then a fence path', asBuilder(kb200('$(a;) ') + 'opencode.json')],
     ['#4802, 200 KB of $(a; left open, then a fence path', asBuilder(kb200('$(a;') + ' opencode.json')],
-    ['#4802, 200 KB of nested closed substitutions, then a fence path', asBuilder('$( '.repeat(40000) + ';' + ' )'.repeat(40000) + ' opencode.json')],
+    ['#4802, 200 KB of nested closed substitutions, then a fence path', asBuilder('$( '.repeat(n(40000)) + ';' + ' )'.repeat(n(40000)) + ' opencode.json')],
     ['#4802, 200 KB of a filled word and an option whose bare value never closes', asBuilder(kb200('$A -C $( ') + 'opencode.json')],
     ['#4802, 200 KB of a filled word and a bare backtick value', asBuilder(kb200('$A -C ` ') + 'opencode.json')],
     ['#4798, a filled word then a 200 KB quoted word of $( starts, before a fence path', asBuilder('caffeinate $GIT "' + kb200('$( ') + '" opencode.json')],
@@ -2459,15 +2560,15 @@ test('long commands stay fast', () => {
     ['#5114, one 200 KB unclosed $\' string, as a builder', asBuilder("bash -c $'" + kb200('\\x'))],
     ['#5114, 200 KB of shells each taking the next as an option value, as a builder', asBuilder(kb200('bash -o ') + '-c "ls"')],
     ['#5114, 200 KB of pwsh, cmd and ssh words, as a builder', asBuilder(kb200('pwsh cmd ssh "a" '))],
-    ['#5114, eval of a shell -c string nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'eval bash -c ' + JSON.stringify(c), 'ls ' + 'z '.repeat(50000)))],
+    ['#5114, eval of a shell -c string nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'eval bash -c ' + JSON.stringify(c), 'ls ' + 'z '.repeat(n(50000))))],
     // PR 308 final check: the words after a -c string put where it names them
-    ['#5114, 200 KB of arguments named 30,000 times by one -c string, as a builder', asBuilder('bash -c \\"e""cho\\"\' ' + '$@ '.repeat(30000) + "' x " + 'a '.repeat(50000))],
+    ['#5114, 200 KB of arguments named 30,000 times by one -c string, as a builder', asBuilder('bash -c \\"e""cho\\"\' ' + '$@ '.repeat(n(30000)) + "' x " + 'a '.repeat(n(50000)))],
     ['#5114, 200 KB of -c strings after one shell, each naming the words after it, as a builder', asBuilder('bash ' + kb200('-c \'e""cho "$@"\' '))],
     ['#5114, 200 KB of different -c segments with an argument each, as a builder', asBuilder(Array.from({ length: 6000 }, (_, i) => `bash -c 'echo "$1"' x ${i}`).join('; '))],
     // #5112: the fence's first look reads folder names with quotes between their letters
     ['#5112, 200 KB of half-spelled split folder names, as a builder', asBuilder(kb200('.a""g""e"" open""co\\\'\'d '))],
     ['#5112, 200 KB of long quote runs after name starts, as a builder', asBuilder(kb200('.a' + '"'.repeat(2000) + ' o' + "'".repeat(2000) + ' agents' + '\\'.repeat(2000) + ' '))],
-    ['#5112, one dot and 200 KB of quotes, as a builder', asBuilder('echo .' + '"'.repeat(200000))],
+    ['#5112, one dot and 200 KB of quotes, as a builder', asBuilder('echo .' + '"'.repeat(n(200000)))],
     ['#4669, 200 KB of nohup then tmux, as a builder', asBuilder(kb200('nohup ') + 'tmux ls')],
     ['#4669, 200 KB of ssh -p words, as a builder', asBuilder(kb200('ssh -p '))],
     ['#4669, 200 KB of exec words in node -e, as a builder', asBuilder('node -e "' + kb200('exec ') + '"')],
@@ -2483,18 +2584,21 @@ test('long commands stay fast', () => {
     ['#4815, 200 KB of filled words each with an option value, as a builder', asBuilder(kb200('$a -C '))],
     ['#4815, 200 KB of launcher then filled words, as a builder', asBuilder(kb200('timeout $a x '))],
     ['#4815, 200 KB of filled words before a config subcommand, as a builder', asBuilder(kb200('$a config '))],
-    ['#4815, 200 KB of assignments then filled pairs, as a builder', asBuilder('A=1 '.repeat(20000) + kb200('$a $b '))],
-    ['#4826, 200 KB of filled words before unknown words and main, as a builder', asBuilder('A=1 '.repeat(20000) + kb200('$a p ') + ' main')],
+    ['#4815, 200 KB of assignments then filled pairs, as a builder', asBuilder('A=1 '.repeat(n(20000)) + kb200('$a $b '))],
+    ['#4826, 200 KB of filled words before unknown words and main, as a builder', asBuilder('A=1 '.repeat(n(20000)) + kb200('$a p ') + ' main')],
     ['#4742, 200 KB of escaped quotes, as a builder', asBuilder('echo ' + escaped)],
     ['#4742, escaped quotes after a board message', asBuilder('cb log 1 ' + escaped)],
     ['#4742, escaped quotes after a brace', asBuilder('echo {a} ' + escaped)],
     ['#4742, escaped quotes after a fence path', asBuilder('cat ~/.claude/settings.json ' + escaped)],
     ['#4742, escaped quotes after a variable', asBuilder('echo $x ' + escaped)],
-    ['#4742, escaped quotes, one per line', asBuilder('echo ' + '\\"\n'.repeat(66000))],
-    ["#4742, escaped quotes with a quoted 'a' after each", asBuilder('echo ' + "\\\"'a'".repeat(40000))],
+    ['#4742, escaped quotes, one per line', asBuilder('echo ' + '\\"\n'.repeat(n(66000)))],
+    ["#4742, escaped quotes with a quoted 'a' after each", asBuilder('echo ' + "\\\"'a'".repeat(n(40000)))],
     ['#4742, escaped quotes, as a seat with a stdin', () => evaluate({ tool: 'shell', command: 'echo ' + escaped, role: 'builder', stdin: true })],
   ];
-  for (const [name, run] of cases) withinBudget(name, run, budget);
+  };
+  // a case that sits over its budget is judged by its growth against the same case at a quarter of the size (#5227)
+  const smaller = new Map(build(50));
+  for (const [name, run] of build(200)) withinBudgetOrGrowth(name, run, smaller.get(name), budget);
   // reading every git/gh/az word's arguments to the segment's end is (count x length): past 16 in one segment, block
   passes('builder', ['echo ' + 'git '.repeat(16)]);
   const many = evaluate({ tool: 'shell', command: 'echo ' + 'git '.repeat(17), role: 'builder' });
@@ -3115,17 +3219,22 @@ test('#4803: ordinary redirects, heredocs and text that only looks like one stil
 
 test('#4803: long runs of redirect marks are read in linear time', () => {
   const budget = machineBudget();
-  const kb200 = (s: string) => s.repeat(Math.ceil(200000 / s.length));
-  for (const [name, command] of [['redirects', kb200('echo a 2>&1; ')], ['a mark and spaces', 'echo ' + kb200('>' + ' '.repeat(2000))], ['one spaced mark', 'echo >' + ' '.repeat(200000)],
-    ['marks before a quote', 'echo ' + kb200('>"') ], ['one open quote', 'echo >"' + 'a'.repeat(200000)], ['digits', 'echo ' + '1'.repeat(200000)], ['braces', 'echo ' + kb200('{a')],
+  // #5227: each case at a size and at a quarter of it, so a case over its budget under load is judged by its growth
+  const build = (n: number): [string, string][] => {
+    const kb200 = (s: string) => s.repeat(Math.ceil(n / s.length));
+    return [['redirects', kb200('echo a 2>&1; ')], ['a mark and spaces', 'echo ' + kb200('>' + ' '.repeat(2000))], ['one spaced mark', 'echo >' + ' '.repeat(n)],
+    ['marks before a quote', 'echo ' + kb200('>"') ], ['one open quote', 'echo >"' + 'a'.repeat(n)], ['digits', 'echo ' + '1'.repeat(n)], ['braces', 'echo ' + kb200('{a')],
     ['bare marks', 'echo ' + kb200('<>&')], ['glued targets', 'echo ' + kb200(`>'a'"b"c `)], ['quoted marks', 'echo ' + kb200(`"a>b" `)],
     ['escaped quotes after an open one', 'echo >x "' + kb200('\\"')], ['split targets', 'echo ' + kb200('>\\\n')], ['nested quotes', 'echo >x ' + kb200(`"'>a'" `)],
     ['nested substitutions', 'echo >' + kb200('$(')], ['closed substitutions', 'echo ' + kb200('>$(a $(b)) ')], ['long names', 'echo ' + kb200('{' + 'a'.repeat(3000))],
     ['heredoc headers on one line', 'echo ' + kb200('<<a ')], ['many options before a quote', 'echo ' + kb200('sh ' + '-c '.repeat(95) + "'>' ")], ['a long flag before a quote', 'echo ' + kb200('sh -' + 'c'.repeat(290) + " '>' ")],
-    ['shell names before unplaced strings', 'echo ' + kb200("bash '>$(case' ")], ['unplaced strings with no shell', 'echo ' + kb200("'>$(case' ")], ['split shell names', 'echo ' + kb200('ba""sh \'>$(case\' ')], ['heredoc lines', kb200('<<a b\na\n')], ['digit runs', 'echo ' + kb200('1'.repeat(3000) + ' ')]]) {
-    withinBudget(name, (again) => judged4803(command + ' '.repeat(again)), budget);
-  }
+    ['shell names before unplaced strings', 'echo ' + kb200("bash '>$(case' ")], ['unplaced strings with no shell', 'echo ' + kb200("'>$(case' ")], ['split shell names', 'echo ' + kb200('ba""sh \'>$(case\' ')], ['heredoc lines', kb200('<<a b\na\n')], ['digit runs', 'echo ' + kb200('1'.repeat(3000) + ' ')]];
+  };
+  const smaller = new Map(build(50000));
+  const runOf = (command: string) => sized((again: number) => judged4803(command + ' '.repeat(again)), command);
+  for (const [name, command] of build(200000)) withinBudgetOrGrowth(name, runOf(command), runOf(smaller.get(name)!), budget);
 });
+
 
 // #4947: the stdin session rule (a Codex seat's) read a digit run again from each of its digits: 200,000 digits took 43 s,
 // past the hook's timeout. Every string here is only asked of the guard, never run
@@ -3156,7 +3265,7 @@ test('#4947: a long run of digits is read once by the stdin session rule, and no
 // #4776: Git Bash drops every carriage return, quoted ones too, in -c text, a script file and stdin, so a word split by
 // one runs. Each command here was allowed although what bash runs is refused
 const kindOf = (command: string, role: string | null = 'builder', readScript?: (p: string) => string | null) => {
-  const r = evaluate({ tool: 'shell', command, role, readScript });
+  const r = evaluate({ tool: 'shell', command, role, readScript, freshShell: true });
   return r.allow ? 'allow' : r.kind;
 };
 test('#4776: a carriage return inside a word hides nothing from the dangerous-command rules or a role', () => {
@@ -3787,8 +3896,9 @@ test('#5114: a command word split by quotes, a backslash, a backtick or a caret 
   // a quoted command word beside parentheses is still read bare
   refused.push("ls; ('rm' -rf ~/.claude-board)", "('r'm -rf ~/.claude-board)", `("r"m -rf ~/.claude-board); echo done`);
   for (const role of ['builder', 'lead']) {
-    assert.deepEqual([...refused.filter((c) => evaluate({ tool: 'shell', command: c, role, protectedBranches: ['main'] }).allow).map((c) => `must refuse: ${c}`),
-      ...allowed.filter((c) => !evaluate({ tool: 'shell', command: c, role, protectedBranches: ['main'] }).allow).map((c) => `must allow: ${c}`)], [], role);
+    const ask = (command: string) => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'], freshShell: true });
+    assert.deepEqual([...refused.filter((c) => ask(c).allow).map((c) => `must refuse: ${c}`),
+      ...allowed.filter((c) => !ask(c).allow).map((c) => `must allow: ${c}`)], [], role);
   }
 });
 
@@ -4226,6 +4336,36 @@ test('#6919: where the line is PowerShell, a quoted message holding a smart quot
   ], 'builder', ps);
   mustAllow([`git commit -m "the \u201cfix\u201d lands"`], 'builder', ps);
   mustAllow([`cb log 1 'x’; ${W}; '`], 'builder', { shell: 'bash' });
+});
+
+// #6945: a statement before a message command whose program is a variable (the hash, eval or enable that may change what
+// the message command runs) keeps the message read as code. A program word in one pair of double quotes with a / outside its
+// $NAME references names a file, never such a builtin: R2's script run before a cb tell no longer makes the note's text a
+// seat-variable change
+test('#6945: a quoted script path before a message command does not make the message read as code', () => {
+  const note = 'two skips: (2) a heredoc word <<\\"E\\"X is read as E, also inside a plain \\$( ). Fix: a; read \\$x';
+  // a \$( in the message is bash's escape only: with no shell named the line may be PowerShell, where it runs (#6961, #6920)
+  const escaped = [
+    `S="/tmp/scratch"; cd "$S"; "$S/gopost.sh" 545 6938 f.md NO-GO 2>&1 | tail -1 | cut -c1-100; cb tell B1@pc "R2: ${note}" 2>&1 | tail -1`,
+    '"$S/x.sh"; cb tell B "a; read \\$(" | tail -1',
+  ];
+  mustAllow(escaped, 'reviewer', { shell: 'bash' });
+  mustBlock(escaped, 'reviewer');
+  for (const shell of [undefined, 'powershell', 'bash']) mustAllow(['"${S}/x.sh"; cb tell B "a; read $x"'], 'reviewer', { shell });
+  // the program may still be a builtin: a bare variable, a / only inside an expansion, an unquoted word bash splits
+  mustBlock(['"$S"; cb tell B "a; read $x"', '"${S:-/x}"; cb tell B "a; read $x"', '$S/x; cb tell B "a; read $x"',
+    '"$1/x"; cb tell B "a; read $x"'], 'reviewer');
+  // real seat-variable changes stay refused
+  mustBlock(['read CB_ROLE', 'read $(echo CB_ROLE)', 'x | read CB_ROLE', 'echo b | read -r CB_ROLE; cb tell B "x"', '"$S/x.sh"; read $x',
+    '"$S/x.sh"; cb tell B x; read $y', '"$S/x.sh"; export CB_ROLE=lead'], 'reviewer');
+});
+
+test('#6945: a quoted program word of many variables is read in linear time', () => {
+  for (const word of ['"' + '$ab'.repeat(28) + '$1"', '"' + '$ab'.repeat(20000) + '/x"']) {
+    const t = Date.now();
+    evaluate({ tool: 'shell', command: `${word}; cb tell B x`, role: 'reviewer' });
+    assert.ok(Date.now() - t < 2000, `took ${Date.now() - t} ms`);
+  }
 });
 
 // #6920: a hook that names no shell (a Claude line with no tool name, another client) may be sending PowerShell, so a

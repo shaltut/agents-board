@@ -4,9 +4,9 @@
 // It fails closed: empty or unreadable input, an unknown tool or CB_ROLE, a missing or broken core.mjs, or any error
 // blocks; nothing here ever allows by default. No static local imports: core.mjs loads dynamically, so a shim copied
 // without it still blocks. Deploy with node kit/guard/install.mjs.
-import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import { hostname, networkInterfaces } from 'node:os';
-import { resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 let core = null;
@@ -49,7 +49,7 @@ export function parseClaudeInput(raw) {
 }
 
 // #4669: an older core.mjs beside this shim (a hand copy, or mid-update) has no scriptReader: judge without the script read
-const readerFor = (cwd) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync }) : null);
+const readerFor = (cwd) => (typeof core?.scriptReader === 'function' ? core.scriptReader(cwd, { readFileSync, statSync, resolve, openSync, readSync, closeSync, readdirSync, dirname, join, relative, basename, isAbsolute, realpathSync }, process.env.CB_SEAT_REPO) : null);
 
 // One hook run: raw stdin and an env (CB_ROLE, CB_PROTECTED_BRANCHES, CB_ALLOW_ASK) in, the hook's JSON object out.
 export function runClaudeShim(raw, env = process.env) {
@@ -61,7 +61,9 @@ export function runClaudeShim(raw, env = process.env) {
     const protectedBranches = String(env.CB_PROTECTED_BRANCHES ?? '').split(',').map((s) => s.trim()).filter(Boolean);
     // #4669: a shell script the command runs is read from the hook's cwd and judged too; ssh to this machine's own name counts
     // cwd (#5012): a relative search counts from the folder the shell is in
-    const v = core.evaluate({ tool: p.tool, command: p.command, shell: p.shell, role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', cwd: p.cwd,
+    // freshShell (#6946): each Bash or PowerShell tool call starts a new shell (no variable carries over), so a program name in an
+    // unset variable ($EDITOR) is the seat's own environment
+    const v = core.evaluate({ tool: p.tool, command: p.command, shell: p.shell, freshShell: true, role: role || null, caps: env.CB_CAPS, protectedBranches, allowAsk: env.CB_ALLOW_ASK === '1', cwd: p.cwd,
       readScript: readerFor(p.cwd ?? process.cwd()), hosts: core.localHosts(hostname(), networkInterfaces()), deployHost: env.VPS });
     if (v?.allow === true) return {};
     const prefix = v?.kind === 'dangerous' ? 'Blocked dangerous command: ' : v?.kind === 'role' ? `Blocked by role (${role}): ` : 'Blocked: ';

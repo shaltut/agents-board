@@ -148,6 +148,11 @@ test('a refused action shows the board\'s own refusal or plain words, never a ra
   // #4943: Run again while no runner is live. "Try again in a moment" would be wrong, and the board's own words are for a session
   assert.equal(actionError(new Error('no runner is live for demo: run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)')),
     'No runner can take this check right now, so it was not queued. Resume or start the runner first.');
+  // #6568: runners are live, none offers the recipe. Same button, same loss if this falls through to the generic line.
+  assert.equal(actionError(new Error('no live runner offers test (live: box, vps; offered by: pc, not live): run the check yourself in your own worktree (own CB_TEST_DB, --test-concurrency=1)')),
+    'No live runner offers this check, so it was not queued. Resume or start the runner that offers it.');
+  assert.equal(actionError(new Error('no live runner of demo runs PR jobs yet (the runners are being updated)')),
+    'That did not go through. Try again in a moment.');
   for (const raw of ['connection terminated unexpectedly', 'relation "cb.jobs" does not exist', 'Failed to fetch', '']) {
     assert.equal(actionError(new Error(raw)), 'That did not go through. Try again in a moment.', raw);
   }
