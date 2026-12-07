@@ -111,7 +111,7 @@ test('#6704: the digest says it once per outage, as urgent; a project without a 
   const said = (l: string[]) => l.filter((x) => /^supervisor not running since \d\d:\d\dZ/.test(x));
   assert.equal(said(await lines('sv', 30)).length, 1, 'the outage began in this window');
   assert.match(said(await lines('sv', 30))[0]!, /no seat is started, restored or closed, no quota stop is told and a stopped runner is not restarted.*cb supervise/);
-  assert.equal(said(await lines('sv', 10)).length, 0, 'said in an earlier digest: not again');
+  assert.equal(said(await lines('sv', 10)).length, 1, 'not told yet, whatever the window: told once, by the tick');
   assert.equal(said(await lines('plain', 30)).length, 0);
   // the 60 s tick: the lead gets it, urgent (a relay never holds it)
   await bind(sql, 'orch@box', 'lead');
@@ -120,6 +120,60 @@ test('#6704: the digest says it once per outage, as urgent; a project without a 
   const [m] = await sql`select summary, data from cb.events where kind = 'message' and data ->> 'to' = 'orch@box'`;
   assert.match(m.summary, /supervisor not running since/);
   assert.equal(m.data.urgent, true);
+  assert.equal(said(await lines('sv', 30)).length, 0, 'told: not again');
+  await sql`update cb.settings set value = ${sql.json({ at: new Date(Date.now() - 30 * 60_000).toISOString(), hash: '' })} where key = 'digest:sv'`;
+  await sql`select cb.digests_due()`;
+  assert.equal((await sql`select 1 from cb.events where kind = 'message' and data ->> 'to' = 'orch@box'`).length, 1, 'one message for the outage');
+});
+
+// R4 on PR 465: a digest that ran inside the restart grace (or on a board that never had a supervisor, inside its first 10
+// minutes) used up the window, and the outage, which began before it, was never told once the grace was over
+const tick = async (sql: any) => {
+  await sql`insert into cb.settings (key, value) values ('digest:sv', ${sql.json({ at: new Date(Date.now() - 30 * 60_000).toISOString(), hash: '' })})
+    on conflict (key) do update set value = excluded.value`;
+  await sql`select cb.digests_due()`;
+};
+const told = (sql: any) => sql`select summary, data from cb.events where kind = 'message' and data ->> 'to' = 'orch@box' order by id`;
+
+test('#6704 review (R4): a digest inside the restart grace does not use the outage up: told once after it, urgent, not again', async () => {
+  const { sql, sup } = await setup();
+  await withSquad(sql);
+  await bind(sql, 'orch@box', 'lead');
+  await take(sup);
+  await sql`update cb.leases set expires_at = now() - interval '5 minutes'`;
+  await booted(sql, '30 seconds');
+  await tick(sql);
+  assert.equal((await told(sql)).length, 0, 'inside the grace: nothing to say');
+  await booted(sql, '3 minutes');
+  await tick(sql);
+  let m = await told(sql);
+  assert.equal(m.length, 1, 'after the grace: told');
+  assert.match(m[0].summary, /supervisor not running since dd:ddZ/);
+  assert.equal(m[0].data.urgent, true);
+  await tick(sql);
+  assert.equal((await told(sql)).length, 1, 'not again');
+  // a new outage is a new one
+  await take(sup);
+  await sql`update cb.leases set expires_at = now() - interval '10 minutes'`;
+  await tick(sql);
+  assert.equal((await told(sql)).length, 2, 'a later outage is told again');
+});
+
+test('#6704 review (R4): a board that never had a supervisor tells it once, after its first 10 minutes', async () => {
+  const { sql } = await setup();
+  await withSquad(sql);
+  await bind(sql, 'orch@box', 'lead');
+  await booted(sql, '5 minutes');
+  await tick(sql);
+  assert.equal((await told(sql)).length, 0, 'inside the first 10 minutes');
+  await booted(sql, '11 minutes');
+  await tick(sql);
+  const m = await told(sql);
+  assert.equal(m.length, 1);
+  assert.match(m[0].summary, /supervisor not running (it has never run on this board)/);
+  assert.equal(m[0].data.urgent, true);
+  await tick(sql);
+  assert.equal((await told(sql)).length, 1, 'not again');
 });
 
 test('#6704: the words: since when, how long, who ran last; never ran', () => {
