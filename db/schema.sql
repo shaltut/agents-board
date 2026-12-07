@@ -7771,6 +7771,9 @@ alter table cb.jobs add column if not exists retry_of bigint references cb.jobs(
 -- #6647: a train: the pull requests whose heads the runner merges onto the default branch's tip, in this order, before it runs the
 -- recipe once. null = not a train. sha then holds all zeros and pr is null
 alter table cb.jobs add column if not exists train int[];
+-- #6683: the GitHub owner/name a named-repo train's files were listed from. A qualified link matches that repo, not
+-- another owner of the same name, and a retry keeps it (R3 NO-GO #980).
+alter table cb.jobs add column if not exists github text;
 -- #6802: the sessions that asked for this same check while it waited or ran (cb.job_add returned this job instead of a duplicate):
 -- each is told its end, as the requester is. Never the requester itself
 alter table cb.jobs add column if not exists followers text[] not null default '{}';
@@ -7823,10 +7826,12 @@ drop function if exists cb._runner_only cascade;
 drop function if exists cb._job_tell cascade;
 drop function if exists cb._job_tell_one cascade;
 drop function if exists cb.job_add cascade;
+drop function if exists cb.actor_repo cascade;
 drop function if exists cb._runner_live cascade;
 drop function if exists cb._need_runner cascade;
 drop function if exists cb._need_seat cascade;
 drop function if exists cb._train_check cascade;
+drop function if exists cb._train_link cascade;
 drop function if exists cb.job_get cascade;
 drop function if exists cb.jobs_list cascade;
 drop function if exists cb.jobs_ended cascade;
@@ -8149,6 +8154,11 @@ begin
   if found then raise exception 'PR #% and PR #% both change %: a train takes PRs that change different files', hit.a, hit.b, left(hit.f, 200); end if;
 end $$;
 
+-- The repo job_add stores when repo is omitted, so a train can list that repo's files before it queues (#6683).
+create function cb.actor_repo(actor text, project text) returns text language sql stable as $$
+  select cb._repo(actor, cb.read_project(project))
+$$;
+
 -- repo null: cb._repo of the actor in this project (its latest session there, else the project's home repo).
 -- #6802: the same check already queued or running (project, repo, recipe, sha, params and train; a pin to another runner is still the
 -- same check), whoever asked, is returned instead of a new job, and so is one that passed at the same sha in the last 3 hours: the
@@ -8157,10 +8167,10 @@ end $$;
 -- (the board does not know the heads). Never a failed, errored or cancelled job. --fresh always queues a new run (on a commit it means
 -- only that; the runner's fresh flag stays a PR job's). Decided under the queue lock, so two calls at once make one job.
 create function cb.job_add(project text, recipe text, sha text, params jsonb default '{}', task_id bigint default null, actor text default null,
-                           repo text default null, pin text default null, pr int default null, fresh boolean default false, train jsonb default null, train_files jsonb default null)
+                           repo text default null, pin text default null, pr int default null, fresh boolean default false, train jsonb default null, train_files jsonb default null, github text default null)
 returns jsonb language plpgsql as $$
 #variable_conflict use_variable
-declare a text := cb.set_actor(actor); p text := cb.read_project(project); r text; j cb.jobs; t int[];
+declare a text := cb.set_actor(actor); p text := cb.read_project(project); r text; j cb.jobs; t int[]; ghname text;
 begin
   if p is null then raise exception 'project is required'; end if;
   -- #4559: refused with words, so cb run --wait never sits silent on a job no runner will take
@@ -8189,6 +8199,8 @@ begin
   params := coalesce(params, '{}'::jsonb);
   r := coalesce(nullif(trim(repo), ''), cb._repo(a, p));
   perform cb._job_check(p, r, recipe, params);
+  ghname := nullif(lower(trim(github)), '');
+  if ghname is not null and ghname !~ '^[a-z0-9_.-]+/[a-z0-9_.-]+$' then raise exception 'github must be owner/name, e.g. acme/api'; end if;
   pin := nullif(trim(coalesce(pin, '')), '');
   -- #6438: --fresh on a PR job: a stale merge ref ends it failed (the runner's flag). #6802: on a commit it only forces a new run
   fresh := coalesce(fresh, false);
@@ -8203,7 +8215,7 @@ begin
       select * into j from cb.jobs x
        where x.state in ('queued', 'running') and (x.state = 'queued' or (pr is null and t is null))
          and x.project = p and x.repo = r and x.recipe = recipe and x.sha = sha and x.params = params
-         and x.pr is not distinct from pr and x.train is not distinct from t and not x.fresh
+         and x.pr is not distinct from pr and x.train is not distinct from t and x.github is not distinct from ghname and not x.fresh
          -- #6654: a review's findings go on its own card: another card's review is never the same check
          and (recipe <> 'review' or x.task_id is not distinct from task_id)
          and (pin is null or (x.state = 'queued' and x.pin = pin) or (x.state = 'running' and x.runner = pin))
@@ -8229,7 +8241,7 @@ begin
   end if;
   -- #6654: checked here, not first: following a queued review adds no run, so the daily cap does not refuse it
   perform cb._review_check(p, recipe, pr, task_id);
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh, train) values (p, r, recipe, params, sha, a, task_id, pin, pr, fresh and pr is not null, t)
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, pin, pr, fresh, train, github) values (p, r, recipe, params, sha, a, task_id, pin, pr, fresh and pr is not null, t, ghname)
   returning * into j;
   perform pg_notify('cb_jobs', j.id::text);
   return cb._job_reply(j);
@@ -8543,9 +8555,26 @@ begin
   return to_jsonb(j) || jsonb_build_object('db', d);
 end $$;
 
+-- #6683: this link is one PR of the train, in the job's repo. A one-repo job (repo main) matches the number in any
+-- spelling cb._pr_ref reads: that project's single GitHub repo is not named main. A job in a named repo matches a link
+-- that names it (owner/<repo>#N or .../<repo>/pull/N). The same number in another repo is a different PR. A bare #N
+-- names no repo. On a card it is the project's default repo, so only a one-repo job matches it; on a part it matches
+-- when that part's repo is the job's (R3 NO-GO #976). A part's pr is read the same way. github, when the project
+-- watches exactly one repo of that name, is that owner/name: a qualified link must be that repo, not another owner's
+-- repo of the same name (R3 NO-GO #978). With no owner, a qualified link matches nothing: the repo name alone would
+-- also note another owner's PR (R3 NO-GO #980). At most 9 digits, as the old predicate: a longer number is not a PR id, and
+-- casting it aborted every note of the train.
+create function cb._train_link(link text, part_repo text, job_repo text, train int[], github text) returns boolean language sql immutable as $$
+  select ref.n = any(train)
+     and (job_repo = 'main'
+          or (ref.ref ~ '/' and github is not null and split_part(ref.ref, '#', 1) = github)
+          or (ref.ref !~ '/' and part_repo = job_repo))
+    from (select cb._pr_ref(link) as ref, substring(cb._pr_ref(link) from '#([0-9]{1,9})$')::int as n) ref
+$$;
+
 create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text) returns boolean language plpgsql as $$
 #variable_conflict use_variable
-declare j cb.jobs; hit text;
+declare j cb.jobs; hit text; gh text;
 begin
   perform cb._runner_only();
   if state not in ('passed','failed','error') then raise exception 'state must be passed, failed or error'; end if;
@@ -8556,15 +8585,25 @@ begin
   where x.id = job_finish.id and x.state = 'running' and x.runner = job_finish.runner returning x.* into j;
   if not found then return false; end if;
   perform cb._job_tell(j, true);
-  -- #6647: one result for the whole train, linked from the card of every PR in it (a card of the job's project whose PR link is
-  -- #<n>, <n> or .../pull/<n>). The state and where to read it only: the summary is the job's output and stays off the cards.
+  -- #6647: one result for the whole train, linked from the card of every PR in it. #6683: the link's repo too, and a
+  -- part's pr, so the same number in another repo of the project is not this train. The state and where to read it only:
+  -- the summary is the job's output and stays off the cards.
   -- Best effort, like the message: a card that cannot take the note must not take the result back
   if j.train is not null then
     begin
+      gh := nullif(lower(trim(j.github)), '');
+      if gh is null and j.repo <> 'main' then
+        select case when count(*) = 1 then lower(min(substr(s.key, 8))) end into gh from cb.settings s
+         where s.key like 'github:%' and s.key not like 'github:outbox:%'
+           and (s.value ->> 'project' = j.project or coalesce(s.value -> 'card_projects', '[]') ? j.project)
+           and lower(split_part(substr(s.key, 8), '/', 2)) = j.repo;
+      end if;
       perform cb.log(j.project, format('train job #%s (train %s) %s: cb job show %s', j.id, array_to_string(j.train, ','), j.state, j.id),
                      t.id::text, jsonb_build_object('job', j.id), 'runner')
          from cb.tasks t
-        where t.project = j.project and substring(t.links ->> 'pr' from '(?:^#?|/pull/)([0-9]{1,9})/?$')::int = any(j.train);
+        where t.project = j.project
+          and (cb._train_link(t.links ->> 'pr', null, j.repo, j.train, gh)
+               or exists (select 1 from cb.task_parts p where p.task_id = t.id and cb._train_link(p.pr, p.repo, j.repo, j.train, gh)));
     exception when others then null;
     end;
   end if;
@@ -8819,7 +8858,7 @@ begin
   if not cb._live(j.project) then raise exception '%: no new job is queued until Ahmed enables it', cb._state_words(j.project); end if;  -- #4559, as job_add
   perform pg_advisory_xact_lock(hashtext('cb-job-queue'));
   select x.id into dup from cb.jobs x where x.state in ('queued', 'running') and x.project = j.project and x.repo = j.repo
-    and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params and x.pin is not distinct from j.pin and x.pr is not distinct from j.pr and x.train is not distinct from j.train order by x.id limit 1;
+    and x.recipe = j.recipe and x.sha = j.sha and x.params = j.params and x.pin is not distinct from j.pin and x.pr is not distinct from j.pr and x.train is not distinct from j.train and x.github is not distinct from j.github order by x.id limit 1;
   if found then raise exception 'the same check is already waiting or running as job #%', dup; end if;
   perform cb._job_check(j.project, j.repo, j.recipe, j.params);
   perform cb._review_check(j.project, j.recipe, j.pr, j.task_id);  -- #6654: a retried review counts against the daily cap
@@ -8830,8 +8869,8 @@ begin
     if j.pin is null then raise; end if;
     raise exception 'job #% was pinned to %, which cannot take it now (%): cb run it again without --runner, or on a live runner', j.id, j.pin, sqlerrm;
   end;
-  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr, fresh, train)
-  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr, j.fresh, j.train) returning * into n;
+  insert into cb.jobs (project, repo, recipe, params, sha, requester, task_id, retry_of, pin, pr, fresh, train, github)
+  values (j.project, j.repo, j.recipe, j.params, j.sha, j.requester, j.task_id, j.id, j.pin, j.pr, j.fresh, j.train, j.github) returning * into n;
   perform pg_notify('cb_jobs', n.id::text);
   return cb._job_reply(n);
 end $$;
