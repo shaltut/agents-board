@@ -564,6 +564,9 @@ const OUTPUT_KEPT = [/(?:^|[\s;&|(])[A-Za-z_]\w*=["']?$/, /(?:^|[\s;&|(])(?:echo
 const STATEMENT_PREFIX = /^(?:(?:[ \t]*[A-Za-z_]\w*=(?:[\w.\/:@+,%-]*|'[^']*'|"[^"$\x60\\]*"))*[ \t]*|[ \t]*node(?:[ \t]+--?[\w=.\/:-]+)*[ \t]+[\w.\/\\:-]*)$/;
 // the words that open a group or compound command, and so put the head inside one: a loop, a brace group, a coproc
 const COMPOUND_WORD = /(?:\{|\}|if|then|elif|else|fi|for|while|until|do|done|select|case|esac|function|coproc|time)(?![\w.\/-])/y;
+const COMPOUND_OPEN = new Set(['{', 'if', 'for', 'while', 'until', 'select']); // not case: its a) arm is a lone ), which the reader cannot follow
+const COMPOUND_CLOSE = new Set(['}', 'fi', 'done', 'esac']);
+const COMPOUND_MIDDLE = new Set(['then', 'elif', 'else', 'do']); // inside a group already open: they change nothing
 const BLANKS = /[ \t]*/y;
 // a function or alias that can stand in for an allowed stage, or any compound command
 const STAND_IN = /[\w.-][ \t]*\([ \t]*\)|\bfunction\b|\balias\b/;
@@ -636,7 +639,7 @@ function messageFed(text, docs) {
   // Linear time: a head in a segment an earlier head's scan already crossed, at the same depth, ends where that one ended, so it
   // is not scanned again (cb log 1 $(a) cb log 1 $(a) ... is one segment). A head inside a group is scanned for itself, and the
   // work over all scans is capped: past it the command is read as fed (fail closed), as no real command comes near it.
-  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0;
+  let doneTo = 0, doneDepth = -1, used = 0, seen = 0, lastStart = 0, open = 0; // open: compound words opened and not yet closed before the head (#7008)
   const cap = 8 * text.length + 4096;
   const sink = { list: [], cwdMoves: CWD_MOVES.test(text) };
   const pathAt = text.search(/(?:^|[\s;&|(])PATH=/); // F1
@@ -649,8 +652,19 @@ function messageFed(text, docs) {
       lastStart = i;
       BLANKS.lastIndex = i;
       BLANKS.test(text);
-      COMPOUND_WORD.lastIndex = BLANKS.lastIndex;
-      if (BLANKS.lastIndex < m.index && COMPOUND_WORD.test(text)) return true;
+      // #7008: a loop, if or brace group that closed before the head is behind it; only an open one (or a closer with no opener, a
+      // function, a coproc, time, a case: none balance) puts the head inside a group, which reads it as fed. Words in a row
+      // (do for, then if) all count
+      for (let p = BLANKS.lastIndex; p < m.index; p = BLANKS.lastIndex) {
+        COMPOUND_WORD.lastIndex = p;
+        if (!COMPOUND_WORD.test(text)) break;
+        const word = text.slice(p, COMPOUND_WORD.lastIndex);
+        if (COMPOUND_OPEN.has(word)) open++;
+        else if (COMPOUND_CLOSE.has(word)) { if (--open < 0) return true; }
+        else if (!COMPOUND_MIDDLE.has(word)) return true;
+        BLANKS.lastIndex = COMPOUND_WORD.lastIndex;
+        BLANKS.test(text);
+      }
       if (BLANKS.lastIndex < m.index) { // F1
         PRE_WORD.lastIndex = BLANKS.lastIndex;
         const w = PRE_WORD.exec(text)[1];
@@ -659,6 +673,7 @@ function messageFed(text, docs) {
       if (pathAt >= 0 && pathAt < m.index) return true; // F1
     }
     seen = m.index + 1;
+    if (open > 0) return true; // #7008: the head is inside a loop, if, case or group still open
     if (bash.at() !== m.index || inQuotes(bash.open.at(-1))) {
       // F5: a head in a quoted word (eval '..', bash -c '..', trap '..'): judged by the statement holding the word. Inside a group
       // (a subshell, { }, if/for, $( )) where that statement sends its output is not read here: fed (round 4: eleven shapes ran)
