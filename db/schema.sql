@@ -10454,15 +10454,35 @@ drop function if exists cb.project_close_on_merge cascade;
 
 -- The cards a PR is the work of: its head branch <prefix>/<card>, alone or then -word (one number: fix/4201-4205-x and
 -- dates name nothing), and each body line that is only "Fixes #<card>" or "Closes #<card>" (any case, a period allowed).
--- More than 3: none, as a PR naming many cards names none (#4334).
-create function cb._pr_own_cards(head text, body text) returns bigint[] language sql immutable as $$
-  select case when count(*) between 1 and 3 then array_agg(n order by n) else '{}'::bigint[] end
-    from (select distinct n::bigint as n from (
-      select (regexp_match(coalesce(head, ''), '^(?:fix|feat|chore|docs|test|refactor|perf|hotfix|ci|build|style|revert)/([0-9]{1,9})(?:-(?![0-9])|$)', 'i'))[1] as n
-      union all
-      select m[1] from regexp_matches(coalesce(body, ''), '^[ \t]*(?:fixes|closes)[ \t]+#([0-9]{1,9})[ \t]*\.?[ \t\r]*$', 'gin') m
-    ) x where n is not null) y
-$$;
+-- A line inside a fence is a pasted example, not a close (#6682). The fence opens on a run of 3 or more backticks or
+-- tildes (a language tag allowed) and closes only on a run of the same character at least that long, then whitespace or
+-- the end of the line: a shorter ``` inside ````, or ~~~ inside ```, stays inside (R4 NO-GO #967). The tail is the
+-- text after that same-character run, so ```~ does not close a backtick fence (R4 NO-GO #971). A backtick opener
+-- whose tail contains a backtick is an inline span, not a fence, and a delimiter allows at most three leading
+-- spaces: a tab is four columns (R4 NO-GO #977). A leading zero is
+-- not a card id: Fixes #06644 and fix/06644-x name nothing, so they cannot close 6644. More than 3: none, as a PR
+-- naming many cards names none (#4334).
+create function cb._pr_own_cards(head text, body text) returns bigint[] language plpgsql immutable as $$
+declare
+  line text; m text[]; ch text := ''; n int := 0; id text; ids bigint[] := '{}';
+begin
+  id := (regexp_match(coalesce(head, ''), '^(?:fix|feat|chore|docs|test|refactor|perf|hotfix|ci|build|style|revert)/([1-9][0-9]{0,8})(?:-(?![0-9])|$)', 'i'))[1];
+  if id is not null then ids := array[id::bigint]; end if;
+  -- CRLF and a lone CR are both line endings. Deleting the CR would join the next line on, so Fixes #1<CR>2 would close 12.
+  foreach line in array regexp_split_to_array(replace(coalesce(body, ''), E'\r', E'\n'), E'\n') loop
+    m := regexp_match(line, '^[ ]{0,3}(`{3,}|~{3,})(.*)$');
+    if n > 0 then
+      if m is not null and left(m[1], 1) = ch and length(m[1]) >= n and m[2] ~ '^[ \t]*$' then n := 0; end if;
+    elsif m is not null and not (left(m[1], 1) = '`' and strpos(m[2], '`') > 0) then
+      ch := left(m[1], 1); n := length(m[1]);
+    else
+      id := (regexp_match(line, '^[ \t]*(?:fixes|closes)[ \t]+#([1-9][0-9]{0,8})[ \t]*\.?[ \t]*$', 'i'))[1];
+      if id is not null then ids := ids || id::bigint; end if;
+    end if;
+  end loop;
+  return (select case when count(*) between 1 and 3 then array_agg(x order by x) else '{}'::bigint[] end
+            from (select distinct unnest(ids) as x) d);
+end $$;
 
 -- One merged PR: each card it owns that is open in the watch's project or card projects goes to done with the PR link
 -- and merge sha, as github. In this order: a merge before the project's merge_close_since, or more than 24 hours before
