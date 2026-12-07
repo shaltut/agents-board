@@ -55,7 +55,7 @@ export interface RepoSpec { home?: boolean; paths: Record<string, string> }
 export type Area = string | { name: string; repo: string }
 export interface Squad {
   machines: Record<string, MachineSpec>; roles: Partial<Record<Role, RoleSpec>>; areas?: Area[]; supervise?: boolean
-  repos?: Record<string, RepoSpec>; protected?: string[]
+  repos?: Record<string, RepoSpec>; protected?: string[]; workspace_prefix?: string
 }
 export interface Seat {
   actor: string; machine: string | null; role: string | null; area: string | null; repo: string | null; agent: string | null
@@ -529,6 +529,7 @@ export function summarizeSquad(sq: Squad | null): string[] {
     lines.push(`Repo ${k}${r.home ? ' (home)' : ''}: ${Object.entries(r.paths).map(([mk, p]) => `${machineLabel(sq.machines[mk], mk)} ${p}`).join(', ')}.`)
   }
   if (sq.protected?.length) lines.push(`Protected branches: ${sq.protected.join(', ')}.`)
+  if (sq.workspace_prefix) lines.push(`Workspace prefix: ${sq.workspace_prefix}.`)
   return lines
 }
 
@@ -575,6 +576,7 @@ export function diffSquads(a: Squad | null, b: Squad | null): string[] {
     else if (!same(x, y)) out.push(`Repo ${k}: folders or home changed.`)
   }
   if (!same(a.protected, b.protected)) out.push('Protected branches changed.')
+  if (a.workspace_prefix !== b.workspace_prefix) out.push('Workspace prefix changed.')
   return out.length ? out : ['No change anyone would see (the same squad saved again).']
 }
 

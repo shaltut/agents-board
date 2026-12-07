@@ -6984,8 +6984,12 @@ begin
      or jsonb_typeof(squad->'roles') is distinct from 'object' then
     raise exception 'squad needs machines and roles objects';
   end if;
-  if exists (select 1 from jsonb_object_keys(squad) k where k not in ('machines','roles','areas','supervise','repos','protected')) then
-    raise exception 'squad has an unknown key: only machines, roles, areas and supervise (and repos, for a project of several repos; protected, the branches no session may push to)';
+  if exists (select 1 from jsonb_object_keys(squad) k where k not in ('machines','roles','areas','supervise','repos','protected','workspace_prefix')) then
+    raise exception 'squad has an unknown key: only machines, roles, areas and supervise (and repos, for a project of several repos; protected, the branches no session may push to; workspace_prefix, for herdr workspace labels)';
+  end if;
+  if squad ? 'workspace_prefix' and (jsonb_typeof(squad->'workspace_prefix') is distinct from 'string'
+      or (squad->>'workspace_prefix') !~ '^[a-z][a-z0-9-]{0,31}$') then
+    raise exception 'workspace_prefix must be a slug: 1 to 32 lowercase letters, digits or dashes, starting with a letter';
   end if;
   -- protected (#3746): branch names or * globs the push hook fences (CB_PROTECTED_BRANCHES, comma-joined: no commas)
   if squad ? 'protected' then
@@ -7220,7 +7224,8 @@ begin
   ns :=jsonb_build_object('machines', squad->'machines', 'roles', roles, 'areas', areas)
         || case when rp is not null then jsonb_build_object('repos', rs) else '{}'::jsonb end
         || case when squad ? 'supervise' then jsonb_build_object('supervise', squad->'supervise') else '{}'::jsonb end
-        || case when squad ? 'protected' then jsonb_build_object('protected', squad->'protected') else '{}'::jsonb end;
+        || case when squad ? 'protected' then jsonb_build_object('protected', squad->'protected') else '{}'::jsonb end
+        || case when squad ? 'workspace_prefix' then jsonb_build_object('workspace_prefix', squad->'workspace_prefix') else '{}'::jsonb end;
   -- the row lock makes the version check and the save one step: two saves from the same version can't both pass
   select pr.squad, pr.squad_version into cur, ver from cb.projects pr where pr.slug = p for update;
   if base is not null and base <> ver then
