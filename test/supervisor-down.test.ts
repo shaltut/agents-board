@@ -13,8 +13,11 @@ async function setup() {
   const sql = await freshDb(); clients.push(sql);
   const sup = postgres(TEST_URL, { max: 1, onnotice: () => {}, connection: { application_name: 'cb-supervisor/test' } }); clients.push(sup);
   for (const p of ['sv', 'plain']) { await sql`select cb.ensure_project(${p})`; await sql`select cb.project_pipeline(${p}, true, 'ahmed')`; }
+  await booted(sql, '1 day');
   return { sql, sup };
 }
+// when the board last started (the schema is applied on every start): a test board starts long ago unless it says otherwise
+const booted = (sql: any, ago: string) => sql`update cb.settings set value = to_jsonb(now() - ${ago}::interval) where key = 'board_started_at'`;
 const withSquad = (sql: any, p = 'sv') => sql`select cb.squad_set(${p}, ${sql.json(SQUAD)}, 'ahmed')`;
 const down = async (sql: any, project: string | null = null, actor: string | null = null) =>
   (await sql`select cb.supervisor_down(${project}, ${actor}) as d`)[0].d;
@@ -53,6 +56,29 @@ test('#6704: a project with a squad and no supervisor: never run (no since), sto
   await sql`update cb.leases set expires_at = now() - interval '2 hours'`;
   d = await down(sql);
   assert.ok(near(d.since, Date.now() - 7_200_000), d.since);
+});
+
+test('#6704 review: a board that has just started gives the supervisor time: 90 s to renew its lease, 10 minutes to run the first time', async () => {
+  const { sql, sup } = await setup();
+  await withSquad(sql);
+  // a fresh deploy: no lease row yet, and no supervisor has had time to take one
+  await booted(sql, '1 minute');
+  assert.equal(await down(sql), null, 'never ran, board started a minute ago');
+  await booted(sql, '9 minutes');
+  assert.equal(await down(sql), null, 'never ran, board started 9 minutes ago');
+  await booted(sql, '11 minutes');
+  assert.deepEqual(await down(sql), { since: null, holder: null, projects: ['sv'] }, 'never ran, and the board has been up 11 minutes');
+  // a board that was down past the lease: the supervisor renews within 90 s of its start
+  await take(sup);
+  await sql`update cb.leases set expires_at = now() - interval '5 minutes'`;
+  await booted(sql, '30 seconds');
+  assert.equal(await down(sql), null, 'the lease ran out while the board was down, 30 s after its start');
+  await booted(sql, '2 minutes');
+  assert.ok(near((await down(sql)).since, Date.now() - 300_000), 'two minutes after the start, and still no supervisor: down since the lease ran out');
+  // a lease that runs out on a board that has been up a long time is said at once
+  await booted(sql, '1 day');
+  await sql`update cb.leases set expires_at = now() - interval '1 second'`;
+  assert.ok(await down(sql), 'a long-up board: said at once');
 });
 
 test('#6704: only enabled projects with a squad count; a project named counts only itself', async () => {
