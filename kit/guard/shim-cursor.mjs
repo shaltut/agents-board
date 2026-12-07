@@ -52,10 +52,13 @@ const AGENT_REFUSAL = (name) => `Blocked: ${name} starts or steers another Grok 
 /** Every tool name this shim judges; in a board seat any other tool is denied (the installer's matcher is a catch-all). */
 export const HANDLED_TOOLS = [...SHELL_TOOLS, ...EDIT_TOOLS, ...READ_TOOLS, ...SEARCH_TOOLS, ...LIST_TOOLS, ...ASK_TOOLS, ...PLAN_TOOLS];
 // #6639 review B1: where a shell call runs, as its own input says (Shell's working_directory, run_terminal_command's cwd): a cd the
-// hook's top-level cwd does not show. Judged as a cd to it first (as OpenCode's workdir, #4817). Any other key that names a
-// location or an environment is not read, so a seat's call with one is refused
+// hook's top-level cwd does not show. Judged as a cd to it first (as OpenCode's workdir, #4817).
+// #6908: the rest of a shell input is an allowlist: the command, its description and the keys that only say how long or in
+// which mode it runs (seen in Grok's own tool inputs: description; the guide and the Cursor preset: the others). Any other key
+// is one this guard has not read, and a key that changes how or where a command runs would reach the shell unjudged: a seat's
+// call with one is refused, naming it. Add a key here only after seeing what it does in a live capture
 const DIR_KEYS = ['cwd', 'working_directory', 'workdir', 'workingDirectory'];
-const LOCATION_KEY = /dir|cwd|path|env|shell|root/i;
+const SHELL_KEYS = new Set(['command', ...DIR_KEYS, 'description', 'explanation', 'timeout', 'timeout_ms', 'is_background', 'run_in_background', 'block_until_ms']);
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const detail = (e) => String(e?.message ?? e).replace(/\s+/g, ' ').slice(0, 200);
 const unreadable = (why) => ({ ok: false, reason: `guard could not read hook input (${why})` });
@@ -94,7 +97,7 @@ export function parseCursorInput(raw) {
   if (SHELL_TOOLS.has(name)) {
     if (typeof input.command !== 'string') return unreadable(`tool_input.command is ${input.command === undefined ? 'missing' : 'not a string'}`);
     const dirs = DIR_KEYS.filter((k) => input[k] !== undefined && input[k] !== null && input[k] !== '').map((k) => [k, input[k]]);
-    const unread = Object.keys(input).filter((k) => k !== 'command' && !DIR_KEYS.includes(k) && LOCATION_KEY.test(k));
+    const unread = Object.keys(input).filter((k) => !SHELL_KEYS.has(k));
     return { ok: true, tool: 'shell', command: input.command, cwd, whole, dirs, unread };
   }
   if (EDIT_TOOLS.has(name)) return { ok: true, tool: 'edit', name, input, cwd, whole };
@@ -142,7 +145,7 @@ export function runCursorShim(raw, env = process.env, platform = process.platfor
     if (p.tool === 'agent') return !seat ? {} : deny(AGENT_REFUSAL(p.name));
     const protectedBranches = String(env.CB_PROTECTED_BRANCHES ?? '').split(',').map((s) => s.trim()).filter(Boolean);
     let cwd = p.cwd ?? process.cwd(), command = p.command;
-    if (p.tool === 'shell' && seat && p.unread.length) return deny(`Blocked: the shell input has a key this guard does not read (${p.unread.slice(0, 3).join(', ')}): a key that names a folder or an environment changes where or how the command runs. Leave it out and cd in the command`);
+    if (p.tool === 'shell' && seat && p.unread.length) return deny(`Blocked: the shell input has a key this guard does not know (${p.unread.slice(0, 3).map((k) => JSON.stringify(k.slice(0, 40))).join(', ')}): a key the guard has not read could change where or how the command runs. Leave it out (cd in the command), or ask the lead if Grok sends it on its own (#6908)`);
     if (p.tool === 'shell' && p.dirs.length) {
       const named = [...new Set(p.dirs.map(([, v]) => v))];
       const d = named.length === 1 ? named[0] : null;
