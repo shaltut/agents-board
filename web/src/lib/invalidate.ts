@@ -29,6 +29,8 @@ export const TABLE_KEYS: Record<string, string[]> = {
   jobs: ['runners'],
   // #6903: the Supervisor section (its own stream event, view, sent only when what it shows changes)
   supervisor_view: ['supervisor-view'],
+  // the server's Telegram outbox (host alerts, #6966): its notify wakes the poller (server/main.ts); no page shows it
+  telegram_notes: [],
 }
 
 /** The query keys to re-fetch for a batch of changed tables, or 'all' ('listen' = the stream reconnected). */
