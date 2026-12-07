@@ -3853,9 +3853,24 @@ const SEAT_VAR = /^CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)$/i;
 const SEAT_VAR_NAMED = /(?<![\w$]|\$\{|\$env:|\$\{env:)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)/i;
 // an assignment: CB_ROLE=, CB_ROLE+=, export/set CB_ROLE=, $env:CB_ROLE =, process.env.CB_ROLE=, os.environ['CB_ROLE'] =
 // #4669 [6]: PowerShell's braced ${env:CB_ROLE} = ... too (a closing brace before the =)
-const SEAT_VAR_SET = /(?<![\w$]|\$\{)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)["'`]?[\]}]?(?:\[[^\n]{0,400}?\])?[ \t]*\+?\\?=(?!=)/i;
-// #6962: the (?:\[...\])? above is an array subscript, CB_ROLE[0]=lead: an assignment of an element, and bash exports no arrays, so a child of that
-// shell has no CB_ROLE at all. It is read to 400 characters, so a long run of CB_ROLE[ costs a bounded look each.
+const SEAT_VAR_SET = /(?<![\w$]|\$\{)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)["'`]?[\]}]?[ \t]*\+?\\?=(?!=)/i;
+// #6962: a seat variable that becomes an array (CB_ROLE[0]=lead, : ${CB_ROLE[1]:=b}, ((CB_ROLE[1]++)), declare -a CB_ROLE) is no longer exported:
+// bash exports no arrays, so a child of that shell has no CB_ROLE at all, as after the refused export -n. The first seat name with a [ is found
+// once (a $ before it is a read, except ${), and the text from there on is searched once for a ] that an assignment or an increment follows,
+// newlines in the subscript and any length of it included (R2, PR 566): linear, and what it cannot tell apart (an array's ]= later on the line) is refused
+const SEAT_SUBSCRIPT = /(?:(?<![\w$])|\$\{)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)\[/i;
+const SEAT_SUBSCRIPT_SET = /\][ \t]*(?:[+:]?=(?!=)|\+\+|--)/;
+// ((CB_ROLE++)), ((++CB_ROLE)), (( CB_ROLE-- )): a number added to or taken from it makes it a number, not the text the guard reads
+const SEAT_VAR_STEP = /(?:(?<![\w$])CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)[ \t]*(?:\+\+|--)|(?:\+\+|--)[ \t]*CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w))/i;
+// declare, typeset or local with an array flag (-a, -A, also in a bundle such as -ga) before a seat name, or one with a subscript: the statement is read to its end once
+const SEAT_ARRAY_DECL = /(?<![\w.$:\\/-])(?:declare|typeset|local)(?![\w-])[^;&|\n]*/gi;
+function seatVarArray(t) {
+  const m = SEAT_SUBSCRIPT.exec(t);
+  if (m !== null && SEAT_SUBSCRIPT_SET.test(t.slice(m.index))) return true;
+  if (SEAT_VAR_STEP.test(t)) return true;
+  for (const d of t.matchAll(SEAT_ARRAY_DECL)) if (SEAT_VAR_NAMED.test(d[0]) && (/[ \t]-\w*[aA]/.test(d[0]) || SEAT_SUBSCRIPT.test(d[0]))) return true;
+  return false;
+}
 // #4669: for CB_ROLE in ... (or select) assigns it on each pass
 const SEAT_VAR_FOR = /(?<![\w.$:\\/-])(?:for|select)[ \t]+CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)/i;
 // #4669 [5]: eval, declare and the like assigning through a name they are given ($x=, ${x}=): a name the guard cannot read
@@ -4303,7 +4318,7 @@ function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   const raw = (typed ? seatText : (text) => stripMessages(text))(String(command ?? ''));
   const t = SEAT_RUNS_CODE.test(raw) ? raw : blankQuoted(raw);
   if (quotedSeatSet(raw, ps)) return SEAT_VARS_CHANGE;
-  if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t)) return SEAT_VARS_CHANGE;
+  if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t) || seatVarArray(t)) return SEAT_VARS_CHANGE;
   if (NAME_ASSIGNER.test(raw) && (hiddenNameref(raw) || assignsThrough(raw))) return SEAT_VARS_CHANGE;
   for (const seg of t.match(SEGMENTS) ?? []) {
     const r = SEAT_VAR_REMOVER.exec(seg);

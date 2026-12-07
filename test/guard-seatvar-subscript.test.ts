@@ -21,8 +21,23 @@ test('#6962: a seat variable with a subscript before = or += is refused in every
   assert.deepEqual(open, [], 'these are allowed');
 });
 
+// R2, PR 566: a subscript of any length, one with a newline in it, a default assignment of an element, an increment, an array declaration
+test('#6962 (PR 566 review): long and multi-line subscripts, ${x[1]:=b}, increments and array declarations are refused too', () => {
+  const open: string[] = [];
+  const names = ['CB_ROLE', 'CB_AGENT', 'CB_CAPS', 'CB_OPENCODE2_ACTIVE', 'cb_role'];
+  for (const role of ROLES) for (const shell of SHELLS) for (const n of names) {
+    for (const c of [`${n}[$((0))${' '.repeat(450)}]=b`, `${n}[\n0]=b`, `${n}[\n${' '.repeat(600)}0\n]+=b`, ': ${' + n + '[1]:=b}', ': ${' + n + '[1]=b}',
+      `((${n}[1]++))`, `((${n}++))`, `(( ++${n} ))`, `((${n}--))`, `((${n}[1]--))`, `declare -a ${n}`, `typeset -a ${n}`, `local -a ${n}`, `declare -A ${n}`, `declare -ga ${n}`,
+      `declare ${n}[1]`, `declare -x -a ${n}`]) {
+      if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 80)}`);
+    }
+  }
+  assert.deepEqual(open, [], 'these are allowed');
+});
+
 test('#6962: reads and plain words with a subscript that assign nothing stay allowed', () => {
-  const ok = ['echo ${CB_ROLE[0]}', 'echo $CB_ROLE', 'echo "${CB_ROLE[@]}"', 'grep "CB_ROLE[0]=" notes.txt', 'echo CB_ROLE[0]', 'ls CB_ROLE[0]', '[[ CB_ROLE[0] == x ]]', 'echo x[0]=1',
+  const ok = ['echo "${CB_ROLE:-x}"', 'declare -x FOO', 'declare -a arr; echo $CB_ROLE', 'i=0; ((i++))', 'echo $((i++)) CB_ROLE', 'local -a items', 'echo ${#CB_ROLE[@]}',
+'echo ${CB_ROLE[0]}', 'echo $CB_ROLE', 'echo "${CB_ROLE[@]}"', 'grep "CB_ROLE[0]=" notes.txt', 'echo CB_ROLE[0]', 'ls CB_ROLE[0]', '[[ CB_ROLE[0] == x ]]', 'echo x[0]=1',
     'MYVAR[0]=x', 'echo $CB_ROLE[0]'];
   const shut: string[] = [];
   for (const role of ROLES) for (const shell of SHELLS) for (const c of ok) if (!ask(c, role, shell).allow) shut.push(`${role}/${shell}: ${JSON.stringify(c)}: ${ask(c, role, shell).reason?.slice(0, 60)}`);
@@ -31,6 +46,6 @@ test('#6962: reads and plain words with a subscript that assign nothing stay all
 
 test('#6962: a long run of subscripts is judged in time', () => {
   const t = Date.now();
-  for (const c of ['echo ' + 'CB_ROLE['.repeat(30000), 'echo ' + 'CB_ROLE[0] '.repeat(20000), 'CB_ROLE' + '['.repeat(100000), 'echo ' + 'CB_ROLE[ '.repeat(20000) + '=']) ask(c, 'builder', 'bash');
+  for (const c of ['echo ' + 'CB_ROLE['.repeat(30000), 'echo ' + 'CB_ROLE[0] '.repeat(20000), 'CB_ROLE' + '['.repeat(100000), 'echo ' + 'CB_ROLE[ '.repeat(20000) + '=', 'declare ' + '-a '.repeat(60000), 'declare -a ' + 'CB_ROLE '.repeat(30000), '((' + 'CB_ROLE++ '.repeat(30000), 'echo ' + 'CB_ROLE[x] '.repeat(20000)]) ask(c, 'builder', 'bash');
   assert.ok(Date.now() - t < 12000, `took ${Date.now() - t} ms`);
 });
