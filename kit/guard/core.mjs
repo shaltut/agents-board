@@ -6900,7 +6900,31 @@ function seatVarChange(command, shell) {
   return why && onlyFromScript(command) ? SEAT_VARS_IN_SCRIPT : why;
 }
 // statements: the further reading of #5086, where a line may be one statement of an inline script
+// #7010: a variable the same command sets to a literal (f=.claude/settings.json; echo x >> $f) is its value where it is used,
+// a few passes deep (d=.claude; f=$d/settings.json). A write target filled from a variable the command does not set cannot be
+// resolved: where the command names a fenced path anywhere, it is refused (fail closed)
+const VAR_NAMED = (name) => new RegExp(String.raw`\$(?:\{${name}\}|${name}(?!\w))`, 'g');
+const FILLED_TARGET = /(?:>>?|\btee(?:[ \t]+-\w+)*)[ \t]*["']?\$[\w{]/;
+function fillVars(text) {
+  let out = text;
+  for (let pass = 0; pass < 3 && out.includes('$'); pass++) {
+    let next = out;
+    for (const m of out.matchAll(VAR_SET)) {
+      // a value cut short by a $ or a quote (f=$d/x) is not a literal: it is read once $d is filled in, on the next pass
+      if (!/^(?:[\s;&|)]|$)/.test(out.slice(m.index + m[0].length, m.index + m[0].length + 1))) continue;
+      next = next.replace(VAR_NAMED(m[1]), () => m[2].replace(/^(['"])([^]*)\1$/, '$2'));
+    }
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
 function fenceWriteOne(command, statements = false, cwd = null) {
+  if (!statements && command.includes('$')) {
+    const filled = fillVars(command);
+    if (filled !== command && fenceWriteOne(filled, false, cwd)) return FENCE;
+    if (FILLED_TARGET.test(filled) && fencePath(filled)) return FENCE;
+  }
   const stands = standing(cwd);
   if (!stands && !RAW_HINT.test(command) && !GUARD_INSTALL.test(command)) return null;
   const text = stripMessages(command).replace(URL_WORD, ' ').replace(NOCLOBBER, '$1 ').replace(BOTH_TO, '> ');
