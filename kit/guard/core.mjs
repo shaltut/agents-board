@@ -8746,11 +8746,31 @@ function judge(name, args, fed, depth, vars = new Map()) {
 // #6911: bash drops a backslash-newline (one not itself escaped) before it splits words, so gi<backslash-newline>t is git: under bash
 // and with no shell named, the text is judged joined too, never instead. PowerShell keeps a backslash as a plain character
 const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
+// #6947: PowerShell passes an expression's value as the argument: Get-Content ('.e'+'nv') reads .env. Its literal expressions are folded:
+// quoted pieces joined by +, a quoted literal in ( ) or $( ) unwrapped, a $('x') in a double-quoted string put in its place. A double-quoted
+// piece with a $ or backtick is no literal. Each pass is linear (every pattern steps over a quoted run once); three passes fold a nesting
+const PS_LITERAL = String.raw`'[^'\n]*'|"[^"$\x60\n]*"`;
+const PS_CONCAT = new RegExp(String.raw`(?:${PS_LITERAL})(?:[ \t]*\+[ \t]*(?:${PS_LITERAL}))+`, 'g');
+const PS_LITERAL_PIECE = new RegExp(PS_LITERAL, 'g');
+const PS_GROUP = new RegExp(String.raw`\$?\([ \t]*(${PS_LITERAL})[ \t]*\)`, 'g');
+const PS_SUB_IN_STRING = /"((?:[^"$\x60\n]|\$\([ \t]*'[^'\n]*'[ \t]*\))*)"/g;
+const PS_SUB = /\$\([ \t]*'([^'\n]*)'[ \t]*\)/g;
+function joinedLiteral(all) {
+  const value = all.match(PS_LITERAL_PIECE).map((p) => p.slice(1, -1)).join('');
+  return !value.includes("'") ? `'${value}'` : !value.includes('"') ? `"${value}"` : all;
+}
+function psFolded(text) {
+  let t = text;
+  for (let k = 0; k < 3; k++) t = t.replace(PS_SUB_IN_STRING, (_all, body) => `"${body.replace(PS_SUB, '$1')}"`).replace(PS_CONCAT, joinedLiteral).replace(PS_GROUP, '$1');
+  return t;
+}
 function readings(text, shell) {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
   // #6919: PowerShell takes a smart quote for a plain one of its kind, to open and to close, so its line is also judged with
   // them spelled plain: every rule (the lead-only ones, the seat variables) then sees where its quotes really end
   if (shell === 'powershell' && PS_QUOTE.test(text)) read.push(...read.map((r) => r.replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"')));
+  // #6947: where the line is not bash, also with PowerShell's literal expressions folded to their values (psFolded)
+  if (shell !== 'bash' && /[+(]/.test(text)) read.push(...read.map(psFolded).filter((r, i) => r !== read[i]));
   if (shell === 'powershell' || !/\\\r?\n/.test(text)) return read;
   return [...new Set([...read, ...read.map((r) => r.replace(LINE_JOIN, '$1'))])];
 }
