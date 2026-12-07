@@ -42,7 +42,7 @@ for (const [what, kept, expected] of CASES) test(`#6177: a relay started by hand
   await sql`select cb.ensure_project('demo')`;
   await sql`select cb.iam('testbox', ${pane}, 'W3@testbox', 'demo', 'builder', null, null, null, 'codex')`;
   const relay = spawn(process.execPath, ['cli/relay.ts', '--child', '--pane', pane, '--agent', 'codex'], { stdio: 'ignore',
-    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'testbox', CB_AGENT: 'codex', CB_ACTOR: '',
+    env: { ...process.env, CB_DATABASE_URL: TEST_URL, CB_BOARD_URL: '', CB_MACHINE: 'testbox', CB_AGENT: 'codex', CB_MCP_GATE_OK: 'codex', CB_ACTOR: '',
       CLAUDE_CODE_MESSAGING_SOCKET: '', CLAUDE_CODE_MESSAGING_TOKEN: '', CB_FAULTS_HOME: join(dir, 'faults'),
       CB_RELAY_START_GRACE_MS: '3000', CB_RELAY_SETTLE_MS: '0', CB_TEST_PANE_FILE: paneFile, CB_TEST_NAME_FILE: nameFile, CB_TEST_CALLS: calls,
       NODE_OPTIONS: `--import ${pathToFileURL(resolve('test/fixtures/unnamed-herdr.mjs')).href}` } });
