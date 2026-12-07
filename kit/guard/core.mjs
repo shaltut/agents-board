@@ -7928,7 +7928,7 @@ const aliasMerge = (text) => {
 function mergeGreenRun(command) {
   const text = String(command ?? '');
   if (aliasMerge(text)) return MERGE_GREEN;
-  return mergeGreenWords(text, CB_NAMES);
+  return mergeGreenWords(spacedStaticAssign(text), CB_NAMES);
 }
 function mergeGreenWords(command, names) {
   // (a PowerShell escape inside a word is the word without it; R2: a ( that starts a word is a PowerShell grouping
