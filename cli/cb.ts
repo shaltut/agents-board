@@ -788,6 +788,8 @@ async function run(): Promise<unknown> {
       const outside = `node "${relayFile}" --pane "${here.pane}" --agent ${agent}`;
       if (r.status === 3) throw new Error(`the relay was not started: ${String(r.stderr).trim()}. Start it from a shell outside this agent (another herdr pane on this machine): ${outside}`);
       if (r.status === 4) throw new Error(`the relay started, but cb could not check whether this command's job will end it with the command (${String(r.stderr).trim()}). If this runs from an agent tool (the run_command of agy), start it from a shell outside this agent (another herdr pane on this machine): ${outside}`);
+      // #5266: the running relay kept its own code: the changed relay code on disk failed its load check
+      if (r.status === 6) throw new Error(`the relay was not restarted: ${String(r.stderr).trim()}. It keeps delivering with the code it runs. Fix or restore the change to the relay's files (the relay log, cb-relay-*.log in this machine's temp folder, says the check failed); the next change is checked again`);
       // #4429: a relay that refused this seat exits 1 (and told the project on the board when it could); never "relay on"
       if (r.status !== 0) throw new Error(`the relay did not start (exit ${r.status ?? r.signal}); its reason is in the relay log, cb-relay-*.log in this machine's temp folder. Without a relay, run cb mine and cb pending between steps`);
       const already = /^relay already running \(pid \d+, live\)/.test(String(r.stderr)) ? ` (${String(r.stderr).trim()})` : '';
