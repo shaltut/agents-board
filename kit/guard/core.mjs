@@ -8494,7 +8494,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   // #6972: a copy or link of git, gh or az under another name runs them past every rule above and below, which name the program
   // (read on the text with its brace groups too: unbrace drops {,2} and the name it makes)
   const programVars = programVariables(command);
-  const movesDir = /(?:^|[\s;&|(){}])(?:cd|pushd|chdir|sl|Set-Location)(?=[\s;&|)}]|$)/i.test(command); // a relative path then points elsewhere
+  const movesDir = /(?:^|[\s;&|(){}])(?:cd|pushd|chdir|sl|Set-Location|ln|mklink|New-Item|ni)(?=[\s;&|)}]|$)/i.test(command); // a relative path then points elsewhere (a cwd change, or a link made in the line)
   const rename = (w, i) => renamedProgram(w, i, programVars, movesDir);
   let renamed = scanCommands(unbrace(command), RENAMERS, rename, runnerArg);
   // brace groups are written out only for a copy, link or move; any other command skips the pass

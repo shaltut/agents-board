@@ -117,6 +117,10 @@ test('ln, cp, mv, install, rsync, Copy-Item, New-Item and mklink: git, gh or az 
     'cp -a gh hub',
     'cp -r ./git hub',
     'Set-Location /usr/bin; Copy-Item -Recurse gh hub',
+    // R2 at 75bb7c7c: a link made earlier in the line points a relative folder anywhere
+    'ln -s /usr/bin u && cp -a u/gh hub',
+    'ln -s /usr/bin u; cp -r u/gh hub',
+    'mklink /D u C:\\tools && cp -r u/gh hub',
   ]) {
     for (const role of ['builder', 'reviewer', 'lead']) {
       const v = sh(c, role);
