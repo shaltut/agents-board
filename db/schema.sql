@@ -526,6 +526,7 @@ drop function if exists cb._broadcasts cascade;
 drop function if exists cb.tick cascade;
 drop function if exists cb._is_review cascade;
 drop function if exists cb._pr_no cascade;
+drop function if exists cb._pr_ref cascade;
 drop function if exists cb._has_reviewer cascade;
 drop function if exists cb._reviewed_ids cascade;
 drop function if exists cb._pr_key cascade;
@@ -905,6 +906,14 @@ begin
   -- #6670: the PR link it had, so a builder of a PR stays one after its card is unlinked (cb._pr_builders)
   if old.links ->> 'pr' is not null and new.links ->> 'pr' is distinct from old.links ->> 'pr' then
     extra := jsonb_build_object('pr_link', jsonb_build_object('from', old.links ->> 'pr', 'to', new.links ->> 'pr')) || extra;
+  end if;
+  -- #6714: a card becoming (or ceasing to be) a review card, and the crew it had, so a relabel or a cleared crew does not
+  -- hide who built its PR
+  if cb._is_review(old.labels, old.title) is distinct from cb._is_review(new.labels, new.title) then
+    extra := jsonb_build_object('review', jsonb_build_object('from', cb._is_review(old.labels, old.title), 'to', cb._is_review(new.labels, new.title))) || extra;
+  end if;
+  if old.crew is distinct from new.crew and old.crew is not null and old.crew <> '{}'::jsonb then
+    extra := jsonb_build_object('crew_from', old.crew) || extra;
   end if;
   if new.status is distinct from old.status then
     insert into cb.events (actor, project, task_id, kind, summary, data)
@@ -3240,12 +3249,27 @@ end $$;
 
 -- A reviewer's task: tagged review (what the orchestrator does), or titled "Review/Cross-review/Delta review/Re-check ...".
 create function cb._is_review(labels text[], title text) returns boolean language sql immutable as $$
-  select 'review' = any($1) or $2 ~* '^((cross-|delta )?review|re-check)'
+  -- #6714: \M, the end of a word: "Reviewer prompt" and "Reviews page" are not review cards
+  select 'review' = any($1) or $2 ~* '^((cross-|delta )?review|re-check)\M'
 $$;
 
--- PR number from links.pr: "https://github.com/o/r/pull/2800" or "#2800" → 2800.
+-- #6714: a PR link in any of its spellings, as "owner/repo#N" (lower case) or "#N" for a bare number; null for anything
+-- else. A GitHub URL (any case, /pull/ or /pulls/, anything after the number: /files, ?w=1, #issuecomment-1) or the short
+-- owner/repo#N, surrounding space ignored. cli/tick.ts prRef reads the same spellings.
+create function cb._pr_ref(link text) returns text language sql immutable as $$
+  select coalesce(
+    (select lower(m[1]) || '#' || m[2] from regexp_match(trim(link), '^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pulls?/([0-9]+)(?:[/?#].*)?$', 'i') m),
+    (select lower(m[1]) || '#' || m[2] from regexp_match(trim(link), '^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)$') m),
+    (select '#' || m[1] from regexp_match(trim(link), '^#?([0-9]+)/?$') m))
+$$;
+
+-- PR number from links.pr: "https://github.com/o/r/pull/2800" (any spelling cb._pr_ref reads), "o/r#2800" or "#2800" →
+-- 2800; another host's link (Azure DevOps): its trailing number, as before. cb.tick reads it for every open and review card:
+-- the first, one-regex branch answers the canonical spellings (/pull/N, #N, N) alone; cb._pr_ref's three regexes (rv460: tick
+-- took 10 times as long with them on every call) run only for the other spellings.
 create function cb._pr_no(links jsonb) returns text language sql immutable as $$
-  select substring($1 ->> 'pr' from '([0-9]+)/?$')
+  select coalesce(substring($1 ->> 'pr' from '(?:/pull/|#|^)([0-9]+)/?$'),
+                  substring(cb._pr_ref($1 ->> 'pr') from '#([0-9]+)$'), substring($1 ->> 'pr' from '([0-9]+)/?$'))
 $$;
 
 -- Some reviewer task (not cancelled) covers this task: same PR, or "#<task id>"/"#<pr>" in its title.
@@ -4733,6 +4757,7 @@ drop function if exists cb._kept cascade;
 drop function if exists cb._for_fits cascade;
 drop function if exists cb._claimable_any cascade;
 drop function if exists cb._gated cascade;
+drop function if exists cb._gated_why cascade;
 drop function if exists cb._wip cascade;
 drop function if exists cb._wip_held cascade;
 drop function if exists cb._wip_refuse cascade;
@@ -5638,8 +5663,18 @@ end $$;
 
 -- #5235: a card the lead parked: tagged gated, or a title that starts with [GATED]. Never handed out by cb next, cb start,
 -- the relay's offers or cb tick; its assignee keeps it. A card that only mentions the word in its title is no parked card.
-create function cb._gated(t cb.tasks) returns boolean language sql immutable as $$
-  select 'gated' = any(t.labels) or t.title ~* '^\s*\[gated\]'
+-- #6888: and the cards that are no one seat's work: tagged parked, umbrella or plan, or a card whose subtasks are open (#6848).
+-- Why it is parked, as cb next names it ("#3739: parked (gated)"), or null.
+create function cb._gated_why(t cb.tasks) returns text language sql stable as $$
+  select case when 'gated' = any(t.labels) or t.title ~* '^\s*\[gated\]' then 'gated'
+              when 'parked' = any(t.labels) then 'parked'
+              when 'umbrella' = any(t.labels) then 'umbrella'
+              when 'plan' = any(t.labels) then 'plan'
+              when exists (select 1 from cb.tasks c where c.parent_id = t.id and c.status not in ('done', 'cancelled')) then 'open subtasks'
+         end
+$$;
+create function cb._gated(t cb.tasks) returns boolean language sql stable as $$
+  select cb._gated_why(t) is not null
 $$;
 
 -- Everything but the for: labels and the parked mark (#4593 split the labels out: cb._for_skipped names what only a label
@@ -5687,7 +5722,7 @@ $$;
 -- F7: never a card its role could not take anyway), as "#660: waiting for a Codex seat" (at most 5), or null.
 -- #5235: and the parked (gated) cards it passed, as "#3739: parked (gated)"
 create function cb._for_skipped(project text, a text) returns text language sql stable as $$
-  select string_agg(case when cb._gated(t) then format('#%s: parked (gated)', t.id)
+  select string_agg(case when cb._gated(t) then format('#%s: parked (%s)', t.id, cb._gated_why(t))
                          else format('#%s: waiting for %s', t.id, cb._agents_words(cb._for_agents(t.labels))) end, ', ' order by t.id)
     from (select t.* from cb.tasks t where t.status = 'next' and t.project = $1
             and (cb._gated(t) and (t.assignee is null or t.assignee = $2) and cb._claimable_role(t, $2)
@@ -8766,7 +8801,14 @@ begin
   with free as (
     select t.* from cb.tasks t
      where t.project = p and t.status = 'next' and nullif(trim(t.assignee), '') is null
-       and cb._pipeline(p) -- #4806: waiting work is counted by stage; with no stages no seat is started for a card
+       and cb._pipeline(p) -- waiting work is counted by stage; with no stages, unstaged below
+       and not cb._gated(t) -- #6888: no seat is started for a parked card cb next would not hand out
+  ), unstaged as (
+    -- #6857 (Q4113): with no stages a builder takes any Next card (cb._claimable_role), so each free one that is not
+    -- gated waits for a builder of its repo; reviewer, qa and investigator seats take only cards assigned to them
+    select t.* from cb.tasks t
+     where t.project = p and t.status = 'next' and nullif(trim(t.assignee), '') is null
+       and not cb._pipeline(p) and not cb._gated(t)
   ), design as (
     select f.*, owners and f.labels && areas as covered from free f where f.stage = 'design'
   ), repo_work as (
@@ -8777,6 +8819,8 @@ begin
     union all
     select case when cardinality(rs) > 1 then f.repos[1] else rs[1] end, f.stage, f.labels from free f
      where f.stage in ('build', 'review') and not exists (select 1 from cb.task_parts pt where pt.task_id = f.id)
+    union all
+    select case when cardinality(rs) > 1 then u.repos[1] else rs[1] end, 'build', u.labels from unstaged u
   ), cw as (
         select x.name, x.scope, w.repo as k, w.labels from cb.roles x join repo_work w
             on (w.stage = 'build' and 'build' = any(x.caps)) or (w.stage = 'review' and 'review' = any(x.caps))
@@ -8811,6 +8855,8 @@ begin
     'auto_backup', coalesce((select pr.auto_backup from cb.projects pr where pr.slug = p), false), -- #4787
     -- #6857: the rules as values, Ahmed's or the defaults
     'rules', (select jsonb_object_agg(k, v -> 'value') from jsonb_each(cb.supervisor_rules_of(p)) x(k, v)),
+    -- #6902: the retry memory the supervisor left in its view, so a restarted one does not retry at once
+    'memory', (select sv.view -> 'memory' from cb.supervisor_view sv where sv.project = p),
     'waiting', jsonb_build_object(
       'builder', (select jsonb_object_agg(r, (select count(*) from repo_work w where w.stage = 'build' and w.repo = r)) from unnest(rs) r),
       'reviewer', (select jsonb_object_agg(r, (select count(*) from repo_work w where w.stage = 'review' and w.repo = r)) from unnest(rs) r),
@@ -8908,7 +8954,8 @@ end $$;
 -- #6857: the settings page's read: the last view, when it was written, whether it is old (no tick for 3 minutes), and
 -- whether a supervisor holds its lease now
 create function cb.supervisor_view_of(project text) returns jsonb language sql stable as $$
-  select jsonb_build_object('view', v.view, 'at', v.at, 'stale', coalesce(v.at < now() - interval '3 minutes', true),
+  -- #6902: the supervisor's memory names seats of every project it runs: it stays out of what the web reads
+  select jsonb_build_object('view', v.view - 'memory', 'at', v.at, 'stale', coalesce(v.at < now() - interval '3 minutes', true),
                             'supervisor', cb._supervisor_up())
     from (select 1) one left join cb.supervisor_view v on v.project = cb.read_project($1)
 $$;
@@ -9945,23 +9992,54 @@ drop function if exists cb.verdict_add cascade;
 drop function if exists cb.verdict_list cascade;
 drop function if exists cb.verdict_withdraw cascade;
 
--- link is that PR: a GitHub URL of repo (any case), or a bare "#12"/"12" on a card of the verdict's project
+-- link is that PR: any spelling cb._pr_ref reads (#6714), or a bare "#12"/"12" on a card of the verdict's project
 create function cb._is_pr_link(link text, repo text, pr int, proj text, link_project text) returns boolean language sql immutable as $$
-  select coalesce(
-    (lower(substring(link from '^(?:https?://)?(?:www\.)?github\.com/([^/]+/[^/]+)/pull/[0-9]+/?$')) = repo
-     and substring(link from '/pull/([0-9]+)/?$') = pr::text)
-    or (substring(link from '^#?([0-9]+)/?$') = pr::text and link_project = proj), false)
+  -- the number is in the text of every spelling: the cheap test first (a CASE keeps the order) spares the regexes of cb._pr_ref on
+  -- the thousands of cards that link another PR (rv460: _pr_builders took 8 times as long without it)
+  select case when strpos(coalesce(link, ''), pr::text) = 0 then false
+    else coalesce(cb._pr_ref(link) = lower(repo) || '#' || pr or (cb._pr_ref(link) = '#' || pr and link_project = proj), false) end
 $$;
 
 -- #6670: the cards that once linked a PR, found from the history (tasks_history writes pr_link when a link changes)
 create index if not exists events_pr_link on cb.events (task_id) where data ? 'pr_link';
 
+-- #6714: whoever held a part at build or was its crew builder, kept after the part moves on or its crew changes
+-- with the PR link the part had then (pr, '' when none yet): a part relinked to another PR, or deleted, does not free its builder
+create table if not exists cb.part_builders (
+  task_id bigint not null references cb.tasks(id) on delete cascade,
+  repo    text not null,
+  actor   text not null,
+  pr      text not null default '',
+  at      timestamptz not null default now(),
+  primary key (task_id, repo, actor, pr)
+);
+drop function if exists cb.part_builders_log cascade;
+create function cb.part_builders_log() returns trigger language plpgsql as $$
+begin
+  insert into cb.part_builders (task_id, repo, actor, pr)
+  select new.task_id, new.repo, b, coalesce(new.pr, '') from unnest(array[case when new.stage = 'build' then new.assignee end, new.crew ->> 'build']) b
+   where b is not null
+  on conflict do nothing;
+  return null;
+end $$;
+create or replace trigger task_parts_builders after insert or update on cb.task_parts for each row execute function cb.part_builders_log();
+-- the parts as they stand when this first runs (idempotent)
+insert into cb.part_builders (task_id, repo, actor, pr)
+select p.task_id, p.repo, b, coalesce(p.pr, '') from cb.task_parts p, unnest(array[case when p.stage = 'build' then p.assignee end, p.crew ->> 'build']) b
+ where b is not null
+on conflict do nothing;
+
 -- Who built a PR: whoever held a card linked to it, now or before (from the history), and the card's crew build and
--- design; not a review card's holders (they review it). A card counts if it links the PR now, linked it before (#6670),
--- or is the card the verdict names. Also a part's builder (crew build, or its holder at build).
+-- design, now or before; not a review card's holders (they review it). A card counts if it links the PR now (any
+-- spelling cb._pr_ref reads), linked it before (#6670), or is the card the verdict names. A review card is one now that
+-- never was anything else (#6714: a build card relabelled or retitled as a review keeps its builders). Also a part's
+-- builders, now or before (cb.part_builders).
 create function cb._pr_builders(repo text, pr int, proj text, card bigint) returns text[] language sql stable as $$
   with c as (
-    select t.id, t.assignee, t.crew, cb._is_review(t.labels, t.title) as review from cb.tasks t
+    select t.id, t.assignee, t.crew,
+           cb._is_review(t.labels, t.title)
+             and not exists (select 1 from cb.events r where r.task_id = t.id and r.data -> 'review' ->> 'from' = 'false') as review
+      from cb.tasks t
      where t.id = _pr_builders.card or cb._is_pr_link(t.links ->> 'pr', _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
         or t.id in (select e.task_id from cb.events e join cb.tasks x on x.id = e.task_id
                      where e.data ? 'pr_link'
@@ -9971,10 +10049,19 @@ create function cb._pr_builders(repo text, pr int, proj text, card bigint) retur
     union all
     select e.data -> 'assignee' ->> 'from' from cb.events e join c on c.id = e.task_id where not c.review and e.data ? 'assignee'
     union all
+    select unnest(array[e.data -> 'crew_from' ->> 'build', e.data -> 'crew_from' ->> 'design']) from cb.events e join c on c.id = e.task_id
+     where e.data ? 'crew_from'
+    union all
     -- qualified: a part's own repo and pr columns would win over the arguments of the same names
     select unnest(array[p.crew ->> 'build', case when p.stage = 'build' then p.assignee end])
       from cb.task_parts p join cb.tasks t on t.id = p.task_id
-     where cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)) x
+     where cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
+    union all
+    -- the PR the part linked when its builder held it; none then: the part's link now
+    select pb.actor from cb.part_builders pb join cb.tasks t on t.id = pb.task_id
+     where cb._is_pr_link(pb.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
+        or (pb.pr = '' and exists (select 1 from cb.task_parts p where p.task_id = pb.task_id and p.repo = pb.repo
+                                    and cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)))) x
 $$;
 
 -- Record a verdict. The owner (his dashboard) records any kind; every other actor is a seat of the verdict's project
@@ -9998,7 +10085,7 @@ begin
     select * into t from cb.tasks x where x.id = task_id;
     if not found then raise exception 'no card #%: cb search finds it', task_id; end if;
   end if;
-  if r = '' then r := coalesce(lower(substring(t.links ->> 'pr' from 'github\.com/([^/]+/[^/]+)/pull/[0-9]+')), ''); end if;
+  if r = '' then r := coalesce(substring(cb._pr_ref(t.links ->> 'pr') from '^([^#]+)#'), ''); end if;
   if r = '' then raise exception 'which repo is PR #% in? give --repo <owner/name>, or -t <card> whose PR link names it', pr; end if;
   if r !~ '^[a-z0-9_.-]+/[a-z0-9_.-]+$' then raise exception 'repo is owner/name (acme/app), not "%"', repo; end if;
   -- #6670: the card named links this PR, or no PR at all (a review card not linked yet)

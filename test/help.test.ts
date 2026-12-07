@@ -59,6 +59,15 @@ test('#6670: verdict help says only what the SQL enforces: GO names its card, th
   assert.doesNotMatch(v, /A seat records only on its own project's cards/);
 });
 
+test('#6714: verdict help names the builder rule\'s exceptions; the cb verdict usage line names -t for GO', () => {
+  const v = help('verdict')!;
+  assert.match(v, /a card that was a review card from the start/);
+  assert.match(v, /a part's holder at build/);
+  assert.match(v, /any spelling of the PR link/);
+  const src = readFileSync('cli/verdict.ts', 'utf8');
+  assert.match(src, /usage: cb verdict GO\|LEAD <pr> --sha <full sha> -t <card>/);
+});
+
 test('#5212: squad and supervisor help name the machine-wide Mac cap of twelve', () => {
   assert.match(help('squad'), /Mac[^.]*12[^.]*all projects/);
   assert.match(help('supervise'), /12 on the Mac[^.]*all projects/);
@@ -572,6 +581,13 @@ test('#660 batch 2: iam help tells a seat to refresh its recorded folder after c
   const page = cb(['help', 'iam']).out;
   assert.match(page, /records the current working folder/);
   assert.match(page, /After changing worktrees, run cb iam <name> again from inside the new worktree/);
+});
+
+test('#6711: run help shows that one --files takes a list, so a seat queues one job for many files', () => {
+  const page = cb(['help', 'run']).out;
+  assert.match(page, /--files tests\/a\.test\.ts tests\/b\.test\.ts tests\/c\.test\.ts --wait/);
+  assert.match(page, /One parameter takes a list: every value up to the next --flag/);
+  assert.match(page, /queue one job for them all, not one job per file/);
 });
 
 test('#6848: help documents subtasks: --parent on add and edit, the show lines, and the Subtasks rules', () => {
