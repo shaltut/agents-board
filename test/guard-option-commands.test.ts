@@ -183,6 +183,11 @@ test('export, declare -x and typeset -x of a pager or browser are read as that c
     `export MANPAGER='${MERGE}'; man ls`,
     `export PAGER='${MERGE}' && git log`,
     `declare -x MANPAGER='${MERGE}'; man ls`,
+    `declare -r -x MANPAGER='${MERGE}'; man ls`,
+    `declare -x -r MANPAGER='${MERGE}'; man ls`,
+    `export -- MANPAGER='${MERGE}'; man ls`,
+    `f() { local -x MANPAGER='${MERGE}'; man ls; }; f`,
+    `readonly MANPAGER='${MERGE}'; export MANPAGER; man ls`,
     `typeset -x GIT_PAGER='${MERGE}'; git log`,
   ]) {
     assert.equal(sh(c).allow, false, c);

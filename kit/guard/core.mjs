@@ -1310,15 +1310,16 @@ const ENV_COMMAND = /^(?:MANPAGER|PAGER|BROWSER|GIT_PAGER)=/i;
 const APT_KEY = /^[^=]*=/; // the Key= before an apt option's value
 // where the command starts inside word i when it is the value of a man or apt option that runs one (the option written on to it, or
 // the word after it), else -1
+const EXPORTER = new Set(['export', 'declare', 'typeset', 'local', 'readonly']);
 function optionCutter(w, name) {
   const man = [], apt = [], lead = []; // man[k]: a word before k names man; lead[k]: only assignments and env come before k
-  let m = false, a = false, l = true;
+  let m = false, a = false, l = true, exporting = false;
   for (let k = 0; k < name.length; k++) {
     man.push(m); apt.push(a); lead.push(l);
     m ||= name[k] === 'man'; a ||= APT_NAMES.has(name[k]);
-    // export, declare -x and typeset -x set the variable for a later command, the same as a prefix assignment (#6980)
-    l &&= ASSIGNMENT.test(w[k]) || name[k] === 'env' || name[k] === 'export' || name[k] === 'declare' || name[k] === 'typeset'
-      || (k > 0 && (name[k - 1] === 'declare' || name[k - 1] === 'typeset' || name[k - 1] === 'export') && /^-[A-Za-z]*x/.test(w[k]))
+    if (EXPORTER.has(name[k])) exporting = true;
+    // export, declare, typeset, local and readonly, with every option word after them (-r -x, --), set the variable (#6980)
+    l &&= ASSIGNMENT.test(w[k]) || name[k] === 'env' || EXPORTER.has(name[k]) || (exporting && w[k].startsWith('-'))
       || (k > 0 && name[0] === 'env' && (w[k].startsWith('-') || /^(?:-u|-C|--unset|--chdir)$/.test(w[k - 1])));
   }
   return (i) => {
