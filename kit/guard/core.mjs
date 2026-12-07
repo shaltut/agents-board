@@ -7567,6 +7567,26 @@ export function sparePatterns(command, shell) {
   for (const [a, b] of spans) { out += command.slice(at, a) + 'P'; at = b; }
   return out + command.slice(at);
 }
+// #6655: in PowerShell the backtick is the escape character, so gh pr mer`ge runs gh pr merge, and at a line end it joins the lines.
+// Where the shell is PowerShell, or is not named on a Windows machine, the gh and az rules read the command once more with the escapes
+// taken out: an escaped character, or one built from its code (backtick, u, braces, 1-6 hex digits), stands for itself where it can be
+// part of a gh or az word, and is the letter x everywhere else. The second reading never gains a quote, a backslash or any other sign the
+// reader takes as syntax, which would hide what follows (PR 452 review). A special escape, `n or `t, is read as its letter: gh would
+// fail on what it really spells. An escaped blank or apostrophe stays as written. null: nothing to read again
+const PS_ESCAPE = /\x60(?:u\{([0-9A-Fa-f]{1,6})\}|(\r?\n)|([^\s\x27]))/g;
+const PS_WORDLY = /^[A-Za-z0-9_.:=\/-]$/;
+function psPlain(_all, hex, lineEnd, ch) {
+  if (lineEnd !== undefined) return ' ';
+  const code = hex === undefined ? -1 : parseInt(hex, 16);
+  const c = hex === undefined ? ch : code <= 0x10ffff ? String.fromCodePoint(code) : '';
+  return PS_WORDLY.test(c) ? c : 'x';
+}
+function psUnticked(command, shell) {
+  if (shell === 'bash' || (shell !== 'powershell' && process.platform !== 'win32') || !command.includes('\x60')) return null;
+  const text = command.replace(PS_ESCAPE, psPlain);
+  // a command that names neither gh nor az (quotes and escapes taken out) holds nothing the second scan reads
+  return text === command || !/gh|az/i.test(text.replace(/[\x22\x27\\^]/g, '')) ? null : text;
+}
 export function checkRole(command, role, { readScript = null, hosts = [], deployHost, shell, cwd } = {}) {
   if (!role) return null;
   if (!ROLES.includes(role) && !seatCaps) return `unknown CB_ROLE "${role}"`;
@@ -7667,7 +7687,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   // #4638: a brace group with no space in it outside quotes (gh's {owner}, {repo}, {branch}; ${OWNER}, ${env:X}) read
   // without its braces, or the braces end the segment and hide the rest of a gh api call (gh api
   // repos/{owner}/{repo}/pulls/5/merge -X PUT)
-  const gh = scanCommands(unbrace(command), GH, (w, i) => {
+  const ghRule = (w, i) => {
     let j = pastOpts(w, i + 1, GH_OPT_ARG);
     const runs = ghRuns(w, i, j); // #4661 L2
     if (runs) return runs;
@@ -7685,9 +7705,11 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     j = pastOpts(w, j + 1, GH_OPT_ARG);
     if (filledAt(j)) return filledMerge;
     return w[j] === 'merge' ? `gh pr merge: ${LEAD_MERGES}` : null;
-  }, runnerArg);
+  };
+  const unticked = psUnticked(String(command ?? ''), shell); // #6655: a second reading, which only adds refusals
+  const gh = scanCommands(unbrace(command), GH, ghRule, runnerArg) ?? (unticked === null ? null : scanCommands(unbrace(unticked), GH, ghRule, runnerArg));
   if (gh) return gh;
-  return scanCommands(command, AZ, (w, i) => {
+  const azRule = (w, i) => {
     let j = pastOpts(w, i + 1, AZ_OPT_ARG);
     if (w[j] !== 'repos') return null;
     j = pastOpts(w, j + 1, AZ_OPT_ARG);
@@ -7700,7 +7722,9 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     const filled = (x, k) => w.grouped?.has(k) || x[0] === '@' || (/[$\x60]/.test(x) && !AZ_FREE_VALUE.test(w[k - 1]) && !AZ_FREE_VALUE_SET.test(x));
     return w.slice(j + 1).some((x, k) => MERGES_PR(x) || filled(x, j + 1 + k))
       ? `az repos pr ${w[j]} with complete, auto-complete or bypass-policy merges the pull request (or an argument the shell fills in that can be one): ${LEAD_MERGES}` : null;
-  }, runnerArg);
+  };
+  // #6678: az is read again the same way, without PowerShell's backticks
+  return scanCommands(command, AZ, azRule, runnerArg) ?? (unticked === null ? null : scanCommands(unticked, AZ, azRule, runnerArg));
 }
 
 const ASK = `interactive ask-user tools (AskUserQuestion and the like) are disabled here: they stop this session until Ahmed answers, and he is often away.
