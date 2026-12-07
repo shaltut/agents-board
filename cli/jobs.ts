@@ -49,13 +49,25 @@ const repoTag = (j: any) => (j.repo && j.repo !== 'main' ? `/${j.repo}` : '');
 
 const sha7 = (j: any) => (Array.isArray(j.train) ? `train ${j.train.join(',')}` : j.pr ? `PR #${j.pr}` : String(j.sha).slice(0, 7));
 
-/** #6647: the files a pull request changes, as GitHub lists them. #6683: --repo when the project names one
- *  (GITHUB_REPO_<PROJECT>), so a seat whose folder is another checkout does not list that folder's PR. Without it, gh
- *  uses the current folder, as before. The board refuses a train whose PRs share a file; the runner checks again from git. */
+/** #6647: the files a pull request changes, as GitHub lists them. #6683: --repo when this train's GitHub repo is
+ *  known, so a seat whose folder is another checkout does not list that folder's PR. Without it, gh uses the current
+ *  folder, as before. The board refuses a train whose PRs share a file; the runner checks again from git. */
 export function ghPrFileArgs(n: number, repo?: string): string[] {
   const args = ['pr', 'view', String(n), '--json', 'files', '--jq', '.files[].path'];
   if (repo) args.splice(3, 0, '--repo', repo);
   return args;
+}
+/** The GitHub owner/name a train in jobRepo should list. main (or none) is the project default: one GitHub repo is
+ *  not named main. A named squad repo is the watch of this project whose repo is named that, else the default when
+ *  its name is the same. The default of a different name is another repo's files (R3 NO-GO #976). */
+export function trainGithubRepo(jobRepo: string, projectDefault: string | undefined, watches: string[]): string {
+  const name = jobRepo.toLowerCase();
+  const named = [...new Set(watches.map((r) => r.toLowerCase()).filter((r) => r.split('/')[1] === name))];
+  if (named.length === 1) return named[0]!;
+  if (named.length > 1) throw new Error(`several GitHub repos of this project are named ${jobRepo} (${named.join(', ')}): cb github lists them; a train lists one`);
+  if (projectDefault?.split('/')[1]?.toLowerCase() === name) return projectDefault;
+  const known = projectDefault ? `GITHUB_REPO for this project is ${projectDefault}` : 'this project has no GITHUB_REPO_<PROJECT>';
+  throw new Error(`a train in ${jobRepo} would list another repo's files (${known}). Watch owner/${jobRepo} for this project, or set GITHUB_REPO_<PROJECT>=owner/${jobRepo} when ${jobRepo} is the default`);
 }
 function ghPrFiles(n: number, repo?: string): Promise<string[]> {
   return new Promise((ok, fail) => {
@@ -98,7 +110,7 @@ export function pinProblem(j: any, runners: any[]): string | null {
 }
 
 export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?: string; project?: string | null; repo?: string; pin?: string; pr?: string; ref?: string; fresh?: boolean; train?: string; params: Record<string, string[]>; wait: boolean; json?: boolean; actor: string; pollMs?: number;
-  prFiles?: (pr: number) => Promise<string[]> }): Promise<Result> {
+  prFiles?: (pr: number, repo?: string) => Promise<string[]> }): Promise<Result> {
   if (!o.project) throw new Error('no project: say which (--project <slug>) or bind this session once (cb iam <name> <project>)');
   const known = async () => {
     const l = await call('jobs_list', { project: o.project }, sql);
@@ -128,9 +140,14 @@ export async function runCmd(sql: any, o: { recipe?: string; sha?: string; card?
   let trainArgs = {};
   if (train) {
     const files: Record<string, string[]> = {};
-    const repo = prRef('#1', o.project)?.repo; // #6683: the project's GitHub repo, when it is named; else the current folder
+    // #6683: the project's GitHub repo when this train is that repo. A named squad repo is not the default of a different name.
+    let repo = prRef('#1', o.project)?.repo;
+    if (o.repo && o.repo !== 'main') {
+      const watches = await call('github_watches', { project: o.project }, sql);
+      repo = trainGithubRepo(o.repo, repo, (watches.watches ?? []).map((w: { repo: string }) => w.repo));
+    }
     for (const n of train) {
-      try { files[n] = await (o.prFiles ?? ((k: number) => ghPrFiles(k, repo)))(Number(n)); } catch (e: any) {
+      try { files[n] = await (o.prFiles ?? ghPrFiles)(Number(n), repo); } catch (e: any) {
         throw new Error(`could not list the files of PR #${n} (${e?.message ?? e}): run cb run --train from a checkout of the repo, with gh signed in`);
       }
     }

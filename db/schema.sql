@@ -8547,14 +8547,15 @@ end $$;
 -- #6683: this link is one PR of the train, in the job's repo. A one-repo job (repo main) matches the number in any
 -- spelling cb._pr_ref reads: that project's single GitHub repo is not named main. A job in a named repo matches a link
 -- that names it (owner/<repo>#N or .../<repo>/pull/N). The same number in another repo is a different PR. A bare #N
--- names no repo: it counts on the card, and on a part only when that part's repo is the job's. A part's pr is read
--- the same way (it was ignored, so a card whose PR lives only on a part got no note).
+-- names no repo. On a card it is the project's default repo, so only a one-repo job matches it; on a part it matches
+-- when that part's repo is the job's (R3 NO-GO #976). A part's pr is read the same way. At most 9 digits, as the old
+-- predicate: a longer number is not a PR id, and casting it aborted every note of the train.
 create function cb._train_link(link text, part_repo text, job_repo text, train int[]) returns boolean language sql immutable as $$
   select ref.n = any(train)
      and (job_repo = 'main'
           or split_part(ref.ref, '/', 2) = job_repo || '#' || ref.n
-          or (ref.ref !~ '/' and (part_repo is null or part_repo = job_repo)))
-    from (select cb._pr_ref(link) as ref, substring(cb._pr_ref(link) from '#([0-9]+)$')::int as n) ref
+          or (ref.ref !~ '/' and part_repo = job_repo))
+    from (select cb._pr_ref(link) as ref, substring(cb._pr_ref(link) from '#([0-9]{1,9})$')::int as n) ref
 $$;
 
 create function cb.job_finish(id bigint, runner text, state text, exit_code int, summary text) returns boolean language plpgsql as $$
