@@ -8883,7 +8883,9 @@ const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
 const PS_LITERAL = String.raw`'[^'\n]*'|"[^"$\x60\n]*"`;
 const PS_CONCAT = new RegExp(String.raw`(?:${PS_LITERAL})(?:[ \t]*\+[ \t]*(?:${PS_LITERAL}))+`, 'g');
 const PS_LITERAL_PIECE = new RegExp(PS_LITERAL, 'g');
-const PS_GROUP = new RegExp(String.raw`\$?\([ \t]*(${PS_LITERAL})[ \t]*\)`, 'g');
+// not a call's parentheses (.Invoke('x')), nor the group iex runs: #6628 spells a [scriptblock]::Create as iex and knows where
+// each stood by the exact text, so iex ('x') unwrapped loses that a variable set to it holds a script block
+const PS_GROUP = new RegExp(String.raw`(?<![\w\])]|\biex[ \t]*)\$?\([ \t]*(${PS_LITERAL})[ \t]*\)`, 'gi');
 // a single-quoted string is stepped over whole (returned as it is), so a " inside one never starts a scan (PR 557 review: quadratic)
 const PS_SUB_IN_STRING = /'[^'\n]*'|"((?:[^"$\x60\n]|\$\([ \t]*'[^'\n]*'[ \t]*\))*)"/g;
 const PS_SUB = /\$\([ \t]*'([^'\n]*)'[ \t]*\)/g;
