@@ -1779,6 +1779,7 @@ const EVERY_BRANCH_OPT = /^--(?:mirror|all|branches)$/;
 // set, in any order (PowerShell's -Destination may come first): the program's names must be one name, and every other operand
 // must be a folder (ends in / or \, or is . .. ~), which keeps it. A command substitution that names one counts as a name
 const RENAMERS = new Set(['ln', 'cp', 'mv', 'install', 'rsync', 'ditto', 'copy', 'copy-item', 'cpi', 'move', 'move-item', 'mi', 'mklink', 'new-item', 'ni']);
+const RENAMER_WORD = new RegExp(String.raw`\b(?:${[...RENAMERS].join('|')})\b`, 'i');
 const RENAME_LINKS = new Set(['mklink', 'new-item', 'ni']);
 const RENAMABLE = /^(?:git|gh|az)$/;
 const MENTIONS_RENAMABLE = /(?<![\w.-])(?:git|gh|az)(?![\w.-])/;
@@ -1796,12 +1797,13 @@ function expandBraces(x, out = [], budget = { n: 16 }) {
   for (const alt of m[2].split(',')) expandBraces(m[1] + alt + m[3], out, budget);
   return out;
 }
-// The word splitter ends a word at `{`, so `gh{,2}` never reaches expandBraces. Write the group out in the text first
-// (outside quotes, not ${...}): gh{,2} is gh and gh2. At most 16 names, one pass.
+// The word splitter ends a word at `{`, so `gh{,2}` never reaches expandBraces. Write a flat group out in one forward
+// pass (outside quotes, not ${...}): each `{` looks only as far as the next `}`, blank, quote or nested `{`. A group
+// this cannot expand (nested, unclosed, or past 16 names) is closed: false, and the caller refuses the copy.
 function expandBraceWords(text) {
   const s = String(text ?? '');
-  if (!s.includes('{')) return s;
-  let out = '', i = 0, budget = 16, quote = '';
+  if (!s.includes('{')) return { text: s, closed: true };
+  let out = '', i = 0, budget = 16, quote = '', closed = true;
   while (i < s.length) {
     const c = s[i];
     if (quote) {
@@ -1813,20 +1815,31 @@ function expandBraceWords(text) {
     }
     if (c === '"' || c === '\'') { quote = c; out += c; i++; continue; }
     if (c !== '{' || s[i - 1] === '$') { out += c; i++; continue; }
-    const end = s.indexOf('}', i + 1);
-    const inner = end < 0 ? '' : s.slice(i + 1, end);
-    if (end < 0 || !inner.includes(',') || /[\s{}"']/.test(inner) || budget <= 0) { out += c; i++; continue; }
+    let j = i + 1, comma = false, stop = false;
+    while (j < s.length) {
+      const d = s[j];
+      if (d === '}') break;
+      if (d === '{' || d === '"' || d === '\'' || d === ' ' || d === '\t' || d === '\n') { stop = true; break; }
+      if (d === ',') comma = true;
+      j++;
+    }
+    if (stop || j >= s.length || !comma || budget <= 0) {
+      if (stop || comma) closed = false;
+      out += c;
+      i++;
+      continue;
+    }
     let p = out.length;
     while (p > 0 && !/[\s;|&<>()]/.test(out[p - 1])) p--;
-    let e = end + 1;
+    let e = j + 1;
     while (e < s.length && !/[\s;|&<>(){}"']/.test(s[e])) e++;
-    const alts = inner.split(',');
-    const words = alts.slice(0, budget).map((a) => out.slice(p) + a + s.slice(end + 1, e));
-    budget -= words.length;
-    out = out.slice(0, p) + words.join(' ');
+    const alts = s.slice(i + 1, j).split(',');
+    if (alts.length > budget) { closed = false; out += c; i++; continue; }
+    budget -= alts.length;
+    out = out.slice(0, p) + alts.map((a) => out.slice(p) + a + s.slice(j + 1, e)).join(' ');
     i = e;
   }
-  return out;
+  return { text: out, closed };
 }
 const GLOB_CHARS = /[*?[]/;
 function globNamesProgram(base) {
@@ -8041,7 +8054,12 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   // (read on the text with its brace groups too: unbrace drops {,2} and the name it makes)
   const programVars = programVariables(command);
   const rename = (w, i) => renamedProgram(w, i, programVars);
-  const renamed = scanCommands(unbrace(command), RENAMERS, rename, runnerArg) ?? scanCommands(expandBraceWords(command), RENAMERS, rename, runnerArg);
+  let renamed = scanCommands(unbrace(command), RENAMERS, rename, runnerArg);
+  // brace groups are written out only for a copy, link or move; any other command skips the pass
+  if (!renamed && String(command ?? '').includes('{') && RENAMER_WORD.test(command)) {
+    const exp = expandBraceWords(command);
+    renamed = exp.closed ? scanCommands(exp.text, RENAMERS, rename, runnerArg) : RENAMED;
+  }
   if (renamed) return renamed;
   if (can(role, 'merge')) return null;
   // #6980: apt reads hook commands from a config file named by -c, APT_CONFIG, or -o Dir:: (Dir::Etc and any Dir subkey)
