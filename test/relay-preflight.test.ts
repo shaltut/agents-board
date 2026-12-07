@@ -11,7 +11,7 @@ import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { bridgeFiles, seatKey, seatLockHolder } from '../cli/bridge.ts';
 import { relayLoads } from '../cli/relay-reload.ts';
-import { cooperativeRestart, declineRestart } from '../cli/relay-restart.ts';
+import { cooperativeRestart, declineRestart, restartRequested } from '../cli/relay-restart.ts';
 import fs from 'node:fs';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -68,7 +68,7 @@ test('#5266: broken candidate keeps the old relay delivering, tells the board on
       env: childEnv });
     assert.equal(asked.status, 6, `the restart is refused as declined: ${asked.status} ${asked.stderr} ${log()}`);
     assert.match(log(), /restart request declined/);
-    assert.equal(existsSync(join(tmpdir(), `cb-relay-${key}.restart`)), false, 'the request is gone');
+    assert.equal(restartRequested(join(tmpdir(), `cb-relay-${key}.restart`), child.pid!), false, 'no request is pending (the decline is kept for other waiters)');
     await wait(5000); // repeated watchdog ticks must not tell the board again for this candidate
     assert.equal((await faults()).length, 1);
     assert.equal(child.exitCode, null);
@@ -188,6 +188,21 @@ test('#5266: a restart declined between two looks at the request is reported as 
     t.mock.restoreAll(); syncBuiltinESMExports();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// R3 on f9a1ce3c: two restart commands waiting on the same relay both hear its decline (the first to see it must not take it away)
+test('#5266: two restart commands waiting on one relay both receive its decline', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cb-decline-'));
+  try {
+    const lock = join(dir, 'lock'), file = join(dir, 'restart');
+    writeFileSync(lock, String(process.pid));
+    const ask = () => cooperativeRestart({ lock, file, pid: process.pid, relaunch: () => { throw new Error('must not launch'); }, log: () => {} });
+    const both = Promise.all([ask(), ask()]);
+    await new Promise((r) => setTimeout(r, 300));
+    declineRestart(file, process.pid);
+    assert.deepEqual(await both, ['declined', 'declined']);
+    assert.equal(restartRequested(file, process.pid), false, 'a kept decline is no pending request');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('#5266: a decline is published whole (written aside, then renamed), so no reader sees a half-written request', () => {

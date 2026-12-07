@@ -22,7 +22,8 @@ export function declineRestart(file: string, pid: number) {
   if (r?.pid !== pid || r.declined) return;
   // written aside and renamed over it: a reader sees the request or the decline, never a half-written file
   const tmp = `${file}.tmp.${process.pid}`;
-  try { writeFileSync(tmp, JSON.stringify({ ...r, declined: true }), { mode: 0o600 }); renameSync(tmp, file); }
+  rmSync(tmp, { force: true }); // created anew (wx), as the request writer does: nothing already at that path is written through
+  try { writeFileSync(tmp, JSON.stringify({ ...r, declined: true }), { mode: 0o600, flag: 'wx' }); renameSync(tmp, file); }
   finally { rmSync(tmp, { force: true }); }
 }
 export function clearRestart(file: string, pid: number) {
@@ -38,7 +39,8 @@ export async function cooperativeRestart(o: { lock: string; file: string; pid: n
     const held = seatLockHolder(o.lock);
     if (held && held !== o.pid) { clearRestart(o.file, o.pid); return true; }
     const r = request(o.file); // one reading a poll decides pending, declined or answered (a decline between two reads looked answered)
-    if (r?.pid === o.pid && r.declined) { clearRestart(o.file, o.pid); o.log('relay restart declined by the running relay: the changed relay code failed its load check'); return 'declined' as const; }
+    // the decline stays for every command waiting on this relay (a new request replaces it; restartRequested ignores it)
+    if (r?.pid === o.pid && r.declined) { o.log('relay restart declined by the running relay: the changed relay code failed its load check'); return 'declined' as const; }
     if (!pending(r, o.pid)) return true; // old relay acknowledged: its handoff launches the replacement
     if (!alive(o.pid)) break;
   }
