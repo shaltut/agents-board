@@ -12,6 +12,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { ProjectDot } from '@/components/Chips'
 import { RoleTexts } from '@/components/settings/RoleTexts'
+import { RoleLibrary } from '@/components/settings/RoleLibrary'
 import { MutedLogins } from '@/components/settings/GitHub'
 import { StatePill } from './StatePill'
 
@@ -83,6 +84,10 @@ export function ProjectsList() {
       <h2 className="mt-8 mb-1 text-lg font-semibold tracking-[-0.01em]">Board-wide</h2>
       <p className="mb-3 max-w-[80ch] text-sm text-muted-foreground text-pretty">What every project shares: a change here reaches all of them.</p>
       <details className="rounded-lg border bg-card">
+        <summary className="cursor-pointer px-3 py-2.5 text-sm font-medium">Role library: the roles squads pick from</summary>
+        <div className="border-t p-3"><RoleLibrary /></div>
+      </details>
+      <details className="mt-3 rounded-lg border bg-card">
         <summary className="cursor-pointer px-3 py-2.5 text-sm font-medium">Role texts every project shares</summary>
         <div className="border-t p-3"><RoleTexts /></div>
       </details>
