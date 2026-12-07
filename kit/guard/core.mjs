@@ -71,9 +71,8 @@ const PS_STRING_AT = /"(?:\\.|[^"\\$`])*"/y;
 const PS_STRING_BODY = /(?:\\.|[^"\\$`])*/y;
 // A message command plus its same-line args: quoted runs, escaped pairs or bare words (stops at ; & | newline).
 // #4932: cb by path (node cli/cb.ts), --as before the command, the other commands that carry a note (block, reply,
-// broadcast, huddle open/say/close, mem add), and git -C <dir> commit. #6657: gh pr edit and gh issue create, comment and edit
-// carry a body as gh pr create does (and MESSAGE_READER reads their stdin body as text, so a pipe on from them is judged here too)
-const MESSAGE_HEAD = String.raw`\bcb(?:\.ts)?[ \t]+(?:--as[ \t]+\S+[ \t]+)?(?:(?:tell|ask|log|add|bug|done|move|fail|pass|edit|block|reply|broadcast)|(?:huddle[ \t]+(?:open|say|close)|mem[ \t]+add))\b|\bgit(?:[ \t]+-C[ \t]+(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^\s"']+))?[ \t]+commit\b|\bgh[ \t]+(?:pr[ \t]+(?:create|comment|review|edit)|issue[ \t]+(?:create|comment|edit))\b|\bherdr(?:[ \t]+--machine[ \t]+\S+)?[ \t]+agent[ \t]+prompt\b`;
+// broadcast, huddle open/say/close, mem add), and git -C <dir> commit
+const MESSAGE_HEAD = String.raw`\bcb(?:\.ts)?[ \t]+(?:--as[ \t]+\S+[ \t]+)?(?:(?:tell|ask|log|add|bug|done|move|fail|pass|edit|block|reply|broadcast)|(?:huddle[ \t]+(?:open|say|close)|mem[ \t]+add))\b|\bgit(?:[ \t]+-C[ \t]+(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^\s"']+))?[ \t]+commit\b|\bgh[ \t]+pr[ \t]+(?:create|comment|review)\b|\bherdr(?:[ \t]+--machine[ \t]+\S+)?[ \t]+agent[ \t]+prompt\b`;
 const MESSAGE_AT = new RegExp(MESSAGE_HEAD, 'g');
 const ARG_BLANKS = /[ \t]+/y;
 const ARG_PIECE = new RegExp(String.raw`(${QUOTED})|\\.|[^\s;&|"'\\]+`, 'y'); // a quoted run, an escaped pair or bare text
@@ -340,8 +339,13 @@ const FD_DUP = /(?<=>)&(?=(?:\d+|-)(?:[ \t<>]|$))/g;
 const STOP_WORD = /-[\x22\x27\x60\u2018-\u201f]*-[\x22\x27\x60\u2018-\u201f]*%/;
 const STOP_AT = /-[\x22\x27\x60\u2018-\u201f]*-[\x22\x27\x60\u2018-\u201f]*%/y;
 // #6877: gh pr create, comment and review read their text from stdin with --body-file - (or -F -), as git commit does (a line with the PowerShell
-// stop-parsing word --% is never text: writesText). #6657: so do gh pr edit and gh issue create, comment and edit
-const MESSAGE_READER = /^[ \t]*(?:cb[ \t]|git[ \t]+commit\b.*-F[ \t]+-|gh[ \t]+(?:pr[ \t]+(?:create|comment|review|edit)|issue[ \t]+(?:create|comment|edit))\b.*(?:-F|--body-file)(?:[ \t]+|=)-(?=[ \t]|$))/;
+// stop-parsing word --% is never text: writesText; gh pr edit has its own rule)
+const MESSAGE_READER = /^[ \t]*(?:cb[ \t]|git[ \t]+commit\b.*-F[ \t]+-|gh[ \t]+pr[ \t]+(?:create|comment|review)\b.*(?:-F|--body-file)(?:[ \t]+|=)-(?=[ \t]|$))/;
+// #6657: gh pr edit and gh issue create, comment and edit read their body from stdin the same way. They are no message heads (their quoted
+// arguments stay code, and no fed-pipe check follows them), so their body is text only by the seat rule's allow list (#4758: GH_BODY_LINE,
+// isTextDoc): the command's first line, after at most a cd to a plain path, is the whole gh call, plain words, ending at the quoted delimiter
+const GH_BODY_HEAD = /^[ \t]*(?:cd[ \t]+[\w./:~-]+[ \t]*&&[ \t]*)?gh[ \t]+(?:pr[ \t]+edit|issue[ \t]+(?:create|comment|edit))[ \t]/;
+const ghBodyDoc = (line) => GH_BODY_HEAD.test(line) && !STOP_WORD.test(line) && BODY_FROM_STDIN.test(GH_BODY_LINE.exec(line)?.[1] ?? '');
 
 // #4834: a cat's body is its output: text only when that goes to a file. A device may be the pipe itself (/dev/stdout,
 // /proc/self/fd/1), and a command piped on may hand the body to a shell, whatever the target is called ($OUT)
@@ -398,14 +402,16 @@ function writesText(line, startsAt) {
 // #4774: inner = cmd is the inside of a quoted word, which a rule reads as a command of its own. The word may have been
 // in double quotes, where a $( ) or backtick runs whatever quotes this reading sees around it, so text holding one stays
 let stripLast = null;
+// #6657: checkRole is reading a script file's text, which what ran before it reaches (a redefined gh): no first line there is a gh call as typed
+let scriptText = false;
 const SUBSTITUTES = /\$\(|\x60/;
 // in a word read again, a backtick may already stand as $ (the push and kill rules read it so), so there any $ counts
 const SUBSTITUTES_INNER = /[$\x60]/;
 const substitutes = (text, inner) => (inner ? SUBSTITUTES_INNER : SUBSTITUTES).test(text);
 export function stripMessages(cmd, inner = false) {
-  if (stripLast && stripLast.in === cmd && stripLast.inner === inner) return stripLast.out;
+  if (stripLast && stripLast.in === cmd && stripLast.inner === inner && stripLast.script === scriptText) return stripLast.out;
   const out = stripMessagesOnce(cmd, inner);
-  stripLast = { in: cmd, inner, out };
+  stripLast = { in: cmd, inner, script: scriptText, out };
   return out;
 }
 let fedWhole = false; // F5
@@ -418,8 +424,14 @@ function fedOf(cmd) { // F5: the whole command's verdict
 function stripMessagesOnce(cmd, inner) {
   if (fedWhole) return cmd; // F5
   const docs = [];
+  // #6657: the command's own first heredoc, when its first line is a whole gh body line (ghBodyDoc)
+  let first = !inner && !scriptText && ghBodyDoc(/^\s*([^\n]*)/.exec(cmd)[1]);
   const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
-  const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) ? `${line}\n${id}` : all), docs);
+  const text = replaceHeredocs(cmd, (all, line, id, startsAt) => {
+    const own = first;
+    first = false;
+    return own || drops(all, line, startsAt) ? `${line}\n${id}` : all;
+  }, docs);
   const shifts = [];
   const out = stripMessageArgs(text, docs, inner, shifts);
   // #6276: a message command's output is not always text: git commit prints its subject line, which a shell it is piped to
@@ -7347,6 +7359,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
   if (typeof readScript === 'function') {
     const pending = calledIn(String(command ?? ''), '', deployHost), seen = new Set();
     let bytes = 0;
+    scriptText = true; // #6657
+    try {
     for (let i = 0; i < pending.length; i++) {
       if (i >= 32) return 'shell script traversal exceeds the guard limit (32 files): split the command';
       const { path: p, cwd, deployHost: vps } = pending[i], key = `${cwd}\n${p}\n${vps}`;
@@ -7373,6 +7387,7 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       const named = /\r(?!\n)/.test(text) ? read : read.slice(-1);
       for (const t of named) pending.push(...calledIn(t, cwd, vps));
     }
+    } finally { scriptText = false; }
   }
   const secret = secretRead(String(command ?? ''), shell);
   if (secret) return secret;
