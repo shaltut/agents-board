@@ -5050,7 +5050,8 @@ begin
                      (select max(x.id) from cb.questions x where x.approval_for = t.id and x.status <> 'withdrawn') wq) waiting) s
      where (p is null or g.project = p)
        and (st is null or s.state = st)
-       and (w is null or (w ~ '^#?\d+$' and g.task_id = ltrim(w, '#')::bigint)
+       -- at most 18 digits: always a bigint, so the cast never fails; a longer number is searched as words (#6898)
+       and (w is null or (w ~ '^#?\d{1,18}$' and g.task_id = ltrim(w, '#')::bigint)
             or position(w in lower(coalesce(t.title, '') || ' ' || coalesce(g.area, '') || ' ' || g.body)) > 0)) x), '[]');
 end $$;
 
