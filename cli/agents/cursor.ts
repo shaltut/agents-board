@@ -11,7 +11,7 @@ import type { Runner } from '../squad-up.ts';
 import type { AgentAdapter, AgentState, QuotaSignal, TrustPreseed } from './types.ts';
 import { stripClaudeOnly, withNoPrompt } from './env.ts';
 import { checkedEffort } from './effort.ts';
-import { refuseTooBig, sendInParts } from './herdr-prompt.ts';
+import { partResume, refuseTooBig, sendInParts } from './herdr-prompt.ts';
 
 /** The program a seat runs, and the version the prestart accepts: the hook contract (failClosed, the input's spellings)
  *  was read for this one; another is refused until it is checked again. */
@@ -85,6 +85,7 @@ export function grokPreseed(platform: NodeJS.Platform, now: () => number = Date.
 
 // realRun is read when a call is made, never at import: squad-up.ts imports the registry that imports this file.
 export function createCursorAdapter(run: Runner = (m, a, t) => realRun(m, a, t)): AgentAdapter {
+  const resume = partResume(); // #6702: a retry after a failed part goes on from that part
   const adapter: AgentAdapter = {
     kind: 'cursor',
     relayStart: 'pane-prestart',
@@ -123,7 +124,7 @@ export function createCursorAdapter(run: Runner = (m, a, t) => realRun(m, a, t))
         const r = run(seat.herdr ?? null, ['agent', 'prompt', name, part], 15_000);
         refuseTooBig(r);
         if (r.error || r.status !== 0) throw new Error(`herdr agent prompt failed (exit ${r.status}): ${String(r.error?.message ?? r.stderr ?? '').replace(/\s+/g, ' ').slice(0, 120)}`);
-      });
+      }, { state: resume, seat: seat.machine + '/' + name });
     },
 
     // Unknown outcomes count as alive, so a slow herdr never kills a healthy relay; only agent_not_found is dead.
