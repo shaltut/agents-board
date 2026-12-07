@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   PI_DEFAULT_SESSION_DIR, PI_EXTENSION_PATH, PI_MODEL, PI_TOOLS, PI_VERSION,
-  checkPiModel, createPiAdapter, piAdapter,
+  checkPiModel, createPiAdapter, herdrRunner, piAdapter,
 } from '../cli/agents/pi.ts';
+import { execFile } from 'node:child_process';
 import { ADAPTERS, AGENT_KINDS, INSTALLED, defaultModelFor, getAdapter, isAgentKind } from '../cli/agents/index.ts';
 import { EFFORTS } from '../cli/agents/effort.ts';
 import { NO_PROMPT_ENV } from '../cli/agents/env.ts';
@@ -509,4 +510,28 @@ test('cb doctor: launchFlags for pi match Pi 1.7.0 --help', () => {
   const rep = agentFlagsReport({ root: 'C:/board', probe: (k) => (k === 'pi' ? { path: '/bin/pi', version: '1.7.0', help } : { path: null }) });
   assert.equal(rep.ok, true, rep.lines.join('\n'));
   assert.ok(rep.lines.some((l) => /agents: pi 1\.7\.0 lists all \d+ launch flags/.test(l)));
+});
+
+// #6702: Node's execFile throws at once (it does not call back) when the system refuses the command line: ENAMETOOLONG
+// on Windows, E2BIG on Linux and macOS. Inside runHerdr's Promise that throw became a rejection with no code the relay
+// knows, so refuseTooBig never ran and the seat tried the same push on every poll. The real thing, from a real spawn.
+test('#6702 herdrRunner: a spawn the system refuses resolves {status: null, error: {code}}, without the text', async () => {
+  const real = herdrRunner((_file, args, opts, cb) => execFile(process.execPath, ['-e', '', ...args], opts, cb));
+  const huge = 'SECRET-' + 'x'.repeat(2_000_000); // over every platform's limit: 32767 chars, 128 KB per argument, 1 MB in all
+  const r = await real(null, ['agent', 'prompt', 'demo-b1-m', huge]);
+  assert.equal(r.status, null);
+  const code = (r.error as NodeJS.ErrnoException | undefined)?.code;
+  assert.ok(code === 'E2BIG' || code === 'ENAMETOOLONG', String(code));
+  assert.doesNotMatch(String(r.error?.message), /SECRET|xxxx/);
+  // and a run that does start still works through the same wrapper
+  assert.equal((await real(null, ['agent', 'get', 'demo-b1-m'])).status, 0);
+});
+
+test('#6702 deliver: herdr refused at spawn (the thrown shape) is undeliverable, so the relay stops retrying it', async () => {
+  let thrown: unknown;
+  try { execFile(process.execPath, ['-e', '', 'x'.repeat(2_000_000)], () => {}); } catch (e) { thrown = e; }
+  assert.ok(thrown, 'this platform threw at spawn');
+  const adapter = createPiAdapter(herdrRunner(() => { throw thrown; }));
+  await assert.rejects(adapter.deliver(seat(), 'SECRET-BODY'),
+    (e: any) => e.permanent === true && /E2BIG|ENAMETOOLONG/.test(e.message) && !/SECRET-BODY/.test(e.message));
 });
