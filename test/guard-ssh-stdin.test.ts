@@ -1,0 +1,70 @@
+// #7021: ssh with a destination and no remote command runs the remote user's shell on its stdin. A pipe or a here-string
+// into it is judged as that shell, the same as | sh, for every role. A remote command, or -n/-f/-N/-W, is not this.
+// Pure: every string is only asked of the guard, none is run.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate, ROLES } from '../kit/guard/core.mjs';
+
+const ask = (command: string, role: string) =>
+  evaluate({ tool: 'shell', command, role, protectedBranches: ['main'], shell: 'bash' }) as { allow: boolean; reason?: string };
+
+const HEADS = [
+  "echo 'gh pr merge 5'",
+  'echo "gh pr merge 5"',
+  "printf 'gh pr merge 5'",
+  "echo 'git push -f origin feat/x'",
+  "echo 'ls'",
+  'echo hi',
+  '{ echo \'gh pr merge 5\'; }',
+];
+const TAILS = [
+  'ssh host',
+  'ssh -T host',
+  'ssh -o BatchMode=yes host',
+  'ssh -p 22 host',
+  'env ssh host',
+  'command ssh -T host',
+  '/usr/bin/ssh host',
+  'ssh host | cat',
+];
+
+test('#7021: a pipe into ssh with no remote command is judged as the remote shell, for every role', () => {
+  const differ: string[] = [];
+  for (const role of ROLES) for (const head of HEADS) for (const tail of TAILS) {
+    const ssh = `${head} | ${tail}`;
+    const sh = `${head} | sh`;
+    const got = ask(ssh, role);
+    const oracle = ask(sh, role);
+    if (got.allow !== oracle.allow || (!got.allow && got.reason !== oracle.reason))
+      differ.push(`${role}: ${ssh} → ${got.allow ? 'allow' : got.reason} ; sh → ${oracle.allow ? 'allow' : oracle.reason}`);
+  }
+  const fn = 'f() { echo "$1" | ssh -T host; }';
+  for (const role of ROLES) {
+    const got = ask(fn, role);
+    const oracle = ask('f() { echo "$1" | sh; }', role);
+    if (got.allow !== oracle.allow) differ.push(`${role}: ${fn} → ${got.allow} ; sh → ${oracle.allow}`);
+  }
+  assert.deepEqual(differ, []);
+});
+
+test('#7021: a remote command, or ssh that does not run stdin, stays as it was', () => {
+  const allowed = [
+    "echo 'gh pr merge 5' | ssh host cat",
+    "echo 'gh pr merge 5' | ssh -n host",
+    "echo 'gh pr merge 5' | ssh -f host",
+    "echo 'gh pr merge 5' | ssh -N host",
+    "echo 'gh pr merge 5' | ssh -W localhost:22 jump",
+    'ssh -T git@github.com',
+    'echo hi | ssh -T git@github.com',
+  ];
+  const differ: string[] = [];
+  for (const role of ROLES) for (const command of allowed)
+    if (!ask(command, role).allow) differ.push(`must allow (${role}): ${command} (${ask(command, role).reason})`);
+  for (const role of ROLES.filter((r) => r !== 'lead')) {
+    const command = "ssh host 'gh pr merge 5'";
+    if (ask(command, role).allow) differ.push(`must refuse (${role}): ${command}`);
+    const here = "ssh host <<< 'gh pr merge 5'";
+    if (ask(here, role).allow) differ.push(`must refuse (${role}): ${here}`);
+  }
+  assert.deepEqual(differ, []);
+});
