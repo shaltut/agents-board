@@ -93,7 +93,7 @@ test('successive approval steps each require their own owner answer', async () =
 });
 
 test('a card starting at approval gets a question when it enters the queue', async () => {
-  const sql = await setup([step('signoff', 'approve', null), step('make', 'change', 'build')]);
+  const sql = await setup([step('signoff', 'approve', null, { on_fail: 'make' }), step('make', 'change', 'build')]);
   for (const status of ['next', 'backlog']) {
     const id = (await sql`select cb.task_add('demo', 'proposal', status => ${status}, type => 'feature', actor => 'orch@pc') as id`)[0].id;
     if (status === 'backlog') {
