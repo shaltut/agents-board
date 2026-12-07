@@ -1308,7 +1308,9 @@ show --json` + `cb squad set`, close the Codex lead's pane, and run `cb squad up
 
 ## Squad file: herdr workspace
 
-`cb squad up` and the supervisor open one tab per seat in `<project>-<agent>-<role>-<effort>` on every machine.
+`cb squad up` and the supervisor open one tab per seat in `<prefix>-<agent>-<role>-<effort>` on every machine.
+The prefix defaults to the project name. Set the optional top-level field `"workspace_prefix": "board"` to use
+labels such as `board-codex-builder-med` while keeping the seat's full board identity.
 For example, the builder seats in `demo-codex-builder-med` have tabs such as `b1` and `b2`.
 Medium effort is written `med`. An unspecified effort is `default`. The first seat creates the workspace if needed.
 This placement also applies to older squad files with a machine-level `workspace` label.

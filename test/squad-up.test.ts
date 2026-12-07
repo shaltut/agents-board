@@ -488,6 +488,12 @@ test('#7018: a seat override selects its workspace, and each seat gets a short t
       seats: { '2': { agent: 'codex' as const, model: 'gpt', effort: 'high' } } } } };
   const launches = wantList('demo', sq).map((w) => launchFor('demo', sq, w));
   assert.deepEqual(launches.map((l) => l.workspace), ['demo-claude-builder-med', 'demo-codex-builder-high']);
+  const prefixed = { ...sq, workspace_prefix: 'board' };
+  const overridden = wantList('claude-board', prefixed).map((w) => launchFor('claude-board', prefixed, w));
+  assert.deepEqual(overridden.map((l) => [l.workspace, l.tabLabel, l.name]), [
+    ['board-claude-builder-med', 'b1', 'claude-board-B1@dev-vps'],
+    ['board-codex-builder-high', 'b2', 'claude-board-B2@dev-vps'],
+  ]);
   const f = fake((c) => c.args[0] === 'workspace' ? wsList(['w1', 'demo-claude-builder-med']) : c.args[0] === 'tab' ? paneOut('p1') : undefined);
   assert.ok(startOne(launches[0]!, f.run).ok);
   const tab = f.calls.find((c) => c.args[1] === 'create')!;

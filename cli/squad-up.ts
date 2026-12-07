@@ -22,7 +22,7 @@ type Role = { count?: number | Record<string, number>; model: string; machine: s
 type Repo = { home: boolean; paths: Record<string, string> };
 // protected (#3746): branch names or * globs; each session's pane gets CB_PROTECTED_BRANCHES, read by the push hook
 export type Squad = { machines: Record<string, Machine>; roles: Record<string, Role>; repos?: Record<string, Repo>;
-  areas: (string | { name: string; repo: string })[]; supervise?: boolean; protected?: string[] };
+  areas: (string | { name: string; repo: string })[]; supervise?: boolean; protected?: string[]; workspace_prefix?: string };
 // seatKey: the lead 1, an owner its area, builders and reviewers <repo>:<n> in a squad with repos, else the number
 // (as cb.squad_set saves seats and cb._expected_model reads them)
 export type Want = { name: string; role: string; area?: string; repo: string; seatKey: string };
@@ -143,7 +143,7 @@ export function launchFor(project: string, squad: Squad, w: Want, first: 'next' 
     ? `. Repos: ${Object.entries(repos).filter(([, r]) => r.paths[machine]).map(([k, r]) => `${k} ${r.paths[machine]}`).join(', ')}` : '';
   return {
     ...w, agent, model, ...(effort ? { effort } : {}), ...(fallback ? { fallback } : {}), machine, herdr: mc.herdr, board: mc.board, cwd: repos[w.repo]?.paths[machine] ?? '',
-    workspace: `${project}-${agent}-${w.role}-${effort === 'medium' ? 'med' : effort ?? 'default'}`,
+    workspace: `${squad.workspace_prefix ?? project}-${agent}-${w.role}-${effort === 'medium' ? 'med' : effort ?? 'default'}`,
     tabLabel: (w.name.startsWith(project + '-') ? w.name.slice(project.length + 1) : w.name).split('@')[0]!.toLowerCase(),
     // CB_PROTECTED_BRANCHES last: the pane-making call ends with it, as before #4002
     // CB_CAPS (#6854): the library's capabilities, which the guard reads before its own built-in table
