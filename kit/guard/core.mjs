@@ -7007,7 +7007,7 @@ function positionalCode(text, script = false, scope = null) {
   const segments = [...command.matchAll(SEGMENT)];
   if (generated && (command.includes('|') || command.includes('<'))) {
     const fed = stdinFed(command, segments);
-    if (segments.some(([seg], k) => (fed(k, true) || seg.includes('<')) && sourcesInput(seg))) return ARG_CODE;
+    if (segments.some(([seg], k) => (fed(k, true) || ((script || definition) && seg.includes('<'))) && sourcesInput(seg))) return ARG_CODE;
   }
   if (!script && !definition) return null;
   // Every part of a loaded script with a definition inherits its whole-script input rule.
