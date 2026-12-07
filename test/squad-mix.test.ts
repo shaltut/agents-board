@@ -101,3 +101,19 @@ test('cb squad up reads the project\'s switch (squad_backup_on), and only a true
   assert.match(await up([]), /^⚠ reviewer: 2 of 2/, 'only true counts');
   assert.match(await up(true), /^start /);
 });
+
+test('rv463 MEDIUM: a role from the library (#6854) is walked too, after the built-ins', async () => {
+  const { setLibrary, BUILTIN_LIBRARY } = await import('../cli/roles.ts');
+  setLibrary([...BUILTIN_LIBRARY, { name: 'security', caps: ['review'], scope: 'project', letter: 'S', model: 'opus' }]);
+  try {
+    const w = mixWarnings(sq({
+      security: { count: 3, agent: 'agy', model: 'g', machine: 'shaltoot' },
+      reviewer: { count: 2, agent: 'agy', model: 'g', machine: 'shaltoot' },
+    }));
+    assert.equal(w.length, 2);
+    assert.match(w[0], /^⚠ reviewer: 2 of 2 seats run on agy/);
+    assert.match(w[1], /^⚠ security: 3 of 3 seats run on agy with no fallback off it, so one agy quota stops 3 security seats at once\./);
+    // one seat of a custom role is not a group
+    assert.deepEqual(mixWarnings(sq({ security: { count: 1, agent: 'agy', model: 'g', machine: 'shaltoot' } })), []);
+  } finally { setLibrary(null); }
+});

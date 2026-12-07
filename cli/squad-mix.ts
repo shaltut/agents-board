@@ -2,11 +2,12 @@
 // out (5 Dec: all 12 agy reviewers of one project stopped at once). cb squad show, set and up print a warning with how
 // many and a suggested mix; nothing refuses.
 // Pure, so it is tested without a board.
+import { libraryRoles } from './roles.ts';
 import { seatSpec, wantList, type Squad } from './squad-up.ts';
 
 type Pick = { agent: string; model: string; effort?: string };
 const PROVIDER_AGENTS = new Set(['opencode', 'opencode2', 'pi']);
-// reviewers first: a stopped review line holds every merge
+// reviewers first: a stopped review line holds every merge; then the other built-ins, then the roles Ahmed added to the library (#6854)
 const ORDER = ['reviewer', 'builder', 'qa', 'investigator', 'architect', 'owner', 'lead'];
 
 /** The quota a seat spends: a subscription CLI's login (claude, codex, agy), or for an agent that takes provider/model
@@ -27,7 +28,7 @@ export function mixWarnings(squad: Squad, backup = false): string[] {
   // rather than failing the show, set or up it is printed by
   try { seats = wantList('p', squad).map((w) => ({ w, spec: seatSpec(squad, w) })); } catch { return []; }
   const out: string[] = [];
-  for (const role of ORDER) {
+  for (const role of [...ORDER, ...libraryRoles().map((r) => r.name).filter((n) => !ORDER.includes(n))]) {
     const mine = seats.filter((s) => s.w.role === role);
     // a seat with a fallback on another pool, with backup on, has a way out. The others are stuck together, by pool:
     // one seat's way out does not save the rest. unused: stuck seats whose fallback off the pool waits on backup
@@ -39,7 +40,7 @@ export function mixWarnings(squad: Squad, backup = false): string[] {
       g.n++; if (off) g.unused++;
       stuck.set(pool, g);
     }
-    const many = role === 'qa' ? 'QA seats' : `${role}s`;
+    const many = role === 'qa' ? 'QA seats' : ORDER.includes(role) ? `${role}s` : `${role} seats`;
     for (const [pool, g] of [...stuck.entries()].filter(([, g]) => g.n >= 2).sort((a, b) => b[1].n - a[1].n)) {
       const why = g.unused ? ' in use' : '', note = g.unused
         ? ' Their fallback is used only with automatic backup on in a supervised squad (Project settings), and it is off here.' : '';

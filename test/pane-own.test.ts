@@ -110,12 +110,23 @@ test('with no process id (session only), the session moves the seat only to the 
   assert.deepEqual(ownPane({ pane: 'w5:p5', kind: 'claude', self: s, run: herdr([claude('w5:p5', S2), claude('w5:p7', OLD)]).run }), { pane: 'w5:p5' });
 });
 
-test('when herdr cannot tell (not answering, no identity, a pane it no longer lists), the env pane stays as before', () => {
+test('when herdr cannot tell (not answering, no identity, a pane it no longer lists that no pane answers for), the env pane stays as before', () => {
   assert.deepEqual(ownPane({ pane: 'w5:p5', kind: 'claude', self, run: herdr([], { listFails: true }).run }), { pane: 'w5:p5' });
   const none = herdr([claude('w5:p5', S2)]);
   assert.deepEqual(ownPane({ pane: 'w5:p5', kind: 'claude', self: null, run: none.run }), { pane: 'w5:p5' });
   assert.deepEqual(none.calls, [], 'no identity: herdr is not asked');
-  assert.deepEqual(ownPane({ pane: 'w5:p9', kind: 'claude', self, run: herdr([claude('w5:p5', S2, [PID])]).run }), { pane: 'w5:p9' });
+  assert.deepEqual(ownPane({ pane: 'w5:p9', kind: 'claude', self, run: herdr([claude('w5:p5', S2, [42])]).run }), { pane: 'w5:p9' }, 'gone, and no pane runs it: never refused');
+  assert.deepEqual(ownPane({ pane: 'w5:p9', kind: 'claude', self, run: herdr([claude('w5:p5', S2, [42])], { infoFails: true }).run }), { pane: 'w5:p9' });
+});
+
+// #6777: B3@dev-vps's Claude held w5:p7, a pane herdr no longer listed; cb start, cb relay and cb iam bound it there, as the
+// moved-pane rules that would find it again are for agents herdr reaches by name (not Claude)
+test('an env pane herdr no longer lists: the pane that runs this agent process, marked stale (its row is not moved)', () => {
+  const pid = `w7:p${process.pid}`;
+  const h = herdr([claude('w5:p5', S2, [42]), claude(pid, OLD, [PID])]);
+  assert.deepEqual(ownPane({ pane: 'w5:p7', kind: 'claude', self, run: h.run }), { pane: pid, stale: 'w5:p7' });
+  assert.ok(!looked(h.calls).includes('w5:p7'), 'the gone pane is not asked about');
+  assert.deepEqual(currentPane({ machine: `po-${process.pid}`, pane: 'w5:p7', kind: 'claude', cwd: '.', run: herdr([claude(pid, ME, [PID])]).run, self }), { pane: pid, stale: 'w5:p7' });
 });
 
 test('currentPane hands a Claude seat the pane its process runs in, marked stale rather than moved', () => {
