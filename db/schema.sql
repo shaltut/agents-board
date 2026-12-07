@@ -3181,7 +3181,8 @@ end $$;
 
 -- A reviewer's task: tagged review (what the orchestrator does), or titled "Review/Cross-review/Delta review/Re-check ...".
 create function cb._is_review(labels text[], title text) returns boolean language sql immutable as $$
-  select 'review' = any($1) or $2 ~* '^((cross-|delta )?review|re-check)'
+  -- #6714: \M, the end of a word: "Reviewer prompt" and "Reviews page" are not review cards
+  select 'review' = any($1) or $2 ~* '^((cross-|delta )?review|re-check)\M'
 $$;
 
 -- #6714: a PR link in any of its spellings, as "owner/repo#N" (lower case) or "#N" for a bare number; null for anything
@@ -3189,15 +3190,18 @@ $$;
 -- owner/repo#N, surrounding space ignored. cli/tick.ts prRef reads the same spellings.
 create function cb._pr_ref(link text) returns text language sql immutable as $$
   select coalesce(
-    (select lower(m[1]) || '#' || m[2] from regexp_match(trim(link), '^(?:https?://)?(?:www\.)?github\.com/([^/\s]+/[^/\s]+)/pulls?/([0-9]+)(?:[/?#].*)?$', 'i') m),
+    (select lower(m[1]) || '#' || m[2] from regexp_match(trim(link), '^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pulls?/([0-9]+)(?:[/?#].*)?$', 'i') m),
     (select lower(m[1]) || '#' || m[2] from regexp_match(trim(link), '^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)$') m),
     (select '#' || m[1] from regexp_match(trim(link), '^#?([0-9]+)/?$') m))
 $$;
 
 -- PR number from links.pr: "https://github.com/o/r/pull/2800" (any spelling cb._pr_ref reads), "o/r#2800" or "#2800" →
--- 2800; another host's link (Azure DevOps): its trailing number, as before.
+-- 2800; another host's link (Azure DevOps): its trailing number, as before. cb.tick reads it for every open and review card:
+-- the first, one-regex branch answers the canonical spellings (/pull/N, #N, N) alone; cb._pr_ref's three regexes (rv460: tick
+-- took 10 times as long with them on every call) run only for the other spellings.
 create function cb._pr_no(links jsonb) returns text language sql immutable as $$
-  select coalesce(substring(cb._pr_ref($1 ->> 'pr') from '#([0-9]+)$'), substring($1 ->> 'pr' from '([0-9]+)/?$'))
+  select coalesce(substring($1 ->> 'pr' from '(?:/pull/|#|^)([0-9]+)/?$'),
+                  substring(cb._pr_ref($1 ->> 'pr') from '#([0-9]+)$'), substring($1 ->> 'pr' from '([0-9]+)/?$'))
 $$;
 
 -- Some reviewer task (not cancelled) covers this task: same PR, or "#<task id>"/"#<pr>" in its title.
@@ -9553,33 +9557,38 @@ drop function if exists cb.verdict_withdraw cascade;
 
 -- link is that PR: any spelling cb._pr_ref reads (#6714), or a bare "#12"/"12" on a card of the verdict's project
 create function cb._is_pr_link(link text, repo text, pr int, proj text, link_project text) returns boolean language sql immutable as $$
-  select coalesce(cb._pr_ref(link) = lower(repo) || '#' || pr or (cb._pr_ref(link) = '#' || pr and link_project = proj), false)
+  -- the number is in the text of every spelling: the cheap test first (a CASE keeps the order) spares the regexes of cb._pr_ref on
+  -- the thousands of cards that link another PR (rv460: _pr_builders took 8 times as long without it)
+  select case when strpos(coalesce(link, ''), pr::text) = 0 then false
+    else coalesce(cb._pr_ref(link) = lower(repo) || '#' || pr or (cb._pr_ref(link) = '#' || pr and link_project = proj), false) end
 $$;
 
 -- #6670: the cards that once linked a PR, found from the history (tasks_history writes pr_link when a link changes)
 create index if not exists events_pr_link on cb.events (task_id) where data ? 'pr_link';
 
 -- #6714: whoever held a part at build or was its crew builder, kept after the part moves on or its crew changes
+-- with the PR link the part had then (pr, '' when none yet): a part relinked to another PR, or deleted, does not free its builder
 create table if not exists cb.part_builders (
   task_id bigint not null references cb.tasks(id) on delete cascade,
   repo    text not null,
   actor   text not null,
+  pr      text not null default '',
   at      timestamptz not null default now(),
-  primary key (task_id, repo, actor)
+  primary key (task_id, repo, actor, pr)
 );
 drop function if exists cb.part_builders_log cascade;
 create function cb.part_builders_log() returns trigger language plpgsql as $$
 begin
-  insert into cb.part_builders (task_id, repo, actor)
-  select new.task_id, new.repo, b from unnest(array[case when new.stage = 'build' then new.assignee end, new.crew ->> 'build']) b
+  insert into cb.part_builders (task_id, repo, actor, pr)
+  select new.task_id, new.repo, b, coalesce(new.pr, '') from unnest(array[case when new.stage = 'build' then new.assignee end, new.crew ->> 'build']) b
    where b is not null
   on conflict do nothing;
   return null;
 end $$;
 create or replace trigger task_parts_builders after insert or update on cb.task_parts for each row execute function cb.part_builders_log();
 -- the parts as they stand when this first runs (idempotent)
-insert into cb.part_builders (task_id, repo, actor)
-select p.task_id, p.repo, b from cb.task_parts p, unnest(array[case when p.stage = 'build' then p.assignee end, p.crew ->> 'build']) b
+insert into cb.part_builders (task_id, repo, actor, pr)
+select p.task_id, p.repo, b, coalesce(p.pr, '') from cb.task_parts p, unnest(array[case when p.stage = 'build' then p.assignee end, p.crew ->> 'build']) b
  where b is not null
 on conflict do nothing;
 
@@ -9611,8 +9620,11 @@ create function cb._pr_builders(repo text, pr int, proj text, card bigint) retur
       from cb.task_parts p join cb.tasks t on t.id = p.task_id
      where cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
     union all
-    select pb.actor from cb.part_builders pb join cb.task_parts p on p.task_id = pb.task_id and p.repo = pb.repo join cb.tasks t on t.id = p.task_id
-     where cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)) x
+    -- the PR the part linked when its builder held it; none then: the part's link now
+    select pb.actor from cb.part_builders pb join cb.tasks t on t.id = pb.task_id
+     where cb._is_pr_link(pb.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)
+        or (pb.pr = '' and exists (select 1 from cb.task_parts p where p.task_id = pb.task_id and p.repo = pb.repo
+                                    and cb._is_pr_link(p.pr, _pr_builders.repo, _pr_builders.pr, _pr_builders.proj, t.project)))) x
 $$;
 
 -- Record a verdict. The owner (his dashboard) records any kind; every other actor is a seat of the verdict's project

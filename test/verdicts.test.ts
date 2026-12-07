@@ -401,3 +401,43 @@ test('#6714: crew and part history: a cleared crew builder, a part\'s holder at 
   // R1 never built it
   assert.equal((await add(sql, 'GO', 'R1@m', { task: Number(rv) })).actor, 'R1@m');
 });
+
+// ---------------------------------------------------------------- #6714 (PR 467 review follow-ups)
+test('#6714: a part\'s builder stays a builder of the PR the part linked, after the part is relinked or deleted', async () => {
+  const sql = await db();
+  await seed(sql);
+  const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
+    assignee => 'R1@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R1@m') as id`;
+  await sql`select cb.iam('m', 'r3', 'R3@m', 'demo', role => 'reviewer')`;
+  await sql`select cb.iam('m', 'r4', 'R4@m', 'demo', role => 'reviewer')`;
+  const [{ id: other }] = await sql`select cb.task_add(project => 'demo', title => 'two repos', status => 'review', actor => 'B1@m') as id`;
+  await sql`insert into cb.task_parts (task_id, repo, stage, status, assignee, pr) values (${other}, 'api', 'build', 'in_progress', 'R3@m', ${URL + '12'})`;
+  await sql`insert into cb.task_parts (task_id, repo, stage, status, assignee, pr) values (${other}, 'web', 'build', 'in_progress', 'R4@m', ${URL + '12'})`;
+  // the part's PR link moved to another PR, and the other part was deleted: both held PR 12 at build
+  await sql`update cb.task_parts set pr = ${URL + '99'} where task_id = ${other} and repo = 'api'`;
+  await sql`delete from cb.task_parts where task_id = ${other} and repo = 'web'`;
+  await assert.rejects(add(sql, 'GO', 'R3@m', { task: Number(rv) }), /R3@m built acme\/app#12/, 'relinked part');
+  await assert.rejects(add(sql, 'GO', 'R4@m', { task: Number(rv) }), /R4@m built acme\/app#12/, 'deleted part');
+  // and not of PR 99 by the old link: R3 built PR 99 now, R4 never did
+  assert.deepEqual((await sql`select cb._pr_builders('acme/app', 99, 'demo', null) as b`)[0].b, ['R3@m']);
+});
+
+test('#6714: a title that only starts with "review" (Reviewer prompt, Reviews page) is not a review card', async () => {
+  const sql = await db();
+  const card = await seed(sql);
+  const [{ id: rv }] = await sql`select cb.task_add(project => 'demo', title => 'Review #12', status => 'in_progress', labels => '["review"]',
+    assignee => 'R1@m', links => ${sql.json({ pr: URL + '12' })}, actor => 'R1@m') as id`;
+  for (const [title, review] of [['Reviewer prompt: shorter', false], ['Reviews page: filter', false], ['Review #12', true], ['Cross-review #12 (R1)', true],
+    ['Delta review 12', true], ['review: totals', true], ['Re-check #12', true], ['Review', true]] as const)
+    assert.equal((await sql`select cb._is_review('{}', ${title}) as r`)[0].r, review, title);
+  // so a builder whose card is titled like that still built the PR
+  await sql`update cb.tasks set assignee = 'R2@m', title = 'Reviews page: redesign' where id = ${card}`;
+  await assert.rejects(add(sql, 'GO', 'R2@m', { task: Number(rv) }), /R2@m built acme\/app#12/);
+});
+
+test('#6714: a PR link names its repo with the characters GitHub allows, nothing else', async () => {
+  const sql = await db();
+  const ref = async (s: string) => (await sql`select cb._pr_ref(${s}) as r`)[0].r;
+  assert.equal(await ref('https://github.com/Acme/my-app.v2_x/pull/12'), 'acme/my-app.v2_x#12');
+  for (const s of ['https://github.com/ac me/app/pull/12', 'https://github.com/acme/app$x/pull/12', 'https://github.com/acme/app/extra/pull/12']) assert.equal(await ref(s), null, s);
+});
