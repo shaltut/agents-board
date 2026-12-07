@@ -1468,7 +1468,7 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     if (/^\|&?\n*$/.test(gap)) piped[k] = into[k + 1] || piped[k + 1];
     else if (gap === '&' && /[<>]$/.test(m[0])) piped[k] = piped[k + 1];
   }
-  let lastMiss, lastMissFed;
+  const misses = [new Set(), new Set()];
   for (const [k, { raw, name, grouped }] of segs.entries()) {
     const w = raw.map(unquote);
     if (grouped.size) w.grouped = grouped; // #6928 (only then: most segments have none)
@@ -1494,14 +1494,15 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
         if (at > 0) runs = `_ ${runs.slice(at)}`;
         const innerFed = piped[k] || fed || feeds(k);
         // The same quoted script in this scan has the same words. Reuse only a walk that never called the rule.
-        if (runs === lastMiss && innerFed === lastMissFed) continue;
+        const missed = misses[innerFed ? 1 : 0];
+        if (missed.has(runs)) continue;
         let matched = false;
         const inner = scanCommands(runs, names, (words, index) => {
           matched = true;
           return fn(words, index);
         }, quoted, isHit, true, innerFed);
         if (inner) return inner;
-        if (!matched) { lastMiss = runs; lastMissFed = innerFed; }
+        if (!matched && missed.size < 64) missed.add(runs);
       }
     }
     // the segment as written, for a rule that must see what the words drop (#6635: a ( before a word)
