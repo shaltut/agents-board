@@ -8959,6 +8959,11 @@ const DQ_OR_SQ = /'[^']*'?|"(?:\\[\s\S]|[^"\\])*"?/g;
 // substitution fails on its lone quote and the line still runs, as do the lines after. Read with each such substitution (one
 // holding a quote, outside single quotes) spelled as a plain word of its length, so a quote in it no longer pairs with one on a
 // later line. A word, not an empty substitution: that reads as a name the shell fills in (#6622, #5161 rows). One pass: linear
+// a quote the body itself leaves open (an odd count of one kind, escaped ones aside): only then can it pair with a later one
+function unpairedQuote(body) {
+  const plain = body.replace(/\\[\s\S]/g, '');
+  return (plain.split("'").length - 1) % 2 === 1 || (plain.split('"').length - 1) % 2 === 1;
+}
 function bashBackticksBlanked(text) {
   let out = '', from = 0, q = '';
   for (let i = 0; i < text.length; i++) {
@@ -8969,7 +8974,7 @@ function bashBackticksBlanked(text) {
       let j = i + 1;
       while (j < text.length && text[j] !== '\x60') j += text[j] === '\\' ? 2 : 1;
       if (j >= text.length) break; // never closed: bash refuses the line
-      if (/['"]/.test(text.slice(i + 1, j))) { out += text.slice(from, i) + text.slice(i, j + 1).replace(/[^\n]/g, '_'); from = j + 1; }
+      if (unpairedQuote(text.slice(i + 1, j))) { out += text.slice(from, i) + text.slice(i, j + 1).replace(/[^\n]/g, '_'); from = j + 1; }
       i = j;
       continue;
     }
