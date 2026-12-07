@@ -213,5 +213,5 @@ test('a role that is not built in is judged by CB_CAPS, which the shim passes to
   const seat = (caps?: string) => ({ CB_ROLE: 'scribe', CB_AGENT: 'cursor', ...(caps === undefined ? {} : { CB_CAPS: caps }) });
   assert.equal(run(shell('git commit -m x'), seat('build,write')).stdout, '{}');
   assert.match(reason(run(shell('git commit -m x'), seat('none')).out) ?? '', /^Blocked by role \(scribe\)/);
-  assert.match(reason(run(shell('git commit -m x'), seat()).out) ?? '', /^Blocked by role \(scribe\)/);
+  assert.match(reason(run(shell('git commit -m x'), seat()).out) ?? '', /^Blocked: unknown CB_ROLE "scribe".*no CB_CAPS/);
 });
