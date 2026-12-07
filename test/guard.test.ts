@@ -2727,6 +2727,10 @@ test('#4707 review M1: a lead ssh variable is known only from a plain assignment
     deploy + '\nssh "$VPS" "test -d $DIR"\n']) {
     mustAllow(['bash deploy/copy-to-vps.sh'], 'lead', { readScript: () => script });
   }
+  const checkInput = 'label=$1\nsh -c "printf $label"\n';
+  for (const script of [deploy.replace('\nREMOTE\n', '\n' + checkInput + 'REMOTE\n'), deploy + checkInput]) {
+    mustBlock(['bash deploy/copy-to-vps.sh'], 'lead', { readScript: () => script });
+  }
 });
 
 test('#4707 review: the new reads stay fast on long commands', () => {

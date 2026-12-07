@@ -113,7 +113,8 @@ const CASE_AT = /case[ \t\r\n]/y;
 // #4774: outside quotes, a \ before one of these is a Windows path (cd C:\w\x): both shells read the quoting alike
 const BARE_ESCAPE = /\\[A-Za-z0-9_.-]/y;
 const DELIMITER_END = /(?=[ \t\n;&|<>()]|\r\n)/y;
-function bashReader(text) {
+const QUOTED_DEFAULT = /\$\{\w+:-"[\w ./:-]*"\}/y;
+function bashReader(text, bashFile = false) {
   let i = 0;
   let plainTo = 0; // the line already checked for a #, so many of them on one line are checked once
   const r = {
@@ -135,12 +136,22 @@ function bashReader(text) {
       const startsWord = () => i === 0 || WORD_START.test(text[i - 1]);
       while (i < to && !r.unsure) {
         const c = text[i], quoted = inQuotes(open.at(-1));
+        if (bashFile && !quoted && c === '#' && startsWord()) {
+          const nl = text.indexOf('\n', i);
+          i = nl < 0 ? text.length : nl;
+          continue;
+        }
+        if (bashFile && c === '\\' && (text[i + 1] === '\n' || (quoted && /["$\\]/.test(text[i + 1])))) { i += 2; continue; }
         if (c === '$') {
           const d = text[i + 1];
           if (d === '(') {
             push((quoted ? open.at(-1) === 'g' : !startsWord()) ? 'x' : '('); i += 2; r.starts[i] = 1; continue;
           }
           if (d === '{') {
+            if (bashFile && !quoted) {
+              QUOTED_DEFAULT.lastIndex = i;
+              if (QUOTED_DEFAULT.test(text)) { i = QUOTED_DEFAULT.lastIndex; continue; }
+            }
             PLAIN_PARAM.lastIndex = i;
             if (PLAIN_PARAM.test(text)) i = PLAIN_PARAM.lastIndex; else lost();
             continue;
@@ -208,9 +219,9 @@ function lineIndex(text, re) {
     return e?.at[e.k];
   };
 }
-function replaceHeredocs(text, fn, docs = []) { // docs: filled with the heredocs bash reads, as offsets in the answer
+function replaceHeredocs(text, fn, docs = [], bashFile = false) { // docs: filled with the heredocs bash reads, as offsets in the answer
   const ends = lineIndex(text, END_LINE), closings = lineIndex(text, CLOSING_LINE);
-  const bash = bashReader(text);
+  const bash = bashReader(text, bashFile);
   // whether bash reads the heredoc found at `at` on the line ending at nl, with its body ending where the guard's does
   const isHeredoc = (at, nl, f) => {
     bash.read(at);
@@ -6468,6 +6479,23 @@ const ARG_VALUE = /[$\x60]/;
 const ARG_CODE = 'a shell argument supplies executable code: use a fixed script and pass the arguments to it as data';
 const CALLER_ARG = /\$\{?(?:\d|[@*]|args\b)/i;
 const CALLER_BINDING = /\b\w+\+?=["']?\$\{?(?:\d|[@*]|args\b)/i;
+// Only a standalone ssh invocation of a fixed shell gets a separate assignment scope.
+const REMOTE_SCRIPT = /^[ \t]*ssh(?:[ \t]+(?:[-\w./=]+|"\$\w+"))+[ \t]+<<-?[ \t]*(['"])\w+\1[ \t]*$/;
+function remoteScripts(text) {
+  const bodies = [], docs = [];
+  const local = replaceHeredocs(text, (all, line, id, startsAt) => {
+    if (!REMOTE_SCRIPT.test(line) || !startsAt(0)) return all;
+    const words = line.trim().split(/[ \t]+/);
+    let host = 1;
+    while (words[host]?.startsWith('-')) host += SSH_ARG.has(words[host]) ? 2 : 1;
+    if (!/^(?:bash|sh)$/.test(words[host + 1]) || words[host + 2] !== '-s') return all;
+    const body = all.slice(line.length + 1, all.lastIndexOf('\n'));
+    if (!CALLER_BINDING.test(body)) return all;
+    bodies.push(body);
+    return line + '\n' + id;
+  }, docs, true);
+  return bodies.length && !docs.some(doc => doc.lost) ? [local, ...bodies] : null;
+}
 // Only separate brace functions with a provable closing command boundary. An ambiguous definition keeps the whole-line check.
 function helperParts(text) {
   const head = /(?:^|[;\n])[ \t]*(?:function[ \t]+[\w.-]+(?:[ \t]*\([ \t]*\))?|[\w.-]+[ \t]*\([ \t]*\))[ \t\n]*\{(?=[ \t\n])/gi;
@@ -6503,8 +6531,7 @@ function positionalCode(text, script = false, scope = null) {
     if (binding) {
       // Earlier parts contain no caller bindings. From this assignment onward copies and later uses share the broad check.
       const start = command.lastIndexOf('\n', binding.index - 1) + 1;
-      // A shell select takes a variable name. A function call such as SQL's select count(...) cannot start a select loop.
-      const repeats = /(?:^|[;\n&|(])[ \t]*(?:for|select(?![ \t]+\w+\()|while|until)\b/.test(command.slice(0, start));
+      const repeats = /(?:^|[;\n&|(])[ \t]*(?:for|select|while|until)\b/.test(command.slice(0, start));
       const why = positionalCode(repeats ? command : command.slice(start), true, true);
       if (why) return why;
     }
@@ -7827,11 +7854,17 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       if (bytes > 1024 * 1024) return 'shell scripts exceed the guard read limit (1 MB): split the command';
       const read = readings(text); // #4776: bash drops a script's carriage returns too
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
-      for (const r of read.flatMap((x) => unredirected(x))) {
+      const scopes = text.includes('<<') && shellScript(p, text) ? remoteScripts(text) : null;
+      const views = read.map(view => ({ view, roleRules: true, inputRules: !scopes, remote: false }));
+      scopes?.forEach((part, i) => {
+        for (const view of readings(part)) views.push({ view, roleRules: false, inputRules: true, remote: i > 0 });
+      });
+      for (const { view, roleRules, inputRules, remote } of views) for (const r of unredirected(view)) {
         const inner = innerCommands(stripMessages(r));
         if (inner.length > MAX_SPLIT_STRINGS) return `running ${p.slice(0, 120)}: ${TOO_MANY_STRINGS}`;
         for (const t of [...new Set([r, bareCommands(r), ...inner])].flatMap(withUncommented)) {
-          const why = judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps) ?? positionalCode(t, true);
+          const why = (roleRules ? judgeScriptSeatVars(t) ?? freshEnv(t, hostList, role, vps) : null)
+            ?? (inputRules ? positionalCode(t, true, remote ? true : null) : null);
           if (why) return `running ${p.slice(0, 120)}, whose text is ${why}`;
         }
       }
