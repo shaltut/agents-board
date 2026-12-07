@@ -76,10 +76,10 @@ test('seat prestart check: a ready seat starts its relay (pane and agent), a ref
 
 // Review 98 I1 and L3: relay.ts itself, with a non-Claude agent whose seat never comes up in herdr (a pane no herdr agent
 // is in). agy's own isAlive says alive with no herdr name, so before the fix this relay heartbeated forever. Now it
-// leaves once the start grace (shortened here) ends, and never writes a row for its pane.
+// leaves once the start grace (shortened here) ends. Its first session row is the down mark from relay_exit (#6798).
 const clients: any[] = [];
 after(() => Promise.all(clients.map((c) => c.end())));
-test('relay.ts: an agy relay whose agent never registers leaves after the start grace, with no heartbeat row', { timeout: 60_000 }, async () => {
+test('relay.ts: an agy relay whose agent never registers records only its exit after the start grace', { timeout: 60_000 }, async () => {
   const sql = await freshDb(); clients.push(sql);
   const M = 'testbox', pane = `p-agy-ghost-${process.pid}`, key = seatKey(M, pane);
   const files = ['pid', 'log'].map((x) => join(tmpdir(), `cb-relay-${key}.${x}`));
@@ -93,7 +93,9 @@ test('relay.ts: an agy relay whose agent never registers leaves after the start 
     const log = fs.existsSync(files[1]!) ? fs.readFileSync(files[1]!, 'utf8') : '';
     assert.notEqual(code, 'still running', log);
     assert.match(log, /agent gone; exiting/, log);
-    assert.equal((await sql`select count(*)::int as n from cb.sessions where machine = ${M} and pane = ${pane}`)[0].n, 0, 'no ghost row');
+    const [row] = await sql`select started_at = relay_exit_at as created_on_exit, last_seen > now() - interval '90 seconds' as live, relay_exit
+                              from cb.sessions where machine = ${M} and pane = ${pane}`;
+    assert.deepEqual({ ...row }, { created_on_exit: true, live: false, relay_exit: null });
   } finally {
     if (relay.exitCode === null) relay.kill();
     for (const f of files) fs.rmSync(f, { force: true });
