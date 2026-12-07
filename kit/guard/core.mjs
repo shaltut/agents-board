@@ -2783,7 +2783,10 @@ function secretReadOne(command, shell) {
   }
   // #6375: the pattern of a read-only search names text to find, not a file (grep -n '\.env' a.ts). Only the pattern is set
   // aside, as #4923 does: the files it searches, a -f/--file list and every other command stay as written
-  return cutsOf(sparePatterns(stripped, shell), shell).some((cut) => cut.some(reads)) ? SECRET : null;
+  // #6861 (main, PR 495 review): under PowerShell a quote of the other kind or a curly quote splits a word ('s.key" x' passes
+  // s.key on its own), and a splat (@a) or a comma list (a,b) spreads into more words: then no pattern is set aside here
+  const spreads = (stripped.includes('"') && stripped.includes("'")) || /[‘-‟@,]/.test(stripped);
+  return cutsOf(spreads ? stripped : sparePatterns(stripped, shell), shell).some((cut) => cut.some(reads)) ? SECRET : null;
 }
 // only a value written out plainly: one that runs something ($(cat .env), `cat .env`, $(<.env), a quote) is left to be read
 const ENV_FILE_LITERAL = /--env-file(?:-if-exists)?(?:=|[ \t]+)[\w.\/~:@+,%-]*/g;
@@ -7431,11 +7434,6 @@ function searchSpans(words) {
   const name = words[0].text.toLowerCase(), spans = [];
   // a quote or backslash in a word that is a flag once unquoted (rg --p""re, -\-pre): judged as written
   if (words.some((w) => /["'\\]/.test(w.text) && w.text.replace(/["'\\]/g, '').startsWith('-'))) return null;
-  // #6861 (main, PR 495 review): a quote of the other kind or a curly quote in a word splits it under PowerShell and Windows
-  // PowerShell 5.1 ('s.key" x' passes s.key as a word of its own): judged as written
-  if (words.some((w) => (w.text.includes('"') && w.text.includes("'")) || /[\u2018-\u201f]/.test(w.text))) return null;
-  // (round 2 there: a splat @a or a comma list a,b is an array PowerShell spreads into more words, so the same)
-  if (words.some((w) => w.text.startsWith('@') || (!/^["']/.test(w.text) && w.text.includes(',')))) return null;
   // #6375 review: a pattern given by a flag (-e, -f, --regexp, --file, -Pattern, /c:, /g:) makes every bare word a file searched
   // (grep .env -e KEY reads .env). So bare words wait: only the first, and only when no flag gave one, is the pattern
   let bare = null, flagged = false;
