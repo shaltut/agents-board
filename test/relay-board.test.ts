@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { call } from '../cli/board.ts';
 import { installKey, type Transport } from '../cli/transport.ts';
-import { followStream, nextRead, openRelayBoard, ownSeatName, pingVouch, refusedWords, restartFor } from '../cli/relay-board.ts';
+import { followStream, nextRead, openRelayBoard, ownSeatName, pingVouch, busyGate, refusedWords, restartFor } from '../cli/relay-board.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const SYNTHETIC = `cbk1_0123456789_${'a'.repeat(43)}`;
@@ -198,4 +198,45 @@ test('a delivery mark outlasts a full minute of refusals; a read gives up in tim
   clock = 0;
   await call('answer_delivered', { id: '1', delivered_to: 'W1@boxa' }, own.marks);
   assert.ok(clock >= 60_000, `the mark got through after ${clock} ms`);
+});
+
+test('#6713: a 429\'s Retry-After holds across flushes: check\'s 2 s retry makes no call before it, and the mark goes after', () => {
+  let clock = 0;
+  const gate = busyGate(() => clock, () => 0);
+  const busy = Object.assign(new Error('the board did not take the call (429: too many requests with this key: try again in 60 s)'), { code: 'CB_NOT_RUN', retryAfter: 60 });
+  let calls = 0, faults = 0;
+  // what flushReceipt does on a wakeup: ask the gate first; a refusal closes it and is no fault; check retries in max(2 s, left)
+  const flush = (boardOpenAt: number) => {
+    if (gate.left() > 0) return false;
+    calls++;
+    if (clock < boardOpenAt) { if (!gate.close(busy)) faults++; return false; }
+    return true;
+  };
+  // #1064: an unsaved receipt retries its local write while the gate is closed, with no call to the board
+  let saved = false, writable = false, saves = 0;
+  const save = () => { saves++; if (writable) saved = true; };
+  const flushHeld = () => gate.hold(save);
+  assert.equal(flush(60_000), false);
+  assert.equal(calls, 1);
+  assert.equal(flushHeld(), true);
+  assert.equal(saved, false, 'the disk is still not writable');
+  clock = 1_000; writable = true;
+  assert.equal(flushHeld(), true);
+  assert.ok(saved && calls === 1, 'the receipt is durable during the cooldown, and the board was not called');
+  clock = 0;
+  assert.equal(gate.left(), 60_000);
+  for (clock = 2_000; clock < 60_000; clock += 2_000) assert.equal(flush(60_000), false, `at ${clock} ms`);
+  assert.equal(calls, 1, 'no call to the board before the deadline');
+  assert.equal(Math.max(2000, gate.left()), 2000, 'the last 2 s are the timer\'s own');
+  clock = 60_000;
+  assert.equal(flush(60_000), true);
+  assert.equal(faults, 0);
+  // an error that said no time closes nothing, and a shorter later refusal never shortens the gate
+  assert.equal(gate.close(new Error('read ECONNRESET')), false);
+  assert.equal(gate.close(Object.assign(new Error('503'), { code: 'CB_NOT_RUN' })), false);
+  clock = 0; gate.close(busy); gate.close(Object.assign(new Error('429'), { code: 'CB_NOT_RUN', retryAfter: 4 }));
+  assert.equal(gate.left(), 60_000);
+  assert.ok(busyGate(() => 0, () => 0.999).close(busy));
+  const spread = new Set(Array.from({ length: 40 }, (_, i) => { const g = busyGate(() => 0, () => i / 40); g.close(busy); return g.left(); }));
+  assert.ok(spread.size >= 30, 'forty relays refused together come back at different times');
 });
