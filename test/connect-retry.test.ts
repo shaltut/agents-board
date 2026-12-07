@@ -54,6 +54,33 @@ test('withConnectRetry: a refused statement is sent again with backoff until it 
   assert.equal(sql.end(), 'ended'); assert.deepEqual(sql.binding, { actor: 'W1' });
 });
 
+// #6669: a 429 says when to come back (Retry-After). Every seat of a machine was refused at once, so each waits that and a
+// random spread on top (up to half of it again plus 1 s), not 0.5/1/2/4 s in lockstep; a wait past the budget is not slept
+test('withConnectRetry: a refusal with Retry-After waits that plus a random spread; one past the budget gives up at once', async () => {
+  const busy = (s: number) => Object.assign(new Error(`the board did not take the call (429: try again in ${s} s)`), { code: 'CB_NOT_RUN', retryAfter: s });
+  for (const [r, want] of [[0, 2000], [0.5, 2000 + 1000], [0.9999, 2000 + Math.floor(0.9999 * 2001)]] as const) {
+    const c = clock(), { db } = fake([busy(2), [{ ok: 1 }]]);
+    assert.deepEqual(await withConnectRetry(db, { ...c, random: () => r })`select 1`, [{ ok: 1 }]);
+    assert.deepEqual(c.slept, [want]);
+  }
+  const c = clock(), { db, calls } = fake([busy(11), ['late']]);
+  await assert.rejects(withConnectRetry(db, { ...c, random: () => 0 })`select 1`, (e: any) => e.retryAfter === 11);
+  assert.deepEqual([c.slept, calls.length], [[], 1]);
+});
+
+// review S1 of PR 450: the board's own wait fits the time left and only the spread runs past it (R=60: about half the draws). That
+// waits what is left and tries once more, as main's backoff did at 63.5 s, never a give-up with no second try
+test('withConnectRetry: Retry-After that fits the budget while its spread does not waits the time left and tries again', async () => {
+  const busy = (s: number) => Object.assign(new Error('429'), { code: 'CB_NOT_RUN', retryAfter: s });
+  const c = clock(), { db, calls } = fake([busy(60), [{ ok: 1 }]]);
+  assert.deepEqual(await withConnectRetry(db, { ...c, budgetMs: 75_000, random: () => 0.99 })`select 1`, [{ ok: 1 }]);
+  assert.deepEqual([c.slept, calls.length], [[75_000], 2]);
+  // refused again with nothing left: given up, not slept again
+  const d = clock(), two = fake([busy(60), busy(60), ['late']]);
+  await assert.rejects(withConnectRetry(two.db, { ...d, budgetMs: 75_000, random: () => 0.99 })`select 1`, (e: any) => e.tries === 2);
+  assert.deepEqual([d.slept, two.calls.length], [[75_000], 2]);
+});
+
 test('withConnectRetry: a statement that may have been sent is never sent again', async () => {
   for (const e of [err('ECONNRESET'), err('ETIMEDOUT', 'read'), err('CONNECTION_CLOSED'), err('RELAY_LOST')]) {
     const c = clock(), { db, calls } = fake([e, ['twice']]);
@@ -172,6 +199,25 @@ test('the relay bridge forwards syscall: a connect timeout is retried through it
     const e = await call('resume', { actor: 'W1' }, withConnectRetry(db, clock())).catch((x: any) => x);
     assert.equal(e.code, 'ETIMEDOUT'); assert.equal(e.syscall, 'read');
     assert.equal(outcomes.length, 1, 'not sent again');
+    await db.end();
+  } finally { await stop(); }
+});
+
+// review S2 of PR 450: a seat's cb goes through its relay's bridge; a 429's Retry-After must cross it, or those calls back off in
+// lockstep again (0.5/1/2/4 s) instead of waiting the board's time with a spread
+test('the relay bridge forwards retryAfter: a 429 through it waits the board\'s time plus the spread', async () => {
+  const key = `t6669-${process.pid}`, url = 'postgres://cb@board.invalid:5434/claude_board';
+  const outcomes: any[] = [];
+  const relaySql: any = () => Promise.resolve([]);
+  relaySql.unsafe = () => { const r = outcomes.shift(); return r instanceof Error ? Promise.reject(r) : Promise.resolve(r); };
+  const stop = await serveBridge(relaySql, key, url);
+  try {
+    const db = await openBridge(key, url);
+    assert.ok(db, 'bridge opened');
+    outcomes.push(Object.assign(new Error('the board did not take the call (429)'), { code: 'CB_NOT_RUN', retryAfter: 3 }), [{ result: 'ok' }]);
+    const c = clock();
+    assert.equal(await call('resume', { actor: 'W1' }, withConnectRetry(db, { ...c, random: () => 0.5 })), 'ok');
+    assert.deepEqual(c.slept, [3000 + Math.floor(0.5 * 2501)]);
     await db.end();
   } finally { await stop(); }
 });
