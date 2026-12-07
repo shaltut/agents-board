@@ -10028,7 +10028,7 @@ const SH_BARE_NAME = /(?<![\w$.:{\\/-])[A-Za-z_]\w{0,199}(?![\w.:\\/-])/g;
 // #6946: bash runs a variable's text in command position ($s, after x=1, then, exec ...), through a shell's -c word, a here-string
 // or a pipe into a shell, and through a source of a <( ). SH_VAR_HINT is a cheap first look
 const SH_VAR_HINT = /\$\{?[A-Za-z_@*?#!$0-9-]|<\(/; // (every carrier above reads a variable, or is a source of a <( ))
-const SH_SHELL = /(?<![\w.$\/\\-])(?:ba|z|da|k|mk)?sh(?:\.exe)?(?![\w.\/\\-])/g;
+const SH_SHELL = /(?<![\w.$\/\\-])(?:ba|z|da|k|mk)?sh(?:\.exe)?(?![\w.\/\\-])|(?<!\|)(\|)(?!\|)/g;
 const SH_SOURCE = /(?<![\w.$\/\\-])(?:source|\.)[ \t]+(?=<\()/g;
 // the inside of source <( ) that prints one double-quoted variable and nothing else: echo "$s", printf '%s\n' "$s", printf %s "${s}"
 // the inside of source <( ) that prints one single-quoted text: echo 'unset X', printf '%s\n' 'unset X'
@@ -10228,9 +10228,19 @@ function psCodeStrings(text, freshShell = false, bash = true) {
   }
   const shellAt = refs.length; // (the refs a shell runs as its code: read by the command-position rule for a variable not set)
   for (const m of unmasked.matchAll(SH_SHELL)) {
-    if (inBody[m.index] || !atCommand(unmasked, m.index)) continue; // (sh as an argument runs nothing)
-    carriers.push([m.index, m.index + m[0].length]);
-    let p = m.index - 1;
+    if (inBody[m.index]) continue;
+    const remotePipe = m[1] !== undefined;
+    if (remotePipe) {
+      const start = m.index + 1;
+      if (!sshReadsStdin(t.slice(start, stmtEnd(start)))) continue;
+    } else if (!atCommand(unmasked, m.index)) continue; // (sh as an argument runs nothing)
+    let head = m.index;
+    if (remotePipe) {
+      head++;
+      while (t[head] === ' ' || t[head] === '\t') head++;
+    }
+    carriers.push([head, remotePipe ? head : m.index + m[0].length]);
+    let p = remotePipe ? m.index : m.index - 1;
     while (p >= 0 && (unmasked[p] === ' ' || unmasked[p] === '\t')) p--;
     if (p > 0 && unmasked[p] === '|' && unmasked[p - 1] !== '|') { // piped in: echo "$s" | bash runs the stage before the pipe
       let s = p - 1;
@@ -10238,6 +10248,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
       piped.add(s + 1);
       refsIn(s + 1, p, true);
     }
+    if (remotePipe) continue; // SSH options belong to the client; the remote shell reads the pipe.
     const end = stmtEnd(m.index + m[0].length);
     for (let k = m.index + m[0].length; k < end;) {
       while (k < end && (t[k] === ' ' || t[k] === '\t')) k++;
