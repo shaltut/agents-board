@@ -2,6 +2,7 @@
 import { herdrName, launchFor, runsOn, seatSpec, wantList, type Launch, type Squad, type Want } from './squad-up.ts';
 import type { AgentKind } from './agents/index.ts';
 import { MAC_CAP } from './squad-limits.ts';
+import { leads, roleDef, type LibRole } from './roles.ts';
 
 export type Session = { actor: string; role: string; area: string | null; repo: string; machine: string | null; pane: string | null; live: boolean;
   holds: number; questions: number; jobs: number; asks: number; last_event: string | null; closing: boolean; last_restore: string | null;
@@ -31,7 +32,8 @@ export type State = { project: string; squad: Squad; supervised: boolean;
   // #4593 review 100 F1: of the waiting cards, those kept for an agent (for: labels), by the agents named ("codex",
   // "agy,codex"); shaped as waiting. Absent (an older board): none kept
   kept?: { builder?: Record<string, Kept>; reviewer?: Record<string, Kept>; qa?: Kept; investigator?: Kept; architect?: Kept; owner?: Record<string, Kept> };
-  sessions: Session[] };
+  sessions: Session[];
+  library?: LibRole[] }; // #6854: the role library; waiting and kept then also hold each custom role's counts, shaped by its scope
 export type Kept = Record<string, number>;
 /** #6857: the supervisor's rules a project may set (cb._supervisor_rule_defs): on/off switches and minutes. */
 export type Rules = Partial<{ start: boolean; close: boolean; restore: boolean; restart: boolean; paused: boolean;
@@ -99,14 +101,14 @@ export function onOldSetting(s: Pick<Session, 'agent' | 'model' | 'effort'>, wan
 export function pastSeatNames(project: string, squads: unknown[]): Set<string> {
   const names = new Set<string>();
   for (const sq of squads) {
-    try { for (const w of wantList(project, sq as Squad)) if (w.role !== 'lead') names.add(w.name); } catch {}
+    try { for (const w of wantList(project, sq as Squad)) if (!leads(w.role)) names.add(w.name); } catch {}
   }
   return names;
 }
 /** Whether a tick needs pastSeats: a live or holding non-lead session the squad does not want now. */
 export function mayBeLeaving(state: State, herdrLive: Set<string>): boolean {
   const now = new Set(wantList(state.project, state.squad).map((w) => w.name));
-  return state.sessions.some((s) => s.role !== 'lead' && !now.has(s.actor) && (s.live || s.holds > 0 || herdrLive.has(herdrName(s.actor))));
+  return state.sessions.some((s) => !leads(s.role) && !now.has(s.actor) && (s.live || s.holds > 0 || herdrLive.has(herdrName(s.actor))));
 }
 
 /** #4787: whether a project's seats are checked for a quota stop: it gets work. Its pipeline and supervise switches do
@@ -124,7 +126,7 @@ export function quotaChecks(state: State, herdrStatus: Record<string, string>, h
   const mine = new Set(wantList(state.project, state.squad).map((w) => w.name));
   return state.sessions.filter((s) => {
     const status = statusOf(s) ?? '';
-    return (mine.has(s.actor) || s.role === 'lead' || s.live) && (!s.bound || s.bound === state.project) && !s.closing
+    return (mine.has(s.actor) || leads(s.role) || s.live) && (!s.bound || s.bound === state.project) && !s.closing
       && !herdrDown.has(seatMachine(s)) && (READY.has(status) || status === 'blocked');
   });
 }
@@ -202,7 +204,7 @@ export function planTick(i: TickInput): TickPlan {
     }
     return true;
   };
-  const wanted = wantList(project, squad).filter((w) => w.role !== 'lead');
+  const wanted = wantList(project, squad).filter((w) => !leads(w.role));
   // #4559 slice 3 (Q3018): a project that gets no work only closes. Its squad's seats (this version's and earlier
   // ones'), never the lead, whom nothing would start again, or a hand-started session. A seat is closed once herdr shows
   // it ready and it has been quiet 10 minutes, with the cards it holds (Q3017); its own running job waits for its end,
@@ -211,7 +213,7 @@ export function planTick(i: TickInput): TickPlan {
   if (state.winding_down) {
     const mine = new Set(wanted.map((w) => w.name));
     for (const s of state.sessions) {
-      if (s.role === 'lead' || !(mine.has(s.actor) || i.pastSeats?.has(s.actor))) continue;
+      if (leads(s.role) || !(mine.has(s.actor) || i.pastSeats?.has(s.actor))) continue;
       if (s.bound && s.bound !== project) continue; // it moved to another project and only holds a card here
       if (isLive(s.actor) && !s.closing && !s.jobs_running && !herdrDown.has(machineOf(s.actor)) && safe(s.actor)
         && windDownQuiet(s, state.state_at, now, r)) plan.close.push(s.actor);
@@ -225,7 +227,7 @@ export function planTick(i: TickInput): TickPlan {
   // once idle whatever waits (the work is the new seats'), at most 2 a tick. Busy, or down holding work, it stays and is
   // listed. A hand-started name no squad version generated is never leaving; a dead row holding nothing: ignored
   const wantedNames = new Set(wanted.map((w) => w.name));
-  const leaving = new Set(state.sessions.filter((s) => s.role !== 'lead' && !wantedNames.has(s.actor) && !!i.pastSeats?.has(s.actor)
+  const leaving = new Set(state.sessions.filter((s) => !leads(s.role) && !wantedNames.has(s.actor) && !!i.pastSeats?.has(s.actor)
     && (isLive(s.actor) || s.holds > 0)).map((s) => s.actor));
 
   for (const w of wanted) {
@@ -249,16 +251,15 @@ export function planTick(i: TickInput): TickPlan {
     take(w.name);
   }
 
-  // one want group per role (owners: one per area; builders and reviewers: one per repo)
-  const perRepo = (role: string): role is 'builder' | 'reviewer' => role === 'builder' || role === 'reviewer';
+  // one want group per role (an area role: one per area; a repo role: one per repo), by its library scope (#6854)
+  const perRepo = (role: string) => roleDef(role).scope === 'repo', perArea = (role: string) => roleDef(role).scope === 'area';
+  const W = state.waiting as Record<string, any>, K = (state.kept ?? {}) as Record<string, any>;
   const groups = new Map<string, { role: string; area?: string; repo: string; waiting: number; kept: Kept; names: typeof wanted }>();
   for (const w of wanted) {
     const key = `${w.role}/${w.area ?? ''}/${w.repo}`;
-    const waiting = w.role === 'owner' ? state.waiting.owner[w.area!] ?? 0
-      : perRepo(w.role) ? state.waiting[w.role][w.repo] ?? 0
-      : state.waiting[w.role as 'qa' | 'investigator' | 'architect'] ?? 0;
-    const k = state.kept, kept = (w.role === 'owner' ? k?.owner?.[w.area!] : perRepo(w.role) ? k?.[w.role]?.[w.repo]
-      : k?.[w.role as 'qa' | 'investigator' | 'architect']) ?? {};
+    const sub = perArea(w.role) ? w.area! : perRepo(w.role) ? w.repo : null;
+    const waiting: number = (sub === null ? W[w.role] : W[w.role]?.[sub]) ?? 0;
+    const kept: Kept = (sub === null ? K[w.role] : K[w.role]?.[sub]) ?? {};
     (groups.get(key) ?? groups.set(key, { role: w.role, area: w.area, repo: w.repo, waiting, kept, names: [] }).get(key)!).names.push(w);
   }
   // #4593 review 100 F1: kept work counts only for seats of an agent it names ("agy,codex": either)

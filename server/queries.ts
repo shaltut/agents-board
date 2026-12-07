@@ -151,6 +151,11 @@ export async function sessions(project?: string) {
   return o;
 }
 
+/** #6867: each machine's latest health reading (cb hosts), for the Sessions page. */
+export async function hosts() {
+  return sql`select * from cb.hosts_list()`;
+}
+
 /** The Runners page (#4527): runners, the queue in claim order with why each job waits, running and recent jobs. */
 export async function runners(project?: string) {
   const [{ q }] = await sql`select cb.runner_queue(${project ?? null}) as q`;

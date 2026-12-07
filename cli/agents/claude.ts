@@ -10,6 +10,7 @@ import type { AgentAdapter, AgentState, QuotaSignal, SeatHandle } from './types.
 import { atBannerSpot } from './screen.ts';
 import { claudePreseed } from './trust.ts';
 import { checkedEffort } from './effort.ts';
+import { settingsRole } from '../roles.ts';
 
 export type ClaudeEndpoint = { socket: string; token: string; pid?: number; sessionId?: string; updatedAt: number };
 
@@ -141,13 +142,14 @@ export const claudeAdapter: AgentAdapter = {
 
   // The args after `--` of `herdr agent start <name> --kind claude --pane <pane>`, as cli/squad-up.ts has always sent them.
   buildLaunch(l) {
-    checkRoleSettings(l.role);
+    const settings = settingsRole(l.role); // #6854: the file its library capabilities pick
+    checkRoleSettings(settings);
     const effort = checkedEffort('claude', l.name, l.effort);
     const board = l.board.replace(/[\/]+$/, '');
     const mcp = claudeAdapter.mcpOff(board);
     return {
       kind: 'claude',
-      args: ['--model', l.model, ...(effort ? ['--effort', effort] : []), '--permission-mode', 'bypassPermissions', '--settings', `${board}/kit/permissions/${l.role}.json`, ...mcp.args],
+      args: ['--model', l.model, ...(effort ? ['--effort', effort] : []), '--permission-mode', 'bypassPermissions', '--settings', `${board}/kit/permissions/${settings}.json`, ...mcp.args],
       env: { ...(l.env ?? {}), ...mcp.env },
     };
   },

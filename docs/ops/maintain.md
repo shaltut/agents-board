@@ -855,6 +855,20 @@ Set up, once, on the PC:
      runner.json's counts. On Windows it also reads the excluded port ranges (`netsh int ipv4 show excludedportrange
      protocol=tcp`) once at start and gives no job to a lane with a port in one, saying so in its pane. Keep lane ports
      off the old single-stack ports (55432, 56379, 59000) and any stack you start by hand.
+   - `minFreeMb` (#6673; whole MB, 0-1048576) is the free memory a DB job's stack needs to start. Below it the runner
+     claims no DB job (plain jobs go on), so another runner takes them; `cb jobs` names it on the runner line ("no DB
+     job starts there: 9.6 GB of memory free, it keeps 16 GB free") and the Runners page on its waiting DB jobs. Absent:
+     16384 (16 GB), or a quarter of the machine's memory when that is less; 0 turns the check off; a runner with no DB
+     recipe never checks. While the check is on, a claim round takes one DB job at most, and memory is read again in each
+     DB job's stack turn, as jobs claimed together all saw the same number: under the minimum there, the job goes back to
+     the queue for another runner (its lane is not set aside). Such a hand-back is not one of the job's 3 hand-backs, so
+     low memory never ends a job as an error. Once DB jobs are held, they start again only 1 GB over the minimum, so memory
+     sitting at it does not start and hand back a job every round. A DB job that has waited 30 minutes while its runner
+     held DB jobs that long, with no other live runner for it, tells its requester once. Free memory is the OS's own measure:
+     MemAvailable on Linux, the total less Activity Monitor's used memory on macOS (`vm_stat`), the available physical
+     memory on Windows. Containers' memory is already counted there (on Windows and macOS, Docker Desktop's VM holds it),
+     but a Docker Desktop VM's own memory limit is a separate ceiling the runner does not read. Add the key only once the
+     runner and the supervisor run code that knows it: older code refuses an unknown key in runner.json.
    - Keep lane ports below 32768 (#4417). Docker Desktop binds a published port inside its Linux VM, where 32768-60999
      is the range the kernel hands to outgoing connections, so a fixed port in it is sometimes held by a connection at
      the moment a lane's `up` binds it: `failed to bind host port 0.0.0.0:<port>/tcp: address already in use`, and the
@@ -1505,7 +1519,11 @@ Never on the VPS. The suite truncates whatever database it is given and expects 
 run it on the PC or the Mac against their own test databases (`CB_TEST_DB=claude_board_test`). On the PC each worktree
 tests on its own cluster and port (#4413); stop it (`node db/setup.ts --test --stop` in the worktree) before removing
 the worktree, or its Postgres keeps running and holds the folder (a forced delete under it crashes that cluster). Put
-that step in any worktree clean-up a squad or brief runs. Changing the code is
+that step in any worktree clean-up a squad or brief runs. A cluster nobody uses is also stopped (#6897): every test
+run's setup, at most once in 10 minutes per PC, stops the other worktrees' clusters with no client connected and no test
+run for 30 minutes (`CB_TEST_PG_IDLE_MIN` changes the 30); the next run there starts it again. `node db/setup.ts --test
+--list` shows every running worktree cluster with its idle time; `--reap [minutes] [--dry]` stops the unused ones now.
+The main checkout's 5434 cluster and a runner job's are never touched. Changing the code is
 in [CLAUDE.md](../../CLAUDE.md).
 
 ### The password of the PC's clusters (#4946)
