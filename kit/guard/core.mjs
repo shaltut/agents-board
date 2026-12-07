@@ -8973,6 +8973,9 @@ const PS_QUOTED_CALL = /(?<=^|[\s;({|])[&.][ \t]*(['"])(?:iex|invoke-expression)
 const PS_MODULE = /(?<![\w.-])microsoft\.powershell\.utility\\(?=iex|invoke-expression)/gi;
 // a call by a variable (& $c args): the lead's rule, shared with #6946's bare $s in bash
 const PS_CALL_VAR = /(?<=^|[\s;({|])[&.][ \t]*(?=\$(?:\{|[\w:]))/g;
+const PS_CALL_STR = /(?<=^|[\s;({|])[&.][ \t]*(?=")/g;
+// a variable set through the engine's API, by a name the guard may not see
+const PS_SETS_BY_API = /psvariable|sessionstate|getvariable|setvariable/i;
 // a call operator whose program is an expression or a lookup (& ('ie'+'x') $s, &(gcm i?x) $s): a carrier the guard cannot name
 const PS_CALL_EXPR = /(?<=^|[\s;({|])[&.][ \t]*\$?\(/g;
 // a statement that is one plain assignment (export, local or readonly may stand before a bash one), and what may stand before a carrier
@@ -9029,7 +9032,7 @@ function psLiteral(t, start, end) {
 const createdIn = new Map();
 // the text the carriers run, with what the command sets put in (null: no carrier, or nothing to put in), or PS_UNREAD
 function psCodeStrings(text) {
-  if (!/iex|invoke-expression|eval|::create|newscriptblock|[&.][ \t]*[$(]/i.test(text)) return null;
+  if (!/iex|invoke-expression|eval|::create|newscriptblock|[&.][ \t]*[$("]/i.test(text)) return null;
   // a heredoc body that is message text (cb log 1 <<'EOF') is no carrier: R2 round 1, MEDIUM (quoted text is blanked below)
   const base = text.includes('<<') ? stripMessages(text) : text;
   // a call of iex by its quoted or module-qualified name is iex (& 'iex' $s, Microsoft.PowerShell.Utility\iex $s)
@@ -9137,7 +9140,21 @@ function psCodeStrings(text) {
     const k = m.index + m[0].length, v = PS_VAR_AT.exec(t.slice(k, k + 204));
     if (v) progs.push([k, k + v[0].length, psKey(v[1] ?? v[2]), 'prog']);
   }
+  // R2 round 4, MEDIUM: a double-quoted program the shell fills in (& "${g}h"): a $( ) in it is computed; its variables count as
+  // called ones (the seat's own, or unread), never put in
+  for (const m of t.matchAll(PS_CALL_STR)) {
+    if (unmasked[m.index] !== m[0][0]) continue;
+    const k = m.index + m[0].length, end = spans.get(k);
+    if (end === undefined) continue;
+    for (let i = t.indexOf('$', k); i >= 0 && i < end; i = t.indexOf('$', i + 1)) {
+      if (t[i + 1] === '(') return PS_CALLED;
+      const v = PS_VAR_AT.exec(t.slice(i, i + 204));
+      if (v) { progs.push([i, i + v[0].length, psKey(v[1] ?? v[2]), 'progq']); i += v[0].length - 1; }
+    }
+  }
   if (!carriers.length && !progs.length) return null;
+  const progCount = new Map();
+  for (const p of progs) if (p[3] === 'prog') bump(progCount, p[2]);
   if (progs.length) {
     const at = new Set(refs.map((r) => r[0]));
     for (const p of progs) if (!at.has(p[0])) refs.push(p);
@@ -9170,16 +9187,21 @@ function psCodeStrings(text) {
     }
   };
   let lineRead = false;
-  const edits = [], setsNames = subexpr || PS_SETS_NAME.test(unmasked); // (once: not per variable)
+  const edits = [], setsNames = subexpr || PS_SETS_NAME.test(unmasked), byApi = progs.length > 0 && PS_SETS_BY_API.test(t); // (once: not per variable)
   for (const [a, b, key, kind] of refs) {
     if (PS_CONSTS.has(key)) continue;
     // the text may set the variable itself before it reads it (eval 's=..; eval $s'): never put in, unread
     if (kind === 'sq') return PS_UNREAD;
     // a called variable the line does not set is the seat's own (& $exe args); one set only to a script block ({ .. } or a Create,
     // whose code is read where it is made) runs that block
-    if (kind === 'prog') {
-      const sh = (shAssigns.get(key) ?? 0) + (bare.get(key) ?? 0);
-      if (!setsNames && !sh && (!assigns.get(key) || blocks.get(key))) continue;
+    // R2 round 4: only when the name stands nowhere else outside strings (no foreach ($g in ..), $g, $h = .., $g ??= ..), no setter by name
+    // or API is in the line, and it is no pipeline item ($_, $PSItem)
+    if (kind === 'prog' || kind === 'progq') {
+      if (key === '_' || key === 'psitem') return PS_UNREAD;
+      const alone = !setsNames && !(shAssigns.get(key) ?? 0) && !(bare.get(key) ?? 0) && !byApi
+        && (seen.get(key) ?? 0) === (assigns.get(key) ?? 0) + (progCount.get(key) ?? 0);
+      if (alone && (!assigns.get(key) || blocks.get(key))) continue;
+      if (kind === 'progq') return PS_UNREAD;
     }
     // a command that names IFS anywhere may change how the value splits where it runs (IFS=x; s=gitxpush..; eval $s): R2 round 2
     if (!lineRead) { lineRead = true; if (/(?<![\w$])IFS(?!\w)/.test(t) || !plainLine()) return PS_UNREAD; }

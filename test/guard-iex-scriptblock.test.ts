@@ -227,7 +227,21 @@ test('#6628: & or . of a variable the line sets is judged as the program it name
     const r = ask(c, 'builder', ps);
     if (r.allow || !want.test(r.reason ?? '')) open.push(`${c} -> ${r.allow ? 'allowed' : r.reason}`);
   }
-  for (const c of ['& $exe status', `$exe = 'git'; & $exe status`, '. $PSScriptRoot/x.ps1', '& $env:ComSpec /c dir']) {
+  // R2 round 4: a variable set another way is not the seat's own: unread (or refused by a rule with more to say)
+  for (const c of [
+    `$g, $h = 'gh', 'x'; & $g pr merge 5`,
+    `foreach ($g in 'gh') { & $g pr merge 5 }`,
+    `$g ??= 'gh'; & $g pr merge 5`,
+    `$ExecutionContext.SessionState.PSVariable.Set('g', 'gh'); & $g pr merge 5`,
+    `'gh' | % { & $_ pr merge 5 }`,
+    `switch ('gh') { default { & $PSItem pr merge 5 } }`,
+    `$g = 'g'; & "$($g)h" pr merge 5`,
+    `$g = 'g'; & "\${g}h" pr merge 5`,
+  ]) {
+    const r = ask(c, 'builder', ps);
+    if (r.allow) open.push(`${c} -> allowed`);
+  }
+  for (const c of ['& $exe status', '& "$env:ProgramFiles\\Git\\bin\\git.exe" status', `$exe = 'git'; & $exe status`, '. $PSScriptRoot/x.ps1', '& $env:ComSpec /c dir']) {
     const r = ask(c, 'builder', ps);
     if (!r.allow) open.push(`${c} -> ${r.reason}`);
   }
