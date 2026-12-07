@@ -778,7 +778,11 @@ async function steps(j: JobRow, o: RunOpts, io: Io, log: string, note: { text: s
       // #6697: every test skipped (a DB test without DATABASE_URL), no test file found, or no test at all is not a pass, unless the
       // recipe says such a run is fine (runner.json passIfNothingRan)
       const none = recipe.passIfNothingRan ? null : nothingRan(s);
-      out = none ? { state: 'failed', exit_code: 0, text: `${none} ${s.text}` } : { state: 'passed', exit_code: 0, text: s.text };
+      // #6588: skipped cases among the rest, as the recipe says (runner.json skips); first in the text, ahead of the board's 1000-char cut
+      const skipped = !none && s.skipped > 0 ? recipe.skips : 'pass';
+      out = none ? { state: 'failed', exit_code: 0, text: `${none} ${s.text}` }
+        : skipped === 'fail' ? { state: 'failed', exit_code: 0, text: `${s.skipped} cases skipped: run them under a recipe that provides what they need (a database: itest). ${s.text}` }
+        : { state: 'passed', exit_code: 0, text: skipped === 'warn' ? `PASSED WITH ${s.skipped} SKIPPED. ${s.text}` : s.text };
     }
   } finally {
     await down();

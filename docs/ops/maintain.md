@@ -932,6 +932,10 @@ Set up, once, on the PC:
      `nothing ran: no test ran.`, then the counts. The runner reads counts from node:test, vitest and jest output; a
      recipe whose output holds no counts (lint, build) is not judged. A recipe that may rightly skip everything (a smoke
      that skips off its platform) sets `"passIfNothingRan": true`.
+   - Skipped cases among ones that ran (#6588): a recipe's `"skips"` says what they do. `"pass"` (the default) passes as
+     before; `"warn"` passes with the summary starting `PASSED WITH <n> SKIPPED.`; `"fail"` ends the job failed with exit 0,
+     `<n> cases skipped: run them under a recipe that provides what they need (a database: itest).` A test recipe with no
+     database, over files whose DB cases skip without one, should say `"fail"` or `"warn"`.
 3. After any change to `cli/recipes.ts` or `runner.json`, restart BOTH `cb runner` and `cb supervise`: the supervisor
    validates runner.json with the code it loaded at start.
    Restart the runner by draining it, not by stopping it: `cb runner --drain` (the lead or the owner; it refuses any other seat, and says
