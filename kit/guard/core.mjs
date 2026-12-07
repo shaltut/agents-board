@@ -4942,8 +4942,11 @@ const PY_HEADER = new RegExp(String.raw`(?:^|&&)[ \t]*${PYTHON_SCRIPT}(?![\w.-])
 // decodes the source by it, and UTF-7 writes import os as +AGkAbQBwAG8AcgB0ACAAbwBz-, so no word would be seen (review C1).
 // Python reads a cookie on lines 1 and 2 only; any line is simpler and costs nothing real. encoding="utf-8" in code is no comment
 const PY_COOKIE = /^[ \t\f\v]*#[^\n\r]*coding[:=]|﻿/m;
+// review C2: python reads identifiers as NFKC (fullwidth ｏｓ, bold 𝐨𝐬, _＿class_＿ name os, system and __), so a body with any
+// character outside printable ASCII (tab, CR, LF, FF aside) is read as written. One test, linear
+const PY_NOT_ASCII = /[^\x20-\x7e\t\r\n\f]/;
 function pyRunsNothing(code) {
-  if (PY_COOKIE.test(code)) return false;
+  if (PY_COOKIE.test(code) || PY_NOT_ASCII.test(code)) return false;
   let other = false;
   for (const statement of code.split(/[;\n]/)) {
     if (!/\S/.test(statement) || /^[ \t]*#/.test(statement)) continue;
