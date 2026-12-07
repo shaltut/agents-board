@@ -7493,6 +7493,10 @@ const heldViews = (text, substitutions = false) => {
 // its fenced path in the next (sed '$a x;y' -i ~/.bashrc, tee x\;y ~/.claude/settings.json). A reading of its own holds them, judged as well
 // as the first, never instead (stricter only). One pass; an unclosed quote is left as it is. A newline inside quotes is held too.
 const QUOTED_SEP = /[;&|\n]/g;
+// A quoted string that is itself a command line has real separators in it, judged as commands of their own (bash -c "cp a b; cat x",
+// python -c "a; b", eval "a; b", echo "$(cp a b; cat x)"): holding those together would join the commands it holds (pinned #5086 rows).
+const CODE_ARG = /(?:^|[\s;&|(\/\\])(?:eval|iex|invoke-expression|(?:sh|bash|zsh|dash|ksh|csh|tcsh|fish|su|python[\d.]*|node(?:js)?|deno|bun|perl|ruby|php|lua|pwsh|powershell|cmd)(?:\.exe)?(?:[ \t]+-[\w-]+(?:[ \t]+[^\s"'-][^\s"']*)?)*?[ \t]+-(?:[a-z]*[cer]|command))[ \t]+$/i;
+const codeString = (before, body) => /\$\(|\x60/.test(body) || CODE_ARG.test(before.slice(-120));
 function heldSeparators(text) {
   if (!/[;&|]/.test(text) || !/[\\"']/.test(text)) return text;
   const n = text.length;
@@ -7506,7 +7510,8 @@ function heldSeparators(text) {
       let j = i + 1;
       for (; j < n && text[j] !== c; j++) if (c === '"' && text[j] === '\\') j++;
       if (j >= n) { out += text.slice(i); break; } // never closed: the rest is read as it is
-      out += text.slice(i, j + 1).replace(QUOTED_SEP, '_');
+      const piece = text.slice(i, j + 1);
+      out += codeString(text.slice(0, i), piece) ? piece : piece.replace(QUOTED_SEP, '_');
       i = j + 1;
     } else { out += c; i++; }
   }
