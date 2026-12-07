@@ -8816,9 +8816,9 @@ begin
 end $$;
 
 -- Move a waiting job (#4527): next, up, down or back. The moved jobs swap the keys they already hold, so no other job's
--- place changes and a job queued later still goes after them. Ahmed moves over the whole queue; a project's lead only
--- among its own project's waiting jobs (Q2982: a lead's move never puts its jobs ahead of another project's). Which
--- lane a DB job gets is still decided at claim time: a moved DB job starts when a lane frees.
+-- place changes and a job queued later still goes after them. Ahmed moves over the whole queue; a project's lead or
+-- architect only among its own project's waiting jobs (Q2982, #6674: that move never puts its jobs ahead of another
+-- project's). Which lane a DB job gets is still decided at claim time: a moved DB job starts when a lane frees.
 create function cb.job_move(id bigint, place text, actor text default null) returns jsonb language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); j cb.jobs; own boolean; ids bigint[]; ks bigint[]; i int; k int; n int;
