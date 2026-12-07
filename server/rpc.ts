@@ -24,6 +24,8 @@ export const RPC_FUNCTIONS = [
   'project_wip_set',
   // closing a card on its own PR's merge (#6644): Ahmed's switch (OWNER_ONLY); the closing itself is the GitHub watch's, never the web's
   'project_close_on_merge',
+  // the supervisor's rules and its live view (#6857): the rule change is Ahmed's (OWNER_ONLY); the two reads are the page's
+  'supervisor_rule_set', 'supervisor_rules_of', 'supervisor_view_of',
 ];
 const SETOF = new Set(['task_claim', 'mine', 'answers_pending', 'task_queue']);
 
