@@ -40,3 +40,40 @@ test('#6969: a real interactive session stays refused, also beside a quoted here
   const wrong = rows.filter((c) => ask(c).allow);
   assert.deepEqual(wrong, []);
 });
+
+// R2 on PR 580: the body is dropped only where the header's command is a known reader of data (a gh message command, cb, or
+// cat/tee into a file with nothing after it). Every other header keeps the body, so a reader of stdin that is not named as a
+// shell, and a file written now and run later, stay refused as they are on main
+test('#6969 R2: a body that is run, by a shell the guard does not name, is kept', () => {
+  const rows = [
+    `tee /tmp/r.sh <<'EOF'\npsql\nEOF\nbash /tmp/r.sh`,
+    `cat > /tmp/r.sh <<'EOF'\npsql\nEOF\nbash /tmp/r.sh`,
+    `. /dev/stdin <<'EOF'\npsql\nEOF`,
+    `source /dev/stdin <<'EOF'\npsql\nEOF`,
+    `source /dev/fd/0 <<'EOF'\npsql\nEOF`,
+    `. /proc/self/fd/0 <<'EOF'\npsql\nEOF`,
+    `pwsh <<'EOF'\npsql\nEOF`,
+    `pwsh -c - <<'EOF'\npsql\nEOF`,
+    `powershell -Command - <<'EOF'\npsql\nEOF`,
+    `cat <<'EOF' | . /dev/stdin\npsql\nEOF`,
+    `cat <<'EOF' | source /dev/stdin\npsql\nEOF`,
+    `cat <<'EOF' | pwsh -Command -\npsql\nEOF`,
+    `perl <<'EOF'\nsystem("psql")\nEOF`,
+    `ruby <<'EOF'\nsystem("psql")\nEOF`,
+    `cat <<'EOF' | python3\nimport os; os.system("psql")\nEOF`,
+  ];
+  const wrong = rows.filter((c) => ask(c).allow);
+  assert.deepEqual(wrong, []);
+});
+
+test('#6969 R2: the data readers stay allowed, also with options and a quoted message', () => {
+  const rows = [
+    `gh pr comment 576 --body-file - <<'E'\n${BODY}E`,
+    `gh issue create --title "x" --body-file - <<'E'\nselect 1\nE`,
+    `cb log 1 "x" <<'E'\nselect 1\nE`,
+    `cat > q.sql <<'E'\nselect 1;\nE`,
+    `tee q.sql <<'E'\nselect 1;\nE`,
+  ];
+  const wrong = rows.filter((c) => !ask(c).allow).map((c) => `${c} :: ${ask(c).reason}`);
+  assert.deepEqual(wrong, []);
+});
