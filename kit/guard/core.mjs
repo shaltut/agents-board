@@ -2841,7 +2841,22 @@ function secretReadOne(command, shell) {
   // #6861 (main, PR 495 review): under PowerShell a quote of the other kind or a curly quote splits a word ('s.key" x' passes
   // s.key on its own), and a splat (@a) or a comma list (a,b) spreads into more words: then no pattern is set aside here
   const spreads = (stripped.includes('"') && stripped.includes("'")) || /[‘-‟@,]/.test(stripped);
-  return cutsOf(spreads ? stripped : sparePatterns(stripped, shell), shell).some((cut) => cut.some(reads)) ? SECRET : null;
+  const cuts = cutsOf(spreads ? stripped : sparePatterns(stripped, shell), shell);
+  // #7001: a message command's file argument is a read too; the command names a secret file, so a value the shell fills in may be it
+  return cuts.some((cut) => cut.some(reads)) || cutsOf(command, shell).some((cut) => cut.some(messageFile)) ? SECRET : null;
+}
+// #7001: gh, git (commit and tag) and cb send the content of the file a flag names to GitHub, git history or the board, so a
+// secret file there is a read, as cat is. The value is the word after the flag (or after =), quotes off. Fail closed: a value
+// the shell fills in ($f, `x`, %f%) counts as the secret the whole command names. -F and -t are git's and gh's, not grep's
+const MESSAGE_CMD = /(?<![\w.$\\/-])(?:(?:gh|cb)(?:\.exe)?(?=\s)|git(?:\.exe)?(?=\s)(?=.*\s(?:commit|tag)\s))/i;
+const MESSAGE_FILE = /(?<=\s)(?:--(?:body-file|file|template|input)|-[FtT])(?:=|[ \t]+)(?:"([^"]*)"|'([^']*)'|([^\s"';&|]*))/gi;
+function messageFile(seg) {
+  if (!MESSAGE_CMD.test(seg)) return false;
+  for (const m of seg.matchAll(MESSAGE_FILE)) {
+    const v = m[1] ?? m[2] ?? m[3] ?? '';
+    if (SECRET_NAME.test(v) || /^[$%!\x60]/.test(v)) return true;
+  }
+  return false;
 }
 // only a value written out plainly: one that runs something ($(cat .env), `cat .env`, $(<.env), a quote) is left to be read
 const ENV_FILE_LITERAL = /--env-file(?:-if-exists)?(?:=|[ \t]+)[\w.\/~:@+,%-]*/g;
