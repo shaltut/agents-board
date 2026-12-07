@@ -8683,7 +8683,13 @@ begin
   with free as (
     select t.* from cb.tasks t
      where t.project = p and t.status = 'next' and nullif(trim(t.assignee), '') is null
-       and cb._pipeline(p) -- #4806: waiting work is counted by stage; with no stages no seat is started for a card
+       and cb._pipeline(p) -- waiting work is counted by stage; with no stages, unstaged below
+  ), unstaged as (
+    -- #6857 (Q4113): with no stages a builder takes any Next card (cb._claimable_role), so each free one that is not
+    -- gated waits for a builder of its repo; reviewer, qa and investigator seats take only cards assigned to them
+    select t.* from cb.tasks t
+     where t.project = p and t.status = 'next' and nullif(trim(t.assignee), '') is null
+       and not cb._pipeline(p) and not cb._gated(t)
   ), design as (
     select f.*, owners and f.labels && areas as covered from free f where f.stage = 'design'
   ), repo_work as (
@@ -8694,6 +8700,8 @@ begin
     union all
     select case when cardinality(rs) > 1 then f.repos[1] else rs[1] end, f.stage, f.labels from free f
      where f.stage in ('build', 'review') and not exists (select 1 from cb.task_parts pt where pt.task_id = f.id)
+    union all
+    select case when cardinality(rs) > 1 then u.repos[1] else rs[1] end, 'build', u.labels from unstaged u
   ), cw as (
         select x.name, x.scope, w.repo as k, w.labels from cb.roles x join repo_work w
             on (w.stage = 'build' and 'build' = any(x.caps)) or (w.stage = 'review' and 'review' = any(x.caps))
