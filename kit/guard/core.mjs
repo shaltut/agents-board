@@ -8362,8 +8362,11 @@ function psEnvSet(text, segs, k, opened) {
 }
 
 /** The interactive session a command opens, as a short name, or null (see above). shell: 'powershell' when the line is. */
+// #6969: the body of a quoted heredoc bash reads is data (a review body quoting select ... or `psql`), unless its header
+// names a shell that runs it (the rules above read such a body as that shell's commands)
 export function stdinSession(command, shell) {
-  const cmd = String(command ?? ''), vars = new Map();
+  const raw = String(command ?? ''), vars = new Map();
+  const cmd = shell === 'powershell' || !raw.includes('<<') ? raw : replaceHeredocs(raw, (all, line, id) => (namesShell(line) ? all : `${line}\n${id}`));
   vars.powershell = shell === 'powershell'; // read at depth 0 only: an inner string may be another shell's
   for (const m of cmd.matchAll(VAR_SET)) vars.set(m[1], m[2].replace(/^(['"])([^]*)\1$/, '$2'));
   return sessionIn(cmd, false, 0, vars);
