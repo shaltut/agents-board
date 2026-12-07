@@ -2,10 +2,11 @@
 // (Linux refused one over 128 KB with E2BIG and four Codex seats got nothing). Pure: no database, no herdr.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PROMPT_MAX_BYTES, promptParts, refuseTooBig, sendInParts, UndeliverableError } from '../cli/agents/herdr-prompt.ts';
+import { PROMPT_MAX_BYTES, partResume, promptParts, refuseTooBig, sendInParts, UndeliverableError } from '../cli/agents/herdr-prompt.ts';
 import { createCodexAdapter } from '../cli/agents/codex.ts';
 import { createAgyAdapter } from '../cli/agents/agy.ts';
 import { createPiAdapter } from '../cli/agents/pi.ts';
+import { createCursorAdapter } from '../cli/agents/cursor.ts';
 import type { AgentAdapter, SeatHandle } from '../cli/agents/types.ts';
 
 const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
@@ -78,7 +79,7 @@ test('sendInParts: in order, stops at a throw, the first unconfirmed result is r
 type Res = { status: number | null; stdout?: string; stderr?: string; error?: Error };
 const seat = (agent: SeatHandle['agent']): SeatHandle => ({ machine: 'testbox', pane: 'p1', herdrName: 'demo-b1', agent });
 const adapters: [string, (run: (m: string | null, a: string[], t?: number) => Res) => AgentAdapter][] = [
-  ['codex', (run) => createCodexAdapter(run as any)], ['agy', (run) => createAgyAdapter(run as any)], ['pi', (run) => createPiAdapter(run as any)]];
+  ['codex', (run) => createCodexAdapter(run as any)], ['agy', (run) => createAgyAdapter(run as any)], ['pi', (run) => createPiAdapter(run as any)], ['cursor', (run) => createCursorAdapter(run as any)]];
 
 for (const [kind, make] of adapters) {
   test(`${kind} deliver: a 200 KB read goes as parts in order, every herdr argument under the cap`, async () => {
@@ -101,5 +102,81 @@ for (const [kind, make] of adapters) {
       ? { status: null, error: Object.assign(new Error('spawnSync herdr E2BIG'), { code: 'E2BIG' }) } : { status: 0 });
     await assert.rejects(adapter.deliver(seat(kind as any), 'SECRET-BODY'),
       (e: any) => e.permanent === true && /E2BIG/.test(e.message) && !/SECRET-BODY/.test(e.message));
+  });
+}
+
+// #6702: what the relay sees when herdr cannot start. The parts are already small, so an E2BIG now means the arguments
+// and the environment together (a bloated environment), not "the text is too big even in parts".
+test('#6702 refuseTooBig: says herdr could not start and why, fits the relay log line, and never blames the text alone', () => {
+  for (const code of ['E2BIG', 'ENAMETOOLONG']) {
+    let msg = '';
+    try { refuseTooBig({ error: Object.assign(new Error('spawn ' + code), { code }) }); } catch (e: any) { msg = e.message; }
+    assert.match(msg, new RegExp(`^herdr could not start \\(${code}\\)`));
+    assert.match(msg, /environment/);
+    assert.match(msg, new RegExp(String(PROMPT_MAX_BYTES)));
+    assert.doesNotMatch(msg, /even in parts|too big for one/);
+    assert.ok(msg.length <= 120, `${msg.length} chars: cli/relay.ts logs the first 120`);
+  }
+});
+
+// #6702: a push that fails part way used to go again from part 1 on every retry, so a seat blocked at part 3 got parts
+// 1 and 2 again on every poll. With a resume state the parts that went through are not sent again.
+test('#6702 sendInParts resume: a retry of the same text starts at the part that failed; another text or seat starts at 1', async () => {
+  const parts = promptParts(bigRead());
+  const state = partResume();
+  const seen: string[] = [];
+  await assert.rejects(sendInParts(bigRead(), false, (p) => { if (seen.length === 2) throw new Error('agent_blocked'); seen.push(p); },
+    { state, seat: 'm/demo-b1' }), /agent_blocked/);
+  assert.deepEqual(seen, parts.slice(0, 2));
+  // the same lines again: parts 3.. only, then the state is spent
+  const again: string[] = [];
+  await sendInParts(bigRead(), false, (p) => { again.push(p); }, { state, seat: 'm/demo-b1' });
+  assert.deepEqual(again, parts.slice(2));
+  const third: string[] = [];
+  await sendInParts(bigRead(), false, (p) => { third.push(p); }, { state, seat: 'm/demo-b1' });
+  assert.equal(third.length, parts.length, 'a finished text leaves nothing to resume');
+  // a failure, then other lines (new messages came): those start at part 1
+  let n = 0;
+  await assert.rejects(sendInParts(bigRead(), false, () => { if (++n === 3) throw new Error('x'); }, { state, seat: 'm/demo-b1' }));
+  const other: string[] = [];
+  await sendInParts(bigRead() + '\nmore', false, (p) => { other.push(p); }, { state, seat: 'm/demo-b1' });
+  assert.equal(other[0], promptParts(bigRead() + '\nmore')[0]);
+  // a failure on one seat never skips parts for another
+  n = 0;
+  await assert.rejects(sendInParts(bigRead(), false, () => { if (++n === 3) throw new Error('x'); }, { state, seat: 'm/demo-b1' }));
+  const elsewhere: string[] = [];
+  await sendInParts(bigRead(), false, (p) => { elsewhere.push(p); }, { state, seat: 'm/demo-b2' });
+  assert.equal(elsewhere.length, parts.length);
+  // an unconfirmed part counts as sent: it may be in the input box, and is never pasted twice
+  n = 0;
+  const unconf = await sendInParts(bigRead(), false, () => { ++n; if (n === 2) return { unconfirmed: 'stalled' }; if (n === 3) throw new Error('x'); },
+    { state, seat: 'm/demo-b1' }).catch((e) => e);
+  assert.ok(unconf instanceof Error);
+  const after: string[] = [];
+  // the retry that finishes the text still returns the first unconfirmed result (the relay warns on it: cli/relay.ts)
+  const warned = await sendInParts(bigRead(), false, (p) => { after.push(p); }, { state, seat: 'm/demo-b1' });
+  assert.deepEqual(after, parts.slice(2));
+  assert.deepEqual(warned, { unconfirmed: 'stalled' });
+  // and the result is spent with the text: the next delivery, or another text after a failure, starts clean
+  assert.equal(await sendInParts(bigRead(), false, () => {}, { state, seat: 'm/demo-b1' }), undefined);
+  n = 0;
+  await assert.rejects(sendInParts(bigRead(), false, () => { ++n; if (n === 1) return { unconfirmed: 'timeout' }; if (n === 2) throw new Error('x'); },
+    { state, seat: 'm/demo-b1' }));
+  assert.equal(await sendInParts(bigRead() + '\nmore', false, () => {}, { state, seat: 'm/demo-b1' }), undefined);
+});
+
+for (const [kind, make] of adapters) {
+  test(`#6702 ${kind} deliver: a retry after a part failed sends each part once, in order`, async () => {
+    const texts: string[] = [];
+    let calls = 0;
+    const adapter = make((_m, a) => {
+      if (a[1] !== 'prompt') return { status: 0 };
+      if (++calls === 4) return { status: 1, stderr: 'agent_blocked' };
+      texts.push(a[3]!);
+      return { status: 0 };
+    });
+    await assert.rejects(adapter.deliver(seat(kind as any), bigRead()), /agent_blocked/);
+    await adapter.deliver(seat(kind as any), bigRead());
+    assert.equal(texts.map((t) => t.replace(HEAD, '').replace(/ $/, '')).join('\n'), bigRead(), 'no part twice, none lost');
   });
 }
