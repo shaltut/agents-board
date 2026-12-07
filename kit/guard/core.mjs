@@ -1312,7 +1312,10 @@ function substitutionsQuoted(text) {
     if (single) { if (c === "'") single = false; continue; }
     if (c === '\\' || c === '`' || c === '#' || (c === '$' && /['({\s]/.test(text[k + 1] ?? ' '))) return false;
     if (c === '"') double = !double;
-    else if (c === "'" && !double) single = true;
+    else if (c === "'" && !double) {
+      if (k && !/[\s;&|(=]/.test(text[k - 1])) return false;
+      single = true;
+    }
   }
   return !single && !double;
 }
