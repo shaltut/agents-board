@@ -65,4 +65,7 @@ test('#6857 5a: a saved flow is a list of steps with unique keys of the six kind
   await bad([{ key: 'a', kind: 'page' }, { key: 'a', kind: 'change' }], /flow_steps/);
   await bad([{ key: 'a', kind: 'dance' }], /flow_steps/);
   await bad([{ key: '', kind: 'page' }], /flow_steps/);
+  // R4: a key is a string; ->> would read [] or 5 as text, so flow_of and the stage trigger would disagree on its type
+  for (const key of [[], {}, 5, true, null]) await bad([{ key, kind: 'page' }], /flow_steps/);
+  await bad([{ key: 'a', kind: ['page'] }], /flow_steps/);
 });

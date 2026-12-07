@@ -4832,8 +4832,10 @@ create function cb.flows_before() returns trigger language plpgsql as $$
 begin
   if jsonb_typeof(new.steps) is distinct from 'array' or jsonb_array_length(new.steps) = 0
      or exists (select 1 from jsonb_array_elements(new.steps) s
-                 where jsonb_typeof(s) is distinct from 'object' or coalesce(trim(s ->> 'key'), '') = ''
-                    or coalesce(s ->> 'kind', '') not in ('page', 'approve', 'change', 'verdict', 'merge', 'check'))
+                 where jsonb_typeof(s) is distinct from 'object'
+                    -- R4: a string, before ->> reads it: [] or 5 would pass as text and the readers would disagree on its type
+                    or jsonb_typeof(s -> 'key') is distinct from 'string' or trim(s ->> 'key') = ''
+                    or jsonb_typeof(s -> 'kind') is distinct from 'string' or s ->> 'kind' not in ('page', 'approve', 'change', 'verdict', 'merge', 'check'))
      or (select count(distinct s ->> 'key') from jsonb_array_elements(new.steps) s) <> jsonb_array_length(new.steps) then
     raise exception 'flow_steps: a flow is a non-empty list of steps, each with its own key and a kind of page, approve, change, verdict, merge or check'
       using errcode = 'check_violation';
