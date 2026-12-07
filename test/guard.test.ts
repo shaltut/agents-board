@@ -2354,6 +2354,7 @@ test('#4813: the one-pass seg/../ fold gives what the regex gave', () => {
 test('long commands stay fast', () => {
   const budget = machineBudget();
   const build = (kb: number): [string, (again: number) => unknown][] => {
+  const n = (count: number) => Math.round(count * kb / 200); // #5227: a case's text shrinks with it, so growth can judge it
   const big = 'git add ' + 'src/feature/file-0000.ts '.repeat(Math.round(8500 * kb / 200)); // about 200 KB
   // both shrink with the case, so a run over its budget under load can be judged by growth (the headers row read 1828 ms of a
   // 1752 ms budget on a loaded runner and, being a fixed size, could not be)
@@ -2386,16 +2387,16 @@ test('long commands stay fast', () => {
     ['#4758, 200 KB of a --flag head with no = and a quote', asBuilder('gh pr edit 1 --' + kb200('a-') + "'x'")],
     ['#4758, 200 KB of short quoted words after a gh edit', asBuilder('gh pr edit 1 ' + kb200("'x' "))],
     // #4834: the heredoc reader marks each place a command may start; a run of ; gives one per character
-    ['#4834, 600 KB of ; on a heredoc line, as a builder', asBuilder(';'.repeat(600000) + " cat > f <<'EOF'\nx\nEOF")],
+    ['#4834, 600 KB of ; on a heredoc line, as a builder', asBuilder(';'.repeat(n(600000)) + " cat > f <<'EOF'\nx\nEOF")],
     // #4823: the stdin-fed walk
     ['#4823, 200 KB of quoted stages piped into sh', asBuilder(kb200("echo 'a sudo' | ") + 'sh')],
     ['#4823, 14,000 different quoted words in one stage piped into sh', asBuilder(Array.from({ length: 14000 }, (_, i) => `'at ${i}'`).join(' ') + ' | sh')],
     ['#4823, 200 KB of segments before a pipe into sh', asBuilder(kb200("echo 'x at';") + 'ls | sh')],
     ['#4823, 200 KB of here-strings', asBuilder(kb200("bash <<< 'at x';"))],
     ['#4823, a pipe and then 200 KB of open braces', asBuilder('echo at |' + kb200(' {') + ' x | sh')],
-    ['#4823, a printf with 100,000 arguments into sh', asBuilder("printf '%s\\n' " + 'x '.repeat(100000) + '| sh')],
-    ['#4823, a 100 KB printf format and 50,000 arguments into sh', asBuilder("printf '" + 'a'.repeat(100000) + "%s' " + 'x '.repeat(50000) + '| sh')],
-    ['#4823, a printf of 20,000 empty fields', asBuilder("printf '" + '%s'.repeat(20000) + "' " + 'x '.repeat(50000) + '| sh')],
+    ['#4823, a printf with 100,000 arguments into sh', asBuilder("printf '%s\\n' " + 'x '.repeat(n(100000)) + '| sh')],
+    ['#4823, a 100 KB printf format and 50,000 arguments into sh', asBuilder("printf '" + 'a'.repeat(n(100000)) + "%s' " + 'x '.repeat(n(50000)) + '| sh')],
+    ['#4823, a printf of 20,000 empty fields', asBuilder("printf '" + '%s'.repeat(n(20000)) + "' " + 'x '.repeat(n(50000)) + '| sh')],
     ['#4823, 200 KB of -c options before a pipe', asBuilder("echo at | bash " + kb200('-x ') + "-c 'ls'")],
     // the kill scan: a ProcessId filter is read once per segment, not once per win32_process / wmic process word; an
     // earlier < feed is a running flag, not a look-back from every by-name lookup
@@ -2404,7 +2405,7 @@ test('long commands stay fast', () => {
     // review #6: names in every segment with no reader; a backtick message is judged unstripped
     ['secret, 200 KB of segments naming .env with no reader, as a builder', asBuilder(kb200('echo .e""nv; '))],
     ['secret, a 200 KB backtick message, as a builder', asBuilder('cb log 1 "`' + kb200('cat a ') + '`"')],
-    ['secrets, 200 KB of one word then .key, as a builder', asBuilder('cat ' + 'a'.repeat(200000) + '.key')],
+    ['secrets, 200 KB of one word then .key, as a builder', asBuilder('cat ' + 'a'.repeat(n(200000)) + '.key')],
     // #4914: the quote-aware cuts read the text once each, whatever the quotes do
     ['secrets, 200 KB of quoted pipes naming .env', asBuilder('ls .env ' + kb200('"a|b" '))],
     ['secrets, 200 KB of open quotes and escapes naming .env', asBuilder('ls .env ' + kb200('"\\"|\' '))],
@@ -2419,7 +2420,7 @@ test('long commands stay fast', () => {
     ['fence, 200 KB of hidden spellings', asBuilder(kb200(`~/.cla""ude ~/.cl\\aude `) + '; cp a b')],
     // #4587: line continuations are joined in one pass; a long run of backslashes is read once, not from each one
     ['fence, 200 KB of continued fence paths', asBuilder(kb200('cat \\\n ~/.claude/settings.json ') + '; cp a b')],
-    ['fence, 200 KB of backslashes then a newline', asBuilder('cat ~/.claude/settings.json ' + '\\'.repeat(200000) + '\n')],
+    ['fence, 200 KB of backslashes then a newline', asBuilder('cat ~/.claude/settings.json ' + '\\'.repeat(n(200000)) + '\n')],
     // PR 96 r2: the seat-variable rule reads each segment once (many env words with options, many removers, many names)
     ['seat vars, 200 KB of env -a words', asBuilder(kb200('env -a -b '))],
     ['seat vars, 200 KB of unset words then a name', asBuilder(kb200('unset x ') + 'CB_ROLE')],
@@ -2433,9 +2434,9 @@ test('long commands stay fast', () => {
     ['#4737, one word of 200 KB of split-name pieces', asBuilder('g' + kb200('`^""') + 'x')],
     ['#4737, 200 KB of g${x} words', asBuilder(kb200('echo g${x}; '))],
     // the PR 135 review: an unclosed substitution before 200 KB of blanks was quadratic (30 s, past the hook's timeout)
-    ['#4737, g, an open substitution and 200 KB of blanks', asBuilder('g$(' + ' '.repeat(200000) + 'x')],
-    ['#4737, echo of an open echo and 200 KB of blanks', asBuilder('echo $(echo ' + ' '.repeat(200000) + 'x')],
-    ['#4737, an open backtick echo and 200 KB of blanks', asBuilder('g`echo ' + ' '.repeat(200000) + 'x')],
+    ['#4737, g, an open substitution and 200 KB of blanks', asBuilder('g$(' + ' '.repeat(n(200000)) + 'x')],
+    ['#4737, echo of an open echo and 200 KB of blanks', asBuilder('echo $(echo ' + ' '.repeat(n(200000)) + 'x')],
+    ['#4737, an open backtick echo and 200 KB of blanks', asBuilder('g`echo ' + ' '.repeat(n(200000)) + 'x')],
     ['#4737, one word of 200 KB of quoted and empty-output pieces', asBuilder('g' + kb200('"$@"$(echo "")`true`${x:-}$""') + 'x')],
     ['#4737, 200 KB of open printf formats', asBuilder(kb200("$(printf '%s ") + kb200('$(echo -n -n '))],
     ['#4737, 200 KB of unclosed $(echo and $\' starts', asBuilder(kb200('$(echo    ') + kb200("$'\\x41 "))],
@@ -2464,7 +2465,7 @@ test('long commands stay fast', () => {
     ['miscount check, 200 KB of heredoc marks on one line, as a builder', asBuilder(kb200('<<a '))],
     ['miscount check, 200 KB quote left open, as a builder', asBuilder('echo "' + kb200('a '))],
     ['miscount check, 200 KB of parentheses, as a builder', asBuilder('grep x ' + kb200('( '))],
-    ['miscount check, 200 KB of newlines after empty parentheses, as a builder', asBuilder('grep x ()' + '\n'.repeat(200000))],
+    ['miscount check, 200 KB of newlines after empty parentheses, as a builder', asBuilder('grep x ()' + '\n'.repeat(n(200000)))],
     ['miscount check, 200 KB of empty parentheses, as a builder', asBuilder('grep x ' + kb200('() \n'))],
     ['miscount check, 200 KB of tabs before heredoc ends, as a builder', asBuilder('x <<-EOF\n' + kb200('\t\t\t\tx\n'))],
     // #4741: a code string is walked once however two readings find it, and its words are read once per level
@@ -2476,10 +2477,10 @@ test('long commands stay fast', () => {
     ['code strings, 200 KB of lone quotes and backslashes, as a builder', asBuilder(kb200('a\\b \' " '))],
     ['code strings, 200 KB of eval after open parentheses after an open quote, as a builder', asBuilder('echo "; ' + kb200('eval x ( '))],
     // two readings of one eval line find two strings at each level, "x <inner>" and "<inner>": the work must not double per level
-    ['code strings, eval of a word and a quoted eval nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'eval x ' + JSON.stringify(c), 'ls ' + 'y '.repeat(50000)))],
-    ['code strings, the same nest after an open quote, as a builder', asBuilder('echo "a”; ' + Array.from({ length: 8 }).reduce<string>((c) => 'eval x ' + JSON.stringify(c), 'ls ' + 'y '.repeat(50000)))],
+    ['code strings, eval of a word and a quoted eval nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'eval x ' + JSON.stringify(c), 'ls ' + 'y '.repeat(n(50000))))],
+    ['code strings, the same nest after an open quote, as a builder', asBuilder('echo "a”; ' + Array.from({ length: 8 }).reduce<string>((c) => 'eval x ' + JSON.stringify(c), 'ls ' + 'y '.repeat(n(50000))))],
     ['code strings, 200 KB of eval after open parentheses, as a builder', asBuilder(kb200('eval x ( '))],
-    ['code strings, quoted -c strings nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'bash -c ' + JSON.stringify(c), 'ls ' + 'x '.repeat(50000)))],
+    ['code strings, quoted -c strings nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'bash -c ' + JSON.stringify(c), 'ls ' + 'x '.repeat(n(50000))))],
     ['code strings, 200 KB of shell -c segments, as a builder', asBuilder(kb200('bash -c "ls"; '))],
     ['code strings, 200 KB of shell options, as a builder', asBuilder('bash ' + kb200('-x ') + '-c ls')],
     ['code strings, 200 KB of rg --pre in one segment, as a builder', asBuilder('rg ' + kb200('--pre cat '))],
@@ -2488,44 +2489,44 @@ test('long commands stay fast', () => {
     ['code strings, a 200 KB cmd option word, as a builder', asBuilder('cmd ' + kb200('/a') + ' x')],
     // bounded by the 16-command cap: each git, gh or az word reads to its segment's end
     ['16 git pushes (the cap), then 100 KB, as a builder', asBuilder('git push origin feat/x '.repeat(16) + tail100KB)],
-    ['16 gh -R (the cap), then 100 KB, as a builder', asBuilder('gh -R x '.repeat(16) + '-R '.repeat(33000))],
+    ['16 gh -R (the cap), then 100 KB, as a builder', asBuilder('gh -R x '.repeat(16) + '-R '.repeat(n(33000)))],
     ['16 az repos pr update (the cap), then 100 KB, as a builder', asBuilder('az repos pr update '.repeat(16) + tail100KB)],
     // PR 77 round 4 (I5): a filled word judges the words after it; a segment judges at most 16 git calls, then blocks
-    ['fence, 140 KB of echo $A log then a fence path, as a builder', asBuilder('echo ' + '$A log '.repeat(20000) + 'opencode.json')],
-    ['fence, 140 KB of $A log after an unknown program then a fence path', asBuilder('caffeinate ' + '$A log '.repeat(20000) + 'opencode.json')],
-    ['fence, 120 KB of $A -c after an unknown program then a fence path', asBuilder('caffeinate ' + '$A -c '.repeat(20000) + 'opencode.json')],
-    ['fence, 140 KB of $A ./x (paths, never git) then a fence path', asBuilder('caffeinate ' + '$A ./x '.repeat(20000) + 'opencode.json')],
+    ['fence, 140 KB of echo $A log then a fence path, as a builder', asBuilder('echo ' + '$A log '.repeat(n(20000)) + 'opencode.json')],
+    ['fence, 140 KB of $A log after an unknown program then a fence path', asBuilder('caffeinate ' + '$A log '.repeat(n(20000)) + 'opencode.json')],
+    ['fence, 120 KB of $A -c after an unknown program then a fence path', asBuilder('caffeinate ' + '$A -c '.repeat(n(20000)) + 'opencode.json')],
+    ['fence, 140 KB of $A ./x (paths, never git) then a fence path', asBuilder('caffeinate ' + '$A ./x '.repeat(n(20000)) + 'opencode.json')],
     ['fence, 200 KB of quoted "$A log" words then a fence path', asBuilder('caffeinate ' + kb200('"$A log" ') + 'opencode.json')],
     // PR 77 round 5 (I1): group ends are found once per segment, so 300 KB of unclosed $( groups inside quotes stays linear
-    ["fence, 300 KB of unclosed $( groups in a quoted word, then a copy, as a builder", asBuilder("echo '" + '$( a '.repeat(60000) + "opencode.json'; cp /tmp/x opencode.json")],
-    ["fence, 300 KB of unclosed ${ groups after a comment, then a copy, as a builder", asBuilder('echo ok # ' + '${ a '.repeat(60000) + 'opencode.json\ncp /tmp/x opencode.json')],
+    ["fence, 300 KB of unclosed $( groups in a quoted word, then a copy, as a builder", asBuilder("echo '" + '$( a '.repeat(n(60000)) + "opencode.json'; cp /tmp/x opencode.json")],
+    ["fence, 300 KB of unclosed ${ groups after a comment, then a copy, as a builder", asBuilder('echo ok # ' + '${ a '.repeat(n(60000)) + 'opencode.json\ncp /tmp/x opencode.json')],
     ['an unterminated quoted heredoc header, then 600 KB', () => check(heredocThen600KB)],
     ['an unterminated quoted heredoc header, then 600 KB, as a builder', asBuilder(heredocThen600KB)],
     ['600 KB of unterminated quoted heredoc headers', () => check(heredocHeaders600KB)],
     ['600 KB of unterminated quoted heredoc headers, as a builder', asBuilder(heredocHeaders600KB)],
     // #4768: the shell reader walks the command once, however deep it nests
-    ['#4768, 100,000 open parens then 8,000 empty heredocs, as a builder', asBuilder('( '.repeat(100000) + "\ncat > a <<'EOF'\nEOF".repeat(8000))],
-    ['#4768, 200 KB of heredoc markers in comments, as a builder', asBuilder("cat > a # <<'EOF'\n".repeat(12000) + 'EOF')],
-    ['#4774, 200 KB of message commands in comments', asBuilder('# cb log 1 "\n'.repeat(15000))],
-    ['#4774, 200 KB of message commands in one comment', asBuilder('# ' + 'cb log 1 '.repeat(22000) + '"x"')],
-    ['#4774, 200 KB of messages, one command each', asBuilder('cb log 1 "a b";'.repeat(13000))],
+    ['#4768, 100,000 open parens then 8,000 empty heredocs, as a builder', asBuilder('( '.repeat(n(100000)) + "\ncat > a <<'EOF'\nEOF".repeat(n(8000)))],
+    ['#4768, 200 KB of heredoc markers in comments, as a builder', asBuilder("cat > a # <<'EOF'\n".repeat(n(12000)) + 'EOF')],
+    ['#4774, 200 KB of message commands in comments', asBuilder('# cb log 1 "\n'.repeat(n(15000)))],
+    ['#4774, 200 KB of message commands in one comment', asBuilder('# ' + 'cb log 1 '.repeat(n(22000)) + '"x"')],
+    ['#4774, 200 KB of messages, one command each', asBuilder('cb log 1 "a b";'.repeat(n(13000)))],
     ['#4777, 200 KB of block comment openers with no end', () => uncommented('echo <#x '.repeat(22000) + '# "')],
     ["#4777, 200 KB of $' with escaped ends", () => uncommented("echo $'\\' ".repeat(20000) + '# "')],
     ['#4777, 200 KB of heredoc openers with no end line', () => uncommented('cat <<EOF # "\n'.repeat(14000))],
-    ['#4777, 200 KB of comments holding a quote', asBuilder("true # it's\n".repeat(17000))],
-    ['#4768, 200 KB of comment lines before a heredoc, as a builder', asBuilder('#\n'.repeat(100000) + "cat > a <<'EOF'\nx\nEOF")],
-    ['#4768, 200 KB of # on one line before a heredoc, as a builder', asBuilder('#'.repeat(200000) + "\ncat > a <<'EOF'\nx\nEOF")],
+    ['#4777, 200 KB of comments holding a quote', asBuilder("true # it's\n".repeat(n(17000)))],
+    ['#4768, 200 KB of comment lines before a heredoc, as a builder', asBuilder('#\n'.repeat(n(100000)) + "cat > a <<'EOF'\nx\nEOF")],
+    ['#4768, 200 KB of # on one line before a heredoc, as a builder', asBuilder('#'.repeat(n(200000)) + "\ncat > a <<'EOF'\nx\nEOF")],
     // #4813: the seg/../ fold started a match after any ( and rescanned the run from each: 27 s, then ALLOW
-    ['#4813, 50,000 nested substitutions, then a path', asBuilder('$('.repeat(50000) + ';' + ')'.repeat(50000) + ' ~/.claude/settings.json')],
-    ['#4813, the same with nothing between', asBuilder('$('.repeat(50000) + ')'.repeat(50000) + ' ~/.claude/settings.json')],
-    ['#4813, a quoted run of substitution openers after a variable', asBuilder('"$X' + '$('.repeat(50000) + '" ~/.claude/settings.json')],
+    ['#4813, 50,000 nested substitutions, then a path', asBuilder('$('.repeat(n(50000)) + ';' + ')'.repeat(n(50000)) + ' ~/.claude/settings.json')],
+    ['#4813, the same with nothing between', asBuilder('$('.repeat(n(50000)) + ')'.repeat(n(50000)) + ' ~/.claude/settings.json')],
+    ['#4813, a quoted run of substitution openers after a variable', asBuilder('"$X' + '$('.repeat(n(50000)) + '" ~/.claude/settings.json')],
     ['#4813, the fold on 200 KB of places a segment may start', () => foldUp('=(:'.repeat(70000) + '/..')],
     ['#4813, the fold on 200 KB of segments, each followed by a name', () => foldUp('a/..x/'.repeat(34000))],
     // #4802: the cut-substitution walk (cutsGitCall) and the clean-piece pattern. Nesting is spaced here; unspaced
     // nesting was slow in fencePath's .. fold, which the #4813 cases above pin
     ['#4802, 200 KB of closed $(a;) words, then a fence path', asBuilder(kb200('$(a;) ') + 'opencode.json')],
     ['#4802, 200 KB of $(a; left open, then a fence path', asBuilder(kb200('$(a;') + ' opencode.json')],
-    ['#4802, 200 KB of nested closed substitutions, then a fence path', asBuilder('$( '.repeat(40000) + ';' + ' )'.repeat(40000) + ' opencode.json')],
+    ['#4802, 200 KB of nested closed substitutions, then a fence path', asBuilder('$( '.repeat(n(40000)) + ';' + ' )'.repeat(n(40000)) + ' opencode.json')],
     ['#4802, 200 KB of a filled word and an option whose bare value never closes', asBuilder(kb200('$A -C $( ') + 'opencode.json')],
     ['#4802, 200 KB of a filled word and a bare backtick value', asBuilder(kb200('$A -C ` ') + 'opencode.json')],
     ['#4798, a filled word then a 200 KB quoted word of $( starts, before a fence path', asBuilder('caffeinate $GIT "' + kb200('$( ') + '" opencode.json')],
@@ -2580,15 +2581,15 @@ test('long commands stay fast', () => {
     ['#5114, one 200 KB unclosed $\' string, as a builder', asBuilder("bash -c $'" + kb200('\\x'))],
     ['#5114, 200 KB of shells each taking the next as an option value, as a builder', asBuilder(kb200('bash -o ') + '-c "ls"')],
     ['#5114, 200 KB of pwsh, cmd and ssh words, as a builder', asBuilder(kb200('pwsh cmd ssh "a" '))],
-    ['#5114, eval of a shell -c string nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'eval bash -c ' + JSON.stringify(c), 'ls ' + 'z '.repeat(50000)))],
+    ['#5114, eval of a shell -c string nested 8 deep around 100 KB, as a builder', asBuilder(Array.from({ length: 8 }).reduce<string>((c) => 'eval bash -c ' + JSON.stringify(c), 'ls ' + 'z '.repeat(n(50000))))],
     // PR 308 final check: the words after a -c string put where it names them
-    ['#5114, 200 KB of arguments named 30,000 times by one -c string, as a builder', asBuilder('bash -c \\"e""cho\\"\' ' + '$@ '.repeat(30000) + "' x " + 'a '.repeat(50000))],
+    ['#5114, 200 KB of arguments named 30,000 times by one -c string, as a builder', asBuilder('bash -c \\"e""cho\\"\' ' + '$@ '.repeat(n(30000)) + "' x " + 'a '.repeat(n(50000)))],
     ['#5114, 200 KB of -c strings after one shell, each naming the words after it, as a builder', asBuilder('bash ' + kb200('-c \'e""cho "$@"\' '))],
     ['#5114, 200 KB of different -c segments with an argument each, as a builder', asBuilder(Array.from({ length: 6000 }, (_, i) => `bash -c 'echo "$1"' x ${i}`).join('; '))],
     // #5112: the fence's first look reads folder names with quotes between their letters
     ['#5112, 200 KB of half-spelled split folder names, as a builder', asBuilder(kb200('.a""g""e"" open""co\\\'\'d '))],
     ['#5112, 200 KB of long quote runs after name starts, as a builder', asBuilder(kb200('.a' + '"'.repeat(2000) + ' o' + "'".repeat(2000) + ' agents' + '\\'.repeat(2000) + ' '))],
-    ['#5112, one dot and 200 KB of quotes, as a builder', asBuilder('echo .' + '"'.repeat(200000))],
+    ['#5112, one dot and 200 KB of quotes, as a builder', asBuilder('echo .' + '"'.repeat(n(200000)))],
     ['#4669, 200 KB of nohup then tmux, as a builder', asBuilder(kb200('nohup ') + 'tmux ls')],
     ['#4669, 200 KB of ssh -p words, as a builder', asBuilder(kb200('ssh -p '))],
     ['#4669, 200 KB of exec words in node -e, as a builder', asBuilder('node -e "' + kb200('exec ') + '"')],
@@ -2604,15 +2605,15 @@ test('long commands stay fast', () => {
     ['#4815, 200 KB of filled words each with an option value, as a builder', asBuilder(kb200('$a -C '))],
     ['#4815, 200 KB of launcher then filled words, as a builder', asBuilder(kb200('timeout $a x '))],
     ['#4815, 200 KB of filled words before a config subcommand, as a builder', asBuilder(kb200('$a config '))],
-    ['#4815, 200 KB of assignments then filled pairs, as a builder', asBuilder('A=1 '.repeat(20000) + kb200('$a $b '))],
-    ['#4826, 200 KB of filled words before unknown words and main, as a builder', asBuilder('A=1 '.repeat(20000) + kb200('$a p ') + ' main')],
+    ['#4815, 200 KB of assignments then filled pairs, as a builder', asBuilder('A=1 '.repeat(n(20000)) + kb200('$a $b '))],
+    ['#4826, 200 KB of filled words before unknown words and main, as a builder', asBuilder('A=1 '.repeat(n(20000)) + kb200('$a p ') + ' main')],
     ['#4742, 200 KB of escaped quotes, as a builder', asBuilder('echo ' + escaped)],
     ['#4742, escaped quotes after a board message', asBuilder('cb log 1 ' + escaped)],
     ['#4742, escaped quotes after a brace', asBuilder('echo {a} ' + escaped)],
     ['#4742, escaped quotes after a fence path', asBuilder('cat ~/.claude/settings.json ' + escaped)],
     ['#4742, escaped quotes after a variable', asBuilder('echo $x ' + escaped)],
-    ['#4742, escaped quotes, one per line', asBuilder('echo ' + '\\"\n'.repeat(66000))],
-    ["#4742, escaped quotes with a quoted 'a' after each", asBuilder('echo ' + "\\\"'a'".repeat(40000))],
+    ['#4742, escaped quotes, one per line', asBuilder('echo ' + '\\"\n'.repeat(n(66000)))],
+    ["#4742, escaped quotes with a quoted 'a' after each", asBuilder('echo ' + "\\\"'a'".repeat(n(40000)))],
     ['#4742, escaped quotes, as a seat with a stdin', () => evaluate({ tool: 'shell', command: 'echo ' + escaped, role: 'builder', stdin: true })],
   ];
   };
