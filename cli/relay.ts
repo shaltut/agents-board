@@ -438,7 +438,8 @@ const sqlPending = new WeakSet<ReceiptMark>();
 const boardBusy = busyGate();
 async function flushReceipt(): Promise<boolean> {
   if (!receipt) return true;
-  if (boardBusy.left() > 0) return false; // the receipt is kept; the caller's timer waits for the gate
+  // the receipt is kept; the caller's timer waits for the gate. The local save needs no board, so it still runs (owner-checked)
+  if (boardBusy.hold(() => { if (!receiptSaved) saveReceipt(receipt!); })) return false;
   const r = receipt, started = Date.now();
   // Each raw attempt is also bounded by RELAY_QUERY_TIMEOUT_MS. No attempt is started past this budget, so even a
   // lost final reply returns within budget + one query deadline. Never restart the paste to retry its marks.

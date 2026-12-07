@@ -212,8 +212,18 @@ test('#6713: a 429\'s Retry-After holds across flushes: check\'s 2 s retry makes
     if (clock < boardOpenAt) { if (!gate.close(busy)) faults++; return false; }
     return true;
   };
+  // #1064: an unsaved receipt retries its local write while the gate is closed, with no call to the board
+  let saved = false, writable = false, saves = 0;
+  const save = () => { saves++; if (writable) saved = true; };
+  const flushHeld = () => gate.hold(save);
   assert.equal(flush(60_000), false);
   assert.equal(calls, 1);
+  assert.equal(flushHeld(), true);
+  assert.equal(saved, false, 'the disk is still not writable');
+  clock = 1_000; writable = true;
+  assert.equal(flushHeld(), true);
+  assert.ok(saved && calls === 1, 'the receipt is durable during the cooldown, and the board was not called');
+  clock = 0;
   assert.equal(gate.left(), 60_000);
   for (clock = 2_000; clock < 60_000; clock += 2_000) assert.equal(flush(60_000), false, `at ${clock} ms`);
   assert.equal(calls, 1, 'no call to the board before the deadline');

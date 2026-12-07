@@ -56,13 +56,20 @@ export function nextRead(e: any, failed: number, random: () => number = Math.ran
  *  a timer that fires sooner (check's 2 s retry) makes no call. close() is false for any other error. */
 export function busyGate(now: () => number = Date.now, random: () => number = Math.random) {
   let until = 0;
+  const left = () => Math.max(0, until - now());
   return {
     close(e: any): boolean {
       if (e?.code !== 'CB_NOT_RUN' || !(e.retryAfter > 0)) return false;
       until = Math.max(until, now() + afterRefusal(e.retryAfter, random));
       return true;
     },
-    left: () => Math.max(0, until - now()),
+    left,
+    /** True while closed, after running save: the local write of a pending receipt needs no board, so it is never held back. */
+    hold(save: () => void): boolean {
+      if (left() <= 0) return false;
+      save();
+      return true;
+    },
   };
 }
 
