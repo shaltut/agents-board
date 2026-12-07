@@ -6,8 +6,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate } from '../kit/guard/core.mjs';
 
-const ask = (command: string, role = 'builder') =>
-  evaluate({ tool: 'shell', command, role, protectedBranches: ['main', 'master'] }) as { allow: boolean; reason?: string };
+const ask = (command: string, role = 'builder', freshShell?: boolean) =>
+  evaluate({ tool: 'shell', command, role, shell: freshShell === undefined ? undefined : 'bash', freshShell, protectedBranches: ['main', 'master'] }) as { allow: boolean; reason?: string };
 const LINE = 'out.push(`${read("a.txt")} of ${total}`);';
 const body = (header: string, ...lines: string[]) => `${header}\n${lines.join('\n')}\nEOF`;
 const JS = ["node <<'EOF'", "node - a.json <<'EOF'", "node --input-type=module - <<'EOF'", "deno <<'EOF'", "bun - <<'EOF'",
@@ -44,4 +44,19 @@ test('#7077: backticks a shell or the interpreter runs, and a string the shell f
   assert.deepEqual(refused.filter((c) => ask(c).allow), []);
   // a force push is refused for the lead too, as typed
   assert.equal(ask(body("node <<'EOF'", 'require("child_process").execSync(`${g} push -f origin feat`);'), 'lead').allow, false);
+});
+
+// R1 on PR 648 (HIGH): only a field that is the program word of the string is read as the script's own program; a field given to
+// a shell, eval, source, env or a pipe into a shell is text the guard cannot read, refused as on main. #7101: the script fills
+// the field (and may set its own environment), so it is never the seat's environment that a fresh shell (Claude, Codex) holds
+test('#7077, #7101: a field handed to a shell, eval, source or env stays refused, in a fresh shell too', () => {
+  const run = (x: string) => body("node <<'EOF'", `require("child_process").execSync(\`${x}\`);`);
+  const refused = ['. ${f}', 'bash -c ${s}', 'sh -c "${s}"', 'echo ${s} | sh', 'env ${p}', 'eval ${s}', 'git status; ${g} pr merge 5',
+    'git status && bash -c ${s}'].map(run);
+  const open: string[] = [];
+  for (const fresh of [false, true]) for (const c of refused) if (ask(c, 'builder', fresh).allow) open.push(`freshShell ${fresh}: ${c.split('\n')[1]}`);
+  assert.deepEqual(open, []);
+  // the field as the program word, and plain arguments, stay allowed in both
+  for (const fresh of [false, true]) for (const x of ['${read("a.txt")} of ${total}', 'git status ${x}', 'echo ${a} done'])
+    assert.equal(ask(run(x), 'builder', fresh).allow, true, `freshShell ${fresh}: ${x}`);
 });

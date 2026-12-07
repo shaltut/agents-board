@@ -5833,7 +5833,8 @@ function scriptPayloads(command, shell) {
 // program word the script computes is no more readable than g + " push", which is not read either). Ruby and perl run a
 // backtick string as a shell command, and a bare delimiter lets bash run the backticks: neither is marked. Only the first
 // heredoc is placed; a text that holds the mark character already is never marked
-const JS_FIELD = '';
+const JS_FIELD = '\uE000';
+const LEAD_FIELD = /^(\s*)\uE000/;
 const JS_HEADER = new RegExp(String.raw`^[ \t]*(?:cd[ \t]+${LITERAL_PATH}[ \t]*&&[ \t]*)?(?:node|deno|bun)(?:\.exe)?(?![\w.-])`);
 function jsBody(text) {
   if (text.includes(JS_FIELD) || !text.includes('\x60')) return null;
@@ -10761,6 +10762,7 @@ function evaluateOne(req) {
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       let unreadVar = false; const psJudged = new Set(); // #6628 (each text with its strings put in judged once)
+      let inScript = 0; // #7101: judging a string a script hands to a shell (every reading below it too)
       const judge = (command, depth, fromScript = false) => {
       stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       // #6920: a line whose shell the hook does not name may be PowerShell too: only a bash line keeps the bash reading alone
@@ -10797,7 +10799,7 @@ function evaluateOne(req) {
         // #6628, #6935: the strings eval, a scriptblock or iex runs, judged as typed. A variable whose text is not in the command is
         // refused last, so a rule with more to say about the command (an interactive session, #4626) says it first
         if (role) {
-          const ps = psCodeStrings(written, freshShell === true, shell !== 'powershell');
+          const ps = psCodeStrings(written, freshShell === true && !inScript, shell !== 'powershell');
           if (ps === PS_UNREAD || ps === PS_CALLED) unreadVar = ps;
           else if (ps !== null && !psJudged.has(ps)) {
             psJudged.add(ps);
@@ -10821,11 +10823,17 @@ function evaluateOne(req) {
       if (fromScript) return null;
       const scripted = scriptPayloads(command, shell);
       if (scripted === null) return block('input', SCRIPT_UNREADABLE);
-      // #7077: a string with a JS template's field is judged twice: with the field as a filled word, $X, by every rule but the
-      // unread-variable one (its verdict is dropped), and with the field as a plain word by every rule
-      const filled = scripted.filter((s) => s.includes(JS_FIELD));
-      const strings = (list, field) => list.map((s) => s.replaceAll(JS_FIELD, field));
-      for (const [list, unread] of [[strings(scripted, 'x'), true], [strings(filled, '$X'), false]]) {
+      // #7077: a JS template's field that is the program word of the string (it starts it) is the script's own program, as
+      // g + " push" is: such a string is judged twice, with that field as a filled word, $X, by every rule but the unread-variable
+      // one (its verdict is dropped), and with it as a plain word by every rule. Any other field (given to a shell, eval, source,
+      // env, a pipe; R1 on PR 648) is $X in both, by every rule
+      const lead = (s, field) => s.replace(LEAD_FIELD, (_m, gap) => gap + field).replaceAll(JS_FIELD, '$X');
+      const led = scripted.filter((s) => LEAD_FIELD.test(s));
+      // #7101: the script fills its fields and may set its own environment, so what it hands a shell is never read as a fresh
+      // shell's (where a variable the line does not set is the seat's own)
+      inScript++;
+      try {
+      for (const [list, unread] of [[scripted.map((s) => lead(s, 'x')), true], [led.map((s) => lead(s, '$X')), false]]) {
         if (!list.length) continue;
         const alone = list.filter((s) => !STANDS_ALONE(s));
         if (alone.length > SCRIPT_ALONE_MAX) return block('input', SCRIPT_UNREADABLE);
@@ -10840,6 +10848,7 @@ function evaluateOne(req) {
           return { ...why, reason: `${why.reason} (a string the script here may hand to a shell: ${JSON.stringify(named.slice(0, 80))})` };
         }
       }
+      } finally { inScript--; }
       return null;
       };
       const verdict = judge(command, 0);
