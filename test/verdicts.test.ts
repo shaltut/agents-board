@@ -105,7 +105,7 @@ test('PASS is QA\'s; WORDS is the words seat\'s (area words, or named WORDS@); t
   for (const k of ['GO', 'PASS', 'WORDS']) assert.equal((await add(sql, k, 'ahmed')).actor, 'ahmed');
   const all = await list(sql, A);
   assert.deepEqual(all.counted, ['GO', 'PASS', 'WORDS']);
-  await assert.rejects(add(sql, 'MAYBE', 'R1@m'), /kind is GO, NO-GO, PASS or WORDS/);
+  await assert.rejects(add(sql, 'MAYBE', 'R1@m'), /kind is GO, NO-GO, PASS, FAIL, LEAD or WORDS/);
   assert.equal((await add(sql, 'nogo', 'R1@m')).kind, 'NO-GO');
 });
 
@@ -203,7 +203,7 @@ test('kinds are read exactly: GO, NO-GO, NOGO, NO GO, PASS, WORDS in any case; G
   const card = await seed(sql);
   for (const k of ['NOGO', 'no go', 'No-Go']) assert.equal((await add(sql, k, 'R1@m')).kind, 'NO-GO', k);
   assert.equal((await add(sql, ' go ', 'R1@m', { task: card })).kind, 'GO');
-  for (const k of ['G-O', 'No_Go', 'NO  GO', 'N-O-G-O', 'GO!']) await assert.rejects(add(sql, k, 'R1@m'), /kind is GO, NO-GO, PASS or WORDS/, k);
+  for (const k of ['G-O', 'No_Go', 'NO  GO', 'N-O-G-O', 'GO!']) await assert.rejects(add(sql, k, 'R1@m'), /kind is GO, NO-GO, PASS, FAIL, LEAD or WORDS/, k);
   const at = fakeGh({ 12: open(A) });
   const bad = runCb(['verdict', 'No_Go', '12', '--repo', 'acme/app', '--sha', A], { CB_ACTOR: 'R1@m', ...at });
   assert.equal(bad.code, 1);
