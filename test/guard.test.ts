@@ -4168,3 +4168,14 @@ test('#6920: where the hook names no shell, a quoted message holding a smart quo
   mustAllow([`cb log 1 'it’s done'`, `cb log 1 "the “fix”"`, `git commit -m "the “fix” lands"`], 'builder', {});
   mustAllow([`cb log 1 'x’; ${W}; '`, `cb log 1 "a ” ; gh pr merge 5 ; “x"`], 'builder', { shell: 'bash' });
 });
+
+// #6971: bash runs rm '-rf' /, "rm" "-rf" "/" and rm \-rf / as rm -rf /: the rule reads an option word with its quotes,
+// backslashes and $'' removed, for every role and both shells
+test('#6971: rm -rf / with its option or every word quoted or escaped is refused', () => {
+  const rows = [
+    "rm '-rf' /", '"rm" "-rf" "/"', "'rm' '-rf' '/'", 'rm "-rf" /', "rm -'rf' /", 'rm -"r"f /', "rm '-r' -f /", "rm -f '-r' /",
+    'rm "--recursive" /', 'rm \-rf /', "rm $'-rf' /", "rm '-rf' ~", 'rm "-rf" "/*"', "rm.exe '-rf' /",
+  ];
+  for (const role of ROLES) for (const shell of ['bash', 'powershell']) mustBlock(rows, role, { shell });
+  mustAllow(["rm '-rf' ./dist", 'rm "-r" build', "rm '-f' /tmp/x.log", 'rm "-rf" "./node_modules"'], 'builder', { shell: 'bash' });
+});
