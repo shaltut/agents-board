@@ -1096,7 +1096,7 @@ begin
   values (p, trim(title), coalesce(body, ''), st, cb.norm_priority(priority),
           l, coalesce(links, '{}'),
           coalesce(cb._norm_assignee(assignee), case when st = 'in_progress' then a end), a, ty, cb.norm_epic(epic),
-          case when staged then 'design' end, case when staged then now() end, cb._check_repos(p, cb._repo_list(repos)), pid)
+          case when staged then cb._flow_first(p) end, case when staged then now() end, cb._check_repos(p, cb._repo_list(repos)), pid)
   returning cb.tasks.id into new_id;
   -- stage => build is the lead's restage, with the same checks (and the note) as cb.stage_set; it reads the repos just stored
   if sg = 'build' then perform cb.stage_set(new_id::text, 'build', why, a); end if;
@@ -5335,6 +5335,32 @@ create function cb._pass_report_for(tid bigint, rp text default null) returns js
    order by l.id desc limit 1
 $$;
 
+-- #6857 slice 5b: the readers of a project's flow (cb.flow_of): a step by its key, the step after it, the first one
+drop function if exists cb._flow_step cascade;
+drop function if exists cb._flow_next cascade;
+drop function if exists cb._flow_first cascade;
+create function cb._flow_step(project text, key text) returns jsonb language sql stable as $$
+  select s from jsonb_array_elements(cb.flow_of(project) -> 'steps') s where s ->> 'key' = key limit 1
+$$;
+create function cb._flow_next(project text, key text) returns text language sql stable as $$
+  select s ->> 'key' from jsonb_array_elements(cb.flow_of(project) -> 'steps') with ordinality x(s, n)
+   where n > (select n2 from jsonb_array_elements(cb.flow_of(project) -> 'steps') with ordinality y(s2, n2) where s2 ->> 'key' = key)
+   order by n limit 1
+$$;
+create function cb._flow_first(project text) returns text language sql stable as $$
+  select cb.flow_of(project) -> 'steps' -> 0 ->> 'key'
+$$;
+-- who passes a step, by its capability, in the words the stages always used
+drop function if exists cb._cap_words cascade;
+create function cb._cap_words(cap text, key text) returns text language sql immutable as $$
+  select case cap when 'design' then format('%s is passed by an owner or architect session', key)
+                  when 'build' then format('%s is passed by a builder session', key)
+                  when 'review' then format('%s is passed by a reviewer session', key)
+                  when 'merge' then 'merging is the lead''s'
+                  when 'qa' then 'checking on dev is a qa session''s'
+                  else format('%s is passed by a session that can %s', key, coalesce(cap, 'act')) end
+$$;
+
 -- The holder hands a card to the next stage. approval is never passed by a session: Ahmed's answer moves it.
 -- A card with parts (#3703) passes one part: build and review the part the actor holds, merge the part repo names.
 create function cb.stage_pass(id text, summary text, links jsonb default '{}', actor text default null, repo text default null, report jsonb default null)
@@ -5342,7 +5368,7 @@ returns text language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); t cb.tasks%rowtype; tid bigint := cb.norm_id(id); r text := cb._role(a);
         lk jsonb := coalesce(links, '{}'); nxt text; hold text; extra jsonb := '{}'; v int; qid bigint; pgbody text; rs text[];
-        pt cb.task_parts%rowtype; rp text := nullif(trim(repo), ''); rep jsonb;
+        pt cb.task_parts%rowtype; rp text := nullif(trim(repo), ''); rep jsonb; st jsonb; kind text; k text;
 begin
   select * into t from cb.tasks x where x.id = tid for update;
   if not found then raise exception 'task #% not found', tid; end if;
@@ -5350,7 +5376,9 @@ begin
     raise exception '%', coalesce(cb._review_words(t.project, a), cb._builder_words(t.project, tid));
   end if;
   if t.stage is null then raise exception '#% is not in the pipeline', tid; end if;
-  if t.stage = 'approval' then
+  -- #6857 5b: the card's step in its project's flow; the step's kind gives what passing it needs
+  st := cb._flow_step(t.project, t.stage); kind := st ->> 'kind';
+  if kind = 'approve' then
     select q.id into qid from cb.questions q where q.approval_for = tid and q.status in ('open', 'answered') order by q.id desc limit 1;
     raise exception 'waiting for Ahmed''s answer on Q%', qid;
   end if;
@@ -5407,15 +5435,20 @@ begin
     select x.stage into nxt from cb.tasks x where x.id = tid;
     return nxt;
   end if;
-  if t.stage = 'design' and not cb._role_can(r, 'design') then raise exception 'design is passed by an owner or architect session'; end if;
-  if t.stage = 'build' and not cb._role_can(r, 'build') then raise exception 'build is passed by a builder session'; end if;
-  if t.stage = 'review' and not cb._role_can(r, 'review') then raise exception 'review is passed by a reviewer session'; end if;
-  if t.stage = 'merge' and not cb._role_can(r, 'merge') then raise exception 'merging is the lead''s'; end if;
-  if t.stage = 'qa' and not cb._role_can(r, 'qa') then raise exception 'checking on dev is a qa session''s'; end if;
+  if st ->> 'cap' is not null and not cb._role_can(r, st ->> 'cap') then raise exception '%', cb._cap_words(st ->> 'cap', t.stage); end if;
   -- merging is the lead's stage: the lead passes it without claiming it first
-  if t.stage <> 'merge' and t.assignee is distinct from a then raise exception '#% is not held by you: claim it first', tid; end if;
+  if kind <> 'merge' and t.assignee is distinct from a then raise exception '#% is not held by you: claim it first', tid; end if;
   if coalesce(trim(summary), '') = '' then raise exception 'summary is required: say in one line what you did'; end if;
-  if t.stage = 'design' then
+  -- the step's crew rule: not passed by whoever did the steps it names (a part's crew too)
+  for k in select jsonb_array_elements_text(coalesce(st -> 'not_by', '[]'::jsonb)) loop
+    if a = t.crew ->> k or exists (select 1 from cb.task_parts p where p.task_id = tid and p.crew ->> k = a) then
+      raise exception '%: %',
+        case k when 'build' then 'you built it' when 'design' then 'you designed it' else format('you did %s', k) end,
+        case st ->> 'cap' when 'review' then 'another reviewer passes review' when 'qa' then 'another qa session checks it'
+                          else format('another session passes %s', t.stage) end;
+    end if;
+  end loop;
+  if kind = 'page' then
     select g.version, g.body into v, pgbody from cb.pages g where g.task_id = tid;
     if v is null then raise exception 'write the design page first: cb page set % -f <file>', tid; end if;
     -- several repos (#3703): the card names its repos before approval; unnamed, they come from its area tags, in squad order
@@ -5428,28 +5461,20 @@ begin
       if rs is null and cb._multi_repo(t.project) then raise exception 'name the repos first: cb edit % --repo <repo,repo>', tid; end if;
       if rs is not null then update cb.tasks x set repos = rs where x.id = tid; end if;
     end if;
-    extra := jsonb_build_object('crew', jsonb_build_object('design', a));
-  elsif t.stage = 'build' then
+  elsif kind = 'change' then
     if nullif(lk ->> 'pr', '') is null and nullif(t.links ->> 'pr', '') is null then raise exception 'give the pull request: --pr <url>'; end if;
-    extra := jsonb_build_object('crew', jsonb_build_object('build', a));
-  elsif t.stage = 'review' then
-    if a = t.crew ->> 'build' then raise exception 'you built it: another reviewer passes review'; end if;
-    if a = t.crew ->> 'design' then raise exception 'you designed it: another reviewer passes review'; end if;
-    extra := jsonb_build_object('crew', jsonb_build_object('review', a));
-  elsif t.stage = 'merge' then
+  elsif kind = 'merge' then
     if nullif(lk ->> 'commit', '') is null and nullif(t.links ->> 'commit', '') is null then raise exception 'give the merge commit: --commit <sha>'; end if;
-  elsif t.stage = 'qa' then
-    if a = t.crew ->> 'build' or exists (select 1 from cb.task_parts p where p.task_id = tid and p.crew ->> 'build' = a) then
-      raise exception 'you built it: another qa session checks it';
-    end if;
   end if;
+  -- who did a page, change or verdict step, under the step's key: the crew rules of later steps read it
+  if kind in ('page', 'change', 'verdict') then extra := jsonb_build_object('crew', jsonb_build_object(t.stage, a)); end if;
   rep := cb._check_pass_report(a, report);
-  nxt := case t.stage when 'design' then 'approval' when 'build' then 'review' when 'review' then 'merge' when 'merge' then 'qa' else 'done' end;
+  nxt := coalesce(cb._flow_next(t.project, t.stage), 'done');
   hold := case when nxt = 'done' then a end;
   perform cb._stage_move(tid, nxt, hold, trim(summary),
     extra || jsonb_build_object('links', lk, 'pass', true, 'pass_stage', t.stage)
     || case when rep is not null then jsonb_build_object('report', rep) else '{}'::jsonb end);
-  if nxt = 'approval' then
+  if cb._flow_step(t.project, nxt) ->> 'kind' = 'approve' then
     -- #4559: exempt from the disabled-project ask rule, and only this call (the setting is cleared right after)
     perform set_config('cb.ask_internal', 'on', true);
     qid := cb.ask(t.project, format('Approve the design for #%s "%s"?', tid, t.title),
