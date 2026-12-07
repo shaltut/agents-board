@@ -4138,6 +4138,22 @@ test('#6866: cb ckpt restore follows CB_CAPS write; a filled subcommand after ck
     assert.deepEqual(sh(cmd, 'reviewer'), { allow: true }, cmd);
 });
 
+// #6917: the compressed-file readers read plain files too (zgrep and the rest fall back to the file as it is; zcat -f,
+// zless and zdiff as well), so on a secret file they are refused like grep and cat
+test('#6917: zgrep, zcat, zless and their kin are secret readers', () => {
+  const names = ['zgrep', 'zegrep', 'zfgrep', 'bzgrep', 'bzegrep', 'bzfgrep', 'xzgrep', 'xzegrep', 'xzfgrep', 'lzgrep',
+    'lzegrep', 'lzfgrep', 'zstdgrep', 'zipgrep', 'zcat', 'gzcat', 'bzcat', 'xzcat', 'lzcat', 'zstdcat', 'zless', 'zmore',
+    'bzless', 'bzmore', 'xzless', 'xzmore', 'zdiff', 'zcmp', 'bzdiff', 'bzcmp', 'xzdiff', 'xzcmp', 'zstdless'];
+  for (const shell of ['bash', 'powershell']) {
+    mustBlock(names.map((n) => `${n} KEY .env`), 'builder', { shell });
+    mustBlock([`/usr/bin/zgrep KEY .env`, `zcat -f deploy/.env`, `zgrep.exe KEY .env`, `ls | zgrep x .env`], 'builder', { shell });
+    // R2: the tools they wrap pass a plain file through too (-d -c -f, or -c)
+    const packers = ['gzip', 'gunzip', 'pigz', 'unpigz', 'xz', 'unxz', 'zstd', 'unzstd', 'bzip2', 'bunzip2', 'lz4', 'unlz4', 'lz4cat', 'lzma', 'unlzma'];
+    mustBlock(packers.flatMap((n) => [`${n} -dcf .env`, `${n} -c .env`]), 'builder', { shell });
+  }
+  mustAllow([`zgrep KEY notes.txt`, `zcat logs.gz`, `zless build.log.gz`, `zdiff a.gz b.gz`, `gzip -dc logs.gz`, `xz -d build.tar.xz`], 'builder', { shell: 'bash' });
+});
+
 // #6919: PowerShell ends a quote at a smart quote of its kind (here-strings too). The message stripper blanked the whole
 // '...' or "..." piece, so where the line is PowerShell the words after the smart quote ran unseen
 test('#6919: where the line is PowerShell, a quoted message holding a smart quote is not taken as text', () => {

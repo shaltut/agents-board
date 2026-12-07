@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Plus, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { RX, ROLES, areaName, homeRepo, isMulti, machineLabel, pruneSeats, restoredHerdr, setAreas, type Area, type Squad, type SquadOptions } from '@/lib/squad'
+import { RX, areaName, homeRepo, isMulti, machineLabel, pruneSeats, restoredHerdr, setAreas, type Area, type Squad, type SquadOptions } from '@/lib/squad'
 import { NativeSelect, Problems } from './bits'
 
 const copy = (s: Squad): Squad => JSON.parse(JSON.stringify(s)) as Squad
@@ -20,7 +20,7 @@ export function Machines({ squad, options, problems, edit }: {
     const herdr = v === 'pc' ? null : restoredHerdr(k, herdrBefore, options.machines_used)
     edit((s) => { const n = copy(s); n.machines[k]!.herdr = herdr; return n })
   }
-  const used = (k: string) => ROLES.some((r) => squad.roles[r]?.machine === k) || Object.values(squad.repos ?? {}).some((r) => k in r.paths)
+  const used = (k: string) => Object.values(squad.roles).some((r) => r?.machine === k) || Object.values(squad.repos ?? {}).some((r) => k in r.paths)
   const others = options.machines_used.filter((m) => !squad.machines[m.key])
   const field = (k: string, f: 'board' | 'repo' | 'workspace', v: string) => edit((s) => {
     const n = copy(s), m = n.machines[k]!
