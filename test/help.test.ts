@@ -60,6 +60,12 @@ test('#6670: verdict help says only what the SQL enforces: GO names its card, th
   assert.doesNotMatch(v, /A seat records only on its own project's cards/);
 });
 
+test('#6671: verdict help claims no owner verdict (no dashboard path records one) and names the words seat exactly', () => {
+  const v = help('verdict')!;
+  assert.doesNotMatch(v, /Ahmed may record any/);
+  assert.match(v, /WORDS: the project's words seat \(bound with --area words, or a seat named exactly WORDS@<machine>\)/);
+});
+
 test('#6646: merge-green help: dry run unless --go, the lead only, the runner\'s own merge, the exclusions, Ahmed\'s switch', () => {
   const m = help('merge-green')!;
   assert.match(m, /cb merge-green \[project\] \[--pr <n>\] \[--go\]/);
