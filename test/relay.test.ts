@@ -1497,13 +1497,19 @@ test('hooks/claude-endpoint.mjs writes the endpoint file, prints nothing and exi
   rmSeat(pane);
   fs.writeFileSync(f.lock, String(process.pid)); // a live relay holds the seat
   try {
-    const r = spawnSync('node', ['hooks/claude-endpoint.mjs'], { encoding: 'utf8', timeout: 15_000, input: '{"hook_event_name":"SessionStart"}', env: seatEnv(pane, path) });
+    const r = spawnSync('node', ['hooks/claude-endpoint.mjs'], { encoding: 'utf8', timeout: 15_000, input: '{"hook_event_name":"SessionStart"}', env: { ...seatEnv(pane, path), CLAUDE_PID: '35040' } });
     assert.equal(r.status, 0);
     assert.equal(r.stdout, '');
     assert.equal(r.stderr, '');
     const ep = readClaudeEndpoint(M, pane);
     assert.equal(ep?.socket, path);
     assert.ok(ep?.token === 'tok', 'the token from the env');
+    assert.equal(ep?.pid, 35040, 'the endpoint records Claude’s PID');
+    const launch = spawnSync('node', ['cli/relay.ts', '--pane', pane, '--agent', 'claude'], {
+      encoding: 'utf8', timeout: 15_000, env: { ...seatEnv(pane, path), CLAUDE_PID: '' },
+    });
+    assert.equal(launch.status, 0);
+    assert.equal(readClaudeEndpoint(M, pane)?.pid, undefined, 'no agent PID in the launcher environment');
     assert.equal(lockHolder(pane), process.pid, 'no relay started over the live one');
   } finally { rmSeat(pane); }
 });
