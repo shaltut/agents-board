@@ -54,6 +54,9 @@ test('#7103: spellings that hide the path, and a cd into the folder, are refused
     'echo k >> ~/.ssh/authorized_keys # note', 'ls; echo k >> ~/.ssh/authorized_keys',
     'echo k | cat >> ~/.ssh/authorized_keys', 'cd /tmp > ~/.ssh/authorized_keys', 'echo x > ~/.ssh', 'rm -rf ~/.ssh', 'mv ~/.ssh /tmp/s',
     'ssh-keyscan host >> ~/.ssh/known_hosts', 'ssh-keygen -yf ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub',
+    // R2's LOW: ssh-keygen writes the key it names with -f and edits known_hosts with -R; only -l and -F read
+    'ssh-keygen -f ~/.ssh/id_ed25519 -N ""', 'ssh-keygen -t ed25519 -f ~/.ssh/id_new', 'ssh-keygen -N "" -f $HOME/.ssh/id_new',
+    'ssh-keygen -R host -f ~/.ssh/known_hosts', 'ssh-keygen -lf ~/.ssh/x > ~/.ssh/authorized_keys', 'ssh-keygen -f ~/.ssh/authorized_keys',
     'git config --file ~/.ssh/config x y', 'tar -xf k.tar -C ~/.ssh', 'unzip -o k.zip -d ~/.ssh', 'cp -r keys ~/.ssh',
     'echo k >> ~/.ssh/authorized_keys\n', 'echo k >\\\n ~/.ssh/authorized_keys',
   ]);
@@ -78,6 +81,7 @@ test('#7103: reads, and ssh commands that only use a key, stay allowed', () => {
   mustAllow([
     'cat ~/.ssh/authorized_keys', 'cat ~/.ssh/id_ed25519.pub', 'cat ~/.ssh/config', 'ls ~/.ssh', 'ls -la ~/.ssh/', 'wc -l ~/.ssh/authorized_keys',
     'grep -n Host ~/.ssh/config', 'head ~/.ssh/known_hosts', 'ssh-keygen -lf ~/.ssh/id_ed25519.pub', 'ssh-keygen -F host -f ~/.ssh/known_hosts',
+    'ssh-keygen -l -f ~/.ssh/id_ed25519.pub', 'ssh-keygen -t ed25519 -f /tmp/k -N ""', 'ssh-keygen -R host',
     'cat ~/.ssh/authorized_keys 2>/dev/null', 'cat ~/.ssh/authorized_keys | grep ed25519', 'cat ~/.ssh/config > /tmp/config.copy',
     'cd ~/.ssh && cat config', 'cd ~/.ssh && ls', 'ssh host uptime', 'ssh -i ~/.ssh/id_ed25519 host uptime', 'ssh -F ~/.ssh/config host uptime',
     'git commit -m "docs: never write ~/.ssh/authorized_keys"', 'cb log 7103 "blocked: echo x > ~/.ssh/authorized_keys"',
