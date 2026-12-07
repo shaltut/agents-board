@@ -3853,13 +3853,19 @@ const SEAT_VAR = /^CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)$/i;
 const SEAT_VAR_NAMED = /(?<![\w$]|\$\{|\$env:|\$\{env:)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)/i;
 // an assignment: CB_ROLE=, CB_ROLE+=, export/set CB_ROLE=, $env:CB_ROLE =, process.env.CB_ROLE=, os.environ['CB_ROLE'] =
 // #4669 [6]: PowerShell's braced ${env:CB_ROLE} = ... too (a closing brace before the =)
-const SEAT_VAR_SET = /(?<![\w$]|\$\{)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)["'`]?[\]}]?[ \t]*\+?\\?=(?!=)/i;
+const SEAT_VAR_SET = /(?<![\w$]|\$\{)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)["'`]?[\]}]?[ \t]*(?:[-+*\/%&|^]|<<|>>)?\\?=(?!=)/i;
 // #6962: a seat variable that becomes an array (CB_ROLE[0]=lead, : ${CB_ROLE[1]:=b}, ((CB_ROLE[1]++)), declare -a CB_ROLE) is no longer exported:
 // bash exports no arrays, so a child of that shell has no CB_ROLE at all, as after the refused export -n. The first seat name with a [ is found
 // once (a $ before it is a read, except ${), and the text from there on is searched once for a ] that an assignment or an increment follows,
 // newlines in the subscript and any length of it included (R2, PR 566): linear, and what it cannot tell apart (an array's ]= later on the line) is refused
 const SEAT_SUBSCRIPT = /(?:(?<![\w$])|\$\{)CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)\[/i;
-const SEAT_SUBSCRIPT_SET = /\][ \t]*(?:[+:]?=(?!=)|\+\+|--)/;
+const SEAT_SUBSCRIPT_SET = /\][ \t]*(?:(?:[-+*\/%&|^:]|<<|>>)?=(?!=)|\+\+|--)/;
+// the same in double quotes (echo "${CB_ROLE[1]:=b}" assigns): only the dollar-brace form, so quoted text that merely names CB_ROLE[0]= stays text
+const SEAT_EXPANSION = /\$\{CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)\[/i;
+function seatVarExpansion(t) {
+  const m = SEAT_EXPANSION.exec(t);
+  return m !== null && SEAT_SUBSCRIPT_SET.test(t.slice(m.index));
+}
 // ((CB_ROLE++)), ((++CB_ROLE)), (( CB_ROLE-- )): a number added to or taken from it makes it a number, not the text the guard reads
 const SEAT_VAR_STEP = /(?:(?<![\w$])CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w)[ \t]*(?:\+\+|--)|(?:\+\+|--)[ \t]*CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?!\w))/i;
 // declare, typeset or local with an array flag (-a, -A, also in a bundle such as -ga) before a seat name, or one with a subscript: the statement is read to its end once
@@ -4140,9 +4146,9 @@ const withoutScriptBody = (command) => scriptBody(command)?.outside ?? command;
 // command starts ($e "CB_ROLE=x" after e=export), and then a word that names a seat variable, with a value (NAME=, NAME+=), by
 // itself, or as the target of a name reference (r=NAME). Nothing is assumed about what stands before the builtin. One pass: linear
 const QUOTED_SET_TOKEN = /[\u0003\u0004\u0005]|[;&|\n]+|(?:[^\s"';&|(){}!\\\u0003-\u0005]|\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*')+/g;
-const QUOTED_SET_NAME = /^(?:export|declare|typeset|readonly|local|unset|env|setx)$/;
+const QUOTED_SET_NAME = /^(?:export|declare|typeset|readonly|local|unset|env|setx|let)$/;
 const QUOTED_PREFIX = /^(?:if|then|else|elif|do|while|until|time|sudo|command|builtin|nohup|[A-Za-z_]\w*\+?=.*)$/i;
-const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)\+?=/i;
+const SEAT_WORD_SET = /^CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)(?:\[[^\]]*\])?(?:[-+*\/%&|^]|<<|>>)?=/i;
 const SEAT_WORD_NAME = /^CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)$/i;
 const SEAT_WORD_REF = /^[A-Za-z_]\w*\+?=CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)$/i;
 const COMMAND_RESERVED = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', 'time']);
@@ -4255,7 +4261,7 @@ function flattenSubstitutions(raw, ps = false) {
   return { out: parts.join(''), open: stack.length > 0 };
 }
 function quotedSeatSet(raw, ps = false) {
-  if (!/"|'|\\|\$/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|\$|`/i.test(raw)) return false;
+  if (!/"|'|\\|\$/.test(raw) || !/export|declare|typeset|readonly|local|unset|env|setx|let|\$|`/i.test(raw)) return false;
   // (the walk only ever refuses a word that names a seat variable, with its quotes and backslashes off: a command with no such name is not
   // walked, so a big quoted note of open substitutions costs what it cost before the quoted reading, PR 329 batch finding)
   if (!/cb_(?:role|agent|caps|opencode2_active)/i.test(raw.replace(/["'\\]/g, ''))) return false;
@@ -4318,7 +4324,7 @@ function seatVarChangeOne(command, takerText, typed = true, ps = false) {
   const raw = (typed ? seatText : (text) => stripMessages(text))(String(command ?? ''));
   const t = SEAT_RUNS_CODE.test(raw) ? raw : blankQuoted(raw);
   if (quotedSeatSet(raw, ps)) return SEAT_VARS_CHANGE;
-  if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t) || seatVarArray(t)) return SEAT_VARS_CHANGE;
+  if (SEAT_VAR_SET.test(t) || SEAT_VAR_FOR.test(t) || ENV_CLEARS.test(t) || seatVarArray(t) || seatVarExpansion(raw)) return SEAT_VARS_CHANGE;
   if (NAME_ASSIGNER.test(raw) && (hiddenNameref(raw) || assignsThrough(raw))) return SEAT_VARS_CHANGE;
   for (const seg of t.match(SEGMENTS) ?? []) {
     const r = SEAT_VAR_REMOVER.exec(seg);

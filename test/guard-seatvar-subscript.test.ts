@@ -28,7 +28,11 @@ test('#6962 (PR 566 review): long and multi-line subscripts, ${x[1]:=b}, increme
   for (const role of ROLES) for (const shell of SHELLS) for (const n of names) {
     for (const c of [`${n}[$((0))${' '.repeat(450)}]=b`, `${n}[\n0]=b`, `${n}[\n${' '.repeat(600)}0\n]+=b`, ': ${' + n + '[1]:=b}', ': ${' + n + '[1]=b}',
       `((${n}[1]++))`, `((${n}++))`, `(( ++${n} ))`, `((${n}--))`, `((${n}[1]--))`, `declare -a ${n}`, `typeset -a ${n}`, `local -a ${n}`, `declare -A ${n}`, `declare -ga ${n}`,
-      `declare ${n}[1]`, `declare -x -a ${n}`]) {
+      `declare ${n}[1]`, `declare -x -a ${n}`,
+      // round 2 (R2): every arithmetic assignment operator, in let and (( )), and an element assigned by an expansion inside double quotes
+      `((${n}[1]-=1))`, `((${n}[1]*=2))`, `((${n}[1]<<=1))`, `((${n}[1]>>=1))`, `((${n}[1]|=1))`, `((${n}[1]%=3))`, `((${n}[1]/=3))`, `((${n}[1]&=3))`, `((${n}[1]^=3))`,
+      `((${n}-=1))`, `((${n}*=2))`, `((${n}<<=1))`, `let ${n}[1]*=2`, `let ${n}*=2`, `let "${n}[1]*=2"`, `let "${n}*=2"`, `let '${n}-=1'`, `let "${n}=2"`, `let "x=1" "${n}=2"`,
+      'echo "${' + n + '[1]:=b}"', ': "${' + n + '[1]=b}"']) {
       if (ask(c, role, shell).allow) open.push(`${role}/${shell}: ${JSON.stringify(c).slice(0, 80)}`);
     }
   }
@@ -36,7 +40,7 @@ test('#6962 (PR 566 review): long and multi-line subscripts, ${x[1]:=b}, increme
 });
 
 test('#6962: reads and plain words with a subscript that assign nothing stay allowed', () => {
-  const ok = ['echo "${CB_ROLE:-x}"', 'declare -x FOO', 'declare -a arr; echo $CB_ROLE', 'i=0; ((i++))', 'echo $((i++)) CB_ROLE', 'local -a items', 'echo ${#CB_ROLE[@]}',
+  const ok = ['echo "${CB_ROLE:=x}"', '[ "$CB_ROLE" != x ]', '[[ CB_ROLE >= 1 ]]', 'i=3; ((i-=1)); let j*=2', 'x[1]-=2', 'let "i=1"', 'cb log 1 "uses ${CB_ROLE[1]:=b} in a note"', 'echo "${CB_ROLE:-x}"', 'declare -x FOO', 'declare -a arr; echo $CB_ROLE', 'i=0; ((i++))', 'echo $((i++)) CB_ROLE', 'local -a items', 'echo ${#CB_ROLE[@]}',
 'echo ${CB_ROLE[0]}', 'echo $CB_ROLE', 'echo "${CB_ROLE[@]}"', 'grep "CB_ROLE[0]=" notes.txt', 'echo CB_ROLE[0]', 'ls CB_ROLE[0]', '[[ CB_ROLE[0] == x ]]', 'echo x[0]=1',
     'MYVAR[0]=x', 'echo $CB_ROLE[0]'];
   const shut: string[] = [];
