@@ -94,6 +94,8 @@ test('#6954: any other word that names the written file keeps the body judged', 
     `${WRITE(body)}\nbash <<'X'\nnode /tmp/x/editrows.mjs\nX`,
     `node /tmp/x/editrows.mjs\n${WRITE(body)}\ngit status`,
     `tee /tmp/x/a1.txt /tmp/x/editrows.mjs <<'EOF'\n${body}\nEOF\nnode /tmp/x/editrows.mjs`,
+    // a written name the guard cannot know: a glob (bash expands a redirect target that matches one file)
+    `cat > /tmp/x/edit*.mjs <<'EOF'\n${body}\nEOF\ngit status`,
   ]) for (const shell of SHELLS) if (ask(c, shell).allow) open.push(`${shell ?? 'unnamed'}: ${JSON.stringify(c)}`);
   assert.deepEqual(open, []);
 });
