@@ -402,9 +402,9 @@ const SUBSTITUTES = /\$\(|\x60/;
 const SUBSTITUTES_INNER = /[$\x60]/;
 const substitutes = (text, inner) => (inner ? SUBSTITUTES_INNER : SUBSTITUTES).test(text);
 export function stripMessages(cmd, inner = false) {
-  if (stripLast && stripLast.in === cmd && stripLast.inner === inner) return stripLast.out;
+  if (stripLast && stripLast.in === cmd && stripLast.inner === inner && stripLast.shell === stripShell) return stripLast.out;
   const out = stripMessagesOnce(cmd, inner);
-  stripLast = { in: cmd, inner, out };
+  stripLast = { in: cmd, inner, shell: stripShell, out };
   return out;
 }
 let fedWhole = false; // F5
@@ -416,6 +416,9 @@ function fedOf(cmd) { // F5: the whole command's verdict
 }
 function stripMessagesOnce(cmd, inner) {
   if (fedWhole) return cmd; // F5
+  // #6937: after PowerShell's --% the rest of its line is one argument and a quote on it opens nothing: the lines after it run. What the quotes
+  // seem to hold is then code, so none of it is dropped (a --% that only stands in a message costs the same, read as written)
+  if (STOP_WORD.test(cmd)) return cmd;
   const docs = [];
   const drops = (all, line, startsAt) => writesText(line, startsAt) && !(inner && substitutes(all, true));
   const text = replaceHeredocs(cmd, (all, line, id, startsAt) => (drops(all, line, startsAt) ? `${line}\n${id}` : all), docs);
@@ -765,6 +768,9 @@ function substitutionsOf(q) {
   }
   return out + '"';
 }
+// #6919: the shell the hook names for the line being judged ('powershell' or null), set by evaluate for the typed line only;
+// a payload fed to another shell and check() or stripMessages() called alone read as before
+let stripShell = null;
 // #4774: a message's text is dropped only where the shell reads it as one. The message command, and each quote that opens
 // its text, must be code to bashReader: not in a comment, not inside a quoted word, and not past something the reader
 // cannot follow (from there the text is judged as commands). docs: the heredocs already read, which it steps over.
@@ -795,6 +801,9 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
         if (!q) continue;
         if (!isCode(i)) break args;
         if (bash.open.length !== depth || bash.low < depth) continue;
+        // #6919: PowerShell ends a quote at a smart one of its kind ('x’; then commands, here-strings too), so where the line is
+        // PowerShell a piece holding one is not blanked: it is judged as commands
+        if (stripShell === 'powershell' && PS_QUOTE.test(q)) continue;
         // kept: a "$(...)" or backtick the shell runs, and a herdr prompt starting with ! (it runs as a shell command there)
         if ((/^herdr/.test(head) && /^["']!/.test(q)) || (inner && substitutes(q, inner))) continue;
         // #4932: a note with a substitution among its words keeps the substitution (it runs), not the words around it
@@ -845,6 +854,8 @@ const DRIVE = String.raw`(?:[a-z]:|\/(?:mnt|cygdrive)\/[a-z]|\/[c-h])`;
 // such a regex rescans the piece from every match of first: 4 s on 40,000 "mv" words, minutes on "git push" repeated,
 // and a hook that runs past its timeout is the one way a fail-closed guard still fails open.
 const SEGMENTS = /[^;&|\n]+/g;
+// #6937: PowerShell ends a line at a lone CR too
+const STOP_SEGMENTS = /[^;&|\r\n]+/g;
 const LINES = /.+/g; // the reach of .* : up to a line terminator
 const thenLater = (pieces, first, then) => {
   const a = new RegExp(first, 'i');
@@ -1331,7 +1342,9 @@ const byName = (names) => (_w, name, i) => names.has(name[i]);
 const COULD_RUN_STDIN = /sh|ksh|zsh|pwsh|powershell|cmd|iex|invoke-expression|script|source|(?:^|[\s;&|(){}])\.(?=\s|$)/i;
 function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(names), nested = false, fed = false) {
   const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
-  const matches = [...text.matchAll(SEGMENT)];
+  // #6937: after PowerShell's --% a quote opens nothing, so the lines after it are statements of their own: a text with the word is cut at every
+  // ; & | and newline, quotes or not, as the flat reading of the fresh-environment rules does
+  const matches = [...text.matchAll(STOP_WORD.test(text) ? STOP_SEGMENTS : SEGMENT)];
   const segs = matches.map((m) => {
     const raw = m[0].match(WORD) ?? [];
     return { start: m.index, end: m.index + m[0].length, raw, name: raw.map((x) => scannedName(x, names)) };
@@ -6522,6 +6535,13 @@ const MESSAGE_DOC_MAX = 32768;
 function judgeSeatVars(command, cut = withoutScriptBody, typed = true, depth = 0, budget = { left: 8 * String(command ?? '').length + 4000 }, ps = false) {
   const outside = cut(command), joined = joinLines(command);
   const own = seatVarChangeOne(command, outside, typed, ps) ?? (joined === command ? null : seatVarChangeOne(joined, joinLines(outside), typed, ps));
+  // #6937: after PowerShell's --% a quote opens nothing, so each later line of the text stands as a statement of its own: read line by line
+  if (!own && typeof command === 'string' && /[\r\n]/.test(command) && STOP_WORD.test(command)) {
+    for (const line of command.split(/\r\n|[\r\n]/)) {
+      const why = judgeSeatVars(line, cut, typed, depth, budget, ps);
+      if (why) return why;
+    }
+  }
   if (own || typeof command !== 'string' || !/\$\(|`/.test(command)) return own;
   const scanned = typed && command.length <= MESSAGE_DOC_MAX && MESSAGE_DOC.test(outside) && !SEAT_VARS.test(command) ? seatText(outside) : outside;
   // a body left unread at the depth limit is refused, not passed
@@ -8570,6 +8590,9 @@ function judge(name, args, fed, depth, vars = new Map()) {
 const LINE_JOIN = /(?<!\\)((?:\\\\)*)\\\r?\n/g;
 function readings(text, shell) {
   const read = text.includes('\r') ? [text, text.replaceAll('\r', '')] : [text];
+  // #6919: PowerShell takes a smart quote for a plain one of its kind, to open and to close, so its line is also judged with
+  // them spelled plain: every rule (the lead-only ones, the seat variables) then sees where its quotes really end
+  if (shell === 'powershell' && PS_QUOTE.test(text)) read.push(...read.map((r) => r.replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"')));
   if (shell === 'powershell' || !/\\\r?\n/.test(text)) return read;
   return [...new Set([...read, ...read.map((r) => r.replace(LINE_JOIN, '$1'))])];
 }
@@ -8909,7 +8932,7 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
     if (read === command) return first;
     const second = evaluateOne({ ...req, command: read });
     return second.allow ? first : second;
-  } finally { fedWhole = false; stripLast = null; seatCaps = null; }
+  } finally { fedWhole = false; stripLast = null; stripShell = null; seatCaps = null; }
 }
 function evaluateOne(req) {
   const block = (kind, reason) => ({ allow: false, kind, reason });
@@ -8937,13 +8960,15 @@ function evaluateOne(req) {
     }
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
-      stripLast = null; fedWhole = false; fedWhole = fedOf(command); // F5
+      const typedShell = shell === 'powershell' ? 'powershell' : null; // #6919: the typed line's own shell
+      stripLast = null; fedWhole = false; stripShell = typedShell; fedWhole = fedOf(command); // F5
       // #4849: the shell rules a typed command gets (danger, protected push, role rules, an unplaceable redirect). A command
       // fed to a shell on its stdin (printf '...' | bash, bash <<< '...') is judged by all of them as the text it hands over,
       // as if typed; a payload the guard cannot read refuses. Each payload goes through this again, a few levels down and a
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       const judge = (command, depth) => {
+      stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       const spellings = readings(command, shell).flatMap((r) => unredirected(r)); // #4776, #4803
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)
@@ -8988,6 +9013,7 @@ function evaluateOne(req) {
       };
       const verdict = judge(command, 0);
       if (verdict) return verdict;
+      stripShell = typedShell;
       // #4626: only where the tool keeps a stdin open (Codex's exec_command) and only in a role seat
       const typed = stdin === true && role ? readings(command).flatMap((r) => unredirected(r, outputOnly)) : [];
       const session = typed.map((text) => stdinSession(text, shell)).find(Boolean) ?? null;
