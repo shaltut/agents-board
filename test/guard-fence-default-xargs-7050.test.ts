@@ -26,6 +26,31 @@ test('#7050: a write whose target is a parameter default naming a fenced path is
   ]), []);
 });
 
+// R1 on PR 633: the name of the parameter is a word, a digit run, a special parameter or an array element, and each stands for its word
+test('#7050: a default on a positional or special parameter, or an array element, is read as its word too', () => {
+  assert.deepEqual(notFenced([
+    `echo x > "\${1:-${F}}"`,
+    `echo x > \${@:-${F}}`,
+    `echo x > "\${*:-${F}}"`,
+    `echo x >> \${2:=${F}}`,
+    `cp /tmp/x \${10:-${F}}`,
+    `echo x > \${#:-${F}}`,
+    `echo x > \${?:-${F}}`,
+    `echo x > \${$:-${F}}`,
+    `echo x > \${!:-${F}}`,
+    `echo x > \${-:-${F}}`,
+    `echo x > \${a[0]:-${F}}`,
+    `echo x > "\${a[@]:-${F}}"`,
+    `echo x | tee \${1+${F}}`,
+    `echo x > "\${a:-\${1:-${F}}}"`,
+  ]), []);
+});
+
+test('#7050: a default on a positional or special parameter naming an ordinary file stays allowed', () => {
+  for (const c of [`echo x > "\${1:-out.txt}"`, `echo x > \${@:-out.txt}`, `cp /tmp/x \${a[0]:-out.txt}`, `echo "\${#:-0}" > out.txt`, `echo \${#a} > out.txt`])
+    assert.equal(ask(c).allow, true, c);
+});
+
 test('#7050: reading parameter defaults stays linear', () => {
   for (const text of [
     `${'echo "${a:-x}" > o; '.repeat(15000)}cat ${F}`,

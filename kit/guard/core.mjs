@@ -7688,8 +7688,10 @@ function seatVarChange(command, shell) {
 // #7050: ${g:-F}, ${g:=F}, ${g-F}, ${g+F}, ${g:?F} can each stand for F, so the text is judged once more with every such
 // expansion read as its word. Innermost first, a bounded number of passes; a nesting deeper than that keeps its $ and
 // is refused where a fenced path is named
-const PARAM_DEFAULT = /\$\{[A-Za-z_]\w*:?[-=+?]([^{}]*)\}/g;
-const PARAM_LEFT = /\$\{[A-Za-z_]\w*:?[-=+?][^{}]*\}/;
+// The name is a word (with an array subscript), a digit run (${1:-F}, ${10:-F}) or a special parameter (${@:-F} ${*:-F} ${#:-F} ${?:-F} ${$:-F} ${!:-F} ${-:-F}): bash gives each the word when it is unset or empty
+const PARAM_DEFAULT_NAME = String.raw`(?:[A-Za-z_]\w*(?:\[[^\]{}]*\])?|\d+|[@*#?$!-])`;
+const PARAM_DEFAULT = new RegExp(String.raw`\$\{${PARAM_DEFAULT_NAME}:?[-=+?]([^{}]*)\}`, 'g');
+const PARAM_LEFT = new RegExp(String.raw`\$\{${PARAM_DEFAULT_NAME}:?[-=+?][^{}]*\}`);
 const PARAM_PASSES = 8;
 function paramDefaults(text) {
   let out = text;
