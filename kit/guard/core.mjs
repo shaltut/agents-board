@@ -1942,11 +1942,14 @@ export function protectedPush(cmd, list) {
     if (found) return found;
     const bodies = /\$\(|\x60/.test(t) ? substitutionBodies(stripMessages(runsBody(t))) : [];
     if (depth >= SUBSTITUTION_DEPTH) return bodies.length ? '$' : null; // left unread: the branch is unknown, refused
+    let lastLeaf = null;
     for (const body of bodies) {
       budget.left -= body.length;
       if (budget.left < 0) return '$';
+      if (body === lastLeaf) continue; // An identical checked leaf consumed only the budget charged above.
       const inner = walk(body, depth + 1);
       if (inner) return inner;
+      lastLeaf = /\$\(|\x60/.test(body) ? null : body;
     }
     return null;
   };
