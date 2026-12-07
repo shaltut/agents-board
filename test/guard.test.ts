@@ -628,6 +628,19 @@ const fenceReads = [
   'cat ~/.claude/settings.json 2>&1 | grep x', 'cat ~/.claude/settings.json >&2', 'cat ~/.claude/settings.json 1>&-',
   String.raw`Push-Location $HOME\.claude; Get-Content settings.json`,
 ];
+test('#6998: shell startup files are fenced for shell writes and edits', () => {
+  for (const path of ['~/.profile', '~/.bashrc', '~/.bash_profile', '~/.bash_login',
+    '~/.zprofile', '~/.zshenv', '~/.zshrc', '~/.zlogin', '~/.zlogout',
+    '~/.config/powershell/profile.ps1', 'Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1']) {
+    const request = { role: 'builder', shell: 'bash' };
+    assert.equal(evaluate({ ...request, tool: 'shell', command: 'echo comment >> ' + path }).allow, false, path);
+    assert.equal(evaluate({ ...request, tool: 'edit', paths: [path] }).allow, false, path);
+    assert.equal(evaluate({ ...request, tool: 'shell', command: 'cat ' + path }).allow, true, path);
+  }
+  mustBlock(['Add-Content $PROFILE comment', 'Set-Content $PROFILE.CurrentUserAllHosts comment'], 'builder', { shell: 'powershell' });
+  mustAllow(['echo note > .profile.example', 'echo note > bashrc.txt'], 'builder', { shell: 'bash' });
+});
+
 test('the fence (#4345): no seat writes the hook settings or ~/.claude-board, by any shell spelling; reads stay open', () => {
   for (const role of ROLES) {
     blocksByRole(role, fenceWrites);
