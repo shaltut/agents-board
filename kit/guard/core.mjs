@@ -4093,31 +4093,48 @@ function hiddenNameref(raw) {
   }
   return false;
 }
-// #7046: an assigner word inside quotes is text. Matching it started the statement in the middle of the string, so the
-// closing quote opened another and a later parameter was read as a name the guard cannot read. A quote this walk does
-// not close runs to the end, as the shell's string does. A substitution inside the quotes is judged on its own.
-function codePoints(raw) {
-  const code = new Uint8Array(raw.length);
+// #7046: an assigner word inside quotes was matched from the middle of the string, so the closing quote opened another
+// and a later parameter was read as a name the guard cannot read. The string's own text is read instead, as the program
+// it may be (sh -c '...', ssh host '...'): each quoted string once per level, a few levels deep, so it stays linear. A
+// quote this walk does not close runs to the end, as the shell's string does. quoted[i]: 1 + the start of the string
+// holding i, 0 outside quotes
+const QUOTED_PROGRAM_DEPTH = 4;
+function quotedSpans(raw) {
+  const quoted = new Int32Array(raw.length);
   let i = 0;
   while (i < raw.length) {
     const c = raw[i];
-    if (c === '\\') { code[i] = 1; if (i + 1 < raw.length) code[i + 1] = 1; i += 2; continue; }
+    if (c === '\\') { i += 2; continue; }
     if (c === "'" || c === '"') {
-      const q = c;
+      const from = i;
       i++;
-      while (i < raw.length && raw[i] !== q) { if (q === '"' && raw[i] === '\\') i += 2; else i++; }
+      while (i < raw.length && raw[i] !== c) { quoted[i] = from + 1; if (c === '"' && raw[i] === '\\') { if (i + 1 < raw.length) quoted[i + 1] = from + 1; i += 2; } else i++; }
       if (i < raw.length) i++;
       continue;
     }
-    code[i++] = 1;
+    i++;
   }
-  return code;
+  return quoted;
 }
-function assignsThrough(raw) {
-  const code = codePoints(raw);
-  let end = 0;
+// the text a quoted string hands its program: in double quotes \" \$ \` \\ lose their backslash
+function quotedText(raw, from) {
+  let to = from + 1;
+  if (raw[from] === "'") { while (to < raw.length && raw[to] !== "'") to++; return raw.slice(from + 1, to); }
+  while (to < raw.length && raw[to] !== '"') to += raw[to] === '\\' ? 2 : 1;
+  return raw.slice(from + 1, Math.min(to, raw.length)).replace(/\\([$`"\\])/g, '$1');
+}
+function assignsThrough(raw, depth = 0) {
+  const quoted = quotedSpans(raw);
+  let end = 0, read = -1;
   for (const m of raw.matchAll(NAME_ASSIGNERS)) {
-    if (m.index < end || !code[m.index]) continue;
+    if (m.index < end) continue;
+    if (quoted[m.index]) {
+      const from = quoted[m.index] - 1;
+      if (from === read) continue;
+      read = from;
+      if (depth >= QUOTED_PROGRAM_DEPTH || assignsThrough(quotedText(raw, from), depth + 1)) return true;
+      continue;
+    }
     STATEMENT.lastIndex = m.index + m[0].length;
     STATEMENT.exec(raw);
     end = Math.max(STATEMENT.lastIndex, m.index + m[0].length);
