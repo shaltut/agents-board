@@ -1,10 +1,14 @@
-// cb verdict / cb verdicts (#6643): a reviewer's GO, QA's PASS and the words seat's WORDS as rows naming the PR's full
+// cb verdict / cb verdicts (#6643): a reviewer's GO, QA's PASS, FAIL (#6738), the lead's LEAD and the words seat's WORDS as rows naming the PR's full
 // head sha. Who may record which is cb.verdict_add's rule; the head is GitHub's, read through cb tick's gh lookup.
 import { call } from './board.ts';
 import { github, prRef } from './tick.ts';
 
 const SHA = /^[0-9a-f]{40}$/;
-const KINDS = ['GO', 'NO-GO', 'PASS', 'WORDS'];
+const KINDS = ['GO', 'NO-GO', 'PASS', 'FAIL', 'LEAD', 'WORDS'];
+// the pane roles (CB_ROLE, the guard's) that may record a kind (#6817); null: not a role's (the words seat)
+const PANE_ROLES: Record<string, string[] | null> = { GO: ['reviewer'], 'NO-GO': ['reviewer'], PASS: ['qa', 'architect'], FAIL: ['qa', 'architect'], LEAD: ['lead', 'architect'], WORDS: null };
+// #6854: the same by capability (cb.verdict_add's checks): an architect is the steer capability
+const PANE_CAPS: Record<string, string[] | null> = { GO: ['review'], 'NO-GO': ['review'], PASS: ['qa', 'steer'], FAIL: ['qa', 'steer'], LEAD: ['lead', 'steer'], WORDS: null };
 
 /** owner/repo (lower case) and number of the PR: --repo, its URL, the card's PR link, else GITHUB_REPO_<PROJECT>. */
 async function target(prArg: string | undefined, o: { repo?: string; task?: string }, project: string | null) {
@@ -43,11 +47,15 @@ export async function verdictCmd(kindArg: string | undefined, prArg: string | un
   }
   // read exactly (as cb.verdict_add): NO-GO also as NOGO or NO GO, any case; a G-O or No_Go is refused
   const typed = String(kindArg ?? '').trim().toUpperCase(), kind = typed === 'NOGO' || typed === 'NO GO' ? 'NO-GO' : typed;
-  if (!KINDS.includes(kind)) throw new Error(`usage: cb verdict GO|NO-GO|PASS|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]; "${kindArg ?? ''}" is not a kind`);
+  if (!KINDS.includes(kind)) throw new Error(`usage: cb verdict GO|LEAD <pr> --sha <full sha> -t <card> [--repo <owner/name>], or NO-GO|PASS|FAIL|WORDS with -t optional; "${kindArg ?? ''}" is not a kind`);
   // #6817: the pane's guard role (CB_ROLE) must be the kind's role too: a seat re-bound with cb iam is still its old role to the guard
-  const need = kind === 'GO' || kind === 'NO-GO' ? 'reviewer' : kind === 'PASS' ? 'qa' : null, paneRole = process.env.CB_ROLE?.trim().toLowerCase();
-  if (need && paneRole && paneRole !== need)
-    throw new Error(`CB_ROLE is ${paneRole} (this pane's command guard role), but a ${kind} is a ${need} seat's: restart the seat with that role (cb squad up); cb iam --role does not change the guard`);
+  const need = PANE_ROLES[kind], paneRole = process.env.CB_ROLE?.trim().toLowerCase();
+  // #6854: a pane started with CB_CAPS records by its capabilities, as its guard reads them; without it, by the role name
+  const paneCaps = process.env.CB_CAPS?.trim().toLowerCase(), caps = PANE_CAPS[kind];
+  if (caps && paneCaps && !paneCaps.split(',').some((c) => caps.includes(c.trim())))
+    throw new Error(`CB_CAPS is ${paneCaps} (this pane's command guard capabilities), but a ${kind} needs the ${caps.join(' or ')} capability: restart the seat with a role that has it (cb squad up)`);
+  if (need && paneRole && !paneCaps && !need.includes(paneRole))
+    throw new Error(`CB_ROLE is ${paneRole} (this pane's command guard role), but a ${kind} is a ${need.join(' or ')} seat's: restart the seat with that role (cb squad up); cb iam --role does not change the guard`);
   const sha = String(o.sha ?? '').trim().toLowerCase();
   if (!SHA.test(sha)) throw new Error('give --sha <the full 40-character head sha you reviewed> (gh pr view <pr> --json headRefOid)');
   const t = await target(prArg, o, project);
@@ -57,7 +65,8 @@ export async function verdictCmd(kindArg: string | undefined, prArg: string | un
   if (!pr && !unread) throw new Error(`GitHub has no pull request ${t.at}: check the number and --repo`);
   const v: any = await call('verdict_add', { kind, repo: t.repo, pr: t.n, sha, task_id: t.task, actor });
   const where = pr ? ', the head now' : `; GitHub could not be read (${unread}), so it counts only once a reader sees ${t.at}'s head at this sha`;
-  const effect = v.kind === 'NO-GO' ? ': every GO at this sha stops counting (cb verdict withdraw ' + v.id + ' takes it back)' : '';
+  const effect = v.kind === 'NO-GO' ? `: every GO at this sha stops counting (so does a LEAD; cb verdict withdraw ${v.id} takes it back)`
+    : v.kind === 'FAIL' ? `: every PASS at this sha stops counting (cb verdict withdraw ${v.id} takes it back)` : '';
   return { out: `${v.kind} recorded for ${t.at} at ${sha} (verdict #${v.id})${where}${effect}. Post it on the PR too, for people.`, json: v };
 }
 
@@ -71,7 +80,7 @@ export async function verdictsCmd(prArg: string | undefined, o: any, project: st
     `${t.at} ${r.head ? `head ${r.head}${pr && pr.state !== 'OPEN' ? ` (${pr.state.toLowerCase()})` : ''}` : `head unknown (${why}): nothing counts`}`,
     ...r.rows.map((v: any) => `  #${v.id} ${v.kind.padEnd(5)} ${v.sha.slice(0, 10)} ${v.actor} ${when(v.at)}${v.task_id ? ` card #${v.task_id}` : ''} `
       + (v.state === 'stale' ? 'stale (the head moved past it)' : v.state === 'withdrawn' ? `withdrawn by ${v.withdrawn_by}` : v.state)),
-    r.rows.length ? `counted: ${r.counted.join(', ') || 'none'}${(r.nogo ?? []).length ? ` (NO-GO ${r.nogo.map((i: number) => `#${i}`).join(', ')} at the head cancels the GO)` : ''}`
+    r.rows.length ? `counted: ${r.counted.join(', ') || 'none'}${(r.nogo ?? []).length ? ` (NO-GO ${r.nogo.map((i: number) => `#${i}`).join(', ')} at the head cancels the GO${r.rows.some((v: any) => v.kind === 'LEAD' && v.state === 'current') ? ' and LEAD' : ''})` : ''}${(r.fail ?? []).length ? ` (FAIL ${r.fail.map((i: number) => `#${i}`).join(', ')} at the head cancels the PASS)` : ''}`
       : 'no verdicts: counted: none',
   ];
   return { out: lines.join('\n'), json: { ...r, github: unread } };

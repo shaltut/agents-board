@@ -14,11 +14,12 @@ import { chooseTransport, type Transport } from './transport.ts';
 import { loadConfig } from './recipes.ts';
 import { portHeld } from './runner-drain.ts';
 import { classifyAgentGet, find, herdrJson, herdrName, launchSpec, promptCommand, realRun, runsOn, seatSpec, startOne, wantList, START_MAX_MS, type Launch, type Runner } from './squad-up.ts';
-import { herdrLabel, mayBeLeaving, nextBackup, onBackups, pastSeatNames, planTick, quotaChecks, quotaWatched, seatMachine, windDownQuiet, type Leaving, type Session, type State, type TickPlan } from './supervise-plan.ts';
+import { RETRY_AFTER, herdrLabel, mayBeLeaving, nextBackup, onBackups, pastSeatNames, planTick, quotaChecks, quotaWatched, seatMachine, windDownQuiet, type Leaving, type Session, type State, type TickPlan } from './supervise-plan.ts';
 import { getAdapter } from './agents/index.ts';
 import { DeadlineError, withDeadline } from './deadline.ts';
 import { fenced, keepAliveApart, stopOnSignals, supervisorBoard, supervisorLease } from './lease.ts';
 import type { AgentAdapter, QuotaSignal, SeatHandle } from './agents/types.ts';
+import { leads, setLibrary } from './roles.ts';
 
 export const TICK_MS = 20 * 60_000;
 // #4895: the lease is renewed only while the main thread speaks (each tick, each herdr call, so each step of a seat
@@ -40,7 +41,14 @@ const BOARD = join(import.meta.dirname, '..'); // the board checkout on this PC:
 // (and a new supervisor) starts over. The board's quota note is said once and is no sighting
 export type Memory = { failedAt: Map<string, number>; blockedTold: Set<string>; launched: Set<string>; runnerToldAt: number; runnerStartedAt: number;
   closeSkipAt: Map<string, number>; elsewhereToldAt: Map<string, number>; leavingTold: Map<string, string>; restartTried: Map<string, string>;
-  unreadTold: Set<string>; sighted: Map<string, string>; capacityTold?: Map<string, string>; actsOnTold?: string; runnerPane?: { pane: string; terminal?: string } };
+  unreadTold: Set<string>; sighted: Map<string, string>; capacityTold?: Map<string, string>; actsOnTold?: string; runnerPane?: { pane: string; terminal?: string };
+  pausedTold?: Map<string, string>; // #6857: per paused project, the would-do lines last printed
+  restored?: boolean }; // #6902: failedAt and restartTried were taken back from the board at the first tick
+// #6902: what a restart must not forget, as each project's view carries it (the whole supervisor's: small, and a seat's
+// project needs no lookup); a failure older than the retry wait no longer matters
+const remembered = (m: Memory, now: number) => ({
+  failedAt: Object.fromEntries([...m.failedAt].filter(([, at]) => now - at < RETRY_AFTER)),
+  restartTried: Object.fromEntries(m.restartTried) });
 export type Deps = {
   sql: any; run: Runner; dryRun: boolean; now: number; memory: Memory; runnerConfig: string | null;
   probe: (host: string, port: number) => Promise<boolean>; sleep?: (ms: number) => Promise<void>; clock?: () => number;
@@ -72,6 +80,7 @@ export async function tick(d: Deps): Promise<string[]> {
     try {
       const s = await call('supervise_state', { project: slug }, sql) as State;
       if (s.supervised_unstaged) s.supervised = true; // #4806
+      setLibrary(s.library); // #6854: board-wide, the same in every project's state; an older board sends none
       // #4787: every project that gets work is checked for quota stops; only a supervised or winding-down one is acted on
       if (!s.supervised && !s.winding_down && !quotaWatched(s)) continue;
       // herdr null = the machine the supervisor runs on: a squad that puts it elsewhere is not this supervisor's
@@ -133,6 +142,15 @@ export async function tick(d: Deps): Promise<string[]> {
     }
   }
 
+  // #6902: a supervisor that was restarted takes back the retry memory its last run left in the projects' views
+  if (!memory.restored) {
+    memory.restored = true;
+    for (const s of states) {
+      for (const [n, at] of Object.entries(s.memory?.failedAt ?? {})) if (!memory.failedAt.has(n)) memory.failedAt.set(n, Number(at));
+      for (const [n, to] of Object.entries(s.memory?.restartTried ?? {})) if (!memory.restartTried.has(n)) memory.restartTried.set(n, String(to));
+    }
+  }
+
   for (const state of states) {
     d.signal?.throwIfAborted();
     try {
@@ -157,10 +175,32 @@ export async function tick(d: Deps): Promise<string[]> {
       plan.restart = plan.restart.filter((x) => !moving.has(x.launch.name));
       plan.restore = plan.restore.filter((l) => !moving.has(l.name));
       plan.start = plan.start.filter((l) => !moving.has(l.name));
+      // #6857: what this tick means to do, and what it holds back and why, on the board for the project's settings page
+      const planned = [...plan.restore.map((l) => `restore ${l.name}`), ...plan.start.map((l) => `start ${l.name}`),
+        ...plan.close.map((n) => `close ${n}`), ...plan.restart.map((x) => `restart ${x.launch.name} (${x.from} to ${x.to})`),
+        ...switches.map((x) => `switch ${x.launch.name} to its backup ${x.n}`)];
+      const paused = state.rules?.paused === true;
+      // written after acting, so it carries what this tick's starts and restarts left in memory (#6902)
+      const writeView = async () => {
+        if (dryRun) return;
+        const view = { paused, planned, groups: plan.groups, why: plan.why, leaving: plan.leaving, capacity: plan.capacity ?? null, memory: remembered(memory, now) };
+        try { await call('supervise_view_set', { project: state.project, view }, sql); }
+        catch (e) { if (keyRefused(e)) throw e; out.push(`${state.project}: could not write its view: ${msg(e)}`); }
+      };
+      // #6857: paused: planned and shown, acted on not at all (a dry run of a rule change); the lines when they change
+      if (paused) {
+        const lines = planned.map((p) => `${state.project}: paused: would ${p}`), told = memory.pausedTold ??= new Map<string, string>();
+        if (dryRun || told.get(state.project) !== lines.join('\n')) out.push(...lines);
+        if (!dryRun) told.set(state.project, lines.join('\n'));
+        startsLeft += switches.length; // its switches are not carried out: their starts go to the next project
+        await writeView();
+        continue;
+      }
+      memory.pausedTold?.delete(state.project);
       const launches = [...plan.restore, ...plan.start];
       startsLeft -= launches.length + plan.restart.length; // a restart's close frees its own Mac slot: macLive stays
       macLive += launches.filter((l) => l.herdr === MAC || l.machine === MAC).length;
-      await act(d, asRun, plan, switches, out, log);
+      try { await act(d, asRun, plan, switches, out, log); } finally { await writeView(); }
     } catch (e) {
       if (keyRefused(e)) throw e;
       out.push(`${state.project}: tick failed: ${msg(e)}`);
@@ -228,7 +268,7 @@ async function quotaStops(d: Deps, state: State, herdr: { status: Record<string,
       const status = await a.readStatus(seatHandle, herdrAgent, tail);
       const stop: QuotaSignal | null = a.detectQuotaStop(seatHandle, herdrAgent, tail);
       d.memory.unreadTold.delete(s.actor);
-      const lead = leadOf(state), isLead = s.role === 'lead' || s.actor === lead, toTell = isLead ? undefined : lead;
+      const lead = leadOf(state), isLead = leads(s.role) || s.actor === lead, toTell = isLead ? undefined : lead;
       if (status.state === 'refused') {
         if (s.refused_told) continue;
         if (d.dryRun) { out.push(`would say ${s.actor} is stuck on a provider refusal`); continue; }
@@ -310,7 +350,7 @@ const startProblem = (l: Launch) => { try { launchSpec(l); return null; } catch 
 // the board keeps a short reason: the adapter's first clause (agent "codex" is not installed yet); the rest goes to the PC log
 const shortWhy = (why: string) => why.split(/[:(]/)[0]!.trim().slice(0, 100);
 // the live session bound to the project in the lead role, whatever its name
-const leadOf = (s: State) => s.sessions.find((x) => x.role === 'lead' && x.live)?.actor;
+const leadOf = (s: State) => s.sessions.find((x) => leads(x.role) && x.live)?.actor;
 
 async function act(d: Deps, state: State, plan: TickPlan, switches: Switch[], out: string[], log: Log) {
   const { run, dryRun, now, memory } = d, project = state.project;
@@ -560,7 +600,7 @@ const probe = portHeld;
 
 if (import.meta.main) {
   const dryRun = process.argv.includes('--dry-run'), once = process.argv.includes('--once');
-  const version = createHash('sha256').update(['supervise.ts', 'supervise-plan.ts', 'lease.ts', 'lease-worker.ts', 'board.ts', 'transport.ts', 'squad-up.ts', 'agents/index.ts', 'agents/screen.ts', 'agents/claude.ts', 'agents/codex.ts', 'agents/agy.ts', 'agents/opencode.ts', 'agents/opencode2.ts', 'agents/opencode2-launch.ts', 'agents/pi.ts']
+  const version = createHash('sha256').update(['supervise.ts', 'supervise-plan.ts', 'lease.ts', 'lease-worker.ts', 'board.ts', 'transport.ts', 'squad-up.ts', 'agents/index.ts', 'agents/screen.ts', 'agents/claude.ts', 'agents/codex.ts', 'agents/agy.ts', 'agents/opencode.ts', 'agents/opencode2.ts', 'agents/opencode2-launch.ts', 'agents/pi.ts', 'agents/cursor.ts']
     .map((f) => readFileSync(join(import.meta.dirname, f), 'utf8')).join('\0')).digest('hex').slice(0, 7);
   const app = `cb-supervisor/${version}`;
   // #4958: to the board as every worker goes (transport.ts): the worker API with this machine's supervisor key
