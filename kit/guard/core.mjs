@@ -4127,10 +4127,48 @@ function hiddenNameref(raw) {
   }
   return false;
 }
-function assignsThrough(raw) {
-  let end = 0;
+// #7046: an assigner word inside quotes was matched from the middle of the string, so the closing quote opened another
+// and a later parameter was read as a name the guard cannot read. The string's own text is read instead, as the program
+// it may be (sh -c '...', ssh host '...'): each quoted string once per level, a few levels deep, so it stays linear. A
+// quote this walk does not close runs to the end, as the shell's string does. quoted[i]: 1 + the start of the string
+// holding i, 0 outside quotes
+const QUOTED_PROGRAM_DEPTH = 4;
+function quotedSpans(raw) {
+  const quoted = new Int32Array(raw.length);
+  let i = 0;
+  while (i < raw.length) {
+    const c = raw[i];
+    if (c === '\\') { i += 2; continue; }
+    if (c === "'" || c === '"') {
+      const from = i;
+      i++;
+      while (i < raw.length && raw[i] !== c) { quoted[i] = from + 1; if (c === '"' && raw[i] === '\\') { if (i + 1 < raw.length) quoted[i + 1] = from + 1; i += 2; } else i++; }
+      if (i < raw.length) i++;
+      continue;
+    }
+    i++;
+  }
+  return quoted;
+}
+// the text a quoted string hands its program: in double quotes \" \$ \` \\ lose their backslash
+function quotedText(raw, from) {
+  let to = from + 1;
+  if (raw[from] === "'") { while (to < raw.length && raw[to] !== "'") to++; return raw.slice(from + 1, to); }
+  while (to < raw.length && raw[to] !== '"') to += raw[to] === '\\' ? 2 : 1;
+  return raw.slice(from + 1, Math.min(to, raw.length)).replace(/\\([$`"\\])/g, '$1');
+}
+function assignsThrough(raw, depth = 0) {
+  const quoted = quotedSpans(raw);
+  let end = 0, read = -1;
   for (const m of raw.matchAll(NAME_ASSIGNERS)) {
     if (m.index < end) continue;
+    if (quoted[m.index]) {
+      const from = quoted[m.index] - 1;
+      if (from === read) continue;
+      read = from;
+      if (depth >= QUOTED_PROGRAM_DEPTH || assignsThrough(quotedText(raw, from), depth + 1)) return true;
+      continue;
+    }
     STATEMENT.lastIndex = m.index + m[0].length;
     STATEMENT.exec(raw);
     end = Math.max(STATEMENT.lastIndex, m.index + m[0].length);
@@ -5631,10 +5669,11 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
     let vps = vars.get('VPS'); // this command's: a VPS= prefix sets it for this one alone
     const raw = seg.match(WORD) ?? [], w = raw.map(pathWord);
     const prefix = (word) => { const set = /^VPS=([\s\S]*)$/.exec(word ?? ''); if (set) vps = sshValue('VPS', set[1], vps); };
-    const add = (p) => {
+    const add = (p, via) => {
       if (!p || /[$`*?]/.test(p)) return;
       if (out.length >= 32) throw new Error(TOO_MANY_SCRIPTS);
-      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps });
+      // #7046: bash file.sh is bash text whatever shell the hook named, including none
+      out.push({ path: scriptPath(cwd, p), cwd, deployHost: vps, ...(via === 'bash' ? { shell: 'bash' } : {}) });
     };
     let i = 0;
     for (;;) {
@@ -5667,7 +5706,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
     if (n === 'source' || n === '.' || n === 'call') { add(a[0]); continue; }
     if (SCRIPT_SHELLS.has(n)) {
       if (piped) { out.push(...feed); feed = []; }
-      for (const r of seg.matchAll(/(?:^|\s)0?<[ \t]*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g)) add(pathWord(r[1]));
+      for (const r of seg.matchAll(/(?:^|\s)0?<[ \t]*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g)) add(pathWord(r[1]), n);
       for (let j = 0; j < a.length; j++) {
         if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a[j])) { // the code it is given may run a script too
           let c = j + 1;
@@ -5679,7 +5718,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
         if (/^[-+]O$|^[-+]o$|^--(?:rcfile|init-file)$/.test(a[j])) { j++; continue; }
         if (/^[-+]/.test(a[j])) continue;
         if (/^\d*[<>]/.test(a[j])) break;
-        add(a[j]);
+        add(a[j], n);
         break;
       }
     } else if (n === 'pwsh' || n === 'powershell') {
@@ -7822,7 +7861,10 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
       if (typeof text !== 'string') continue;
       bytes += text.length;
       if (bytes > 1024 * 1024) return 'shell scripts exceed the guard read limit (1 MB): split the command';
-      const read = readings(text); // #4776: bash drops a script's carriage returns too
+      // #4776: bash drops a script's carriage returns too. #7046: a file bash runs, or whose shebang is bash, is bash
+      // text even when the hook names no shell (or names another): \" stays an escaped quote there
+      const bodyShell = pending[i].shell === 'bash' || /^#![^\n]*[/ \t]bash(?=\s|$)/.test(text) ? 'bash' : shell;
+      const read = readings(text, bodyShell);
       // #4803, #4777: without redirects, and each again without the comments that hold a quote
       for (const r of read.flatMap((x) => unredirected(x))) {
         const inner = innerCommands(stripMessages(r));
@@ -9802,7 +9844,7 @@ function evaluateOne(req) {
           }
         }
       }
-      if (readings(command).some(unplacedRedirect)) return block('input', UNPLACED);
+      if (readings(command, shell).some(unplacedRedirect)) return block('input', UNPLACED); // #7046: same as a script, bash does not also drop \"
       const fed = fedPayloads(command);
       if (fed === null) return block('input', FED_UNREADABLE);
       if (fed.length && depth >= 3) return block('input', FED_TOO_DEEP);
