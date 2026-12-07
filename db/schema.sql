@@ -813,6 +813,13 @@ begin
       raise exception 'label % names no agent: for: takes one of %', lower(r), array_to_string(cb._agents_main(), ', ');
     end if;
   end if;
+  -- A card may start at approval or wait in Backlog before its first approval.
+  if new.status = 'next' and new.stage is not null
+     and (tg_op = 'INSERT' or old.status is distinct from new.status or old.stage is distinct from new.stage) and cb._pipeline(new.project)
+     and cb._flow_step(new.project, new.stage) ->> 'kind' = 'approve' then
+    new.status := 'review';
+    new.assignee := null;
+  end if;
   -- squad pipeline guard (#3598): a staged card leaves its flow only through Ahmed's dashboard, or the lead with a note
   if tg_op = 'UPDATE' and old.stage is not null and cb._pipeline(old.project) and current_setting('cb.stage_ok', true) is distinct from 'on' then
     if new.status in ('done', 'cancelled') and new.status is distinct from old.status then
@@ -4739,6 +4746,7 @@ drop function if exists cb.page_approve cascade;
 drop function if exists cb.page_list cascade;
 drop function if exists cb.stage_set cascade;
 drop function if exists cb._stage_move cascade;
+drop function if exists cb.tasks_open_approval cascade;
 drop function if exists cb._check_pass_report cascade;
 drop function if exists cb._pass_report_for cascade;
 drop function if exists cb.stage_pass cascade;
@@ -4830,6 +4838,7 @@ begin
 end $$;
 -- a saved flow is a non-empty list of steps with unique non-empty keys, each of the six kinds
 create function cb.flows_before() returns trigger language plpgsql as $$
+declare bad_key text;
 begin
   if jsonb_typeof(new.steps) is distinct from 'array' or jsonb_array_length(new.steps) = 0
      or exists (select 1 from jsonb_array_elements(new.steps) s
@@ -4840,6 +4849,15 @@ begin
      or (select count(distinct s ->> 'key') from jsonb_array_elements(new.steps) s) <> jsonb_array_length(new.steps) then
     raise exception 'flow_steps: a flow is a non-empty list of steps, each with its own key and a kind of page, approve, change, verdict, merge or check'
       using errcode = 'check_violation';
+  end if;
+  with steps as (select * from jsonb_array_elements(new.steps) with ordinality as x(step, pos))
+  select a.step ->> 'key' into bad_key from steps a
+   where a.step ->> 'kind' = 'approve' and not exists (
+     select 1 from steps dest where dest.step -> 'key' = a.step -> 'on_fail'
+        or (a.step ->> 'on_fail' is null and dest.pos < a.pos and dest.step ->> 'kind' = 'page'))
+   order by a.pos limit 1;
+  if found then
+    raise exception 'flow_steps: give approval step % an on_fail target naming a step in this flow', bad_key using errcode = 'check_violation';
   end if;
   return new;
 end $$;
@@ -5200,10 +5218,9 @@ end $$;
 -- to merge into the card; the history event keeps all of it plus the stage change.
 create function cb._stage_move(tid bigint, to_stage text, hold text, note text, data jsonb default '{}') returns void language plpgsql as $$
 #variable_conflict use_variable
-declare fromst text; p text; title text; to_kind text; kept text[];
-        pg cb.pages%rowtype; qid bigint; saved_actor text;
+declare fromst text; p text; to_kind text; kept text[];
 begin
-  select t.stage, t.project, t.title, cb._for_agents(t.labels) into fromst, p, title, kept from cb.tasks t where t.id = tid for update;
+  select t.stage, t.project, cb._for_agents(t.labels) into fromst, p, kept from cb.tasks t where t.id = tid for update;
   to_kind := cb._flow_step(p, to_stage) ->> 'kind';
   -- #4593 review 100 F2 (lead's ruling): a for: label binds the next claim only: a card that passes its stage loses it,
   -- and the history says so in plain words. Entering its first stage (from none) keeps it. #4679: so does a move into or
@@ -5229,20 +5246,30 @@ begin
   perform set_config('cb.note', '', true);
   perform set_config('cb.data', '', true);
   delete from cb.stage_nudges n where n.task_id = tid;
-  if to_kind = 'approve' then
-    select * into pg from cb.pages g where g.task_id = tid;
-    saved_actor := current_setting('cb.actor', true);
-    -- #4559: an approval question can still be opened while the project wraps up.
-    perform set_config('cb.ask_internal', 'on', true);
-    qid := cb.ask(p, format('Approve the design for #%s "%s"?', tid, title),
-                  jsonb_build_array(jsonb_build_object('label', 'Approve', 'description', 'advance the card'),
-                                    jsonb_build_object('label', 'Changes needed', 'description', 'send it back with your note')),
-                  task_id => tid::text, context => pg.body || E'\n\nv' || pg.version || ', written by ' || pg.updated_by, actor => 'board');
-    perform set_config('cb.ask_internal', '', true);
-    perform set_config('cb.actor', coalesce(saved_actor, ''), true);
-    update cb.questions q set approval_for = tid, page_version = pg.version where q.id = qid;
-  end if;
 end $$;
+
+create function cb.tasks_open_approval() returns trigger language plpgsql as $$
+declare pg cb.pages%rowtype; qid bigint; saved_actor text := current_setting('cb.actor', true);
+begin
+  if not cb._pipeline(new.project) or (cb._flow_step(new.project, new.stage) ->> 'kind') is distinct from 'approve' then return null; end if;
+  if tg_op = 'UPDATE' and old.stage = new.stage and exists
+     (select 1 from cb.questions q where q.approval_for = new.id and q.status = 'open') then
+    return null;
+  end if;
+  select * into pg from cb.pages g where g.task_id = new.id;
+  -- #4559: a card already in flight can still reach approval while the project wraps up.
+  perform set_config('cb.ask_internal', 'on', true);
+  qid := cb.ask(new.project, format('Approve %s for #%s "%s"?', case when pg.id is null then new.stage else 'the design' end, new.id, new.title),
+                jsonb_build_array(jsonb_build_object('label', 'Approve', 'description', 'advance the card'),
+                                  jsonb_build_object('label', 'Changes needed', 'description', 'send it back with your note')),
+                task_id => new.id::text, context => coalesce(pg.body || E'\n\nv' || pg.version || ', written by ' || pg.updated_by, new.body), actor => 'board');
+  perform set_config('cb.ask_internal', '', true);
+  perform set_config('cb.actor', coalesce(saved_actor, ''), true);
+  update cb.questions q set approval_for = new.id, page_version = pg.version where q.id = qid;
+  return null;
+end $$;
+create or replace trigger tasks_open_approval after insert or update of stage, status on cb.tasks
+  for each row when (new.status = 'review' and new.stage is not null) execute function cb.tasks_open_approval();
 
 -- Validate and normalize an optional structured cb pass report (#4355):
 -- {files?: string[], tests?: [{cmd, result}], risks?: string[], followups?: string[]}, capped at 32 KB, guest-sanitized.
