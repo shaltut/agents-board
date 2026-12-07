@@ -2,12 +2,13 @@
 // port is the guard). It publishes this PC's recipe names to the board, claims queued jobs into its slots, runs them
 // (cli/runner-job.ts), finishes them on the board and serves their logs to the peers in runner.json.
 import http from 'node:http';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { connect, machine } from '../server/db.ts';
-import { allAsideNote, freeLane, LaneBench, loadConfig, type RunnerConfig } from './recipes.ts';
+import { allAsideNote, excludedLanes, freeLane, LaneBench, loadConfig, type RunnerConfig } from './recipes.ts';
 import { boardHello, boardStackGap, type Board } from './runner-board.ts';
 import { apiBoard, call } from './board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
@@ -16,6 +17,7 @@ import { finish, handBack, reap, runJob, stackGate } from './runner-job.ts';
 import { isNetworkError, survive } from './survive.ts';
 import { createDrain, drainFile } from './runner-drain.ts';
 import { settleOrphans } from './runner-settle.ts';
+import { dockerGate, dockerProbe } from './runner-docker.ts';
 
 const say = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
 // #3902: once up, a dropped board connection is logged and outlived, not an exit (anything else still exits); before
@@ -101,7 +103,7 @@ setInterval(() => { if (existsSync(DRAIN)) drain.request('drain requested'); }, 
 
 // the version covers all of the runner's own code
 const VERSION = createHash('sha1')
-  .update([import.meta.filename, ...['runner-job.ts', 'runner-reap.ts', 'process-output.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
+  .update([import.meta.filename, ...['runner-job.ts', 'runner-docker.ts', 'runner-reap.ts', 'process-output.ts', 'recipes.ts', 'summary.ts', 'runner-board.ts', 'board.ts', 'transport.ts'].map((f) => join(import.meta.dirname, f))].map((f) => readFileSync(f, 'utf8')).join('\0'))
   .digest('hex').slice(0, 7);
 // #3222 S4: a board address with this machine's runner key (cli/transport.ts) puts the runner on the worker API, and
 // then it opens no database connection; else it connects to the database as before. The job env never gets either.
@@ -131,6 +133,12 @@ if (hello.ended) say(`${hello.ended} job(s) left running by the last run ended a
 // #4710: this runner's DB test stacks start at least this many seconds apart (the board's stack_gap_set, else 30)
 const stackGap = await boardStackGap(board, NAME, say);
 const stackTurn = stackGate(stackGap * 1000);
+// #6424: a DB lane whose host port Windows keeps out of reach (an excluded port range, often reserved by Hyper-V at boot) gets
+// no job in this run: docker could never bind it. Read once; a range that appears later is #6368's taken port (set aside a while)
+const shut = process.platform !== 'win32' ? [] : excludedLanes(cfg, (() => {
+  try { return spawnSync('netsh', ['int', 'ipv4', 'show', 'excludedportrange', 'protocol=tcp'], { encoding: 'utf8', timeout: 10_000, windowsHide: true }).stdout ?? ''; } catch { return ''; }
+})());
+for (const x of shut) say(`DB lane ${x.lane} is set aside for this run: its port ${x.port} is in a Windows excluded port range (${x.range}; netsh int ipv4 show excludedportrange protocol=tcp)`);
 
 const prune = () => {
   try {
@@ -145,6 +153,15 @@ setInterval(prune, 86_400_000);
 // #6368: a DB lane whose host port another process holds is not given a job for this long (in memory: a restart forgets it)
 const LANE_ASIDE_MS = 10 * 60_000;
 const bench = new LaneBench(LANE_ASIDE_MS);
+// #6745: a claim that may take a DB job asks Docker first (cached, backed off while down); a runner with no DB recipe never asks
+const hasDb = Object.values(cfg.projects).some((p) => Object.values(p.repos).some((r) => Object.values(r.recipes).some((x) => x.db)));
+const docker = dockerGate({
+  // docker version asks the engine for its version only: about 0.2 s against docker info's 1 s, and exits 1 when the engine does not answer
+  probe: dockerProbe(['docker', 'version', '--format', '{{.Server.Version}}'], 15_000, HOME),
+  say,
+  tell: async (up) => { await board('runner_docker', { runner: NAME, up }); },
+  wake: () => { claim(); },
+});
 
 function start(slot: number, j: any, lane: number | undefined) {
   const stop = new AbortController();
@@ -161,14 +178,24 @@ function start(slot: number, j: any, lane: number | undefined) {
       return 'run';
     }
   };
-  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede });
+  // #6652: the base and head a PR job's merge was built from, for merge-on-green. A failure (a board from before job_set_merge, the
+  // network) is said and the job runs on: a job with none recorded is simply no proof of a merge
+  const recordMerge = async (base: string, head: string) => {
+    try {
+      if (await board('job_set_merge', { id: Number(j.id), runner: NAME, base, head }) !== true) say(`job #${j.id}: the board did not record its merge (the job is no longer running here)`);
+    } catch (e: any) { say(`job #${j.id}: could not record its merge on the board (${e?.message ?? e}); running it`); }
+  };
+  const work = runJob(j, { cfg, home: HOME, slot, lane, stop: stop.signal, stackTurn, supersede, recordMerge });
   work
     .then(async (r) => {
       if (!r) return say(`job #${j.id} cancelled`);
       if (r.superseded) return say(`job #${j.id} superseded: ${r.summary}; the board ended it, nothing was run`); // #6430: the board holds its end
-      if (r.requeue) { // #6368: its lane's host port is taken: set the lane aside, and queue the job again for another lane
-        bench.add(r.requeue.lane);
-        setTimeout(claim, LANE_ASIDE_MS + 1000); // the lane is offered again then, even when no notice, beat or job end asks before
+      if (r.requeue) {
+        if ('docker' in r.requeue) docker.lost(); // #6745: Docker is down: claim no DB job until it answers, and queue this one again
+        else { // #6368: its lane's host port is taken: set the lane aside, and queue the job again for another lane
+          bench.add(r.requeue.lane);
+          setTimeout(claim, LANE_ASIDE_MS + 1000); // the lane is offered again then, even when no notice, beat or job end asks before
+        }
         if (await handBack(board, NAME, Number(j.id), r, say)) return;
       }
       const done = await finish(board, NAME, Number(j.id), r, say);
@@ -197,12 +224,12 @@ async function claim() {
       for (; !stopping;) {
         const free = Array.from({ length: cfg.slots }, (_, i) => i + 1).find((s) => !slots.has(s));
         if (free === undefined) break;
-        const aside = bench.lanes();
+        const aside = [...new Set([...bench.lanes(), ...shut.map((x) => x.lane)])];
         const lane = freeLane([...slots.values()].flatMap((s) => s.lane === undefined ? [] : [s.lane]), cfg.dbLanes, aside);
         const why = allAsideNote(aside, cfg.dbLanes, LANE_ASIDE_MS / 60_000);
         if (why && !asideSaid) say(why);
         asideSaid = why !== null; // once per stretch of every lane being set aside, not on every claim
-        const j = await board('job_claim', { runner: NAME, allow_db: lane !== undefined });
+        const j = await board('job_claim', { runner: NAME, allow_db: lane !== undefined && hasDb && await docker.ok() });
         if (!j) break;
         start(free, j, j.db === true ? lane : undefined); // a job claimed as a drain began still runs: the drain waits for it
       }

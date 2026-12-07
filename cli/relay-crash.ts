@@ -13,8 +13,9 @@ async function tellBoard(tell: () => Promise<unknown>, taken: () => boolean): Pr
     if (taken()) return 'another relay holds the seat: the board was not told';
     let limit: NodeJS.Timeout | undefined;
     try {
-      const row = await Promise.race([tell(), new Promise<never>((_, no) => { limit = setTimeout(() => no(new Error('no answer')), 5000); })]);
-      return row ? 'told the board' : 'the board has no seat for this pane: not told';
+      // #6798: cb.relay_exit always has the row (it makes one for a pane with none): an answer is told
+      await Promise.race([tell(), new Promise<never>((_, no) => { limit = setTimeout(() => no(new Error('no answer')), 5000); })]);
+      return 'told the board';
     } catch (e: any) {
       if (e?.code === '42883') return 'the board is older than this code: not told';
       await new Promise((r) => setTimeout(r, 5000));
