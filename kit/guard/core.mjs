@@ -4513,6 +4513,32 @@ function scriptBody(command, unquoted = false, led = false) {
   }
   return null; // no closing line: nothing is skipped
 }
+// #6914: in a heredoc with a quoted delimiter the shell expands nothing, so a backtick in it is no command substitution. A python
+// script read from one is judged with its backticks as blanks (a backtick pair in a string read as a command refused the card's
+// markdown edit), only when the strictly bounded text allows it: the command's first line is python reading the heredoc and ends
+// at the delimiter (nothing piped or substituted), and nothing in the body, strings included, names a way to start a process or
+// reach one (an import, eval, a dunder or any non-ASCII character: python reads a fullwidth exec as exec). ruby and perl run
+// backticks as shell; node is read as main reads it (the lead's N2 ruling on #6375: JS reaches Function by too many spellings for
+// a word list to hold). Every other rule reads the body as before. One pass of each regex
+const INERT_INTERPRETER = /^[ \t]*(?:python3?|py)(?:\.exe)?(?=[ \t])/;
+const PYTHON_REACH = /__|[^\x00-\x7F]|\b(?:import|exec|eval|compile|getattr|setattr|delattr|vars|globals|locals|breakpoint|help)\b/;
+function inertScript(command) {
+  if (!command.includes('\x60')) return command;
+  const nl = command.indexOf('\n');
+  if (nl < 0) return command;
+  const line = command.slice(0, nl);
+  const header = BODY_HEADER.exec(line), who = INERT_INTERPRETER.exec(line);
+  if (!header || !who) return command;
+  for (let at = nl + 1, end; at < command.length; at = end + 1) {
+    end = command.indexOf('\n', at);
+    if (end < 0) end = command.length;
+    if (command.slice(at, end).replace(/[\r\0]/g, '').trim() !== header[2]) continue;
+    const body = command.slice(nl + 1, at);
+    if (PYTHON_REACH.test(body)) return command;
+    return command.slice(0, nl + 1) + body.replaceAll('\x60', ' ') + command.slice(at);
+  }
+  return command; // no closing line: nothing is read otherwise
+}
 const withoutScriptBody = (command) => scriptBody(command)?.outside ?? command;
 // #5161: a builtin that sets or removes variables, given a seat variable with quotes or a backslash in it (export "CB_ROLE=x",
 // export -n "CB_ROLE", unset 'CB_AGENT', setx "CB_ROLE" x, declare -n r="CB_ROLE"): the shell takes them off. The quoted text is blanked
@@ -9950,6 +9976,9 @@ export function evaluate(req) { // F5: the verdict lasts one evaluate
   nameCache = new Map();
   unquoteCache = new Map();
   try {
+    // #6914: a python heredoc body that can start no process is read with its backticks as blanks (PowerShell has no heredoc)
+    const inert = req?.tool === 'shell' && typeof req.command === 'string' && req.shell !== 'powershell' ? inertScript(req.command) : null;
+    if (inert !== null && inert !== req.command) req = { ...req, command: inert };
     const first = evaluateOne(req);
     const command = req?.command;
     if (!first.allow || typeof command !== 'string' || !funsubGate(command)) return first;
