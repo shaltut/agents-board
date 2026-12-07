@@ -41,7 +41,7 @@ git('commit', '-qm', 'fixtures');
 git('push', '-q', 'origin', 'main');
 const sha = git('rev-parse', 'HEAD');
 let seq = 0;
-async function dbJob(mode: string, lane: number | undefined = 2, step = 0, dockerInfo = ['node', '-e', 'void 0']) {
+async function dbJob(mode: string, lane: number | undefined = 2, step = 0, memHeld?: () => string | null, dockerInfo = ['node', '-e', 'void 0']) {
   const id = ++seq, project = `lane-${id}`;
   const cfg = loadConfig(JSON.stringify({ slots: 2, dbLanes: 2, laneEnv: ['TEST_STACK_PROJECT', 'TEST_STACK_PG_PORT'], log: { host: '127.0.0.1', port: 1, peers: [] }, projects: {
     [project]: { base: join(root, 'slots'), git: origin, lockfile: 'lock.txt', install: ['node', '-e', 'void 0'], installTimeout: 60,
@@ -49,7 +49,7 @@ async function dbJob(mode: string, lane: number | undefined = 2, step = 0, docke
         env: { MODE: mode, TEST_STACK_PROJECT: 'it-{lane}', TEST_STACK_PG_PORT: '5544{lane}' } } } },
   } }));
   const result = await runJob({ id, project, recipe: 'itest', sha, params: {} },
-    { cfg, home, slot: 1, lane, stop: new AbortController().signal, dockerInfo });
+    { cfg, home, slot: 1, lane, stop: new AbortController().signal, dockerInfo, memHeld });
   return { result, log: readFileSync(join(home, 'logs', `${id}.log`), 'utf8') };
 }
 
@@ -98,6 +98,22 @@ test('docker 28 wording of a taken lane port is handed back too', async () => {
   assert.deepEqual(result!.requeue, { lane: 1, port: '55441' });
 });
 
+// #6673: memory is read again just before a DB job's stack comes up (its stack turn), as jobs claimed together all saw the same
+// free memory at claim time: under the minimum, the job is handed back for another runner and its lane is not set aside
+test('a DB job whose stack would start while free memory is under the minimum is handed back before its stack-up', async () => {
+  const note = 'free memory 9.6 GB is under the 16 GB this runner keeps free (runner.json minFreeMb)';
+  const { result, log } = await dbJob('ok', 2, 0, () => note);
+  assert.ok(result);
+  assert.deepEqual(result.requeue, { lane: 2, port: null, memory: true });
+  assert.equal(result.state, 'error', 'a runner that does not know requeue ends it as an error, as before');
+  assert.equal(result.summary, `DB lane 2 did not start its test stack: ${note}`);
+  assert.match(log, /runner: DB lane 2 did not start its test stack: free memory 9\.6 GB is under the 16 GB/);
+  assert.doesNotMatch(log, /ℹ pass 1/, 'the stack-up step never ran');
+  const ok = await dbJob('ok', 2, 0, () => null);
+  assert.equal(ok.result!.state, 'passed');
+  assert.equal(ok.result!.requeue, undefined);
+});
+
 // #6745: Docker down is the machine's fault, not the job's: the job is handed back (requeue.docker) with words that say what to do,
 // whether Docker was already down when the job started or died while it ran. The runner then claims no DB job until Docker answers.
 // a stand-in for `docker info` that answers up `ups` times, then down
@@ -107,7 +123,7 @@ const flaky = (ups: number) => {
 };
 
 test('Docker not running when a DB job starts: handed back, nothing run, words that say what to do', async () => {
-  const { result, log } = await dbJob('ok', 2, 0, flaky(0));
+  const { result, log } = await dbJob('ok', 2, 0, undefined, flaky(0));
   assert.ok(result);
   assert.deepEqual(result.requeue, { docker: true });
   assert.equal(result.state, 'error', 'a board that cannot take it back ends it as an error');
@@ -118,19 +134,19 @@ test('Docker not running when a DB job starts: handed back, nothing run, words t
 });
 
 test('Docker that dies while a DB job runs: the failed step is handed back, not failed', async () => {
-  const { result, log } = await dbJob('tests', 2, 0, flaky(1));
+  const { result, log } = await dbJob('tests', 2, 0, undefined, flaky(1));
   assert.deepEqual(result!.requeue, { docker: true });
   assert.match(result!.summary, /^error: Docker is not running on the runner machine/);
   assert.match(log, /runner: Docker is not running/);
 });
 
 test('a DB job that fails while Docker still answers fails as before', async () => {
-  const { result } = await dbJob('tests', 2, 0, flaky(5));
+  const { result } = await dbJob('tests', 2, 0, undefined, flaky(5));
   assert.equal(result!.requeue, undefined);
   assert.equal(result!.state, 'failed');
 });
 test('the Docker check after a failed step never shows in the step\'s last lines', async () => {
-  const { result } = await dbJob('exit', 2, 0, ['node', '-e', "console.log('DOCKER-REPORT'); console.error('DOCKER-WARNING')"]);
+  const { result } = await dbJob('exit', 2, 0, undefined, ['node', '-e', "console.log('DOCKER-REPORT'); console.error('DOCKER-WARNING')"]);
   assert.equal(result!.state, 'failed');
   assert.match(result!.summary, /last words of the step/);
   assert.doesNotMatch(result!.summary, /DOCKER-/);

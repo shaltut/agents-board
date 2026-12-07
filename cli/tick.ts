@@ -48,22 +48,35 @@ const SHA = /^[0-9a-f]{40}$/;
 export function prRef(link: string, project: string) {
   const v = link.trim();
   // GitHub's from the start: another site's path may spell github.com/ too
-  const u = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)(?=$|[/?#])/.exec(v);
+  // #6714: the spellings cb._pr_ref reads: any case, /pull/ or /pulls/, anything after the number, or owner/repo#N
+  const u = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/\s]+\/[^/\s]+)\/pulls?\/(\d+)(?=$|[/?#])/i.exec(v) ?? /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/.exec(v);
   const bare = u ? undefined : /^#?(\d+)\/?$/.exec(v)?.[1];
   if (!u && !bare) return null;
   const key = `GITHUB_REPO_${project.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
-  const repo = u ? u[1] : process.env[key] || dotenv(key), n = u ? u[2] : bare;
+  const repo = u ? u[1].toLowerCase() : process.env[key] || dotenv(key), n = u ? u[2] : bare;
   return n && repo && REPO.test(repo) ? { repo, n } : null;  // a repo that isn't owner/name never reaches gh
+}
+
+const cacheFile = () => process.env.CB_GH_CACHE || join(tmpdir(), 'cb-gh-cache.json');
+const age = (e: any) => (e && typeof e === 'object' && typeof e.at === 'number' && e.at <= Date.now() ? Date.now() - e.at : Infinity);
+const isPr = (e: any) => typeof e?.state === 'string' && typeof e?.head === 'string' && SHA.test(e.head);
+function loadCache(file: string) {
+  try { const c = JSON.parse(readFileSync(file, 'utf8')); if (c && typeof c === 'object' && !Array.isArray(c)) return c as Record<string, any>; } catch {}
+  return {};
+}
+
+/** #6872: the merged PRs the cache holds ("owner/repo#n", lower case), newest first, at most max (the call's body is
+ *  small, a cache lives for months). cb.tick leaves out the cards and verdicts of these: a merged PR never changes. */
+export function mergedKeys(file = cacheFile(), max = 5000) {
+  const c = loadCache(file);
+  return Object.entries(c).filter(([k, e]) => isPr(e) && e.state === 'MERGED' && age(e) !== Infinity)
+    .sort((x, y) => y[1].at - x[1].at).slice(0, max).map(([k]) => k.toLowerCase());
 }
 
 /** State of each PR ("owner/repo#n" → Pr): one gh graphql call per repo for what the cache doesn't hold fresh
  *  (ttl per PR; a merged PR never expires). A repo gh can't read is skipped, and its failure cached a minute. */
 export function github(refs: { repo: string; n: string }[], ttl: (key: string) => number) {
-  const file = process.env.CB_GH_CACHE || join(tmpdir(), 'cb-gh-cache.json');
-  let cache: Record<string, any> = {};
-  try { const c = JSON.parse(readFileSync(file, 'utf8')); if (c && typeof c === 'object' && !Array.isArray(c)) cache = c; } catch {}
-  const age = (e: any) => (e && typeof e === 'object' && typeof e.at === 'number' && e.at <= Date.now() ? Date.now() - e.at : Infinity);
-  const isPr = (e: any) => typeof e?.state === 'string' && typeof e?.head === 'string' && SHA.test(e.head);
+  const file = cacheFile(), cache = loadCache(file);
   const prs: Record<string, Pr> = {}, skipped: string[] = [], want = new Map<string, Set<string>>();
   for (const { repo, n } of refs) {
     const k = `${repo}#${n}`;
@@ -105,7 +118,11 @@ export function github(refs: { repo: string; n: string }[], ttl: (key: string) =
 }
 
 export async function tick(project: string, actor: string) {
-  const b: any = await call('tick', { project, actor });
+  // merged: what the cache knows is merged, so the board need not send its cards (null for none: an old board answers all)
+  const merged = mergedKeys();
+  // a board from before #6872 has no merged argument (42883, function does not exist): ask it as before
+  const b: any = await call('tick', { project, actor, ...(merged.length ? { merged } : {}) })
+    .catch((e: any) => { if (!merged.length || e?.code !== '42883') throw e; return call('tick', { project, actor }); });
   const items: Item[] = [];
   const add = (section: string, who: string, text: string, cmd: string | null, detail?: string) => items.push({ section, who, text, cmd, ...(detail ? { detail } : {}) });
   const P = q(project);
@@ -200,26 +217,58 @@ export async function tick(project: string, actor: string) {
     const gos = live.filter((v) => v.kind === 'GO'), go = gos.filter((v) => v.sha === pr.head).pop();
     const author = prs.filter((t: any) => !t.review && t.ref && vKey(t.ref.repo, t.ref.n) === k && t.assignee).pop()?.assignee;
     const nogos = live.filter((v) => v.kind === 'NO-GO'), nogo = nogos.filter((v) => v.sha === pr.head).pop();
-    const prLink = `--link ${q(`pr=https://github.com/${repo}/pull/${n}`)}`;
+    const url = `https://github.com/${repo}/pull/${n}`, prLink = `--link ${q(`pr=${url}`)}`;
+    // #6671: a review asked for already. An open review card is named, never added again; one finished after the last row
+    // (recorded or withdrawn) with its GO note at the head counts nothing here (rows decide), so its reviewer is asked for
+    // the row. An older note never revives a withdrawn GO.
+    // rv462: a review card held by one of the PR's builders stands for no review, and a GO note counts only when the
+    // card's holder wrote it (anyone can log any card; the holder may have changed since). The note's own time must follow the last
+    // row, recorded or withdrawn (a card finished later does not date an older note); a seat that withdrew its GO at this head is not asked for it again
+    // The builders are asked for only when a review is suggested (cb.pr_builders): the few stuck PRs, not every PR with rows.
+    const reviews = (built: Set<string>) => prs.filter((t: any) => t.review && t.ref && vKey(t.ref.repo, t.ref.n) === k && !(t.assignee && built.has(t.assignee)));
+    const byBuilderOf = (built: Set<string>) => prs.filter((t: any) => t.review && t.ref && vKey(t.ref.repo, t.ref.n) === k && !['done', 'cancelled'].includes(t.status)
+      && t.assignee && built.has(t.assignee)).pop();
+    const lastRow = Math.max(...vs.map((v) => Math.max(+new Date(v.at), v.withdrawn_at ? +new Date(v.withdrawn_at) : 0)));
+    const notedOf = (rs: any[]) => rs.filter((t: any) => t.status === 'done' && t.go && t.assignee && t.verdict_by === t.assignee && +new Date(t.verdict_at ?? t.done_at) > lastRow
+      && !vs.some((v) => v.kind === 'GO' && v.withdrawn_at && v.sha === pr.head && v.actor === t.assignee)
+      && /^[0-9a-f]{7,40}$/.test(String(t.commit ?? '').toLowerCase()) && pr.head.startsWith(String(t.commit).toLowerCase()))
+      .sort((x: any, y: any) => +new Date(x.done_at) - +new Date(y.done_at)).pop();
+    const review = async (text: string, cmd: string) => {
+      // only a board without cb.pr_builders (older) may leave the builders unknown, as before this check; any other failure is the tick's
+      const built = new Set<string>(await call('pr_builders', { repo, pr: Number(n), project })
+        .catch((e: any) => { if (/pr_builders/.test(String(e?.message)) && /does not exist|unknown function/.test(String(e?.message))) return []; throw e; }) as string[]);
+      const rs = reviews(built), byBuilder = byBuilderOf(built), openRv = rs.filter((t: any) => !['done', 'cancelled'].includes(t.status)).pop(), noted = notedOf(rs);
+      if (openRv) add('stuck', actor, `${text}; review #${openRv.id} is open (${openRv.assignee ?? 'unassigned'})`, null);
+      else if (noted) add('stuck', noted.assignee, `#${n} review #${noted.id} GO@${noted.commit} by ${noted.assignee} = head is a note, not a verdict row`,
+        `cb tell ${q(noted.assignee)} ${q(`#${n}: if you gave GO at ${short(pr.head)}, record it: cb verdict GO ${url} --sha ${pr.head} -t ${noted.id}`)}`);
+      else add('stuck', actor, byBuilder ? `${text}; review #${byBuilder.id} is held by ${byBuilder.assignee}, who built it` : text, cmd);
+    };
     if (nogo) {
       add('stuck', author ?? actor, `#${n} NO-GO@${short(nogo.sha)} = head by ${nogo.actor}`,
         author ? `cb tell ${q(author)} ${q(`#${n} has a NO-GO at its head (verdict #${nogo.id}): fix it, then ask for a new review`)}` : null);
       continue;
     }
+    // #6738: QA's FAIL at the head cancels the PASS: the PR waits for a fix and a new PASS, whatever the GO says
+    const fail = live.filter((v) => v.kind === 'FAIL' && v.sha === pr.head).pop();
+    if (fail) {
+      add('stuck', author ?? actor, `#${n} FAIL@${short(fail.sha)} = head by ${fail.actor}`,
+        author ? `cb tell ${q(author)} ${q(`#${n} has a QA FAIL at its head (verdict #${fail.id}): fix it, then ask QA to pass it`)}` : null);
+      continue;
+    }
     if (!go) {
       const old = nogos[nogos.length - 1], gone = vs.filter((v) => v.kind === 'GO' && v.withdrawn_at).pop();
       if (!gos.length && old) {
-        add('stuck', actor, `#${n} NO-GO@${short(old.sha)} by ${old.actor} at an old sha, HEAD MOVED to ${short(pr.head)}`,
+        await review(`#${n} NO-GO@${short(old.sha)} by ${old.actor} at an old sha, HEAD MOVED to ${short(pr.head)}`,
           `cb add ${P} ${q(`Delta review #${n} ${short(old.sha)}..${short(pr.head)}`)} -s next -l review ${prLink}`);
         continue;
       }
       if (!gos.length) {
-        add('stuck', actor, gone ? `#${n} GO withdrawn (verdict #${gone.id} by ${gone.actor}), needs review` : `#${n} has verdict rows but no GO, needs review`,
+        await review(gone ? `#${n} GO withdrawn (verdict #${gone.id} by ${gone.actor}), needs review` : `#${n} has verdict rows but no GO, needs review`,
           `cb add ${P} ${q(`Review #${n}${gone ? ' (GO withdrawn)' : ''}`)} -s next -l review ${prLink}`);
         continue;
       }
       const last = gos[gos.length - 1];
-      add('stuck', actor, `#${n} GO@${short(last.sha)} by ${last.actor}, HEAD MOVED to ${short(pr.head)}`,
+      await review(`#${n} GO@${short(last.sha)} by ${last.actor}, HEAD MOVED to ${short(pr.head)}`,
         `cb add ${P} ${q(`Delta review #${n} ${short(last.sha)}..${short(pr.head)}`)} -s next -l review ${prLink}`);
       continue;
     }

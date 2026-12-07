@@ -1,17 +1,22 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { rpc, useProjects, type Project } from '@/lib/api'
 import { href } from '@/lib/route'
 import { saveError } from '@/lib/squad'
-import { STATE_LABEL, actions, confirmText, countsLine, doneText, groups, stateLine, type Action, type Preview, type State } from '@/lib/projects'
+import { MoreHorizontal, Settings as Gear } from 'lucide-react'
+import { actions, confirmText, countsLine, doneText, groups, stateLine, type Action, type Preview, type State } from '@/lib/projects'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { ProjectDot } from '@/components/Chips'
+import { MutedLogins } from '@/components/settings/GitHub'
+import { StatePill } from './StatePill'
 
-/** The Projects page (#4559 slice 2), in place of the old settings chooser: every project with its state, and Ahmed's
- *  Enable, Disable, Archive and Unarchive. Disable and Archive ask first, with the counts cb.project_state_preview
+/** The Projects page (#4559 slice 2; laid out as a table in #6853, Q4100): every project with its numbers read down
+ *  columns, and Ahmed's Enable, Disable, Archive and Unarchive. Under it, folded, what every project shares (the muted GitHub
+ *  logins, and a link to the Roles page for the role library and texts, #6854): a change there reaches every project, so it lives here, not on one project's settings. Disable and Archive ask first, with the counts cb.project_state_preview
  *  reads. Owner only: App.tsx keeps other admins off the page, and the server refuses their change (OWNER_ONLY). */
 export function ProjectsList() {
   const { data: projects = [], isLoading } = useProjects()
@@ -55,10 +60,15 @@ export function ProjectsList() {
       </p>
       {isLoading ? <p className="text-sm text-muted-foreground">Loading projects…</p> : (
         <>
-          <ul className="divide-y rounded-lg border bg-card">
-            {shown.map((p) => <Row key={p.slug} p={p} busy={busy === p.slug} onAct={(a) => act(p, a)} />)}
-            {shown.length === 0 && <li className="px-3 py-3 text-sm text-muted-foreground">No project is enabled or disabled.</li>}
-          </ul>
+          <div className="rounded-lg border bg-card">
+            <div aria-hidden className={cn(GRID, 'hidden border-b px-3 py-2 text-xs text-muted-foreground sm:grid')}>
+              <span>Project</span>{COLS.map((c) => <span key={c} className="text-right">{c}</span>)}<span />
+            </div>
+            <ul className="divide-y">
+              {shown.map((p) => <Row key={p.slug} p={p} busy={busy === p.slug} onAct={(a) => act(p, a)} />)}
+              {shown.length === 0 && <li className="px-3 py-3 text-sm text-muted-foreground">No project is enabled or disabled.</li>}
+            </ul>
+          </div>
           {archived.length > 0 && (
             <details className="mt-4 rounded-lg border bg-card">
               <summary className="cursor-pointer px-3 py-2.5 text-sm font-medium">Archived ({archived.length})</summary>
@@ -69,6 +79,16 @@ export function ProjectsList() {
           )}
         </>
       )}
+      <h2 className="mt-8 mb-1 text-lg font-semibold tracking-[-0.01em]">Board-wide</h2>
+      <p className="mb-3 max-w-[80ch] text-sm text-muted-foreground text-pretty">What every project shares: a change here reaches all of them.</p>
+      {/* #6854: the role library and the shared role texts live on the Roles page (page v6, 2.7) */}
+      <p className="mb-3 text-sm">
+        The roles squads pick from and the role texts every project shares are on the <a href={href({ view: 'roles' })} className="underline underline-offset-4">Roles</a> page.
+      </p>
+      <details className="rounded-lg border bg-card">
+        <summary className="cursor-pointer px-3 py-2.5 text-sm font-medium">Muted GitHub logins</summary>
+        <div className="border-t p-3"><MutedLogins /></div>
+      </details>
       <Dialog open={!!asking} onOpenChange={(o) => { if (!o) setAsking(null) }}>
         {asking && ask && (
           <DialogContent className="max-w-[calc(100%-2rem)] sm:max-w-md">
@@ -92,39 +112,63 @@ export function ProjectsList() {
 /** A project's board, fresh: no card, session, huddle, epic or goal carried over. */
 const boardHref = (slug: string) => href({ view: 'board', project: slug })
 
-const PILL: Record<State, string> = {
-  enabled: 'bg-raised text-foreground',
-  disabled: 'bg-lamp-soft text-lamp-ink',
-  archived: 'bg-raised text-muted-foreground',
-}
+const COLS = ['For you', 'In progress', 'Open', 'Seats live', 'Pipeline', 'Supervisor'] as const
+const GRID = 'sm:grid sm:grid-cols-[minmax(10rem,1fr)_repeat(6,5.5rem)_7.5rem] sm:items-center sm:gap-3'
 
-/** One project: name and state, the counts, then Settings and the state buttons. On a phone the three stack. */
-function Row({ p, busy, onAct }: { p: Project; busy: boolean; onAct: (a: Action) => void }) {
+/** One number column; on a phone the cells wrap under the name with their label. Zero reads as a dash. */
+function Cell({ label, children, warn }: { label: string; children: ReactNode; warn?: boolean }) {
   return (
-    <li className="flex flex-col gap-2 px-3 py-3 sm:flex-row sm:items-center sm:gap-4">
-      <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-2">
-          <ProjectDot slug={p.slug} />
-          {/* every state opens its board: a disabled or archived project's cards stay readable (design §3, §6) */}
-          <a href={boardHref(p.slug)} className="truncate font-medium underline-offset-4 hover:underline">{p.name}</a>
-          <StatePill state={p.state} />
-        </div>
-        <p className="mt-0.5 text-[13px] text-muted-foreground text-pretty">
-          {p.state !== 'enabled' && <>{stateLine(p)} · </>}{countsLine(p)}
-        </p>
+    <span className={cn('inline-flex gap-1 text-sm tabular-nums sm:justify-end', warn && 'font-medium text-lamp-ink dark:text-lamp')}>
+      <span className="text-muted-foreground sm:hidden">{label}</span>{children}
+    </span>
+  )
+}
+const n = (v: number) => v || '–'
+const onOff = (b: boolean) => (b ? 'On' : 'Off')
+
+/** One project: name and state, its numbers (an enabled one) or its state line (disabled, archived), then Settings, the
+ *  everyday state button (Enable, Unarchive) and a menu with the ones that ask first (Disable, Archive). */
+function Row({ p, busy, onAct }: { p: Project; busy: boolean; onAct: (a: Action) => void }) {
+  const all = actions(p.state)
+  const now = all.filter((a) => !a.confirm), asking = all.filter((a) => a.confirm)
+  return (
+    <li className={cn(GRID, 'flex flex-col gap-2 px-3 py-2.5')}>
+      <div className="flex min-w-0 items-center gap-2">
+        <ProjectDot slug={p.slug} />
+        {/* every state opens its board: a disabled or archived project's cards stay readable (design §3, §6) */}
+        <a href={boardHref(p.slug)} className="truncate font-medium underline-offset-4 hover:underline">{p.name}</a>
+        {p.state !== 'enabled' && <StatePill state={p.state} />}
       </div>
-      <div className="flex flex-wrap items-center gap-2">
+      {p.state === 'enabled' ? (
+        <div className="flex flex-wrap gap-x-4 gap-y-1 sm:contents">
+          <Cell label="For you" warn={p.question_count > 0}>{n(p.question_count)}</Cell>
+          <Cell label="In progress">{n(p.in_progress_count)}</Cell>
+          <Cell label="Open">{n(p.open_count)}</Cell>
+          <Cell label="Seats live">{n(p.seats_live)}</Cell>
+          <Cell label="Pipeline">{onOff(p.pipeline)}</Cell>
+          <Cell label="Supervisor">{onOff(p.supervised)}</Cell>
+        </div>
+      ) : (
+        <p className="text-[13px] text-muted-foreground text-pretty sm:col-span-6">{stateLine(p)} · {countsLine(p)}</p>
+      )}
+      <div className="flex items-center gap-1 sm:justify-end">
+        {now.map((a) => <Button key={a.to} variant="outline" size="sm" disabled={busy} onClick={() => onAct(a)}>{a.label}</Button>)}
         {p.state !== 'archived' && (
-          <Button variant="ghost" size="sm" asChild><a href={href({ view: 'settings', project: p.slug })}>Settings</a></Button>
+          <Button variant="ghost" size="icon-sm" asChild title="Settings">
+            <a href={href({ view: 'settings', project: p.slug })} aria-label={`Settings of ${p.name}`}><Gear /></a>
+          </Button>
         )}
-        {actions(p.state).map((a) => (
-          <Button key={a.to} variant="outline" size="sm" disabled={busy} onClick={() => onAct(a)}>{a.label}</Button>
-        ))}
+        {asking.length > 0 && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon-sm" disabled={busy} aria-label={`More for ${p.name}`}><MoreHorizontal /></Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              {asking.map((a) => <DropdownMenuItem key={a.to} onSelect={() => onAct(a)}>{a.label}</DropdownMenuItem>)}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
       </div>
     </li>
   )
-}
-
-export function StatePill({ state, className }: { state: State; className?: string }) {
-  return <span className={cn('shrink-0 rounded-full px-2 py-0.5 text-xs', PILL[state], className)}>{STATE_LABEL[state]}</span>
 }
