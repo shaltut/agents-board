@@ -112,7 +112,13 @@ test('#7103: the key or config ssh is told to use (-i, -F) is read: git fetch wi
     'ssh -i ~/.ssh/id host; echo k >> ~/.ssh/authorized_keys', 'ssh-keygen -f ~/.ssh/id_ed25519 -N ""',
     // R2 at b6623da6: the ssh word must be a command word. tee -i ignores interrupts, and GNU sed permutes -i to edit in place
     'echo k | tee -a ssh -i ~/.ssh/authorized_keys', 'echo k | tee ssh -i ~/.ssh/authorized_keys',
-    "sed 's/$/ k/' ssh -i ~/.ssh/authorized_keys", 'sed \'s/x/y/\' ssh -i "$HOME/.ssh/config"', 'git fetch; tee -a ssh -i ~/.ssh/authorized_keys']);
+    "sed 's/$/ k/' ssh -i ~/.ssh/authorized_keys", 'sed \'s/x/y/\' ssh -i "$HOME/.ssh/config"', 'git fetch; tee -a ssh -i ~/.ssh/authorized_keys',
+    // R2 at 14344abe: = starts a command word only as GIT_SSH_COMMAND's or sshCommand's value; a closing quote does not
+    'sed s/$/ k/ x=ssh -i ~/.ssh/authorized_keys', 'tee a=ssh -i ~/.ssh/config', "tee 'a' ssh -i ~/.ssh/authorized_keys",
+    'tee "a" ssh -i ~/.ssh/authorized_keys', 'tee -a ssh -o X=y -i ~/.ssh/authorized_keys',
+    'GIT_SSH_COMMAND="ssh -i ~/.ssh/id" git fetch && echo k >> ~/.ssh/authorized_keys']);
+  mustAllow(['GIT_SSH_COMMAND=ssh -o StrictHostKeyChecking=no -i ~/.ssh/k git fetch', 'GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=no -i ~/.ssh/k" git fetch',
+    'git -c core.sshCommand=ssh -i ~/.ssh/k fetch']);
   mustAllow(['GIT_SSH_COMMAND="ssh -p 22 -i $HOME/.ssh/id" git fetch', "GIT_SSH_COMMAND='ssh -i ~/.ssh/id' git push origin x",
     'cd x && GIT_SSH_COMMAND="ssh -i ~/.ssh/id" git fetch']);
 });
