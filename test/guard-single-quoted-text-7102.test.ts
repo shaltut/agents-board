@@ -1,0 +1,68 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluate } from '../kit/guard/core.mjs';
+
+// #7102: single-quoted text is data. A word that held a double quote AND a $( ) or a backtick span was read as code even when every
+// expansion sat inside its single quotes (runnerArg: raw.includes('"') and ' $ ' for a backtick), so a reviewer's review text
+// (M='...'; gh pr comment 648 --body "$M") that quoted `${g} pr merge 5` and "$X" was judged as commands and refused as a merge.
+type V = { allow: boolean; kind?: string; reason?: string };
+const sh = (command: string, role: string): V => evaluate({ tool: 'shell', command, role, protectedBranches: ['main'] }) as V;
+const BT = '`';
+const ROLES = ['builder', 'reviewer', 'qa'];
+
+// the shape R1 reported: a long single-quoted M with code spans, ${f} fields and a "$X" call, then three commands piped to tail
+const REVIEW = [
+  'Finding 1 (MEDIUM): a word filled in before pr is judged.',
+  `Rows: ${BT}execSync(${BT}\${g} pr merge 5${BT})${BT} and ${BT}execSync(${BT}\${g} pr merge 5 --squash${BT})${BT} are refused.`,
+  `Also ${BT}. \${f}${BT} and ${BT}echo \${s} | sh${BT}; the field ${BT}$X${BT} and a <X> word.`,
+  'Test: [strings(filled, "$X"), false] holds (parens, double quotes).',
+  'Fix: parse the word.',
+].join('\n');
+
+test('single-quoted text holding a backtick span or $( ) and a double quote is data', () => {
+  for (const role of ROLES) {
+    for (const c of [
+      `echo '${BT}$HOME${BT} "x"'`,
+      `echo ' $ $X "x"'`,
+      `printf '%s' '${BT}$X${BT} "x"'`,
+      `M='a ${BT}$X${BT} b "$X" c'; echo hi`,
+      `M='${BT}$X${BT}"$X"),'; gh pr comment 648 --body "$M" | tail -1`,
+      `M='see $(gh pr merge 5) and "x"'; gh pr comment 648 --body "$M"`,
+      `M='${BT}\${g} pr merge 5${BT} and "$X"'; gh pr comment 648 --body "$M"`,
+      `M='${REVIEW}'; gh pr comment 648 --body "$M" | tail -1`,
+      `M='${REVIEW}'; gh pr comment 648 --body "$M" | tail -1; cb log 7077 "R1 GO: rows \\$X and . \\\${f} judged" | tail -1`,
+      `M='${REVIEW}'; gh pr comment 648 --body "$M" | tail -1; cb tell seat "GO, ${BT}. \\\${f}${BT} ok" | tail -1`,
+    ]) {
+      const v = sh(c, role);
+      assert.equal(v.allow, true, `${role}: ${c.slice(0, 90)}: ${v.reason?.slice(0, 120)}`);
+    }
+  }
+});
+
+test('an expansion outside the single quotes of such a word is still judged as code', () => {
+  for (const role of ROLES) {
+    for (const c of [
+      `echo 'a "b"'"$(git push origin main)"`,
+      `echo '${BT}x${BT} "b"'"$(gh pr merge 5)"`,
+      `echo "$(gh pr merge 5)" 'x "y"'`,
+      `echo "x ${BT}gh pr merge 5${BT}"`,
+      `echo "a 'b' $(git push origin main)"`,
+      `echo 'it''s "q"'"${BT}git push origin main${BT}"`,
+      `echo \\'$(git push origin main)\\' "x"`,
+      `echo "q" ${BT}git push origin main${BT}`,
+      `M="${BT}gh pr merge 5${BT}"; echo "$M"`,
+      `X='git push origin main'; $X "a"`,
+      `echo 'a' "b $(gh pr merge 5) c"`,
+      `bash -c 'echo "$(gh pr merge 5)"'`,
+      `sh -c 'x "y" ${BT}gh pr merge 5${BT}'`,
+      `ssh host 'echo "$(git push origin main)"'`,
+      // $'...' (ANSI-C): a backslash keeps \' from ending the string, so the $( ) after it is outside the quotes
+      `echo $'\\'' $(git push origin main) ''"y"`,
+      `echo $'a\\'b' $(git push origin main) "y"`,
+      `echo \\$'x' $(git push origin main) "y"`,
+    ]) {
+      const v = sh(c, role);
+      assert.equal(v.allow, false, `${role}: ${c}`);
+    }
+  }
+});

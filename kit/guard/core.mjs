@@ -1448,9 +1448,25 @@ function runnerArg(raw, w, name, piped) {
     // substitutions alone, so 'expands' tells scanCommands the text before the first is no command ("$r: $(gh ...)" holds no
     // program $r:). Never for a code string (python3 -c, node -e), a program the guard does not know, or a backtick, which the
     // reading here cannot pair: those are read whole, as before
-    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i])) return runsAll || (prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true);
+    // #7102: only an expansion the shell makes counts: one inside single quotes is text ('`$X` "y"' holds a $ and a " but runs nothing)
+    if (raw[i].includes('"') && /\$\(| \$ /.test(w[i]) && expandsOutsideSingle(raw[i])) return runsAll || (prints[i] && !/ \$ /.test(raw[i]) ? 'expands' : true);
     return runsAll;
   };
+}
+// a $( or a backtick (scanCommands writes it as " $ ") of the raw word that is not inside single quotes. A backslash outside single quotes
+// skips the next character, which is bash's reading and, in PowerShell (where it opens a quote), only reads more of the word as expanding.
+// In $'...' (ANSI-C) a backslash skips the next character too, so \' does not end it
+function expandsOutsideSingle(raw) {
+  let q = '', ansi = false, escaped = -1;
+  for (let k = 0; k < raw.length; k++) {
+    const c = raw[k];
+    if (q === "'") { if (c === '\\' && ansi) k++; else if (c === "'") q = ''; continue; }
+    if (c === '\\') { escaped = ++k; continue; }
+    if (q === '"') { if (c === '"') { q = ''; continue; } }
+    else if (c === "'" || c === '"') { ansi = c === "'" && raw[k - 1] === '$' && escaped !== k - 1; q = c; continue; }
+    if (c === '$' && (raw[k + 1] === '(' || (raw[k - 1] === ' ' && raw[k + 1] === ' '))) return true;
+  }
+  return false;
 }
 
 // A segment with more than this many words naming the scanned command (git, gh, az) is blocked, not read: each one's
