@@ -27,6 +27,7 @@ test('#6996: awk pipes run commands and quoted sed last-line addresses are liter
     for (const command of [
       `awk 'BEGIN {print "date" | "sh"}'`, `gawk 'BEGIN {printf "date" |& "bash"}'`,
       `awk '{print $0 | target}'`, `awk '{source | getline x}'`, `sed -n "$p" file`, 'sed $d file',
+      `awk '{print "a|b" | "sh"}'`, `awk '/a|b/ {print | "sh"}'`,
     ]) assert.equal(allowed(command), false, command);
     for (const command of ['git status', 'gh pr merge 5']) {
       assert.equal(allowed(`awk 'BEGIN {"${command}" | getline line}'`), allowed(command));
@@ -34,6 +35,8 @@ test('#6996: awk pipes run commands and quoted sed last-line addresses are liter
     for (const command of [`awk '{print "x" > "file"}'`, `awk '{print "x" | "wc -l"}'`,
       `awk '/foo|bar/ {print $1}' input`, `awk 'BEGIN {FS="|"} {print $1}' input`,
       `awk '{split($0, fields, "|"); print fields[1]}' input`, `awk '{print $1 | "sort"}' input`,
+      `awk '$3 ~ /a|b/' input`, `awk '{print | "wc -l"}'`, `awk '{print "x" | "sort"}'`,
+      `awk 'BEGIN {"date" | getline d; print d}'`,
       "sed '$d' file", "sed -n '$p' file", "sed --expression='$d' file"]) assert.equal(allowed(command), true, command);
   }
 });

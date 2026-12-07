@@ -5009,7 +5009,7 @@ const TEXT_FILTERS = new Set(['awk', 'gawk', 'mawk', 'nawk', 'sed']);
 const FILTER_UNREAD = 'awk or sed may run a shell command the guard cannot read: write the literal command out';
 const AWK_ARGS = { val: 'Fv', code: 'ef', lval: ['--assign', '--field-separator'], lcode: ['--source', '--file'] };
 const AWK_LITERAL = /\s*\(\s*"([^"\\\n]*)"\s*\)/y;
-// Only skip slash literals at the start of a pattern or after a match operator. Ambiguous slashes stay unread.
+// Only skip slash literals where an expression can start. Ambiguous slashes stay unread.
 const AWK_STRING = /"(?:[^"\\\r\n]|\\[^\r\n])*"/y;
 const AWK_PATTERN = /\/(?:[^/\\[\r\n]|\\[^\r\n])*\//y;
 function awkPipePayload(program, out) {
@@ -5019,15 +5019,18 @@ function awkPipePayload(program, out) {
     const c = program[i];
     if (/\s/.test(c)) continue;
     if (c === '"' || c === '/') {
-      if (c === '/' && prev && prev !== '~') return false;
+      if (c === '/' && prev && !['~', '(', ',', '!', '&&', '||'].includes(prev)) return false;
       const literal = c === '"' ? AWK_STRING : AWK_PATTERN;
       literal.lastIndex = i;
       if (!literal.test(program)) return false;
       i = literal.lastIndex - 1;
     } else if (c === '#' || c === '\\') return false;
-    else if (c === '|') {
-      if (program[i + 1] === '|') i++;
-      else if (pipe < 0) pipe = i;
+    else if ((c === '|' || c === '&') && program[i + 1] === c) {
+      prev = c + c;
+      i++;
+      continue;
+    } else if (c === '|') {
+      if (pipe < 0) pipe = i;
       else return false;
     }
     prev = c;
@@ -5036,7 +5039,7 @@ function awkPipePayload(program, out) {
   const action = program.trim().replace(/^(?:BEGIN|END)\s*/, '');
   if (!action.startsWith('{') || !action.endsWith('}')) return false;
   const body = action.slice(1, -1).trim().replace(/;$/, '').trimEnd();
-  const source = /^"([^"\\\r\n]+)"\s*\|&?\s*getline(?:[ \t]+[A-Za-z_]\w*)?$/.exec(body);
+  const source = /^"([^"\\\r\n]+)"\s*\|&?\s*getline(?:[ \t]+[A-Za-z_]\w*)?(?:\s*;\s*print[ \t]+[A-Za-z_]\w*)?$/.exec(body);
   if (source) {
     if (namesShell(source[1]) || SCRIPT_LANG.test(source[1])) return false;
     out.push(source[1]);
@@ -5044,7 +5047,7 @@ function awkPipePayload(program, out) {
   }
   if (!/^printf?\b/.test(body)) return false;
   const sink = /^\|&?\s*"([a-z]+)((?:[ \t]+-[a-zA-Z]+)*)"\s*;?\s*}\s*$/.exec(program.slice(pipe));
-  if (!sink || !SHOWS_ONLY.test(sink[1])) return false;
+  if (!sink || !(SHOWS_ONLY.test(sink[1]) || /^(?:sort|uniq)$/.test(sink[1]) && !sink[2])) return false;
   out.push(sink[1] + sink[2]);
   return true;
 }
