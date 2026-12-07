@@ -1328,8 +1328,16 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
   const text = dotTargets(stripMessages(String(cmd ?? ''), nested)).replace(/\\\r?\n/g, ' ').replace(/`\r?\n/g, ' ').replace(/`/g, ' $ ');
   const matches = [...text.matchAll(SEGMENT)];
   const segs = matches.map((m) => {
-    const raw = m[0].match(WORD) ?? [];
-    return { start: m.index, end: m.index + m[0].length, raw, name: raw.map((x) => scannedName(x, names)) };
+    const raw = [], grouped = new Set();
+    // #6928: a word right after a ( is (the start of) a PowerShell expression, whose value the shell passes: the words drop the ( so it
+    // is marked here, in one pass (only the blanks between a word and the ( before it are read again)
+    for (const x of m[0].matchAll(WORD)) {
+      let b = x.index - 1;
+      while (b >= 0 && (m[0][b] === ' ' || m[0][b] === '\t')) b--;
+      if (m[0][b] === '(') grouped.add(raw.length);
+      raw.push(x[0]);
+    }
+    return { start: m.index, end: m.index + m[0].length, raw, grouped, name: raw.map((x) => scannedName(x, names)) };
   });
   // #6353 round 2: every statement before a stage that a shell runs on a pipe is fed to it, whatever group, loop or branch holds it
   // ({ eval '..';} | sh, if .. fi | sh, a CRLF), so no spelling of a closer decides it; the same reading the bare message command gets
@@ -1353,8 +1361,9 @@ function scanCommands(cmd, names, fn, quoted = EVERY_QUOTED, isHit = byName(name
     if (/^\|&?\n*$/.test(gap)) piped[k] = into[k + 1] || piped[k + 1];
     else if (gap === '&' && /[<>]$/.test(text.slice(segs[k].start, segs[k].end))) piped[k] = piped[k + 1];
   }
-  for (const [k, { raw, name }] of segs.entries()) {
+  for (const [k, { raw, name, grouped }] of segs.entries()) {
     const w = raw.map(unquote);
+    w.grouped = grouped; // #6928
     const found = w.map((_x, i) => isHit(w, name, i));
     const hits = found.filter(Boolean).length;
     if (hits > MAX_COMMANDS_PER_SEGMENT) {
@@ -1515,16 +1524,17 @@ const FILLED_MARK = '\u0002';
 // a push's words (remote, then refspecs) and options, from the word after push
 function pushArgs(w, j) {
   const words = [], opts = [];
-  let del = false;
+  let del = false, grouped;
   for (j++; j < w.length; j++) {
     const x = w[j];
+    if (grouped === undefined && w.grouped?.has(j)) grouped = x; // #6928: a PowerShell expression: its value is not this word
     if (/^\d*[<>]/.test(x)) { if (/^\d*[<>]+$/.test(x)) j++; continue; } // a redirection, and its file when apart
     if (!x.startsWith('-')) { words.push(x); continue; }
     opts.push(x);
     if (x === '--delete' || /^-\w*d\w*$/.test(x)) del = true;
     else if (PUSH_OPT_ARG.has(x)) j++; // -o <value>; --push-option=<value> is one word
   }
-  return { words, opts, del };
+  return { words, opts, del, grouped };
 }
 // each refspec's destination: dst of src:dst (:dst too), a bare src itself, and under --delete the word as given
 const destination = (r, del) => { const s = r.replace(/^\+/, ''); return del || !s.includes(':') ? s : s.slice(s.lastIndexOf(':') + 1); };
@@ -1538,10 +1548,11 @@ export function protectedPush(cmd, list) {
   const hit = (b) => list.some((e) => (e.includes('*') ? globRe(e).test(b) : e === b));
   const text = unbrace(cmd); // #4661: once, for both scans
   const pushed = (w, j) => {
-    const { words, del } = pushArgs(w, j);
+    const { words, del, grouped } = pushArgs(w, j);
     // the shell fills in a $ word: the branch is unknown here. The remote too: an unquoted $R can split into two words
     const filled = words.find((x) => x.includes('$'));
     if (filled) return filled;
+    if (grouped !== undefined) return `$(${grouped.slice(0, 40)})`; // #6928: git push origin ('ma'+'in') pushes main
     // the first word is the remote; each refspec's destination without a leading + or refs/heads/ (or heads/, which git
     // reads the same)
     for (const r of words.slice(1)) {
@@ -7441,8 +7452,9 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     if (w[j] !== 'pr') return null;
     j = pastOpts(w, j + 1, AZ_OPT_ARG);
     if (w[j] !== 'update' && w[j] !== 'create') return null;
-    return w.slice(j + 1).some(MERGES_PR)
-      ? `az repos pr ${w[j]} with complete, auto-complete or bypass-policy merges the pull request: ${LEAD_MERGES}` : null;
+    // #6928: a PowerShell expression argument (--status ('comp'+'leted')) can be any of them: the shell fills it in
+    return w.slice(j + 1).some((x, k) => MERGES_PR(x) || w.grouped?.has(j + 1 + k))
+      ? `az repos pr ${w[j]} with complete, auto-complete or bypass-policy merges the pull request (or an argument the shell fills in that can be one): ${LEAD_MERGES}` : null;
   }, runnerArg);
 }
 
