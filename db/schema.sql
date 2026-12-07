@@ -2729,14 +2729,20 @@ create function cb.huddle_open(topic text, members jsonb default '[]', task text
 returns bigint language plpgsql as $$
 #variable_conflict use_variable
 declare a text := cb.set_actor(actor); tid bigint := case when task is null then null else cb.norm_id(task) end; p text; h cb.huddles; ev bigint;
+  sp text := (select s.project from cb.sessions s where s.actor = a order by s.last_seen desc limit 1);
 begin
   if coalesce(trim(topic), '') = '' then raise exception 'topic is required'; end if;
   if tid is not null then
     select t.project into p from cb.tasks t where t.id = tid;
     if not found then raise exception 'no task #%', tid; end if;
   end if;
-  p := coalesce(p, cb.read_project(project), (select s.project from cb.sessions s where s.actor = a order by s.last_seen desc limit 1));
+  p := coalesce(p, cb.read_project(project), sp);
   if p is null then raise exception 'which project? pass a task (-t) or bind this session (cb iam)'; end if;
+  -- #6406: a seat opens huddles only in its own project, as cb.tell talks only there; a lead of another project joins one as
+  -- a guest (#6367). Ahmed and a name with no session are not fenced (as in cb.tell)
+  if a <> 'ahmed' and sp is not null and sp <> p then
+    raise exception '% works in %: no huddle in % from here. Huddles open in your own project; for %, ask its lead (a lead of another project can join a huddle there as a guest)', a, sp, p, p;
+  end if;
   -- #4559: open huddles stay open; no new one starts in a project that gets no work
   if not cb._live(p) then raise exception '%: no new huddle starts there until Ahmed enables it', cb._state_words(p); end if;
   insert into cb.huddles (project, topic, task_id, opened_by) values (p, trim(topic), tid, a) returning * into h;
