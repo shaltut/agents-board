@@ -8355,7 +8355,10 @@ function glueWordBefore(text, at, ranges) {
 }
 function dropGlued(text, ps = false) {
   if (!/[$`]/.test(text)) return text;
-  const read = maskLiteral(text, ps), { closeParen, closeBrace } = substitutionEnds(read);
+  // #7006: a data heredoc's body (bash expands nothing in it, and no command runs it) is blanked in what is scanned,
+  // at its own length so the offsets still match text: a JS template's ${T} there is no name the shell builds.
+  // A cat or tee with no file is not data (ruling B): that body stays read
+  const read = maskLiteral(ps ? text : dataBodyBlanked(text), ps), { closeParen, closeBrace } = substitutionEnds(read);
   let out = '', last = 0, removedTo = -1;
   const ranges = new Map();
   for (let i = 0; i < read.length;) {
@@ -8880,13 +8883,77 @@ function psEnvSet(text, segs, k, opened) {
 // Any other header keeps the body, so a shell the guard does not name (. /dev/stdin, pwsh, perl) and a file written now and
 // run later stay judged as before (R2 on PR 580: fail closed, not "unless the header names a shell")
 const DATA_HEREDOC = /^[ \t]*(?:(?:gh[ \t]+(?:pr|issue)[ \t]+(?:comment|review|create|edit)|cb)[ \t][^|;&$()\x60\\<>\n]*|(?:cat|tee)(?:[ \t][^|;&$()\x60\\<\n]*)?)<<-?[ \t]*(['"])\w+\1[^|;&$()\x60\\<\n]*$/;
+// each such heredoc (header line, body and end line, as replaceHeredocs gives it) through data(all, line, id); the rest as written.
+// #7006: the built-name rule blanks these, except a cat or tee that names no file (ruling B, dataBodyBlanked)
+function dataHeredocs(raw, shell, data) {
+  if (shell === 'powershell' || !raw.includes('<<')) return raw;
+  const last = raw.trimEnd();
+  return replaceHeredocs(raw, (all, line, id) => {
+    const fileWriter = /^[ \t]*(?:cat|tee)\b/.test(line);
+    return DATA_HEREDOC.test(line) && (!fileWriter || last.endsWith(all.trimEnd())) ? data(all, line, id) : all;
+  });
+}
+// #7006 ruling B: a cat or tee header names a file when it redirects into one, or tee is given a path.
+// No file, a device (/dev, /proc) or a target the guard cannot read is not one: the body stays read. One pass over the header.
+function heredocNamesFile(line) {
+  const tee = /^[ \t]*tee(?![\w-])/.test(line);
+  let i = 0, cmd = true, saw = false;
+  const plain = (w) => w.length > 0 && !w.startsWith('-') && !/[$`]/.test(w) && !/^\/+(?:\.\/+)*(?:dev|proc)\//.test(w);
+  while (i < line.length) {
+    const c = line[i];
+    if (c === ' ' || c === '\t' || c === '|' || c === '&' || c === ';') { i++; continue; }
+    if (c === '\\') { i += 2; continue; }
+    if (c === '<' && line[i + 1] === '<') {
+      i += 2;
+      if (line[i] === '-') i++;
+      while (line[i] === ' ' || line[i] === '\t') i++;
+      const q = line[i];
+      if (q === '"' || q === "'") {
+        const end = line.indexOf(q, i + 1);
+        i = end < 0 ? line.length : end + 1;
+      } else while (i < line.length && line[i] !== ' ' && line[i] !== '\t') i++;
+      continue;
+    }
+    if (c === '>') {
+      i++;
+      if (line[i] === '>') i++;
+      while (line[i] === ' ' || line[i] === '\t') i++;
+      if (line[i] === '&') return false;
+      let q = '';
+      if (line[i] === '"' || line[i] === "'") q = line[i++];
+      const start = i;
+      while (i < line.length && (q ? line[i] !== q : !/[\s|&;<>]/.test(line[i]))) i++;
+      const target = line.slice(start, i);
+      if (q && line[i] === q) i++;
+      if (!plain(target)) return false;
+      saw = true;
+      continue;
+    }
+    if (c === '<') { i++; continue; }
+    let q = '';
+    if (c === '"' || c === "'") { q = line[i++]; }
+    const start = i;
+    while (i < line.length && (q ? line[i] !== q : !/[\s|&;<>"']/.test(line[i]))) i++;
+    if (i === start && !q) { i++; continue; }
+    const word = line.slice(start, i);
+    if (q && line[i] === q) i++;
+    if (cmd) { cmd = false; continue; }
+    if (!tee || word.startsWith('-')) continue;
+    if (!plain(word)) return false;
+    saw = true;
+  }
+  return saw;
+}
+// #7006: the text with each data heredoc's body blanked at its own length (lines and offsets match the text).
+// A cat or tee that names no file is not blanked: the body is what the terminal sees, so it stays read (ruling B)
+const dataBodyBlanked = (text) => dataHeredocs(text, undefined, (all, line, id) => {
+  if (!all.startsWith(line) || !all.endsWith(id)) return all;
+  if (/^[ \t]*(?:cat|tee)(?![\w-])/.test(line) && !heredocNamesFile(line)) return all;
+  return line + all.slice(line.length, all.length - id.length).replace(/[^\n]/g, ' ') + id;
+});
 export function stdinSession(command, shell) {
   const raw = String(command ?? ''), vars = new Map();
-  const last = raw.trimEnd();
-  const cmd = shell === 'powershell' || !raw.includes('<<') ? raw : replaceHeredocs(raw, (all, line, id) => {
-    const fileWriter = /^[ \t]*(?:cat|tee)\b/.test(line);
-    return DATA_HEREDOC.test(line) && (!fileWriter || last.endsWith(all.trimEnd())) ? `${line}\n${id}` : all;
-  });
+  const cmd = dataHeredocs(raw, shell, (_all, line, id) => `${line}\n${id}`);
   vars.powershell = shell === 'powershell'; // read at depth 0 only: an inner string may be another shell's
   for (const m of cmd.matchAll(VAR_SET)) vars.set(m[1], m[2].replace(/^(['"])([^]*)\1$/, '$2'));
   return sessionIn(cmd, false, 0, vars);
@@ -9575,7 +9642,10 @@ function calledIn(text, cwd, deployHost) {
 // a backslash or a substitution is read out; every other line stays as it is. No limit on the lines and no groups: each line is read
 // once, so the work is linear
 function revealedByLine(text, shell) {
-  return text.split('\n').map((line) => (/["'`\\]|\$[({]/.test(line) ? revealed(line, shell) : line)).join('\n');
+  // #7006: a line of a data heredoc's body stays as written: alone, it would be read as a command line of its own
+  const data = shell === 'powershell' ? [] : dataBodyBlanked(text).split('\n');
+  return text.split('\n').map((line, k) => (data[k] !== undefined && data[k] !== line ? line
+    : /["'`\\]|\$[({]/.test(line) ? revealed(line, shell) : line)).join('\n');
 }
 
 // #6628: PowerShell runs a string as code through Invoke-Expression, iex and [scriptblock]::Create. A Create is read as iex (whose quoted
