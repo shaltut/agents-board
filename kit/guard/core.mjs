@@ -1856,7 +1856,51 @@ const bothFilled = (word, first) => `${word.slice(0, 40)} ${first.slice(0, 40)}:
 // ( glued: $G=[x]::y $p stays a filled command
 const STATIC_ASSIGN = /(^|[\s;&|({])(\$[A-Za-z_][\w:]*)=(?=(\[[\w.]+\]::\w+)\()/g;
 const spacedStaticAssign = (text) => text.replace(STATIC_ASSIGN, (_m, before, name) => `${before}${name} = `);
-const gitOrFilled = (w, name, i) => GIT.has(name[i]) || filledGit(w, i) >= 0;
+// #7012: git dispatches on argv[0] when its base name is git-<command> (exec -a, os.execv, perl's exec with a block,
+// or the program's own name). The words after the program are that command's arguments, not git's global options.
+// The lookback is capped: exec's own options are a few words, and a long line stays linear.
+function execArgv0(w, at) {
+  const from = Math.max(0, at - 8);
+  let e = -1;
+  for (let k = at - 1; k >= from; k--) {
+    if (cmdName(w[k]) === 'exec' && isCommandWord(w, k)) { e = k; break; }
+  }
+  if (e < 0) return undefined;
+  let argv0 = null, saw = false, k = e + 1;
+  while (k < at) {
+    const o = w[k];
+    if (o === '--') { k++; break; }
+    if (o === '-a') {
+      if (k + 1 >= at) return undefined;
+      argv0 = w[k + 1]; saw = true; k += 2; continue;
+    }
+    if (/^-a.+/.test(o)) { argv0 = o.slice(2); saw = true; k++; continue; }
+    if (/^-[cl]+$/.test(o)) { k++; continue; }
+    return undefined;
+  }
+  if (k !== at || !saw) return undefined;
+  return argv0 ?? '';
+}
+function gitArgvSub(program, argv0) {
+  const prog = cmdName(String(program ?? '')), arg = cmdName(String(argv0 ?? ''));
+  const m = /^git-([\w.-]+)$/.exec(arg);
+  // the git binary, or a helper invoked under its own dashed name (argv[0] defaults to that name)
+  if (!m || (prog !== 'git' && prog !== arg)) return null;
+  return m[1];
+}
+function dashedGitWords(w, i) {
+  if (w[i - 1] === '-a') return null; // exec -a's argv[0]; the program word carries the dispatch
+  const argv0 = execArgv0(w, i);
+  if (argv0 !== undefined) {
+    const sub = gitArgvSub(w[i], argv0);
+    return sub ? ['git', sub, ...w.slice(i + 1)] : null;
+  }
+  // the program's own name (git-push …). A plain git word is not this: its argv[0] is git.
+  if (!/^git-[\w.-]+$/.test(cmdName(w[i])) || !isCommandWord(w, i)) return null;
+  const sub = gitArgvSub(w[i], w[i]);
+  return sub ? ['git', sub, ...w.slice(i + 1)] : null;
+}
+const gitOrFilled = (w, name, i) => GIT.has(name[i]) || filledGit(w, i) >= 0 || /^git-[\w.-]+$/.test(name[i]);
 // what the block adds for such a word, and the mark protectedPush puts on its branch so pushReason can add it
 const filledNote = (word) => ` (${word.slice(0, 40)} is filled in by the shell and read as git: write the command's own name)`;
 const FILLED_MARK = '\u0002';
@@ -1926,6 +1970,9 @@ function pushIn(text, hit, list) {
     return null;
   };
   return scanCommands(text, GIT, (w, i) => {
+    const syn = dashedGitWords(w, i); // #7012: argv[0] of git-<command> is that command
+    if (syn) return syn[1] === 'push' ? pushed(syn, 1) : syn[1] === 'subtree' ? subtreePush(syn, 1, hit) : null;
+    if (/^git-[\w.-]+$/.test(cmdName(w[i]))) return null; // a dashed name that is not the program git runs
     const filled = filledGit(w, i); // #4815
     const j = filled < 0 ? gitSub(w, i) : filled;
     if (filled < 0) return w[j] === 'push' ? pushed(w, j) : subtreePush(w, j, hit); // #4661 S1
@@ -5696,13 +5743,6 @@ const F_FIELD = /\{[^{}\n]{0,200}\}/g;
 // a format's fields ("git push {} origin x".format("-f"), "%s push" % g) read as filled words too
 const FORMAT_FIELD = /\{[^{}\n]{0,200}\}|%[-#0 +]*\d*(?:\.\d+)?[sdrifgxXoc]/g;
 const shellWord = (s) => `\x27${s.replace(/\x27/g, '\x27\\\x27\x27')}\x27`;
-// git runs `git-<command>` in argv[0] as that command (exec -a, os.execv, executable=). The guard had dropped argv[0].
-function gitArgvSub(program, argv0) {
-  const prog = cmdName(String(program ?? '')), arg = cmdName(String(argv0 ?? ''));
-  const m = /^git-([\w.-]+)$/.exec(arg);
-  if (!m || (prog !== 'git' && prog !== arg)) return null;
-  return m[1];
-}
 function emitArgList(list, executables, out) {
   if (!list.some((r) => r.repeatsPath)) out.add(list.map((r) => shellWord(r.decoded)).join(' '));
   const argv0 = list.find((r) => r.argvZero);
@@ -5834,6 +5874,7 @@ function scriptStringsOf(text, depth, out, room, line = false) {
     } else if (gap !== null && /^\s*(?:\+|\.\.?)?\s*$/.test(gap) && run) { run.raw += raw; run.decoded += decoded; }
     else if (run?.execPath && /^\s*(?:,\s*[[(]?|})\s*$/.test(gap)) {
       // The name can also denote a user function that consumes every argument. Keep both readings for a distinct argv[0].
+      // emitArgList puts a git-<command> argv[0] back as the subcommand (#7012, the same gitArgvSub as the shell).
       list.push(run);
       run = { raw, decoded, argvZero: true, repeatsPath: decoded === run.decoded };
     }
@@ -8635,6 +8676,9 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     return null;
   };
   const gitScan = (text, both) => scanCommands(unbrace(spacedStaticAssign(text)), GIT, (w, i) => {
+    const syn = dashedGitWords(w, i); // #7012
+    if (syn) return gitHides(syn, 0, 1, role, command) ?? (syn[1] === 'push' ? pushRules(syn, 1) : null);
+    if (/^git-[\w.-]+$/.test(cmdName(w[i]))) return null; // a dashed name that is not the program git runs
     const filled = filledGit(w, i); // #4815: a command the shell fills in, read as git
     const j = filled < 0 ? gitSub(w, i) : filled;
     if (filled >= 0 && filledPart(w[j] ?? '')) return both && isProgram(w, i) ? bothFilled(w[i], w[j]) : null;
