@@ -41,6 +41,7 @@ test('#6393: a quoted message command a trap runs later, or a statement stores f
     `x=$(${HEAD}); echo "$x" > run.sh; sh run.sh`,
     `x=$(${HEAD}); printf "$(echo $x)"`,
     `x=$(${HEAD}) && eval "\${x}"`,
+    `x=$(git rev-parse HEAD); eval "echo $x"`,
   ];
   const wrong = rows.filter((c) => ask(c).allow);
   assert.deepEqual(wrong, []);
@@ -55,7 +56,6 @@ test('#6393: a message command whose output is shown or kept unused stays text; 
     `x=$(git commit --allow-empty -m 'done'); echo "$x"`,
     `x=$(${HEAD}) && echo "$x"`,
     `x=$(${HEAD}); printf '%s\\n' "$x"; echo -n "$x"`,
-    `x=$(git rev-parse HEAD); eval "echo $x"`,
     `cb log 1 "x=1; eval it later | sh"`,
   ];
   const wrong = rows.filter((c) => !ask(c).allow).map((c) => `${c} :: ${ask(c).reason}`);
