@@ -5772,7 +5772,8 @@ function scriptStringsOf(text, depth, out, room, line = false, js = null) {
     if (to < 0 || to >= text.length) to = text.length; // never closed: the rest is its text
     let raw = text.slice(from, to);
     if (/f/i.test(prefix)) raw = raw.replace(F_FIELD, '$X');
-    if (quote === '\x60' && js && m.index >= js[0] && m.index < js[1]) raw = raw.replace(INTERPOLATION, JS_FIELD);
+    // (only a template that closes in the body: one that runs past the delimiter holds shell lines)
+    if (quote === '\x60' && js && m.index >= js[0] && to < js[1]) raw = raw.replace(INTERPOLATION, JS_FIELD);
     raw = raw.replace(INTERPOLATION, '$X');
     const decoded = codeEscapes(raw); // a raw string's text is raw itself, read too
     const gap = end < 0 ? null : text.slice(end, m.index);

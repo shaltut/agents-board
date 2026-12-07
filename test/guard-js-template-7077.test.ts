@@ -38,6 +38,8 @@ test('#7077: backticks a shell or the interpreter runs, and a string the shell f
     // the field is still read as git by the push rules
     body("node <<'EOF'", 'const g = "git";', 'require("child_process").execSync(`${g} push origin main`);'),
     body("deno <<'EOF'", 'new Deno.Command("sh", { args: ["-c", `${g} push origin main`] }).outputSync();'),
+    // a template left open in the body runs past the delimiter: what follows is shell, read as before
+    ...['', '\n# `'].map((end) => `node <<'EOF'\nx = \`a\nEOF\npython3 - <<'P'\nimport os\nos.system("""\n\${g} pr merge 5\n""")\nP${end}`),
   ];
   assert.deepEqual(refused.filter((c) => ask(c).allow), []);
   // a force push is refused for the lead too, as typed
