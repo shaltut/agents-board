@@ -5,7 +5,7 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  checkSquad, diffSquads, libraryRoles, longSessionName, patchRole, roleLabel, seatCount, seatKeyLabel, seatKeys, setRoleLibrary,
+  checkSquad, diffSquads, libraryRoles, longSessionName, patchRole, patchSeat, roleLabel, seatCount, seatKeyLabel, seatKeys, setRoleLibrary,
   setRoleOn, summarizeSquad, type LibRole, type Squad,
 } from '../web/src/lib/squad.ts';
 import { wantList } from '../cli/squad-up.ts';
@@ -88,4 +88,19 @@ test('history lines name every role the squad lists, one the library no longer h
   assert.ok(summarizeSquad(b).some((l) => l.startsWith('Tester: 2 seats')), summarizeSquad(b).join(' | '));
   assert.ok(summarizeSquad(b).some((l) => l.startsWith('gone: 1 seat')), summarizeSquad(b).join(' | '));
   assert.ok(diffSquads(a, b).some((l) => /Tester/.test(l)), diffSquads(a, b).join(' | '));
+});
+
+test('choosing Claude for a built-in whose library agent is another gives a Claude model, not the library one', () => {
+  const lib = LIB.map((r) => (r.name === 'qa' ? { ...r, agent: 'codex', model: 'gpt-x' } : r));
+  setRoleLibrary(lib);
+  const defaults = { qa: 'gpt-x' }; // squad_options.default_models gives the library pair's model since #6854 slice 4a
+  const sq = setRoleOn(one(), 'qa', true, defaults);
+  const c = patchRole(sq, 'qa', { agent: 'claude' }, defaults);
+  assert.deepEqual([c.roles.qa!.agent, c.roles.qa!.model], ['claude', 'opus']);
+  assert.deepEqual(checkSquad(c, 'p', opts).map((x) => x.text), []);
+  const seat = patchSeat(sq, 'qa', '1', { agent: 'claude' }, defaults);
+  assert.deepEqual(seat.roles.qa!.seats, { '1': { agent: 'claude', model: 'opus' } });
+  // a claude built-in keeps its default as before
+  setRoleLibrary(LIB);
+  assert.equal(patchRole(patchRole(setRoleOn(one(), 'qa', true, { qa: 'sonnet' }), 'qa', { agent: 'codex' }, { qa: 'sonnet' }), 'qa', { agent: 'claude' }, { qa: 'sonnet' }).roles.qa!.model, 'sonnet');
 });

@@ -35,6 +35,12 @@ export const squadRoles = (sq: Squad) => {
   const known = LIBRARY.map((x) => x.name).filter((r) => sq.roles[r])
   return [...known, ...Object.keys(sq.roles).filter((r) => !known.includes(r)).sort()]
 }
+/** The Claude model a role takes when Claude is picked for it: its default when that is a Claude name; a role whose
+ *  library agent is another has a model for that agent there (squad_options.default_models), so opus, as cb._role_model. */
+const claudeModel = (r: string, defaults: Record<string, string>) => {
+  const d = defaults[r] ?? libRole(r)?.model ?? ''
+  return (CLAUDE_MODELS as readonly string[]).includes(d) ? d : (libRole(r)?.agent ?? 'claude') !== 'claude' ? 'opus' : 'sonnet'
+}
 const cap1 = (r: string) => r.charAt(0).toUpperCase() + r.slice(1)
 export const CLAUDE_MODELS = ['opus', 'sonnet', 'haiku', 'fable'] as const
 
@@ -205,7 +211,9 @@ export function setRoleOn(sq: Squad, role: Role, on: boolean, defaults: Record<s
   const home = homeRepo(next)
   const count: RoleSpec['count'] = isArea(role) ? undefined : isMulti(next) && isRepoBound(role) && home ? { [home]: 1 } : 1
   // the library model goes with the library agent, which cb.squad_set saves for a role that names none
-  next.roles[role] = { ...(count !== undefined ? { count } : {}), model: defaults[role] ?? libRole(role)?.model ?? 'sonnet', machine }
+  // its library agent written out, so the editor shows what cb.squad_set would save (it fills a missing one from the library)
+  const agent = libRole(role)?.agent
+  next.roles[role] = { ...(count !== undefined ? { count } : {}), model: defaults[role] ?? libRole(role)?.model ?? 'sonnet', machine, ...(agent && agent !== 'claude' ? { agent } : {}) }
   return next
 }
 
@@ -241,7 +249,7 @@ export function patchRole(sq: Squad, role: Role, patch: Partial<RoleSpec>, defau
     // claude where the library names another agent is saved as claude: a missing key would get the library's back (#6922)
     if ((patch.agent ?? 'claude') === 'claude') {
       if ((libRole(role)?.agent ?? 'claude') !== 'claude') spec.agent = 'claude'; else delete spec.agent
-      if (!claude) spec.model = defaults[role] ?? 'sonnet'
+      if (!claude) spec.model = claudeModel(role, defaults)
     }
     else if (claude) spec.model = '' // a Claude name never fits another agent: the field asks for one
   }
@@ -262,7 +270,7 @@ export function patchSeat(sq: Squad, role: Role, key: string, patch: SeatSpec, d
     delete seat.effort
     const agent = patch.agent || roleAgent
     if (agent === roleAgent) { delete seat.agent; delete seat.model }
-    else { seat.agent = agent; seat.model = agent === 'claude' ? defaults[role] ?? 'sonnet' : '' }
+    else { seat.agent = agent; seat.model = agent === 'claude' ? claudeModel(role, defaults) : '' }
   }
   if ('model' in patch) { if (patch.model || seat.agent) seat.model = patch.model ?? ''; else delete seat.model }
   if ('effort' in patch) { if (patch.effort) seat.effort = patch.effort; else delete seat.effort }
