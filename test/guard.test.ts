@@ -1,4 +1,6 @@
 import { test } from 'node:test';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -6,7 +8,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
+import { check, evaluate, foldUp, sparePatterns, protectedPush, READ_ONLY_ROLES, ROLES, scriptReader, secretPath, stripMessages, uncommented } from '../kit/guard/core.mjs';
 import { parseClaudeInput, runClaudeShim } from '../kit/guard/shim-claude.mjs';
 import { runCodexShim } from '../kit/guard/shim-codex.mjs';
 import { runOpencodeShim } from '../kit/guard/shim-opencode.mjs';
@@ -821,7 +823,8 @@ test('#4669: running a shell script that changes the seat variables or starts a 
 
 test('#7026: interpreter script files protect seat variables, including a copied environment', () => {
   const ev = (command: string, source: string) => evaluate({ tool: 'shell', command, role: 'builder',
-    readScript: (path: string) => path === 'sample' ? source : null });
+    readScript: Object.assign((path: string) => path.endsWith('sample') ? source : null,
+      { isSeatTest: (path: string) => path === 'sample' }) });
   // Only the guard reads these fragments. No fixture starts a child.
   for (const [command, source] of [
     ['node sample', "const keys = ['CB_ROLE']; const env = { ...process.env }; for (const k of keys) delete env[k]"],
@@ -831,6 +834,25 @@ test('#7026: interpreter script files protect seat variables, including a copied
   ]) assert.equal(ev(command, source).kind, 'role', command);
   assert.deepEqual(ev('node sample', 'console.log(process.env.CB_ROLE)'), { allow: true });
   assert.deepEqual(ev('node --test sample', 'process.env.CB_ROLE = role'), { allow: true });
+  assert.equal(ev('node --test /outside/sample', 'process.env.CB_ROLE = role').kind, 'role');
+  assert.equal(ev('node --test sample /outside/sample', 'process.env.CB_ROLE = role').kind, 'role');
+  assert.deepEqual(ev('node --test /outside/sample', 'console.log(process.env.CB_ROLE)'), { allow: true });
+});
+
+test('#7026: the test exception uses the resolved file inside the bound worktree', (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'guard-seat-test-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const root = join(tmp, 'repo'), other = join(tmp, 'repo-other');
+  for (const dir of [root, other]) {
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'sample.test.js'), 'process.env.CB_ROLE = role');
+  }
+  fs.symlinkSync(other, join(root, 'linked'), 'junction');
+  const readScript = scriptReader(root, { ...fs, ...path }, root);
+  const ev = (file: string) => evaluate({ tool: 'shell', command: 'node --test ' + file, role: 'builder', readScript });
+  assert.deepEqual(ev('sample.test.js'), { allow: true });
+  assert.equal(ev('../repo-other/sample.test.js').kind, 'role');
+  assert.equal(ev('linked/sample.test.js').kind, 'role');
 });
 
 // #4669: every shim hands core a reader for the hook's cwd, so a real script file the seat wrote is judged by all four

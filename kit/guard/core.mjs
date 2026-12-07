@@ -5656,8 +5656,14 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
       if (c >= 0 && a[c + 1] && SCRIPT_EXT.test(a[c + 1])) add(a[c + 1]);
     } else if (n === 'node' || n === 'nodejs' || PYTHON.test(n) || n === 'perl') {
       const args = w.slice(i + 1);
-      const file = interpMode(SESSION_INTERP[INTERP_OF(n)], args);
+      const kind = INTERP_OF(n);
+      const file = interpMode(SESSION_INTERP[kind], args, kind === 'node');
       if (typeof file === 'number') add(args[file], true);
+      else if (file?.testArgs) {
+        for (const arg of file.testArgs) {
+          if (!arg.startsWith('-')) add(arg, 'test');
+        }
+      }
     } else if (SCRIPT_EXT.test(w[i]) || /^\.{1,2}[\\/]/.test(w[i])) add(w[i]);
   }
   return out;
@@ -5665,7 +5671,7 @@ function scriptCalls(command, base = '', deployHost, depth = 0) {
 export const scriptRuns = (command) => scriptCalls(command).map((call) => call.path);
 function interpreterChangesSeat(text) {
   if (!SEAT_VARS.test(text) || !/\b(?:process\.env|os\.environ)\b|\$ENV\b/.test(text)) return false;
-  if (SEAT_VAR_SET.test(text) || /\bCB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)\b["']?\s*:/i.test(text)) return true;
+  if (SEAT_VAR_SET.test(text) || /\{\s*\.\.\.\s*process\.env\s*,\s*["']?CB_(?:ROLE|AGENT|CAPS|OPENCODE2_ACTIVE)\b["']?\s*:/i.test(text)) return true;
   // A copied environment can be indexed by a loop variable; its protected names occur in the list, not the delete.
   const environments = new Set(['process.env', 'os.environ', '$ENV']);
   for (const m of text.matchAll(/\b(\w+)\s*=\s*(?:\{\s*\.\.\.\s*process\.env\b|process\.env\b|os\.environ\b)/g)) environments.add(m[1]);
@@ -5686,8 +5692,8 @@ function binaryFile(f, fs) {
   return start.toString('latin1', 0, 2) !== '#!' && nul >= 0 && (line < 0 || nul < line);
 }
 /** The shims' readScript: a missing file is null; an existing script beyond the read limit fails closed. */
-export function scriptReader(cwd, fs) {
-  return (p) => {
+export function scriptReader(cwd, fs, seatWorktree) {
+  const read = (p) => {
     let f, st;
     // #5208: a script on a network share can stall a read for minutes: not read, so the command is refused
     if (/^[\\/]{2}[^\\/?.]/.test(String(p)) || /^[\\/]{2}[^\\/?.]/.test(String(cwd ?? ''))) throw new Error('a script on a network path (//host or \\host) is not read by the guard: copy it into the workspace first');
@@ -5702,6 +5708,16 @@ export function scriptReader(cwd, fs) {
     }
     return fs.readFileSync(f, 'utf8');
   };
+  read.isSeatTest = (p) => {
+    if (!seatWorktree) return false;
+    try {
+      const root = fs.realpathSync(seatWorktree);
+      const file = fs.realpathSync(fs.resolve(cwd || '.', p));
+      const rel = fs.relative(root, file);
+      return !!rel && !fs.isAbsolute(rel) && !/^\.\.(?:[\\/]|$)/.test(rel);
+    } catch { return false; }
+  };
+  return read;
 }
 
 const SEAT_VARS_CHANGE = 'changing CB_ROLE or CB_AGENT (assigning, unsetting or removing either, or clearing the environment with env -i or the like): those two variables are what make this pane a seat, so a command or a child CLI (codex exec, opencode run, claude -p, agy) started without them runs with the dangerous-command rules only, and the guard installer would run. Reading them is fine (echo $CB_ROLE). CB_CAPS (the seat\'s capabilities, #6854) and CB_OPENCODE2_ACTIVE, the mark of a running OpenCode 2.x seat, are held the same way. A test that needs other values sets them in its own child\'s env inside the test file. Only changing the text of a file? Use your file editing tool: a script run from the shell is judged as code, its quoted strings too, so an ordinary word there (unset, env:) can read as this. A change to your seat: cb ask';
@@ -7796,7 +7812,8 @@ export function checkRole(command, role, { readScript = null, hosts = [], deploy
     let bytes = 0;
     for (let i = 0; i < pending.length; i++) {
       if (i >= 32) return 'shell script traversal exceeds the guard limit (32 files): split the command';
-      const { path: p, cwd, deployHost: vps, interpreter } = pending[i], key = `${cwd}\n${p}\n${vps}\n${!!interpreter}`;
+      const { path: p, cwd, deployHost: vps, interpreter } = pending[i], key = `${cwd}\n${p}\n${vps}\n${interpreter || false}`;
+      if (interpreter === 'test' && readScript.isSeatTest?.(p)) continue;
       if (seen.has(key)) continue;
       seen.add(key);
       const text = readScript(p);
@@ -8828,7 +8845,7 @@ function passReads(name, args) {
 }
 
 // an interpreter's options: 'session', 'oneshot', or the index of its script word
-function interpMode(spec, args) {
+function interpMode(spec, args, testFiles = false) {
   let inter = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -8836,6 +8853,7 @@ function interpMode(spec, args) {
     if (a === '--') return i + 1 < args.length && !inter ? i + 1 : 'session';
     if (a.startsWith('--')) {
       const name = a.split('=')[0];
+      if (testFiles && a === '--test') return { testArgs: args.slice(i + 1) };
       if (spec.l.inter?.includes(name)) inter = true;
       else if (spec.l.code?.includes(name)) return inter ? 'session' : 'oneshot';
       else if (spec.l.arg?.includes(name) && !a.includes('=')) i++;
@@ -9273,7 +9291,7 @@ const outputOnly = (redirect) => (/^(?:\d+|\*|&|\{\w+\})?>/.test(redirect) ? ' '
 function calledIn(text, cwd, deployHost) {
   const calls = scriptCalls(text, cwd, deployHost), [, ...bare] = unredirected(text);
   if (bare.length === 0) return calls;
-  const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}\n${!!c.interpreter}`, listed = new Set(calls.map(key));
+  const key = (c) => `${c.cwd}\n${c.path}\n${c.deployHost}\n${c.interpreter || false}`, listed = new Set(calls.map(key));
   for (const call of bare.flatMap((b) => scriptCalls(b, cwd, deployHost))) {
     if (listed.has(key(call))) continue;
     listed.add(key(call));
