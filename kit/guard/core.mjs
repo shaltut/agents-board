@@ -6467,6 +6467,7 @@ const ARG_CODE_SHELLS = new Set([...SHELL_PLAIN, 'pwsh', 'powershell', 'eval', '
 const ARG_VALUE = /[$\x60]/;
 const ARG_CODE = 'a shell argument supplies executable code: use a fixed script and pass the arguments to it as data';
 const CALLER_ARG = /\$\{?(?:\d|[@*]|args\b)/i;
+const CALLER_BINDING = /\b\w+\+?=["']?\$\{?(?:\d|[@*]|args\b)/i;
 // Only separate brace functions with a provable closing command boundary. An ambiguous definition keeps the whole-line check.
 function helperParts(text) {
   const head = /(?:^|[;\n])[ \t]*(?:function[ \t]+[\w.-]+(?:[ \t]*\([ \t]*\))?|[\w.-]+[ \t]*\([ \t]*\))[ \t\n]*\{(?=[ \t\n])/gi;
@@ -6478,6 +6479,8 @@ function helperParts(text) {
     const before = text.slice(at, m.index), end = text.indexOf('}', head.lastIndex);
     if (unclear(before) || end < 0) return null;
     const body = text.slice(head.lastIndex, end);
+    // Shell assignments survive the closing brace. Keep a single input check across all such boundaries.
+    if (CALLER_BINDING.test(before) || CALLER_BINDING.test(body)) return null;
     boundary.lastIndex = end + 1;
     if (/[{#\x60<>]/.test(body) || !/[;\n][ \t]*$/.test(body) || !boundary.test(text)) return null;
     const reader = bashReader(body);
@@ -6495,6 +6498,16 @@ function positionalCode(text, script = false, scope = null) {
   if (!ARG_VALUE.test(text)) return null;
   const command = stripMessages(text);
   if (!ARG_VALUE.test(command)) return null;
+  if (scope === false) {
+    const binding = CALLER_BINDING.exec(command);
+    if (binding) {
+      // Earlier parts contain no caller bindings. From this assignment onward copies and later uses share the broad check.
+      const start = command.lastIndexOf('\n', binding.index - 1) + 1;
+      const repeats = /(?:^|[;\n&|(])[ \t]*(?:for|select|while|until)\b/.test(command.slice(0, start));
+      const why = positionalCode(repeats ? command : command.slice(start), true, true);
+      if (why) return why;
+    }
+  }
   // An imported function or generated source carries its own code inside a data word.
   if (/\bBASH_FUNC_[^\s=]+%%=/.test(command)) return ARG_CODE;
   const generated = /(?:\bsource\b|(?:^|\s)\.)\s/i.test(command);
@@ -6504,7 +6517,7 @@ function positionalCode(text, script = false, scope = null) {
   if (generated && segments.some(([seg]) => sourcesInput(seg))) return ARG_CODE;
   if (!script && !definition) return null;
   // Outside a helper, unrelated setup in a script can use its own variables.
-  const input = definition || /\b\w+=["']?\$\{?(?:\d|[@*]|args\b)/i.test(command) ? ARG_VALUE : /\$\{?(?:\d|[@*]|args\b)/i;
+  const input = definition || CALLER_BINDING.test(command) ? ARG_VALUE : CALLER_ARG;
   if (command.includes('|') || command.includes('<<<')) {
     // The xargs replacement word can contain braces which SEGMENT reads as group boundaries.
     for (const text of command.includes('{}') ? [command, command.replaceAll('{}', '__item__')] : [command]) {
