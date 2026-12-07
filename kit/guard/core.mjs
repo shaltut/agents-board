@@ -8784,11 +8784,13 @@ const SH_ASSIGNED = /(?<![\w$.:{\\/-])([A-Za-z_]\w{0,199})(\+?=)(?!=)/g;
 const SH_BARE_NAME = /(?<![\w$.:{\\/-])[A-Za-z_]\w{0,199}(?![\w.:\\/-])/g;
 // #6946: bash runs a variable's text in command position ($s, after x=1, then, exec ...), through a shell's -c word, a here-string
 // or a pipe into a shell, and through a source of a <( ). SH_VAR_HINT is a cheap first look
-const SH_VAR_HINT = /\$\{?[A-Za-z_@*?#!$0-9-]/; // (every carrier above reads a variable)
+const SH_VAR_HINT = /\$\{?[A-Za-z_@*?#!$0-9-]|<\(/; // (every carrier above reads a variable, or is a source of a <( ))
 const SH_SHELL = /(?<![\w.$\/\\-])(?:ba|z|da|k|mk)?sh(?:\.exe)?(?![\w.\/\\-])/g;
 const SH_SOURCE = /(?<![\w.$\/\\-])(?:source|\.)[ \t]+(?=<\()/g;
 // the inside of source <( ) that prints one double-quoted variable and nothing else: echo "$s", printf '%s\n' "$s", printf %s "${s}"
-const SH_DEFAULT_SET = /\$\{[A-Za-z_]\w{0,199}:?=/;
+// the inside of source <( ) that prints one single-quoted text: echo 'unset X', printf '%s\n' 'unset X'
+const SH_PRINTS_LIT = /^[ \t]*(?:echo|printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s(?:\\n)?))[ \t]+'([^']{0,65536})'[ \t]*$/;
+const SH_DEFAULT_SET =/\$\{[A-Za-z_]\w{0,199}:?=/;
 const SH_PRINTS_ONE =/^[ \t]*(?:echo|printf[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"|%s(?:\\n)?))[ \t]+"\$(?:\{([A-Za-z_]\w{0,199})\}|([A-Za-z_]\w{0,199}))"[ \t]*$/;
 // what else can bind a name in bash: a declaration, read, printf -v, mapfile, a loop word, getopts, ${s:=}, and a source or . of a file,
 // which can set any name (eval is a carrier: what it runs is read as code). With one of these in the line a variable not set there is not the environment's own
@@ -8932,7 +8934,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     }
     done = Math.max(done, to);
   };
-  const carriers = [], piped = new Set();
+  const carriers = [], piped = new Set(), printed = []; // printed: [start, end, text] a source runs as written
   for (const m of unmasked.matchAll(PS_CARRIER)) {
     carriers.push([m.index, m.index + m[0].length]);
     // piped in: $s | iex runs the stage before the pipe
@@ -9006,7 +9008,9 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     // what it prints is run as a script: one variable echoed or printed whole is that variable's text as code; any other
     // variable in there is unread
     const one = close < 0 ? null : SH_PRINTS_ONE.exec(inner);
+    const lit = one || close < 0 ? null : SH_PRINTS_LIT.exec(inner);
     if (one) refs.push([m.index, close, psKey(one[1] ?? one[2]), 'src']);
+    else if (lit) printed.push([m.index, close, lit[1]]); // #5317: . <(echo 'unset CB_ROLE') runs that text
     else if (inner.includes('$')) unread = true;
   }
   // a variable in command position: bash splits its text into words and runs them ($s, "$s", ${s}, after x=1 or then, do, exec ...)
@@ -9063,7 +9067,7 @@ function psCodeStrings(text, freshShell = false, bash = true) {
     }
   };
   let lineRead = false;
-  const edits = [], setsNames = subexpr || PS_SETS_NAME.test(unmasked); // (once: not per variable)
+  const edits = [...printed], setsNames = subexpr || PS_SETS_NAME.test(unmasked); // (once: not per variable)
   const setsAny = SH_SETS_ANY.test(unmasked) || SH_DEFAULT_SET.test(t); // ("${s:=..}" sets s from inside a double-quoted string)
   for (const [a, b, key, kind] of refs) {
     if (PS_CONSTS.has(key)) continue;
