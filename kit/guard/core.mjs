@@ -8780,9 +8780,10 @@ function revealedByLine(text, shell) {
 // refusals. One pass over the text with a stack of what is open (a double quote, a group, a brace, a parenthesis, a $( )): a quote that does
 // not close, or a brace that does not match, leaves the rest of that group's openers changed and its closers as they are, which is still read
 const FUNSUB = /\$\{[ \t\n|]/;
+const FUNSUB_OPEN = /\$\{(?=[ \t\n|])/g;
 function funsubRead(text) {
   if (!FUNSUB.test(text)) return text;
-  let out = '', from = 0;
+  let out = '', from = 0, lost = false;
   const stack = []; // 'q' double quote, 'f' ${ cmd; } group, 'g' a brace, 'p' a parenthesis or $( )
   const put = (a, b, value) => { out += text.slice(from, a) + value; from = b; };
   for (let i = 0; i < text.length; i++) {
@@ -8790,9 +8791,12 @@ function funsubRead(text) {
     if (c === '\\') i++;
     else if (top === 'q' && c === '"') stack.pop();
     else if (c === '"') stack.push('q');
-    else if (top !== 'q' && c === "'") {
+    else if (top !== 'q' && ((c === '$' && text[i + 1] === "'") || (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') || (c === '#' && (i === 0 || ' \t\n;&|('.includes(text[i - 1]))))) {
+      lost = true; // an ANSI-C string, a here-document or a comment: the quotes after it may pair otherwise than this walk reads them
+      break;
+    } else if (top !== 'q' && c === "'") {
       const e = text.indexOf("'", i + 1);
-      if (e < 0) break;
+      if (e < 0) { lost = true; break; }
       i = e;
     } else if (c === '$' && text[i + 1] === '{') {
       if (' \t\n|'.includes(text[i + 2] ?? 'x')) { put(i, i + 2, '$('); stack.push('f'); } else stack.push('g');
@@ -8805,7 +8809,8 @@ function funsubRead(text) {
     else if (c === '}' && top === 'g') stack.pop();
     else if (c === ')' && top === 'p') stack.pop();
   }
-  return out + text.slice(from);
+  // where the walk lost step, every later opener is a $( (R2, PR 542): fail closed, as the backtick walk does
+  return out + (lost ? text.slice(from).replace(FUNSUB_OPEN, '$(') : text.slice(from));
 }
 export function evaluate(req) { // F5: the verdict lasts one evaluate
   try {

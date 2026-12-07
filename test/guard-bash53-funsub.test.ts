@@ -13,9 +13,12 @@ const SHELLS = ['bash', undefined];
 const REFUSED = ['echo "${ gh pr merge 5; }"', 'echo "${ at now <<< y; }"', 'echo "${\tat now <<< y; }"', 'x="${ batch <<< y; }"', 'echo "${ sudo -i id; }"', 'echo "${\nat now <<< y; }"',
   'echo "${|at now <<< y;}"', 'echo ${ at now <<< y; }', 'echo "${ echo "a"; at now <<< y; }"', 'echo "${ echo ${ at now <<< y; }; }"', 'echo "${ { at now <<< y; }; }"',
   'cb log 1 "${ at now <<< y; }"', 'cb tell x "note ${ gh pr merge 5; } end"', 'echo "a" "${ batch <<< y; }" "b"', 'echo "${ at now <<< y; }" > out.txt', 'echo "${ at now <<< y',
-  'echo "${ echo \'}\'; at now <<< y; }"', 'echo "${ (echo a); at now <<< y; }"'];
+  'echo "${ echo \'}\'; at now <<< y; }"', 'echo "${ (echo a); at now <<< y; }"',
+  // PR 542 review (R2): what the scan cannot follow (an ANSI-C string with an escaped quote, a comment or a here-document body holding an
+  // apostrophe) turns every later group into a $( )
+  ...['gh pr merge 5', 'at now <<< y'].flatMap((x) => [`echo $'a\\'' "\${ ${x}; }" 'b'`, `echo a # it's\necho "\${ ${x}; }" 'b'`, `cat <<EOF\nit's\nEOF\necho "\${ ${x}; }" 'b'`, `echo $'a' "\${ ${x}; }"`, `echo "x" # c\necho "\${ ${x}; }"`])];
 const ALLOWED = ['echo "${ echo hi; }"', 'echo "${ echo hi; }" done', 'echo "${x:-a}"', 'echo \'${ at now <<< y; }\'', 'echo "a ${ echo "b"; } c"', 'cb log 1 "text ${ ls; } more"', 'echo "${x}" "${y:-$(echo z)}"',
-  'echo "\\${ at now <<< y; }"'];
+  'echo "\\${ at now <<< y; }"', 'echo a # it\'s\necho "${ echo hi; }" \'b\'', 'cat <<EOF\nit\'s\nEOF\necho "${ echo hi; }"'];
 
 test('#6932: a ${ cmd; } group is read as $( cmd; ) by every rule, quoted or not', () => {
   const open: string[] = [];
