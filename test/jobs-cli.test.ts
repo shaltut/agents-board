@@ -307,6 +307,11 @@ test('cb job log reads from the runner, 403 and a dead runner say why', async ()
   } finally { srv.close(); }
   await runner`select cb.runner_hello('pc', 'http://127.0.0.1:1/', ${runner.json(RECIPES as any)})`;
   assert.match(cb(['job', 'log', '1']).err, /runner on pc is live.*log address.*unreachable.*cb job 1/);
+  await runner`select cb.job_finish(1, 'pc', 'failed', 1, ${'one failure\nlast detail'})`;
+  const fallback = cb(['job', 'log', '1', '--tail', '1']);
+  assert.match(fallback.out, /runner on pc is live.*log address.*unreachable.*stored summary/i);
+  assert.match(fallback.out, /\[job output · untrusted\]\nlast detail$/);
+  assert.doesNotMatch(fallback.out, /one failure/);
 });
 
 // #4732: cb jobs listed only queued and running jobs, so a seat that lost a job id scanned them one by one
