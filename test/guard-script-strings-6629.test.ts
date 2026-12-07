@@ -93,6 +93,9 @@ const ALLOWED = [
   `bash -c ${Q}cb log 1 "pkill node"${Q} | tail -1`,
   // #6375's python heredoc that writes TypeScript: data, no process
   "python3 - <<'E'\np = 'a.test.ts'\ns = open(p).read()\nn = '''  before(async () => {\n    process.env[FLAG] = \"false\";\n'''\ns = s.replace('x', n)\nopen(p, 'w').write(s)\nE",
+  // the delimiter PY is no second language (#6622's row): the header's every python word is taken out, not the first only
+  'python3 - <<-"PY"\n\tx = "at `at now`"\n\tPY\necho done',
+  "python3 - <<'PY'\nx = \"at `at now`\"\nPY\necho done",
 ];
 
 test('#6629: a string a script hands to a shell is judged as typed: a force push is refused for every role', () => {

@@ -5042,11 +5042,13 @@ const pyStartsNothing = (code) => pyRunsNothing(code);
 // whether the command's scripts may start a process: any script language but python does; python does unless every python
 // body found (each heredoc whose header names python and no other language, each -c string) starts nothing. A command that names
 // python but none of whose bodies are found is held able: its code is somewhere the guard did not place
+// every python word of a header (python3 - <<'PY': the delimiter PY is no second language)
+const PY_WORDS = new RegExp(PY_WORD.source, 'gi');
 function scriptsMayStart(text) {
   const bodies = [];
   let other = false;
   replaceHeredocs(text, (all, line, id) => {
-    if (SCRIPT_LANG.test(line.replace(PY_WORD, ' '))) other = true;
+    if (SCRIPT_LANG.test(line.replace(PY_WORDS, ' '))) other = true;
     else if (PY_WORD.test(line)) bodies.push(all.slice(line.length + 1, Math.max(line.length + 1, all.length - id.length)));
     return all;
   });
@@ -5059,7 +5061,7 @@ function scriptsMayStart(text) {
   // body holds no $( or backtick, so the shell fills in nothing that runs
   if (!bodies.length) {
     const split = scriptBody(text, true);
-    if (split && PY_WORD.test(split.header) && !SCRIPT_LANG.test(split.header.replace(PY_WORD, ' '))) bodies.push(split.body);
+    if (split && PY_WORD.test(split.header) && !SCRIPT_LANG.test(split.header.replace(PY_WORDS, ' '))) bodies.push(split.body);
   }
   return bodies.length === 0 || !bodies.every(pyStartsNothing);
 }
