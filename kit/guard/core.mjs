@@ -777,7 +777,7 @@ function substitutionsOf(q) {
   }
   return out + '"';
 }
-// #6919: the shell the hook names for the line being judged ('powershell' or null), set by evaluate for the typed line only;
+// #6919: the typed line may be PowerShell ('powershell' or 'unknown'); only an explicit PowerShell hook can hide a here-string.
 // a payload fed to another shell and check() or stripMessages() called alone read as before
 let stripShell = null;
 // A PowerShell here-string (pwsh 7.6, by its parser): @' or @" that starts a word (a blank before the @) and ends its line
@@ -850,9 +850,9 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
         }
         // #6919: PowerShell ends a quote at a smart one of its kind ('x’; then commands, here-strings too), so where the line is
         // PowerShell a piece holding one is not blanked: it is judged as commands
-        if (stripShell === 'powershell' && PS_QUOTE.test(q)) continue;
+        if (stripShell !== null && PS_QUOTE.test(q)) continue;
         // #6961: nor a double-quoted piece with a \ before a $: PowerShell reads no backslash escape, so "a \$(cmd)" runs cmd
-        if (stripShell === 'powershell' && q[0] === '"' && /\\\$/.test(q)) continue;
+        if (stripShell !== null && q[0] === '"' && /\\\$/.test(q)) continue;
         // kept: a "$(...)" or backtick the shell runs, and a herdr prompt starting with ! (it runs as a shell command there)
         if ((/^herdr/.test(head) && /^["']!/.test(q)) || (inner && substitutes(q, inner))) continue;
         // #4932: a note with a substitution among its words keeps the substitution (it runs), not the words around it
@@ -9578,7 +9578,7 @@ function evaluateOne(req) {
     }
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
-      const typedShell = shell === 'bash' ? null : 'powershell'; // #6919: the typed line's own shell; #6920: unnamed may be PowerShell
+      const typedShell = shell === 'bash' ? null : shell === 'powershell' ? 'powershell' : 'unknown';
       stripLast = null; fedWhole = false; stripShell = typedShell; fedWhole = fedOf(command); // F5
       // #4849: the shell rules a typed command gets (danger, protected push, role rules, an unplaceable redirect). A command
       // fed to a shell on its stdin (printf '...' | bash, bash <<< '...') is judged by all of them as the text it hands over,
