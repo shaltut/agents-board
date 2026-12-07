@@ -436,3 +436,15 @@ test('#6857: the architect waits as long as Ahmed sets (architect_after_min)', a
   s = await state(sup);
   assert.deepEqual([s.waiting.architect, s.waiting.owner.claims], [1, 0]);
 });
+
+test('#6888: a parked card (gated, parked, umbrella, plan, or with open subtasks) is not waiting work: no seat is started for it', async () => {
+  const { sql, sup } = await setup();
+  for (const tag of ['gated', 'parked', 'umbrella', 'plan']) { await card(sql, { stage: 'build', labels: [tag] }); await card(sql, { stage: 'qa', labels: [tag] }); }
+  const parent = await card(sql, { stage: 'build' });
+  await sql`select cb.task_add(project => 'sv', title => 'child', status => 'backlog', parent => ${String(parent)}, actor => 'orch@pc')`;
+  const s = await state(sup);
+  assert.deepEqual(s.waiting.builder, { main: 0 }, JSON.stringify(s.waiting));
+  assert.equal(s.waiting.qa, 0);
+  await card(sql, { stage: 'build' });
+  assert.deepEqual((await state(sup)).waiting.builder, { main: 1 });
+});
