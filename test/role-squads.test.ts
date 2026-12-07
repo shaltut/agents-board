@@ -78,7 +78,7 @@ test('squad_options keeps its keys and adds the library; role_library lists it',
   assert.deepEqual(o.repo_bound_roles, ['builder', 'reviewer']);
   assert.equal(o.default_models.builder, 'sonnet');
   const tester = o.library.find((r: any) => r.name === 'tester');
-  assert.deepEqual(tester, { name: 'tester', caps: ['qa'], scope: 'project', letter: 'T', model: 'sonnet', agent: null, builtin: false });
+  assert.deepEqual(tester, { name: 'tester', caps: ['qa'], scope: 'project', letter: 'T', model: 'sonnet', agent: null, builtin: false, squads: [] });
   assert.equal(o.library[0].name, 'lead');
   const lib = (await sql`select cb.role_library() as r`)[0].r;
   assert.deepEqual(lib, o.library);

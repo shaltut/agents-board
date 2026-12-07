@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import { BookMarked, CalendarClock, FileText, Columns3, Gauge, History, ListOrdered, MessagesSquare, Milestone, Radio, Server, Settings, Target, Users, type LucideIcon } from 'lucide-react'
+import { BookMarked, CalendarClock, FileText, Columns3, Gauge, History, ListOrdered, MessagesSquare, Milestone, Radio, Server, Settings, Target, UserCog, Users, type LucideIcon } from 'lucide-react'
 
-export type View = 'today' | 'board' | 'backlog' | 'sessions' | 'huddles' | 'history' | 'people' | 'epics' | 'memory' | 'goals' | 'runners' | 'usage' | 'settings' | 'questions' | 'pages'
+export type View = 'today' | 'board' | 'backlog' | 'sessions' | 'huddles' | 'history' | 'people' | 'epics' | 'memory' | 'goals' | 'runners' | 'usage' | 'settings' | 'questions' | 'pages' | 'roles'
 
 export type Group = 'work' | 'team' | 'knowledge' | 'machines' | 'settings'
 export const GROUPS: readonly { id: Group; label: string }[] = [
@@ -33,6 +33,8 @@ export const PAGES: readonly Page[] = [
   { view: 'usage', label: 'Usage', icon: Gauge, group: 'machines', g: 'a', owner: true }, // u is Users, s Sessions
   // the Projects list (#4559), and a chosen project's settings as before
   { view: 'settings', label: 'Projects', icon: Settings, group: 'settings', g: 'p', owner: true },
+  // #6854: the role library and the role texts every project shares
+  { view: 'roles', label: 'Roles', icon: UserCog, group: 'settings', g: 'o', owner: true },
 ]
 
 /** The board's owner: the PC's own screen, or the admin named ahmed (the server's admin.name check, People.tsx). */
