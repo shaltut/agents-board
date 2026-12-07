@@ -47,7 +47,7 @@ export async function verdictCmd(kindArg: string | undefined, prArg: string | un
   }
   // read exactly (as cb.verdict_add): NO-GO also as NOGO or NO GO, any case; a G-O or No_Go is refused
   const typed = String(kindArg ?? '').trim().toUpperCase(), kind = typed === 'NOGO' || typed === 'NO GO' ? 'NO-GO' : typed;
-  if (!KINDS.includes(kind)) throw new Error(`usage: cb verdict GO|NO-GO|PASS|FAIL|LEAD|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]; "${kindArg ?? ''}" is not a kind`);
+  if (!KINDS.includes(kind)) throw new Error(`usage: cb verdict GO|LEAD <pr> --sha <full sha> -t <card> [--repo <owner/name>], or NO-GO|PASS|FAIL|WORDS with -t optional; "${kindArg ?? ''}" is not a kind`);
   // #6817: the pane's guard role (CB_ROLE) must be the kind's role too: a seat re-bound with cb iam is still its old role to the guard
   const need = PANE_ROLES[kind], paneRole = process.env.CB_ROLE?.trim().toLowerCase();
   // #6854: a pane started with CB_CAPS records by its capabilities, as its guard reads them; without it, by the role name

@@ -59,6 +59,15 @@ test('#6670: verdict help says only what the SQL enforces: GO names its card, th
   assert.doesNotMatch(v, /A seat records only on its own project's cards/);
 });
 
+test('#6714: verdict help names the builder rule\'s exceptions; the cb verdict usage line names -t for GO', () => {
+  const v = help('verdict')!;
+  assert.match(v, /a card that was a review card from the start/);
+  assert.match(v, /a part's holder at build/);
+  assert.match(v, /any spelling of the PR link/);
+  const src = readFileSync('cli/verdict.ts', 'utf8');
+  assert.match(src, /usage: cb verdict GO\|LEAD <pr> --sha <full sha> -t <card>/);
+});
+
 test('#5212: squad and supervisor help name the machine-wide Mac cap of twelve', () => {
   assert.match(help('squad'), /Mac[^.]*12[^.]*all projects/);
   assert.match(help('supervise'), /12 on the Mac[^.]*all projects/);
