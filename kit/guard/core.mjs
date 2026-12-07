@@ -6471,11 +6471,12 @@ const CALLER_ARG = /\$\{?(?:\d|[@*]|args\b)/i;
 function helperParts(text) {
   const head = /(?:^|[;\n])[ \t]*(?:function[ \t]+[\w.-]+(?:[ \t]*\([ \t]*\))?|[\w.-]+[ \t]*\([ \t]*\))[ \t\n]*\{(?=[ \t\n])/gi;
   const boundary = /[ \t]*(?=[;\n]|$)/y;
+  const unclear = (part) => REDEFINES.test(part) || /\([ \t]*\)[ \t]*(?:#|\\)/.test(part);
   const parts = [];
   let at = 0;
   for (let m; (m = head.exec(text));) {
     const before = text.slice(at, m.index), end = text.indexOf('}', head.lastIndex);
-    if (STAND_IN.test(before) || /\bfunction\b/i.test(before) || end < 0) return null;
+    if (unclear(before) || end < 0) return null;
     const body = text.slice(head.lastIndex, end);
     boundary.lastIndex = end + 1;
     if (/[{#\x60<>]/.test(body) || !/[;\n][ \t]*$/.test(body) || !boundary.test(text)) return null;
@@ -6486,7 +6487,7 @@ function helperParts(text) {
     at = head.lastIndex = end + 1;
   }
   const tail = text.slice(at);
-  if (!parts.length || STAND_IN.test(tail) || /\bfunction\b/i.test(tail)) return null;
+  if (!parts.length || unclear(tail)) return null;
   parts.push([tail, false]);
   return parts;
 }
