@@ -13,11 +13,12 @@
 import { spawn } from 'node:child_process';
 import { appendFileSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { machine } from '../server/db.ts';
+import { databaseUrl, machine } from '../server/db.ts';
 import { seatKey, seatLockHolder, serveBridge } from './bridge.ts';
 import { call } from './board.ts';
+import { reportHost } from './host.ts';
 import { followStream, openRelayBoard, ownSeatName, pingVouch, restartFor } from './relay-board.ts';
 import { chooseTransport, type Transport } from './transport.ts';
 import { backWhy, reaskHint } from './help.ts';
@@ -949,6 +950,16 @@ setInterval(() => {
   if (leaving || restarting || stopping || !watch.seenAlive) return;
   readRunningModel({ adapter, pane: PANE, read: (args) => realRun(null, args, 10_000), save: (model) => mark('seat_model', { machine: M, pane: PANE, model }) })
     .catch((e: any) => log(`running model not saved: ${e?.message ?? e}`));
+}, 60_000);
+
+// #6867: this machine's health (cli/host.ts), at most one reading every 5 minutes whichever of its relays asks. Async with
+// timeouts: nothing here holds the relay. A board without cb.host_report (an older schema) only gets a log line.
+// The folder once, at start: process.cwd() throws once a removed worktree was it, and an uncaught throw ends the relay.
+const HOST_CWD = (() => { try { return process.cwd(); } catch { return homedir(); } })();
+setInterval(() => {
+  if (leaving || restarting || stopping) return;
+  void reportHost({ machine: M, board: via.mode === 'api' ? via.url : databaseUrl(), cwd: HOST_CWD, send: (reading) => call('host_report', { machine: M, reading }, board) })
+    .then((r) => { if (r.startsWith('not sent')) log(`host reading ${r}`); }).catch(() => {});
 }, 60_000);
 
 // #5612: herdr pane move gives the seat's pane a new id. A relay that reaches its agent by herdr name looks for it every
