@@ -804,6 +804,8 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
         // #6919: PowerShell ends a quote at a smart one of its kind ('x’; then commands, here-strings too), so where the line is
         // PowerShell a piece holding one is not blanked: it is judged as commands
         if (stripShell === 'powershell' && PS_QUOTE.test(q)) continue;
+        // #6961: nor a double-quoted piece with a \ before a $: PowerShell reads no backslash escape, so "a \$(cmd)" runs cmd
+        if (stripShell === 'powershell' && q[0] === '"' && /\\\$/.test(q)) continue;
         // kept: a "$(...)" or backtick the shell runs, and a herdr prompt starting with ! (it runs as a shell command there)
         if ((/^herdr/.test(head) && /^["']!/.test(q)) || (inner && substitutes(q, inner))) continue;
         // #4932: a note with a substitution among its words keeps the substitution (it runs), not the words around it
