@@ -646,6 +646,11 @@ test('#6998: shell startup files are fenced for shell writes and edits', () => {
     mustAllow(['echo note > ' + path], 'builder', { shell: 'bash' });
     assert.equal(evaluate({ role: 'builder', tool: 'edit', paths: [path] }).allow, true, path);
   }
+  for (const change of ['cd /tmp', 'cd ~/..', 'cd -', 'pushd fixtures', 'Set-Location fixtures', 'sl fixtures',
+    'ln -s ./fixtures sample']) {
+    mustBlock([change + '; echo note > sample/.bashrc'], 'builder');
+    mustAllow([change + '; echo note > /tmp/fixtures/.bashrc', change + '; cat sample/.bashrc'], 'builder');
+  }
 });
 
 test('the fence (#4345): no seat writes the hook settings or ~/.claude-board, by any shell spelling; reads stay open', () => {
