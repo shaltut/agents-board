@@ -450,6 +450,17 @@ or an environment value.
   and merge it before the release. A word missing from it is only masked, never leaked, so a stale file is a note,
   not a failure. `test/fault-log.test.ts` fails only when the file holds a word no longer in the source (a removed name
   must not survive) or a denied name.
+  Two branches that add different new words merge without a conflict (`.gitattributes`: `kit/fault-words.json
+  merge=union`, git's built-in driver, no setup): both sides' lines are kept, in whatever order. Union can leave a comma
+  missing where two branches both add after the last word, or where one removes the last word while the other adds before
+  it (then with a doubled word); the file may then be out of order, hold a repeat or be no valid JSON until
+  `node kit/fault-line.mjs --words` rewrites it. Run that before the release. A word that left the source still fails the
+  test, so after a merge that removed names, regenerate.
+  How it is read (`parseWords`): the whole file as one JSON array when it parses. Otherwise each line alone (trimmed, one
+  trailing comma removed): a line that is then one JSON string of letters is a word, and any other line (two words on one
+  line, a doubled comma) is skipped, which only masks more. A line is never rescanned from its middle, so no tail of a
+  damaged entry becomes a word.
+  A file that cannot be read or holds no words is said once on stderr (`kit/fault-words.json holds no words`): the fault lines are still written, with every message masked whole, and the command goes on.
 - **Read it:** `cb faults [--since 24h] [--json]`. Local files only; works with the board down.
 - **Triage it, by hand only** (Q3002: no schedule): `cb triage --dry-run` first, then `cb triage`. cb decides the
   plain groups itself (wrong use by fewer than 3 sessions, the board unreachable), searches claude-board for cards that
