@@ -35,7 +35,7 @@ flowchart LR
     S["Agent sessions<br/>(herdr panes)"]
     CB["cb CLI"]
     R["Seat relay<br/>cli/relay.ts"]
-    SUP["Supervisor<br/>cb supervise"]
+    SUP["Supervisor<br/>cb supervise start"]
     RUN["Job runner<br/>cb runner"]
     G["Command guard<br/>kit/guard"]
   end
@@ -78,7 +78,7 @@ flowchart LR
 - **Squads** are a lead plus role seats (architect, owner, builder, reviewer, qa, investigator) described by a squad
   file (`cb squad set`) and started by `cb squad up` (`cli/squad-up.ts`) as agent sessions in herdr terminal panes.
   The Mac has one cap of 12 sessions across all projects, including sessions outside the board.
-- **The supervisor** (`cb supervise`, `cli/supervise.ts`) keeps supervised squads in line with their queues: it starts
+- **The supervisor** (`cb supervise start`, `cli/supervise.ts`) keeps supervised squads in line with their queues: it starts
   seats for waiting cards, restores a seat that went down holding cards, closes seats idle for 20 minutes that hold
   nothing, and restarts the runner when it stops beating.
 - **The job runner** (`cb runner`, `cli/runner.ts`) runs test and build recipes for queued jobs in slot clones on one
@@ -102,13 +102,15 @@ flowchart LR
 
 ## Current state and limits
 
-- **Six adapters.** `cli/agents/` has adapters for `claude`, `codex`, `opencode`, `opencode2`, `agy` and `pi`, all
-  installed: any project's seat may run any of them. Codex, OpenCode, OpenCode 2 and agy seats need `CB_MCP_GATE_OK`
+- **Seven adapters.** `cli/agents/` has adapters for `claude`, `codex`, `opencode`, `opencode2`, `agy`, `pi` and `cursor`
+  (the Cursor CLI's Grok build, run as `grok`), all installed: any project's seat may run any of them. Codex, OpenCode,
+  OpenCode 2, agy and Cursor seats need `CB_MCP_GATE_OK`
   naming them where they start, and their guard installed (`docs/ops/maintain.md`). A Pi seat does not need
   `CB_MCP_GATE_OK` (it starts with `--no-mcp`), and needs the pinned Pi CLI (`1.7.0`), its guard installed
   (`node kit/guard/install.mjs --agents pi`), and its key files under `~/.pi/agent`
-  ([Pi seats in use](docs/ops/maintain.md#pi-seats-in-use-4964)). An unknown agent throws rather than silently starting
-  Claude.
+  ([Pi seats in use](docs/ops/maintain.md#pi-seats-in-use-4964)). A Cursor seat needs `grok` 2.0.13 (Linux or macOS), its root-owned guard
+  (`sudo node kit/guard/install.mjs --agents cursor`, then `--check` without sudo) and its folder trusted (`cb squad trust`). An unknown agent throws
+  rather than silently starting Claude.
 - **Squads need herdr.** `cb squad up` and the supervisor start panes through the `herdr` CLI.
 - **The guard is a fence for agent mistakes, not a security boundary.** It matches command text and fails closed on
   what it cannot read, but a determined agent or person can get around it.
