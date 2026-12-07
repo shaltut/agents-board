@@ -2713,22 +2713,16 @@ begin
        and t.status <> 'review' and not (t.status = 'backlog' and nullif(trim(t.assignee), '') is null)
        -- #4924: nobody holds this blocked card, and its open task dependencies must finish before it can move
        and not (t.status = 'blocked' and nullif(trim(t.assignee), '') is null and cardinality(cb._waits_on(t.id)) > 0)
-       -- #7030: nobody holds it, and either the current block reason starts "Waits on Ahmed:" (#4961, #4963) or a
-       -- question that reason names (Q<n>) is still open or postponed. No seat can move it, so that is not silence,
-       -- and a later "still waits" note must not start another hourly ask. "Waiting on Ahmed:" and "not waiting on
-       -- Ahmed" do not count. A named question that is delivered, withdrawn or missing is an ordinary blocker, so
-       -- "No longer blocked on Q3411; waiting for CI." asks again once Q3411 is not open. postponed is named for when
-       -- a question can be set aside; the status check has no such value yet, so only open matches today. A seat that
-       -- holds the card is still asked.
+       -- #7030: nobody holds it, and the current block reason starts "Waits on Ahmed:" (#4961, #4963). No seat can
+       -- move it, so that is not silence, and a later "still waits" note must not start another hourly ask. A question
+       -- number in the reason does not count, open or not: "No longer blocked on Q3411; waiting for CI." is asked
+       -- about. "Waiting on Ahmed:" and "not waiting on Ahmed" do not match. A seat that holds the card is still asked.
        and not (t.status = 'blocked' and nullif(trim(t.assignee), '') is null and exists (
          select 1 from cb.events e
           where e.task_id = t.id and e.kind in ('moved', 'note') and e.data ->> 'to' = 'blocked'
+            and e.summary ~* '^[[:space:]]*waits on ahmed[[:space:]]*:'
             and not exists (select 1 from cb.events n
-                             where n.task_id = t.id and n.kind in ('moved', 'note') and n.data ->> 'to' = 'blocked' and n.id > e.id)
-            and (e.summary ~* '^[[:space:]]*waits on ahmed[[:space:]]*:'
-                 or exists (select 1 from regexp_matches(e.summary, 'Q([0-9]{1,18})', 'g') as m(hit)
-                              join cb.questions q on q.id = hit[1]::bigint
-                             where q.status in ('open', 'postponed')))))
+                             where n.task_id = t.id and n.kind in ('moved', 'note') and n.data ->> 'to' = 'blocked' and n.id > e.id)))
        and cb._live(t.project)  -- #4559: a project that gets no work is not asked about; its reminder rows are kept
        and (p.last_ping_at is null or p.last_ping_at < now() - interval '30 minutes')
        and not exists (select 1 from cb.questions q where q.task_id = t.id and q.status = 'open')  -- waiting on a person is not silence (Q2357)
