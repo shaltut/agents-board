@@ -2320,7 +2320,11 @@ const SECRET_READERS = ['cat', 'tac', 'type', 'get-content', 'gc', 'head', 'tail
   'fgrep', 'rg', 'ag', 'ack', 'findstr', 'select-string', 'sls', 'awk', 'gawk', 'sed', 'cut', 'sort', 'uniq', 'paste', 'strings',
   'xxd', 'od', 'hexdump', 'base64', 'diff', 'cp', 'copy', 'copy-item', 'cpi', 'scp', 'rsync', 'curl', 'wget', 'nc', 'tar', 'zip',
   '7z', 'jq', 'yq', 'source', 'readallbytes', 'readalltext', 'readalllines', 'show', 'xargs', 'openssl', 'ssh-add', 'import-csv',
-  'ipcsv', 'tee', 'compress-archive'];
+  'ipcsv', 'tee', 'compress-archive',
+  // #6917: the compressed-file readers read a plain file as it is too (zgrep and kin fall back to it; zcat -f, zless, zdiff)
+  'zgrep', 'zegrep', 'zfgrep', 'bzgrep', 'bzegrep', 'bzfgrep', 'xzgrep', 'xzegrep', 'xzfgrep', 'lzgrep', 'lzegrep', 'lzfgrep',
+  'zstdgrep', 'zipgrep', 'zcat', 'gzcat', 'bzcat', 'xzcat', 'lzcat', 'zstdcat', 'zless', 'zmore', 'bzless', 'bzmore', 'xzless',
+  'xzmore', 'zstdless', 'zdiff', 'zcmp', 'bzdiff', 'bzcmp', 'xzdiff', 'xzcmp'];
 // a reader word (not $type, not part of a path), a dot-source (. ./.env), or an input redirect (< .env, $(<.env))
 // #5120: .exe is part of the name, and a program path (/usr/bin/cat, C:\Git\usr\bin\cat.exe) may stand before it; the path
 // is taken only from the start of a word, in one pass, so a long word of slashes stays linear

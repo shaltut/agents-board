@@ -4109,3 +4109,16 @@ test('#4923, #5061: long runs of search words, quotes and separators are read in
     withinBudget(`${name}, judged`, (again) => evaluate({ tool: 'shell', command: small + ' '.repeat(again), role: 'builder', shell: 'bash' }), budget);
   }
 });
+
+// #6917: the compressed-file readers read plain files too (zgrep and the rest fall back to the file as it is; zcat -f,
+// zless and zdiff as well), so on a secret file they are refused like grep and cat
+test('#6917: zgrep, zcat, zless and their kin are secret readers', () => {
+  const names = ['zgrep', 'zegrep', 'zfgrep', 'bzgrep', 'bzegrep', 'bzfgrep', 'xzgrep', 'xzegrep', 'xzfgrep', 'lzgrep',
+    'lzegrep', 'lzfgrep', 'zstdgrep', 'zipgrep', 'zcat', 'gzcat', 'bzcat', 'xzcat', 'lzcat', 'zstdcat', 'zless', 'zmore',
+    'bzless', 'bzmore', 'xzless', 'xzmore', 'zdiff', 'zcmp', 'bzdiff', 'bzcmp', 'xzdiff', 'xzcmp', 'zstdless'];
+  for (const shell of ['bash', 'powershell']) {
+    mustBlock(names.map((n) => `${n} KEY .env`), 'builder', { shell });
+    mustBlock([`/usr/bin/zgrep KEY .env`, `zcat -f deploy/.env`, `zgrep.exe KEY .env`, `ls | zgrep x .env`], 'builder', { shell });
+  }
+  mustAllow([`zgrep KEY notes.txt`, `zcat logs.gz`, `zless build.log.gz`, `zdiff a.gz b.gz`], 'builder', { shell: 'bash' });
+});
