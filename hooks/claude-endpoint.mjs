@@ -13,7 +13,8 @@ if (socket && token && envPane) {
     const { launcherPane } = await import('../cli/pane-follow.ts');
     const { claudeAdapter: ca } = await import('../cli/agents/claude.ts');
     const run = (m, args, timeout) => spawnSync('herdr', [...(m ? ['--machine', m] : []), ...args], { encoding: 'utf8', timeout, windowsHide: true });
-    const pane = launcherPane({ pane: envPane, kind: 'claude', self: ca.selfInPane(process.env), run });
+    const self = ca.selfInPane(process.env);
+    const pane = launcherPane({ pane: envPane, kind: 'claude', self, run });
     if (!pane) process.exit(0);
     const { tmpdir } = await import('node:os');
     const { basename, dirname, join, resolve } = await import('node:path');
@@ -24,7 +25,7 @@ if (socket && token && envPane) {
     const ep = readClaudeEndpoint(m, pane);
     // same socket (a /clear, a resume) or a dead agent: this session takes the seat; an unknown answer counts as alive
     if (!ep || ep.socket === socket || !(await claudeAdapter.isAlive({ machine: m, pane, agent: 'claude' }).catch(() => true)))
-      writeClaudeEndpoint(m, pane, { socket, token, pid: process.ppid, sessionId: process.env.CLAUDE_CODE_SESSION_ID }); // #4379
+      writeClaudeEndpoint(m, pane, { socket, token, pid: self?.pid, sessionId: process.env.CLAUDE_CODE_SESSION_ID }); // #4379
     // a relay holds the seat while its lock is fresh and its pid answers (cli/bridge.ts seatLockHolder)
     if (!seatLockHolder(join(tmpdir(), `cb-relay-${seatKey(m, pane)}.pid`))) {
       // the hook's path as started, not its real one, so a release flip (cb update) restarts the relay into new code
