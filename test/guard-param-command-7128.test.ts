@@ -11,3 +11,13 @@ test('#7128: parameter defaults in a command name are refused for every bash rol
     }
   }
 });
+
+test('#7128: plain, indexed and modified parameters follow the same command-name rule', () => {
+  for (const role of ROLES) {
+    const ask = (command: string) => evaluate({ tool: 'shell', shell: 'bash', role, command });
+    for (const suffix of ['$part', '${part}', '${part+ho}', '${part:?message}', '${part/a/b}', '${part#x}', '${part^^}', '${part:1}', '${part[0]}', '${!part}', '$1']) {
+      assert.equal(ask('ec' + suffix + ' sample').allow, false, role + ' ' + suffix);
+      assert.equal(ask('echo "ec' + suffix + '"').allow, true);
+    }
+  }
+});
