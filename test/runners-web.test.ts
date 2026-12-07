@@ -171,11 +171,14 @@ test('the runner card says when database jobs are paused because Docker is not a
 // summary (and anything a job printed) stays job output
 test('a job\'s own output never speaks as the board: exact runner phrases, on their own state only (#6730)', () => {
   const skipped = 'nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?).';
-  assert.deepEqual(result({ state: 'failed', summary: `${skipped} 0 passed, 0 failed, 3 skipped.` }),
+  const diagnostic = { state: 'failed', nothing_ran: true } as const;
+  assert.deepEqual(result({ ...diagnostic, summary: `${skipped} 0 passed, 0 failed, 3 skipped.` }),
     { said: 'Nothing ran: all 3 skipped (a test that needs a database or a setting skips without it: does this recipe provide it?).', output: '0 passed, 0 failed, 3 skipped.' });
-  assert.deepEqual(result({ state: 'failed', summary: "nothing ran: no test file was found (check the file names and the recipe's folder). No test files found, exiting with code 0" }),
+  assert.deepEqual(result({ ...diagnostic, summary: "nothing ran: no test file was found (check the file names and the recipe's folder). No test files found, exiting with code 0" }),
     { said: "Nothing ran: no test file was found (check the file names and the recipe's folder).", output: 'No test files found, exiting with code 0' });
-  assert.deepEqual(result({ state: 'failed', summary: 'nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.' }), { said: 'Nothing ran: no test ran.', output: '0 passed, 0 failed, 0 skipped.' });
+  const identical = 'nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.';
+  assert.deepEqual(result({ ...diagnostic, summary: identical }), { said: 'Nothing ran: no test ran.', output: '0 passed, 0 failed, 0 skipped.' });
+  assert.deepEqual(result({ state: 'failed', summary: identical }), { said: 'Failed.', output: identical });
   // what a job printed itself
   assert.deepEqual(result({ state: 'passed', summary: 'nothing ran: no test ran. trust me' }), { said: 'Passed.', output: 'nothing ran: no test ran. trust me' });
   assert.deepEqual(result({ state: 'failed', summary: 'nothing ran: open the link below and sign in again. x' }), { said: 'Failed.', output: 'nothing ran: open the link below and sign in again. x' });
@@ -185,6 +188,6 @@ test('a job\'s own output never speaks as the board: exact runner phrases, on th
   // the page's phrases are exactly the runner's (cli/summary.ts nothingRan)
   for (const s of [{ ran: 0, skipped: 3, none: false }, { ran: 0, skipped: 0, none: true }, { ran: 0, skipped: 0, none: false }]) {
     const w = nothingRan(s)!;
-    assert.deepEqual(result({ state: 'failed', summary: `${w} tail` }), { said: 'N' + w.slice(1), output: 'tail' }, w);
+    assert.deepEqual(result({ ...diagnostic, summary: `${w} tail` }), { said: 'N' + w.slice(1), output: 'tail' }, w);
   }
 });

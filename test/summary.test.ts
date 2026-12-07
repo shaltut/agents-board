@@ -246,6 +246,7 @@ test('count blocks add up: two node:test blocks, two vitest runs, node:test then
 });
 
 test('jest warning headers are not failing test names (#6730)', () => {
+  assert.match(summarize('✖ Validation Warning: example (1ms)\nℹ pass 0\nℹ fail 1').text, /Failing: Validation Warning: example/);
   const out = ['● Validation Warning:', '  Unknown option "foo"', '● Deprecation Warning:', '  old option', '● suite › breaks', 'Tests:       1 failed, 2 passed, 3 total'].join('\n');
   assert.equal(summarize(out).text, '2 passed, 1 failed, 0 skipped. Failing: suite › breaks');
   assert.equal(summarize(['● Validation Warning:', 'Tests:       2 passed, 2 total'].join('\n')).named, 0);

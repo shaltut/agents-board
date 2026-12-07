@@ -96,6 +96,8 @@ const recipes = {
   // through an intermediary that is not libuv (as the pnpm shim, git.exe, docker.exe are): its child outlives it
   wrapped: { steps: [WIN ? ['cmd.exe', '/c', 'node', 'slow.mjs'] : ['sh', '-c', 'node slow.mjs']], timeout: 60 },
   zero: { steps: [node('-e', "console.log('ℹ pass 0'); console.log('ℹ fail 0')")], timeout: 60 },
+  quotedzero: { steps: [node('-e', "console.log('nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.'); process.exitCode = 1")], timeout: 60 },
+  longworkspace: { steps: [node('-e', "console.log('a:test: Tests 2 passed (2)'); console.log('ordinary output '.repeat(80000)); console.log('b:test: Tests 3 skipped (3)')")], timeout: 60 },
   // #6697: vitest that skipped every test (no DATABASE_URL), vitest with passWithNoTests that found no file, and a recipe that may
   allskip: { steps: [node('-e', "console.log(' Test Files  1 skipped (1)'); console.log('      Tests  3 skipped (3)')")], timeout: 60 },
   nofile: { steps: [node('-e', "console.log('No test files found, exiting with code 0')")], timeout: 60 },
@@ -589,6 +591,17 @@ test('zero tests is not a pass', async () => {
   const j = await ended(await add('zero'));
   assert.equal(j.state, 'failed');
   assert.equal(j.summary, 'nothing ran: no test ran. 0 passed, 0 failed, 0 skipped.');
+  const quoted = await ended(await add('quotedzero'));
+  assert.equal(quoted.state, 'failed');
+  assert.equal(quoted.summary, j.summary);
+  assert.equal(quoted.nothing_ran, false);
+  assert.equal(j.nothing_ran, true);
+});
+
+test('#6737: early package counts determine the final state beyond the diagnostic tail', async () => {
+  const j = await ended(await add('longworkspace'));
+  assert.equal(j.state, 'passed', j.summary);
+  assert.equal(j.summary, '2 passed, 0 failed, 3 skipped.');
 });
 
 test('every test skipped, or no test file found, is not a pass; a recipe may say it is (#6697)', async () => {
