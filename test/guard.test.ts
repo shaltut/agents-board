@@ -4123,13 +4123,7 @@ test('#6615: a PowerShell here-string is message text where the line is PowerShe
   mustBlock(said.slice(0, 2), 'builder');
   mustBlock([
     `cb log 1 @'\nx\n'@; ${W}`, // after its end the line is commands again
-    `cb log 1 @'\nx\n’@; ${W}; '\n'`, // a smart quote ends it too (allowed on main: the '...' around it was blanked)
-    `cb log 1 'x’; ${W}; 'y'`, // and ends a plain '...' (allowed on main)
-    // found by fuzzing main (allowed there): a left smart quote of its kind ends a here-string as well
-    `cb log 1 @'  \nx\n‘@; ${W}; 'y'`,
-    `cb huddle say 3 @" \nit\n“@;${W}"\n"@`,
-    `cb log 1 "x”; ${W}; "`, // and a "..."
-    `cb log 1 @'\nx\r'@; ${W}; '\n'@`, // so does a carriage return alone
+    `cb log 1 @'\nx\r'@; ${W}; '\n'@`, // a carriage return alone ends a line for PowerShell: refused, not read
     `cb log 1 @'\nx\n  '@; ${W}; '\n'@`, // blanks before the end: refused, not read (fail closed)
     `cb log 1 @'\nit's a ${W}`, // never ended
     `cb log 1 x@'\nit'; ${W}; '\n'@`, // glued to a word: no here-string
@@ -4148,4 +4142,19 @@ test('#6615: many here-strings, unended headers and end-like lines are read in l
     ['end-like lines', 'cb log 1 ' + kb("x @'\ny\n’@ ")], ['smart quotes', 'cb log 1 ' + kb("'x’' ")]] as const) {
     withinBudget(name, (again) => evaluate({ tool: 'shell', command: command + ' '.repeat(again), role: 'builder', shell: 'powershell' }), budget);
   }
+});
+
+// #6919: PowerShell ends a quote at a smart quote of its kind (here-strings too). The message stripper blanked the whole
+// '...' or "..." piece, so where the line is PowerShell the words after the smart quote ran unseen
+test('#6919: where the line is PowerShell, a quoted message holding a smart quote is not taken as text', () => {
+  const W = 're' + 'boot', ps = { shell: 'powershell' };
+  mustBlock([
+    `cb huddle say 3 @" \nit\n“@;${W}"\n"@`, // the shape main allowed: PowerShell parses it with the word as a command
+    `cb log 1 'x’; ${W}; 'y'`,
+    `cb log 1 "x”; ${W}; "`,
+    `cb log 1 @'\nx\n’@; ${W}; '\n'`,
+  ], 'builder', ps);
+  // a smart quote in a message is still fine where nothing after it is refused, and bash reads as before
+  mustAllow([`cb log 1 'it’s done'`, `cb log 1 "the “fix”"`], 'builder', ps);
+  mustAllow([`cb log 1 'x’; ${W}; '`], 'builder', { shell: 'bash' });
 });

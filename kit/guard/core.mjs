@@ -714,8 +714,8 @@ function substitutionsOf(q) {
   }
   return out + '"';
 }
-// #6615: the shell the hook names for the command being judged ('powershell' or null), set by evaluate for the typed line
-// only; any other caller (a payload fed to another shell, check() alone) reads no here-string
+// #6919: the shell the hook names for the line being judged ('powershell' or null), set by evaluate for the typed line only;
+// a payload fed to another shell and check() or stripMessages() called alone read as before
 let stripShell = null;
 // A PowerShell here-string (pwsh 7.6, by its parser): @' or @" that starts a word (a blank before the @) and ends its line
 // (blanks allowed), up to the first line starting with ' then @ (" then @), at its very start. Where it ends, the
@@ -724,7 +724,7 @@ let stripShell = null;
 // opens (a lone carriage return ends a line for PowerShell, not for bash), and an @" body holding $( or a backtick (it
 // runs, or escapes) is not dropped. One pass over the body; a search that found no end is not done again from later on.
 const HS_HEADER = /[ \t]*\r?\n/y;
-const HS_END = /[\r\n][ \t]*[\x27\x22‘-‟]@/g;
+const HS_END = /[\r\n][ \t]*[\x27\x22\u2018-\u201f]@/g;
 let hsLast = null; // { text, from, at }: the first end-like line at or after `from` is at `at` (-1: none)
 function hereStringEnd(text, i) {
   if (stripShell !== 'powershell') return -1;
@@ -784,7 +784,8 @@ function stripMessageArgs(text, docs, inner, shifts = []) {
           ARG_PIECE.lastIndex = done;
           continue;
         }
-        // #6615: PowerShell ends a quote at a smart one ('x’; then commands), so there a piece holding one is not blanked
+        // #6919: PowerShell ends a quote at a smart one of its kind ('x’; then commands, here-strings too), so where the line is
+        // PowerShell a piece holding one is not blanked: it is judged as commands
         if (stripShell === 'powershell' && PS_QUOTE.test(q)) continue;
         // kept: a "$(...)" or backtick the shell runs, and a herdr prompt starting with ! (it runs as a shell command there)
         if ((/^herdr/.test(head) && /^["']!/.test(q)) || (inner && substitutes(q, inner))) continue;
@@ -8498,7 +8499,7 @@ function evaluateOne(req) {
     }
     if (tool === 'shell') {
       if (typeof command !== 'string') return block('input', 'guard could not read hook input (the command is not a string)');
-      const typedShell = shell === 'powershell' ? 'powershell' : null; // #6615: the typed line's own shell
+      const typedShell = shell === 'powershell' ? 'powershell' : null; // #6919: the typed line's own shell
       stripLast = null; fedWhole = false; stripShell = typedShell; fedWhole = fedOf(command); // F5
       // #4849: the shell rules a typed command gets (danger, protected push, role rules, an unplaceable redirect). A command
       // fed to a shell on its stdin (printf '...' | bash, bash <<< '...') is judged by all of them as the text it hands over,
@@ -8506,7 +8507,7 @@ function evaluateOne(req) {
       // fixed number in all, which keeps the work linear
       const budget = { left: 32 };
       const judge = (command, depth) => {
-      stripShell = depth ? null : typedShell; // #6615: a payload goes to a shell this hook does not name
+      stripShell = depth ? null : typedShell; // #6919: a payload goes to a shell this hook does not name
       const spellings = readings(command).flatMap((r) => unredirected(r)); // #4776, #4803
       for (const written of spellings) {
         // #4737: judged as written, then with split and built names read out (only when that changes something)

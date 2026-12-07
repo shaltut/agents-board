@@ -7,6 +7,8 @@ const SHA = /^[0-9a-f]{40}$/;
 const KINDS = ['GO', 'NO-GO', 'PASS', 'FAIL', 'LEAD', 'WORDS'];
 // the pane roles (CB_ROLE, the guard's) that may record a kind (#6817); null: not a role's (the words seat)
 const PANE_ROLES: Record<string, string[] | null> = { GO: ['reviewer'], 'NO-GO': ['reviewer'], PASS: ['qa', 'architect'], FAIL: ['qa', 'architect'], LEAD: ['lead', 'architect'], WORDS: null };
+// #6854: the same by capability (cb.verdict_add's checks): an architect is the steer capability
+const PANE_CAPS: Record<string, string[] | null> = { GO: ['review'], 'NO-GO': ['review'], PASS: ['qa', 'steer'], FAIL: ['qa', 'steer'], LEAD: ['lead', 'steer'], WORDS: null };
 
 /** owner/repo (lower case) and number of the PR: --repo, its URL, the card's PR link, else GITHUB_REPO_<PROJECT>. */
 async function target(prArg: string | undefined, o: { repo?: string; task?: string }, project: string | null) {
@@ -48,7 +50,11 @@ export async function verdictCmd(kindArg: string | undefined, prArg: string | un
   if (!KINDS.includes(kind)) throw new Error(`usage: cb verdict GO|NO-GO|PASS|FAIL|LEAD|WORDS <pr> --sha <full sha> [-t <card>] [--repo <owner/name>]; "${kindArg ?? ''}" is not a kind`);
   // #6817: the pane's guard role (CB_ROLE) must be the kind's role too: a seat re-bound with cb iam is still its old role to the guard
   const need = PANE_ROLES[kind], paneRole = process.env.CB_ROLE?.trim().toLowerCase();
-  if (need && paneRole && !need.includes(paneRole))
+  // #6854: a pane started with CB_CAPS records by its capabilities, as its guard reads them; without it, by the role name
+  const paneCaps = process.env.CB_CAPS?.trim().toLowerCase(), caps = PANE_CAPS[kind];
+  if (caps && paneCaps && !paneCaps.split(',').some((c) => caps.includes(c.trim())))
+    throw new Error(`CB_CAPS is ${paneCaps} (this pane's command guard capabilities), but a ${kind} needs the ${caps.join(' or ')} capability: restart the seat with a role that has it (cb squad up)`);
+  if (need && paneRole && !paneCaps && !need.includes(paneRole))
     throw new Error(`CB_ROLE is ${paneRole} (this pane's command guard role), but a ${kind} is a ${need.join(' or ')} seat's: restart the seat with that role (cb squad up); cb iam --role does not change the guard`);
   const sha = String(o.sha ?? '').trim().toLowerCase();
   if (!SHA.test(sha)) throw new Error('give --sha <the full 40-character head sha you reviewed> (gh pr view <pr> --json headRefOid)');
